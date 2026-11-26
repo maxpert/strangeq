@@ -20,6 +20,8 @@ type bufferedAssignmentPage struct {
 	after      clusterqueue.AttemptID
 	through    clusterqueue.AttemptID
 	wireBytes  int
+	// queueDepth is the queue's depth when a push page was captured.
+	queueDepth clusterqueue.AssignmentDepth
 }
 
 func (p bufferedAssignmentPage) ready(cursor clusterqueue.AttemptID) bool {
@@ -35,6 +37,7 @@ func (p *bufferedAssignmentPage) extend(page bufferedAssignmentPage) bool {
 	p.deliveries = append(p.deliveries, page.deliveries...)
 	p.through = page.through
 	p.wireBytes += page.wireBytes
+	p.queueDepth = page.queueDepth
 	return true
 }
 
@@ -47,6 +50,9 @@ func (s *clusterSession) assignmentRequest(after clusterqueue.AttemptID) cluster
 
 func (entry *clusterConsumer) nextManualPage(ctx context.Context, cursor clusterqueue.AttemptID) ([]clusterqueue.Delivery, clusterqueue.AttemptID, error) {
 	session := entry.session
+	if session.push != nil {
+		return entry.nextPushPage(ctx, cursor)
+	}
 	if !session.autoAssign {
 		result, err := entry.nextManualClaims(ctx)
 		return result.Deliveries, cursor, err
@@ -100,6 +106,9 @@ func (entry *clusterConsumer) acceptAssignmentPage(cursor clusterqueue.AttemptID
 
 func (entry *clusterConsumer) waitForManualPage(timer *time.Timer, cursor clusterqueue.AttemptID, prior error) bool {
 	session := entry.session
+	if session.push != nil {
+		return entry.waitForPushPage(timer, cursor)
+	}
 	if !session.autoAssign {
 		return entry.waitForQueueReady(timer, prior)
 	}
@@ -125,7 +134,7 @@ func (entry *clusterConsumer) waitForManualPage(timer *time.Timer, cursor cluste
 }
 
 func (s *clusterSession) requestAssignmentPage(command *clusterqueue.QueueCommand) {
-	if !s.autoAssign || command.Kind != clusterqueue.AckMessage &&
+	if !s.autoAssign || s.push != nil || command.Kind != clusterqueue.AckMessage &&
 		(command.Kind != clusterqueue.SettleBatch || command.Settlement != clusterqueue.AckMessage) {
 		return
 	}

@@ -49,7 +49,7 @@ func validEmptyClaimCode(code string) bool {
 func decodeAckAndClaimResponse(response QueueResponse, body []byte) (QueueResponse, error) {
 	legacy := response.Result
 	if response.Settled > MaxSettlementBatch || response.Count > MaxClaimBatchMessages || len(response.Queues) != 0 ||
-		response.Queue.Ready > maxMessages || legacy.MessageID != 0 || legacy.Delivery.Attempt != 0 ||
+		response.Queue.Ready > maxIndexedMessages || legacy.MessageID != 0 || legacy.Delivery.Attempt != 0 ||
 		legacy.Delivery.MessageID != 0 || legacy.Delivery.Redelivered || legacy.Delivery.Packed {
 		return QueueResponse{}, ErrInvalidCommand
 	}

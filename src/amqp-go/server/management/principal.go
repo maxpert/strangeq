@@ -7,7 +7,7 @@ import (
 	"github.com/maxpert/amqp-go/interfaces"
 )
 
-// Capability names (AUTH-023).
+// Capability names.
 const (
 	capReadTopology = "read_topology"
 	capReadCross    = "read_cross_vhost"
@@ -28,8 +28,8 @@ var administratorCapabilities = []string{
 	capReadTopology, capReadCross, capManagePolicy, capMutate, capManageUsers, capCloseOthers,
 }
 
-// tagCapabilities maps a broker user tag to its management capability set
-// (AUTH-023). An absent tag contributes nothing — deny by default.
+// tagCapabilities maps a broker user tag to its management capability set.
+// An absent tag contributes nothing: deny by default.
 var tagCapabilities = map[string][]string{
 	"management":    {capReadTopology},
 	"monitoring":    {capReadTopology, capReadCross},
@@ -46,12 +46,12 @@ type Principal struct {
 	User          *interfaces.User // nil for the basic/none modes and unauthenticated
 	Authenticated bool
 	// ViaCookie is true when the request authenticated with the session
-	// cookie, which makes CSRF protection apply to state-changing verbs
-	// (SEC-020). A Basic-authenticated mutation is exempt (SEC-024).
+	// cookie, which makes CSRF protection apply to state-changing verbs.
+	// A Basic-authenticated mutation is exempt.
 	ViaCookie bool
 	SessionID string
 	// Unauthenticated marks the loopback-only `guest` identity of the
-	// none / auth-disabled modes (AUTH-041).
+	// none / auth-disabled modes.
 	Unauthenticated bool
 }
 
@@ -75,7 +75,7 @@ func (p *Principal) CapabilityList() []string {
 // capabilitiesFor builds a capability set from a user's tags, unioned with the
 // administrator set when the username is listed in management.admin_users.
 // A user with no tag and no admin membership gets the EMPTY set: 403 on every
-// /api/* request, reads included (AUTH-023/OPS-030).
+// /api/* request, reads included.
 func capabilitiesFor(tags []string, name string, adminUsers map[string]struct{}) map[string]bool {
 	caps := make(map[string]bool, len(capabilityOrder))
 	for _, tag := range tags {

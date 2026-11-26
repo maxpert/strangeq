@@ -24,10 +24,10 @@ func assertNoFrame(t *testing.T, frameCh chan *protocol.Frame) {
 	}
 }
 
-// SQ-11 (W5) server-layer wiring: when the broker refuses a publish because a
+// Max-length server-layer wiring: when the broker refuses a publish because a
 // target queue is at/over its x-max-length / x-max-length-bytes limit under
 // x-overflow=reject-publish (broker.ErrMaxLengthExceeded), processCompleteMessage
-// must signal the publisher correctly — confirm-nack, mandatory basic.return, or
+// must signal the publisher correctly, confirm-nack, mandatory basic.return, or
 // a silent drop. The contiguous-watermark interlock proper is unit-tested in
 // protocol/confirm_nack_test.go; these tests verify the end-to-end frame wiring
 // through the real publish handler.
@@ -70,9 +70,9 @@ func mandatoryPending(queue, body string) *protocol.PendingMessage {
 	}
 }
 
-// TestRejectPublishConfirmModeSendsNack verifies that on a confirm-mode channel
+// TestRejectPublishConfirmModeSendsNack checks that on a confirm-mode channel
 // a reject-publish refusal emits basic.nack(tag, multiple=false, requeue=false)
-// for the refused tag — and that the prior accepted publish was acked normally.
+// for the refused tag, and that the prior accepted publish was acked normally.
 func TestRejectPublishConfirmModeSendsNack(t *testing.T) {
 	srv := newTransactionTestServer(t)
 	conn, frameCh := newPipeConnWithFrames(t)
@@ -106,8 +106,8 @@ func TestRejectPublishConfirmModeSendsNack(t *testing.T) {
 // TestRejectPublishConfirmInterlockNoAckCoversNackedTag is the end-to-end
 // interlock assertion through the real server: after a reject-publish nack for
 // tag N on a confirm channel, a later successful publish's ack must never
-// re-confirm N. Two queues share the channel — one full (reject-publish), one
-// open — so a post-nack accepted publish produces an ack whose tag is > N.
+// re-confirm N. Two queues share the channel, one full (reject-publish), one
+// open, so a post-nack accepted publish produces an ack whose tag is > N.
 func TestRejectPublishConfirmInterlockNoAckCoversNackedTag(t *testing.T) {
 	srv := newTransactionTestServer(t)
 	conn, frameCh := newPipeConnWithFrames(t)
@@ -153,7 +153,7 @@ func TestRejectPublishConfirmInterlockNoAckCoversNackedTag(t *testing.T) {
 	require.Contains(t, ackTags, uint64(4), "the post-nack accepted publish must be acked at its own tag")
 }
 
-// TestRejectPublishMandatoryNonConfirmSendsReturn verifies that on a
+// TestRejectPublishMandatoryNonConfirmSendsReturn checks that on a
 // non-confirm channel a mandatory publish refused by reject-publish is returned
 // to the publisher via basic.return (StrangeQ extension for publisher feedback
 // without confirms).
@@ -186,7 +186,7 @@ func TestRejectPublishMandatoryNonConfirmSendsReturn(t *testing.T) {
 
 // TestRejectPublishNonConfirmNonMandatorySilentlyDrops verifies the RabbitMQ
 // parity case: a reject-publish refusal on a plain channel (no confirms, not
-// mandatory) drops silently — no frame is emitted and the handler returns nil.
+// mandatory) drops silently; no frame is emitted and the handler returns nil.
 func TestRejectPublishNonConfirmNonMandatorySilentlyDrops(t *testing.T) {
 	srv := newTransactionTestServer(t)
 	conn, frameCh := newPipeConnWithFrames(t)

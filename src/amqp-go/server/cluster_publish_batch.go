@@ -3,9 +3,12 @@ package server
 import (
 	"errors"
 	"fmt"
+	"math/bits"
+	"sync/atomic"
 	"time"
 
 	"github.com/maxpert/amqp-go/broker"
+	"github.com/maxpert/amqp-go/internal/cluster"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/protocol"
 )
@@ -32,9 +35,31 @@ type clusterPublishBurst struct {
 	gatherTimer *time.Timer
 	gatherReady <-chan time.Time
 	gatherUntil time.Time
+	parkGate    *clusterParkGate
+	// publisher is the channel's enqueuer, set by flushFrom. resolve is the
+	// budget the whole burst shares for resolving uncertain publishes.
+	publisher *protocol.PublisherIdentity
+	resolve   resolveState
+	// window holds the batches this connection has issued and not yet settled.
+	// The connection's own burst owns it. A batch in the window is a detached
+	// burst whose flight says where it went.
+	window *clusterPublishWindow
+	flight clusterFlight
+	// reserved* is the share of the queue's depth this burst holds in the
+	// depth tracker while it is in flight.
+	reservedQueue    string
+	reservedMessages int
+	reservedBytes    int
+	// pre is a route the issuing step already read, for the synchronous path
+	// to use instead of reading it again.
+	pre *burstRoute
 }
 
 const clusterPublishGatherDelay = 350 * time.Microsecond
+
+// clusterPublishHoldMax bounds how long a burst waits behind batches in flight.
+// A completion normally releases it first.
+const clusterPublishHoldMax = 5 * time.Millisecond
 
 func (p *clusterPublishBurst) gatherSignal() <-chan time.Time {
 	if p == nil {
@@ -47,14 +72,17 @@ func (p *clusterPublishBurst) gatherSignal() <-chan time.Time {
 // splitting the confirm window into two durable submissions. A burst can
 // wait only once. Existing record, byte and protocol barriers still apply.
 func (p *clusterPublishBurst) waitAtIdle() bool {
-	if !p.allowGather || len(p.items) < 16 || len(p.items) == clusterqueue.MaxPublishBatchMessages ||
+	delay := clusterPublishGatherDelay
+	if p.heldBehindWindow() {
+		delay = clusterPublishHoldMax
+	} else if !p.allowGather || len(p.items) < 16 || len(p.items) == clusterqueue.MaxPublishBatchMessages ||
 		p.wireBytes > 128<<10 {
 		return false
 	}
 	if !p.gatherUntil.IsZero() {
 		return p.gatherReady != nil && time.Now().Before(p.gatherUntil)
 	}
-	p.gatherUntil = time.Now().Add(clusterPublishGatherDelay)
+	p.gatherUntil = time.Now().Add(delay)
 	if p.gatherTimer == nil {
 		p.gatherTimer = time.NewTimer(time.Until(p.gatherUntil))
 	} else {
@@ -62,6 +90,21 @@ func (p *clusterPublishBurst) waitAtIdle() bool {
 	}
 	p.gatherReady = p.gatherTimer.C
 	return true
+}
+
+// heldBehindWindow reports that a partial burst should wait for the batches
+// already in flight instead of going out at once: a small batch costs a journal
+// record of its own, and the synchronous path never sent one while it waited
+// for a reply. The burst goes out on the next completion, when it is full, or
+// after clusterPublishHoldMax. The hold is far longer than the gather delay on
+// purpose: a producer slower than 350 us per message (a 64 KiB, 10-producer workload sends one
+// per 370 us per connection) would send one-message batches under that delay,
+// where the synchronous path batched everything that arrived during the sync.
+// A burst that finds the window empty is never held.
+func (p *clusterPublishBurst) heldBehindWindow() bool {
+	n := len(p.items)
+	return n > 0 && p.window.pending() > 0 && n < clusterqueue.MaxPublishBatchMessages &&
+		p.wireBytes+p.wireBytes/n <= clusterqueue.MaxPublishBatchBytes
 }
 
 func (p *clusterPublishBurst) continues(frame *protocol.Frame) bool {
@@ -97,10 +140,18 @@ func (p *clusterPublishBurst) prepare(channelID uint16, message *protocol.Messag
 		first := p.items[0].message
 		if header == nil || p.channelID != channelID || first.Exchange != message.Exchange || first.RoutingKey != message.RoutingKey ||
 			len(p.items) == clusterqueue.MaxPublishBatchMessages || p.wireBytes+recordBytes > clusterqueue.MaxPublishBatchBytes {
-			if err := p.flush(); err != nil {
+			if header == nil {
+				return nil, p.flush()
+			}
+			if err := p.issue(); err != nil {
 				return nil, err
 			}
 		}
+	}
+	if header == nil {
+		// A message that cannot join a batch is published on its own, behind
+		// every batch already issued.
+		return nil, p.window.drain(p.conn)
 	}
 	return header, nil
 }
@@ -111,12 +162,26 @@ func (p *clusterPublishBurst) add(channelID uint16, item clusterPublishItem) {
 	p.items = append(p.items, item)
 }
 
-func (p *clusterPublishBurst) discard() {
+func (p *clusterPublishBurst) resetGather() {
 	if p.gatherReady != nil {
 		p.gatherTimer.Stop()
 		p.gatherReady = nil
 	}
 	p.gatherUntil = time.Time{}
+}
+
+// releaseDepth gives back what the burst reserved in the depth tracker.
+func (p *clusterPublishBurst) releaseDepth() {
+	if p.reservedMessages > 0 {
+		p.broker.depth.unreserve(p.reservedQueue, p.reservedMessages, p.reservedBytes)
+		p.reservedMessages, p.reservedBytes = 0, 0
+	}
+}
+
+func (p *clusterPublishBurst) discard() {
+	p.releaseDepth()
+	p.resetGather()
+	p.pre = nil
 	for _, item := range p.items {
 		item.lease.ServerFinish()
 	}
@@ -130,7 +195,7 @@ func (s *Server) flushClusterPublishes(rt *connRuntime, p *clusterPublishBurst) 
 		return false
 	}
 	channelID := p.channelID
-	if err := p.flush(); err != nil {
+	if err := p.issue(); err != nil {
 		return s.handleFrameError(rt, frameCtx{channel: channelID, classID: 60, methodID: protocol.BasicPublish}, err, true)
 	}
 	return false
@@ -153,10 +218,76 @@ func (p *clusterPublishBurst) finishRemaining(start int, outcome error) error {
 	return nil
 }
 
+// connWaiter bounds a connection's wait for shard room. Cluster acks queue
+// behind the connection's frame processor, so a connection that consumes
+// cannot wait without waiting on itself; it gets an expired deadline and its
+// publishes are nacked at once.
+func (s *Server) connWaiter(conn *protocol.Connection) *capacityWaiter {
+	closing := s.closeSignal(conn)
+	if conn.HasActiveConsumer() {
+		return &capacityWaiter{deadline: time.Now(), closed: conn.Done, closing: closing, resolveBudget: clusterRPCDeadline}
+	}
+	w := newCapacityWaiter(conn.Done)
+	w.abort = closing
+	w.closed, w.closing = conn.Done, closing
+	w.resolveBudget = clusterResolveWindow
+	return w
+}
+
+func (p *clusterPublishBurst) waiter() *capacityWaiter {
+	w := p.server.connWaiter(p.conn)
+	w.channelAbort = p.server.channelAbortSignal(p.conn, p.channelID)
+	w.resolve = &p.resolve
+	if w.done != nil {
+		w.beforeWait = p.armReaderGate
+	}
+	return w
+}
+
+// armReaderGate holds the reader while this burst waits for room, so the
+// socket backs up instead of filling the pending buffer and the global lease
+// budget. Once unparked, the reader clears the gate within one probe.
+func (p *clusterPublishBurst) armReaderGate() {
+	if p.parkGate != nil {
+		return
+	}
+	if p.conn.DepthBackpressure.Load() {
+		// The previous park released but the reader has not cleared its gate
+		// yet; park that gate again instead of leaving the reader ungated.
+		if gate, ok := p.conn.DepthGateValue().(*clusterParkGate); ok {
+			gate.parked.Store(true)
+			p.parkGate = gate
+		}
+		return
+	}
+	gate := &clusterParkGate{}
+	gate.parked.Store(true)
+	p.parkGate = gate
+	p.conn.SetDepthGate(gate)
+	p.server.depthGatedNow.Add(1)
+}
+
+func (p *clusterPublishBurst) releaseReaderGate() {
+	if p.parkGate != nil {
+		p.parkGate.parked.Store(false)
+		p.parkGate = nil
+	}
+}
+
+type clusterParkGate struct{ parked atomic.Bool }
+
+func (g *clusterParkGate) AtHighWaterMark() bool { return g.parked.Load() }
+
 func (p *clusterPublishBurst) flushSingles(start int) error {
 	for i := start; i < len(p.items); i++ {
 		item := p.items[i]
-		outcome := p.broker.publishMessage(item.message.Exchange, item.message.RoutingKey, item.message, item.header)
+		gated, outcome := p.broker.publishMessageDepth(item.message.Exchange, item.message.RoutingKey, item.message, item.header, p.waiter(), p.publisher)
+		if gated != "" {
+			p.server.armClusterDepthGate(p.conn, p.broker, gated)
+		}
+		if errors.Is(outcome, errCapacityWaitAborted) {
+			return nil
+		}
 		if err := p.finish(i, outcome); err != nil {
 			return err
 		}
@@ -164,10 +295,15 @@ func (p *clusterPublishBurst) flushSingles(start int) error {
 	return nil
 }
 
-func (p *clusterPublishBurst) finishCommitted(count int) error {
+// finishCommitted confirms items[start:start+count]. A reply that carries the
+// queue's depth (queue non-empty) may gate the connection's reader.
+func (p *clusterPublishBurst) finishCommitted(start, count int, queue string, depth clusterqueue.QueueInfo) error {
+	if queue != "" && p.broker.depth.observePublish(queue, depth, p.wireBytes*count/len(p.items), count) {
+		p.server.armClusterDepthGate(p.conn, p.broker, queue)
+	}
 	var channel *protocol.Channel
 	var frontier uint64
-	for _, item := range p.items[:count] {
+	for _, item := range p.items[start : start+count] {
 		if err := p.server.finishPublish(p.conn, p.channelID, item.message, item.channel, item.tag, item.started, true, nil); err != nil {
 			return err
 		}
@@ -187,8 +323,9 @@ func (p *clusterPublishBurst) finishCommitted(count int) error {
 	return nil
 }
 
-func (p *clusterPublishBurst) finishUnroutable() error {
-	for i, item := range p.items {
+func (p *clusterPublishBurst) finishUnroutable(start int) error {
+	for i := start; i < len(p.items); i++ {
+		item := p.items[i]
 		var outcome error
 		if item.message.Mandatory {
 			outcome = broker.ErrNoRoute
@@ -200,86 +337,302 @@ func (p *clusterPublishBurst) finishUnroutable() error {
 	return nil
 }
 
+// flush publishes the burst and settles it, and every batch issued before it,
+// before it returns.
 func (p *clusterPublishBurst) flush() error {
-	if p == nil || len(p.items) == 0 {
+	if p == nil {
+		return nil
+	}
+	if err := p.window.drain(p.conn); err != nil {
+		return err
+	}
+	if len(p.items) == 0 {
 		return nil
 	}
 	defer p.discard()
+	defer p.releaseReaderGate()
 	if p.conn.Closed.Load() {
 		return nil
 	}
-	if len(p.items) == 1 {
-		return p.flushSingles(0)
-	}
+	return p.flushFrom(0)
+}
 
-	ctx, cancel := clusterContext()
-	defer cancel()
-	first := p.items[0].message
-	target := clusterTarget{Queue: first.RoutingKey}
-	if first.Exchange != "" {
-		reply, err := p.broker.exchange(ctx, first.Exchange, clusterExchangeCommand{Kind: exchangeDescribe})
+type publishRetry uint8
+
+const (
+	retryNone publishRetry = iota
+	retryCapacity
+	retryBusy
+	// retryResolved resubmits the suffix at once, under fresh sequences, after
+	// its uncertain attempt was resolved or refused before the log.
+	retryResolved
+)
+
+// flushFrom publishes items[start:]. A full shard or a proposal rejected before
+// the log holds the uncommitted suffix and submits it again. A committed record
+// is never sent twice.
+func (p *clusterPublishBurst) flushFrom(start int) error {
+	p.publisher = clusterPublisherFor(p.conn, p.channelID)
+	p.resolve = resolveState{}
+	return p.publishFrom(start, p.waiter(), busyBackoff{})
+}
+
+func (p *clusterPublishBurst) publishFrom(start int, wait *capacityWaiter, busy busyBackoff) error {
+	for start < len(p.items) {
+		if len(p.items)-start == 1 {
+			return p.flushSingles(start)
+		}
+		committed, retry, err := p.submitRemaining(start, wait)
 		if err != nil {
-			return p.finishRemaining(0, err)
+			return err
 		}
-		if reply.Exchange.Type == "headers" && !reply.Exchange.Internal {
-			return p.flushSingles(0)
+		start += committed
+		if retry == retryBusy {
+			if err := busy.wait(wait); err != nil {
+				return p.waitFailed(start, err)
+			}
 		}
-		targets, err := routeClusterExchange(reply.Exchange, first.RoutingKey, first.Headers)
-		if err != nil {
-			return p.finishRemaining(0, err)
+		if retry == retryNone {
+			return nil
 		}
-		switch len(targets) {
-		case 0:
-			return p.finishUnroutable()
-		case 1:
-			target = targets[0]
-		default:
-			return p.flushSingles(0)
-		}
-	} else if target.Queue == "" {
-		return p.finishUnroutable()
 	}
+	return nil
+}
+
+// waitFailed settles the uncommitted suffix after its wait ended. A closed
+// connection has nobody left to confirm to.
+func (p *clusterPublishBurst) waitFailed(start int, err error) error {
+	if errors.Is(err, errCapacityWaitAborted) {
+		return nil
+	}
+	return p.finishRemaining(start, err)
+}
+
+// routeKind says where a burst goes.
+type routeKind uint8
+
+const (
+	routeOne     routeKind = iota // a single queue
+	routeNone                     // no queue: unroutable
+	routeFanout                   // several queues
+	routeSingles                  // headers exchange, routed per message
+	routeFailed                   // the route could not be read
+)
+
+type burstRoute struct {
+	kind    routeKind
+	target  clusterTarget
+	targets []clusterTarget
+	err     error
+}
+
+// routeBurst reads where items[start:] go, from the first item.
+func (p *clusterPublishBurst) routeBurst(start int) burstRoute {
+	if r := p.pre; r != nil && start == 0 {
+		p.pre = nil
+		return *r
+	}
+	routeCtx, cancelRoute := clusterContext()
+	defer cancelRoute()
+	first := p.items[start].message
+	if first.Exchange == "" {
+		if first.RoutingKey == "" {
+			return burstRoute{kind: routeNone}
+		}
+		return burstRoute{kind: routeOne, target: clusterTarget{Queue: first.RoutingKey}}
+	}
+	reply, err := p.broker.exchange(routeCtx, first.Exchange, clusterExchangeCommand{Kind: exchangeDescribe})
+	if err != nil {
+		return burstRoute{kind: routeFailed, err: err}
+	}
+	if reply.Exchange.Type == "headers" && !reply.Exchange.Internal {
+		return burstRoute{kind: routeSingles}
+	}
+	targets, err := routeClusterExchange(reply.Exchange, first.RoutingKey, first.Headers)
+	if err != nil {
+		return burstRoute{kind: routeFailed, err: err}
+	}
+	switch len(targets) {
+	case 0:
+		return burstRoute{kind: routeNone}
+	case 1:
+		return burstRoute{kind: routeOne, target: targets[0]}
+	}
+	return burstRoute{kind: routeFanout, targets: targets}
+}
+
+// submitRemaining makes one attempt for items[start:]. It reports how many
+// items committed and whether the rest should be submitted again.
+func (p *clusterPublishBurst) submitRemaining(start int, wait *capacityWaiter) (int, publishRetry, error) {
+	first := p.items[start].message
+	route := p.routeBurst(start)
+	switch route.kind {
+	case routeFailed:
+		return 0, retryNone, p.finishRemaining(start, route.err)
+	case routeSingles:
+		return 0, retryNone, p.flushSingles(start)
+	case routeNone:
+		return 0, retryNone, p.finishUnroutable(start)
+	case routeFanout:
+		return 0, retryNone, p.submitFanout(start, route.targets)
+	}
+	target := route.target
 
 	var records [clusterqueue.MaxPublishBatchMessages]clusterqueue.PublishRecord
-	for i, item := range p.items {
+	pending := p.items[start:]
+	for i, item := range pending {
 		records[i] = p.broker.publishRecord(item.header, item.message.Body)
 	}
-	wire, err := p.broker.submitPublishBatch(ctx, target, records[:len(p.items)])
+	res := p.submitTarget(target, records[:len(pending)], wait)
+	if res.published > 0 {
+		if err := p.finishCommitted(start, res.published, res.queue, res.depth); err != nil {
+			return res.published, retryNone, err
+		}
+	}
+	switch {
+	case res.abort:
+		return res.published, retryNone, nil
+	case res.fail != nil:
+		return res.published, retryNone, p.finishRemaining(start+res.published, res.fail)
+	case res.stale:
+		p.pruneStale(first.Exchange, target)
+		return res.published, retryNone, p.finishUnroutable(start + res.published)
+	}
+	return res.published, res.retry, nil
+}
+
+// targetResult is one attempt on one target. The first published items of the
+// attempt are stored. What happens to the rest depends on the other fields: fail
+// is their outcome, stale means the target no longer exists and the rest is
+// dropped, abort means the connection is closing and nobody is left to confirm
+// to, and retry asks for another attempt at the rest. queue and depth carry
+// the reply's depth when the reply is one the depth gate may use.
+type targetResult struct {
+	published int
+	queue     string
+	depth     clusterqueue.QueueInfo
+	retry     publishRetry
+	fail      error
+	stale     bool
+	abort     bool
+}
+
+func abortOr(err error) targetResult {
+	if errors.Is(err, errCapacityWaitAborted) {
+		return targetResult{abort: true}
+	}
+	return targetResult{fail: err}
+}
+
+// submitTarget makes one attempt to publish records, the burst's next items, to a
+// single target as one batch under its own tag. It settles nothing: the caller
+// confirms or nacks according to the result.
+func (p *clusterPublishBurst) submitTarget(target clusterTarget, records []clusterqueue.PublishRecord, wait *capacityWaiter) targetResult {
+	key := p.broker.capacityKey(target.Queue)
+	probe, err := p.broker.capacity.admit(wait, key)
 	if err != nil {
-		return p.finishRemaining(0, err)
+		return abortOr(err)
+	}
+	n := len(records)
+	started := time.Now()
+	ctx, cancel := clusterContext()
+	defer cancel()
+	tag := nextPublishTag(p.publisher, n)
+	wire, err := p.broker.submitPublishBatch(ctx, target, records, tag)
+	return p.targetOutcome(target, key, probe, tag, n, started, wire, err, wait)
+}
+
+// targetOutcome reads the answer to a batch of n records submitted under tag:
+// wire and err are what the submission returned. started is when it began.
+func (p *clusterPublishBurst) targetOutcome(target clusterTarget, key string, probe bool, tag clusterqueue.PublishTag, n int,
+	started time.Time, wire []byte, err error, wait *capacityWaiter) targetResult {
+	wait.reachedShard(err)
+	if err != nil {
+		if isBusy(err) {
+			p.broker.capacity.refused(key, probe)
+			return targetResult{retry: retryBusy}
+		}
+		p.broker.capacity.released(key, probe)
+		switch {
+		case tag.Tracked() && errors.Is(err, cluster.ErrUncertain):
+			return p.resolveUncertain(wait, target, tag, n)
+		case tag.Tracked() && errors.Is(err, cluster.ErrUnavailable):
+			if werr := wait.waitUnavailable(started); werr != nil {
+				if errors.Is(werr, errResolveBudgetSpent) {
+					return targetResult{fail: err}
+				}
+				return abortOr(werr)
+			}
+			return targetResult{retry: retryResolved}
+		}
+		return targetResult{fail: err}
 	}
 	result, err := clusterqueue.DecodeResponse(wire)
 	if err != nil {
-		return p.finishRemaining(0, err)
+		p.broker.capacity.released(key, probe)
+		return targetResult{fail: err}
 	}
 	outcome := result.Err()
 	switch {
-	case outcome == nil && result.Count == uint64(len(p.items)):
-	case (errors.Is(outcome, clusterqueue.ErrCapacity) || errors.Is(outcome, clusterqueue.ErrIDsExhausted)) && result.Count < uint64(len(p.items)):
+	case outcome == nil && result.Count == uint64(n):
+	case (errors.Is(outcome, clusterqueue.ErrCapacity) || errors.Is(outcome, clusterqueue.ErrIDsExhausted)) && result.Count < uint64(n):
 	case outcome != nil && result.Count == 0:
 	default:
-		return p.finishRemaining(0, fmt.Errorf("invalid cluster publish batch outcome (count %d)", result.Count))
+		p.broker.capacity.released(key, probe)
+		return targetResult{fail: fmt.Errorf("invalid cluster publish batch outcome (count %d)", result.Count)}
 	}
-	published := int(result.Count)
-	if err := p.finishCommitted(published); err != nil {
-		return err
+	res := targetResult{published: int(result.Count), queue: target.Queue, depth: result.Queue}
+	switch {
+	case errors.Is(outcome, clusterqueue.ErrCapacity):
+		p.broker.capacity.refused(key, probe)
+	case errors.Is(outcome, clusterqueue.ErrPublishOrder):
+		p.broker.capacity.released(key, probe)
+	default:
+		p.broker.capacity.accepted(key)
 	}
 	switch {
 	case outcome == nil:
-		return nil
 	case errors.Is(outcome, clusterqueue.ErrQueueNotFound), errors.Is(outcome, clusterqueue.ErrQueueIncarnation):
-		if first.Exchange != "" {
-			_, _ = p.broker.exchange(ctx, first.Exchange, clusterExchangeCommand{Kind: exchangePrune, Prune: []clusterTarget{target}})
-		}
-		return p.finishUnroutable()
+		res.stale = true
 	case errors.Is(outcome, clusterqueue.ErrCapacity):
-		if err := p.finish(published, broker.ErrMaxLengthExceeded); err != nil {
-			return err
-		}
-		// The failed record ended the committed prefix. Preserve the legacy
-		// opportunity for a smaller, unattempted message to fit.
-		return p.flushSingles(published + 1)
+		res.retry = retryCapacity
+	case errors.Is(outcome, clusterqueue.ErrPublishOrder):
+		// The batch's predecessor was not stored, so it marked nothing. The
+		// predecessor is settled first, so the batch goes again behind it.
+		res.retry = retryResolved
 	default:
-		return p.finishRemaining(published, outcome)
+		res.fail = outcome
 	}
+	return res
+}
+
+// pruneStale removes a binding whose queue incarnation is gone. It names the
+// exact incarnation, so a concurrent redeclaration is safe.
+func (p *clusterPublishBurst) pruneStale(exchange string, target clusterTarget) {
+	if exchange == "" {
+		return
+	}
+	ctx, cancel := clusterContext()
+	defer cancel()
+	_, _ = p.broker.exchange(ctx, exchange, clusterExchangeCommand{Kind: exchangePrune, Prune: []clusterTarget{target}})
+}
+
+// resolveUncertain settles an attempt of n items whose outcome is unknown. Its
+// fence reports which were stored, and a stored prefix counts as published. The
+// machine stores a prefix of a batch, so any other answer is a broken contract:
+// the prefix stands and the rest is unresolved. An unstored suffix is submitted
+// again under fresh sequences.
+func (p *clusterPublishBurst) resolveUncertain(wait *capacityWaiter, target clusterTarget, tag clusterqueue.PublishTag, n int) targetResult {
+	mask, err := p.broker.resolvePublishes(wait, target, tag, n)
+	if err != nil {
+		return abortOr(err)
+	}
+	stored := min(bits.TrailingZeros64(^mask), n)
+	switch {
+	case stored == n:
+		return targetResult{published: stored}
+	case mask>>stored != 0:
+		return targetResult{published: stored, fail: p.broker.unresolved()}
+	}
+	return targetResult{published: stored, retry: retryResolved}
 }

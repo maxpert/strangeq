@@ -1,6 +1,6 @@
 package broker
 
-// SQ-9 (W4) per-queue background reaper.
+// Per-queue background TTL reaper.
 //
 // One goroutine per queue with x-message-ttl, x-expires or reliable expiry
 // retries (started at declare/recovery, stopped when the queue's stopCh closes).
@@ -8,27 +8,27 @@ package broker
 // nearest deadline:
 //
 //   - TTL reaping (x-message-ttl queues, consumer-less only): expire ready
-//     messages whose effective deadline has passed — dead-lettering
-//     (reason=expired) through the frozen W3 seam or dropping. This is the
+//     messages whose effective deadline has passed, dead-lettering
+//     (reason=expired) through the frozen dead-letter seam or dropping. This is the
 //     "internally better than RabbitMQ" mid-queue expiry: with no consumer the
 //     tail cursor is static, so the reaper can expire a short-TTL message that
-//     sits BEHIND a longer-lived one, which RabbitMQ (head-only without a
-//     consumer) cannot. A queue WITH consumers is left to the delivery-time
+//     sits behind a longer-lived one, which RabbitMQ (head-only without a
+//     consumer) cannot. A queue with consumers is left to the delivery-time
 //     head-check (deliverMessage / GetMessageForGet); the reaper skips it, so
 //     the reaper and a live consumer never contend for the same queue except in
 //     the brief consumer-registration transition (bounded below).
 //
 //   - x-expires: auto-delete a queue after QueueExpires ms of no use (no
-//     consumers, no basic.get, no redeclare — all of which reset the idle clock
+//     consumers, no basic.get, no redeclare; each of these resets the idle clock
 //     via QueueState.MarkActivity).
 //
 // Reliable expiry first takes ownership through the tail cursor or requeue
 // ring. The best-effort path arbitrates at storage removal as described below.
 //
-// LINEARIZATION (best-effort reaper vs consumer Claim).
+// Linearization (best-effort reaper vs consumer Claim).
 // The reaper removes a ready message with the ring's Delete-returns-bool
 // (storage.AtomicRing.Delete via DeleteMessageIfPresent) and decrements depth
-// (ReapDrop) ONLY when it wins that CAS. The delivery head-check does the same.
+// (ReapDrop) only when it wins that CAS. The delivery head-check does the same.
 // Proof that at most one of {reaper drop, consumer claim} decrements depth per
 // tag:
 //
@@ -38,7 +38,7 @@ package broker
 //   2. For an expired ready tag, both the reaper and the head-check gate their
 //      ReapDrop on winning DeleteMessageIfPresent (a single ring-slot CAS with
 //      exactly one winner); for spilled tags the arbitration is
-//      DeleteMessageIfPresentDetailed's per-tag stripe (§8). The loser observes
+//      DeleteMessageIfPresentDetailed's per-tag stripe. The loser observes
 //      the tag already gone: a consumer
 //      that had claimed it off the tail then finds GetMessage empty → gap path
 //      (GapSkipAdvance, no depth change); the reaper simply skips. Hence exactly
@@ -49,12 +49,12 @@ package broker
 //      while it has zero registered consumers (queueHasConsumers), re-checked
 //      immediately before each ring removal. A consumer's Claim requires a
 //      registered consumer, whose registration increments the consumer set
-//      before its poll loop can Claim — so the reaper's "no consumers" +
+//      before its poll loop can Claim, so the reaper's "no consumers" +
 //      ring-CAS gate cannot coexist with a concurrent ClaimInflight for the same
 //      tag except within the sub-instruction window between the consumer-set
 //      re-check and the CAS, which is shorter than the goroutine scheduling a
 //      newly-registered consumer needs to reach Claim. This residual
-//      transition window is documented for W7; it can at worst produce a
+//      transition window is a known limitation; it can at worst produce a
 //      duplicate dead-letter (at-least-once, RabbitMQ-permitted), never a lost
 //      message or a permanent depth skew.
 
@@ -74,7 +74,7 @@ const (
 	reaperMaxInterval = 250 * time.Millisecond
 	// reaperBatchSize bounds how many ready tags one sweep inspects/reaps, so a
 	// deep consumer-less queue cannot make a single sweep unbounded (defended by
-	// the W0 many-TTL-queues sweep benchmark).
+	// the many-TTL-queues sweep benchmark).
 	reaperBatchSize = 512
 )
 
@@ -147,11 +147,11 @@ func (b *StorageBroker) reapSweep(name string, qs *QueueState) time.Duration {
 				// Idle long enough with no consumers: auto-delete and stop. The
 				// deletion closes stopCh, so reapLoop returns on its next select.
 				//
-				// Deleted BY INCARNATION, not by name. The idle decision just
+				// Deleted by incarnation, not by name. The idle decision just
 				// made is about the `qs` this sweep was handed, but every input
-				// to it — LastActivityMilli, queueHasConsumers — was read before
+				// to it (LastActivityMilli, queueHasConsumers) was read before
 				// this line. A queue.declare landing in that gap would make a
-				// plain DeleteQueue(name) destroy the SUCCESSOR: its record, its
+				// plain DeleteQueue(name) destroy the successor: its record, its
 				// ring and its bindings, annihilated on the strength of the
 				// predecessor's idle clock, after the broker had already
 				// confirmed the successor's durable publishes. Passing the
@@ -263,7 +263,7 @@ type reapExpiredTarget struct {
 }
 
 // reapTTLSweep inspects up to reaperBatchSize ready tags from the tail cursor,
-// dead-letters/drops the expired ones, and returns the earliest FUTURE deadline
+// dead-letters/drops the expired ones, and returns the earliest future deadline
 // seen (0 if none) so the caller can schedule the next wake. It holds no lock
 // across the dead-letter republish: it first snapshots the expired tags, then
 // republishes+removes each. It also advances the tail past leading gaps so
@@ -279,7 +279,7 @@ func (b *StorageBroker) reapTTLSweep(name string, qs *QueueState, p *QueuePolicy
 
 	var expired []reapExpiredTarget
 	for tag := tail; tag < end; tag++ {
-		// A PROBE, NOT A DELIVERY: the reaper walks every ready tag on
+		// A probe, not a delivery: the reaper walks every ready tag on
 		// every sweep, so a read that admitted what it read would fill the
 		// hot cache with messages that are about to be expired and would
 		// inflate the count the broker reports for the queue. The probe
@@ -304,7 +304,7 @@ func (b *StorageBroker) reapTTLSweep(name string, qs *QueueState, p *QueuePolicy
 	// no lock held. Depth is decremented only on winning the ring removal.
 	for i := range expired {
 		t := &expired[i]
-		// Re-check consumer-lessness BEFORE the dead-letter (not just before the
+		// Re-check consumer-lessness before the dead-letter (not just before the
 		// removal): if a consumer registered mid-sweep, back off entirely for the
 		// rest of this batch and let the delivery-time head-check own expiry for
 		// this queue. The head-check also dead-letters before it removes, so
@@ -318,7 +318,7 @@ func (b *StorageBroker) reapTTLSweep(name string, qs *QueueState, p *QueuePolicy
 		}
 		if b.deleteIfPresent(name, t.tag) {
 			qs.ReapDrop()
-			// SQ-11: the expired message left the ready set — account its bytes
+			// The expired message left the ready set: account its bytes
 			// when the queue enforces x-max-length-bytes, gated on the same
 			// ring-removal win as the `waiting` decrement so the byte counter
 			// never drifts up (which would spuriously reject/evict live messages).
@@ -338,7 +338,7 @@ func (b *StorageBroker) reapTTLSweep(name string, qs *QueueState, p *QueuePolicy
 		if b.queueHasConsumers(name) {
 			break
 		}
-		// A PROBE, NOT A DELIVERY: the tail-advance check asks only
+		// A probe, not a delivery: the tail-advance check asks only
 		// "is there still a message here?". It must not admit.
 		if msg, err := b.storage.GetMessage(name, t); err == nil && msg != nil {
 			break // present, non-reaped message at the head: stop advancing

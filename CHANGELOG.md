@@ -2,13 +2,119 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Raft journal engine and clustering.** A second storage engine that runs as a single
+  node (`cluster.local: true`) or as a Raft cluster. Queues are spread over a fixed set of
+  shards (32 by default), each with up to 3 voting replicas, and a shard keeps committing
+  while one replica is down. Clients connect to any broker. Start with one node and add
+  peers later, or start with up to three seed nodes. Peers authenticate with a shared
+  token, and traffic between hosts needs TLS. See [Clustering](docs/CLUSTERING.md).
+- `storage.durability: process` for a single Raft node. The broker doesn't sync to disk
+  before confirming, so a confirm survives a broker process crash while the OS stays up.
+  Adding peers switches the node to full durability for good.
+- Journal quota, `cluster.journal_quota_bytes` (default 8 GiB per node). As the journal
+  nears it, the broker raises the disk alarm and sends `connection.blocked`. When it's
+  full, publishers wait for space instead of getting nacks. Space is freed as messages
+  are acked, so a slow queue no longer keeps the whole journal alive.
+- At-least-once dead-lettering on the Raft journal for messages rejected or nacked with
+  `requeue=false`, on the same shard or across shards. See
+  [Dead-letter exchanges](docs/DEAD_LETTERING.md).
+- Publishes on the Raft journal are stored at most once per queue while the channel stays
+  open, across leader changes, lost replies and restarts. When the outcome of a publish
+  is unknown, the broker asks the shard what it stored, acks that, and resends the rest.
+- Memory and disk alarms are on by default on Raft brokers.
+- Management API and UI on Raft brokers. The Nodes screen and
+  `GET /api/strangeq/cluster` show cluster members and Raft groups, read-only.
+- A three-node demo under `src/amqp-go/examples/cluster-demo`.
+- perftest flags for the published benchmarks: `-queues`, `-dlx` with `-dlq-consumers`,
+  `-body random`, `-persistent`, `-fanout`, `-role`, `-queue-type`, `-autoack`,
+  `-multiack`, `-prefill` and `-rate`, plus exit codes. With `-dlx`, perftest checks that
+  every confirmed message reached a dead-letter queue exactly once.
+- `src/amqp-go/scripts/local_rabbitmq.sh` runs a Homebrew RabbitMQ 4.4 as one node
+  (classic queues) or a 3-node quorum cluster, with all state under one directory. It
+  mirrors the RabbitMQ settings of `cluster_compare.py` and never touches the default
+  Homebrew node.
+- `src/amqp-go/scripts/cluster_compare.py` runs RabbitMQ's Java PerfTest against both
+  brokers. See [the runner's guide](src/amqp-go/benchmark/CLUSTER_COMPARISON.md).
+- Experimental `cluster.experimental_*` options, off by default. See
+  [Experimental options](docs/CLUSTERING.md#experimental-options).
+
+### Changed
+
+- The Raft journal syncs the way RabbitMQ quorum queues do: `F_BARRIERFSYNC` on macOS
+  and `fdatasync` on Linux under `barrier`. `flush` issues `F_FULLFSYNC` on macOS.
+- Raft journal throughput is much higher. Publishes are pipelined per connection,
+  acks are batched, deliveries are pushed to consumers on clusters of 3 or more nodes,
+  fanout publishes are batched per queue, and committed entries are applied sooner. See
+  [Benchmarks](docs/BENCHMARKS.md) for current numbers.
+- On the Raft journal, a producer-only connection pauses while its queue holds 16,384
+  messages or 8 MiB and consumers are draining it, and resumes at half that, like
+  RabbitMQ's credit flow. Dead letters waiting to move count too, so publishers slow
+  down when dead-lettering falls behind. This keeps memory bounded under saturation.
+- Dead-lettering into a queue that has consumers no longer copies the message body.
+  A dead-letter queue with no consumers, or deeper than 4,096 messages, still gets
+  copies.
+- Several consumers calling `basic.consume` on a new queue at the same time all attach.
+  Before, some got `541 INTERNAL_ERROR`.
+- Queue and exchange declare, delete, purge and bind retry during a leader change
+  instead of closing the connection with 541.
+- A publish without confirms whose outcome can't be settled no longer closes the
+  connection with 541. It's logged and counted in
+  `amqp_publish_refused_total{reason="unresolved"}`. Confirm publishers still get a nack.
+- Acks or rejects for a cancelled consumer's deliveries are ignored instead of closing
+  the connection with 541.
+- Connections opened while 32 or more are already open use smaller buffers, which
+  lowers memory with many connections.
+
+### Fixed
+
+- Management login lockout now works as documented. The failed-login limit is checked
+  before the password. After `security.authfailurelimit` failures from a client, every
+  login from that client gets 429, with the right password or not, until its window
+  passes (`security.authfailurewindowms`, one minute when it's 0). This covers session
+  login and HTTP Basic. Before, a correct password still logged in during a lockout.
+  Each client's window starts at its own first failure, `Retry-After` is the seconds
+  left in it, and IPv6 clients are grouped by /64 like the AMQP listener. Lockout
+  refusals count in `amqp_management_rate_limited_total` (session login included) and
+  show as `amqp_management_auth_failures_total{reason="locked_out"}`.
+- Management health checks no longer always report ok. `disk-space` returns 503 while
+  the disk alarm (including the journal alarm) is active. `aliveness` returns 503 while
+  the AMQP listener is down. Any single check that fails returns 503.
+  `below-node-connection-limit` and `certificate-expiration` return 501 and are no
+  longer listed. The 501 reply for `ready-to-serve-clients` says to use `/api/health`.
+- `amqp_resource_alarm_active` kept its old value on brokers with more than 2,000
+  queues. It now updates on every poll.
+- Under a heavy backlog the connection reader could lose its place in the frame stream
+  and close producer connections with `frame exceeds frame-max`, leaving publishes
+  unconfirmed.
+- On the Raft journal, a node with `process` durability could corrupt its journal under
+  sustained load.
+- A follower that fell far behind could refuse the very acks that would free its journal
+  space, which stalled dead-lettering across the cluster. It now catches up from a
+  snapshot, and a node near its quota hands shard leadership to a node with room.
+- Dead-lettering could deadlock near the journal quota and stay stuck after a restart.
+- Dead-lettering on 3 nodes fell behind publishers and tripped the journal alarm.
+- Acks sent just before an unclean disconnect are committed instead of requeued.
+- Deleting a queue while a consumer read one of its messages after a restart could stop
+  that queue's shard.
+
+### Upgrade notes
+
+- The standalone engine's data format is unchanged. The Raft journal needs a fresh data
+  directory and doesn't import standalone data.
+- To upgrade a cluster, stop all brokers, upgrade, then start them. There's no rolling
+  upgrade, and no downgrade once upgraded: older builds refuse the data.
+- Keep broker clocks in sync with NTP. A broker whose clock runs far ahead can't settle
+  unknown publish outcomes until real time catches up, so those publishes are nacked.
+
 ## [0.15.0] - 2026-11-09
 
 ### Breaking changes
 
-This minor release removes the following exported symbols and configuration
-keys that were unused inside this module. They are removed rather than
-deprecated. External Go callers that reference them must migrate.
+This release removes exported Go symbols and configuration keys that nothing in the
+module used. They're removed, not deprecated, so Go code that imports them must be
+updated.
 
 **Removed exported symbols**
 
@@ -20,300 +126,388 @@ deprecated. External Go callers that reference them must migrate.
   `WithFileAuthentication`, `WithAuthorization`, `WithVirtualHost`,
   `WithAccessControl`, `WithAuthFailureLimit`, `WithTelemetry`, `WithDaemonize`,
   `WithProtocolLimits`, `WithCacheSize`, `WithMaxFiles`, `WithRetention`.
-  (`ConfigBuilder`, `NewConfigBuilder`, `FromConfig`, `Build`, `BuildUnsafe` and
-  the still-used setters remain.)
-- `protocol` AMQP method-ID constants: `ConnectionStart`, `ConnectionSecure`,
+  `ConfigBuilder`, `NewConfigBuilder`, `FromConfig`, `Build`, `BuildUnsafe` and the
+  other setters stay.
+- `protocol` method-ID constants: `ConnectionStart`, `ConnectionSecure`,
   `ConnectionTune`, `ChannelOpenOK`, `ExchangeDeclareOK`, `ExchangeDeleteOK`,
   `QueueDeclareOK`, `BasicQosOK`, `BasicConsumeOK`, `BasicReturn`, `BasicDeliver`,
   `BasicGetOK`, `BasicGetEmpty`, `BasicRecoverAsync`, `BasicRecoverOK`,
-  `ConfirmClass`, `ConfirmSelectOK`. (`BasicGet` is still used and remains, as do
-  the tx-class and other routed constants.)
+  `ConfirmClass`, `ConfirmSelectOK`. `BasicGet` and the `tx` constants stay.
 - `protocol`: `(*Frame).MarshalBinaryPooled`,
   `(*Connection).HasPendingConfirmNacks`, `EncodeHeaderFrameForChannel`,
   `FragmentBodyIntoFrames`, `NewTxSelectFrame`, `NewTxCommitFrame`,
-  `NewTxRollbackFrame`, `ParseTransactionMethod`. (The `NewTx*OKFrame`
-  constructors remain, and the legacy frame codecs are untouched.)
-- `server`: const `AMQPServer`; `(*Server).StartWithQuitChannel`;
+  `NewTxRollbackFrame`, `ParseTransactionMethod`. The `NewTx*OKFrame` constructors
+  stay.
+- `server`: the `AMQPServer` constant, `(*Server).StartWithQuitChannel`,
   `(*ServerBuilder).WithLogger`, `(*ServerBuilder).WithProtocolLimits`,
-  `(*ServerBuilder).WithConnectionHandler`; constants `RecoveryOutcomeBenign` and
-  `RecoveryOutcomeFatal` (`RecoveryOutcomeDegraded` remains).
-- `errors`: `ContentTooLarge`, `NoRoute`, `NoConsumers`. (The broker's separate
-  `broker.ErrNoRoute` sentinel is unaffected.)
+  `(*ServerBuilder).WithConnectionHandler`, and the `RecoveryOutcomeBenign` and
+  `RecoveryOutcomeFatal` constants. `RecoveryOutcomeDegraded` stays.
+- `errors`: `ContentTooLarge`, `NoRoute`, `NoConsumers`. `broker.ErrNoRoute` is
+  unaffected.
 
 **Removed configuration keys**
 
-- `storage.cachemb`, `storage.maxfiles`, `storage.retentionms`. These keys were
-  accepted and reflection-loaded but read by no engine path. They no longer bind
-  to a field and are reported as unknown keys at load.
+- `storage.cachemb`, `storage.maxfiles` and `storage.retentionms`. They were accepted
+  but had no effect. A config that sets them now gets an unknown-key report at load.
 
 ### Fixed
 
-- The production redelivery metric was permanently dark:
-  `server/builder.go` resolved the metrics collector only *after* wrapping the
-  concrete `*broker.StorageBroker` in `NewStorageBrokerAdapter`, so
-  `StorageBroker.SetMetricsCollector` was never called in the standard build and
-  `amqp_messages_redelivered_total` (and the management "Redelivered" health
-  tile) stayed at zero. The collector is now resolved once, before broker
-  construction, and wired to the concrete broker before it is wrapped.
-- Management SPA capability gates: a gated control (Create binding, Close
-  connection, delete binding) could stay permanently disabled when the
-  capabilities response arrived after the screen had already rendered —
-  `boot()` fired `loadVersion()` without awaiting it and nothing re-applied
-  the capability map to the rendered controls. A targeted re-render of the
-  `[data-cap]` controls now runs when capabilities arrive or change.
-- `AckCursor.OnPublish` was a load-then-store, so a concurrent lower-tag store
-  could clobber the delivery-tag frontier `Head()` that the queue reaper reads
-  as `t >= qs.Head()`. The frontier is now an atomic max (CAS loop); final
-  frontier regressed as far as 9,900 with 10,000 tags published.
+- `amqp_messages_redelivered_total` and the management UI's Redelivered tile always
+  read zero in the standard build. They now count redeliveries.
+- In the management UI, gated controls (Create binding, Close connection, delete
+  binding) could stay disabled for good if the user's capabilities loaded after the
+  screen rendered. They now update when capabilities arrive or change.
+- A race when several publishers wrote to the same queue at once could leave the
+  broker's record of the newest published delivery tag behind the real one.
 
 ### Changed
 
-- Raw-AMQP test harness: positive frame waits now wait on frame content over a
-  synchronous `net.Pipe` (the same `handleConnection` path as a socket) instead
-  of per-frame wall-clock caps; the only read bound is an env-tunable stall
-  guard (`SQ_WSB_FRAME_DEADLINE`, default 10 s) so a slow CI box can no longer
-  fail a test for being slow.
-- README performance table re-measured on the 0.15.0 build (default `barrier`
-  mode; 3-4 repetitions; paired where possible): StrangeQ stays ahead of
-  RabbitMQ 4.4 Classic on every workload with 12-79% less peak memory;
-  margins +47% / +85% / tie / +21% / +210% across the five workloads.
+- Raw-protocol tests no longer fail just because a CI host is slow. Frame reads are
+  bounded by one stall guard, `SQ_WSB_FRAME_DEADLINE` (default 10 s).
+- The README performance table was re-measured on 0.15.0 in the default `barrier`
+  mode. StrangeQ is ahead of RabbitMQ 4.4 classic queues on four of the five
+  workloads and ties on the fifth, with 12% to 79% less peak memory.
 
 ## [0.14.3] - 2026-11-09
 
 ### Fixed
-- `Server.Shutdown` could close a connection's socket with **no `connection.close`
-  frame at all**. The broker writes `connection.open-ok` inside
-  `processConnectionOpen` and marks the handshake complete only after that
-  returns, while a client's `Dial` returns the instant it *reads* `open-ok`. A
-  shutdown landing in that window treated the connection as still-handshaking and
-  just closed the socket, so the peer saw the connection die instead of the
-  promised `connection.close` **320 CONNECTION_FORCED** (the client library
-  reports `501 FRAME_ERROR` with `Server=false` for that case — which is how this
-  was found). A connection in that state is now given a bounded 500 ms grace to
-  finish the handshake and receives the 320 close the moment `connection.open`
-  lands; one that never reaches `connection.open` is still closed with the socket,
-  because a close frame is not protocol-legal before `connection.open`. The
-  shutdown stays bounded in both cases.
+
+- A broker shutting down while a client was finishing the connection handshake could
+  drop the socket without sending `connection.close`. Clients saw the connection die
+  (the client library reports `501 FRAME_ERROR`) instead of getting
+  `320 CONNECTION_FORCED`. The broker now gives such a connection up to 500 ms to
+  finish opening and then sends the 320 close. A connection that never sends
+  `connection.open` is still just closed, since AMQP doesn't allow a close frame
+  before that point. Shutdown time stays bounded either way.
 
 ## [0.14.2] - 2026-11-09
 
 ### Added
-- RabbitMQ-compatible transport/mechanism reporting on management
-  `/api/connections` objects:
-  - `secure` (and its legacy alias `ssl`) — `true` only when the accepted socket
-    is a `*tls.Conn` (the TLS listener), derived from the transport, never from
-    the SASL mechanism. A validated `PLAIN` mechanism over a plaintext socket is
-    **not** secure, and since `SASL EXTERNAL` is not accepted a non-TLS
-    connection can never report `secure=true`. These flags only report; TLS
-    support is unchanged.
-  - `auth_mechanism` — the SASL mechanism that actually authenticated the
-    connection (e.g. `"PLAIN"`), recorded only on a successful authentication.
-    It is empty when authentication is disabled (no SASL verification occurs) or
-    before the handshake completes, and is never set on a refused attempt.
-  - The connections screen shows a text-labelled `SSL` badge on secure rows
-    (state is not conveyed by colour alone) and the detail page adds `SSL`
-    Yes/No plus the `auth_mechanism` (em-dash when empty).
+
+- Management `/api/connections` objects report `secure` (with the legacy alias
+  `ssl`) and `auth_mechanism`, as RabbitMQ does. `secure` is `true` only for
+  connections accepted on the TLS listener, never because of the SASL mechanism, so
+  `PLAIN` over plain TCP reports `false`. `auth_mechanism` is the mechanism that
+  authenticated the connection, such as `PLAIN`. It's empty when authentication is
+  off or the handshake hasn't finished. These fields only report; TLS support is
+  unchanged.
+- The connections screen shows a labelled `SSL` badge on secure connections, and the
+  connection detail page shows SSL Yes/No and the auth mechanism.
 
 ## [0.14.1] - 2026-11-09
 
 ### Changed
-- Metrics-tab correctness, from a post-release review of the metric surface (see
-  [docs/METRICS.md](docs/METRICS.md)):
-  - Five families the broker actually emits no longer fall into the `Other`
-    catch-all (which is now reserved for genuinely unknown families):
-    `amqp_consumer_register_errors_total`, `amqp_deliveries_dropped_total`,
-    `amqp_deliveries_requeued_total`, `amqp_delivery_send_errors_total`,
-    `amqp_publish_refused_total`. A test now fails if any emitted family lands in
-    `Other`.
-  - The `Unroutable` tile is `warn`, not `bad`: a mandatory publish with no
-    matching binding is a normal caller outcome.
-  - The `WAL full flushes` tile is `bad` only in `barrier` durability mode, and
-    only for traffic-path flush sites. Under `storage.durability: flush` a full
-    flush per confirm is the configured behaviour, so it is informational there
-    (the durability mode is now passed to the UI; an absent or unrecognised mode
-    falls back to the strict `barrier` reading).
-- The tile outcome rule has four documented cases: the family is absent ⇒ `—`
-  with `not emitted by this broker`; the family is present ⇒ the number; the
-  family is present and a **filtered sum** (`sum(<family>{<label>…})`) matches no
-  series ⇒ `0`; and the family is present but any other selector form — a bare
-  name with a matcher, or `max(…)` with a matcher — matches no series ⇒ `—`
-  (no aggregate value is defined there, so that title applies to it too). A
-  malformed `=~`/`!~` pattern is never read as `0` — it degrades the tile to `—`
-  and names the offending pattern; a *valid* pattern that drops the whole
-  excluded domain is rejected by the static gate, not at runtime.
+
+- Management Metrics tab fixes (see [docs/METRICS.md](docs/METRICS.md)):
+  - `amqp_consumer_register_errors_total`, `amqp_deliveries_dropped_total`,
+    `amqp_deliveries_requeued_total`, `amqp_delivery_send_errors_total` and
+    `amqp_publish_refused_total` are shown in their own groups instead of `Other`.
+    `Other` is only for families the UI doesn't know.
+  - The `Unroutable` tile is a warning, not an error. A mandatory publish with no
+    matching binding is a normal outcome for the caller.
+  - The `WAL full flushes` tile is an error only under `barrier` durability. Under
+    `storage.durability: flush` a full flush per confirm is expected, so the tile is
+    informational.
+- Tile values follow documented rules: a family the broker doesn't emit shows a dash
+  with "not emitted by this broker", a filtered sum that matches no series shows `0`,
+  other selectors that match nothing show a dash, and a malformed `=~` or `!~`
+  pattern shows a dash naming the pattern instead of a misleading `0`.
 
 ### Fixed
-- `config.sample.yaml` and `interfaces/config.go` claimed all three
-  `storage.durability` values use fdatasync on Linux, "so any value is power-loss
-  safe". Only `barrier` and `flush` do; `none` issues no group-commit barrier and
-  is not power-loss safe.
-- The headless-browser test harness used a fixed 30 s per-tab deadline that flaked
-  under host CPU contention, and applied it only *after* tab creation. The bound
-  is now 90 s clamped to the go-test budget, covers tab setup as well, and names
-  the test, the stage and the bound on timeout. A setup that exceeds the bound
-  now fails instead of turning the suite green with every UI test skipped, and a
-  timed-out setup no longer leaks the browser's page target (which previously
-  left ~50% of attempts holding a renderer — the contention that caused the
-  timeouts in the first place).
+
+- `config.sample.yaml` and the config docs claimed every `storage.durability` value
+  syncs with `fdatasync` on Linux and is safe against power loss. Only `barrier` and
+  `flush` are. `none` doesn't sync.
+- The management UI browser tests timed out under CPU load and could pass with every
+  UI test skipped. They now allow up to 90 s per tab, fail with the test name and
+  stage on timeout, and clean up the browser page after a timed-out setup.
 
 ## [0.14.0] - 2026-11-08
 
 ### Added
-- Management **control plane**: an optional RabbitMQ-4.4-management-subset REST API and an
-  embedded single-binary web UI (assets `go:embed`-ed; no separate folder, build step, or
-  CDN). Off by default and loopback-only by default; enabled with `--management` /
-  `management.enabled`. It has a two-gate auth model (a capability gate plus a per-resource
-  vhost gate, deny-by-default, tags→capabilities), server-side sessions with CSRF
-  protection, loopback/host ACLs, fixed-window rate limits, and a startup refusal matrix
-  that refuses unsafe `management.authentication` combinations. See
+
+- Management API and web UI: a subset of the RabbitMQ 4.4 management REST API plus a
+  web UI built into the binary, with nothing extra to install or serve. It's off by
+  default and listens on loopback only. Turn it on with `--management` or
+  `management.enabled`. Access is deny-by-default, checked per user tag and per
+  vhost, with server-side sessions, CSRF protection, host ACLs and rate limits. The
+  broker refuses to start with unsafe `management.authentication` settings. See
   [docs/MANAGEMENT.md](docs/MANAGEMENT.md).
-- Management UI **Metrics** tab (`/metrics`): the SPA renders the broker's
-  Prometheus matrix — a 45-tile vital-stats panel, a grouped and searchable
-  family list, and a raw-text view — from a new same-origin, auth-gated
-  `GET /api/metrics` on the management listener. It re-serves the same process
-  registry the telemetry `/metrics` endpoint exposes, so the two never drift.
-  No new config key; when telemetry is disabled the route answers `501` and the
-  screen shows a truthful notice. The telemetry listener, CORS and the CSP
-  (`connect-src 'self'`) are unchanged.
-- Telemetry **broker outage families**: recovery faults/discards/duration/messages
-  recovered, WAL and segment durability failures, publish refusal, consumer-registration
-  errors, depth-gate/reader-pause back-pressure, deliveries requeued/dropped,
-  connections-closed-by-cause, shutdown result/duration, resource-alarm trips, and
-  recovered panics — every label domain a closed enum. The full `amqp_*` set is pinned by
-  a golden inventory test and documented in [docs/METRICS.md](docs/METRICS.md).
-- `--management`, `--management-address`, and `--management-port` flags.
+- A Metrics tab in the management UI with 45 summary tiles, a searchable list of
+  metric families and a raw text view. It reads a new authenticated
+  `GET /api/metrics` on the management listener, which serves the same data as the
+  telemetry `/metrics` endpoint. With telemetry off, the route returns `501` and the
+  tab says so. No new config keys.
+- Telemetry metrics for broker failures and back-pressure: recovery faults, discards,
+  duration and messages recovered, WAL and segment durability failures, refused
+  publishes, consumer registration errors, publisher pauses, requeued and dropped
+  deliveries, connections closed by cause, shutdown result and duration, resource
+  alarm trips, and recovered panics. Every label has a fixed set of values. The full
+  list is in [docs/METRICS.md](docs/METRICS.md).
+- `--management`, `--management-address` and `--management-port` flags.
 
 ### Changed
-- `amqp_wal_settle_drained_total` is renamed `amqp_wal_settle_drained`: it is a
-  gauge, not a counter, so the `_total` suffix was wrong. Update any dashboard or
-  alert referring to the old name.
+
+- `amqp_wal_settle_drained_total` is renamed `amqp_wal_settle_drained`, since it's a
+  gauge, not a counter. Update dashboards and alerts that use the old name.
 
 ### Fixed
-- `amqp_message_delivery_duration_seconds` was never observed — its only producer
-  sat on a code path no delivery took. Both batched delivery writers now time the
-  batch write.
-- `amqp_channels_total` leaked on connection teardown while channels were still
-  open; the teardown path now records each channel close.
-- A batched `basic.ack`/`basic.nack` with `multiple=true` counted a single settled
-  delivery instead of every delivery it settled.
-- `amqp_consumers_total` stayed stale when a channel was closed without the
-  connection being closed.
-- Deleting a queue did not reclaim its segment or hot-cache per-queue series, so
-  the metric surface grew without bound.
-- Exclusive-queue teardown did not increment `amqp_queues_deleted_total`.
-- Messages published through the management API were not counted in
+
+- `amqp_message_delivery_duration_seconds` was never recorded. It now times each
+  delivery batch write.
+- `amqp_channels_total` stayed high when a connection closed with channels still
+  open.
+- `basic.ack` or `basic.nack` with `multiple=true` counted one settled delivery
+  instead of all of them.
+- `amqp_consumers_total` didn't drop when a channel closed without its connection.
+- Deleting a queue left its per-queue metric series behind, so the series count grew
+  without bound.
+- Deleting an exclusive queue on disconnect didn't increment
+  `amqp_queues_deleted_total`.
+- Messages published through the management API weren't counted in
   `amqp_messages_published_total`.
-- The bundled Grafana dashboard queried `amqp_messages_dropped_total`, a family the
-  broker never writes; the panel now uses `amqp_deliveries_dropped_total` and
-  `amqp_publish_refused_total`. New repo gates parse every dashboard expression
-  against the metric inventory, and every VITALS tile selector too.
-- The `Management 5xx` tile selected `status_class="5xx"`, a label value that can
-  never occur (the class is the bare digit), so the tile was permanently `—`.
-- The AMQP handshake wrote `conn.Username`/`conn.Vhost` after the connection was published
-  into the registry and outside `Server.Mutex`, racing the management read path (which
-  reads them under `Mutex.RLock`). The handshake assignments now hold `Server.Mutex`, and
-  the management connection-close path reads the username inside its `RLock` window.
-- A binding was counted as removed even when `DeleteBinding`/`DeleteExchangeBinding`
-  returned an error, so `object_totals.bindings` could fall below `len(ListBindings())`.
-  Only a successful delete now contributes to the binding delta.
-- The management `POST /api/exchanges/{vhost}/{name}/publish` endpoint now applies the full
-  `basic.properties` set, so `properties.delivery_mode: 2` produces a persistent message that
-  survives a restart (previously transient even on a durable queue); the raw properties map is
-  no longer copied into message headers.
-- Management requests refused before routing (the in-flight shed-load 503) are now counted in
-  `amqp_management_requests_total` under `status_class="5"` with the bounded `pre_route`
-  endpoint, instead of being invisible to the counter.
-- A delivery drained into the fan-in extras slice whose consumer had been removed is now
-  counted as `amqp_deliveries_dropped_total{reason="consumer_removed"}` rather than dropped
-  silently.
+- The bundled Grafana dashboard queried `amqp_messages_dropped_total`, which the
+  broker never emits. The panel now uses `amqp_deliveries_dropped_total` and
+  `amqp_publish_refused_total`.
+- The `Management 5xx` tile never showed a value because it matched the wrong
+  `status_class` label value.
+- A data race between the AMQP handshake setting a connection's user and vhost and
+  the management API reading them.
+- The management binding count could drop below the real number of bindings when a
+  binding delete failed.
+- `POST /api/exchanges/{vhost}/{name}/publish` now applies all `properties`, so
+  `delivery_mode: 2` makes the message persistent. Before, messages published this
+  way were transient even on durable queues, and the properties were copied into the
+  message headers.
+- Management requests rejected with 503 under load are now counted in
+  `amqp_management_requests_total` (`status_class="5"`, endpoint `pre_route`).
+- A delivery dropped because its consumer was removed is now counted in
+  `amqp_deliveries_dropped_total{reason="consumer_removed"}`.
+
+## [0.13.0] - 2026-11-08
+
+### Changed
+
+- `storage.durability` (`none`, `barrier` or `flush`) replaces `storage.fsync` and
+  `storage.crash_model`. `barrier` is the default. On macOS it syncs confirms with
+  `F_BARRIERFSYNC`, which survives a process or OS crash and is much faster than a full
+  drive-cache flush. `flush` keeps `F_FULLFSYNC` for power-loss safety. `none` skips the
+  sync. On Linux `barrier` and `flush` both use `fdatasync`.
+- A config that still sets `storage.fsync` or `storage.crash_model` fails at startup
+  with a message naming the `storage.durability` value to use instead.
+- Faster durable publishing: reclaimed WAL files are deleted outside the index locks
+  and the next WAL file is opened ahead of time.
 
 ## [0.12.0] - 2026-11-07
 
 ### Changed
-- Build and release toolchain is Go 1.27.3: `go.mod` (both modules), all four
-  CI `setup-go` steps, the Dockerfile and the docs moved together.
-- The default listener now binds `127.0.0.1:5672` instead of all interfaces. Use
-  `network.address` (or `AMQP_NETWORK_ADDRESS`) to expose the broker, and read
-  the startup security warnings before doing so.
-- `AMQP_*` environment variables always apply, with or without `--config`;
-  precedence is defaults → file → environment → explicitly set flags.
-- Config files are layered onto the defaults, so a minimal file (for example
-  only `storage.path`) no longer fails validation. Snake_case keys are accepted.
-- `network.port` is honoured: it rewrites the port in `network.address` and a
-  conflicting pair is rejected with an explicit error.
-- The `authmechanisms` list is authoritative. A list without `PLAIN` no longer
-  silently offers PLAIN; unknown names are reported at startup.
-- Telemetry defaults to loopback (`127.0.0.1`) and pprof is opt-in.
-- The shipped sample config's `engine.walcleanupcheckintervalms` is 1000 ms,
-  matching the code default. The reclaimed files' inventory is a memory bound,
-  so a slow reclaim retains more resident memory.
+
+- Builds and releases use Go 1.27.3, including CI and the Dockerfile.
+- The default listener binds `127.0.0.1:5672` instead of all interfaces. Set
+  `network.address` (or `AMQP_NETWORK_ADDRESS`) to expose the broker, and read the
+  startup security warnings before you do.
+- `AMQP_*` environment variables always apply, with or without `--config`. Precedence
+  is defaults, then the config file, then the environment, then flags you set
+  explicitly.
+- Config files are layered onto the defaults, so a minimal file (for example only
+  `storage.path`) no longer fails validation. Snake_case keys are accepted.
+- `network.port` is honoured. It replaces the port in `network.address`, and a
+  conflicting pair is rejected with a clear error.
+- `security.authmechanisms` is authoritative. A list without `PLAIN` no longer offers
+  PLAIN anyway, and unknown names are reported at startup.
+- Telemetry listens on loopback (`127.0.0.1`) by default, and pprof is opt-in.
+- The sample config sets `engine.walcleanupcheckintervalms` to 1000 ms, the same as
+  the code default. Slower WAL cleanup holds more memory.
 
 ### Added
-- Connection access control: `allowedhosts`/`blockedhosts` (IP, CIDR, or
-  `localhost`) and `allowedusers`/`blockedusers`, plus per-peer failed-auth
-  limiting (`authfailurelimit`, `authfailurewindowms`).
-- `--telemetry-address`, `--enable-pprof`, and `--healthcheck` flags.
-- `/health` is now a readiness probe (503 until recovery and listener bind,
-  503 during shutdown) and reports resource alarms without leaving rotation.
-- Version, commit, and build date are stamped through every build path and
-  shown by `--version`.
-- Prometheus metrics for auth failures, resource alarms, build info, and
-  queue ready depth.
-- systemd unit, environment example, shipped config, smoke script, Dockerfile,
-  and `.dockerignore`.
+
+- Connection access control: `security.allowedhosts` and `security.blockedhosts` (IP,
+  CIDR or `localhost`), `security.allowedusers` and `security.blockedusers`, and a
+  per-client limit on failed logins (`security.authfailurelimit`,
+  `security.authfailurewindowms`).
+- `--telemetry-address`, `--enable-pprof` and `--healthcheck` flags.
+- `/health` is a readiness probe. It returns 503 until recovery finishes and the
+  listener is bound, and again during shutdown. It reports resource alarms without
+  taking the broker out of rotation.
+- Version, commit and build date are stamped into every build and shown by
+  `--version`.
+- Prometheus metrics for auth failures, resource alarms, build info and queue ready
+  depth.
+- A Dockerfile and `.dockerignore`, an environment file example, a shipped config and
+  a systemd smoke test script. The systemd unit was updated to match.
 
 ### Fixed
-- CI is green again: four `basic.get` tests asserted cross-connection visibility
-  of a fire-and-forget publish, which AMQP does not guarantee, and a gated WAL
-  fsync parked the commit loop while broker teardown joined it, turning a 30 s
-  assertion failure into a 10-minute package timeout. The test step now carries
-  an explicit 25-minute timeout and `setup-go` is given the module path so its
-  Go cache key resolves.
-- `--telemetry-port` and `--tls-*` flags no longer override config with their
-  defaults when the operator did not pass them.
-- Unknown usernames no longer return measurably faster than wrong passwords.
-- Crash/stress scripts use real flags, free ports, and readiness checks, and
-  only stop the broker they started.
-- `--version` reports the stamped version instead of a hard-coded constant.
-- WAL fsync on macOS issues `F_FULLFSYNC` through a preemptible path, so the
-  committer's OS thread no longer pins a Go P for the whole drive-cache flush.
-- With `storage.fsync: false`, the WAL directory fsync is skipped: a
-  no-fsync run no longer pays a directory barrier whose contents it never
-  promised to make durable (transactions still fsync unconditionally).
-- WAL bookkeeping is bounded by the in-flight (not-yet-acknowledged) set, and
-  the WAL index shard maps shrink once the unacked set drains, cutting peak
-  RSS on the 1 KiB workloads.
 
-## [0.1.0] - TBD
+- `--telemetry-port` and `--tls-*` flags no longer override the config file with
+  their defaults when you don't pass them.
+- A login with an unknown username no longer fails measurably faster than one with a
+  wrong password.
+- The crash and stress scripts use real flags, free ports and readiness checks, and
+  only stop the broker they started.
+- `--version` reports the stamped version instead of a hard-coded one.
+- On macOS, a full drive-cache flush no longer blocks other broker work while it runs.
+- With `storage.fsync: false`, the broker no longer syncs the WAL directory.
+  Transactions still sync.
+- WAL bookkeeping grows only with unacknowledged messages and shrinks once they're
+  acked, which lowers peak memory on the 1 KiB workloads.
+- Flaky CI tests: some `basic.get` tests assumed a publish on one connection is
+  visible on another right away, which AMQP doesn't promise, and one test could hang
+  for 10 minutes on shutdown.
+
+## [0.11.0] - 2026-10-25
 
 ### Added
-- Full AMQP 0.9.1 protocol implementation
-- Exchange types: direct, fanout, topic, headers
-- Exchange-to-exchange bindings with cycle detection
-- Three-tier storage architecture (in-memory hot cache, WAL, segments)
-- Persistent and non-persistent messages with crash recovery
-- TLS/SSL encryption with mutual TLS support
-- SASL authentication (PLAIN, ANONYMOUS)
-- Per-vhost authorization (RabbitMQ-style configure/write/read permissions)
-- Publisher confirms (`confirm.select`)
-- Transactions (`tx.select` / `tx.commit` / `tx.rollback`)
-- `basic.get`, `basic.return`, `basic.recover`
-- Message and queue TTL (`x-message-ttl`, per-message `expiration`, `x-expires`)
-- Dead-letter exchanges with full `x-death` / `x-first-death-*` headers
-- Queue length limits (`x-max-length`, `x-max-length-bytes`, `x-overflow`)
-- Resource alarms (memory and disk watermarks, `connection.blocked`/`unblocked`)
-- Prometheus metrics and pprof profiling
-- Lock-free per-queue ring buffer with per-slot CAS
-- Batch TCP writes and ACK offloading
-- Vectored delivery for large messages (writev)
 
-### Performance
-- See the [benchmark guide](src/amqp-go/benchmark/README.md) for current
-  measurement and reproduction instructions. The figures below record the
-  historical comparison at the time of this entry.
-- Headline (shipped `fsync:on` mode): wins on the 1 KiB workloads and on peak
-  RSS; the 64 KiB `fsync:on` rows remain losses against RabbitMQ's
-  best-measured configuration (F3 0.81x, F4 0.87x).
+- Message and queue TTL (`x-message-ttl`, per-message `expiration`, `x-expires`).
+- Dead-letter exchanges with `x-death` headers, for rejected, nacked and expired
+  messages.
+- Queue length limits (`x-max-length`, `x-max-length-bytes`) with `x-overflow`.
+- Memory and disk resource alarms that block publishers with `connection.blocked`.
+- Publisher confirms, exchange-to-exchange bindings, `basic.get`, `basic.return`,
+  `basic.recover`, `queue.purge` and `channel.flow`.
+- Topic exchange `*` and `#` wildcards, and headers exchange `x-match: any`.
+- Passive `queue.declare` and `exchange.declare`.
+- `server.maxqueues` and `server.maxexchanges` limits.
+- `cmd/perftest`, a load generator for benchmarks.
+
+### Changed
+
+- Faster durable publishing: the WAL commits in a pipeline, publisher confirms are
+  batched into `multiple=true` acks, and a large body published to several queues is
+  stored once.
+- Publishers share a bounded, fair budget for message bytes in flight, and a slow
+  broker pushes back over TCP instead of buffering without limit.
+- A channel error closes only that channel, not the connection.
+- SIGTERM triggers a graceful shutdown.
+
+### Fixed
+
+- Wire compatibility with RabbitMQ clients: the `exchange.unbind-ok` method ID, bit
+  fields in seven client methods, argument-aware `queue.unbind`, frame-max accounting
+  and content-header validation.
+- Redeclaring a queue or exchange checks equivalence the way RabbitMQ does.
+- The WAL repairs partial writes and failed syncs, and recovery keeps one copy of a
+  message found in several segments.
+
+## [0.10.0] - 2026-07-02
+
+### Added
+
+- TLS listener with optional mutual TLS (`--tls`, `--tls-cert`, `--tls-key`,
+  `--tls-ca`).
+- Authorization with RabbitMQ-style configure, write and read permissions per vhost,
+  checked on every AMQP operation.
+- WAL checkpointing into segments, and time-based WAL retention.
+
+### Changed
+
+- Lower memory and faster delivery: no global publish lock, cached WAL file handles
+  and pooled buffers.
+- `engine` settings reach the WAL and segment storage.
+
+### Fixed
+
+- Messages in flight to a cancelled consumer are requeued.
+- CRC verification and several data races in storage.
+
+## [0.9.1] - 2025-11-05
+
+### Fixed
+
+- The release workflow packaged the config file under the wrong name.
+
+## [0.9.0] - 2025-11-05
+
+### Added
+
+- A new storage layer (in-memory cache, WAL and segments) configured in YAML, with
+  cached metadata.
+- Frame fragmentation for large messages, following AMQP 0.9.1 `frame-max`.
+- More Prometheus metrics, plus a Prometheus and Grafana monitoring stack.
+- A RabbitMQ-style performance benchmark suite.
+
+### Changed
+
+- Higher consumer delivery throughput and fewer allocations.
+
+### Fixed
+
+- Data races on connection state.
+
+## [0.2.0] - 2025-10-30
+
+### Added
+
+- Release archives (`.tar.gz`) include the sample config and docs.
+
+### Changed
+
+- Reorganized the documentation.
+
+## [0.1.7] - 2025-10-30
+
+### Added
+
+- Release archives (`.tar.gz`) with the sample config and docs.
+
+## [0.1.6] - 2025-10-30
+
+### Changed
+
+- Dropped Windows builds. Release builds target Linux and macOS.
+
+### Fixed
+
+- Daemon mode uses `golang.org/x/sys/unix`, so release builds compile for every
+  target.
+
+## [0.1.5] - 2025-10-30
+
+### Fixed
+
+- Removed the Docker job from the release workflow, which failed validation.
+
+## [0.1.4] - 2025-10-30
+
+### Fixed
+
+- The test workflow no longer compiles the examples directory, which broke CI.
+
+## [0.1.3] - 2025-10-30
+
+### Fixed
+
+- The release workflow now runs for releases published in the GitHub UI and for pushed
+  `v*` tags, so binaries get uploaded.
+
+## [0.1.2] - 2025-10-30
+
+### Fixed
+
+- CI lints with the standard Go tools instead of golangci-lint, which didn't support
+  Go 1.25.1, and skips examples and test data.
+
+## [0.1.1] - 2025-10-30
+
+### Fixed
+
+- `go vet` errors from copying mutexes.
+
+## [0.1.0] - 2025-10-30
+
+### Added
+
+- AMQP 0.9.1 server with the connection, channel, exchange, queue, basic and tx
+  method classes.
+- Direct, fanout, topic and headers exchanges.
+- Durable exchanges and queues and persistent messages, stored in BadgerDB and
+  recovered on startup. An in-memory backend is also available.
+- `basic.qos`, `basic.get`, `basic.ack`, `basic.nack` and `basic.reject`.
+- Transactions (`tx.select`, `tx.commit`, `tx.rollback`).
+- SASL `PLAIN` and `ANONYMOUS` authentication with a file-based user store.
+- Prometheus metrics.
+- JSON config file, command-line flags, and a Unix daemon mode.
+- A systemd unit and a multi-platform release workflow.
 
 [Unreleased]: https://github.com/maxpert/strangeq/compare/v0.15.0...HEAD
 [0.15.0]: https://github.com/maxpert/strangeq/releases/tag/v0.15.0
@@ -321,5 +515,18 @@ deprecated. External Go callers that reference them must migrate.
 [0.14.2]: https://github.com/maxpert/strangeq/releases/tag/v0.14.2
 [0.14.1]: https://github.com/maxpert/strangeq/releases/tag/v0.14.1
 [0.14.0]: https://github.com/maxpert/strangeq/releases/tag/v0.14.0
+[0.13.0]: https://github.com/maxpert/strangeq/releases/tag/v0.13.0
 [0.12.0]: https://github.com/maxpert/strangeq/releases/tag/v0.12.0
+[0.11.0]: https://github.com/maxpert/strangeq/releases/tag/v0.11.0
+[0.10.0]: https://github.com/maxpert/strangeq/releases/tag/v0.10.0
+[0.9.1]: https://github.com/maxpert/strangeq/releases/tag/v0.9.1
+[0.9.0]: https://github.com/maxpert/strangeq/releases/tag/v0.9.0
+[0.2.0]: https://github.com/maxpert/strangeq/releases/tag/v0.2.0
+[0.1.7]: https://github.com/maxpert/strangeq/releases/tag/v0.1.7
+[0.1.6]: https://github.com/maxpert/strangeq/releases/tag/v0.1.6
+[0.1.5]: https://github.com/maxpert/strangeq/releases/tag/v0.1.5
+[0.1.4]: https://github.com/maxpert/strangeq/releases/tag/v0.1.4
+[0.1.3]: https://github.com/maxpert/strangeq/releases/tag/v0.1.3
+[0.1.2]: https://github.com/maxpert/strangeq/releases/tag/v0.1.2
+[0.1.1]: https://github.com/maxpert/strangeq/releases/tag/v0.1.1
 [0.1.0]: https://github.com/maxpert/strangeq/releases/tag/v0.1.0

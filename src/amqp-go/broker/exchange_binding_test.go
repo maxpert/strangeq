@@ -68,7 +68,7 @@ func TestBindExchange_SourceNotFound(t *testing.T) {
 
 	err := broker.BindExchange("dst", "nonexistent", "key", nil)
 	require.Error(t, err)
-	// WS-D sentinel hygiene: RabbitMQ-shaped "no exchange '<x>' in vhost '/'".
+	// Sentinel hygiene: RabbitMQ-shaped "no exchange '<x>' in vhost '/'".
 	assert.Contains(t, err.Error(), "no exchange 'nonexistent'")
 	assert.ErrorIs(t, err, interfaces.ErrExchangeNotFound)
 }
@@ -81,7 +81,7 @@ func TestBindExchange_DestinationNotFound(t *testing.T) {
 
 	err := broker.BindExchange("nonexistent", "src", "key", nil)
 	require.Error(t, err)
-	// WS-D sentinel hygiene: RabbitMQ-shaped "no exchange '<x>' in vhost '/'".
+	// Sentinel hygiene: RabbitMQ-shaped "no exchange '<x>' in vhost '/'".
 	assert.Contains(t, err.Error(), "no exchange 'nonexistent'")
 	assert.ErrorIs(t, err, interfaces.ErrExchangeNotFound)
 }

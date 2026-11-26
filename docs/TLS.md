@@ -4,6 +4,12 @@ StrangeQ supports TLS for AMQP client connections (`amqps://`). TLS replaces
 the plaintext listener on the configured address. It does not create a second
 listener or change the port automatically.
 
+Client TLS works the same in standalone, single-node Raft and cluster mode. Two
+other listeners have their own TLS settings: broker-to-broker peer traffic
+(`cluster.peer_cert_file`, `cluster.peer_key_file`, `cluster.peer_ca_file`, see
+[Clustering](CLUSTERING.md)) and the management API (`management.tls.*`,
+see [Management](MANAGEMENT.md)).
+
 ## Quick Start
 
 This development example uses a self-signed certificate and the standard TLS

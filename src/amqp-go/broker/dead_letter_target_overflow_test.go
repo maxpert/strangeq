@@ -7,11 +7,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Bug#3 — republishToTargets must honor the TARGET queue's own x-max-length /
+// republishToTargets must honor the target queue's own x-max-length /
 // x-overflow on the dead-letter republish path (RabbitMQ applies the target's
 // overflow policy to a dead-lettered message, so the target never overshoots its
-// configured cap). Previously the seam gated only on the ring backpressure
-// high-water mark, so a dead-letter into a full target overshot the cap.
+// configured cap). Gating only on the ring backpressure high-water mark would
+// let a dead-letter into a full target overshoot the cap.
 
 // declareTargetOverflow declares a direct DLX, one target queue bound on
 // "dead" carrying its own overflow args, and a source queue dead-lettering to
@@ -42,9 +42,9 @@ func deadLetterBody(t *testing.T, b *StorageBroker, p *QueuePolicy, body string)
 }
 
 // TestDeadLetterIntoFullTarget_DropHeadStaysAtCap verifies a drop-head target
-// stays AT its x-max-length on the DLX republish path: dead-lettering a second
+// stays at its x-max-length on the DLX republish path: dead-lettering a second
 // message into a full (cap-1) target evicts the target's oldest and keeps the
-// newest — depth 1, not the previous overshoot to depth 2.
+// newest, leaving depth 1 instead of the previous overshoot to depth 2.
 func TestDeadLetterIntoFullTarget_DropHeadStaysAtCap(t *testing.T) {
 	b, cleanup := createTestBroker(t)
 	defer cleanup()
@@ -53,7 +53,7 @@ func TestDeadLetterIntoFullTarget_DropHeadStaysAtCap(t *testing.T) {
 		"x-max-length": int64(1), "x-overflow": "drop-head",
 	})
 
-	// First dead-letter into the empty target: accepted, target now AT its cap.
+	// First dead-letter into the empty target: accepted, target now at its cap.
 	deadLetterBody(t, b, p, "old")
 	require.Equal(t, int64(1), dlq.WaitingCount())
 
@@ -90,7 +90,7 @@ func TestDeadLetterIntoFullTarget_DropHeadBytesStaysAtCap(t *testing.T) {
 }
 
 // TestDeadLetterIntoFullTarget_RejectPublishDropsIncoming verifies a
-// reject-publish target refuses the incoming dead-letter when it is AT-OR-OVER
+// reject-publish target refuses the incoming dead-letter when it is at-or-over
 // its limit: the target keeps what it holds (the dead-letter is dropped, since a
 // system dead-letter cannot be nacked to a publisher), and the drop is observable
 // via the shared metrics hook.
@@ -105,12 +105,12 @@ func TestDeadLetterIntoFullTarget_RejectPublishDropsIncoming(t *testing.T) {
 		"x-max-length": int64(1), "x-overflow": "reject-publish",
 	})
 
-	// First dead-letter: accepted, target now AT its cap.
+	// First dead-letter: accepted, target now at its cap.
 	deadLetterBody(t, b, p, "keep")
 	require.Equal(t, int64(1), dlq.WaitingCount())
 	require.Equal(t, int64(0), coll.dropped.Load())
 
-	// Second dead-letter into the AT-cap reject-publish target: dropped. The
+	// Second dead-letter into the at-cap reject-publish target: dropped. The
 	// target still holds only the first message.
 	deadLetterBody(t, b, p, "dropped")
 	require.Equal(t, int64(1), dlq.WaitingCount(),
@@ -122,7 +122,7 @@ func TestDeadLetterIntoFullTarget_RejectPublishDropsIncoming(t *testing.T) {
 }
 
 // TestDeadLetterIntoFullTarget_DropHeadChainsToTargetDLX proves the recursive
-// dead-letter path is deadlock-free: when the drop-head target ITSELF has a DLX,
+// dead-letter path is deadlock-free: when the drop-head target itself has a DLX,
 // evicting its head dead-letters (reason=maxlen) through the same seam. No lock
 // is held across the recursive republish, and cycle detection admits the second-
 // level target (a different queue name), so the evicted message lands there.

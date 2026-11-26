@@ -1,0 +1,357 @@
+package clusterraft
+
+import (
+	"fmt"
+	"math"
+	"time"
+
+	pb "go.etcd.io/raft/v3/raftpb"
+)
+
+// journalQuotaReserve is the slice of the quota kept for commands that free
+// space. Publishes back off before it is touched.
+func journalQuotaReserve(limit int64) int64 {
+	return max(int64(64<<20), limit/32)
+}
+
+// journalPressureReserve is how far below the limit, past the frame headroom,
+// publishes park: the reserve and a quarter of it more. Dead-letter moves get
+// the half of the reserve between the pressure line and boundedCeiling,
+// enough to move every 64 KiB message a quota of 1-8 GiB holds without
+// waiting for a reclaim.
+func journalPressureReserve(limit int64) int64 {
+	reserve := journalQuotaReserve(limit)
+	return reserve + reserve/4
+}
+
+// journalFrameHeadroom is what each stream may need to stage a replacement
+// index. It reads only fields that never change after open, so callers need
+// not hold q.mu.
+func journalFrameHeadroom(q *journalSegmentQuota) int64 {
+	return min(int64(maxJournalCheckpointBytes)*max(1, q.streams), q.limit/8)
+}
+
+// ErrQuotaPressure is the busy refusal that comes from the journal quota. It
+// satisfies errors.Is(err, ErrBusy), so routing and pacing treat it as busy,
+// and lets callers tell it from queue-depth or writer-stall busy.
+var ErrQuotaPressure = fmt.Errorf("%w: journal quota under pressure", ErrBusy)
+
+// boundedEntryOverhead covers what one admitted entry adds to the journal
+// beyond its command: the 16-byte proposal key is charged separately, and
+// this is the entry fields, record header and its share of a frame.
+const boundedEntryOverhead = 512
+
+// PeerRefusalRoom is the bounded room a voter with this quota reports once its
+// usage and charges reach its peer-append refusal line. Room is zero at
+// boundedCeiling, and that line sits a quarter of the reserve above it.
+func PeerRefusalRoom(limit int64) int64 { return -journalQuotaReserve(limit) / 4 }
+
+// PeerBoundedSlack is the room a pressured voter keeps below its ceiling
+// across every bounded command admitted into its groups. The hooks take it
+// off once, before splitting the room among the leader nodes.
+const PeerBoundedSlack = 4 << 20
+
+// underPressure counts the charged commands still in flight with the bytes in
+// use, so proposals admitted together can't land past the pressure line.
+func (q *journalSegmentQuota) underPressure() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.pressuredLocked()
+}
+
+func (q *journalSegmentQuota) pressuredLocked() bool {
+	return q.extentsHigh || q.used+q.bounded+journalFrameHeadroom(q)+journalPressureReserve(q.limit) >= q.limit
+}
+
+// publishRoom is how many more bytes fit below the pressure line after usage
+// and every charged command in flight. It is zero or negative once publishes
+// are refused.
+func (q *journalSegmentQuota) publishRoom() int64 {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.extentsHigh {
+		return min(0, q.limit-journalFrameHeadroom(q)-journalPressureReserve(q.limit)-q.used-q.bounded)
+	}
+	return q.limit - journalFrameHeadroom(q) - journalPressureReserve(q.limit) - q.used - q.bounded
+}
+
+// chargeBelowPressure charges n bytes of in-flight growth if used and
+// everything already charged are below the pressure line, and reports whether
+// it did. Every proposal admitted below the line is charged until its append
+// returns, so what many groups admit at once lands at most one command past
+// the line instead of filling the band above it that dead-letter moves need.
+func (q *journalSegmentQuota) chargeBelowPressure(n int64) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if n < 0 || q.pressuredLocked() {
+		return false
+	}
+	q.bounded += n
+	return true
+}
+
+// boundedCeiling is the usage above which commands admitted under pressure
+// are refused: half the reserve above the pressure line, so a quarter of the
+// reserve is still left below the followers' refusal line for commands that
+// free space.
+func boundedCeiling(q *journalSegmentQuota) int64 {
+	return q.limit - journalFrameHeadroom(q) - journalQuotaReserve(q.limit)*3/4
+}
+
+// reserveBounded charges n bytes of in-flight growth if used plus everything
+// already charged plus n stays within the ceiling.
+func (q *journalSegmentQuota) reserveBounded(n int64) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	granted := n >= 0 && q.used+q.bounded+n <= boundedCeiling(q)
+	if q.boundedTrace != nil {
+		kind := byte('x')
+		if granted {
+			kind = 'g'
+		}
+		q.boundedTrace(kind, q.used, q.bounded, n)
+	}
+	if granted {
+		q.bounded += n
+	}
+	return granted
+}
+
+func (q *journalSegmentQuota) releaseBounded(n int64) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if n < 0 || n > q.bounded {
+		panic("invalid bounded journal release")
+	}
+	q.bounded -= n
+	if q.boundedTrace != nil {
+		q.boundedTrace('f', q.used, q.bounded, n)
+	}
+}
+
+// pressureRoom reads, under one lock, whether publishes are being refused and
+// how much bounded growth still fits: the ceiling less usage and less what is
+// already charged. It is negative once the ceiling is passed.
+func (q *journalSegmentQuota) pressureRoom() (pressured bool, room int64) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.pressuredLocked(), boundedCeiling(q) - q.used - q.bounded
+}
+
+func (q *journalSegmentQuota) boundedBytes() int64 {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.bounded
+}
+
+// maintenanceDue reports whether pressure maintenance should run. The alarm
+// raises below the pressure point, so maintenance must cover the whole alarm
+// band, and the grace lets a seal, install and certify started by one pass
+// finish after usage leaves it.
+func (q *journalSegmentQuota) maintenanceDue(now time.Time) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	_, clear := journalAlarmThresholds(q.limit, q.streams)
+	if q.used >= clear || q.extentsHigh {
+		q.maintainUntil = now.Add(pressureEpisodeGrace).UnixNano()
+		return true
+	}
+	return now.UnixNano() < q.maintainUntil
+}
+
+// journalAlarmThresholds returns the used-bytes values at which the journal
+// usage alarm raises and clears. Both sit below the point where underPressure
+// turns true, so clients hear about it before publishers park. They stay
+// ordered clear < set < pressure and never go negative on tiny quotas.
+func journalAlarmThresholds(limit, streams int64) (set, clear int64) {
+	reserve := journalQuotaReserve(limit)
+	pressure := max(int64(2), limit-journalFrameHeadroom(&journalSegmentQuota{limit: limit, streams: streams})-journalPressureReserve(limit))
+	clear = max(int64(0), pressure-reserve)
+	set = min(max(pressure-reserve/2, clear+1), pressure-1)
+	return set, clear
+}
+
+// peerAppendRoom is how many more bytes fit before peer appends are refused.
+// It is zero or negative once they are.
+func (q *journalSegmentQuota) peerAppendRoom() int64 {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.limit - journalFrameHeadroom(q) - journalQuotaReserve(q.limit)/2 - q.used
+}
+
+func (q *journalSegmentQuota) peerAppendRefused() bool {
+	return q.peerAppendRoom() <= 0
+}
+
+// snapshotStageLine is the usage snapshot streams may stage up to. A follower
+// past the peer-append refusal line can only catch up by snapshot, and an
+// install replaces its group's state, so staging may go a quarter of the
+// reserve past that line. The last quarter stays for the node's own small
+// writes: commit and checkpoint records and the acks of groups it still leads.
+func snapshotStageLine(q *journalSegmentQuota) int64 {
+	return q.limit - journalFrameHeadroom(q) - journalQuotaReserve(q.limit)/4
+}
+
+// snapshotStageRoom is how many more bytes a snapshot stream may stage after
+// usage and every charge in flight.
+func (q *journalSegmentQuota) snapshotStageRoom() int64 {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return snapshotStageLine(q) - q.used - q.bounded - q.inbound
+}
+
+// reserveStage charges n bytes of a staged pack if usage, every charge in
+// flight and n stay within the staging line, so the packs of streams staged
+// at once can't pass it together. The caller releases the charge with
+// releaseBounded once the pack's append returned.
+func (q *journalSegmentQuota) reserveStage(n int64) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if n < 0 || q.used+q.bounded+q.inbound+n > snapshotStageLine(q) {
+		return false
+	}
+	q.bounded += n
+	return true
+}
+
+// groupQuota returns the segment quota this group charges, or nil when the
+// journal has none.
+func (g *Group) groupQuota() *journalSegmentQuota {
+	if g.store == nil || g.store.node == nil {
+		return nil
+	}
+	reader, ok := g.store.node.reader.(*journalSegmentReader)
+	if !ok {
+		return nil
+	}
+	return reader.store.quota
+}
+
+// admitUnderPressure refuses commands that add bodies once the quota is
+// nearly full, here or on another voter of the group, so acks and other
+// space-freeing commands can still commit. Below the pressure line every
+// command is charged its worst-case growth locally. A bounded command is also
+// admitted under pressure, but only while its worst-case growth fits under
+// boundedCeiling locally and under every pressured voter's room. The returned
+// charge is what it reserved locally and the caller must hand it to the group
+// or release it.
+// The classifiers run only under pressure. This must not take g.mu, and
+// neither does it.
+func (g *Group) admitUnderPressure(command []byte, addsNoBody, bounded func([]byte) bool) (int64, error) {
+	peer, room := false, int64(math.MaxInt64)
+	if g.cfg.PeerPressure != nil {
+		peer, room = g.cfg.PeerPressure()
+	}
+	q := g.groupQuota()
+	n := int64(len(command)) + int64(len(key{})) + boundedEntryOverhead
+	local := false
+	if q != nil && !peer {
+		if q.chargeBelowPressure(n) {
+			return n, nil
+		}
+		local = true
+	} else if q != nil {
+		local = q.underPressure()
+	}
+	if !local && !peer {
+		return 0, nil
+	}
+	if addsNoBody != nil && addsNoBody(command) {
+		return 0, nil
+	}
+	if bounded == nil || !bounded(command) {
+		return 0, ErrQuotaPressure
+	}
+	if peer && room < n {
+		return 0, ErrQuotaPressure
+	}
+	if local && !q.reserveBounded(n) {
+		return 0, ErrQuotaPressure
+	}
+	if g.cfg.PeerDebit != nil && !g.cfg.PeerDebit(n, PeerBoundedSlack) {
+		if local {
+			q.releaseBounded(n)
+		}
+		return 0, ErrQuotaPressure
+	}
+	if local {
+		return n, nil
+	}
+	return 0, nil
+}
+
+// releaseBounded gives back a charge from admitUnderPressure.
+func (g *Group) releaseBounded(n int64) {
+	if n == 0 {
+		return
+	}
+	if q := g.groupQuota(); q != nil {
+		q.releaseBounded(n)
+	}
+}
+
+// admitPeerAppend reports whether an inbound message may be stepped. Only a
+// MsgApp that carries entries is refused; heartbeats, empty appends,
+// snapshots and responses must always pass so followers keep the leader's
+// view of them and can still free space. An admitted append is charged its
+// input size until it is written, so the appends of many groups admitted at
+// once can't pass the refusal line together and run the journal into its
+// hard limit, which would fail the shared writer. The caller hands the
+// charge to the group or releases it with releaseInbound.
+func (g *Group) admitPeerAppend(m *pb.Message, encodedSize uint64) (charge int64, ok bool) {
+	if m.GetType() != pb.MsgApp || len(m.GetEntries()) == 0 {
+		return 0, true
+	}
+	q := g.groupQuota()
+	if q == nil {
+		return 0, true
+	}
+	n := int64(encodedSize) + int64(len(m.GetEntries()))*journalEntryInputOverhead
+	if !q.reservePeerAppend(n) {
+		return 0, false
+	}
+	return n, true
+}
+
+// reservePeerAppend charges n bytes of an inbound append if usage, every
+// charge in flight and n stay within the peer-append refusal line.
+func (q *journalSegmentQuota) reservePeerAppend(n int64) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if n < 0 || q.used+q.bounded+q.inbound+n > q.limit-journalFrameHeadroom(q)-journalQuotaReserve(q.limit)/2 {
+		return false
+	}
+	q.inbound += n
+	return true
+}
+
+func (q *journalSegmentQuota) releaseInbound(n int64) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if n < 0 || n > q.inbound {
+		panic("invalid inbound journal release")
+	}
+	q.inbound -= n
+}
+
+func (q *journalSegmentQuota) inboundBytes() int64 {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.inbound
+}
+
+// releaseInbound gives back a charge from admitPeerAppend.
+func (g *Group) releaseInbound(n int64) {
+	if n == 0 {
+		return
+	}
+	if q := g.groupQuota(); q != nil {
+		q.releaseInbound(n)
+	}
+}
+
+// releaseCharges gives back the bounded and inbound charges of one Ready.
+func (g *Group) releaseCharges(bounded, inbound int64) {
+	g.releaseBounded(bounded)
+	g.releaseInbound(inbound)
+}

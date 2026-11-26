@@ -15,7 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Item 4 (Opus): a connection whose reader is parked in a lease wait when the
+// A connection whose reader is parked in a lease wait when the
 // server closes it must have the wait cancelled (failConnection → leaseCancel)
 // and keep reading so the close handshake completes.
 func TestLease_GatedWaitCancelledForCloseHandshake(t *testing.T) {
@@ -56,7 +56,7 @@ func TestLease_GatedWaitCancelledForCloseHandshake(t *testing.T) {
 	release()
 }
 
-// Item 4: an invalid frame on a healthy connection closes it with a clean
+// An invalid frame on a healthy connection closes it with a clean
 // close handshake (close → close-ok → EOF), no lease interference.
 func TestLease_InvalidFrameCloseHandshakeClean(t *testing.T) {
 	srv, addr, _, _, _ := leaseServer(t, 0, nil, nil)
@@ -74,7 +74,7 @@ func TestLease_InvalidFrameCloseHandshakeClean(t *testing.T) {
 }
 
 // wedgingBroker wedges the FIRST PublishMessageAsyncConfirm call on a gate so
-// the frame processor stalls mid-publish (SL-23).
+// the frame processor stalls mid-publish.
 type wedgingBroker struct {
 	UnifiedBroker
 	gate    chan struct{}
@@ -96,9 +96,9 @@ func (w *wedgingBroker) PublishMessageAsyncConfirm(exchangeName, routingKey stri
 	return w.UnifiedBroker.PublishMessageAsyncConfirm(exchangeName, routingKey, message, onDurable, leaseDone)
 }
 
-// SL-23 (Opus): with the processor wedged mid-publish and content queued, a
-// header's lease wait is cancelled by the stall guard (no processor progress
-// for writeTimeout) and the connection closes with 506.
+// TestLease_ProcessorStallCloses506 checks that, with the processor wedged mid-publish and content
+// queued, a header's lease wait is cancelled by the stall guard (no processor progress for
+// writeTimeout) and the connection closes with 506.
 func TestLease_ProcessorStallCloses506(t *testing.T) {
 	tmpDir := t.TempDir()
 	store, err := storage.NewStorageEngineWithDataDir(tmpDir)
@@ -157,7 +157,7 @@ func TestLease_ProcessorStallCloses506(t *testing.T) {
 
 	// The processor is wedged with msg2's method frame queued behind it: the
 	// stall guard cancels the wait and closes with 506 (frame observed or
-	// socket closed — the best-effort close write races teardown).
+	// socket closed; the best-effort close write races teardown).
 	f, err := a.readFrameMaybe()
 	if err == nil {
 		require.Equal(t, byte(protocol.FrameMethod), f.Type)
@@ -173,8 +173,8 @@ func TestLease_ProcessorStallCloses506(t *testing.T) {
 }
 
 // panicUnregisterBroker panics inside cleanupConnection (via
-// UnregisterConsumer) — AFTER the connection's leases should already have
-// been drained (item 3: the once-only drain runs FIRST so a later
+// UnregisterConsumer); AFTER the connection's leases should already have
+// been drained (the once-only drain runs FIRST so a later
 // panic/deadlock cannot leak budget).
 type panicUnregisterBroker struct {
 	UnifiedBroker

@@ -12,21 +12,21 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// R-TAIL-HOLE recovery tests.
+// Torn-tail recovery tests (the rule is defined in wal_tail_scan.go).
 //
-// Under crash_model: barrier a crashed active WAL file can hold
-// [confirmed records][hole or torn record][more unconfirmed bytes] followed by a
-// long zero tail. BEFORE this change that shape was a BOOT-BLOCKING FATAL fault
-// that abandoned even the confirmed prefix.
+// Under crash_model: barrier a crashed active WAL file can hold [confirmed
+// records][hole or torn record][more unconfirmed bytes] followed by a long zero
+// tail. Treating that shape as a boot-blocking fatal fault would abandon even
+// the confirmed prefix.
 //
-// The new rule: replay stops at the FIRST defect, everything from there on is
+// The rule: replay stops at the first defect, everything from there on is
 // unconfirmed, and a bounded non-zero suffix on one of the two newest files is
 // a benign unconfirmed tail that boot durably truncates. A suffix out of bound,
-// or a defect on an older file, stays FATAL.
+// or a defect on an older file, stays fatal.
 //
-// These fixtures are HAND-BUILT byte streams (not the real write path), so they
-// compile and run against the pre-change tree too: TestWALTail_BoundedHole* is
-// the RED test that fails with the boot-refusal output before the fix.
+// These fixtures are hand-built byte streams (not the real write path).
+// TestWALTail_BoundedHole* checks that a bounded hole at the tail does not
+// refuse the boot.
 
 func walHeaderBytes() []byte {
 	buf := make([]byte, 0, WALHeaderSize)
@@ -60,17 +60,17 @@ func writeSharedWALFile(t *testing.T, dataDir string, num uint64, buf []byte) st
 	return p
 }
 
-// TestWALTail_BoundedHoleOnNewestFileStopsReplayAndTruncates is THE red test
-// for R-TAIL-HOLE.
+// TestWALTail_BoundedHoleOnNewestFileStopsReplayAndTruncates covers the
+// torn-tail rule on the newest file.
 //
 // Fixture: [records 1..5][64 KiB never-written hole][records 6..9][EOF] on the
 // single (and therefore newest) WAL file. A hole is a zero region that starts
-// exactly on a record boundary and is FOLLOWED BY DATA — today that is a fatal
-// fault that refuses the boot and abandons records 1..5.
+// exactly on a record boundary and is followed by data. Without the torn-tail
+// rule that is a fatal fault that refuses the boot and abandons records 1..5.
 //
-// Green: the boot succeeds, replay stops at the hole, exactly records 1..5 come
-// back, records 6..9 are NEVER delivered (they are past the first defect and
-// therefore unconfirmed), and the file is durably truncated at the hole.
+// Expected: the boot succeeds, replay stops at the hole, exactly records 1..5
+// come back, records 6..9 are never delivered (they are past the first defect
+// and therefore unconfirmed), and the file is durably truncated at the hole.
 func TestWALTail_BoundedHoleOnNewestFileStopsReplayAndTruncates(t *testing.T) {
 	dir := t.TempDir()
 	buf := walHeaderBytes()
@@ -86,8 +86,8 @@ func TestWALTail_BoundedHoleOnNewestFileStopsReplayAndTruncates(t *testing.T) {
 
 	st, err := NewStorageEngineWithConfig(dir, interfaces.EngineConfig{})
 	require.NoError(t, err,
-		"a bounded hole on the newest WAL file must NOT refuse the boot (R-TAIL-HOLE); "+
-			"the pre-change code returned a FatalFault here and abandoned the confirmed prefix")
+		"a bounded hole on the newest WAL file must NOT refuse the boot (torn-tail rule); "+
+			"a FatalFault here would abandon the confirmed prefix")
 	defer st.Close()
 
 	msgs, rerr := st.GetRecoverableMessages()
@@ -143,9 +143,9 @@ func TestWALTail_TornChunkInNewestFileStopsReplay(t *testing.T) {
 	}
 }
 
-// TestWALTail_HoleOnThirdNewestFileStaysFatal pins the OTHER side of the bound:
-// a defect on a file that is NOT one of the two newest cannot be an unconfirmed
-// tail, so it stays FATAL. Three files; the hole is in file 1.
+// TestWALTail_HoleOnThirdNewestFileStaysFatal pins the other side of the bound:
+// a defect on a file that is not one of the two newest cannot be an unconfirmed
+// tail, so it stays fatal. Three files; the hole is in file 1.
 func TestWALTail_HoleOnThirdNewestFileStaysFatal(t *testing.T) {
 	dir := t.TempDir()
 	buf := walHeaderBytes()
@@ -172,12 +172,12 @@ func TestWALTail_HoleOnThirdNewestFileStaysFatal(t *testing.T) {
 
 	_, err := NewStorageEngineWithConfig(dir, interfaces.EngineConfig{})
 	require.Error(t, err,
-		"a hole in the third-newest WAL file is real interior corruption and must stay fatal (R-TAIL-HOLE)")
+		"a hole in the third-newest WAL file is real interior corruption and must stay fatal (torn-tail rule)")
 	require.Contains(t, err.Error(), "00000000000000000001.wal",
 		"the refusal must name the damaged file")
 }
 
-// TestWALTail_OutOfBoundSuffixStaysFatal pins the BOUND: a hole followed by
+// TestWALTail_OutOfBoundSuffixStaysFatal pins the bound: a hole followed by
 // data more than walMaxUnconfirmedBytes+walMaxFrameBytes away is real interior
 // corruption, not a crash tail, and stays fatal. The gap is sparse, so it costs
 // no disk.
@@ -214,7 +214,7 @@ func TestWALTail_OutOfBoundSuffixStaysFatal(t *testing.T) {
 
 // TestWALTail_AllZeroHeaderPreallocCrashIsEmptyBenign pins the header case: a
 // crash can persist a zero-extended i_size without the file header, so an
-// all-zero header block on an otherwise all-zero file is EMPTY, not a version
+// all-zero header block on an otherwise all-zero file is empty, not a version
 // refusal.
 func TestWALTail_AllZeroHeaderPreallocCrashIsEmptyBenign(t *testing.T) {
 	dir := t.TempDir()

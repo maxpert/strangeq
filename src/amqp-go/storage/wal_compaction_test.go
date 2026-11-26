@@ -13,7 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestWAL_Roaring64_LargeOffsets verifies that offsets exceeding uint32 max are correctly
+// TestWAL_Roaring64_LargeOffsets checks that offsets exceeding uint32 max are correctly
 // tracked in the ACK bitmap and that cleanup works for large offsets.
 func TestWAL_Roaring64_LargeOffsets(t *testing.T) {
 	tmpDir := t.TempDir()
@@ -75,7 +75,7 @@ func TestWAL_Roaring64_LargeOffsets(t *testing.T) {
 	}
 }
 
-// TestWAL_DeleteOldFiles_SparseOffsets verifies that files with sparse offsets
+// TestWAL_DeleteOldFiles_SparseOffsets checks that files with sparse offsets
 // (non-contiguous) are correctly identified as fully ACKed and deleted.
 func TestWAL_DeleteOldFiles_SparseOffsets(t *testing.T) {
 	tmpDir := t.TempDir()
@@ -132,8 +132,8 @@ func TestWAL_DeleteOldFiles_SparseOffsets(t *testing.T) {
 	assert.Equal(t, 0, remainingFiles, "old file should be deleted after all sparse offsets ACKed")
 }
 
-// TestWAL_DeleteOldFiles_PartialACK verifies that files with partially ACKed offsets
-// are NOT deleted.
+// TestWAL_DeleteOldFiles_PartialACK checks that files with partially ACKed offsets
+// are not deleted.
 func TestWAL_DeleteOldFiles_PartialACK(t *testing.T) {
 	tmpDir := t.TempDir()
 
@@ -178,7 +178,7 @@ func TestWAL_DeleteOldFiles_PartialACK(t *testing.T) {
 	// Only ACK 2 of 3 offsets (partial ACK)
 	wm.Acknowledge("test_queue", 10)
 	wm.Acknowledge("test_queue", 500)
-	// NOT acknowledging offset 25000
+	// Not acknowledging offset 25000
 
 	// Wait for ACKs
 	time.Sleep(100 * time.Millisecond)
@@ -214,10 +214,10 @@ func TestWAL_DeleteOldFiles_PartialACK(t *testing.T) {
 	assert.True(t, os.IsNotExist(err), "WAL file should be removed from disk")
 }
 
-// TestWAL_DeleteOldFiles_NoFalsePositive verifies that the old bug where
-// iterating [minOffset, maxOffset] range (instead of actual offsets) caused
-// false negatives is fixed. With sparse offsets like (1, 50000), the old code
-// would iterate 49,999 non-existent offsets and report them as not ACKed.
+// TestWAL_DeleteOldFiles_NoFalsePositive checks that the ACK check iterates
+// the actual offsets, not the [minOffset, maxOffset] range. With sparse offsets
+// like (1, 50000), a range walk would visit 49,999 non-existent offsets and
+// report them as not ACKed.
 func TestWAL_DeleteOldFiles_NoFalsePositive(t *testing.T) {
 	tmpDir := t.TempDir()
 
@@ -253,7 +253,7 @@ func TestWAL_DeleteOldFiles_NoFalsePositive(t *testing.T) {
 	wm.Acknowledge("test_queue", 1_000_000)
 	time.Sleep(100 * time.Millisecond)
 
-	// Trigger cleanup - with the old bug, this would NOT delete the file
+	// Trigger cleanup - with the old bug, this would not delete the file
 	// because it would check offsets 2, 3, 4, ..., 999999 which are not ACKed
 	qw.tryReclaimOldFiles()
 
@@ -264,7 +264,7 @@ func TestWAL_DeleteOldFiles_NoFalsePositive(t *testing.T) {
 		"file should be deleted - only actual offsets should be checked, not the entire range")
 }
 
-// TestWAL_RecoverFromWAL_LargeOffsets verifies that recovery correctly handles
+// TestWAL_RecoverFromWAL_LargeOffsets checks that recovery correctly handles
 // messages with offsets > uint32 max.
 func TestWAL_RecoverFromWAL_LargeOffsets(t *testing.T) {
 	tmpDir := t.TempDir()
@@ -313,7 +313,7 @@ func TestWAL_RecoverFromWAL_LargeOffsets(t *testing.T) {
 	assert.Greater(t, len(files), 0, "WAL files should exist on disk")
 }
 
-// TestWALConfig_CustomBatchSize verifies that custom batch size from config
+// TestWALConfig_CustomBatchSize checks that custom batch size from config
 // controls when the WAL flushes.
 func TestWALConfig_CustomBatchSize(t *testing.T) {
 	tmpDir := t.TempDir()
@@ -353,7 +353,6 @@ func TestWALConfig_CustomBatchSize(t *testing.T) {
 	}
 }
 
-// TestSegmentConfig_CustomCompactionThreshold verifies custom compaction threshold
 func TestSegmentConfig_CustomCompactionThreshold(t *testing.T) {
 	tmpDir := t.TempDir()
 
@@ -368,7 +367,6 @@ func TestSegmentConfig_CustomCompactionThreshold(t *testing.T) {
 	assert.Equal(t, 0.3, sm.cfg.CompactionThreshold)
 }
 
-// TestWALConfigFromEngine verifies EngineConfig maps correctly to WALConfig
 func TestWALConfigFromEngine(t *testing.T) {
 	ec := interfaces.EngineConfig{
 		WALBatchSize:              500,
@@ -387,7 +385,6 @@ func TestWALConfigFromEngine(t *testing.T) {
 	assert.Equal(t, 10*time.Second, cfg.CleanupInterval)
 }
 
-// TestSegmentConfigFromEngine verifies EngineConfig maps correctly to SegmentConfig
 func TestSegmentConfigFromEngine(t *testing.T) {
 	ec := interfaces.EngineConfig{
 		SegmentSize:                 512 * 1024 * 1024, // 512MB
@@ -404,7 +401,7 @@ func TestSegmentConfigFromEngine(t *testing.T) {
 	assert.Equal(t, 2*time.Minute, cfg.CheckpointInterval)
 }
 
-// TestWAL_Checkpoint_MovesToSegments verifies that checkpoint migrates
+// TestWAL_Checkpoint_MovesToSegments checks that checkpoint migrates
 // messages from old WAL files to segments.
 func TestWAL_Checkpoint_MovesToSegments(t *testing.T) {
 	tmpDir := t.TempDir()
@@ -456,7 +453,6 @@ func TestWAL_Checkpoint_MovesToSegments(t *testing.T) {
 	wm.Close()
 }
 
-// TestWAL_Checkpoint_DeletesOldFile verifies old WAL files are deleted after checkpoint.
 func TestWAL_Checkpoint_DeletesOldFile(t *testing.T) {
 	t.Skip("checkpoint copying removed in segstore v1")
 	tmpDir := t.TempDir()
@@ -515,7 +511,7 @@ func TestWAL_Checkpoint_DeletesOldFile(t *testing.T) {
 	wm.Close()
 }
 
-// TestWAL_Checkpoint_SkipsAcked verifies that only unACKed messages are
+// TestWAL_Checkpoint_SkipsAcked checks that only unACKed messages are
 // written to segments during checkpoint.
 func TestWAL_Checkpoint_SkipsAcked(t *testing.T) {
 	tmpDir := t.TempDir()
@@ -562,7 +558,7 @@ func TestWAL_Checkpoint_SkipsAcked(t *testing.T) {
 		}
 	}
 
-	// ACKed messages (1-5) should NOT be in segments
+	// ACKed messages (1-5) should not be in segments
 	for i := uint64(1); i <= 5; i++ {
 		_, err := sm.Read("test_queue", i)
 		assert.Error(t, err, "ACKed message %d should NOT be in segments", i)
@@ -571,7 +567,7 @@ func TestWAL_Checkpoint_SkipsAcked(t *testing.T) {
 	wm.Close()
 }
 
-// TestWAL_Checkpoint_ActiveFileUntouched verifies the current active WAL
+// TestWAL_Checkpoint_ActiveFileUntouched checks the current active WAL
 // file is never checkpointed.
 func TestWAL_Checkpoint_ActiveFileUntouched(t *testing.T) {
 	tmpDir := t.TempDir()
@@ -616,7 +612,7 @@ func TestWAL_Checkpoint_ActiveFileUntouched(t *testing.T) {
 	wm.Close()
 }
 
-// TestWAL_Checkpoint_OffsetIndexCleanup verifies that checkpointed offsets
+// TestWAL_Checkpoint_OffsetIndexCleanup checks that checkpointed offsets
 // are removed from the WAL offset index.
 func TestWAL_Checkpoint_OffsetIndexCleanup(t *testing.T) {
 	t.Skip("checkpoint copying removed in segstore v1")
@@ -664,7 +660,7 @@ func TestWAL_Checkpoint_OffsetIndexCleanup(t *testing.T) {
 	wm.Close()
 }
 
-// TestWAL_Retention_NeverDeletesUnackedExpiredFile verifies that retention
+// TestWAL_Retention_NeverDeletesUnackedExpiredFile checks that retention
 // age alone never destroys unacknowledged data. Acknowledgement, not time, is
 // the reclamation barrier.
 func TestWAL_Retention_NeverDeletesUnackedExpiredFile(t *testing.T) {
@@ -710,7 +706,7 @@ func TestWAL_Retention_NeverDeletesUnackedExpiredFile(t *testing.T) {
 	assert.Zero(t, remaining, "fully acked sealed files are reclaimed")
 }
 
-// TestWAL_Retention_PreservesRecentFile verifies that recent files are NOT
+// TestWAL_Retention_PreservesRecentFile checks that recent files are not
 // deleted even if they have unACKed messages.
 func TestWAL_Retention_PreservesRecentFile(t *testing.T) {
 	tmpDir := t.TempDir()
@@ -742,7 +738,7 @@ func TestWAL_Retention_PreservesRecentFile(t *testing.T) {
 	wm.sharedWAL.oldFilesMutex.RUnlock()
 	require.Greater(t, oldCount, 0)
 
-	// Trigger cleanup — recent files should NOT be deleted
+	// Trigger cleanup: recent files should not be deleted
 	wm.sharedWAL.tryReclaimOldFiles()
 
 	wm.sharedWAL.oldFilesMutex.RLock()
@@ -752,7 +748,7 @@ func TestWAL_Retention_PreservesRecentFile(t *testing.T) {
 	assert.Equal(t, oldCount, remaining, "recent files should NOT be deleted")
 }
 
-// TestWAL_Retention_DoesNotCheckpointForTimeDelete verifies that expiry does
+// TestWAL_Retention_DoesNotCheckpointForTimeDelete checks that expiry does
 // not copy and delete unacknowledged records. The original WAL remains the
 // readable source until acknowledgement permits whole-file reclaim.
 func TestWAL_Retention_DoesNotCheckpointForTimeDelete(t *testing.T) {
@@ -794,7 +790,7 @@ func TestWAL_Retention_DoesNotCheckpointForTimeDelete(t *testing.T) {
 	}
 }
 
-// TestWAL_Retention_DisabledWhenZero verifies that retention of 0 disables
+// TestWAL_Retention_DisabledWhenZero checks that retention of 0 disables
 // time-based cleanup.
 func TestWAL_Retention_DisabledWhenZero(t *testing.T) {
 	tmpDir := t.TempDir()
@@ -826,7 +822,7 @@ func TestWAL_Retention_DisabledWhenZero(t *testing.T) {
 	wm.sharedWAL.oldFilesMutex.RUnlock()
 	require.Greater(t, oldCount, 0)
 
-	// Wait a bit and trigger cleanup — without retention, only ACK-based cleanup
+	// Wait a bit and trigger cleanup: without retention, only ACK-based cleanup
 	time.Sleep(100 * time.Millisecond)
 	wm.sharedWAL.tryReclaimOldFiles()
 
@@ -838,29 +834,22 @@ func TestWAL_Retention_DisabledWhenZero(t *testing.T) {
 	assert.Equal(t, oldCount, remaining, "files should not be deleted with retention disabled")
 }
 
-// TestWALReadPath_ExactBody keeps the coverage the sequential scanner used to
-// carry -- a body must come back BYTE-EXACT -- but on the LIVE read path
-// (WALManager.Read -> QueueWAL.readMessage -> parseMessageAt), which is the
-// only path the broker can reach.
+// TestWALReadPath_ExactBody checks that a body comes back byte-exact on the
+// live read path (WALManager.Read -> QueueWAL.readMessage -> parseMessageAt),
+// which is the only path the broker can reach. The record grammar is walked
+// once (parseWalPayload), and this test pins the property on the path that is
+// actually taken.
 //
-// THE SEQUENTIAL SCANNER IS GONE. readMessageSequential / readMessageFromFile
-// had NO production caller: they were a THIRD copy of the record grammar, and
-// the bug they guarded against -- a missing bodyLen parse, which returned the
-// body's length prefix as part of the body -- could not reach the broker
-// through them. The grammar is walked ONCE now (parseWalPayload), and this
-// test pins the property on the path that is actually taken.
-//
-// WHAT A MUTATION WOULD BREAK: a bodyLen parse that dropped the four-byte
-// length word, or included it, makes the body below differ from the bytes
-// that were written. The bodies are crafted so that such a mis-parse is
-// visible: the inline body STARTS with a four-byte big-endian length word
-// that does not describe the body.
+// A bodyLen parse that dropped the four-byte length word, or included it, makes
+// the body below differ from the bytes that were written. The bodies are
+// crafted so that such a mis-parse is visible: the inline body starts with a
+// four-byte big-endian length word that does not describe the body.
 func TestWALReadPath_ExactBody(t *testing.T) {
-	// A body whose first four bytes are a length word that does NOT describe
+	// A body whose first four bytes are a length word that does not describe
 	// it: a parser that mistook those bytes for the record's own length word
 	// would return a body of a different length, or a body with the word
 	// still in it.
-	expectedBody := append([]byte{0x00, 0x00, 0x7f, 0xff}, []byte("exact body content — no extra bytes")...)
+	expectedBody := append([]byte{0x00, 0x00, 0x7f, 0xff}, []byte("exact body content; no extra bytes")...)
 
 	t.Run("the current file's body comes back byte-exact", func(t *testing.T) {
 		wm, err := NewWALManager(t.TempDir())
@@ -896,7 +885,7 @@ func TestWALReadPath_ExactBody(t *testing.T) {
 		}
 		require.NoError(t, wm.Write("test_queue", msg, 999))
 
-		// Roll the file so the read goes through the SEALED-file arm (the
+		// Roll the file so the read goes through the sealed-file arm (the
 		// old-file handle and its ReadAt), not the current-file arm.
 		qw := wm.sharedWAL
 		qw.fileMutex.Lock()
@@ -914,7 +903,7 @@ func TestWALReadPath_ExactBody(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = wm.Close() })
 
-		body := append([]byte{0x00, 0x00, 0x7f, 0xff}, []byte("shared body — no extra bytes")...)
+		body := append([]byte{0x00, 0x00, 0x7f, 0xff}, []byte("shared body; no extra bytes")...)
 		require.NoError(t, writeSharedSync(t, wm, body, []string{"shared_a", "shared_b"}, 500))
 
 		for i, queue := range []string{"shared_a", "shared_b"} {
@@ -940,7 +929,7 @@ func TestWALReadPath_ExactBody(t *testing.T) {
 		require.NoError(t, wm.Write("test_queue", msg, 999))
 
 		// Remove the offset from the index: the record is durable but no
-		// longer ADDRESSABLE, and the read path must say so rather than
+		// longer addressable, and the read path must say so rather than
 		// answer with a different record that happens to share the tag.
 		shard := wm.sharedWAL.shardForKey(recordKey{queueName: "test_queue", deliveryTag: 999})
 		shard.mu.Lock()
@@ -954,7 +943,6 @@ func TestWALReadPath_ExactBody(t *testing.T) {
 	})
 }
 
-// TestWALConfigFromEngine_Defaults verifies zero EngineConfig uses defaults
 func TestWALConfigFromEngine_Defaults(t *testing.T) {
 	ec := interfaces.EngineConfig{} // all zeros
 

@@ -11,19 +11,18 @@ import (
 	"github.com/maxpert/amqp-go/interfaces"
 )
 
-// This file implements the definitions surface of spec mgmt-05: the exact
-// export shape (FR-API-120/121, COMPAT-020/025/026) and the two-phase
-// parse -> plan -> apply import (FR-API-122…125, COMPAT-021…024/027, SEC-067).
+// This file implements the definitions surface: the exact
+// export shape and the two-phase parse -> plan -> apply import.
 //
 // The planner is a single pure decision procedure shared by the `?dry_run=true`
 // preview and the real apply, so the preview can never disagree with the apply
-// (D-3). Merge is deliberately NON-ATOMIC (COMPAT-023/BOB-10): a failing entity
+// Merge is deliberately NON-ATOMIC: a failing entity
 // is reported and the loop continues; `strangeq.atomic` is always false.
 
 // --- wire shapes: import payload -------------------------------------------
 
 // definitionsPayload is the whole definitions document. Unknown top-level keys
-// (policies, parameters, ...) are ignored by encoding/json (FR-CONV-094), and
+// (policies, parameters, ...) are ignored by encoding/json, and
 // the `strangeq` marker is kept as raw bytes so any producer's marker is
 // tolerated.
 type definitionsPayload struct {
@@ -99,7 +98,7 @@ func parseDefinitions(body []byte) (*definitionsPayload, error) {
 // --- wire shapes: export ----------------------------------------------------
 
 // defsStrangeQ is the divergence marker a RabbitMQ client reads to detect the
-// StrangeQ subset (FR-API-120/121, COMPAT-020/023/025).
+// StrangeQ subset.
 type defsStrangeQ struct {
 	Product          string   `json:"product"`
 	Version          string   `json:"version"`
@@ -157,11 +156,11 @@ type defsBindingOut struct {
 	PropertiesKey   string `json:"properties_key"`
 }
 
-// definitionsExport is the exact export document (FR-API-120/121). Struct field
-// order is the emitted JSON key order (FR-CONV-046). `users`/`permissions` are
+// definitionsExport is the exact export document. Struct field
+// order is the emitted JSON key order. `users`/`permissions` are
 // nil pointers (omitted) when the principal lacks manage_users; when included
-// they are always present, as an empty array if there is no user store
-// (AUTH-024). Pointers are used because a plain slice with omitempty would omit
+// they are always present, as an empty array if there is no user store.
+// Pointers are used because a plain slice with omitempty would omit
 // an empty-but-present section.
 type definitionsExport struct {
 	StrangeQ    defsStrangeQ         `json:"strangeq"`
@@ -173,18 +172,18 @@ type definitionsExport struct {
 	Bindings    []defsBindingOut     `json:"bindings"`
 }
 
-// defsExcludes is the fixed list of things a StrangeQ export never carries
-// (SEC-070, COMPAT-025/026). It is stated on the wire so a client can see the
+// defsExcludes is the fixed list of things a StrangeQ export never carries.
+// It is stated on the wire so a client can see the
 // divergence rather than infer it.
 //
-// "binary_field_table_values_become_base64_strings" (LOW-6) is a MAPPING
+// "binary_field_table_values_become_base64_strings" is a MAPPING
 // divergence, not an omission: a field-table value is emitted through
-// fieldTableJSON (FR-CONV-047), so a []byte (or non-UTF-8 long string) becomes
-// a base64 JSON STRING and a time.Time becomes integer seconds. A headers
+// fieldTableJSON, so a []byte (or non-UTF-8 long string) becomes
+// a base64 JSON string and a time.Time becomes integer seconds. A headers
 // binding re-imported from the export therefore carries a string, not bytes.
 // The properties_key is unaffected: it is the SHA-256 of that SAME canonical
 // JSON, so a key exported from GET /api/bindings still matches the DELETE
-// endpoint (DIV-12). See TestFieldTableJSON_ValueMappingDivergence.
+// endpoint. See TestFieldTableJSON_ValueMappingDivergence.
 var defsExcludes = []string{
 	"user_password_hashes",
 	"policies",
@@ -194,25 +193,25 @@ var defsExcludes = []string{
 	"binary_field_table_values_become_base64_strings",
 }
 
-// exportTimeFormat is RFC 3339 UTC with milliseconds (FR-CONV-042). It is the
+// exportTimeFormat is RFC 3339 UTC with milliseconds. It is the
 // ONLY volatile field in an export, so two exports of an unchanged topology
-// differ only here (COMPAT-026).
+// differ only here.
 const exportTimeFormat = "2006-01-02T15:04:05.000Z"
 
 // --- binding seam -----------------------------------------------------------
 
-// The aggregate binding seam is broker.BindingView / ListBindings, declared by
-// BOB-4 (broker/management_bindings.go) and discovered here through the same
+// The aggregate binding seam is broker.BindingView / ListBindings, declared in
+// broker/management_bindings.go and discovered here through the same
 // optional `bindingLister` interface handlers_bindings.go uses (snapshot.go).
 // Production's *server.StorageBrokerAdapter always implements it, so bindings
 // are exported; a custom UnifiedBroker without it degrades to `bindings: []`
-// plus an `excluded_sections` entry (mgmt-05 §1).
+// plus an `excluded_sections` entry.
 
 // --- topology ---------------------------------------------------------------
 
 // defsTopology is the current broker topology read ONCE by the planner. It
 // performs one GetExchanges/GetQueues read plus, when the seam exists, one
-// lock-free ListBindings call (mgmt-05 §6: no forbidden lock is taken).
+// lock-free ListBindings call: no forbidden lock is taken.
 type defsTopology struct {
 	exchanges   map[string]defsExchange
 	queues      map[string]defsQueue
@@ -224,7 +223,7 @@ type defsTopology struct {
 // the aggregate binding seam is present but its ListBindings call fails: that
 // must not be silently treated as an empty binding set, or the export would
 // claim `bindings: []` while capabilities.bindings is true and the import could
-// exceed MaxBindings (review finding 1). An absent seam is NOT an error — it
+// exceed MaxBindings. An absent seam is NOT an error; it
 // degrades byte-for-byte to bindings:[] + excluded_sections:["bindings"].
 func (s *Server) currentTopology() (defsTopology, error) {
 	t := defsTopology{
@@ -309,13 +308,13 @@ func defsNote(kind defsActionKind, name, vhost, result, reason string) defsActio
 	return defsAction{Kind: kind, Name: name, Vhost: vhost, Result: result, Reason: reason}
 }
 
-// planDefinitions is the single pure merge decision procedure (D-3). It reads
+// planDefinitions is the single pure merge decision procedure. It reads
 // the topology once (in cur) and returns the ordered actions in apply order:
 // vhosts -> exchanges -> queues -> bindings -> users/permissions. It performs
 // no broker mutation; the Apply closures it returns are invoked only by the
 // apply phase, never by dry-run.
 //
-// Caps (COMPAT-027) are a per-vhost ceiling on the TOTAL entity count, not a
+// Caps are a per-vhost ceiling on the TOTAL entity count, not a
 // per-request create budget: a NEW entity is refused when
 // existing+planned >= cap, so a broker already at/over the cap cannot accept an
 // unbounded stream of imports. A payload entity that already exists is an
@@ -329,12 +328,12 @@ func defsNote(kind defsActionKind, name, vhost, result, reason string) defsActio
 func (s *Server) planDefinitions(p *definitionsPayload, cur defsTopology, caps defsCaps) []defsAction {
 	var actions []defsAction
 
-	// 1. vhosts: only the synthetic "/" exists (D-1).
+	// 1. vhosts: only the synthetic "/" exists.
 	for _, v := range p.Vhosts {
 		if v.Name == "/" {
 			actions = append(actions, defsNote(defVhost, "/", "/", "skipped", "already exists"))
 		} else {
-			actions = append(actions, defsNote(defVhost, v.Name, "", "failed", "only the default vhost is supported (D-1)"))
+			actions = append(actions, defsNote(defVhost, v.Name, "", "failed", "only the default vhost is supported"))
 		}
 	}
 
@@ -356,7 +355,7 @@ func (s *Server) planDefinitions(p *definitionsPayload, cur defsTopology, caps d
 			// CAP-maxExchanges counts non-system exchanges because the broker's
 			// own cap excludes ""/amq.* (see countUserExchanges).
 			if caps.MaxExchanges > 0 && countUserExchanges(cur.exchanges)+createdExchanges >= caps.MaxExchanges {
-				actions = append(actions, defsNote(defExchange, name, "/", "failed", "exchange cap exceeded (COMPAT-027)"))
+				actions = append(actions, defsNote(defExchange, name, "/", "failed", "exchange limit exceeded"))
 				continue
 			}
 			createdExchanges++
@@ -395,7 +394,7 @@ func (s *Server) planDefinitions(p *definitionsPayload, cur defsTopology, caps d
 		_, existed := cur.queues[name]
 		if !existed {
 			if caps.MaxQueues > 0 && len(cur.queues)+createdQueues >= caps.MaxQueues {
-				actions = append(actions, defsNote(defQueue, name, "/", "failed", "queue cap exceeded (COMPAT-027)"))
+				actions = append(actions, defsNote(defQueue, name, "/", "failed", "queue limit exceeded"))
 				continue
 			}
 			createdQueues++
@@ -404,7 +403,7 @@ func (s *Server) planDefinitions(p *definitionsPayload, cur defsTopology, caps d
 		// auto_delete/exclusive/arguments differ is REFUSED by the broker (it is
 		// never overwritten) and is reported here as `failed` with the broker's
 		// equivalence reason. A "mutable conflict overwrite" primitive is out of
-		// scope for mgmt-05 (§7.2 test 8 pins this behaviour).
+		// scope for the definitions import.
 		result := "created"
 		if existed {
 			result = "updated"
@@ -426,7 +425,7 @@ func (s *Server) planDefinitions(p *definitionsPayload, cur defsTopology, caps d
 
 	// 4. bindings. Deduplicated against cur.bindings by the SYNTHESISED
 	// properties_key plus (source, destination, destination_type); a payload
-	// properties_key is ignored and recomputed (D-8).
+	// properties_key is ignored and recomputed.
 	existing := make(map[string]struct{}, len(cur.bindings))
 	for _, vb := range cur.bindings {
 		existing[bindingIdentity(vb.Source, vb.Destination, vb.DestinationType, propertiesKey(vb.RoutingKey, vb.Arguments))] = struct{}{}
@@ -436,7 +435,7 @@ func (s *Server) planDefinitions(p *definitionsPayload, cur defsTopology, caps d
 		bn := p.Bindings[i]
 		// A binding whose identity cannot even be computed still carries the
 		// source/destination/properties_key it was given, so its failure item is
-		// as identifying as its skip item (§2.4 MUST).
+		// as identifying as its skip item.
 		view := &broker.BindingView{Source: bn.Source, Destination: bn.Destination, DestinationType: bn.DestinationType, RoutingKey: bn.RoutingKey, Arguments: bn.Arguments}
 		synth := propertiesKey(bn.RoutingKey, bn.Arguments)
 		if bn.DestinationType != "queue" && bn.DestinationType != "exchange" {
@@ -453,7 +452,7 @@ func (s *Server) planDefinitions(p *definitionsPayload, cur defsTopology, caps d
 			continue
 		}
 		if caps.MaxBindings > 0 && len(cur.bindings)+createdBindings >= caps.MaxBindings {
-			actions = append(actions, defsAction{Kind: defBinding, Name: bn.Destination, Vhost: "/", Result: "failed", Reason: "binding cap exceeded (COMPAT-027)", Binding: view, Key: synth, rtype: rtype})
+			actions = append(actions, defsAction{Kind: defBinding, Name: bn.Destination, Vhost: "/", Result: "failed", Reason: "binding limit exceeded", Binding: view, Key: synth, rtype: rtype})
 			continue
 		}
 		createdBindings++
@@ -468,8 +467,7 @@ func (s *Server) planDefinitions(p *definitionsPayload, cur defsTopology, caps d
 		actions = append(actions, action)
 	}
 
-	// 5. users / permissions: always skipped with a reason (BOB-6, FR-API-125,
-	// COMPAT-024). Standalone user/permission writes remain 501.
+	// 5. users / permissions: always skipped with a reason. Standalone user/permission writes remain 501.
 	for _, u := range p.Users {
 		actions = append(actions, defsNote(defUser, u.Name, "", "skipped", defsUsersSkippedReason))
 	}
@@ -480,11 +478,11 @@ func (s *Server) planDefinitions(p *definitionsPayload, cur defsTopology, caps d
 	return actions
 }
 
-const defsUsersSkippedReason = "user/permission management is not implemented (BOB-6)"
+const defsUsersSkippedReason = "user/permission management is not implemented"
 
 // countUserExchanges counts the NON-SYSTEM exchanges of a topology: the default
 // exchange ("") and every amq.* built-in are excluded, exactly as the broker's
-// own MaxExchanges backstop excludes them (COMPAT-027/CAP-maxExchanges).
+// own MaxExchanges backstop excludes them.
 func countUserExchanges(m map[string]defsExchange) int {
 	n := 0
 	for name := range m {
@@ -498,8 +496,8 @@ func countUserExchanges(m map[string]defsExchange) int {
 
 // --- executor ---------------------------------------------------------------
 
-// defsResult is one wire item of applied/skipped/failed. Field order is fixed
-// (FR-CONV-046). Name is used for exchanges/queues/users/permissions; the
+// defsResult is one wire item of applied/skipped/failed. Field order is fixed.
+// Name is used for exchanges/queues/users/permissions; the
 // source/destination fields are used for bindings.
 type defsResult struct {
 	Type            string `json:"type"`
@@ -520,7 +518,7 @@ type defsImportResultStrangeQ struct {
 	DryRun bool `json:"dry_run"`
 }
 
-// defsImportResponse is the import response body (mgmt-05 §2.4).
+// defsImportResponse is the import response body.
 type defsImportResponse struct {
 	Applied  []defsResult             `json:"applied"`
 	Skipped  []defsResult             `json:"skipped"`
@@ -536,9 +534,9 @@ type defsImportJobResult struct {
 }
 
 // runDefinitions executes planned actions. It is shared verbatim by dry-run and
-// apply, so a preview cannot diverge from the real merge (D-3). `applied` and
+// apply, so a preview cannot diverge from the real merge. `applied` and
 // `failed` are disjoint: an entity whose Apply returned an error is never
-// reported applied (FR-API-123), and the loop always continues (COMPAT-023).
+// reported applied, and the loop always continues.
 func (s *Server) runDefinitions(actions []defsAction, p *Principal, dryRun bool) (applied, skipped, failed []defsResult) {
 	applied = []defsResult{}
 	skipped = []defsResult{}
@@ -552,7 +550,7 @@ func (s *Server) runDefinitions(actions []defsAction, p *Principal, dryRun bool)
 			}
 			continue
 		}
-		// Per-target configure authorization (AUTH-016/AUTH-012): a denied
+		// Per-target configure authorization: a denied
 		// target is reported failed with a non-disclosing reason and never
 		// declared. The rest of the import still applies.
 		if !s.definitionsConfigureAllowed(p, a.rtype, a.Name) {
@@ -573,8 +571,8 @@ func (s *Server) runDefinitions(actions []defsAction, p *Principal, dryRun bool)
 }
 
 // failedResult renders one failed item. A binding failure carries its full
-// identity — source, destination, destination_type and the synthesised
-// properties_key — exactly like a skipped binding (§2.4 MUST); every other
+// identity, source, destination, destination_type and the synthesised
+// properties_key, exactly like a skipped binding; every other
 // kind carries {type,name,vhost,reason}.
 func failedResult(a defsAction, reason string) defsResult {
 	if a.Kind == defBinding && a.Binding != nil {
@@ -621,7 +619,7 @@ func noteResult(a defsAction) defsResult {
 	return defsResult{Type: string(a.Kind), Name: a.Name, Vhost: a.Vhost, Reason: sanitizedReason(a.Reason)}
 }
 
-// sanitizedReason strips control characters and caps length (SEC-085).
+// sanitizedReason strips control characters and caps length.
 func sanitizedReason(s string) string { return sanitizeField(s, 256) }
 
 // countApply reports how many actions would touch the broker.
@@ -636,10 +634,10 @@ func countApply(actions []defsAction) int {
 }
 
 // properties_key synthesis lives in jsonc.go (the canonical `propertiesKey`,
-// introduced by BOB-4): routing_key alone for empty arguments, else routing_key
+// introduced with the binding listing): routing_key alone for empty arguments, else routing_key
 // + "~" + SHA-256 of the canonical field-table JSON. The binding endpoints and
 // the definitions export/import MUST share that one function so a key produced
-// by an export round-trips into DELETE /api/bindings/... (FR-API-090, DIV-12).
+// by an export round-trips into DELETE /api/bindings/....
 
 func bindingIdentity(source, destination, destinationType, propsKey string) string {
 	var b strings.Builder
@@ -695,9 +693,9 @@ func sortPermissionOuts(items []defsPermissionOut) {
 
 // --- export builder ---------------------------------------------------------
 
-// buildDefinitionsExport renders the exact export document (FR-API-120/121).
-// manageUsers controls whether the user/permission sections are present
-// (AUTH-024); when withheld, both keys are omitted and named in
+// buildDefinitionsExport renders the exact export document.
+// manageUsers controls whether the user/permission sections are present;
+// when withheld, both keys are omitted and named in
 // strangeq.excluded_sections. The only volatile field is exported_at.
 func (s *Server) buildDefinitionsExport(cur defsTopology, manageUsers bool) definitionsExport {
 	excludes := append([]string(nil), defsExcludes...)
@@ -712,7 +710,7 @@ func (s *Server) buildDefinitionsExport(cur defsTopology, manageUsers bool) defi
 	exchanges := make([]defsExchangeOut, 0, len(cur.exchanges))
 	for _, ex := range cur.exchanges {
 		// The default exchange ("") is implicit and cannot be re-declared, so it
-		// is never exported (mgmt-05 §11: implicit default-exchange entities are
+		// is never exported (implicit default-exchange entities are
 		// excluded by design).
 		if ex.Name == "" {
 			continue

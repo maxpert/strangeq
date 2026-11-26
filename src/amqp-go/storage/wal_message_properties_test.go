@@ -16,7 +16,7 @@ import (
 // allPropertiesMessage builds a protocol.Message with every one of the 14
 // optional durable fields set to a distinct, non-default value, plus the
 // structural Exchange/RoutingKey/DeliveryMode and a body. It is the canonical
-// fixture for the ITER4 "persist the entire protocol.Message" contract: a
+// fixture for the v4 "persist the entire protocol.Message" contract: a
 // durable round-trip must reconstruct every field bit-identically, including the
 // 11 properties the pre-v4 record silently dropped (ContentType,
 // ContentEncoding, Priority, CorrelationID, ReplyTo, MessageID, Timestamp, Type,
@@ -69,9 +69,9 @@ func assertAllProperties(t *testing.T, got *protocol.Message, deathTime time.Tim
 	assertXDeathIntact(t, got.Headers, deathTime)
 }
 
-// TestWAL_AllProperties_RoundTrip is the headline ITER4 contract test: a message
+// TestWAL_AllProperties_RoundTrip is the headline v4 contract test: a message
 // carrying all 14 optional fields is written durably, recovered after a restart,
-// and every field must match — including the 11 pre-v4 dropped properties.
+// and every field must match, including the 11 pre-v4 dropped properties.
 func TestWAL_AllProperties_RoundTrip(t *testing.T) {
 	tmpDir := t.TempDir()
 
@@ -122,7 +122,7 @@ func TestWAL_Properties_EdgeCases(t *testing.T) {
 
 	t.Run("present-empty-strings-recover-empty", func(t *testing.T) {
 		// Present-but-empty string properties are encoded as absent (bit clear)
-		// and recover as "" — absent and present-empty are equal (unset AMQP prop).
+		// and recover as "": absent and present-empty are equal (unset AMQP prop).
 		msg := &protocol.Message{
 			RoutingKey: "rk", DeliveryMode: 1, Body: []byte("b"),
 			ContentType: "", CorrelationID: "", Type: "",
@@ -445,7 +445,7 @@ func TestWAL_V4_ByteGolden(t *testing.T) {
 	assert.Equal(t, uint16(0x0000), messagePresenceFlags(empty))
 }
 
-// TestWAL_BodyUnion_Seam proves the ITER4 body inline|reference union seam.
+// TestWAL_BodyUnion_Seam proves the v4 body inline|reference union seam.
 func TestWAL_BodyUnion_Seam(t *testing.T) {
 	t.Run("normal-message-emits-inline-kind-byte", func(t *testing.T) {
 		msg := &protocol.Message{Exchange: "ex", RoutingKey: "rk", DeliveryMode: 2, Body: []byte("body")}
@@ -461,14 +461,14 @@ func TestWAL_BodyUnion_Seam(t *testing.T) {
 	})
 
 	t.Run("reference-arm-parsed-to-BodyRef-and-optional-fields", func(t *testing.T) {
-		// Hand-craft a bodyKind==0x01 (reference) record as an ITER5 file writes it:
+		// Hand-craft a bodyKind==0x01 (reference) record as a shared-body file writes it:
 		// structural prefix, then [bodyKind 0x01][refLen u16][locator], then the
-		// optional fields in flag order. The ITER5 decoder change (§1.3) reads the
-		// locator into BodyRef and FALLS THROUGH to parse the optional fields,
+		// optional fields in flag order. The shared-body decoder change reads the
+		// locator into BodyRef and falls through to parse the optional fields,
 		// returning ok=true (Body==nil; body resolution is the caller's job). This
 		// is forward-only: no shipped build emits a 0x01 arm, so the ok=true
-		// behavior is observable only for ITER5-written files.
-		locator := make([]byte, 8) // ITER5 locator is an 8-byte file offset
+		// behavior is observable only for shared-body-written files.
+		locator := make([]byte, 8) // the locator is an 8-byte file offset
 		binary.BigEndian.PutUint64(locator, 4096)
 		var p []byte
 		p = binary.BigEndian.AppendUint16(p, msgFlagContentType) // one optional field present
@@ -485,7 +485,7 @@ func TestWAL_BodyUnion_Seam(t *testing.T) {
 
 		require.NotPanics(t, func() {
 			_, off, msg, ok := parseMessagePayload(p)
-			require.True(t, ok, "ITER5 parses a body-reference record (carrying BodyRef)")
+			require.True(t, ok, "the decoder parses a body-reference record (carrying BodyRef)")
 			assert.Equal(t, uint64(99), off)
 			assert.Equal(t, locator, msg.BodyRef, "the opaque locator is carried on BodyRef")
 			assert.Nil(t, msg.Body, "a reference record carries no inline body")
@@ -493,7 +493,7 @@ func TestWAL_BodyUnion_Seam(t *testing.T) {
 		})
 
 		// A reference record whose refLen claims more bytes than present must be
-		// rejected cleanly (bounds-checked), never OOB-panic.
+		// rejected cleanly (bounds-checked), never oob-panic.
 		var bad []byte
 		bad = binary.BigEndian.AppendUint16(bad, 0x0000)
 		bad = append(bad, 0x00)
@@ -509,16 +509,16 @@ func TestWAL_BodyUnion_Seam(t *testing.T) {
 	})
 }
 
-// TestWAL_HotPathZeroAlloc is STAGE A test 8b (allocation guard): the
-// no-properties / no-headers hot path must serialize with ZERO heap allocations
-// once the batch buffer has grown to steady state, exactly as before the format
-// change. A regression to per-record allocation fails here.
+// TestWAL_HotPathZeroAlloc is an allocation guard: the
+// no-properties / no-headers hot path must serialize with zero heap allocations
+// once the batch buffer has grown to steady state. A regression to per-record
+// allocation fails here.
 func TestWAL_HotPathZeroAlloc(t *testing.T) {
 	body := make([]byte, 4096)
 	for i := range body {
 		body[i] = byte(i & 0xff)
 	}
-	// No properties, no headers — the common durable message.
+	// No properties, no headers, the common durable message.
 	msg := &protocol.Message{Exchange: "ex", RoutingKey: "rk", DeliveryMode: 2, Body: body}
 
 	const perBatch = 8
@@ -542,7 +542,7 @@ func TestWAL_HotPathZeroAlloc(t *testing.T) {
 }
 
 // BenchmarkAppendMessageRecord_NoProps benchmarks the no-properties/no-headers
-// durable hot path (the Stage A target message shape).
+// durable hot path (the target message shape).
 func BenchmarkAppendMessageRecord_NoProps(b *testing.B) {
 	body := make([]byte, 4096)
 	msg := &protocol.Message{Exchange: "ex", RoutingKey: "rk", DeliveryMode: 2, Body: body}

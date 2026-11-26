@@ -7,11 +7,14 @@ manage.
 ## Installation
 
 These instructions target a Linux host with systemd. Run the file-copy commands
-from this repository's `deployment/systemd` directory. Hash generation requires `htpasswd` (typically `apache2-utils` on
-Debian/Ubuntu or `httpd-tools` on RHEL-family systems).
+from this repository's `deployment/systemd` directory. Hash generation requires
+`htpasswd` (usually `apache2-utils` on Debian/Ubuntu or `httpd-tools` on
+RHEL-family systems).
 
 The shipped config listens on all interfaces with password authentication, but
-without TLS or resource authorization. Before exposing the listener on an
+without TLS or resource authorization. It uses the default standalone storage
+engine. For the Raft journal or a cluster, add a `cluster` section as described in
+[Clustering](../../docs/CLUSTERING.md). Before exposing the listener on an
 untrusted network, add [TLS](../../docs/TLS.md), set
 `security.authorizationenabled: true` to enforce the auth-file permissions, and
 restrict network access.
@@ -85,7 +88,9 @@ permissions they need. See [Authorization](../../docs/AUTHORIZATION.md).
 
 The broker reads `auth.json` on startup and re-reads it on `systemctl reload`
 (SIGHUP). Existing AMQP connections keep their user snapshot. Reconnect clients
-when changing their permissions. Other settings require a restart.
+when changing their permissions. Other settings require a restart, with one
+exception: a broker started with `cluster.local: true` also applies new peer
+settings on SIGHUP. See [Clustering](../../docs/CLUSTERING.md).
 
 ### 5. Install Service File
 
@@ -205,14 +210,16 @@ for managed retention. A `copytruncate` rotation can lose log lines.
 
 ## Security Hardening
 
-The provided service file includes several security hardening options:
+The shipped service file sets these hardening options:
 
-- `NoNewPrivileges=true` - Prevents privilege escalation
-- `PrivateTmp=true` - Uses private /tmp directory
-- `ProtectSystem=strict` - Makes most of filesystem read-only
-- `ProtectHome=true` - Makes /home inaccessible
-- `ReadWritePaths=/var/lib/amqp` - Allows service data writes under that path
-- `UMask=0027` - Removes world access and group-write permission from new files
+| Option | Effect |
+|---|---|
+| `NoNewPrivileges=true` | Blocks privilege escalation |
+| `PrivateTmp=true` | Gives the service its own `/tmp` |
+| `ProtectSystem=strict` | Makes most of the filesystem read-only |
+| `ProtectHome=true` | Hides `/home` |
+| `ReadWritePaths=/var/lib/amqp` | Allows writes only under the data path |
+| `UMask=0027` | New files get no world access and no group write |
 
 ### Additional Hardening (Optional)
 
@@ -238,7 +245,9 @@ AmbientCapabilities=
 
 Permit only the client network that needs access. The examples below use
 `10.0.0.0/8`. Replace it with your client CIDR and use the configured AMQP port
-(5671 if you selected the conventional TLS port). Choose the tool your host uses.
+(5671 if you selected the conventional TLS port). In a cluster, also open the
+peer port from `cluster.peer_address` between brokers only. Choose the tool your
+host uses.
 
 ### UFW (Ubuntu/Debian)
 

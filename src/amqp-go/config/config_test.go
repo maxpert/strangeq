@@ -569,19 +569,19 @@ func TestCRCTriState_EngineOverlay(t *testing.T) {
 }
 
 // TestValidateHotCacheEffectiveBudgets pins that the hot-cache budgets are
-// validated against the EFFECTIVE values -- the ones the storage layer will
-// actually apply -- and not against the RAW engine configuration.
+// validated against the EFFECTIVE values (the ones the storage layer will
+// actually apply) and not against the RAW engine configuration.
 //
-// THE DEFECT: the validation compared the global budget against the RAW
+// The defect: the validation compared the global budget against the RAW
 // per-queue value, which is 0 when the per-queue budget is unset. The storage
 // layer substitutes a 64 MiB per-queue default in that case, so
 // `hot_cache_queue_bytes: 0` with `hot_cache_global_bytes: 33554432`
 // (32 MiB) PASSED validation and produced newHotCache(64 MiB, 32 MiB): the
 // per-queue budget could never bind, the GLOBAL eviction was always the one
-// that fired, and the queue-local eviction -- the fix for the multi-queue
-// starvation -- was dead in that configuration.
+// that fired, and the queue-local eviction, which prevents multi-queue
+// starvation, was dead in that configuration.
 //
-// WHAT A MUTATION WOULD BREAK: comparing the raw values again (or dropping
+// What a mutation would break: comparing the raw values again (or dropping
 // the effective-value resolution) makes the 32 MiB-global / unset-per-queue
 // combination validate, and the "must be rejected" assertion below fails.
 func TestValidateHotCacheEffectiveBudgets(t *testing.T) {

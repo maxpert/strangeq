@@ -1,21 +1,29 @@
 # Client Examples
 
-Examples for Python, Node.js, and Go using the default local broker at
-`localhost:5672`, with authentication disabled. The `guest` credentials used by
-client defaults are not a configured production account. For authenticated
-deployments, supply your own credentials and use [TLS](docs/TLS.md).
+Python, Node.js and Go examples against a local broker at `localhost:5672`
+with authentication off. StrangeQ speaks AMQP 0.9.1, so these are the same
+calls you'd make against RabbitMQ. The `guest` credentials are just the client
+defaults. With authentication on, use your own credentials and
+[TLS](docs/TLS.md).
 
-Run a consumer before publishing to a fanout or topic exchange: messages sent
-before its temporary queue is bound have no destination. The basic examples
-share a durable `task_queue`. All three languages can use the same queue.
-Fanout and topic examples use non-durable exchanges and temporary queues.
+The basic examples share a durable `task_queue`, so a publisher in one language
+can feed a consumer in another. Fanout and topic examples use non-durable
+exchanges and temporary queues. Start the consumer first: a message published
+before its queue is bound has nowhere to go.
 
-Basic publishers wait for broker confirms. A confirm is a broker acknowledgement,
-not proof that a consumer processed the message. Persistent messages, durable
-queues, and the configured [storage durability](src/amqp-go/config.sample.yaml)
-determine restart behavior. The routing and RPC examples illustrate the API.
-production applications also need reconnect handling, bounded work, and explicit
-error handling. RPC examples allow one outstanding call per client.
+Basic publishers wait for a publisher confirm. A confirm means the broker stored
+the message, not that a consumer handled it. Whether it survives a restart
+depends on persistent delivery mode, a durable queue and
+[`storage.durability`](QUICKSTART.md#pick-a-storage-engine). These examples skip
+reconnect handling and most error handling, which real applications need. The
+RPC clients allow one call in flight at a time.
+
+**On the Raft journal engine** (`cluster.local: true` or a cluster), exclusive
+queues are refused with `406 PRECONDITION_FAILED`. The fanout, topic and RPC
+examples below declare exclusive server-named queues, so they only run as
+written on the default standalone engine. On the Raft engine, declare a named,
+non-exclusive queue instead (for example `logs-worker-1`) and delete it when the
+consumer exits. See [Protocol limits](#protocol-limits).
 
 ## Table of Contents
 
@@ -1008,23 +1016,50 @@ func consumeFromTopic(bindingKeys []string) {
 
 ## Protocol limits
 
-The standalone broker supports a subset of RabbitMQ's AMQP extensions.
+These apply to both engines:
 
-- Priority queues, consumer priorities, lazy queues, SASL EXTERNAL, and multi-step
-  SASL challenge-response are unsupported.
-- Global prefetch is accepted but applied per consumer. Nonzero prefetch size is
-  rejected with a connection-level `540 NOT_IMPLEMENTED` error.
-- A full `reject-publish` queue produces a negative publisher confirm when
-  confirms are enabled. Without confirms, a mandatory publish produces
-  `basic.return` and a non-mandatory publish is silently dropped. Transactions
-  enforce the queue limit by dropping refused copies while committing the
-  remaining operations.
-- Zero-TTL messages expire without a publish-time handoff to a waiting consumer.
-  Malformed per-message expiration values are treated as no per-message TTL,
-  although a queue TTL still applies.
+- SASL `PLAIN` and `ANONYMOUS` are the only mechanisms. `AMQPLAIN`, `EXTERNAL`
+  and multi-step challenge-response aren't supported.
+- Priority queues, consumer priorities, single-active-consumer and lazy queues
+  aren't implemented. Their arguments (`x-max-priority`, `x-priority`,
+  `x-single-active-consumer`, `x-queue-mode`) are accepted and have no effect.
+  `x-queue-type` is accepted too, so a client that declares `quorum` queues
+  still works.
+- Alternate exchanges aren't implemented. The standalone engine stores the
+  `alternate-exchange` argument but doesn't route to it. The Raft engine
+  refuses it.
+- Virtual hosts don't isolate anything. The standalone engine checks
+  permissions per vhost name, but every vhost sees the same queues and
+  exchanges. The Raft engine only accepts `/`.
+- `basic.qos` with `global=true` is accepted but applied per consumer. A nonzero
+  prefetch size closes the connection with `540 NOT_IMPLEMENTED`.
 
-See [cluster behavior and limits](docs/CLUSTERING.md#behavior-and-limits) for
-replicated queues and the subset available in cluster mode.
+On the default standalone engine:
+
+- When a queue with `x-overflow=reject-publish` is full, a confirm-mode publish
+  gets a `basic.nack`. Without confirms, a mandatory publish comes back as
+  `basic.return` (RabbitMQ drops it silently) and a non-mandatory publish is
+  dropped. Inside a transaction, the refused copy is dropped and the rest of the
+  commit goes through.
+- A message with a TTL of 0 expires at once, even when a consumer is waiting. A
+  malformed per-message `expiration` counts as no per-message TTL, and any queue
+  TTL still applies.
+
+On the Raft journal engine, these are refused:
+
+- transactions (`tx.select` closes the connection with `540 NOT_IMPLEMENTED`)
+- exclusive or auto-delete queues, and exclusive consumers
+- per-message `expiration`
+- `x-message-ttl`, `x-expires`, `x-max-length` and `x-max-length-bytes`
+- any dead-letter or overflow setup other than `x-dead-letter-exchange` with
+  `x-dead-letter-strategy=at-least-once` and `x-overflow=reject-publish` on a
+  durable queue
+- auto-delete exchanges, `alternate-exchange` and exchange-to-exchange bindings
+- virtual hosts other than `/`
+
+Refused queue and binding arguments close the channel with
+`406 PRECONDITION_FAILED`. See [the clustering guide](docs/CLUSTERING.md) for
+how replicated queues behave.
 
 ## Next Steps
 

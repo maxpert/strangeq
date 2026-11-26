@@ -13,22 +13,23 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// review-4 N-1 — the metadata tier has the SAME client-controlled-name hole as
-// the segment tier, and Step 4 logged it as "different tier".
+// The metadata tier has the same client-controlled-name hazard as
+// the segment tier.
 //
-// It is the same defect with the same silent-loss shape. The reviewer executed
-// StoreQueue("../../../pwned-queue") -> err=nil, with the CBOR file written
-// OUTSIDE the data directory. Beyond the arbitrary-write primitive, ListQueues
-// enumerates metadata/queues/*.cbor, so such a queue's record — including its
-// write-once delivery-tag Ordinal — is invisible at the next boot, after which
-// existingOrdinalLocked assigns a FRESH ordinal and every confirmed durable
-// record already on disk under the old ordinal takes recovery's Case B "dead
-// incarnation" branch and is discarded.
+// A name such as "../../../pwned-queue" must not make StoreQueue write
+// outside the data directory (an arbitrary-write primitive), and must not
+// make a record disappear silently: ListQueues enumerates
+// metadata/queues/*.cbor, so a queue whose record is not found there has its
+// record, including its write-once delivery-tag Ordinal, invisible at the next
+// boot. existingOrdinalLocked would then assign a fresh ordinal and every
+// confirmed durable record already on disk under the old ordinal would take
+// recovery's "dead incarnation" branch and be discarded.
 //
-// The mechanism is the same one chosen for B-1: the artifact carries its own
-// identity and the reader CHECKS it. For segments that identity is a marker file
-// inside the directory; for metadata the CBOR record's own Name field already is
-// one, so the filename becomes a slot rather than a decodable encoding.
+// The mechanism is the one chosen for the segment tier: the artifact carries
+// its own identity and the reader checks it. For segments that identity is a
+// marker file inside the directory; for metadata the CBOR record's own Name
+// field already is one, so the filename becomes a slot rather than a
+// decodable encoding.
 // ---------------------------------------------------------------------------
 
 // hostileNames are exactly the shapes an authenticated client can send in
@@ -114,7 +115,7 @@ func TestMetadataPath_ClientControlledNamesCannotEscapeTheDataDirectory(t *testi
 			_ = pm.StoreBinding(name, name, name, nil)
 			_ = pm.StoreExchangeBinding(name, name, name, nil)
 			// DeleteConsumer is reachable from basic.cancel with a
-			// client-controlled queue name AND consumer tag, and it is an
+			// client-controlled queue name and consumer tag, and it is an
 			// os.Remove.
 			_ = pm.DeleteConsumer(name, name)
 			_, _ = pm.GetConsumer(name, name)
@@ -124,9 +125,9 @@ func TestMetadataPath_ClientControlledNamesCannotEscapeTheDataDirectory(t *testi
 			require.Equal(t, "do not touch", string(body),
 				"ESCAPE: name %q overwrote a file outside the data directory", name)
 
-			// The whole ROOT is walked, not just the data directory: the
-			// reviewer's own reproduction landed pwned-queue.cbor as a SIBLING
-			// of the data directory, which a walk rooted at dataDir cannot see.
+			// The whole root is walked, not just the data directory: such a name
+			// would land pwned-queue.cbor as a sibling of the data directory, which a
+			// walk rooted at dataDir cannot see.
 			wantPrefix := filepath.Join("data", MetadataDir) + string(filepath.Separator)
 			for _, f := range filesUnder(t, root) {
 				if f == filepath.Join("outside", "victim.cbor") {
@@ -140,9 +141,9 @@ func TestMetadataPath_ClientControlledNamesCannotEscapeTheDataDirectory(t *testi
 }
 
 // TestMetadataPath_OrdinaryNamesKeepTheirExistingFile is the migration half:
-// every name that is already a legal single path element must keep the EXACT
-// file it has today, including a "%"-prefixed one. review-4's B-1 was caused by
-// a scheme that made "%" special; the metadata tier must not repeat it.
+// every name that is already a legal single path element must keep the exact
+// file it has today, including a "%"-prefixed one. Reserving "%" as an escape
+// prefix would break such names; the metadata tier must not do that.
 func TestMetadataPath_OrdinaryNamesKeepTheirExistingFile(t *testing.T) {
 	dataDir := t.TempDir()
 	pm, err := NewPersistentMetadataStore(dataDir)
@@ -152,7 +153,7 @@ func TestMetadataPath_OrdinaryNamesKeepTheirExistingFile(t *testing.T) {
 		"orders", "my.queue", "amq.gen-JzTY6a2Cs0M1F0J2vTvKLg",
 		"orders queue", "queue:with:colons", "héllo-ünicode",
 		"50%off", "%2f", "%", "%deadbeef", `a\b`,
-		// The longest name the OLD build could actually write: atomicWrite's
+		// The longest name an earlier build could actually write: atomicWrite's
 		// temp file is name + ".cbor" + ".tmp", so 246 bytes is the boundary and
 		// 247 already fails. Anything at or below it must keep its exact file.
 		strings.Repeat("q", 246),
@@ -167,7 +168,7 @@ func TestMetadataPath_OrdinaryNamesKeepTheirExistingFile(t *testing.T) {
 }
 
 // TestMetadataPath_EveryStoredNameSurvivesListAndGet is the property that makes
-// the traversal fix safe: whatever slot a record lands in, ListQueues must
+// the escaping safe: whatever slot a record lands in, ListQueues must
 // attribute it to the queue that wrote it, and GetQueue must find it by name.
 // A queue whose record is invisible at boot loses its write-once Ordinal.
 func TestMetadataPath_EveryStoredNameSurvivesListAndGet(t *testing.T) {
@@ -189,7 +190,7 @@ func TestMetadataPath_EveryStoredNameSurvivesListAndGet(t *testing.T) {
 			// refused and assert it stays absent rather than half-written.
 			_, gerr := pm.GetQueue(name)
 			require.Error(t, gerr,
-				"queue %q was refused by StoreQueue but is readable back — a half-written record", name)
+				"queue %q was refused by StoreQueue but is readable back; a half-written record", name)
 			continue
 		}
 		stored[name] = ordinal
@@ -225,19 +226,18 @@ func TestMetadataPath_EveryStoredNameSurvivesListAndGet(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// review-4 N-4 — "every fault names its artifact by absolute path" held only
+// "every fault names its artifact by absolute path" held only
 // because the tests used t.TempDir()
 // ---------------------------------------------------------------------------
 
-// TestStoragePath_ArtifactPathsAreAbsoluteAtShippedDefaults pins N-4.
+// TestStoragePath_ArtifactPathsAreAbsoluteAtShippedDefaults pins that every
+// recovery fault names its artifact by absolute path.
 //
-// step4.md §5 asserts that every Fatal/Degraded fault names its artifact by
-// absolute path, and the tests asserted filepath.IsAbs — and passed, because
-// t.TempDir() is absolute. There was no filepath.Abs anywhere in production code
-// and config.DefaultConfig() ships Storage.Path: "./data", so at SHIPPED DEFAULTS
-// the refusal message told an operator to "move the listed files OUT OF THE
-// DIRECTORY" while naming them relative to whatever directory the process
-// started in.
+// Asserting filepath.IsAbs on paths under t.TempDir() would pass trivially,
+// because a temp dir is already absolute. config.DefaultConfig() ships
+// Storage.Path: "./data", so at shipped defaults the refusal message tells an
+// operator to "move the listed files out of the directory" and must name them
+// by absolute path, not relative to whatever directory the process started in.
 //
 // The fixture's premise is the relative path itself, so it is asserted.
 func TestStoragePath_ArtifactPathsAreAbsoluteAtShippedDefaults(t *testing.T) {
@@ -271,11 +271,11 @@ func TestStoragePath_ArtifactPathsAreAbsoluteAtShippedDefaults(t *testing.T) {
 // generated slots live in a subdirectory.
 //
 // Queue "/" needs a generated slot, and the obvious generated spelling of "/" is
-// "%2f.cbor" — which is queue "%2f"'s OWN literal file. In one flat directory,
+// "%2f.cbor", which is queue "%2f"'s own literal file. In one flat directory,
 // whichever declared first would take it and the other would have to be refused,
 // so a previously-legal name ("%2f" has always worked) could start failing
-// because of a name that never worked. That is review-4 B-2's shape, and this
-// test exists so nobody flattens the namespaces later.
+// because of a name that never worked. This test exists so nobody flattens the
+// namespaces later.
 func TestMetadataPath_AGeneratedSlotCanNeverDisplaceALiteralOne(t *testing.T) {
 	for _, order := range [][2]string{{"/", "%2f"}, {"%2f", "/"}} {
 		t.Run(order[0]+"_then_"+order[1], func(t *testing.T) {
@@ -286,7 +286,7 @@ func TestMetadataPath_AGeneratedSlotCanNeverDisplaceALiteralOne(t *testing.T) {
 			require.True(t, metadataSlotIsEscaped("/"),
 				"PREMISE: %q must need a generated slot, or this fixture asserts nothing", "/")
 			require.False(t, metadataSlotIsEscaped("%2f"),
-				"PREMISE: %q must keep its literal slot — it has always worked", "%2f")
+				"PREMISE: %q must keep its literal slot; it has always worked", "%2f")
 
 			ordinals := map[string]uint64{order[0]: 11, order[1]: 22}
 			for _, name := range order {

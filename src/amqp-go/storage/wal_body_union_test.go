@@ -1,27 +1,27 @@
 package storage
 
-// THE WAL'S BYTES MUST BE IDENTICAL TO THE CONTIGUOUS WRITER'S, WHATEVER
-// THE BODY-UNION ARM IS.
+// The WAL's bytes must be identical to the contiguous writer's, whatever
+// the body-union arm is.
 //
 // The copy-free writer stages a record as three pieces: the WAL-owned
-// header, the message's body (ALIASED — handed to the kernel by reference)
+// header, the message's body (aliased, handed to the kernel by reference)
 // and the optional-property tail. The header carries the body union's
-// DISCRIMINATOR and LENGTH:
+// discriminator and length:
 //
 //	bodyKind 0x00 (inline): [bodyLen u32][the body bytes]
 //	bodyKind 0x01 (ref):   [refLen u16][the locator bytes]
 //
 // So the bytes that belong between the length field and the optional fields
-// are the BODY for the inline arm and the LOCATOR for the reference arm. The
-// record's length field, its CRC span and its staged piece must all use THAT
-// selection — a selection that mixes the two arms produces a record that is
+// are the body for the inline arm and the locator for the reference arm. The
+// record's length field, its CRC span and its staged piece must all use that
+// selection. A selection that mixes the two arms produces a record that is
 // not byte-identical to what appendMessageRecord writes for the same
 // message.
 //
-// The failure this pins is not hypothetical: with a message that carries a
-// BodyRef locator, the inline body bytes used to be staged where the
-// locator belongs (or, with a nil body, the locator was dropped from the
-// file entirely and the optional fields followed the reference header).
+// The failure this pins: with a message that carries a BodyRef locator, the
+// inline body bytes would be staged where the locator belongs (or, with a nil
+// body, the locator would be dropped from the file entirely and the optional
+// fields would follow the reference header).
 
 import (
 	"bytes"
@@ -47,8 +47,8 @@ func captureWALWritePieces(t *testing.T) *[][]byte {
 }
 
 // TestWALWrite_ReferenceArmBytesAreIdenticalToTheContiguousWriter pins the
-// REFERENCE arm: a message that carries a BodyRef locator (and a DIFFERENT,
-// non-nil inline body) must be written with the LOCATOR, exactly as the
+// reference arm: a message that carries a BodyRef locator (and a different,
+// non-nil inline body) must be written with the locator, exactly as the
 // contiguous writer writes it.
 func TestWALWrite_ReferenceArmBytesAreIdenticalToTheContiguousWriter(t *testing.T) {
 	dir := t.TempDir()
@@ -86,7 +86,7 @@ func TestWALWrite_ReferenceArmBytesAreIdenticalToTheContiguousWriter(t *testing.
 		"the reference arm must be written byte-identically to the contiguous writer:\n got %x\nwant %x",
 		got, want)
 
-	// AND THE LOCATOR — not the inline body — is what was written.
+	// And the locator, not the inline body, is what was written.
 	require.Contains(t, string(got), string(locator),
 		"the reference arm must carry the locator")
 	require.NotContains(t, string(got), string(msg.Body),
@@ -94,7 +94,7 @@ func TestWALWrite_ReferenceArmBytesAreIdenticalToTheContiguousWriter(t *testing.
 }
 
 // TestWALWrite_InlineArmBytesAreIdenticalToTheContiguousWriter is the
-// REVERSE case: a message with a body and NO locator is written with the
+// reverse case: a message with a body and no locator is written with the
 // body, exactly as the contiguous writer writes it.
 func TestWALWrite_InlineArmBytesAreIdenticalToTheContiguousWriter(t *testing.T) {
 	dir := t.TempDir()
@@ -133,7 +133,7 @@ func TestWALWrite_InlineArmBytesAreIdenticalToTheContiguousWriter(t *testing.T) 
 
 // TestWALWrite_ReferenceArmKeepsTheOptionalFieldsAfterTheHeader pins the
 // other half of the reference arm: the optional fields follow the reference
-// header (and the locator), and they are NOT glued onto the header — which
+// header (and the locator), and they are not glued onto the header, which
 // is what a dropped locator would produce.
 func TestWALWrite_ReferenceArmKeepsTheOptionalFieldsAfterTheHeader(t *testing.T) {
 	dir := t.TempDir()

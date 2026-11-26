@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-// TestQueueState_ReadyBytes_ZeroByDefault verifies the SQ-11 byte counter is
+// TestQueueState_ReadyBytes_ZeroByDefault verifies the max-length byte counter is
 // zero on a freshly created QueueState (nothing has wired it yet).
 func TestQueueState_ReadyBytes_ZeroByDefault(t *testing.T) {
 	qs := NewQueueState(0)
@@ -15,7 +15,7 @@ func TestQueueState_ReadyBytes_ZeroByDefault(t *testing.T) {
 	}
 }
 
-// TestQueueState_ReadyBytes_AddSub exercises the add/sub accessors used by SQ-11
+// TestQueueState_ReadyBytes_AddSub exercises the add/sub accessors used by max-length
 // to track ready-message bytes for x-max-length-bytes enforcement.
 func TestQueueState_ReadyBytes_AddSub(t *testing.T) {
 	qs := NewQueueState(0)
@@ -39,7 +39,7 @@ func TestQueueState_ReadyBytes_AddSub(t *testing.T) {
 }
 
 // TestQueueState_ReadyBytes_ConcurrentAtomic proves the counter is a real atomic
-// (no lost updates under concurrent add/sub) — SQ-11 mutates it from the publish
+// (no lost updates under concurrent add/sub): max-length enforcement mutates it from the publish
 // path and the claim/ack path concurrently.
 func TestQueueState_ReadyBytes_ConcurrentAtomic(t *testing.T) {
 	qs := NewQueueState(0)

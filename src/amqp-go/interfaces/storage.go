@@ -23,7 +23,7 @@ type Storage interface {
 	AtomicStorage
 }
 
-// SharedDurableSub is one fan-out target of an ITER5 fused shared-body durable
+// SharedDurableSub is one fan-out target of a fused shared-body durable
 // write: a per-queue message copy that will carry a body REFERENCE to the single
 // shared body (Message.Body of every sub points at the same slice). OnDurable
 // fires after THIS copy's WAL record is durable (fsync completed), so the broker
@@ -42,15 +42,15 @@ type MessageStore interface {
 	StoreMessage(queueName string, message *protocol.Message) error
 
 	// LoadMessageFromRecovery loads a message directly into memory during recovery
-	// Does NOT write to WAL (message is already in WAL, we're loading FROM WAL)
+	// Does NOT write to WAL (message is already in WAL, we're loading from WAL)
 	LoadMessageFromRecovery(queueName string, message *protocol.Message) error
 
 	// GetMessage retrieves a specific message by delivery tag.
 	//
-	// IT IS A PEEK: it does NOT admit what it read into the hot cache. The
+	// It is a peek: it does NOT admit what it read into the hot cache. The
 	// hot cache holds PUBLISHED messages, and the queue's reported message
 	// count and message list are hot-resident operations over exactly that
-	// set — a read that admitted what it read would turn a READ into a
+	// set, a read that admitted what it read would turn a READ into a
 	// PUBLISH as far as the count is concerned (the TTL reaper probes every
 	// ready tag on every sweep, and each probe would inflate the count).
 	//
@@ -61,7 +61,7 @@ type MessageStore interface {
 	GetMessage(queueName string, deliveryTag uint64) (*protocol.Message, error)
 
 	// GetMessageForDelivery retrieves a specific message by delivery tag for
-	// a CONSUMER DELIVERY, and admits what it read into the hot cache (the
+	// a consumer delivery, and admits what it read into the hot cache (the
 	// write-through admission: the message is in the consumer's working set,
 	// so it is RAM-resident again).
 	//
@@ -69,7 +69,7 @@ type MessageStore interface {
 	// is never admitted, never served from the hot cache and never counted
 	// by it.
 	//
-	// It is atomic with the queue's RANGE REMOVALS too (the range purge and
+	// It is atomic with the queue's range removals too (the range purge and
 	// the queue deletion): a tag settled by either is never admitted, never
 	// served from the hot cache and never counted by it.
 	// Absence and read failures have the same meaning as for GetMessage.
@@ -137,7 +137,7 @@ type MetadataStore interface {
 	GetExchangeBindingsFrom(source string) ([]*ExchangeBinding, error)
 
 	// SnapshotBindings returns every queue binding and every
-	// exchange-to-exchange binding in one bounded read (BOB-4). The queue
+	// exchange-to-exchange binding in one bounded read. The queue
 	// bindings come from an authoritative sync.Map (no per-binding disk read);
 	// the exchange bindings are read from the metadata directory. The returned
 	// slices are freshly allocated and owned by the caller.

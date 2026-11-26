@@ -11,7 +11,7 @@ import (
 
 func main() {
 	// Create a new AMQP server. Build() is used directly rather than a
-	// convenience constructor: it can REFUSE to start on a data directory whose
+	// convenience constructor: it can refuse to start on a data directory whose
 	// recovery cannot be completed safely (see --unsafe-recovery), and a
 	// constructor that swallowed that error would boot an empty broker and
 	// start confirming durable publishes it can never recover.

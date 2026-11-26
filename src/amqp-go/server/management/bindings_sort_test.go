@@ -9,16 +9,15 @@ import (
 	"github.com/maxpert/amqp-go/broker"
 )
 
-// bindingsPage is the minimal `page`-envelope shape (FR-CONV-052) used to read
+// bindingsPage is the minimal `page`-envelope shape used to read
 // one page of /api/bindings.
 type bindingsPage struct {
 	Items []map[string]any `json:"items"`
 }
 
-// TestBindings_DefaultSortStable pins WS4 review finding 6: with no `sort`
-// parameter, GET /api/bindings must apply a stable default order so paging is
-// deterministic even though the broker's ListBindings returns sync.Map Range
-// order.
+// TestBindings_DefaultSortStable pins that with no `sort` parameter, GET
+// /api/bindings must apply a stable default order so paging is deterministic
+// even though the broker's ListBindings returns sync.Map Range order.
 func TestBindings_DefaultSortStable(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	e.declareExchange(t, "sort-ex", "topic")

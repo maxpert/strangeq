@@ -22,7 +22,7 @@ Thank you for downloading StrangeQ (module: github.com/maxpert/amqp-go).
 ## Defaults
 
 - Address: 127.0.0.1:5672 (loopback only)
-- Storage: persistent, ./data (fsync on, CRC on)
+- Storage: persistent, ./data (durability: barrier, CRC on)
 - Authentication: disabled
 - TLS: disabled
 - Telemetry: disabled
@@ -87,9 +87,11 @@ Options:
 
 ## Health and shutdown
 
-With telemetry enabled, GET /health returns 200 only after recovery completed
-and the AMQP listener is bound; it returns 503 while starting and immediately
-after SIGTERM. SIGTERM triggers a graceful shutdown with a 30 s budget.
+With telemetry enabled, the telemetry listener starts after recovery, so
+connections to it are refused while the broker recovers. After that, GET
+/health returns 503 until the AMQP listener is bound (and, in cluster mode,
+the broker has enrolled), 200 when ready, and 503 again after SIGTERM.
+SIGTERM triggers a graceful shutdown with a 30 s budget.
 
 ## Documentation
 

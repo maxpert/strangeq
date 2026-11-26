@@ -11,9 +11,9 @@ import (
 
 // readProcessRSSBytes returns the resident set size of the current process by
 // reading /proc/self/statm (field 2 = resident pages) and multiplying by the
-// page size. This is the *process* RSS — it includes off-heap allocations (WAL
+// page size. This is the *process* RSS; it includes off-heap allocations (WAL
 // mmap, cgo, allocator fragmentation) that Go's runtime.MemStats.HeapInuse
-// misses, which is why SQ-12 measures RSS rather than the Go heap.
+// misses, which is why the resource alarm measures RSS rather than the Go heap.
 func readProcessRSSBytes() (uint64, bool) {
 	data, err := os.ReadFile("/proc/self/statm")
 	if err != nil {

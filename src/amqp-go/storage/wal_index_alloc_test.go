@@ -1,20 +1,17 @@
 package storage
 
-// THE ALLOCATION BUDGET OF THE WAL INDEX'S PER-MESSAGE UPDATE.
+// The allocation budget of the WAL index's per-message update.
 //
-// The index's copy list used to be a Go MAP PER PUBLISHED MESSAGE
-// (map[recordKey]map[recordPos]*segmentRecord): the common case is exactly
-// ONE physical copy per (queue, tag), so every message allocated a map
-// header plus a bucket array (~256 bytes and two allocations) to hold a
-// single pointer, and threw it away when the message was acknowledged.
+// The index's copy list is a slice of the physical copies
+// (map[recordKey][]*segmentRecord). The common case is exactly one physical
+// copy per (queue, tag), so indexing one record costs one allocation (the
+// one-element slice). A Go map per published message
+// (map[recordKey]map[recordPos]*segmentRecord) would cost two, a map header
+// plus a bucket array (~256 bytes), to hold a single pointer, and throw it away
+// when the message is acknowledged.
 //
-// The copy list is now a SLICE of the physical copies
-// (map[recordKey][]*segmentRecord) -- the same shape the legacy segment tier
-// already used -- so indexing one record costs ONE allocation (the
-// one-element slice) instead of two.
-//
-// THIS TEST NAMES NO MAP TYPE, so it compiles against BOTH shapes and
-// measures the difference directly.
+// This test names no map type, so it compiles against both shapes and measures
+// the difference directly.
 
 import (
 	"runtime"
@@ -23,15 +20,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestWALIndexUpdate_AllocatesNoMapPerMessage is the ALLOCATION BUDGET that
-// the per-message map broke.
+// TestWALIndexUpdate_AllocatesNoMapPerMessage is the allocation budget for
+// indexing a record: how many heap allocations does it cost?
 //
-// It is written against the index API only -- it names no map type -- so it
-// compiles against BOTH shapes and measures the difference directly: how many
-// heap allocations does indexing ONE record cost?
+// It is written against the index API only (it names no map type), so it
+// compiles against both shapes and measures the difference directly.
 //
-// The per-message map cost two allocations per record (the map header and its
-// bucket array). The slice costs ONE (the one-element slice). The budget is
+// A per-message map costs two allocations per record (the map header and its
+// bucket array). The slice costs one (the one-element slice). The budget is
 // 1.5 allocations per indexed record: the map shape lands at ~2.0 and fails,
 // the slice shape lands at ~1.0 and passes.
 func TestWALIndexUpdate_AllocatesNoMapPerMessage(t *testing.T) {
@@ -39,7 +35,7 @@ func TestWALIndexUpdate_AllocatesNoMapPerMessage(t *testing.T) {
 	qw := &QueueWAL{}
 	qw.initIndexShards()
 	// The records themselves are allocated up front: this test is about the
-	// INDEX's per-record cost, not about the record allocation.
+	// index's per-record cost, not about the record allocation.
 	recs := make([]segmentRecord, n)
 	for i := range recs {
 		recs[i].pos = recordPos{segmentID: 1, position: int64(i)}

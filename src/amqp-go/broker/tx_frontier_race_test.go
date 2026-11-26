@@ -11,41 +11,37 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// tx_frontier_race_test.go — guard for the transactional publish sibling of the
-// frontier strand (always-reserve-at-mint iteration).
+// tx_frontier_race_test.go guards the transactional publish path against a
+// delivery-frontier race.
 //
-// THE BUG (pre-fix): PublishMessageTx mints its delivery tag lock-free
-// (b.globalDeliveryTag.Add(1), NOT through FrontierReserve). The tag is staged
-// in a transaction buffer. After commit, a deferred closure makes the tag
-// visible with the old 3-way check (FrontierPublishTransient if frontier-active,
-// else Publish). A concurrent PublishMessage does FrontierReserve(H > L),
-// stores, FrontierComplete(H, true) — head advances past L. The consumer claims
-// L, GetMessage misses (the tx message is still in the buffer, not real storage),
-// and gap-skips it. When the tx commits and the deferred closure runs
-// FrontierPublishTransient(L), waiting.Add(1) fires for a tag the consumer's
-// tail already passed — a permanent WaitingCount leak.
+// The hazard: if PublishMessageTx minted its delivery tag lock-free (outside
+// FrontierReserve), the tag would sit in a transaction buffer while a concurrent
+// PublishMessage reserved a higher tag, stored it and advanced head past the
+// buffered one. The consumer would claim the lower tag, miss it in storage (the
+// tx message is still only in the buffer) and gap-skip it. When the tx later
+// committed and made the tag visible, waiting would be incremented for a tag the
+// consumer's tail had already passed, a permanent WaitingCount leak.
 //
-// THE FIX: PublishMessageTx now reserves the tag on the frontier at STAGE TIME
-// via FrontierReserve (minting inside the callback, same as PublishMessage). The
-// deferred closure calls FrontierComplete(tag, true) on commit (message is
-// durable/stored) or FrontierComplete(tag, false) on abort (release the frontier
-// slot, message never stored). This closes the race: a concurrent publish's
-// FrontierComplete can never advance head past the tx's still-pending tag, so
-// the consumer can never claim and gap-skip it before commit.
+// The rule that prevents it: PublishMessageTx reserves the tag on the frontier at
+// stage time via FrontierReserve, minting inside the callback as PublishMessage
+// does. The deferred closure calls FrontierComplete(tag, true) on commit or
+// FrontierComplete(tag, false) on abort, which releases the slot for a message
+// that was never stored. A concurrent publish's FrontierComplete can then never
+// advance head past the tx's pending tag, so the consumer can't claim and
+// gap-skip it before commit.
 
 // TestFrontierFlip_TxSibling_NoStrand reproduces the tx-path race
 // deterministically: a tx publish (staged via ExecuteAtomic's buffered
-// txnStore, NOT yet in real storage) races a concurrent non-tx PublishMessage
-// to the same queue with a live consumer. Pre-fix, the consumer gap-skips the
-// tx tag (not yet committed) and the post-commit visibility closure strands it
-// with a permanent WaitingCount leak. Post-fix, FrontierReserve at stage time
-// holds head at the tx tag until commit, so the consumer never claims it
-// early. After full drain, WaitingCount and InflightCount must both be zero.
+// txnStore, not yet in real storage) races a concurrent non-tx PublishMessage
+// to the same queue with a live consumer. FrontierReserve at stage time holds
+// head at the tx tag until commit, so the consumer never claims it early (and
+// never gap-skips it, which would strand the tag with a permanent WaitingCount
+// leak). After full drain, WaitingCount and InflightCount must both be zero.
 //
 // The reproduction is deterministic (no probabilistic race): the buffered
 // txnStore keeps the tx message out of real storage until ExecuteAtomic
 // commits, and the concurrent PublishMessage + consumer drain both run inside
-// the callback — before the post-commit deferred closures fire.
+// the callback, before the post-commit deferred closures fire.
 func TestFrontierFlip_TxSibling_NoStrand(t *testing.T) {
 	b, cleanup := createTestBroker(t)
 	defer cleanup()
@@ -110,7 +106,7 @@ func TestFrontierFlip_TxSibling_NoStrand(t *testing.T) {
 // FrontierComplete(tag, false) to release the frontier slot. Without this, the
 // tag stays pending on the frontier forever, blocking all later publishes to the
 // queue and leaking the slot. After abort, the consumer claims the released tag,
-// GetMessage misses (rolled back, not in real storage), and gap-skips it — no
+// GetMessage misses (rolled back, not in real storage), and gap-skips it: no
 // leak.
 func TestFrontierFlip_TxAbort_ReleasesFrontierSlot(t *testing.T) {
 	b, cleanup := createTestBroker(t)

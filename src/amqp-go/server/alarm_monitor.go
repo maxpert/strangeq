@@ -12,7 +12,7 @@ import (
 
 const (
 	// defaultAlarmParkProbe bounds how long a paused reader parks before it
-	// breaks out to probe socket liveness (SQ-12). It also caps the rate at
+	// breaks out to probe socket liveness. It also caps the rate at
 	// which a blocked-but-ignoring publisher could sneak a frame through the
 	// reader-pause, so keep it modest.
 	defaultAlarmParkProbe = 5 * time.Second
@@ -47,12 +47,19 @@ type alarmThresholds struct {
 
 	sampleMemory   func() (rss uint64, ok bool)
 	sampleDiskFree func() (free uint64, ok bool)
+
+	// Journal arm (cluster mode): nil when there is no journal. It ORs into
+	// AlarmDisk, so each disk source keeps its own state and evaluate never
+	// sees the other source's bit. Only the monitor goroutine touches these.
+	sampleJournal    func() (used, set, clear int64, ok bool)
+	statfsDiskActive bool
+	journalActive    bool
 }
 
 // buildAlarmThresholds resolves the resource-alarm configuration into absolute
 // thresholds plus the production samplers, or returns nil when alarms are
 // disabled OR both arms resolve to a zero threshold. A nil result means the
-// monitor is never spawned and the broker does zero RSS/Statfs sampling — the
+// monitor is never spawned and the broker does zero RSS/Statfs sampling, the
 // unset zero-cost contract.
 func buildAlarmThresholds(cfg *config.AMQPConfig) *alarmThresholds {
 	ra := cfg.ResourceAlarms
@@ -97,7 +104,7 @@ func buildAlarmThresholds(cfg *config.AMQPConfig) *alarmThresholds {
 	}
 
 	if t.memSetBytes == 0 && t.diskFloorBytes == 0 {
-		return nil // nothing armed — stay dormant
+		return nil // nothing armed: stay dormant
 	}
 	return t
 }
@@ -184,7 +191,68 @@ func (s *Server) sampleAlarmsOnce() {
 	}
 
 	cur := s.alarmState.Load()
-	s.applyAlarmBits(t.evaluate(cur, rss, rssOK, free, freeOK))
+	if t.sampleJournal == nil {
+		s.applyAlarmBits(t.evaluate(cur, rss, rssOK, free, freeOK))
+		return
+	}
+
+	cur &^= AlarmDisk
+	if t.statfsDiskActive {
+		cur |= AlarmDisk
+	}
+	next := t.evaluate(cur, rss, rssOK, free, freeOK)
+	t.statfsDiskActive = next&AlarmDisk != 0
+	if used, set, clear, ok := t.sampleJournal(); ok && set > 0 {
+		t.journalActive = evaluateJournalArm(t.journalActive, used, set, clear)
+	}
+	next &^= AlarmDisk
+	if t.statfsDiskActive || t.journalActive {
+		next |= AlarmDisk
+	}
+	var notifyOnly uint32
+	if t.journalActive && !t.statfsDiskActive {
+		notifyOnly = AlarmDisk
+	}
+	pausedBefore := s.alarmPausesReaders()
+	s.alarmNotifyOnly.Store(notifyOnly)
+	s.applyAlarmBits(next)
+	if pausedBefore && !s.alarmPausesReaders() {
+		s.wakeParkedReaders() // memory or statfs cleared while the journal arm still holds AlarmDisk
+	}
+}
+
+// alarmPausesReaders reports whether any active alarm bit should hard-pause
+// publishing readers; a journal-only disk bit notifies without pausing.
+func (s *Server) alarmPausesReaders() bool {
+	return s.alarmState.Load()&^s.alarmNotifyOnly.Load() != 0
+}
+
+// evaluateJournalArm applies the set/clear hysteresis to one journal usage
+// sample. The thresholds come from the journal quota, which puts set just
+// below the point where publishers park.
+func evaluateJournalArm(active bool, used, set, clear int64) bool {
+	if active {
+		return used > clear
+	}
+	return used >= set
+}
+
+// withJournalArm adds the always-on journal arm to t, creating a monitor that
+// samples nothing else when the memory and disk arms are off.
+func withJournalArm(t *alarmThresholds, cfg *config.AMQPConfig, sample func() (used, set, clear int64, ok bool)) *alarmThresholds {
+	if t == nil {
+		interval := time.Duration(cfg.ResourceAlarms.CheckIntervalMS) * time.Millisecond
+		if interval <= 0 {
+			interval = 2 * time.Second
+		}
+		t = &alarmThresholds{
+			interval:       interval,
+			sampleMemory:   readProcessRSSBytes,
+			sampleDiskFree: func() (uint64, bool) { return 0, false },
+		}
+	}
+	t.sampleJournal = sample
+	return t
 }
 
 // applyAlarmBits transitions the global alarm bitmask and drives edge-triggered
@@ -200,7 +268,7 @@ func (s *Server) applyAlarmBits(next uint32) {
 	switch {
 	case old == 0 && next != 0:
 		// 0 -> nonzero: emit connection.blocked(reason) to opted-in clients.
-		// Count the trip per resource on this edge (spec 06 §3.5), so the
+		// Count the trip per resource on this edge, so the
 		// transition is visible without polling the current-state gauge.
 		if s.MetricsCollector != nil {
 			if next&AlarmMemory != 0 {
@@ -227,13 +295,13 @@ func (s *Server) applyAlarmBits(next uint32) {
 }
 
 // alarmReason maps the active alarm bits to the human-readable connection.blocked
-// reason shortstr. Locked against real RabbitMQ 4.3.2 in W7 (forced via
+// reason shortstr. Locked against real RabbitMQ 4.3.2 (forced via
 // rabbitmqctl; see conformance_blocked_test.go): RabbitMQ builds the reason as
 // "low on " + the active resources joined with " & ". The combined value
 // "low on disk & memory" (disk first) is an EMPIRICALLY captured byte lock, not
 // a derived ordering: RabbitMQ joins over the active alarm SET
 // (rabbit_reader blocked_by_message/1 over sets:to_list/1), whose element order
-// is an internal set-representation detail — do not assume it is sorted or
+// is an internal set-representation detail, do not assume it is sorted or
 // trip-order stable. Re-confirm the bytes with `make conformance-rabbitmq` if the
 // RabbitMQ version changes. RabbitMQ does not re-emit connection.blocked when the
 // active set changes while already blocked.
@@ -300,7 +368,7 @@ func (s *Server) broadcastConnectionUnblocked() {
 // notifyConnectionBlocked sends connection.blocked to an opted-in client exactly
 // once per block edge (AlarmNotified guards re-sends and resolves the race with
 // a connection that joins mid-alarm). A no-op for clients that did not advertise
-// the connection.blocked capability — SQ-12 must never emit to them.
+// the connection.blocked capability; the resource alarm must never emit to them.
 func (s *Server) notifyConnectionBlocked(conn *protocol.Connection, reason string) {
 	if !conn.ClientSupportsBlocked() {
 		return
@@ -381,10 +449,10 @@ func (s *Server) parkReaderWhileAlarmed(conn *protocol.Connection) (probing bool
 	probe := time.NewTimer(s.alarmParkProbeInterval())
 	defer probe.Stop()
 
-	for s.alarmState.Load() != 0 {
+	for s.alarmPausesReaders() {
 		select {
 		case <-conn.AlarmWake:
-			// Coalesced wake — re-check alarmState at the top of the loop.
+			// Coalesced wake: re-check alarmState at the top of the loop.
 		case <-conn.Done:
 			return false
 		case <-probe.C:

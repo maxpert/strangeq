@@ -186,7 +186,7 @@ func TestLimiter_NoBarging(t *testing.T) {
 
 	a.Abort() // used=0 → b granted (3)
 	<-bDone
-	// c still waits: 3+1 <= 10 actually fits now — b holds 3, so c is granted.
+	// c still waits: 3+1 <= 10 actually fits now, b holds 3, so c is granted.
 	<-cDone
 	used, _, _ := l.Stats()
 	assert.Equal(t, int64(4), used)
@@ -301,11 +301,11 @@ func TestLimiter_CancelWhileWaitingAndRacingGrant(t *testing.T) {
 
 	// Racing grant: cancel b2 while a release grants it; the granted bytes must
 	// come back and promote c.
-	b2Ctx, b2Cancel := context.WithCancel(ctx)
-	b2Err := make(chan error, 1)
+	rawCtx, rawCancel := context.WithCancel(ctx)
+	rawErr := make(chan error, 1)
 	go func() {
-		_, err := l.Reserve(b2Ctx, "b2", 6)
-		b2Err <- err
+		_, err := l.Reserve(rawCtx, "b2", 6)
+		rawErr <- err
 	}()
 	cDone := make(chan protocol.PublishLeaseToken, 1)
 	go func() {
@@ -318,9 +318,9 @@ func TestLimiter_CancelWhileWaitingAndRacingGrant(t *testing.T) {
 		return w == 2
 	}, 30*time.Second, time.Millisecond)
 
-	b2Cancel()
+	rawCancel()
 	a.Abort() // grants b2 (racing the cancel) or c directly
-	require.ErrorIs(t, <-b2Err, context.Canceled)
+	require.ErrorIs(t, <-rawErr, context.Canceled)
 	cLease := <-cDone // the 6 bytes must have come back for c (6+5 > 10)
 	used, _, w := l.Stats()
 	assert.Equal(t, int64(5), used, "a racing grant must return its bytes")
@@ -501,7 +501,7 @@ func TestLeaseBytes_Formula(t *testing.T) {
 	for _, tc := range cases {
 		assert.Equal(t, tc.want, leaseBytes(tc.body, tc.frameMax),
 			"body=%d frameMax=%d", tc.body, tc.frameMax)
-		// Independently recomputed with the spec formula.
+		// Independently recomputed with the documented formula.
 		perFrame := uint64(tc.frameMax)
 		if perFrame > 8 {
 			perFrame -= 8
@@ -648,5 +648,5 @@ func TestPooledLeaseCombinedStateAndBits(t *testing.T) {
 	})
 }
 
-// compile-time guard: the limiter exposes the spec surface.
+// compile-time guard: the limiter exposes the expected surface.
 var _ = ErrLimiterClosed

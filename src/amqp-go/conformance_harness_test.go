@@ -2,8 +2,7 @@
 
 // Package main / conformance suite.
 //
-// This is the Wave-2 fidelity referee (design doc "W7"). ONE set of amqp091-go
-// assertions runs against whichever broker AMQP_TARGET selects, so both are held
+// This is the fidelity referee. One set of amqp091-go assertions runs against whichever broker AMQP_TARGET selects, so both are held
 // to byte-identical wire expectations:
 //
 //	# embedded StrangeQ (default):
@@ -11,12 +10,12 @@
 //	# real RabbitMQ 4.x in docker on localhost:5672:
 //	AMQP_TARGET=rabbitmq go test -tags=conformance -run TestConformance . -v
 //
-// Method: TDD-for-conformance. Every expected wire value was captured against
-// real RabbitMQ 4.3.2 FIRST (see the LOCKED-* constants below and w7-report.md),
-// then asserted against embedded StrangeQ. Where StrangeQ genuinely diverges the
-// assertion is target-aware (asserts RabbitMQ's truth on rabbitmq, StrangeQ's
-// documented behaviour on strangeq) and the divergence is logged — a documented
-// xfail, never a false green.
+// Method: every expected wire value is captured against real RabbitMQ 4.3.2
+// first (see the LOCKED-* constants below), then asserted against embedded
+// StrangeQ. Where StrangeQ genuinely diverges the assertion is target-aware
+// (asserts RabbitMQ's truth on rabbitmq, StrangeQ's documented behaviour on
+// strangeq) and the divergence is logged as a documented expected failure,
+// never silently passed.
 package main
 
 import (
@@ -39,10 +38,10 @@ import (
 )
 
 // ----------------------------------------------------------------------------
-// LOCKED wire values — captured against real RabbitMQ 4.3.2 (rabbitmq:4-management
-// in docker) on 2026-07-07. These are the byte contracts the suite holds BOTH
-// brokers to. Re-lock by running `AMQP_TARGET=rabbitmq go test -tags=conformance`
-// against a fresh rabbitmq:4.x and reading the DIVERGENCE / LOCK log lines.
+// LOCKED wire values, captured against real RabbitMQ 4.3.2 (rabbitmq:4-management
+// in docker). These are the byte contracts the suite holds both brokers to.
+// Re-lock by running `AMQP_TARGET=rabbitmq go test -tags=conformance`
+// against a fresh rabbitmq:4.x and reading the divergence / LOCK log lines.
 // ----------------------------------------------------------------------------
 
 const (
@@ -53,12 +52,11 @@ const (
 
 	// connection.blocked reason shortstrs. RabbitMQ builds these from the active
 	// alarm set; the disk string is what a `set_disk_free_limit` alarm produces.
-	// Locked against RabbitMQ 4.3.2 (rabbitmq:4-management) on 2026-07-07 — see
-	// w7-report.md §7. The combined string "low on disk & memory" is an
-	// EMPIRICALLY captured byte value (RabbitMQ joins over the active alarm SET;
-	// the element order is an internal representation detail, not a guaranteed
-	// sort), NOT "low on memory & low on disk". StrangeQ's alarmReason() was FIXED
-	// in W7 to match, so the two are equal.
+	// Locked against RabbitMQ 4.3.2 (rabbitmq:4-management). The combined string
+	// "low on disk & memory" is an empirically captured byte value (RabbitMQ joins
+	// over the active alarm set; the element order is an internal representation
+	// detail, not a guaranteed sort), not "low on memory & low on disk".
+	// StrangeQ's alarmReason() produces the same string.
 	lockedRMQReasonMem      = "low on memory"
 	lockedRMQReasonDisk     = "low on disk"
 	lockedRMQReasonMemDisk  = "low on disk & memory"
@@ -81,10 +79,10 @@ func confTarget() string {
 
 func targetIsRabbit() bool { return confTarget() == "rabbitmq" }
 
-// expectByTarget returns the value the ACTIVE target must produce. When the two
-// operands differ, the case is a DOCUMENTED DIVERGENCE (both values live here in
-// source, so the divergence is legible and green on both brokers); when equal it
-// is proven parity. Divergences are logged so a -v run enumerates them.
+// expectByTarget returns the value the active target must produce. When the two
+// operands differ, the case is a documented divergence (both values live here in
+// source, so the divergence is legible and passes on both brokers); when equal
+// it is proven parity. Divergences are logged so a -v run enumerates them.
 func expectByTarget[T any](t *testing.T, label string, rabbit, strangeq T) T {
 	t.Helper()
 	if !reflect.DeepEqual(rabbit, strangeq) {
@@ -103,7 +101,7 @@ func lockLog(t *testing.T, label string, v any) {
 }
 
 // ----------------------------------------------------------------------------
-// Unique naming — RabbitMQ persists queues/exchanges across a container's life,
+// Unique naming: RabbitMQ persists queues/exchanges across a container's life,
 // so every case uses collision-proof names and deletes what it declares.
 // ----------------------------------------------------------------------------
 
@@ -115,7 +113,7 @@ func uniqueName(prefix string) string {
 
 // ----------------------------------------------------------------------------
 // confBroker: dual-target broker handle. Embedded StrangeQ owns its storage
-// explicitly so restart() can Close() and reopen the SAME path (durable
+// explicitly so restart() can Close() and reopen the same path (durable
 // round-trip). RabbitMQ is the live container; restart() is a no-op there (a
 // durable queue survives in the running broker).
 // ----------------------------------------------------------------------------
@@ -175,7 +173,7 @@ func (b *confBroker) startEmbedded() {
 }
 
 // restart stops the embedded broker, closes storage, and reopens a fresh server
-// on the SAME storage path (new OS port). No-op for RabbitMQ. The URI is updated.
+// on the same storage path (new OS port). No-op for RabbitMQ. The URI is updated.
 func (b *confBroker) restart() {
 	if b.target == "rabbitmq" {
 		return
@@ -232,7 +230,7 @@ func rabbitctl(t *testing.T, args ...string) {
 // Small assertion helpers. These are basic.get-based (synchronous poll) rather
 // than basic.consume-based on purpose: a lingering consumer on a shared channel
 // re-grabs requeued messages in the multi-hop cases, and StrangeQ's
-// queue.declare-ok message-count is unreliable (see w7-report §7 finding F3), so
+// queue.declare-ok message-count was historically unreliable, so
 // passive-declare depth cannot be trusted for a ready-count assertion. Draining
 // what a consumer actually receives is the honest, broker-agnostic check.
 // ----------------------------------------------------------------------------
@@ -287,14 +285,14 @@ func readyCount(t *testing.T, ch *amqp.Channel, queue string) int {
 }
 
 // queueDepth reports the ready-message count via a passive redeclare
-// (non-destructive). Used by the cycle cases to confirm a queue drains to — and
-// STAYS at — zero without consuming the message (a destructive drain would hide
+// (non-destructive). Used by the cycle cases to confirm a queue drains to zero
+// and stays there without consuming the message (a destructive drain would hide
 // a re-looping message by removing it between polls). A passive declare on a
 // missing queue closes the channel, so callers must only use it on a declared
 // queue. Both brokers report an accurate ready count for an idle queue here
-// (verified against RabbitMQ 4.x and embedded StrangeQ in W7); the earlier
-// "declare-ok count is unreliable" note applied only to counts taken while
-// messages were in-flight/unacked, which these cases avoid.
+// (verified against RabbitMQ 4.x and embedded StrangeQ). The declare-ok count is
+// unreliable only for counts taken while messages are in-flight/unacked, which
+// these cases avoid.
 func queueDepth(t *testing.T, ch *amqp.Channel, queue string) int {
 	t.Helper()
 	q, err := ch.QueueDeclarePassive(queue, true, false, false, false, nil)

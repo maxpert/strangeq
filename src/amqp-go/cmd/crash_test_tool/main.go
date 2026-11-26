@@ -68,7 +68,7 @@ func publishMessages(amqpURL string, count int, queueName string) error {
 	defer ch.Close()
 
 	// Publisher confirms are implemented but this tool uses a simple delay
-	// for crash testing — confirms would add complexity without benefit here
+	// for crash testing; confirms would add complexity without benefit here
 	fmt.Println("Using delay to allow TCP buffers to flush before crash")
 
 	// Declare queue
@@ -114,7 +114,7 @@ func publishMessages(amqpURL string, count int, queueName string) error {
 
 	elapsed := time.Since(start)
 	rate := float64(count) / elapsed.Seconds()
-	fmt.Printf("✓ Published %d durable messages in %v (%.0f msg/s)\n", count, elapsed, rate)
+	fmt.Printf("OK: published %d durable messages in %v (%.0f msg/s)\n", count, elapsed, rate)
 
 	// Without confirms, sleep to allow TCP buffers to flush
 	// This makes it "probable" (not guaranteed) that messages reach server
@@ -184,8 +184,8 @@ func verifyRecovery(amqpURL string, expectedCount int, queueName string) error {
 				return fmt.Errorf("channel closed after %d messages", i)
 			}
 
-			// NOTE: Redelivered flag not yet set during recovery (TODO)
-			// Just verify we can read and ack the message
+			// The redelivered flag is not set on messages recovered from disk, so only
+			// readability and ack are checked here.
 
 			// Acknowledge message
 			if err := msg.Ack(false); err != nil {
@@ -204,8 +204,8 @@ func verifyRecovery(amqpURL string, expectedCount int, queueName string) error {
 	fmt.Println()
 
 	elapsed := time.Since(start)
-	fmt.Printf("✓ Verified %d sample messages in %v\n", sampleSize, elapsed)
-	fmt.Printf("✓ Recovery successful: messages can be consumed and acknowledged\n")
+	fmt.Printf("OK: verified %d sample messages in %v\n", sampleSize, elapsed)
+	fmt.Printf("OK: recovery successful: messages can be consumed and acknowledged\n")
 	fmt.Printf("NOTE: Queue metadata persistence and Redelivered flag not yet implemented\n")
 
 	return nil

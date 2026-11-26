@@ -25,7 +25,7 @@ func makeQueues(n int) []map[string]any {
 	return out
 }
 
-// TestUI_QueuesPagination (FR-UI-100) proves the queues list renders the shared
+// TestUI_QueuesPagination proves the queues list renders the shared
 // pagination controls: the 25/50/100/250/500 page-size selector, the
 // total-or-more indicator and Prev/Next. Clicking Next must put the canonical
 // params on a clone of the current route query and re-fetch page 2.
@@ -91,7 +91,7 @@ func TestUI_QueuesPagination(t *testing.T) {
 	}
 }
 
-// TestUI_PaginationUnknownTotal is the FR-UI-005 regression guard: an envelope
+// TestUI_PaginationUnknownTotal is a regression guard: an envelope
 // whose total_count is absent renders an em-dash / "unknown" and marks the
 // total unknown, never a fabricated 0. (The bare-array "N rows" behaviour is
 // pinned separately by TestUI_BareArrayListsNotPaged.)
@@ -119,7 +119,7 @@ func TestUI_PaginationUnknownTotal(t *testing.T) {
 	}
 }
 
-// TestUI_PaginationFailureShowsError (FR-UI-100) proves a failed page request
+// TestUI_PaginationFailureShowsError proves a failed page request
 // renders the error state rather than leaving an optimistic or stale table.
 func TestUI_PaginationFailureShowsError(t *testing.T) {
 	stub := newStub()
@@ -143,9 +143,9 @@ func TestUI_PaginationFailureShowsError(t *testing.T) {
 	}
 }
 
-// TestUI_ListScreenBackoffLadder (FR-UI-112/F9) pins the list-screen retry
-// ladder to the fixed 2/4/8/30 s schedule, independent of the healthy cadence,
-// and proves a refresh error does not clear the table.
+// TestUI_ListScreenBackoffLadder pins the list-screen retry ladder to the fixed
+// 2/4/8/30 s schedule, independent of the healthy cadence, and proves a refresh
+// error does not clear the table.
 func TestUI_ListScreenBackoffLadder(t *testing.T) {
 	stub := newStub()
 	srv := appServer(t, stub)
@@ -173,7 +173,7 @@ func TestUI_ListScreenBackoffLadder(t *testing.T) {
 	}
 }
 
-// TestUI_CloseConnectionCapabilityOff (F3) proves capabilities.close_connection
+// TestUI_CloseConnectionCapabilityOff proves capabilities.close_connection
 // === false disables the close button with a tooltip naming the capability.
 func TestUI_CloseConnectionCapabilityOff(t *testing.T) {
 	stub := newStub()
@@ -192,7 +192,7 @@ func TestUI_CloseConnectionCapabilityOff(t *testing.T) {
 	}
 }
 
-// TestUI_QueueStatsPartialMarker (F6) proves a queue with stats_partial renders
+// TestUI_QueueStatsPartialMarker proves a queue with stats_partial renders
 // the shared stat-partial marker (the stub's "tasks" queue).
 func TestUI_QueueStatsPartialMarker(t *testing.T) {
 	stub := newStub()
@@ -212,7 +212,7 @@ func TestUI_QueueStatsPartialMarker(t *testing.T) {
 	}
 }
 
-// TestUI_AboutCapabilityStates (F7) proves About derives a distinct status for
+// TestUI_AboutCapabilityStates proves About derives a distinct status for
 // every capability value shape: true, [] , 501 and false.
 func TestUI_AboutCapabilityStates(t *testing.T) {
 	stub := newStub()
@@ -237,7 +237,7 @@ func TestUI_AboutCapabilityStates(t *testing.T) {
 	}
 }
 
-// TestUI_DegradedDashNotZero (F8) proves a null discarded_artifacts renders an
+// TestUI_DegradedDashNotZero proves a null discarded_artifacts renders an
 // em-dash in the degraded banner, never a fabricated 0.
 func TestUI_DegradedDashNotZero(t *testing.T) {
 	stub := newStub()
@@ -253,12 +253,12 @@ func TestUI_DegradedDashNotZero(t *testing.T) {
 	if !strings.Contains(txt, "\u2014") {
 		t.Fatalf("degraded banner must render an em-dash for a null discarded_artifacts: %q", txt)
 	}
-	if strings.Contains(txt, "0 artifacts") {
+	if strings.Contains(txt, "0 unrecoverable files") {
 		t.Fatalf("null discarded_artifacts rendered as 0: %q", txt)
 	}
 }
 
-// TestUI_HealthAlarmFlip (F11) proves the banner flips to alarm within a
+// TestUI_HealthAlarmFlip proves the banner flips to alarm within a
 // refresh interval and clears again when the alarm clears; the two banner
 // sources (health and degraded) must merge ordering-safely.
 func TestUI_HealthAlarmFlip(t *testing.T) {
@@ -268,7 +268,7 @@ func TestUI_HealthAlarmFlip(t *testing.T) {
 	defer cancel()
 
 	mustDo(t, ctx,
-		onNewDocument(`window.__SQ_CONFIG__ = { refreshInterval: 200, s1RefreshInterval: 200 };`),
+		onNewDocument(`window.__SQ_CONFIG__ = { refreshInterval: 200, refreshInterval: 200 };`),
 		chromedp.Navigate(srv.URL+"/"),
 		chromedp.WaitVisible(chromedp.CSS("#top-queues tbody tr")),
 	)
@@ -290,7 +290,7 @@ func TestUI_HealthAlarmFlip(t *testing.T) {
 	}
 }
 
-// TestUI_QueueEditorArgsAndNameValidation (S6/S8) proves the declare-queue
+// TestUI_QueueEditorArgsAndNameValidation proves the declare-queue
 // editor accepts only x-* argument keys, validates the queue name, and carries
 // the arguments to the API.
 func TestUI_QueueEditorArgsAndNameValidation(t *testing.T) {
@@ -354,7 +354,7 @@ func TestUI_QueueEditorArgsAndNameValidation(t *testing.T) {
 	}
 }
 
-// TestUI_MiscControls (S2/S7 + copy affordances) proves the remaining cheap
+// TestUI_MiscControls (plus copy affordances) proves the remaining cheap
 // SHOULD features exist: a publish properties editor, per-message and
 // deep-link copy affordances, and a per-row Close column. (The /metrics link is
 // config-driven and covered by TestUI_MetricsLink.)
@@ -364,13 +364,13 @@ func TestUI_MiscControls(t *testing.T) {
 	ctx, cancel := newTab(t)
 	defer cancel()
 
-	// S2: a per-row Close column on the connections list.
+	// A per-row Close column on the connections list.
 	mustDo(t, ctx, chromedp.Navigate(srv.URL+"/connections"), chromedp.WaitVisible(chromedp.CSS("#content tbody tr")))
 	if n := mustRun(t, ctx, chromedp.Evaluate[int](`document.querySelectorAll('#content tbody tr td[data-col="actions"] button').length`)); n != 1 {
 		t.Errorf("connections list must render a per-row Close column, found %d", n)
 	}
 
-	// S7: a properties/headers editor in the publish modal.
+	// A properties/headers editor in the publish modal.
 	mustDo(t, ctx,
 		chromedp.Navigate(srv.URL+"/exchanges/custom"),
 		chromedp.WaitVisible(chromedp.CSS("#publish-btn")),

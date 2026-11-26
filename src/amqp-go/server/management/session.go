@@ -15,8 +15,7 @@ const (
 )
 
 // session is one server-side management session. The cookie carries only an
-// opaque id; the principal, its capabilities, and the CSRF token live here
-// (AUTH-030/031).
+// opaque id; the principal, its capabilities, and the CSRF token live here.
 type session struct {
 	id        string
 	principal *Principal
@@ -25,8 +24,8 @@ type session struct {
 	lastSeen  time.Time
 }
 
-// sessionStore is a bounded, idle-expiring, server-side session table
-// (AUTH-031/032, SEC-040/042). The clock is injectable so expiry is tested
+// sessionStore is a bounded, idle-expiring, server-side session table.
+// The clock is injectable so expiry is tested
 // deterministically without sleeping.
 type sessionStore struct {
 	mu       sync.Mutex
@@ -55,7 +54,7 @@ func newSessionStore(max int, idle time.Duration) *sessionStore {
 }
 
 // create mints a new session for p. Over the bound, the oldest session is
-// evicted; creation never fails (AUTH-032: cap, never refuse a login).
+// evicted; creation never fails (cap, never refuse a login).
 func (s *sessionStore) create(p *Principal) (*session, error) {
 	id, err := randomToken(16) // 128-bit opaque id
 	if err != nil {
@@ -118,7 +117,7 @@ func (s *sessionStore) delete(id string) {
 }
 
 // invalidateUsers drops every session whose principal name satisfies pred.
-// Used by the SIGHUP auth.json reload (AUTH-051/OPS-042) so a changed or
+// Used by the SIGHUP auth.json reload so a changed or
 // removed user cannot keep an open session.
 func (s *sessionStore) invalidateUsers(pred func(name string) bool) int {
 	s.mu.Lock()
@@ -169,7 +168,7 @@ func (s *sessionStore) removeOrderLocked(id string) {
 }
 
 // setSessionCookies writes the SQ_SESSION (HttpOnly) and SQ_CSRF
-// (non-HttpOnly) cookies (SEC-020/044). Secure is set under TLS.
+// (non-HttpOnly) cookies. Secure is set under TLS.
 func (s *Server) setSessionCookies(w http.ResponseWriter, sess *session) {
 	secure := s.tlsEnabled()
 	http.SetCookie(w, &http.Cookie{

@@ -15,7 +15,7 @@ import (
 // sqConfigMetaRe extracts the content attribute of the injected config meta.
 var sqConfigMetaRe = regexp.MustCompile(`<meta name="sq-config" content="([^"]*)">`)
 
-// TestHandlerWithOptions_InjectsMetricsMeta (FR-UI-024) proves the metrics URL
+// TestHandlerWithOptions_InjectsMetricsMeta proves the metrics URL
 // reaches the SPA through a CSP-safe <meta> element, inserted immediately
 // before </head>, with the security headers byte-identical to Handler()'s.
 func TestHandlerWithOptions_InjectsMetricsMeta(t *testing.T) {

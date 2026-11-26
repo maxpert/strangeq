@@ -13,6 +13,7 @@ func openSegmentedGroupNode(dir string, create, rangeSync bool, extentBytes, ret
 		replySlots:  make(chan struct{}, journalReplySlots),
 		syncFile:    syncJournalFile, syncDir: syncDirectory,
 	}
+	hooks.holdReclaimForPins = true
 	var restoredSeal *journalSealedIndex
 	hooks.recoveredSeal = func(sequence uint64, end int64) {
 		restoredSeal = &journalSealedIndex{sequence: sequence, end: end, groups: cloneJournalGroups(node.groups)}
@@ -35,8 +36,12 @@ func openSegmentedGroupNode(dir string, create, rangeSync bool, extentBytes, ret
 		output.store.processRoots.snapshotBytes = &node.snapshotBytes
 		node.syncFile = output.store.hooks.syncFile
 		node.syncDir = output.store.hooks.syncDir
+		output.store.processRoots.unlinkSnapshot = node.unlinkSnapshot
 	}
 	if err := node.inventorySnapshots(); err != nil {
+		return nil, err
+	}
+	if err := node.loadSnapshotPins(); err != nil {
 		return nil, err
 	}
 	output.rangeSync = rangeSync

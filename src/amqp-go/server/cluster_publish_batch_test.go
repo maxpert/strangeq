@@ -79,14 +79,16 @@ func TestClusterPublishAmbiguousBurstNacksEveryTagAndContinues(t *testing.T) {
 	require.Nil(t, message, "negative confirmation reports uncertainty without duplicating committed messages")
 }
 
-func TestClusterRecoverablePublishPreservesNoConfirmErrorsAndWireFailures(t *testing.T) {
+func TestClusterRecoverablePublishKeepsNoConfirmConnectionAndWireFailures(t *testing.T) {
 	for _, outcome := range []error{cluster.ErrUnavailable, cluster.ErrUncertain} {
 		t.Run(outcome.Error(), func(t *testing.T) {
-			srv := &Server{Log: zap.NewNop()}
+			spy := &wireSpy{}
+			srv := &Server{Log: zap.NewNop(), MetricsCollector: spy}
 			message := &protocol.Message{Body: []byte("unresolved")}
 			conn, _ := newPipeConnWithFrames(t)
-			require.ErrorIs(t, srv.finishPublish(conn, 1, message, nil, 0, time.Time{}, false, outcome), outcome,
-				"a publisher without confirms must retain its existing error behavior")
+			require.NoError(t, srv.finishPublish(conn, 1, message, nil, 0, time.Time{}, false, outcome),
+				"a publisher without confirms keeps its connection, as on RabbitMQ")
+			require.EqualValues(t, 1, spy.pubRefusedUnres.Load())
 			client, server := net.Pipe()
 			t.Cleanup(func() { _ = client.Close(); _ = server.Close() })
 			wireError := errors.New("injected nack write failure")
@@ -238,3 +240,31 @@ func TestClusterPublishBurstsRespectTopologyAndConfirmOrder(t *testing.T) {
 	require.Equal(t, []clusterqueue.QueueCommandKind{clusterqueue.PublishBatch}, submissions,
 		"the two publishes before queue.unbind must reach the queue in a single batch")
 }
+
+// A burst that parks again before the reader's recheck cleared the previous
+// park gate must re-park that same gate, or the reader keeps reading.
+func TestClusterBurstReparkKeepsReaderGated(t *testing.T) {
+	conn, _ := newPipeConnWithFrames(t)
+	srv := &Server{Log: zap.NewNop(), Config: config.DefaultConfig()}
+	p := &clusterPublishBurst{server: srv, conn: conn}
+
+	p.armReaderGate()
+	require.True(t, conn.DepthGateValue().AtHighWaterMark())
+	p.releaseReaderGate()
+	require.False(t, conn.DepthGateValue().AtHighWaterMark(), "released, the reader has not yet cleared the gate")
+
+	p.armReaderGate()
+	require.True(t, conn.DepthGateValue().AtHighWaterMark(), "the second park gates the reader again")
+	require.NotNil(t, p.parkGate)
+	p.releaseReaderGate()
+	require.False(t, conn.DepthGateValue().AtHighWaterMark())
+
+	other := &clusterPublishBurst{server: srv, conn: conn}
+	conn.SetDepthGate(depthGateFunc(func() bool { return true }))
+	other.armReaderGate()
+	require.Nil(t, other.parkGate, "a gate this burst does not own is left alone")
+}
+
+type depthGateFunc func() bool
+
+func (f depthGateFunc) AtHighWaterMark() bool { return f() }

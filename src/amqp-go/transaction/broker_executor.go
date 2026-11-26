@@ -9,7 +9,7 @@ import (
 )
 
 // errTxStagingUnsupported signals that the underlying broker cannot route a
-// publish through a transactional storage staging view (SQ-8), so the caller
+// publish through a transactional storage staging view, so the caller
 // must fall back to the non-staged execution path.
 var errTxStagingUnsupported = errors.New("broker does not support transactional publish staging")
 
@@ -52,7 +52,7 @@ func (ube *UnifiedBrokerExecutor) ExecutePublish(exchange, routingKey string, me
 }
 
 // ExecutePublishStaged routes a publish through the transactional storage
-// staging view (SQ-8) if the broker supports it, returning deferred visibility
+// staging view if the broker supports it, returning deferred visibility
 // actions that the transaction manager runs only after the atomic commit
 // succeeds. Brokers without staging support return errTxStagingUnsupported so
 // the caller can fall back to immediate (non-atomic) execution.

@@ -10,7 +10,7 @@ import (
 
 // primeForInventory touches ONE child of every label-bearing Vec and every
 // scalar/gauge/histogram family so a family that has no series yet still
-// appears in the gather output. Test #24 of spec 06 §5 pins REGISTRATION, not
+// appears in the gather output. The inventory test pins REGISTRATION, not
 // just emission: without this a zero-child CounterVec is invisible to Gather
 // and a deletion would go unnoticed.
 func primeForInventory(c *Collector) {
@@ -29,7 +29,7 @@ func primeForInventory(c *Collector) {
 	c.RecordHotCacheDeliveryColdRead("q")
 	c.RecordHotCacheDeliveryPread("q", 1)
 
-	// Spec 06 §3.2–§3.5 families with labels.
+	// Outage telemetry families with labels.
 	c.RecordRecoveryFault("queue-recovery", "benign")
 	c.RecordRecoveryDiscardedRecords("queue-recovery", 1)
 	c.RecordRecoveryDuration(0.1)
@@ -71,20 +71,20 @@ func gatheredFamilyNames(t *testing.T, g prometheus.Gatherer) []string {
 	return names
 }
 
-// TestMetricInventory_PinsFullSeriesSet is spec 06 §5 test #24, the "a metric
+// TestMetricInventory_PinsFullSeriesSet is the "a metric
 // cannot silently disappear" gate. It pins the FULL amqp_* family set gathered
 // from a PRIVATE registry after a prime pass that touches every public
-// recorder. Any removal, rename, or new family without a matching spec edit
+// recorder. Any removal, rename, or new family without a matching edit here
 // fails it.
 //
-// DELIBERATE DIVERGENCE FROM THE SPEC'S 47-FAMILY TALLY: spec 06 §3.3 names
-// amqp_segment_checkpoint_errors_total, but the segstore-v1 rework removed the
+// Deliberately absent: amqp_segment_checkpoint_errors_total. The
+// design called for it, but the segstore-v1 rework removed the
 // WAL->segment checkpoint COPY path (performCheckpoint is now a no-op; there is
 // no CheckpointBatch). No surviving code path can ever increment it, so
-// registering it would be exactly the "permanently-zero series" the spec's
-// §3.6 forbids. It is therefore NOT registered; the segment durability signal
+// registering it would be exactly the "permanently-zero series" the metrics
+// rules forbid. It is therefore NOT registered; the segment durability signal
 // lives in segment_fsync_errors_total and segment_roll_errors_total, which DO
-// have live sites. See the final report.
+// have live sites.
 func TestMetricInventory_PinsFullSeriesSet(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	c := newCollector(reg, "amqp")
@@ -97,7 +97,7 @@ func TestMetricInventory_PinsFullSeriesSet(t *testing.T) {
 
 	require.Equal(t, want, got,
 		"the gathered amqp_* family set must equal the pinned golden set; a "+
-			"removed, renamed or new family must be reflected in the spec and "+
+			"removed, renamed or new family must be reflected in "+
 			"this list")
 }
 
@@ -184,13 +184,13 @@ var amqpFamilyGolden = []string{
 	"amqp_wal_write_errors_total",
 	"amqp_wal_write_total",
 
-	// --- spec 06 §3.2 recovery (4) ---
+	// --- recovery (4) ---
 	"amqp_recovery_discarded_records_total",
 	"amqp_recovery_duration_seconds",
 	"amqp_recovery_faults_total",
 	"amqp_recovery_messages_recovered",
 
-	// --- spec 06 §3.3 WAL / segment (7; checkpoint omitted, see doc) ---
+	// --- WAL / segment (7; checkpoint omitted, see doc) ---
 	"amqp_segment_fsync_errors_total",
 	"amqp_segment_roll_errors_total",
 	"amqp_wal_compaction_errors_total",
@@ -199,7 +199,7 @@ var amqpFamilyGolden = []string{
 	"amqp_wal_reclaim_fsync_errors_total",
 	"amqp_wal_roll_errors_total",
 
-	// --- spec 06 §3.4 publish / backpressure / delivery (10) ---
+	// --- publish / backpressure / delivery (10) ---
 	"amqp_consumer_register_errors_total",
 	"amqp_deliveries_dropped_total",
 	"amqp_deliveries_requeued_total",
@@ -211,7 +211,7 @@ var amqpFamilyGolden = []string{
 	"amqp_reader_paused_current",
 	"amqp_reader_paused_total",
 
-	// --- spec 06 §3.5 connections / shutdown / alarms / panics (7) ---
+	// --- connections / shutdown / alarms / panics (7) ---
 	"amqp_connections_closed_by_cause_total",
 	"amqp_panics_total",
 	"amqp_resource_alarm_trips_total",

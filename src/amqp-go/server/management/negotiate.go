@@ -6,12 +6,12 @@ import (
 	"strings"
 )
 
-// base64String is the standard-base64 wire form for bytes (FR-CONV-047).
+// base64String is the standard-base64 wire form for bytes.
 func base64String(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
 
 // acceptsJSON reports whether the request's Accept header permits
 // application/json. An absent Accept (or */*) permits it; an Accept that names
-// media types but excludes JSON ⇒ 406 (FR-CONV-010).
+// media types but excludes JSON ⇒ 406.
 func acceptsJSON(r *http.Request) bool {
 	accept := strings.TrimSpace(r.Header.Get("Accept"))
 	if accept == "" {

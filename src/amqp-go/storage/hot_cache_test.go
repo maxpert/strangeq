@@ -74,14 +74,14 @@ func TestHotCacheQueueAndGlobalBounds(t *testing.T) {
 }
 
 // TestHotCacheQueueAdmissionIsQueueLocal pins the per-queue/global budget
-// split. A queue's admission must NEVER evict another queue's ready messages:
+// split. A queue's admission must never evict another queue's ready messages:
 // the two budgets are separate resources, and satisfying a per-queue budget out
 // of the global LRU lets one busy queue starve an unrelated queue (a FIFO
 // consumer whose next target was evicted has to take a cold read).
 //
 // The shape is deliberately discriminating: the queue whose budget is full
-// ("qa") is NOT the global LRU tail ("qb" is), so a global-LRU eviction
-// removes a FOREIGN queue's entry while a queue-local eviction removes the
+// ("qa") is not the global LRU tail ("qb" is), so a global-LRU eviction
+// removes a foreign queue's entry while a queue-local eviction removes the
 // oldest entry of the queue being admitted. The global budget is deliberately
 // generous here, so it can never be the reason an entry leaves.
 func TestHotCacheQueueAdmissionIsQueueLocal(t *testing.T) {
@@ -144,7 +144,7 @@ func TestHotCacheQueueAdmissionIsQueueLocal(t *testing.T) {
 }
 
 // TestHotCacheEntryIdentityIsOwnedByEntry pins the entry's ownership of its
-// own identity. The cache hands out the LIVE message pointer, so a caller that
+// own identity. The cache hands out the live message pointer, so a caller that
 // mutates message.DeliveryTag after admission must not be able to change which
 // map key the entry occupies: the entry owns its tag, and every identity
 // operation (delete, range ordering) uses the owned tag, never the mutable
@@ -329,8 +329,8 @@ func TestHotCacheDeleteUniqueWinner(t *testing.T) {
 // TestHotCacheTakeResidentSettlesAndMirrors pins the settlement contract of
 // TakeResident: it finds a resident entry (durable or not), returns its
 // message and backed flag, removes it (exactly once), and publishes the queue's
-// zeroed resident bytes into the mirror — the same observable outcome as the
-// GetResident-then-Delete pair it replaces in StorageEngine.DeleteMessage.
+// zeroed resident bytes into the mirror. That is the same observable outcome as
+// the GetResident-then-Delete pair it replaces in StorageEngine.DeleteMessage.
 func TestHotCacheTakeResidentSettlesAndMirrors(t *testing.T) {
 	cache := newHotCache(64<<20, 256<<20)
 	msg := hotCacheTestMessage(7)
@@ -365,10 +365,10 @@ func TestHotCacheTakeResidentSettlesAndMirrors(t *testing.T) {
 	}
 }
 
-// TestHotCacheTakeResidentSkipsLruPromotion is the falsifiable form of N3's
-// second half: the settlement must not touch the LRU of the entry it is about
+// TestHotCacheTakeResidentSkipsLruPromotion checks that the
+// settlement does not touch the LRU of the entry it is about
 // to delete. The recency stamp (hotCache.seq) is bumped by every promotion, so
-// the test proves GetResident DOES promote and TakeResident does NOT.
+// the test proves GetResident does promote and TakeResident does not.
 func TestHotCacheTakeResidentSkipsLruPromotion(t *testing.T) {
 	cache := newHotCache(64<<20, 256<<20)
 	for tag := uint64(1); tag <= 3; tag++ {
@@ -415,20 +415,19 @@ func TestHotCacheZeroBodyEntriesBounded(t *testing.T) {
 }
 
 // TestHotCacheMutatedRePutDoesNotDuplicateEntry pins that the "already
-// present" test in Put is INDEPENDENT of the mutable message field.
+// present" test in Put is independent of the mutable message field.
 //
-// The cache hands out the LIVE message pointer, so a caller can mutate
+// The cache hands out the live message pointer, so a caller can mutate
 // message.DeliveryTag after admission. Every other identity operation in the
-// cache uses the entry's OWNED tag (the map key, the deletion, the range
-// ordering) -- but Put's membership probe used m.DeliveryTag, the MUTABLE
-// field. A mutated re-Put of the SAME pointer therefore MISSED the entry it
-// had already admitted and created a SECOND one: the queue's ready set was
-// double-counted and the byte budget was charged twice.
+// cache uses the entry's owned tag (the map key, the deletion, the range
+// ordering), so Put's membership probe must too. Probing by m.DeliveryTag, the
+// mutable field, would miss the entry a mutated re-Put of the same pointer had
+// already admitted and create a second one: the queue's ready set would be
+// double-counted and the byte budget charged twice.
 //
-// WHAT A MUTATION WOULD BREAK: removing the message-identity probe from Put
-// (or looking the entry up by m.DeliveryTag again) makes Count(q) == 2 and
-// the byte accounting == 2 charges, which is exactly what the assertions
-// below forbid.
+// Removing the message-identity probe from Put (or looking the entry up by
+// m.DeliveryTag again) makes Count(q) == 2 and the byte accounting == 2
+// charges, which is exactly what the assertions below forbid.
 func TestHotCacheMutatedRePutDoesNotDuplicateEntry(t *testing.T) {
 	queue := "q"
 	msg := &protocol.Message{DeliveryTag: 1, Body: []byte("body")}
@@ -442,9 +441,9 @@ func TestHotCacheMutatedRePutDoesNotDuplicateEntry(t *testing.T) {
 		t.Fatalf("Count(%q) = %d after the initial Put, want 1", queue, got)
 	}
 
-	// The caller mutates the message it was handed and re-Puts the SAME
-	// pointer. This is a DURABLE COMPLETION of an already-admitted message:
-	// it must UPGRADE the entry, not duplicate it.
+	// The caller mutates the message it was handed and re-Puts the same
+	// pointer. This is a durable completion of an already-admitted message:
+	// it must upgrade the entry, not duplicate it.
 	msg.DeliveryTag = 9999
 	if !cache.Put(queue, msg, true) {
 		t.Fatal("the re-Put of an already-admitted message failed")
@@ -463,7 +462,7 @@ func TestHotCacheMutatedRePutDoesNotDuplicateEntry(t *testing.T) {
 			"charged twice", got, charge)
 	}
 
-	// The entry is still found under the tag it was ADMITTED under.
+	// The entry is still found under the tag it was admitted under.
 	got, backed, ok := cache.Get(queue, 1)
 	if !ok {
 		t.Fatal("the entry is no longer findable under the tag it was admitted under")

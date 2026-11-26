@@ -48,7 +48,7 @@ func (e *ConnectionError) Error() string {
 }
 func (e *ConnectionError) Unwrap() error { return e.Cause }
 
-// isSoftCode reports AMQP 0-9-1 channel-level reply codes (D3, matching
+// isSoftCode reports AMQP 0-9-1 channel-level reply codes (matching
 // RabbitMQ's soft/hard classification).
 func isSoftCode(code uint16) bool {
 	switch code {
@@ -59,7 +59,7 @@ func isSoftCode(code uint16) bool {
 }
 
 // errNoCurrentQueue is the sentinel behind an empty queue name with no
-// previously declared queue on the channel (§3.6 resolveQueueName).
+// previously declared queue on the channel (see resolveQueueName).
 var errNoCurrentQueue = errors.New("no previously declared queue")
 
 // isConnIOError is the internal "the socket is dead" detector. It only works
@@ -76,7 +76,7 @@ func (s *Server) channelError(conn *protocol.Connection, channelID, code uint16,
 	if channelID == 0 || !isSoftCode(code) {
 		// A channel-level code on channel 0 is a connection error, and a hard
 		// code never goes out on channel.close (the documented tx-commit 541
-		// bypasses this helper entirely; see §3.6). Convert to the hard path:
+		// bypasses this helper entirely). Convert to the hard path:
 		// failConnection sends connection.close; the returned error records
 		// that the wire is already handled.
 		s.connectionError(conn, code, text, classID, methodID)
@@ -102,7 +102,7 @@ func (s *Server) connectionError(conn *protocol.Connection, code uint16, text st
 	return &ConnectionError{Code: code, Text: text, ClassID: classID, MethodID: methodID, sent: true}
 }
 
-// failConnection sends connection.close exactly once per connection (D5): it
+// failConnection sends connection.close exactly once per connection: it
 // stops sending everything else, and force-closes the socket after
 // closeOKTimeout if the client never replies close-ok.
 func (s *Server) failConnection(rt *connRuntime, code uint16, text string, classID, methodID uint16) {
@@ -110,16 +110,17 @@ func (s *Server) failConnection(rt *connRuntime, code uint16, text string, class
 		return
 	}
 	rt.closeHandshakeStarted.Store(true)
-	// Record the bounded close cause (spec 06 §3.5) BEFORE closing. The
+	// Record the bounded close cause BEFORE closing. The
 	// runtime once-guard means a hard-close site that already recorded its own
 	// cause (e.g. write_error, lease_close) keeps it; this is the code-derived
 	// fallback for every other server-initiated close.
 	s.recordCloseCause(rt, connectionCloseCauseForCode(code))
-	// WS-I: unblock a reader parked in a lease wait — the connection is
+	// Unblock a reader parked in a lease wait; the connection is
 	// closing; the reader pairs nil leases from here and keeps reading so the
 	// client's close-ok is seen (covers BOTH branches below: the close frame
 	// sent, or the socket already dead).
 	rt.leaseCancel()
+	rt.requestClose()
 	conn := rt.conn
 	if rt.handshakeDone.Load() {
 		// Durable confirms are real; deliver them before the close (best-effort).
@@ -168,7 +169,7 @@ func methodIDs(f *protocol.Frame) (classID, methodID uint16, isMethod bool) {
 }
 
 // classify maps an arbitrary handler error to a *ChannelError or a
-// *ConnectionError (§3.5). Every result is already sent on the wire (the
+// *ConnectionError. Every result is already sent on the wire (the
 // raising helpers are idempotent), except a handler-constructed typed error
 // whose sent flag is false.
 func (s *Server) classify(rt *connRuntime, fc frameCtx, err error) error {
@@ -206,9 +207,9 @@ func (s *Server) classify(rt *connRuntime, fc frameCtx, err error) error {
 		return s.channelError(rt.conn, fc.channel, amqperrors.NotFound,
 			"NOT_FOUND - no previously declared queue", fc.classID, fc.methodID)
 	}
-	// WS-D §19.1 (M1-M11): every known broker semantic error maps to its AMQP
-	// reply code through the single shared typed table (S1 — replaces both the
-	// two hand-rolled errors.Is branches and the §16.2 transitional text
+	// Every known broker semantic error maps to its AMQP
+	// reply code through the single shared typed table (replaces both the
+	// two hand-rolled errors.Is branches and the transitional text
 	// match; the broker now returns typed sentinels for all of these).
 	if code, text, ok := brokerErrorReply(err); ok {
 		return s.channelError(rt.conn, fc.channel, code, text, fc.classID, fc.methodID)
@@ -247,7 +248,7 @@ func (s *Server) discardWhileClosing(rt *connRuntime, f *protocol.Frame) bool {
 // handleFrameError is the central error path for processFrames and
 // ackProcessor. It returns fatal=true when the calling loop must exit.
 // onProcessor=true only when called from processFrames (safe to tear a channel
-// down — see §3.4 for why the ack processor must not).
+// down; the ack processor must not).
 func (s *Server) handleFrameError(rt *connRuntime, fc frameCtx, err error, onProcessor bool) (fatal bool) {
 	if errors.Is(err, errClientRequestedClose) || errors.Is(err, errCloseOKReceived) {
 		rt.conn.Closed.Store(true)
@@ -263,7 +264,7 @@ func (s *Server) handleFrameError(rt *connRuntime, fc frameCtx, err error, onPro
 	switch e := classified.(type) {
 	case *ChannelError:
 		if onProcessor {
-			// Release the channel's resources immediately (D4): consumers are
+			// Release the channel's resources immediately: consumers are
 			// unregistered and unacked deliveries requeued. The ID stays in
 			// rt.closingChannels until the client's close/close-ok arrives.
 			s.teardownChannel(rt.conn, fc.channel)
@@ -277,7 +278,7 @@ func (s *Server) handleFrameError(rt *connRuntime, fc frameCtx, err error, onPro
 			s.MetricsCollector.RecordConnectionError(strconv.Itoa(int(e.Code)))
 		}
 		// Keep looping so the client close-ok can be received; the closing
-		// gate (§3.7) discards everything else and the close timer bounds it.
+		// gate discards everything else and the close timer bounds it.
 		return false
 	}
 	return false

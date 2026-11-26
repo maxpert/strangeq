@@ -16,14 +16,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// WS-C C1: a failed WAL write or fsync used to leave the partial bytes on disk
-// with a stale in-memory fileOffset. The next batch then indexed positions
-// that did not match the file (live reads broke), and at restart the scan saw
-// a CRC failure with real data after it — interior corruption — and refused
-// the boot. Even a "clean" leftover (whole batch written, fsync failed)
-// resurrected records whose publisher was nacked, breaking tx atomicity.
+// A failed WAL write or fsync must not leave the partial bytes on disk with a
+// stale in-memory fileOffset. Otherwise the next batch indexes positions that
+// do not match the file (live reads break), and at restart the scan sees a CRC
+// failure with real data after it (interior corruption) and refuses the boot.
+// Even a "clean" leftover (whole batch written, fsync failed) would resurrect
+// records whose publisher was nacked, breaking tx atomicity.
 //
-// The fix truncates back to the pre-write offset (fdatasync + Stat check);
+// The repair truncates back to the pre-write offset (fdatasync + Stat check);
 // if that repair fails it poisons the file (never written again) and rolls.
 
 // walFaultBody is large enough that a 100-byte partial write can never
@@ -98,7 +98,9 @@ func recoveredOffsetSet(t *testing.T, recovered []*RecoveryMessage) map[uint64]b
 	return got
 }
 
-// TestWAL_PartialWriteThenRecovery_NoInteriorCorruption (TDD test 1).
+// TestWAL_PartialWriteThenRecovery_NoInteriorCorruption checks that a failed
+// partial write is rolled back, so later writes and recovery see no interior
+// corruption.
 func TestWAL_PartialWriteThenRecovery_NoInteriorCorruption(t *testing.T) {
 	dir := t.TempDir()
 	wm, err := NewWALManagerWithConfig(dir, DefaultWALConfig())
@@ -119,8 +121,8 @@ func TestWAL_PartialWriteThenRecovery_NoInteriorCorruption(t *testing.T) {
 	require.Equal(t, pre, walFileSize(t, wm))
 	require.Equal(t, pre, wm.sharedWAL.fileOffset.Load())
 
-	// Subsequent writes succeed and are readable IN-SESSION (today the stale
-	// fileOffset makes these reads fail with offset mismatch / CRC errors).
+	// Subsequent writes succeed and are readable in-session (a stale
+	// fileOffset would make these reads fail with offset mismatch / CRC errors).
 	for off := uint64(7); off <= 10; off++ {
 		require.NoError(t, wm.Write("q", walFaultMessage(off, walFaultBody), off))
 	}
@@ -147,7 +149,8 @@ func TestWAL_PartialWriteThenRecovery_NoInteriorCorruption(t *testing.T) {
 	require.Equal(t, want, got, "offset 6 (nacked, repaired) must be absent; all others present")
 }
 
-// TestWAL_FsyncErrorTruncatesBatch (TDD test 2).
+// TestWAL_FsyncErrorTruncatesBatch checks that an fsync error truncates the
+// failed batch off the file.
 func TestWAL_FsyncErrorTruncatesBatch(t *testing.T) {
 	dir := t.TempDir()
 	wm, err := NewWALManagerWithConfig(dir, DefaultWALConfig())
@@ -185,7 +188,8 @@ func TestWAL_FsyncErrorTruncatesBatch(t *testing.T) {
 		"the nacked record 2 must not be resurrected at restart")
 }
 
-// TestWALTx_FsyncError_LeavesNoPartialTx (TDD test 3).
+// TestWALTx_FsyncError_LeavesNoPartialTx checks that an fsync error on a
+// transaction unit leaves no partial transaction behind.
 func TestWALTx_FsyncError_LeavesNoPartialTx(t *testing.T) {
 	dir := t.TempDir()
 	wm, err := NewWALManagerWithConfig(dir, DefaultWALConfig())
@@ -234,7 +238,8 @@ func TestWALTx_FsyncError_LeavesNoPartialTx(t *testing.T) {
 		"a tx the client was told FAILED (10-12) must never appear after restart")
 }
 
-// TestWALTx_ShortWrite_LeavesNoPartialTx (TDD test 4).
+// TestWALTx_ShortWrite_LeavesNoPartialTx checks that a short write of a
+// transaction unit leaves no partial transaction behind.
 func TestWALTx_ShortWrite_LeavesNoPartialTx(t *testing.T) {
 	dir := t.TempDir()
 	wm, err := NewWALManagerWithConfig(dir, DefaultWALConfig())
@@ -281,7 +286,7 @@ func TestWALTx_ShortWrite_LeavesNoPartialTx(t *testing.T) {
 	require.Equal(t, map[uint64]bool{20: true, 21: true}, got)
 }
 
-// TestWAL_TruncateFails_PoisonsAndRolls (TDD test 5): when the repair's own
+// TestWAL_TruncateFails_PoisonsAndRolls checks that when the repair's own
 // truncate fails, the file is poisoned (never written again), retired with a
 // damagedTail marker, and replaced immediately; the WAL stays healthy.
 func TestWAL_TruncateFails_PoisonsAndRolls(t *testing.T) {
@@ -305,9 +310,9 @@ func TestWAL_TruncateFails_PoisonsAndRolls(t *testing.T) {
 			}
 			return walTruncateDefault(f, size, true)
 		})
-		t.Cleanup(truncRestore) // E6: restore the global hook even on an early return
+		t.Cleanup(truncRestore) // restore the global hook even on an early return
 		writeRestore := installOneShotWriteHook(t, dir, 100)
-		t.Cleanup(writeRestore) // E6: restore the global hook even on an early return
+		t.Cleanup(writeRestore) // restore the global hook even on an early return
 
 		err = wm.Write("q", walFaultMessage(2, walFaultBody), 2)
 		writeRestore()
@@ -330,7 +335,7 @@ func TestWAL_TruncateFails_PoisonsAndRolls(t *testing.T) {
 		// Writes continue into the new file.
 		require.NoError(t, wm.Write("q", walFaultMessage(3, walFaultBody), 3))
 
-		// The damaged file is checkpointed by scanning ONLY [0, durableSize):
+		// The damaged file is checkpointed by scanning only [0, durableSize):
 		// record 1 reaches the segment, the garbage tail never does, and the
 		// file is unlinked afterwards.
 		sm, serr := NewSegmentManager(dir)
@@ -363,9 +368,9 @@ func TestWAL_TruncateFails_PoisonsAndRolls(t *testing.T) {
 			}
 			return walTruncateDefault(f, size, true)
 		})
-		t.Cleanup(truncRestore) // E6: restore the global hook even on an early return
+		t.Cleanup(truncRestore) // restore the global hook even on an early return
 		writeRestore := installOneShotWriteHook(t, dir, 100)
-		t.Cleanup(writeRestore) // E6: restore the global hook even on an early return
+		t.Cleanup(writeRestore) // restore the global hook even on an early return
 
 		err = wm.Write("q", walFaultMessage(2, walFaultBody), 2)
 		writeRestore()
@@ -386,7 +391,7 @@ func TestWAL_TruncateFails_PoisonsAndRolls(t *testing.T) {
 	})
 }
 
-// TestWAL_PoisonedFile_RollFails_NacksThenRecovers (TDD test 6): while the
+// TestWAL_PoisonedFile_RollFails_NacksThenRecovers checks that while the
 // poisoned file cannot be rolled away (open failures), writes fail fast with
 // ErrWALUnavailable and Health() reports the degradation; once the fault
 // clears, the next write self-heals.
@@ -442,7 +447,7 @@ func TestWAL_PoisonedFile_RollFails_NacksThenRecovers(t *testing.T) {
 	require.Error(t, wm.Health(), "Health must report the poisoned/degraded WAL")
 
 	// Clear the fault: the next write's ensureWritableLocked rolls the poisoned
-	// file away (backoff <= 5ms) and succeeds — the WAL self-heals.
+	// file away (backoff <= 5ms) and succeeds: the WAL self-heals.
 	failOpen.Store(false)
 	nextOff := uint64(22)
 	var healedOffset uint64
@@ -457,7 +462,7 @@ func TestWAL_PoisonedFile_RollFails_NacksThenRecovers(t *testing.T) {
 	require.NoError(t, wm.Health())
 	require.Greater(t, sw.fileNum.Load(), startNum, "the poisoned file must have been rolled away")
 
-	// Session 2 recovers every SUCCESSFUL write (1 and the healed one) and
+	// Session 2 recovers every successful write (1 and the healed one) and
 	// nothing else: the nacked record 2 never became durable.
 	wm2, cerr := NewWALManager(dir)
 	require.NoError(t, cerr)
@@ -471,10 +476,10 @@ func TestWAL_PoisonedFile_RollFails_NacksThenRecovers(t *testing.T) {
 	require.Len(t, got, 2, "exactly the successful writes must be recovered")
 }
 
-// TestWAL_OffsetInvariantHoldsUnderFaultMix (TDD test 7): 200 iterations of a
+// TestWAL_OffsetInvariantHoldsUnderFaultMix runs 200 iterations of a
 // seeded random mix of OK / short write / write error / fsync error / tx
-// variants. The runtime I3 assertion (armed package-wide) must never panic,
-// and session 2 must recover exactly the offsets whose write returned nil.
+// variants. The runtime offset-invariant assertion (armed package-wide) must never
+// panic, and session 2 must recover exactly the offsets whose write returned nil.
 func TestWAL_OffsetInvariantHoldsUnderFaultMix(t *testing.T) {
 	dir := t.TempDir()
 	wm, err := NewWALManagerWithConfig(dir, DefaultWALConfig())
@@ -590,14 +595,14 @@ func TestWAL_OffsetInvariantHoldsUnderFaultMix(t *testing.T) {
 				expected[off] = true
 			}
 		}
-		// A failed op's offsets are simply absent from `expected`; the repair
+		// A failed op's offsets are simply absent from `expected`: the repair
 		// removed their bytes, and an error return means nobody was told they
 		// were stored.
 	}
 
 	// Session 2 recovers exactly the successful set. (Session 1 is abandoned;
-	// abandoned-session goroutines are quiescent under the 1h-interval config
-	// except DefaultWALConfig's intervals — the cleanup Close drains them.)
+	// its goroutines are quiescent under the 1h-interval config, apart from
+	// DefaultWALConfig's intervals, which the cleanup Close drains.)
 	wm2, cerr := NewWALManager(dir)
 	require.NoError(t, cerr)
 	defer wm2.Close()
@@ -620,7 +625,7 @@ func TestWAL_OffsetInvariantHoldsUnderFaultMix(t *testing.T) {
 	}
 }
 
-// TestWAL_HookRestoredWhenTestReturnsEarly is the E6 proof: a require failure
+// TestWAL_HookRestoredWhenTestReturnsEarly is the proof: a require failure
 // (Goexit) between installing a process-global fault hook and restoring it must
 // not leak the hook into the rest of the package. t.Cleanup runs on the Goexit
 // path, so the parent sees the default hook again.

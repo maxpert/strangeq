@@ -23,8 +23,8 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-// Options is the dependency-injection surface of the management server
-// (spec mgmt-01 §14). Every field except Config is optional.
+// Options is the dependency-injection surface of the management server.
+// Every field except Config is optional.
 type Options struct {
 	Server        *server.Server
 	Config        *config.AMQPConfig
@@ -43,13 +43,13 @@ type Options struct {
 
 	Version, Commit, BuildDate, GoVersion string
 
-	// UIHandler serves the management UI (spec 02). nil ⇒ a minimal placeholder
+	// UIHandler serves the management UI. nil ⇒ a minimal placeholder
 	// page is served at "/" instead. The management package never imports the
 	// UI package; the UI is injected (no cycle).
 	UIHandler http.Handler
 
 	// MetricsScrape, when non-nil, supplies the Prometheus text exposition of
-	// the process registry for GET /api/metrics (spec mgmt-07). nil ⇒ the route
+	// the process registry for GET /api/metrics. nil ⇒ the route
 	// answers 501 (telemetry disabled). It is injected exactly like UIHandler:
 	// the management package never imports metrics, prometheus or promhttp.
 	MetricsScrape func() ([]byte, error)
@@ -90,7 +90,8 @@ type Server struct {
 	// bcryptMatch is a test seam: production compares with bcrypt.
 	bcryptMatch func(hash, password string) bool
 
-	// rate limiters (fixed one-minute windows).
+	// rate limiters (fixed windows: one minute, except authFailLimit which
+	// follows security.authfailurewindowms).
 	authFailLimit *counterWindow
 	publishLimit  *counterWindow
 	getLimit      *counterWindow
@@ -142,12 +143,12 @@ func New(o Options) (*Server, error) {
 
 	if !mcfg.Enabled {
 		// Disabled surface: no listener, no goroutines, no allocations beyond
-		// this struct. Start() is a no-op and Addr() is nil (SEC-001/014).
+		// this struct. Start() is a no-op and Addr() is nil.
 		s.sessions = newSessionStore(1, time.Second)
 		return s, nil
 	}
 
-	// Startup refusal matrix (spec mgmt-01 §2). config.Validate enforces the
+	// Startup refusal matrix. config.Validate enforces the
 	// same rules; repeating them here means an embedder that constructs
 	// Options directly cannot bypass them.
 	if err := s.validateStartup(); err != nil {
@@ -190,18 +191,22 @@ func New(o Options) (*Server, error) {
 	}
 	s.jobs = newJobPool(mcfg.Async.MaxJobs,
 		time.Duration(mcfg.Async.JobRetentionSeconds)*time.Second, workers)
-	// Feed amqp_management_jobs{state} from the pool's lifecycle transitions
-	// (MEDIUM-2). The sink is the management surface's sink (noop when
+	// Feed amqp_management_jobs{state} from the pool's lifecycle transitions.
+	// The sink is the management surface's sink (noop when
 	// telemetry is disabled).
 	s.jobs.setSink(s.sink)
 
 	const window = time.Minute
-	s.authFailLimit = newCounterWindow(window, authFailureLimit(cfg), nil)
+	authWindow := time.Duration(cfg.Security.AuthFailureWindowMS) * time.Millisecond
+	if authWindow <= 0 {
+		authWindow = window
+	}
+	s.authFailLimit = newCounterWindow(authWindow, authFailureLimit(cfg), nil)
 	s.publishLimit = newCounterWindow(window, mcfg.RateLimits.Publish, nil)
 	s.getLimit = newCounterWindow(window, mcfg.RateLimits.Get, nil)
 	s.purgeLimit = newCounterWindow(window, mcfg.RateLimits.Purge, nil)
 	s.declareLimit = newCounterWindow(window, mcfg.RateLimits.Declare, nil)
-	// SEC-067: definitions_import_seconds is the minimum interval between
+	// Definitions_import_seconds is the minimum interval between
 	// imports by one principal, so the window IS that interval and exactly one
 	// import is allowed per window (0 = unlimited).
 	s.importLimit = newCounterWindow(time.Duration(mcfg.RateLimits.DefinitionsImportSeconds)*time.Second, 1, nil)
@@ -209,7 +214,7 @@ func New(o Options) (*Server, error) {
 	s.router = buildRouter(s)
 	s.endpoints = routeEndpointList(s.router)
 
-	// Log the security warnings (SEC-110/AUTH-042/OPS-022) and pin the
+	// Log the security warnings and pin the
 	// insecure-bind gauge.
 	for _, wmsg := range cfg.ManagementSecurityWarnings() {
 		log.Warn(wmsg, zap.String("component", "management"))
@@ -292,8 +297,8 @@ func (s *Server) Handler() http.Handler { return http.HandlerFunc(s.serveHTTP) }
 func (s *Server) tlsEnabled() bool { return s.mcfg.TLS.Enabled }
 
 // Start binds the listener synchronously and begins serving. A disabled
-// surface starts nothing (SEC-001). A bind error is returned before any
-// goroutine is spawned (NFR-025).
+// surface starts nothing. A bind error is returned before any
+// goroutine is spawned.
 func (s *Server) Start() error {
 	if !s.mcfg.Enabled {
 		return nil
@@ -355,7 +360,7 @@ func (s *Server) Addr() net.Addr {
 	return s.ln.Addr()
 }
 
-// managementWriteTimeout is the listener WriteTimeout (LOW-5). A request may
+// managementWriteTimeout is the listener WriteTimeout. A request may
 // run for management.limits.request_timeout_seconds, so the listener write
 // deadline must be at least that plus a small slack; it is never SMALLER than
 // the 10s default. A request with a deadline longer than the listener timeout
@@ -376,8 +381,8 @@ func managementWriteTimeout(mcfg interfaces.ManagementConfig) time.Duration {
 }
 
 // Shutdown stops the surface gracefully. It is idempotent, safe to call before
-// Start, and RESTARTABLE: a subsequent Start binds again (NFR-040/OPS-044).
-// The bounded job pool is intentionally left running — it holds no listener
+// Start, and RESTARTABLE: a subsequent Start binds again.
+// The bounded job pool is intentionally left running; it holds no listener
 // resources and is created once in New; use Close for terminal teardown.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.shuttingDwn.Store(true)
@@ -415,7 +420,7 @@ func (s *Server) Close() error {
 }
 
 // ReloadUsers re-reads auth.json and invalidates sessions for users that
-// changed or were removed (AUTH-051/OPS-042). Wired to SIGHUP by cmd/amqp-server.
+// changed or were removed. Wired to SIGHUP by cmd/amqp-server.
 func (s *Server) ReloadUsers() int {
 	changed := s.users.reload()
 	if len(changed) == 0 {

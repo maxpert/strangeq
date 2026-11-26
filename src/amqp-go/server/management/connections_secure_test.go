@@ -46,9 +46,9 @@ func startEnvListener(t *testing.T, e *env) string {
 	return e.srv.Listener.Addr().String()
 }
 
-// TestConnections_SecureFromTransport: `secure`/`ssl` come from the transport.
-// A concrete *tls.Conn is secure; a non-TLS (net.Pipe) conn is conservatively
-// false, mirroring isLoopbackConn's deny-by-default shape.
+// TestConnections_SecureFromTransport checks that `secure`/`ssl` come from the
+// transport. A concrete *tls.Conn is secure; a non-TLS (net.Pipe) conn is
+// conservatively false, mirroring isLoopbackConn's deny-by-default shape.
 func TestConnections_SecureFromTransport(t *testing.T) {
 	e := basicEnv(t, true, nil)
 
@@ -111,7 +111,7 @@ func TestConnections_AuthMechanismFromHandshake(t *testing.T) {
 		t.Fatalf("dial %s: %v", addr, err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	raw := &b2RawConn{t: t, c: conn, r: bufio.NewReader(conn)}
+	raw := &rawRawConn{t: t, c: conn, r: bufio.NewReader(conn)}
 	raw.handshakeAs("admin", "secret")
 
 	headers := map[string]string{"Authorization": "Basic " + basicToken("admin", "secret")}
@@ -130,8 +130,9 @@ func TestConnections_AuthMechanismFromHandshake(t *testing.T) {
 	}
 }
 
-// TestConnections_AuthMechanismEmptyWhenAuthDisabled: with authentication off,
-// no SASL verification happens, so the offered mechanism must not be reported.
+// TestConnections_AuthMechanismEmptyWhenAuthDisabled checks that with
+// authentication off, no SASL verification happens, so the offered mechanism is
+// not reported.
 func TestConnections_AuthMechanismEmptyWhenAuthDisabled(t *testing.T) {
 	e := basicEnv(t, true, func(cfg *config.AMQPConfig) {
 		cfg.Network.Address = "127.0.0.1:0"
@@ -143,7 +144,7 @@ func TestConnections_AuthMechanismEmptyWhenAuthDisabled(t *testing.T) {
 		t.Fatalf("dial %s: %v", addr, err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	raw := &b2RawConn{t: t, c: conn, r: bufio.NewReader(conn)}
+	raw := &rawRawConn{t: t, c: conn, r: bufio.NewReader(conn)}
 	raw.handshakeAs("guest", "guest") // PLAIN offered, but the server ignores it
 
 	rec := e.do(http.MethodGet, "/api/connections", nil, basicAuthHeader())

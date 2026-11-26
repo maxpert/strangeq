@@ -45,7 +45,7 @@ func (s *Server) handleTxSelect(conn *protocol.Connection, channelID uint16, pay
 		return s.connectionError(conn, amqperrors.NotImplemented, "NOT_IMPLEMENTED - transactions are unavailable in cluster mode", 90, 10)
 	}
 
-	// Check if channel is in confirm mode — can't be in both
+	// Check if channel is in confirm mode; can't be in both
 	if val, ok := conn.Channels.Load(channelID); ok {
 		ch := val.(*protocol.Channel)
 		if ch.ConfirmMode.Load() {
@@ -61,7 +61,7 @@ func (s *Server) handleTxSelect(conn *protocol.Connection, channelID uint16, pay
 		zap.String("connection_id", conn.ID),
 		zap.Uint16("channel_id", channelID))
 
-	// Put channel into transactional mode (conn-scoped, D-NEW-1: channel
+	// Put channel into transactional mode (conn-scoped: channel
 	// numbers are per-connection, so key by conn.ID too).
 	if txm := s.txm(conn); txm != nil {
 		err = txm.Select(channelID)
@@ -81,7 +81,7 @@ func (s *Server) handleTxSelect(conn *protocol.Connection, channelID uint16, pay
 	if err := s.writeFrame(conn, response); err != nil {
 		return err
 	}
-	// BOB-3: mirror tx mode on the channel for lock-free management reads.
+	// Mirror tx mode on the channel for lock-free management reads.
 	// handleTxSelect is the ONLY setter; the tx manager stays authoritative.
 	if val, ok := conn.Channels.Load(channelID); ok {
 		val.(*protocol.Channel).Transactional.Store(true)
@@ -120,7 +120,7 @@ func (s *Server) handleTxCommit(conn *protocol.Connection, channelID uint16, pay
 		ops, _ = s.txm(conn).GetPendingOperations(channelID)
 	}
 
-	// Commit pending operations (conn-scoped, D-NEW-1)
+	// Commit pending operations (conn-scoped)
 	if txm := s.txm(conn); txm != nil {
 		err = txm.Commit(channelID)
 		if err != nil {
@@ -131,9 +131,9 @@ func (s *Server) handleTxCommit(conn *protocol.Connection, channelID uint16, pay
 				return s.channelError(conn, channelID, amqperrors.PreconditionFailed,
 					"PRECONDITION_FAILED - channel is not transactional", 90, 20)
 			}
-			// Documented divergence (§3.6): a commit failure closes the CHANNEL
-			// with 541 (preserving the intent of i22_tx_teardown_test.go), not
-			// the connection, even though 541 is a hard code — build the
+			// Documented divergence: a commit failure closes the CHANNEL
+			// with 541 (preserving the intent of tx_teardown_test.go), not
+			// the connection, even though 541 is a hard code, build the
 			// ChannelError directly to bypass channelError's hard-code
 			// promotion. (Also fixes the class/method echo from 90.30
 			// (tx.rollback) to 90.20 (tx.commit).)
@@ -145,7 +145,7 @@ func (s *Server) handleTxCommit(conn *protocol.Connection, channelID uint16, pay
 				MethodID: 20,
 				Cause:    err,
 			}
-			// BOB-3: the manager has already dropped this channel out of tx
+			// The manager has already dropped this channel out of tx
 			// mode; clear the mirror on the same path that closes the channel.
 			if val, ok := conn.Channels.Load(channelID); ok {
 				val.(*protocol.Channel).Transactional.Store(false)
@@ -202,7 +202,7 @@ func (s *Server) handleTxRollback(conn *protocol.Connection, channelID uint16, p
 		zap.String("connection_id", conn.ID),
 		zap.Uint16("channel_id", channelID))
 
-	// Rollback pending operations (conn-scoped, D-NEW-1)
+	// Rollback pending operations (conn-scoped)
 	if txm := s.txm(conn); txm != nil {
 		err = txm.Rollback(channelID)
 		if err != nil {

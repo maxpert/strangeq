@@ -97,7 +97,18 @@ func TestClusterAMQPScaleOneToSevenAndRestart(t *testing.T) {
 	assertClusterPublishRejected(t, survivor, minority, queue)
 }
 
+// testClusterOptions tweaks newTestClusterWith. advertise[i] replaces node i's
+// advertised peer address while the node keeps listening on its own.
+type testClusterOptions struct {
+	advertise map[int]string
+}
+
 func newTestCluster(t *testing.T, brokers, originalVoters int, shards uint64) []testClusterBroker {
+	t.Helper()
+	return newTestClusterWith(t, brokers, originalVoters, shards, testClusterOptions{})
+}
+
+func newTestClusterWith(t *testing.T, brokers, originalVoters int, shards uint64, opts testClusterOptions) []testClusterBroker {
 	t.Helper()
 	sockets := make([]net.Listener, 2*brokers)
 	addresses := make([]string, len(sockets))
@@ -117,9 +128,15 @@ func newTestCluster(t *testing.T, brokers, originalVoters int, shards uint64) []
 	require.NoError(t, err)
 	tokenFile := filepath.Join(t.TempDir(), "peer-token")
 	require.NoError(t, os.WriteFile(tokenFile, []byte(base64.RawURLEncoding.EncodeToString(token)), 0600))
+	advertised := func(i int) string {
+		if a, ok := opts.advertise[i]; ok {
+			return a
+		}
+		return addresses[i]
+	}
 	seeds := make([]string, originalVoters)
 	for i := range seeds {
-		seeds[i] = fmt.Sprintf("%d@%s", i+1, addresses[i])
+		seeds[i] = fmt.Sprintf("%d@%s", i+1, advertised(i))
 	}
 	nodes := make([]testClusterBroker, brokers)
 	for i := range nodes {
@@ -131,7 +148,11 @@ func newTestCluster(t *testing.T, brokers, originalVoters int, shards uint64) []
 			TokenFile: tokenFile, AllowLoopbackPlaintext: true,
 		}
 		if originalVoters == 1 && i > 1 {
-			cfg.Cluster.Discovery = []string{addresses[1]}
+			cfg.Cluster.Discovery = []string{advertised(1)}
+		}
+		if _, ok := opts.advertise[i]; ok {
+			cfg.Cluster.PeerListen = addresses[i]
+			cfg.Cluster.PeerAddress = advertised(i)
 		}
 		nodes[i].config = cfg
 		t.Cleanup(func() { nodes[i].close(t) })
@@ -148,7 +169,15 @@ type testClusterBroker struct {
 	config *config.AMQPConfig
 	node   *cluster.Node
 	broker *server.Server
+	// windowOff reports machine version 4 to the broker, so the publish window
+	// stays shut and every publish takes the synchronous path.
+	windowOff bool
 }
+
+// machineV4Node is a node whose broker sees machine version 4.
+type machineV4Node struct{ *cluster.Node }
+
+func (machineV4Node) MachineVersion() uint32 { return 4 }
 
 func (f *testClusterBroker) start(t *testing.T, initialize bool) {
 	t.Helper()
@@ -156,7 +185,11 @@ func (f *testClusterBroker) start(t *testing.T, initialize bool) {
 	n, err := openCluster(f.config, initialize)
 	require.NoError(t, err)
 	f.node = n
-	b, err := server.NewServerBuilder().WithConfig(f.config).WithUnifiedBroker(server.NewClusterBroker(n)).Build()
+	var submitter server.ClusterSubmitter = n
+	if f.windowOff {
+		submitter = machineV4Node{n}
+	}
+	b, err := server.NewServerBuilder().WithConfig(f.config).WithUnifiedBroker(server.NewClusterBroker(submitter)).Build()
 	require.NoError(t, err)
 	f.broker = b
 	exited := make(chan error, 1)

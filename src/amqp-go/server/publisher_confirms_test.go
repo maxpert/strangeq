@@ -134,7 +134,7 @@ func TestConfirmSelectOnTransactionalChannelReturnsError(t *testing.T) {
 
 	err = srv.handleConfirmSelect(conn, 1, payload)
 	require.Error(t, err)
-	// WS-B: the tx→confirm mode conflict is a *ChannelError 406.
+	// The tx→confirm mode conflict is a *ChannelError 406.
 	var ce *ChannelError
 	require.True(t, errors.As(err, &ce), "want *ChannelError, got %T", err)
 	assert.Equal(t, uint16(406), ce.Code)
@@ -609,7 +609,7 @@ func TestConfirmSequenceContinuesAcrossTransactions(t *testing.T) {
 	assert.Equal(t, uint64(1), ackMethod.DeliveryTag)
 	drainFrame(t, frameCh) // tx.commit-ok
 
-	// Channel remains transactional after commit — no need to Select again
+	// Channel remains transactional after commit; no need to Select again
 	err = srv.processCompleteMessage(conn, 1, makePendingMessage("", "confirm-seq-q", "second"))
 	require.NoError(t, err)
 

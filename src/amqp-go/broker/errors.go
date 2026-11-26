@@ -11,12 +11,12 @@ import (
 )
 
 // DefaultVHost is used in RabbitMQ-shaped error texts. Vhost scoping is out of
-// scope for WS-D; when it lands, callers pass the real vhost.
+// scope for now; when it lands, callers pass the real vhost.
 const DefaultVHost = "/"
 
-// Broker semantic sentinels (WS-D). Each maps to exactly one AMQP channel-error
+// Broker semantic sentinels. Each maps to exactly one AMQP channel-error
 // code via the server's brokerErrorReply table (server/broker_errors.go,
-// mapping M1-M11). errors/errors.go has codes only; the pre-existing sentinels
+// mapping). errors/errors.go has codes only; the pre-existing sentinels
 // live in interfaces/storage.go (ErrQueueNotFound, ErrExchangeNotFound, ...),
 // storage_broker.go (ErrNoRoute, ErrQueueClosed, ErrExchangeTypeMismatch),
 // queue_policy.go (ErrInvalidQueueArgument) and max_length.go
@@ -61,11 +61,11 @@ func errNoExchange(name string) error {
 }
 
 // QueueNotFoundError is exported for the server's non-storage-broker fallback
-// (passive declare on a non-storage broker, §1.3/§1.4).
+// (passive declare on a non-storage broker).
 func QueueNotFoundError(name string) error    { return errNoQueue(name) }
 func ExchangeNotFoundError(name string) error { return errNoExchange(name) }
 
-// inequivalent builds the RabbitMQ-shaped redeclare-mismatch error (R7 text):
+// inequivalent builds the RabbitMQ-shaped redeclare-mismatch error:
 // "inequivalent arg '<k>' for <rs>: received <received> but current is <current>".
 // It always classifies as ErrInequivalentArgs; extra sentinels (e.g.
 // ErrExchangeTypeMismatch for the exchange type check) stay errors.Is-reachable.
@@ -78,15 +78,15 @@ func inequivalent(kind, name, key, received, current string, extra ...error) err
 		key, rs, received, current), append([]error{ErrInequivalentArgs}, extra...)...)
 }
 
-// fmtBool formats a flag field the way RabbitMQ's val/1 prints a bare value
-// (R7): 'true' / 'false'.
+// fmtBool formats a flag field the way RabbitMQ's val/1 prints a bare value:
+// 'true' / 'false'.
 func fmtBool(v bool) string { return "'" + strconv.FormatBool(v) + "'" }
 
 // fmtBareVal prints a bare (non-table) value for an inequivalence message
-// (R7 val/1): '<v>'.
+// ('<v>').
 func fmtBareVal(v string) string { return "'" + v + "'" }
 
-// fmtArgVal formats a redeclare argument value per R7 val/1: absent → none;
+// fmtArgVal formats a redeclare argument value: absent → none;
 // present → the value '<v>' of type '<t>', where <v> is the string, the
 // decimal integer, or strconv.FormatFloat(f,'g',-1,64), and <t> is the AMQP
 // type name (amqpTypeName).
@@ -97,7 +97,7 @@ func fmtArgVal(v interface{}, present bool) string {
 	return fmt.Sprintf("the value '%s' of type '%s'", argValueString(v), amqpTypeName(v))
 }
 
-// argValueString renders the value half of R7's typed val/1.
+// argValueString renders the value half of RabbitMQ's typed val/1.
 func argValueString(v interface{}) string {
 	switch n := v.(type) {
 	case string:
@@ -140,7 +140,7 @@ func argValueString(v interface{}) string {
 }
 
 // amqpTypeName maps a decoded Go field value to its AMQP wire type name, per
-// R7's printed type tags.
+// RabbitMQ's printed type tags.
 func amqpTypeName(v interface{}) string {
 	switch v.(type) {
 	case string:

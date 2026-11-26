@@ -87,7 +87,7 @@ type VHostPermission struct {
 // Patterns are unanchored (Go regexp default); use ^...$ to restrict matches.
 // An empty pattern denies all operations for that action.
 // The regex "^$" matches only the empty string; it is RabbitMQ's convention
-// for "deny all" — callers must ensure resource names are non-empty before
+// for "deny all", callers must ensure resource names are non-empty before
 // checking (e.g. server-generated queue names must be assigned first).
 type Permission struct {
 	Configure string `json:"configure"` // regex for configure ops (declare/delete resources)
@@ -111,7 +111,7 @@ func getCachedRegex(pattern string) *regexp.Regexp {
 		return nil
 	}
 	// StoreOrLoad to avoid racing with another goroutine that compiled
-	// the same pattern concurrently — either instance is equivalent.
+	// the same pattern concurrently, either instance is equivalent.
 	actual, _ := regexCache.LoadOrStore(pattern, compiled)
 	return actual.(*regexp.Regexp)
 }

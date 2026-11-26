@@ -1,71 +1,68 @@
 package storage
 
-// F1 — the lock cycle between oldFileCacheMutex and bitmapMutex.
+// The lock cycle between oldFileCacheMutex and bitmapMutex.
 //
-// THE CYCLE. Three edges:
+// The cycle. Three edges:
 //
-//	QueueWAL.readMessageBatch acquires its file handle from getOldFileHandle.
-//	    While that function returned an unlock func() alongside the handle, its
-//	    CACHE-HIT path returned qw.oldFileCacheMutex.RUnlock as that unlock — so
-//	    oldFileCacheMutex.RLock was held for the whole rest of the function, and
-//	    the acknowledgement filter at the end of it takes qw.bitmapMutex.RLock()
-//	    inside that scope.
+//	QueueWAL.readMessageBatch acquires its file handle from the old-file cache.
+//	    If the cache-hit path handed back qw.oldFileCacheMutex.RUnlock as an
+//	    unlock func(), oldFileCacheMutex.RLock would stay held for the whole
+//	    rest of the function, and the acknowledgement filter at the end of it
+//	    takes qw.bitmapMutex.RLock() inside that scope.
 //	        edge: oldFileCacheMutex -> bitmapMutex
 //
 //	QueueWAL.tryReclaimOldFiles holds bitmapMutex.RLock via defer and calls
-//	    closeOldFileHandle, which takes oldFileCacheMutex.Lock() unconditionally —
+//	    closeOldFileHandle, which takes oldFileCacheMutex.Lock() unconditionally,
 //	    whether or not that fileNum is actually cached.
 //	        edge: bitmapMutex -> oldFileCacheMutex
 //
-//	WALManager.Acknowledge takes bitmapMutex.Lock() on the CALLER's goroutine, so
+//	WALManager.Acknowledge takes bitmapMutex.Lock() on the caller's goroutine, so
 //	    a pending writer can coexist with tryReclaimOldFiles' read lock. This is
 //	    the leg that closes the cycle.
 //
-// THE INTERLEAVING:
+// The interleaving:
 //
 //	G_read   holds oldFileCacheMutex.RLock, has not yet reached the bitmap filter
-//	G_clean  holds oldFilesMutex + bitmapMutex.RLock, BLOCKS on oldFileCacheMutex.Lock
-//	G_ack    BLOCKS on bitmapMutex.Lock                      (writer now pending)
-//	G_read   BLOCKS on bitmapMutex.RLock  -- sync.RWMutex blocks new readers
-//	                                         once a writer is waiting
+//	G_clean  holds oldFilesMutex + bitmapMutex.RLock, blocks on oldFileCacheMutex.Lock
+//	G_ack    blocks on bitmapMutex.Lock                      (writer now pending)
+//	G_read   blocks on bitmapMutex.RLock  (sync.RWMutex blocks new readers
+//	                                       once a writer is waiting)
 //
 //	G_read -> G_ack -> G_clean -> G_read.  Permanent.
 //
-// HOW THIS FIXTURE DRIVES IT. Nothing is manufactured and no production code is
+// How this fixture drives it. Nothing is manufactured and no production code is
 // touched; every goroutine calls a shipped public method:
 //
-//	readers  wm.ReadBatch on offsets in a rolled file that is NEVER acked, in a
+//	readers  wm.ReadBatch on offsets in a rolled file that is never acked, in a
 //	         loop, so after the first (cache-miss) read every subsequent one
-//	         takes getOldFileHandle's cache-HIT path. That is the window.
-//	ackers   wm.Acknowledge in a loop over a DISJOINT set of offsets, supplying
+//	         takes getOldFileHandle's cache-hit path. That is the window.
+//	ackers   wm.Acknowledge in a loop over a disjoint set of offsets, supplying
 //	         both the bitmapMutex.Lock writer traffic and, as whole files become
 //	         fully acknowledged, the allAcked reclaims that make
 //	         tryReclaimOldFiles reach closeOldFileHandle.
 //	cleaner  the shipped cleanupLoop, at CleanupInterval=1ms.
 //
-// The read set and the ack set are disjoint BY FILE and this is load-bearing:
+// The read set and the ack set are disjoint by file and this is load-bearing:
 // an acknowledged offset has its offsetIndex entry deleted by cleanupLoop, and
-// readMessageBatch errors out without one — so acking a read target would
+// readMessageBatch errors out without one, so acking a read target would
 // silently stop exercising the cache-hit path.
 //
-// THE DETECTOR IS ZERO PROGRESS, NOT A DEADLINE — and that distinction is the
+// The detector is zero progress, not a deadline, and that distinction is the
 // whole reason this fixture is allowed to exist under a no-flaky-tests rule.
-// A loaded machine still makes progress; a deadlock makes EXACTLY ZERO. That is
+// A loaded machine still makes progress; a deadlock makes exactly zero. That is
 // a step function, not a threshold: it cannot be tuned, it cannot drift with the
 // hardware, and it cannot be relaxed a second time. The workers keep atomic
 // counters; the fixture samples them twice, a grace apart, and declares a wedge
-// only when the two samples are IDENTICAL and the workers have not drained.
-// For scale, and these are MEASURED on this fixture rather than estimated —
-// they are the numbers to judge an observed count against, so a wrong one here
-// would mislead exactly the reader who needs them: a healthy 10 s storm runs
-// 563774 ReadBatch and 8863334 Acknowledge calls (276088 / 1095616 under
+// only when the two samples are identical and the workers have not drained.
+// For scale (measured on this fixture, not estimated): a healthy 10 s storm
+// runs 563774 ReadBatch and 8863334 Acknowledge calls (276088 / 1095616 under
 // -race). A wedged tree stops at single- or double-digit ReadBatch and tens to
-// low hundreds of Acknowledge calls — 7/36, 12/59 and 29/381 across separate
-// runs — because the cycle forms within the first few milliseconds. Five orders
+// low hundreds of Acknowledge calls (7/36, 12/59 and 29/381 across separate
+// runs), because the cycle forms within the first few milliseconds. Five orders
 // of magnitude separate the two, so "the counters did not move at all" is not a
 // quantity any amount of load can produce.
 //
-// ON FAILURE THIS FIXTURE FAILS IN-PROCESS WITH ITS OWN GOROUTINE DUMP. It does
+// On failure this fixture fails in-process with its own goroutine dump. It does
 // not hang, and it must not be run with a harness -timeout as its detector: the
 // dump is captured by runtime.Stack(buf, true) here, logged inline and written to
 // a file, which survives any -timeout setting and names the fixture that produced
@@ -102,32 +99,29 @@ const (
 	deadlockReaders     = 8
 	deadlockAckers      = 4
 	// deadlockStormDuration is how long the three-way traffic runs. It bounds
-	// the SUCCESS path; on the failure path the in-storm zero-progress sampler
+	// the success path; on the failure path the in-storm zero-progress sampler
 	// ends the run sooner.
 	//
-	// 10 s rather than the 25 s this fixture originally used, and the cut is
-	// measured rather than guessed: on the tree carrying the cycle the wedge
-	// forms within the first few milliseconds of traffic, after single- or
+	// 10 s is enough, and that is measured: on a tree carrying the cycle the
+	// wedge forms within the first few milliseconds of traffic, after single- or
 	// double-digit ReadBatch calls. A healthy 10 s storm runs 563774 ReadBatch
-	// and 8863334 Acknowledge calls (see the header), so the storm exceeds the
-	// traffic needed to form the cycle by five orders of magnitude.
+	// and 8863334 Acknowledge calls (see the header), five orders of magnitude
+	// more traffic than the cycle needs to form.
 	//
-	// 10 s IS SUFFICIENT AND THAT IS MEASURED, NOT ASSUMED — read this before
-	// "restoring" 25 s. Phase 1 needs ~9 s of this window: prev is sampled
+	// The first detection phase needs ~9 s of this window: prev is sampled
 	// before the workers wedge, so the first sample is non-zero and the verdict
 	// comes from the zeros at t=6 and t=9. That leaves one grace period of
-	// margin, which is thin in the direction that matters — a window too tight
-	// yields a false GREEN, not a false red. So phase 2 was verified to redden
-	// ALONE: with phase 1 made structurally incapable of firing
-	// (deadlockZeroSamplesToWedge = 1<<30, so its guard is always true and its
-	// fire condition always false), the unmodified tree still FAILED at 10 s
-	// under -race — storm elapsed 10.001090333s, phase 2's assertion, full F1
-	// signature. Detection does not depend on the phase-1 margin. Raising this
-	// back to 25 s is not the careful choice; it is not what makes this fixture
-	// work.
+	// margin, which is thin in the direction that matters: a window too tight
+	// yields a false pass, not a false failure. The second phase catches a
+	// wedge on its own: with the first phase made structurally incapable of
+	// firing (deadlockZeroSamplesToWedge = 1<<30, so its guard is always true
+	// and its fire condition always false), a wedged tree still fails at 10 s
+	// under -race with the second phase's assertion and the full deadlock
+	// signature. Detection does not depend on the first-phase margin, so a longer
+	// window buys nothing.
 	deadlockStormDuration = 10 * time.Second
 	// deadlockProgressGrace separates the two counter samples. It is not a
-	// threshold on how SLOW the system may be — the comparison is for equality,
+	// threshold on how slow the system may be: the comparison is for equality,
 	// so any forward motion at all clears it. It only sets how long a wedge must
 	// persist before it is named.
 	deadlockProgressGrace = 3 * time.Second
@@ -137,9 +131,9 @@ const (
 	// scheduling artifact. The post-storm check below has no such knob and is
 	// the backstop: a wedge cannot be tuned into a pass.
 	deadlockZeroSamplesToWedge = 2
-	// deadlockMinSuccessfulReads is the driver floor. reads counts ATTEMPTS and
+	// deadlockMinSuccessfulReads is the driver floor. reads counts attempts and
 	// increments even when ReadBatch errors, so it cannot witness that the
-	// cache-hit path was ever taken; readOK counts SUCCESSES and can. Without
+	// cache-hit path was ever taken; readOK counts successes and can. Without
 	// this floor a build where every ReadBatch failed would spin the loop, drain
 	// cleanly and pass while never entering the code under test.
 	deadlockMinSuccessfulReads = 1000
@@ -184,7 +178,7 @@ func TestWALAckReadDeadlock_ColdReadVersusAckVersusReclaim(t *testing.T) {
 	cfg.CleanupInterval = time.Millisecond
 	// Keep performCheckpoint out of it. No segment manager is ever set on this
 	// WALManager, so performCheckpoint and forceCheckpointFile both return
-	// immediately anyway — this makes that explicit rather than incidental.
+	// immediately anyway; this makes that explicit rather than incidental.
 	cfg.CompactionInterval = time.Hour
 	cfg.RetentionPeriod = 0 // reclaim via the allAcked path, not by expiry
 
@@ -196,8 +190,8 @@ func TestWALAckReadDeadlock_ColdReadVersusAckVersusReclaim(t *testing.T) {
 	defer func() {
 		if wedged.Load() {
 			// WALManager.Close holds wm.mu across qw.close() -> qw.wg.Wait(),
-			// and cleanupLoop is one of the wedged goroutines — so on the
-			// failure path this close can NEVER return, and because it would
+			// and cleanupLoop is one of the wedged goroutines, so on the
+			// failure path this close can never return, and because it would
 			// never release wm.mu every later WALManager call in this test
 			// binary would block too. Skipping it is what stops one wedged
 			// fixture from taking the rest of the package with it. This is
@@ -230,8 +224,8 @@ func TestWALAckReadDeadlock_ColdReadVersusAckVersusReclaim(t *testing.T) {
 	sw := wm.sharedWAL
 	require.NotNil(t, sw, "PREMISE BROKEN: no shared WAL was constructed")
 
-	// ---- PREMISE: the WAL rolled into many files, and we can split them ------
-	// readOffsets come from the HIGHEST-numbered rolled file and are never
+	// ---- Premise: the WAL rolled into many files, and we can split them ------
+	// readOffsets come from the highest-numbered rolled file and are never
 	// acked, so their offsetIndex entries survive and every ReadBatch on them
 	// keeps taking the cache-hit path. ackOffsets are every other rolled file's
 	// offsets, so whole files reach allAcked and get reclaimed during the storm.
@@ -272,8 +266,8 @@ func TestWALAckReadDeadlock_ColdReadVersusAckVersusReclaim(t *testing.T) {
 		"PREMISE BROKEN: no offsets outside the highest rolled file, so no file can become "+
 			"fully acknowledged and tryReclaimOldFiles never reaches closeOldFileHandle")
 
-	// ---- PREMISE: a cold read of that file genuinely SUCCEEDS and populates
-	//      the handle cache, so subsequent reads take the cache-HIT path.
+	// ---- Premise: a cold read of that file genuinely succeeds and populates
+	//      the handle cache, so subsequent reads take the cache-hit path.
 	_, batchErr := wm.ReadBatch(deadlockQueue, readOffsets[0])
 	require.NoError(t, batchErr,
 		"PREMISE BROKEN: ReadBatch failed for offset %d before the storm began. ReadBatch is the "+
@@ -285,13 +279,13 @@ func TestWALAckReadDeadlock_ColdReadVersusAckVersusReclaim(t *testing.T) {
 	sw.oldFileCacheMutex.RUnlock()
 	require.NotZero(t, cached,
 		"PREMISE BROKEN: the old-file handle cache is empty after a successful cold ReadBatch, so "+
-			"getOldFileHandle never takes its cache-HIT return — the path that formed edge 4")
+			"getOldFileHandle never takes its cache-HIT return; the path that formed edge 4")
 
 	t.Logf("PREMISE: %d rolled files; %d never-acked cold-read offsets (file %d); %d ack offsets; "+
 		"handle cache populated (%d entry/entries)",
 		rolledFiles, len(readOffsets), highest, len(ackOffsets), cached)
 
-	// ---- THE STORM ----------------------------------------------------------
+	// ---- The storm ----------------------------------------------------------
 	var reads, readOK, acks atomic.Int64
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
@@ -340,7 +334,7 @@ func TestWALAckReadDeadlock_ColdReadVersusAckVersusReclaim(t *testing.T) {
 	done := make(chan struct{})
 	go func() { wg.Wait(); close(done) }()
 
-	// ---- DETECTOR, PHASE 1: zero progress DURING the storm ------------------
+	// ---- Detector, phase 1: zero progress during the storm ------------------
 	// The workers cannot have drained here (stop is still open), so the second
 	// conjunct of the wedge verdict holds by construction and equality of two
 	// samples is the entire test.
@@ -372,15 +366,15 @@ func TestWALAckReadDeadlock_ColdReadVersusAckVersusReclaim(t *testing.T) {
 
 	close(stop)
 
-	// ---- DETECTOR, PHASE 2: drain, sampling for zero progress ---------------
-	// A partial wedge — some readers blocked, others still running — makes
-	// progress during phase 1 and is caught only here: once stop is closed the
-	// live workers return within one loop iteration, the counters freeze, and
-	// two identical samples with the drain outstanding is a wedge.
+	// ---- Detector, phase 2: drain, sampling for zero progress ---------------
+	// A partial wedge (some readers blocked, others still running) makes
+	// progress during the first phase and is caught only here: once stop is
+	// closed the live workers return within one loop iteration, the counters
+	// freeze, and two identical samples with the drain outstanding is a wedge.
 	//
 	// This loop terminates unconditionally: every worker rechecks stop each
 	// iteration, so a live one exits and a wedged one never moves the counters
-	// again — there is no state in which it can sample forever.
+	// again; there is no state in which it can sample forever.
 	prevOps := reads.Load() + acks.Load()
 	for drained := false; !drained; {
 		select {
@@ -408,7 +402,7 @@ func TestWALAckReadDeadlock_ColdReadVersusAckVersusReclaim(t *testing.T) {
 		"%d/%d rolled files reclaimed during the storm",
 		reads.Load(), readOK.Load(), acks.Load(), rolledFiles-remaining, rolledFiles)
 
-	// Driver floors. These are what stop a green from being vacuous: a build
+	// Driver floors. These are what stop a pass from being vacuous: a build
 	// where ReadBatch always errors, or where the ack loop never ran, drains
 	// perfectly and proves nothing.
 	require.Greater(t, readOK.Load(), int64(deadlockMinSuccessfulReads),
@@ -426,8 +420,8 @@ func TestWALAckReadDeadlock_ColdReadVersusAckVersusReclaim(t *testing.T) {
 }
 
 // failWedged captures every goroutine's stack, records it both inline and in a
-// file that outlives the test binary, and fails. It is the whole reason this
-// fixture no longer relies on a harness -timeout panic for its evidence.
+// file that outlives the test binary, and fails. The fixture does not rely on a
+// harness -timeout panic for its evidence.
 func failWedged(t *testing.T, wedged *atomic.Bool, elapsed time.Duration, reads, readOK, acks int64, why string) {
 	t.Helper()
 	// Set before failing: the deferred wm.Close() reads this, and Close cannot
@@ -436,7 +430,7 @@ func failWedged(t *testing.T, wedged *atomic.Bool, elapsed time.Duration, reads,
 
 	dump := captureAllStacks()
 	dumpPath := "<not written>"
-	if f, err := os.CreateTemp("", "f1-deadlock-dump-*.txt"); err == nil {
+	if f, err := os.CreateTemp("", "deadlock-dump-*.txt"); err == nil {
 		if _, werr := f.WriteString(dump); werr == nil {
 			dumpPath = f.Name()
 		}
@@ -447,17 +441,17 @@ func failWedged(t *testing.T, wedged *atomic.Bool, elapsed time.Duration, reads,
 	acknowledge := countBlockedIn(dump, "Acknowledge")
 	reclaim := countBlockedIn(dump, "tryReclaimOldFiles")
 
-	signature := "F1 SIGNATURE MATCHED"
+	signature := "DEADLOCK SIGNATURE MATCHED"
 	if readBatch == 0 || acknowledge == 0 || reclaim == 0 {
-		signature = "WEDGED, BUT NOT THE F1 SIGNATURE — read the dump before attributing this"
+		signature = "WEDGED, BUT NOT THE DEADLOCK SIGNATURE; read the dump before attributing this"
 	}
 
 	t.Logf("GOROUTINE DUMP (also written to %s):\n%s", dumpPath, dump)
 	t.Fatalf("DEADLOCK: %s.\n"+
 		"  storm elapsed: %s; ReadBatch attempts %d (%d succeeded); Acknowledge %d\n"+
-		"  %s: goroutines blocked in sync.RWMutex — readMessageBatch=%d, Acknowledge=%d, "+
+		"  %s: goroutines blocked in sync.RWMutex; readMessageBatch=%d, Acknowledge=%d, "+
 		"tryReclaimOldFiles=%d\n"+
-		"  Expected F1 frames: readMessageBatch on bitmapMutex.RLock, Acknowledge on "+
+		"  Expected deadlock frames: readMessageBatch on bitmapMutex.RLock, Acknowledge on "+
 		"bitmapMutex.Lock, tryReclaimOldFiles on oldFileCacheMutex.Lock via closeOldFileHandle.\n"+
 		"  Full dump: %s",
 		why, elapsed, reads, readOK, acks, signature, readBatch, acknowledge, reclaim, dumpPath)

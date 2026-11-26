@@ -7,12 +7,12 @@
 // reads. The SPA talks to the management API over same-origin /api/* at
 // runtime; it never imports or links the API package.
 //
-// Serving contract (spec 02 §1.2):
+// Serving contract:
 //   - GET and HEAD only; any other verb is 405 with "Allow: GET, HEAD".
 //   - GET /assets/{file} serves the embedded file with a strong content-hash
 //     ETag and must-revalidate caching; If-None-Match yields 304.
 //   - Every other non-/api path serves the shell with Cache-Control: no-store
-//     so SPA deep links survive a hard reload (FR-IA-014).
+//     so SPA deep links survive a hard reload.
 //   - /api/* is never answered here; it 404s so the API mux (registered more
 //     specifically) owns those routes in the composed server.
 package web
@@ -148,8 +148,7 @@ func shellForOptions(opts Options) []byte {
 	return bytes.Replace(embedded.index.body, []byte("</head>"), []byte(meta+"</head>"), 1)
 }
 
-// AssetHandler is an alias of Handler retained for the frozen interface named
-// in spec 02 §1.2/§9.
+// AssetHandler is an alias of Handler retained for the frozen interface.
 func AssetHandler() http.Handler { return Handler() }
 
 func handle(shell []byte, w http.ResponseWriter, r *http.Request) {

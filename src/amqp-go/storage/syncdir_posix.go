@@ -11,10 +11,10 @@ import (
 // syncDirPlatform opens the given directory and fsyncs it. On
 // Linux/macOS/BSD a directory fsync is required after a create, unlink or
 // rename so that the directory entry change is itself durable across a crash
-// or power loss — the file's data fsync alone does not guarantee the entry
+// or power loss: the file's data fsync alone does not guarantee the entry
 // survived.
 //
-// ERRNO TOLERANCE (WS-C C4): EINVAL, EBADF and ENOTSUP/-EOPNOTSUPP from the
+// Errno tolerance: EINVAL, EBADF and ENOTSUP/-EOPNOTSUPP from the
 // directory Sync are reported as errDirSyncUnsupported (mapped to nil by the
 // syncDir wrapper) rather than as failures. Some filesystems reject fsync on
 // directory handles outright; treating that as fatal would block every WAL

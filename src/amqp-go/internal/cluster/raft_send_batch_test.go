@@ -63,8 +63,8 @@ func TestRaftSendBatchesAdjacentQueuedPackets(t *testing.T) {
 	client, err := clusterwire.NewClient(cfg)
 	require.NoError(t, err)
 	nodeCtx, stopNode := context.WithCancel(ctx)
-	const first, other, target = 1, 3, 2
-	node := &Node{client: client, ctx: nodeCtx, cancel: stopNode, lanes: make(map[uint64][3]chan packet)}
+	const first, other, target = 1, 1 + raftDataLanes, 2
+	node := &Node{client: client, ctx: nodeCtx, cancel: stopNode, lanes: make(map[uint64][raftDataLanes + 1]chan packet)}
 	node.current.Store(&view{Nodes: []Peer{{1, "127.0.0.1:1"}, {target, peer.Addr().String()}}})
 	t.Cleanup(func() { require.NoError(t, node.Close()) })
 
@@ -104,7 +104,7 @@ func TestRaftSendBatchesAdjacentQueuedPackets(t *testing.T) {
 
 	node.sendMu.Lock()
 	lanes := node.lanes[target]
-	ordinaryQueued, snapshotsQueued := len(lanes[first%2]), len(lanes[2])
+	ordinaryQueued, snapshotsQueued := len(lanes[first%raftDataLanes]), len(lanes[raftDataLanes])
 	node.sendMu.Unlock()
 	require.Equal(t, 5, ordinaryQueued, "the entire ordinary burst must be ready before releasing the sender")
 	require.Equal(t, 2, snapshotsQueued, "snapshots must already be queued on their isolated lane")

@@ -13,7 +13,7 @@ import (
 )
 
 // ============================================================================
-// SQ-12 resource-alarm monitor: hysteresis state machine, dormancy, edge
+// Resource-alarm monitor: hysteresis state machine, dormancy, edge
 // emission gated on the client's advertised connection.blocked capability, and
 // the RabbitMQ no-re-emit-on-set-change rule.
 // ============================================================================
@@ -93,7 +93,7 @@ func TestAlarmEvaluate_DiskHysteresis(t *testing.T) {
 }
 
 // TestAlarmEvaluate_SampleFailurePreservesState verifies a failed sample (ok=false)
-// never flaps the current bit — critical on hosts where a reader is unavailable.
+// never flaps the current bit, critical on hosts where a reader is unavailable.
 func TestAlarmEvaluate_SampleFailurePreservesState(t *testing.T) {
 	th := &alarmThresholds{memSetBytes: 1000, memClearBytes: 900, diskFloorBytes: 1000, diskClearBytes: 1100}
 
@@ -134,7 +134,7 @@ func TestAlarmReason(t *testing.T) {
 		{0, ""},
 		{AlarmMemory, "low on memory"},
 		{AlarmDisk, "low on disk"},
-		// Combined string empirically locked against real RabbitMQ 4.3.2 in W7
+		// Combined string empirically locked against real RabbitMQ 4.3.2
 		// (captured byte value, not a derived order). See alarmReason's comment.
 		{AlarmMemory | AlarmDisk, "low on disk & memory"},
 	}
@@ -383,7 +383,7 @@ func TestApplyAlarmBits_NoReEmitWhenSetChangesWhileBlocked(t *testing.T) {
 }
 
 // TestApplyAlarmBits_DoesNotBlockConsumerOnlyConnections is the emission side of
-// C1: the 0->nonzero edge broadcast must reach opted-in PUBLISHERS but not
+// The 0->nonzero edge broadcast must reach opted-in PUBLISHERS but not
 // opted-in consumer-only connections (which are never blocked).
 func TestApplyAlarmBits_DoesNotBlockConsumerOnlyConnections(t *testing.T) {
 	s := newAlarmServer()
@@ -393,7 +393,7 @@ func TestApplyAlarmBits_DoesNotBlockConsumerOnlyConnections(t *testing.T) {
 	defer publisherClient.Close()
 	defer consumerClient.Close()
 	publisher.HasPublished.Store(true) // eligible to be blocked
-	// consumer.HasPublished stays false — consumer-only, must not be blocked
+	// consumer.HasPublished stays false, consumer-only, must not be blocked
 	s.Connections[publisher.ID] = publisher
 	s.Connections[consumer.ID] = consumer
 
@@ -425,7 +425,7 @@ func TestApplyAlarmBits_DoesNotBlockConsumerOnlyConnections(t *testing.T) {
 	}
 }
 
-// TestBlockPublisherConnection_ReconcilesWhenAlarmClears proves the I1 fix: if
+// TestBlockPublisherConnection_ReconcilesWhenAlarmClears proves that if
 // the alarm clears in the window after the publish gate sampled it (so the
 // monitor's unblocked broadcast no-op'd on a not-yet-notified connection),
 // blockPublisherConnection re-checks alarmState==0 and sends the matching
@@ -439,7 +439,7 @@ func TestBlockPublisherConnection_ReconcilesWhenAlarmClears(t *testing.T) {
 
 	// Simulate the race: the gate observed AlarmMemory, but by the time we emit
 	// the alarm has already cleared (monitor stored 0 and broadcast unblocked to
-	// a connection whose AlarmNotified was still false — a no-op).
+	// a connection whose AlarmNotified was still false; a no-op).
 	s.alarmState.Store(0)
 
 	got := make(chan [2]uint16, 2)

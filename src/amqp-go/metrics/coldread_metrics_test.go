@@ -1,6 +1,6 @@
 package metrics
 
-// TASK 2 — the delivery-path classification and publisher-pacing series must be
+// The delivery-path classification and publisher-pacing series must be
 // wired: a hot hit, a cold read and a positional read are counted
 // independently, pacing counters accumulate, and the parked-current gauge is
 // read at scrape time through the binder.

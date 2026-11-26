@@ -18,7 +18,7 @@ type NetworkConfig struct {
 	TCPKeepAlive           bool
 	TCPKeepAliveIntervalMS int64 // TCP keepalive interval in milliseconds
 
-	// Socket buffer sizes (SQ-2). Applied as SO_RCVBUF / SO_SNDBUF on accepted
+	// Socket buffer sizes. Applied as SO_RCVBUF / SO_SNDBUF on accepted
 	// TCP connections (TLS is unwrapped to its underlying socket). Default 256
 	// KiB each; operators may raise up to ~1 MiB for high-bandwidth links. <=0
 	// leaves the OS default in place.
@@ -26,7 +26,7 @@ type NetworkConfig struct {
 	WriteBufferSize int
 
 	// ReadCoalesceBufferSize is the size (bytes) of the per-connection
-	// bufio.Reader that coalesces frame reads (SQ-1). Larger buffers amortize
+	// bufio.Reader that coalesces frame reads. Larger buffers amortize
 	// more frames per read syscall at the cost of per-connection memory.
 	// Default: 65536 (64 KiB). <=0 falls back to the default.
 	ReadCoalesceBufferSize int
@@ -44,13 +44,13 @@ type NetworkConfig struct {
 	// reader-overflow backlog. When the buffered inbound frame bytes exceed it,
 	// the connection is closed (DoS / runaway-publisher protection) rather than
 	// growing memory without bound. Must exceed ReaderOverflowFlowBytes.
-	// Default: 64 MiB. 0 disables the cap (unbounded — not recommended).
+	// Default: 64 MiB. 0 disables the cap (unbounded, not recommended).
 	ReaderOverflowHardCapBytes int64
 
 	// ReaderBackpressureProbeMS bounds how long the reader blocks handing a
 	// buffered frame to a full FrameQueue before it breaks out to read exactly
-	// one more frame off the socket (SQ-13). While backlogged the reader blocks
-	// on the FrameQueue hand-off rather than reading more publishes — not reading
+	// one more frame off the socket. While backlogged the reader blocks
+	// on the FrameQueue hand-off rather than reading more publishes, not reading
 	// IS the TCP backpressure that paces the producer to the consumer's drain
 	// rate. The probe interval keeps acks and control frames trapped behind a
 	// flood on a shared connection flowing (read within one interval), preventing
@@ -59,9 +59,9 @@ type NetworkConfig struct {
 	// Default: 5 ms. <=0 falls back to the default.
 	ReaderBackpressureProbeMS int64
 
-	// PublishInflightBudgetBytes (WS-I Phase B) bounds DECLARED publish body
+	// PublishInflightBudgetBytes bounds DECLARED publish body
 	// bytes (plus fixed framing) in flight between the content-header read
-	// and durability/return/teardown — the header-time fair publish lease G.
+	// and durability/return/teardown, the header-time fair publish lease G.
 	// It covers exactly that one quantity; the per-connection frame budget,
 	// reader overflow cap, queue-resident messages, WAL staged buffers and tx
 	// staging are bounded (or, for tx, unbounded) separately. 0 → the default
@@ -85,7 +85,7 @@ const (
 	CrashModelForceFlush = "force_flush"
 )
 
-// Accepted values of StorageConfig.Durability — the single user-facing
+// Accepted values of StorageConfig.Durability; the single user-facing
 // durability option. Each names the crash class a confirmed message is
 // guaranteed to survive on darwin; on Linux and every non-darwin platform
 // barrier and flush both fdatasync per confirmed message (which already flushes
@@ -142,7 +142,7 @@ type StorageConfig struct {
 
 	// CRCCheck controls whether WAL/segment records carry a CRC32 integrity
 	// checksum. It is a TRI-STATE pointer mirroring Fsync:
-	//   nil   = default (CRC ON, safe) — the safe default
+	//   nil   = default (CRC ON, safe), the safe default
 	//   true  = compute and verify CRC32 per record (safe but costs ~8% CPU)
 	//   false = skip CRC computation (write zero, skip verification on read;
 	//           faster, no integrity check). Only an EXPLICIT false disables it.
@@ -163,7 +163,7 @@ type StorageConfig struct {
 	// This is a data-loss switch, not a tuning knob. With it set the broker
 	// boots, logs one ERROR line per discarded artifact naming it BY PATH,
 	// pins a process-lifetime metric, and keeps re-warning for as long as it
-	// runs. Never set it in a config file "just in case" — a directory that
+	// runs. Never set it in a config file "just in case"; a directory that
 	// needs it is a directory whose durable contents are already forfeit.
 	UnsafeRecovery bool
 }
@@ -216,18 +216,18 @@ type TelemetryConfig struct {
 	PprofEnabled bool
 }
 
-// ManagementConfig configures the management (control-plane) HTTP surface
-// (spec mgmt-01 §2). The zero value is the safe default: DISABLED, loopback
-// bind, broker-auth inherited, mutations refused. Every key is deniable —
-// there is deliberately no capability-requirement knob (AUTH-023).
+// ManagementConfig configures the management (control-plane) HTTP surface.
+// The zero value is the safe default: DISABLED, loopback
+// bind, broker-auth inherited, mutations refused. Every key is deniable,
+// there is deliberately no capability-requirement knob.
 //
 // Canonical keys: management.{enabled,address,port,node_name,authentication,
 // allow_unauthenticated,allow_unauthenticated_mutations,allow_connection_close,
 // admin_users,trusted_proxies,basic.*,tls.*,cors.*,session.*,limits.*,
 // rate_limits.*,definitions.*,async.*,get.*,audit.*}
 type ManagementConfig struct {
-	Enabled        bool   `json:"enabled"`        // default false (SEC-001)
-	Address        string `json:"address"`        // default "127.0.0.1" (SEC-002)
+	Enabled        bool   `json:"enabled"`        // default false
+	Address        string `json:"address"`        // default "127.0.0.1"
 	Port           int    `json:"port"`           // default 15672
 	NodeName       string `json:"node_name"`      // "" -> "amqp-go@"+hostname
 	Authentication string `json:"authentication"` // inherit|basic|none
@@ -237,7 +237,7 @@ type ManagementConfig struct {
 	AllowConnectionClose          bool `json:"allow_connection_close"`
 
 	AdminUsers     []string `json:"admin_users"`
-	TrustedProxies []string `json:"trusted_proxies"` // CIDRs (SEC-112)
+	TrustedProxies []string `json:"trusted_proxies"` // CIDRs
 
 	Basic ManagementBasicConfig `json:"basic"`
 	TLS   ManagementTLSConfig   `json:"tls"`
@@ -252,15 +252,15 @@ type ManagementConfig struct {
 	Audit       ManagementAuditConfig       `json:"audit"`
 }
 
-// ManagementBasicConfig is management.basic.* (AUTH-003).
+// ManagementBasicConfig is management.basic.*.
 type ManagementBasicConfig struct {
 	Username     string `json:"username"`
 	PasswordHash string `json:"password_hash"`
 	Admin        bool   `json:"admin"`
 }
 
-// ManagementTLSConfig is management.tls.*. mTLS identity mapping is deferred
-// (OQ-015), so a CA file is accepted but client-certificate authentication is
+// ManagementTLSConfig is management.tls.*. mTLS identity mapping is deferred,
+// so a CA file is accepted but client-certificate authentication is
 // refused until a mapping exists (secure default).
 type ManagementTLSConfig struct {
 	Enabled  bool   `json:"enabled"`
@@ -269,12 +269,12 @@ type ManagementTLSConfig struct {
 	CAFile   string `json:"ca_file"`
 }
 
-// ManagementCORSConfig is management.cors.*. Empty means CORS is off (SEC-094).
+// ManagementCORSConfig is management.cors.*. Empty means CORS is off.
 type ManagementCORSConfig struct {
 	AllowedOrigins []string `json:"allowed_origins"`
 }
 
-// ManagementSessionConfig is management.session.* (AUTH-031/032, SEC-040/042).
+// ManagementSessionConfig is management.session.*.
 type ManagementSessionConfig struct {
 	IdleTimeoutSeconds int `json:"idle_timeout_seconds"` // default 28800
 	MaxSessions        int `json:"max_sessions"`         // default 1024
@@ -284,14 +284,14 @@ type ManagementSessionConfig struct {
 type ManagementLimitsConfig struct {
 	MaxPageSize           int `json:"max_page_size"` // default 500
 	RequestTimeoutSeconds int `json:"request_timeout_seconds"`
-	MaxInFlight           int `json:"max_in_flight"` // default 64 (SEC-061)
+	MaxInFlight           int `json:"max_in_flight"` // default 64
 	MaxBodyBytes          int `json:"max_body_bytes"`
 	MaxImportBodyBytes    int `json:"max_import_body_bytes"`
 	MaxResponseBytes      int `json:"max_response_bytes"` // default 4 MiB
-	MaxNameBytes          int `json:"max_name_bytes"`     // default 256 (SEC-085)
+	MaxNameBytes          int `json:"max_name_bytes"`     // default 256
 }
 
-// ManagementRateLimitsConfig is management.rate_limits.* (SEC-067/068/069).
+// ManagementRateLimitsConfig is management.rate_limits.*.
 // Zero means unlimited.
 type ManagementRateLimitsConfig struct {
 	Publish                  int `json:"publish"`
@@ -301,14 +301,14 @@ type ManagementRateLimitsConfig struct {
 	DefinitionsImportSeconds int `json:"definitions_import_seconds"`
 }
 
-// ManagementDefinitionsConfig is management.definitions.* (COMPAT-027).
+// ManagementDefinitionsConfig is management.definitions.*.
 type ManagementDefinitionsConfig struct {
 	MaxQueues    int `json:"max_queues"`
 	MaxExchanges int `json:"max_exchanges"`
 	MaxBindings  int `json:"max_bindings"`
 }
 
-// ManagementAsyncConfig is management.async.* (FR-API-140…143, FR-CONV-100).
+// ManagementAsyncConfig is management.async.*.
 type ManagementAsyncConfig struct {
 	MessageThreshold    int `json:"message_threshold"` // default 10000
 	EntityThreshold     int `json:"entity_threshold"`  // default 1000
@@ -316,7 +316,7 @@ type ManagementAsyncConfig struct {
 	JobRetentionSeconds int `json:"job_retention_seconds"`
 }
 
-// ManagementGetConfig is management.get.* (FR-API-081).
+// ManagementGetConfig is management.get.*.
 type ManagementGetConfig struct {
 	MaxCount int `json:"max_count"` // default 100
 }
@@ -326,14 +326,14 @@ type ManagementAuditConfig struct {
 	Logfile string `json:"logfile"`
 }
 
-// ResourceAlarmConfig configures the RabbitMQ-style resource alarms (SQ-12):
+// ResourceAlarmConfig configures the RabbitMQ-style resource alarms:
 // when the broker process is low on memory or the storage disk is low on free
 // space, publishers are throttled (connection.blocked is emitted to opted-in
 // clients and their readers are paused for TCP backpressure) until the pressure
 // clears. These fields are named distinctly from the Security.Blocked* auth
 // allow/deny lists, which are unrelated.
 //
-// When Enabled is false — or both arms resolve to a zero threshold — the alarm
+// When Enabled is false, or both arms resolve to a zero threshold, the alarm
 // monitor goroutine is never spawned and the broker does zero RSS/Statfs
 // sampling (the unset zero-cost contract). Thresholds default to RabbitMQ's own
 // defaults so flipping Enabled behaves like RabbitMQ out of the box.
@@ -343,13 +343,13 @@ type ResourceAlarmConfig struct {
 	Enabled bool `json:"enabled"`
 
 	// MemoryHighWatermark is the fraction of detected total memory (cgroup limit
-	// or machine RAM) at or above which process RSS trips the memory alarm —
+	// or machine RAM) at or above which process RSS trips the memory alarm,
 	// the vm_memory_high_watermark equivalent. Default 0.4. A value <= 0
 	// disables the memory arm.
 	MemoryHighWatermark float64 `json:"memory_high_watermark"`
 
 	// DiskFreeLimitBytes is the free-space floor (in bytes) on the storage disk
-	// below which the disk alarm trips — the disk_free_limit equivalent.
+	// below which the disk alarm trips, the disk_free_limit equivalent.
 	// Default 52428800 (50 MB). A value <= 0 disables the disk arm.
 	DiskFreeLimitBytes int64 `json:"disk_free_limit_bytes"`
 
@@ -359,7 +359,7 @@ type ResourceAlarmConfig struct {
 	// free space rises to DiskFreeLimitBytes*(1+Hysteresis). Default 0.05 (5%).
 	Hysteresis float64 `json:"hysteresis"`
 
-	// CheckIntervalMS is the alarm monitor's sampling cadence in milliseconds —
+	// CheckIntervalMS is the alarm monitor's sampling cadence in milliseconds,
 	// deliberately faster than the 60s system-metrics ticker so alarms react
 	// promptly. Default 2000 (2s). A value <= 0 falls back to the default.
 	CheckIntervalMS int64 `json:"check_interval_ms"`
@@ -403,7 +403,7 @@ type ServerConfig struct {
 const DefaultMaxQueueBacklog uint64 = 52428
 
 // EngineConfig holds internal engine tuning parameters
-// Phase 6G: Configurable hot-path parameters for performance optimization
+// The hot-path parameters are configurable for performance tuning.
 type EngineConfig struct {
 	// ========================================
 	// Publisher Backpressure Depth
@@ -470,7 +470,7 @@ type EngineConfig struct {
 
 	// WALCRCDisabled is the internal (inverted-sense) transport for the user
 	// Storage.CRCCheck flag. Zero value (false) = CRC ON (the safe default),
-	// so every zero-value EngineConfig{} — used by many constructors and tests —
+	// so every zero-value EngineConfig{}, used by many constructors and tests,
 	// keeps CRC verification. Only the config layer sets it, from GetEngine():
 	// WALCRCDisabled = !CRCEnabled(). When true, the WAL and segment write
 	// paths skip CRC32 computation (write zero in the CRC field) and the read
@@ -479,8 +479,8 @@ type EngineConfig struct {
 
 	// WALSyncDisabled is the internal (inverted-sense) transport for the
 	// StorageConfig.Durability "none" level. Zero value (false) = fsync ON
-	// (the durable default), so every zero-value EngineConfig{} — used by many
-	// constructors and tests — stays durable. Only the config layer sets it,
+	// (the durable default), so every zero-value EngineConfig{}, used by many
+	// constructors and tests, stays durable. Only the config layer sets it,
 	// from GetEngine(): a durability of none sets it true. When true, the WAL
 	// group-commit fdatasync is skipped. It never disables the transaction
 	// fsync (WriteTxAtomic is always durable).
@@ -511,12 +511,12 @@ type EngineConfig struct {
 	// the safe default for every zero-value EngineConfig{} used by
 	// constructors and tests. Only the config layer sets it, from GetEngine().
 	// It reaches storage construction because the first thing that can prove a
-	// directory unrecoverable — a WAL file whose framing version this build
-	// cannot parse — is detected in createSharedWAL, before any server object
+	// directory unrecoverable, a WAL file whose framing version this build
+	// cannot parse, is detected in createSharedWAL, before any server object
 	// exists.
 	UnsafeRecovery bool `json:"unsafe_recovery"`
 
-	// SharedBodyThreshold (ITER5) is the minimum body size, in bytes, at which a
+	// SharedBodyThreshold is the minimum body size, in bytes, at which a
 	// DURABLE fan-out to >=2 queues writes the body ONCE as a shared WAL BodyBlock
 	// plus one tiny reference record per target, instead of one full-body copy per
 	// target. Below it (and for single-queue or transient publishes) every copy is
@@ -525,7 +525,7 @@ type EngineConfig struct {
 	// Default: 4096
 	SharedBodyThreshold int `json:"shared_body_threshold"`
 
-	// SharedBodyMaxPinAgeMS (ITER5 cold-tail hardening) bounds, in milliseconds,
+	// SharedBodyMaxPinAgeMS bounds, in milliseconds,
 	// how long a rolled WAL file carrying a shared BodyBlock may be kept out of
 	// checkpoint before it is force-re-inlined (N copies) and deleted. 0 disables
 	// the age backstop and relies on WALCleanupCheckIntervalMS/retention: a

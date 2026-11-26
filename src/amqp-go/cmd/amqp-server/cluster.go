@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/maxpert/amqp-go/config"
@@ -16,6 +17,7 @@ import (
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/internal/clusterraft"
 	"github.com/maxpert/amqp-go/server"
+	"go.uber.org/zap"
 )
 
 func openCluster(cfg *config.AMQPConfig, bootstrap bool) (*cluster.Node, error) {
@@ -31,6 +33,9 @@ func openCluster(cfg *config.AMQPConfig, bootstrap bool) (*cluster.Node, error) 
 		}
 		return nil, nil
 	}
+	// The journal syncs while opening, recovering or initializing, so the level
+	// must be set before any of them.
+	clusterraft.SetFullFlushSync(cfg.Durability() == interfaces.DurabilityFlush)
 	if c.Local && bootstrap {
 		return nil, errors.New("local storage initializes when the broker opens")
 	}
@@ -90,12 +95,17 @@ func clusterOptions(cfg *config.AMQPConfig) (cluster.Config, error) {
 	if c.Local && cfg.Durability() == interfaces.DurabilityProcess {
 		hotPayloads = clusterqueue.NewShardedHotPayloadCache()
 	}
+	upgrade, err := clusterqueue.EncodeUpgradeMachine(clusterqueue.MachineVersionPushAssignments)
+	if err != nil {
+		return cluster.Config{}, fmt.Errorf("encode machine upgrade: %w", err)
+	}
 	options := cluster.Config{
 		ClusterID: c.ID, Peer: cluster.Peer{ID: c.NodeID, Address: c.PeerAddress}, Seeds: seeds,
 		Discovery: c.Discovery,
 		Listen:    listen, Directory: filepath.Join(cfg.Storage.Path, "cluster"), Token: strings.TrimSpace(string(token)),
 		Shards: c.Shards, AllowInsecure: c.AllowLoopbackPlaintext, TLS: tlsConfig,
 		ProcessDurability:                       cfg.Durability() == interfaces.DurabilityProcess,
+		JournalQuotaBytes:                       c.JournalQuota(),
 		ExperimentalRaftRangeSync:               c.ExperimentalRaftRangeSync,
 		ExperimentalAckAndClaim:                 c.ExperimentalAckAndClaim,
 		ExperimentalAssignments:                 c.ExperimentalAssignments,
@@ -119,6 +129,7 @@ func clusterOptions(cfg *config.AMQPConfig) (cluster.Config, error) {
 			request, _ := clusterqueue.EncodeCommand(clusterqueue.QueueCommand{Kind: clusterqueue.ExpireSessions, Deadline: now.UnixNano()})
 			return request
 		},
+		UpgradeCommand: upgrade,
 	}
 	return options, nil
 }
@@ -184,4 +195,65 @@ func reloadClusterPeers(node *cluster.Node, startup *config.AMQPConfig, configPa
 		return err
 	}
 	return node.ActivatePeers(options)
+}
+
+// journalRetentionStatsLine is one debug line of the journal's retained bytes by
+// holder. A run reads it per second to see whether retention tracks live data.
+func journalRetentionStatsLine(stats clusterraft.JournalRetentionStats) string {
+	return fmt.Sprintf("journal retention: used=%d limit=%d extents=%d sealed=%d leased=%d pinned_only=%d owner=%d root=%d uncovered=%d active=%d deferred_retiring=%d oldest_lease_lag=%d punch_passes=%d punched=%d punch_syncs=%d punch_failures=%d",
+		stats.Used, stats.Limit, stats.Extents, stats.SealedBytes, stats.LeasedBytes, stats.PinnedOnlyBytes, stats.OwnerExtentBytes,
+		stats.RootExtentBytes, stats.UncoveredBytes, stats.ActiveBytes, stats.DeferredRetiringBytes, stats.OldestLeaseLagBytes,
+		stats.PunchPasses, stats.PunchedBytes, stats.PunchSyncs, stats.PunchFailures)
+}
+
+// startJournalRetentionLog logs the journal's retention stats at debug level
+// every interval, and once more when the returned stop runs. With debug off or
+// no cluster node it starts nothing and stop does nothing.
+func startJournalRetentionLog(log *zap.Logger, node *cluster.Node, interval time.Duration) (stop func()) {
+	if node == nil || log == nil || !log.Core().Enabled(zap.DebugLevel) {
+		return func() {}
+	}
+	logOnce := func() {
+		if stats, ok := node.RetentionStats(); ok {
+			log.Debug(journalRetentionStatsLine(stats), zap.String("component", "journal-retention"))
+		}
+	}
+	done, finished := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(finished)
+		tick := time.NewTicker(interval)
+		defer tick.Stop()
+		for {
+			select {
+			case <-tick.C:
+				logOnce()
+			case <-done:
+				return
+			}
+		}
+	}()
+	return sync.OnceFunc(func() {
+		close(done)
+		<-finished
+		logOnce()
+	})
+}
+
+// journalWriteStatsLine is the one line logged at shutdown. A benchmark reads
+// syncs, records and bytes per message from it.
+func journalWriteStatsLine(stats clusterraft.JournalWriteStats) string {
+	return fmt.Sprintf("journal write stats: frames=%d syncs=%d records=%d entries=%d bytes=%d busy_ns=%d idle_ns=%d busy_refusals=%d",
+		stats.Frames, stats.Syncs, stats.Records, stats.Entries, stats.Bytes, stats.BusyNanos, stats.IdleWithQueueEmptyNanos, stats.BusyRefusals)
+}
+
+// consumerDeliveryStatsLine follows the journal line at shutdown: the claim
+// commands consumer sessions issued, the assignment pages they took and the
+// borrowed bodies they read from the local replica. A
+// benchmark reads which delivery path ran from it. It ends with the holds set
+// on a destination shard that refused lends for capacity and the wire bytes of
+// the dead letters copied with their bodies, and the lend records refused for
+// capacity that stayed pending to be retried.
+func consumerDeliveryStatsLine(b *server.ClusterBroker) string {
+	return fmt.Sprintf("consumer delivery stats: claim_commands=%d push_pages=%d borrow_local_hits=%d lend_capacity_holds=%d dead_letter_copy_bytes=%d lend_capacity_retries=%d",
+		b.ConsumerClaimCommands(), b.PushPages(), b.BorrowLocalHits(), b.LendCapacityHolds(), b.DeadLetterCopyBytes(), b.LendCapacityRetries())
 }

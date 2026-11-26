@@ -11,7 +11,7 @@ import (
 )
 
 // ============================================================================
-// Permission.Matches tests — test the regex matching against the
+// Permission.Matches tests; test the regex matching against the
 // configure/write/read triple per the RabbitMQ authorization model.
 // Each field is a regex pattern matched against resource names.
 // ============================================================================
@@ -91,7 +91,7 @@ func TestPermissionMatchesWildcardAll(t *testing.T) {
 }
 
 // ============================================================================
-// NormalizeExchangeName tests — the AMQP default exchange has an empty
+// NormalizeExchangeName tests; the AMQP default exchange has an empty
 // name. RabbitMQ maps it to "amq.default" for permission checks.
 // ============================================================================
 
@@ -108,10 +108,10 @@ func TestNormalizeExchangeNameNonEmpty(t *testing.T) {
 }
 
 // ============================================================================
-// FileAuthenticator.Authorize tests — test the full authorization logic
+// FileAuthenticator.Authorize tests; test the full authorization logic
 // against the RabbitMQ permission table.
 //
-// Per the spec / RabbitMQ model:
+// Per the RabbitMQ model:
 //   exchange.declare  → configure on exchange
 //   exchange.delete   → configure on exchange
 //   queue.declare     → configure on queue
@@ -152,7 +152,7 @@ func newTestAuthenticator(t *testing.T, users []UserEntry) *FileAuthenticator {
 }
 
 // getUser is a test helper that fails the test if GetUser returns an error,
-// preventing nil-user masking bugs (review issue m4).
+// preventing nil-user masking bugs.
 func getUser(t *testing.T, auth *FileAuthenticator, username string) *interfaces.User {
 	t.Helper()
 	user, err := auth.GetUser(username)
@@ -647,7 +647,7 @@ func TestAuthorizeMultipleVHosts(t *testing.T) {
 }
 
 // ============================================================================
-// Missing coverage from review (m3): queue.unbind, queue.purge refused,
+// Additional coverage: queue.unbind, queue.purge refused,
 // nil user, concurrent RefreshUser+Authorize, typed error verification.
 // ============================================================================
 
@@ -819,7 +819,7 @@ func TestAuthorizeLegacyPermissionsFaithfulMigration(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "auth.json")
 
-	// Legacy user with only "read" permission — should NOT get write or configure
+	// Legacy user with only "read" permission; should NOT get write or configure
 	writeAuthFile(t, path, []UserEntry{
 		{
 			Username:     "readonly",

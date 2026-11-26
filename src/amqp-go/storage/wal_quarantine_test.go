@@ -12,27 +12,26 @@ import (
 	"github.com/maxpert/amqp-go/protocol"
 )
 
-// Step 3-fix, storage half. Two blocking defects from review-3 are pinned here.
+// Two recovery properties are pinned here.
 //
-// BLOCKING-1: a FATAL fault on ONE WAL file returned from inside
-// RecoverFromWAL's file loop, so every later file was never opened, never
-// scanned and never enumerated as a fault, and GetRecoverableMessages then
-// discarded the records already read from the EARLIER files. Measured against
-// the real binary: a six-file directory holding 271,080 confirmed durable
-// messages recovered ZERO with --unsafe-recovery, from a single flipped bit,
-// while the operator-facing message said the loss was confined to one file.
-// The property asserted here is CONFINEMENT: a damaged file is quarantined by
-// name, every other file is still scanned, and the surviving records come back.
+// 1. Quarantine: a fatal fault on one WAL file must not stop recovery.
+// RecoverFromWAL keeps scanning, so later files are still opened, scanned and
+// enumerated as faults, and GetRecoverableMessages keeps the records already
+// read from earlier files. A six-file directory holding 271,080 confirmed
+// durable messages must not recover zero with --unsafe-recovery because of a
+// single flipped bit, while the operator-facing message says the loss is
+// confined to one file. The property asserted here is confinement: a damaged
+// file is quarantined by name, every other file is still scanned, and the
+// surviving records come back.
 //
-// BLOCKING-2: "is this the last record" was `recStart < fileSize`, an OFFSET
-// comparison, which a zero-filled tail (the ordinary shape of a power loss)
-// defeats by construction. Ra's is_last_record/3 — which this code cites as its
-// authority — inspects the remaining BYTES. The four boundary shapes are
-// asserted below, including the two the reviewer flagged as most likely to be
-// wrong: zero-fill starting mid-record and zero-fill starting exactly on a
-// record boundary.
+// 2. Torn tail: "is this the last record" must inspect the remaining bytes, as
+// Ra's is_last_record/3 does, rather than compare `recStart < fileSize`, which
+// a zero-filled tail (the ordinary shape of a power loss) defeats by
+// construction. The four boundary shapes are asserted below, including the two
+// most likely to be wrong: zero-fill starting mid-record and zero-fill starting
+// exactly on a record boundary.
 
-// seedMultiFileWAL writes durable records through the REAL write path with a
+// seedMultiFileWAL writes durable records through the real write path with a
 // small WAL file size until the shared directory holds exactly `wantFiles`
 // files, the last of which carries at least `minTail` records. It returns the
 // file paths in numeric order.
@@ -43,13 +42,13 @@ import (
 func seedMultiFileWAL(t *testing.T, dataDir string, wantFiles, minTail int) []string {
 	t.Helper()
 
-	// W8 creates the next WAL file ahead of time; this fixture counts the files
+	// The pre-open helper creates the next WAL file ahead of time; this fixture counts the files
 	// on disk exactly, so pin the inline-roll path deterministically.
 	t.Cleanup(SetWALPreopenEnabledForTest(false))
 
 	// Seeded through WALManager rather than StorageEngine on purpose: a
 	// StorageEngine has a segment manager attached, and its Close() runs a
-	// final performCheckpoint that UNLINKS every rolled WAL file — which would
+	// final performCheckpoint that unlinks every rolled WAL file, which would
 	// leave a one-file directory and make every quarantine assertion vacuous.
 	cfg := DefaultWALConfig()
 	cfg.FileSize = 2048
@@ -62,7 +61,7 @@ func seedMultiFileWAL(t *testing.T, dataDir string, wantFiles, minTail int) []st
 	const maxRecords = 5000
 	written := 0
 	for i := 1; i <= maxRecords; i++ {
-		// The WAL persists the OFFSET as the record's identity and recovery
+		// The WAL persists the offset as the record's identity and recovery
 		// reads the delivery tag back out of it, so the offset must be the
 		// composite tag (ordinal 1) or every record recovers as a dead
 		// incarnation and the fixture measures nothing.
@@ -119,7 +118,7 @@ func walFilesIn(t *testing.T, dir string) []string {
 	return out
 }
 
-// recordsIn counts the physical records of one WAL file with the SECOND
+// recordsIn counts the physical records of one WAL file with the second
 // implementation of the framing walk, so the code under test cannot be the
 // authority on how much its own quarantine cost.
 func recordsIn(t *testing.T, path string) int {
@@ -144,7 +143,7 @@ func recoverAll(t *testing.T, dataDir string) (int, error) {
 }
 
 // plantForeignHeaderOver replaces an existing WAL file with a 6-byte foreign
-// header, the exact damage review-3 injected as file 4 of 6.
+// header, the damage injected as file 4 of 6 in the six-file fixture.
 func plantForeignHeaderOver(t *testing.T, path string) {
 	t.Helper()
 	const plantedVersion = byte(1)
@@ -156,7 +155,7 @@ func plantForeignHeaderOver(t *testing.T, path string) {
 	}
 }
 
-// zeroTail zeroes the last n bytes of a file IN PLACE, leaving its size
+// zeroTail zeroes the last n bytes of a file in place, leaving its size
 // unchanged. This is the power-loss shape: the tail blocks never reached the
 // platter but the size metadata was journaled.
 func zeroTail(t *testing.T, path string, n int64) {
@@ -180,9 +179,8 @@ func zeroTail(t *testing.T, path string, n int64) {
 }
 
 // zeroFromRecordBoundary zeroes from the start of record idx to EOF, in place.
-// This is the asymmetry review-3 named: today the same zero region is FATAL
-// when it starts mid-record and reports NO FAULT AT ALL when it happens to
-// start on a record boundary.
+// This is the asymmetry under test: the same zero region must get the same
+// verdict whether it starts mid-record or exactly on a record boundary.
 func zeroFromRecordBoundary(t *testing.T, path string, idx int) {
 	t.Helper()
 	spans := walkWALRecords(t, path)
@@ -202,9 +200,9 @@ func zeroFromRecordBoundary(t *testing.T, path string, idx int) {
 	if st.Size()-from < 16 {
 		t.Fatalf("fixture premise broken: only %d bytes follow the boundary", st.Size()-from)
 	}
-	// Trim the file so the zero region is an EXACT multiple of the 8-byte
+	// Trim the file so the zero region is an exact multiple of the 8-byte
 	// record header. Otherwise the walk's final partial header short-reads and
-	// the scanner reports a torn tail by accident — the test would then pass
+	// the scanner reports a torn tail by accident, and the test would then pass
 	// without the zero region ever having been recognised as anything, which is
 	// precisely the vacuous pass this shape exists to rule out.
 	end := from + (st.Size()-from)/8*8
@@ -234,12 +232,12 @@ func containsArtifact(err error, want string) bool {
 	return false
 }
 
-// --- BLOCKING-1 -------------------------------------------------------------
+// --- Quarantine -------------------------------------------------------------
 
 // TestWALQuarantine_SixFileFixtureRecoversEveryUndamagedFile is the acceptance
-// test for review-3's B-1, reproduced at fixture scale. The real-binary
-// measurement was: five intact 59 MB files holding 271,080 confirmed durable
-// messages, one damaged file, `--unsafe-recovery` boot => messages_recovered 0.
+// test for quarantine, at fixture scale. The production-scale shape is five
+// intact 59 MB files holding 271,080 confirmed durable messages plus one
+// damaged file: an `--unsafe-recovery` boot must recover all of them.
 func TestWALQuarantine_SixFileFixtureRecoversEveryUndamagedFile(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -260,7 +258,7 @@ func TestWALQuarantine_SixFileFixtureRecoversEveryUndamagedFile(t *testing.T) {
 			files := seedMultiFileWAL(t, dataDir, 6, 3)
 
 			// The control number, computed by the independent framing walk
-			// BEFORE any damage: what the five surviving files hold.
+			// before any damage: what the five surviving files hold.
 			survivors := 0
 			for i, f := range files {
 				if i == tc.damaged {
@@ -305,15 +303,15 @@ func TestWALQuarantine_SixFileFixtureRecoversEveryUndamagedFile(t *testing.T) {
 }
 
 // TestWALQuarantine_EveryFaultAcrossEveryFileIsEnumerated pins the improvement
-// ref-rabbitmq.md §1 names as the one available over Ra: the refusal must be
-// ONE complete report, not a bisect-by-restart. Two damaged files must both be
+// is the one available over Ra: the refusal must be
+// one complete report, not a bisect-by-restart. Two damaged files must both be
 // named in a single pass, and the four undamaged ones must still be recovered.
 func TestWALQuarantine_EveryFaultAcrossEveryFileIsEnumerated(t *testing.T) {
 	dataDir := t.TempDir()
 	files := seedMultiFileWAL(t, dataDir, 6, 3)
 
 	// File 2 gets an interior CRC failure, file 5 a foreign header. File 2
-	// sorts FIRST, so the old "return on the first fatal" could never reach
+	// sorts first, so the old "return on the first fatal" could never reach
 	// file 5.
 	corruptRecordPayload(t, files[1], 0)
 	plantForeignHeaderOver(t, files[4])
@@ -326,7 +324,7 @@ func TestWALQuarantine_EveryFaultAcrossEveryFileIsEnumerated(t *testing.T) {
 		survivors += recordsIn(t, f)
 	}
 
-	// WITHOUT the flag the refusal must name BOTH files in ONE message. The
+	// Without the flag the refusal must name both files in one message. The
 	// refusal text asserts that its artifact list is complete; a construction
 	// -time refusal that enumerated only the first damaged file would make that
 	// sentence false and force an operator to bisect by restart.
@@ -359,12 +357,12 @@ func TestWALQuarantine_EveryFaultAcrossEveryFileIsEnumerated(t *testing.T) {
 	}
 }
 
-// --- BLOCKING-2 -------------------------------------------------------------
+// --- Torn tail --------------------------------------------------------------
 
-// TestWALTail_ZeroFilledTailBoundaryShapes drives the four shapes review-3
-// named. The middle two are where a `recStart < fileSize` implementation is
-// most likely to be wrong, and they demand OPPOSITE answers from the same
-// zero region depending only on where it starts — which is the tell.
+// TestWALTail_ZeroFilledTailBoundaryShapes drives the four boundary shapes. The
+// middle two are where a `recStart < fileSize` implementation is most likely to
+// be wrong: they demand opposite answers from the same zero region depending
+// only on where it starts.
 func TestWALTail_ZeroFilledTailBoundaryShapes(t *testing.T) {
 	t.Run("zero_fill_starting_mid_record_is_a_torn_tail", func(t *testing.T) {
 		dataDir := t.TempDir()
@@ -377,8 +375,8 @@ func TestWALTail_ZeroFilledTailBoundaryShapes(t *testing.T) {
 		if err != nil {
 			t.Fatalf("stat: %v", err)
 		}
-		// review-3's exact shape: zero a multi-record tail region that STARTS
-		// INSIDE a record. That record then fails CRC with a run of ZEROS after
+		// The exact shape: zero a multi-record tail region that starts
+		// inside a record. That record then fails CRC with a run of zeros after
 		// it, which `recStart < fileSize` reads as "not the last record".
 		const damaged = 8
 		d := spans[damaged]
@@ -415,9 +413,9 @@ func TestWALTail_ZeroFilledTailBoundaryShapes(t *testing.T) {
 		}
 		zeroFromRecordBoundary(t, path, from)
 
-		// The scanner must SEE this as a torn tail. Today it parses the zero
-		// region as a run of zero-length zero-CRC records and reports nothing,
-		// so the same damage is silently tolerated here and fatal one byte over.
+		// The scanner must see this as a torn tail. Parsing the zero region as
+		// a run of zero-length zero-CRC records would report nothing, so the
+		// same damage would be silently tolerated here and fatal one byte over.
 		st, err := NewStorageEngineWithConfig(dataDir, interfaces.EngineConfig{})
 		if err != nil {
 			t.Fatalf("a torn tail must not refuse construction: %v", err)
@@ -431,7 +429,7 @@ func TestWALTail_ZeroFilledTailBoundaryShapes(t *testing.T) {
 		if got := len(msgs["q"]); got != from {
 			t.Fatalf("recovered %d of the %d records that precede the zero region", got, from)
 		}
-		// And it must be COUNTED, not silently swallowed: the scan has to
+		// And it must be counted, not silently swallowed: the scan has to
 		// report the truncation as a benign fault naming the file.
 		faults := scanFaultsFor(t, dataDir, path)
 		if len(faults) == 0 {
@@ -460,12 +458,11 @@ func TestWALTail_ZeroFilledTailBoundaryShapes(t *testing.T) {
 	})
 
 	t.Run("real_data_after_a_bad_crc_record_stays_fatal", func(t *testing.T) {
-		// R-TAIL-HOLE SUPERSEDES the historical rule that real data after a
-		// bad CRC record is ALWAYS fatal. Under the new rule it is fatal only
-		// when the non-zero suffix is OUT OF BOUND, or the file is not one of
-		// the two newest. seedWAL produces a single file (which IS the newest),
+		// Under the torn-tail rule (see wal_tail_scan.go), real data after a
+		// bad CRC record is fatal only when the non-zero suffix is out of
+		// bound, or the file is not one of the two newest. seedWAL produces a single file (which is the newest),
 		// so the unconfirmed bound is shrunk to zero here to keep asserting the
-		// FATAL arm deterministically.
+		// fatal arm deterministically.
 		t.Cleanup(setWALTailBoundForTest(0, 0))
 
 		dataDir := t.TempDir()
@@ -476,8 +473,8 @@ func TestWALTail_ZeroFilledTailBoundaryShapes(t *testing.T) {
 			t.Fatalf("fixture is out of range of its own defect: record %d is the last one", interior)
 		}
 		corruptRecordPayload(t, path, interior)
-		// Premise, checked: what follows the damaged record is REAL DATA, not
-		// zeros — otherwise this would be testing the tail rule.
+		// Premise, checked: what follows the damaged record is real data, not
+		// zeros, otherwise this would be testing the tail rule.
 		if allZeroFrom(t, path, spans[interior+1].headerAt) {
 			t.Fatalf("fixture premise broken: the bytes after the damaged record are all zero, " +
 				"so the tail rule would apply and the interior rule would never be reached")
@@ -509,7 +506,7 @@ func allZeroFrom(t *testing.T, path string, from int64) bool {
 }
 
 // scanFaultsFor returns every fault scanWALFile reports for one file, including
-// BENIGN ones — which joinFaults deliberately filters out of the package's
+// benign ones, which joinFaults deliberately filters out of the package's
 // error returns, so they are unobservable through GetRecoverableMessages.
 func scanFaultsFor(t *testing.T, dataDir, path string) []*interfaces.RecoveryFault {
 	t.Helper()
@@ -531,14 +528,13 @@ func scanFaultsFor(t *testing.T, dataDir, path string) []*interfaces.RecoveryFau
 }
 
 // TestWALTail_TheWritePathNeverProducesAZeroLengthRecord asserts, at runtime,
-// the premise walBlankRecordHeader rests on (canon rule 11 — assert it, do not
+// the premise walBlankRecordHeader rests on (assert it, do not
 // document it).
 //
-// If ANY record type this build writes could carry a zero-length payload, the
+// If any record type this build writes could carry a zero-length payload, the
 // zero-region rule would silently discard real data from that point on. Every
 // record's payload begins with a one-byte type tag, so the premise holds; this
-// test is what makes it stay true rather than being a comment that was true
-// once. It drives the real write path for all three record shapes the WAL
+// test keeps it true rather than leaving it a comment that was true once. It drives the real write path for all three record shapes the WAL
 // emits: an ordinary message, a transaction boundary pair, and a shared
 // BodyBlock plus its reference records.
 func TestWALTail_TheWritePathNeverProducesAZeroLengthRecord(t *testing.T) {
@@ -549,7 +545,7 @@ func TestWALTail_TheWritePathNeverProducesAZeroLengthRecord(t *testing.T) {
 	}
 
 	// 1. Ordinary message records, with the smallest payload a caller can
-	//    produce: an EMPTY body and no optional properties at all.
+	//    produce: an empty body and no optional properties at all.
 	for i := 1; i <= 4; i++ {
 		tag := uint64(1)<<44 | uint64(i)
 		if err := wm.Write("q", &protocol.Message{
@@ -561,7 +557,7 @@ func TestWALTail_TheWritePathNeverProducesAZeroLengthRecord(t *testing.T) {
 		}
 	}
 
-	// 2. Transaction boundary records — the smallest record TYPE the WAL emits.
+	// 2. Transaction boundary records (the smallest record type the WAL emits).
 	if err := wm.WriteTxAtomic([]*RecoveryMessage{{
 		QueueName: "q",
 		Offset:    uint64(1)<<44 | 99,
@@ -570,7 +566,7 @@ func TestWALTail_TheWritePathNeverProducesAZeroLengthRecord(t *testing.T) {
 		t.Fatalf("tx write: %v", err)
 	}
 
-	// 3. A shared BodyBlock plus its reference records (ITER5 fan-out).
+	// 3. A shared BodyBlock plus its reference records.
 	body := []byte("shared-body")
 	subs := make([]sharedSub, 2)
 	dones := make([]chan error, 2)
@@ -599,14 +595,14 @@ func TestWALTail_TheWritePathNeverProducesAZeroLengthRecord(t *testing.T) {
 	if len(files) == 0 {
 		t.Fatalf("fixture premise broken: no WAL file was produced, so nothing is inspected")
 	}
-	// Premise, checked: all three record TYPES really are present, so a zero
+	// Premise, checked: all three record types really are present, so a zero
 	// header cannot be legal for any of them by omission.
 	counts, cerr := WALRecordCountsForTest(dataDir)
 	if cerr != nil {
 		t.Fatalf("record counts: %v", cerr)
 	}
 	if counts.Messages == 0 || counts.TxBoundary == 0 || counts.BodyBlocks == 0 {
-		t.Fatalf("fixture premise broken: messages=%d txBoundary=%d bodyBlocks=%d — a record type "+
+		t.Fatalf("fixture premise broken: messages=%d txBoundary=%d bodyBlocks=%d; a record type "+
 			"this build writes is absent from the sample", counts.Messages, counts.TxBoundary, counts.BodyBlocks)
 	}
 
@@ -627,13 +623,11 @@ func TestWALTail_TheWritePathNeverProducesAZeroLengthRecord(t *testing.T) {
 	}
 }
 
-// TestListQueues_FaultNamesAnAbsolutePath pins review-3 H-3.
-//
-// broker.initOrdinalAllocator used to build this fault itself and could only
-// name the artifact `metadata/queues` — a RELATIVE path in a refusal message an
-// operator running several brokers has to act on. RecoveryFault.Artifact's own
-// doc requires an absolute path when a file is involved, and every other
-// artifact in the refusal is absolute.
+// TestListQueues_FaultNamesAnAbsolutePath pins that the fault ListQueues
+// returns names an absolute artifact path. A relative path such as
+// `metadata/queues` in a refusal message is useless to an operator running
+// several brokers. RecoveryFault.Artifact's own doc requires an absolute path
+// when a file is involved, and every other artifact in the refusal is absolute.
 func TestListQueues_FaultNamesAnAbsolutePath(t *testing.T) {
 	dataDir := t.TempDir()
 	st, err := NewStorageEngineWithConfig(dataDir, interfaces.EngineConfig{})
@@ -653,17 +647,15 @@ func TestListQueues_FaultNamesAnAbsolutePath(t *testing.T) {
 
 	_, lerr := st.ListQueues()
 	if lerr == nil {
-		// STRENGTHENED, not weakened. This branch used to skip unconditionally on
-		// the theory that a nil error can only mean "chmod 000 did not take
-		// (running as root?)". It can also mean the CODE STOPPED READING THE
-		// DIRECTORY — and it did: a revision of ListQueues' enumeration helper
-		// swallowed the ReadDir failure and returned an EMPTY queue list with
-		// err == nil, which makes every queue's write-once Ordinal invisible at
-		// boot. This test was the only thing that noticed, and it reported a SKIP,
-		// which reads exactly like a pass. So the two causes are now
-		// distinguished by an INDEPENDENT probe: if the test process itself cannot
-		// read the directory, the mode bits took effect and a nil error is a
-		// defect in ListQueues, not an out-of-range fixture.
+		// A nil error has two possible causes: "chmod 000 did not take"
+		// (running as root?), or the code stopped reading the directory (an
+		// enumeration helper that swallows the ReadDir failure returns an empty
+		// queue list with err == nil, which makes every queue's write-once
+		// Ordinal invisible at boot). A skip would read exactly like a pass for
+		// the second cause, so an independent probe distinguishes them: if the
+		// test process itself cannot read the directory, the mode bits took
+		// effect and a nil error is a defect in ListQueues, not an out-of-range
+		// fixture.
 		if _, probeErr := os.ReadDir(queuesDir); probeErr != nil {
 			t.Fatalf("ListQueues returned nil while %s is UNREADABLE to this process (%v): the "+
 				"enumeration is swallowing its own error, so an unreadable queues directory reads "+
@@ -689,16 +681,15 @@ func TestListQueues_FaultNamesAnAbsolutePath(t *testing.T) {
 	}
 }
 
-// TestWALEnumeration_TheTwoDirectoryWalksAgree pins review-3 H-4.
-//
-// rebuildBootState accepted only <digits>.wal while RecoverFromWAL accepted any
-// *.wal, AND THE LOOSER ONE WAS THE FATAL ONE. So a .wal file with a
-// non-numeric stem was invisible to the boot-state rebuild — no fileNum
-// protection, no oldFiles entry, no offset inventory — but was still scanned by
-// recovery, where an unparseable header refused the boot. The refusal advises
+// TestWALEnumeration_TheTwoDirectoryWalksAgree pins that the boot-state rebuild
+// and recovery enumerate the same WAL files. If rebuildBootState accepted only
+// <digits>.wal while RecoverFromWAL accepted any *.wal, a .wal file with a
+// non-numeric stem would be invisible to the boot-state rebuild (no fileNum
+// protection, no oldFiles entry, no offset inventory) but still scanned by
+// recovery, where an unparseable header refuses the boot. The refusal advises
 // moving the listed files aside; an operator who moved one aside as
-// `damaged.wal` INSIDE the same directory re-armed the refusal through a path
-// the rebuild could not even see.
+// `damaged.wal` inside the same directory would re-arm the refusal through a
+// path the rebuild could not even see.
 func TestWALEnumeration_TheTwoDirectoryWalksAgree(t *testing.T) {
 	dataDir := t.TempDir()
 	files := seedMultiFileWAL(t, dataDir, 3, 3)
@@ -707,7 +698,7 @@ func TestWALEnumeration_TheTwoDirectoryWalksAgree(t *testing.T) {
 		total += recordsIn(t, f)
 	}
 
-	// The operator's remedy, done the way the old message invited: rename the
+	// The operator's remedy, as the refusal message invites: rename the
 	// file aside without leaving the directory.
 	sharedDir := filepath.Dir(files[0])
 	aside := filepath.Join(sharedDir, "damaged.wal")

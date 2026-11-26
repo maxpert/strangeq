@@ -236,9 +236,10 @@ func TestClusterReliableDeadLetterCrashRestart(t *testing.T) {
 	publishClusterConfirm(t, channel, source, payload)
 	message := getClusterMessage(t, channel, source, payload, false)
 	require.NoError(t, message.Reject(false))
-	// Synchronize behind the rejection on the same channel. A committed
-	// source deletion cannot recover the message from its regular queue.
-	removed, err := channel.QueueDelete(source, false, true, false)
+	// Synchronize behind the rejection on the same channel. A committed purge
+	// removes any ready copy but keeps pending dead letters. Don't delete the
+	// source: once the shard's machine is upgraded, delete drops them too.
+	removed, err := channel.QueuePurge(source, false)
 	require.NoError(t, err)
 	require.Zero(t, removed)
 	crash()
@@ -247,10 +248,45 @@ func TestClusterReliableDeadLetterCrashRestart(t *testing.T) {
 	reopened := openClusterChannel(t, waitQueue(t, &nodes[1], sentinel, true))
 	_, err = reopened.QueueDeclare(target, true, false, false, false, nil)
 	require.NoError(t, err)
-	require.Eventually(t, func() bool {
+	// Exactly one copy: the DLQ must reach depth 1 and stay there, so a late duplicate
+	// from a source leadership change fails the test.
+	deadline := time.Now().Add(10 * time.Second)
+	stable := 0
+	for stable < 3 {
 		info, err := reopened.QueueInspect(target)
-		return err == nil && info.Messages == 1
-	}, 10*time.Second, 40*time.Millisecond)
-	delivery := getClusterMessage(t, reopened, target, payload, false)
-	require.NoError(t, delivery.Ack(false))
+		require.NoError(t, err)
+		require.LessOrEqual(t, info.Messages, 1, "the dead letter landed in the target %d times", info.Messages)
+		if info.Messages == 1 {
+			stable++
+		} else {
+			stable = 0
+			require.True(t, time.Now().Before(deadline), "the dead letter never reached the target")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	copies := 0
+	for {
+		delivery, ok, err := reopened.Get(target, false)
+		require.NoError(t, err)
+		if !ok {
+			break
+		}
+		copies++
+		require.Equal(t, payload, string(delivery.Body))
+		require.Equal(t, amqp.Persistent, delivery.DeliveryMode)
+		require.Equal(t, source, delivery.Headers["x-first-death-queue"])
+		require.Equal(t, "rejected", delivery.Headers["x-first-death-reason"])
+		deaths, ok := delivery.Headers["x-death"].([]interface{})
+		require.True(t, ok)
+		require.Len(t, deaths, 1)
+		death, ok := deaths[0].(amqp.Table)
+		require.True(t, ok)
+		require.Equal(t, source, death["queue"])
+		require.Equal(t, "rejected", death["reason"])
+		require.NoError(t, delivery.Ack(false))
+	}
+	require.Equal(t, 1, copies, "the dead letter must land in the target exactly once")
+	info, err := reopened.QueueInspect(source)
+	require.NoError(t, err)
+	require.Zero(t, info.Messages, "the rejected message must not return to its source")
 }

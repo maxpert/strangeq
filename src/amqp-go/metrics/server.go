@@ -181,12 +181,11 @@ func (s *Server) Handler() http.Handler { return s.httpServer.Handler }
 // ScrapeText renders the process registry exactly as a Prometheus scraper
 // receives it from GET /metrics on the telemetry listener: the same
 // promhttp.Handler(), an uncompressed text/plain; version=0.0.4 body. It is the
-// same-origin source for the management surface's GET /api/metrics (spec
-// mgmt-07), so the two can never drift.
+// same-origin source for the management surface's GET /api/metrics, so the two can never drift.
 //
 // The instrumented handler shares promhttp_metric_handler_requests_total with
 // the telemetry listener, so a management-tab refresh is a real scrape
-// (documented divergence DIV-metrics-3). The synthetic request carries no
+// (a documented divergence from RabbitMQ). The synthetic request carries no
 // Accept-Encoding, so the body is never gzip-compressed and the SPA can parse
 // it verbatim.
 func ScrapeText() ([]byte, error) {
@@ -299,10 +298,10 @@ func ReadinessFromServer(listening func() bool, health func() error, shutting *a
 	}
 }
 
-// HealthStatusFunc adapts WS-B's Server.Health() (interfaces.HealthStatus) to
+// HealthStatusFunc adapts Server.Health() (interfaces.HealthStatus) to
 // the func() error readiness shape: ready iff Status == "healthy", otherwise
 // an error naming the status and any recorded Errors. It is the single place
-// the Status-string mapping lives (S5) so main and the module-root health test
+// the Status-string mapping lives so main and the module-root health test
 // cannot drift apart.
 func HealthStatusFunc(health func() interfaces.HealthStatus) func() error {
 	if health == nil {

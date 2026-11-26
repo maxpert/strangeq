@@ -1,15 +1,15 @@
 package storage
 
-// THE onWritten HOOK FIRES ONLY WHEN A WRITE ACTUALLY HAPPENED.
+// The onWritten hook fires only when a write actually happened.
 //
-// onWritten is the RAM-ADMISSION point: "the record's bytes are in the WAL
+// onWritten is the RAM-admission point: "the record's bytes are in the WAL
 // file". Its whole contract is that the caller may take the body into a
-// cache as BACKED — because there is a copy of it in the file, and the body
+// cache as backed, because there is a copy of it in the file, and the body
 // can be read back from there.
 //
-// A CLOSED WAL is not a write. Firing onWritten there would admit a body
-// into the hot cache as backed=true even though there is NO WAL copy of it
-// at all: the message would be RAM-resident, undurable, and unreadable —
+// A closed WAL is not a write. Firing onWritten there would admit a body
+// into the hot cache as backed=true even though there is no WAL copy of it
+// at all: the message would be RAM-resident, undurable, and unreadable,
 // the worst of both worlds. It also contradicts the hook's own contract.
 //
 // The completion still fires exactly once, with ErrWALClosed: the caller
@@ -26,7 +26,7 @@ import (
 )
 
 // TestWriteAsyncObserved_ClosedWALDoesNotFireOnWritten is the WAL-level
-// contract: with the WAL closed, NO write happens, so onWritten must not
+// contract: with the WAL closed, no write happens, so onWritten must not
 // fire, and the completion must fire exactly once with ErrWALClosed.
 func TestWriteAsyncObserved_ClosedWALDoesNotFireOnWritten(t *testing.T) {
 	dir := t.TempDir()
@@ -80,14 +80,14 @@ func TestStoreMessageAsync_ClosedWALDoesNotAdmitOrFire(t *testing.T) {
 		"the completion must fire exactly once")
 	require.ErrorIs(t, completionErr, ErrWALClosed)
 
-	// NO HOT-CACHE ENTRY: there is no WAL copy of the body, so nothing may
+	// No hot-cache entry: there is no WAL copy of the body, so nothing may
 	// be RAM-resident.
 	_, _, resident := ds.hot.GetResident("closed-q", 5)
 	require.False(t, resident, "a message with no WAL copy must not be admitted to the hot cache")
 	_, _, served := ds.hot.Get("closed-q", 5)
 	require.False(t, served, "a message with no WAL copy must not be served")
 
-	// AND THE QUEUE DEPTH MUST NOT ADVANCE.
+	// And the queue depth must not advance.
 	hot := ds.getQueueHot("closed-q")
 	require.NotNil(t, hot)
 	require.EqualValues(t, 0, hot.ack.Head(),

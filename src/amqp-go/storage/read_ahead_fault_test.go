@@ -14,11 +14,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// WS-C C7: read-ahead treated a stored CRC of 0 as a mismatch, so it was
-// effectively disabled whenever crccheck was off; it had no blank-header stop
-// (a zero region parsed as garbage records); and it read past the durable end
-// of the file — bytes written but not yet fsynced (or belonging to a failed
-// batch) were cached and served by GetMessage, breaking the
+// Read-ahead must treat a stored CRC of 0 as "CRC disabled at write time"
+// rather than a mismatch (otherwise it is effectively disabled whenever
+// crccheck is off); it must stop at a blank header (a zero region must not
+// parse as garbage records); and it must not read past the durable end of the
+// file: bytes written but not yet fsynced (or belonging to a failed batch)
+// must never be cached and served by GetMessage, which would break the
 // persist ⇒ fsynced ⇒ observable ordering.
 
 // newReadAheadCRCDisabledStorage is newReadAheadTestStorage's config with
@@ -35,7 +36,8 @@ func newReadAheadCRCDisabledStorage(t *testing.T, tmpDir string, ringSize int) *
 	return storage
 }
 
-// TestReadAhead_ZeroCRC_ServesReads (TDD test 24).
+// TestReadAhead_ZeroCRC_ServesReads checks that, with CRC checking disabled,
+// reads after the first are still served from the read-ahead buffer.
 func TestReadAhead_ZeroCRC_ServesReads(t *testing.T) {
 	tmpDir := t.TempDir()
 	storage := newReadAheadCRCDisabledStorage(t, tmpDir, 64)
@@ -57,17 +59,18 @@ func TestReadAhead_ZeroCRC_ServesReads(t *testing.T) {
 	}
 }
 
-// TestReadAhead_DoesNotCacheBeyondDurableEnd (TDD test 25).
+// TestReadAhead_DoesNotCacheBeyondDurableEnd checks that read-ahead never serves
+// bytes past the durable end of the file.
 //
-// SPEC DEVIATION (documented): the spec's variant blocks the group-commit
-// fsync hook and then calls GetMessage — but every WAL read path serializes
+// The obvious variant blocks the group-commit
+// fsync hook and then calls GetMessage, but every WAL read path serializes
 // on fileMutex, which the blocked committer holds, so the public API cannot
 // observe the in-flight window at all (the read blocks until the hook
 // releases, after which the batch is durable and legitimately readable). The
 // same property is therefore asserted two ways: (a) through the public API
-// with a one-shot FAILING fsync (the written-but-nacked batch's bytes are
+// with a one-shot failing fsync (the written-but-nacked batch's bytes are
 // past the durable end and must not be served), and (b) at the unit level
-// with a BLOCKING fsync hook, calling collectBatchFrom directly (it takes no
+// with a blocking fsync hook, calling collectBatchFrom directly (it takes no
 // fileMutex) while the batch's bytes are on disk but not yet fsynced.
 func TestReadAhead_DoesNotCacheBeyondDurableEnd(t *testing.T) {
 	t.Run("public API: a written-but-nacked batch is not served or cached", func(t *testing.T) {
@@ -119,7 +122,7 @@ func TestReadAhead_DoesNotCacheBeyondDurableEnd(t *testing.T) {
 		clearRingForWALFallback(storage, "q", 10)
 
 		sw := storage.wal.sharedWAL
-		// Snapshot the current read handle and tag 9's position BEFORE the
+		// Snapshot the current read handle and tag 9's position before the
 		// in-flight write (collectBatchFrom takes no fileMutex, so it can run
 		// while the flush is parked inside the fsync hook).
 		sw.fileMutex.Lock()
@@ -172,7 +175,7 @@ func TestReadAhead_DoesNotCacheBeyondDurableEnd(t *testing.T) {
 	})
 }
 
-// TestReadAhead_StopsAtBlankHeader (TDD test 26): a unit test of
+// TestReadAhead_StopsAtBlankHeader exercises
 // collectBatchFrom against a buffer of N records followed by zeros, with CRC
 // disabled: exactly N records, no error, no garbage.
 func TestReadAhead_StopsAtBlankHeader(t *testing.T) {
@@ -214,7 +217,7 @@ func TestReadAhead_StopsAtBlankHeader(t *testing.T) {
 	}
 }
 
-// newReadAheadTestStorageSync is newReadAheadTestStorage with fsync ENABLED
+// newReadAheadTestStorageSync is newReadAheadTestStorage with fsync enabled
 // (real durability barriers on the write path).
 func newReadAheadTestStorageSync(t *testing.T, tmpDir string, ringSize int) *StorageEngine {
 	t.Helper()

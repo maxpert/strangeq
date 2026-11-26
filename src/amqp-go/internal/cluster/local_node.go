@@ -146,7 +146,8 @@ func peerWireConfig(cfg Config) clusterwire.Config {
 	if cfg.ExperimentalJournalSmallBodyCompression {
 		w.ProtocolVersion = smallCompressedBodyPeerProtocol
 	}
-	w.ProtocolVersion += deadLetterPeerProtocolOffset
+	w.ProtocolVersion += deadLetterPeerProtocolOffset + indexedStatePeerProtocolOffset + refMovePeerProtocolOffset + crossShardLendPeerProtocolOffset +
+		publishDedupPeerProtocolOffset + pipelinesPeerProtocolOffset + orderedSubmitPeerProtocolOffset + pushAssignmentsPeerProtocolOffset
 	return w
 }
 
@@ -297,6 +298,7 @@ func (h *activationHandler) Raft(ctx context.Context, id uint64, m []*pb.Message
 	}
 	return h.node.Raft(ctx, id, m)
 }
+func (h *activationHandler) PressureStatus() []byte { return h.node.PressureStatus() }
 func (h *activationHandler) Command(ctx context.Context, b []byte) ([]byte, error) {
 	if !h.transport.ready.Load() {
 		return nil, ErrUnavailable

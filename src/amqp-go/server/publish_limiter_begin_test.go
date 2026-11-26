@@ -9,8 +9,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Item 7 (Sol): cancelling a queued waiter must promote the NEXT waiter when
-// it fits — exact 6/5/4 schedule.
+// Cancelling a queued waiter must promote the NEXT waiter when
+// it fits, exact 6/5/4 schedule.
 func TestLimiter_CancelPromotesNextWaiter(t *testing.T) {
 	l := NewPublishLimiter(10)
 	defer l.Close()
@@ -46,7 +46,7 @@ func TestLimiter_CancelPromotesNextWaiter(t *testing.T) {
 	assert.Equal(t, 0, waiters)
 }
 
-// Item 1 (Opus): the Begin/LeaseWait API — immediate grants, queued waits,
+// The Begin/LeaseWait API: immediate grants, queued waits,
 // idempotent race-safe Cancel.
 func TestLimiter_BeginAndLeaseWaitCancel(t *testing.T) {
 	t.Run("immediate grant returns no wait", func(t *testing.T) {
@@ -99,7 +99,7 @@ func TestLimiter_BeginAndLeaseWaitCancel(t *testing.T) {
 				return w == 1
 			}, 30*time.Second, time.Millisecond)
 			// Cancel races the grant triggered by a's release. Either the
-			// cancel removes the waiter first (C never delivers — the caller
+			// cancel removes the waiter first (C never delivers; the caller
 			// must NOT read it after Cancel) or the grant is delivered and
 			// Cancel drains + releases it. Both end at used == 0, waiters == 0.
 			go wait.Cancel()
@@ -121,7 +121,7 @@ func TestLimiter_BeginAndLeaseWaitCancel(t *testing.T) {
 	})
 }
 
-// Item 8: TryReserve after Close is distinguishable from an overbudget
+// TryReserve after Close is distinguishable from an overbudget
 // TryReserve via Closed().
 func TestLimiter_ClosedDistinguishableFromOverbudget(t *testing.T) {
 	l := NewPublishLimiter(10)
@@ -130,10 +130,10 @@ func TestLimiter_ClosedDistinguishableFromOverbudget(t *testing.T) {
 	require.NoError(t, err)
 	_, ok := l.TryReserve("b", 5)
 	assert.False(t, ok, "overbudget")
-	assert.False(t, l.Closed(), "not closed — an overbudget refusal")
+	assert.False(t, l.Closed(), "not closed; an overbudget refusal")
 	a.Abort()
 	l.Close()
 	_, ok = l.TryReserve("b", 1)
 	assert.False(t, ok)
-	assert.True(t, l.Closed(), "closed — a Close refusal")
+	assert.True(t, l.Closed(), "closed; a Close refusal")
 }

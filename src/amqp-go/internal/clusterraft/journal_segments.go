@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 const (
@@ -34,6 +35,9 @@ type journalSegmentHooks struct {
 	restoreCheckpoint         func(uint64, int64, map[uint64]*journalGroupState) error
 	recoveredSeal             func(uint64, int64)
 	validateBeforeRecovery    func() error
+	holdReclaimForPins        bool // Reclaim removes nothing until loadSnapshotPins ran.
+	punchFile                 func(*os.File, int64, int64) error
+	syncPunched               func(*os.File) error
 }
 
 type journalSegmentStorage struct {
@@ -44,6 +48,18 @@ type journalSegmentStorage struct {
 	quota           *journalSegmentQuota
 	checkpointFloor atomic.Int64
 
+	// The punch worker's state. punchUnsynced is the worker's own: the bytes it
+	// punched per extent that no sync has covered yet.
+	punchWake     chan struct{}
+	punchFull     atomic.Bool
+	punchOff      atomic.Bool
+	punch         journalPunchCounters
+	punchUnsynced map[uint64]int64
+	punchStop     chan struct{}
+	punchDone     chan struct{}
+	punchStopOnce sync.Once
+	punchLogOnce  sync.Once
+
 	mu                   sync.RWMutex
 	manifest             journalSegmentManifest
 	checkpointOwners     map[uint64]bool
@@ -52,10 +68,18 @@ type journalSegmentStorage struct {
 	completedEnd         int64 // Complete checked frames available for process reads.
 	recoveryErr          error
 	retainedSourceOwners uint64
-	retainedSources      map[journalRetirementRange]uint64
+	retainedByExtent     map[int64]map[journalRetirementRange]uint64 // extent base -> span -> leases
+	punching             []journalReadRange                          // ranges a punch pass is working on
+	punched              map[uint64][]journalReadRange               // extent id -> ranges already punched
+	dirtyExtents         map[int64]struct{}                          // extent bases whose held bytes shrank
+	extentCharges        map[uint64]int64                            // extent id -> bytes the quota charges for it
 	captures             map[uint64]*journalCaptureQueue
 	readRanges           map[*journalReadRange]struct{}
 	retiring             []journalSegmentExtent
+	pins                 map[journalPinOwner]journalPinSet
+	releaseEpoch         uint64
+	groupReleases        map[uint64]uint64
+	pinsLoaded           bool
 	writerClosed         bool
 	closed               bool
 
@@ -80,6 +104,11 @@ type journalSegmentOutput struct {
 	nextSequence    uint64
 	dirty           bool
 	failed          error
+
+	// Writer-owned pressure state. The counters are test-visible.
+	lastPressurePass, lastSealCheck time.Time
+	lastSealEpoch                   uint64
+	pressurePasses, forcedSeals     atomic.Int64
 }
 
 type journalSegmentReader struct{ store *journalSegmentStorage }
@@ -110,6 +139,12 @@ func openJournalSegmentsWithQuota(dir string, create bool, extentBytes, retained
 	}
 	if hooks.publishManifest == nil {
 		hooks.publishManifest = func(install func() error) error { return install() }
+	}
+	if hooks.punchFile == nil {
+		hooks.punchFile = punchJournalFile
+	}
+	if hooks.syncPunched == nil {
+		hooks.syncPunched = syncPunchedFile
 	}
 	if create {
 		if err := os.MkdirAll(dir, 0700); err != nil {
@@ -153,7 +188,8 @@ func openJournalSegmentsWithQuota(dir string, create bool, extentBytes, retained
 	}
 	store := &journalSegmentStorage{
 		dir: dir, owner: owner, hooks: hooks, quota: quota, processRoots: roots,
-		readSlots: make(chan struct{}, journalSegmentReadSlots),
+		readSlots: make(chan struct{}, journalSegmentReadSlots), pinsLoaded: !hooks.holdReclaimForPins,
+		extentCharges: journalExtentCharges(artifacts), punchWake: make(chan struct{}, 1),
 	}
 	manifest, err := loadJournalSegmentManifest(dir)
 	if errors.Is(err, os.ErrNotExist) && create {
@@ -198,6 +234,8 @@ func openJournalSegmentsWithQuota(dir string, create bool, extentBytes, retained
 	if err != nil {
 		return nil, nil, journalScan{}, err
 	}
+	// The active extent charges the bytes it holds, which s.end tracks.
+	delete(store.extentCharges, manifest.extents[len(manifest.extents)-1].id)
 	if err = hooks.syncDir(dir); err == nil {
 		err = hooks.syncDir(filepath.Dir(dir))
 	}
@@ -218,7 +256,6 @@ func openJournalSegmentsWithQuota(dir string, create bool, extentBytes, retained
 	store.hooks.restoreCheckpoint = nil
 	store.hooks.recoveredSeal = nil
 	store.manifest, store.end = manifest, state.end
-	store.advanceCheckpointFloor(manifest.extents[len(manifest.extents)-1].base, manifest.extentBytes)
 	store.durableEnd = state.end
 	if roots != nil {
 		store.durableEnd = roots.physical.End
@@ -232,6 +269,8 @@ func openJournalSegmentsWithQuota(dir string, create bool, extentBytes, retained
 		}
 		store.quota = hooks.sharedQuota
 	}
+	store.quota.setExtentCount(store, len(manifest.extents))
+	store.advanceCheckpointFloor(manifest.extents[len(manifest.extents)-1].base, manifest.extentBytes)
 	output := &journalSegmentOutput{store: store, file: active, nextSequence: state.nextSequence}
 	if roots != nil {
 		if roots.recoverEnd >= 0 {
@@ -419,7 +458,9 @@ func (w *journalSegmentOutput) rotate(offset int64) error {
 	w.file = file
 	s.mu.Lock()
 	s.manifest = manifest
+	s.extentCharges[last.id] = last.sealedBytes
 	s.mu.Unlock()
+	s.quota.setExtentCount(s, len(manifest.extents))
 	if s.processRoots != nil {
 		s.processRoots.liveSealedEnd = offset
 	}
@@ -558,6 +599,7 @@ func (w *journalSegmentOutput) Close() error {
 	if w.file == nil {
 		return nil
 	}
+	w.store.stopPunchWorker()
 	var maintenanceErr error
 	if w.index != nil && w.failed == nil && !w.dirty {
 		maintenanceErr = w.maintain(true)
@@ -678,6 +720,5 @@ func (s *journalSegmentStorage) failStorage(err error) {
 }
 
 func (s *journalSegmentStorage) advanceCheckpointFloor(activeBase, extentBytes int64) {
-	const checkpointLagExtents = 4
-	s.checkpointFloor.Store(max(0, activeBase-checkpointLagExtents*extentBytes))
+	s.checkpointFloor.Store(max(0, activeBase-checkpointLagExtents(s.quota, extentBytes)*extentBytes))
 }

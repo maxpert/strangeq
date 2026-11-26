@@ -10,16 +10,19 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+var journalPwritev2 = unix.Pwritev2
+
 type journalRangeSyncFile struct{ journalDataFile }
 
 func wrapRangeSyncJournalFile(file *os.File) journalFile {
 	return journalRangeSyncFile{journalDataFile{file}}
 }
 
-// writeAtSync uses full O_SYNC-equivalent durability for the written range.
+// writeAtSync uses O_DSYNC-equivalent durability for the written range: the
+// data and the size change needed to read it back, as fdatasync gives.
 // The sequential writer owns the descriptor and supplies an explicit offset.
 func (f journalRangeSyncFile) writeAtSync(data []byte, offset int64) (int, error) {
-	n, err := unix.Pwritev2(int(f.Fd()), [][]byte{data}, offset, unix.RWF_SYNC)
+	n, err := journalPwritev2(int(f.Fd()), [][]byte{data}, offset, unix.RWF_DSYNC)
 	runtime.KeepAlive(f.File)
 	return n, err
 }

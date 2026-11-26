@@ -18,10 +18,10 @@ import (
 // handshakePaused runs the happy-path AMQP handshake but pauses after sending
 // connection.open, leaving the connection published in Server.Connections with
 // conn.Username and conn.Vhost written and no more synchronization until the
-// client reads connection.open-ok. On the pre-fix code those two writes are not
-// under Server.Mutex, so a concurrent management read is a data race; the pause
+// client reads connection.open-ok. If those two writes were not under
+// Server.Mutex, a concurrent management read would be a data race; the pause
 // makes that window wide enough for -race to observe it deterministically.
-func (r *b2RawConn) handshakePaused(pause time.Duration) {
+func (r *rawRawConn) handshakePaused(pause time.Duration) {
 	r.t.Helper()
 	r.handshakeAsPaused("guest", "guest", pause)
 }
@@ -29,7 +29,7 @@ func (r *b2RawConn) handshakePaused(pause time.Duration) {
 // handshakeAsPaused is handshakePaused with explicit SASL PLAIN credentials, so
 // the same post-open window can be exercised against an auth-enabled server
 // (where the guest credentials handshakePaused sends would be refused).
-func (r *b2RawConn) handshakeAsPaused(user, pass string, pause time.Duration) {
+func (r *rawRawConn) handshakeAsPaused(user, pass string, pause time.Duration) {
 	r.t.Helper()
 	if _, err := r.c.Write([]byte("AMQP\x00\x00\x09\x01")); err != nil {
 		r.t.Fatalf("write protocol header: %v", err)
@@ -67,7 +67,7 @@ func (r *b2RawConn) handshakeAsPaused(user, pass string, pause time.Duration) {
 	}
 	r.send(0, 10, 40, odata)
 
-	// The server has written conn.Username and conn.Vhost (no lock, pre-fix)
+	// The server has written conn.Username and conn.Vhost (under Server.Mutex)
 	// and is about to send open-ok. Hold here so the poller reads them.
 	time.Sleep(pause)
 
@@ -77,7 +77,7 @@ func (r *b2RawConn) handshakeAsPaused(user, pass string, pause time.Duration) {
 	}
 }
 
-// TestRace_HandshakeUsernameVhost pins the F2 finding: the AMQP handshake
+// TestRace_HandshakeUsernameVhost pins a regression: the AMQP handshake
 // writes conn.Username / conn.Vhost AFTER the connection is published into
 // Server.Connections, while the management read path reads them under
 // Server.Mutex.RLock. This test opens real handshakes while a bounded goroutine
@@ -123,7 +123,7 @@ func TestRace_HandshakeUsernameVhost(t *testing.T) {
 		if err != nil {
 			t.Fatalf("dial %s: %v", addr, err)
 		}
-		raw := &b2RawConn{t: t, c: conn, r: bufio.NewReader(conn)}
+		raw := &rawRawConn{t: t, c: conn, r: bufio.NewReader(conn)}
 		raw.handshakePaused(pause)
 		_ = conn.Close()
 	}
@@ -131,10 +131,10 @@ func TestRace_HandshakeUsernameVhost(t *testing.T) {
 	<-pollDone
 }
 
-// TestRace_HandshakeAuthMechanism pins the auth-enabled half of the F2 fix.
+// TestRace_HandshakeAuthMechanism pins the auth-enabled half of the same fix.
 // TestRace_HandshakeUsernameVhost runs with authentication disabled, so it only
-// exercises the conn.Username write at connection_handlers.go:288 and never the
-// auth-enabled conn.AuthMechanism writes at :346/:355. This case drives
+// exercises the conn.Username write in the connection handshake handler and never the
+// auth-enabled conn.AuthMechanism writes. This case drives
 // concurrent PLAIN handshakes against an auth-enabled server while a bounded
 // poller reads GET /api/connections, and asserts every snapshot reports either
 // the pre-auth empty mechanism or PLAIN. Run under -race it fails if the
@@ -200,7 +200,7 @@ func TestRace_HandshakeAuthMechanism(t *testing.T) {
 		if err != nil {
 			t.Fatalf("dial %s: %v", addr, err)
 		}
-		raw := &b2RawConn{t: t, c: conn, r: bufio.NewReader(conn)}
+		raw := &rawRawConn{t: t, c: conn, r: bufio.NewReader(conn)}
 		raw.handshakeAsPaused("admin", "secret", pause)
 		_ = conn.Close()
 	}

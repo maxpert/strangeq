@@ -44,7 +44,7 @@ func withEndpoint(ctx context.Context, label string) context.Context {
 	return context.WithValue(ctx, ctxKeyEndpoint, label)
 }
 
-// endpointLabel returns the bounded route template for metrics (OPS-004).
+// endpointLabel returns the bounded route template for metrics.
 func endpointLabel(r *http.Request) string {
 	if v, ok := r.Context().Value(ctxKeyEndpoint).(string); ok {
 		return v

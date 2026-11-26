@@ -15,17 +15,17 @@ import (
 )
 
 // ============================================================================
-// Iteration 2 — async WAL completion (durable + confirm throughput).
+// Async WAL completion (durable + confirm throughput).
 //
 // These tests pin the two lowest-level invariants of the async design:
-//   A1 — a WriteAsync completion fires ONLY after the record's bytes are durable
-//        (fdatasync returned) AND the offset index is populated, in enqueue
+//   A WriteAsync completion fires only after the record's bytes are durable
+//        (fdatasync returned) and the offset index is populated, in enqueue
 //        order (test 1).
-//   A2 — StorageEngine.StoreMessageAsync keeps ring.Store SYNCHRONOUS on the
+//   StorageEngine.StoreMessageAsync keeps ring.Store synchronous on the
 //        caller's goroutine: a durable message is ring-resident (retrievable)
-//        the instant StoreMessageAsync returns, BEFORE its fsync completes. A
+//        the instant StoreMessageAsync returns, before its fsync completes. A
 //        regression that deferred ring.Store into the completion callback would
-//        fail test 8 (the crux guard). It also proves the completion is NOT
+//        fail test 8 (the crux guard). It also proves the completion is not
 //        fired before fsync (retrievable-before-durable is safe; the ring is
 //        volatile and gone on crash).
 // plus a throughput guard that the group commit actually coalesces under
@@ -45,11 +45,10 @@ func (m *countingWALMetrics) RecordWALWrite()        { m.writes.Add(1) }
 func (m *countingWALMetrics) RecordWALFsync(float64) { m.fsyncs.Add(1) }
 func (m *countingWALMetrics) RecordWALWriteError()   { m.errs.Add(1) }
 
-// TestWriteAsync_CompletionAfterFsync (TDD test 1, guards A1).
-//
-// Enqueues N async durable writes from a single goroutine and asserts that when
-// each onDone(nil) fires the record is already durable and readable via Read
-// (offset index populated), and that completions arrive in enqueue (tag) order.
+// TestWriteAsync_CompletionAfterFsync enqueues N async durable writes from a
+// single goroutine and asserts that when each onDone(nil) fires the record is
+// already durable and readable via Read (offset index populated), and that
+// completions arrive in enqueue (tag) order.
 func TestWriteAsync_CompletionAfterFsync(t *testing.T) {
 	wm, err := NewWALManagerWithConfig(t.TempDir(), DefaultWALConfig())
 	require.NoError(t, err)
@@ -76,7 +75,7 @@ func TestWriteAsync_CompletionAfterFsync(t *testing.T) {
 			DeliveryTag:  off,
 		}
 		wm.WriteAsync("q", msg, off, func(cerr error) {
-			// At completion time the record MUST be durable + indexed, so a
+			// At completion time the record must be durable + indexed, so a
 			// positional Read finds it. This runs on the batch-writer goroutine;
 			// Read takes fileMutex, which flushBatch has already released before
 			// firing completions (no deadlock).
@@ -114,12 +113,11 @@ func TestWriteAsync_CompletionAfterFsync(t *testing.T) {
 	}
 }
 
-// TestWriteAsync_BatchGrowsUnderPipelining (TDD test 2).
-//
-// Fires M async writes without awaiting any of them; with a deliberately slowed
-// fsync, the single batch writer coalesces hundreds of records per fdatasync,
-// so the fsync count is far below M (average batch >> the ~#connections ceiling
-// of the blocking path). Guards that the async path actually pipelines.
+// TestWriteAsync_BatchGrowsUnderPipelining fires M async writes without
+// awaiting any of them. With a deliberately slowed fsync, the single batch
+// writer coalesces hundreds of records per fdatasync, so the fsync count is far
+// below M (average batch >> the ~#connections ceiling of the blocking path).
+// This guards that the async path actually pipelines.
 func TestWriteAsync_BatchGrowsUnderPipelining(t *testing.T) {
 	// Slow the group-commit fsync so enqueue outpaces it and the batch grows.
 	restore := SetWALGroupCommitFsyncForTest(func(f *os.File) error {
@@ -161,24 +159,22 @@ func TestWriteAsync_BatchGrowsUnderPipelining(t *testing.T) {
 	assert.Greater(t, avgBatch, 50.0, "average group-commit batch must be >> the blocking-path ceiling (got %.1f)", avgBatch)
 }
 
-// TestStoreMessageAsync_NotRetrievableBeforeFsync (TDD test 8, guards A3).
+// TestStoreMessageAsync_NotRetrievableBeforeFsync pins that a durable message
+// is not retrievable until its own fsync completes. With the fsync gated open,
+// the record's bytes are in the file but the covering fdatasync has not
+// returned, so the message is not durable, and a raw GetMessage must not hand
+// it out. Only after the fsync is released does the message become retrievable.
+// This is the storage-level half of the rule that a persistent tag is not
+// claimable/deliverable before it is durable; the broker/frontier tests cover
+// the cross-connection out-of-order case.
 //
-// A durable message is NOT RETRIEVABLE until its OWN fsync completes: with
-// the fsync gated open, the record's bytes are in the file but the covering
-// fdatasync has not returned, so the message is NOT durable, and a raw
-// GetMessage must not hand it out. Only after the fsync is released does the
-// message become retrievable. This is the storage-level half of A3 (a
-// persistent tag is not claimable/deliverable before durable); the
-// broker/frontier tests cover the cross-connection out-of-order case.
-//
-// THE HOT CACHE IS A RAM HOLDER, NOT THE VISIBILITY GATE: the body IS
-// admitted to it the moment the WAL write returns (the bytes are in the file
-// and are re-readable), so the broker does not have to hold the body until
-// the fsync. But the admission is NOT-YET-DURABLE, and a not-yet-durable
-// entry behaves exactly like a message that is not in the WAL yet: it is not
-// served, not counted and not listed. The DURABILITY POINT (the completion,
-// after the fdatasync) marks it durable, and the queue depth advances there
-// too.
+// The hot cache is a RAM holder, not the visibility gate: the body is admitted
+// to it the moment the WAL write returns (the bytes are in the file and are
+// re-readable), so the broker does not have to hold the body until the fsync.
+// But the admission is not-yet-durable, and a not-yet-durable entry behaves
+// exactly like a message that is not in the WAL yet: it is not served, not
+// counted and not listed. The durability point (the completion, after the
+// fdatasync) marks it durable, and the queue depth advances there too.
 func TestStoreMessageAsync_NotRetrievableBeforeFsync(t *testing.T) {
 	release := make(chan struct{})
 	var once sync.Once
@@ -206,9 +202,9 @@ func TestStoreMessageAsync_NotRetrievableBeforeFsync(t *testing.T) {
 		durableFired.Store(true)
 	}))
 
-	// fsync gated: NOT durable ⇒ NOT retrievable. The hot cache holds the
+	// fsync gated: not durable ⇒ not retrievable. The hot cache holds the
 	// body (it is a RAM holder: the bytes are in the file and re-readable),
-	// but the entry is NOT-YET-DURABLE, so it is not served: the hot-hit
+	// but the entry is not-yet-durable, so it is not served: the hot-hit
 	// path misses, and the cold read cannot find it either (the WAL's index
 	// is published only after the fsync).
 	require.Eventually(t, func() bool {
@@ -240,15 +236,13 @@ func TestStoreMessageAsync_NotRetrievableBeforeFsync(t *testing.T) {
 	assert.Equal(t, msg.Body, got.Body)
 }
 
-// TestAppendMessageRecord_ReuseBufferZeroAlloc is STAGE A test A3 (allocation
-// half). It proves the batch accumulator is allocation-free in steady state: once
-// a shared buffer has grown to its working size, resetting it (buf[:0]) and
-// re-serializing a batch of records IN PLACE allocates nothing — no fresh nil
-// accumulator, no per-record serialize buffer, no geometric growslice. This is
-// the perf win the whole stage rests on (flushBatch was the single biggest
-// allocator, ~66% of all alloc_space at 64KB). Uses a no-headers 64KB message so
-// the v3 extension block takes its zero-alloc empty-field-table fast path
-// (the 64KB durable target cell has no headers).
+// TestAppendMessageRecord_ReuseBufferZeroAlloc checks that the batch
+// accumulator is allocation-free in steady state: once a shared buffer has
+// grown to its working size, resetting it (buf[:0]) and re-serializing a batch
+// of records in place allocates nothing (no fresh nil accumulator, no
+// per-record serialize buffer, no geometric growslice). Uses a no-headers 64KB
+// message so the v3 extension block takes its zero-alloc empty-field-table
+// fast path (the 64KB durable target cell has no headers).
 func TestAppendMessageRecord_ReuseBufferZeroAlloc(t *testing.T) {
 	body := make([]byte, 65536)
 	for i := range body {
@@ -274,13 +268,14 @@ func TestAppendMessageRecord_ReuseBufferZeroAlloc(t *testing.T) {
 		"reusing the grown batch buffer must serialize %d records with zero heap allocations (got %.1f)", perBatch, allocs)
 }
 
-// TestWriteAsync_ReuseBufferRaceClean is STAGE A test A3 (race half). It drives
-// the real pipelined group-commit writer with many concurrent WriteAsync of
-// 64KB bodies across several producer goroutines, then verifies every record
-// read back has a bit-identical body. Run under `go test -race`, it pins the
-// single-owner guarantee: only the CURRENT OWNER of a staged batch buffer
-// (the stager while staging it, then the committer while committing it —
-// ownership moves only over commitCh/free) ever touches the buffer, so
+// TestWriteAsync_ReuseBufferRaceClean checks the buffer-reuse race safety. It
+// drives the real pipelined group-commit writer with many concurrent
+// WriteAsync of 64KB bodies across several producer goroutines, then checks
+// that every record read back has a bit-identical body. Run under
+// `go test -race`, it pins the single-owner guarantee: only the current owner
+// of a staged batch buffer (the stager while staging it, then the committer
+// while committing it; ownership moves only over commitCh/free) ever touches
+// the buffer, so
 // buffer reuse never races the producers or the completions. A regression
 // that aliased a staged buffer to message.Body or shared it across
 // goroutines would trip the race detector or corrupt a body.
@@ -352,9 +347,9 @@ func bytesEqual(a, b []byte) bool {
 	return true
 }
 
-// TestWriteAsync_FsyncErrorNoIndexUpdate is STAGE A test A6. On an fsync error the
-// record must NOT be indexed (not readable) and the error must reach onDone; and
-// critically, the writer must then reuse its persistent batch buffer CORRECTLY
+// TestWriteAsync_FsyncErrorNoIndexUpdate checks fsync failure handling. On an
+// fsync error the record must not be indexed (not readable) and the error must
+// reach onDone. The writer must then reuse its persistent batch buffer correctly
 // for the next (good) batch, producing a durable, bit-identical record. The good
 // record's bytes are validated via a fresh manager's physical CRC recovery scan
 // (independent of the in-memory offset index), proving buffer reuse across the
@@ -424,17 +419,16 @@ func TestWriteAsync_FsyncErrorNoIndexUpdate(t *testing.T) {
 	assert.True(t, bytesEqual(goodRec.Body, goodBody),
 		"the good record's body must be bit-identical (buffer reuse after error did not corrupt bytes)")
 
-	// WS-C C1 strengthening: the fsync-failed record was nacked, so its bytes
-	// must not be resurrected by the restart scan (previously they stayed on
-	// disk and came back). ADDED, nothing weakened.
+	// The fsync-failed record was nacked, so its bytes must not be resurrected
+	// by the restart scan.
 	for _, rm := range recovered {
 		assert.NotEqual(t, bad, rm.Offset,
 			"no recovered record may carry the nacked tag %d (fsync-failed bytes must be truncated away)", bad)
 	}
 }
 
-// TestStoreMessageAsync_FsyncErrorNoRingStore (TDD test 8 part 2): on an fsync
-// error the durable message must NEVER become ring-resident, so a frontier that
+// TestStoreMessageAsync_FsyncErrorNoRingStore checks that, on an fsync error,
+// the durable message never becomes ring-resident, so a frontier that
 // advances past the errored tag finds nothing to deliver (no stale-slot delivery
 // of a nacked message).
 func TestStoreMessageAsync_FsyncErrorNoRingStore(t *testing.T) {

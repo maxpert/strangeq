@@ -22,7 +22,7 @@ func versionFetches(stub *stubAPI) int {
 }
 
 // TestUI_CloseConnectionWaitsForCapability is the connections-gate sibling of
-// TestUI_S10_BindingsCreateWaitsForCapability: closeConnectionState() returns
+// TestUI_BindingsCreateWaitsForCapability: closeConnectionState() returns
 // "unknown" until state.capabilities lands, and #close-connection-btn is
 // rendered disabled with the unknown-capability tooltip. The version probe
 // fails on the first pass, so the detail screen paints while the capability is
@@ -90,12 +90,12 @@ func TestUI_CapabilityArrivalDoesNotRefetch(t *testing.T) {
 	}
 }
 
-// TestUI_S10_CreateBindingDialogSurvivesCapabilityRefresh proves the capability
+// TestUI_CreateBindingDialogSurvivesCapabilityRefresh proves the capability
 // refresh that delivers changed capabilities does not close or clobber an open
 // dialog. The dialog is opened with capabilities present, typed into, and then
 // a CHANGED capability report is delivered while it is open: the dialog must
 // stay open with its in-progress input intact, and still work.
-func TestUI_S10_CreateBindingDialogSurvivesCapabilityRefresh(t *testing.T) {
+func TestUI_CreateBindingDialogSurvivesCapabilityRefresh(t *testing.T) {
 	stub := newStub()
 	stub.set(func(s *stubAPI) { s.caps["bindings"] = true })
 	srv := appServer(t, stub)

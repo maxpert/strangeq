@@ -1,6 +1,6 @@
 package server
 
-// FINDING 6 — a channel-only close (channel.close with the connection still
+// A channel-only close (channel.close with the connection still
 // open) unregisters the channel's consumers from the broker but never refreshed
 // amqp_consumers_total, so the gauge kept counting a consumer that no longer
 // existed. teardownChannel must refresh it after unregistering.

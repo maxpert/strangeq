@@ -14,9 +14,9 @@ import (
 // claiming/deleting before tearing down storage. Closing `stop` alone is not
 // enough: a drainer can be mid-DeleteMessage, racing storage.Close() (which
 // mutates WALManager state unsynchronized against Acknowledge) the instant
-// the benchmark function returns — reproducible under -race and, more
+// the benchmark function returns. It reproduces under -race and, more
 // rarely, as an outright nil-pointer panic without -race. Callers must
-// `defer wg.Wait()` AFTER `defer cancel()` (defers run LIFO, so cancel()
+// `defer wg.Wait()` after `defer cancel()` (defers run LIFO, so cancel()
 // fires first, then Wait() blocks for drainer exit, then cleanup() closes
 // storage last).
 func startDrainer(wg *sync.WaitGroup, qs *QueueState, broker *StorageBroker, queueName string, stop <-chan struct{}, workers int) {
@@ -59,10 +59,8 @@ func BenchmarkQueueDispatch_Claim(b *testing.B) {
 
 // BenchmarkQueueDispatch_Publish measures the production tag-mint +
 // visibility path directly: FrontierReserve (the queue's one tag minter)
-// followed by FrontierComplete (the visibility/ready-count step). The old
-// lock-free QueueState.Publish(tag) fast path this benchmark originally
-// measured has been removed — every production publish now goes through
-// this pair (broker/queue_dispatch.go).
+// followed by FrontierComplete (the visibility/ready-count step). Every
+// production publish goes through this pair (broker/queue_dispatch.go).
 func BenchmarkQueueDispatch_Publish(b *testing.B) {
 	qs := NewQueueState(0)
 	defer qs.Close()
@@ -103,8 +101,8 @@ func BenchmarkQueueDispatch_ConcurrentPublishClaim(b *testing.B) {
 
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			// FrontierReserve is this queue's ONLY tag minter and is safe to call
-			// concurrently (frontierMu-guarded) — a real concurrent producer never
+			// FrontierReserve is this queue's only tag minter and is safe to call
+			// concurrently (frontierMu-guarded); a real concurrent producer never
 			// picks its own tag, so no caller-side counter is needed here either.
 			qs.FrontierComplete(qs.FrontierReserve(), true)
 			if _, _, ok := qs.Claim(stop, testTimer(qs)); !ok {
@@ -179,7 +177,7 @@ func BenchmarkPublishMessage_SingleQueue(b *testing.B) {
 	// fresh Message. Reusing one Message across iterations aliased the same
 	// pointer in many ring slots; every DeleteMessage then failed its
 	// tag-identity check, the ring count never decreased, and past the spill
-	// threshold every publish became a synchronous WAL write — presenting as
+	// threshold every publish became a synchronous WAL write, presenting as
 	// a benchmark wedge. The Body is immutable after publish and safe to share.
 	body := make([]byte, 256)
 
@@ -247,7 +245,7 @@ func BenchmarkPublishMessage_MultiQueue(b *testing.B) {
 // is unconditional (every binding matches); topic additionally pays for
 // matchTopicPattern's segment-by-segment recursion on every one of the N
 // bindings. Both matter as fanout/topic N-queue publish coverage: a future
-// per-target Policy() load (W4/W5/W6) would otherwise be measured only by
+// per-target Policy() load would otherwise be measured only by
 // single-queue benches, hiding its N-multiplier.
 func BenchmarkPublishMessage_MultiQueueTopic(b *testing.B) {
 	broker, cleanup := createTestBroker(b)
@@ -303,7 +301,7 @@ func BenchmarkPublishMessage_MultiQueueTopic(b *testing.B) {
 // inlining the storage calls directly the way
 // BenchmarkPublishConsumeAck_Roundtrip does. It publishes with no per-message
 // Expiration, so it stands in as the "no per-message expiration" manual-ack
-// baseline W4's TTL delivery-time head-check will be compared against.
+// baseline the TTL delivery-time head-check will be compared against.
 func BenchmarkDeliverMessage_ManualAck(b *testing.B) {
 	broker, cleanup := createTestBroker(b)
 	defer cleanup()
@@ -359,8 +357,8 @@ func BenchmarkDeliverMessage_ManualAck(b *testing.B) {
 
 	for i := uint64(0); i < uint64(b.N); i++ {
 		b.StopTimer()
-		// QueueState's tags are minted by FrontierReserve (this queue's ONLY tag
-		// minter — a dense, zero-based, per-queue sequence), not an identity the
+		// QueueState's tags are minted by FrontierReserve (this queue's only tag
+		// minter, a dense, zero-based, per-queue sequence), not an identity the
 		// caller controls: Claim hands back whatever the tail cursor is, which
 		// tracks FrontierReserve's mint order, not this loop's `i`. Storage must
 		// be keyed by the tag Claim actually returns, or deliverMessage's

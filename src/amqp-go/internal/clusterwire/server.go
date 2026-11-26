@@ -2,6 +2,9 @@ package clusterwire
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"io"
 	"net"
@@ -10,6 +13,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"go.etcd.io/raft/v3/raftpb"
 )
 
 type admission struct {
@@ -49,8 +54,9 @@ type Server struct {
 	server     *http.Server
 	cancel     context.CancelFunc
 
-	raftAdmission, commandAdmission, waitAdmission, membershipAdmission *admission
-	raftBodies                                                          raftBodyPool
+	raftAdmission, commandAdmission, waitAdmission, membershipAdmission, snapshotAdmission *admission
+	asyncAdmission                                                                         *admission
+	raftBodies                                                                             raftBodyPool
 
 	mu       sync.Mutex
 	listener net.Listener
@@ -80,6 +86,8 @@ func NewServer(cfg Config, handler Handler) (*Server, error) {
 		raftAdmission: newAdmission(32, cfg.MaxBodyBytes), commandAdmission: newAdmission(32, cfg.MaxBodyBytes),
 		waitAdmission:       newAdmission(256, maxWaitBodyBytes),
 		membershipAdmission: newAdmission(8, cfg.MaxBodyBytes),
+		snapshotAdmission:   newAdmission(4, maxSnapshotBodyBytes),
+		asyncAdmission:      newAdmission(asyncStreams, cfg.MaxBodyBytes),
 		raftBodies:          raftBodyPool{free: raftBodySlots},
 	}
 	s.server = &http.Server{
@@ -167,18 +175,25 @@ func (s *Server) handle(w http.ResponseWriter, req *http.Request) {
 
 	var quota *admission
 	maxBody := s.config.MaxBodyBytes
+	maxReply := maxBody // a wait reply is an assignment page, larger than its request
 	replay := &s.replay
 	switch req.URL.Path {
 	case raftPath:
 		quota = s.raftAdmission
 	case commandPath, readPath:
 		quota = s.commandAdmission
+	case commandAsyncPath:
+		quota = s.asyncAdmission
 	case waitPath:
 		quota = s.waitAdmission
 		maxBody = min(maxBody, maxWaitBodyBytes)
 		replay = &s.waitReplay
 	case membershipPath:
 		quota = s.membershipAdmission
+	case snapshotPath:
+		quota = s.snapshotAdmission
+		maxBody = min(maxBody, maxSnapshotBodyBytes)
+		maxReply = maxBody
 	default:
 		http.NotFound(w, req)
 		return
@@ -220,7 +235,11 @@ func (s *Server) handle(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "peer payload rejected", http.StatusBadRequest)
 		return
 	}
-	ctx, cancel := context.WithTimeout(req.Context(), s.config.Timeout)
+	timeout := s.config.Timeout
+	if req.URL.Path == snapshotPath {
+		timeout = extendHandlerDeadline(w, timeout)
+	}
+	ctx, cancel := context.WithTimeout(req.Context(), timeout)
 	defer cancel()
 	var prefix, output []byte
 	var err error
@@ -231,6 +250,9 @@ func (s *Server) handle(w http.ResponseWriter, req *http.Request) {
 		} else {
 			output, err = s.handler.Command(ctx, body)
 		}
+	case commandAsyncPath:
+		s.serveAsyncCommand(ctx, w, req, auth, body)
+		return
 	case readPath:
 		switch reader := s.handler.(type) {
 		case readPartsHandler:
@@ -250,6 +272,21 @@ func (s *Server) handle(w http.ResponseWriter, req *http.Request) {
 		output, err = waiter.WaitCommand(ctx, body)
 	case membershipPath:
 		output, err = s.handler.Membership(ctx, body)
+	case snapshotPath:
+		receiver, ok := s.handler.(snapshotChunkHandler)
+		if !ok {
+			http.Error(w, "snapshot chunks unsupported", http.StatusNotImplemented)
+			return
+		}
+		chunk, decodeErr := decodeSnapshotChunk(body)
+		if decodeErr != nil {
+			http.Error(w, "invalid snapshot chunk", http.StatusBadRequest)
+			return
+		}
+		var next uint64
+		if next, err = receiver.SnapshotChunk(ctx, chunk); err == nil {
+			output = binary.BigEndian.AppendUint64(nil, next)
+		}
 	case raftPath:
 		group, messages, decodeErr := decodeBatch(body)
 		if borrowed {
@@ -260,14 +297,23 @@ func (s *Server) handle(w http.ResponseWriter, req *http.Request) {
 			http.Error(w, "invalid Raft batch", http.StatusBadRequest)
 			return
 		}
-		err = s.handler.Raft(ctx, group, messages)
+		if hasSnapshotMessage(messages) {
+			var longCancel context.CancelFunc
+			ctx, longCancel = context.WithTimeout(req.Context(), extendHandlerDeadline(w, s.config.Timeout))
+			defer longCancel()
+		}
+		if err = s.handler.Raft(ctx, group, messages); err == nil {
+			if status, ok := s.handler.(pressureHandler); ok {
+				output = status.PressureStatus()
+			}
+		}
 	}
 	if err != nil {
 		http.Error(w, "peer operation failed", http.StatusServiceUnavailable)
 		return
 	}
 	prefixBytes, outputBytes := int64(len(prefix)), int64(len(output))
-	if prefixBytes > maxBody || outputBytes > maxBody-prefixBytes {
+	if prefixBytes > maxReply || outputBytes > maxReply-prefixBytes {
 		http.Error(w, "peer response too large", http.StatusServiceUnavailable)
 		return
 	}
@@ -282,4 +328,89 @@ func (s *Server) handle(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 	_, _ = w.Write(output)
+}
+
+const (
+	// asyncStreams caps the two-phase commands in flight per server and per
+	// client pool: each holds its slot and connection until the commit.
+	asyncStreams = 128
+
+	asyncRefused  byte = 0
+	asyncAccepted byte = 1
+)
+
+// serveAsyncCommand answers a command in two phases. The stream starts with a
+// tag byte: asyncAccepted, flushed as soon as the handler reports the entry in
+// the log, then the reply frame when it commits; or asyncRefused and the reply
+// frame at once. The MAC covers the tag and the frame and rides in a trailer,
+// because the first byte leaves before the frame exists. A failed wait ends the
+// stream without a MAC, which the client reads as an uncertain outcome.
+func (s *Server) serveAsyncCommand(ctx context.Context, w http.ResponseWriter, req *http.Request, auth credentials, body []byte) {
+	handler, ok := s.handler.(asyncCommandHandler)
+	if !ok {
+		http.NotFound(w, req)
+		return
+	}
+	started, err := handler.CommandAsync(ctx, body)
+	if errors.Is(err, ErrAsyncUnsupported) {
+		http.NotFound(w, req)
+		return
+	}
+	if err != nil {
+		http.Error(w, "peer operation failed", http.StatusServiceUnavailable)
+		return
+	}
+	maxBody := s.config.MaxBodyBytes
+	tag := asyncRefused
+	if started.Wait != nil {
+		tag = asyncAccepted
+	} else if int64(len(started.Prefix)) > maxBody-1 || int64(len(started.Output)) > maxBody-1-int64(len(started.Prefix)) {
+		http.Error(w, "peer response too large", http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Trailer", headerMAC)
+	w.WriteHeader(http.StatusOK)
+	digest := sha256.New()
+	write := func(data []byte) bool {
+		_, _ = digest.Write(data)
+		_, err := w.Write(data)
+		return err == nil
+	}
+	if !write([]byte{tag}) {
+		return
+	}
+	prefix, output := started.Prefix, started.Output
+	if started.Wait != nil {
+		_ = http.NewResponseController(w).Flush()
+		if prefix, output, err = started.Wait(ctx); err != nil ||
+			int64(len(prefix)) > maxBody-1 || int64(len(output)) > maxBody-1-int64(len(prefix)) {
+			return
+		}
+	}
+	if !write(prefix) || !write(output) {
+		return
+	}
+	s.auth.signResponseDigest(w.Header(), req.URL.Path, auth, hex.EncodeToString(digest.Sum(nil)))
+}
+
+// snapshotHandlerTimeout covers the sender's 60 s final-token deadline, the
+// longest snapshot call. A chunk or token install can outlast the ordinary
+// peer timeout, so these handlers get their own context and write deadline.
+const snapshotHandlerTimeout = 65 * time.Second
+
+func extendHandlerDeadline(w http.ResponseWriter, timeout time.Duration) time.Duration {
+	timeout = max(timeout, snapshotHandlerTimeout)
+	// The server's own WriteTimeout would cut the reply of a slow handler.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(timeout + 5*time.Second))
+	return timeout
+}
+
+func hasSnapshotMessage(messages []*raftpb.Message) bool {
+	for _, m := range messages {
+		if m.GetType() == raftpb.MsgSnap {
+			return true
+		}
+	}
+	return false
 }

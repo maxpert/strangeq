@@ -12,49 +12,49 @@ import (
 	"github.com/maxpert/amqp-go/interfaces"
 )
 
-// WI7 — byte-ratio WAL compaction.
+// Byte-ratio WAL compaction.
 //
 // The WAL tier keeps every acknowledged record's bytes on disk until the whole
-// file is reclaimed (WI6). A sealed file whose acknowledged bytes are the
-// MAJORITY of its durable bytes is mostly garbage, and that garbage is
-// reclaimed only when the last live record in the file is acknowledged — which
+// file is reclaimed. A sealed file whose acknowledged bytes are the
+// majority of its durable bytes is mostly garbage, and that garbage is
+// reclaimed only when the last live record in the file is acknowledged, which
 // can be never. Compaction rewrites such a file with only its committed,
-// unacknowledged records, so the space comes back NOW.
+// unacknowledged records, so the space comes back now.
 //
-// The rewrite is a NEW FILE written beside the old one and installed with a
+// The rewrite is a new file written beside the old one and installed with a
 // rename, so a reader never observes a half-written file, and a failure before
-// the rename leaves the old bytes AND the old index untouched.
+// the rename leaves the old bytes and the old index untouched.
 //
-// WHAT IS COPIED
+// What is copied
 //
 //   - every committed, unacknowledged message record, byte for byte, except
 //     that a shared-body locator is remapped to the block's new position and
 //     the record's CRC is recomputed over the patched bytes;
 //   - one BodyBlock per body still referenced by a copied record, emitted
-//     BEFORE the record that references it (the co-location invariant both the
+//     before the record that references it (the co-location invariant both the
 //     reader and the recovery scanner rely on: a reference is resolved only
 //     when the block it points at has already been seen);
-//   - NOTHING else. Transaction markers are not copied: the records they
+//   - nothing else. Transaction markers are not copied: the records they
 //     bracket are committed, so they stand on their own without them.
 //
-// WHAT IS NOT COPIED
+// What is not copied
 //
 //   - acknowledged records (they are the garbage being reclaimed);
 //   - uncommitted transaction records (a torn transaction is never
 //     resurrected);
 //   - body blocks no copied record references.
 //
-// WHAT IS NEVER COMPACTED AT ALL
+// What is never compacted at all
 //
-// A file that holds ANY byte this build cannot interpret. Such a record is
+// A file that holds any byte this build cannot interpret. Such a record is
 // durable data a newer build could still read, and the copy below would drop
-// it (it is not a record the inventory holds), so the file is skipped whole --
+// it (it is not a record the inventory holds), so the file is skipped whole and
 // its bytes are left exactly as they are. See compactOldFile and
 // segmentInventory.uninterpretableBytes.
 
 // DefaultWALCompactionThreshold is the share of a sealed WAL file's durable
 // bytes that must be acknowledged before the file is compacted. The comparison
-// is STRICT: exactly 50% dead does not compact.
+// is strict: exactly 50% dead does not compact.
 const DefaultWALCompactionThreshold = 0.5
 
 // walCompactSuffix is appended to a WAL file's path to name the temporary file
@@ -65,14 +65,14 @@ const walCompactSuffix = ".compact"
 // acknowledged bytes exceed the configured share of their durable bytes.
 //
 // The sweep runs in the WAL's own cleanup goroutine: maintenance is called
-// DIRECTLY from the cleanup tick, so there is no second ticker and no second
+// directly from the cleanup tick, so there is no second ticker and no second
 // goroutine to keep in step with the first.
 //
-// Every file is attempted AT MOST ONCE per sweep, and the claim is a
+// Every file is attempted at most once per sweep, and the claim is a
 // compare-and-swap on the file's own record: two concurrent maintenance
-// passes cannot compact the same file twice. A FAILED attempt leaves the claim
+// passes cannot compact the same file twice. A failed attempt leaves the claim
 // set, so a file that cannot be compacted is not retried on every tick
-// forever; a SUCCESSFUL attempt releases it, so a file that accumulates more
+// forever; a successful attempt releases it, so a file that accumulates more
 // dead bytes later can be compacted again.
 func (qw *QueueWAL) tryCompactOldFiles() {
 	qw.oldFilesMutex.RLock()
@@ -88,7 +88,7 @@ func (qw *QueueWAL) tryCompactOldFiles() {
 
 	for _, num := range nums {
 		if err := qw.compactOldFile(num); err != nil {
-			// Counted, not just logged (spec 06 §3.3): a compaction failure
+			// Counted, not just logged: a compaction failure
 			// leaves the file's bytes and index unchanged, but it is a
 			// durability-maintenance outage an operator must see.
 			recordWALCompactionError(qw.metrics)
@@ -129,7 +129,7 @@ func walRecordLocatorOffset(record []byte) (int, bool) {
 	return 9 + layout.locatorOff, true
 }
 
-// compactOldFile rewrites ONE sealed WAL file, keeping only its committed,
+// compactOldFile rewrites one sealed WAL file, keeping only its committed,
 // unacknowledged records.
 //
 // The sequence is:
@@ -142,11 +142,11 @@ func walRecordLocatorOffset(record []byte) (int, bool) {
 //     copy was being written, close the old file's cached handle, rename the
 //     copy over the original, and publish the new layout.
 //
-// Every failure BEFORE the rename leaves the original bytes and the original
+// Every failure before the rename leaves the original bytes and the original
 // index exactly as they were: nothing is published until the rename succeeds.
-// A failure AFTER the rename (a failed directory fsync) still publishes the
+// A failure after the rename (a failed directory fsync) still publishes the
 // new layout, because the bytes on disk have already changed and an index
-// that describes the OLD layout would be the wrong one.
+// that describes the old layout would be the wrong one.
 func (qw *QueueWAL) compactOldFile(fileNum uint64) error {
 	qw.oldFilesMutex.RLock()
 	info, registered := qw.oldFiles[fileNum]
@@ -162,23 +162,21 @@ func (qw *QueueWAL) compactOldFile(fileNum uint64) error {
 	if inv == nil || !inv.valid {
 		return nil
 	}
-	// A FILE THAT HOLDS BYTES THIS BUILD CANNOT INTERPRET IS NEVER COMPACTED.
-	//
-	// THE INVARIANT: a record this build cannot interpret -- a message record
+	// The invariant: a record this build cannot interpret (a message record
 	// whose payload sets the reserved continuation flag, or whose body kind
-	// this build does not know -- is DURABLE DATA A NEWER BUILD COULD STILL
-	// READ. Deleting its bytes would be a silent loss of confirmed durable
-	// data, so such a file is left exactly as it is.
+	// this build does not know) is durable data a newer build could still read.
+	// Deleting its bytes would be a silent loss of confirmed durable data, so
+	// such a file is left exactly as it is.
 	//
-	// WHY THE `unacked == 0` GUARD BELOW IS NOT THIS GUARD: the uninterpretable
-	// bytes are counted as LIVE (inv.unacked), so `unacked` is NON-ZERO for
-	// such a file and the "fully acknowledged?" question is answered NO --
-	// which, for a compaction, means "go ahead and rewrite the file". The
-	// rewrite copies the RECORDS the inventory holds, and the uninterpretable
-	// record is deliberately NOT indexed (nothing can serve it), so the
-	// rewrite DELETED its bytes.
+	// Why the `unacked == 0` guard below is not this guard: the uninterpretable
+	// bytes are counted as live (inv.unacked), so `unacked` is non-zero for
+	// such a file and the "fully acknowledged?" question is answered no, which
+	// for a compaction means "go ahead and rewrite the file". The rewrite
+	// copies the records the inventory holds, and the uninterpretable record is
+	// deliberately not indexed (nothing can serve it), so the rewrite would
+	// delete its bytes.
 	//
-	// The explicit counter is what makes the skip an INVARIANT rather than a
+	// The explicit counter is what makes the skip an invariant rather than a
 	// coincidence between two accounting rules.
 	if inv.uninterpretableBytes.Load() != 0 {
 		return nil
@@ -203,10 +201,10 @@ func (qw *QueueWAL) compactOldFile(fileNum uint64) error {
 		return nil
 	}
 	// Claim the attempt with a compare-and-swap, so two concurrent
-	// maintenance passes cannot compact the same file at once. A FAILED
+	// maintenance passes cannot compact the same file at once. A failed
 	// attempt keeps the claim: compaction reads and rewrites a whole file,
 	// so retrying a file that cannot be compacted would repeat that cost on
-	// every tick forever. A SUCCESSFUL attempt releases the claim, so a file
+	// every tick forever. A successful attempt releases the claim, so a file
 	// that accumulates more dead bytes later can be compacted again.
 	if !info.compactionAttempted.CompareAndSwap(false, true) {
 		return nil
@@ -218,28 +216,27 @@ func (qw *QueueWAL) compactOldFile(fileNum uint64) error {
 		}
 	}()
 
-	// THE CANDIDATES ARE A SNAPSHOT OF THE FILE'S INVENTORY.
+	// The candidates are a snapshot of the file's inventory.
 	//
-	// NO INDEX LOCK IS HELD HERE, AND NONE IS NEEDED. The inventory belongs
-	// to ONE FILE, and this file is SEALED: the committer only ever writes
-	// the CURRENT file's inventory (it holds fileMutex for the whole batch),
-	// and the acknowledgement path touches only ATOMIC state of an inventory
-	// -- it never looks a record or a body block up in a map (see
-	// segmentRecord.bodyBlock). So the two maps below are stable for the
-	// whole sweep.
+	// No index lock is held here, and none is needed. The inventory belongs to
+	// one file, and this file is sealed: the committer only ever writes the
+	// current file's inventory (it holds fileMutex for the whole batch), and
+	// the acknowledgement path touches only atomic state of an inventory (it
+	// never looks a record or a body block up in a map; see
+	// segmentRecord.bodyBlock). So the two maps below are stable for the whole
+	// sweep.
 	//
-	// THE COPY then runs without any lock: it is whole-file I/O, and holding
-	// a lock across it would block the publish path for the length of the
+	// The copy then runs without any lock: it is whole-file I/O, and holding a
+	// lock across it would block the publish path for the length of the
 	// rewrite. The acked flag is atomic and may flip while the copy runs; a
 	// flip that lands before the install is transferred below.
 	//
-	// A SETTLED record is still IN the inventory: the eager settling removes
-	// it from the INDEX (which is what keeps the index bounded by the
-	// in-flight set), and the inventory -- which is per file and bounded by
-	// the file's size -- keeps it until the file is rewritten. So `omitted`
-	// is NOT empty, and the rewrite filters the settled records out by their
-	// acked flag: the rewritten file carries exactly the records that are
-	// not acknowledged.
+	// A settled record is still in the inventory: the eager settling removes it
+	// from the index (which is what keeps the index bounded by the in-flight
+	// set), and the inventory, which is per file and bounded by the file's
+	// size, keeps it until the file is rewritten. So `omitted` is not empty,
+	// and the rewrite filters the settled records out by their acked flag: the
+	// rewritten file carries exactly the records that are not acknowledged.
 	type candidate struct {
 		old *segmentRecord
 		rec *segmentRecord
@@ -302,20 +299,20 @@ func (qw *QueueWAL) compactOldFile(fileNum uint64) error {
 	}
 	writeOff = int64(len(header))
 
-	// The copy. A record's bytes are its WHOLE framed form
+	// The copy. A record's bytes are its whole framed form
 	// ([CRC 4][len 4][type 1][payload]), and its position is its offset in
 	// the file, so the copy is a byte-for-byte move of those bytes; only a
 	// body locator is patched, and the CRC is recomputed over the patched
 	// bytes because it covers them.
 	//
-	// ONE ALLOCATION FOR THE WHOLE REWRITE. The rewritten records outlive the
-	// copy -- the index holds them until the message is acknowledged -- so
-	// they are allocated together, exactly as the group-commit batch does.
+	// One allocation for the whole rewrite. The rewritten records outlive the
+	// copy (the index holds them until the message is acknowledged), so
+	// they are allocated together, as the group-commit batch does.
 	newRecs := make([]segmentRecord, len(live))
 	for i, c := range live {
 		r := c.old
 		if r.acked.Load() {
-			// SETTLED WHILE THE COPY WAS BEING MADE. Its bytes are garbage
+			// Settled while the copy was being made. Its bytes are garbage
 			// and it must not be carried over: the eager settling already
 			// removed it from the inventory and from the index, and copying
 			// it would put an acknowledged record back into the rewritten
@@ -328,13 +325,13 @@ func (qw *QueueWAL) compactOldFile(fileNum uint64) error {
 		}
 		newBodyRef := int64(-1)
 		if r.bodyRef >= 0 {
-			// The body block is CO-LOCATED with the records that reference
+			// The body block is co-located with the records that reference
 			// it (one batch, one file), so it lives in this file at
 			// r.bodyRef and is copied once no matter how many records
 			// reference it.
 			newBlockPos, emitted := blockPositions[r.bodyRef]
 			if !emitted {
-				// The block is read from the SNAPSHOT, not from the live
+				// The block is read from the snapshot, not from the live
 				// inventory: a block whose last reference was settled is
 				// dropped from the inventory, but its bytes are still in the
 				// source file and the record that referenced it has already
@@ -399,13 +396,13 @@ func (qw *QueueWAL) compactOldFile(fileNum uint64) error {
 	// deterministic and needs no timing.
 	walCompactionBeforeInstall(fileNum)
 
-	// EVERY SHARD'S WRITE LOCK, IN ASCENDING ORDER, AND THEN THE OLD-FILES
-	// LOCK. This is the sharded equivalent of the old single global index
+	// Every shard's write lock, in ascending order, and then the old-files
+	// lock. This is the sharded equivalent of the old single global index
 	// lock: the install renames the rewritten file over the original, so
 	// the index must not change while the bytes are being swapped, and no
 	// reader may be inside a ReadAt of the file being replaced.
 	//
-	// THE LOCK ORDER IS shard -> oldFilesMutex, the same order the reclaim
+	// The lock order is shard -> oldFilesMutex, the same order the reclaim
 	// sweep uses, so the two cannot deadlock.
 	qw.lockAllIndexShards()
 	defer qw.unlockAllIndexShards()
@@ -418,14 +415,14 @@ func (qw *QueueWAL) compactOldFile(fileNum uint64) error {
 	}
 
 	// Transfer the acknowledgements that landed while the copy was written.
-	// A record that was copied and has since been acknowledged must NOT be
+	// A record that was copied and has since been acknowledged must not be
 	// published as live: it would be delivered again after a restart, because
 	// acknowledgements are process-volatile.
 	//
 	// The copy inherits the acknowledgement of the record it replaces, so it
-	// is settled in its own right, and it is NOT published: the eager
-	// settling already removed the ORIGINAL from the index, and publishing
-	// the copy would put an ACKNOWLEDGED record back into the index.
+	// is settled in its own right, and it is not published: the eager
+	// settling already removed the original from the index, and publishing
+	// the copy would put an acknowledged record back into the index.
 	for _, c := range live {
 		if c.rec == nil || !c.old.acked.Load() {
 			continue
@@ -445,20 +442,20 @@ func (qw *QueueWAL) compactOldFile(fileNum uint64) error {
 	installed = true
 
 	// The rename is not durable until the directory entry is fsynced. A
-	// failure here does NOT invalidate the compaction: the rename has already
-	// happened, and a crash that loses the rename leaves the OLD file in
+	// failure here does not invalidate the compaction: the rename has already
+	// happened, and a crash that loses the rename leaves the old file in
 	// place, which still holds every record.
 	syncErr := qw.policy(siteCompactionDir).dir(qw.dataDir)
 
 	// Publish the new layout. The bytes on disk have already changed, so the
-	// index MUST describe the new layout even if the directory fsync failed.
+	// index must describe the new layout even if the directory fsync failed.
 	newInv.durableBytes.Store(writeOff)
 	info.inv = newInv
 	info.durableSize = writeOff
 	info.damagedTail = false
 	info.hasSharedBody = len(blockPositions) > 0
 	// The tag set of the file is the tag set of the records the file now
-	// holds. A record that was acknowledged WHILE the copy was being written
+	// holds. A record that was acknowledged while the copy was being written
 	// is still physically in the file, so its tag stays in the set; a record
 	// that was omitted is gone from the file, so its tag leaves it.
 	offsets := roaring64.New()
@@ -468,7 +465,7 @@ func (qw *QueueWAL) compactOldFile(fileNum uint64) error {
 	info.offsets = offsets
 
 	// The survivors move to their new positions; the records that were not
-	// copied are no longer on disk at all.
+	// copied are gone from disk.
 	for _, c := range live {
 		if c.rec == nil {
 			// Settled while the copy was being made: the eager settling
@@ -477,17 +474,17 @@ func (qw *QueueWAL) compactOldFile(fileNum uint64) error {
 			continue
 		}
 		if c.old.acked.Load() {
-			// Settled WHILE the copy was being written: the copy was settled
+			// Settled while the copy was being written: the copy was settled
 			// above and must not be published.
 			continue
 		}
-		// The old copy and the new copy carry the SAME delivery tag, so
-		// they live in the SAME shard -- and every shard's write lock is
-		// held here, so the shard's own lock is NOT taken again.
+		// The old copy and the new copy carry the same delivery tag, so
+		// they live in the same shard, and every shard's write lock is
+		// held here, so the shard's own lock is not taken again.
 		qw.shardForTag(c.old.deliveryTag).replaceRecordLocked(c.old, c.rec)
 	}
 	for _, r := range omitted {
-		// An omitted record was ACKNOWLEDGED, so its tag must not fall back
+		// An omitted record was acknowledged, so its tag must not fall back
 		// to an older physical copy: the settled removal never re-points the
 		// key at one.
 		qw.shardForTag(r.deliveryTag).unindexSettledRecordLocked(r)
@@ -507,7 +504,7 @@ func (qw *QueueWAL) compactOldFile(fileNum uint64) error {
 //
 // A crash between "the copy is written" and "the copy is installed" leaves
 // such a file behind. It is a partial duplicate of a file that still holds
-// every record, so removing it loses nothing — and leaving it would leak one
+// every record, so removing it loses nothing, and leaving it would leak one
 // file per crash forever, because nothing else ever looks at these names.
 func isWALCompactOrphan(name string) bool {
 	if !strings.HasSuffix(name, WALFileExtension+walCompactSuffix) {

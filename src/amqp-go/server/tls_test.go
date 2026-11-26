@@ -22,7 +22,7 @@ import (
 )
 
 // ============================================================================
-// A1: TLS listener and config validation — spec-driven tests
+// TLS listener and config validation: spec-driven tests
 //
 // AMQP 0.9.1 spec: TLS is an out-of-band transport concern. The spec assumes
 // a TCP socket; TLS wraps the raw TCP and the AMQP protocol runs on top.
@@ -421,14 +421,14 @@ func TestCreateTLSListener_MutualTLSClientCertRequired(t *testing.T) {
 		serverHandshakeErr <- nil
 	}()
 
-	// Client WITHOUT cert — handshake should fail
+	// Client WITHOUT cert: handshake should fail
 	caPool := loadCAPool(t, certs.CAFile)
 
 	clientCfg := &tls.Config{
 		RootCAs:    caPool,
 		ServerName: "localhost",
 		MinVersion: tls.VersionTLS12,
-		// No Certificates — mutual TLS should reject
+		// No Certificates: mutual TLS should reject
 	}
 
 	conn, err := net.Dial("tcp", addr)
@@ -493,7 +493,7 @@ func TestCreateTLSListener_MutualTLSWithClientCert(t *testing.T) {
 		conn.Read(buf)
 	}()
 
-	// Client WITH cert — should succeed
+	// Client WITH cert: should succeed
 	caPool := loadCAPool(t, certs.CAFile)
 
 	clientCert, err := tls.LoadX509KeyPair(certs.CertFile, certs.KeyFile)
@@ -563,7 +563,7 @@ func TestServerStart_WithTLS(t *testing.T) {
 		t.Fatal("server listener not ready after 1s")
 	}
 
-	// Connect with TLS client — if Start() used plain TCP, this would fail
+	// Connect with TLS client, if Start() used plain TCP, this would fail
 	caPool := loadCAPool(t, certs.CAFile)
 	clientCfg := &tls.Config{
 		RootCAs:    caPool,
@@ -581,7 +581,7 @@ func TestServerStart_WithTLS(t *testing.T) {
 		t.Fatalf("TLS handshake with server failed: %v", err)
 	}
 
-	// Send AMQP protocol header over TLS — server should respond
+	// Send AMQP protocol header over TLS; server should respond
 	_, err = conn.Write([]byte("AMQP\x00\x00\x09\x01"))
 	if err != nil {
 		t.Fatalf("failed to write AMQP header: %v", err)

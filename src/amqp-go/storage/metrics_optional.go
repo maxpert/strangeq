@@ -1,16 +1,16 @@
 package storage
 
-// metrics_optional.go — the optional-capability metrics seam for the spec 06
-// §3.3 durability families.
+// metrics_optional.go is the optional-capability metrics seam for the
+// durability families.
 //
-// The storage interfaces (WALMetrics, SegmentMetrics) are deliberately NOT
+// The storage interfaces (WALMetrics, SegmentMetrics) are deliberately not
 // widened: a custom collector that implements only the historical methods keeps
 // working, exactly as the WALFullFlushSinkBinder pattern does on the server
 // side. A production *metrics.Collector implements the small interfaces below,
 // so the type assertion succeeds there and is a cheap miss everywhere else.
 
-// The split WAL error counters: a failed durability BARRIER and a failed
-// page-cache WRITE are different outages, so the fsync sites call these instead
+// The split WAL error counters: a failed durability barrier and a failed
+// page-cache write are different outages, so the fsync sites call these instead
 // of RecordWALWriteError.
 type walFsyncErrorMetrics interface{ RecordWALFsyncError() }
 

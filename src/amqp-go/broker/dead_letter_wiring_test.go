@@ -82,7 +82,7 @@ func TestRejectGetDelivery_RequeueTrueDoesNotDeadLetter(t *testing.T) {
 	require.Equal(t, 1, countInQueue(t, b, "src"), "requeued message must remain available on the source")
 }
 
-// TestRejectGetDelivery_NoDLXPolicyJustDiscards verifies that without a DLX
+// TestRejectGetDelivery_NoDLXPolicyJustDiscards checks that without a DLX
 // policy a requeue=false reject simply discards (no panic, nothing republished).
 func TestRejectGetDelivery_NoDLXPolicyJustDiscards(t *testing.T) {
 	b, cleanup := createTestBroker(t)
@@ -173,7 +173,7 @@ func TestNackSingle_DeadLettersOnRequeueFalse(t *testing.T) {
 }
 
 // TestNackMultiple_DeadLettersAll verifies a multi-nack (requeue=false) dead-
-// letters EVERY covered message (the batched cold path), preserving x-death on
+// letters every covered message (the batched cold path), preserving x-death on
 // each.
 func TestNackMultiple_DeadLettersAll(t *testing.T) {
 	b, cleanup := createTestBroker(t)

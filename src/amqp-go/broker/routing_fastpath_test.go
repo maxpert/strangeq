@@ -17,7 +17,7 @@ func mustDeclareQueue(t testing.TB, b *StorageBroker, name string) {
 }
 
 // These tests pin the observable routing behavior of PublishMessage and
-// findTargetQueues so the SQ-6 allocation fast path (default exchange and
+// findTargetQueues so the allocation fast path (default exchange and
 // direct exchanges without exchange-to-exchange bindings) provably preserves
 // semantics: ErrNoRoute for mandatory unroutable messages, dedup across
 // multiple matching bindings, and cycle protection for exchange-to-exchange
@@ -92,7 +92,7 @@ func TestFindTargetQueues_DefaultExchange_DeclaredButInactiveQueue(t *testing.T)
 	defer cleanup()
 
 	// Store the queue directly so it exists in storage but has no live
-	// QueueState — routing must fall back to the storage lookup.
+	// QueueState, so routing must fall back to the storage lookup.
 	require.NoError(t, broker.storage.StoreQueue(&protocol.Queue{Name: "cold.q"}))
 
 	exchange := &protocol.Exchange{Name: "", Kind: "direct"}
@@ -149,7 +149,7 @@ func TestFindTargetQueues_E2ECycle_Terminates(t *testing.T) {
 	assert.Equal(t, []string{"cyc.q"}, queues, "cycle must terminate and deliver exactly once")
 }
 
-// TestFindTargetQueues_DirectWithE2EBinding_UsesRecursivePath verifies that a
+// TestFindTargetQueues_DirectWithE2EBinding_RoutesBothLevels checks that a
 // direct exchange that has exchange-to-exchange bindings still routes through
 // both its own queue bindings and the downstream exchange.
 func TestFindTargetQueues_DirectWithE2EBinding_RoutesBothLevels(t *testing.T) {

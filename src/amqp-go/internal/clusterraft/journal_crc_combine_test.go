@@ -217,7 +217,7 @@ func fmtSize(size int) string {
 	}
 }
 
-// Original 042d545 encoder, retained as an independent full-frame oracle.
+// The original encoder, retained as an independent full-frame oracle.
 func encodeJournalFrameRawCRCReference(frame []byte, sequence uint64, records []journalRecord) ([]byte, []journalLocation, error) {
 	if sequence == 0 || sequence == math.MaxUint64 || len(records) == 0 {
 		return nil, nil, errors.New("invalid raft journal batch")

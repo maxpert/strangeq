@@ -8,9 +8,10 @@ From the repository root, run the launcher with the Go version listed in the
 ```
 
 Open one of the printed management URLs and sign in with the generated
-credentials. Each broker serves StrangeQ's embedded management UI, including
-Overview, Queues, Exchanges, Metrics, and Nodes. The launcher also prints an AMQP
-URL for each broker.
+credentials. Each broker serves StrangeQ's embedded management UI. The **Nodes**
+screen shows the cluster. The demo doesn't open a telemetry port, but each broker's
+Metrics tab reads metrics through its management port. The launcher also prints an
+AMQP URL for each broker.
 
 1. In **Nodes**, wait for three running, ready brokers and three observed active
    voters for every Raft group.
@@ -22,10 +23,10 @@ URL for each broker.
    and its existing journal. Wait for all groups to show three observed active
    voters before stopping another broker.
 
-The demo allows one broker to be stopped at a time. **Stop** sends a graceful
-shutdown signal to a broker owned by the launcher. **Start** reopens its data
-with the same voter membership. The launcher handles process supervision over
-a private Unix socket. Every browser request goes directly to a broker.
+**Stop** works only while all three brokers are running and every group has three
+active voters, so you can stop one broker at a time. It sends a graceful shutdown
+signal. **Start** reopens the broker's data with the same voter membership. Only
+brokers the launcher started can be stopped or started.
 
 Press Ctrl-C in the launcher terminal to stop its brokers. The
 launcher removes its temporary binaries, logs, and data after the processes exit.

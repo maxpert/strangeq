@@ -25,7 +25,7 @@ func syncTestMessage(tag uint64) *protocol.Message {
 	}
 }
 
-// durabilityMetricsSpy records every spec 06 §3.3 durability fault through the
+// durabilityMetricsSpy records every durability fault through the
 // optional-capability interfaces. It implements the full StorageMetrics surface
 // so it can be bound to either the WAL or the segment tier.
 type durabilityMetricsSpy struct {
@@ -57,8 +57,8 @@ func (m *durabilityMetricsSpy) RecordSegmentReadError()                       {}
 func (m *durabilityMetricsSpy) RecordSegmentRollError()                       { m.segRollErrors.Add(1) }
 func (m *durabilityMetricsSpy) RecordSegmentFsyncError()                      { m.segFsyncErrors.Add(1) }
 
-// TestWALFsyncError_DistinctFromWriteError (spec 06 §5 test #6): an fsync
-// failure and a write failure land on DISJOINT counters.
+// TestWALFsyncError_DistinctFromWriteError checks that an fsync
+// failure and a write failure land on disjoint counters.
 func TestWALFsyncError_DistinctFromWriteError(t *testing.T) {
 	t.Run("fsync error", func(t *testing.T) {
 		spy := &durabilityMetricsSpy{}
@@ -97,7 +97,7 @@ func TestWALFsyncError_DistinctFromWriteError(t *testing.T) {
 	})
 }
 
-// TestWALRollErrorCounter (spec 06 §5 test, roll/open seam): a failed roll
+// TestWALRollErrorCounter (roll/open seam): a failed roll
 // increments the roll-error series.
 func TestWALRollErrorCounter(t *testing.T) {
 	spy := &durabilityMetricsSpy{}
@@ -125,7 +125,7 @@ func TestWALRollErrorCounter(t *testing.T) {
 	assert.Equal(t, int64(0), spy.writeErrors.Load(), "a roll failure is not a write failure")
 }
 
-// TestWALReclaimFsyncErrorCounter (spec 06 §5 test #8): a failed directory
+// TestWALReclaimFsyncErrorCounter checks that a failed directory
 // fsync after reclamation increments the dedicated series.
 func TestWALReclaimFsyncErrorCounter(t *testing.T) {
 	spy := &durabilityMetricsSpy{}
@@ -150,7 +150,7 @@ func TestWALReclaimFsyncErrorCounter(t *testing.T) {
 	assert.Equal(t, int64(1), spy.reclaimFsyncErrs.Load())
 }
 
-// TestWALCompactionErrorCounter (spec 06 §5 test #7): a compaction fsync fault
+// TestWALCompactionErrorCounter checks that a compaction fsync fault
 // increments the compaction-error series and leaves the bytes untouched.
 func TestWALCompactionErrorCounter(t *testing.T) {
 	spy := &durabilityMetricsSpy{}
@@ -178,7 +178,7 @@ func TestWALCompactionErrorCounter(t *testing.T) {
 		"a compaction error must leave the file's bytes unchanged")
 }
 
-// TestSegmentRollErrorCounter (spec 06 §3.3): a failed segment create/open is
+// TestSegmentRollErrorCounter checks that a failed segment create/open is
 // counted on the segment roll series.
 func TestSegmentRollErrorCounter(t *testing.T) {
 	spy := &durabilityMetricsSpy{}
@@ -197,7 +197,7 @@ func TestSegmentRollErrorCounter(t *testing.T) {
 	assert.Equal(t, int64(1), spy.segRollErrors.Load())
 }
 
-// TestSegmentFsyncErrorCounter (spec 06 §5 test #10): a failed segment seal
+// TestSegmentFsyncErrorCounter checks that a failed segment seal
 // fsync increments the segment fsync-error series, and the seal/roll fails.
 func TestSegmentFsyncErrorCounter(t *testing.T) {
 	spy := &durabilityMetricsSpy{}

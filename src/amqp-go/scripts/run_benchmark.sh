@@ -2,8 +2,9 @@
 set -e
 
 # Benchmark automation script for AMQP server performance testing
-# Usage: ./scripts/run_benchmark.sh [version] [producers] [consumers] [duration]
-# Example: ./scripts/run_benchmark.sh p1.2 50 50 30s
+# Usage: ./scripts/run_benchmark.sh [version] [producers] [consumers] [duration] [prefetch] [size]
+# Example: ./scripts/run_benchmark.sh v1 50 50 30s 100 1024
+# duration is a whole number of seconds or minutes, such as 30s or 2m.
 
 VERSION=${1:-test}
 PRODUCERS=${2:-50}
@@ -11,7 +12,22 @@ CONSUMERS=${3:-50}
 DURATION=${4:-30s}
 PREFETCH=${5:-100}
 SIZE=${6:-1024}
-STORAGE_PATH="/tmp/amqp-storage-$VERSION"
+
+DURATION_NUM=${DURATION%[sm]}
+case "$DURATION_NUM" in
+    "" | *[!0-9]*) DURATION_NUM="" ;;
+esac
+case "$DURATION" in
+    *m) DURATION_SECS=$((DURATION_NUM * 60)) ;;
+    *s) DURATION_SECS=$DURATION_NUM ;;
+esac
+if [ -z "$DURATION_NUM" ] || [ -z "${DURATION_SECS:-}" ]; then
+    echo "ERROR: duration must look like 30s or 2m, got '$DURATION'"
+    exit 1
+fi
+# perftest drains the backlog for up to 30 s after the publish window, so allow
+# that plus startup before giving up on it.
+PERFTEST_TIMEOUT=$((DURATION_SECS + 60))
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -28,10 +44,9 @@ echo "Prefetch: $PREFETCH"
 echo "Size: $SIZE bytes"
 echo ""
 
-# Step 1: Cleanup — kill only processes recorded by a previous run of THIS
-# script (never pkill: other brokers/perf processes on this machine are not
-# ours to kill).
-echo "[1/8] Cleaning up existing processes..."
+# Step 1: Cleanup. Kill only processes recorded by a previous run of this
+# script, never other brokers or perftest processes on this machine.
+echo "[1/7] Cleaning up existing processes..."
 for pf in "$RESULTS_DIR/benchmark-server.pid" "$RESULTS_DIR/benchmark-perftest.pid"; do
     if [ -f "$pf" ]; then
         OLD_PID=$(cat "$pf")
@@ -41,12 +56,12 @@ for pf in "$RESULTS_DIR/benchmark-server.pid" "$RESULTS_DIR/benchmark-perftest.p
         rm -f "$pf"
     fi
 done
-rm -rf /tmp/amqp-storage-* || true
 sleep 1
 
 # Step 2: Create results directory and build
-echo "[2/8] Creating results directory and building binaries..."
+echo "[2/7] Creating results directory and building binaries..."
 mkdir -p "$PROFILE_DIR"
+STORAGE_PATH=$(mktemp -d "${TMPDIR:-/tmp}/amqp-storage-$VERSION.XXXXXX")
 cd "$PROJECT_DIR"
 go build -o amqp-server ./cmd/amqp-server
 if [ $? -ne 0 ]; then
@@ -59,11 +74,10 @@ if [ $? -ne 0 ]; then
     exit 1
 fi
 
-# Step 3: (merged into step 2)
-echo "[3/8] Results directory: $PROFILE_DIR"
+echo "Results directory: $PROFILE_DIR"
 
-# Step 4: Generate config file and start server
-echo "[4/8] Generating config and starting server..."
+# Step 3: Generate config file and start server
+echo "[3/7] Generating config and starting server..."
 cat > "$PROFILE_DIR/benchmark-config.yaml" <<EOF
 network:
   address: 127.0.0.1:5672
@@ -106,21 +120,20 @@ sleep 2
 if ! kill -0 $SERVER_PID 2>/dev/null; then
     echo "ERROR: Server failed to start"
     cat "$PROFILE_DIR/server.log"
+    rm -rf "$STORAGE_PATH"
     exit 1
 fi
 
-# Step 5: Start CPU profiling (in background)
-echo "[5/8] Starting CPU profiling (${DURATION})..."
-# Extract numeric duration for profiling
-DURATION_SECS=$(echo "$DURATION" | sed 's/[^0-9]*//g')
+# Step 4: Start CPU profiling (in background)
+echo "[4/7] Starting CPU profiling (${DURATION})..."
 curl -s -o "$PROFILE_DIR/cpu.prof" "http://localhost:9419/debug/pprof/profile?seconds=$DURATION_SECS" &
 CURL_PID=$!
 
 # Give profiling a moment to start
 sleep 1
 
-# Step 6: Run benchmark
-echo "[6/8] Running benchmark..."
+# Step 5: Run benchmark
+echo "[5/7] Running benchmark..."
 cd "$PROJECT_DIR"
 "$PROFILE_DIR/perftest" \
     -producers $PRODUCERS \
@@ -134,16 +147,16 @@ PERFTEST_PID=$!
 echo "$PERFTEST_PID" > "$RESULTS_DIR/benchmark-perftest.pid"
 echo "Perftest PID: $PERFTEST_PID"
 
-# Wait up to 40 seconds for perftest to complete
+# Wait for perftest to complete, up to PERFTEST_TIMEOUT seconds
 WAIT_COUNT=0
-while kill -0 $PERFTEST_PID 2>/dev/null && [ $WAIT_COUNT -lt 40 ]; do
+while kill -0 $PERFTEST_PID 2>/dev/null && [ $WAIT_COUNT -lt $PERFTEST_TIMEOUT ]; do
     sleep 1
     WAIT_COUNT=$((WAIT_COUNT + 1))
 done
 
 # Force kill if still running (only the process this script started)
 if kill -0 $PERFTEST_PID 2>/dev/null; then
-    echo "Perftest exceeded 40s timeout, force killing..."
+    echo "Perftest exceeded ${PERFTEST_TIMEOUT}s timeout, force killing..."
     kill -9 $PERFTEST_PID 2>/dev/null || true
     BENCHMARK_EXIT_CODE=124
 else
@@ -152,8 +165,8 @@ else
 fi
 rm -f "$RESULTS_DIR/benchmark-perftest.pid"
 
-# Step 7: Capture all profiles
-echo "[7/8] Capturing all profiles from telemetry endpoint..."
+# Step 6: Capture all profiles
+echo "[6/7] Capturing all profiles from telemetry endpoint..."
 wait $CURL_PID  # Wait for CPU profiling to finish
 curl -s -o "$PROFILE_DIR/heap.prof" "http://localhost:9419/debug/pprof/heap"
 curl -s -o "$PROFILE_DIR/allocs.prof" "http://localhost:9419/debug/pprof/allocs"
@@ -162,12 +175,13 @@ curl -s -o "$PROFILE_DIR/block.prof" "http://localhost:9419/debug/pprof/block"
 curl -s -o "$PROFILE_DIR/goroutine.prof" "http://localhost:9419/debug/pprof/goroutine"
 curl -s -o "$PROFILE_DIR/threadcreate.prof" "http://localhost:9419/debug/pprof/threadcreate"
 
-# Step 8: Cleanup and results
-echo "[8/8] Cleaning up..."
+# Step 7: Cleanup and results
+echo "[7/7] Cleaning up..."
 kill $SERVER_PID 2>/dev/null || true
 sleep 1
 if ! kill -0 $SERVER_PID 2>/dev/null; then
     rm -f "$RESULTS_DIR/benchmark-server.pid"
+    rm -rf "$STORAGE_PATH"
 fi
 
 echo ""

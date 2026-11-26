@@ -10,11 +10,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// LOW2 (Opus): with a tx COMMIT parked at a queue's high-water mark
-// (PublishMessageTx's WaitForCapacity) and further publishes queued behind
-// it, a connection close drains the QUEUED header leases at teardown step 3 —
-// used drops to 0 while the commit is STILL parked. A second connection
-// progresses normally throughout (the group-commit WAL is untouched).
+// TestLease_TxCommitParkDrainsQueuedLeases checks that, with a tx COMMIT parked at a queue's
+// high-water mark (PublishMessageTx's WaitForCapacity) and further publishes queued behind it, a
+// connection close drains the QUEUED header leases at teardown step 3, used drops to 0 while the
+// commit is STILL parked. A second connection progresses normally throughout (the group-commit WAL is
+// untouched).
 func TestLease_TxCommitParkDrainsQueuedLeases(t *testing.T) {
 	srv, _, created, released, _ := leaseServer(t, 1<<20, func(cfg *config.AMQPConfig) {
 		cfg.Engine.MaxQueueBacklog = 1

@@ -1,16 +1,16 @@
 package storage
 
-// A PURGED OR DELETED MESSAGE MUST NEVER COME BACK TO THE HOT CACHE.
+// A purged or deleted message must never come back to the hot cache.
 //
 // The delivery reader admits what it reads (the write-through admission), and
-// the admission is guarded against the ACKNOWLEDGEMENT paths by the per-tag
+// the admission is guarded against the acknowledgement paths by the per-tag
 // shard lock (coldRemovalShards): the reader's (acknowledgement re-check +
 // admission) is atomic with the acknowledgement's (removal + acknowledgement),
 // so an acknowledged tag is never admitted.
 //
-// THE RANGE PURGE AND THE QUEUE DELETION WERE NOT COVERED BY THAT LOCK.
+// The range purge and the queue deletion are not covered by that lock:
 //
-//   - purgeQueueRange settles a BAND of tags in the COLD tiers (the WAL and
+//   - purgeQueueRange settles a band of tags in the cold tiers (the WAL and
 //     the segment tier) and then removes the hot entries in that band;
 //   - DeleteQueue settles the whole queue and sweeps the hot cache.
 //
@@ -19,10 +19,10 @@ package storage
 // message would come back to the hot cache, be counted by the queue's
 // reported message count, and be served from there again.
 //
-// THE FIX IS THE PER-QUEUE ADMISSION EPOCH. The reader captures the queue's
+// A per-queue admission epoch prevents that. The reader captures the queue's
 // epoch immediately before its cold read, and the range removal bumps the
 // epoch under the queue's lock. The admission validates the captured epoch
-// (and the queue's incarnation) under the SAME lock, so an admission that
+// (and the queue's incarnation) under the same lock, so an admission that
 // raced a removal is refused without any rollback: the validation happens
 // before the global reservation, before the map/LRU mutation and before the
 // accounting.
@@ -46,8 +46,8 @@ import (
 // epochWindowWait bounds how long a fixture waits for the reader to reach the
 // admission seam.
 //
-// It is NOT a threshold on any verdict: the verdict comes from what the reader
-// and the purge DID, observed after both have finished. The wait only decides
+// It is not a threshold on any verdict: the verdict comes from what the reader
+// and the purge did, observed after both have finished. The wait only decides
 // whether the fixture has to keep waiting for a reader that cannot have
 // arrived yet.
 const epochWindowWait = 10 * time.Second
@@ -113,9 +113,9 @@ func (p *parkedReader) waitArrived(t *testing.T) {
 	}
 }
 
-// TestDeliveryRead_RangePurgeDoesNotReAdmitThePurgedTag: a range purge that
-// runs while the reader is between its cold read and its admission must NOT
-// leave the purged tag resident, counted or servable.
+// TestDeliveryRead_RangePurgeDoesNotReAdmitThePurgedTag checks that a range
+// purge that runs while the reader is between its cold read and its admission
+// does not leave the purged tag resident, counted or servable.
 func TestDeliveryRead_RangePurgeDoesNotReAdmitThePurgedTag(t *testing.T) {
 	ds := newColdReadStorage(t, t.TempDir())
 
@@ -126,7 +126,7 @@ func TestDeliveryRead_RangePurgeDoesNotReAdmitThePurgedTag(t *testing.T) {
 	reader := parkDeliveryAtAdmission(t, ds, queue, tag)
 	reader.waitArrived(t)
 
-	// THE PURGE, while the reader is parked between its cold read and its
+	// The purge, while the reader is parked between its cold read and its
 	// admission. It settles the tag in the cold tiers and removes the hot
 	// entries in the band.
 	purged := ds.purgeQueueRange(queue, tag, tag)
@@ -140,18 +140,18 @@ func TestDeliveryRead_RangePurgeDoesNotReAdmitThePurgedTag(t *testing.T) {
 	require.NotNil(t, <-reader.message,
 		"the reader must still return the message it read")
 
-	// (1) THE PURGED TAG MUST NOT BE RESIDENT.
+	// (1) The purged tag must not be resident.
 	_, _, resident := ds.hot.GetResident(queue, tag)
 	require.False(t, resident,
 		"a tag settled by a range purge must never be admitted into the hot cache")
 
-	// (2) THE REPORTED COUNT MUST NOT INCLUDE IT.
+	// (2) The reported count must not include it.
 	count, err := ds.GetQueueMessageCount(queue)
 	require.NoError(t, err)
 	require.Equal(t, 0, count,
 		"a tag settled by a range purge must never be counted by the hot cache")
 
-	// (3) A SUBSEQUENT READ MUST NOT SERVE IT.
+	// (3) A subsequent read must not serve it.
 	again, err := ds.GetMessageForDelivery(queue, tag)
 	require.ErrorIs(t, err, interfaces.ErrMessageNotFound,
 		"a tag settled by a range purge must not be served by a later read")
@@ -162,11 +162,11 @@ func TestDeliveryRead_RangePurgeDoesNotReAdmitThePurgedTag(t *testing.T) {
 	require.Nil(t, peeked)
 }
 
-// TestDeliveryRead_EmptyRangePurgeStillInvalidatesTheAdmission: a purge whose
-// band intersects NO resident entry must still invalidate an in-flight
-// admission.
+// TestDeliveryRead_EmptyRangePurgeStillInvalidatesTheAdmission checks that a
+// purge whose band intersects no resident entry still invalidates an
+// in-flight admission.
 //
-// The band is settled in the COLD tiers whether or not the hot tier held a
+// The band is settled in the cold tiers whether or not the hot tier held a
 // copy of it, so an empty band is not a no-op: the in-flight reader may be
 // about to admit a tag the just-settled band covers.
 func TestDeliveryRead_EmptyRangePurgeStillInvalidatesTheAdmission(t *testing.T) {
@@ -179,7 +179,7 @@ func TestDeliveryRead_EmptyRangePurgeStillInvalidatesTheAdmission(t *testing.T) 
 	reader := parkDeliveryAtAdmission(t, ds, queue, tag)
 	reader.waitArrived(t)
 
-	// THE EMPTY PURGE: the band is far away from the reader's tag, and the
+	// The empty purge: the band is far away from the reader's tag, and the
 	// message is not resident, so the band intersects nothing.
 	purged := ds.purgeQueueRange(queue, tag+1000, tag+2000)
 	require.Equal(t, 0, purged, "premise: the band must intersect nothing")
@@ -199,12 +199,12 @@ func TestDeliveryRead_EmptyRangePurgeStillInvalidatesTheAdmission(t *testing.T) 
 		"an empty range purge must still invalidate an in-flight admission")
 }
 
-// TestDeliveryRead_DeleteQueueDoesNotAdmitIntoTheSuccessorQueue: a queue
-// deletion that runs while the reader is between its cold read and its
-// admission must NOT let the old tag into the SUCCESSOR queue's cache or
+// TestDeliveryRead_DeleteQueueDoesNotAdmitIntoTheSuccessorQueue checks that a
+// queue deletion that runs while the reader is between its cold read and its
+// admission does not let the old tag into the successor queue's cache or
 // count.
 //
-// The hot cache keys its per-queue state by NAME and never removes it, so the
+// The hot cache keys its per-queue state by name and never removes it, so the
 // successor queue inherits the deleted queue's state: without an incarnation
 // check the old tag would be admitted into the successor's cache and counted
 // by the successor's reported message count.
@@ -218,43 +218,43 @@ func TestDeliveryRead_DeleteQueueDoesNotAdmitIntoTheSuccessorQueue(t *testing.T)
 	reader := parkDeliveryAtAdmission(t, ds, queue, tag)
 	reader.waitArrived(t)
 
-	// THE DELETE, then the REDECLARE.
+	// The delete, then the redeclare.
 	require.NoError(t, ds.DeleteQueue(queue))
 	require.NoError(t, ds.StoreQueue(&protocol.Queue{Name: queue, Durable: true}))
 
 	reader.release()
 
-	// The queue is GONE (or is a different incarnation), so the reader must
+	// The queue is gone (or is a different incarnation), so the reader must
 	// not hand the old message to a consumer of the successor queue.
 	require.ErrorIs(t, <-reader.done, interfaces.ErrQueueNotFound,
 		"a delivery of a deleted queue must fail with the queue-not-found error")
 	require.Nil(t, <-reader.message)
 
-	// (1) THE SUCCESSOR QUEUE MUST NOT HOLD THE OLD TAG.
+	// (1) The successor queue must not hold the old tag.
 	_, _, resident := ds.hot.GetResident(queue, tag)
 	require.False(t, resident,
 		"an old tag must never enter the successor queue's hot cache")
 
-	// (2) THE SUCCESSOR QUEUE'S COUNT MUST NOT INCLUDE IT.
+	// (2) The successor queue's count must not include it.
 	count, err := ds.GetQueueMessageCount(queue)
 	require.NoError(t, err)
 	require.Equal(t, 0, count,
 		"an old tag must never be counted by the successor queue")
 
-	// (3) THE SUCCESSOR MUST NOT SERVE IT FROM RAM.
+	// (3) The successor must not serve it from RAM.
 	//
-	// NOTE: the storage's DeleteQueue does NOT settle the WAL records — the
-	// BROKER's delete path purges the incarnation's band first
-	// (broker/storage_broker.go, deleteQueueIncarnation) — so a cold read of
-	// the old tag still finds the record on disk. What the fix guarantees is
-	// that the old tag does not come back to the HOT CACHE: it is not served
+	// Note: the storage's DeleteQueue does not settle the WAL records. The
+	// broker's delete path purges the incarnation's band first
+	// (broker/storage_broker.go, deleteQueueIncarnation), so a cold read of
+	// the old tag still finds the record on disk. What the epoch guarantees is
+	// that the old tag does not come back to the hot cache: it is not served
 	// from RAM and it is not counted.
 	_, _, served := ds.hot.Get(queue, tag)
 	require.False(t, served,
 		"an old tag must never be served from the successor queue's hot cache")
 }
 
-// TestDeliveryRead_AdmitsWhenNothingWasPurged is the POSITIVE CONTROL: with
+// TestDeliveryRead_AdmitsWhenNothingWasPurged is the positive control: with
 // no purge and no deletion, the delivery still admits what it read and still
 // serves it.
 //
@@ -270,7 +270,7 @@ func TestDeliveryRead_AdmitsWhenNothingWasPurged(t *testing.T) {
 	reader := parkDeliveryAtAdmission(t, ds, queue, tag)
 	reader.waitArrived(t)
 
-	// NOTHING HAPPENS. The reader is released and completes its admission.
+	// Nothing happens. The reader is released and completes its admission.
 	reader.release()
 
 	require.NoError(t, <-reader.done)
@@ -291,11 +291,11 @@ func TestDeliveryRead_AdmitsWhenNothingWasPurged(t *testing.T) {
 }
 
 // TestHotCacheDeleteRange_AdvancesTheAdmissionEpoch pins the epoch contract
-// at the hot cache itself: EVERY range removal advances the queue's
-// admission epoch, INCLUDING a range that matched no entry.
+// at the hot cache itself: every range removal advances the queue's
+// admission epoch, including a range that matched no entry.
 //
 // An empty range is not a no-op: the in-flight reader may be about to admit a
-// tag the just-settled band covers, and the band is settled in the COLD
+// tag the just-settled band covers, and the band is settled in the cold
 // tiers whether or not the hot tier held a copy of it.
 func TestHotCacheDeleteRange_AdvancesTheAdmissionEpoch(t *testing.T) {
 	c := newHotCache(1<<20, 1<<20)
@@ -304,7 +304,7 @@ func TestHotCacheDeleteRange_AdvancesTheAdmissionEpoch(t *testing.T) {
 
 	epoch, _ := c.captureAdmission(queue)
 
-	// A range that matches NOTHING (the queue holds one entry, outside the
+	// A range that matches nothing (the queue holds one entry, outside the
 	// band).
 	require.Equal(t, 0, c.DeleteRange(queue, 100, 200),
 		"premise: the band must match no entry")
@@ -321,7 +321,7 @@ func TestHotCacheDeleteRange_AdvancesTheAdmissionEpoch(t *testing.T) {
 }
 
 // TestHotCacheDeleteRange_AdvancesTheEpochBeforeRemovingTheEntries pins the
-// ORDER: the epoch is advanced BEFORE the entries are removed, so a reader
+// order: the epoch is advanced before the entries are removed, so a reader
 // parked between its capture and its admission cannot slip an admission in
 // behind the removal.
 //
@@ -340,7 +340,7 @@ func TestHotCacheDeleteRange_AdvancesTheEpochBeforeRemovingTheEntries(t *testing
 		if name != queue {
 			return
 		}
-		// The lock is HELD here, inside the removal: the epoch must already
+		// The lock is held here, inside the removal: the epoch must already
 		// have been advanced. The field is read directly because the hook
 		// runs on the goroutine that holds the lock, so taking it again would
 		// deadlock.

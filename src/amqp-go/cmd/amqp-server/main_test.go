@@ -22,8 +22,8 @@ import (
 )
 
 func TestVersion_Stamps(t *testing.T) {
-	// Spec 15.12: the assignment below fails to compile if version, commit,
-	// or date is a const — which is exactly the -ldflags -X precondition.
+	// The assignment below fails to compile if version, commit,
+	// or date is a const, which is exactly the -ldflags -X precondition.
 	origV, origC, origD := version, commit, date
 	t.Cleanup(func() { version, commit, date = origV, origC, origD })
 
@@ -219,9 +219,8 @@ func TestAlarmAnnotation(t *testing.T) {
 }
 
 func TestShutdownServer_Fallback(t *testing.T) {
-	// The concrete Server in this worktree has no Shutdown(ctx) yet (WS-B
-	// seam); shutdownServer must compile and fall back to Stop. The interface
-	// assertion is the merge point.
+	// shutdownWith runs the given shutdown function with the context and
+	// reports its error.
 	var called bool
 	err := shutdownWith(context.Background(), func(context.Context) error {
 		called = true
@@ -251,7 +250,7 @@ func TestMetricsScrapeFunc(t *testing.T) {
 }
 
 // TestMetricsURLFor pins the SPA /metrics link glue: an absolute loopback URL,
-// https when the control plane is TLS, and NO link for a wildcard bind or a
+// https when the control plane is TLS, and no link for a wildcard bind or a
 // missing listener (a non-connectable host must not be advertised).
 func TestMetricsURLFor(t *testing.T) {
 	tcp := func(s string) net.Addr {

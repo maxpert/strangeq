@@ -10,13 +10,30 @@ import (
 	"sync"
 )
 
-// The quota charges file lengths of owned extent and checkpoint artifacts,
-// including unselected files, plus outstanding reservations. It excludes
-// snapshots, manifests, lock files and filesystem allocation overhead.
+// The quota charges the allocated bytes of owned extent files and the lengths
+// of checkpoint artifacts, including unselected files, plus outstanding
+// reservations. It excludes snapshots, manifests, lock files and filesystem
+// allocation overhead.
 type journalSegmentQuota struct {
-	mu          sync.Mutex
-	limit, used int64
-	streams     int64
+	mu            sync.Mutex
+	limit, used   int64
+	streams       int64
+	maintainUntil int64 // unix ns, under mu
+	// extentCounts is each owner's manifest extent count, and extentsHigh
+	// whether any owner is at journalExtentPressureCount. Both are under mu.
+	extentCounts map[*journalSegmentStorage]int
+	extentsHigh  bool
+	// bounded is what admitted commands may still add to the journal:
+	// charged at admission, released once their append returned.
+	bounded int64
+	// inbound is what admitted peer appends may still add, charged and
+	// released the same way. It counts against the peer-append refusal and
+	// snapshot staging lines only: the leaders that sent those appends
+	// already debited them from this node's reported room.
+	inbound int64
+	// boundedTrace is a test seam. It sees each decision with the state it
+	// was made on: 'g' grant, 'x' refusal, 'f' release.
+	boundedTrace func(kind byte, used, bounded, n int64)
 }
 
 func inventoryJournalSegmentArtifacts(dir string, quota *journalSegmentQuota) (map[string]int64, error) {
@@ -46,9 +63,16 @@ func inventoryJournalSegmentArtifacts(dir string, quota *journalSegmentQuota) (m
 			if !info.Mode().IsRegular() || info.Size() < 0 || info.Size() > math.MaxInt64-quota.used {
 				return nil, fmt.Errorf("%w: invalid retained journal artifact %s", errJournalCorrupt, name)
 			}
+			charge := info.Size()
+			if _, isExtent := journalExtentID(name); isExtent {
+				// A punched extent keeps its length but not its blocks.
+				if charge, err = allocatedExtentBytes(filepath.Join(dir, name)); err != nil {
+					return nil, err
+				}
+			}
 			if owned {
-				quota.used += info.Size()
-				artifacts[name] = info.Size()
+				quota.used += charge
+				artifacts[name] = charge
 			} else {
 				// Temporary authority publications are collected but uncharged.
 				artifacts[name] = 0
@@ -81,6 +105,9 @@ func (s *journalSegmentStorage) collectUnselected(manifest journalSegmentManifes
 	for name, size := range artifacts {
 		if err := os.Remove(filepath.Join(s.dir, name)); err != nil {
 			return fmt.Errorf("remove unselected journal file %s: %w", name, err)
+		}
+		if id, ok := journalExtentID(name); ok {
+			delete(s.extentCharges, id)
 		}
 		reclaimed += size
 	}

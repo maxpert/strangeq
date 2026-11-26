@@ -1,9 +1,9 @@
 package storage
 
-// TASK 2 — the delivery-path classification counters, and the durability guard
-// that a message served from the hot cache is STILL backed by its WAL record.
+// The delivery-path classification counters, and the durability guard
+// that a message served from the hot cache is still backed by its WAL record.
 //
-// The counters must classify DELIVERIES, not reads in general: exactly one of
+// The counters must classify deliveries, not reads in general: exactly one of
 // hit / cold-read per GetMessageForDelivery, and the cold path reports the
 // positional reads it issued. The hot-hit ratio the benchmark gates on is
 // hits / (hits + cold_reads).
@@ -35,7 +35,7 @@ func TestDeliveryCacheStats_ClassifyHitAndCold(t *testing.T) {
 	}
 	require.NoError(t, ds.StoreMessage(queue, msg))
 
-	// The publish admitted the message; its delivery is a HIT.
+	// The publish admitted the message; its delivery is a hit.
 	beforeHits, beforeCold, beforePreads := ds.DeliveryCacheStats()
 	got, err := ds.GetMessageForDelivery(queue, tag)
 	require.NoError(t, err)
@@ -45,7 +45,7 @@ func TestDeliveryCacheStats_ClassifyHitAndCold(t *testing.T) {
 	require.Equal(t, beforeCold, cold, "a hit is not a cold read")
 	require.Equal(t, beforePreads, preads, "a hit issues no positional reads")
 
-	// Evict it: the next delivery must read the WAL and be classified COLD,
+	// Evict it: the next delivery must read the WAL and be classified cold,
 	// with its two positional reads (header + payload) recorded.
 	require.True(t, ds.hot.Delete(queue, tag))
 	got, err = ds.GetMessageForDelivery(queue, tag)
@@ -58,8 +58,8 @@ func TestDeliveryCacheStats_ClassifyHitAndCold(t *testing.T) {
 }
 
 // TestHotCacheDelivery_MessageStillRecoversFromWALAfterRestart is the
-// durability guard for the hot-cache fix: a message delivered from the hot
-// cache is NOT acknowledged, so its WAL record must still be the recovery
+// durability guard for the hot cache: a message delivered from the hot
+// cache is not acknowledged, so its WAL record must still be the recovery
 // source after the process ends and the store is reopened on the same
 // directory.
 func TestHotCacheDelivery_MessageStillRecoversFromWALAfterRestart(t *testing.T) {

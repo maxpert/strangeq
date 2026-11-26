@@ -27,14 +27,14 @@ func createTestBroker(t testing.TB) (*StorageBroker, func()) {
 	broker := NewStorageBroker(store, engineConfig)
 
 	cleanup := func() {
-		// Stop per-queue background goroutines (the SQ-9 TTL/x-expires reaper)
-		// and WAIT for them to exit BEFORE closing storage, so a reaper mid-sweep
+		// Stop per-queue background goroutines (the TTL/x-expires reaper)
+		// and wait for them to exit before closing storage, so a reaper mid-sweep
 		// never touches a torn-down store (a data race under -race). No-op for
 		// tests that declare no TTL/x-expires queues.
 		broker.Close()
 		// Close the storage (rings, metadata store, offset store, WAL,
 		// segments) so tests and benchmarks don't leak the storage goroutine
-		// sets. Benchmark N-escalation used to leak one full WAL+segment
+		// sets. Benchmark N-escalation would otherwise leak one full WAL+segment
 		// goroutine set per escalation run.
 		_ = store.Close()
 	}
@@ -314,7 +314,7 @@ func TestHeadersExchangeRouting(t *testing.T) {
 	err = broker.storage.StoreBinding("headers.queue1", "test.headers", "", binding1Args)
 	require.NoError(t, err)
 
-	// queue2: requires header1=value1 AND header2=value2 (implicit all mode)
+	// queue2: requires header1=value1 and header2=value2 (implicit all mode)
 	binding2Args := map[string]interface{}{
 		"header1": "value1",
 		"header2": "value2",
@@ -475,9 +475,9 @@ func TestDefaultExchangeRouting(t *testing.T) {
 // TestMatchTopicPattern tests the topic exchange pattern matcher directly,
 // covering * (exactly one word) and # (zero or more words) wildcards per
 // AMQP 0.9.1.
-// TestMatchTopicPattern is kept as an alias: WS-D §9.4 superseded its table
+// TestMatchTopicPattern is kept as an alias: its table is superseded
 // with the 74-row golden semantics table (topicSemanticsRows), which includes
-// every row this test used to carry plus the trailing-dot defect class. The
+// every row this test carried plus the trailing-dot defect class. The
 // iterative matcher (broker/topic_match.go) is what runs either way.
 func TestMatchTopicPattern(t *testing.T) {
 	TestTopic_Matching_SemanticsTable(t)
@@ -513,21 +513,21 @@ func TestMatchHeaders(t *testing.T) {
 		{"any: single header match", map[string]interface{}{"x-match": "any", "h1": "v1"}, map[string]interface{}{"h1": "v1"}, true},
 
 		{"xmatch only all matches nonempty", map[string]interface{}{"x-match": "all"}, map[string]interface{}{"h1": "v1"}, true},
-		// WS-D §10 (R9 match_any([]) = false): x-match "any" with zero keys
-		// matches NOTHING, even a nonempty header set.
+		// (match_any([]) = false): x-match "any" with zero keys
+		// matches nothing, even a nonempty header set.
 		{"xmatch only any matches nonempty", map[string]interface{}{"x-match": "any"}, map[string]interface{}{"h1": "v1"}, false},
 		{"xmatch only all matches nil headers", map[string]interface{}{"x-match": "all"}, nil, true},
 		{"xmatch only any matches nil headers", map[string]interface{}{"x-match": "any"}, nil, false},
 		{"xmatch only matches empty headers", map[string]interface{}{"x-match": "all"}, map[string]interface{}{}, true},
 
-		// WS-D §10 (R9 match_all([]) = true): a nil/empty binding is mode
-		// "all" with zero keys, so it matches EVERY message.
+		// (match_all([]) = true): a nil/empty binding is mode
+		// "all" with zero keys, so it matches every message.
 		{"nil binding matches everything", nil, map[string]interface{}{"h1": "v1"}, true},
 		{"empty binding matches everything", map[string]interface{}{}, map[string]interface{}{"h1": "v1"}, true},
 
 		{"int32 equal", map[string]interface{}{"n": int32(5)}, map[string]interface{}{"n": int32(5)}, true},
 		{"int64 equal", map[string]interface{}{"n": int64(5)}, map[string]interface{}{"n": int64(5)}, true},
-		// WS-D §10 (R9 untyped terms): integer widths compare by value.
+		// (untyped terms): integer widths compare by value.
 		{"int32 vs int64 equal by value", map[string]interface{}{"n": int32(5)}, map[string]interface{}{"n": int64(5)}, true},
 		{"string vs int not equal", map[string]interface{}{"n": "5"}, map[string]interface{}{"n": 5}, false},
 	}

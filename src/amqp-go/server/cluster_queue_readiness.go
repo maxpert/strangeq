@@ -22,3 +22,7 @@ func (m *ClusterMachine) CaptureAssignmentReplica(request clusterqueue.Assignmen
 func (m *ClusterMachine) CaptureLocalAssignmentPage(request clusterqueue.AssignmentRequest, allowBorrow bool) (func() (*clusterqueue.BorrowedAssignmentPage, error), int, error) {
 	return m.queues.CaptureLocalAssignmentPage(request, allowBorrow)
 }
+
+func (m *ClusterMachine) CaptureBorrowedBodies(data []byte) (func() ([]byte, error), int, error) {
+	return m.queues.CaptureBorrowedBodies(data)
+}

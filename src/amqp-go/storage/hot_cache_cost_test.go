@@ -1,18 +1,18 @@
 package storage
 
-// THE COST OF THE DURABILITY GATE AND THE PER-TAG SHARD LOCK, IN ISOLATION.
+// The cost of the durability gate and the per-tag shard lock, in isolation.
 //
-// These are FOCUSED micro-benchmarks for the two pieces the fixes add to the
-// hot paths. They touch no WAL, no disk and no network: they measure the hot
+// These are focused micro-benchmarks for the two pieces on the hot paths.
+// They touch no WAL, no disk and no network: they measure the hot
 // cache's operations and the per-tag lock in isolation, so the cost of each
-// addition can be read directly.
+// piece can be read directly.
 //
-//   - THE DURABILITY GATE: the hot cache's Get checks the entry's durability
+//   - The durability gate: the hot cache's Get checks the entry's durability
 //     flag before serving it (an atomic load), and the publish path's
 //     admission is split into "admit, not durable" (the WAL write) and "mark
 //     durable" (the completion, lock-free).
-//   - THE PER-TAG SHARD LOCK: the delivery reader's (acknowledgement re-check
-//     + admission) and the acknowledgement path's removal take the SAME
+//   - The per-tag shard lock: the delivery reader's (acknowledgement re-check
+//     + admission) and the acknowledgement path's removal take the same
 //     per-tag lock, which is what closes the acknowledgement/admission
 //     window.
 
@@ -38,7 +38,7 @@ func benchHotMsg(tag uint64) *protocol.Message {
 }
 
 // BenchmarkHotCacheGetHotHit measures the hot-hit read: the delivery path's
-// first step. The durability gate adds ONE atomic load to it.
+// first step. The durability gate adds one atomic load to it.
 func BenchmarkHotCacheGetHotHit(b *testing.B) {
 	c := newHotCache(64<<20, 256<<20)
 	const q = "bench-q"
@@ -54,7 +54,7 @@ func BenchmarkHotCacheGetHotHit(b *testing.B) {
 }
 
 // BenchmarkHotCacheGetNotDurable measures the read of an entry that is
-// resident but NOT yet durable — the shape the hot-hit path now has to
+// resident but not yet durable, the shape the hot-hit path has to
 // refuse. It is the read a delivery would do if it raced the fdatasync.
 func BenchmarkHotCacheGetNotDurable(b *testing.B) {
 	c := newHotCache(64<<20, 256<<20)
@@ -71,8 +71,8 @@ func BenchmarkHotCacheGetNotDurable(b *testing.B) {
 }
 
 // BenchmarkHotCacheAdmissionAndDurabilityPoint measures the publish path's
-// two halves: the write-side admission (which creates a NOT-yet-durable
-// entry) and the durability point (which marks it durable, LOCK-FREE).
+// two halves: the write-side admission (which creates a not-yet-durable
+// entry) and the durability point (which marks it durable, lock-free).
 func BenchmarkHotCacheAdmissionAndDurabilityPoint(b *testing.B) {
 	c := newHotCache(64<<20, 256<<20)
 	const q = "bench-q"
@@ -137,9 +137,9 @@ func BenchmarkPerTagShardLockContended(b *testing.B) {
 // BenchmarkDeleteMessageAckPath measures the acknowledgement path's storage
 // work: the residency probe, the removal and the per-tag shard lock.
 //
-// IT CALLS THE PRODUCTION DeleteMessage, with a storage that has no WAL and
-// no segment tier, so the measurement is the fix's cost and NOT the WAL
-// acknowledgement's I/O.
+// It calls the production DeleteMessage, with a storage that has no WAL and
+// no segment tier, so the measurement is the cost of the lock and the hot
+// cache and not the WAL acknowledgement's I/O.
 func BenchmarkDeleteMessageAckPath(b *testing.B) {
 	c := newHotCache(64<<20, 256<<20)
 	ds := &StorageEngine{hot: c}
@@ -160,8 +160,8 @@ func BenchmarkDeleteMessageAckPath(b *testing.B) {
 // admission) atomic with the acknowledgement) plus the hot-cache admission
 // itself.
 //
-// IT IS THE "BEFORE" SHAPE of the admission: the epoch capture and the
-// epoch/incarnation validation did not exist yet. The shape WITH them is
+// It is the shape of the admission without the epoch: no epoch capture and no
+// epoch/incarnation validation. The shape with them is
 // BenchmarkDeliveryAdmissionPathWithEpoch below, so the two are directly
 // comparable.
 func BenchmarkDeliveryAdmissionPath(b *testing.B) {
@@ -182,14 +182,13 @@ func BenchmarkDeliveryAdmissionPath(b *testing.B) {
 }
 
 // BenchmarkDeliveryAdmissionPathWithEpoch measures the delivery reader's
-// admission WITH the admission epoch: the CAPTURE (before the cold read) and
-// the VALIDATION (the incarnation and the epoch, under the queue's lock,
+// admission with the admission epoch: the capture (before the cold read) and
+// the validation (the incarnation and the epoch, under the queue's lock,
 // with the admission).
 //
-// IT IS THE "AFTER" SHAPE. The delta against BenchmarkDeliveryAdmissionPath
-// is the whole cost of the fix: one extra queue-lock acquisition for the
-// capture, one sync.Map load for the incarnation check and one uint64
-// compare for the epoch check.
+// The delta against BenchmarkDeliveryAdmissionPath is the whole cost of the
+// epoch: one extra queue-lock acquisition for the capture, one sync.Map load
+// for the incarnation check and one uint64 compare for the epoch check.
 func BenchmarkDeliveryAdmissionPathWithEpoch(b *testing.B) {
 	c := newHotCache(64<<20, 256<<20)
 	ds := &StorageEngine{hot: c}
@@ -199,7 +198,7 @@ func BenchmarkDeliveryAdmissionPathWithEpoch(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		tag := uint64(i + 1)
 		m := benchHotMsg(tag)
-		// THE CAPTURE: it happens BEFORE the cold read, outside the shard
+		// The capture: it happens before the cold read, outside the shard
 		// lock.
 		epoch, hotQueue := c.captureAdmission(q)
 		mu := &coldRemovalShards[tag&63]
@@ -213,7 +212,7 @@ func BenchmarkDeliveryAdmissionPathWithEpoch(b *testing.B) {
 }
 
 // BenchmarkAdmissionEpochCapture measures the capture alone: one queue-lock
-// acquisition and one uint64 read. It is the part of the fix that runs OUTSIDE
+// acquisition and one uint64 read. It is the part of the epoch that runs outside
 // the delivery reader's critical section.
 func BenchmarkAdmissionEpochCapture(b *testing.B) {
 	c := newHotCache(64<<20, 256<<20)
@@ -227,9 +226,9 @@ func BenchmarkAdmissionEpochCapture(b *testing.B) {
 	}
 }
 
-// deleteRangeWithoutEpoch is the PRE-CHANGE range removal, kept here as the
-// benchmark's control: it is the same removal WITHOUT the admission-epoch
-// increment, so the two benchmarks differ by exactly that increment.
+// deleteRangeWithoutEpoch is the range removal without the admission-epoch
+// increment, kept here as the benchmark's control: the two benchmarks differ by
+// exactly that increment.
 func deleteRangeWithoutEpoch(c *hotCache, queue string, minTag, maxTag uint64) int {
 	if minTag > maxTag {
 		return 0
@@ -256,7 +255,7 @@ func deleteRangeWithoutEpoch(c *hotCache, queue string, minTag, maxTag uint64) i
 }
 
 // BenchmarkDeleteRangeAdmissionEpoch measures the range removal with and
-// without the admission-epoch increment. The increment is ONE add under a
+// without the admission-epoch increment. The increment is one add under a
 // lock the removal already holds, so the two shapes must measure the same.
 func BenchmarkDeleteRangeAdmissionEpoch(b *testing.B) {
 	const q = "bench-q"

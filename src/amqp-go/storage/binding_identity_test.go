@@ -10,16 +10,15 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// Step 7 D — the binding filename carried the queue-name tier's non-injective
-// join, unfixed, one function away from the encoder that fixes it.
+// The binding filename's join must be injective.
 //
-// makeBindingFilename mapped each component's unsafe bytes onto "_" while using
-// a bare "_" as the JOIN separator, and never escaped a "_" already inside a
-// component. StoreBinding writes with no occupancy check, so two distinct
-// triples landing on one filename meant the second declare silently overwrote
-// the first. ListBindings — which LoadAllMetadata calls at boot — then saw only
-// the survivor, so the loss became permanent at the next restart with no error
-// anywhere.
+// An encoding that maps each component's unsafe bytes onto "_", joins with a
+// bare "_" and never escapes a "_" already inside a component is not
+// injective. StoreBinding writes with no occupancy check, so two distinct
+// triples landing on one filename means the second declare silently
+// overwrites the first. ListBindings, which LoadAllMetadata calls at boot,
+// then sees only the survivor, so the loss becomes permanent at the next
+// restart with no error anywhere.
 //
 // The assertions below are written at the store's own API (declare every
 // triple, then list them back) rather than against makeBindingFilename's
@@ -30,21 +29,19 @@ import (
 // bindingTriple is one (queue, exchange, routing key) identity.
 type bindingTriple struct{ queue, exchange, routingKey string }
 
-// collidingBindingTriples is the adversarial corpus for the JOIN. Every pair
-// that shares a row group collided into ONE filename under the old "_"-joined
-// scheme.
+// collidingBindingTriples is the adversarial corpus for the join. Every pair
+// that shares a row group collides into one filename under the legacy
+// "_"-joined scheme.
 //
-// Every entry here must be a triple the OLD join could actually put on disk.
-// That is not tidiness, it is what makes the collision arm attributable: a
-// mutation restoring the old join has to reach the COLLISION assertion, and a
-// triple the old join cannot write fails at DECLARE instead, aborting the test
-// before any collision is measured — a red proving nothing about the predicate
-// under proof. The entries the old join could not write live in
+// Every entry here must be a triple the legacy join could actually put on
+// disk. That keeps the collision arm attributable: a triple the legacy join
+// cannot write fails at declare instead, aborting the test before any
+// collision is measured. The entries the legacy join could not write live in
 // unwritableUnderTheOldJoinTriples, and the property is asserted at runtime by
 // TestCollidingBindingTriples_AreWritableUnderTheOldJoin rather than trusted.
 func collidingBindingTriples() []bindingTriple {
 	return []bindingTriple{
-		// The join ambiguity, with NO adversarial characters at all — this pair
+		// The join ambiguity, with no adversarial characters at all: this pair
 		// is two ordinary AMQP declarations a real deployment could make.
 		{"orders_us", "east", "orders.created"},
 		{"orders", "us_east", "orders.created"},
@@ -56,7 +53,7 @@ func collidingBindingTriples() []bindingTriple {
 		{"a_b_c", "d", "e"},
 
 		// Characters the old safe() folded onto "_", which collapsed them onto
-		// each other AND onto a literal "_".
+		// each other and onto a literal "_".
 		{"x/y", "e", "k"},
 		{"x\\y", "e", "k"},
 		{"x:y", "e", "k"},
@@ -80,8 +77,8 @@ func collidingBindingTriples() []bindingTriple {
 	}
 }
 
-// unwritableUnderTheOldJoinTriples are the corpus entries the OLD join could
-// not put on disk at all — it folded eight punctuation bytes but not NUL, and
+// unwritableUnderTheOldJoinTriples are the corpus entries the legacy join could
+// not put on disk at all: it folded eight punctuation bytes but not NUL, and
 // bounded nothing. They are held apart from collidingBindingTriples for the
 // attribution reason stated there, and they are declared and round-tripped by
 // TestBindingPath_NamesTheOldJoinCouldNotWrite, so nothing is dropped.
@@ -90,8 +87,8 @@ func unwritableUnderTheOldJoinTriples() []bindingTriple {
 		// A byte no filesystem accepts in a name.
 		{"nul\x00byte", "e", "k"},
 
-		// Length: three legal 255-byte AMQP shortstrs. The old join produced a
-		// ~772-byte name and failed ENAMETOOLONG on APFS and ext4.
+		// Length: three legal 255-byte AMQP shortstrs. The legacy join yields a
+		// ~772-byte name, which fails with ENAMETOOLONG on APFS and ext4.
 		{strings.Repeat("q", 255), strings.Repeat("e", 255), strings.Repeat("k", 255)},
 		{strings.Repeat("q", 255), strings.Repeat("e", 255), strings.Repeat("z", 255)},
 	}
@@ -102,11 +99,11 @@ func unwritableUnderTheOldJoinTriples() []bindingTriple {
 // not fold NUL, so it spells names the filesystem rejects.
 //
 // This arithmetic deliberately lives in the test rather than in production.
-// removeLegacySlot used to carry it as a guard so it could tell "nothing to
-// clean" from "cleanup failed"; identity verification subsumed that, and a
-// failed read of an impossible path is now simply "not ours". The property is
-// still needed HERE, because it is what keeps the collision corpus attributable
-// — but it is a fact about this test's corpus, not a rule production obeys.
+// removeLegacySlot doesn't need it as a guard: identity verification tells
+// "nothing to clean" from "cleanup failed", and a failed read of an impossible
+// path is simply "not ours". The property is needed here because it keeps the
+// collision corpus attributable, but it is a fact about this test's corpus,
+// not a rule production obeys.
 func oldJoinCouldWrite(filename string) bool {
 	return len(filename)+len(TempFileExtension) <= 255 &&
 		!strings.ContainsRune(filename, 0)
@@ -118,14 +115,14 @@ func oldJoinCouldWrite(filename string) bool {
 //
 // Both halves are checked: a corpus entry that the old join could not write
 // would silently retire the collision arm, and an entry in the other list that
-// the old join COULD write belongs in the corpus rather than off to the side.
+// the old join could write belongs in the corpus rather than off to the side.
 func TestCollidingBindingTriples_AreWritableUnderTheOldJoin(t *testing.T) {
 	for _, tr := range collidingBindingTriples() {
 		name := legacyBindingFilename(tr.queue, tr.exchange, tr.routingKey)
 		require.True(t, oldJoinCouldWrite(name),
 			"ATTRIBUTION: corpus triple (queue=%q exchange=%q key=%q) spells a %d-byte legacy "+
-				"name the old join could not write, so a mutation restoring that join fails this "+
-				"triple's DECLARE and the COLLISION assertion never runs — move it to "+
+				"name the old join could not write, so a change restoring that join fails this "+
+				"triple's DECLARE and the COLLISION assertion never runs; move it to "+
 				"unwritableUnderTheOldJoinTriples", tr.queue, tr.exchange, tr.routingKey, len(name))
 	}
 
@@ -139,9 +136,9 @@ func TestCollidingBindingTriples_AreWritableUnderTheOldJoin(t *testing.T) {
 }
 
 // TestBindingPath_NamesTheOldJoinCouldNotWrite covers the entries held out of
-// the collision corpus. The property is the same — declare it, get it back as
-// itself — but these are the names the old join FAILED on rather than collided
-// on, so their gate is that they now persist at all.
+// the collision corpus. The property is the same (declare it, get it back as
+// itself), but these are the names the old join failed on rather than collided
+// on, so their gate is that they persist at all.
 func TestBindingPath_NamesTheOldJoinCouldNotWrite(t *testing.T) {
 	dataDir, canaryDir := canaryTree(t)
 	pm, err := NewPersistentMetadataStore(dataDir)
@@ -183,7 +180,7 @@ func TestBindingPath_NamesTheOldJoinCouldNotWrite(t *testing.T) {
 
 // TestBindingPath_DistinctTriplesNeverShareAFile is the collision gate. Each
 // triple is declared, then every one must come back from ListBindings as
-// itself. A collision presents as a MISSING triple, because the colliding
+// itself. A collision presents as a missing triple, because the colliding
 // declare overwrote its file.
 func TestBindingPath_DistinctTriplesNeverShareAFile(t *testing.T) {
 	dataDir, canaryDir := canaryTree(t)
@@ -192,7 +189,7 @@ func TestBindingPath_DistinctTriplesNeverShareAFile(t *testing.T) {
 
 	triples := collidingBindingTriples()
 
-	// PREMISE: the corpus must actually contain colliding pairs, or this test
+	// Premise: the corpus must actually contain colliding pairs, or this test
 	// asserts nothing. Assert it at runtime rather than trusting the table.
 	require.Greater(t, len(triples), 1, "PREMISE: corpus must hold more than one triple")
 
@@ -218,7 +215,7 @@ func TestBindingPath_DistinctTriplesNeverShareAFile(t *testing.T) {
 
 	for _, tr := range triples {
 		require.Equal(t, 1, seen[tr],
-			"COLLISION: binding (queue=%q exchange=%q key=%q) came back %d times, want exactly 1 — "+
+			"COLLISION: binding (queue=%q exchange=%q key=%q) came back %d times, want exactly 1; "+
 				"another triple's declare overwrote its file, and LoadAllMetadata would lose it at boot",
 			tr.queue, tr.exchange, tr.routingKey, seen[tr])
 	}
@@ -275,7 +272,7 @@ func TestExchangeBindingPath_DistinctTriplesNeverShareAFile(t *testing.T) {
 	}
 }
 
-// TestBindingPath_OrdinaryNamesKeepTheirExistingFile is the N-1 compatibility
+// TestBindingPath_OrdinaryNamesKeepTheirExistingFile is the compatibility
 // boundary. Changing a filename encoding orphans whatever the old build wrote,
 // so the new encoding must be a no-op for exactly the components the old join
 // was already unambiguous for: literal, and containing no "_". A binding
@@ -292,7 +289,7 @@ func TestBindingPath_OrdinaryNamesKeepTheirExistingFile(t *testing.T) {
 		got := makeBindingFilename(tr.queue, tr.exchange, tr.routingKey)
 		want := tr.queue + "_" + tr.exchange + "_" + tr.routingKey + FileExtension
 		require.Equal(t, want, got,
-			"N-1 BOUNDARY: (queue=%q exchange=%q key=%q) changed spelling, so a binding the "+
+			"COMPATIBILITY BOUNDARY: (queue=%q exchange=%q key=%q) changed spelling, so a binding the "+
 				"previous build wrote is orphaned on upgrade", tr.queue, tr.exchange, tr.routingKey)
 	}
 }
@@ -343,22 +340,22 @@ func TestBindingCacheKey_DistinctTriplesNeverShareAKey(t *testing.T) {
 // gate for changing a filename encoding.
 //
 // DeleteBinding builds the filename from the triple and swallows IsNotExist. So
-// on its own, a new encoding turns unbind into a SILENT NO-OP for every binding
+// on its own, a new encoding turns unbind into a silent no-op for every binding
 // the previous build spelled differently: os.Remove misses, the error is
 // swallowed, DeleteBinding reports success, and ListBindings keeps returning the
 // binding across every subsequent restart. An unbind that reports success and
 // does nothing is worse than one that fails loudly.
 //
-// The fallback resolves by identity — the record names its owner, the filename
-// is only a slot — so this test parks a record in a slot DeleteBinding does not
-// compute and requires unbind to find it.
+// The fallback resolves by identity: the record names its owner and the
+// filename is only a slot, so this test parks a record in a slot
+// DeleteBinding does not compute and requires unbind to find it.
 func TestBindingPath_UnbindFindsARecordWrittenUnderTheOldSpelling(t *testing.T) {
 	dataDir, _ := canaryTree(t)
 	pm, err := NewPersistentMetadataStore(dataDir)
 	require.NoError(t, err)
 
 	// A triple whose components contain "_", so the new encoding and the old
-	// one disagree — which is exactly the population at risk.
+	// one disagree: exactly the population at risk.
 	const q, ex, rk = "a_b", "c", "d"
 	require.NoError(t, pm.StoreBinding(q, ex, rk, map[string]interface{}{"n": 1}))
 
@@ -366,15 +363,13 @@ func TestBindingPath_UnbindFindsARecordWrittenUnderTheOldSpelling(t *testing.T) 
 	files := filesUnder(t, dir)
 	require.Len(t, files, 1, "fixture must produce exactly one binding file, got %v", files)
 
-	// A slot derived from the canonical name at runtime, NOT the literal old
+	// A slot derived from the canonical name at runtime, not the literal old
 	// spelling. Asserting "the old and new spellings differ" would be a premise
-	// measuring the encoding this change alters — it reads one way on a fixed
-	// tree and another on a broken one, which makes it an outcome assertion
-	// wearing a premise's clothes, and it reddens on any mutation that touches
-	// the encoder rather than on the fallback under proof.
+	// measuring the encoding itself, so it would hold or fail depending on the
+	// encoder rather than on the fallback under proof.
 	//
 	// What the fallback actually promises is wider than the old spelling:
-	// identity resolves from ANY slot, because the record names its owner. So
+	// identity resolves from any slot, because the record names its owner. So
 	// that is what gets exercised, and the premise below holds under every
 	// encoding.
 	foreign := "slot-an-older-build-chose-" + files[0]
@@ -389,26 +384,26 @@ func TestBindingPath_UnbindFindsARecordWrittenUnderTheOldSpelling(t *testing.T) 
 	require.NoError(t, err)
 	require.Empty(t, got,
 		"SILENT NO-OP UNBIND: a binding written under the previous build's filename survived "+
-			"DeleteBinding, which returned success — it will come back at every restart")
+			"DeleteBinding, which returned success; it will come back at every restart")
 }
 
-// TestBindingPath_RedeclareAfterUpgradeRetiresTheOldSpellingsFile is the STORE
+// TestBindingPath_RedeclareAfterUpgradeRetiresTheOldSpellingsFile is the store
 // side of the same upgrade event the unbind test covers, and it is reached by
 // the ordinary sequence: an older build binds a triple, the broker is upgraded,
 // and a client re-declares that same binding.
 //
 // StoreBinding writes under the current spelling without looking for the old
-// one, and ListBindings does not dedupe by identity — it appends every file
-// that decodes — so the directory ends up holding TWO files for one triple.
+// one, and ListBindings does not dedupe by identity: it appends every file
+// that decodes, so the directory ends up holding two files for one triple.
 //
 // That is not a double delivery. The routing path dedupes by queue name before
 // enqueuing, so a duplicate changes no message's fate. The harm is on the
-// delete side: DeleteBinding removes the CURRENT filename first and only falls
+// delete side: DeleteBinding removes the current filename first and only falls
 // back to the identity scan when that returns IsNotExist, so with both files
 // present the legacy twin is never looked for. Unbind returns success, the
 // binding is still returned by ListBindings on this run and after every
 // restart, and messages keep routing to a queue the client unbound. The last
-// assertion here is the one that measures that, and it is why this is a
+// assertion here is the one that measures that, and it is what makes this a
 // routing-correctness defect rather than a boot artifact.
 func TestBindingPath_RedeclareAfterUpgradeRetiresTheOldSpellingsFile(t *testing.T) {
 	dataDir, _ := canaryTree(t)
@@ -434,7 +429,7 @@ func TestBindingPath_RedeclareAfterUpgradeRetiresTheOldSpellingsFile(t *testing.
 	require.NoError(t, pm.StoreBinding(q, ex, rk, map[string]interface{}{"n": 2}))
 
 	require.Len(t, filesUnder(t, dir), 1,
-		"DUPLICATE: re-declaring a binding an older build wrote left %v on disk — two files "+
+		"DUPLICATE: re-declaring a binding an older build wrote left %v on disk; two files "+
 			"decoding to one triple", filesUnder(t, dir))
 
 	got, err := pm.ListBindings()
@@ -447,7 +442,7 @@ func TestBindingPath_RedeclareAfterUpgradeRetiresTheOldSpellingsFile(t *testing.
 	got, err = pm.ListBindings()
 	require.NoError(t, err)
 	require.Empty(t, got,
-		"SILENT NO-OP UNBIND: DeleteBinding reported success and the binding is still here — "+
+		"SILENT NO-OP UNBIND: DeleteBinding reported success and the binding is still here; "+
 			"it survives this run and every restart, and the routing path keeps delivering to a "+
 			"queue the client unbound")
 }
@@ -512,25 +507,25 @@ func TestBindingPath_EveryDeclaredTripleIsOnDiskExactlyOnce(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// The cross-triple eviction class. removeLegacySlot's first version unlinked
-// the legacy slot on the strength of its NAME, and one triple's legacy name can
-// equal a DIFFERENT triple's current name — so declaring one ordinary binding
-// destroyed another one that was already live.
+// The cross-triple eviction class. removeLegacySlot must not unlink the legacy
+// slot on the strength of its name: one triple's legacy name can equal a
+// different triple's current name, so declaring one ordinary binding would
+// destroy another one that was already live.
 //
-// The tests above could not see it: every one of them declares a set of
+// The tests above cannot see that: every one of them declares a set of
 // triples and asks whether they all came back. That detects a write landing in
 // the wrong place. It cannot detect a write that lands correctly and takes a
-// BYSTANDER with it, because a corpus of well-formed singletons has no
+// bystander with it, because a corpus of well-formed singletons has no
 // bystander in it. These fixtures supply the decoy.
 // ---------------------------------------------------------------------------
 
 // legacyFoldedBytes are the eight characters the pre-injective-join encoder
 // mapped onto "_". Each one, alone in a component, makes that component's
-// legacy spelling "_" — which is exactly what filenameComponent emits for an
-// EMPTY component, and that is the collision.
+// legacy spelling "_", which is exactly what filenameComponent emits for an
+// empty component. That is the collision.
 var legacyFoldedBytes = []string{"/", "\\", ":", "*", "?", "<", ">", "|"}
 
-// evictionPair is a live binding and the ordinary declare that used to delete
+// evictionPair is a live binding and the ordinary declare that would delete
 // it: `victim` is stored first, then `attacker`, whose legacy spelling names
 // the victim's file.
 type evictionPair struct {
@@ -539,7 +534,7 @@ type evictionPair struct {
 }
 
 // crossTripleEvictionPairs enumerates the class rather than the one instance
-// review found. Every folded byte, in every one of the three join positions,
+// found originally. Every folded byte, in every one of the three join positions,
 // plus a hex-tail case that involves no empty component at all.
 func crossTripleEvictionPairs() []evictionPair {
 	var pairs []evictionPair
@@ -563,9 +558,9 @@ func crossTripleEvictionPairs() []evictionPair {
 	}
 
 	// No empty component anywhere: the fold turns ":" into "_", leaving
-	// "_615f62" — byte-identical to the "_"+hex escape filenameComponent emits
+	// "_615f62", byte-identical to the "_"+hex escape filenameComponent emits
 	// for "a_b". Held separately because the empty-component cases would all
-	// pass a fix that only special-cased "".
+	// pass an implementation that only special-cased "".
 	pairs = append(pairs, evictionPair{
 		victim:   bindingTriple{"a_b", "ex", "key"},
 		attacker: bindingTriple{":615f62", "ex", "key"},
@@ -583,9 +578,9 @@ func TestBindingPath_DeclaringOneBindingNeverEvictsAnother(t *testing.T) {
 			pm, err := NewPersistentMetadataStore(dataDir)
 			require.NoError(t, err)
 
-			// PREMISE: the pair must actually collide, or this case proves
+			// Premise: the pair must actually collide, or this case proves
 			// nothing. Asserted from the two production encoders, which is
-			// invariant under the fix — verification changes which file is
+			// invariant under verification: verification changes which file is
 			// unlinked, never what either encoder spells.
 			require.Equal(t,
 				makeBindingFilename(p.victim.queue, p.victim.exchange, p.victim.routingKey),
@@ -609,7 +604,7 @@ func TestBindingPath_DeclaringOneBindingNeverEvictsAnother(t *testing.T) {
 			}
 			require.True(t, seen[p.victim],
 				"EVICTED: declaring (queue=%q exchange=%q key=%q) destroyed the live binding "+
-					"(queue=%q exchange=%q key=%q) — %s. Two ordinary AMQP declares, no upgrade, "+
+					"(queue=%q exchange=%q key=%q); %s. Two ordinary AMQP declares, no upgrade, "+
 					"and the routing path stops delivering to a queue nobody unbound",
 				p.attacker.queue, p.attacker.exchange, p.attacker.routingKey,
 				p.victim.queue, p.victim.exchange, p.victim.routingKey, p.why)
@@ -629,21 +624,17 @@ func TestExchangeBindingPath_DeclaringOneBindingNeverEvictsAnother(t *testing.T)
 			pm, err := NewPersistentMetadataStore(dataDir)
 			require.NoError(t, err)
 
-			// PREMISE, the exchange tier's own — NOT inherited from the queue
+			// Premise, the exchange tier's own, not inherited from the queue
 			// tier's copy above. The corpus is shared but the encoder is not:
 			// crossTripleEvictionPairs collides under makeBindingFilename, and
 			// this test's subject is makeExchangeBindingFilename. Without this
-			// line the case is VACUOUS the moment those two diverge — the pair
+			// line the case is vacuous the moment those two diverge: the pair
 			// stops colliding, no eviction is possible, the two-file assertion
-			// below holds trivially, and it reports PASS. Measured: reverting
-			// the exchange encoder alone left this test green 25/25 while its
-			// precondition was false (review-9 F-6).
+			// below holds trivially, and the test passes.
 			//
-			// That is not hypothetical. The structural repair this tier still
-			// owes — a %escaped/ subdirectory making the namespaces disjoint,
-			// as metadataEscapeDir already does one tier over — changes exactly
-			// this encoder, so the next intentional change here is the one that
-			// would have silently retired the gate.
+			// That divergence is plausible. A %escaped/ subdirectory making the
+			// namespaces disjoint, as metadataEscapeDir already does one tier over,
+			// would change exactly this encoder.
 			require.Equal(t,
 				makeExchangeBindingFilename(p.victim.queue, p.victim.exchange, p.victim.routingKey),
 				legacyBindingFilename(p.attacker.queue, p.attacker.exchange, p.attacker.routingKey),
@@ -659,7 +650,7 @@ func TestExchangeBindingPath_DeclaringOneBindingNeverEvictsAnother(t *testing.T)
 
 			files := filesUnder(t, filepath.Join(dataDir, MetadataDir, ExchangeBindingsDir))
 			require.Len(t, files, 2,
-				"EVICTED: declaring (source=%q dest=%q key=%q) left %v on disk — it destroyed "+
+				"EVICTED: declaring (source=%q dest=%q key=%q) left %v on disk; it destroyed "+
 					"the live exchange binding (source=%q dest=%q key=%q); %s",
 				p.attacker.queue, p.attacker.exchange, p.attacker.routingKey, files,
 				p.victim.queue, p.victim.exchange, p.victim.routingKey, p.why)
@@ -675,9 +666,9 @@ func TestExchangeBindingPath_DeclaringOneBindingNeverEvictsAnother(t *testing.T)
 // leading "_", so a generated component stops being distinguishable from a
 // literal one and the join stops being injective; below 65 it panics. Its
 // sibling metadataEscapedName carries a keep<1 guard for the same shape, but a
-// guard on an unreachable branch is code no mutation can attribute — Step 6's
-// redundant-guard finding. The reachable risk is not a hostile caller, it is
-// someone LOWERING this constant later, and that is what this asserts.
+// guard on an unreachable branch is redundant. The reachable risk is not a
+// hostile caller but someone lowering this constant later, and that is what
+// this asserts.
 func TestBindingComponentBound_KeepsTheEscapePrefix(t *testing.T) {
 	const sha256HexLen = 64
 	require.Greater(t, bindingComponentMaxLen, sha256HexLen+1,

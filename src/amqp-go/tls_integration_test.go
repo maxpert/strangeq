@@ -23,14 +23,14 @@ import (
 )
 
 // ============================================================================
-// A3: End-to-end TLS integration test with real AMQP client
+// End-to-end TLS integration test with real AMQP client
 //
 // Tests the full TLS flow: server starts with TLS → client connects with
 // amqps:// → AMQP handshake over TLS → declare/publish/consume roundtrip.
 // Also tests mutual TLS (client cert required) and TLS + auth simultaneously.
 //
 // AMQP 0.9.1 spec: TLS is an out-of-band transport concern. The AMQP
-// protocol runs on top of TLS unchanged — no protocol-level modifications.
+// protocol runs on top of TLS unchanged, with no protocol-level modifications.
 // RabbitMQ uses port 5671 for AMQPS; clients use amqps:// scheme.
 // ============================================================================
 
@@ -264,7 +264,7 @@ func TestTLSIntegration_MutualAuthWithCert(t *testing.T) {
 	certFile, keyFile, caFile := generateIntegrationTLSCerts(t)
 	startTLSTestServer(t, port, certFile, keyFile, caFile)
 
-	// Client WITH cert — should connect successfully
+	// Client with cert: should connect successfully
 	conn := dialTLSAMQP(t, fmt.Sprintf("amqps://localhost:%s/", port), caFile, certFile, keyFile)
 	defer conn.Close()
 
@@ -286,13 +286,13 @@ func TestTLSIntegration_MutualAuthWithoutCertRejected(t *testing.T) {
 	certFile, keyFile, caFile := generateIntegrationTLSCerts(t)
 	startTLSTestServer(t, port, certFile, keyFile, caFile)
 
-	// Client WITHOUT cert — should be rejected by server
+	// Client without cert: should be rejected by server
 	caPool := loadIntegrationCAPool(t, caFile)
 	tlsCfg := &tls.Config{
 		RootCAs:    caPool,
 		ServerName: "localhost",
 		MinVersion: tls.VersionTLS12,
-		// No Certificates — server should reject
+		// No Certificates: server should reject
 	}
 
 	_, err := amqp.DialTLS(fmt.Sprintf("amqps://localhost:%s/", port), tlsCfg)

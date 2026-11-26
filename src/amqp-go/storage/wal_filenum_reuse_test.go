@@ -1,37 +1,36 @@
 package storage
 
-// R2 — is a WAL fileNum REUSABLE across incarnations?
+// A WAL fileNum is never reused across incarnations.
 //
-// Loop 3 Step 0 recorded "finding A-extra" as DERIVED, not executed:
+// rebuildBootState stores maxNum = the highest stem currently existing, so
+// openNextFile's Add(1) yields maxNum+1. If the highest-numbered file were
+// reclaimed while a lower-numbered one survived, fileNum would regress and the
+// next incarnation would recreate that number, so (fileNum, filePosition),
+// already materialised as offsetLocation, would not be unique across
+// incarnations. That matters for a physical-locator attribution design: if a
+// locator can be re-minted it needs a generation field, and an ack naming a
+// locator could silently cancel a different record than the one it was issued
+// for.
 //
-//	rebuildBootState stores maxNum = the highest stem CURRENTLY EXISTING, so
-//	openNextFile's Add(1) yields maxNum+1. If the highest-numbered file is
-//	reclaimed while a lower-numbered one survives, fileNum regresses and the
-//	next incarnation recreates that number. Therefore (fileNum, filePosition)
-//	— already materialised as offsetLocation — is not unique across
-//	incarnations.
+// These tests decide it by execution rather than by reading. They drive the
+// exact state in question, a lower-numbered file surviving while
+// higher-numbered files are reclaimed, and then ask the two questions it turns
+// on:
 //
-// That claim prices candidate A (physical-locator attribution): if a locator
-// can be re-minted, A needs a generation field and an ack naming a locator can
-// silently cancel a DIFFERENT record than the one it was issued for.
-//
-// These tests exist to decide it by execution rather than by reading. They
-// drive the exact state the finding names — a lower-numbered file surviving
-// while higher-numbered files are reclaimed — and then ask the two questions
-// the finding actually turns on:
 //
 //	Q1  can reclamation ever remove the highest-numbered file on disk?
 //	Q2  does the next incarnation ever open a file number a previous
 //	    incarnation already used?
 //
 // Q2 is the contract. It is stated as "no incarnation reopens a used number"
-// rather than "fileNum is monotone" so that a fix which persisted a counter,
-// or which tombstoned reclaimed stems, would satisfy it just as well as the
-// current derive-from-disk scheme.
+// rather than "fileNum is monotone" so that persisting a counter, or
+// tombstoning reclaimed stems, would satisfy it just as well as the current
+// derive-from-disk scheme.
 //
 // Both tests reuse the incarnation harness in wal_incarnation_reuse_test.go
-// (bootIncarnation / incarnationWALConfig / walFilesOnDisk / waitForAcksApplied),
-// which already pins FileSize small enough that a few hundred records roll.
+// (bootIncarnation / incarnationWALConfig / walFilesOnDisk /
+// waitForAcksApplied), which already pins FileSize small enough that a few
+// hundred records roll.
 
 import (
 	"testing"
@@ -47,7 +46,7 @@ const (
 // walFileNumsOnDisk returns the parsed stem numbers of every WAL file in
 // sharedDir. It parses with the production parser (parseWALFileNum) rather than
 // with a local sscanf, so a change to the filename format cannot leave this
-// test quietly reporting an empty set — which would look exactly like a pass.
+// test quietly reporting an empty set, which would look exactly like a pass.
 func walFileNumsOnDisk(t *testing.T, sharedDir string) map[uint64]bool {
 	t.Helper()
 	out := make(map[uint64]bool)
@@ -75,7 +74,7 @@ func maxOf(nums map[uint64]bool) uint64 {
 // rollAcked writes and acknowledges records for `queue` starting at
 // `firstOffset` until oldFiles holds at least `wantRolls` entries, and returns
 // every offset it wrote. Unlike fillUntilRoll it does not stop at the first
-// roll, because this fixture needs a rolled file whose records are ALL acked
+// roll, because this fixture needs a rolled file whose records are all acked
 // sitting above a rolled file that still holds an unacked record.
 func (in *walIncarnation) rollAcked(queue string, firstOffset uint64, wantRolls int) []uint64 {
 	in.t.Helper()
@@ -103,16 +102,16 @@ func (in *walIncarnation) rollAcked(queue string, firstOffset uint64, wantRolls 
 }
 
 // ---------------------------------------------------------------------------
-// Q1 — can reclamation remove the highest-numbered file on disk?
+// Can reclamation remove the highest-numbered file on disk?
 // ---------------------------------------------------------------------------
 
 // TestWALFileNum_ReclamationNeverRemovesTheHighestNumberedFile drives the state
-// finding A-extra names — a surviving low-numbered file, a reclaimed
-// higher-numbered one — and records whether the HIGHEST number on disk can be
+// in question (a surviving low-numbered file, a reclaimed higher-numbered
+// one) and records whether the highest number on disk can be
 // the one reclaimed.
 //
 // This is the load-bearing half of the finding. A fileNum can only regress if
-// the maximum stem on disk goes DOWN across a shutdown, and rebuildBootState
+// the maximum stem on disk goes down across a shutdown, and rebuildBootState
 // takes its maximum over every *.wal file present, so the question reduces to:
 // is the highest-numbered file ever removable?
 func TestWALFileNum_ReclamationNeverRemovesTheHighestNumberedFile(t *testing.T) {
@@ -135,7 +134,7 @@ func TestWALFileNum_ReclamationNeverRemovesTheHighestNumberedFile(t *testing.T) 
 
 	require.GreaterOrEqual(t, len(before), 3,
 		"PREMISE BROKEN: expected at least three WAL files on disk (a survivor, a fully-acked "+
-			"rolled file, and the active file); got %v. The state finding A-extra describes was "+
+			"rolled file, and the active file); got %v. The state the finding describes was "+
 			"never reached and nothing may be concluded", before)
 	require.True(t, before[activeBefore],
 		"PREMISE BROKEN: the active file number %d is not present on disk (%v)", activeBefore, before)
@@ -171,7 +170,7 @@ func TestWALFileNum_ReclamationNeverRemovesTheHighestNumberedFile(t *testing.T) 
 		"FILENUM CAN REGRESS: reclamation removed the highest-numbered WAL file (%d) while "+
 			"lower-numbered files survived (%v). rebuildBootState takes maxNum over the files "+
 			"that still exist, so the next incarnation will resume BELOW %d and recreate a stem "+
-			"a previous incarnation already used — which is exactly finding A-extra, and it "+
+			"a previous incarnation already used; which is exactly that finding, and it "+
 			"means offsetLocation{fileNum, filePosition} is not unique across incarnations",
 		maxOf(before), after, maxOf(before))
 
@@ -182,21 +181,21 @@ func TestWALFileNum_ReclamationNeverRemovesTheHighestNumberedFile(t *testing.T) 
 }
 
 // ---------------------------------------------------------------------------
-// Q2 — does any incarnation reopen a stem a previous incarnation used?
+// Does any incarnation reopen a stem a previous incarnation used?
 // ---------------------------------------------------------------------------
 
 // TestWALFileNum_NoIncarnationReopensAUsedStem is the contract test, and it is
-// what actually decides whether candidate A needs a generation field.
+// what actually decides whether a locator-based design needs a generation field.
 //
 // Contract: across a sequence of incarnations over one data directory, with
 // reclamation running and with a low-numbered file pinned by an unacknowledged
 // record (so holes really do open up below the maximum), no incarnation may
-// ever open a WAL stem that an earlier incarnation already wrote to. If one
+// ever open a WAL stem that a previous incarnation already wrote to. If one
 // does, offsetLocation{fileNum, filePosition} names two different physical
 // records across a restart and cannot serve as a record identity.
 //
 // Three incarnations, not two: the state that would produce a regression only
-// exists once a boot has ALREADY inherited someone else's files, reclaimed some
+// exists once a boot has already inherited someone else's files, reclaimed some
 // of them, and shut down again.
 func TestWALFileNum_NoIncarnationReopensAUsedStem(t *testing.T) {
 	dir := t.TempDir()
@@ -219,7 +218,7 @@ func TestWALFileNum_NoIncarnationReopensAUsedStem(t *testing.T) {
 			in.close()
 			t.Fatalf("STEM REUSED: incarnation %d opened WAL stem %d, which incarnation %d had "+
 				"already written to. offsetLocation{fileNum, filePosition} is therefore NOT "+
-				"unique across incarnations — finding A-extra reproduces, and candidate A needs "+
+				"unique across incarnations; the finding reproduces, and a locator-based design needs "+
 				"a generation field", boot, opened, prev)
 		}
 		used[opened] = boot
@@ -247,7 +246,7 @@ func TestWALFileNum_NoIncarnationReopensAUsedStem(t *testing.T) {
 		t.Logf("BOOT %d: opened stem %d; after churn+reclamation files on disk = %v (max=%d); "+
 			"stems used so far = %d", boot, opened, onDisk, maxOf(onDisk), len(used))
 
-		// Assert the fixture really is producing holes below the maximum —
+		// Assert the fixture really is producing holes below the maximum;
 		// otherwise "no stem was reused" is true for an uninteresting reason.
 		if boot >= 2 {
 			var holes []uint64
@@ -259,7 +258,7 @@ func TestWALFileNum_NoIncarnationReopensAUsedStem(t *testing.T) {
 			require.NotEmpty(t, holes,
 				"FIXTURE DEAD at boot %d: no reclaimed stem sits BELOW the highest surviving "+
 					"stem (%v on disk, max %d). Without a hole under the maximum, this test is "+
-					"not exercising the state finding A-extra describes and its green means "+
+					"not exercising the state the finding describes and its green means "+
 					"nothing", boot, onDisk, maxOf(onDisk))
 			t.Logf("BOOT %d: reclaimed stems below the maximum (holes): %v", boot, holes)
 		}

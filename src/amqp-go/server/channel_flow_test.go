@@ -178,7 +178,7 @@ func TestChannelFlowHandler_ActivatesAndSignalsWake(t *testing.T) {
 // A client's channel.flow-ok acknowledges a server-initiated channel.flow about
 // the CLIENT's publish direction. It must NOT be written into FlowActive, which
 // gates the SERVER -> client delivery direction and is controlled only by
-// client-initiated channel.flow. (Storing the echo used to wedge the broker:
+// client-initiated channel.flow. (Storing the echo would wedge the broker:
 // the reader-overflow flow(false) came back as flow-ok(false) and parked the
 // delivery forwarders, halting the very acks that drain the overflow.)
 func TestChannelFlowOKHandler_DoesNotTouchFlowActiveNoResponse(t *testing.T) {

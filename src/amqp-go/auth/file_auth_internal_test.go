@@ -9,7 +9,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-// TestAuth_UnknownUser_TimingDummy verifies that an unknown user pays the same
+// TestAuth_UnknownUser_TimingDummy checks that an unknown user pays the same
 // bcrypt work as a known one (against a fixed dummy hash) and returns the same
 // error text. The compare hook makes this a mechanism assertion, not a timing
 // measurement.

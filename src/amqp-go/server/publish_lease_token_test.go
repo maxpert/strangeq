@@ -1,22 +1,22 @@
 package server
 
-// TDD (red first): generic allocation-free publish lease tokens.
+// Generic allocation-free publish lease tokens.
 //
 // Replaces the per-publish &Lease{} + joinRelease{} + defer-closure
 // allocations with paged slot storage owned by the PublishLimiter:
 //
-//	Type: protocol.PublishLeaseToken is a VALUE {slot, gen} — zero-value is the
+//	Type: protocol.PublishLeaseToken is a VALUE {slot, gen}; zero-value is the
 //	always-noop token (disabled limiter, malformed frames, transfers).
 //	States per slot: FREE → CONNECTION (granted to a handler path) →
 //	TRANSFERRED (owned by broker/WAL completion machinery). A slot releases
 //	back to FREE only after BOTH serverDone and brokerDone are set (the
-//	two-party join, formerly joinRelease) — or Abort (CONNECTION state
+//	two-party join, formerly joinRelease), or Abort (CONNECTION state
 //	ownership, server-side teardown).
 //	ABA defense: every signal validates token.gen against the slot's current
 //	generation; a signal from a recycled-slot lifetime is a no-op.
 //
 // The queue FIFO becomes a capacity-preserving ring (the old
-// `l.fifo = l.fifo[1:]` pattern drifts its backing array forward forever —
+// `l.fifo = l.fifo[1:]` pattern drifts its backing array forward forever,
 // an unbounded growth under queue churn). Slots grow lazily by pages and
 // never shrink, so live-token addresses never move and overhead is
 // amortized to zero at steady state.
@@ -257,7 +257,7 @@ func TestLeaseFifoStrictOrderingUnchanged(t *testing.T) {
 	l := NewPublishLimiter(budget)
 	// Serialize arrivals deterministically: BeforeReserve runs UNDER the limiter
 	// mutex, so the test controls the exact enqueue order. A wall-clock delay
-	// between launches cannot do that — on a loaded runner the goroutines reach
+	// between launches cannot do that, on a loaded runner the goroutines reach
 	// Reserve out of launch order, which is the CI flake this replaces.
 	gate := newLimiterArrivalGate()
 	l.hooks = &LimiterHooks{BeforeReserve: gate.hook}
@@ -414,7 +414,7 @@ func TestLeaseTokenHooksPreserved(t *testing.T) {
 		tok.ServerDone()
 	}
 	releaseJoins()
-	releaseJoins() // duplicates ignored — no extra hook fires
+	releaseJoins() // duplicates ignored; no extra hook fires
 	if grants.Load() != 1 || releases.Load() != 1 {
 		t.Fatalf("grants=%d releases=%d, want 1/1 (join duplicates ignored)", grants.Load(), releases.Load())
 	}

@@ -7,9 +7,11 @@ import (
 	"sort"
 )
 
-// Bound both lease handles and distinct ledger ranges. This is private local
+// Bound both lease handles and distinct journal ranges. This is private local
 // admission, not a replicated queue-capacity outcome or a total RSS bound.
-const maxJournalSourceLeases = maxJournalOpEntries
+// An indexed queue holds one lease per distinct command span, so it must admit
+// a few million messages.
+const maxJournalSourceLeases = 1 << 24
 
 // A command starts borrowed, with the same lifetime as the existing command
 // reader. No ownership is registered until an explicit Retain succeeds.
@@ -24,6 +26,28 @@ type journalSegmentCommandSource struct {
 	span  journalRetirementRange
 }
 
+// JournalSpan reports the retirement span owning this command. ReadAt(p, x)
+// reads journal[base+x], and the command starts at the span start.
+func (source *journalSegmentCommandSource) JournalSpan() (spanStart, spanEnd, base int64) {
+	return source.span.start, source.span.end, source.span.start
+}
+
+// JournalRangeReader returns the node's segment reader, which every command of
+// the node shares. ReadAt(p, base+x) on it equals ReadAt(p, x) on the source.
+func (source *journalSegmentCommandSource) JournalRangeReader() io.ReaderAt {
+	reader, _, _ := source.SectionReader.Outer()
+	return reader
+}
+
+// forwardJournalRangeReader lets a command-source wrapper expose the range
+// reader of the source it wraps, or nil when that source has none.
+func forwardJournalRangeReader(inner any) io.ReaderAt {
+	if source, ok := inner.(interface{ JournalRangeReader() io.ReaderAt }); ok {
+		return source.JournalRangeReader()
+	}
+	return nil
+}
+
 func (source *journalSegmentCommandSource) Retain() (io.ReaderAt, func(), error) {
 	lease, err := source.owner.retainSource(source.span, nil, false)
 	if err != nil {
@@ -36,6 +60,14 @@ type journalRetainedSource struct {
 	owner    *journalSegmentStorage
 	span     journalRetirementRange
 	released bool // Protected by owner.mu, including parent-to-child acquisition.
+	// retiring marks a source whose release waits for a capture. It stays
+	// readable until the capture completes and sets released.
+	retiring bool
+	extent   int64 // Base of the extent holding span.
+}
+
+func (source *journalRetainedSource) JournalSpan() (spanStart, spanEnd, base int64) {
+	return source.span.start, source.span.end, source.span.start
 }
 
 func (source *journalRetainedSource) Retain() (io.ReaderAt, func(), error) {
@@ -111,15 +143,23 @@ func (s *journalSegmentStorage) retainSource(span journalRetirementRange, parent
 	if journalExtentOverlaps(s.retiring, span.start, span.end) {
 		return nil, fmt.Errorf("%w: retained source overlaps retiring segment", errJournalBusy)
 	}
-	if s.retainedSources == nil {
-		s.retainedSources = make(map[journalRetirementRange]uint64)
+	if journalRangeOverlaps(s.punching, span.start, span.end) {
+		return nil, fmt.Errorf("%w: retained source overlaps a range being punched", errJournalBusy)
 	}
-	s.retainedSources[span]++
+	spans := s.retainedByExtent[extents[at].base]
+	if spans == nil {
+		if s.retainedByExtent == nil {
+			s.retainedByExtent = make(map[int64]map[journalRetirementRange]uint64)
+		}
+		spans = make(map[journalRetirementRange]uint64)
+		s.retainedByExtent[extents[at].base] = spans
+	}
+	spans[span]++
 	s.retainedSourceOwners++
 	// An existing parent keeps this counter positive while Close is waiting.
 	// New parents are prohibited once Close marks the owner closed.
 	s.reads.Add(1)
-	return &journalRetainedSource{owner: s, span: span}, nil
+	return &journalRetainedSource{owner: s, span: span, extent: extents[at].base}, nil
 }
 
 func (source *journalRetainedSource) retire() { source.releaseSource(true) }
@@ -130,26 +170,37 @@ func (source *journalRetainedSource) releaseSource(deferForCapture bool) {
 	s := source.owner
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if source.released {
+	if source.released || source.retiring {
+		return
+	}
+	if captures := s.captures[source.span.group]; deferForCapture && captures != nil {
+		source.retiring = true
+		captures.last.retired = append(captures.last.retired, source)
 		return
 	}
 	source.released = true
-	if captures := s.captures[source.span.group]; deferForCapture && captures != nil {
-		captures.last.retired = append(captures.last.retired, source.span)
-		return
-	}
-	s.releaseSourceLocked(source.span)
+	s.releaseSourceLocked(source)
 }
 
-func (s *journalSegmentStorage) releaseSourceLocked(span journalRetirementRange) {
-	count := s.retainedSources[span]
+func (s *journalSegmentStorage) releaseSourceLocked(source *journalRetainedSource) {
+	span, spans := source.span, s.retainedByExtent[source.extent]
+	count := spans[span]
 	if count == 0 || s.retainedSourceOwners == 0 {
 		panic("invalid retained journal source release")
 	}
 	if count == 1 {
-		delete(s.retainedSources, span)
+		delete(spans, span)
+		if len(spans) == 0 {
+			delete(s.retainedByExtent, source.extent)
+		}
+		s.markExtentDirtyLocked(source.extent)
+		s.releaseEpoch++
+		if s.groupReleases == nil {
+			s.groupReleases = make(map[uint64]uint64)
+		}
+		s.groupReleases[span.group]++
 	} else {
-		s.retainedSources[span] = count - 1
+		spans[span] = count - 1
 	}
 	s.retainedSourceOwners--
 	s.reads.Done()

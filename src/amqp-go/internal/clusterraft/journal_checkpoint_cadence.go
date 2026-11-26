@@ -11,7 +11,7 @@ type checkpointCostMachine interface {
 func (g *Group) checkpointPressure() (due, force bool) {
 	machine, costAware := g.cfg.Machine.(checkpointCostMachine)
 	if !g.cfg.BackgroundJournalCheckpoints || !costAware {
-		return g.checkpointDue(), false
+		return g.checkpointDue() || g.journalCheckpointNeeded(), false
 	}
 	baseline := g.cfg.SnapshotBytes
 	target := min(scaleCheckpointThreshold(baseline, 32),
@@ -32,7 +32,7 @@ func scaleCheckpointThreshold(value, multiplier uint64) uint64 {
 // A shard with a small log can keep entire shared extents alive. Ask it to
 // checkpoint when applied entries fall well behind the append frontier.
 func (g *Group) journalCheckpointNeeded() bool {
-	if !g.cfg.BackgroundJournalCheckpoints || g.applied <= g.snapshotIndex {
+	if g.applied <= g.snapshotIndex {
 		return false
 	}
 	store := g.store

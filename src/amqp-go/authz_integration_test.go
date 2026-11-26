@@ -2,9 +2,9 @@ package main
 
 import (
 	"encoding/json"
-	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -18,7 +18,7 @@ import (
 )
 
 // ============================================================================
-// B5: End-to-end authorization integration test with real AMQP client
+// End-to-end authorization integration test with real AMQP client
 //
 // Tests the full authorization flow: connection → vhost check → per-operation
 // authorization checks, using real amqp091-go client against a live server.
@@ -101,8 +101,7 @@ func writeAuthzAuthFile(t *testing.T, path string) {
 
 func startAuthzTestServer(t *testing.T, port string) *server.Server {
 	t.Helper()
-	authFile := fmt.Sprintf("/tmp/test_authz_%d.json", time.Now().UnixNano())
-	t.Cleanup(func() { os.Remove(authFile) })
+	authFile := filepath.Join(t.TempDir(), "auth.json")
 	writeAuthzAuthFile(t, authFile)
 
 	cfg := config.DefaultConfig()
@@ -110,13 +109,8 @@ func startAuthzTestServer(t *testing.T, port string) *server.Server {
 	cfg.Storage.Path = t.TempDir()
 	cfg.Security.AuthenticationEnabled = true
 	cfg.Security.AuthorizationEnabled = true
-	// Name the auth file the test actually wrote. This used to be omitted and
-	// the omission was invisible: the config was handed to server.NewServer,
-	// which discarded it, so Security.AuthenticationFilePath kept its default
-	// of "./auth.json" and nothing ever read it. Every security field here was
-	// applied only by patching the built server afterwards, so the builder's
-	// own authenticator path — the one production takes — was never exercised
-	// by any authz test.
+	// Name the auth file the test wrote so the builder's own authenticator
+	// path, the one production takes, is exercised.
 	cfg.Security.AuthenticationFilePath = authFile
 	cfg.Security.AuthMechanisms = []string{"PLAIN"}
 
@@ -191,13 +185,13 @@ func TestAuthzIntegrationProducerCannotDeclare(t *testing.T) {
 	}
 	defer ch.Close()
 
-	// Producer has configure=^$ — should NOT be able to declare exchange
+	// Producer has configure=^$, so it must not be able to declare an exchange
 	err = ch.ExchangeDeclare("producer-exchange", "direct", false, false, false, false, nil)
 	if err == nil {
 		t.Error("producer with configure=^$ should NOT be able to declare exchange")
 	}
 
-	// Producer should NOT be able to declare queue
+	// Producer should not be able to declare queue
 	_, err = ch.QueueDeclare("producer-queue", false, false, false, false, nil)
 	if err == nil {
 		t.Error("producer with configure=^$ should NOT be able to declare queue")
@@ -253,7 +247,7 @@ func TestAuthzIntegrationConsumerCannotPublish(t *testing.T) {
 	defer adminCh.Close()
 	adminCh.ExchangeDeclare("test-cons-exchange", "direct", false, false, false, false, nil)
 
-	// Consumer tries to publish — should be refused via channel.Close
+	// Consumer tries to publish: it must be refused via channel.Close
 	conn := dialAMQP(t, "amqp://consumer:consumerpass@localhost:"+port+"/")
 	defer conn.Close()
 
@@ -263,7 +257,7 @@ func TestAuthzIntegrationConsumerCannotPublish(t *testing.T) {
 	}
 	defer ch.Close()
 
-	// Publish is fire-and-forget in AMQP — the authz denial comes as a
+	// Publish is fire-and-forget in AMQP: the authz denial comes as a
 	// channel.Close from the server, not as a return error from Publish.
 	closeChan := ch.NotifyClose(make(chan *amqp.Error, 1))
 
@@ -271,7 +265,7 @@ func TestAuthzIntegrationConsumerCannotPublish(t *testing.T) {
 		Body: []byte("test message"),
 	})
 	if err != nil {
-		// Some clients return error immediately — also acceptable
+		// Some clients return the error immediately, which is also acceptable
 		t.Logf("Publish returned error (acceptable): %v", err)
 		return
 	}
@@ -360,7 +354,7 @@ func TestAuthzIntegrationRestrictedUserCannotAccessOthersResources(t *testing.T)
 	}
 	defer ch.Close()
 
-	// Restricted user should NOT be able to declare app2-* resources
+	// Restricted user should not be able to declare app2-* resources
 	_, err = ch.QueueDeclare("app2-other-queue", false, false, false, false, nil)
 	if err == nil {
 		t.Error("restricted user should NOT be able to declare app2-other-queue")
@@ -404,15 +398,15 @@ func TestAuthzIntegrationGuestLoopbackRefused(t *testing.T) {
 	}
 
 	if nonLoopbackIP == "" {
-		t.Skip("no non-loopback IP available — cannot test guest loopback refusal")
+		t.Skip("no non-loopback IP available; cannot test guest loopback refusal")
 	}
 
-	// Try connecting from a non-loopback IP — should be refused for guest
+	// Try connecting from a non-loopback IP: guest must be refused
 	// Note: this may not work in all environments (containerized CI), so we
 	// use a forgiving assertion
 	_, err = amqp.Dial("amqp://guest:guest@" + nonLoopbackIP + ":" + port + "/")
 	if err == nil {
-		t.Skipf("guest connected from %s — environment allows it (containerized CI?)", nonLoopbackIP)
+		t.Skipf("guest connected from %s; environment allows it (containerized CI?)", nonLoopbackIP)
 	}
 	t.Logf("guest correctly refused from %s: %v", nonLoopbackIP, err)
 }

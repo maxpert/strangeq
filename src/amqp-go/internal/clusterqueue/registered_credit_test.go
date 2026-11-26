@@ -46,10 +46,10 @@ func readRegisteredAssignments(t *testing.T, m *Machine, session QueueCommand, a
 	require.True(t, ok, "the machine must expose a non-mutating cursor read of committed assignments")
 	request := QueueCommand{Queue: session.Queue, Incarnation: session.Incarnation,
 		Session: session.Session, Owner: session.Owner, ClaimLimit: 1, ClaimBytes: MaxClaimBatchBytes}
-	before := mustSnapshot(t, m)
+	before := stateImage(t, m)
 	deliveries, next, err := reader.ReadAssignments(request, after)
 	require.NoError(t, err)
-	require.Equal(t, before, mustSnapshot(t, m), "reading assignments must not change ownership, credit, history, or cursor state")
+	require.Equal(t, before, stateImage(t, m), "reading assignments must not change ownership, credit, history, or cursor state")
 	return deliveries, next
 }
 

@@ -12,7 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// WS-C C4: a directory entry must be durable before anything relies on that
+// A directory entry must be durable before anything relies on that
 // file for durability. The sites: WAL/segment file creation (sync the dir when
 // the file is created), queue-dir creation (sync the parent), boot dirs
 // (mkdirAllDurable), and post-unlink (sync once per pass).
@@ -83,9 +83,9 @@ func (r *dirSyncRecorder) install(t *testing.T) {
 	t.Cleanup(openRestore)
 }
 
-// TestWAL_Checkpoint_DirSyncOrdering (TDD test 16) asserts the durability
+// TestWAL_Checkpoint_DirSyncOrdering asserts the durability
 // barrier ordering end-to-end: every directory entry a checkpoint relies on is
-// durable (synced at creation) BEFORE the segment bytes are fdatasynced and
+// durable (synced at creation) before the segment bytes are fdatasynced and
 // the WAL file is unlinked, and the unlink itself is followed by a directory
 // fsync.
 func TestWAL_Checkpoint_DirSyncOrdering(t *testing.T) {
@@ -116,8 +116,8 @@ func TestWAL_Checkpoint_DirSyncOrdering(t *testing.T) {
 	require.NoError(t, sw.rollFile())
 	sw.fileMutex.Unlock()
 
-	// The roll's new WAL file: its creation is IMMEDIATELY followed by the
-	// directory fsync of wal/shared (C4: the directory entry is durable before
+	// The roll's new WAL file: its creation is immediately followed by the
+	// directory fsync of wal/shared (the directory entry is durable before
 	// the first confirm of a record in it).
 	events := rec.snapshot()
 	lastOpen := -1
@@ -139,7 +139,7 @@ func TestWAL_Checkpoint_DirSyncOrdering(t *testing.T) {
 	unlinkIdx := rec.idx("unlink:" + walPath)
 	require.GreaterOrEqual(t, unlinkIdx, 0, "the WAL unlink must be recorded")
 
-	// Queue-dir creation syncs the PARENT segments/ before anything is
+	// Queue-dir creation syncs the parent segments/ before anything is
 	// checkpointed into it.
 	queueDirSync := rec.idx("syncdir:" + segmentsDir)
 	require.GreaterOrEqual(t, queueDirSync, 0, "queue-dir creation must syncDir the parent segments/ dir")
@@ -170,22 +170,17 @@ func queueSegPath(t *testing.T, sm *SegmentManager, queue string) string {
 	return qs.currentSegment.path
 }
 
-// TestSyncDir_FailureOnCreate_FailsRollAndSegmentCreate (TDD test 17): a failed
+// TestSyncDir_FailureOnCreate_FailsRollAndSegmentCreate checks that a failed
 // directory fsync at file creation fails the operation (and removes the file)
 // rather than proceeding with a possibly-non-durable directory entry.
 //
-// SEGSTORE V1 RE-POINT. The failure used to be produced by the checkpoint: the
-// checkpoint copied WAL records into a segment, and a failed dir fsync at that
-// creation aborted the copy. Checkpoint copying is gone — the WAL tier owns
-// durability and nothing moves records out of it — so the guard is now driven
-// through the path that still CREATES segment files: opening a queue's
-// segments. That path is live at boot (recovering a legacy queue's directory
-// opens its first segment) and it is the same createSegmentFileLocked call the
-// checkpoint used to reach, with the same contract: a failed dir fsync removes
-// the half-created file and fails the operation.
+// The failure is driven through the path that creates segment files: opening a
+// queue's segments. That path is live at boot (recovering a legacy queue's
+// directory opens its first segment). A failed dir fsync removes the
+// half-created file and fails the operation.
 //
-// The WAL is still the tier that owns the durable copy, so "the WAL is kept"
-// is now the statement that a failed segment creation costs the data nothing.
+// The WAL is the tier that owns the durable copy, so "the WAL is kept" is the
+// statement that a failed segment creation costs the data nothing.
 func TestSyncDir_FailureOnCreate_FailsRollAndSegmentCreate(t *testing.T) {
 	t.Run("segment create: dir fsync fails, the create fails, WAL kept, no .seg left", func(t *testing.T) {
 		dir := t.TempDir()
@@ -206,10 +201,10 @@ func TestSyncDir_FailureOnCreate_FailsRollAndSegmentCreate(t *testing.T) {
 		sw.fileMutex.Unlock()
 
 		// The queue's segment directory and its ownership marker are put in
-		// place BEFORE the fault is armed, so the failure lands exactly where
-		// the guard is: the SEGMENT FILE's creation. The marker's own atomic
+		// place before the fault is armed, so the failure lands exactly where
+		// the guard is: the segment file's creation. The marker's own atomic
 		// write syncs the same directory, so arming the fault earlier would
-		// fail the MARKER write instead and never reach the segment create.
+		// fail the marker write instead and never reach the segment create.
 		queueDir := filepath.Join(dir, "segments", "q")
 		require.NoError(t, os.MkdirAll(queueDir, 0755))
 		require.NoError(t, writeSegmentDirMarker(queueDir, "q"))
@@ -228,8 +223,8 @@ func TestSyncDir_FailureOnCreate_FailsRollAndSegmentCreate(t *testing.T) {
 		require.Error(t, err,
 			"a failed directory fsync at segment creation must fail the operation instead of "+
 				"proceeding with a possibly-non-durable directory entry")
-		// GUARD THE GUARD: the failure must have landed on the SEGMENT FILE's
-		// creation — the site this test is about — and not on some other step of
+		// Guard the guard: the failure must have landed on the segment file's
+		// creation (the site this test is about) and not on some other step of
 		// opening the queue. createSegmentFileLocked reports exactly this.
 		require.Contains(t, err.Error(), "segment dir fsync",
 			"the failure did not land on the segment file's creation: %v", err)
@@ -304,7 +299,7 @@ func TestSyncDir_FailureOnCreate_FailsRollAndSegmentCreate(t *testing.T) {
 	})
 }
 
-// TestSyncDir_UnsupportedTreatedAsSuccess (TDD test 18): the errno class that
+// TestSyncDir_UnsupportedTreatedAsSuccess checks that the errno class that
 // means "this filesystem cannot fsync directory handles" (EINVAL/EBADF/
 // ENOTSUP) is mapped to success rather than blocking every roll forever.
 func TestSyncDir_UnsupportedTreatedAsSuccess(t *testing.T) {

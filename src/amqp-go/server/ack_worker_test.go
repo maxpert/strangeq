@@ -274,7 +274,7 @@ func drainAckConn(c net.Conn) {
 	}
 }
 
-func TestA2_AckFrameRoutedToAckQueue(t *testing.T) {
+func TestAckFrameRoutedToAckQueue(t *testing.T) {
 	broker := newAckTestBroker()
 	srv := newAckTestServer(broker)
 	_, serverConn := net.Pipe()
@@ -304,7 +304,7 @@ func TestA2_AckFrameRoutedToAckQueue(t *testing.T) {
 	}
 }
 
-func TestA2_NackFrameRoutedToAckQueue(t *testing.T) {
+func TestNackFrameRoutedToAckQueue(t *testing.T) {
 	broker := newAckTestBroker()
 	srv := newAckTestServer(broker)
 	_, serverConn := net.Pipe()
@@ -329,7 +329,7 @@ func TestA2_NackFrameRoutedToAckQueue(t *testing.T) {
 	}
 }
 
-func TestA2_RejectFrameRoutedToAckQueue(t *testing.T) {
+func TestRejectFrameRoutedToAckQueue(t *testing.T) {
 	broker := newAckTestBroker()
 	srv := newAckTestServer(broker)
 	_, serverConn := net.Pipe()
@@ -355,7 +355,7 @@ func TestA2_RejectFrameRoutedToAckQueue(t *testing.T) {
 	}
 }
 
-func TestA2_NonAckFrameNotRoutedToAckQueue(t *testing.T) {
+func TestNonAckFrameNotRoutedToAckQueue(t *testing.T) {
 	broker := newAckTestBroker()
 	srv := newAckTestServer(broker)
 	_, serverConn := net.Pipe()
@@ -380,7 +380,7 @@ func TestA2_NonAckFrameNotRoutedToAckQueue(t *testing.T) {
 	}
 }
 
-func TestA2_AckProcessorProcessesAck(t *testing.T) {
+func TestAckProcessorProcessesAck(t *testing.T) {
 	broker := newAckTestBroker()
 	broker.setDeliveryTag(42, "test-consumer")
 	srv := newAckTestServer(broker)
@@ -420,7 +420,7 @@ func TestA2_AckProcessorProcessesAck(t *testing.T) {
 	}
 }
 
-func TestA2_AckProcessorProcessesNack(t *testing.T) {
+func TestAckProcessorProcessesNack(t *testing.T) {
 	broker := newAckTestBroker()
 	broker.setDeliveryTag(42, "test-consumer")
 	srv := newAckTestServer(broker)
@@ -428,7 +428,7 @@ func TestA2_AckProcessorProcessesNack(t *testing.T) {
 	defer serverConn.Close()
 	conn := protocol.NewConnection(serverConn)
 
-	// WS-B: acks on a channel that was never opened are ignored (§5.2), so
+	// Acks on a channel that was never opened are ignored, so
 	// register a real channel + delivery exactly as production has.
 	nackWireTag := registerAckTestDelivery(conn, 1, 42, "test-consumer")
 	nackFrame := encodeNackFrame(t, 1, nackWireTag, true, true)
@@ -459,7 +459,7 @@ func TestA2_AckProcessorProcessesNack(t *testing.T) {
 	}
 	// A multiple=true wire nack settles through cumulativeSettle, which routes
 	// each tag via the broker's single-message path (multiple=false) so credit
-	// accounting stays exact — pre-existing cumulativeSettle behavior.
+	// accounting stays exact, pre-existing cumulativeSettle behavior.
 	if nacks[0].multiple != false {
 		t.Error("expected multiple=false (cumulative settle uses the single-message path)")
 	}
@@ -468,7 +468,7 @@ func TestA2_AckProcessorProcessesNack(t *testing.T) {
 	}
 }
 
-func TestA2_AckProcessorProcessesReject(t *testing.T) {
+func TestAckProcessorProcessesReject(t *testing.T) {
 	broker := newAckTestBroker()
 	broker.setDeliveryTag(42, "test-consumer")
 	srv := newAckTestServer(broker)
@@ -508,7 +508,7 @@ func TestA2_AckProcessorProcessesReject(t *testing.T) {
 	}
 }
 
-func TestA2_AckProcessorDrainsOnClose(t *testing.T) {
+func TestAckProcessorDrainsOnClose(t *testing.T) {
 	broker := newAckTestBroker()
 	for i := uint64(1); i <= 5; i++ {
 		broker.setDeliveryTag(i, "test-consumer")
@@ -549,7 +549,7 @@ func TestA2_AckProcessorDrainsOnClose(t *testing.T) {
 	}
 }
 
-func TestA2_AckProcessorNoGoroutineLeak(t *testing.T) {
+func TestAckProcessorNoGoroutineLeak(t *testing.T) {
 	broker := newAckTestBroker()
 	srv := newAckTestServer(broker)
 	_, serverConn := net.Pipe()
@@ -583,7 +583,7 @@ func TestA2_AckProcessorNoGoroutineLeak(t *testing.T) {
 	}
 }
 
-func TestA2_AckConcurrentWithPublish(t *testing.T) {
+func TestAckConcurrentWithPublish(t *testing.T) {
 	broker := newAckTestBroker()
 	broker.setDeliveryTag(99, "test-consumer")
 	srv := newAckTestServer(broker)
@@ -596,7 +596,7 @@ func TestA2_AckConcurrentWithPublish(t *testing.T) {
 	conn := protocol.NewConnection(serverConn)
 	ch := protocol.NewChannel(1, conn)
 	conn.Channels.Store(uint16(1), ch)
-	// SQ-18: deliveries are addressed on the wire by a per-channel wire tag that
+	// Deliveries are addressed on the wire by a per-channel wire tag that
 	// the server maps back to (msgID, consumer). This test injects a raw ack for
 	// tag 99 without going through the real delivery path, so register the wire
 	// tag -> (msgID 99, "test-consumer") mapping the delivery path would have.
@@ -621,7 +621,7 @@ func TestA2_AckConcurrentWithPublish(t *testing.T) {
 	select {
 	case <-broker.ackEntered:
 	case <-time.After(5 * time.Second):
-		t.Fatal("ACK was not processed while publish was blocked — head-of-line blocking NOT eliminated")
+		t.Fatal("ACK was not processed while publish was blocked; head-of-line blocking NOT eliminated")
 	}
 
 	if broker.pubCount.Load() != 1 {
@@ -644,20 +644,19 @@ func TestA2_AckConcurrentWithPublish(t *testing.T) {
 	<-ackDone
 }
 
-// registerAckTestDelivery registers a real channel on conn — as every
-// production connection has — and records wireTag -> msgID for consumerTag,
+// registerAckTestDelivery registers a real channel on conn, as every
+// production connection has, and records wireTag -> msgID for consumerTag,
 // returning the wire tag a client would put on the ack/nack/reject frame.
 //
 // Wire delivery tags (per-channel, 1-based, minted by Channel.NextWireTag) and
 // broker-internal msgIDs are two independent tag spaces bridged only by the
-// channel's wire-tag table. These ackProcessor fixtures used to drive a
-// connection with NO channel registered, and only resolved because a legacy
-// no-channel fallback treated the wire tag AS the msgID. That fallback has been
-// removed: under packed delivery tags a wire tag can never equal an msgID, so
-// the fallback could only ever have resolved to the wrong message.
+// channel's wire-tag table. These ackProcessor fixtures register a real channel. There is no
+// fallback that treats the wire tag as the msgID for a connection with no
+// channel registered: under packed delivery tags a wire tag can never equal an
+// msgID, so such a fallback could only resolve to the wrong message.
 //
 // This wires the delivery the way production does. Every asserted msgID,
-// consumer tag and flag in the callers is unchanged — only the frame's wire tag
+// consumer tag and flag in the callers is unchanged; only the frame's wire tag
 // differs, which is fixture plumbing, not behaviour under test. These tests are
 // about the ackProcessor goroutine draining conn.AckQueue; tag resolution is
 // incidental to that subject.

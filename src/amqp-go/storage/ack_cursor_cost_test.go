@@ -5,24 +5,22 @@ import (
 	"testing"
 )
 
-// FOCUSED micro-benchmarks for the per-ack cost of the AckCursor.
+// Focused micro-benchmarks for the per-ack cost of the AckCursor.
 //
 // The broker's manual-ack path does, per acknowledged message:
 //
 //	storage.DeliverToConsumer(...)   -> AckCursor.OnDeliver
 //	storage.AckFromConsumer(...)     -> AckCursor.OnAck
 //
-// These benchmarks measure EXACTLY that sequence, one tag delivered and one
+// These benchmarks measure exactly that sequence, one tag delivered and one
 // tag acked per iteration, with the unacked window held at `window` messages
-// per consumer by acking the oldest outstanding tag each iteration — the
+// per consumer by acking the oldest outstanding tag each iteration. That is the
 // in-order shape a FIFO consumer produces.
 //
-// window is therefore the prefetch depth. At the base of this work stream
-// OnAck did an O(window) sync.Map.Range per in-order ack (scanLowest) to
-// maintain a min-ack cursor nothing read; the W1000_C1 row is the falsifiable
-// form of that removal.
+// window is the prefetch depth. The per-ack cost must stay flat as window
+// grows; the W1000_C1 row measures that.
 
-// benchAckCursorAckPath drives one deliver + one in-order ack per iteration —
+// benchAckCursorAckPath drives one deliver + one in-order ack per iteration,
 // the exact per-message work of the broker's manual-ack path.
 func benchAckCursorAckPath(b *testing.B, window, consumers int) {
 	ac := NewAckCursor()

@@ -27,12 +27,12 @@ type MetricsCollector interface {
 	// RecordMessagesAcknowledged counts n deliveries settled by ONE cumulative
 	// (multiple=true) basic.ack. The singular form above is one settled
 	// delivery; this form exists because a cumulative ack settles len(refs)
-	// deliveries but used to be counted as one (finding 5).
+	// deliveries and must not be counted as one.
 	RecordMessagesAcknowledged(n int)
 	RecordMessageRedelivered()
 	RecordMessageRejected()
 	// RecordMessagesRejected counts n deliveries settled by ONE cumulative
-	// (multiple=true) basic.nack (finding 5).
+	// (multiple=true) basic.nack.
 	RecordMessagesRejected(n int)
 	RecordMessageUnroutable()
 
@@ -75,7 +75,7 @@ type MetricsCollector interface {
 	RecordSegmentCompactionFailure()
 	RecordSegmentReadError()
 
-	// Hot-cache delivery-path metrics (Task 2). These mirror
+	// Hot-cache delivery-path metrics. These mirror
 	// storage.StorageMetrics so the collector stays assignable to it, and they
 	// are what make the cold-read fix provable: the delivery hot-hit ratio is
 	// hits / (hits + cold_reads), and preads per delivered message is
@@ -84,7 +84,7 @@ type MetricsCollector interface {
 	RecordHotCacheDeliveryColdRead(queue string)
 	RecordHotCacheDeliveryPread(queue string, n int)
 
-	// Publisher-park metrics (Task 2): one call per completed queue-depth
+	// Publisher-park metrics: one call per completed queue-depth
 	// reader park, so the pacing is visible rather than inferred.
 	RecordPublisherPark(seconds float64)
 
@@ -101,19 +101,19 @@ type MetricsCollector interface {
 	RecordChannelError(errorType string)
 	RecordMessageDropped(queueName, reason string)
 
-	// --- Spec 06 broker outage telemetry (bounded-label families) ---
+	// --- Broker outage telemetry (bounded-label families) ---
 
-	// Recovery (spec 06 §3.2). outcome is one of the closed
+	// Recovery. outcome is one of the closed
 	// recoveryOutcome* values; stage one of the bounded recoveryStage* values.
 	RecordRecoveryFault(stage, outcome string)
 	RecordRecoveryDiscardedRecords(stage string, n int)
 	RecordRecoveryDuration(seconds float64)
 	SetRecoveryMessagesRecovered(n int)
 
-	// WAL file-count gauge (spec 06 §3.3).
+	// WAL file-count gauge.
 	UpdateWALFileCount(n int)
 
-	// Publish / back-pressure / delivery (spec 06 §3.4). Reasons/causes are
+	// Publish / back-pressure / delivery. Reasons/causes are
 	// closed enums (publishRefused*, deliveryRequeue*, deliveryDrop*,
 	// connectionCloseCause*).
 	RecordPublishRefused(reason string)
@@ -124,7 +124,7 @@ type MetricsCollector interface {
 	RecordDeliveriesDropped(reason string, n int)
 	RecordReaderPaused()
 
-	// Connections / shutdown / alarms / panics (spec 06 §3.5).
+	// Connections / shutdown / alarms / panics.
 	RecordConnectionClosedByCause(cause string)
 	RecordShutdown(result string, seconds float64)
 	RecordShutdownConnectionForced()
@@ -135,24 +135,24 @@ type MetricsCollector interface {
 
 // DepthGateStatsBinder is an OPTIONAL extension implemented by the production
 // collector: the server binds the live gated-connection counter so
-// amqp_depth_gated_current is read AT SCRAPE TIME (spec 06 §3.4).
+// amqp_depth_gated_current is read at scrape time.
 type DepthGateStatsBinder interface {
 	BindDepthGateStats(stats func() int64)
 }
 
 // ReaderPausedStatsBinder is an OPTIONAL extension implemented by the
-// production collector for amqp_reader_paused_current (spec 06 §3.4).
+// production collector for amqp_reader_paused_current.
 type ReaderPausedStatsBinder interface {
 	BindReaderPausedStats(stats func() int64)
 }
 
 // MessagesInflightStatsBinder is an OPTIONAL extension implemented by the
-// production collector for amqp_messages_inflight (spec 06 §3.5).
+// production collector for amqp_messages_inflight.
 type MessagesInflightStatsBinder interface {
 	BindMessagesInflightStats(stats func() int64)
 }
 
-// LeaseMetrics is an OPTIONAL extension of MetricsCollector (WS-I Phase B):
+// LeaseMetrics is an OPTIONAL extension of MetricsCollector:
 // the publish-lease subsystem type-asserts for it, so custom collectors keep
 // working unchanged. Implemented by metrics.Collector. Wait counts are
 // diagnostic only (never a gate); the leaked counter must stay zero.
@@ -169,7 +169,7 @@ type LeaseMetrics interface {
 	RecordPublishLeaseLeaked()
 }
 
-// LeaseGaugeObserver is an OPTIONAL hook-driven gauge sink (WS-I review):
+// LeaseGaugeObserver is an OPTIONAL hook-driven gauge sink:
 // called on every grant/release transition with the fresh values. Test probes
 // implement it for exact per-step assertions; the production collector uses
 // scrape-time GaugeFuncs instead (see LeaseStatsBinder).
@@ -179,7 +179,7 @@ type LeaseGaugeObserver interface {
 
 // LeaseStatsBinder is implemented by the production collector: the server
 // binds the limiter's Stats function at limiter creation so the
-// amqp_publish_lease_* gauges are read AT SCRAPE TIME (never stale) and the
+// amqp_publish_lease_* gauges are read at scrape time (never stale) and the
 // budget gauge initializes immediately.
 type LeaseStatsBinder interface {
 	BindPublishLeaseStats(stats func() (used, budget int64, waiters int))
@@ -193,16 +193,16 @@ func (s *Server) leaseMetrics() LeaseMetrics {
 
 // WALBookkeepingStatsBinder is implemented by the production collector: the
 // server binds the storage tier's bookkeeping accessor at build time so the
-// amqp_wal_bookkeeping_* gauges are read AT SCRAPE TIME (never stale).
-// DIAGNOSTIC ONLY; never gated (WS-MEMORY-CUT §8).
+// amqp_wal_bookkeeping_* gauges are read at scrape time (never stale).
+// Diagnostic only; never gated.
 type WALBookkeepingStatsBinder interface {
 	BindWALBookkeepingStats(stats func() (inventoryRecords, indexCopies int, drained uint64))
 }
 
 // PublisherParkStatsBinder is implemented by the production collector: the
 // server binds its publisher-park accessor at build time so the
-// amqp_publisher_parked_* gauges are read AT SCRAPE TIME (never stale).
-// DIAGNOSTIC ONLY; never gated (Task 2).
+// amqp_publisher_parked_* gauges are read at scrape time (never stale).
+// Diagnostic only; never gated.
 type PublisherParkStatsBinder interface {
 	BindPublisherParkStats(stats func() (count uint64, seconds float64, current int64))
 }
@@ -265,13 +265,13 @@ func (n *NoOpMetricsCollector) RecordSegmentCompaction()                        
 func (n *NoOpMetricsCollector) RecordSegmentCompactionFailure()                                 {}
 func (n *NoOpMetricsCollector) RecordSegmentReadError()                                         {}
 
-// Hot-cache delivery-path metrics (Task 2)
+// Hot-cache delivery-path metrics
 func (n *NoOpMetricsCollector) RecordHotCacheDeliveryHit(queue string)      {}
 func (n *NoOpMetricsCollector) RecordHotCacheDeliveryColdRead(queue string) {}
 func (n *NoOpMetricsCollector) RecordHotCacheDeliveryPread(queue string, count int) {
 }
 
-// Publisher-park metrics (Task 2)
+// Publisher-park metrics
 func (n *NoOpMetricsCollector) RecordPublisherPark(seconds float64) {}
 
 // Memory metrics
@@ -287,7 +287,7 @@ func (n *NoOpMetricsCollector) RecordConnectionError(errorType string)        {}
 func (n *NoOpMetricsCollector) RecordChannelError(errorType string)           {}
 func (n *NoOpMetricsCollector) RecordMessageDropped(queueName, reason string) {}
 
-// Spec 06 broker outage telemetry
+// Broker outage telemetry
 func (n *NoOpMetricsCollector) RecordRecoveryFault(stage, outcome string)            {}
 func (n *NoOpMetricsCollector) RecordRecoveryDiscardedRecords(stage string, cnt int) {}
 func (n *NoOpMetricsCollector) RecordRecoveryDuration(seconds float64)               {}

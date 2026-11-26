@@ -73,6 +73,37 @@ func TestQueuePoller_CardinalityLimit(t *testing.T) {
 	assert.Equal(t, 0, testutil.CollectAndCount(c.QueueConsumers))
 }
 
+// TestQueuePoller_AlarmGaugeUpdatesPastQueueCap pins that the alarm gauge keeps
+// tracking the broker when the per-queue cap is exceeded.
+func TestQueuePoller_AlarmGaugeUpdatesPastQueueCap(t *testing.T) {
+	c := NewCollector("wse_poller_alarmcap_" + sanitize(t.Name()))
+	p := &queuePoller{collector: c}
+
+	stats := make([]QueueStat, maxQueueSeries+1)
+	for i := range stats {
+		stats[i] = QueueStat{Name: "q" + strings.Repeat("x", i+1), VHost: "/", Ready: 1, ReadyKnown: true}
+	}
+	state := alarmDisk
+	p.pollOnce(fakeQueueStats{stats: stats}, func() uint32 { return state })
+	assert.Equal(t, 0.0, testutil.ToFloat64(c.ResourceAlarmActive.WithLabelValues("memory")))
+	assert.Equal(t, 1.0, testutil.ToFloat64(c.ResourceAlarmActive.WithLabelValues("disk")))
+
+	state = alarmMemory
+	p.pollOnce(fakeQueueStats{stats: stats}, func() uint32 { return state })
+	assert.Equal(t, 1.0, testutil.ToFloat64(c.ResourceAlarmActive.WithLabelValues("memory")))
+	assert.Equal(t, 0.0, testutil.ToFloat64(c.ResourceAlarmActive.WithLabelValues("disk")))
+	assert.Equal(t, 0, testutil.CollectAndCount(c.QueueConsumers), "the per-queue cap still holds")
+}
+
+// TestQueuePoller_AlarmGaugeUpdatesWithoutQueueProvider pins the alarm gauge
+// when no queue provider is wired.
+func TestQueuePoller_AlarmGaugeUpdatesWithoutQueueProvider(t *testing.T) {
+	c := NewCollector("wse_poller_noq_" + sanitize(t.Name()))
+	p := &queuePoller{collector: c}
+	p.pollOnce(nil, func() uint32 { return alarmDisk })
+	assert.Equal(t, 1.0, testutil.ToFloat64(c.ResourceAlarmActive.WithLabelValues("disk")))
+}
+
 func TestQueuePoller_VHostLabel(t *testing.T) {
 	c := NewCollector("wse_poller_vhost_" + sanitize(t.Name()))
 	p := &queuePoller{collector: c}

@@ -1,6 +1,6 @@
 package server
 
-// FINDING 5 — a cumulative (multiple=true) basic.ack / basic.nack settles every
+// A cumulative (multiple=true) basic.ack / basic.nack settles every
 // outstanding delivery up to the tag, but the metrics were incremented exactly
 // once per METHOD. Five settled deliveries must move the counter by five.
 //

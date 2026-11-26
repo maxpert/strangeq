@@ -22,12 +22,12 @@ func raceTestBody(n int) []byte {
 	return b
 }
 
-// raceEnqueueShared enqueues ONE fused shared-body unit (one BodyBlock record
+// raceEnqueueShared enqueues one fused shared-body unit (one BodyBlock record
 // plus one reference record) for the given queue/tag. The reference record
 // carries a bodyRef, so settling it (markAck) looks its BodyBlock up in the
 // segment inventory's `blocks` map.
 //
-// onDone (may be nil) is called when the unit is durable AND indexed.
+// onDone (may be nil) is called when the unit is durable and indexed.
 func raceEnqueueShared(wm *WALManager, queue string, body []byte, offset uint64, onDone func()) error {
 	msg := &protocol.Message{
 		Exchange:     "ex",
@@ -53,31 +53,31 @@ func raceEnqueueShared(wm *WALManager, queue string, body []byte, offset uint64,
 // segmentInventory.blocks.
 //
 // commitBatch registers the batch's shared BodyBlocks in the inventory's
-// `blocks` map. That registration MUST happen under offsetIndexMutex, because
+// `blocks` map. That registration must happen under offsetIndexMutex, because
 // the readers that settle a record (WALManager.Acknowledge /
 // WALManager.PurgeQueue -> segmentRecord.markAck) look the block up in the
-// SAME map while holding only the READ lock. A registration performed outside
+// same map while holding only the read lock. A registration performed outside
 // the lock is an unsynchronised write against that read: the Go runtime
 // aborts with "fatal error: concurrent map read and map write" and the race
 // detector reports the race.
 //
 // The test seeds shared units, then runs PurgeQueue in one goroutine while
-// WriteSharedAsync runs in another, so the settling path (map READ) and the
-// commit path (map WRITE) overlap. Under `go test -race` the test must be
-// clean; with the block registration moved back outside the lock it reports
-// the race.
+// WriteSharedAsync runs in another, so the settling path (map read) and the
+// commit path (map write) overlap. Under `go test -race` the test must be
+// clean; with the block registration outside the lock it would report the
+// race.
 //
 // Two details make that overlap deterministic instead of lucky:
 //
 //   - The purge band advances in steps, so every purge pass settles fresh
 //     records and therefore performs block lookups (an already-acked record
 //     short-circuits in markAck and touches no map at all).
-//   - The commit path is lined up with the purge path through the TEST-ONLY
+//   - The commit path is lined up with the purge path through the test-only
 //     fsync hook: the hook performs the real fdatasync (durability is
 //     unchanged) and then waits until the purger is inside its
 //     read-locked section, so the block registration that follows runs
-//     INSIDE that section - exactly the unsynchronised write the fix
-//     removes.
+//     inside that section, exactly the unsynchronised write the lock
+//     prevents.
 func TestSegmentInventory_BlocksRace(t *testing.T) {
 	tmpDir := t.TempDir()
 	cfg := DefaultWALConfig()
@@ -109,7 +109,7 @@ func TestSegmentInventory_BlocksRace(t *testing.T) {
 	// purgeInside is raised by the purger for the whole duration of its
 	// PurgeQueue call, i.e. while it holds offsetIndexMutex for reading. The
 	// commit path waits for it, so the block registration that follows runs
-	// INSIDE the purger's read-locked section.
+	// inside the purger's read-locked section.
 	var purgeInside atomic.Bool
 	var commits atomic.Int64
 	restore := SetWALGroupCommitFsyncForTest(func(f *os.File) error {
@@ -117,9 +117,9 @@ func TestSegmentInventory_BlocksRace(t *testing.T) {
 			return err
 		}
 		commits.Add(1)
-		// Wait until the purger is provably INSIDE its read-locked section:
+		// Wait until the purger is provably inside its read-locked section:
 		// the flag is raised just before PurgeQueue takes the read lock, so
-		// the flag alone is not enough - it must still be raised one settle
+		// the flag alone is not enough: it must still be raised one settle
 		// interval later, which proves the read lock was taken and is still
 		// held. Bounded: a purger that never reaches the lock must fail the
 		// commit (and therefore the test) instead of spinning forever.
@@ -145,7 +145,7 @@ func TestSegmentInventory_BlocksRace(t *testing.T) {
 
 	// Concurrent phase: one goroutine keeps committing shared units (each
 	// commit registers a BodyBlock in the inventory) while another keeps
-	// purging the queue (each purge settles records and therefore READS the
+	// purging the queue (each purge settles records and therefore reads the
 	// inventory's blocks map).
 	writerDone := make(chan struct{})
 	go func() {

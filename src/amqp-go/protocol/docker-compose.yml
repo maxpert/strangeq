@@ -2,10 +2,11 @@ version: '3.8'
 
 services:
   rabbitmq:
-    # Must match the tag the conformance path pins (src/amqp-go/Makefile:49) and
-    # the version the locked wire values were captured against (RabbitMQ 4.3.2):
-    # the conformance suite compares against real broker behaviour, so a stale
-    # major here silently invalidates the comparison.
+    # Same image tag as the conformance-rabbitmq target in src/amqp-go/Makefile.
+    # The conformance suite's expected wire values were captured against
+    # RabbitMQ 4.3.2. The published benchmarks used 4.4.0, a later 4.x release.
+    # Keep this on major version 4, or the suite compares against different
+    # broker behaviour.
     image: rabbitmq:4-management
     container_name: rabbitmq-test
     ports:

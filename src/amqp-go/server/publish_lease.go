@@ -12,12 +12,12 @@ import (
 	"go.uber.org/zap"
 )
 
-// WS-I Phase B: header-time fair publish lease — reader/handler wiring.
+// Header-time fair publish lease: reader/handler wiring.
 //
 // The lease bounds DECLARED publish body bytes (plus fixed framing) from the
 // content-header read until the broker reports every accepted durable copy
 // complete (or a synchronous path returns, or teardown discards the publish).
-// The strict multiplexed-connection rule (spec §B.3a):
+// The strict multiplexed-connection rule:
 //
 //   - A blocking Reserve is allowed ONLY when no earlier leased body is still
 //     unread on this connection (owed == 0).
@@ -50,7 +50,7 @@ func (s *Server) publishLimiter() *PublishLimiter {
 		}
 		// Wire the PutPendingMessage lease-leak recovery counter. NOTE: the
 		// protocol-level hook is PROCESS-WIDE (last server to build a limiter
-		// wins) — acceptable because production runs one server per process
+		// wins), acceptable because production runs one server per process
 		// and the counter's contract is "must stay zero". Resolved at call
 		// time so a collector installed after Build still reports.
 		protocol.SetLeaseLeakReporter(func() {
@@ -64,7 +64,7 @@ func (s *Server) publishLimiter() *PublishLimiter {
 
 // buildLimiterHooks wires the limiter's observation callbacks to metrics and
 // the test-only step hook and created/released counters. The hooks consult
-// the server fields AT CALL TIME: they are set before Start (production:
+// the server fields at call time: they are set before Start (production:
 // during Build) and never change while traffic flows, so the reads are
 // stable; the per-call nil checks keep the production cost at a few branches
 // per grant/release.
@@ -105,7 +105,7 @@ func (s *Server) buildLimiterHooks(l *PublishLimiter) *LimiterHooks {
 	}
 }
 
-// readerState is the reader goroutine's working state (WS-I Phase B), living
+// readerState is the reader goroutine's working state, living
 // on the connRuntime so the processor can clear owed entries on a
 // server-initiated channel close. pending/pendingBytes are READER-OWNED (no
 // lock); owed is guarded by owedMu; owedCount is the lock-free owed==0 check
@@ -120,7 +120,7 @@ type readerState struct {
 }
 
 // owedBody is the progress tracker for one leased header whose body bytes
-// have not all been read yet (spec §B.3a).
+// have not all been read yet.
 type owedBody struct {
 	remaining    uint64
 	lastProgress time.Time
@@ -210,12 +210,12 @@ func frameMaxForLease(conn *protocol.Connection) uint32 {
 	return protocol.MaxInboundFrameSize
 }
 
-// leaseForHeaderFrame applies the WS-I Phase B header-time lease rule for a
+// leaseForHeaderFrame applies the header-time lease rule for a
 // just-read content-header frame and returns whether the reader may continue
 // (the frame is enqueued normally then). A false return means the reader must
 // exit AT ONCE: the wait was aborted (teardown / limiter close / processor
 // stall), or a nested header could not be leased and the connection is being
-// closed with 506 — the nested content is never admitted.
+// closed with 506; the nested content is never admitted.
 //
 // Pairing contract: on a true return EXACTLY one entry (lease or nil) has
 // been pushed to conn.LeaseFIFO for this frame, so the processor's Pop pairs
@@ -232,8 +232,8 @@ func (s *Server) leaseForHeaderFrame(rt *connRuntime, frame *protocol.Frame, rs 
 	}
 
 	// Decode the declared body size from payload bytes [4:12] (class-id,
-	// weight, then body-size). A short payload — or a declared size over
-	// MaxMessageSize — pairs a nil lease: the processor produces the existing
+	// weight, then body-size). A short payload, or a declared size over
+	// MaxMessageSize, pairs a nil lease: the processor produces the existing
 	// malformed/406 outcome and its body frames are discarded by the existing
 	// channel-close gates, never entering the broker.
 	valid := false
@@ -294,7 +294,7 @@ func (s *Server) leaseForHeaderFrame(rt *connRuntime, frame *protocol.Frame, rs 
 		le, ok := limiter.TryReserve(conn.ID, bytes)
 		if !ok {
 			if limiter.Closed() {
-				// Shutdown raced us — exit quietly (NOT an overbudget close).
+				// Shutdown raced us: exit quietly (NOT an overbudget close).
 				protocol.PutFrame(frame)
 				return false
 			}
@@ -314,7 +314,7 @@ func (s *Server) leaseForHeaderFrame(rt *connRuntime, frame *protocol.Frame, rs 
 	if bodySize > 0 && !limiter.disabled() {
 		// bodySize == 0 takes the lease but owes nothing (the message
 		// completes at the header). A disabled limiter skips owed tracking
-		// entirely (the pre-WS-I baseline).
+		// entirely (the pre-lease baseline).
 		rs.addOwed(frame.Channel, bodySize)
 	}
 	return true
@@ -329,7 +329,7 @@ func drainLeaseFIFO(conn *protocol.Connection) {
 }
 
 // revokeAndDrainConnectionLeases aborts every publish lease the connection
-// still owns — header leases queued for the processor, the in-flight header
+// still owns, header leases queued for the processor, the in-flight header
 // lease, and leases held by half-received publishes. Once-only (the
 // leasesRevoked flag also tells the processor to discard further header/body
 // content instead of admitting it unleased). Broker-owned transferred leases
@@ -385,7 +385,7 @@ func (s *Server) leaseClose506(rt *connRuntime, channel uint16, wireReason, logR
 }
 
 // waitForHeaderLease waits for a queued lease reservation WITHOUT reading the
-// socket. While waiting it keeps the SQ-13 hand-off alive: buffered (pending)
+// socket. While waiting it keeps the reader-backpressure hand-off alive: buffered (pending)
 // frames are handed to processFrames whenever the frame budget allows, so a
 // full FrameQueue plus a parked processor can never wedge behind the wait.
 // Returns (token, true) on grant, (zero, true) when the connection is closing
@@ -445,8 +445,8 @@ func (s *Server) waitForHeaderLease(rt *connRuntime, channel uint16, wait *Lease
 			return protocol.PublishLeaseToken{}, false
 		case <-stall.C:
 			if rt.procSeq.Load() == seq && (len(rs.pending) > 0 || conn.LeaseFIFO.Len() > 0 || len(conn.FrameQueue) > 0) {
-				// PROCESSOR STALL: content is queued but the processor made
-				// no progress for a whole writeTimeout — the wait can never
+				// Processor stall: content is queued but the processor made
+				// no progress for a whole writeTimeout; the wait can never
 				// complete. Cancel it and close with 506.
 				wait.Cancel()
 				s.leaseClose506(rt, channel,

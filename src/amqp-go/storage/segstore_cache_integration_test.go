@@ -24,7 +24,7 @@ func newSegstoreCacheTestStorage(t *testing.T, queueBytes, globalBytes int64) *S
 }
 
 // evictResidentForCacheTest forces a cold read without acknowledging the tag.
-// WI3 replaces the ring operation with hotCache.Delete.
+// The hot cache's Delete replaces the old ring operation.
 func evictResidentForCacheTest(t *testing.T, ds *StorageEngine, queue string, tag uint64) {
 	t.Helper()
 	require.True(t, ds.hot.Delete(queue, tag), "test premise: message starts hot")
@@ -42,7 +42,7 @@ func TestSegstoreCacheMissReadsThrough(t *testing.T) {
 	assert.Equal(t, msg.Body, got.Body)
 	count, err := ds.GetQueueMessageCount(queue)
 	require.NoError(t, err)
-	// The hot cache holds PUBLISHED, hot-resident messages only. A cold read
+	// The hot cache holds published, hot-resident messages only. A cold read
 	// serves the durable record but must not change the reported count: the
 	// TTL reaper probes every ready tag on every sweep, and a probe that
 	// inflated the count would make the reaper see phantom queued messages.
@@ -95,7 +95,7 @@ func TestSegstoreAckInvalidatesAfterColdRead(t *testing.T) {
 	count, err = ds.GetQueueMessageCount(queue)
 	require.NoError(t, err)
 	assert.Zero(t, count, "the ack must leave the count at zero")
-	// The guard: an acknowledgement that lands AFTER the tier read must make
+	// The guard: an acknowledgement that lands after the tier read must make
 	// the record unservable. The re-check consults the WAL directly, so it
 	// holds whether or not the read was cached.
 	_, err = ds.GetMessage(queue, tag)

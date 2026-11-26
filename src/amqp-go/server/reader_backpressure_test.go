@@ -9,7 +9,7 @@ import (
 )
 
 // ============================================================================
-// SQ-13 reader TCP backpressure.
+// Reader TCP backpressure.
 //
 // Root cause: the 1P/1C transient. A producer floods faster than processFrames
 // drains conn.FrameQueue. The old reader refused to block: it buffered every
@@ -17,10 +17,10 @@ import (
 // then force-closed the connection, losing the backlog and collapsing
 // throughput to dead air.
 //
-// The fix converts the reader from "buffer-until-death" to
+// The reader works as "block-for-TCP-backpressure" rather than "buffer-until-death":
 // "block-for-TCP-backpressure": while a backlog persists (FrameQueue full) the
 // reader BLOCKS on the FrameQueue hand-off instead of reading more frames off
-// the socket. Not reading the socket IS the backpressure — the kernel RX window
+// the socket. Not reading the socket IS the backpressure; the kernel RX window
 // fills, the producer's write() blocks, and the producer is paced to
 // processFrames' drain rate. The block is bounded by a probe timer so an ack or
 // control frame trapped behind the flood on a shared connection is still read
@@ -30,12 +30,12 @@ import (
 // These tests drive readFrames directly over a synchronous net.Pipe with a
 // tiny FrameQueue, mirroring reader_overflow_test.go / reader_pause_test.go.
 // net.Pipe blocks the client Write the instant the reader stops reading, which
-// is exactly the backpressure signal — no port 5672 needed. Run under -race.
+// is exactly the backpressure signal; no port 5672 needed. Run under -race.
 // ============================================================================
 
 // basicConsumeFrameBytes builds the wire bytes of a basic.consume method frame
 // (class 60, method 20) on channel 1. It is NOT an ack frame, so readFrames
-// routes it through pending/FrameQueue rather than diverting it to AckQueue —
+// routes it through pending/FrameQueue rather than diverting it to AckQueue,
 // modelling a control frame trapped behind a publish flood on a shared
 // connection.
 func basicConsumeFrameBytes(t testing.TB) []byte {
@@ -104,7 +104,7 @@ func TestReaderBackpressures_NoCloseWhenBacklogged(t *testing.T) {
 	case <-allDrained:
 		// correct: the reader paced the flood to the drainer and delivered every frame
 	case <-readerDone:
-		t.Fatal("reader closed the connection while backlogged (hard-cap close) — backpressure not applied")
+		t.Fatal("reader closed the connection while backlogged (hard-cap close); backpressure not applied")
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out before all frames drained")
 	}
@@ -116,7 +116,7 @@ func TestReaderBackpressures_NoCloseWhenBacklogged(t *testing.T) {
 // TestReaderProbeDrainsAckWhileBacklogged proves the ack-starvation invariant.
 // With the FrameQueue full and never drained, the reader parks on the hand-off.
 // A basic.ack sent behind the flood must still be read within a few probe
-// intervals and diverted to AckQueue — the very path that releases the prefetch
+// intervals and diverted to AckQueue; the very path that releases the prefetch
 // gate on a shared publish+consume connection. A naive "never read while
 // blocked" implementation traps the ack forever and this fails.
 func TestReaderProbeDrainsAckWhileBacklogged(t *testing.T) {
@@ -155,7 +155,7 @@ func TestReaderProbeDrainsAckWhileBacklogged(t *testing.T) {
 	case <-readerDone:
 		t.Fatal("reader exited instead of probing for the ack")
 	case <-time.After(3 * time.Second):
-		t.Fatal("ack trapped behind the publish flood — probe never drained it (ack-starvation deadlock)")
+		t.Fatal("ack trapped behind the publish flood; probe never drained it (ack-starvation deadlock)")
 	}
 
 	clientConn.Close()
@@ -164,7 +164,7 @@ func TestReaderProbeDrainsAckWhileBacklogged(t *testing.T) {
 
 // TestReaderProbeDrainsControlFrame is the debate's deadlock catch: a non-ack
 // control frame (basic.consume) trapped behind a publish flood on a backlogged
-// connection must still be read within a few probe intervals — proving no
+// connection must still be read within a few probe intervals, proving no
 // consume-staleness hang. Unlike an ack it is not diverted to AckQueue, so we
 // observe it via the client Write completing: on net.Pipe the Write returns only
 // once the reader has consumed those bytes off the socket. A naive "never read
@@ -212,7 +212,7 @@ func TestReaderProbeDrainsControlFrame(t *testing.T) {
 	case <-readerDone:
 		t.Fatal("reader exited instead of probing for the control frame")
 	case <-time.After(3 * time.Second):
-		t.Fatal("control frame trapped behind the publish flood — probe never read it (consume-staleness hang)")
+		t.Fatal("control frame trapped behind the publish flood; probe never read it (consume-staleness hang)")
 	}
 
 	clientConn.Close()

@@ -7,10 +7,10 @@ import (
 	"github.com/maxpert/amqp-go/protocol"
 )
 
-// TestPurgeQueueRemovesOnlyTheRequestedTagBand is T1 from spec-b4: PurgeQueue
+// TestPurgeQueueRemovesOnlyTheRequestedTagBand pins that PurgeQueue
 // must be band-scoped, not a whole-ring wipe. A message whose composite
 // delivery tag falls outside the requested [minTag, maxTag] band (as if it
-// belonged to a different queue incarnation's ordinal — see
+// belonged to a different queue incarnation's ordinal; see
 // broker/tag_packing.go) must survive a purge of another band untouched.
 //
 // Messages are stored transient (DeliveryMode 1) so GetMessage's WAL/segment
@@ -38,8 +38,8 @@ func TestPurgeQueueRemovesOnlyTheRequestedTagBand(t *testing.T) {
 
 	inBandTag1 := band1Base + 1
 	inBandTag2 := band1Base + 2
-	// AtomicRing addresses its slot purely from the LOW bits of the tag
-	// (slot = tag & mask, mask sized off the ring's fixed slot count — see
+	// AtomicRing addresses its slot purely from the low bits of the tag
+	// (slot = tag & mask, mask sized off the ring's fixed slot count, see
 	// storage/atomic_ring.go); the ordinal lives entirely above the mask, so a
 	// low-seq collision with an in-band tag would alias to the same ring slot
 	// and get pushed to the WAL-spill path, masking exactly the ring-purge

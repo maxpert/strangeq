@@ -16,7 +16,7 @@ import (
 
 // TestForbiddenLock_OverviewDoesNotBlock holds every lock that is FORBIDDEN to
 // a management request and proves /api/overview and /api/queues still return
-// within a per-call deadline (NFR-011/FR-API-007, spec §12C).
+// within a per-call deadline.
 func TestForbiddenLock_OverviewDoesNotBlock(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	e.declareQueue(t, "locked-q", queueDeclareRequest{Durable: true})
@@ -64,10 +64,10 @@ func TestForbiddenLock_OverviewDoesNotBlock(t *testing.T) {
 
 // TestForbiddenLockGate_ASTScan is the mechanical gate behind
 // amqp_management_forbidden_lock_acquired_total: the management package source
-// must never reference a forbidden accessor (NFR-011/016, spec-03 §5 test 21).
+// must never reference a forbidden accessor.
 //
 // `conn.Closed` (protocol.Connection) is allowed; `ch.Closed`
-// (protocol.Channel) is not — the connection-level atomic is the AMQP-side
+// (protocol.Channel) is not; the connection-level atomic is the AMQP-side
 // close flag read only through the connection registry.
 func TestForbiddenLockGate_ASTScan(t *testing.T) {
 	// ALWAYS forbidden: an accessor whose mere presence takes a forbidden lock.
@@ -83,7 +83,7 @@ func TestForbiddenLockGate_ASTScan(t *testing.T) {
 	// only through a channel-typed receiver; flag them when the receiver
 	// identifier is channel-named. server.ChannelView exposes same-named
 	// LOCK-FREE fields and conn.Closed is protocol.Connection's atomic, so both
-	// are exempt. PrefetchCount/Transactional are now atomic (BOB-3) and are
+	// are exempt. PrefetchCount/Transactional are now atomic and are
 	// read lock-free, so they are NOT forbidden. The hold-the-lock test below is
 	// the deterministic proof; this scan is the mechanical guard.
 	channelFields := map[string]bool{
@@ -151,8 +151,7 @@ func TestForbiddenLockGate_ASTScan(t *testing.T) {
 // amqp_management_forbidden_lock_acquired_total: no management request path
 // calls ManagementForbiddenLock, so the counter cannot fire. The real barrier
 // is the AST gate above plus the hold-the-lock deadline test; this test exists
-// so the metric is not read as evidence of a runtime check that does not exist
-// (NFR-011).
+// so the metric is not read as evidence of a runtime check that does not exist.
 func TestForbiddenLockMetric_NotRuntimeReachable(t *testing.T) {
 	files, err := filepath.Glob("*.go")
 	if err != nil {

@@ -13,14 +13,15 @@ func interfacesEngineConfigZero() interfaces.EngineConfig {
 	return interfaces.EngineConfig{}
 }
 
-// WS-C C6: ValidateStorageIntegrity/RepairCorruption returned an empty
-// SUCCESS, which reports a validation that never ran. A real implementation
-// would have to scan every WAL file and segment twice per boot (the
-// classified recovery scan that follows does the work once), so the honest
-// answer is "not implemented" — fail closed — and the server seam treats it
-// as "capability unavailable", never as success and never as corruption.
+// ValidateStorageIntegrity and RepairCorruption must not return an empty
+// success, which would report a validation that never ran. A real
+// implementation would have to scan every WAL file and segment twice per boot
+// (the classified recovery scan that follows does the work once), so the
+// honest answer is "not implemented", fail closed, and the server seam treats
+// it as "capability unavailable", never as success and never as corruption.
 
-// TestValidateStorageIntegrity_FailsClosed (TDD test 22).
+// TestValidateStorageIntegrity_FailsClosed checks that the unimplemented integrity
+// and repair calls return ErrNotImplemented with non-nil stats instead of a fake success.
 func TestValidateStorageIntegrity_FailsClosed(t *testing.T) {
 	ds, err := NewStorageEngineWithConfig(t.TempDir(), interfacesEngineConfigZero())
 	require.NoError(t, err)

@@ -1,20 +1,20 @@
 package storage
 
-// W8: the eager next-file pre-open.
+// The eager next-file pre-open.
 //
-// The roll used to run its retired-file directory F_FULLFSYNC inline under
-// fileMutex on the commit path. Under crash_model: barrier nothing else flushes
-// the drive cache, so that call paid the whole previous file's backlog (~109 ms
-// for a 512 MiB file) while the committer held fileMutex — the F3 confirm tail.
+// A roll that ran the retired file's directory F_FULLFSYNC inline under
+// fileMutex on the commit path would pay the whole previous file's backlog
+// (~109 ms for a 512 MiB file) while the committer held fileMutex, because
+// under crash_model: barrier nothing else flushes the drive cache. That is the
+// confirm tail.
 //
-// W8 moves the CREATE off the commit path into a helper goroutine
+// The pre-open moves the create off the commit path into a helper goroutine
 // (preopenNext): step 2 creates + opens + directory-syncs the next file and
 // parks it. rollFile then only swaps the parked handle. Under crash_model:
-// barrier step 1 (the retired file's tail flush) is DROPPED entirely — the
-// frontier recovery rule no longer depends on it and nothing defers media
-// writes any more; force_flush keeps it as shipped. These tests pin the control
-// flow with the syncDir / walOpenFile seams and the pre-open completion hook,
-// never with sleeps.
+// barrier step 1 (the retired file's tail flush) is dropped entirely: the
+// frontier recovery rule does not depend on it and nothing defers media writes;
+// force_flush keeps it. These tests pin the control flow with the syncDir /
+// walOpenFile seams and the pre-open completion hook, never with sleeps.
 
 import (
 	"fmt"
@@ -41,7 +41,7 @@ func preopenMsg(tag uint64) *protocol.Message {
 }
 
 // noopGroupCommit removes the real (slow) confirm barrier from the live-WAL
-// W8 fixtures; these tests exercise CONTROL FLOW, not durability.
+// pre-open fixtures; these tests exercise control flow, not durability.
 func noopGroupCommit(t *testing.T) {
 	t.Helper()
 	restore := SetWALGroupCommitFsyncForTest(func(*os.File) error { return nil })
@@ -80,12 +80,12 @@ func walFileExists(t *testing.T, sw *QueueWAL, num uint64) bool {
 	return err == nil
 }
 
-// TestWALPreopen_RollTakesParkedFileWithoutBlockingOnTheFlush is THE decisive
-// W8 test (T-W8-1). With a file parked and the helper's directory flush
-// deliberately BLOCKED, a roll on the commit path must still complete AND must
+// TestWALPreopen_RollTakesParkedFileWithoutBlockingOnTheFlush is the decisive
+// pre-open test. With a file parked and the helper's directory flush
+// deliberately blocked, a roll on the commit path must still complete and must
 // issue neither an open nor a directory flush of its own: it only swaps the
 // parked handle. If it fell back to the inline open it would call walOpenFile
-// (and, for a fresh file, syncDir) — both observed here.
+// (and, for a fresh file, syncDir), both observed here.
 func TestWALPreopen_RollTakesParkedFileWithoutBlockingOnTheFlush(t *testing.T) {
 	dir := t.TempDir()
 	wm, err := NewWALManagerWithConfig(dir, coldTailWALConfig())
@@ -129,7 +129,7 @@ func TestWALPreopen_RollTakesParkedFileWithoutBlockingOnTheFlush(t *testing.T) {
 		isArmed := armed
 		mu.Unlock()
 		if isArmed {
-			// Block EVERY armed directory fsync so a roll that fell back and
+			// Block every armed directory fsync so a roll that fell back and
 			// tried to create a file would land here and hang.
 			<-gate
 		}
@@ -157,7 +157,7 @@ func TestWALPreopen_RollTakesParkedFileWithoutBlockingOnTheFlush(t *testing.T) {
 	armed = true
 	mu.Unlock()
 
-	// The next roll must consume the parked file — no open, no flush. Run it
+	// The next roll must consume the parked file with no open and no flush. Run it
 	// off-goroutine so a blocked commit path fails the test instead of hanging
 	// it.
 	rolled := make(chan error, 1)
@@ -194,8 +194,8 @@ func TestWALPreopen_RollTakesParkedFileWithoutBlockingOnTheFlush(t *testing.T) {
 }
 
 // TestWALPreopen_NoParkFallsBackToInlineOpen pins the degradation path: with
-// the helper disabled, every roll takes the pre-W8 inline open and a fresh file
-// is created. This is the baseline behaviour W8 must never regress.
+// the helper disabled, every roll takes the inline open and a fresh file
+// is created. This is the baseline behaviour the pre-open must never regress.
 func TestWALPreopen_NoParkFallsBackToInlineOpen(t *testing.T) {
 	t.Cleanup(SetWALPreopenEnabledForTest(false))
 
@@ -211,9 +211,9 @@ func TestWALPreopen_NoParkFallsBackToInlineOpen(t *testing.T) {
 		"the active file must exist on disk")
 }
 
-// TestWALPreopen_FailedPreopenFallsBackToInlineOpen pins T-W8-2: when the
+// TestWALPreopen_FailedPreopenFallsBackToInlineOpen pins that when the
 // helper's open of the next file fails, nothing is parked and the roll falls
-// back to the inline open, which succeeds. Only the FIRST open of the target is
+// back to the inline open, which succeeds. Only the first open of the target is
 // faulted, so the helper's attempt fails and the roll's inline attempt wins.
 func TestWALPreopen_FailedPreopenFallsBackToInlineOpen(t *testing.T) {
 	dir := t.TempDir()
@@ -232,7 +232,7 @@ func TestWALPreopen_FailedPreopenFallsBackToInlineOpen(t *testing.T) {
 	})
 	defer restoreDone()
 
-	// Fault only the FIRST open of file 3 (the helper's pre-open); the roll's
+	// Fault only the first open of file 3 (the helper's pre-open); the roll's
 	// inline retry must be allowed through.
 	target := fmt.Sprintf("%020d%s", uint64(3), WALFileExtension)
 	var mu sync.Mutex
@@ -270,8 +270,8 @@ func TestWALPreopen_FailedPreopenFallsBackToInlineOpen(t *testing.T) {
 		"a failed pre-open must not stop the roll: the inline open is the fallback")
 }
 
-// TestWALPreopen_RollWaitsForInFlightOpen pins T-W8-5: a roll that needs the
-// exact file the helper is still opening WAITS for that result rather than
+// TestWALPreopen_RollWaitsForInFlightOpen pins that a roll that needs the
+// exact file the helper is still opening waits for that result rather than
 // opening the same path a second time. The helper's second directory sync (the
 // creation sync inside its step 2 under barrier mode) is gated, so the helper
 // is stuck mid-open while the roll arrives; the roll must block until the gate
@@ -321,8 +321,8 @@ func TestWALPreopen_RollWaitsForInFlightOpen(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 
-	// Fill file 2: the roll wants file 3, which the helper is opening — it must
-	// wait, so the write must NOT complete while the gate is held.
+	// Fill file 2: the roll wants file 3, which the helper is opening, so it
+	// must wait and the write must not complete while the gate is held.
 	before := sw.fileNum.Load()
 	rolled := make(chan error, 1)
 	go func() {
@@ -360,7 +360,7 @@ func TestWALPreopen_RollWaitsForInFlightOpen(t *testing.T) {
 	require.True(t, walFileExists(t, sw, sw.fileNum.Load()))
 }
 
-// TestWALPreopen_CloseDiscardsParkedFileAndRebootIsClean pins T-W8-4: a parked
+// TestWALPreopen_CloseDiscardsParkedFileAndRebootIsClean pins that a parked
 // (unused) header-only file is removed on a clean close, and a reboot is clean.
 func TestWALPreopen_CloseDiscardsParkedFileAndRebootIsClean(t *testing.T) {
 	dir := t.TempDir()
@@ -396,10 +396,10 @@ func TestWALPreopen_CloseDiscardsParkedFileAndRebootIsClean(t *testing.T) {
 	require.NotEmpty(t, msgs, "the durable records must still be recoverable")
 }
 
-// TestWALPreopen_LeftoverParkedFileIsBenignOnBoot pins the crash case the
-// diagnosis names: a pre-opened (header-only, 0-record) file left on disk after
-// a crash must not affect recovery — the newest file is empty, and the records
-// in the files below it are recovered.
+// TestWALPreopen_LeftoverParkedFileIsBenignOnBoot pins the crash case where a
+// pre-opened (header-only, 0-record) file is left on disk after a crash. It
+// must not affect recovery: the newest file is empty, and the records in the
+// files below it are recovered.
 func TestWALPreopen_LeftoverParkedFileIsBenignOnBoot(t *testing.T) {
 	dir := t.TempDir()
 
@@ -429,19 +429,19 @@ func TestWALPreopen_LeftoverParkedFileIsBenignOnBoot(t *testing.T) {
 }
 
 // TestWALPreopen_RetiredFileTailDefectIsBenign is the crash-after-swap recovery
-// test, UPDATED FOR THE NO-FLUSH REALITY.
+// test.
 //
-// W8 no longer defers a retired-file tail flush: under barrier mode step 1 is
-// DROPPED entirely, and nothing defers media writes any more. But a crash can
+// The pre-open does not defer a retired-file tail flush: under barrier mode
+// step 1 is dropped entirely, and nothing defers media writes. But a crash can
 // still leave the just-retired file (F-) with a bounded tail defect while the
 // pre-opened next file (F) exists as a header-only, data-empty stub. The
 // frontier rule (see walTailRule) must treat a bounded defect on F- as benign,
-// exactly as R-TAIL-HOLE did for the second-newest file, and force_flush keeps
-// the two-newest rule.
+// exactly as the torn-tail rule does for the second-newest file, and
+// force_flush keeps the two-newest rule.
 //
-// Fixture: file 1 clean, file 2 = [records][bounded hole][records], file 3 = the
-// pre-opened header-only file (newest). Boot must succeed and recover file 1
-// plus file 2's contiguous prefix, in BOTH modes.
+// Fixture: file 1 clean, file 2 = [records][bounded hole][records], file 3 =
+// the pre-opened header-only file (newest). Boot must succeed and recover file
+// 1 plus file 2's contiguous prefix, in both modes.
 func TestWALPreopen_RetiredFileTailDefectIsBenign(t *testing.T) {
 	for _, mode := range []struct {
 		name      string

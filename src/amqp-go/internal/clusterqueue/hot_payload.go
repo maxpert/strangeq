@@ -175,8 +175,27 @@ func (c *HotPayloadCache) copyBody(body *journalBody, dst []byte) bool {
 	if entry == nil || !entry.linked || entry.data == nil {
 		return false
 	}
+	if sp := body.splice; sp != nil {
+		n := copy(dst, sp.prefix)
+		copy(dst[n:], entry.data[body.hotStart+sp.rawSkip:body.hotStart+sp.rawSize])
+		return true
+	}
 	copy(dst, entry.data[body.hotStart:body.hotStart+body.size])
 	return true
+}
+
+// share makes to a second owner of from's hot entry. It is nil-safe and does
+// nothing when from has no entry. Only the apply goroutine calls it.
+func (c *HotPayloadCache) share(from, to *journalBody) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if entry := from.hotPayload; entry != nil {
+		to.hotPayload, to.hotStart = entry, from.hotStart
+		entry.bodies++
+	}
 }
 
 func (c *HotPayloadCache) remove(body *journalBody) {

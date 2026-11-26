@@ -1,5 +1,5 @@
-// Command benchgate is the no-regression referee for StrangeQ's Wave 2 perf
-// gate (design doc "W0 — Perf-gate harness"). It compares a HEAD benchmark
+// Command benchgate is the no-regression referee for StrangeQ's perf
+// gate. It compares a HEAD benchmark
 // run against the committed baseline (testdata/bench-baseline.txt) and
 // fails if any in-scope benchmark's mean regresses by more than
 // -max-delta-pct at p<0.05, or if any allocs/op (or other non-latency /op
@@ -8,7 +8,7 @@
 // Both inputs may contain benchmarks from several packages appended
 // together (see the Makefile's bench-gate/bench-baseline-refresh targets,
 // one `go test <pkg> ...` invocation per in-scope package). benchgate splits
-// each input by its "pkg:" markers and runs a SEPARATE benchstat comparison
+// each input by its "pkg:" markers and runs a separate benchstat comparison
 // per package, so two benchmarks that happen to share a name in different
 // packages are never compared against each other.
 //
@@ -59,7 +59,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	// Comparability is checked for EVERY package before ANY package is
+	// Comparability is checked for every package before any package is
 	// compared. A gate that prints "pkg/a: PASS" and only then discovers it
 	// cannot compare pkg/b has already published a number it has no basis
 	// for; and a reader who sees one PASS line reasonably assumes the run
@@ -73,7 +73,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	for _, pkg := range newOrder {
 		baselineBody, ok := baselineByPkg[pkg]
 		if !ok {
-			fmt.Fprintf(stdout, "benchgate: %s: no baseline section found — new benchmark(s) not yet in testdata/bench-baseline.txt; skipping (run make bench-baseline-refresh once these are reviewed)\n", pkg)
+			fmt.Fprintf(stdout, "benchgate: %s: no baseline section found; new benchmark(s) not yet in testdata/bench-baseline.txt; skipping (run make bench-baseline-refresh once these are reviewed)\n", pkg)
 			continue
 		}
 
@@ -104,7 +104,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	// whole `go test <pkg> -bench=...` invocation was removed from the
 	// Makefile or its regex stopped matching anything. Silently accepting
 	// that would let the gate's own scope shrink to nothing without anyone
-	// noticing — a hard failure, not an info line.
+	// noticing. That is a hard failure, not an info line.
 	for _, pkg := range sortedKeys(baselineByPkg) {
 		if _, ok := newByPkg[pkg]; !ok {
 			allRegressions = append(allRegressions, regression{
@@ -117,7 +117,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if len(allRegressions) > 0 {
-		fmt.Fprintln(stderr, "benchgate: FAIL — regression(s) exceeding the gate:")
+		fmt.Fprintln(stderr, "benchgate: FAIL; regression(s) exceeding the gate:")
 		for _, r := range allRegressions {
 			fmt.Fprintln(stderr, "  "+r.String())
 		}
@@ -125,30 +125,30 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if !anyCompared {
-		fmt.Fprintln(stderr, "benchgate: no package present in both baseline and new run — nothing was actually gated")
+		fmt.Fprintln(stderr, "benchgate: no package present in both baseline and new run; nothing was actually gated")
 		return 2
 	}
 
-	fmt.Fprintln(stdout, "benchgate: PASS — no regression exceeding the gate")
+	fmt.Fprintln(stdout, "benchgate: PASS; no regression exceeding the gate")
 	return 0
 }
 
-// checkComparable verifies that, for every package present on both sides,
+// checkComparable checks that, for every package present on both sides,
 // the baseline and the new run were produced under the same benchstat
 // configuration (goos/goarch/cpu). It reports true when the whole run is
 // comparable, and otherwise writes a hard error to stderr naming every
 // mismatching key.
 //
-// This exists because a hardware-mismatched baseline has TWO distinct failure
-// modes, both of which the gate previously exhibited on real data:
+// This exists because a hardware-mismatched baseline has two distinct failure
+// modes, both of which the gate exhibits when it compares across machines:
 //
 //   - When the benchmark names also differ (GOMAXPROCS is part of a
 //     benchmark's name, so an M4 Max/16-CPU baseline yields "-16" suffixes
 //     and a 12-CPU run yields "-12"), benchstat emits degenerate
 //     single-configuration tables and the parser turned raw metric values
 //     into percentages: 41 fabricated regressions in one run.
-//   - When the benchmark names happen to MATCH — same GOMAXPROCS, different
-//     silicon — the gate compared two machines against each other and
+//   - When the benchmark names happen to match (same GOMAXPROCS, different
+//     silicon), the gate compared two machines against each other and
 //     reported the result as an ordinary verdict, with nothing in the output
 //     to indicate it.
 //
@@ -156,7 +156,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 // check is not "detect the degenerate table shape": that shape is a symptom,
 // visible only in the first case.
 //
-// The CPU count and model are deliberately NOT normalised away. They are part
+// The CPU count and model are deliberately not normalised away. They are part
 // of what makes two benchmark runs comparable, so a mismatch is a fact about
 // the measurement, not noise in the naming. The resolution is to refresh the
 // baseline on the machine doing the gating (make bench-baseline-refresh) and
@@ -181,7 +181,7 @@ func checkComparable(baselineByPkg, newByPkg map[string][]byte, newOrder []strin
 		return true
 	}
 
-	fmt.Fprintln(stderr, "benchgate: CANNOT COMPARE — the baseline and this run were not produced under the same")
+	fmt.Fprintln(stderr, "benchgate: CANNOT COMPARE; the baseline and this run were not produced under the same")
 	fmt.Fprintln(stderr, "  benchstat configuration, so no delta between them would mean anything. No verdict is")
 	fmt.Fprintln(stderr, "  reported below, and none should be inferred from the absence of one.")
 	for _, b := range bad {

@@ -11,7 +11,7 @@ import (
 	"github.com/maxpert/amqp-go/server"
 )
 
-// --- optional broker/server accessor discovery (spec mgmt-03 §7) ---
+// --- optional broker/server accessor discovery ---
 //
 // The management package holds *server.Server and discovers these through
 // structural interfaces. It never imports broker internals; when a seam is
@@ -41,9 +41,9 @@ type consumerViews interface {
 	ConsumerViews() []broker.ConsumerView
 }
 
-// bindingLister is the optional aggregate-binding seam (BOB-4). Production's
+// bindingLister is the optional aggregate-binding seam. Production's
 // *server.StorageBrokerAdapter always implements it; a custom UnifiedBroker may
-// not, in which case every binding endpoint returns 501 (the pre-BOB-4
+// not, in which case every binding endpoint returns 501 (the earlier
 // contract).
 type bindingLister interface {
 	ListBindings() ([]broker.BindingView, error)
@@ -57,8 +57,8 @@ func (s *Server) broker() server.UnifiedBroker {
 }
 
 // entityTotals returns the five entity counts and whether they are coherent.
-// Coherent requires both the BOB-11 snapshot seam AND the production observer
-// being wired; otherwise it falls back to independent reads (FR-API-002) with
+// Coherent requires both the entity snapshot seam AND the production observer
+// being wired; otherwise it falls back to independent reads with
 // snapshot_coherent:false.
 func (s *Server) entityTotals() (server.EntityTotals, bool) {
 	var t server.EntityTotals
@@ -79,7 +79,7 @@ func (s *Server) entityTotals() (server.EntityTotals, bool) {
 	// Fallback: independent reads. Server.Mutex.RLock and the metadata-store
 	// read lock inside GetQueues/GetExchanges are permitted; Lifecycle.GetStats
 	// (which takes the forbidden Channel.Mutex) is never called. The wait for
-	// the permitted Server.Mutex read lock is observed (OPS-003/NFR-011); the
+	// the permitted Server.Mutex read lock is observed; the
 	// seam path above is lock-free and takes no such lock.
 	if srv := s.opts.Server; srv != nil {
 		lockStart := time.Now()
@@ -111,9 +111,9 @@ type queueTotalsResult struct {
 	queuesWithMsgs  any
 }
 
-// queueTotals performs ONE pass over the broker's queues calling the BOB-1
+// queueTotals performs ONE pass over the broker's queues calling the totals
 // seam. When the seam is absent every aggregate is null and stats_partial is
-// signalled (the pre-BOB-1 contract).
+// signalled (the earlier contract).
 func (s *Server) queueTotals() (queueTotalsResult, bool) {
 	var out queueTotalsResult
 	b := s.broker()
@@ -121,7 +121,7 @@ func (s *Server) queueTotals() (queueTotalsResult, bool) {
 		return out, false
 	}
 	qt, ok := b.(queueMessageTotals)
-	// Even without the BOB-1 totals seam we can still report a ready depth if
+	// Even without the totals seam we can still report a ready depth if
 	// the QueueReadyCount seam exists.
 	rc, hasRC := b.(queueReadyCounter)
 	if !ok && !hasRC {
@@ -210,7 +210,7 @@ type overviewResponse struct {
 
 func (s *Server) hOverview(w http.ResponseWriter, r *http.Request) {
 	// Time the snapshot (the coherent entity read plus the queue aggregate
-	// pass) and publish it on the bounded route template (OPS-003).
+	// pass) and publish it on the bounded route template.
 	snapshotStart := time.Now()
 	totals, coherent := s.entityTotals()
 	if !coherent {
@@ -316,7 +316,7 @@ type versionResponse struct {
 }
 
 // capabilitiesReport reflects exactly which optional seams are present. It is
-// how a client learns which features are honest-empty (FR-API-006).
+// how a client learns which features are honest-empty.
 func (s *Server) capabilitiesReport() capabilitiesJSON {
 	b := s.broker()
 	_, queueTotalsOK := b.(queueMessageTotals)
@@ -334,12 +334,12 @@ func (s *Server) capabilitiesReport() capabilitiesJSON {
 		QueueMessageTotals: queueTotalsOK,
 		Channels:           channelOK,
 		Bindings:           bindingsOK,
-		CloseConnection:    true,  // graceful close (BOB-5) with the recorded divergence
-		UserCRUD:           false, // BOB-6 unbuilt
+		CloseConnection:    true,  // graceful close with the recorded divergence
+		UserCRUD:           false, // user CRUD unbuilt
 		TagCapabilities:    true,
 		ConsumerCounts:     consumerOK,
-		AtomicImport:       false, // BOB-10 unbuilt
-		MessageRates:       false, // BOB-2 unbuilt
+		AtomicImport:       false, // atomic import unbuilt
+		MessageRates:       false, // message-rate stats unbuilt
 		VHostScoping:       false,
 		CoherentSnapshot:   snapOK && snapCoherent,
 		Unauthenticated:    s.mcfg.AllowUnauthenticated || s.authMode() == "none",

@@ -2,20 +2,20 @@ package protocol
 
 import "sync"
 
-// WS-I Phase B (generational tokens): PublishLeaseToken is the zero-allocation
-// replacement for the per-publish Lease heap object + joinRelease closure
-// pair. It is an opaque VALUE; the zero value is the universal no-op token
+// PublishLeaseToken is a zero-allocation per-publish lease handle, used
+// instead of a heap-allocated lease object plus a release closure. It is an
+// opaque value; the zero value is the universal no-op token
 // (disabled limiter, malformed headers, doubly-released leases).
 //
 // Token lifecycle (state machine lives in the server's pooled slot):
 //
 //	FREE --grant--> CONNECTION --transfer--> TRANSFERRED --join(FREE)
 //	CONNECTION --abort--> FREE
-//	join = serverDone AND brokerDone both set (two-party retention).
+//	join = serverDone and brokerDone both set (two-party retention).
 //
-// Every signal validates the token's generation against the slot it Located:
+// Every signal validates the token's generation against the slot it located:
 // a signal from a recycled-slot lifetime (late WAL-side completion racing a
-// reuse) is a no-op — exact ABA defense. This type contains NO behavior of
+// reuse) is a no-op (an exact ABA defense). This type contains no behavior of
 // its own beyond plumbing signals into the concrete lease implementation (a
 // server-side pooled slot) through the token-ops interface, so it can live in
 // protocol without an import cycle.
@@ -36,9 +36,9 @@ type PublishLeaseToken struct {
 func (t PublishLeaseToken) Valid() bool { return t.hs != nil }
 
 // ServerFinish is the deferred processCompleteMessage completion: signals the
-// server part done AND, when the lease was never transferred (still
-// CONNECTION), also aborts it — exactly the old joinRelease serverDone +
-// abort-after-return pair, with zero allocation. Safe to call twice.
+// server part done and, when the lease was never transferred (still
+// CONNECTION), also aborts it: a serverDone + abort-after-return pair, with
+// zero allocation. Safe to call twice.
 func (t PublishLeaseToken) ServerFinish() {
 	if o := t.ops(); o != nil {
 		o.LeaseServerFinish(t.gen)
@@ -72,9 +72,8 @@ func LeaseTokenOf(slot any, gen uint32) PublishLeaseToken {
 
 // Abort releases the lease from CONNECTION ownership: server-side teardown or
 // an error return before the lease was transferred. Idempotent,
-// generation-checked, and valid in the TRANSFERRED state too exactly where the
-// old joinRelease allowed a server release to win the race (teardown after
-// transfer); a later brokerDone on the freed slot is a no-op.
+// generation-checked, and valid in the TRANSFERRED state too: a server release can
+// win the race there (teardown after transfer). A later brokerDone on the freed slot is a no-op.
 func (t PublishLeaseToken) Abort() {
 	if o := t.ops(); o != nil {
 		o.LeaseAbort(t.gen)
@@ -117,7 +116,7 @@ func (t PublishLeaseToken) State() int32 {
 }
 
 // TokenQueue is a small mutex-guarded FIFO pairing each content-header frame
-// with the publish lease the reader reserved for it (WS-I Phase B). The reader
+// with the publish lease the reader reserved for it. The reader
 // Pushes once per enqueued header frame (zero token for a malformed or
 // over-MaxMessageSize header), the processor Pops on dequeue, and teardown
 // Drains the rest. FIFO order equals frame order because the reader enqueues

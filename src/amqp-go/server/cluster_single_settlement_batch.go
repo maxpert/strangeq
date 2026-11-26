@@ -105,60 +105,231 @@ func (s *Server) flushClusterSingleSettlements(rt *connRuntime, batch *clusterSi
 	batch.stopGather()
 	tags := batch.tags[:batch.count]
 	batch.count = 0
-	if rt.connClosing.Load() || rt.conn.Closed.Load() || rt.isChannelClosing(batch.channelID) {
+	if rt.connClosing.Load() || rt.isChannelClosing(batch.channelID) {
 		return false
 	}
-	if err := s.settleClusterSingleFrames(rt.conn, batch.broker, batch.channelID, batch.methodID, tags); err != nil {
+	// A closed socket still lets validated settlements queue, because the
+	// teardown commits the session's queue before it releases the session.
+	closed := rt.conn.Closed.Load()
+	if err := s.settleClusterSingleFrames(rt.conn, batch.broker, batch.channelID, batch.methodID, tags, closed); err != nil {
 		return s.handleFrameError(rt, frameCtx{channel: batch.channelID, classID: 60, methodID: batch.methodID}, err, true)
 	}
 	return false
 }
 
-func (s *Server) settleClusterSingleFrames(conn *protocol.Connection, broker *ClusterBroker, channelID, methodID uint16, tags []uint64) error {
+// settleBufferedOnDone runs when the connection ends: the settlements the
+// client already sent still reach their sessions' queues. Every other buffered
+// frame is dropped, as before.
+func (s *Server) settleBufferedOnDone(rt *connRuntime, batch *clusterSingleSettlementBatch) {
+	if batch == nil {
+		return
+	}
+	conn := rt.conn
+	s.flushClusterSingleSettlements(rt, batch)
+	for {
+		select {
+		case frame, ok := <-conn.FrameQueue:
+			if !ok {
+				s.flushClusterSingleSettlements(rt, batch)
+				return
+			}
+			tag, method := singleSettlementFrame(frame)
+			if method != 0 {
+				if txm := s.txm(conn); txm != nil && txm.IsTransactional(frame.Channel) {
+					method = 0
+				}
+			}
+			if method == 0 {
+				continue
+			}
+			if batch.count != 0 && (batch.methodID != method || batch.channelID != frame.Channel) {
+				s.flushClusterSingleSettlements(rt, batch)
+			}
+			batch.add(frame.Channel, method, tag)
+			s.releaseFrameBudget(conn, frameCost(frame))
+			protocol.PutFrame(frame)
+			if batch.count == len(batch.tags) {
+				s.flushClusterSingleSettlements(rt, batch)
+			}
+		default:
+			s.flushClusterSingleSettlements(rt, batch)
+			return
+		}
+	}
+}
+
+type settleOutcome uint8
+
+const (
+	settleQueued     settleOutcome = iota // queued for the session's dispatcher; wire tag taken
+	settleIgnored                         // the consumer session ended; wire tag taken and counted
+	settleSync                            // not queueable: settle it synchronously; wire tag kept
+	settleMissing                         // known wire tag with no delivery entry; wire tag kept
+	settleFlushFirst                      // a synchronous run must commit before this tag queues
+)
+
+// queueSettle validates one known wire tag against the broker's delivery map
+// and, for a default-mode manual consumer delivery, queues its settlement on
+// the session. syncPending means earlier tags of this run still wait to settle
+// synchronously, so a queueable tag must wait for them.
+func (b *ClusterBroker) queueSettle(channel *protocol.Channel, tag uint64, ref protocol.WireDeliveryRef, kind clusterqueue.QueueCommandKind, syncPending bool) settleOutcome {
+	b.mu.Lock()
+	delivery, ok := b.deliveries[ref.MsgID]
+	if !ok || delivery.Consumer != ref.ConsumerID {
+		record, ended := b.ended[ref.MsgID]
+		if !ok && ended && record.consumer == ref.ConsumerID {
+			if syncPending {
+				b.mu.Unlock()
+				return settleFlushFirst
+			}
+			b.forgetEndedLocked(ref.MsgID)
+			b.mu.Unlock()
+			channel.TakeWireTag(tag)
+			b.lateSettlesIgnored.Add(1)
+			return settleIgnored
+		}
+		b.mu.Unlock()
+		return settleMissing
+	}
+	session := delivery.Session
+	if ref.IsGet || session.settles == nil {
+		b.mu.Unlock()
+		return settleSync
+	}
+	if syncPending {
+		b.mu.Unlock()
+		return settleFlushFirst
+	}
+	delete(b.deliveries, ref.MsgID)
+	if session.ctx.Err() != nil {
+		b.mu.Unlock()
+		channel.TakeWireTag(tag)
+		b.lateSettlesIgnored.Add(1)
+		return settleIgnored
+	}
+	one := [1]clusterqueue.AttemptID{delivery.Attempt}
+	wake := session.settles.push(kind, one[:])
+	b.mu.Unlock()
+	channel.TakeWireTag(tag)
+	session.wakeCredit()
+	if wake != nil {
+		wake()
+	}
+	session.kickSettlePump()
+	return settleQueued
+}
+
+// settleClusterSingleFrames settles single acks, rejects or nacks in frame
+// order. A tag of a default-mode manual consumer is validated here and queued
+// for its session's dispatcher; the frame processor never waits for that
+// commit. Anything else settles synchronously, as a run, before a later queued
+// tag. An unknown tag is a channel error once the earlier tags are handled.
+// closed means the socket is gone: tags still queue, but nothing else runs.
+func (s *Server) settleClusterSingleFrames(conn *protocol.Connection, broker *ClusterBroker, channelID, methodID uint16, tags []uint64, closed bool) error {
 	channel := s.wireChannel(conn, channelID)
 	if channel == nil {
 		return nil
 	}
-	var refs [clusterqueue.MaxSettlementBatch]protocol.WireDeliveryRef
-	known := 0
-	for i, tag := range tags {
-		ref, ok := channel.ResolveWireTag(tag)
-		if !ok || slices.Contains(tags[:i], tag) {
-			break
-		}
-		refs[i] = ref
-		known++
-	}
-
 	kind := clusterqueue.AckMessage
 	if methodID != protocol.BasicAck {
 		kind = clusterqueue.DropMessage
 	}
-	settled := 0
-	for settled < known {
-		ctx, cancel := clusterContext()
-		count, err := broker.settleWireRun(ctx, kind, refs[settled:known])
-		cancel()
-		for _, tag := range tags[settled : settled+count] {
-			channel.TakeWireTag(tag)
+	queued := 0
+	defer func() {
+		if s.MetricsCollector == nil || queued == 0 {
+			return
 		}
-		settled += count
-		if s.MetricsCollector != nil && count != 0 {
-			if kind == clusterqueue.AckMessage {
-				s.MetricsCollector.RecordMessagesAcknowledged(count)
-			} else {
-				s.MetricsCollector.RecordMessagesRejected(count)
+		if kind == clusterqueue.AckMessage {
+			s.MetricsCollector.RecordMessagesAcknowledged(queued)
+		} else {
+			s.MetricsCollector.RecordMessagesRejected(queued)
+		}
+	}()
+
+	// tags[start:i] is the pending synchronous run, and refs its delivery refs.
+	var refs [clusterqueue.MaxSettlementBatch]protocol.WireDeliveryRef
+	start := 0
+	flushRun := func(end int) error {
+		if closed {
+			start = end
+			return nil
+		}
+		settled := 0
+		for start+settled < end {
+			ctx, cancel := clusterContext()
+			count, err := broker.settleWireRun(ctx, kind, refs[settled:end-start])
+			cancel()
+			for _, tag := range tags[start+settled : start+settled+count] {
+				channel.TakeWireTag(tag)
+			}
+			settled += count
+			if s.MetricsCollector != nil && count != 0 {
+				if kind == clusterqueue.AckMessage {
+					s.MetricsCollector.RecordMessagesAcknowledged(count)
+				} else {
+					s.MetricsCollector.RecordMessagesRejected(count)
+				}
+			}
+			if err != nil {
+				// The ordinary individual settlement path consumes the failed known tag
+				// before calling the broker. Later tags remain outstanding.
+				channel.TakeWireTag(tags[start+settled])
+				return err
 			}
 		}
-		if err != nil {
-			// The ordinary individual settlement path consumes the failed known tag
-			// before calling the broker. Later tags remain outstanding.
-			channel.TakeWireTag(tags[settled])
-			return err
+		start = end
+		return nil
+	}
+
+	for i := 0; i < len(tags); {
+		tag := tags[i]
+		ref, ok := channel.ResolveWireTag(tag)
+		if !ok || slices.Contains(tags[start:i], tag) {
+			if err := flushRun(i); err != nil {
+				return err
+			}
+			if closed {
+				return nil
+			}
+			return s.unknownDeliveryTag(conn, channelID, tag, methodID)
+		}
+		switch broker.queueSettle(channel, tag, ref, kind, i > start) {
+		case settleFlushFirst:
+			if err := flushRun(i); err != nil {
+				return err
+			}
+		case settleQueued:
+			queued++
+			i++
+			start = i
+		case settleIgnored:
+			i++
+			start = i
+		case settleSync:
+			refs[i-start] = ref
+			i++
+		case settleMissing:
+			if err := flushRun(i); err != nil {
+				return err
+			}
+			channel.TakeWireTag(tag)
+			if closed {
+				return nil
+			}
+			return clusterqueue.ErrUnknownAttempt
 		}
 	}
-	if known < len(tags) {
-		return s.unknownDeliveryTag(conn, channelID, tags[known], methodID)
+	return flushRun(len(tags))
+}
+
+// forgetEndedTags drops the late-settlement records of a channel that is going
+// away, so they don't outlive the client's chance to acknowledge them. Records
+// of other channels are not visited.
+func (b *ClusterBroker) forgetEndedTags(channel *protocol.Channel) {
+	b.mu.Lock()
+	for tag := range b.endedByChannel[channel] {
+		delete(b.ended, tag)
 	}
-	return nil
+	delete(b.endedByChannel, channel)
+	b.mu.Unlock()
 }

@@ -10,7 +10,7 @@ import (
 // NewCollector with the same namespace panics under -count>1).
 var leaseGaugeTestCollector = NewCollector("leasegf")
 
-// WS-I review (item 8): the publish-lease gauges are GaugeFuncs reading the
+// The publish-lease gauges are GaugeFuncs reading the
 // limiter's Stats at SCRAPE time (never stale), and the budget is initialized
 // at bind time.
 func TestPublishLeaseGaugeFuncsReadStatsAtScrape(t *testing.T) {

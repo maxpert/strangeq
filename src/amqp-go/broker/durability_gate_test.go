@@ -1,17 +1,17 @@
 package broker
 
-// A CONSUMER IS NEVER HANDED A MESSAGE THAT IS NOT YET DURABLE.
+// A consumer is never handed a message that is not yet durable.
 //
-// The hot cache is a RAM HOLDER, and the change under review moved the
-// body into it at the WAL WRITE — before the covering fdatasync. That is
-// fine for the RAM's sake, but the message must NOT be HANDED OUT before it
-// is durable: a consumer that receives a message the broker has not made
-// durable would see data that a crash can take away.
+// The hot cache is a RAM holder, and the body enters it at the WAL write,
+// before the covering fdatasync. That is fine for the RAM's sake, but the
+// message must not be handed out before it is durable: a consumer that
+// receives a message the broker has not made durable would see data that a
+// crash can take away.
 //
-// The durability barrier is unchanged: the publisher confirm and the queue's
-// visible depth both advance in the COMPLETION, i.e. after the fdatasync. The
+// The durability barrier holds: the publisher confirm and the queue's
+// visible depth both advance in the completion, i.e. after the fdatasync. The
 // fixture below holds the fdatasync open and observes the whole window: the
-// record's bytes ARE in the file (the write returned), and the consumer is
+// record's bytes are in the file (the write returned), and the consumer is
 // still not handed the message.
 
 import (
@@ -27,7 +27,7 @@ import (
 )
 
 // observeWALWrite installs a write observer that lets the write through and
-// signals when it happened. TEST-ONLY.
+// signals when it happened. Test-only.
 func observeWALWrite(t *testing.T) (written <-chan struct{}) {
 	t.Helper()
 	ch := make(chan struct{})
@@ -53,7 +53,7 @@ func observeWALWrite(t *testing.T) (written <-chan struct{}) {
 
 // TestBroker_ConsumerIsNeverHandedANonDurableMessage holds the fdatasync
 // open and pins the whole window: the record's bytes are in the file, the
-// publisher confirm has NOT fired, and the consumer is NOT handed the
+// publisher confirm has not fired, and the consumer is not handed the
 // message. After the fdatasync returns, the message is delivered.
 func TestBroker_ConsumerIsNeverHandedANonDurableMessage(t *testing.T) {
 	release := gateWALFsync(t)
@@ -73,21 +73,21 @@ func TestBroker_ConsumerIsNeverHandedANonDurableMessage(t *testing.T) {
 		protocol.PublishLeaseToken{})
 	require.NoError(t, err)
 
-	// The WRITE happened: the record's bytes are in the WAL file.
+	// The write happened: the record's bytes are in the WAL file.
 	select {
 	case <-written:
 	case <-time.After(10 * time.Second):
 		t.Fatal("the WAL write never happened")
 	}
 
-	// The fdatasync is still gated, so the record is NOT durable.
+	// The fdatasync is still gated, so the record is not durable.
 	select {
 	case e := <-confirmed:
 		t.Fatalf("the publisher confirm must not fire before the fdatasync (fired with %v)", e)
 	default:
 	}
 
-	// THE CONSUMER MUST NOT BE HANDED THE MESSAGE.
+	// The consumer must not be handed the message.
 	msg, _, _, err := b.GetMessageForGet("durability-q", true)
 	require.NoError(t, err)
 	require.Nil(t, msg,

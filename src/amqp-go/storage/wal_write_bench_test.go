@@ -21,7 +21,7 @@ func newBenchWALManager(b *testing.B) *WALManager {
 	return wm
 }
 
-// BenchmarkWALWrite_Sequential measures a lone synchronous writer — the shape
+// BenchmarkWALWrite_Sequential measures a lone synchronous writer, the shape
 // of a single fast publisher (durable publish, or a transient publisher in
 // the spill path).
 func BenchmarkWALWrite_Sequential(b *testing.B) {
@@ -44,7 +44,7 @@ func BenchmarkWALWrite_Sequential(b *testing.B) {
 	}
 }
 
-// BenchmarkWALWrite_Parallel measures concurrent synchronous writers — the
+// BenchmarkWALWrite_Parallel measures concurrent synchronous writers, the
 // group-commit case where many publisher connections share one fsync.
 func BenchmarkWALWrite_Parallel(b *testing.B) {
 	wm := newBenchWALManager(b)

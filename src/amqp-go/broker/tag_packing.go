@@ -2,27 +2,27 @@ package broker
 
 // Composite packed delivery tag.
 //
-// THE PROBLEM: internal delivery tags used to be minted from a single
-// broker-global counter. With 2+ queues publishing concurrently, tags
+// The problem this solves: minting delivery tags from a single broker-global
+// counter. With 2+ queues publishing concurrently, such tags
 // interleave across queues, so each queue's dispatch plane (which assumes its
-// own tag space is DENSE — Claim walks tail one integer at a time) sees a
+// own tag space is dense: Claim walks tail one integer at a time) sees a
 // permanent hole for every tag minted by another queue. Each hole is only
 // discovered after a full cold-read miss, so consumers fall permanently
 // behind and delivery collapses.
 //
-// THE FIX: mint tags as `(queueOrdinal << OrdinalShift) | perQueueSeq`. Each
+// Tags are minted as `(queueOrdinal << OrdinalShift) | perQueueSeq`. Each
 // queue owns a private, contiguous, zero-based sequence (perQueueSeq), so
-// Claim's walk only ever visits tags this queue itself minted — dense again.
+// Claim's walk only ever visits tags this queue itself minted, which makes it dense again.
 // Distinct queues occupy distinct high bits, so tags stay globally unique
-// across the whole broker: this is MANDATORY, not an optimization. The
+// across the whole broker: this is mandatory, not an optimization. The
 // broker's single shared WAL (offsetIndex, ackBitmap, currentFileOffsets) and
-// the broker's deliveryIndex sync.Map are ALL keyed by a bare uint64 with NO
-// queue discriminator — if two queues ever produced the same tag, that would
+// the broker's deliveryIndex sync.Map are all keyed by a bare uint64 with no
+// queue discriminator, so if two queues ever produced the same tag, that would
 // be silent cross-queue data loss.
 //
-// WHY 20/44: a queue ordinal is allocated once per queue LIFETIME (declare to
+// Why 20/44: a queue ordinal is allocated once per queue lifetime (declare to
 // delete), not per message, so it can be a small field. 20 bits gives
-// 2^20 - 1 = 1,048,575 queue lifetimes — far beyond what any deployment
+// 2^20 - 1 = 1,048,575 queue lifetimes, far beyond what any deployment
 // creates/destroys over its life. The remaining 44 bits give each queue a
 // private sequence of 2^44 - 1 ≈ 17.6e12 messages; at a sustained 110,000
 // msg/s (well above this broker's current throughput target) that is
@@ -43,7 +43,7 @@ const (
 
 // PackTag combines a queue ordinal and a per-queue sequence number into a
 // single composite delivery tag. Callers must ensure seq <= SeqMask and
-// ordinal <= MaxQueueOrdinal — this function does not validate (the hot path
+// ordinal <= MaxQueueOrdinal; this function does not validate (the hot path
 // callers already guarantee it structurally; see QueueState.SetOrdinal and
 // QueueState.FrontierReserve).
 func PackTag(ordinal, seq uint64) uint64 {

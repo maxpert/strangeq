@@ -15,6 +15,8 @@ type appendJob struct {
 	append, apply *pb.Message
 	snapshots     []*pb.Message
 	done          chan struct{}
+	bounded       int64 // charge for bounded commands in this append, under g.mu
+	inbound       int64 // charge for peer appends in this append, under g.mu
 }
 
 // flush owns the consensus and application state. It accepts only one append
@@ -24,6 +26,10 @@ func (g *Group) flush(syncWrites bool) error {
 	for g.appending == nil && g.node.HasReady() {
 		ready := g.node.Ready()
 		g.recordReadStates(ready.ReadStates)
+		// A Ready holds every unstable entry, so it holds the entries these
+		// charges were taken for.
+		charge, inbound := g.boundedQueued, g.inboundQueued
+		g.boundedQueued, g.inboundQueued = 0, 0
 		job := &appendJob{}
 		var delta journalGroupDelta
 		for _, message := range ready.Messages {
@@ -40,30 +46,36 @@ func (g *Group) flush(syncWrites bool) error {
 				g.send(message)
 			}
 		}
-		if job.append != nil {
+		if job.append == nil {
+			g.releaseCharges(charge, inbound)
+		} else {
 			write, err := g.store.planReady(raft.Ready{
 				Entries: job.append.GetEntries(), Snapshot: job.append.GetSnapshot(),
 				HardState: &pb.HardState{Term: job.append.Term, Vote: job.append.Vote, Commit: job.append.Commit},
 				MustSync:  ready.MustSync,
 			})
 			if err != nil {
+				g.releaseCharges(charge, inbound)
 				return fmt.Errorf("plan raft append: %w", err)
 			}
 			if g.cfg.DeferJournalCommit &&
 				!syncWrites && len(job.append.GetResponses()) == 0 && g.store.deferCommit(write) {
 				// The journal already holds the entries this update commits.
 				job.append = nil
+				g.releaseCharges(charge, inbound)
 			} else {
 				job.write = write
 				// Replacements and snapshot installs change previously visible
 				// keys. Keep those writes exclusive with all Raft storage reads.
 				if !syncWrites && !write.replacesLog && needsDurableWrite(write.ready) {
 					job.done = make(chan struct{})
+					job.bounded, job.inbound = charge, inbound
 					g.appending = job
 					g.appendJobs <- job
-					return nil
+					return g.applyAtTake(job)
 				}
 				delta, err = g.store.persistReady(write)
+				g.releaseCharges(charge, inbound)
 				if err != nil {
 					return fmt.Errorf("persist raft entries: %w", err)
 				}
@@ -74,6 +86,41 @@ func (g *Group) flush(syncWrites bool) error {
 		}
 	}
 	return nil
+}
+
+// applyAtTake applies the committed entries of a Ready right after its append
+// went to the writer, and answers their proposers. Raft hands out only entries
+// that are already published, and the commit covering them is in this job's
+// write or in the floor raised here, so no group state is journaled and no
+// checkpoint can pass them before the job publishes. Only data shards defer
+// commit records. A Ready with a configuration entry keeps the ordinary path,
+// where applying journals the commit first at a point with no job in flight.
+// The caller holds g.mu.
+func (g *Group) applyAtTake(job *appendJob) error {
+	if !g.cfg.DeferJournalCommit || job.apply == nil {
+		return nil
+	}
+	entries := job.apply.GetEntries()
+	for _, entry := range entries {
+		if entry.GetType() != pb.EntryNormal {
+			return nil
+		}
+	}
+	var err error
+	for _, entry := range entries {
+		if err = g.apply(entry); err != nil {
+			break
+		}
+	}
+	// Also after a failed apply: entries already answered must not be lost to
+	// a close that abandons this job.
+	g.store.raiseCommitFloor(g.applied)
+	if err != nil {
+		return err
+	}
+	apply := job.apply
+	job.apply = nil
+	return g.releaseResponses(apply)
 }
 
 func (g *Group) runWriter() {
@@ -100,6 +147,10 @@ func (g *Group) finishAppend(job *appendJob, delta journalGroupDelta, persistErr
 	defer g.mu.Unlock()
 	defer close(job.done)
 	defer g.stopOnStoreReadError(&err)
+	// Release before finishReady: apply answers the proposers, and a
+	// returned Propose must see its charge gone.
+	g.releaseCharges(job.bounded, job.inbound)
+	job.bounded, job.inbound = 0, 0
 	g.appending = nil
 	g.bufferedOps, g.bufferedBytes = 0, 0
 	if persistErr != nil {
@@ -186,6 +237,7 @@ func (g *Group) send(message *pb.Message) {
 		message = notice
 	}
 	if message.GetType() == pb.MsgSnap && message.GetSnapshot().GetMetadata().GetIndex() < g.configIndex {
+		g.staleSnapDrops.Add(1)
 		g.node.ReportSnapshot(message.GetTo(), raft.SnapshotFailure)
 		return
 	}

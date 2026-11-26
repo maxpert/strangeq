@@ -41,7 +41,7 @@ func drainBodies(t *testing.T, b *StorageBroker, queue string) []string {
 
 // --- reject-publish ---------------------------------------------------------
 
-// TestRejectPublish_CountAtOrOverBeforeAdd verifies the AT-OR-OVER-BEFORE-ADD
+// TestRejectPublish_CountAtOrOverBeforeAdd verifies the at-or-over-before-add
 // count check: with x-max-length=3 the first three publishes are accepted and
 // the fourth is rejected with ErrMaxLengthExceeded, leaving exactly three.
 func TestRejectPublish_CountAtOrOverBeforeAdd(t *testing.T) {
@@ -65,7 +65,7 @@ func TestRejectPublish_CountAtOrOverBeforeAdd(t *testing.T) {
 }
 
 // TestRejectPublish_BytesAtOrOverBeforeAdd verifies the byte check matches the
-// spec scenario exactly: x-max-length-bytes=250 with 100-byte bodies accepts
+// scenario exactly: x-max-length-bytes=250 with 100-byte bodies accepts
 // msgs 1-3 (readyBytes -> 300) and rejects the 4th.
 func TestRejectPublish_BytesAtOrOverBeforeAdd(t *testing.T) {
 	b, cleanup := createTestBroker(t)
@@ -87,7 +87,7 @@ func TestRejectPublish_BytesAtOrOverBeforeAdd(t *testing.T) {
 }
 
 // TestRejectPublish_SingleOversizeBodyAccepted verifies a single message larger
-// than the byte limit is accepted into an EMPTY queue (RabbitMQ parity).
+// than the byte limit is accepted into an empty queue (RabbitMQ parity).
 func TestRejectPublish_SingleOversizeBodyAccepted(t *testing.T) {
 	b, cleanup := createTestBroker(t)
 	defer cleanup()
@@ -105,7 +105,7 @@ func TestRejectPublish_SingleOversizeBodyAccepted(t *testing.T) {
 }
 
 // TestRejectPublish_DoesNotDeadLetterIncoming verifies the rejected incoming
-// message is NOT dead-lettered (RabbitMQ does not dead-letter on reject-publish).
+// message is not dead-lettered (RabbitMQ does not dead-letter on reject-publish).
 func TestRejectPublish_DoesNotDeadLetterIncoming(t *testing.T) {
 	b, cleanup := createTestBroker(t)
 	defer cleanup()
@@ -129,7 +129,7 @@ func TestRejectPublish_DoesNotDeadLetterIncoming(t *testing.T) {
 // --- drop-head --------------------------------------------------------------
 
 // TestDropHead_CountEvictsOldest verifies drop-head (the x-overflow default)
-// keeps the queue at x-max-length by evicting the OLDEST messages, retaining the
+// keeps the queue at x-max-length by evicting the oldest messages, retaining the
 // newest.
 func TestDropHead_CountEvictsOldest(t *testing.T) {
 	b, cleanup := createTestBroker(t)
@@ -145,7 +145,7 @@ func TestDropHead_CountEvictsOldest(t *testing.T) {
 	require.Equal(t, []string{"m2", "m3", "m4"}, drainBodies(t, b, "q"))
 }
 
-// TestDropHead_DefaultOverflow verifies that when x-overflow is absent the
+// TestDropHead_DefaultOverflow checks that when x-overflow is absent the
 // behavior defaults to drop-head (not reject-publish).
 func TestDropHead_DefaultOverflow(t *testing.T) {
 	b, cleanup := createTestBroker(t)
@@ -160,7 +160,7 @@ func TestDropHead_DefaultOverflow(t *testing.T) {
 }
 
 // TestDropHead_EvictedDeadLetteredWithMaxlenReason verifies evicted messages are
-// dead-lettered through the W3 seam with reason=maxlen and an x-death entry.
+// dead-lettered through the dead-letter seam with reason=maxlen and an x-death entry.
 func TestDropHead_EvictedDeadLetteredWithMaxlenReason(t *testing.T) {
 	b, cleanup := createTestBroker(t)
 	defer cleanup()
@@ -215,7 +215,7 @@ func TestDropHead_BytesEvictsOldestUntilUnderLimit(t *testing.T) {
 }
 
 // TestDropHead_EvictsFromRequeueRingFirst proves eviction picks the
-// GLOBALLY-oldest ready message across BOTH the requeue ring and the tail
+// globally-oldest ready message across both the requeue ring and the tail
 // cursor: a requeued (older) message is evicted before newer tail-cursor ones,
 // and the count limit is enforced even when excess sits in the ring.
 func TestDropHead_EvictsFromRequeueRingFirst(t *testing.T) {
@@ -234,7 +234,7 @@ func TestDropHead_EvictsFromRequeueRingFirst(t *testing.T) {
 	require.Equal(t, int64(1), qs.WaitingCount())
 
 	// Publish two more; the second pushes over the limit of 2 and must evict the
-	// globally-oldest ready message — the requeued one — not the newest.
+	// globally-oldest ready message (the requeued one), not the newest.
 	require.NoError(t, publishBody(b, "q", "n0"))
 	require.NoError(t, publishBody(b, "q", "n1"))
 
@@ -327,14 +327,14 @@ func TestRejectPublish_ConcurrentOvershootBounded(t *testing.T) {
 	require.GreaterOrEqual(t, accepted.Load(), int64(limit))
 }
 
-// --- requeue-path divergence (W7) -------------------------------------------
+// --- requeue-path divergence -------------------------------------------
 
-// TestRequeuePath_OverCapOvershootsUntilNextPublish documents + tests the spec
-// W5 "maxlen on the requeue path" divergence: unlike RabbitMQ, a requeue that
-// pushes a drop-head queue back over x-max-length is NOT trimmed on the requeue
+// TestRequeuePath_OverCapOvershootsUntilNextPublish documents + tests the
+// "maxlen on the requeue path" divergence: unlike RabbitMQ, a requeue that
+// pushes a drop-head queue back over x-max-length is not trimmed on the requeue
 // itself. The transient overshoot is bounded by the requeued set and re-trimmed
-// on the next publish (which evicts the globally-oldest ready message — the
-// requeued one — first).
+// on the next publish (which evicts the globally-oldest ready message, the
+// requeued one, first).
 func TestRequeuePath_OverCapOvershootsUntilNextPublish(t *testing.T) {
 	b, cleanup := createTestBroker(t)
 	defer cleanup()
@@ -355,11 +355,11 @@ func TestRequeuePath_OverCapOvershootsUntilNextPublish(t *testing.T) {
 	require.NoError(t, publishBody(b, "q", "m2"))
 	require.Equal(t, int64(2), qs.WaitingCount())
 
-	// Requeue m0: pushes the ready set to 3 — over the cap. Divergence: the
-	// requeue path is NOT trimmed.
+	// Requeue m0: pushes the ready set to 3, over the cap. Divergence: the
+	// requeue path is not trimmed.
 	require.NoError(t, b.RejectGetDelivery(tag, true))
 	require.Equal(t, int64(3), qs.WaitingCount(),
-		"requeue over the cap is not trimmed on the requeue path (documented W7 divergence)")
+		"requeue over the cap is not trimmed on the requeue path (documented divergence)")
 
 	// The next publish re-trims to the cap, evicting the globally-oldest ready
 	// messages first (the requeued m0, then m1).
@@ -370,7 +370,7 @@ func TestRequeuePath_OverCapOvershootsUntilNextPublish(t *testing.T) {
 
 // --- tx + maxlen ------------------------------------------------------------
 
-// publishTxToLiveStore stages a transactional publish with the LIVE store as the
+// publishTxToLiveStore stages a transactional publish with the live store as the
 // transactional view, so the returned deferred visibility closures observe the
 // same committed state they would post-commit. Returns the deferred closures.
 func publishTxToLiveStore(t *testing.T, b *StorageBroker, queue, body string) []func(bool) {
@@ -383,7 +383,7 @@ func publishTxToLiveStore(t *testing.T, b *StorageBroker, queue, body string) []
 }
 
 // TestTx_DropHeadEvictsOldestAfterCommit verifies drop-head eviction runs inside
-// the PublishMessageTx deferred visibility closure (spec W5 "tx + maxlen"): four
+// the PublishMessageTx deferred visibility closure ("tx + maxlen"): four
 // transactional publishes to an x-max-length=2 drop-head queue leave only the
 // newest two once the post-commit closures run, in order.
 func TestTx_DropHeadEvictsOldestAfterCommit(t *testing.T) {
@@ -405,17 +405,16 @@ func TestTx_DropHeadEvictsOldestAfterCommit(t *testing.T) {
 	require.Equal(t, []string{"m2", "m3"}, drainBodies(t, b, "q"))
 }
 
-// TestTx_RejectPublishAcceptedInsideTx was REMOVED per WS-D §18: the "tx
-// publishes bypass reject-publish" divergence is closed by §7.4/D7 — a
-// refused tx copy is dropped (the tx proceeds) and reject-publish is now
-// enforced through the same admission reservation as every other path. The
-// replacement is TestTx_Publish_RejectPublish_Enforced (wsd_reject_publish_test.go).
+// Tx publishes do not bypass reject-publish: a refused tx copy is dropped (the
+// tx proceeds) and reject-publish is enforced through the same admission
+// reservation as every other path. See TestTx_Publish_RejectPublish_Enforced
+// (reject_publish_test.go).
 
 // --- eviction vs. inflight ring-overwrite safety ----------------------------
 
-// TestDropHead_EvictionPreservesInflightDelivery verifies spec W5 criterion 8:
-// drop-head eviction reuses the ClaimInflight+AckAdvance scratch path and must
-// NOT compromise an outstanding inflight delivery's ring-overwrite safety. A
+// TestDropHead_EvictionPreservesInflightDelivery checks that drop-head
+// eviction, which reuses the ClaimInflight+AckAdvance scratch path, does not
+// compromise an outstanding inflight delivery's ring-overwrite safety. A
 // manual-ack basic.get delivery is held unacked across an eviction; afterwards
 // (a) the authoritative storage ack cursor still protects the unacked tag, (b)
 // the queue depth still accounts for the inflight delivery, and (c) the delivery
@@ -438,16 +437,16 @@ func TestDropHead_EvictionPreservesInflightDelivery(t *testing.T) {
 	require.Equal(t, int64(1), qs.WaitingCount())
 
 	// Publish two more; the second pushes the ready set (m1, m2, m3) over the cap
-	// of 2, so drop-head evicts the oldest ready message (m1) WHILE m0 is inflight.
+	// of 2, so drop-head evicts the oldest ready message (m1) while m0 is inflight.
 	require.NoError(t, publishBody(b, "q", "m2"))
 	require.NoError(t, publishBody(b, "q", "m3"))
 	require.Equal(t, int64(2), qs.WaitingCount())
 
 	// Ring-overwrite safety (authoritative record): the eviction must not have
-	// settled or dropped the still-unacked inflight m0. Its pending-ack entry —
-	// the storage-tier record a settle claims, and the only signal that keeps a
-	// basic.get delivery protected (basic.get deliveries are NOT tracked by the
-	// AckCursor's per-consumer unacked set) — must still be present.
+	// settled or dropped the still-unacked inflight m0. Its pending-ack entry
+	// (the storage-tier record a settle claims, and the only signal that keeps a
+	// basic.get delivery protected; basic.get deliveries are not tracked by the
+	// AckCursor's per-consumer unacked set) must still be present.
 	if _, err := b.storage.GetPendingAck("q", m0tag); err != nil {
 		t.Errorf("eviction dropped the inflight delivery's pending ack: %v", err)
 	}

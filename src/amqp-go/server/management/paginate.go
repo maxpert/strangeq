@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-// listQuery is the parsed, validated §6.5 list-query surface.
+// listQuery is the parsed, validated list-query surface.
 type listQuery struct {
 	presentPage bool
 	page        int
@@ -26,8 +26,8 @@ type listQuery struct {
 }
 
 // parseListQuery validates the shared pagination/filter/sort/projection
-// parameters. Unknown parameters are ignored (FR-CONV-051). `page` present
-// selects the envelope form; absent selects the bare-array form (FR-CONV-052).
+// parameters. Unknown parameters are ignored. `page` present
+// selects the envelope form; absent selects the bare-array form.
 func parseListQuery(r *http.Request, maxPageSize int) (*listQuery, *apiError) {
 	q := r.URL.Query()
 	out := &listQuery{pageSize: 100}
@@ -121,8 +121,7 @@ func (q *listQuery) nameMatcher() func(string) bool {
 // yields each item's filterable name.
 //
 // sortable is asked whether a sort field is valid for this endpoint; it must
-// reject the special `message_stats` field with a 400 (BOB-2 unresolved,
-// FR-CONV-054) and any unknown field.
+// reject the special `message_stats` field with a 400 (message-rate stats unresolved) and any unknown field.
 func applyList(items []any, q *listQuery, nameOf func(any) string, sortable func(string) bool) ([]any, *apiError) {
 	matcher := q.nameMatcher()
 	filtered := make([]any, 0, len(items))
@@ -188,7 +187,7 @@ func projectionFieldsValid(item any, cols []string) *apiError {
 	return nil
 }
 
-// pageEnvelope is the paginated list response shape (FR-CONV-052).
+// pageEnvelope is the paginated list response shape.
 type pageEnvelope struct {
 	Items         any `json:"items"`
 	TotalCount    int `json:"total_count"`
@@ -218,8 +217,8 @@ func pageWindow(items []any, q *listQuery) ([]any, int) {
 	return items[start:end], pageCount
 }
 
-// linkHeader builds the RFC-5988 Link header for a paginated response
-// (FR-CONV-053). page_count is clamped to at least 1.
+// linkHeader builds the RFC-5988 Link header for a paginated response.
+// Page_count is clamped to at least 1.
 func linkHeader(r *http.Request, q *listQuery, pageCount int) string {
 	var parts []string
 	base := r.URL.Path
@@ -240,7 +239,7 @@ func linkHeader(r *http.Request, q *listQuery, pageCount int) string {
 }
 
 // listEnvelopeWithTotals adds the optional top-level queue_totals to a
-// paginated envelope (FR-CONV-056, enable_queue_totals=true).
+// paginated envelope (enable_queue_totals=true).
 type listEnvelopeWithTotals struct {
 	pageEnvelope
 	QueueTotals queueTotalsJSON `json:"queue_totals"`
@@ -251,8 +250,8 @@ type bareListWithTotals struct {
 	QueueTotals queueTotalsJSON `json:"queue_totals"`
 }
 
-// writeList renders a list response: `page` present ⇒ the §6.5 envelope,
-// absent ⇒ a bare array (FR-CONV-052). It validates projection columns and the
+// writeList renders a list response: `page` present ⇒ the pagination envelope,
+// absent ⇒ a bare array. It validates projection columns and the
 // sort field, returning 400 on an unknown one.
 func (s *Server) writeList(w http.ResponseWriter, r *http.Request, items []any, sample any, q *listQuery, nameOf func(any) string, sortable func(string) bool) {
 	s.writeListWithTotals(w, r, items, sample, q, nameOf, sortable, false)

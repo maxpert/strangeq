@@ -64,7 +64,8 @@ func TestDeadLetterEpochFencesOlderClusterPeersAndStores(t *testing.T) {
 	_, err = older.Membership(ctx, address, nil)
 	require.ErrorContains(t, err, "HTTP status 401")
 
-	wireConfig.ProtocolVersion = deadLetterPeerProtocolOffset
+	wireConfig.ProtocolVersion = deadLetterPeerProtocolOffset + indexedStatePeerProtocolOffset + refMovePeerProtocolOffset + crossShardLendPeerProtocolOffset +
+		publishDedupPeerProtocolOffset + pipelinesPeerProtocolOffset + orderedSubmitPeerProtocolOffset + pushAssignmentsPeerProtocolOffset
 	current, err := clusterwire.NewClient(wireConfig)
 	require.NoError(t, err)
 	defer current.Close()

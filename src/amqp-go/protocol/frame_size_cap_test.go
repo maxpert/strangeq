@@ -56,7 +56,7 @@ func TestReadFrameOptimizedAcceptsAtLimitIncludingOverhead(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MarshalBinary failed: %v", err)
 	}
-	// frame-max bounds the WHOLE frame: payload may be at most maxSize - FrameOverhead.
+	// frame-max bounds the whole frame: payload may be at most maxSize - FrameOverhead.
 	binary.BigEndian.PutUint32(data[3:7], maxSize-FrameOverhead)
 
 	body := make([]byte, maxSize-FrameOverhead)
@@ -155,7 +155,7 @@ func TestReadFrameWithLimitAcceptsAtLimitIncludingOverhead(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MarshalBinary failed: %v", err)
 	}
-	// frame-max bounds the WHOLE frame: payload may be at most maxSize - FrameOverhead.
+	// frame-max bounds the whole frame: payload may be at most maxSize - FrameOverhead.
 	binary.BigEndian.PutUint32(data[3:7], maxSize-FrameOverhead)
 
 	body := make([]byte, maxSize-FrameOverhead)

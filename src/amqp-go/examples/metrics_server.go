@@ -35,7 +35,7 @@ func main() {
 		}
 	}()
 
-	// Create AMQP server. Build() can REFUSE on an unrecoverable data
+	// Create AMQP server. Build() can refuse on an unrecoverable data
 	// directory; that error must reach the operator, not be swallowed.
 	amqpServer, err := server.NewServerBuilder().
 		WithConfig(cfg).

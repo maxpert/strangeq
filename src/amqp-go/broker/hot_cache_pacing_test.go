@@ -1,13 +1,13 @@
 package broker
 
-// TASK 2 — the broker paces the publisher to the hot cache's BYTE budget
-// (design D-B), so the delivered head stays resident instead of being evicted
-// thousands of messages before the FIFO consumer reaches it.
+// The broker paces the publisher to the hot cache's byte budget, so the
+// delivered head stays resident instead of being evicted thousands of messages
+// before the FIFO consumer reaches it.
 //
-// The defect these tests fail on (before the fix): PublishMessageAsyncConfirm
-// returns a DepthGate only when the queue reaches its message-count depth HWM
-// (52,428 at shipped defaults), so a producer is allowed to run ~51,000
-// messages ahead of the consumer and nearly every delivery is a cold WAL read.
+// Without byte pacing, PublishMessageAsyncConfirm would return a DepthGate only
+// when the queue reaches its message-count depth HWM (52,428 at shipped
+// defaults). A producer could then run ~51,000 messages ahead of the consumer
+// and nearly every delivery would be a cold WAL read.
 
 import (
 	"bytes"
@@ -38,16 +38,16 @@ func publishDurableAwait(t *testing.T, b *StorageBroker, queue string, body []by
 }
 
 // TestPublisherPacedToHotCacheCapacity pins that the broker arms backpressure
-// when the queue's hot cache is full, LONG before the message-count depth HWM.
+// when the queue's hot cache is full, long before the message-count depth HWM.
 //
-// RED BEFORE THE FIX: the only gate was the depth HWM (set to 1,000,000 here),
-// so the returned gate was always nil and `armed` was never set.
+// If the depth HWM (set to 1,000,000 here) were the only gate, the returned gate
+// would always be nil and `armed` would never be set.
 func TestPublisherPacedToHotCacheCapacity(t *testing.T) {
 	const queue = "pace-q"
 	body := bytes.Repeat([]byte("p"), 256)
 	ec := interfaces.EngineConfig{
-		// Room for a handful of 256-byte bodies — the point is that the gate
-		// binds on BYTES, not on the 1,000,000-message depth HWM below.
+		// Room for a handful of 256-byte bodies; the point is that the gate
+		// binds on bytes, not on the 1,000,000-message depth HWM below.
 		HotCacheQueueBytes: 3200,
 		MaxQueueBacklog:    1_000_000,
 		// fsync:false always wires the hot-cache pace gate. (Under the durable
@@ -94,14 +94,14 @@ func TestPublisherPacedToHotCacheCapacity(t *testing.T) {
 // drain half, repeat. Every delivery of the drain must be served from memory.
 //
 // This is an integration-style test (real WAL, real hot cache, real broker
-// publish path); it is deterministic — no sleeps, no timing assertions.
+// publish path); it is deterministic: no sleeps, no timing assertions.
 func TestDeliveryHeadStaysHotUnderSyntheticBacklog(t *testing.T) {
 	const queue = "backlog-q"
 	body := bytes.Repeat([]byte("b"), 256)
 	ec := interfaces.EngineConfig{
 		HotCacheQueueBytes: 50000, // ~63 bodies of ~786 bytes
 		MaxQueueBacklog:    1_000_000,
-		// fsync:false is the ONLY mode in which the hot-cache pace gate is
+		// fsync:false is the only mode in which the hot-cache pace gate is
 		// wired (durable mode leaves the publisher path unpaced).
 		WALSyncDisabled: true,
 	}
@@ -116,7 +116,7 @@ func TestDeliveryHeadStaysHotUnderSyntheticBacklog(t *testing.T) {
 	var pending []uint64
 	for cycle := 0; cycle < 12; cycle++ {
 		// Publish until the broker says the hot cache is full. The queue is
-		// then AT LEAST the hot budget deep — the precondition for the defect.
+		// then at least the hot budget deep: the precondition for the defect.
 		for {
 			gate, tag := publishDurableAwait(t, b, queue, body)
 			pending = append(pending, tag)

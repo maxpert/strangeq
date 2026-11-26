@@ -8,11 +8,9 @@ import (
 // Fixture captured from a real `benchstat -format=csv old.txt new.txt` run
 // (golang.org/x/perf/cmd/benchstat, pinned via tools/go.mod) comparing 10
 // samples per side: sec/op regresses +6% (significant), B/op and allocs/op
-// jitter ±1 with no significant change. See cmd/benchgate's design notes
-// for why -format=csv (not the classic text table) is used: this pinned
-// version's CSV already emits "vs base"/"P" comparison columns, contrary to
-// the older behavior the design doc's own risk note warned about — verified
-// live before committing to this format.
+// jitter ±1 with no significant change. The gate uses
+// -format=csv (not the classic text table): this pinned
+// version's CSV emits "vs base"/"P" comparison columns.
 const sampleBenchstatCSV = `goos: darwin
 goarch: arm64
 pkg: example.com/foo
@@ -110,7 +108,7 @@ Foo-8,100n,1%,110n,1%,+not-a-number%,p=0.001 n=10
 // TestParseBenchstatCSV_MissingFromNew uses the exact truncated-row shape
 // captured from a real benchstat run comparing a two-benchmark baseline
 // against a new run missing one of them: the dropped benchmark's row is
-// right-truncated to 3 fields (name, value, CI) — no vs-base/P columns,
+// right-truncated to 3 fields (name, value, CI) with no vs-base/P columns,
 // because there is nothing on the "new" side to compare against.
 func TestParseBenchstatCSV_MissingFromNew(t *testing.T) {
 	input := `,old.txt,,new.txt,,,
@@ -133,7 +131,7 @@ geomean,7.071067811865489e-08,,9.999999999999994e-08,,+0.00%,
 		t.Errorf("B-8: got %+v, want statusMissingFromNew", results[1])
 	}
 	// The dropped row's raw value ("5e-08") must never be misread as a
-	// delta percentage — this used to silently parse as a bogus tiny
+	// delta percentage; parsing it that way would yield a bogus tiny
 	// "significant" delta.
 	if results[1].significant {
 		t.Errorf("B-8: significant=true derived from a raw value, not a real delta: %+v", results[1])
@@ -164,13 +162,13 @@ geomean,9.999999999999994e-08,,3.1606961258558185e-07,,+0.00%,
 }
 
 // singleConfigCSV is captured verbatim (shortened to two benchmarks per
-// table) from a real pinned-benchstat run of the committed M4 Max baseline
-// against an M3 Pro run of the broker package — the exact input that produced
-// 41 fabricated regressions.
+// table) from a real pinned-benchstat run of an M4 Max baseline
+// against an M3 Pro run of the broker package: the input that, parsed naively,
+// produces 41 fabricated regressions.
 //
 // When the two inputs share no benchstat *configuration*, benchstat does not
 // emit a comparison at all: it emits one degenerate single-file table per
-// configuration. Note the shape — the filenames header names ONE file, and
+// configuration. Note the shape: the filenames header names one file, and
 // the unit header is `,B/op,CI` with no "vs base"/"P" columns. There is no
 // delta anywhere in this table because nothing was compared.
 const singleConfigCSV = `cpu: Apple M3 Pro
@@ -194,11 +192,12 @@ geomean,,
 // TestParseBenchstatCSV_SingleConfigTableIsHardError is the regression test
 // for the fabricated-regression bug.
 //
-// The old parser took fullWidth from whatever unit header it saw, so a
-// degenerate 3-field header set fullWidth=3; the one-sided-row guard
-// (len(fields) < fullWidth) could then never fire, every row was classified
-// statusCompared, and fields[len-2] — the RAW METRIC VALUE — was parsed as a
-// percentage. B/op 248 on both sides was reported as "regressed +248.00%".
+// A parser that took fullWidth from whatever unit header it saw would set
+// fullWidth=3 for a degenerate 3-field header; the one-sided-row guard
+// (len(fields) < fullWidth) could then never fire, every row would be
+// classified statusCompared, and fields[len-2], the raw metric value, would be
+// parsed as a percentage. B/op 248 on both sides would be reported as
+// "regressed +248.00%".
 //
 // A gate that cannot compare must say so and stop, never emit a number. The
 // contract asserted here is: no results, and an error naming the reason.
@@ -208,7 +207,7 @@ func TestParseBenchstatCSV_SingleConfigTableIsHardError(t *testing.T) {
 		t.Fatalf("parseBenchstatCSV accepted a table with nothing to compare and returned %d results: %+v", len(results), results)
 	}
 	if len(results) != 0 {
-		t.Errorf("got %d results alongside the error, want 0 — a non-comparison must yield no numbers: %+v", len(results), results)
+		t.Errorf("got %d results alongside the error, want 0; a non-comparison must yield no numbers: %+v", len(results), results)
 	}
 	msg := err.Error()
 	for _, want := range []string{"B/op", "vs base"} {
@@ -217,7 +216,7 @@ func TestParseBenchstatCSV_SingleConfigTableIsHardError(t *testing.T) {
 		}
 	}
 	// The fabricated value must not appear anywhere: 248 is the raw B/op,
-	// identical on both sides, that the old parser printed as +248.00%.
+	// identical on both sides, that a naive parser would print as +248.00%.
 	if strings.Contains(msg, "248") {
 		t.Errorf("error message contains the raw metric value 248 as if it were a delta: %s", msg)
 	}

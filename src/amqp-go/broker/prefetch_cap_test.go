@@ -26,7 +26,7 @@ func newBrokerWithPrefetchCap(t testing.TB, capValue int) *StorageBroker {
 	})
 }
 
-// TestUnlimitedPrefetchCapHonorsConfig pins §5.3: the prefetch-0 gate cap is a
+// TestUnlimitedPrefetchCapHonorsConfig pins that the prefetch-0 gate cap is a
 // named, config-driven constant, and an unset (0) config falls back to the
 // documented default rather than a hard-coded magic number.
 func TestUnlimitedPrefetchCapHonorsConfig(t *testing.T) {
@@ -49,7 +49,7 @@ func TestUnlimitedPrefetchCapHonorsConfig(t *testing.T) {
 				Queue:         "q",
 				NoAck:         false,
 				Messages:      make(chan *protocol.Delivery, 8),
-				PrefetchCount: 0, // "unlimited" per spec -> the finite cap applies
+				PrefetchCount: 0, // "unlimited" per AMQP -> the finite cap applies
 			}
 			if err := registerConsumer(broker, "q", "c", consumer); err != nil {
 				t.Fatalf("RegisterConsumer: %v", err)
@@ -65,12 +65,12 @@ func TestUnlimitedPrefetchCapHonorsConfig(t *testing.T) {
 	}
 }
 
-// TestUnlimitedPrefetchCapBoundsOutstandingAllFlow verifies the Step-4 flow
+// TestUnlimitedPrefetchCapBoundsOutstandingAllFlow verifies the flow
 // requirement: with a finite prefetch-0 cap, a manual-ack consumer whose
 // multi-ack cadence is below the cap drains a total far exceeding the cap
-// (the cap bounds the OUTSTANDING window, never the total), while the
-// outstanding set never exceeds the cap. It runs two cadences — one well below
-// the cap and one just below it — to cover "cap comfortably > cadence" and
+// (the cap bounds the outstanding window, never the total), while the
+// outstanding set never exceeds the cap. It runs two cadences, one well below
+// the cap and one just below it, to cover "cap comfortably > cadence" and
 // "cap only just > cadence"; both must flow. (A cadence >= cap would wedge,
 // which is precisely why the cap is configurable: raise it above your coarsest
 // ack cadence.)
@@ -126,7 +126,7 @@ func TestUnlimitedPrefetchCapBoundsOutstandingAllFlow(t *testing.T) {
 			}
 
 			// Drain any remaining (total not divisible by cadence) and confirm
-			// the window fully reopened — the cap never capped the total.
+			// the window fully reopened: the cap never capped the total.
 			if received != total {
 				t.Fatalf("received %d, want %d", received, total)
 			}

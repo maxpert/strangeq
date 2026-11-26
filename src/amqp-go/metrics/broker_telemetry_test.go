@@ -16,8 +16,8 @@ func newTestCollector(t *testing.T) *Collector {
 	return newCollector(prometheus.NewRegistry(), "amqp")
 }
 
-// TestRecoveryMetrics_CountersAndGauges (spec 06 §3.2, tests #4/#5): the
-// recovery families move by the called value.
+// TestRecoveryMetrics_CountersAndGauges checks that the recovery families move
+// by the called value.
 func TestRecoveryMetrics_CountersAndGauges(t *testing.T) {
 	c := newTestCollector(t)
 	c.RecordRecoveryFault("queue-recovery", "degraded")
@@ -35,7 +35,7 @@ func TestRecoveryMetrics_CountersAndGauges(t *testing.T) {
 	assert.Equal(t, 7.0, testutil.ToFloat64(c.RecoveryMessagesRecovered))
 }
 
-// TestWALSegmentErrorCountersAreDistinct (spec 06 §3.3, test #6): the fsync
+// TestWALSegmentErrorCountersAreDistinct checks that the fsync
 // error series and the generic write-error series are disjoint.
 func TestWALSegmentErrorCountersAreDistinct(t *testing.T) {
 	c := newTestCollector(t)
@@ -63,7 +63,7 @@ func TestWALSegmentErrorCountersAreDistinct(t *testing.T) {
 		"a write error must NOT increment the fsync-error series")
 }
 
-// TestPublishDeliveryCounters (spec 06 §3.4): the bounded-reason families move.
+// TestPublishDeliveryCounters checks that the bounded-reason families move.
 func TestPublishDeliveryCounters(t *testing.T) {
 	c := newTestCollector(t)
 	c.RecordPublishRefused("x_max_length")
@@ -86,7 +86,7 @@ func TestPublishDeliveryCounters(t *testing.T) {
 	assert.Equal(t, 1.0, testutil.ToFloat64(c.DeliveriesDroppedTotal.WithLabelValues("consumer_removed")))
 }
 
-// TestLifecycleCounters (spec 06 §3.5): connection/shutdown/alarm/panic.
+// TestLifecycleCounters verifies the connection, shutdown, alarm and panic counters.
 func TestLifecycleCounters(t *testing.T) {
 	c := newTestCollector(t)
 	c.RecordConnectionClosedByCause("client_eof")
@@ -108,7 +108,7 @@ func TestLifecycleCounters(t *testing.T) {
 	assert.Equal(t, 1.0, testutil.ToFloat64(c.PanicsTotal.WithLabelValues("reader")))
 }
 
-// TestLiveGauges_ReadAtScrape (spec 06 §5 test #17): the three gauges track the
+// TestLiveGauges_ReadAtScrape checks that the three gauges track the
 // bound accessor with no Set call.
 func TestLiveGauges_ReadAtScrape(t *testing.T) {
 	c := newTestCollector(t)
@@ -131,8 +131,8 @@ func TestLiveGauges_ReadAtScrape(t *testing.T) {
 	assert.Equal(t, 0.0, testutil.ToFloat64(bare.DepthGatedCurrent))
 }
 
-// TestQueueUnackedWiredFromPoller (spec 06 §5 test #18): a known unacked depth
-// is published; an unknown one creates no series.
+// TestQueueUnackedWiredFromPoller checks that a known unacked depth
+// is published and an unknown one creates no series.
 func TestQueueUnackedWiredFromPoller(t *testing.T) {
 	c := newTestCollector(t)
 	p := &queuePoller{collector: c}

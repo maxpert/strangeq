@@ -13,12 +13,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// THE HOT CACHE IS A RAM HOLDER, NOT THE VISIBILITY GATE.
+// The hot cache is a RAM holder, not the visibility gate.
 //
 // The body is admitted to the hot cache the moment the WAL write returns
-// (the bytes are in the file and re-readable), but the QUEUE DEPTH — the
-// gate every consumer's claim goes through — still advances only in the
-// completion, i.e. AFTER the fdatasync. A consumer must never be handed a
+// (the bytes are in the file and re-readable), but the queue depth, the
+// gate every consumer's claim goes through, still advances only in the
+// completion, i.e. after the fdatasync. A consumer must never be handed a
 // message the broker has not yet made durable.
 
 // atomic32 is a tiny atomic counter for the test callbacks.
@@ -38,8 +38,8 @@ func newNoCopyStorage(t *testing.T) *StorageEngine {
 	return ds
 }
 
-// TestStorage_MessageNotVisibleBeforeTheFsync (TDD): with the committer
-// parked inside its fdatasync the message is in the file but NOT durable, so
+// TestStorage_MessageNotVisibleBeforeTheFsync checks that, with the committer
+// parked inside its fdatasync the message is in the file but not durable, so
 // the queue depth must not have advanced. After the fsync returns, it must.
 func TestStorage_MessageNotVisibleBeforeTheFsync(t *testing.T) {
 	ds := newNoCopyStorage(t)
@@ -75,8 +75,8 @@ func TestStorage_MessageNotVisibleBeforeTheFsync(t *testing.T) {
 	assert.EqualValues(t, 1, written.get(),
 		"the hot-cache admission must happen at the write")
 	//
-	// ... as a NOT-YET-DURABLE entry: the covering fdatasync has not
-	// returned, so the entry is NOT served. (GetResident is the residency
+	// ... as a not-yet-durable entry: the covering fdatasync has not
+	// returned, so the entry is not served. (GetResident is the residency
 	// probe that ignores the durability state; Get is the one the delivery
 	// path uses, and it must not serve a message that is not durable yet.)
 	_, _, resident := ds.hot.GetResident("q", 1)
@@ -88,7 +88,7 @@ func TestStorage_MessageNotVisibleBeforeTheFsync(t *testing.T) {
 	_, gerr := ds.GetMessage("q", 1)
 	assert.Error(t, gerr,
 		"a message that is not durable yet must not be retrievable (the durability contract)")
-	// ... but the message is NOT visible yet: the queue depth has not
+	// ... but the message is not visible yet: the queue depth has not
 	// advanced, so no consumer can claim it.
 	hot := ds.getQueueHot("q")
 	require.NotNil(t, hot)
@@ -102,8 +102,8 @@ func TestStorage_MessageNotVisibleBeforeTheFsync(t *testing.T) {
 		"the queue depth must advance once the record is durable")
 }
 
-// TestStorage_FailedFsync_IsNotVisibleAndNotCached (TDD): a record whose
-// fdatasync fails is NOT durable, so it must not be visible and must not be
+// TestStorage_FailedFsync_IsNotVisibleAndNotCached checks that a record whose
+// fdatasync fails is not durable, so it is not visible and is not
 // left in the hot cache.
 func TestStorage_FailedFsync_IsNotVisibleAndNotCached(t *testing.T) {
 	ds := newNoCopyStorage(t)
@@ -138,9 +138,9 @@ func TestStorage_FailedFsync_IsNotVisibleAndNotCached(t *testing.T) {
 	assert.False(t, ok, "a record that is not durable must not be left in the hot cache")
 }
 
-// TestStorage_DeliveryWorksWhenTheBodyIsNoLongerInRAM (TDD): the body lives
+// TestStorage_DeliveryWorksWhenTheBodyIsNoLongerInRAM checks that the body lives
 // in the WAL, not in RAM. With the hot-cache entry gone, the delivery path
-// must read the body back from the file and hand it back intact.
+// reads the body back from the file and hands it back intact.
 func TestStorage_DeliveryWorksWhenTheBodyIsNoLongerInRAM(t *testing.T) {
 	ds := newNoCopyStorage(t)
 
@@ -170,12 +170,12 @@ func TestStorage_DeliveryWorksWhenTheBodyIsNoLongerInRAM(t *testing.T) {
 	assert.EqualValues(t, 7, got.DeliveryTag)
 }
 
-// TestStorage_ReadPathPopulatesTheHotCache (TDD): a cold DELIVERY read
+// TestStorage_ReadPathPopulatesTheHotCache checks that a cold delivery read
 // admits what it just read, so the consumer's working set is RAM-resident.
 //
-// IT IS THE DELIVERY READ, NOT THE PEEK: the write-through admission is
-// attributable to a CONSUMER DELIVERY. A probe or a peek (storage.GetMessage)
-// must not admit — see storage/cold_read_count_test.go (F8).
+// It is the delivery read, not the peek: the write-through admission is
+// attributable to a consumer delivery. A probe or a peek (storage.GetMessage)
+// must not admit, see storage/cold_read_count_test.go.
 func TestStorage_ReadPathPopulatesTheHotCache(t *testing.T) {
 	ds := newNoCopyStorage(t)
 
@@ -201,7 +201,7 @@ func TestStorage_ReadPathPopulatesTheHotCache(t *testing.T) {
 	_, _, ok := ds.hot.Get("q", 3)
 	assert.True(t, ok, "a cold delivery read must admit what it read back into the hot cache")
 
-	// AND THE PEEK MUST NOT ADMIT: the same message, read again through the
+	// And the peek must not admit: the same message, read again through the
 	// non-admitting read, leaves the count alone.
 	ds.hot.Delete("q", 3)
 	peeked, err := ds.GetMessage("q", 3)

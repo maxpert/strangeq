@@ -11,20 +11,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestBuilder_WiresMetricsCollectorToConcreteBroker is the F9/D1
+// TestBuilder_WiresMetricsCollectorToConcreteBroker is the
 // production-wiring regression test.
 //
-// It builds a server through the REAL ServerBuilder path — WithMetrics, then
-// Build, with the storage-backed broker branch taken — and drives a genuine
-// redelivery through the delivered-message path. Before the fix the builder
-// resolved the metrics collector only AFTER wrapping the concrete
-// *broker.StorageBroker in NewStorageBrokerAdapter, so
-// StorageBroker.SetMetricsCollector was never called in production and
-// amqp_messages_redelivered_total stayed permanently zero.
+// It builds a server through the REAL ServerBuilder path, WithMetrics, then
+// Build, with the storage-backed broker branch taken, and drives a genuine
+// redelivery through the delivered-message path. The builder must
+// resolve the metrics collector BEFORE wrapping the concrete
+// *broker.StorageBroker in NewStorageBrokerAdapter, or
+// StorageBroker.SetMetricsCollector is never called in production and
+// amqp_messages_redelivered_total stays permanently zero.
 //
 // The sibling spy test (TestMetricsRejectedAndRedeliveredThroughRealPath) builds
 // a bare &Server{} and calls adapter.broker.SetMetricsCollector by hand, so it
-// passes even while production is dark — it masks this defect. This test does
+// passes even while production is dark; it masks this defect. This test does
 // NOT call the setter: the only wiring is the builder's.
 func TestBuilder_WiresMetricsCollectorToConcreteBroker(t *testing.T) {
 	cfg := config.DefaultConfig()
@@ -64,7 +64,7 @@ func TestBuilder_WiresMetricsCollectorToConcreteBroker(t *testing.T) {
 	select {
 	case delivery := <-consumer.Messages:
 		assert.False(t, delivery.Redelivered, "first delivery must not be redelivered")
-		// SQ-18: this test reads directly from consumer.Messages, bypassing the
+		// This test reads directly from consumer.Messages, bypassing the
 		// real delivery path that assigns and tracks the per-channel wire tag.
 		// Register that mapping so handleBasicReject can translate the tag back
 		// to the broker msgID.
@@ -78,7 +78,7 @@ func TestBuilder_WiresMetricsCollectorToConcreteBroker(t *testing.T) {
 	case delivery := <-consumer.Messages:
 		assert.True(t, delivery.Redelivered, "second delivery must be redelivered")
 		assert.Equal(t, int64(1), spy.redeliver.Load(),
-			"RecordMessageRedelivered must reach the concrete broker through the builder's wiring (F9)")
+			"RecordMessageRedelivered must reach the concrete broker through the builder's wiring")
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for redelivered message")
 	}

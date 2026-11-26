@@ -9,20 +9,20 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// walWritevMaxIOV bounds the iovec count of ONE writev(2) call.
+// walWritevMaxIOV bounds the iovec count of one writev(2) call.
 //
 // IOV_MAX is 1024 on every Unix this build targets (Linux, Darwin, the BSDs);
 // the kernel rejects a larger iovcnt with EINVAL, so the batch writer chunks
 // its record pieces to stay under the limit. A record contributes at most
-// THREE pieces (header, body, optional-property tail), so a chunk carries a
-// few hundred records — the syscall overhead is negligible next to the bytes
-// it moves.
+// three pieces (header, body, optional-property tail), so a chunk carries a
+// few hundred records, and the syscall overhead is negligible next to the
+// bytes it moves.
 const walWritevMaxIOV = 1024
 
 // writevFile writes the concatenation of parts to f.
 //
-// The parts are handed to the kernel AS THEY ARE: the message body is passed
-// BY REFERENCE, so the WAL never copies a body into a staging buffer. The
+// The parts are handed to the kernel as they are: the message body is passed
+// by reference, so the WAL never copies a body into a staging buffer. The
 // bytes that land in the file are byte-for-byte what a single-buffer write of
 // the concatenation would have produced.
 //

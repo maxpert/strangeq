@@ -2,8 +2,8 @@ package management
 
 import "testing"
 
-// TestFieldTableJSON_ValueMappingDivergence pins LOW-6: field-table values are
-// mapped onto JSON (FR-CONV-047), so a []byte argument is exported as a base64
+// TestFieldTableJSON_ValueMappingDivergence pins that field-table values are
+// mapped onto JSON, so a []byte argument is exported as a base64
 // STRING, not bytes. The divergence is stated in strangeq.excludes so a client
 // can see it, and the properties_key still round-trips because it hashes that
 // same canonical JSON.

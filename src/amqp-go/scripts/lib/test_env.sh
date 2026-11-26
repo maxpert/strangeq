@@ -2,10 +2,8 @@
 # Shared helpers for the crash/stress scripts. Source this file; it defines
 # functions only and has no side effects.
 #
-# The scripts used to pass flags that no longer exist (--storage-path), sleep
-# for a fixed time instead of waiting for readiness, and pkill every broker on
-# the machine. These helpers build a config the loader accepts, pick free
-# ports, wait for /health, and track only the process the script started.
+# These helpers build a config the loader accepts, pick free ports, wait for
+# /health, and track only the process they start.
 
 # gen_config STORAGE_PATH AMQP_PORT TELEMETRY_PORT
 # Prints a minimal YAML config on stdout.

@@ -13,18 +13,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// WS-C C9: a Write that enqueues after the batch writer's final drain used to
-// hang forever. Write/WriteAsync/WriteSharedAsync select between
-// `writeChan <- req` and `<-stopChan`; after close(stopChan) both cases can
-// be ready and Go picks one at random. A send that wins after the writer's
-// stop arm drained once and returned sits in the buffered channel forever:
-// Write blocks on <-doneChan and an async onDone never fires.
+// A Write that enqueues after the batch writer's final drain must not hang
+// forever. Write/WriteAsync/WriteSharedAsync must not select between `writeChan
+// <- req` and `<-stopChan`: after close(stopChan) both cases can be ready and
+// Go picks one at random. A send that wins after the writer's stop arm drained
+// once and returned would sit in the buffered channel forever: Write would
+// block on <-doneChan and an async onDone would never fire.
 
-// TestWAL_WriteAfterClose_NoHang (TDD test 29).
+// TestWAL_WriteAfterClose_NoHang checks that writers racing Close return an error
+// instead of hanging.
 //
 // 20 rounds; each round starts 1000 goroutines that loop Write/WriteAsync/
 // WriteSharedAsync (chosen by i%3) until they get an error, while the manager
-// is Closed after a random 0–2ms. Every goroutine must return within 5s per
+// is Closed after a random 0-2ms. Every goroutine must return within 5s per
 // round; every async onDone must fire exactly once; the process's goroutine
 // count must return to baseline afterwards (a hung sender leaks a goroutine
 // blocked on <-doneChan forever); and every error observed after close must
@@ -127,7 +128,7 @@ func TestWAL_WriteAfterClose_NoHang(t *testing.T) {
 		baseline, runtime.NumGoroutine())
 }
 
-// TestWAL_EnqueueAfterClosing_ReturnsErrWALClosed (TDD test 30) pins the
+// TestWAL_EnqueueAfterClosing_ReturnsErrWALClosed pins the
 // deterministic contract: once Close has begun, enqueue returns ErrWALClosed
 // immediately, the request's done channel is untouched, and the transaction
 // slow path refuses too.

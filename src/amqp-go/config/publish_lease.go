@@ -3,9 +3,9 @@ package config
 import "github.com/maxpert/amqp-go/storage"
 
 // PublishInflightBudget resolves Network.PublishInflightBudgetBytes to the
-// effective WS-I Phase B publish-inflight lease budget G in bytes:
+// effective publish-inflight lease budget G in bytes:
 //
-//	 0 → 4 × storage.WALBatchSealBytesDefault (256 MiB — a batch in fsync, a
+//	 0 → 4 × storage.WALBatchSealBytesDefault (256 MiB, a batch in fsync, a
 //	     staging batch, and slack; tied to the WAL byte target, not the machine)
 //	−1 → disabled (the limiter grants everything, allocation-free)
 //	>0 → the explicit budget (Validate requires ≥ 1 MiB)

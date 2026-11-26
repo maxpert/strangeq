@@ -23,7 +23,7 @@ This will:
 
 1. Start Prometheus and Grafana in Docker containers
 2. Start the AMQP server with telemetry enabled
-3. Run a performance test with 10 producers and 10 consumers
+3. Run a performance test with 10 producers and 10 consumers, each producer capped at 1000 msgs/s
 4. Tail `/tmp/perftest.log` and print dashboard links
 
 The launcher builds missing `src/amqp-go/bin/amqp-server` and `bin/perftest`
@@ -40,8 +40,8 @@ You can override the default settings using environment variables:
 # Custom load test configuration
 PUBLISHERS=20 CONSUMERS=20 DURATION=600s ./launch-with-monitoring.sh
 
-# Custom AMQP port: both values are needed by the current script
-AMQP_PORT=5673 AMQP_NETWORK_PORT=5673 ./launch-with-monitoring.sh
+# Custom AMQP port
+AMQP_PORT=5673 ./launch-with-monitoring.sh
 
 # Combine multiple settings
 PUBLISHERS=50 CONSUMERS=50 DURATION=1800s ./launch-with-monitoring.sh
@@ -51,23 +51,41 @@ PUBLISHERS=50 CONSUMERS=50 DURATION=1800s ./launch-with-monitoring.sh
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `PUBLISHERS` | 10 | Number of producer goroutines |
-| `CONSUMERS` | 10 | Number of consumer goroutines |
-| `RATE` | 1000 | Displayed only: `perftest` has no rate limit, so this value does not throttle the run |
+| `PUBLISHERS` | 10 | Number of producers |
+| `CONSUMERS` | 10 | Number of consumers |
 | `DURATION` | 300s | Test duration (e.g., 60s, 5m, 1h) |
-| `AMQP_PORT` | 5672 | Load-generator URL and port precheck; does not set the broker listener |
-| `AMQP_NETWORK_PORT` | 5672 | Broker port override; set it to match a custom `AMQP_PORT` |
-| `TELEMETRY_PORT` | 9419 | Broker telemetry port; Prometheus target remains fixed at 9419 |
+| `RATE` | 1000 | Publish rate cap for each producer, in msgs/s |
+| `AMQP_PORT` | 5672 | Port the broker listens on (on `127.0.0.1`) and the load generator connects to |
+| `TELEMETRY_PORT` | 9419 | Broker telemetry port |
 
-If changing `TELEMETRY_PORT`, also update the target in
-[`monitoring/prometheus.yml`](monitoring/prometheus.yml) and restart Prometheus.
-`RATE` does not throttle traffic even though one launcher status line labels it
-as msg/s. The load generator runs without a rate limit.
+Prometheus always scrapes port 9419. If you change `TELEMETRY_PORT`, also update the
+target in [`monitoring/prometheus.yml`](monitoring/prometheus.yml) and restart
+Prometheus.
+
+`RATE` (default 1000) caps each producer's publish rate in msgs/s.
+
+The launcher starts the broker with its default settings, which use the
+standalone storage engine. The WAL panels and `amqp_wal_*` metrics come from that
+engine.
 
 ## Available Scripts
 
-- **`launch-with-monitoring.sh`** - Launch everything with monitoring (main script)
-- **`stop-monitoring.sh`** - Stop the monitoring stack (Prometheus + Grafana)
+- `launch-with-monitoring.sh` starts everything with monitoring (the main script).
+- `stop-monitoring.sh` stops the monitoring stack (Prometheus and Grafana).
+- `systemd_smoke.sh` checks the [systemd deployment](../deployment/systemd/README.md)
+  files. See the next section.
+
+## systemd smoke test
+
+`systemd_smoke.sh` checks that the shipped unit and config work together without
+systemd. It confirms every `ExecStart` flag exists in the binary, starts the
+broker with the shipped config, waits for `/health`, sends SIGHUP (the broker must
+stay up) and then SIGTERM (it must exit 0 within the unit's stop timeout).
+
+```bash
+./systemd_smoke.sh                  # builds amqp-server into a temp dir
+./systemd_smoke.sh /path/to/amqp-server
+```
 
 ## Manual Usage
 
@@ -97,8 +115,9 @@ go build -o bin/perftest ./cmd/perftest
   -producers 10 -consumers 10 -duration 300s
 ```
 
-See [src/amqp-go/benchmark/README.md](../src/amqp-go/benchmark/README.md) for the
-full flag list (`perftest` has no rate-limit flag).
+Add `-rate 500` to cap each producer at 500 msgs/s. See
+[src/amqp-go/benchmark/README.md](../src/amqp-go/benchmark/README.md) for the
+full flag list, or run `./bin/perftest -h`.
 
 ### Stop Monitoring
 
@@ -120,7 +139,7 @@ From the `scripts` directory:
   - Pre-configured panels for all key metrics
   - Latency percentiles (p50, p95, p99)
   - Storage and disk metrics
-  - Memory and resource utilization
+  - Memory and resource usage
   - Error tracking
 
 ### Prometheus
@@ -205,8 +224,8 @@ lsof -i :3000  # Grafana
 lsof -i :9419  # Telemetry
 
 # Stop a conflicting service using its normal shutdown command, or choose
-# a different AMQP port for both the broker and the load generator.
-AMQP_PORT=5673 AMQP_NETWORK_PORT=5673 ./launch-with-monitoring.sh
+# a different AMQP port.
+AMQP_PORT=5673 ./launch-with-monitoring.sh
 ```
 
 ### Docker Issues
@@ -316,6 +335,7 @@ Common issues:
 scripts/
 ├── launch-with-monitoring.sh     # Main launch script
 ├── stop-monitoring.sh            # Stop monitoring stack
+├── systemd_smoke.sh              # systemd unit smoke test
 ├── README.md                     # This file
 └── monitoring/
     ├── docker-compose.yml        # Docker services definition
@@ -338,20 +358,3 @@ scripts/
 4. **Multiple Servers**: To monitor multiple AMQP servers, edit `monitoring/prometheus.yml` to add more scrape targets.
 
 5. **Alerting**: Set up alerting rules in Prometheus for critical metrics like disk space, error rates, or latency thresholds.
-
-## Next Steps
-
-- Customize the dashboard to your needs
-- Set up Prometheus alerting rules
-- Integrate with PagerDuty/Slack for alerts
-- Add custom metrics for your use case
-- Export metrics to long-term storage (e.g., Thanos)
-
-## Support
-
-For issues or questions:
-- Check the logs (server, perftest, docker)
-- Review Prometheus targets: http://localhost:9090/targets
-- Verify Grafana datasource connection
-- Ensure Docker containers are running: `docker ps`
-

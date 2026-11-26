@@ -41,16 +41,16 @@ func durableWALCount(t *testing.T, ds *StorageEngine, queueName string) int {
 	return n
 }
 
-// TestExecuteAtomic_RollsBackAllOpsOnMidBatchFailure is the SQ-8 runtime
+// TestExecuteAtomic_RollsBackAllOpsOnMidBatchFailure is the runtime
 // atomicity test. A transaction stages two publishes and then a later operation
 // in the same transaction fails (modelled by the callback returning an error
-// after the stores). NOTHING from the transaction may become visible: no
+// after the stores). Nothing from the transaction may become visible: no
 // partial publishes in the queue ring and nothing durable in the WAL.
 //
-// Pre-fix (ExecuteAtomic was `return operations(ds)`), the callback's
-// StoreMessage calls hit live storage immediately, so both messages were in the
-// ring AND fsynced to the WAL by the time the callback returned its error —
-// this test would observe count==2 and durableWALCount==2 and FAIL. The staging
+// If ExecuteAtomic were `return operations(ds)`, the callback's StoreMessage
+// calls would hit live storage immediately, so both messages would be in the
+// ring and fsynced to the WAL by the time the callback returned its error, and
+// this test would observe count==2 and durableWALCount==2. The staging
 // ExecuteAtomic buffers the stores and drops the buffer on error, so nothing is
 // applied.
 func TestExecuteAtomic_RollsBackAllOpsOnMidBatchFailure(t *testing.T) {
@@ -83,7 +83,7 @@ func TestExecuteAtomic_RollsBackAllOpsOnMidBatchFailure(t *testing.T) {
 }
 
 // TestExecuteAtomic_CommitAppliesAllOps is the positive counterpart: when the
-// transaction callback succeeds, every staged publish is applied atomically —
+// transaction callback succeeds, every staged publish is applied atomically,
 // visible in the ring and durable (bracketed) in the WAL.
 func TestExecuteAtomic_CommitAppliesAllOps(t *testing.T) {
 	ds := atomicTestStorage(t)

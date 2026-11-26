@@ -40,7 +40,7 @@ func TestMultiAckHighVolumeRegime(t *testing.T) {
 		t.Fatalf("RegisterConsumer: %v", err)
 	}
 
-	// Publisher goroutine — floods the queue; WaitForCapacity will park it at
+	// Publisher goroutine: floods the queue; WaitForCapacity will park it at
 	// the high-water mark just like the real frame processor.
 	var published atomic.Int64
 	pubDone := make(chan error, 1)
@@ -56,7 +56,7 @@ func TestMultiAckHighVolumeRegime(t *testing.T) {
 		pubDone <- nil
 	}()
 
-	// Consumer goroutine — mirrors the benchmark client: receive, multi-ack
+	// Consumer goroutine: mirrors the benchmark client: receive, multi-ack
 	// every 1000th.
 	var received atomic.Int64
 	consDone := make(chan struct{})
@@ -86,11 +86,11 @@ func TestMultiAckHighVolumeRegime(t *testing.T) {
 			if err := <-pubDone; err != nil {
 				t.Fatal(err)
 			}
-			return // all received — regime flows
+			return // all received: regime flows
 		case <-progress.C:
 			r := received.Load()
 			if r == lastReceived {
-				// No progress in 5s — dump the accounting and fail.
+				// No progress in 5s: dump the accounting and fail.
 				inflight := gateInflight(t, broker, "regime-consumer")
 				unacked := unackedCount(t, broker, "regime", "regime-consumer")
 				qs := broker.getOrCreateQueueState("regime")

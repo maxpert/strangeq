@@ -30,7 +30,7 @@ type LoadReport struct {
 // "resource_alarms" is listed before any shorter name.
 var knownEnvSections = []string{
 	"resource_alarms",
-	"resourcealarms", // concatenated alias (spec 1.3 step 4)
+	"resourcealarms", // concatenated alias
 	"network",
 	"storage",
 	"security",
@@ -314,6 +314,18 @@ func LoadConfig(path string) (*AMQPConfig, *LoadReport, error) {
 	}
 	if err := decodeInto(k, cfg, report); err != nil {
 		return nil, nil, err
+	}
+	if cfg.Cluster.Enabled() {
+		if err := cfg.Cluster.validateJournalQuota(); err != nil {
+			return nil, nil, err
+		}
+		if err := cfg.validateClusterMessageSize(); err != nil {
+			return nil, nil, err
+		}
+		// Cluster mode turns resource alarms on unless the operator set the key.
+		if !k.Exists("resourcealarms.enabled") {
+			cfg.ResourceAlarms.Enabled = true
+		}
 	}
 	// Reconciliation runs after decode (it needs the decoded port), but before
 	// return so the listener sees an address consistent with the configured port.

@@ -5,8 +5,8 @@ import (
 )
 
 // TestConnectionBlockedMethodIDs pins the RabbitMQ connection.blocked/unblocked
-// extension method IDs (class 10). These are part of the Wave 2 frozen wire
-// contract (SQ-12) and must not change.
+// extension method IDs (class 10). These are part of the frozen wire
+// contract and must not change.
 func TestConnectionBlockedMethodIDs(t *testing.T) {
 	if ConnectionBlocked != 60 {
 		t.Errorf("ConnectionBlocked = %d, want 60", ConnectionBlocked)

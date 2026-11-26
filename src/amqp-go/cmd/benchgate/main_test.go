@@ -33,7 +33,7 @@ func pkgBlock(pkg, benchBody string) string {
 
 // pkgBlockCPU is pkgBlock with an explicit cpu: line, for the tests that turn
 // on which machine a section was measured on. `go test` prints the header in
-// the order goos:, goarch:, pkg:, cpu: — cpu AFTER pkg — and that ordering is
+// the order goos, goarch, pkg, cpu (cpu comes after pkg), and that ordering is
 // load-bearing (see TestSplitByPackage_CPULineBelongsToItsOwnPackage).
 func pkgBlockCPU(pkg, cpu, benchBody string) string {
 	return "goos: darwin\ngoarch: arm64\npkg: " + pkg + "\ncpu: " + cpu + "\n" + benchBody + "PASS\nok  \t" + pkg + "\t0.01s\n"
@@ -94,7 +94,7 @@ func TestRun_PassesWithNoiseOnly(t *testing.T) {
 	dir := t.TempDir()
 
 	// Same jitter pattern on both sides, no true mean shift, for two
-	// packages sharing a benchmark NAME — also proves per-package
+	// packages sharing a benchmark name. This also proves per-package
 	// separation doesn't accidentally cross-contaminate a clean result.
 	baseline := pkgBlock("pkg/a", benchLines("BenchmarkSame", 100, tenJitterSamples(100))) +
 		pkgBlock("pkg/b", benchLines("BenchmarkSame", 100, tenJitterSamples(100)))
@@ -124,7 +124,7 @@ func TestRun_MissingBaselineSectionIsNotFatal(t *testing.T) {
 
 	baseline := pkgBlock("pkg/old", benchLines("BenchmarkOld", 100, tenJitterSamples(100)))
 	// "new" introduces a brand-new package the baseline has never seen (e.g.
-	// a benchmark just added in this PR) — must be skipped with a note, not
+	// a benchmark just added in this PR). It must be skipped with a note, not
 	// treated as a gate failure, so adding coverage doesn't self-block.
 	newRun := pkgBlock("pkg/old", benchLines("BenchmarkOld", 100, tenJitterSamples(100))) +
 		pkgBlock("pkg/new", benchLines("BenchmarkNew", 100, tenJitterSamples(100)))
@@ -153,7 +153,7 @@ func TestRun_MissingBaselineSectionIsNotFatal(t *testing.T) {
 // TestRun_WholePackageDroppedIsHardFailure proves that a package the
 // baseline covers but this run has no section for at all (e.g. its `go test
 // <pkg> -bench=...` line was removed from the Makefile) fails the gate,
-// rather than only printing an info line — every benchmark in it evaded the
+// rather than only printing an info line: every benchmark in it evaded the
 // gate by disappearing, not by regressing.
 func TestRun_WholePackageDroppedIsHardFailure(t *testing.T) {
 	dir := t.TempDir()
@@ -184,9 +184,9 @@ func TestRun_WholePackageDroppedIsHardFailure(t *testing.T) {
 
 // TestRun_BenchmarkDroppedFromExistingPackageIsHardFailure proves the
 // finer-grained case: pkg/mixed is present in both baseline and new (so it
-// IS benchstat-compared), but one of its two baselined benchmarks no longer
-// appears in the new run — e.g. deleted, or no longer matched by the
-// -bench regex. That single benchmark must fail the gate even though its
+// is benchstat-compared), but one of its two baselined benchmarks no longer
+// appears in the new run (e.g. deleted, or no longer matched by the
+// -bench regex). That single benchmark must fail the gate even though its
 // sibling in the same package passes cleanly.
 func TestRun_BenchmarkDroppedFromExistingPackageIsHardFailure(t *testing.T) {
 	dir := t.TempDir()
@@ -213,7 +213,7 @@ func TestRun_BenchmarkDroppedFromExistingPackageIsHardFailure(t *testing.T) {
 		t.Fatalf("got exit code %d, want 1 (a benchmark disappearing from a still-gated package must fail)\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
 	}
 	// benchstat's display names drop the "Benchmark" prefix (e.g. "Foo-8",
-	// not "BenchmarkFoo-8" — see TestRun_CatchesInjectedRegressionOverThreshold's
+	// not "BenchmarkFoo-8"; see TestRun_CatchesInjectedRegressionOverThreshold's
 	// equivalent "Foo" substring check above).
 	if !strings.Contains(stderr.String(), "Dropped-8") {
 		t.Errorf("stderr does not identify the dropped benchmark:\n%s", stderr.String())
@@ -226,12 +226,12 @@ func TestRun_BenchmarkDroppedFromExistingPackageIsHardFailure(t *testing.T) {
 // TestRun_HardwareMismatchedBaselineIsHardError is the primary
 // fabricated-regression regression test, in its most dangerous form.
 //
-// Here the two runs have IDENTICAL benchmark names and identical numbers;
-// only the machine differs. Before the fix, splitByPackage dropped the first
-// (and only) package's cpu: line entirely, so both sections looked
-// same-hardware to benchstat and the gate reported a clean PASS — a
-// cross-hardware comparison presented as a valid result. Nothing about the
-// output would have told anyone.
+// Here the two runs have identical benchmark names and identical numbers;
+// only the machine differs. splitByPackage must keep the first (and only)
+// package's cpu: line. If it dropped that line, both sections would look
+// same-hardware to benchstat and the gate would report a clean PASS: a
+// cross-hardware comparison presented as a valid result, with nothing in the
+// output to say so.
 //
 // A gate that cannot compare must fail loudly and name the reason. It must
 // not pass, and it must not print a percentage.
@@ -271,11 +271,11 @@ func TestRun_HardwareMismatchedBaselineIsHardError(t *testing.T) {
 
 // TestRun_ZeroNameOverlapAcrossMachinesEmitsNoPercentages reproduces the
 // observed incident shape end to end: an M4 Max baseline with -16 name
-// suffixes against an M3 Pro run with -12 suffixes, across TWO packages (the
-// arrangement in which the old cpu-line misattribution actually surfaced).
+// suffixes against an M3 Pro run with -12 suffixes, across two packages (the
+// arrangement in which a cpu-line misattribution would surface).
 //
-// The observed failure was 41 lines of the form "QueueDispatch_Claim-12 B/op
-// regressed +248.00%", where 248 is the raw B/op value — identical on both
+// The failure to guard against is 41 lines of the form "QueueDispatch_Claim-12
+// B/op regressed +248.00%", where 248 is the raw B/op value, identical on both
 // sides. This test's real assertion is the negative one: no percentage may
 // appear anywhere in the output.
 func TestRun_ZeroNameOverlapAcrossMachinesEmitsNoPercentages(t *testing.T) {
@@ -371,7 +371,7 @@ func TestRun_MatchingHardwarePasses(t *testing.T) {
 	}
 	for _, want := range []string{"pkg/x", "pkg/y"} {
 		if !strings.Contains(stdout.String(), want) {
-			t.Errorf("stdout does not report %s as compared — a silently skipped package is not a pass:\n%s", want, stdout.String())
+			t.Errorf("stdout does not report %s as compared; a silently skipped package is not a pass:\n%s", want, stdout.String())
 		}
 	}
 }

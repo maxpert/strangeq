@@ -10,7 +10,8 @@ import (
 	"github.com/maxpert/amqp-go/config"
 )
 
-// TestAuth_MissingCredential401 (AUTH-006, spec §11 test 9).
+// TestAuth_MissingCredential401 checks that a request with no credential gets 401
+// with a Basic challenge and an unauthorized error envelope.
 func TestAuth_MissingCredential401(t *testing.T) {
 	e := inheritEnv(t, `{"users":[]}`, nil)
 	rec := e.get("/api/overview")
@@ -30,8 +31,8 @@ func TestAuth_MissingCredential401(t *testing.T) {
 	}
 }
 
-// TestAuth_NoTagDenied403OnReads: a user with a "/" permission but NO tag gets
-// 403 on every /api/*, reads included (AUTH-010/023/MIL-013, spec §11 test 10).
+// TestAuth_NoTagDenied403OnReads checks that a user with a "/" permission but NO
+// tag gets 403 on every /api/*, reads included.
 func TestAuth_NoTagDenied403OnReads(t *testing.T) {
 	e := inheritEnv(t, `{"users":[{"username":"plain","password_hash":"`+secretHash(t)+`",
 		"tags":[],"vhost_permissions":[{"vhost":"/","permission":{"configure":".*","write":".*","read":".*"}}]}]}`, nil)
@@ -45,7 +46,8 @@ func TestAuth_NoTagDenied403OnReads(t *testing.T) {
 	}
 }
 
-// TestAuth_MonitoringCanReadCannotMutate (MIL-026, spec §11 test 11).
+// TestAuth_MonitoringCanReadCannotMutate checks that a monitoring user can read
+// queues but gets 403 on a mutation.
 func TestAuth_MonitoringCanReadCannotMutate(t *testing.T) {
 	e := inheritEnv(t, `{"users":[{"username":"mon","password_hash":"`+secretHash(t)+`",
 		"tags":["monitoring"],"vhost_permissions":[{"vhost":"/","permission":{"configure":".*","write":".*","read":".*"}}]}]}`, nil)
@@ -60,9 +62,8 @@ func TestAuth_MonitoringCanReadCannotMutate(t *testing.T) {
 	}
 }
 
-// TestAuth_ResourcePermissionGate: a configure-permission miss is 403 and the
-// reason names action+resource, never whether the resource exists
-// (AUTH-012/014, spec §11 test 12).
+// TestAuth_ResourcePermissionGate checks that a configure-permission miss is 403
+// and the reason names action+resource, never whether the resource exists.
 func TestAuth_ResourcePermissionGate(t *testing.T) {
 	// Full administrator CAPABILITIES, but the vhost permission denies
 	// configure for every name. Gate 1 passes; gate 2 (the resource gate) must
@@ -81,8 +82,7 @@ func TestAuth_ResourcePermissionGate(t *testing.T) {
 	}
 }
 
-// TestAuth_BasicMutationAccepted: a Basic-authenticated PUT succeeds (SEC-024,
-// spec §11 test 13).
+// TestAuth_BasicMutationAccepted checks that a Basic-authenticated PUT succeeds.
 func TestAuth_BasicMutationAccepted(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	rec := e.do(http.MethodPut, "/api/queues/%2F/basic-q", e.jsonBody(t, queueDeclareRequest{Durable: true, Exclusive: true, AutoDelete: true}), basicAuthHeader())
@@ -94,7 +94,8 @@ func TestAuth_BasicMutationAccepted(t *testing.T) {
 	}
 }
 
-// TestAuth_BasicNonAdminCannotMutate.
+// TestAuth_BasicNonAdminCannotMutate checks that a Basic-authenticated
+// non-administrator gets 403 on a PUT.
 func TestAuth_BasicNonAdminCannotMutate(t *testing.T) {
 	e := basicEnv(t, false, nil)
 	rec := e.do(http.MethodPut, "/api/queues/%2F/x", e.jsonBody(t, queueDeclareRequest{}), basicAuthHeader())
@@ -125,7 +126,9 @@ func sessionLogin(t *testing.T, e *env) (*http.Cookie, string) {
 	return sess, csrf.Value
 }
 
-// TestCSRF_CookieMutationWithoutToken403 (MIL-012, spec §11 test 14).
+// TestCSRF_CookieMutationWithoutToken403 checks that a cookie-authenticated
+// mutation without an X-CSRF-Token is refused with 403, and that the session cookie
+// is HttpOnly and the CSRF token is long enough.
 func TestCSRF_CookieMutationWithoutToken403(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	sess, csrf := sessionLogin(t, e)
@@ -155,7 +158,8 @@ func TestCSRF_CookieMutationWithoutToken403(t *testing.T) {
 	}
 }
 
-// TestCSRF_BadOrigin403 (SEC-022, spec §11 test 15).
+// TestCSRF_BadOrigin403 checks that a cookie-authenticated mutation from a foreign
+// Origin is refused with 403 even with a valid CSRF token.
 func TestCSRF_BadOrigin403(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	sess, csrf := sessionLogin(t, e)
@@ -169,8 +173,8 @@ func TestCSRF_BadOrigin403(t *testing.T) {
 	wantStatus(t, bad, http.StatusForbidden)
 }
 
-// TestSession_Logout204AndCookieCleared (AUTH-031, spec §11 test 16). Logout is
-// a cookie-authenticated DELETE, so it carries the CSRF token (§5.4).
+// TestSession_Logout204AndCookieCleared. Logout is
+// a cookie-authenticated DELETE, so it carries the CSRF token.
 func TestSession_Logout204AndCookieCleared(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	sess, csrf := sessionLogin(t, e)
@@ -198,8 +202,7 @@ func TestSession_Logout204AndCookieCleared(t *testing.T) {
 	}
 }
 
-// TestSession_IdleExpiry injects a clock so expiry is deterministic
-// (spec §11 test 17).
+// TestSession_IdleExpiry injects a clock so expiry is deterministic.
 func TestSession_IdleExpiry(t *testing.T) {
 	store := newSessionStore(16, 30*time.Second)
 	now := time.Unix(1_700_000_000, 0)
@@ -218,8 +221,7 @@ func TestSession_IdleExpiry(t *testing.T) {
 	}
 }
 
-// TestSession_Bounded: over max, the oldest session is evicted (AUTH-032,
-// spec §11 test 18).
+// TestSession_Bounded checks that over the maximum, the oldest session is evicted.
 func TestSession_Bounded(t *testing.T) {
 	store := newSessionStore(3, time.Hour)
 	now := time.Unix(1_700_000_000, 0)
@@ -248,9 +250,9 @@ func TestSession_Bounded(t *testing.T) {
 	}
 }
 
-// TestLoopback_EffectiveClientBehindProxy (SEC-112/MIL-016, spec §11 test 19).
-// loopback_only is evaluated against the EFFECTIVE client: a loopback socket
-// with an untrusted X-Forwarded-For does NOT get the loopback exemption.
+// TestLoopback_EffectiveClientBehindProxy checks that loopback_only is evaluated
+// against the EFFECTIVE client: a loopback socket with an untrusted
+// X-Forwarded-For does NOT get the loopback exemption.
 func TestLoopback_EffectiveClientBehindProxy(t *testing.T) {
 	e := inheritEnv(t, `{"users":[{"username":"lo","password_hash":"`+secretHash(t)+`",
 		"tags":["management"],"loopback_only":true,
@@ -279,7 +281,8 @@ func TestLoopback_EffectiveClientBehindProxy(t *testing.T) {
 	}
 }
 
-// TestAuthzDisabled_NonLoopback403 (AUTH-018/MIL-016, spec §11 test 20).
+// TestAuthzDisabled_NonLoopback403 checks that with authorization disabled, a
+// non-loopback client is refused with 403 while a loopback client is still served.
 func TestAuthzDisabled_NonLoopback403(t *testing.T) {
 	e := basicEnv(t, true, func(cfg *config.AMQPConfig) {
 		cfg.Security.AuthorizationEnabled = false
@@ -294,7 +297,8 @@ func TestAuthzDisabled_NonLoopback403(t *testing.T) {
 	}
 }
 
-// TestReloadAuth_SIGHUPInvalidatesSession (AUTH-051, spec §11 test 21).
+// TestReloadAuth_SIGHUPInvalidatesSession checks that reloading the auth file on
+// SIGHUP invalidates existing sessions.
 func TestReloadAuth_SIGHUPInvalidatesSession(t *testing.T) {
 	path := writeAuthFile(t, `{"users":[{"username":"u1","password_hash":"`+secretHash(t)+`",
 		"tags":["administrator"],"vhost_permissions":[{"vhost":"/","permission":{"configure":".*","write":".*","read":".*"}}]}]}`)
@@ -320,7 +324,8 @@ func TestReloadAuth_SIGHUPInvalidatesSession(t *testing.T) {
 	}
 }
 
-// TestWhoami_CapabilitiesAndTriples (AUTH-033, spec §11 test 54).
+// TestWhoami_CapabilitiesAndTriples checks that /api/whoami reports the caller's
+// name, vhost, capabilities and permission triples.
 func TestWhoami_CapabilitiesAndTriples(t *testing.T) {
 	e := inheritEnv(t, `{"users":[{"username":"adm","password_hash":"`+secretHash(t)+`",
 		"tags":["administrator"],"vhost_permissions":[{"vhost":"/","permission":{"configure":".*","write":".*","read":".*"}}]}]}`, nil)

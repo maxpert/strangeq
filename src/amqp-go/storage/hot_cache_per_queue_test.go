@@ -10,21 +10,21 @@ import (
 	"github.com/maxpert/amqp-go/protocol"
 )
 
-// THE PER-QUEUE HOT CACHE.
+// The per-queue hot cache.
 //
-// The hot cache used to have ONE mutex for the whole collection, so every
-// queue's publish, delivery and acknowledgement serialised on the same
-// lock: the aggregate throughput FELL as the queue count grew (measured on
-// the 1 KiB multi-queue shape: 124,273 msg/s at one queue, 87,003 msg/s at
-// four). These tests pin the shape that fixes it: ONE LOCK PER QUEUE, with
-// the GLOBAL budget still enforced across all of them.
+// A single mutex for the whole collection would make every queue's publish,
+// delivery and acknowledgement serialise on the same lock, so the aggregate
+// throughput would fall as the queue count grew (measured with a single mutex
+// on the 1 KiB multi-queue shape: 124,273 msg/s at one queue, 87,003 msg/s at
+// four). These tests pin the shape that avoids it: one lock per queue, with
+// the global budget still enforced across all of them.
 
 func perQueueTestMessage(tag uint64) *protocol.Message {
 	return &protocol.Message{DeliveryTag: tag, Body: []byte("per-queue")}
 }
 
 // hotCacheAssertMirrorConsistent checks that the global byte accounting is
-// EXACTLY the sum of the per-queue byte counts.
+// exactly the sum of the per-queue byte counts.
 //
 // The global counter is the sum of every queue's resident bytes, so a leak
 // or a double count shows up here as a mismatch.
@@ -44,11 +44,11 @@ func hotCacheAssertMirrorConsistent(t *testing.T, cache *hotCache) {
 	}
 }
 
-// TestHotCacheQueuesDoNotShareALock pins that two DIFFERENT queues can be
+// TestHotCacheQueuesDoNotShareALock pins that two different queues can be
 // operated at the same time.
 //
-// The observer (the fault_hooks.go pattern) blocks INSIDE one queue's lock.
-// If the queues shared ONE lock, the other queue's operations would block
+// The observer (the fault_hooks.go pattern) blocks inside one queue's lock.
+// If the queues shared one lock, the other queue's operations would block
 // behind it and this test would time out. With one lock per queue, the other
 // queue's operations complete while the first queue's lock is held.
 func TestHotCacheQueuesDoNotShareALock(t *testing.T) {
@@ -85,7 +85,7 @@ func TestHotCacheQueuesDoNotShareALock(t *testing.T) {
 		t.Fatal("the observer never saw queue qa's lock: the cache does not lock per queue")
 	}
 
-	// A DIFFERENT queue must not be blocked by queue qa's lock.
+	// A different queue must not be blocked by queue qa's lock.
 	other := make(chan struct{})
 	go func() {
 		defer close(other)
@@ -148,12 +148,12 @@ func TestHotCacheQueuesAreOperatedConcurrently(t *testing.T) {
 	hotCacheAssertMirrorConsistent(t, cache)
 }
 
-// TestHotCacheGlobalBudgetIsNeverExceeded pins the GLOBAL budget while
-// several queues fill up TOGETHER, and pins that the accounting returns to
+// TestHotCacheGlobalBudgetIsNeverExceeded pins the global budget while
+// several queues fill up together, and pins that the accounting returns to
 // zero when everything is removed.
 //
 // The global budget is the sum of every queue's resident bytes. It must
-// never be exceeded -- not by one queue, not by four queues racing, and not
+// never be exceeded: not by one queue, not by four queues racing, and not
 // by the cross-queue eviction that frees space for a binding global budget.
 func TestHotCacheGlobalBudgetIsNeverExceeded(t *testing.T) {
 	queues := []string{"q0", "q1", "q2", "q3"}
@@ -169,7 +169,7 @@ func TestHotCacheGlobalBudgetIsNeverExceeded(t *testing.T) {
 		}
 	}
 
-	// ONE queue at a time: the per-queue budget is 4 charges, the global one
+	// One queue at a time: the per-queue budget is 4 charges, the global one
 	// is 8, so the global budget is the binding one here.
 	for round := 0; round < 20; round++ {
 		for _, queue := range queues {
@@ -179,7 +179,7 @@ func TestHotCacheGlobalBudgetIsNeverExceeded(t *testing.T) {
 	}
 	hotCacheAssertMirrorConsistent(t, cache)
 
-	// ALL of them at once, from many goroutines.
+	// All of them at once, from many goroutines.
 	var over atomic.Bool
 	stop := make(chan struct{})
 	var watcher sync.WaitGroup
@@ -221,7 +221,7 @@ func TestHotCacheGlobalBudgetIsNeverExceeded(t *testing.T) {
 	}
 	hotCacheAssertMirrorConsistent(t, cache)
 
-	// EVERYTHING REMOVED: the accounting returns to zero, exactly.
+	// Everything removed: the accounting returns to zero, exactly.
 	for _, queue := range queues {
 		cache.DeleteRange(queue, 0, ^uint64(0))
 	}
@@ -238,9 +238,9 @@ func TestHotCacheGlobalBudgetIsNeverExceeded(t *testing.T) {
 // TestHotCacheCrossQueueEvictionOnlyWhenTheGlobalBudgetBinds pins the split
 // between the two budgets.
 //
-// A queue's admission satisfies its OWN budget out of its OWN entries: it
-// must never cost an UNRELATED queue its ready messages. The cross-queue
-// eviction is legitimate ONLY when the global budget is the binding one --
+// A queue's admission satisfies its own budget out of its own entries: it
+// must never cost an unrelated queue its ready messages. The cross-queue
+// eviction is legitimate only when the global budget is the binding one:
 // then the cache as a whole is over its budget and any queue's entry may go.
 func TestHotCacheCrossQueueEvictionOnlyWhenTheGlobalBudgetBinds(t *testing.T) {
 	t.Run("a queue's admission does not evict another queue's entry while the global budget has slack", func(t *testing.T) {

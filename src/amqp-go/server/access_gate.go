@@ -21,7 +21,7 @@ const (
 
 	// maxLimiterKeys bounds the failed-auth token-bucket table. At capacity,
 	// idle (fully refilled) buckets are swept; if none can be freed, the new
-	// peer is not tracked (fail-open for tracking only — host lists and auth
+	// peer is not tracked (fail-open for tracking only, host lists and auth
 	// still apply).
 	maxLimiterKeys = 65536
 )
@@ -30,7 +30,7 @@ const (
 // shared with other work streams, so the state lives in a package-level
 // registry keyed by *Server instead of a new Server field.
 //
-// Seam S-4: a later change may move this onto a Server field initialized by
+// A later change may move this onto a Server field initialized by
 // builder.go; the method signatures on Server stay the same.
 type accessGate struct {
 	allowHosts config.HostMatcher
@@ -132,7 +132,7 @@ func (s *Server) admitPeer(conn *protocol.Connection) error {
 	if !gate.allowHosts.Empty() && !gate.allowHosts.Contains(addr) {
 		return s.refuseAccess(conn, "host_not_allowed", accessRefusedText, "")
 	}
-	if gate.limiter != nil && !gate.limiter.allow(limiterKey(addr)) {
+	if gate.limiter != nil && !gate.limiter.allow(LimiterKey(addr)) {
 		return s.refuseAccess(conn, "rate_limited", accessRefusedText, "")
 	}
 	return nil
@@ -144,7 +144,7 @@ func (s *Server) admitPeer(conn *protocol.Connection) error {
 func (s *Server) recordAuthFailure(conn *protocol.Connection, reason string) {
 	if gate := s.gate(); gate.limiter != nil {
 		if addr, ok := peerAddr(conn); ok {
-			gate.limiter.fail(limiterKey(addr))
+			gate.limiter.fail(LimiterKey(addr))
 		}
 	}
 	s.recordAuthFailureMetric(reason)
@@ -173,7 +173,7 @@ func (s *Server) checkUserAccess(conn *protocol.Connection, username string) err
 func (s *Server) refuseUser(conn *protocol.Connection, username, reason string) error {
 	if gate := s.gate(); gate.limiter != nil {
 		if addr, ok := peerAddr(conn); ok {
-			gate.limiter.fail(limiterKey(addr))
+			gate.limiter.fail(LimiterKey(addr))
 		}
 	}
 	return s.refuseAccess(conn, reason, authenticationFailText, username)
@@ -195,7 +195,7 @@ func (s *Server) refuseAccess(conn *protocol.Connection, reason, text, username 
 		s.Log.Warn("Connection refused by access policy", fields...)
 	}
 	s.recordAuthFailureMetric(reason)
-	// S2/S4: the refusal goes through WS-B's typed *ConnectionError path —
+	// The refusal goes through typed *ConnectionError path,
 	// failConnection writes exactly one connection.close (CompareAndSwap) and
 	// arms the close-ok timer; the handshake loop then awaits close-ok, closes
 	// the socket, and the deferred slot release frees the pending-handshake
@@ -240,10 +240,10 @@ func peerAddr(conn *protocol.Connection) (netip.Addr, bool) {
 	return addr.Unmap(), true
 }
 
-// limiterKey maps a peer to its bucket: the address itself for IPv4, and the
+// LimiterKey maps a peer to its bucket: the address itself for IPv4, and the
 // /64 prefix for IPv6 (a single host usually owns an entire /64, so per-address
 // keys would be trivial to evade).
-func limiterKey(addr netip.Addr) string {
+func LimiterKey(addr netip.Addr) string {
 	addr = addr.Unmap()
 	if addr.Is4() {
 		return addr.String()
@@ -264,7 +264,7 @@ type failureLimiter struct {
 	// now is injectable so tests can advance time without sleeping.
 	now func() time.Time
 	// warn, when set, reports a full table (tracking skipped, fail-open) at
-	// most once per minute on the limiter's clock — never the wall clock, so
+	// most once per minute on the limiter's clock, never the wall clock, so
 	// tests stay deterministic.
 	warn     func(msg string)
 	lastWarn time.Time

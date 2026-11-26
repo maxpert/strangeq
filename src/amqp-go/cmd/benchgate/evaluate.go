@@ -27,27 +27,26 @@ func (r regression) String() string {
 // is negative (an improvement, not a regression), never fail.
 //
 // A benchmark present in the baseline but missing from this run
-// (statusMissingFromNew) is ALWAYS a hard failure, deduplicated to one
+// (statusMissingFromNew) is always a hard failure, deduplicated to one
 // message per benchmark rather than one per metric table: silently letting
 // it through would let a gated benchmark evade the gate by disappearing
 // (dropped from a -bench regex, deleted, renamed) instead of regressing. A
 // benchmark present in this run but not yet in the baseline
-// (statusMissingFromBaseline) never fails — see parse.go.
+// (statusMissingFromBaseline) never fails (see parse.go).
 //
-// sec/op (latency/throughput): fails only once the increase is BOTH
-// benchstat-significant AND exceeds maxDeltaPct. A single always-on atomic
+// sec/op (latency/throughput): fails only once the increase is both
+// benchstat-significant and exceeds maxDeltaPct. A single always-on atomic
 // load is real cost but sub-2%, and separating that from run-to-run noise
-// is exactly what -count=10 plus benchstat's two-sample test is for (design
-// doc §1, "<2% regression... with x-args absent").
+// is exactly what -count=10 plus benchstat's two-sample test is for.
 //
 // Every other per-op metric (B/op, allocs/op, and any future benchstat unit):
-// fails on ANY significant increase, not a magnitude threshold — "1
+// fails on any significant increase, not a magnitude threshold: "1
 // allocs/op vs 2 allocs/op" has no meaningful percentage step, and the
 // standing performance gate requires a feature-unset hot path to add zero
-// allocations, not "under 2% more" allocations (brief point 4: gate
-// allocs/op via the two-sample test, not a raw 0-delta, since existing
-// benches jitter ±1 alloc — benchstat's significance test is what absorbs
-// that jitter, not a magnitude tolerance).
+// allocations, not "under 2% more" allocations (allocs/op is gated by the
+// two-sample test rather than a raw zero delta, because existing benchmarks
+// jitter by about one alloc; benchstat's significance test absorbs that
+// jitter, not a magnitude tolerance).
 func evaluate(pkg string, results []benchResult, maxDeltaPct float64) []regression {
 	var regressions []regression
 	droppedAlready := make(map[string]bool)

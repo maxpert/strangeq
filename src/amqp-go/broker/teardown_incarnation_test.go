@@ -4,16 +4,16 @@ import (
 	"testing"
 )
 
-// TestDeleteQueueRefusesSupersededIncarnation is T6 from spec-teardown (B-6).
-// A caller holding an ordinal captured from BEFORE a delete+redeclare race
-// must be refused when it finally reaches deleteQueueIncarnation, not applied
-// to whatever successor now answers to the name.
+// TestDeleteQueueRefusesSupersededIncarnation checks that a caller holding an
+// ordinal captured before a delete+redeclare race is refused when it finally
+// reaches deleteQueueIncarnation, rather than applied to whatever successor now
+// answers to the name.
 //
 // Residency alone cannot observe this defect class: storage.GetMessage falls
 // back readAhead -> WAL -> segments, so a durable message stays retrievable
 // even after the queue that owned it is destroyed. The load-bearing
 // observables are the successor's record existence, its dispatch cursors and
-// its WaitingCount -- what B-6 actually moves.
+// its WaitingCount.
 func TestDeleteQueueRefusesSupersededIncarnation(t *testing.T) {
 	b, cleanup := createTestBroker(t)
 	defer cleanup()
@@ -33,7 +33,7 @@ func TestDeleteQueueRefusesSupersededIncarnation(t *testing.T) {
 	qs2 := b.getOrCreateQueueState("q")
 	ord2 := qs2.Ordinal()
 
-	// PREMISE of the whole design: ordinals are never reused within a run.
+	// Premise of the whole design: ordinals are never reused within a run.
 	// Assert it at runtime rather than assuming it (a runtime premise
 	// assertion, not a comment).
 	if ord2 == ord1 {
@@ -62,7 +62,7 @@ func TestDeleteQueueRefusesSupersededIncarnation(t *testing.T) {
 	}
 
 	// (1) The successor's record must still exist, with the successor's own
-	// ordinal -- not annihilated by a call that named it but meant its
+	// ordinal, not annihilated by a call that named it but meant its
 	// predecessor.
 	rec, gerr := b.storage.GetQueue("q")
 	if gerr != nil {

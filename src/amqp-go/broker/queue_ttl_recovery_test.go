@@ -10,10 +10,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestRecovery_DurableQueueTTL_ExpiredWhileDown is the SQ-9 recovery-replay
-// acceptance case (unlocked by W2's durable EnqueueUnixMilli): a durable message
-// whose effective TTL elapsed WHILE THE BROKER WAS DOWN must be dead-lettered
-// (reason=expired) on boot from the persisted deadline — never delivered as if
+// TestRecovery_DurableQueueTTL_ExpiredWhileDown is the TTL recovery-replay
+// acceptance case (it relies on the durable EnqueueUnixMilli): a durable message
+// whose effective TTL elapsed while the broker was down must be dead-lettered
+// (reason=expired) on boot from the persisted deadline, never delivered as if
 // live. Boot 1 publishes a durable TTL message and stamps its enqueue anchor;
 // boot 2 recovers it with the wall clock advanced past the deadline, and the
 // reaper re-evaluates the persisted anchor and dead-letters it.
@@ -32,7 +32,7 @@ func TestRecovery_DurableQueueTTL_ExpiredWhileDown(t *testing.T) {
 	require.NoError(t, err)
 	b1 := NewStorageBroker(store1, ec)
 	// A large TTL so boot 1's own reaper never expires it before shutdown; the
-	// expiry must happen only because time passes while DOWN.
+	// expiry must happen only because time passes while down.
 	b1.SetTTLClock(func() int64 { return 1_000_000 })
 
 	require.NoError(t, b1.DeclareExchange("dlx", "direct", true, false, false, nil))
@@ -93,11 +93,11 @@ func TestRecovery_DurableQueueTTL_ExpiredWhileDown(t *testing.T) {
 	assertEntry(t, xDeathEntries(t, got.Headers)[0], "src", DeadLetterExpired, 1)
 }
 
-// TestRecovery_DurableTxTTL_ExpiredWhileDown is the regression test for the I-1
-// durable-transactional-TTL bug: a durable message published TRANSACTIONALLY
+// TestRecovery_DurableTxTTL_ExpiredWhileDown is the regression test for the
+// durable-transactional-TTL bug: a durable message published transactionally
 // (PublishMessageTx) with a TTL must recover with its deadline intact and expire
 // after restart. This only holds because the anchor is stamped inside
-// PublishMessageTx BEFORE the durable store write — if it were stamped in the
+// PublishMessageTx before the durable store write. If it were stamped in the
 // post-commit visibility closure (after the durable write), the WAL would hold
 // anchor=0 and the message would recover as no-TTL and never expire. The test
 // drives PublishMessageTx against the live durable store (the transactional view

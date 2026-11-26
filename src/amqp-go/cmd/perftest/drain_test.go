@@ -13,15 +13,15 @@ import (
 )
 
 // ============================================================================
-// Drain / loss-metric regression tests (iter7).
+// Drain / loss-metric regression tests.
 //
 // These exercise runBenchmark against a real embedded StrangeQ server (the
-// same client library and code path the CLI uses), NOT a mock. They pin the
+// same client library and code path the CLI uses), not a mock. They pin the
 // two invariants of the loss metric:
 //
 //   1. In-flight messages at the publish-window cutoff (broker queue backlog +
-//      amqp091-go client prefetch buffers) MUST be drained and counted, not
-//      reported as "Lost". This was the measurement artifact iter7 fixes: the
+//      amqp091-go client prefetch buffers) must be drained and counted, not
+//      reported as "Lost". This was the measurement artifact an earlier perftest version had: the
 //      old code shared one context between producers and consumers, so at the
 //      cutoff consumers returned immediately with no drain and the pipeline
 //      depth was miscounted as loss (TestDrainRecoversBacklog).
@@ -56,17 +56,16 @@ func startEmbeddedServer(t *testing.T) (string, func()) {
 			log.Printf("embedded server stopped: %v", err)
 		}
 	}()
-	// Listener-readiness budget, NOT a behavioural deadline: too tight and the
+	// Listener-readiness budget, not a behavioural deadline: too tight and the
 	// test fails before its subject has started, then reports as covered while
-	// never having run. This was 100 x 20ms = 2s, against a measured ~4.3s
-	// instrumented broker startup (21-25s under machine load).
+	// never having run. 100 x 20ms = 2s would be too short, against a measured
+	// ~4.3s instrumented broker startup (21-25s under machine load).
 	//
 	// Package main's tests share brokerStartupPolls/brokerStartupPollInterval
 	// for this; that constant lives in a _test.go file there and is not visible
 	// across the package boundary, so these values are kept deliberately
-	// IDENTICAL to it (6000 x 10ms = 60s). If you change one, change both — a
-	// second private copy of this budget is exactly how the class survived a
-	// whole loop untouched.
+	// identical to it (6000 x 10ms = 60s). If you change one, change both: a
+	// second private copy of this budget can silently drift.
 	for i := 0; i < 6000; i++ {
 		if srv.IsListening() {
 			break
@@ -96,18 +95,18 @@ func freePort(t *testing.T) int {
 	return port
 }
 
-// TestDrainRecoversBacklog is the RED→GREEN anchor for the iter7 fix.
+// TestDrainRecoversBacklog is the regression anchor for the drain phase.
 //
-// It publishes a FIXED, hardware-independent number of messages (maxMessages)
+// It publishes a fixed, hardware-independent number of messages (maxMessages)
 // with 3 producers, against 1 consumer throttled to ~1 msg/ms. Producers exit
 // on the count cap well before the 10s window timer, so `target` is ~maxMessages
 // on every machine regardless of publish speed. The throttled consumer cannot
 // keep pace (maxMessages*consumerDelay of consume-time >> the sub-second publish
-// time), so a backlog is GUARANTEED at the window cutoff. Before the fix that
-// backlog is reported as loss (lost > 0, delivered < target); after the fix the
-// bounded drain empties the queue (delivered == target, lost == 0), and because
+// time), so a backlog is guaranteed at the window cutoff. Without a drain that
+// backlog would be reported as loss (lost > 0, delivered < target); with the
+// bounded drain the queue empties (delivered == target, lost == 0), and because
 // target is bounded the drain (~maxMessages*consumerDelay ≈ a few seconds)
-// always finishes with a large fixed margin under drainTimeout on ANY hardware.
+// always finishes with a large fixed margin under drainTimeout on any hardware.
 //
 // The consumedInWindow < target assertion is the anti-vacuity guard: it proves
 // a real backlog existed at cutoff, so the test genuinely distinguishes the
@@ -169,7 +168,7 @@ func TestDrainRecoversBacklog(t *testing.T) {
 // TestDrainTimeoutSurfacesRealLoss guards the other direction: the bounded
 // drain must never mask a genuine strand. With no consumer at all, every
 // broker-accepted message is un-consumed; after the short drain deadline the
-// remainder MUST be reported as loss (and the run must not hang).
+// remainder must be reported as loss (and the run must not hang).
 func TestDrainTimeoutSurfacesRealLoss(t *testing.T) {
 	url, stop := startEmbeddedServer(t)
 	defer stop()

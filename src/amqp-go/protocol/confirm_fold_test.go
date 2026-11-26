@@ -8,18 +8,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Iteration 2: the per-channel contiguous confirm fold. AdvanceConfirmDurable
+// The per-channel contiguous confirm fold. AdvanceConfirmDurable
 // acks cumulatively (multiple=true), so an async barrier that completes tags
-// out of order must NEVER feed it a value that crosses a not-yet-durable tag.
+// out of order must never feed it a value that crosses a not-yet-durable tag.
 // These unit tests pin the fold primitive that guarantees that (the single most
 // subtle piece of the async-confirm design).
 
-// TestConfirmFold_ContiguousUnderReorder: out-of-order durable folds must leave
-// the contiguous watermark parked until the gap fills, then jump to the top.
+// TestConfirmFold_ContiguousUnderReorder checks that out-of-order durable folds
+// leave the contiguous watermark parked until the gap fills, then jump to the top.
 func TestConfirmFold_ContiguousUnderReorder(t *testing.T) {
 	ch := NewChannel(1, nil)
 
-	// Tags 2 and 3 complete before 1: the watermark must NOT advance (acking 3
+	// Tags 2 and 3 complete before 1: the watermark must not advance (acking 3
 	// would cumulatively confirm the not-yet-durable tag 1).
 	assert.Equal(t, uint64(0), ch.MarkConfirmTagDurable(2), "gap at 1: watermark must stay 0")
 	assert.Equal(t, uint64(0), ch.MarkConfirmTagDurable(3), "gap at 1: watermark must stay 0")
@@ -41,9 +41,9 @@ func TestConfirmFold_ContiguousUnderReorder(t *testing.T) {
 	assert.True(t, ackMultiple)
 }
 
-// TestConfirmFold_NackAdvancesPastHole: a nacked tag must not be ackable, but
-// the contiguous frontier must still advance past it (via ResolveConfirmContigNack)
-// so later durable tags are not stranded, and the pre-nack ack must never cover
+// TestConfirmFold_NackAdvancesPastHole checks that a nacked tag is not ackable, but
+// the contiguous frontier still advances past it (via ResolveConfirmContigNack)
+// so later durable tags are not stranded, and the pre-nack ack never covers
 // the nacked tag.
 func TestConfirmFold_NackAdvancesPastHole(t *testing.T) {
 	ch := NewChannel(1, nil)
@@ -69,7 +69,7 @@ func TestConfirmFold_NackAdvancesPastHole(t *testing.T) {
 	assert.Equal(t, uint64(3), ch.ResolveConfirmContigNack(2), "frontier folds past the nacked hole and pulls 3")
 	ch.AdvanceConfirmDurable(ch.ConfirmContig())
 
-	// A subsequent flush acks tag 3 only — never re-confirming the nacked tag 2.
+	// A subsequent flush acks tag 3 only and never re-confirms the nacked tag 2.
 	var ackTag uint64
 	var ackMultiple bool
 	require.NoError(t, ch.FlushConfirms(func(tag uint64, multiple bool) error {
@@ -80,8 +80,8 @@ func TestConfirmFold_NackAdvancesPastHole(t *testing.T) {
 	assert.False(t, ackMultiple, "ack must not be cumulative over the nacked tag 2")
 }
 
-// TestConfirmFold_ConcurrentDurableFolds: concurrent out-of-order folds of a
-// contiguous tag set must resolve to exactly the full set with no lost or
+// TestConfirmFold_ConcurrentDurableFolds checks that concurrent out-of-order
+// folds of a contiguous tag set resolve to exactly the full set with no lost or
 // double-counted tag (the fold is the only shared confirm state driven by both
 // the WAL batch writer and the frame processor).
 func TestConfirmFold_ConcurrentDurableFolds(t *testing.T) {

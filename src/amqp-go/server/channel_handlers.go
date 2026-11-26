@@ -55,7 +55,7 @@ func (s *Server) processChannelSpecificMethod(conn *protocol.Connection, channel
 		// Send channel.open-ok
 		return s.sendChannelOpenOK(conn, channelID)
 
-	case protocol.ChannelFlow: // Method ID 20 — client requests start/stop of content frames
+	case protocol.ChannelFlow: // Method ID 20: client requests start/stop of content frames
 		flowMethod := &protocol.ChannelFlowMethod{}
 		if err := flowMethod.Deserialize(payload); err != nil {
 			s.Log.Error("Failed to deserialize channel.flow",
@@ -85,7 +85,7 @@ func (s *Server) processChannelSpecificMethod(conn *protocol.Connection, channel
 
 		return s.sendChannelFlowOK(conn, channelID, channel.FlowActive.Load())
 
-	case protocol.ChannelFlowOK: // Method ID 21 — client acknowledges server-initiated flow
+	case protocol.ChannelFlowOK: // Method ID 21: client acknowledges server-initiated flow
 		flowOKMethod := &protocol.ChannelFlowOKMethod{}
 		if err := flowOKMethod.Deserialize(payload); err != nil {
 			s.Log.Error("Failed to deserialize channel.flow-ok",
@@ -99,7 +99,7 @@ func (s *Server) processChannelSpecificMethod(conn *protocol.Connection, channel
 		// CLIENT's content direction (client -> server publishes). It must NOT
 		// be stored into FlowActive: that flag gates the SERVER -> client
 		// delivery direction and is controlled exclusively by client-initiated
-		// channel.flow (case above). Writing the echo here wedged the broker —
+		// channel.flow (case above). Writing the echo here wedged the broker,
 		// the server's reader-overflow flow(false) was echoed back as
 		// flow-ok(false), which parked forwardConsumerMessages, halting the very
 		// deliveries (and thus acks) that drain the overflow: a self-inflicted
@@ -115,7 +115,7 @@ func (s *Server) processChannelSpecificMethod(conn *protocol.Connection, channel
 			zap.Uint16("channel_id", channelID),
 			zap.String("connection_id", conn.ID))
 
-		// SQ-5: flush any durable-but-unacked publisher confirms and seal
+		// Flush any durable-but-unacked publisher confirms and seal
 		// the channel's confirm state BEFORE teardown and channel.close-ok,
 		// so the client receives every outstanding confirm and no straggling
 		// flusher pass can write an ack on the closed channel afterwards.
@@ -141,13 +141,13 @@ func (s *Server) processChannelSpecificMethod(conn *protocol.Connection, channel
 		// Send channel.close-ok
 		return s.sendChannelCloseOK(conn, channelID)
 
-	case protocol.ChannelCloseOK: // Method ID 41 — client confirms a server-initiated channel.close
+	case protocol.ChannelCloseOK: // Method ID 41: client confirms a server-initiated channel.close
 		// The server sent channel.close (e.g. a 406 PreconditionFailed soft
 		// error from sendChannelClose) and the client replied close-ok. This
 		// completes the close handshake: tear down the channel's resources
 		// and keep the CONNECTION alive. Before this case existed, close-ok
 		// fell through to the default branch, whose returned error tore down
-		// the whole connection — turning every channel-level soft error into
+		// the whole connection, turning every channel-level soft error into
 		// a connection loss.
 		s.Log.Debug("Channel close-ok received",
 			zap.Uint16("channel_id", channelID),
@@ -170,7 +170,7 @@ func (s *Server) processChannelSpecificMethod(conn *protocol.Connection, channel
 // teardownChannel releases all per-channel resources: cancels and
 // unregisters the channel's consumers, removes the channel from the
 // connection, closes its transaction state, and records metrics. Called for
-// both directions of the close handshake — client-initiated channel.close
+// both directions of the close handshake, client-initiated channel.close
 // and the client's close-ok reply to a server-initiated channel.close.
 // Idempotent: a second call for the same channel ID is a no-op.
 func (s *Server) teardownChannel(conn *protocol.Connection, channelID uint16) {
@@ -186,11 +186,11 @@ func (s *Server) teardownChannel(conn *protocol.Connection, channelID uint16) {
 	default:
 	}
 
-	// Seal the channel's publisher-confirm state (SQ-5) so a straggling
+	// Seal the channel's publisher-confirm state so a straggling
 	// confirm-flusher pass cannot write a basic.ack for this channel after
 	// teardown. On the client-initiated close path the caller has already
 	// flushed real acks and sealed (this is then a no-op); on the
-	// server-initiated close-ok path any unflushed confirms are dropped —
+	// server-initiated close-ok path any unflushed confirms are dropped,
 	// per AMQP semantics a channel error fails outstanding confirms.
 	if channel.ConfirmMode.Load() {
 		_ = channel.FlushAndCloseConfirms(func(uint64, bool) error { return nil })
@@ -207,7 +207,7 @@ func (s *Server) teardownChannel(conn *protocol.Connection, channelID uint16) {
 	}
 	channel.Consumers = make(map[string]*protocol.Consumer) // Clear all consumers
 	channel.Closed = true
-	channel.Transactional.Store(false) // BOB-3: leaving tx mode on teardown
+	channel.Transactional.Store(false) // Leaving tx mode on teardown
 	channel.Mutex.Unlock()
 	conn.ConsumersDirty.Store(true)
 
@@ -217,7 +217,7 @@ func (s *Server) teardownChannel(conn *protocol.Connection, channelID uint16) {
 	// this stays outside channel.Mutex.
 	if pm, ok := conn.PendingMessages[channelID]; ok {
 		delete(conn.PendingMessages, channelID)
-		// WS-I: a half-received publish aborts its lease here (zero token is a no-op).
+		// A half-received publish aborts its lease here (zero token is a no-op).
 		pm.LeaseToken.Abort()
 		pm.LeaseToken = protocol.PublishLeaseToken{}
 		protocol.PutBasicPublishMethod(pm.Method)
@@ -250,14 +250,15 @@ func (s *Server) teardownChannel(conn *protocol.Connection, channelID uint16) {
 		}
 	}
 	// A channel-only close unregisters consumers without touching the
-	// connection, so refresh amqp_consumers_total here too; before the fix the
-	// gauge kept counting a consumer that no longer existed (finding 6).
+	// connection, so refresh amqp_consumers_total here too; otherwise the
+	// gauge would keep counting a consumer that no longer exists.
 	if len(consumerIDs) > 0 {
 		s.updateConsumersTotal()
 	}
 
 	if clustered {
 		distributed.requeueGetChannelDeliveries(conn.ID, channelID)
+		distributed.forgetEndedTags(channel)
 	}
 
 	// Remove channel from connection
@@ -265,7 +266,7 @@ func (s *Server) teardownChannel(conn *protocol.Connection, channelID uint16) {
 	conn.ChannelCount.Add(-1)
 	s.withEntityDelta("channels", -1)
 
-	// Clean up transaction state for this channel (conn-scoped, D-NEW-1:
+	// Clean up transaction state for this channel (conn-scoped:
 	// closing this connection's channel must not drop another connection's
 	// same-numbered tx state).
 	if txm := s.txm(conn); txm != nil {

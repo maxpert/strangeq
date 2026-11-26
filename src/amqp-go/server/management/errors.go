@@ -1,12 +1,12 @@
 // Package management implements the StrangeQ management (control-plane) HTTP
-// surface specified in .notes/specs/mgmt-01-server.md: a separate, off-by-
+// surface: a separate, off-by-
 // default, loopback-by-default, auth-gated HTTP listener that serves the
 // RabbitMQ-4.4-management-subset API.
 //
 // It is a CONSUMER of the broker: it holds a *server.Server and discovers the
-// optional broker accessors (BOB-1/8/11) through structural interfaces, never
+// optional broker accessors through structural interfaces, never
 // importing broker internals. When an accessor is absent it reports `null` and
-// sets stats_partial rather than fabricating a zero (FR-CONV-041).
+// sets stats_partial rather than fabricating a zero.
 package management
 
 import (
@@ -15,7 +15,7 @@ import (
 	"strings"
 )
 
-// Error tokens (FR-CONV-030/031, PRD 11 §11.4).
+// Error tokens.
 const (
 	errBadRequest       = "bad_request"
 	errInequivalent     = "inequivalent"
@@ -43,8 +43,8 @@ type errorEnvelope struct {
 
 // apiError carries a status + token + reason. Handlers return it; the
 // middleware renders it. Reason text NEVER distinguishes unknown-user from
-// wrong-password (AUTH-006) and never reveals whether a resource exists
-// (AUTH-014/SEC-071) — that discipline lives at the construction sites.
+// wrong-password and never reveals whether a resource exists
+// that discipline lives at the construction sites.
 type apiError struct {
 	status int
 	token  string
@@ -106,7 +106,7 @@ func errUnavailableMsg(reason string) *apiError {
 
 // sanitizeField strips ASCII control characters (including CR/LF) and caps the
 // length of any attacker-controlled string that could reach a header, a log
-// line, or an audit record (T-15/SEC-085). It never returns a value longer than
+// line, or an audit record. It never returns a value longer than
 // max bytes.
 func sanitizeField(v string, max int) string {
 	if v == "" {
@@ -127,8 +127,8 @@ func sanitizeField(v string, max int) string {
 	return b.String()
 }
 
-// marshalCompact is the single JSON encoder for the management surface
-// (FR-CONV-046): compact, deterministic, HTML-escaping disabled so the bytes
+// marshalCompact is the single JSON encoder for the management surface:
+// compact, deterministic, HTML-escaping disabled so the bytes
 // are exactly what a client sent/expects. encoding/json emits struct fields in
 // declaration order and map keys sorted byte-wise, which is precisely the
 // determinism the ETag depends on.

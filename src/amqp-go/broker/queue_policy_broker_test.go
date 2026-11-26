@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestDeclareQueue_PolicyResolvedAndAttached verifies that DeclareQueue
+// TestDeclareQueue_PolicyResolvedAndAttached checks that DeclareQueue
 // resolves x-arguments once and attaches the typed policy to the queue's
 // runtime state, reachable via both GetQueuePolicy and QueueState.Policy().
 func TestDeclareQueue_PolicyResolvedAndAttached(t *testing.T) {
@@ -35,7 +35,7 @@ func TestDeclareQueue_PolicyResolvedAndAttached(t *testing.T) {
 	require.Equal(t, int64(500), policy.MaxLength)
 	require.Equal(t, OverflowRejectPublish, policy.Overflow)
 
-	// The hot-path access point is QueueState.Policy() — same pointer, one
+	// The hot-path access point is QueueState.Policy(): same pointer, one
 	// atomic load.
 	qs := broker.getOrCreateQueueState("policy-q")
 	require.Same(t, policy, qs.Policy())
@@ -78,11 +78,11 @@ func TestDeclareQueue_InvalidArgumentFailsDeclare(t *testing.T) {
 	require.Nil(t, broker.GetQueuePolicy("bad-q"))
 }
 
-// TestDeclareQueue_RedeclareKeepsOriginalPolicy documents WS-D §2 redeclare
+// TestDeclareQueue_RedeclareKeepsOriginalPolicy documents redeclare
 // semantics: arguments on a redeclare of an existing queue are compared
-// against RabbitMQ's classic-queue argument list (R6/R7), so a differing
-// x-message-ttl is REFUSED with ErrInequivalentArgs (AMQP 0.9.1 equivalence
-// rules — the former "known gap" is closed), and the refused redeclare does
+// against RabbitMQ's classic-queue argument list, so a differing
+// x-message-ttl is refused with ErrInequivalentArgs (AMQP 0.9.1 equivalence
+// rules), and the refused redeclare does
 // not overwrite the policy resolved from the original arguments.
 func TestDeclareQueue_RedeclareKeepsOriginalPolicy(t *testing.T) {
 	broker, cleanup := createTestBroker(t)
@@ -141,9 +141,9 @@ func TestDeclareQueue_PolicySurvivesBrokerRestart(t *testing.T) {
 	// Re-declare (as recovery does): the queue exists in persisted metadata,
 	// so this takes the existing-queue branch and re-resolves the policy from
 	// the stored arguments (which may have been JSON round-tripped to float64).
-	// WS-D §2: a nil-arguments redeclare of an args-carrying queue is now
-	// INEQUIVALENT (RabbitMQ parity), so the redeclare passes the SAME
-	// argument values — with deliberately different integer widths, which R7
+	// a nil-arguments redeclare of an args-carrying queue is
+	// inequivalent (RabbitMQ parity), so the redeclare passes the same
+	// argument values, with deliberately different integer widths, which RabbitMQ
 	// type-class equivalence treats as equal (and which is exactly what a
 	// CBOR round trip produces after a real restart).
 	_, err = broker2.DeclareQueue("durable-policy-q", true, false, false, map[string]interface{}{

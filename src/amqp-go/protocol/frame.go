@@ -18,7 +18,7 @@ const (
 
 // FrameOverhead is the non-payload size of every AMQP frame: type(1) +
 // channel(2) + size(4) + frame-end(1). frame-max (connection.tune) bounds the
-// WHOLE frame, so the largest legal payload is frame-max - FrameOverhead.
+// whole frame, so the largest legal payload is frame-max - FrameOverhead.
 const FrameOverhead = 8
 
 // Frame represents an AMQP frame

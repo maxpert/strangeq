@@ -1,6 +1,6 @@
 # RabbitMQ Interoperability Tests
 
-This document describes the RabbitMQ interoperability tests for the AMQP 0.9.1 protocol implementation.
+These tests check StrangeQ's AMQP 0.9.1 frame code against a real RabbitMQ.
 
 ## Overview
 
@@ -194,8 +194,8 @@ docker logs rabbitmq-test
 # Ubuntu/Debian
 sudo tail -f /var/log/rabbitmq/rabbit@*.log
 
-# macOS (Homebrew)
-tail -f /usr/local/var/log/rabbitmq/rabbit@*.log
+# macOS (Homebrew; Intel Macs use /usr/local instead of /opt/homebrew)
+tail -f /opt/homebrew/var/log/rabbitmq/rabbit@*.log
 ```
 
 ### RabbitMQ Management Interface

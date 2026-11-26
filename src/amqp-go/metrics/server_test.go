@@ -176,8 +176,8 @@ func TestReadinessFromServer_NilHealth(t *testing.T) {
 	assert.NoError(t, ready())
 }
 
-// TestHealthStatusFunc (S5): WS-B's Health() interfaces.HealthStatus feeds
-// /health readiness through this single mapping — "healthy" is ready, any
+// TestHealthStatusFunc checks that Server.Health() (an interfaces.HealthStatus) feeds
+// /health readiness through a single mapping: "healthy" is ready, any
 // other status is not, and recorded Errors surface in the message.
 func TestHealthStatusFunc(t *testing.T) {
 	assert.Nil(t, HealthStatusFunc(nil))

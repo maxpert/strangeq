@@ -24,8 +24,8 @@ import (
 
 const MaxInboundFrameSize = 128 * 1024 * 1024
 
-// checkFrameSize rejects a frame whose TOTAL wire size exceeds maxSize.
-// maxSize == 0 means "no negotiated limit" and applies MaxInboundFrameSize —
+// checkFrameSize rejects a frame whose total wire size exceeds maxSize.
+// maxSize == 0 means "no negotiated limit" and applies MaxInboundFrameSize:
 // the reader never allocates an unbounded payload. uint64 math: size+8 can
 // overflow uint32.
 func checkFrameSize(payloadSize, maxSize uint32) error {
@@ -40,7 +40,7 @@ func checkFrameSize(payloadSize, maxSize uint32) error {
 }
 
 // ReadFrameOptimizedWithLimit reads one frame, rejecting it (ErrFrameTooLarge)
-// when its TOTAL wire size exceeds maxSize. maxSize is the negotiated
+// when its total wire size exceeds maxSize. maxSize is the negotiated
 // frame-max, which counts the 7-byte header and the frame-end octet; a zero
 // maxSize applies the MaxInboundFrameSize hard cap.
 func ReadFrameOptimizedWithLimit(reader io.Reader, maxSize uint32) (*Frame, error) {
@@ -61,26 +61,26 @@ func ReadFrameOptimizedWithLimit(reader io.Reader, maxSize uint32) (*Frame, erro
 		return nil, err
 	}
 
-	// THE PAYLOAD IS ALLOCATED AT EXACTLY ITS SIZE, AND THE FRAME-END OCTET IS
-	// READ SEPARATELY. A single-frame body is DONATED to the stored message
+	// The payload is allocated at exactly its size, and the frame-end octet is
+	// read separately. A single-frame body is donated to the stored message
 	// (processBodyFrame), so this backing array is what the hot cache, the WAL
 	// hand-off and the publish lease keep alive for the life of the message.
 	// Reading the end octet into the same allocation (size+1) pushes a body
 	// whose size sits on a Go size-class or page boundary into the next class:
 	// a 1 KiB body costs 1,152 B and a 64 KiB body 73,728 B (one extra 8 KiB
-	// page) -- +12.5 % of every in-flight body. See
+	// page), +12.5 % of every in-flight body. See
 	// frame_payload_sizeclass_test.go.
 	//
 	// The end octet is read through readFrameEnd, which uses the reader's
 	// io.ByteReader fast path. The production connection reader is a
-	// *bufio.Reader (protocol/structures.go:189, 64 KiB by default), and at
+	// *bufio.Reader (created in protocol/structures.go, 64 KiB by default), and at
 	// the moment the end octet is read the buffer is non-empty because the
 	// preceding 7-byte header read always fills it, so ReadByte is served from
-	// the buffer and does NOT issue a read syscall. That is asserted by
-	// TestReadFrameOptimized_EndOctetIsBufferServed, and was confirmed for the
-	// F3 64 KiB shape: 64 frames cost 65 underlying reads either way (1
-	// fill/frame -- the frame is larger than the 64 KiB buffer, so a refill is
-	// owed regardless).
+	// the buffer and does not issue a read syscall. That is asserted by
+	// TestReadFrameOptimized_EndOctetIsBufferServed. For the
+	// 64 KiB shape, 64 frames cost 65 underlying reads either way (1
+	// fill/frame, because the frame is larger than the 64 KiB buffer, so a refill
+	// is owed regardless).
 	payload := make([]byte, size)
 	if size > 0 {
 		if _, err = io.ReadFull(reader, payload); err != nil {
@@ -111,7 +111,7 @@ func ReadFrameOptimizedWithLimit(reader io.Reader, maxSize uint32) (*Frame, erro
 //
 // An EOF here means the payload arrived but its frame-end octet did not: for
 // a non-empty payload that is a truncated frame, and it is reported as
-// io.ErrUnexpectedEOF exactly as the former single size+1 read reported it.
+// io.ErrUnexpectedEOF exactly as a single size+1 read reports it.
 func readFrameEnd(reader io.Reader, scratch []byte, payloadSize uint32) (byte, error) {
 	if br, ok := reader.(io.ByteReader); ok {
 		b, err := br.ReadByte()
@@ -136,13 +136,13 @@ func ReadFrameOptimized(reader io.Reader) (*Frame, error) {
 // frameEndSlice is a shared, read-only one-octet slice holding the AMQP
 // frame-end marker (0xCE). The vectored delivery path emits it as its own
 // iovec after each zero-copy body chunk, so a body never has to be copied into
-// a contiguous buffer merely to append its trailing 0xCE. It MUST NEVER be
+// a contiguous buffer merely to append its trailing 0xCE. It must never be
 // written through: writev only reads iovecs, so aliasing this single backing
 // array across every frame and every connection is safe.
 var frameEndSlice = []byte{FrameEnd}
 
 // FrameEndSlice returns the shared read-only frame-end octet ([]byte{0xCE}) for
-// vectored (net.Buffers) writers. The returned slice MUST NOT be modified.
+// vectored (net.Buffers) writers. The returned slice must not be modified.
 func FrameEndSlice() []byte {
 	return frameEndSlice
 }

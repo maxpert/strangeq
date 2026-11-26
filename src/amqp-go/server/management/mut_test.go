@@ -46,8 +46,8 @@ func (e *env) publishTo(t *testing.T, queue, body string) {
 
 // --- exchanges ---
 
-// TestExchangeDeclare_201Then204ThenInequivalent (FR-API-053/054, spec §11
-// test 57).
+// TestExchangeDeclare_201Then204ThenInequivalent covers the first declare (201),
+// an equivalent redeclare (204), and an inequivalent redeclare (refused).
 func TestExchangeDeclare_201Then204ThenInequivalent(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	body := exchangeDeclareRequest{Type: "direct", Durable: true}
@@ -72,7 +72,8 @@ func TestExchangeDeclare_201Then204ThenInequivalent(t *testing.T) {
 	wantStatus(t, invalid, http.StatusBadRequest)
 }
 
-// TestExchangeDelete_System403 (FR-API-056, spec §11 test 58).
+// TestExchangeDelete_System403 checks that the built-in amq.* exchanges cannot be
+// deleted (403).
 func TestExchangeDelete_System403(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	for _, name := range []string{"amq.direct", "amq.fanout", "amq.topic", "amq.headers"} {
@@ -83,7 +84,8 @@ func TestExchangeDelete_System403(t *testing.T) {
 	}
 }
 
-// TestExchangeDelete_UserExchange204.
+// TestExchangeDelete_UserExchange204 checks that deleting a user exchange returns
+// 204 and deleting it again returns 404.
 func TestExchangeDelete_UserExchange204(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	rec := e.do(http.MethodPut, "/api/exchanges/%2F/doomed", e.jsonBody(t, exchangeDeclareRequest{Type: "direct", AutoDelete: true}), basicAuthHeader())
@@ -95,8 +97,8 @@ func TestExchangeDelete_UserExchange204(t *testing.T) {
 	}
 }
 
-// TestExchangeDelete_IfUnusedRefused400 (FR-API-055, spec §11 test 59). The
-// broker enforces the in-use check; a bound, if-unused delete is refused 400.
+// TestExchangeDelete_IfUnusedRefused400 checks that a bound exchange is refused
+// with 400 on an if-unused delete. The broker enforces the in-use check.
 func TestExchangeDelete_IfUnusedRefused400(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	rec := e.do(http.MethodPut, "/api/exchanges/%2F/bound-ex", e.jsonBody(t, exchangeDeclareRequest{Type: "direct", Durable: true}), basicAuthHeader())
@@ -111,7 +113,9 @@ func TestExchangeDelete_IfUnusedRefused400(t *testing.T) {
 
 // --- queues ---
 
-// TestQueueDeclare_InequivalentArgs (FR-API-075/MIL-020, spec §11 test 60).
+// TestQueueDeclare_InequivalentArgs checks that an identical redeclare returns 204,
+// a redeclare with different properties returns 400 with the inequivalent error, and an
+// unsupported queue type is 400.
 func TestQueueDeclare_InequivalentArgs(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	e.declareQueue(t, "q60", queueDeclareRequest{Durable: true})
@@ -127,7 +131,8 @@ func TestQueueDeclare_InequivalentArgs(t *testing.T) {
 	wantStatus(t, badType, http.StatusBadRequest)
 }
 
-// TestQueueServerNamed_PostReturnsLocation (FR-API-076/DIV-14, spec §11 test 61).
+// TestQueueServerNamed_PostReturnsLocation checks that POST to /api/queues/{vhost}
+// creates a server-named amq.gen.* queue and returns it in the Location header.
 func TestQueueServerNamed_PostReturnsLocation(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	rec := e.do(http.MethodPost, "/api/queues/%2F",
@@ -139,7 +144,8 @@ func TestQueueServerNamed_PostReturnsLocation(t *testing.T) {
 	}
 }
 
-// TestQueueDelete_IfEmptyHyphenOnly (FR-CONV-006/MIL-021, spec §11 test 62).
+// TestQueueDelete_IfEmptyHyphenOnly checks that only the hyphenated if-empty query
+// parameter is honoured; the underscore form is ignored.
 func TestQueueDelete_IfEmptyHyphenOnly(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	e.declareQueue(t, "empty-q", queueDeclareRequest{Durable: true})
@@ -159,7 +165,8 @@ func TestQueueDelete_IfEmptyHyphenOnly(t *testing.T) {
 	wantStatus(t, refused, http.StatusBadRequest)
 }
 
-// TestQueuePurge_Headers (FR-API-078/DIV-2, spec §11 test 63).
+// TestQueuePurge_Headers checks that a purge returns 204 with the purged count in
+// X-Sq-Messages-Purged (0 for an empty queue) and 404 for a missing queue.
 func TestQueuePurge_Headers(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	e.declareQueue(t, "purge-q", queueDeclareRequest{Durable: true})
@@ -171,7 +178,7 @@ func TestQueuePurge_Headers(t *testing.T) {
 	if got := rec.Header().Get("X-Sq-Messages-Purged"); got != "3" {
 		t.Fatalf("X-Sq-Messages-Purged = %q, want 3", got)
 	}
-	// Present and empty ⇒ 204 with 0 (FR-CONV-062).
+	// Present and empty ⇒ 204 with 0.
 	empty := e.do(http.MethodDelete, "/api/queues/%2F/purge-q/contents", nil, basicAuthHeader())
 	wantStatus(t, empty, http.StatusNoContent)
 	if got := empty.Header().Get("X-Sq-Messages-Purged"); got != "0" {
@@ -182,7 +189,8 @@ func TestQueuePurge_Headers(t *testing.T) {
 	wantStatus(t, absent, http.StatusNotFound)
 }
 
-// TestPurge_OverThreshold202Done (MIL-037, spec §11 test 79).
+// TestPurge_OverThreshold202Done checks that a purge above the async message
+// threshold returns 202 with a job Location and Retry-After, and the job finishes.
 func TestPurge_OverThreshold202Done(t *testing.T) {
 	e := basicEnv(t, true, func(cfg *config.AMQPConfig) {
 		cfg.Management.Async.MessageThreshold = 0
@@ -219,7 +227,9 @@ func TestPurge_OverThreshold202Done(t *testing.T) {
 	}
 }
 
-// TestQueueGet_AckModesAndBase64 (FR-API-079/080, spec §11 test 64).
+// TestQueueGet_AckModesAndBase64 checks that the default ack mode leaves messages
+// on the queue, reject_requeue_false drains them, and binary payloads come back
+// base64 encoded.
 func TestQueueGet_AckModesAndBase64(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	e.declareQueue(t, "get-q", queueDeclareRequest{Durable: true})
@@ -259,7 +269,7 @@ func TestQueueGet_AckModesAndBase64(t *testing.T) {
 	wantStatus(t, bad, http.StatusBadRequest)
 }
 
-// TestQueueGet_CountCap (FR-API-081, spec §11 test 65).
+// TestQueueGet_CountCap checks that a get count above 100 is rejected with 400.
 func TestQueueGet_CountCap(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	e.declareQueue(t, "cap-q", queueDeclareRequest{Durable: true})
@@ -269,7 +279,8 @@ func TestQueueGet_CountCap(t *testing.T) {
 
 // --- publish ---
 
-// TestPublish_RoutedAndUnroutable (FR-API-058, spec §11 test 66).
+// TestPublish_RoutedAndUnroutable checks that publish reports routed:true for a
+// bound routing key and routed:false for an unbound one.
 func TestPublish_RoutedAndUnroutable(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	e.declareQueue(t, "pub-q", queueDeclareRequest{Durable: true})
@@ -298,7 +309,8 @@ func TestPublish_RoutedAndUnroutable(t *testing.T) {
 	wantStatus(t, badEnc, http.StatusBadRequest)
 }
 
-// TestPublish_Oversize413 (FR-API-059, spec §11 test 68).
+// TestPublish_Oversize413 checks that a payload above max_message_size is refused
+// with 413 payload_too_large.
 func TestPublish_Oversize413(t *testing.T) {
 	e := basicEnv(t, true, func(cfg *config.AMQPConfig) {
 		cfg.Server.MaxMessageSize = 16
@@ -314,10 +326,9 @@ func TestPublish_Oversize413(t *testing.T) {
 
 // --- connection close ---
 
-// TestClose_ForceClose204AndAMQPSeesEOF (FC §7.6, spec §11 test 69). With
-// broker authentication disabled, force-close is gated on the explicit
-// management.allow_connection_close opt-in (SEC-066); the AMQP peer must then
-// observe EOF.
+// TestClose_ForceClose204AndAMQPSeesEOF checks that with broker authentication
+// disabled, force-close is gated on the explicit management.allow_connection_close
+// opt-in, and that the AMQP peer then observes EOF.
 func TestClose_ForceClose204AndAMQPSeesEOF(t *testing.T) {
 	e := basicEnv(t, true, func(cfg *config.AMQPConfig) {
 		cfg.Management.AllowConnectionClose = true
@@ -390,7 +401,8 @@ func (e *env) injectConnection(t *testing.T, id, user string) net.Conn {
 	return peer
 }
 
-// TestClose_OthersPermission (AUTH-015, spec §11 test 70).
+// TestClose_OthersPermission checks that a monitoring user cannot close another
+// user's connection (403) while an administrator can (204).
 func TestClose_OthersPermission(t *testing.T) {
 	e := inheritEnv(t, `{"users":[
 		{"username":"mon","password_hash":"`+secretHash(t)+`","tags":["monitoring"],
@@ -411,7 +423,8 @@ func TestClose_OthersPermission(t *testing.T) {
 	}
 }
 
-// TestClose_AuthDisabledRequiresFlag (AUTH-015/SEC-066, spec §11 test 71).
+// TestClose_AuthDisabledRequiresFlag checks that with broker auth disabled,
+// closing a connection is refused with 403 unless allow_connection_close is set.
 func TestClose_AuthDisabledRequiresFlag(t *testing.T) {
 	e := newEnv(t, true, func(cfg *config.AMQPConfig) {
 		cfg.Management.Authentication = config.ManagementAuthenticationNone
@@ -441,7 +454,9 @@ func TestClose_AuthDisabledRequiresFlag(t *testing.T) {
 
 // --- jobs ---
 
-// TestJobs_BoundedOwnedExpired404 (FR-API-142/DATA-064, spec §11 test 78).
+// TestJobs_BoundedOwnedExpired404 checks that the job pool is bounded (a job over
+// the limit is refused), jobs are visible only to their owner, and a job older
+// than the retention window is reaped and reads as 404.
 func TestJobs_BoundedOwnedExpired404(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	pool := newJobPool(2, 30*time.Second, 1)
@@ -466,7 +481,7 @@ func TestJobs_BoundedOwnedExpired404(t *testing.T) {
 		t.Fatalf("a job must not be visible to another principal")
 	}
 	if _, ok := pool.get(j1.id, "alice"); !ok {
-		t.Fatalf("the owner must see the job")
+		t.Fatalf("the job owner must see the job")
 	}
 
 	// Wait (bounded) for both jobs to reach a terminal state before advancing
@@ -491,11 +506,12 @@ func TestJobs_BoundedOwnedExpired404(t *testing.T) {
 
 // --- failure isolation ---
 
-// TestPanicRecovered500WithRequestID (NFR-020, spec §11 test 80).
+// TestPanicRecovered500WithRequestID checks that a panicking handler is recovered
+// into a 500 error envelope carrying the request ID, and the panic counter moves.
 func TestPanicRecovered500WithRequestID(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	// A fresh collector on its own namespace, so the amqp_management_panics_total
-	// assertion below is exact (OPS-060).
+	// assertion below is exact.
 	c := newPanicTestCollector()
 	e.mgmt.sink = c
 	for _, rt := range e.mgmt.router.routes {
@@ -518,13 +534,14 @@ func TestPanicRecovered500WithRequestID(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), env.RequestID) {
 		t.Fatalf("the correlation id must be in the body")
 	}
-	// OPS-060: the recovered panic is counted by the bounded route TEMPLATE.
+	// The recovered panic is counted by the bounded route TEMPLATE.
 	if got := testutil.ToFloat64(c.ManagementPanics.WithLabelValues("/api/overview")); got != 1 {
 		t.Fatalf("amqp_management_panics_total{endpoint=/api/overview} = %v, want 1", got)
 	}
 }
 
-// TestInFlightCap503 (SEC-061, spec §11 test 81).
+// TestInFlightCap503 checks that requests above management.limits.max_in_flight
+// are refused with 503.
 func TestInFlightCap503(t *testing.T) {
 	e := basicEnv(t, true, func(cfg *config.AMQPConfig) {
 		cfg.Management.Limits.MaxInFlight = 1
@@ -554,7 +571,8 @@ func TestInFlightCap503(t *testing.T) {
 	close(block)
 }
 
-// TestRateLimit429 (SEC-068, spec §11 test 82).
+// TestRateLimit429 checks that a publish over the configured rate limit is refused
+// with 429 and a Retry-After header.
 func TestRateLimit429(t *testing.T) {
 	e := basicEnv(t, true, func(cfg *config.AMQPConfig) {
 		cfg.Management.RateLimits.Publish = 1
@@ -572,7 +590,8 @@ func TestRateLimit429(t *testing.T) {
 	}
 }
 
-// TestBodyLimits (SEC-065/MIL-046, spec §11 test 83).
+// TestBodyLimits checks that a request body above limits.max_body_bytes is
+// refused with 413.
 func TestBodyLimits(t *testing.T) {
 	e := basicEnv(t, true, func(cfg *config.AMQPConfig) {
 		cfg.Management.Limits.MaxBodyBytes = 1024
@@ -582,7 +601,8 @@ func TestBodyLimits(t *testing.T) {
 	wantStatus(t, rec, http.StatusRequestEntityTooLarge)
 }
 
-// TestAuditRedaction (SEC-080/082/085, spec §11 test 86).
+// TestAuditRedaction checks that control characters in an entity name are
+// sanitised before they reach the audit record.
 func TestAuditRedaction(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	sink := &captureSink{}
@@ -611,7 +631,8 @@ func TestAuditRedaction(t *testing.T) {
 	}
 }
 
-// TestAuditDestructiveDurable_SinkOverflow503 (SEC-084, spec §11 test 85).
+// TestAuditDestructiveDurable_SinkOverflow503 checks that a destructive mutation
+// whose audit record cannot be written fails with 503 and does not run.
 func TestAuditDestructiveDurable_SinkOverflow503(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	e.mgmt.auditSink = failingSink{}
@@ -628,7 +649,7 @@ func TestAuditDestructiveDurable_SinkOverflow503(t *testing.T) {
 	}
 }
 
-// TestAuditDestructive_NonDestructiveProceeds proves the other half of SEC-084:
+// TestAuditDestructive_NonDestructiveProceeds proves the other half of the audit rule:
 // a non-destructive mutation proceeds and counts a dropped record.
 func TestAuditDestructive_NonDestructiveProceeds(t *testing.T) {
 	e := basicEnv(t, true, nil)
@@ -640,7 +661,9 @@ func TestAuditDestructive_NonDestructiveProceeds(t *testing.T) {
 	}
 }
 
-// TestNullDiscipline_ChannelsLockFreeSubset (locked scope #3, spec §11 test 48).
+// TestChannels_LockFreeSubset checks that the channels list is a well-formed
+// empty array when there are none, an unknown channel is 404, and channels are
+// read-only (405 on DELETE).
 func TestChannels_LockFreeSubset(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	// No channels exist; the list must still be a well-formed 200.
@@ -658,7 +681,7 @@ func TestChannels_LockFreeSubset(t *testing.T) {
 	}
 }
 
-// TestConsumers_DuplicateTagBothReturned (FR-API-042, spec §11 test 47). The
+// TestConsumers_DuplicateTagBothReturned. The
 // management layer keys by consumer identity, never by tag.
 func TestConsumers_DuplicateTagBothReturned(t *testing.T) {
 	e := basicEnv(t, true, nil)
@@ -681,9 +704,9 @@ func TestConsumers_DuplicateTagBothReturned(t *testing.T) {
 	}
 }
 
-// TestRequestBodyRejectedBeforeRouting (SEC-065, spec §11 test 84): an
-// oversized body is refused 413 without a route match, an authenticator, or a
-// handler running — the request never reaches routing.
+// TestRequestBodyRejectedBeforeRouting checks that an oversized body is refused
+// 413 without a route match, an authenticator, or a handler running: the request
+// never reaches routing.
 func TestRequestBodyRejectedBeforeRouting(t *testing.T) {
 	e := basicEnv(t, true, func(cfg *config.AMQPConfig) {
 		cfg.Management.Limits.MaxBodyBytes = 1024

@@ -278,12 +278,12 @@ func BenchmarkSharedWAL_Throughput(b *testing.B) {
 }
 
 // BenchmarkSharedWAL_QueueScaling benchmarks scaling with different queue counts
-// BenchmarkPublishDurable1P1C (spec test #11) is the no-regression guard for the
-// N==1 durable hot path: a single-queue durable write MUST hit the ITER5 gate's
-// false branch and emit the exact same bytes as before the feature. It measures
+// BenchmarkPublishDurable1P1C is the no-regression guard for the
+// N==1 durable hot path: a single-queue durable write must hit the shared-body
+// gate's false branch and emit the exact bytes of an ordinary record. It measures
 // ns/op + allocs/op for the plain single-queue durable WAL write (the path a 1P/1C
-// durable publisher exercises). A shared-body regression here — an added record,
-// lock, or allocation on the non-shared path — shows up as more allocs/op.
+// durable publisher exercises). A shared-body regression here, an added record,
+// lock, or allocation on the non-shared path, shows up as more allocs/op.
 func BenchmarkPublishDurable1P1C(b *testing.B) {
 	tmpDir := b.TempDir()
 	wm, err := NewWALManager(tmpDir)

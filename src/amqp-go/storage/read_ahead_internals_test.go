@@ -1,24 +1,22 @@
 package storage
 
-// TEST-ONLY READ-AHEAD INTERNALS.
+// Test-only read-ahead internals.
 //
-// WI3 retired the delivery use of the read-ahead buffer and the per-queue
-// readAheadBuffer: the hot cache replaced it, and the queue's hot cache is
-// where a published message lives now. The machinery that fed it stayed
-// behind in read_ahead.go with NO production caller:
+// The delivery path has no read-ahead buffer: the queue's hot cache is where a
+// published message lives. The machinery that once fed the per-queue
+// readAheadBuffer has no production caller:
 //
 //	readAheadBuffer            -> no reference anywhere in the module
 //	WALManager.ReadBatch        -> no production caller
 //	QueueWAL.readMessageBatch   -> reachable only through WALManager.ReadBatch
 //	QueueWAL.collectBatchFrom   -> reachable only through readMessageBatch
 //
-// The production file was DELETED (that is the point of this move): the hot
-// cache is the only read cache the broker has, and shipping a second,
-// unreferenced read path in the production binary is exactly the orphaned
-// machinery the review flagged.
+// None of it ships in the production binary: the hot cache is the only read
+// cache the broker has, and an unreferenced second read path in the
+// production binary would be orphaned machinery.
 //
-// The three functions below survive ONLY because four storage test files
-// still drive them as INSTRUMENTS:
+// The three functions below survive only because four storage test files
+// still drive them as instruments:
 //
 //	wal_ack_read_branch_test.go      -> WALManager.ReadBatch  (probes whether
 //	                                     an offsetIndex entry exists)
@@ -29,17 +27,16 @@ package storage
 //	read_ahead_fault_test.go          -> QueueWAL.collectBatchFrom (the durable
 //	                                     end bound and the blank-header stop)
 //
-// Those test files belong to other workstreams, so their code is preserved
-// byte-for-byte HERE — as test-only code — instead of being edited or
-// deleted from under them. A method may be declared in a _test.go file, so
+// Those test files use the methods as they are, so the code lives here as
+// test-only code. A method may be declared in a _test.go file, so
 // these three keep their exact signatures and every existing test keeps
 // compiling and running unchanged.
 //
-// When the owners of those four test files retire their use of the read-ahead
+// When those four test files retire their use of the read-ahead
 // probe, this file and the four call sites can be deleted together.
 //
 // The readAheadChunkSize / readAheadMaxEntries constants live here for the
-// same reason: they were only ever used by the code below.
+// same reason: they are only used by the code below.
 
 import (
 	"encoding/binary"
@@ -69,8 +66,8 @@ func (wm *WALManager) ReadBatch(queueName string, startOffset uint64) (map[uint6
 
 func (qw *QueueWAL) readMessageBatch(queueName string, startOffset uint64) (map[uint64]*protocol.Message, error) {
 	key := recordKey{queueName: queueName, deliveryTag: startOffset}
-	// THE INDEX IS SHARDED: the entry lives in the shard its delivery tag
-	// belongs to, and the read lock is THAT shard's read lock.
+	// The index is sharded: the entry lives in the shard its delivery tag
+	// belongs to, and the read lock is that shard's read lock.
 	sh := qw.shardForKey(key)
 	var messages map[uint64]*protocol.Message
 	for {
@@ -141,16 +138,15 @@ func (qw *QueueWAL) readMessageBatch(queueName string, startOffset uint64) (map[
 // belonging to queueName. It is split out of readMessageBatch so the retrying
 // old-file arm and the current-file arm share one decoder, and so the retry
 // has a single unit to re-run: everything that touches the file handle is
-// inside here, and everything that does not — the acknowledgement filter, the
-// empty check — is outside it.
+// inside here, and everything that does not (the acknowledgement filter, the
+// empty check) is outside it.
 //
 // A short read at end of file is not an error: io.EOF simply bounds the chunk.
 //
-// WS-C C7:
-//   - a stored CRC of 0 means CRC was disabled at write time — skip
+// CRC handling:
+//   - a stored CRC of 0 means CRC was disabled at write time: skip
 //     verification, exactly the rule the four scanners apply
-//     (wal_manager.go). The old unconditional check broke read-ahead on every
-//     first record whenever crccheck was off.
+//     (wal_manager.go).
 //   - an all-zero record header is the start of a zero region, not a run of
 //     zero-length records (walBlankRecordHeader): stop, like the scanners.
 //   - limit is the durable end (fileOffset for the current file, durableSize
@@ -195,7 +191,7 @@ func (qw *QueueWAL) collectBatchFrom(file *os.File, queueName string, filePositi
 			break
 		}
 
-		// A stored CRC of 0 means CRC was disabled at write time — skip
+		// A stored CRC of 0 means CRC was disabled at write time: skip
 		// verification (the scanner's rule).
 		if crc != 0 && crc != crc32.ChecksumIEEE(chunk[pos+4:recordEnd]) {
 			break
@@ -211,7 +207,7 @@ func (qw *QueueWAL) collectBatchFrom(file *os.File, queueName string, filePositi
 					body, berr := readBodyBlockAt(file, blockOffset)
 					if berr != nil {
 						// A body block that cannot be resolved because the
-						// handle was closed under us is not a corrupt record —
+						// handle was closed under us is not a corrupt record:
 						// it is the retryable case, and it must reach
 						// withOldFileHandle rather than being skipped here.
 						if errors.Is(berr, os.ErrClosed) {

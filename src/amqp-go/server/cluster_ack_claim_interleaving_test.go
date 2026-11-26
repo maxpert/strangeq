@@ -88,7 +88,9 @@ func TestClusterAckAndClaimHeldReplyHonorsReducedCreditAndCancel(t *testing.T) {
 	for _, body := range []string{"second", "third"} {
 		require.NoError(t, b.PublishMessage("", queue, &protocol.Message{Body: []byte(body)}))
 	}
-	push(encodeAckFrame(t, ch.ID, first.DeliveryTag, false))
+	// A cumulative ack takes the frame-path AckAndClaim; a single ack now queues
+	// for the dispatcher (TestQueuedAcksPiggybackOnClaim).
+	push(encodeAckFrame(t, ch.ID, first.DeliveryTag, true))
 	var committed ackClaimFrameObservation
 	select {
 	case committed = <-fixture.committed:

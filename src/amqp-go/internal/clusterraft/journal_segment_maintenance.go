@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 type journalSegmentCheckpointResult struct {
@@ -17,7 +18,7 @@ func (w *journalSegmentOutput) reserveFrame(size int64) error {
 		return q.reserve(size)
 	}
 	// Each stream can stage a replacement index independently.
-	headroom := min(int64(maxJournalCheckpointBytes)*max(1, q.streams), q.limit/8)
+	headroom := journalFrameHeadroom(q)
 	if err := q.reserveWithHeadroom(size, headroom); err == nil {
 		return nil
 	}
@@ -48,6 +49,12 @@ func (w *journalSegmentOutput) maintainSealed(wait, process bool) error {
 	if w.index == nil || (w.dirty && !process) {
 		return nil
 	}
+	var now time.Time
+	pressure := false
+	if !wait {
+		now = time.Now()
+		pressure = w.pressurePassDue(now)
+	}
 	if w.checkpointBuild != nil {
 		if !wait {
 			select {
@@ -59,19 +66,28 @@ func (w *journalSegmentOutput) maintainSealed(wait, process bool) error {
 				return nil
 			}
 			// A process writer may have rolled again while the old build ran.
-			// Continue to its latest sealed cut before becoming idle.
-			if !process {
+			// Continue to its latest sealed cut before becoming idle. A
+			// pressured writer does too, so a strict journal installs a
+			// finished build and runs its pass without another append.
+			if !process && !pressure {
 				return nil
 			}
 		} else if err := w.finishCheckpoint(<-w.checkpointBuild); err != nil {
 			return err
 		}
-	} else if !wait && s.end-w.lastMaintain < max(1, s.manifest.extentBytes/8) {
+	} else if !wait && !pressure && s.end-w.lastMaintain < max(1, s.manifest.extentBytes/8) {
 		return nil
 	}
 	w.lastMaintain = s.end
 	if s.manifest.checkpoint.valid() {
 		if err := w.reclaimSealedFiles(); err != nil {
+			return err
+		}
+	}
+	if pressure {
+		w.lastPressurePass = now
+		w.pressurePasses.Add(1)
+		if err := w.pressureMaintenance(now); err != nil {
 			return err
 		}
 	}
@@ -99,7 +115,7 @@ func (w *journalSegmentOutput) maintainSealed(wait, process bool) error {
 		ready <- result
 		// The bounded wake merely schedules owner-thread publication. A builder
 		// never mutates the manifest, reclaims files, or fences the active suffix.
-		if process && w.checkpointReady != nil {
+		if w.checkpointReady != nil && (process || s.quota.maintenanceDue(time.Now())) {
 			w.checkpointReady()
 		}
 	}()

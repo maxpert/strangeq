@@ -46,14 +46,14 @@ func newStoreConsumerFailBroker(t *testing.T) (*StorageBroker, *storeConsumerFai
 // TestRegisterConsumer_StoreFailureLeavesNoBrokerState pins that a failed
 // registration is atomic: it publishes nothing.
 //
-// RegisterConsumer used to persist LAST, after it had already stored a
-// ConsumerState in activeConsumers, registered a storage ack cursor, appended to
-// queueConsumers and spawned a poll-loop goroutine. Returning the store error
-// from there left all four behind with no handle any caller could use to undo
-// them — a leaked goroutine and a leaked ConsumerState per failure. It was
-// invisible only because StoreConsumer is a no-op in every implementation, i.e.
-// a correctness bug held harmless by dead code. The fix persists write-ahead, so
-// there is no window in which partial state exists.
+// If RegisterConsumer persisted last, after it had stored a ConsumerState in
+// activeConsumers, registered a storage ack cursor, appended to queueConsumers
+// and spawned a poll-loop goroutine, returning the store error from there would
+// leave all four behind with no handle any caller could use to undo them: a
+// leaked goroutine and a leaked ConsumerState per failure. That would stay
+// invisible only because StoreConsumer is a no-op in every implementation.
+// RegisterConsumer persists write-ahead, so there is no window in which partial
+// state exists.
 //
 // The residue assertions are deliberately about broker-visible state rather than
 // about goroutine counts: activeConsumers is the only handle the poll-loop
@@ -102,7 +102,7 @@ func TestRegisterConsumer_StoreFailureLeavesNoBrokerState(t *testing.T) {
 	if n := b.GetQueueConsumerCount(queue); n != 0 {
 		t.Errorf("GetQueueConsumerCount = %d after a failed registration; want 0", n)
 	}
-	// Nothing to tear down is the point: an UnregisterConsumer that SUCCEEDS
+	// Nothing to tear down is the point: an UnregisterConsumer that succeeds
 	// here means there was state to remove.
 	if uerr := b.UnregisterConsumer(id); uerr == nil {
 		t.Error("UnregisterConsumer succeeded after a failed registration; " +
@@ -128,11 +128,11 @@ func TestRegisterConsumer_StoreFailureLeavesNoBrokerState(t *testing.T) {
 //
 // By the time the server calls it, the consumer is already installed in
 // channel.Consumers and the connection's delivery loop reads consumer.ID under
-// the channel mutex. The old code carried an `if consumer.ID == "" { consumer.ID
-// = consumerID }` fallback — a write to that published struct from outside the
-// mutex, unreachable from the server only because the server always sets ID
-// first. Safe by accident is not safe; the fallback now lives in this package's
-// test helper (registerConsumer), which is where it was actually used.
+// the channel mutex. An `if consumer.ID == "" { consumer.ID = consumerID }`
+// fallback would be a write to that published struct from outside the mutex,
+// reachable only if the server ever stopped setting ID first. Safe by accident
+// is not safe, so RegisterConsumer never writes it; the fallback lives in this
+// package's test helper (registerConsumer).
 func TestRegisterConsumer_RequiresIdentityAgreementAndNeverWritesIt(t *testing.T) {
 	b, cleanup := createTestBroker(t)
 	defer cleanup()
@@ -151,7 +151,7 @@ func TestRegisterConsumer_RequiresIdentityAgreementAndNeverWritesIt(t *testing.T
 		}
 	}
 
-	// An unset identity must be REJECTED, not silently filled in.
+	// An unset identity must be rejected, not silently filled in.
 	unset := newConsumer("")
 	if err := b.RegisterConsumer("agree-q", "agree-c1", unset); err == nil {
 		t.Fatal("RegisterConsumer accepted a consumer with an empty ID; " +

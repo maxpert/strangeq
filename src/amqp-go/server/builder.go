@@ -33,8 +33,8 @@ type ServerBuilder struct {
 // ManagementSurface is a control-plane HTTP surface the builder can start and
 // stop. management.Server implements it; the server package does not import
 // management (no cycle). The builder stores it on the Server but does NOT
-// Start it — the caller starts it after Build, exactly as telemetry does
-// today. Shutdown stops it before storage closes (spec mgmt-01 §4).
+// Start it; the caller starts it after Build, exactly as telemetry does
+// today. Shutdown stops it before storage closes.
 type ManagementSurface interface {
 	// Start binds the listener and begins serving. It returns the bind error
 	// synchronously so a bad address surfaces before the broker is up.
@@ -46,8 +46,7 @@ type ManagementSurface interface {
 }
 
 // WithManagement attaches a management (control-plane) surface. When it is
-// never called the Server has no management surface and pays nothing for it
-// (SEC-001).
+// never called the Server has no management surface and pays nothing for it.
 func (b *ServerBuilder) WithManagement(m ManagementSurface) *ServerBuilder {
 	b.management = m
 	return b
@@ -57,7 +56,7 @@ func (b *ServerBuilder) WithManagement(m ManagementSurface) *ServerBuilder {
 // built Server. cmd/amqp-server uses it because the management surface needs
 // the built Server (it reads the broker for its entity snapshot); embedders
 // that construct the surface before Build use WithManagement instead. Either
-// way Server.Shutdown stops the surface first (spec mgmt-01 §4).
+// way Server.Shutdown stops the surface first.
 func (s *Server) SetManagement(m ManagementSurface) { s.management = m }
 
 // NewServerBuilder creates a new server builder with default configuration
@@ -207,7 +206,8 @@ func (b *ServerBuilder) Build() (*Server, error) {
 		logger = &ZapLoggerAdapter{logger: zapLogger}
 	}
 
-	// Phase 1: Use the in-memory storage engine
+	// Pick the storage engine: none in cluster mode (the distributed broker owns its
+	// storage), an injected one, or a new durable engine at the configured path.
 	var storageImpl interfaces.Storage
 	if clusterMode {
 		if b.storage != nil {
@@ -231,8 +231,8 @@ func (b *ServerBuilder) Build() (*Server, error) {
 	// The storage tiers have cold-path durability failures the call stack cannot
 	// return: a checkpoint that cannot run leaves a WAL file unreclaimed
 	// forever, and a segment withdrawn from compaction is invisible without a
-	// line naming the file (review-4 B-2, B-4, N-7). Wired HERE, next to the
-	// storage, rather than inside the broker branch below — an injected broker
+	// line naming the file. Wired HERE, next to the
+	// storage, rather than inside the broker branch below; an injected broker
 	// must not decide whether the storage tier can report.
 	if ls, ok := storageImpl.(interface {
 		SetLogger(interfaces.Logger)
@@ -240,10 +240,10 @@ func (b *ServerBuilder) Build() (*Server, error) {
 		ls.SetLogger(logger)
 	}
 
-	// Resolve the metrics collector ONCE, before the broker is constructed (F9).
-	// It used to be resolved only AFTER the broker was wrapped, so the concrete
-	// StorageBroker never received it: amqp_messages_redelivered_total and the
-	// management "Redelivered" health tile stayed permanently zero in the
+	// Resolve the metrics collector ONCE, before the broker is constructed.
+	// Resolving it only AFTER the broker is wrapped would leave the concrete
+	// StorageBroker without it: amqp_messages_redelivered_total and the
+	// management "Redelivered" health tile would stay permanently zero in the
 	// standard build. It is handed to StorageBroker.SetMetricsCollector in the
 	// broker branch below, before NewStorageBrokerAdapter hides the concrete type.
 	metricsCollector := b.metrics
@@ -255,7 +255,7 @@ func (b *ServerBuilder) Build() (*Server, error) {
 	//
 	// ordinalGating carries any boot-gating fault raised HERE forward to the
 	// degraded-boot bookkeeping below. The Server object does not exist yet at
-	// this point, so a broker gated ONLY by this branch used to log once at
+	// this point, so a broker gated ONLY by this branch would log once at
 	// startup and then be silent forever: no pinned gauge, no 5-minute nag,
 	// UnsafeRecoveryFaults() empty. Nothing guaranteed the recovery branch
 	// would cover for it.
@@ -265,20 +265,20 @@ func (b *ServerBuilder) Build() (*Server, error) {
 		unifiedBroker = b.broker
 	} else {
 		// Create storage-backed broker using the storage we just created
-		// Phase 6G: Pass engine config for tunable parameters
+		// Pass engine config for tunable parameters
 		storageBroker := broker.NewStorageBroker(storageImpl, b.config.GetEngine())
 		storageBroker.SetLogger(logger)
-		// F9: the concrete StorageBroker is the only holder of the redelivery
+		// The concrete StorageBroker is the only holder of the redelivery
 		// counter's sink, and the adapter below hides it. Wire the collector
 		// HERE, before NewStorageBrokerAdapter, or RecordMessageRedelivered is
 		// never called in production.
 		storageBroker.SetMetricsCollector(metricsCollector)
-		// WS-D §15: wire the MaxQueues/MaxExchanges topology limits.
+		// Wire the MaxQueues/MaxExchanges topology limits.
 		storageBroker.SetTopologyLimits(b.config.GetServer().MaxQueues, b.config.GetServer().MaxExchanges)
 		// initOrdinalAllocator establishes the delivery-tag ordinal high-water
 		// mark. It cannot report through the constructor's signature, and a
 		// zero mark hands a brand-new queue an ordinal whose records are still
-		// physically on disk — a cross-queue tag collision in a WAL keyed by a
+		// physically on disk; a cross-queue tag collision in a WAL keyed by a
 		// bare uint64. Checked HERE rather than relying on PerformRecovery to
 		// hit the same underlying error a few lines below, because "the other
 		// check will catch it" is exactly the unwritten load-bearing premise
@@ -286,17 +286,17 @@ func (b *ServerBuilder) Build() (*Server, error) {
 		//
 		// The gate is `len(gating) > 0`, NOT `ierr != nil`: InitError can carry
 		// a benign-only error (it folds in GetRecoverableMessages' fault, and
-		// the segment tier lands a new producer there in Step 4), and a refusal
+		// a segment tier may land a new producer there), and a refusal
 		// whose artifact list is empty tells an operator nothing. The
 		// unreachability of that today rests on storage.joinFaults filtering
-		// benign faults out — an unwritten load-bearing premise in a different
-		// package — so it is checked here rather than inherited.
+		// benign faults out, an unwritten load-bearing premise in a different
+		// package, so it is checked here rather than inherited.
 		if ierr := storageBroker.InitError(); ierr != nil {
 			ordinalFaults := interfaces.ExplainedFaults(RecoveryStageOrdinalAllocator, ierr)
 			ordinalGating = gatingFaultList(ordinalFaults)
 			// The ordinal-allocator faults are created HERE, never by the
 			// RecoveryManager, so counting them here cannot double-count with
-			// the manager's own reporting (spec 06 §3.2).
+			// the manager's own reporting.
 			if sink, ok := b.metrics.(RecoveryFaultSink); ok && sink != nil {
 				for _, f := range ordinalFaults {
 					sink.RecordRecoveryFault(f.Stage, f.Outcome.String())
@@ -345,7 +345,7 @@ func (b *ServerBuilder) Build() (*Server, error) {
 	}
 
 	// Build mechanism registry from configured mechanisms (default PLAIN only).
-	// Do NOT use auth.DefaultRegistry() — it does not include ANONYMOUS (opt-in only).
+	// Do NOT use auth.DefaultRegistry(); it does not include ANONYMOUS (opt-in only).
 	var mechanismRegistry MechanismRegistry
 	mechanisms := b.config.Security.AuthMechanisms
 	if len(mechanisms) == 0 {
@@ -361,11 +361,19 @@ func (b *ServerBuilder) Build() (*Server, error) {
 		}
 	}
 
-	// Create the server
+	alarm := buildAlarmThresholds(b.config)
+	if clusterMode {
+		if _, _, _, ok := clusterBroker.JournalAlarmBand(); ok {
+			alarm = withJournalArm(alarm, b.config, clusterBroker.JournalAlarmBand)
+		}
+	}
+
+	// Create the server. Server.Log is a raw *zap.Logger, so logger must be a
+	// *ZapLoggerAdapter.
 	server := &Server{
 		Addr:               b.config.Network.Address,
 		Connections:        make(map[string]*protocol.Connection),
-		Log:                logger.(*ZapLoggerAdapter).logger, // TODO: Remove this dependency
+		Log:                logger.(*ZapLoggerAdapter).logger,
 		Config:             b.config,
 		Broker:             unifiedBroker,
 		TransactionManager: transactionManager,
@@ -373,16 +381,16 @@ func (b *ServerBuilder) Build() (*Server, error) {
 		MechanismRegistry:  mechanismRegistry,
 		MetricsCollector:   metricsCollector,
 		StartTime:          time.Now(),
-		// WS-B (§11.4): retain the storage/broker handles so Shutdown can close
+		// Retain the storage/broker handles so Shutdown can close
 		// exactly what the builder created (and nothing injected by the caller).
 		storage:     storageImpl,
 		ownsStorage: b.storage == nil && !clusterMode,
 		ownsBroker:  b.broker == nil,
-		// SQ-12: resolve resource-alarm thresholds + samplers. nil when alarms
+		// Resolve resource-alarm thresholds + samplers. nil when alarms
 		// are disabled, in which case the monitor is never spawned (zero-cost).
-		alarm: buildAlarmThresholds(b.config),
+		alarm: alarm,
 		// Management control plane: stored, never started here. The caller
-		// starts it after Build (spec mgmt-01 §4); Shutdown stops it first.
+		// starts it after Build; Shutdown stops it first.
 		management: b.management,
 	}
 
@@ -391,9 +399,9 @@ func (b *ServerBuilder) Build() (*Server, error) {
 		sm.SetMetrics(metricsCollector)
 	}
 
-	// WS-MEMORY-CUT §8: bind the WAL tier's in-memory bookkeeping diagnostics
+	// Bind the WAL tier's in-memory bookkeeping diagnostics
 	// when both the storage tier and the collector support them. The gauges
-	// are read AT SCRAPE TIME and are DIAGNOSTIC ONLY (never gated); the bind
+	// are read at scrape time and are diagnostic only (never gated); the bind
 	// is a no-op for any custom collector that does not implement the binder.
 	if binder, ok := metricsCollector.(WALBookkeepingStatsBinder); ok {
 		if wb, ok := storageImpl.(interface {
@@ -403,8 +411,8 @@ func (b *ServerBuilder) Build() (*Server, error) {
 		}
 	}
 
-	// Task 2: bind the publisher-park diagnostics when the collector supports
-	// them. The gauges are read AT SCRAPE TIME and are DIAGNOSTIC ONLY; the
+	// Bind the publisher-park diagnostics when the collector supports
+	// them. The gauges are read at scrape time and are diagnostic only; the
 	// bind is a no-op for any custom collector that does not implement the
 	// binder.
 	if binder, ok := metricsCollector.(PublisherParkStatsBinder); ok {
@@ -420,7 +428,7 @@ func (b *ServerBuilder) Build() (*Server, error) {
 		storage.SetWALFullFlushSink(binder.RecordWALFullFlush)
 	}
 
-	// Spec 06 §3.4/§3.5: bind the live gauges the collector reads AT SCRAPE
+	// Bind the live gauges the collector reads AT SCRAPE
 	// TIME. Each is a no-op for a collector that does not implement the
 	// binder, and costs the hot path nothing (the counter is a plain atomic).
 	if binder, ok := metricsCollector.(DepthGateStatsBinder); ok {
@@ -438,8 +446,8 @@ func (b *ServerBuilder) Build() (*Server, error) {
 	// Create and attach lifecycle manager
 	server.Lifecycle = NewLifecycleManager(server, b.config)
 
-	// WS-I Phase B: with the publish-inflight lease enabled, the broker MUST
-	// support non-blocking transient admission — otherwise a transient
+	// With the publish-inflight lease enabled, the broker MUST
+	// support non-blocking transient admission, otherwise a transient
 	// publish parked in WaitForCapacity would hold leased bytes behind queue
 	// backpressure, defeating the bound. (PublishInflightBudgetBytes = -1
 	// disables the lease and this requirement.)
@@ -449,8 +457,8 @@ func (b *ServerBuilder) Build() (*Server, error) {
 		}
 	}
 
-	// WS-I Phase B: build the publish-inflight lease limiter (it is otherwise
-	// built lazily on the first publish — building it here wires the metrics
+	// Build the publish-inflight lease limiter (it is otherwise
+	// built lazily on the first publish, building it here wires the metrics
 	// and the budget gauge at startup).
 	_ = server.publishLimiter()
 
@@ -461,7 +469,7 @@ func (b *ServerBuilder) Build() (*Server, error) {
 
 	// Always perform recovery (storage is always persistent)
 	recoveryManager := NewRecoveryManager(storageImpl, unifiedBroker, logger.(*ZapLoggerAdapter).logger)
-	// Spec 06 §3.2: every classified recovery fault and discarded-record count
+	// Every classified recovery fault and discarded-record count
 	// is reported to the collector as the boot runs, so an outage is COUNTED
 	// rather than only logged.
 	if sink, ok := metricsCollector.(RecoveryFaultSink); ok && sink != nil {
@@ -470,30 +478,30 @@ func (b *ServerBuilder) Build() (*Server, error) {
 
 	recoveryStats, err := recoveryManager.PerformRecovery()
 
-	// Recovery duration + messages recovered (spec 06 §3.2). Recorded where
+	// Recovery duration + messages recovered. Recorded where
 	// the stats are produced so a degraded boot is visible without log parsing.
 	if recoveryStats != nil {
 		metricsCollector.RecordRecoveryDuration(recoveryStats.RecoveryDuration.Seconds())
 		metricsCollector.SetRecoveryMessagesRecovered(recoveryStats.PersistentMessagesRecovered)
 	}
 
-	// THE INVERSION. This used to be an ALLOW-LIST of two fatal sentinels:
-	// anything else logged "Recovery failed" and fell through to
-	// `return server, nil`, so the DEFAULT for every recovery error nobody had
-	// thought of yet was "boot with an empty broker and start accepting and
-	// confirming durable publishes". Measured end to end: recovery aborts with
+	// The inversion. An ALLOW-LIST of fatal sentinels would let anything else
+	// log "Recovery failed" and fall through to `return server, nil`, so the
+	// DEFAULT for every recovery error nobody had thought of yet would be
+	// "boot with an empty broker and start accepting and confirming durable
+	// publishes". End to end, that is: recovery aborts with
 	// `unsupported WAL file format version: got 1, want 4`, a durable
-	// StoreMessage then returns OK — which is where the publisher confirm is
-	// sent — the bytes land on disk, and the next boot recovers zero.
+	// StoreMessage then returns OK, which is where the publisher confirm is
+	// sent, the bytes land on disk, and the next boot recovers zero.
 	//
-	// Now the severity comes from the site that produced the error
+	// The severity comes from the site that produced the error
 	// (interfaces.RecoveryOutcome), an unclassified error is FATAL by the
 	// type's zero value, and only --unsafe-recovery proceeds.
 	// This classifier context is NOT a metric label: every fault reaching here
 	// was already counted by the RecoveryManager at the site that created it
 	// (addFault/absorb), so re-recording it would double-count. The former
 	// "recovery" stage const was dropped from the metric enum because no
-	// classified fault ever carried it — a permanently-zero series.
+	// classified fault ever carried it; a permanently-zero series.
 	faults := interfaces.ExplainedFaults("recovery", err)
 	gating := gatingFaultList(faults)
 	if len(gating) > 0 && !b.config.Storage.UnsafeRecovery {
@@ -503,7 +511,7 @@ func (b *ServerBuilder) Build() (*Server, error) {
 		logUnsafeRecovery(logger, "recovery", gating)
 	}
 	// EVERY gating fault this boot overrode is marked and measured, wherever it
-	// was raised — the ordinal-allocator branch above included — and each
+	// was raised, the ordinal-allocator branch above included, and each
 	// ARTIFACT is counted once. initOrdinalAllocator and PerformRecovery both
 	// read GetRecoverableMessages, so the same damaged file legitimately
 	// surfaces twice; a gauge that said "2 artifacts discarded" for one
@@ -529,10 +537,10 @@ func (b *ServerBuilder) Build() (*Server, error) {
 			interfaces.LogField{Key: "faults", Value: len(faults)})
 	}
 
-	// BOB-11: seed the five entity counters from the post-recovery registries
+	// Seed the five entity counters from the post-recovery registries
 	// and wire the broker observer. MUST run AFTER PerformRecovery so recovered
 	// entities are seeded rather than double-counted by later observer events,
-	// and BEFORE the management listener starts (mgmt-03 §5).
+	// and BEFORE the management listener starts.
 	server.InitEntityCounters()
 	if adapter, ok := unifiedBroker.(*StorageBrokerAdapter); ok {
 		adapter.broker.StartDeadLetterWorker()
@@ -596,7 +604,7 @@ func logUnsafeRecovery(logger interfaces.Logger, context string, faults []*inter
 // It is called when AuthenticationEnabled is true but no authenticator was
 // explicitly provided via WithAuthenticator. Returns nil, nil if auth is
 // disabled. Returns an error if the backend is unknown or the auth file
-// does not exist (fail-closed — never auto-create a default guest file).
+// does not exist (fail-closed, never auto-create a default guest file).
 func (b *ServerBuilder) constructAuthenticator() (interfaces.Authenticator, error) {
 	backend := b.config.Security.AuthenticationBackend
 	if backend == "" {
@@ -692,7 +700,7 @@ func createZapLogger(level, logFile string) (*zap.Logger, error) {
 	// above Fatal: a real core still pays for encoding + a sink write on
 	// every log-site guard check, and every "info"-level connection
 	// lifecycle log plus the unconditional Error() on read-loop teardown
-	// (server.go's readFrames) would otherwise land on stdout — go test
+	// (server.go's readFrames) would otherwise land on stdout, go test
 	// folds a test binary's stdout and stderr into one stream, so those
 	// writes interleave mid-line with -bench output and corrupt it. Used by
 	// benchmarks that spin up an embedded server (see versusURI in

@@ -16,7 +16,7 @@ import (
 )
 
 // cspPolicy is the Content-Security-Policy for UI and browser-renderable API
-// responses (SEC-031/032/035).
+// responses.
 const cspPolicy = "default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; connect-src 'self'"
 
 // responseRecorder captures the status for metrics and guards against a second
@@ -72,10 +72,10 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	rw := &responseRecorder{ResponseWriter: w}
 	path := r.URL.EscapedPath()
 
-	// OPS-062: record EVERY request, including every early return below —
+	// Record EVERY request, including every early return below:
 	// shutdown 503, body-cap 413, in-flight shed 503, negotiation/404/405/401/
 	// 429/403. The route is not known yet, so the bounded endpoint label starts
-	// at the sentinel "pre_route" (OPS-004) and is replaced with the matched
+	// at the sentinel "pre_route" and is replaced with the matched
 	// route TEMPLATE as soon as routing succeeds; a request that never matches a
 	// route keeps "pre_route". Recording in a defer means no early return can be
 	// uncounted, and it is the single recorder for both the count and the
@@ -97,7 +97,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("Vary", "Authorization")
 	applySecurityHeaders(h)
 
-	// CORS (management.cors.allowed_origins, SEC-094). The origin is reflected
+	// CORS (management.cors.allowed_origins). The origin is reflected
 	// only when it is explicitly allow-listed; credentials are permitted
 	// because the browser path is cookie-authenticated. A preflight is answered
 	// before routing/authentication so it carries no credential.
@@ -120,7 +120,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Body cap BEFORE routing (SEC-065/MIL-046): a declared body larger than
+	// Body cap BEFORE routing: a declared body larger than
 	// any endpoint can accept is refused 413 without touching a route, an
 	// authenticator, or a handler. The bound is the LARGEST per-endpoint limit
 	// (definitions import); each endpoint then enforces its own tighter one.
@@ -130,7 +130,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// In-flight cap (SEC-061).
+	// In-flight cap.
 	if n := s.inflight.Add(1); int(n) > s.mcfg.Limits.MaxInFlight {
 		s.inflight.Add(-1)
 		s.rateLimitedTotal.Add(1)
@@ -168,16 +168,17 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// The session-login endpoint authenticates itself and must be reachable
-	// without a prior credential (AUTH-031).
+	// without a prior credential.
 	if !m.public {
-		// Authentication (AUTH-005/006).
+		// Authentication.
 		p, ci, aerr := s.authenticate(r)
 		if aerr != nil {
+			if aerr.token == errRateLimited {
+				s.writeAPIError(rw, r, aerr)
+				return
+			}
 			if s.failureIsRateLimited(ci) {
-				s.rateLimitedTotal.Add(1)
-				s.sink.ManagementRateLimited()
-				s.writeAPIError(rw, r, apiErr(http.StatusTooManyRequests, errRateLimited,
-					"too many failed authentication attempts", withHeader("Retry-After", "1")))
+				s.writeAPIError(rw, r, s.lockoutError(ci))
 				return
 			}
 			rw.Header().Set("WWW-Authenticate", `Basic realm="StrangeQ Management"`)
@@ -198,12 +199,12 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			s.writeAPIError(rw, r, ae)
 			return
 		}
-		// AUTH-011: an ENTITY read requires at least one vhost permission for
+		// An ENTITY read requires at least one vhost permission for
 		// the vhost the request targets. Non-entity endpoints (health, whoami,
 		// overview, …) are governed by the capability gate alone. Built-in
 		// principals (p.User == nil) hold a synthesized full permission.
 		if isEntityReadRoute(m) {
-			// FR-CONV-003/D-1: a route that captures a {vhost} accepts only
+			// A route that captures a {vhost} accepts only
 			// the decoded "/". The vhost EXISTENCE check runs before the
 			// resource gate so an unknown vhost is 404 "unknown vhost" (what
 			// the handler itself would answer), not the 403 the resource gate
@@ -224,7 +225,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// A cookie-authenticated response varies on the Cookie header, exactly
-		// as a Basic-authenticated one varies on Authorization (SEC-020).
+		// as a Basic-authenticated one varies on Authorization.
 		if p.ViaCookie {
 			addVary(h, "Cookie")
 		}
@@ -232,7 +233,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		r = r.WithContext(withClient(r.Context(), s.resolveClient(r)))
 	}
 
-	// Dispatch with panic isolation (NFR-020).
+	// Dispatch with panic isolation.
 	s.dispatch(rw, r, m)
 }
 
@@ -240,7 +241,7 @@ func (s *Server) dispatch(rw *responseRecorder, r *http.Request, m *route) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			s.panicCount.Add(1)
-			// OPS-060: the recovered panic is counted by bounded route
+			// The recovered panic is counted by bounded route
 			// TEMPLATE, never the raw path. The label domain is the router's
 			// pattern set. A no-op when management metrics are disabled.
 			s.sink.ManagementPanic(m.pattern)
@@ -254,8 +255,8 @@ func (s *Server) dispatch(rw *responseRecorder, r *http.Request, m *route) {
 	m.handler(rw, r)
 }
 
-// csrfGate enforces SEC-020…024 for cookie-authenticated state-changing
-// requests. A Basic-authenticated mutation is exempt (SEC-024).
+// csrfGate enforces CSRF protection for cookie-authenticated state-changing
+// requests. A Basic-authenticated mutation is exempt.
 func (s *Server) csrfGate(r *http.Request, p *Principal) *apiError {
 	if p == nil {
 		return nil
@@ -308,8 +309,7 @@ func originHost(origin string) string {
 	return o
 }
 
-// applySecurityHeaders sets the CSP/anti-sniff/anti-framing headers
-// (SEC-031/032/035).
+// applySecurityHeaders sets the CSP/anti-sniff/anti-framing headers.
 func applySecurityHeaders(h http.Header) {
 	h.Set("Content-Security-Policy", cspPolicy)
 	h.Set("X-Content-Type-Options", "nosniff")
@@ -349,7 +349,7 @@ func (s *Server) corsAllows(origin string) bool {
 }
 
 // serveUI serves the injected UI handler, or a minimal placeholder when none
-// was injected (the management package never embeds the UI; spec 02 owns it).
+// was injected (the management package never embeds the UI).
 func (s *Server) serveUI(w *responseRecorder, r *http.Request, reqID string) {
 	h := w.Header()
 	h.Set("X-Request-Id", reqID)
@@ -454,7 +454,7 @@ func (s *Server) writeAPIError(w http.ResponseWriter, r *http.Request, e *apiErr
 	status := e.status
 	reason := e.reason
 	if status == http.StatusInternalServerError {
-		// Only a genuine 500 is scrubbed to a generic reason (SEC-072). A 501
+		// Only a genuine 500 is scrubbed to a generic reason. A 501
 		// keeps the subsystem text and a 503 keeps the backpressure text: both
 		// are actionable and reveal nothing the handler did not already state.
 		reason = "internal error"
@@ -474,7 +474,7 @@ func (s *Server) writeAPIError(w http.ResponseWriter, r *http.Request, e *apiErr
 }
 
 // readBodyLimited reads the request body up to limit bytes, returning 413 when
-// it is exceeded (SEC-065).
+// it is exceeded.
 func (s *Server) readBodyLimited(r *http.Request, limit int) ([]byte, *apiError) {
 	if limit <= 0 {
 		limit = 2 << 20
@@ -497,21 +497,36 @@ func (s *Server) preRoutingBodyLimit() int {
 	return limit
 }
 
-// counterWindow is a fixed-window per-key counter (SEC-067/068/069).
+// counterWindow is a fixed-window per-key counter. Each key's window starts at
+// its own first request, so one busy key never shortens or extends another's.
 type counterWindow struct {
-	mu     sync.Mutex
-	limit  int
-	window time.Duration
-	now    func() time.Time
-	counts map[string]int
-	start  time.Time
+	mu        sync.Mutex
+	limit     int
+	window    time.Duration
+	now       func() time.Time
+	entries   map[string]windowEntry
+	lastSweep time.Time
+}
+
+type windowEntry struct {
+	start time.Time
+	count int
 }
 
 func newCounterWindow(window time.Duration, limit int, now func() time.Time) *counterWindow {
 	if now == nil {
 		now = time.Now
 	}
-	return &counterWindow{limit: limit, window: window, now: now, counts: make(map[string]int)}
+	return &counterWindow{limit: limit, window: window, now: now, entries: make(map[string]windowEntry)}
+}
+
+// live returns key's entry when its window is still open. The caller holds mu.
+func (c *counterWindow) live(key string, now time.Time) (windowEntry, bool) {
+	e, ok := c.entries[key]
+	if !ok || now.Sub(e.start) >= c.window {
+		return windowEntry{}, false
+	}
+	return e, true
 }
 
 // allow reports whether a request under key is within the limit. limit <= 0
@@ -523,19 +538,58 @@ func (c *counterWindow) allow(key string) bool {
 	now := c.now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.start.IsZero() || now.Sub(c.start) >= c.window {
-		c.start = now
-		c.counts = make(map[string]int)
+	if now.Sub(c.lastSweep) >= c.window {
+		for k, e := range c.entries {
+			if now.Sub(e.start) >= c.window {
+				delete(c.entries, k)
+			}
+		}
+		c.lastSweep = now
 	}
-	if c.counts[key] >= c.limit {
+	e, ok := c.live(key, now)
+	if !ok {
+		e = windowEntry{start: now}
+	}
+	if e.count >= c.limit {
 		return false
 	}
-	c.counts[key]++
+	e.count++
+	c.entries[key] = e
 	return true
 }
 
-// peek reports the remaining allowance and the seconds until the current
-// fixed window resets, WITHOUT consuming anything. It is used to emit the
+// exhausted reports whether key has already used its whole allowance in its
+// current window, without consuming anything.
+func (c *counterWindow) exhausted(key string) bool {
+	if c == nil || c.limit <= 0 {
+		return false
+	}
+	now := c.now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.live(key, now)
+	return ok && e.count >= c.limit
+}
+
+// retryAfterSeconds is the whole seconds until key's window ends, rounded up
+// and never below 1, for a Retry-After header.
+func (c *counterWindow) retryAfterSeconds(key string) int {
+	if c == nil {
+		return 1
+	}
+	now := c.now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.live(key, now)
+	if !ok {
+		return 1
+	}
+	left := c.window - now.Sub(e.start)
+	return max(1, int((left+time.Second-1)/time.Second))
+}
+
+// peek reports the remaining allowance and the seconds until key's current
+// window resets, WITHOUT consuming anything. It is used to emit the
 // X-RateLimit-* advisory headers after allow() has run.
 func (c *counterWindow) peek(key string) (remaining, resetSeconds int) {
 	if c == nil || c.limit <= 0 {
@@ -544,17 +598,12 @@ func (c *counterWindow) peek(key string) (remaining, resetSeconds int) {
 	now := c.now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.start.IsZero() || now.Sub(c.start) >= c.window {
+	e, ok := c.live(key, now)
+	if !ok {
 		return c.limit, int(c.window.Seconds())
 	}
-	remaining = c.limit - c.counts[key]
-	if remaining < 0 {
-		remaining = 0
-	}
-	resetSeconds = int((c.window - now.Sub(c.start)).Seconds())
-	if resetSeconds < 0 {
-		resetSeconds = 0
-	}
+	remaining = max(0, c.limit-e.count)
+	resetSeconds = max(0, int((c.window - now.Sub(e.start)).Seconds()))
 	return remaining, resetSeconds
 }
 
@@ -590,8 +639,8 @@ func parseProxyEntry(entry string) (netip.Prefix, error) {
 
 // --- audit ---
 
-// auditRecord is the structured record emitted for every mutation
-// (SEC-080/082). Attacker-controlled fields are sanitised before they are
+// auditRecord is the structured record emitted for every mutation.
+// Attacker-controlled fields are sanitised before they are
 // written.
 type auditRecord struct {
 	Timestamp string
@@ -607,7 +656,7 @@ type auditRecord struct {
 }
 
 // auditSink writes audit records. The production sink is the broker logger; a
-// test may inject a sink that fails to exercise SEC-084.
+// test may inject a sink that fails to exercise the fail-closed audit path.
 type auditSink interface {
 	Write(auditRecord, bool) error
 }
@@ -640,7 +689,7 @@ func (l loggerAuditSink) Write(a auditRecord, denied bool) error {
 
 // audit records one mutation. destructive records must be durable before the
 // request succeeds: a failing sink returns 503 for them, while a
-// non-destructive failure only increments the dropped counter (SEC-084).
+// non-destructive failure only increments the dropped counter.
 //
 // kind is the entity kind ("queue"), action the verb ("delete"), detail the
 // target (the resource name, already attacker-controlled and sanitised here).
@@ -685,7 +734,7 @@ func (s *Server) auditMutation(r *http.Request, kind, target, action string, sta
 }
 
 // auditDestructive records a destructive mutation BEFORE it happens; a failed
-// write returns a 503 so the mutation does not proceed unaudited (SEC-084).
+// write returns a 503 so the mutation does not proceed unaudited.
 func (s *Server) auditDestructive(r *http.Request, kind, target, action string, status int) *apiError {
 	return s.audit(r, kind, action, target, status, true)
 }

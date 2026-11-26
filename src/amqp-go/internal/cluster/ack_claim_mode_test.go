@@ -56,7 +56,7 @@ func TestAckAndClaimModeFencesExistingJournalAndIncompatiblePeers(t *testing.T) 
 
 func enableAckAndClaimForTest(t *testing.T, cfg *Config) {
 	t.Helper()
-	// Decode the option by name so the fixture also exercises the old Node
-	// entry point before the option is added to Config.
+	// Decode the option by name so the fixture does not depend on how Config
+	// exposes it.
 	require.NoError(t, json.Unmarshal([]byte(`{"ExperimentalAckAndClaim":true}`), cfg))
 }

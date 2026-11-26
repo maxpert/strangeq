@@ -54,8 +54,8 @@ func declareFanout(t testing.TB, b *StorageBroker, exch string, queues []string)
 	}
 }
 
-// TestSharedBody_FanoutWritesBodyOnce (spec test #1): a durable fan-out to K
-// queues via PublishMessageAsyncConfirm writes exactly ONE BodyBlock + K
+// TestSharedBody_FanoutWritesBodyOnce checks that a durable fan-out to K
+// queues via PublishMessageAsyncConfirm writes exactly one BodyBlock + K
 // reference records (one body copy on disk), fires the confirm once, and makes
 // every queue's copy visible with the correct body.
 func TestSharedBody_FanoutWritesBodyOnce(t *testing.T) {
@@ -100,8 +100,8 @@ func TestSharedBody_FanoutWritesBodyOnce(t *testing.T) {
 	}
 }
 
-// TestSharedBody_FanoutBelowThresholdInlined (spec test #8, broker layer): a
-// small-body fan-out stays per-queue inline (size gate) — no BodyBlock.
+// TestSharedBody_FanoutBelowThresholdInlined (broker layer): a
+// small-body fan-out stays per-queue inline (size gate) and emits no BodyBlock.
 func TestSharedBody_FanoutBelowThresholdInlined(t *testing.T) {
 	b, _, dataDir, cleanup := createSharedBodyBroker(t)
 	defer cleanup()
@@ -133,9 +133,9 @@ func TestSharedBody_FanoutBelowThresholdInlined(t *testing.T) {
 	}
 }
 
-// TestSharedBody_SingleQueueDurableNotShared (spec test #7, broker layer): a
-// single-queue durable publish (N==1) never takes the shared path — the WAL
-// record is inline and NO BodyBlock is emitted (the winning durable cells).
+// TestSharedBody_SingleQueueDurableNotShared (broker layer): a
+// single-queue durable publish (N==1) never takes the shared path: the WAL
+// record is inline and no BodyBlock is emitted.
 func TestSharedBody_SingleQueueDurableNotShared(t *testing.T) {
 	b, _, dataDir, cleanup := createSharedBodyBroker(t)
 	defer cleanup()

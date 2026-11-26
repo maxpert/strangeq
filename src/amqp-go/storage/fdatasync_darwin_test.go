@@ -11,20 +11,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// D1 (F3/F4 root cause, 2026-11-03). On darwin os.File.Sync reaches
-// fcntl(F_FULLFSYNC) through runtime.fcntl — a bare libcCall with NO
-// entersyscall — so the flushing goroutine keeps its P for the whole 5–20 ms
-// flush and every GC stop-the-world waits for it. fdatasyncFile issues the SAME
-// barrier through x/sys/unix, which enters the syscall.
+// On darwin os.File.Sync reaches fcntl(F_FULLFSYNC) through runtime.fcntl, a
+// bare libcCall with no entersyscall, so the flushing goroutine keeps its P for
+// the whole 5-20 ms flush and every GC stop-the-world waits for it.
+// fdatasyncFile issues the same barrier through x/sys/unix, which enters the
+// syscall.
 //
-// A UNIT TEST CANNOT PROVE PREEMPTIBILITY. Preemptibility is a property of the
+// A unit test cannot prove preemptibility. Preemptibility is a property of the
 // calling goroutine's runtime state (does it hand its P off?) and of the Go
-// scheduler's stop-the-world machinery — not of any return value this package
-// can observe. What these tests CAN prove is (a) the barrier still succeeds on a
+// scheduler's stop-the-world machinery, not of any return value this package
+// can observe. What these tests can prove is (a) the barrier still succeeds on a
 // real file, (b) the error path is sane, and (c) the directory fsync is wired to
-// the new call. The ACCEPTANCE EVIDENCE is the execution trace:
-// `tools/stwstat` over an F3 fsync profile must show the long STWs
-// (≥ 0.5 ms; 22.5 % of wall before the fix) collapse to ~0. The lead re-runs it.
+// the new call. The acceptance evidence is the execution trace:
+// `tools/stwstat` over a durable-publish fsync profile must show the long STWs
+// (>= 0.5 ms; 22.5 % of wall with the full flush) collapse to ~0.
 
 // TestFdatasyncFile_Darwin checks the barrier's success and error paths.
 func TestFdatasyncFile_Darwin(t *testing.T) {

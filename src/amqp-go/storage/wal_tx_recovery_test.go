@@ -13,17 +13,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestWALRecovery_LargeBodyCrashBitIdentity is STAGE A test A4, the HEADLINE
-// durability guard for the in-place / reused-buffer serializer. It writes 500
+// TestWALRecovery_LargeBodyCrashBitIdentity is the main durability guard for the
+// in-place / reused-buffer serializer. It writes 500
 // distinct 64KB durable messages through the real async group-commit writer,
-// waits for every completion (⇒ each is fsynced), then simulates a CRASH: it
-// opens a SECOND WAL manager over the same directory and recovers WITHOUT ever
+// waits for every completion (⇒ each is fsynced), then simulates a crash: it
+// opens a second WAL manager over the same directory and recovers without ever
 // running the first manager's clean-shutdown path (no Close-time flush). Every
-// recovered body must be BIT-IDENTICAL to what was written.
+// recovered body must be bit-identical to what was written.
 //
 // This is the end-to-end proof that grow-in-place serialization onto a single
-// reused batch buffer — with record-relative CRC/length backpatch and buf[:0]
-// reset between flushes — writes exactly the same durable bytes as the legacy
+// reused batch buffer, with record-relative CRC/length backpatch and buf[:0]
+// reset between flushes, writes exactly the same durable bytes as the legacy
 // per-record single-allocation path. A backpatch-offset bug, a stale-capacity
 // reuse bug, or a body-copy bug would surface here as a mismatched body.
 func TestWALRecovery_LargeBodyCrashBitIdentity(t *testing.T) {
@@ -73,7 +73,7 @@ func TestWALRecovery_LargeBodyCrashBitIdentity(t *testing.T) {
 	}
 
 	// Simulate crash: a fresh manager reads the on-disk WAL. wm is intentionally
-	// NOT closed first (no clean shutdown flush was relied upon; the data is
+	// not closed first (no clean shutdown flush was relied upon; the data is
 	// durable purely from the per-batch group-commit fsync above).
 	wm2, err := NewWALManager(dir)
 	require.NoError(t, err)
@@ -99,23 +99,23 @@ func TestWALRecovery_LargeBodyCrashBitIdentity(t *testing.T) {
 	}
 }
 
-// TestWALRecovery_IgnoresUncommittedTransaction is the SQ-8 recovery-atomicity
+// TestWALRecovery_IgnoresUncommittedTransaction is the recovery-atomicity
 // test. It crafts a WAL file that contains one fully-committed transaction
 // (Begin, a message, Commit) followed by a second transaction that was
-// interrupted mid-flight — a Begin and a message record but NO Commit marker,
+// interrupted mid-flight (a Begin and a message record but no Commit marker),
 // exactly the on-disk state left by a crash between a transaction's operations
 // being written and its commit becoming durable (or a torn tail that lost the
 // commit marker).
 //
-// Recovery must apply the committed transaction and DISCARD the uncommitted one.
+// Recovery must apply the committed transaction and discard the uncommitted one.
 //
-// Pre-fix there were no transaction-boundary markers and no per-record type tag:
-// every durable message record in the WAL was recovered unconditionally (the WAL
-// ack bitmap is not persisted, so on restart all still-present messages are
-// replayed). An uncommitted transaction's message would therefore have been
-// recovered and applied — the advertised all-or-nothing semantics were violated
-// across a crash. With v2 markers the scanner buffers records after a Begin and
-// only emits them on a matching Commit, so a Begin-without-Commit is dropped.
+// Without transaction-boundary markers and a per-record type tag, every durable
+// message record in the WAL would be recovered unconditionally (the WAL ack
+// bitmap is not persisted, so on restart all still-present messages are
+// replayed). An uncommitted transaction's message would then be recovered and
+// applied, violating the advertised all-or-nothing semantics across a crash.
+// With the markers the scanner buffers records after a Begin and only emits
+// them on a matching Commit, so a Begin-without-Commit is dropped.
 func TestWALRecovery_IgnoresUncommittedTransaction(t *testing.T) {
 	dir := t.TempDir()
 

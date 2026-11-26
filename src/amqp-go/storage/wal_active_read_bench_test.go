@@ -1,10 +1,10 @@
 package storage
 
-// Focused N1 benchmark: the cold read of a record in the ACTIVE WAL file, with
+// Focused benchmark: the cold read of a record in the active WAL file, with
 // and without a committer driving durable (fsynced) group commits on another
-// queue. It is deliberately narrow — it profiles readMessage against
-// commitBatch, it does not measure end-to-end broker throughput (that is the
-// owner's load matrix).
+// queue. It is deliberately narrow: it profiles readMessage against
+// commitBatch and does not measure end-to-end broker throughput (the load
+// benchmarks do that).
 //
 // Run with a CPU profile of the read path:
 //
@@ -12,7 +12,7 @@ package storage
 //	    -benchtime 3s -cpuprofile cpu.prof
 //	go tool pprof -top cpu.prof
 //
-// The writers perform REAL durable WAL writes (their own fdatasync/F_FULLFSYNC);
+// The writers perform real durable WAL writes (their own fdatasync/F_FULLFSYNC);
 // there is no synthetic load goroutine.
 
 import (
@@ -30,7 +30,7 @@ const (
 	activeReadWriterQueue = "active.read.writer"
 )
 
-// benchActiveReadFixture pre-writes records that stay in the ACTIVE file (a
+// benchActiveReadFixture pre-writes records that stay in the active file (a
 // huge FileSize keeps the whole benchmark in file 1) and returns the manager.
 func benchActiveReadFixture(b *testing.B, preWritten int) (*WALManager, uint64) {
 	b.Helper()

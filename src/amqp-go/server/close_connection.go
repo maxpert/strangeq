@@ -21,7 +21,7 @@ var ErrConnectionNotFound = errors.New("connection not found")
 // nil. It takes only Server.Mutex.RLock to look the connection up and never a
 // forbidden lock. Unknown id => ErrConnectionNotFound.
 //
-// It reuses the existing failConnection handshake (spec mgmt-04 §2.1): the
+// It reuses the existing failConnection handshake: the
 // frame write is bounded by writeTimeout, and the close-ok wait by
 // closeOKTimeout (3 s), after which the socket is force-closed. No goroutine is
 // spawned.
@@ -45,7 +45,7 @@ func (s *Server) CloseConnection(id, reason string) error {
 	}
 
 	// No runtime (a bare/test connection that never reached handleConnection):
-	// fall back to the force path, preserving the pre-BOB-5 behaviour. failConnection's
+	// fall back to the force path, preserving the earlier behaviour. failConnection's
 	// CAS does not exist here, so guard on the connection's own Closed atomic.
 	if conn.Closed.CompareAndSwap(false, true) {
 		if conn.Conn != nil {
@@ -62,8 +62,8 @@ func (s *Server) CloseConnection(id, reason string) error {
 // sanitizeCloseReason strips ASCII control characters (\x00-\x1f, \x7f,
 // including CR/LF) and truncates to at most 255 bytes on a UTF-8 boundary. The
 // connection.close reply-text is a shortstr (protocol/methods.go), so an
-// unsanitised operator reason could otherwise split a frame or inject a header
-// (SEC-085). An empty reason is legal and returns "".
+// unsanitised operator reason could otherwise split a frame or inject a header.
+// An empty reason is legal and returns "".
 func sanitizeCloseReason(reason string) string {
 	// 255 is the maximum shortstr payload AMQP can carry in one length byte.
 	const max = 255

@@ -29,9 +29,9 @@ func barrierSyncFileSite(f *os.File, _ string) error {
 }
 
 // ConfirmFenceOrdersOnly reports whether the crash_model: barrier confirm
-// primitive is a genuine ORDERING-ONLY fence (an fsync plus an ordering
-// barrier, WITHOUT a drive write-cache flush). Linux has no cheaper ordered
+// primitive is a genuine ordering-only fence (an fsync plus an ordering
+// barrier, without a drive write-cache flush). Linux has no cheaper ordered
 // primitive than fdatasync(2), and on a volatile-cache device fdatasync
-// already flushes the drive cache — so the barrier IS a full flush here and
+// already flushes the drive cache, so the barrier is a full flush here and
 // this is false, not true.
 const ConfirmFenceOrdersOnly = false

@@ -13,22 +13,22 @@ import (
 	"github.com/maxpert/amqp-go/protocol"
 )
 
-// This file pins WS4 review finding 2: the DATA-006 `state=="closing"` IS
+// This file pins that `state=="closing"` IS
 // observable over HTTP. A bogus basic.ack (60.80) is diverted to the ack
 // processor, whose handleFrameError(..., onProcessor=false) classification
 // marks the channel closing WITHOUT tearing it down; the channel stays in
 // conn.Channels until the client's channel.close-ok, so GET /api/channels must
 // report it as `closing` in that window.
 
-// b2RawConn is a minimal raw AMQP 0-9-1 client (the management package has no
+// rawRawConn is a minimal raw AMQP 0-9-1 client (the management package has no
 // raw helper of its own; the server package's is test-local to that package).
-type b2RawConn struct {
+type rawRawConn struct {
 	t *testing.T
 	c net.Conn
 	r *bufio.Reader
 }
 
-func (r *b2RawConn) send(ch, class, method uint16, args []byte) {
+func (r *rawRawConn) send(ch, class, method uint16, args []byte) {
 	r.t.Helper()
 	frame := protocol.EncodeMethodFrameForChannel(ch, class, method, args)
 	if err := protocol.WriteFrame(r.c, frame); err != nil {
@@ -37,7 +37,7 @@ func (r *b2RawConn) send(ch, class, method uint16, args []byte) {
 }
 
 // readMethod reads frames (skipping heartbeats) until a method frame arrives.
-func (r *b2RawConn) readMethod() (ch, class, method uint16, payload []byte) {
+func (r *rawRawConn) readMethod() (ch, class, method uint16, payload []byte) {
 	r.t.Helper()
 	if err := r.c.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
 		r.t.Fatalf("set deadline: %v", err)
@@ -57,14 +57,14 @@ func (r *b2RawConn) readMethod() (ch, class, method uint16, payload []byte) {
 	}
 }
 
-func (r *b2RawConn) handshake() {
+func (r *rawRawConn) handshake() {
 	r.t.Helper()
 	r.handshakeAs("guest", "guest")
 }
 
 // handshakeAs runs the same happy-path handshake with explicit SASL PLAIN
 // credentials, so a test can authenticate against an auth-enabled server.
-func (r *b2RawConn) handshakeAs(user, pass string) {
+func (r *rawRawConn) handshakeAs(user, pass string) {
 	r.t.Helper()
 	if _, err := r.c.Write([]byte("AMQP\x00\x00\x09\x01")); err != nil {
 		r.t.Fatalf("write protocol header: %v", err)
@@ -107,7 +107,7 @@ func (r *b2RawConn) handshakeAs(user, pass string) {
 	}
 }
 
-func (r *b2RawConn) openChannel(ch uint16) {
+func (r *rawRawConn) openChannel(ch uint16) {
 	r.t.Helper()
 	r.send(ch, 20, 10, []byte{})
 	gotCh, cls, mth, _ := r.readMethod()
@@ -139,7 +139,7 @@ func TestChannels_StateClosingOverHTTP(t *testing.T) {
 		t.Fatalf("dial %s: %v", addr, err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	raw := &b2RawConn{t: t, c: conn, r: bufio.NewReader(conn)}
+	raw := &rawRawConn{t: t, c: conn, r: bufio.NewReader(conn)}
 	raw.handshake()
 	raw.openChannel(1)
 

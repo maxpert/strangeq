@@ -23,8 +23,8 @@ func newAuthServerWithFile(t *testing.T) *Server {
 	return srv
 }
 
-// TestHandleConnectionStartOK_RecordsMechanismOnSuccess: a validated PLAIN
-// start-ok records the mechanism that authenticated.
+// TestHandleConnectionStartOK_RecordsMechanismOnSuccess checks that a validated PLAIN start-ok
+// records the mechanism that authenticated.
 func TestHandleConnectionStartOK_RecordsMechanismOnSuccess(t *testing.T) {
 	srv := newAuthServerWithFile(t)
 	conn := newLoopbackPipeConn(t)
@@ -40,8 +40,8 @@ func TestHandleConnectionStartOK_RecordsMechanismOnSuccess(t *testing.T) {
 	}
 }
 
-// TestHandleConnectionStartOK_MechanismEmptyOnFailure: a refused credential
-// must not leave a mechanism behind.
+// TestHandleConnectionStartOK_MechanismEmptyOnFailure checks that a refused credential must not
+// leave a mechanism behind.
 func TestHandleConnectionStartOK_MechanismEmptyOnFailure(t *testing.T) {
 	srv := newAuthServerWithFile(t)
 	conn := newLoopbackPipeConn(t)
@@ -54,8 +54,8 @@ func TestHandleConnectionStartOK_MechanismEmptyOnFailure(t *testing.T) {
 	}
 }
 
-// TestHandleConnectionStartOK_MechanismEmptyOnUnsupportedMechanism: EXTERNAL is
-// not registered, so the connection is refused and nothing is recorded.
+// TestHandleConnectionStartOK_MechanismEmptyOnUnsupportedMechanism checks that an unsupported
+// mechanism (EXTERNAL, which is not registered) gets the connection refused and nothing recorded.
 func TestHandleConnectionStartOK_MechanismEmptyOnUnsupportedMechanism(t *testing.T) {
 	srv := newAuthServerWithFile(t)
 	conn := newLoopbackPipeConn(t)
@@ -68,9 +68,9 @@ func TestHandleConnectionStartOK_MechanismEmptyOnUnsupportedMechanism(t *testing
 	}
 }
 
-// TestHandleConnectionStartOK_MechanismEmptyWhenAuthDisabled: with authentication
-// disabled the server never performs SASL, so the offered mechanism is not a
-// validated one and must not be reported.
+// TestHandleConnectionStartOK_MechanismEmptyWhenAuthDisabled checks that, with authentication
+// disabled the server never performs SASL, so the offered mechanism is not a validated one and must
+// not be reported.
 func TestHandleConnectionStartOK_MechanismEmptyWhenAuthDisabled(t *testing.T) {
 	cfg := newAuthTestConfig(t)
 	srv, err := NewServerBuilder().WithConfig(cfg).Build()

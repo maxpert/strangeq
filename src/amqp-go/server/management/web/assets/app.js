@@ -181,7 +181,7 @@
   }
 
   /* capabilityStatus derives a distinct status from the capability value: a
-   * boolean, an empty list (honest-empty), or an explicit 501 marker (F7). */
+   * boolean, an empty list (honest-empty), or an explicit 501 marker. */
   function capabilityStatus(value) {
     if (value === true) return { label: "supported", kind: "" };
     if (value === false) return { label: "blocked", kind: "warn" };
@@ -210,7 +210,7 @@
 
   /* authMechanismCell renders the SASL mechanism that authenticated the
    * connection. It is truthful only when a mechanism actually authenticated, so
-   * an empty/absent value renders the em-dash convention — never a guess. */
+   * an empty/absent value renders the em-dash convention, never a guess. */
   function authMechanismCell(v) {
     if (isNull(v) || v === "") return dash("no SASL mechanism");
     return h("span", { text: String(v) });
@@ -255,7 +255,7 @@
     /* Caller-supplied headers (for example the X-Reason on a graceful
      * connection.close). Applied first, then any case-insensitive
      * x-csrf-token is dropped before the canonical token is set, so a
-     * caller-supplied value can never displace or fake it — even when there
+     * caller-supplied value can never displace or fake it, even when there
      * is no session token yet. */
     if (opts.headers && typeof opts.headers === "object") {
       Object.keys(opts.headers).forEach(function (hk) {
@@ -316,9 +316,9 @@
   }
 
   /* The session response returns the CSRF token in memory, but a reload leaves
-   * only cookies. Spec 01 §5.3 deliberately mirrors the token into the
-   * non-HttpOnly SQ_CSRF cookie so a reloaded SPA can resume mutating without a
-   * new login; SQ_SESSION stays HttpOnly and is never read here. */
+   * only cookies. The token is deliberately mirrored into the non-HttpOnly
+   * SQ_CSRF cookie so a reloaded page can keep making changes without a new
+   * login. SQ_SESSION stays HttpOnly and is never read here. */
   function readCSRFCookie() {
     var parts = String(document.cookie || "").split(";");
     for (var i = 0; i < parts.length; i++) {
@@ -361,7 +361,7 @@
 
   /* bindingsPath is the canonical binding resource: an exchange source, a
    * queue or exchange destination, and (for a delete) the synthesised
-   * properties_key. dtype is "q" or "e" (FR-API-091/093). */
+   * properties_key. dtype is "q" or "e". */
   function bindingsPath(vhost, source, dtype, destination, props) {
     var p = API + "/bindings/" + vhostPath(vhost) + "/e/" + encodeURIComponent(source) +
       "/" + dtype + "/" + encodeURIComponent(destination);
@@ -430,7 +430,7 @@
   function permissionDenied(data) {
     return h("div", { class: "notice permission", role: "alert" }, [
       h("h2", { text: "Permission denied" }),
-      h("p", { text: "Your principal does not hold the capability required for this screen." }),
+      h("p", { text: "Your user doesn't have permission for this screen." }),
       h("p", { class: "reason", text: errorDetail(data) })
     ]);
   }
@@ -438,7 +438,7 @@
   function capabilityNotice(data, title) {
     return h("div", { class: "notice", role: "note" }, [
       h("h2", { text: title || "Not implemented by StrangeQ" }),
-      h("p", { text: "This capability is not implemented; the API reported a typed not-implemented response." }),
+      h("p", { text: "StrangeQ doesn't implement this (the API returned 501)." }),
       h("p", { class: "reason", text: errorDetail(data) })
     ]);
   }
@@ -652,7 +652,7 @@
 
   /* pagination renders the shared page controls for a list ENVELOPE. A bare
    * array is not paged: it renders a read-only count with no page controls and
-   * never invents a page number (round-2 #2). An envelope whose total_count is
+   * never invents a page number. An envelope whose total_count is
    * missing renders an em-dash and "unknown", never a fabricated 0. */
   function pagination(data, route) {
     var items = itemsOf(data);
@@ -826,7 +826,7 @@
       banner.hidden = false;
       banner.dataset.kind = "danger";
       var discarded = isNull(state.degraded.discarded_artifacts) ? DASH : String(state.degraded.discarded_artifacts);
-      banner.textContent = "broker booted degraded; " + discarded + " artifacts discarded";
+      banner.textContent = "Broker started degraded: " + discarded + " unrecoverable files were discarded at boot";
       return;
     }
     banner.hidden = true;
@@ -862,7 +862,7 @@
     label.textContent = parts.join(" \u00b7 ");
   }
 
-  /* The retry ladder is fixed at 2/4/8/30 s (FR-UI-112), independent of the
+  /* The retry ladder is fixed at 2/4/8/30 s, independent of the
    * healthy refresh cadence, which is what sets the normal interval. */
   function backoffDelay(errCount) {
     var steps = [2000, 4000, 8000, MAX_BACKOFF_MS];
@@ -1304,7 +1304,7 @@
     ];
     return h("div", { class: "screen screen-connections" }, [
       h("div", { class: "page-head" }, [h("h1", { text: "Connections" })]),
-      h("p", { class: "null", text: "Entity data is global even if connection vhosts differ (D-1)." }),
+      h("p", { class: "null", text: "Entity data is global even if connection vhosts differ." }),
       tableToolbar(route, {
         sortKeys: CONNECTION_SORT_KEYS,
         filters: [
@@ -1334,7 +1334,7 @@
     return "capability unknown (not reported by this broker / lookup failed)";
   }
 
-  /* rowCloseButton is the S2 per-row close control; it is disabled, with a
+  /* rowCloseButton is the per-row close control; it is disabled, with a
    * tooltip, when the broker reports the capability is unsupported or unknown. */
   function rowCloseButton(conn) {
     var btn = h("button", { type: "button", class: "danger row-action", dataset: { cap: "close_connection" }, text: "Close" });
@@ -1398,7 +1398,7 @@
       h("nav", { class: "breadcrumb" }, [link("Connections", "/connections"), h("span", { text: " / " }), h("span", { text: name })]),
       h("div", { class: "page-head" }, [h("h1", { text: name }), h("span", { class: "spacer" }), copyLinkButton(), closeBtn]),
       props,
-      h("p", { class: "null", text: "Entity data is global even if connection vhosts differ (D-1)." }),
+      h("p", { class: "null", text: "Entity data is global even if connection vhosts differ." }),
       h("h2", { text: "Channels" }), channelsPanel
     ]);
   }
@@ -1539,7 +1539,7 @@
 
   var BINDING_SORT_KEYS = ["source", "vhost", "destination", "destination_type", "routing_key", "properties_key"];
 
-  /* bindingColumns is the shared DATA-012 projection. withActions adds the
+  /* bindingColumns is the shared binding projection. withActions adds the
    * per-row delete control used on the aggregate screen. */
   function bindingColumns(vhost, withActions) {
     var cols = [
@@ -1634,7 +1634,7 @@
   }
 
   /* exchangeBindingsPanel renders an exchange's bindings in both directions:
-   * as source and as destination (FR-API-057). */
+   * as source and as destination. */
   function exchangeBindingsPanel(vhost, name) {
     var wrap = h("div", { id: "exchange-bindings" });
     var off = state.capabilities && state.capabilities.bindings === false;
@@ -1670,7 +1670,7 @@
     if (route.params.name && !nodes.length) return notFound("/nodes", "Back to nodes");
     return h("div", { class: "screen screen-nodes" }, [
       h("div", { class: "page-head" }, [h("h1", { text: "Nodes" })]),
-      h("p", { class: "null", text: "single-node broker; no cluster (D-2)." }),
+      h("p", { class: "null", text: "Standalone broker. Cluster details appear here when the Raft journal engine runs." }),
       nodes.length ? tableBlock([
         { key: "name", label: "Name", render: function (r) { return h("span", { text: val(r.name) }); } },
         { key: "type", label: "Type", render: function (r) { return h("span", { text: val(r.type) }); } },
@@ -1873,7 +1873,7 @@
         }).catch(function () { perms.replaceChildren(errorState(null)); });
         return h("div", { class: "screen screen-users" }, [
           h("div", { class: "page-head" }, [h("h1", { text: "Users & Permissions" })]),
-          h("p", { class: "null", text: "Read-only. User and permission mutation controls are absent (BOB-6); no password hashes are ever returned." }),
+          h("p", { class: "null", text: "Read-only. Users and permissions can't be changed here, and password hashes are never returned." }),
           h("h2", { text: "Users" }), userBlock, pagination(r.data, route),
           h("h2", { text: "Permissions" }), perms
         ]);
@@ -1887,7 +1887,7 @@
         var items = itemsOf(r.data);
         return h("div", { class: "screen screen-permissions" }, [
           h("div", { class: "page-head" }, [h("h1", { text: "Permissions" })]),
-          h("p", { class: "null", text: "Read-only. Mutation controls are absent (BOB-6)." }),
+          h("p", { class: "null", text: "Read-only. Permissions can't be changed here." }),
           items.length ? tableBlock([
             { key: "user", label: "User", render: function (x) { return h("span", { text: val(x.user) }); } },
             { key: "vhost", label: "Vhost", render: function (x) { return h("span", { text: val(x.vhost) }); } },
@@ -1931,8 +1931,8 @@
   }
 
   /* renderDefinitionsOutcome renders the dry-run preview (would-be) or the real
-   * import result. The non-atomic disclosure and the "not supported (BOB-6)"
-   * user/permission note are always shown (FR-UI-092/FR-IA-082). */
+   * import result. The non-atomic disclosure and the "not supported"
+   * user/permission note are always shown. */
   function renderDefinitionsOutcome(doc, dryRun) {
     doc = doc || {};
     return h("div", { class: "fieldset", id: "definitions-result" }, [
@@ -1940,7 +1940,7 @@
       h("p", { class: "stat-partial", id: "definitions-atomic-status", text: "Non-atomic import: applied, skipped and failed are reported per entity; some entities may fail." }),
       definitionsTable("definitions-applied", dryRun ? "Applied (would-be)" : "Applied", doc.applied),
       definitionsTable("definitions-skipped", "Skipped", doc.skipped),
-      h("p", { class: "null", id: "definitions-bob6-note", text: "Not supported (BOB-6): users and permissions are always skipped." }),
+      h("p", { class: "null", id: "definitions-users-note", text: "Not supported: users and permissions are always skipped." }),
       definitionsTable("definitions-failed", "Failed", doc.failed)
     ]);
   }
@@ -2012,7 +2012,7 @@
       exportLink,
       h("h2", { text: "Import" }),
       h("p", { class: "null", id: "definitions-atomic-note", text: "This import is not atomic; entities are applied one at a time and some may fail." }),
-      h("p", { class: "null", text: "User and permission sections are not imported (BOB-6)." }),
+      h("p", { class: "null", text: "User and permission sections are not imported." }),
       h("div", { class: "form-row" }, [fileInput]),
       preview,
       confirmWrap
@@ -2028,17 +2028,17 @@
       state.capabilities = v.capabilities || state.capabilities;
       var caps = v.capabilities || {};
       var explanations = {
-        queue_message_totals: "queue unacked/total counts (BOB-1)",
+        queue_message_totals: "queue unacked/total counts",
         channels: "channel listing with prefetch_count/transactional/state",
         bindings: "binding listing and create/delete",
         close_connection: "close a connection (connection.close 320 + reason)",
-        user_crud: "user create/update/delete (BOB-6)",
+        user_crud: "user create/update/delete",
         tag_capabilities: "tag-derived capability map",
-        consumer_counts: "consumer channel/connection/unacked (BOB-8)",
-        atomic_import: "atomic definitions import (BOB-10)",
-        message_rates: "message rate statistics (BOB-2)",
-        vhost_scoping: "multiple virtual hosts (BOB-9)",
-        coherent_snapshot: "one coherent entity snapshot (BOB-11)",
+        consumer_counts: "consumer channel/connection/unacked",
+        atomic_import: "atomic definitions import",
+        message_rates: "message rate statistics",
+        vhost_scoping: "multiple virtual hosts",
+        coherent_snapshot: "one coherent entity snapshot",
         unauthenticated: "unauthenticated access"
       };
       var keys = Object.keys(caps).length ? Object.keys(caps) : Object.keys(explanations);
@@ -2051,19 +2051,18 @@
         ]);
       });
       var divergences = [
-        ["D-1", "entity data is global; vhosts are not independent"],
-        ["D-2", "single-node broker; no cluster, no HA"],
-        ["D-3", "classic queues only; no quorum/stream/priority"],
-        ["DIV-bindings", "bindings list source/destination/destination_type/routing_key/properties_key; create/delete use /api/bindings/{vhost}/e/... with properties_key as the canonical delete key"],
-        ["DIV-close", "close connection sends connection.close 320 with the operator reason; the peer is force-closed only if it does not reply close-ok within 3 s"],
-        ["DIV-channel", "channel prefetch_count/transactional are real lock-free atomics; state=closing is observable only while the channel is still registered"],
-        ["DIV-channel-id", "GET /api/channels/{id} takes the canonical {connection}:{number} composite; a bare channel number is accepted only when it is unambiguous and is otherwise a deterministic 404 (tooling should use the composite form)"],
-        ["DIV-15", "unanswerable health checks return 501, not a fake 200"],
-        ["DIV-metrics-1", "two /metrics: on the telemetry listener /metrics is the unauthenticated Prometheus text; on the management listener /metrics is the SPA deep link. Different origins, different content"],
-        ["DIV-metrics-2", "/api/metrics is a StrangeQ extension with no RabbitMQ counterpart; the JSON {text} wrapper is ours"],
-        ["DIV-metrics-3", "a management Metrics-tab refresh increments promhttp_metric_handler_requests_total because ScrapeText uses the shared instrumented handler"],
-        ["DIV-metrics-4", "the raw /metrics link is absent when metricsUrl is unset (telemetry disabled or a wildcard bind); the in-SPA matrix is same-origin and still works"],
-        ["DIV-secure", "connection secure/ssl are derived from the transport (a *tls.Conn accepted socket), never from the SASL mechanism; auth_mechanism names the mechanism that authenticated and is empty when auth is disabled; SASL EXTERNAL is not accepted, so a non-TLS connection can never report secure=true"]
+        ["Vhosts", "entity data is global; vhosts are not independent"],
+        ["Topology", "Standalone engine is single node. The Raft journal engine runs as one node or a replicated cluster (see Nodes)."],
+        ["Queue types", "Classic semantics. On the Raft journal every queue is replicated; x-queue-type is accepted and ignored."],
+        ["Bindings", "bindings list source/destination/destination_type/routing_key/properties_key; create/delete use /api/bindings/{vhost}/e/... with properties_key as the canonical delete key"],
+        ["Close connection", "close connection sends connection.close 320 with the operator reason; the peer is force-closed only if it does not reply close-ok within 3 s"],
+        ["Channels", "channel prefetch_count/transactional are live values; state=closing is observable only while the channel is still registered"],
+        ["Channel id", "GET /api/channels/{id} takes the canonical {connection}:{number} composite; a bare channel number is accepted only when it is unambiguous and is otherwise a deterministic 404 (tooling should use the composite form)"],
+        ["Health checks", "unanswerable health checks return 501, not a fake 200"],
+        ["Metrics endpoints", "two /metrics: on the telemetry listener /metrics is the unauthenticated Prometheus text; on the management listener /metrics opens the Metrics screen. Different origins, different content"],
+        ["API metrics", "/api/metrics is a StrangeQ extension with no RabbitMQ counterpart; it returns the Prometheus text wrapped in JSON"],
+        ["Metrics link", "the raw /metrics link is absent when metricsUrl is unset (telemetry disabled or a wildcard bind); the Metrics screen is same-origin and still works"],
+        ["Secure connections", "`secure`/`ssl` reflect a TLS transport, not the SASL mechanism; auth_mechanism names the mechanism that authenticated and is empty when auth is disabled; SASL EXTERNAL is not accepted, so a non-TLS connection can never report secure=true"]
       ];
       container.replaceChildren(h("div", { class: "screen screen-about" }, [
         h("div", { class: "page-head" }, [h("h1", { text: "About / Capabilities" })]),
@@ -2082,13 +2081,13 @@
         ]),
         h("h2", { text: "Divergences from RabbitMQ" }),
         h("table", { class: "data-table", role: "grid" }, [
-          h("thead", null, [h("tr", null, [h("th", { text: "Id" }), h("th", { text: "Divergence" })])]),
+          h("thead", null, [h("tr", null, [h("th", { text: "Area" }), h("th", { text: "Divergence" })])]),
           h("tbody", null, divergences.map(function (d) {
             return h("tr", { role: "row" }, [h("td", { text: d[0] }), h("td", { text: d[1] })]);
           }))
         ]),
         h("h2", { text: "Not implemented (no nav entry)" }),
-        h("p", { text: "policies, operator policies, parameters, global parameters, feature flags, deprecated features, vhost limits, user limits, federation, shovels, plugins, runtime user/permission CRUD, clustering." })
+        h("p", { text: "policies, operator policies, parameters, global parameters, feature flags, deprecated features, vhost limits, user limits, federation, shovels, plugins, runtime user/permission CRUD." })
       ]));
     });
   }
@@ -2128,13 +2127,13 @@
   /* ------------------------------------------------------------- actions --- */
 
   /* validEntityName rejects an empty name or one containing whitespace, which
-   * the broker would refuse (S6 name validation). */
+   * the broker would refuse (name validation). */
   function validEntityName(name) {
     return name.length > 0 && !/\s/.test(name);
   }
 
   /* parseArguments turns "key=value" lines into an arguments object. Keys must
-   * start with "x-" (S8); a malformed line or a bad key returns {error} so the
+   * start with "x-"; a malformed line or a bad key returns {error} so the
    * caller can refuse locally instead of sending a doomed request. */
   function parseArguments(text) {
     var out = {};
@@ -2155,7 +2154,7 @@
   }
 
   /* parseJSONObject parses a textarea holding a JSON object, returning {} for
-   * empty input and null for malformed or non-object input (S7). */
+   * empty input and null for malformed or non-object input. */
   function parseJSONObject(text) {
     var t = String(text || "").trim();
     if (!t) return {};
@@ -2218,7 +2217,7 @@
       h("div", { class: "form-row" }, [h("label", { for: "declare-queue-durable", text: "Durable" }), durable]),
       h("div", { class: "form-row" }, [h("label", { for: "declare-queue-auto-delete", text: "Auto-delete" }), autoDelete]),
       h("div", { class: "form-row" }, [h("label", { for: "declare-queue-arguments", text: "Arguments" }), argsInput]),
-      h("p", { class: "null", text: "Only x-* argument keys are accepted. Supported: x-message-ttl, x-expires, x-dead-letter-exchange, x-dead-letter-routing-key, x-max-length, x-max-length-bytes and x-overflow. Priority and lazy queues are never available (D-3)." }),
+      h("p", { class: "null", text: "Only x-* argument keys are accepted. Supported: x-message-ttl, x-expires, x-dead-letter-exchange, x-dead-letter-routing-key, x-dead-letter-strategy, x-max-length, x-max-length-bytes and x-overflow. Priority and lazy queues aren't supported. On the Raft journal, TTL, expiry and length limits are refused." }),
       err
     ]);
     openModal({
@@ -2330,7 +2329,7 @@
   /* openCreateBinding declares a new binding. The destination type is the
    * API's destination_type ("queue"/"exchange"); the path letter ("q"/"e") is
    * derived through bindingDtype so create and delete share one mapping. The
-   * body carries the routing key and the x-* arguments (FR-API-091/092). */
+   * body carries the routing key and the x-* arguments. */
   function openCreateBinding(route, vhost, prefill) {
     prefill = prefill || {};
     var sourceInput = h("input", { type: "text", id: "binding-source", value: prefill.source || "", "aria-label": "Source exchange" });
@@ -2513,14 +2512,13 @@
 
   /* ----------------------------------------------------------- metrics ----- */
 
-  /* Hard caps (spec mgmt-07 §6.3): truthful truncation, never a partial matrix
-   * presented as complete. */
+  /* Hard caps: truncate visibly, never present a partial matrix as complete. */
   var METRICS_MAX_BYTES = 8 * 1024 * 1024;
   var METRICS_MAX_FAMILIES = 400;
   var METRICS_MAX_SERIES = 2000;
   var METRICS_MAX_SERIES_PER_FAMILY = 200;
 
-  /* Ordered prefix table (spec §4.3): first prefix match wins; anything left
+  /* Ordered prefix table: first prefix match wins; anything left
    * lands in "Other" so a new family is never dropped. */
   var METRIC_GROUPS = [
     ["Broker \u2014 connections", ["amqp_connections_", "amqp_connection_errors_"]],
@@ -2609,7 +2607,7 @@
     return { name: name, labels: labels, raw: raw, value: parseFloat(raw) };
   }
 
-  /* parseProm is a pure, dependency-free Prometheus text parser (spec §4). It
+  /* parseProm is a pure, dependency-free Prometheus text parser. It
    * has no DOM access and is exposed on window.SQ for the headless tests. */
   function parseProm(text) {
     var lines = String(text).split("\n");
@@ -2655,7 +2653,7 @@
     return { families: families, familyCount: families.length, totalSeries: totalSeries, bytes: String(text).length };
   }
 
-  /* Deterministic formatting (spec §4.2): no toLocaleString anywhere. */
+  /* Deterministic formatting: no toLocaleString anywhere. */
   function groupInt(n) {
     var v = Number(n);
     if (isNaN(v) || !isFinite(v)) return String(n);
@@ -2700,7 +2698,7 @@
     return Math.floor(s / 86400) + "d" + Math.floor((s % 86400) / 3600) + "h";
   }
 
-  /* The vital-stat tiles (spec §5.1), rendered in declaration order and grouped
+  /* The vital-stat tiles, rendered in declaration order and grouped
    * into three rows. Every tile is a selector evaluated against the parsed
    * text; nothing here is a literal metric value. */
   var VITALS = [
@@ -2838,7 +2836,7 @@
 
   /* evalTile returns {found, value}: found is false when the family is absent
    * or the arithmetic is undefined, so the tile renders an em-dash, never a
-   * fabricated zero or Infinity (spec §5.2). */
+   * fabricated zero or Infinity. */
   function evalTile(model, selText, ctx) {
     var sel = parseSelector(selText);
     if (!sel) return { found: false };
@@ -2858,13 +2856,13 @@
     if (matches === null) {
       /* The matcher itself is unusable (a malformed regex): the family is
        * present but no truthful value can be computed, so the tile stays
-       * unknown — never a fabricated present zero. */
+       * unknown, never a fabricated present zero. */
       return { found: false, invalid: true, pattern: sel.filter.value };
     }
     if (!matches.length) {
       /* The family IS emitted; the filter selects none of its series. Summed
        * over an empty set the aggregate is a defined zero, so a filtered sum
-       * renders a present 0 (ok) rather than an unknown dash — which is what
+       * renders a present 0 (ok) rather than an unknown dash, which is what
        * keeps a traffic-path-only counter truthful when the broker
        * pre-initializes the excluded sites. Any other selector, and an absent
        * family, stays unknown. */
@@ -3003,7 +3001,7 @@
     if (!hasAmqp) {
       el.className = "notice empty";
       el.dataset.severity = "unknown";
-      el.replaceChildren(h("p", { text: "the endpoint emitted no amqp_* families; there is nothing truthful to show." }));
+      el.replaceChildren(h("p", { text: "The metrics endpoint returned no amqp_* metrics, so there's nothing to show." }));
       return;
     }
     var bad = tiles.filter(function (t) { return t.state === "bad"; });
@@ -3017,7 +3015,7 @@
     if (warn.length) {
       el.className = "notice";
       el.dataset.severity = "warn";
-      el.replaceChildren(h("p", { text: warn.length + " vital signal(s) are noise-grade: " + warn.map(function (t) { return t.label; }).join(", ") }));
+      el.replaceChildren(h("p", { text: warn.length + " vital signal(s) to watch: " + warn.map(function (t) { return t.label; }).join(", ") }));
       return;
     }
     el.className = "notice empty";
@@ -3200,7 +3198,7 @@
       }
       if (r.status === 304) {
         /* A 304 is not a scrape: keep the recorded samples and the last
-         * computed tiles (spec §5.2). */
+         * computed tiles. */
         if (!state.metrics.tiles) {
           state.metrics.model = { families: [], familyCount: 0, totalSeries: 0, bytes: 0 };
           state.metrics.tiles = computeTiles(state.metrics.model, {}, {});

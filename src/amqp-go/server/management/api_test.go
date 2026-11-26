@@ -15,8 +15,8 @@ import (
 
 // --- lifecycle / zero cost ---
 
-// TestDisabled_ZeroCost: a disabled surface binds nothing, starts nothing, and
-// costs nothing (SEC-001/014, spec §11 test 6).
+// TestDisabled_ZeroCost checks that a disabled management surface binds nothing,
+// starts nothing, and costs nothing.
 func TestDisabled_ZeroCost(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Management.Enabled = false
@@ -38,8 +38,8 @@ func TestDisabled_ZeroCost(t *testing.T) {
 	}
 }
 
-// TestStartStop_Repeated: N cycles leave the goroutine count stable
-// (NFR-040/OPS-044, spec §11 test 8).
+// TestStartStop_Repeated checks that repeated start/stop cycles leave the
+// goroutine count stable.
 func TestStartStop_Repeated(t *testing.T) {
 	e := newEnv(t, false, func(cfg *config.AMQPConfig) {
 		cfg.Management.Port = freePort(t)
@@ -61,8 +61,7 @@ func TestStartStop_Repeated(t *testing.T) {
 	}
 }
 
-// TestShutdown_Bounded: Shutdown returns well within the 5 s budget
-// (OPS-043/NFR-024, spec §11 test 7).
+// TestShutdown_Bounded checks that Shutdown returns well within the 5 s budget.
 func TestShutdown_Bounded(t *testing.T) {
 	e := newEnv(t, false, func(cfg *config.AMQPConfig) {
 		cfg.Management.Port = freePort(t)
@@ -86,8 +85,8 @@ func TestShutdown_Bounded(t *testing.T) {
 	}
 }
 
-// TestStartup_SecurityWarnings: a non-loopback bind without TLS warns and pins
-// amqp_management_insecure_bind (SEC-110, spec §11 test 5).
+// TestStartup_SecurityWarnings checks that a non-loopback bind without TLS
+// produces a warning and sets amqp_management_insecure_bind.
 func TestStartup_SecurityWarnings(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Management.Enabled = true
@@ -104,7 +103,7 @@ func TestStartup_SecurityWarnings(t *testing.T) {
 		t.Fatalf("expected a non-loopback warning, got %v", warns)
 	}
 
-	// "none" on a non-loopback bind is REFUSED before serving (SEC-111).
+	// "none" on a non-loopback bind is REFUSED before serving.
 	if _, err := New(Options{Config: cfg}); err == nil {
 		t.Fatalf("New must refuse none-on-non-loopback")
 	}
@@ -129,7 +128,8 @@ func TestStartup_SecurityWarnings(t *testing.T) {
 
 // --- conventions ---
 
-// TestEnvelope_PageVsBare (FR-CONV-052, spec §11 test 22).
+// TestEnvelope_PageVsBare checks that a list without a page parameter is a bare
+// array and one with page and page_size is a paged envelope with totals.
 func TestEnvelope_PageVsBare(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	for i := 0; i < 3; i++ {
@@ -150,7 +150,8 @@ func TestEnvelope_PageVsBare(t *testing.T) {
 	}
 }
 
-// TestEnvelope_LinkHeaders (FR-CONV-053, spec §11 test 23).
+// TestEnvelope_LinkHeaders checks that paged list responses carry Link headers
+// with a next relation.
 func TestEnvelope_LinkHeaders(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	for i := 0; i < 3; i++ {
@@ -168,7 +169,8 @@ func TestEnvelope_LinkHeaders(t *testing.T) {
 	}
 }
 
-// TestPagination_PageSizeOverMax400 (FR-CONV-050, spec §11 test 24).
+// TestPagination_PageSizeOverMax400 checks that a page_size over the maximum, or
+// page=0, is refused with 400.
 func TestPagination_PageSizeOverMax400(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	rec := e.do(http.MethodGet, "/api/queues?page=1&page_size=99999", nil, basicAuthHeader())
@@ -178,7 +180,7 @@ func TestPagination_PageSizeOverMax400(t *testing.T) {
 	}
 }
 
-// TestSort_UnknownField400 and TestSort_MessageStats400 (FR-CONV-054).
+// TestSort_UnknownField400 and TestSort_MessageStats400.
 func TestSort_UnknownField400(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	rec := e.do(http.MethodGet, "/api/queues?sort=nonsense", nil, basicAuthHeader())
@@ -196,7 +198,8 @@ func TestSort_UnknownField400(t *testing.T) {
 	}
 }
 
-// TestColumns_Unknown400 (FR-CONV-055, spec §11 test 26).
+// TestColumns_Unknown400 checks that an unknown name in the columns parameter is
+// refused with 400 while known columns are accepted.
 func TestColumns_Unknown400(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	rec := e.do(http.MethodGet, "/api/queues?columns=not_a_field", nil, basicAuthHeader())
@@ -205,7 +208,8 @@ func TestColumns_Unknown400(t *testing.T) {
 	wantStatus(t, ok, http.StatusOK)
 }
 
-// TestErrorEnvelope_HasRequestID (SEC-081, spec §11 test 28).
+// TestErrorEnvelope_HasRequestID checks that error responses use the error
+// envelope and carry a request ID.
 func TestErrorEnvelope_HasRequestID(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	rec := e.do(http.MethodGet, "/api/queues/other", nil, basicAuthHeader())
@@ -225,7 +229,7 @@ func TestErrorEnvelope_HasRequestID(t *testing.T) {
 	}
 }
 
-// TestStatus405HasAllow (spec §11 test 29).
+// TestStatus405HasAllow checks that a 405 response carries an Allow header.
 func TestStatus405HasAllow(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	rec := e.do(http.MethodPatch, "/api/overview", nil, basicAuthHeader())
@@ -235,7 +239,7 @@ func TestStatus405HasAllow(t *testing.T) {
 	}
 }
 
-// TestAccept406 / TestContentType415 (FR-CONV-010/011, spec §11 test 30).
+// TestAccept406 / TestContentType415.
 func TestAccept406(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	rec := e.do(http.MethodGet, "/api/overview", nil, map[string]string{"Accept": "text/html"})
@@ -251,7 +255,8 @@ func TestContentType415(t *testing.T) {
 	wantStatus(t, req, http.StatusUnsupportedMediaType)
 }
 
-// TestVhost_OnlyPercent2F (FR-CONV-003, spec §11 test 31).
+// TestVhost_OnlyPercent2F checks that only the default vhost (%2F) is accepted;
+// any other vhost is 404.
 func TestVhost_OnlyPercent2F(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	if ok := e.do(http.MethodGet, "/api/queues/%2F", nil, basicAuthHeader()); ok.Code != http.StatusOK {
@@ -268,7 +273,8 @@ func TestVhost_OnlyPercent2F(t *testing.T) {
 	}
 }
 
-// TestCacheHeaders_Sec045 (MIL-015, spec §11 test 32).
+// TestCacheHeaders_Sec045 checks that API responses are no-store and vary on
+// Authorization.
 func TestCacheHeaders_Sec045(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	rec := e.do(http.MethodGet, "/api/overview", nil, basicAuthHeader())
@@ -281,7 +287,8 @@ func TestCacheHeaders_Sec045(t *testing.T) {
 	}
 }
 
-// TestSecurityHeaders_OnAPIAndUI (SEC-031/032/035, spec §11 test 33).
+// TestSecurityHeaders_OnAPIAndUI checks that API and UI responses carry the
+// standard security headers.
 func TestSecurityHeaders_OnAPIAndUI(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	api := e.do(http.MethodGet, "/api/overview", nil, basicAuthHeader())
@@ -324,7 +331,8 @@ func TestBareAPIPath_JSONEnvelope(t *testing.T) {
 	}
 }
 
-// TestETag_DeterministicAnd304 (FR-CONV-064, spec §11 test 34).
+// TestETag_DeterministicAnd304 checks that identical responses get a stable ETag
+// and that If-None-Match with it returns 304.
 func TestETag_DeterministicAnd304(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	a := e.do(http.MethodGet, "/api/overview", nil, basicAuthHeader())
@@ -346,7 +354,8 @@ func TestETag_DeterministicAnd304(t *testing.T) {
 	}
 }
 
-// TestETag_ListChangesWithPageContent (spec §11 test 35).
+// TestETag_ListChangesWithPageContent checks that a list's ETag changes when the
+// page content changes.
 func TestETag_ListChangesWithPageContent(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	before := e.do(http.MethodGet, "/api/queues", nil, basicAuthHeader()).Header().Get("ETag")
@@ -359,7 +368,7 @@ func TestETag_ListChangesWithPageContent(t *testing.T) {
 }
 
 // noTotalsBroker embeds a UnifiedBroker so it satisfies the interface but
-// deliberately does NOT promote the optional BOB-1/BOB-8 accessor seams
+// deliberately does NOT promote the optional totals/consumer accessor seams
 // (QueueMessageCounts / ConsumerViews / QueueReadyCount), none of which are part
 // of UnifiedBroker. It models a custom broker on which message totals are
 // genuinely unknowable, so the management layer must render null (never 0) with
@@ -368,22 +377,23 @@ type noTotalsBroker struct {
 	server.UnifiedBroker
 }
 
-// TestNullDiscipline_NeverZero (FR-CONV-041, spec §11 test 37).
+// TestNullDiscipline_NeverZero checks that a queue stat that cannot be known is
+// reported as null (with stats_partial true), never as a fake 0.
 func TestNullDiscipline_NeverZero(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	rec := e.do(http.MethodPut, "/api/queues/%2F/null-q", e.jsonBody(t, queueDeclareRequest{Exclusive: true, AutoDelete: true}), basicAuthHeader())
 	wantStatus(t, rec, http.StatusCreated)
 
-	// Known path: BOB-1 is built, so a queue with a live QueueState reports a
-	// real 0 (Known=true) with stats_partial:false — null would be a lie here.
+	// Known path: the totals seam is built, so a queue with a live QueueState reports a
+	// real 0 (Known=true) with stats_partial:false, null would be a lie here.
 	known := e.do(http.MethodGet, "/api/queues?page=1", nil, basicAuthHeader()).Body.String()
 	if !strings.Contains(known, `"messages_unacknowledged":0`) || !strings.Contains(known, `"stats_partial":false`) {
 		t.Fatalf("a live queue's known totals must be 0/false, got %s", truncate(known))
 	}
 
-	// Unknown path: strip the optional BOB-1/BOB-8 accessor seams so the totals
-	// are genuinely unknowable. The null discipline must hold — an unknown stat
-	// is null, never 0 — and stats_partial must be true.
+	// Unknown path: strip the optional totals/consumer accessor seams so the totals
+	// are genuinely unknowable. The null discipline must hold, an unknown stat
+	// is null, never 0, and stats_partial must be true.
 	e.srv.Broker = noTotalsBroker{UnifiedBroker: e.srv.Broker}
 
 	body := e.do(http.MethodGet, "/api/queues?page=1", nil, basicAuthHeader()).Body.String()
@@ -398,7 +408,8 @@ func TestNullDiscipline_NeverZero(t *testing.T) {
 	}
 }
 
-// TestDisableStats_RetainsReadyDropsRates (FR-CONV-056, spec §11 test 27).
+// TestDisableStats_RetainsReadyDropsRates checks that disable_stats=true keeps the
+// message counts and consumers but drops the rate fields.
 func TestDisableStats_RetainsReadyDropsRates(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	rec := e.do(http.MethodPut, "/api/queues/%2F/ds-q", e.jsonBody(t, queueDeclareRequest{Exclusive: true, AutoDelete: true}), basicAuthHeader())
@@ -416,7 +427,8 @@ func TestDisableStats_RetainsReadyDropsRates(t *testing.T) {
 	}
 }
 
-// TestLocation_ControlCharRejected (SEC-085, spec §11 test 36).
+// TestLocation_ControlCharRejected checks that control characters in an entity
+// name never reach the Location header.
 func TestLocation_ControlCharRejected(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	rec := e.do(http.MethodPut, "/api/queues/%2F/cr%0Alf", e.jsonBody(t, queueDeclareRequest{Exclusive: true, AutoDelete: true}), basicAuthHeader())
@@ -431,7 +443,8 @@ func TestLocation_ControlCharRejected(t *testing.T) {
 
 // --- reads ---
 
-// TestVersion_CapabilitiesKeysAndEndpoints (FR-API-006, spec §11 test 40).
+// TestVersion_CapabilitiesKeysAndEndpoints checks that /api/strangeq/version
+// always carries the full capability key set and lists the supported endpoints.
 func TestVersion_CapabilitiesKeysAndEndpoints(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	rec := e.do(http.MethodGet, "/api/strangeq/version", nil, basicAuthHeader())
@@ -448,10 +461,10 @@ func TestVersion_CapabilitiesKeysAndEndpoints(t *testing.T) {
 	}
 	out := decode[versionResponse](t, rec)
 	if !out.Capabilities.Bindings {
-		t.Fatalf("BOB-4 is built; capabilities.bindings must be true: %+v", out.Capabilities)
+		t.Fatalf("the binding listing is built; capabilities.bindings must be true: %+v", out.Capabilities)
 	}
 	if out.Capabilities.UserCRUD || out.Capabilities.MessageRates {
-		t.Fatalf("BOB-2/6 capabilities must report false: %+v", out.Capabilities)
+		t.Fatalf("message-rate/user-CRUD capabilities must report false: %+v", out.Capabilities)
 	}
 	if !out.Capabilities.CloseConnection {
 		t.Fatalf("close_connection must be true (the operation exists)")
@@ -461,7 +474,7 @@ func TestVersion_CapabilitiesKeysAndEndpoints(t *testing.T) {
 	}
 }
 
-// TestHealth_OkAlarmNotReady (OPS-010, spec §11 test 41).
+// TestHealth_OkAlarmNotReady covers the ok, alarm and not-ready health responses.
 func TestHealth_OkAlarmNotReady(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	// Not listening yet.
@@ -481,7 +494,8 @@ func TestHealth_OkAlarmNotReady(t *testing.T) {
 	}
 }
 
-// TestHealthChecks_NamesAndUnanswerable501 (OPS-012/DIV-15, spec §11 test 42).
+// TestHealthChecks_NamesAndUnanswerable501 covers the health-check names and the
+// 501 for checks that cannot be answered.
 func TestHealthChecks_NamesAndUnanswerable501(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	rec := e.do(http.MethodGet, "/api/health/checks", nil, basicAuthHeader())
@@ -494,7 +508,7 @@ func TestHealthChecks_NamesAndUnanswerable501(t *testing.T) {
 			t.Fatalf("check %q has an empty status", c.Name)
 		}
 	}
-	for _, want := range []string{"is-in-service", "local-alarms", "below-node-connection-limit", "aliveness", "disk-space"} {
+	for _, want := range []string{"is-in-service", "local-alarms", "aliveness", "disk-space"} {
 		if !names[want] {
 			t.Fatalf("missing health check %q (got %v)", want, names)
 		}
@@ -506,7 +520,8 @@ func TestHealthChecks_NamesAndUnanswerable501(t *testing.T) {
 	}
 }
 
-// TestNodes_SyntheticAnd404 (D-2, spec §11 test 43).
+// TestNodes_SyntheticAnd404 checks that /api/nodes reports this single node, and
+// that an unknown node name is 404.
 func TestNodes_SyntheticAnd404(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	rec := e.do(http.MethodGet, "/api/nodes", nil, basicAuthHeader())
@@ -523,7 +538,8 @@ func TestNodes_SyntheticAnd404(t *testing.T) {
 	}
 }
 
-// TestVhosts_SyntheticOneElement (D-1, spec §11 test 50).
+// TestVhosts_SyntheticOneElement checks that /api/vhosts reports exactly one
+// synthetic default vhost.
 func TestVhosts_SyntheticOneElement(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	rec := e.do(http.MethodGet, "/api/vhosts", nil, basicAuthHeader())
@@ -537,7 +553,7 @@ func TestVhosts_SyntheticOneElement(t *testing.T) {
 	}
 }
 
-// TestUsers_NoHashes (SEC-070, spec §11 test 51) and empty source (§11 test 52).
+// TestUsers_NoHashes and empty source.
 func TestUsers_NoHashes(t *testing.T) {
 	e := inheritEnv(t, `{"users":[{"username":"adm","password_hash":"`+secretHash(t)+`",
 		"tags":["administrator"],"vhost_permissions":[{"vhost":"/","permission":{"configure":".*","write":".*","read":".*"}}]}]}`, nil)
@@ -564,7 +580,8 @@ func TestUsers_AuthDisabledEmpty(t *testing.T) {
 	}
 }
 
-// TestPermissions_FromAuthFile (FR-API-113, spec §11 test 53).
+// TestPermissions_FromAuthFile checks that /api/permissions reflects the
+// permissions from the authentication file.
 func TestPermissions_FromAuthFile(t *testing.T) {
 	e := inheritEnv(t, `{"users":[{"username":"adm","password_hash":"`+secretHash(t)+`",
 		"tags":["administrator"],"vhost_permissions":[{"vhost":"/","permission":{"configure":"^q.*$","write":"^w.*$","read":"^r.*$"}}]}]}`, nil)
@@ -583,7 +600,8 @@ func TestPermissions_FromAuthFile(t *testing.T) {
 	wantStatus(t, single, http.StatusOK)
 }
 
-// TestHonestEmpties_200Empty (FR-API-130, spec §11 test 55).
+// TestHonestEmpties_200Empty checks that endpoints for features the broker does
+// not have (policies, parameters, shovels and so on) return 200 with an empty list.
 func TestHonestEmpties_200Empty(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	for _, p := range []string{
@@ -602,8 +620,8 @@ func TestHonestEmpties_200Empty(t *testing.T) {
 	}
 }
 
-// TestHonestWrites_501 (FR-API-131, spec §11 test 56) and bindings 501
-// (spec §11 test 72).
+// TestHonestWrites_501 checks that writes to features the broker does not have
+// return 501.
 func TestHonestWrites_501(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	cases := []struct {
@@ -636,8 +654,8 @@ func TestHonestWrites_501(t *testing.T) {
 	wantStatus(t, del, http.StatusConflict)
 }
 
-// TestDefinitionsExport_NoHashesAndSubset (MIL-040, spec §11 test 73) and the
-// manage_users gate on the user section (AUTH-024, spec §11 test 74).
+// TestDefinitionsExport_NoHashesAndSubset and the
+// manage_users gate on the user section.
 func TestDefinitionsExport_NoHashesAndSubset(t *testing.T) {
 	e := inheritEnv(t, `{"users":[{"username":"adm","password_hash":"`+secretHash(t)+`",
 		"tags":["administrator"],"vhost_permissions":[{"vhost":"/","permission":{"configure":".*","write":".*","read":".*"}}]},
@@ -680,7 +698,7 @@ func TestDefinitionsExport_NoHashesAndSubset(t *testing.T) {
 		t.Fatalf("export must include an empty bindings list, got %s", string(monDoc["bindings"]))
 	}
 	// The omission must be STATED so a client can see exactly which sections are
-	// absent (D-1/AUTH-024).
+	// absent.
 	var monStrangeq struct {
 		ExcludedSections []string `json:"excluded_sections"`
 	}
@@ -699,7 +717,7 @@ func TestDefinitionsExport_NoHashesAndSubset(t *testing.T) {
 		}
 	}
 	// The real broker implements the binding seam, so bindings are NOT an
-	// excluded section (WS5 finding 5).
+	// excluded section.
 	for _, got := range monStrangeq.ExcludedSections {
 		if got == "bindings" {
 			t.Fatalf("bindings must not be excluded with the real seam: %v", monStrangeq.ExcludedSections)

@@ -19,7 +19,7 @@ func encodeClusterMessageHeader(message *protocol.Message) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(header) > math.MaxUint32 {
+	if int64(len(header)) > math.MaxUint32 {
 		return nil, errors.New("AMQP properties exceed the cluster envelope limit")
 	}
 	data := make([]byte, 0, 7+len(message.Exchange)+len(message.RoutingKey)+len(header))

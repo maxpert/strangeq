@@ -76,8 +76,8 @@ func ReadContentHeader(frame *Frame) (*ContentHeader, error) {
 	if flags&0x0001 != 0 {
 		return nil, fmt.Errorf("%w: property-flags continuation bit set (basic has 14 properties)", ErrInvalidContentHeader)
 	}
-	// NOTE: property-flags bit 1 (0x0002) is unassigned for basic and stays
-	// ignored — tolerant, and it carries no data.
+	// Note: property-flags bit 1 (0x0002) is unassigned for basic and stays
+	// ignored: tolerated, and it carries no data.
 
 	header := GetContentHeader()
 	header.ClassID, header.Weight = classID, weight

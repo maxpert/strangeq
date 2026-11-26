@@ -3,7 +3,7 @@ package clusterraft
 import "fmt"
 
 // Bound metadata for issued reads, including callers waiting for a disk slot.
-// The existing owner pin still protects lifetime; this ledger protects ranges.
+// The existing owner pin still protects lifetime; this table protects ranges.
 const maxJournalReadRanges = 1024
 
 type journalReadRange struct {
@@ -32,6 +32,9 @@ func (s *journalSegmentStorage) pinReadRangeLocked(start, end int64) (func(), er
 	if journalExtentOverlaps(s.retiring, start, end) {
 		return nil, fmt.Errorf("%w: journal read overlaps retiring segment", errJournalBusy)
 	}
+	if journalRangeOverlaps(s.punching, start, end) {
+		return nil, fmt.Errorf("%w: journal read overlaps a range being punched", errJournalBusy)
+	}
 	return s.trackReadRangeLocked(start, end)
 }
 
@@ -57,7 +60,7 @@ func (s *journalSegmentStorage) trackReadRangeLocked(start, end int64) (func(), 
 // finishes first. Captures in other groups never retain the body's segment.
 type journalCapture struct {
 	prev, next *journalCapture
-	retired    []journalRetirementRange
+	retired    []*journalRetainedSource
 	done       bool
 }
 
@@ -102,8 +105,9 @@ func (s *journalSegmentStorage) pinCapture(group uint64) (func(), error) {
 		}
 		capture.done = true
 		if capture.prev == nil {
-			for _, span := range capture.retired {
-				s.releaseSourceLocked(span)
+			for _, source := range capture.retired {
+				source.released = true
+				s.releaseSourceLocked(source)
 			}
 			queue.first = capture.next
 		} else {

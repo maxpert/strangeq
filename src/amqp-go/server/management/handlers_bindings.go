@@ -12,8 +12,7 @@ import (
 )
 
 // bindingItem is the management view of one binding: EXACTLY the seven keys of
-// DATA-012, no more (spec mgmt-04 §1.6). arguments is mapped by FR-CONV-047 and
-// properties_key by §1.3.
+// no more.
 type bindingItem struct {
 	Source          string `json:"source"`
 	VHost           string `json:"vhost"`
@@ -23,7 +22,7 @@ type bindingItem struct {
 	Arguments       any    `json:"arguments"`
 	PropertiesKey   string `json:"properties_key"`
 
-	// rawArguments is the ORIGINAL AMQP field table (never JSON-mapped). It is
+	// rawArguments is the original AMQP field table (never JSON-mapped). It is
 	// carried so the DELETE matcher passes the exact arguments the broker
 	// stored to UnbindQueueWithArguments: the JSON mapping would turn a []byte
 	// or time.Time argument into a string/int and a like-for-like comparison
@@ -32,13 +31,13 @@ type bindingItem struct {
 	rawArguments map[string]interface{} `json:"-"`
 }
 
-// bindingArgsUnbinder is the argument-qualified queue.unbind seam (WS-A WI-2).
+// bindingArgsUnbinder is the argument-qualified queue.unbind seam.
 // It is discovered optionally because it is not part of UnifiedBroker.
 type bindingArgsUnbinder interface {
 	UnbindQueueWithArguments(queueName, exchangeName, routingKey string, arguments map[string]interface{}) error
 }
 
-// bindingViewToItem maps one broker.BindingView onto the DATA-012 item.
+// bindingViewToItem maps one broker.BindingView onto the binding item.
 func bindingViewToItem(v broker.BindingView) bindingItem {
 	args := fieldTableJSON(v.Arguments)
 	if args == nil {
@@ -56,9 +55,9 @@ func bindingViewToItem(v broker.BindingView) bindingItem {
 	}
 }
 
-// bindingsSnapshot returns every binding as a DATA-012 item. present is false
+// bindingsSnapshot returns every binding as a binding item. present is false
 // when the injected broker has no aggregate binding seam, in which case the
-// caller emits 501 (the pre-BOB-4 contract).
+// caller emits 501 (the earlier contract).
 func (s *Server) bindingsSnapshot() (items []bindingItem, present bool, aerr *apiError) {
 	b := s.broker()
 	if b == nil {
@@ -80,7 +79,7 @@ func (s *Server) bindingsSnapshot() (items []bindingItem, present bool, aerr *ap
 }
 
 // notImplementedBindings is the 501 for every binding endpoint when the seam is
-// absent (spec §1.4), recording the booked snapshot_partial metric.
+// absent, recording the booked snapshot_partial metric.
 func (s *Server) notImplementedBindings(w http.ResponseWriter, r *http.Request) {
 	s.sink.ManagementSnapshotPartial(endpointLabel(r))
 	s.writeAPIError(w, r, errNotImpl("binding listing is not available in this deployment"))
@@ -88,8 +87,8 @@ func (s *Server) notImplementedBindings(w http.ResponseWriter, r *http.Request) 
 
 var bindingSortFields = []string{"source", "vhost", "destination", "destination_type", "routing_key", "properties_key"}
 
-// hBindings serves GET /api/bindings and GET /api/bindings/{vhost}
-// (FR-API-090). name matches routing_key; source/destination are exact matches.
+// hBindings serves GET /api/bindings and GET /api/bindings/{vhost}.
+// Name matches routing_key; source/destination are exact matches.
 func (s *Server) hBindings(w http.ResponseWriter, r *http.Request) {
 	if pathValue(endpointLabel(r), r.URL.EscapedPath(), "vhost") != "" {
 		if _, aerr := vhostParam(r); aerr != nil {
@@ -115,7 +114,7 @@ func (s *Server) hBindings(w http.ResponseWriter, r *http.Request) {
 	s.writeBindingList(w, r, items, q)
 }
 
-// hQueueBindings serves GET /api/queues/{vhost}/{name}/bindings (FR-API-082):
+// hQueueBindings serves GET /api/queues/{vhost}/{name}/bindings:
 // bindings whose destination is the queue. 404 if the queue does not exist.
 func (s *Server) hQueueBindings(w http.ResponseWriter, r *http.Request) {
 	vhost, aerr := vhostParam(r)
@@ -157,8 +156,8 @@ func (s *Server) hQueueBindings(w http.ResponseWriter, r *http.Request) {
 	s.writeBindingList(w, r, filtered, q)
 }
 
-// hExchangeBindings serves GET /api/exchanges/{vhost}/{name}/bindings/{source|destination}
-// (FR-API-057). 404 if the exchange does not exist.
+// hExchangeBindings serves GET /api/exchanges/{vhost}/{name}/bindings/{source|destination}.
+// 404 if the exchange does not exist.
 func (s *Server) hExchangeBindings(w http.ResponseWriter, r *http.Request) {
 	if _, aerr := vhostParam(r); aerr != nil {
 		s.writeAPIError(w, r, aerr)
@@ -208,7 +207,7 @@ func (s *Server) hExchangeBindings(w http.ResponseWriter, r *http.Request) {
 	s.writeBindingList(w, r, filtered, q)
 }
 
-// filterBindingsExact applies the FR-CONV-006 reserved source/destination exact
+// filterBindingsExact applies the reserved source/destination exact
 // filters.
 func filterBindingsExact(items []bindingItem, vals url.Values) []bindingItem {
 	source, hasSource := firstPresent(vals, "source")
@@ -230,7 +229,7 @@ func filterBindingsExact(items []bindingItem, vals url.Values) []bindingItem {
 }
 
 func (s *Server) writeBindingList(w http.ResponseWriter, r *http.Request, items []bindingItem, q *listQuery) {
-	// WS4 finding 6: ListBindings returns sync.Map Range order, so with no
+	// ListBindings returns sync.Map Range order, so with no
 	// explicit `sort` the default order must be a stable, total order or paging
 	// is nondeterministic. The full identity tuple (routing_key, source,
 	// destination, destination_type, properties_key) is a total order over
@@ -269,7 +268,7 @@ type bindingCreateRequest struct {
 	Arguments  map[string]interface{} `json:"arguments"`
 }
 
-// resourceAllowed applies a single per-resource authorization check (AUTH-012).
+// resourceAllowed applies a single per-resource authorization check.
 // Built-in principals (p.User == nil) and a nil authenticator are exempt: the
 // capability gate in mutationGates already covered them.
 func (s *Server) resourceAllowed(p *Principal, action interfaces.OperationAction, rtype interfaces.ResourceType, resource, vhost string) *apiError {
@@ -283,8 +282,8 @@ func (s *Server) resourceAllowed(p *Principal, action interfaces.OperationAction
 	return nil
 }
 
-// hBindingCreate serves POST /api/bindings/{vhost}/e/{source}/{dtype}/{destination}
-// (FR-API-091/092). dtype is "q" (queue destination) or "e" (exchange
+// hBindingCreate serves POST /api/bindings/{vhost}/e/{source}/{dtype}/{destination}.
+// Dtype is "q" (queue destination) or "e" (exchange
 // destination).
 func (s *Server) hBindingCreate(w http.ResponseWriter, r *http.Request) {
 	vhost, aerr := vhostParam(r)
@@ -364,7 +363,7 @@ func (s *Server) hBindingCreate(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// writeBindError maps a bind failure onto the spec's 404/400 shapes.
+// writeBindError maps a bind failure onto the 404/400 response shapes.
 func (s *Server) writeBindError(w http.ResponseWriter, r *http.Request, source, destination string, err error) {
 	if isNotFoundErr(err, interfaces.ErrExchangeNotFound) {
 		s.writeAPIError(w, r, errNotFoundMsg("no exchange '"+source+"' in vhost '/'"))
@@ -375,7 +374,7 @@ func (s *Server) writeBindError(w http.ResponseWriter, r *http.Request, source, 
 		return
 	}
 	// headers x-match validation, cycle detection, and any other broker
-	// semantic refusal are a 400 with the broker's own text (FR-API-091/092).
+	// semantic refusal are a 400 with the broker's own text.
 	s.writeAPIError(w, r, errBad(err.Error()))
 }
 
@@ -383,8 +382,8 @@ func isNotFoundErr(err, sentinel error) bool {
 	return err != nil && errors.Is(err, sentinel)
 }
 
-// hBindingDelete serves DELETE /api/bindings/{vhost}/e/{source}/{dtype}/{destination}/{props}
-// (FR-API-093/DIV-12). {props} is the percent-decoded properties_key; the
+// hBindingDelete serves DELETE /api/bindings/{vhost}/e/{source}/{dtype}/{destination}/{props}.
+// {props} is the percent-decoded properties_key; the
 // handler never deletes a binding whose synthesised key differs.
 func (s *Server) hBindingDelete(w http.ResponseWriter, r *http.Request) {
 	vhost, aerr := vhostParam(r)

@@ -1,11 +1,11 @@
 package metrics
 
-// FINDING 7 — per-queue series must be reclaimed on queue delete.
+// Per-queue series must be reclaimed on queue delete.
 //
 // The poller-driven delete path (queue_poller.go) calls DeleteQueueMetrics when
-// a queue vanishes. Before the fix that removed only the four queue gauges and
-// the high-water gauge, leaving amqp_segment_count{queue}/amqp_segment_size_bytes{queue}
-// and the three hot-cache {queue} counters behind forever. This test asserts
+// a queue vanishes. It must remove the four queue gauges, the high-water gauge,
+// amqp_segment_count{queue}/amqp_segment_size_bytes{queue} and the three
+// hot-cache {queue} counters, or they stay behind forever. This test asserts
 // that after one pollOnce that omits the queue, NO amqp_* series with
 // queue="q" survives.
 

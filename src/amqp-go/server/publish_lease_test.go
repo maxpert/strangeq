@@ -20,7 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// WS-I Phase B server-integration tests (SL-*). Deterministic hooks:
+// Server-integration tests. Deterministic hooks:
 // storage.SetWALGroupCommitFsyncForTest gates durability, the limiter's
 // Stats/hooks expose leasing, and net.Pipe rigs drive the reader directly.
 // Channel waits carry a 30 s liveness bound; no sleeps.
@@ -61,7 +61,7 @@ func leaseServer(t *testing.T, budget int64, mutate func(*config.AMQPConfig), tw
 	created := &atomic.Int64{}
 	released := &atomic.Int64{}
 	probe := &leaseMetricProbe{}
-	srv, addr := startWSBServer(t, func(cfg *config.AMQPConfig) {
+	srv, addr := startWireServer(t, func(cfg *config.AMQPConfig) {
 		cfg.Network.PublishInflightBudgetBytes = budget
 		if mutate != nil {
 			mutate(cfg)
@@ -80,7 +80,7 @@ func leaseServer(t *testing.T, budget int64, mutate func(*config.AMQPConfig), tw
 // gateWALWrite holds every WAL group-commit WRITE until release is called
 // (process-global hook: tests using it must not run parallel).
 //
-// IT GATES THE WRITE, NOT THE FSYNC: the publish lease is released at the
+// It gates the write, not the fsync: the publish lease is released at the
 // WRITE (the broker does not hold the body once the record's bytes are in
 // the file), so a test that needs a lease to stay HELD must hold the write.
 func gateWALWrite(t *testing.T) (release func()) {
@@ -273,9 +273,7 @@ func leaseWaiters(srv *Server) int {
 // leaseBody makes a deterministic body of n bytes.
 func leaseBody(n int) []byte { return make([]byte, n) }
 
-// --- SL-1 ------------------------------------------------------------------
-
-// SL-1: with G fitting exactly two leases, the third header waits in Reserve
+// With G fitting exactly two leases, the third header waits in Reserve
 // BEFORE its body is read and before a confirm tag is minted.
 func TestLease_ReservedAtHeaderBeforeBodyAndTag(t *testing.T) {
 	release := gateWALWrite(t)
@@ -295,7 +293,7 @@ func TestLease_ReservedAtHeaderBeforeBodyAndTag(t *testing.T) {
 		"both publishes must be leased")
 
 	// The confirm sequence has advanced for the two processed publishes.
-	sconn := wsbServerConn(srv)
+	sconn := wireServerConn(srv)
 	require.NotNil(t, sconn)
 	var sch *protocol.Channel
 	require.Eventually(t, func() bool {
@@ -342,9 +340,7 @@ func TestLease_ReservedAtHeaderBeforeBodyAndTag(t *testing.T) {
 	assert.Equal(t, uint64(3), sch.ConfirmSequence.Load())
 }
 
-// --- SL-2 ------------------------------------------------------------------
-
-// SL-2: ten producers, 200 publishes each; used <= G at every step; all 2000
+// Ten producers, 200 publishes each; used <= G at every step; all 2000
 // confirmed; used == 0 at the end.
 // SOCKET-REQUIRED: every producer publishes 200 messages before it reads a
 // single confirm. On a synchronous net.Pipe the broker's small ack writes block
@@ -380,9 +376,7 @@ func TestLease_TenProducersBoundedByG(t *testing.T) {
 	require.Eventually(t, func() bool { return leaseUsed(srv) == 0 }, 30*time.Second, time.Millisecond)
 }
 
-// --- SL-3 ------------------------------------------------------------------
-
-// SL-3 (fairness): a hog connection with huge bodies cannot starve a light
+// a hog connection with huge bodies cannot starve a light
 // connection: each light header is granted within ≤ 2 grants of its reserve,
 // and the hog completes.
 func TestLease_FairnessHogAndLight(t *testing.T) {
@@ -461,7 +455,7 @@ func TestLease_FairnessHogAndLight(t *testing.T) {
 	require.Eventually(t, func() bool { return leaseWaiters(srv) == 2 }, 30*time.Second, time.Millisecond)
 
 	// Identify connections: the hog reserved first.
-	hogID := wsbServerConn(srv) // exactly... two connections now; find IDs below
+	hogID := wireServerConn(srv) // exactly... two connections now; find IDs below
 	_ = hogID
 
 	// Complete the hog's first publish → its release grants the hog's second
@@ -523,9 +517,7 @@ func TestLease_FairnessHogAndLight(t *testing.T) {
 	require.Eventually(t, func() bool { return leaseUsed(srv) == 0 }, 30*time.Second, time.Millisecond)
 }
 
-// --- SL-4 ------------------------------------------------------------------
-
-// SL-4: 1000 connections × 2 publishes, all confirmed; used <= G; goroutines
+// 1000 connections × 2 publishes, all confirmed; used <= G; goroutines
 // return to baseline ± 2.
 func TestLease_1000Connections(t *testing.T) {
 	srv, addr, _, _, probe := leaseServer(t, 0, func(cfg *config.AMQPConfig) {
@@ -541,7 +533,7 @@ func TestLease_1000Connections(t *testing.T) {
 
 	// Measure the goroutine baseline only after the setup connection's
 	// teardown has fully settled (its goroutines exited).
-	require.Eventually(t, func() bool { return wsbConnCount(srv) == 0 }, 30*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return wireConnCount(srv) == 0 }, 30*time.Second, 10*time.Millisecond)
 	base := runtime.NumGoroutine()
 
 	const conns = 1000
@@ -572,7 +564,7 @@ func TestLease_1000Connections(t *testing.T) {
 
 	// Goroutines return to baseline once teardowns complete: first wait for
 	// all connections to disappear, then for the goroutine count to settle.
-	require.Eventually(t, func() bool { return wsbConnCount(srv) == 0 }, 30*time.Second, 10*time.Millisecond,
+	require.Eventually(t, func() bool { return wireConnCount(srv) == 0 }, 30*time.Second, 10*time.Millisecond,
 		"all 1000 connections must tear down")
 	require.Eventually(t, func() bool {
 		return runtime.NumGoroutine() <= base+2
@@ -580,9 +572,7 @@ func TestLease_1000Connections(t *testing.T) {
 		"goroutines must return to baseline: base=%d now=%d", base, runtime.NumGoroutine())
 }
 
-// --- SL-5 ------------------------------------------------------------------
-
-// SL-5: a 4 MiB message with G = 1 MiB proceeds as the single oversized lease
+// A 4 MiB message with G = 1 MiB proceeds as the single oversized lease
 // at used == 0; a header over MaxMessageSize gets the existing 406 with used
 // unchanged.
 func TestLease_OversizedProgress(t *testing.T) {
@@ -613,8 +603,6 @@ func TestLease_OversizedProgress(t *testing.T) {
 	assert.Equal(t, int64(0), leaseUsed(srv), "a 406 header never takes a lease")
 }
 
-// --- SL-6 ------------------------------------------------------------------
-
 // startPipeServerConnection runs a full processConnectionFrames over a
 // net.Pipe: it consumes the client's protocol header first (handleConnection
 // does that raw), then drives the handshake + reader/processor goroutines.
@@ -637,8 +625,8 @@ func startPipeServerConnection(t *testing.T, srv *Server) (*rawAMQP, <-chan stru
 	return r, done
 }
 
-// SL-6: a Reserve waiter whose client vanishes is unblocked by leaseCancel
-// (heartbeat write failure, hb > 0) or by limiter.Close (hb == 0).
+// TestLease_WedgedWALClientGone checks that a Reserve waiter whose client vanishes is unblocked by
+// leaseCancel (heartbeat write failure, hb > 0) or by limiter.Close (hb == 0).
 func TestLease_WedgedWALClientGone(t *testing.T) {
 	t.Run("hb>0 heartbeat write failure cancels the wait", func(t *testing.T) {
 		release := gateWALWrite(t)
@@ -708,9 +696,7 @@ func TestLease_WedgedWALClientGone(t *testing.T) {
 	})
 }
 
-// --- SL-7 ------------------------------------------------------------------
-
-// SL-7: connection close releases FIFO, HeaderLease and pending-message
+// Connection close releases FIFO, HeaderLease and pending-message
 // leases; a broker-held (transferred) lease releases on WAL completion even
 // after the connection is gone.
 func TestLease_ConnectionCloseReleasesAll(t *testing.T) {
@@ -737,7 +723,7 @@ func TestLease_ConnectionCloseReleasesAll(t *testing.T) {
 	leaseSendHeader(t, r, 1, 100<<10, true, "")
 	leaseSendBody(t, r, 1, leaseBody(50<<10))
 
-	// msg3 + msg4 (on their own channels — a second publish on one channel
+	// msg3 + msg4 (on their own channels; a second publish on one channel
 	// mid-content is a protocol violation): headers only, so their leases
 	// live in the FIFO / HeaderLease / pending map, wherever teardown catches
 	// them.
@@ -763,9 +749,7 @@ func TestLease_ConnectionCloseReleasesAll(t *testing.T) {
 	}, 30*time.Second, time.Millisecond, "the transferred lease releases on WAL completion after the connection is gone")
 }
 
-// --- SL-8 ------------------------------------------------------------------
-
-// SL-8: a tx publish releases its lease when it is buffered into the
+// A tx publish releases its lease when it is buffered into the
 // transaction, and tx.commit proceeds while G is held elsewhere.
 func TestLease_TxPublishReleasedAtBuffer(t *testing.T) {
 	srv := newTransactionTestServer(t)
@@ -798,9 +782,7 @@ func TestLease_TxPublishReleasedAtBuffer(t *testing.T) {
 	holder.Abort()
 }
 
-// --- SL-9 ------------------------------------------------------------------
-
-// SL-9: a malformed header (payload < 12 bytes) pairs a nil lease; the
+// A malformed header (payload < 12 bytes) pairs a nil lease; the
 // processor produces the existing malformed outcome; no leak.
 func TestLease_MalformedHeaderNilLease(t *testing.T) {
 	srv, _, created, released, _ := leaseServer(t, 0, nil, nil)
@@ -824,9 +806,7 @@ func TestLease_MalformedHeaderNilLease(t *testing.T) {
 	assert.Equal(t, int64(0), leaseUsed(srv))
 }
 
-// --- SL-10 -----------------------------------------------------------------
-
-// SL-10: the channel-max and closing-gate discards release the header lease.
+// The channel-max and closing-gate discards release the header lease.
 func TestLease_DiscardGatesRelease(t *testing.T) {
 	t.Run("channel-max gate", func(t *testing.T) {
 		srv, _, created, released, _ := leaseServer(t, 0, nil, nil)
@@ -837,9 +817,9 @@ func TestLease_DiscardGatesRelease(t *testing.T) {
 		leaseConfirmSelect(t, r, 1)
 
 		// Publish on channel 2 (> channel_max): method + header are both
-		// discarded by the §6.3 gate; the header's lease must be released.
+		// discarded by the gate; the header's lease must be released.
 		// (If the processor's 530 close beats the reader's header reserve,
-		// the header pairs a nil lease instead — created == 0 — also correct;
+		// the header pairs a nil lease instead, created == 0, also correct;
 		// the channel-max discard arm itself is covered deterministically by
 		// the closing-gate sub-test.)
 		leaseSendPublish(t, r, 2, "", "sl10-q", leaseBody(1024), true)
@@ -873,9 +853,7 @@ func TestLease_DiscardGatesRelease(t *testing.T) {
 	})
 }
 
-// --- SL-11 -----------------------------------------------------------------
-
-// SL-11: on a mixed consumer+producer connection, acks are processed after
+// On a mixed consumer+producer connection, acks are processed after
 // the grant and the connection stays open.
 // SOCKET-REQUIRED: this test sends a basic.ack while the broker reader is
 // parked in a lease Reserve and expects the Write to COMPLETE and the ack to be
@@ -953,8 +931,6 @@ func TestLease_MixedConnAcksAfterGrant(t *testing.T) {
 	assert.False(t, mconn.Closed.Load(), "the mixed connection must stay open")
 }
 
-// --- SL-12 -----------------------------------------------------------------
-
 // eventRecorder is a shared ordered event log for the deadline/step-hook
 // ordering assertion.
 type eventRecorder struct {
@@ -985,8 +961,8 @@ func (c *deadlineRecordingConn) SetReadDeadline(t time.Time) error {
 	return c.Conn.SetReadDeadline(t)
 }
 
-// SL-12: the read deadline for the iteration after a lease wait is computed
-// AFTER the Reserve returns (no stale deadline counts the wait).
+// TestLease_DeadlineAfterWait checks that the read deadline for the iteration after a lease wait is
+// computed AFTER the Reserve returns (no stale deadline counts the wait).
 func TestLease_DeadlineAfterWait(t *testing.T) {
 	srv := newTransactionTestServer(t)
 	srv.Config.Network.PublishInflightBudgetBytes = 1400
@@ -1067,9 +1043,7 @@ func TestLease_DeadlineAfterWait(t *testing.T) {
 	assert.True(t, deadlineAfter, "SetReadDeadline follows reserve-return")
 }
 
-// --- SL-13 -----------------------------------------------------------------
-
-// SL-13: a seeded mix of publish outcomes leaves created == released and
+// A seeded mix of publish outcomes leaves created == released and
 // used == 0.
 func TestLease_NoLeakPerLease(t *testing.T) {
 	srv, _, created, released, probe := leaseServer(t, 1<<20, nil, nil)
@@ -1132,9 +1106,7 @@ func TestLease_NoLeakPerLease(t *testing.T) {
 	assert.Equal(t, int64(0), probe.leaked.Load(), "no lease may be recovered via the leak path")
 }
 
-// --- SL-14 -----------------------------------------------------------------
-
-// SL-14: interleaved channels within budget: ch2's nested header TryReserve
+// Interleaved channels within budget: ch2's nested header TryReserve
 // succeeds; interleaved bodies both confirm.
 func TestLease_InterleavedChannelsWithinBudget(t *testing.T) {
 	release := gateWALWrite(t)
@@ -1174,9 +1146,7 @@ func TestLease_InterleavedChannelsWithinBudget(t *testing.T) {
 	require.Eventually(t, func() bool { return leaseUsed(srv) == 0 }, 30*time.Second, time.Millisecond)
 }
 
-// --- SL-15 -----------------------------------------------------------------
-
-// SL-15: ch1 owed while another connection's waiter is queued: ch2's nested
+// Ch1 owed while another connection's waiter is queued: ch2's nested
 // TryReserve fails → 506 close; ch2 content is never processed; teardown
 // releases everything. "Ch2 is never admitted" is asserted on X's OWN grant
 // count, not on the global `created` counter, which X's teardown moves.
@@ -1186,12 +1156,12 @@ func TestLease_NestedHeaderOverBudgetCloses(t *testing.T) {
 
 	// PER-CONNECTION grant accounting. The limiter reports every grant it
 	// makes as "grant:<connID>" through the step hook, so the invariant this
-	// test exists to pin — ch2's nested header is NEVER admitted unleased —
+	// test exists to pin, ch2's nested header is NEVER admitted unleased,
 	// can be asserted on X's OWN grant count. It must not be asserted on the
 	// process-wide `created` counter at an instant: the 506 below tears X's
 	// connection down, and its teardown ABORTS ch1's still-pending lease
 	// (releasing 615272 bytes and granting Y's queued waiter, taking `created`
-	// to 2) as soon as the connection's goroutines finish joining — ~5 ms after
+	// to 2) as soon as the connection's goroutines finish joining, ~5 ms after
 	// the 506 on darwin, and a polling goroutine can be descheduled past that
 	// window under CI load. That makes an instant `created == 1` check a race
 	// (the same state flips to 2 on a schedule the test does not control),
@@ -1211,7 +1181,7 @@ func TestLease_NestedHeaderOverBudgetCloses(t *testing.T) {
 	srv.Mutex.Unlock()
 
 	// X: ch1 publishes 600 KiB (lease ≈ 615272) but only sends part of the
-	// body — the leased body stays owed.
+	// body; the leased body stays owed.
 	x := dialRawPipe(t, srv)
 	x.handshake("guest", "guest", 8, 0)
 	x.openChannel(1)
@@ -1238,7 +1208,7 @@ func TestLease_NestedHeaderOverBudgetCloses(t *testing.T) {
 		return true
 	}, 30*time.Second, time.Millisecond, "ch1's header lease must be granted to X's connection")
 
-	// Y: a full 600 KiB durable publish — its header's blocking Reserve queues
+	// Y: a full 600 KiB durable publish; its header's blocking Reserve queues
 	// (used + lease > G), and its body stays unread.
 	y := dialRawPipe(t, srv)
 	y.handshake("guest", "guest", 4, 0)
@@ -1254,7 +1224,7 @@ func TestLease_NestedHeaderOverBudgetCloses(t *testing.T) {
 	require.Eventually(t, func() bool { return leaseWaiters(srv) == 1 }, 30*time.Second, time.Millisecond,
 		"Y's header must be queued in the limiter")
 
-	// X: a nested header on ch2 — TryReserve must fail (FIFO non-empty and
+	// X: a nested header on ch2; TryReserve must fail (FIFO non-empty and
 	// over budget) → 506 close.
 	leaseSendMethod(t, x, 2, "", "sl15-q", false)
 	leaseSendHeader(t, x, 2, 600<<10, true, "")
@@ -1271,11 +1241,11 @@ func TestLease_NestedHeaderOverBudgetCloses(t *testing.T) {
 		require.NoError(t, m.Deserialize(f.Payload[4:]))
 		assert.Equal(t, uint16(506), m.ReplyCode, "RESOURCE_ERROR")
 	}
-	// else: socket closed without a frame — also acceptable.
+	// else: socket closed without a frame, also acceptable.
 
 	require.Eventually(t, func() bool { return probe.overbudgetCloses.Load() == 1 }, 30*time.Second, time.Millisecond)
 	// ch2's header is never leased (never admitted): X's connection holds
-	// exactly ONE grant — ch1's header. A second grant on X could only be
+	// exactly ONE grant, ch1's header. A second grant on X could only be
 	// ch2's nested header, which the TryReserve above refused. The count is
 	// read after the 506 is observed, so a ch2 grant (had one happened) is
 	// already recorded; it does not depend on when X's teardown runs.
@@ -1294,9 +1264,7 @@ func TestLease_NestedHeaderOverBudgetCloses(t *testing.T) {
 	}, 30*time.Second, time.Millisecond, "everything releases; final used == 0")
 }
 
-// --- SL-16 -----------------------------------------------------------------
-
-// SL-16: a header-only stall closes the connection at the owed deadline
+// A header-only stall closes the connection at the owed deadline
 // (writeTimeout) even though the client keeps sending heartbeats; the lease
 // is released.
 func TestLease_HeaderOnlyStallClosesAtOwedDeadline(t *testing.T) {
@@ -1340,9 +1308,7 @@ func TestLease_HeaderOnlyStallClosesAtOwedDeadline(t *testing.T) {
 		"the stalled lease is released at teardown")
 }
 
-// --- SL-17 -----------------------------------------------------------------
-
-// SL-17: 20 connections × 4 interleaving channels and 1000 × 1 with a small
+// 20 connections × 4 interleaving channels and 1000 × 1 with a small
 // G: every connection completes or is closed with 506; no hang; created ==
 // released; final used == 0.
 func TestLease_MultiChannel20And1000Connections(t *testing.T) {
@@ -1357,9 +1323,9 @@ func TestLease_MultiChannel20And1000Connections(t *testing.T) {
 	setup.declareQueue(1, "sl17-q")
 	closeRawRST(setup)
 
-	// Phase 1: 20 connections × 4 channels, headers first (max nesting), then
+	// Part 1: 20 connections × 4 channels, headers first (max nesting), then
 	// interleaved bodies. Each connection either confirms all 4 or is closed
-	// with 506 — both are legal outcomes.
+	// with 506; both are legal outcomes.
 	const body = 100 << 10
 	var wg1 sync.WaitGroup
 	var closedOK, completedOK atomic.Int64
@@ -1477,7 +1443,7 @@ func TestLease_MultiChannel20And1000Connections(t *testing.T) {
 	assert.Equal(t, closedOK.Load(), probe.overbudgetCloses.Load(),
 		"every early close must be a 506 lease-budget close (frame observed or socket closed)")
 
-	// Phase 2: 1000 connections × 1 channel with the same small G: headers
+	// Part 2: 1000 connections × 1 channel with the same small G: headers
 	// queue in the limiter (blocking Reserve, owed == 0) and all complete.
 	var wg2 sync.WaitGroup
 	var acked2 atomic.Int64
@@ -1507,13 +1473,11 @@ func TestLease_MultiChannel20And1000Connections(t *testing.T) {
 	assert.Equal(t, int64(0), probe.leaked.Load())
 }
 
-// --- SL-18 -----------------------------------------------------------------
-
 // countingLeaseSink observes release firings through the generational-token
 // ops surface. It mirrors the pooled slot's join state machine faithfully
 // (CONNECTION -> TRANSFERRED -> FREE on serverDone+brokerDone, Abort from
 // either state, ServerFinish = serverDone then abort-if-never-transferred) so
-// a test can assert lease SEMANTICS — budget released exactly once — without
+// a test can assert lease SEMANTICS, budget released exactly once, without
 // a real limiter.
 type countingLeaseSink struct {
 	releases *atomic.Int64
@@ -1587,7 +1551,7 @@ func countingToken(n *atomic.Int64) protocol.PublishLeaseToken {
 	return protocol.LeaseTokenOf(&countingLeaseSink{releases: n, state: tokenStateConnection}, 1)
 }
 
-// SL-18: zero-token nil-safety, exactly-once release on every
+// TestLease_TokenNilSafeAndPutAsserts verifies zero-token nil-safety, exactly-once release on every
 // processCompleteMessage arm, and the PutPendingMessage live-token assertion.
 func TestLease_TokenNilSafeAndPutAsserts(t *testing.T) {
 	t.Run("zero token nil-safe", func(t *testing.T) {
@@ -1734,9 +1698,7 @@ func TestLease_TokenNilSafeAndPutAsserts(t *testing.T) {
 	})
 }
 
-// --- SL-19 -----------------------------------------------------------------
-
-// SL-19: shutdown Close fails waiters; leases held by fsync-blocked publishes
+// Shutdown Close fails waiters; leases held by fsync-blocked publishes
 // release when the fsync is released; used == 0.
 func TestLease_LimiterCloseWithOutstanding(t *testing.T) {
 	release := gateWALWrite(t)
@@ -1773,9 +1735,7 @@ func TestLease_LimiterCloseWithOutstanding(t *testing.T) {
 	}, 30*time.Second, time.Millisecond)
 }
 
-// --- SL-20 -----------------------------------------------------------------
-
-// SL-20: an alarm that becomes active while a body is owed does NOT park the
+// An alarm that becomes active while a body is owed does NOT park the
 // reader until the body is read; then it parks.
 func TestLease_ParksDeferredWhileOwed(t *testing.T) {
 	srv := newTransactionTestServer(t)
@@ -1815,7 +1775,7 @@ func TestLease_ParksDeferredWhileOwed(t *testing.T) {
 		"the reader keeps reading while a leased body is owed (no park)")
 
 	// Final body bytes: owed clears. Wait until the reader has enqueued ALL
-	// five frames (method, header, 3×body) — at 4 the last 200 bytes could
+	// five frames (method, header, 3×body), at 4 the last 200 bytes could
 	// still be owed, and the (correctly deferred) park has not engaged yet.
 	w(&protocol.Frame{Type: protocol.FrameBody, Channel: 1, Size: 200, Payload: make([]byte, 200)})
 	require.Eventually(t, func() bool { return len(conn.FrameQueue) >= 5 }, 30*time.Second, time.Millisecond)

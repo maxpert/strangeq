@@ -11,8 +11,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// F0 — the WAL group-commit fsync must honor the SyncDisabled flag, and every
-// zero-value path must default to fsync ON (durable). Transactions
+// The WAL group-commit fsync must honor the SyncDisabled flag, and every
+// zero-value path must default to fsync on (durable). Transactions
 // (WriteTxAtomic) are intentionally out of scope: they always fdatasync.
 
 // TestWALFsyncFlag_ZeroValueDefaultsDurable pins the safe-by-default contract at
@@ -63,7 +63,7 @@ func TestWALFsyncFlag_Honored(t *testing.T) {
 			}
 		}
 		// The record must be readable regardless of fsync (index update happens
-		// on the durable AND the sync-disabled path).
+		// on the durable and the sync-disabled path).
 		got, rerr := wm.Read("q", 1)
 		require.NoError(t, rerr, "record must be readable after completion")
 		require.Equal(t, []byte("body"), got.Body)

@@ -11,8 +11,8 @@ import (
 // These benchmarks isolate the consumer-side delivery encode+write for a 64 KiB
 // body, contrasting the pre-change contiguous path against the new vectored
 // path on the SAME body. They exist to produce the local pprof/alloc proof that
-// the two byte-proportional costs the diagnosis flagged — the batch make() and
-// the protocol.AppendFrame body memmove — are gone at 64 KiB (native macOS
+// the two byte-proportional costs the diagnosis flagged, the batch make() and
+// the protocol.AppendFrame body memmove, are gone at 64 KiB (native macOS
 // throughput is fsync-masked, so this alloc/CPU delta, not wall-clock, is the
 // signal). Run with:
 //
@@ -54,7 +54,7 @@ func BenchmarkDelivery64KB_Contiguous(b *testing.B) {
 }
 
 // BenchmarkDelivery64KB_ContiguousBatch3 replicates the >=3x64KB batch case that
-// hit the unpooled make([]byte,0,estimatedSize) at batch_delivery.go — the 46%
+// hit the unpooled make([]byte,0,estimatedSize) at batch_delivery.go; the 46%
 // alloc site. estimatedSize = 3*(256+65536) > 131*1024, so this allocates the
 // big non-pooled buffer AND memmoves three bodies into it.
 func BenchmarkDelivery64KB_ContiguousBatch3(b *testing.B) {

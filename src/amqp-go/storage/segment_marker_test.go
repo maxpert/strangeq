@@ -11,22 +11,21 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// review-5 CRITICAL-1 — a degenerate .queue-name marker must never be read as
+// A degenerate .queue-name marker must never be read as
 // an authoritative owner name.
 //
-// The defect: readSegmentDirMarker validated nothing. Zero-length, truncated
-// and whitespace-decorated content all returned (content, true, nil) and became
-// the directory's owner. The measured consequence was a CLEAN BOOT — err == nil
-// — in which a queue's checkpointed durable messages were attributed to queue
-// "", the queue minted a fresh empty directory, recovered nothing, and
-// performCheckpoint had already unlinked the source WAL.
+// readSegmentDirMarker must validate its content: zero-length, truncated and
+// whitespace-decorated content must not return (content, true, nil) and become
+// the directory's owner. Accepting them gives a clean boot, err == nil, in
+// which a queue's checkpointed durable messages are attributed to queue "",
+// the queue mints a fresh empty directory, recovers nothing, and
+// performCheckpoint has already unlinked the source WAL.
 //
-// Every predicate below is RED against d5c3f85: see .notes/loop-2/fix-5.md for
-// the mutation runs.
+// Every predicate below fails without that validation.
 // ---------------------------------------------------------------------------
 
 // TestSegmentMarker_DegenerateContentIsUnusableNotAnOwner is the unit-level
-// gate. "Present but unusable" is a THIRD state and must be reported as an
+// gate. "Present but unusable" is a third state and must be reported as an
 // error, distinct from both "missing" (which attributes by directory name) and
 // "valid" (which attributes by content).
 func TestSegmentMarker_DegenerateContentIsUnusableNotAnOwner(t *testing.T) {
@@ -37,7 +36,7 @@ func TestSegmentMarker_DegenerateContentIsUnusableNotAnOwner(t *testing.T) {
 		raw  string
 	}{
 		{"zero length", ""},
-		{"bare queue name, the pre-fix format", "orders"},
+		{"bare queue name, the old bare-name format", "orders"},
 		{"bare queue name with a trailing newline", "orders\n"},
 		{"header only, body lost", valid[:strings.IndexByte(valid, '\n')+1]},
 		{"truncated mid-body", valid[:len(valid)-2]},
@@ -63,10 +62,10 @@ func TestSegmentMarker_DegenerateContentIsUnusableNotAnOwner(t *testing.T) {
 			require.Error(t, err,
 				"a %s marker was accepted; readSegmentDirMarker must report present-but-unusable, "+
 					"because whatever it returns here becomes the directory's OWNER and is handed that "+
-					"queue's checkpointed durable messages (review-5 CRITICAL-1)", tc.name)
+					"queue's checkpointed durable messages", tc.name)
 			require.True(t, present,
 				"the marker file exists, so present must stay true; reporting absent would attribute "+
-					"the directory to its own name, i.e. to the wrong queue (review-4 B-1)")
+					"the directory to its own name, i.e. to the wrong queue")
 			require.Empty(t, name, "an unusable marker must not yield a name at all")
 		})
 	}
@@ -103,8 +102,8 @@ func TestSegmentMarker_ValidMarkerRoundTripsEveryQueueName(t *testing.T) {
 //
 // Framing is what distinguishes a truncated marker from a short queue name: a
 // marker truncated from "payments-eu-west" to "payme" is a perfectly good queue
-// name, and the pre-fix raw format recovered another queue's messages under key
-// "payme" with err == nil. The temp-file-and-rename shape is what stops a
+// name, and a raw unframed format would recover another queue's messages under
+// key "payme" with err == nil. The temp-file-and-rename shape is what stops a
 // failed or interrupted write from leaving a short file wearing the real name.
 func TestSegmentMarker_WriteIsFramedAndLeavesNoTempFile(t *testing.T) {
 	dir := t.TempDir()
@@ -115,7 +114,7 @@ func TestSegmentMarker_WriteIsFramedAndLeavesNoTempFile(t *testing.T) {
 
 	require.NotEqual(t, "payments-eu-west", string(raw),
 		"the marker is the bare queue name, so nothing on disk distinguishes a complete marker "+
-			"from a truncated one (review-5 CRITICAL-1)")
+			"from a truncated one")
 	require.True(t, strings.HasPrefix(string(raw), segmentDirMarkerMagic),
 		"a marker must announce itself so a foreign or damaged file is not parsed as a name")
 	require.Contains(t, string(raw), "payments-eu-west",
@@ -138,10 +137,9 @@ func TestSegmentMarker_WriteIsFramedAndLeavesNoTempFile(t *testing.T) {
 }
 
 // TestSegmentMarker_ZeroLengthMarkerCannotStrandACheckpointedQueue is the
-// end-to-end reproduction of the review's probe A, promoted from the throwaway
-// harness into the suite.
+// end-to-end test of the stranding case.
 //
-// The pre-fix outcome, measured: RecoverFromSegments returned err == nil having
+// With a zero-length marker, RecoverFromSegments would return err == nil having
 // attributed queue "orders"'s three checkpointed messages to queue "", while
 // segmentDirFor("orders") walked away to a fresh empty directory. A clean boot
 // that silently loses a queue's durable messages is the worst shape a recovery
@@ -158,7 +156,7 @@ func TestSegmentMarker_ZeroLengthMarkerCannotStrandACheckpointedQueue(t *testing
 	}
 	require.NoError(t, sm.Close())
 
-	// The marker becomes zero-length. Reachable before this fix by a failed
+	// The marker becomes zero-length. That is reachable by a failed
 	// os.WriteFile, which O_CREATEd before writing, or by a crash after the
 	// directory entry was fsynced but before the contents were.
 	markerPath := filepath.Join(root, "segments", queueName, segmentDirMarkerName)
@@ -173,7 +171,7 @@ func TestSegmentMarker_ZeroLengthMarkerCannotStrandACheckpointedQueue(t *testing
 
 	require.Error(t, rerr,
 		"recovery reported a CLEAN BOOT over a directory it could not attribute; the operator is "+
-			"never told, and the source WAL has already been unlinked (review-5 CRITICAL-1)")
+			"never told, and the source WAL has already been unlinked")
 	require.NotContains(t, recovered, "",
 		"the records were attributed to the empty queue name, which no queue can have, so they are "+
 			"handed to a queue that does not exist")
@@ -182,8 +180,8 @@ func TestSegmentMarker_ZeroLengthMarkerCannotStrandACheckpointedQueue(t *testing
 }
 
 // TestSegmentMarker_UnusableMarkerIsNeverAdoptedByTheDirectoryName gates the
-// write path's half of the same defect: a directory whose marker cannot be
-// trusted must not be adopted just because its NAME spells the queue. The
+// write path's half of the same rule: a directory whose marker cannot be
+// trusted must not be adopted just because its name spells the queue. The
 // marker may name a different queue and simply be damaged.
 func TestSegmentMarker_UnusableMarkerIsNeverAdoptedByTheDirectoryName(t *testing.T) {
 	root := t.TempDir()
@@ -191,7 +189,7 @@ func TestSegmentMarker_UnusableMarkerIsNeverAdoptedByTheDirectoryName(t *testing
 	require.NoError(t, err)
 	defer func() { _ = sm.Close() }()
 
-	// The marker holds the BARE queue name — the pre-fix on-disk format, and the
+	// The marker holds the bare queue name, the unframed legacy on-disk format, and the
 	// one content an unvalidated reader would hand back as this very queue's
 	// own name. That is what makes this an adoption test rather than a repeat of
 	// the probe-onward cases: an unframed file is exactly as likely to be a
@@ -207,23 +205,23 @@ func TestSegmentMarker_UnusableMarkerIsNeverAdoptedByTheDirectoryName(t *testing
 		"a directory with an unusable marker was adopted on the strength of its content; an "+
 			"unframed file carries no evidence that it is a complete marker naming this queue")
 
-	// The refused directory is left exactly as found — stranded, not rewritten.
+	// The refused directory is left exactly as found: stranded, not rewritten.
 	raw, rerr := os.ReadFile(filepath.Join(segRoot, "orders", segmentDirMarkerName))
 	require.NoError(t, rerr)
 	require.Equal(t, "orders", string(raw),
 		"the refused directory's marker was modified; it must be left untouched")
 }
 
-// TestSegmentMarker_FailedMarkerWriteFailsTheOpen gates CRITICAL-1's third
-// part: a failed marker write used to be a WARNING when the directory name
-// spelled the queue name, and the open proceeded.
+// TestSegmentMarker_FailedMarkerWriteFailsTheOpen gates the third
+// part of the marker rule: a failed marker write must fail the open even when
+// the directory name spells the queue name, rather than merely warn.
 //
 // The injection is `.queue-name.tmp` pre-created as a directory, which makes
 // atomicWriteFile's O_CREATE|O_WRONLY temp open fail with EISDIR while leaving
 // segment creation in the same directory working. That is the narrow shape in
-// which the two outcomes differ at all — see fix-5.md for why every realistic
-// filesystem failure that blocks a 60-byte marker also blocks the segment file
-// that follows it, which is what makes refusing here cost no availability.
+// which the two outcomes differ at all: every realistic filesystem failure that
+// blocks a 60-byte marker also blocks the segment file that follows it, which
+// is what makes refusing here cost no availability.
 func TestSegmentMarker_FailedMarkerWriteFailsTheOpen(t *testing.T) {
 	root := t.TempDir()
 	sm, err := NewSegmentManager(root)
@@ -236,22 +234,21 @@ func TestSegmentMarker_FailedMarkerWriteFailsTheOpen(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Join(queueDir, segmentDirMarkerName+TempFileExtension), 0755))
 
 	// Premise: the injection really does defeat the marker write. Asserted at
-	// runtime rather than documented (canon rule 11) — if a future
-	// atomicWriteFile stopped using this temp path, the test below would pass
-	// vacuously.
+	// runtime rather than documented: if atomicWriteFile ever stopped using this
+	// temp path, the test below would pass vacuously.
 	require.Error(t, writeSegmentDirMarker(queueDir, "orders"),
 		"the injection no longer blocks the marker write, so this fixture gates nothing")
 
 	qs, gerr := sm.getOrCreateQueueSegmentsAt("orders", "orders")
 	require.Error(t, gerr,
 		"the open proceeded after the ownership marker could not be written; a warning is not a "+
-			"handler when the directory is left permanently unattributable (review-5 CRITICAL-1)")
+			"handler when the directory is left permanently unattributable")
 	require.Nil(t, qs)
 }
 
-// TestSegmentMarker_EmptyQueueNameIsRefused closes the review's probe J:
-// getOrCreateQueueSegmentsAt accepted the empty queue name and built a
-// QueueSegments around it, which is how a degenerate marker's "" became a
+// TestSegmentMarker_EmptyQueueNameIsRefused checks that
+// getOrCreateQueueSegmentsAt refuses the empty queue name instead of building a
+// QueueSegments around it, which is how a degenerate marker's "" would become a
 // working owner rather than an error.
 func TestSegmentMarker_EmptyQueueNameIsRefused(t *testing.T) {
 	root := t.TempDir()
@@ -268,25 +265,25 @@ func TestSegmentMarker_EmptyQueueNameIsRefused(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// review-5 CRITICAL-2 — adopting a markerless legacy directory must never
+// Adopting a markerless legacy directory must never
 // dispossess the queue that wrote it.
 //
 // os.Stat(".../queue") succeeds against an on-disk "Queue" on a folding volume,
-// and segmentDirFor passed the name it ASKED for to segmentDirOwner rather than
-// the name that EXISTS. So whichever case-variant declared first adopted the
-// other's legacy directory, stamped its own name into the marker, and evicted
-// the queue that actually wrote the data to a fresh empty directory.
+// so segmentDirFor must pass the name that exists, not the name it was asked
+// for, to segmentDirOwner. Otherwise whichever case-variant declares first
+// adopts the other's legacy directory, stamps its own name into the marker, and
+// evicts the queue that actually wrote the data to a fresh empty directory.
 //
-// Pre-marker the two queues shared one directory and both read every record:
-// wrong, but symmetric and non-destructive. The commit turned that into
-// permanent reattribution, which is the regression these tests gate. The
-// underlying non-injectivity stays registered and is NOT fixed here.
+// Without markers the two queues shared one directory and both read every
+// record: wrong, but symmetric and non-destructive. Permanent reattribution
+// would be worse, and these tests gate against it. The underlying
+// non-injectivity stays registered and is not addressed here.
 // ---------------------------------------------------------------------------
 
 // volumeFoldsCase reports whether this volume resolves a differently-cased
 // spelling to the same entry. The premise is measured, not assumed, so the
 // tests below skip honestly on a case-sensitive volume instead of passing
-// vacuously (canon rule 11).
+// vacuously.
 func volumeFoldsCase(t *testing.T, dir string) bool {
 	t.Helper()
 	probe := filepath.Join(dir, "FoldPremiseProbe")
@@ -297,8 +294,8 @@ func volumeFoldsCase(t *testing.T, dir string) bool {
 	return err == nil
 }
 
-// TestSegmentDir_LegacyDirectoryIsNeverStolenByACaseVariant is the promoted
-// form of the review's probe H.
+// TestSegmentDir_LegacyDirectoryIsNeverStolenByACaseVariant proves a case-variant name
+// never takes another queue's legacy directory.
 func TestSegmentDir_LegacyDirectoryIsNeverStolenByACaseVariant(t *testing.T) {
 	root := t.TempDir()
 	segRoot := filepath.Join(root, "segments")
@@ -309,7 +306,7 @@ func TestSegmentDir_LegacyDirectoryIsNeverStolenByACaseVariant(t *testing.T) {
 	}
 
 	// A legacy, markerless directory written by a build that predates markers.
-	// Its NAME is its owner: queue "Queue" wrote it.
+	// Its name is its owner: queue "Queue" wrote it.
 	legacy := filepath.Join(segRoot, "Queue")
 	require.NoError(t, os.MkdirAll(legacy, 0755))
 	require.NoError(t, os.WriteFile(filepath.Join(legacy, "00000000000000000001.seg"), []byte{}, 0644))
@@ -318,12 +315,12 @@ func TestSegmentDir_LegacyDirectoryIsNeverStolenByACaseVariant(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = sm.Close() }()
 
-	// The case variant declares FIRST. This goes through getOrCreateQueueSegments,
-	// not segmentDirFor alone, because the destructive step is the marker STAMP
-	// that follows resolution — and because comparing the returned name to
+	// The case variant declares first. This goes through getOrCreateQueueSegments,
+	// not segmentDirFor alone, because the destructive step is the marker stamp
+	// that follows resolution, and because comparing the returned name to
 	// "Queue" would prove nothing: the buggy path returns the string "queue",
 	// which the filesystem then resolves to the "Queue" directory anyway. What
-	// the directory IS matters, not what it is called.
+	// the directory is matters, not what it is called.
 	variant, verr := sm.getOrCreateQueueSegments("queue")
 	require.NoError(t, verr,
 		"queue \"queue\" must still get a usable directory; refusing to serve it would pin the "+
@@ -346,7 +343,7 @@ func TestSegmentDir_LegacyDirectoryIsNeverStolenByACaseVariant(t *testing.T) {
 			"DID write it is now refused by its own directory and evicted to an empty one")
 
 	// And the rightful owner still gets it afterwards, whatever the declaration
-	// order was — the records it checkpointed are still reachable from it.
+	// order was: the records it checkpointed are still reachable from it.
 	owner, oerr := sm.getOrCreateQueueSegments("Queue")
 	require.NoError(t, oerr)
 	ownerInfo, oerr2 := os.Stat(owner.dataDir)
@@ -357,9 +354,9 @@ func TestSegmentDir_LegacyDirectoryIsNeverStolenByACaseVariant(t *testing.T) {
 }
 
 // TestSegmentDir_LegacyDirectoryIsStillAdoptedWhenTheSpellingMatches is the
-// constraint-(c) guard. The fix refuses to adopt on a FOLDED match; it must not
-// refuse an exact one, or every legacy directory on every platform is stranded
-// and the cure is worse than the disease.
+// exact-match guard. The adoption refusal applies to a folded match; it must
+// not refuse an exact one, or every legacy directory on every platform is
+// stranded and the cure is worse than the disease.
 func TestSegmentDir_LegacyDirectoryIsStillAdoptedWhenTheSpellingMatches(t *testing.T) {
 	root := t.TempDir()
 	segRoot := filepath.Join(root, "segments")
@@ -383,11 +380,10 @@ func TestSegmentDir_LegacyDirectoryIsStillAdoptedWhenTheSpellingMatches(t *testi
 }
 
 // TestSegmentDir_CaseVariantsGetDistinctDirectoriesOnANewVolume guards the
-// negative result the review measured and certified: on a folding volume the
-// NEW-write path is already correct and is an improvement on the pre-marker
-// build. It depends on a markered mismatch continuing to probe onward rather
-// than faulting, so it is the test that fails if a future fix makes the
-// markered branch fail closed.
+// negative result: on a folding volume the new-write path is already
+// correct. It depends on a markered mismatch continuing to probe onward
+// rather than faulting, so it is the test that fails if a future change makes
+// the markered branch fail closed.
 func TestSegmentDir_CaseVariantsGetDistinctDirectoriesOnANewVolume(t *testing.T) {
 	root := t.TempDir()
 	segRoot := filepath.Join(root, "segments")
@@ -423,11 +419,9 @@ func TestSegmentDir_CaseVariantsGetDistinctDirectoriesOnANewVolume(t *testing.T)
 }
 
 // ---------------------------------------------------------------------------
-// review-7 MINOR-2/3/4/6 — regressions on the fix itself.
+// Regressions on the marker validation.
 //
-// Each predicate below was mutation-proven RED against the state review-7
-// measured; the arms, the assertion that fired and its message are recorded in
-// .notes/loop-2/fix-5.md.
+// Each predicate below fails without it.
 // ---------------------------------------------------------------------------
 
 // segmentDirEntries lists the directory entries under a segments root.
@@ -442,16 +436,16 @@ func segmentDirEntries(t *testing.T, segRoot string) []string {
 	return out
 }
 
-// TestSegmentMarker_EmptyNameCreatesNoDirectoryAndLeaksNone gates review-7
-// MINOR-2 and MINOR-3 together, because they are one defect seen twice: the
-// empty-name guard sat downstream of segmentDirFor, which had already mkdir'd a
-// candidate by the time the guard ran.
+// TestSegmentMarker_EmptyNameCreatesNoDirectoryAndLeaksNone gates two symptoms
+// of one defect: an empty-name guard downstream of segmentDirFor, which has
+// already mkdir'd a candidate by the time the guard runs.
 //
-// MINOR-2 was the fault text — it claimed "nothing on disk is modified" while a
-// directory had just been created. MINOR-3 was the accumulation: performCheckpoint
-// retries the whole file, and each retry probed one candidate further, so a
-// repeated empty-name checkpoint left %, %-1, %-2 ... up to segmentDirProbeLimit.
-// Neither is fixable by rewording; both disappear when the guard runs first.
+// One is the fault text: it would claim "nothing on disk is modified" while a
+// directory had just been created. The other is the accumulation:
+// performCheckpoint retries the whole file, and each retry probes one candidate
+// further, so a repeated empty-name checkpoint leaves %, %-1, %-2 ... up to
+// segmentDirProbeLimit. Neither is fixable by rewording; both disappear when
+// the guard runs first.
 func TestSegmentMarker_EmptyNameCreatesNoDirectoryAndLeaksNone(t *testing.T) {
 	root := t.TempDir()
 	sm, err := NewSegmentManager(root)
@@ -467,7 +461,7 @@ func TestSegmentMarker_EmptyNameCreatesNoDirectoryAndLeaksNone(t *testing.T) {
 	require.Error(t, cerr)
 	require.Empty(t, segmentDirEntries(t, segRoot),
 		"the empty-name refusal created a directory on disk; the guard is downstream of "+
-			"segmentDirFor's mkdir, so every fault it raises misstates what it did (review-7 MINOR-2)")
+			"segmentDirFor's mkdir, so every fault it raises misstates what it did")
 
 	// Many attempts: the retry shape performCheckpoint actually produces.
 	for i := 0; i < 70; i++ {
@@ -475,13 +469,13 @@ func TestSegmentMarker_EmptyNameCreatesNoDirectoryAndLeaksNone(t *testing.T) {
 	}
 	require.Empty(t, segmentDirEntries(t, segRoot),
 		"repeated empty-name checkpoints leaked directories; each retry probed one candidate "+
-			"further and mkdir'd it, up to segmentDirProbeLimit (review-7 MINOR-3)")
+			"further and mkdir'd it, up to segmentDirProbeLimit")
 }
 
-// TestSegmentMarker_MarkerlessGeneratedDirIsNotAMetricLabel gates review-7
-// MINOR-4. QueueNameForSegmentDir closed the unusable-marker route but still
-// answered (hexName, true) for a markerless directory carrying a generated name
-// — verbatim the hex label its own doc comment says the bool exists to prevent.
+// TestSegmentMarker_MarkerlessGeneratedDirIsNotAMetricLabel gates a metric-label leak.
+// QueueNameForSegmentDir must not answer (hexName, true) for a markerless
+// directory carrying a generated name verbatim: that is the hex label its own
+// doc comment says the bool exists to prevent.
 //
 // The state is the residue of segmentDirFor's mkdir-before-marker window, which
 // is reachable by a crash there or by any marker-write failure.
@@ -508,11 +502,11 @@ func TestSegmentMarker_MarkerlessGeneratedDirIsNotAMetricLabel(t *testing.T) {
 	require.False(t, attributed,
 		"a markerless directory holding no segments was attributed; it is the residue of the "+
 			"mkdir-before-marker window, not a queue, and labelling it puts a hex string on a "+
-			"metric series (review-7 MINOR-4)")
+			"metric series")
 	require.Empty(t, name)
 
-	// The other half must keep working: a markerless directory that HOLDS
-	// segments is a genuine legacy directory and its name IS its owner.
+	// The other half must keep working: a markerless directory that holds
+	// segments is a genuine legacy directory and its name is its owner.
 	legacy := filepath.Join(segRoot, "orders")
 	require.NoError(t, os.MkdirAll(legacy, 0755))
 	require.NoError(t, os.WriteFile(filepath.Join(legacy, "00000000000000000001.seg"), []byte{}, 0644))
@@ -523,13 +517,13 @@ func TestSegmentMarker_MarkerlessGeneratedDirIsNotAMetricLabel(t *testing.T) {
 	require.Equal(t, "orders", legacyName)
 }
 
-// TestSegmentDir_UnlistableSegmentsRootIsReported gates review-7 MINOR-6. When
-// the segments root cannot be listed, every literal candidate is skipped and the
-// queue quietly gets a generated directory instead of its own legacy one — the
-// same stranding shape as MAJOR-1, and it was the one branch in this loop that
-// logged nothing at all.
+// TestSegmentDir_UnlistableSegmentsRootIsReported gates the unlistable-root rule.
+// When the segments root cannot be listed, every literal candidate is skipped
+// and the queue quietly gets a generated directory instead of its own legacy
+// one: the same stranding shape as an unreadable legacy directory, so it must
+// be logged.
 //
-// The injection is mode 0311 — write and traverse, no read. Traverse lets
+// The injection is mode 0311: write and traverse, no read. Traverse lets
 // os.Stat reach the legacy candidate, write lets the generated candidate be
 // created, and the missing read bit is what defeats Readdirnames. Mode 0111
 // would be wrong: without the write bit the generated candidate cannot be
@@ -555,7 +549,7 @@ func TestSegmentDir_UnlistableSegmentsRootIsReported(t *testing.T) {
 	defer func() { _ = os.Chmod(segRoot, 0755) }()
 
 	// Premise: the injection must defeat the listing while leaving the candidate
-	// reachable, or the branch under test is never entered (canon rule 11).
+	// reachable, or the branch under test is never entered.
 	_, lerr := loadDirEntryNames(segRoot)
 	require.Error(t, lerr,
 		"the injection no longer blocks the directory listing, so this fixture gates nothing")
@@ -577,6 +571,6 @@ func TestSegmentDir_UnlistableSegmentsRootIsReported(t *testing.T) {
 	}
 	require.True(t, found,
 		"the queue was stranded on a generated directory with no operator-visible line; the two "+
-			"sibling refusal branches both log and this one did not (review-7 MINOR-6). Logged: %v",
+			"sibling refusal branches both log and this one did not. Logged: %v",
 		logger.messages())
 }

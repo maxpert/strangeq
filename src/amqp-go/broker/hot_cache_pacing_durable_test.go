@@ -1,27 +1,27 @@
 package broker
 
-// DURABLE-MODE INERTNESS for the hot-cache publisher pacing (design D-B).
+// Durable-mode inertness for the hot-cache publisher pacing.
 //
 // The pace gate keeps the delivered head in the per-queue hot cache by parking
-// the publisher's connection reader at the cache's BYTE budget. That is a win
-// when the WAL fsync barrier is DISABLED (fsync:false), where it recovers ~5.7%
+// the publisher's connection reader at the cache's byte budget. That is a win
+// when the WAL fsync barrier is disabled (fsync:false), where it recovers ~5.7%
 // paired throughput and ~96% of deliveries become hot.
 //
-// It is a LOSS in DURABLE mode (fsync:true). There the WAL group-commit batch
-// size IS the throughput limiter: the ~16 ms F_FULLFSYNC per batch is the
+// It is a loss in durable mode (fsync:true). There the WAL group-commit batch
+// size is the throughput limiter: the ~16 ms F_FULLFSYNC per batch is the
 // critical path, so msgs/fsync is throughput. Parking the publisher's reader
 // creates arrival gaps that halve the batch, and every halving costs a whole
-// fsync. Measured (campaign ab-runC, F3 64 KiB 1p/1c durable+confirm):
+// fsync. Measured (64 KiB, 1 producer/1 consumer, durable+confirm):
 //
-//	main      wal_writes=854588 fsyncs=1711 -> 499 msgs/fsync, 28,732 msg/s
-//	coldread  wal_writes=594563 fsyncs=2465 -> 241 msgs/fsync, 19,391 msg/s
-//	combo     wal_writes=584507 fsyncs=2641 -> 221 msgs/fsync, 19,126 msg/s
+//	unpaced        wal_writes=854588 fsyncs=1711 -> 499 msgs/fsync, 28,732 msg/s
+//	paced, run 1   wal_writes=594563 fsyncs=2465 -> 241 msgs/fsync, 19,391 msg/s
+//	paced, run 2   wal_writes=584507 fsyncs=2641 -> 221 msgs/fsync, 19,126 msg/s
 //
-// i.e. fsync CALLS rose ~50% while delivered volume fell ~33%. In durable mode
+// i.e. fsync calls rose ~50% while delivered volume fell ~33%. In durable mode
 // the backlog is already naturally shallow because confirm-after-fsync
 // rate-limits the publisher through round-trip latency, so the cold-read
-// problem the gate targets barely arises. The gate is therefore NOT WIRED in
-// durable mode; the publisher path is wired exactly as on main.
+// problem the gate targets barely arises. The gate is therefore not wired in
+// durable mode.
 
 import (
 	"bytes"
@@ -33,10 +33,10 @@ import (
 )
 
 // TestBarrierModeHotCachePaceGateActive is the behavioural twin of
-// TestForceFlushModeHotCachePaceGateInert: under crash_model: barrier (the
-// shipped durable default) the SAME byte-budget-exceeded condition DOES arm the
+// TestForceFlushModeHotCachePaceGateInert. Under crash_model: barrier (the
+// shipped durable default) the same byte-budget-exceeded condition does arm the
 // gate, because the ~71 µs ordering fence is not the throughput limiter and cold
-// WAL reads are. Guarded on darwin: on Linux and other platforms the barrier IS
+// WAL reads are. Guarded on darwin: on Linux and other platforms the barrier is
 // a full drive-cache flush, so pacing stays off exactly as under force_flush.
 func TestBarrierModeHotCachePaceGateActive(t *testing.T) {
 	if !storage.ConfirmFenceOrdersOnly {
@@ -70,14 +70,14 @@ func TestBarrierModeHotCachePaceGateActive(t *testing.T) {
 }
 
 // TestForceFlushModeHotCachePaceGateInert is the durable-mode counterpart of
-// TestPublisherPacedToHotCacheCapacity: the SAME byte-budget-exceeded condition
+// TestPublisherPacedToHotCacheCapacity: the same byte-budget-exceeded condition
 // that arms the gate and parks the publisher in fsync:false mode must leave the
-// publisher UNPACED under crash_model: force_flush, where the confirm fence is
-// the ~16 ms full drive-cache flush and batch size IS throughput.
+// publisher unpaced under crash_model: force_flush, where the confirm fence is
+// the ~16 ms full drive-cache flush and batch size is throughput.
 //
-// RED BEFORE THE FIX: NewStorageBroker resolved the storage's pace capability
-// unconditionally, so exceeding the byte budget armed the gate and this test
-// failed on the require.Nil(gate) assertion below.
+// NewStorageBroker must not resolve the storage's pace capability in this mode;
+// if it did, exceeding the byte budget would arm the gate and the require.Nil(gate)
+// assertion below would fail.
 func TestForceFlushModeHotCachePaceGateInert(t *testing.T) {
 	const queue = "durable-inert-q"
 	body := bytes.Repeat([]byte("d"), 256)
@@ -86,8 +86,7 @@ func TestForceFlushModeHotCachePaceGateInert(t *testing.T) {
 		// byte-budget-exceeded condition is reached identically.
 		HotCacheQueueBytes: 3200,
 		MaxQueueBacklog:    1_000_000,
-		// DURABLE MODE with the full drive-cache flush, where pacing stays off
-		// (the 52e0a47 wiring).
+		// Durable mode with the full drive-cache flush, where pacing stays off.
 		WALSyncDisabled: false,
 		CrashModel:      interfaces.CrashModelForceFlush,
 	}
@@ -98,7 +97,7 @@ func TestForceFlushModeHotCachePaceGateInert(t *testing.T) {
 	_, err = b.DeclareQueue(queue, true, false, false, nil)
 	require.NoError(t, err)
 
-	// Publish past the byte budget. Every publish must report NO backpressure
+	// Publish past the byte budget. Every publish must report no backpressure
 	// gate: the server therefore never sets the connection's depth gate and the
 	// publisher reader is never parked.
 	var charge int64
@@ -114,25 +113,25 @@ func TestForceFlushModeHotCachePaceGateInert(t *testing.T) {
 		}
 	}
 
-	// Fixture premise (asserted LAST so a fast failure above is not masked):
+	// Fixture premise (asserted last so a fast failure above is not masked):
 	// the cache must now be within one message's charge of full. That is the
 	// condition the byte gate tests (resident + charge > budget), so the gate
-	// WOULD arm here in fsync:false mode — and the SAME condition is what
+	// would arm here in fsync:false mode, and the same condition is what
 	// TestPublisherPacedToHotCacheCapacity reaches. The non-evicting admission
 	// caps resident bytes at the budget, so "exceeded" means "no room for one
 	// more".
 	require.Greater(t, charge, int64(0), "fixture premise: the first publish must be hot-admitted")
 	require.GreaterOrEqual(t, store.HotCacheResidentBytes(queue)+charge, ec.HotCacheQueueBytes,
-		"fixture premise: the cache must be within one message of full — the condition that arms the pacing gate in fsync:false mode")
+		"fixture premise: the cache must be within one message of full; the condition that arms the pacing gate in fsync:false mode")
 }
 
 // TestHotCachePaceGateWiringByCrashModel is the byte-level guard for the wiring
-// itself: the resolved pacer is PRESENT when the WAL fsync barrier is disabled,
-// PRESENT in durable mode when the confirm fence is an ordering-only barrier
-// (crash_model: barrier on darwin — the fence stops being the throughput
-// limiter, so the gate's cold-read win dominates), and ABSENT under
+// itself: the resolved pacer is present when the WAL fsync barrier is disabled,
+// present in durable mode when the confirm fence is an ordering-only barrier
+// (crash_model: barrier on darwin: the fence stops being the throughput
+// limiter, so the gate's cold-read win dominates), and absent under
 // crash_model: force_flush (and under barrier on a platform where the barrier
-// IS a full flush) — where the ~16 ms flush makes batch size throughput. It
+// is a full flush), where the ~16 ms flush makes batch size throughput. It
 // asserts the structural property directly, independent of whether any gate
 // happens to arm.
 func TestHotCachePaceGateWiringByCrashModel(t *testing.T) {
@@ -140,7 +139,7 @@ func TestHotCachePaceGateWiringByCrashModel(t *testing.T) {
 		t.Helper()
 		ec := interfaces.EngineConfig{
 			HotCacheQueueBytes: 3200,
-			// fsync ON (durable) is the zero value; syncDisabled=true is
+			// fsync on (durable) is the zero value; syncDisabled=true is
 			// fsync:false, which always wires pacing.
 			WALSyncDisabled: syncDisabled,
 			CrashModel:      crashModel,
@@ -165,8 +164,8 @@ func TestHotCachePaceGateWiringByCrashModel(t *testing.T) {
 			"durable + crash_model barrier on a platform with an ordering-only fence must wire "+
 				"the pacer: cold WAL reads, not batch size, are the limiter")
 	} else {
-		// Linux and every other platform: the barrier IS fdatasync (a full
-		// flush), so the 52e0a47 rationale still holds and pacing stays off.
+		// Linux and every other platform: the barrier is fdatasync (a full
+		// flush), so the full-flush rationale still holds and pacing stays off.
 		require.Nil(t, newBroker(t, false, interfaces.CrashModelBarrier).hotPacer,
 			"durable + crash_model barrier on a platform whose barrier is a full flush must "+
 				"leave the publisher path unpaced")

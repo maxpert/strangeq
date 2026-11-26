@@ -8,7 +8,7 @@ import (
 )
 
 // route is one endpoint: a method, a bounded path template (which doubles as
-// the metrics label, OPS-004), and its handler.
+// the metrics label), and its handler.
 type route struct {
 	method  string
 	pattern string
@@ -116,7 +116,7 @@ func routeEndpointList(rt *router) []string {
 	return out
 }
 
-// buildRouter wires every documented endpoint (spec mgmt-01 §8). Honest
+// buildRouter wires every documented endpoint. Honest
 // divergences (501/200 []) are registered as real routes so a client never
 // sees a 404 typo.
 func buildRouter(s *Server) *router {
@@ -145,7 +145,7 @@ func buildRouter(s *Server) *router {
 	get("/api/health/checks", s.hHealthChecks)
 	get("/api/health/checks/{check}", s.hHealthCheck)
 
-	// --- metrics (spec mgmt-07; 501 when telemetry.enabled is false) ---
+	// --- metrics (501 when telemetry.enabled is false) ---
 	get("/api/metrics", s.hMetrics)
 
 	// --- nodes (synthetic, single) ---
@@ -190,7 +190,7 @@ func buildRouter(s *Server) *router {
 	post("/api/queues/{vhost}", s.hQueueCreate)
 	get("/api/queues/{vhost}", s.hQueuesForVHost)
 
-	// --- bindings (BOB-4) ---
+	// --- bindings ---
 	get("/api/bindings", s.hBindings)
 	get("/api/bindings/{vhost}", s.hBindings)
 	// POST/DELETE /api/bindings/{vhost}/e/{source}/{dtype}/{destination}[/{props}]

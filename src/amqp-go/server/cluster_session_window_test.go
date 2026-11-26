@@ -1,0 +1,463 @@
+package server
+
+import (
+	"context"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/maxpert/amqp-go/internal/clusterqueue"
+	"github.com/maxpert/amqp-go/protocol"
+	"github.com/stretchr/testify/require"
+)
+
+const windowQueue = "window"
+
+// sessionRig is a consumer with prefetch credit holding its first deliveries.
+type sessionRig struct {
+	t       *testing.T
+	rt      *windowRuntime
+	h       *frameHarness
+	tags    []uint64 // wire tags of the deliveries read so far
+	bodies  []string
+	session *clusterSession
+}
+
+func newSessionRig(t *testing.T, submitter func(*windowRuntime) ClusterSubmitter, version uint8, prefetch uint16, published int) *sessionRig {
+	t.Helper()
+	rt := newWindowRuntime(t, version)
+	h := newFrameHarness(t, submitter(rt), prefetch)
+	h.declare(windowQueue, nil)
+	for i := range published {
+		h.publish(windowQueue, fmt.Sprintf("m%02d", i))
+	}
+	h.start()
+	r := &sessionRig{t: t, rt: rt, h: h}
+	h.consume(windowQueue, "reader")
+	r.read(int(prefetch))
+	h.b.mu.Lock()
+	for _, entry := range h.b.consumers {
+		r.session = entry.session
+	}
+	h.b.mu.Unlock()
+	return r
+}
+
+func (r *sessionRig) read(n int) {
+	r.t.Helper()
+	for range n {
+		tag, body, _ := r.h.delivery()
+		r.tags = append(r.tags, tag)
+		r.bodies = append(r.bodies, body)
+	}
+}
+
+func (r *sessionRig) ack(i int) {
+	r.h.push(encodeAckFrame(r.t, r.h.ch.ID, r.tags[i], false))
+}
+
+func (r *sessionRig) inflight(n int32) {
+	r.t.Helper()
+	require.Eventually(r.t, func() bool { return r.rt.inflight.Load() == n }, 2*time.Second, time.Millisecond,
+		"want %d commands in flight, have %d", n, r.rt.inflight.Load())
+}
+
+func (r *sessionRig) state() (ready, unacked uint64) { return r.h.counts(windowQueue) }
+
+func (r *sessionRig) holds() int32 { return r.session.holds.Load() }
+
+func pickFate(fates []orderedFate, n int) orderedFate {
+	if n < len(fates) {
+		return fates[n]
+	}
+	return fateApply
+}
+
+func plainSubmitter(r *windowRuntime) ClusterSubmitter { return r }
+
+func TestSessionWindowKeepsKCommandsInFlight(t *testing.T) {
+	r := newSessionRig(t, plainSubmitter, clusterqueue.MachineVersionPipelines, 8, 40)
+	release := r.rt.holdReplies()
+	t.Cleanup(release)
+
+	for i := range clusterSessionWindow {
+		r.ack(i)
+		r.inflight(int32(i + 1))
+	}
+	r.ack(clusterSessionWindow)
+	time.Sleep(50 * time.Millisecond)
+	require.EqualValues(t, clusterSessionWindow, r.rt.inflight.Load(), "a session never has more than K commands in flight")
+	require.EqualValues(t, clusterSessionWindow, r.rt.maxInflight.Load())
+
+	var claimed int
+	for _, c := range r.rt.inOrder() {
+		require.Equal(t, clusterqueue.AckAndClaim, c.Kind)
+		claimed += int(c.ClaimLimit)
+	}
+	require.Equal(t, clusterSessionWindow, claimed, "each of the acks claims one message, assuming the earlier claims were granted")
+
+	release()
+	r.read(clusterSessionWindow + 1)
+	require.Equal(t, []string{"m08", "m09", "m10", "m11", "m12"}, r.bodies[8:], "deliveries arrive in claim order")
+	require.Eventually(t, func() bool {
+		ready, unacked := r.state()
+		return ready == 40-13 && unacked == 8
+	}, 2*time.Second, time.Millisecond)
+	require.EqualValues(t, 8, r.holds())
+	for i, c := range r.rt.inOrder() {
+		require.EqualValues(t, i+2, c.Sequence, "sequences go up by one after the first claim")
+	}
+}
+
+func TestSessionWindowNeverOverClaims(t *testing.T) {
+	r := newSessionRig(t, plainSubmitter, clusterqueue.MachineVersionPipelines, 8, 60)
+	release := r.rt.holdReplies()
+	t.Cleanup(release)
+	r.ack(0)
+	r.inflight(1)
+	for i := 1; i < 6; i++ {
+		r.ack(i)
+	}
+	require.Eventually(t, func() bool { return r.rt.inflight.Load() >= 2 }, 2*time.Second, time.Millisecond)
+	release()
+	r.read(6)
+	require.Eventually(t, func() bool { _, unacked := r.state(); return unacked == 8 }, 2*time.Second, time.Millisecond)
+	// Whatever the batching, the claims never exceeded the credit freed by the
+	// acks before them.
+	granted, acked := 8, 0
+	for _, c := range r.rt.inOrder() {
+		acked += len(c.Attempts)
+		require.LessOrEqual(t, int(c.ClaimLimit), 8-granted+acked, "command %d claims past the credit", c.Sequence)
+		granted += int(c.ClaimLimit)
+	}
+}
+
+func TestSessionWindowStaysOneBelowItsRequirements(t *testing.T) {
+	for name, tc := range map[string]struct {
+		submitter func(*windowRuntime) ClusterSubmitter
+		version   uint8
+	}{
+		"version 4":          {plainSubmitter, clusterqueue.MachineVersionPublishDedup},
+		"no ordered submit":  {func(r *windowRuntime) ClusterSubmitter { return r.withoutOrder() }, clusterqueue.MachineVersionPipelines},
+		"unknown version":    {func(r *windowRuntime) ClusterSubmitter { return r.withoutVersion() }, clusterqueue.MachineVersionPipelines},
+		"unknown and old":    {func(r *windowRuntime) ClusterSubmitter { return r.withoutVersion() }, clusterqueue.MachineVersionPublishDedup},
+		"version 4 no order": {func(r *windowRuntime) ClusterSubmitter { return r.withoutOrder() }, clusterqueue.MachineVersionPublishDedup},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newSessionRig(t, tc.submitter, tc.version, 8, 40)
+			require.Equal(t, 1, r.session.windowLimit())
+			release := r.rt.holdReplies()
+			t.Cleanup(release)
+			r.ack(0)
+			r.inflight(1)
+			r.ack(1)
+			r.ack(2)
+			time.Sleep(50 * time.Millisecond)
+			require.EqualValues(t, 1, r.rt.maxInflight.Load(), "one command at a time, as before the window")
+			release()
+			r.read(3)
+			require.Eventually(t, func() bool { _, unacked := r.state(); return unacked == 8 }, 2*time.Second, time.Millisecond)
+		})
+	}
+}
+
+// Leader loss with three commands in flight: whichever of them committed, every
+// one is replayed and ends with the outcome the model expects.
+func TestSessionWindowReplaysACommittedWindowAfterLeaderLoss(t *testing.T) {
+	for name, fates := range map[string][]orderedFate{
+		"all committed, replies lost": {fateLoseReply, fateLoseReply, fateLoseReply},
+		"first committed, rest lost":  {fateLoseReply, fateDrop, fateDrop},
+		"first lost, rest refused":    {fateDrop, fateApply, fateApply},
+		"all lost":                    {fateDrop, fateDrop, fateDrop},
+		"middle lost":                 {fateApply, fateDrop, fateApply},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newSessionRig(t, plainSubmitter, clusterqueue.MachineVersionPipelines, 8, 40)
+			release := r.rt.holdReplies()
+			t.Cleanup(release)
+			r.rt.setFate(func(n int, _ clusterqueue.QueueCommand) orderedFate { return pickFate(fates, n) })
+			for i := range 3 {
+				r.ack(i)
+				r.inflight(int32(i + 1))
+			}
+			release()
+
+			r.read(3)
+			require.Equal(t, []string{"m08", "m09", "m10"}, r.bodies[8:], "each claim is delivered once, in order")
+			require.Eventually(t, func() bool {
+				ready, unacked := r.state()
+				return ready == 40-11 && unacked == 8
+			}, 2*time.Second, time.Millisecond)
+			require.EqualValues(t, 8, r.holds(), "holds equal what the client has not acked")
+			require.NoError(t, r.session.failed)
+			r.session.mu.Lock()
+			require.Equal(t, r.session.issued, r.session.seq)
+			require.Empty(t, r.session.window)
+			require.Zero(t, r.session.projected)
+			r.session.mu.Unlock()
+			var replayed int
+			for _, c := range r.rt.replayed() {
+				if c.Kind == clusterqueue.AckAndClaim {
+					replayed++
+				}
+			}
+			require.Positive(t, replayed, "the commands whose outcome was unknown were sent again")
+
+			// The session keeps working: the next ack commits and claims.
+			r.ack(3)
+			r.read(1)
+			require.Equal(t, "m11", r.bodies[len(r.bodies)-1])
+			require.Eventually(t, func() bool {
+				ready, unacked := r.state()
+				return ready == 40-12 && unacked == 8
+			}, 2*time.Second, time.Millisecond)
+		})
+	}
+}
+
+func awaitMethod(t *testing.T, h *frameHarness, class, method uint16, within time.Duration) bool {
+	t.Helper()
+	deadline := time.After(within)
+	for {
+		select {
+		case frame, ok := <-h.out:
+			if !ok {
+				return false
+			}
+			if c, m, isMethod := methodIDs(frame); isMethod && c == class && m == method {
+				return true
+			}
+		case <-deadline:
+			return false
+		}
+	}
+}
+
+// Cancel and close both commit the commands in flight, in order, before the
+// consumer's session is released, so an acked message is never requeued.
+func TestSessionWindowDrainsOnCancelAndClose(t *testing.T) {
+	for name, tc := range map[string]struct {
+		end        func(*sessionRig)
+		class, ack uint16
+	}{
+		"cancel": {func(r *sessionRig) { r.h.cancelConsumer("reader") }, 60, 31},
+		"close":  {func(r *sessionRig) { r.h.closeChannel() }, 20, protocol.ChannelCloseOK},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newSessionRig(t, plainSubmitter, clusterqueue.MachineVersionPipelines, 8, 40)
+			release := r.rt.holdReplies()
+			t.Cleanup(release)
+			for i := range 3 {
+				r.ack(i)
+				r.inflight(int32(i + 1))
+			}
+			tc.end(r)
+			require.False(t, awaitMethod(t, r.h, tc.class, tc.ack, 100*time.Millisecond),
+				"the reply waits for the commands in flight")
+			release()
+			require.True(t, awaitMethod(t, r.h, tc.class, tc.ack, 2*time.Second), "the reply follows once they commit")
+
+			// 8 delivered and 3 more claimed by the acks; the 3 acked are gone and
+			// the 8 held ones are back in the queue.
+			require.Eventually(t, func() bool {
+				ready, unacked := r.state()
+				return ready == 40-3 && unacked == 0
+			}, 2*time.Second, time.Millisecond)
+			require.Zero(t, r.h.b.QueuedSettlementsDropped())
+			info, err := r.h.b.describe(context.Background(), windowQueue)
+			require.NoError(t, err)
+			require.EqualValues(t, 37, info.Ready)
+		})
+	}
+}
+
+// consumeAll publishes n messages and has a client ack each delivery as it
+// arrives, then returns the session commands the broker issued.
+func consumeAll(t *testing.T, rt *windowRuntime, n int, prefetch uint16) (commands int) {
+	t.Helper()
+	h := newFrameHarness(t, rt, prefetch)
+	h.declare(windowQueue, nil)
+	for i := range n {
+		h.publish(windowQueue, fmt.Sprintf("m%04d", i))
+	}
+	h.start()
+	h.consume(windowQueue, "reader")
+	before := rt.count(clusterqueue.AckAndClaim, clusterqueue.ClaimBatch, clusterqueue.SettleBatch, clusterqueue.AckMessage)
+	for range n {
+		tag, _, _ := h.delivery()
+		h.push(encodeAckFrame(t, h.ch.ID, tag, false))
+	}
+	require.Eventually(t, func() bool { ready, unacked := h.counts(windowQueue); return ready == 0 && unacked == 0 },
+		5*time.Second, time.Millisecond)
+	return rt.count(clusterqueue.AckAndClaim, clusterqueue.ClaimBatch, clusterqueue.SettleBatch, clusterqueue.AckMessage) - before
+}
+
+// A window sends smaller commands, more of them, because an ack no longer waits
+// for the one in flight. The budget is the worst of 25 runs on darwin/arm64,
+// 37 for one command at a time (35-37) and 97 for four (82-97), plus 60%:
+// batching depends on timing, so a loaded runner needs the room. A change that
+// makes a window send a command per ack would be about 1,000.
+func TestSessionWindowCommandsPerDelivery(t *testing.T) {
+	const n = 1000
+	for _, tc := range []struct {
+		name     string
+		version  uint8
+		budget   int
+		inflight int32
+	}{
+		{"one at a time", clusterqueue.MachineVersionPublishDedup, 60, 1},
+		{"window of four", clusterqueue.MachineVersionPipelines, 155, clusterSessionWindow},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := newWindowRuntime(t, tc.version)
+			rt.latency = 300 * time.Microsecond
+			commands := consumeAll(t, rt, n, 100)
+			t.Logf("%d session commands for %d deliveries, at most %d in flight", commands, n, rt.maxInflight.Load())
+			if !raceEnabled {
+				require.LessOrEqual(t, commands, tc.budget*n/1000, "session commands per 1,000 deliveries")
+			}
+			require.LessOrEqual(t, rt.maxInflight.Load(), tc.inflight)
+		})
+	}
+}
+
+// A lone process-durability node commits without a sync or a peer, so a
+// window would only split deliveries into smaller batches: one at a time.
+func TestSessionWindowShutOnALocalProcessNode(t *testing.T) {
+	local := func(r *windowRuntime) ClusterSubmitter { return localProcessRuntime{r} }
+	r := newSessionRig(t, local, clusterqueue.MachineVersionPipelines, 8, 40)
+	require.Equal(t, 1, r.session.windowLimit())
+	release := r.rt.holdReplies()
+	t.Cleanup(release)
+	r.ack(0)
+	r.inflight(1)
+	r.ack(1)
+	r.ack(2)
+	time.Sleep(50 * time.Millisecond)
+	require.EqualValues(t, 1, r.rt.maxInflight.Load(), "one command at a time")
+	release()
+	r.read(3)
+	require.Eventually(t, func() bool { _, unacked := r.state(); return unacked == 8 }, 2*time.Second, time.Millisecond)
+}
+
+// A leader that refuses before the log took nothing, so the command runs in
+// place after the ones before it, with the next sequence.
+func TestSessionWindowRunsInPlaceWhenNothingWasProposed(t *testing.T) {
+	r := newSessionRig(t, plainSubmitter, clusterqueue.MachineVersionPipelines, 8, 40)
+	r.ack(0)
+	require.Eventually(t, func() bool { return r.rt.count(clusterqueue.AckAndClaim) == 1 }, 2*time.Second, time.Millisecond)
+	r.rt.refuse.Store(true)
+	for i := 1; i < 5; i++ {
+		r.ack(i)
+	}
+	r.read(5)
+	require.Equal(t, []string{"m08", "m09", "m10", "m11", "m12"}, r.bodies[8:])
+	require.Positive(t, len(r.rt.replayed())-1, "the refused commands ran through Submit, after the first")
+	require.Eventually(t, func() bool { _, unacked := r.state(); return unacked == 8 }, 2*time.Second, time.Millisecond)
+	require.NoError(t, r.session.failed)
+	for i, c := range r.rt.log()[1:] {
+		require.EqualValues(t, i+2, c.Sequence, "no sequence is skipped or repeated")
+	}
+}
+
+func windowConsumer(t *testing.T, rt *windowRuntime, n int) (*frameHarness, *clusterConsumer, []clusterqueue.AttemptID) {
+	t.Helper()
+	h := newFrameHarness(t, rt, 100)
+	h.declare(windowQueue, nil)
+	for i := range n {
+		h.publish(windowQueue, fmt.Sprintf("m%02d", i))
+	}
+	h.startManualConsumer(windowQueue, n)
+	attempts := make([]clusterqueue.AttemptID, n)
+	for i, tag := range h.tags {
+		attempts[i] = h.attempt(tag)
+	}
+	return h, h.entry, attempts
+}
+
+// Draining a queue of runs of different kinds keeps up to K in flight and
+// commits every run, in order.
+func TestSessionWindowFlushIssuesQueuedRunsInOrder(t *testing.T) {
+	rt := newWindowRuntime(t, clusterqueue.MachineVersionPipelines)
+	h, entry, a := windowConsumer(t, rt, 8)
+	s := entry.session
+	release := rt.holdReplies()
+	t.Cleanup(release)
+	s.enqueueSettles(clusterqueue.AckMessage, a[0:2])
+	s.enqueueSettles(clusterqueue.DropMessage, a[2:3])
+	s.enqueueSettles(clusterqueue.AckMessage, a[3:5])
+	s.enqueueSettles(clusterqueue.DropMessage, a[5:6])
+	s.enqueueSettles(clusterqueue.AckMessage, a[6:8])
+
+	type flushed struct {
+		n   int
+		err error
+	}
+	done := make(chan flushed, 1)
+	go func() {
+		n, err := entry.flushQueued()
+		done <- flushed{n, err}
+	}()
+	require.Eventually(t, func() bool { return rt.inflight.Load() == clusterSessionWindow }, 2*time.Second, time.Millisecond)
+	time.Sleep(20 * time.Millisecond)
+	require.EqualValues(t, clusterSessionWindow, rt.maxInflight.Load(), "the fifth run waits for room")
+	release()
+	var got flushed
+	select {
+	case got = <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("flush did not return")
+	}
+	require.NoError(t, got.err)
+	require.Equal(t, 8, got.n)
+	var kinds []clusterqueue.QueueCommandKind
+	for _, c := range rt.inOrder() {
+		kinds = append(kinds, c.Kind)
+		require.Equal(t, uint64(len(kinds))+1, c.Sequence, "the initial claim took sequence 1")
+	}
+	require.Equal(t, []clusterqueue.QueueCommandKind{clusterqueue.SettleBatch, clusterqueue.DropMessage, clusterqueue.SettleBatch,
+		clusterqueue.DropMessage, clusterqueue.SettleBatch}, kinds, "runs are sent in the order they were queued")
+	require.Zero(t, s.holds.Load())
+	ready, unacked := h.counts(windowQueue)
+	require.Zero(t, ready+unacked, "all eight were acked or dropped")
+	require.Empty(t, s.window)
+	require.Zero(t, s.projected)
+}
+
+// A window that cannot learn a command's outcome ends the session and counts
+// what it carried, as a synchronous command does.
+func TestSessionWindowFailsTheSessionWhenAnOutcomeStaysUnknown(t *testing.T) {
+	rt := newWindowRuntime(t, clusterqueue.MachineVersionPipelines)
+	_, entry, a := windowConsumer(t, rt, 4)
+	s := entry.session
+	release := rt.holdReplies()
+	t.Cleanup(release)
+	s.enqueueSettles(clusterqueue.AckMessage, a[0:2])
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	_, err := entry.nextManualClaims(ctx)
+	require.Error(t, err)
+	require.Error(t, s.failed)
+	require.ErrorIs(t, s.ctx.Err(), context.Canceled, "the session was cancelled")
+	require.EqualValues(t, 2, entry.session.broker.QueuedSettlementsDropped())
+	require.Empty(t, s.window)
+}
+
+// A command whose reply was lost and cannot be replayed ends the session too.
+func TestSessionWindowFailsTheSessionWhenAReplayFails(t *testing.T) {
+	rt := newWindowRuntime(t, clusterqueue.MachineVersionPipelines)
+	_, entry, a := windowConsumer(t, rt, 4)
+	s := entry.session
+	rt.setFate(func(int, clusterqueue.QueueCommand) orderedFate { return fateLoseReply })
+	broken := fmt.Errorf("unreachable")
+	rt.submitErr.Store(&broken)
+	s.enqueueSettles(clusterqueue.AckMessage, a[0:2])
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	_, err := entry.nextManualClaims(ctx)
+	require.Error(t, err)
+	require.ErrorContains(t, s.failed, "outcome uncertain")
+	require.EqualValues(t, 2, entry.session.broker.QueuedSettlementsDropped())
+}

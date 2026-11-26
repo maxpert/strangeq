@@ -112,12 +112,12 @@ func mgmtScrapeCounter(t *testing.T, g prometheus.Gatherer, name string, labels 
 	return 0
 }
 
-// TestManagementShedLoad_CountedAsPreRoute5xx (OPS-062, spec 06 §3.1): a request
+// TestManagementShedLoad_CountedAsPreRoute5xx checks that a request
 // refused by the in-flight cap is a 5xx and MUST be visible in
 // amqp_management_requests_total{status_class="5"}. It is shed before routing,
-// so its endpoint label is the bounded sentinel "pre_route" (OPS-004), never the
-// raw path. Before the fix the early return was uncounted, so the family was
-// blind to exactly the shed-load event OPS-062 exists to expose.
+// so its endpoint label is the bounded sentinel "pre_route", never the
+// raw path. The early return must be counted, or the family would be blind to
+// exactly the shed-load event it exists to expose.
 func TestManagementShedLoad_CountedAsPreRoute5xx(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	c := metrics.NewCollectorWithRegistry(reg, "amqp")
@@ -174,7 +174,7 @@ func TestManagementShedLoad_CountedAsPreRoute5xx(t *testing.T) {
 	}
 }
 
-// TestManagementJobsGauge_TracksQueueLifecycle (MEDIUM-2): the job pool feeds
+// TestManagementJobsGauge_TracksQueueLifecycle checks that the job pool feeds
 // amqp_management_jobs{state}. With a single worker busy on a blocking job, a
 // second submit is deterministically queued.
 func TestManagementJobsGauge_TracksQueueLifecycle(t *testing.T) {
@@ -233,11 +233,10 @@ func TestManagementJobsGauge_TracksQueueLifecycle(t *testing.T) {
 	}
 }
 
-// TestManagementPublishCountsCoreFamilies (FINDING 9): the management HTTP
-// publish path called the broker directly and never moved
-// amqp_messages_published_total / _bytes_total, so a management publish was
-// invisible in the message metrics. A routed management publish must count one
-// published message with its byte size.
+// TestManagementPublishCountsCoreFamilies checks that a routed management HTTP
+// publish counts one published message with its byte size in
+// amqp_messages_published_total / _bytes_total, so it is visible in the message
+// metrics like an AMQP publish.
 func TestManagementPublishCountsCoreFamilies(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	c := metrics.NewCollectorWithRegistry(reg, "amqp")
@@ -269,7 +268,7 @@ func TestManagementPublishCountsCoreFamilies(t *testing.T) {
 	}
 }
 
-// TestManagementSnapshotLockWait_RecordedOnConnectionSnapshot (MEDIUM-2): the
+// TestManagementSnapshotLockWait_RecordedOnConnectionSnapshot checks that the
 // permitted Server.Mutex.RLock a management snapshot takes is timed. The
 // overview's production path uses the lock-free entity seam, so the reachable
 // observation point is the connections/channels snapshot.

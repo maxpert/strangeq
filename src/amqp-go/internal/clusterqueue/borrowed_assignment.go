@@ -17,7 +17,11 @@ type BodyLease interface{ Release() }
 // Items transfers once to the dispatcher; unused pages must be released.
 type BorrowedAssignmentPage struct {
 	Through AttemptID
-	Items   []Delivery
+	// Ready is the queue depth after assignment, read at capture.
+	Ready uint64
+	// DeadLettering is the queue's dead letters no destination holds yet, read at capture.
+	DeadLettering uint64
+	Items         []Delivery
 }
 
 func (p *BorrowedAssignmentPage) TakeItems() []Delivery {
@@ -89,9 +93,11 @@ func (m *Machine) CaptureLocalAssignmentPage(request AssignmentRequest, allowBor
 	if err != nil {
 		return nil, 0, err
 	}
+	ready, deadLettering := m.readyCount(request.Queue), m.DeadLettering(request.Queue)
 	if allowBorrow {
 		page, err := m.borrowAssignmentItems(items, through)
 		if err == nil {
+			page.Ready, page.DeadLettering = ready, deadLettering
 			return singleLocalPage(func() (*BorrowedAssignmentPage, error) { return page, nil }), 0, nil
 		}
 		if !errors.Is(err, errBorrowedAssignmentUnavailable) {
@@ -108,7 +114,7 @@ func (m *Machine) CaptureLocalAssignmentPage(request AssignmentRequest, allowBor
 	}
 	return singleLocalPage(func() (*BorrowedAssignmentPage, error) {
 		// This is ordinary copied response storage, bounded by the selected
-		// page and existing reply slots. It is NOT charged to the hot cache.
+		// page and existing reply slots. It is not charged to the hot cache.
 		scratch := make([]byte, copyBytes)
 		for i := range items {
 			size := items[i].bodySize()
@@ -121,7 +127,7 @@ func (m *Machine) CaptureLocalAssignmentPage(request AssignmentRequest, allowBor
 			items[i].Body, items[i].cold = data, nil
 			scratch = scratch[size:]
 		}
-		return &BorrowedAssignmentPage{Through: through, Items: items}, nil
+		return &BorrowedAssignmentPage{Through: through, Ready: ready, DeadLettering: deadLettering, Items: items}, nil
 	}), copyBytes, nil
 }
 
@@ -154,7 +160,7 @@ func (m *Machine) borrowAssignmentItems(items []Delivery, through AttemptID) (*B
 	c.mu.Lock()
 	for _, item := range items {
 		b := item.cold
-		if item.Packed || b == nil || b.hotPayloads != c || b.hotPayload == nil ||
+		if item.Packed || b == nil || b.splice != nil || b.hotPayloads != c || b.hotPayload == nil ||
 			!b.hotPayload.linked || b.hotPayload.data == nil {
 			c.mu.Unlock()
 			<-c.pageSlots

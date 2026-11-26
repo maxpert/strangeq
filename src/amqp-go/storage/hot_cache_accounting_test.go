@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-// THE PER-QUEUE ACCOUNTING IS EXACT.
+// The per-queue accounting is exact.
 //
 // Each queue owns its byte accounting (hotCacheQueue.used, under the queue's
 // own lock) and the cache publishes the sum of all of them in one atomic
@@ -13,7 +13,7 @@ import (
 // observable mirror, so a leak or a double count cannot hide.
 
 // hotCacheAssertAccountingIsExact checks the hot cache's byte accounting
-// against the AUTHORITATIVE per-queue counters.
+// against the authoritative per-queue counters.
 //
 // The global counter is the sum of every queue's own accounting, and the
 // mirror map is the observable projection of it. A leak or a double count
@@ -62,7 +62,7 @@ func hotCacheAssertAccountingIsExact(t *testing.T, cache *hotCache) {
 
 // TestHotCachePerQueueAccountingIsExact pins that the accounting of every
 // queue adds up to the global counter, and that the mirror never drifts from
-// the queue's own counter -- including after the queues are emptied.
+// the queue's own counter, including after the queues are emptied.
 func TestHotCachePerQueueAccountingIsExact(t *testing.T) {
 	queues := []string{"q0", "q1", "q2"}
 	charge := cacheCharge("q0", perQueueTestMessage(1))

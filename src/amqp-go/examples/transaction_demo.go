@@ -31,12 +31,12 @@ func main() {
 		log.Fatalf("Failed to create server: %v", err)
 	}
 
-	fmt.Printf("✅ Server created with transaction support\n")
+	fmt.Printf("Server created with transaction support\n")
 	fmt.Printf("   Storage Backend: %s\n", cfg.Storage.Backend)
 
 	// Demonstrate transaction manager
 	if amqpServer.TransactionManager != nil {
-		fmt.Println("✅ Transaction Manager initialized")
+		fmt.Println("Transaction Manager initialized")
 
 		// Get initial statistics
 		stats := amqpServer.TransactionManager.GetTransactionStats()
@@ -47,14 +47,14 @@ func main() {
 		// Demo transaction operations
 		demoTransactionOperations(amqpServer.TransactionManager)
 	} else {
-		fmt.Println("❌ Transaction Manager not available")
+		fmt.Println("Transaction Manager not available")
 	}
 
 	fmt.Println("\nDemo completed successfully!")
 }
 
 func demoTransactionOperations(tm interfaces.TransactionManager) {
-	fmt.Println("\n🔄 Transaction Operations Demo")
+	fmt.Println("\nTransaction Operations Demo")
 
 	channelID := uint16(1)
 
@@ -64,11 +64,11 @@ func demoTransactionOperations(tm interfaces.TransactionManager) {
 		log.Printf("Failed to select transaction: %v", err)
 		return
 	}
-	fmt.Printf("   ✅ Started transaction on channel %d\n", channelID)
+	fmt.Printf("   Started transaction on channel %d\n", channelID)
 
 	// Check transaction state
 	if tm.IsTransactional(channelID) {
-		fmt.Printf("   ✅ Channel %d is in transactional mode\n", channelID)
+		fmt.Printf("   Channel %d is in transactional mode\n", channelID)
 		state := tm.GetState(channelID)
 		fmt.Printf("   Transaction state: %v\n", state)
 	}
@@ -89,14 +89,14 @@ func demoTransactionOperations(tm interfaces.TransactionManager) {
 		log.Printf("Failed to add publish operation: %v", err)
 		return
 	}
-	fmt.Printf("   ✅ Added publish operation\n")
+	fmt.Printf("   Added publish operation\n")
 
 	err = tm.AddOperation(channelID, ackOp)
 	if err != nil {
 		log.Printf("Failed to add ack operation: %v", err)
 		return
 	}
-	fmt.Printf("   ✅ Added acknowledgment operation\n")
+	fmt.Printf("   Added acknowledgment operation\n")
 
 	// Check pending operations
 	pending, err := tm.GetPendingOperations(channelID)
@@ -104,7 +104,7 @@ func demoTransactionOperations(tm interfaces.TransactionManager) {
 		log.Printf("Failed to get pending operations: %v", err)
 		return
 	}
-	fmt.Printf("   📋 Pending operations: %d\n", len(pending))
+	fmt.Printf("   Pending operations: %d\n", len(pending))
 
 	// Demonstrate rollback
 	err = tm.Rollback(channelID)
@@ -112,7 +112,7 @@ func demoTransactionOperations(tm interfaces.TransactionManager) {
 		log.Printf("Failed to rollback: %v", err)
 		return
 	}
-	fmt.Printf("   ✅ Rolled back transaction (operations discarded)\n")
+	fmt.Printf("   Rolled back transaction (operations discarded)\n")
 
 	// Check that operations were cleared
 	pending, err = tm.GetPendingOperations(channelID)
@@ -120,7 +120,7 @@ func demoTransactionOperations(tm interfaces.TransactionManager) {
 		log.Printf("Failed to get pending operations: %v", err)
 		return
 	}
-	fmt.Printf("   📋 Pending operations after rollback: %d\n", len(pending))
+	fmt.Printf("   Pending operations after rollback: %d\n", len(pending))
 
 	// Demo commit with new operations
 	publishOp2 := transaction.NewPublishOperation("demo.exchange", "commit.key", message)
@@ -134,14 +134,14 @@ func demoTransactionOperations(tm interfaces.TransactionManager) {
 	// For this demo, commit will fail gracefully due to no executor
 	err = tm.Commit(channelID)
 	if err != nil {
-		fmt.Printf("   ⚠️  Commit failed (expected - no executor set): %v\n", err)
+		fmt.Printf("   Warning: commit failed (expected - no executor set): %v\n", err)
 	} else {
-		fmt.Printf("   ✅ Committed transaction\n")
+		fmt.Printf("   Committed transaction\n")
 	}
 
 	// Final statistics
 	stats := tm.GetTransactionStats()
-	fmt.Printf("   📊 Final Statistics:\n")
+	fmt.Printf("   Final Statistics:\n")
 	fmt.Printf("      Active Transactions: %d\n", stats.ActiveTransactions)
 	fmt.Printf("      Total Commits: %d\n", stats.TotalCommits)
 	fmt.Printf("      Total Rollbacks: %d\n", stats.TotalRollbacks)
@@ -153,5 +153,5 @@ func demoTransactionOperations(tm interfaces.TransactionManager) {
 		log.Printf("Failed to close transaction: %v", err)
 		return
 	}
-	fmt.Printf("   ✅ Closed transaction on channel %d\n", channelID)
+	fmt.Printf("   Closed transaction on channel %d\n", channelID)
 }

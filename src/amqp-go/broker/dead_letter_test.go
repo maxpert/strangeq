@@ -8,8 +8,8 @@ import (
 )
 
 // TestDeadLetterReasonConstants pins the exact wire strings RabbitMQ uses for
-// the x-death "reason" field. These are part of the Wave 2 frozen contract.
-// delivery_limit is deliberately NOT defined (reserved, not emitted).
+// the x-death "reason" field. These are part of the frozen contract.
+// delivery_limit is deliberately not defined (reserved, not emitted).
 func TestDeadLetterReasonConstants(t *testing.T) {
 	if DeadLetterRejected != "rejected" {
 		t.Errorf("DeadLetterRejected = %q, want rejected", DeadLetterRejected)
@@ -24,7 +24,7 @@ func TestDeadLetterReasonConstants(t *testing.T) {
 
 // TestDeadLetterNilPolicy_ReturnsNilWithoutTouchingStorage pins the frozen
 // DLX-seam contract for the no-DLX cases: a nil (or DLX-less) policy is a silent
-// no-op that returns nil and never touches broker storage — so a zero-value
+// no-op that returns nil and never touches broker storage, so a zero-value
 // broker is a valid receiver. The full-body behavior (republish, cycle filter,
 // expiration strip) is covered in dead_letter_body_test.go against a real
 // broker. See also TestDeadLetter_NilPolicyIsNoop.
@@ -169,7 +169,7 @@ func TestAnnotateXDeath_OriginalExpirationOnlyForExpired(t *testing.T) {
 
 // TestAnnotateXDeath_Aggregation verifies repeat dead-lettering from the same
 // (queue,reason) increments count and moves the entry to the front, while a new
-// pair prepends a fresh entry — so x-death[0] is always the most recent.
+// pair prepends a fresh entry, so x-death[0] is always the most recent.
 func TestAnnotateXDeath_Aggregation(t *testing.T) {
 	base := time.Unix(1_700_000_000, 0).UTC()
 
@@ -202,11 +202,11 @@ func TestAnnotateXDeath_Aggregation(t *testing.T) {
 	assertEntry(t, entries[0], "Q1", DeadLetterRejected, 3)
 	assertEntry(t, entries[1], "Q2", DeadLetterExpired, 1)
 
-	// WS-D §13 (D6/R13, mc.erl update_death): on a repeat death the EXISTING
-	// entry is preserved verbatim — `time` stays the FIRST death's time; only
-	// count advances. (The old merge-from-current behaviour is gone.)
+	// (mc.erl update_death): on a repeat death the existing
+	// entry is preserved verbatim: `time` stays the first death's time; only
+	// count advances.
 	if ts := entries[0]["time"].(time.Time); ts.Unix() != base.Unix() {
-		t.Errorf("aggregated entry time = %v, want the FIRST death's time %v (R13 preserve-on-repeat)", ts.Unix(), base.Unix())
+		t.Errorf("aggregated entry time = %v, want the FIRST death's time %v (preserve-on-repeat)", ts.Unix(), base.Unix())
 	}
 }
 
@@ -243,7 +243,7 @@ func TestAnnotateXDeath_FirstDeathSetOnce(t *testing.T) {
 	}
 }
 
-// TestAnnotateXDeath_PreexistingFirstDeathNotOverwritten verifies that when a
+// TestAnnotateXDeath_PreexistingFirstDeathNotOverwritten checks that when a
 // message arrives already carrying x-first-death-reason (e.g. recovered from a
 // prior death), annotateXDeath leaves the first-death fields untouched.
 func TestAnnotateXDeath_PreexistingFirstDeathNotOverwritten(t *testing.T) {
@@ -263,8 +263,8 @@ func TestAnnotateXDeath_PreexistingFirstDeathNotOverwritten(t *testing.T) {
 // wire-legal AMQP field-table value types: EncodeFieldTable recursively rejects
 // any unsupported type, so a clean encode confirms the field array of tables
 // (int64 count, timestamp time, field-array routing-keys, longstr strings) is
-// exactly the durable/wire shape SQ-10 and W2 depend on. A full decode
-// round-trip is exercised by W2's durable-roundtrip and W7's conformance suite.
+// exactly the durable/wire shape durable recovery depends on. A full decode
+// round-trip is exercised by the durable-roundtrip and conformance suites.
 func TestAnnotateXDeath_WireEncodable(t *testing.T) {
 	h := annotateXDeath(nil, xDeathEvent{
 		queue:       "q",

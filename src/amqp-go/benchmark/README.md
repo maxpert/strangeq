@@ -1,50 +1,61 @@
-# StrangeQ Performance Benchmarks
+# perftest
 
-`cmd/perftest` measures one broker endpoint. It uses
+`cmd/perftest` is a load generator for any AMQP 0.9.1 broker. It uses
 [amqp091-go](https://github.com/rabbitmq/amqp091-go). Producers and consumers run on
-separate connections, and consumers use manual acknowledgement with a QoS prefetch. Use
-this guide for a quick single-endpoint workload. For controlled single-node Classic and
-three-voter quorum comparisons, use the [comparison runner](CLUSTER_COMPARISON.md),
-which records topology, durability, payload profile, and paired evidence.
-The guide also records the [StrangeQ-only activation benchmark](CLUSTER_COMPARISON.md#post-activation-strangeq-comparison).
+separate connections, and consumers use manual acks with a QoS prefetch unless you pass
+`-autoack`. It's the client behind the published
+[StrangeQ vs RabbitMQ numbers](../../../docs/BENCHMARKS.md), which also lists the exact
+flags for each workload.
 
-## Quick Start
+## Quick start
+
+From `src/amqp-go`, start a broker:
 
 ```bash
-cd src/amqp-go
 go run ./cmd/amqp-server
 ```
 
-Wait for the broker to listen, then run these commands in a second terminal from
-`src/amqp-go`.
+In a second terminal, also from `src/amqp-go`:
 
 ```bash
 # 1 producer / 1 consumer, 1 KiB, 20 seconds
 go run ./cmd/perftest -url amqp://guest:guest@localhost:5672/ \
   -durable -confirm -producers 1 -consumers 1 -size 1024 -duration 20s
 
-# 10 producers / 10 consumers
+# 10 producers / 10 consumers over 10 queues, random bodies
 go run ./cmd/perftest -url amqp://guest:guest@localhost:5672/ \
-  -durable -confirm -producers 10 -consumers 10 -size 1024 -duration 20s
+  -durable -confirm -body random -producers 10 -consumers 10 -queues 10 -duration 20s
 ```
 
-## Command Line Options
+## Options
 
 | Option | Default | Description |
 |--------|---------|-------------|
 | `-url` | `amqp://guest:guest@localhost:5672/` | AMQP connection URI |
-| `-producers` | 1 | Number of producer connections |
-| `-consumers` | 1 | Number of consumer connections |
-| `-duration` | 30s | Test duration |
-| `-drain-timeout` | 30s | Max time to drain the consumer backlog after the publish window before counting the remainder as lost |
-| `-size` | 1024 | Message size in bytes |
-| `-durable` | false | Durable queue and persistent messages |
-| `-confirm` | false | Publisher confirms; the run FAILS if any publish is never confirmed |
-| `-confirm-grace` | 15s | How long to wait after the run for outstanding confirms to drain |
-| `-outstanding` | 1000 | Maximum unconfirmed publishes in flight per producer (0 = unbounded) |
+| `-producers` | 1 | Producer goroutines |
+| `-consumers` | 1 | Consumer goroutines |
+| `-duration` | 30s | Publish window |
+| `-drain-timeout` | 30s | How long to drain the backlog after the publish window before counting the rest as lost |
+| `-size` | 1024 | Message body size in bytes |
+| `-body` | `default` | `default` (zero-filled) or `random` (unique high-entropy body per message) |
+| `-durable` | false | Durable queues and persistent messages |
+| `-persistent` | follows `-durable` | Persistent messages, set on its own. `-durable -persistent=false` sends transient messages to a durable queue |
+| `-confirm` | false | Publisher confirms. The run fails if any publish is never confirmed |
+| `-confirm-grace` | 15s | How long to wait for outstanding confirms after the run |
+| `-outstanding` | 1000 | Max unconfirmed publishes per producer (0 = unbounded) |
+| `-prefetch` | 100 | Consumer QoS prefetch count |
+| `-autoack` | false | Consume with auto-ack |
+| `-multiack` | 1 | Ack with `multiple=true` every N deliveries (N <= prefetch) |
+| `-rate` | 0 | Per-producer publish rate in msgs/s (0 = unlimited) |
+| `-prefill` | 0 | Consume-only run: publish exactly N confirmed messages first, then consume them with no producers |
 | `-queue` | `perf-test` | Queue name |
-| `-exchange` | (empty) | Exchange name (default = default exchange) |
-| `-prefetch` | 100 | Consumer prefetch count |
+| `-queues` | 1 | Number of queues (`<queue>-1` to `<queue>-N`). Producers and consumers are spread round-robin |
+| `-exchange` | (empty) | Exchange name (empty = default exchange) |
+| `-fanout` | false | Bind all queues to one fanout exchange (`-exchange`, default `<queue>-fanout`) and publish to it |
+| `-dlx` | false | Dead-lettering run: each source queue dead-letters to `<queue>-dlq-i`, source consumers reject without requeue, DLQ consumers ack, and the run reconciles confirmed messages against DLQ deliveries. Needs `-durable` and `-confirm` |
+| `-dlq-consumers` | 0 | DLQ consumers with `-dlx` (0 = same as `-consumers`) |
+| `-queue-type` | (empty) | `x-queue-type` on every queue (`classic` or `quorum`). With `-dlx`, `quorum` or empty also sets `x-dead-letter-strategy=at-least-once` and `x-overflow=reject-publish` |
+| `-role` | `all` | `all`, `producer` or `consumer`, so the two sides can run as separate processes on the same queues |
 
 ## Output
 
@@ -62,28 +73,35 @@ Consumer latency  p50=…  p75=…  p95=…  p99=…  p99.9=…
 Confirm latency   p50=…  p75=…  p95=…  p99=…  p99.9=…
 ```
 
-`Consumed` is the in-window receive rate (the headline throughput). `Delivered` counts
-all deliveries, including the drain after the publish window. `Lost` is the published
-count minus deliveries seen by the drain deadline. It can include a backlog still
-waiting at that deadline. It is not proof of durable message loss. Confirm mode fails on
-negative or unresolved confirms, but it does not establish restart or failover safety.
-Check logs and require positive publish and delivery counts before accepting a run.
+`Consumed` is the receive rate inside the publish window. `Delivered` counts every
+delivery, including the drain after the window. `Lost` is published minus delivered at
+the drain deadline. A backlog still queued at that deadline shows up as lost, so give
+saturating runs a long `-drain-timeout` (the published numbers use 180 s). `Published
+avg/s` can include messages the broker buffered rather than delivered, so read the
+per-second `recv` series for steady throughput. With `-dlx` the summary adds rejected,
+DLQ and reconcile lines.
 
-## Running Against RabbitMQ
+A clean run doesn't prove restart or failover safety. It shows the broker confirmed and
+delivered everything in that run.
 
-Use host port 5673 so the local StrangeQ process can remain on 5672. Run from
-`src/amqp-go`. Wait for RabbitMQ to finish startup before starting the workload.
+## Against RabbitMQ
+
+Use a separate port so StrangeQ can stay on 5672. With Docker:
 
 ```bash
-docker run -d --rm --name rabbitmq-bench -p 127.0.0.1:5673:5672 rabbitmq:4.4.0-management
+docker run -d --rm --name rabbitmq-bench -p 127.0.0.1:5673:5672 rabbitmq:4.4.0
 go run ./cmd/perftest -url amqp://guest:guest@localhost:5673/ \
   -durable -confirm -producers 10 -consumers 10 -duration 20s
 docker stop rabbitmq-bench
 ```
 
-For a nonempty `-exchange`, declare the exchange and bind `-queue` to it with the queue
-name as routing key before running. The command declares its queue but does not declare
-exchanges or bindings.
+On macOS with Homebrew RabbitMQ, `scripts/local_rabbitmq.sh` starts a 1-node or 3-node
+RabbitMQ without touching its services. See [Benchmarks](../../../docs/BENCHMARKS.md#run-it-yourself).
 
-Use an empty benchmark queue for each trial. This command reuses the named queue and
-does not isolate broker storage or collect paired resource evidence.
+perftest declares its queues, and with `-fanout` the fanout exchange and bindings. For
+any other nonempty `-exchange`, declare the exchange and bind each queue to it with the
+queue name as routing key first. Use fresh queues for each run, since a leftover backlog
+skews the numbers.
+
+The [cluster comparison runner](CLUSTER_COMPARISON.md) is a separate harness that drives
+RabbitMQ's Java PerfTest against both brokers.

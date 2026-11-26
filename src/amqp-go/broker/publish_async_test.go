@@ -15,11 +15,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestAsyncConfirm_NotVisibleBeforeDurable (TDD test 7, guards A3).
+// TestAsyncConfirm_NotVisibleBeforeDurable (guards delivery-before-durable).
 //
 // PublishMessageAsyncConfirm defers a durable copy's consumer-visibility
 // (queueState.Publish) into that copy's WAL fsync completion. With the fsync
-// gated, the published tag must NOT be claimable and the ready count must stay
+// gated, the published tag must not be claimable and the ready count must stay
 // zero; only after the fsync is released does the message become visible and
 // the aggregator fire onDurable exactly once.
 func TestAsyncConfirm_NotVisibleBeforeDurable(t *testing.T) {
@@ -32,7 +32,7 @@ func TestAsyncConfirm_NotVisibleBeforeDurable(t *testing.T) {
 	defer restore()
 
 	b, cleanup := createTestBroker(t)
-	// Release the gated WAL fsync BEFORE cleanup() joins the WAL commit loop:
+	// Release the gated WAL fsync before cleanup() joins the WAL commit loop:
 	// a failure before release must not wedge store.Close().
 	defer func() {
 		once.Do(func() { close(release) })
@@ -52,14 +52,14 @@ func TestAsyncConfirm_NotVisibleBeforeDurable(t *testing.T) {
 	assert.True(t, durableInflight, "a routed durable publish must report durableInflight=true")
 
 	// While the fsync is gated: not durable => not visible.
-	assert.Equal(t, uint32(0), b.GetQueueReadyCount("dq"), "durable message must NOT be visible before fsync (A3)")
+	assert.Equal(t, uint32(0), b.GetQueueReadyCount("dq"), "durable message must NOT be visible before fsync")
 	assert.Equal(t, int32(0), fired.Load(), "onDurable must not fire before fsync")
 
 	stop, cancel := makeStop()
 	defer cancel()
 
-	// A consumer claiming from the queue must PARK (not obtain the tag) for as
-	// long as the fsync is gated — the message is not yet durable, so not visible.
+	// A consumer claiming from the queue must park (not obtain the tag) for as
+	// long as the fsync is gated: the message is not yet durable, so not visible.
 	claimed := make(chan uint64, 1)
 	go func() {
 		if tag, _, ok := qs.Claim(stop, testTimer(qs)); ok {
@@ -68,9 +68,9 @@ func TestAsyncConfirm_NotVisibleBeforeDurable(t *testing.T) {
 	}()
 	select {
 	case tag := <-claimed:
-		t.Fatalf("claimed tag %d before durable — visibility leaked (A3)", tag)
+		t.Fatalf("claimed tag %d before durable; visibility leaked", tag)
 	case <-time.After(200 * time.Millisecond):
-		// still parked — correct
+		// still parked, as expected
 	}
 
 	// Release the durability barrier: the copy becomes visible and the confirm
@@ -80,7 +80,7 @@ func TestAsyncConfirm_NotVisibleBeforeDurable(t *testing.T) {
 	select {
 	case <-claimed:
 		// Claim unparked (ok=true): the head cursor advanced, i.e. the copy
-		// became visible — but only after the fsync was released. (The claimed
+		// became visible, but only after the fsync was released. (The claimed
 		// value is the delivery cursor, not the msgID, so its magnitude is not
 		// asserted.)
 	case <-time.After(5 * time.Second):
@@ -92,7 +92,7 @@ func TestAsyncConfirm_NotVisibleBeforeDurable(t *testing.T) {
 }
 
 // TestAsyncConfirm_TransientIsSynchronousAndVisible pins the sync side of the
-// contract: a routed TRANSIENT publish through the same API is made visible
+// contract: a routed transient publish through the same API is made visible
 // immediately (no deferred barrier) and reports durableInflight=false, so the
 // server settles its confirm synchronously (preserving inline-flush latency).
 func TestAsyncConfirm_TransientIsSynchronousAndVisible(t *testing.T) {
@@ -111,17 +111,15 @@ func TestAsyncConfirm_TransientIsSynchronousAndVisible(t *testing.T) {
 	assert.Equal(t, uint32(1), b.GetQueueReadyCount("tq"), "transient message is visible synchronously")
 }
 
-// TestAsyncConfirm_AtHWMAdmitsWithoutParkAndReportsBackpressure (iteration 2,
-// option A — reader-level depth backpressure).
-//
-// A durable+confirm publish to a queue already at its high-water mark must NOT
-// park the frame processor in the broker. The confirm tag was minted upstream
-// (server side), so parking here until a consumer drains — the old WaitForCapacity
-// behavior — STRANDS that tag whenever the consumer has stopped (the
+// TestAsyncConfirm_AtHWMAdmitsWithoutParkAndReportsBackpressure checks
+// reader-level depth backpressure. A durable+confirm publish to a queue already
+// at its high-water mark must not park the frame processor in the broker. The
+// confirm tag was minted upstream (server side), so parking here until a
+// consumer drains would strand that tag whenever the consumer has stopped (the
 // benchmark-teardown deadlock: the queue stays at HWM forever, the call never
 // returns, the confirm is never sent). Instead the publish is admitted (always
 // durablizes+confirms) and a non-nil backpressure gate is returned so the caller
-// pauses the READER (pacing the producer, keeping the queue small). This fills a
+// pauses the reader (pacing the producer, keeping the queue small). This fills a
 // queue to its HWM with no consumer, then requires the next publish to return
 // promptly with a gate reporting AtHighWaterMark.
 func TestAsyncConfirm_AtHWMAdmitsWithoutParkAndReportsBackpressure(t *testing.T) {
@@ -134,9 +132,9 @@ func TestAsyncConfirm_AtHWMAdmitsWithoutParkAndReportsBackpressure(t *testing.T)
 	qs.SetMaxQueueBacklog(2)
 
 	// Fill exactly to HWM with transient publishes (waiting is incremented
-	// synchronously; each checks capacity BEFORE its own increment, so neither
-	// parks). No consumer drains, so the queue now sits AT the high-water mark —
-	// a further transient publish WOULD park here, but the durable path must not.
+	// synchronously; each checks capacity before its own increment, so neither
+	// parks). No consumer drains, so the queue now sits at the high-water mark:
+	// a further transient publish would park here, but the durable path must not.
 	for i := 0; i < 2; i++ {
 		require.NoError(t, b.PublishMessage("", "bpq", &protocol.Message{
 			Body: []byte("fill"), RoutingKey: "bpq", DeliveryMode: 1,
@@ -164,16 +162,16 @@ func TestAsyncConfirm_AtHWMAdmitsWithoutParkAndReportsBackpressure(t *testing.T)
 		require.NotNil(t, r.bp, "an at-HWM publish must report a backpressure gate for reader-level pacing")
 		require.True(t, r.bp.AtHighWaterMark(), "the reported gate must observe the queue at HWM")
 	case <-time.After(3 * time.Second):
-		t.Fatal("PublishMessageAsyncConfirm parked at HWM — it must admit (bounded overshoot), never strand the confirm tag")
+		t.Fatal("PublishMessageAsyncConfirm parked at HWM; it must admit (bounded overshoot), never strand the confirm tag")
 	}
 }
 
-// TestAsyncConfirm_FanoutFiresOnceAfterAllCopies (TDD test 4, fanout aggregator).
+// TestAsyncConfirm_FanoutFiresOnceAfterAllCopies (fanout aggregator).
 //
-// A durable publish fanned out to two queues carries ONE confirm tag; onDurable
-// must fire exactly once, and only after BOTH copies are durable. Combined with
+// A durable publish fanned out to two queues carries one confirm tag; onDurable
+// must fire exactly once, and only after both copies are durable. Combined with
 // the protocol-level fold unit tests (reordered completion => contiguous
-// watermark), this guards A1 for multi-copy publishes.
+// watermark), this guards the confirm-after-durable rule for multi-copy publishes.
 func TestAsyncConfirm_FanoutFiresOnceAfterAllCopies(t *testing.T) {
 	release := make(chan struct{})
 	var once sync.Once
@@ -184,7 +182,7 @@ func TestAsyncConfirm_FanoutFiresOnceAfterAllCopies(t *testing.T) {
 	defer restore()
 
 	b, cleanup := createTestBroker(t)
-	// Release the gated WAL fsync BEFORE cleanup() joins the WAL commit loop:
+	// Release the gated WAL fsync before cleanup() joins the WAL commit loop:
 	// a failure before release must not wedge store.Close().
 	defer func() {
 		once.Do(func() { close(release) })
@@ -221,10 +219,10 @@ func TestAsyncConfirm_FanoutFiresOnceAfterAllCopies(t *testing.T) {
 	assert.Equal(t, int32(1), fired.Load(), "onDurable must fire EXACTLY once for a fanout publish")
 }
 
-// TestFrontier_OutOfOrderCompletionBlocksHead (TDD test 8 core, guards A3).
+// TestFrontier_OutOfOrderCompletionBlocksHead (core case, guards delivery-before-durable).
 //
-// Two durable tags registered in order (10, 11); the HIGHER tag (11) completes
-// its fsync FIRST. head must NOT advance past the still-pending lower tag 10
+// Two durable tags registered in order (10, 11); the higher tag (11) completes
+// its fsync first. head must not advance past the still-pending lower tag 10
 // (so 11 is not claimable), and must advance to expose both only once 10's own
 // fsync completes. This is the exact multi-publisher / cross-connection
 // out-of-order case that eng-a's per-copy CAS-max advance got wrong.
@@ -232,10 +230,10 @@ func TestFrontier_OutOfOrderCompletionBlocksHead(t *testing.T) {
 	qs := NewQueueState(0)
 	defer qs.Close()
 
-	// qs.ordinalBase is 0 here (NewQueueState directly, no SetOrdinal — this
+	// qs.ordinalBase is 0 here (NewQueueState directly, no SetOrdinal). This
 	// test drives the frontier at the QueueState level, not through the
-	// broker's queue-creation path), so seeding nextSeq reproduces the exact
-	// tag values the old mock-assign callback returned.
+	// broker's queue-creation path, so seeding nextSeq produces the exact
+	// tag values asserted below.
 	qs.nextSeq = 10
 	t10 := qs.FrontierReserve()
 	t11 := qs.FrontierReserve()
@@ -243,11 +241,11 @@ func TestFrontier_OutOfOrderCompletionBlocksHead(t *testing.T) {
 	require.Equal(t, uint64(11), t11)
 	assert.Equal(t, uint64(0), qs.head.Load(), "no tag visible until its fsync")
 
-	// 11 completes first (out of order): head must stay at/below 10 — 11 is NOT
+	// 11 completes first (out of order): head must stay at/below 10; 11 is not
 	// claimable because the lower tag 10 is still pending.
 	qs.FrontierComplete(11, true)
 	assert.LessOrEqual(t, qs.head.Load(), uint64(10),
-		"head must not pass the still-pending lower tag 10 (no delivery-before-durable, A3)")
+		"head must not pass the still-pending lower tag 10 (no delivery-before-durable)")
 
 	// 10 completes: the frontier folds across 10 and the already-done 11 → head
 	// exposes both (head = maxSeen+1 = 12).
@@ -256,10 +254,10 @@ func TestFrontier_OutOfOrderCompletionBlocksHead(t *testing.T) {
 	assert.Equal(t, int64(2), qs.WaitingCount(), "both real messages counted ready exactly once")
 }
 
-// TestFrontier_TransientBehindPendingDurable (guards refinement 1/2 FIFO): a
-// transient tag published to a frontier-active queue while an earlier durable
-// tag is still pending must NOT be exposed until the durable tag is durable
-// (publish-order FIFO across a mixed queue).
+// TestFrontier_TransientBehindPendingDurable verifies publish-order FIFO across
+// a mixed queue: a transient tag published to a frontier-active queue while an
+// earlier durable tag is still pending must not be exposed until the durable tag
+// is durable.
 func TestFrontier_TransientBehindPendingDurable(t *testing.T) {
 	qs := NewQueueState(0)
 	defer qs.Close()
@@ -267,22 +265,22 @@ func TestFrontier_TransientBehindPendingDurable(t *testing.T) {
 	qs.nextSeq = 10
 	qs.FrontierReserve() // durable tag 10, pending
 	// Every production publish (durable and transient alike) now reserves at
-	// mint and completes after store — FrontierReserve+FrontierComplete(real)
+	// mint and completes after store, so FrontierReserve+FrontierComplete(real)
 	// is the one production path, so the transient side of this FIFO race is
 	// reproduced the same way: reserve tag 11, then complete it immediately
 	// (as if its synchronous store had already finished).
 	transientTag := qs.FrontierReserve() // transient tag 11, pending
 	qs.FrontierComplete(transientTag, true)
 	assert.LessOrEqual(t, qs.head.Load(), uint64(10),
-		"transient tag 11 must not jump head past the pending durable tag 10 (FIFO, A3)")
+		"transient tag 11 must not jump head past the pending durable tag 10 (FIFO)")
 
 	qs.FrontierComplete(10, true)
 	assert.Equal(t, uint64(12), qs.head.Load(), "both visible once the durable tag is durable")
 }
 
-// TestFrontier_FsyncErrorAdvancesButNotReady (guards refinement 3): an fsync
-// error advances the frontier past the tag (so later tags are not stranded) but
-// never counts it ready — it is gap-skipped, never delivered.
+// TestFrontier_FsyncErrorAdvancesButNotReady checks that an fsync error
+// advances the frontier past the tag (so later tags are not stranded) but never
+// counts it ready: it is gap-skipped, never delivered.
 func TestFrontier_FsyncErrorAdvancesButNotReady(t *testing.T) {
 	qs := NewQueueState(0)
 	defer qs.Close()
@@ -294,9 +292,9 @@ func TestFrontier_FsyncErrorAdvancesButNotReady(t *testing.T) {
 	assert.Equal(t, int64(0), qs.WaitingCount(), "an fsync-errored tag is never counted ready")
 }
 
-// TestAsyncConfirm_MultiPublisherNotVisibleBeforeDurable (TDD test 8 end to
-// end): two producer goroutines publish durable+confirm to the SAME queue with
-// the fsync gated open. NOTHING may be claimable/ready while gated; once
+// TestAsyncConfirm_MultiPublisherNotVisibleBeforeDurable (end to
+// end): two producer goroutines publish durable+confirm to the same queue with
+// the fsync gated open. Nothing may be claimable/ready while gated; once
 // released every tag becomes durable, visible, and confirmed.
 func TestAsyncConfirm_MultiPublisherNotVisibleBeforeDurable(t *testing.T) {
 	release := make(chan struct{})
@@ -308,7 +306,7 @@ func TestAsyncConfirm_MultiPublisherNotVisibleBeforeDurable(t *testing.T) {
 	defer restore()
 
 	b, cleanup := createTestBroker(t)
-	// Release the gated WAL fsync BEFORE cleanup() joins the WAL commit loop:
+	// Release the gated WAL fsync before cleanup() joins the WAL commit loop:
 	// a failure before release must not wedge store.Close().
 	defer func() {
 		once.Do(func() { close(release) })
@@ -341,8 +339,8 @@ func TestAsyncConfirm_MultiPublisherNotVisibleBeforeDurable(t *testing.T) {
 	// Nothing durable yet ⇒ nothing visible. Give any erroneous completion a
 	// moment, then assert the queue exposes nothing.
 	time.Sleep(150 * time.Millisecond)
-	assert.Equal(t, uint32(0), b.GetQueueReadyCount("mq"), "no durable message may be visible before fsync (A3)")
-	assert.Equal(t, int32(0), confirmed.Load(), "no confirm before fsync (A1)")
+	assert.Equal(t, uint32(0), b.GetQueueReadyCount("mq"), "no durable message may be visible before fsync")
+	assert.Equal(t, int32(0), confirmed.Load(), "no confirm before fsync")
 	stop, cancel := makeStop()
 	defer cancel()
 	claimed := make(chan uint64, 1)
@@ -353,7 +351,7 @@ func TestAsyncConfirm_MultiPublisherNotVisibleBeforeDurable(t *testing.T) {
 	}()
 	select {
 	case tag := <-claimed:
-		t.Fatalf("claimed cursor %d before any message was durable (A3 violation)", tag)
+		t.Fatalf("claimed cursor %d before any message was durable violation", tag)
 	case <-time.After(150 * time.Millisecond):
 	}
 
@@ -370,11 +368,11 @@ func TestAsyncConfirm_MultiPublisherNotVisibleBeforeDurable(t *testing.T) {
 		"every durable message must be visible after fsync")
 }
 
-// TestFrontier_ConcurrentDurableTransientNoRace (refinement 2 race guard, run
-// under -race): interleave durable-confirm and transient publishes to the SAME
-// queue from separate goroutines; after all fsyncs complete, drain and assert
-// every message is delivered exactly once (no strand, no early-delivery gap, no
-// data race on the frontier).
+// TestFrontier_ConcurrentDurableTransientNoRace interleaves durable-confirm and
+// transient publishes to the same queue from separate goroutines; after all
+// fsyncs complete, it drains and asserts every message is delivered exactly once
+// (no strand, no early-delivery gap, no data race on the frontier). It is meant
+// to run under -race.
 func TestFrontier_ConcurrentDurableTransientNoRace(t *testing.T) {
 	b, cleanup := createTestBroker(t)
 	defer cleanup()
@@ -411,7 +409,7 @@ func TestFrontier_ConcurrentDurableTransientNoRace(t *testing.T) {
 	require.Eventually(t, func() bool { return confirmed.Load() == n }, 10*time.Second, 10*time.Millisecond,
 		"all durable publishes must confirm")
 
-	// Every durable+transient message must eventually become ready (visible) —
+	// Every durable+transient message must eventually become ready (visible),
 	// none stranded behind the frontier. WaitingCount counts each real message
 	// ready exactly once. Under -race this also proves the frontier's concurrent
 	// durable/transient access is data-race free.
@@ -420,7 +418,7 @@ func TestFrontier_ConcurrentDurableTransientNoRace(t *testing.T) {
 
 	// Drain via a consumer: every ready message must be deliverable exactly once
 	// (a stranded gap-skip tag would leave delivered < 2n and WaitingCount > 0 at
-	// the end — the I1 leak). Real deliveries settle through the depth ledger;
+	// the end). Real deliveries settle through the depth ledger;
 	// gap tags advance the frontier without counting.
 	stop, cancel := makeStop()
 	var delivered atomic.Int64
@@ -448,9 +446,9 @@ func TestFrontier_ConcurrentDurableTransientNoRace(t *testing.T) {
 	assert.Equal(t, int64(0), qs.WaitingCount(), "ready count must reconcile to 0 after full drain (no Depth leak)")
 }
 
-// TestFrontier_PerQueueFrontiersIndependent (refinement 1): each queue has its
-// OWN frontier — a fanout copy to queue A becoming durable exposes A's copy
-// without touching B's still-pending copy, and vice versa. Deterministic (drives
+// TestFrontier_PerQueueFrontiersIndependent checks that each queue has its own
+// frontier: a fanout copy to queue A becoming durable exposes A's copy without
+// touching B's still-pending copy, and vice versa. It is deterministic (drives
 // two QueueState frontiers directly).
 func TestFrontier_PerQueueFrontiersIndependent(t *testing.T) {
 	qa := NewQueueState(0)
@@ -460,8 +458,8 @@ func TestFrontier_PerQueueFrontiersIndependent(t *testing.T) {
 
 	// One fanout publish assigns tag 7 to A's copy and tag 8 to B's copy (distinct
 	// global tags, distinct per-queue frontiers). Both qa and qb have
-	// ordinalBase 0 here (no SetOrdinal — direct QueueState construction), so
-	// seeding each queue's own nextSeq reproduces the old mock-assign values.
+	// ordinalBase 0 here (no SetOrdinal, direct QueueState construction), so
+	// seeding each queue's own nextSeq gives the tag values asserted below.
 	qa.nextSeq = 7
 	qa.FrontierReserve()
 	qb.nextSeq = 8
@@ -479,11 +477,11 @@ func TestFrontier_PerQueueFrontiersIndependent(t *testing.T) {
 	assert.Equal(t, uint64(9), qb.head.Load(), "queue B exposes its copy once B's own fsync completes")
 }
 
-// TestAsyncConfirm_FanoutConfirmOnlyAfterAllCopies (review ask #2): a fanout
-// publish to two durable queues carries ONE confirm tag; with the fsync gated
-// per call and released ONE AT A TIME, each queue's copy becomes visible as its
+// TestAsyncConfirm_FanoutConfirmOnlyAfterAllCopies checks that a fanout
+// publish to two durable queues carries one confirm tag; with the fsync gated
+// per call and released one at a time, each queue's copy becomes visible as its
 // own fsync completes (possibly in different batches), and the single confirm
-// fires ONLY after BOTH copies are durable — never after just one.
+// fires only after both copies are durable, never after just one.
 func TestAsyncConfirm_FanoutConfirmOnlyAfterAllCopies(t *testing.T) {
 	const (
 		expectedCopies      = 2
@@ -635,7 +633,7 @@ func TestAsyncConfirm_FanoutConfirmOnlyAfterAllCopies(t *testing.T) {
 }
 
 // flakyAsyncStore wraps a real StorageEngine and can fail StoreMessageAsync
-// on demand, to exercise the enqueue-error path (M1).
+// on demand, to exercise the enqueue-error path.
 type flakyAsyncStore struct {
 	*storage.StorageEngine
 	failStoreAsync atomic.Bool
@@ -648,10 +646,10 @@ func (f *flakyAsyncStore) StoreMessageAsync(queueName string, message *protocol.
 	return f.StorageEngine.StoreMessageAsync(queueName, message, onWritten, onDurable)
 }
 
-// TestFrontier_EnqueueErrorDoesNotWedgeQueue (M1). A durable publish reserves a
-// frontier slot at mint, then StoreMessageAsync fails; the reserved slot MUST be
+// TestFrontier_EnqueueErrorDoesNotWedgeQueue. A durable publish reserves a
+// frontier slot at mint, then StoreMessageAsync fails; the reserved slot must be
 // released (FrontierComplete(tag,false)) or it stays pending forever and wedges
-// the per-queue frontier — every later publish's head advance stalls behind the
+// the per-queue frontier: every later publish's head advance stalls behind the
 // stuck tag. Asserts a subsequent durable publish still becomes visible.
 func TestFrontier_EnqueueErrorDoesNotWedgeQueue(t *testing.T) {
 	ec := interfaces.EngineConfig{
@@ -676,7 +674,7 @@ func TestFrontier_EnqueueErrorDoesNotWedgeQueue(t *testing.T) {
 	require.Error(t, perr, "the injected enqueue error must surface")
 	fs.failStoreAsync.Store(false)
 
-	// The queue must NOT be wedged: a subsequent durable publish becomes visible.
+	// The queue must not be wedged: a subsequent durable publish becomes visible.
 	confirmed := make(chan error, 1)
 	_, _, perr = b.PublishMessageAsyncConfirm("", "wedge-q",
 		&protocol.Message{RoutingKey: "wedge-q", Body: []byte("ok"), DeliveryMode: 2},
@@ -689,12 +687,12 @@ func TestFrontier_EnqueueErrorDoesNotWedgeQueue(t *testing.T) {
 		t.Fatal("second publish never confirmed")
 	}
 	require.Eventually(t, func() bool { return b.GetQueueReadyCount("wedge-q") == 1 }, 5*time.Second, 10*time.Millisecond,
-		"queue WEDGED: the second durable publish never became visible after an enqueue error (M1)")
+		"queue WEDGED: the second durable publish never became visible after an enqueue error")
 }
 
-// TestFrontier_TransientReservedAtMintNotPassed (I1). A transient tag reserved at
+// TestFrontier_TransientReservedAtMintNotPassed. A transient tag reserved at
 // mint on a frontier-active (mixed) queue must block head exactly like a durable
-// pending tag: even when a HIGHER durable tag completes first, head must not
+// pending tag: even when a higher durable tag completes first, head must not
 // advance past the reserved-but-not-yet-ready transient (which would gap-skip and
 // strand it + leak its ready count). Deterministic frontier-level guard.
 func TestFrontier_TransientReservedAtMintNotPassed(t *testing.T) {
@@ -703,7 +701,7 @@ func TestFrontier_TransientReservedAtMintNotPassed(t *testing.T) {
 
 	qs.nextSeq = 5
 	qs.FrontierReserve() // durable, pending
-	qs.FrontierReserve() // transient RESERVED AT MINT (I1), pending
+	qs.FrontierReserve() // transient RESERVED AT MINT, pending
 	qs.FrontierReserve() // durable, pending
 
 	qs.FrontierComplete(7, true) // higher tag done first
@@ -711,24 +709,24 @@ func TestFrontier_TransientReservedAtMintNotPassed(t *testing.T) {
 
 	qs.FrontierComplete(5, true) // 5 done; head may reach 6 but not pass it
 	assert.LessOrEqual(t, qs.head.Load(), uint64(6),
-		"head must NOT pass the reserved-but-unstored transient 6 (no strand, A3/I1)")
+		"head must NOT pass the reserved-but-unstored transient 6 (no strand)")
 
 	qs.FrontierComplete(6, true) // transient stored+ready
 	assert.Equal(t, uint64(8), qs.head.Load(), "all exposed once the transient is ready")
 	assert.Equal(t, int64(3), qs.WaitingCount(), "each real message counted ready exactly once (no Depth leak)")
 }
 
-// TestAsyncConfirm_DropHeadDeadLetterFromCompletionNoDeadlock (C1 — CRITICAL,
-// A4 hard-deadlock guard). A durable drop-head queue with a durable dead-letter
-// exchange: enough durable-confirm publishes force a max-length eviction FROM
+// TestAsyncConfirm_DropHeadDeadLetterFromCompletionNoDeadlock (critical,
+// hard-deadlock guard). A durable drop-head queue with a durable dead-letter
+// exchange: enough durable-confirm publishes force a max-length eviction from
 // the async completion (which runs on the shared WAL batch-writer goroutine).
 // The eviction dead-letters the evicted durable message, whose republish is a
 // synchronous durable StoreMessage -> wal.Write -> <-doneChan; that doneChan is
 // only signalled by the batch-writer goroutine, now blocked inside the
-// completion => the entire durable pipeline deadlocks. The deferred-trim fix
+// completion => the entire durable pipeline deadlocks. Deferred trimming
 // hands eviction to a separate worker, so every publish confirms promptly.
-// (The transient-spill-over-threshold variant is the same class — any blocking
-// StoreMessage/Write from a completion — and is covered by the same fix.)
+// (The transient-spill-over-threshold variant is the same class: any blocking
+// StoreMessage/Write from a completion, and it is handled the same way.)
 func TestAsyncConfirm_DropHeadDeadLetterFromCompletionNoDeadlock(t *testing.T) {
 	b, cleanup := createTestBroker(t)
 	defer cleanup()
@@ -757,12 +755,12 @@ func TestAsyncConfirm_DropHeadDeadLetterFromCompletionNoDeadlock(t *testing.T) {
 		select {
 		case <-confirmed:
 		case <-time.After(10 * time.Second):
-			t.Fatalf("DEADLOCK: only %d/%d durable publishes confirmed — eviction-in-completion blocked the WAL batch writer (A4 violation)", i, n)
+			t.Fatalf("DEADLOCK: only %d/%d durable publishes confirmed; eviction-in-completion blocked the WAL batch writer violation", i, n)
 		}
 	}
 }
 
-// TestCrash_ConfirmedImpliesRecoverable (TDD test 5, guards A1 end to end).
+// TestCrash_ConfirmedImpliesRecoverable (guards confirm-after-durable end to end).
 //
 // Every message whose publisher confirm fired (onDurable(nil)) must survive a
 // simulated crash: publish N durable+confirm messages, wait for all confirms,

@@ -85,7 +85,7 @@ func (s *Server) authzChannelError(conn *protocol.Connection, channelID uint16, 
 	return ce
 }
 
-// isReservedName checks if a resource name starts with "amq." — the AMQP 0.9.1
+// isReservedName checks if a resource name starts with "amq."; the AMQP 0.9.1
 // spec reserves these for pre-declared and standardized exchanges/queues.
 // Clients MAY declare a name starting with "amq." only if the passive option
 // is set or the resource already exists.

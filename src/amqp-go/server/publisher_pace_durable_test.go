@@ -1,25 +1,25 @@
 package server
 
-// DURABLE-MODE PACING, end to end through the real publish path.
+// DURABLE-mode pacing, end to end through the real publish path.
 //
 // The broker-level tests (broker/hot_cache_pacing_durable_test.go) prove WHICH
 // durable crash models return a hot-cache pace gate. These tests prove the
 // consequence at the server:
 //
-//   - crash_model: force_flush (the full flush) — even when the queue's
+//   - crash_model: force_flush (the full flush), even when the queue's
 //     hot-cache byte budget is exceeded, the producer-only connection's
 //     depth-backpressure flag is never armed and no publisher reader park is
 //     counted: the batch size is the throughput limiter there.
-//   - crash_model: barrier (the shipped durable default, darwin) — the SAME
+//   - crash_model: barrier (the shipped durable default, darwin); the SAME
 //     condition DOES arm the connection and count a park, because the ordering
 //     fence is cheap and cold WAL reads are the limiter.
 //
-// WHY THE SPLIT: the original inertness (campaign ab-runC, F3 64 KiB 1p/1c
-// durable+confirm) held because the ~16 ms F_FULLFSYNC per batch made
+// Why the split: the inertness of a 64 KiB 1p/1c
+// durable+confirm benchmark held because the ~16 ms F_FULLFSYNC per batch made
 // msgs/fsync the throughput, and parking the reader halved the batch
 // (499 -> 221 msgs/fsync, ~33% throughput). Under the ~71 µs
 // F_BARRIERFSYNC fence the cycle is ~1.3 ms and the stager self-sizes batches
-// to ~25-30, so parking no longer starves the batch — while it removes the
+// to ~25-30, so parking no longer starves the batch, while it removes the
 // 84-88% cold WAL reads that now dominate.
 
 import (
@@ -96,7 +96,7 @@ func TestForceFlushModePublishNeverParksReaderAtHotBudget(t *testing.T) {
 
 	srv, store := newHotBudgetServer(t, false, interfaces.CrashModelForceFlush) // DURABLE, full flush
 	conn, frameCh := newPipeConnWithFrames(t)
-	sq5Setup(t, srv, conn, frameCh, queue)
+	confirmSetup(t, srv, conn, frameCh, queue)
 
 	done := make(chan struct{})
 	go srv.confirmFlusher(conn, done)
@@ -108,7 +108,7 @@ func TestForceFlushModePublishNeverParksReaderAtHotBudget(t *testing.T) {
 
 	// Publish past the hot budget, PACED so the asynchronous hot-cache
 	// admissions land between publishes and each gate evaluation sees the
-	// filled cache — exactly the harness the fsync:false pacing test uses. The
+	// filled cache, exactly the harness the fsync:false pacing test uses. The
 	// depth HWM is 52,428, so the ONLY thing that could arm this connection is
 	// the hot-cache pace gate.
 	deadline := time.After(5 * time.Second)
@@ -144,7 +144,7 @@ func TestNonDurableModePublishParksReaderAtHotBudget(t *testing.T) {
 
 	srv, _ := newHotBudgetServer(t, true, "") // fsync:false: pacing wired
 	conn, frameCh := newPipeConnWithFrames(t)
-	sq5Setup(t, srv, conn, frameCh, queue)
+	confirmSetup(t, srv, conn, frameCh, queue)
 
 	done := make(chan struct{})
 	go srv.confirmFlusher(conn, done)
@@ -185,7 +185,7 @@ func TestBarrierModePublishParksReaderAtHotBudget(t *testing.T) {
 
 	srv, _ := newHotBudgetServer(t, false, interfaces.CrashModelBarrier) // DURABLE, ordering fence
 	conn, frameCh := newPipeConnWithFrames(t)
-	sq5Setup(t, srv, conn, frameCh, queue)
+	confirmSetup(t, srv, conn, frameCh, queue)
 
 	done := make(chan struct{})
 	go srv.confirmFlusher(conn, done)

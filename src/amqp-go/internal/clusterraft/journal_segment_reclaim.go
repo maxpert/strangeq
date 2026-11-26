@@ -3,6 +3,7 @@ package clusterraft
 import (
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 )
 
@@ -24,10 +25,16 @@ func (w *journalSegmentOutput) reclaimSealedFiles() error {
 		s.failStorage(err)
 		return err
 	}
+	var reclaimed int64
 	s.mu.Lock()
 	s.manifest = manifest
+	for _, extent := range removed {
+		delete(s.punched, extent.id)
+		delete(s.dirtyExtents, extent.base)
+		reclaimed += s.takeExtentChargeLocked(extent.id)
+	}
 	s.mu.Unlock()
-	var reclaimed int64
+	s.quota.setExtentCount(s, len(manifest.extents))
 	for _, extent := range removed {
 		if err := s.closeReadFile(extent.id); err != nil {
 			return fmt.Errorf("close retired journal extent %d: %w", extent.id, err)
@@ -35,7 +42,6 @@ func (w *journalSegmentOutput) reclaimSealedFiles() error {
 		if err := os.Remove(s.path(extent.id)); err != nil {
 			return fmt.Errorf("remove retired journal extent %d: %w", extent.id, err)
 		}
-		reclaimed += extent.sealedBytes
 	}
 	if err := s.hooks.syncDir(s.dir); err != nil {
 		return fmt.Errorf("sync retired journal extents: %w", err)
@@ -61,27 +67,16 @@ func (r *journalSegmentReader) reserveReclaim() (
 	if len(s.retiring) != 0 {
 		return journalSegmentManifest{}, nil, nil, errJournalBusy
 	}
+	if !s.pinsLoaded {
+		return journalSegmentManifest{}, nil, nil, nil
+	}
 	manifest := s.manifest
 	covered, err := manifest.cutoff(manifest.checkpoint.sequence, manifest.checkpoint.end)
 	if err != nil {
 		return journalSegmentManifest{}, nil, nil, err
 	}
 	candidates := manifest.extents[:covered]
-	protected := make([]bool, covered)
-	protect := func(start, end int64) {
-		for i := firstJournalExtentOverlap(candidates, start); i < len(candidates) && candidates[i].base < end; i++ {
-			protected[i] = true
-		}
-	}
-	for i, extent := range candidates {
-		protected[i] = s.checkpointOwners[extent.id] || (s.processRoots != nil && s.processRoots.pinsExtent(extent.id))
-	}
-	for span := range s.retainedSources {
-		protect(span.start, span.end)
-	}
-	for span := range s.readRanges {
-		protect(span.start, span.end)
-	}
+	protected := s.protectedExtentsLocked(candidates, s.checkpointOwners, true)
 	kept := make([]journalSegmentExtent, 0, len(manifest.extents))
 	var removed []journalSegmentExtent
 	for i, extent := range candidates {
@@ -105,6 +100,34 @@ func (r *journalSegmentReader) reserveReclaim() (
 	}, nil
 }
 
+// protectedExtentsLocked marks the candidates that hold a replay root, a live
+// message or a snapshot pin. A transient pass also honors root pins and issued
+// reads, which clear by themselves; the forced-seal dry run ignores them.
+func (s *journalSegmentStorage) protectedExtentsLocked(candidates []journalSegmentExtent,
+	owners map[uint64]bool, transient bool,
+) []bool {
+	protected := make([]bool, len(candidates))
+	protect := func(start, end int64) {
+		for i := firstJournalExtentOverlap(candidates, start); i < len(candidates) && candidates[i].base < end; i++ {
+			protected[i] = true
+		}
+	}
+	for i, extent := range candidates {
+		protected[i] = owners[extent.id] || len(s.retainedByExtent[extent.base]) != 0 ||
+			(transient && s.processRoots != nil && s.processRoots.pinsExtent(extent.id))
+	}
+	if transient {
+		for span := range s.readRanges {
+			protect(span.start, span.end)
+		}
+		for _, r := range s.punching {
+			protect(r.start, r.end)
+		}
+	}
+	s.protectPinsLocked(protect)
+	return protected
+}
+
 func firstJournalExtentOverlap(extents []journalSegmentExtent, start int64) int {
 	return sort.Search(len(extents), func(i int) bool {
 		return extents[i].base+extents[i].sealedBytes > start
@@ -121,17 +144,14 @@ func journalExtentOverlaps(extents []journalSegmentExtent, start, end int64) boo
 func (s *journalSegmentStorage) retentionSummary() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	var recovery, live, reads int
+	var recovery, live, reads, pinned, roots int
 	for _, extent := range s.manifest.extents {
 		if s.checkpointOwners[extent.id] {
 			recovery++
 		}
 		end := extent.base + extent.sealedBytes
-		for span := range s.retainedSources {
-			if span.start < end && span.end > extent.base {
-				live++
-				break
-			}
+		if len(s.retainedByExtent[extent.base]) != 0 {
+			live++
 		}
 		for span := range s.readRanges {
 			if span.start < end && span.end > extent.base {
@@ -139,7 +159,18 @@ func (s *journalSegmentStorage) retentionSummary() string {
 				break
 			}
 		}
+		for _, pins := range s.pins {
+			if slices.ContainsFunc(pins.spans, func(span journalRetirementRange) bool {
+				return span.start < end && span.end > extent.base
+			}) {
+				pinned++
+				break
+			}
+		}
+		if s.processRoots != nil && s.processRoots.pinsExtent(extent.id) {
+			roots++
+		}
 	}
-	return fmt.Sprintf("%d segments, %d held by checkpoint entries, %d by live bodies, %d by issued reads",
-		len(s.manifest.extents), recovery, live, reads)
+	return fmt.Sprintf("%d segments, %d held by checkpoint entries, %d by live bodies, %d by issued reads, %d by snapshot pins, %d by process roots",
+		len(s.manifest.extents), recovery, live, reads, pinned, roots)
 }

@@ -6,12 +6,11 @@ import (
 	"testing"
 )
 
-// TestBindingsPropertiesKey_DefinitionsRoundTrip is a CHARACTERISATION pin
-// (FR-API-090/DIV-12, spec §9 LOW-4): a binding declared on the live broker
-// exposes the SAME properties_key on GET /api/bindings and inside
-// GET /api/definitions, and DELETE /api/bindings/…/{props} with that key
-// removes it. It passes on the base tree; the branch-changing case is
-// TestBindingsPropertiesKey_BytesArgumentBase64RoundTrip below.
+// TestBindingsPropertiesKey_DefinitionsRoundTrip is a characterisation pin: a
+// binding declared on the live broker exposes the SAME properties_key on
+// GET /api/bindings and inside GET /api/definitions, and
+// DELETE /api/bindings/…/{props} with that key removes it. The []byte argument
+// case is TestBindingsPropertiesKey_BytesArgumentBase64RoundTrip below.
 func TestBindingsPropertiesKey_DefinitionsRoundTrip(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	e.declareExchange(t, "rt-x", "topic")
@@ -55,8 +54,8 @@ func TestBindingsPropertiesKey_DefinitionsRoundTrip(t *testing.T) {
 	}
 }
 
-// TestBindingsPropertiesKey_BytesArgumentBase64RoundTrip covers the LOW-6
-// branch: a binding whose argument is a []byte (only reachable by binding
+// TestBindingsPropertiesKey_BytesArgumentBase64RoundTrip covers the []byte
+// argument case: a binding whose argument is a []byte (only reachable by binding
 // through the broker directly; JSON has no bytes) is exported as a base64
 // STRING by both /api/bindings and /api/definitions, the divergence is named in
 // strangeq.excludes, and the exported properties_key still DELETEs the binding.

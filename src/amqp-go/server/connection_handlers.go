@@ -134,7 +134,7 @@ func (s *Server) processConnectionOpen(conn *protocol.Connection, payload []byte
 		return s.connectionError(conn, amqperrors.SyntaxError, "SYNTAX_ERROR - malformed connection.open", 10, 40)
 	}
 
-	// Defence in depth (§1.3): with authentication enabled, connection.open on
+	// Defence in depth: with authentication enabled, connection.open on
 	// a connection whose start-ok produced no identity is refused. Unreachable
 	// once handleConnectionStartOK enforces the same invariant.
 	if s.Config != nil && s.Config.Security.AuthenticationEnabled && conn.Username == "" {
@@ -253,7 +253,7 @@ func isLoopbackConn(conn net.Conn) bool {
 // handleConnectionStartOK handles the connection.start-ok method and performs
 // authentication. Every failure branch returns a non-nil *ConnectionError (the
 // close frame is already on the wire), so no path can fall through to
-// connection.tune unauthenticated (P0-1 bypass #2). On success, with
+// connection.tune unauthenticated. On success, with
 // authentication enabled, conn.Username is non-empty.
 func (s *Server) handleConnectionStartOK(conn *protocol.Connection, payload []byte) error {
 	// Parse connection.start-ok
@@ -267,11 +267,11 @@ func (s *Server) handleConnectionStartOK(conn *protocol.Connection, payload []by
 	}
 
 	// Capture the client-advertised properties/capabilities once, before any
-	// auth branch returns. SQ-12 gates connection.blocked emission on the
+	// auth branch returns. gates connection.blocked emission on the
 	// client's connection.blocked capability (conn.ClientSupportsBlocked()).
 	conn.ClientProperties = startOK.ClientProperties
 
-	// WS-E: host policy and failed-auth rate limiting run before SASL and
+	// Host policy and failed-auth rate limiting run before SASL and
 	// before the authentication-disabled early return, so host lists apply
 	// even when authentication is off (they are network policy, not identity).
 	if err := s.admitPeer(conn); err != nil {
@@ -287,7 +287,7 @@ func (s *Server) handleConnectionStartOK(conn *protocol.Connection, payload []by
 	if s.Config != nil && !s.Config.Security.AuthenticationEnabled {
 		// Authentication disabled, allow connection as guest. The connection is
 		// already published into Server.Connections, so the write is guarded by
-		// Server.Mutex for the management read path (F2).
+		// Server.Mutex for the management read path.
 		s.Mutex.Lock()
 		conn.Username = "guest"
 		s.Mutex.Unlock()
@@ -297,7 +297,7 @@ func (s *Server) handleConnectionStartOK(conn *protocol.Connection, payload []by
 	}
 
 	// Fail-closed: if auth is enabled but no authenticator or mechanism registry,
-	// do NOT fall through to guest — refuse the connection.
+	// do NOT fall through to guest, refuse the connection.
 	if s.Authenticator == nil || s.MechanismRegistry == nil {
 		s.Log.Error("Authentication enabled but authenticator or mechanism registry is nil",
 			zap.String("connection_id", conn.ID))
@@ -312,9 +312,9 @@ func (s *Server) handleConnectionStartOK(conn *protocol.Connection, payload []by
 			zap.String("connection_id", conn.ID),
 			zap.String("mechanism", startOK.Mechanism),
 			zap.Error(err))
-		// WS-E: rate-limit accounting on every refused attempt; WS-B: the
+		// Rate-limit accounting on every refused attempt; the
 		// close itself goes out through the typed ConnectionError path so
-		// exactly one connection.close is written (S4).
+		// exactly one connection.close is written.
 		s.recordAuthFailure(conn, "unsupported_mechanism")
 		return s.connectionError(conn, amqperrors.AccessRefused,
 			fmt.Sprintf("ACCESS_REFUSED - unsupported mechanism %s", startOK.Mechanism), 10, 11)
@@ -328,9 +328,9 @@ func (s *Server) handleConnectionStartOK(conn *protocol.Connection, payload []by
 			zap.String("mechanism", startOK.Mechanism),
 			zap.String("remote_addr", remoteAddrString(conn)),
 			zap.Error(err))
-		// WS-E: rate-limit accounting on every refused attempt. The client
-		// only ever sees the fixed text; the cause stays in the log. WS-B:
-		// exactly one connection.close via the typed ConnectionError (S4).
+		// Rate-limit accounting on every refused attempt. The client
+		// only ever sees the fixed text; the cause stays in the log.
+		// exactly one connection.close via the typed ConnectionError.
 		s.recordAuthFailure(conn, "bad_credentials")
 		cne := s.connectionError(conn, amqperrors.AccessRefused,
 			"ACCESS_REFUSED - authentication failed", 10, 11)
@@ -343,7 +343,7 @@ func (s *Server) handleConnectionStartOK(conn *protocol.Connection, payload []by
 		if err := s.checkUserAccess(conn, user.Username); err != nil {
 			return err
 		}
-		// Published under Server.Mutex for the management read path (F2).
+		// Published under Server.Mutex for the management read path.
 		s.Mutex.Lock()
 		conn.Username = user.Username
 		conn.User = user
@@ -365,7 +365,7 @@ func (s *Server) handleConnectionStartOK(conn *protocol.Connection, payload []by
 
 	// With authentication enabled, a successful start-ok MUST have produced a
 	// non-empty identity; otherwise the connection would proceed with no
-	// principal (P0-1 bypass #1's remaining hole).
+	// principal (an authentication bypass).
 	if s.Config != nil && s.Config.Security.AuthenticationEnabled && conn.Username == "" {
 		s.Log.Error("authentication produced no identity",
 			zap.String("connection_id", conn.ID))
@@ -380,7 +380,7 @@ func (s *Server) handleConnectionStartOK(conn *protocol.Connection, payload []by
 // the handshake completed (the handshake state machine reads its own frames;
 // see processConnectionFrames). Anything handshake-scoped here is a hard
 // command-invalid (503), and start-ok is never re-accepted: a mid-connection
-// identity change is not permitted (P0-1).
+// identity change is not permitted.
 func (s *Server) processConnectionMethod(conn *protocol.Connection, methodID uint16, payload []byte) error {
 	switch methodID {
 	case protocol.ConnectionStartOK: // Method ID 11 for connection class
@@ -393,7 +393,7 @@ func (s *Server) processConnectionMethod(conn *protocol.Connection, methodID uin
 			zap.String("connection_id", conn.ID))
 		return s.connectionError(conn, amqperrors.CommandInvalid,
 			"COMMAND_INVALID - connection.tune-ok after handshake", 10, 31)
-	case protocol.ConnectionSecureOK: // Method ID 21 — multi-step SASL not supported
+	case protocol.ConnectionSecureOK: // Method ID 21: multi-step SASL not supported
 		s.Log.Warn("Received unexpected connection.secure-ok (multi-step SASL not supported)",
 			zap.String("connection_id", conn.ID))
 		return s.connectionError(conn, amqperrors.CommandInvalid,
@@ -420,7 +420,7 @@ func (s *Server) processConnectionMethod(conn *protocol.Connection, methodID uin
 		}
 		conn.Closed.Store(true)
 		return errClientRequestedClose
-	case protocol.ConnectionCloseOK: // Method ID 51 — client answers our close
+	case protocol.ConnectionCloseOK: // Method ID 51: client answers our close
 		rt := s.runtimeFor(conn)
 		if rt.connClosing.Load() {
 			return errCloseOKReceived

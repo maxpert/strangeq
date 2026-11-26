@@ -150,7 +150,7 @@ func BenchmarkFrameOperationsComparison(b *testing.B) {
 }
 
 // BenchmarkConcurrentFrameOperationsOptimized measures performance under concurrent load.
-// This verifies that buffer pooling scales well with parallel operations.
+// It shows how buffer pooling scales with parallel operations.
 func BenchmarkConcurrentFrameOperationsOptimized(b *testing.B) {
 	frame := &Frame{
 		Type:    FrameMethod,

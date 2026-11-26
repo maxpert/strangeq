@@ -17,12 +17,11 @@ import (
 	"go.uber.org/zap"
 )
 
-// S5 compile-time seams: the dynamic guards in serverHealth/shutdownServer
+// Compile-time seams: the dynamic guards in serverHealth/shutdownServer
 // fall back to non-graceful Stop() (or no health signal) when the methods are
 // missing, which would silently turn a future signature drift into skipped
-// drain/close-ok waits. These assertions make such drift a BUILD failure
-// instead. (WS-B's Health returns interfaces.HealthStatus, NOT error — the
-// pre-merge guard asserted Health() error and never matched.)
+// drain/close-ok waits. These assertions make such drift a build failure
+// instead. (Health returns interfaces.HealthStatus, not error.)
 var (
 	_ interface{ Shutdown(context.Context) error } = (*server.Server)(nil)
 	_ interface {
@@ -45,15 +44,15 @@ type queueReadyCounter interface {
 }
 
 // queueHighWaterCounter is the optional seam exposing a queue's maximum depth
-// observed since creation (Task 2; diagnostic). When absent the series is
+// observed since creation. When absent the series is
 // omitted.
 type queueHighWaterCounter interface {
 	QueueDepthHighWater(name string) uint64
 }
 
 // queueMessageCounter is the optional seam exposing a queue's ready/unacked/
-// total depth (BOB-1). It is what wires amqp_queue_messages_unacknowledged and
-// amqp_queue_messages_total from the broker at poll time (spec 06 §3.5); when
+// total depth. It is what wires amqp_queue_messages_unacknowledged and
+// amqp_queue_messages_total from the broker at poll time; when
 // absent those series are omitted rather than fabricated.
 type queueMessageCounter interface {
 	QueueMessageCounts(name string) broker.QueueMessageCounts
@@ -100,7 +99,7 @@ func queueStatsFrom(l queueLister) []metrics.QueueStat {
 			stat.HighWaterSet = true
 		}
 		if hasMsg {
-			// The unacked/total families are written ONLY when the broker
+			// The unacked/total families are written only when the broker
 			// reports a live QueueState (Known), so an unknown queue emits no
 			// series rather than a fabricated 0.
 			if mc := msgCounter.QueueMessageCounts(name); mc.Known {
@@ -132,19 +131,19 @@ func emitSecurityWarnings(stderr io.Writer, log *zap.Logger, warnings []string) 
 
 // readyFunc is the /health readiness predicate. It flips to 503 first on
 // SIGTERM (shuttingDown), then reports the listener and the optional
-// Server.Health() (WS-B seam). Health is assumed cheap; no caching.
+// Server.Health(). Health is assumed cheap; no caching.
 func readyFunc(listening func() bool, health func() error, shuttingDown *atomic.Bool) func() error {
 	return metrics.ReadinessFromServer(listening, health, shuttingDown)
 }
 
-// serverHealth wires WS-B's Server.Health into the /health readiness
-// predicate through the shared metrics adapter (S5). The compile-time
+// serverHealth wires Server.Health into the /health readiness
+// predicate through the shared metrics adapter. The compile-time
 // assertion above guarantees the method exists with exactly this signature.
 func serverHealth(s *server.Server) func() error {
 	return metrics.HealthStatusFunc(s.Health)
 }
 
-// shutdownServer calls Server.Shutdown(ctx) when present (WS-B seam S-1) and
+// shutdownServer calls Server.Shutdown(ctx) when present and
 // falls back to the pre-existing Stop() on a tree without it. The 30s budget
 // is supplied by the caller.
 func shutdownServer(s any, ctx context.Context) error {
@@ -210,7 +209,7 @@ func healthcheckURL(address string, port int) string {
 
 // metricsURLFor builds the /metrics URL advertised to the management SPA from
 // the bound telemetry listener. A nil or unparseable address, or a wildcard
-// bind (0.0.0.0/::), yields "" — a wildcard host is not connectable by a
+// bind (0.0.0.0/::), yields "": a wildcard host is not connectable by a
 // browser, so the SPA omits the link rather than advertise a dead address.
 // There is no telemetry TLS setting, so the scheme tracks the deployment's
 // control-plane TLS posture (management.tls.enabled).

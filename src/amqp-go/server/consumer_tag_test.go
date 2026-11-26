@@ -102,7 +102,7 @@ func readShortString(t *testing.T, b []byte) (string, []byte) {
 	return string(b[1 : 1+n]), b[1+n:]
 }
 
-// consumePayload builds a basic.consume method payload (arguments only — the
+// consumePayload builds a basic.consume method payload (arguments only; the
 // class/method octets are added by the frame encoder, and the handler is
 // called with the arguments slice).
 func consumePayload(t *testing.T, queue, tag string, noAck bool) []byte {
@@ -137,7 +137,7 @@ func declareCtagQueue(t *testing.T, srv *Server, name string) {
 }
 
 // ---------------------------------------------------------------------------
-// §1.8.3.3 — empty consumer-tag: the server generates one and returns it
+// AMQP 0-9-1: empty consumer-tag: the server generates one and returns it
 // ---------------------------------------------------------------------------
 
 func TestBasicConsume_EmptyTagIsServerGeneratedAndReturnedInConsumeOk(t *testing.T) {
@@ -215,7 +215,7 @@ func TestBasicConsume_GeneratedTagsAreUniquePerConsumer(t *testing.T) {
 	got := len(ch.Consumers)
 	ch.Mutex.RUnlock()
 	if got != n {
-		t.Fatalf("channel holds %d consumers; want %d — generated tags collided", got, n)
+		t.Fatalf("channel holds %d consumers; want %d; generated tags collided", got, n)
 	}
 }
 
@@ -223,11 +223,11 @@ func TestBasicConsume_GeneratedTagsAreUniquePerConsumer(t *testing.T) {
 // property required by the mandate: a server-generated tag must never equal a
 // tag the client already supplied on the same channel.
 //
-// The property is ASSERTED, not documented (canon rule 11). It cannot be
+// The property is ASSERTED, not documented. It cannot be
 // asserted against the real generator: 128 bits of crypto/rand means the
 // collision branch is unreachable, so a test that squatted a random tag and
 // checked "the generated one differs" would pass by construction and gate
-// nothing — it would stay green with the collision check deleted. Instead the
+// nothing; it would stay green with the collision check deleted. Instead the
 // generator is substituted for one whose FIRST draw is exactly the tag the
 // client already holds, which forces the branch and makes the outcome depend
 // on the check rather than on luck. A call counter is asserted at the end so a
@@ -304,7 +304,7 @@ func TestBasicConsume_GeneratedTagCannotCollideWithClientSuppliedTag(t *testing.
 		t.Error("the client-supplied consumer was evicted by the generated tag")
 	}
 	if got != 2 {
-		t.Fatalf("channel holds %d consumers; want 2 — the generated tag overwrote the client's", got)
+		t.Fatalf("channel holds %d consumers; want 2; the generated tag overwrote the client's", got)
 	}
 }
 
@@ -337,7 +337,7 @@ func TestGenerateConsumerTag_ProductionGeneratorIsReserved(t *testing.T) {
 	}
 	got := gen()
 	if !strings.HasPrefix(got, "amq.ctag-") {
-		t.Fatalf("an unsubstituted server generated %q; want the production amq.ctag- shape — "+
+		t.Fatalf("an unsubstituted server generated %q; want the production amq.ctag- shape; "+
 			"the fallback is not wired to protocol.GenerateConsumerTag", got)
 	}
 }
@@ -464,7 +464,7 @@ func TestBasicConsume_SameTagOnDifferentChannelsGetsDistinctIdentity(t *testing.
 		t.Errorf("broker does not hold channel-2 consumer under identity %q", c2.ID)
 	}
 	if n := len(consumers); n != 2 {
-		t.Fatalf("broker holds %d consumers; want 2 — same-tag registrations collapsed into one", n)
+		t.Fatalf("broker holds %d consumers; want 2; same-tag registrations collapsed into one", n)
 	}
 }
 
@@ -476,15 +476,15 @@ func TestBasicConsume_SameTagOnDifferentChannelsGetsDistinctIdentity(t *testing.
 // TestQueueDelete_NotifyConsumersCancelledIsIdentityScoped below.
 //
 // That test's detector is PROBABILISTIC, and the probability is not a property
-// of the test — it is Go map iteration order. notifyConsumersCancelled walks
-// conn.Channels with sync.Map.Range, and the pre-fix (bare wire tag) scan
-// cancelled whichever channel that walk reached first. With two channels
+// of the test; it is Go map iteration order. notifyConsumersCancelled walks
+// conn.Channels with sync.Map.Range, and a scan by bare wire tag
+// cancels whichever channel that walk reached first. With two channels
 // holding the same tag it is therefore a coin flip whether a broken
-// implementation picks the right one by luck. Measured on the pre-fix shape:
+// implementation picks the right one by luck. Measured against a scan by bare wire tag:
 // 7 failures in 20 single-round runs, so p(detect) is about 0.35 per round.
 //
 // A ONE-ROUND version of this test would pass on the broken code roughly two
-// times in three, which is worse than having no test at all — it would look
+// times in three, which is worse than having no test at all; it would look
 // like coverage. notifyScopeRounds drives a miss to (1-0.35)^32 ~ 8e-6; the
 // floor below is the point past which the run stops being evidence, and it is
 // CHECKED at runtime rather than described here, because a comment cannot stop
@@ -503,8 +503,8 @@ const (
 // running the same binary mint the same default tag, so deleting queue Q1 could
 // close a consumer on Q2 belonging to an unrelated connection: that consumer's
 // Cancel channel was closed, it was deleted from its channel map, and it was
-// sent a basic.cancel for a queue it had never consumed — after which it
-// silently stopped draining. The fix scans by Consumer.ID and sends the matched
+// sent a basic.cancel for a queue it had never consumed, after which it
+// silently stopped draining. The correct scan is by Consumer.ID and sends the matched
 // consumer's OWN wire tag.
 //
 // The shape here is the minimum that can tell the two apart: one tag, two
@@ -545,7 +545,7 @@ func TestQueueDelete_NotifyConsumersCancelledIsIdentityScoped(t *testing.T) {
 		survivor := lookupConsumer(t, ch2, tag) // attached to q2, must be untouched
 
 		// Active-assertion check: this round proves nothing unless the fixture
-		// actually built the ambiguous shape — one wire tag, two identities. A
+		// actually built the ambiguous shape; one wire tag, two identities. A
 		// fixture that silently stopped colliding the tags would pass every
 		// assertion below on broken code.
 		if victim.Tag != tag || survivor.Tag != tag {
@@ -611,7 +611,7 @@ func TestQueueDelete_NotifyConsumersCancelledIsIdentityScoped(t *testing.T) {
 	// detection rate this floor is derived from.
 	if rounds < notifyScopeMinRounds {
 		t.Fatalf("fixture completed %d round(s); below %d the per-round detection rate (~0.35, "+
-			"measured 7/20 on the pre-fix shape) makes a green here a coin flip rather than evidence",
+			"measured 7/20 against a scan by bare wire tag) makes a green here a coin flip rather than evidence",
 			rounds, notifyScopeMinRounds)
 	}
 }

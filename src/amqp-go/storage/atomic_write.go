@@ -8,7 +8,7 @@ import (
 
 // atomicWriteFileWithPolicy writes data to path atomically with an explicit
 // crash-model sync policy: under barrier mode the temp-file fsync and the
-// directory sync use the fence (this is a declare/topology path that CAN fire
+// directory sync use the fence (this is a declare/topology path that can fire
 // while the broker is serving traffic), under force_flush the full drive-cache
 // flush. The atomic
 // temp+rename shape is unchanged.

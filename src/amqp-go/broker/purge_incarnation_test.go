@@ -28,12 +28,12 @@ func publishConfirmedDurable(t *testing.T, b *StorageBroker, queueName string, n
 	}
 }
 
-// TestPurgeIncarnationAppliesOnlyToTheHandedIncarnation is T2 from spec-b4.
-// Declares two distinctly-named (hence distinctly-ordinaled) queues and calls
-// purgeIncarnation with a NAME/INCARNATION mismatch — "qB" paired with qA's
-// QueueState — the same disagreement a concurrent delete+redeclare race would
-// produce, made deterministic. The fix must apply every effect to the
-// incarnation it was HANDED (qsA), never to whatever "qB" currently names.
+// TestPurgeIncarnationAppliesOnlyToTheHandedIncarnation declares two
+// distinctly-named (hence distinctly-ordinaled) queues and calls
+// purgeIncarnation with a name/incarnation mismatch ("qB" paired with qA's
+// QueueState): the same disagreement a concurrent delete+redeclare race would
+// produce, made deterministic. purgeIncarnation must apply every effect to the
+// incarnation it was handed (qsA), never to whatever "qB" currently names.
 func TestPurgeIncarnationAppliesOnlyToTheHandedIncarnation(t *testing.T) {
 	b, cleanup := createTestBroker(t)
 	defer cleanup()
@@ -56,14 +56,14 @@ func TestPurgeIncarnationAppliesOnlyToTheHandedIncarnation(t *testing.T) {
 	publishConfirmedDurable(t, b, "qA", n)
 	publishConfirmedDurable(t, b, "qB", n)
 
-	// Snapshot qB's cursors and tags BEFORE the mismatched call.
+	// Snapshot qB's cursors and tags before the mismatched call.
 	preTail := qsB.tail.Load()
 	preHead := qsB.head.Load()
 	preWaiting := qsB.waiting.Load()
 	preInflight := qsB.inflight.Load()
 	minB, _ := qsB.TagBand()
 
-	// Sanity: qA has unclaimed messages, so its tail != head before the call —
+	// Sanity: qA has unclaimed messages, so its tail != head before the call,
 	// otherwise assertion (3) below (tail becomes head) would pass vacuously.
 	if qsA.tail.Load() == qsA.head.Load() {
 		t.Fatalf("qsA.tail already equals qsA.head before the call; the reset assertion would be vacuous")
@@ -79,7 +79,7 @@ func TestPurgeIncarnationAppliesOnlyToTheHandedIncarnation(t *testing.T) {
 		t.Errorf("purgeIncarnation(qB, qsA) count = %d, want 0", count)
 	}
 
-	// (2) qB's cursors unchanged AND all qB messages still resident.
+	// (2) qB's cursors unchanged and all qB messages still resident.
 	if got := qsB.tail.Load(); got != preTail {
 		t.Errorf("qB.tail changed: %d -> %d, want unchanged", preTail, got)
 	}
@@ -99,13 +99,13 @@ func TestPurgeIncarnationAppliesOnlyToTheHandedIncarnation(t *testing.T) {
 		}
 	}
 
-	// (3) The operation applied to the incarnation it was HANDED, under the
-	// WS-D §4 claim-mechanics contract: qsA's ready tags were POPPED (tail
+	// (3) The operation applied to the incarnation it was handed, under the
+	// claim-mechanics contract: qsA's ready tags were popped (tail
 	// advanced to head), but because storage is name-keyed the deletes were
-	// issued against "qB" and won NOTHING (count==0 above) — so qsA's depth
+	// issued against "qB" and won nothing (count==0 above), so qsA's depth
 	// counters move only per actual removal (none), exactly like a consumer's
-	// GetMessage-miss gap-skip. The pre-§4 contract reset waiting/inflight
-	// unconditionally, which is what lost unacked bodies (T4.1); that
+	// GetMessage-miss gap-skip. The earlier contract reset waiting/inflight
+	// unconditionally, which is what lost unacked bodies; that
 	// assertion is deliberately gone. A no-op purge would leave tail==tail0
 	// below head, so the tail assertion still forces the handed incarnation
 	// to have been operated on.
@@ -120,10 +120,9 @@ func TestPurgeIncarnationAppliesOnlyToTheHandedIncarnation(t *testing.T) {
 	}
 }
 
-// TestPurgeIncarnationRefusesSupersededIncarnation is T3 from spec-b4. A
-// caller holding a QueueState from BEFORE a delete+redeclare must be refused
-// (ErrQueueNotFound), not applied to the successor and not silently
-// no-op-succeeding against nothing.
+// TestPurgeIncarnationRefusesSupersededIncarnation checks that a caller holding
+// a QueueState from before a delete+redeclare is refused (ErrQueueNotFound),
+// not applied to the successor and not silently a no-op against nothing.
 func TestPurgeIncarnationRefusesSupersededIncarnation(t *testing.T) {
 	b, cleanup := createTestBroker(t)
 	defer cleanup()
@@ -142,7 +141,7 @@ func TestPurgeIncarnationRefusesSupersededIncarnation(t *testing.T) {
 	}
 	qs2 := b.getOrCreateQueueState("q")
 
-	// PREMISE of the whole design: ordinals are never reused within a run.
+	// Premise of the whole design: ordinals are never reused within a run.
 	// Assert it at runtime rather than assuming it.
 	if qs2.Ordinal() == qs1.Ordinal() {
 		t.Fatalf("redeclare reused ordinal %d from the deleted incarnation; ordinals must never repeat within a broker run", qs1.Ordinal())
@@ -152,10 +151,10 @@ func TestPurgeIncarnationRefusesSupersededIncarnation(t *testing.T) {
 	publishConfirmedDurable(t, b, "q", n)
 	minSucc, _ := qs2.TagBand()
 
-	// Snapshot the successor's DISPATCH CURSORS, not just its storage residency.
+	// Snapshot the successor's dispatch cursors, not just its storage residency.
 	// GetMessage falls back readAhead -> WAL -> segments
 	// (storage/storage_engine.go GetMessage), so a durable message stays
-	// retrievable even after its ring slot is wiped. Residency therefore CANNOT
+	// retrievable even after its ring slot is wiped. Residency therefore cannot
 	// observe this defect: the confirm-then-strand failure is the cursor reset
 	// landing on the successor, which leaves every message intact on disk and
 	// permanently unclaimable. Assert the cursors or assert nothing.
@@ -190,13 +189,13 @@ func TestPurgeIncarnationRefusesSupersededIncarnation(t *testing.T) {
 	}
 }
 
-// TestQueuePurgeUnderConcurrentRedeclareLeavesSuccessorIntact is T4 from
-// spec-b4: reachability of the T3 guard under a real goroutine interleaving,
-// with a channel rendezvous rather than a stress loop. G1 resolves the
+// TestQueuePurgeUnderConcurrentRedeclareLeavesSuccessorIntact checks
+// reachability of the superseded-incarnation guard under a real goroutine interleaving,
+// with a channel rendezvous rather than a stress loop. The first goroutine resolves the
 // pre-redeclare incarnation, blocks on a gate, then calls purgeIncarnation.
-// Main deletes and redeclares "q" and publishes to the successor BEFORE
-// opening the gate, so G1's purgeIncarnation always runs against an
-// already-closed incarnation — a deterministic seam, not a race that
+// Main deletes and redeclares "q" and publishes to the successor before
+// opening the gate, so the first purgeIncarnation always runs against an
+// already-closed incarnation: a deterministic seam, not a race that
 // sometimes reproduces. One round is sufficient; do not loop it.
 func TestQueuePurgeUnderConcurrentRedeclareLeavesSuccessorIntact(t *testing.T) {
 	b, cleanup := createTestBroker(t)
@@ -237,8 +236,8 @@ func TestQueuePurgeUnderConcurrentRedeclareLeavesSuccessorIntact(t *testing.T) {
 	// The load-bearing observable. See the note in
 	// TestPurgeIncarnationRefusesSupersededIncarnation: storage residency cannot
 	// observe this defect because GetMessage falls back to the WAL, so a
-	// residency-only assertion stays GREEN on the very tree this test exists to
-	// keep broken. What HEAD's shape moves is the successor's dispatch cursors.
+	// residency-only assertion would pass even if the defect were present. What
+	// the defect would move is the successor's dispatch cursors.
 	preTail := qs2.Tail()
 	preHead := qs2.Head()
 	preWaiting := qs2.WaitingCount()
@@ -251,10 +250,10 @@ func TestQueuePurgeUnderConcurrentRedeclareLeavesSuccessorIntact(t *testing.T) {
 	res := <-resultCh
 
 	if !errors.Is(res.err, interfaces.ErrQueueNotFound) {
-		t.Errorf("G1 purgeIncarnation err = %v, want interfaces.ErrQueueNotFound", res.err)
+		t.Errorf("first purgeIncarnation err = %v, want interfaces.ErrQueueNotFound", res.err)
 	}
 	if res.count != 0 {
-		t.Errorf("G1 purgeIncarnation count = %d, want 0", res.count)
+		t.Errorf("first purgeIncarnation count = %d, want 0", res.count)
 	}
 	if got := qs2.Tail(); got != preTail {
 		t.Errorf("successor tail changed: %d -> %d; the racing purge stranded the successor's confirmed durable messages", preTail, got)

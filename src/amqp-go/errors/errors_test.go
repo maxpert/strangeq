@@ -104,7 +104,7 @@ func TestDuplicateConstantsRemoved(t *testing.T) {
 	seen := make(map[int]string, len(codes))
 	for name, code := range codes {
 		if prev, dup := seen[code]; dup {
-			t.Fatalf("duplicate error code %d shared by %s and %s — *2 constants must be removed", code, prev, name)
+			t.Fatalf("duplicate error code %d shared by %s and %s; *2 constants must be removed", code, prev, name)
 		}
 		seen[code] = name
 	}

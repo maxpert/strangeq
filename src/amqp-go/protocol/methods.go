@@ -21,8 +21,8 @@ const (
 	ConnectionClose    = 50
 	ConnectionCloseOK  = 51
 	// ConnectionBlocked / ConnectionUnblocked are the RabbitMQ connection.blocked
-	// extension (SQ-12). The server emits them to opted-in clients when a
-	// resource alarm is raised/cleared. Part of the Wave 2 frozen wire contract.
+	// extension. The server emits them to opted-in clients when a
+	// resource alarm is raised/cleared. Part of the frozen wire contract.
 	ConnectionBlocked   = 60
 	ConnectionUnblocked = 61
 )
@@ -111,7 +111,7 @@ func (m *ConnectionStartMethod) Serialize() ([]byte, error) {
 	}
 	result = append(result, propsBytes...)
 
-	// Mechanisms (long string) — join mechanism names with spaces
+	// Mechanisms (long string): join mechanism names with spaces
 	mechanismsStr := strings.Join(m.Mechanisms, " ")
 	if mechanismsStr == "" {
 		mechanismsStr = "PLAIN"
@@ -500,7 +500,7 @@ func (m *ConnectionCloseOKMethod) Serialize() ([]byte, error) {
 
 // ConnectionBlockedMethod represents the connection.blocked method (10.60), the
 // RabbitMQ resource-alarm extension. It carries a single human-readable reason
-// shortstr (e.g. "low on memory"). Emitted by the broker (SQ-12) to clients
+// shortstr (e.g. "low on memory"). Emitted by the broker to clients
 // that advertised the connection.blocked capability.
 type ConnectionBlockedMethod struct {
 	Reason string
@@ -695,7 +695,7 @@ func clampShortString(s string) string {
 // checkShortStr rejects a shortstr method field over 255 bytes. Client-
 // originated methods call it at the top of Serialize: silently truncating an
 // overlong queue/exchange/routing-key/consumer-tag would produce a frame that
-// names a DIFFERENT entity.
+// names a different entity.
 func checkShortStr(field, s string) error {
 	if len(s) > 255 {
 		return fmt.Errorf("%w: %s is %d bytes", ErrShortStringTooLong, field, len(s))
@@ -847,9 +847,9 @@ func writeFieldValue(value interface{}, ordered bool) ([]byte, error) {
 	case Decimal:
 		// AMQP decimal-value: type 'D', one scale octet, then a 4-byte signed
 		// integer. This is the encode counterpart of the decode at the 'D' case
-		// below; without it a message header of this type failed to encode and
-		// (via appendMessageExtensions' error handling) dropped the ENTIRE header
-		// table — including x-death — on persist.
+		// below; without it a message header of this type would fail to encode and
+		// (via appendMessageExtensions' error handling) drop the entire header
+		// table, including x-death, on persist.
 		buf := make([]byte, 6)
 		buf[0] = 'D'
 		buf[1] = v.Scale
@@ -895,8 +895,8 @@ func serializeFieldTable(table map[string]interface{}, ordered bool) ([]byte, er
 // DecodeFieldTable decodes a length-prefixed AMQP field table from the start of
 // data (the exact byte layout EncodeFieldTable produces: a uint32 length prefix
 // followed by the encoded entries). It is the public counterpart to
-// EncodeFieldTable, used by the durable storage layer (W2) to reconstruct a
-// persisted message's Headers with field types intact — int64 ('l'),
+// EncodeFieldTable, used by the durable storage layer to reconstruct a
+// persisted message's Headers with field types intact: int64 ('l'),
 // timestamp ('T'), and field-array ('A') values round-trip exactly, which is
 // what the x-death dead-letter header relies on. Returns an empty map for an
 // empty table.
@@ -1104,7 +1104,7 @@ func decodeLongString(data []byte, offset int) (string, int, error) {
 }
 
 // decodeBitOctet returns the AMQP bit-packing octet at offset. AMQP 0-9-1
-// packs consecutive bit fields into ONE octet (first field = bit 0). An absent
+// packs consecutive bit fields into one octet (first field = bit 0). An absent
 // octet (offset == len(data)) decodes as all-false, matching the tolerance of
 // the existing basic.publish/basic.get decoders.
 func decodeBitOctet(data []byte, offset int) (byte, int) {
@@ -1115,8 +1115,8 @@ func decodeBitOctet(data []byte, offset int) (byte, int) {
 }
 
 // decodeTrailingTable decodes a method's trailing field-table argument. Absent
-// (offset == len(data)) yields an empty non-nil map. If ANY byte is present the
-// table must decode completely — a 1-3 byte stub or an overrunning length is an
+// (offset == len(data)) yields an empty non-nil map. If any byte is present the
+// table must decode completely: a 1-3 byte stub or an overrunning length is an
 // error (it means earlier fields were misaligned or the peer is broken).
 func decodeTrailingTable(data []byte, offset int) (map[string]interface{}, int, error) {
 	if offset >= len(data) {
@@ -1161,7 +1161,7 @@ func (m *ExchangeDeclareMethod) Serialize() ([]byte, error) {
 	typeBytes := encodeShortString(m.Type)
 	result = append(result, typeBytes...)
 
-	// Flags: ONE octet — b0 passive, b1 durable, b2 auto-delete, b3 internal, b4 no-wait.
+	// Flags: one octet, b0 passive, b1 durable, b2 auto-delete, b3 internal, b4 no-wait.
 	var flags byte
 	if m.Passive {
 		flags |= (1 << 0)
@@ -1224,7 +1224,7 @@ func (m *ExchangeDeclareMethod) Deserialize(data []byte) error {
 	m.Type = exchangeType
 	offset = newOffset
 
-	// Flags (single byte — AMQP 0.9.1 packs bit fields into bytes)
+	// Flags (single byte: AMQP 0.9.1 packs bit fields into bytes)
 	if offset >= len(data) {
 		return fmt.Errorf("flags field missing")
 	}
@@ -1272,7 +1272,7 @@ type ExchangeDeleteMethod struct {
 }
 
 // Serialize encodes the ExchangeDeleteMethod into a byte slice.
-// Wire order: reserved-1 short, exchange shortstr, ONE flag octet
+// Wire order: reserved-1 short, exchange shortstr, one flag octet
 // (b0 if-unused, b1 no-wait).
 func (m *ExchangeDeleteMethod) Serialize() ([]byte, error) {
 	if err := checkShortStr("exchange", m.Exchange); err != nil {
@@ -1416,7 +1416,7 @@ func (m *QueueDeclareMethod) Deserialize(data []byte) error {
 	m.Queue = queue
 	offset = newOffset
 
-	// Flags (single byte — AMQP 0.9.1 packs bit fields into bytes)
+	// Flags (single byte: AMQP 0.9.1 packs bit fields into bytes)
 	if offset >= len(data) {
 		return fmt.Errorf("flags field missing")
 	}
@@ -1485,7 +1485,7 @@ type QueueBindMethod struct {
 
 // Serialize encodes the QueueBindMethod into a byte slice.
 // Wire order: reserved-1 short, queue shortstr, exchange shortstr,
-// routing-key shortstr, ONE flag octet (b0 no-wait), arguments table.
+// routing-key shortstr, one flag octet (b0 no-wait), arguments table.
 func (m *QueueBindMethod) Serialize() ([]byte, error) {
 	if err := checkShortStr("queue", m.Queue); err != nil {
 		return nil, err
@@ -1551,7 +1551,7 @@ func (m *QueueBindOKMethod) Serialize() ([]byte, error) {
 
 // QueueUnbindMethod represents queue.unbind (class 50, method 50).
 // Fields: reserved-1 short, queue shortstr, exchange shortstr, routing-key
-// shortstr, arguments table. NOTE: queue.unbind has NO no-wait bit.
+// shortstr, arguments table. Note: queue.unbind has no no-wait bit.
 type QueueUnbindMethod struct {
 	Reserved1  uint16
 	Queue      string
@@ -1622,7 +1622,7 @@ type QueueDeleteMethod struct {
 }
 
 // Serialize encodes the QueueDeleteMethod into a byte slice.
-// Wire order: reserved-1 short, queue shortstr, ONE flag octet
+// Wire order: reserved-1 short, queue shortstr, one flag octet
 // (b0 if-unused, b1 if-empty, b2 no-wait).
 func (m *QueueDeleteMethod) Serialize() ([]byte, error) {
 	if err := checkShortStr("queue", m.Queue); err != nil {
@@ -1687,7 +1687,7 @@ type QueuePurgeMethod struct {
 }
 
 // Serialize encodes the QueuePurgeMethod into a byte slice.
-// Wire order: reserved-1 short, queue shortstr, ONE flag octet (b0 no-wait).
+// Wire order: reserved-1 short, queue shortstr, one flag octet (b0 no-wait).
 func (m *QueuePurgeMethod) Serialize() ([]byte, error) {
 	if err := checkShortStr("queue", m.Queue); err != nil {
 		return nil, err
@@ -1837,9 +1837,9 @@ func (m *BasicPublishMethod) Serialize() ([]byte, error) {
 	routingKeyBytes := encodeShortString(m.RoutingKey)
 	result = append(result, routingKeyBytes...)
 
-	// Flags: AMQP 0.9.1 packs consecutive bit arguments into a SINGLE octet
-	// (bit 0: mandatory, bit 1: immediate). This was historically encoded as a
-	// uint16, which real clients do not send — see Deserialize.
+	// Flags: AMQP 0.9.1 packs consecutive bit arguments into a single octet
+	// (bit 0: mandatory, bit 1: immediate), not a uint16, which real clients do
+	// not send (see Deserialize).
 	var flags byte
 	if m.Mandatory {
 		flags |= 1 << 0
@@ -1891,7 +1891,7 @@ func (m *BasicPublishMethod) Deserialize(data []byte) error {
 	// clients send exactly one octet, so the length guard always fired and the
 	// mandatory/immediate flags were silently dropped for every wire publish
 	// (basic.return never triggered for actual clients). Found while writing
-	// the SQ-5 mandatory-unroutable confirm integration test.
+	// the mandatory-unroutable confirm integration test.
 	if offset >= len(data) {
 		// No flag octet: default both to false.
 		m.Mandatory = false
@@ -1949,7 +1949,7 @@ func (m *BasicConsumeMethod) Serialize() ([]byte, error) {
 	consumerTagBytes := encodeShortString(m.ConsumerTag)
 	result = append(result, consumerTagBytes...)
 
-	// Flags (single octet, per AMQP 0.9.1 — the four bits pack into ONE byte,
+	// Flags (single octet, per AMQP 0.9.1: the four bits pack into one byte,
 	// not a uint16; a spec-compliant client sends exactly one octet here).
 	// bit 0: no-local
 	// bit 1: no-ack
@@ -2017,10 +2017,10 @@ func (m *BasicConsumeMethod) Deserialize(data []byte) error {
 		offset = newOffset
 	}
 
-	// Flags (single octet, per AMQP 0.9.1 — the four bits pack into ONE byte,
-	// not a uint16). Reading two bytes here misaligned the arguments table and
-	// decoded no-ack from the wrong byte, so a spec-compliant client's no-ack
-	// consumer was silently treated as manual-ack (SQ-0 deadlock).
+	// Flags (single octet, per AMQP 0.9.1: the four bits pack into one byte,
+	// not a uint16). Reading two bytes here would misalign the arguments table
+	// and decode no-ack from the wrong byte, so a spec-compliant client's no-ack
+	// consumer would be silently treated as manual-ack (a prefetch deadlock).
 	if offset >= len(data) {
 		// If not enough bytes for flags, use defaults
 		m.NoLocal = false
@@ -2077,7 +2077,7 @@ type BasicCancelMethod struct {
 }
 
 // Serialize encodes the BasicCancelMethod into a byte slice.
-// Wire order: consumer-tag shortstr, ONE flag octet (b0 no-wait).
+// Wire order: consumer-tag shortstr, one flag octet (b0 no-wait).
 func (m *BasicCancelMethod) Serialize() ([]byte, error) {
 	if err := checkShortStr("consumer-tag", m.ConsumerTag); err != nil {
 		return nil, err
@@ -2145,7 +2145,7 @@ func (m *BasicGetMethod) Serialize() ([]byte, error) {
 	queueBytes := encodeShortString(m.Queue)
 	result = append(result, queueBytes...)
 
-	// NoAck (single octet, per AMQP 0.9.1 — not a uint16)
+	// NoAck (single octet, per AMQP 0.9.1; not a uint16)
 	// bit 0: no-ack
 	// bits 1-7: unused
 	var flags byte
@@ -2180,9 +2180,9 @@ func (m *BasicGetMethod) Deserialize(data []byte) error {
 	m.Queue = queue
 	offset = newOffset
 
-	// Flags (single octet, per AMQP 0.9.1 — not a uint16). basic.get carries
-	// exactly one trailing flags byte; reading two bytes here made no-ack from
-	// a spec-compliant client fall through to the default (false).
+	// Flags (single octet, per AMQP 0.9.1; not a uint16). basic.get carries
+	// exactly one trailing flags byte; reading two bytes here would make no-ack
+	// from a spec-compliant client fall through to the default (false).
 	if offset < len(data) {
 		flags := data[offset]
 		offset++
@@ -2314,10 +2314,10 @@ type BasicAckMethod struct {
 }
 
 // Serialize encodes the BasicAckMethod into a byte slice.
-// AMQP 0.9.1: delivery-tag (longlong) followed by a SINGLE OCTET bit-field
-// (bit 0: multiple). A former encoding wrote the bits as a big-endian uint16,
-// which a spec client decodes as multiple=false — silently turning batched
-// confirm/ack streams into per-message ones on the wire.
+// AMQP 0.9.1: delivery-tag (longlong) followed by a single octet bit-field
+// (bit 0: multiple). Writing the bits as a big-endian uint16 would be decoded
+// by a spec client as multiple=false, silently turning batched confirm/ack
+// streams into per-message ones on the wire.
 func (m *BasicAckMethod) Serialize() ([]byte, error) {
 	result := make([]byte, 9)
 	binary.BigEndian.PutUint64(result[:8], m.DeliveryTag)
@@ -2345,7 +2345,7 @@ type BasicRejectMethod struct {
 }
 
 // Serialize encodes the BasicRejectMethod into a byte slice.
-// AMQP 0.9.1: delivery-tag (longlong) + a SINGLE OCTET bit-field (bit 0:
+// AMQP 0.9.1: delivery-tag (longlong) + a single octet bit-field (bit 0:
 // requeue). See BasicAckMethod.Serialize for why this must not be a uint16.
 func (m *BasicRejectMethod) Serialize() ([]byte, error) {
 	result := make([]byte, 9)
@@ -2379,7 +2379,7 @@ type BasicNackMethod struct {
 }
 
 // Serialize encodes the BasicNackMethod into a byte slice.
-// AMQP 0.9.1: delivery-tag (longlong) + a SINGLE OCTET bit-field (bit 0:
+// AMQP 0.9.1: delivery-tag (longlong) + a single octet bit-field (bit 0:
 // multiple, bit 1: requeue). See BasicAckMethod.Serialize for why this must
 // not be a uint16.
 func (m *BasicNackMethod) Serialize() ([]byte, error) {
@@ -2429,7 +2429,7 @@ func (m *BasicDeliverMethod) Serialize() ([]byte, error) {
 	// Consumer tag (short string)
 	result = append(result, encodeShortString(m.ConsumerTag)...)
 
-	// Delivery tag (64-bit, appended in-place — no temp allocation)
+	// Delivery tag (64-bit, appended in place, no temp allocation)
 	result = binary.BigEndian.AppendUint64(result, m.DeliveryTag)
 
 	// Redelivered (bit field - single byte with bit 0 set if redelivered)
@@ -2632,7 +2632,7 @@ type ExchangeUnbindMethod struct {
 
 // Serialize encodes the ExchangeUnbindMethod into a byte slice.
 // Wire order: reserved-1 short, destination shortstr, source shortstr,
-// routing-key shortstr, ONE flag octet (b0 no-wait), arguments table.
+// routing-key shortstr, one flag octet (b0 no-wait), arguments table.
 func (m *ExchangeUnbindMethod) Serialize() ([]byte, error) {
 	if err := checkShortStr("destination", m.Destination); err != nil {
 		return nil, err
@@ -2698,7 +2698,7 @@ type ExchangeBindMethod struct {
 
 // Serialize encodes the ExchangeBindMethod into a byte slice.
 // Wire order: reserved-1 short, destination shortstr, source shortstr,
-// routing-key shortstr, ONE flag octet (b0 no-wait), arguments table.
+// routing-key shortstr, one flag octet (b0 no-wait), arguments table.
 func (m *ExchangeBindMethod) Serialize() ([]byte, error) {
 	if err := checkShortStr("destination", m.Destination); err != nil {
 		return nil, err

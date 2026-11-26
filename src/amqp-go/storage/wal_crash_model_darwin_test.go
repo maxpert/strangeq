@@ -2,20 +2,20 @@
 
 package storage
 
-// crash_model (F_BARRIERFSYNC) site pins — BARRIER-EVERYWHERE.
+// crash_model (F_BARRIERFSYNC) site pins, barrier-everywhere.
 //
 // The switch is darwin-only: on Linux and every other platform barrierSyncFile
-// IS fdatasyncFile, so there is no command to distinguish and crash_model has
+// is fdatasyncFile, so there is no command to distinguish and crash_model has
 // no effect. These tests run on darwin, where the two primitives are the two
 // distinct fcntl commands F_BARRIERFSYNC (85) and F_FULLFSYNC (51).
 //
-// THE RULE (spec §1): in barrier mode EVERY sync that can fire while the broker
-// is serving traffic uses the fence (85; a directory falls back to PLAIN fsync,
-// never 51). F_FULLFSYNC (51) survives only at the one-shot lifecycle points —
-// clean close, boot, the I/O-error repair path — and in force_flush mode at
+// The rule: in barrier mode every sync that can fire while the broker
+// is serving traffic uses the fence (85; a directory falls back to plain fsync,
+// never 51). F_FULLFSYNC (51) survives only at the one-shot lifecycle points
+// (clean close, boot, the I/O-error repair path), and in force_flush mode at
 // every site.
 //
-// THEY OBSERVE THE PRIMITIVE, NOT THE HOOK THAT REPLACES IT. The existing
+// They observe the primitive, not the hook that replaces it. The existing
 // walGroupCommitFsync / walTxFsync hooks substitute the whole fsync, so a test
 // that installs one cannot tell which primitive the production path would have
 // issued. SetWALSyncCmdForTest instead intercepts the raw fcntl command both
@@ -40,7 +40,7 @@ const (
 )
 
 // syncCmdRecorder records the fcntl command each durability site issues. It
-// returns nil for every command: the test observes WHICH command a site issues;
+// returns nil for every command: the test observes which command a site issues;
 // it does not need the real (slow) flush.
 type syncCmdRecorder struct {
 	mu   sync.Mutex
@@ -89,7 +89,7 @@ func crashModelTestMessage(queue string, tag uint64) *protocol.Message {
 	return &protocol.Message{Body: []byte("crash-model"), RoutingKey: queue, DeliveryMode: 2, DeliveryTag: tag}
 }
 
-// TestCrashModel_GroupCommitConfirmPrimitive pins the FIRST confirm site: the
+// TestCrashModel_GroupCommitConfirmPrimitive pins the first confirm site: the
 // group-commit batch barrier (commitBatch -> walGroupCommitFsync). The default
 // (barrier) issues F_BARRIERFSYNC; force_flush issues F_FULLFSYNC.
 func TestCrashModel_GroupCommitConfirmPrimitive(t *testing.T) {
@@ -120,7 +120,7 @@ func TestCrashModel_GroupCommitConfirmPrimitive(t *testing.T) {
 	}
 }
 
-// TestCrashModel_TxConfirmPrimitive pins the SECOND confirm site: the
+// TestCrashModel_TxConfirmPrimitive pins the second confirm site: the
 // transaction slow-path barrier (writeTxAtomic -> walTxFsync). It stays
 // always-durable regardless of SyncDisabled, and it follows crash_model just
 // like the group commit.
@@ -155,9 +155,9 @@ func TestCrashModel_TxConfirmPrimitive(t *testing.T) {
 	}
 }
 
-// TestCrashModel_BarrierFallsBackToFullFlush pins the FILE fallback: a drive
+// TestCrashModel_BarrierFallsBackToFullFlush pins the file fallback: a drive
 // that rejects F_BARRIERFSYNC must fall back to F_FULLFSYNC (strictly
-// stronger), NEVER to plain fsync, which has no ordering barrier.
+// stronger), never to plain fsync, which has no ordering barrier.
 func TestCrashModel_BarrierFallsBackToFullFlush(t *testing.T) {
 	var rec syncCmdRecorder
 	restore := SetWALSyncCmdForTest(func(_ uintptr, cmd int) error {
@@ -182,8 +182,8 @@ func TestCrashModel_BarrierFallsBackToFullFlush(t *testing.T) {
 		"an ENOTSUP F_BARRIERFSYNC must fall back to F_FULLFSYNC, never to plain fsync")
 }
 
-// TestCrashModel_DirFenceFallbackUsesPlainFsyncNeverFull is T-BE-3: a directory
-// fd that rejects F_BARRIERFSYNC falls back to PLAIN fsync, NEVER to
+// TestCrashModel_DirFenceFallbackUsesPlainFsyncNeverFull checks that a directory
+// fd that rejects F_BARRIERFSYNC falls back to plain fsync, never to
 // F_FULLFSYNC (a full flush here would silently reintroduce the per-roll
 // whole-drive-cache drain). The hook sees the 85 attempt and no 51.
 func TestCrashModel_DirFenceFallbackUsesPlainFsyncNeverFull(t *testing.T) {
@@ -210,7 +210,7 @@ func TestCrashModel_DirFenceFallbackUsesPlainFsyncNeverFull(t *testing.T) {
 	require.NotContains(t, got, cmFull)
 }
 
-// TestCrashModel_SitePins is T-BE-1: per site, per mode, the primitive.
+// TestCrashModel_SitePins pins the sync primitive used at each site in each mode.
 //
 //	barrier  -> 85 (fence) at every load-coupled site; 51 only at repair,
 //	            boot-tail, boot-mkdir and close.
@@ -226,7 +226,7 @@ func TestCrashModel_SitePins(t *testing.T) {
 		t.Run(mode.name, func(t *testing.T) {
 			fence := !mode.force // darwin: barrier == fence
 
-			// roll / creation directory barrier (openWALFile C4 -> policy.dir).
+			// roll / creation directory barrier (openWALFile -> policy.dir).
 			t.Run("roll_creation_dir", func(t *testing.T) {
 				t.Cleanup(SetWALPreopenEnabledForTest(false))
 				rec := &syncCmdRecorder{}
@@ -310,7 +310,7 @@ func TestCrashModel_SitePins(t *testing.T) {
 				assertSitePrimitive(t, rec.snapshot(), fence, "compaction file fsync")
 			})
 
-			// repair truncate: ALWAYS the full flush in both modes.
+			// repair truncate: always the full flush in both modes.
 			t.Run("repair_truncate_stays_full", func(t *testing.T) {
 				rec := &syncCmdRecorder{}
 				rec.install(t)
@@ -326,7 +326,7 @@ func TestCrashModel_SitePins(t *testing.T) {
 					"the repair truncate barrier is the full flush in BOTH modes")
 			})
 
-			// boot tail truncation: ALWAYS the full flush.
+			// boot tail truncation: always the full flush.
 			t.Run("boot_tail_stays_full", func(t *testing.T) {
 				rec := &syncCmdRecorder{}
 				rec.install(t)
@@ -339,7 +339,7 @@ func TestCrashModel_SitePins(t *testing.T) {
 					"the boot tail truncate is the full flush in BOTH modes")
 			})
 
-			// clean close: ALWAYS the full flush (via fdatasyncFile, not the fence).
+			// clean close: always the full flush (via fdatasyncFile, not the fence).
 			t.Run("close_stays_full", func(t *testing.T) {
 				rec := &syncCmdRecorder{}
 				rec.install(t)
@@ -433,10 +433,10 @@ func TestCrashModel_SegmentSealAndAtomicWrite(t *testing.T) {
 	}
 }
 
-// TestCrashModel_W8Step1 pins the W8 adjustment: in barrier mode the pre-open
-// helper DROPS its retired-file flush step; in force_flush it keeps it. Step 2
-// (creation dir barrier) runs in both, with the mode's primitive.
-func TestCrashModel_W8Step1(t *testing.T) {
+// TestCrashModel_PreopenHelperSteps pins the pre-open adjustment: in barrier mode the pre-open
+// helper drops its retired-file flush step; in force_flush it keeps it. The creation
+// dir barrier runs in both, with the mode's primitive.
+func TestCrashModel_PreopenHelperSteps(t *testing.T) {
 	cases := []struct {
 		name     string
 		force    bool

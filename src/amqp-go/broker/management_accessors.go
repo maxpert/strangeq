@@ -1,9 +1,9 @@
 package broker
 
-// This file holds the read-only management accessors (BOB-1, BOB-8) and the
-// BOB-11 entity-observer seam. Everything here is deliberately lock-free on the
+// This file holds the read-only management accessors and the
+// entity-observer seam. Everything here is deliberately lock-free on the
 // hot path: it reads sync.Map entries, immutable struct fields and atomics, and
-// never takes a Channel/Connection/broker lock. See spec mgmt-03 §4.
+// never takes a Channel/Connection/broker lock.
 
 // QueueMessageCounts is the instantaneous depth of one queue, read from the
 // queue's lock-free QueueState atomics. Zero-valued with Known==false for an
@@ -47,7 +47,7 @@ func (g *prefetchGate) InflightCount() int64 { return g.inflight.Load() }
 
 // InflightCount returns the total number of messages delivered but not yet
 // settled (ack/nack/reject) across every live queue. It is the broker-wide
-// aggregate behind amqp_messages_inflight (spec 06 §3.5). Lock-free: one atomic
+// aggregate behind amqp_messages_inflight. Lock-free: one atomic
 // load per QueueState, no broker lock, so a scrape never stalls a publisher.
 func (b *StorageBroker) InflightCount() int64 {
 	var total int64
@@ -59,11 +59,11 @@ func (b *StorageBroker) InflightCount() int64 {
 }
 
 // ConsumerView is the management view of one live consumer. ID is the
-// broker-internal identity (the activeConsumers key); it MUST NOT be
-// serialised. ChannelID/ConnectionID are the linkage values that were null
-// until BOB-8.
+// broker-internal identity (the activeConsumers key); it must not be
+// serialised. ChannelID/ConnectionID are the channel and connection linkage values; they are null
+// for consumers registered without a channel.
 type ConsumerView struct {
-	ID            string `json:"-"` // broker-internal activeConsumers key (DATA-030: never serialised)
+	ID            string `json:"-"` // broker-internal activeConsumers key (never serialised)
 	Tag           string // client-visible; NOT unique broker-wide
 	Queue         string
 	NoAck         bool
@@ -75,7 +75,7 @@ type ConsumerView struct {
 	ChannelID    uint16 // owning channel number
 	ConnectionID string // owning connection id ("" when HasChannel==false)
 
-	Unacked  int64 // see the per-consumer table in spec mgmt-03 §2.1
+	Unacked  int64 // false when the consumer's unacked set is unknown (see AckKnown)
 	AckKnown bool  // false => Unacked is unknown; emit JSON null, never 0
 }
 
@@ -119,8 +119,8 @@ func (b *StorageBroker) ConsumerViews() []ConsumerView {
 		default:
 			// Manual-ack, prefetch-count 0 ("unlimited"). The gate is capped at
 			// a large finite limit rather than bypassed, so gate.inflight would
-			// technically be exact — but the spec's contract (mgmt-03 §2.1,
-			// C-5) defines prefetch-0's unacked set as UNKNOWN and requires the
+			// technically be exact, but the management contract
+			// defines prefetch-0's unacked set as unknown and requires the
 			// management layer to render null, never 0. The consumer struct's
 			// PrefetchCount is the registration-time value (basic.qos does not
 			// update it), so this is a conservative report either way.
@@ -136,7 +136,7 @@ func (b *StorageBroker) ConsumerViews() []ConsumerView {
 
 // EntityObserver is notified after every queue/exchange/consumer registration
 // or removal. kind is exactly "queue", "exchange", or "consumer"; delta is +1
-// or -1. The call is made OUTSIDE any broker lock, on the mutating goroutine,
+// or -1. The call is made outside any broker lock, on the mutating goroutine,
 // after the registry has changed.
 type EntityObserver interface {
 	OnBrokerEntityChange(kind string, delta int64)

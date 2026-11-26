@@ -1,0 +1,255 @@
+# Benchmarks
+
+StrangeQ and RabbitMQ 4.4.0 ran the same workloads on the same laptop, with the same
+client and the same settings. Every run ended with 0 lost and 0 unconfirmed messages.
+The dead-lettering run also checked that every confirmed message reached a dead-letter
+queue exactly once.
+
+These are single-machine laptop runs. The 3-node clusters ran as three processes on that
+one machine, so network cost between hosts isn't counted. Treat the numbers as a
+like-for-like comparison on this hardware, not as lab results. Most rows come from one
+to three runs, so small differences are within noise. You can rerun them with the steps
+below.
+
+## Setup
+
+- **Machine:** Apple M4 Max, 16 cores, 64 GB RAM, macOS 27.2.1, local SSD.
+- **StrangeQ:** built from the commit that added this page, Go 1.27.3.
+- **RabbitMQ:** 4.4.0 from Homebrew on Erlang/OTP 29 (Homebrew), no plugins.
+- **Client:** StrangeQ's Go load generator, `src/amqp-go/cmd/perftest` (built on
+  amqp091-go), for both brokers.
+- **One broker at a time.** Each run started a fresh broker with an empty data directory.
+
+### Durability is matched
+
+Each StrangeQ mode was paired with the RabbitMQ mode that makes the same promise before
+it confirms a publish.
+
+| Topology | StrangeQ | RabbitMQ | Before the confirm |
+|---|---|---|---|
+| Single node | Raft journal, `storage.durability: process` | Classic queues | Neither syncs to disk. Both survive a broker process crash while the OS stays up. |
+| 3-node cluster | Raft journal, `storage.durability: barrier` | Quorum queues | Both write to a majority of nodes and issue `F_BARRIERFSYNC` there. |
+
+RabbitMQ syncs its quorum queue log with Erlang's `file:datasync`. On macOS, Erlang/OTP
+implements that call with `F_BARRIERFSYNC` (we checked the Erlang/OTP source), which is
+the same call StrangeQ's `barrier` mode makes. That's why the 3-node rows compare
+`barrier` with quorum queues.
+
+The dead-lettering workload used `x-dead-letter-strategy=at-least-once` on both brokers.
+
+### RabbitMQ settings
+
+`src/amqp-go/scripts/local_rabbitmq.sh` started RabbitMQ with these changes from its
+defaults:
+
+- `queue_leader_locator = balanced` on every node.
+- One node: `default_queue_type = classic`.
+- Three nodes: `quorum_queue.initial_cluster_size = 3` and
+  `quorum_queue.commands_soft_limit = 32`.
+- Listeners on `127.0.0.1` only, and no plugins.
+- For the non-durable queue workload only:
+  `deprecated_features.permit.transient_nonexcl_queues = true` (see
+  [below](#rabbitmq)).
+
+### Common settings
+
+Every run used these perftest flags:
+
+```
+-confirm -outstanding 1000 -prefetch 100 -body random -drain-timeout 180s
+```
+
+That means publisher confirms with up to 1,000 unconfirmed messages per producer,
+manual acks with prefetch 100, and a unique random body for every message. Runs last
+30 s unless noted. Durable runs add `-durable` (durable queues, persistent messages).
+StrangeQ used 32 shards and the default 8 GiB journal quota.
+
+**What's measured.** Throughput is the delivered rate: the median of perftest's
+per-second consumer receive rate from second 6 to the end of the run. Peak RSS is the
+highest resident memory of the broker process, summed over all three processes for a
+cluster. `~` marks an approximate reading. [Read the results](#read-the-results) shows
+how to get the throughput number from perftest's output.
+
+**Run counts.** The StrangeQ runs column says how many runs each StrangeQ number comes
+from. A single value is the median of those runs. A range is the lowest and highest
+result across them. Every RabbitMQ number comes from 1 run. "n.m." means RabbitMQ's RSS
+wasn't measured for that workload.
+
+## Single node
+
+StrangeQ `process` durability vs RabbitMQ classic queues.
+
+| Workload | StrangeQ msgs/s | RabbitMQ msgs/s | Ratio | Peak RSS StrangeQ / RabbitMQ (MiB) | StrangeQ runs |
+|---|---:|---:|---:|---:|---|
+| 1 KiB persistent messages, 1 producer / 1 consumer, 1 durable queue | 124-127k | 94k | 1.32-1.35x | 72 / 257 | 3, range |
+| 64 KiB persistent messages, 10 producers / 10 consumers, 10 durable queues | 27.9k | 24.9k | 1.12x | ~850 / 1,497 | 2, median |
+| 1 KiB transient messages, 1 producer / 1 consumer, 1 durable queue | 127.6k | 34.2k | 3.73x | 72 / n.m. | 1 |
+| 1 KiB transient messages, 1 producer / 1 consumer, 1 non-durable queue | 127-131k | 34.3k | 3.70-3.82x | 70-73 / n.m. | 6, range |
+| Fanout exchange, 1 KiB, 4 producers / 4 consumers, 4 queues (deliveries/s) | 223.6k | 123.7k | 1.81x | 183 / 378 | 1 |
+| 100 queues, 100 producers / 100 consumers, 256 B, capped at 50 msgs/s per producer | 5,000 | 5,000 | 1.00x | 182-192 / 213 | 2, range |
+| 60 s saturation, 1 KiB, 4 producers / 4 consumers, 4 queues | 178-180k | 121.4k | 1.47-1.48x | 161 / 325 | 2, range |
+| Scaling, 1 KiB, 4 producers / 4 consumers, 4 queues | 179.5k | 121.3k | 1.48x | 157 / n.m. | 1 |
+| Scaling, 1 KiB, 16 producers / 16 consumers, 16 queues | 221.6k | 105.5k | 2.10x | 399 / 486 | 1 |
+
+The 100-queue workload is rate-capped, so both brokers deliver the full 5,000 msgs/s.
+It compares memory, not speed. In the fanout workload each publish goes to 4 queues, so
+deliveries are 4x the publish rate.
+
+RabbitMQ delivered transient messages more slowly than persistent ones on this machine
+(about 34k vs 94k msgs/s). We saw the same on both transient workloads and haven't
+looked into why.
+
+## 3-node cluster
+
+StrangeQ `barrier` durability vs RabbitMQ quorum queues. The client connected to the
+first node.
+
+| Workload | StrangeQ msgs/s | RabbitMQ msgs/s | Ratio | Peak RSS StrangeQ / RabbitMQ, 3 nodes (MiB) | StrangeQ runs |
+|---|---:|---:|---:|---:|---|
+| 1 KiB persistent messages, 1 producer / 1 consumer, 1 queue | 60.6k | 42.3k | 1.43x | ~320 / 10,109 | 3, median |
+| 64 KiB persistent messages, 10 producers / 10 consumers, 10 queues | 8.28k | 4.0k | 2.07x | 1,567 / 3,839 | 1 |
+| Dead-lettering, 64 KiB, 10 producers / 10 consumers, 10 source queues into 10 dead-letter queues: confirms/s | 7.2-7.5k | 6.23k | 1.16-1.20x | 2,564-2,652 / 4,167 | 3, range |
+| Same run: dead-letter queue deliveries/s | 7.0-7.4k | 4.8k | 1.46-1.54x | | 3, range |
+
+On the 1 KiB cluster workload RabbitMQ accepts publishes faster than it delivers them.
+The extra publishes pile up as a backlog of about 10 GiB, which is where its 10 GiB of
+RSS goes. Judge that row on the delivered rate.
+
+In the dead-lettering workload, source consumers reject every message without requeue,
+the queue dead-letters it to its own dead-letter queue, and dead-letter consumers ack
+it. perftest checks that every confirmed message reached a dead-letter queue exactly
+once.
+
+## Run it yourself
+
+Build the broker and the client from `src/amqp-go`:
+
+```sh
+go build -o amqp-server ./cmd/amqp-server
+go build -o perftest ./cmd/perftest
+```
+
+### StrangeQ, single node
+
+Save this as `local.yaml`. Use an empty data directory for every run.
+
+```yaml
+network:
+  address: "127.0.0.1:5672"
+storage:
+  path: "./sq-data"
+  durability: process
+cluster:
+  local: true
+  shards: 32
+```
+
+```sh
+./amqp-server --config local.yaml
+```
+
+### StrangeQ, 3-node cluster on one machine
+
+Create a peer token, then write one config per node. This is node 1. For nodes 2 and 3
+change `network.address` to ports 5673 and 5674, `storage.path`, `node_id`, and
+`peer_address` to ports 7662 and 7663. Keep `seeds` the same on all three.
+
+```sh
+umask 077
+openssl rand -base64 32 | tr -- '+/' '-_' | tr -d '=\n' > peer.token
+```
+
+```yaml
+network:
+  address: "127.0.0.1:5672"
+storage:
+  path: "./node-1-data"
+cluster:
+  id: "bench"
+  node_id: 1
+  peer_address: "127.0.0.1:7661"
+  seeds: ["1@127.0.0.1:7661", "2@127.0.0.1:7662", "3@127.0.0.1:7663"]
+  token_file: "./peer.token"
+  allow_loopback_plaintext: true
+```
+
+`barrier` is the default durability, so the configs don't set it. Initialize each node
+once, then start all three:
+
+```sh
+for i in 1 2 3; do ./amqp-server --config node-$i.yaml --initialize-cluster; done
+for i in 1 2 3; do ./amqp-server --config node-$i.yaml & done
+```
+
+### RabbitMQ
+
+`src/amqp-go/scripts/local_rabbitmq.sh` runs a Homebrew RabbitMQ without touching its
+services. `start1` starts one node with classic queues as the default. `start3` starts
+a 3-node cluster with quorum queues of 3 replicas. Set `RMQ_SBIN` if RabbitMQ's `sbin`
+directory isn't at `/opt/homebrew/opt/rabbitmq/sbin`.
+
+```sh
+scripts/local_rabbitmq.sh start1 ./rmq-data   # or start3
+scripts/local_rabbitmq.sh stop ./rmq-data
+```
+
+Two RabbitMQ details matter:
+
+- RabbitMQ 4.4 refuses non-durable, non-exclusive queues by default. For the
+  non-durable queue workload, put `deprecated_features.permit.transient_nonexcl_queues = true`
+  in a `.conf` file under `./rmq-data/node-1/conf.d/` before you start it. RabbitMQ
+  only reads files there that end in `.conf`.
+- On a fresh cluster, run a short warm-up with the same flags before the measured run.
+  Declaring several new quorum queues at once can fail with a 541 error.
+
+### Workloads
+
+Start from the common flags and add the workload's flags. For RabbitMQ 3-node runs add
+`-queue-type quorum`. StrangeQ accepts the argument but doesn't need it.
+
+```sh
+COMMON="-confirm -outstanding 1000 -prefetch 100 -body random -drain-timeout 180s"
+```
+
+| Workload | Flags after `$COMMON` |
+|---|---|
+| 1 KiB, 1 producer / 1 consumer | `-durable` |
+| 64 KiB, 10 producers / 10 consumers, 10 queues | `-durable -size 65536 -producers 10 -consumers 10 -queues 10` |
+| Transient messages, durable queue | `-durable -persistent=false` |
+| Transient messages, non-durable queue | (none) |
+| Fanout, 4 producers / 4 consumers, 4 queues | `-durable -fanout -producers 4 -consumers 4 -queues 4` |
+| 100 queues at 50 msgs/s per producer | `-durable -size 256 -producers 100 -consumers 100 -queues 100 -rate 50` |
+| 60 s saturation | `-durable -producers 4 -consumers 4 -queues 4 -duration 60s` |
+| Scaling, 4 or 16 pairs | `-durable -producers N -consumers N -queues N` |
+| Dead-lettering (3-node) | `-durable -dlx -size 65536 -producers 10 -consumers 10 -queues 10` |
+
+For example:
+
+```sh
+./perftest -url amqp://guest:guest@localhost:5672/ $COMMON -durable -size 65536 \
+  -producers 10 -consumers 10 -queues 10
+```
+
+perftest prints a per-second series and a summary with published, confirmed, delivered
+and lost counts. A run fails if any publish is never confirmed. With `-dlx` it also
+reconciles confirmed messages against dead-letter queue deliveries. See the
+[perftest guide](../src/amqp-go/benchmark/README.md) for every flag.
+
+### Read the results
+
+perftest's summary prints averages over the whole run. The published throughput is the
+median of the per-second lines from `[6s]` on, which skips connection setup and warm-up.
+Save the output, then take the median of the `recv:` values:
+
+```sh
+./perftest ... | tee run.txt
+awk -v f=recv: '/^\[[0-9]+s\]/ && substr($1, 2) + 0 >= 6 { for (i = 1; i < NF; i++) if ($i == f) v[++n] = $(i + 1) + 0 }
+  END { for (i = 2; i <= n; i++) for (j = i; j > 1 && v[j - 1] > v[j]; j--) { t = v[j]; v[j] = v[j - 1]; v[j - 1] = t }
+        print (n % 2 ? v[(n + 1) / 2] : (v[n / 2] + v[n / 2 + 1]) / 2) }' run.txt
+```
+
+With `-dlx` the per-second lines have no `recv:` field. Use `-v f=confirmed:` for the
+confirms/s row and `-v f=dlq:` for the dead-letter queue deliveries row.
+
+For peak RSS, sample the broker process once a second during the run, for example with
+`ps -o rss= -p PID`.

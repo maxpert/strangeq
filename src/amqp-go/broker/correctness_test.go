@@ -9,19 +9,19 @@ import (
 )
 
 // ============================================================================
-// P0 Correctness fixes: spec-driven tests
+// Correctness tests
 //
-// C3: deliveryIndex global key collision — two queues with same per-queue msgID
-//     must not collide in the global deliveryIndex. Fixed by using a global
-//     atomic counter for delivery tags.
+// deliveryIndex global key collision: two queues with the same per-queue msgID
+//     must not collide in the global deliveryIndex. Delivery tags are unique
+//     across queues.
 //
-// C7: queueConsumers non-atomic RMW — concurrent RegisterConsumer calls on
-//     the same queue must not lose consumers. Fixed with per-queue mutex.
+// queueConsumers non-atomic RMW: concurrent RegisterConsumer calls on
+//     the same queue must not lose consumers. A per-queue mutex guards the list.
 // ============================================================================
 
-// TestDeliveryIndexNoCollision verifies that messages published to two
+// TestDeliveryIndexNoCollision checks that messages published to two
 // different queues get globally unique delivery tags, so ACK routing via
-// deliveryIndex doesn't collide (C3 fix).
+// deliveryIndex doesn't collide.
 func TestDeliveryIndexNoCollision(t *testing.T) {
 	broker, cleanup := createTestBroker(t)
 	defer cleanup()
@@ -30,7 +30,7 @@ func TestDeliveryIndexNoCollision(t *testing.T) {
 	broker.DeclareQueue("queue-a", false, false, false, nil)
 	broker.DeclareQueue("queue-b", false, false, false, nil)
 
-	// Publish one message to each queue — both would get msgID=1 with
+	// Publish one message to each queue: both would get msgID=1 with
 	// per-queue counters, causing deliveryIndex collision
 	msg1 := &protocol.Message{Body: []byte("msg1"), Exchange: "", RoutingKey: "queue-a"}
 	msg2 := &protocol.Message{Body: []byte("msg2"), Exchange: "", RoutingKey: "queue-b"}
@@ -48,12 +48,12 @@ func TestDeliveryIndexNoCollision(t *testing.T) {
 	}
 
 	// Verify both can be found in deliveryIndex via GetConsumerForDelivery
-	// (This test verifies the fix at the storage broker level — we register
-	// consumers and deliver messages to populate the index)
+	// (At the storage broker level this would register consumers and deliver
+	// messages to populate the index.)
 }
 
-// TestQueueConsumersConcurrentRegister verifies that concurrent
-// RegisterConsumer calls on the same queue don't lose consumers (C7 fix).
+// TestQueueConsumersConcurrentRegister checks that concurrent
+// RegisterConsumer calls on the same queue don't lose consumers.
 func TestQueueConsumersConcurrentRegister(t *testing.T) {
 	broker, cleanup := createTestBroker(t)
 	defer cleanup()
@@ -108,8 +108,8 @@ func TestQueueConsumersConcurrentRegister(t *testing.T) {
 	}
 }
 
-// TestQueueConsumersConcurrentUnregister verifies that concurrent
-// UnregisterConsumer calls don't corrupt the consumer list (C7 fix).
+// TestQueueConsumersConcurrentUnregister checks that concurrent
+// UnregisterConsumer calls don't corrupt the consumer list.
 func TestQueueConsumersConcurrentUnregister(t *testing.T) {
 	broker, cleanup := createTestBroker(t)
 	defer cleanup()
@@ -164,27 +164,23 @@ func TestQueueConsumersConcurrentUnregister(t *testing.T) {
 	}
 }
 
-// TestDeliveryTagsGloballyUniquePerQueueMonotonic verifies the two properties
-// the C3 fix actually protects, publishing alternately to two queues.
+// TestDeliveryTagsGloballyUniquePerQueueMonotonic checks two properties while
+// publishing alternately to two queues: delivery tags are globally unique, and
+// monotonic within each queue.
 //
-// This supersedes TestGlobalDeliveryTagMonotonic, which asserted that delivery
-// tags strictly increase ACROSS queues. That was never a required property — it
-// was an artifact of minting every tag from one shared counter. Tags are now
-// composed per queue, so interleaved publishes to different queues legitimately
-// produce descending values, and the old assertion is false by construction.
+// Delivery tags need not strictly increase across queues: tags are composed per
+// queue, so interleaved publishes to different queues legitimately produce
+// descending values.
 //
-// The property that IS load-bearing is global UNIQUENESS, which is what that
-// test's own doc comment named as its purpose. It is load-bearing because the
-// broker has ONE shared WAL whose offsetIndex, ackBitmap and currentFileOffsets
+// The load-bearing property is global uniqueness, because the
+// broker has one shared WAL whose offsetIndex, ackBitmap and currentFileOffsets
 // are keyed by a bare uint64 with no queue discriminator, as is the broker's
-// deliveryIndex — so two queues ever minting the same tag would mean an ack on
+// deliveryIndex, so two queues ever minting the same tag would mean an ack on
 // one queue reclaiming another queue's message: silent, durable, cross-queue
 // data loss.
 //
 // The second property, per-queue monotonicity, is what the dispatch plane
-// depends on (Claim walks a queue's tags in ascending order) and the old test
-// never checked it at all. So this is strictly stronger coverage than what it
-// replaces, on both dimensions that matter.
+// depends on (Claim walks a queue's tags in ascending order).
 func TestDeliveryTagsGloballyUniquePerQueueMonotonic(t *testing.T) {
 	broker, cleanup := createTestBroker(t)
 	defer cleanup()
@@ -208,13 +204,13 @@ func TestDeliveryTagsGloballyUniquePerQueueMonotonic(t *testing.T) {
 
 		// (1) Global uniqueness across queues.
 		if owner, dup := seen[msg.DeliveryTag]; dup {
-			t.Fatalf("delivery tag %d reused at iteration %d: already issued to %s, now to %s — "+
+			t.Fatalf("delivery tag %d reused at iteration %d: already issued to %s, now to %s; "+
 				"tags key the shared WAL and the broker delivery index, so a collision is "+
 				"cross-queue data loss", msg.DeliveryTag, i, owner, qn)
 		}
 		seen[msg.DeliveryTag] = qn
 
-		// (2) Strictly increasing WITHIN each queue (what Claim's ascending walk needs).
+		// (2) Strictly increasing within each queue (what Claim's ascending walk needs).
 		if prev, ok := prevPerQueue[qn]; ok && msg.DeliveryTag <= prev {
 			t.Errorf("delivery tag %d not increasing within %s (prev=%d) at iteration %d",
 				msg.DeliveryTag, qn, prev, i)
@@ -227,8 +223,8 @@ func TestDeliveryTagsGloballyUniquePerQueueMonotonic(t *testing.T) {
 	}
 }
 
-// TestStopChIdempotentClose verifies that close(stopCh) via sync.Once
-// doesn't panic when called twice (C7 fix — stopOnce prevents double-close).
+// TestStopChIdempotentClose checks that close(stopCh) via sync.Once
+// doesn't panic when called twice (stopOnce prevents double-close).
 func TestStopChIdempotentClose(t *testing.T) {
 	broker, cleanup := createTestBroker(t)
 	defer cleanup()
@@ -250,7 +246,7 @@ func TestStopChIdempotentClose(t *testing.T) {
 	}
 	state := val.(*ConsumerState)
 
-	// Close stopCh twice — should not panic
+	// Close stopCh twice: should not panic
 	state.stopOnce.Do(func() { close(state.stopCh) })
 	state.stopOnce.Do(func() { close(state.stopCh) }) // would panic without sync.Once
 

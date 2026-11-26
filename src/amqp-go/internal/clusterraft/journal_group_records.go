@@ -15,6 +15,7 @@ const (
 	journalGroupCreate  = 1
 	journalGroupReady   = 2
 	journalGroupSnap    = 3
+	journalGroupBody    = 4
 	journalOpHeader     = 30
 	journalEntryHeader  = 8
 	maxJournalOpEntries = 1 << 20
@@ -131,6 +132,9 @@ func marshalJournalMessage(dst []byte, message proto.Message) error {
 }
 
 func decodeJournalGroupOp(record journalRecord) (journalGroupDelta, error) {
+	if isJournalBodyRecord(record.body) {
+		return journalGroupDelta{kind: journalGroupBody}, nil
+	}
 	if len(record.body) < journalOpHeader || record.body[0] != journalGroupVersion {
 		return journalGroupDelta{}, fmt.Errorf("%w: invalid journal operation at offset %d", errJournalCorrupt, record.location.offset)
 	}

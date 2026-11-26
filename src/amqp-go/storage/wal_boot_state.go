@@ -17,60 +17,62 @@ import (
 
 // Boot-time reconstruction of the shared WAL's derived state.
 //
-// THE DEFECT THIS FILE EXISTS TO CLOSE. Every piece of state the shared WAL
-// needs in order to READ a record back — fileNum, oldFiles, the per-file offset
-// bitmaps, offsetIndex — is written exclusively by the WRITE path (openNextFile,
-// rollFile, commitBatch) and was reconstructed by nothing at boot. Recovery
-// extracted messages (RecoverFromWAL) but never rebuilt the index that makes
-// them readable, and fileNum restarted at zero so every incarnation reopened
-// 00000000000000000001.wal with O_APPEND. Two consequences, both reproduced:
+// Every piece of state the shared WAL needs to read a record back (fileNum,
+// oldFiles, the per-file offset bitmaps, offsetIndex) is written exclusively by
+// the write path (openNextFile, rollFile, commitBatch), so nothing but this
+// file rebuilds it at boot. Recovery extracts messages (RecoverFromWAL) but
+// does not rebuild the index that makes them readable, and fileNum would
+// restart at zero so every incarnation would reopen 00000000000000000001.wal
+// with O_APPEND. Two consequences follow if the state is not rebuilt:
 //
-//   - C-1: a recovered record that does not fit in the in-memory ring (above the
-//     spill threshold) had NO readable durable location — offsetIndex was empty,
-//     oldFiles was empty, currentFileOffsets was empty — so its delivery tag was
-//     claimable and unreadable and the dispatch plane silently gap-skipped it.
-//   - C-2: when the reopened file rolled, rollFile registered it in oldFiles with
-//     ONLY this incarnation's offsets, so tryReclaimOldFiles judged it fully acked
-//     and os.Remove()d a file full of confirmed, unacknowledged durable records.
 //
-// rebuildBootState fixes the cause rather than either symptom: it enumerates the
-// shared WAL directory once, at construction, and restores fileNum, oldFiles
-// (with the COMPLETE physical offset inventory of each pre-existing file) and
-// offsetIndex, so that a pre-existing file is both readable and correctly
-// judged by the reclamation predicate. Because fileNum resumes past the highest
-// existing stem, a new incarnation never appends to a file it did not create,
-// which is what makes "oldFiles carries this incarnation's offsets" true again.
+//   - a recovered record that does not fit in the in-memory ring (above the
+//     spill threshold) would have no readable durable location (offsetIndex,
+//     oldFiles and currentFileOffsets all empty), so its delivery tag would be
+//     claimable and unreadable and the dispatch plane would silently gap-skip
+//     it.
+//   - when the reopened file rolled, rollFile would register it in oldFiles
+//     with only this incarnation's offsets, so tryReclaimOldFiles would judge
+//     it fully acked and os.Remove() a file full of confirmed, unacknowledged
+//     durable records.
 //
-// COST: startup only. It runs once inside createSharedWAL, before any background
-// goroutine is started and before any write can be accepted. Nothing on the
-// write, fsync, ack or delivery path calls into this file.
+// rebuildBootState fixes the cause rather than either symptom: it enumerates
+// the shared WAL directory once, at construction, and restores fileNum,
+// oldFiles (with the complete physical offset inventory of each pre-existing
+// file) and offsetIndex, so that a pre-existing file is both readable and
+// correctly judged by the reclamation predicate. Because fileNum resumes past
+// the highest existing stem, a new incarnation never appends to a file it did
+// not create, which is what makes "oldFiles carries this incarnation's offsets"
+// true.
 //
-// WHAT THIS FILE DELIBERATELY DOES NOT DO: it does not make acknowledgement
-// durable. An earlier revision of this file persisted the WAL's ack bitmap to
-// <sharedDir>/acks.snapshot and re-installed it at boot; that feature was
-// WITHDRAWN. Acknowledgement in this broker is keyed by delivery tag, delivery
-// tags are re-minted by design (broker/queue_dispatch.go FrontierReserve), and
-// a persisted tag-keyed ack set therefore cannot distinguish "this ack cancels
-// the record I just found" from "this ack cancels a record that is gone and a
-// different, newer record happens to carry the same tag". Doing it safely needs
-// per-record ack attribution (Artemis's Reclaimer criterion 2), which this
-// architecture does not yet have. The full evidence — four criticals with
-// measured loss numbers, the two doors the second cycle left open, and what a
-// correct design would need — is in .notes/loop-2/deferred-ack-durability.md.
-// Do not reintroduce a tag-keyed durable ack artifact without reading it.
+// Cost: startup only. It runs once inside createSharedWAL, before any
+// background goroutine is started and before any write can be accepted. Nothing
+// on the write, fsync, ack or delivery path calls into this file.
+//
+// What this file deliberately does not do: it does not make acknowledgement
+// durable. Persisting the WAL's ack bitmap to <sharedDir>/acks.snapshot and
+// re-installing it at boot is unsafe. Acknowledgement in this broker is keyed
+// by delivery tag, delivery tags are re-minted by design
+// (broker/queue_dispatch.go FrontierReserve), and a persisted tag-keyed ack set
+// therefore cannot distinguish "this ack cancels the record I just found" from
+// "this ack cancels a record that is gone and a different, newer record happens
+// to carry the same tag". Doing it safely needs per-record ack attribution
+// (Artemis's Reclaimer criterion 2), which this architecture does not yet have.
+// Do not introduce a tag-keyed durable ack artifact without first working out
+// those failure modes.
 
-// isWALFileName is THE predicate for "is this directory entry a shared-WAL
-// segment", and it lives here, once (canon rule 12).
+// isWALFileName is the predicate for "is this directory entry a shared-WAL
+// segment", and it lives here, once.
 //
-// It used to be two predicates that disagreed: rebuildBootState accepted only
-// <digits>.wal via parseWALFileNum, while RecoverFromWAL accepted any *.wal —
-// and the LOOSER one was the fatal one. So a .wal file with a non-numeric stem
-// was invisible to the boot-state rebuild (no fileNum protection, no oldFiles
-// entry, no offset inventory) yet was still scanned by recovery, where an
-// unparseable header refused the boot. The refusal message advises moving the
-// listed files aside; an operator who moved one aside as `damaged.wal` INSIDE
-// the same directory re-armed the refusal through a path the rebuild could not
-// even see. The message now says "out of the directory", and the two
+// Boot-state rebuild and recovery must use the same predicate. If
+// rebuildBootState accepted only <digits>.wal via parseWALFileNum while
+// RecoverFromWAL accepted any *.wal, a .wal file with a non-numeric stem would
+// be invisible to the boot-state rebuild (no fileNum protection, no oldFiles
+// entry, no offset inventory) yet still scanned by recovery, where an
+// unparseable header refuses the boot. The refusal message advises moving the
+// listed files aside; an operator who moved one aside as `damaged.wal` inside
+// the same directory would re-arm the refusal through a path the rebuild could
+// not even see. The message says "out of the directory", and the two
 // enumerations are one function.
 func isWALFileName(e os.DirEntry) bool {
 	if e.IsDir() {
@@ -130,7 +132,7 @@ func indexWALFile(fileNum uint64, path string, allowUnconfirmed bool) (inv *segm
 	if err != nil {
 		return inv, false, 0, -1, err
 	}
-	// durableBytes is the file's DURABLE size: the end of the last valid
+	// durableBytes is the file's durable size: the end of the last valid
 	// record, not i_size (a crash can leave i_size above the last record).
 	// It is finalised at the end of the walk.
 	inv.durableBytes.Store(dataStart)
@@ -146,8 +148,8 @@ func indexWALFile(fileNum uint64, path string, allowUnconfirmed bool) (inv *segm
 	var txBytes int64
 	// txUnreadable counts the bytes of the records inside the open
 	// transaction that this build cannot interpret (a newer format's
-	// record). They are protected — counted as live — only if the
-	// transaction COMMITS; a discarded transaction's bytes are dead.
+	// record). They are protected (counted as live) only if the
+	// transaction commits; a discarded transaction's bytes are dead.
 	var txUnreadable int64
 	var txRecords []*segmentRecord
 
@@ -164,9 +166,9 @@ func indexWALFile(fileNum uint64, path string, allowUnconfirmed bool) (inv *segm
 			inv.addRecord(r)
 		}
 		if txUnreadable > 0 {
-			// The COMMITTED transaction's uninterpretable bytes are durable
-			// data a newer build could read: they are counted as LIVE (so
-			// the file is never reclaimed) AND counted explicitly (so the
+			// The committed transaction's uninterpretable bytes are durable
+			// data a newer build could read: they are counted as live (so
+			// the file is never reclaimed) and counted explicitly (so the
 			// compaction skips the file). See segmentInventory.
 			inv.unacked.Add(txUnreadable)
 			inv.uninterpretableBytes.Add(txUnreadable)
@@ -186,17 +188,18 @@ func indexWALFile(fileNum uint64, path string, allowUnconfirmed bool) (inv *segm
 		recordBytes := int64(8) + int64(dataLen)
 
 		if walBlankRecordHeader(crc, dataLen) {
-			// R-TAIL-HOLE: benign only when the region is all zero, or bounded
-			// and on a file the crash-model rule allows (two newest under
-			// force_flush; the frontier under barrier+darwin).
+			// The torn-tail rule (wal_tail_scan.go): benign only when the
+			// region is all zero, or bounded and on a file the crash-model rule
+			// allows (two newest under force_flush; the frontier under
+			// barrier+darwin).
 			switch class, _ := classifyWALDefect(file, recStart, fileSize, allowUnconfirmed); class {
 			case walDefectTornTail:
 				// durableEnd already points at the defect (the end of the last
 				// valid record); break so the tail is left as dead bytes. A
-				// pure zero tail is NOT truncated (the existing benign shape).
+				// pure zero tail is not truncated.
 			case walDefectUnconfirmedTail:
 				// A bounded non-zero suffix on a newest file: benign, and boot
-				// durably truncates the file at the defect (R-TAIL-HOLE).
+				// durably truncates the file at the defect (the torn-tail rule).
 				truncateAt = recStart
 			default:
 				return inv, false, 0, -1, interfaces.FatalFault("wal-open", path,
@@ -220,8 +223,8 @@ func indexWALFile(fileNum uint64, path string, allowUnconfirmed bool) (inv *segm
 			h.Write(hdr[4:8])
 			h.Write(data)
 			if crc != h.Sum32() {
-				// R-TAIL-HOLE: the bad record is dead either way; only its
-				// classification differs.
+				// The torn-tail rule: the bad record is dead either way; only
+				// its classification differs.
 				switch class, _ := classifyWALDefect(file, curRecStart, fileSize, allowUnconfirmed); class {
 				case walDefectTornTail:
 					recStart = curRecStart // the whole bad tail record is dead
@@ -230,7 +233,7 @@ func indexWALFile(fileNum uint64, path string, allowUnconfirmed bool) (inv *segm
 					truncateAt = curRecStart
 				default:
 					return inv, false, 0, -1, interfaces.FatalFault("wal-open", path,
-						fmt.Sprintf("the record at byte offset %d failed its CRC32 check and is NOT the last record in the file — real data follows it past the bounded unconfirmed window; this file cannot be interpreted", curRecStart),
+						fmt.Sprintf("the record at byte offset %d failed its CRC32 check and is NOT the last record in the file; real data follows it past the bounded unconfirmed window; this file cannot be interpreted", curRecStart),
 						"every durable message in this WAL file is abandoned, including any that follow the damaged record and are themselves intact; every OTHER WAL file in the directory is still recovered",
 						nil)
 				}
@@ -285,32 +288,32 @@ func indexWALFile(fileNum uint64, path string, allowUnconfirmed bool) (inv *segm
 			}
 
 		case WALRecordTypeMessage:
-			// THE SAME GRAMMAR THE SCAN USES. The index and the scan must
+			// The same grammar the scan uses. The index and the scan must
 			// never disagree about a record's queue name, delivery tag or
-			// body locator: when they did, a record could be indexed but
-			// never scanned, and recovery dropped it silently.
+			// body locator: if they did, a record could be indexed but
+			// never scanned, and recovery would drop it silently.
 			layout := parseWalPayload(payload)
 			if !layout.ok {
 				if layout.newerFormat {
-					// DURABLE DATA THIS BUILD CANNOT INTERPRET. It is not
+					// Durable data this build cannot interpret. It is not
 					// indexed (nothing can serve it), but its bytes are
-					// counted as LIVE so the file can never be reclaimed —
-					// and never compacted — while they are on disk: a newer
+					// counted as live, so the file is never reclaimed or
+					// compacted while they are on disk: a newer
 					// build could still read them, and deleting them would
 					// be a silent loss of confirmed durable data.
 					//
-					// "COUNTED AS LIVE" IS NOT ENOUGH ON ITS OWN, and this
+					// "counted as live" is not enough on its own, and this
 					// is where the two accounting rules come apart:
 					//
-					//   - the RECLAIM sweep asks "is the file fully
+					//   - the reclaim sweep asks "is the file fully
 					//     acknowledged?", so counting the bytes as live
 					//     keeps the file out of the sweep;
-					//   - the COMPACTION copies the RECORDS the inventory
+					//   - the compaction copies the records the inventory
 					//     holds, and this record is not one of them, so a
-					//     rewrite would DELETE its bytes.
+					//     rewrite would delete its bytes.
 					//
 					// The explicit counter is what makes the compaction's
-					// skip an INVARIANT rather than a coincidence.
+					// skip an invariant rather than a coincidence.
 					if inTx {
 						txUnreadable += recordBytes
 					} else {
@@ -357,7 +360,7 @@ func indexWALFile(fileNum uint64, path string, allowUnconfirmed bool) (inv *segm
 		}
 	}
 	inv.deadBytes.Add(fileSize - durableEnd)
-	// I3-consistent durability: the DURABLE size is the end of the last valid
+	// Offset-invariant-consistent durability: the durable size is the end of the last valid
 	// record (never the preallocated i_size), and deadBytes above already
 	// accounts for the zero/unconfirmed tail.
 	inv.durableBytes.Store(durableEnd)
@@ -365,9 +368,9 @@ func indexWALFile(fileNum uint64, path string, allowUnconfirmed bool) (inv *segm
 }
 
 // walPayloadLayout describes the structural prefix of a v4 message payload
-// (the bytes AFTER the one-byte record-type tag).
+// (the bytes after the one-byte record-type tag).
 //
-// IT IS THE OUTPUT OF THE SINGLE GRAMMAR WALK (parseWalPayload). Every field
+// It is the output of the single grammar walk (parseWalPayload). Every field
 // here is read by that one walk, so the boot-time physical index and the
 // recovery scan cannot disagree about where a field is.
 type walPayloadLayout struct {
@@ -387,22 +390,22 @@ type walPayloadLayout struct {
 	// bodyRef is the file-relative position of the referenced BodyBlock, or
 	// -1 when the record carries its body inline.
 	bodyRef int64
-	// locatorOff is the offset of the body locator WITHIN the payload, or
+	// locatorOff is the offset of the body locator within the payload, or
 	// -1 when the record carries its body inline.
 	locatorOff int
 	// refLen is the length of the reference locator, or -1 when the record
 	// carries its body inline.
 	refLen int
-	// bodyOff is the offset of the inline body WITHIN the payload, or -1
+	// bodyOff is the offset of the inline body within the payload, or -1
 	// when the record does not carry an inline body.
 	bodyOff int
 	// bodyLen is the length of the inline body, or -1.
 	bodyLen int
-	// end is the offset WITHIN the payload just past the structural prefix:
+	// end is the offset within the payload just past the structural prefix:
 	// the byte the first optional field starts at.
 	end int
-	// newerFormat is true when the record is DURABLE DATA THIS BUILD CANNOT
-	// INTERPRET: either the reserved continuation bit is set (a future
+	// newerFormat is true when the record is durable data this build cannot
+	// interpret: either the reserved continuation bit is set (a future
 	// format appended a second flags word, so nothing after the flags word
 	// can be trusted), or the body kind is one this build does not know.
 	//
@@ -418,17 +421,17 @@ type walPayloadLayout struct {
 // presence bitmap, the queue name, the delivery tag, the exchange, the
 // routing key, the delivery mode and the body arm.
 //
-// IT IS THE SINGLE WALK OF THAT GRAMMAR. The boot-time physical index
+// It is the single walk of that grammar. The boot-time physical index
 // (indexWALFile), the compaction's locator remapping and the recovery scan
 // (parseMessagePayload) all go through it, so they cannot disagree about the
 // queue name, the delivery tag, the body kind or where a body locator lives.
 //
-// WHAT IT REFUSES, AND WHY:
+// What it refuses, and why:
 //
-//   - A payload with the reserved CONTINUATION bit set. The bit means a
+//   - A payload with the reserved continuation bit set. The bit means a
 //     future format appended a second flags word; this build does not know
-//     where that word sits, so NOTHING after the flags word — not the queue
-//     name, not the delivery tag, not the body — can be trusted. The record
+//     where that word sits, so nothing after the flags word (not the queue
+//     name, the delivery tag or the body) can be trusted. The record
 //     is marked newerFormat: it is durable data this build cannot interpret,
 //     and it must not be reclaimed nor dropped silently.
 //   - A payload whose body kind this build does not know. Same treatment: a
@@ -495,7 +498,7 @@ func parseWalPayload(payload []byte) walPayloadLayout {
 		}
 		n := int(binary.BigEndian.Uint16(payload[pos : pos+2]))
 		pos += 2
-		// The locator of a body reference is EIGHT bytes: the referenced
+		// The locator of a body reference is eight bytes: the referenced
 		// BodyBlock's file-relative offset. Any other length is not a
 		// record this build can resolve.
 		if n != 8 || pos+8 > len(payload) {
@@ -517,29 +520,27 @@ func parseWalPayload(payload []byte) walPayloadLayout {
 }
 
 // rebuildBootState restores fileNum, oldFiles and offsetIndex from what is
-// already on disk. It MUST be called from createSharedWAL before the
+// already on disk. It must be called from createSharedWAL before the
 // first openNextFile() and before any background goroutine starts; at that
 // point qw is not yet reachable from any other goroutine, so the fields it
 // writes need no locking (the locks taken below are for uniformity with the
 // rest of the type, not for a race that can occur here).
 //
 // A file whose header or grammar cannot be walked is still registered in
-// oldFiles — with a NIL offset bitmap, which makes tryReclaimOldFiles' allAcked
+// oldFiles with a nil offset bitmap. That makes tryReclaimOldFiles' allAcked
 // predicate false by construction, so an unreadable file can never be reclaimed
 // on the strength of an inventory we do not have.
 //
-// STEP 3 — IT NOW FAILS THE BOOT on a per-file problem unless
-// cfg.UnsafeRecovery is set. It used to `continue` past any per-file error,
-// which meant a WAL file this build cannot parse was silently tolerated at
-// construction and only surfaced later as a swallowed recovery error. This is
-// the earliest point at which a data directory can be proven unrecoverable, and
-// storage construction already aborts Build() — reusing that path rather than
-// inventing a second refusal mechanism is deliberate.
+// It fails the boot on a per-file problem unless cfg.UnsafeRecovery is set.
+// Skipping a per-file error would let a WAL file this build cannot parse be
+// silently tolerated at construction and only surface later as a swallowed
+// recovery error. This is the earliest point at which a data directory can be
+// proven unrecoverable, and storage construction already aborts Build(), so
+// this reuses that path rather than inventing a second refusal mechanism.
 //
 // It restores no acknowledgement state: this incarnation's ackBitmap starts
-// empty, exactly as it did before this file existed, and every physically
-// present record is therefore recoverable and readable. See the file header for
-// why durable acknowledgement was withdrawn.
+// empty, and every physically present record is therefore recoverable and
+// readable. See the file header for why acknowledgement is not durable.
 func (qw *QueueWAL) rebuildBootState() error {
 	entries, err := os.ReadDir(qw.dataDir)
 	if err != nil {
@@ -559,7 +560,7 @@ func (qw *QueueWAL) rebuildBootState() error {
 		// A crash between "the compaction copy is written" and "the copy is
 		// installed" leaves a <digits>.wal.compact file behind. It is a partial
 		// duplicate of a file that still holds every record, so removing it
-		// loses nothing — and leaving it would leak one file per crash
+		// loses nothing, and leaving it would leak one file per crash
 		// forever, because nothing else ever looks at these names.
 		if isWALCompactOrphan(e.Name()) {
 			_ = os.Remove(filepath.Join(qw.dataDir, e.Name()))
@@ -575,7 +576,7 @@ func (qw *QueueWAL) rebuildBootState() error {
 		files = append(files, existingFile{num: num, path: filepath.Join(qw.dataDir, e.Name())})
 	}
 
-	// fileNum is the ONLY mutation of this counter outside openNextFile's
+	// fileNum is the only mutation of this counter outside openNextFile's
 	// Add(1). Storing the highest existing stem makes the first Add(1) yield
 	// maxNum+1, so this incarnation opens a file that did not exist before and
 	// rollFile's "oldFiles carries this file's complete offset set" invariant
@@ -585,17 +586,17 @@ func (qw *QueueWAL) rebuildBootState() error {
 	}
 
 	// The benign-unconfirmed-tail rule for this boot's crash model. Under
-	// barrier+darwin it is the FRONTIER rule (F / F-, every newer file
+	// barrier+darwin it is the frontier rule (F / F-, every newer file
 	// data-empty); under force_flush and every non-darwin platform it is
-	// today's two-newest-by-number rule, byte-identical.
+	// the two-newest-by-number rule.
 	refs := make([]walFileRef, 0, len(files))
 	for _, f := range files {
 		refs = append(refs, walFileRef{num: f.num, path: f.path})
 	}
 	allowUnconfirmedTail := walTailRule(refs, newSyncPolicy(qw.cfg.ConfirmSync).fence)
 
-	// Deferred R-TAIL-HOLE truncations (path, offset), applied only once the
-	// boot is known to proceed — see the append site.
+	// Deferred torn-tail truncations (path, offset), applied only once the
+	// boot is known to proceed, see the append site.
 	type pendingTruncation struct {
 		path string
 		at   int64
@@ -606,7 +607,7 @@ func (qw *QueueWAL) rebuildBootState() error {
 	for _, f := range files {
 		// durableSize -1 marks an inherited file: its whole content is
 		// presumed intact (it was not damaged by a handled write error in
-		// THIS incarnation), so checkpoints scan it whole (WS-C C1 §3.11).
+		// this incarnation), so checkpoints scan it whole.
 		info := &walFileInfo{path: f.path, durableSize: -1, inv: newSegmentInventory(0)}
 		info.inv.valid = false
 		if st, serr := os.Stat(f.path); serr == nil {
@@ -624,16 +625,16 @@ func (qw *QueueWAL) rebuildBootState() error {
 		}
 		info.hasSharedBody = hasSharedBody
 
-		// R-TAIL-HOLE: a file whose first defect is a BOUNDED UNCONFIRMED TAIL
-		// and which the crash-model rule allows (allowUnconfirmedTail: the two
+		// The torn-tail rule: a file whose first defect is a bounded unconfirmed
+		// tail and which the crash-model rule allows (allowUnconfirmedTail: the two
 		// newest by number under force_flush; the frontier F/F- under
-		// barrier+darwin — see walTailRule) is durably truncated at that defect
+		// barrier+darwin, see walTailRule) is durably truncated at that defect
 		// so a later boot never sees the shape again. A pure zero tail
-		// (walDefectTornTail) is left as-is — the pre-existing benign shape,
-		// not a truncation target. The truncation is DEFERRED until after the
-		// boot-gating check below: a refused boot must not mutate the data
-		// directory (the operator is about to inspect it). Only durable mode
-		// truncates: SyncDisabled keeps the byte-identical nofsync lifecycle.
+		// (walDefectTornTail) is left as-is: it is benign and not a truncation
+		// target. The truncation is deferred until after the boot-gating check
+		// below: a refused boot must not mutate the data directory (the
+		// operator is about to inspect it). Only durable mode truncates:
+		// SyncDisabled keeps the nofsync lifecycle untouched.
 		if truncateAt >= 0 && !qw.cfg.SyncDisabled {
 			truncations = append(truncations, pendingTruncation{path: f.path, at: truncateAt})
 		}
@@ -657,11 +658,11 @@ func (qw *QueueWAL) rebuildBootState() error {
 		return errors.New(interfaces.RecoveryRefusalMessage("WAL recovery", gating))
 	}
 
-	// R-TAIL-HOLE: now that the boot is known to proceed, durably truncate
-	// each newest file at its first bounded unconfirmed-tail defect — BEFORE
+	// Now that the boot is known to proceed, durably truncate each newest file
+	// at its first bounded unconfirmed-tail defect (the torn-tail rule), before
 	// openNextFile (called by createSharedWAL after this returns), so a later
 	// boot never sees the shape again. Best-effort: a failure is logged, not
-	// fatal — the file is left intact and the next boot reclassifies it.
+	// fatal, the file is left intact and the next boot reclassifies it.
 	for _, tr := range truncations {
 		if terr := walTruncateTailDurable(tr.path, tr.at); terr != nil {
 			qw.logWarn("could not durably truncate a WAL file at its first defect; the file is left intact and the next boot reclassifies it",
@@ -676,7 +677,7 @@ func (qw *QueueWAL) rebuildBootState() error {
 // classifyWALIndexError names the severity of a per-file boot-index failure at
 // the site that knows what the failure means.
 func classifyWALIndexError(path string, err error) *interfaces.RecoveryFault {
-	// An error indexWALFile already classified keeps its own decision — the
+	// An error indexWALFile already classified keeps its own decision: the
 	// site that knows the semantics owns the severity.
 	if fs := interfaces.FaultsOf(err); len(fs) > 0 {
 		return fs[0]

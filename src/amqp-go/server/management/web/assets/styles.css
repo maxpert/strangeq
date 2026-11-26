@@ -166,7 +166,7 @@ h2 { font-size: 16px; margin: 16px 0 6px; }
 .card .card-label { color: var(--muted); font-size: 12px; }
 
 /* Metrics vitals: two severities plus ok/unknown, conveyed by text as well as
- * colour (FR-UI-009). */
+ * colour. */
 .card .card-sev { display: inline-block; font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
 .card[data-severity="ok"] { border-color: var(--ok); }
 .card[data-severity="ok"] .card-sev { color: var(--ok); }

@@ -7,39 +7,39 @@ import (
 	"github.com/maxpert/amqp-go/interfaces"
 )
 
-// syncpolicy.go — the crash-model sync policy (barrier-everywhere, 2026-11-07).
+// syncpolicy.go, the crash-model sync policy (barrier-everywhere).
 //
-// THE BUG THIS FILE FIXES. Under crash_model: barrier the WAL confirm sites
-// already issued fcntl(F_BARRIERFSYNC) (an fsync plus an ORDERING barrier, no
-// drive write-cache flush) instead of fcntl(F_FULLFSYNC). But every OTHER
-// steady-state durability site — the roll's directory sync, the WAL-file
-// creation directory sync, the reclaim directory sync, the compaction fsync and
-// directory sync, the segment seal/temp/dir syncs and the metadata atomic
-// write — still issued a FULL flush. On APFS an F_FULLFSYNC drains the WHOLE
+// Why. Under crash_model: barrier the WAL confirm sites issue
+// fcntl(F_BARRIERFSYNC) (an fsync plus an ordering barrier, no drive
+// write-cache flush) instead of fcntl(F_FULLFSYNC). Every other steady-state
+// durability site (the roll's directory sync, the WAL-file creation directory
+// sync, the reclaim directory sync, the compaction fsync and directory sync,
+// the segment seal/temp/dir syncs and the metadata atomic write) would
+// otherwise still issue a full flush. On APFS an F_FULLFSYNC drains the whole
 // drive write cache, so a single one of those issued while traffic is in flight
-// stalls every concurrent barrier behind it (measured: confirm p95 270–297 ms
-// during the W8 retired-file flush). With the fence only at the two confirm
-// sites, the roll/creation/reclaim dir syncs alone fire 2–4.5×/s.
+// stalls every concurrent barrier behind it (measured: confirm p95 270-297 ms
+// during the pre-open helper's retired-file flush). With the fence only at the
+// two confirm sites, the roll/creation/reclaim dir syncs alone would fire
+// 2-4.5x/s.
 //
-// THE RULE. In barrier mode (darwin) EVERY sync that can fire while the broker
+// The rule. In barrier mode (darwin) every sync that can fire while the broker
 // is serving traffic uses the fence; F_FULLFSYNC survives only at the one-shot
 // lifecycle points (clean close, boot) and on the I/O-error repair path, which
 // are off the traffic path by nature. In force_flush mode every site keeps the
-// full drive-cache flush, byte-identical to before.
+// full drive-cache flush.
 //
-// See .notes/specs/task-barrier-everywhere.md §1 for the per-site table.
 
 // syncPolicy is the crash-model-aware primitive selector for one durability
-// site. It is a VALUE (not a package global) ON PURPOSE: several storages in
+// site. It is a value (not a package global) on purpose: several storages in
 // one test binary must be able to differ. Construct it from the configured
 // ConfirmSync with newSyncPolicy.
 type syncPolicy struct {
 	// fence is true iff the barrier confirm primitive is a genuine
-	// ORDERING-ONLY fence on this platform (darwin F_BARRIERFSYNC). Off darwin
+	// ordering-only fence on this platform (darwin F_BARRIERFSYNC). Off darwin
 	// ConfirmFenceOrdersOnly is false, so the policy is always "full" there and
-	// crash_model is inert (the Q5 Linux inertness).
+	// crash_model is inert (Linux inertness).
 	fence bool
-	// site labels the full-flush counter (§ observability) when this policy's
+	// site labels the full-flush counter (observability) when this policy's
 	// full arm runs. Empty means "unspecified".
 	site string
 }
@@ -84,7 +84,7 @@ func (p syncPolicy) dir(path string) error {
 
 // --- full-flush observability (the barrier-arm gate) -----------------------
 
-// Site labels for amqp_wal_full_flush_total{site}. They mirror the §1 table.
+// Site labels for amqp_wal_full_flush_total{site}. They mirror the per-site table above.
 const (
 	siteGroupCommit    = "group_commit"
 	siteTxConfirm      = "tx_confirm"
@@ -126,7 +126,7 @@ var walFullFlushSites = []string{
 func WALFullFlushSites() []string { return append([]string(nil), walFullFlushSites...) }
 
 // walFullFlushTotal counts every darwin F_FULLFSYNC this process has issued,
-// across every site. It is THE gate input for the barrier arm: it must stay 0
+// across every site. It is the gate input for the barrier arm: it must stay 0
 // for the whole measured window (the only full flushes allowed in barrier mode
 // fire off the traffic path, at boot and at close).
 //

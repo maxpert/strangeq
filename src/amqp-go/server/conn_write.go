@@ -7,10 +7,9 @@ import (
 	"github.com/maxpert/amqp-go/protocol"
 )
 
-// defaultWriteTimeout bounds every server→client socket write (P0-10). Without
+// defaultWriteTimeout bounds every server→client socket write. Without
 // it a peer that stops reading blocks the writer holding conn.WriteMutex, and
-// every other writer on the connection queues behind it forever. Follow-up for
-// WS-E: optional Network.WriteTimeoutMS config knob (spec D2).
+// every other writer on the connection queues behind it forever.
 const defaultWriteTimeout = 30 * time.Second
 
 func (s *Server) writeTimeout() time.Duration {
@@ -22,7 +21,7 @@ func (s *Server) writeTimeout() time.Duration {
 
 // writeLocked is the ONLY way server code writes to a client socket (except
 // alarm_*.go and sendChannelFlow, which use
-// protocol.WriteFrameToConnectionWithDeadline — compatible: both set and clear
+// protocol.WriteFrameToConnectionWithDeadline, compatible: both set and clear
 // the deadline under the same WriteMutex).
 //
 // On any error the stream may hold a partial frame, so the connection is
@@ -39,7 +38,7 @@ func (s *Server) writeLocked(conn *protocol.Connection, fn func(w net.Conn) erro
 		// A failed write is a hard close: record the bounded cause once.
 		s.recordConnectionClose(conn, ConnectionCloseWriteError)
 		_ = conn.Conn.Close()
-		// WS-I: unblock a reader parked in a publish-lease Reserve — the
+		// Unblock a reader parked in a publish-lease Reserve; the
 		// connection is dead, so its wait must not linger until WAL progress
 		// or shutdown (cold path: the runtimes lookup is fine here).
 		if rt, ok := s.runtimes.Load(conn); ok {
@@ -58,8 +57,8 @@ func (s *Server) writeBytes(conn *protocol.Connection, b []byte) error {
 }
 
 // writeBuffers: net.Buffers.WriteTo has no deadline parameter, but the deadline
-// lives on the fd (poll.FD), so the writev(2) it issues on *net.TCPConn — and
-// the sequential per-iovec Writes it falls back to on *tls.Conn / net.Pipe —
+// lives on the fd (poll.FD), so the writev(2) it issues on *net.TCPConn, and
+// the sequential per-iovec Writes it falls back to on *tls.Conn / net.Pipe,
 // all honour the SetWriteDeadline set by writeLocked.
 func (s *Server) writeBuffers(conn *protocol.Connection, bufs *net.Buffers) error {
 	return s.writeLocked(conn, func(w net.Conn) error { _, err := bufs.WriteTo(w); return err })

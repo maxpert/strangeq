@@ -31,20 +31,35 @@ go build ./cmd/amqp-server
 
 ### Run Tests
 
-```bash
-# All tests with race detector (the suite can take several minutes)
-go test -race -timeout 25m ./...
+Test the packages you change, not the whole module. The full suite takes a long
+time and CI runs it on every push and pull request anyway.
 
-# With coverage
-go test -coverprofile=coverage.out ./...
+```bash
+# The packages your change touches, with the race detector
+go test -race ./server/ ./broker/
+
+# One test while iterating
+go test -race -run TestName ./server/
+
+# Coverage for a changed package
+go test -coverprofile=coverage.out ./server/
 go tool cover -html=coverage.out
 
-# Specific package
-go test ./storage/...
-
-# Benchmarks
-go test -bench=. -benchmem ./storage/
+# Benchmarks in a package
+go test -run '^$' -bench=. -benchmem ./storage/
 ```
+
+CI (`.github/workflows/build.yml`) runs `go test -race ./...` with a 25-minute
+timeout, `gofmt`, `go vet`, a version-stamp check, the systemd smoke test and a
+shell syntax check.
+
+`make bench-gate` compares a fixed set of hot-path benchmarks against
+`testdata/bench-baseline.txt` and fails on a mean regression over 2%. The baseline
+only compares on the same CPU it was captured on. Use
+`make bench-baseline-refresh` on your own machine first, with your change
+stashed, then run the gate with it applied. The refresh rewrites
+`testdata/bench-baseline.txt` with your machine's numbers, so don't commit it.
+Restore it with `git checkout testdata/bench-baseline.txt` when you're done.
 
 ## Making Changes
 
@@ -55,23 +70,20 @@ go test -bench=. -benchmem ./storage/
 
 2. Make your changes. Write tests for new functionality. Follow existing code style.
 
-3. Test:
+3. Check the packages you changed:
    ```bash
-   go test -race -timeout 25m ./...
    gofmt -l .
-   go vet ./...
+   go vet ./server/...
+   go test -race ./server/...
    ```
 
 4. Commit (see format below).
 
 ## Testing
 
-- All new features must include tests
-- Bug fixes should include regression tests
-- Tests must be deterministic, not flaky
-- Use table-driven tests when appropriate
-- Use testify for assertions
-- Clean up resources in defer blocks
+New features need tests. Bug fixes need a regression test that fails without the
+fix. Tests must be deterministic. Use table-driven tests where they fit, testify for
+assertions, and `t.Cleanup` or `defer` to release resources.
 
 ## Submitting Changes
 
@@ -86,12 +98,9 @@ go test -bench=. -benchmem ./storage/
 
 ## Code Style
 
-- Run `gofmt` before committing
-- Follow standard Go conventions
-- Write self-documenting code with clear variable names
-- Keep functions focused and concise
-- Return errors, don't panic
-- Wrap errors with context: `fmt.Errorf("operation failed: %w", err)`
+Run `gofmt` before committing and follow standard Go conventions. Keep functions
+small. Return errors instead of panicking, and wrap them with context:
+`fmt.Errorf("operation failed: %w", err)`.
 
 ## Commit Messages
 
@@ -114,14 +123,18 @@ Closes #123
 
 ## AMQP Compliance
 
-When working on protocol features:
-- Reference the AMQP 0.9.1 spec in code comments where relevant
-- From `src/amqp-go`, run `make conformance-strangeq` against the in-process broker.
-- Run `make conformance-rabbitmq` against a running RabbitMQ at `AMQP_URL`
-  (default `amqp://guest:guest@localhost:5672/`). See the separate
-  [low-level interoperability tests](src/amqp-go/docs/rabbitmq-tests.md) for their
-  `RABBITMQ_*` settings. Those settings do not configure the conformance suite.
-- Add conformance tests for new protocol features
+When you work on protocol behavior:
+
+- Reference the AMQP 0.9.1 spec in code comments where it helps.
+- From `src/amqp-go`, run `make conformance-strangeq`. It runs the conformance
+  suite (build tag `conformance`) against an in-process broker. The CI test job
+  doesn't run it, so run it yourself.
+- Run `make conformance-rabbitmq` to run the same suite against a RabbitMQ at
+  `AMQP_URL` (default `amqp://guest:guest@localhost:5672/`), for example
+  `docker run -d --rm --name sq-conformance-rmq -p 5672:5672 rabbitmq:4-management`.
+- Add conformance tests for new protocol features.
+- The separate [low-level interoperability tests](src/amqp-go/docs/rabbitmq-tests.md)
+  use their own `RABBITMQ_*` settings, which don't configure the conformance suite.
 
 ## License
 

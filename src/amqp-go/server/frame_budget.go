@@ -6,10 +6,10 @@ import (
 )
 
 // defaultFrameQueueByteBudget bounds the bytes buffered in a connection's
-// FrameQueue (§9). Small-message traffic (a publish is three frames under
+// FrameQueue. Small-message traffic (a publish is three frames under
 // 1KiB each) fills all 10,000 slots at roughly 10MiB, so the budget never
 // binds on the hot path; it binds only on large-frame floods, which is the
-// memory risk. Follow-up for WS-E: optional config knob (D2).
+// memory risk.
 const defaultFrameQueueByteBudget = 32 << 20 // 32 MiB
 
 // maxAckFramePayload bounds a basic.ack/nack/reject payload (exactly
@@ -41,14 +41,14 @@ func (s *Server) frameBudgetAllows(conn *protocol.Connection, cost int64) bool {
 // with a frame, and pokes FrameBudgetWake whenever the queue is below budget
 // afterwards so a budget-parked reader re-evaluates.
 //
-// DEVIATION from spec §9.2 (documented): the spec pokes only on the downward
-// crossing of the budget (n < b && n+cost >= b). That misses the common park
-// case — the reader parks when q > 0 && q+cost > b, which happens with q
+// It pokes whenever the queue is below budget, not only on the downward
+// crossing (n < b && n+cost >= b). A crossing-only poke misses the common park
+// case; the reader parks when q > 0 && q+cost > b, which happens with q
 // already BELOW b (e.g. 3×64KiB queued under a 256KiB budget: 196800 < 262144,
-// but the 4th frame's 262400 > 262144). Under the spec's crossing condition
+// but the 4th frame's 262400 > 262144). Under a strict crossing condition
 // the poke would never fire in exactly that case and a budget-parked reader
 // would sleep until the probe or conn.Done. Poking on every below-budget
-// release is one cap-1 non-blocking send per completed frame — far below the
+// release is one cap-1 non-blocking send per completed frame, far below the
 // per-frame channel operations the processor already performs.
 func (s *Server) releaseFrameBudget(conn *protocol.Connection, cost int64) {
 	n := conn.FrameQueueBytes.Add(-cost)

@@ -12,7 +12,7 @@ import (
 )
 
 // TestNoPerMessageAllocation_WithManagementIdle pins the zero-cost contract of
-// the control plane on the MESSAGE path (spec test 87): constructing the
+// the control plane on the MESSAGE path: constructing the
 // management surface (enabled) and leaving it idle must not add a single
 // allocation to a publish/get round trip. The control plane is a separate HTTP
 // listener and must never hook the per-message path. The comparison is against

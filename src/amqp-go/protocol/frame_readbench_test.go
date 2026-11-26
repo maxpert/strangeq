@@ -10,7 +10,7 @@ import (
 // countingReader wraps an in-memory stream and counts every Read call made
 // against it. On a real connection each such call is a read syscall on the
 // net.Conn, so this count is a direct proxy for the syscall volume of the read
-// path (SQ-1). The purpose of BenchmarkReadFrames is to show that routing frame
+// path. The purpose of BenchmarkReadFrames is to show that routing frame
 // reads through a bufio.Reader collapses the ~2-syscalls-per-frame pattern of
 // the raw path (7-byte header read + payload read, ReadFrameOptimizedWithLimit)
 // into roughly one underlying read per buffer-fill.
@@ -48,11 +48,11 @@ func readAll(b *testing.B, reader io.Reader, cr *countingReader, n int) {
 	}
 }
 
-// BenchmarkReadFrames compares the frame read path with and without the SQ-1
+// BenchmarkReadFrames compares the frame read path with and without the
 // bufio read-coalescing buffer. "Unbuffered" reads straight off the stream (the
-// pre-SQ-1 behavior: ReadFrameOptimizedWithLimit issues two io.ReadFull calls
+// earlier behavior: ReadFrameOptimizedWithLimit issues two io.ReadFull calls
 // per frame, each a Read on the underlying conn). "Buffered64K" wraps the same
-// stream in a 64 KiB bufio.Reader (the SQ-1 behavior). Both report avg_reads/op
+// stream in a 64 KiB bufio.Reader (the buffered behavior). Both report avg_reads/op
 // = underlying Read calls per frame; the buffered path should be far below the
 // unbuffered path's ~2.0.
 func BenchmarkReadFrames(b *testing.B) {

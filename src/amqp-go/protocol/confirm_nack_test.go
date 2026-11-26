@@ -16,7 +16,7 @@ type confirmEvent struct {
 
 // confirmRecorder captures the ack/nack stream. Guarded so it is safe to record
 // from the inline flush, the flusher goroutine, and SettleConfirmNack
-// concurrently (SQ-11 race coverage).
+// concurrently (max-length race coverage).
 type confirmRecorder struct {
 	mu     sync.Mutex
 	events []confirmEvent
@@ -54,7 +54,7 @@ func (r *confirmRecorder) flush(ch *Channel) error {
 
 // TestSettleConfirmNack_FirstTagNoPriorConfirms verifies the simplest reject:
 // the very first publish (tag 1) is rejected on a confirm channel with nothing
-// pending. The client must see EXACTLY ONE nack for tag 1 and NO ack.
+// pending. The client must see exactly one nack for tag 1 and no ack.
 func TestSettleConfirmNack_FirstTagNoPriorConfirms(t *testing.T) {
 	ch := NewChannel(1, nil)
 	ch.ConfirmMode.Store(true)
@@ -77,8 +77,8 @@ func TestSettleConfirmNack_FirstTagNoPriorConfirms(t *testing.T) {
 	}
 }
 
-// TestSettleConfirmNack_FlushesPendingBelowN verifies that durable-but-unacked
-// tags strictly below the nacked tag are flushed as ONE cumulative ack BEFORE
+// TestSettleConfirmNack_FlushesPendingBelowN checks that durable-but-unacked
+// tags strictly below the nacked tag are flushed as one cumulative ack before
 // the nack, and the nack itself is multiple=false.
 func TestSettleConfirmNack_FlushesPendingBelowN(t *testing.T) {
 	ch := NewChannel(1, nil)
@@ -113,8 +113,8 @@ func TestSettleConfirmNack_FlushesPendingBelowN(t *testing.T) {
 	}
 }
 
-// TestSettleConfirmNack_NoLaterAckCoversN is THE contiguous-watermark interlock
-// assertion: after a nack for N, a later multiple=true flush must NOT re-confirm
+// TestSettleConfirmNack_NoLaterAckCoversN is the contiguous-watermark interlock
+// assertion: after a nack for N, a later multiple=true flush must not re-confirm
 // N. No emitted ack equals N, and the first ack after the nack has a tag > N
 // (its cumulative lower bound is N+1, so it settles only N+1.., never N).
 func TestSettleConfirmNack_NoLaterAckCoversN(t *testing.T) {
@@ -223,7 +223,7 @@ func TestSettleConfirmNack_ClosedChannelIsNoop(t *testing.T) {
 }
 
 // TestSettleConfirmNack_ConcurrentFlusher mirrors production: the serial frame
-// processor advances the durability watermark and one reject, while a SEPARATE
+// processor advances the durability watermark and one reject, while a separate
 // flusher goroutine drains confirms. The rejected tag is never made durable
 // (its publish failed), exactly as in the broker. Under -race the invariant
 // must hold: the nacked tag appears exactly once as a nack, no ack equals it,

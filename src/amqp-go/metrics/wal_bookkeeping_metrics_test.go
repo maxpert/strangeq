@@ -10,8 +10,8 @@ import (
 // NewCollector with the same namespace panics under -count>1).
 var walBookkeepingTestCollector = NewCollector("walbk")
 
-// TestWALBookkeepingGaugesReadStatsAtScrape pins the WS-MEMORY-CUT §8
-// diagnostics: the three gauges read the bound accessor AT SCRAPE TIME, so a
+// TestWALBookkeepingGaugesReadStatsAtScrape pins the WAL bookkeeping
+// diagnostics: the three gauges read the bound accessor at scrape time, so a
 // measurement window sees the live values with no Set call.
 func TestWALBookkeepingGaugesReadStatsAtScrape(t *testing.T) {
 	c := walBookkeepingTestCollector

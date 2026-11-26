@@ -33,11 +33,11 @@ const (
 	// segmentCompactSuffix is appended to a segment's path to name the
 	// temporary file compaction rewrites into. One constant, because
 	// compactSegment creates it and loadExistingSegments reclaims orphans of
-	// it (canon rule 12).
+	// it.
 	segmentCompactSuffix = ".compact"
 
-	// segmentLegacyIndexSuffix names the per-segment index files every build
-	// before Step 4 wrote and nothing ever read. loadExistingSegments reclaims
+	// segmentLegacyIndexSuffix names the per-segment index files older builds
+	// wrote and nothing ever read. loadExistingSegments reclaims
 	// them; nothing produces them.
 	segmentLegacyIndexSuffix = ".idx"
 
@@ -47,12 +47,12 @@ const (
 	// empty queue name and no per-record type tag). See serializeSegmentMessage.
 	segmentRecordHeaderSize = 8
 
-	// SQ-4 NOTE: segment files intentionally do NOT carry a file-level format
+	// Note: segment files intentionally do NOT carry a file-level format
 	// version header (unlike WAL files). Adding one here is not trivially
 	// symmetric with the WAL change: segment index positions are absolute file
 	// offsets, and compaction (compactSegment) rewrites a segment in place via
 	// serializeSegmentMessage + rename, which would need to re-emit and re-skip
-	// a header on every rewrite. Because ITER4 requires a fresh data dir (clean
+	// a header on every rewrite. Because the v4 format requires a fresh data dir (clean
 	// break), no pre-v4 segment records exist, so segments unconditionally carry
 	// the v4 payload and no structural version detection is needed on read.
 )
@@ -91,11 +91,11 @@ func DefaultSegmentConfig() SegmentConfig {
 // SegmentMetrics interface for metrics collection
 type SegmentMetrics interface {
 	UpdateSegmentMetrics(queueName string, count, sizeBytes float64)
-	// RecordSegmentCompaction counts COMPLETED compactions. It used to be
-	// called at the top of compactSegment, before any work, so a segment that
-	// could not be compacted reported one "compaction" per attempt forever — a
-	// counter climbing steadily is how an operator concludes the compactor is
-	// healthy (review-4 B-4).
+	// RecordSegmentCompaction counts completed compactions. It is called
+	// at the end of compactSegment, not the top, because a segment that
+	// could not be compacted would otherwise report one "compaction" per attempt
+	// forever, and a counter climbing steadily is how an operator concludes the
+	// compactor is healthy.
 	RecordSegmentCompaction()
 	// RecordSegmentCompactionFailure counts segments withdrawn from compaction
 	// because their bytes cannot be rewritten. It is the alertable signal for a
@@ -112,15 +112,15 @@ type SegmentManager struct {
 	metrics       SegmentMetrics
 	cfg           SegmentConfig
 
-	// logger reports COLD-PATH durability failures the call stack cannot
+	// logger reports cold-path durability failures the call stack cannot
 	// return: a checkpoint that could not run (so a WAL file is never
 	// reclaimed), a segment withdrawn from compaction, and segment faults
 	// discovered on the write path rather than at boot. nil means "no logging",
 	// so a caller that never wires one pays nothing. Wired by
 	// StorageEngine.SetLogger.
 	//
-	// Before this existed, storage had no logger at all and every one of those
-	// conditions was invisible: review-4 B-2's symptom was "the disk fills up".
+	// Without it these conditions would be invisible: the symptom would be
+	// "the disk fills up".
 	logger interfaces.Logger
 }
 
@@ -143,7 +143,7 @@ type QueueSegments struct {
 	ackBitmap   *roaring64.Bitmap
 	bitmapMutex sync.RWMutex
 
-	// Batch ACK channel (M2: reduces bitmapMutex contention from per-ACK to per-batch)
+	// Batch ACK channel (reduces bitmapMutex contention from per-ACK to per-batch)
 	ackChan      chan uint64
 	ackBatchSize int
 
@@ -169,17 +169,15 @@ type QueueSegments struct {
 	stopChan chan struct{}
 	wg       sync.WaitGroup
 
-	// NEW FIELDS GO BELOW THIS LINE. QueueSegments is the struct
+	// New fields go below this line. QueueSegments is the struct
 	// SegmentManager.Acknowledge touches per ack, and every field down to
-	// ackBatchSize keeps the byte offset it had at HEAD 3d20384, verified with
+	// ackBatchSize keeps its byte offset, verified with
 	// unsafe.Offsetof rather than argued (segment_layout_test.go pins them).
 	//
-	// The fields BELOW ackBatchSize did move when lastCompaction was removed
-	// and loadFaults/loadFaultsMutex/closed were added — compactionMux 200->176,
-	// metrics 208->224, stopChan 224->240, wg 232->248. None of them is on the
-	// ack path, so nothing is wrong, but the earlier wording here said "every
-	// field above", which was false and is the same over-claim review-5 MAJOR-3
-	// found in the layout test's comment.
+	// The fields below ackBatchSize may move: when lastCompaction was removed
+	// and loadFaults/loadFaultsMutex/closed were added, compactionMux went
+	// 200->176, metrics 208->224, stopChan 224->240, wg 232->248. None of them
+	// is on the ack path, so nothing is wrong.
 	logger interfaces.Logger
 
 	// lastSegmentNum is the highest segment number loaded or created, making
@@ -188,7 +186,7 @@ type QueueSegments struct {
 	lastSegmentNum uint64
 
 	// pol is the crash-model sync policy for this queue's segment durability
-	// sites. Declared LAST so every field the ack/cold-read tiers pin keeps its
+	// sites. Declared last so every field the ack/cold-read tiers pin keeps its
 	// offset (segment_layout_test.go). Under barrier mode the segment seal,
 	// temp-file fsync, compaction and directory syncs use the fence; under
 	// force_flush the full drive-cache flush.
@@ -221,7 +219,7 @@ type SegmentFile struct {
 	// of the process. See tryCompaction: compaction is space reclamation only,
 	// never a durability requirement, so refusing to re-attempt a rewrite that
 	// the segment's own bytes make impossible is strictly safer than retrying it
-	// once a minute forever (review-4 B-4). Declared LAST so every field the
+	// once a minute forever. Declared last so every field the
 	// cold-read tier touches keeps its offset.
 	compactionBlocked atomic.Bool
 	inv               *segmentInventory
@@ -286,14 +284,14 @@ func (sm *SegmentManager) SetLogger(l interfaces.Logger) {
 // segment tier's damage classification has lost its discriminator, and "" when
 // it has not.
 //
-// review-4 N-6, canon rule 11: the Fatal/Benign split between INTERIOR
-// corruption and a TORN TAIL is decided by a CRC32 mismatch. With
+// The Fatal/Benign split between interior
+// corruption and a torn tail is decided by a CRC32 mismatch. With
 // Storage.CRCCheck off, serializeSegmentMessage writes a zero CRC and
 // loadSegmentFile skips verification, so no record can ever fail its CRC and a
 // garbage tail is classified by length arithmetic alone: it either produces a
 // bogus index entry (silently wrong data on read) or trips the
 // CRC-valid-but-malformed arms and gates the boot on damage that would have been
-// a benign torn tail. The premise is now REPORTED rather than written in a
+// a benign torn tail. The premise is reported rather than written in a
 // comment.
 func (sm *SegmentManager) crcDisabledWarning() string {
 	if !sm.cfg.CRCDisabled {
@@ -327,44 +325,43 @@ func (qs *QueueSegments) logError(msg string, fields ...interfaces.LogField) {
 // ---------------------------------------------------------------------------
 // Queue name <-> segment directory.
 //
-// Queue names are CLIENT-CONTROLLED (queue.declare carries an arbitrary
-// shortstr) and filepath.Join CLEANS its result, so "../../x" resolved to a
-// directory outside the data directory entirely: the broker created folders and
-// wrote message bodies wherever the process could write, and — because
-// RecoverFromSegments only walks the segments directory — the checkpointed copy
-// was then unreachable, after performCheckpoint had already unlinked the source
-// WAL file. Names that cannot be a single path element must therefore be
-// escaped.
+// Queue names are client-controlled (queue.declare carries an arbitrary
+// shortstr) and filepath.Join cleans its result, so "../../x" would resolve to
+// a directory outside the data directory entirely: the broker would create
+// folders and write message bodies wherever the process could write, and,
+// because RecoverFromSegments only walks the segments directory, the
+// checkpointed copy would then be unreachable, after performCheckpoint had
+// already unlinked the source WAL file. Names that cannot be a single path
+// element must therefore be escaped.
 //
-// WHY THE DIRECTORY NAME IS NOT THE ANSWER ON ITS OWN (review-4 B-1). The first
-// attempt reserved "%" as an escape prefix and hex-DECODED any directory
-// starting with it. That is unrecoverable ambiguity: the pre-fix build wrote
-// filepath.Join(dataDir, queueName) for EVERY name that was a valid single path
-// element, and that set includes every possible encoded form. A queue named
-// "%2f" really did own <data>/segments/%2f, and the decode handed its
-// checkpointed durable messages to a queue named "/" with err == nil. No escape
-// prefix can be safe by inspection.
+// Why the directory name is not the answer on its own. Reserving an escape
+// prefix is unsafe because older builds wrote filepath.Join(dataDir, queueName)
+// for every name that was a valid single path element, and that set includes
+// every possible encoded form. A queue named "%2f" really does own
+// <data>/segments/%2f, and hex-decoding any directory that starts with "%"
+// would hand its checkpointed durable messages to a queue named "/" with
+// err == nil. No escape prefix can be safe by inspection.
 //
-// THE MECHANISM. A directory this build creates carries a MARKER FILE holding
+// The mechanism. A directory this build creates carries a marker file holding
 // the raw queue name; recovery reads it when present and otherwise treats the
 // directory name as literal. Legacy directories have no marker, so they are
-// literal BY CONSTRUCTION — genuinely zero migration — and the ambiguity
+// literal by construction, genuinely zero migration, and the ambiguity
 // disappears because the encoding announces itself instead of being inferred.
 // Two consequences worth stating:
 //
-//   - "%" is no longer reserved. A "%"-prefixed name is an ordinary literal
-//     name again, which also removes the 2x+1 expansion that pushed a 255-byte
-//     "%"-prefixed name past NAME_MAX (review-4 B-2).
+//   - "%" is not reserved. A "%"-prefixed name is an ordinary literal
+//     name, which also avoids the 2x+1 expansion that would push a 255-byte
+//     "%"-prefixed name past NAME_MAX.
 //   - Because the marker, not the string, carries identity, a generated
 //     directory name needs only to be a creatable single path element. It is
-//     length-bounded, and collisions with a LITERAL directory another queue
+//     length-bounded, and collisions with a literal directory another queue
 //     already owns are detected and probed past rather than silently shared.
 //
-// NOT INJECTIVE ON A CASE-INSENSITIVE OR NORMALISING FILESYSTEM. On macOS,
+// Not injective on a case-insensitive or normalising filesystem. On macOS,
 // queues "Queue" and "queue" are distinct AMQP entities that map to one
-// directory, and NFC/NFD "café" collapses the same way (review-4 N-2). That is
-// pre-existing, platform-specific, and reaches beyond storage into what a queue
-// name IS; it is registered as an owned follow-up and is NOT closed here.
+// directory, and NFC/NFD "café" collapses the same way. That is
+// platform-specific, and reaches beyond storage into what a queue
+// name is; it is a known open follow-up and is not closed here.
 // ---------------------------------------------------------------------------
 
 const (
@@ -379,41 +376,40 @@ const (
 	// is exactly the set of directories whose own name IS the queue name.
 	segmentDirMarkerName = ".queue-name"
 
-	// The marker is FRAMED AND CHECKSUMMED rather than being the raw queue
+	// The marker is framed and checksummed rather than being the raw queue
 	// name, because the raw form cannot express the state that matters most.
 	//
 	// This file's contract is that a marker is "missing", "valid", or "present
-	// but UNUSABLE", and that the third state is never silently collapsed into
-	// either of the other two — every caller already routes it to a classified
+	// but unusable", and that the third state is never silently collapsed into
+	// either of the other two: every caller already routes it to a classified
 	// fault. Raw bytes cannot implement that contract: a marker truncated from
 	// "payments-eu-west" to "payme" is a perfectly good queue name, and a
-	// zero-length one is a perfectly good empty string. review-5 CRITICAL-1
-	// measured both — a truncated marker recovered another queue's messages
-	// under key "payme" with err == nil, and a zero-length one attributed a
+	// zero-length one is a perfectly good empty string. Both are real failure
+	// modes: a truncated marker would recover another queue's messages
+	// under key "payme" with err == nil, and a zero-length one would attribute a
 	// queue's checkpointed messages to queue "" on a clean boot.
 	//
-	// WHAT "VALID" MEANS, decided deliberately and stated once:
+	// What "valid" means, decided deliberately and stated once:
 	//
 	//   - the header line is present and has exactly four tab-separated fields;
 	//   - the magic and version match this build's;
-	//   - the body's length is EXACTLY the length the header declares, so a
+	//   - the body's length is exactly the length the header declares, so a
 	//     truncated or trailing-byte-decorated file is rejected rather than
 	//     guessed at (this is what makes "orders\n" != "orders" detectable);
 	//   - the body's CRC32 matches the header's, so silent corruption of the
 	//     name itself is rejected;
 	//   - the name is 1..255 bytes. Empty is invalid because no queue can be
-	//     named "" — server/queue_handlers.go substitutes a generated amq.gen.*
-	//     name for an empty queue.declare — and 255 is the AMQP 0-9-1 shortstr
+	//     named "": server/queue_handlers.go substitutes a generated amq.gen.*
+	//     name for an empty queue.declare, and 255 is the AMQP 0-9-1 shortstr
 	//     maximum, so anything longer is damage, not a long name.
 	//
-	// The name itself is otherwise UNRESTRICTED: interior NULs, separators,
+	// The name itself is otherwise unrestricted: interior NULs, separators,
 	// spaces and invalid UTF-8 are all legal queue names, and the marker's job
 	// is to record the name faithfully, not to have opinions about it. Framing
-	// validates the RECORD, never the name.
+	// validates the record, never the name.
 	//
-	// This format has no migration cost: markers were introduced on this branch
-	// (no tag contains d5c3f85) so no deployment has one on disk, and a
-	// directory with no marker is still read exactly as before.
+	// This format has no migration cost: no earlier marker format has shipped, and
+	// a directory with no marker is still read exactly as a legacy directory.
 	segmentDirMarkerMagic   = "strangeq-segment-owner"
 	segmentDirMarkerVersion = "v1"
 
@@ -421,7 +417,7 @@ const (
 	// the widest a queue name can be on the wire.
 	segmentDirMarkerMaxNameLen = 255
 
-	// segmentDirNameMaxLen bounds a GENERATED directory name. NAME_MAX is 255
+	// segmentDirNameMaxLen bounds a generated directory name. NAME_MAX is 255
 	// on APFS and ext4; the margin leaves room for a probe suffix.
 	segmentDirNameMaxLen = 200
 
@@ -436,22 +432,22 @@ const (
 // segmentDirNameIsLiteral reports whether a queue name can be used verbatim as a
 // single directory entry under the segments directory.
 //
-// The excluded set is deliberately the SMALLEST one that closes the escape: the
+// The excluded set is deliberately the smallest one that closes the escape: the
 // empty name, "." and "..", a path separator, and a NUL. Every other byte
-// sequence — spaces, colons, UTF-8, "%" ANYWHERE INCLUDING THE FIRST BYTE, any
-// length up to the 255-byte shortstr limit — stays literal, so an existing data
-// directory's segment folders are the ones this build already uses and NOTHING is
+// sequence (spaces, colons, UTF-8, "%" anywhere including the first byte, any
+// length up to the 255-byte shortstr limit) stays literal, so an existing data
+// directory's segment folders are the ones this build already uses and nothing is
 // migrated.
 //
 // The bound is NAME_MAX rather than segmentDirNameMaxLen: this predicate decides
-// whether a name keeps a directory the previous build ALREADY created, and the
+// whether a name keeps a directory the previous build already created, and the
 // previous build could create any name up to 255 bytes. Capping it lower would
 // strand a 210-byte queue's existing directory. segmentDirNameMaxLen bounds only
-// GENERATED names, which need room for a probe suffix.
+// generated names, which need room for a probe suffix.
 //
 // It answers "would the previous build have written <segments>/name as one
 // entry", so it is exactly the predicate segmentDirOwner's markerless case
-// inverts. A name that PASSES here but that the FILESYSTEM rejects (invalid
+// inverts. A name that passes here but that the filesystem rejects (invalid
 // UTF-8 on APFS, for instance) is handled by segmentDirFor's create-fallthrough,
 // not here: this is a question about the name, not about the volume.
 func segmentDirNameIsLiteral(name string) bool {
@@ -499,36 +495,32 @@ func segmentDirCandidates(queueName string) []string {
 }
 
 // QueueNameForSegmentDir attributes a segment directory to its queue for callers
-// OUTSIDE this package. server.updateSegmentMetrics reads <data>/segments
+// outside this package. server.updateSegmentMetrics reads <data>/segments
 // directly and used the directory entry's name as the metric's queue label,
-// which is a second copy of the "the directory name is the queue name"
-// assumption review-4 B-1 falsified — one package outside a sweep that had
-// reported the class closed.
+// which repeats the false assumption that the directory name is the queue name.
 //
 // segmentsDir is the segments directory, entryName the directory entry inside it.
 //
 // The bool reports whether the directory could be attributed at all. It exists
-// because the alternative — falling back to entryName — is the very assumption
+// because the alternative, falling back to entryName, is the very assumption
 // this function was written to remove: an unusable marker would have produced a
 // metric labelled with a hex directory name, or worse with the name of a
-// DIFFERENT queue (review-5 MINOR-5). A caller that cannot attribute a
+// different queue. A caller that cannot attribute a
 // directory must decline to label it, not guess.
 //
-// TWO ways to be unattributable, not one. The first version of this function
-// closed only the unusable-marker route, while a MARKERLESS directory carrying a
-// GENERATED name still answered (hexName, true) — verbatim the hex label the
-// paragraph above says the bool exists to prevent (review-7 MINOR-4).
+// There are two ways to be unattributable, not one: an unusable marker, and a
+// markerless directory carrying a generated name. Answering (hexName, true)
+// for the latter would return verbatim the hex label the paragraph above says
+// the bool exists to prevent.
 //
-// The discriminator is segments, not spelling. A markerless directory's name is
-// its owner ONLY IF a pre-marker build wrote it, and such a directory holds
-// segment files. A markerless directory with NO segments is instead the residue
-// of segmentDirFor's mkdir-before-marker window (review-5's registered "Attack 2
-// benign" state — benign for data, not for a label): this build creates the
-// directory, then writes the marker, then opens the first segment, so
-// markerless-and-empty can only be an artifact and markerless-with-segments can
-// only be legacy. Spelling cannot tell them apart — "%612f62" is a perfectly
-// legal literal queue name, which is the whole point of the marker — so it is
-// not consulted.
+// The discriminator is segments, not spelling. A markerless directory's name is its owner only if a
+// pre-marker build wrote it, and such a directory holds segment files. A markerless directory with
+// no segments is instead the residue of segmentDirFor's mkdir-before-marker window (a state that is
+// benign for data, not for a label): this build creates the directory, then writes the marker, then
+// opens the first segment, so markerless-and-empty can only be an artifact and
+// markerless-with-segments can only be legacy. Spelling cannot tell them apart ("%612f62" is a
+// perfectly legal literal queue name, which is the whole point of the marker), so it is not
+// consulted.
 //
 // The extra listing is confined to markerless directories on a metrics-scrape
 // path, and boot recovery stamps a marker into every markerless directory it
@@ -560,7 +552,7 @@ func segmentDirHoldsSegments(dir string) bool {
 	return false
 }
 
-// segmentDirOwner is the ONE place a directory on disk is attributed to a queue.
+// segmentDirOwner is the one place a directory on disk is attributed to a queue.
 // A marker names its owner outright; a directory with no marker was written by a
 // build that spelled the queue name verbatim, so the directory name IS the queue
 // name. There is no decoding step and therefore no ambiguity.
@@ -573,17 +565,17 @@ func segmentDirOwner(dirName, marker string, markerPresent bool) string {
 
 // readSegmentDirMarker returns the queue name a directory claims.
 //
-// THREE OUTCOMES, and the caller must keep them apart:
+// Three outcomes, and the caller must keep them apart:
 //
-//	("",   false, nil) — no marker. A legacy directory; its NAME is its owner.
-//	(name, true,  nil) — a valid marker naming its owner.
-//	("",   true,  err) — present but UNUSABLE: unreadable, or readable and
+//	("",   false, nil): no marker. A legacy directory; its name is its owner.
+//	(name, true,  nil): a valid marker naming its owner.
+//	("",   true,  err): present but unusable: unreadable, or readable and
 //	                     degenerate (truncated, zero-length, corrupt, decorated).
 //
-// The third outcome must NEVER be treated as the first. Doing so attributes the
-// directory to its own name, i.e. to the wrong queue, which is the silent loss
-// review-4 B-1 measured. It must not be treated as the second either: that is
-// review-5 CRITICAL-1, where a zero-length marker made queue "" the owner of
+// The third outcome must never be treated as the first. Doing so attributes the
+// directory to its own name, i.e. to the wrong queue, which is a silent loss.
+// It must not be treated as the second either: that is
+// the case where a zero-length marker made queue "" the owner of
 // another queue's checkpointed messages on an otherwise clean boot.
 func readSegmentDirMarker(dir string) (string, bool, error) {
 	path := filepath.Join(dir, segmentDirMarkerName)
@@ -662,12 +654,12 @@ func decodeSegmentDirMarker(raw []byte) (string, error) {
 // is written before any segment file can exist in a directory this build
 // created, so there is no window in which records are present without an owner.
 //
-// The write is ATOMIC AND DURABLE (temp file -> fsync -> rename -> fsync dir),
-// not os.WriteFile + syncDir. The old shape fsynced the directory entry and
-// never the contents, so ENOSPC/EIO or a crash left a zero-length marker
-// wearing the real name — review-5 CRITICAL-1's reachability route. With
-// atomicWriteFile a failed write leaves the directory MARKERLESS instead, which
-// is a state this file already handles correctly, rather than degenerate.
+// The write is atomic and durable (temp file -> fsync -> rename -> fsync dir),
+// not os.WriteFile + syncDir. The latter fsyncs the directory entry and
+// never the contents, so ENOSPC/EIO or a crash can leave a zero-length marker
+// wearing the real name. With atomicWriteFile a failed write leaves the
+// directory markerless instead, which is a state this file already handles
+// correctly, rather than degenerate.
 func writeSegmentDirMarker(dir, queueName string) error {
 	return writeSegmentDirMarkerWithPolicy(dir, queueName, newSyncPolicy(walConfirmBarrier).withSite(siteSegmentMkdir))
 }
@@ -706,25 +698,24 @@ func loadDirEntryNames(dir string) (map[string]struct{}, error) {
 	return set, nil
 }
 
-// segmentDirFor picks — and, when necessary, creates — the directory this
+// segmentDirFor picks, and when necessary creates, the directory this
 // queue's segments live in.
 //
 // The property it establishes: the returned directory either carries a marker
-// naming THIS queue, or carries no marker and is spelled — as a real directory
-// entry, byte for byte — exactly this queue's name (a legacy directory this
+// naming this queue, or carries no marker and is spelled, as a real directory
+// entry, byte for byte, exactly this queue's name (a legacy directory this
 // queue wrote), or was just created by this call. No other directory can be
-// returned, so NO DIRECTORY IS EVER ATTRIBUTED TO A QUEUE THAT DID NOT WRITE
-// IT. Combined with RecoverFromSegments enumerating every directory and
-// attributing it by marker, NO QUEUE'S DIRECTORY IS EVER MISSED.
+// returned, so no directory is ever attributed to a queue that did not write
+// it. Combined with RecoverFromSegments enumerating every directory and
+// attributing it by marker, no queue's directory is ever missed.
 //
-// "As a real directory entry" is load-bearing and is the fix for review-5
-// CRITICAL-2: os.Stat succeeds against a differently-spelled entry on a folding
-// volume, so the name this function ASKED for is not evidence about the name
-// that EXISTS. Because of that guarantee, getOrCreateQueueSegmentsAt's
-// `dirName != queueName` test is a statement about the filesystem rather than
-// about a string this function chose.
+// "As a real directory entry" matters because os.Stat succeeds against a
+// differently-spelled entry on a folding volume, so the name this
+// function asked for is not evidence about the name that exists. Because of that guarantee,
+// getOrCreateQueueSegmentsAt's `dirName != queueName` test is a statement about the filesystem
+// rather than about a string this function chose.
 //
-// KNOWINGLY OUT OF SCOPE: the create branch below folds too. MkdirAll(".../q")
+// Knowingly out of scope: the create branch below folds too. MkdirAll(".../q")
 // returns nil against an on-disk "Q" and creates nothing, so a TOCTOU between
 // this call's os.Stat and a sibling's first touch can return a folded spelling.
 // getOrCreateQueueSegmentsAt re-reads the marker and refuses if the sibling has
@@ -732,13 +723,13 @@ func loadDirEntryNames(dir string) (map[string]struct{}, error) {
 // directory but not yet marked it. Both queues are in one process, the
 // checkpoint path is single-goroutine and recovery is sequential, and two
 // processes sharing a data directory are already unsupported (there is no
-// lockfile anywhere in this tree). Registered, not closed here.
+// lockfile anywhere in this tree). Not closed here.
 //
 // It creates rather than only resolving because a candidate can be rejected by
-// the VOLUME rather than by its bytes: APFS enforces valid UTF-8 in filenames, so
+// the volume rather than by its bytes: APFS enforces valid UTF-8 in filenames, so
 // a queue named "\xab" has a perfectly legal literal candidate that mkdir
 // refuses. Falling through to the generated candidate keeps such a name working
-// — it worked before this change, when every non-literal name was encoded — and
+// (it worked when every non-literal name was encoded), and
 // on a filesystem that accepts those bytes (ext4) the literal directory is used
 // and any legacy one is adopted, so neither platform strands data.
 func (sm *SegmentManager) segmentDirFor(queueName string) (string, error) {
@@ -770,13 +761,13 @@ func (sm *SegmentManager) segmentDirFor(queueName string) (string, error) {
 		marker, present, merr := readSegmentDirMarker(full)
 		if merr != nil {
 			// Present but unusable. Treating it as absent would attribute the
-			// directory to its own name — the exact mis-attribution this design
-			// exists to prevent — so refuse this candidate. Adopting it is not
-			// an option either: an unusable marker may name a DIFFERENT queue,
+			// directory to its own name, the exact mis-attribution this design
+			// exists to prevent, so refuse this candidate. Adopting it is not
+			// an option either: an unusable marker may name a different queue,
 			// so this directory cannot be proven to be ours.
 			//
 			// This is reported rather than only recorded in firstErr, which
-			// surfaces only if EVERY candidate fails. The directory itself is
+			// surfaces only if every candidate fails. The directory itself is
 			// left untouched and RecoverFromSegments raises its own fault for
 			// it, so the records in it are stranded and loud, never reattributed.
 			if firstErr == nil {
@@ -794,12 +785,12 @@ func (sm *SegmentManager) segmentDirFor(queueName string) (string, error) {
 				return cand, nil
 			}
 			// The candidate exists and belongs to somebody else. Reachable when
-			// a queue whose LITERAL name is a name this queue would generate
+			// a queue whose literal name is a name this queue would generate
 			// already owns it (queue "/" generates "%2f"; queue "%2f" owns
 			// "%2f"), and on a folding volume when a case-variant sibling got
-			// here first. Probing on is correct in both cases — but it used to
-			// be SILENT, so an operator never learned that two queues had
-			// contended for one directory (review-5 CRITICAL-2, constraint b).
+			// here first. Probing on is correct in both cases, but it must not
+			// be silent, so an operator learns that two queues contended for one
+			// directory.
 			sm.logWarn("a segment directory this queue would have used is owned by another queue; using the next candidate name",
 				interfaces.LogField{Key: "queue", Value: queueName},
 				interfaces.LogField{Key: "dir", Value: full},
@@ -807,49 +798,45 @@ func (sm *SegmentManager) segmentDirFor(queueName string) (string, error) {
 			continue
 		}
 
-		// MARKERLESS: a legacy directory, whose NAME is its owner. It can only
+		// Markerless: a legacy directory, whose name is its owner. It can only
 		// ever be adopted by the queue the name spells, so a generated
-		// candidate — which never equals queueName — is somebody else's.
+		// candidate, which never equals queueName, is somebody else's.
 		if cand != queueName {
 			continue
 		}
 
-		// The name we ASKED for spells this queue. That is not yet proof the
-		// entry that ANSWERED spells it, because os.Stat(".../queue") succeeds
-		// against an on-disk "Queue" on a case-insensitive or normalising
-		// volume. Adopting on the strength of the asked-for name is review-5
-		// CRITICAL-2: the queue stamped its own name into the other queue's
-		// legacy directory and evicted the queue that actually wrote the data.
+		// The name we asked for spells this queue. That is not yet proof the
+		// entry that answered spells it, because os.Stat(".../queue") succeeds
+		// against an on-disk "Queue" on a case-insensitive or normalising volume. Adopting on the
+		// strength of the asked-for name would let the queue stamp its own name into the
+		// other queue's legacy directory and evict the queue that actually wrote the data.
 		//
-		// So require an entry spelled EXACTLY this, by byte equality against the
-		// real directory listing. Byte equality — not os.SameFile — because
+		// So require an entry spelled exactly this, by byte equality against the
+		// real directory listing. Byte equality, not os.SameFile, because
 		// inode identity answers a different question and answers it badly: a
 		// symlinked segment directory yields two matching entries on any volume
 		// including ext4, DirEntry.Info() is lstat-based and matches neither,
 		// and inode numbers are unreliable on the network mounts where folding
 		// also happens.
 		//
-		// WHAT EXACT SPELLING DOES TO NORMALISATION: it REFUSES it, it does not
-		// cover it, and the difference costs a queue its data. An earlier
-		// version of this comment claimed the opposite (review-7 MAJOR-1
-		// measured it false). A single ordinary queue — no case-variant sibling
-		// anywhere — whose name is NFD "café" and whose own legacy directory is
+		// What exact spelling does to normalisation: it refuses it, it does not
+		// cover it, and the difference costs a queue its data. A single ordinary queue, no
+		// case-variant sibling anywhere, whose name is NFD "café" and whose own legacy directory is
 		// spelled NFC on disk does not match here, so it probes on to a fresh
-		// empty directory and SILENTLY DOES NOT RECOVER ITS OWN CHECKPOINTED
-		// DURABLE MESSAGES. They stay on disk under the other spelling and
+		// empty directory and silently does not recover its own checkpointed
+		// durable messages. They stay on disk under the other spelling and
 		// RecoverFromSegments still returns them under that key, so nothing is
-		// destroyed or handed to another queue — but this queue does not see
-		// them. Reachability: a pre-marker legacy directory AND a normalising
+		// destroyed or handed to another queue, but this queue does not see
+		// them. Reachability: a pre-marker legacy directory and a normalising
 		// volume (HFS+, some SMB) or a name whose spelling changed between
-		// boots. Inherited from d5c3f85, not introduced here: once recovery has
-		// stamped a marker into that legacy directory — which it does on the
-		// first boot, before any of this runs — d5c3f85 strands the same queue
-		// through the markered-mismatch branch above. Registered in
-		// .notes/loop-2/fix-5.md; NOT closed.
+		// boots. Once recovery has
+		// stamped a marker into that legacy directory, which it does on the
+		// first boot, before any of this runs, the markered-mismatch branch above
+		// strands the same queue. This remains a known open case.
 		//
-		// The listing is read at most ONCE per call and only on this branch, so
-		// no directory that carries a marker — i.e. anything this build created
-		// — pays for it.
+		// The listing is read at most once per call and only on this branch, so
+		// no directory that carries a marker (i.e. anything this build created)
+		// pays for it.
 		if !entriesLoaded {
 			var lerr error
 			entryNames, lerr = loadDirEntryNames(sm.dataDir)
@@ -860,11 +847,10 @@ func (sm *SegmentManager) segmentDirFor(queueName string) (string, error) {
 		}
 		if entryNames == nil {
 			// Without a listing this candidate cannot be proven, so it is
-			// skipped — which strands the queue on a generated directory
+			// skipped, which strands the queue on a generated directory
 			// instead of its legacy one, exactly the shape above. The two
-			// sibling `continue`s in this loop both log; this one used not to
-			// (review-7 MINOR-6), so the one case an operator could actually
-			// act on was the one that said nothing.
+			// sibling `continue`s in this loop both log; this one must too,
+			// since it is the one case an operator can actually act on.
 			sm.logWarn("this queue's segments directory could not be listed, so a legacy directory spelled exactly like the queue cannot be proven to be its own; using the next candidate name",
 				interfaces.LogField{Key: "queue", Value: queueName},
 				interfaces.LogField{Key: "dir", Value: sm.dataDir},
@@ -875,9 +861,9 @@ func (sm *SegmentManager) segmentDirFor(queueName string) (string, error) {
 			// Do not adopt: stamping a marker here would dispossess whoever
 			// wrote it. Probe on rather than fault: the directory is left
 			// untouched, this queue gets a fresh correctly-marked one, and the
-			// legacy directory is still read by RecoverFromSegments — which
-			// never calls this function — under the name it is spelled with.
-			// Faulting instead would pin the SHARED WAL for every queue in it
+			// legacy directory is still read by RecoverFromSegments (which
+			// never calls this function) under the name it is spelled with.
+			// Faulting instead would pin the shared WAL for every queue in it
 			// and could not recover a single record that probing on loses.
 			sm.logWarn("a legacy segment directory matched this queue's name only because the filesystem folds spellings; refusing to adopt it and using the next candidate name",
 				interfaces.LogField{Key: "queue", Value: queueName},
@@ -905,7 +891,7 @@ func (sm *SegmentManager) Read(queueName string, offset uint64) (*protocol.Messa
 }
 
 // Acknowledge marks a message as ACKed for future compaction.
-// M2: Sends the offset to a batch ACK channel instead of locking bitmapMutex
+// Sends the offset to a batch ACK channel instead of locking bitmapMutex
 // per call. The batchAckLoop goroutine collects ACKs and applies them in
 // batches, reducing lock contention from O(N) to O(N/batchSize).
 func (sm *SegmentManager) Acknowledge(queueName string, offset uint64) {
@@ -919,7 +905,7 @@ func (sm *SegmentManager) Acknowledge(queueName string, offset uint64) {
 	select {
 	case segments.ackChan <- offset:
 	default:
-		// Channel full — apply directly as fallback
+		// Channel full: apply directly as fallback
 		segments.applyAck(offset)
 	}
 }
@@ -990,17 +976,17 @@ func (qs *QueueSegments) batchAckLoop() {
 // markAck runs under that SegmentFile's read lock, so a queued ACK re-resolves
 // the current post-compaction inventory instead of using a saved position.
 //
-// THE COST OF ONE ACK. The lookup resolves the tag through the inventory's
-// TAG INDEX, so it visits the copies of that one tag and not the records of
-// the segment. It used to walk every record of the segment under that
-// segment's read lock - ~200k records at a 64 MiB segment - which blocked
+// The cost of one ack: the lookup resolves the tag through the inventory's
+// tag index, so it visits the copies of that one tag and not the records of
+// the segment. Walking every record of the segment under that
+// segment's read lock (~200k records at a 64 MiB segment) would block
 // reads and compaction of the segment for the whole walk.
 //
-// A SEGMENT WITHOUT AN INVENTORY settles nothing. The old code advanced
-// seg.deletedCount by one in that case, without settling anything, so the
-// legacy counter and inv.deadBytes/inv.unacked disagreed about how much of
-// the segment was dead. recordsForTag handles a nil inventory by returning
-// nothing, so the counters now agree: nothing is settled and nothing is
+// A segment without an inventory settles nothing. Advancing
+// seg.deletedCount by one in that case, without settling anything, would make
+// the legacy counter and inv.deadBytes/inv.unacked disagree about how much of
+// the segment is dead. recordsForTag handles a nil inventory by returning
+// nothing, so the counters agree: nothing is settled and nothing is
 // counted.
 func (qs *QueueSegments) acknowledgeInSegment(offset uint64) bool {
 	won := false
@@ -1040,12 +1026,12 @@ func (qs *QueueSegments) acknowledgeInSegment(offset uint64) bool {
 // PurgeQueue synchronously acknowledges every legacy physical copy in the
 // inclusive tag band and returns newly settled logical tags exactly once.
 //
-// THE COST OF A PURGE. The band is collected in ONE pass over each segment's
+// The cost of a purge. The band is collected in one pass over each segment's
 // tag index, and each tag in the band is then settled through that same
 // index, so a purge of k tags over n records costs O(n + k) and not O(n*k).
-// It used to collect the band with a full pass over every record and then
-// call applyAck per tag, and each applyAck walked every segment again: the
-// same segment was walked k+1 times per purge, under its read lock.
+// Collecting the band with a full pass over every record and then
+// calling applyAck per tag would walk every segment again for each tag: the
+// same segment would be walked k+1 times per purge, under its read lock.
 //
 // Every copy of a tag is settled (applyAck resolves the copies of the tag in
 // every segment), and a tag is returned only if this purge won at least one
@@ -1111,13 +1097,13 @@ func (sm *SegmentManager) getOrCreateQueueSegments(queueName string) (*QueueSegm
 	if val, ok := sm.queueSegments.Load(queueName); ok {
 		return val.(*QueueSegments), nil
 	}
-	// REFUSED BEFORE ANY DIRECTORY IS RESOLVED. This guard used to live one
-	// call downstream, in getOrCreateQueueSegmentsAt, which runs AFTER
-	// segmentDirFor has already mkdir'd a candidate. Two defects followed
-	// (review-7 MINOR-2 and MINOR-3): the fault claimed "nothing on disk is
+	// Refused before any directory is resolved. A guard one call
+	// downstream, in getOrCreateQueueSegmentsAt, would run after
+	// segmentDirFor has already mkdir'd a candidate. Two defects would follow:
+	// the fault would claim "nothing on disk is
 	// modified" while a directory had just been created, and a retried
-	// checkpoint leaked one directory per attempt — `%`, `%-1`, ... up to
-	// segmentDirProbeLimit — because each attempt probed one candidate further.
+	// checkpoint would leak one directory per attempt, `%`, `%-1`, ... up to
+	// segmentDirProbeLimit, because each attempt probes one candidate further.
 	// Refusing here makes the claim true and the leak impossible, instead of
 	// documenting either.
 	if err := refuseEmptyQueueName(sm.dataDir, queueName); err != nil {
@@ -1134,16 +1120,15 @@ func (sm *SegmentManager) getOrCreateQueueSegments(queueName string) (*QueueSegm
 //
 // AMQP 0-9-1 queue.declare's default-name rule means an empty name is replaced
 // by a generated one before it leaves the server tier
-// (server/queue_handlers.go:82-87), so "" arriving at this tier was INVENTED —
-// by a damaged ownership marker, which is how review-5 CRITICAL-1 handed one
-// queue's checkpointed durable messages to queue "".
+// (the queue.declare handler in the server package), so "" arriving at this tier was invented
+// by a damaged ownership marker, which is how one
+// queue's checkpointed durable messages would be attributed to queue "".
 //
-// The cost sentence names the WAL pin and nothing else. It used to describe the
-// recovery path ("the messages in this directory are not recovered"), which
+// The cost sentence names the WAL pin and nothing else. The recovery path
 // cannot reach this guard at all: RecoverFromSegments attributes by
 // segmentDirOwner, and a ReadDir entry name is never "" while a valid marker's
-// name is 1..255 bytes. The only reachable caller is the checkpoint path
-// (review-7 MINOR-2), whose real cost is the one its three sibling faults state.
+// name is 1..255 bytes. The only reachable caller is the checkpoint path,
+// whose real cost is the one its three sibling faults state.
 func refuseEmptyQueueName(dataDir, queueName string) error {
 	if queueName != "" {
 		return nil
@@ -1155,19 +1140,19 @@ func refuseEmptyQueueName(dataDir, queueName string) error {
 }
 
 // getOrCreateQueueSegmentsAt is getOrCreateQueueSegments bound to an explicit
-// directory entry. Recovery uses it so a directory found on disk is opened AS
-// FOUND rather than re-derived from the decoded queue name — re-deriving would
+// directory entry. Recovery uses it so a directory found on disk is opened as
+// found rather than re-derived from the decoded queue name; re-deriving would
 // strand any directory whose encoding this build would spell differently.
 //
-// It returns an error instead of nil. The previous nil return was dereferenced
+// It returns an error instead of nil. A nil return would be dereferenced
 // unconditionally by Write and CheckpointBatch, so a directory this process
 // could not create (a name the filesystem rejects, a collision with a regular
-// file) crashed the checkpoint goroutine with a nil-pointer panic. Failing the
+// file) would crash the checkpoint goroutine with a nil-pointer panic. Failing the
 // checkpoint instead leaves the source WAL file in place, so nothing is lost.
 func (sm *SegmentManager) getOrCreateQueueSegmentsAt(queueName, dirName string) (*QueueSegments, error) {
 	// Kept here as well as in getOrCreateQueueSegments because RecoverFromSegments
-	// calls THIS function directly, bypassing the upstream guard. One
-	// implementation, one message (canon rule 12).
+	// calls this function directly, bypassing the upstream guard. One
+	// implementation, one message.
 	if err := refuseEmptyQueueName(sm.dataDir, queueName); err != nil {
 		return nil, err
 	}
@@ -1185,8 +1170,8 @@ func (sm *SegmentManager) getOrCreateQueueSegmentsAt(queueName, dirName string) 
 			"this queue's messages are not checkpointed to cold storage; the source WAL file is NOT deleted, so nothing is lost, but the WAL will keep growing until this is fixed",
 			err)
 	}
-	// C4: make the queue directory's entry durable in its PARENT (segments/)
-	// before any segment file is created inside it — the marker's own
+	// Make the queue directory's entry durable in its parent (segments/)
+	// before any segment file is created inside it; the marker's own
 	// atomicWriteFile already syncs queueDir itself.
 	if serr := sm.syncPolicyFor(siteSegmentMkdir).dir(sm.dataDir); serr != nil {
 		return nil, interfaces.DegradedFault("segment-open", sm.dataDir,
@@ -1195,13 +1180,12 @@ func (sm *SegmentManager) getOrCreateQueueSegmentsAt(queueName, dirName string) 
 			serr)
 	}
 
-	// OWNERSHIP. The marker is written before any segment file can exist here,
+	// Ownership. The marker is written before any segment file can exist here,
 	// so a directory never holds records without naming its owner.
 	//
-	// A FAILED MARKER WRITE IS FATAL TO THIS CALL. It used to be fatal only when
-	// the directory name did not spell the queue name, and a warning otherwise
-	// — but a warning is not a handler when the failure costs a queue its data
-	// on the next boot (review-5 CRITICAL-1). Two things make refusing the right
+	// A failed marker write is fatal to this call. A warning is not a handler
+	// when the failure costs a queue its data
+	// on the next boot. Two things make refusing the right
 	// answer rather than a new availability risk:
 	//
 	//   - it costs no availability that was not already lost. This directory is
@@ -1254,9 +1238,9 @@ func (sm *SegmentManager) getOrCreateQueueSegmentsAt(queueName, dirName string) 
 	// Load existing segments before opening a new active segment
 	segments.loadFaults = segments.loadExistingSegments()
 
-	// review-4 N-7: loadFaults are drained only by RecoverFromSegments, so a
-	// QueueSegments first constructed by the 5-minute checkpoint had its
-	// classified faults collected into a slice nobody read — a fault producer
+	// loadFaults are drained only by RecoverFromSegments, so a
+	// QueueSegments first constructed by the 5-minute checkpoint would have its
+	// classified faults collected into a slice nobody reads: a fault producer
 	// with no consumer. Logging them here gives every fault a consumer without
 	// double-counting: the refusal message's artifact count still comes from
 	// takeLoadFaults, not from log lines.
@@ -1314,16 +1298,15 @@ func (qs *QueueSegments) readMessage(offset uint64) (*protocol.Message, error) {
 		currentIdx.mutex.RUnlock()
 
 		if found {
-			// The lock is held ACROSS the read, for the same reason as the
+			// The lock is held across the read, for the same reason as the
 			// sealed branch below and against a different writer: sealSegment
-			// does `file.Close(); file = readFile` on THIS SegmentFile while a
+			// does `file.Close(); file = readFile` on this SegmentFile while a
 			// reader may already hold the pointer, having released qs.mutex
 			// after the snapshot. Unsynchronized, that is a data race on
-			// currentSeg.file AND — because the Close lands first — a reader
-			// gets `file already closed`, which deliverMessage turns into a GAP
-			// SKIP: the durable message is dropped, not retried. Measured at 32
-			// readers: 8, 12 and 3 dropped reads in three 20-second runs
-			// (review-4 B-3).
+			// currentSeg.file and, because the Close lands first, a reader
+			// gets `file already closed`, which deliverMessage turns into a gap
+			// skip: the durable message is dropped, not retried. Measured at 32
+			// readers: 8, 12 and 3 dropped reads in three 20-second runs.
 			currentSeg.mutex.RLock()
 			msg, err := readSegmentMessageAt(currentSeg.file, position)
 			currentSeg.mutex.RUnlock()
@@ -1340,11 +1323,11 @@ func (qs *QueueSegments) readMessage(offset uint64) (*protocol.Message, error) {
 
 	for _, segment := range qs.sealedSegments {
 		if offset >= segment.minOffset && offset <= segment.maxOffset {
-			// The lock is held ACROSS the read, not just across the index
+			// The lock is held across the read, not just across the index
 			// lookup. compactSegment swaps segment.file and segment.index
 			// together; a reader that released the lock in between would pair a
 			// position from one layout with a handle to the other and return a
-			// different, wrong message — S-2's outcome reached by a data race
+			// different, wrong message: the failed-rename outcome reached by a data race
 			// instead of by a failed rename. It is also a plain Go data race on
 			// segment.file, which -race reports. compactSegment holds the write
 			// lock only for the swap itself, not for the rewrite.
@@ -1381,21 +1364,20 @@ func (qs *QueueSegments) sealSegment() error {
 	// (an ordering barrier, no whole-drive flush); under force_flush the full
 	// drive-cache flush. Must succeed for durability before sealing.
 	if err := segmentFsync(qs.currentSegment.file, qs.pol.withSite(siteSegmentSeal)); err != nil {
-		// A failed segment fsync barrier is counted on its own series
-		// (spec 06 §3.3).
+		// A failed segment fsync barrier is counted on its own series.
 		recordSegmentFsyncError(qs.metrics)
 		return fmt.Errorf("failed to sync segment before sealing: %w", err)
 	}
 
-	// Reopen the file read-only for sealed-segment reads BEFORE taking the
+	// Reopen the file read-only for sealed-segment reads before taking the
 	// segment lock, so no file I/O happens inside it.
 	readFile, err := os.Open(qs.currentSegment.path)
 
-	// The index copy and the handle swap happen under ONE hold of
+	// The index copy and the handle swap happen under one hold of
 	// segment.mutex, which is the lock readMessage and collectAllMessages take
 	// across their reads. Splitting them (index under the lock, Close+assign
-	// outside it) is what made a concurrent reader see a CLOSED handle and drop
-	// the message — review-4 B-3, the same shape as the compaction race one
+	// outside it) would let a concurrent reader see a closed handle and drop
+	// the message: the same shape as the compaction race one
 	// branch below, on a different lifecycle path.
 	qs.currentSegment.mutex.Lock()
 	if qs.currentIndex != nil {
@@ -1415,20 +1397,17 @@ func (qs *QueueSegments) sealSegment() error {
 	// The reopen is an optimisation, not a correctness requirement: on failure
 	// the segment stays sealed behind its original O_APPEND read-write handle,
 	// which ReadAt serves correctly, so no data is at risk and sealing must not
-	// be abandoned. But the error used to be discarded with no else, no log and
-	// no metric (review-5 MINOR-6), so a process that had hit its fd limit sealed
-	// every subsequent segment while leaking a writable handle each time and
-	// told nobody. Reported here, and NOT returned, so the distinction between
-	// "degraded" and "failed" stays honest.
+	// be abandoned. But the error must not be discarded silently: a process that
+	// hit its fd limit would seal every subsequent segment while leaking a
+	// writable handle each time and tell nobody. It is reported here, and not
+	// returned, so the distinction between "degraded" and "failed" stays honest.
 	//
-	// NOT METERED, deliberately, and not an oversight to be "restored". This
-	// used to call RecordSegmentReadError, which folds a DESCRIPTOR problem at
-	// seal time into the segment READ-error series, so an operator watching that
-	// rate would diagnose a read fault that is not happening (review-7 MINOR-7).
-	// A counter naming the real condition is worth having, but SegmentMetrics
-	// has no such method and adding one reaches server/metrics.go and a test
-	// double in a file Step 5's rebase also touches — real conflict risk for a
-	// cosmetic gain. Registered for Step 7 in .notes/loop-2/fix-5.md. Until
+	// Not metered, deliberately. Recording RecordSegmentReadError would fold a
+	// descriptor problem at seal time into the segment read-error series, so an
+	// operator watching that rate would diagnose a read fault that is not
+	// happening. A counter naming the real condition would be worth having, but
+	// SegmentMetrics has no such method and adding one reaches server/metrics.go
+	// and a test double, more churn than a cosmetic gain justifies. Until
 	// then the Error log below carries the queue, the segment path and the
 	// errno, which is the actionable half; a wrong number is worse than none.
 	if err != nil {
@@ -1469,17 +1448,17 @@ func (qs *QueueSegments) openNextSegmentLocked() error {
 // createSegmentFileLocked creates a fresh segment file and returns it with a
 // fresh index. Precondition: caller holds qs.mutex.
 //
-// WS-C C2: the number is STRICTLY MONOTONE (max of wall clock and
+// The number is strictly monotone (max of wall clock and
 // lastSegmentNum+1, and lastSegmentNum is seeded from the highest number
-// loaded at boot), so two numbers can never collide — and the file is opened
+// loaded at boot), so two numbers can never collide, and the file is opened
 // O_EXCL, so even if one somehow does (a stray file, a number minted by a
-// previous incarnation), the create FAILS instead of reopening the existing
+// previous incarnation), the create fails instead of reopening the existing
 // file in append mode with fileSize=0, which is the segment twin of the
-// stale-offset bug C1 fixed in the WAL. On an EEXIST collision the number is
+// stale-offset bug in the WAL. On an EEXIST collision the number is
 // bumped and retried, up to 16 times.
 //
-// The directory entry is made durable at creation (C4): the reliance point —
-// the first CheckpointBatch == nil that leads to a WAL unlink — always comes
+// The directory entry is made durable at creation. The reliance point,
+// the first CheckpointBatch == nil that leads to a WAL unlink, always comes
 // later, so syncing here keeps the per-checkpoint cost flat.
 func (qs *QueueSegments) createSegmentFileLocked() (*SegmentFile, *SegmentIndex, error) {
 	num := uint64(time.Now().UnixNano())
@@ -1494,7 +1473,7 @@ func (qs *QueueSegments) createSegmentFileLocked() (*SegmentFile, *SegmentIndex,
 				num++ // never reopen an existing file with fileSize=0
 				continue
 			}
-			// A failed segment create/open is a roll error (spec 06 §3.3),
+			// A failed segment create/open is a roll error,
 			// counted rather than only returned.
 			recordSegmentRollError(qs.metrics)
 			return nil, nil, fmt.Errorf("failed to open segment file: %w", err)
@@ -1519,11 +1498,11 @@ func (qs *QueueSegments) createSegmentFileLocked() (*SegmentFile, *SegmentIndex,
 // rollSegmentLocked seals the current segment and installs a fresh one as the
 // active segment. Precondition: caller holds qs.mutex.
 //
-// WS-C C2: the NEXT segment is created FIRST. On a creation failure the
-// current segment stays ACTIVE and writable (oversized; SegmentSize is a soft
-// limit). The previous shape sealed the current segment and then opened the
-// next one, so a failed open left currentSegment pointing at a sealed
-// READ-ONLY handle and every later write failed with EBADF.
+// The next segment is created first. On a creation failure the
+// current segment stays active and writable (oversized; SegmentSize is a soft
+// limit). Sealing the current segment and then opening the next would leave
+// currentSegment pointing at a sealed read-only handle after a failed open, and
+// every later write would fail with EBADF.
 func (qs *QueueSegments) rollSegmentLocked() error {
 	next, nextIdx, err := qs.createSegmentFileLocked()
 	if err != nil {
@@ -1559,35 +1538,35 @@ func (qs *QueueSegments) compactionLoop() {
 
 // tryCompaction checks if any segments need compaction.
 //
-// WHAT A PERMANENTLY UNCOMPACTABLE SEGMENT DOES, AND WHY (review-4 B-4).
-// Step 4 stopped compactSegment from silently destroying a record it could not
-// read — but the error went to `_ =` at this call site, and neither
-// deletedCount nor messageCount was reset, so the segment was re-selected on
-// every tick: 50 / 100 / 150 futile attempts at t=1/2/3s, measured, forever,
+// What a permanently uncompactable segment does, and why.
+// compactSegment no longer silently destroys a record it could not
+// read, but if the error went to `_ =` at this call site and neither
+// deletedCount nor messageCount were reset, the segment would be re-selected on
+// every tick: 50 / 100 / 150 futile attempts at t=1/2/3s, forever,
 // each one re-reading the segment and writing a temp file it then removed.
 // Converting silent corruption into an unbounded retry that also blocks the ack
 // path is not an improvement.
 //
-// The condition is now BOUNDED, OBSERVABLE and NON-BLOCKING:
+// The condition is therefore bounded, observable and non-blocking:
 //
-//   - BOUNDED: the segment is withdrawn from compaction for the lifetime of the
-//     process, so it is attempted exactly ONCE. This is safe because compaction
-//     is space reclamation ONLY — never a durability or correctness requirement
-//     — while the retry is a full read of the segment plus a temp-file write
+//   - Bounded: the segment is withdrawn from compaction for the lifetime of the
+//     process, so it is attempted exactly once. This is safe because compaction
+//     is space reclamation only, never a durability or correctness requirement,
+//     while the retry is a full read of the segment plus a temp-file write
 //     under qs.compactionMux. The cost of refusing is bounded (one segment is
 //     not reclaimed); the cost of retrying is unbounded.
-//   - OBSERVABLE: RecordSegmentCompactionFailure() is the alertable counter, and
+//   - Observable: RecordSegmentCompactionFailure() is the alertable counter, and
 //     the log line names the file and the failing record.
-//   - NOT HIDDEN FOREVER: the block is per-process, not persisted. A restart
+//   - Not hidden forever: the block is per-process, not persisted. A restart
 //     re-evaluates, and a data fault of this shape is classified FATAL by
 //     loadSegmentFile at that restart, which gates the boot unless the operator
 //     passes --unsafe-recovery. So "stop trying" cannot bury the problem.
 //
-// The block is keyed on ANY compaction failure rather than only on data faults.
+// The block is keyed on any compaction failure rather than only on data faults.
 // An environment failure (a full filesystem at temp-write time) would clear on
-// its own, so blocking is pessimistic there — but the alternative is to
+// its own, so blocking is pessimistic there, but the alternative is to
 // distinguish two classes of error by inspection and retry one of them forever,
-// which is the behaviour this finding is about. One rule, no arbitrary retry
+// which is the failure this avoids. One rule, no arbitrary retry
 // budget, and a restart is the reset.
 func (qs *QueueSegments) tryCompaction() {
 	qs.sealedMutex.RLock()
@@ -1614,7 +1593,7 @@ func (qs *QueueSegments) tryCompaction() {
 			if qs.metrics != nil {
 				qs.metrics.RecordSegmentCompactionFailure()
 			}
-			qs.logError("segment WITHDRAWN from compaction: it cannot be rewritten and will not be re-attempted until this broker restarts. No data is lost — the file is left on disk untouched — but its acked records are not reclaimed.",
+			qs.logError("segment excluded from compaction: it cannot be rewritten and will not be re-attempted until this broker restarts. No data is lost: the file is left on disk untouched, but its acked records are not reclaimed.",
 				interfaces.LogField{Key: "queue", Value: qs.queueName},
 				interfaces.LogField{Key: "segment", Value: segment.path},
 				interfaces.LogField{Key: "error", Value: err.Error()})
@@ -1662,34 +1641,30 @@ func (qs *QueueSegments) reclaimFullyAckedSegment(segment *SegmentFile) (bool, e
 
 // compactSegment rewrites a segment excluding deleted messages.
 //
-// THIS FUNCTION IS OPERATING ON THE ONLY COPY OF THE DATA. performCheckpoint
+// This function operates on the only copy of the data. performCheckpoint
 // unlinks the source WAL file once CheckpointBatch succeeds, so from that
 // instant the segment is not a cache of anything.
 //
-// FAILURE SEMANTICS, precisely (the previous blanket claim that "none of them
-// proceeds to the rename" was false for two of its own paths — review-4 N-5, and
-// it is the DOC that was wrong, not the code):
+// Failure semantics, precisely:
 //
-//   - Every failure UP TO AND INCLUDING os.Rename leaves the original file and
-//     the original index EXACTLY as they were, removes the temp file, and
+//   - Every failure up to and including os.Rename leaves the original file and
+//     the original index exactly as they were, removes the temp file, and
 //     reports. Nothing observable changed.
-//   - TWO paths return a non-nil error AFTER the rename has landed: a syncDir
+//   - Two paths return a non-nil error after the rename has landed: a syncDir
 //     failure (returned as syncErr at the very end, once the handle, index and
 //     counters have all been swapped) and a failure to reopen the replaced file.
 //     In both, the compacted file is already the segment on disk and the state
 //     left behind is internally consistent, but "compactSegment returned an
-//     error" must NOT be read as "nothing changed". tryCompaction only withdraws
+//     error" must not be read as "nothing changed". tryCompaction only withdraws
 //     the segment from future compaction on an error, which is correct either
 //     way.
 //
-// Before Step 4 the copy loop was `if err == nil { ... if werr == nil { ... } }`
-// with no else on either arm, and execution fell through to os.Rename
-// regardless: a record that could not be read (bit rot, a torn write) or could
-// not be written (a full filesystem) was silently omitted from the rewrite and
-// then destroyed by the rename, with no error returned and no log line. The
-// rename's own error was discarded too, which was worse than unreadable — the
-// OLD file was reopened and the NEW index installed over it, so every lookup
-// returned a different, wrong message.
+// The copy loop must not fall through to os.Rename when a record could not be
+// read (bit rot, a torn write) or could not be written (a full filesystem):
+// omitting it from the rewrite and then renaming would destroy it silently,
+// with no error returned and no log line. The rename's own error must not be
+// discarded either: reopening the old file with the new index installed over it
+// would make every lookup return a different, wrong message.
 func (qs *QueueSegments) compactSegment(segment *SegmentFile) error {
 	qs.compactionMux.Lock()
 	defer qs.compactionMux.Unlock()
@@ -1706,20 +1681,20 @@ func (qs *QueueSegments) compactSegment(segment *SegmentFile) error {
 	}
 	segment.mutex.RUnlock()
 
-	// DECIDE WHAT SURVIVES BEFORE TOUCHING THE FILESYSTEM.
+	// Decide what survives before touching the filesystem.
 	//
-	// bitmapMutex used to be held (RLock) across the ENTIRE copy loop's reads
-	// and writes. batchAckLoop.flush() needs bitmapMutex.Lock(), and once
-	// ackChan (cap 1000) backs up SegmentManager.Acknowledge falls through to
-	// applyAck, which also takes it — so a compaction of a large segment stalled
-	// the broker's ACK PATH for its whole duration, once a minute, and with the
-	// pre-fix unbounded retry that was permanent (review-4 B-4).
+	// Holding bitmapMutex (RLock) across the entire copy loop's reads
+	// and writes would stall the ack path: batchAckLoop.flush() needs
+	// bitmapMutex.Lock(), and once ackChan (cap 1000) backs up
+	// SegmentManager.Acknowledge falls through to applyAck, which also takes it,
+	// so a compaction of a large segment would stall the broker's ack path for its
+	// whole duration, once a minute, and an unbounded retry would make that
+	// permanent.
 	//
 	// The set of surviving offsets is a point-in-time decision, so it is taken
 	// once, with no I/O inside the lock. An ack landing during the copy is
-	// simply not applied in this round and is picked up by the next one — the
-	// same guarantee the previous code gave, since Contains() was already racing
-	// arbitrarily against concurrent applyAck calls.
+	// simply not applied in this round and is picked up by the next one;
+	// Contains() already raced arbitrarily against concurrent applyAck calls.
 	survivors := make([]uint64, 0, len(oldIndex))
 	for offset, position := range oldIndex {
 		r := (*segmentRecord)(nil)
@@ -1784,20 +1759,20 @@ func (qs *QueueSegments) compactSegment(segment *SegmentFile) error {
 		return copyErr
 	}
 
-	// Sync the new file BEFORE it can become the segment. A discarded Sync
+	// Sync the new file before it can become the segment. A discarded Sync
 	// error means the rename can publish a file whose contents are not on the
 	// platter.
 	if serr := segmentFsync(tempFile, qs.pol.withSite(siteSegmentTemp)); serr != nil {
-		// A failed segment fsync barrier is counted on its own series
-		// (spec 06 §3.3), distinct from the generic compaction-withdrawal
+		// A failed segment fsync barrier is counted on its own series,
+		// distinct from the generic compaction-withdrawal
 		// signal tryCompaction records for the enclosing error.
 		recordSegmentFsyncError(qs.metrics)
 		_ = tempFile.Close()
 		_ = os.Remove(tempPath)
 		return fmt.Errorf("segment compaction aborted: cannot fsync %s: %w", tempPath, serr)
 	}
-	// Exactly one Close on every path (it used to be closed twice: once by a
-	// defer and once explicitly, so the deferred call returned EBADF).
+	// Exactly one Close on every path (closing both in a defer and explicitly
+	// would make the deferred call return EBADF).
 	if cerr := tempFile.Close(); cerr != nil {
 		_ = os.Remove(tempPath)
 		return fmt.Errorf("segment compaction aborted: cannot close %s: %w", tempPath, cerr)
@@ -1810,14 +1785,14 @@ func (qs *QueueSegments) compactSegment(segment *SegmentFile) error {
 			tempPath, segment.path, rerr)
 	}
 
-	// A rename is not durable until the DIRECTORY entry is fsynced; without
+	// A rename is not durable until the directory entry is fsynced; without
 	// this a crash can leave the directory pointing at neither file. syncDir's
 	// own doc says so, and this is its second required site.
 	syncErr := qs.pol.withSite(siteSegmentDir).dir(qs.dataDir)
 
 	// Reopen segment file. If this fails the compacted file is already the
 	// segment on disk, but qs's in-memory handle still refers to the (now
-	// unlinked) old inode, which the OLD index describes correctly — so
+	// unlinked) old inode, which the old index describes correctly, so
 	// leaving both in place is the consistent outcome, and the next boot reads
 	// the compacted file with a freshly scanned index.
 	newFile, err := os.Open(segment.path)
@@ -1851,9 +1826,9 @@ func (qs *QueueSegments) compactSegment(segment *SegmentFile) error {
 	segment.fileSize.Store(newPosition)
 	segment.mutex.Unlock()
 
-	// Counted HERE, at the end, because the counter's name is "compactions" and
-	// an operator reads it as work that happened. At the top of the function it
-	// reported 150 compactions across 150 consecutive failures (review-4 B-4).
+	// Counted here, at the end, because the counter's name is "compactions" and
+	// an operator reads it as work that happened. Counting at the top of the
+	// function would report 150 compactions across 150 consecutive failures.
 	if qs.metrics != nil {
 		qs.metrics.RecordSegmentCompaction()
 	}
@@ -1861,10 +1836,10 @@ func (qs *QueueSegments) compactSegment(segment *SegmentFile) error {
 	return syncErr
 }
 
-// segmentQuarantineCost is the operator-facing cost of abandoning ONE segment
+// segmentQuarantineCost is the operator-facing cost of abandoning one segment
 // file. It is one string because the refusal message's claim that only the
 // listed artifacts are discarded is only true if every producer says the same
-// thing (canon rule 12).
+// thing.
 const segmentQuarantineCost = "every checkpointed durable message in this segment file is abandoned, " +
 	"including any that follow the damaged record and are themselves intact; the file is left on disk " +
 	"UNTOUCHED, and every OTHER segment and queue is still recovered"
@@ -1892,21 +1867,20 @@ func (qs *QueueSegments) loadExistingSegments() []error {
 		name := entry.Name()
 
 		// A crash between "compaction wrote its temp file" and "compaction
-		// renamed it" leaves this behind. It is a PARTIAL DUPLICATE of records
-		// the original segment still holds — the original is untouched until
-		// the rename — so removing it loses nothing, and leaving it leaked
-		// forever because nothing else ever looked at these files.
+		// renamed it" leaves this behind. It is a partial duplicate of records
+		// the original segment still holds. The original is untouched until
+		// the rename, so removing it loses nothing, and leaving it would leak
+		// forever because nothing else ever looks at these files.
 		if strings.HasSuffix(name, segmentCompactSuffix) {
 			_ = os.Remove(filepath.Join(qs.dataDir, name))
 			continue
 		}
 
-		// review-4 N-3: the Step 4 sweep deleted writeIndexToDisk and the .idx
-		// files it produced were already write-only — nothing has ever read one.
-		// But every EXISTING deployment's segment directories hold one .idx per
-		// sealed segment, and the sweep left them with no reaper, three lines
-		// away from the one it added for .compact. They are removed here, and
-		// nowhere else, so the constant lives in one place (canon rule 12).
+		// writeIndexToDisk is gone, and the .idx
+		// files it produced were write-only: nothing has ever read one.
+		// But every existing deployment's segment directories hold one .idx per
+		// sealed segment, so they need a reaper, like the one for .compact.
+		// They are removed here, and nowhere else, so the constant lives in one place.
 		if strings.HasSuffix(name, segmentLegacyIndexSuffix) {
 			_ = os.Remove(filepath.Join(qs.dataDir, name))
 			continue
@@ -1919,9 +1893,9 @@ func (qs *QueueSegments) loadExistingSegments() []error {
 		}
 
 		// A crash between atomicWriteFile's create and its rename leaves the
-		// marker's temp file behind. It is never read — the marker is only ever
-		// read at its real name — so removing it loses nothing, and leaving it
-		// would leak one per crash forever, which is exactly why the .compact
+		// marker's temp file behind. It is never read: the marker is only ever
+		// read at its real name, so removing it loses nothing, and leaving it
+		// would leak one per crash forever, which is why the .compact
 		// and .idx reapers above exist.
 		if name == segmentDirMarkerName+TempFileExtension {
 			_ = os.Remove(filepath.Join(qs.dataDir, name))
@@ -1935,10 +1909,10 @@ func (qs *QueueSegments) loadExistingSegments() []error {
 		segmentNum, perr := strconv.ParseUint(stem, 10, 64)
 		if perr != nil {
 			// openNextSegmentLocked always writes %020d, so this is corruption
-			// or operator action, never something this build produced. It used
-			// to be the one silent `continue` left in a function that raises a
-			// classified fault for every other uninterpretable artifact
-			// (review-5 MINOR-7) — and a .seg file skipped without a word is
+			// or operator action, never something this build produced. A silent
+			// `continue` here would be the one left in a function that raises a
+			// classified fault for every other uninterpretable artifact, and
+			// a .seg file skipped without a word is
 			// indistinguishable from one that was read.
 			faults = append(faults, interfaces.DegradedFault("segment-open",
 				filepath.Join(qs.dataDir, name),
@@ -1954,7 +1928,7 @@ func (qs *QueueSegments) loadExistingSegments() []error {
 		}
 		// Seed the monotone numbering with the highest loaded number so the
 		// next created segment is strictly greater even if the wall clock has
-		// stepped backwards across the restart (WS-C C2).
+		// stepped backwards across the restart.
 		if segmentNum > qs.lastSegmentNum {
 			qs.lastSegmentNum = segmentNum
 		}
@@ -1965,23 +1939,23 @@ func (qs *QueueSegments) loadExistingSegments() []error {
 
 // loadSegmentFile scans one segment file and registers it for reads.
 //
-// CLASSIFICATION. It is the WAL's (scanWALFile), applied to a tier that is
-// authoritative for exactly the same reason — and deliberately NOT the
-// derived-state policy this file used to apply:
+// Classification. It is the WAL's (scanWALFile), applied to a tier that is
+// authoritative for exactly the same reason, and deliberately not a
+// derived-state policy:
 //
 //   - interior CRC failure, or a zero region followed by data  -> FATAL
 //   - CRC failure on the last record / zero-filled tail / short
 //     read at the tail                                         -> BENIGN
 //   - the file cannot be opened or read                        -> DEGRADED
 //
-// AND IT NEVER TRUNCATES. The previous implementation used one `break` for
-// every stop reason and then did file.Truncate(pos), so a single bad record in
-// the middle physically destroyed every valid record after it, at boot, with
-// no log, no metric and no count — on the only copy of the data. Nothing
-// appends to a loaded segment (they are opened read-only and registered as
-// sealed), so the truncation bought nothing.
+// And it never truncates. Using one `break` for every stop reason and then
+// file.Truncate(pos) would physically destroy every valid record after a
+// single bad record in the middle, at boot, with no log, no metric and no
+// count, on the only copy of the data. Nothing appends to a loaded segment
+// (they are opened read-only and registered as sealed), so truncation buys
+// nothing.
 //
-// A FATAL or DEGRADED file is QUARANTINED: it is not registered, so no read
+// A FATAL or DEGRADED file is quarantined: it is not registered, so no read
 // can pair its bytes with an index, and the caller keeps scanning the rest of
 // the directory.
 func (qs *QueueSegments) loadSegmentFile(segmentNum uint64, segPath string) error {
@@ -2065,20 +2039,20 @@ func (qs *QueueSegments) loadSegmentFile(segmentNum uint64, segPath string) erro
 			if h.Sum32() != storedCRC {
 				next := pos + segmentRecordHeaderSize + int64(dataLen)
 				if !walNothingIntelligibleFollows(file, next, fileSize) {
-					return fatal(fmt.Sprintf("the record at byte offset %d failed its CRC32 check and is NOT the last record in the file — real data follows it (%d of %d bytes); this segment file cannot be interpreted",
+					return fatal(fmt.Sprintf("the record at byte offset %d failed its CRC32 check and is NOT the last record in the file; real data follows it (%d of %d bytes); this segment file cannot be interpreted",
 						pos, fileSize-next, fileSize))
 				}
 				scanFault = interfaces.BenignFault("segment-scan", segPath,
-					fmt.Sprintf("the last intelligible record in this file (byte offset %d) failed its CRC32 check and nothing but zeros follows it — a torn write; it was never fsynced, so no publisher was confirmed for it", pos))
+					fmt.Sprintf("the last intelligible record in this file (byte offset %d) failed its CRC32 check and nothing but zeros follows it; a torn write; it was never fsynced, so no publisher was confirmed for it", pos))
 				break
 			}
 		}
 
 		// Extract the offset from the v4 payload to index the record: the payload
 		// begins with [flags u16][queue u8-len][queue][offset u64], and segments
-		// write an empty queue name. A record whose CRC is VALID but whose
-		// payload cannot be located is not a torn tail — the bytes are what was
-		// written — so it is fatal rather than a silent stop.
+		// write an empty queue name. A record whose CRC is valid but whose
+		// payload cannot be located is not a torn tail: the bytes are what was
+		// written, so it is fatal rather than a silent stop.
 		if len(data) < 3 {
 			return fatal(fmt.Sprintf("the record at byte offset %d passed its CRC32 check but is too short to carry a message payload (%d bytes); this segment file cannot be interpreted", pos, len(data)))
 		}
@@ -2126,17 +2100,17 @@ func (qs *QueueSegments) loadSegmentFile(segmentNum uint64, segPath string) erro
 }
 
 // collectAllMessages returns every record this queue's segments hold, together
-// with a classified fault if any of them could not be read. A read error used
-// to be dropped on the floor (`if err == nil`), which silently abandoned a
+// with a classified fault if any of them could not be read. A read error must
+// not be dropped on the floor (`if err == nil`): that would silently abandon a
 // checkpointed durable message whose source WAL file is already unlinked.
 //
-// WS-C C8 — CROSS-SEGMENT DEDUP. Duplicates across segment files arise
+// Cross-segment dedup. Duplicates across segment files arise
 // legitimately (a partially-failed multi-queue checkpoint retries and rewrites
 // a queue that already succeeded; a crash between segment fsync and WAL unlink
 // leaves the copy plus a later re-checkpoint), so recovery collapses them by
-// (queue, )offset — the same key the in-file index and the WAL-vs-segment
-// dedup use. The NEWEST copy wins: sealed segments are visited in ascending
-// segmentNum order and the ACTIVE segment last, and a seen offset is
+// (queue, )offset, the same key the in-file index and the WAL-vs-segment
+// dedup use. The newest copy wins: sealed segments are visited in ascending
+// segmentNum order and the active segment last, and a seen offset is
 // overwritten only on a successful read (a failed read of a newer copy must
 // not erase an older readable copy). The output is sorted by offset ascending
 // so it is deterministic (the sealed map's iteration order is not).
@@ -2226,11 +2200,11 @@ func (qs *QueueSegments) collectAllMessages() ([]*RecoveryMessage, error) {
 //
 // It honours the contract StorageEngine.GetRecoverableMessages states: a
 // fatal fault is confined to the segment file that produced it, the scan
-// continues, and everything else comes back. Before Step 4 this returned
-// `result, nil` unconditionally — it swallowed its own ReadDir failure and
-// every per-segment read error — so a segment tier that had become the ONLY
-// copy of the data reported a clean "no cold data" for a directory it could
-// not read.
+// continues, and everything else comes back. It must not return
+// `result, nil` unconditionally, swallowing its own ReadDir failure and
+// every per-segment read error: a segment tier that had become the only
+// copy of the data would report a clean "no cold data" for a directory it
+// could not read.
 func (sm *SegmentManager) RecoverFromSegments() (map[string][]*RecoveryMessage, error) {
 	result := make(map[string][]*RecoveryMessage)
 	var faults []error
@@ -2248,13 +2222,13 @@ func (sm *SegmentManager) RecoverFromSegments() (map[string][]*RecoveryMessage, 
 			continue
 		}
 
-		// The directory is opened AS FOUND and attributed to its owner from its
-		// MARKER, so a directory this build would spell differently is still
-		// read rather than stranded — and, critically, a directory whose NAME
+		// The directory is opened as found and attributed to its owner from its
+		// marker, so a directory this build would spell differently is still
+		// read rather than stranded, and, critically, a directory whose name
 		// happens to look like an encoding is not decoded. A marker that exists
 		// but cannot be read is a fault, never "no marker": falling back would
 		// attribute the directory to its own name, i.e. to the wrong queue,
-		// which is exactly the silent loss review-4 B-1 measured.
+		// which is a silent loss.
 		dirPath := filepath.Join(sm.dataDir, entry.Name())
 		marker, present, merr := readSegmentDirMarker(dirPath)
 		if merr != nil {
@@ -2289,7 +2263,7 @@ func (sm *SegmentManager) RecoverFromSegments() (map[string][]*RecoveryMessage, 
 // close stops background goroutines and closes files.
 // It is idempotent: StorageEngine.Close reaches SegmentManager.Close, and a
 // deferred Close in any caller reaches it again; the second close(qs.stopChan)
-// used to panic during shutdown.
+// must not panic during shutdown.
 func (qs *QueueSegments) close() {
 	if !qs.closed.CompareAndSwap(false, true) {
 		return
@@ -2316,10 +2290,10 @@ func (qs *QueueSegments) close() {
 // Helper functions
 
 // serializeSegmentMessage serializes a message into a segment record:
-// [CRC][length][<message payload v4>]. The payload is produced by the SAME shared
+// [CRC][length][<message payload v4>]. The payload is produced by the same shared
 // codec (appendMessagePayload) the WAL uses, so a segment record and a WAL message
-// record carry byte-identical payloads and preserve the ENTIRE protocol.Message
-// (all 14 optional basic.properties, not the pre-v4 subset), including x-death
+// record carry byte-identical payloads and preserve the entire protocol.Message
+// (all 14 optional basic.properties, not a pre-v4 subset), including x-death
 // headers across compaction. Segments differ from the WAL only in the framing:
 // no per-record type tag, and the payload's queue-name field is empty (the queue
 // is known by the segment's directory).
@@ -2328,9 +2302,9 @@ func (qs *QueueSegments) close() {
 // contains a shortstr property longer than 255 bytes; the caller must not write a
 // partial record.
 func serializeSegmentMessage(message *protocol.Message, offset uint64, crcDisabled bool) ([]byte, error) {
-	// ITER5 §3.6: segments are ALWAYS inline. A message that still carries a body
-	// REFERENCE would serialize a bodyKindReference arm into a segment, where no
-	// BodyBlock exists — a permanently dangling reference. Recovery/checkpoint
+	// segments are always inline. A message that still carries a body
+	// reference would serialize a bodyKindReference arm into a segment, where no
+	// BodyBlock exists: a permanently dangling reference. Recovery/checkpoint
 	// resolves and clears BodyRef before a message ever reaches here; this guard is
 	// defense-in-depth: fail the checkpoint batch rather than persist a dangling
 	// reference (mirrors the shortstr overflow guard).
@@ -2382,7 +2356,7 @@ func readSegmentMessageAt(file *os.File, position int64) (*protocol.Message, err
 	}
 
 	// Verify CRC over [length][data]. A zero stored CRC means CRC was disabled
-	// at write time — skip verification.
+	// at write time: skip verification.
 	if storedCRC != 0 {
 		h := crc32.NewIEEE()
 		h.Write(header[4:8])
@@ -2398,7 +2372,7 @@ func readSegmentMessageAt(file *os.File, position int64) (*protocol.Message, err
 	if !ok {
 		return nil, fmt.Errorf("invalid segment data: malformed message record")
 	}
-	// ITER5 §3.6: a segment must never carry a body reference (the companion of
+	// a segment must never carry a body reference (the companion of
 	// the serializeSegmentMessage guard). Reject a 0x01 arm so a corrupt/foreign
 	// segment can never yield a message with an unresolvable BodyRef.
 	if len(msg.BodyRef) > 0 {

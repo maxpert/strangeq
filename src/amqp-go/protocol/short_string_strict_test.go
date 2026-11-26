@@ -7,10 +7,10 @@ import (
 	"testing"
 )
 
-// TestSerialize_RejectsOverlongShortString: the methods a CLIENT sends must
+// TestSerialize_RejectsOverlongShortString checks that the methods a client sends
 // fail Serialize with ErrShortStringTooLong (wrapped, naming the field) for a
 // shortstr over 255 bytes. Silent truncation would produce a frame naming a
-// DIFFERENT entity than the caller asked for.
+// different entity than the caller asked for.
 func TestSerialize_RejectsOverlongShortString(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -120,9 +120,9 @@ func TestSerialize_RejectsOverlongShortString(t *testing.T) {
 	}
 }
 
-// TestSerialize_ServerAndPropertyPathsStillClamp: server-originated methods,
-// hot paths and content-header properties keep the historical clamping
-// behaviour (tolerant clients rely on it).
+// TestSerialize_ServerAndPropertyPathsStillClamp checks that server-originated
+// methods, hot paths and content-header properties clamp overlong short strings
+// instead of failing (tolerant clients rely on it).
 func TestSerialize_ServerAndPropertyPathsStillClamp(t *testing.T) {
 	long := strings.Repeat("a", 300)
 

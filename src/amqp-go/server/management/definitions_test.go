@@ -98,7 +98,7 @@ func TestDefinitionsExport_ShapeAndSubset(t *testing.T) {
 		t.Fatalf("strangeq.subset must be true")
 	}
 	if doc.Strangeq.Atomic {
-		t.Fatalf("strangeq.atomic must be false (BOB-10 unbuilt)")
+		t.Fatalf("strangeq.atomic must be false (atomic import unbuilt)")
 	}
 	if doc.Strangeq.Product != "StrangeQ" || doc.Strangeq.Version == "" {
 		t.Fatalf("strangeq identity = %+v", doc.Strangeq)
@@ -161,7 +161,7 @@ func TestDefinitionsExport_UserSectionGated(t *testing.T) {
 		}
 	}
 	// The real broker implements the binding seam, so `bindings` must NOT be
-	// excluded (WS5 finding 5: the mirror seam is gone).
+	// excluded (the mirror seam is gone).
 	if containsStr(marker.ExcludedSections, "bindings") {
 		t.Fatalf("bindings must not be excluded with the real seam present: %v", marker.ExcludedSections)
 	}
@@ -193,11 +193,11 @@ func TestDefinitionsExport_BindingsPopulated(t *testing.T) {
 	}
 }
 
-// TestDefinitionsExport_BindingsAbsentSeam restores the absent-seam
-// definitions-layer pin: when the injected broker has no aggregate binding seam
+// TestDefinitionsExport_BindingsAbsentSeam pins the absent-seam behaviour at the
+// definitions layer: when the injected broker has no aggregate binding seam
 // (embedding UnifiedBroker does not promote ListBindings), the export degrades
 // byte-for-byte to `bindings: []` plus `excluded_sections:["bindings"]` and
-// stays 200 — it must NOT be swept up by finding 1's 503.
+// stays 200. Only a ListBindings call that fails returns 503.
 func TestDefinitionsExport_BindingsAbsentSeam(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	e.srv.Broker = noTotalsBroker{UnifiedBroker: e.srv.Broker}
@@ -221,7 +221,7 @@ func TestDefinitionsExport_BindingsAbsentSeam(t *testing.T) {
 
 // errBindingsBroker has the aggregate binding seam but its ListBindings errors.
 // currentTopology must surface that error so export/import refuse with 503
-// instead of silently planning against an empty binding set (review finding 1).
+// instead of silently planning against an empty binding set.
 type errBindingsBroker struct {
 	server.UnifiedBroker
 }
@@ -230,10 +230,10 @@ func (b errBindingsBroker) ListBindings() ([]broker.BindingView, error) {
 	return nil, errors.New("injected ListBindings failure")
 }
 
-// TestDefinitions_BindingSeamErrorRefuses503 pins review finding 1: a
-// ListBindings error must make BOTH export and import an explicit 503
-// (unavailable), matching /api/bindings, rather than a 200 over `bindings: []`
-// that can exceed MaxBindings.
+// TestDefinitions_BindingSeamErrorRefuses503 pins that a ListBindings error must
+// make BOTH export and import an explicit 503 (unavailable), matching
+// /api/bindings, rather than a 200 over `bindings: []` that can exceed
+// MaxBindings.
 func TestDefinitions_BindingSeamErrorRefuses503(t *testing.T) {
 	e := basicEnv(t, true, func(cfg *config.AMQPConfig) {
 		cfg.Management.RateLimits.DefinitionsImportSeconds = 0
@@ -363,7 +363,7 @@ func TestDefinitionsImport_UsersSkipped200(t *testing.T) {
 	if !containsName(res, res.Skipped, "permission", "bob") {
 		t.Fatalf("permissions import must be skipped with a reason: %+v", res.Skipped)
 	}
-	// The standalone user write stays 501 (BOB-6, D-2).
+	// The standalone user write stays 501.
 	standalone := e.do(http.MethodPut, "/api/users/bob", e.jsonBody(t, map[string]any{"password": "x"}), basicAuthHeader())
 	wantStatus(t, standalone, http.StatusNotImplemented)
 }
@@ -387,9 +387,9 @@ func TestDefinitionsImport_NonAtomicContinues(t *testing.T) {
 	}
 }
 
-// TestDefinitionsImport_FailedBindingCarriesIdentity pins §2.4: a FAILED
+// TestDefinitionsImport_FailedBindingCarriesIdentity pins that a FAILED
 // binding carries source/destination/destination_type/properties_key, exactly
-// like a skipped one — for the apply-error path AND the destination_type
+// like a skipped one, for the apply-error path AND the destination_type
 // validation path.
 func TestDefinitionsImport_FailedBindingCarriesIdentity(t *testing.T) {
 	e := basicEnv(t, true, nil)
@@ -416,10 +416,9 @@ func TestDefinitionsImport_FailedBindingCarriesIdentity(t *testing.T) {
 	}
 }
 
-// TestDefinitionsImport_MutableConflictFails pins §7.2 test 8 / COMPAT-022: a
-// conflicting mutable property (durable) is REFUSED, never overwritten, and is
-// reported failed with the broker's equivalence reason while the original
-// queue is unchanged.
+// TestDefinitionsImport_MutableConflictFails pins that a conflicting mutable
+// property (durable) is REFUSED, never overwritten, and is reported failed with
+// the broker's equivalence reason while the original queue is unchanged.
 func TestDefinitionsImport_MutableConflictFails(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	e.declareQueue(t, "mut-q", queueDeclareRequest{Durable: true})
@@ -516,13 +515,12 @@ func TestDefinitionsImport_CapCountsExistingQueue(t *testing.T) {
 	}
 }
 
-// TestDefinitionsImport_BindingDedupRealBroker pins the REAL binding seam
-// (WS5 review finding 5): definitions.go's currentTopology consumes the same
+// TestDefinitionsImport_BindingDedupRealBroker pins the REAL binding seam:
+// definitions.go's currentTopology consumes the same
 // broker.BindingView seam handlers_bindings.go names, so against the real
 // StorageBrokerAdapter the planner sees the live topology. Importing one
 // binding TWICE must report it `skipped`/"equivalent" the second time and
-// create nothing — the pre-seam code re-created it (the gap this test used to
-// document).
+// create nothing.
 func TestDefinitionsImport_BindingDedupRealBroker(t *testing.T) {
 	e := basicEnv(t, true, func(cfg *config.AMQPConfig) {
 		cfg.Management.RateLimits.DefinitionsImportSeconds = 0
@@ -571,7 +569,7 @@ func TestDefinitionsExport_BindingsOnRealBroker(t *testing.T) {
 	}
 }
 
-// TestDefinitionsImport_PerTargetConfigureDenied pins AUTH-016/AUTH-012: the
+// TestDefinitionsImport_PerTargetConfigureDenied pins the rule that the
 // import applies the same per-target configure gate a direct PUT does, for both
 // queues and exchanges, and declares neither.
 func TestDefinitionsImport_PerTargetConfigureDenied(t *testing.T) {
@@ -800,7 +798,7 @@ func TestDefinitionsDryRun_MatchesApply(t *testing.T) {
 	if string(dj) != string(aj) {
 		t.Fatalf("dry-run plan diverged from apply:\ndry=%s\napply=%s", dj, aj)
 	}
-	// applied and failed are disjoint (D-6), and the apply actually MUTATED the
+	// applied and failed are disjoint, and the apply actually MUTATED the
 	// topology: a no-op apply that reported success would be caught here.
 	seen := map[string]bool{}
 	for _, it := range apply.Applied {
@@ -836,7 +834,7 @@ func TestDefinitionsImport_RateLimited429(t *testing.T) {
 	wantStatus(t, importDefs(t, e, "?dry_run=true", body, nil), http.StatusTooManyRequests)
 }
 
-// TestDefinitionsImport_DefaultRateLimited429 pins the SEC-067 default: with no
+// TestDefinitionsImport_DefaultRateLimited429 pins the default: with no
 // explicit configuration, the second import by one principal is 429.
 func TestDefinitionsImport_DefaultRateLimited429(t *testing.T) {
 	e := basicEnv(t, true, nil) // DefaultConfig: definitions_import_seconds = 10
@@ -1011,7 +1009,7 @@ func TestDefinitionsImport_BindingAuthz(t *testing.T) {
 	if !containsName(res, res.Failed, "binding", "bad-q") {
 		t.Fatalf("a binding to an unconfigurable target must be failed: %+v", res.Failed)
 	}
-	// The authz-denied failure must still carry the binding identity (§2.4).
+	// The authz-denied failure must still carry the binding identity.
 	denied := res.Failed[0]
 	if denied.Type != "binding" || denied.Source != "ok-ex" || denied.Destination != "bad-q" ||
 		denied.DestinationType != "queue" || denied.PropertiesKey != "k" {
@@ -1028,7 +1026,7 @@ func TestDefinitionsExportImport_RoundTrip(t *testing.T) {
 	src.declareQueue(t, "rt-q", queueDeclareRequest{Durable: true})
 	wantStatus(t, src.bindQueue(t, "rt-ex", "rt-q", "rk", nil), http.StatusCreated)
 	body := src.do(http.MethodGet, "/api/definitions", nil, basicAuthHeader()).Body.Bytes()
-	// The export must carry the real binding (WS5 finding 5), not an excluded
+	// The export must carry the real binding, not an excluded
 	// empty section.
 	var srcDoc definitionsExport
 	if err := json.Unmarshal(body, &srcDoc); err != nil {

@@ -137,6 +137,9 @@ func TestJournalRangeSyncPreservesDirtyPrefixAndFallback(t *testing.T) {
 			"an empty barrier must still sync an earlier dirty frame")
 		appendBody("durable E", true)
 		require.Equal(t, []string{"write", "write", "sync", "range", "write", "sync", "range"}, file.calls)
+		stats := writer.stats.snapshot()
+		require.Equal(t, uint64(5), stats.Frames, "the empty barriers write no frame")
+		require.Equal(t, uint64(4), stats.Syncs, "two range writes and two explicit syncs")
 
 		data := file.bytes()
 		var bodies []string

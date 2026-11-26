@@ -51,7 +51,6 @@ func writeRootTestAuthFile(t *testing.T, path string) {
 	}
 }
 
-// TestAuthenticationPLAIN tests PLAIN mechanism authentication
 func TestAuthenticationPLAIN(t *testing.T) {
 	authFile := filepath.Join(t.TempDir(), "test_auth_plain.json")
 	writeRootTestAuthFile(t, authFile)
@@ -117,7 +116,6 @@ func TestAuthenticationPLAIN(t *testing.T) {
 	})
 }
 
-// TestAuthenticationANONYMOUS tests ANONYMOUS mechanism authentication
 func TestAuthenticationANONYMOUS(t *testing.T) {
 	authFile := filepath.Join(t.TempDir(), "test_auth_anon.json")
 	writeRootTestAuthFile(t, authFile)
@@ -126,11 +124,9 @@ func TestAuthenticationANONYMOUS(t *testing.T) {
 	cfg.Network.Address = ":15673"
 	cfg.Storage.Path = t.TempDir()
 	cfg.Security.AuthenticationEnabled = true
-	// Name the auth file the test actually wrote. This used to be omitted and
-	// the omission was invisible: the config was handed to server.NewServer,
-	// which discarded it, so Security.AuthenticationFilePath kept its default
-	// of "./auth.json" and nothing ever read it. Building from this config for
-	// real makes the builder construct the authenticator itself, exactly as
+	// Name the auth file the test wrote. Without it the path stays at the
+	// default "./auth.json" and nothing reads the test's file. Building from this
+	// config makes the builder construct the authenticator itself, exactly as
 	// production does, and it refuses to bring up an auth-enabled server whose
 	// auth file does not exist.
 	cfg.Security.AuthenticationFilePath = authFile

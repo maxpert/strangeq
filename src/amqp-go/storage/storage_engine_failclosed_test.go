@@ -11,10 +11,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestNewStorageEngine_FailsWhenWALDirUnwritable verifies that the constructor
+// TestNewStorageEngine_FailsWhenWALDirUnwritable checks that the constructor
 // returns an error (not a silently degraded *StorageEngine) when WAL construction
-// fails due to a disk/permission error. Before the fix, the error was discarded and
-// the constructor returned a fully-constructed storage with wal=nil.
+// fails due to a disk/permission error. Discarding the error would return a
+// fully-constructed storage with wal=nil.
 func TestNewStorageEngine_FailsWhenWALDirUnwritable(t *testing.T) {
 	tmpDir := t.TempDir()
 
@@ -29,7 +29,7 @@ func TestNewStorageEngine_FailsWhenWALDirUnwritable(t *testing.T) {
 	assert.Contains(t, err.Error(), "WAL")
 }
 
-// TestNewStorageEngine_FailsWhenMetadataDirUnwritable verifies that metadata
+// TestNewStorageEngine_FailsWhenMetadataDirUnwritable checks that metadata
 // store construction failure is also fatal.
 func TestNewStorageEngine_FailsWhenMetadataDirUnwritable(t *testing.T) {
 	tmpDir := t.TempDir()
@@ -44,7 +44,7 @@ func TestNewStorageEngine_FailsWhenMetadataDirUnwritable(t *testing.T) {
 	assert.Contains(t, err.Error(), "metadata")
 }
 
-// TestNewStorageEngine_SucceedsOnValidDir verifies the happy path still works.
+// TestNewStorageEngine_SucceedsOnValidDir checks the happy path still works.
 func TestNewStorageEngine_SucceedsOnValidDir(t *testing.T) {
 	tmpDir := t.TempDir()
 
@@ -57,7 +57,7 @@ func TestNewStorageEngine_SucceedsOnValidDir(t *testing.T) {
 	_ = ds.Close()
 }
 
-// TestStoreMessage_DurableWithoutWAL_ReturnsError verifies the defense-in-depth
+// TestStoreMessage_DurableWithoutWAL_ReturnsError checks the defense-in-depth
 // check: even if a StorageEngine somehow has wal==nil, a durable (DeliveryMode=2)
 // publish is rejected with an explicit error rather than silently stored in-memory only.
 func TestStoreMessage_DurableWithoutWAL_ReturnsError(t *testing.T) {
@@ -80,8 +80,8 @@ func TestStoreMessage_DurableWithoutWAL_ReturnsError(t *testing.T) {
 	assert.Contains(t, err.Error(), "WAL unavailable")
 }
 
-// TestStoreMessage_TransientWithoutWAL_StillWorks verifies that transient (non-durable)
-// messages can still be stored when WAL is nil — only durable messages are rejected.
+// TestStoreMessage_TransientWithoutWAL_StillWorks checks that transient (non-durable)
+// messages can still be stored when WAL is nil; only durable messages are rejected.
 func TestStoreMessage_TransientWithoutWAL_StillWorks(t *testing.T) {
 	ds := &StorageEngine{
 		hot:          newHotCache(16*1024*1024, 256*1024*1024),

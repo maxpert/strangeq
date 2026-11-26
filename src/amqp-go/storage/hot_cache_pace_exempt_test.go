@@ -1,23 +1,23 @@
 package storage
 
-// FIX 2 — THE BARRIER-MODE PACING EXEMPTION (2026-11-07).
+// The barrier-mode pacing exemption.
 //
 // In crash_model: barrier every admitted body sits in the hot cache for its
 // durability wait (batch fill + fence + completion) before it can be delivered.
-// Charging those NOT-YET-DURABLE bytes against the 64 MiB pace budget made the
-// publisher park on bytes the deliverable backlog could have used (measured:
+// Charging those not-yet-durable bytes against the 64 MiB pace budget would make
+// the publisher park on bytes the deliverable backlog could have used (measured:
 // 6.9-8.9 s of park per 30 s window vs 3.6-4.8 s at fsync:false).
 //
-// The fix exempts, in barrier mode ONLY, up to queueBytes/8 of a queue's
-// not-yet-durable bytes from BOTH the admission budget and the pace gate. With
+// So, in barrier mode only, up to queueBytes/8 of a queue's not-yet-durable
+// bytes are exempt from both the admission budget and the pace gate. With
 // storage.fsync disabled (no barrier at all) and under crash_model: force_flush
-// (the pace gate is not wired there) the exemption is OFF and the charging is
-// byte-identical to before.
+// (the pace gate is not wired there) the exemption is off and charging uses the
+// plain raw resident bytes.
 //
-// The RED assertions are the ones that change: while every resident byte is
-// not-yet-durable and the resident set is within one message of the budget, the
-// gate must NOT arm -- before the fix it armed, because the raw resident bytes
-// already exceeded budget-charge.
+// The key assertions: while every resident byte is not-yet-durable and the
+// resident set is within one message of the budget, the gate must not arm.
+// Without the exemption it would arm, because the raw resident bytes already
+// exceed budget-charge.
 
 import (
 	"bytes"
@@ -58,8 +58,8 @@ func newPaceExemptStorage(t *testing.T, budget int64, syncDisabled bool, crashMo
 
 // TestBarrierPaceExemption_NotYetDurableBytesAreNotCharged is the deterministic
 // arithmetic: with a budget of exactly ten messages' charge and a cap of
-// budget/8, ten NOT-YET-DURABLE bodies fill the budget yet the gate stays nil
-// (RED before the fix: resident+charge already exceeds the budget), the eleventh
+// budget/8, ten not-yet-durable bodies fill the budget yet the gate stays nil
+// (without the exemption, resident+charge already exceeds the budget), the eleventh
 // is still admitted (the exemption lets the cache hold budget + up to cap), and
 // the gate arms only when the exempt pending bytes exceed the cap. Marking the
 // entries durable (the fence returning) removes the exemption and the gate arms
@@ -87,8 +87,8 @@ func TestBarrierPaceExemption_NotYetDurableBytesAreNotCharged(t *testing.T) {
 	require.Equal(t, int64(fill*charge)-capBytes, ds.hot.paceEffectiveResident(queue),
 		"the gate must see resident minus the capped pending-durable exemption")
 
-	// RED BEFORE THE FIX: raw resident + charge already exceeds the budget, so
-	// the old gate armed here. With the exemption it must NOT.
+	// Raw resident + charge already exceeds the budget, so a gate without the
+	// exemption would arm here. With the exemption it must NOT.
 	require.Nil(t, ds.HotCachePaceGate(queue, exemptMsg(queue, 999)),
 		"the pace gate must not arm while every resident body is still awaiting its fence")
 
@@ -101,7 +101,7 @@ func TestBarrierPaceExemption_NotYetDurableBytesAreNotCharged(t *testing.T) {
 	require.Greater(t, ds.HotCacheResidentBytes(queue), int64(fill*charge),
 		"the exemption lets the resident set rise above the raw budget")
 
-	// The gate ARMS once the pending-durable bytes exceed the cap (the excess
+	// The gate arms once the pending-durable bytes exceed the cap (the excess
 	// counts again, bounding the extra memory and the exposure to bytes that
 	// will land cold).
 	require.NotNil(t, ds.HotCachePaceGate(queue, exemptMsg(queue, 1000)),
@@ -125,12 +125,12 @@ func TestBarrierPaceExemption_NotYetDurableBytesAreNotCharged(t *testing.T) {
 }
 
 // TestBarrierPaceExemption_DurableAdmissionDoesNotEvictPending pins that the
-// EVICTING admission (Put) honours the same exemption: a queue that is over the
+// evicting admission (Put) honours the same exemption: a queue that is over the
 // raw budget only because of its not-yet-durable bodies must not evict a
-// DELIVERABLE entry to make room for a durable admission. This matters on the
+// deliverable entry to make room for a durable admission. This matters on the
 // shared-body fan-out path (StoreSharedAsync's completion admits with Put), where
 // the raw rule would evict roughly cap/charge deliverable bodies on every
-// completion. RED before the fix: the raw condition evicts the oldest resident.
+// completion. Without the exemption the raw condition evicts the oldest resident.
 func TestBarrierPaceExemption_DurableAdmissionDoesNotEvictPending(t *testing.T) {
 	const queue = "pex-put-q"
 	charge := cacheCharge(queue, exemptMsg(queue, 1))
@@ -147,7 +147,7 @@ func TestBarrierPaceExemption_DurableAdmissionDoesNotEvictPending(t *testing.T) 
 	require.Equal(t, int64(fill*charge), ds.HotCacheResidentBytes(queue))
 
 	// A durable admission of one more message: the exemption leaves room for it
-	// (budget - cap + charge <= budget), so it must NOT evict anything.
+	// (budget - cap + charge <= budget), so it must not evict anything.
 	require.True(t, ds.hot.Put(queue, exemptMsg(queue, 100), true),
 		"the durable admission must succeed")
 	for _, tag := range tags {
@@ -182,7 +182,7 @@ func TestBarrierPaceExemption_RealWritePathAdmitsNonDurable(t *testing.T) {
 	t.Cleanup(func() { doRelease(); restoreFsync() })
 
 	// Pin first-batch membership: hold the stager on its first staged record
-	// until all `fill` requests are queued, so they commit in ONE batch.
+	// until all `fill` requests are queued, so they commit in one batch.
 	stageRelease := make(chan struct{})
 	var stageOnce, stageRelOnce sync.Once
 	doStageRelease := func() { stageRelOnce.Do(func() { close(stageRelease) }) }
@@ -211,8 +211,8 @@ func TestBarrierPaceExemption_RealWritePathAdmitsNonDurable(t *testing.T) {
 	require.Equal(t, int64(fill*charge), ds.HotCacheResidentBytes(queue),
 		"the batch's bodies must all be resident and NOT yet durable")
 
-	// RED BEFORE THE FIX: resident+charge exceeds the budget, so the old gate
-	// armed even though every byte is still awaiting its fence.
+	// Resident+charge exceeds the budget, so a gate without the exemption would
+	// arm even though every byte is still awaiting its fence.
 	require.Nil(t, ds.HotCachePaceGate(queue, exemptMsg(queue, 500)),
 		"a publisher must not be parked on bodies that are not yet durable")
 
@@ -224,7 +224,7 @@ func TestBarrierPaceExemption_RealWritePathAdmitsNonDurable(t *testing.T) {
 		"once the entries are durable the gate arms on the raw resident bytes")
 }
 
-// TestPaceChargingUnchanged_ForceFlush pins that the exemption is OFF under
+// TestPaceChargingUnchanged_ForceFlush pins that the exemption is off under
 // crash_model: force_flush: the same non-durable admission arms the gate
 // exactly where it did before.
 func TestPaceChargingUnchanged_ForceFlush(t *testing.T) {
@@ -247,9 +247,9 @@ func TestPaceChargingUnchanged_ForceFlush(t *testing.T) {
 		"force_flush charging must be byte-identical: the gate arms at the budget as before")
 }
 
-// TestPaceChargingUnchanged_SyncDisabled pins that the exemption is OFF with
+// TestPaceChargingUnchanged_SyncDisabled pins that the exemption is off with
 // storage.fsync disabled (no WAL barrier at all), so the nofsync pace charging
-// is byte-identical to before.
+// uses the plain raw resident bytes.
 func TestPaceChargingUnchanged_SyncDisabled(t *testing.T) {
 	const queue = "pex-nofsync-q"
 	charge := cacheCharge(queue, exemptMsg(queue, 1))

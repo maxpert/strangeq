@@ -13,33 +13,31 @@ import (
 	"github.com/maxpert/amqp-go/interfaces"
 )
 
-// fdatasyncFile makes f's data durable on macOS by issuing fcntl(F_FULLFSYNC) —
-// the same barrier os.File.Sync issues — through golang.org/x/sys/unix.
+// fdatasyncFile makes f's data durable on macOS by issuing fcntl(F_FULLFSYNC),
+// the same barrier os.File.Sync issues, but through golang.org/x/sys/unix.
 //
-// DO NOT "SIMPLIFY" THIS BACK TO f.Sync(). It looks equivalent and is not.
+// Do not "simplify" this back to f.Sync(). It looks equivalent and is not.
 // os.File.Sync on darwin reaches F_FULLFSYNC through
 // internal/poll.(*FD).Fsync -> internal/syscall/unix.Fcntl -> runtime.fcntl,
-// which is a bare libcCall with NO entersyscall. That is the observable,
-// verifiable fact on THIS Go toolchain: the built storage.test binary's
+// which is a bare libcCall with no entersyscall. That is the observable,
+// verifiable fact on this Go toolchain: the built storage.test binary's
 // internal/syscall/unix.Fcntl disassembles to a CALL runtime.libcCall with no
 // entersyscall anywhere on the path (contrast x/sys/unix.FcntlInt ->
 // syscall.syscall -> runtime.entersyscall), and the stored STW trace confirms
 // the consequence. A goroutine inside runtime.fcntl therefore stays _Grunning
-// and KEEPS ITS P for the whole flush — 5–20 ms on an APFS SSD, seconds when
-// the device stalls — it cannot be preempted (the SIGURG lands in libc, not at
+// and keeps its P for the whole flush: 5-20 ms on an APFS SSD, seconds when
+// the device stalls. It cannot be preempted (the SIGURG lands in libc, not at
 // a Go safe point), and stopTheWorldWithSema / gcMarkDone block on that P.
-// Measured on the F3 fsync benchmark cell: 22.5 % of wall time
+// Measured on a durable-publish fsync benchmark: 22.5 % of wall time
 // stopped-the-world, with 149 of 151 long STWs ending within 30 µs of the
 // committer's F_FULLFSYNC returning.
 //
-// VERSION HISTORY (context only, NOT load-bearing): this linkname has been in
-// place at least since Go 1.21. Whether Go 1.20's syscall.fcntl entered the
-// syscall cannot be verified from this checkout, and nothing below depends on
-// it — the fix rests only on the current toolchain's observed behaviour above.
+// This workaround relies only on the observed behaviour of the current
+// toolchain described above.
 //
 // x/sys/unix.FcntlInt goes through syscall.syscall, which calls entersyscall:
 // the P is handed off, sysmon can retake it, and STW proceeds while the flush
-// runs. The fcntl itself — and therefore the durability barrier — is identical.
+// runs. The fcntl itself, and therefore the durability barrier, is identical.
 //
 // EINTR is retried and ENOTSUP falls back to fsync(2), mirroring
 // internal/poll.(*FD).Fsync on darwin (see Go issue #64215).
@@ -65,10 +63,10 @@ func fdatasyncFileSite(f *os.File, site string) error {
 	return syncErr
 }
 
-// fsyncFcntl issues fcntl(fd, cmd) — the raw ordered-sync command behind both
+// fsyncFcntl issues fcntl(fd, cmd): the raw ordered-sync command behind both
 // the confirm fence (F_BARRIERFSYNC) and the full flush (F_FULLFSYNC). It goes
-// through the walSyncCmdHook seam when one is installed (TEST-ONLY: the
-// site-pin tests record WHICH command each durability site issues), and through
+// through the walSyncCmdHook seam when one is installed (test-only: the
+// site-pin tests record which command each durability site issues), and through
 // x/sys/unix otherwise. The entersyscall/preemptibility rationale on
 // fdatasyncFile above applies identically to both commands.
 func fsyncFcntl(fd uintptr, cmd int) error {
@@ -82,12 +80,12 @@ func fsyncFcntl(fd uintptr, cmd int) error {
 // fullFsyncFD issues F_FULLFSYNC on fd, retrying EINTR and falling back to
 // fsync(2) on ENOTSUP exactly like the standard library's darwin Fsync.
 //
-// IT IS THE SINGLE FULL-FLUSH CHOKE POINT: every darwin F_FULLFSYNC this
+// It is the single full-flush choke point: every darwin F_FULLFSYNC this
 // process issues goes through here, so the amqp_wal_full_flush_total{site}
 // counter cannot be escaped by a site that forgets to count. The count is
 // incremented only when the F_FULLFSYNC step actually succeeded (whether the
 // real fcntl ran or a test's sync-cmd hook substituted for it); the ENOTSUP
-// fallback is a plain fsync, NOT a drive-cache flush, so it is not counted.
+// fallback is a plain fsync, not a drive-cache flush, so it is not counted.
 func fullFsyncFD(fd uintptr, site string) error {
 	for {
 		err := fsyncFcntl(fd, unix.F_FULLFSYNC)
@@ -129,8 +127,8 @@ func barrierSyncFileSite(f *os.File, site string) error {
 }
 
 // barrierFsyncFD issues F_BARRIERFSYNC on fd, retrying EINTR. On EINVAL,
-// ENOSYS or ENOTSUP — the drive/kernel does not implement the barrier — it
-// FALLS BACK TO F_FULLFSYNC (fullFsyncFD), NEVER to plain fsync: plain fsync
+// ENOSYS or ENOTSUP (the drive or kernel does not implement the barrier) it
+// falls back to F_FULLFSYNC (fullFsyncFD), never to plain fsync: plain fsync
 // keeps the data but drops the ordering barrier, so it is weaker than the
 // documented contract. F_FULLFSYNC is strictly stronger than the requested
 // primitive, so the fallback is always safe. One WARN is emitted (if a logger
@@ -163,11 +161,11 @@ func barrierFsyncFD(fd uintptr, site string) error {
 	}
 }
 
-// barrierDirFsyncFD issues F_BARRIERFSYNC on a DIRECTORY fd. It is the directory
+// barrierDirFsyncFD issues F_BARRIERFSYNC on a directory fd. It is the directory
 // analogue of barrierFsyncFD, with one deliberate difference: on EINVAL/ENOSYS/
-// ENOTSUP it falls back to a PLAIN fsync(2), NEVER to F_FULLFSYNC. A full-flush
-// fallback here would silently reintroduce the 100–300 ms whole-drive-cache
-// drain per roll that IS the bug this design removes. The next file barrier
+// ENOTSUP it falls back to a plain fsync(2), never to F_FULLFSYNC. A full-flush
+// fallback here would silently reintroduce the 100-300 ms whole-drive-cache
+// drain per roll, which is the cost this design removes. The next file barrier
 // (cmd 85) orders the directory's metadata I/O before later writes, so plain
 // fsync followed by a fence gives the required order.
 func barrierDirFsyncFD(fd uintptr) error {
@@ -225,12 +223,12 @@ func barrierDirSyncFile(f *os.File) error {
 var barrierFallbackWarned atomic.Bool
 
 // ConfirmFenceOrdersOnly reports whether the crash_model: barrier confirm
-// primitive is a genuine ORDERING-ONLY fence — an fsync to the drive plus an
-// ordering barrier, WITHOUT a drive write-cache flush. On darwin it is
-// fcntl(F_BARRIERFSYNC), so it is true: the fence does NOT pay the ~16 ms
+// primitive is a genuine ordering-only fence: an fsync to the drive plus an
+// ordering barrier, without a drive write-cache flush. On darwin it is
+// fcntl(F_BARRIERFSYNC), so it is true: the fence does not pay the ~16 ms
 // full-flush cost that made the hot-cache publisher pace gate a loss (see
-// broker.NewStorageBroker). On Linux and every other platform the barrier IS
-// fdatasync/os.File.Sync — a full flush — so the value is false there and the
+// broker.NewStorageBroker). On Linux and every other platform the barrier is
+// fdatasync/os.File.Sync, a full flush, so the value is false there and the
 // original rationale still holds. Build-tagged so exactly one definition
 // exists per platform.
 const ConfirmFenceOrdersOnly = true

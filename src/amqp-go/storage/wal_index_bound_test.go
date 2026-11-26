@@ -1,39 +1,38 @@
 package storage
 
-// The WAL index must be BOUNDED BY THE IN-FLIGHT SET, not by the number of
+// The WAL index must be bounded by the in-flight set, not by the number of
 // messages ever published.
 //
-// THE MEASURED DEFECT THIS FILE EXISTS TO CLOSE. The segstore WAL tier keeps
-// two index maps:
+// The segstore WAL tier keeps two index maps:
 //
 //	qw.offsetIndex  map[recordKey]*segmentRecord              (the newest copy)
 //	qw.recordCopies map[recordKey][]*segmentRecord             (every copy)
 //
-// A record was removed from them ONLY when its whole WAL FILE was reclaimed,
-// and the reclaim sweep runs on the cleanup tick (default 300000 ms = five
-// minutes) while a 64 MiB WAL file at F4 rolls about 28 times per SECOND. So
-// the maps grew without bound: 861,000 live records (~316 bytes each, ~260 MB)
-// after a 30 s window, all of them ALREADY ACKNOWLEDGED. Because Go's GC
-// targets twice the live heap, that ~260 MB became ~520 MB of RSS: the new
-// build's F4 peak RSS was 2236 MB against the old build's 1029 MB and
-// RabbitMQ Classic's 1628 MB.
+// If a record left them only when its whole WAL file was reclaimed, the maps
+// would grow without bound: the reclaim sweep runs on the cleanup tick (default
+// 300000 ms = five minutes) while a 64 MiB WAL file rolls about 28 times per
+// second. Measured, that is 861,000 live records (~316 bytes each, ~260 MB)
+// after a 30 s window, all of them already acknowledged. Because Go's GC
+// targets twice the live heap, that ~260 MB becomes ~520 MB of RSS (peak RSS
+// 2236 MB against 1029 MB without the unbounded growth, and RabbitMQ Classic's
+// 1628 MB).
 //
-// It was also a throughput defect: the index was written on the hot publish
-// path under a lock, so every publish paid an insert into two ever-growing
-// maps (plus the rehash and the GC pressure that came with them).
+// It would also be a throughput cost: the index is written on the hot publish
+// path under a lock, so every publish would pay an insert into two ever-growing
+// maps (plus the rehash and the GC pressure that come with them).
 //
-// THE FIX. A settled (acknowledged) record leaves the index EAGERLY. What
-// stays is the set of records that are NOT yet acknowledged, so the index is
-// bounded by the in-flight set instead of by the total ever published.
+// So a settled (acknowledged) record leaves the index eagerly. What stays is
+// the set of records that are not yet acknowledged, so the index is bounded by
+// the in-flight set instead of by the total ever published.
 //
-// THE INVARIANT THESE TESTS PIN:
+// The invariant these tests pin:
 //
-//   - BEFORE the acknowledgements, the index holds every published record
+//   - Before the acknowledgements, the index holds every published record
 //     (otherwise the bound below would be vacuous);
-//   - AFTER every record is acknowledged, the index holds O(1) records;
-//   - the acknowledgement STATE survives the record's removal: it lives in
+//   - after every record is acknowledged, the index holds O(1) records;
+//   - the acknowledgement state survives the record's removal: it lives in
 //     the queue-scoped roaring64 bitmap, not in the dropped record;
-//   - an acknowledged tag is NEVER resurrected by an older physical copy that
+//   - an acknowledged tag is never resurrected by an older physical copy that
 //     is still on disk;
 //   - the reclaim sweep still unlinks a fully acknowledged file;
 //   - the compaction still rewrites a file with exactly the unacknowledged
@@ -54,7 +53,7 @@ import (
 )
 
 // walIndexBoundConfig is the config these fixtures use: the background
-// maintenance intervals are long enough that NOTHING removes a record from the
+// maintenance intervals are long enough that nothing removes a record from the
 // index behind the test's back, so every removal the test observes is the one
 // it caused.
 func walIndexBoundConfig() WALConfig {
@@ -68,13 +67,13 @@ func walIndexBoundConfig() WALConfig {
 // published keys in the newest-copy map, and the number of physical copies in
 // the complete-copy map.
 //
-// It reads the REAL maps under the index lock, so the bound it reports is the
+// It reads the real maps under the index lock, so the bound it reports is the
 // bound the production code actually maintains.
 func walIndexCounts(qw *QueueWAL) (indexed int, copies int) {
-	// THE INDEX IS SHARDED, so the counts are the SUM over every shard.
+	// The index is sharded, so the counts are the sum over every shard.
 	//
-	// What this test pins is the bound of the GLOBAL index -- the maps that
-	// hold every published key -- and not the bound of one shard: a bound
+	// What this test pins is the bound of the global index (the maps that
+	// hold every published key) and not the bound of one shard: a bound
 	// measured on a single shard would be satisfied by an index that holds
 	// every record of the other 63 shards.
 	for i := range qw.indexShards {
@@ -92,10 +91,10 @@ func walIndexCounts(qw *QueueWAL) (indexed int, copies int) {
 // TestWALIndexBound_AcknowledgedRecordsLeaveTheIndex is the headline bound.
 //
 // 20,000 messages are published through the WAL and every one of them is
-// acknowledged. The index must then hold O(1) records -- not 20,000.
+// acknowledged. The index must then hold O(1) records, not 20,000.
 //
 // The "before" half is what makes the "after" half evidence: the index really
-// did hold all 20,000 records while they were unacknowledged, so the bound is
+// holds all 20,000 records while they are unacknowledged, so the bound is
 // a property of the acknowledgement path and not of a fixture that never
 // indexed anything.
 func TestWALIndexBound_AcknowledgedRecordsLeaveTheIndex(t *testing.T) {
@@ -107,7 +106,7 @@ func TestWALIndexBound_AcknowledgedRecordsLeaveTheIndex(t *testing.T) {
 	const queue = "bound-q"
 	const total = 20000
 
-	// Publish through the ASYNC path so the group commit can batch the
+	// Publish through the async path so the group commit can batch the
 	// publishes: 20,000 synchronous fsyncs would test the disk, not the index.
 	var durable atomic.Int64
 	var writeErr atomic.Value
@@ -152,7 +151,7 @@ func TestWALIndexBound_AcknowledgedRecordsLeaveTheIndex(t *testing.T) {
 }
 
 // TestWALIndexBound_AckStateLivesInTheBitmap proves the acknowledgement
-// STATE does not live in the record the eager removal drops.
+// state does not live in the record the eager removal drops.
 //
 // The ack state is a queue-scoped roaring64 bitmap (ackBitmaps), which is
 // independent of the physical index. So dropping the record must not drop the
@@ -190,17 +189,17 @@ func TestWALIndexBound_AckStateLivesInTheBitmap(t *testing.T) {
 }
 
 // TestWALIndexBound_AcknowledgedTagIsNotResurrectedByAnOlderCopy pins the
-// CRITICAL semantic of the eager removal.
+// critical semantic of the eager removal.
 //
-// The same (queue, tag) is written TWICE, into two different WAL files, so the
+// The same (queue, tag) is written twice, into two different WAL files, so the
 // older physical copy is still on disk when the acknowledgement lands. The
-// removal of the settled record must NOT re-point the tag at that older copy:
+// removal of the settled record must not re-point the tag at that older copy:
 // re-delivering a message the client already acknowledged is worse than
 // leaking a record.
 //
 // So, after the acknowledgement:
 //
-//   - the tag has NO index entry at all (neither the settled copy nor the
+//   - the tag has no index entry at all (neither the settled copy nor the
 //     older one);
 //   - recovery does not serve it;
 //   - the storage read path reports it as not found.
@@ -216,7 +215,7 @@ func TestWALIndexBound_AcknowledgedTagIsNotResurrectedByAnOlderCopy(t *testing.T
 	ds.getOrCreateQueueHot(queue)
 	wm := ds.wal
 
-	// The OLD copy, in a file of its own.
+	// The old copy, in a file of its own.
 	require.NoError(t, wm.Write(queue, &protocol.Message{
 		RoutingKey:   queue,
 		Body:         []byte("OLD"),
@@ -225,7 +224,7 @@ func TestWALIndexBound_AcknowledgedTagIsNotResurrectedByAnOlderCopy(t *testing.T
 	}, tag))
 	_, oldPath := rollSegstoreReclaimWAL(t, wm)
 
-	// The NEW copy, in the next file.
+	// The new copy, in the next file.
 	require.NoError(t, wm.Write(queue, &protocol.Message{
 		RoutingKey:   queue,
 		Body:         []byte("NEW"),
@@ -242,7 +241,7 @@ func TestWALIndexBound_AcknowledgedTagIsNotResurrectedByAnOlderCopy(t *testing.T
 	require.Equal(t, 2, copies, "PREMISE BROKEN: the fixture must hold two physical copies of the tag")
 	require.NotEqual(t, oldPath, newPath, "PREMISE BROKEN: both copies landed in the same file")
 
-	// THE ACTION.
+	// The action.
 	wm.Acknowledge(queue, tag)
 
 	_, indexed := walIndexEntry(qw, key)
@@ -250,7 +249,7 @@ func TestWALIndexBound_AcknowledgedTagIsNotResurrectedByAnOlderCopy(t *testing.T
 		"an acknowledged tag must have NO index entry: re-pointing it at the older physical copy "+
 			"would re-deliver a message the client already acknowledged")
 
-	// RECOVERY must not serve it.
+	// Recovery must not serve it.
 	recovered, err := wm.RecoverFromWAL()
 	require.NoError(t, err)
 	for _, rm := range recovered {
@@ -259,12 +258,12 @@ func TestWALIndexBound_AcknowledgedTagIsNotResurrectedByAnOlderCopy(t *testing.T
 				"recovery must not treat its presence as evidence that it was never acknowledged")
 	}
 
-	// THE STORAGE READ PATH must report it as not found.
+	// The storage read path must report it as not found.
 	_, err = ds.GetMessage(queue, tag)
 	require.ErrorIs(t, err, interfaces.ErrMessageNotFound,
 		"an acknowledged tag must not be readable")
 
-	// The bytes are still on disk: the removal is an INDEX removal, not a
+	// The bytes are still on disk: the removal is an index removal, not a
 	// deletion of durable data.
 	for _, p := range []string{oldPath, newPath} {
 		_, statErr := os.Stat(p)
@@ -309,13 +308,13 @@ func TestWALIndexBound_ReclaimUnlinksTheFileAndLeavesTheIndexEmpty(t *testing.T)
 	require.Zero(t, copies, "the reclaim sweep must leave the copy map empty")
 }
 
-// TestWALIndexBound_CompactionKeepsExactlyTheUnacknowledgedRecords proves the
-// compaction still produces a CORRECT file after the eager removal.
+// TestWALIndexBound_CompactionKeepsExactlyTheUnacknowledgedRecords checks that
+// the compaction produces a correct file after the eager removal.
 //
 // The compaction enumerates the inventory's records and separates the live
 // ones from the acknowledged ones. With the eager removal the acknowledged
-// ones are gone from the inventory ALREADY, so the rewrite must carry over
-// exactly the unacknowledged records -- and each of them must still be
+// ones are gone from the inventory already, so the rewrite must carry over
+// exactly the unacknowledged records, and each of them must still be
 // readable, with its body intact.
 func TestWALIndexBound_CompactionKeepsExactlyTheUnacknowledgedRecords(t *testing.T) {
 	dir := t.TempDir()
@@ -350,12 +349,12 @@ func TestWALIndexBound_CompactionKeepsExactlyTheUnacknowledgedRecords(t *testing
 	}
 
 	qw := wm.sharedWAL
-	// THE INVENTORY IS PER FILE AND BOUNDED BY THE FILE'S SIZE: it keeps
-	// the SETTLED records (the eager settling removes them from the INDEX,
+	// The inventory is per file and bounded by the file's size: it keeps
+	// the settled records (the eager settling removes them from the index,
 	// which is what bounds the index), and the compaction filters them out
 	// by their acked flag. So the inventory holds every physical record of
-	// the file, and the rewrite carries over exactly the unacknowledged ones
-	// -- the acknowledged ones are gone from the FILE rather than being
+	// the file, and the rewrite carries over exactly the unacknowledged ones:
+	// the acknowledged ones are gone from the file rather than being
 	// filtered out of it.
 	inv := qw.oldFiles[fileNum].inv
 	require.NotNil(t, inv)
@@ -364,7 +363,7 @@ func TestWALIndexBound_CompactionKeepsExactlyTheUnacknowledgedRecords(t *testing
 
 	qw.tryCompactOldFiles()
 
-	// The compacted file holds EXACTLY the unacknowledged records.
+	// The compacted file holds exactly the unacknowledged records.
 	counts, err := WALRecordCountsForTest(dir)
 	require.NoError(t, err)
 	require.Equal(t, len(live), counts.Messages,

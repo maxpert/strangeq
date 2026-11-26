@@ -77,7 +77,7 @@ func newEnv(t *testing.T, withBroker bool, mutate func(*config.AMQPConfig)) *env
 	return e
 }
 
-// baseEnvConfig returns the shared test config — a temp storage dir, silent
+// baseEnvConfig returns the shared test config; a temp storage dir, silent
 // logging, and management enabled in "none" auth mode. mutate, when non-nil, is
 // applied last.
 func baseEnvConfig(t *testing.T, mutate func(*config.AMQPConfig)) *config.AMQPConfig {
@@ -101,7 +101,7 @@ func newManagement(t *testing.T, srv *server.Server, cfg *config.AMQPConfig) *Se
 }
 
 // newManagementWithScrape constructs the management Server with the
-// MetricsScrape seam injected (spec mgmt-07 §2.2). A nil fn models telemetry
+// MetricsScrape seam injected. A nil fn models telemetry
 // being disabled, which makes GET /api/metrics answer 501.
 func newManagementWithScrape(t *testing.T, srv *server.Server, cfg *config.AMQPConfig, fn func() ([]byte, error)) *Server {
 	t.Helper()
@@ -310,7 +310,7 @@ func (b observerlessBroker) PublishMessageAdmitted(exchangeName, routingKey stri
 }
 
 // observerlessEnv builds a basic-auth management env whose Options.Server was
-// built with a broker lacking the BOB-11 observer seam, so the coherence
+// built with a broker lacking the entity observer seam, so the coherence
 // property is genuinely false end to end.
 func observerlessEnv(t *testing.T, admin bool, mutate func(*config.AMQPConfig)) *env {
 	t.Helper()

@@ -36,7 +36,7 @@ type Collector struct {
 	QueueMessagesTotal   *prometheus.GaugeVec
 	QueueConsumers       *prometheus.GaugeVec
 	// QueueDepthHighWater is the per-queue maximum depth (waiting + inflight)
-	// since queue creation (Task 2; diagnostic). Monotonic, so a window's
+	// since queue creation. Monotonic, so a window's
 	// high-water is at least the value read at the window's end.
 	QueueDepthHighWater *prometheus.GaugeVec
 
@@ -87,7 +87,7 @@ type Collector struct {
 	WALWriteErrorsTotal prometheus.Counter
 
 	// WALFullFlushTotal counts every fcntl(F_FULLFSYNC) the storage tier issues,
-	// labelled by the §1 durability site. It is the barrier-arm gate input: in
+	// labelled by the durability site. It is the barrier-arm gate input: in
 	// crash_model: barrier it MUST stay 0 for the whole measured window (the
 	// only full flushes allowed fire off the traffic path, at boot and close).
 	// Fed by the storage tier through BindWALFullFlushSink.
@@ -97,7 +97,7 @@ type Collector struct {
 	SegmentCount           *prometheus.GaugeVec
 	SegmentSizeBytes       *prometheus.GaugeVec
 	SegmentCompactionTotal prometheus.Counter
-	// SegmentCompactionFailuresTotal counts segments WITHDRAWN from compaction
+	// SegmentCompactionFailuresTotal counts segments withdrawn from compaction
 	// because their bytes cannot be rewritten. It is monotonic and bounded by
 	// the number of damaged segments, not by the number of ticks.
 	SegmentCompactionFailuresTotal prometheus.Counter
@@ -128,8 +128,8 @@ type Collector struct {
 	// BuildInfo is the constant-1 build identity gauge.
 	BuildInfo *prometheus.GaugeVec
 
-	// WS-I Phase B publish-lease metrics (amqp_publish_lease_*). The three
-	// gauges are GaugeFuncs reading the bound limiter Stats AT SCRAPE TIME
+	// Publish-lease metrics (amqp_publish_lease_*). The three
+	// gauges are GaugeFuncs reading the bound limiter Stats at scrape time
 	// (never stale); bind via BindPublishLeaseStats.
 	PublishLeaseUsedBytes             prometheus.GaugeFunc
 	PublishLeaseBudgetBytes           prometheus.GaugeFunc
@@ -146,12 +146,12 @@ type Collector struct {
 	publishLeaseStats *atomic.Value
 
 	// namespace is the Prometheus namespace ("amqp") the lazily-registered
-	// amqp_management_* families reuse (mgmt-01 §9).
+	// amqp_management_* families reuse.
 	namespace string
 
 	// mgmt holds the amqp_management_* families once RegisterManagement runs;
 	// nil until then, so every ManagementMetricsSink method is a no-op
-	// (SEC-001) and management-disabled registers nothing (OPS-002).
+	// and management-disabled registers nothing.
 	mgmt     atomic.Pointer[managementMetrics]
 	mgmtOnce sync.Once
 
@@ -162,15 +162,15 @@ type Collector struct {
 	mgmtRegistry prometheus.Registerer
 
 	// ManagementPanics aliases the lazily-registered
-	// amqp_management_panics_total{endpoint} family (OPS-060) so tests and
+	// amqp_management_panics_total{endpoint} family so tests and
 	// diagnostics can read it directly. It is nil until RegisterManagement
-	// runs, matching the disabled-surface contract (OPS-002). Production reads
+	// runs, matching the disabled-surface contract. Production reads
 	// the family through the ManagementPanic sink method, not this field.
 	ManagementPanics *prometheus.CounterVec
 
-	// WS-MEMORY-CUT bookkeeping diagnostics (amqp_wal_bookkeeping_*). The three
-	// GaugeFuncs read the bound stats AT SCRAPE TIME (never stale); bind via
-	// BindWALBookkeepingStats. DIAGNOSTIC ONLY; never gated.
+	// WAL bookkeeping diagnostics (amqp_wal_bookkeeping_*). The three
+	// GaugeFuncs read the bound stats at scrape time (never stale); bind via
+	// BindWALBookkeepingStats. Diagnostic only; never gated.
 	WALInventoryRecords prometheus.GaugeFunc
 	WALIndexCopies      prometheus.GaugeFunc
 	WALSettleDrained    prometheus.GaugeFunc
@@ -179,7 +179,7 @@ type Collector struct {
 	// (nil func → zero gauges). Set once by BindWALBookkeepingStats.
 	walBookkeeping *atomic.Value
 
-	// --- Task 2: cold-read / publisher-park instrumentation ---
+	// --- Cold-read / publisher-park instrumentation ---
 	//
 	// HotCacheDeliveryHits / ColdReads / Preads classify every
 	// GetMessageForDelivery call. The hot-hit ratio is
@@ -200,9 +200,9 @@ type Collector struct {
 
 	publisherParkStats *atomic.Value
 
-	// --- Spec 06: broker outage telemetry (the 29 broker families) ---
+	// --- Broker outage telemetry (the broker families) ---
 
-	// Recovery (spec 06 §3.2). RecoveryFaultsTotal counts every classified
+	// Recovery. RecoveryFaultsTotal counts every classified
 	// recovery fault by stage and outcome; an unclassified error is FATAL by
 	// construction (interfaces.RecoveryOutcome zero value). The three others
 	// quantify a degraded boot: discarded record counts by stage, the boot
@@ -212,7 +212,7 @@ type Collector struct {
 	RecoveryDurationSeconds       prometheus.Histogram
 	RecoveryMessagesRecovered     prometheus.Gauge
 
-	// WAL durability failures (spec 06 §3.3). WALFsyncErrorsTotal is kept
+	// WAL durability failures. WALFsyncErrorsTotal is kept
 	// SEPARATE from WALWriteErrorsTotal: a failed durability barrier and a
 	// failed page-cache write are different outages.
 	WALFsyncErrorsTotal        prometheus.Counter
@@ -223,7 +223,7 @@ type Collector struct {
 	SegmentRollErrorsTotal     prometheus.Counter
 	SegmentFsyncErrorsTotal    prometheus.Counter
 
-	// Publish refusal / consumer registration (spec 06 §3.4).
+	// Publish refusal / consumer registration.
 	PublishRefusedTotal         *prometheus.CounterVec
 	ConsumerRegisterErrorsTotal prometheus.Counter
 	DepthGateArmedTotal         prometheus.Counter
@@ -231,19 +231,19 @@ type Collector struct {
 	DeliveriesRequeuedTotal     *prometheus.CounterVec
 	DeliveriesDroppedTotal      *prometheus.CounterVec
 
-	// Live gauges read AT SCRAPE TIME (spec 06 §3.4/§3.5). Zero hot-path cost.
+	// Live gauges read at scrape time. Zero hot-path cost.
 	DepthGatedCurrent   prometheus.GaugeFunc
 	ReaderPausedCurrent prometheus.GaugeFunc
 	MessagesInflight    prometheus.GaugeFunc
 
-	// Reader-pause counter (SQ-13 frame-budget park).
+	// Reader-pause counter (frame-budget park).
 	ReaderPausedTotal prometheus.Counter
 
 	depthGateStats    *atomic.Value
 	readerPausedStats *atomic.Value
 	inflightStats     *atomic.Value
 
-	// Connections, shutdown, alarms, panics (spec 06 §3.5).
+	// Connections, shutdown, alarms, panics.
 	ConnectionsClosedByCauseTotal  *prometheus.CounterVec
 	ShutdownTotal                  *prometheus.CounterVec
 	ShutdownDurationSeconds        prometheus.Histogram
@@ -273,7 +273,7 @@ func NewCollectorWithRegistry(reg prometheus.Registerer, namespace string) *Coll
 // NewCollector (the default registerer promhttp.Handler() scrapes); tests use a
 // private registry so a collector can be built without the process-global
 // duplicate-registration panic and without contaminating the default gatherer
-// (spec 06 §5 test-infrastructure prerequisite, test #24).
+// (test infrastructure for the metric inventory test).
 //
 // registerer must be non-nil; prometheus.DefaultRegisterer is used otherwise.
 func newCollector(registerer prometheus.Registerer, namespace string) *Collector {
@@ -295,12 +295,12 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 	// BindWALBookkeepingStats both use.
 	walBookkeeping := &atomic.Value{}
 
-	// Task 2: the publisher-park gauges read the server's accessor at scrape
+	// The publisher-park gauges read the server's accessor at scrape
 	// time; publisherParkStats is the shared cell the closures and
 	// BindPublisherParkStats both use.
 	publisherParkStats := &atomic.Value{}
 
-	// Spec 06 §3.4/§3.5: the live gauges read their bound accessor at scrape
+	// The live gauges read their bound accessor at scrape
 	// time, so the hot path pays nothing.
 	depthGateStats := &atomic.Value{}
 	readerPausedStats := &atomic.Value{}
@@ -382,7 +382,7 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 		QueueDepthHighWater: factory.NewGaugeVec(prometheus.GaugeOpts{
 			Namespace: namespace,
 			Name:      "queue_depth_high_water",
-			Help:      "Maximum queue depth (waiting + inflight) observed since queue creation (Task 2; diagnostic)",
+			Help:      "Maximum queue depth (waiting + inflight) observed since queue creation",
 		}, []string{"queue", "vhost"}),
 
 		// Exchange metrics
@@ -537,7 +537,7 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 		WALFullFlushTotal: factory.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace,
 			Name:      "wal_full_flush_total",
-			Help:      "fcntl(F_FULLFSYNC) drive-cache flushes issued, by durability site. Barrier-mode gate: must stay 0 across the measured window.",
+			Help:      "Full drive-cache flushes (F_FULLFSYNC) by code site. macOS only. Should stay 0 under barrier; :fence_fallback means the filesystem lacks F_BARRIERFSYNC.",
 		}, []string{"site"}),
 
 		// Segment metrics
@@ -612,7 +612,7 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 			Name:      "channel_errors_total",
 			Help:      "Total number of channel errors by type",
 		}, []string{"error_type"}),
-		// MessagesDroppedTotal is DEPRECATED IN PLACE (spec 06 §3.6). It carries
+		// MessagesDroppedTotal is DEPRECATED IN PLACE. It carries
 		// an UNBOUNDED queue label and has no production caller; it stays
 		// registered only so removing a registered name is not a breaking change
 		// for an existing dashboard. The two bounded successors carry the real
@@ -645,7 +645,7 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 		PublishLeaseUsedBytes: factory.NewGaugeFunc(prometheus.GaugeOpts{
 			Namespace: namespace,
 			Name:      "publish_lease_used_bytes",
-			Help:      "Declared publish body bytes (+framing) currently leased (WS-I)",
+			Help:      "Bytes of publish bodies in flight, counted against network.publishinflightbudgetbytes",
 		}, func() float64 {
 			if fn, ok := leaseStats.Load().(func() (int64, int64, int)); ok && fn != nil {
 				used, _, _ := fn()
@@ -656,7 +656,7 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 		PublishLeaseBudgetBytes: factory.NewGaugeFunc(prometheus.GaugeOpts{
 			Namespace: namespace,
 			Name:      "publish_lease_budget_bytes",
-			Help:      "Publish-inflight lease budget G (WS-I)",
+			Help:      "Configured budget for bytes of publish bodies in flight (network.publishinflightbudgetbytes)",
 		}, func() float64 {
 			if fn, ok := leaseStats.Load().(func() (int64, int64, int)); ok && fn != nil {
 				_, budget, _ := fn()
@@ -667,7 +667,7 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 		PublishLeaseWaiters: factory.NewGaugeFunc(prometheus.GaugeOpts{
 			Namespace: namespace,
 			Name:      "publish_lease_waiters",
-			Help:      "Connections currently queued for a publish lease (WS-I)",
+			Help:      "Connections currently queued for a publish lease",
 		}, func() float64 {
 			if fn, ok := leaseStats.Load().(func() (int64, int64, int)); ok && fn != nil {
 				_, _, waiters := fn()
@@ -678,42 +678,42 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 		PublishLeaseWaitsTotal: factory.NewCounter(prometheus.CounterOpts{
 			Namespace: namespace,
 			Name:      "publish_lease_waits_total",
-			Help:      "Blocking publish-lease waits (WS-I; diagnostic, never gated)",
+			Help:      "Times a connection had to wait for room in the publish in-flight budget",
 		}),
 		PublishLeaseOversizedTotal: factory.NewCounter(prometheus.CounterOpts{
 			Namespace: namespace,
 			Name:      "publish_lease_oversized_total",
-			Help:      "Oversized (>G) publish leases granted at used==0 (WS-I)",
+			Help:      "Publishes larger than the whole in-flight budget, admitted when nothing else was in flight",
 		}),
 		PublishLeaseOverbudgetClosesTotal: factory.NewCounter(prometheus.CounterOpts{
 			Namespace: namespace,
 			Name:      "publish_lease_overbudget_closes_total",
-			Help:      "Connections closed with 506 because a nested header could not be leased (WS-I)",
+			Help:      "Connections closed with 506 because a nested header could not be leased",
 		}),
 		PublishLeaseBodyStallClosesTotal: factory.NewCounter(prometheus.CounterOpts{
 			Namespace: namespace,
 			Name:      "publish_lease_body_stall_closes_total",
-			Help:      "Connections closed for no leased-body progress within writeTimeout (WS-I)",
+			Help:      "Connections closed for no leased-body progress within writeTimeout",
 		}),
 		PublishLeaseLeakedTotal: factory.NewCounter(prometheus.CounterOpts{
 			Namespace: namespace,
 			Name:      "publish_lease_leaked_total",
-			Help:      "Publish leases recovered by PutPendingMessage instead of a proper release (WS-I; must stay 0)",
+			Help:      "Publish in-flight budget reservations reclaimed because the publish never completed normally (should stay 0)",
 		}),
 		PublishLeaseWaitSeconds: factory.NewHistogram(prometheus.HistogramOpts{
 			Namespace: namespace,
 			Name:      "publish_lease_wait_seconds",
-			Help:      "Time spent blocked waiting for a publish lease (WS-I)",
+			Help:      "Time spent blocked waiting for a publish lease",
 			Buckets:   prometheus.ExponentialBuckets(0.0001, 10, 7),
 		}),
 
-		// WS-MEMORY-CUT §8 diagnostics: the WAL tier's in-memory bookkeeping.
-		// Reported and NEVER gated; they exist to close the S1c magnitude
-		// question (why the index maps measure ~6× the standing backlog).
+		// Memory diagnostics: the WAL tier's in-memory bookkeeping.
+		// Reported and NEVER gated; they exist to explain the
+		// magnitude question (why the index maps measure ~6× the standing backlog).
 		WALInventoryRecords: factory.NewGaugeFunc(prometheus.GaugeOpts{
 			Namespace: namespace,
 			Name:      "wal_inventory_records",
-			Help:      "Records held in the ACTIVE WAL file's inventory (WS-MEMORY-CUT; diagnostic)",
+			Help:      "Records held in the ACTIVE WAL file's inventory (diagnostic)",
 		}, func() float64 {
 			if fn, ok := walBookkeeping.Load().(func() (int, int, uint64)); ok && fn != nil {
 				inv, _, _ := fn()
@@ -724,7 +724,7 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 		WALIndexCopies: factory.NewGaugeFunc(prometheus.GaugeOpts{
 			Namespace: namespace,
 			Name:      "wal_index_copies",
-			Help:      "Physical copies across every WAL index shard (WS-MEMORY-CUT; diagnostic)",
+			Help:      "Physical copies across every WAL index shard (diagnostic)",
 		}, func() float64 {
 			if fn, ok := walBookkeeping.Load().(func() (int, int, uint64)); ok && fn != nil {
 				_, copies, _ := fn()
@@ -734,13 +734,12 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 		}),
 		// WALSettleDrained is a GAUGE, not a counter: it reads the number of
 		// settled records deleted from the active WAL inventory at scrape time.
-		// The name deliberately has NO `_total` suffix — that suffix is
-		// reserved for counters, and rate() over a gauge is meaningless
-		// (finding 13).
+		// The name deliberately has NO `_total` suffix; that suffix is
+		// reserved for counters, and rate() over a gauge is meaningless.
 		WALSettleDrained: factory.NewGaugeFunc(prometheus.GaugeOpts{
 			Namespace: namespace,
 			Name:      "wal_settle_drained",
-			Help:      "Settled records deleted from the active WAL inventory (WS-MEMORY-CUT; diagnostic gauge, do not rate)",
+			Help:      "Settled records deleted from the active WAL inventory (diagnostic gauge, do not rate)",
 		}, func() float64 {
 			if fn, ok := walBookkeeping.Load().(func() (int, int, uint64)); ok && fn != nil {
 				_, _, drained := fn()
@@ -749,7 +748,7 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 			return 0
 		}),
 
-		// Task 2: delivery-path cold-read instrumentation. Every
+		// Delivery-path cold-read instrumentation. Every
 		// GetMessageForDelivery is exactly one of a hit or a cold read, so the
 		// hot-hit ratio is hits/(hits+cold_reads) and preads per delivered
 		// message is preads/deliveries.
@@ -769,7 +768,7 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 			Help:      "Positional reads the delivery WAL parse issues (one header + one payload per record; the optional shared-body-block read is not counted)",
 		}, []string{"queue"}),
 
-		// Task 2: publisher pacing.
+		// Publisher pacing.
 		PublisherParksTotal: factory.NewCounter(prometheus.CounterOpts{
 			Namespace: namespace,
 			Name:      "publisher_parked_total",
@@ -797,7 +796,7 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 			}
 			return 0
 		}),
-		// --- Spec 06 §3.2: recovery outage telemetry ---
+		// --- Recovery outage telemetry ---
 		RecoveryFaultsTotal: factory.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace,
 			Name:      "recovery_faults_total",
@@ -820,7 +819,7 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 			Help:      "Persistent messages recovered into the running broker at boot",
 		}),
 
-		// --- Spec 06 §3.3: WAL / segment durability failures ---
+		// --- WAL / segment durability failures ---
 		WALFsyncErrorsTotal: factory.NewCounter(prometheus.CounterOpts{
 			Namespace: namespace,
 			Name:      "wal_fsync_errors_total",
@@ -857,11 +856,11 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 			Help:      "Failed segment fsync barriers (seal/temp-file) during a segment rewrite",
 		}),
 
-		// --- Spec 06 §3.4: publish refusal / backpressure / delivery ---
+		// --- Publish refusal / backpressure / delivery ---
 		PublishRefusedTotal: factory.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace,
 			Name:      "publish_refused_total",
-			Help:      "Publishes refused by the broker after routing, by bounded reason (x_max_length|queue_closed)",
+			Help:      "Publishes refused by the broker after routing, by bounded reason (x_max_length|queue_closed|unresolved)",
 		}, []string{"reason"}),
 		ConsumerRegisterErrorsTotal: factory.NewCounter(prometheus.CounterOpts{
 			Namespace: namespace,
@@ -871,7 +870,7 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 		DepthGateArmedTotal: factory.NewCounter(prometheus.CounterOpts{
 			Namespace: namespace,
 			Name:      "depth_gate_armed_total",
-			Help:      "Queue-depth reader gates armed on a producer-only connection (one per gate episode)",
+			Help:      "Times a publisher-only connection was paused because its queue was full (one per pause)",
 		}),
 		DeliverySendErrorsTotal: factory.NewCounter(prometheus.CounterOpts{
 			Namespace: namespace,
@@ -891,7 +890,7 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 		ReaderPausedTotal: factory.NewCounter(prometheus.CounterOpts{
 			Namespace: namespace,
 			Name:      "reader_paused_total",
-			Help:      "Times a reader parked on the frame-budget hand-off (SQ-13 backpressure)",
+			Help:      "Times a reader parked on the frame-budget hand-off",
 		}),
 		DepthGatedCurrent: factory.NewGaugeFunc(prometheus.GaugeOpts{
 			Namespace: namespace,
@@ -924,7 +923,7 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 			return 0
 		}),
 
-		// --- Spec 06 §3.5: connections, shutdown, alarms, panics ---
+		// --- Connections, shutdown, alarms, panics ---
 		ConnectionsClosedByCauseTotal: factory.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace,
 			Name:      "connections_closed_by_cause_total",
@@ -997,7 +996,7 @@ func (c *Collector) RecordHotCacheDeliveryPread(queue string, n int) {
 // This is what removes the per-message cost from the delivery hot path:
 // WithLabelValues hashes the label set and takes the vector's internal RWMutex
 // read lock, so calling it once per delivered message cost 26 ns serially and
-// 117-124 ns/op with 8 goroutines delivering at once — the contention is the
+// 117-124 ns/op with 8 goroutines delivering at once; the contention is the
 // vector's metricMap reader count, not the per-label counter.
 //
 // The series produced are IDENTICAL to RecordHotCacheDeliveryHit /
@@ -1022,14 +1021,14 @@ func (c *Collector) RecordPublisherPark(seconds float64) {
 }
 
 // BindPublisherParkStats binds the server's publisher-park accessor the
-// amqp_publisher_parked_* gauge reads at scrape time. DIAGNOSTIC ONLY.
+// amqp_publisher_parked_* gauge reads at scrape time. Diagnostic only.
 func (c *Collector) BindPublisherParkStats(stats func() (count uint64, seconds float64, current int64)) {
 	c.publisherParkStats.Store(stats)
 }
 
 // BindWALBookkeepingStats binds the WAL bookkeeping accessor the
 // amqp_wal_bookkeeping_* GaugeFuncs read at scrape time. Called once by the
-// server when the storage tier is created. DIAGNOSTIC ONLY; never gated.
+// server when the storage tier is created. Diagnostic only; never gated.
 func (c *Collector) BindWALBookkeepingStats(stats func() (inventoryRecords, indexCopies int, drained uint64)) {
 	c.walBookkeeping.Store(stats)
 }
@@ -1072,7 +1071,7 @@ func (c *Collector) SetBuildInfo(version, commit, goVersion string) {
 // UpdateQueueReadyAndConsumers sets the ready and unacknowledged depths (each
 // only when known) and the consumer count for one queue, plus the total when
 // both depths are known. The unacked/total series are wired from the broker's
-// QueueMessageCounts at poll time (spec 06 §3.5); a queue whose unacked depth
+// QueueMessageCounts at poll time; a queue whose unacked depth
 // is unknown emits no unacked or total series rather than a fabricated 0.
 func (c *Collector) UpdateQueueReadyAndConsumers(queue, vhost string, ready int, readyKnown bool, unacked int, unackedKnown bool, consumers int) {
 	labels := prometheus.Labels{"queue": queue, "vhost": vhost}
@@ -1155,7 +1154,7 @@ func (c *Collector) RecordMessageAcknowledged() {
 
 // RecordMessagesAcknowledged records n messages settled by one cumulative
 // (multiple=true) basic.ack. Add(0) is a no-op, so a cumulative ack that
-// settles nothing is counted as zero rather than one (finding 5).
+// settles nothing is counted as zero rather than one.
 func (c *Collector) RecordMessagesAcknowledged(n int) {
 	c.MessagesAcknowledged.Add(float64(n))
 }
@@ -1171,7 +1170,7 @@ func (c *Collector) RecordMessageRejected() {
 }
 
 // RecordMessagesRejected records n messages settled by one cumulative
-// (multiple=true) basic.nack (finding 5).
+// (multiple=true) basic.nack.
 func (c *Collector) RecordMessagesRejected(n int) {
 	c.MessagesRejected.Add(float64(n))
 }
@@ -1196,7 +1195,7 @@ func (c *Collector) UpdateQueueMetrics(queueName, vhost string, ready, unacked, 
 // (queue_poller.go). It must therefore drop not only the vhost-labelled queue
 // gauges but ALSO the queue-only-labelled families that share the queue name:
 // the segment gauges and the three hot-cache delivery counters. Leaving those
-// behind leaks one permanent series per deleted queue name (spec 06 §3.6).
+// behind leaks one permanent series per deleted queue name.
 func (c *Collector) DeleteQueueMetrics(queueName, vhost string) {
 	labels := prometheus.Labels{"queue": queueName, "vhost": vhost}
 	c.QueueMessagesReady.Delete(labels)

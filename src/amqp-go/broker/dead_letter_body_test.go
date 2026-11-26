@@ -97,9 +97,9 @@ func TestDeadLetter_DoesNotMutateLiveMessage(t *testing.T) {
 }
 
 // TestDeadLetter_RoutingKeyRewrite verifies x-dead-letter-routing-key overrides
-// the routing key used to route into the DLX. RabbitMQ rewrites the DELIVERED
+// the routing key used to route into the DLX. RabbitMQ rewrites the delivered
 // message's exchange to the DLX and its routing key to the resolved key, while
-// the x-death entry preserves the message's ORIGINAL exchange + routing key.
+// the x-death entry preserves the message's original exchange + routing key.
 func TestDeadLetter_RoutingKeyRewrite(t *testing.T) {
 	b, cleanup := createTestBroker(t)
 	defer cleanup()
@@ -136,7 +136,7 @@ func TestDeadLetter_RoutingKeyRewrite(t *testing.T) {
 		"x-death exchange must record the original exchange, not the DLX")
 }
 
-// TestDeadLetter_RoutingKeyRewrite_DLRKAbsent verifies that with NO
+// TestDeadLetter_RoutingKeyRewrite_DLRKAbsent checks that with no
 // x-dead-letter-routing-key the delivered routing key stays the original, but the
 // delivered exchange is still rewritten to the DLX.
 func TestDeadLetter_RoutingKeyRewrite_DLRKAbsent(t *testing.T) {
@@ -161,7 +161,7 @@ func TestDeadLetter_RoutingKeyRewrite_DLRKAbsent(t *testing.T) {
 
 // TestDeadLetter_Chained_XDeathRecordsEachHopExchange verifies a chained
 // A->B->C dead-letter: each x-death entry records the exchange the message
-// carried AT THAT HOP (the intermediate DLX), not the original exchange forever.
+// carried at that hop (the intermediate DLX), not the original exchange forever.
 // This depends on the delivered message's Exchange being rewritten to the DLX on
 // each hop.
 func TestDeadLetter_Chained_XDeathRecordsEachHopExchange(t *testing.T) {
@@ -227,13 +227,13 @@ func TestDeadLetter_AbsentDLXDrops(t *testing.T) {
 	require.Nil(t, drainOne(t, b, "dlq"), "no message should be published when the DLX is absent")
 }
 
-// TestDeadLetter_NoRoutedQueuesDrops verifies that a DLX with no bound queue
+// TestDeadLetter_NoRoutedQueuesDrops checks that a DLX with no bound queue
 // matching the routing key drops silently.
 func TestDeadLetter_NoRoutedQueuesDrops(t *testing.T) {
 	b, cleanup := createTestBroker(t)
 	defer cleanup()
 
-	// DLX exists, target bound on a DIFFERENT key so routing yields zero queues.
+	// DLX exists, target bound on a different key so routing yields zero queues.
 	p := setupDLX(t, b, dlxOpts{
 		exchange: "dlx", exchangeKind: "direct", targets: []string{"dlq"}, bindKey: "other-key",
 		sourceArgs: map[string]interface{}{"x-dead-letter-exchange": "dlx"},
@@ -255,9 +255,9 @@ func TestDeadLetter_NilPolicyIsNoop(t *testing.T) {
 }
 
 // TestDeadLetter_RejectCycleDoesNotDrop is the load-bearing reject-cycle case:
-// when a message is REJECTED and its DLX routes back to a queue already in its
-// x-death (here the source queue itself), cycle detection is SKIPPED, so the
-// message is republished (it would loop forever in RabbitMQ — no drop).
+// when a message is rejected and its DLX routes back to a queue already in its
+// x-death (here the source queue itself), cycle detection is skipped, so the
+// message is republished (it would loop forever in RabbitMQ; here it is not dropped).
 func TestDeadLetter_RejectCycleDoesNotDrop(t *testing.T) {
 	b, cleanup := createTestBroker(t)
 	defer cleanup()
@@ -277,7 +277,7 @@ func TestDeadLetter_RejectCycleDoesNotDrop(t *testing.T) {
 }
 
 // TestDeadLetter_ExpiredCycleDropsOnQueueNameMatch verifies the flip side: an
-// EXPIRED message whose DLX routes back to a queue already in its x-death is
+// expired message whose DLX routes back to a queue already in its x-death is
 // dropped (queue-name-only cycle match).
 func TestDeadLetter_ExpiredCycleDropsOnQueueNameMatch(t *testing.T) {
 	b, cleanup := createTestBroker(t)
@@ -341,7 +341,7 @@ func TestDeadLetter_ExpiredStripsExpiration(t *testing.T) {
 }
 
 // TestDeadLetter_PreservesExpirationForRejectedAndMaxlen verifies Expiration is
-// NOT stripped (and no original-expiration recorded) for rejected/maxlen.
+// not stripped (and no original-expiration recorded) for rejected/maxlen.
 func TestDeadLetter_PreservesExpirationForRejectedAndMaxlen(t *testing.T) {
 	for _, reason := range []DeadLetterReason{DeadLetterRejected, DeadLetterMaxLen} {
 		t.Run(string(reason), func(t *testing.T) {
@@ -369,8 +369,8 @@ func TestDeadLetter_PreservesExpirationForRejectedAndMaxlen(t *testing.T) {
 
 // TestDeadLetter_AtLeastOnce_StoresBeforeSourceRemoval documents the ordering
 // guarantee: deadLetter republishes (StoreMessage) but never removes the source
-// message — the caller deletes it AFTER deadLetter returns. So at the instant
-// deadLetter returns, the message exists in BOTH the source ring and the DLX
+// message; the caller deletes it after deadLetter returns. So at the instant
+// deadLetter returns, the message exists in both the source ring and the DLX
 // target (duplicates on crash are acceptable, matching RabbitMQ).
 func TestDeadLetter_AtLeastOnce_StoresBeforeSourceRemoval(t *testing.T) {
 	b, cleanup := createTestBroker(t)
@@ -400,7 +400,7 @@ func TestDeadLetter_AtLeastOnce_StoresBeforeSourceRemoval(t *testing.T) {
 // through the real reject path: a basic.reject whose DLX target sits at its
 // high-water mark (a consumer-less dead-letter queue) must never stall the
 // caller. Were the republish to use WaitForCapacity, this reject would block
-// until the target drained (never, here) — the 2s deadline would fire.
+// until the target drained (never, here), so the 2s deadline would fire.
 func TestReject_IntoFullTargetReturnsPromptly(t *testing.T) {
 	b, cleanup := createTestBroker(t)
 	defer cleanup()
@@ -431,7 +431,7 @@ func TestReject_IntoFullTargetReturnsPromptly(t *testing.T) {
 	}()
 	select {
 	case <-done:
-		// returned promptly (dropped on full) — good.
+		// returned promptly (dropped on full): good.
 	case <-time.After(2 * time.Second):
 		t.Fatal("reject blocked on a full DLX target (republish must be non-blocking / drop-on-full)")
 	}

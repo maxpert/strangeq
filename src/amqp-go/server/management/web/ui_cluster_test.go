@@ -158,7 +158,7 @@ func TestUI_ClusterReadOnly(t *testing.T) {
 	}
 }
 
-// A passive notification used to cover the last node's control in a small
+// A passive notification could cover the last node's control in a small
 // viewport. It must never intercept pointer input; persistent job links must.
 func TestUI_ClusterPassiveToastDoesNotBlockLastNode(t *testing.T) {
 	srv := clusterUIServer(t, &clusterUIFixture{canControl: true})

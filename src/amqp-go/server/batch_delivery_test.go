@@ -312,10 +312,10 @@ func TestSerializeDelivery_EmptyBody(t *testing.T) {
 	assert.Equal(t, byte(protocol.FrameHeader), frames[1].Type)
 }
 
-// TestSerializeDelivery_RoundTripProperties verifies that content header
+// TestSerializeDelivery_RoundTripProperties checks that content header
 // properties serialized via serializeDeliveryInto can be correctly parsed
 // back by ReadContentHeader. This catches property ordering bugs in
-// SerializeInto (C1: Headers was written before ContentType/ContentEncoding).
+// SerializeInto (Headers was once written before ContentType/ContentEncoding).
 func TestSerializeDelivery_RoundTripProperties(t *testing.T) {
 	srv := makeTestServer()
 

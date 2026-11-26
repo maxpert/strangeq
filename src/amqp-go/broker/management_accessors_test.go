@@ -12,7 +12,7 @@ import (
 )
 
 // newLinkedConsumer registers a consumer whose protocol.Consumer carries a live
-// Channel (and Channel.Connection) so the BOB-8 linkage fields can be asserted.
+// Channel (and Channel.Connection) so the linkage fields can be asserted.
 func newLinkedConsumer(t *testing.T, b *StorageBroker, queue, id, tag string, noAck bool, prefetch uint16, ch *protocol.Channel) *protocol.Consumer {
 	t.Helper()
 	c := &protocol.Consumer{
@@ -33,7 +33,7 @@ func newLinkedChannel(id uint16) (*protocol.Connection, *protocol.Channel) {
 	return conn, ch
 }
 
-// --- BOB-1: QueueMessageCounts ---------------------------------------------
+// --- QueueMessageCounts ---------------------------------------------
 
 func TestQueueMessageCounts_UnknownQueueIsZeroKnownFalse(t *testing.T) {
 	b, cleanup := createTestBroker(t)
@@ -106,7 +106,7 @@ func TestQueueMessageCounts_AfterAck(t *testing.T) {
 	require.EqualValues(t, 1, got.Total)
 }
 
-// --- BOB-8: ConsumerViews ---------------------------------------------------
+// --- ConsumerViews ---------------------------------------------------
 
 func TestConsumerViews_Linkage(t *testing.T) {
 	b, cleanup := createTestBroker(t)
@@ -167,7 +167,7 @@ func TestConsumerViews_PrefetchZeroIsUnknown(t *testing.T) {
 	_, err := b.DeclareQueue("q", false, false, false, nil)
 	require.NoError(t, err)
 	_, ch := newLinkedChannel(1)
-	newLinkedConsumer(t, b, "q", "p0-id", "p0-tag", false, 0, ch)
+	newLinkedConsumer(t, b, "q", "link-id", "link-tag", false, 0, ch)
 
 	views := b.ConsumerViews()
 	require.Len(t, views, 1)
@@ -264,8 +264,8 @@ func TestConsumerViews_IDNeverEqualsTagByAccident(t *testing.T) {
 	require.Equal(t, 2, byTag["shared"], "tag-keying would have collapsed them to one")
 }
 
-// TestConsumerView_IDNotSerialised pins DATA-030: the broker-internal consumer
-// identity is read by the management layer (to key same-tag consumers) but MUST
+// TestConsumerView_IDNotSerialised pins that the broker-internal consumer
+// identity is read by the management layer (to key same-tag consumers) but must
 // never reach the wire. A JSON marshal of the view omits ID entirely.
 func TestConsumerView_IDNotSerialised(t *testing.T) {
 	v := ConsumerView{ID: "internal-consumer-id", Tag: "client-tag", Queue: "q"}
@@ -273,13 +273,13 @@ func TestConsumerView_IDNotSerialised(t *testing.T) {
 	require.NoError(t, err)
 
 	require.False(t, strings.Contains(string(data), "internal-consumer-id"),
-		"ConsumerView.ID must never be serialised (DATA-030)")
+		"ConsumerView.ID must never be serialised")
 	require.False(t, strings.Contains(string(data), `"ID"`),
 		"ConsumerView.ID must carry json:\"-\"")
 	require.Contains(t, string(data), `"Tag"`, "the client-visible tag must still serialise")
 }
 
-// --- BOB-11: broker-side EntityObserver -------------------------------------
+// --- broker-side EntityObserver -------------------------------------
 type entityEvent struct {
 	kind  string
 	delta int64
@@ -341,7 +341,7 @@ func TestEntityObserver_QueueExchangeConsumerDeltas(t *testing.T) {
 // TestEntityObserver_NotFiredOnIdempotentRedeclare is covered inside
 // TestEntityObserver_QueueExchangeConsumerDeltas (the second DeclareQueue
 // before any exchange/consumer event must contribute nothing). Kept as a named
-// test so the spec's item 12 has an explicit green marker.
+// test so the idempotent-redeclare case has an explicit marker.
 func TestEntityObserver_NotFiredOnIdempotentRedeclare(t *testing.T) {
 	b, cleanup := createTestBroker(t)
 	defer cleanup()

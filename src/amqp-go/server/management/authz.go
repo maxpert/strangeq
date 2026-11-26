@@ -6,12 +6,14 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"strings"
 
 	"github.com/maxpert/amqp-go/interfaces"
+	"github.com/maxpert/amqp-go/server"
 )
 
-// clientInfo is the effective client of a request (SEC-112).
+// clientInfo is the effective client of a request.
 type clientInfo struct {
 	SocketIP    string
 	EffectiveIP string
@@ -21,7 +23,7 @@ type clientInfo struct {
 
 // resolveClient derives the effective client. Only when the socket peer is in
 // management.trusted_proxies is the effective client taken from
-// X-Forwarded-For (rightmost untrusted hop) or X-Real-IP (SEC-112).
+// X-Forwarded-For (rightmost untrusted hop) or X-Real-IP.
 func (s *Server) resolveClient(r *http.Request) clientInfo {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -35,7 +37,7 @@ func (s *Server) resolveClient(r *http.Request) clientInfo {
 		if eff := s.forwardedClient(r); eff != "" {
 			ci.EffectiveIP = eff
 		} else {
-			// The peer is a TRUSTED PROXY that forwarded no client address.
+			// The peer is a trusted proxy that forwarded no client address.
 			// Treating the socket peer as the client would let a loopback
 			// proxy make every remote peer look loopback (and let a proxy
 			// that relays attacker X-Forwarded-For spoof it). Fail closed:
@@ -61,7 +63,7 @@ func (s *Server) isTrustedProxy(addr netip.Addr) bool {
 }
 
 // forwardedClient walks X-Forwarded-For from the right and returns the first
-// hop that is NOT a trusted proxy — the real client.
+// hop that is NOT a trusted proxy; the real client.
 func (s *Server) forwardedClient(r *http.Request) string {
 	xff := r.Header.Get("X-Forwarded-For")
 	if xff == "" {
@@ -100,13 +102,13 @@ func (s *Server) authMode() string {
 
 // authenticate resolves the request's principal from Basic credentials or the
 // session cookie. A missing or invalid credential is 401 with a reason that
-// does not distinguish unknown-user from wrong-password (AUTH-005/006).
+// does not distinguish unknown-user from wrong-password.
 func (s *Server) authenticate(r *http.Request) (*Principal, clientInfo, *apiError) {
 	ci := s.resolveClient(r)
 
 	// Session cookie first: it is the browser path and needs no password. The
 	// per-principal client restrictions (loopback_only + host ACLs) apply to a
-	// replayed cookie exactly as they do to a fresh Basic login (SEC-112/T-06):
+	// replayed cookie exactly as they do to a fresh Basic login:
 	// the cookie authenticates the identity, not a network location.
 	if p, ok := s.principalFromCookie(r, ci); ok {
 		if ae := s.checkPrincipalClient(p, ci); ae != nil {
@@ -140,7 +142,7 @@ func (s *Server) authenticate(r *http.Request) (*Principal, clientInfo, *apiErro
 // a COPY of the session's principal: the session object is shared by every
 // request on that session, so mutating it in place (ViaCookie/SessionID/
 // Authenticated) would race concurrent cookie requests. Authenticated mirrors
-// !Unauthenticated — the guest identity is NOT authenticated, even when it
+// !Unauthenticated; the guest identity is NOT authenticated, even when it
 // arrives via a cookie.
 func (s *Server) principalFromCookie(r *http.Request, ci clientInfo) (*Principal, bool) {
 	c, err := r.Cookie(sessionCookieName)
@@ -159,7 +161,7 @@ func (s *Server) principalFromCookie(r *http.Request, ci clientInfo) (*Principal
 }
 
 // unauthenticatedPrincipal returns the loopback-only guest identity when the
-// configuration allows unauthenticated access, else nil (AUTH-041).
+// configuration allows unauthenticated access, else nil.
 func (s *Server) unauthenticatedPrincipal(r *http.Request, ci clientInfo) *Principal {
 	mode := s.authMode()
 	switch mode {
@@ -195,6 +197,14 @@ func guestPrincipal() *Principal {
 // login validates a username/password pair against the configured backend for
 // the request's effective client.
 func (s *Server) login(r *http.Request, username, password string, ci clientInfo) (*Principal, *apiError) {
+	// A client already over its failed-login budget is refused before any
+	// password work, so a lockout cannot be probed and a correct password
+	// does not unlock it.
+	if s.authFailLimit.exhausted(authFailKey(ci)) {
+		s.countLockout()
+		s.sink.ManagementAuthFailure("locked_out")
+		return nil, s.lockoutError(ci)
+	}
 	mode := s.authMode()
 	switch mode {
 	case "basic":
@@ -252,12 +262,12 @@ func (s *Server) loginInherit(username, password string, ci clientInfo) (*Princi
 }
 
 // checkPrincipalClient applies the client restrictions attached to a
-// principal: the guest identity is loopback-only (AUTH-041), a broker user may
-// carry loopback_only (AUTH-013), and every principal is subject to the
-// security.allowedhosts / blockedhosts ACL (AUTH-009). Every path that admits
-// a principal calls it: the Basic request path, the session cookie
-// (SEC-112/T-06), the no-credential guest path (AUTH-041), and the
-// session-create endpoint (AUTH-031) — so a cookie minted on loopback cannot
+// principal: the guest identity is loopback-only, a broker user may
+// carry loopback_only, and every principal is subject to the
+// security.allowedhosts / blockedhosts ACL. Every path that admits
+// a principal calls it: the Basic request path, the session cookie,
+// the no-credential guest path, and the
+// session-create endpoint, so a cookie minted on loopback cannot
 // be replayed from a non-loopback client, and a blocked host is refused on the
 // guest and session-create paths too. A built-in principal (p.User == nil)
 // still enforces the guest loopback rule and the host ACL.
@@ -280,7 +290,7 @@ func (s *Server) checkPrincipalClient(p *Principal, ci clientInfo) *apiError {
 }
 
 // checkHostACL applies security.allowedhosts / blockedhosts to the effective
-// client, exactly as the AMQP handshake does (AUTH-009).
+// client, exactly as the AMQP handshake does.
 func (s *Server) checkHostACL(ci clientInfo) *apiError {
 	addr, err := netip.ParseAddr(ci.EffectiveIP)
 	if err != nil {
@@ -295,21 +305,45 @@ func (s *Server) checkHostACL(ci clientInfo) *apiError {
 	return nil
 }
 
+// authFailKey is the failed-login budget key for a client: the address for
+// IPv4 and the /64 prefix for IPv6, the same grouping the AMQP listener uses.
+func authFailKey(ci clientInfo) string {
+	if addr, err := netip.ParseAddr(ci.EffectiveIP); err == nil {
+		return server.LimiterKey(addr)
+	}
+	return ci.EffectiveIP
+}
+
+// lockoutError is the 429 for a client over its failed-login budget, with
+// Retry-After set to the whole seconds left in that client's window.
+func (s *Server) lockoutError(ci clientInfo) *apiError {
+	return apiErr(http.StatusTooManyRequests, errRateLimited, "too many failed authentication attempts",
+		withHeader("Retry-After", strconv.Itoa(s.authFailLimit.retryAfterSeconds(authFailKey(ci)))))
+}
+
+// countLockout counts one failed-login lockout refusal in
+// amqp_management_rate_limited_total.
+func (s *Server) countLockout() {
+	s.rateLimitedTotal.Add(1)
+	s.sink.ManagementRateLimited()
+}
+
 // failureIsRateLimited records a failed authentication for the effective
-// client and reports whether the caller is now over budget (AUTH-007/SEC-050).
+// client and reports whether the caller is now over budget.
 func (s *Server) failureIsRateLimited(ci clientInfo) bool {
 	s.sink.ManagementAuthFailure("bad_credentials")
-	if s.mcfg.Limits.MaxInFlight <= 0 {
+	if s.authFailLimit.allow(authFailKey(ci)) {
 		return false
 	}
-	return !s.authFailLimit.allow(ci.EffectiveIP)
+	s.countLockout()
+	return true
 }
 
 func (s *Server) brokerAuthEnabled() bool {
 	return s.opts.Config != nil && s.opts.Config.Security.AuthenticationEnabled
 }
 
-// capabilityGate enforces AUTH-010/023: every /api/* request needs at least
+// capabilityGate: every /api/* request needs at least
 // read_topology. A principal with no tag holds nothing and is refused 403 on
 // every request, reads included.
 func (s *Server) capabilityGate(p *Principal) *apiError {
@@ -320,7 +354,7 @@ func (s *Server) capabilityGate(p *Principal) *apiError {
 	return nil
 }
 
-// authorizationDisabledGate enforces AUTH-018: when the broker's authorization
+// authorizationDisabledGate: when the broker's authorization
 // layer is disabled, a non-loopback effective client is refused regardless of
 // the bind address.
 func (s *Server) authorizationDisabledGate(ci clientInfo) *apiError {
@@ -334,10 +368,10 @@ func (s *Server) authzEnabled() bool {
 	return s.opts.Config != nil && s.opts.Config.Security.AuthorizationEnabled
 }
 
-// resourceReadGate enforces AUTH-011 ("the read/list of an entity in `/` needs
-// at least one entry for `/`", 07-auth-and-permissions.md:32): a principal must
-// hold a VHostPermissions entry for the requested vhost. Per AUTH-011 this is a
-// vhost-EXISTENCE check, deliberately NOT a match against the read regex — that
+// resourceReadGate enforces the rule ("the read/list of an entity in `/` needs
+// at least one entry for `/`"): a principal must
+// hold a VHostPermissions entry for the requested vhost. This is a
+// vhost-EXISTENCE check, deliberately NOT a match against the read regex; that
 // regex governs AMQP reads, not the management read gate. Built-in principals
 // (basic/none) carry a synthesized full permission for "/". This gate applies
 // only to ENTITY routes (see isEntityReadRoute); health/whoami/overview and
@@ -357,12 +391,12 @@ func (s *Server) resourceReadGate(p *Principal, vhost string) *apiError {
 }
 
 // isEntityReadRoute reports whether the matched route addresses a broker ENTITY
-// under a vhost, and therefore must pass resourceReadGate (AUTH-011). The
-// non-entity surface — health, whoami, overview, nodes, jobs, session, version,
-// static UI — is governed by the capability gate alone.
+// under a vhost, and therefore must pass resourceReadGate. The
+// non-entity surface, health, whoami, overview, nodes, jobs, session, version,
+// static UI, is governed by the capability gate alone.
 //
 // "permissions" belongs here because a permission record names a vhost, so
-// listing it is a read of an entity in that vhost (AUTH-011). "/api/users" is
+// listing it is a read of an entity in that vhost. "/api/users" is
 // deliberately absent: user records are global, not vhost-scoped, and are
 // governed by the manage_users capability alone.
 func isEntityReadRoute(m *route) bool {
@@ -376,11 +410,11 @@ func isEntityReadRoute(m *route) bool {
 	return false
 }
 
-// entityVHostGuard enforces FR-CONV-003/D-1 for an entity route that captures a
+// entityVHostGuard applies to an entity route that captures a
 // {vhost}: only the decoded "/" (the broker's single vhost) is accepted, and
 // any other value is 404 "unknown vhost". It runs BEFORE resourceReadGate so an
 // unknown vhost is not masked by the 403 the resource gate returns for a
-// principal without a permission on that vhost (spec §11 test 31).
+// principal without a permission on that vhost.
 func entityVHostGuard(m *route, r *http.Request) *apiError {
 	for _, seg := range m.segs {
 		if seg == "{vhost}" {
@@ -397,7 +431,7 @@ func entityVHostGuard(m *route, r *http.Request) *apiError {
 // value when the matched route captures one, else the single default vhost
 // "/". It is read before dispatch (endpointLabel carries the matched template)
 // so every /api/* request can be checked against the principal's vhost
-// permissions (AUTH-011).
+// permissions.
 func requestVhost(r *http.Request) string {
 	if v := pathValue(endpointLabel(r), r.URL.EscapedPath(), "vhost"); v != "" {
 		return v
@@ -406,7 +440,7 @@ func requestVhost(r *http.Request) string {
 }
 
 // mutationGates enforces the two gates for a state-changing request: the
-// capability gate (must hold read_topology at minimum, per AUTH-010) plus the
+// capability gate (must hold read_topology at minimum) plus the
 // resource gate below. It returns the first failing apiError.
 func (s *Server) mutationGates(p *Principal, action interfaces.OperationAction, rtype interfaces.ResourceType, resource, vhost string) *apiError {
 	if p.Unauthenticated {
@@ -435,7 +469,7 @@ func (s *Server) mutationGates(p *Principal, action interfaces.OperationAction, 
 }
 
 // mutationRefusal names the action and the resource but never says whether the
-// resource exists (AUTH-014/SEC-071).
+// resource exists.
 func mutationRefusal(action interfaces.OperationAction, rtype interfaces.ResourceType, resource string) string {
 	return fmt.Sprintf("access refused for %s on %s %q", action, rtype, resource)
 }

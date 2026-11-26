@@ -91,8 +91,8 @@ func TestSegstoreReclaimSkipsActiveAndInvalid(t *testing.T) {
 		wm.sharedWAL.tryReclaimOldFiles()
 		_, err = os.Stat(path)
 		require.NoError(t, err, "the active file is never reclaimable")
-		// THE EAGER SETTLING: the acknowledged record left the physical
-		// index, so the index is NOT what pins the active file -- the file
+		// The eager settling: the acknowledged record left the physical
+		// index, so the index is not what pins the active file: the file
 		// number is.
 		require.False(t, walIndexHasCopy(wm.sharedWAL, recordKey{queueName: "q", deliveryTag: 1}),
 			"the acknowledged record must have left the physical index")
@@ -112,8 +112,8 @@ func TestSegstoreReclaimSkipsActiveAndInvalid(t *testing.T) {
 		_, err = os.Stat(path)
 		require.NoError(t, err, "an invalid inventory must pin its file")
 		require.Contains(t, qw.oldFiles, fileNum)
-		// THE EAGER SETTLING: the acknowledged record left the physical
-		// index; what pins the file is its INVALID inventory, and the file
+		// The eager settling: the acknowledged record left the physical
+		// index; what pins the file is its invalid inventory, and the file
 		// stays registered so a later sweep can retry it.
 		require.False(t, walIndexHasCopy(qw, recordKey{queueName: "q", deliveryTag: 1}),
 			"the acknowledged record must have left the physical index")
@@ -143,12 +143,12 @@ func TestSegstoreReclaimUnlinkFailureRetainsReads(t *testing.T) {
 	require.NoError(t, err)
 	qw := wm.sharedWAL
 	key := recordKey{queueName: "q", deliveryTag: 7}
-	// TWO-PHASE RECLAIM (2026-11-07): phase A UNREGISTERS AND UNINDEXES the
+	// Two-phase reclaim: phase A unregisters and unindexes the
 	// file before phase B attempts the deletion, so a failed deletion leaves
-	// the file ON DISK with NO in-memory reference (the registration is gone,
+	// the file on disk with no in-memory reference (the registration is gone,
 	// the record has left the physical index) and its path queued in
 	// pendingUnlink for the next sweep. What a failed unlink must still retain
-	// is the FILE itself and its DURABLE BYTES -- which is what the restart
+	// is the file itself and its durable bytes, which is what the restart
 	// below proves.
 	require.False(t, walIndexHasCopy(qw, key),
 		"the record must have left the physical index")
@@ -160,9 +160,9 @@ func TestSegstoreReclaimUnlinkFailureRetainsReads(t *testing.T) {
 	require.Contains(t, pending, path,
 		"the failed path must be queued for the next sweep")
 
-	// Acks are process-volatile, and a RESTART is what models that: the boot
+	// Acks are process-volatile, and a restart is what models that: the boot
 	// rebuilds the physical index from the durable bytes. So the record is
-	// readable again after a restart -- which is exactly what proves the
+	// readable again after a restart, which is exactly what proves the
 	// failed unlink retained the readable bytes.
 	qw.bitmapMutex.Lock()
 	qw.ackBitmaps["q"].Remove(7)
@@ -243,8 +243,8 @@ func TestSegstorePurgeColdRangeUniqueCount(t *testing.T) {
 	require.Zero(t, ds.hot.Count(queue))
 	qw := ds.wal.sharedWAL
 	for tag := uint64(2); tag <= 5; tag++ {
-		// THE EAGER SETTLING: a purged record LEAVES the physical index, so
-		// the purge's effect is visible as the ABSENCE of the record. The
+		// The eager settling: a purged record leaves the physical index, so
+		// the purge's effect is visible as the absence of the record. The
 		// volatile read gate is what says it was purged rather than never
 		// written.
 		copies := walIndexCopies(qw, recordKey{queueName: queue, deliveryTag: tag})
@@ -280,7 +280,7 @@ func TestSegstorePurgeColdRangeUniqueCount(t *testing.T) {
 	require.NoError(t, ds.DeleteMessageRange(queue, 7, 7))
 	_, _, hot := ds.hot.Get(queue, 7)
 	require.False(t, hot)
-	// THE EAGER SETTLING: the purged WAL record left the physical index, and
+	// The eager settling: the purged WAL record left the physical index, and
 	// the volatile read gate says it was settled.
 	_, indexed := walIndexEntry(qw, recordKey{queueName: queue, deliveryTag: 7})
 	require.False(t, indexed, "a purged WAL tag must leave the physical index")

@@ -10,22 +10,21 @@ import (
 )
 
 // ============================================================================
-// SQ-0 regression: prefetch gate must be bypassed for no-ack consumers
+// The prefetch gate must be bypassed for no-ack consumers.
 //
-// Per AMQP 0.9.1, prefetch (QoS) limits are IGNORED when a consumer sets
-// no-ack. Previously the broker created a fixed gate limit of 2000 for a
-// consumer with PrefetchCount == 0 and only ever returned gate credit on an
-// explicit ack/nack/reject. A no-ack consumer never acks, so after exactly
-// 2000 deliveries the gate exhausted, the poll loop blocked forever, queue
-// depth climbed to the high-water mark, and publishers deadlocked behind
-// backpressure. These tests lock in the fix.
+// Per AMQP 0.9.1, prefetch (QoS) limits are ignored when a consumer sets
+// no-ack. A fixed gate limit of 2000 for a consumer with PrefetchCount == 0,
+// with credit returned only on an explicit ack/nack/reject, would never refill
+// for a no-ack consumer: after exactly 2000 deliveries the gate would exhaust,
+// the poll loop would block forever, queue depth would climb to the high-water
+// mark, and publishers would deadlock behind backpressure.
 // ============================================================================
 
-// TestNoAckConsumerBypassesPrefetchGate publishes far more than the old 2000
+// TestNoAckConsumerBypassesPrefetchGate publishes far more than a 2000
 // gate limit to a no-ack consumer with PrefetchCount == 0 and asserts every
-// message is delivered. Against the pre-fix broker this stalls at ~2000 and
-// the test times out. After the fix all messages flow, no pending acks are
-// stored, and queue depth returns to zero.
+// message is delivered. A gate that applied to no-ack would stall at ~2000 and
+// the test would time out. All messages flow, no pending acks are stored, and
+// queue depth returns to zero.
 func TestNoAckConsumerBypassesPrefetchGate(t *testing.T) {
 	broker, cleanup := createTestBroker(t)
 	defer cleanup()
@@ -38,7 +37,7 @@ func TestNoAckConsumerBypassesPrefetchGate(t *testing.T) {
 		Queue:         "noack",
 		NoAck:         true,
 		Messages:      make(chan *protocol.Delivery, 256),
-		PrefetchCount: 0, // unlimited per spec when no-ack is set
+		PrefetchCount: 0, // unlimited per AMQP when no-ack is set
 	}
 	if err := registerConsumer(broker, "noack", "noack-consumer", consumer); err != nil {
 		t.Fatalf("RegisterConsumer: %v", err)
@@ -100,7 +99,7 @@ func TestNoAckConsumerBypassesPrefetchGate(t *testing.T) {
 	}
 }
 
-// TestManualAckConsumerStillGated verifies the fix does not weaken manual-ack
+// TestManualAckConsumerStillGated checks that the no-ack bypass does not weaken manual-ack
 // semantics: the prefetch gate must still cap outstanding unacked deliveries,
 // and pending acks must exist until the client acks. After acking, further
 // messages flow.

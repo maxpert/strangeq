@@ -90,7 +90,7 @@ func TestSharedWAL_MultiQueue(t *testing.T) {
 	}
 }
 
-// TestSharedWAL_QueueIsolation verifies messages don't leak between queues
+// TestSharedWAL_QueueIsolation checks messages don't leak between queues
 func TestSharedWAL_QueueIsolation(t *testing.T) {
 	tmpDir := t.TempDir()
 
@@ -286,19 +286,18 @@ func TestSharedWAL_Acknowledge(t *testing.T) {
 
 	time.Sleep(20 * time.Millisecond)
 
-	// Split at the acknowledgement boundary and assert BOTH directions.
+	// Split at the acknowledgement boundary and assert both directions.
 	//
-	// This replaces an undiscriminating "all 50 still readable", which asserted
-	// the opposite of the WAL's actual contract. That assertion described
-	// PHYSICAL retention — the records really are still on disk until compaction,
-	// and this fix deletes nothing — but it stated it as LOGICAL readability, and
-	// the rest of the module already disagreed: RecoverFromWAL filters on
+	// An undiscriminating "all 50 still readable" would assert the opposite of
+	// the WAL's actual contract. It would describe physical retention (the
+	// records really are still on disk until compaction) as logical
+	// readability, and the rest of the module disagrees: RecoverFromWAL filters on
 	// ackBitmap.Contains, and broker/queue_reaper.go reapTTLSweep probes acked
 	// tags on every sweep documenting that they must read back empty. Serving them
 	// instead is what re-expires and re-dead-letters a message without bound.
 	//
 	// Both halves are load-bearing. The unacked half is the discriminator: without
-	// it a fix that broke reads outright would satisfy the acked half and pass.
+	// it, a change that broke reads outright would satisfy the acked half and pass.
 	for i := 0; i < ackedThrough; i++ {
 		tag := uint64(i + 1)
 		_, rerr := wm.Read("test_queue", tag)

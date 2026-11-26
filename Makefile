@@ -26,7 +26,7 @@ GOVET=$(GOCMD) vet
 LDFLAGS=-ldflags "-s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.date=$(DATE)"
 
 help: ## Show this help
-	@echo "AMQP-Go Build System"
+	@echo "StrangeQ Build System"
 	@echo ""
 	@echo "Usage: make [target]"
 	@echo ""

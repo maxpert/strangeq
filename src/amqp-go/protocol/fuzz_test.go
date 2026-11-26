@@ -186,7 +186,7 @@ func FuzzEncodeShortString(f *testing.F) {
 	})
 }
 
-// FuzzDecodeShortString tests short string decoding robustness
+// FuzzDecodeShortString checks that decoding arbitrary bytes as a short string never panics.
 // Run with: go test -fuzz=FuzzDecodeShortString -fuzztime=30s
 func FuzzDecodeShortString(f *testing.F) {
 	// Seed with valid encoded strings

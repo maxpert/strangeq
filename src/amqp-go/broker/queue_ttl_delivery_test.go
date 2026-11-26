@@ -9,9 +9,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// ttlTestClock is a manually-advanced Unix-milli clock for deterministic SQ-9
+// ttlTestClock is a manually-advanced Unix-milli clock for deterministic
 // TTL tests: it lets a test stamp a message at one instant and evaluate its
-// deadline at a later instant with NO real sleeps and NO wall-clock flakiness.
+// deadline at a later instant with no real sleeps and no wall-clock flakiness.
 type ttlTestClock struct{ ms atomic.Int64 }
 
 func (c *ttlTestClock) now() int64      { return c.ms.Load() }
@@ -29,8 +29,8 @@ func declareTTLQueue(t *testing.T, b *StorageBroker, name string, args map[strin
 
 // TestDeliverMessage_ExpiredHeadCheck_DeadLetters pins the consumer-path
 // delivery-time head-check: a message whose effective TTL elapsed before a
-// consumer could claim it is dead-lettered (reason=expired) through the W3 seam
-// and NEVER delivered, and the source queue depth drops to zero exactly once.
+// consumer could claim it is dead-lettered (reason=expired) through the dead-letter seam
+// and never delivered, and the source queue depth drops to zero exactly once.
 func TestDeliverMessage_ExpiredHeadCheck_DeadLetters(t *testing.T) {
 	b, cleanup := createTestBroker(t)
 	defer cleanup()
@@ -47,13 +47,13 @@ func TestDeliverMessage_ExpiredHeadCheck_DeadLetters(t *testing.T) {
 	// Publish stamps EnqueueUnixMilli = 1_000_000; deadline = 1_005_000.
 	publishToSource(t, b, "src", "hello")
 
-	// Advance past the deadline BEFORE a consumer can claim, so the poll loop's
+	// Advance past the deadline before a consumer can claim, so the poll loop's
 	// head-check sees an expired message.
 	clk.set(1_005_001)
 
 	c := registerManualConsumer(t, b, "src", "c1", 10, 10)
 
-	// The expired message must NOT be delivered.
+	// The expired message must not be delivered.
 	select {
 	case d := <-c.Messages:
 		t.Fatalf("expired message was delivered instead of dead-lettered: tag=%d", d.DeliveryTag)
@@ -113,7 +113,7 @@ func TestGetMessageForGet_ExpiredHeadCheck_DeadLetters(t *testing.T) {
 }
 
 // TestTTL_NoDeadLetterExchange_Drops verifies an expired message on a queue with
-// x-message-ttl but NO dead-letter exchange is simply dropped (not delivered,
+// x-message-ttl but no dead-letter exchange is simply dropped (not delivered,
 // not republished anywhere), and depth returns to zero.
 func TestTTL_NoDeadLetterExchange_Drops(t *testing.T) {
 	b, cleanup := createTestBroker(t)
@@ -144,7 +144,7 @@ func TestTTL_NotExpired_Delivered(t *testing.T) {
 	declareTTLQueue(t, b, "q", map[string]interface{}{"x-message-ttl": 60000})
 	require.NoError(t, b.PublishMessage("", "q", &protocol.Message{RoutingKey: "q", Body: []byte("live")}))
 
-	// Only 1s later — well within the 60s TTL.
+	// Only 1s later, well within the 60s TTL.
 	clk.advance(1000)
 	msg := drainOne(t, b, "q")
 	require.NotNil(t, msg, "message within its TTL must be delivered")
@@ -174,12 +174,12 @@ func TestTTL_PerMessageExpiration_IsMinWithQueue(t *testing.T) {
 }
 
 // TestTTL_ZeroTTL_DroppedNotDelivered documents and pins the ttl=0 divergence
-// from RabbitMQ. RabbitMQ delivers a ttl=0 message IFF a consumer is ready at
+// from RabbitMQ. RabbitMQ delivers a ttl=0 message iff a consumer is ready at
 // publish (direct handoff); it otherwise drops it. StrangeQ has no publish-time
-// direct handoff — a ttl=0 message is stamped with deadline==enqueue and is
+// direct handoff: a ttl=0 message is stamped with deadline==enqueue and is
 // therefore expired at the very first delivery/get head-check, so even a parked-
 // ready consumer never receives it. This test locks that drop-not-deliver
-// behavior (flagged for W7 to confirm against real RabbitMQ).
+// behavior (to be confirmed against real RabbitMQ).
 func TestTTL_ZeroTTL_DroppedNotDelivered(t *testing.T) {
 	b, cleanup := createTestBroker(t)
 	defer cleanup()
@@ -208,11 +208,11 @@ func TestTTL_ZeroTTL_DroppedNotDelivered(t *testing.T) {
 }
 
 // TestTTL_MalformedExpiration_NotStampedAndDelivered verifies a message with a
-// malformed/non-numeric per-message expiration on a queue with NO queue TTL is
-// treated as having no TTL: it is NOT stamped with an anchor at publish (so the
+// malformed/non-numeric per-message expiration on a queue with no queue TTL is
+// treated as having no TTL: it is not stamped with an anchor at publish (so the
 // delivery head-check never even recomputes a deadline for it) and it is
 // delivered normally regardless of how much wall-clock time passes. Pins the
-// W7 "malformed expiration = no-TTL" divergence at the stamp boundary.
+// "malformed expiration = no-TTL" divergence at the stamp boundary.
 func TestTTL_MalformedExpiration_NotStampedAndDelivered(t *testing.T) {
 	b, cleanup := createTestBroker(t)
 	defer cleanup()
@@ -230,19 +230,19 @@ func TestTTL_MalformedExpiration_NotStampedAndDelivered(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(0), stored.EnqueueUnixMilli, "malformed expiration must not stamp an anchor")
 
-	// Even far in the "future", the message is delivered — it never expires.
+	// Even far in the "future", the message is delivered and never expires.
 	clk.advance(1 << 40)
 	got := drainOne(t, b, "q")
 	require.NotNil(t, got, "a malformed-expiration message must be delivered, never expired")
 	require.Equal(t, []byte("keep"), got.Body)
 }
 
-// BenchmarkDeliver_NoTTL_ZeroCost proves the SQ-9 delivery-time TTL check is
+// BenchmarkDeliver_NoTTL_ZeroCost proves the delivery-time TTL check is
 // genuinely zero-cost on the no-TTL hot path: it installs a TTL clock that
 // counts every read and drives the full deliverMessage path with messages that
-// carry NO per-message expiration on a queue with NO TTL policy. Because the
+// carry no per-message expiration on a queue with no TTL policy. Because the
 // anchor (EnqueueUnixMilli) is never stamped, the EnqueueUnixMilli==0 gate
-// short-circuits before any wall-clock read — the benchmark FAILS if the path
+// short-circuits before any wall-clock read; the benchmark fails if the path
 // performs even one TTL-clock read.
 func BenchmarkDeliver_NoTTL_ZeroCost(b *testing.B) {
 	broker, cleanup := createTestBroker(b)

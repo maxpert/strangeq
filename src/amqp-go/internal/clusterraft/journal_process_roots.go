@@ -46,7 +46,8 @@ type journalProcessRoots struct {
 	pendingSnapshotCount atomic.Int64
 	retiredSnapshots     map[string]uint64
 	snapshotBytes        *atomic.Int64
-	liveSealedEnd        int64 // Owner only; explicitly NOT a physical certificate.
+	unlinkSnapshot       func(group uint64, name string) error
+	liveSealedEnd        int64 // Owner only; explicitly not a physical certificate.
 	recoverEnd           int64 // -1 scans the selected same-kernel live suffix.
 }
 
@@ -309,6 +310,15 @@ func (r *journalProcessRoots) syncClosureFile(path string) error {
 	return errors.Join(r.strict.syncFile(file), file.Close())
 }
 
+// certifyWouldRelease reports whether a certify would free something: the
+// certified manifest names an older index than the live one, or retired blobs
+// wait for a reap. Only the writer, which owns s.manifest, calls it.
+func (r *journalProcessRoots) certifyWouldRelease(s *journalSegmentStorage) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return len(r.retiredSnapshots) != 0 || r.physicalManifest.checkpoint != s.manifest.checkpoint
+}
+
 func (r *journalProcessRoots) certify(w *journalSegmentOutput) error {
 	s := w.store
 	manifest, root, err := r.selectPhysicalClosure(w)
@@ -484,19 +494,9 @@ func (s *journalGroupStore) sweepProcessSnapshots() {
 			pending = append(pending, name)
 			continue
 		}
-		path := filepath.Join(s.node.dir, name)
-		info, err := os.Stat(path)
-		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				pending = append(pending, name)
-			}
-			continue
-		}
-		if err = os.Remove(path); err != nil {
+		if err := s.node.unlinkSnapshot(s.group, name); err != nil {
 			pending = append(pending, name)
-			continue
 		}
-		s.node.snapshotBytes.Add(-info.Size())
 	}
 	if len(pending) != 0 {
 		roots.mu.Lock()
@@ -544,27 +544,33 @@ func (r *journalProcessRoots) deferRetiredSnapshot(group uint64, name string) bo
 // barrier. File removal/accounting never occurs while holding the root mutex.
 func (r *journalProcessRoots) reapRetiredSnapshots() {
 	r.mu.Lock()
-	var names []string
-	for name := range r.retiredSnapshots {
+	groups := make(map[string]uint64)
+	for name, group := range r.retiredSnapshots {
 		if _, pinned := r.physical.SnapshotGroups[name]; !pinned {
-			names = append(names, name)
+			groups[name] = group
 			delete(r.retiredSnapshots, name)
 		}
 	}
 	r.mu.Unlock()
-	var retry []string
-	for _, name := range names {
+	retry := make(map[string]uint64)
+	for name, group := range groups {
+		if r.unlinkSnapshot != nil {
+			if err := r.unlinkSnapshot(group, name); err != nil {
+				retry[name] = group
+			}
+			continue
+		}
 		path := filepath.Join(r.dir, name)
 		info, err := os.Stat(path)
 		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
-				retry = append(retry, name)
+				retry[name] = group
 			}
 			continue
 		}
 		if err = os.Remove(path); err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
-				retry = append(retry, name)
+				retry[name] = group
 			}
 			continue
 		}
@@ -574,8 +580,8 @@ func (r *journalProcessRoots) reapRetiredSnapshots() {
 	}
 	if len(retry) != 0 {
 		r.mu.Lock()
-		for _, name := range retry {
-			r.retiredSnapshots[name] = 0
+		for name, group := range retry {
+			r.retiredSnapshots[name] = group
 		}
 		r.mu.Unlock()
 	}

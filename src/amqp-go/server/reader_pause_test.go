@@ -9,11 +9,11 @@ import (
 )
 
 // ============================================================================
-// SQ-12 reader-pause backpressure and its three correctness bugs. Each test
+// Reader-pause backpressure and its three correctness bugs. Each test
 // drives readFrames directly over a net.Pipe with the connection registered in
 // s.Connections so applyAlarmBits' wake path reaches it. The connections do NOT
 // advertise the connection.blocked capability, so no control frames are written
-// to the client side — keeping these tests focused purely on the reader's
+// to the client side, keeping these tests focused purely on the reader's
 // park/resume/liveness behavior. Run under -race.
 // ============================================================================
 
@@ -33,7 +33,7 @@ func registerPauseConn(t *testing.T, srv *Server) (*protocol.Connection, net.Con
 func ackFrameBytes(t testing.TB) []byte {
 	t.Helper()
 	// basic.ack payload: delivery-tag (uint64) + flags (octet). Content is
-	// irrelevant here — only the class/method header matters for the divert.
+	// irrelevant here; only the class/method header matters for the divert.
 	frame := protocol.EncodeMethodFrameForChannel(1, 60, protocol.BasicAck, make([]byte, 9))
 	data, err := frame.MarshalBinary()
 	if err != nil {
@@ -42,11 +42,10 @@ func ackFrameBytes(t testing.TB) []byte {
 	return data
 }
 
-// TestReaderPause_ConsumerOnlyNotThrottled is the C1 proving test: a
+// TestReaderPause_ConsumerOnlyNotThrottled is a proving test: a
 // consumer-only connection (never published) must NOT have its reader paused
-// while a resource alarm is active — its acks keep flowing so queues can drain
-// and a memory alarm can clear. This fails against the old block-everyone
-// full-reader-pause behavior.
+// while a resource alarm is active; its acks keep flowing so queues can drain
+// and a memory alarm can clear. A block-everyone full reader pause would fail it.
 func TestReaderPause_ConsumerOnlyNotThrottled(t *testing.T) {
 	srv := makeTestServer()
 	srv.Connections = map[string]*protocol.Connection{}
@@ -54,7 +53,7 @@ func TestReaderPause_ConsumerOnlyNotThrottled(t *testing.T) {
 	conn, clientConn := registerPauseConn(t, srv)
 	defer clientConn.Close()
 	conn.HeartbeatSec.Store(0)
-	// conn.HasPublished stays false — this is a pure consumer.
+	// conn.HasPublished stays false; this is a pure consumer.
 
 	srv.applyAlarmBits(AlarmMemory) // alarm active for the whole test
 
@@ -72,7 +71,7 @@ func TestReaderPause_ConsumerOnlyNotThrottled(t *testing.T) {
 	case <-readerDone:
 		t.Fatal("reader exited unexpectedly")
 	case <-time.After(1500 * time.Millisecond):
-		t.Fatal("consumer-only reader was throttled during an alarm — ack never read (queue can never drain)")
+		t.Fatal("consumer-only reader was throttled during an alarm; ack never read (queue can never drain)")
 	}
 
 	srv.applyAlarmBits(0)
@@ -90,7 +89,7 @@ func TestReaderPause_PausesWhileAlarmedResumesOnClear(t *testing.T) {
 	conn, clientConn := registerPauseConn(t, srv)
 	defer clientConn.Close()
 	conn.HeartbeatSec.Store(0)
-	conn.HasPublished.Store(true) // a publisher — subject to reader-pause
+	conn.HasPublished.Store(true) // a publisher: subject to reader-pause
 
 	// Arm before the reader starts so its first loop iteration parks.
 	srv.applyAlarmBits(AlarmMemory)
@@ -108,9 +107,9 @@ func TestReaderPause_PausesWhileAlarmedResumesOnClear(t *testing.T) {
 	case f := <-conn.FrameQueue:
 		t.Fatalf("reader consumed a frame while paused: %+v", f)
 	case <-writeDone:
-		t.Fatal("client write completed while paused — the frame was consumed")
+		t.Fatal("client write completed while paused; the frame was consumed")
 	case <-time.After(300 * time.Millisecond):
-		// still parked — correct
+		// still parked, correct
 	}
 
 	srv.applyAlarmBits(0) // clear -> wake the reader
@@ -144,7 +143,7 @@ func TestReaderPause_LongParkDoesNotTripHeartbeatClose(t *testing.T) {
 	conn, clientConn := registerPauseConn(t, srv)
 	defer clientConn.Close()
 	conn.HeartbeatSec.Store(1)    // 2*hb = 2s heartbeat-missed window
-	conn.HasPublished.Store(true) // a publisher — subject to reader-pause
+	conn.HasPublished.Store(true) // a publisher, subject to reader-pause
 
 	srv.applyAlarmBits(AlarmMemory)
 	readerDone := make(chan struct{})
@@ -166,7 +165,7 @@ func TestReaderPause_LongParkDoesNotTripHeartbeatClose(t *testing.T) {
 	select {
 	case f := <-conn.FrameQueue:
 		if f == nil {
-			t.Fatal("FrameQueue closed — reader died instead of reading the post-park frame")
+			t.Fatal("FrameQueue closed; reader died instead of reading the post-park frame")
 		}
 	case <-readerDone:
 		t.Fatal("reader closed instead of reading the post-park frame (stale-deadline false-close)")
@@ -190,7 +189,7 @@ func TestReaderPause_LostWakeupFree(t *testing.T) {
 	conn, clientConn := registerPauseConn(t, srv)
 	defer clientConn.Close()
 	conn.HeartbeatSec.Store(0)
-	conn.HasPublished.Store(true) // a publisher — subject to reader-pause
+	conn.HasPublished.Store(true) // a publisher, subject to reader-pause
 
 	srv.applyAlarmBits(AlarmMemory) // arm; reader parks on start
 	readerDone := make(chan struct{})
@@ -198,7 +197,7 @@ func TestReaderPause_LostWakeupFree(t *testing.T) {
 
 	const cycles = 500
 	for i := 0; i < cycles; i++ {
-		srv.applyAlarmBits(0) // clear + poke wake — reader must resume
+		srv.applyAlarmBits(0) // clear + poke wake: reader must resume
 		go func() { _, _ = clientConn.Write(nonAckPublishFrameBytes(t, 8)) }()
 		select {
 		case f := <-conn.FrameQueue:
@@ -218,7 +217,7 @@ func TestReaderPause_LostWakeupFree(t *testing.T) {
 
 // TestReaderPause_HeartbeatsDisabledLiveness proves BUG C (heartbeat-disabled
 // liveness): with hb==0 and an alarm that never clears, a parked reader must
-// still unwind when the peer dies — via the bounded park re-arm that breaks out
+// still unwind when the peer dies, via the bounded park re-arm that breaks out
 // to probe the socket.
 func TestReaderPause_HeartbeatsDisabledLiveness(t *testing.T) {
 	srv := makeTestServer()
@@ -226,7 +225,7 @@ func TestReaderPause_HeartbeatsDisabledLiveness(t *testing.T) {
 	srv.alarmParkProbe = 100 * time.Millisecond // fast liveness re-arm
 	conn, clientConn := registerPauseConn(t, srv)
 	conn.HeartbeatSec.Store(0)    // heartbeats disabled
-	conn.HasPublished.Store(true) // a publisher — subject to reader-pause
+	conn.HasPublished.Store(true) // a publisher, subject to reader-pause
 
 	srv.applyAlarmBits(AlarmMemory) // arm and never clear
 	readerDone := make(chan struct{})

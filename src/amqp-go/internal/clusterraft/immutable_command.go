@@ -21,6 +21,14 @@ func (s *immutableJournalCommandSource) ImmutableJournalCommandBacking() (prefix
 	return s.prefix, s.capacity
 }
 
+func (s *immutableJournalCommandSource) JournalSpan() (spanStart, spanEnd, base int64) {
+	return forwardJournalSpan(s.journalCommandReader)
+}
+
+func (s *immutableJournalCommandSource) JournalRangeReader() io.ReaderAt {
+	return forwardJournalRangeReader(s.journalCommandReader)
+}
+
 func (s *immutableJournalCommandSource) Retain() (io.ReaderAt, func(), error) {
 	if source, ok := s.journalCommandReader.(interface {
 		Retain() (io.ReaderAt, func(), error)

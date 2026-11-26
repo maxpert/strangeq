@@ -1,0 +1,198 @@
+package cluster
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/maxpert/amqp-go/internal/clusterqueue"
+	"github.com/maxpert/amqp-go/internal/clusterraft"
+	"github.com/maxpert/amqp-go/internal/clusterwire"
+	"github.com/stretchr/testify/require"
+	pb "go.etcd.io/raft/v3/raftpb"
+)
+
+// A refused publish must reach the caller as clusterraft.ErrBusy, wrapped in
+// ErrUnavailable so retryRoute keeps probing, because the server parks a busy
+// publish and nacks an unavailable one.
+func TestQuotaPressureParksPublishesAndStillCommitsAcks(t *testing.T) {
+	c := newQueueCluster(t, 2, 2, 128<<20)
+	for i := range c.nodes {
+		c.start(i)
+	}
+	leaderIndex := c.leader()
+	leader, remote := c.nodes[leaderIndex], c.nodes[1-leaderIndex]
+	s := openQueueSession(t, leader, "stuck")
+	submitCommand(t, leader, clusterqueue.QueueCommand{Kind: clusterqueue.UpgradeMachine, MachineVersion: clusterqueue.MachineVersionIndexed})
+	s.publishOne(leader, []byte("stuck"))
+	claim := s.command(clusterqueue.ClaimMessage)
+	claimed := submitCommand(t, leader, claim)
+	require.Equal(t, []byte("stuck"), claimed.Result.Delivery.Body)
+
+	filler := bytes.Repeat([]byte{0xAB}, 512<<10)
+	group := leader.group(1)
+	for published := 0; !group.QuotaUnderPressure(); published++ {
+		require.Less(t, published, 400, "the quota never reached pressure")
+		s.publishOne(leader, filler)
+	}
+
+	publish, err := clusterqueue.EncodePublishCommand(s.queue, 0, clusterqueue.PublishRecord{Body: []byte("blocked")})
+	require.NoError(t, err)
+	for name, via := range map[string]*Node{"local leader": leader, "remote leader": remote} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+			defer cancel()
+			_, err := via.Submit(ctx, s.queue, publish)
+			require.ErrorIs(t, err, clusterraft.ErrBusy, "the server must see busy and park, not nack")
+			require.ErrorIs(t, err, ErrUnavailable, "retryRoute keeps probing while busy")
+		})
+	}
+
+	// The ack that frees the stuck message still commits, locally and through
+	// the follower.
+	ack := s.command(clusterqueue.AckMessage)
+	ack.Attempt = claimed.Result.Delivery.Attempt
+	submitCommand(t, remote, ack)
+}
+
+// A busy refusal proposed nothing and the server paces the retry, so
+// retryRoute must not keep probing the leader with the full payload.
+func TestRetryRouteReturnsBusyAfterOneAttempt(t *testing.T) {
+	node := &Node{}
+	calls := 0
+	try := func(context.Context, uint64, []byte) ([]byte, error) {
+		calls++
+		return nil, fmt.Errorf("%w: %w", ErrUnavailable, clusterraft.ErrBusy)
+	}
+	start := time.Now()
+	_, err := node.retryRoute(context.Background(), 1, nil, try)
+	require.ErrorIs(t, err, clusterraft.ErrBusy)
+	require.ErrorIs(t, err, ErrUnavailable)
+	require.Equal(t, 1, calls)
+	require.Less(t, time.Since(start), 30*time.Millisecond)
+}
+
+func TestRetryRouteBusyAfterLeaderChangeStillReturnsAtOnce(t *testing.T) {
+	node := &Node{}
+	calls := 0
+	try := func(context.Context, uint64, []byte) ([]byte, error) {
+		calls++
+		if calls < 3 {
+			return nil, ErrUnavailable
+		}
+		return nil, fmt.Errorf("%w: %w", ErrUnavailable, clusterraft.ErrBusy)
+	}
+	_, err := node.retryRoute(context.Background(), 1, nil, try)
+	require.ErrorIs(t, err, clusterraft.ErrBusy)
+	require.Equal(t, 3, calls, "plain unavailable keeps retrying until a busy refusal")
+
+	calls = -100
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	_, err = node.retryRoute(ctx, 1, nil, try)
+	require.ErrorIs(t, err, ErrUnavailable)
+	require.NotErrorIs(t, err, clusterraft.ErrBusy, "plain unavailable stays unavailable")
+}
+
+func TestSnapshotChunkRejectsUnknownGroupAndSender(t *testing.T) {
+	node := &Node{groups: map[uint64]*clusterraft.Group{}}
+	_, err := node.SnapshotChunk(context.Background(), clusterwire.SnapshotChunk{Group: 9, From: 2, Index: 1, Term: 1, Total: 1})
+	require.ErrorIs(t, err, ErrUnavailable)
+}
+
+func TestPrepareSnapshotTokensLeavesOtherMessagesAlone(t *testing.T) {
+	plain := raftSendTestSnapshot(5)
+	app := raftSendTestAppend(1)
+	messages := []*pb.Message{plain, app}
+	require.NoError(t, prepareSnapshotTokens(nil, messages))
+	require.Same(t, plain, messages[0])
+	require.Same(t, app, messages[1])
+}
+
+func TestExecuteProposalClassifiesRefusalsBeforeTheLog(t *testing.T) {
+	c := newQueueCluster(t, 2, 2, 128<<20)
+	for i := range c.nodes {
+		c.start(i)
+	}
+	leaderIndex := c.leader()
+	leader := c.nodes[leaderIndex]
+	publish, err := clusterqueue.EncodePublishCommand("q", 0, clusterqueue.PublishRecord{Body: []byte("x")})
+	require.NoError(t, err)
+
+	expired, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.Equal(t, unavailable, leader.executeProposal(expired, 1, publish, nil).code,
+		"nothing was proposed, so the publish is safe to retry")
+
+	// With the follower gone the entry reaches the log but cannot commit.
+	c.stop(1 - leaderIndex)
+	ctx, cancelTimeout := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancelTimeout()
+	require.Equal(t, uncertain, leader.executeProposal(ctx, 1, publish, nil).code,
+		"a proposal in the log may still commit")
+}
+
+func TestProposalErrorReplyChecksPostProposeSentinelsFirst(t *testing.T) {
+	status := func() clusterraft.Status { return clusterraft.Status{Leader: 7} }
+	cases := []struct {
+		name string
+		err  error
+		want reply
+	}{
+		{"leadership lost wrapping busy", errors.Join(clusterraft.ErrLeadershipLost, clusterraft.ErrBusy), reply{code: uncertain}},
+		{"leadership lost wrapping not proposed", errors.Join(clusterraft.ErrLeadershipLost, clusterraft.ErrNotProposed), reply{code: uncertain}},
+		{"leadership lost wrapping not leader", errors.Join(clusterraft.ErrLeadershipLost, clusterraft.ErrNotLeader), reply{code: uncertain}},
+		{"busy", clusterraft.ErrBusy, reply{code: busy}},
+		{"quota pressure", clusterraft.ErrQuotaPressure, reply{code: quotaPressure}},
+		{"quota pressure wrapped", fmt.Errorf("x: %w", clusterraft.ErrQuotaPressure), reply{code: quotaPressure}},
+		{"leadership lost wrapping quota pressure", errors.Join(clusterraft.ErrLeadershipLost, clusterraft.ErrQuotaPressure), reply{code: uncertain}},
+		{"not leader", clusterraft.ErrNotLeader, reply{code: redirect, leader: 7}},
+		{"not proposed", clusterraft.ErrNotProposed, reply{code: unavailable}},
+		{"too large", clusterraft.ErrTooLarge, reply{code: oversize}},
+		{"other", errors.New("x"), reply{code: uncertain}},
+	}
+	for _, c := range cases {
+		require.Equal(t, c.want, proposalErrorReply(c.err, status), c.name)
+	}
+}
+
+// A remote leader's quota refusal travels as its own wire code and comes back
+// as ErrQuotaPressure, so the dead-letter worker still backs off cross-shard.
+func TestRoutedRefusalKeepsQuotaPressure(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		code     byte
+		pressure bool
+	}{
+		{"quota pressure", quotaPressure, true},
+		{"plain busy", busy, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := clusterwire.Config{
+				ClusterID: "routing-pressure", Listen: "127.0.0.1:0", Timeout: time.Second,
+				Token: base64.RawURLEncoding.EncodeToString(make([]byte, 32)), AllowInsecure: true,
+			}
+			addr := startRoutingPeer(t, cfg, func() ([]byte, error) {
+				return encodeReply(reply{code: tc.code}), nil
+			})
+			client, err := clusterwire.NewClient(cfg)
+			require.NoError(t, err)
+			t.Cleanup(client.Close)
+			node := &Node{client: client, routes: make(map[uint64]uint64)}
+			node.current.Store(&view{
+				Nodes:      []Peer{{ID: 1, Address: addr}},
+				Placements: []placement{{Group: 1, Voters: []uint64{1}}},
+			})
+			start := time.Now()
+			_, err = node.retryRoute(context.Background(), 1, []byte("command"), node.trySubmit)
+			require.ErrorIs(t, err, ErrUnavailable)
+			require.ErrorIs(t, err, clusterraft.ErrBusy)
+			require.Equal(t, tc.pressure, errors.Is(err, clusterraft.ErrQuotaPressure))
+			require.Less(t, time.Since(start), 30*time.Millisecond, "retryRoute returns at once, like busy")
+		})
+	}
+}

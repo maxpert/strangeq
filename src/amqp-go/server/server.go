@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -45,6 +46,7 @@ type Server struct {
 
 	clusterDeadLetterCancel context.CancelFunc
 	clusterDeadLetterDone   chan struct{}
+	clusterBorrowDone       chan struct{}
 
 	messagesPublished atomic.Int64
 	messagesDelivered atomic.Int64
@@ -52,43 +54,49 @@ type Server struct {
 	bytesSent         atomic.Int64
 
 	// _alarmPad separates alarmState from the hot per-message write counters
-	// above. alarmState is loaded on every publish (the SQ-12 gate) but the
+	// above. alarmState is loaded on every publish (the gate) but the
 	// counters above are stored on every publish/deliver; without a cache-line
 	// gap the read-mostly alarmState would false-share with those hot writes and
 	// bounce the line between cores. One 64-byte cache line of padding.
 	_alarmPad [64]byte
 
-	// alarmState is the SQ-12 resource-alarm bitmask: bit0 = memory (AlarmMemory),
+	// alarmState is the resource-alarm bitmask: bit0 = memory (AlarmMemory),
 	// bit1 = disk (AlarmDisk). Zero means no active alarm. The publish gate is a
-	// single atomic load + not-taken branch when unset. W6/SQ-12 drives the bits
-	// from the AlarmMonitor; W1 only provides the field and accessor. alarmState
+	// single atomic load + not-taken branch when unset. The AlarmMonitor drives the bits
+	// alarmState
 	// itself doubles as the "publishBlocked" flag the reader-pause consults.
 	alarmState atomic.Uint32
 
 	// publishedWhileBlocked counts publishes that completed while a resource
-	// alarm was active (SQ-12). Only written on the not-taken publish-gate
+	// alarm was active. Only written on the not-taken publish-gate
 	// branch (rare), so it does not need hot-path cache-line isolation.
 	publishedWhileBlocked atomic.Int64
 
-	// alarm holds the resolved resource-alarm thresholds + samplers (SQ-12), or
+	// alarmNotifyOnly marks alarm bits that notify (blocked/unblocked, AlarmState)
+	// without pausing readers: the journal-only disk bit, because the cluster
+	// capacity park and the depth gate already stop publishes and a hard-paused
+	// reader starves the heartbeat so the client times out and nobody resumes.
+	alarmNotifyOnly atomic.Uint32
+
+	// alarm holds the resolved resource-alarm thresholds + samplers, or
 	// nil when resource alarms are disabled. When nil the monitor goroutine is
 	// never spawned and the broker does zero RSS/Statfs sampling (the unset
 	// zero-cost contract). Set once during Build; read-only thereafter.
 	alarm *alarmThresholds
 
-	// alarmParkProbe overrides the reader-park liveness re-arm interval (SQ-12).
+	// alarmParkProbe overrides the reader-park liveness re-arm interval.
 	// Zero falls back to defaultAlarmParkProbe. Tests set it small; production
 	// leaves it at the default.
 	alarmParkProbe time.Duration
 
 	// readerBackpressureProbe overrides the reader-backpressure hand-off probe
-	// interval (SQ-13). Zero falls back to Config.Network.ReaderBackpressureProbeMS
+	// interval. Zero falls back to Config.Network.ReaderBackpressureProbeMS
 	// (and then to defaultReaderBackpressureProbe). Tests set it small; production
 	// leaves it unset and drives it from config.
 	readerBackpressureProbe time.Duration
 
 	// depthLivenessProbe overrides the queue-depth reader-park liveness interval
-	// (iteration 2, option A). Zero falls back to depthBackpressureLivenessInterval.
+	// Zero falls back to depthBackpressureLivenessInterval.
 	// Tests set it small; production leaves it at the default.
 	depthLivenessProbe time.Duration
 
@@ -97,9 +105,9 @@ type Server struct {
 	alarmCancel context.CancelFunc
 
 	// unsafeRecovery holds the boot-gating recovery faults that
-	// --unsafe-recovery overrode, or nil on a clean boot. It is a PURE APPEND
-	// at the end of the struct so every field above — in particular the
-	// _alarmPad / alarmState cache-line isolation — keeps its byte offset.
+	// --unsafe-recovery overrode, or nil on a clean boot. It is a pure append
+	// at the end of the struct so every field above, in particular the
+	// _alarmPad / alarmState cache-line isolation, keeps its byte offset.
 	// Written once during Build, read-only thereafter.
 	unsafeRecovery []*interfaces.RecoveryFault
 
@@ -110,22 +118,22 @@ type Server struct {
 	// generateConsumerTag overrides the source of server-generated consumer
 	// tags for THIS server. Nil in production, which is the whole contract:
 	// consumerTagGenerator() falls back to protocol.GenerateConsumerTag, so no
-	// construction site has to remember to set it. It exists for one reason —
+	// construction site has to remember to set it. It exists for one reason,
 	// with a 128-bit random draw the re-draw branch in claimConsumerTag is
 	// unreachable, so "a generated tag cannot collide with a client-supplied
 	// tag on the same channel" would be a documented premise rather than an
-	// asserted one (canon rule 11). A test substitutes a colliding generator to
+	// asserted one. A test substitutes a colliding generator to
 	// drive that branch.
 	//
 	// It is a FIELD, not a package-level var, deliberately. As a process-global
 	// it was race-free only for as long as no test in this package called
-	// t.Parallel() — a load-bearing premise written down nowhere, inside the
+	// t.Parallel(); a load-bearing premise written down nowhere, inside the
 	// very seam that exists to stop premises being written down instead of
 	// checked. Per-server scoping removes the premise rather than documenting
 	// it. Appended at the end of the struct so no pre-existing field moves.
 	generateConsumerTag func() string
 
-	// --- WS-B (append-only; see specs/WS-B-server-safety.md) ---
+	// --- Connection safety (append-only) ---
 	pendingHandshakes            atomic.Int64  // sockets accepted but not yet past connection.open-ok
 	headerTimeoutOverride        time.Duration // tests; 0 → protocolHeaderTimeout
 	handshakeTimeoutOverride     time.Duration // tests; 0 → handshakeTimeout
@@ -134,7 +142,7 @@ type Server struct {
 	closeOKTimeoutOverride       time.Duration // tests; 0 → connectionCloseOKTimeout
 	frameQueueByteBudgetOverride int64         // tests; 0 → defaultFrameQueueByteBudget
 
-	// --- WS-I Phase B: header-time fair publish lease (append-only) ---
+	// --- Header-time fair publish lease (append-only) ---
 	limiterStepHook func(step string) // tests only; nil in production (per-step observation)
 	leaseCreated    *atomic.Int64     // tests only; nil in production (grant counter)
 	leaseReleased   *atomic.Int64     // tests only; nil in production (release counter)
@@ -143,16 +151,16 @@ type Server struct {
 
 	runtimes       sync.Map           // *protocol.Connection → *connRuntime
 	panics         atomic.Int64       // exposed via PanicCount()
-	storage        interfaces.Storage // retained from Build (§11.4)
+	storage        interfaces.Storage // retained from Build
 	ownsStorage    bool               // builder created it (not WithStorage)
 	ownsBroker     bool               // builder created the StorageBroker (not WithUnifiedBroker)
 	connWG         sync.WaitGroup     // one per handleConnection (dispatchAccepted Adds)
 	shutdownOnce   sync.Once
 	shutdownErr    error
 	storageClosed  atomic.Bool           // set after storage.Close returns (tests/health)
-	onConnTornDown func(rt *connRuntime) // tests only; nil in production (cold path, §13)
+	onConnTornDown func(rt *connRuntime) // tests only; nil in production (cold path)
 
-	// --- Task 2: publisher-park instrumentation (append-only) ---
+	// --- publisher-park instrumentation ---
 	//
 	// One queue-depth reader park is one episode of the publisher being paced:
 	// the reader stops pulling publishes off the socket until the queue drains
@@ -164,7 +172,7 @@ type Server struct {
 	publisherParkNanos atomic.Int64
 	publisherParkedNow atomic.Int64
 
-	// --- Spec 06 §3.4: live backpressure gauges (append-only) ---
+	// --- Live backpressure gauges (append-only) ---
 	//
 	// depthGatedNow is the number of connections currently gated by the
 	// queue-depth reader backpressure; readerPausedNow is the number of readers
@@ -174,7 +182,7 @@ type Server struct {
 	depthGatedNow   atomic.Int64
 	readerPausedNow atomic.Int64
 
-	// --- BOB-11: coherent entity counters (append-only) ---
+	// --- Coherent entity counters (append-only) ---
 	//
 	// entityGate serialises every update to the five entity counters plus the
 	// monotonic generation, and the snapshot read. It is a control-plane lock:
@@ -195,18 +203,18 @@ type Server struct {
 	entityGeneration    uint64
 	entityObserverWired bool
 	// entityBindingsWired is true once InitEntityCounters has seeded the
-	// binding count from the broker's aggregate binding seam (BOB-4). It is
+	// binding count from the broker's aggregate binding seam. It is
 	// the switch that makes SnapshotEntityTotals return a non-nil Bindings;
 	// a custom UnifiedBroker without the seam leaves it false (JSON null).
 	entityBindingsWired bool
 
-	// --- Management control plane (append-only; spec mgmt-01 §4) ---
+	// --- Management control plane (append-only) ---
 	//
 	// management is the optional control-plane HTTP surface. The builder stores
 	// it; the CALLER starts it after Build (exactly as telemetry does). Shutdown
 	// stops it before storage closes. nil when management is disabled, which is
-	// the default — no field is read on any AMQP path, so the disabled surface
-	// is zero-cost (SEC-001).
+	// the default; no field is read on any AMQP path, so the disabled surface
+	// is zero-cost.
 	management ManagementSurface
 }
 
@@ -215,7 +223,7 @@ type Server struct {
 func (s *Server) Management() ManagementSurface { return s.management }
 
 // PublisherParkStats returns (number of completed reader parks, total parked
-// seconds, number of parks currently in progress). Diagnostic only (Task 2).
+// seconds, number of parks currently in progress). Diagnostic only.
 func (s *Server) PublisherParkStats() (count uint64, seconds float64, current int64) {
 	return s.publisherParkCount.Load(),
 		float64(s.publisherParkNanos.Load()) / float64(time.Second),
@@ -223,11 +231,11 @@ func (s *Server) PublisherParkStats() (count uint64, seconds float64, current in
 }
 
 // DepthGatedCurrent is the number of connections currently gated by the
-// queue-depth reader backpressure (spec 06 §3.4). Read at scrape time.
+// queue-depth reader backpressure. Read at scrape time.
 func (s *Server) DepthGatedCurrent() int64 { return s.depthGatedNow.Load() }
 
 // ReaderPausedCurrent is the number of readers currently parked on the
-// frame-budget hand-off (spec 06 §3.4). Read at scrape time.
+// frame-budget hand-off. Read at scrape time.
 func (s *Server) ReaderPausedCurrent() int64 { return s.readerPausedNow.Load() }
 
 // markUnsafeRecovery records that this process booted with --unsafe-recovery
@@ -297,7 +305,7 @@ func (s *Server) consumerTagGenerator() func() string {
 	return protocol.GenerateConsumerTag
 }
 
-// Resource-alarm bits stored in Server.alarmState (SQ-12). Part of the Wave 2
+// Resource-alarm bits stored in Server.alarmState. Part of the
 // frozen contract: bit0 = memory pressure, bit1 = disk pressure.
 const (
 	AlarmMemory uint32 = 1 << 0
@@ -306,7 +314,7 @@ const (
 
 // AlarmState returns the current resource-alarm bitmask (see AlarmMemory /
 // AlarmDisk). A single atomic load; safe for concurrent use. The publish hot
-// path uses this to gate on active alarms (SQ-12).
+// path uses this to gate on active alarms.
 func (s *Server) AlarmState() uint32 {
 	return s.alarmState.Load()
 }
@@ -329,6 +337,12 @@ func (s *Server) Start() error {
 		s.clusterDeadLetterCancel = cancel
 		done := make(chan struct{})
 		s.clusterDeadLetterDone = done
+		borrowDone := make(chan struct{})
+		s.clusterBorrowDone = borrowDone
+		go func() {
+			defer close(borrowDone)
+			cluster.runClusterBorrowReleases(ctx)
+		}()
 		go func() {
 			defer close(done)
 			cluster.runClusterDeadLetters(ctx)
@@ -336,8 +350,8 @@ func (s *Server) Start() error {
 	}
 	s.Mutex.Unlock()
 
-	// The server is actually serving now — the lifecycle only used to reach
-	// "running" after Start returned (i.e. on the way down).
+	// The server is actually serving now; the lifecycle is marked
+	// "running" here, not after Start returns (i.e. on the way down).
 	if s.Lifecycle != nil {
 		s.Lifecycle.markRunning()
 	}
@@ -358,8 +372,8 @@ func (s *Server) Start() error {
 		s.Log.Info("Started system metrics collection")
 	}
 
-	// SQ-12: start the resource-alarm monitor (no-op / not spawned when alarms
-	// are disabled — the unset zero-cost contract).
+	// Start the resource-alarm monitor (no-op / not spawned when alarms
+	// are disabled; the unset zero-cost contract).
 	if s.startAlarmMonitor() {
 		s.Log.Info("Started resource-alarm monitor",
 			zap.Duration("interval", s.alarm.interval))
@@ -431,14 +445,14 @@ func underlyingTCPConn(conn net.Conn) *net.TCPConn {
 	return nil
 }
 
-// tuneSocket applies TCP-level tuning to a freshly accepted connection (SQ-2):
+// tuneSocket applies TCP-level tuning to a freshly accepted connection:
 //   - TCP_NODELAY (disable Nagle) so small confirm/RPC frames flush immediately
 //     instead of waiting to coalesce. Nagle interacting with the peer's delayed
 //     ACK can stall a publish-confirm round trip up to ~40ms.
 //   - SO_RCVBUF / SO_SNDBUF sized from Network.Read/WriteBufferSize so the
 //     kernel can hold larger in-flight windows under throughput bursts.
 //
-// It is a no-op for non-TCP connections. Failures are logged, not fatal — the
+// It is a no-op for non-TCP connections. Failures are logged, not fatal; the
 // connection is still usable, just untuned.
 func (s *Server) tuneSocket(conn net.Conn) {
 	tcp := underlyingTCPConn(conn)
@@ -474,14 +488,14 @@ func (s *Server) tuneSocket(conn net.Conn) {
 	}
 }
 
-// handleConnection handles a new client connection (§2.4). It owns the
+// handleConnection handles a new client connection. It owns the
 // pre-auth handshake slot from dispatchAccepted until connection.open-ok is
 // sent (or it exits), so every unauthenticated socket is bounded.
 func (s *Server) handleConnection(conn net.Conn) {
 	defer s.connWG.Done()
 	slot := &handshakeSlot{s: s}
 	defer slot.release()
-	defer s.recoverConnection(conn, "handleConnection") // §8; runs before slot.release, after finishConnection
+	defer s.recoverConnection(conn, "handleConnection") // runs before slot.release, after finishConnection
 
 	// Tune the socket before the handshake so NoDelay/buffer sizing apply to the
 	// whole connection lifetime, including connection.start-ok latency.
@@ -495,9 +509,12 @@ func (s *Server) handleConnection(conn net.Conn) {
 	}
 
 	// Create a new connection instance. All frame reads for this connection are
-	// coalesced through a bufio.Reader (SQ-1); the 8-byte protocol header above
+	// coalesced through a bufio.Reader; the 8-byte protocol header above
 	// was read raw before the buffer existed, so no buffered bytes are lost.
-	connection := protocol.NewConnectionWithReadBuffer(conn, s.Config.Network.ReadCoalesceBufferSize)
+	s.Mutex.RLock()
+	live := len(s.Connections)
+	s.Mutex.RUnlock()
+	connection := protocol.NewConnectionScaled(conn, s.Config.Network.ReadCoalesceBufferSize, live)
 	rt := s.newConnRuntime(connection, slot)
 
 	// Add to server's connections, enforcing MaxConnections
@@ -533,8 +550,8 @@ func (s *Server) handleConnection(conn net.Conn) {
 // cancels consumers, closes channels, cleans up transaction state, and
 // removes the connection from the server's connection map.
 func (s *Server) cleanupConnection(connection *protocol.Connection) {
-	// WS-I Phase B: release connection-owned publish leases FIRST, ONCE
-	// (leasesRevoked was set at teardown step 3 — this drain is once-only),
+	// Release connection-owned publish leases FIRST, ONCE
+	// (leasesRevoked was set at teardown step 3; this drain is once-only),
 	// BEFORE any channel lock or broker call below, so a panic/deadlock later
 	// in this function can never leak budget. Broker-owned transferred leases
 	// are untouched (they release on WAL completion, even after the
@@ -559,12 +576,14 @@ func (s *Server) cleanupConnection(connection *protocol.Connection) {
 	// Clean up on connection close - iterate all channels and cancel consumers
 	distributed, clustered := s.Broker.(*ClusterBroker)
 	var distributedConsumers []string
+	var distributedChannels []*protocol.Channel
 	connection.Channels.Range(func(key, value interface{}) bool {
 		channel := value.(*protocol.Channel)
+		distributedChannels = append(distributedChannels, channel)
 		channel.Mutex.Lock()
 		// Collect broker-internal consumer identities to unregister. NOT wire
 		// tags: those are only channel-scoped, so unregistering by tag would
-		// tear down whichever same-tagged consumer registered last — this
+		// tear down whichever same-tagged consumer registered last; this
 		// connection's teardown killing another connection's consumer.
 		consumerIDs := make([]string, 0, len(channel.Consumers))
 		for _, consumer := range channel.Consumers {
@@ -572,22 +591,22 @@ func (s *Server) cleanupConnection(connection *protocol.Connection) {
 		}
 		channel.Consumers = make(map[string]*protocol.Consumer)
 		channel.Closed = true
-		channel.Transactional.Store(false) // BOB-3: leaving tx mode on teardown
+		channel.Transactional.Store(false) // Leaving tx mode on teardown
 		channel.Mutex.Unlock()
 
 		connection.ChannelCount.Add(-1)
 		s.withEntityDelta("channels", -1)
 		// Record the channel close here too: connection teardown bypasses
 		// teardownChannel, so without this a still-open channel on a dropped
-		// connection left amqp_channels_total permanently high (finding 3).
+		// connection left amqp_channels_total permanently high.
 		if s.MetricsCollector != nil {
 			s.MetricsCollector.RecordChannelClosed()
 		}
 
 		// Clean up transaction state for this channel to prevent
 		// cross-connection state leak where stale tx state keyed by
-		// channelID persists after the connection is gone. Conn-scoped
-		// (D-NEW-1): only THIS connection's (conn, channel) entry is dropped;
+		// channelID persists after the connection is gone. Conn-scoped:
+		// only THIS connection's (conn, channel) entry is dropped;
 		// another connection's same-numbered tx channel is untouched.
 		if txm := s.txm(connection); txm != nil {
 			txm.Close(channel.ID)
@@ -620,10 +639,13 @@ func (s *Server) cleanupConnection(connection *protocol.Connection) {
 			s.Log.Warn("Failed to release cluster consumers on connection close",
 				zap.String("connection_id", connection.ID), zap.Error(err))
 		}
+		for _, channel := range distributedChannels {
+			distributed.forgetEndedTags(channel)
+		}
 	}
 
 	// Requeue this connection's orphaned basic.get deliveries (no_ack=false,
-	// unacked) — scoped to the closing connection (WS-B §10).
+	// unacked), scoped to the closing connection.
 	if s.Broker != nil {
 		s.Broker.RequeueGetDeliveries(connection.ID)
 	}
@@ -640,7 +662,7 @@ func (s *Server) cleanupConnection(connection *protocol.Connection) {
 				} else {
 					// An exclusive/auto-delete queue reclaimed by connection
 					// teardown is a queue deletion and must move the counter,
-					// or amqp_queues_deleted_total under-reports (finding 8).
+					// or amqp_queues_deleted_total under-reports.
 					if s.MetricsCollector != nil {
 						s.MetricsCollector.RecordQueueDeleted()
 					}
@@ -659,7 +681,7 @@ func (s *Server) cleanupConnection(connection *protocol.Connection) {
 
 	// A connection torn down while still depth-gated must release its gauge
 	// slot, or amqp_depth_gated_current would leak upward for the process
-	// lifetime (spec 06 §3.4).
+	// lifetime.
 	if connection.DepthBackpressure.Load() {
 		s.depthGatedNow.Add(-1)
 	}
@@ -717,10 +739,10 @@ func negotiateUint32(server, client uint32) uint32 {
 }
 
 // processConnectionFrames reads and processes frames from a connection.
-// The handshake is a strict state machine (§1.2): S1 start-ok → authenticate
-// → tune, S2 tune-ok → negotiate, S3 open → open-ok. One ABSOLUTE deadline
+// The handshake is a strict state machine: start-ok → authenticate
+// → tune, tune-ok → negotiate, open → open-ok. One ABSOLUTE deadline
 // covers the whole handshake; every protocol violation sends connection.close
-// and waits briefly for close-ok before the socket closes (D5).
+// and waits briefly for close-ok before the socket closes.
 func (s *Server) processConnectionFrames(conn *protocol.Connection) {
 	defer conn.Conn.Close()
 
@@ -732,11 +754,11 @@ func (s *Server) processConnectionFrames(conn *protocol.Connection) {
 
 	rt := s.runtimeFor(conn)
 	// ONE absolute handshake deadline, measured from the end of the protocol
-	// header (§1.2) — not a fresh 30s per step.
+	// header, not a fresh 30s per step.
 	_ = conn.Conn.SetReadDeadline(time.Now().Add(s.handshakeTimeout()))
 
-	// S1: await start-ok, then authenticate. Authentication must yield a
-	// non-empty username when auth is enabled (bypass #1/#2: no path reaches
+	// Await start-ok, then authenticate. Authentication must yield a
+	// non-empty username when auth is enabled (no path reaches
 	// sendConnectionTune otherwise).
 	payload, err := s.readHandshakeMethod(conn, protocol.ConnectionStartOK, "start-ok")
 	if err != nil {
@@ -760,7 +782,7 @@ func (s *Server) processConnectionFrames(conn *protocol.Connection) {
 		return
 	}
 
-	// S2: await tune-ok, then negotiate.
+	// Await tune-ok, then negotiate.
 	payload, err = s.readHandshakeMethod(conn, protocol.ConnectionTuneOK, "tune-ok")
 	if err != nil {
 		var cne *ConnectionError
@@ -784,7 +806,7 @@ func (s *Server) processConnectionFrames(conn *protocol.Connection) {
 	negotiatedFrameMax := negotiateUint32(serverFrameMax, clientFrameMax)
 	// AMQP 0-9-1: connection.tune-ok.heartbeat is "the delay … the client
 	// wants. Zero means the client does not want a heartbeat." RabbitMQ
-	// uses the tune-ok value as-is (§4.4).
+	// uses the tune-ok value as-is.
 	negotiatedHeartbeat := clientHeartbeat
 
 	conn.MaxChannels = negotiatedChMax
@@ -797,7 +819,7 @@ func (s *Server) processConnectionFrames(conn *protocol.Connection) {
 		zap.Uint32("frame_max", negotiatedFrameMax),
 		zap.Uint16("heartbeat", negotiatedHeartbeat))
 
-	// S3: await open, then vhost/authz/loopback checks (+ username re-check).
+	// Await open, then vhost/authz/loopback checks (+ username re-check).
 	payload, err = s.readHandshakeMethod(conn, protocol.ConnectionOpen, "open")
 	if err != nil {
 		var cne *ConnectionError
@@ -812,7 +834,7 @@ func (s *Server) processConnectionFrames(conn *protocol.Connection) {
 		return
 	}
 
-	// The handshake is complete: mark it, release the pre-auth slot (§2.3),
+	// The handshake is complete: mark it, release the pre-auth slot,
 	// and clear the handshake deadline; readFrames manages read deadlines for
 	// heartbeats from here.
 	rt.handshakeDone.Store(true)
@@ -824,7 +846,7 @@ func (s *Server) processConnectionFrames(conn *protocol.Connection) {
 
 	// Reader/processor separation: Reader enqueues frames, processor handles them
 	// This allows the reader to keep draining TCP socket even when processor blocks on fsync.
-	// Every goroutine is registered in rt.wg and panic-recovered via goConn (§8/§13).
+	// Every goroutine is registered in rt.wg and panic-recovered via goConn.
 	readerDone := make(chan struct{})
 	s.goConn(rt, "reader", func() { s.readFrames(rt, readerDone) })
 
@@ -838,7 +860,7 @@ func (s *Server) processConnectionFrames(conn *protocol.Connection) {
 
 	// Start the heartbeat sender ONLY when a heartbeat was negotiated: with
 	// hb == 0 there is no sender at all, so it can never become a spurious
-	// teardown trigger (P1 heartbeat=0 disconnect).
+	// teardown trigger (heartbeat=0 disconnect).
 	if conn.HeartbeatSec.Load() > 0 {
 		s.goConn(rt, "heartbeat", func() { s.sendHeartbeats(conn) })
 	}
@@ -847,20 +869,20 @@ func (s *Server) processConnectionFrames(conn *protocol.Connection) {
 	conn.ConsumersDirty.Store(true)
 	s.goConn(rt, "delivery", func() { s.consumerDeliveryLoop(rt) })
 
-	// Start publisher-confirm flusher (SQ-5: batches basic.ack writes for
+	// Start publisher-confirm flusher (batches basic.ack writes for
 	// pipelining confirm-mode publishers)
 	confirmFlusherDone := make(chan struct{})
 	s.goConn(rt, "confirm-flusher", func() { s.confirmFlusher(conn, confirmFlusherDone) })
 
-	// SQ-12: a freshly handshaked connection has not published yet, so it is
+	// A freshly handshaked connection has not published yet, so it is
 	// consumer-only and must NOT be blocked (RabbitMQ blocks publishers, not
-	// consumers) — no emission here and its reader is never paused. It becomes
+	// consumers); no emission here and its reader is never paused. It becomes
 	// blocked, with the handshake/clear race reconciled, at its first publish
 	// under an active alarm (blockPublisherConnection in processCompleteMessage).
 
 	// 1. Trigger: ONLY input-side goroutines. Heartbeat/delivery/flusher exits
-	//    are never triggers; when they fail they close the socket (writeLocked,
-	//    §7), which makes the reader fail, which is a trigger.
+	//    are never triggers; when they fail they close the socket (writeLocked),
+	//    which makes the reader fail, which is a trigger.
 	select {
 	case <-readerDone:
 		s.Log.Info("Frame reader completed", zap.String("connection_id", conn.ID))
@@ -871,14 +893,14 @@ func (s *Server) processConnectionFrames(conn *protocol.Connection) {
 	}
 
 	// 2. Confirm belt (teardown ordering), ONLY if no close handshake started:
-	//    after connection.close/close-ok nothing else may be written (§1.4, §3.4).
+	//    after connection.close/close-ok nothing else may be written.
 	//    The socket is closed just below to unblock the reader/processor, and only
 	//    afterwards is conn.Done signaled to stop the confirm flusher. A durability
 	//    completion that advances a channel's confirm watermark in that window would
 	//    otherwise be lost (the flusher's write hits the already-closed socket).
 	//    Flush any advanced-but-unemitted confirms + pending nacks NOW, while the
 	//    socket is still open. This runs on the teardown goroutine, concurrently
-	//    with the still-live flusher, but is safe and idempotent — per-channel
+	//    with the still-live flusher, but is safe and idempotent, per-channel
 	//    FlushConfirms is serialized under confirmFlushMu. Errors are ignored: the
 	//    connection is closing regardless.
 	if !rt.closeHandshakeStarted.Load() {
@@ -897,13 +919,13 @@ func (s *Server) processConnectionFrames(conn *protocol.Connection) {
 		t.Stop()
 	}
 	_ = conn.Conn.Close()
-	rt.leaseCancel() // WS-I: unblock a reader parked in a lease Reserve
-	// WS-I: from here on the processor discards (never admits) header/body
+	rt.leaseCancel() // Unblock a reader parked in a lease Reserve
+	// From here on the processor discards (never admits) header/body
 	// content. Drain the LeaseFIFO NOW: a processor parked mid-publish (e.g.
 	// in a tx commit) must not hold QUEUED header leases for the whole park.
 	// The processor pops nil for those frames and discards them safely;
 	// processor-owned HeaderLease/PendingMessages leases are NOT touched here
-	// — the once-only drain in cleanupConnection (after the joins) gets them
+	// the once-only drain in cleanupConnection (after the joins) gets them
 	// plus any late pushes.
 	rt.leasesRevoked.Store(true)
 	drainLeaseFIFO(conn)
@@ -914,7 +936,7 @@ func (s *Server) processConnectionFrames(conn *protocol.Connection) {
 	close(conn.Done)
 
 	// 5. Wait for BOTH senders to ackQueue to exit before closing it. The frame
-	//    processor routes acks it dequeues, and (since the SQ-0 fix) the reader
+	//    processor routes acks it dequeues, and (since the prefetch-gate fix) the reader
 	//    diverts acks directly. processFrames may exit on error before the reader
 	//    closes FrameQueue, so we must explicitly wait for the reader too;
 	//    otherwise a late reader ack-send could hit a closed channel and panic.
@@ -929,18 +951,18 @@ func (s *Server) processConnectionFrames(conn *protocol.Connection) {
 
 	// 6. Join EVERYTHING else (heartbeat, delivery, forwarders, flow sender).
 	//    There is no cycle: nothing joined here waits on cleanupConnection,
-	//    which runs only after this (§13.3).
+	//    which runs only after this.
 	rt.wg.Wait()
 }
 
 // defaultReaderBackpressureProbe bounds how long the reader blocks handing a
 // buffered frame to a full FrameQueue before it breaks out to read exactly one
-// more frame off the socket (SQ-13), when neither the Server test-override nor
+// more frame off the socket, when neither the Server test-override nor
 // Config.Network.ReaderBackpressureProbeMS is set.
 const defaultReaderBackpressureProbe = 5 * time.Millisecond
 
 // readerBackpressureProbeInterval is the reader-backpressure hand-off probe
-// interval (SQ-13). The Server test-override wins; otherwise it is driven from
+// interval. The Server test-override wins; otherwise it is driven from
 // Config.Network.ReaderBackpressureProbeMS, falling back to
 // defaultReaderBackpressureProbe when that is unset. Mirrors alarmParkProbe.
 func (s *Server) readerBackpressureProbeInterval() time.Duration {
@@ -956,7 +978,7 @@ func (s *Server) readerBackpressureProbeInterval() time.Duration {
 // depthBackpressureLivenessInterval bounds how long the queue-depth reader park
 // stays purely in the depth-poll (no socket read) before it breaks out to
 // burst-drain currently-available RX and probe socket liveness. It only elapses
-// when the queue stays pinned at/over HWM with no drain (all consumers gone — the
+// when the queue stays pinned at/over HWM with no drain (all consumers gone; the
 // teardown case, or severe overload), so the reader can still detect a client
 // close (EOF) AND flush the producer's buffered-but-unread final window (which
 // would otherwise strand its confirms). During healthy operation the queue drains
@@ -973,7 +995,7 @@ func (s *Server) depthLivenessInterval() time.Duration {
 }
 
 // parkReaderWhileDepthBackpressured parks the connection's reader while its
-// queue-depth gate reports the target queue at/over HWM (iteration 2, option A).
+// queue-depth gate reports the target queue at/over HWM.
 // Not reading the socket IS the backpressure: the client's TCP window fills and
 // its Publish blocks, pacing a producer-only connection to the consumer's drain
 // rate so the durable queue stays small and ring-resident (which keeps consume
@@ -982,12 +1004,12 @@ func (s *Server) depthLivenessInterval() time.Duration {
 //
 // It POLLS the depth on a bounded re-check interval rather than blocking in a
 // socket read, so it resumes the instant a consumer drains the queue below HWM
-// even while the (blocked) client is silent — a read-blocking park would miss
+// even while the (blocked) client is silent; a read-blocking park would miss
 // that drain and stall. It returns probing=true only when it broke out on the
 // slow liveness timer (still pinned at HWM) so the caller burst-drains the
 // producer's buffered-but-unread final window (teardown strand fix) and probes
 // socket liveness; false when the queue drained (normal resume, gate cleared),
-// the connection acquired a consumer (mixed conn — must keep reading its own
+// the connection acquired a consumer (mixed conn, must keep reading its own
 // acks), or the connection is tearing down.
 func (s *Server) parkReaderWhileDepthBackpressured(conn *protocol.Connection) (probing bool) {
 	gate := conn.DepthGateValue()
@@ -1017,7 +1039,7 @@ func (s *Server) parkReaderWhileDepthBackpressured(conn *protocol.Connection) (p
 	for {
 		if !gate.AtHighWaterMark() {
 			conn.SetDepthGate(nil)
-			s.depthGatedNow.Add(-1) // drained — resume full-speed reads
+			s.depthGatedNow.Add(-1) // drained: resume full-speed reads
 			return false
 		}
 		select {
@@ -1041,35 +1063,41 @@ func (s *Server) readFrames(rt *connRuntime, done chan struct{}) {
 	// pending holds non-ack frames that could not be handed to processFrames
 	// without blocking, because its FrameQueue is full while a basic.publish is
 	// parked in QueueState.WaitForCapacity. Buffering them here (in order) keeps
-	// the reader draining the socket, so it can keep diverting acks — the very
+	// the reader draining the socket, so it can keep diverting acks; the very
 	// frames that release the prefetch gate and drain the queue, lifting the
 	// backpressure that stalls processFrames. Without this, the reader would
 	// block on the full FrameQueue, acks queued behind the parked publish on
 	// the same connection would never be read, and a client that both publishes
-	// and consumes over one connection would deadlock (SQ-0 secondary effect).
+	// and consumes over one connection would deadlock.
 	// It drains back to nil as soon as processFrames makes progress.
 	//
-	// SQ-0 step 6: this buffer is BOUNDED by two per-connection mechanisms
-	// (design §6.1). When its byte footprint crosses ReaderOverflowFlowBytes we
+	// This buffer is BOUNDED by two per-connection mechanisms.
+	// When its byte footprint crosses ReaderOverflowFlowBytes we
 	// assert channel.flow(active=false) to the client (best-effort ask to pause
 	// publishing) and resume with channel.flow(active=true) when it fully
 	// drains; if it exceeds the hard ReaderOverflowHardCapBytes cap (a client
 	// ignoring flow, or a pure-publish flood) we close the connection rather
 	// than grow memory without bound.
 	// rs (on the connRuntime) holds the pending hand-off buffer and the owed
-	// leased-body progress (WS-I Phase B §B.3a): while a leased body is owed,
+	// leased-body progress (the strict multiplexed-connection rule): while a leased body is owed,
 	// the reader never blocks on the limiter (TryReserve or close), the
 	// alarm/depth parks are deferred, and the read deadline is
 	// min(hbDeadline, oldest(lastProgress)+writeTimeout).
 	rs := &rt.rs
+	// The probe deadlines below wait on br.Peek, so frames must be read through
+	// a bufio.Reader. Production connections always have one.
+	br, ok := conn.Reader.(*bufio.Reader)
+	if !ok {
+		br = bufio.NewReader(conn.Reader)
+	}
 	// deadlineActive tracks whether a read deadline is currently set on the
 	// socket. Post-handshake the deadline is cleared, so it starts false. It only
-	// matters on hb==0 connections, where it lets us clear a stale SQ-12
+	// matters on hb==0 connections, where it lets us clear a stale resource-alarm
 	// liveness-probe deadline exactly once instead of on every frame.
 	deadlineActive := false
 	// depthDraining is the queue-depth backpressure teardown burst-drain state
-	// (iteration 2, option A). When the depth-park's liveness timer fires (the
-	// queue is pinned >= HWM with no drain — teardown or overload), the reader
+	// When the depth-park's liveness timer fires (the
+	// queue is pinned >= HWM with no drain, teardown or overload), the reader
 	// enters this mode: it reads all currently-available RX at full speed (short
 	// deadline) instead of re-parking, so the producer's buffered-but-unread final
 	// window is admitted + confirmed within the confirm grace even though the queue
@@ -1080,7 +1108,7 @@ func (s *Server) readFrames(rt *connRuntime, done chan struct{}) {
 	flowLimit := s.Config.Network.ReaderOverflowFlowBytes
 	hardCap := s.Config.Network.ReaderOverflowHardCapBytes
 
-	// backpressureProbe bounds the reader-backpressure hand-off block (SQ-13):
+	// backpressureProbe bounds the reader-backpressure hand-off block:
 	// while a backlog persists the reader blocks on the FrameQueue hand-off (not
 	// reading the socket IS the backpressure) but breaks out every probe interval
 	// to read exactly one frame, keeping acks + control frames flowing. Created
@@ -1092,7 +1120,7 @@ func (s *Server) readFrames(rt *connRuntime, done chan struct{}) {
 	defer backpressureProbe.Stop()
 
 	// The channel.flow writes are issued from a dedicated sender goroutine, NOT
-	// from the reader. The reader must never block — not even on the connection
+	// from the reader. The reader must never block, not even on the connection
 	// WriteMutex. If it did, a cross-process cycle wedges the connection: a
 	// delivery writer holds WriteMutex blocked on a full client TCP window; the
 	// client's dispatch goroutine (which would drain that window) is itself
@@ -1152,7 +1180,7 @@ func (s *Server) readFrames(rt *connRuntime, done chan struct{}) {
 			head := rs.pending[0]
 			headSize := int64(head.Size)
 			headCost := frameCost(head)
-			// §9: "budget exhausted" behaves exactly like "channel full".
+			// "Budget exhausted" behaves exactly like "channel full".
 			if !s.frameBudgetAllows(conn, headCost) {
 				break
 			}
@@ -1182,24 +1210,24 @@ func (s *Server) readFrames(rt *connRuntime, done chan struct{}) {
 			}
 		}
 
-		// SQ-13 reader TCP backpressure: a surviving backlog means the FrameQueue
+		// Reader TCP backpressure: a surviving backlog means the FrameQueue
 		// is full and processFrames is parked (typically in
 		// QueueState.WaitForCapacity). Rather than keep reading publishes off the
 		// socket into unbounded memory (the old buffer-until-hard-cap-close
 		// behaviour), BLOCK on the FrameQueue hand-off. Not reading the socket IS
 		// the backpressure: the kernel RX window fills, the producer's write()
-		// blocks, and the producer is paced to processFrames' drain rate — which,
+		// blocks, and the producer is paced to processFrames' drain rate, which,
 		// on a shared publish+consume connection, is the consumer's drain rate.
 		//
 		// The block is bounded by a probe timer. On timeout the reader breaks out
-		// to read EXACTLY ONE frame (with a read deadline armed below) so an ack or
+		// to read exactly one frame (with a read deadline armed below) so an ack or
 		// control frame trapped behind the flood is still read within one probe
 		// interval: acks divert to AckQueue (never blocked on broker backpressure)
 		// releasing the prefetch gate, and control frames (esp. basic.consume) are
 		// buffered and eventually processed. This is what keeps the
 		// backpressure-relief path live and avoids the ack-starvation and
 		// consume-staleness deadlocks. The reader still never blocks on a socket
-		// write or the WriteMutex — only on this one channel send.
+		// write or the WriteMutex; only on this one channel send.
 		backpressureProbed := false
 		if len(rs.pending) > 0 {
 			// Capture Size before the send: processFrames may pool the frame the
@@ -1207,16 +1235,15 @@ func (s *Server) readFrames(rt *connRuntime, done chan struct{}) {
 			head := rs.pending[0]
 			headSize := int64(head.Size)
 			headCost := frameCost(head)
-			// §9: an exhausted byte budget makes the hand-off channel never-ready
+			// An exhausted byte budget makes the hand-off channel never-ready
 			// (nil chan), so the reader parks on FrameBudgetWake exactly as it
 			// would park on a full FrameQueue (TCP backpressure).
 			q := conn.FrameQueue
 			paused := false
 			if !s.frameBudgetAllows(conn, headCost) {
 				q = nil
-				// The reader is about to park on the frame-budget hand-off
-				// (SQ-13). Count the park and expose the live gauge (spec 06
-				// §3.4).
+				// The reader is about to park on the frame-budget hand-off.
+				// Count the park and expose the live gauge.
 				paused = true
 				s.readerPausedNow.Add(1)
 				if s.MetricsCollector != nil {
@@ -1251,18 +1278,18 @@ func (s *Server) readFrames(rt *connRuntime, done chan struct{}) {
 				return
 			case <-backpressureProbe.C:
 				unpause()
-				// Probe fired: fall through to read EXACTLY ONE frame (bounded by
+				// Probe fired: fall through to read exactly one frame (bounded by
 				// the read deadline armed below), then loop back and re-park. This
 				// keeps acks + control frames flowing while backlogged.
 				backpressureProbed = true
 			}
 		}
 
-		// SQ-12 reader-pause backpressure: one atomic load per iteration (the hot
+		// Reader-pause backpressure: one atomic load per iteration (the hot
 		// per-frame gate; zero-cost when unset). While a resource alarm is active
 		// stop pulling application frames so TCP backpressure throttles the
 		// publisher. Frames already read (in FrameQueue / pending) still drain and
-		// their publishes complete — only subsequent unread publishes are deferred.
+		// their publishes complete; only subsequent unread publishes are deferred.
 		//
 		// Only PUBLISHING connections are paused (RabbitMQ parity): a consumer-only
 		// connection (HasPublished false) is never parked, so its acks/consumes/
@@ -1270,7 +1297,7 @@ func (s *Server) readFrames(rt *connRuntime, done chan struct{}) {
 		// The HasPublished load is short-circuited behind alarmState, so it adds no
 		// cost on the unset hot path.
 		probing := false
-		if rs.owedLen() == 0 && s.alarmState.Load() != 0 && conn.HasPublished.Load() {
+		if rs.owedLen() == 0 && s.alarmState.Load() != 0 && conn.HasPublished.Load() && s.alarmPausesReaders() {
 			probing = s.parkReaderWhileAlarmed(conn)
 			// The connection may have torn down while we were parked.
 			select {
@@ -1280,10 +1307,10 @@ func (s *Server) readFrames(rt *connRuntime, done chan struct{}) {
 			}
 		}
 
-		// Iteration 2 (option A): queue-depth reader backpressure. When a
+		// Queue-depth reader backpressure. When a
 		// producer-only connection has published to a queue at/over its HWM, stop
 		// pulling NEW publishes off the socket (TCP backpressure) until a consumer
-		// drains it — pacing the producer to the consumer's drain rate so the durable
+		// drains it, pacing the producer to the consumer's drain rate so the durable
 		// queue stays small and ring-resident (fast consume), and never stranding a
 		// confirm tag by parking the processor mid-publish. One atomic load per
 		// iteration when unset (the common case). Skipped while burst-draining (the
@@ -1304,67 +1331,93 @@ func (s *Server) readFrames(rt *connRuntime, done chan struct{}) {
 		// fixed for the connection's lifetime, so the deadlineActive bookkeeping
 		// only ever clears a stale liveness-probe deadline on an hb==0 connection.
 		//
-		// WS-I Phase B: while a leased body is owed, the deadline is the MINIMUM
+		// While a leased body is owed, the deadline is the MINIMUM
 		// of the otherwise-computed deadline and oldest(lastProgress) +
-		// writeTimeout — heartbeats and frames on other channels do not extend
+		// writeTimeout, heartbeats and frames on other channels do not extend
 		// it, so a client that stalls a leased body is closed even while keeping
 		// the connection otherwise busy.
 		hb := conn.HeartbeatSec.Load()
 		var deadline time.Time
+		if hb > 0 {
+			deadline = time.Now().Add(time.Duration(2*hb) * time.Second)
+		}
+		// probeDeadline bounds only the wait for the next frame's FIRST byte, via
+		// a Peek that consumes nothing. It must never bound the frame read itself:
+		// a timeout after ReadFrameOptimizedWithLimit has consumed part of a frame
+		// loses those bytes, and the next read parses mid-frame bytes as a header
+		// ("frame exceeds frame-max: 4114385641-byte frame").
+		var probeDeadline time.Time
 		switch {
 		case depthDraining:
-			// Option A teardown burst-drain: read available RX with a SHORT deadline
-			// (highest precedence — overrides the long hb>0 deadline) so a read that
-			// would block because RX is empty times out quickly and we re-park,
-			// instead of blocking here for up to 2*hb. Each successful read admits a
-			// buffered publish (→ confirmed); the timeout below exits the drain.
-			deadline = time.Now().Add(s.readerBackpressureProbeInterval())
-		case hb > 0:
-			deadline = time.Now().Add(time.Duration(2*hb) * time.Second)
-		case probing:
+			// Teardown burst-drain: a SHORT probe (even when hb>0) so a
+			// read that would block because RX is empty times out quickly and we
+			// re-park, instead of blocking here for up to 2*hb. Each successful
+			// read admits a buffered publish (→ confirmed); the timeout below
+			// exits the drain.
+			probeDeadline = time.Now().Add(s.readerBackpressureProbeInterval())
+		case hb == 0 && probing:
 			// Heartbeats disabled but we broke out of the alarm park to probe:
-			// bound the read so a quiet-but-alive peer does not wedge us; a dead
+			// bound the wait so a quiet-but-alive peer does not wedge us; a dead
 			// peer surfaces as a read error (heartbeat-disabled liveness bug).
-			deadline = time.Now().Add(s.alarmParkProbeInterval())
-		case backpressureProbed:
+			probeDeadline = time.Now().Add(s.alarmParkProbeInterval())
+		case hb == 0 && backpressureProbed:
 			// Heartbeats disabled but we broke out of the backpressure hand-off to
-			// read one frame (SQ-13): bound the read so a quiet-but-alive backlogged
-			// peer times out and re-parks (re-attempting the hand-off, which now
-			// succeeds if the consumer has drained) instead of blocking here while
-			// pending frames wait — and so a wedged peer with conn.Done still open
-			// is not read indefinitely. A dead/half-closed peer surfaces via EOF or
-			// a TCP-keepalive error (both non-timeout) and closes below.
-			deadline = time.Now().Add(s.readerBackpressureProbeInterval())
+			// read one frame: bound the wait so a quiet-but-alive
+			// backlogged peer times out and re-parks (re-attempting the hand-off,
+			// which now succeeds if the consumer has drained) instead of blocking
+			// here while pending frames wait. A dead/half-closed peer surfaces via
+			// EOF or a TCP-keepalive error (both non-timeout) and closes below.
+			probeDeadline = time.Now().Add(s.readerBackpressureProbeInterval())
 		}
 		if rs.owedLen() > 0 {
-			if od := rs.oldestProgress().Add(s.writeTimeout()); deadline.IsZero() || od.Before(deadline) {
+			od := rs.oldestProgress().Add(s.writeTimeout())
+			if deadline.IsZero() || od.Before(deadline) {
 				deadline = od
 			}
-		}
-		switch {
-		case !deadline.IsZero():
-			conn.Conn.SetReadDeadline(deadline)
-			deadlineActive = true
-		case deadlineActive:
-			// hb==0 and not probing: clear the stale probe deadline exactly once
-			// so a normal blocking read resumes.
-			conn.Conn.SetReadDeadline(time.Time{})
-			deadlineActive = false
+			if !probeDeadline.IsZero() && od.Before(probeDeadline) {
+				probeDeadline = od
+			}
 		}
 
-		maxSize := conn.MaxFrameSize
-		if maxSize == 0 {
-			maxSize = protocol.MaxInboundFrameSize
+		var frame *protocol.Frame
+		var err error
+		// noFrameStarted: the error came from the probe Peek, so no frame byte
+		// was consumed and a timeout may re-park. A timeout inside a frame read
+		// always closes.
+		noFrameStarted := false
+		if !probeDeadline.IsZero() {
+			conn.Conn.SetReadDeadline(probeDeadline)
+			deadlineActive = true
+			if _, err = br.Peek(1); err != nil {
+				noFrameStarted = true
+			}
 		}
-		frame, err := protocol.ReadFrameOptimizedWithLimit(conn.Reader, maxSize)
+		if err == nil {
+			switch {
+			case !deadline.IsZero():
+				conn.Conn.SetReadDeadline(deadline)
+				deadlineActive = true
+			case deadlineActive:
+				// hb==0 and nothing owed: clear the stale probe deadline exactly
+				// once so a normal blocking read resumes.
+				conn.Conn.SetReadDeadline(time.Time{})
+				deadlineActive = false
+			}
+
+			maxSize := conn.MaxFrameSize
+			if maxSize == 0 {
+				maxSize = protocol.MaxInboundFrameSize
+			}
+			frame, err = protocol.ReadFrameOptimizedWithLimit(br, maxSize)
+		}
 		if err != nil {
-			// The cause of this close (spec 06 §3.5), overwritten by the
+			// The cause of this close, overwritten by the
 			// specific branches below; the default covers an unclassified
 			// socket read error.
 			closeCause := ConnectionCloseProtocolError
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
-				if depthDraining {
-					// Option A burst-drain: the short-deadline read found RX empty —
+				if depthDraining && noFrameStarted {
+					// Burst-drain: the short-deadline probe found RX empty,
 					// the producer's buffered window is fully drained (all confirmed).
 					// Exit drain mode; the next iteration re-parks on depth if still
 					// >= HWM. This is NOT a heartbeat miss (it takes precedence over the
@@ -1373,7 +1426,7 @@ func (s *Server) readFrames(rt *connRuntime, done chan struct{}) {
 					continue
 				}
 				if rs.owedLen() > 0 && !time.Now().Before(rs.oldestProgress().Add(s.writeTimeout())) {
-					// WS-I Phase B: a leased body made no progress within
+					// A leased body made no progress within
 					// writeTimeout of its last body byte. This is a body stall,
 					// NOT a heartbeat death.
 					s.bodyStallClose(conn, rs)
@@ -1383,13 +1436,13 @@ func (s *Server) readFrames(rt *connRuntime, done chan struct{}) {
 					closeCause = ConnectionCloseHeartbeatTimeout
 					s.Log.Info("heartbeat missed, closing dead connection",
 						zap.String("connection_id", conn.ID))
-				} else if probing && s.alarmState.Load() != 0 {
+				} else if noFrameStarted && probing && s.alarmState.Load() != 0 {
 					// Liveness probe timed out on a quiet, still-blocked peer with
-					// heartbeats disabled — not a death. Re-park instead of closing.
+					// heartbeats disabled, not a death. Re-park instead of closing.
 					continue
-				} else if backpressureProbed {
-					// SQ-13: the bounded backpressure-probe read timed out on a
-					// quiet-but-alive backlogged peer (hb==0) — not a death. Re-park
+				} else if noFrameStarted && backpressureProbed {
+					// The bounded backpressure-probe wait timed out on a
+					// quiet-but-alive backlogged peer (hb==0), not a death. Re-park
 					// on the FrameQueue hand-off; the loop re-drains pending first, so
 					// a slot freed by the consumer meanwhile is used immediately. A
 					// genuinely dead peer surfaces as EOF / a keepalive error (handled
@@ -1408,8 +1461,8 @@ func (s *Server) readFrames(rt *connRuntime, done chan struct{}) {
 				}
 			}
 
-			// Every connection close increments exactly one bounded cause
-			// (spec 06 §3.5); the reader_overflow branch has its own site.
+			// Every connection close increments exactly one bounded cause.
+			// The reader_overflow branch has its own site.
 			// A server-initiated close (failConnection: shutdown / connection
 			// error, and the reader-overflow/oversized-ack sites) already
 			// counted its own cause, so the reader's error is NOT a second
@@ -1423,9 +1476,14 @@ func (s *Server) readFrames(rt *connRuntime, done chan struct{}) {
 		conn.TouchActivity()
 
 		s.bytesReceived.Add(int64(frame.Size))
+		if frame.Type == protocol.FrameMethod && frame.Channel == 0 && len(frame.Payload) >= 4 &&
+			frame.Payload[0] == 0 && frame.Payload[1] == 10 && frame.Payload[3] == protocol.ConnectionClose {
+			// The close queues behind a publish parked for shard room; wake it.
+			rt.requestClose()
+		}
 
-		// WS-I Phase B: enforce the owed-body deadline on EVERY read frame,
-		// not just via the socket read deadline — the socket deadline only
+		// Enforce the owed-body deadline on EVERY read frame,
+		// not just via the socket read deadline; the socket deadline only
 		// bounds BLOCKING reads, so a client streaming non-progress frames
 		// (e.g. zero-length body frames) would otherwise NEVER trip it.
 		if rs.owedLen() > 0 && !time.Now().Before(rs.oldestProgress().Add(s.writeTimeout())) {
@@ -1438,16 +1496,16 @@ func (s *Server) readFrames(rt *connRuntime, done chan struct{}) {
 		// processFrames goroutine. A basic.publish that hits queue
 		// backpressure blocks processFrames in QueueState.WaitForCapacity;
 		// if acks had to wait behind it in FrameQueue, the very acks that
-		// release the prefetch gate — and thereby drain the queue and lift
-		// the backpressure — could never be processed. A client that
+		// release the prefetch gate, and thereby drain the queue and lift
+		// the backpressure, could never be processed. A client that
 		// publishes and consumes over one connection would then deadlock.
 		// ackProcessor never blocks on broker backpressure, so routing acks
 		// here keeps the backpressure-relief path permanently live. (Acks
 		// were already handled on a separate goroutine, so this introduces
-		// no new reordering — it only moves the diversion point earlier.)
+		// no new reordering; it only moves the diversion point earlier.)
 		if isAckFrame(frame) {
-			// §9: an "ack" is classified by class/method only, so its size is
-			// bounded per frame — a malicious oversized ack payload hard-closes
+			// An "ack" is classified by class/method only, so its size is
+			// bounded per frame; a malicious oversized ack payload hard-closes
 			// the connection (the reader must not write, so no close frame).
 			if !s.admitOversizedAckFrame(conn, frame) {
 				return
@@ -1466,7 +1524,7 @@ func (s *Server) readFrames(rt *connRuntime, done chan struct{}) {
 			}
 		}
 
-		// WS-I Phase B: header-time lease. A content-header frame reserves its
+		// Header-time lease. A content-header frame reserves its
 		// declared body bytes (+framing) BEFORE any body frame is read and
 		// before the confirm tag exists; a body frame records owed progress.
 		if frame.Type == protocol.FrameHeader {
@@ -1480,10 +1538,16 @@ func (s *Server) readFrames(rt *connRuntime, done chan struct{}) {
 			// A channel close / close-ok ends any owed leased body on it: its
 			// remaining body frames are discarded by the closing gate.
 			rs.clearOwed(frame.Channel)
+			if frame.Payload[3] == 40 {
+				rt.abortChannel(frame.Channel)
+			}
+		} else if frame.Type == protocol.FrameMethod && frame.Channel != 0 && len(frame.Payload) >= 4 &&
+			frame.Payload[0] == 0 && frame.Payload[1] == 20 && frame.Payload[3] == 10 {
+			rt.resetChannelAbort(frame.Channel)
 		}
 
 		// Enqueue for processFrames. Try a non-blocking direct hand-off only when
-		// nothing is buffered (buffering must preserve per-channel frame order —
+		// nothing is buffered (buffering must preserve per-channel frame order,
 		// a publish's method, header and body frames must stay contiguous). When
 		// FrameQueue is full, buffer instead; the reader must never block here or
 		// acks stall behind it.
@@ -1498,7 +1562,7 @@ func (s *Server) readFrames(rt *connRuntime, done chan struct{}) {
 				protocol.PutFrame(frame)
 				return
 			default:
-				// FrameQueue full — roll back and fall through to bounded buffering.
+				// FrameQueue full: roll back and fall through to bounded buffering.
 				conn.FrameQueueBytes.Add(-cost)
 			}
 		}
@@ -1550,6 +1614,7 @@ func (s *Server) processFrames(rt *connRuntime, done chan struct{}) {
 		}
 		settlements = &clusterSingleSettlementBatch{broker: broker, allowGather: allowGather}
 		defer publishes.discard()
+		defer publishes.closeWindow()
 		defer settlements.stopGather()
 	}
 
@@ -1557,6 +1622,10 @@ func (s *Server) processFrames(rt *connRuntime, done chan struct{}) {
 		select {
 		case <-settlements.gatherSignal():
 			if s.flushClusterSingleSettlements(rt, settlements) {
+				return
+			}
+		case <-publishes.completed():
+			if s.settleClusterPublishes(rt, publishes) {
 				return
 			}
 		case <-publishes.gatherSignal():
@@ -1569,15 +1638,17 @@ func (s *Server) processFrames(rt *connRuntime, done chan struct{}) {
 		case frame, ok := <-conn.FrameQueue:
 			if !ok {
 				s.flushClusterSingleSettlements(rt, settlements)
-				s.flushClusterPublishes(rt, publishes)
+				if !s.flushClusterPublishes(rt, publishes) {
+					s.drainClusterPublishes(rt, publishes)
+				}
 				s.Log.Info("Frame queue closed", zap.String("connection_id", conn.ID))
 				return
 			}
 			rt.procSeq.Add(1) // lease-wait stall guard: one tick per dequeued frame
 
-			// §9: capture the budget cost immediately (before processFrame can
+			// Capture the budget cost immediately (before processFrame can
 			// pool the frame) and release it on EVERY path that finishes with
-			// the frame — heartbeat, gate discards, and after processFrame
+			// the frame, heartbeat, gate discards, and after processFrame
 			// (whether the frame is pooled or handed to the AckQueue).
 			cost := frameCost(frame)
 
@@ -1604,6 +1675,13 @@ func (s *Server) processFrames(rt *connRuntime, done chan struct{}) {
 				protocol.PutFrame(frame)
 				return
 			}
+			// Batches in flight were published before this frame, so whatever
+			// it does must see them stored and confirmed.
+			if publishes != nil && publishes.window.pending() > 0 && !publishTraffic(frame) && s.drainClusterPublishes(rt, publishes) {
+				s.releaseFrameBudget(conn, cost)
+				protocol.PutFrame(frame)
+				return
+			}
 
 			if frame.Type == protocol.FrameHeartbeat {
 				s.releaseFrameBudget(conn, cost)
@@ -1611,16 +1689,16 @@ func (s *Server) processFrames(rt *connRuntime, done chan struct{}) {
 				continue
 			}
 
-			// WS-I: pair the lease the reader reserved for this header FIRST
+			// Pair the lease the reader reserved for this header FIRST
 			// (FIFO order equals frame order; the reader's pending buffer and
 			// FrameQueue both preserve read order), so EVERY discard arm below
-			// can release it — including the revoked-teardown arm after an
+			// can release it, including the revoked-teardown arm after an
 			// early FIFO drain (Pop is nil then, which is safe).
 			if frame.Type == protocol.FrameHeader {
 				conn.HeaderLease = conn.LeaseFIFO.Pop()
 			}
 
-			// WS-I: once leases are revoked (teardown), header/body content is
+			// Once leases are revoked (teardown), header/body content is
 			// NEVER admitted unleased: discard it, releasing its budget and
 			// its paired lease. Method frames (close/close-ok) still process.
 			if rt.leasesRevoked.Load() && (frame.Type == protocol.FrameHeader || frame.Type == protocol.FrameBody) {
@@ -1632,7 +1710,7 @@ func (s *Server) processFrames(rt *connRuntime, done chan struct{}) {
 
 			// Capture the error-classification context before processFrame: it
 			// may transfer frame ownership (AckQueue hand-off) or we pool it
-			// right after — either way the next owner can overwrite the frame
+			// right after, either way the next owner can overwrite the frame
 			// while we still hold the ref.
 			fc := frameCtx{channel: frame.Channel}
 			if cls, mth, isMethod := methodIDs(frame); isMethod {
@@ -1641,7 +1719,7 @@ func (s *Server) processFrames(rt *connRuntime, done chan struct{}) {
 				fc.classID, fc.methodID = 60, 40 // basic.publish content frames
 			}
 
-			// §6.3 per-frame channel-ID gate: a channel ID above the negotiated
+			// Per-frame channel-ID gate: a channel ID above the negotiated
 			// channel_max is a hard 530. conn.MaxChannels is written once during
 			// the handshake, before this goroutine starts, so this is a plain read.
 			if frame.Channel != 0 && conn.MaxChannels > 0 && frame.Channel > conn.MaxChannels {
@@ -1650,20 +1728,20 @@ func (s *Server) processFrames(rt *connRuntime, done chan struct{}) {
 					fc.classID, fc.methodID)
 				s.releaseFrameBudget(conn, cost)
 				protocol.PutFrame(frame)
-				releaseHeaderLease(conn) // WS-I: discard arm
+				releaseHeaderLease(conn) // Discard arm
 				if s.handleFrameError(rt, fc, err, true) {
 					return
 				}
 				continue
 			}
 
-			// §3.7 closing gate: after sending close, discard everything except
+			// Closing gate: after sending close, discard everything except
 			// close / close-ok (two atomic loads when nothing is closing).
 			if rt.connClosing.Load() || rt.closingCount.Load() != 0 {
 				if s.discardWhileClosing(rt, frame) {
 					s.releaseFrameBudget(conn, cost)
 					protocol.PutFrame(frame)
-					releaseHeaderLease(conn) // WS-I: discard arm
+					releaseHeaderLease(conn) // Discard arm
 					continue
 				}
 			}
@@ -1685,7 +1763,7 @@ func (s *Server) processFrames(rt *connRuntime, done chan struct{}) {
 			if pooled {
 				protocol.PutFrame(frame)
 			}
-			// WS-I: the header path transfers a live lease into the pending
+			// The header path transfers a live lease into the pending
 			// message (this is then a no-op); an error arm leaves it here.
 			releaseHeaderLease(conn)
 			if err != nil {
@@ -1699,6 +1777,7 @@ func (s *Server) processFrames(rt *connRuntime, done chan struct{}) {
 			}
 
 		case <-conn.Done:
+			s.settleBufferedOnDone(rt, settlements)
 			return
 		}
 	}
@@ -1793,7 +1872,7 @@ func (s *Server) ackProcessor(rt *connRuntime, done chan struct{}) {
 	conn := rt.conn
 	defer close(done)
 	for frame := range conn.AckQueue {
-		// §3.7: ack frames are never close frames, so for a closing channel or
+		// Ack frames are never close frames, so for a closing channel or
 		// connection they are always discarded.
 		if rt.connClosing.Load() || (frame.Channel != 0 && rt.isChannelClosing(frame.Channel)) {
 			protocol.PutFrame(frame)
@@ -1818,7 +1897,7 @@ func (s *Server) ackProcessor(rt *connRuntime, done chan struct{}) {
 // sendHeartbeats periodically sends heartbeat frames to the client
 // This keeps the connection alive independently of frame processing
 // RabbitMQ sends heartbeats every (heartbeat_timeout / 2) seconds.
-// Only started when the negotiated heartbeat is > 0 (§4.2).
+// Only started when the negotiated heartbeat is > 0.
 func (s *Server) sendHeartbeats(conn *protocol.Connection) {
 	hb := conn.HeartbeatSec.Load()
 
@@ -1910,14 +1989,14 @@ func (s *Server) processChannelMethod(conn *protocol.Connection, frame *protocol
 	classID := (uint16(frame.Payload[0]) << 8) | uint16(frame.Payload[1])
 	methodID := (uint16(frame.Payload[2]) << 8) | uint16(frame.Payload[3])
 
-	// §6.3 opened-channel gate: every method except channel.open requires a
+	// Opened-channel gate: every method except channel.open requires a
 	// previously opened channel (AMQP 0-9-1 "expected 'channel.open'"). One
-	// sync.Map.Load per method frame — the read-mostly lock-free fast path.
+	// sync.Map.Load per method frame; the read-mostly lock-free fast path.
 	if !(classID == 20 && methodID == protocol.ChannelOpen) {
 		if _, ok := conn.Channels.Load(frame.Channel); !ok {
 			// A channel in the closing set WAS opened and torn down at error
-			// time (D4); its close / close-ok must still complete the
-			// handshake (§3.7 lets only those through).
+			// time; its close / close-ok must still complete the
+			// handshake (only those get through).
 			isCloseHandshake := classID == 20 && (methodID == protocol.ChannelClose || methodID == protocol.ChannelCloseOK)
 			if !(isCloseHandshake && s.runtimeFor(conn).isChannelClosing(frame.Channel)) {
 				return s.connectionError(conn, amqperrors.ChannelErrorCode,
@@ -1960,7 +2039,7 @@ func (s *Server) Stop() error {
 	cancel := s.metricsCancel
 	alarmCancel := s.alarmCancel
 	nagCancel := s.unsafeRecoveryCancel
-	deadLetterCancel, deadLetterDone := s.clusterDeadLetterCancel, s.clusterDeadLetterDone
+	deadLetterCancel, deadLetterDone, borrowDone := s.clusterDeadLetterCancel, s.clusterDeadLetterDone, s.clusterBorrowDone
 	s.Mutex.Unlock()
 
 	if cancel != nil {
@@ -1975,6 +2054,7 @@ func (s *Server) Stop() error {
 	if deadLetterCancel != nil {
 		deadLetterCancel()
 		<-deadLetterDone
+		<-borrowDone
 	}
 
 	if ln != nil {

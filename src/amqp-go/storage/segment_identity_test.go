@@ -19,35 +19,34 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// Queue-name -> segment-directory IDENTITY.
+// Queue-name -> segment-directory identity.
 //
-// review-4 B-1: the previous scheme reserved "%" as an escape prefix and
-// hex-DECODED any directory starting with it. A queue named "%2f" genuinely
-// produced <data>/segments/%2f on the old build (it is a perfectly legal single
-// path element), so the decode attributed that directory — and every
-// checkpointed durable message in it — to a queue named "/". err == nil, no
-// fault, no log.
+// A scheme that reserves "%" as an escape prefix and hex-decodes any directory
+// starting with it misattributes legacy directories. A queue named "%2f"
+// genuinely produces <data>/segments/%2f on a build that wrote directory names
+// literally (it is a perfectly legal single path element), so decoding would
+// attribute that directory, and every checkpointed durable message in it, to a
+// queue named "/". err == nil, no fault, no log.
 //
 // The root problem is that an escape prefix cannot be recognised from the
-// STRING ALONE: legacy directories were filepath.Join(dataDir, queueName) for
+// string alone: legacy directories were filepath.Join(dataDir, queueName) for
 // any name that was a valid single path element, which includes every possible
-// encoded form. These tests pin the property the fix must establish by a
-// mechanism OTHER than the string:
+// encoded form. These tests pin the property that must be established by a
+// mechanism other than the string:
 //
 //	no directory is ever attributed to a queue that did not write it, and
 //	no queue's directory is ever missed.
 //
-// Every fixture below states its premise and asserts it at runtime (canon
-// rule 11).
+// Every fixture below states its premise and asserts it at runtime.
 // ---------------------------------------------------------------------------
 
-// legacySegmentDir builds a segment directory EXACTLY the way the pre-fix build
-// did — filepath.Join(<data>/segments, queueName) + os.MkdirAll — and writes
+// legacySegmentDir builds a segment directory exactly the way a legacy build
+// did, filepath.Join(<data>/segments, queueName) + os.MkdirAll, and writes
 // real, CRC-valid segment records into it with the production codec.
 //
 // It asserts the premise that makes the fixture meaningful: the name really is
 // a single directory entry immediately under <data>/segments, i.e. this is a
-// name the OLD build wrote literally rather than one that escaped. A fixture
+// name a legacy build wrote literally rather than one that escaped. A fixture
 // built from a name that escaped would prove nothing about migration.
 func legacySegmentDir(t *testing.T, dataDir, queueName string, offsets []uint64) string {
 	t.Helper()
@@ -71,7 +70,7 @@ func legacySegmentDir(t *testing.T, dataDir, queueName string, offsets []uint64)
 	segPath := filepath.Join(dir, fmt.Sprintf("%020d%s", time.Now().UnixNano(), SegmentFileExtension))
 	require.NoError(t, os.WriteFile(segPath, buf, 0o644))
 
-	// A legacy directory carries NO marker of any kind — that is the whole
+	// A legacy directory carries no marker of any kind: that is the whole
 	// point. Assert it, so a future marker-writing helper cannot silently make
 	// this fixture stop being a legacy fixture.
 	entries, err := os.ReadDir(dir)
@@ -92,24 +91,25 @@ func recoveredOffsets(msgs []*RecoveryMessage) []uint64 {
 }
 
 // TestSegmentPath_LegacyDirectoryRecoversUnderItsOwnQueueName is the direct
-// reproduction of review-4 B-1. Every name here is one the old build wrote as a
-// literal directory, and every one of them must come back under ITS OWN name.
+// check of the legacy-name rule. Every name here is one a legacy build wrote
+// as a literal directory, and every one of them must come back under its own
+// name.
 //
-// The pre-fix suite enumerated "50%off" — "%" in the middle, the one position
-// the scheme did not reserve — and therefore proved nothing about the byte the
-// fix made special.
+// The corpus has to include names that start with "%", not just "50%off" ("%"
+// in the middle, the one position an escape scheme would not reserve), because
+// the leading "%" is the byte an escape scheme makes special.
 func TestSegmentPath_LegacyDirectoryRecoversUnderItsOwnQueueName(t *testing.T) {
-	// Names the old build produced verbatim. The first five are hex-DECODABLE
-	// after the "%", which is what made them mis-attributed.
+	// Names a legacy build produced verbatim. The first five are hex-decodable
+	// after the "%", which is what would get them mis-attributed.
 	legacy := []string{
-		"%2f",       // percent-encoding of "/" — RabbitMQ's own default-vhost spelling
+		"%2f",       // percent-encoding of "/", RabbitMQ's own default-vhost spelling
 		"%2F",       // uppercase variant
 		"%ab",       // decodes to a single 0xAB byte
 		"%",         // decodes to the empty name
 		"%deadbeef", // decodes to four garbage bytes
 		"%00",       // decodes to NUL
-		`a\b`,       // a legal POSIX filename the pre-fix scheme also encoded
-		"50%off",    // the control the pre-fix suite already had
+		`a\b`,       // a legal POSIX filename an escaping scheme would also encode
+		"50%off",    // the control: "%" in the middle is not special
 		"orders",    // ordinary control
 	}
 
@@ -132,10 +132,11 @@ func TestSegmentPath_LegacyDirectoryRecoversUnderItsOwnQueueName(t *testing.T) {
 	}
 }
 
-// TestSegmentPath_LegacyDirectoryIsNotStolenByAnEncodedName is B-1's inverse and
-// worse half: queue "/" encodes to "%2f", which is ALSO the legacy directory of
-// queue "%2f". Pre-fix both queues resolve to the same physical directory — two
-// QueueSegments, two compactors, two .compact reapers over one copy of the data.
+// TestSegmentPath_LegacyDirectoryIsNotStolenByAnEncodedName is the inverse:
+// queue "/" encodes to "%2f", which is also the legacy directory of queue
+// "%2f". If both queues resolved to the same physical directory there would be
+// two QueueSegments, two compactors, two .compact reapers over one copy of the
+// data.
 func TestSegmentPath_LegacyDirectoryIsNotStolenByAnEncodedName(t *testing.T) {
 	dataDir := t.TempDir()
 
@@ -178,11 +179,12 @@ func TestSegmentPath_LegacyDirectoryIsNotStolenByAnEncodedName(t *testing.T) {
 		"queue %q lost its records; keys=%q", "/", keysOf(again))
 }
 
-// TestSegmentPath_LongNamesAlwaysProduceACreatableDirectory is review-4 B-2.
-// The pre-fix encoding is 2x+1, so a 255-byte "%"-prefixed name — legal before
-// the change, and a working directory on disk — became 511 bytes, mkdir returned
-// ENAMETOOLONG, a Degraded fault was raised, and performCheckpoint discarded it:
-// that queue's WAL was then never reclaimed, forever, with no log line.
+// TestSegmentPath_LongNamesAlwaysProduceACreatableDirectory covers over-long
+// escaped names. An encoding of 2x+1 would turn a 255-byte "%"-prefixed name
+// (legal as a literal, and a working directory on disk) into 511 bytes: mkdir
+// would return ENAMETOOLONG, a Degraded fault would be raised, and
+// performCheckpoint would discard it, so that queue's WAL would never be
+// reclaimed, forever, with no log line.
 //
 // NAME_MAX is 255 on both APFS and ext4 and is reachable directly; no injected
 // hook is involved.
@@ -197,9 +199,9 @@ func TestSegmentPath_LongNamesAlwaysProduceACreatableDirectory(t *testing.T) {
 	}
 
 	cases := []struct{ label, name string }{
-		// The regression: legal before, ENAMETOOLONG after.
+		// A name that is legal as a literal directory must not become ENAMETOOLONG once escaped.
 		{"pct_prefixed_255", long('%', 255)},
-		// The control review-4 measured as still working.
+		// The control: a plain name that always worked.
 		{"plain_255", long('b', 255)},
 		// Never worked (it escaped), but its encoded form must still be a
 		// creatable single path element rather than a permanent failure.
@@ -236,13 +238,12 @@ func TestSegmentPath_LongNamesAlwaysProduceACreatableDirectory(t *testing.T) {
 	}
 }
 
-// segIdentityCorpus builds the adversarial name corpus. Its shape mirrors the
-// corpus review-4 used (301,080 names) so the property claim is comparable.
+// segIdentityCorpus builds the adversarial name corpus (301,080 names).
 func segIdentityCorpus() []string {
 	var corpus []string
 
-	// Exhaustive single- and two-byte names, and "%"+each byte — the shape B-1
-	// lives in.
+	// Exhaustive single- and two-byte names, and "%"+each byte, the shape the legacy-name
+	// hazard lives in.
 	for b := 0; b < 256; b++ {
 		corpus = append(corpus, string([]byte{byte(b)}))
 		corpus = append(corpus, "%"+string([]byte{byte(b)}))
@@ -251,7 +252,7 @@ func segIdentityCorpus() []string {
 		}
 	}
 
-	// Hand-picked cases, including every one review-4 named.
+	// Hand-picked cases.
 	corpus = append(corpus,
 		"", ".", "..", "/", `\`, "\x00", "%", "%%", "%2f", "%2F", "%2e%2e",
 		"%abcd", "%deadbeef", "%foo", "%00", "50%off", "orders", "my.queue",
@@ -286,12 +287,12 @@ func segIdentityCorpus() []string {
 	return corpus
 }
 
-// oldBuildWroteLiterally reports whether the PRE-FIX build's
+// oldBuildWroteLiterally reports whether a legacy build's
 // filepath.Join(<segments>, name) + MkdirAll produced a single directory entry
 // named exactly `name` immediately under the segments directory. This is the
-// definition of "a legacy directory", derived from the OLD code rather than from
-// the new code's own predicate — so the property below is not the fix grading
-// its own homework.
+// definition of "a legacy directory", derived from the legacy code rather than from
+// the current code's own predicate, so the property below does not grade its
+// own homework.
 func oldBuildWroteLiterally(name string) bool {
 	if name == "" || name == "." || name == ".." {
 		return false
@@ -308,15 +309,15 @@ func oldBuildWroteLiterally(name string) bool {
 func TestSegmentPath_OwnershipPropertiesOverTheAdversarialCorpus(t *testing.T) {
 	corpus := segIdentityCorpus()
 	require.Greater(t, len(corpus), 300000,
-		"PREMISE: the corpus must be at least as large as the one review-4 used (301,080)")
+		"PREMISE: the corpus must hold the full adversarial set (301,080 names)")
 	t.Logf("CORPUS SIZE: %d", len(corpus))
 
 	var legacyMisattributed, notSinglePathElement, tooLong int
 	var firstLegacy, firstEscape, firstLong string
 
 	for _, name := range corpus {
-		// P1 — LEGACY ATTRIBUTION. A directory carrying no ownership marker is,
-		// by construction, one the old build wrote literally, so it must be
+		// Legacy attribution. A directory carrying no ownership marker is,
+		// by construction, one a legacy build wrote literally, so it must be
 		// attributed to exactly its own name.
 		if oldBuildWroteLiterally(name) {
 			if got := segmentDirOwner(name, "", false); got != name {
@@ -327,7 +328,7 @@ func TestSegmentPath_OwnershipPropertiesOverTheAdversarialCorpus(t *testing.T) {
 			}
 		}
 
-		// P2 — every directory name this build can generate is a single path
+		// Every directory name this build can generate is a single path
 		// element strictly under the segments directory.
 		for _, cand := range segmentDirCandidates(name) {
 			if cand == "" || cand == "." || cand == ".." ||
@@ -338,7 +339,7 @@ func TestSegmentPath_OwnershipPropertiesOverTheAdversarialCorpus(t *testing.T) {
 					firstEscape = fmt.Sprintf("name %q -> candidate %q", name, cand)
 				}
 			}
-			// P3 — and it fits in a directory entry.
+			// And it fits in a directory entry.
 			if len(cand) > 255 {
 				tooLong++
 				if firstLong == "" {
@@ -356,26 +357,22 @@ func TestSegmentPath_OwnershipPropertiesOverTheAdversarialCorpus(t *testing.T) {
 	assert.Zero(t, tooLong,
 		"NAME_MAX failures: %d; first: %s", tooLong, firstLong)
 
-	// P4 — THE ONE POINT WHERE THE GENERATED AND LITERAL NAMESPACES TOUCH.
+	// The one point where the generated and literal namespaces touch.
 	//
-	// review-5's attack 3 certified that the two namespaces are "genuinely
-	// disjoint, not merely disjoint-for-tested-inputs". That is true of every
-	// name a queue can actually have, and it is exactly one counterexample away
-	// from being false: segmentDirEncoded("") is the bare prefix "%", which is
-	// also the literal directory of a queue named "%" — a name that CAN exist.
+	// The two namespaces are disjoint for every name a queue can actually have,
+	// and exactly one counterexample away from not being: segmentDirEncoded("") is
+	// the bare prefix "%", which is also the literal directory of a queue named
+	// "%", a name that can exist.
 	//
-	// This property used to be carried, accidentally, by "" sitting in the
-	// on-disk corpus of the sibling test. That entry was removed because it
-	// asserted the defect (it passed only via a zero-byte marker returning
-	// ("", true, nil) — review-5 CRITICAL-1's exact call and return). Removing
-	// it was right, but it took this property with it, so the property is pinned
-	// here instead: in the PURE-FUNCTION test, where it needs no reachability
-	// premise and no queue named "" has to exist for it to mean something
-	// (review-7's recommendation).
+	// The property is pinned here, in the pure-function test, where it needs no
+	// reachability premise and no queue named "" has to exist for it to mean
+	// something. (A "" entry in the on-disk corpus of the sibling test would assert
+	// the defect: it would pass only via a zero-byte marker returning
+	// ("", true, nil).)
 	//
 	// What it protects: if segmentDirEncodedPrefix ever changes, or the encoding
 	// grows a length prefix, or "" stops mapping to the bare prefix, the
-	// collision moves — and the probe-suffix mechanism that resolves it must
+	// collision moves, and the probe-suffix mechanism that resolves it must
 	// still be reached. A queue literally named "%" must keep "%", because it
 	// was there first and its directory is legacy.
 	require.Equal(t, segmentDirEncodedPrefix, segmentDirEncoded(""),
@@ -388,7 +385,7 @@ func TestSegmentPath_OwnershipPropertiesOverTheAdversarialCorpus(t *testing.T) {
 		"a queue literally named %q must prefer its own literal directory; it owns that name and any "+
 			"directory of that spelling is legacy data it wrote", segmentDirEncodedPrefix)
 	require.Equal(t, segmentDirEncoded(""), segmentDirCandidates("")[0],
-		"the empty name has no literal candidate, so its FIRST candidate must be the generated one — "+
+		"the empty name has no literal candidate, so its FIRST candidate must be the generated one; "+
 			"which is precisely why it collides with queue %q's literal directory", segmentDirEncodedPrefix)
 	require.NotEqual(t, segmentDirCandidates("")[1], segmentDirCandidates(segmentDirEncodedPrefix)[1],
 		"the two colliding names must diverge after their first candidate, or the probe mechanism "+
@@ -401,18 +398,17 @@ func TestSegmentPath_OwnershipPropertiesOverTheAdversarialCorpus(t *testing.T) {
 // pure-function one because each member costs a real directory, a real segment
 // file and a real fdatasync.
 func TestSegmentPath_OwnershipIsInjectiveOnARealFilesystem(t *testing.T) {
-	// Every collision pair review-4 named, plus the legacy directories that
+	// Every known collision pair, plus the legacy directories that
 	// make them collide.
 	//
-	// "" IS DELIBERATELY NOT IN THIS CORPUS, and its coverage is not dropped —
-	// it moved to the explicit refusal assertion below. It was here on the false
-	// premise that "" is a queue name storage must serve. It is not: AMQP 0-9-1
+	// "" is deliberately not in this corpus; the explicit refusal assertion below
+	// covers it. "" is not a queue name storage must serve: AMQP 0-9-1
 	// queue.declare with an empty name means "server, generate one", and
 	// server/queue_handlers.go substitutes protocol.GenerateQueueName() before
-	// any name reaches this tier. So "" arriving here means a name was INVENTED
-	// — by a degenerate ownership marker, which is exactly how review-5
-	// CRITICAL-1 handed one queue's checkpointed durable messages to queue "".
-	// Asserting that "" checkpoints successfully asserted the defect.
+	// any name reaches this tier. So "" arriving here means a name was invented
+	// by a degenerate ownership marker, which is exactly how one queue's
+	// checkpointed durable messages would be attributed to queue "".
+	// Asserting that "" checkpoints successfully would assert that defect.
 	names := []string{
 		"%2f", "/", "%", "%2F", "%ab", "\xab", "%00", "\x00",
 		"%deadbeef", "..", ".", "../../outside/pwned", "a/b/c", `a\b`,
@@ -429,7 +425,7 @@ func TestSegmentPath_OwnershipIsInjectiveOnARealFilesystem(t *testing.T) {
 		}
 		names = append(names, sb.String())
 	}
-	// De-duplicate: two identical names are the SAME queue and must share.
+	// De-duplicate: two identical names are the same queue and must share.
 	seen := make(map[string]bool, len(names))
 	uniq := names[:0]
 	for _, n := range names {
@@ -455,12 +451,12 @@ func TestSegmentPath_OwnershipIsInjectiveOnARealFilesystem(t *testing.T) {
 	_, err = sm.RecoverFromSegments()
 	require.NoError(t, err)
 
-	// The empty name's replacement coverage: storage REFUSES it rather than
+	// The empty name's coverage: storage refuses it rather than
 	// building a queue around it. See the corpus comment above for why this is
-	// the correct predicate and the old one asserted the defect.
+	// the correct predicate.
 	require.Error(t, writeLegacyBatchForTest(sm, "", segTestMessages("", []uint64{999})),
 		"the empty queue name was accepted; no queue can be named \"\", so a checkpoint under that "+
-			"name means a degenerate ownership marker invented an owner (review-5 CRITICAL-1)")
+			"name means a degenerate ownership marker invented an owner")
 	_, emptyLoaded := sm.queueSegments.Load("")
 	require.False(t, emptyLoaded, "a QueueSegments was built for the empty queue name")
 
@@ -476,9 +472,9 @@ func TestSegmentPath_OwnershipIsInjectiveOnARealFilesystem(t *testing.T) {
 
 		rel, rerr := filepath.Rel(sm.dataDir, dir)
 		require.NoError(t, rerr)
-		// ".." exactly, or a ".." COMPONENT — not merely a ".." prefix. A queue
+		// ".." exactly, or a ".." component, not merely a ".." prefix. A queue
 		// legitimately named "..4" produces the single entry "..4", and a
-		// HasPrefix check reports that as an escape.
+		// HasPrefix check would report that as an escape.
 		require.False(t, rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)),
 			"ESCAPE: queue %q resolved to %q, outside %q", n, dir, sm.dataDir)
 		require.Equal(t, rel, filepath.Base(dir),
@@ -507,55 +503,50 @@ func TestSegmentPath_OwnershipIsInjectiveOnARealFilesystem(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// review-4 B-3 — the sealSegment sibling race
+// The sealSegment sibling race
 // ---------------------------------------------------------------------------
 
-// review-4 B-3 is TWO changes, and they are NOT gated by one fixture. The pair
-// is:
+// The sealSegment race protection has two parts, and they are not gated by one
+// fixture. The pair is:
 //
-//	(a) readMessage's active-segment branch holds currentSeg.mutex ACROSS the
+//	(a) readMessage's active-segment branch holds currentSeg.mutex across the
 //	    ReadAt, not just across the index lookup; and
 //	(b) sealSegment performs the index copy, the Close and the handle assign
-//	    under ONE hold of currentSegment.mutex, instead of copying the index
+//	    under one hold of currentSegment.mutex, instead of copying the index
 //	    under the lock and doing `Close(); file = readFile` outside it.
 //
-// MUTATION MATRIX (this machine, -race -count=1, each arm a full run):
-//
-//	arm  mutation                                   result
-//	A    clean                                      PASS   reads=295,593 closed=0
-//	B    (b) reverted alone                         PASS   reads=296,303 closed=0
-//	E    (a) reverted alone, (b) clean              FAIL   reads=289,456 closed=25 + DATA RACE
-//
-// Arm B is why this fixture is named for (a) and not for the seal. Detection
-// here is carried ENTIRELY by the reader-side lock. The reason (b) is invisible
-// through the public Read path is structural, not luck: writeMessage holds
-// qs.mutex across sealSegment()+openNextSegmentLocked() and readMessage takes
-// qs.mutex to snapshot currentSeg, so a reader either snapshots BEFORE the
-// writer acquires qs.mutex — and then has only a map lookup and a ReadAt left
-// to run while the sealer still has a full F_FULLFSYNC ahead of it — or it
-// snapshots AFTER and gets the fresh segment. A reader arriving through
+// Part (b) alone is invisible through the public Read path: with (b) reverted
+// and (a) in place the run still passes (about 296K reads, 0 closed), while
+// reverting (a) alone fails (about 289K reads, 25 closed handles plus a data
+// race). Detection through the public path is therefore carried entirely by the
+// reader-side lock, which is why this fixture is named for (a) and not for the
+// seal. The reason (b) is invisible there is structural, not luck: writeMessage
+// holds qs.mutex across sealSegment()+openNextSegmentLocked() and readMessage
+// takes qs.mutex to snapshot currentSeg, so a reader either snapshots before
+// the writer acquires qs.mutex, and then has only a map lookup and a ReadAt left
+// to run while the sealer still has a full F_FULLFSYNC ahead of it, or it
+// snapshots after and gets the fresh segment. A reader arriving through
 // sm.Read is therefore always microseconds ahead of a Close that is
-// milliseconds away. Widening the window INSIDE the sealer cannot change that;
-// the reviewer confirmed this by inserting a 2 ms sleep between the Close and
-// the assign, which also passed.
+// milliseconds away. Widening the window inside the sealer cannot change that;
+// even inserting a 2 ms sleep between the Close and the assign still passes.
 //
-// (b) IS observable, but only to a holder of the *SegmentFile itself — which is
+// (b) is observable, but only to a holder of the *SegmentFile itself, which is
 // exactly what readMessage becomes the instant it releases qs.mutex.
 // TestSegmentSeal_HandleSwapIsAtomicUnderTheSegmentLock below gates that half
-// directly and goes RED on arm B.
+// directly.
 //
 // The defect both halves prevent: the reader gets `file already closed`, and
-// per architecture.md §4 deliverMessage turns a post-claim GetMessage error
-// into a GAP SKIP, so the message is dropped rather than retried.
+// deliverMessage turns a post-claim GetMessage error
+// into a gap skip, so the message is dropped rather than retried.
 //
-// PREMISE — CONCURRENCY: review-4 needed 32 readers; FOUR separate 8-reader
+// Premise, concurrency: the race needs 32 readers; four separate 8-reader
 // configurations found nothing. The reader count is therefore a load-bearing
 // premise of this fixture and is asserted, not commented.
 // segSealRaceSegmentSize holds roughly four segTestMessages records, so a seal
 // lands every fourth write and the active segment is normally non-empty.
 const segSealRaceSegmentSize = 240
 
-// segSealRaceDuration is the MINIMUM time the fixture runs. It is a REGIME
+// segSealRaceDuration is the minimum time the fixture runs. It is a regime
 // parameter, not a timeout: sealSegment fsyncs, and macOS F_FULLFSYNC caps this
 // machine at roughly 190 seals/second, so the seal count is a function of wall
 // time.
@@ -563,53 +554,51 @@ var segSealRaceDuration = 20 * time.Second
 
 // segSealRaceMaxDuration bounds the extension the fixture grants a slow machine
 // to reach segSealRaceMinSeals. It exists so the premise below is a one-sided
-// LIVENESS bound ("this run eventually reached the regime") rather than a
+// liveness bound ("this run eventually reached the regime") rather than a
 // throughput assertion ("this machine seals fast enough"), which would flake on
 // a loaded CI runner.
 //
-// RECALIBRATED (WS-C review finding 2, 4x -> 8x): every segment roll now
-// fsyncs the queue DIRECTORY at creation (WS-C C4: the directory entry must
-// be durable before a checkpoint's WAL unlink relies on the segment). On this
-// machine that is one more F_FULLFSYNC per seal — the very same ~20ms-class
-// barrier this comment always attributed sealSegment's own fsync to — which
-// cuts the fixture's seal rate from ~100/s to ~30-40/s under suite load. At
-// that rate 3,000 seals needs ~80-100s of wall time, so the old 4x (80s)
-// extension intermittently ran out (observed 2,318-2,776 seals in the full
-// window). The durability barrier is correct and stays; only the liveness
-// window grows. segSealRaceMinSeals (the mutation-tested detection premise)
-// is NOT lowered, and the syncDir is NOT skipped or weakened.
+// Every segment roll fsyncs the queue directory at creation (the directory
+// entry must be durable before a checkpoint's WAL unlink relies on the
+// segment). On the reference machine that is one more F_FULLFSYNC per seal, the
+// same ~20ms-class barrier as sealSegment's own fsync, which brings the
+// fixture's seal rate to ~30-40/s under suite load. At that rate 3,000 seals
+// needs ~80-100s of wall time, so a shorter extension would intermittently run
+// out (2,318-2,776 seals were observed in an 80s window). The durability
+// barrier is correct and stays; only the liveness window grows.
+// segSealRaceMinSeals (the detection premise) is not lowered, and the syncDir
+// is not skipped or weakened.
 var segSealRaceMaxDuration = 8 * segSealRaceDuration
 
 // segSealRaceMinSeals is the seal count below which this fixture has measured
-// nothing and its green is meaningless, so it is asserted rather than assumed.
+// nothing and its pass is meaningless, so it is asserted rather than assumed.
 //
-// It is NOT review-4's ~15.5K. That number was in this file's comment and is
-// wrong for this fixture: measured over three clean 20-second -race runs here,
+// It is not ~15.5K: measured over three clean 20-second -race runs here,
 // the fixture reaches 3,381 / 3,723 / 4,304 seals (13,525 / 14,891 / 17,215
 // writes). Gating at 15.5K would fail every run. 3,000 is the regime the
-// fixture actually establishes, and it is a regime that DETECTS: arm E above
-// produced 25 dropped reads at 15,339 writes (~3.8K seals), and review-4's own
-// three runs produced 8, 12 and 3 at comparable counts.
+// fixture actually establishes, and it is a regime that detects: without the
+// reader-side lock it produced 25 dropped reads at 15,339 writes (~3.8K
+// seals), and three more runs produced 8, 12 and 3 at comparable counts.
 const segSealRaceMinSeals = 3000
 
 // TestSegmentSeal_ReaderHoldsSegmentLockAcrossActiveRead gates half (a) of
-// review-4 B-3: readMessage's active-segment branch must hold currentSeg.mutex
-// across the ReadAt. See the mutation matrix above — this fixture is RED for
-// arm E and GREEN for arm B, so it gates the reader-side lock and nothing else.
+// the seal-race protection: readMessage's active-segment branch must hold currentSeg.mutex
+// across the ReadAt. It gates the reader-side lock and nothing else (see the
+// discussion above): it fails without (a) and passes without (b).
 func TestSegmentSeal_ReaderHoldsSegmentLockAcrossActiveRead(t *testing.T) {
 	const readers = 32
 	require.GreaterOrEqual(t, readers, 32,
-		"PREMISE: this race did not manifest below 32 readers in review-4's four 8-reader runs")
+		"PREMISE: this race did not manifest below 32 readers in four 8-reader runs")
 
 	dataDir := t.TempDir()
 	cfg := segTestConfig()
-	// PREMISE — REGIME: the racing branch is readMessage's ACTIVE-segment
+	// Premise, regime: the racing branch is readMessage's active-segment
 	// branch, so the newest offset must usually still be in the active
 	// segment's index. At SegmentSize=1 every write seals immediately, the
-	// active segment is always empty, every read takes the (already fixed)
-	// sealed branch and the fixture measures nothing: 989 seals / 19,542 reads
-	// / 0 errors. review-4 sized a segment at 3 records for exactly this
-	// reason; segSealRaceSegmentSize is that, in bytes, for this codec.
+	// active segment is always empty, every read takes the sealed branch
+	// and the fixture measures nothing (989 seals / 19,542 reads / 0 errors).
+	// A segment of 3 records avoids this; segSealRaceSegmentSize is that, in
+	// bytes, for this codec.
 	cfg.SegmentSize = segSealRaceSegmentSize
 	sm, err := NewSegmentManagerWithConfig(dataDir, cfg)
 	require.NoError(t, err)
@@ -642,7 +631,7 @@ func TestSegmentSeal_ReaderHoldsSegmentLockAcrossActiveRead(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for !stop.Load() {
-				// The NEWEST offset is the one that lives in the ACTIVE segment's
+				// The newest offset is the one that lives in the active segment's
 				// index, which is the branch sealSegment races.
 				_, rerr := sm.Read(queueName, lastOffset.Load())
 				reads.Add(1)
@@ -676,8 +665,8 @@ func TestSegmentSeal_ReaderHoldsSegmentLockAcrossActiveRead(t *testing.T) {
 		reads.Load(), closedErrs.Load(), writes.Load(), seals, time.Since(started).Round(time.Second))
 	require.GreaterOrEqual(t, seals, segSealRaceMinSeals,
 		"PREMISE: this fixture measures nothing without seals to race; it reached only %d in %s, "+
-			"below the %d-seal regime that produced review-4's detections (8, 12 and 3 dropped "+
-			"reads) and arm E's 25. A green here would be vacuous",
+			"below the %d-seal regime that produced detections (8, 12 and 3 dropped "+
+			"reads) and the 25 seen in the longest run. A green here would be vacuous",
 		seals, time.Since(started).Round(time.Second), segSealRaceMinSeals)
 	require.Greater(t, writes.Load(), int64(2000),
 		"PREMISE: the fixture must produce a large number of seals; %d is outside the regime",
@@ -689,9 +678,9 @@ func TestSegmentSeal_ReaderHoldsSegmentLockAcrossActiveRead(t *testing.T) {
 		"DROPPED: %d of %d reads hit `file already closed` because readMessage's ACTIVE-segment "+
 			"branch did not hold currentSeg.mutex across the ReadAt, so sealSegment's handle swap "+
 			"landed mid-read; deliverMessage turns each one into a gap skip. This fixture gates the "+
-			"READER-SIDE lock only — sealSegment's own Close-under-the-lock ordering is gated by "+
+			"READER-SIDE lock only; sealSegment's own Close-under-the-lock ordering is gated by "+
 			"TestSegmentSeal_HandleSwapIsAtomicUnderTheSegmentLock, which this one does NOT detect "+
-			"(mutation arm B above)",
+			"(see that test for the Close-ordering case)",
 		closedErrs.Load(), reads.Load())
 }
 
@@ -708,7 +697,7 @@ func segSealCount(t *testing.T, sm *SegmentManager, queueName string) int {
 	return len(qs.sealedSegments)
 }
 
-// segSealCountNow reports the sealed-segment count WITHOUT failing the test.
+// segSealCountNow reports the sealed-segment count without failing the test.
 // It is safe to call from a helper goroutine (require.* must not run off the
 // test goroutine, because it calls t.FailNow).
 func segSealCountNow(sm *SegmentManager, queueName string) int {
@@ -722,12 +711,12 @@ func segSealCountNow(sm *SegmentManager, queueName string) int {
 	return len(qs.sealedSegments)
 }
 
-// TestSegmentSeal_HandleSwapIsAtomicUnderTheSegmentLock gates half (b) of
-// review-4 B-3 — the half the fixture above does NOT detect (arm B).
+// TestSegmentSeal_HandleSwapIsAtomicUnderTheSegmentLock gates half (b) of the
+// seal-race protection, the half the fixture above does not detect.
 //
 // The contract sealSegment owes is stated at the *SegmentFile level, because
-// that is the level at which it is owed: ANY holder of a *SegmentFile that
-// reads seg.file under seg.mutex.RLock() must observe an OPEN handle, at every
+// that is the level at which it is owed: any holder of a *SegmentFile that
+// reads seg.file under seg.mutex.RLock() must observe an open handle, at every
 // instant, including across the seal. readMessage becomes exactly such a holder
 // the moment it releases qs.mutex; that it currently wins the race by a
 // fsync-sized margin is an accident of where the fsync sits, not a guarantee,
@@ -737,14 +726,14 @@ func segSealCountNow(sm *SegmentManager, queueName string) int {
 // publishes the live *SegmentFile plus a valid record position after each
 // write; readers spin on that published pair with exactly readMessage's lock
 // discipline. Because the published segment is not refreshed until the next
-// write lands, readers are still hammering it when sealSegment reaches it —
+// write lands, readers are still hammering it when sealSegment reaches it,
 // which is the condition sm.Read can never reliably reproduce.
 //
-// MUTATION-PROVEN. With sealSegment reverted to its pre-fix 3d20384 shape
-// (index copy under the lock, `Close(); file = readFile` outside it) and
-// NOTHING else changed, this fixture reports 142,767 closed-handle reads out of
-// 749,478 in 3 seconds, plus five DATA RACE reports on the seg.file field.
-// Clean, it is 0 of ~534K-589K across three runs with no race report.
+// With sealSegment doing the index copy under the lock but `Close(); file =
+// readFile` outside it, and nothing else changed, this fixture reports 142,767
+// closed-handle reads out of 749,478 in 3 seconds, plus five DATA RACE reports
+// on the seg.file field. With the swap under the lock, it is 0 of ~534K-589K
+// across three runs with no race report.
 type segSealReadTarget struct {
 	seg *SegmentFile
 	pos int64
@@ -752,14 +741,14 @@ type segSealReadTarget struct {
 
 func TestSegmentSeal_HandleSwapIsAtomicUnderTheSegmentLock(t *testing.T) {
 	const readers = 8
-	// PREMISE — REGIME: unlike the fixture above this one does not need 32
-	// readers or a 20-second run, because it does not have to WIN a race: its
+	// Premise, regime: unlike the fixture above this one does not need 32
+	// readers or a 20-second run, because it does not have to win a race: its
 	// readers already hold the pointer the sealer is about to mutate. The
-	// numbers in the doc comment are what that buys — a ~19% hit rate against
-	// the reverted sealer instead of a handful of hits in 300K reads.
+	// numbers in the doc comment are what that buys: a ~19% hit rate against
+	// an unprotected sealer instead of a handful of hits in 300K reads.
 	const duration = 3 * time.Second
 	const minSeals = 100
-	// How long the run may be EXTENDED, past `duration`, to reach the
+	// How long the run may be extended, past `duration`, to reach the
 	// minSeals premise on a loaded machine. The test still races for the
 	// whole of this window; only the stop condition moves.
 	const sealPremiseHardCap = 30 * time.Second
@@ -794,8 +783,8 @@ func TestSegmentSeal_HandleSwapIsAtomicUnderTheSegmentLock(t *testing.T) {
 			writes.Add(1)
 			// Publish the segment this record landed in, exactly as readMessage
 			// snapshots it. If the write just sealed, the fresh currentIndex has
-			// no entry for i and nothing is published — so every published
-			// target is an ACTIVE segment with a seal still ahead of it.
+			// no entry for i and nothing is published, so every published
+			// target is an active segment with a seal still ahead of it.
 			qs.mutex.Lock()
 			seg := qs.currentSegment
 			idx := qs.currentIndex
@@ -842,10 +831,10 @@ func TestSegmentSeal_HandleSwapIsAtomicUnderTheSegmentLock(t *testing.T) {
 	}
 
 	time.Sleep(duration)
-	// The PREMISE of this test is "enough seals happened", NOT "the machine was
+	// The premise of this test is "enough seals happened", not "the machine was
 	// idle". A loaded CI box seals fewer than minSeals times in `duration`, and
 	// failing the premise there would fail the suite without exercising the
-	// race at all. So the run CONTINUES past `duration` until the premise
+	// race at all. So the run continues past `duration` until the premise
 	// actually holds, bounded by a hard cap so a genuinely broken sealer can
 	// never hang the suite.
 	runOver := make(chan struct{})
@@ -892,13 +881,12 @@ func TestSegmentSeal_HandleSwapIsAtomicUnderTheSegmentLock(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// review-4 B-4 — compaction error handling
+// Compaction error handling
 // ---------------------------------------------------------------------------
 
-// segSpyMetrics counts what an operator would see. RecordSegmentCompactionFailure
-// is added to SegmentMetrics by this fix; a spy carrying a method the interface
-// does not YET declare still satisfies the interface, so this file compiles —
-// and therefore goes RED for its stated reason — on the pre-fix tree.
+// segSpyMetrics counts what an operator would see. It implements
+// RecordSegmentCompactionFailure, which SegmentMetrics declares for exactly
+// this purpose.
 type segSpyMetrics struct {
 	compactions atomic.Int64
 	failures    atomic.Int64
@@ -910,8 +898,8 @@ func (s *segSpyMetrics) RecordSegmentCompaction()                      { s.compa
 func (s *segSpyMetrics) RecordSegmentReadError()                       { s.readErrors.Add(1) }
 func (s *segSpyMetrics) RecordSegmentCompactionFailure()               { s.failures.Add(1) }
 
-// corruptOneUnackedRecordCRC overwrites the 4 CRC bytes of the first UNACKED
-// record with real garbage — bit rot / a torn write, not an injected hook — and
+// corruptOneUnackedRecordCRC overwrites the 4 CRC bytes of the first unacked
+// record with real garbage (bit rot or a torn write, not an injected hook) and
 // asserts the victim is genuinely unreadable while every other record is not.
 func corruptOneUnackedRecordCRC(t *testing.T, seg *SegmentFile, unacked []uint64) uint64 {
 	t.Helper()
@@ -941,12 +929,12 @@ func corruptOneUnackedRecordCRC(t *testing.T, seg *SegmentFile, unacked []uint64
 	return victim
 }
 
-// TestSegmentCompaction_UncompactableSegmentIsAttemptedOnceAndReported is
-// review-4 B-4. Pre-fix, `_ = qs.compactSegment(segment)` discarded the error
-// and left deletedCount/messageCount untouched, so the segment was re-selected
-// on every tick: review-4 measured 50 / 100 / 150 attempts at t=1/2/3s with the
-// file unchanged, while RecordSegmentCompaction() — called at the TOP of
-// compactSegment — reported 150 successful compactions.
+// TestSegmentCompaction_UncompactableSegmentIsAttemptedOnceAndReported covers
+// the compaction-retry rule. If `_ = qs.compactSegment(segment)` discarded the
+// error and left deletedCount/messageCount untouched, the segment would be
+// re-selected on every tick: 50 / 100 / 150 attempts at t=1/2/3s with the
+// file unchanged, while RecordSegmentCompaction(), called at the top of
+// compactSegment, would report 150 successful compactions.
 func TestSegmentCompaction_UncompactableSegmentIsAttemptedOnceAndReported(t *testing.T) {
 	dataDir := t.TempDir()
 	sm, err := NewSegmentManagerWithConfig(dataDir, segTestConfig())
@@ -976,7 +964,7 @@ func TestSegmentCompaction_UncompactableSegmentIsAttemptedOnceAndReported(t *tes
 	require.Equal(t, before, after,
 		"the segment file must be byte-identical after a refused compaction")
 
-	// assert, not require: both numbers are the finding, and require would hide
+	// assert, not require: both numbers matter, and require would hide
 	// the second behind the first.
 	assert.Equal(t, int64(1), spy.failures.Load(),
 		"BOUNDED: a permanently uncompactable segment must be attempted ONCE and then quarantined "+
@@ -1023,15 +1011,16 @@ func TestSegmentCompaction_HealthySegmentStillCompactsExactlyOnce(t *testing.T) 
 	}
 }
 
-// TestSegmentCompaction_AckBitmapLockIsNotHeldAcrossFileIO is review-4 B-4's
-// third limb, made deterministic rather than measured.
+// TestSegmentCompaction_AckBitmapLockIsNotHeldAcrossFileIO covers the third
+// limb of the compaction rule, made deterministic rather than measured.
 //
-// Pre-fix, compactSegment created its temp file and THEN took
-// bitmapMutex.RLock() for the whole read/write copy loop — so with the bitmap
-// write-locked from outside, the temp file appears immediately and the
-// compaction sits parked mid-I/O holding a lock that batchAckLoop.flush() and
-// SegmentManager.Acknowledge's fallback both need. Post-fix the ack decision is
-// taken BEFORE any file exists, so nothing is created while the lock is held.
+// compactSegment must not create its temp file and then take
+// bitmapMutex.RLock() for the whole read/write copy loop: with the bitmap
+// write-locked from outside, the temp file would appear immediately and the
+// compaction would sit parked mid-I/O holding a lock that
+// batchAckLoop.flush() and SegmentManager.Acknowledge's fallback both need.
+// The ack decision is taken before any file exists, so nothing is created
+// while the lock is held.
 func TestSegmentCompaction_AckBitmapLockIsNotHeldAcrossFileIO(t *testing.T) {
 	dataDir := t.TempDir()
 	sm, err := NewSegmentManagerWithConfig(dataDir, segTestConfig())
@@ -1059,11 +1048,11 @@ func TestSegmentCompaction_AckBitmapLockIsNotHeldAcrossFileIO(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// review-4 N-3 — the .idx orphan class the deletion sweep created
+// The .idx orphan class the deletion sweep created
 // ---------------------------------------------------------------------------
 
-// TestSegmentLoad_LegacyIndexFilesAreReclaimed pins N-3. The Step 4 sweep
-// deleted writeIndexToDisk and SegmentIndexFileExtension, but every existing
+// TestSegmentLoad_LegacyIndexFilesAreReclaimed pins reclamation of legacy
+// .idx files. The sweep deleted writeIndexToDisk and SegmentIndexFileExtension, but every existing
 // deployment's segment directories hold one .idx per sealed segment and nothing
 // removes them: loadExistingSegments reaps ".compact" and then `continue`s on
 // anything that is not ".seg", three lines away.
@@ -1097,19 +1086,19 @@ func TestSegmentLoad_LegacyIndexFilesAreReclaimed(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// review-4 N-6 — crccheck:false removes the classification's discriminator
+// crccheck:false removes the classification's discriminator
 // ---------------------------------------------------------------------------
 
-// TestSegmentScan_CRCDisabledIsAnAssertedPremiseNotAComment pins N-6.
+// TestSegmentScan_CRCDisabledIsAnAssertedPremiseNotAComment pins that this premise is asserted.
 //
 // The Fatal/Benign split between interior corruption and a torn tail is
 // discriminated by a CRC mismatch. With CRCDisabled the write path stores a zero
-// CRC and loadSegmentFile skips verification, so no record can EVER fail its CRC
-// and the three-way classification is decoration. Canon rule 11 wants that
-// premise checked at runtime, so both arms are pinned: CRC on catches interior
-// payload damage; CRC off does not, and the broker must SAY that it cannot.
+// CRC and loadSegmentFile skips verification, so no record can ever fail its CRC
+// and the three-way classification is decoration. The premise must be
+// checked at runtime, so both arms are pinned: CRC on catches interior
+// payload damage; CRC off does not, and the broker must say that it cannot.
 func TestSegmentScan_CRCDisabledIsAnAssertedPremiseNotAComment(t *testing.T) {
-	// Damage the PAYLOAD, not the header: with CRC on this is exactly what a CRC
+	// Damage the payload, not the header: with CRC on this is exactly what a CRC
 	// exists to catch; with CRC off it is undetectable by construction.
 	corrupt := func(t *testing.T, segPath string) {
 		t.Helper()
@@ -1153,7 +1142,7 @@ func TestSegmentScan_CRCDisabledIsAnAssertedPremiseNotAComment(t *testing.T) {
 		require.NoError(t, err)
 		defer sm.Close()
 
-		// The premise erodes SILENTLY today. The broker must at least state that
+		// The premise erodes silently. The broker must at least state that
 		// its damage classification has lost its discriminator, and it must do so
 		// where an operator sees it.
 		warning := sm.crcDisabledWarning()
@@ -1207,7 +1196,7 @@ func seedQueueSegmentWithConfig(t *testing.T, dataDir, queueName string, count i
 }
 
 // ---------------------------------------------------------------------------
-// review-4 N-7 / B-2 — cold-path durability failures had no consumer at all
+// Cold-path durability failures had no consumer at all
 // ---------------------------------------------------------------------------
 
 // recordingLogger is the smallest interfaces.Logger that lets a test assert a
@@ -1241,12 +1230,12 @@ func (l *recordingLogger) With(_ ...interfaces.LogField) interfaces.Logger {
 }
 func (l *recordingLogger) Sync() error { return nil }
 
-// TestSegmentLoad_FaultsRaisedByTheWritePathAreSurfaced pins N-7:
-// getOrCreateQueueSegmentsAt stores loadFaults on EVERY first touch, including
+// TestSegmentLoad_FaultsRaisedByTheWritePathAreSurfaced pins that faults are surfaced:
+// getOrCreateQueueSegmentsAt stores loadFaults on every first touch, including
 // first touch from Write/CheckpointBatch, but only RecoverFromSegments drains
 // them. A queue whose QueueSegments is first constructed by the 5-minute
-// checkpoint had its classified segment faults collected into a slice nobody
-// read — a fault producer with no consumer.
+// checkpoint would have its classified segment faults collected into a slice
+// nobody reads: a fault producer with no consumer.
 func TestSegmentLoad_FaultsRaisedByTheWritePathAreSurfaced(t *testing.T) {
 	dataDir := t.TempDir()
 	segPath := seedQueueSegment(t, dataDir, "write-path-faults", 4)
@@ -1268,7 +1257,7 @@ func TestSegmentLoad_FaultsRaisedByTheWritePathAreSurfaced(t *testing.T) {
 	spy := &recordingLogger{}
 	sm.SetLogger(spy)
 
-	// First touch from the WRITE path, never from RecoverFromSegments.
+	// First touch from the write path, never from RecoverFromSegments.
 	require.NoError(t, writeLegacyBatchForTest(sm, "write-path-faults",
 		segTestMessages("write-path-faults", []uint64{99})))
 
@@ -1277,11 +1266,12 @@ func TestSegmentLoad_FaultsRaisedByTheWritePathAreSurfaced(t *testing.T) {
 			"RecoverFromSegments is the only takeLoadFaults caller and it never runs here")
 }
 
-// TestSegmentCheckpoint_FailureIsNotDiscardedSilently pins review-4 B-2's second
-// half. performCheckpoint's `checkpointOK = false` is correct for durability but
-// discarded the error entirely, so an unusable segment directory meant the WAL
-// grew every 5 minutes forever with nothing for an operator to see. The failure
-// is provoked with real EACCES from the real permission system.
+// TestSegmentCheckpoint_FailureIsNotDiscardedSilently pins the second half of
+// the checkpoint-error handling. performCheckpoint's `checkpointOK = false` is
+// correct for durability, but discarding the error entirely would mean an
+// unusable segment directory made the WAL grow every 5 minutes forever with
+// nothing for an operator to see. The failure is provoked with real EACCES from
+// the real permission system.
 func TestSegmentCheckpoint_FailureIsNotDiscardedSilently(t *testing.T) {
 	t.Skip("checkpoint copying removed in segstore v1")
 	dataDir := t.TempDir()

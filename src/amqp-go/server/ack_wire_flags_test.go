@@ -6,13 +6,13 @@ import (
 )
 
 // AMQP 0.9.1 encodes the trailing bit arguments of basic.ack, basic.reject and
-// basic.nack as a SINGLE OCTET bit-field, so the method payload is exactly
+// basic.nack as a single octet bit-field, so the method payload is exactly
 // 9 bytes: delivery-tag (longlong) + 1 flag octet. These are the payloads a
 // spec-compliant client (e.g. rabbitmq/amqp091-go) actually sends.
 //
 // A previous decoder read the flags as a big-endian uint16 (payload[8:10]),
 // which can never match a 9-byte spec payload: basic.ack multiple was ALWAYS
-// false (collapsing every batched multi-ack into a single ack — the
+// false (collapsing every batched multi-ack into a single ack, the
 // BenchmarkVersus_MultiAck1000 wedge), and basic.reject/basic.nack requeue was
 // ALWAYS the default true (a client rejecting a poison message with
 // requeue=false got it redelivered forever). These tests pin the octet

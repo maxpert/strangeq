@@ -9,15 +9,15 @@ import (
 	"github.com/maxpert/amqp-go/protocol"
 )
 
-// W7 conformance (white-box): lock StrangeQ's connection.blocked reason shortstrs
-// against the values captured from real RabbitMQ 4.3.2 (see w7-report.md §7 and
+// Conformance (white-box): lock StrangeQ's connection.blocked reason shortstrs
+// against the values captured from real RabbitMQ 4.3.2 (see
 // the rabbit-only TestConformance_RabbitMQAlarmReasons capture). The black-box
 // dual-target suite can only trip StrangeQ's DISK arm on a non-Linux host (the
 // memory arm is disarmed there), so the memory + combined strings are compared
 // to RabbitMQ here, at the wire, via the real emission path.
 //
-// These are the RabbitMQ-locked reason strings (captured against RabbitMQ 4.3.2
-// in W7). The combined string is "low on disk & memory" — an empirically captured
+// These are the RabbitMQ-locked reason strings (captured against RabbitMQ 4.3.2).
+// The combined string is "low on disk & memory"; an empirically captured
 // byte value (RabbitMQ joins over the active alarm SET; the element order is an
 // internal set-representation detail, not a guaranteed sort), not a derived order.
 const (

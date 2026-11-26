@@ -38,6 +38,10 @@ func (f *deadLetterWorkerFixture) ReadLocalWork(_ context.Context, _ uint64, cap
 	if f.readErr != nil {
 		return nil, f.readErr
 	}
+	// A shard captures and encodes under its apply lock, so several workers
+	// can read while others commit.
+	f.localClusterMachine.mu.Lock()
+	defer f.localClusterMachine.mu.Unlock()
 	encode, _, err := capture(&f.machine)
 	if err != nil {
 		return nil, err
@@ -64,7 +68,9 @@ func (f *deadLetterWorkerFixture) SubmitLocalWork(ctx context.Context, _ uint64,
 				operations[1]++
 			}
 		}
+		f.localClusterMachine.mu.Lock()
 		f.localUpdates = append(f.localUpdates, operations)
+		f.localClusterMachine.mu.Unlock()
 	}
 	if operations[1] != 0 && f.lostSourceReceipt {
 		f.lostSourceReceipt = false

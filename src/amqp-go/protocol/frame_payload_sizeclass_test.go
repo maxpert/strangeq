@@ -9,9 +9,9 @@ import (
 	"testing"
 )
 
-// THE FRAME PAYLOAD MUST BE ALLOCATED AT EXACTLY ITS WIRE SIZE.
+// The frame payload must be allocated at exactly its wire size.
 //
-// The single-frame body is DONATED to the stored message (processBodyFrame:
+// The single-frame body is donated to the stored message (processBodyFrame:
 // pendingMsg.Body = frame.Payload), so the payload's backing array is what the
 // hot cache, the WAL hand-off and the publish lease keep alive for the whole
 // life of a message. Allocating it at size+1 (to read the frame-end octet in
@@ -21,7 +21,7 @@ import (
 //	1 KiB body:  make(1025)  -> 1,152 B  (+12.5 %)
 //	64 KiB body: make(65537) -> 73,728 B (+12.5 %, one extra 8 KiB page)
 //
-// and those are exactly the body sizes of the F1-F5 rows. These tests pin the
+// and those are exactly the body sizes of the benchmark rows. These tests pin the
 // payload's capacity to its size and the allocation to the size class of the
 // body itself.
 
@@ -139,16 +139,16 @@ func (c *endReadCounter) Read(p []byte) (int, error) {
 }
 
 // TestReadFrameOptimized_EndOctetIsBufferServed proves that reading the
-// frame-end octet separately (a1) does NOT add a read syscall on the production
+// frame-end octet separately does not add a read syscall on the production
 // path.
 //
 // The production connection reader is a *bufio.Reader (protocol/structures.go
 // NewConnectionWithReadBuffer; 64 KiB by default). readFrameEnd takes the
 // io.ByteReader fast path, and because the preceding 7-byte header read always
 // leaves the buffer non-empty, ReadByte is served from the buffer. Reading N
-// frames must therefore cost no more underlying reads than the old single
+// frames must therefore cost no more underlying reads than a single
 // size+1 read. This is the worst case for the argument: a 64 KiB payload with a
-// 64 KiB buffer (the F3 row) -- the frame is larger than the buffer, so a
+// 64 KiB buffer. The frame is larger than the buffer, so a
 // refill is owed per frame either way, and the end octet must still come from
 // the buffer rather than forcing a second one.
 func TestReadFrameOptimized_EndOctetIsBufferServed(t *testing.T) {

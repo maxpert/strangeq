@@ -324,8 +324,8 @@ func jsUnescape(s string) string {
 	})
 }
 
-// TestUI_MetricGroupsHomeEveryEmittedFamily (audit LOW 12): metricGroup() files
-// a family under the first METRIC_GROUPS prefix that matches it, and "Other" is
+// TestUI_MetricGroupsHomeEveryEmittedFamily checks that metricGroup() files a
+// family under the first METRIC_GROUPS prefix that matches it, and "Other" is
 // only the catch-all for a family the broker does not emit (or a brand-new
 // one). Every amqp_* family the broker actually emits must therefore have a
 // home, so a real signal is never misfiled under the catch-all.
@@ -402,7 +402,7 @@ func TestUI_MetricGroupsHomeEveryEmittedFamily(t *testing.T) {
 		sort.Strings(gotFams)
 		sort.Strings(wantFams)
 		if !slices.Equal(gotFams, wantFams) {
-			t.Errorf("prefix %q matches %v; want exactly %v — an extra match would move an already-homed family",
+			t.Errorf("prefix %q matches %v; want exactly %v; an extra match would move an already-homed family",
 				prefix, gotFams, wantFams)
 		}
 	}
@@ -411,7 +411,7 @@ func TestUI_MetricGroupsHomeEveryEmittedFamily(t *testing.T) {
 // TestUI_VitalsSelectorsMatchInventory is the static gate: every metric name and
 // every enumerable label literal the Metrics tab's VITALS table selects must
 // exist in the broker's real metric inventory. A selector that can never match
-// renders a permanent "unknown" tile — a silent lie — so a typo such as
+// renders a permanent "unknown" tile, a silent lie, so a typo such as
 // status_class="5xx" (the metric emits "5") must fail here, not on a dashboard.
 func TestUI_VitalsSelectorsMatchInventory(t *testing.T) {
 	js := string(readAsset(t, "app.js"))

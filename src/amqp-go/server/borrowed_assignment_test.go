@@ -184,6 +184,21 @@ func (p *observedBorrowedRuntime) ReadAssignmentPage(ctx context.Context, reques
 	return items, through, err
 }
 
+// A push consumer takes its pages from PollAssignmentPage, so the wrapper
+// counts the loans on that path too.
+func (p *observedBorrowedRuntime) PollAssignmentPage(ctx context.Context, request clusterqueue.AssignmentRequest) ([]clusterqueue.Delivery, clusterqueue.AttemptID, clusterqueue.AssignmentDepth, error) {
+	items, through, ready, err := p.Node.PollAssignmentPage(ctx, request)
+	if err == nil {
+		for i := range items {
+			if items[i].BodyLease != nil {
+				items[i].BodyLease = &observedBorrowedLease{inner: items[i].BodyLease, runtime: p}
+				p.acquired.Add(1)
+			}
+		}
+	}
+	return items, through, ready, err
+}
+
 func TestBorrowedAssignmentNormalLocalDeliveryAndConnectionClose(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		name := "write-completes"

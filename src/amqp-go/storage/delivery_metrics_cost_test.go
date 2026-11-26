@@ -8,7 +8,7 @@ import (
 	"github.com/maxpert/amqp-go/protocol"
 )
 
-// benchDeliveryCollector is created ONCE per test binary: the collector
+// benchDeliveryCollector is created once per test binary: the collector
 // registers on the default registry, so a second creation with the same
 // namespace panics.
 var benchDeliveryCollector = sync.OnceValue(func() *metrics.Collector {
@@ -16,12 +16,13 @@ var benchDeliveryCollector = sync.OnceValue(func() *metrics.Collector {
 })
 
 // BenchmarkDeliveryMetricsHotPath measures GetMessageForDelivery on a
-// hot-cached transient message with a REAL prometheus collector bound, in
+// hot-cached transient message with a real prometheus collector bound, in
 // parallel. It is the shape whose label-vector resolution (hash + the vector's
-// internal RWMutex reader count) T4 removes from every delivered message.
+// internal RWMutex reader count) is what resolving the handle once removes from
+// every delivered message.
 //
 // It does real work per iteration (the hot-cache Get plus the metric update);
-// it is not a spin loop. Every goroutine adds the SAME series, which is the
+// it is not a spin loop. Every goroutine adds the same series, which is the
 // contended case the audit measured at 117-124 ns/op with 8 goroutines.
 func BenchmarkDeliveryMetricsHotPath(b *testing.B) {
 	ds, err := NewStorageEngineWithDataDir(b.TempDir())

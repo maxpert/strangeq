@@ -56,7 +56,7 @@ func TestNodeJournalPairHeldRangeWriteDoesNotBlockOtherStream(t *testing.T) {
 		if index == 0 {
 			hooks.writeAt = gate.writeAtSync
 		}
-		// The fixture's gated write performs the real RWF_SYNC syscall.
+		// The fixture's gated write performs the real RWF_DSYNC syscall.
 		return openSegmentedGroupNode(dir, true, index != 0, journalServingExtentBytes, quota.limit, budget, hooks)
 	})
 	require.NoError(t, err)

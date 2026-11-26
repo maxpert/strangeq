@@ -5,10 +5,10 @@ import (
 	"testing"
 )
 
-// TestUnknownVHost_404BeforeResourceGate (LOW-7, FR-CONV-003/spec §11 test 31):
-// an unknown vhost on an entity route must be 404 "unknown vhost" even for a
-// principal that holds no permission on it — the route's vhost existence check
-// runs before the resource gate, which would otherwise answer 403.
+// TestUnknownVHost_404BeforeResourceGate checks that an unknown vhost on an
+// entity route is 404 "unknown vhost" even for a principal that holds no
+// permission on it; the route's vhost existence check runs before the resource
+// gate, which would otherwise answer 403.
 func TestUnknownVHost_404BeforeResourceGate(t *testing.T) {
 	e := inheritEnv(t, `{"users":[{"username":"mon","password_hash":"`+secretHash(t)+`",
 		"tags":["monitoring"],"vhost_permissions":[{"vhost":"/","permission":{"configure":".*","write":".*","read":".*"}}]}]}`, nil)

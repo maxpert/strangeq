@@ -15,17 +15,17 @@ import (
 	"github.com/maxpert/amqp-go/protocol"
 )
 
-// Step 3, storage half.
+// Storage-side recovery refusal tests.
 //
 // Two properties are pinned here:
 //
-//  1. A WAL file whose framing version this build cannot parse is FATAL at
+//  1. A WAL file whose framing version this build cannot parse is fatal at
 //     storage construction, and the broker never appends v4 records after a
-//     foreign header. Before Step 3, rebuildBootState swallowed the version
-//     error per-file and construction succeeded.
-//  2. Ra's three-way CRC split (ref-rabbitmq.md §1.3): a CRC failure on the
-//     LAST record is a torn tail and is survivable; a CRC failure on an
-//     INTERIOR record means the file cannot be interpreted and is fatal.
+//     foreign header. rebuildBootState must not swallow the version error
+//     per-file and let construction succeed.
+//  2. Ra's three-way CRC split: a CRC failure on the last record is a torn
+//     tail and is survivable; a CRC failure on an interior record means the
+//     file cannot be interpreted and is fatal.
 
 // plantForeignWAL writes <dir>/wal/shared/00000000000000000001.wal carrying a
 // SQWAL magic and a version byte this build rejects, asserting that premise.
@@ -82,7 +82,7 @@ func TestWALVersion_ForeignHeaderIsNeverAppendedTo(t *testing.T) {
 		t.Fatalf("fixture premise broken: planted file is %d bytes", before.Size())
 	}
 
-	// --unsafe-recovery must let the broker start; it must NOT make it write
+	// --unsafe-recovery must let the broker start; it must not make it write
 	// v4 records after a foreign header. That is the self-perpetuating poison:
 	// every boot deepens the damage and nothing can ever read the file again.
 	st, cerr := NewStorageEngineWithConfig(dataDir, interfaces.EngineConfig{UnsafeRecovery: true})
@@ -119,14 +119,13 @@ func TestWALVersion_ForeignHeaderIsNeverAppendedTo(t *testing.T) {
 // TestOpenNextFile_RefusesToAppendAfterAForeignHeader is the direct detector
 // for the self-perpetuating poison, independent of rebuildBootState.
 //
-// openNextFile wrote the v4 header only when `size == 0`. A pre-existing file
-// with a foreign 6-byte header is not empty, so no header was written and the
-// broker appended v4 records after it — forever, deepening the damage on every
-// boot with no operator signal. Step 1's rebuildBootState now resumes fileNum
+// A pre-existing file with a foreign 6-byte header is not empty, so no header
+// is written for it, and appending v4 records after it would deepen the damage
+// on every boot with no operator signal. rebuildBootState resumes fileNum
 // past the highest existing stem, which incidentally stops openNextFile ever
-// TARGETING such a file; this test bypasses that so the refusal is asserted
-// where the invariant actually lives rather than as a side effect of a
-// different fix that a future refactor could remove.
+// targeting such a file; this test bypasses that so the refusal is asserted
+// where the invariant actually lives rather than as a side effect that a
+// future refactor could remove.
 func TestOpenNextFile_RefusesToAppendAfterAForeignHeader(t *testing.T) {
 	dir := t.TempDir()
 	const plantedVersion = byte(1)
@@ -213,11 +212,11 @@ func walkWALRecords(t *testing.T, path string) []walRecordSpan {
 		}
 		crc := binary.BigEndian.Uint32(hdr[0:4])
 		dataLen := int(binary.BigEndian.Uint32(hdr[4:8]))
-		// A BLANK HEADER IS THE END OF THE DATA, not a run of zero-length
+		// A blank header is the end of the data, not a run of zero-length
 		// records. A sparse zero tail (a preallocated file, or a barrier tail
 		// the drive has not materialised) would otherwise be read as millions
 		// of zero-length records. This mirrors walBlankRecordHeader, the
-		// production rule (canon rule 12).
+		// production rule.
 		if crc == 0 && dataLen == 0 {
 			break
 		}
@@ -230,10 +229,10 @@ func walkWALRecords(t *testing.T, path string) []walRecordSpan {
 	return spans
 }
 
-// setWALTailBoundForTest shrinks the R-TAIL-HOLE unconfirmed bound for a test
-// and returns a restore function. It exists so the FATAL rule ("real interior
+// setWALTailBoundForTest shrinks the torn-tail unconfirmed bound for a test
+// and returns a restore function. It exists so the fatal rule ("real interior
 // corruption with an out-of-bound suffix") can be pinned deterministically
-// without writing 256 MiB of suffix. TEST-ONLY: the bound vars are
+// without writing 256 MiB of suffix. Test-only: the bound vars are
 // package-global, so a test using this must not be parallel; restore via
 // t.Cleanup.
 func setWALTailBoundForTest(unconfirmed, frame int64) func() {
@@ -286,7 +285,7 @@ func seedWAL(t *testing.T, dataDir string, n int) string {
 }
 
 // corruptRecordPayload flips a bit inside record `idx`'s payload and asserts
-// the CRC really does now mismatch — otherwise the test would be measuring
+// the CRC really does now mismatch, otherwise the test would be measuring
 // nothing.
 func corruptRecordPayload(t *testing.T, path string, idx int) {
 	t.Helper()
@@ -355,11 +354,11 @@ func TestWALCRC_CleanFileIsBenignControl(t *testing.T) {
 }
 
 func TestWALCRC_InteriorFailureIsFatal(t *testing.T) {
-	// R-TAIL-HOLE SUPERSEDES the unconditional form of this assertion: on one
-	// of the two newest WAL files a bounded non-zero suffix after a CRC failure
-	// is a benign unconfirmed tail (replay stops at the defect). seedWAL
-	// produces a single file, which IS the newest, so the bound is shrunk to
-	// zero here to keep pinning the FATAL rule for a suffix that is out of
+	// Under the torn-tail rule, on one of the two newest WAL files a bounded
+	// non-zero suffix after a CRC failure is a benign unconfirmed tail (replay
+	// stops at the defect), so the fatal rule is not unconditional. seedWAL
+	// produces a single file, which is the newest, so the bound is shrunk to
+	// zero here to keep pinning the fatal rule for a suffix that is out of
 	// bound. The benign arm for a newest file is pinned by
 	// TestWALTail_ZeroFilledTailBoundaryShapes and TestWALTail_BoundedHole*.
 	t.Cleanup(setWALTailBoundForTest(0, 0))
@@ -397,29 +396,27 @@ func TestWALCRC_InteriorFailureIsFatal(t *testing.T) {
 	}
 }
 
-// TestWALCRC_TailFailureIsBenignNotFatal.
-//
-// CANON RULE 1 RECORD — this test previously asserted RecoveryDegraded, which
-// GATES the boot, and the assertion was changed rather than softened. The
-// written justification, ruled by step3-fix's mandate on review-3's H-1:
+// TestWALCRC_TailFailureIsBenignNotFatal checks that a torn trailing record is a
+// benign fault, not a fatal or boot-gating one (RecoveryDegraded gates the boot).
+// Why it is benign:
 //
 //   - A torn trailing record was never fsynced, therefore never confirmed,
 //     therefore no durability promise is broken by dropping it. Degraded means
-//     "data that WAS confirmed has been abandoned", which is false here.
+//     "data that was confirmed has been abandoned", which is false here.
 //   - No broker in the reference study asks for an operator flag on a torn
 //     tail: Ra drops the last record and continues, Kafka truncates and WARNs
 //     with no config, NATS truncates and reports, Osiris/Artemis/CQv2 truncate
-//     (ref-rabbitmq.md §1.6, and §0: "Nobody defaults to refuse-on-corruption").
+//     (none of them defaults to refuse-on-corruption).
 //   - Requiring --unsafe-recovery after a power loss makes the safe path the
 //     annoying one, which is how operators end up running with the data-loss
-//     flag permanently set — the exact failure mode Step 3 exists to prevent.
+//     flag permanently set, the exact failure mode this classification exists
+//     to prevent.
 //
-// The assertions are STRICTLY STRONGER than the ones they replace: the file
-// must recover WITHOUT --unsafe-recovery (it previously needed the flag), the
-// fault must still be produced and named by path (a benign fault is filtered
-// out of the package's error returns, so it is checked at the site), and the
-// four intact records must still come back. A "fix" that made a torn tail
-// silent, fatal, or file-discarding fails it.
+// The file must recover without --unsafe-recovery, the fault must still be
+// produced and named by path (a benign fault is filtered out of the package's
+// error returns, so it is checked at the site), and the four intact records
+// must still come back. A change that made a torn tail silent, fatal, or
+// file-discarding fails it.
 func TestWALCRC_TailFailureIsBenignNotFatal(t *testing.T) {
 	dataDir := t.TempDir()
 	path := seedWAL(t, dataDir, 5)
@@ -430,7 +427,7 @@ func TestWALCRC_TailFailureIsBenignNotFatal(t *testing.T) {
 	}
 	corruptRecordPayload(t, path, last)
 
-	// The fault is still PRODUCED, still classified, and still names the file.
+	// The fault is still produced, still classified, and still names the file.
 	// joinFaults deliberately withholds benign faults from the package's error
 	// returns, so this is asserted where the classification is made.
 	qw := &QueueWAL{name: "shared", dataDir: filepath.Dir(path), cfg: DefaultWALConfig()}
@@ -452,7 +449,7 @@ func TestWALCRC_TailFailureIsBenignNotFatal(t *testing.T) {
 		t.Fatalf("scanWALFile kept %d of the 4 records that precede the torn tail", len(msgs))
 	}
 
-	// And the boot is NOT gated: no flag, four records back.
+	// And the boot is not gated: no flag, four records back.
 	st, err := NewStorageEngineWithConfig(dataDir, interfaces.EngineConfig{})
 	if err != nil {
 		t.Fatalf("a torn tail must not require --unsafe-recovery: %v", err)
@@ -467,12 +464,13 @@ func TestWALCRC_TailFailureIsBenignNotFatal(t *testing.T) {
 	}
 }
 
-// TestStoreQueue_UnreadableExistingRecordFailsClosed pins recon-recovery Item 3.
+// TestStoreQueue_UnreadableExistingRecordFailsClosed pins that an unreadable existing record fails closed.
 //
-// existingOrdinalLocked returned 0 for BOTH "no record" and "record present but
-// unreadable". StoreQueue then wrote a NEW ordinal over the unreadable record,
-// and at the next recovery every one of that queue's confirmed durable records
-// took the Case B "dead incarnation" branch and was silently discarded.
+// existingOrdinalLocked must not return 0 for both "no record" and "record
+// present but unreadable". If it did, StoreQueue would write a new ordinal over
+// the unreadable record, and at the next recovery every one of that queue's
+// confirmed durable records would take the "dead incarnation" branch and be
+// silently discarded.
 func TestStoreQueue_UnreadableExistingRecordFailsClosed(t *testing.T) {
 	dir := t.TempDir()
 	pm, err := NewPersistentMetadataStore(dir)

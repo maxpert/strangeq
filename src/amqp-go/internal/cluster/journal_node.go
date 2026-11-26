@@ -28,7 +28,30 @@ type nodeJournalOwner interface {
 	HasGroup(uint64) bool
 	Failure() error
 	RequireFullDurability() error
+	RetainedBytes() (used, limit int64)
+	AlarmBand() (used, set, clear int64)
+	PressureRoom() (pressured bool, room int64)
+	PublishRoom() int64
+	WriteStats() clusterraft.JournalWriteStats
+	RetentionStats() clusterraft.JournalRetentionStats
+	NoteBusyRefusal()
 	Close() error
+}
+
+// JournalWriteStats reports the node journal writer's counters since open.
+func (n *Node) JournalWriteStats() (stats clusterraft.JournalWriteStats, ok bool) {
+	if n.journal == nil {
+		return clusterraft.JournalWriteStats{}, false
+	}
+	return n.journal.WriteStats(), true
+}
+
+// RetentionStats splits the node journal's retained bytes by what holds them.
+func (n *Node) RetentionStats() (stats clusterraft.JournalRetentionStats, ok bool) {
+	if n.journal == nil {
+		return clusterraft.JournalRetentionStats{}, false
+	}
+	return n.journal.RetentionStats(), true
 }
 
 func (n *Node) storageIdentity() (name, mode string, err error) {
@@ -173,7 +196,7 @@ func (n *Node) prepareJournal() error {
 			}
 		}
 	}
-	opts := clusterraft.JournalOptions{RangeSync: n.cfg.ExperimentalRaftRangeSync, ProcessDurability: n.cfg.ProcessDurability}
+	opts := clusterraft.JournalOptions{RangeSync: n.cfg.ExperimentalRaftRangeSync, ProcessDurability: n.cfg.ProcessDurability, RetainedBytes: n.cfg.JournalQuotaBytes}
 	if n.cfg.local && !n.cfg.localPeerEndpointConfigured {
 		// A previous owner may have activated after OpenLocal's preflight.
 		opts.ValidateBeforeRecovery = func() error {

@@ -10,7 +10,7 @@ import (
 	"github.com/maxpert/amqp-go/protocol"
 )
 
-// WS-I Phase B (generational tokens): header-time fair publish lease.
+// Header-time fair publish lease.
 //
 // The PublishLimiter bounds exactly one quantity: DECLARED publish body bytes
 // plus fixed framing, reserved when the content-header frame is read and held
@@ -29,7 +29,7 @@ import (
 //
 // The limiter NEVER does I/O: the join signal paths are lock-free atomics and
 // only the final free takes the mutex, so LeaseAbort/LeaseBrokerDone are safe
-// to call from the WAL batch-writer goroutine (A4).
+// to call from the WAL batch-writer goroutine.
 
 // ErrLimiterClosed is returned by Reserve (and reported to queued waiters)
 // after Close. Outstanding tokens still release normally.
@@ -65,7 +65,7 @@ const leaseSlotsPageBits = 12
 const leaseSlotsPerPage = 1 << leaseSlotsPageBits
 
 // pooledLease is one slot in the limiter's page pool. It implements
-// protocol.leaseTokenOps (exported methods — asserted from protocol token
+// protocol.leaseTokenOps (exported methods, asserted from protocol token
 // values) with a generation-validated state machine. Per-publish allocation:
 // zero.
 type pooledLease struct {
@@ -132,7 +132,7 @@ func (p *pooledLease) LeaseBrokerDone(gen uint32) { p.done(gen, leaseBitBroker) 
 
 // LeaseServerFinish is the deferred processCompleteMessage completion: server
 // part done; then, when the lease was never transferred (still CONNECTION),
-// abort it — the server-side early-return path.
+// abort it; the server-side early-return path.
 func (p *pooledLease) LeaseServerFinish(gen uint32) {
 	p.done(gen, leaseBitServer)
 	if p.gen.Load() != gen {
@@ -203,13 +203,13 @@ type limiterGrant struct {
 	err error
 }
 
-// PublishLimiter is the global publish-body byte lease (WS-I Phase B).
+// PublishLimiter is the global publish-body byte lease.
 type PublishLimiter struct {
 	mu     sync.Mutex
 	budget int64
 	used   int64
 	// waiter ring: FIFO of queued Reserve requests, bounded backing array
-	// (grows only when a fully-full ring pushes again — bounded by the max
+	// (grows only when a fully-full ring pushes again, bounded by the max
 	// concurrent waiters ever; never drifts forward under churn).
 	ring   []*limiterWaiter
 	head   int

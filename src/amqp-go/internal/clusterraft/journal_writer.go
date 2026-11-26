@@ -9,12 +9,17 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 var (
 	errJournalBusy   = errors.New("raft journal admission full")
 	errJournalClosed = errors.New("raft journal closed")
 )
+
+// An idle writer keeps its frame buffer for reuse only up to this size, so a
+// rare 32 MiB frame does not stay resident.
+const journalFrameRetainBytes = 8 << 20
 
 // A pair shares this one-way latch. Nil always means full durability.
 type journalDurability struct{ strict atomic.Bool }
@@ -74,6 +79,8 @@ type journalWriter struct {
 	nextSequence uint64
 	dirty        bool
 	frameBuffer  []byte
+
+	stats journalWriteCounters
 }
 
 // The caller supplies the validated, durable end and next sequence of this
@@ -114,6 +121,7 @@ func newJournalWriterWithBudget(file journalFile, end int64, nextSequence uint64
 			w.ready.Signal()
 			w.mu.Unlock()
 		}
+		segmented.store.startPunchWorker()
 	}
 	go w.run()
 	return w, nil
@@ -223,16 +231,17 @@ func (w *journalWriter) enqueue(group uint64, body []byte, syncRequired bool) (<
 	return result, nil
 }
 
-func (w *journalWriter) takeBatch() ([]journalRequest, bool) {
+// waited reports whether the call blocked on an empty queue.
+func (w *journalWriter) takeBatch() (batch []journalRequest, running, waited bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for len(w.queue) == 0 && !w.maintenanceReady && !w.closing {
+		waited = true
 		w.ready.Wait()
 	}
 	if len(w.queue) == 0 {
-		running := !w.closing
 		w.maintenanceReady = false
-		return nil, running
+		return nil, !w.closing, waited
 	}
 	w.maintenanceReady = false
 	// A single admitted record above the ordinary batch target still fits
@@ -242,11 +251,11 @@ func (w *journalWriter) takeBatch() ([]journalRequest, bool) {
 		size += w.queue[count].charge
 		count++
 	}
-	batch := slices.Clone(w.queue[:count])
+	batch = slices.Clone(w.queue[:count])
 	left := copy(w.queue, w.queue[count:])
 	clear(w.queue[left:])
 	w.queue = w.queue[:left]
-	return batch, true
+	return batch, true, waited
 }
 
 func (w *journalWriter) run() {
@@ -258,8 +267,13 @@ func (w *journalWriter) run() {
 		w.mu.Unlock()
 		close(w.done)
 	}()
+	busyUntil := time.Now()
 	for {
-		batch, running := w.takeBatch()
+		batch, running, waited := w.takeBatch()
+		busySince := time.Now()
+		if waited {
+			w.stats.idleNanos.Add(uint64(busySince.Sub(busyUntil)))
+		}
 		if !running {
 			break
 		}
@@ -271,11 +285,21 @@ func (w *journalWriter) run() {
 			w.complete(batch)
 		}
 		if segmented, ok := w.file.(*journalSegmentOutput); ok {
+			// A strict writer leaves body records unsynced, and maintenance
+			// skips a dirty journal. With no batch to sync them, do it here.
+			if len(batch) == 0 && segmented.dirty && !w.durability.processAllowed() {
+				if err := w.sync(); err != nil {
+					w.fail(nil, err)
+					return
+				}
+			}
 			if err := segmented.maintainSealed(false, w.durability.processAllowed()); err != nil && !errors.Is(err, errJournalBusy) {
 				w.fail(nil, err)
 				return
 			}
 		}
+		busyUntil = time.Now()
+		w.stats.busyNanos.Add(uint64(busyUntil.Sub(busySince)))
 	}
 	if err := w.sync(); err != nil {
 		w.fail(nil, err)
@@ -291,10 +315,12 @@ func (w *journalWriter) run() {
 func (w *journalWriter) writeBatch(batch []journalRequest) error {
 	records := make([]journalRecord, 0, len(batch))
 	var syncRequired bool
+	var entries int
 	for _, request := range batch {
 		if request.record.bodySize() != 0 {
 			record := request.record
 			if request.delta != nil {
+				entries += len(request.delta.entries)
 				for _, entry := range request.delta.entries {
 					if entry.size >= journalFrameCRCReuseMinBytes {
 						record.entryChecksums = request.delta.entries
@@ -312,7 +338,7 @@ func (w *journalWriter) writeBatch(batch []journalRequest) error {
 		if err != nil {
 			return err
 		}
-		if len(frame) <= w.limits.batchBytes+journalFrameHeaderSize+journalFrameTrailerSize {
+		if len(frame) <= min(w.limits.batchBytes+journalFrameHeaderSize+journalFrameTrailerSize, journalFrameRetainBytes) {
 			w.frameBuffer = frame
 		}
 		if int64(len(frame)) > math.MaxInt64-w.offset ||
@@ -347,6 +373,13 @@ func (w *journalWriter) writeBatch(batch []journalRequest) error {
 		w.offset += int64(len(frame))
 		w.nextSequence++
 		w.dirty = !synced
+		w.stats.frames.Add(1)
+		w.stats.records.Add(uint64(len(records)))
+		w.stats.entries.Add(uint64(entries))
+		w.stats.bytes.Add(uint64(len(frame)))
+		if synced {
+			w.stats.syncs.Add(1)
+		}
 	}
 	segment, rooted := w.file.(*journalSegmentOutput)
 	rooted = rooted && segment.store.processRoots != nil
@@ -373,6 +406,7 @@ func (w *journalWriter) writeBatch(batch []journalRequest) error {
 			return err
 		}
 		w.dirty = false
+		w.stats.syncs.Add(1) // Certification syncs the closure that rooted writes skip.
 	}
 	// Publish process-readable bytes only after frame checking and append-index
 	// publication both succeeded. Strict reads retain their sync-first boundary.
@@ -391,6 +425,7 @@ func (w *journalWriter) sync() error {
 	if err := w.file.Sync(); err != nil {
 		return fmt.Errorf("sync raft journal at offset %d: %w", w.offset, err)
 	}
+	w.stats.syncs.Add(1)
 	w.dirty = false
 	return nil
 }

@@ -120,9 +120,8 @@ func writeSharedSync(t testing.TB, wm *WALManager, body []byte, queues []string,
 	return nil
 }
 
-// TestSharedBody_FanoutWritesBodyOnce (spec test #1, WAL layer).
-// A durable fan-out to K queues writes exactly one BodyBlock record and K
-// reference records — one body copy on disk, not K.
+// TestSharedBody_FanoutWritesBodyOnce checks that a durable fan-out to K queues writes exactly one
+// BodyBlock record and K reference records: one body copy on disk, not K.
 func TestSharedBody_FanoutWritesBodyOnce(t *testing.T) {
 	tmpDir := t.TempDir()
 	wm, err := NewWALManager(tmpDir)
@@ -152,10 +151,10 @@ func TestSharedBody_FanoutWritesBodyOnce(t *testing.T) {
 	}
 }
 
-// TestSharedBody_HotPathInlineByteIdentity (spec test #7).
-// A single-queue (N==1) durable body is written inline (bodyKind 0x00) and the
-// on-disk record is byte-identical to appendMessageRecord's inline output. The
-// shared path is never taken for N==1, so NO BodyBlock is emitted.
+// TestSharedBody_HotPathInlineByteIdentity checks that a single-queue (N==1) durable body is
+// written inline (bodyKind 0x00) and the on-disk record is byte-identical to
+// appendMessageRecord's inline output. The shared path is never taken for
+// N==1, so no BodyBlock is emitted.
 func TestSharedBody_HotPathInlineByteIdentity(t *testing.T) {
 	tmpDir := t.TempDir()
 	wm, err := NewWALManager(tmpDir)
@@ -181,8 +180,8 @@ func TestSharedBody_HotPathInlineByteIdentity(t *testing.T) {
 	assert.Equal(t, golden, onDisk, "single-queue durable record must be byte-identical to inline serialization")
 }
 
-// TestSharedBody_HotPathZeroAllocRegression pins that the fused branch added to
-// the group-commit writer adds ZERO allocations on the unit==nil (N==1 /
+// TestSharedBody_HotPathZeroAllocRegression pins that the fused branch in
+// the group-commit writer adds zero allocations on the unit==nil (N==1 /
 // non-shared) path. It drives the actual stagedBatch.add/reset production path
 // (not a hand-copied serialization loop), so the test captures the real
 // allocation behaviour including the bookkeeping that add() performs.
@@ -224,7 +223,7 @@ func TestSharedBody_HotPathZeroAllocRegression(t *testing.T) {
 		"the N==1 / non-shared group-commit add+reset path must add zero allocations (got %.1f)", allocs)
 }
 
-// TestSharedBody_BelowThresholdInlined (spec test #8, WAL layer): a small body
+// TestSharedBody_BelowThresholdInlined checks that a small body
 // written per-queue (the broker gate keeps it inline) produces inline records
 // and no BodyBlock. Modeled at the WAL layer by writing each copy with Write.
 func TestSharedBody_BelowThresholdInlined(t *testing.T) {
@@ -247,9 +246,9 @@ func TestSharedBody_BelowThresholdInlined(t *testing.T) {
 	assert.Equal(t, K, counts.InlineBodies)
 }
 
-// TestSharedBody_UnitNotSplitAcrossRoll (spec test #9): with a tiny FileSize, a
-// fan-out unit that overshoots the roll boundary lands ENTIRELY in one file; the
-// NEXT write begins the new file (co-location invariant §3).
+// TestSharedBody_UnitNotSplitAcrossRoll checks that, with a tiny FileSize, a
+// fan-out unit that overshoots the roll boundary lands entirely in one file; the
+// next write begins the new file (co-location invariant).
 func TestSharedBody_UnitNotSplitAcrossRoll(t *testing.T) {
 	tmpDir := t.TempDir()
 	cfg := DefaultWALConfig()
@@ -265,8 +264,8 @@ func TestSharedBody_UnitNotSplitAcrossRoll(t *testing.T) {
 	queues := []string{"qa", "qb", "qc", "qd"}
 	require.NoError(t, writeSharedSync(t, wm, body, queues, 1))
 
-	// The whole unit (BodyBlock + K refs) must be in ONE file. Count BodyBlocks
-	// per-file: exactly one file has the block AND all K reference records.
+	// The whole unit (BodyBlock + K refs) must be in one file. Count BodyBlocks
+	// per-file: exactly one file has the block and all K reference records.
 	sharedDir := filepath.Join(tmpDir, "wal", "shared")
 	files, err := os.ReadDir(sharedDir)
 	require.NoError(t, err)
@@ -301,8 +300,8 @@ func TestSharedBody_UnitNotSplitAcrossRoll(t *testing.T) {
 	}
 }
 
-// TestSharedBody_BodyDurableBeforeConfirm (spec test #10, A1): no completion for
-// ANY sub fires until the single fsync covering block+refs completes.
+// TestSharedBody_BodyDurableBeforeConfirm checks that no completion for
+// any sub fires until the single fsync covering block+refs completes.
 func TestSharedBody_BodyDurableBeforeConfirm(t *testing.T) {
 	release := make(chan struct{})
 	var once sync.Once
@@ -358,8 +357,8 @@ func TestSharedBody_BodyDurableBeforeConfirm(t *testing.T) {
 	}
 }
 
-// TestSharedBody_SegmentRejectsDanglingRef (spec test #13): a message that still
-// carries BodyRef can never be serialized into a segment (defense-in-depth §3.6).
+// TestSharedBody_SegmentRejectsDanglingRef checks that a message that still
+// carries BodyRef can never be serialized into a segment (defense in depth).
 func TestSharedBody_SegmentRejectsDanglingRef(t *testing.T) {
 	msg := &protocol.Message{
 		Exchange:     "ex",

@@ -15,7 +15,7 @@ import (
 // and no hot-path cost; it only elapses on an otherwise-idle confirm connection.
 const confirmFlusherSafetyInterval = 20 * time.Millisecond
 
-// SQ-5: publisher-confirm batching.
+// Publisher-confirm batching.
 //
 // Instead of writing one basic.ack (serialize + WriteMutex + write syscall) per
 // confirmed publish, each channel tracks the highest contiguous tag that has
@@ -24,12 +24,12 @@ const confirmFlusherSafetyInterval = 20 * time.Millisecond
 // basic.ack with multiple=true covering the whole watermark:
 //
 //   - inline, on the frame-processor goroutine, when the connection's
-//     FrameQueue is empty (no batching opportunity — a lone publish is
+//     FrameQueue is empty (no batching opportunity; a lone publish is
 //     confirmed with the same latency as the unbatched design), or
 //   - by the per-connection confirmFlusher goroutine when the publisher is
 //     pipelining. The flusher is poked through a capacity-1 channel, so while
 //     it writes one ack every publish that completes meanwhile folds into the
-//     next flush — batch size adapts automatically to how far the publisher
+//     next flush, batch size adapts automatically to how far the publisher
 //     runs ahead, with no timers and nothing accumulated but a uint64.
 //
 // The per-publish hot path is atomics only; the flush lock inside
@@ -37,14 +37,15 @@ const confirmFlusherSafetyInterval = 20 * time.Millisecond
 // granularity), never per message.
 
 // confirmPublishDurable settles a confirm tag from a SYNCHRONOUS barrier
-// crossing on the frame-processor goroutine — a transient-confirm publish, or
+// crossing on the frame-processor goroutine; a transient-confirm publish, or
 // an unroutable-mandatory publish confirmed after its basic.return. It folds
 // the tag into the per-channel contiguous watermark (so on a mixed channel it
 // is held behind any earlier still-pending durable tag) and arranges the ack.
 //
-// Iteration 2: the fold replaces the direct AdvanceConfirmDurable so that a
-// synchronous transient settlement can never advance the ack watermark past a
-// lower durable tag whose async fsync has not completed (invariant A1).
+// The fold replaces the direct AdvanceConfirmDurable so that a synchronous
+// transient settlement can never advance the ack watermark past a lower
+// durable tag whose async fsync has not completed (confirms never pass a
+// lower pending durable tag).
 func (s *Server) confirmPublishDurable(conn *protocol.Connection, ch *protocol.Channel, tag uint64) error {
 	w := ch.MarkConfirmTagDurable(tag)
 	ch.AdvanceConfirmDurable(w)
@@ -54,7 +55,7 @@ func (s *Server) confirmPublishDurable(conn *protocol.Connection, ch *protocol.C
 	// pipelining publisher keeps FrameQueue non-empty and takes the flusher
 	// path, where acks coalesce. (A frame momentarily parked in the reader's
 	// overflow buffer can make this flush a smaller batch than theoretically
-	// possible — that is only suboptimal, never incorrect.)
+	// possible; that is only suboptimal, never incorrect.)
 	if len(conn.FrameQueue) == 0 {
 		return s.flushChannelConfirms(conn, ch)
 	}
@@ -63,12 +64,12 @@ func (s *Server) confirmPublishDurable(conn *protocol.Connection, ch *protocol.C
 }
 
 // markConfirmDurable settles a confirm tag from an ASYNCHRONOUS durability
-// completion — the WAL group-commit batch-writer goroutine (iteration 2). It
-// folds the tag and pokes the per-connection confirm flusher to emit the
-// batched ack. It MUST NOT flush inline: it runs on the shared WAL writer, and
-// a socket write there would stall every connection's durability (invariant
-// A4). The fold guarantees AdvanceConfirmDurable is fed a provably-contiguous
-// watermark even when copies complete out of order.
+// completion, the WAL group-commit batch-writer goroutine. It folds the tag
+// and pokes the per-connection confirm flusher to emit the batched ack. It
+// MUST NOT flush inline: it runs on the shared WAL writer, and a socket write
+// there would stall every connection's durability. The fold guarantees
+// AdvanceConfirmDurable is fed a provably-contiguous watermark even when
+// copies complete out of order.
 func (s *Server) markConfirmDurable(conn *protocol.Connection, ch *protocol.Channel, tag uint64) {
 	w := ch.MarkConfirmTagDurable(tag)
 	ch.AdvanceConfirmDurable(w)
@@ -80,7 +81,7 @@ func (s *Server) markConfirmDurable(conn *protocol.Connection, ch *protocol.Chan
 // basic.nack. It enqueues the (ch, tag) on the connection's pending-nack list
 // and pokes the flusher; the actual nack frame is emitted by the flusher on its
 // own goroutine (socket I/O is unsafe on the WAL batch writer). Non-blocking:
-// safe to call from the WAL batch-writer goroutine (invariant A4).
+// safe to call from the WAL batch-writer goroutine.
 func (s *Server) failConfirmDurable(conn *protocol.Connection, ch *protocol.Channel, tag uint64) {
 	conn.AddPendingConfirmNack(ch, tag)
 	conn.WakeConfirmFlusher()
@@ -103,8 +104,8 @@ func (s *Server) resolveConfirmNack(conn *protocol.Connection, ch *protocol.Chan
 	return nil
 }
 
-// settleRejectConfirm settles a reject-publish (SQ-11) confirm tag. If every
-// predecessor is already durable (the common case — including the all-transient
+// settleRejectConfirm settles a reject-publish confirm tag. If every
+// predecessor is already durable (the common case, including the all-transient
 // path) it emits the nack synchronously on the frame processor, preserving the
 // existing inline behavior. Otherwise an earlier durable tag on this channel is
 // still pipelined (async fsync pending): the nack is deferred to the flusher,
@@ -136,13 +137,13 @@ func (s *Server) flushChannelConfirms(conn *protocol.Connection, ch *protocol.Ch
 	})
 }
 
-// settleConfirmNack settles confirm tag `tag` on `ch` as a basic.nack (SQ-11
+// settleConfirmNack settles confirm tag `tag` on `ch` as a basic.nack (max-length
 // x-overflow=reject-publish) WITHOUT the contiguous ack watermark ever
 // re-confirming it. It force-flushes the durable-but-unacked confirms strictly
 // below `tag` as one cumulative basic.ack, emits
 // basic.nack(tag, multiple=false, requeue=false), then advances the watermark
 // past the settled hole. See protocol.Channel.SettleConfirmNack for the full
-// interlock proof — this is only the server-side frame wiring.
+// interlock proof; this is only the server-side frame wiring.
 func (s *Server) settleConfirmNack(conn *protocol.Connection, ch *protocol.Channel, tag uint64) error {
 	return ch.SettleConfirmNack(tag,
 		func(t uint64, multiple bool) error { return s.sendBasicAck(conn, ch.ID, t, multiple) },
@@ -155,7 +156,7 @@ func (s *Server) settleConfirmNack(conn *protocol.Connection, ch *protocol.Chann
 // channel's pending confirms as one batched ack. Exits when the connection's
 // Done channel closes (teardown); outstanding unflushed confirms are dropped at
 // that point, which is indistinguishable from the connection dying an instant
-// earlier — the client's confirm wait fails with the connection error either
+// earlier; the client's confirm wait fails with the connection error either
 // way.
 func (s *Server) confirmFlusher(conn *protocol.Connection, done chan struct{}) {
 	defer close(done)
@@ -168,7 +169,7 @@ func (s *Server) confirmFlusher(conn *protocol.Connection, done chan struct{}) {
 	for {
 		// Settle failed-durability nacks first, in ascending-tag order, gated on
 		// the contiguous frontier so every durable predecessor is acked before the
-		// nacked tag (iteration 2). Then flush each channel's durable-but-unacked
+		// nacked tag. Then flush each channel's durable-but-unacked
 		// confirms as one batched ack.
 		if err := s.drainConfirmNacks(conn); err != nil {
 			s.closeOnConfirmFlushError(conn, "nack write failed", err)
@@ -182,13 +183,13 @@ func (s *Server) confirmFlusher(conn *protocol.Connection, done chan struct{}) {
 		// Wait for the next durability completion's poke. On a connection that
 		// uses publisher confirms, ALSO re-check on a bounded safety interval:
 		// this makes confirm liveness independent of a single ConfirmWake poke, so
-		// a completion whose poke is missed or coalesced away — the benchmark
-		// teardown symptom, where publishing stops and no further pokes arrive —
+		// a completion whose poke is missed or coalesced away, the benchmark
+		// teardown symptom, where publishing stops and no further pokes arrive,
 		// can never leave an advanced confirm watermark unflushed. Steady-state
 		// latency is unchanged (the poke fires the flush immediately and resets
 		// the timer); the timer only elapses when the connection is otherwise
 		// idle. Connections that never enable confirms block indefinitely (no
-		// timer, no periodic wakeups — zero cost). This runs on the per-connection
+		// timer, no periodic wakeups, zero cost). This runs on the per-connection
 		// flusher goroutine, off the publish/deliver hot path.
 		if conn.ConfirmActive.Load() {
 			if safety == nil {
@@ -259,7 +260,7 @@ func (s *Server) drainConfirmNacks(conn *protocol.Connection) error {
 	sort.Slice(pending, func(i, j int) bool { return pending[i].Tag < pending[j].Tag })
 
 	for i, pn := range pending {
-		// A tag already resolved past (should not happen — a nacked tag is never
+		// A tag already resolved past (should not happen; a nacked tag is never
 		// durable-folded) is skipped defensively.
 		if pn.Ch.ConfirmContig() >= pn.Tag {
 			continue

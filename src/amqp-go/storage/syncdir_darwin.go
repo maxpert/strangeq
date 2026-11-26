@@ -4,14 +4,14 @@ package storage
 
 import "os"
 
-// syncDirPlatformSync is the FULL directory fsync on macOS (fullFsyncDir: the
+// syncDirPlatformSync is the full directory fsync on macOS (fullFsyncDir: the
 // preemptible F_FULLFSYNC, labelled for the full-flush counter) for the same
 // reason the WAL file fsync is: os.File.Sync on darwin reaches F_FULLFSYNC
 // through runtime.fcntl, which never enters the syscall and therefore holds the
 // P for the whole flush (see the long comment on fdatasyncFile in
 // fdatasync_darwin.go).
 //
-// It is the FULL primitive (force_flush and boot paths). The load-coupled fence
+// It is the full primitive (force_flush and boot paths). The load-coupled fence
 // under crash_model: barrier is syncDirPlatformFenceSync below; in barrier mode
 // no site that can fire while serving traffic reaches this variable.
 //
@@ -22,14 +22,14 @@ import "os"
 var syncDirPlatformSync = fullFsyncDir
 
 // fullFsyncDir is the darwin directory full flush: F_FULLFSYNC through the
-// preemptible x/sys path, labelled for the full-flush counter. It is the FULL
+// preemptible x/sys path, labelled for the full-flush counter. It is the full
 // (force_flush / boot) directory primitive; the load-coupled fence is
 // syncDirPlatformFenceSync below.
 func fullFsyncDir(f *os.File) error { return fdatasyncFileSite(f, siteDirFull) }
 
 // syncDirPlatformFenceSync is the crash_model: barrier directory primitive on
-// macOS: fcntl(F_BARRIERFSYNC) on the directory fd, with a PLAIN-fsync fallback
-// (never F_FULLFSYNC — see barrierDirFsyncFD). Every directory site that can
+// macOS: fcntl(F_BARRIERFSYNC) on the directory fd, with a plain-fsync fallback
+// (never F_FULLFSYNC, see barrierDirFsyncFD). Every directory site that can
 // fire under load uses this in barrier mode; only boot paths keep the full
 // flush above.
 var syncDirPlatformFenceSync = barrierDirSyncFile

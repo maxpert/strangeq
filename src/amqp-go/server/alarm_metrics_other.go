@@ -3,7 +3,7 @@
 package server
 
 // On non-Linux platforms (notably the darwin dev/test host) there is no clean,
-// dependency-free way to read process RSS or a memory ceiling, so the SQ-12
+// dependency-free way to read process RSS or a memory ceiling, so the resource-alarm
 // memory arm degrades gracefully: buildAlarmThresholds sees no detectable total
 // memory, leaves the memory arm disarmed, and the monitor never trips a memory
 // alarm. The disk arm (syscall.Statfs, see readDiskFreeBytes) works everywhere.

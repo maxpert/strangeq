@@ -13,68 +13,64 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// frontier_flip_strand_test.go — the frontier visibility harness.
+// This file is the frontier visibility harness.
 //
-// HISTORY: iter6 fixed the durable-victim frontier-flip race (a transient's
-// raw casMaxHead jumping past a pending durable tag). iter6 kept a lock-free
-// fast path for queues not yet frontier-active, which left a pre-existing
-// transient-vs-transient visibility race (a neighbor's casMaxHead running over
-// a still-unstored lower transient on a pure-transient queue).
+// Every publish, transient or durable, goes through FrontierReserve at mint and
+// FrontierComplete after store ("always reserve at mint"). That prevents both the
+// durable-victim frontier-flip race (a transient's raw casMaxHead jumping past a
+// pending durable tag) and the transient-vs-transient race (a neighbor's
+// casMaxHead running over a still-unstored lower transient on a pure-transient
+// queue). The frontier is activated on the first publish to any queue
+// (monotonically, never reset), so pure-transient queues also go through the
+// frontier after their first publish.
 //
-// CURRENT FIX (always-reserve-at-mint): every publish — transient or durable —
-// now goes through FrontierReserve at mint + FrontierComplete after store. This
-// closes both the durable-victim race AND the transient-vs-transient race. The
-// frontier is activated on the first publish to any queue (monotonically, never
-// reset), so pure-transient queues also go through the frontier after their
-// first publish.
-//
-// WHAT THIS FILE ASSERTS:
+// What this file asserts:
 // The reliable strand signal is a WaitingCount leak after full drain: a real
 // accepted-but-never-delivered message leaves waiting permanently +1. All three
-// modes (all-durable, mixed, pure-transient) now assert leakedWaiting==0 and
+// modes (all-durable, mixed, pure-transient) assert leakedWaiting==0 and
 // leakedInflight==0.
 //
-// It deliberately does NOT assert delivered==published: at high queue counts a
-// FLAKY delivered<published discrepancy with leakedWaiting==0 can appear — a
-// harness delivery-count artifact in the consumer/shutdown race, NOT a strand.
+// It deliberately does not assert delivered==published: at high queue counts a
+// flaky delivered<published discrepancy with leakedWaiting==0 can appear. That
+// is a harness delivery-count artifact in the consumer/shutdown race, not a
+// strand.
 //
-// ATTRIBUTING A LEAK. `waiting` has SIX writers, not the four an `Add`-only grep
-// finds — the two Stores are the ones that get missed. Derived with
+// Attributing a leak: `waiting` has six writers, not the four an `Add`-only grep
+// finds (the two Stores are the ones that get missed). The list comes from
 // `grep -rn "waiting\." --include='*.go' . | grep -v _test.go`, which catches
 // every method rather than one:
 //
-//	queue_dispatch.go:333   Add(newlyReal)              FrontierComplete
-//	queue_dispatch.go:498   Add(1)                      Requeue (paired inflight-1)
-//	queue_dispatch.go:536   Add(-1)                     ClaimInflight
-//	queue_dispatch.go:607   Add(-1), :613 CAS clamp     ReapDrop
-//	queue_dispatch.go:659   Store(int64(count))         QueueState.Recover
-//	storage_broker.go:4014  Store(0)                    purgeIncarnation
+//	Add(newlyReal)              FrontierComplete
+//	Add(1)                      Requeue (paired inflight-1)
+//	Add(-1)                     ClaimInflight
+//	Add(-1), CAS clamp          ReapDrop
+//	Store(int64(count))         QueueState.Recover
+//	Store(0)                    purgeIncarnation
 //
-// Three are unreachable in THIS fixture, and each is established rather than
+// Three are unreachable in this fixture, and each is established rather than
 // assumed, because the two-solution reading below is only closed if the
 // enumeration is:
 //
-//   - ReapDrop — three callers. The reaper goroutine is only spawned when
+//   - ReapDrop has three callers. The reaper goroutine is only spawned when
 //     HasMessageTTL || HasQueueExpires (maybeStartReaper), and both delivery-time
 //     head-checks short-circuit on EnqueueUnixMilli==0, which is stamped only when
 //     a TTL applies. This fixture declares with nil args, so Policy() is nil; that
 //     is asserted at runtime below, not left to this comment.
-//   - QueueState.Recover — reached only via StorageBroker.RecoverQueue, whose sole
+//   - QueueState.Recover is reached only via StorageBroker.RecoverQueue, whose sole
 //     production caller is server/recovery_manager.go. createTestBroker calls
 //     NewStorageBroker directly and never enters that path.
-//   - purgeIncarnation — reached only via PurgeQueue. This fixture issues no purge.
+//   - purgeIncarnation is reached only via PurgeQueue. This fixture issues no purge.
 //
 // Solving the balance over the three reachable writers for the observed leak
 // shape (leakedWaiting=1, leakedInflight=0, N published and all real) leaves
 // exactly two possibilities, and requeueDepth tells them apart:
 //
-//	requeueDepth==0 — one tag was exposed and never claimed: a real strand.
-//	requeueDepth==1 — every tag was claimed and one claimed delivery was
-//	                  REQUEUED instead of settled: teardown, not a strand.
+//	requeueDepth==0: one tag was exposed and never claimed: a real strand.
+//	requeueDepth==1: every tag was claimed and one claimed delivery was
+//	                  requeued instead of settled: teardown, not a strand.
 //
 // So requeueDepth is logged next to the leak counters. Without it the two are
-// indistinguishable at the assertions, which is what made an earlier
-// intermittent failure here unattributable.
+// indistinguishable at the assertions.
 
 const (
 	flipDurableMsgs          = 3
@@ -84,9 +80,9 @@ const (
 )
 
 // flipResult aggregates per-queue outcomes across a harness run, split by message
-// type so a durable strand (the frontier-flip bug) is distinguished from a
-// transient strand (the pre-existing lock-free race), and separating the ROBUST
-// signal (leaked counters) from the artifact-prone one (delivered count).
+// type so a durable strand (the frontier-flip race) is distinguished from a
+// transient strand (the lock-free race), and separating the reliable signal
+// (leaked counters) from the artifact-prone one (delivered count).
 type flipResult struct {
 	publishedDurable   int64
 	publishedTransient int64
@@ -103,13 +99,13 @@ type flipResult struct {
 //   - "mixed":     flipDurableMsgs durable (PublishMessageAsyncConfirm) race
 //     flipTransientGoroutines*flipTransientMsgsPerGoro transient (PublishMessage).
 //   - "durable":   every publisher durable (reserve-at-mint control; never flips late).
-//   - "transient": every publisher transient, NO durable, so the frontier is never
-//     activated — isolates the pre-existing transient-vs-transient race.
+//   - "transient": every publisher transient, no durable, so the frontier is never
+//     activated; this isolates the transient-vs-transient race.
 func runFrontierFlipHarness(t *testing.T, mode string, numQueues int) flipResult {
 	t.Helper()
 
 	// Stress override: STRANGEQ_FLIP_QUEUES scales the queue count up (e.g. 1500)
-	// WITHOUT bumping the committed default (kept modest so the guard is cheap).
+	// without bumping the committed default (kept modest so the guard is cheap).
 	if s := os.Getenv("STRANGEQ_FLIP_QUEUES"); s != "" {
 		if n, err := strconv.Atoi(s); err == nil && n > 0 {
 			numQueues = n
@@ -141,8 +137,8 @@ func runOneFrontierFlipQueue(t *testing.T, mode string, gateOpen *atomic.Bool, r
 	t.Helper()
 
 	b, cleanup := createTestBroker(t)
-	// On ANY exit path (including a require.* FailNow mid-run) reopen the barrier
-	// FIRST, so the WAL writer is never wedged in a gated fsync while Close() waits.
+	// On any exit path (including a require.* FailNow mid-run) reopen the barrier
+	// first, so the WAL writer is never wedged in a gated fsync while Close() waits.
 	defer func() {
 		gateOpen.Store(true)
 		cleanup()
@@ -247,8 +243,8 @@ func runOneFrontierFlipQueue(t *testing.T, mode string, gateOpen *atomic.Bool, r
 
 	// Drain everything currently visible while the durables are still gated. Once
 	// tail catches head the consumer has claimed (and, for any prematurely-exposed
-	// pending durable, gap-skipped) the entire visible range — locking in a strand
-	// if the bug fired.
+	// pending durable, gap-skipped) the entire visible range, which would lock in a
+	// strand if the race occurred.
 	require.Eventually(t, func() bool {
 		return qs.tail.Load() >= qs.head.Load()
 	}, 10*time.Second, 100*time.Microsecond, "consumer did not drain the gated-visible range")
@@ -271,25 +267,25 @@ func runOneFrontierFlipQueue(t *testing.T, mode string, gateOpen *atomic.Bool, r
 		return qs.tail.Load() >= qs.head.Load()
 	}, 15*time.Second, time.Millisecond, "consumer did not catch up after the barrier opened")
 
-	// tail>=head certifies that every EXPOSED tag has been CLAIMED. It does not
-	// certify that every claimed tag has been DELIVERED AND SETTLED: Claim advances
+	// tail>=head certifies that every exposed tag has been claimed. It does not
+	// certify that every claimed tag has been delivered and settled: Claim advances
 	// tail by CAS before deliverMessage runs, so at this instant one delivery can
 	// still be parked in deliverMessage's {send | <-stopCh} hand-off select. The
 	// UnregisterConsumer below closes stopCh, and with both arms ready Go picks
 	// uniformly at random; the stopCh arm requeues the delivery (waiting+1,
-	// inflight-1) and produces leakedWaiting=1/leakedInflight=0 — the same shape a
+	// inflight-1) and produces leakedWaiting=1/leakedInflight=0, the same shape a
 	// genuine strand produces.
 	//
-	// Waiting on the counters closes that window BY CONSTRUCTION rather than by
+	// Waiting on the counters closes that window by construction rather than by
 	// timing. Per the writer enumeration at the top of this file, a tag anywhere in
 	// the claim->settle pipeline is counted in `waiting` (claimed, pre-deliver) or
 	// in `inflight` (post-deliver, pre-settle). So waiting==0 && inflight==0 &&
 	// RequeueDepth()==0 implies no delivery is in flight, the poll loop is back in
 	// Claim/park, and the racing select cannot be entered.
 	//
-	// DELIBERATELY NON-FAILING. A genuine strand never converges, and when that
+	// Deliberately non-failing. A genuine strand never converges, and when that
 	// happens the require.Zero assertions in the callers must be what reports it,
-	// with the signature intact — a require.Eventually here would replace the leak
+	// with the signature intact. A require.Eventually here would replace the leak
 	// signature with a timeout message and hide the very thing this file exists to
 	// detect. res.notQuiesced records which case a run was.
 	quiesced := false
@@ -328,12 +324,12 @@ func runOneFrontierFlipQueue(t *testing.T, mode string, gateOpen *atomic.Bool, r
 	}
 }
 
-// TestFrontierFlip_AllDurableControl is the committed reliable guard: all-durable
+// TestFrontierFlip_AllDurableControl is the reliable guard: all-durable
 // publishers (reserve-at-mint everywhere; the frontier never flips late and there
 // is no lock-free transient path). After full drain the summed WaitingCount and
-// InflightCount MUST reconcile to 0 — the durable path never strands, before OR
-// after the fix. It asserts the LEAK invariant (the robust strand signal), NOT
-// delivered==published (a flaky harness count-artifact at scale).
+// InflightCount must reconcile to 0: the durable path never strands. It asserts
+// the leak invariant (the reliable strand signal), not delivered==published (a
+// flaky harness count-artifact at scale).
 func TestFrontierFlip_AllDurableControl(t *testing.T) {
 	const numQueues = 100
 	res := runFrontierFlipHarness(t, "durable", numQueues)
@@ -346,7 +342,7 @@ func TestFrontierFlip_AllDurableControl(t *testing.T) {
 
 // TestFrontierFlip_MixedNoStrand asserts that mixed durable + transient
 // concurrent publishers leave no leaked counters after full drain. The
-// always-reserve-at-mint fix closes both the durable-victim frontier-flip race
+// always-reserve-at-mint rule prevents both the durable-victim frontier-flip race
 // and the transient-vs-transient visibility race, so leakedWaiting and
 // leakedInflight must both be zero.
 func TestFrontierFlip_MixedNoStrand(t *testing.T) {

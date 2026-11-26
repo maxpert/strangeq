@@ -13,7 +13,7 @@ import (
 )
 
 // observerlessBroker embeds a UnifiedBroker so it satisfies the interface but
-// does NOT promote SetEntityObserver — that seam is optional and deliberately
+// does NOT promote SetEntityObserver; that seam is optional and deliberately
 // not part of UnifiedBroker, which is exactly the "custom broker" case.
 type observerlessBroker struct {
 	UnifiedBroker
@@ -26,11 +26,11 @@ func (b observerlessBroker) PublishMessageAdmitted(exchangeName, routingKey stri
 	return b.UnifiedBroker.(NonBlockingPublisher).PublishMessageAdmitted(exchangeName, routingKey, message)
 }
 
-// TestBuild_SeedsEntityCounts pins mgmt-03 §5: Build runs InitEntityCounters
+// TestBuild_SeedsEntityCounts pins that Build runs InitEntityCounters
 // AFTER recovery, so a queue recovered from disk is present in the snapshot
 // with zero observer events (recovery runs before the observer is wired).
-// Counting it twice — once by a recovery-time observer event and once by the
-// seed — would surface here as Queues == 2.
+// Counting it twice, once by a recovery-time observer event and once by the
+// seed, would surface here as Queues == 2.
 func TestBuild_SeedsEntityCounts(t *testing.T) {
 	dataDir := t.TempDir()
 
@@ -68,7 +68,7 @@ func TestBuild_SeedsEntityCounts(t *testing.T) {
 	require.EqualValues(t, 2, srv.SnapshotEntityTotals().Queues)
 }
 
-// TestBuild_ObserverWiredOnlyForStorageBroker pins mgmt-03 §5's coherence
+// TestBuild_ObserverWiredOnlyForStorageBroker pins the coherence
 // contract: a custom UnifiedBroker lacking the SetEntityObserver seam leaves
 // EntityObserverWired() false (the management layer reports
 // snapshot_coherent=false), while the default storage-broker path is wired.

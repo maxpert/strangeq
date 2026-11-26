@@ -87,7 +87,7 @@ func (s *Server) hExchangeDeclare(w http.ResponseWriter, r *http.Request) {
 	}
 	if existing != nil {
 		// Equivalent re-declare ⇒ 204; any conflicting immutable property ⇒
-		// 400 inequivalent naming the field (FR-API-054).
+		// 400 inequivalent naming the field.
 		if conflict := exchangeConflict(existing, req); conflict != "" {
 			s.auditMutation(r, "exchange", name, "declare", http.StatusBadRequest)
 			s.writeAPIError(w, r, newAPIError(http.StatusBadRequest, errInequivalent,
@@ -257,7 +257,7 @@ func (s *Server) hPublish(w http.ResponseWriter, r *http.Request) {
 		RoutingKey: req.RoutingKey,
 		// Mandatory makes a no-route publish observable: the broker returns
 		// ErrNoRoute instead of silently dropping, which is what lets the API
-		// report routed:false (FR-API-058).
+		// report routed:false.
 		Mandatory: true,
 	}
 	applyProperties(msg, req.Properties)
@@ -320,7 +320,7 @@ func (s *Server) writePublishError(w http.ResponseWriter, r *http.Request, name 
 }
 
 // applyProperties copies the AMQP basic.properties fields from the request map
-// onto the message (DATA-074). It maps the FULL basic.properties set:
+// onto the message. It maps the FULL basic.properties set:
 // content_type, content_encoding, headers, delivery_mode, priority,
 // correlation_id, reply_to, expiration, message_id, timestamp, type, user_id,
 // app_id, cluster_id. A field absent from the map is left untouched.
@@ -572,7 +572,7 @@ func queueConflict(q *protocol.Queue, req queueDeclareRequest) string {
 }
 
 // hQueueCreate is the StrangeQ extension POST /api/queues/{vhost}: an empty
-// name is server-generated and returned in Location (FR-API-076/DIV-14).
+// name is server-generated and returned in Location.
 func (s *Server) hQueueCreate(w http.ResponseWriter, r *http.Request) {
 	vhost, aerr := vhostParam(r)
 	if aerr != nil {
@@ -602,7 +602,7 @@ func (s *Server) hQueueCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// An empty name is SERVER-NAMED: the management layer mints the amq.gen.*
-	// name and reports it in Location (FR-API-076/DIV-14).
+	// name and reports it in Location.
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
 		name = protocol.GenerateQueueName()
@@ -641,8 +641,7 @@ func (s *Server) hQueueDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	args := r.URL.Query()
-	// Only the HYPHENATED spellings are honoured; if_empty is ignored
-	// (FR-CONV-006).
+	// Only the HYPHENATED spellings are honoured; if_empty is ignored.
 	ifEmpty, aerr := boolParam(args, "if-empty")
 	if aerr != nil {
 		s.writeAPIError(w, r, aerr)
@@ -722,7 +721,7 @@ func (s *Server) hQueuePurge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Over the async message threshold ⇒ 202 + a job (FR-API-078).
+	// Over the async message threshold ⇒ 202 + a job.
 	if est := s.estimateQueueDepth(name); est > int64(s.mcfg.Async.MessageThreshold) {
 		job, jerr := s.jobs.submit("purge", p.Name, map[string]any{"queue": name, "vhost": vhost}, func() (any, error) {
 			purged, err := b.PurgeQueue(name)
@@ -951,7 +950,7 @@ func isPrintableUTF8(b []byte) bool {
 	return true
 }
 
-// --- connection close (force-close divergence, FC §7.6) ---
+// --- connection close (force-close divergence) ---
 
 func (s *Server) hCloseConnection(w http.ResponseWriter, r *http.Request) {
 	name := pathValue(endpointLabel(r), r.URL.EscapedPath(), "name")
@@ -1033,7 +1032,7 @@ func (s *Server) hCloseConnectionsByUser(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		if hasCloser {
-			// One bounded graceful close per connection (BOB-5); a connection
+			// One bounded graceful close per connection; a connection
 			// that vanished between the snapshot and the call is a no-op.
 			if err := closer.CloseConnection(names[i], reason); err != nil && !errors.Is(err, server.ErrConnectionNotFound) {
 				s.log.Warn("could not close connection", zap.String("connection_id", names[i]), zap.Error(err))
@@ -1049,10 +1048,10 @@ func (s *Server) hCloseConnectionsByUser(w http.ResponseWriter, r *http.Request)
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// canClose enforces AUTH-015. With broker authentication disabled there is no
+// canClose gates the connection-close endpoint. With broker authentication disabled there is no
 // per-connection owner to compare against, so BOTH explicit opt-ins are
-// required. The guest identity is NAMED "guest" but is never an owner — and
-// the cookie path sets Authenticated=true on it — so the auth-disabled branch
+// required. The guest identity is NAMED "guest" but is never an owner, and
+// the cookie path sets Authenticated=true on it, so the auth-disabled branch
 // is keyed on p.Unauthenticated, never on the name. A principal that is
 // neither authenticated nor the known guest identity fails closed.
 func (s *Server) canClose(p *Principal, ownerUser string) *apiError {
@@ -1085,11 +1084,11 @@ func (s *Server) canClose(p *Principal, ownerUser string) *apiError {
 // --- definitions ---
 //
 // The export/import types and the parse -> plan -> apply engine live in
-// definitions.go (spec mgmt-05). These handlers are thin: they enforce the
+// definitions.go. These handlers are thin: they enforce the
 // vhost, body-limit, capability, and rate-limit gates, then delegate to the
 // single planner so dry-run and apply share one decision procedure.
 
-// definitionsVhostOK enforces FR-CONV-003/D-1 for the {vhost} route variant: a
+// definitionsVhostOK applies the vhost check to the {vhost} route variant: a
 // {vhost} segment that does not decode to "/" is 404 "unknown vhost".
 func definitionsVhostOK(r *http.Request) bool {
 	pat := endpointLabel(r)
@@ -1120,8 +1119,7 @@ func (s *Server) hDefinitionsImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := principalFrom(r)
-	// A principal lacking mutate_topology is refused 403 BEFORE parsing
-	// (FR-API-122, mgmt-05 §2.1).
+	// A principal lacking mutate_topology is refused 403 BEFORE parsing.
 	if aerr := s.requireCapability(p, capMutate); aerr != nil {
 		s.writeAPIError(w, r, aerr)
 		return
@@ -1131,7 +1129,7 @@ func (s *Server) hDefinitionsImport(w http.ResponseWriter, r *http.Request) {
 		s.writeAPIError(w, r, aerr)
 		return
 	}
-	// Import rate limit (SEC-067). One import per definitions_import_seconds
+	// Import rate limit. One import per definitions_import_seconds
 	// window, per principal; the dry-run counts against the same budget.
 	if !s.importLimit.allow(p.Name) {
 		setRateLimitHeaders(w, s.importLimit, p.Name)
@@ -1172,7 +1170,7 @@ func (s *Server) hDefinitionsImport(w http.ResponseWriter, r *http.Request) {
 	cur, terr := s.currentTopology()
 	if terr != nil {
 		// Read-only at this point: nothing was declared or audited, so a
-		// dry-run and an apply refuse identically (review finding 1).
+		// dry-run and an apply refuse identically.
 		s.writeAPIError(w, r, errUnavailableMsg(terr.Error()))
 		return
 	}
@@ -1183,9 +1181,9 @@ func (s *Server) hDefinitionsImport(w http.ResponseWriter, r *http.Request) {
 	}
 	actions := s.planDefinitions(payload, cur, caps)
 
-	// Dry-run: plan only, no mutation, no audit (OPS-020: reads are not
+	// Dry-run: plan only, no mutation, no audit (reads are not
 	// audited). The plan preview equals the apply outcome on the same topology
-	// because both run the same executor (D-3).
+	// because both run the same executor.
 	if dryRun {
 		applied, skipped, failed := s.runDefinitions(actions, p, true)
 		s.writeJSON(w, r, http.StatusOK, defsImportResponse{
@@ -1195,14 +1193,14 @@ func (s *Server) hDefinitionsImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Import is a destructive mutation (SEC-084): the audit record is durable
+	// Import is a destructive mutation: the audit record is durable
 	// BEFORE any entity is applied; a sink overflow ⇒ 503 and nothing applied.
 	if aerr := s.auditDestructive(r, "definitions", "", "import", 0); aerr != nil {
 		s.writeAPIError(w, r, aerr)
 		return
 	}
 
-	// A large apply goes async on the bounded job pool (FR-API-140…143); the
+	// A large apply goes async on the bounded job pool; the
 	// dry-run is always synchronous (the UI needs the preview immediately).
 	if thr := s.mcfg.Async.EntityThreshold; thr > 0 && countApply(actions) > thr {
 		job, jerr := s.jobs.submit("definitions_import", p.Name, map[string]any{"vhost": "/"}, func() (any, error) {
@@ -1229,7 +1227,7 @@ func (s *Server) hDefinitionsImport(w http.ResponseWriter, r *http.Request) {
 }
 
 // readImportBody reads the definitions document, capping the body BEFORE any
-// JSON parsing (SEC-065/FR-API-124: http.MaxBytesReader wraps the stream). It
+// JSON parsing (http.MaxBytesReader wraps the stream). It
 // accepts application/json or a multipart/form-data "file" part.
 func (s *Server) readImportBody(w http.ResponseWriter, r *http.Request, limit int) ([]byte, *apiError) {
 	if isMultipart(r) {
@@ -1310,7 +1308,7 @@ func (s *Server) ifMatchGate(r *http.Request, ok bool, current any) *apiError {
 // configure the named resource in the default vhost. Built-in principals
 // (p.User == nil) and a nil authenticator are exempt: requireCapability(capMutate)
 // already gated the request. An inherit-mode user with a per-vhost configure
-// pattern that refuses the name is denied (AUTH-012).
+// pattern that refuses the name is denied.
 func (s *Server) definitionsConfigureAllowed(p *Principal, rtype interfaces.ResourceType, name string) bool {
 	if p == nil || p.User == nil || s.opts.Authenticator == nil {
 		return true
@@ -1337,8 +1335,7 @@ func boolParam(q url.Values, key string) (bool, *apiError) {
 }
 
 // locationFor builds a Location header for a created entity, percent-encoding
-// the name so a CR/LF or other control character cannot split the header
-// (SEC-085).
+// the name so a CR/LF or other control character cannot split the header.
 func locationFor(r *http.Request, pattern, name string) string {
 	base := "/api/queues/%2F/" + url.PathEscape(name)
 	if strings.Contains(pattern, "/exchanges/") {

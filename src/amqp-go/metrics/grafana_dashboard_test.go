@@ -1,7 +1,6 @@
 package metrics
 
-// FINDING 4 — the Grafana dashboard must not query a family this broker can
-// never emit.
+// The Grafana dashboard must not query a family this broker can never emit.
 //
 // The dashboard (scripts/monitoring/grafana-dashboards/amqp-dashboard.json) had
 // a panel using rate(amqp_messages_dropped_total[1m]); that family has no

@@ -11,8 +11,10 @@ import (
 	"time"
 
 	"github.com/maxpert/amqp-go/broker"
+	"github.com/maxpert/amqp-go/internal/cluster"
 	"github.com/maxpert/amqp-go/internal/clusterpayload"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
+	"github.com/maxpert/amqp-go/internal/clusterraft"
 	"github.com/maxpert/amqp-go/protocol"
 )
 
@@ -39,9 +41,93 @@ type ClusterBroker struct {
 	consumers           map[string]*clusterConsumer
 	gets                map[clusterGetKey]*clusterSession
 	deliveries          map[uint64]clusterDelivery
+	ended               map[uint64]endedDelivery                  // broker tag to its record, for deliveries whose consumer session has ended; mu protects it and endedByChannel
+	endedByChannel      map[*protocol.Channel]map[uint64]struct{} // the same tags by owning channel, so teardown forgets only that channel's
 	nextTag             atomic.Uint64
+	opens               queueLocks
 	cancelConsumers     func([]string)
+	capacity            clusterCapacityGate
+	depth               clusterDepthTracker
+	deadLetterRefMoves  atomic.Uint64
+	// windowBytes is the wire bytes of every connection's issued, unsettled
+	// publish window batches.
+	windowBytes atomic.Int64
+
+	deadLetterLive          deadLetterLiveness
+	deadLetterLends         atomic.Uint64
+	deadLetterCopyFallbacks atomic.Uint64
+	lendCapacityHolds       atomic.Uint64
+	lendCapacityRetries     atomic.Uint64
+	deadLetterCopyBytes     atomic.Uint64
+	borrowedOrphans         atomic.Uint64
+	borrowReleases          atomic.Uint64
+	borrowIntegrityFailures atomic.Uint64
+	borrowLocalHits         atomic.Uint64
+
+	publishResolutions    atomic.Uint64
+	publishResolvedStored atomic.Uint64
+	publishUnresolved     atomic.Uint64
+
+	queuedSettlesDropped atomic.Uint64
+	lateSettlesIgnored   atomic.Uint64
+
+	consumerClaims atomic.Uint64
+	pushPages      atomic.Uint64
 }
+
+// endedDelivery remembers a delivery of an ended consumer session until the
+// client settles it or its channel goes away.
+type endedDelivery struct {
+	consumer string
+	channel  *protocol.Channel
+}
+
+// QueuedSettlementsDropped counts acknowledged deliveries whose queued
+// settlement never committed because its consumer session failed or ended
+// first. Those messages are redelivered.
+func (b *ClusterBroker) QueuedSettlementsDropped() uint64 { return b.queuedSettlesDropped.Load() }
+
+// LateSettlesIgnored counts acknowledgements of deliveries whose consumer
+// session had already ended. They are ignored, not channel or connection errors.
+func (b *ClusterBroker) LateSettlesIgnored() uint64 { return b.lateSettlesIgnored.Load() }
+
+// ConsumerClaimCommands counts the ClaimMessage, ClaimBatch and AckAndClaim
+// commands consumer sessions issued. A push session issues none.
+func (b *ClusterBroker) ConsumerClaimCommands() uint64 { return b.consumerClaims.Load() }
+
+// PushPages counts the assignment pages the gateway took from the leader.
+func (b *ClusterBroker) PushPages() uint64 { return b.pushPages.Load() }
+
+// A runtime that applies the AckAndClaim command in every storage mode lets a
+// session's dispatcher piggyback its queued acknowledgements on the next claim.
+type clusterAckClaimCommand interface {
+	AppliesAckAndClaim() bool
+}
+
+func (b *ClusterBroker) DeadLetterLends() uint64 { return b.deadLetterLends.Load() }
+func (b *ClusterBroker) BorrowedOrphans() uint64 { return b.borrowedOrphans.Load() }
+func (b *ClusterBroker) BorrowReleases() uint64  { return b.borrowReleases.Load() }
+
+// BorrowLocalHits counts the borrowed bodies resolved from the local replica
+// instead of a fenced read of the custodian leader.
+func (b *ClusterBroker) BorrowLocalHits() uint64 { return b.borrowLocalHits.Load() }
+
+// DeadLetterCopyFallbacks counts the keyed copies a destination refused as a
+// whole command, after which the worker sends untagged copies for a while.
+func (b *ClusterBroker) DeadLetterCopyFallbacks() uint64 { return b.deadLetterCopyFallbacks.Load() }
+
+// LendCapacityHolds counts the holds set on a destination shard after its
+// replicated borrowed cap refused a kind 26 batch whole.
+func (b *ClusterBroker) LendCapacityHolds() uint64 { return b.lendCapacityHolds.Load() }
+
+// LendCapacityRetries counts the lend records refused for capacity that stayed
+// pending to go again, in place of a hold and a copy.
+func (b *ClusterBroker) LendCapacityRetries() uint64 { return b.lendCapacityRetries.Load() }
+
+// DeadLetterCopyBytes counts the wire bytes of the dead letters this node's
+// workers copied, body included, into destination queues. A copy the destination
+// refused at apply counts too, since its command was journaled with the body.
+func (b *ClusterBroker) DeadLetterCopyBytes() uint64 { return b.deadLetterCopyBytes.Load() }
 
 func NewClusterBroker(cluster ClusterSubmitter) *ClusterBroker {
 	support, _ := cluster.(interface{ SupportsJournalBodyCompression() bool })
@@ -90,38 +176,77 @@ func (b *ClusterBroker) execute(ctx context.Context, command clusterqueue.QueueC
 func (b *ClusterBroker) executeEncoded(ctx context.Context, queue string, encoded []byte, repeatable bool) (clusterqueue.QueueResponse, error) {
 	var data []byte
 	var err error
+	uncertain := false
 	if repeatable {
-		data, err = b.submitReplay(ctx, queue, encoded)
+		data, uncertain, err = b.submitReplayTracked(ctx, queue, encoded)
 	} else {
 		data, err = b.cluster.Submit(ctx, queue, encoded)
 	}
 	if err != nil {
 		return clusterqueue.QueueResponse{}, err
 	}
-	return clusterqueue.DecodeResponse(data)
+	result, err := clusterqueue.DecodeResponse(data)
+	if err == nil && uncertain && result.Err() != nil {
+		// An earlier attempt may have committed, so this refusal is the answer to
+		// a replay, not proof that the command changed nothing.
+		err = errors.Join(result.Err(), cluster.ErrUncertain)
+	}
+	return result, err
 }
 
 func (b *ClusterBroker) submitReplay(ctx context.Context, key string, data []byte) ([]byte, error) {
+	reply, _, err := b.submitReplayTracked(ctx, key, data)
+	return reply, err
+}
+
+// submitReplayTracked is submitReplay that also reports whether an attempt
+// before the one that answered failed with an uncertain outcome.
+func (b *ClusterBroker) submitReplayTracked(ctx context.Context, key string, data []byte) (reply []byte, uncertain bool, err error) {
 	for delay := 15 * time.Millisecond; ; delay = min(2*delay, 250*time.Millisecond) {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, uncertain, err
 		}
 		reply, err := b.cluster.Submit(ctx, key, data)
 		if err == nil {
-			return reply, nil
+			return reply, uncertain, nil
+		}
+		uncertain = uncertain || errors.Is(err, cluster.ErrUncertain)
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, uncertain, errors.Join(err, ctx.Err())
+		}
+	}
+}
+
+// retryMetadataBusy re-runs a metadata proposal the group refused before it entered
+// the log (ErrBusy, e.g. dropped during a leadership transfer), paced like
+// submitReplay. Uncertain outcomes are never retried. When ctx ends first the
+// last busy error comes back unchanged.
+func retryMetadataBusy(ctx context.Context, do func() error) error {
+	for delay := 15 * time.Millisecond; ; delay = min(2*delay, 250*time.Millisecond) {
+		err := do()
+		if err == nil || !errors.Is(err, clusterraft.ErrBusy) || errors.Is(err, cluster.ErrUncertain) {
+			return err
 		}
 		timer := time.NewTimer(delay)
 		select {
 		case <-timer.C:
 		case <-ctx.Done():
 			timer.Stop()
-			return nil, errors.Join(err, ctx.Err())
+			return err
 		}
 	}
 }
 
 func (b *ClusterBroker) queue(ctx context.Context, command clusterqueue.QueueCommand) (clusterqueue.QueueResponse, error) {
-	result, err := b.execute(ctx, command, false)
+	var result clusterqueue.QueueResponse
+	err := retryMetadataBusy(ctx, func() (err error) {
+		result, err = b.execute(ctx, command, false)
+		return err
+	})
 	if err != nil {
 		return result, err
 	}
@@ -237,6 +362,7 @@ func (b *ClusterBroker) DeleteQueue(name string, ifUnused, ifEmpty bool) (int, e
 	reply, err := b.queue(ctx, clusterqueue.QueueCommand{
 		Kind: clusterqueue.DeleteQueue, Queue: name, Incarnation: info.Incarnation, IfEmpty: ifEmpty, IfUnused: ifUnused,
 	})
+	b.depth.forget(name)
 	return int(clusterCount(reply.Count)), clusterQueueError(name, err)
 }
 
@@ -251,13 +377,24 @@ func (b *ClusterBroker) PurgeQueue(name string) (int, error) {
 	return int(clusterCount(result.Count)), clusterQueueError(name, err)
 }
 
+// PublishMessage has no connection (tx.commit replay is its connection-less
+// caller), so a full shard stops it after connectionlessWaitMax.
 func (b *ClusterBroker) PublishMessage(exchange, key string, message *protocol.Message) error {
-	return b.publishMessage(exchange, key, message, nil)
+	return b.publishMessage(exchange, key, message, nil, newCapacityWaiter(nil), nil)
 }
 
-func (b *ClusterBroker) publishMessage(exchange, key string, message *protocol.Message, header []byte) error {
+func (b *ClusterBroker) publishMessage(exchange, key string, message *protocol.Message, header []byte, wait *capacityWaiter, pub *protocol.PublisherIdentity) error {
+	_, err := b.publishMessageDepth(exchange, key, message, header, wait, pub)
+	return err
+}
+
+// A full shard holds the publish until wait ends it. A non-nil pub makes the
+// publish its channel's: each attempt is tagged and an uncertain one is resolved.
+// The queue it returns is one whose consumers fell behind: a producer-only
+// connection should be gated on it.
+func (b *ClusterBroker) publishMessageDepth(exchange, key string, message *protocol.Message, header []byte, wait *capacityWaiter, pub *protocol.PublisherIdentity) (string, error) {
 	if message.Expiration != "" {
-		return errors.New("per-message expiration is unavailable in cluster mode")
+		return "", errors.New("per-message expiration is unavailable in cluster mode")
 	}
 	ctx, cancel := clusterContext()
 	defer cancel()
@@ -266,60 +403,70 @@ func (b *ClusterBroker) publishMessage(exchange, key string, message *protocol.M
 		var err error
 		targets, err = b.route(ctx, exchange, key, message.Headers)
 		if err != nil {
-			return err
+			return "", err
 		}
 	}
 	if len(targets) == 0 || (exchange == "" && key == "") {
 		if message.Mandatory {
-			return broker.ErrNoRoute
+			return "", broker.ErrNoRoute
 		}
-		return nil
+		return "", nil
 	}
 
 	if header == nil {
 		var err error
 		header, err = encodeClusterMessageHeader(message)
 		if err != nil {
-			return err
+			return "", err
 		}
 	}
 	record := b.publishRecord(header, message.Body)
 	var stale []clusterTarget
+	var gated string
 	published := 0
 	for _, target := range targets {
-		result, err := b.submitPublishRecord(ctx, target, record)
+		result, err := b.publishRecordWaiting(wait, target, record, len(header)+len(message.Body), pub)
 		if err == nil {
 			err = result.Err()
 		}
 		switch {
 		case errors.Is(err, clusterqueue.ErrQueueNotFound), errors.Is(err, clusterqueue.ErrQueueIncarnation):
 			stale = append(stale, target)
-		case errors.Is(err, clusterqueue.ErrCapacity):
-			return broker.ErrMaxLengthExceeded
 		case err != nil:
-			return err
+			return "", err
 		default:
 			published++
+			if gated == "" && b.depth.observePublish(target.Queue, result.Queue, len(header)+len(message.Body), 1) {
+				gated = target.Queue
+			}
 		}
 	}
 	if exchange != "" && len(stale) > 0 {
 		// Remove exact stale incarnations so a concurrent redeclaration is safe.
-		_, _ = b.exchange(ctx, exchange, clusterExchangeCommand{Kind: exchangePrune, Prune: stale})
+		pruneCtx, pruneCancel := clusterContext()
+		defer pruneCancel()
+		_, _ = b.exchange(pruneCtx, exchange, clusterExchangeCommand{Kind: exchangePrune, Prune: stale})
 	}
 	if published == 0 && message.Mandatory {
-		return broker.ErrNoRoute
+		return "", broker.ErrNoRoute
 	}
-	return nil
+	return gated, nil
 }
 
+// PublishMessageAdmitted is the management HTTP publish. It never waits: a
+// full shard fails at once so the caller can answer 503 with Retry-After.
 func (b *ClusterBroker) PublishMessageAdmitted(exchange, key string, message *protocol.Message) (protocol.DepthGate, error) {
-	return nil, b.PublishMessage(exchange, key, message)
+	return nil, b.publishMessage(exchange, key, message, nil, &capacityWaiter{deadline: time.Now()}, nil)
 }
 
 func (b *ClusterBroker) PublishMessageAsyncConfirm(exchange, key string, message *protocol.Message, _ func(error), lease protocol.PublishLeaseToken) (bool, protocol.DepthGate, error) {
 	defer lease.BrokerDone()
 	// The server confirms synchronously after a successful committed proposal.
-	return false, nil, b.PublishMessage(exchange, key, message)
+	queue, err := b.publishMessageDepth(exchange, key, message, nil, newCapacityWaiter(nil), nil)
+	if queue != "" {
+		return false, b.depth.newGate(queue, b.describe), err
+	}
+	return false, nil, err
 }
 
 func (*ClusterBroker) RecoverQueue(string, uint64, uint64, uint64) {}

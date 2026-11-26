@@ -20,6 +20,18 @@ type assignmentPageHeader struct {
 	Through AttemptID
 	Count   uint32 `json:",omitempty"`
 	Code    string `json:",omitempty"`
+	// Ready is the queue depth after assignment, so a push consumer's gateway
+	// learns drain from pages the way a claim reply tells it.
+	Ready uint64 `json:",omitempty"`
+	// DeadLettering is the queue's dead letters still owed a destination copy.
+	// A peer that omits it reads as 0.
+	DeadLettering uint64 `json:",omitempty"`
+}
+
+// AssignmentDepth is the backlog a page reports besides its deliveries: the
+// queue's ready messages, and its dead letters that no destination holds yet.
+type AssignmentDepth struct {
+	Ready, DeadLettering uint64
 }
 
 func (r AssignmentRequest) valid() bool {
@@ -65,7 +77,16 @@ func (m *Machine) CaptureAssignmentPage(request AssignmentRequest) (func() ([]by
 		return nil, 0, ErrInvalidCommand
 	}
 	deliveries, header := m.captureAssignmentDeliveries(request)
-	return captureInlineAssignmentPage(deliveries, header)
+	encode, size, err := captureInlineAssignmentPage(deliveries, header)
+	for _, delivery := range deliveries {
+		if delivery.readsJournal() {
+			// Even a small cold body is read when the page is encoded, so the
+			// caller must encode off its lock, as ApplyJournaledReply does.
+			size = max(size, minDeferredReplyBytes)
+			break
+		}
+	}
+	return encode, size, err
 }
 
 func (m *Machine) captureSettlementAssignment(c QueueCommand, queue *queueState, after AttemptID, reply *QueueResponse) {
@@ -81,7 +102,9 @@ func (m *Machine) captureSettlementAssignment(c QueueCommand, queue *queueState,
 		return
 	}
 	for _, delivery := range deliveries {
-		if delivery.cold != nil {
+		// Only bodies that are cold on every replica skip the page. A small
+		// body is cold only past the local inline budget, so it is read here.
+		if delivery.cold != nil && delivery.cold.size >= minJournalBodyBytes {
 			return
 		}
 	}
@@ -99,9 +122,20 @@ func (m *Machine) captureAssignmentDeliveries(request AssignmentRequest) ([]Deli
 		ClaimLimit: request.Limit, ClaimBytes: request.Bytes,
 	}
 	deliveries, through, err := m.ReadAssignments(command, request.After)
-	return deliveries, assignmentPageHeader{
-		Through: through, Count: uint32(len(deliveries)), Code: errorsToCode[err],
+	header := assignmentPageHeader{Through: through, Count: uint32(len(deliveries)), Code: errorsToCode[err]}
+	if err == nil {
+		header.Ready = m.readyCount(request.Queue)
+		header.DeadLettering = m.DeadLettering(request.Queue)
 	}
+	return deliveries, header
+}
+
+// readyCount is the depth of a queue that a read has just resolved.
+func (m *Machine) readyCount(queue string) uint64 {
+	if q := m.state.Queues[queue]; q != nil {
+		return uint64(len(q.Ready))
+	}
+	return 0
 }
 
 func captureInlineAssignmentPage(deliveries []Delivery, header assignmentPageHeader) (func() ([]byte, error), int, error) {
@@ -114,11 +148,12 @@ func captureInlineAssignmentPage(deliveries []Delivery, header assignmentPageHea
 		if encodeErr != nil {
 			return nil, encodeErr
 		}
+		var plan coldReadPlan
 		for _, delivery := range deliveries {
-			page, encodeErr = delivery.appendRecord(page)
-			if encodeErr != nil {
-				return nil, encodeErr
-			}
+			page = delivery.appendPlannedRecord(page, &plan)
+		}
+		if encodeErr = plan.fill(page); encodeErr != nil {
+			return nil, encodeErr
 		}
 		return page, nil
 	}, size, nil
@@ -140,25 +175,31 @@ func (m *Machine) AssignmentReady(request AssignmentRequest) (bool, error) {
 }
 
 func DecodeAssignmentPage(data []byte, request AssignmentRequest) ([]Delivery, AttemptID, error) {
+	deliveries, through, _, err := DecodeAssignmentPageReady(data, request)
+	return deliveries, through, err
+}
+
+// DecodeAssignmentPageReady also returns the queue depth the page reports.
+func DecodeAssignmentPageReady(data []byte, request AssignmentRequest) ([]Delivery, AttemptID, AssignmentDepth, error) {
 	if !request.valid() {
-		return nil, request.After, ErrInvalidCommand
+		return nil, request.After, AssignmentDepth{}, ErrInvalidCommand
 	}
 	var page assignmentPageHeader
 	body, err := decodeFrame(data, &page)
 	if err != nil || page.Through < request.After || page.Count > request.Limit ||
-		page.Code != "" && (page.Count != 0 || page.Through != request.After) {
-		return nil, request.After, ErrInvalidCommand
+		page.Ready > maxIndexedMessages || page.Code != "" && (page.Count != 0 || page.Through != request.After) {
+		return nil, request.After, AssignmentDepth{}, ErrInvalidCommand
 	}
 	payloadBytes := len(body) - int(page.Count)*claimBatchRecordBytes
 	if payloadBytes < 0 || payloadBytes > maxMessageBytes || page.Count > 1 && payloadBytes > int(request.Bytes) {
-		return nil, request.After, ErrInvalidCommand
+		return nil, request.After, AssignmentDepth{}, ErrInvalidCommand
 	}
 	deliveries := make([]Delivery, 0, page.Count)
 	previous := request.After
 	logicalBytes := 0
 	for range page.Count {
 		if len(body) < claimBatchRecordBytes {
-			return nil, request.After, ErrInvalidCommand
+			return nil, request.After, AssignmentDepth{}, ErrInvalidCommand
 		}
 		id := MessageID(binary.BigEndian.Uint64(body[:8]))
 		attempt := AttemptID(binary.BigEndian.Uint64(body[8:16]))
@@ -166,7 +207,7 @@ func DecodeAssignmentPage(data []byte, request AssignmentRequest) ([]Delivery, A
 		size := binary.BigEndian.Uint32(body[17:claimBatchRecordBytes])
 		if id == 0 || attempt <= previous || attempt > page.Through || flags & ^byte(deliveryRedelivered|deliveryPacked) != 0 ||
 			uint64(size) > uint64(len(body)-claimBatchRecordBytes) {
-			return nil, request.After, ErrInvalidCommand
+			return nil, request.After, AssignmentDepth{}, ErrInvalidCommand
 		}
 		end := claimBatchRecordBytes + int(size)
 		delivery := Delivery{
@@ -176,14 +217,14 @@ func DecodeAssignmentPage(data []byte, request AssignmentRequest) ([]Delivery, A
 		logical, valid := delivery.logicalWireSize()
 		logicalBytes += logical
 		if !valid || logicalBytes > maxMessageBytes || page.Count > 1 && logicalBytes > int(request.Bytes) {
-			return nil, request.After, ErrInvalidCommand
+			return nil, request.After, AssignmentDepth{}, ErrInvalidCommand
 		}
 		deliveries = append(deliveries, delivery)
 		body = body[end:]
 		previous = attempt
 	}
 	if len(body) != 0 {
-		return nil, request.After, ErrInvalidCommand
+		return nil, request.After, AssignmentDepth{}, ErrInvalidCommand
 	}
-	return deliveries, page.Through, (QueueResponse{Code: page.Code}).Err()
+	return deliveries, page.Through, AssignmentDepth{Ready: page.Ready, DeadLettering: page.DeadLettering}, (QueueResponse{Code: page.Code}).Err()
 }

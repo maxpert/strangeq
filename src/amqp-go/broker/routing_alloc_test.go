@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// These tests pin the SQ-6 zero-allocation guarantee of routeMessage with a
+// These tests pin the zero-allocation guarantee of routeMessage with a
 // reused scratch. They are excluded under -race because the race detector's
 // instrumentation changes allocation behavior.
 
@@ -99,13 +99,13 @@ func TestRouteMessage_FanoutGeneralPath_SteadyStateZeroAlloc(t *testing.T) {
 	require.Zero(t, allocs, "map-based routing path must be allocation-free in steady state with a reused scratch")
 }
 
-// TestRouteMessage_TopicGeneralPath_SteadyStateZeroAlloc (WS-D T9.4) pins the
+// TestRouteMessage_TopicGeneralPath_SteadyStateZeroAlloc pins the
 // topic general path: the iterative matcher (broker/topic_match.go) must stay
 // allocation-free per binding, so routing through 4 topic bindings with
 // '#' and '*' wildcards is zero-alloc in steady state.
-// TestRouteMessage_DirectManyBindings_SteadyStateZeroAlloc (WS-D T14.2,
-// !race): the >8-bindings direct fast path dedups through the POOLED scratch
-// map — O(n) and zero-alloc in steady state.
+// TestRouteMessage_DirectManyBindings_SteadyStateZeroAlloc (
+// !race): the >8-bindings direct fast path dedups through the pooled scratch
+// map: O(n) and zero-alloc in steady state.
 func TestRouteMessage_DirectManyBindings_SteadyStateZeroAlloc(t *testing.T) {
 	broker, cleanup := createTestBroker(t)
 	defer cleanup()
@@ -139,8 +139,8 @@ func TestRouteMessage_DirectManyBindings_SteadyStateZeroAlloc(t *testing.T) {
 	require.Zero(t, allocs, "direct many-bindings path must be allocation-free in steady state with a reused scratch")
 }
 
-// BenchmarkRouteDirect_1000Bindings (WS-D T14.3): old vs new ns/op for the
-// direct fast path at 1000 same-key bindings.
+// BenchmarkRouteDirect_1000Bindings measures ns/op for the direct fast path at
+// 1000 same-key bindings.
 func BenchmarkRouteDirect_1000Bindings(b *testing.B) {
 	broker, cleanup := createTestBroker(b)
 	defer cleanup()

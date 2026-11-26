@@ -9,7 +9,7 @@ import (
 // EntityTotals is a linearisable point-in-time count of the five broker entity
 // kinds plus bindings and a monotonic generation. Two reads that observe the
 // same Generation observed identical counts. Bindings is nil only while the
-// aggregate binding accessor (BOB-4) is absent from the injected broker.
+// aggregate binding accessor is absent from the injected broker.
 type EntityTotals struct {
 	Connections int64  `json:"connections"`
 	Channels    int64  `json:"channels"`
@@ -116,16 +116,16 @@ func (s *Server) InitEntityCounters() {
 		consumers = int64(len(s.Broker.GetConsumers()))
 	}
 
-	// BOB-4: seed the binding count from the aggregate binding seam when the
+	// Seed the binding count from the aggregate binding seam when the
 	// injected broker has one. A custom UnifiedBroker without it keeps the
 	// count unwired, so the overview renders object_totals.bindings: null.
 	//
 	// If the seam IS present but the seed read FAILS, capabilities.bindings
 	// reports true while object_totals.bindings stays null. That is the honest
-	// state — the boot count is genuinely unknown, and seeding a fabricated 0
-	// (which the observer's later deltas would then compound) would be worse —
+	// state, the boot count is genuinely unknown, and seeding a fabricated 0
+	// (which the observer's later deltas would then compound) would be worse,
 	// but it must not be SILENT: log the failure so an operator can see the two
-	// disagree (WS4 review finding 8).
+	// disagree.
 	var bindings int64
 	bindingsWired := false
 	if lister, ok := s.Broker.(interface {
@@ -177,7 +177,7 @@ func (s *Server) wireEntityObserver() {
 // ChannelView is the lock-free management view of one live channel. Fields
 // whose backing value is guarded by protocol.Channel.Mutex are deliberately
 // absent: the consumer count is derived from Broker.ConsumerViews(), and
-// prefetch_count/transactional are read from lock-free atomics (BOB-3).
+// prefetch_count/transactional are read from lock-free atomics.
 // `closing` is derived from the per-connection runtime, never from
 // Channel.Closed (which is written under Channel.Mutex).
 type ChannelView struct {
@@ -186,12 +186,12 @@ type ChannelView struct {
 	User         string
 	Vhost        string
 	Consumers    int
-	Confirm      bool  // Channel.ConfirmMode (atomic.Bool) — safe
-	FlowActive   bool  // Channel.FlowActive   (atomic.Bool) — safe
-	Unacked      int64 // BOB-8 sum over consumers on this channel
+	Confirm      bool  // Channel.ConfirmMode (atomic.Bool), safe
+	FlowActive   bool  // Channel.FlowActive   (atomic.Bool), safe
+	Unacked      int64 // sum over consumers on this channel
 	HasUnacked   bool  // false when any owning consumer has AckKnown==false
 
-	// BOB-3 fields.
+	// Lock-free fields.
 	PrefetchCount uint16 // Channel.PrefetchCount.Load() (0 = unlimited)
 	Transactional bool   // Channel.Transactional.Load()
 	Closing       bool   // connRuntime.isChannelClosing(ch.ID)
@@ -243,7 +243,7 @@ func (s *Server) ChannelViews() []ChannelView {
 		// Username and Vhost are written by the handshake goroutine
 		// (handleConnectionStartOK / handleConnectionOpen in
 		// connection_handlers.go) under Server.Mutex, so reading them here
-		// under Mutex.RLock is synchronised (F2 fixed).
+		// under Mutex.RLock is synchronised (fixed).
 		user := conn.Username
 		vhost := conn.Vhost
 		conn.Channels.Range(func(_, value interface{}) bool {
@@ -259,9 +259,9 @@ func (s *Server) ChannelViews() []ChannelView {
 				PrefetchCount: uint16(ch.PrefetchCount.Load()),
 				Transactional: ch.Transactional.Load(),
 			}
-			// BOB-3: the closing signal comes from the per-connection runtime
+			// The closing signal comes from the per-connection runtime
 			// (markChannelClosing fires on every server-initiated channel
-			// close), never from Channel.Closed — which is written under
+			// close), never from Channel.Closed, which is written under
 			// Channel.Mutex and whose channel is already out of the registry by
 			// the time it is set.
 			if hasRT {

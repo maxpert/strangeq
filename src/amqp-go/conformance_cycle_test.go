@@ -12,8 +12,8 @@ import (
 )
 
 // ----------------------------------------------------------------------------
-// Case 6 — cycle behavior (frozen seam #2: reason-conditional cycle filter).
-//   - reject A↔B loop must NOT drop (cycles forever).
+// Case 6: cycle behavior (reason-conditional cycle filter).
+//   - reject A↔B loop must not drop (cycles forever).
 //   - expired/maxlen cycle drops on queue-name match.
 //   - fanout DLX with mixed cyclic/non-cyclic targets: delivers to the
 //     non-cyclic target, drops only the cyclic one.
@@ -42,10 +42,10 @@ func TestConformance_RejectCycleDoesNotDrop(t *testing.T) {
 	// A → reject → B
 	da := consumeOne(t, ch, aQ, 8*time.Second)
 	require.NoError(t, da.Reject(false))
-	// B → reject → A  (a rejected cycle must NOT be dropped)
+	// B → reject → A  (a rejected cycle must not be dropped)
 	db := consumeOne(t, ch, bQ, 8*time.Second)
 	require.NoError(t, db.Reject(false))
-	// message must reappear in A — proves reject cycles are never dropped.
+	// message must reappear in A, which proves reject cycles are never dropped.
 	da2 := consumeOne(t, ch, aQ, 8*time.Second)
 	require.NoError(t, da2.Ack(false))
 	assert.Equal(t, []byte("loop"), da2.Body)
@@ -72,7 +72,7 @@ func TestConformance_ExpiredCycleDropsOnQueueNameMatch(t *testing.T) {
 	require.NoError(t, ch.PublishWithContext(t.Context(), "", aQ, false, false, amqp.Publishing{Body: []byte("selfloop")}))
 
 	// After expiry, the dead-letter would re-enter A, which is already in the
-	// x-death cycle set → dropped. Queue must drain to empty and STAY empty.
+	// x-death cycle set → dropped. Queue must drain to empty and stay empty.
 	require.Eventually(t, func() bool { return queueDepth(t, ch, aQ) == 0 }, 8*time.Second, 100*time.Millisecond,
 		"expired self-cycle message must be dropped, leaving A empty")
 	time.Sleep(1500 * time.Millisecond) // if it re-looped it would oscillate; confirm it stays gone
@@ -85,7 +85,7 @@ func TestConformance_FanoutMixedCycle(t *testing.T) {
 	defer b.cleanup()
 	_, ch := b.dial(t)
 
-	// A expires into a fanout bound to A itself (cyclic) AND C (non-cyclic).
+	// A expires into a fanout bound to A itself (cyclic) and C (non-cyclic).
 	// The C copy must be delivered; the A copy must be dropped.
 	mx := uniqueName("mx")
 	declareFanout(t, ch, mx)
@@ -106,7 +106,7 @@ func TestConformance_FanoutMixedCycle(t *testing.T) {
 	reason, _ := assertXDeathEntryTypes(t, deaths[0], false)
 	assert.Equal(t, reasonExpired, reason)
 
-	// A (cyclic) must NOT retain a re-looped copy.
+	// A (cyclic) must not retain a re-looped copy.
 	require.Eventually(t, func() bool { return queueDepth(t, ch, aQ) == 0 }, 8*time.Second, 100*time.Millisecond,
 		"cyclic fanout target A must be dropped")
 	lockLog(t, "fanout-mixed A final depth", 0)

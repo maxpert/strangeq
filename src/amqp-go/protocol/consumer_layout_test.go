@@ -6,26 +6,20 @@ import (
 )
 
 // ============================================================================
-// Struct-layout pins for the two structs the per-channel consumer-identity
-// change touched. Following the storage-layer precedent: when a hot struct is
-// edited, pin its offsets so a later field insertion cannot silently move a hot
-// or atomically-touched field across a cache line without a test going red.
+// Struct-layout pins for Consumer and Delivery. When a hot struct is edited,
+// pinning its offsets means a later field insertion cannot silently move a hot
+// or atomically-touched field across a cache line without a test failing.
 //
-// MEASURED at HEAD (8a65f98), before the change, with a byte-for-byte replica
-// of each struct (darwin/arm64, go 1.25.1):
+// Pinned layout (darwin/arm64):
 //
-//	OLD Consumer size=88  Tag=0 Channel=16 Queue=24 NoAck=40 Exclusive=41
-//	              Args=48 Messages=56 Cancel=64 PrefetchCount=72
-//	              CurrentUnacked=80
-//	OLD Delivery size=80  Message=0 DeliveryTag=8 Redelivered=16 Exchange=24
-//	              RoutingKey=40 ConsumerTag=56 NoAck=72
+//	Consumer size=96  Tag=0 Channel=16 Queue=24 NoAck=40 Exclusive=41
+//	                  Args=48 Messages=56 Cancel=64 PrefetchCount=72 ID=80
+//	Delivery size=80  Message=0 DeliveryTag=8 Redelivered=16 Exchange=24
+//	                  RoutingKey=40 ConsumerID=56 NoAck=72
 //
-// The change (a) deleted Consumer.CurrentUnacked, which was declared and never
-// read or written anywhere in the tree, and (b) appended Consumer.ID in its
-// place. Every pre-existing field therefore keeps its exact offset, and the
-// struct moves 88 -> 96 bytes, which is the SAME Go size class (96), so a
-// Consumer allocation is byte-identical in cost. Delivery changed by rename
-// only: ConsumerTag -> ConsumerID at the same offset 56, same size 80.
+// Consumer is 96 bytes, which is Go's 96-byte size class, so a Consumer
+// allocation costs the same as a slightly smaller struct would. Delivery
+// carries the consumer identity in the field at offset 56 and stays 80 bytes.
 // ============================================================================
 
 // TestConsumerLayout_HotFieldOffsets pins every Consumer field offset. The
@@ -48,18 +42,17 @@ func TestConsumerLayout_HotFieldOffsets(t *testing.T) {
 		{"Messages", unsafe.Offsetof(c.Messages), 56},
 		{"Cancel", unsafe.Offsetof(c.Cancel), 64},
 		{"PrefetchCount", unsafe.Offsetof(c.PrefetchCount), 72},
-		// ID occupies exactly the slot the deleted CurrentUnacked did.
+		// ID is the last field, directly after PrefetchCount.
 		{"ID", unsafe.Offsetof(c.ID), 80},
 	} {
 		if tc.got != tc.want {
-			t.Errorf("Consumer.%s offset = %d, want %d — a field was inserted or reordered; "+
+			t.Errorf("Consumer.%s offset = %d, want %d; a field was inserted or reordered; "+
 				"re-derive the layout argument before changing this pin", tc.name, tc.got, tc.want)
 		}
 	}
 
-	// 88 (pre-change) and 96 (post-change) are both served by Go's 96-byte size
-	// class, so the allocation cost of a Consumer did not move. Anything above
-	// 96 crosses into the 112 class and IS a regression in allocated bytes.
+	// Consumer must fit Go's 96-byte size class. Anything above 96 crosses into
+	// the 112 class, which is a regression in allocated bytes.
 	const sizeClass96 = 96
 	if got := unsafe.Sizeof(c); got != sizeClass96 {
 		t.Errorf("unsafe.Sizeof(Consumer) = %d, want %d; a Consumer no longer fits the "+
@@ -68,11 +61,10 @@ func TestConsumerLayout_HotFieldOffsets(t *testing.T) {
 }
 
 // TestDeliveryLayout_UnchangedByConsumerIdentity pins the per-message Delivery
-// struct. Delivery is heap-allocated once per delivered message — the hottest
-// allocation in the broker — so the identity change was deliberately made a
-// RENAME of an existing field (ConsumerTag -> ConsumerID) rather than an added
-// field. This test is what makes that claim checkable instead of asserted: the
-// offsets and size below are the values measured at HEAD before the change.
+// struct. Delivery is heap-allocated once per delivered message, the hottest
+// allocation in the broker, so the consumer identity lives in an existing
+// field (ConsumerID) rather than an added one. The offsets and size below make
+// that checkable.
 func TestDeliveryLayout_UnchangedByConsumerIdentity(t *testing.T) {
 	var d Delivery
 
@@ -86,19 +78,19 @@ func TestDeliveryLayout_UnchangedByConsumerIdentity(t *testing.T) {
 		{"Redelivered", unsafe.Offsetof(d.Redelivered), 16},
 		{"Exchange", unsafe.Offsetof(d.Exchange), 24},
 		{"RoutingKey", unsafe.Offsetof(d.RoutingKey), 40},
-		// Was ConsumerTag at this same offset before the change.
+		// The consumer identity occupies this slot.
 		{"ConsumerID", unsafe.Offsetof(d.ConsumerID), 56},
 		{"NoAck", unsafe.Offsetof(d.NoAck), 72},
 	} {
 		if tc.got != tc.want {
-			t.Errorf("Delivery.%s offset = %d, want %d — the per-message delivery struct "+
+			t.Errorf("Delivery.%s offset = %d, want %d; the per-message delivery struct "+
 				"changed shape; the identity change was supposed to be rename-only", tc.name, tc.got, tc.want)
 		}
 	}
 
 	const preChangeSize = 80
 	if got := unsafe.Sizeof(d); got != preChangeSize {
-		t.Errorf("unsafe.Sizeof(Delivery) = %d, want %d — a field was added to the "+
+		t.Errorf("unsafe.Sizeof(Delivery) = %d, want %d; a field was added to the "+
 			"per-message allocation; carry the identity on the per-consumer routing "+
 			"entry instead", got, preChangeSize)
 	}
@@ -120,7 +112,7 @@ func TestWireDeliveryRefLayout_RenameOnly(t *testing.T) {
 	}
 	const preChangeSize = 32
 	if got := unsafe.Sizeof(r); got != preChangeSize {
-		t.Errorf("unsafe.Sizeof(WireDeliveryRef) = %d, want %d — rename-only was expected", got, preChangeSize)
+		t.Errorf("unsafe.Sizeof(WireDeliveryRef) = %d, want %d; rename-only was expected", got, preChangeSize)
 	}
 }
 

@@ -1,20 +1,20 @@
 package storage
 
-// N1: the ACTIVE WAL file's cold-read path must NOT take fileMutex.
+// The active WAL file's cold-read path must not take fileMutex.
 //
-// readMessage used to take fileMutex (wal_manager.go, the active-file arm)
-// merely to load currentReadFile, and the committer holds that same mutex from
-// commitBatch's entry to its exit — across the disk write, every hot-cache
-// admission, the fdatasync and the indexing. So every cold delivery of a
-// record in the active file queued behind whichever fsync was in flight.
+// The committer holds fileMutex from commitBatch's entry to its exit, across the
+// disk write, every hot-cache admission, the fdatasync and the indexing. If
+// readMessage's active-file arm took that mutex just to load currentReadFile,
+// every cold delivery of a record in the active file would queue behind
+// whichever fsync was in flight.
 //
-// These fixtures pin the OBSERVABLE property the fix buys: a read of a record
-// in the active file completes while fileMutex is held (i.e. does not depend on
-// it), the published snapshot tracks a roll, and readers racing forced rolls
-// plus close() never observe a use-after-close fault while the WAL is open.
+// These fixtures pin the property that avoids it: a read of a record in the
+// active file completes while fileMutex is held (i.e. does not depend on it),
+// the published snapshot tracks a roll, and readers racing forced rolls plus
+// close() never observe a use-after-close fault while the WAL is open.
 //
-// The RED assertion is TestWALActiveReadDoesNotQueueBehindFileMutex: on the
-// pre-fix tree the reader blocks on fileMutex and trips the deadline.
+// The key assertion is TestWALActiveReadDoesNotQueueBehindFileMutex: if the
+// reader blocked on fileMutex it would trip the deadline.
 
 import (
 	"runtime"
@@ -31,7 +31,7 @@ import (
 const activeReadQueue = "active.read.q"
 
 // newActiveReadWAL builds a single-WAL manager sized so the fixture controls
-// whether records live in the ACTIVE file or in a rolled one. The background
+// whether records live in the active file or in a rolled one. The background
 // maintenance loops are parked for the same reason newRolledWAL parks them: a
 // reclaim moving a file out from under an assertion is noise, not signal.
 func newActiveReadWAL(t *testing.T, fileSize int64) (*WALManager, *QueueWAL) {
@@ -75,21 +75,20 @@ func activeReadMessage(t *testing.T, queue string, tag uint64) *protocol.Message
 	}
 }
 
-// TestWALActiveReadDoesNotQueueBehindFileMutex is the RED test.
+// TestWALActiveReadDoesNotQueueBehindFileMutex holds fileMutex exactly where
+// the committer holds it, across the group-commit critical section, from
+// wal_manager.go commitBatch's Lock to its Unlock, and asserts a read of a
+// record in the active file still completes.
 //
-// It holds fileMutex exactly where the committer holds it — across the
-// group-commit critical section, from wal_manager.go commitBatch's Lock to its
-// Unlock — and asserts a read of a record in the ACTIVE file still completes.
-//
-// PRE-FIX: readMessage's active arm blocks on fileMutex.Lock(), the read never
-// returns, and the deadline fires.
-// POST-FIX: the read is served from the published snapshot and returns.
+// The read is served from the published snapshot. If readMessage's active arm
+// took fileMutex.Lock() the read would never return and the deadline would
+// fire.
 func TestWALActiveReadDoesNotQueueBehindFileMutex(t *testing.T) {
 	wm, sw := newActiveReadWAL(t, DefaultWALFileSize)
 
 	require.NoError(t, wm.Write(activeReadQueue, activeReadMessage(t, activeReadQueue, 1), 1))
 
-	// PREMISES: the record is in the ACTIVE file (so the read takes the arm
+	// Premises: the record is in the active file (so the read takes the arm
 	// under test) and its published index entry agrees.
 	require.Equal(t, uint64(1), sw.fileNum.Load(), "premise: the first record is in the active file")
 	require.Equal(t, sw.fileNum.Load(), activeIndexPos(t, sw, activeReadQueue, 1).segmentID,
@@ -126,7 +125,7 @@ func TestWALActiveReadDoesNotQueueBehindFileMutex(t *testing.T) {
 // TestWALActiveReadConcurrentRollsAndClose drives readers against a WAL whose
 // tiny FileSize forces constant rolls, then closes the WAL while the readers are
 // still running. While the WAL is open every read of a durable, unacknowledged
-// record MUST succeed; after close() the readers may fail but must not fault on
+// record must succeed; after close() the readers may fail but must not fault on
 // a recycled descriptor or hang.
 func TestWALActiveReadConcurrentRollsAndClose(t *testing.T) {
 	wm, sw := newActiveReadWAL(t, oldHandleWALFileSize)
@@ -162,7 +161,7 @@ func TestWALActiveReadConcurrentRollsAndClose(t *testing.T) {
 					continue
 				}
 				// The newest written tag: durable and unacknowledged, so on an
-				// OPEN WAL the read must succeed.
+				// open WAL the read must succeed.
 				tag := base + n - 1
 				_, err := wm.Read(activeReadQueue, tag)
 				if err != nil {

@@ -85,9 +85,9 @@ func queuesN(n int) []string {
 	return qs
 }
 
-// TestSharedBody_RefcountZeroReclaimsSpace (spec test #2, CEO #3): publish a
-// shared body to K queues, ack ALL K, run cleanup; the whole file (BodyBlock
-// included) is unlinked — implicit refcount reached zero.
+// TestSharedBody_RefcountZeroReclaimsSpace publishes a
+// shared body to K queues, acks all K and runs cleanup; the whole file (BodyBlock
+// included) is unlinked because the implicit refcount reached zero.
 func TestSharedBody_RefcountZeroReclaimsSpace(t *testing.T) {
 	tmpDir := t.TempDir()
 	wm, err := NewWALManagerWithConfig(tmpDir, coldTailWALConfig())
@@ -114,7 +114,7 @@ func TestSharedBody_RefcountZeroReclaimsSpace(t *testing.T) {
 	assert.True(t, os.IsNotExist(err), "the shared-body file must be unlinked once all refs are acked")
 }
 
-// TestSharedBody_PartialAckRetainsBody (spec test #3): with K-1 refs acked the
+// TestSharedBody_PartialAckRetainsBody checks that, with K-1 refs acked, the
 // file is retained and the last consumer still resolves the correct body (no
 // premature free); acking the last ref then reclaims the file.
 func TestSharedBody_PartialAckRetainsBody(t *testing.T) {
@@ -148,10 +148,10 @@ func TestSharedBody_PartialAckRetainsBody(t *testing.T) {
 	assert.True(t, os.IsNotExist(err), "file reclaimed after the final ref is acked")
 }
 
-// TestSharedBody_CrashMidFanoutRecoversRefcount (spec test #4): after a crash
-// (empty ackBitmap on reopen) all K references recover, ALL resolving to the
-// SAME body — refcount reconstructed as K by construction — and the file is
-// reclaimed only after all K are re-acked. Torn-tail subcases included.
+// TestSharedBody_CrashMidFanoutRecoversRefcount checks that after a crash
+// (empty ackBitmap on reopen) all K references recover, all resolving to the
+// same body, with the refcount reconstructed as K by construction, and the
+// file is reclaimed only after all K are re-acked. Torn-tail subcases included.
 func TestSharedBody_CrashMidFanoutRecoversRefcount(t *testing.T) {
 	t.Run("all-refs-recover-to-same-body", func(t *testing.T) {
 		tmpDir := t.TempDir()
@@ -232,8 +232,8 @@ func TestSharedBody_CrashMidFanoutRecoversRefcount(t *testing.T) {
 	})
 }
 
-// TestSharedBody_GCDoesNotFreeInflightBody (spec test #5, run with -race): a
-// reader resolves an unacked ref's body while the other refs are acked and
+// TestSharedBody_GCDoesNotFreeInflightBody checks that a
+// reader can resolve an unacked ref's body while the other refs are acked and
 // cleanup runs. The file is never deleted while a ref is unacked, so the reader
 // always sees correct bytes; no race, no short read.
 func TestSharedBody_GCDoesNotFreeInflightBody(t *testing.T) {
@@ -248,7 +248,7 @@ func TestSharedBody_GCDoesNotFreeInflightBody(t *testing.T) {
 	require.NoError(t, writeSharedSync(t, wm, body, queues, 1))
 
 	// Force a second file so the shared file is a rolled/old file (read path goes
-	// through the old-file handle cache — the GC-vs-reader surface §5.3).
+	// through the old-file handle cache, the GC-vs-reader surface).
 	extra := sharedTestBody(64)
 	msg := &protocol.Message{Body: extra, DeliveryMode: 2, DeliveryTag: 100}
 	require.NoError(t, wm.Write(queues[0], msg, 100))
@@ -265,7 +265,7 @@ func TestSharedBody_GCDoesNotFreeInflightBody(t *testing.T) {
 		}
 	}()
 
-	// Concurrently ack the OTHER refs and run cleanup repeatedly.
+	// Concurrently ack the other refs and run cleanup repeatedly.
 	acked := make([]uint64, 0, K-1)
 	for i := 0; i < K-1; i++ {
 		acked = append(acked, uint64(1+i))
@@ -276,35 +276,29 @@ func TestSharedBody_GCDoesNotFreeInflightBody(t *testing.T) {
 	}
 	<-done
 
-	// The kept ref is still resolvable — never freed while unacked.
+	// The kept ref is still resolvable, never freed while unacked.
 	m, rerr := wm.Read(queues[K-1], uint64(K))
 	require.NoError(t, rerr)
 	assert.Equal(t, body, m.Body)
 }
 
-// TestSharedBody_CompactionKeepsOneBodyCopy (spec test #6, re-pointed).
+// TestSharedBody_CompactionKeepsOneBodyCopy checks that WAL compaction keeps a
+// shared body as one copy on disk.
 //
-// SEGSTORE V1 RE-POINT. This test used to force the age backstop and assert
-// that the CHECKPOINT re-inlined the shared body: the WAL file was deleted and
-// each queue held its own INLINE copy — the N-copy blowup, documented as the
-// backstop's degradation. Checkpoint copying is gone (nothing moves records out
-// of the WAL any more), so the re-inline path does not exist and the degradation
-// it documented cannot be produced.
-//
-// The rewrite path that IS live is WAL COMPACTION (WI7): it rewrites a sealed
+// The rewrite path that is live is WAL compaction: it rewrites a sealed
 // WAL file with only its committed, unacknowledged records, and it is the one
-// place where a shared body could still blow up into N copies. So the guard
-// this test inherits is the same one — a shared body stays ONE copy on disk —
-// asserted against the mechanism that could break it, and with a STRONGER
-// outcome than the old test could assert: the block is copied once, every
-// surviving reference still resolves it, and no inline copy is produced.
+// place where a shared body could still blow up into N copies (one inline copy
+// per queue). So the guard here is that a shared body stays one copy on disk,
+// asserted against the mechanism that could break it: the block is copied
+// once, every surviving reference still resolves it, and no inline copy is
+// produced.
 func TestSharedBody_CompactionKeepsOneBodyCopy(t *testing.T) {
 	tmpDir := t.TempDir()
 	cfg := coldTailWALConfig()
 	// A tiny threshold so that acknowledging a few references makes the sealed
 	// file eligible for the rewrite. The shared body dominates the file's bytes,
 	// so the references alone can never reach a half-dead ratio; the threshold
-	// only decides WHEN the rewrite happens, never what it does.
+	// only decides when the rewrite happens, never what it does.
 	cfg.CompactionThreshold = 0.001
 	wm, err := NewWALManagerWithConfig(tmpDir, cfg)
 	require.NoError(t, err)
@@ -322,13 +316,13 @@ func TestSharedBody_CompactionKeepsOneBodyCopy(t *testing.T) {
 	require.Equal(t, K, before.RefBodies, "the fan-out must start with K references")
 	require.Equal(t, 0, before.InlineBodies, "the fan-out must start with no inline copy")
 
-	// Acknowledge HALF of the references; TWO stay live. Two, not one: the
+	// Acknowledge half of the references; two stay live. Two, not one: the
 	// N-copy blowup this test guards is "one body copy per surviving
 	// reference", so a single survivor could not see it.
 	acked := []uint64{1, 2}
 	ackAndWait(t, wm, acked)
 
-	// ACT: the rewrite.
+	// Act: the rewrite.
 	wm.sharedWAL.tryCompactOldFiles()
 
 	// The rewrite must NOT have blown the body up into N copies.
@@ -355,17 +349,16 @@ func TestSharedBody_CompactionKeepsOneBodyCopy(t *testing.T) {
 	require.NoError(t, serr, "the rewritten WAL file must still exist")
 }
 
-// TestSharedBody_ColdTailStaysOneCopyAcrossMaintenance (spec test #12, CEO #1,
-// re-pointed): a shared fan-out whose references are all unacked holds the
-// body as ONE copy in the WAL — never N copies — and the file is reclaimed
-// whole once every reference is acknowledged.
+// TestSharedBody_ColdTailStaysOneCopyAcrossMaintenance checks that a shared
+// fan-out whose references are all unacked holds the body as one copy in the
+// WAL, never N copies, and the file is reclaimed whole once every reference is
+// acknowledged.
 //
-// SEGSTORE V1 RE-POINT. The checkpoint is gone, so the maintenance this test
-// exercises is the WAL tier's own: the compaction sweep that rewrites a sealed
-// file and the reclaim sweep that unlinks a fully acknowledged one. The
-// property under test is unchanged and still live: an unacknowledged
-// reference PINS the shared body (and the file that holds it), and the body is
-// never multiplied.
+// The maintenance this test exercises is the WAL tier's own: the compaction
+// sweep that rewrites a sealed file and the reclaim sweep that unlinks a fully
+// acknowledged one. The property under test: an unacknowledged reference pins
+// the shared body (and the file that holds it), and the body is never
+// multiplied.
 func TestSharedBody_ColdTailStaysOneCopyAcrossMaintenance(t *testing.T) {
 	t.Run("unacked-ref-pins-one-copy-across-maintenance", func(t *testing.T) {
 		tmpDir := t.TempDir()
@@ -389,15 +382,15 @@ func TestSharedBody_ColdTailStaysOneCopyAcrossMaintenance(t *testing.T) {
 		require.NoError(t, writeSharedSync(t, wm, body, queues, 1))
 		sharedFile := firstWALFile(t, tmpDir)
 
-		// Acknowledge HALF the references; two stay live and pin the file.
+		// Acknowledge half the references; two stay live and pin the file.
 		ackAndWait(t, wm, []uint64{1, 2})
 
-		// MAINTENANCE: the rewrite sweep and the reclaim sweep both run.
+		// Maintenance: the rewrite sweep and the reclaim sweep both run.
 		wm.sharedWAL.tryCompactOldFiles()
 		wm.sharedWAL.tryReclaimOldFiles()
 
-		// (a) the file is NOT reclaimed — a live reference still needs it,
-		// (b) the body is still exactly ONE copy, (c) no copy per reference.
+		// (a) the file is not reclaimed, since a live reference still needs it,
+		// (b) the body is still exactly one copy, (c) no copy per reference.
 		_, err = os.Stat(sharedFile)
 		require.NoError(t, err, "a shared-body file with a live reference must not be reclaimed")
 		counts, err := WALRecordCountsForTest(tmpDir)
@@ -418,7 +411,7 @@ func TestSharedBody_ColdTailStaysOneCopyAcrossMaintenance(t *testing.T) {
 			assert.Error(t, rerr, "no segment record must be written for %s", q)
 		}
 
-		// (e) ack the LIVE references -> whole-file reclaim. The two already
+		// (e) ack the live references -> whole-file reclaim. The two already
 		// acknowledged ones are gone from the index: the rewrite dropped them,
 		// which is why only the live ones are acknowledged here.
 		ackAndWait(t, wm, []uint64{3, 4})
@@ -428,12 +421,9 @@ func TestSharedBody_ColdTailStaysOneCopyAcrossMaintenance(t *testing.T) {
 	})
 
 	t.Run("backstop-degrades-to-n-inline-copies", func(t *testing.T) {
-		// The age backstop re-inlined the shared body into N inline copies
-		// through the checkpoint path, and this subtest documented that
-		// degradation. That path is gone: nothing copies WAL records into
-		// segments any more, so the degradation cannot be produced. The
-		// guarantee that SURVIVED — a shared body is never multiplied — is
-		// asserted against the live rewrite path in
+		// There is no inline re-copy of the shared body into N inline copies:
+		// nothing copies WAL records into segments. The guarantee, that a shared
+		// body is never multiplied, is asserted against the live rewrite path in
 		// TestSharedBody_CompactionKeepsOneBodyCopy.
 		t.Skip("checkpoint copying removed in segstore v1")
 	})

@@ -58,14 +58,13 @@ func TestComputeMaxQueueBacklog_ConfiguredAndZeroValue(t *testing.T) {
 }
 
 // TestMaxQueueBacklog_GatesAtConfiguredDepth proves the configured depth is wired
-// into publisher backpressure, rather than merely computed: HWM-1 is admitted,
+// into publisher backpressure, rather than merely computed: HWM minus one is admitted,
 // HWM is gated, and an ack releases the parked producer.
 //
-// Deliberate coverage removal: this no longer compares end-to-end p50 latency
-// for shallow and deep backlogs. It therefore gives up the empirical claim
-// "deeper backlog has higher p50", including that scenario's incidental timing
-// sensitivity to FIFO/drain behavior. That relative-performance assertion was
-// load-dependent and is not retained in the pass/fail suite.
+// It deliberately does not compare end-to-end p50 latency for shallow and deep
+// backlogs. The empirical claim "deeper backlog has higher p50" is
+// load-dependent and sensitive to FIFO/drain timing, so it is not part of the
+// pass/fail suite.
 func TestMaxQueueBacklog_GatesAtConfiguredDepth(t *testing.T) {
 	const (
 		hwm                 = uint64(3)
@@ -107,7 +106,7 @@ func TestMaxQueueBacklog_GatesAtConfiguredDepth(t *testing.T) {
 	ackTag := addInflight()
 	_ = addInflight()
 	require.Equal(t, hwm-1, qs.Depth(),
-		"fixture premise broken: expected depth HWM-1")
+		"fixture premise broken: expected depth HWM minus one")
 	require.False(t, qs.AtHighWaterMark(),
 		"AtHighWaterMark must be false one message below the override")
 

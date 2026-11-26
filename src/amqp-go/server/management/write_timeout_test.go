@@ -7,9 +7,9 @@ import (
 	"github.com/maxpert/amqp-go/config"
 )
 
-// TestManagementWriteTimeout_OutlivesRequestDeadline (spec §9 LOW-5): the
-// listener WriteTimeout must never cap management.limits.request_timeout_seconds.
-// It is max(10s, request_timeout + slack).
+// TestManagementWriteTimeout_OutlivesRequestDeadline checks that the listener
+// WriteTimeout never caps management.limits.request_timeout_seconds. It is
+// max(10s, request_timeout + slack).
 func TestManagementWriteTimeout_OutlivesRequestDeadline(t *testing.T) {
 	cfg := config.DefaultConfig()
 	// The default request timeout is 30s, longer than the historical 10s

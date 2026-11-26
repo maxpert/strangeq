@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 )
@@ -59,22 +61,319 @@ func validAckClaimResult(command clusterqueue.QueueCommand, result clusterqueue.
 	}
 }
 
+// appliesAckAndClaim reports whether the runtime applies the AckAndClaim
+// command in every storage mode, so a dispatcher may piggyback on it.
+func (b *ClusterBroker) appliesAckAndClaim() bool {
+	support, ok := b.cluster.(clusterAckClaimCommand)
+	return ok && support.AppliesAckAndClaim()
+}
+
+// takeDispatchRefillLocked moves the refill mailbox out for the dispatcher.
+// The caller holds s.mu.
+func (s *clusterSession) takeDispatchRefillLocked() []clusterqueue.Delivery {
+	s.broker.mu.Lock()
+	defer s.broker.mu.Unlock()
+	refill := s.refill
+	s.refill = nil
+	return refill
+}
+
+// ackClaimRunLimit is the claim limit for piggybacking a run of n queued acks
+// on a claim, or 0 when the dispatcher must settle without claiming. The caller
+// holds s.mu.
+func (entry *clusterConsumer) ackClaimRunLimit(n int) uint32 {
+	s := entry.session
+	if !s.broker.appliesAckAndClaim() {
+		return 0
+	}
+	s.broker.mu.Lock()
+	defer s.broker.mu.Unlock()
+	if s.autoAssign || len(s.refill) != 0 || s.broker.consumers[entry.id] != entry || entry.protocol.NoAck || s.ctx.Err() != nil {
+		return 0
+	}
+	select {
+	case <-entry.protocol.Cancel:
+		return 0
+	default:
+	}
+	// Commands already in flight are assumed to settle and claim in full, so
+	// the claims of a window never add up to more than the credit.
+	available := int32(entry.credit.Load()) - s.holds.Load() - s.projected + int32(n)
+	if available <= 0 {
+		return 0
+	}
+	return uint32(min(available, clusterqueue.MaxClaimBatchMessages))
+}
+
+// failUnsettledLocked ends the session after a queued run settled fewer than
+// it held. Those messages stay in flight, so the release requeues them. The
+// caller holds s.mu.
+func (s *clusterSession) failUnsettledLocked(unsettled int, cause error) {
+	if unsettled <= 0 {
+		return
+	}
+	s.broker.queuedSettlesDropped.Add(uint64(unsettled))
+	if s.failed == nil {
+		if cause == nil {
+			cause = clusterqueue.ErrUnknownAttempt
+		}
+		s.failed = fmt.Errorf("queued settlement not committed: %w", cause)
+	}
+	s.cancel()
+}
+
+// settleCommand is the command that settles run: one settlement or a batch.
+func (s *clusterSession) settleCommand(kind clusterqueue.QueueCommandKind, run []clusterqueue.AttemptID) clusterqueue.QueueCommand {
+	command := s.command(kind)
+	if len(run) == 1 {
+		command.Attempt = run[0]
+	} else {
+		command.Kind = clusterqueue.SettleBatch
+		command.Settlement = kind
+		command.Attempts = run
+	}
+	return command
+}
+
+// issueRunLocked takes the next queued run and issues it, as a claim too when
+// it is acks and the credit allows one. It reports false when nothing is
+// queued. A run that cannot be issued fails the session, as one that did not
+// commit does. The caller holds s.mu.
+func (entry *clusterConsumer) issueRunLocked(ctx context.Context, attempts []clusterqueue.AttemptID, window bool) (bool, error) {
+	s := entry.session
+	kind, n := s.settles.takeRun(attempts)
+	if n == 0 {
+		return false, nil
+	}
+	run := attempts[:n]
+	if window {
+		// The command outlives the caller's buffer.
+		run = slices.Clone(run)
+	}
+	command := s.settleCommand(kind, run)
+	if kind == clusterqueue.AckMessage {
+		if limit := entry.ackClaimRunLimit(n); limit != 0 {
+			command = s.command(clusterqueue.AckAndClaim)
+			command.Attempts = run
+			command.ClaimLimit = limit
+			command.ClaimBytes = clusterqueue.MaxClaimBatchBytes
+		}
+	}
+	if _, err := s.issueLocked(ctx, command, n, window); err != nil {
+		s.failUnsettledLocked(n, err)
+		return true, err
+	}
+	return true, nil
+}
+
+// flushQueuedLocked commits every queued settlement without a claim, keeping
+// up to the window's size in flight, and returns how many committed, including
+// those of commands already in flight. It stops at the first command that
+// doesn't settle completely. The caller holds s.mu.
+func (s *clusterSession) flushQueuedLocked(ctx context.Context) (int, error) {
+	s.flushes.Add(1)
+	var attempts [clusterqueue.MaxSettlementBatch]clusterqueue.AttemptID
+	committed := 0
+	limit := s.windowLimit()
+	for {
+		for len(s.window) < limit {
+			kind, n := s.settles.takeRun(attempts[:])
+			if n == 0 {
+				break
+			}
+			run := attempts[:n]
+			if limit > 1 {
+				run = slices.Clone(run)
+			}
+			if _, err := s.issueLocked(ctx, s.settleCommand(kind, run), n, limit > 1); err != nil {
+				s.failUnsettledLocked(n, err)
+				return committed, err
+			}
+		}
+		if len(s.window) == 0 {
+			return committed, nil
+		}
+		f, _, settled, err := s.completeHeadLocked(ctx)
+		committed += settled
+		if settled < f.queued {
+			if err == nil {
+				err = clusterqueue.ErrUnknownAttempt
+			}
+			return committed, err
+		}
+	}
+}
+
+// flushQueuedSettles commits the session's queued settlements without a claim
+// and returns how many committed.
+func (entry *clusterConsumer) flushQueuedSettles(ctx context.Context) (int, error) {
+	s := entry.session
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.flushQueuedLocked(ctx)
+}
+
+func (entry *clusterConsumer) flushQueued() (int, error) {
+	ctx, cancel := context.WithTimeout(entry.session.ctx, clusterRPCDeadline)
+	defer cancel()
+	return entry.flushQueuedSettles(ctx)
+}
+
+// drainSettles commits what is queued before the session is released. On the
+// first failure the rest is dropped and counted.
+func (s *clusterSession) drainSettles(ctx context.Context) {
+	if s.settles == nil {
+		return
+	}
+	s.mu.Lock()
+	_, err := s.flushQueuedLocked(ctx)
+	s.mu.Unlock()
+	if err != nil {
+		s.broker.queuedSettlesDropped.Add(uint64(s.settles.discard()))
+	}
+}
+
+// enqueueSettles queues validated settlements and wakes the dispatcher.
+func (s *clusterSession) enqueueSettles(kind clusterqueue.QueueCommandKind, attempts []clusterqueue.AttemptID) {
+	wake := s.settles.push(kind, attempts)
+	s.wakeCredit()
+	if wake != nil {
+		wake()
+	}
+	s.kickSettlePump()
+}
+
+// runAfterQueued runs one synchronous settlement after the session's queued
+// ones, so the machine sees the client's frame order.
+func (s *clusterSession) runAfterQueued(ctx context.Context, kind clusterqueue.QueueCommandKind, attempt clusterqueue.AttemptID) (clusterqueue.QueueResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err := s.flushQueuedLocked(ctx); err != nil {
+		return clusterqueue.QueueResponse{}, err
+	}
+	command := s.command(kind)
+	command.Attempt = attempt
+	return s.runCommandLocked(ctx, command)
+}
+
+// clusterRefillClaims is how many claims may ride behind a session's drops at
+// once. One claim carries at most MaxClaimBatchBytes, so with large bodies a
+// single claim in flight held a rejecting consumer to that many bytes per
+// commit, far below its credit.
+const clusterRefillClaims = 2
+
+// claimRidesDropsLocked reports whether a claim may join the window behind the
+// drops in flight. Drops free credit as they commit, as acks riding a claim do,
+// and a rejecting consumer would otherwise wait for every drop to commit before
+// it asks for more. Up to clusterRefillClaims such claims may be in flight. The
+// caller holds s.mu.
+func (s *clusterSession) claimRidesDropsLocked() bool {
+	if len(s.window) == 0 || len(s.window) >= s.windowLimit() {
+		return false
+	}
+	drops := false
+	claims := 0
+	for _, f := range s.window {
+		switch f.command.Kind {
+		case clusterqueue.ClaimBatch:
+			if !f.refill {
+				return false
+			}
+			if claims++; claims >= clusterRefillClaims {
+				return false
+			}
+		case clusterqueue.ClaimMessage, clusterqueue.AckAndClaim:
+			return false
+		case clusterqueue.DropMessage:
+			drops = true
+		case clusterqueue.SettleBatch:
+			drops = drops || f.command.Settlement == clusterqueue.DropMessage
+		}
+	}
+	return drops
+}
+
+// issueRefillClaimLocked issues a claim into the window, sized as if every
+// command in flight settles in full. Whoever completes it moves its deliveries
+// to the refill mailbox. The caller holds s.mu.
+func (entry *clusterConsumer) issueRefillClaimLocked(ctx context.Context) error {
+	s := entry.session
+	available := int32(entry.credit.Load()) - s.holds.Load() - s.projected
+	if available <= 0 {
+		return nil
+	}
+	command := s.command(clusterqueue.ClaimBatch)
+	command.ClaimLimit = uint32(min(available, clusterqueue.MaxClaimBatchMessages))
+	command.ClaimBytes = clusterqueue.MaxClaimBatchBytes
+	f, err := s.issueLocked(ctx, command, 0, true)
+	if err != nil {
+		return err
+	}
+	f.refill = true
+	return nil
+}
+
 func (entry *clusterConsumer) nextManualClaims(ctx context.Context) (clusterqueue.QueueResponse, error) {
 	s := entry.session
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.ctx.Err(); err != nil {
-		return clusterqueue.QueueResponse{}, err
+	var attempts [clusterqueue.MaxSettlementBatch]clusterqueue.AttemptID
+	var claimErr error
+	claimed := false
+	for {
+		if err := s.ctx.Err(); err != nil {
+			return clusterqueue.QueueResponse{}, err
+		}
+		// Refill was installed under this same sequence lock, by a command of
+		// the window or of the frame path. Consume it before considering a
+		// later claim, so the sole dispatcher preserves claim order.
+		if refill := s.takeDispatchRefillLocked(); len(refill) != 0 {
+			return clusterqueue.QueueResponse{Deliveries: refill}, claimErr
+		}
+		// Send what is queued, oldest first, while the window has room. A run
+		// of acks rides on a claim whenever credit allows one.
+		for len(s.window) < s.windowLimit() {
+			issued, err := entry.issueRunLocked(ctx, attempts[:], s.windowLimit() > 1)
+			if err != nil {
+				return clusterqueue.QueueResponse{}, err
+			}
+			if !issued {
+				break
+			}
+		}
+		if len(s.window) == 0 {
+			if claimed {
+				return clusterqueue.QueueResponse{}, claimErr
+			}
+			break
+		}
+		for !claimed && s.claimRidesDropsLocked() {
+			before := len(s.window)
+			if err := entry.issueRefillClaimLocked(ctx); err != nil {
+				return clusterqueue.QueueResponse{}, err
+			}
+			if len(s.window) == before {
+				break
+			}
+		}
+		f, result, settled, completed, err := s.awaitHeadLocked(ctx)
+		if !completed {
+			continue
+		}
+		if settled < f.queued {
+			if err == nil {
+				err = clusterqueue.ErrUnknownAttempt
+			}
+			return clusterqueue.QueueResponse{}, err
+		}
+		switch {
+		case f.command.Kind == clusterqueue.AckAndClaim:
+			claimed, claimErr = true, result.ClaimErr()
+		case f.refill:
+			claimed, claimErr = true, err
+		}
 	}
-	// Refill was installed under this same sequence lock. Consume it before
-	// considering a later claim, so the sole dispatcher preserves claim order.
 	s.broker.mu.Lock()
-	if len(s.refill) != 0 {
-		result := clusterqueue.QueueResponse{Deliveries: s.refill}
-		s.refill = nil
-		s.broker.mu.Unlock()
-		return result, nil
-	}
 	available := int32(entry.credit.Load()) - s.holds.Load()
 	s.broker.mu.Unlock()
 	if available <= 0 {

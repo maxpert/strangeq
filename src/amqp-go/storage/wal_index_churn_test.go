@@ -5,22 +5,22 @@ import (
 	"testing"
 )
 
-// THE SHARD MAPS MUST NOT GROW UNDER STEADY-STATE CHURN.
+// The shard maps must not grow under steady-state churn.
 //
-// The F1 fsync:off row holds its queue at the depth high-water mark: ~52k
+// A fsync:off benchmark row holds its queue at the depth high-water mark: ~52k
 // unacknowledged messages, constant, while ~136k keys per second enter the
-// index (commit) and ~136k leave it (ack). The S1c rebuild fires only when the
-// live count falls below a quarter of its high-water mark, which never
-// happens at a constant backlog -- yet a Go map under insert/delete churn at a
+// index (commit) and ~136k leave it (ack). The shrink rebuild fires only when
+// the live count falls below a quarter of its high-water mark, which never
+// happens at a constant backlog. Yet a Go map under insert/delete churn at a
 // constant live count keeps growing: deletes leave tombstones, an insert that
 // finds no free slot grows the table, and the table is never given back. In
 // isolation (64 shards, 53,000 live keys, FIFO churn) the two shard maps grow
 // from 6.8 MB after the fill to 25.7 MB after ~1.4 M inserts: 3.8x the live
 // set's own footprint, every byte of it doubled again by the GC goal.
 //
-// The fix rebuilds a shard's maps after a bounded number of inserts relative
-// to its live count, so the retained capacity stays within a constant factor
-// of the live set no matter how many keys have passed through.
+// So a shard's maps are rebuilt after a bounded number of inserts relative to
+// its live count, which keeps the retained capacity within a constant factor of
+// the live set no matter how many keys have passed through.
 
 func churnShardHeap(t *testing.T, live, rounds int) (fill, after uint64) {
 	t.Helper()
@@ -157,7 +157,7 @@ func TestWALIndexShards_ChurnRebuildIsAmortised(t *testing.T) {
 
 // BenchmarkWALIndexShards_SteadyChurn is the committer+ack cost of one FIFO
 // churn step (settle the oldest key, index a new one) at a constant live set
-// of 53,000 keys -- the F1 fsync:off backlog. It prices the churn rebuild.
+// of 53,000 keys (a fsync:off backlog). It prices the churn rebuild.
 func BenchmarkWALIndexShards_SteadyChurn(b *testing.B) {
 	const live = 53000
 	var shards [walIndexShardCount]walIndexShard

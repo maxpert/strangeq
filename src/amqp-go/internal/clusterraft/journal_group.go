@@ -49,6 +49,8 @@ type journalGroupNode struct {
 	routineSnapshots journalCheckpointAdmission
 	syncFile         func(*os.File) error
 	syncDir          func(string) error
+	stageHook        func(step int) // Test seam: observes stageRefCheckpoint crash points.
+	lastPressureKick atomic.Int64   // Unix ns of the last writer wake by kickPressureMaintenance.
 }
 
 type journalGroupState struct {
@@ -74,6 +76,17 @@ type journalGroupStore struct {
 	// stopped Group can skip publication, but close runs after its worker
 	// exits and must then preserve the durable delta for the next owner.
 	staged *stagedJournalWrite
+	// The Group sets configIndex and owns the rest under its mutex; Raft's
+	// Snapshot() call arrives with that mutex held.
+	configIndex      func() uint64
+	senderID         uint64
+	refTransfer      bool
+	checkpointWanted bool
+	// Test-visible counters of the snapshot guard.
+	snapshotReads         atomic.Int64
+	snapshotGuardRefusals atomic.Int64
+	// Snapshot transfer bookkeeping has its own lock; see transferState.
+	xfer transferState
 }
 
 type stagedJournalWrite struct {
@@ -87,7 +100,7 @@ func (f journalDataFile) Sync() error { return syncJournalFile(f.File) }
 
 func journalGroupWriterLimits() journalLimits {
 	return journalLimits{
-		pendingBytes: 128 << 20, pendingRequests: 64, batchBytes: 8 << 20, batchRequests: 32,
+		pendingBytes: 128 << 20, pendingRequests: 1024, batchBytes: 32 << 20, batchRequests: 1024,
 		maxFileBytes: journalGroupMaxFileBytes,
 	}
 }
@@ -149,7 +162,9 @@ func (n *journalGroupNode) openStore(config Config) (*journalGroupStore, *pb.Sna
 		return nil, nil, err
 	}
 	n.owners[config.GroupID] = true
-	store := &journalGroupStore{node: n, group: config.GroupID, state: state, processDurability: config.ProcessDurability}
+	store := &journalGroupStore{node: n, group: config.GroupID, state: state, processDurability: config.ProcessDurability, senderID: config.ID}
+	_, refMachine := config.Machine.(refSnapshotMachine)
+	store.refTransfer = config.RefSnapshotTransfer && refMachine
 	if machine, ok := config.Machine.(interface {
 		AcceptsImmutableJournalCommands() bool
 		JournalBodyCRCRanges([]byte) []clusterproposal.BodyRange
@@ -167,13 +182,13 @@ func (n *journalGroupNode) provisionGroup(config Config) error {
 	}
 	op := journalGroupOp{kind: journalGroupCreate, identity: identity}
 	if len(config.Peers) != 0 {
-		data, err := config.Machine.Snapshot()
+		data, err := bootstrapSnapshotData(config.Machine)
 		if err != nil {
 			return err
 		}
 		snap := &pb.Snapshot{
 			Metadata: &pb.SnapshotMetadata{Index: new(uint64(1)), Term: new(uint64(1)), ConfState: &pb.ConfState{Voters: config.Peers}},
-			Data:     encodeSnapshot(1, data),
+			Data:     data,
 		}
 		op.snapshot, err = n.stageSnapshot(snap)
 		if err != nil {
@@ -186,6 +201,33 @@ func (n *journalGroupNode) provisionGroup(config Config) error {
 		return err
 	}
 	return n.replayCreate(config.GroupID, delta)
+}
+
+// bootstrapSnapshotData encodes a new group's first snapshot the way a
+// checkpoint would. A machine whose state can only be captured by reference
+// gets a body-reference container. A new machine holds no bodies, so the
+// container references nothing and needs no pins.
+func bootstrapSnapshotData(machine Machine) ([]byte, error) {
+	refMachine, ok := machine.(refSnapshotMachine)
+	if !ok {
+		data, err := machine.Snapshot()
+		if err != nil {
+			return nil, err
+		}
+		return encodeSnapshot(1, data), nil
+	}
+	state, refs, legacy, err := refMachine.CaptureRefSnapshot()()
+	if err != nil {
+		return nil, err
+	}
+	if legacy {
+		return encodeSnapshot(1, state), nil
+	}
+	if len(refs) != 0 {
+		return nil, errors.New("a new raft group's machine references journal bodies")
+	}
+	data, _, err := encodeJournalSnapshotContainer(journalSnapshotContainer{configIndex: 1, state: state}, nil)
+	return data, err
 }
 
 func (n *journalGroupNode) persist(group uint64, op journalGroupOp) (journalGroupDelta, error) {
@@ -308,6 +350,9 @@ func (n *journalGroupNode) replayBatch(batch []journalRecord) error {
 }
 
 func (n *journalGroupNode) replayDelta(group uint64, delta journalGroupDelta) error {
+	if delta.kind == journalGroupBody {
+		return nil // Raw body bytes carry no group state, even for an unknown group.
+	}
 	if delta.kind == journalGroupCreate {
 		return n.replayCreate(group, delta)
 	}
@@ -521,6 +566,13 @@ func (s *journalGroupStore) Entries(lo, hi, maxSize uint64) ([]*pb.Entry, error)
 }
 
 func (s *journalGroupStore) Snapshot() (*pb.Snapshot, error) {
+	if err := s.snapshotGuard(); err != nil {
+		return nil, err
+	}
+	if s.refTransfer && s.state.snapshot.metadata != nil {
+		return s.snapshotTokenSnapshot(s.senderID), nil
+	}
+	s.snapshotReads.Add(1)
 	snapshot, err := s.node.readSnapshot(s.state.snapshot)
 	if err != nil {
 		return nil, &raftStoreReadError{err}
@@ -555,10 +607,10 @@ func (s *journalGroupStore) deferCommit(write readyWrite) bool {
 	persisted := s.state.hard
 	if ready.MustSync || len(ready.Entries) != 0 || !raft.IsEmptySnap(ready.Snapshot) ||
 		write.hard.GetTerm() != persisted.GetTerm() || write.hard.GetVote() != persisted.GetVote() ||
-		write.hard.GetCommit() <= max(s.pendingCommit, persisted.GetCommit()) {
+		write.hard.GetCommit() <= persisted.GetCommit() {
 		return false
 	}
-	s.pendingCommit = write.hard.GetCommit()
+	s.pendingCommit = max(s.pendingCommit, write.hard.GetCommit())
 	return true
 }
 
@@ -575,6 +627,16 @@ func (s *journalGroupStore) syncCommit() error {
 	return nil
 }
 
+// raiseCommitFloor records that entries up to index are committed and applied,
+// so the next write, checkpoint or close journals that commit. It is in memory
+// only: an append may be in flight, and group state is never journaled then.
+// The caller holds g.mu, and index is committed and at most LastIndex.
+func (s *journalGroupStore) raiseCommitFloor(index uint64) {
+	if index > s.state.hard.GetCommit() {
+		s.pendingCommit = max(s.pendingCommit, index)
+	}
+}
+
 func (s *journalGroupStore) persistReady(write readyWrite) (journalGroupDelta, error) {
 	ready := write.ready
 	if !needsDurableWrite(ready) {
@@ -583,9 +645,18 @@ func (s *journalGroupStore) persistReady(write readyWrite) (journalGroupDelta, e
 		return journalGroupDelta{}, nil
 	}
 	var snapshot journalSnapshotRef
+	var adopted *snapshotInstall
 	if !raft.IsEmptySnap(ready.Snapshot) {
 		var err error
-		snapshot, err = s.node.stageSnapshot(ready.Snapshot)
+		if isLocalSnapshotDescriptor(ready.Snapshot.GetData()) {
+			// A streamed install already staged its blob; adopt it rather than
+			// writing a second copy.
+			if adopted, err = s.beginAdopt(ready.Snapshot); err == nil {
+				snapshot = adopted.ref
+			}
+		} else {
+			snapshot, err = s.node.stageSnapshot(ready.Snapshot)
+		}
 		if err != nil {
 			return journalGroupDelta{}, err
 		}
@@ -597,6 +668,9 @@ func (s *journalGroupStore) persistReady(write readyWrite) (journalGroupDelta, e
 	if err != nil {
 		return journalGroupDelta{}, err
 	}
+	if adopted != nil {
+		s.finishAdopt(adopted)
+	}
 	write.ready = raft.Ready{}
 	s.staged = &stagedJournalWrite{write: write, delta: delta}
 	return delta, nil
@@ -606,12 +680,16 @@ func (s *journalGroupStore) publishReady(write readyWrite, delta journalGroupDel
 	previous := s.state.snapshot
 	s.state.publish(write, delta)
 	s.node.recentEntries.rememberChecksummed(delta.entries, write.ready.Entries, delta.bodyChecksums)
-	s.pendingCommit = 0
+	// A floor raised while this write was in flight can exceed what it carried.
+	if s.pendingCommit <= s.state.hard.GetCommit() {
+		s.pendingCommit = 0
+	}
 	s.staged = nil
 	s.sweepProcessSnapshots()
 	if delta.snapshot.metadata != nil {
 		s.reclaimSnapshot(previous)
 	}
+	s.sweepInstalls(s.state.hard.GetCommit())
 }
 
 func (s *journalGroupStore) reclaimSnapshot(previous journalSnapshotRef) {
@@ -625,9 +703,7 @@ func (s *journalGroupStore) reclaimSnapshot(previous journalSnapshotRef) {
 	// The caller has fenced a replacement or knows this blob was never
 	// submitted to the journal. Retain accounting on unlink failure for
 	// the exclusive startup sweep.
-	if err := os.Remove(filepath.Join(s.node.dir, previous.name)); err == nil {
-		s.node.snapshotBytes.Add(-int64(previous.size))
-	}
+	_ = s.node.unlinkSnapshot(s.group, previous.name)
 }
 
 func (s *journalGroupStore) checkpointTerm(index uint64) (uint64, error) {
@@ -687,6 +763,7 @@ func (s *journalGroupStore) close() error {
 			s.publishReady(s.staged.write, s.staged.delta)
 		}
 		s.closeErr = s.syncCommit()
+		s.closeTransfers()
 		s.sweepProcessSnapshots()
 		s.node.mu.Lock()
 		delete(s.node.owners, s.group)

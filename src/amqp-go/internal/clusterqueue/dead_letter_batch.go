@@ -30,6 +30,12 @@ func (r DeadLetterPublishRecord) WireBytes() int {
 // replay of a local move. An ambiguous proposal outcome may be retried by
 // the source at the cost of duplicates.
 func EncodeDeadLetterPublishBatch(queue string, incarnation QueueID, records []DeadLetterPublishRecord) ([]byte, error) {
+	return encodeDeadLetterPublishBatch(queue, incarnation, records, nil, nil)
+}
+
+// encodeDeadLetterPublishBatch writes the batch. A non-nil ids replaces each
+// record's move slot, and a non-nil dedup marks the batch as keyed copies.
+func encodeDeadLetterPublishBatch(queue string, incarnation QueueID, records []DeadLetterPublishRecord, ids []uint64, dedup *CommandDedup) ([]byte, error) {
 	if !validQueueName(queue) || len(records) == 0 || len(records) > MaxDeadLetterPublishBatchMessages {
 		return nil, ErrInvalidCommand
 	}
@@ -42,7 +48,7 @@ func EncodeDeadLetterPublishBatch(queue string, incarnation QueueID, records []D
 		size += record.WireBytes()
 		version = max(version, record.Record.packedVersion())
 	}
-	command := QueueCommand{Kind: PublishDeadLetterBatch, Queue: queue, Incarnation: incarnation}
+	command := QueueCommand{Kind: PublishDeadLetterBatch, Queue: queue, Incarnation: incarnation, CommandDedup: dedup}
 	frame, err := encodeFrameHeader(command, size)
 	if err != nil {
 		return nil, err
@@ -51,9 +57,13 @@ func EncodeDeadLetterPublishBatch(queue string, incarnation QueueID, records []D
 		frame[0] = version
 	}
 	logicalBytes := size
-	for _, record := range records {
+	for i, record := range records {
 		length := record.WireBytes() - deadLetterRecordHeaderBytes
-		frame = binary.BigEndian.AppendUint64(frame, record.Move)
+		move := record.Move
+		if ids != nil {
+			move = ids[i]
+		}
+		frame = binary.BigEndian.AppendUint64(frame, move)
 		frame = binary.BigEndian.AppendUint32(frame, uint32(length))
 		frame = append(frame, record.Record.Prefix...)
 		frame = append(frame, record.Record.Body...)
@@ -88,20 +98,33 @@ func validDeadLetterUpdate(d *DeadLetterUpdate) bool {
 	if d == nil || d.ID == 0 {
 		return false
 	}
+	set := 0
+	for _, has := range [...]bool{len(d.Plan) != 0, d.Completed != "", d.Authorize != "", d.Lend != "", d.Release != ""} {
+		if has {
+			set++
+		}
+	}
+	if set != 1 {
+		return false
+	}
 	switch {
 	case len(d.Plan) != 0:
-		return d.Completed == "" && d.Authorize == "" && validDeadLetterNames(d.Plan)
+		return validDeadLetterNames(d.Plan)
 	case d.Completed != "":
-		return d.Authorize == "" && validQueueName(d.Completed)
-	default:
+		return validQueueName(d.Completed)
+	case d.Authorize != "":
 		return validQueueName(d.Authorize)
+	case d.Lend != "":
+		return validQueueName(d.Lend)
+	default:
+		return validQueueName(d.Release)
 	}
 }
 
 func deadLetterUpdateBytes(updates []DeadLetterUpdate) uint64 {
 	var size uint64
 	for _, update := range updates {
-		size += deadLetterNamesBytes(update.Plan) + uint64(len(update.Completed)+len(update.Authorize))
+		size += deadLetterNamesBytes(update.Plan) + uint64(len(update.Completed)+len(update.Authorize)+len(update.Lend)+len(update.Release))
 	}
 	return size
 }
@@ -143,7 +166,8 @@ func validateDeadLetterPublishRecords(body []byte, command QueueCommand) error {
 			return ErrInvalidCommand
 		}
 		size := binary.BigEndian.Uint32(body[8:12])
-		if size > uint32(len(body)-deadLetterRecordHeaderBytes) {
+		if size > uint32(len(body)-deadLetterRecordHeaderBytes) ||
+			command.copySource() != 0 && binary.BigEndian.Uint64(body) == 0 {
 			return ErrInvalidCommand
 		}
 		end := deadLetterRecordHeaderBytes + int(size)
@@ -168,10 +192,27 @@ func validateDeadLetterPublishRecords(body []byte, command QueueCommand) error {
 
 func (m *Machine) applyDeadLetterUpdates(updates []DeadLetterUpdate) QueueResponse {
 	var reply QueueResponse
+	crossLend := m.state.Version >= MachineVersionCrossLend
 	for i, update := range updates {
-		if update.Authorize != "" {
+		switch {
+		case update.Authorize != "":
+			// A lent destination takes no copy: its Lend already fenced the
+			// kind 26 record, and a copy would leave the lend unreleased.
 			entry := m.state.DeadLetters[update.ID]
-			if _, pending := slices.BinarySearch(entry.Remaining, update.Authorize); pending {
+			_, pending := slices.BinarySearch(entry.Remaining, update.Authorize)
+			_, lent := slices.BinarySearch(entry.Lent, update.Authorize)
+			if pending && !lent {
+				reply.DeadLetterApplied |= uint64(1) << i
+			}
+			continue
+		case update.Lend != "":
+			if crossLend && m.lendDeadLetter(update.ID, update.Lend) {
+				reply.DeadLetterApplied |= uint64(1) << i
+			}
+			continue
+		case update.Release != "":
+			if crossLend {
+				m.releaseDeadLetter(update.ID, update.Release)
 				reply.DeadLetterApplied |= uint64(1) << i
 			}
 			continue
@@ -185,6 +226,10 @@ func (m *Machine) applyDeadLetterUpdates(updates []DeadLetterUpdate) QueueRespon
 			// Acknowledge only the exact plan that this worker can use.
 			entry := m.state.DeadLetters[update.ID]
 			if !slices.Equal(entry.Remaining, update.Plan) {
+				continue
+			}
+			if crossLend && len(entry.Lent) != 0 {
+				// The Plan bit fences a copy, and a lent destination takes none.
 				continue
 			}
 		}
@@ -210,10 +255,15 @@ func (m *Machine) applyDeadLetterPublishBatch(q *queueState, command QueueComman
 		if command.packedVersion != 0 {
 			logical, _ = clusterpayload.EnvelopeSize(record)
 		}
-		published := m.publishDeadLetter(QueueCommand{
-			DeadLetterMove: binary.BigEndian.Uint64(body),
-			Body:           record, logicalSize: logical,
-		}, q, messageOrigin)
+		var published QueueResponse
+		if source := command.copySource(); source != 0 {
+			published = m.publishDeadLetterCopy(q, source, binary.BigEndian.Uint64(body), record, messageOrigin, logical)
+		} else {
+			published = m.publishDeadLetter(QueueCommand{
+				DeadLetterMove: binary.BigEndian.Uint64(body),
+				Body:           record, logicalSize: uint32(logical),
+			}, q, messageOrigin)
+		}
 		if published.storageErr != nil {
 			return published
 		}

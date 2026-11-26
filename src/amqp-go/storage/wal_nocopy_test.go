@@ -14,17 +14,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// THE BODY IS NEVER COPIED BY THE WAL, AND IT IS RELEASED AT THE WRITE.
+// The body is never copied by the WAL, and it is released at the write.
 //
-// The WAL used to copy every message body into the group-commit batch's
-// staging buffer, so the batch held a SECOND copy of every body it was about
-// to write (129 MB at the 64 KiB / 10x10 shape). It then held the body a
-// THIRD time in the write request until the batch's fdatasync completed.
+// If the WAL copied every message body into the group-commit batch's staging
+// buffer, the batch would hold a second copy of every body it was about to
+// write (129 MB at the 64 KiB / 10x10 shape), and it would hold the body a
+// third time in the write request until the batch's fdatasync completed.
 //
 // The design under test:
 //
-//   - the stager builds only the record's HEADER and its optional-property
-//     TAIL; the body is ALIASED and handed to the kernel by reference,
+//
+//   - the stager builds only the record's header and its optional-property
+//     tail; the body is aliased and handed to the kernel by reference,
 //   - the request drops its message reference the moment the write returns,
 //     so the body is resident from the frame read until the write and not one
 //     millisecond longer.
@@ -49,7 +50,7 @@ func nocopyMsg(off uint64, body []byte) *protocol.Message {
 	}
 }
 
-// sameBackingArray reports whether a and b are slices over the SAME backing
+// sameBackingArray reports whether a and b are slices over the same backing
 // array (pointer identity of their first elements).
 func sameBackingArray(a, b []byte) bool {
 	if len(a) == 0 || len(b) == 0 {
@@ -58,9 +59,9 @@ func sameBackingArray(a, b []byte) bool {
 	return uintptr(unsafe.Pointer(&a[0])) == uintptr(unsafe.Pointer(&b[0]))
 }
 
-// TestWALWrite_BodyIsPassedByReferenceNotCopied (TDD): the bytes the WAL
-// hands to the kernel ARE the message's own body buffer — the WAL does not
-// copy it — and the staged batch's buffer holds only the record's headers.
+// TestWALWrite_BodyIsPassedByReferenceNotCopied checks that the bytes the WAL
+// hands to the kernel are the message's own body buffer (the WAL does not
+// copy it), and the staged batch's buffer holds only the record's headers.
 func TestWALWrite_BodyIsPassedByReferenceNotCopied(t *testing.T) {
 	dir := t.TempDir()
 	wm, err := NewWALManagerWithConfig(dir, DefaultWALConfig())
@@ -95,7 +96,7 @@ func TestWALWrite_BodyIsPassedByReferenceNotCopied(t *testing.T) {
 	require.NotEmpty(t, captured, "the WAL must hand the record to the kernel")
 
 	// The message's own body buffer must be among the pieces: the WAL wrote
-	// the body BY REFERENCE.
+	// the body by reference.
 	found := false
 	for _, p := range captured {
 		if sameBackingArray(p, body) {
@@ -107,7 +108,7 @@ func TestWALWrite_BodyIsPassedByReferenceNotCopied(t *testing.T) {
 		"the WAL must hand the message's own body buffer to the kernel (no copy); captured %d pieces", len(captured))
 
 	// And the staged batch's buffer must hold only the record's headers:
-	// its serialized length is now the headers, not the body.
+	// its serialized length is the headers, not the body.
 	snaps := wm.sharedWAL.pipelineBufsForTest()
 	require.Len(t, snaps, 2)
 	for i, s := range snaps {
@@ -116,9 +117,9 @@ func TestWALWrite_BodyIsPassedByReferenceNotCopied(t *testing.T) {
 	}
 }
 
-// TestWALWrite_BodyReleasedAtWriteNotAtFsync (TDD): with the committer
+// TestWALWrite_BodyReleasedAtWriteNotAtFsync checks that, with the committer
 // parked inside its fdatasync, the record's bytes are already in the file, so
-// the write request must no longer reference the body — and the completion
+// the write request no longer references the body, and the completion
 // (which fires after the fsync) must still be outstanding.
 func TestWALWrite_BodyReleasedAtWriteNotAtFsync(t *testing.T) {
 	dir := t.TempDir()
@@ -171,7 +172,7 @@ func TestWALWrite_BodyReleasedAtWriteNotAtFsync(t *testing.T) {
 
 // inflightMessageForTest returns the message a staged/committed write request
 // still references for the given delivery tag, or nil when no request holds
-// it any more. TEST-ONLY observability.
+// it any more. Test-only observability.
 func inflightMessageForTest(wm *WALManager, msg *protocol.Message) *protocol.Message {
 	sw := wm.sharedWAL
 	sw.pipelineMu.Lock()
@@ -190,8 +191,8 @@ func inflightMessageForTest(wm *WALManager, msg *protocol.Message) *protocol.Mes
 	return nil
 }
 
-// TestWALWrite_RecordBytesAreIdenticalToTheContiguousWriter (TDD): the
-// copy-free writer must produce byte-for-byte the same file as the
+// TestWALWrite_RecordBytesAreIdenticalToTheContiguousWriter checks that the
+// copy-free writer produces byte-for-byte the same file as the
 // single-buffer writer.
 func TestWALWrite_RecordBytesAreIdenticalToTheContiguousWriter(t *testing.T) {
 	dir := t.TempDir()

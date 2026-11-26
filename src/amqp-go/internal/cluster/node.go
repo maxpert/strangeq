@@ -50,6 +50,7 @@ type Config struct {
 	Shards                                  uint64
 	AllowInsecure                           bool
 	ProcessDurability                       bool
+	JournalQuotaBytes                       int64
 	ExperimentalRaftRangeSync               bool
 	ExperimentalAckAndClaim                 bool
 	ExperimentalAssignments                 bool
@@ -60,12 +61,14 @@ type Config struct {
 	TLS                                     *tls.Config
 	NewMachine                              func(uint64) clusterraft.Machine
 	ExpiryCommand                           func(time.Time) []byte
+	UpgradeCommand                          []byte
 }
 
 type Node struct {
 	activationMu           sync.Mutex
 	transport              atomic.Pointer[peerTransport]
 	cfg                    Config
+	upgrades               upgradeTerms
 	nonce                  string
 	catalog                *catalog
 	current                atomic.Pointer[view]
@@ -77,17 +80,35 @@ type Node struct {
 	groupsMu               sync.RWMutex
 	groups                 map[uint64]*clusterraft.Group
 	journal                nodeJournalOwner
+	pressure               peerPressureTable
 	assignmentReplicaSlots chan struct{}
 	routeMu                sync.RWMutex
 	routes                 map[uint64]uint64
 	waitCount              atomic.Int32
+	stalePolls             atomic.Uint64 // assignment polls sent on as stale
+	stalePollLogAt         atomic.Int64  // unix nanos of the last stale-poll log line
 	sendMu                 sync.Mutex
 	receipts               raftReceipts
-	lanes                  map[uint64][3]chan packet
+	lanes                  map[uint64][raftDataLanes + 1]chan packet
 	sendBytes              atomic.Int64
 	wg                     sync.WaitGroup
 	closeOnce              sync.Once
 	closeErr               error
+	snapshotsStreamed      atomic.Int64
+	steppingDown           atomic.Bool   // a hand-off sweep is running
+	machineVersion         atomic.Uint32 // lowest applied version once it reaches the pipelines version
+	// Test seams. openTransfer replaces the group's snapshot transfer and
+	// observeSend sees each send outcome that is reported to Raft.
+	openTransfer func(group uint64, token []byte) (snapshotSource, error)
+	observeSend  func(group, peer uint64, snapshot, ok bool)
+	// asyncPropose replaces the group's asynchronous propose (proposeAsync).
+	asyncPropose func(ctx context.Context, g *clusterraft.Group, data []byte) (func(context.Context) ([]byte, error), error)
+	// leaderCaughtUp replaces the check that a leader applied an entry of its own
+	// term (assignmentRefusal); tests use it to hold a leader fresh.
+	leaderCaughtUp func(g *clusterraft.Group) bool
+	// dropAppends drops inbound appends that carry entries while it is set,
+	// so a test can make this node a follower that lags but still answers.
+	dropAppends atomic.Bool
 }
 
 type identity struct {
@@ -155,7 +176,7 @@ func open(cfg Config, initialize bool) (*Node, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	n := &Node{cfg: cfg, catalog: c, client: client, ctx: ctx, cancel: cancel, groups: map[uint64]*clusterraft.Group{},
-		routes: map[uint64]uint64{}, lanes: map[uint64][3]chan packet{}}
+		routes: map[uint64]uint64{}, lanes: map[uint64][raftDataLanes + 1]chan packet{}}
 	if cfg.ExperimentalReplicaBodies && !initialize {
 		n.assignmentReplicaSlots = make(chan struct{}, maxAssignmentReplicaRequests)
 	}
@@ -190,6 +211,12 @@ func open(cfg Config, initialize bool) (*Node, error) {
 		return n, nil
 	}
 	if !cfg.local {
+		n.pressure.leaders.Store(n.leaderNodes())
+		n.pressure.voters.Store(n.voterNodes())
+		if n.journal != nil {
+			_, limit := n.journal.RetainedBytes()
+			n.pressure.refusalRoom.Store(clusterraft.PeerRefusalRoom(limit))
+		}
 		n.wire, err = clusterwire.NewServer(wcfg, n)
 		if err != nil {
 			return nil, err
@@ -200,6 +227,10 @@ func open(cfg Config, initialize bool) (*Node, error) {
 	}
 	n.wg.Add(1)
 	go n.maintain()
+	if !cfg.local {
+		n.wg.Add(1)
+		go n.pressureLoop()
+	}
 	success = true
 	return n, nil
 }
@@ -450,18 +481,29 @@ func (n *Node) openGroup(id uint64, peers []uint64) error {
 	var machine clusterraft.Machine = n.catalog
 	if id != catalogID {
 		machine = n.cfg.NewMachine(id)
+		if len(peers) != 0 && !exists && n.cfg.UpgradeCommand != nil {
+			// A new group's first state is a snapshot of this machine, taken
+			// before Raft starts. Upgrading it here starts the group at the
+			// current version, so no command ever applies below it. Every
+			// bootstrapping voter runs the same binary, so their snapshots match.
+			machine.Apply(n.cfg.UpgradeCommand)
+		}
 	}
 	var gatherProposal func([]byte) time.Duration
 	if n.cfg.ExperimentalAssignments && id != catalogID {
 		gatherProposal = gatherSettlement
 	}
+	peerPressure, peerDebit := n.peerPressure(id)
 	g, err := n.journal.OpenGroup(clusterraft.Config{
 		ID: n.cfg.Peer.ID, GroupID: id, Dir: n.store(id), Peers: peers, Machine: machine, MaxEntryBytes: maxEntryBytes,
 		DeferJournalCommit:           id != catalogID,
 		ProcessDurability:            id != catalogID && n.cfg.ProcessDurability,
 		BackgroundJournalCheckpoints: id != catalogID,
+		RefSnapshotTransfer:          id != catalogID,
 		AssignmentReplicaBodies:      n.assignmentReplicaSlots != nil && id != catalogID,
 		GatherProposal:               gatherProposal,
+		PeerPressure:                 peerPressure,
+		PeerDebit:                    peerDebit,
 		Send:                         func(msg *pb.Message) error { return n.send(id, msg) },
 	})
 	if err != nil {
@@ -522,7 +564,33 @@ func (n *Node) enrolled(v view) bool {
 }
 func (n *Node) SupportsAckAndClaim() bool { return n.cfg.ExperimentalAckAndClaim }
 
+// AppliesAckAndClaim is true in every storage mode: the replicated queue
+// machine applies the AckAndClaim command (kind 18) with no mode check. The
+// experimental_ack_and_claim marker and peer protocol only
+// fence brokers older than that command, which can't open V4 shard state or
+// join peer protocol 128/133 anyway.
+func (n *Node) AppliesAckAndClaim() bool { return true }
+
 func (n *Node) SupportsAssignments() bool { return n.cfg.ExperimentalAssignments }
+
+// JournalRetainedBytes reports journal bytes in use and the journal quota.
+func (n *Node) JournalRetainedBytes() (used, limit int64, ok bool) {
+	if n.journal == nil {
+		return 0, 0, false
+	}
+	used, limit = n.journal.RetainedBytes()
+	return used, limit, limit > 0
+}
+
+// JournalAlarmBand reports journal bytes in use and the used-bytes values at
+// which the usage alarm raises and clears.
+func (n *Node) JournalAlarmBand() (used, set, clear int64, ok bool) {
+	if n.journal == nil {
+		return 0, 0, 0, false
+	}
+	used, set, clear = n.journal.AlarmBand()
+	return used, set, clear, set > 0
+}
 
 func (n *Node) SupportsJournalBodyCompression() bool { return n.cfg.ExperimentalJournalBodyCompression }
 
@@ -576,6 +644,10 @@ func (n *Node) Close() error {
 	return n.closeErr
 }
 
+// raftDataLanes is the number of ordinary send lanes per peer. A group always
+// maps to one lane, so per-group FIFO holds; the snapshot lane is separate.
+const raftDataLanes = 8
+
 type packet struct {
 	group uint64
 	msg   *pb.Message
@@ -593,9 +665,9 @@ func (n *Node) send(group uint64, msg *pb.Message) error {
 		return n.ctx.Err()
 	}
 	lanes := n.lanes[id]
-	offset := group % 2
+	offset := group % raftDataLanes
 	if msg.GetType() == pb.MsgSnap {
-		offset = 2
+		offset = raftDataLanes
 	}
 	queue := lanes[offset]
 	if queue == nil {
@@ -624,6 +696,7 @@ func (n *Node) sendLoop(peer uint64, queue <-chan packet) {
 	var ahead packet
 	defer func() { n.discardRaftSendQueue(queue, ahead) }()
 	var messages [16]*pb.Message
+	state := n.pressure.peer(peer)
 	for n.ctx.Err() == nil {
 		p := ahead
 		ahead = packet{}
@@ -638,6 +711,7 @@ func (n *Node) sendLoop(peer uint64, queue <-chan packet) {
 		batch, charged := messages[:1], p.bytes
 		timeout := 1500 * time.Millisecond
 		snapshot := p.msg.GetType() == pb.MsgSnap
+		token := snapshot && clusterraft.IsSnapshotToken(p.msg.GetSnapshot().GetData())
 		if snapshot {
 			timeout = requestTimeout
 		} else {
@@ -647,29 +721,53 @@ func (n *Node) sendLoop(peer uint64, queue <-chan packet) {
 			n.sendBytes.Add(-charged)
 			return
 		}
-		ctx, cancel := context.WithTimeout(n.ctx, timeout)
 		err := error(ErrUnavailable)
-		if client := n.peerClient(); client != nil {
-			err = client.Raft(ctx, address(n.view(), peer), p.group, batch)
+		if token {
+			// The token is tiny and the stream is paced by the receiver, so
+			// neither may hold the peer replication budget.
+			n.sendBytes.Add(-charged)
+			charged = 0
+			err = n.sendSnapshot(peer, p)
+		} else {
+			ctx, cancel := context.WithTimeout(n.ctx, timeout)
+			if client := n.peerClient(); client != nil {
+				base := state.debited.Load()
+				var status []byte
+				if status, err = client.RaftStatus(ctx, address(n.view(), peer), p.group, batch); err == nil {
+					if s, ok := decodePressureStatus(status); ok {
+						state.record(s, base, time.Now())
+					}
+				}
+			}
+			cancel()
 		}
-		cancel()
 		n.sendBytes.Add(-charged)
 		clear(batch)
 
 		if !snapshot && err == nil {
 			continue
 		}
-		g := n.group(p.group)
-		if g == nil {
-			continue
-		}
-		ctx, cancel = context.WithTimeout(n.ctx, time.Second)
-		if snapshot {
-			_ = g.ReportSnapshot(ctx, peer, err == nil)
-		} else {
-			_ = g.ReportUnreachable(ctx, peer)
-		}
-		cancel()
+		n.reportSend(p.group, peer, snapshot, err == nil)
+	}
+}
+
+// reportSend tells Raft how a send ended. A snapshot, streamed or not, only
+// ever reports ReportSnapshot: ReportUnreachable would leave the follower in
+// the snapshot state with no pending transfer.
+func (n *Node) reportSend(group, peer uint64, snapshot, ok bool) {
+	if n.observeSend != nil {
+		n.observeSend(group, peer, snapshot, ok)
+	}
+	g := n.group(group)
+	if g == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(n.ctx, time.Second)
+	defer cancel()
+	if snapshot {
+		_ = g.ReportSnapshot(ctx, peer, ok)
+	} else {
+		_ = g.ReportUnreachable(ctx, peer)
 	}
 }
 

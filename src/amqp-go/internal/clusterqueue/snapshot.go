@@ -17,10 +17,15 @@ import (
 const maxSnapshotBytes = 112 << 20
 const snapshotVersion byte = 2
 const legacySnapshotVersion = 1
+
+var errIndexedStateNeedsRefSnapshot = errors.New("indexed queue state needs a ref snapshot")
+
 const (
 	snapshotMessageFraming = 64
 	snapshotSessionFraming = 512
 	snapshotQueueFraming   = 256
+	// refSnapshotMessageBytes is the v3 cost of one message: a BodyRef plus its index entry.
+	refSnapshotMessageBytes = 16
 )
 
 var snapshotEncoding = func() cbor.UserBufferEncMode {
@@ -57,6 +62,14 @@ func (m *Machine) CloneForSnapshot() Machine {
 	captured := *m
 	captured.state.Queues = maps.Clone(m.state.Queues)
 	captured.state.DeadLetters = maps.Clone(m.state.DeadLetters)
+	captured.state.deadLetterPending = maps.Clone(m.state.deadLetterPending)
+	// Enqueuer values hold no pointers, so a shallow clone is a full copy.
+	captured.state.enqueuers = maps.Clone(m.state.enqueuers)
+	// CopyKeys is only resliced at the head and appended to, never written in
+	// place, so the capture shares its array.
+	// Apply clears outbox slots in place, so the capture gets its own copy of
+	// the live entries only.
+	captured.state.BorrowReleases = liveBorrowReleases(m.state.BorrowReleases)
 	for name, original := range captured.state.Queues {
 		queue := *original
 		queue.Ready = slices.Clone(original.Ready)
@@ -64,6 +77,8 @@ func (m *Machine) CloneForSnapshot() Machine {
 		for id, originalSession := range queue.Sessions {
 			session := *originalSession
 			session.Flights = maps.Clone(originalSession.Flights)
+			// Apply overwrites ring slots in place.
+			session.Ring = slices.Clone(originalSession.Ring)
 			queue.Sessions[id] = &session
 		}
 		captured.state.Queues[name] = &queue
@@ -78,6 +93,9 @@ func (m *Machine) Snapshot() ([]byte, error) {
 // AppendSnapshot appends the prefix fragments and versioned queue state to dst.
 // Only the encoded queue state counts toward the queue snapshot size limit.
 func (m *Machine) AppendSnapshot(dst []byte, prefixes ...[]byte) ([]byte, error) {
+	if m.state.Version >= MachineVersionIndexed {
+		return nil, errIndexedStateNeedsRefSnapshot
+	}
 	queueStart := len(dst)
 	for _, prefix := range prefixes {
 		if len(prefix) > math.MaxInt-queueStart {
@@ -114,9 +132,30 @@ func (m *Machine) AppendSnapshot(dst []byte, prefixes ...[]byte) ([]byte, error)
 	return out.Bytes(), nil
 }
 
-// EstimatedSnapshotBytes estimates the encoded live queue image.
+// EstimatedSnapshotBytes estimates the encoded live queue image. At version 3 that is refs plus
+// the bodies that have no ref, which are written inline.
 func (m *Machine) EstimatedSnapshotBytes() uint64 {
+	if s := &m.state; s.Version >= MachineVersionIndexed {
+		return 64 + s.messages*refSnapshotMessageBytes + s.sessions*(snapshotSessionFraming+s.sessionRingBytes()) +
+			uint64(len(s.Queues))*snapshotQueueFraming + s.deadLetterPlanBytes + s.unrefBytes + s.splicedBytes + s.borrowedBytes +
+			uint64(len(s.enqueuers))*s.enqueuerBytes() + uint64(len(s.CopyKeys))*copyKeyRecordBytes
+	}
 	return m.state.snapshotBaseBytes()
+}
+
+// sessionRingBytes bounds what a session's outcome ring adds to its record.
+func (s *machineState) sessionRingBytes() uint64 {
+	if s.Version >= MachineVersionPipelines {
+		return sessionRingSize * 96
+	}
+	return 0
+}
+
+func (s *machineState) enqueuerBytes() uint64 {
+	if s.Version >= MachineVersionPipelines {
+		return enqueuerWideRecordBytes
+	}
+	return enqueuerRecordBytes
 }
 
 func (s *machineState) snapshotBaseBytes() uint64 {
@@ -175,17 +214,32 @@ func (m *Machine) Restore(data []byte) error {
 	if state == nil {
 		return errors.New("unsupported queue snapshot")
 	}
+	if state.Version != 0 {
+		return errors.New("unsupported queue snapshot version")
+	}
 	if err := state.validate(m.assignments); err != nil {
 		return err
 	}
-	m.ReleaseJournalSources()
-	m.state = *state
+	m.swapState(state)
 	return nil
+}
+
+// swapState installs a fully built state, then releases the old state's leases.
+func (m *Machine) swapState(state *machineState) {
+	old := Machine{state: m.state}
+	m.state = *state
+	old.ReleaseJournalSources()
 }
 
 func (s *machineState) validate(assignments bool) error {
 	if len(s.Queues) > maxQueues {
 		return ErrCapacity
+	}
+	if err := s.validateBorrowReleases(); err != nil {
+		return err
+	}
+	if err := s.validateDedup(); err != nil {
+		return err
 	}
 	ids := make(map[QueueID]bool, len(s.Queues))
 	for name, q := range s.Queues {
@@ -202,7 +256,13 @@ func (s *machineState) validate(assignments bool) error {
 			return fmt.Errorf("snapshot queue %q: %w", name, err)
 		}
 	}
-	return s.validateDeadLetters()
+	if err := s.validateDeadLetters(); err != nil {
+		return err
+	}
+	if s.splicedBytes+s.borrowedBytes > maxSplicedBytes {
+		return ErrCapacity
+	}
+	return nil
 }
 
 func (s *machineState) validateQueue(q *queueState, assignments bool) error {
@@ -245,7 +305,10 @@ func (s *machineState) validateQueue(q *queueState, assignments bool) error {
 			uint64(len(sess.Flights)) > uint64(sess.Prefetch) {
 			return errors.New("invalid pull consumer in snapshot")
 		}
-		if err := validateOutcome(q, sess); err != nil {
+		if err := validateOutcome(q, sess, s.messageCap()); err != nil {
+			return err
+		}
+		if err := s.validateRing(q, sess); err != nil {
 			return err
 		}
 		for id, message := range sess.Flights {
@@ -268,34 +331,65 @@ func (s *machineState) validateMessage(q *queueState, seen map[MessageID]bool, m
 		return errors.New("invalid message in snapshot")
 	}
 	seen[message.ID] = true
-	return s.accountSnapshotMessage(message)
+	return s.accountSnapshotMessage(message, q.name)
 }
 
-func (s *machineState) accountSnapshotMessage(message messageState) error {
+// accountSnapshotMessage counts a restored message. container is the queue
+// that holds it, or the source of a pending dead letter.
+func (s *machineState) accountSnapshotMessage(message messageState, container string) error {
 	if message.bodySize() > maxMessageBytes {
 		return errors.New("invalid message size in snapshot")
 	}
+	if message.Borrowed {
+		if err := s.registerBorrow(container, message); err != nil {
+			return err
+		}
+	}
 	if message.LogicalSize != 0 {
-		logical, err := clusterpayload.ValidateEnvelope(message.Body)
-		if err != nil || logical != message.LogicalSize || logical <= len(message.Body) || logical > maxMessageBytes {
+		logical := message.LogicalSize
+		// A body that lives in the journal is not read here. Its CRC is checked on every read.
+		// A spliced body's header boundary is only known to the worker that
+		// moved it, so apply cannot promise the whole envelope validates.
+		if message.cold == nil && message.Spliced == 0 {
+			var err error
+			if logical, err = clusterpayload.ValidateEnvelope(message.Body); err != nil || logical != message.LogicalSize {
+				return errors.New("invalid compressed message in snapshot")
+			}
+		}
+		if logical <= message.bodySize() || logical > maxMessageBytes {
 			return errors.New("invalid compressed message in snapshot")
 		}
-		s.packingSavings += uint64(logical - len(message.Body))
+		s.packingSavings += uint64(logical - message.bodySize())
+	}
+	if message.Spliced != 0 {
+		if s.Version < MachineVersionRefMove || int(message.Spliced) > message.bodySize() {
+			return errors.New("invalid spliced message in snapshot")
+		}
+		s.splicedBytes += uint64(message.Spliced)
+		if s.splicedBytes+s.borrowedBytes > maxSplicedBytes {
+			return ErrCapacity
+		}
+	}
+	if message.cold != nil {
+		s.coldBytes += uint64(message.cold.size)
+	}
+	if !hasRef(message) {
+		s.unrefBytes += uint64(message.bodySize())
 	}
 	s.messages++
 	s.bodies += uint64(message.logicalBodySize()) + uint64(message.DeadLetterReserve)
 	copyBytes, copySlots := message.deadLetterCopyCredit()
 	s.deadLetterCopyBytes += copyBytes
 	s.deadLetterCopySlots += copySlots
-	if s.messages > maxMessages || s.bodies > maxBodyBytes+maxDeadLetterReserve {
+	if s.messages > s.messageCap() || s.bodies > s.bodyCap()+maxDeadLetterReserve {
 		return ErrCapacity
 	}
 	return nil
 }
 
-func validateOutcome(q *queueState, sess *sessionState) error {
+func validateOutcome(q *queueState, sess *sessionState, messageCap uint64) error {
 	last := sess.Last
-	if last.Ready > maxMessages || (last.Ready != 0 && sess.LastKey.Kind != ClaimMessage && sess.LastKey.Kind != ClaimBatch && sess.LastKey.Kind != AckAndClaim) {
+	if last.Ready > messageCap || (last.Ready != 0 && sess.LastKey.Kind != ClaimMessage && sess.LastKey.Kind != ClaimBatch && sess.LastKey.Kind != AckAndClaim) {
 		return errors.New("invalid latest ready count in snapshot")
 	}
 	if sess.LastKey.Kind != ClaimBatch && sess.LastKey.Kind != AckAndClaim && (last.BatchFirst != 0 || last.BatchCount != 0) {

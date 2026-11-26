@@ -1,58 +1,73 @@
 # Dead-letter exchanges
 
-Standalone queues can route rejected, expired, or evicted messages to a dead-letter
-exchange. Set `x-dead-letter-exchange` on the source queue and bind the destination
-queues to that exchange. Set `x-dead-letter-routing-key` to override the original
-routing key. Replicated queues support the narrower [rejection
-workflow](#replicated-queues) described below.
+A queue with `x-dead-letter-exchange` republishes messages it drops to that exchange.
+Bind the dead-letter queues to the exchange as usual. Set `x-dead-letter-routing-key` to
+replace the original routing key. Dead-lettered messages carry the RabbitMQ `x-death`
+and `x-first-death-*` headers.
 
-## At-least-once transfers
+What gets dead-lettered depends on the engine:
 
-The default strategy is `at-most-once`. To persist pending transfers and retry when a
-destination is unavailable, declare a durable source queue with these arguments.
+| Reason | Standalone engine | Raft journal (single node or cluster) |
+|---|---|---|
+| `basic.reject` or `basic.nack` with `requeue=false` | yes | yes |
+| Message TTL expired | yes | no (TTL is refused) |
+| Dropped by `x-max-length` / `x-max-length-bytes` | yes | no (length limits are refused) |
+| Strategy | `at-most-once` (default) or `at-least-once` | `at-least-once` only |
+
+## At-least-once dead-lettering
+
+The default strategy, `at-most-once`, drops a dead letter if it can't be delivered. With
+`at-least-once`, StrangeQ stores the dead letter before it settles the source message,
+then keeps retrying until every destination has it.
+
+Declare a durable source queue with these arguments:
 
 | Queue argument | Value |
 | --- | --- |
-| `x-dead-letter-exchange` | Name of the dead-letter exchange |
+| `x-dead-letter-exchange` | The dead-letter exchange |
 | `x-dead-letter-strategy` | `at-least-once` |
 | `x-overflow` | `reject-publish` |
 
-Declare the exchange and durable destination queues, bind the destinations, then declare
-the source with those arguments. The default exchange (`""`) needs no declaration or
-binding: set `x-dead-letter-routing-key` to the destination queue name.
+All three arguments are required, and the source queue must be durable. A declare
+that's missing any of them is refused. Declare the exchange and the durable destination
+queues and bind them first, then the source. To skip the exchange, use the default exchange (`""`) and set
+`x-dead-letter-routing-key` to the destination queue's name.
 
-On a standalone broker, set `storage.durability` to `barrier` or `flush`. Restart the
-broker with its existing data directory to recover pending transfers.
+Pending dead letters wait for a route and retry destinations that are missing, unbound,
+full or unavailable. Once the first route resolves, the dead letter keeps that set of
+destination queues. Pending dead letters take disk space until they're delivered.
 
-StrangeQ persists a pending transfer before settling the source delivery. It waits for a
-route and retries destinations that are unavailable, full, unbound, or unable to store
-the message. Once the first route resolves, the transfer keeps that set of destination
-names. StrangeQ rechecks routing on retry and records successful delivery to each
-destination. Pending transfers occupy disk space until they finish.
+A crash between storing a copy and recording that it was stored can deliver a duplicate.
+That's the same at-least-once promise RabbitMQ quorum queues make.
 
-A crash between storing a destination copy and recording its completion can deliver a
-duplicate. On standalone brokers, recovery can also replay a persistent source message,
-and background expiry works from the head of the source queue.
+### Standalone engine
 
-## Replicated queues
+`at-least-once` needs a durable source queue and `storage.durability` set to `barrier`
+or `flush`. With `none` the declare is refused. Restart with the same data directory to
+resume pending dead letters. Recovery can also replay a persistent source message, and
+TTL expiry works from the head of the queue.
 
-Declare durable source and destination queues. Set the three arguments above on the
-source, and bind each destination to its dead-letter exchange. Cluster mode supports
-at-least-once dead-lettering for `basic.reject` and `basic.nack` with `requeue=false`,
-including multiple negative acknowledgments. Clustered TTL and queue-length policies are
-unavailable. Upgrade all brokers together. Cluster stores opened by this build require
-brokers that support replicated dead-lettering.
+### Raft journal and clusters
 
-A rejection commits the pending transfer in the source shard. Its current leader resumes
-transfers after failover or restart, including rejections of messages originally
-published as transient. A same-shard target and its completion commit together. For
-targets on other shards, a failure between destination commit and the source recording
-completion can lead to a duplicate.
+Only `at-least-once` from a durable source queue is accepted. Dead-lettering is limited
+to rejections and nacks without requeue, including `multiple=true` nacks. Dead letters
+from messages published as transient are delivered too.
 
-Admission on a dead-letter source reserves space for the transfer and one same-shard
-copy. Pending transfers continue to count against the source shard's capacity until all
-planned destinations commit. Missing exchanges, missing bindings, and unavailable or
-full targets can delay completion. The default-exchange setup described above is also
-supported.
+The source shard stores the dead letter when the reject commits. After a leader change
+or restart, the new leader carries on with pending dead letters. A copy resent to a
+queue on another shard is dropped if the destination already has it, so retries after a
+failure don't duplicate. That protection lasts about 10 minutes per copy, and it doesn't
+cover a destination queue that's deleted and declared again.
 
-See the [cluster setup and limits](CLUSTERING.md#behavior-and-limits).
+Known limits:
+
+- A dead-letter source can't also set `x-max-length` or `x-max-length-bytes`, and TTL
+  isn't available, so dead letters only come from rejections.
+- A dead letter with no matching route stays pending on the source and keeps its
+  journal space. If the dead-letter exchange has nothing bound to it for long, pending
+  dead letters can fill the journal quota. The broker then raises its journal alarm
+  and new publishes wait for space. Bind the destinations before traffic starts.
+- Upgrade all brokers together. See [Upgrades](CLUSTERING.md#upgrades).
+
+See [Behavior and limits](CLUSTERING.md#behavior-and-limits) for the rest of the Raft
+journal's feature set.

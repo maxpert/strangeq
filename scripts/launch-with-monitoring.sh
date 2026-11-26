@@ -17,7 +17,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 MONITORING_DIR="$SCRIPT_DIR/monitoring"
 AMQP_DIR="$REPO_ROOT/src/amqp-go"
-BENCHMARK_DIR="$AMQP_DIR/benchmark"
 
 # Configuration
 PUBLISHERS=${PUBLISHERS:-10}
@@ -78,23 +77,23 @@ check_dependencies() {
         print_error "Docker is not installed. Please install Docker first."
         exit 1
     fi
-    print_info "✓ Docker found"
+    print_info "Docker found"
     
     # Check docker-compose
     if ! command -v docker-compose &> /dev/null; then
         print_error "docker-compose is not installed. Please install docker-compose first."
         exit 1
     fi
-    print_info "✓ docker-compose found"
+    print_info "docker-compose found"
     
     # Check if AMQP server binary exists
     if [ ! -f "$AMQP_DIR/bin/amqp-server" ]; then
         print_warn "AMQP server binary not found. Building..."
         cd "$AMQP_DIR"
         go build -o bin/amqp-server ./cmd/amqp-server
-        print_info "✓ AMQP server built"
+        print_info "AMQP server built"
     else
-        print_info "✓ AMQP server binary found"
+        print_info "AMQP server binary found"
     fi
     
     # Check if perftest binary exists
@@ -102,9 +101,9 @@ check_dependencies() {
         print_warn "perftest binary not found. Building..."
         cd "$AMQP_DIR"
         go build -o bin/perftest ./cmd/perftest
-        print_info "✓ perftest built"
+        print_info "perftest built"
     else
-        print_info "✓ perftest binary found"
+        print_info "perftest binary found"
     fi
 }
 
@@ -137,7 +136,7 @@ start_monitoring() {
     print_info "Waiting for Prometheus to be ready..."
     for i in {1..30}; do
         if curl -s http://localhost:9090/-/ready > /dev/null 2>&1; then
-            print_info "✓ Prometheus is ready"
+            print_info "Prometheus is ready"
             break
         fi
         sleep 1
@@ -146,7 +145,7 @@ start_monitoring() {
     print_info "Waiting for Grafana to be ready..."
     for i in {1..30}; do
         if curl -s http://localhost:3000/api/health > /dev/null 2>&1; then
-            print_info "✓ Grafana is ready"
+            print_info "Grafana is ready"
             break
         fi
         sleep 1
@@ -170,14 +169,14 @@ start_amqp_server() {
     
     # Start AMQP server with telemetry
     print_info "Starting server on port $AMQP_PORT with telemetry on port $TELEMETRY_PORT..."
-    ./bin/amqp-server --enable-telemetry --telemetry-address 0.0.0.0 --telemetry-port $TELEMETRY_PORT > /tmp/amqp-server.log 2>&1 &
+    AMQP_NETWORK_ADDRESS="127.0.0.1:$AMQP_PORT" ./bin/amqp-server --enable-telemetry --telemetry-address 0.0.0.0 --telemetry-port $TELEMETRY_PORT > /tmp/amqp-server.log 2>&1 &
     AMQP_PID=$!
     
     # Wait for server to be ready
     print_info "Waiting for AMQP server to be ready..."
     for i in {1..30}; do
         if curl -s http://localhost:$TELEMETRY_PORT/health > /dev/null 2>&1; then
-            print_info "✓ AMQP server is ready (PID: $AMQP_PID)"
+            print_info "AMQP server is ready (PID: $AMQP_PID)"
             break
         fi
         if ! kill -0 $AMQP_PID 2>/dev/null; then
@@ -197,7 +196,7 @@ run_performance_test() {
     print_info "Configuration:"
     print_info "  Publishers: $PUBLISHERS"
     print_info "  Consumers:  $CONSUMERS"
-    print_info "  Rate:       unbounded (perftest has no -rate flag; $RATE is informational)"
+    print_info "  Rate:       $RATE msg/s per producer"
     print_info "  Duration:   $DURATION"
     
     cd "$AMQP_DIR"
@@ -209,6 +208,7 @@ run_performance_test() {
         -producers $PUBLISHERS \
         -consumers $CONSUMERS \
         -duration "$DURATION" \
+        -rate "$RATE" \
         -url "amqp://guest:guest@localhost:$AMQP_PORT/" \
         > /tmp/perftest.log 2>&1 &
     PERFTEST_PID=$!
@@ -217,27 +217,27 @@ run_performance_test() {
 }
 
 show_dashboard_info() {
-    print_header "🎉 All Systems Running!"
+    print_header "All Systems Running"
     
     echo -e "${GREEN}"
     echo "Your AMQP server is now running with full observability!"
     echo ""
-    echo "📊 Dashboards:"
+    echo "Dashboards:"
     echo "   Grafana:    http://localhost:3000 (admin/admin)"
     echo "   Prometheus: http://localhost:9090"
     echo "   Metrics:    http://localhost:$TELEMETRY_PORT/metrics"
     echo ""
-    echo "🚀 Performance Test:"
+    echo "Performance Test:"
     echo "   Publishers:  $PUBLISHERS"
     echo "   Consumers:   $CONSUMERS"
-    echo "   Rate:        $RATE msg/s"
+    echo "   Rate:        $RATE msg/s per producer"
     echo "   Duration:    $DURATION"
     echo ""
-    echo "📝 Logs:"
+    echo "Logs:"
     echo "   Server:      tail -f /tmp/amqp-server.log"
     echo "   Perftest:    tail -f /tmp/perftest.log"
     echo ""
-    echo "💡 Tips:"
+    echo "Tips:"
     echo "   - Open Grafana to see real-time metrics"
     echo "   - The dashboard auto-refreshes every 5 seconds"
     echo "   - Press Ctrl+C to stop everything"

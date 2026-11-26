@@ -13,7 +13,7 @@ import (
 
 // orderedObject is a JSON object whose keys are emitted in insertion order.
 // It exists so a `columns=` projection preserves the item's DECLARATION order
-// (FR-CONV-046) instead of the alphabetical order a Go map would impose.
+// instead of the alphabetical order a Go map would impose.
 type orderedObject []orderedField
 
 type orderedField struct {
@@ -278,13 +278,13 @@ func toFloat(v any) (float64, bool) {
 }
 
 // etagFor returns the strong ETag for a response body: a quoted lowercase hex
-// SHA-256 of the exact bytes (FR-CONV-064).
+// SHA-256 of the exact bytes.
 func etagFor(body []byte) string {
 	sum := sha256.Sum256(body)
 	return `"` + hex.EncodeToString(sum[:]) + `"`
 }
 
-// fieldTableJSON maps an AMQP field-table value onto JSON per FR-CONV-047:
+// fieldTableJSON maps an AMQP field-table value onto JSON:
 // booleans stay booleans, numeric widths collapse to JSON numbers, strings stay
 // strings (non-UTF-8 longs base64), timestamps become integer seconds, bytes
 // become base64, and nested tables/arrays recurse. Map keys are left for
@@ -356,10 +356,10 @@ func fieldTableJSON(v any) any {
 }
 
 // canonicalFieldTableJSON renders an AMQP field table as the exact canonical
-// JSON the management surface emits (FR-CONV-046: byte-sorted keys, compact,
-// no HTML escaping; FR-CONV-047: value mapping). It is the single hash input
-// for propertiesKey (FR-API-090), so the key a listing emits is the key a
-// DELETE matches (DATA-010/DIV-12).
+// JSON the management surface emits (byte-sorted keys, compact,
+// no HTML escaping; value mapping). It is the single hash input
+// for propertiesKey, so the key a listing emits is the key a
+// DELETE matches.
 func canonicalFieldTableJSON(arguments map[string]any) []byte {
 	b, err := marshalCompact(fieldTableJSON(arguments))
 	if err != nil {
@@ -371,14 +371,14 @@ func canonicalFieldTableJSON(arguments map[string]any) []byte {
 	return b
 }
 
-// propertiesKey synthesises the binding's management key (FR-API-090/DATA-010):
+// propertiesKey synthesises the binding's management key:
 // the routing key alone when the arguments are empty (nil or empty map), else
 // `routing_key + "~" + lowercase-hex SHA-256` of the canonical field-table JSON
 // of the arguments. It is deterministic for a (routing_key, arguments) pair, so
 // a key produced by GET /api/bindings round-trips into DELETE
-// /api/bindings/... (DIV-12). It is a management-layer derivation only; the
-// broker never computes it. RabbitMQ's own hash is unspecified (recorded as
-// DIV-12), so a key constructed for RabbitMQ need not match.
+// /api/bindings/.... It is a management-layer derivation only; the
+// broker never computes it. RabbitMQ's own hash is unspecified, so a key
+// constructed for RabbitMQ need not match.
 func propertiesKey(routingKey string, arguments map[string]any) string {
 	if len(arguments) == 0 {
 		return routingKey

@@ -24,7 +24,7 @@ import (
 // bytes emitted on the wire are IDENTICAL to what the pre-existing contiguous
 // serializer (serializeDeliveryInto) would have produced. The behavioural
 // contract we pin: the gate actually routes large bodies through the scattered
-// path (W6) and that path allocates no per-delivery body-sized buffer (W7).
+// path and that path allocates no per-delivery body-sized buffer.
 
 // seededBody returns an n-byte body whose contents are position-dependent, so
 // any offset/aliasing/torn-splice bug in the vectored builder shows up as a
@@ -73,9 +73,9 @@ func driveBatched(t *testing.T, srv *Server, channelID uint16, consumerTag strin
 	return received.Bytes()
 }
 
-// W1 — byte identity, single body frame, durable and transient, at and above
-// the gate threshold. Proves the vectored splice reproduces the contiguous
-// bytes exactly and the body round-trips bit-for-bit.
+// TestWritev_ByteIdentical_SingleFrame verifies byte identity for a single body frame, durable and
+// transient, at and above the gate threshold. The vectored splice must reproduce the contiguous bytes
+// exactly and the body must round-trip bit-for-bit.
 func TestWritev_ByteIdentical_SingleFrame(t *testing.T) {
 	sizes := []int{writevBodyThreshold, 64 * 1024, 100 * 1024}
 	for _, size := range sizes {
@@ -102,9 +102,9 @@ func TestWritev_ByteIdentical_SingleFrame(t *testing.T) {
 	}
 }
 
-// W2 — byte identity, multi body frame. A small negotiated MaxFrameSize forces
-// the 64 KiB body to split into many body frames, exercising the 2+3k iovec
-// interleave (prefix / body / 0xCE per chunk).
+// TestWritev_ByteIdentical_MultiFrame verifies byte identity for a multi-frame body. A small
+// negotiated MaxFrameSize forces the 64 KiB body to split into many body frames, exercising the 2+3k
+// iovec interleave (prefix / body / 0xCE per chunk).
 func TestWritev_ByteIdentical_MultiFrame(t *testing.T) {
 	srv := makeTestServer()
 	srv.Config.Server.MaxFrameSize = 4096 // 64KB body => many body frames
@@ -133,8 +133,8 @@ func TestWritev_ByteIdentical_MultiFrame(t *testing.T) {
 	assert.Equal(t, body, reassembled, "reassembled multi-frame body must be bit-identical")
 }
 
-// W3 — a batch spanning multiple large messages (covers the >=3x64KB case that
-// used to hit the unpooled make()). Assert order + per-message byte identity.
+// TestWritev_ByteIdentical_BatchLargeBodies verifies order and per-message byte identity for a batch
+// spanning multiple large messages (the >=3x64KB case that would hit an unpooled make()).
 func TestWritev_ByteIdentical_BatchLargeBodies(t *testing.T) {
 	for _, n := range []int{2, 3, 5} {
 		srv := makeTestServer()
@@ -160,9 +160,9 @@ func TestWritev_ByteIdentical_BatchLargeBodies(t *testing.T) {
 	}
 }
 
-// W4a — sequential fallback correctness over net.Pipe with a segmenting reader.
-// driveBatched already uses net.Pipe; here we read one byte at a time to force
-// the WriteTo fallback through many partial reads and assert nothing tears.
+// TestWritev_Fallback_NetPipeByteReader verifies the sequential fallback over net.Pipe with a
+// segmenting reader. driveBatched already uses net.Pipe; here we read one byte at a time to force the
+// WriteTo fallback through many partial reads and assert nothing tears.
 func TestWritev_Fallback_NetPipeByteReader(t *testing.T) {
 	srv := makeTestServer()
 	body := seededBody(64 * 1024)
@@ -188,10 +188,10 @@ func TestWritev_Fallback_NetPipeByteReader(t *testing.T) {
 	require.Equal(t, ref, got, "fallback over net.Pipe must be byte-identical")
 }
 
-// W4b — correctness over *tls.Conn. A tls.Conn is not a *net.TCPConn, so
-// net.Buffers.WriteTo falls back to a per-iovec Write (each becomes its own TLS
-// record). We must pass conn.Conn (the *tls.Conn) so TLS is never bypassed; the
-// decrypted stream must be byte-identical to the contiguous serialization.
+// TestWritev_Fallback_TLSConn verifies correctness over *tls.Conn. A tls.Conn is not a *net.TCPConn,
+// so net.Buffers.WriteTo falls back to a per-iovec Write (each becomes its own TLS record). We must
+// pass conn.Conn (the *tls.Conn) so TLS is never bypassed; the decrypted stream must be byte-identical
+// to the contiguous serialization.
 func TestWritev_Fallback_TLSConn(t *testing.T) {
 	certs := generateTestTLSCerts(t)
 	cert, err := tls.LoadX509KeyPair(certs.CertFile, certs.KeyFile)
@@ -228,11 +228,10 @@ func TestWritev_Fallback_TLSConn(t *testing.T) {
 	require.Equal(t, ref, got, "decrypted TLS stream must be byte-identical")
 }
 
-// W6 — gate boundary. Over a countingConn (non-TCP, so WriteTo falls back to a
-// per-iovec Write), a sub-threshold body takes the contiguous path (one Write),
-// while an at-threshold body takes the vectored path emitting exactly three
-// iovecs for a single body frame (scaffolding, zero-copy body, shared 0xCE) =>
-// three Writes. This is the failing-first assertion for the feature.
+// TestWritev_GateBoundary verifies the gate boundary. Over a countingConn (non-TCP, so WriteTo falls
+// back to a per-iovec Write), a sub-threshold body takes the contiguous path (one Write), while an
+// at-threshold body takes the vectored path emitting exactly three iovecs for a single body frame
+// (scaffolding, zero-copy body, shared 0xCE) => three Writes.
 func TestWritev_GateBoundary(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -292,12 +291,11 @@ func bytesPerOp(runs int, f func()) uint64 {
 	return (after.TotalAlloc - before.TotalAlloc) / uint64(runs)
 }
 
-// W7 — the vectored path allocates no per-delivery body-sized buffer. A batch
-// of 3x64KB would allocate ~192 KiB on the contiguous path (the unpooled
-// make()) plus copy every body; the vectored path only allocates small
-// scaffolding scratch (pooled) + the net.Buffers header. We assert bytes/op is
-// far below a single body, which is impossible if the body is copied or the big
-// buffer is allocated.
+// TestWritev_NoBigAlloc_64KB checks that the vectored path allocates no per-delivery body-sized
+// buffer. A batch of 3x64KB would allocate ~192 KiB on the contiguous path (the unpooled make()) plus
+// copy every body; the vectored path only allocates small scaffolding scratch (pooled) + the
+// net.Buffers header. We assert bytes/op is far below a single body, which is impossible if the body
+// is copied or the big buffer is allocated.
 func TestWritev_NoBigAlloc_64KB(t *testing.T) {
 	srv := makeTestServer()
 	conn := protocol.NewConnection(discardConn{})

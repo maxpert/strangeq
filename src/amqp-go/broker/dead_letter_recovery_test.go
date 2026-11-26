@@ -42,10 +42,10 @@ func recoverPersistentIntoQueues(t *testing.T, store interfaces.Storage, b *Stor
 	}
 }
 
-// TestRecovery_DurableDeadLetter_RetainsXDeath is the W3 durability acceptance
-// case (unlocked by W2): a persistent message dead-lettered into a durable DLX
-// target retains its x-death / x-first-death-* headers — and the expired-death
-// Expiration strip + original-expiration record — across a broker restart.
+// TestRecovery_DurableDeadLetter_RetainsXDeath is the durability acceptance
+// case: a persistent message dead-lettered into a durable DLX
+// target retains its x-death / x-first-death-* headers, and the expired-death
+// Expiration strip + original-expiration record, across a broker restart.
 func TestRecovery_DurableDeadLetter_RetainsXDeath(t *testing.T) {
 	dataDir := t.TempDir()
 	ec := interfaces.EngineConfig{

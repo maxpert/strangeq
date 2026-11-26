@@ -2,6 +2,7 @@ package clusterqueue
 
 import (
 	"errors"
+	"maps"
 	"slices"
 	"unicode/utf8"
 )
@@ -46,6 +47,8 @@ type DeadLetterUpdate struct {
 	Plan      []string `json:",omitempty"`
 	Completed string   `json:",omitempty"`
 	Authorize string   `json:",omitempty"`
+	Lend      string   `json:",omitempty"`
+	Release   string   `json:",omitempty"`
 }
 
 type DeadLetterTransfer struct {
@@ -54,6 +57,7 @@ type DeadLetterTransfer struct {
 	Policy    DeadLetterPolicy
 	Rejected  int64
 	Remaining []string `json:",omitempty" cbor:",omitempty"`
+	Lent      []string `json:",omitempty" cbor:",omitempty"`
 }
 
 type pendingDeadLetter struct {
@@ -85,14 +89,56 @@ func (m *Machine) stageDeadLetter(q *queueState, message messageState, rejectedA
 	s := &m.state
 	s.LastDeadLetter++
 	id := s.LastDeadLetter
+	s.putDeadLetter(id, pendingDeadLetter{
+		DeadLetterTransfer: DeadLetterTransfer{ID: id, Source: q.name, Policy: *q.Spec.DeadLetter, Rejected: rejectedAt},
+		Message:            message,
+	})
+	s.deadLetterIDs = append(s.deadLetterIDs, id)
+}
+
+// pending reports whether the entry still waits for work: a destination to
+// plan or complete. A parked entry only waits for its lenders' releases.
+func (e pendingDeadLetter) pending() bool { return len(e.Remaining) != 0 || len(e.Lent) == 0 }
+
+// putDeadLetter and deleteDeadLetter are the only writers of DeadLetters. They
+// keep deadLetterPending, the per-source count of entries that are not parked,
+// equal to a recount of the map. The count is derived from replicated state
+// alone, never encoded, and rebuilt by validateDeadLetters on restore.
+func (s *machineState) putDeadLetter(id uint64, entry pendingDeadLetter) {
+	old, exists := s.DeadLetters[id]
 	if s.DeadLetters == nil {
 		s.DeadLetters = make(map[uint64]pendingDeadLetter)
 	}
-	s.DeadLetters[id] = pendingDeadLetter{
-		DeadLetterTransfer: DeadLetterTransfer{ID: id, Source: q.name, Policy: *q.Spec.DeadLetter, Rejected: rejectedAt},
-		Message:            message,
+	switch was, is := exists && old.pending(), entry.pending(); {
+	case is && !was:
+		if s.deadLetterPending == nil {
+			s.deadLetterPending = make(map[string]uint64)
+		}
+		s.deadLetterPending[entry.Source]++
+	case was && !is:
+		s.uncountDeadLetter(old.Source)
 	}
-	s.deadLetterIDs = append(s.deadLetterIDs, id)
+	s.DeadLetters[id] = entry
+}
+
+func (s *machineState) deleteDeadLetter(id uint64) {
+	old, exists := s.DeadLetters[id]
+	if !exists {
+		return
+	}
+	if old.pending() {
+		s.uncountDeadLetter(old.Source)
+	}
+	delete(s.DeadLetters, id)
+}
+
+func (s *machineState) uncountDeadLetter(source string) {
+	if s.deadLetterPending[source]--; s.deadLetterPending[source] == 0 {
+		delete(s.deadLetterPending, source)
+	}
+	if len(s.deadLetterPending) == 0 {
+		s.deadLetterPending = nil
+	}
 }
 
 func validBatchSettlementError(code string) bool {
@@ -137,18 +183,21 @@ func (s *machineState) canMoveWithCredit(usedBytes, usedSlots, size uint64, cred
 	// target's future copy reservation. Ordinary admission waits for that
 	// debt to drain. Actual bodies and slots remain bounded, with at most
 	// one message's policy metadata above the normal byte budget.
-	return s.bodies+size <= maxBodyBytes+maxDeadLetterReserve+credit.bodyBytes &&
-		s.messages+1 <= maxMessages+credit.bodySlots &&
-		usedBytes+size <= max(usedBytes, maxBodyBytes)+credit.bodyBytes+credit.copyBytes+maxDeadLetterReserve &&
-		usedSlots+1 <= max(usedSlots, maxMessages)+credit.bodySlots+credit.copySlots
+	return s.bodies+size <= s.bodyCap()+maxDeadLetterReserve+credit.bodyBytes &&
+		s.messages+1 <= s.messageCap()+credit.bodySlots &&
+		usedBytes+size <= max(usedBytes, s.bodyCap())+credit.bodyBytes+credit.copyBytes+maxDeadLetterReserve &&
+		usedSlots+1 <= max(usedSlots, s.messageCap())+credit.bodySlots+credit.copySlots
 }
 
 func (m *Machine) publishDeadLetter(c QueueCommand, q *queueState, origin journalBodyOrigin) QueueResponse {
 	if !q.Spec.Durable {
 		return failure(ErrInvalidCommand)
 	}
+	if source := c.copySource(); source != 0 {
+		return m.publishDeadLetterCopy(q, source, c.DeadLetterMove, c.Body, origin, int(c.logicalSize))
+	}
 	if c.DeadLetterMove == 0 {
-		return m.publish(q, c.Body, origin, c.logicalSize)
+		return m.publish(q, c.Body, origin, int(c.logicalSize))
 	}
 	entry, ok := m.state.DeadLetters[c.DeadLetterMove]
 	if !ok {
@@ -157,20 +206,26 @@ func (m *Machine) publishDeadLetter(c QueueCommand, q *queueState, origin journa
 	if _, pending := slices.BinarySearch(entry.Remaining, q.name); !pending {
 		return QueueResponse{}
 	}
+	if _, lent := slices.BinarySearch(entry.Lent, q.name); lent {
+		// The destination borrows this body. A copy would complete it with no
+		// borrowed message, and no release would ever follow.
+		return failure(ErrInvalidCommand)
+	}
 	copyBytes, copySlots := entry.Message.deadLetterCopyCredit()
 	credit := deadLetterPublishCredit{copyBytes: copyBytes, copySlots: copySlots}
-	if len(entry.Remaining) == 1 {
+	if len(entry.Remaining) == 1 && len(entry.Lent) == 0 {
 		// This commit can replace the final pending copy even at the shard's
-		// capacity limit. Once the target is present, release the source.
+		// capacity limit. Once the target is present, release the source. A
+		// lender keeps the body, so a lent entry has no final copy to replace.
 		credit.bodyBytes = uint64(entry.Message.logicalBodySize()) + uint64(entry.Message.DeadLetterReserve)
 		credit.bodySlots = 1
 	}
-	reply := m.publishWithCredit(q, c.Body, origin, c.logicalSize, credit)
+	reply := m.publishWithCredit(q, c.Body, origin, int(c.logicalSize), credit)
 	if reply.Code == "" && reply.storageErr == nil {
 		if len(entry.Remaining) > 1 && copySlots != 0 {
 			m.releaseDeadLetterCopyCredit(entry.Message)
 			entry.Message.DeadLetterCopyUsed = true
-			m.state.DeadLetters[c.DeadLetterMove] = entry
+			m.state.putDeadLetter(c.DeadLetterMove, entry)
 		}
 		m.updateDeadLetter(DeadLetterUpdate{ID: c.DeadLetterMove, Completed: q.name})
 	}
@@ -184,7 +239,7 @@ func (m *Machine) updateDeadLetter(update DeadLetterUpdate) QueueResponse {
 		return QueueResponse{}
 	}
 	if len(update.Plan) != 0 {
-		if len(entry.Remaining) != 0 {
+		if len(entry.Remaining) != 0 || len(entry.Lent) != 0 {
 			return QueueResponse{}
 		}
 		size := deadLetterNamesBytes(update.Plan)
@@ -200,8 +255,16 @@ func (m *Machine) updateDeadLetter(update DeadLetterUpdate) QueueResponse {
 		}
 		s.deadLetterPlanBytes -= uint64(8 + len(update.Completed))
 		if len(entry.Remaining) == 1 {
+			if len(entry.Lent) != 0 {
+				// A lender still holds the body, so the entry parks until its
+				// last Release.
+				entry.Remaining = nil
+				s.putDeadLetter(update.ID, entry)
+				s.parkDeadLetter(update.ID)
+				return QueueResponse{}
+			}
 			m.removeBody(entry.Message)
-			delete(s.DeadLetters, update.ID)
+			s.deleteDeadLetter(update.ID)
 			s.compactDeadLetterIDs()
 			return QueueResponse{}
 		}
@@ -210,18 +273,76 @@ func (m *Machine) updateDeadLetter(update DeadLetterUpdate) QueueResponse {
 		remaining = append(remaining, entry.Remaining[:index]...)
 		entry.Remaining = append(remaining, entry.Remaining[index+1:]...)
 	}
-	s.DeadLetters[update.ID] = entry
+	s.putDeadLetter(update.ID, entry)
 	return QueueResponse{}
+}
+
+// dropDeadLetters abandons the pending dead letters of a deleted source so
+// their bodies stop pinning journal space. Version 0 replicas keep them, so
+// the caller gates on the machine version. An entry that lent its body keeps
+// the lent destinations, because a borrower still reads it from here.
+func (m *Machine) dropDeadLetters(source string) {
+	s := &m.state
+	changed := false
+	parked := map[uint64]struct{}{}
+	for _, id := range s.deadLetterIDs {
+		entry, exists := s.DeadLetters[id]
+		if !exists || entry.Source != source {
+			continue
+		}
+		changed = true
+		if len(entry.Lent) == 0 {
+			s.deadLetterPlanBytes -= deadLetterNamesBytes(entry.Remaining)
+			m.removeBody(entry.Message)
+			s.deleteDeadLetter(id)
+			continue
+		}
+		kept := intersectSorted(entry.Remaining, entry.Lent)
+		s.deadLetterPlanBytes -= deadLetterNamesBytes(entry.Remaining) - deadLetterNamesBytes(kept)
+		entry.Remaining = kept
+		s.putDeadLetter(id, entry)
+		if len(kept) == 0 {
+			parked[id] = struct{}{}
+		}
+	}
+	if !changed {
+		return
+	}
+	index := make([]uint64, 0, len(s.deadLetterIDs))
+	for _, id := range s.deadLetterIDs {
+		if _, exists := s.DeadLetters[id]; !exists {
+			continue
+		}
+		if _, park := parked[id]; !park {
+			index = append(index, id)
+		}
+	}
+	s.deadLetterIDs = index
+	if len(parked) != 0 {
+		s.parkedIDs = slices.AppendSeq(s.parkedIDs, maps.Keys(parked))
+		slices.Sort(s.parkedIDs)
+	}
+	s.compactDeadLetterIDs()
+}
+
+func intersectSorted(a, b []string) []string {
+	var out []string
+	for _, name := range a {
+		if _, ok := slices.BinarySearch(b, name); ok {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 func (s *machineState) compactDeadLetterIDs() {
 	if len(s.DeadLetters) == 0 {
-		s.deadLetterIDs = nil
+		s.deadLetterIDs, s.parkedIDs = nil, nil
 		s.DeadLetters = nil
 		return
 	}
-	if len(s.deadLetterIDs) > 1024 && len(s.deadLetterIDs) > 2*len(s.DeadLetters) {
-		index := make([]uint64, 0, len(s.DeadLetters))
+	if live := len(s.DeadLetters) - len(s.parkedIDs); len(s.deadLetterIDs) > 1024 && len(s.deadLetterIDs) > 2*live {
+		index := make([]uint64, 0, live)
 		for _, id := range s.deadLetterIDs {
 			if _, exists := s.DeadLetters[id]; exists {
 				index = append(index, id)
@@ -231,31 +352,55 @@ func (s *machineState) compactDeadLetterIDs() {
 	}
 }
 
+// parkDeadLetter moves an entry whose destinations are all confirmed but whose
+// body is still lent out from the sweep list to the parked list. Parked
+// entries need no work, so workers never walk them.
+func (s *machineState) parkDeadLetter(id uint64) {
+	if i, ok := slices.BinarySearch(s.deadLetterIDs, id); ok {
+		s.deadLetterIDs = slices.Delete(s.deadLetterIDs, i, i+1)
+	}
+	i, _ := slices.BinarySearch(s.parkedIDs, id)
+	s.parkedIDs = slices.Insert(s.parkedIDs, i, id)
+}
+
 // HasDeadLetters is an advisory check. A worker must confirm each destination
 // against the replicated pending plan before sending a copy.
-func (m *Machine) HasDeadLetters() bool { return len(m.state.DeadLetters) != 0 }
+func (m *Machine) HasDeadLetters() bool { return len(m.state.DeadLetters) > len(m.state.parkedIDs) }
 
 func (s *machineState) validateDeadLetters() error {
+	s.deadLetterPending = nil
 	if len(s.DeadLetters) == 0 {
 		return nil
 	}
 	s.deadLetterIDs = make([]uint64, 0, len(s.DeadLetters))
+	s.parkedIDs = nil
 	for id, entry := range s.DeadLetters {
 		if id == 0 || id > s.LastDeadLetter || entry.ID != id || !validQueueName(entry.Source) ||
 			!entry.Policy.valid() || entry.Rejected <= 0 || entry.Message.ID == 0 ||
 			entry.Message.DeadLetterReserve != entry.Policy.reserve(entry.Source) ||
-			(entry.Message.DeadLetterCopyUsed && len(entry.Remaining) == 0) || !validDeadLetterNames(entry.Remaining) {
+			(entry.Message.DeadLetterCopyUsed && len(entry.Remaining) == 0 && len(entry.Lent) == 0) ||
+			!validDeadLetterNames(entry.Remaining) || !validDeadLetterNames(entry.Lent) ||
+			len(entry.Lent) != 0 && (s.Version < MachineVersionCrossLend || entry.Message.Borrowed) {
 			return errors.New("invalid dead letter in snapshot")
 		}
-		if err := s.accountSnapshotMessage(entry.Message); err != nil {
+		if err := s.accountSnapshotMessage(entry.Message, entry.Source); err != nil {
 			return err
 		}
-		s.deadLetterPlanBytes += deadLetterNamesBytes(entry.Remaining)
+		s.deadLetterPlanBytes += deadLetterNamesBytes(entry.Remaining) + deadLetterNamesBytes(entry.Lent)
 		if s.deadLetterPlanBytes > maxDeadLetterPlanBytes {
 			return ErrCapacity
 		}
-		s.deadLetterIDs = append(s.deadLetterIDs, id)
+		if len(entry.Remaining) == 0 && len(entry.Lent) != 0 {
+			s.parkedIDs = append(s.parkedIDs, id)
+		} else {
+			s.deadLetterIDs = append(s.deadLetterIDs, id)
+			if s.deadLetterPending == nil {
+				s.deadLetterPending = make(map[string]uint64)
+			}
+			s.deadLetterPending[entry.Source]++
+		}
 	}
 	slices.Sort(s.deadLetterIDs)
+	slices.Sort(s.parkedIDs)
 	return nil
 }

@@ -13,9 +13,10 @@ import (
 	"github.com/maxpert/amqp-go/server"
 )
 
-// --- propertiesKey (FR-API-090/DATA-010/DIV-12) ---
+// --- propertiesKey ---
 
-// TestPropertiesKey_EmptyArgsIsRoutingKey (spec §5.1 test 7).
+// TestPropertiesKey_EmptyArgsIsRoutingKey checks that a binding with no arguments
+// uses its routing key unchanged as the properties key.
 func TestPropertiesKey_EmptyArgsIsRoutingKey(t *testing.T) {
 	if got := propertiesKey("rk", nil); got != "rk" {
 		t.Fatalf("propertiesKey(rk, nil) = %q, want rk", got)
@@ -25,7 +26,9 @@ func TestPropertiesKey_EmptyArgsIsRoutingKey(t *testing.T) {
 	}
 }
 
-// TestPropertiesKey_DeterministicSortedKeys (spec §5.1 test 8).
+// TestPropertiesKey_DeterministicSortedKeys checks that the properties key does
+// not depend on argument insertion order and has the form rk~<hex> when arguments
+// are present.
 func TestPropertiesKey_DeterministicSortedKeys(t *testing.T) {
 	a := propertiesKey("rk", map[string]any{"b": 2, "a": 1})
 	b := propertiesKey("rk", map[string]any{"a": 1, "b": 2})
@@ -44,7 +47,7 @@ func TestPropertiesKey_DeterministicSortedKeys(t *testing.T) {
 	}
 }
 
-// --- BOB-4: list endpoints ---
+// --- list endpoints ---
 
 func (e *env) declareExchange(t *testing.T, name, typ string) {
 	t.Helper()
@@ -64,7 +67,8 @@ func (e *env) bindExchange(t *testing.T, src, dst, rk string, args map[string]an
 	return e.do(http.MethodPost, "/api/bindings/%2F/e/"+src+"/e/"+dst, body, basicAuthHeader())
 }
 
-// TestBindings_List_ShapeAndEnvelope (FR-API-090/153, spec §5.4 test 23).
+// TestBindings_List_ShapeAndEnvelope verifies the shape of /api/bindings entries
+// and its paged envelope.
 func TestBindings_List_ShapeAndEnvelope(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	e.declareExchange(t, "x", "direct")
@@ -119,11 +123,12 @@ func TestBindings_List_ShapeAndEnvelope(t *testing.T) {
 	miss := e.do(http.MethodGet, "/api/bindings?source=nope", nil, basicAuthHeader())
 	wantStatus(t, miss, http.StatusOK)
 	if body := strings.TrimSpace(miss.Body.String()); body != "[]" {
-		t.Fatalf("a non-matching filter must yield [] (FR-CONV-051), got %s", body)
+		t.Fatalf("a non-matching filter must yield [], got %s", body)
 	}
 }
 
-// TestBindings_QueueAndExchangeListings (FR-API-082/057).
+// TestBindings_QueueAndExchangeListings verifies the per-queue and per-exchange
+// binding listings.
 func TestBindings_QueueAndExchangeListings(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	e.declareExchange(t, "x", "direct")
@@ -166,7 +171,8 @@ func TestBindings_QueueAndExchangeListings(t *testing.T) {
 	}
 }
 
-// TestBindings_PostQueue_201Location (FR-API-091/094, spec §5.4 test 24).
+// TestBindings_PostQueue_201Location checks that binding a queue returns 201 with
+// an empty body and a Location header.
 func TestBindings_PostQueue_201Location(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	e.declareExchange(t, "x", "direct")
@@ -202,7 +208,8 @@ func TestBindings_PostQueue_201Location(t *testing.T) {
 	wantStatus(t, missingQ, http.StatusNotFound)
 }
 
-// TestBindings_PostExchange_Cycle400 (FR-API-092, spec §5.4 test 25).
+// TestBindings_PostExchange_Cycle400 checks that an exchange-to-exchange binding
+// that would create a cycle is refused with 400.
 func TestBindings_PostExchange_Cycle400(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	e.declareExchange(t, "a", "direct")
@@ -219,7 +226,8 @@ func TestBindings_PostExchange_Cycle400(t *testing.T) {
 	wantStatus(t, self, http.StatusBadRequest)
 }
 
-// TestBindings_DeleteByKey_RoundTrip (FR-API-093/DIV-12, spec §5.4 test 26).
+// TestBindings_DeleteByKey_RoundTrip checks that a binding is deleted by its
+// properties key and that other bindings on the same queue survive.
 func TestBindings_DeleteByKey_RoundTrip(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	e.declareExchange(t, "x", "direct")
@@ -249,7 +257,8 @@ func TestBindings_DeleteByKey_RoundTrip(t *testing.T) {
 	}
 }
 
-// TestBindings_DeleteByKey_Absent404 (spec §5.4 test 27).
+// TestBindings_DeleteByKey_Absent404 checks that deleting a binding by an unknown
+// properties key returns 404.
 func TestBindings_DeleteByKey_Absent404(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	e.declareExchange(t, "x", "direct")
@@ -260,7 +269,8 @@ func TestBindings_DeleteByKey_Absent404(t *testing.T) {
 	wantStatus(t, got, http.StatusNotFound)
 }
 
-// TestBindings_DeleteExchangeByKey_RoundTrip.
+// TestBindings_DeleteExchangeByKey_RoundTrip checks that an exchange-to-exchange
+// binding is listed and can be deleted by its properties key.
 func TestBindings_DeleteExchangeByKey_RoundTrip(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	e.declareExchange(t, "a", "direct")
@@ -280,7 +290,8 @@ func TestBindings_DeleteExchangeByKey_RoundTrip(t *testing.T) {
 	}
 }
 
-// TestBindings_Authz_QueueWriteExchangeRead (mgmt-01 §5.6, spec §5.4 test 28).
+// TestBindings_Authz_QueueWriteExchangeRead checks that creating a binding needs
+// write permission on the queue and read permission on the exchange.
 func TestBindings_Authz_QueueWriteExchangeRead(t *testing.T) {
 	// write denied on the queue name.
 	e1 := inheritEnv(t, `{"users":[{"username":"adm","password_hash":"`+secretHash(t)+`",
@@ -300,7 +311,8 @@ func TestBindings_Authz_QueueWriteExchangeRead(t *testing.T) {
 	wantStatus(t, rec, http.StatusForbidden)
 }
 
-// TestBindings_CapabilityFlips (FR-API-006, spec §5.4 test 29).
+// TestBindings_CapabilityFlips checks that capabilities.bindings is true when the
+// broker can list bindings and false (with 501 from /api/bindings) when it cannot.
 func TestBindings_CapabilityFlips(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	e.declareExchange(t, "x", "direct")
@@ -327,7 +339,9 @@ func TestBindings_CapabilityFlips(t *testing.T) {
 	}
 }
 
-// TestOverview_BindingsCountCoherent (FR-API-002/DATA-040, spec §5.4 test 30).
+// TestOverview_BindingsCountCoherent checks that the overview's
+// object_totals.bindings matches the broker's binding list, is stable across reads,
+// and moves with a new binding.
 func TestOverview_BindingsCountCoherent(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	e.declareExchange(t, "x", "direct")
@@ -368,9 +382,10 @@ func TestOverview_BindingsCountCoherent(t *testing.T) {
 	}
 }
 
-// --- BOB-3: channel fields ---
+// --- channel fields ---
 
-// TestChannels_PrefetchTransactionalNotNul (FR-API-030, spec §5.4 test 31).
+// TestChannels_PrefetchTransactionalNotNul checks that /api/channels reports a
+// channel's prefetch count and transactional flag rather than null.
 func TestChannels_PrefetchTransactionalNotNul(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	e.injectConnection(t, "ch-conn", "u")
@@ -399,7 +414,7 @@ func TestChannels_PrefetchTransactionalNotNul(t *testing.T) {
 		t.Fatalf("state = %#v, want running", it["state"])
 	}
 	// A channel with no consumers has a KNOWN unacked set of 0, so stats_partial
-	// is false (mgmt-03 §2.1).
+	// is false.
 	if it["unacked"] != float64(0) {
 		t.Fatalf("unacked = %#v, want 0 for a consumerless channel", it["unacked"])
 	}
@@ -408,13 +423,13 @@ func TestChannels_PrefetchTransactionalNotNul(t *testing.T) {
 	}
 	for _, k := range []string{"number", "connection", "user", "vhost", "state", "consumers", "unacked", "prefetch_count", "confirm", "transactional"} {
 		if _, ok := it[k]; !ok {
-			t.Fatalf("DATA-006 item missing %q: %v", k, it)
+			t.Fatalf("channel item missing %q: %v", k, it)
 		}
 	}
 }
 
-// TestChannels_ClosingStateMapping pins the DATA-006 state precedence: closing >
-// flow > running (FR-API-030, spec §5.4 test 32).
+// TestChannels_ClosingStateMapping pins the channel state precedence: closing >
+// flow > running.
 func TestChannels_ClosingStateMapping(t *testing.T) {
 	cases := []struct {
 		view server.ChannelView
@@ -432,7 +447,8 @@ func TestChannels_ClosingStateMapping(t *testing.T) {
 	}
 }
 
-// TestConnectionChannels_Implemented (FR-API-024, spec §5.4 test 33).
+// TestConnectionChannels_Implemented checks that /api/connections/{name}/channels
+// lists the connection's channels and returns 404 for an unknown connection.
 func TestConnectionChannels_Implemented(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	e.injectConnection(t, "cc-conn", "u")
@@ -455,10 +471,10 @@ func TestConnectionChannels_Implemented(t *testing.T) {
 	}
 }
 
-// --- BOB-5: close by user ---
+// --- close by user ---
 
 // TestCloseByUser_ClosesAll proves DELETE /api/connections/username/{user}
-// closes every matching connection (spec §5.4 test 38). The injected
+// closes every matching connection. The injected
 // connections carry no connRuntime, so they take the bounded force path; each
 // peer observes EOF. The graceful 320 path for a live runtime is proven by
 // TestCloseConnection_Graceful320 in the server package.

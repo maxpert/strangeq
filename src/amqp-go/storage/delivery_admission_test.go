@@ -1,25 +1,25 @@
 package storage
 
-// THE WRITE-THROUGH ADMISSION IS ATTRIBUTABLE TO A CONSUMER DELIVERY.
+// The write-through admission is attributable to a consumer delivery.
 //
 // The hot cache's budget is spent on the working set the consumers are
-// actually reading. A read that IS a delivery proves the message is in that
-// working set, so it admits what it read (write-through). A read that is NOT
-// a delivery — a probe, a peek, an existence check — proves nothing about
+// actually reading. A read that is a delivery proves the message is in that
+// working set, so it admits what it read (write-through). A read that is not
+// a delivery (a probe, a peek, an existence check) proves nothing about
 // the working set, and admitting on it would:
 //
 //   - fill the cache with messages nobody asked for (the TTL reaper probes
 //     every ready tag on every sweep), and
-//   - inflate the queue's REPORTED MESSAGE COUNT, which the broker reports
+//   - inflate the queue's reported message count, which the broker reports
 //     for the queue and the reaper itself reads.
 //
-// So there are TWO reads, and they differ in exactly one thing: whether the
+// So there are two reads, and they differ in exactly one thing: whether the
 // message they read is admitted.
 //
-//	StorageEngine.GetMessageForDelivery  — a DELIVERY: admits.
-//	StorageEngine.GetMessage             — a PEEK: does not admit.
+//	StorageEngine.GetMessageForDelivery (a delivery): admits.
+//	StorageEngine.GetMessage (a peek): does not admit.
 //
-// The F8 contract (storage/cold_read_count_test.go) pins the peek's half;
+// The cold-read contract (storage/cold_read_count_test.go) pins the peek's half;
 // this file pins the delivery's half and the budget's behaviour.
 
 import (
@@ -32,7 +32,7 @@ import (
 )
 
 // TestDeliveryRead_AdmitsAColdMessage is the write-through contract: a
-// CONSUMER DELIVERY of a cold (WAL-only) message admits it, so the message
+// consumer delivery of a cold (WAL-only) message admits it, so the message
 // is RAM-resident again and the queue's reported count reflects it.
 func TestDeliveryRead_AdmitsAColdMessage(t *testing.T) {
 	ds := newColdReadStorage(t, t.TempDir())
@@ -63,7 +63,7 @@ func TestDeliveryRead_AdmitsAColdMessage(t *testing.T) {
 	require.True(t, resident, "the delivery read must admit what it read")
 }
 
-// TestPeekRead_DoesNotAdmitAColdMessage is the mirror: the SAME cold read
+// TestPeekRead_DoesNotAdmitAColdMessage is the mirror: the same cold read
 // through the non-admitting read leaves the count and the resident set
 // exactly as they were.
 func TestPeekRead_DoesNotAdmitAColdMessage(t *testing.T) {
@@ -89,10 +89,10 @@ func TestPeekRead_DoesNotAdmitAColdMessage(t *testing.T) {
 	require.False(t, resident, "a peek must not admit what it read")
 }
 
-// TestColdRead_TooBigToAdmitEvictsNothing: a cold read of a message that does
-// NOT fit the budget admits nothing — and it must not displace a resident
+// TestColdRead_TooBigToAdmitEvictsNothing checks that a cold read of a message
+// that does not fit the budget admits nothing, and does not displace a resident
 // message to make room for itself. The admission is best-effort and
-// NON-EVICTING.
+// non-evicting.
 func TestColdRead_TooBigToAdmitEvictsNothing(t *testing.T) {
 	ds, err := NewStorageEngineWithConfig(t.TempDir(), interfaces.EngineConfig{
 		// A budget one small message fits into, and the big one does not.
@@ -120,7 +120,7 @@ func TestColdRead_TooBigToAdmitEvictsNothing(t *testing.T) {
 		RoutingKey: queue, Body: big, DeliveryMode: 2, DeliveryTag: bigTag,
 	}))
 
-	// The read of the big message is COLD (it was never admitted).
+	// The read of the big message is cold (it was never admitted).
 	_, _, bigResident := ds.hot.GetResident(queue, bigTag)
 	require.False(t, bigResident, "premise: the big message must not be resident")
 

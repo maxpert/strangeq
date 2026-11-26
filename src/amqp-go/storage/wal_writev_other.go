@@ -12,7 +12,7 @@ import (
 // This is the non-Unix fallback (Windows): there is no writev(2), so the
 // pieces are written one after another. The bytes that land in the file are
 // byte-for-byte what a single-buffer write of the concatenation would have
-// produced, and the message body is still passed BY REFERENCE — it is never
+// produced, and the message body is still passed by reference: it is never
 // copied into a staging buffer. The only cost is one syscall per piece.
 func writevFile(f *os.File, parts [][]byte) (int, error) {
 	written := 0

@@ -71,7 +71,7 @@ func tileSeverity(t *testing.T, ctx context.Context, id string) string {
 
 /* ----------------------------------------------------- present families ---- */
 
-// TestUI_MetricsTab_RendersMatrix (spec test 19): the nav is active, three
+// TestUI_MetricsTab_RendersMatrix checks that the nav is active, three
 // families render, each shows its HELP, type badge and series count, and the
 // labelled family renders a table while the unlabelled one renders a single
 // value.
@@ -101,7 +101,7 @@ func TestUI_MetricsTab_RendersMatrix(t *testing.T) {
 	}
 }
 
-// TestUI_MetricsNoFabricatedFamily (spec test 20): a family the endpoint never
+// TestUI_MetricsNoFabricatedFamily checks that a family the endpoint never
 // emitted appears nowhere on the page.
 func TestUI_MetricsNoFabricatedFamily(t *testing.T) {
 	stub := newStub()
@@ -120,8 +120,8 @@ func TestUI_MetricsNoFabricatedFamily(t *testing.T) {
 	}
 }
 
-// TestUI_MetricsMissingFamilyRendersDash (spec test 21): an absent family's
-// tile is an em-dash with severity unknown — never a fabricated zero.
+// TestUI_MetricsMissingFamilyRendersDash checks that an absent family's tile is
+// a dash with severity unknown, never a fabricated zero.
 func TestUI_MetricsMissingFamilyRendersDash(t *testing.T) {
 	stub := newStub()
 	srv := appServer(t, stub)
@@ -136,7 +136,7 @@ func TestUI_MetricsMissingFamilyRendersDash(t *testing.T) {
 	if got := tileSeverity(t, ctx, "wal_fsync_errors"); got != "unknown" {
 		t.Fatalf("missing-family severity = %q, want unknown", got)
 	}
-	// Spec D3/R3: an unknown tile carries title="not emitted by this broker".
+	// An unknown tile carries title="not emitted by this broker".
 	if got := evalStr(t, ctx, `document.getElementById('metrics-tile-wal_fsync_errors').title`); got != "not emitted by this broker" {
 		t.Fatalf("unknown tile title = %q, want %q", got, "not emitted by this broker")
 	}
@@ -146,8 +146,8 @@ func TestUI_MetricsMissingFamilyRendersDash(t *testing.T) {
 	}
 }
 
-// TestUI_MetricsPresentZeroRendersZero (spec test 22): a family present with
-// value 0 renders 0 (ok), the pair to test 21.
+// TestUI_MetricsPresentZeroRendersZero checks that a family present with value 0
+// renders 0 (ok), the pair to TestUI_MetricsMissingFamilyRendersDash.
 func TestUI_MetricsPresentZeroRendersZero(t *testing.T) {
 	stub := newStub()
 	srv := appServer(t, stub)
@@ -166,8 +166,8 @@ func TestUI_MetricsPresentZeroRendersZero(t *testing.T) {
 
 /* ------------------------------------------------------- severity tiers ---- */
 
-// TestUI_MetricsBadTileHighlights (spec test 23): a bad counter drives the
-// danger banner and names its tile.
+// TestUI_MetricsBadTileHighlights checks that a bad counter drives the danger
+// banner and names its tile.
 func TestUI_MetricsBadTileHighlights(t *testing.T) {
 	stub := newStub()
 	stub.set(func(s *stubAPI) {
@@ -191,10 +191,10 @@ func TestUI_MetricsBadTileHighlights(t *testing.T) {
 	}
 }
 
-// TestUI_MetricsSeverityClassification (spec test 24 / R6 + audit LOW 14):
-// redelivered is warn (noise-grade) and unroutable is warn too — a mandatory
+// TestUI_MetricsSeverityClassification pins the severity of each metric tile:
+// redelivered is warn (worth watching) and unroutable is warn too, a mandatory
 // publish with no matching binding is a normal caller outcome, not a broker
-// fault — so the banner counts bad only. A WAL full flush alarms only when it
+// fault, so the banner counts bad only. A WAL full flush alarms only when it
 // fires on the traffic path: in barrier mode the boot/close sites are allowed
 // to fire legitimately, and the anchored site exclusion keeps them out of the
 // bad count.
@@ -299,7 +299,7 @@ func TestUI_MetricsSeverityClassification(t *testing.T) {
 
 /* ------------------------------------------------------------- rates ------- */
 
-// TestUI_MetricsRatesFromTwoSamples (spec test 25): with an injected clock the
+// TestUI_MetricsRatesFromTwoSamples checks that with an injected clock the
 // displayed rate is exactly Δcounter/Δt, deterministic and sleep-free.
 func TestUI_MetricsRatesFromTwoSamples(t *testing.T) {
 	stub := newStub()
@@ -327,7 +327,7 @@ func TestUI_MetricsRatesFromTwoSamples(t *testing.T) {
 	}
 }
 
-// TestUI_MetricsRateUnknownWithOneSample (spec test 26): a single scrape never
+// TestUI_MetricsRateUnknownWithOneSample checks that a single scrape never
 // yields 0/s; the rate is unknown.
 func TestUI_MetricsRateUnknownWithOneSample(t *testing.T) {
 	stub := newStub()
@@ -348,8 +348,8 @@ func TestUI_MetricsRateUnknownWithOneSample(t *testing.T) {
 
 /* ------------------------------------------------------- non-finite ------- */
 
-// TestUI_MetricsNonFiniteValue (spec test 27): a non-finite value is rendered
-// verbatim in the family table and as an em-dash in a tile.
+// TestUI_MetricsNonFiniteValue checks that a non-finite value is rendered
+// verbatim in the family table and as a dash in a tile.
 func TestUI_MetricsNonFiniteValue(t *testing.T) {
 	stub := newStub()
 	stub.set(func(s *stubAPI) {
@@ -390,7 +390,7 @@ func manySeriesFixture(prefix string, n int) string {
 	return b.String()
 }
 
-// TestUI_MetricsTruncationNotice (spec test 28 + B3 LOW #4): over the family
+// TestUI_MetricsTruncationNotice over the family
 // cap the render is capped at 400; and the series cap raises the notice whenever
 // it actually bit, including an overshoot on the final family.
 func TestUI_MetricsTruncationNotice(t *testing.T) {
@@ -419,7 +419,7 @@ func TestUI_MetricsTruncationNotice(t *testing.T) {
 	})
 
 	// 9x200 + 50 + 200 = 2050 series over 11 families. The final family pushes
-	// the running total from 1850 past 2000, so the old family-boundary check
+	// the running total from 1850 past 2000, so a family-boundary check
 	// alone would miss it; the notice must still appear.
 	t.Run("series overshoot", func(t *testing.T) {
 		var b strings.Builder
@@ -450,8 +450,8 @@ func TestUI_MetricsTruncationNotice(t *testing.T) {
 
 /* ------------------------------------------------------- raw / filter ------ */
 
-// TestUI_MetricsRawView (spec test 29): the toggle makes the raw view
-// shareable and shows the verbatim text.
+// TestUI_MetricsRawView checks that the toggle makes the raw view shareable and
+// shows the verbatim text.
 func TestUI_MetricsRawView(t *testing.T) {
 	stub := newStub()
 	srv := appServer(t, stub)
@@ -479,8 +479,8 @@ func TestUI_MetricsRawView(t *testing.T) {
 	}
 }
 
-// TestUI_MetricsFilter (spec test 30): a local filter narrows the family list
-// and the count names shown/total.
+// TestUI_MetricsFilter checks that a local filter narrows the family list and
+// the count names shown/total.
 func TestUI_MetricsFilter(t *testing.T) {
 	stub := newStub()
 	srv := appServer(t, stub)
@@ -506,8 +506,8 @@ func TestUI_MetricsFilter(t *testing.T) {
 	}
 }
 
-// TestUI_MetricsFilterFocusSurvivesRefresh (spec test 31 / R7): the stable
-// skeleton keeps the filter input's identity and focus across a refresh.
+// TestUI_MetricsFilterFocusSurvivesRefresh checks that the stable skeleton keeps
+// the filter input's identity and focus across a refresh.
 func TestUI_MetricsFilterFocusSurvivesRefresh(t *testing.T) {
 	stub := newStub()
 	srv := appServer(t, stub)
@@ -531,8 +531,8 @@ func TestUI_MetricsFilterFocusSurvivesRefresh(t *testing.T) {
 
 /* ------------------------------------------------- unavailable / error ---- */
 
-// TestUI_MetricsTelemetryDisabled (spec test 32): a 501 renders the truthful
-// telemetry notice and zero families.
+// TestUI_MetricsTelemetryDisabled checks that a 501 renders the telemetry-disabled
+// notice and zero families.
 func TestUI_MetricsTelemetryDisabled(t *testing.T) {
 	stub := newStub()
 	stub.set(func(s *stubAPI) { s.metricsStatus = 501 })
@@ -553,8 +553,8 @@ func TestUI_MetricsTelemetryDisabled(t *testing.T) {
 	}
 }
 
-// TestUI_MetricsScrapeError (spec test 33 / R9): a 503 keeps the skeleton,
-// renders an error notice, and the header goes stale on the bounded ladder.
+// TestUI_MetricsScrapeError checks that a 503 keeps the skeleton, renders an
+// error notice, and the header goes stale on the bounded ladder.
 func TestUI_MetricsScrapeError(t *testing.T) {
 	stub := newStub()
 	stub.set(func(s *stubAPI) { s.metricsStatus = 503 })
@@ -577,10 +577,10 @@ func TestUI_MetricsScrapeError(t *testing.T) {
 	}
 }
 
-/* ----------------------------------------------- deep link / pause / a11y -- */
+/* ----------------------------------------------- deep link / pause / a11y */
 
-// TestUI_MetricsDeepLinkAndPause (spec test 34): a deep link renders the screen
-// and a hidden document stops fetching.
+// TestUI_MetricsDeepLinkAndPause checks that a deep link renders the screen and
+// a hidden document stops fetching.
 func TestUI_MetricsDeepLinkAndPause(t *testing.T) {
 	stub := newStub()
 	srv := appServer(t, stub)
@@ -618,8 +618,8 @@ func TestUI_MetricsDeepLinkAndPause(t *testing.T) {
 	}
 }
 
-// TestUI_MetricsA11yStateNotColourAlone (spec test 35 / FR-UI-009): every tile
-// carries a textual severity, so state is never conveyed by colour alone.
+// TestUI_MetricsA11yStateNotColourAlone checks that every tile carries a textual
+// severity, so state is never conveyed by colour alone.
 func TestUI_MetricsA11yStateNotColourAlone(t *testing.T) {
 	stub := newStub()
 	srv := appServer(t, stub)
@@ -639,10 +639,10 @@ func TestUI_MetricsA11yStateNotColourAlone(t *testing.T) {
 	}
 }
 
-/* ----------------------------------------------------- B3 review LOWs ------ */
+/* ------------------------------------------------ tile and banner edge cases */
 
-// TestUI_MetricsNominalNoticeCountsUnknown (B3 LOW #2): the "no bad signals"
-// banner must not overstate health — it names how many tiles are unknown. The
+// TestUI_MetricsNominalNoticeCountsUnknown checks that the "no bad signals"
+// banner does not overstate health: it names how many tiles are unknown. The
 // default fixture emits two tile families (ready=3 and WAL write errors=0), so
 // 43 of 45 signals are unknown.
 func TestUI_MetricsNominalNoticeCountsUnknown(t *testing.T) {
@@ -665,7 +665,7 @@ func TestUI_MetricsNominalNoticeCountsUnknown(t *testing.T) {
 	}
 }
 
-// TestUI_MetricsRawEndpointGated (B3 LOW #5): the raw-endpoint shortcut appears
+// TestUI_MetricsRawEndpointGated checks that the raw-endpoint shortcut appears
 // only when metricsUrl is configured, and is a plain new-tab link.
 func TestUI_MetricsRawEndpointGated(t *testing.T) {
 	t.Run("present with metricsUrl", func(t *testing.T) {
@@ -696,8 +696,8 @@ func TestUI_MetricsRawEndpointGated(t *testing.T) {
 	})
 }
 
-// TestUI_MetricsInvalidPatternStaysUnknown (review MEDIUM): a malformed or
-// match-everything regex must degrade the tile to unknown, never fabricate a
+// TestUI_MetricsInvalidPatternStaysUnknown checks that a malformed or
+// match-everything regex degrades the tile to unknown instead of fabricating a
 // present zero. evalTile reports invalid:true and the rendered tile keeps the
 // em-dash, severity unknown, with a title naming the offending pattern.
 func TestUI_MetricsInvalidPatternStaysUnknown(t *testing.T) {
@@ -755,11 +755,11 @@ func TestUI_MetricsInvalidPatternStaysUnknown(t *testing.T) {
 	}
 }
 
-// TestUI_MetricsWalFullFlushDurabilityFlush (review MEDIUM): under
+// TestUI_MetricsWalFullFlushDurabilityFlush checks that under
 // durability: flush every confirm is a full drive-cache flush, so the
 // group_commit site is expected to climb and must not alarm. The number still
 // renders (nothing is hidden); only the alarm is scoped to barrier mode. The
-// barrier default keeps the strict alarm — TestUI_MetricsSeverityClassification
+// barrier default keeps the strict alarm; TestUI_MetricsSeverityClassification
 // pins that direction.
 func TestUI_MetricsWalFullFlushDurabilityFlush(t *testing.T) {
 	stub := newStub()
@@ -788,8 +788,8 @@ func TestUI_MetricsWalFullFlushDurabilityFlush(t *testing.T) {
 	}
 }
 
-// TestUI_MetricsFilteredSumEmptyMatch (review LOW): the tile rule has a third
-// outcome — a family present whose label matcher selects none of its series
+// TestUI_MetricsFilteredSumEmptyMatch covers the tile rule's third
+// outcome: a family present whose label matcher selects none of its series
 // renders a present 0 (ok), because a sum over an empty set is a defined zero.
 // It must not render the absent-family em-dash, which would be a false claim.
 func TestUI_MetricsFilteredSumEmptyMatch(t *testing.T) {
@@ -826,7 +826,7 @@ func TestUI_MetricsFilteredSumEmptyMatch(t *testing.T) {
 	}
 }
 
-// TestUI_MetricsFilteredSumAbsentFamilyStaysUnknown (review LOW) is the pair to
+// TestUI_MetricsFilteredSumAbsentFamilyStaysUnknown is the pair to
 // the empty-match case: when the family is absent there is nothing to sum, so
 // the tile stays an em-dash with the "not emitted by this broker" title and
 // never fabricates a 0.
@@ -851,14 +851,14 @@ func TestUI_MetricsFilteredSumAbsentFamilyStaysUnknown(t *testing.T) {
 	}
 }
 
-// TestUI_MetricsFilteredNonSumStaysUnknown (review LOW) pins the other half of
+// TestUI_MetricsFilteredNonSumStaysUnknown pins the other half of
 // the empty-match rule: the present-0 shortcut is gated on a filtered SUM
 // (sel.agg === "sum" && sel.filter), so it applies to `sum(<family>{<label>…})`
 // only. The shipped shutdown_incomplete tile is a bare metric name plus a
-// matcher — a family present whose matcher selects none of its series has no
+// matcher; a family present whose matcher selects none of its series has no
 // aggregate value defined, so the tile stays an em-dash with an unknown
 // severity and the "not emitted by this broker" title. This is the case the
-// docs previously described as a fabricated-0; the runtime is what it is, and
+// docs describe as a fabricated-0; the runtime is what it is, and
 // this test keeps the prose tied to it.
 func TestUI_MetricsFilteredNonSumStaysUnknown(t *testing.T) {
 	stub := newStub()
@@ -887,8 +887,8 @@ func TestUI_MetricsFilteredNonSumStaysUnknown(t *testing.T) {
 	}
 }
 
-// TestUI_MetricsHostileTextIsInert (B3 LOW #5 / SEC-030): a HELP line and a
-// label value carrying markup render as inert text — no element from the
+// TestUI_MetricsHostileTextIsInert a HELP line and a
+// label value carrying markup render as inert text; no element from the
 // payload is created and no event handler runs.
 func TestUI_MetricsHostileTextIsInert(t *testing.T) {
 	hostile := "\"><img src=x onerror=window.__pwned=1>"

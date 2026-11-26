@@ -1,6 +1,6 @@
 package metrics
 
-// broker_telemetry.go — the spec 06 §3.2–§3.5 broker outage families.
+// broker_telemetry.go; the broker outage families.
 //
 // Every label domain is a CLOSED enum (the caller passes one of the bounded
 // const strings declared in server/recovery_metrics.go and server/metrics.go);
@@ -9,7 +9,7 @@ package metrics
 // reader_paused_current, messages_inflight) are GaugeFuncs over accessors the
 // server binds once, so the publish/deliver hot path pays nothing.
 
-// --- Recovery (spec 06 §3.2) ---
+// --- Recovery ---
 
 // RecordRecoveryFault counts one classified recovery fault by stage and
 // bounded outcome (benign|degraded|fatal).
@@ -37,7 +37,7 @@ func (c *Collector) SetRecoveryMessagesRecovered(n int) {
 	c.RecoveryMessagesRecovered.Set(float64(n))
 }
 
-// --- WAL / segment durability (spec 06 §3.3) ---
+// --- WAL / segment durability ---
 
 // RecordWALFsyncError counts one failed WAL durability barrier. SEPARATE from
 // RecordWALWriteError: a barrier failure and a write failure are different
@@ -62,10 +62,10 @@ func (c *Collector) RecordSegmentRollError() { c.SegmentRollErrorsTotal.Inc() }
 // RecordSegmentFsyncError counts one failed segment fsync barrier.
 func (c *Collector) RecordSegmentFsyncError() { c.SegmentFsyncErrorsTotal.Inc() }
 
-// --- Publish / back-pressure / delivery (spec 06 §3.4) ---
+// --- Publish / back-pressure / delivery ---
 
 // RecordPublishRefused counts one publish refused after routing by bounded
-// reason (x_max_length|queue_closed). Unroutable is deliberately NOT re-counted
+// reason (x_max_length|queue_closed|unresolved). Unroutable is deliberately NOT re-counted
 // here; amqp_messages_unroutable_total carries that signal.
 func (c *Collector) RecordPublishRefused(reason string) {
 	c.PublishRefusedTotal.WithLabelValues(reason).Inc()
@@ -101,7 +101,7 @@ func (c *Collector) RecordDeliveriesDropped(reason string, n int) {
 // RecordReaderPaused counts one reader park on the frame-budget hand-off.
 func (c *Collector) RecordReaderPaused() { c.ReaderPausedTotal.Inc() }
 
-// --- Connections / shutdown / alarms / panics (spec 06 §3.5) ---
+// --- Connections / shutdown / alarms / panics ---
 
 // RecordConnectionClosedByCause counts one connection close by bounded cause.
 func (c *Collector) RecordConnectionClosedByCause(cause string) {
@@ -135,7 +135,7 @@ func (c *Collector) RecordPanic(component string) {
 	c.PanicsTotal.WithLabelValues(component).Inc()
 }
 
-// --- live gauge binders (spec 06 §3.4/§3.5) ---
+// --- live gauge binders ---
 
 // BindDepthGateStats binds the accessor the amqp_depth_gated_current gauge
 // reads at scrape time. Called once by the server builder.

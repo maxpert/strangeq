@@ -15,15 +15,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestAppendMessageRecord_BackpatchOffsets is STAGE A test A2. It packs several
-// records into one shared buffer and then INDEPENDENTLY parses the [CRC][length]
-// framing of a NON-first record at its own start offset, asserting the length
-// equals the record's data span and the CRC recomputes over exactly that span.
-// This is the surgical guard for the classic in-place hazard: backpatching the
-// CRC/length at absolute offsets (buf[0:4]/buf[4:8], CRC over buf[4:]) instead of
-// record-relative offsets (buf[recStart:...]) would leave every non-first
-// record's framing pointing at the wrong bytes — invisible to a fresh-buffer
-// test but fatal on the shared batch buffer.
+// TestAppendMessageRecord_BackpatchOffsets checks the CRC/length backpatch. It
+// packs several records into one shared buffer and then independently parses
+// the [CRC][length] framing of a non-first record at its own start offset,
+// asserting the length equals the record's data span and the CRC recomputes
+// over exactly that span. This is the guard for the classic in-place hazard:
+// backpatching the CRC/length at absolute offsets (buf[0:4]/buf[4:8], CRC over
+// buf[4:]) instead of record-relative offsets (buf[recStart:...]) would leave
+// every non-first record's framing pointing at the wrong bytes, invisible to a
+// fresh-buffer test but fatal on the shared batch buffer.
 func TestAppendMessageRecord_BackpatchOffsets(t *testing.T) {
 	msgs := []*protocol.Message{
 		{RoutingKey: "first", Body: []byte("alpha"), DeliveryMode: 2},
@@ -62,12 +62,12 @@ func TestAppendMessageRecord_BackpatchOffsets(t *testing.T) {
 	}
 }
 
-// TestWriteAsync_DurabilityBarrierOrdering is STAGE A test A5. With the group-
-// commit fsync gated open, it asserts that NO completion fires and NO record is
-// readable until the barrier is released — i.e. the buffer-reuse refactor did not
-// move completion/index-update ahead of the fsync — and that once released the
-// completions fire in enqueue order. This is the ordering half of the A1 proof
-// (persist ⇒ fsynced ⇒ observable), independent of the byte-identity half.
+// TestWriteAsync_DurabilityBarrierOrdering checks that, with the group-commit
+// fsync gated open, no completion fires and no record is readable until the
+// barrier is released, i.e. buffer reuse does not move completion or the index
+// update ahead of the fsync. Once released the completions fire in enqueue
+// order (persist, then fsynced, then observable). This is independent of the
+// byte-identity check.
 func TestWriteAsync_DurabilityBarrierOrdering(t *testing.T) {
 	release := make(chan struct{})
 	var releaseOnce sync.Once
@@ -135,25 +135,25 @@ func TestWriteAsync_DurabilityBarrierOrdering(t *testing.T) {
 	}
 }
 
-// Regression tests for the group-commit lone-writer stall.
+// Tests for the group-commit lone-writer stall.
 //
-// batchWriterLoop used to hold a sub-BatchSize batch until the BatchTimeout
-// ticker fired: a lone synchronous writer paid the full BatchTimeout on every
-// WALManager.Write. With the default 10ms timeout that capped a single
-// publisher at ~100 durable (or spilled-transient) writes per second, which
-// presents as a publisher wedge once a queue ring crosses the spill threshold
-// (see TestStorageEngine_SpillPathNotBatchTimeoutBound below).
+// batchWriterLoop must not hold a sub-BatchSize batch until the BatchTimeout
+// ticker fires. If it did, a lone synchronous writer would pay the full
+// BatchTimeout on every WALManager.Write. With the default 10ms timeout that
+// would cap a single publisher at ~100 durable (or spilled-transient) writes
+// per second, which presents as a publisher wedge once a queue ring crosses the
+// spill threshold (see TestStorageEngine_SpillPathNotBatchTimeoutBound below).
 //
-// The tests use a deliberately huge BatchTimeout so that the pre-fix behavior
-// trips the watchdog deterministically, while the fixed drain-then-flush group
-// commit completes in milliseconds.
+// The tests use a deliberately huge BatchTimeout so that a writer that waits
+// for the ticker trips the watchdog deterministically, while the
+// drain-then-flush group commit completes in milliseconds.
 
 // TestWALWrite_LoneWriterNotBatchTimeoutBound asserts that a single
 // synchronous writer is flushed as soon as the batch writer is idle, instead
 // of waiting out the group-commit BatchTimeout ticker.
 func TestWALWrite_LoneWriterNotBatchTimeoutBound(t *testing.T) {
 	cfg := DefaultWALConfig()
-	cfg.BatchTimeout = 2 * time.Second // pre-fix: EVERY lone write stalls this long
+	cfg.BatchTimeout = 2 * time.Second // a writer that waited for the ticker would stall this long on every write
 
 	wm, err := NewWALManagerWithConfig(t.TempDir(), cfg)
 	if err != nil {
@@ -195,16 +195,16 @@ func TestWALWrite_LoneWriterNotBatchTimeoutBound(t *testing.T) {
 	}
 }
 
-// TestStorageEngine_SpillPathNotBatchTimeoutBound reproduces the
-// publisher-wedge shape end to end at the storage level: a fast transient
-// publisher whose queue ring crosses the spill threshold enters the WAL spill
-// path (StorageEngine.StoreMessage -> WALManager.Write) and, pre-fix,
-// stalls for a full BatchTimeout per message.
+// TestStorageEngine_SpillPathNotBatchTimeoutBound covers the publisher-wedge
+// shape end to end at the storage level: a fast transient publisher whose
+// queue ring crosses the spill threshold enters the WAL spill path
+// (StorageEngine.StoreMessage -> WALManager.Write), which must not stall for a
+// full BatchTimeout per message.
 func TestStorageEngine_SpillPathNotBatchTimeoutBound(t *testing.T) {
 	ec := interfaces.EngineConfig{
 		MaxQueueBacklog:   819,
 		WALBatchSize:      1000,
-		WALBatchTimeoutMS: 1000, // pre-fix: 1s per spilled message
+		WALBatchTimeoutMS: 1000, // 1s per spilled message if the writer waited for the ticker
 	}
 	ds, err := NewStorageEngineWithConfig(t.TempDir(), ec)
 	if err != nil {
@@ -214,7 +214,7 @@ func TestStorageEngine_SpillPathNotBatchTimeoutBound(t *testing.T) {
 
 	// 850 transient publishes with no consumer: the ring count crosses the
 	// spill threshold at 820, so ~30 messages take the WAL spill path.
-	// Pre-fix that is ~30s; the 5s watchdog trips long before that.
+	// Waiting out the ticker would take ~30s; the 5s watchdog trips long before that.
 	const total = 850
 	done := make(chan error, 1)
 	go func() {
@@ -240,6 +240,6 @@ func TestStorageEngine_SpillPathNotBatchTimeoutBound(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("transient publisher wedged in the WAL spill path: 850 stores (~30 spilled) " +
-			"still not done after 5s — each spill write is waiting out the group-commit BatchTimeout")
+			"still not done after 5s; each spill write is waiting out the group-commit BatchTimeout")
 	}
 }

@@ -2,25 +2,25 @@ package broker
 
 import "errors"
 
-// SQ-11 — queue length / byte limits (x-max-length, x-max-length-bytes) with
+// Queue length / byte limits (x-max-length, x-max-length-bytes) with
 // x-overflow = drop-head (default) or reject-publish.
 //
-// Enforcement is on the READY set only (WaitingCount / ReadyBytes), matching
+// Enforcement is on the ready set only (WaitingCount / ReadyBytes), matching
 // RabbitMQ, which counts ready messages and ignores delivered-unacknowledged
-// ones. The ready-bytes counter (QueueState.readyBytes, a W1 atomic) is
-// maintained ONLY for queues whose policy sets x-max-length-bytes, so a queue
+// ones. The ready-bytes counter (QueueState.readyBytes, an atomic) is
+// maintained only for queues whose policy sets x-max-length-bytes, so a queue
 // without a byte limit pays nothing beyond a single policy load + a not-taken
 // branch. The counter mirrors `waiting` exactly: it is added/subtracted at the
 // same transitions (enqueue, claim, requeue, evict), guaranteeing the byte check
 // and the count check see a consistent ready set.
 //
-// Evicted (drop-head) messages dead-letter through the frozen W3 seam with
-// reason=maxlen. A reject-publish refusal does NOT dead-letter the incoming
+// Evicted (drop-head) messages dead-letter through the frozen dead-letter seam with
+// reason=maxlen. A reject-publish refusal does not dead-letter the incoming
 // message (RabbitMQ parity).
 
 // ErrMaxLengthExceeded is returned by PublishMessage when a target queue's
 // x-overflow=reject-publish policy refuses the incoming message because the
-// queue is AT OR OVER its x-max-length / x-max-length-bytes limit. The server
+// queue is at or over its x-max-length / x-max-length-bytes limit. The server
 // layer turns it into a publisher-confirm basic.nack (via
 // protocol.Channel.SettleConfirmNack), a basic.return on a mandatory publish, or
 // a silent drop otherwise.
@@ -31,14 +31,14 @@ var ErrMaxLengthExceeded = errors.New("max-length exceeded (reject-publish)")
 // few evictions per publish.
 const maxDropHeadEvictionsPerPublish = 1 << 20
 
-// maxLenRejectsPublish reports whether a reject-publish queue is AT OR OVER its
-// limit BEFORE adding the incoming message (spec W5 criterion 1): reject iff
-// WaitingCount() >= MaxLength OR ReadyBytes() >= MaxLengthBytes. This is NOT a
+// maxLenRejectsPublish reports whether a reject-publish queue is at or over its
+// limit before adding the incoming message: reject iff
+// WaitingCount() >= MaxLength or ReadyBytes() >= MaxLengthBytes. This is not a
 // would-exceed test, so a single body larger than the byte limit is accepted
 // into an empty queue. The caller has already loaded p (non-nil) and confirmed
 // Overflow == OverflowRejectPublish.
 //
-// WS-D §7: the counts include pending RESERVATIONS (admitted-but-not-yet-
+// The counts include pending reservations (admitted-but-not-yet-
 // counted copies), so a publisher admitted behind a gated/out-of-order
 // completion is still seen by every later admission.
 func maxLenRejectsPublish(qs *QueueState, p *QueuePolicy) bool {
@@ -52,9 +52,9 @@ func maxLenRejectsPublish(qs *QueueState, p *QueuePolicy) bool {
 }
 
 // admitRejectPublish atomically checks the reject-publish limit (counting
-// reservations) and, if admitted, mints the tag WITH a reservation of
-// (1 message, bytes). maxLenMu is held ONLY for check+reserve (O(1), never
-// across I/O). A later FrontierComplete(tag, false) — store/enqueue failure —
+// reservations) and, if admitted, mints the tag with a reservation of
+// (1 message, bytes). maxLenMu is held only for check+reserve (O(1), never
+// across I/O). A later FrontierComplete(tag, false) after a store/enqueue failure
 // pops the tag and releases its reservation.
 func admitRejectPublish(qs *QueueState, p *QueuePolicy, bodyLen int) (tag uint64, admitted bool) {
 	var bytes int64
@@ -71,7 +71,7 @@ func admitRejectPublish(qs *QueueState, p *QueuePolicy, bodyLen int) (tag uint64
 
 // dropHeadTrim evicts the globally-oldest ready messages (requeue ring first,
 // then tail cursor) until the queue is back within its x-max-length /
-// x-max-length-bytes limits, dead-lettering each (reason=maxlen). It runs AFTER
+// x-max-length-bytes limits, dead-lettering each (reason=maxlen). It runs after
 // the triggering publish has been enqueued, so the just-published newest message
 // sits at the tail end and is evicted last; an older requeued message is always
 // evicted first. For x-max-length-bytes it keeps at least one ready message so a
@@ -90,10 +90,10 @@ func (b *StorageBroker) dropHeadTrim(qs *QueueState, queueName string, policy *Q
 	}
 }
 
-// dropHeadEvictOne evicts a single globally-oldest REAL ready message and
+// dropHeadEvictOne evicts a single globally-oldest real ready message and
 // returns true, or false when the queue has no ready message left to evict. Gap
-// tags (never stored / already acked — a fresh queue's cursor starts below the
-// first real tag) are skipped WITHOUT counting an eviction and WITHOUT touching
+// tags (never stored / already acked; a fresh queue's cursor starts below the
+// first real tag) are skipped without counting an eviction and without touching
 // `waiting`, exactly mirroring the deliver/basic.get gap path, so a gap can never
 // masquerade as a dropped message. A real message is dead-lettered (reason=maxlen)
 // when a DLX is configured, dropped from storage, byte-accounted, and settled via
@@ -104,28 +104,28 @@ func (b *StorageBroker) dropHeadEvictOne(qs *QueueState, queueName string, polic
 		if !ok {
 			return false
 		}
-		// Read the body BEFORE deleting, for dead-lettering + byte accounting.
-		// A PEEK, NOT A DELIVERY: the message is being EVICTED, so the read
+		// Read the body before deleting, for dead-lettering + byte accounting.
+		// A peek, not a delivery: the message is being evicted, so the read
 		// must not admit it into the hot cache.
 		msg, err := b.storage.GetMessage(queueName, tag)
 		if err != nil || msg == nil {
-			// Gap tag: advance the depth frontier and keep looking — it was
+			// Gap tag: advance the depth frontier and keep looking: it was
 			// never a ready message, so it must not count toward the limit.
 			qs.GapSkipAdvance(tag)
 			continue
 		}
 		bodyLen := int64(len(msg.Body))
 		if policy.HasDeadLetterExchange {
-			// maxlen-evicted messages dead-letter through the frozen W3 seam.
+			// maxlen-evicted messages dead-letter through the frozen dead-letter seam.
 			// deadLetter never touches the live pointer and returns nil on drop.
 			_ = b.deadLetter(policy, queueName, msg, DeadLetterMaxLen)
 		}
 		// Gate the depth accounting on winning the ring removal so it reconciles
-		// with the SQ-9 reaper (see the queue_reaper.go linearization note): on a
-		// consumer-less queue with BOTH x-message-ttl and drop-head, the reaper and
+		// with the TTL reaper (see the queue_reaper.go linearization note): on a
+		// consumer-less queue with both x-message-ttl and drop-head, the reaper and
 		// this eviction can select the same tag. Exactly one wins deleteIfPresent
 		// and decrements depth; the loser advances the frontier (GapSkipAdvance) and
-		// tries the next oldest — never a double `waiting` decrement that
+		// tries the next oldest, never a double `waiting` decrement that
 		// under-counts the ready set and lets depth exceed x-max-length. For a
 		// no-TTL drop-head queue (the common case) deleteIfPresent always wins, so
 		// this path stays allocation/latency-equivalent to an unconditional delete.
@@ -157,9 +157,9 @@ func addReadyBytesOnEnqueue(qs *QueueState, p *QueuePolicy, bodyLen int) {
 }
 
 // subReadyBytesOnClaim subtracts body bytes from the ready-bytes counter when
-// the queue enforces x-max-length-bytes. Called at EVERY ready-set removal site —
-// consumer delivery, manual-ack and no-ack basic.get, and the SQ-9 TTL-expiry
-// drops (delivery/get head-check and reaper) — alongside the `waiting` decrement,
+// the queue enforces x-max-length-bytes. Called at every ready-set removal site:
+// consumer delivery, manual-ack and no-ack basic.get, and the TTL-expiry
+// drops (delivery/get head-check and reaper), alongside the `waiting` decrement,
 // so the byte counter tracks exactly the ready set and never drifts. p may be nil
 // (per-message TTL with no queue policy): the guard handles it.
 func subReadyBytesOnClaim(qs *QueueState, p *QueuePolicy, bodyLen int) {
@@ -171,14 +171,14 @@ func subReadyBytesOnClaim(qs *QueueState, p *QueuePolicy, bodyLen int) {
 // restoreReadyBytesOnRequeue adds a requeued message's bytes back to the
 // ready-bytes counter when the queue enforces x-max-length-bytes. Cold path
 // (nack/reject requeue, consumer-cancel drain, basic.get requeue): the message
-// is still in storage, so its body is read directly — no per-delivery persisted
+// is still in storage, so its body is read directly, with no per-delivery persisted
 // size, which keeps the delivery hot path free of any storage-codec change.
 func (b *StorageBroker) restoreReadyBytesOnRequeue(qs *QueueState, queueName string, tag uint64) {
 	p := qs.Policy()
 	if p == nil || !p.HasMaxLengthBytes {
 		return
 	}
-	// A PEEK, NOT A DELIVERY: this is a byte-accounting read of a requeued
+	// A peek, not a delivery: this is a byte-accounting read of a requeued
 	// message, not a hand-off to a consumer, so it must not admit.
 	if msg, err := b.storage.GetMessage(queueName, tag); err == nil && msg != nil {
 		qs.AddReadyBytes(int64(len(msg.Body)))

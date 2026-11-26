@@ -43,7 +43,7 @@ func TestBasicPublishConsume(t *testing.T) {
 	)
 	require.NoError(t, err, "Should declare queue")
 
-	// Consume the message FIRST to ensure we're ready to receive
+	// Consume the message first to ensure we're ready to receive
 	msgs, err := channel.Consume(
 		queue.Name, // queue
 		"",         // consumer
@@ -106,7 +106,7 @@ func TestManualAcknowledgment(t *testing.T) {
 	)
 	require.NoError(t, err, "Should declare queue")
 
-	// Consume the message with manual acknowledgment FIRST
+	// Consume the message with manual acknowledgment first
 	msgs, err := channel.Consume(
 		queue.Name, // queue
 		"",         // consumer
@@ -173,7 +173,7 @@ func TestMessageRejection(t *testing.T) {
 	)
 	require.NoError(t, err, "Should declare queue")
 
-	// Consume the message with manual acknowledgment FIRST
+	// Consume the message with manual acknowledgment first
 	msgs, err := channel.Consume(
 		queue.Name, // queue
 		"",         // consumer
@@ -245,7 +245,7 @@ func TestMultipleConsumers(t *testing.T) {
 	)
 	require.NoError(t, err, "Should declare queue")
 
-	// Start two consumers FIRST
+	// Start two consumers first
 	msgs1, err := channel1.Consume(
 		queue.Name,   // queue
 		"consumer-1", // consumer
@@ -349,7 +349,7 @@ func TestNegativeAcknowledgment(t *testing.T) {
 	)
 	require.NoError(t, err, "Should declare queue")
 
-	// Consume the message with manual acknowledgment FIRST
+	// Consume the message with manual acknowledgment first
 	msgs, err := channel.Consume(
 		queue.Name, // queue
 		"",         // consumer
@@ -391,17 +391,17 @@ func TestNegativeAcknowledgment(t *testing.T) {
 }
 
 // ============================================================================
-// STAGE B — single-frame content-body DONATION on the receive path.
+// Single-frame content-body donation on the receive path.
 //
-// When a message body arrives in exactly ONE content-body frame, the server
+// When a message body arrives in exactly one content-body frame, the server
 // donates the freshly-read frame payload directly to message.Body (zero copy)
 // instead of copying it into a pre-allocated buffer. Multi-frame bodies keep the
-// make+append assemble path. Donation is a behaviour-PRESERVING optimization, so
+// make+append assemble path. Donation preserves behaviour, so
 // these are correctness/regression guards: every delivered (and recovered) body
 // must remain bit-identical whether it took the single-frame donation branch or
 // the multi-frame assemble branch, and no subsequent publish may corrupt an
 // in-flight donated body (the PutFrame/PutPendingMessage nil-never-recycle
-// contract). They must stay green across the donation change.
+// contract).
 // ============================================================================
 
 var stageBPortCounter atomic.Int64
@@ -433,12 +433,12 @@ func stageBServer(t *testing.T, dir string) (*server.Server, string) {
 	return srv, fmt.Sprintf("amqp://guest:guest@%s/", addr)
 }
 
-// TestStageB_DonationFrameBoundaries publishes bodies straddling the single-vs-
-// multi frame boundary, transient AND durable, and asserts each delivered body
+// TestBodyDonation_FrameBoundaries publishes bodies straddling the single-vs-
+// multi frame boundary, transient and durable, and asserts each delivered body
 // is bit-identical. With the default negotiated frame-max (131072), bodies up to
 // 131064 arrive in one frame (donation branch) and larger bodies split into
 // several frames (assemble branch), so the table exercises both branches.
-func TestStageB_DonationFrameBoundaries(t *testing.T) {
+func TestBodyDonation_FrameBoundaries(t *testing.T) {
 	_, uri := stageBServer(t, t.TempDir())
 
 	conn, err := amqp.Dial(uri)
@@ -484,12 +484,12 @@ func TestStageB_DonationFrameBoundaries(t *testing.T) {
 	}
 }
 
-// TestStageB_MultiFrameSmallFrameMax forces the multi-frame assemble fall-through
+// TestBodyDonation_MultiFrameSmallFrameMax forces the multi-frame assemble fall-through
 // by negotiating a small frame-max (4096) so a 64KB body arrives as ~17 body
-// frames — the donation gate is false on every frame — and asserts the assembled
+// frames (the donation gate is false on every frame), and asserts the assembled
 // (and, for the durable case, recovered) body stays bit-identical. This is the
-// path donation does NOT cover.
-func TestStageB_MultiFrameSmallFrameMax(t *testing.T) {
+// path donation does not cover.
+func TestBodyDonation_MultiFrameSmallFrameMax(t *testing.T) {
 	_, uri := stageBServer(t, t.TempDir())
 
 	conn, err := amqp.DialConfig(uri, amqp.Config{FrameSize: 4096})
@@ -527,13 +527,13 @@ func TestStageB_MultiFrameSmallFrameMax(t *testing.T) {
 	}
 }
 
-// TestStageB_DurableRecoveryBitIdentity publishes durable bodies (single- and
-// multi-frame) with publisher confirms, restarts the server against the SAME
+// TestBodyDonation_DurableRecoveryBitIdentity publishes durable bodies (single- and
+// multi-frame) with publisher confirms, restarts the server against the same
 // data directory, and asserts every recovered body is bit-identical. This proves
 // a donated single-frame body survives the full receive -> WAL -> crash-recovery
 // path unchanged (the donated buffer is the live message body, retained until
 // ack, so the async WAL flush copies the correct bytes).
-func TestStageB_DurableRecoveryBitIdentity(t *testing.T) {
+func TestBodyDonation_DurableRecoveryBitIdentity(t *testing.T) {
 	dir := t.TempDir()
 	srv1, uri := stageBServer(t, dir)
 
@@ -617,19 +617,19 @@ func stageBSelfDescribingBody(seq uint64, n int) []byte {
 	return b
 }
 
-// TestStageB_ConcurrentNoCorruption drives several concurrent publishers, each
+// TestBodyDonation_ConcurrentNoCorruption drives several concurrent publishers, each
 // interleaving single-frame (donated) and multi-frame (assembled) bodies of
 // distinct, self-describing content, and asserts every delivered body is
-// bit-identical to what was published — zero cross-message corruption. Run under
+// bit-identical to what was published (zero cross-message corruption). Run under
 // -race it proves the receive reader always allocates a fresh payload and that
 // donation never aliases a reused buffer across concurrent messages.
 //
-// Each producer uses its OWN queue and consumer. This deliberately isolates the
-// per-queue delivery path so the test measures exactly the shared RECEIVE path
+// Each producer uses its own queue and consumer. This deliberately isolates the
+// per-queue delivery path so the test measures exactly the shared receive path
 // (concurrent readFrames across connections + the global frame pool) that
 // donation touches, without coupling to the unrelated multi-producer/single-queue
 // delivery ordering machinery.
-func TestStageB_ConcurrentNoCorruption(t *testing.T) {
+func TestBodyDonation_ConcurrentNoCorruption(t *testing.T) {
 	_, uri := stageBServer(t, t.TempDir())
 
 	const producers = 6
@@ -743,13 +743,13 @@ func TestStageB_ConcurrentNoCorruption(t *testing.T) {
 		"no delivered body may be corrupted (donation must never alias a reused buffer)")
 }
 
-// TestStageB_NoRecycleAfterDonation publishes one large message, leaves it queued
-// (no consumer yet), then churns many subsequent publishes of DIFFERENT content
+// TestBodyDonation_NoRecycleAfterDonation publishes one large message, leaves it queued
+// (no consumer yet), then churns many subsequent publishes of different content
 // through the same receive path, and finally consumes everything asserting the
 // first message's body is unchanged. This guards the invariant that PutFrame and
-// PutPendingMessage only NIL the donated buffer's reference — they never recycle
-// the backing array — so a later publish can never overwrite an in-flight body.
-func TestStageB_NoRecycleAfterDonation(t *testing.T) {
+// PutPendingMessage only nil the donated buffer's reference and never recycle
+// the backing array, so a later publish can never overwrite an in-flight body.
+func TestBodyDonation_NoRecycleAfterDonation(t *testing.T) {
 	_, uri := stageBServer(t, t.TempDir())
 
 	conn, err := amqp.Dial(uri)

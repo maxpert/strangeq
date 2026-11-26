@@ -6,7 +6,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Bug#3 FIX B — basic.get-ok message-count must report the READY-remaining count
+// basic.get-ok message-count must report the ready-remaining count
 // (excluding delivered-but-unacked messages), symmetric with the queue.declare-ok
 // ready-count fix and matching RabbitMQ's "messages remaining" semantics. The
 // storage ring count (ready+unacked) over-reports when unacked deliveries are
@@ -37,9 +37,9 @@ func TestGetOk_RemainingIsReadyRemaining(t *testing.T) {
 	}
 }
 
-// TestGetOk_RemainingExcludesUnacked verifies the fix: an outstanding unacked
-// basic.get delivery must NOT inflate a later get's message-count. The storage
-// ring still holds the unacked message, so the old ring-count path over-reported.
+// TestGetOk_RemainingExcludesUnacked checks that an outstanding unacked
+// basic.get delivery does not inflate a later get's message-count, even though
+// the storage ring still holds the unacked message.
 func TestGetOk_RemainingExcludesUnacked(t *testing.T) {
 	b, cleanup := createTestBroker(t)
 	defer cleanup()
@@ -58,7 +58,7 @@ func TestGetOk_RemainingExcludesUnacked(t *testing.T) {
 
 	// Second get: two messages are still in the storage ring (m0 unacked + m2
 	// ready) plus the one being returned (m1). The ready-remaining count is 1
-	// (only m2), NOT 2 (which the ready+unacked ring count would report).
+	// (only m2), not 2 (which the ready+unacked ring count would report).
 	_, _, remaining1, err := b.GetMessageForGet("q", false)
 	require.NoError(t, err)
 	require.Equal(t, uint32(1), remaining1,

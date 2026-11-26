@@ -10,6 +10,9 @@ import (
 type journalAppendIndex struct {
 	shadow journalGroupNode
 	bytes  int64
+	// compactions counts applied snapshot records and installs; the forced-seal
+	// trigger watches it for owner changes the shadow groups already hold.
+	compactions uint64
 }
 
 type journalSealedIndex struct {
@@ -40,11 +43,17 @@ func newJournalAppendIndex(groups map[uint64]*journalGroupState) (*journalAppend
 }
 
 func (i *journalAppendIndex) append(group uint64, delta journalGroupDelta) error {
+	if delta.kind == journalGroupBody {
+		return nil // Raw body bytes change no group state.
+	}
 	if prior := i.shadow.groups[group]; prior != nil {
 		i.bytes -= journalCheckpointGroupBytes(prior)
 	}
 	if err := i.shadow.replayDelta(group, delta); err != nil {
 		return err
+	}
+	if delta.kind == journalGroupSnap || delta.snapshot.metadata != nil {
+		i.compactions++
 	}
 	state := i.shadow.groups[group]
 	i.bytes += journalCheckpointGroupBytes(state)

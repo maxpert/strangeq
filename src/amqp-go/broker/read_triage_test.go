@@ -1,17 +1,17 @@
 package broker
 
-// THE BROKER'S READ TRIAGE: A DELIVERY ADMITS, A PROBE DOES NOT.
+// The broker's read triage: a delivery admits, a probe does not.
 //
-// The hot cache's write-through admission is attributable to a CONSUMER
-// DELIVERY. Every read of a message is one of two things:
+// The hot cache's write-through admission is attributable to a consumer
+// delivery. Every read of a message is one of two things:
 //
-//   - a DELIVERY: the message is being handed to a consumer, so it IS in the
+//   - a delivery: the message is being handed to a consumer, so it is in the
 //     consumer's working set, and the read admits it into the hot cache;
-//   - a PEEK: a probe (the TTL reaper), an existence check (the purge, the
+//   - a peek: a probe (the TTL reaper), an existence check (the purge, the
 //     drop-head eviction, the recovery byte accounting) or a dead-letter
-//     read. Nothing asked for that message, so the read must NOT admit it:
+//     read. Nothing asked for that message, so the read must not admit it:
 //     admitting would fill the cache with messages nobody is reading and
-//     inflate the queue's REPORTED MESSAGE COUNT.
+//     inflate the queue's reported message count.
 //
 // The fixture below counts the two reads, so the triage is observable rather
 // than asserted by inspection.
@@ -27,7 +27,7 @@ import (
 	"github.com/maxpert/amqp-go/storage"
 )
 
-// readTriageStorage counts the two reads. It embeds the CONCRETE storage so
+// readTriageStorage counts the two reads. It embeds the concrete storage so
 // the broker's optional-interface assertions (ringDeleterDetailed and
 // friends) still resolve against it.
 type readTriageStorage struct {
@@ -78,8 +78,8 @@ func newReadTriageBroker(t *testing.T) (*StorageBroker, *readTriageStorage, func
 	return b, fake, cleanup
 }
 
-// TestReadTriage_ConsumerDeliveryUsesTheAdmittingRead: a consumer delivery
-// reads through the ADMITTING read. The message it hands out is in the
+// TestReadTriage_ConsumerDeliveryUsesTheAdmittingRead checks that a consumer
+// delivery reads through the admitting read. The message it hands out is in the
 // consumer's working set, so the read admits it.
 func TestReadTriage_ConsumerDeliveryUsesTheAdmittingRead(t *testing.T) {
 	b, fake, cleanup := newReadTriageBroker(t)
@@ -95,7 +95,7 @@ func TestReadTriage_ConsumerDeliveryUsesTheAdmittingRead(t *testing.T) {
 	require.Equal(t, 0, deliveries, "no delivery has happened yet")
 	require.Equal(t, 0, peeks, "nothing has read the message yet")
 
-	// A basic.get IS a delivery.
+	// A basic.get is a delivery.
 	got, _, _, err := b.GetMessageForGet("triage-q", true)
 	require.NoError(t, err)
 	require.NotNil(t, got)
@@ -105,11 +105,11 @@ func TestReadTriage_ConsumerDeliveryUsesTheAdmittingRead(t *testing.T) {
 	require.Equal(t, 0, peeks, "a consumer delivery must not use the peek read")
 }
 
-// TestReadTriage_ReaperProbeUsesTheNonAdmittingRead: the TTL reaper's sweep
-// probes every ready tag. It is a PROBE, so it must use the non-admitting
-// read: it walks the whole ready set on every sweep, and an admitting probe
-// would fill the hot cache with messages that are about to be expired and
-// inflate the count the broker reports for the queue.
+// TestReadTriage_ReaperProbeUsesTheNonAdmittingRead checks that the TTL
+// reaper's sweep reads through the non-admitting read. The sweep is a probe: it
+// walks the whole ready set on every sweep, and an admitting probe would fill
+// the hot cache with messages that are about to be expired and inflate the
+// count the broker reports for the queue.
 func TestReadTriage_ReaperProbeUsesTheNonAdmittingRead(t *testing.T) {
 	b, fake, cleanup := newReadTriageBroker(t)
 	defer cleanup()
@@ -121,7 +121,7 @@ func TestReadTriage_ReaperProbeUsesTheNonAdmittingRead(t *testing.T) {
 
 	deliveriesBefore, peeksBefore := fake.counts()
 
-	// ONE sweep of the reaper, called directly so the fixture is
+	// One sweep of the reaper, called directly so the fixture is
 	// deterministic (no timer).
 	b.reapTTLSweep("reaper-probe-q", qs, qs.Policy(), b.ttlNowMillis())
 
@@ -132,14 +132,14 @@ func TestReadTriage_ReaperProbeUsesTheNonAdmittingRead(t *testing.T) {
 		"the reaper's sweep is a PROBE: it must not use the admitting read")
 }
 
-// TestReadTriage_PurgeExistenceCheckUsesTheNonAdmittingRead: the purge reads
-// a message only to learn its body length. It is an existence check, so it
-// must not admit.
+// TestReadTriage_PurgeExistenceCheckUsesTheNonAdmittingRead checks that purge
+// reads a message only to learn its body length. It is an existence check, so
+// it must not admit.
 func TestReadTriage_PurgeExistenceCheckUsesTheNonAdmittingRead(t *testing.T) {
 	b, fake, cleanup := newReadTriageBroker(t)
 	defer cleanup()
 
-	// The purge reads the body ONLY for the byte accounting, so the queue
+	// The purge reads the body only for the byte accounting, so the queue
 	// must enforce x-max-length-bytes.
 	_, err := b.DeclareQueue("purge-probe-q", false, false, false, map[string]interface{}{
 		"x-max-length-bytes": int64(1 << 20),
@@ -161,17 +161,17 @@ func TestReadTriage_PurgeExistenceCheckUsesTheNonAdmittingRead(t *testing.T) {
 		"the purge's existence check must not use the admitting read")
 }
 
-// TestReadTriage_SingleDeadLetterUsesTheNonAdmittingRead: the SINGLE
-// reject/nack dead-letter path reads the source message to republish it to
-// the dead-letter exchange.
+// TestReadTriage_SingleDeadLetterUsesTheNonAdmittingRead checks that the single
+// reject/nack dead-letter path reads the source message with the non-admitting
+// read before republishing it to the dead-letter exchange.
 //
-// It is a SETTLE, not a consumer delivery: the source message is removed
+// It is a settle, not a consumer delivery: the source message is removed
 // immediately afterwards, so admitting it would only churn the hot cache and
 // inflate the queue's reported message count with a message that is about to
-// be gone. The BATCH path already peeks (storage_broker.go,
+// be gone. The batch path already peeks (storage_broker.go,
 // discardNackedBatch); the single path must peek too.
 //
-// BOTH single arms are covered: basic.reject and basic.nack (multiple=false)
+// Both single arms are covered: basic.reject and basic.nack (multiple=false)
 // share the same dead-letter hand-off.
 func TestReadTriage_SingleDeadLetterUsesTheNonAdmittingRead(t *testing.T) {
 	arms := []struct {
@@ -213,14 +213,14 @@ func TestReadTriage_SingleDeadLetterUsesTheNonAdmittingRead(t *testing.T) {
 			require.NoError(t, b.PublishMessage("", "triage-src", msg))
 			d := recvDeliveries(t, c, 1)[0]
 
-			// The delivery that reached the consumer is the ONE admitting read.
+			// The delivery that reached the consumer is the one admitting read.
 			deliveriesBefore, peeksBefore := fake.counts()
 			require.Equal(t, 1, deliveriesBefore,
 				"the consumer delivery must be the one admitting read")
 			require.Equal(t, 0, peeksBefore,
 				"the consumer delivery must not use the peek read")
 
-			// THE SINGLE DISCARD (requeue=false): the dead-letter hand-off.
+			// The single discard (requeue=false): the dead-letter hand-off.
 			require.NoError(t, arm.discard(b, d.DeliveryTag))
 
 			deliveriesAfter, peeksAfter := fake.counts()

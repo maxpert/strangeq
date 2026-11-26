@@ -3,8 +3,10 @@ package server
 import (
 	"cmp"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"math/bits"
 	"slices"
 	"sync"
@@ -12,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/maxpert/amqp-go/broker"
+	"github.com/maxpert/amqp-go/internal/clusterpayload"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/internal/clusterraft"
 	"github.com/maxpert/amqp-go/protocol"
@@ -21,14 +24,39 @@ import (
 const (
 	clusterDeadLetterScan           = 75 * time.Millisecond
 	clusterDeadLetterRetry          = 100 * time.Millisecond
+	clusterDeadLetterMaxBackoff     = 3200 * time.Millisecond
+	clusterDeadLetterRefSkip        = time.Second
+	clusterDeadLetterLendWindow     = time.Second
+	clusterDeadLetterLendSkipMin    = time.Second
+	clusterDeadLetterLendSkipMax    = 8 * time.Second
+	clusterDeadLetterCopyKeySkip    = 5 * time.Second
 	clusterDeadLetterDeadline       = 3 * time.Second
 	clusterDeadLetterRouteDeadline  = 400 * time.Millisecond
 	clusterDeadLetterLookupDeadline = 125 * time.Millisecond
 	clusterDeadLetterTargetDeadline = 750 * time.Millisecond
 	clusterDeadLetterSourceDeadline = 500 * time.Millisecond
-	clusterDeadLetterActivePages    = 8
-	clusterDeadLetterPayloadBudget  = 32 << 20
+	clusterDeadLetterActivePages    = 48
+	clusterDeadLetterPayloadBudget  = 96 << 20
+	clusterDeadLetterLiveWindow     = time.Second
+	// clusterDeadLetterLiveDepth bounds the ready and unacknowledged messages of
+	// a destination that still takes dead letters by reference. A deeper queue,
+	// or one without consumers, is a parking lot and takes copies, which leave
+	// no source extent pinned.
+	clusterDeadLetterLiveDepth = 4096
 )
+
+// clusterDeadLetterLendCapacityGrace is how long capacity refusals from a live
+// destination's shard are taken as the release outbox lagging, and retried,
+// before the shard is held and the lot takes copies.
+const clusterDeadLetterLendCapacityGrace = time.Second
+
+// clusterDeadLetterLanes is how many workers sweep one shard's dead letters at
+// once, each over the IDs of its own residue. A worker keeps one round in
+// flight, and a round waits for a source commit and then for the sends, so one
+// worker per shard fell behind the shard's rejecting consumers. The node's
+// active pages, one per running round, match its payload budget's count of
+// normal pages.
+const clusterDeadLetterLanes = 8
 
 type clusterLocalWorker interface {
 	WorkShard(string) uint64
@@ -66,32 +94,36 @@ func (b *ClusterBroker) runClusterDeadLetters(ctx context.Context) {
 	if !ok {
 		return
 	}
+	type laneKey struct{ shard, lane uint64 }
 	var workers sync.WaitGroup
 	var mu sync.Mutex
-	active := make(map[uint64]struct{})
+	active := make(map[laneKey]struct{})
 	pages := make(chan struct{}, clusterDeadLetterActivePages)
 	payload := semaphore.NewWeighted(clusterDeadLetterPayloadBudget)
 	ticker := time.NewTicker(clusterDeadLetterScan)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
 		for _, shard := range worker.LocalWorkShards(hasClusterDeadLetters) {
-			mu.Lock()
-			_, running := active[shard]
-			if !running {
-				active[shard] = struct{}{}
+			for lane := range uint64(clusterDeadLetterLanes) {
+				key := laneKey{shard, lane}
+				mu.Lock()
+				_, running := active[key]
+				if !running {
+					active[key] = struct{}{}
+				}
+				mu.Unlock()
+				if running {
+					continue
+				}
+				workers.Go(func() {
+					defer func() {
+						mu.Lock()
+						delete(active, key)
+						mu.Unlock()
+					}()
+					b.runClusterDeadLetterLane(ctx, worker, shard, lane, clusterDeadLetterLanes, pages, payload)
+				})
 			}
-			mu.Unlock()
-			if running {
-				continue
-			}
-			workers.Go(func() {
-				defer func() {
-					mu.Lock()
-					delete(active, shard)
-					mu.Unlock()
-				}()
-				b.runClusterDeadLetterShard(ctx, worker, shard, pages, payload)
-			})
 		}
 		select {
 		case <-ctx.Done():
@@ -102,6 +134,13 @@ func (b *ClusterBroker) runClusterDeadLetters(ctx context.Context) {
 }
 
 func (b *ClusterBroker) runClusterDeadLetterShard(ctx context.Context, worker clusterLocalWorker, shard uint64,
+	pages chan struct{}, payload *semaphore.Weighted) {
+	b.runClusterDeadLetterLane(ctx, worker, shard, 0, 1, pages, payload)
+}
+
+// runClusterDeadLetterLane works the shard's dead letters whose ID is lane
+// modulo lanes until none is left. No other lane ever sees them.
+func (b *ClusterBroker) runClusterDeadLetterLane(ctx context.Context, worker clusterLocalWorker, shard, lane, lanes uint64,
 	pages chan struct{}, payload *semaphore.Weighted) {
 	var cursor deadLetterCursor
 	for ctx.Err() == nil {
@@ -120,6 +159,8 @@ func (b *ClusterBroker) runClusterDeadLetterShard(ctx context.Context, worker cl
 		}
 		attempt, cancel := context.WithTimeout(ctx, clusterDeadLetterDeadline)
 		cursor.pageBytes = reserved
+		cursor.payload = payload
+		cursor.lane, cursor.lanes = lane, lanes
 		next, progressed := b.advanceClusterDeadLetter(attempt, worker, shard, cursor)
 		cancel()
 		payload.Release(int64(reserved))
@@ -132,8 +173,13 @@ func (b *ClusterBroker) runClusterDeadLetterShard(ctx context.Context, worker cl
 			return
 		}
 		cursor = next
-		if !progressed {
-			timer := time.NewTimer(clusterDeadLetterRetry)
+		wait := next.backoffWait
+		cursor.backoffWait = 0
+		if wait == 0 && !progressed {
+			wait = clusterDeadLetterRetry
+		}
+		if wait != 0 {
+			timer := time.NewTimer(wait)
 			select {
 			case <-ctx.Done():
 				timer.Stop()
@@ -150,6 +196,153 @@ type deadLetterCursor struct {
 	round     uint64
 	receipts  []clusterqueue.DeadLetterUpdate
 	pageBytes int
+	// lane and lanes pick the dead letters this cursor sweeps: those whose ID
+	// is lane modulo lanes. The lane loop sets them before each advance.
+	lane, lanes uint64
+	// pressureBackoff is the pause before the next round while every send of
+	// the last round was refused for journal pressure.
+	pressureBackoff time.Duration
+	// backoffWait is set only by the round that just failed and consumed by
+	// the shard loop.
+	backoffWait time.Duration
+	// refSkipUntil holds by-reference moves off after a kind 25 reply that
+	// applied nothing for lack of splice capacity.
+	refSkipUntil time.Time
+	// payload is the worker's byte budget. The shard loop sets it before each
+	// advance, and a round charges resolved borrowed bodies to it.
+	payload *semaphore.Weighted
+	// lendUntil arms the lend path for a target shard after a copy to it was
+	// refused for journal pressure.
+	lendUntil map[uint64]time.Time
+	// lendSkipUntil holds a target shard off after a kind 26 reply that
+	// applied nothing for a reason other than pressure. lendSkipFor is the
+	// length of its current hold, which doubles while the replies repeat.
+	lendSkipUntil map[uint64]time.Time
+	lendSkipFor   map[uint64]time.Duration
+	// lendCapacityRuns is the current run of capacity refusals from a target
+	// shard. An accepted record ends it, and so does a gap longer than the
+	// grace between two refusals.
+	lendCapacityRuns map[uint64]lendCapacityRun
+	// retryAfter and retryAt rewind the sweep to the first lend record that a
+	// capacity refusal left pending, once retryAt has passed.
+	retryAfter uint64
+	retryAt    time.Time
+	// copyKeySkipUntil holds a destination queue off keyed copies after it
+	// refused one as a whole command, which a shard below machine version 4
+	// does. It is per queue because a non-durable queue refuses them too.
+	copyKeySkipUntil map[string]time.Time
+}
+
+// deadLetterLiveness marks the destination queues whose last reply to any of
+// this node's workers showed consumers and a shallow depth. Their dead letters
+// move by reference: kind 25 on the source's shard, kind 26 on another. It
+// outlives a shard worker, which exits whenever its shard has nothing pending.
+type deadLetterLiveness struct {
+	mu    sync.Mutex
+	until map[string]time.Time
+}
+
+// live reports whether dead letters bound for queue move by reference.
+func (l *deadLetterLiveness) live(queue string, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	until, found := l.until[queue]
+	if found && !until.After(now) {
+		delete(l.until, queue)
+	}
+	return until.After(now)
+}
+
+// observe records what a destination's reply says about its consumers. A reply
+// without them, or with a deep queue, ends the live state. A failed send says
+// nothing and leaves it to expire.
+func (l *deadLetterLiveness) observe(queue string, reply clusterqueue.QueueResponse) {
+	info := reply.Queue
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if info.Consumers == 0 || info.Ready+info.Unacknowledged > clusterDeadLetterLiveDepth {
+		delete(l.until, queue)
+		return
+	}
+	if l.until == nil {
+		l.until = make(map[string]time.Time)
+	}
+	l.until[queue] = time.Now().Add(clusterDeadLetterLiveWindow)
+}
+
+func (c *deadLetterCursor) lending(shard uint64, now time.Time) bool {
+	return c.lendUntil[shard].After(now)
+}
+
+func (c *deadLetterCursor) lendSkipped(shard uint64, now time.Time) bool {
+	return c.lendSkipUntil[shard].After(now)
+}
+
+func (c *deadLetterCursor) armLend(shard uint64, now time.Time) {
+	if c.lendUntil == nil {
+		c.lendUntil = make(map[uint64]time.Time)
+	}
+	c.lendUntil[shard] = now.Add(clusterDeadLetterLendWindow)
+}
+
+// holdLend stops lending to shard for a second, then 2, 4 and 8 seconds while
+// its replies keep refusing.
+func (c *deadLetterCursor) holdLend(shard uint64, now time.Time) {
+	if c.lendSkipUntil == nil {
+		c.lendSkipUntil, c.lendSkipFor = make(map[uint64]time.Time), make(map[uint64]time.Duration)
+	}
+	hold := clusterDeadLetterLendSkipMin
+	if last := c.lendSkipFor[shard]; last != 0 {
+		hold = min(2*last, clusterDeadLetterLendSkipMax)
+	}
+	c.lendSkipFor[shard] = hold
+	c.lendSkipUntil[shard] = now.Add(hold)
+}
+
+// copyKeysSkipped reports whether copies to queue go untagged, and forgets a
+// hold that has run out.
+func (c *deadLetterCursor) copyKeysSkipped(queue string, now time.Time) bool {
+	until, held := c.copyKeySkipUntil[queue]
+	if held && !until.After(now) {
+		delete(c.copyKeySkipUntil, queue)
+		return false
+	}
+	return held
+}
+
+func (c *deadLetterCursor) skipCopyKeys(queue string, now time.Time) {
+	if c.copyKeySkipUntil == nil {
+		c.copyKeySkipUntil = make(map[string]time.Time)
+	}
+	c.copyKeySkipUntil[queue] = now.Add(clusterDeadLetterCopyKeySkip)
+}
+
+// lendCapacityParked records a capacity refusal from shard and reports whether
+// the run of refusals has lasted the grace period without a record accepted. A
+// refusal that comes more than the grace after the last one starts a new run.
+func (c *deadLetterCursor) lendCapacityParked(shard uint64, now time.Time) bool {
+	run, running := c.lendCapacityRuns[shard]
+	if !running || now.Sub(run.last) > clusterDeadLetterLendCapacityGrace {
+		run.since = now
+	}
+	run.last = now
+	if c.lendCapacityRuns == nil {
+		c.lendCapacityRuns = make(map[uint64]lendCapacityRun)
+	}
+	c.lendCapacityRuns[shard] = run
+	return now.Sub(run.since) >= clusterDeadLetterLendCapacityGrace
+}
+
+// lendCapacityRun spans the capacity refusals from one shard that follow each
+// other: since is the first, last the latest.
+type lendCapacityRun struct{ since, last time.Time }
+
+// releaseLendHold forgets the hold and the refusal run of shard after a record
+// was accepted.
+func (c *deadLetterCursor) releaseLendHold(shard uint64) {
+	delete(c.lendSkipUntil, shard)
+	delete(c.lendSkipFor, shard)
+	delete(c.lendCapacityRuns, shard)
 }
 
 type deadLetterCandidate struct {
@@ -157,6 +350,19 @@ type deadLetterCandidate struct {
 	planIndex int
 	target    clusterTarget
 	record    clusterqueue.PublishRecord
+	// lend marks a kind 26 candidate: envelope is the borrowed envelope to
+	// send, and planIndex is the index of its own Lend update.
+	lend     bool
+	envelope []byte
+	// stored and header are set only when the shard accepts by-reference
+	// moves: the envelope the message holds now, and the header that
+	// replaces its header. A kind 25 record is built from them if the copy
+	// is refused under pressure.
+	stored, header []byte
+	// source is the page entry of a copy that a lend could replace under
+	// pressure: the shard lends and the entry isn't itself borrowed. It is read
+	// with header, which is set whenever source is.
+	source *clusterqueue.DeadLetterPageEntry
 }
 
 type deadLetterDestinationBatch struct {
@@ -166,6 +372,122 @@ type deadLetterDestinationBatch struct {
 	wireBytes int
 }
 
+type deadLetterLendBatch struct {
+	target    clusterTarget
+	envelopes [][]byte
+	ids       []uint64
+	wireBytes int
+}
+
+// deadLetterRound is what one advance learned about sending. Rounds run on one
+// goroutine, so it needs no lock.
+type deadLetterRound struct {
+	// refMoves is the shard's by-reference support, from the captured page.
+	refMoves     bool
+	copyKeys     bool
+	candidates   []deadLetterCandidate
+	byID         map[uint64]int
+	refFirst     bool
+	refSkipUntil time.Time
+	sends        int
+	pressure     int
+	// lends is the page's lend support. cursor holds the per-shard lend
+	// state, worker maps a destination to its shard, shard is the shard this
+	// round works for, and now is when the round began. armed reports that a
+	// refused copy opened a lend window that one of its messages can use.
+	lends  bool
+	cursor *deadLetterCursor
+	worker clusterLocalWorker
+	shard  uint64
+	now    time.Time
+	armed  bool
+	// retryFrom is the smallest dead letter ID whose lend a live destination's
+	// shard refused for capacity and that stays pending to be retried instead
+	// of held, or zero.
+	retryFrom uint64
+}
+
+// capacityRefused notes the lends of batch that the accepted bitmap left
+// refused for capacity, and counts them as retries.
+func (r *deadLetterRound) capacityRefused(b *ClusterBroker, batch deadLetterLendBatch, accepted uint64) {
+	for i, id := range batch.ids {
+		if accepted&(1<<i) != 0 {
+			continue
+		}
+		b.lendCapacityRetries.Add(1)
+		if r.retryFrom == 0 || id < r.retryFrom {
+			r.retryFrom = id
+		}
+	}
+}
+
+// index maps each candidate's dead letter ID to its place in candidates.
+func (r *deadLetterRound) index() map[uint64]int {
+	if r.byID == nil {
+		r.byID = make(map[uint64]int, len(r.candidates))
+		for i, candidate := range r.candidates {
+			r.byID[candidate.id] = i
+		}
+	}
+	return r.byID
+}
+
+// couldLend reports whether a lend would have taken one of the copies of
+// batch: its message isn't a borrowed source, and a borrowed envelope can name
+// its body.
+func (r *deadLetterRound) couldLend(batch deadLetterDestinationBatch) bool {
+	if !r.lends {
+		return false
+	}
+	byID := r.index()
+	for _, id := range batch.ids {
+		index, found := byID[id]
+		if !found || r.candidates[index].source == nil {
+			continue
+		}
+		candidate := r.candidates[index]
+		if _, ok := lendEnvelope(r.shard, *candidate.source, candidate.header, batch.target.Queue); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// refRecords builds the kind 25 records for a same-shard batch. It reports
+// false if any message lacks a source or has a malformed stored header, and
+// then the batch is not moved by reference.
+func (r *deadLetterRound) refRecords(batch deadLetterDestinationBatch) ([]clusterqueue.DeadLetterRefRecord, bool) {
+	byID := r.index()
+	records := make([]clusterqueue.DeadLetterRefRecord, len(batch.ids))
+	for i, id := range batch.ids {
+		index, found := byID[id]
+		if !found || len(r.candidates[index].stored) == 0 {
+			return nil, false
+		}
+		stored := r.candidates[index].stored
+		skip, err := clusterEnvelopeHeaderLen(stored)
+		if err != nil {
+			return nil, false
+		}
+		prefix := r.candidates[index].header
+		if prefix[0] != stored[0] {
+			// The shared body keeps the kind of the stored envelope. The
+			// copy record's header may be shared, so change a clone.
+			prefix = slices.Clone(prefix)
+			prefix[0] = stored[0]
+		}
+		records[i] = clusterqueue.DeadLetterRefRecord{Move: id, Skip: uint32(skip), Prefix: prefix}
+	}
+	return records, true
+}
+
+func (r *deadLetterRound) sent(err error) {
+	r.sends++
+	if errors.Is(err, clusterraft.ErrQuotaPressure) {
+		r.pressure++
+	}
+}
+
 type deadLetterPageBudgetError struct{ bytes int }
 
 func (e *deadLetterPageBudgetError) Error() string {
@@ -173,8 +495,16 @@ func (e *deadLetterPageBudgetError) Error() string {
 }
 
 func (b *ClusterBroker) advanceClusterDeadLetter(ctx context.Context, worker clusterLocalWorker, shard uint64, cursor deadLetterCursor) (deadLetterCursor, bool) {
+	// A round sends its receipts and up to two updates per entry, a plan and a
+	// lend or authorize, in one source command, whose reply has a bit per
+	// update. Taking no more entries than fit keeps the command whole.
+	limit := (clusterqueue.MaxDeadLetterUpdateBatch - len(cursor.receipts)) / 2
+	if !cursor.retryAt.IsZero() && !time.Now().Before(cursor.retryAt) {
+		cursor.after = min(cursor.after, cursor.retryAfter)
+		cursor.retryAfter, cursor.retryAt = 0, time.Time{}
+	}
 	wire, err := worker.ReadLocalWork(ctx, shard, func(machine clusterraft.Machine) (func() ([]byte, error), int, error) {
-		encode, wireBytes, logicalBytes := machine.(*ClusterMachine).queues.CaptureDeadLetterPage(cursor.after, cursor.through)
+		encode, wireBytes, logicalBytes := machine.(*ClusterMachine).queues.CaptureDeadLetterLanePage(cursor.after, cursor.through, cursor.lane, cursor.lanes, limit)
 		if limit := max(clusterqueue.DeadLetterPageBytes, cursor.pageBytes); logicalBytes > limit {
 			return nil, 0, &deadLetterPageBudgetError{bytes: logicalBytes}
 		}
@@ -210,6 +540,10 @@ func (b *ClusterBroker) advanceClusterDeadLetter(ctx context.Context, worker clu
 		cursor.round++
 	}
 	cursor.after, cursor.through = page.Entries[len(page.Entries)-1].ID, page.Through
+	borrowed, orphans, held := b.resolveDeadLetterSources(ctx, page.Entries, cursor.payload)
+	if held != 0 {
+		defer cursor.payload.Release(held)
+	}
 
 	// Each page sees a single quorum-fenced binding view per exchange. A
 	// later page can use a rebound incarnation of a frozen destination.
@@ -217,14 +551,27 @@ func (b *ClusterBroker) advanceClusterDeadLetter(ctx context.Context, worker clu
 	updates := make([]clusterqueue.DeadLetterUpdate, len(cursor.receipts), len(cursor.receipts)+len(page.Entries))
 	copy(updates, cursor.receipts)
 	var candidates []deadLetterCandidate
+	var orphaned map[uint64]struct{}
+	orphanAcks := make([]orphanAck, 0, len(orphans))
+	for _, index := range orphans {
+		if orphaned == nil {
+			orphaned = make(map[uint64]struct{}, len(orphans))
+		}
+		var ack orphanAck
+		updates, ack = ackOrphanSource(updates, page.Entries[index].DeadLetterTransfer)
+		orphanAcks = append(orphanAcks, ack)
+		orphaned[page.Entries[index].ID] = struct{}{}
+	}
+	now := time.Now()
 	routeCtx, stopRoutes := context.WithTimeout(ctx, clusterDeadLetterRouteDeadline)
 	startEntry := int(cursor.round % uint64(len(page.Entries)))
 	for offset := range page.Entries {
 		if ctx.Err() != nil {
 			break
 		}
-		entry := page.Entries[(startEntry+offset)%len(page.Entries)]
-		if slices.ContainsFunc(cursor.receipts, func(receipt clusterqueue.DeadLetterUpdate) bool {
+		at := (startEntry + offset) % len(page.Entries)
+		entry := page.Entries[at]
+		if _, gone := orphaned[entry.ID]; gone || slices.ContainsFunc(cursor.receipts, func(receipt clusterqueue.DeadLetterUpdate) bool {
 			return receipt.ID == entry.ID
 		}) {
 			continue
@@ -239,7 +586,8 @@ func (b *ClusterBroker) advanceClusterDeadLetter(ctx context.Context, worker clu
 		}, entry.Source, message, broker.DeadLetterRejected, time.Unix(0, entry.Rejected))
 		message.DeliveryMode = 2
 		targets := b.deadLetterDestinations(routeCtx, exchanges, message)
-		if len(targets) == 0 {
+		lent := lentUnconfirmed(entry.DeadLetterTransfer)
+		if len(targets) == 0 && len(lent) == 0 {
 			continue
 		}
 		remaining := entry.Remaining
@@ -256,23 +604,68 @@ func (b *ClusterBroker) advanceClusterDeadLetter(ctx context.Context, worker clu
 		start := int(cursor.round % uint64(len(remaining)))
 		for offset := range remaining {
 			name := remaining[(start+offset)%len(remaining)]
-			if target, ok := targets[name]; ok {
-				header, err := encodeClusterMessageHeader(message)
-				if err == nil {
-					// A local committed capture is only a candidate list.
-					// Fence every send in the same source write as the plans
-					// and receipts before contacting a destination.
-					if planIndex < 0 {
-						planIndex = len(updates)
-						updates = append(updates, clusterqueue.DeadLetterUpdate{ID: entry.ID, Authorize: name})
-					}
-					candidates = append(candidates, deadLetterCandidate{
-						id: entry.ID, planIndex: planIndex, target: clusterTarget{Queue: name, Incarnation: target},
-						record: b.publishRecord(header, message.Body),
-					})
-				}
+			incarnation, routed := targets[name]
+			isLent := slices.Contains(lent, name)
+			if !routed && !isLent {
+				continue
+			}
+			header, err := encodeClusterMessageHeader(message)
+			if err != nil {
 				break
 			}
+			if isLent || page.Lends && !borrowed[entry.ID] {
+				// A lent destination takes no copy, even when the exchange no
+				// longer routes to it. Any other cross-shard destination lends
+				// while its shard's window is open, or while it is live and its
+				// shard takes loans. A held live one takes a copy instead.
+				targetShard := worker.WorkShard(name)
+				held := cursor.lendSkipped(targetShard, now)
+				live := b.deadLetterLive.live(name, now) && !held
+				if page.Lends && !borrowed[entry.ID] && targetShard != shard && (isLent || cursor.lending(targetShard, now) || live) {
+					if held {
+						break
+					}
+					if envelope, ok := lendEnvelope(shard, entry, header, name); ok {
+						// Every kind 26 record is fenced by an applied Lend of
+						// its own, in a planning round too: a Plan or Authorize
+						// bit never authorizes one.
+						candidates = append(candidates, deadLetterCandidate{
+							id: entry.ID, planIndex: len(updates), lend: true, envelope: envelope,
+							target: clusterTarget{Queue: name, Incarnation: incarnation},
+						})
+						updates = append(updates, clusterqueue.DeadLetterUpdate{ID: entry.ID, Lend: name})
+						break
+					}
+				}
+				if isLent {
+					break
+				}
+			}
+			// A local committed capture is only a candidate list.
+			// Fence every send in the same source write as the plans
+			// and receipts before contacting a destination.
+			if planIndex < 0 {
+				planIndex = len(updates)
+				updates = append(updates, clusterqueue.DeadLetterUpdate{ID: entry.ID, Authorize: name})
+			}
+			candidate := deadLetterCandidate{
+				id: entry.ID, planIndex: planIndex, target: clusterTarget{Queue: name, Incarnation: incarnation},
+				record: b.publishRecord(header, message.Body),
+			}
+			// A borrowed source has no body to share by reference or to lend.
+			if !borrowed[entry.ID] {
+				if page.RefMoves {
+					candidate.stored = entry.Body
+				}
+				if page.RefMoves || page.Lends {
+					candidate.header = header
+				}
+				if page.Lends {
+					candidate.source = &page.Entries[at]
+				}
+			}
+			candidates = append(candidates, candidate)
+			break
 		}
 	}
 	stopRoutes()
@@ -281,9 +674,16 @@ func (b *ClusterBroker) advanceClusterDeadLetter(ctx context.Context, worker clu
 	stopPlans()
 	progress := false
 	for i, update := range updates {
-		if update.Authorize == "" && applied&(1<<i) != 0 {
+		if update.Authorize == "" && update.Lend == "" && applied&(1<<i) != 0 {
 			progress = true
 			break
+		}
+	}
+	for _, ack := range orphanAcks {
+		// The last Completed also applies when the entry or its name is gone, so
+		// it counts only together with the bit that proves the entry was there.
+		if applied&(1<<ack.proof) != 0 && applied&(1<<ack.last) != 0 {
+			b.borrowedOrphans.Add(1)
 		}
 	}
 	cursor.receipts = unappliedDeadLetterReceipts(cursor.receipts, applied)
@@ -298,7 +698,13 @@ func (b *ClusterBroker) advanceClusterDeadLetter(ctx context.Context, worker clu
 		return cmp.Compare(a.id, b.id)
 	})
 	batches := groupClusterDeadLetterDestinations(candidates, applied, worker, shard)
+	lendBatches := groupClusterDeadLetterLends(candidates, applied)
 
+	round := deadLetterRound{
+		refMoves: page.RefMoves, copyKeys: page.CopyKeys, candidates: candidates, refSkipUntil: cursor.refSkipUntil,
+		lends: page.Lends, cursor: &cursor, worker: worker, shard: shard, now: now,
+	}
+	anyAccepted := false
 	if len(batches) != 0 {
 		start := int(cursor.round % uint64(len(batches)))
 		for offset := range batches {
@@ -306,8 +712,9 @@ func (b *ClusterBroker) advanceClusterDeadLetter(ctx context.Context, worker clu
 				break
 			}
 			batch := batches[(start+offset)%len(batches)]
-			accepted := b.publishClusterDeadLetterBatch(ctx, worker, shard, batch)
+			accepted := b.publishClusterDeadLetterBatch(ctx, worker, shard, batch, &round)
 			progress = progress || accepted != 0
+			anyAccepted = anyAccepted || accepted != 0
 			if batch.moves[0].Move == 0 {
 				for i, id := range batch.ids {
 					if accepted&(1<<i) != 0 {
@@ -316,6 +723,61 @@ func (b *ClusterBroker) advanceClusterDeadLetter(ctx context.Context, worker clu
 				}
 			}
 		}
+	}
+	if len(lendBatches) != 0 {
+		start := int(cursor.round % uint64(len(lendBatches)))
+		sends := b.sendClusterDeadLetterLends(ctx, lendBatches)
+		for offset := range lendBatches {
+			at := (start + offset) % len(lendBatches)
+			batch := lendBatches[at]
+			accepted, queueGone := b.settleClusterDeadLetterLends(batch, sends[at], &round)
+			progress = progress || accepted != 0
+			anyAccepted = anyAccepted || accepted != 0
+			for i, id := range batch.ids {
+				switch {
+				case accepted&(1<<i) != 0:
+					cursor.receipts = append(cursor.receipts, clusterqueue.DeadLetterUpdate{ID: id, Completed: batch.target.Queue})
+				case queueGone:
+					// The destination can never confirm. Release ends the
+					// lend, so the body doesn't stay pinned for it.
+					cursor.receipts = append(cursor.receipts, clusterqueue.DeadLetterUpdate{ID: id, Release: batch.target.Queue})
+				}
+			}
+		}
+	}
+	cursor.refSkipUntil = round.refSkipUntil
+	if round.retryFrom != 0 {
+		// The refused lends stay pending, but the sweep has moved past them and
+		// would only meet them again after it wraps. It goes back for them once
+		// the retry interval has passed, and goes on meanwhile, so one refused
+		// destination neither stalls the pages of the others nor is retried
+		// every round. Waiting is only for a round that got nothing done.
+		if cursor.retryAt.IsZero() || round.retryFrom-1 < cursor.retryAfter {
+			cursor.retryAfter = round.retryFrom - 1
+		}
+		if cursor.retryAt.IsZero() {
+			cursor.retryAt = time.Now().Add(clusterDeadLetterRetry)
+		}
+		if !anyAccepted {
+			cursor.backoffWait = clusterDeadLetterRetry
+		}
+	}
+	switch {
+	case anyAccepted:
+		cursor.pressureBackoff = 0
+	case round.sends == 0:
+	case round.pressure == round.sends && round.armed:
+		// A refused copy just opened a lend window that its message can use,
+		// so the next round lends at once. The pressure backoff only applies
+		// if the lends are refused too.
+	case round.pressure == round.sends:
+		// Every send was refused for journal pressure. Each round commits an
+		// Authorize-only source entry that nothing frees, so wait longer each
+		// time instead of retrying at the plain rate.
+		cursor.pressureBackoff = min(max(2*cursor.pressureBackoff, clusterDeadLetterRetry), clusterDeadLetterMaxBackoff)
+		cursor.backoffWait = cursor.pressureBackoff
+	default:
+		cursor.pressureBackoff = 0
 	}
 	// The next source commit pairs these receipts with new route plans.
 	// A crash may replay an unrecorded receipt, as for any ambiguous
@@ -338,7 +800,7 @@ func groupClusterDeadLetterDestinations(candidates []deadLetterCandidate, planne
 	var batches []deadLetterDestinationBatch
 	latest := make(map[clusterTarget]int)
 	for _, candidate := range candidates {
-		if planned&(1<<candidate.planIndex) == 0 {
+		if candidate.lend || planned&(1<<candidate.planIndex) == 0 {
 			continue
 		}
 		move := clusterqueue.DeadLetterPublishRecord{Record: candidate.record}
@@ -359,6 +821,90 @@ func groupClusterDeadLetterDestinations(candidates []deadLetterCandidate, planne
 		batch.wireBytes += size
 	}
 	return batches
+}
+
+// groupClusterDeadLetterLends batches the lend candidates whose Lend update
+// applied, one batch per destination, within a kind 26 command's limits.
+func groupClusterDeadLetterLends(candidates []deadLetterCandidate, applied uint64) []deadLetterLendBatch {
+	var batches []deadLetterLendBatch
+	latest := make(map[clusterTarget]int)
+	for _, candidate := range candidates {
+		if !candidate.lend || applied&(1<<candidate.planIndex) == 0 {
+			continue
+		}
+		size := 4 + len(candidate.envelope)
+		index, exists := latest[candidate.target]
+		if !exists || len(batches[index].ids) == clusterqueue.MaxDeadLetterPublishBatchMessages ||
+			size > clusterqueue.MaxBorrowedBatchBytes-batches[index].wireBytes {
+			index = len(batches)
+			latest[candidate.target] = index
+			batches = append(batches, deadLetterLendBatch{target: candidate.target})
+		}
+		batch := &batches[index]
+		batch.ids = append(batch.ids, candidate.id)
+		batch.envelopes = append(batch.envelopes, candidate.envelope)
+		batch.wireBytes += size
+	}
+	return batches
+}
+
+// lentUnconfirmed lists the destinations an entry has lent to and whose copy it
+// still owes: Remaining and Lent, both sorted.
+func lentUnconfirmed(entry clusterqueue.DeadLetterTransfer) []string {
+	var both []string
+	for _, name := range entry.Lent {
+		if _, pending := slices.BinarySearch(entry.Remaining, name); pending {
+			both = append(both, name)
+		}
+	}
+	return both
+}
+
+var deadLetterCastagnoli = crc32.MakeTable(crc32.Castagnoli)
+
+// lendEnvelope builds the kind 4 envelope that lends entry's stored body to
+// queue: the new header plus the custodian's shard and dead letter ID. It
+// reports false if the body can't be named by one, which leaves the copy path.
+func lendEnvelope(shard uint64, entry clusterqueue.DeadLetterPageEntry, header []byte, queue string) ([]byte, bool) {
+	skip, err := clusterEnvelopeHeaderLen(entry.Body)
+	if err != nil || len(entry.Body) > clusterBorrowedMaxStored || isBorrowedEnvelope(entry.Body) {
+		return nil, false
+	}
+	envelope, err := clusterpayload.AppendBorrowedEnvelope(nil, header, clusterpayload.BorrowRef{
+		Custodian: shard, DeadLetter: entry.ID, Skip: uint32(skip), StoredSize: uint32(len(entry.Body)),
+		StoredCRC: crc32.Checksum(entry.Body[skip:], deadLetterCastagnoli), StoredKind: entry.Body[0], Queue: queue,
+	}, clusterBorrowedMaxStored)
+	if err != nil || 4+len(envelope) > clusterqueue.MaxBorrowedBatchBytes {
+		return nil, false
+	}
+	return envelope, true
+}
+
+// orphanAck locates, in a source commit, the updates that settle one orphan:
+// proof is the update whose applied bit shows the entry and its destination
+// were there, and last is the final Completed, which removes the entry.
+type orphanAck struct{ proof, last int }
+
+// ackOrphanSource completes every destination of a second generation dead
+// letter whose lent source body is gone, which removes it without a send. An
+// unplanned entry gets a one name plan first, as the machine has no other way
+// to remove a pending dead letter. A planned one gets an Authorize of its
+// first destination. A Completed applies even for an entry or destination that
+// is already gone, so the Plan or Authorize is what proves this ack was real.
+func ackOrphanSource(updates []clusterqueue.DeadLetterUpdate, entry clusterqueue.DeadLetterTransfer) ([]clusterqueue.DeadLetterUpdate, orphanAck) {
+	names := entry.Remaining
+	ack := orphanAck{proof: len(updates)}
+	if len(names) == 0 {
+		names = []string{entry.Source}
+		updates = append(updates, clusterqueue.DeadLetterUpdate{ID: entry.ID, Plan: names})
+	} else {
+		updates = append(updates, clusterqueue.DeadLetterUpdate{ID: entry.ID, Authorize: names[0]})
+	}
+	for _, name := range names {
+		updates = append(updates, clusterqueue.DeadLetterUpdate{ID: entry.ID, Completed: name})
+	}
+	ack.last = len(updates) - 1
+	return updates, ack
 }
 
 func submitClusterDeadLetterUpdates(ctx context.Context, worker clusterLocalWorker, shard uint64, updates []clusterqueue.DeadLetterUpdate) uint64 {
@@ -423,19 +969,25 @@ func (b *ClusterBroker) deadLetterDestinations(ctx context.Context, exchanges ma
 	return names
 }
 
-func (b *ClusterBroker) publishClusterDeadLetterBatch(ctx context.Context, worker clusterLocalWorker, shard uint64, batch deadLetterDestinationBatch) uint64 {
+func (b *ClusterBroker) publishClusterDeadLetterBatch(ctx context.Context, worker clusterLocalWorker, shard uint64, batch deadLetterDestinationBatch, round *deadLetterRound) uint64 {
 	if ctx.Err() != nil {
 		return 0
 	}
-	var command []byte
-	var err error
-	single := len(batch.moves) == 1
-	if single {
-		item := batch.moves[0]
-		command, err = clusterqueue.EncodeDeadLetterPublish(batch.target.Queue, batch.target.Incarnation, item.Move, item.Record)
-	} else {
-		command, err = clusterqueue.EncodeDeadLetterPublishBatch(batch.target.Queue, batch.target.Incarnation, batch.moves)
+	// Same-shard moves go by reference for a journal that refuses copies, or
+	// into a live destination. Otherwise a moved message would pin its
+	// original extent while it sits in a parking lot.
+	sameShard := batch.moves[0].Move != 0
+	byRef := sameShard && round.refMoves && (round.refFirst || b.deadLetterLive.live(batch.target.Queue, round.now)) &&
+		time.Now().After(round.refSkipUntil)
+	if byRef {
+		return b.publishClusterDeadLetterRefs(ctx, worker, shard, batch, round)
 	}
+	// A cross-shard copy names its source when the source shard knows keys, so
+	// the destination drops a resend. Same-shard moves, kind 25 and kind 26
+	// never carry one.
+	keyed := !sameShard && round.copyKeys && !round.cursor.copyKeysSkipped(batch.target.Queue, round.now)
+	single := len(batch.moves) == 1
+	command, err := encodeDeadLetterCopy(batch, shard, keyed)
 	if err != nil {
 		// This can occur when packed physical bytes fit but their logical
 		// envelopes exceed the batch limit.
@@ -443,15 +995,15 @@ func (b *ClusterBroker) publishClusterDeadLetterBatch(ctx context.Context, worke
 			return 0
 		}
 		mid := len(batch.moves) / 2
-		first := deadLetterDestinationBatch{target: batch.target, moves: batch.moves[:mid]}
-		second := deadLetterDestinationBatch{target: batch.target, moves: batch.moves[mid:]}
-		return b.publishClusterDeadLetterBatch(ctx, worker, shard, first) |
-			b.publishClusterDeadLetterBatch(ctx, worker, shard, second)<<mid
+		first := deadLetterDestinationBatch{target: batch.target, moves: batch.moves[:mid], ids: batch.ids[:mid]}
+		second := deadLetterDestinationBatch{target: batch.target, moves: batch.moves[mid:], ids: batch.ids[mid:]}
+		return b.publishClusterDeadLetterBatch(ctx, worker, shard, first, round) |
+			b.publishClusterDeadLetterBatch(ctx, worker, shard, second, round)<<mid
 	}
 	attempt, cancel := context.WithTimeout(ctx, clusterDeadLetterTargetDeadline)
 	defer cancel()
 	var result clusterqueue.QueueResponse
-	if batch.moves[0].Move == 0 {
+	if !sameShard {
 		result, err = b.executeEncoded(attempt, batch.target.Queue, command, false)
 	} else {
 		var data []byte
@@ -460,24 +1012,299 @@ func (b *ClusterBroker) publishClusterDeadLetterBatch(ctx context.Context, worke
 			result, err = clusterqueue.DecodeResponse(data)
 		}
 	}
-	if err != nil {
+	round.sent(err)
+	if err == nil {
+		b.deadLetterLive.observe(batch.target.Queue, result)
+		// A reply means the command was journaled with every body, whether the
+		// destination applied the records or refused them.
+		for _, move := range batch.moves {
+			b.deadLetterCopyBytes.Add(uint64(move.WireBytes()))
+		}
+	}
+	if keyed && copyKeysRefused(result) {
+		// The destination shard is still below machine version 4, or the queue
+		// can't take copies at all. Send it untagged copies for a while. The
+		// next round resends this batch.
+		round.cursor.skipCopyKeys(batch.target.Queue, time.Now())
+		b.deadLetterCopyFallbacks.Add(1)
 		return 0
 	}
-	if single {
-		if result.Err() == nil {
-			return 1
+	if err != nil {
+		if !sameShard && round.lends && errors.Is(err, clusterraft.ErrQuotaPressure) {
+			// Only journal pressure justifies lending: from the next round the
+			// destination's shard takes borrowed envelopes in place of copies.
+			// The round skips the pressure backoff only if a lend can replace
+			// this copy and the window wasn't already open when the round began.
+			targetShard := round.worker.WorkShard(batch.target.Queue)
+			round.armed = round.armed || !round.cursor.lending(targetShard, round.now) && round.couldLend(batch)
+			round.cursor.armLend(targetShard, time.Now())
+		}
+		if sameShard && errors.Is(err, clusterraft.ErrQuotaPressure) && round.refMoves && time.Now().After(round.refSkipUntil) {
+			// Only journal pressure justifies by-reference: from here the
+			// rest of the page's same-shard batches skip the copy attempt.
+			round.refFirst = true
+			return b.publishClusterDeadLetterRefs(ctx, worker, shard, batch, round)
 		}
 		return 0
 	}
+	accepted := uint64(0)
+	switch {
+	case !single:
+		accepted = acceptedDeadLetterBatch(result, len(batch.moves), clusterqueue.ErrCapacity, clusterqueue.ErrIDsExhausted)
+	case result.Err() == nil:
+		accepted = 1
+	}
+	return accepted
+}
+
+// encodeDeadLetterCopy encodes a destination batch as kind 21 or 22. A keyed
+// cross-shard batch carries the source shard and the source dead letter IDs.
+func encodeDeadLetterCopy(batch deadLetterDestinationBatch, shard uint64, keyed bool) ([]byte, error) {
+	target := batch.target
+	switch {
+	case keyed && len(batch.moves) == 1:
+		return clusterqueue.EncodeDeadLetterCopy(target.Queue, target.Incarnation, shard, batch.ids[0], batch.moves[0].Record)
+	case keyed:
+		return clusterqueue.EncodeDeadLetterCopyBatch(target.Queue, target.Incarnation, shard, batch.ids, batch.moves)
+	case len(batch.moves) == 1:
+		return clusterqueue.EncodeDeadLetterPublish(target.Queue, target.Incarnation, batch.moves[0].Move, batch.moves[0].Record)
+	}
+	return clusterqueue.EncodeDeadLetterPublishBatch(target.Queue, target.Incarnation, batch.moves)
+}
+
+// copyKeysRefused reports a reply that took nothing because the whole command
+// was invalid.
+func copyKeysRefused(result clusterqueue.QueueResponse) bool {
+	return result.DeadLetterApplied == 0 && result.Count == 0 && errors.Is(result.Err(), clusterqueue.ErrInvalidCommand)
+}
+
+// acceptedDeadLetterBatch returns the bitmap of a batch reply if it is
+// consistent: the count matches the bits, no bit lies past the batch, and a
+// partial result has one of the allowed codes.
+func acceptedDeadLetterBatch(result clusterqueue.QueueResponse, size int, partial ...error) uint64 {
 	accepted := result.DeadLetterApplied
 	count := bits.OnesCount64(accepted)
-	if accepted>>len(batch.moves) != 0 || uint64(count) != result.Count {
+	if accepted>>size != 0 || uint64(count) != result.Count {
 		return 0
 	}
 	replyErr := result.Err()
-	if count == len(batch.moves) && replyErr == nil ||
-		count < len(batch.moves) && (errors.Is(replyErr, clusterqueue.ErrCapacity) || errors.Is(replyErr, clusterqueue.ErrIDsExhausted)) {
+	if count == size && replyErr == nil {
 		return accepted
+	}
+	if count < size {
+		for _, allowed := range partial {
+			if errors.Is(replyErr, allowed) {
+				return accepted
+			}
+		}
 	}
 	return 0
 }
+
+// deadLetterLendSend is the reply to one kind 26 batch. sent is false for a
+// batch that never went out.
+type deadLetterLendSend struct {
+	sent   bool
+	result clusterqueue.QueueResponse
+	err    error
+}
+
+// sendClusterDeadLetterLends sends each batch of borrowed envelopes as kind 26.
+// Batches to one destination go in order, and destinations at once, so a round
+// doesn't wait out one commit per destination.
+func (b *ClusterBroker) sendClusterDeadLetterLends(ctx context.Context, batches []deadLetterLendBatch) []deadLetterLendSend {
+	sends := make([]deadLetterLendSend, len(batches))
+	byQueue := make(map[string][]int)
+	var queues []string
+	for i, batch := range batches {
+		if _, seen := byQueue[batch.target.Queue]; !seen {
+			queues = append(queues, batch.target.Queue)
+		}
+		byQueue[batch.target.Queue] = append(byQueue[batch.target.Queue], i)
+	}
+	var sending sync.WaitGroup
+	for _, queue := range queues {
+		sending.Go(func() {
+			for _, i := range byQueue[queue] {
+				sends[i] = b.sendClusterDeadLetterLend(ctx, batches[i])
+			}
+		})
+	}
+	sending.Wait()
+	return sends
+}
+
+func (b *ClusterBroker) sendClusterDeadLetterLend(ctx context.Context, batch deadLetterLendBatch) deadLetterLendSend {
+	command, err := clusterqueue.EncodeBorrowedDeadLetters(batch.target.Queue, batch.target.Incarnation, batch.envelopes)
+	if err != nil || ctx.Err() != nil {
+		return deadLetterLendSend{}
+	}
+	attempt, cancel := context.WithTimeout(ctx, clusterDeadLetterTargetDeadline)
+	defer cancel()
+	result, err := b.executeEncoded(attempt, batch.target.Queue, command, false)
+	return deadLetterLendSend{sent: true, result: result, err: err}
+}
+
+// settleClusterDeadLetterLends reads the reply to a kind 26 batch. It returns
+// the accepted bitmap and whether the destination queue is gone, a reply that
+// took nothing because the queue doesn't exist.
+func (b *ClusterBroker) settleClusterDeadLetterLends(batch deadLetterLendBatch, send deadLetterLendSend, round *deadLetterRound) (accepted uint64, queueGone bool) {
+	if !send.sent {
+		return 0, false
+	}
+	round.sent(send.err)
+	if send.err != nil {
+		return 0, false
+	}
+	result := send.result
+	b.deadLetterLive.observe(batch.target.Queue, result)
+	targetShard := round.worker.WorkShard(batch.target.Queue)
+	accepted = acceptedDeadLetterBatch(result, len(batch.ids), clusterqueue.ErrCapacity, clusterqueue.ErrIDsExhausted)
+	switch replyErr := result.Err(); {
+	case accepted != 0:
+		round.cursor.releaseLendHold(targetShard)
+		b.deadLetterLends.Add(uint64(bits.OnesCount64(accepted)))
+		if errors.Is(replyErr, clusterqueue.ErrCapacity) {
+			// The shard took part of the batch and the rest waits for room.
+			round.capacityRefused(b, batch, accepted)
+		}
+	case result.Count != 0 || replyErr == nil:
+	case errors.Is(replyErr, clusterqueue.ErrQueueNotFound):
+		// Not a failure to retry: the release below settles every record.
+		return 0, true
+	default:
+		now := time.Now()
+		capacity := errors.Is(replyErr, clusterqueue.ErrCapacity)
+		if capacity && b.deadLetterLive.live(batch.target.Queue, now) && !round.cursor.lendCapacityParked(targetShard, now) {
+			// The destination has consumers and a shallow queue, so the shard's
+			// borrowed cap is full only until the release outbox catches up.
+			// The entries stay pending and the lend goes again once the sweep
+			// comes back to them, which the round sets up.
+			round.capacityRefused(b, batch, 0)
+			return 0, false
+		}
+		if capacity {
+			b.lendCapacityHolds.Add(1)
+		}
+		// Each refused command still commits at the destination, and the
+		// Lend fences commit at the source. Hold this shard off for a while.
+		round.cursor.holdLend(targetShard, now)
+	}
+	return accepted, false
+}
+
+// resolveDeadLetterSources resolves the kind 4 entries of a worker page in
+// place with one read per custodian chunk. It never retries: an entry that
+// isn't served, fails its integrity check or doesn't fit payload stays kind 4,
+// and the worker skips it for this round. Resolved bodies are charged to
+// payload without waiting, since the page already holds a reservation and a
+// second blocking acquire could deadlock the workers. borrowed marks the
+// entries that were kind 4, and held is the byte count the caller must give
+// back to payload when the round ends. orphans lists the entries whose source
+// body the custodian answered as missing, inside the served prefix. The caller
+// acks them instead of skipping them forever.
+func (b *ClusterBroker) resolveDeadLetterSources(ctx context.Context, entries []clusterqueue.DeadLetterPageEntry, payload *semaphore.Weighted) (borrowed map[uint64]bool, orphans []int, held int64) {
+	var ds []clusterqueue.Delivery
+	var at []int
+	for i := range entries {
+		if isBorrowedEnvelope(entries[i].Body) {
+			ds = append(ds, clusterqueue.Delivery{Body: entries[i].Body})
+			at = append(at, i)
+		}
+	}
+	if len(ds) == 0 {
+		return nil, nil, 0
+	}
+	borrowed = make(map[uint64]bool, len(ds))
+	for _, i := range at {
+		borrowed[entries[i].ID] = true
+	}
+	todo, err := b.borrowedTodo(ds)
+	if err != nil {
+		return borrowed, nil, 0
+	}
+	var admit func(int) bool
+	if payload != nil {
+		admit = func(n int) bool {
+			if !payload.TryAcquire(int64(n)) {
+				return false
+			}
+			held += int64(n)
+			return true
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, clusterDeadLetterTargetDeadline)
+	defer cancel()
+	for batch := nextBorrowBatch(todo); len(batch) != 0; batch = nextBorrowBatch(todo) {
+		// The reply is the served prefix. The rest of the chunk waits for the
+		// next round.
+		_, found, _ := b.borrowPass(ctx, ds, todo, batch, admit)
+		for _, k := range found {
+			orphans = append(orphans, at[k])
+		}
+		for _, pos := range batch {
+			todo[pos].done = true
+		}
+	}
+	for k, i := range at {
+		entries[i].Body, entries[i].Packed = ds[k].Body, ds[k].Packed
+	}
+	slices.Sort(orphans)
+	return borrowed, orphans, held
+}
+
+// publishClusterDeadLetterRefs sends a same-shard batch as kind 25. The
+// destination shares the source bodies, so the command carries only headers.
+func (b *ClusterBroker) publishClusterDeadLetterRefs(ctx context.Context, worker clusterLocalWorker, shard uint64, batch deadLetterDestinationBatch, round *deadLetterRound) uint64 {
+	records, ok := round.refRecords(batch)
+	if !ok {
+		return 0
+	}
+	command, err := clusterqueue.EncodeDeadLetterRefMoves(batch.target.Queue, batch.target.Incarnation, records)
+	if err != nil {
+		if len(records) == 1 {
+			return 0
+		}
+		mid := len(batch.moves) / 2
+		first := deadLetterDestinationBatch{target: batch.target, moves: batch.moves[:mid], ids: batch.ids[:mid]}
+		second := deadLetterDestinationBatch{target: batch.target, moves: batch.moves[mid:], ids: batch.ids[mid:]}
+		return b.publishClusterDeadLetterRefs(ctx, worker, shard, first, round) |
+			b.publishClusterDeadLetterRefs(ctx, worker, shard, second, round)<<mid
+	}
+	attempt, cancel := context.WithTimeout(ctx, clusterDeadLetterTargetDeadline)
+	defer cancel()
+	data, err := worker.SubmitLocalWork(attempt, shard, command)
+	round.sent(err)
+	if err != nil {
+		return 0
+	}
+	result, err := clusterqueue.DecodeResponse(data)
+	if err != nil {
+		return 0
+	}
+	b.deadLetterLive.observe(batch.target.Queue, result)
+	accepted := acceptedDeadLetterBatch(result, len(records), clusterqueue.ErrCapacity, clusterqueue.ErrIDsExhausted, clusterqueue.ErrInvalidCommand)
+	if accepted == 0 && result.Count == 0 && errors.Is(result.Err(), clusterqueue.ErrCapacity) {
+		// The shard's splice cap is full. Each failed round still commits
+		// an entry, so stop trying until the DLQ drains a little.
+		round.refSkipUntil = time.Now().Add(clusterDeadLetterRefSkip)
+	}
+	b.deadLetterRefMoves.Add(uint64(bits.OnesCount64(accepted)))
+	return accepted
+}
+
+// clusterEnvelopeHeaderLen is the length of the stored envelope's header:
+// 7 bytes of lengths, the exchange, the routing key and the content header.
+func clusterEnvelopeHeaderLen(data []byte) (int, error) {
+	if len(data) < 7 {
+		return 0, errors.New("invalid cluster message envelope")
+	}
+	end := uint64(7) + uint64(data[1]) + uint64(data[2]) + uint64(binary.BigEndian.Uint32(data[3:7]))
+	if end > uint64(len(data)) {
+		return 0, errors.New("truncated cluster message envelope")
+	}
+	return int(end), nil
+}
+
+// DeadLetterRefMoves counts the dead letters this node's worker moved by reference.
+func (b *ClusterBroker) DeadLetterRefMoves() uint64 { return b.deadLetterRefMoves.Load() }

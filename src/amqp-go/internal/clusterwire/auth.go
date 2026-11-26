@@ -112,12 +112,22 @@ func bodyPartsDigest(prefix, body []byte) string {
 }
 
 func (a authenticator) signResponse(header http.Header, path string, auth credentials, prefix, body []byte) {
-	auth.digest = bodyPartsDigest(prefix, body)
+	a.signResponseDigest(header, path, auth, bodyPartsDigest(prefix, body))
+}
+
+// signResponseDigest signs a response whose digest was accumulated while it
+// streamed, so the MAC can ride in a trailer.
+func (a authenticator) signResponseDigest(header http.Header, path string, auth credentials, digest string) {
+	auth.digest = digest
 	header.Set(headerMAC, hex.EncodeToString(a.mac("response", path, auth)))
 }
 
 func (a authenticator) verifyResponse(header http.Header, path string, auth credentials, result []byte) error {
-	auth.digest = bodyDigest(result)
+	return a.verifyResponseDigest(header, path, auth, bodyDigest(result))
+}
+
+func (a authenticator) verifyResponseDigest(header http.Header, path string, auth credentials, digest string) error {
+	auth.digest = digest
 	var sig [sha256.Size]byte
 	if !decodeHex(sig[:], header.Get(headerMAC)) || !hmac.Equal(sig[:], a.mac("response", path, auth)) {
 		return errors.New("invalid peer response authentication")

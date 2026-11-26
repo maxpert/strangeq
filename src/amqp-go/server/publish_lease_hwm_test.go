@@ -30,11 +30,10 @@ func readDeliveryTag(t *testing.T, r *rawAMQP) uint64 {
 	return tag
 }
 
-// SL-22 (Sol HIGH, closure): a TRANSIENT publish to a queue at its high-water
-// mark is synchronously STORED and confirmed PROMPTLY (bounded one-publish
-// overshoot, never WaitForCapacity, no drain needed); the returned gate paces
-// SUBSEQUENT producer-only reads. The lease is retained through broker+server
-// completion (two-party join), then used == 0.
+// TestLease_TransientHWMStoredWithGate checks that a TRANSIENT publish to a queue at its high-water
+// mark is synchronously STORED and confirmed PROMPTLY (bounded one-publish overshoot, never
+// WaitForCapacity, no drain needed); the returned gate paces SUBSEQUENT producer-only reads. The lease
+// is retained through broker+server completion (two-party join), then used == 0.
 func TestLease_TransientHWMStoredWithGate(t *testing.T) {
 	srv, _, created, released, _ := leaseServer(t, 1<<20, func(cfg *config.AMQPConfig) {
 		cfg.Engine.MaxQueueBacklog = 1
@@ -105,7 +104,7 @@ func TestLease_TransientHWMStoredWithGate(t *testing.T) {
 	assert.False(t, mconn.DepthBackpressure.Load(), "the mixed connection's reader is never depth-parked")
 }
 
-// Sol's exact mixed-connection ACK schedule: a mixed consumer+producer
+// Mixed-connection ACK schedule: a mixed consumer+producer
 // connection whose transient publish at HWM stores immediately: the confirm
 // for the publish and the consumer's own acks both flow, in order, with no
 // wait and no close.
@@ -157,8 +156,8 @@ func TestLease_TransientHWMMixedConnAckSchedule(t *testing.T) {
 	assert.Equal(t, int64(0), leaseUsed(srv))
 }
 
-// LOW1 (Opus): the lease-wait metric records exactly one wait when one header
-// waits; immediate grants are never counted.
+// TestLease_WaitMetricsRecorded checks that the lease-wait metric records exactly one wait when one
+// header waits; immediate grants are never counted.
 func TestLease_WaitMetricsRecorded(t *testing.T) {
 	release := gateWALWrite(t)
 	srv, _, _, _, probe := leaseServer(t, 1<<20, nil, nil)

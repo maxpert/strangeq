@@ -33,8 +33,9 @@ func OpenNodeJournalPairWithOptions(root string, create bool, peer uint64, optio
 		durability = &journalDurability{}
 	}
 
-	quota := &journalSegmentQuota{limit: journalGroupMaxFileBytes, streams: 2}
-	return openJournalPair(root, peer, func(dir string, index int, budget *journalBudget) (*journalGroupNode, error) {
+	retained := retainedBytesOrDefault(options.RetainedBytes)
+	quota := &journalSegmentQuota{limit: retained, streams: 2}
+	pair, err := openJournalPair(root, peer, func(dir string, index int, budget *journalBudget) (*journalGroupNode, error) {
 		hooks, extent, err := processRootServingOptions(dir, create, options)
 		if err != nil {
 			return nil, err
@@ -44,7 +45,7 @@ func OpenNodeJournalPairWithOptions(root string, create bool, peer uint64, optio
 			// Every pair owner holds stream 0 through recovery and activation.
 			hooks.validateBeforeRecovery = options.ValidateBeforeRecovery
 		}
-		store, err := openSegmentedGroupNode(dir, create, options.RangeSync, extent, journalGroupMaxFileBytes, budget, hooks)
+		store, err := openSegmentedGroupNode(dir, create, options.RangeSync, extent, retained, budget, hooks)
 		if err == nil {
 			store.writer.durability = durability
 			if reader, ok := store.reader.(*journalSegmentReader); ok && reader.store.processRoots != nil && !options.ProcessDurability {
@@ -56,6 +57,10 @@ func OpenNodeJournalPairWithOptions(root string, create bool, peer uint64, optio
 		}
 		return store, err
 	})
+	if err != nil {
+		return nil, quotaOpenError(err, retained)
+	}
+	return pair, nil
 }
 
 func openJournalPair(root string, peer uint64, open func(string, int, *journalBudget) (*journalGroupNode, error)) (_ *NodeJournalPair, err error) {
@@ -109,6 +114,31 @@ func (n *NodeJournalPair) OpenGroup(config Config) (*Group, error) {
 		return nil, err
 	}
 	return n.streams[config.GroupID%2].OpenGroup(config)
+}
+
+// RetainedBytes reports the shared quota both streams charge against.
+func (n *NodeJournalPair) RetainedBytes() (used, limit int64) {
+	return n.streams[0].RetainedBytes()
+}
+
+// RetentionStats sums both streams' holders over the shared quota.
+func (n *NodeJournalPair) RetentionStats() JournalRetentionStats {
+	return n.streams[0].RetentionStats().Add(n.streams[1].RetentionStats())
+}
+
+// AlarmBand reports the shared quota's usage and alarm thresholds.
+func (n *NodeJournalPair) AlarmBand() (used, set, clear int64) {
+	return n.streams[0].AlarmBand()
+}
+
+// PressureRoom reports the shared quota's pressure and bounded room.
+func (n *NodeJournalPair) PressureRoom() (pressured bool, room int64) {
+	return n.streams[0].PressureRoom()
+}
+
+// PublishRoom reports the shared quota's room below its pressure line.
+func (n *NodeJournalPair) PublishRoom() int64 {
+	return n.streams[0].PublishRoom()
 }
 
 func (n *NodeJournalPair) GroupIDs() []uint64 {

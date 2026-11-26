@@ -29,7 +29,7 @@ import (
 // RabbitMQ must be running on localhost:5672 (e.g. docker run -d -p 5672:5672 rabbitmq:4.3-management).
 // ============================================================================
 
-const versusMsgSize = 12 // bytes — matches RabbitMQ PerfTest default
+const versusMsgSize = 12 // bytes; matches RabbitMQ PerfTest default
 
 func versusURI(b *testing.B) (string, func()) {
 	b.Helper()
@@ -107,7 +107,7 @@ func versusSetup(b *testing.B) (*amqp.Channel, string, func()) {
 	return ch, qname, teardown
 }
 
-// BenchmarkVersus_AutoAck: 12B, 1 pub + 1 consumer, auto-ack
+// BenchmarkVersus_AutoAck measures 12B messages, 1 publisher and 1 consumer, auto-ack
 func BenchmarkVersus_AutoAck(b *testing.B) {
 	ch, qname, teardown := versusSetup(b)
 	defer teardown()
@@ -142,7 +142,7 @@ func BenchmarkVersus_AutoAck(b *testing.B) {
 	<-done
 }
 
-// BenchmarkVersus_ManualAck: 12B, 1 pub + 1 consumer, manual ack per message
+// BenchmarkVersus_ManualAck measures 12B messages, 1 publisher and 1 consumer, manual ack per message
 func BenchmarkVersus_ManualAck(b *testing.B) {
 	ch, qname, teardown := versusSetup(b)
 	defer teardown()
@@ -178,7 +178,7 @@ func BenchmarkVersus_ManualAck(b *testing.B) {
 	<-done
 }
 
-// BenchmarkVersus_MultiAck1000: 12B, 1 pub + 1 consumer, multi-ack every 1000
+// BenchmarkVersus_MultiAck1000 measures 12B messages, 1 publisher and 1 consumer, multi-ack every 1000
 func BenchmarkVersus_MultiAck1000(b *testing.B) {
 	ch, qname, teardown := versusSetup(b)
 	defer teardown()

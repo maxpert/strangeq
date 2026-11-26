@@ -14,13 +14,13 @@ import (
 
 // ErrLegacyDataDirectory is returned by PerformRecovery when a queue has
 // recoverable durable messages but no composite-tag ordinal
-// (broker/tag_packing.go) was ever persisted for it — protocol.Queue.Ordinal
+// (broker/tag_packing.go) was ever persisted for it, protocol.Queue.Ordinal
 // reads 0 as this restart's recovery begins. That means the data directory
 // predates per-queue delivery-tag sequencing: its recovered delivery tags are
 // raw, unpacked legacy values whose high bits are not a valid queue ordinal
 // at all. There is no safe in-place migration. server/builder.go treats this
 // as fatal (the server refuses to start) rather than silently discarding the
-// directory's data the way most other recovery errors are handled — see the
+// directory's data the way most other recovery errors are handled, see the
 // comment there.
 var ErrLegacyDataDirectory = errors.New("data directory predates per-queue delivery-tag sequencing; drain and recreate the affected queue(s), or the data directory, before restarting on this build")
 
@@ -30,7 +30,7 @@ var ErrLegacyDataDirectory = errors.New("data directory predates per-queue deliv
 // never mint the same delivery tag (the shared WAL's offsetIndex/ackBitmap
 // and the broker's deliveryIndex are keyed by a bare uint64 with no queue
 // discriminator), a mismatch here means recovery is about to hand this
-// queue's consumers tags that collide with another queue's tag space —
+// queue's consumers tags that collide with another queue's tag space,
 // corruption, or a legacy directory ErrLegacyDataDirectory's own check
 // didn't already catch. Fatal for the same reason as ErrLegacyDataDirectory.
 var ErrOrdinalMismatch = errors.New("recovered delivery tag ordinal does not match the queue's assigned ordinal")
@@ -56,12 +56,12 @@ type RecoveryManager struct {
 	// faults accumulates every classified thing that went wrong, in the order
 	// recovery hit it. PerformRecovery returns them joined; server/builder.go
 	// decides the boot from their worst outcome. They are accumulated rather
-	// than returned one at a time so a degraded boot can NAME EVERY discarded
+	// than returned one at a time so a degraded boot can name every discarded
 	// artifact instead of the first one.
 	faults []*interfaces.RecoveryFault
 
 	// faultSink is the optional metrics surface every classified fault and
-	// discarded-record count is reported to (spec 06 §3.2). nil means "no
+	// discarded-record count is reported to. nil means "no
 	// metrics collector"; every report is then a no-op. It is set once by
 	// server/builder.go before PerformRecovery.
 	faultSink RecoveryFaultSink
@@ -98,8 +98,8 @@ func (r *RecoveryManager) addFault(f *interfaces.RecoveryFault) {
 // absorb records whatever classification an error carries and reports the
 // resulting outcome.
 //
-// AN ERROR CARRYING NO CLASSIFICATION IS RECORDED AS FATAL. That is the whole
-// inversion: before Step 3 an unclassified recovery error fell through to
+// An error carrying no classification is recorded as fatal. That is the whole
+// inversion: before it, an unclassified recovery error fell through to
 // "boot with an empty broker and start confirming durable publishes", so the
 // default for the error nobody had thought about yet was the most dangerous
 // one available. Now the default is the safest one, and it is a property of
@@ -141,7 +141,7 @@ func NewRecoveryManager(storage interfaces.Storage, broker UnifiedBroker, logger
 // PerformRecovery performs complete server startup recovery.
 //
 // It returns a CLASSIFIED error (interfaces.RecoveryOutcome) rather than a bare
-// one. A non-nil return does NOT mean "recovery failed" — it means "recovery
+// one. A non-nil return does NOT mean "recovery failed"; it means "recovery
 // has something to report", and the worst outcome among the reported faults is
 // what server/builder.go gates the boot on. A fatal fault stops recovery where
 // it happened: nothing after it is loaded, because nothing after it can be
@@ -158,11 +158,11 @@ func (r *RecoveryManager) PerformRecovery() (*protocol.RecoveryStats, error) {
 		return stats, r.result()
 	}
 
-	// Durable entity metadata is read ONCE. It used to be read three times —
-	// once each by the exchange, queue and binding steps — from one function
-	// that always loads both directories, so a QUEUE directory failure could
-	// surface as "exchange recovery failed" and vice versa. One read, one
-	// classification, and two fewer full metadata directory walks per boot.
+	// Durable entity metadata is read ONCE. Reading it once per step
+	// (exchange, queue, binding) would go through one function that always
+	// loads both directories, so a QUEUE directory failure could surface as
+	// "exchange recovery failed" and vice versa. One read, one classification,
+	// and no repeated metadata directory walks per boot.
 	metadata, merr := r.storage.GetDurableEntityMetadata()
 	if merr != nil {
 		r.absorb(RecoveryStageMetadata, merr)
@@ -207,12 +207,12 @@ func (r *RecoveryManager) PerformRecovery() (*protocol.RecoveryStats, error) {
 
 // validateAndRepairStorage validates storage integrity and repairs corruption
 //
-// WS-C C6 seam: storage.ValidateStorageIntegrity/RepairCorruption are
+// Seam: storage.ValidateStorageIntegrity/RepairCorruption are
 // intentionally NOT implemented by the storage engine (an empty success
 // would claim a validation that never ran; the classified recovery scan that
 // follows already enforces integrity fail-closed). ErrNotImplemented from
-// validation therefore means "capability unavailable" — log once and proceed
-// to real recovery — never a boot refusal. Any other error still ends
+// validation therefore means "capability unavailable", log once and proceed
+// to real recovery, never a boot refusal. Any other error still ends
 // recovery early (absorbed Fatal, fail closed).
 func (r *RecoveryManager) validateAndRepairStorage() (*protocol.RecoveryStats, error) {
 	r.logger.Info("Validating storage integrity...")
@@ -299,7 +299,7 @@ func (r *RecoveryManager) recoverDurableQueues(stats *protocol.RecoveryStats, me
 		if queue.Durable {
 			// Capture the ordinal EXACTLY as persisted, before DeclareQueue's
 			// resolveQueueOrdinal cold path can silently allocate and persist a
-			// fresh one for a record that still reads 0 — see
+			// fresh one for a record that still reads 0, see
 			// queueOrdinalsAtDeclare's field doc.
 			r.queueOrdinalsAtDeclare[queue.Name] = queue.Ordinal
 
@@ -333,27 +333,27 @@ func (r *RecoveryManager) recoverDurableQueues(stats *protocol.RecoveryStats, me
 //
 // The shared WAL is never purged when a queue is deleted (DeleteQueue only
 // tears down the in-memory ring), and recoverable records are gathered by
-// queue NAME. So records from several past "incarnations" of the same name —
-// each minted under a different ordinal — can all surface here, and records
+// queue NAME. So records from several past "incarnations" of the same name,
+// each minted under a different ordinal, can all surface here, and records
 // can survive for a queue that no longer exists at all. The ordinal and the
 // existence of a metadata record for queueName MUST be resolved BEFORE any
 // message is loaded into the ring, so records belonging to dead incarnations
-// or deleted queues are never loaded in the first place — loading them and
+// or deleted queues are never loaded in the first place, loading them and
 // then discarding would still let the ordinal-mismatch panic below trip on
 // perfectly ordinary dead-incarnation records.
-// EVERY FAULT IS ENUMERATED AND NOTHING ALREADY READ IS THROWN AWAY. A fatal
+// Every fault is enumerated and nothing already read is thrown away. A fatal
 // fault is confined to the QUEUE (or, upstream, the WAL file) that produced it:
-// that queue's records are quarantined — named, counted, not loaded — and every
-// other queue is still recovered. It used to `return true` on the first fatal
-// fault, and the wal-scan branch below used to DISCARD the recoverableMessages
-// map it had just been handed. Measured consequence (review-3 B-1): with
-// --unsafe-recovery, one flipped bit in one of six WAL files cost all 271,080
-// confirmed durable messages in the directory while the operator-facing cost
-// statement named one file.
+// that queue's records are quarantined, named, counted, not loaded, and every
+// other queue is still recovered. Returning on the first fatal
+// fault, or discarding the recoverableMessages map the wal-scan branch is
+// handed, would cost far more than the fault: with --unsafe-recovery, one
+// flipped bit in one of six WAL files would lose every confirmed durable
+// message in the directory while the operator-facing cost statement named
+// one file.
 func (r *RecoveryManager) recoverPersistentMessages(stats *protocol.RecoveryStats) {
 	r.logger.Info("Recovering persistent messages...")
 
-	// Partial data is returned alongside the fault deliberately — a quarantined
+	// Partial data is returned alongside the fault deliberately; a quarantined
 	// file must not cost us the records we DID read, whatever its class.
 	recoverableMessages, err := r.storage.GetRecoverableMessages()
 	if err != nil {
@@ -375,29 +375,27 @@ func (r *RecoveryManager) recoverPersistentMessages(stats *protocol.RecoveryStat
 			//
 			// The inference "absent record ⇒ deleted queue" is unsound in
 			// general, and the recon named three other producers of absence.
-			// The DANGEROUS one — a metadata record that is PRESENT but
+			// The DANGEROUS one, a metadata record that is PRESENT but
 			// unreadable, which ListQueues silently skips and GetQueue then
-			// fails on — is now fatal, and it is fatal on the branch above
+			// fails on, is fatal, and it is fatal on the branch above
 			// (oerr != nil), not here: existingOrdinalLocked and
-			// loadQueueFromDisk were made to distinguish "absent" from
-			// "present but unreadable", which is exactly the distinction that
-			// was missing.
+			// loadQueueFromDisk distinguish "absent" from
+			// "present but unreadable".
 			//
-			// What is left here is GENUINE ABSENCE, and genuine absence is what
+			// What is left here is genuine absence, and genuine absence is what
 			// queue.delete produces. Classifying it fatal would mean that
-			// deleting a durable queue that still had a backlog — an ordinary
-			// AMQP operation — bricks the next restart, because DeleteQueue
+			// deleting a durable queue that still had a backlog, an ordinary
+			// AMQP operation, bricks the next restart, because DeleteQueue
 			// tears down the ring but never purges the shared WAL, so leftover
 			// records are the NORM after any such delete. Two existing tests
 			// assert that boot explicitly. This is therefore BENIGN-but-counted
 			// rather than fatal, and it stays that way until a queue-delete
-			// tombstone (recon-recovery S3) makes "deleted" a fact rather than
-			// an inference. See .notes/loop-2/step3.md for the full argument;
-			// the tombstone is the one change that lets this become fatal
+			// tombstone makes "deleted" a fact rather than
+			// an inference. The tombstone is the one change that lets this become fatal
 			// without breaking delete.
 			//
 			// Non-durable leftovers are likewise discarded: AMQP 0-9-1
-			// §1.7.2.1 says a non-durable queue must not survive a restart, so
+			// says a non-durable queue must not survive a restart, so
 			// there is nothing here a client was ever promised.
 			var lo, hi uint64
 			var durableCount int
@@ -436,8 +434,8 @@ func (r *RecoveryManager) recoverPersistentMessages(stats *protocol.RecoveryStat
 			// server restart. DeclareQueue persists a metadata record for
 			// EVERY queue (the Durable check only gates updateDurableMetadata),
 			// so a transient queue leaves a permanent record with an allocated
-			// ordinal, and any DeliveryMode==2 message published to it used to
-			// take Case A here — loaded into a live QueueState that a client
+			// ordinal, and any DeliveryMode==2 message published to it would
+			// take Case A here if it were loaded, into a live QueueState that a client
 			// redeclaring durable=false then inherited, messages and all.
 			//
 			// The records are reaped rather than loaded. StoreQueue is
@@ -455,7 +453,7 @@ func (r *RecoveryManager) recoverPersistentMessages(stats *protocol.RecoveryStat
 
 		if queueOrdinal == 0 {
 			// Case D: metadata record exists but carries Ordinal==0 while
-			// records exist for it — a genuine pre-packing data directory.
+			// records exist for it; a genuine pre-packing data directory.
 			// This is the ONLY case allowed to report ErrLegacyDataDirectory.
 			var count uint64
 			var minTag, maxTag uint64
@@ -482,23 +480,23 @@ func (r *RecoveryManager) recoverPersistentMessages(stats *protocol.RecoveryStat
 				r.recordDiscarded(RecoveryStageQueue, int(count))
 				continue
 			}
-			// No DeliveryMode==2 records at all — nothing to recover, nothing
+			// No DeliveryMode==2 records at all; nothing to recover, nothing
 			// to refuse over.
 			continue
 		}
 
 		// Case E is checked in a PRE-PASS, before a single record of this queue
 		// is loaded. A record whose tag ordinal EXCEEDS the queue's assigned
-		// ordinal is never a dead incarnation — it is metadata corruption (the
-		// persisted ordinal regressed) — and it means this queue's whole
-		// recovered tag space is untrustworthy. Detecting it mid-load, which is
-		// what the loop below used to do, left however many records had already
+		// ordinal is never a dead incarnation, it is metadata corruption (the
+		// persisted ordinal regressed), and it means this queue's whole
+		// recovered tag space is untrustworthy. Detecting it mid-load, which a
+		// mid-load check would do, leaves however many records had already
 		// been loaded sitting in a ring whose sequence was never restored
-		// (RecoverQueue is not reached), so "abandoned" was not what actually
-		// happened. Pre-passing makes the quarantine total and the cost
+		// (RecoverQueue is not reached), so "abandoned" would not be what actually
+		// happens. Pre-passing makes the quarantine total and the cost
 		// statement true.
 		// Count the queue's durable records once, so a quarantine fault can
-		// report the exact number of records it abandons (spec 06 §3.2).
+		// report the exact number of records it abandons.
 		durableInQueue := 0
 		for _, message := range messages {
 			if message.DeliveryMode == 2 {
@@ -541,7 +539,7 @@ func (r *RecoveryManager) recoverPersistentMessages(stats *protocol.RecoveryStat
 			}
 			tagOrdinal := broker.TagOrdinal(message.DeliveryTag)
 			if tagOrdinal < queueOrdinal {
-				// Case B: a dead incarnation's record. Discard — do not load,
+				// Case B: a dead incarnation's record. Discard; do not load,
 				// do not count.
 				discardedCount++
 				if !hasDiscarded || message.DeliveryTag < discardedLo {
@@ -562,11 +560,11 @@ func (r *RecoveryManager) recoverPersistentMessages(stats *protocol.RecoveryStat
 			// queue's next delivery-tag sequence from maxTag, and its safety
 			// argument is that any record still on disk comes back inside
 			// [minTag, maxTag] so a resumed sequence cannot mint a tag whose
-			// bytes are still present. Narrowing the span to any subset — the
-			// unacknowledged one was the concrete proposal — reintroduces
+			// bytes are still present. Narrowing the span to any subset, the
+			// unacknowledged one was the concrete proposal, reintroduces
 			// exactly that collision against a globally tag-keyed shared WAL,
 			// where it silently destroys the newly published messages. Marked
-			// never-resurrect; see .notes/loop-2/deferred-ack-durability.md.
+			// never-resurrect.
 			if !hasRecovered || message.DeliveryTag < minTag {
 				minTag = message.DeliveryTag
 			}
@@ -608,7 +606,7 @@ func (r *RecoveryManager) recoverPersistentMessages(stats *protocol.RecoveryStat
 			// is strictly below the queue's CURRENT ordinal, and an ordinal is
 			// write-once per incarnation and never reclaimed, so the record
 			// provably belongs to an incarnation that was deleted. AMQP
-			// §1.7.2.10 says its messages went with it.
+			// says its messages went with it.
 			r.addFault(interfaces.BenignFault(RecoveryStageQueue, "queue "+queueName,
 				fmt.Sprintf("discarded %d record(s) from a dead incarnation (tag ordinals %d..%d, current ordinal %d)",
 					discardedCount, broker.TagOrdinal(discardedLo), broker.TagOrdinal(discardedHi), queueOrdinal)))
@@ -628,9 +626,9 @@ func (r *RecoveryManager) recoverPersistentMessages(stats *protocol.RecoveryStat
 // they demand opposite responses at recovery time:
 //
 //   - hasRecord == false means no metadata record exists for this name. That
-//     is NOT proof the queue was deleted — see the Case C comment in
-//     recoverPersistentMessages for the three other ways absence is produced —
-//     which is why it is now fatal for durable records rather than a silent
+//     is NOT proof the queue was deleted, see the Case C comment in
+//     recoverPersistentMessages for the three other ways absence is produced,
+//     which is why it is fatal for durable records rather than a silent
 //     discard.
 //   - hasRecord == true, ordinal == 0 means a metadata record exists but
 //     never had a composite-tag ordinal assigned: a genuine pre-packing
@@ -642,7 +640,7 @@ func (r *RecoveryManager) recoverPersistentMessages(stats *protocol.RecoveryStat
 //     `if queue.Durable` branch.
 //
 // The ordinal comes from the value captured before recoverDurableQueues
-// (re)declared the queue (the normal case for any durable queue — see
+// (re)declared the queue (the normal case for any durable queue, see
 // queueOrdinalsAtDeclare's field doc), or from the currently persisted
 // record for a queue that path never touched, e.g. a non-durable queue that
 // nonetheless holds recoverable persistent messages.
@@ -679,8 +677,8 @@ func (r *RecoveryManager) recoverPendingAcknowledgments(stats *protocol.Recovery
 		r.logger.Warn("Failed to cleanup expired acknowledgments", zap.Error(err))
 	}
 
-	// CRITICAL FIX: Rebuild global delivery index during crash recovery
-	// This ensures ACKs can be routed correctly after server restart
+	// Rebuild the global delivery index during crash recovery so ACKs can be
+	// routed correctly after a server restart
 	for _, pendingAck := range pendingAcks {
 		if !pendingAck.DeliveredAt.IsZero() {
 			age := time.Since(pendingAck.DeliveredAt)

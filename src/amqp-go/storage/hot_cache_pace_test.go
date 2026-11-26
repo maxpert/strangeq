@@ -1,20 +1,20 @@
 package storage
 
-// TASK 2 — the publisher is paced to the hot cache's BYTE budget.
+// The publisher is paced to the hot cache's byte budget.
 //
-// The defect: the per-queue hot cache holds 64 MiB (~1,015 64 KiB bodies) while
-// the queue's message-count depth high-water mark is 52,428 messages (the
-// shipped engine.maxqueuebacklog default). The publisher is therefore allowed
-// to run ~51,000 messages ahead of the FIFO consumer; the delivered head is
-// evicted from RAM long before it is read, and ~96 % of deliveries take a cold
-// WAL pread.
+// Without byte pacing the publisher runs far ahead: the per-queue hot cache
+// holds 64 MiB (~1,015 64 KiB bodies) while the queue's message-count depth
+// high-water mark is 52,428 messages (the shipped engine.maxqueuebacklog
+// default). The publisher is therefore allowed to run ~51,000 messages ahead of
+// the FIFO consumer; the delivered head is evicted from RAM long before it is
+// read, and ~96 % of deliveries take a cold WAL pread.
 //
-// The fix repurposes the existing reader backpressure gate: the storage layer
-// answers "would the queue's hot cache refuse one more message this size?" and
-// the broker turns that answer into reader backpressure. These tests pin the
-// storage half — the gate must arm EXACTLY at the byte budget, must clear the
-// instant an acknowledgement frees room, and must never arm for a message it
-// could never admit.
+// The existing reader backpressure gate is therefore driven by the byte budget:
+// the storage layer answers "would the queue's hot cache refuse one more
+// message this size?" and the broker turns that answer into reader
+// backpressure. These tests pin the storage half: the gate must arm exactly at
+// the byte budget, must clear the instant an acknowledgement frees room, and
+// must never arm for a message it could never admit.
 
 import (
 	"testing"
@@ -47,7 +47,7 @@ func paceMsg(tag uint64) *protocol.Message {
 	}
 }
 
-// TestHotCachePaceGate_ArmsExactlyAtTheByteBudget is the core D-B assertion:
+// TestHotCachePaceGate_ArmsExactlyAtTheByteBudget is the core gate assertion:
 // while the queue has room for one more message the gate is nil; the moment the
 // budget is spent the gate arms; and an acknowledgement that frees one entry
 // clears it again.
@@ -69,7 +69,7 @@ func TestHotCachePaceGate_ArmsExactlyAtTheByteBudget(t *testing.T) {
 	require.Equal(t, int64(capacity*charge), ds.HotCacheResidentBytes(queue),
 		"fixture premise: the queue must be exactly full")
 
-	// Full: the NEXT message of the same size does not fit.
+	// Full: the next message of the same size does not fit.
 	gate := ds.HotCachePaceGate(queue, paceMsg(99))
 	require.NotNil(t, gate, "a full queue must arm the pacing gate")
 	require.True(t, gate.AtHighWaterMark())
@@ -87,7 +87,7 @@ func TestHotCachePaceGate_ArmsExactlyAtTheByteBudget(t *testing.T) {
 
 // TestHotCachePaceGate_NeverArmsForAnOversizedMessage pins the documented
 // "oversized durable publish succeeds disk-only" path: a message larger than
-// the WHOLE per-queue budget can never be admitted, so arming a gate on it
+// the whole per-queue budget can never be admitted, so arming a gate on it
 // would park the producer forever. The gate must stay nil.
 func TestHotCachePaceGate_NeverArmsForAnOversizedMessage(t *testing.T) {
 	const queue = "pace-q"

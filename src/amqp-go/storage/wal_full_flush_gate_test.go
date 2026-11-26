@@ -52,7 +52,7 @@ func fullFlushLoadFixture(t *testing.T, cfg WALConfig) *WALManager {
 	return wm
 }
 
-// TestWALFullFlushGate_BarrierStaysZeroUnderLoad: in barrier mode no
+// TestWALFullFlushGate_BarrierStaysZeroUnderLoad checks that in barrier mode no
 // load-coupled site issues F_FULLFSYNC; a clean close does.
 func TestWALFullFlushGate_BarrierStaysZeroUnderLoad(t *testing.T) {
 	cfg := crashModelTestConfig(false) // barrier
@@ -64,7 +64,7 @@ func TestWALFullFlushGate_BarrierStaysZeroUnderLoad(t *testing.T) {
 	qw := wm.sharedWAL
 
 	// Everything above boot is off the traffic path; the gate is the window
-	// AFTER boot and BEFORE close.
+	// after boot and before close.
 	before := WALFullFlushTotal()
 
 	for tag := uint64(1); tag <= 60; tag++ {
@@ -98,7 +98,7 @@ func TestWALFullFlushGate_BarrierStaysZeroUnderLoad(t *testing.T) {
 }
 
 // TestWALFullFlushGate_ForceFlushIssuesFullFlashes is the control: force_flush
-// DOES issue F_FULLFSYNC during the same load, proving the counter is live.
+// does issue F_FULLFSYNC during the same load, proving the counter is live.
 func TestWALFullFlushGate_ForceFlushIssuesFullFlashes(t *testing.T) {
 	cfg := crashModelTestConfig(true) // force_flush
 	cfg.FileSize = 4096

@@ -1,8 +1,8 @@
 package protocol
 
-// Golden vectors are the METHOD ARGUMENT bytes captured from
+// Golden vectors are the method argument bytes captured from
 // github.com/rabbitmq/amqp091-go v1.10.0 and cross-checked against the
-// AMQP 0-9-1 field order (amqp0-9-1.xml). NEVER regenerate them from this
+// AMQP 0-9-1 field order (amqp0-9-1.xml). Never regenerate them from this
 // package's Serialize.
 
 import (
@@ -137,7 +137,7 @@ func TestGolden_ExchangeDelete(t *testing.T) {
 		mk(0x00, &ExchangeDeleteMethod{Exchange: "ex"}),
 		mk(0x01, &ExchangeDeleteMethod{Exchange: "ex", IfUnused: true}),
 		mk(0x02, &ExchangeDeleteMethod{Exchange: "ex", NoWait: true}),
-		mk(0x03, &ExchangeDeleteMethod{Exchange: "ex", IfUnused: true, NoWait: true}), // synthetic, from the §3.1 bit order
+		mk(0x03, &ExchangeDeleteMethod{Exchange: "ex", IfUnused: true, NoWait: true}), // synthetic, from the bit order
 	}
 	cases[0].name = "none"
 	cases[1].name = "if-unused"
@@ -175,7 +175,7 @@ func TestGolden_ExchangeUnbind(t *testing.T) {
 }
 
 func TestGolden_QueueUnbind(t *testing.T) {
-	// queue.unbind (50.50) has NO no-wait bit: the arguments table follows
+	// queue.unbind (50.50) has no no-wait bit: the arguments table follows
 	// the routing key directly.
 	runGolden(t, []goldenCase{
 		{"empty-args", cat(qbPrefix, emptyTable),
@@ -292,7 +292,7 @@ func TestWireDecode_MalformedTables(t *testing.T) {
 }
 
 func TestWireDecode_AbsentTrailingFieldsTolerated(t *testing.T) {
-	// A method with NO flag octet and NO table decodes with all flags false
+	// A method with no flag octet and no table decodes with all flags false
 	// and a non-nil empty arguments map (matching the tolerance of the
 	// basic.publish/basic.get decoders).
 	t.Run("queue.bind", func(t *testing.T) {

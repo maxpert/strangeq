@@ -45,7 +45,7 @@ func newTestServer(t *testing.T) *Server {
 	storageBroker := broker.NewStorageBroker(storageImpl, cfg.GetEngine())
 	unifiedBroker := NewStorageBrokerAdapter(storageBroker)
 
-	// E8/C4: bare &Server{} ⇒ Shutdown closes neither broker nor storage. Close
+	// Bare &Server{} ⇒ Shutdown closes neither broker nor storage. Close
 	// explicitly, broker FIRST then storage.
 	t.Cleanup(func() {
 		storageBroker.Close() // does NOT close storage
@@ -64,7 +64,7 @@ func newTestServer(t *testing.T) *Server {
 	}
 }
 
-// newTestServer and createTestStorage removed — using storage.NewStorageEngineWithDataDir directly.
+// newTestServer and createTestStorage removed, using storage.NewStorageEngineWithDataDir directly.
 
 // newPipeConn creates a protocol.Connection backed by a net.Pipe so that
 // response frames can be written without a real TCP connection. A background
@@ -72,7 +72,7 @@ func newTestServer(t *testing.T) *Server {
 func newPipeConn(t *testing.T) *protocol.Connection {
 	t.Helper()
 	clientConn, serverConn := net.Pipe()
-	// E9: close BOTH ends. The client end is otherwise never closed, so the
+	// Close BOTH ends. The client end is otherwise never closed, so the
 	// io.Copy drain goroutine below blocks forever and leaks 1 goroutine + 2 fds
 	// per call.
 	t.Cleanup(func() { clientConn.Close(); serverConn.Close() })
@@ -214,7 +214,7 @@ func TestQueueBindEmptyNameResolvesCurrentQueue(t *testing.T) {
 		t.Fatalf("handleQueueDeclare failed: %v", err)
 	}
 
-	// Now bind with empty queue name — should resolve to "my-queue"
+	// Now bind with empty queue name; should resolve to "my-queue"
 	bindMethod := &protocol.QueueBindMethod{
 		Queue:      "",
 		Exchange:   "",
@@ -241,9 +241,9 @@ func TestQueueBindEmptyNameNoCurrentQueueReturnsError(t *testing.T) {
 	ch := protocol.NewChannel(1, conn)
 	conn.Channels.Store(uint16(1), ch)
 
-	// Do NOT declare any queue first — CurrentQueue is empty
+	// Do NOT declare any queue first; CurrentQueue is empty
 
-	// Bind with empty queue name — should fail (502 syntax error per spec)
+	// Bind with empty queue name: should fail (502 syntax error per spec)
 	bindMethod := &protocol.QueueBindMethod{
 		Queue:      "",
 		Exchange:   "",
@@ -260,7 +260,7 @@ func TestQueueBindEmptyNameNoCurrentQueueReturnsError(t *testing.T) {
 	if err == nil {
 		t.Error("handleQueueBind with empty queue name and no current queue should return an error (spec: 502 syntax error)")
 	}
-	// WS-B: the error wraps the errNoCurrentQueue sentinel (mapped to 404).
+	// The error wraps the errNoCurrentQueue sentinel (mapped to 404).
 	if !errors.Is(err, errNoCurrentQueue) {
 		t.Errorf("expected errors.Is(err, errNoCurrentQueue), got %v", err)
 	}
@@ -290,7 +290,7 @@ func TestQueueDeleteEmptyNameResolvesCurrentQueue(t *testing.T) {
 		t.Fatalf("handleQueueDeclare failed: %v", err)
 	}
 
-	// Delete with empty queue name — should resolve to "delete-me-queue"
+	// Delete with empty queue name: should resolve to "delete-me-queue"
 	deleteMethod := &protocol.QueueDeleteMethod{
 		Queue:    "",
 		IfUnused: false,
@@ -315,7 +315,7 @@ func TestQueueDeleteEmptyNameNoCurrentQueueReturnsError(t *testing.T) {
 	ch := protocol.NewChannel(1, conn)
 	conn.Channels.Store(uint16(1), ch)
 
-	// No queue declared — CurrentQueue is empty
+	// No queue declared; CurrentQueue is empty
 	deleteMethod := &protocol.QueueDeleteMethod{
 		Queue:    "",
 		IfUnused: false,
@@ -330,7 +330,7 @@ func TestQueueDeleteEmptyNameNoCurrentQueueReturnsError(t *testing.T) {
 	if err == nil {
 		t.Error("handleQueueDelete with empty queue name and no current queue should return an error (spec: 502 syntax error)")
 	}
-	// WS-B: the error wraps the errNoCurrentQueue sentinel (mapped to 404).
+	// The error wraps the errNoCurrentQueue sentinel (mapped to 404).
 	if !errors.Is(err, errNoCurrentQueue) {
 		t.Errorf("expected errors.Is(err, errNoCurrentQueue), got %v", err)
 	}

@@ -12,14 +12,14 @@ import (
 
 // TestCloseConnection_Graceful320 proves a live peer receives connection.close
 // with reply-code 320 and the operator reason, and that the server removes the
-// connection after the peer replies close-ok (FR-API-021, spec §5.4 test 34).
+// connection after the peer replies close-ok.
 func TestCloseConnection_Graceful320(t *testing.T) {
-	srv, addr := startWSBServer(t, nil, nil)
+	srv, addr := startWireServer(t, nil, nil)
 
 	r := dialRaw(t, addr)
 	r.handshake("guest", "guest", 0, 0)
 
-	conn := wsbServerConn(srv)
+	conn := wireServerConn(srv)
 	require.NotNil(t, conn, "the handshake must have registered a server-side connection")
 
 	require.NoError(t, srv.CloseConnection(conn.ID, "operator requested close"))
@@ -31,9 +31,9 @@ func TestCloseConnection_Graceful320(t *testing.T) {
 	r.send(0, 10, 51, []byte{})
 
 	deadline := time.Now().Add(2 * time.Second)
-	for wsbConnCount(srv) != 0 {
+	for wireConnCount(srv) != 0 {
 		if time.Now().After(deadline) {
-			t.Fatalf("connection was not removed after close-ok within 2s (count=%d)", wsbConnCount(srv))
+			t.Fatalf("connection was not removed after close-ok within 2s (count=%d)", wireConnCount(srv))
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -41,12 +41,12 @@ func TestCloseConnection_Graceful320(t *testing.T) {
 
 // TestCloseConnection_ReasonSanitised proves a reason with CR/LF and >255 bytes
 // is delivered as a single well-formed shortstr frame with the control bytes
-// stripped and the length capped (SEC-085, spec §5.4 test 35).
+// stripped and the length capped.
 func TestCloseConnection_ReasonSanitised(t *testing.T) {
-	srv, addr := startWSBServer(t, nil, nil)
+	srv, addr := startWireServer(t, nil, nil)
 	r := dialRaw(t, addr)
 	r.handshake("guest", "guest", 0, 0)
-	conn := wsbServerConn(srv)
+	conn := wireServerConn(srv)
 	require.NotNil(t, conn)
 
 	reason := "bad\r\nreason\x00" + strings.Repeat("x", 400)
@@ -64,7 +64,7 @@ func TestCloseConnection_ReasonSanitised(t *testing.T) {
 }
 
 // TestCloseConnection_ReasonRuneBoundary pins the rune-boundary truncation
-// (WS4 review finding 7): 254 ASCII bytes plus a 2-byte rune is 256 bytes, and
+// (a regression): 254 ASCII bytes plus a 2-byte rune is 256 bytes, and
 // the 255-byte cap must drop the rune WHOLE rather than split it into invalid
 // UTF-8.
 func TestCloseConnection_ReasonRuneBoundary(t *testing.T) {
@@ -78,14 +78,14 @@ func TestCloseConnection_ReasonRuneBoundary(t *testing.T) {
 }
 
 // TestCloseConnection_StuckForcesBounded proves a peer that never replies
-// close-ok is force-closed within closeOKTimeout (spec §5.4 test 36).
+// close-ok is force-closed within closeOKTimeout.
 func TestCloseConnection_StuckForcesBounded(t *testing.T) {
-	srv, addr := startWSBServer(t, nil, func(s *Server) {
+	srv, addr := startWireServer(t, nil, func(s *Server) {
 		s.closeOKTimeoutOverride = 50 * time.Millisecond
 	})
 	r := dialRaw(t, addr)
 	r.handshake("guest", "guest", 0, 0)
-	conn := wsbServerConn(srv)
+	conn := wireServerConn(srv)
 	require.NotNil(t, conn)
 
 	require.NoError(t, srv.CloseConnection(conn.ID, "stuck peer"))
@@ -95,7 +95,7 @@ func TestCloseConnection_StuckForcesBounded(t *testing.T) {
 }
 
 // TestCloseConnection_NotFound proves an unknown id yields the exported
-// sentinel (spec §5.4 test 37).
+// sentinel.
 func TestCloseConnection_NotFound(t *testing.T) {
 	srv, _ := newEntityTestServer(t)
 	err := srv.CloseConnection("no-such-connection", "x")
@@ -105,10 +105,10 @@ func TestCloseConnection_NotFound(t *testing.T) {
 // TestCloseConnection_IdempotentExactlyOnce proves failConnection's CAS makes
 // the handshake exactly-once: a second CloseConnection sends no second frame.
 func TestCloseConnection_IdempotentExactlyOnce(t *testing.T) {
-	srv, addr := startWSBServer(t, nil, nil)
+	srv, addr := startWireServer(t, nil, nil)
 	r := dialRaw(t, addr)
 	r.handshake("guest", "guest", 0, 0)
-	conn := wsbServerConn(srv)
+	conn := wireServerConn(srv)
 	require.NotNil(t, conn)
 
 	require.NoError(t, srv.CloseConnection(conn.ID, "first"))
@@ -121,10 +121,10 @@ func TestCloseConnection_IdempotentExactlyOnce(t *testing.T) {
 // TestCloseConnection_ConcurrentExactlyOnce is the -race assertion that two
 // concurrent CloseConnection calls emit exactly one connection.close frame.
 func TestCloseConnection_ConcurrentExactlyOnce(t *testing.T) {
-	srv, addr := startWSBServer(t, nil, nil)
+	srv, addr := startWireServer(t, nil, nil)
 	r := dialRaw(t, addr)
 	r.handshake("guest", "guest", 0, 0)
-	conn := wsbServerConn(srv)
+	conn := wireServerConn(srv)
 	require.NotNil(t, conn)
 
 	var wg sync.WaitGroup
@@ -148,10 +148,9 @@ func TestCloseConnection_ConcurrentExactlyOnce(t *testing.T) {
 }
 
 // TestCloseConnection_RaceWithTeardown closes a connection while its reader is
-// parked mid-frame and its teardown runs; -race clean, exactly one close frame
-// (spec §5.3 test 20).
+// parked mid-frame and its teardown runs; -race clean, exactly one close frame.
 func TestCloseConnection_RaceWithTeardown(t *testing.T) {
-	srv, addr := startWSBServer(t, nil, func(s *Server) {
+	srv, addr := startWireServer(t, nil, func(s *Server) {
 		// Shorten the bounded force-close so the test does not wait 3 s.
 		s.closeOKTimeoutOverride = 200 * time.Millisecond
 	})
@@ -160,7 +159,7 @@ func TestCloseConnection_RaceWithTeardown(t *testing.T) {
 	r.openChannel(1)
 	r.declareQueue(1, "race-q")
 
-	conn := wsbServerConn(srv)
+	conn := wireServerConn(srv)
 	require.NotNil(t, conn)
 
 	// Park the server reader mid-frame: three bytes of a seven-byte frame
@@ -178,7 +177,7 @@ func TestCloseConnection_RaceWithTeardown(t *testing.T) {
 	r.expectEOF()
 
 	deadline := time.Now().Add(3 * time.Second)
-	for wsbConnCount(srv) != 0 {
+	for wireConnCount(srv) != 0 {
 		if time.Now().After(deadline) {
 			t.Fatalf("connection not torn down within 3s")
 		}

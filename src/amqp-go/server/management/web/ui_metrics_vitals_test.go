@@ -7,8 +7,8 @@ import (
 // TestUI_MetricsManagement5xxTile (BUG 1): amqp_management_requests_total is
 // labelled with the literal status classes "2".."5" (metrics/management.go
 // statusClassLabel = strconv.Itoa). The mgmt_5xx tile selects status_class="5",
-// so a present 5-class series must render its number with a bad severity — never
-// a permanent em-dash — and the 2-class series must not bleed into it.
+// so a present 5-class series must render its number with a bad severity, never
+// a permanent em-dash, and the 2-class series must not bleed into it.
 func TestUI_MetricsManagement5xxTile(t *testing.T) {
 	stub := newStub()
 	stub.set(func(s *stubAPI) {

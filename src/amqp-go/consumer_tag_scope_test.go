@@ -13,7 +13,7 @@ import (
 )
 
 // ============================================================================
-// Loop-2 item 1: consumer-tag identity is scoped PER CHANNEL, not broker-global.
+// Consumer-tag identity is scoped per channel, not broker-global.
 //
 // AMQP 0-9-1, basic.consume, field `consumer-tag`:
 //
@@ -22,26 +22,25 @@ import (
 //
 // and the accompanying rule:
 //
-//	"The client MUST NOT specify a tag that refers to an existing consumer.
+//	"The client must not specify a tag that refers to an existing consumer.
 //	 Error code: not-allowed"
 //
 // `not-allowed` is reply code 530, and AMQP 0-9-1's reply-code table classes
-// 530 as a CONNECTION exception (unlike 403/404/405/406, which are channel
+// 530 as a connection exception (unlike 403/404/405/406, which are channel
 // exceptions). So the two arms of the spec are:
 //
 //	same channel, duplicate tag      -> connection.close(530), connection dies
 //	different channel, same tag      -> both consumers work independently
 //
-// The second arm is what makes this a scoping fix rather than a blanket
-// "reject duplicates" shortcut: a fix that rejected every duplicate would pass
-// arm 1 and fail arm 2.
+// The second arm is what makes this a scoping rule rather than a blanket
+// "reject duplicates" shortcut: rejecting every duplicate would pass arm 1 and
+// fail arm 2.
 //
-// PRE-FIX BEHAVIOUR these predicates detect (mutation proof, see .notes):
-// the broker keyed activeConsumers by the bare tag broker-globally, so the
-// second registration silently overwrote the first. Arm 1 produced a
-// consume-ok and a live connection (no 530 at all). Arm 2 produced ack
-// routing into the wrong queue and starvation of the loser at exactly its
-// prefetch window.
+// The predicates detect keying activeConsumers by the bare tag broker-globally:
+// the second registration would silently overwrite the first. Arm 1 would then
+// produce a consume-ok and a live connection (no 530 at all). Arm 2 would
+// route acks into the wrong queue and starve the loser at exactly its prefetch
+// window.
 // ============================================================================
 
 var ctagPortCounter atomic.Int64
@@ -65,9 +64,9 @@ func ctagServer(t *testing.T) (string, func()) {
 }
 
 // TestConsumerTagScope_DuplicateOnSameChannelIsConnectionException530 pins the
-// FIRST spec arm: reusing a consumer tag on the SAME channel is a hard error,
+// first spec arm: reusing a consumer tag on the same channel is a hard error,
 // and a hard error in AMQP 0-9-1 is a connection exception. The predicate
-// asserts BOTH halves — the code is 530 AND it arrived as a connection close
+// asserts both halves: the code is 530 and it arrived as a connection close
 // (Connection.NotifyClose fires, Connection.IsClosed()), because a channel
 // exception carrying 530 would be a different, wrong, behaviour.
 func TestConsumerTagScope_DuplicateOnSameChannelIsConnectionException530(t *testing.T) {
@@ -100,7 +99,7 @@ func TestConsumerTagScope_DuplicateOnSameChannelIsConnectionException530(t *test
 		t.Fatalf("first consume must succeed: %v", err)
 	}
 
-	// Second consume, SAME channel, SAME tag. Per the spec this is a hard
+	// Second consume, same channel, same tag. Per the spec this is a hard
 	// error; the broker must raise 530 as a connection exception.
 	_, secondErr := ch.Consume(q.Name, tag, false, false, false, false, nil)
 
@@ -137,15 +136,15 @@ func TestConsumerTagScope_DuplicateOnSameChannelIsConnectionException530(t *test
 	}
 }
 
-// TestConsumerTagScope_SameTagOnDifferentChannelsBothConsume pins the SECOND
-// spec arm: the same tag on two DIFFERENT channels of one connection is legal
+// TestConsumerTagScope_SameTagOnDifferentChannelsBothConsume pins the second
+// spec arm: the same tag on two different channels of one connection is legal
 // and both consumers must work independently.
 //
-// The predicate is deliberately built to fail under the pre-fix global keying:
-// prefetch is 1 and each queue holds more messages than that window, so a
-// consumer whose ConsumerState was overwritten (or whose acks were routed to
-// the other queue's state) can never get its gate credit back and pins at
-// exactly one delivery — the production starvation signature.
+// The predicate is deliberately built to fail under global keying: prefetch is
+// 1 and each queue holds more messages than that window, so a consumer whose
+// ConsumerState was overwritten (or whose acks were routed to the other queue's
+// state) can never get its gate credit back and pins at exactly one delivery
+// (the production starvation signature).
 func TestConsumerTagScope_SameTagOnDifferentChannelsBothConsume(t *testing.T) {
 	url, stop := ctagServer(t)
 	defer stop()
@@ -183,7 +182,7 @@ func TestConsumerTagScope_SameTagOnDifferentChannelsBothConsume(t *testing.T) {
 		arms[i] = &arm{ch: ch, queue: qName}
 	}
 
-	// Publish BEFORE consuming so neither consumer can be starved merely by
+	// Publish before consuming so neither consumer can be starved merely by
 	// arriving late.
 	for _, a := range arms {
 		for j := 0; j < perQueue; j++ {
@@ -195,7 +194,7 @@ func TestConsumerTagScope_SameTagOnDifferentChannelsBothConsume(t *testing.T) {
 		}
 	}
 
-	// The same tag on two different channels. Both MUST be accepted.
+	// The same tag on two different channels. Both must be accepted.
 	for i, a := range arms {
 		recv, err := a.ch.Consume(a.queue, sharedTag, false, false, false, false, nil)
 		if err != nil {
@@ -205,7 +204,7 @@ func TestConsumerTagScope_SameTagOnDifferentChannelsBothConsume(t *testing.T) {
 		a.recv = recv
 	}
 
-	// Each arm must drain its OWN queue in full. Manual ack with prefetch 1
+	// Each arm must drain its own queue in full. Manual ack with prefetch 1
 	// means a mis-routed ack stalls the arm permanently.
 	type result struct {
 		idx  int
@@ -258,7 +257,7 @@ func TestConsumerTagScope_SameTagOnDifferentChannelsBothConsume(t *testing.T) {
 }
 
 // TestConsumerTagScope_SameTagOnDifferentConnectionsBothConsume is the
-// production shape of the defect: two instances of the SAME binary mint
+// production shape of the defect: two instances of the same binary mint
 // identical default consumer tags (amqp091-go derives them from os.Args[0]
 // plus a package-local counter), so two independent clients silently clobber
 // each other. Distinct connections are by construction distinct channels, so

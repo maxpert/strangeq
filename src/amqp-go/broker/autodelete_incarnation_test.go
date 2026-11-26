@@ -9,15 +9,14 @@ import (
 )
 
 // staleCaptureStorage poisons exactly one storage.GetQueue result, by running a
-// side effect AFTER the inner read has returned and then handing back the
+// side effect after the inner read has returned and then handing back the
 // pre-side-effect record. The embedded interface supplies every other method,
 // so this stays valid if interfaces.Storage grows.
 //
-// It is a value-injecting decorator, NOT a blocking double. Nothing in this
+// It is a value-injecting decorator, not a blocking double. Nothing in this
 // file asserts that a goroutine fails to complete within a deadline, and there
 // are no goroutines, sleeps or timeouts in it at all. That distinction is the
-// reason this fixture is admissible where the storage double rejected during
-// the Step 6 design debate was not.
+// reason this fixture is admissible where a blocking storage double would not be.
 type staleCaptureStorage struct {
 	interfaces.Storage
 	armedName string
@@ -26,32 +25,32 @@ type staleCaptureStorage struct {
 }
 
 func (s *staleCaptureStorage) GetQueue(name string) (*protocol.Queue, error) {
-	// The inner read completes and releases the metadata mutex BEFORE the side
+	// The inner read completes and releases the metadata mutex before the side
 	// effect runs, so the re-entrant DeleteQueue/DeclareQueue inside onFire
 	// cannot deadlock against it.
 	rec, err := s.Storage.GetQueue(name)
 	if err == nil && name == s.armedName && s.armed.CompareAndSwap(true, false) {
 		s.onFire()
 	}
-	// Deliberately returns the PRE-side-effect record: that is exactly what the
+	// Deliberately returns the pre-side-effect record: that is exactly what the
 	// racing interleaving hands the caller.
 	return rec, err
 }
 
-// TestLastConsumerAutoDeleteCannotDeleteSuccessor is the B-7 regression. The
+// TestLastConsumerAutoDeleteCannotDeleteSuccessor is a regression test. The
 // last-consumer auto-delete in UnregisterConsumer must tear down the
 // incarnation whose AutoDelete flag it read, never whatever currently answers
 // to the name.
 //
-// WHY THIS NEEDS A SEAM WHERE reaper_incarnation_test.go DOES NOT. reapSweep
-// RECEIVES its identity as a parameter, so a stale one can simply be handed to
-// it. UnregisterConsumer DERIVES its identity internally, one line before
-// acting on it — the sole storage.GetQueue in that function is the auto-delete
+// Why this needs a seam where reaper_incarnation_test.go does not. reapSweep
+// receives its identity as a parameter, so a stale one can simply be handed to
+// it. UnregisterConsumer derives its identity internally, one line before
+// acting on it: the sole storage.GetQueue in that function is the auto-delete
 // capture itself. Racing those two adjacent calls does not work, and this
-// fixture does not attempt it: measured with the fix reverted, a swept-stagger
+// fixture does not attempt it: measured without the incarnation check, a swept-stagger
 // delete+redeclare scored 0 detections in 200 iterations under -race and 200
-// without. The window is unreachable by TIMING and trivially reachable by
-// VALUE. Derived-not-received means untestable as written, not ungatable —
+// without. The window is unreachable by timing and trivially reachable by
+// value. Derived-not-received means untestable as written, not ungatable:
 // look one level down for the seam.
 func TestLastConsumerAutoDeleteCannotDeleteSuccessor(t *testing.T) {
 	b, cleanup := createTestBroker(t)
@@ -90,7 +89,7 @@ func TestLastConsumerAutoDeleteCannotDeleteSuccessor(t *testing.T) {
 		},
 	}
 
-	// Installed BEFORE any consumer exists, and never reassigned afterwards.
+	// Installed before any consumer exists, and never reassigned afterwards.
 	//
 	// b.storage is a plain interface field with no synchronization, and
 	// deliverMessage reads it on the consumerPollLoop goroutine that
@@ -131,14 +130,14 @@ func TestLastConsumerAutoDeleteCannotDeleteSuccessor(t *testing.T) {
 	if qs2.Ordinal() == ord1 {
 		t.Fatalf("redeclare reused ordinal %d; ordinals must never repeat within a broker run", ord1)
 	}
-	// PREMISE, not outcome. It guards against a vacuous run in which nothing
-	// was published, and it is invariant under the fix by construction:
+	// Premise, not outcome. It guards against a vacuous run in which nothing
+	// was published, and it is invariant under the incarnation check by construction:
 	// deleteQueueIncarnation never writes qs.waiting, and QueueState.Close()
-	// touches only closed/stopCh/wake. So it reads 3 on a fixed tree AND on a
-	// broken one — which is exactly what keeps it a premise instead of a
-	// circular assertion. It is deliberately NOT re-asserted after the call:
-	// there it could not distinguish the two trees, and an assertion no
-	// mutation can reach is not evidence.
+	// touches only closed/stopCh/wake. So it reads 3 with or without the
+	// incarnation check, which is exactly what keeps it a premise instead of a
+	// circular assertion. It is deliberately not re-asserted after the call:
+	// there it could not distinguish the two cases, and an assertion that no
+	// broken implementation can fail is not evidence.
 	if got := qs2.WaitingCount(); got != 3 {
 		t.Fatalf("successor waiting = %d, want 3; the assertions below would be vacuous", got)
 	}

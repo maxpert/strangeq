@@ -9,7 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestSegment_DeletedCountIncrement verifies that acknowledging messages
+// TestSegment_DeletedCountIncrement checks that acknowledging messages
 // correctly increments the deletedCount on the segment containing them.
 func TestSegment_DeletedCountIncrement(t *testing.T) {
 	tmpDir := t.TempDir()
@@ -48,7 +48,7 @@ func TestSegment_DeletedCountIncrement(t *testing.T) {
 	require.NotNil(t, currentSeg)
 
 	// Batch ACK is asynchronous, and the segment deletedCount is applied after
-	// the ack bitmap — poll the value the test asserts, not an earlier signal,
+	// the ack bitmap, so poll the value the test asserts, not an earlier signal,
 	// or a loaded machine fails here with a partially applied batch.
 	require.Eventually(t, func() bool {
 		return currentSeg.deletedCount.Load() >= 60
@@ -60,7 +60,7 @@ func TestSegment_DeletedCountIncrement(t *testing.T) {
 		"messageCount should remain 100")
 }
 
-// TestSegment_CompactionTriggers verifies that compaction triggers when
+// TestSegment_CompactionTriggers checks that compaction triggers when
 // deletion ratio exceeds the threshold.
 func TestSegment_CompactionTriggers(t *testing.T) {
 	tmpDir := t.TempDir()
@@ -104,7 +104,7 @@ func TestSegment_CompactionTriggers(t *testing.T) {
 		sm.Acknowledge(queueName, i)
 	}
 
-	// Batch ACK is asynchronous — wait for ACKs to be applied before compaction
+	// Batch ACK is asynchronous; wait for ACKs to be applied before compaction
 	require.Eventually(t, func() bool {
 		qs.bitmapMutex.RLock()
 		count := int(qs.ackBitmap.GetCardinality())
@@ -130,7 +130,7 @@ func TestSegment_CompactionTriggers(t *testing.T) {
 	assert.True(t, compacted, "compaction should have triggered and reduced segment to 49 messages")
 }
 
-// TestSegment_CompactionPreservesUnacked verifies that after compaction,
+// TestSegment_CompactionPreservesUnacked checks that after compaction,
 // unACKed messages are still readable.
 func TestSegment_CompactionPreservesUnacked(t *testing.T) {
 	tmpDir := t.TempDir()
@@ -173,7 +173,7 @@ func TestSegment_CompactionPreservesUnacked(t *testing.T) {
 
 	// Batch ACK is asynchronous. tryCompaction() gates on the sealed segment's
 	// deletedCount (via deletionRatio = deletedCount/messageCount vs.
-	// cfg.CompactionThreshold), NOT on qs.ackBitmap — so we must wait for the
+	// cfg.CompactionThreshold), not on qs.ackBitmap, so we must wait for the
 	// segment's deletedCount to reach 4, not for the ack bitmap cardinality.
 	// Waiting on the bitmap instead races with the async batch-ack applying to
 	// the segment: under load the bitmap can reach 4 before deletedCount does,
@@ -207,9 +207,9 @@ func TestSegment_CompactionPreservesUnacked(t *testing.T) {
 	}
 }
 
-// TestSegment_RolloverDuringWrite verifies that writing enough messages to
-// exceed SegmentSize triggers an automatic segment rollover without deadlock.
-// Regression test for the writeMessage→openNextSegment mutex deadlock.
+// TestSegment_RolloverDuringWrite checks that writing enough messages to
+// exceed SegmentSize triggers an automatic segment rollover without deadlock
+// (the writeMessage→openNextSegment mutex).
 func TestSegment_RolloverDuringWrite(t *testing.T) {
 	tmpDir := t.TempDir()
 
@@ -246,9 +246,8 @@ func TestSegment_RolloverDuringWrite(t *testing.T) {
 	}
 }
 
-// TestSegment_DeletedCountNotIncrementedWithoutFix is a regression test
-// verifying that the fix correctly increments deletedCount. Before the fix,
-// deletedCount was always 0.
+// TestSegment_DeletedCountNotIncrementedWithoutFix checks that acknowledging
+// increments deletedCount; it must not stay 0.
 func TestSegment_DeletedCountNotIncrementedWithoutFix(t *testing.T) {
 	tmpDir := t.TempDir()
 

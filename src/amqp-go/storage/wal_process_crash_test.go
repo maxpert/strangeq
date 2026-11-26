@@ -2,21 +2,21 @@
 
 package storage
 
-// T-BE-7 / T-BAR-6: process-crash regression.
+// Process-crash regression.
 //
 // A child process (this test binary re-exec'd) opens a WALManager, publishes
-// records with SYNCHRONOUS confirms, and appends each confirmed offset to a
-// side file AFTER its Write returned (so the side file is the confirmed set).
+// records with synchronous confirms, and appends each confirmed offset to a
+// side file after its Write returned (so the side file is the confirmed set).
 // The parent SIGKILLs the child mid-stream, reboots a WALManager on the same
 // directory and asserts:
 //
-//   - every offset the child CONFIRMED is recovered;
+//   - every offset the child confirmed is recovered;
 //   - recovery never invents an offset more than one record past the last the
 //     child confirmed (the serial per-call duplication window);
 //   - recovery succeeds (a bounded tail defect from the kill is benign).
 //
-// HONEST SCOPE: SIGKILL is safe even with no sync, so this guards the
-// confirm -> index -> recovery ordering in BOTH crash models; it cannot prove
+// Honest scope: SIGKILL is safe even with no sync, so this guards the
+// confirm -> index -> recovery ordering in both crash models; it cannot prove
 // the barrier's power-loss property, which no CI test can.
 
 import (

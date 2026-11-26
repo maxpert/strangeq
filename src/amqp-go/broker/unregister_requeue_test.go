@@ -20,10 +20,10 @@ import (
 //      but not yet pulled by the server's forwarder goroutine).
 //   2. Messages that already left consumer.Messages (pulled by the
 //      forwarder, sitting in fanIn, or sent to the client) but were never
-//      ACKed — tracked in QueueState.inflightOwners.
+//      ACKed (tracked in QueueState.inflightOwners).
 //
-// Without the fix, both categories were permanently orphaned: deliveryIndex
-// entries, inflight counter, and pendingAck records all leaked.
+// Unless both are handled, they are permanently orphaned: deliveryIndex
+// entries, the inflight counter, and pendingAck records all leak.
 // ============================================================================
 
 // waitForChannelDepth polls len(ch) until it reaches n or times out.
@@ -62,7 +62,7 @@ func receiveN(t *testing.T, ch <-chan *protocol.Delivery, n int, timeout time.Du
 	return result
 }
 
-// TestUnregisterRequeuesBufferedMessages verifies that messages sitting in
+// TestUnregisterRequeuesBufferedMessages checks that messages sitting in
 // consumer.Messages (not yet pulled by a forwarder) are requeued and
 // redelivered to another consumer after UnregisterConsumer.
 func TestUnregisterRequeuesBufferedMessages(t *testing.T) {
@@ -91,7 +91,7 @@ func TestUnregisterRequeuesBufferedMessages(t *testing.T) {
 		}
 	}
 
-	// Wait for all 5 to be buffered in Messages (WITHOUT receiving)
+	// Wait for all 5 to be buffered in Messages (without receiving)
 	waitForChannelDepth(t, consumerA.Messages, 5, 5*time.Second)
 
 	// Snapshot the delivery tags by peeking (receive + put back is not
@@ -110,7 +110,7 @@ func TestUnregisterRequeuesBufferedMessages(t *testing.T) {
 		consumerA.Messages <- &protocol.Delivery{DeliveryTag: tag}
 	}
 
-	// Register consumer B BEFORE cancelling A
+	// Register consumer B before cancelling A
 	consumerB := &protocol.Consumer{
 		Tag:           "consumer-b",
 		Queue:         "rq",
@@ -121,7 +121,7 @@ func TestUnregisterRequeuesBufferedMessages(t *testing.T) {
 		t.Fatalf("RegisterConsumer B: %v", err)
 	}
 
-	// Cancel consumer A — should drain Messages and requeue all 5
+	// Cancel consumer A: should drain Messages and requeue all 5
 	if err := broker.UnregisterConsumer("consumer-a"); err != nil {
 		t.Fatalf("UnregisterConsumer A: %v", err)
 	}
@@ -138,8 +138,8 @@ func TestUnregisterRequeuesBufferedMessages(t *testing.T) {
 	broker.UnregisterConsumer("consumer-b")
 }
 
-// TestUnregisterRequeuesInflightOwners verifies that messages tracked in
-// QueueState.inflightOwners but NOT in consumer.Messages (simulating the
+// TestUnregisterRequeuesInflightOwners checks that messages tracked in
+// QueueState.inflightOwners but not in consumer.Messages (simulating the
 // server's forwarder goroutine having already pulled them) are requeued
 // after UnregisterConsumer.
 func TestUnregisterRequeuesInflightOwners(t *testing.T) {
@@ -165,9 +165,9 @@ func TestUnregisterRequeuesInflightOwners(t *testing.T) {
 		}
 	}
 
-	// Receive all 5 from the channel — this simulates the server's
+	// Receive all 5 from the channel: this simulates the server's
 	// forwarder goroutine pulling them. The messages are now in
-	// inflightOwners but NOT in consumer.Messages.
+	// inflightOwners but not in consumer.Messages.
 	deliveries := receiveN(t, consumerA.Messages, 5, 5*time.Second)
 	originalTags := make(map[uint64]bool)
 	for _, d := range deliveries {
@@ -190,7 +190,7 @@ func TestUnregisterRequeuesInflightOwners(t *testing.T) {
 		t.Fatalf("RegisterConsumer B: %v", err)
 	}
 
-	// Cancel consumer A — Messages is empty, so the drain finds nothing.
+	// Cancel consumer A. Messages is empty, so the drain finds nothing.
 	// The inflightOwners scan must catch all 5.
 	if err := broker.UnregisterConsumer("consumer-a"); err != nil {
 		t.Fatalf("UnregisterConsumer A: %v", err)
@@ -211,8 +211,8 @@ func TestUnregisterRequeuesInflightOwners(t *testing.T) {
 	broker.UnregisterConsumer("consumer-b")
 }
 
-// TestUnregisterInflightCounterConsistency verifies that the inflight counter
-// on QueueState is consistent after UnregisterConsumer — no double decrement,
+// TestUnregisterInflightCounterConsistency checks that the inflight counter
+// on QueueState is consistent after UnregisterConsumer: no double decrement,
 // no orphaned count.
 func TestUnregisterInflightCounterConsistency(t *testing.T) {
 	broker, cleanup := createTestBroker(t)
@@ -244,7 +244,7 @@ func TestUnregisterInflightCounterConsistency(t *testing.T) {
 		t.Fatalf("inflight before unregister = %d, want 10", beforeInflight)
 	}
 
-	// Cancel consumer A — no other consumer, so requeued messages stay
+	// Cancel consumer A. With no other consumer, requeued messages stay
 	// in the requeue ring. inflight should be 0 (Requeue decrements it).
 	if err := broker.UnregisterConsumer("consumer-a"); err != nil {
 		t.Fatalf("UnregisterConsumer: %v", err)
@@ -261,8 +261,8 @@ func TestUnregisterInflightCounterConsistency(t *testing.T) {
 	}
 }
 
-// TestUnregisterNoDoubleRequeue verifies that messages are not requeued
-// twice — once by deliverMessage's stopCh path and again by the drain/scan.
+// TestUnregisterNoDoubleRequeue checks that messages are not requeued
+// twice: once by deliverMessage's stopCh path and again by the drain/scan.
 // The deliveryIndex.LoadAndDelete guard and the fact that deliverMessage's
 // stopCh path deletes from inflightOwners prevent this.
 func TestUnregisterNoDoubleRequeue(t *testing.T) {
@@ -290,7 +290,7 @@ func TestUnregisterNoDoubleRequeue(t *testing.T) {
 		}
 	}
 
-	// Wait for at least 1 delivery, then cancel — creating a race
+	// Wait for at least 1 delivery, then cancel, creating a race
 	// between deliverMessage's select and stopCh.
 	waitForChannelDepth(t, consumerA.Messages, 1, 5*time.Second)
 
@@ -325,7 +325,7 @@ func TestUnregisterNoDoubleRequeue(t *testing.T) {
 	broker.UnregisterConsumer("consumer-b")
 }
 
-// TestUnregisterPollLoopExits verifies that the done channel is closed after
+// TestUnregisterPollLoopExits checks that the done channel is closed after
 // UnregisterConsumer, proving the poll loop has fully exited.
 func TestUnregisterPollLoopExits(t *testing.T) {
 	broker, cleanup := createTestBroker(t)
@@ -367,7 +367,7 @@ func TestUnregisterPollLoopExits(t *testing.T) {
 	}
 }
 
-// TestUnregisterConcurrentAckNoDoubleDecrement verifies that a concurrent ACK
+// TestUnregisterConcurrentAckNoDoubleDecrement checks that a concurrent ACK
 // racing with UnregisterConsumer's cleanup does not double-decrement the
 // inflight counter. The deliveryIndex.LoadAndDelete guard ensures only one
 // side processes each tag.
@@ -433,7 +433,7 @@ func TestUnregisterConcurrentAckNoDoubleDecrement(t *testing.T) {
 	// Core invariant: inflight must never go negative (double decrement)
 	inflight := qs.InflightCount()
 	if inflight < 0 {
-		t.Errorf("inflight counter = %d (negative — double decrement detected)", inflight)
+		t.Errorf("inflight counter = %d (negative; double decrement detected)", inflight)
 	}
 
 	// Each of the 5 raced tags must be either ACKed (not in deliveryIndex)
@@ -442,13 +442,13 @@ func TestUnregisterConcurrentAckNoDoubleDecrement(t *testing.T) {
 		tag := deliveries[i].DeliveryTag
 		val, exists := broker.deliveryIndex.Load(tag)
 		if !exists {
-			// ACK won the race — tag was properly acked, no longer in index
+			// ACK won the race: tag was properly acked and is no longer in the index
 			continue
 		}
 		if val == "consumer-a" {
-			t.Errorf("tag %d still mapped to consumer-a (orphaned — neither ACKed nor requeued)", tag)
+			t.Errorf("tag %d still mapped to consumer-a (orphaned; neither ACKed nor requeued)", tag)
 		}
-		// else: mapped to consumer-b (requeued and redelivered) — correct
+		// else: mapped to consumer-b (requeued and redelivered): correct
 	}
 
 	broker.UnregisterConsumer("consumer-b")

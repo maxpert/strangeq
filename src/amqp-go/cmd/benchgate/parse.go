@@ -18,13 +18,13 @@ const (
 	// are meaningful.
 	statusCompared rowStatus = iota
 	// statusMissingFromNew: the benchmark is in the baseline but the new run
-	// has no data for it — e.g. deleted, or dropped from a -bench regex.
+	// has no data for it (e.g. deleted, or dropped from a -bench regex).
 	// Silently allowing this would let a gated benchmark evade the gate by
 	// disappearing rather than regressing; evaluate() treats it as a hard
 	// failure.
 	statusMissingFromNew
 	// statusMissingFromBaseline: the benchmark is in the new run but the
-	// baseline has no data for it — e.g. just added in this PR. Informational
+	// baseline has no data for it (e.g. just added in this PR). Informational
 	// only: it never gates, so adding coverage doesn't self-block before
 	// make bench-baseline-refresh is deliberately run and reviewed.
 	statusMissingFromBaseline
@@ -52,23 +52,23 @@ type benchResult struct {
 //
 // repeated once per metric. The two header rows (both have an empty first
 // field) and the geomean summary row are skipped: the gate acts on "any
-// benchmark" (design doc, W0 section), not the geomean aggregate.
+// benchmark", not the geomean aggregate.
 //
 // benchstat itself decides significance (its "~" marker) at the -alpha
 // passed to it, so this parser does not re-derive it from the P field: a
 // "~" row is always non-significant and never gates, matching "gate
 // allocs/op via the two-sample test (p<0.05)... not a raw 0-delta".
 //
-// A benchmark present on only one side prints a SHORT row (benchstat has
+// A benchmark present on only one side prints a short row (benchstat has
 // nothing to compare it against), not the full 7-field comparison row.
 // Confirmed empirically against the pinned benchstat: baseline-only shows as
-// exactly 3 fields (name, value, CI — right-truncated, no trailing commas);
+// exactly 3 fields (name, value, CI; right-truncated, no trailing commas);
 // new-only shows as 5 fields with the first value/CI slot as empty strings
 // (name,"","",value,CI). Naively parsing either shape's fields[len-2] as
-// "vs base" silently misreads a raw value or CI token as a percent delta —
+// "vs base" silently misreads a raw value or CI token as a percent delta,
 // e.g. a baseline-only row's raw value "5e-08" parses as a fine, tiny,
-// bogus "significant" +5% delta, which used to slip under the sec/op
-// threshold but would wrongly flag allocs/op (any significant increase
+// bogus "significant" +5% delta. That would slip under the sec/op
+// threshold but wrongly flag allocs/op (any significant increase
 // fails there) purely by accident of the value's magnitude. Both shapes are
 // now classified explicitly instead.
 func parseBenchstatCSV(csvOutput []byte) ([]benchResult, error) {
@@ -129,11 +129,11 @@ func parseBenchstatCSV(csvOutput []byte) ([]benchResult, error) {
 			results = append(results, r)
 			continue
 		case "?":
-			// "?" means benchstat could not compute significance — usually too
+			// "?" means benchstat could not compute significance, usually too
 			// few samples on one side (a truncated / under-sampled run). It never
 			// gates, but swallowing it silently could turn a broken run green, so
 			// surface it as a warning rather than treating it as clean "~".
-			fmt.Fprintf(os.Stderr, "benchgate: WARNING: %s %s has no significance (\"?\" — likely too few samples); not gated, but the run may be unreliable\n", name, metric)
+			fmt.Fprintf(os.Stderr, "benchgate: WARNING: %s %s has no significance (\"?\"; likely too few samples); not gated, but the run may be unreliable\n", name, metric)
 			results = append(results, r)
 			continue
 		}
@@ -155,7 +155,7 @@ func isUnitHeader(s string) bool {
 	return strings.HasSuffix(s, "/op")
 }
 
-// vsBaseColumn is benchstat's delta column header. Its PRESENCE in a unit
+// vsBaseColumn is benchstat's delta column header. Its presence in a unit
 // header row is what makes a table a comparison at all.
 const vsBaseColumn = "vs base"
 
@@ -165,19 +165,18 @@ const vsBaseColumn = "vs base"
 // has no delta column because it holds one file's results and nothing to
 // compare them against.
 //
-// This is the guard the old parser lacked, and it is why 41 fabricated
-// regressions were reported in a single run. fullWidth was taken from
-// whatever unit header appeared — a 3-field degenerate header set
-// fullWidth=3, so the one-sided-row guard "len(fields) < fullWidth" could
-// never fire, every row was classified statusCompared, and
-// fields[len(fields)-2] read the RAW METRIC VALUE. B/op 248, identical on
-// both sides, was printed as "regressed +248.00%".
+// Without this guard, fullWidth would be taken from whatever unit header
+// appeared: a 3-field degenerate header sets fullWidth=3, so the one-sided-row
+// guard "len(fields) < fullWidth" could never fire, every row would be
+// classified statusCompared, and fields[len(fields)-2] would read the raw
+// metric value. B/op 248, identical on both sides, would print as
+// "regressed +248.00%".
 //
 // Note the layering: main.go already refuses to invoke benchstat when the two
 // sections' goos/goarch/cpu disagree, which is the only way this shape has
 // been observed to arise. This check stays as the parser's own contract
-// assertion, because benchstat keys configurations on ANY "key: value" line
-// in its input, not just the three that go test emits — so a shape main.go
+// assertion, because benchstat keys configurations on any "key: value" line
+// in its input, not just the three that go test emits, so a shape main.go
 // does not model must still not become a percentage.
 func hasVsBaseColumn(headerFields []string) bool {
 	for _, f := range headerFields {

@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Item 5 (Sol): two-party retention — for a mandatory no-route publish the
+// Two-party retention, for a mandatory no-route publish the
 // lease releases only when the broker part (synchronous here) AND the server
 // part (the basic.return + confirm wire writes) are both done. With the
 // client not reading, the blocked basic.return write must HOLD the lease.
@@ -42,7 +42,7 @@ func TestLease_MandatoryReturnBlockedHoldsLease(t *testing.T) {
 
 	// The lease was created at the header. The broker part completes
 	// synchronously (no route), but the basic.return write blocks on the
-	// synchronous net.Pipe — the client is not reading. The lease must be
+	// synchronous net.Pipe; the client is not reading. The lease must be
 	// held until the return is written.
 	require.Eventually(t, func() bool { return created.Load() == 1 }, 30*time.Second, time.Millisecond)
 	assert.Never(t, func() bool { return released.Load() != 0 }, 300*time.Millisecond, 20*time.Millisecond,

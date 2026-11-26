@@ -17,7 +17,7 @@ func (s *Server) startSystemMetricsCollection(ctx context.Context) {
 		return
 	}
 
-	ticker := time.NewTicker(60 * time.Second) // 60s — filepath.Walk over data dir is O(files)
+	ticker := time.NewTicker(60 * time.Second) // 60s: filepath.Walk over data dir is O(files)
 	defer ticker.Stop()
 
 	// Collect once immediately
@@ -156,7 +156,7 @@ func (s *Server) updateWALMetrics() {
 			continue
 		}
 		if filepath.Ext(entry.Name()) == ".wal" {
-			// Counted in the same walk that sums bytes (spec 06 §3.3): an
+			// Counted in the same walk that sums bytes: an
 			// unreclaimed-file leak shows up as amqp_wal_files climbing. Zero
 			// new locking.
 			fileCount++
@@ -199,15 +199,14 @@ func (s *Server) updateSegmentMetrics() {
 			continue
 		}
 
-		// The directory entry's name is NOT necessarily the queue name — a name
+		// The directory entry's name is NOT necessarily the queue name; a name
 		// that cannot be a path element gets a generated directory whose owner
-		// is recorded inside it (review-4 B-1). Labelling the metric with the
+		// is recorded inside it. Labelling the metric with the
 		// entry name would show an operator a hex string.
 		//
 		// A directory that cannot be attributed is SKIPPED rather than labelled
 		// with a guess: a wrong label silently folds one queue's segment counts
-		// into another queue's series, which is worse than a missing series
-		// (review-5 MINOR-5).
+		// into another queue's series, which is worse than a missing series.
 		queueName, attributed := storage.QueueNameForSegmentDir(segmentDir, entry.Name())
 		if !attributed {
 			continue

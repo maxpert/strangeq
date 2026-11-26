@@ -1,0 +1,357 @@
+package clusterwire
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+type asyncFixture struct {
+	handlerFunc
+	start func(context.Context, []byte) (AsyncCommand, error)
+}
+
+func (h asyncFixture) CommandAsync(ctx context.Context, body []byte) (AsyncCommand, error) {
+	return h.start(ctx, body)
+}
+
+func asyncConfig() Config {
+	return Config{Listen: "127.0.0.1:0", ClusterID: testCluster, Token: token(1), AllowInsecure: true, Timeout: 3 * time.Second}
+}
+
+// heldCommit accepts every command at once and holds its reply until released.
+func heldCommit(prefix, output []byte) (asyncFixture, chan struct{}) {
+	release := make(chan struct{})
+	return asyncFixture{start: func(_ context.Context, body []byte) (AsyncCommand, error) {
+		return AsyncCommand{Wait: func(ctx context.Context) ([]byte, []byte, error) {
+			select {
+			case <-release:
+				return prefix, append(bytes.Clone(output), body[8:]...), nil
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+		}}, nil
+	}}, release
+}
+
+func TestAsyncCommandAcceptsBeforeCommit(t *testing.T) {
+	t.Parallel()
+	handler, release := heldCommit([]byte{0, 0, 0, 0, 0, 0, 0, 0, 7}, []byte("result:"))
+	client, address := startPeer(t, asyncConfig(), handler)
+	wait, refusal, err := client.CommandForGroupAsync(context.Background(), address, 5, []byte("publish"))
+	require.NoError(t, err, "accepted must arrive while the commit is still held")
+	require.Nil(t, refusal)
+	require.NotNil(t, wait)
+
+	done := make(chan struct{})
+	var frame []byte
+	go func() {
+		defer close(done)
+		frame, err = wait(context.Background())
+	}()
+	select {
+	case <-done:
+		t.Fatal("wait returned before the commit")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	<-done
+	require.NoError(t, err)
+	require.Equal(t, append([]byte{0, 0, 0, 0, 0, 0, 0, 0, 7}, "result:publish"...), frame)
+}
+
+func TestAsyncCommandCarriesGroupPrefix(t *testing.T) {
+	t.Parallel()
+	got := make(chan []byte, 1)
+	client, address := startPeer(t, asyncConfig(), asyncFixture{start: func(_ context.Context, body []byte) (AsyncCommand, error) {
+		got <- bytes.Clone(body)
+		return AsyncCommand{Prefix: []byte{3}}, nil
+	}})
+	_, _, err := client.CommandForGroupAsync(context.Background(), address, 0x0102030405060708, []byte("cmd"))
+	require.NoError(t, err)
+	require.Equal(t, append([]byte{1, 2, 3, 4, 5, 6, 7, 8}, "cmd"...), <-got)
+}
+
+func TestAsyncCommandRefusalBeforeAcceptProposesNothing(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"prefix and output", "prefix only"} {
+		t.Run(name, func(t *testing.T) {
+			output := []byte("hint")
+			if name == "prefix only" {
+				output = nil
+			}
+			client, address := startPeer(t, asyncConfig(), asyncFixture{start: func(context.Context, []byte) (AsyncCommand, error) {
+				return AsyncCommand{Prefix: []byte{1, 0, 0, 0, 0, 0, 0, 0, 2}, Output: output}, nil
+			}})
+			wait, refusal, err := client.CommandForGroupAsync(context.Background(), address, 1, []byte("x"))
+			require.NoError(t, err)
+			require.Nil(t, wait, "a refusal has no second phase")
+			require.Equal(t, append([]byte{1, 0, 0, 0, 0, 0, 0, 0, 2}, output...), refusal)
+		})
+	}
+}
+
+func TestAsyncCommandDropAfterAcceptIsAnError(t *testing.T) {
+	t.Parallel()
+	t.Run("connection dropped", func(t *testing.T) {
+		accepted := make(chan struct{})
+		cfg := asyncConfig()
+		server, err := NewServer(cfg, asyncFixture{start: func(context.Context, []byte) (AsyncCommand, error) {
+			return AsyncCommand{Wait: func(ctx context.Context) ([]byte, []byte, error) {
+				close(accepted)
+				<-ctx.Done()
+				return nil, nil, ctx.Err()
+			}}, nil
+		}})
+		require.NoError(t, err)
+		require.NoError(t, server.Start())
+		client, err := NewClient(cfg)
+		require.NoError(t, err)
+		t.Cleanup(client.Close)
+		wait, _, err := client.CommandForGroupAsync(context.Background(), server.Addr().String(), 1, []byte("x"))
+		require.NoError(t, err)
+		<-accepted
+		require.NoError(t, server.server.Close(), "drop every connection, as a crashed leader would")
+		_, err = wait(context.Background())
+		require.Error(t, err)
+		require.NotErrorIs(t, err, ErrUnsent)
+	})
+	t.Run("wait fails on the leader", func(t *testing.T) {
+		client, address := startPeer(t, asyncConfig(), asyncFixture{start: func(context.Context, []byte) (AsyncCommand, error) {
+			return AsyncCommand{Wait: func(context.Context) ([]byte, []byte, error) {
+				return nil, nil, errors.New("apply failed")
+			}}, nil
+		}})
+		wait, _, err := client.CommandForGroupAsync(context.Background(), address, 1, []byte("x"))
+		require.NoError(t, err)
+		_, err = wait(context.Background())
+		require.ErrorContains(t, err, "authentication", "a stream without its MAC must not read as a result")
+	})
+	t.Run("reply over the limit", func(t *testing.T) {
+		cfg := asyncConfig()
+		cfg.MaxBodyBytes = 64
+		client, address := startPeer(t, cfg, asyncFixture{start: func(context.Context, []byte) (AsyncCommand, error) {
+			return AsyncCommand{Wait: func(context.Context) ([]byte, []byte, error) {
+				return []byte{0}, make([]byte, 64), nil
+			}}, nil
+		}})
+		wait, _, err := client.CommandForGroupAsync(context.Background(), address, 1, []byte("x"))
+		require.NoError(t, err)
+		_, err = wait(context.Background())
+		require.Error(t, err)
+	})
+}
+
+func TestAsyncCommandStreamOutlivesTheSubmitContext(t *testing.T) {
+	t.Parallel()
+	handler, release := heldCommit([]byte{0}, []byte("done"))
+	client, address := startPeer(t, asyncConfig(), handler)
+	ctx, cancel := context.WithCancel(context.Background())
+	wait, _, err := client.CommandForGroupAsync(ctx, address, 1, []byte("!"))
+	require.NoError(t, err)
+	cancel()
+	close(release)
+	frame, err := wait(context.Background())
+	require.NoError(t, err, "cancelling the submit context after accept must not abort the stream")
+	require.Equal(t, []byte("\x00done!"), frame)
+}
+
+func TestAsyncCommandWaitContextAbandonsTheStream(t *testing.T) {
+	t.Parallel()
+	handler, release := heldCommit([]byte{0}, nil)
+	defer close(release)
+	client, address := startPeer(t, asyncConfig(), handler)
+	wait, _, err := client.CommandForGroupAsync(context.Background(), address, 1, []byte("x"))
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, err = wait(ctx)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	_, again := wait(context.Background())
+	require.ErrorIs(t, again, context.DeadlineExceeded, "wait is single use and repeats its outcome")
+}
+
+func TestAsyncCommandCallerContextCancelBeforeAcceptIsUnsent(t *testing.T) {
+	t.Parallel()
+	started := make(chan struct{})
+	client, address := startPeer(t, asyncConfig(), asyncFixture{start: func(ctx context.Context, _ []byte) (AsyncCommand, error) {
+		close(started)
+		<-ctx.Done()
+		return AsyncCommand{}, ctx.Err()
+	}})
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-started
+		cancel()
+	}()
+	wait, _, err := client.CommandForGroupAsync(ctx, address, 1, []byte("x"))
+	require.Nil(t, wait)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrUnsent, "the leader had the command, so the outcome is unknown")
+}
+
+func TestAsyncCommandUnsupportedPeerAnswers404(t *testing.T) {
+	t.Parallel()
+	for name, handler := range map[string]Handler{
+		"no async handler": handlerFunc{},
+		"handler declines": asyncFixture{start: func(context.Context, []byte) (AsyncCommand, error) { return AsyncCommand{}, ErrAsyncUnsupported }},
+		"wrapped unsupported": asyncFixture{start: func(context.Context, []byte) (AsyncCommand, error) {
+			return AsyncCommand{}, errors.Join(errors.New("x"), ErrAsyncUnsupported)
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client, address := startPeer(t, asyncConfig(), handler)
+			wait, _, err := client.CommandForGroupAsync(context.Background(), address, 1, []byte("x"))
+			require.Nil(t, wait)
+			require.ErrorIs(t, err, ErrAsyncUnsupported)
+		})
+	}
+}
+
+func TestAsyncCommandHandlerFailureIsUncertain(t *testing.T) {
+	t.Parallel()
+	client, address := startPeer(t, asyncConfig(), asyncFixture{start: func(context.Context, []byte) (AsyncCommand, error) {
+		return AsyncCommand{}, errors.New("boom")
+	}})
+	_, _, err := client.CommandForGroupAsync(context.Background(), address, 1, []byte("x"))
+	require.ErrorContains(t, err, "HTTP status 503")
+	require.NotErrorIs(t, err, ErrUnsent)
+}
+
+func TestAsyncCommandBusyServerIsUnsent(t *testing.T) {
+	t.Parallel()
+	cfg := asyncConfig()
+	server, err := NewServer(cfg, asyncFixture{start: func(context.Context, []byte) (AsyncCommand, error) {
+		return AsyncCommand{Prefix: []byte{0}}, nil
+	}})
+	require.NoError(t, err)
+	require.NoError(t, server.Start())
+	t.Cleanup(func() { _ = server.Close(context.Background()) })
+	for range asyncStreams {
+		require.True(t, server.asyncAdmission.reserve(1))
+	}
+	client, err := NewClient(cfg)
+	require.NoError(t, err)
+	t.Cleanup(client.Close)
+	_, _, err = client.CommandForGroupAsync(context.Background(), server.Addr().String(), 1, []byte("x"))
+	require.ErrorIs(t, err, ErrUnsent, "admission refuses before the handler runs")
+}
+
+func TestAsyncCommandRejectsBadRequestsLocally(t *testing.T) {
+	t.Parallel()
+	cfg := asyncConfig()
+	cfg.MaxBodyBytes = 16
+	client, address := startPeer(t, cfg, handlerFunc{})
+	_, _, err := client.CommandForGroupAsync(context.Background(), address, 1, make([]byte, 9))
+	require.ErrorIs(t, err, ErrUnsent)
+	require.ErrorIs(t, err, ErrTooLarge)
+	_, _, err = client.CommandForGroupAsync(context.Background(), "not-an-address", 1, nil)
+	require.ErrorIs(t, err, ErrUnsent)
+	_, _, err = client.CommandForGroupAsync(context.Background(), "127.0.0.1:1", 1, nil)
+	require.ErrorIs(t, err, ErrUnsent, "nothing listens, so nothing was sent")
+}
+
+func TestAsyncCommandRejectsWrongToken(t *testing.T) {
+	t.Parallel()
+	cfg := asyncConfig()
+	_, address := startPeer(t, cfg, asyncFixture{start: func(context.Context, []byte) (AsyncCommand, error) {
+		t.Error("an unauthenticated command reached the handler")
+		return AsyncCommand{}, nil
+	}})
+	cfg.Token = token(2)
+	other, err := NewClient(cfg)
+	require.NoError(t, err)
+	t.Cleanup(other.Close)
+	_, _, err = other.CommandForGroupAsync(context.Background(), address, 1, []byte("x"))
+	require.ErrorContains(t, err, "HTTP status 401")
+}
+
+func TestAsyncCommandOverTLSCarriesTrailerMAC(t *testing.T) {
+	t.Parallel()
+	donor := httptest.NewTLSServer(http.NotFoundHandler())
+	defer donor.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(donor.Certificate())
+	cfg := Config{Listen: "127.0.0.1:0", ClusterID: testCluster, Token: token(1), Timeout: 3 * time.Second,
+		TLS: &tls.Config{Certificates: donor.TLS.Certificates, RootCAs: roots}}
+	handler, release := heldCommit([]byte{0}, []byte("tls:"))
+	client, address := startPeer(t, cfg, handler)
+	wait, _, err := client.CommandForGroupAsync(context.Background(), address, 1, []byte("x"))
+	require.NoError(t, err)
+	close(release)
+	frame, err := wait(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, []byte("\x00tls:x"), frame)
+}
+
+func TestAsyncCommandRejectsForgedResponse(t *testing.T) {
+	t.Parallel()
+	forger := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Trailer", headerMAC)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte{asyncRefused, 0, 0, 0, 0, 0, 0, 0, 0})
+		w.Header().Set(headerMAC, "00")
+	}))
+	defer forger.Close()
+	client, err := NewClient(Config{ClusterID: testCluster, Token: token(1), AllowInsecure: true})
+	require.NoError(t, err)
+	t.Cleanup(client.Close)
+	wait, refusal, err := client.CommandForGroupAsync(context.Background(), forger.Listener.Addr().String(), 1, []byte("x"))
+	require.Nil(t, wait)
+	require.Nil(t, refusal, "an unauthenticated refusal must not read as nothing proposed")
+	require.ErrorContains(t, err, "authentication")
+}
+
+func TestAsyncCommandRejectsUnknownTag(t *testing.T) {
+	t.Parallel()
+	odd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		_, _ = w.Write([]byte{9})
+	}))
+	defer odd.Close()
+	client, err := NewClient(Config{ClusterID: testCluster, Token: token(1), AllowInsecure: true})
+	require.NoError(t, err)
+	t.Cleanup(client.Close)
+	_, _, err = client.CommandForGroupAsync(context.Background(), odd.Listener.Addr().String(), 1, []byte("x"))
+	require.ErrorContains(t, err, "invalid streamed command tag")
+}
+
+func TestAsyncCommandShortStreamBeforeTagIsUncertain(t *testing.T) {
+	t.Parallel()
+	empty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer empty.Close()
+	client, err := NewClient(Config{ClusterID: testCluster, Token: token(1), AllowInsecure: true})
+	require.NoError(t, err)
+	t.Cleanup(client.Close)
+	_, _, err = client.CommandForGroupAsync(context.Background(), empty.Listener.Addr().String(), 1, []byte("x"))
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrUnsent)
+}
+
+func TestAsyncCommandsPipelineOnOneClient(t *testing.T) {
+	t.Parallel()
+	handler, release := heldCommit([]byte{0}, nil)
+	client, address := startPeer(t, asyncConfig(), handler)
+	const window = 16
+	waits := make([]func(context.Context) ([]byte, error), window)
+	for i := range waits {
+		var err error
+		waits[i], _, err = client.CommandForGroupAsync(context.Background(), address, 1, []byte{byte(i)})
+		require.NoError(t, err, "a window of accepted commands must not need a commit between them")
+	}
+	close(release)
+	for i, wait := range waits {
+		frame, err := wait(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, []byte{0, byte(i)}, frame)
+	}
+}

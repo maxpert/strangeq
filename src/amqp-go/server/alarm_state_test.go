@@ -14,7 +14,7 @@ func TestAlarmState_ZeroByDefault(t *testing.T) {
 }
 
 // TestAlarmState_Bits verifies the bit layout (bit0=memory, bit1=disk) that
-// SQ-12 drives and the publish gate reads.
+// The resource alarm drives and the publish gate reads.
 func TestAlarmState_Bits(t *testing.T) {
 	var s Server
 

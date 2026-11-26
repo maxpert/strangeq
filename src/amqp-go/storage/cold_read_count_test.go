@@ -1,26 +1,25 @@
 package storage
 
-// F8: a COLD READ MUST NOT MUTATE THE HOT CACHE, and therefore must not
+// A cold read must not mutate the hot cache, and therefore must not
 // change the queue's reported message count.
 //
-// The hot cache holds PUBLISHED messages. GetQueueMessages /
+// The hot cache holds published messages. GetQueueMessages /
 // GetQueueMessageCount are hot-resident operations over exactly that set
-// (WI3: "Range/count methods remain hot-resident operations AS TODAY" — the
-// legacy ring only ever held published records).
+// (the legacy ring only ever held published records).
 //
-// GetMessage used to admit the message it had just read from the WAL or the
-// segment tier into the hot cache. That turned a READ into a PUBLISH as far as
-// the count was concerned: the TTL reaper probes every ready tag on every
+// GetMessage must not admit the message it just read from the WAL or the
+// segment tier into the hot cache. That would turn a read into a publish as far
+// as the count is concerned: the TTL reaper probes every ready tag on every
 // sweep (broker/queue_reaper.go, reapTTLSweep -> storage.GetMessage), so each
-// sweep inserted durable records into the cache and inflated the count the
-// broker then reported for the queue. The admitted entry was also an eviction
-// victim (backed=true), so a probe could displace a published message that was
-// still resident.
+// sweep would insert durable records into the cache and inflate the count the
+// broker then reports for the queue. The admitted entry would also be an
+// eviction victim (backed=true), so a probe could displace a published message
+// that was still resident.
 //
 // These tests pin the contract:
 //   - a cold read serves the message (it is still readable),
-//   - a cold read does NOT admit it,
-//   - the count and the message list are UNCHANGED by the read,
+//   - a cold read does not admit it,
+//   - the count and the message list are unchanged by the read,
 //   - an acknowledged cold read is neither served nor admitted,
 //   - the cold settle path still works without the admission.
 
@@ -33,7 +32,7 @@ import (
 )
 
 // newColdReadStorage builds a storage whose hot cache can hold anything, so
-// the only reason a read is COLD is that the caller evicted the message (or
+// the only reason a read is cold is that the caller evicted the message (or
 // the publish never fit).
 func newColdReadStorage(t *testing.T, dataDir string) *StorageEngine {
 	t.Helper()
@@ -44,7 +43,7 @@ func newColdReadStorage(t *testing.T, dataDir string) *StorageEngine {
 }
 
 // publishOneColdCandidate publishes one durable message and evicts it from the
-// hot cache, so the next read of it is answered by the WAL (a COLD read).
+// hot cache, so the next read of it is answered by the WAL (a cold read).
 func publishOneColdCandidate(t *testing.T, ds *StorageEngine, queue string, tag uint64) *protocol.Message {
 	t.Helper()
 	msg := &protocol.Message{
@@ -62,14 +61,14 @@ func publishOneColdCandidate(t *testing.T, ds *StorageEngine, queue string, tag 
 	require.NoError(t, err)
 	require.Equal(t, 1, count, "the published message must be counted while it is hot-resident")
 
-	// Evict it: the message stays in the WAL, and the read below is COLD.
+	// Evict it: the message stays in the WAL, and the read below is cold.
 	require.True(t, ds.hot.Delete(queue, tag))
 	_, _, resident := ds.hot.Get(queue, tag)
 	require.False(t, resident, "premise: the message must NOT be hot-resident before the cold read")
 	return msg
 }
 
-// TestColdRead_DoesNotChangeQueueMessageCount is the F8 regression test: a
+// TestColdRead_DoesNotChangeQueueMessageCount is the regression test: a
 // cold (WAL-only) read must leave the queue's reported count exactly as it
 // was.
 func TestColdRead_DoesNotChangeQueueMessageCount(t *testing.T) {
@@ -83,8 +82,8 @@ func TestColdRead_DoesNotChangeQueueMessageCount(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 0, before, "the evicted message is not hot-resident, so the count is 0")
 
-	// THE COLD READ. It must succeed — the message is durable and the WAL has
-	// it — and it must not touch the hot cache.
+	// The cold read. It must succeed (the message is durable and the WAL has
+	// it), and it must not touch the hot cache.
 	got, err := ds.GetMessage(queue, tag)
 	require.NoError(t, err, "the cold read must still serve the durable message")
 	require.NotNil(t, got)
@@ -106,7 +105,7 @@ func TestColdRead_DoesNotChangeQueueMessageCount(t *testing.T) {
 }
 
 // TestColdRead_DoesNotChangeQueueMessageCount_SpilledPublish covers the
-// SPILLED case: the publish never fitted in the hot cache at all (so the
+// spilled case: the publish never fitted in the hot cache at all (so the
 // message was never a hot-resident published record), and the read of it is
 // cold. The count must stay 0 across the read.
 func TestColdRead_DoesNotChangeQueueMessageCount_SpilledPublish(t *testing.T) {
@@ -201,7 +200,7 @@ func TestColdRead_AcknowledgedMessageIsNeitherServedNorAdmitted(t *testing.T) {
 
 // TestColdRead_ColdMessageStillSettles guards the removal of the admission
 // against the settle path: DeleteMessageIfPresentDetailed reaches the cold
-// tier THROUGH GetMessage, and it must still win the removal of a
+// tier through GetMessage, and it must still win the removal of a
 // WAL-only message.
 func TestColdRead_ColdMessageStillSettles(t *testing.T) {
 	ds := newColdReadStorage(t, t.TempDir())

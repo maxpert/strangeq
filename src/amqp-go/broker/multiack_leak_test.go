@@ -9,19 +9,19 @@ import (
 )
 
 // ============================================================================
-// SQ-0 step 3 regression: multi-ack must release exactly one prefetch credit
-// per newly-settled tag — never a computed count that can skew from the true
+// Regression: multi-ack must release exactly one prefetch credit
+// per newly-settled tag, never a computed count that can skew from the true
 // outstanding set.
 //
 // The pre-redesign multi-ack path sized its gate release by scanning the
-// storage per-consumer pending-ack INDEX (GetConsumerPendingAcks) and releasing
+// storage per-consumer pending-ack index (GetConsumerPendingAcks) and releasing
 // that count. Any skew between the count and the number of gate credits actually
 // acquired for those deliveries is a permanent under- or over-release. A
 // persistent under-release shrinks the usable prefetch window below the client's
 // ack cadence, and delivery wedges (the BenchmarkVersus_MultiAck1000 deadlock).
 //
 // After the redesign, multi-ack enumerates the ack cursor's unacked set and
-// routes every tag through settle(), whose LoadAndDelete win IS the single
+// routes every tag through settle(), whose LoadAndDelete win is the single
 // credit release. gate.inflight is therefore exact by construction: it equals
 // the size of the authoritative unacked set at every quiescent point.
 // ============================================================================
@@ -53,10 +53,10 @@ func unackedCount(t testing.TB, b *StorageBroker, queueName, consumerTag string)
 //	unacked <= inflight <= unacked + 1   and   inflight <= limit
 //
 // The single-credit slack (+1) is legitimate: consumerPollLoop acquires one gate
-// credit BEFORE it claims/delivers the next message, so at any quiescent point it
+// credit before it claims/delivers the next message, so at any quiescent point it
 // may hold exactly one credit not yet backed by an unacked delivery (it is parked
-// in Claim, or mid-delivery before OnDeliver). A phantom credit leak — the
-// failure this test guards — makes inflight exceed unacked + 1 and grow batch
+// in Claim, or mid-delivery before OnDeliver). A phantom credit leak (the
+// failure this test guards) makes inflight exceed unacked + 1 and grow batch
 // over batch until the usable window (limit - inflight) collapses below the ack
 // cadence and delivery wedges. Because a leak is persistent, an unhealthy gate
 // never settles within the deadline and the test fails.
@@ -73,7 +73,7 @@ func assertGateNoLeak(t testing.TB, b *StorageBroker, queueName, consumerTag str
 		time.Sleep(time.Millisecond)
 	}
 	t.Fatalf("gate.inflight (%d) never settled to a leak-free relationship with the unacked-set size (%d) "+
-		"within limit %d — phantom credit leak (window collapsing)", inflight, unacked, limit)
+		"within limit %d; phantom credit leak (window collapsing)", inflight, unacked, limit)
 	return 0
 }
 
@@ -286,14 +286,14 @@ func TestMultiAckDoesNotDisturbBasicGetDelivery(t *testing.T) {
 		t.Fatalf("AcknowledgeMessage(multiple): %v", err)
 	}
 
-	// Push consumer window drains cleanly — no leak, no over-release. inflight
+	// Push consumer window drains cleanly: no leak, no over-release. inflight
 	// may retain at most the single pre-acquired credit for the parked Claim.
 	final := assertGateNoLeak(t, broker, "mixed", "mixed-consumer", prefetch)
 	if final > 1 {
 		t.Fatalf("push consumer gate.inflight = %d after multi-ack, want <= 1", final)
 	}
 
-	// The basic.get delivery was NOT swept by the consumer multi-ack: it is
+	// The basic.get delivery was not swept by the consumer multi-ack: it is
 	// still live in the delivery index and still owned by the "" get path.
 	if owner, ok := broker.GetConsumerForDelivery(getTag); !ok || owner != "" {
 		t.Fatalf("basic.get delivery was disturbed by consumer multi-ack: owner=%q ok=%v (tag %d)", owner, ok, getTag)

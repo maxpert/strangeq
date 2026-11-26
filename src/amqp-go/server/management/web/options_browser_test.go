@@ -8,7 +8,7 @@ import (
 	"github.com/chromedp/chromedp"
 )
 
-// TestUI_MetricsLinkFromInjectedMeta (FR-UI-024) proves the SPA renders the
+// TestUI_MetricsLinkFromInjectedMeta proves the SPA renders the
 // /metrics link from the server-injected <meta name="sq-config"> element, with
 // no window.__SQ_CONFIG__ seam at all: the shell is served by
 // HandlerWithOptions, exactly as the composed management listener serves it.
@@ -34,7 +34,7 @@ func TestUI_MetricsLinkFromInjectedMeta(t *testing.T) {
 	}
 }
 
-// TestUI_MetricsLinkRejectsNonHTTPScheme (FR-UI-024) proves a metricsUrl that is
+// TestUI_MetricsLinkRejectsNonHTTPScheme proves a metricsUrl that is
 // not an absolute http(s) URL is never promoted into an href: a hostile
 // javascript: value (or a scheme-relative //evil.example) yields no link.
 func TestUI_MetricsLinkRejectsNonHTTPScheme(t *testing.T) {

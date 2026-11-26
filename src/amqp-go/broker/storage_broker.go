@@ -19,10 +19,10 @@ import (
 var ErrNoRoute = errors.New("no route to destination queue")
 
 // ErrQueueClosed is returned when a publish is routed to a queue whose runtime
-// state was closed underneath it — a concurrent queue.delete tore the queue
+// state was closed underneath it: a concurrent queue.delete tore the queue
 // down after routing resolved its binding. The message was neither stored nor
 // dead-lettered, so the publisher must be told (nack / basic.return), but the
-// connection is healthy and must NOT be torn down.
+// connection is healthy and must not be torn down.
 var ErrQueueClosed = errors.New("queue closed during publish")
 
 // ErrExchangeTypeMismatch is returned when a re-declare of an existing
@@ -56,10 +56,9 @@ func isSupportedExchangeType(kind string) bool {
 	}
 }
 
-// QueueState and its constructor NewQueueState now live in queue_dispatch.go,
-// replacing the old `available chan uint64` with a lock-free tail cursor +
-// condvar park/wake + bounded requeue ring. See queue_dispatch.go for the
-// full design.
+// QueueState and its constructor NewQueueState live in queue_dispatch.go: a
+// lock-free tail cursor + condvar park/wake + bounded requeue ring. See
+// queue_dispatch.go for the full design.
 
 // ConsumerState tracks the state of an active consumer for pull-based delivery
 type prefetchGate struct {
@@ -136,7 +135,7 @@ type ConsumerState struct {
 	gate      *prefetchGate
 	// bypassGate is set when the consumer must not be prefetch-gated: either it
 	// is no-ack (per AMQP 0.9.1 prefetch is ignored under no-ack) or its
-	// prefetch-count is 0 (which the spec defines as "no limit" / unlimited).
+	// prefetch-count is 0 (which AMQP defines as "no limit" / unlimited).
 	// When set, the poll loop delivers without acquiring gate credit, and the
 	// ack/nack/reject paths must not release credit they never took. Gating a
 	// prefetch-0 consumer with a fixed cap deadlocks a client whose ack cadence
@@ -167,26 +166,26 @@ type StorageBroker struct {
 	getDeliveryQueues sync.Map
 	// getDeliveryOwners maps an outstanding manual-ack basic.get delivery tag to the
 	// server connection ID that received it, so connection close requeues only its
-	// own gets (WS-B). Absent for owner-less (legacy/test) gets.
+	// own gets. Absent for owner-less (legacy/test) gets.
 	getDeliveryOwners sync.Map // uint64 → string
 	metricsCollector  MetricsCollector
 
-	// hotPacer is the RESOLVED hot-cache publisher pacer, or nil when pacing is
-	// INERT. It is resolved ONCE at construction and is non-nil ONLY in
-	// non-durable mode (the WAL fsync barrier disabled) — see NewStorageBroker.
+	// hotPacer is the resolved hot-cache publisher pacer, or nil when pacing is
+	// inert. It is resolved once at construction and is non-nil only in
+	// non-durable mode (the WAL fsync barrier disabled); see NewStorageBroker.
 	//
-	// WHY WIRING-LEVEL, not a per-call early return: in durable mode the
-	// publisher path must be wired exactly as it is on main, paying NO
+	// Why wiring-level, not a per-call early return: in durable mode the
+	// publisher path must be wired with no pacing at all, paying no
 	// per-publish park decision. A nil field means publishBackpressure skips
 	// the storage capability assertion and the HotCachePaceGate call entirely.
 	hotPacer hotCachePacer
 
 	// queueCreateMuByName holds one *sync.Mutex per queue name (LoadOrStore,
 	// same pattern as queueConsumersMu / getQueueConsumersMutex). It backs
-	// FIVE distinct per-name critical sections. The mutex is NOT reentrant and
+	// five distinct per-name critical sections. The mutex is not reentrant and
 	// must never be held twice by the same goroutine; within a section, call
-	// createQueueStateLocked, never getOrCreateQueueState. Sections 1-4 HOLD
-	// the mutex across their QueueState work rather than unlocking first — see
+	// createQueueStateLocked, never getOrCreateQueueState. Sections 1-4 hold
+	// the mutex across their QueueState work rather than unlocking first; see
 	// getQueueCreateMutex's doc comment for why that is the load-bearing
 	// invariant and what breaks if any of them unlocks early. Section 5 holds
 	// no QueueState at all and takes the mutex only to serialize against
@@ -194,7 +193,7 @@ type StorageBroker struct {
 	//
 	//  1. DeclareQueue's new-queue branch: serializes the whole
 	//     check-allocate-persist sequence for a queue's metadata record, so
-	//     only ONE ordinal is ever allocated and persisted for a given name
+	//     only one ordinal is ever allocated and persisted for a given name
 	//     even when several connections race to idempotently declare the
 	//     same brand-new queue (the most common AMQP client pattern). See
 	//     storage/persistent_metadata.go StoreQueue's write-once-ordinal
@@ -212,29 +211,29 @@ type StorageBroker struct {
 	//     through to case 1, which persists a fresh record and ordinal band
 	//     for the new incarnation.
 	//
-	//  3. getOrCreateQueueState's COLD path — the first-ever creation of a
+	//  3. getOrCreateQueueState's cold path: the first-ever creation of a
 	//     QueueState for a given queue name in this process. Held while the
 	//     queue's composite-tag ordinal (broker/tag_packing.go) is resolved
-	//     and SetOrdinal is called, BEFORE the new QueueState is published
+	//     and SetOrdinal is called, before the new QueueState is published
 	//     via queueStates.Store: without this, a plain LoadOrStore would let
 	//     a concurrent publisher observe the QueueState (and mint a tag)
 	//     before SetOrdinal ran, minting with ordinalBase still at its zero
-	//     value — colliding with ordinal-0's tag space.
+	//     value, colliding with ordinal-0's tag space.
 	//
 	//  4. DeleteQueue's teardown span: held from the incarnation revalidation
 	//     through storage.DeleteQueue (inclusive), so it covers the ring
 	//     purge, the binding sweep and the QueueState removal. Two properties
 	//     depend on that width. First, the revalidated ordinal cannot go stale
-	//     under the caller, because DeclareQueue — the only way a successor
-	//     comes into existence — holds this same mutex across its whole body.
+	//     under the caller, because DeclareQueue, the only way a successor
+	//     comes into existence, holds this same mutex across its whole body.
 	//     Second, a concurrent getOrCreateQueueState cold path cannot observe
 	//     the metadata record after the QueueState has been removed but before
-	//     the record is deleted — a window in which it would reuse the dying
+	//     the record is deleted: a window in which it would reuse the dying
 	//     queue's ordinal without persisting it. Blocking here instead forces
 	//     that concurrent create to wait until the record is genuinely gone
-	//     and allocate a FRESH ordinal. This is a SIBLING critical section to
-	//     getQueueConsumersMutex — DeleteQueue releases that mutex before
-	//     acquiring this one — never nested inside it.
+	//     and allocate a fresh ordinal. This is a sibling critical section to
+	//     getQueueConsumersMutex: DeleteQueue releases that mutex before
+	//     acquiring this one, never nested inside it.
 	//
 	//  5. BindQueue's check→store pair: holds the mutex across the
 	//     queue-exists check and StoreBinding, and nothing else. A binding row
@@ -243,13 +242,13 @@ type StorageBroker struct {
 	//     see BindQueue for what a row that outlives its queue costs. This
 	//     section is the reason a queue.bind can now wait on a concurrent
 	//     first-ever queue.declare of the same name (~18ms, two fsyncs) instead
-	//     of proceeding lock-free. Only the pair is held —
+	//     of proceeding lock-free. Only the pair is held;
 	//     updateDurableMetadata runs outside it.
 	//
-	// Locking per NAME rather than broker-wide means one queue's first-ever
+	// Locking per name rather than broker-wide means one queue's first-ever
 	// creation (StoreQueue's atomicWrite fsyncs twice, ~18ms on macOS) never
-	// blocks a different queue's concurrent first creation — only concurrent
-	// creators of the SAME name contend. The hot path (queue already known)
+	// blocks a different queue's concurrent first creation: only concurrent
+	// creators of the same name contend. The hot path (queue already known)
 	// in getOrCreateQueueState never touches this map; it is a single
 	// lock-free sync.Map Load.
 	queueCreateMuByName sync.Map
@@ -270,28 +269,28 @@ type StorageBroker struct {
 	// cannot return. See InitError.
 	initErr error
 
-	// ttlNow is the wall clock (Unix milliseconds) used by every SQ-9 TTL time
-	// read — publish stamping, the delivery head-check, the reaper, x-expires,
+	// ttlNow is the wall clock (Unix milliseconds) used by every TTL time
+	// read: publish stamping, the delivery head-check, the reaper, x-expires,
 	// and recovery replay. It is a field (not a package global) so parallel tests
 	// each get an isolated, overridable clock and BenchmarkDeliver_NoTTL_ZeroCost
 	// can install a counting clock to assert the no-TTL delivery path performs
 	// zero clock reads.
 	ttlNow func() int64
 
-	// reaperWG tracks the live per-queue SQ-9 reaper goroutines so Close() can
+	// reaperWG tracks the live per-queue TTL reaper goroutines so Close() can
 	// wait for them to exit before the caller tears down storage. Without the
 	// wait, a reaper mid-sweep could touch a closed store (a data race under
 	// -race and the reaper/claim tests run there).
 	reaperWG sync.WaitGroup
 
-	// Deferred drop-head max-length trim worker (C1). A durable async publish's
+	// Deferred drop-head max-length trim worker. A durable async publish's
 	// completion runs on the shared WAL batch-writer goroutine; drop-head
-	// eviction can dead-letter/spill via a SYNCHRONOUS StoreMessage -> wal.Write
+	// eviction can dead-letter/spill via a synchronous StoreMessage -> wal.Write
 	// -> <-doneChan, and that doneChan is only signalled by the batch-writer
-	// goroutine — so calling it FROM a completion deadlocks the durable pipeline
-	// (A4). Completions therefore hand eviction to this worker, which may block
+	// goroutine, so calling it from a completion deadlocks the durable pipeline.
+	// Completions therefore hand eviction to this worker, which may block
 	// freely. Started lazily on first use; Close stops it. The worker is only
-	// ever engaged by queues with a drop-head max-length policy — a plain queue
+	// ever engaged by queues with a drop-head max-length policy; a plain queue
 	// (the throughput benchmark) never touches it.
 	maxLenTrimMu     sync.Mutex
 	maxLenTrimCh     chan maxLenTrimReq
@@ -299,17 +298,17 @@ type StorageBroker struct {
 	maxLenTrimWG     sync.WaitGroup
 	maxLenTrimClosed bool
 
-	// WS-D §15 topology limits (R12): maxQueues/maxExchanges are the
+	// topology limits: maxQueues/maxExchanges are the
 	// configured caps (0 = unlimited); queueCount/exchangeCount track the live
 	// entity counts, seeded from the metadata store at construction and
 	// CAS-reserved at declare time so concurrent declares never overshoot.
-	// exchangeCreateMuByName serializes check+create per exchange NAME (the
+	// exchangeCreateMuByName serializes check+create per exchange name (the
 	// queueCreateMuByName pattern).
 	maxQueues, maxExchanges   atomic.Int64
 	queueCount, exchangeCount atomic.Int64
 	exchangeCreateMuByName    sync.Map
 
-	// entityObserver, when installed (BOB-11), is notified after every
+	// entityObserver, when installed, is notified after every
 	// queue/exchange/consumer registration or removal. Appended at the end of
 	// the struct so no pre-existing field moves. Set once by the server's
 	// entity-counter wiring; nil means no observer. Read lock-free on the
@@ -327,7 +326,7 @@ type maxLenTrimReq struct {
 }
 
 // NewStorageBroker creates a new storage-backed broker instance
-// Phase 6G: Now accepts EngineConfig for tunable parameters
+// It takes an EngineConfig for the tunable parameters.
 func NewStorageBroker(storage interfaces.Storage, engineConfig interfaces.EngineConfig) *StorageBroker {
 	broker := &StorageBroker{
 		storage:      storage,
@@ -335,34 +334,33 @@ func NewStorageBroker(storage interfaces.Storage, engineConfig interfaces.Engine
 		ttlNow:       func() int64 { return time.Now().UnixMilli() },
 	}
 
-	// HOT-CACHE PUBLISHER PACING IS WIRED WHEN THE CONFIRM FENCE IS CHEAP.
+	// Hot-cache publisher pacing is wired when the confirm fence is cheap.
 	//
 	// The pace gate keeps the delivered head hot by parking the publisher's
-	// connection reader at the hot cache's byte budget. It was originally wired
-	// only for fsync:false, because in the F_FULLFSYNC durable mode the WAL
-	// group-commit BATCH SIZE is the throughput limiter — the ~16 ms full flush
-	// per batch is the critical path, so msgs/fsync IS throughput, and parking
-	// the reader creates arrival gaps that halve the batch (measured campaign
-	// ab-runC, F3 64 KiB 1p/1c durable+confirm: 499 -> 221 msgs/fsync, ~33%
+	// connection reader at the hot cache's byte budget. With fsync:false that is
+	// always safe. In the F_FULLFSYNC durable mode it is not: the WAL
+	// group-commit batch size is the throughput limiter there, the ~16 ms full
+	// flush per batch is the critical path, and msgs/fsync is throughput. Parking
+	// the reader creates arrival gaps that halve the batch (measured on a 64 KiB
+	// 1-producer 1-consumer durable+confirm run: 499 -> 221 msgs/fsync, about 33%
 	// throughput lost).
 	//
-	// THAT RATIONALE NO LONGER HOLDS under crash_model: barrier, where the
-	// confirm fence is fcntl(F_BARRIERFSYNC) — an fsync to the drive plus an
-	// ordering barrier, with NO drive-cache flush. Its cost is ~71 µs of fence
-	// plus ~25 µs/msg, not 16 ms/batch, so the cycle is ~1.3 ms and the stager
-	// self-sizes batches to ~25-30 records; batch size is NOT the limiter any
-	// more. With the roll's directory flush also moved off the commit path (W8),
-	// COLD WAL READS become the F3 limiter (84-88% of deliveries are cold reads
-	// in the durable arms, vs 1.5-2.5% with fsync off), and pacing the publisher
-	// to the hot budget is exactly what removes them. So the gate is wired
-	// whenever the fence is ordering-only (crash_model: barrier AND the platform
-	// has a cheaper primitive than a full flush — darwin only; on Linux the
-	// barrier IS fdatasync, a full flush, so the original rationale still
-	// applies). force_flush keeps the original wiring exactly: pacing OFF.
+	// Under crash_model: barrier that rationale does not apply. The confirm fence
+	// is fcntl(F_BARRIERFSYNC), an fsync to the drive plus an ordering barrier,
+	// with no drive-cache flush. Its cost is ~71 µs of fence plus ~25 µs/msg, not
+	// 16 ms/batch, so the cycle is ~1.3 ms and the stager self-sizes batches to
+	// ~25-30 records; batch size is not the limiter. With the roll's directory
+	// flush also off the commit path, cold WAL reads become the limiter (84-88%
+	// of deliveries are cold reads in the durable runs, against 1.5-2.5% with
+	// fsync off), and pacing the publisher to the hot budget removes them. So the
+	// gate is wired whenever the fence is ordering-only (crash_model: barrier on a
+	// platform with a cheaper primitive than a full flush, darwin only; on Linux
+	// the barrier is fdatasync, a full flush, so the full-flush rationale still
+	// applies). force_flush leaves pacing off.
 	//
-	// The guard for the ~16 ms burn does NOT come back: the seal policy is
-	// unchanged, and under the fence a park adds at most one barrier
-	// (~0.35 ms) per park, on a resource with ~40% duty.
+	// The ~16 ms stall does not come back: the seal policy is unchanged, and
+	// under the fence a park adds at most one barrier (~0.35 ms) per park, on a
+	// resource with ~40% duty.
 	if engineConfig.WALSyncDisabled || confirmFenceIsOrderingOnly(engineConfig) {
 		if pacer, ok := storage.(hotCachePacer); ok {
 			broker.hotPacer = pacer
@@ -377,11 +375,11 @@ func NewStorageBroker(storage interfaces.Storage, engineConfig interfaces.Engine
 }
 
 // confirmFenceIsOrderingOnly reports whether the configured confirm fence is
-// the cheap ORDERING primitive rather than a full drive-cache flush. It is true
+// the cheap ordering primitive rather than a full drive-cache flush. It is true
 // only for crash_model: barrier on a platform whose barrier really is cheaper
 // than a full flush (storage.ConfirmFenceOrdersOnly, true on darwin); it is
-// false for force_flush and on Linux/most platforms, where the barrier IS
-// fdatasync — a full flush — and the original batch-size rationale holds.
+// false for force_flush and on Linux/most platforms, where the barrier is
+// fdatasync (a full flush), and the original batch-size rationale holds.
 func confirmFenceIsOrderingOnly(ec interfaces.EngineConfig) bool {
 	if ec.CrashModel == interfaces.CrashModelForceFlush {
 		return false
@@ -389,7 +387,7 @@ func confirmFenceIsOrderingOnly(ec interfaces.EngineConfig) bool {
 	return storage.ConfirmFenceOrdersOnly
 }
 
-// SetTopologyLimits configures the MaxQueues/MaxExchanges caps (§15; 0 =
+// SetTopologyLimits configures the MaxQueues/MaxExchanges caps (0 =
 // unlimited). Called at server build time; not on any hot path.
 func (b *StorageBroker) SetTopologyLimits(maxQueues, maxExchanges int) {
 	b.maxQueues.Store(int64(maxQueues))
@@ -398,9 +396,9 @@ func (b *StorageBroker) SetTopologyLimits(maxQueues, maxExchanges int) {
 
 // seedTopologyCounts initializes exchangeCount from the metadata store at
 // construction (queueCount is seeded by initOrdinalAllocator's own
-// ListQueues), so a restart does not reset the budget (§15). The exchange
+// ListQueues), so a restart does not reset the budget. The exchange
 // count excludes the default exchange ("") and amq.* system exchanges (they
-// are not user-declared, R12's extension).
+// are not user-declared).
 func (b *StorageBroker) seedTopologyCounts() {
 	if exchanges, err := b.storage.ListExchanges(); err == nil {
 		var n int64
@@ -428,9 +426,9 @@ func (b *StorageBroker) exchangeCreateMu(name string) *sync.Mutex {
 // high-water mark. That mark is what stops a fresh declare being handed an
 // ordinal whose records are still physically present in the shared WAL, which
 // is a cross-queue delivery-tag collision in a store keyed by a bare uint64.
-// The function used to write `if recoverable, err := ...; err == nil` — so it
-// dropped the WAL-derived half of the mark EXACTLY when the WAL was unreadable,
-// which is precisely the collision its own doc comment exists to prevent.
+// If the recoverable-message scan error were ignored, the WAL-derived half of
+// the mark would be dropped exactly when the WAL is unreadable, which is
+// precisely the collision this guard exists to prevent.
 //
 // server/builder.go checks this immediately after NewStorageBroker, before
 // recovery runs. NewStorageBroker's own signature is not changed because it has
@@ -447,42 +445,42 @@ func (b *StorageBroker) InitError() error { return b.initErr }
 // allocation is ordinal 1, same as a brand-new broker.
 //
 // ListQueues alone under-reports the true high-water mark: a queue's
-// ordinal is RETIRED, never reclaimed, when its metadata record is deleted
-// (queue.delete purges only the in-memory ring — the shared WAL is never
+// ordinal is retired, never reclaimed, when its metadata record is deleted
+// (queue.delete purges only the in-memory ring, the shared WAL is never
 // purged by queue name; see recovery_manager.go's discard-on-recovery
 // cases B/C). So a name that was declared, published to, and deleted still
 // has physical records sitting in the WAL tagged with its old ordinal, with
 // no metadata trace for ListQueues to see. Left unaccounted for, a fresh
 // declare of a new name (or a redeclare of the same name) after restart
-// could be handed that same retired ordinal — and the moment recovery next
+// could be handed that same retired ordinal, and the moment recovery next
 // runs, records from the dead incarnation and the new one would carry
 // identical composite tags, an unrecoverable collision in the shared WAL's
 // bare-uint64-keyed offsetIndex/ackBitmap. So every recoverable record's own
 // composite-tag ordinal is folded into the high-water mark too, not just
 // live queues' persisted Ordinal fields.
 //
-// BOUNDARY OF THAT GUARD, stated because it was nearly violated: it is keyed on
-// PHYSICAL PRESENCE of records. Once a dead incarnation's records are reclaimed
+// Boundary of that guard, stated because it was nearly violated: it is keyed on
+// physical presence of records. Once a dead incarnation's records are reclaimed
 // there is nothing left to fold, and the ordinal is legitimately handed to a
-// brand-new queue — which is correct only while no durable, tag-keyed state
+// brand-new queue, which is correct only while no durable, tag-keyed state
 // survives the records. Today none does; the durable acknowledgement snapshot
 // that would have been the first such state was withdrawn, in part because this
 // fold only sees DeliveryMode==2 records, so a non-durable queue that spilled
 // and acked transient messages left no ordinal trace at all and its whole acked
 // tag band would have been inherited by whichever new queue got its ordinal.
 // Any future durable state keyed by delivery tag must be attributed to the
-// RECORD it refers to rather than to the tag value, or a reused ordinal
-// destroys the new queue's confirmed messages. See
-// .notes/loop-2/deferred-ack-durability.md.
-// STEP 3 — BOTH READS NOW PROPAGATE THEIR ERRORS. Each used to be wrapped in
-// `if ..., err := ...; err == nil`, which silently produced a high-water mark
+// record it refers to rather than to the tag value, or a reused ordinal
+// destroys the new queue's confirmed messages.
+//
+// Both reads propagate their errors. Wrapping either in
+// `if ..., err := ...; err == nil` would silently produce a high-water mark
 // of 0 in exactly the situations that make the mark matter: an unreadable
 // queue-metadata directory, or an unreadable WAL. The GetRecoverableMessages
-// case is the sharper one — it dropped the WAL-derived mark precisely when the
-// WAL could not be read, i.e. when nothing else could vouch for which ordinals
-// are in use. Whatever partial inventory came back is still folded in before
-// the error is returned, and the mark is stored even on the error path, so the
-// allocator is never LESS informed than it was.
+// case is the sharper one: ignoring its error would drop the WAL-derived mark
+// precisely when the WAL cannot be read, i.e. when nothing else can vouch for
+// which ordinals are in use. Whatever partial inventory came back is still
+// folded in before the error is returned, and the mark is stored even on the
+// error path, so the allocator is never less informed than it could be.
 func (b *StorageBroker) initOrdinalAllocator() error {
 	var maxOrdinal uint64
 	var faults []error
@@ -493,17 +491,17 @@ func (b *StorageBroker) initOrdinalAllocator() error {
 			maxOrdinal = q.Ordinal
 		}
 	}
-	// §15: seed the MaxQueues counter from the same ListQueues (a restart
-	// doesn't reset the budget). On a read error the count stays 0 — the
-	// fail-open direction, matching the allocator's best-effort posture; the
+	// seed the MaxQueues counter from the same ListQueues (a restart
+	// doesn't reset the budget). On a read error the count stays 0 (the
+	// fail-open direction), matching the allocator's best-effort posture; the
 	// fault is still propagated below.
 	b.queueCount.Store(int64(len(queues)))
 	if qerr != nil {
 		// Pass a classified error straight through: the storage layer knows the
 		// absolute path of the directory it failed to read and this package
-		// does not. Only an UNCLASSIFIED error (a storage implementation that
+		// does not. Only an unclassified error (a storage implementation that
 		// does not classify) is wrapped here, and it names no path rather than
-		// naming a relative one — review-3 H-3.
+		// naming a relative one.
 		if len(interfaces.FaultsOf(qerr)) > 0 {
 			faults = append(faults, qerr)
 		} else {
@@ -529,7 +527,7 @@ func (b *StorageBroker) initOrdinalAllocator() error {
 		faults = append(faults, rerr)
 	}
 
-	// Store BEFORE returning: a partial mark is strictly safer than zero.
+	// Store before returning: a partial mark is strictly safer than zero.
 	b.ordinalAlloc.Store(maxOrdinal)
 
 	if len(faults) == 0 {
@@ -540,7 +538,7 @@ func (b *StorageBroker) initOrdinalAllocator() error {
 
 // allocateOrdinal hands out the next composite-tag queue ordinal
 // (broker/tag_packing.go), starting from 1 (0 means "unassigned"). Fails
-// loudly — never silently wraps — if the 20-bit ordinal space is exhausted;
+// loudly, never silently wraps, if the 20-bit ordinal space is exhausted;
 // see tag_packing.go for why that is unreachable in any real deployment
 // (1,048,575 queue lifetimes).
 func (b *StorageBroker) allocateOrdinal() (uint64, error) {
@@ -559,7 +557,7 @@ func (b *StorageBroker) allocateOrdinal() (uint64, error) {
 // fast reuse; the allocate-and-persist branch below remains for legacy/edge
 // records (e.g. a pre-ordinal-field record).
 //
-// It takes the RECORD, not a queue name, and `existing` must be non-nil. That
+// It takes the record, not a queue name, and `existing` must be non-nil. That
 // is the whole point of the signature: a QueueState must never be created for
 // a name with no record (resolving an ordinal that cannot be persisted leaves
 // a live, record-less queue whose confirmed durable publishes are discarded at
@@ -570,26 +568,21 @@ func (b *StorageBroker) allocateOrdinal() (uint64, error) {
 // That caller holds getQueueCreateMutex for the queue name, so there is no
 // concurrent-allocation race for it.
 //
-// PERSISTENCE FAILURE IS FATAL TO THE DECLARE, and the comment that used to
-// sit here saying otherwise was false. It read:
+// A persistence failure is fatal to the declare. Treating it as best-effort
+// ("a freshly allocated ordinal is always new and unique, so a failed write
+// cannot cause a collision") is wrong: the moment a message is confirmed under
+// the unpersisted ordinal, the next restart reads the record back with
+// Ordinal==0, recovery takes Case D, and ErrLegacyDataDirectory makes the
+// broker refuse to boot, permanently, until an operator destroys the data
+// directory. The failure is not "re-allocate on next restart"; it bricks the
+// broker.
 //
-//	"Persistence failure is tolerated (best-effort): a freshly allocated
-//	 ordinal is always new and unique, so a failed write here cannot cause a
-//	 collision — worst case the queue re-allocates a different, still-safe
-//	 ordinal on next restart"
-//
-// The moment a message is CONFIRMED under the unpersisted ordinal, the next
-// restart reads the record back with Ordinal==0, recovery takes Case D, and
-// ErrLegacyDataDirectory makes the broker refuse to boot — permanently, until
-// an operator destroys the data directory. The tolerated failure was not
-// "re-allocate on next restart"; it was "brick the broker", written down as
-// reassurance. The behaviour is fixed here, not the comment.
-//
-// It also no longer panics on ordinal-space exhaustion. That was the only panic
-// reachable while a per-name create mutex was held with a bare Lock/Unlock, and
-// the OTHER allocation site (DeclareQueue) already returned a clean error for
-// the identical condition. The caller turns either error into a CLOSED queue
-// state, so publishes are refused rather than confirmed and then discarded.
+// It also returns an error rather than panicking on ordinal-space exhaustion:
+// a panic would be the only one reachable while a per-name create mutex is held
+// with a bare Lock/Unlock, and the other allocation site (DeclareQueue) returns
+// a clean error for the identical condition. The caller turns either error into
+// a closed queue state, so publishes are refused rather than confirmed and then
+// discarded.
 func (b *StorageBroker) resolveQueueOrdinal(existing *protocol.Queue) (uint64, error) {
 	if existing.Ordinal != 0 {
 		return existing.Ordinal, nil
@@ -600,21 +593,21 @@ func (b *StorageBroker) resolveQueueOrdinal(existing *protocol.Queue) (uint64, e
 		return 0, aerr
 	}
 
-	// existing is storage's SHARED CACHED POINTER (see
-	// PersistentMetadataStore.GetQueue/loadQueueFromDisk) — concurrent GetQueue
-	// callers read the SAME object, so it must never be mutated in place.
+	// existing is storage's shared cached pointer (see
+	// PersistentMetadataStore.GetQueue/loadQueueFromDisk): concurrent GetQueue
+	// callers read the same object, so it must never be mutated in place.
 	//
 	// Do not weaken this to "the callers are serialized now": DeclareQueue,
 	// deleteQueueIncarnation and BindQueue do all hold this queue's create
-	// mutex across their GetQueue, but eight other call sites do NOT — grep
-	// b.storage.GetQueue / metadata GetQueue — and one of them is in
+	// mutex across their GetQueue, but eight other call sites do not (grep
+	// b.storage.GetQueue / metadata GetQueue), and one of them is in
 	// server/recovery_manager.go, a different package. Serialization of some
 	// readers is not a licence to mutate a pointer the rest still share.
 	//
 	// Clone before setting the ordinal. Field-by-field (not
 	// `cp := *existing`): protocol.Queue embeds an atomic.Uint64
 	// (MessageCount), which must not be copied by value (go vet: "assignment
-	// copies lock value") — round-trip its value through Load/Store instead.
+	// copies lock value"); round-trip its value through Load/Store instead.
 	cp := protocol.Queue{
 		Name:        existing.Name,
 		Durable:     existing.Durable,
@@ -635,17 +628,17 @@ func (b *StorageBroker) resolveQueueOrdinal(existing *protocol.Queue) (uint64, e
 }
 
 // ttlNowMillis returns the current wall clock in Unix milliseconds through the
-// broker's (test-overridable) SQ-9 clock.
+// broker's (test-overridable) TTL clock.
 func (b *StorageBroker) ttlNowMillis() int64 { return b.ttlNow() }
 
-// SetTTLClock overrides the SQ-9 wall clock. TEST/RECOVERY-simulation use only —
+// SetTTLClock overrides the TTL wall clock. Test/recovery-simulation use only,
 // it lets a test advance time to expire messages or simulate downtime without
 // real sleeps. Not safe to call concurrently with TTL activity.
 func (b *StorageBroker) SetTTLClock(now func() int64) { b.ttlNow = now }
 
-// Close stops all per-queue background goroutines (the SQ-9 TTL/x-expires
-// reaper) by closing every queue state, then WAITS for every reaper goroutine
-// to exit. It is idempotent and does NOT close the underlying storage — the
+// Close stops all per-queue background goroutines (the TTL/x-expires
+// reaper) by closing every queue state, then waits for every reaper goroutine
+// to exit. It is idempotent and does not close the underlying storage, the
 // caller owns that. Production servers should call this on shutdown for a clean
 // stop; tests call it before closing storage so a reaper never touches a closed
 // store (the synchronous wait is what makes that guarantee hold under -race).
@@ -672,8 +665,8 @@ func (b *StorageBroker) Close() {
 // enqueueMaxLenTrim hands a drop-head max-length trim to the trim worker instead
 // of running it inline. It is called from an async publish completion (which runs
 // on the shared WAL batch-writer goroutine), where a blocking eviction would
-// deadlock the durable pipeline (C1/A4). Non-blocking: lazily starts the worker,
-// then does a non-blocking send — if the worker is behind, the trim is skipped
+// deadlock the durable pipeline. Non-blocking: lazily starts the worker,
+// then does a non-blocking send: if the worker is behind, the trim is skipped
 // (drop-head tolerates bounded transient overshoot; the next completion's trim
 // re-converges the queue under its limit).
 func (b *StorageBroker) enqueueMaxLenTrim(qs *QueueState, queueName string, policy *QueuePolicy) {
@@ -720,7 +713,7 @@ func (b *StorageBroker) maxLenTrimLoop(ch chan maxLenTrimReq, stop chan struct{}
 	}
 }
 
-// ringDeleter is the optional storage capability the SQ-9 TTL reaper and
+// ringDeleter is the optional storage capability the TTL reaper and
 // delivery head-check use to atomically claim a message removal (the
 // linearization token). StorageEngine implements it; a backend that does not
 // falls back to the unconditional DeleteMessage (treated as a win), which is
@@ -729,8 +722,8 @@ type ringDeleter interface {
 	DeleteMessageIfPresent(queueName string, deliveryTag uint64) (bool, error)
 }
 
-// ringDeleterDetailed is the §8 capability that also reports removals of
-// SPILLED (WAL/segment-only) messages, so depth accounting is correct for a
+// ringDeleterDetailed is the capability that also reports removals of
+// spilled (WAL/segment-only) messages, so depth accounting is correct for a
 // non-ring-resident ready message.
 type ringDeleterDetailed interface {
 	DeleteMessageIfPresentDetailed(queueName string, deliveryTag uint64) (removed, wasResident bool, err error)
@@ -745,7 +738,7 @@ type asyncDurableWriter interface {
 	// StoreMessageAsync enqueues the message's durable write.
 	//
 	// onWritten fires when the record's bytes are in the WAL file (the write
-	// returned) — the broker no longer holds the body from that point, so
+	// returned). The broker no longer holds the body from that point, so
 	// the publish lease's bytes come back there. onDurable fires after the
 	// covering fdatasync, and is where the publisher confirm is driven from.
 	StoreMessageAsync(queueName string, message *protocol.Message, onWritten func(), onDurable func(error)) error
@@ -756,10 +749,10 @@ type asyncDurableWriter interface {
 // EngineConfig.SharedBodyThreshold is unset (0). Matches the WAL default.
 const DefaultSharedBodyThreshold = 4096
 
-// sharedDurableWriter is the optional ITER5 storage capability that fuses a
+// sharedDurableWriter is the optional storage capability that fuses a
 // durable fan-out of one large body to N>=2 queues into a single group-commit
-// unit (one shared BodyBlock + N reference records, one fsync) — writing the body
-// ONCE instead of N times. Each sub's OnDurable fires after that copy is durable,
+// unit (one shared BodyBlock + N reference records, one fsync), writing the body
+// once instead of N times. Each sub's OnDurable fires after that copy is durable,
 // exactly like StoreMessageAsync's completion, so per-queue visibility/confirm is
 // unchanged. StorageEngine implements it; a backend that does not simply keeps
 // the per-queue StoreMessageAsync loop (correct, just N body copies on disk).
@@ -777,13 +770,14 @@ func (b *StorageBroker) sharedBodyThreshold() int {
 	return DefaultSharedBodyThreshold
 }
 
-// deleteIfPresent removes a message from storage and reports whether THIS call
-// removed a message that was PRESENT — the ring CAS win OR the first
-// acknowledgement of a spilled (WAL/segment-only) record (§8). Depth is
+// deleteIfPresent removes a message from storage and reports whether this call
+// removed a message that was present: the ring CAS win or the first
+// acknowledgement of a spilled (WAL/segment-only) record. Depth is
 // decremented only by the winner, so at most one of {reaper drop, consumer
 // head-check, drop-head evict, no-ack get, purge} decrements depth per tag,
-// and a spilled message's removal now decrements depth exactly once (the old
-// ring-CAS-only contract leaked depth for spilled tags at all five call sites).
+// and a spilled message's removal decrements depth exactly once (a contract
+// based on the ring CAS alone would leak depth for spilled tags at all five
+// call sites).
 func (b *StorageBroker) deleteIfPresent(queueName string, tag uint64) bool {
 	if rd, ok := b.storage.(ringDeleterDetailed); ok {
 		removed, _, _ := rd.DeleteMessageIfPresentDetailed(queueName, tag)
@@ -908,41 +902,41 @@ func (b *StorageBroker) getQueueConsumersMutex(queueName string) *sync.Mutex {
 // getQueueConsumersMutex above.
 //
 // Acquisition spans include:
-//   - getOrCreateQueueState — cold-path creation; defer-unlocks, so it is held
+//   - getOrCreateQueueState: cold-path creation; defer-unlocks, so it is held
 //     across createQueueStateLocked.
-//   - DeclareQueue, existing-queue branch — re-reads the record under the lock
+//   - DeclareQueue, existing-queue branch: re-reads the record under the lock
 //     and holds it across all of declareExistingQueueLocked. The one path that
 //     unlocks early is the deliberate fallthrough when the re-read finds the
 //     record deleted; that path then re-acquires below.
-//   - DeclareQueue, new-queue branch — holds it across the
-//     ordinal-allocate-then-persist sequence AND the activeQueues.Store plus
+//   - DeclareQueue, new-queue branch: holds it across the
+//     ordinal-allocate-then-persist sequence and the activeQueues.Store plus
 //     createQueueStateLocked pair, unlocking only after the state is published.
-//   - deleteQueueIncarnation's teardown — holds it from the incarnation
+//   - deleteQueueIncarnation's teardown: holds it from the incarnation
 //     revalidation (its first act under the lock) through storage.DeleteQueue
 //     inclusive, so every destructive step runs under the ordinal that was
 //     validated, and the validation cannot go stale beneath them. That span
 //     includes the binding sweep, which is what BindQueue below serializes
 //     against.
-//   - BindQueue — holds it across its queue-exists check and StoreBinding, so
+//   - BindQueue: holds it across its queue-exists check and StoreBinding, so
 //     a binding cannot be written for a queue whose teardown has already swept
 //     its bindings. Held only across that pair, not across
 //     updateDurableMetadata.
 //
-// WHY they hold rather than unlock: a delete landing between "validate the
+// Why they hold rather than unlock: a delete landing between "validate the
 // record" and "create the state" produced a live, publishable, record-less
 // queue whose confirmed durable publishes were discarded at the next restart.
 // Unlocking early anywhere above reopens that. See createQueueStateLocked.
 //
-// NON-REENTRANT. While holding it, call createQueueStateLocked, NEVER
-// getOrCreateQueueState — the latter takes this same mutex and self-deadlocks.
+// Non-reentrant. While holding it, call createQueueStateLocked, never
+// getOrCreateQueueState: the latter takes this same mutex and self-deadlocks.
 //
-// LOCK ORDERING RULE — after acquiring this mutex, callers can enter storage
+// Lock ordering rule: after acquiring this mutex, callers can enter storage
 // and the same queue's admission/frontier locks. Never acquire a different
 // queue lifecycle lock or the consumers mutex under it, and never acquire it
 // while holding either frontier or admission. Storage never acquires it.
 //
-// SIBLING, NOT NESTED, with the consumers mutex: DeleteQueue takes the
-// consumers mutex to stop and unregister consumers, and RELEASES it before
+// Sibling, not nested, with the consumers mutex: DeleteQueue takes the
+// consumers mutex to stop and unregister consumers, and releases it before
 // acquiring this one for the teardown span. The two spans are strictly
 // disjoint. Preserve that if you reorder teardown.
 //
@@ -952,15 +946,13 @@ func (b *StorageBroker) getQueueConsumersMutex(queueName string) *sync.Mutex {
 // does not call into the broker. Target trimming runs after releasing this pin.
 //
 // If you add a call under this lock, re-verify the leaf rule and the
-// sibling-not-nested property — and if you change who holds it across what,
-// UPDATE THIS COMMENT. A lock-discipline comment that no longer matches the
+// sibling-not-nested property, and if you change who holds it across what,
+// update this comment. A lock-discipline comment that no longer matches the
 // code is the same defect class as an unverified safety invariant: it is read
 // precisely by the maintainer about to add a call under the lock.
 //
-// Acquirers are named by SYMBOL, deliberately, with no line numbers: grep for
-// getQueueCreateMutex. This comment has twice shipped carrying references that
-// had drifted under edits made above them — once while it was itself being
-// fixed for being wrong. A stale line number here misdirects exactly the
+// Acquirers are named by symbol, deliberately, with no line numbers: grep for
+// getQueueCreateMutex. A stale line number here would misdirect exactly the
 // maintainer the comment exists to warn, so keep symbol names when you extend
 // it; they are less precise but edits cannot rot them.
 func (b *StorageBroker) getQueueCreateMutex(queueName string) *sync.Mutex {
@@ -1005,16 +997,16 @@ func (b *StorageBroker) GetQueuesOwnedByConnection(connID string) []string {
 }
 
 // getOrCreateQueueState returns the queue state, creating it if needed. The
-// fast path (queue already known) is a single lock-free sync.Map load — this
-// is called on every publish, so it must stay cheap. Only the COLD path
+// fast path (queue already known) is a single lock-free sync.Map load; this
+// is called on every publish, so it must stay cheap. Only the cold path
 // (first-ever access to this queue name in this process) takes the per-name
 // mutex from getQueueCreateMutex: it must resolve the queue's composite-tag
-// ordinal (broker/tag_packing.go) and call SetOrdinal BEFORE the QueueState
+// ordinal (broker/tag_packing.go) and call SetOrdinal before the QueueState
 // is published to other goroutines. A plain LoadOrStore would publish the
 // new QueueState first, letting a concurrent publisher mint a tag with
-// ordinalBase still at its zero value — colliding with ordinal-0's tag space
+// ordinalBase still at its zero value, colliding with ordinal-0's tag space
 // (see queueCreateMuByName's field doc). The re-check after acquiring the
-// mutex handles two goroutines racing to create the SAME queue name; other
+// mutex handles two goroutines racing to create the same queue name; other
 // queue names creating concurrently only contend briefly on the (distinct,
 // per-name) mutex, not on each other's ordinal resolution.
 func (b *StorageBroker) getOrCreateQueueState(queueName string) *QueueState {
@@ -1030,8 +1022,8 @@ func (b *StorageBroker) getOrCreateQueueState(queueName string) *QueueState {
 }
 
 // createQueueStateLocked creates and publishes the QueueState for queueName.
-// The caller MUST already hold getQueueCreateMutex(queueName): the ordinal is
-// resolved and SetOrdinal is called BEFORE the state is published via
+// The caller must already hold getQueueCreateMutex(queueName): the ordinal is
+// resolved and SetOrdinal is called before the state is published via
 // queueStates.Store, so a concurrent publisher can never observe it with
 // ordinalBase still at its zero value. It re-checks queueStates first, so it
 // is safe to call when another goroutine created the state while the caller
@@ -1042,7 +1034,7 @@ func (b *StorageBroker) createQueueStateLocked(queueName string) *QueueState {
 	}
 
 	// A QueueState must never come into existence for a name that has no
-	// metadata record. THIS nil-check is that guard — resolveQueueOrdinal
+	// metadata record. This nil-check is that guard: resolveQueueOrdinal
 	// below persists unconditionally and takes the record as a non-nil
 	// precondition, so without this check we would allocate an ordinal for a
 	// name with nothing to write it to, leaving a live, publishable,
@@ -1052,22 +1044,22 @@ func (b *StorageBroker) createQueueStateLocked(queueName string) *QueueState {
 	//
 	// In production the only way to reach here without a record is that a
 	// concurrent DeleteQueue removed it (routing can resolve a binding just
-	// before the delete lands). Return a CLOSED state rather than a live one:
-	// every publish path bails on StopCh() — PublishMessage,
+	// before the delete lands). Return a closed state rather than a live one:
+	// every publish path bails on StopCh() (PublishMessage,
 	// PublishMessageAsyncConfirm, fanoutSharedAsyncConfirm, fanoutSharedSync
-	// and PublishMessageTx all check it — so the publish is REFUSED instead of
-	// being confirmed and then silently discarded. Any new publish path MUST
+	// and PublishMessageTx all check it), so the publish is refused instead of
+	// being confirmed and then silently discarded. Any new publish path must
 	// keep that StopCh check or this guarantee is lost.
 	//
-	// It is deliberately NOT stored in queueStates and burns no ordinal, so a
+	// It is deliberately not stored in queueStates and burns no ordinal, so a
 	// later legitimate declare still creates a real state for this name.
 	//
-	// A read FAILURE is deliberately treated the same as absence here, unlike
+	// A read failure is deliberately treated the same as absence here, unlike
 	// DeclareQueue's re-check which fails the declare instead. The asymmetry is
 	// intentional: this function cannot report an error (it returns only a
 	// *QueueState, and giving it an error return would push a decision onto
 	// ~19 call sites that mostly cannot act on it), and refusing is the safe
-	// direction — a spurious ErrQueueClosed nack costs a publisher a retry,
+	// direction: a spurious ErrQueueClosed nack costs a publisher a retry,
 	// whereas guessing "present" on an unreadable record risks the silent
 	// data loss above. The unreadable case is logged so it cannot be mistaken
 	// for a routine delete race, since the two are indistinguishable here.
@@ -1096,8 +1088,8 @@ func (b *StorageBroker) createQueueStateLocked(queueName string) *QueueState {
 	if oerr != nil {
 		// Same safe direction as the unreadable-record branch above, and for a
 		// stronger reason: a live QueueState whose ordinal was never persisted
-		// confirms durable publishes that the NEXT restart reads back with
-		// Ordinal==0, which is recovery Case D — a permanent refusal to boot.
+		// confirms durable publishes that the next restart reads back with
+		// Ordinal==0, which is recovery Case D, a permanent refusal to boot.
 		// Refusing the publish now costs a retry; accepting it bricks the
 		// broker later.
 		if b.logger != nil {
@@ -1118,7 +1110,7 @@ func (b *StorageBroker) createQueueStateLocked(queueName string) *QueueState {
 
 // GetQueuePolicy returns the resolved x-argument policy for a queue, or nil
 // when the queue has no policy or no runtime state. Intended for inspection
-// (tests, management) — hot paths should use QueueState.Policy() on a
+// (tests, management); hot paths should use QueueState.Policy() on a
 // QueueState they already hold.
 func (b *StorageBroker) GetQueuePolicy(queueName string) *QueuePolicy {
 	val, ok := b.queueStates.Load(queueName)
@@ -1132,7 +1124,7 @@ func (b *StorageBroker) GetQueuePolicy(queueName string) *QueuePolicy {
 // high-water mark in messages: that is the configured EngineConfig.MaxQueueBacklog,
 // or interfaces.DefaultMaxQueueBacklog (52428) when it is unset (0). This depth
 // (waiting + inflight) is where publishers block or spill; it is a secondary
-// gate -- the hot-cache BYTE budget usually binds first (see publisherGate).
+// gate: the hot-cache byte budget usually binds first (see publisherGate).
 func (b *StorageBroker) computeMaxQueueBacklog() uint64 {
 	if b.engineConfig.MaxQueueBacklog > 0 {
 		return b.engineConfig.MaxQueueBacklog
@@ -1141,7 +1133,7 @@ func (b *StorageBroker) computeMaxQueueBacklog() uint64 {
 }
 
 // hotCachePacer is the optional storage capability that paces a publisher to a
-// queue's hot-cache BYTE budget (Task 2, design D-B). The storage layer owns
+// queue's hot-cache byte budget. The storage layer owns
 // the byte budget and the resident accounting, so it is the layer that answers
 // "would the cache refuse one more message this size"; the broker only turns
 // that answer into reader backpressure.
@@ -1153,14 +1145,14 @@ type hotCachePacer interface {
 }
 
 // publisherGate is the per-queue publisher backpressure gate: the queue's
-// message-count depth high-water mark OR the hot-cache byte capacity, whichever
+// message-count depth high-water mark or the hot-cache byte capacity, whichever
 // binds first.
 //
-// THE DEPTH HWM ALONE IS THE BUG. On F3 the shipped depth HWM is 52,428
-// messages while the hot cache holds ~1,015 64 KiB bodies, so the producer is
-// allowed to run ~51,000 messages ahead of the consumer: the delivered head is
-// evicted from RAM long before the consumer reads it and ~96% of deliveries
-// take a cold WAL read. The byte gate caps the in-flight window at what the
+// The depth HWM alone is not enough. With 64 KiB bodies the shipped depth HWM is
+// 52,428 messages while the hot cache holds ~1,015 64 KiB bodies, so the
+// producer is allowed to run ~51,000 messages ahead of the consumer: the
+// delivered head is evicted from RAM long before the consumer reads it and ~96%
+// of deliveries take a cold WAL read. The byte gate caps the in-flight window at what the
 // cache can actually hold, so the head is served from memory.
 type publisherGate struct {
 	depth protocol.DepthGate
@@ -1178,12 +1170,12 @@ func (g *publisherGate) AtHighWaterMark() bool {
 // nil when the target has room for the message under both the depth HWM and the
 // hot-cache byte budget.
 //
-// The hot-cache check runs FIRST and is allocation-free on the common path (the
+// The hot-cache check runs first and is allocation-free on the common path (the
 // storage returns nil while the queue has room), so a healthy queue pays only a
 // mirror read; the gate object is built only when the publisher must be paced.
 //
 // b.hotPacer is nil in durable mode, so this whole hot-cache arm is skipped
-// there and the publisher path is wired exactly as on main (see NewStorageBroker
+// there and the publisher path is wired with no pacing (see NewStorageBroker
 // for the measured reason).
 func (b *StorageBroker) publishBackpressure(queueState *QueueState, queueName string, m *protocol.Message) protocol.DepthGate {
 	var hot protocol.DepthGate
@@ -1209,10 +1201,10 @@ func (b *StorageBroker) publishBackpressure(queueState *QueueState, queueName st
 // Stage 3: Deliver message with blocking send (provides TCP backpressure)
 //
 // The prefetch gate is bypassed entirely for no-ack consumers. Per AMQP 0.9.1,
-// QoS prefetch limits are IGNORED when no-ack is set: a no-ack delivery is an
+// QoS prefetch limits are ignored when no-ack is set: a no-ack delivery is an
 // implicit acknowledgement, so there is no outstanding-unacked window to bound.
-// Gating a no-ack consumer would deadlock — it never acks, so gate credit would
-// never be returned (SQ-0).
+// Gating a no-ack consumer would deadlock: it never acks, so gate credit would
+// never be returned.
 func (b *StorageBroker) consumerPollLoop(state *ConsumerState, queueState *QueueState) {
 	defer close(state.done)
 	parkTimer := time.NewTimer(queueState.parkTimeout)
@@ -1239,22 +1231,22 @@ func (b *StorageBroker) consumerPollLoop(state *ConsumerState, queueState *Queue
 	}
 }
 
-// deliver is the single pre-send bookkeeping funnel (Hardening 2). It records
-// EVERY structure that represents a live delivery, and NOTHING may reach the
-// consumer before it returns — anything that sends before OnDeliver runs would
+// deliver is the single pre-send bookkeeping funnel. It records
+// every structure that represents a live delivery, and nothing may reach the
+// consumer before it returns: anything that sends before OnDeliver runs would
 // be invisible to a concurrent multi-ack's unacked-set enumeration and would
 // silently under-ack. In one place it:
-//   - Stores the deliveryIndex ledger entry — the settle() key that every
+//   - Stores the deliveryIndex ledger entry: the settle() key that every
 //     terminal transition claims via LoadAndDelete, the credit-exactness
-//     invariant's source of truth, AND the per-consumer ownership record that
+//     invariant's source of truth, and the per-consumer ownership record that
 //     consumer-cancel cleanup scans (deliveryIndex maps msgID -> Consumer.ID,
-//     the broker-internal consumer identity — NOT the client-visible tag,
+//     the broker-internal consumer identity, not the client-visible tag,
 //     which is only channel-scoped and so cannot key a broker map).
 //   - Claims queue-depth inflight (waiting-1, inflight+1).
-//   - For manual-ack ONLY: marks the tag delivered on the AckCursor (OnDeliver,
+//   - For manual-ack only: marks the tag delivered on the AckCursor (OnDeliver,
 //     which multi-ack enumerates) and stores its pending ack. No-ack deliveries
 //     take no gate credit, join no unacked window, and get none of this
-//     machinery (§4).
+//     machinery.
 //
 // The gate credit itself was already reserved by the poll loop's acquire; deliver
 // does not touch it. It runs only after GetMessage has succeeded, so a gap tag
@@ -1299,10 +1291,10 @@ func (b *StorageBroker) deliverMessage(queueState *QueueState, state *ConsumerSt
 		return
 	}
 
-	// W4 SQ-9 delivery-time TTL head-check. The single shared Policy() load is
+	// delivery-time TTL head-check. The single shared Policy() load is
 	// reused by TTL (here) and dead-lettering. Zero-cost when no TTL applies: the
 	// EnqueueUnixMilli==0 gate (an anchor is stamped at publish iff a TTL applied)
-	// short-circuits before any wall-clock read — asserted by
+	// short-circuits before any wall-clock read, asserted by
 	// BenchmarkDeliver_NoTTL_ZeroCost. An expired message is dead-lettered
 	// (reason=expired) or dropped instead of delivered.
 	p := queueState.Policy()
@@ -1333,22 +1325,22 @@ func (b *StorageBroker) deliverMessage(queueState *QueueState, state *ConsumerSt
 	}
 	b.deliver(queueState, state, msgID, redelivered, bodyBytes)
 
-	// SQ-11 max-length: the claimed message left the ready set (deliver ->
+	// max-length: the claimed message left the ready set (deliver ->
 	// ClaimInflight). Subtract its bytes when the queue enforces
 	// x-max-length-bytes. Reuses the single shared Policy() load `p` from the
-	// SQ-9 TTL head-check above; one atomic load + a not-taken branch when
+	// TTL head-check above; one atomic load + a not-taken branch when
 	// neither feature is set.
 	subReadyBytesOnClaim(queueState, p, len(message.Body))
 
 	select {
 	case state.consumer.Messages <- delivery:
 		if noAck {
-			// No-ack fast path (§4): a successful send is an implicit ack. The
-			// delivery never joined the unacked window — deliver() stored no
-			// pending ack and never called OnDeliver — so settle here does the
+			// No-ack fast path: a successful send is an implicit ack. The
+			// delivery never joined the unacked window, deliver() stored no
+			// pending ack and never called OnDeliver, so settle here does the
 			// minimum: claim the ledger entry (releaseGate is a no-op under
 			// bypassGate) then drop the message from storage and decrement queue
-			// depth. Deliberately NO DeletePendingAck, NO AckFromConsumer, and NO
+			// depth. Deliberately no DeletePendingAck, no AckFromConsumer, and no
 			// min-ack recompute: that AckCursor machinery is pure overhead on the
 			// throughput-critical no-ack path (the 2x-goal scenario). The
 			// LoadAndDelete guard keeps this race-free against a concurrent
@@ -1365,7 +1357,7 @@ func (b *StorageBroker) deliverMessage(queueState *QueueState, state *ConsumerSt
 		// the pre-send bookkeeping and requeue for another consumer. Settle
 		// funnels the LoadAndDelete + gate release; guarding on the win makes
 		// this structurally safe against a concurrent ack/cancel that may have
-		// already claimed the same tag (Hardening 1) — only the winner requeues.
+		// already claimed the same tag: only the winner requeues.
 		// finishNack's manual-ack cursor / pending-ack cleanup is a harmless
 		// no-op for a no-ack delivery (which recorded neither).
 		if _, won := b.settle(msgID); won {
@@ -1376,17 +1368,17 @@ func (b *StorageBroker) deliverMessage(queueState *QueueState, state *ConsumerSt
 
 // dropExpiredOnDelivery removes a message that failed the delivery-time TTL
 // head-check instead of delivering it: it dead-letters the message
-// (reason=expired) through the frozen W3 seam when a DLX is configured, then
-// removes it and accounts queue depth. It runs BEFORE deliver()/ClaimInflight,
+// (reason=expired) through the frozen dead-letter seam when a DLX is configured, then
+// removes it and accounts queue depth. It runs before deliver()/ClaimInflight,
 // so the message is still counted in `waiting`.
 //
 // Depth accounting is gated on winning the ring removal (deleteIfPresent==true),
 // so it reconciles with the reaper: at most one of {reaper drop, this
-// head-check} decrements depth per tag. On a win it does ReapDrop (waiting-1) —
+// head-check} decrements depth per tag. On a win it does ReapDrop (waiting-1),
 // the tag was claimed off the tail but never marked inflight, so only the ready
 // count moves. On a loss (the reaper already reaped this tag), it mirrors the gap
 // path (release the reserved gate credit + GapSkipAdvance) and touches no depth
-// counter — the reaper owns the decrement.
+// counter: the reaper owns the decrement.
 //
 // Dead-lettering precedes removal (at-least-once, matching finishNack): a rare
 // duplicate dead-letter is possible only in the consumer-registration transition
@@ -1408,7 +1400,7 @@ func (b *StorageBroker) dropExpiredOnDelivery(qs *QueueState, state *ConsumerSta
 	state.releaseGate(1)
 	if won {
 		qs.ReapDrop()
-		// SQ-11: the expired message left the ready set — account its bytes when
+		// the expired message left the ready set: account its bytes when
 		// the queue enforces x-max-length-bytes, gated on the same ring-removal win
 		// as the `waiting` decrement so the byte counter never drifts up.
 		subReadyBytesOnClaim(qs, p, len(msg.Body))
@@ -1431,7 +1423,7 @@ func (b *StorageBroker) dropExpiredOnGet(qs *QueueState, queueName string, msg *
 	}
 	if b.deleteIfPresent(queueName, tag) {
 		qs.ReapDrop()
-		// SQ-11: the expired message left the ready set — account its bytes when
+		// the expired message left the ready set: account its bytes when
 		// the queue enforces x-max-length-bytes, gated on the same ring-removal win
 		// as the `waiting` decrement so the byte counter never drifts up.
 		subReadyBytesOnClaim(qs, p, len(msg.Body))
@@ -1474,7 +1466,7 @@ func (b *StorageBroker) ackDelivered(queueState *QueueState, queueName, consumer
 // finishAck performs the per-tag storage and queue bookkeeping to positively
 // acknowledge one already-settled delivery: delete the message, clear its
 // pending ack, notify the AckCursor, and advance the queue depth frontier. It
-// does NOT release the prefetch gate (the
+// does not release the prefetch gate (the
 // settle() winner already did). The tag must already have been claimed via
 // settle().
 func (b *StorageBroker) finishAck(queueState *QueueState, queueName, consumerID string, deliveryTag uint64) {
@@ -1489,25 +1481,25 @@ func (b *StorageBroker) finishAck(queueState *QueueState, queueName, consumerID 
 // basic.recover requeue-all share it): remove it from the AckCursor unacked
 // set, clear its pending ack, then either
 // requeue it for redelivery or discard it and advance the depth frontier. Like
-// finishAck it does NOT release the prefetch gate (settle() owns that). The tag
+// finishAck it does not release the prefetch gate (settle() owns that). The tag
 // must already have been claimed via settle().
 func (b *StorageBroker) finishNack(queueState *QueueState, queueName, consumerID string, deliveryTag uint64, requeue bool) error {
 	b.storage.NackFromConsumer(queueName, consumerID, deliveryTag)
 	if requeue {
 		b.storage.DeletePendingAck(queueName, deliveryTag)
-		// SQ-11: the message re-enters the ready set — restore its bytes when
-		// the queue enforces x-max-length-bytes. Divergence (documented, W7):
-		// unlike RabbitMQ we do NOT drop-head a requeue that pushes the queue
+		// the message re-enters the ready set: restore its bytes when
+		// the queue enforces x-max-length-bytes. Documented divergence:
+		// unlike RabbitMQ we do not drop-head a requeue that pushes the queue
 		// back over the cap; the transient overshoot is bounded by the requeued
 		// set and re-trimmed on the next publish.
 		b.restoreReadyBytesOnRequeue(queueState, queueName, deliveryTag)
 		queueState.Requeue(deliveryTag)
 		return nil
 	}
-	// requeue==false discard. Dead-letter (reason=rejected) BEFORE deleting the
+	// requeue==false discard. Dead-letter (reason=rejected) before deleting the
 	// source: republish StoreMessage precedes DeleteMessage so a crash between
 	// them re-dead-letters on recovery (at-least-once; duplicates OK, matches
-	// RabbitMQ). qs.Policy() is loaded STRICTLY here, inside the requeue==false
+	// RabbitMQ). qs.Policy() is loaded strictly here, inside the requeue==false
 	// branch, so the requeue==true redelivery hot path (and ack, and publish)
 	// pays zero: no load, no map lookup, one not-taken branch.
 	return b.finishDiscard(queueState, queueState.Policy(), queueName, deliveryTag)
@@ -1549,10 +1541,10 @@ func (b *StorageBroker) finishDiscard(qs *QueueState, p *QueuePolicy, queueName 
 
 // discardNackedBatch settles and discards every unacked tag <= upTo for a
 // multi-nack/reject with requeue=false. When the queue has a dead-letter
-// exchange, the per-message DLX republishes are FANNED OUT concurrently and
-// awaited before ANY source message is deleted. This:
+// exchange, the per-message DLX republishes are fanned out concurrently and
+// awaited before any source message is deleted. This:
 //   - avoids serializing N synchronous WAL group-commit fsyncs on the
-//     connection's frame goroutine — the concurrent StoreMessages coalesce into
+//     connection's frame goroutine, so the concurrent StoreMessages coalesce into
 //     shared group commits instead of N sequential fsync latencies; and
 //   - preserves the at-least-once ordering: every republish is durably stored
 //     before its source message is removed, so a crash re-dead-letters on
@@ -1564,8 +1556,8 @@ func (b *StorageBroker) finishDiscard(qs *QueueState, p *QueuePolicy, queueName 
 func (b *StorageBroker) discardNackedBatch(queueState *QueueState, queueName, consumerID string, tags []uint64, upTo uint64) error {
 	p := queueState.Policy()
 	if p == nil || !p.HasDeadLetterExchange {
-		// No dead-lettering: discard inline in a single pass — no fan-out, no
-		// scratch slice — so a multi-nack on a queue without a DLX pays only the
+		// No dead-lettering: discard inline in a single pass, no fan-out, no
+		// scratch slice, so a multi-nack on a queue without a DLX pays only the
 		// one hoisted Policy() load (the unset-feature zero-cost contract).
 		for _, tag := range tags {
 			if tag > upTo {
@@ -1600,7 +1592,7 @@ func (b *StorageBroker) discardNackedBatch(queueState *QueueState, queueName, co
 
 	// DLX configured: fan the per-message republishes out concurrently and await
 	// them before deleting any source, so we neither serialize N synchronous WAL
-	// fsyncs nor violate at-least-once ordering. The fan-out is BOUNDED by a
+	// fsyncs nor violate at-least-once ordering. The fan-out is bounded by a
 	// semaphore so a large unacked set (e.g. prefetch-0) cannot spawn thousands of
 	// concurrent storage-I/O goroutines; the cap still lets enough writes overlap
 	// to coalesce into shared WAL group commits.
@@ -1616,9 +1608,9 @@ func (b *StorageBroker) discardNackedBatch(queueState *QueueState, queueName, co
 		}
 		b.storage.NackFromConsumer(queueName, consumerID, tag)
 		b.storage.DeletePendingAck(queueName, tag)
-		// A PEEK, NOT A DELIVERY: the message is being DISCARDED (it is
+		// A peek, not a delivery: the message is being discarded (it is
 		// dead-lettered and dropped), so the read must not admit it into
-		// the hot cache — the admission would inflate the queue's reported
+		// the hot cache: the admission would inflate the queue's reported
 		// message count with a message that is about to be removed.
 		if msg, err := b.storage.GetMessage(queueName, tag); err == nil && msg != nil {
 			wg.Add(1)
@@ -1644,31 +1636,31 @@ func (b *StorageBroker) discardNackedBatch(queueState *QueueState, queueName, co
 
 // settle removes a tag from the single delivery ledger (deliveryIndex) and
 // releases exactly the one prefetch credit that its delivery consumed. It is the
-// ONLY place manual-ack prefetch credit is returned. The LoadAndDelete is the
+// only place manual-ack prefetch credit is returned. The LoadAndDelete is the
 // linearization point: exactly one caller wins per tag, so the release is neither
 // doubled, skipped, nor computed from a scanned count. Every terminal transition
 // (single/multi ack, reject, single/multi nack, requeue, and the poll-loop
 // cleanup paths) funnels through here so that gate.inflight is exact by
-// construction — equal to the number of live deliveryIndex entries for the
-// consumer at every quiescent point (design §2).
+// construction: it equals the number of live deliveryIndex entries for the
+// consumer at every quiescent point.
 //
 // Returns the owning ConsumerState (nil for a basic.get delivery, whose consumer
 // tag is "", or a consumer that has since been unregistered) and whether this
 // caller won the LoadAndDelete. A false return means the tag was already settled
 // by a concurrent ack/cancel/requeue and the caller must treat it as a no-op.
 //
-// The one legitimate release that does NOT go through settle is the poll loop's
+// The one legitimate release that does not go through settle is the poll loop's
 // Claim-failure path: it holds a reserved credit for which no tag was ever
 // Stored, so it releases directly and cannot race any tag owner.
 func (b *StorageBroker) settle(tag uint64) (*ConsumerState, bool) {
 	v, won := b.deliveryIndex.LoadAndDelete(tag)
 	if !won {
-		return nil, false // lost to a concurrent ack / cancel / requeue — no-op
+		return nil, false // lost to a concurrent ack / cancel / requeue: no-op
 	}
 	st, _ := b.activeConsumers.Load(v.(string))
 	// Safe comma-ok assertion: when the consumer is absent (basic.get "" tag or a
 	// consumer that was unregistered) st is a nil interface, so cs is a typed nil
-	// and we must NOT dereference it. releaseGate is a no-op under bypassGate
+	// and we must not dereference it. releaseGate is a no-op under bypassGate
 	// (no-ack / prefetch-0), so no credit is returned where none was taken.
 	cs, _ := st.(*ConsumerState)
 	if cs != nil {
@@ -1685,10 +1677,10 @@ func (b *StorageBroker) DeclareExchange(name, exchangeType string, durable, auto
 		return fmt.Errorf("failed to check existing exchange: %w", err)
 	}
 
-	// If exists, validate properties match (R8 assert_equivalence), in order:
-	// type, durable, auto_delete, internal, then ONLY the alternate-exchange
-	// argument (D3); other argument keys are ignored. The type check keeps
-	// ErrExchangeTypeMismatch errors.Is-reachable (§2.3).
+	// If exists, validate properties match (RabbitMQ assert_equivalence), in order:
+	// type, durable, auto_delete, internal, then only the alternate-exchange
+	// argument; other argument keys are ignored. The type check keeps
+	// ErrExchangeTypeMismatch errors.Is-reachable.
 	if existing != nil {
 		if existing.Kind != exchangeType {
 			return inequivalent("exchange", name, "type", fmtBareVal(exchangeType), fmtBareVal(existing.Kind), ErrExchangeTypeMismatch)
@@ -1718,16 +1710,16 @@ func (b *StorageBroker) DeclareExchange(name, exchangeType string, durable, auto
 		return fmt.Errorf("unsupported exchange type: %s", exchangeType)
 	}
 
-	// §15 (R12 extension): MaxExchanges enforcement for USER exchanges (the
+	// MaxExchanges enforcement for user exchanges (the
 	// default exchange and amq.* are not counted). Serialize check+reserve+
-	// create per NAME so racing declares of the same name see each other.
+	// create per name so racing declares of the same name see each other.
 	isCounted := name != "" && !strings.HasPrefix(name, "amq.")
 	var mu *sync.Mutex
 	if isCounted {
 		mu = b.exchangeCreateMu(name)
 		mu.Lock()
 		// Re-read under the mutex: a concurrent creator may have won while we
-		// waited — delegate so the equivalence branch validates the redeclare.
+		// waited: delegate so the equivalence branch validates the redeclare.
 		if existing, rerr := b.storage.GetExchange(name); rerr == nil && existing != nil {
 			mu.Unlock()
 			return b.DeclareExchange(name, exchangeType, durable, autoDelete, internal, arguments)
@@ -1769,7 +1761,7 @@ func (b *StorageBroker) DeclareExchange(name, exchangeType string, durable, auto
 	}
 	if err != nil {
 		if isCounted {
-			b.exchangeCount.Add(-1) // release the §15 reservation
+			b.exchangeCount.Add(-1) // release the slot reservation
 		}
 		return err
 	}
@@ -1782,7 +1774,7 @@ func (b *StorageBroker) DeclareExchange(name, exchangeType string, durable, auto
 		}
 	}
 
-	// BOB-11: a new exchange entity now exists (default/amq.* included — they
+	// a new exchange entity now exists (default/amq.* included: they
 	// are entities the UI lists). Fired outside the per-name create mutex,
 	// which was released above; the idempotent re-declare path returned early.
 	b.notifyEntity("exchange", 1)
@@ -1791,9 +1783,9 @@ func (b *StorageBroker) DeclareExchange(name, exchangeType string, durable, auto
 }
 
 // ExchangeDeclarePassive returns the existing exchange record for name, never
-// creating anything. Missing → errNoExchange(name) (R1 with_or_die → 404).
-// Type/durable/auto-delete/internal/arguments in a passive frame are IGNORED:
-// R1's passive clause never calls assert_equivalence.
+// creating anything. Missing → errNoExchange(name) (with_or_die → 404).
+// Type/durable/auto-delete/internal/arguments in a passive frame are ignored:
+// The passive clause never calls assert_equivalence.
 func (b *StorageBroker) ExchangeDeclarePassive(name string) (*protocol.Exchange, error) {
 	ex, err := b.storage.GetExchange(name)
 	if err != nil {
@@ -1810,15 +1802,15 @@ func (b *StorageBroker) DeleteExchange(name string, ifUnused bool) error {
 	_, err := b.storage.GetExchange(name)
 	if err != nil {
 		if errors.Is(err, interfaces.ErrExchangeNotFound) {
-			// D2/R4: deleting a missing exchange is delete-ok
+			// Deleting a missing exchange is delete-ok
 			// (rabbit_exchange:ensure_deleted → ok).
 			return nil
 		}
 		return err
 	}
 
-	// R4: in_use means "has bindings where this exchange is the SOURCE" —
-	// queue bindings (GetExchangeBindings) OR exchange-to-exchange source
+	// in_use means "has bindings where this exchange is the source":
+	// queue bindings (GetExchangeBindings) or exchange-to-exchange source
 	// bindings (GetExchangeBindingsFrom).
 	if ifUnused {
 		qb, err := b.storage.GetExchangeBindings(name)
@@ -1834,11 +1826,11 @@ func (b *StorageBroker) DeleteExchange(name string, ifUnused bool) error {
 		}
 	}
 
-	// BOB-4: the whole exchange teardown is ONE binding delta (spec §1.5/§5.1
+	// the whole exchange teardown is one binding delta
 	// test 11): every queue binding whose source is this exchange, every e2e
 	// binding from it, and every e2e binding into it are removed together. A
-	// delete that FAILS leaves its binding row in place, so it must NOT be
-	// counted — else the entity count would fall below len(ListBindings()).
+	// delete that fails leaves its binding row in place, so it must not be
+	// counted, else the entity count would fall below len(ListBindings()).
 	queueBindings, _ := b.storage.GetExchangeBindings(name)
 	var removedBindings int64
 	for _, bnd := range queueBindings {
@@ -1862,8 +1854,8 @@ func (b *StorageBroker) DeleteExchange(name string, ifUnused bool) error {
 				if err := b.storage.DeleteExchangeBinding(eb.Source, eb.Destination, eb.RoutingKey); err == nil {
 					removedBindings++
 				}
-				// §12: the deleted exchange was the DESTINATION of this e2e
-				// binding; removing it may orphan an auto-delete SOURCE.
+				// the deleted exchange was the destination of this e2e
+				// binding; removing it may orphan an auto-delete source.
 				b.maybeAutoDeleteExchange(eb.Source)
 			}
 		}
@@ -1874,13 +1866,13 @@ func (b *StorageBroker) DeleteExchange(name string, ifUnused bool) error {
 
 	err = b.storage.DeleteExchange(name)
 	if err == nil {
-		// BOB-11: the exchange entity is gone (default/amq.* included). Fired
-		// on the same success condition as the §15 slot release, but for every
-		// name — exchangeCount deliberately excludes default/amq.*, the entity
+		// the exchange entity is gone (default/amq.* included). Fired
+		// on the same success condition as the slot release, but for every
+		// name. exchangeCount deliberately excludes default/amq.*; the entity
 		// counter does not.
 		b.notifyEntity("exchange", -1)
 		if name != "" && !strings.HasPrefix(name, "amq.") {
-			b.exchangeCount.Add(-1) // §15: release the deleted user exchange's slot
+			b.exchangeCount.Add(-1) // release the deleted user exchange's slot
 		}
 	}
 	return err
@@ -1900,7 +1892,7 @@ func (b *StorageBroker) DeclareQueue(name string, durable, autoDelete, exclusive
 		// redeclare, so the record cannot vanish between validating it and
 		// creating the QueueState. Acting on the stale pointer would re-install
 		// a deleted queue and then mint a QueueState whose freshly allocated
-		// ordinal is never persisted — a live, publishable, record-less queue
+		// ordinal is never persisted: a live, publishable, record-less queue
 		// whose confirmed durable publishes are discarded at the next restart.
 		mu := b.getQueueCreateMutex(name)
 		mu.Lock()
@@ -1911,9 +1903,9 @@ func (b *StorageBroker) DeclareQueue(name string, durable, autoDelete, exclusive
 			return q, derr
 		}
 		// Only a genuine "no such record" may fall through to the new-queue
-		// path. That path allocates and PERSISTS a fresh ordinal band, so
+		// path. That path allocates and persists a fresh ordinal band, so
 		// treating a transient read failure as "deleted" would rewrite the
-		// ordinal of a queue that is still very much alive — re-banding its
+		// ordinal of a queue that is still very much alive, re-banding its
 		// delivery tags and orphaning every record already written under the
 		// old band. Fail the declare instead; a redeclare is safe to retry.
 		if ferr != nil && !errors.Is(ferr, interfaces.ErrQueueNotFound) {
@@ -1926,8 +1918,8 @@ func (b *StorageBroker) DeclareQueue(name string, durable, autoDelete, exclusive
 		mu.Unlock()
 	}
 
-	// Resolve the typed queue policy from x-arguments ONCE, at declare time
-	// (SQ-7). Invalid known arguments fail the declare before anything is
+	// Resolve the typed queue policy from x-arguments once, at declare time.
+	// Invalid known arguments fail the declare before anything is
 	// stored; the server layer maps ErrInvalidQueueArgument to a channel-level
 	// 406 PreconditionFailed. This is also the recovery path: durable queues
 	// are re-declared through this method on restart, so the policy is
@@ -1941,9 +1933,9 @@ func (b *StorageBroker) DeclareQueue(name string, durable, autoDelete, exclusive
 	}
 
 	// New queue: serialize the whole check-allocate-persist sequence per
-	// queue NAME. Two connections idempotently declaring the SAME brand-new
+	// queue name. Two connections idempotently declaring the same brand-new
 	// queue (the most common AMQP client pattern) is completely ordinary; the
-	// lock-free check above is only a fast pre-check, not a guarantee — both
+	// lock-free check above is only a fast pre-check, not a guarantee: both
 	// callers can reach here concurrently for the same name having each seen
 	// "not found". Without this lock, each would build its own queue object
 	// (Ordinal 0) and call StoreQueue independently: even with StoreQueue's
@@ -1951,7 +1943,7 @@ func (b *StorageBroker) DeclareQueue(name string, durable, autoDelete, exclusive
 	// the specific "second write reverts Ordinal to 0" failure, the loser's
 	// StoreQueue call would still be redundant and racy against the winner's
 	// ordinal resolution below. Locking per name means only concurrent
-	// creators of the SAME name ever contend; other names' first-ever
+	// creators of the same name ever contend; other names' first-ever
 	// creation (StoreQueue's atomicWrite fsyncs twice, ~18ms on macOS)
 	// proceeds independently. See queueCreateMuByName's field doc.
 	mu := b.getQueueCreateMutex(name)
@@ -1961,7 +1953,7 @@ func (b *StorageBroker) DeclareQueue(name string, durable, autoDelete, exclusive
 	// released the lock for) this exact queue name while this one was
 	// waiting on it. declareExistingQueueLocked requires the create mutex to
 	// stay held across the whole redeclare (see its doc comment), so unlock
-	// AFTER the call, not before — unlocking first would let a concurrent
+	// after the call, not before: unlocking first would let a concurrent
 	// DeleteQueue land between the read above and the QueueState creation
 	// inside declareExistingQueueLocked, which is the exact race this whole
 	// change eliminates.
@@ -1971,7 +1963,7 @@ func (b *StorageBroker) DeclareQueue(name string, durable, autoDelete, exclusive
 		return q, derr
 	}
 
-	// §15 (R12): MaxQueues enforcement — CAS-reserve a slot BEFORE allocating
+	// MaxQueues enforcement: CAS-reserve a slot before allocating
 	// the ordinal, so racing declares of distinct names can never both pass
 	// the check at count == limit-1. The redeclare branch above never counts
 	// (the record already exists and was seeded).
@@ -1991,15 +1983,15 @@ func (b *StorageBroker) DeclareQueue(name string, durable, autoDelete, exclusive
 	}
 
 	// Create new queue and resolve its composite-tag ordinal (see
-	// broker/tag_packing.go) BEFORE the first persist, so the record is
-	// written to disk exactly once, already carrying its final ordinal —
+	// broker/tag_packing.go) before the first persist, so the record is
+	// written to disk exactly once, already carrying its final ordinal,
 	// never Ordinal:0 followed by a later repair write that a concurrent
 	// reader could observe mid-transition.
 	queue := protocol.NewQueue(name, durable, autoDelete, exclusive, arguments)
 
 	ordinal, aerr := b.allocateOrdinal()
 	if aerr != nil {
-		b.queueCount.Add(-1) // release the §15 reservation
+		b.queueCount.Add(-1) // release the slot reservation
 		mu.Unlock()
 		// Unreachable in any real deployment (see tag_packing.go); a silent
 		// wrap here would be cross-queue delivery-tag collision, so fail the
@@ -2008,29 +2000,29 @@ func (b *StorageBroker) DeclareQueue(name string, durable, autoDelete, exclusive
 	}
 	queue.Ordinal = ordinal
 
-	// Store queue. A failed persist here is a HARD failure (not
+	// Store queue. A failed persist here is a hard failure (not
 	// best-effort): the ordinal was just allocated for this queue and must
 	// not be silently lost, so the declare fails rather than proceeding with
 	// an unpersisted identity.
 	if serr := b.storage.StoreQueue(queue); serr != nil {
-		b.queueCount.Add(-1) // release the §15 reservation
+		b.queueCount.Add(-1) // release the slot reservation
 		mu.Unlock()
 		return nil, serr
 	}
 
-	// Publish the routing-cache entry and create the QueueState while STILL
+	// Publish the routing-cache entry and create the QueueState while still
 	// holding the per-name create mutex. Unlocking first would let a concurrent
 	// DeleteQueue's activeQueues.Delete be overwritten by the Store below,
 	// leaving a permanent phantom routing entry with no metadata record and no
 	// QueueState that the default exchange keeps resolving to.
 	// createQueueStateLocked assumes the lock is held (getOrCreateQueueState
-	// would retake it and self-deadlock — the mutex is not reentrant).
+	// would retake it and self-deadlock: the mutex is not reentrant).
 	b.activeQueues.Store(name, queue)
 	qs := b.createQueueStateLocked(name)
 	mu.Unlock()
 
 	qs.SetPolicy(policy)
-	// W4 SQ-9: start the per-queue TTL/x-expires reaper (no-op unless the policy
+	// start the per-queue TTL/x-expires reaper (no-op unless the policy
 	// needs it) and seed the x-expires idle clock from declare time.
 	b.maybeStartReaper(name, qs)
 
@@ -2042,7 +2034,7 @@ func (b *StorageBroker) DeclareQueue(name string, durable, autoDelete, exclusive
 		}
 	}
 
-	// BOB-11: a new queue entity now exists. Fired only on this new-queue
+	// a new queue entity now exists. Fired only on this new-queue
 	// branch (the redeclare branch returned earlier), outside the per-name
 	// create mutex released above.
 	b.notifyEntity("queue", 1)
@@ -2051,10 +2043,10 @@ func (b *StorageBroker) DeclareQueue(name string, durable, autoDelete, exclusive
 }
 
 // declareExistingQueueLocked handles the redeclare path for a queue name
-// that already has a persisted record — reached either from the lock-free
+// that already has a persisted record, reached either from the lock-free
 // fast check at the top of DeclareQueue, or from the re-check inside the
 // per-name create lock after losing a race to create the same brand-new
-// queue name (see DeclareQueue's new-queue branch). The caller MUST already
+// queue name (see DeclareQueue's new-queue branch). The caller must already
 // hold getQueueCreateMutex(existing.Name) and must keep holding it for the
 // duration of this call: that is what makes "the record still exists" and
 // "the QueueState now exists" atomic against a concurrent DeleteQueue, which
@@ -2062,11 +2054,11 @@ func (b *StorageBroker) DeclareQueue(name string, durable, autoDelete, exclusive
 // is held) rather than getOrCreateQueueState (which would try to take it
 // again and self-deadlock).
 func (b *StorageBroker) declareExistingQueueLocked(existing *protocol.Queue, durable, autoDelete, exclusive bool, arguments map[string]interface{}) (*protocol.Queue, error) {
-	// RabbitMQ redeclare equivalence (R6/R7), checked in order; the first
-	// failure wins. Equivalence runs BEFORE any side effect (activeQueues,
+	// RabbitMQ redeclare equivalence, checked in order; the first
+	// failure wins. Equivalence runs before any side effect (activeQueues,
 	// QueueState, reaper), so a refused redeclare changes nothing.
 	//
-	// 1. exclusive is the strict 405 check (D4); cross-CONNECTION ownership
+	// 1. exclusive is the strict 405 check; cross-connection ownership
 	//    stays in the server (SetQueueOwnerIfFree).
 	if existing.Exclusive != exclusive {
 		return nil, semErr("cannot obtain exclusive access to locked "+queueRS(existing.Name)+
@@ -2080,15 +2072,15 @@ func (b *StorageBroker) declareExistingQueueLocked(existing *protocol.Queue, dur
 	if existing.AutoDelete != autoDelete {
 		return nil, inequivalent("queue", existing.Name, "auto_delete", fmtBool(autoDelete), fmtBool(existing.AutoDelete))
 	}
-	// 4. arguments: ONLY the queue type's declared argument keys are compared
-	// (D3, R6 classic queue_arguments); keys outside the list are ignored.
+	// 4. arguments: only the queue type's declared argument keys are compared
+	// (classic queue_arguments); keys outside the list are ignored.
 	for _, k := range classicQueueArgumentKeys {
 		o, oOK := existing.Arguments[k]
 		n, nOK := arguments[k]
 		if !oOK && !nOK {
 			continue
 		}
-		// R7 assert_field_equivalence: x-queue-type "classic" vs absent is ok.
+		// assert_field_equivalence: x-queue-type "classic" vs absent is ok.
 		if k == "x-queue-type" && (!oOK || !nOK) {
 			present, presentOK := o, oOK
 			if !presentOK {
@@ -2127,7 +2119,7 @@ func (b *StorageBroker) declareExistingQueueLocked(existing *protocol.Queue, dur
 	if perr == nil {
 		qs.SetPolicy(policy)
 	}
-	// W4 SQ-9: a (re)declare is queue "use" (resets the x-expires idle clock)
+	// a (re)declare is queue "use" (resets the x-expires idle clock)
 	// and must ensure the reaper is running (e.g. on durable recovery, whose
 	// queues re-enter through this branch).
 	qs.MarkActivity(b.ttlNowMillis())
@@ -2138,7 +2130,7 @@ func (b *StorageBroker) declareExistingQueueLocked(existing *protocol.Queue, dur
 
 // classicQueueArgumentKeys is RabbitMQ's classic-queue argument list plus
 // StrangeQ's dead-letter strategy argument. Redeclare equivalence compares
-// only these keys, so other plugin/client keys are ignored (D3).
+// only these keys, so other plugin/client keys are ignored.
 var classicQueueArgumentKeys = []string{
 	"x-expires",
 	"x-message-ttl",
@@ -2159,11 +2151,11 @@ var classicQueueArgumentKeys = []string{
 
 // QueueDeclarePassive returns the existing queue record for name, never
 // creating anything (no record, no QueueState, no ordinal, no reaper).
-// Missing → errNoQueue(name) (R1 with_or_die → 404). It resets the x-expires
+// Missing → errNoQueue(name) (with_or_die → 404). It resets the x-expires
 // idle clock when a QueueState already exists and the policy has x-expires (a
 // declare renews the lease; RabbitMQ's stat path re-arms the expiry timer).
-// Durable/exclusive/auto-delete/arguments in a passive frame are IGNORED
-// (R1's passive clause never calls assert_equivalence).
+// Durable/exclusive/auto-delete/arguments in a passive frame are ignored
+// (the passive clause never calls assert_equivalence).
 func (b *StorageBroker) QueueDeclarePassive(name string) (*protocol.Queue, error) {
 	q, err := b.storage.GetQueue(name)
 	if err != nil {
@@ -2172,7 +2164,7 @@ func (b *StorageBroker) QueueDeclarePassive(name string) (*protocol.Queue, error
 		}
 		return nil, fmt.Errorf("failed to check queue '%s': %w", name, err)
 	}
-	// Deliberately NOT getOrCreateQueueState: a passive declare creates no
+	// Deliberately not getOrCreateQueueState: a passive declare creates no
 	// runtime state. An existing QueueState just gets its lease renewed.
 	if qsVal, ok := b.queueStates.Load(name); ok {
 		qs := qsVal.(*QueueState)
@@ -2188,21 +2180,20 @@ func (b *StorageBroker) QueueDeclarePassive(name string) (*protocol.Queue, error
 // deleteQueueIncarnation; see that function's doc comment for why the
 // teardown is scoped to an incarnation rather than to the bare name.
 //
-// Note for callers holding an identity captured EARLIER: calling THIS function
+// Note for callers holding an identity captured earlier: calling this function
 // re-resolves the identity fresh, right here, which defeats exactly the
 // protection those callers need against acting on a stale name. They must call
 // deleteQueueIncarnation directly with their own previously-captured ordinal.
-// Two such callers were converted — the reaper's idle decision
+// Two such callers do so: the reaper's idle decision
 // (broker/queue_reaper.go) and the last-consumer-cancel auto-delete in this
-// file. That list is NOT exhaustive and must not be read as a closed set: at
-// least one more survives unconverted, server.handleConnectionClose's
+// file. That list is not exhaustive and must not be read as a closed set: at
+// least one more caller still deletes by name, server.handleConnectionClose's
 // exclusive-queue teardown (server/server.go), which captures a list of names
-// and then deletes them one at a time by name. It is pre-existing rather than
-// introduced here, and is on the Step 6 backlog.
+// and then deletes them one at a time by name. That is a known gap.
 //
 // Client-visible semantic, since no other comment says it: because the capture
 // here is outside the create mutex and the revalidation is inside it, a
-// delete+redeclare landing in that gap makes this function a silent no-op —
+// delete+redeclare landing in that gap makes this function a silent no-op:
 // it returns (0, nil) and the caller replies delete-ok while a queue of that
 // name still exists. That is the correct safety trade, but queue.delete is no
 // longer guaranteed to have deleted anything.
@@ -2210,7 +2201,7 @@ func (b *StorageBroker) DeleteQueue(name string, ifUnused, ifEmpty bool) (int, e
 	record, err := b.storage.GetQueue(name)
 	if err != nil {
 		if errors.Is(err, interfaces.ErrQueueNotFound) {
-			// D2/R3: deleting a missing queue is delete-ok with count 0
+			// Deleting a missing queue is delete-ok with count 0
 			// (rabbit_amqqueue:delete_with/6 maps not_found → {ok, 0}).
 			return 0, nil
 		}
@@ -2220,19 +2211,19 @@ func (b *StorageBroker) DeleteQueue(name string, ifUnused, ifEmpty bool) (int, e
 }
 
 // deleteQueueIncarnation tears down the queue incarnation identified by
-// (name, wantOrdinal) — never just "whatever currently answers to name".
+// (name, wantOrdinal), never just "whatever currently answers to name".
 // DeleteQueue destroys the metadata record, the ring and the bindings, so
 // acting on a successor incarnation (one that took the same name after a
 // delete+redeclare race) would annihilate a live queue whose durable
-// publishes were already confirmed. See H1/H2 in the Step 6 teardown-identity
-// design: Queue.Ordinal is a per-incarnation identity (monotone, never reused
-// within a run — allocateOrdinal), so pairing every destructive call with the
+// publishes were already confirmed. Queue incarnation identity:
+// Queue.Ordinal is a per-incarnation identity (monotone, never reused
+// within a run, allocateOrdinal), so pairing every destructive call with the
 // ordinal its caller actually intends to destroy is what makes a stale
 // caller's delete a safe no-op instead of a silent cross-incarnation strand.
 func (b *StorageBroker) deleteQueueIncarnation(name string, wantOrdinal uint64, ifUnused, ifEmpty bool) (int, error) {
-	// R5 order: if-empty is checked BEFORE if-unused. is_empty means
-	// len == 0 where len counts READY messages only (depth = len +
-	// pending_acks): delivered-unacked messages do NOT block if-empty.
+	// Order: if-empty is checked before if-unused. is_empty means
+	// len == 0 where len counts ready messages only (depth = len +
+	// pending_acks): delivered-unacked messages do not block if-empty.
 	// WaitingCount is the ready set (the same count declare-ok reports).
 	if ifEmpty {
 		if qv, ok := b.queueStates.Load(name); ok && qv.(*QueueState).WaitingCount() > 0 {
@@ -2240,9 +2231,9 @@ func (b *StorageBroker) deleteQueueIncarnation(name string, wantOrdinal uint64, 
 		}
 	}
 
-	// BOB-11: consumer and queue entity deltas are accumulated here and fired
-	// from the defer below. That defer is registered BEFORE cmu's unlock defer,
-	// so (LIFO) it runs AFTER cmu.Unlock — the observer is never called with a
+	// consumer and queue entity deltas are accumulated here and fired
+	// from the defer below. That defer is registered before cmu's unlock defer,
+	// so (LIFO) it runs after cmu.Unlock, so the observer is never called with a
 	// broker lock held. removedConsumers counts only genuine
 	// activeConsumers.LoadAndDelete transitions, so a consumer already removed
 	// by UnregisterConsumer is never double-counted.
@@ -2254,7 +2245,7 @@ func (b *StorageBroker) deleteQueueIncarnation(name string, wantOrdinal uint64, 
 			b.notifyEntity("consumer", -1)
 		}
 		if removedBindings > 0 {
-			// BOB-4: exactly ONE binding delta for the whole sweep. The
+			// exactly one binding delta for the whole sweep. The
 			// per-binding DeleteBinding calls below must not each fire, or the
 			// count would double-decrement. This defer runs after cmu.Unlock.
 			b.notifyEntity("binding", -removedBindings)
@@ -2264,29 +2255,29 @@ func (b *StorageBroker) deleteQueueIncarnation(name string, wantOrdinal uint64, 
 		}
 	}()
 
-	// The consumer sweep runs BEFORE the incarnation is revalidated, and is
+	// The consumer sweep runs before the incarnation is revalidated, and is
 	// deliberately left that way.
 	//
 	// Stated precisely, because the accurate reason and the convenient one
-	// differ: the leaf rule FORBIDS nesting the consumers mutex under the
+	// differ: the leaf rule forbids nesting the consumers mutex under the
 	// create mutex (see getQueueCreateMutex), and that rule exists so the
 	// ordering stays trivially acyclic without anyone re-deriving it. It is not
-	// that a cycle exists today — no consumers-mutex holder currently acquires
+	// that a cycle exists today: no consumers-mutex holder currently acquires
 	// the create mutex, so the nesting would deadlock nothing right now. It is
 	// that re-deriving a lock order is exactly the kind of change that must not
 	// ride along inside a correctness fix. A second unsynchronized check ahead
-	// of the sweep was tried and removed instead: it narrows the window without
-	// closing it, and no test can attribute it.
+	// of the sweep would only narrow the window without closing it, and no test
+	// could attribute it.
 	//
 	// So a superseded caller still stops the successor's consumers on its way
 	// to being refused. That is disruption, not loss: the successor's confirmed
 	// messages and its dispatch cursors are untouched, and consumers reconnect.
-	// Unchanged from before this fix; logged as a follow-up.
-	// if-unused consults the LIVE consumer registry (R5 is_unused == consumer
-	// count 0). The check runs under the SAME consumers-mutex hold that
+	// This is a known limitation.
+	// if-unused consults the live consumer registry (is_unused == consumer
+	// count 0). The check runs under the same consumers-mutex hold that
 	// performs the sweep, so a consumer registering concurrently either lands
 	// before the check (refused) or after the sweep (the pre-existing
-	// register-after-delete window, spec §16).
+	// register-after-delete window).
 	mu := b.getQueueConsumersMutex(name)
 	mu.Lock()
 	if ifUnused {
@@ -2308,7 +2299,7 @@ func (b *StorageBroker) deleteQueueIncarnation(name string, wantOrdinal uint64, 
 	b.queueConsumers.Delete(name)
 	mu.Unlock()
 
-	// Hold the per-name create mutex across EVERY destructive step, and
+	// Hold the per-name create mutex across every destructive step, and
 	// revalidate the incarnation as the first thing under it.
 	//
 	// The lock is what makes the check load-bearing rather than another TOCTOU:
@@ -2320,15 +2311,15 @@ func (b *StorageBroker) deleteQueueIncarnation(name string, wantOrdinal uint64, 
 	// against the N+1 that a redeclare had meanwhile installed.
 	//
 	// It is also what closes the older, narrower window this span was
-	// originally opened for: a concurrent getOrCreateQueueState cold path
-	// observing the metadata record AFTER the QueueState has been removed but
-	// BEFORE the record is deleted would reuse the dying queue's ordinal
+	// opened for: a concurrent getOrCreateQueueState cold path
+	// observing the metadata record after the QueueState has been removed but
+	// before the record is deleted would reuse the dying queue's ordinal
 	// without persisting it, leaving a live publishable queue with no metadata
-	// record — whose durable publishes are confirmed and then discarded at the
+	// record, whose durable publishes are confirmed and then discarded at the
 	// next restart as a deleted queue.
 	//
-	// §12: exchanges whose bindings are swept below are collected for
-	// auto-delete AFTER the create mutex is released (defers run LIFO, so this
+	// exchanges whose bindings are swept below are collected for
+	// auto-delete after the create mutex is released (defers run LIFO, so this
 	// runs after cmu.Unlock): the leaf-lock section stays free of the extra
 	// DeleteExchange work (leaf rule, see getQueueCreateMutex).
 	var touched []string
@@ -2356,11 +2347,11 @@ func (b *StorageBroker) deleteQueueIncarnation(name string, wantOrdinal uint64, 
 	// total function of the identity this call was given, so it cannot resolve
 	// to a successor's ring even if every assumption above were wrong.
 	//
-	// Defence-in-depth, and no test attributes it HERE: storage.DeleteQueue
+	// Defence-in-depth, and no test attributes it here: storage.DeleteQueue
 	// four lines below drops the whole ring anyway, so widening this band to
-	// the entire tag space leaves the suite green (measured). What the M2
-	// mutation arm reddens on is a COUNT — DeleteQueue must return the number
-	// purged — which proves the band is a live function of wantOrdinal, not
+	// the entire tag space leaves the tests passing. What tests can observe
+	// is a count: DeleteQueue must return the number
+	// purged, which proves the band is a live function of wantOrdinal, not
 	// that band-scoping prevents anything at this call site. The band that
 	// carries the safety property is purgeIncarnation's, on the client-facing
 	// queue.purge path.
@@ -2383,13 +2374,13 @@ func (b *StorageBroker) deleteQueueIncarnation(name string, wantOrdinal uint64, 
 	// removed above; this covers records in the metadata store. Keyed by
 	// Consumer.ID, matching how RegisterConsumer stored them.
 	//
-	// NOTE, verified not assumed: with the current metadata store this loop
+	// Note, verified not assumed: with the current metadata store this loop
 	// never executes. PersistentMetadataStore.StoreConsumer is a documented
 	// no-op ("Consumer registration is ephemeral"), so nothing ever writes the
 	// consumers/<queue>/ directory that GetQueueConsumers reads, and it always
-	// returns an empty slice. That fact no longer disables anything: WS-D §3
-	// moved the ifUnused check onto the LIVE consumer registry (queueConsumers)
-	// above, which is authoritative for running consumers.
+	// returns an empty slice. That disables nothing: the ifUnused check runs
+	// against the live consumer registry (queueConsumers) above, which is
+	// authoritative for running consumers.
 	consumers, err := b.storage.GetQueueConsumers(name)
 	if err == nil {
 		for _, consumer := range consumers {
@@ -2408,7 +2399,7 @@ func (b *StorageBroker) deleteQueueIncarnation(name string, wantOrdinal uint64, 
 	if err := b.storage.DeleteQueue(name); err != nil {
 		return purgedCount, err
 	}
-	b.queueCount.Add(-1) // §15: release the deleted record's slot
+	b.queueCount.Add(-1) // release the deleted record's slot
 	queueDeleted = true
 	return purgedCount, nil
 }
@@ -2424,8 +2415,8 @@ func (b *StorageBroker) BindQueue(queueName, exchangeName, routingKey string, ar
 		return err
 	}
 
-	// Headers-exchange bindings validate x-match at bind time (R9
-	// validate_binding), BEFORE anything is stored.
+	// Headers-exchange bindings validate x-match at bind time (RabbitMQ
+	// validate_binding), before anything is stored.
 	if bindEx.Kind == "headers" {
 		if verr := ValidateHeadersBinding(arguments); verr != nil {
 			return verr
@@ -2435,8 +2426,8 @@ func (b *StorageBroker) BindQueue(queueName, exchangeName, routingKey string, ar
 	// Validate the queue exists and store the binding under the queue's create
 	// mutex, so the check and the store observe the same incarnation.
 	//
-	// A binding row carries no identity of its own to revalidate against — it
-	// is name-keyed by construction and dies with the queue — so mutual
+	// A binding row carries no identity of its own to revalidate against: it
+	// is name-keyed by construction and dies with the queue, so mutual
 	// exclusion is the only available mechanism here. Lock-free, a delete
 	// landing between the two lines left a binding row addressed to a queue
 	// that no longer exists: deleteQueueIncarnation's binding sweep runs inside
@@ -2444,9 +2435,9 @@ func (b *StorageBroker) BindQueue(queueName, exchangeName, routingKey string, ar
 	// No later delete of that name removes the row.
 	//
 	// That row is an availability defect, not accounting residue. A publish is
-	// all-or-nothing across its routed target set — PublishMessage returns
-	// ErrQueueClosed for the WHOLE publish as soon as any one routed target's
-	// QueueState is closed — so one ghost row permanently poisons its
+	// all-or-nothing across its routed target set: PublishMessage returns
+	// ErrQueueClosed for the whole publish as soon as any one routed target's
+	// QueueState is closed, so one ghost row permanently poisons its
 	// (exchange, routing key) for every healthy queue bound to it.
 	//
 	// Only the check→store pair is held. updateDurableMetadata below re-reads
@@ -2462,7 +2453,7 @@ func (b *StorageBroker) BindQueue(queueName, exchangeName, routingKey string, ar
 		}
 		return err
 	}
-	// BOB-4: a binding delta fires only for a genuinely NEW triple. The check
+	// a binding delta fires only for a genuinely new triple. The check
 	// runs in the same cmu critical section as the store, so a concurrent
 	// UnbindQueue cannot swap the answer between the two.
 	_, bindErr := b.storage.GetBinding(queueName, exchangeName, routingKey)
@@ -2486,8 +2477,8 @@ func (b *StorageBroker) BindQueue(queueName, exchangeName, routingKey string, ar
 }
 
 // maybeAutoDeleteExchange deletes exchange `name` if it is auto-delete and
-// has no remaining bindings where it is the SOURCE (queue bindings + e2e) —
-// RabbitMQ's maybe_auto_delete on the source (§12). Storage-only; takes no
+// has no remaining bindings where it is the source (queue bindings + e2e),
+// RabbitMQ's maybe_auto_delete on the source. Storage-only; takes no
 // broker lock. Centralised so every binding-removal path (unbind, queue
 // delete, destination-exchange delete) gets the same cleanup.
 func (b *StorageBroker) maybeAutoDeleteExchange(name string) {
@@ -2509,7 +2500,7 @@ func (b *StorageBroker) maybeAutoDeleteExchange(name string) {
 // (queue, exchange, routing-key) only. Kept for UnifiedBroker compatibility;
 // the AMQP queue.unbind path uses UnbindQueueWithArguments.
 //
-// BOB-4: the binding entity count drops exactly once, and only when a binding
+// the binding entity count drops exactly once, and only when a binding
 // actually existed (the existence check mirrors UnbindQueueWithArguments and
 // runs under the same per-queue create mutex).
 func (b *StorageBroker) UnbindQueue(queueName, exchangeName, routingKey string) error {
@@ -2537,7 +2528,7 @@ func (b *StorageBroker) UnbindQueue(queueName, exchangeName, routingKey string) 
 // 0-9-1 binding key (queue, exchange, routing-key, arguments). If no binding
 // exists for the triple, or the stored binding's arguments differ (compared
 // with protocol.FieldTablesEqual, so nil == empty and persisted-type drift is
-// tolerated), it is a successful no-op — the binding the client named does not
+// tolerated), it is a successful no-op: the binding the client named does not
 // exist, and queue.unbind of a nonexistent binding replies unbind-ok.
 //
 // Holds the queue's create mutex across the read-compare-delete so a
@@ -2546,7 +2537,7 @@ func (b *StorageBroker) UnbindQueue(queueName, exchangeName, routingKey string) 
 //
 // Storage keys bindings by the triple, so two bindings that differ only in
 // arguments cannot coexist (a later BindQueue overwrites the arguments). That
-// limitation is WS-D's; this method only guarantees an arguments-qualified
+// limitation is known; this method only guarantees an arguments-qualified
 // unbind never removes a binding with different arguments.
 func (b *StorageBroker) UnbindQueueWithArguments(queueName, exchangeName, routingKey string, arguments map[string]interface{}) error {
 	cmu := b.getQueueCreateMutex(queueName)
@@ -2576,7 +2567,7 @@ func (b *StorageBroker) UnbindQueueWithArguments(queueName, exchangeName, routin
 // BindExchange binds a destination exchange to a source exchange with a routing key.
 // Messages published to the source exchange with a matching routing key are routed
 // to the destination exchange, which then routes to its bound queues (or further
-// exchanges). Exchange-to-exchange bindings can form chains but MUST NOT form cycles.
+// exchanges). Exchange-to-exchange bindings can form chains but must not form cycles.
 func (b *StorageBroker) BindExchange(destination, source, routingKey string, arguments map[string]interface{}) error {
 	if source == "" {
 		return fmt.Errorf("cannot bind from default exchange")
@@ -2593,7 +2584,7 @@ func (b *StorageBroker) BindExchange(destination, source, routingKey string, arg
 		return err
 	}
 
-	// Headers-SOURCE e2e bindings validate x-match at bind time (R9), before
+	// Headers-source e2e bindings validate x-match at bind time, before
 	// anything is stored.
 	if srcExchange.Kind == "headers" {
 		if verr := ValidateHeadersBinding(arguments); verr != nil {
@@ -2609,9 +2600,9 @@ func (b *StorageBroker) BindExchange(destination, source, routingKey string, arg
 		return err
 	}
 
-	// §11 (R11): binding TO an internal exchange is exactly the supported use
-	// of internal exchanges — the old rejection here is removed. Publishing
-	// DIRECTLY to an internal exchange is what RabbitMQ forbids, and that is
+	// binding to an internal exchange is exactly the supported use
+	// of internal exchanges, so it is not rejected here. Publishing
+	// directly to an internal exchange is what RabbitMQ forbids, and that is
 	// enforced at the publish entry points (ValidatePublishTarget et al).
 
 	if source == destination {
@@ -2622,7 +2613,7 @@ func (b *StorageBroker) BindExchange(destination, source, routingKey string, arg
 		return fmt.Errorf("exchange binding cycle detected: binding %s -> %s would create a cycle", destination, source)
 	}
 
-	// BOB-4: fire +1 only for a genuinely new (source,destination,rk) triple.
+	// fire +1 only for a genuinely new (source,destination,rk) triple.
 	// The presence read runs before the store because StoreExchangeBinding
 	// invalidates the per-source cache.
 	existing, _ := b.storage.GetExchangeBindingsFrom(source)
@@ -2645,7 +2636,7 @@ func (b *StorageBroker) BindExchange(destination, source, routingKey string, arg
 
 // UnbindExchange removes an exchange-to-exchange binding.
 func (b *StorageBroker) UnbindExchange(destination, source, routingKey string) error {
-	// BOB-4: −1 only when the triple existed.
+	// −1 only when the triple existed.
 	existing, _ := b.storage.GetExchangeBindingsFrom(source)
 	present := false
 	for _, eb := range existing {
@@ -2698,8 +2689,8 @@ func (b *StorageBroker) reachableFrom(current, target string, visited map[string
 }
 
 // RegisterConsumer registers a new consumer for a queue under the
-// broker-internal consumer identity consumerID (see protocol.Consumer.ID) —
-// NOT under the client-visible consumer tag, which AMQP 0-9-1 scopes per
+// broker-internal consumer identity consumerID (see protocol.Consumer.ID),
+// not under the client-visible consumer tag, which AMQP 0-9-1 scopes per
 // channel and which two clients may therefore legitimately share.
 //
 // consumerID must equal consumer.ID: there is then exactly one identity in play
@@ -2708,14 +2699,14 @@ func (b *StorageBroker) reachableFrom(current, target string, visited map[string
 // Disagreement is a programming error and is rejected rather than silently
 // registering under two names.
 //
-// This function NEVER WRITES to *consumer. By the time the server calls it the
+// This function never writes to *consumer. By the time the server calls it the
 // consumer has already been published into channel.Consumers, where the
-// connection's delivery loop reads consumer.ID under the channel mutex — a
+// connection's delivery loop reads consumer.ID under the channel mutex, so a
 // mutating fallback here would be a write to a shared struct outside that
-// mutex. It was previously safe only because the branch happened to be dead on
-// the server path, which is safety by accident. Callers that used to rely on
-// the fallback (broker unit tests registering under a bare tag) set consumer.ID
-// themselves; see registerConsumer in this package's tests.
+// mutex. Such a fallback would be safe only if the branch happened to be dead
+// on the server path, which is safety by accident. Broker unit tests that
+// register under a bare tag set consumer.ID themselves; see registerConsumer in
+// this package's tests.
 func (b *StorageBroker) RegisterConsumer(queueName, consumerID string, consumer *protocol.Consumer) error {
 	if consumerID == "" {
 		return errors.New("consumer identity must not be empty")
@@ -2759,27 +2750,27 @@ func (b *StorageBroker) RegisterConsumer(queueName, consumerID string, consumer 
 	}
 	mu.Unlock()
 
-	// Persist BEFORE publishing any in-memory state. Everything below this
-	// point — the ConsumerState, activeConsumers, the ack cursor, the
-	// queueConsumers entry, the poll-loop goroutine — is unconditional and
+	// Persist before publishing any in-memory state. Everything below this
+	// point (the ConsumerState, activeConsumers, the ack cursor, the
+	// queueConsumers entry, the poll-loop goroutine) is unconditional and
 	// cannot fail, so this is the last place registration can go wrong, and
 	// failing here leaves nothing behind to clean up.
 	//
-	// The persist used to run LAST, after the goroutine was already spawned, so
-	// an error returned a partially registered consumer: a live poll loop, a
-	// ConsumerState in activeConsumers, a registered ack cursor and a
-	// queueConsumers entry, none of which any caller could see to undo. That
-	// was latent rather than live only because every StoreConsumer
-	// implementation is currently a documented no-op returning nil — a
-	// correctness bug held harmless by dead code. Ordering it write-ahead
-	// removes the failure window instead of compensating for it after the fact.
+	// Persisting after the goroutine was spawned would let an error return a
+	// partially registered consumer: a live poll loop, a ConsumerState in
+	// activeConsumers, a registered ack cursor and a queueConsumers entry, none
+	// of which any caller could see to undo. That would be latent only because
+	// every StoreConsumer implementation is currently a documented no-op
+	// returning nil, a correctness bug held harmless by dead code. Ordering the
+	// persist write-ahead removes the failure window instead of compensating for
+	// it after the fact.
 	if err := b.storage.StoreConsumer(queueName, consumerID, consumer); err != nil {
 		return fmt.Errorf("failed to store consumer: %w", err)
 	}
 
 	queueState := b.getOrCreateQueueState(queueName)
 
-	// W4 SQ-9: registering a consumer is queue "use" — it resets the x-expires
+	// registering a consumer is queue "use": it resets the x-expires
 	// idle clock so an about-to-expire queue is kept alive the instant a consumer
 	// attaches, without waiting for the reaper's next periodic re-check. Guarded
 	// by HasQueueExpires so a queue without x-expires pays only one atomic load.
@@ -2789,7 +2780,7 @@ func (b *StorageBroker) RegisterConsumer(queueName, consumerID string, consumer 
 
 	// A no-ack consumer ignores prefetch entirely (per AMQP 0.9.1) and bypasses
 	// the gate. For an explicit prefetch-count we gate at that limit. For
-	// prefetch-count 0 the spec says "no limit"; we apply a large finite cap
+	// prefetch-count 0 AMQP says "no limit"; we apply a large finite cap
 	// rather than a true unbounded gate, because an unbounded unacked set makes
 	// the ack cursor's lowest-unacked rescan O(n) per ack (O(n^2) overall). The
 	// cap still bounds the set so per-ack work stays small.
@@ -2812,7 +2803,7 @@ func (b *StorageBroker) RegisterConsumer(queueName, consumerID string, consumer 
 
 	b.activeConsumers.Store(consumerID, state)
 
-	// BOB-11: a new consumer entity now exists. consumerID is process-unique
+	// a new consumer entity now exists. consumerID is process-unique
 	// (minted at basic.consume), so this Store is always a fresh key and the +1
 	// is exact. No broker lock is held here (the queueConsumers mutex was
 	// released above and is re-taken below).
@@ -2838,11 +2829,11 @@ func (b *StorageBroker) RegisterConsumer(queueName, consumerID string, consumer 
 // already pulled by the server's forwarder goroutine would be permanently
 // orphaned: the deliveryIndex would still map their tags, the QueueState
 // inflight counter would still count them, and pendingAck records would
-// persist in storage — but no one would ever ACK or requeue them.
+// persist in storage, but no one would ever ACK or requeue them.
 // The consumer is addressed by its broker-internal identity (Consumer.ID), not
 // by its client-visible tag: the tag is channel-scoped, so cancelling by tag
-// would tear down whichever same-tagged consumer happened to be registered last
-// — one connection's basic.cancel killing another connection's consumer.
+// would tear down whichever same-tagged consumer happened to be registered last,
+// so one connection's basic.cancel could kill another connection's consumer.
 func (b *StorageBroker) UnregisterConsumer(consumerID string) error {
 	// Load consumer state (lock-free)
 	val, ok := b.activeConsumers.Load(consumerID)
@@ -2861,28 +2852,28 @@ func (b *StorageBroker) UnregisterConsumer(consumerID string) error {
 	queueState := b.getOrCreateQueueState(state.queueName)
 	queueState.WakeAll()
 
-	// 4. Wait for the poll loop goroutine to fully exit. This is CRITICAL:
+	// 4. Wait for the poll loop goroutine to fully exit. This is critical:
 	//    it guarantees no new messages can enter consumer.Messages after
 	//    this point. Without this wait, we would race with deliverMessage's
-	//    blocking send — a message could be sent to the channel AFTER our
+	//    blocking send: a message could be sent to the channel after our
 	//    drain loop finishes, orphaning it.
 	<-state.done
 
-	// 5. Remove from activeConsumers BEFORE draining. This prevents new
+	// 5. Remove from activeConsumers before draining. This prevents new
 	//    ACK/NACK/Reject calls from racing with the cleanup. In-flight ACK
 	//    calls that already loaded the state are handled safely by the
 	//    deliveryIndex.LoadAndDelete guard in requeueInflightDelivery (and
 	//    in the ACK/NACK/Reject handlers, which were changed to use
 	//    LoadAndDelete for the same reason). Only one side wins the
-	//    LoadAndDelete; the other sees !loaded and skips — no double
+	//    LoadAndDelete; the other sees !loaded and skips: no double
 	//    decrement of the inflight counter, no double requeue.
 	if _, loaded := b.activeConsumers.LoadAndDelete(consumerID); loaded {
-		// BOB-11: exactly-once consumer entity removal (a consumer already
+		// exactly-once consumer entity removal (a consumer already
 		// swept by queue teardown is not double-counted). No broker lock held.
 		b.notifyEntity("consumer", -1)
 	}
 
-	// 6. Drain consumer.Messages — these are deliveries that were buffered
+	// 6. Drain consumer.Messages: these are deliveries that were buffered
 	//    in the channel but not yet pulled by the server's forwarder
 	//    goroutine. Each delivery is requeued for redelivery to other
 	//    consumers. The requeue preserves the original delivery tag, so the
@@ -2894,7 +2885,7 @@ func (b *StorageBroker) UnregisterConsumer(consumerID string) error {
 		select {
 		case delivery, ok := <-state.consumer.Messages:
 			if !ok {
-				// Channel closed (defensive — Messages is never closed
+				// Channel closed (defensive: Messages is never closed
 				// in current code, but guard against future changes).
 				goto drainComplete
 			}
@@ -2906,7 +2897,7 @@ func (b *StorageBroker) UnregisterConsumer(consumerID string) error {
 drainComplete:
 
 	// 7. Scan the deliveryIndex ledger for remaining in-flight messages owned by
-	//    this consumer. These are deliveries that already LEFT consumer.Messages
+	//    this consumer. These are deliveries that already left consumer.Messages
 	//    (pulled by the server's forwarder goroutine, sitting in the fanIn
 	//    channel buffer, or already sent to the client over TCP) but were never
 	//    ACKed. Without this scan, they would be permanently orphaned. The
@@ -2915,12 +2906,12 @@ drainComplete:
 	//    Messages already claimed by deliverMessage's stopCh path, the drain
 	//    above, or a concurrent ack are gone from the ledger (LoadAndDelete), so
 	//    requeueInflightDelivery's own LoadAndDelete guard makes this a no-op for
-	//    them — no double-requeue. basic.get deliveries carry an empty consumer
+	//    them: no double-requeue. basic.get deliveries carry an empty consumer
 	//    identity and are correctly skipped by the identity filter. Tags are
 	//    collected first so the requeue's LoadAndDelete does not mutate the map
 	//    mid-Range.
 	//
-	//    The scan is O(total in-flight deliveries broker-wide) — acceptable
+	//    The scan is O(total in-flight deliveries broker-wide), which is acceptable
 	//    because consumer cancellation is a rare event.
 	var orphanedTags []uint64
 	b.deliveryIndex.Range(func(key, value interface{}) bool {
@@ -2933,7 +2924,7 @@ drainComplete:
 		b.requeueInflightDelivery(queueState, state.queueName, deliveryTag)
 	}
 
-	// 8. Unregister from AckCursor — safe now: all in-flight messages have
+	// 8. Unregister from AckCursor. Safe now: all in-flight messages have
 	//    been requeued, so the consumer's unacked set is empty and removing the
 	//    entry cannot strand a tag.
 	b.storage.UnregisterConsumerCursor(state.queueName, consumerID)
@@ -2966,17 +2957,17 @@ drainComplete:
 		// that never lost a consumer, along with any durable publishes the
 		// broker had already confirmed on it.
 		//
-		// GATED, both ways. Passing the WRONG ordinal reddens
-		// TestAutoDeleteQueueDeletedWhenLastConsumerLeaves; reverting this line
-		// to DeleteQueue(name) reddens
+		// Gated both ways. Passing the wrong ordinal fails
+		// TestAutoDeleteQueueDeletedWhenLastConsumerLeaves; calling
+		// DeleteQueue(name) here instead fails
 		// TestLastConsumerAutoDeleteCannotDeleteSuccessor
 		// (broker/autodelete_incarnation_test.go), 5 of 5 under -race.
 		//
 		// That fixture exists because the window here cannot be reached by
 		// racing: the capture and the act are two adjacent calls, so landing a
 		// delete+redeclare between them means completing ~4 metadata fsyncs
-		// inside a gap of microseconds — measured at 0 detections in 200
-		// iterations under -race and 200 without. It is reached by VALUE
+		// inside a gap of microseconds, measured at 0 detections in 200
+		// iterations under -race and 200 without. It is reached by value
 		// instead, poisoning the capture through a test-only storage
 		// decorator. Unreachable by timing is not the same as ungatable, and
 		// an earlier version of this comment conflated the two.
@@ -2997,13 +2988,13 @@ drainComplete:
 // deliveryIndex.LoadAndDelete and, if claimed, requeues the message for
 // redelivery to other consumers. This is race-free: if an ACK/NACK/Reject
 // handler already claimed the tag via its own LoadAndDelete, this is a
-// no-op — preventing double-decrement of the inflight counter and
+// no-op, preventing double-decrement of the inflight counter and
 // double-requeue of the message.
 func (b *StorageBroker) requeueInflightDelivery(qs *QueueState, queueName string, deliveryTag uint64) {
 	if _, loaded := b.deliveryIndex.LoadAndDelete(deliveryTag); !loaded {
 		return
 	}
-	// SQ-11: consumer-cancel drain re-enters the message into the ready set —
+	// consumer-cancel drain re-enters the message into the ready set:
 	// restore its bytes when the queue enforces x-max-length-bytes.
 	b.restoreReadyBytesOnRequeue(qs, queueName, deliveryTag)
 	qs.Requeue(deliveryTag)
@@ -3012,7 +3003,7 @@ func (b *StorageBroker) requeueInflightDelivery(qs *QueueState, queueName string
 
 // PublishMessage publishes a message to an exchange.
 //
-// Ownership: the broker takes ownership of message — it mutates
+// Ownership: the broker takes ownership of message; it mutates
 // message.DeliveryTag and stores the pointer directly in the first target
 // queue's ring. Callers must pass a fresh Message per publish and must not
 // reuse or mutate it afterwards (sharing the Body slice is fine; bodies are
@@ -3020,7 +3011,7 @@ func (b *StorageBroker) requeueInflightDelivery(qs *QueueState, queueName string
 // publishes aliases the same pointer in multiple ring slots, which breaks the
 // ring's tag-identity checks and permanently leaks ring count.
 // ValidatePublishTarget reports the errors basic.publish must raise
-// synchronously even in tx mode (R11, rabbit_channel.erl
+// synchronously even in tx mode (rabbit_channel.erl
 // check_internal_exchange runs before tx buffering): errNoExchange (404) and
 // ErrExchangeInternal (403).
 func (b *StorageBroker) ValidatePublishTarget(exchangeName string) error {
@@ -3037,14 +3028,14 @@ func (b *StorageBroker) ValidatePublishTarget(exchangeName string) error {
 	return nil
 }
 
-// PublishMessageAdmitted is the NON-BLOCKING transient publish admission path
-// (WS-I): it routes and checks every target queue's StopCh BEFORE storing
+// PublishMessageAdmitted is the non-blocking transient publish admission path:
+// it routes and checks every target queue's StopCh before storing
 // anything (a closed target fails the whole publish with no partial store),
-// then STORES SYNCHRONOUSLY — even when a target is at/over its high-water
+// then stores synchronously, even when a target is at/over its high-water
 // mark (bounded one-publish overshoot, exactly like the async durable path's
-// admission; it NEVER parks in WaitForCapacity). When any target was at/over
+// admission; it never parks in WaitForCapacity). When any target was at/over
 // HWM, that target's gate is returned for reader-level backpressure of
-// SUBSEQUENT publishes.
+// subsequent publishes.
 func (b *StorageBroker) PublishMessageAdmitted(exchangeName, routingKey string, message *protocol.Message) (protocol.DepthGate, error) {
 	exchange, err := b.storage.GetExchange(exchangeName)
 	if err != nil {
@@ -3079,7 +3070,7 @@ func (b *StorageBroker) PublishMessageAdmitted(exchangeName, routingKey string, 
 		}
 		if gate == nil {
 			// The hot-cache byte budget binds before the message-count depth
-			// HWM (Task 2); report the first target that binds.
+			// HWM; report the first target that binds.
 			gate = b.publishBackpressure(queueState, queueName, message)
 		}
 	}
@@ -3101,18 +3092,18 @@ func (b *StorageBroker) publishMessage(exchangeName, routingKey string, message 
 		}
 		return err
 	}
-	// §11 (R11): publishing DIRECTLY to an internal exchange is refused
-	// (403); routing INTO one via e2e bindings remains allowed.
+	// publishing directly to an internal exchange is refused
+	// (403); routing into one via e2e bindings remains allowed.
 	if exchange.Internal {
 		return semErr("cannot publish to internal "+exchangeRS(exchangeName), ErrExchangeInternal)
 	}
 
-	// W4 SQ-9: stamp the durable TTL anchor (enqueue instant) up front for a
-	// VALID per-message expiration, shared by every fanout copy. Localized here
-	// to keep the W5 (max-length) merge surface minimal; the queue-level
+	// stamp the durable TTL anchor (enqueue instant) up front for a
+	// valid per-message expiration, shared by every fanout copy. Localized here
+	// to keep the max-length surface minimal; the queue-level
 	// x-message-ttl anchor is stamped per copy in the enqueue loop below (it
-	// needs the target queue's policy). A malformed/negative expiration is NOT
-	// stamped — it has no usable deadline, so stamping an anchor would only make
+	// needs the target queue's policy). A malformed/negative expiration is not
+	// stamped: it has no usable deadline, so stamping an anchor would only make
 	// the delivery head-check recompute a never-expiring deadline forever. No
 	// clock read when no per-message TTL.
 	if _, ok := parsePerMessageTTLMillis(message.Expiration); ok && message.EnqueueUnixMilli == 0 {
@@ -3136,8 +3127,8 @@ func (b *StorageBroker) publishMessage(exchangeName, routingKey string, message 
 		return nil
 	}
 
-	// ITER5 shared-body gate (synchronous path). DeliveryMode==2 is checked FIRST
-	// so the transient hot path evaluates one comparison and stops (no regression).
+	// Shared-body gate (synchronous path). DeliveryMode==2 is checked first
+	// so the transient hot path evaluates one comparison and stops.
 	// The server routes every durable publish through PublishMessageAsyncConfirm,
 	// so this synchronous durable-fanout branch is reached only by non-async
 	// callers/tests; it keeps the feature consistent regardless of entry point.
@@ -3158,7 +3149,7 @@ func (b *StorageBroker) publishMessage(exchangeName, routingKey string, message 
 			}
 		} else {
 			// Non-blocking admission (PublishMessageAdmitted): the HWM check
-			// already ran before ANY store; only teardown is re-checked here.
+			// already ran before any store; only teardown is re-checked here.
 			select {
 			case <-queueState.StopCh():
 				return fmt.Errorf("queue '%s' closed during backpressure wait: %w", queueName, ErrQueueClosed)
@@ -3166,22 +3157,22 @@ func (b *StorageBroker) publishMessage(exchangeName, routingKey string, message 
 			}
 		}
 
-		// SQ-11 max-length: one policy load per target queue (nil => no policy
+		// max-length: one policy load per target queue (nil => no policy
 		// => every branch below is not taken). For x-overflow=reject-publish,
-		// refuse the incoming message BEFORE any store/enqueue when the queue is
-		// AT OR OVER its limit; the message is not enqueued to this target and
-		// not dead-lettered. drop-head is applied AFTER enqueue (below).
+		// refuse the incoming message before any store/enqueue when the queue is
+		// at or over its limit; the message is not enqueued to this target and
+		// not dead-lettered. drop-head is applied after enqueue (below).
 		p := queueState.Policy()
-		// For reject-publish, the AT-OR-OVER check and the matching tag mint are
+		// For reject-publish, the at-or-over check and the matching tag mint are
 		// atomic w.r.t. other publishers via admitRejectPublish (maxLenMu held
 		// for O(1) check+reserve only, never across I/O): two publishers both
-		// observing count == limit-1 can no longer both accept (§7).
+		// observing count == limit-1 cannot both accept.
 		rejectPublish := p != nil && p.Overflow == OverflowRejectPublish &&
 			(p.HasMaxLength || p.HasMaxLengthBytes)
 
-		// Assign the delivery tag. Every publish — transient or durable —
-		// reserves the tag as pending on the contiguous frontier UNDER the
-		// frontier lock AT MINT TIME. This closes the transient-vs-transient
+		// Assign the delivery tag. Every publish, transient or durable,
+		// reserves the tag as pending on the contiguous frontier under the
+		// frontier lock at mint time. This closes the transient-vs-transient
 		// visibility race: a neighbor's FrontierComplete can never advance head
 		// past this still-pending tag, so the consumer can never claim (and
 		// gap-skip) a tag whose message is not yet ring-resident. The frontier
@@ -3206,13 +3197,13 @@ func (b *StorageBroker) publishMessage(exchangeName, routingKey string, message 
 			message.DeliveryTag = msgID
 			storeMsg = message
 		} else {
-			// FANOUT INVARIANT: For fanout (and any multi-queue routing), tail
-			// deliveries (i > 0) MUST deep-copy the Headers map. All queue
+			// Fanout invariant: For fanout (and any multi-queue routing), tail
+			// deliveries (i > 0) must deep-copy the Headers map. All queue
 			// copies would otherwise share the same map pointer; a consumer
 			// or internal mutation of one copy's Headers would silently
 			// corrupt every other queue's delivery. The Body slice is not
 			// deep-copied because the AMQP protocol treats message bodies as
-			// immutable after publish — consumers read but never mutate Body.
+			// immutable after publish: consumers read but never mutate Body.
 			msgCopy := *message
 			msgCopy.DeliveryTag = msgID
 			if message.Headers != nil {
@@ -3225,9 +3216,9 @@ func (b *StorageBroker) publishMessage(exchangeName, routingKey string, message 
 			storeMsg = &msgCopy
 		}
 
-		// W4 SQ-9: stamp the TTL anchor for a queue-level x-message-ttl target
+		// stamp the TTL anchor for a queue-level x-message-ttl target
 		// that carried no per-message expiration (that case was stamped up
-		// front). Reuses the single shared Policy() load `p` from the SQ-11
+		// front). Reuses the single shared Policy() load `p` from the max-length
 		// admission check above, so a queue without TTL pays no extra work; no
 		// clock read when no TTL applies.
 		if storeMsg.EnqueueUnixMilli == 0 && p != nil && p.HasMessageTTL {
@@ -3244,11 +3235,11 @@ func (b *StorageBroker) publishMessage(exchangeName, routingKey string, message 
 
 		queueState.FrontierComplete(msgID, true)
 
-		// SQ-11 max-length: byte accounting + drop-head eviction AFTER the
+		// max-length: byte accounting + drop-head eviction after the
 		// enqueue, so the just-published newest message is retained and the
-		// globally-oldest ready message is evicted first. A RESERVED
+		// globally-oldest ready message is evicted first. A reserved
 		// (reject-publish) copy's bytes were already transferred into readyBytes
-		// by the frontier pop — adding them here would double-count (drop-head
+		// by the frontier pop, so adding them here would double-count (drop-head
 		// and reject-publish are mutually exclusive, so the trim branch is
 		// unaffected).
 		if p != nil {
@@ -3260,7 +3251,7 @@ func (b *StorageBroker) publishMessage(exchangeName, routingKey string, message 
 			}
 		}
 
-		// Done - polling loops will discover it (NO consumer iteration needed)
+		// Done - polling loops will discover it (no consumer iteration needed)
 	}
 
 	if rejected {
@@ -3271,7 +3262,7 @@ func (b *StorageBroker) publishMessage(exchangeName, routingKey string, message 
 	return nil
 }
 
-// publishConfirmAgg is the per-publish fan-in that fires onDurable EXACTLY ONCE,
+// publishConfirmAgg is the per-publish fan-in that fires onDurable exactly once,
 // after every durable copy of a message has crossed the WAL group-commit fsync
 // barrier. remaining starts at 1 (a setup guard dropped after the routing loop)
 // plus 1 per enqueued durable copy; the transition-to-zero fires onDurable with
@@ -3280,15 +3271,15 @@ func (b *StorageBroker) publishMessage(exchangeName, routingKey string, message 
 // copy's fsync completes before later copies are enqueued.
 type publishConfirmAgg struct {
 	remaining atomic.Int32
-	// leaseRemaining counts the copies whose BODY the broker has released,
+	// leaseRemaining counts the copies whose body the broker has released,
 	// plus the setup guard. The publish lease is released when it reaches
 	// zero: the broker no longer holds those bodies, so the lease's budget
 	// must bound the bodies actually in the write pipeline, not the
 	// outstanding publish window.
 	//
-	// The ORDINARY path reports a copy here at its WAL WRITE (the bytes are
-	// in the file and the body is released). The FUSED shared-body path
-	// reports here at its COMPLETION, because the WAL still holds that
+	// The ordinary path reports a copy here at its WAL write (the bytes are
+	// in the file and the body is released). The fused shared-body path
+	// reports here at its completion, because the WAL still holds that
 	// body's copy in the staging buffer until the fsync.
 	leaseRemaining atomic.Int32
 	onDurable      func(error)
@@ -3305,7 +3296,7 @@ func newPublishConfirmAgg(onDurable func(error), leaseDone protocol.PublishLease
 	return a
 }
 
-// addCopy registers one durable copy. MUST be called BEFORE that copy's WAL
+// addCopy registers one durable copy. Must be called before that copy's WAL
 // write is enqueued, so a completion that fires immediately can never drive
 // remaining to zero before every copy has been counted.
 func (a *publishConfirmAgg) addCopy() {
@@ -3313,8 +3304,8 @@ func (a *publishConfirmAgg) addCopy() {
 	a.leaseRemaining.Add(1)
 }
 
-// reportBodyReleased records one copy whose BODY the broker no longer holds.
-// The lease's bytes come back when the LAST copy has released its body: the
+// reportBodyReleased records one copy whose body the broker no longer holds.
+// The lease's bytes come back when the last copy has released its body: the
 // publish lease's budget bounds the bodies actually in the write pipeline, not
 // the outstanding publish window.
 //
@@ -3344,12 +3335,12 @@ func (a *publishConfirmAgg) report(err error) {
 		a.errOnce.Do(func() { a.err = err })
 	}
 	// Decrement first; decide at the zero transition whether onDurable may
-	// fire. Checking durableOff AFTER the decrement (rather than before) makes
-	// the abandoned case robust by construction: an abandon() that has already
+	// fire. Checking durableOff after the decrement (rather than before) makes
+	// the abandoned case safe by construction: an abandon() that has already
 	// moved remaining past zero can never race a report() into firing
 	// onDurable, because the atomic total order of remaining.Add guarantees
 	// the zero transition is claimed by exactly one side. BrokerDone always
-	// fires at zero — the lease settles exactly once.
+	// fires at zero, so the lease settles exactly once.
 	if a.remaining.Add(-1) == 0 {
 		if !a.durableOff.Load() && a.onDurable != nil {
 			a.onDurable(a.err)
@@ -3358,7 +3349,7 @@ func (a *publishConfirmAgg) report(err error) {
 }
 
 // abandon drops the setup guard on an aborted publish (reject-publish tail,
-// mid-fanout StopCh/WAL-close). Old behavior preserved exactly: onDurable never
+// mid-fanout StopCh/WAL-close). onDurable never
 // fires from this point on, while the lease settles exactly once the outstanding
 // accepted copies complete (or immediately when none were ever enqueued).
 func (a *publishConfirmAgg) abandon() {
@@ -3372,11 +3363,11 @@ func (a *publishConfirmAgg) abandon() {
 	}
 }
 
-// abandonStranded is abandon() for a failed ENQUEUE: on top of the setup
+// abandonStranded is abandon() for a failed enqueue: on top of the setup
 // guard, `stranded` already-counted copies will never report because their
 // durable writes were never handed to the backend (the synchronous error
 // contract of StoreMessageAsync/StoreSharedAsync: an error return means the
-// completions were never registered). They are released HERE, so the lease
+// completions were never registered). They are released here, so the lease
 // settles once the copies enqueued to other targets complete (or immediately
 // when no copy ever reached the backend). onDurable is disabled forever,
 // exactly as abandon(). Fires BrokerDone exactly once (decrement total equals
@@ -3391,34 +3382,34 @@ func (a *publishConfirmAgg) abandonStranded(stranded int) {
 	}
 }
 
-// retentionAgg is REMOVED (generational tokens): the lease fan-in lives in
+// retentionAgg is removed (generational tokens): the lease fan-in lives in
 // publishConfirmAgg (leaseDone.BrokerDone on the transition-to-zero) for the
 // multi-copy fanout paths, and is a direct signal on the single-copy path.
 
 // PublishMessageAsyncConfirm is the async-completion publish path for durable
 // and/or publisher-confirm messages. It mirrors PublishMessage's routing,
-// delivery-tag assignment, no-route, and SQ-11 reject-publish admission — all
-// SYNCHRONOUS, so ErrNoRoute / ErrMaxLengthExceeded are returned inline — but
+// delivery-tag assignment, no-route, and reject-publish admission, all
+// synchronous, so ErrNoRoute / ErrMaxLengthExceeded are returned inline, but
 // for a durable (DeliveryMode==2) message it enqueues each copy's WAL write via
-// StoreMessageAsync and DEFERS that copy's consumer-visibility (queueState.
+// StoreMessageAsync and defers that copy's consumer-visibility (queueState.
 // Publish + max-length accounting) into the copy's fsync completion, exactly as
 // PublishMessageTx defers visibility until after the atomic commit. A per-publish
 // fan-in aggregator fires onDurable once every durable copy is fsynced.
 //
 // It returns durableInflight=true iff at least one durable copy was enqueued and
-// onDurable will fire from the async completion (the caller must NOT settle the
-// confirm itself — the completion drives it). It returns durableInflight=false
+// onDurable will fire from the async completion (the caller must not settle the
+// confirm itself: the completion drives it). It returns durableInflight=false
 // for: a transient publish (identical to PublishMessage, visible synchronously),
-// and a no-route non-mandatory success — in both cases onDurable is NOT invoked
+// and a no-route non-mandatory success. In both cases onDurable is not invoked
 // here and the caller settles the confirm synchronously. On ErrNoRoute /
 // ErrMaxLengthExceeded, onDurable is never invoked (the caller settles via its
 // existing error handling); durable copies already enqueued to accepted targets
 // still become visible on their fsync, but the confirm is nacked.
 //
-// leaseDone (WS-I Phase B, generational tokens) is the publish-lease retention
-// handle: BrokerDone fires EXACTLY ONCE — after every accepted durable copy
+// leaseDone (generational tokens) is the publish-lease retention
+// handle: BrokerDone fires exactly once, after every accepted durable copy
 // completed (in either direction), or synchronously on the transient / no-route
-// / error paths — and always after onDurable when both fire. A zero token
+// / error paths, and always after onDurable when both fire. A zero token
 // (disabled limiter) is a no-op. The caller transfers lease ownership to the
 // broker by passing it; the broker releases it even if the connection is gone
 // by completion time.
@@ -3453,13 +3444,13 @@ func (b *StorageBroker) PublishMessageAsyncConfirm(exchangeName, routingKey stri
 		}
 		return false, nil, err
 	}
-	// §11 (R11): publishing DIRECTLY to an internal exchange is refused (403).
+	// publishing directly to an internal exchange is refused (403).
 	if exchange.Internal {
 		leaseDone.BrokerDone()
 		return false, nil, semErr("cannot publish to internal "+exchangeRS(exchangeName), ErrExchangeInternal)
 	}
 
-	// W4 SQ-9: stamp the durable TTL anchor for a valid per-message expiration
+	// stamp the durable TTL anchor for a valid per-message expiration
 	// up front (shared by every fanout copy), exactly as PublishMessage.
 	if _, ok := parsePerMessageTTLMillis(message.Expiration); ok && message.EnqueueUnixMilli == 0 {
 		message.EnqueueUnixMilli = b.ttlNowMillis()
@@ -3487,18 +3478,18 @@ func (b *StorageBroker) PublishMessageAsyncConfirm(exchangeName, routingKey stri
 	// Generational tokens: the confirm/lease fan-in exists only on the
 	// multi-copy paths; the single-copy hot path (every single-queue durable
 	// publish, incl. all benchmark workloads) signals onDurable and the lease
-	// DIRECTLY from the copy's completion — zero per-publish aggregators.
+	// directly from the copy's completion, with zero per-publish aggregators.
 	var agg *publishConfirmAgg // nil on the single-copy fast path
 	if len(targetQueues) > 1 {
 		agg = newPublishConfirmAgg(onDurable, leaseDone)
 	}
 
-	// ITER5 shared-body gate: a durable fan-out to >=2 queues with a large body
-	// routes its N durable writes through ONE fused BodyBlock+refs unit (body on
-	// disk once) when the backend supports it. Evaluated with values in hand — no
-	// hash, no lock, no alloc. Every winning single-queue durable cell has
-	// len(targetQueues)==1, so this is false there and the loop below runs
-	// byte-for-byte as today.
+	// Shared-body gate: a durable fan-out to >=2 queues with a large body
+	// routes its N durable writes through one fused BodyBlock+refs unit (body on
+	// disk once) when the backend supports it. Evaluated with values in hand, no
+	// hash, no lock, no alloc. Single-queue durable publishes have
+	// len(targetQueues)==1, so this is false there and the loop below is
+	// unchanged.
 	if len(targetQueues) >= 2 && len(message.Body) >= b.sharedBodyThreshold() {
 		if sdw, ok := b.storage.(sharedDurableWriter); ok {
 			return b.fanoutSharedAsyncConfirm(sdw, agg, message, targetQueues)
@@ -3508,17 +3499,17 @@ func (b *StorageBroker) PublishMessageAsyncConfirm(exchangeName, routingKey stri
 	for i, queueName := range targetQueues {
 		queueState := b.getOrCreateQueueState(queueName)
 
-		// Iteration 2 (option A): the durable+confirm admission path does NOT park
-		// the frame PROCESSOR on queue depth. The confirm tag was already minted
-		// (server side) before this call, so parking here until a consumer drains —
-		// as WaitForCapacity did — would STRAND that tag whenever the consumer stops
+		// The durable+confirm admission path does not park
+		// the frame processor on queue depth. The confirm tag was already minted
+		// (server side) before this call, so parking here until a consumer drains,
+		// as WaitForCapacity did, would strand that tag whenever the consumer stops
 		// (benchmark-teardown deadlock). Instead the publish is admitted →
-		// persisted(WAL) → confirmed, and depth backpressure is applied UPSTREAM at
-		// the READER: if a routed target is at/over its high-water mark we report it
+		// persisted(WAL) → confirmed, and depth backpressure is applied upstream at
+		// the reader: if a routed target is at/over its high-water mark we report it
 		// as `backpressure` so the caller pauses this producer-only connection's
 		// reader (TCP backpressure), pacing the producer to the consumer's drain rate
 		// and keeping the queue small + ring-resident (high consume throughput)
-		// WITHOUT ever stranding a tag on the processor side. Still bail if the queue
+		// without ever stranding a tag on the processor side. Still bail if the queue
 		// was deleted out from under us.
 		select {
 		case <-queueState.StopCh():
@@ -3536,7 +3527,7 @@ func (b *StorageBroker) PublishMessageAsyncConfirm(exchangeName, routingKey stri
 		default:
 		}
 		// The hot-cache byte budget binds before the message-count depth HWM on
-		// any queue whose in-flight window can outgrow the cache (Task 2): a
+		// any queue whose in-flight window can outgrow the cache: a
 		// publisher paced by the depth HWM alone runs thousands of messages
 		// ahead of the consumer, evicting the head from RAM and forcing a cold
 		// WAL read per delivery. First target to bind wins.
@@ -3544,19 +3535,19 @@ func (b *StorageBroker) PublishMessageAsyncConfirm(exchangeName, routingKey stri
 			backpressure = b.publishBackpressure(queueState, queueName, message)
 		}
 
-		// SQ-11 reject-publish admission (synchronous), identical to PublishMessage:
-		// admitRejectPublish reserves the admitted copy under maxLenMu (§7), so
+		// reject-publish admission (synchronous), identical to PublishMessage:
+		// admitRejectPublish reserves the admitted copy under maxLenMu, so
 		// admissions behind gated/out-of-order completions are still counted.
 		p := queueState.Policy()
 		rejectPublish := p != nil && p.Overflow == OverflowRejectPublish &&
 			(p.HasMaxLength || p.HasMaxLengthBytes)
 
-		// Assign the delivery tag AND register it pending on this queue's
+		// Assign the delivery tag and register it pending on this queue's
 		// contiguous durable frontier atomically, holding the queue's frontier
 		// lock across the global-counter Add so the queue's durable tags register
 		// in tag order and any concurrent transient publisher that mints a higher
-		// tag observes the queue frontier-active and routes through it (A3
-		// race-safety — see QueueState.FrontierReserve).
+		// tag observes the queue frontier-active and routes through it
+		// (race-safety, see QueueState.FrontierReserve).
 		var msgID uint64
 		if rejectPublish {
 			id, ok := admitRejectPublish(queueState, p, len(message.Body))
@@ -3574,7 +3565,7 @@ func (b *StorageBroker) PublishMessageAsyncConfirm(exchangeName, routingKey stri
 			message.DeliveryTag = msgID
 			storeMsg = message
 		} else {
-			// FANOUT INVARIANT (see PublishMessage): deep-copy the Headers map for
+			// Fanout invariant (see PublishMessage): deep-copy the Headers map for
 			// tail deliveries so queue copies never share a map pointer.
 			msgCopy := *message
 			msgCopy.DeliveryTag = msgID
@@ -3593,14 +3584,14 @@ func (b *StorageBroker) PublishMessageAsyncConfirm(exchangeName, routingKey stri
 		}
 
 		// Deferred per-copy completion: consumer-visibility (the frontier head
-		// advance) and max-length accounting run ONLY after THIS copy's WAL record
-		// is fsynced, so no consumer can claim the message before it is durable
-		// (A3). The frontier advances head to the lowest still-pending routed tag,
+		// advance) and max-length accounting run only after this copy's WAL record
+		// is fsynced, so no consumer can claim the message before it is durable.
+		// The frontier advances head to the lowest still-pending routed tag,
 		// never past this tag before it is done, even under out-of-order
 		// cross-connection completion. On fsync error the copy is advanced past
 		// (real=false) but never made ring-resident, so it is gap-skipped, never
-		// delivered. Runs on the shared WAL batch-writer goroutine — non-blocking
-		// (frontier ops are O(1) under a per-queue lock, no I/O; A4).
+		// delivered. Runs on the shared WAL batch-writer goroutine, non-blocking
+		// (frontier ops are O(1) under a per-queue lock, no I/O).
 		qs := queueState
 		id := msgID
 		qn := queueName
@@ -3608,15 +3599,15 @@ func (b *StorageBroker) PublishMessageAsyncConfirm(exchangeName, routingKey stri
 		bodyLen := len(storeMsg.Body)
 		reserved := rejectPublish
 		//
-		// THE PUBLISH LEASE IS RELEASED AT THE WRITE, NOT AT THE CONFIRM.
+		// The publish lease is released at the write, not at the confirm.
 		// The write returns as soon as the record's bytes are in the WAL
 		// file; from that moment the broker does not hold the body (the
 		// bytes live in the file, and in the hot cache's bounded copy), so
 		// the lease's bytes must come back there. The lease's budget then
-		// bounds the bodies actually in the WRITE PIPELINE, not the
+		// bounds the bodies actually in the write pipeline, not the
 		// outstanding publish window.
 		//
-		// THE DURABILITY BARRIER IS UNCHANGED: the queue depth (the
+		// The durability barrier is unchanged: the queue depth (the
 		// visibility gate) and the publisher confirm still advance in the
 		// completion, i.e. after the covering fdatasync.
 		written := false
@@ -3638,14 +3629,14 @@ func (b *StorageBroker) PublishMessageAsyncConfirm(exchangeName, routingKey stri
 				onWritten()
 			}
 			qs.FrontierComplete(id, cerr == nil)
-			// A RESERVED copy's bytes were transferred into readyBytes by the
-			// frontier pop; only an unreserved copy adds them here (§7).
+			// A reserved copy's bytes were transferred into readyBytes by the
+			// frontier pop; only an unreserved copy adds them here.
 			if cerr == nil && pol != nil && !reserved {
 				addReadyBytesOnEnqueue(qs, pol, bodyLen)
 				if pol.Overflow == OverflowDropHead && (pol.HasMaxLength || pol.HasMaxLengthBytes) {
-					// Runs on the WAL batch-writer goroutine — eviction can block on
-					// a synchronous dead-letter/spill StoreMessage, so it MUST be
-					// handed to the trim worker, never run inline (C1/A4 deadlock).
+					// Runs on the WAL batch-writer goroutine; eviction can block on
+					// a synchronous dead-letter/spill StoreMessage, so it must be
+					// handed to the trim worker, never run inline.
 					b.enqueueMaxLenTrim(qs, qn, pol)
 				}
 			}
@@ -3664,13 +3655,13 @@ func (b *StorageBroker) PublishMessageAsyncConfirm(exchangeName, routingKey stri
 			agg.addCopy() // count BEFORE enqueue so an immediate completion can't underflow
 		}
 		if serr := adw.StoreMessageAsync(queueName, storeMsg, onWritten, completion); serr != nil {
-			// Enqueue failed (e.g. WAL unavailable): the completion will NOT fire,
-			// so RELEASE the frontier slot we reserved for this tag — otherwise it
+			// Enqueue failed (e.g. WAL unavailable): the completion will not fire,
+			// so release the frontier slot we reserved for this tag, otherwise it
 			// stays pending forever and wedges the per-queue frontier, blocking all
-			// later publishes to this queue (M1). real=false advances head past it
-			// without counting it ready AND releases its reject-publish reservation
-			// (§7). The aggregator is abandoned: the failed copy's addCopy is
-			// stranded HERE (its completion will never fire), while copies
+			// later publishes to this queue. real=false advances head past it
+			// without counting it ready and releases its reject-publish reservation.
+			// The aggregator is abandoned: the failed copy's addCopy is
+			// stranded here (its completion will never fire), while copies
 			// already enqueued to other targets settle the lease when they
 			// complete. Propagate the failure synchronously.
 			queueState.FrontierComplete(msgID, false)
@@ -3688,8 +3679,8 @@ func (b *StorageBroker) PublishMessageAsyncConfirm(exchangeName, routingKey stri
 		// A reject-publish target refused the message. Any durable copies to
 		// accepted targets are enqueued and will become visible on their fsync,
 		// but the publisher confirm is nacked by the caller. The setup guard is
-		// deliberately NOT dropped, so onDurable never fires for a nacked publish.
-		// The lease still settles after the accepted copies (abandon) — or here
+		// deliberately not dropped, so onDurable never fires for a nacked publish.
+		// The lease still settles after the accepted copies (abandon), or here
 		// on the single-copy fast path.
 		if agg != nil {
 			agg.abandon()
@@ -3712,12 +3703,12 @@ func (b *StorageBroker) PublishMessageAsyncConfirm(exchangeName, routingKey stri
 	return true, backpressure, nil
 }
 
-// fanoutSharedAsyncConfirm is the ITER5 fused fan-out for PublishMessageAsyncConfirm:
-// it performs the SAME per-queue in-memory bookkeeping as the per-queue loop (tag
+// fanoutSharedAsyncConfirm is the fused fan-out for PublishMessageAsyncConfirm:
+// it performs the same per-queue in-memory bookkeeping as the per-queue loop (tag
 // mint via FrontierReserve, Headers deep-copy for tail copies, TTL stamp,
 // reject-publish admission, HWM backpressure) but collects the N copies and routes
-// their durable writes through ONE StoreSharedAsync (one shared BodyBlock + N
-// reference records, one fsync). Each copy's completion advances THAT queue's
+// their durable writes through one StoreSharedAsync (one shared BodyBlock + N
+// reference records, one fsync). Each copy's completion advances that queue's
 // frontier + max-length accounting exactly like the per-queue completion, so
 // consumer-visibility/confirm semantics are identical; only the durable byte
 // layout differs. The publishConfirmAgg fans the N completions into one confirm.
@@ -3727,7 +3718,7 @@ func (b *StorageBroker) fanoutSharedAsyncConfirm(sdw sharedDurableWriter, agg *p
 
 	// reserved tracks (queueState, tag) for every copy whose frontier slot we
 	// reserved, so a StoreSharedAsync enqueue failure can release them all (the
-	// completions will not fire) — mirroring the per-queue enqueue-error path.
+	// completions will not fire), mirroring the per-queue enqueue-error path.
 	type reservedSlot struct {
 		qs  *QueueState
 		tag uint64
@@ -3745,14 +3736,14 @@ func (b *StorageBroker) fanoutSharedAsyncConfirm(sdw sharedDurableWriter, agg *p
 				r.qs.FrontierComplete(r.tag, false)
 			}
 			// The confirm fan-in is abandoned: every counted copy is stranded
-			// HERE (the shared writes were never handed to the backend, so no
-			// completion will ever fire) — the lease settles immediately.
+			// here (the shared writes were never handed to the backend, so no
+			// completion will ever fire), the lease settles immediately.
 			agg.abandonStranded(len(subs))
 			return false, nil, fmt.Errorf("queue '%s': %w", queueName, ErrQueueClosed)
 		default:
 		}
 		// The hot-cache byte budget binds before the message-count depth HWM on
-		// any queue whose in-flight window can outgrow the cache (Task 2): a
+		// any queue whose in-flight window can outgrow the cache: a
 		// publisher paced by the depth HWM alone runs thousands of messages
 		// ahead of the consumer, evicting the head from RAM and forcing a cold
 		// WAL read per delivery. First target to bind wins.
@@ -3781,9 +3772,9 @@ func (b *StorageBroker) fanoutSharedAsyncConfirm(sdw sharedDurableWriter, agg *p
 			message.DeliveryTag = msgID
 			storeMsg = message
 		} else {
-			// FANOUT INVARIANT (see PublishMessage): deep-copy the Headers map for
-			// tail copies so queue copies never share a map pointer. Body IS shared
-			// (immutable after publish) — it is the single body the BodyBlock holds.
+			// Fanout invariant (see PublishMessage): deep-copy the Headers map for
+			// tail copies so queue copies never share a map pointer. Body is shared
+			// (immutable after publish); it is the single body the BodyBlock holds.
 			msgCopy := *message
 			msgCopy.DeliveryTag = msgID
 			if message.Headers != nil {
@@ -3800,8 +3791,8 @@ func (b *StorageBroker) fanoutSharedAsyncConfirm(sdw sharedDurableWriter, agg *p
 			storeMsg.EnqueueUnixMilli = b.ttlNowMillis()
 		}
 
-		// Per-copy deferred completion, identical to the per-queue path (§3.5):
-		// visibility + max-length accounting run ONLY after THIS copy is durable.
+		// Per-copy deferred completion, identical to the per-queue path:
+		// visibility + max-length accounting run only after this copy is durable.
 		qs := queueState
 		id := msgID
 		qn := queueName
@@ -3810,18 +3801,18 @@ func (b *StorageBroker) fanoutSharedAsyncConfirm(sdw sharedDurableWriter, agg *p
 		reservedCopy := rejectPublish
 		completion := func(cerr error) {
 			qs.FrontierComplete(id, cerr == nil)
-			// A RESERVED copy's bytes were transferred into readyBytes by the
-			// frontier pop; only an unreserved copy adds them here (§7).
+			// A reserved copy's bytes were transferred into readyBytes by the
+			// frontier pop; only an unreserved copy adds them here.
 			if cerr == nil && pol != nil && !reservedCopy {
 				addReadyBytesOnEnqueue(qs, pol, bodyLen)
 				if pol.Overflow == OverflowDropHead && (pol.HasMaxLength || pol.HasMaxLengthBytes) {
-					// Runs on the WAL batch-writer goroutine — hand drop-head trim to
-					// the worker (never inline; C1/A4 deadlock), as the per-queue path.
+					// Runs on the WAL batch-writer goroutine: hand drop-head trim to
+					// the worker (never inline, which would deadlock), as the per-queue path does.
 					b.enqueueMaxLenTrim(qs, qn, pol)
 				}
 			}
 			agg.report(cerr)
-			// THE SHARED-BODY PATH RELEASES THE LEASE AT THE COMPLETION:
+			// The shared-body path releases the lease at the completion:
 			// the WAL still holds this body's copy in the staging buffer
 			// until the covering fsync, so the broker does hold those bytes
 			// until then. (The ordinary path releases at the write, where
@@ -3841,10 +3832,10 @@ func (b *StorageBroker) fanoutSharedAsyncConfirm(sdw sharedDurableWriter, agg *p
 	if len(subs) > 0 {
 		if serr := sdw.StoreSharedAsync(subs); serr != nil {
 			// Enqueue failed: no completion will fire, so release every reserved
-			// frontier slot (else the per-queue frontiers wedge, M1). The
-			// aggregator is abandoned: every counted copy is stranded HERE (the
+			// frontier slot (else the per-queue frontiers wedge). The
+			// aggregator is abandoned: every counted copy is stranded here (the
 			// synchronous error contract means the completions were never
-			// registered) — the lease settles immediately.
+			// registered), the lease settles immediately.
 			for _, r := range reserved {
 				r.qs.FrontierComplete(r.tag, false)
 			}
@@ -3857,7 +3848,7 @@ func (b *StorageBroker) fanoutSharedAsyncConfirm(sdw sharedDurableWriter, agg *p
 		// A reject-publish target refused the message. Accepted copies are enqueued
 		// and will become visible on their fsync, but the confirm is nacked by the
 		// caller. onDurable never fires; the lease settles after the accepted
-		// copies (the old retention-aggregator defer).
+		// copies.
 		agg.abandon()
 		return false, nil, ErrMaxLengthExceeded
 	}
@@ -3870,22 +3861,22 @@ func (b *StorageBroker) fanoutSharedAsyncConfirm(sdw sharedDurableWriter, agg *p
 	return true, backpressure, nil
 }
 
-// fanoutSharedSync is the ITER5 fused fan-out for the synchronous PublishMessage:
+// fanoutSharedSync is the fused fan-out for the synchronous PublishMessage:
 // it mirrors PublishMessage's per-queue bookkeeping (WaitForCapacity, tag mint,
 // Headers deep-copy, TTL stamp, reject-publish admission) but routes the N durable
-// writes through ONE StoreSharedAsync and BLOCKS until every copy is durable
+// writes through one StoreSharedAsync and blocks until every copy is durable
 // (preserving PublishMessage's synchronous "durable + visible on return"
 // contract). Each copy's visibility (frontier head advance + max-length
 // accounting) runs in its own durable completion, exactly after that copy is
 // durable, so a consumer can never observe a message before it is durable.
 //
-// I1-safety: the tag is minted with FrontierReserve (reserve-at-mint) on EVERY
-// target — identical to the async path fanoutSharedAsyncConfirm — rather than
+// Safety: the tag is minted with FrontierReserve (reserve-at-mint) on every
+// target, identical to the async path fanoutSharedAsyncConfirm, rather than
 // raw-minting a tag on a not-yet-frontier-active queue and deferring a CAS-max
-// Publish. Reserving pending on the contiguous frontier UNDER the frontier lock at
-// mint time closes the I1 window: a concurrent durable-confirm publish on the same
-// queue that FrontierReserves a higher tag can never advance head PAST our
-// lower, still-pending tag before it is stored (publish-order FIFO, A3). Keeping
+// Publish. Reserving pending on the contiguous frontier under the frontier lock at
+// mint time closes the window: a concurrent durable-confirm publish on the same
+// queue that FrontierReserves a higher tag can never advance head past our
+// lower, still-pending tag before it is stored (publish-order FIFO). Keeping
 // the sync and async fan-out paths symmetric in their frontier/tag handling.
 func (b *StorageBroker) fanoutSharedSync(sdw sharedDurableWriter, message *protocol.Message, targetQueues []string) error {
 	type reservedSlot struct {
@@ -3914,7 +3905,7 @@ func (b *StorageBroker) fanoutSharedSync(sdw sharedDurableWriter, message *proto
 		rejectPublish := p != nil && p.Overflow == OverflowRejectPublish &&
 			(p.HasMaxLength || p.HasMaxLengthBytes)
 
-		// Reserve-at-mint on every target (I1-safe, symmetric with the async path):
+		// Reserve-at-mint on every target (safe, symmetric with the async path):
 		// the tag registers pending on the contiguous durable frontier under the
 		// frontier lock, so a concurrent durable publisher minting a higher tag
 		// observes the queue frontier-active and can never advance head past this
@@ -3970,13 +3961,13 @@ func (b *StorageBroker) fanoutSharedSync(sdw sharedDurableWriter, message *proto
 				errOnce.Do(func() { firstErr = cerr })
 				return
 			}
-			// A RESERVED copy's bytes were transferred into readyBytes by the
-			// frontier pop; only an unreserved copy adds them here (§7).
+			// A reserved copy's bytes were transferred into readyBytes by the
+			// frontier pop; only an unreserved copy adds them here.
 			if pol != nil && !reservedCopy {
 				addReadyBytesOnEnqueue(qs, pol, bodyLen)
 				if pol.Overflow == OverflowDropHead && (pol.HasMaxLength || pol.HasMaxLengthBytes) {
-					// Completion runs on the WAL batch-writer goroutine — hand drop-head
-					// trim to the worker (never inline; C1/A4 deadlock).
+					// Completion runs on the WAL batch-writer goroutine: hand drop-head
+					// trim to the worker (never inline; deadlock).
 					b.enqueueMaxLenTrim(qs, qn, pol)
 				}
 			}
@@ -3993,7 +3984,7 @@ func (b *StorageBroker) fanoutSharedSync(sdw sharedDurableWriter, message *proto
 	if len(subs) > 0 {
 		if serr := sdw.StoreSharedAsync(subs); serr != nil {
 			// No completion fires: undo the WaitGroup adds and release the reserved
-			// frontier slots (else the per-queue frontiers wedge, M1).
+			// frontier slots (else the per-queue frontiers wedge).
 			for range subs {
 				wg.Done()
 			}
@@ -4014,12 +4005,12 @@ func (b *StorageBroker) fanoutSharedSync(sdw sharedDurableWriter, message *proto
 	return nil
 }
 
-// PublishMessageTx is the transactional (SQ-8) sibling of PublishMessage. It
+// PublishMessageTx is the transactional sibling of PublishMessage. It
 // performs identical routing and delivery-tag assignment, but writes the message
 // to the supplied transactional storage view (txnStore) instead of the live
-// broker storage, and DEFERS making the message visible to consumers.
+// broker storage, and defers making the message visible to consumers.
 //
-// The tag is reserved on the per-queue contiguous frontier at STAGE TIME via
+// The tag is reserved on the per-queue contiguous frontier at stage time via
 // FrontierReserve (minting inside the callback, same as PublishMessage). This
 // closes the transient-vs-tx visibility race: a concurrent non-tx publish's
 // FrontierComplete can never advance head past this still-pending tag, so the
@@ -4044,16 +4035,16 @@ func (b *StorageBroker) PublishMessageTx(txnStore interfaces.Storage, exchangeNa
 		}
 		return nil, err
 	}
-	// §11 (R11): check_internal_exchange runs at publish time in tx and
+	// check_internal_exchange runs at publish time in tx and
 	// non-tx mode alike; the server also pre-checks via ValidatePublishTarget
-	// before buffering (spec §11.2).
+	// before buffering.
 	if exchange.Internal {
 		return nil, semErr("cannot publish to internal "+exchangeRS(exchangeName), ErrExchangeInternal)
 	}
 
 	// Same pooled-scratch routing as PublishMessage. The deferred visibility
-	// closures below capture only the QueueState and message ID — never
-	// rs.queues — so releasing the scratch on return is safe.
+	// closures below capture only the QueueState and message ID, never
+	// rs.queues, so releasing the scratch on return is safe.
 	rs := acquireRouteScratch()
 	defer releaseRouteScratch(rs)
 	if err := b.routeMessage(exchange, routingKey, message, rs); err != nil {
@@ -4068,10 +4059,10 @@ func (b *StorageBroker) PublishMessageTx(txnStore interfaces.Storage, exchangeNa
 		return nil, nil
 	}
 
-	// W4 SQ-9: stamp the durable TTL anchor for a VALID per-message expiration
-	// HERE, in PublishMessageTx, which the tx manager runs at COMMIT time (it
+	// stamp the durable TTL anchor for a valid per-message expiration
+	// here, in PublishMessageTx, which the tx manager runs at commit time (it
 	// buffers publish operations and executes them inside ExecuteAtomic). Stamping
-	// before txnStore.StoreMessage — NOT in the post-commit visibility closure —
+	// before txnStore.StoreMessage, not in the post-commit visibility closure,
 	// means the anchor is part of the durable WAL write, so a durable tx+TTL
 	// message recovers with its deadline intact and still expires. The stamp
 	// instant is the commit instant (PublishMessageTx runs at commit), so a
@@ -4102,7 +4093,7 @@ func (b *StorageBroker) PublishMessageTx(txnStore interfaces.Storage, exchangeNa
 			return nil, fmt.Errorf("queue '%s' closed during backpressure wait: %w", queueName, ErrQueueClosed)
 		}
 
-		// W4 SQ-9 + SQ-11: one shared Policy() load for this target — used by the
+		// + one shared Policy() load for this target, used by the
 		// TTL anchor stamp (below) and the deferred max-length accounting closure.
 		p := queueState.Policy()
 
@@ -4111,9 +4102,9 @@ func (b *StorageBroker) PublishMessageTx(txnStore interfaces.Storage, exchangeNa
 		// pattern as PublishMessage). The tag stays pending on the frontier
 		// until the deferred closure calls FrontierComplete after commit/abort.
 		//
-		// §7.4 (D7): reject-publish admission applies in tx too. A refused copy
-		// is DROPPED (RabbitMQ silently drops a non-confirm reject-publish
-		// publish) — the tx proceeds with its other operations; no reserved
+		// reject-publish admission applies in tx too. A refused copy
+		// is dropped (RabbitMQ silently drops a non-confirm reject-publish
+		// publish) and the tx proceeds with its other operations; no reserved
 		// slot and no deferred closure are produced for the dropped copy.
 		rejectPublish := p != nil && p.Overflow == OverflowRejectPublish &&
 			(p.HasMaxLength || p.HasMaxLengthBytes)
@@ -4134,7 +4125,7 @@ func (b *StorageBroker) PublishMessageTx(txnStore interfaces.Storage, exchangeNa
 			message.DeliveryTag = msgID
 			storeMsg = message
 		} else {
-			// Same FANOUT INVARIANT as PublishMessage: deep-copy the Headers map
+			// Same fanout invariant as PublishMessage: deep-copy the Headers map
 			// for tail deliveries so queue copies never share a map pointer.
 			msgCopy := *message
 			msgCopy.DeliveryTag = msgID
@@ -4148,9 +4139,9 @@ func (b *StorageBroker) PublishMessageTx(txnStore interfaces.Storage, exchangeNa
 			storeMsg = &msgCopy
 		}
 
-		// W4 SQ-9: stamp the TTL anchor for a queue-level x-message-ttl target that
+		// stamp the TTL anchor for a queue-level x-message-ttl target that
 		// carried no per-message expiration, per copy. Like the top-of-function
-		// stamp this runs at commit time and BEFORE the durable stage below, so the
+		// stamp this runs at commit time and before the durable stage below, so the
 		// anchor is persisted.
 		if storeMsg.EnqueueUnixMilli == 0 && p != nil && p.HasMessageTTL {
 			storeMsg.EnqueueUnixMilli = b.ttlNowMillis()
@@ -4166,7 +4157,7 @@ func (b *StorageBroker) PublishMessageTx(txnStore interfaces.Storage, exchangeNa
 		// commit, FrontierComplete(tag, true) makes the message visible (head
 		// advances, waiting incremented). On abort, FrontierComplete(tag, false)
 		// releases the frontier slot (head advances past the tag, never counted
-		// ready) so the consumer gap-skips it — no strand, no leak.
+		// ready) so the consumer gap-skips it: no strand, no leak.
 		qs := queueState
 		id := msgID
 		qn := queueName
@@ -4175,8 +4166,8 @@ func (b *StorageBroker) PublishMessageTx(txnStore interfaces.Storage, exchangeNa
 		reservedCopy := rejectPublish
 		deferred = append(deferred, func(commit bool) {
 			qs.FrontierComplete(id, commit)
-			// A RESERVED copy's bytes were transferred into readyBytes by the
-			// frontier pop; only an unreserved copy adds them here (§7).
+			// A reserved copy's bytes were transferred into readyBytes by the
+			// frontier pop; only an unreserved copy adds them here.
 			if commit && pol != nil && !reservedCopy {
 				addReadyBytesOnEnqueue(qs, pol, bodyLen)
 				if pol.Overflow == OverflowDropHead && (pol.HasMaxLength || pol.HasMaxLengthBytes) {
@@ -4191,7 +4182,7 @@ func (b *StorageBroker) PublishMessageTx(txnStore interfaces.Storage, exchangeNa
 
 // directDedupMapThreshold is the binding count above which the direct
 // no-e2e fast path switches from slices.Contains dedup (O(n²), map-free) to
-// the pooled scratch map (O(n), zero-alloc after warm-up). §14.
+// the pooled scratch map (O(n), zero-alloc after warm-up)..
 const directDedupMapThreshold = 8
 
 // routeScratch holds per-publish routing state. Instances are pooled so the
@@ -4201,7 +4192,7 @@ const directDedupMapThreshold = 8
 // Ownership contract (race safety without locks): a scratch obtained from
 // acquireRouteScratch is owned exclusively by the calling goroutine until
 // releaseRouteScratch returns it to the pool. Neither the scratch nor its
-// queues slice may be retained, returned, or shared past the release — copy
+// queues slice may be retained, returned, or shared past the release; copy
 // anything that must outlive the publish (see findTargetQueues).
 type routeScratch struct {
 	// queues accumulates target queue names in routing order.
@@ -4242,7 +4233,7 @@ func (rs *routeScratch) resetMaps() {
 // queues that should receive a message published to exchange with routingKey
 // and stores them in rs.queues (resetting any previous contents). It is
 // shared by PublishMessage and PublishMessageTx, and is the re-entry point
-// for future dead-letter-exchange routing (SQ-10).
+// for future dead-letter-exchange routing.
 //
 // Routing is read-only and lock-free. Two allocation fast paths cover the
 // overwhelmingly common cases without touching the dedup/visited maps:
@@ -4252,8 +4243,8 @@ func (rs *routeScratch) resetMaps() {
 //     the exchange's bindings, deduplicated by scanning the (small) result
 //     slice instead of a map.
 //
-// Fanout, topic, and headers exchanges — and any exchange with
-// exchange-to-exchange bindings — use the recursive map-based path
+// Fanout, topic, and headers exchanges, and any exchange with
+// exchange-to-exchange bindings, use the recursive map-based path
 // (collectTargetQueues), which preserves cycle protection and dedup semantics.
 func (b *StorageBroker) routeMessage(exchange *protocol.Exchange, routingKey string, message *protocol.Message, rs *routeScratch) error {
 	rs.queues = rs.queues[:0]
@@ -4282,7 +4273,7 @@ func (b *StorageBroker) routeMessage(exchange *protocol.Exchange, routingKey str
 			if err != nil {
 				return fmt.Errorf("failed to get exchange bindings: %w", err)
 			}
-			// WS-D §14: the small case stays map-free (preserving the
+			// the small case stays map-free (preserving the
 			// no-e2e zero-alloc pin); past the threshold dedup goes O(n)
 			// through the pooled scratch map instead of O(n²) slices.Contains.
 			if len(bindings) <= directDedupMapThreshold {
@@ -4431,12 +4422,12 @@ func (b *StorageBroker) collectTargetQueues(exchange *protocol.Exchange, routing
 
 // Helper methods for routing
 
-// matchHeaders implements RabbitMQ's headers-exchange match (R9,
+// matchHeaders implements RabbitMQ's headers-exchange match (
 // rabbit_exchange_type_headers.erl): every x-* binding key is skipped except
-// under the *-with-x modes; a void (nil) binding value is a PRESENCE check
-// (D5); typed values compare with headerValueMatches (integer widths equal,
+// under the *-with-x modes; a void (nil) binding value is a presence check;
+// typed values compare with headerValueMatches (integer widths equal,
 // integer vs float not, longstr ≡ binary by bytes). match_all([]) = true,
-// match_any([]) = false — a nil/empty binding therefore matches every
+// match_any([]) = false, so a nil/empty binding matches every
 // message. x-match itself is validated at bind time (validateHeadersBinding).
 func (b *StorageBroker) matchHeaders(bindingArgs map[string]interface{}, messageHeaders map[string]interface{}) bool {
 	return MatchHeaders(bindingArgs, messageHeaders)
@@ -4469,7 +4460,7 @@ func MatchHeaders(bindingArgs map[string]interface{}, messageHeaders map[string]
 }
 
 // ValidateHeadersBinding implements RabbitMQ's validate_binding for a headers
-// exchange (R9): x-match must be absent or a longstr naming one of the four
+// exchange: x-match must be absent or a longstr naming one of the four
 // modes; anything else is binding_invalid (406).
 func ValidateHeadersBinding(args map[string]interface{}) error {
 	v, present := args["x-match"]
@@ -4544,15 +4535,14 @@ func (b *StorageBroker) GetQueueConsumerCount(queueName string) int {
 	return 0
 }
 
-// GetQueueReadyCount returns the number of READY messages in a queue — published
-// and requeued messages that are available for delivery, EXCLUDING messages that
+// GetQueueReadyCount returns the number of ready messages in a queue (published
+// and requeued messages that are available for delivery), excluding messages that
 // are delivered-but-unacked (inflight). This is RabbitMQ's queue.declare-ok
 // message_count semantics. Used to populate queue.declare-ok /
 // queue.declare-passive-ok (the protocol.Queue.MessageCount runtime counter is
-// never maintained, so reading it always yielded 0 — a wire-fidelity bug caught
-// by the W7 conformance suite).
+// never maintained, so reading it would always yield 0).
 //
-// The storage ring count (basic.get's source) is deliberately NOT used here: the
+// The storage ring count (basic.get's source) is deliberately not used here: the
 // ring still holds inflight-unacked messages until they are acked, so it counts
 // ready+unacked and over-reports vs RabbitMQ. QueueState.waiting is decremented
 // on ClaimInflight and re-incremented on Requeue, so WaitingCount is the true
@@ -4587,7 +4577,7 @@ func (b *StorageBroker) GetQueueDepthHighWater(queueName string) uint64 {
 //
 // Identities, not tags: the caller (queue.delete's consumer-cancel notification)
 // has to find each consumer's channel across every open connection, and a bare
-// tag does not identify one — the same tag may legitimately be in use on other
+// tag does not identify one: the same tag may legitimately be in use on other
 // channels, so a tag-keyed search cancels whichever consumer it happens to find
 // first. The wire tag to put in the basic.cancel is read off the consumer that
 // the identity resolves to.
@@ -4666,10 +4656,10 @@ func (b *StorageBroker) AcknowledgeMessage(consumerID string, deliveryTag uint64
 	if multiple {
 		// Enumerate the consumer's authoritative unacked set (the AckCursor's
 		// unacked map, gate-bounded so this is O(prefetch), not O(queue)) and
-		// route every tag <= deliveryTag through settle(). Each settle win IS the
+		// route every tag <= deliveryTag through settle(). Each settle win is the
 		// one gate-credit release for that tag, so the total release equals the
-		// number of tags actually settled — never a separately-computed count
-		// that can skew from the acquired credits (design §3). Stale or
+		// number of tags actually settled, never a separately-computed count
+		// that can skew from the acquired credits. Stale or
 		// already-settled tags lose the LoadAndDelete and are skipped with no
 		// release. The enumeration is a complete-at-ack-time superset: OnDeliver
 		// runs before the channel send, and deliveries to one consumer are FIFO,
@@ -4736,7 +4726,7 @@ func (b *StorageBroker) NacknowledgeMessage(consumerID string, deliveryTag uint6
 
 	if multiple {
 		// Enumerate-and-settle over the consumer's authoritative unacked set,
-		// mirroring multi-ack (design §3): every tag <= deliveryTag is claimed
+		// mirroring multi-ack: every tag <= deliveryTag is claimed
 		// via settle() (its LoadAndDelete win is the one gate-credit release),
 		// then requeued or discarded. No separately-computed release count.
 		tags, _ := b.storage.GetUnackedTags(state.queueName, consumerID)
@@ -4801,19 +4791,19 @@ func (b *StorageBroker) RebuildDeliveryIndex(deliveryTag uint64, consumerID stri
 //     head starts at maxTag+1 so the range is claimable without parking.
 //
 // Called by the recovery manager after loading recovered messages into the
-// ring/WAL (via LoadMessageFromRecovery), BEFORE any consumer is registered
+// ring/WAL (via LoadMessageFromRecovery), before any consumer is registered
 // or any new Publish. Gaps inside [minTag, maxTag] (tags acked before
 // restart) are skipped at delivery time via the GetMessage-not-found path
 // in deliverMessage.
 //
-// If the queue has no recovered messages, callers should pass (0, 0) — tail
+// If the queue has no recovered messages, callers should pass (0, 0): tail
 // and head stay at 0 and consumers park until the first Publish.
 func (b *StorageBroker) RecoverQueue(queueName string, minTag, maxTag, count uint64) {
 	queueState := b.getOrCreateQueueState(queueName)
 
-	// SQ-11: reconstruct the ready-bytes counter for a durable queue that
+	// reconstruct the ready-bytes counter for a durable queue that
 	// enforces x-max-length-bytes so the byte limit is enforced correctly after
-	// a restart. Queue metadata (and thus the policy) is recovered BEFORE
+	// a restart. Queue metadata (and thus the policy) is recovered before
 	// messages (recovery steps 3 then 5), so the policy is already attached.
 	// One-time, cold, and only for byte-limited queues; gaps (tags acked before
 	// restart) return not-found and are skipped. Compute the count before
@@ -4821,7 +4811,7 @@ func (b *StorageBroker) RecoverQueue(queueName string, minTag, maxTag, count uin
 	if p := queueState.Policy(); p != nil && p.HasMaxLengthBytes && count > 0 {
 		var total int64
 		for tag := minTag; tag <= maxTag; tag++ {
-			// A PEEK, NOT A DELIVERY: this is a byte-accounting
+			// A peek, not a delivery: this is a byte-accounting
 			// reconstruction over the recovered range, not a hand-off to a
 			// consumer, so it must not admit anything into the hot cache.
 			if msg, err := b.storage.GetMessage(queueName, tag); err == nil && msg != nil {
@@ -4838,8 +4828,8 @@ func (b *StorageBroker) RecoverQueue(queueName string, minTag, maxTag, count uin
 // GetMessageForGet attempts to synchronously retrieve the next message from a
 // queue for a basic.get operation. If no message is available, returns
 // (nil, 0, 0, nil). When noAck is false, the delivery is tracked for
-// ack/nack/reject using an empty consumer identity ("") in the deliveryIndex
-// — basic.get has no consumer, so it owns no Consumer.ID.
+// ack/nack/reject using an empty consumer identity ("") in the deliveryIndex:
+// basic.get has no consumer, so it owns no Consumer.ID.
 // Returns the message, its delivery tag, the remaining message count, and any
 // error.
 func (b *StorageBroker) GetMessageForGet(queueName string, noAck bool) (*protocol.Message, uint64, uint32, error) {
@@ -4847,10 +4837,10 @@ func (b *StorageBroker) GetMessageForGet(queueName string, noAck bool) (*protoco
 }
 
 // GetMessageForGetOwned is GetMessageForGet with an owning server connection
-// ID (WS-B): manual-ack get deliveries are tagged with their owner so
+// ID: manual-ack get deliveries are tagged with their owner so
 // connection close requeues only its own gets (RequeueGetDeliveries), never
 // another connection's. An empty connID leaves the delivery owner-less
-// (legacy/test path — owner-less deliveries are never requeued on close).
+// (legacy/test path: owner-less deliveries are never requeued on close).
 func (b *StorageBroker) GetMessageForGetOwned(queueName string, noAck bool, connID string) (*protocol.Message, uint64, uint32, error) {
 	_, err := b.storage.GetQueue(queueName)
 	if err != nil {
@@ -4862,7 +4852,7 @@ func (b *StorageBroker) GetMessageForGetOwned(queueName string, noAck bool, conn
 
 	queueState := b.getOrCreateQueueState(queueName)
 
-	// W4 SQ-9: load the policy once (shared by the x-expires idle-clock reset and
+	// load the policy once (shared by the x-expires idle-clock reset and
 	// the TTL head-check below). A basic.get is queue "use", so it resets the
 	// x-expires idle timer.
 	p := queueState.Policy()
@@ -4886,7 +4876,7 @@ func (b *StorageBroker) GetMessageForGetOwned(queueName string, noAck bool, conn
 			return nil, 0, 0, err
 		}
 		if message != nil {
-			// W4 SQ-9: drop an expired requeued message instead of returning it;
+			// drop an expired requeued message instead of returning it;
 			// fall through to the tail cursor for the next candidate.
 			if entry.retryExpiry || message.EnqueueUnixMilli != 0 && messageExpired(message, p, b.ttlNowMillis()) {
 				if err := b.dropExpiredOnGet(queueState, queueName, message, tag, p); err != nil {
@@ -4920,7 +4910,7 @@ func (b *StorageBroker) GetMessageForGetOwned(queueName string, noAck bool, conn
 				queueState.GapSkipAdvance(tag)
 				continue
 			}
-			// W4 SQ-9 delivery-time (basic.get) TTL head-check: dead-letter
+			// delivery-time (basic.get) TTL head-check: dead-letter
 			// (reason=expired) or drop an expired message rather than returning
 			// it, then keep walking the cursor. Depth accounting is gated on the
 			// ring-delete win (see dropExpiredOnGet), reconciling with the reaper.
@@ -4939,8 +4929,8 @@ func (b *StorageBroker) GetMessageForGetOwned(queueName string, noAck bool, conn
 		return nil, 0, 0, nil
 	}
 
-	// basic.get-ok message-count is RabbitMQ's "messages remaining": the READY
-	// depth EXCLUDING the message being returned. It is symmetric with the
+	// basic.get-ok message-count is RabbitMQ's "messages remaining": the ready
+	// depth excluding the message being returned. It is symmetric with the
 	// queue.declare-ok ready-count (GetQueueReadyCount == WaitingCount); the
 	// storage ring count would include delivered-but-unacked messages and
 	// over-report. The selected message is still counted in `waiting` here
@@ -4952,7 +4942,7 @@ func (b *StorageBroker) GetMessageForGetOwned(queueName string, noAck bool, conn
 
 	if !noAck {
 		queueState.ClaimInflight(tag)
-		// SQ-11 max-length: claimed message left the ready set. Reuses the shared
+		// max-length: claimed message left the ready set. Reuses the shared
 		// Policy() load `p` from the top of GetMessageForGet.
 		subReadyBytesOnClaim(queueState, p, len(message.Body))
 		b.deliveryIndex.Store(tag, "")
@@ -4971,19 +4961,19 @@ func (b *StorageBroker) GetMessageForGetOwned(queueName string, noAck bool, conn
 			BodyBytes:   bodyBytes,
 		})
 	} else {
-		// No-ack basic.get is an implicit ack (§4): the message must be settled
-		// HERE, mirroring the push no-ack settle branch. Remove it from storage and
+		// No-ack basic.get is an implicit ack: the message must be settled
+		// here, mirroring the push no-ack settle branch. Remove it from storage and
 		// account queue depth, gated on winning the ring removal so it reconciles
-		// with the SQ-9 reaper (a consumer-less TTL queue's reaper can target the
+		// with the TTL reaper (a consumer-less TTL queue's reaper can target the
 		// same tag, exactly like the head-check drop paths). On a win the message is
-		// already removed by deleteIfPresent, so we only settle the counters —
+		// already removed by deleteIfPresent, so we only settle the counters:
 		// ClaimInflight (waiting-1, inflight+1) + subReadyBytesOnClaim + AckAdvance
-		// (inflight-1) — matching how the reaper/head-check remove-then-account. On
+		// (inflight-1), matching how the reaper/head-check remove-then-account. On
 		// a loss the reaper already removed and accounted the tag, or the tag was
-		// absent, so we advance the
-		// depth frontier without touching the counters (GapSkipAdvance). Without
-		// this branch a no-ack basic.get leaked the message (durable redelivery
-		// after restart) and drifted both `waiting` and `readyBytes` upward.
+		// absent, so we advance the depth frontier without touching the counters
+		// (GapSkipAdvance). Without this branch a no-ack basic.get would leak the
+		// message (durable redelivery after restart) and drift both `waiting` and
+		// `readyBytes` upward.
 		if b.deleteIfPresent(queueName, tag) {
 			queueState.ClaimInflight(tag)
 			subReadyBytesOnClaim(queueState, p, len(message.Body))
@@ -4999,36 +4989,36 @@ func (b *StorageBroker) GetMessageForGetOwned(queueName string, noAck bool, conn
 // PurgeQueue removes all waiting messages from a queue while keeping the
 // queue itself and its bindings intact. Returns the number of messages purged.
 //
-// It resolves the queue name to an incarnation EXACTLY ONCE and hands that
-// incarnation to purgeIncarnation. HEAD resolved the name three times over
-// (storage ring lookup, then queueStates lookup) with nothing serializing them,
-// so a concurrent delete+redeclare could apply the ring purge to one
-// incarnation and the cursor reset to its successor — stranding the
+// It resolves the queue name to an incarnation exactly once and hands that
+// incarnation to purgeIncarnation. Resolving the name several times
+// (storage ring lookup, then queueStates lookup) with nothing serializing the
+// lookups would let a concurrent delete+redeclare apply the ring purge to one
+// incarnation and the cursor reset to its successor, stranding the
 // successor's already-confirmed durable messages as undispatchable while they
 // sat intact on disk.
 func (b *StorageBroker) PurgeQueue(name string) (int, error) {
 	return b.purgeIncarnation(name, b.getOrCreateQueueState(name))
 }
 
-// purgeIncarnation applies a purge to the ONE incarnation it is handed,
-// removing READY messages ONLY (WS-D §4, RabbitMQ parity). A message is ready
+// purgeIncarnation applies a purge to the one incarnation it is handed,
+// removing ready messages only (RabbitMQ parity). A message is ready
 // iff it is (a) in the requeue ring or (b) an unclaimed tag in [tail, head);
-// both sets are popped through the SAME claim mechanisms consumers use
+// both sets are popped through the same claim mechanisms consumers use
 // (requeueMu snapshot / tail CAS), so an in-flight (delivered-unacked) tag is
 // never touched: its body survives for a later requeue, `inflight` stays
 // correct for AckAdvance, and spilled ready messages are WAL-acked through the
-// §8 cold path (they no longer resurrect on restart, D-NEW-3). purge-ok's
-// message-count is the number of READY messages removed.
+// cold path (they do not resurrect on restart). purge-ok's
+// message-count is the number of ready messages removed.
 //
 // Concurrency: consumers' Claim/tryPopRequeue and drop-head's PopOldestReady
 // arbitrate with purge on the same CAS and mutex, so each tag has exactly one
-// owner; the TTL reaper's deleteIfPresent and §8 arbitration ensure exactly
+// owner; the TTL reaper's deleteIfPresent arbitration ensure exactly
 // one of {reaper, purge} decrements depth per tag. No new lock is taken:
-// maxLenMu is not needed because purge only LOWERS waiting/readyBytes, which
+// maxLenMu is not needed because purge only lowers waiting/readyBytes, which
 // can never cause a reject-publish overshoot. Cost is O(ready) per purge.
 //
-// DELIBERATE BEHAVIOUR CHANGE (documented, was :3977-4003): ring residents
-// that are neither ready nor in-flight (the B-2 out-of-band leak) are no
+// Deliberate behaviour change (documented): ring residents
+// that are neither ready nor in-flight (the out-of-band leak) are no
 // longer swept by purge. storage.PurgeQueue is still used by
 // deleteQueueIncarnation, unchanged.
 func (b *StorageBroker) purgeIncarnation(name string, qs *QueueState) (int, error) {
@@ -5080,7 +5070,7 @@ func (b *StorageBroker) purgeIncarnation(name string, qs *QueueState) (int, erro
 func (b *StorageBroker) purgeOne(qs *QueueState, name string, tag uint64, p *QueuePolicy) bool {
 	var bodyLen int
 	if p != nil && p.HasMaxLengthBytes {
-		// A PEEK, NOT A DELIVERY: the message is being PURGED, so the read
+		// A peek, not a delivery: the message is being purged, so the read
 		// must not admit it into the hot cache.
 		m, err := b.storage.GetMessage(name, tag)
 		if err != nil || m == nil {
@@ -5089,7 +5079,7 @@ func (b *StorageBroker) purgeOne(qs *QueueState, name string, tag uint64, p *Que
 		}
 		bodyLen = len(m.Body)
 	}
-	if !b.deleteIfPresent(name, tag) { // §8 semantics: true iff THIS call removed a present message
+	if !b.deleteIfPresent(name, tag) { // true iff THIS call removed a present message
 		qs.GapSkipAdvance(tag) // gap tag, or the reaper won the race
 		return false
 	}
@@ -5100,8 +5090,8 @@ func (b *StorageBroker) purgeOne(qs *QueueState, name string, tag uint64, p *Que
 }
 
 // QueueCounters reports (ready, inflight, pending) for name without creating
-// any state — a test-only hook (spec §17). pending is the §7 reject-publish
-// reservation count (0 until that lands).
+// any state; it is a test-only hook. pending is the reject-publish
+// reservation count.
 func (b *StorageBroker) QueueCounters(name string) (ready, inflight, pending int64) {
 	if qv, ok := b.queueStates.Load(name); ok {
 		qs := qv.(*QueueState)
@@ -5114,7 +5104,7 @@ func (b *StorageBroker) QueueCounters(name string) (ready, inflight, pending int
 // (identified by an empty consumer identity in the deliveryIndex).
 func (b *StorageBroker) AcknowledgeGetDelivery(deliveryTag uint64) error {
 	// Unconditional first: tags are msgIDs and are reused across requeue, so a
-	// stale owner must never survive a settle attempt (WS-B §10.2).
+	// stale owner must never survive a settle attempt.
 	b.getDeliveryOwners.Delete(deliveryTag)
 	if _, loaded := b.deliveryIndex.LoadAndDelete(deliveryTag); !loaded {
 		return nil
@@ -5137,7 +5127,7 @@ func (b *StorageBroker) AcknowledgeGetDelivery(deliveryTag uint64) error {
 // RejectGetDelivery handles rejection of a basic.get delivery.
 func (b *StorageBroker) RejectGetDelivery(deliveryTag uint64, requeue bool) error {
 	// Unconditional first: tags are msgIDs and are reused across requeue, so a
-	// stale owner must never survive a settle attempt (WS-B §10.2).
+	// stale owner must never survive a settle attempt.
 	b.getDeliveryOwners.Delete(deliveryTag)
 	if _, loaded := b.deliveryIndex.LoadAndDelete(deliveryTag); !loaded {
 		return nil
@@ -5153,7 +5143,7 @@ func (b *StorageBroker) RejectGetDelivery(deliveryTag uint64, requeue bool) erro
 
 	if requeue {
 		b.storage.DeletePendingAck(queueName, deliveryTag)
-		// SQ-11: restore ready bytes when the queue enforces x-max-length-bytes.
+		// restore ready bytes when the queue enforces x-max-length-bytes.
 		b.restoreReadyBytesOnRequeue(queueState, queueName, deliveryTag)
 		queueState.Requeue(deliveryTag)
 		return nil
@@ -5197,10 +5187,9 @@ func (b *StorageBroker) RequeueAllForConsumer(consumerID string) error {
 }
 
 // RequeueGetDeliveries requeues the in-flight basic.get deliveries owned by
-// connID (connection close). Owner-less deliveries are never touched (WS-B
-// §10: the old RequeueAllGetDeliveries requeued EVERY connection's gets, so
-// another client's later ack became a no-op and the message was delivered
-// twice).
+// connID (connection close). Owner-less deliveries are never touched: requeuing
+// every connection's gets would make another client's later ack a no-op and
+// deliver the message twice.
 func (b *StorageBroker) RequeueGetDeliveries(connID string) {
 	if connID == "" {
 		return
@@ -5223,7 +5212,7 @@ func (b *StorageBroker) RequeueGetDeliveries(connID string) {
 
 		queueState := b.getOrCreateQueueState(queueName)
 		b.storage.DeletePendingAck(queueName, deliveryTag)
-		// SQ-11: restore ready bytes when the queue enforces x-max-length-bytes.
+		// restore ready bytes when the queue enforces x-max-length-bytes.
 		b.restoreReadyBytesOnRequeue(queueState, queueName, deliveryTag)
 		queueState.Requeue(deliveryTag)
 

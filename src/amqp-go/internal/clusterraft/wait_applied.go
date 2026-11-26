@@ -24,6 +24,17 @@ func (g *Group) WaitApplied(ctx context.Context, predicate func(Machine) (bool, 
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	return g.waitAppliedLocked(ctx, func(machine Machine) (bool, func(), error) {
+		ready, err := predicate(machine)
+		return ready || err != nil, nil, err
+	})
+}
+
+// waitAppliedLocked runs step under g.mu after every applied change until it
+// reports done. A step that returns a non-nil wait function asks to be run
+// again after that function returns; the function runs with g.mu released.
+// The caller holds g.mu on entry and still holds it on return.
+func (g *Group) waitAppliedLocked(ctx context.Context, step func(Machine) (done bool, wait func(), err error)) error {
 	if err := g.stopped(); err != nil {
 		return err
 	}
@@ -54,9 +65,15 @@ func (g *Group) WaitApplied(ctx context.Context, predicate func(Machine) (bool, 
 		if status.RaftState != raft.StateLeader || status.GetTerm() != term {
 			return ErrLeadershipLost
 		}
-		ready, err := predicate(g.cfg.Machine)
-		if ready || err != nil {
+		done, wait, err := step(g.cfg.Machine)
+		if done || err != nil {
 			return err
+		}
+		if wait != nil {
+			g.mu.Unlock()
+			wait()
+			g.mu.Lock()
+			continue
 		}
 		if g.appliedWait == nil {
 			g.appliedWait = &appliedWaitSignal{changed: make(chan struct{}), index: g.applied, term: term}

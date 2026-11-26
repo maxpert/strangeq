@@ -40,9 +40,9 @@ func (a *StorageBrokerAdapter) UnbindQueue(queueName, exchangeName, routingKey s
 	return a.broker.UnbindQueue(queueName, exchangeName, routingKey)
 }
 
-// UnbindQueueWithArguments is the argument-aware queue.unbind (WS-A WI-2):
+// UnbindQueueWithArguments is the argument-aware queue.unbind:
 // AMQP 0-9-1 binding identity includes the arguments table, so only the
-// binding whose arguments match is removed. It is NOT part of UnifiedBroker —
+// binding whose arguments match is removed. It is NOT part of UnifiedBroker,
 // handleQueueUnbind discovers it (on any broker implementation) through the
 // optional-interface assertion, so custom brokers get argument-aware unbind
 // without a concrete *StorageBrokerAdapter type-assert.
@@ -76,7 +76,7 @@ func (a *StorageBrokerAdapter) PublishMessageAsyncConfirm(exchangeName, routingK
 }
 
 // PublishMessageTx routes a transactional publish through the atomic storage
-// staging view (SQ-8), returning deferred visibility actions to run post-commit.
+// staging view, returning deferred visibility actions to run post-commit.
 func (a *StorageBrokerAdapter) PublishMessageTx(txnStore interfaces.Storage, exchangeName, routingKey string, message *protocol.Message) ([]func(bool), error) {
 	return a.broker.PublishMessageTx(txnStore, exchangeName, routingKey, message)
 }

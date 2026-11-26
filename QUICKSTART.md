@@ -1,18 +1,17 @@
 # Quick Start
 
-The examples below use a local broker with authentication disabled. Stop the
-broker with Ctrl-C when finished. For a network-facing deployment, configure
-[TLS](docs/TLS.md) and [authentication and authorization](docs/AUTHORIZATION.md)
-before allowing remote clients.
+The examples below run a local broker with authentication off. Stop it with
+Ctrl-C. Before you let remote clients in, set up [TLS](docs/TLS.md) and
+[authentication and authorization](docs/AUTHORIZATION.md).
 
 ## Installation
 
-### Pre-built Binary
+### Pre-built binary
 
-Download the archive and its `.sha256` file for your OS and architecture.
-Release filenames use `darwin` for macOS. Set `archive` to the filename
-you downloaded. This example uses Linux on ARM64.
-[Release binaries](https://github.com/maxpert/strangeq/releases)
+Download the archive and its `.sha256` file for your OS and architecture from
+[the releases page](https://github.com/maxpert/strangeq/releases). Archives are
+named `amqp-server-<version>-<os>-<arch>.tar.gz`, and macOS builds use `darwin`.
+Set `archive` to the file you downloaded. This example is Linux on ARM64.
 
 ```bash
 archive=amqp-server-0.15.0-linux-arm64.tar.gz
@@ -20,14 +19,13 @@ sha256sum -c "$archive.sha256" && tar -xzf "$archive" &&
   cd "${archive%.tar.gz}" && ./amqp-server --version
 ```
 
-On macOS, use `shasum -a 256 -c` in place of `sha256sum -c`. Run the
-binary from its directory as `./amqp-server`, or put it on your `PATH`
-to use the commands below as written.
+On macOS, use `shasum -a 256 -c` instead of `sha256sum -c`. Run the binary from
+its directory as `./amqp-server`, or put it on your `PATH` to use the commands
+below as written.
 
-### From Source
+### From source
 
-Install the Go version declared in [go.mod](src/amqp-go/go.mod) or later.
-Check out the branch or tag you intend to build before running `go build`.
+You need the Go version declared in [go.mod](src/amqp-go/go.mod) or later.
 
 ```bash
 git clone https://github.com/maxpert/strangeq.git
@@ -36,48 +34,86 @@ go build -o amqp-server ./cmd/amqp-server
 sudo mv amqp-server /usr/local/bin/
 ```
 
-Run the built binary as described above. See the
-[clustering guide](docs/CLUSTERING.md#availability) for builds that support
-distributed queues.
+Releases can lag behind the source. Build from source to get features that
+haven't shipped in a release yet, including the Raft journal engine described
+below.
 
-## Start Server
+## Start the server
 
 ```bash
-# Defaults: persistent storage at ./data, listening on 127.0.0.1:5672,
-# authentication off
+# Defaults: data in ./data, listening on 127.0.0.1:5672, authentication off
 amqp-server
 
-# Generate example config
+# Write a full config file with every default, then start with it
 amqp-server --generate-config config.yaml
-
-# Run with config file
 amqp-server --config config.yaml
 
-# With TLS on the same default port (5672); create certificates first
-# See docs/TLS.md for a complete setup on the standard TLS port, 5671.
+# TLS on the default port (5672). Create certificates first.
+# docs/TLS.md covers a full setup on the standard TLS port, 5671.
 amqp-server --tls --tls-cert cert.pem --tls-key key.pem
 
-# With telemetry (Prometheus metrics and /health); pprof is off by default
+# Prometheus metrics and /health on 127.0.0.1:9419 (pprof stays off)
 amqp-server --config config.yaml --enable-telemetry
 ```
 
-### Environment Variables
+Run `amqp-server -h` for every flag.
 
-Environment variables apply with or without `--config`, in the form
-`AMQP_<SECTION>_<KEY>` (keys may use underscores). Precedence is
-defaults → file → environment → explicitly set flags.
+### Pick a storage engine
+
+A plain `amqp-server` start uses the standalone engine. It has the widest AMQP
+feature set: transactions, exclusive and auto-delete queues, TTL, max-length
+and exchange-to-exchange bindings.
+
+The Raft journal engine is the one that clusters, and it's the engine behind
+the [published benchmarks](docs/BENCHMARKS.md). Turn it on for a single node
+with `cluster.local: true` and a fresh data directory. You can add peers to that
+node later. It supports fewer AMQP features today, so check
+[the clustering guide](docs/CLUSTERING.md) for the list before you switch.
+
+```yaml
+storage:
+  path: ./raft-data
+  durability: process
+cluster:
+  local: true
+```
+
+`storage.durability` sets what a publisher confirm survives:
+
+- `barrier` (the default) survives a process kill and an OS crash.
+- `flush` also survives power loss on macOS. On Linux it behaves like `barrier`,
+  which already syncs to the drive.
+- `process` survives a process kill while the OS keeps running. It's only
+  allowed with `cluster.local: true`. Adding peers later switches that node to
+  full durability for good.
+- `none` doesn't wait for the disk at all. A process kill can lose confirmed
+  messages. Standalone only; the Raft journal treats it as `barrier`.
+
+The two engines use different data formats. Existing standalone data isn't
+imported into the Raft engine.
+
+### Environment variables
+
+`AMQP_<SECTION>_<KEY>` variables apply with or without `--config`. Keys may use
+underscores. Precedence is defaults, then the config file, then environment
+variables, then flags you pass explicitly.
 
 ```bash
-AMQP_NETWORK_PORT=15672 amqp-server --config config.yaml
+AMQP_NETWORK_ADDRESS=127.0.0.1:5673 AMQP_NETWORK_PORT=5673 amqp-server --config config.yaml
 AMQP_NETWORK_ADDRESS=0.0.0.0:5672 amqp-server
 AMQP_STORAGE_PATH=/var/lib/amqp amqp-server
 AMQP_SERVER_LOGLEVEL=debug amqp-server
 ```
 
-Enabling `security.authenticationenabled` also requires a readable auth file.
-see [the authorization guide](docs/AUTHORIZATION.md#auth-file-format).
+A generated config sets both `network.address` and `network.port`, so change both
+to move the listener. The broker refuses to start when their ports disagree.
 
-## Test Connection
+Binding `0.0.0.0` with authentication off lets anyone on the network publish,
+consume and purge. The broker logs a warning at startup when you do this.
+Turning on `security.authenticationenabled` also needs a readable auth file. See
+[the auth file format](docs/AUTHORIZATION.md#auth-file-format).
+
+## Test the connection
 
 ### Python
 
@@ -88,19 +124,10 @@ pip install pika
 ```python
 import pika
 
-connection = pika.BlockingConnection(
-    pika.ConnectionParameters('localhost')
-)
+connection = pika.BlockingConnection(pika.ConnectionParameters('localhost'))
 channel = connection.channel()
-
 channel.queue_declare(queue='hello', durable=False)
-
-channel.basic_publish(
-    exchange='',
-    routing_key='hello',
-    body='Hello World!'
-)
-
+channel.basic_publish(exchange='', routing_key='hello', body='Hello World!')
 print(" [x] Sent 'Hello World!'")
 connection.close()
 ```
@@ -119,7 +146,6 @@ async function main() {
     const channel = await connection.createConfirmChannel();
 
     await channel.assertQueue('hello', { durable: false });
-
     channel.sendToQueue('hello', Buffer.from('Hello World!'));
     await channel.waitForConfirms();
     console.log(" [x] Sent 'Hello World!'");
@@ -132,8 +158,8 @@ main().catch(console.error);
 
 ### Go
 
-In a new directory, initialize a module and install the client, then save the
-example as `main.go` and run `go run .`:
+In a new directory, create a module and add the client. Save the example as
+`main.go` and run `go run .`.
 
 ```bash
 go mod init example.com/strangeq-hello
@@ -145,6 +171,7 @@ package main
 
 import (
     "log"
+
     amqp "github.com/rabbitmq/amqp091-go"
 )
 
@@ -178,13 +205,14 @@ func main() {
 }
 ```
 
-See [CLIENT_EXAMPLES.md](CLIENT_EXAMPLES.md) for consumers, exchanges, and advanced patterns.
+[CLIENT_EXAMPLES.md](CLIENT_EXAMPLES.md) has consumers, exchanges and RPC.
 
 ## Configuration
 
-See [config.sample.yaml](src/amqp-go/config.sample.yaml) for the configuration
-reference. Paths such as `storage.path` are relative to the working directory
-where you start the broker, not the config file location.
+[config.sample.yaml](src/amqp-go/config.sample.yaml) documents each key.
+`amqp-server --generate-config` writes the full set, including the `cluster`
+section. Relative paths such as `storage.path` resolve from the directory you
+start the broker in, not from the config file's location.
 
 ```yaml
 network:
@@ -197,28 +225,30 @@ server:
   loglevel: info
 ```
 
-Omitted keys keep their defaults, so a short file is valid.
+Keys you leave out keep their defaults, so a short file like this is valid.
 
-## Production Deployment
+## Production deployment
 
 Follow the [systemd guide](deployment/systemd/README.md) to create the service
-account, install configuration and credentials, and start the service. Copying
-the unit alone is insufficient. The shipped systemd config enables password
-authentication but requires you to add TLS before using it on an untrusted network.
+account, install config and credentials, and start the service. Copying the unit
+file alone isn't enough. The shipped systemd config turns on password
+authentication and listens on all interfaces. Add TLS before you use it on a
+network you don't trust.
 
 ## Troubleshooting
 
-### Port Already in Use
+### Port already in use
 
 ```bash
 sudo lsof -i :5672
-AMQP_NETWORK_PORT=5673 amqp-server --config config.yaml
+AMQP_NETWORK_ADDRESS=127.0.0.1:5673 AMQP_NETWORK_PORT=5673 amqp-server --config config.yaml
 ```
 
-### Connection Refused
+### Connection refused
 
-- Check that the broker is running and listening on the host and port used by the client.
-- Inspect the terminal or service journal for startup errors. To increase detail,
-  set `server.loglevel: debug` and restart the broker.
-- Match the client URL scheme to the listener: `amqp://` for plaintext and
-  `amqps://` for TLS.
+- Check that the broker is running and listening on the host and port the
+  client uses. The default bind is loopback only.
+- Read the terminal or service journal for startup errors. For more detail, set
+  `server.loglevel: debug` and restart.
+- Match the URL scheme to the listener: `amqp://` for plaintext, `amqps://` for
+  TLS.

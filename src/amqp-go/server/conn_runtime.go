@@ -9,7 +9,7 @@ import (
 	"github.com/maxpert/amqp-go/protocol"
 )
 
-// handshakeSlot is one unit of the pre-auth pending-handshake budget (§2).
+// handshakeSlot is one unit of the pre-auth pending-handshake budget.
 // Release is idempotent: the slot is returned exactly once, either when
 // connection.open-ok has been sent or when handleConnection exits, whichever
 // comes first.
@@ -26,14 +26,14 @@ func (h *handshakeSlot) release() {
 }
 
 // connRuntime holds all server-side per-connection state that cannot live on
-// protocol.Connection (which may only be extended in the FrameQueue region —
-// WS-A owns the rest of protocol/). One connRuntime exists per accepted
+// protocol.Connection (which may only be extended in the FrameQueue region).
+// One connRuntime exists per accepted
 // connection from handleConnection until finishConnection.
 type connRuntime struct {
 	conn *protocol.Connection
 	slot *handshakeSlot
 
-	wg                 sync.WaitGroup // every per-connection goroutine (§13)
+	wg                 sync.WaitGroup // every per-connection goroutine
 	deliveryForwarders sync.WaitGroup // joined before draining the delivery fan-in
 	torndown           chan struct{}  // closed by finishConnection after cleanupConnection returns
 
@@ -41,18 +41,30 @@ type connRuntime struct {
 	connClosing           atomic.Bool // server sent connection.close, awaiting close-ok
 	closeHandshakeStarted atomic.Bool // either side started the connection close handshake
 	closeTimer            atomic.Pointer[time.Timer]
+	// closeRequested is closed once either side asks to close the connection
+	// (the reader saw a client connection.close, or the server sent one). A
+	// publish waiting for shard room selects on it: the processor is the only
+	// goroutine that answers the close, so it must not wait the close out.
+	closeRequested     chan struct{}
+	closeRequestedOnce sync.Once
+	// channelAborts holds, per channel id, a channel the reader closes when it
+	// sees that channel's channel.close: a burst waiting for shard room on it
+	// stops, so the close queued behind it can be answered. Only the reader
+	// closes or resets an entry, so a close seen before the waiter exists is
+	// still seen by it.
+	channelAborts sync.Map // uint16 → chan struct{}
 	// closeCauseRecorded is the once-guard for amqp_connections_closed_by_cause:
 	// the first close site to win records the cause; every later site (and a
-	// second cause) is silent (spec 06 §3.5).
+	// second cause) is silent.
 	closeCauseRecorded atomic.Bool
 
 	closingChannels sync.Map     // uint16 → struct{}: server sent channel.close, awaiting close-ok/close
 	closingCount    atomic.Int32 // fast-path gate: 0 ⇒ no channel is closing
 
-	liveGoroutines atomic.Int32 // test observability (§13)
+	liveGoroutines atomic.Int32 // test observability
 
-	// leaseCtx bounds a reader's blocking publish-lease Reserve (WS-I Phase
-	// B): leaseCancel is called by writeLocked's error path, by connection
+	// leaseCtx bounds a reader's blocking publish-lease Reserve:
+	// leaseCancel is called by writeLocked's error path, by connection
 	// teardown step 3, and by finishConnection, so a dead connection never
 	// leaves its reader parked in the limiter.
 	leaseCtx    context.Context
@@ -111,9 +123,48 @@ func (rt *connRuntime) clearChannelClosing(id uint16) {
 	}
 }
 
+func (rt *connRuntime) requestClose() { rt.closeRequestedOnce.Do(func() { close(rt.closeRequested) }) }
+
+func (rt *connRuntime) channelAbort(id uint16) chan struct{} {
+	c, _ := rt.channelAborts.LoadOrStore(id, make(chan struct{}))
+	return c.(chan struct{})
+}
+
+// abortChannel ends any wait for room on channel id. Reader goroutine only.
+func (rt *connRuntime) abortChannel(id uint16) {
+	c := rt.channelAbort(id)
+	select {
+	case <-c:
+	default:
+		close(c)
+	}
+}
+
+// resetChannelAbort forgets an earlier close of channel id once the client
+// opens it again. Reader goroutine only.
+func (rt *connRuntime) resetChannelAbort(id uint16) { rt.channelAborts.Delete(id) }
+
+// channelAbortSignal returns the channel that closes when conn's channel id is
+// asked to close, or nil (never ready) for a connection without a runtime.
+func (s *Server) channelAbortSignal(conn *protocol.Connection, id uint16) <-chan struct{} {
+	if rt, ok := s.runtimes.Load(conn); ok {
+		return rt.(*connRuntime).channelAbort(id)
+	}
+	return nil
+}
+
+// closeSignal returns the channel that closes when conn is asked to close, or
+// nil (never ready) for a connection without a runtime.
+func (s *Server) closeSignal(conn *protocol.Connection) <-chan struct{} {
+	if rt, ok := s.runtimes.Load(conn); ok {
+		return rt.(*connRuntime).closeRequested
+	}
+	return nil
+}
+
 // newConnRuntime creates and registers the runtime for c (handleConnection path).
 func (s *Server) newConnRuntime(c *protocol.Connection, slot *handshakeSlot) *connRuntime {
-	rt := &connRuntime{conn: c, slot: slot, torndown: make(chan struct{})}
+	rt := &connRuntime{conn: c, slot: slot, torndown: make(chan struct{}), closeRequested: make(chan struct{})}
 	rt.leaseCtx, rt.leaseCancel = context.WithCancel(context.Background())
 	s.runtimes.Store(c, rt)
 	return rt
@@ -132,7 +183,7 @@ func (s *Server) runtimeFor(c *protocol.Connection) *connRuntime {
 }
 
 func newBareConnRuntime(c *protocol.Connection) *connRuntime {
-	rt := &connRuntime{conn: c, torndown: make(chan struct{})}
+	rt := &connRuntime{conn: c, torndown: make(chan struct{}), closeRequested: make(chan struct{})}
 	rt.leaseCtx, rt.leaseCancel = context.WithCancel(context.Background())
 	return rt
 }

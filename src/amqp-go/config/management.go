@@ -11,8 +11,8 @@ import (
 // IsLoopbackManagementAddress reports whether addr denotes a loopback bind.
 // The empty string is loopback (the DefaultConfig value is "127.0.0.1", but a
 // zero-value caller that omits it must still be safe). "localhost" is
-// accepted as loopback; every other hostname is NOT — a hostname can resolve
-// to a non-loopback address, and the gate must fail closed (SEC-002/111).
+// accepted as loopback; every other hostname is NOT; a hostname can resolve
+// to a non-loopback address, and the gate must fail closed.
 func IsLoopbackManagementAddress(addr string) bool {
 	switch strings.ToLower(strings.TrimSpace(addr)) {
 	case "", "localhost":
@@ -25,7 +25,7 @@ func IsLoopbackManagementAddress(addr string) bool {
 	return ip.IsLoopback()
 }
 
-// validateManagement enforces the startup refusal matrix of spec mgmt-01 §2.
+// validateManagement enforces the startup refusal matrix.
 // It is a no-op when management is disabled: a bad management.* block on a
 // disabled surface must not stop the broker from booting.
 func (c *AMQPConfig) validateManagement() error {
@@ -45,7 +45,7 @@ func (c *AMQPConfig) validateManagement() error {
 	switch mode {
 	case ManagementAuthenticationInherit:
 		// inherit + broker auth disabled requires an explicit opt-in AND a
-		// loopback bind (AUTH-002/040).
+		// loopback bind.
 		if !c.Security.AuthenticationEnabled {
 			if !m.AllowUnauthenticated {
 				return fmt.Errorf("management.authentication is \"inherit\" but broker authentication is disabled; set management.allow_unauthenticated: true (and bind loopback) to serve unauthenticated on the loopback interface")
@@ -55,7 +55,7 @@ func (c *AMQPConfig) validateManagement() error {
 			}
 		}
 	case ManagementAuthenticationBasic:
-		// The hash must be a real bcrypt hash (AUTH-003). Cost parsing is the
+		// The hash must be a real bcrypt hash. Cost parsing is the
 		// cheap structural check: it rejects a plaintext password or a stray
 		// empty string before any credential is accepted.
 		if m.Basic.PasswordHash == "" {
@@ -65,7 +65,7 @@ func (c *AMQPConfig) validateManagement() error {
 			return fmt.Errorf("management.basic.password_hash is not a valid bcrypt hash: %v", err)
 		}
 	case ManagementAuthenticationNone:
-		// "none" is loopback-only (SEC-111).
+		// "none" is loopback-only.
 		if !IsLoopbackManagementAddress(m.Address) {
 			return fmt.Errorf("management.authentication is \"none\" but management.address %q is not loopback; unauthenticated management must bind loopback", m.Address)
 		}
@@ -73,7 +73,7 @@ func (c *AMQPConfig) validateManagement() error {
 		return fmt.Errorf("invalid management.authentication %q: allowed values are %q, %q, %q", m.Authentication, ManagementAuthenticationInherit, ManagementAuthenticationBasic, ManagementAuthenticationNone)
 	}
 
-	// Trusted proxies must parse as CIDRs/IPs (SEC-112). A malformed entry is a
+	// Trusted proxies must parse as CIDRs/IPs. A malformed entry is a
 	// startup error, never a silent no-op: an operator who wrote a proxy list
 	// expects it to be honoured.
 	//
@@ -123,11 +123,11 @@ func (c *AMQPConfig) validateManagement() error {
 		if m.TLS.CertFile == "" || m.TLS.KeyFile == "" {
 			return fmt.Errorf("management.tls.enabled requires management.tls.cert_file and management.tls.key_file")
 		}
-		// mTLS is refused until a certificate->identity mapping exists (OQ-015):
+		// mTLS is refused until a certificate->identity mapping exists:
 		// accepting a CA file and then trusting the peer without mapping it to
-		// a user is exactly the insecure default the spec forbids.
+		// a user is exactly the insecure default.
 		if m.TLS.CAFile != "" {
-			return fmt.Errorf("management.tls.ca_file (mutual TLS) is not supported: no certificate-to-identity mapping exists yet (OQ-015)")
+			return fmt.Errorf("management.tls.ca_file (mutual TLS) is not supported: no certificate-to-identity mapping exists yet")
 		}
 	}
 
@@ -137,7 +137,7 @@ func (c *AMQPConfig) validateManagement() error {
 				return fmt.Errorf("management.cors.allowed_origins entries must be non-empty")
 			}
 			if origin == "*" {
-				return fmt.Errorf("management.cors.allowed_origins cannot contain \"*\": wildcard origins with credentials are forbidden (SEC-094)")
+				return fmt.Errorf("management.cors.allowed_origins cannot contain \"*\": wildcard origins with credentials are forbidden")
 			}
 		}
 	}
@@ -164,7 +164,7 @@ func parseCIDROrAddr(entry string) error {
 }
 
 // ManagementSecurityWarnings returns the operator-facing warnings the
-// management surface must log at startup (SEC-110/AUTH-042/OPS-022). It never
+// management surface must log at startup. It never
 // includes a secret.
 func (c *AMQPConfig) ManagementSecurityWarnings() []string {
 	m := c.Management
@@ -181,24 +181,24 @@ func (c *AMQPConfig) ManagementSecurityWarnings() []string {
 	}
 	switch m.Authentication {
 	case ManagementAuthenticationNone:
-		out = append(out, "SECURITY WARNING: management.authentication is \"none\": the management API is served unauthenticated on the loopback interface (SEC-111)")
+		out = append(out, "SECURITY WARNING: management.authentication is \"none\": the management API is served unauthenticated on the loopback interface")
 	case ManagementAuthenticationBasic:
 		if m.Basic.Admin {
-			out = append(out, "SECURITY WARNING: management.basic.admin is true: the single basic-auth principal has administrator-equivalent capabilities (AUTH-042)")
+			out = append(out, "SECURITY WARNING: management.basic.admin is true: the single basic-auth principal has administrator-equivalent capabilities")
 		}
 		if m.Basic.Username == "" {
 			out = append(out, "SECURITY WARNING: management.authentication is \"basic\" but management.basic.username is empty")
 		}
 	default:
 		if m.AllowUnauthenticated {
-			out = append(out, "SECURITY WARNING: management.allow_unauthenticated is true: unauthenticated loopback reads are enabled (AUTH-041)")
+			out = append(out, "SECURITY WARNING: management.allow_unauthenticated is true: unauthenticated loopback reads are enabled")
 		}
 	}
 	if m.AllowUnauthenticatedMutations {
-		out = append(out, "SECURITY WARNING: management.allow_unauthenticated_mutations is true: unauthenticated loopback clients may mutate topology (AUTH-041)")
+		out = append(out, "SECURITY WARNING: management.allow_unauthenticated_mutations is true: unauthenticated loopback clients may mutate topology")
 	}
 	if m.AllowConnectionClose {
-		out = append(out, "SECURITY WARNING: management.allow_connection_close is true (AUTH-015)")
+		out = append(out, "SECURITY WARNING: management.allow_connection_close is true")
 	}
 	return out
 }

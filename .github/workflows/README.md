@@ -15,21 +15,24 @@ Mondays. It is configured separately from the workflows.
 
 ## Local checks
 
-From the repository root:
+CI runs the whole race-enabled suite. Locally, test the packages your change
+touches instead. From the repository root:
 
 ```sh
 cd src/amqp-go
-go test -race -timeout 25m ./...
-go build ./cmd/amqp-server
+go build ./...
+go vet ./server/...          # the packages you changed
+go test -race ./server/...   # the packages you changed
 ```
 
-See [Contributing](../../CONTRIBUTING.md) for formatting, package checks, and
-development setup. The workflows pin Go 1.27.3.
+See [Contributing](../../CONTRIBUTING.md) for formatting and development setup.
+The workflows pin Go 1.27.3, the same version as `src/amqp-go/go.mod`.
 
 ## Troubleshooting
 
 For build failures, inspect the failing job's log and reproduce its command from
-`src/amqp-go`. The full race-enabled test suite can take several minutes.
+`src/amqp-go`. The full race-enabled suite has a 25-minute timeout in CI, so
+reproduce only the failing package or test (`go test -race -run TestName ./pkg/`).
 
 For missing release assets, confirm the run used a `v*` tag push or a release
 event, then inspect both the build jobs and the Create Release Assets job in

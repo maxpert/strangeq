@@ -6,7 +6,7 @@ import (
 	"sync/atomic"
 )
 
-// WS-I Phase B lease-leak controls for PutPendingMessage. A PendingMessage
+// Lease-leak controls for PutPendingMessage. A PendingMessage
 // returned to the pool while still carrying a lease would silently strand the
 // leased bytes (the budget is never recovered), so PutPendingMessage asserts
 // Lease == nil: under the test-armed panic flag it panics; in production it
@@ -14,12 +14,12 @@ import (
 // so budget is never lost.
 var leaseLeakPanicForTest atomic.Bool
 
-// leaseLeakReporter stores func() — the production leak counter increment.
+// leaseLeakReporter stores a func() that increments the production leak counter.
 var leaseLeakReporter atomic.Value
 
 // SetLeaseLeakPanicForTest arms (true) or disarms the PutPendingMessage
 // lease-leak panic. Armed by the server and broker TestMain so a leaked lease
-// fails the test that leaked it. TEST-ONLY.
+// fails the test that leaked it. Test only.
 func SetLeaseLeakPanicForTest(v bool) { leaseLeakPanicForTest.Store(v) }
 
 // SetLeaseLeakReporter installs the production leak-report callback (invoked
@@ -261,15 +261,15 @@ func GetPendingMessage() *PendingMessage {
 
 // PutPendingMessage returns a PendingMessage to the pool.
 //
-// INVARIANT: Message.Body aliases pendingMsg.Body (zero-copy assignment in
+// Invariant: Message.Body aliases pendingMsg.Body (zero-copy assignment in
 // processCompleteMessage). The broker retains that alias after PublishMessage
-// stores the message. Therefore PutPendingMessage MUST NOT recycle the backing
-// []byte — it MUST only nil the Body reference so the pool Get yields a clean
+// stores the message. Therefore PutPendingMessage must not recycle the backing
+// []byte; it must only nil the Body reference so the pool Get yields a clean
 // struct. Recycling the slice storage here would corrupt every stored delivery
 // body on the next pool Get. The same rule applies to Header (aliased via
-// ContentHeader), Method, and Channel — nil references only, never reuse.
+// ContentHeader), Method, and Channel: nil references only, never reuse.
 func PutPendingMessage(m *PendingMessage) {
-	// WS-I Phase B: the lease MUST already be aborted or transferred (zero
+	// The lease must already be aborted or transferred (zero
 	// token). Returning a leased PendingMessage to the pool would strand the
 	// leased bytes forever: under the test-armed flag this panics; in
 	// production the lease is aborted and the leak reported so budget is
@@ -303,10 +303,10 @@ func GetContentHeader() *ContentHeader {
 
 // PutContentHeader returns a ContentHeader to the pool.
 //
-// INVARIANT: Message.Headers aliases ContentHeader.Headers (zero-copy
+// Invariant: Message.Headers aliases ContentHeader.Headers (zero-copy
 // assignment in processCompleteMessage). The broker retains that alias after
-// PublishMessage stores the message. Therefore PutContentHeader MUST NOT
-// recycle the backing map — it MUST zero the struct via *h = ContentHeader{}
+// PublishMessage stores the message. Therefore PutContentHeader must not
+// recycle the backing map; it must zero the struct via *h = ContentHeader{}
 // so the pool Get yields a clean struct. Recycling the map storage here would
 // corrupt every stored delivery's headers on the next pool Get.
 func PutContentHeader(h *ContentHeader) {

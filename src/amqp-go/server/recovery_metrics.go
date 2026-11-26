@@ -1,16 +1,16 @@
 package server
 
-// recovery_metrics.go — the CLOSED label domains for the spec 06 §3.2–§3.5
+// recovery_metrics.go; the CLOSED label domains for the recovery, publish,
 // broker families. Go cannot restrict string values, so these const blocks are
 // the guard: every recorder call site passes one of these values, and the
 // metrics inventory test pins the family set so a new family cannot appear
 // unnoticed. No value is a queue name, connection id, user name, routing key or
 // exchange name.
 
-// Recovery stages (spec 06 §3.2). These mirror the stage strings recovery
+// Recovery stages. These mirror the stage strings recovery
 // uses in its faults and are the CLOSED metric label domain for
 // amqp_recovery_faults_total{stage} / amqp_recovery_discarded_records_total{stage}.
-// Every recording site passes one of these consts — a string literal here would
+// Every recording site passes one of these consts; a string literal here would
 // silently widen the domain past the guard.
 //
 // The former `recovery` arm is deliberately absent: PerformRecovery classified
@@ -28,25 +28,28 @@ const (
 	RecoveryStageOrdinalAllocator  = "ordinal-allocator"
 )
 
-// Recovery outcomes (spec 06 §3.2), matching interfaces.RecoveryOutcome.String().
+// Recovery outcomes, matching interfaces.RecoveryOutcome.String().
 const (
 	RecoveryOutcomeDegraded = "degraded"
 )
 
-// Publish-refusal reasons (spec 06 §3.4). Unroutable is deliberately absent:
+// Publish-refusal reasons. Unroutable is deliberately absent:
 // amqp_messages_unroutable_total carries that signal.
 const (
 	PublishRefusedMaxLength   = "x_max_length"
 	PublishRefusedQueueClosed = "queue_closed"
+	// PublishRefusedUnresolved counts a publish without confirms whose outcome
+	// was unavailable or unknown, so its message may or may not be stored.
+	PublishRefusedUnresolved = "unresolved"
 )
 
-// Delivery requeue / drop reasons (spec 06 §3.4).
+// Delivery requeue / drop reasons.
 const (
 	DeliveryRequeueWriteError   = "write_error"
 	DeliveryDropConsumerRemoved = "consumer_removed"
 )
 
-// Connection close causes (spec 06 §3.5).
+// Connection close causes.
 const (
 	ConnectionCloseClientEOF        = "client_eof"
 	ConnectionCloseProtocolError    = "protocol_error"
@@ -60,20 +63,20 @@ const (
 	ConnectionCloseLeaseClose       = "lease_close"
 )
 
-// Shutdown results (spec 06 §3.5).
+// Shutdown results.
 const (
 	ShutdownResultClean      = "clean"
 	ShutdownResultForced     = "forced"
 	ShutdownResultIncomplete = "incomplete"
 )
 
-// Resource-alarm resources (spec 06 §3.5).
+// Resource-alarm resources.
 const (
 	AlarmResourceMemory = "memory"
 	AlarmResourceDisk   = "disk"
 )
 
-// Panic components (spec 06 §3.5). The spec's seven names plus "other" for the
+// Panic components. The seven documented names plus "other" for the
 // remaining per-connection goroutine names (ack-processor, confirm-flusher,
 // flow-sender, lease-close, handleConnection); bounding them all to "other"
 // keeps the label domain closed rather than letting goroutine names leak into

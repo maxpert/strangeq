@@ -4,9 +4,9 @@ package main
 //
 // These tests pin what a broker must do with messages it has positively
 // confirmed to a publisher (confirm.select + basic.ack from the server) on a
-// DURABLE queue with DeliveryMode=2, across a restart. They are correctness
-// tests: every assertion is about WHICH messages are delivered, never about
-// how fast (canon rule 9 — a rate belongs in cmd/benchgate).
+// durable queue with DeliveryMode=2, across a restart. They are correctness
+// tests: every assertion is about which messages are delivered, never about
+// how fast (a rate belongs in cmd/benchgate).
 //
 // They drive the real broker over TCP with the rabbitmq/amqp091-go client, so
 // they exercise the shipped publish/confirm/recover/deliver path end to end
@@ -50,7 +50,7 @@ func spillThresholdFor(ec interfaces.EngineConfig) uint64 {
 // on. Above it the broker parks the publisher rather than admitting the record
 // unconditionally.
 //
-// Canon rule 11: this is asserted rather than described in a comment. If the
+// This is asserted rather than described in a comment. If the
 // engine defaults or this test's knobs drift so that the backlog no longer
 // crosses the threshold, the test fails loudly with both numbers instead of
 // passing while testing nothing.
@@ -66,8 +66,8 @@ func requireBacklogCrossesSpillThreshold(t *testing.T, cfg *config.AMQPConfig, b
 	require.Greater(t, uint64(backlog), threshold,
 		"PREMISE BROKEN: the backlog standing at restart (%d) no longer exceeds this "+
 			"engine's depth high-water mark (%d = EngineConfig.MaxQueueBacklog). At or below that "+
-			"threshold this test cannot detect anything. Raise the backlog or lower the knob "+
-			"— do not delete this check.",
+			"threshold this test cannot detect anything. Raise the backlog or lower the knob; "+
+			"do not delete this check.",
 		backlog, threshold)
 
 	t.Logf("PREMISE: backlog=%d > live depth high-water mark=%d (maxqueuebacklog=%d)",
@@ -81,9 +81,9 @@ func requireBacklogCrossesSpillThreshold(t *testing.T, cfg *config.AMQPConfig, b
 // that this test's threshold is genuinely below it.
 //
 // Without this, a config change that stopped honoring EngineConfig.MaxQueueBacklog
-// would leave the lowered-knob tests green, fast, and measuring a regime
-// production no longer has — the exact shape of "a load-bearing premise living
-// in a comment".
+// would leave the lowered-knob tests passing quickly while measuring a regime
+// production no longer has: the shape of "a load-bearing premise living in a
+// comment".
 func requireLoweredKnobsModelProduction(t *testing.T, cfg *config.AMQPConfig) {
 	t.Helper()
 	threshold := spillThresholdFor(cfg.Engine)
@@ -163,7 +163,7 @@ func (b *restartableBroker) stop() {
 }
 
 // restart stops the broker and builds a new one over the same storage
-// directory — the operator-visible operation whose contract these tests pin.
+// directory: the operator-visible operation whose contract these tests pin.
 func (b *restartableBroker) restart() {
 	b.t.Helper()
 	b.stop()
@@ -178,7 +178,7 @@ const restartTestBodySize = 64
 
 // publishConfirmedDurable declares queue as durable, publishes ids [from,to) as
 // persistent messages under confirm.select, and fails unless every one of them
-// is POSITIVELY confirmed. An unconfirmed or nacked publish is not a promise the
+// is positively confirmed. An unconfirmed or nacked publish is not a promise the
 // broker made, so it must never reach the assertion phase of a data-loss test.
 func publishConfirmedDurable(t *testing.T, uri, queue string, from, to int) {
 	t.Helper()
@@ -267,8 +267,8 @@ func drainIDs(t *testing.T, uri, queue string, want int, autoAck bool, idle, har
 			}
 			id, convErr := strconv.Atoi(d.MessageId)
 			require.NoError(t, convErr,
-				"every message this suite publishes carries an integer MessageId; got %q "+
-					"— the fixture is not delivering what it published", d.MessageId)
+				"every message this suite publishes carries an integer MessageId; got %q; "+
+					"the fixture is not delivering what it published", d.MessageId)
 			seen[id] = true
 			if !autoAck {
 				require.NoError(t, d.Ack(false), "acking delivery of id %d", id)
@@ -292,13 +292,13 @@ func drainIDs(t *testing.T, uri, queue string, want int, autoAck bool, idle, har
 // requireQueueSettlesEmpty establishes, as an asserted fact rather than a hope,
 // that a queue really is empty and everything in it really was acknowledged.
 //
-// It is needed because acknowledgements are NOT processed on the frame path:
+// It is needed because acknowledgements are not processed on the frame path:
 // Server.processAckFrame hands them to a separate ackProcessor goroutine, so
 // nothing a client can send on any channel orders itself after the application
 // of a preceding basic.ack. A test that acked N deliveries and immediately
-// stopped the broker could therefore leave the last ack unprocessed — and a
-// CORRECT broker would then legitimately redeliver that one message, failing
-// the redelivery test for a reason that is not the defect. Polling until
+// stopped the broker could therefore leave the last ack unprocessed, and a
+// correct broker would then legitimately redeliver that one message, failing
+// the redelivery test for a reason unrelated to what it checks. Polling until
 // basic.get reports the queue empty several times running is the only sound
 // way to observe that the acks landed.
 //
@@ -356,89 +356,89 @@ func missingIDs(seen map[int]bool, n int) (missing int, firstMissing int) {
 }
 
 // loweredSpillEngine shrinks the depth high-water mark so that the boundary
-// under test — the point at which the broker parks the publisher — is crossed
-// by a few hundred messages instead of the 52,428 a default broker needs.
+// under test (the point at which the broker parks the publisher) is crossed by
+// a few hundred messages instead of the 52,428 a default broker needs.
 //
-// This is a scale model, not a different defect: the threshold is resolved by
+// This is a scale model, not a different scenario: the threshold is resolved by
 // the same expression in the same function for both settings, and
 // requireLoweredKnobsModelProduction asserts at runtime that the shipped
 // default still resolves through that same expression and is still larger.
 //
-// The full-size reproduction is TestDurableRestart_FullScaleAtShippedDefaults
-// and it loses messages identically (delivered == threshold exactly, first
-// missing index == threshold exactly, at both settings). It is kept out of the
-// CI gate not because it is slow in absolute terms — measured at 19.5s under
-// -race, and 17.6s under -race at GOMAXPROCS=2, i.e. it is IO-bound and barely
-// cares about core count — but because it adds ~14% to the root package's
-// runtime for a defect this test already detects with the identical signature,
-// and because that runtime is set by the runner's fsync throughput, which is
-// the one input nobody controls on shared CI hardware.
+// The full-size run is TestDurableRestart_FullScaleAtShippedDefaults. A broker
+// that loses messages loses them identically at both sizes (delivered ==
+// threshold exactly, first missing index == threshold exactly). The full-size
+// run stays out of the CI gate. It takes about 19.5s under -race (17.6s at
+// GOMAXPROCS=2, so it is io-bound and barely cares about core count), which
+// adds about 14% to the root package's runtime for a defect this test already
+// detects with the identical signature. Its runtime is also set by the runner's
+// fsync throughput, which nobody controls on shared CI hardware.
 func loweredSpillEngine(cfg *config.AMQPConfig) {
 	cfg.Engine.MaxQueueBacklog = 256 // the retired 1024 x 25 / 100
 }
 
 // ---------------------------------------------------------------------------
-// C-1: confirmed durable messages must survive a restart
+// Confirmed durable messages must survive a restart
 // ---------------------------------------------------------------------------
 
-const c1Backlog = 400
+const confirmedBacklog = 400
 
 // TestDurableRestart_EveryConfirmedMessageIsDeliveredAfterRestart is the
-// primary C-1 assertion.
+// primary assertion.
 //
 // Contract: a message the broker positively confirmed to a publisher, sent
 // with DeliveryMode=2 to a durable queue, must be delivered to a consumer after
 // the broker restarts. Not "most of them", and not "the ones that happened to
 // fit in memory".
 //
-// On the unfixed tree the broker delivers exactly `spill threshold` messages
-// and silently discards the rest: recovery counts every WAL record and widens
-// the queue's tag range to cover them, but LoadMessageFromRecovery returns nil
-// for every record past the threshold, so the tags are claimable and
-// unreadable, and deliverMessage answers a read failure with
-// releaseGate + GapSkipAdvance — no delivery, no nack, no log, no metric.
+// The failure this guards against is a broker that delivers exactly `spill
+// threshold` messages and silently discards the rest: recovery would count
+// every WAL record and widen the queue's tag range to cover them, but
+// LoadMessageFromRecovery would return nil for every record past the
+// threshold, so the tags would be claimable and unreadable, and deliverMessage
+// would answer a read failure with releaseGate + GapSkipAdvance: no delivery,
+// no nack, no log, no metric.
 func TestDurableRestart_EveryConfirmedMessageIsDeliveredAfterRestart(t *testing.T) {
 	b := newRestartableBroker(t, loweredSpillEngine)
 	requireLoweredKnobsModelProduction(t, b.srv.Config)
-	requireBacklogCrossesSpillThreshold(t, b.srv.Config, c1Backlog)
+	requireBacklogCrossesSpillThreshold(t, b.srv.Config, confirmedBacklog)
 
-	const queue = "c1.confirmed.durable"
-	publishConfirmedDurable(t, b.uri, queue, 0, c1Backlog)
+	const queue = "restart.confirmed.durable"
+	publishConfirmedDurable(t, b.uri, queue, 0, confirmedBacklog)
 
 	b.restart()
 
-	seen := drainIDs(t, b.uri, queue, c1Backlog, true, 5*time.Second, 2*time.Minute)
-	missing, firstMissing := missingIDs(seen, c1Backlog)
+	seen := drainIDs(t, b.uri, queue, confirmedBacklog, true, 5*time.Second, 2*time.Minute)
+	missing, firstMissing := missingIDs(seen, confirmedBacklog)
 	t.Logf("RESULT: published+confirmed=%d delivered_after_restart=%d MISSING=%d first_missing_index=%d",
-		c1Backlog, len(seen), missing, firstMissing)
+		confirmedBacklog, len(seen), missing, firstMissing)
 
 	require.Zero(t, missing,
 		"DATA LOSS: %d of %d confirmed durable messages were never delivered after restart "+
-			"(lowest missing publish index %d)", missing, c1Backlog, firstMissing)
+			"(lowest missing publish index %d)", missing, confirmedBacklog, firstMissing)
 }
 
-// TestDurableRestart_NoRestartControl is the A/B control that makes the test
-// above attributable, and the active-fixture check that keeps it from passing
-// vacuously: identical config, identical volume, identical drain — only the
+// TestDurableRestart_NoRestartControl is the control that makes the test above
+// attributable, and the active-fixture check that keeps it from passing
+// vacuously: identical config, identical volume, identical drain, only the
 // restart removed. If this ever fails, the fixture is broken and no conclusion
 // may be drawn from its sibling.
 func TestDurableRestart_NoRestartControl(t *testing.T) {
 	b := newRestartableBroker(t, loweredSpillEngine)
 	requireLoweredKnobsModelProduction(t, b.srv.Config)
-	requireBacklogCrossesSpillThreshold(t, b.srv.Config, c1Backlog)
+	requireBacklogCrossesSpillThreshold(t, b.srv.Config, confirmedBacklog)
 
-	const queue = "c1.control.norestart"
-	publishConfirmedDurable(t, b.uri, queue, 0, c1Backlog)
+	const queue = "restart.control.norestart"
+	publishConfirmedDurable(t, b.uri, queue, 0, confirmedBacklog)
 
-	seen := drainIDs(t, b.uri, queue, c1Backlog, true, 5*time.Second, 2*time.Minute)
-	missing, firstMissing := missingIDs(seen, c1Backlog)
+	seen := drainIDs(t, b.uri, queue, confirmedBacklog, true, 5*time.Second, 2*time.Minute)
+	missing, firstMissing := missingIDs(seen, confirmedBacklog)
 	t.Logf("CONTROL (no restart): published+confirmed=%d delivered=%d MISSING=%d first_missing_index=%d",
-		c1Backlog, len(seen), missing, firstMissing)
+		confirmedBacklog, len(seen), missing, firstMissing)
 
 	require.Zero(t, missing,
 		"CONTROL FAILED: %d of %d confirmed durable messages were lost WITHOUT a restart. "+
 			"The restart is then not the variable under test and the sibling test proves nothing",
-		missing, c1Backlog)
+		missing, confirmedBacklog)
 }
 
 // TestDurableRestart_BelowSpillThresholdControl is the second control: the
@@ -455,7 +455,7 @@ func TestDurableRestart_BelowSpillThresholdControl(t *testing.T) {
 	require.Greater(t, backlog, 0,
 		"PREMISE BROKEN: half the spill threshold (%d) is not a usable backlog", threshold)
 
-	const queue = "c1.control.belowthreshold"
+	const queue = "restart.control.belowthreshold"
 	publishConfirmedDurable(t, b.uri, queue, 0, backlog)
 
 	b.restart()
@@ -479,12 +479,11 @@ const fullScaleRecoveryEnv = "STRANGEQ_FULLSCALE_RECOVERY"
 // config.DefaultConfig() with no knob touched, which requires publishing past
 // the shipped spill threshold of 52,428.
 //
-// It is OPT-IN and is NOT part of the CI gate: set STRANGEQ_FULLSCALE_RECOVERY=1
-// to run it. Measured cost is recorded in .notes/loop-2/step1-tests.md. It
-// exists so that the claim "the lowered-knob test is a scale model of the
-// shipped configuration" stays executable rather than becoming an assertion
-// nobody can re-check — but a skipped test gates nothing, so nothing in this
-// loop may cite it as coverage.
+// It is opt-in and is not part of the CI gate: set STRANGEQ_FULLSCALE_RECOVERY=1
+// to run it. It exists so that the claim "the lowered-knob test is a scale
+// model of the shipped configuration" stays executable rather than becoming an
+// assertion nobody can re-check. A skipped test gates nothing, so don't cite it
+// as coverage.
 func TestDurableRestart_FullScaleAtShippedDefaults(t *testing.T) {
 	if os.Getenv(fullScaleRecoveryEnv) == "" {
 		t.Skipf("opt-in: set %s=1 to run the production-default reproduction "+
@@ -496,7 +495,7 @@ func TestDurableRestart_FullScaleAtShippedDefaults(t *testing.T) {
 	backlog := int(spillThresholdFor(b.srv.Config.Engine)) + 7572
 	requireBacklogCrossesSpillThreshold(t, config.DefaultConfig(), backlog)
 
-	const queue = "c1.fullscale"
+	const queue = "restart.fullscale"
 	publishConfirmedDurable(t, b.uri, queue, 0, backlog)
 
 	b.restart()
@@ -516,85 +515,70 @@ func TestDurableRestart_FullScaleAtShippedDefaults(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 // TestDurableRestart_AcknowledgedMessagesAreNotRedelivered pins that a durable
-// queue which was fully consumed and acknowledged before a restart is EMPTY
+// queue which was fully consumed and acknowledged before a restart is empty
 // after it.
 //
-// Ruling (recorded here because the assertion is the ruling): this is a
-// correctness defect, not a throughput one. AMQP 0-9-1 is at-least-once, and
-// redelivery after a crash is explicitly modelled — the redelivered flag
-// exists for it. What at-least-once covers is the window between a delivery
-// and the durable recording of its acknowledgement. This broker has no such
-// window: the WAL ackBitmap and the segment ackBitmap are never persisted and
-// never rebuilt, so acknowledgement is never made durable at all, and
-// "at least once" degenerates into "again in full after every restart,
-// forever". A durable queue is required to survive a restart (queue.declare
-// durable=true); a queue that comes back holding messages that had been
-// removed from it before the restart has not survived, it has been reverted,
-// and basic.get answers get-ok where the same call answered get-empty one
-// restart earlier. That is protocol-observable state moving backwards, which
-// no consumer can dedupe against because nothing about the replay is bounded.
+// A durable queue that comes back holding messages removed from it before the
+// restart is a correctness problem, not a throughput one. AMQP 0-9-1 is
+// at-least-once, and redelivery after a crash is explicitly modelled (the
+// redelivered flag exists for it). What at-least-once covers is the window
+// between a delivery and the durable recording of its acknowledgement. This
+// broker has no such window: the WAL ackBitmap and the segment ackBitmap are
+// not persisted and not rebuilt at boot, so acknowledgement does not survive
+// a restart, and "at least once" degenerates into "again in full after every
+// restart" for as long as the records are still on disk. A durable queue is required to survive a restart
+// (queue.declare durable=true), and a queue that comes back with removed
+// messages has been reverted, not preserved: basic.get answers get-ok where the
+// same call answered get-empty one restart earlier. That is protocol-observable
+// state moving backwards, which no consumer can dedupe against because
+// nothing about the replay is bounded.
 //
 // The assertion is written at the AMQP level (the queue is empty) rather than
 // at the storage level (RecoverFromWAL returns nothing) deliberately: it is
-// the contract, and it leaves the implementer free to satisfy it by persisting
-// ack state, by applying already-persisted consumer offset checkpoints at
-// boot, or by compaction.
+// the contract, and it leaves the implementation free to satisfy it by
+// persisting ack state, by applying already-persisted consumer offset
+// checkpoints at boot, or by compaction.
 //
-// NOTE for the implementer: storage/wal_recovery_test.go's
-// TestWALRecovery_BasicRecovery currently asserts the OPPOSITE at the storage
-// layer ("Should recover all messages (ACKs not persisted)"). The two are
-// compatible only if the fix records ack durability above RecoverFromWAL. If
-// it does not, that existing test must be re-argued in the loop log against
-// this ruling — not quietly deleted, and not used to weaken this one.
+// storage/wal_recovery_test.go's TestWALRecovery_BasicRecovery currently
+// asserts the opposite at the storage layer ("Should recover all messages (ACKs
+// not persisted)"). The two are compatible only if ack durability is recorded
+// above RecoverFromWAL.
 //
-// ---------------------------------------------------------------------------
-// SKIPPED — the defect is OPEN, not fixed. The ruling above still stands.
-// ---------------------------------------------------------------------------
+// The test is skipped: acknowledgements are not persisted yet, so it fails by
+// design. Its assertion states the intended contract and must not be weakened.
+// Delete the t.Skip, and nothing else, to reproduce.
 //
-// The assertion below is NOT weakened, NOT deleted and NOT to be softened: it
-// is the executable statement of a known-open defect, kept so that whoever
-// closes it inherits a red test rather than a paragraph. Delete the t.Skip and
-// nothing else to reproduce.
+// Current behavior: acknowledgement state is held in memory only. The WAL's
+// ackBitmap and the segment ackBitmap are not written to disk, so after a
+// restart an acknowledged record is delivered again if it is still physically
+// present. Only records whose WAL file was already reclaimed or compacted away
+// (storage/wal_compaction.go) stay gone. A durable queue that was fully
+// consumed and acknowledged, with its records still on disk, comes back full.
 //
-// Defect: acknowledgement is never made durable. The WAL's ackBitmap and the
-// segment ackBitmap are in-memory only, so a durable queue that was fully
-// consumed and acknowledged comes back FULL after a restart, forever, with no
-// bound on the replay.
-//
-// Register item: .notes/loop-2-backlog.md item 18 (Tier 1).
-// Evidence + design constraints: .notes/loop-2/deferred-ack-durability.md.
-//
-// Measured on the tree that withdrew the fix (go test -race -count=1,
-// filter matched 1 test, exit status 1):
+// Today the run reports (go test -race -count=1):
 //
 //	RESULT: 200 acked-before-restart messages redelivered after restart
 //	        (sentinel delivered=true)
-//	--- FAIL: TestDurableRestart_AcknowledgedMessagesAreNotRedelivered (5.31s)
+//	--- FAIL: TestDurableRestart_AcknowledgedMessagesAreNotRedelivered
 //
 // The sentinel arriving is what distinguishes this from a dead fixture: the
 // consume path is live and all 200 settled messages really did come back.
 //
-// Why it is not fixed here: closing it requires attributing each ack to the
-// RECORD it cancels rather than to a delivery-tag value, because tags are
-// re-minted by design. Three build/review cycles of a tag-keyed durable ack
-// snapshot produced four criticals, each invisible to the previous cycle's
-// tests, the mildest of which destroyed 66 of 300 confirmed durable messages
-// and the worst 198 of 200. The bug this test names is bounded and
-// pre-existing; the fixes for it were not. Do not re-attempt without reading
-// deferred-ack-durability.md first.
+// A fix has to attribute each ack to the record it cancels rather than to a
+// delivery-tag value, because tags are re-minted by design. A tag-keyed durable
+// ack snapshot is unsafe: it can destroy confirmed durable messages.
 func TestDurableRestart_AcknowledgedMessagesAreNotRedelivered(t *testing.T) {
-	t.Skip("KNOWN-OPEN DEFECT (loop-2-backlog item 18): acknowledgement is not durable, so a " +
-		"drained durable queue comes back full after every restart. This test is the " +
-		"reproduction and it FAILS on purpose — measured 200/200 settled messages redelivered " +
-		"with the sentinel delivered, so the fixture is live. Delete this t.Skip (and nothing " +
-		"else) to reproduce. Do NOT soften the assertion below: it is the contract. Read " +
-		".notes/loop-2/deferred-ack-durability.md before attempting a fix — a tag-keyed durable " +
-		"ack set was built and withdrawn after three cycles and four criticals, because an ack " +
-		"must be attributed to the record it cancels, not to a re-mintable tag value.")
+	t.Skip("not supported yet: acknowledgements are not persisted, so a drained durable " +
+		"queue whose records are still on disk comes back full after a restart. This test is the " +
+		"reproduction and fails until that is implemented (200/200 settled messages were " +
+		"redelivered, with the sentinel delivered, so the fixture itself is live). Delete this " +
+		"t.Skip (and nothing else) to reproduce. Do not soften the assertion below: it is the " +
+		"contract. Persisting a set of acked delivery tags is not enough, because tags are " +
+		"re-minted; an ack has to be attributed to the record it cancels.")
 
 	b := newRestartableBroker(t, nil) // shipped defaults; no knob is involved
 	const (
-		queue = "c1.acked.redelivery"
+		queue = "restart.acked.redelivery"
 		n     = 200
 	)
 
@@ -613,7 +597,7 @@ func TestDurableRestart_AcknowledgedMessagesAreNotRedelivered(t *testing.T) {
 
 	b.restart()
 
-	// Publish one NEW message after the restart. Its delivery is the active
+	// Publish one new message after the restart. Its delivery is the active
 	// check that the consumer path is live: without it, "nothing arrived" is
 	// indistinguishable from a dead fixture, and this assertion would pass by
 	// construction the day the consume path breaks.

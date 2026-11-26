@@ -15,8 +15,8 @@ import (
 // A directory entry must be durable before anything relies on that file for
 // durability: for a WAL file the reliance point is the first confirm of a
 // record in it, for a segment file it is the first CheckpointBatch == nil
-// that leads to a WAL unlink. Syncing the directory WHEN THE FILE IS CREATED
-// comes before both, so that is where every caller syncs (WS-C C4); the
+// that leads to a WAL unlink. Syncing the directory when the file is created
+// comes before both, so that is where every caller syncs; the
 // post-unlink sync here limits replay work and frees space, it is not a
 // correctness requirement.
 //
@@ -24,19 +24,19 @@ import (
 // "filesystem cannot fsync directories" errno class is mapped to success: a
 // filesystem that rejects directory fsync must not block every WAL roll
 // forever, so syncDirPlatform reports it as errDirSyncUnsupported and this
-// wrapper maps that to nil after logging one WARN (if a logger was ever
+// wrapper maps that to nil after logging one warn (if a logger was ever
 // wired; storage without a logger stays silent).
 func syncDir(dir string) error {
 	return syncDirVia(dir, syncDirPlatform)
 }
 
 // syncDirFence is the crash_model: barrier directory barrier: fsync the
-// directory's metadata to the drive and issue an ORDERING BARRIER instead of
+// directory's metadata to the drive and issue an ordering barrier instead of
 // flushing the drive's whole volatile write cache. It is the dir analogue of
 // barrierSyncFile and is used by every directory site that can fire while the
 // broker is serving traffic (roll, creation, reclaim, compaction, segment,
-// metadata). On a device that rejects the fence it falls back to PLAIN fsync,
-// NEVER to F_FULLFSYNC — a full flush here is the per-roll stall this design
+// metadata). On a device that rejects the fence it falls back to plain fsync,
+// never to F_FULLFSYNC: a full flush here is the per-roll stall this design
 // removes.
 //
 // Like syncDir it routes through the single hookable seam and maps the
@@ -72,7 +72,7 @@ func syncDirVia(dir string, plat func(string) error) error {
 // cannot fsync directories", not "the sync failed".
 var errDirSyncUnsupported = errors.New("directory fsync unsupported by filesystem")
 
-// syncDirUnsupportedWarned guards the one-time WARN above.
+// syncDirUnsupportedWarned guards the one-time warn above.
 var syncDirUnsupportedWarned atomic.Bool
 
 // atomicLogger is an atomically-swappable interfaces.Logger holder: Store is
@@ -100,8 +100,8 @@ var storageWarnLogger atomicLogger
 // mkdirAllDurable creates dir and every missing parent, then makes each
 // created component's directory entry durable by fsyncing its parent,
 // top-down. Boot-path only (WAL dir, shared dir, segments dir). A directory
-// that already exists is left alone — nothing was created, nothing needs
-// syncing.
+// that already exists is left alone (nothing was created, so nothing needs
+// syncing).
 func mkdirAllDurable(dir string) error {
 	// Note which path components are missing, deepest first.
 	var missing []string

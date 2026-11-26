@@ -50,8 +50,8 @@ var (
 )
 
 // Compile-time contract: the telemetry collector is the management surface's
-// metrics sink (mgmt-01 §9). If this stops compiling, the amqp_management_*
-// families silently disappear from /metrics (OPS-001).
+// metrics sink. If this stops compiling, the amqp_management_*
+// families silently disappear from /metrics.
 var _ management.ManagementMetricsSink = (*metrics.Collector)(nil)
 
 // versionString is the one-line --version output.
@@ -289,8 +289,10 @@ func main() {
 		fmt.Printf("Cluster lineage: %s; node ID: %d\n", lineage, nodeID)
 	}
 	serverBuilder := server.NewServerBuilder().WithConfig(cfg)
+	var clusterBroker *server.ClusterBroker
 	if clusterNode != nil {
-		serverBuilder.WithUnifiedBroker(server.NewClusterBroker(clusterNode))
+		clusterBroker = server.NewClusterBroker(clusterNode)
+		serverBuilder.WithUnifiedBroker(clusterBroker)
 	}
 	if collector != nil {
 		serverBuilder = serverBuilder.WithMetrics(collector)
@@ -366,8 +368,8 @@ func main() {
 		})
 	}
 
-	// Management (control-plane) HTTP surface: a SEPARATE listener from
-	// telemetry (SEC-004). It is off by default, loopback by default, and
+	// Management (control-plane) HTTP surface: a separate listener from
+	// telemetry. It is off by default, loopback by default, and
 	// strictly optional; a bind failure is fatal before the broker serves
 	// (the surface is off-box-reachable, so silently skipping it would hide a
 	// misconfiguration).
@@ -381,8 +383,8 @@ func main() {
 				}
 			}
 		}
-		// Register the amqp_management_* families ONLY when the surface is
-		// enabled (OPS-002): with management disabled RegisterManagement is
+		// Register the amqp_management_* families only when the surface is
+		// enabled: with management disabled RegisterManagement is
 		// never called and no family is registered. The compile-time assertion
 		// above guarantees *metrics.Collector is the sink.
 		var mgmtSink management.ManagementMetricsSink
@@ -429,7 +431,7 @@ func main() {
 			log.Fatalf("management: %v", err)
 		}
 		// Attach it so Server.Shutdown stops the control plane before storage
-		// closes (spec mgmt-01 §4).
+		// closes.
 		amqpServer.SetManagement(mgmtServer)
 		base := "http://" + mgmtServer.Addr().String()
 		fmt.Printf("Management API listening on %s\n", base)
@@ -471,6 +473,8 @@ func main() {
 	}
 	fmt.Printf("Log level: %s\n", cfg.Server.LogLevel)
 
+	stopRetentionLog := startJournalRetentionLog(amqpServer.Log, clusterNode, time.Second)
+
 	errCh := make(chan error, 1)
 	go func() { errCh <- amqpServer.Start() }()
 
@@ -510,7 +514,12 @@ func main() {
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 30*time.Second)
 	shutdownErr := shutdownServer(amqpServer, shutdownCtx)
 	cancelShutdown()
+	stopRetentionLog()
 	if clusterNode != nil {
+		if stats, ok := clusterNode.JournalWriteStats(); ok {
+			log.Print(journalWriteStatsLine(stats))
+		}
+		log.Print(consumerDeliveryStatsLine(clusterBroker))
 		shutdownErr = errors.Join(shutdownErr, clusterNode.Close())
 	}
 

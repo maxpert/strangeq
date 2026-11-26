@@ -7,14 +7,12 @@ import (
 	"github.com/maxpert/amqp-go/protocol"
 )
 
-// txm returns the connection-scoped transaction manager view (WS-D D-NEW-1):
+// txm returns the connection-scoped transaction manager view:
 // ForConnection(conn.ID) when the manager supports it, so channel numbers
 // (which AMQP scopes per connection) never collide across connections. It
 // returns nil when there is no manager, and the shared manager when the
-// manager cannot scope (a foreign implementation). WS-B switches the call
-// sites (tx_handlers.go, confirm_handlers.go, channel_handlers.go,
-// server.go, basic_handlers.go's tx checks) from s.TransactionManager to
-// s.txm(conn) on merge — the addendum reserves those files for WS-B.
+// manager cannot scope (a foreign implementation). Call sites use this
+// instead of s.TransactionManager directly.
 func (s *Server) txm(conn *protocol.Connection) interfaces.TransactionManager {
 	if s.TransactionManager == nil {
 		return nil
@@ -28,13 +26,13 @@ func (s *Server) txm(conn *protocol.Connection) interfaces.TransactionManager {
 }
 
 // txBufferSettlement takes the wire tag(s) NOW (RabbitMQ removes from the
-// unacked map at ack time, R14) and registers an undo that re-tracks them on
-// rollback/failed commit (WS-D §6). Returns known=false if wireTag is not
+// unacked map at ack time) and registers an undo that re-tracks them on
+// rollback/failed commit. Returns known=false if wireTag is not
 // outstanding.
 //
 // A cumulative (multiple=true) call takes EVERY outstanding entry up to the
 // wire tag (all consumers plus basic.get deliveries on the channel) and buffers
-// ONE single-tag settlement op per entry — mirroring cumulativeSettle, and
+// ONE single-tag settlement op per entry, mirroring cumulativeSettle, and
 // fixing the old "only the highest tag's owner settles" defect.
 func (s *Server) txBufferSettlement(conn *protocol.Connection, channel *protocol.Channel, channelID uint16,
 	kind interfaces.TransactionOperationType, wireTag uint64, multiple, requeue bool) (known bool, err error) {
@@ -49,7 +47,7 @@ func (s *Server) txBufferSettlement(conn *protocol.Connection, channel *protocol
 		if wireTag == 0 {
 			wireTag = math.MaxUint64 // mirrors the non-tx cumulative path
 		} else {
-			// WS-D §6 (R14): peek first — an unknown top tag raises 406 BEFORE
+			// Peek first; an unknown top tag raises 406 BEFORE
 			// anything is settled, so a tx cumulative ack with an unknown N does
 			// NOT take outstanding entries below it (RabbitMQ collect_acks
 			// contract). Peeking then taking is race-free: only the ackProcessor
@@ -72,7 +70,7 @@ func (s *Server) txBufferSettlement(conn *protocol.Connection, channel *protocol
 	}
 
 	// 2. Buffer one settlement op per entry, each with its restore undo
-	// (conn-scoped view, D-NEW-1: the same channel number on another
+	// (conn-scoped view: the same channel number on another
 	// connection is a different transaction).
 	txm := s.txm(conn)
 	for i := range refs {

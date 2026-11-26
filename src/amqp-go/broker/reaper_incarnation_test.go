@@ -5,20 +5,20 @@ import (
 	"time"
 )
 
-// TestReapSweepCannotDeleteSuccessorOfTheQueueItJudgedIdle is the B-2
+// TestReapSweepCannotDeleteSuccessorOfTheQueueItJudgedIdle is the
 // delete-path regression.
 //
-// reapSweep reads its idle inputs -- LastActivityMilli and queueHasConsumers --
+// reapSweep reads its idle inputs (LastActivityMilli and queueHasConsumers)
 // from the QueueState it was handed, and only then issues the deletion. Every
 // input is therefore stale by the time the delete runs. A queue.declare landing
-// in that gap used to make the reaper destroy the SUCCESSOR by name: its
-// record, its ring and its bindings, on the strength of the PREDECESSOR's idle
+// in that gap must not make the reaper destroy the successor by name: its
+// record, its ring and its bindings, on the strength of the predecessor's idle
 // clock, after the broker had already confirmed the successor's durable
 // publishes.
 //
 // The race is made deterministic by calling reapSweep directly with the
-// predecessor's QueueState after the redeclare has already completed -- the
-// exact state the racing interleaving produces, with no goroutines and no
+// predecessor's QueueState after the redeclare has already completed. That is
+// the exact state the racing interleaving produces, with no goroutines and no
 // timing assertion.
 func TestReapSweepCannotDeleteSuccessorOfTheQueueItJudgedIdle(t *testing.T) {
 	b, cleanup := createTestBroker(t)
@@ -40,7 +40,7 @@ func TestReapSweepCannotDeleteSuccessorOfTheQueueItJudgedIdle(t *testing.T) {
 	}
 
 	// Drive the predecessor's idle clock past its expiry window, so the sweep
-	// WILL decide to delete. Without this the test would pass vacuously.
+	// will decide to delete. Without this the test would pass vacuously.
 	qs1.MarkActivity(b.ttlNowMillis() - 10*expiresMs)
 
 	if _, err := b.DeleteQueue("q", false, false); err != nil {
@@ -55,7 +55,7 @@ func TestReapSweepCannotDeleteSuccessorOfTheQueueItJudgedIdle(t *testing.T) {
 		t.Fatalf("redeclare reused ordinal %d; ordinals must never repeat within a broker run", ord1)
 	}
 
-	// The successor is fresh, so its own idle clock must NOT be expired --
+	// The successor is fresh, so its own idle clock must not be expired --
 	// otherwise a correct reaper would legitimately delete it and the
 	// assertions below could not distinguish the defect from correct behaviour.
 	qs2.MarkActivity(b.ttlNowMillis())

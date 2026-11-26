@@ -5,11 +5,11 @@ import (
 	"fmt"
 )
 
-// WS-C (C1) write-error taxonomy. The WAL previously answered a failed
-// write/fsync with a bare error while leaving the partial bytes on disk and
-// the in-memory fileOffset stale, so the next batch indexed wrong positions
-// and the file acquired interior corruption. These types make the outcome of
-// a failed batch explicit and machine-checkable.
+// Write-error taxonomy. A bare error from a failed write/fsync would leave the
+// partial bytes on disk and the in-memory fileOffset stale, so the next batch
+// would index wrong positions and the file would acquire interior corruption.
+// These types make the outcome of a failed batch explicit and
+// machine-checkable.
 
 // ErrWALClosed is returned by every write entry point once Close has begun.
 var ErrWALClosed = errors.New("storage: WAL is closed")
@@ -38,12 +38,10 @@ func (e *WALWriteError) Error() string {
 func (e *WALWriteError) Unwrap() error { return e.Cause }
 
 // ErrNotImplemented is returned by an optional DurabilityStore operation the
-// backing store does not implement (WS-C C6). Callers must treat it as
-// "capability unavailable" — never as success and never as corruption.
+// backing store does not implement. Callers must treat it as
+// "capability unavailable", never as success and never as corruption.
 //
-// The spec's primary home for this sentinel was interfaces/storage.go; that
-// package is owned by another stream in this wave, so per the spec's own
-// fallback (§8.3) it is defined here and the server seam
+// This sentinel could live in interfaces/storage.go, but it is defined here and the server seam
 // (recovery_manager.go validateAndRepairStorage) matches
 // storage.ErrNotImplemented. Server already imports storage (builder.go), so
 // no import cycle.

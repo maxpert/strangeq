@@ -20,7 +20,7 @@ func TestResolveQueuePolicy_NilAndEmptyArguments(t *testing.T) {
 
 func TestResolveQueuePolicy_UnknownArgumentsIgnored(t *testing.T) {
 	policy, err := ResolveQueuePolicy(map[string]interface{}{
-		"x-queue-type":             "classic", // known to RabbitMQ, not to us — must be tolerated
+		"x-queue-type":             "classic", // known to RabbitMQ but not to us; must be tolerated
 		"x-custom-plugin":          int32(42),
 		"some-random-key":          "value",
 		"x-max-priority":           int32(10),

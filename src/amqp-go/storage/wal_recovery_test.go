@@ -54,7 +54,7 @@ func TestWALRecovery_BasicRecovery(t *testing.T) {
 		recovered, err := wal.RecoverFromWAL()
 		require.NoError(t, err)
 
-		// NOTE: ACK bitmap is not persisted, so all messages in WAL are recovered
+		// Note: ACK bitmap is not persisted, so all messages in WAL are recovered
 		// This is correct at-least-once semantics - ACKs are only durable after compaction
 		// Should recover all 10 messages (ACKs not persisted across restart)
 		assert.Equal(t, 10, len(recovered), "Should recover all messages (ACKs not persisted)")

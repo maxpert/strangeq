@@ -11,21 +11,21 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The RECLAIM and the COMPACTION are two maintenance passes with opposite
-// cost profiles, and they used to share one tick.
+// The reclaim and the compaction are two maintenance passes with opposite
+// cost profiles, so they must not share one tick.
 //
-//   - The RECLAIM unlinks a WAL file whose records are all acknowledged. It
-//     is cheap, but its LATENCY IS A MEMORY BOUND: a file that is not
+//   - The reclaim unlinks a WAL file whose records are all acknowledged. It
+//     is cheap, but its latency is a memory bound: a file that is not
 //     reclaimed keeps its per-file inventory alive, and at 64 KiB bodies the
 //     WAL rolls ~28 times a second.
 //
-//   - The COMPACTION REWRITES A WHOLE FILE. At 64 KiB bodies a rolled file is
+//   - The compaction rewrites a whole file. At 64 KiB bodies a rolled file is
 //     mostly dead within a second, so a compaction pass that runs as often as
-//     the reclaim rewrites every such file -- tens of gigabytes of extra I/O
-//     per second -- and that I/O competes with the group-commit flush the
+//     the reclaim rewrites every such file (tens of gigabytes of extra I/O
+//     per second), and that I/O competes with the group-commit flush the
 //     publisher's confirm waits for.
 //
-// These tests pin that they are SEPARATE cadences, and that each one runs on
+// These tests pin that they are separate cadences, and that each one runs on
 // its own.
 
 func TestWALMaintenance_ReclaimAndCompactionHaveSeparateCadences(t *testing.T) {
@@ -42,7 +42,7 @@ func TestWALMaintenance_ReclaimAndCompactionHaveSeparateCadences(t *testing.T) {
 	require.Equal(t, 5*time.Second, cfg.CleanupInterval)
 	require.Equal(t, 30*time.Minute, cfg.CompactionInterval)
 
-	// An UNSET compaction interval must not fall back to the reclaim's
+	// An unset compaction interval must not fall back to the reclaim's
 	// cadence: the zero value means "use the default", not "compact as often
 	// as the reclaim".
 	unset := WALConfigFromEngine(interfaces.EngineConfig{})
@@ -51,13 +51,13 @@ func TestWALMaintenance_ReclaimAndCompactionHaveSeparateCadences(t *testing.T) {
 
 // TestWALMaintenance_ReclaimRunsOnTheCleanupTick is the behavioural half: a
 // rolled WAL file whose records are all acknowledged is unlinked by the
-// BACKGROUND maintenance, on the cleanup cadence, with the compaction
+// background maintenance, on the cleanup cadence, with the compaction
 // effectively disabled.
 func TestWALMaintenance_ReclaimRunsOnTheCleanupTick(t *testing.T) {
 	dir := t.TempDir()
 	cfg := DefaultWALConfig()
 	cfg.CleanupInterval = 20 * time.Millisecond
-	cfg.CompactionInterval = time.Hour // the compaction must NOT be what unlinks it
+	cfg.CompactionInterval = time.Hour // the compaction must not be what unlinks it
 
 	wm, err := NewWALManagerWithConfig(dir, cfg)
 	require.NoError(t, err)

@@ -69,10 +69,10 @@ type dropCountingCollector struct {
 func (c *dropCountingCollector) RecordMessageRedelivered() { c.redelivered.Add(1) }
 func (c *dropCountingCollector) RecordDeadLetterDropped()  { c.dropped.Add(1) }
 
-// TestDeadLetter_StoreFailure_IsObservableAndDrops verifies that when the
+// TestDeadLetter_StoreFailure_IsObservableAndDrops checks that when the
 // republish StoreMessage fails, the message is dropped (the reject still
-// completes and the source is removed) AND the drop is recorded via the optional
-// metrics hook — a genuine loss must be observable, not silent.
+// completes and the source is removed) and the drop is recorded via the optional
+// metrics hook: a genuine loss must be observable, not silent.
 func TestDeadLetter_StoreFailure_IsObservableAndDrops(t *testing.T) {
 	tmpDir := t.TempDir()
 	real, err := storage.NewStorageEngineWithDataDir(tmpDir)

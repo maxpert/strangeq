@@ -15,15 +15,15 @@ import (
 	"github.com/maxpert/amqp-go/server"
 )
 
-// TestWritev_MixedSizes_RaceNoCorruption (W5) stresses the zero-copy vectored
-// delivery path's buffer-lifetime invariant (BL): many concurrent publishers
+// TestWritev_MixedSizes_RaceNoCorruption stresses the zero-copy vectored
+// delivery path's buffer-lifetime invariant: many concurrent publishers
 // send a mix of 30 B / 1 KiB / 64 KiB persistent messages to a durable queue
 // while several manual-ack consumers drain and ack them. Large bodies (>=32
 // KiB) are delivered via net.Buffers whose body iovec aliases the stored
 // Message.Body; acking a delivery deletes the ring slot (a pointer swap) which
 // races the in-flight write. Each body is self-describing (a seed in the first
 // 8 bytes deterministically generates the rest), so a torn, aliased, or
-// cross-message body is caught as a content mismatch — and -race catches any
+// cross-message body is caught as a content mismatch and -race catches any
 // concurrent mutation of a body backing array that a writev is still reading.
 func TestWritev_MixedSizes_RaceNoCorruption(t *testing.T) {
 	if testing.Short() {

@@ -57,7 +57,7 @@ type catalog struct {
 
 func newCatalog(id string, shards uint64, seeds []Peer) (*catalog, error) {
 	if id == "" || len(id) > 128 || shards == 0 || shards > 1024 || (len(seeds) == 0 || len(seeds) > replicaCount) {
-		return nil, errors.New("cluster requires an ID, one to three seed peers and 1–1024 shards")
+		return nil, errors.New("cluster requires an ID, one to three seed peers and 1-1024 shards")
 	}
 	nodes := slices.Clone(seeds)
 	slices.SortFunc(nodes, comparePeer)

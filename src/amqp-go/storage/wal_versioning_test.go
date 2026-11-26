@@ -19,7 +19,7 @@ func sharedWALDir(dataDir string) string {
 	return filepath.Join(dataDir, "wal", "shared")
 }
 
-// TestWAL_NewFileHasVersionHeader verifies every new WAL file begins with the
+// TestWAL_NewFileHasVersionHeader checks every new WAL file begins with the
 // "SQWAL" magic followed by the current format version byte.
 func TestWAL_NewFileHasVersionHeader(t *testing.T) {
 	tmpDir := t.TempDir()
@@ -62,7 +62,7 @@ func TestWAL_NewFileHasVersionHeader(t *testing.T) {
 }
 
 // TestWAL_VersionedRoundTrip writes messages through the default (v4) WAL path,
-// closes, reopens, and recovers them — proving the header path round-trips.
+// closes, reopens, and recovers them, proving the header path round-trips.
 func TestWAL_VersionedRoundTrip(t *testing.T) {
 	tmpDir := t.TempDir()
 
@@ -100,8 +100,8 @@ func TestWAL_VersionedRoundTrip(t *testing.T) {
 	}
 }
 
-// TestWAL_HeaderlessFileRejected proves the ITER4 clean break: a pre-v4
-// headerless (v0) WAL file — one with no SQWAL magic — is rejected loudly with
+// TestWAL_HeaderlessFileRejected proves the v4 clean break: a pre-v4
+// headerless (v0) WAL file, one with no SQWAL magic, is rejected loudly with
 // ErrUnsupportedWALVersion rather than being silently mis-parsed from offset 0.
 func TestWAL_HeaderlessFileRejected(t *testing.T) {
 	tmpDir := t.TempDir()
@@ -111,7 +111,7 @@ func TestWAL_HeaderlessFileRejected(t *testing.T) {
 	defer wm.Close()
 	qw := wm.sharedWAL
 
-	// Bytes with NO SQWAL header, mimicking a pre-v4 file (record-shaped garbage
+	// Bytes with no SQWAL header, mimicking a pre-v4 file (record-shaped garbage
 	// that must never be parsed). Long enough to exceed WALHeaderSize.
 	headerless := []byte("this-is-not-a-versioned-wal-file-header-bytes")
 	headerlessPath := filepath.Join(sharedWALDir(tmpDir), fmt.Sprintf("%020d%s", uint64(999999), WALFileExtension))
@@ -128,9 +128,9 @@ func TestWAL_HeaderlessFileRejected(t *testing.T) {
 		"recovery must surface ErrUnsupportedWALVersion for a headerless file, got %v", rerr)
 }
 
-// TestWAL_UnsupportedVersionsRejected verifies the clean break rejects every
-// pre-v4 format version (v1/v2/v3) AND any unknown future version, on both the
-// direct scan and the full recovery path — never a silent skip.
+// TestWAL_UnsupportedVersionsRejected checks the clean break rejects every
+// pre-v4 format version (v1/v2/v3) and any unknown future version, on both the
+// direct scan and the full recovery path, never a silent skip.
 func TestWAL_UnsupportedVersionsRejected(t *testing.T) {
 	badVersions := []uint8{WALVersion1, WALVersion2, WALVersion3, 99}
 	for _, v := range badVersions {
@@ -163,7 +163,7 @@ func TestWAL_UnsupportedVersionsRejected(t *testing.T) {
 
 // TestWAL_ReservedRecordTypeConstants documents that the reserved record-type
 // tag values are defined (for a future v2 tx-boundary marker) but distinct.
-// This is a compile/value guard, not behavior — v1 writes no per-record tag.
+// This is a compile/value guard, not a behavior test.
 func TestWAL_ReservedRecordTypeConstants(t *testing.T) {
 	assert.Equal(t, uint8(0), WALRecordTypeMessage)
 	assert.Equal(t, uint8(1), WALRecordTypeTxBoundary)

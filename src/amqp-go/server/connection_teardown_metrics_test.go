@@ -1,13 +1,13 @@
 package server
 
-// FINDINGS 3 and 8 — connection teardown must keep the entity gauges/counters
+// Connection teardown must keep the entity gauges/counters
 // honest.
 //
-//  * FINDING 3: cleanupConnection tore down still-open channels and moved the
+//  * cleanupConnection tore down still-open channels and moved the
 //    entity delta, but never called RecordChannelClosed, so
 //    amqp_channels_total stayed permanently high after any connection dropped
 //    with channels open.
-//  * FINDING 8: cleanupConnection deleted exclusive queues owned by the
+//  * cleanupConnection deleted exclusive queues owned by the
 //    connection but never called RecordQueueDeleted, so
 //    amqp_queues_deleted_total under-reported.
 //
@@ -40,7 +40,7 @@ func TestConnectionTeardown_ReclaimsChannelsGauge(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	c := metrics.NewCollectorWithRegistry(reg, "amqp")
 
-	_, addr := startWSBServer(t, nil, func(s *Server) { s.MetricsCollector = c })
+	_, addr := startWireServer(t, nil, func(s *Server) { s.MetricsCollector = c })
 
 	cli := dialRaw(t, addr)
 	cli.handshake("guest", "guest", 2047, 0)
@@ -68,7 +68,7 @@ func TestConnectionTeardown_CountsExclusiveQueueDelete(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	c := metrics.NewCollectorWithRegistry(reg, "amqp")
 
-	_, addr := startWSBServer(t, nil, func(s *Server) { s.MetricsCollector = c })
+	_, addr := startWireServer(t, nil, func(s *Server) { s.MetricsCollector = c })
 
 	cli := dialRaw(t, addr)
 	cli.handshake("guest", "guest", 2047, 0)

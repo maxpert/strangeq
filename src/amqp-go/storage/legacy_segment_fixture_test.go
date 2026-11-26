@@ -6,7 +6,7 @@ import (
 	"github.com/maxpert/amqp-go/protocol"
 )
 
-// writeLegacyBatchForTest creates pre-WI8 legacy fixtures without retaining a
+// writeLegacyBatchForTest creates pre-segstore legacy fixtures without retaining a
 // production segment append API. Tests that exercise legacy reads, recovery,
 // acknowledgement, or compaction use this helper; new messages use the WAL.
 func writeLegacyBatchForTest(sm *SegmentManager, queueName string, messages []*RecoveryMessage) error {

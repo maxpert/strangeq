@@ -33,7 +33,8 @@ func (n *Node) maintain() {
 				if len(working) >= cap(completed) {
 					break
 				}
-				if working[id] || g.Status().Leader != n.cfg.Peer.ID {
+				st := g.Status()
+				if working[id] || st.Leader != n.cfg.Peer.ID {
 					continue
 				}
 				working[id] = true
@@ -41,6 +42,7 @@ func (n *Node) maintain() {
 				if expire {
 					lastExpiry[id] = now
 				}
+				upgrade := id != catalogID && n.cfg.UpgradeCommand != nil && n.upgrades.due(id, st.Term)
 				n.wg.Add(1)
 				go func() {
 					defer n.wg.Done()
@@ -51,6 +53,9 @@ func (n *Node) maintain() {
 						}
 					}()
 					n.reconcile(id, g)
+					if upgrade {
+						n.upgrades.proposeUpgrade(n.ctx, id, st.Term, n.cfg.UpgradeCommand, g.Propose)
+					}
 					if expire {
 						ctx, cancel := context.WithTimeout(n.ctx, time.Second)
 						defer cancel()
@@ -197,7 +202,7 @@ func (n *Node) reconcile(id uint64, g *clusterraft.Group) {
 			}
 		}
 		for _, target := range wanted {
-			if target != st.Leader && g.CaughtUp(target) {
+			if target != st.Leader && !n.excludedPeer(target) && g.CaughtUp(target) {
 				_ = g.TransferLeadership(ctx, target)
 				return
 			}
@@ -210,7 +215,7 @@ func (n *Node) reconcile(id uint64, g *clusterraft.Group) {
 			return
 		}
 	}
-	if id != catalogID && wanted[0] != st.Leader && g.CaughtUp(wanted[0]) {
+	if id != catalogID && wanted[0] != st.Leader && !n.excludedPeer(wanted[0]) && g.CaughtUp(wanted[0]) {
 		_ = g.TransferLeadership(ctx, wanted[0])
 	}
 }

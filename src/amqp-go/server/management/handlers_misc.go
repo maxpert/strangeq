@@ -23,7 +23,7 @@ type sessionResponse struct {
 	VHostPermissions []interfaces.VHostPermission `json:"vhost_permissions"`
 }
 
-// hSessionCreate implements POST /api/strangeq/session (AUTH-031): success
+// hSessionCreate implements POST /api/strangeq/session: success
 // returns the principal, capabilities, a CSRF token, and both cookies.
 func (s *Server) hSessionCreate(w http.ResponseWriter, r *http.Request) {
 	body, aerr := s.readBodyLimited(r, 64<<10)
@@ -56,9 +56,12 @@ func (s *Server) hSessionCreate(w http.ResponseWriter, r *http.Request) {
 		var err *apiError
 		p, err = s.login(r, req.Username, req.Password, ci)
 		if err != nil {
+			if err.token == errRateLimited {
+				s.writeAPIError(w, r, err)
+				return
+			}
 			if s.failureIsRateLimited(ci) {
-				s.writeAPIError(w, r, apiErr(http.StatusTooManyRequests, errRateLimited,
-					"too many failed authentication attempts", withHeader("Retry-After", "1")))
+				s.writeAPIError(w, r, s.lockoutError(ci))
 				return
 			}
 			w.Header().Set("WWW-Authenticate", `Basic realm="StrangeQ Management"`)
@@ -107,7 +110,7 @@ func vhostPermissions(p *Principal) []interfaces.VHostPermission {
 	return out
 }
 
-// hSessionDelete implements DELETE /api/strangeq/session (logout, AUTH-031).
+// hSessionDelete implements DELETE /api/strangeq/session (logout).
 func (s *Server) hSessionDelete(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(sessionCookieName); err == nil {
 		s.sessions.delete(c.Value)
@@ -203,26 +206,19 @@ type checksResponse struct {
 	Checks []checkResult `json:"checks"`
 }
 
-// hHealthChecks implements OPS-011: a fixed set of named checks with
+// hHealthChecks implements the health checks: a fixed set of named checks with
 // RabbitMQ-4.4 parity names plus StrangeQ extensions.
 func (s *Server) hHealthChecks(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, r, http.StatusOK, checksResponse{Checks: s.runChecks()})
 }
 
 func (s *Server) runChecks() []checkResult {
-	checks := []checkResult{
+	return []checkResult{
 		s.checkInService(),
 		s.checkLocalAlarms(),
-		{Name: "below-node-connection-limit", Status: "ok", Reason: ""},
+		s.checkAliveness(),
+		s.checkDiskSpace(),
 	}
-	if s.tlsEnabled() {
-		checks = append(checks, checkResult{Name: "certificate-expiration", Status: "ok", Reason: ""})
-	}
-	checks = append(checks,
-		checkResult{Name: "aliveness", Status: "ok", Reason: ""},
-		checkResult{Name: "disk-space", Status: "ok", Reason: ""},
-	)
-	return checks
 }
 
 func (s *Server) checkInService() checkResult {
@@ -230,6 +226,20 @@ func (s *Server) checkInService() checkResult {
 		return checkResult{Name: "is-in-service", Status: "ok", Reason: ""}
 	}
 	return checkResult{Name: "is-in-service", Status: "failed", Reason: "broker is not listening"}
+}
+
+func (s *Server) checkAliveness() checkResult {
+	if srv := s.opts.Server; srv != nil && srv.IsListening() {
+		return checkResult{Name: "aliveness", Status: "ok", Reason: ""}
+	}
+	return checkResult{Name: "aliveness", Status: "failed", Reason: "broker is not listening"}
+}
+
+func (s *Server) checkDiskSpace() checkResult {
+	if srv := s.opts.Server; srv != nil && srv.AlarmState()&serverAlarmDisk != 0 {
+		return checkResult{Name: "disk-space", Status: "failed", Reason: "disk resource alarm active"}
+	}
+	return checkResult{Name: "disk-space", Status: "ok", Reason: ""}
 }
 
 func (s *Server) checkLocalAlarms() checkResult {
@@ -240,13 +250,15 @@ func (s *Server) checkLocalAlarms() checkResult {
 }
 
 // unanswerableChecks are RabbitMQ 4.4 health paths StrangeQ cannot answer; they
-// return 501 rather than a fabricated 200 (DIV-15).
+// return 501 rather than a fabricated 200.
 var unanswerableChecks = map[string]string{
-	"virtual-hosts":           "virtual-host health is not implemented",
-	"node-is-quorum-critical": "quorum queues are not implemented",
-	"ready-to-serve-clients":  "the readiness signal is not implemented",
-	"port-listener":           "per-listener health is not implemented",
-	"protocol-listener":       "per-listener health is not implemented",
+	"virtual-hosts":               "virtual-host health is not implemented",
+	"below-node-connection-limit": "the node connection limit is not implemented",
+	"certificate-expiration":      "certificate expiry checking is not implemented",
+	"node-is-quorum-critical":     "quorum-critical checking is not implemented",
+	"ready-to-serve-clients":      "use /api/health for readiness",
+	"port-listener":               "per-listener health is not implemented",
+	"protocol-listener":           "per-listener health is not implemented",
 }
 
 func (s *Server) hHealthCheck(w http.ResponseWriter, r *http.Request) {
@@ -257,7 +269,11 @@ func (s *Server) hHealthCheck(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, c := range s.runChecks() {
 		if c.Name == name {
-			s.writeJSON(w, r, http.StatusOK, c)
+			status := http.StatusOK
+			if c.Status == "failed" {
+				status = http.StatusServiceUnavailable
+			}
+			s.writeJSON(w, r, status, c)
 			return
 		}
 	}
@@ -266,12 +282,12 @@ func (s *Server) hHealthCheck(w http.ResponseWriter, r *http.Request) {
 
 // --- honest divergences ---
 
-// hEmptyList serves `200 []` for an absent subsystem (FR-API-130/D-4).
+// hEmptyList serves `200 []` for an absent subsystem.
 func (s *Server) hEmptyList(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, r, http.StatusOK, []any{})
 }
 
-// hNotImplemented serves 501 naming the missing subsystem (FR-API-131).
+// hNotImplemented serves 501 naming the missing subsystem.
 func (s *Server) hNotImplemented(subsystem string) func(http.ResponseWriter, *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
 		s.writeAPIError(w, r, apiErr(http.StatusNotImplemented, errNotImplemented,
@@ -279,11 +295,11 @@ func (s *Server) hNotImplemented(subsystem string) func(http.ResponseWriter, *ht
 	}
 }
 
-// hNotImplementedUser serves 501 naming BOB-6 (runtime user CRUD).
+// hNotImplementedUser serves 501 for runtime user CRUD, which StrangeQ does not have.
 func (s *Server) hNotImplementedUser(kind string) func(http.ResponseWriter, *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
 		s.writeAPIError(w, r, apiErr(http.StatusNotImplemented, errNotImplemented,
-			kind+" is not implemented (BOB-6: StrangeQ has no runtime user store)"))
+			kind+" is not implemented: StrangeQ has no runtime user store"))
 	}
 }
 

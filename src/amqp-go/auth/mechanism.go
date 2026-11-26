@@ -61,7 +61,7 @@ func (r *Registry) String() string {
 }
 
 // DefaultRegistry returns a registry with only the PLAIN mechanism.
-// ANONYMOUS is NOT included by default — it must be explicitly opted in
+// ANONYMOUS is NOT included by default; it must be explicitly opted in
 // via RegistryForMechanisms to avoid accidentally allowing unauthenticated
 // remote connections.
 func DefaultRegistry() *Registry {
@@ -96,7 +96,7 @@ func RegistryForMechanismsReport(names []string) (*Registry, []string) {
 			unknown = append(unknown, name)
 		}
 	}
-	// Fall back to PLAIN whenever the registry ended up empty — either no
+	// Fall back to PLAIN whenever the registry ended up empty, either no
 	// names were given or every name was unknown. An empty registry would
 	// advertise zero mechanisms and refuse every login.
 	if len(registry.List()) == 0 {

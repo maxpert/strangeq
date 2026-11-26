@@ -10,10 +10,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// SL-21 (Opus): while a header waits on the lease (owed == 0, no immediate
-// grant), the reader must STILL hand buffered (pending) frames to the
-// processor when the frame budget allows — the lease wait must not starve the
-// SQ-13 hand-off — and frame/lease FIFO ordering must be preserved.
+// TestLease_PendingHandoffDuringLeaseWait checks that while a header waits on the lease (owed == 0,
+// no immediate grant), the reader must STILL hand buffered (pending) frames to the processor when the
+// frame budget allows, the lease wait must not starve the reader-backpressure hand-off, and
+// frame/lease FIFO ordering must be preserved.
 func TestLease_PendingHandoffDuringLeaseWait(t *testing.T) {
 	srv := newTransactionTestServer(t)
 	srv.Config.Network.PublishInflightBudgetBytes = 2000
@@ -54,8 +54,8 @@ func TestLease_PendingHandoffDuringLeaseWait(t *testing.T) {
 	require.Eventually(t, func() bool { return leaseWaiters(srv) == 1 }, 30*time.Second, time.Millisecond)
 
 	// The queue holds [m1, h1, b1]; m2 sits in the reader's pending buffer.
-	// Drain m1: the WAITING reader must hand m2 off (the wedge the fix
-	// removes: a Reserve-blocked reader could never do this).
+	// Drain m1: the WAITING reader must hand m2 off (a Reserve-blocked
+	// reader could never do this).
 	drain := func() *protocol.Frame {
 		t.Helper()
 		select {
@@ -91,8 +91,8 @@ func TestLease_PendingHandoffDuringLeaseWait(t *testing.T) {
 	tok2.Abort()
 }
 
-// Item 6 (Sol): a zero-length body frame is NOT progress: it neither
-// decrements nor refreshes the owed deadline — a client streaming zero-length
+// A zero-length body frame is NOT progress: it neither
+// decrements nor refreshes the owed deadline; a client streaming zero-length
 // body frames is still closed at the owed deadline.
 func TestLease_ZeroLengthBodyFrameIsNotProgress(t *testing.T) {
 	srv, addr, created, released, probe := leaseServer(t, 0, nil, func(srv *Server) {
@@ -134,7 +134,7 @@ func TestLease_ZeroLengthBodyFrameIsNotProgress(t *testing.T) {
 	}, 30*time.Second, time.Millisecond)
 }
 
-// Item 8: channel.close mid-body clears the owed entry — the connection must
+// Channel.close mid-body clears the owed entry; the connection must
 // NOT be body-stall-closed afterwards.
 func TestLease_ChannelCloseMidBodyClearsOwed(t *testing.T) {
 	srv, addr, created, released, probe := leaseServer(t, 0, nil, func(srv *Server) {
@@ -157,7 +157,7 @@ func TestLease_ChannelCloseMidBodyClearsOwed(t *testing.T) {
 
 	// The connection must survive well beyond the owed deadline.
 	assert.Never(t, func() bool { return probe.bodyStallCloses.Load() > 0 }, 500*time.Millisecond, 50*time.Millisecond,
-		"a channel-closed body is no longer owed — no body-stall close")
+		"a channel-closed body is no longer owed; no body-stall close")
 
 	// And the connection is still fully usable.
 	r.openChannel(2)
@@ -167,8 +167,8 @@ func TestLease_ChannelCloseMidBodyClearsOwed(t *testing.T) {
 	}, 30*time.Second, time.Millisecond)
 }
 
-// Item 8: a DISABLED limiter (budget −1) skips owed tracking entirely — the
-// pre-WS-I baseline: a header-only stall is never closed by the lease layer.
+// A DISABLED limiter (budget −1) skips owed tracking entirely; the
+// pre-lease baseline: a header-only stall is never closed by the lease layer.
 func TestLease_DisabledLimiterSkipsOwedTracking(t *testing.T) {
 	srv, addr, created, _, probe := leaseServer(t, -1, nil, func(srv *Server) {
 		srv.writeTimeoutOverride = 200 * time.Millisecond

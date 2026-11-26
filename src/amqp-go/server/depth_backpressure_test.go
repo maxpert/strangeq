@@ -30,11 +30,10 @@ func newDepthParkServer() *Server {
 	}
 }
 
-// TestDepthPark_ParksAtHWMResumesAndClearsOnDrain: the park must block while the
-// gate reports the queue at HWM (TCP backpressure) and resume — clearing the
-// connection's gate so the reader's fast path returns — the moment a consumer
-// drains it below HWM, WITHOUT depending on any socket read (a blocked, silent
-// client must not stall the resume).
+// TestDepthPark_ParksAtHWMResumesAndClearsOnDrain checks that the park must block while the gate
+// reports the queue at HWM (TCP backpressure) and resume, clearing the connection's gate so the
+// reader's fast path returns, the moment a consumer drains it below HWM, WITHOUT depending on any
+// socket read (a blocked, silent client must not stall the resume).
 func TestDepthPark_ParksAtHWMResumesAndClearsOnDrain(t *testing.T) {
 	s := newDepthParkServer()
 	conn := protocol.NewConnection(nil)
@@ -62,7 +61,7 @@ func TestDepthPark_ParksAtHWMResumesAndClearsOnDrain(t *testing.T) {
 	require.False(t, conn.DepthBackpressure.Load(), "the gate must be cleared once the queue drains")
 }
 
-// TestPublisherParkStats_CountDurationAndCurrent pins the Task 2 pacing
+// TestPublisherParkStats_CountDurationAndCurrent pins the pacing
 // instrumentation: a reader park is counted once when it ends, its duration is
 // accumulated, and the in-progress gauge is 1 while the park is live and 0 once
 // it clears. It makes the pacing visible rather than inferred.
@@ -94,9 +93,9 @@ func TestPublisherParkStats_CountDurationAndCurrent(t *testing.T) {
 	require.Equal(t, int64(0), current, "no park is in progress after it clears")
 }
 
-// TestDepthPark_SkipsConnectionWithConsumer: depth backpressure must never pause
-// a connection that has an active consumer — it must keep reading to deliver its
-// own basic.ack frames (which drain the very queue), so pausing could deadlock.
+// TestDepthPark_SkipsConnectionWithConsumer checks that depth backpressure must never pause a
+// connection that has an active consumer, it must keep reading to deliver its own basic.ack frames
+// (which drain the very queue), so pausing could deadlock.
 func TestDepthPark_SkipsConnectionWithConsumer(t *testing.T) {
 	s := newDepthParkServer()
 	conn := protocol.NewConnection(nil)
@@ -122,8 +121,8 @@ func TestDepthPark_SkipsConnectionWithConsumer(t *testing.T) {
 	require.False(t, conn.DepthBackpressure.Load(), "a consuming connection must not stay depth-gated")
 }
 
-// TestDepthPark_ReturnsOnConnectionDone: a parked reader must unblock when the
-// connection tears down, even if the queue never drains (consumers gone).
+// TestDepthPark_ReturnsOnConnectionDone checks that a parked reader must unblock when the connection
+// tears down, even if the queue never drains (consumers gone).
 func TestDepthPark_ReturnsOnConnectionDone(t *testing.T) {
 	s := newDepthParkServer()
 	conn := protocol.NewConnection(nil)
@@ -147,10 +146,9 @@ func TestDepthPark_ReturnsOnConnectionDone(t *testing.T) {
 	}
 }
 
-// TestDepthPark_LivenessProbeWhenPinned: when the queue stays pinned at HWM with
-// no drain (all consumers gone), the park must periodically break out
-// (probing=true) so the reader can burst-drain buffered RX and detect a client
-// close, rather than polling a dead queue forever.
+// TestDepthPark_LivenessProbeWhenPinned checks that, when the queue stays pinned at HWM with no
+// drain (all consumers gone), the park must periodically break out (probing=true) so the reader can
+// burst-drain buffered RX and detect a client close, rather than polling a dead queue forever.
 func TestDepthPark_LivenessProbeWhenPinned(t *testing.T) {
 	s := newDepthParkServer()
 	conn := protocol.NewConnection(nil)
@@ -169,10 +167,10 @@ func TestDepthPark_LivenessProbeWhenPinned(t *testing.T) {
 	require.True(t, conn.DepthBackpressure.Load())
 }
 
-// TestDepthPark_LivenessBurstDrainsBufferedWindow (option A — teardown strand
-// fix). When the depth-park is pinned at HWM (consumers gone at teardown), the
-// producer's buffered-but-unread final window must still be READ so it durablizes
-// and confirms within grace. This drives readFrames over a pipe with a gate that
+// TestDepthPark_LivenessBurstDrainsBufferedWindow checks that, when the
+// depth-park is pinned at HWM (consumers gone at teardown), the producer's
+// buffered-but-unread final window must still be READ so it durablizes and
+// confirms within grace. This drives readFrames over a pipe with a gate that
 // is ALWAYS at HWM, feeds a window of N publish frames, and requires ALL of them
 // to reach FrameQueue in ~one liveness episode. Without the burst-drain (reading
 // only ONE frame per liveness tick) the window strands and this times out.
@@ -185,7 +183,7 @@ func TestDepthPark_LivenessBurstDrainsBufferedWindow(t *testing.T) {
 	conn.HeartbeatSec.Store(0)
 	conn.HasPublished.Store(true) // producer-only
 
-	// Queue pinned at HWM forever (teardown: consumers gone) — the reader parks and
+	// Queue pinned at HWM forever (teardown: consumers gone); the reader parks and
 	// only its liveness burst-drain can move the buffered window.
 	g := &fakeDepthGate{}
 	g.hwm.Store(true)
@@ -217,7 +215,7 @@ func TestDepthPark_LivenessBurstDrainsBufferedWindow(t *testing.T) {
 		case <-readerDone:
 			t.Fatal("reader exited before draining the buffered window")
 		case <-deadline:
-			t.Fatalf("buffered window stranded at HWM: drained %d/%d — liveness burst-drain missing?", got, n)
+			t.Fatalf("buffered window stranded at HWM: drained %d/%d; liveness burst-drain missing?", got, n)
 		}
 	}
 
@@ -253,14 +251,14 @@ func newTinyRingServer(t *testing.T) *Server {
 	}
 }
 
-// TestDepthWiring_ArmsGateForProducerOnlyConnAtHWM: publishing durable+confirm
-// past the (tiny) HWM on a producer-only connection must arm the connection's
-// depth-backpressure flag, and every one of those publishes must still confirm
-// (no strand) — the whole point of moving the backpressure to the reader.
+// TestDepthWiring_ArmsGateForProducerOnlyConnAtHWM checks that publishing durable+confirm past the
+// (tiny) HWM on a producer-only connection must arm the connection's depth-backpressure flag, and
+// every one of those publishes must still confirm (no strand), the whole point of moving the
+// backpressure to the reader.
 func TestDepthWiring_ArmsGateForProducerOnlyConnAtHWM(t *testing.T) {
 	srv := newTinyRingServer(t)
 	conn, frameCh := newPipeConnWithFrames(t)
-	sq5Setup(t, srv, conn, frameCh, "bp-wire-q")
+	confirmSetup(t, srv, conn, frameCh, "bp-wire-q")
 
 	done := make(chan struct{})
 	go srv.confirmFlusher(conn, done)
@@ -268,7 +266,7 @@ func TestDepthWiring_ArmsGateForProducerOnlyConnAtHWM(t *testing.T) {
 	defer close(conn.Done)
 
 	// Depth is incremented asynchronously by each durable copy's fsync completion,
-	// so keep publishing until the gate arms — no consumer drains, so depth only
+	// so keep publishing until the gate arms; no consumer drains, so depth only
 	// climbs and the arm is inevitable.
 	published := 0
 	deadline := time.After(5 * time.Second)
@@ -290,12 +288,12 @@ func TestDepthWiring_ArmsGateForProducerOnlyConnAtHWM(t *testing.T) {
 	require.Equal(t, uint64(published), got, "all admitted publishes must confirm; got %d of %d", got, published)
 }
 
-// TestDepthWiring_DoesNotArmForConnectionWithConsumer: a connection with an
-// active consumer must NEVER be depth-gated (it must keep reading its own acks).
+// TestDepthWiring_DoesNotArmForConnectionWithConsumer checks that a connection with an active
+// consumer must NEVER be depth-gated (it must keep reading its own acks).
 func TestDepthWiring_DoesNotArmForConnectionWithConsumer(t *testing.T) {
 	srv := newTinyRingServer(t)
 	conn, frameCh := newPipeConnWithFrames(t)
-	ch := sq5Setup(t, srv, conn, frameCh, "bp-consumer-q")
+	ch := confirmSetup(t, srv, conn, frameCh, "bp-consumer-q")
 
 	ch.Mutex.Lock()
 	ch.Consumers["cons-1"] = &protocol.Consumer{ID: "cons-1", Tag: "cons-1"}

@@ -145,8 +145,8 @@ func publishMessageToQueue(t *testing.T, srv *Server, queueName, body string) {
 // resolveWireTagToMsgID translates a per-channel WIRE delivery tag (the value
 // carried on the basic.get-ok / basic.deliver frame, minted by
 // channel.NextWireTag) into the broker-internal msgID (the packed
-// queueOrdinal<<44|perQueueSeq tag used to key the broker's delivery ledger).
-// SQ-18 (protocol/structures.go:355-375) keeps these as two independent tag
+// queueOrdinal<<44|perQueueSeq tag that keys the broker's delivery ledger).
+// Delivery-tag translation (protocol/structures.go) keeps these as two independent tag
 // spaces; tests that probe the broker ledger directly via
 // srv.Broker.GetConsumerForDelivery must look it up by msgID, not by the wire
 // tag off the frame. Must be called before the entry is settled (ack/reject/
@@ -486,7 +486,7 @@ func TestBasicGetWithAckTrackingThenRejectRequeue(t *testing.T) {
 	_, ok := srv.Broker.GetConsumerForDelivery(deliveryTag)
 	assert.False(t, ok, "delivery should be removed from index after reject")
 
-	// Message should be requeued — another basic.get should get it back
+	// Message should be requeued; another basic.get should get it back
 	err = srv.handleBasicGet(conn, 1, encodeBasicGet(t, "test-get-reject-rq", true))
 	require.NoError(t, err)
 	_, methodID2, _ := nextMethodFrame(t, frameCh)
@@ -539,7 +539,7 @@ func TestBasicGetMessageCount(t *testing.T) {
 	publishMessageToQueue(t, srv, "test-get-count", "msg2")
 	publishMessageToQueue(t, srv, "test-get-count", "msg3")
 
-	// Get first message with no_ack=true — message_count should be 2
+	// Get first message with no_ack=true: message_count should be 2
 	err := srv.handleBasicGet(conn, 1, encodeBasicGet(t, "test-get-count", true))
 	require.NoError(t, err)
 
@@ -570,11 +570,11 @@ func declareOKMessageCount(t *testing.T, srv *Server, conn *protocol.Connection,
 	return binary.BigEndian.Uint32(methodPayload[1+nameLen : 1+nameLen+4])
 }
 
-// TestQueueDeclareReportsMessageCount guards the W7 fix: queue.declare(-ok) must
+// TestQueueDeclareReportsMessageCount checks that queue.declare(-ok) must
 // report the queue's real READY-message count (RabbitMQ returns it on every
-// declare). Before the fix the count came from protocol.Queue.MessageCount, a
-// runtime counter that is never maintained, so it was always 0. It must also
-// EXCLUDE delivered-but-unacked messages (ready-only, matching RabbitMQ) — not
+// declare). The count must not come from protocol.Queue.MessageCount, a
+// runtime counter that is never maintained and so is always 0. It must also
+// EXCLUDE delivered-but-unacked messages (ready-only, matching RabbitMQ), not
 // the storage ring count, which retains unacked messages until ack.
 func TestQueueDeclareReportsMessageCount(t *testing.T) {
 	srv := newGetPurgeTestServer(t)
@@ -590,7 +590,7 @@ func TestQueueDeclareReportsMessageCount(t *testing.T) {
 		"queue.declare-ok must report the real ready count")
 
 	// basic.get with no_ack=false delivers one message and leaves it UNACKED
-	// (inflight). The ready count must drop to 2 — unacked is excluded.
+	// (inflight). The ready count must drop to 2, unacked is excluded.
 	require.NoError(t, srv.handleBasicGet(conn, 1, encodeBasicGet(t, "test-declare-count", false)))
 	nextMethodFrame(t, frameCh) // get-ok
 	drainFrame(t, frameCh)      // header
@@ -653,7 +653,7 @@ func TestQueuePurgeRemovesAllMessages(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, uint32(3), purgeOK.MessageCount, "should purge 3 messages")
 
-	// Queue should be empty — basic.get should return get-empty
+	// Queue should be empty: basic.get should return get-empty
 	err = srv.handleBasicGet(conn, 1, encodeBasicGet(t, "test-purge", true))
 	require.NoError(t, err)
 	_, methodID2, _ := nextMethodFrame(t, frameCh)
@@ -708,7 +708,7 @@ func TestQueuePurgeKeepsQueueAndBindings(t *testing.T) {
 	_, exists := queues["test-purge-keep"]
 	assert.True(t, exists, "queue should still exist after purge")
 
-	// Binding should still work — publish to amq.direct with routing key
+	// Binding should still work: publish to amq.direct with routing key
 	msg := &protocol.Message{
 		Body:       []byte("after-purge"),
 		Exchange:   "amq.direct",
@@ -744,7 +744,7 @@ func TestQueuePurgeEmptyNameResolvesCurrentQueue(t *testing.T) {
 
 	publishMessageToQueue(t, srv, "purge-current", "msg1")
 
-	// Purge with empty queue name — should resolve to "purge-current"
+	// Purge with empty queue name: should resolve to "purge-current"
 	err = srv.handleQueuePurge(conn, 1, encodeQueuePurge(t, "", false))
 	require.NoError(t, err)
 
@@ -763,7 +763,7 @@ func TestQueuePurgeEmptyNameNoCurrentQueueReturnsError(t *testing.T) {
 	ch := protocol.NewChannel(1, conn)
 	conn.Channels.Store(uint16(1), ch)
 
-	// No queue declared — CurrentQueue is empty
+	// No queue declared; CurrentQueue is empty
 	err := srv.handleQueuePurge(conn, 1, encodeQueuePurge(t, "", false))
 	if err == nil {
 		t.Error("handleQueuePurge with empty queue name and no current queue should return an error")
@@ -803,7 +803,7 @@ func TestQueuePurgeViaProcessQueueMethod(t *testing.T) {
 	setupQueueAndChannel(t, srv, conn, frameCh, "test-purge-via-process")
 	publishMessageToQueue(t, srv, "test-purge-via-process", "msg1")
 
-	// Call processQueueMethod directly — should route to handleQueuePurge
+	// Call processQueueMethod directly: should route to handleQueuePurge
 	err := srv.processQueueMethod(conn, 1, 30, encodeQueuePurge(t, "test-purge-via-process", false))
 	require.NoError(t, err)
 
@@ -822,7 +822,7 @@ func TestBasicGetViaProcessBasicMethod(t *testing.T) {
 	setupQueueAndChannel(t, srv, conn, frameCh, "test-get-via-process")
 	publishMessageToQueue(t, srv, "test-get-via-process", "via-process")
 
-	// Call processBasicMethod directly — should route to handleBasicGet
+	// Call processBasicMethod directly: should route to handleBasicGet
 	err := srv.processBasicMethod(conn, 1, 70, encodeBasicGet(t, "test-get-via-process", true))
 	require.NoError(t, err)
 

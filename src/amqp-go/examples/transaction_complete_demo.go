@@ -30,7 +30,7 @@ func main() {
 		log.Fatalf("Failed to create server: %v", err)
 	}
 
-	fmt.Printf("✅ Server created with transaction support\n")
+	fmt.Printf("Server created with transaction support\n")
 	fmt.Printf("   Storage Backend: %s\n", cfg.Storage.Backend)
 
 	// Set up exchanges and queues for the demo
@@ -41,7 +41,7 @@ func main() {
 
 	// Demonstrate transaction manager
 	if amqpServer.TransactionManager != nil {
-		fmt.Println("✅ Transaction Manager initialized")
+		fmt.Println("Transaction Manager initialized")
 
 		// Get initial statistics
 		stats := amqpServer.TransactionManager.GetTransactionStats()
@@ -52,41 +52,41 @@ func main() {
 		// Demo transaction operations with working broker
 		demoCompleteTransactionFlow(amqpServer)
 	} else {
-		fmt.Println("❌ Transaction Manager not available")
+		fmt.Println("Transaction Manager not available")
 	}
 
 	fmt.Println("\nDemo completed successfully!")
 }
 
 func setupBrokerResources(server *server.Server) error {
-	fmt.Println("\n🔧 Setting up broker resources")
+	fmt.Println("\nSetting up broker resources")
 
 	// Declare exchange
 	err := server.Broker.DeclareExchange("demo.exchange", "direct", true, false, false, nil)
 	if err != nil {
 		return fmt.Errorf("failed to declare exchange: %v", err)
 	}
-	fmt.Printf("   ✅ Created exchange 'demo.exchange'\n")
+	fmt.Printf("   Created exchange 'demo.exchange'\n")
 
 	// Declare queue
 	queue, err := server.Broker.DeclareQueue("demo.queue", true, false, false, nil)
 	if err != nil {
 		return fmt.Errorf("failed to declare queue: %v", err)
 	}
-	fmt.Printf("   ✅ Created queue '%s'\n", queue.Name)
+	fmt.Printf("   Created queue '%s'\n", queue.Name)
 
 	// Bind queue to exchange
 	err = server.Broker.BindQueue("demo.queue", "demo.exchange", "demo.key", nil)
 	if err != nil {
 		return fmt.Errorf("failed to bind queue: %v", err)
 	}
-	fmt.Printf("   ✅ Bound queue to exchange with routing key 'demo.key'\n")
+	fmt.Printf("   Bound queue to exchange with routing key 'demo.key'\n")
 
 	return nil
 }
 
 func demoCompleteTransactionFlow(server *server.Server) {
-	fmt.Println("\n🔄 Complete Transaction Flow Demo")
+	fmt.Println("\nComplete Transaction Flow Demo")
 
 	tm := server.TransactionManager
 	channelID := uint16(1)
@@ -97,11 +97,11 @@ func demoCompleteTransactionFlow(server *server.Server) {
 		log.Printf("Failed to select transaction: %v", err)
 		return
 	}
-	fmt.Printf("   ✅ Started transaction on channel %d\n", channelID)
+	fmt.Printf("   Started transaction on channel %d\n", channelID)
 
 	// Check transaction state
 	if tm.IsTransactional(channelID) {
-		fmt.Printf("   ✅ Channel %d is in transactional mode\n", channelID)
+		fmt.Printf("   Channel %d is in transactional mode\n", channelID)
 		state := tm.GetState(channelID)
 		fmt.Printf("   Transaction state: %v\n", state)
 	}
@@ -121,7 +121,7 @@ func demoCompleteTransactionFlow(server *server.Server) {
 		log.Printf("Failed to add publish operation: %v", err)
 		return
 	}
-	fmt.Printf("   ✅ Added publish operation\n")
+	fmt.Printf("   Added publish operation\n")
 
 	// Check pending operations
 	pending, err := tm.GetPendingOperations(channelID)
@@ -129,15 +129,15 @@ func demoCompleteTransactionFlow(server *server.Server) {
 		log.Printf("Failed to get pending operations: %v", err)
 		return
 	}
-	fmt.Printf("   📋 Pending operations: %d\n", len(pending))
+	fmt.Printf("   Pending operations: %d\n", len(pending))
 
 	// Commit transaction - this should now work!
 	err = tm.Commit(channelID)
 	if err != nil {
-		fmt.Printf("   ❌ Commit failed: %v\n", err)
+		fmt.Printf("   Commit failed: %v\n", err)
 	} else {
-		fmt.Printf("   ✅ Successfully committed transaction!\n")
-		fmt.Printf("   📨 Message published to exchange 'demo.exchange' with routing key 'demo.key'\n")
+		fmt.Printf("   Successfully committed transaction!\n")
+		fmt.Printf("   Message published to exchange 'demo.exchange' with routing key 'demo.key'\n")
 	}
 
 	// Check that operations were cleared after commit
@@ -146,10 +146,10 @@ func demoCompleteTransactionFlow(server *server.Server) {
 		log.Printf("Failed to get pending operations: %v", err)
 		return
 	}
-	fmt.Printf("   📋 Pending operations after commit: %d\n", len(pending))
+	fmt.Printf("   Pending operations after commit: %d\n", len(pending))
 
 	// Demo rollback with new operations
-	fmt.Println("\n   🔄 Testing rollback functionality")
+	fmt.Println("\n   Testing rollback functionality")
 	message2 := &protocol.Message{
 		Exchange:     "demo.exchange",
 		RoutingKey:   "demo.key",
@@ -163,7 +163,7 @@ func demoCompleteTransactionFlow(server *server.Server) {
 		log.Printf("Failed to add operation: %v", err)
 		return
 	}
-	fmt.Printf("   ✅ Added operation for rollback test\n")
+	fmt.Printf("   Added operation for rollback test\n")
 
 	// Rollback
 	err = tm.Rollback(channelID)
@@ -171,11 +171,11 @@ func demoCompleteTransactionFlow(server *server.Server) {
 		log.Printf("Failed to rollback: %v", err)
 		return
 	}
-	fmt.Printf("   ✅ Successfully rolled back transaction (message discarded)\n")
+	fmt.Printf("   Successfully rolled back transaction (message discarded)\n")
 
 	// Final statistics
 	stats := tm.GetTransactionStats()
-	fmt.Printf("\n   📊 Final Statistics:\n")
+	fmt.Printf("\n   Final Statistics:\n")
 	fmt.Printf("      Active Transactions: %d\n", stats.ActiveTransactions)
 	fmt.Printf("      Total Commits: %d\n", stats.TotalCommits)
 	fmt.Printf("      Total Rollbacks: %d\n", stats.TotalRollbacks)
@@ -187,5 +187,5 @@ func demoCompleteTransactionFlow(server *server.Server) {
 		log.Printf("Failed to close transaction: %v", err)
 		return
 	}
-	fmt.Printf("   ✅ Closed transaction on channel %d\n", channelID)
+	fmt.Printf("   Closed transaction on channel %d\n", channelID)
 }

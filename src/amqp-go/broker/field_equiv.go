@@ -5,15 +5,15 @@ import (
 	"time"
 )
 
-// AMQP field-value equivalence (WS-D §2.4), shared by the redeclare
-// equivalence checks (§2) and the headers exchange matcher (§10).
+// AMQP field-value equivalence, shared by the redeclare
+// equivalence checks and the headers exchange matcher.
 //
-// RabbitMQ type_class semantics (R7, rabbit_misc.erl assert_args_equivalence1):
-// values are equivalent iff they are in the same TYPE CLASS and compare equal.
-// Every integer width is one class (byte..long, signed and unsigned — decoded
+// RabbitMQ type_class semantics (rabbit_misc.erl assert_args_equivalence1):
+// values are equivalent iff they are in the same type class and compare equal.
+// Every integer width is one class (byte..long, signed and unsigned, decoded
 // AMQP integers plus the uint64/int64 that CBOR-decoded metadata produces
 // after a restart); float and double are one class; longstr (string) and
-// binary ([]byte) are DIFFERENT classes. Headers matching (R9,
+// binary ([]byte) are different classes. Headers matching (
 // rabbit_exchange_type_headers.erl) uses the same classes except that a
 // longstr binding compares equal to binary header bytes (untyped Erlang
 // binaries).
@@ -89,11 +89,11 @@ func classify(v interface{}) (c fieldClass, i int64, u uint64, f float64) {
 	}
 }
 
-// argEquivalent implements RabbitMQ redeclare-argument equivalence (R7):
-// same type class AND equal value. string vs []byte are different classes
+// argEquivalent implements RabbitMQ redeclare-argument equivalence:
+// same type class and equal value. string vs []byte are different classes
 // (longstr vs binary). Tables, arrays, Decimal and other composite values
 // fall back to reflect.DeepEqual, which is reflexive so recovery's
-// self-redeclare against CBOR-decoded metadata always passes (§2.5).
+// self-redeclare against CBOR-decoded metadata always passes.
 func argEquivalent(a, b interface{}) bool {
 	ca, ia, ua, fa := classify(a)
 	cb, ib, ub, fb := classify(b)
@@ -122,8 +122,8 @@ func argEquivalent(a, b interface{}) bool {
 	}
 }
 
-// headerValueMatches implements RabbitMQ headers-exchange =:= semantics (R9):
-// like argEquivalent except string and []byte compare equal BY BYTES (Erlang
+// headerValueMatches implements RabbitMQ headers-exchange =:= semantics:
+// like argEquivalent except string and []byte compare equal by bytes (Erlang
 // binaries are untyped), and time.Time matches only a time.Time with the same
 // Unix second (RabbitMQ timestamps have second resolution).
 func headerValueMatches(binding, header interface{}) bool {

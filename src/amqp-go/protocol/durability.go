@@ -9,7 +9,7 @@ type PendingAck struct {
 	QueueName   string `json:"queue_name"`
 	DeliveryTag uint64 `json:"delivery_tag"`
 	// ConsumerTag holds the broker-internal consumer identity (Consumer.ID),
-	// not the client-visible tag — that is the key the ack ledger is addressed
+	// not the client-visible tag; it is the key the ack table is addressed
 	// by. The struct field and its serialized name are kept for on-disk
 	// compatibility with existing pending-ack records. The value is meaningless
 	// after a restart (consumer identities are process-scoped and no client's
@@ -32,20 +32,15 @@ type DurableEntityMetadata struct {
 	// Queue metadata (pointers to avoid copying sync primitives)
 	Queues []*Queue `json:"queues"`
 
-	// NO BINDING FIELD. It existed, was initialised to an empty slice by
-	// StorageEngine.GetDurableEntityMetadata, and was never appended to, so
-	// RecoveryManager.recoverBindings' loop body never executed once.
-	//
-	// Durable bindings DO survive a restart, and not through recovery: the
+	// There is no binding field. Durable bindings do survive a restart, and not
+	// through recovery: the
 	// routing path re-reads them from storage on every publish
 	// (broker/storage_broker.go calls GetExchangeBindings /
 	// GetExchangeBindingsFrom from its routing functions, ~14 sites), backed by
 	// PersistentMetadataStore.ListBindings and its caches. The CBOR files are
 	// the authority; the in-memory exchange is not. Re-establishing bindings at
-	// boot would therefore create a SECOND source of truth for a fact that is
-	// already correct, so this was deleted rather than wired (canon rule 6).
-	// Verified by experiment in .notes/loop-2/review-3.md ("THE LEAD") and
-	// re-verified in .notes/loop-2/step3-fix.md.
+	// boot would therefore create a second source of truth for a fact that is
+	// already correct, so recovery carries no bindings.
 
 	// Timestamp for recovery validation
 	LastUpdated time.Time `json:"last_updated"`

@@ -20,7 +20,7 @@ func viewByNumber(srv *Server, num uint16) (ChannelView, bool) {
 }
 
 // TestChannelView_PrefetchAtomic proves ChannelView reports the atomic
-// basic.qos prefetch count (BOB-3, spec §5.2 test 13).
+// basic.qos prefetch count.
 func TestChannelView_PrefetchAtomic(t *testing.T) {
 	srv, _ := newEntityTestServer(t)
 	conn := protocol.NewConnection(nil)
@@ -41,7 +41,7 @@ func TestChannelView_PrefetchAtomic(t *testing.T) {
 }
 
 // TestChannelView_TransactionalMirror proves tx.select flips the lock-free
-// mirror true and teardown clears it (BOB-3, spec §5.2 test 14).
+// mirror true and teardown clears it.
 func TestChannelView_TransactionalMirror(t *testing.T) {
 	srv := newTransactionTestServer(t)
 	conn, _ := newPipeConnWithFrames(t)
@@ -61,7 +61,7 @@ func TestChannelView_TransactionalMirror(t *testing.T) {
 }
 
 // TestChannelView_TransactionalMatchesManager cross-checks the mirror against
-// the transaction manager after each transition (BOB-3, spec §5.2 test 15).
+// the transaction manager after each transition.
 func TestChannelView_TransactionalMatchesManager(t *testing.T) {
 	srv := newTransactionTestServer(t)
 	conn, _ := newPipeConnWithFrames(t)
@@ -88,7 +88,7 @@ func TestChannelView_TransactionalMatchesManager(t *testing.T) {
 	require.NoError(t, srv.handleTxRollback(conn, 1, nil))
 	assertMirror("after rollback")
 
-	// Failed-commit transition (WS4 review, tx_handlers.go:146-148): with a
+	// Failed-commit transition (tx_handlers.go): with a
 	// buffered publish and no executor, the commit fails, the manager drops the
 	// channel out of tx mode, and the handler must clear the atomic mirror on
 	// the same path it closes the channel.
@@ -106,7 +106,7 @@ func TestChannelView_TransactionalMatchesManager(t *testing.T) {
 }
 
 // TestChannelView_ClosingAfterServerChannelError proves a channel the server is
-// closing reports Closing==true before close-ok (BOB-3, spec §5.2 test 16).
+// closing reports Closing==true before close-ok.
 func TestChannelView_ClosingAfterServerChannelError(t *testing.T) {
 	srv := newTransactionTestServer(t)
 	conn, _ := newPipeConnWithFrames(t)
@@ -126,7 +126,7 @@ func TestChannelView_ClosingAfterServerChannelError(t *testing.T) {
 }
 
 // TestChannelView_ClosingFalseForOpenChannel proves a healthy channel is not
-// closing (BOB-3, spec §5.2 test 17).
+// closing.
 func TestChannelView_ClosingFalseForOpenChannel(t *testing.T) {
 	srv, _ := newEntityTestServer(t)
 	conn := protocol.NewConnection(nil)

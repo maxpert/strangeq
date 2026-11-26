@@ -14,11 +14,11 @@ import (
 
 // shutdownForceJoinTimeout bounds the extra wait after ctx.Done() before
 // Shutdown gives up on live handleConnection goroutines (and refuses to close
-// storage under them — a use-after-close).
+// storage under them; a use-after-close).
 const shutdownForceJoinTimeout = 5 * time.Second
 
-// managementShutdownTimeout bounds the management surface's graceful stop
-// (OPS-043/NFR-024). The surface owns a separate listener, so a wedged admin
+// managementShutdownTimeout bounds the management surface's graceful stop.
+// The surface owns a separate listener, so a wedged admin
 // client can never delay broker teardown.
 const managementShutdownTimeout = 5 * time.Second
 
@@ -29,11 +29,10 @@ const managementShutdownTimeout = 5 * time.Second
 // still unset: the broker writes open-ok inside processConnectionOpen
 // (connection_handlers.go) and publishes the flag only after that returns
 // (server.go), while the client's Dial returns the instant it READS open-ok. A
-// Shutdown landing in that window used to close the socket with no close frame
-// at all, so the peer saw the socket die (amqp091-go synthesizes
+// Shutdown landing in that window must not close the socket without a close frame,
+// or the peer sees the socket die (amqp091-go synthesizes
 // Error{Code: FrameError, Server:false}) instead of the promised
-// connection.close 320 CONNECTION_FORCED — the exact failure CI reported on
-// TestShutdownWSB (expected 320, actual 501, Server=false).
+// connection.close 320 CONNECTION_FORCED.
 //
 // The still-handshaking branch therefore waits this long for handshakeDone to
 // settle (the handshake needs one round trip once the frames are on the wire)
@@ -108,7 +107,7 @@ func (s *Server) forceConnectionClose(c *protocol.Connection, r *connRuntime) {
 }
 
 func (s *Server) shutdown(ctx context.Context) (err error) {
-	// Shutdown telemetry (spec 06 §3.5): one result counter and the wall-clock
+	// Shutdown telemetry: one result counter and the wall-clock
 	// duration, recorded on every exit path.
 	shutdownStart := time.Now()
 	shutdownResult := ShutdownResultClean
@@ -132,7 +131,7 @@ func (s *Server) shutdown(ctx context.Context) (err error) {
 	//    teardown. It is a separate listener with its own goroutines; stopping
 	//    it first guarantees no management request can touch the broker while
 	//    it is being torn down, and its own 5 s budget keeps a wedged admin
-	//    client from delaying broker shutdown (OPS-043).
+	//    client from delaying broker shutdown.
 	if s.management != nil {
 		mctx, cancel := context.WithTimeout(context.Background(), managementShutdownTimeout)
 		if err := s.management.Shutdown(mctx); err != nil {
@@ -143,15 +142,15 @@ func (s *Server) shutdown(ctx context.Context) (err error) {
 
 	// 1. Stop accepting (idempotent; Stop already sets ShuttingDown under Lock,
 	//    and dispatchAccepted does connWG.Add under RLock after checking the
-	//    flag — so no Add can race the Wait below).
+	//    flag, so no Add can race the Wait below).
 	if err := s.Stop(); err != nil && !isListenerClosedErr(err) {
 		s.Log.Warn("shutdown: listener close error (continuing)", zap.Error(err))
 	}
 
-	// WS-I: close the publish-lease limiter so any reader still parked in a
+	// Close the publish-lease limiter so any reader still parked in a
 	// blocking Reserve fails with ErrLimiterClosed (hb==0 connections have no
 	// heartbeat writer to detect a wedged peer; this is their bounded wait).
-	// Outstanding leases — including broker-held onReleased callbacks — still
+	// Outstanding leases, including broker-held onReleased callbacks, still
 	// release normally on WAL completion.
 	s.publishLimiter().Close()
 

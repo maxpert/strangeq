@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// Job states (DATA-060…065).
+// Job states.
 const (
 	jobQueued  = "queued"
 	jobRunning = "running"
@@ -17,7 +17,7 @@ const (
 // ErrJobPoolFull is returned when the bounded job set is saturated.
 var ErrJobPoolFull = errors.New("job pool is full")
 
-// job is one asynchronous management mutation (FR-API-140…143). Jobs are
+// job is one asynchronous management mutation. Jobs are
 // in-memory only and owned by the principal that created them.
 type job struct {
 	id     string
@@ -35,7 +35,7 @@ type job struct {
 }
 
 // jobPool is a bounded worker pool owned by the management surface. It never
-// shares a goroutine with the AMQP frame processor (FR-API-143).
+// shares a goroutine with the AMQP frame processor.
 type jobPool struct {
 	mu        sync.Mutex
 	jobs      map[string]*job
@@ -142,7 +142,7 @@ func (p *jobPool) publishStats() {
 }
 
 // submit enqueues a job. It returns ErrJobPoolFull when the retained set is at
-// capacity (FR-API-142).
+// capacity.
 func (p *jobPool) submit(kind, owner string, target any, fn func() (any, error)) (*job, error) {
 	id, err := randomHex(16)
 	if err != nil {
@@ -195,7 +195,7 @@ func (p *jobPool) submit(kind, owner string, target any, fn func() (any, error))
 }
 
 // get returns the job with id, but only when owner matches (another principal
-// sees 404, FR-API-142).
+// sees 404).
 func (p *jobPool) get(id, owner string) (*job, bool) {
 	p.mu.Lock()
 	removed := p.reapLocked(p.now())
@@ -307,7 +307,7 @@ func (p *jobPool) close() {
 	p.wg.Wait()
 }
 
-// JobView is the wire shape of a job (DATA-060…065). Nullable timestamps are
+// JobView is the wire shape of a job. Nullable timestamps are
 // emitted as null until the transition happens.
 type JobView struct {
 	ID         string `json:"id"`

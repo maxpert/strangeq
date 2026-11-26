@@ -11,8 +11,8 @@ import (
 // of this design: the DEFAULT for an error nobody has classified is the safest
 // outcome, not the most dangerous one.
 //
-// Before Step 3 the boot decision was an allow-list of two fatal sentinels, so
-// an unclassified recovery error meant "boot with an empty broker and start
+// A boot decision based on an allow-list of fatal sentinels would let
+// an unclassified recovery error mean "boot with an empty broker and start
 // confirming durable publishes". Making the zero value fatal moves that
 // guarantee from "somebody remembered to extend a list" to "the type cannot
 // express the unsafe default".
@@ -26,7 +26,7 @@ func TestRecoveryOutcome_ZeroValueIsFatal(t *testing.T) {
 		t.Fatalf("the zero-value outcome does not gate the boot")
 	}
 
-	// A zero-value fault must also be fatal — it is what a struct literal that
+	// A zero-value fault must also be fatal; it is what a struct literal that
 	// forgets to set Outcome produces.
 	forgot := &RecoveryFault{Stage: "somewhere", Artifact: "/some/file"}
 	if forgot.Outcome != RecoveryFatal {

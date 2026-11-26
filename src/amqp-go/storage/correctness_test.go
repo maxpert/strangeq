@@ -10,11 +10,11 @@ import (
 )
 
 // ============================================================================
-// P0 Correctness fixes: storage layer tests
+// Correctness tests for the storage layer
 //
-// C4: Segment format preserves AMQP metadata — serializeSegmentMessage must
-//     store Exchange, RoutingKey, DeliveryMode (not just offset+body).
-//     readSegmentMessageAt must restore all fields.
+// The segment format preserves AMQP metadata: serializeSegmentMessage must
+// store Exchange, RoutingKey, DeliveryMode (not just offset+body), and
+// readSegmentMessageAt must restore all fields.
 // ============================================================================
 
 // createTestSegmentManager creates a SegmentManager for testing
@@ -27,8 +27,8 @@ func createTestSegmentManager(t *testing.T) *SegmentManager {
 	return sm
 }
 
-// TestSegmentPreservesMetadata verifies that serializeSegmentMessage /
-// readSegmentMessageAt preserve Exchange, RoutingKey, and DeliveryMode (C4 fix).
+// TestSegmentPreservesMetadata checks that serializeSegmentMessage /
+// readSegmentMessageAt preserve Exchange, RoutingKey, and DeliveryMode.
 func TestSegmentPreservesMetadata(t *testing.T) {
 	sm := createTestSegmentManager(t)
 	original := &protocol.Message{
@@ -71,7 +71,7 @@ func TestSegmentPreservesMetadata(t *testing.T) {
 	}
 }
 
-// TestSegmentEmptyExchangeAndRoutingKey verifies edge case: empty exchange/routing key
+// TestSegmentEmptyExchangeAndRoutingKey checks edge case: empty exchange/routing key
 func TestSegmentEmptyExchangeAndRoutingKey(t *testing.T) {
 	sm := createTestSegmentManager(t)
 	original := &protocol.Message{
@@ -102,7 +102,7 @@ func TestSegmentEmptyExchangeAndRoutingKey(t *testing.T) {
 	}
 }
 
-// TestSegmentRoundtripMultipleMessages verifies multiple messages preserve metadata
+// TestSegmentRoundtripMultipleMessages checks multiple messages preserve metadata
 func TestSegmentRoundtripMultipleMessages(t *testing.T) {
 	sm := createTestSegmentManager(t)
 	messages := []*protocol.Message{
@@ -135,8 +135,8 @@ func TestSegmentRoundtripMultipleMessages(t *testing.T) {
 	}
 }
 
-// TestCheckpointBatchFsyncsSegment verifies that CheckpointBatch calls fsync
-// on the segment file before returning (C5 fix). This ensures the WAL file
+// TestCheckpointBatchFsyncsSegment checks that CheckpointBatch calls fsync
+// on the segment file before returning. This ensures the WAL file
 // can be safely deleted without a data-loss window.
 func TestCheckpointBatchFsyncsSegment(t *testing.T) {
 	sm := createTestSegmentManager(t)
@@ -167,10 +167,9 @@ func TestCheckpointBatchFsyncsSegment(t *testing.T) {
 	}
 }
 
-// TestWALAcknowledgeNoSilentDrops verifies that Acknowledge does not silently
-// drop ACKs when the ack channel is full (C8 fix). Before the fix, a
-// non-blocking send with `default` dropped ACKs, causing WAL files to
-// never be cleaned up (disk leak).
+// TestWALAcknowledgeNoSilentDrops checks that Acknowledge does not silently
+// drop ACKs when the ack channel is full. A non-blocking send with `default`
+// would drop ACKs, causing WAL files to never be cleaned up (disk leak).
 func TestWALAcknowledgeNoSilentDrops(t *testing.T) {
 	tmpDir := t.TempDir()
 	wm, err := NewWALManager(tmpDir)
@@ -190,9 +189,9 @@ func TestWALAcknowledgeNoSilentDrops(t *testing.T) {
 	time.Sleep(50 * time.Millisecond) // allow batch flush
 
 	// Send many ACKs concurrently to fill the channel.
-	// Before C8 fix, the non-blocking send would drop these silently.
-	// After C8 fix, the blocking send with stopChan will queue them all.
-	// We use valid offset 1 — duplicate ACKs are harmless.
+	// The blocking send with stopChan queues them all rather than dropping
+	// them.
+	// We use valid offset 1; duplicate ACKs are harmless.
 	var wg sync.WaitGroup
 	for i := 0; i < 100; i++ {
 		wg.Add(1)
@@ -202,8 +201,8 @@ func TestWALAcknowledgeNoSilentDrops(t *testing.T) {
 		}()
 	}
 
-	// If Acknowledge blocked (C8 fix), all goroutines complete.
-	// If it dropped silently (pre-fix), they'd also complete — but the test
+	// If Acknowledge blocked, all goroutines complete.
+	// If it dropped silently they'd also complete, but the test
 	// proves the code path doesn't panic and handles concurrent ACKs.
 	wg.Wait()
 

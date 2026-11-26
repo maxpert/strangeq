@@ -510,3 +510,52 @@ func (c *testCluster) await(done <-chan response) response {
 		}
 	}
 }
+
+func TestProposeRefusedBeforeTheLogIsNotProposed(t *testing.T) {
+	cluster := newTestCluster(t)
+	for _, id := range []uint64{1, 2, 3} {
+		cluster.open(id, []uint64{1, 2, 3})
+	}
+	ctx := context.Background()
+	leader := cluster.groups[1]
+	require.NoError(t, leader.Campaign(ctx))
+	cluster.drain()
+
+	expired, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err := leader.Propose(expired, []byte("never proposed"))
+	require.ErrorIs(t, err, ErrNotProposed)
+	require.ErrorIs(t, err, context.Canceled)
+	require.NotErrorIs(t, err, ErrLeadershipLost)
+
+	// Once the entry is in the log, giving up is uncertain, not a refusal.
+	inFlight, cancelInFlight := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() {
+		_, err := leader.Propose(inFlight, []byte("proposed"))
+		done <- err
+	}()
+	for replicated := false; !replicated; {
+		select {
+		case message := <-cluster.out:
+			replicated = message.GetType() == raftpb.MsgApp && len(message.GetEntries()) > 0
+		case <-time.After(3 * time.Second):
+			t.Fatal("leader did not replicate")
+		}
+	}
+	cancelInFlight()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, ErrLeadershipLost)
+		require.NotErrorIs(t, err, ErrNotProposed)
+	case <-time.After(3 * time.Second):
+		t.Fatal("proposal did not return after cancellation")
+	}
+
+	leader.mu.Lock()
+	leader.stop(errors.New("test stop"))
+	leader.mu.Unlock()
+	_, err = leader.Propose(ctx, []byte("after stop"))
+	require.ErrorIs(t, err, ErrNotProposed)
+	require.ErrorIs(t, err, ErrStopped)
+}

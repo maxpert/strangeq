@@ -67,7 +67,7 @@ func TestReadAhead_CorrectMessageContent(t *testing.T) {
 	}
 }
 
-// TestReadAhead_ResolvesSharedBodyRefs exercises the ITER5 shared-body path
+// TestReadAhead_ResolvesSharedBodyRefs exercises the shared-body path
 // through the read-ahead buffer: messages are written as fused BodyBlock +
 // reference-record units (one body copy on disk, N refs), then read back
 // through GetMessage after the ring is cleared. The read-ahead batch reader
@@ -136,7 +136,7 @@ func TestReadAhead_ResolvesSharedBodyRefs(t *testing.T) {
 }
 
 // corruptFirstBodyBlock flips a byte inside the first WAL record's data region
-// (the ITER5 BodyBlock, which precedes its reference records per the co-location
+// (the shared BodyBlock, which precedes its reference records per the co-location
 // invariant). The corruption causes a CRC mismatch in readBodyBlockAt.
 func corruptFirstBodyBlock(t *testing.T, dataDir string) {
 	t.Helper()
@@ -166,8 +166,8 @@ func corruptFirstBodyBlock(t *testing.T, dataDir string) {
 	require.NoError(t, err)
 }
 
-// TestReadAhead_CorruptBodyBlockSkipsMessage verifies the C1 fix: when
-// readBodyBlockAt fails (here, CRC corruption), the message is SKIPPED in
+// TestReadAhead_CorruptBodyBlockSkipsMessage checks that when
+// readBodyBlockAt fails (here, CRC corruption), the message is skipped in
 // readMessageBatch rather than stored with Body==nil. The caller falls through
 // to wal.Read, which also errors, so GetMessage returns an error instead of a
 // nil-body message (silent data loss).

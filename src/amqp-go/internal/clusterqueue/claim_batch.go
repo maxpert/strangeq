@@ -78,16 +78,36 @@ func encodeClaimBatchResponse(response QueueResponse) ([]byte, error) {
 	if err != nil {
 		return encodeFrame(failure(ErrCapacity), nil)
 	}
+	var plan coldReadPlan
 	for _, delivery := range response.Deliveries {
-		frame, err = delivery.appendRecord(frame)
-		if err != nil {
-			return nil, err
-		}
+		frame = delivery.appendPlannedRecord(frame, &plan)
+	}
+	if err := plan.fill(frame); err != nil {
+		return nil, err
 	}
 	return frame, nil
 }
 
 func (d Delivery) appendRecord(frame []byte) ([]byte, error) {
+	return d.appendBody(appendRecordHeader(frame, d))
+}
+
+// appendPlannedRecord reserves the slot of a body that is neither inline nor
+// hot and leaves its read to the plan.
+func (d Delivery) appendPlannedRecord(frame []byte, plan *coldReadPlan) []byte {
+	frame = appendRecordHeader(frame, d)
+	if d.cold == nil || d.Body != nil {
+		return append(frame, d.Body...)
+	}
+	start := len(frame)
+	frame = frame[:start+d.cold.size]
+	if !d.cold.hotPayloads.copyBody(d.cold, frame[start:]) {
+		plan.add(start, d.cold)
+	}
+	return frame
+}
+
+func appendRecordHeader(frame []byte, d Delivery) []byte {
 	frame = binary.BigEndian.AppendUint64(frame, uint64(d.MessageID))
 	frame = binary.BigEndian.AppendUint64(frame, uint64(d.Attempt))
 	flags := byte(0)
@@ -98,14 +118,13 @@ func (d Delivery) appendRecord(frame []byte) ([]byte, error) {
 		flags |= deliveryPacked
 	}
 	frame = append(frame, flags)
-	frame = binary.BigEndian.AppendUint32(frame, uint32(d.bodySize()))
-	return d.appendBody(frame)
+	return binary.BigEndian.AppendUint32(frame, uint32(d.bodySize()))
 }
 
 func decodeClaimBatchResponse(response QueueResponse, body []byte) (QueueResponse, error) {
 	legacy := response.Result
 	if response.Count == 0 || response.Count > MaxClaimBatchMessages || response.Code != "" || len(response.Queues) != 0 ||
-		response.Queue.Ready > maxMessages || legacy.MessageID != 0 || legacy.Delivery.Attempt != 0 ||
+		response.Queue.Ready > maxIndexedMessages || legacy.MessageID != 0 || legacy.Delivery.Attempt != 0 ||
 		legacy.Delivery.MessageID != 0 || legacy.Delivery.Redelivered || legacy.Delivery.Packed {
 		return QueueResponse{}, ErrInvalidCommand
 	}

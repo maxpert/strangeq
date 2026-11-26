@@ -1,37 +1,37 @@
 package storage
 
-// WS-F phase 1 — pipelined group commit: TDD tests (spec §1.5).
+// Pipelined group commit tests.
 //
-// The production writer is split into a STAGER (batchWriterLoop: drains
+// The production writer is split into a stager (batchWriterLoop: drains
 // writeChan and serializes onto one of two reusable stagedBatch buffers, no
-// locks) and a COMMITTER (walCommitLoop: binds the batch's base under
+// locks) and a committer (walCommitLoop: binds the batch's base under
 // fileMutex, writes, fsyncs, indexes, rolls, then completes outside every
-// lock). These tests pin the phase 1 invariants:
+// lock). These tests pin the pipeline invariants:
 //
-//   - P1-1/P1-2: the next batch is STAGED while the current batch's fsync is
+//   - the next batch is staged while the current batch's fsync is
 //     still in flight, and no completion / read precedes the covering fsync.
-//   - P1-3: completions are strictly ordered and covered by the durable end.
-//   - P1-4/P1-5: a failed batch nacks EXACTLY itself; a batch staged behind
-//     it re-binds to the repaired base (D4).
-//   - P1-6/P1-7: rolls and writeTxAtomic interleaving between staged batches.
-//   - P1-8: a torn trailing batch recovers (at most one unfsynced batch
-//     beyond the durable end — D3).
-//   - P1-9: Close drains staged and queued work (D5).
-//   - P1-10: the shared-unit locator patch is byte-identical to direct
+//   - completions are strictly ordered and covered by the durable end.
+//   - a failed batch nacks exactly itself; a batch staged behind
+//     it re-binds to the repaired base.
+//   - rolls and writeTxAtomic interleaving between staged batches.
+//   - a torn trailing batch recovers (at most one unfsynced batch
+//     beyond the durable end).
+//   - Close drains staged and queued work.
+//   - the shared-unit locator patch is byte-identical to direct
 //     serialization.
-//   - P1-11: batches are sealed at walBatchSealBytes and the two staged
-//     buffers are retained, not reallocated (§1.4).
+//   - batches are sealed at walBatchSealBytes and the two staged
+//     buffers are retained, not reallocated.
 //
 // No test here is t.Parallel: every one installs package-global fault hooks
 // (SetWALGroupCommitFsyncForTest / SetWALWriteForTest / SetWALTruncateForTest
 // / SetWALStageHookForTest), which the hook rules (fault_hooks.go) require.
-// Every wait is a channel or counter poll with a 10s t.Fatal deadline — a
+// Every wait is a channel or counter poll with a 10s t.Fatal deadline, a
 // liveness bound, never a timing assertion. cfg.BatchSize = 8 wherever a test
 // needs exact batch boundaries; the stage observer's first-add brake makes
 // those boundaries deterministic even against scheduler preemption of the
 // enqueue loop (the stager is parked inside the hook until the whole first
 // batch has been enqueued, so the coalesce drain that follows sees every
-// record). Bodies are 64 KB (spec §1.5).
+// record). Bodies are 64 KB.
 
 import (
 	"encoding/binary"
@@ -75,7 +75,7 @@ func waitStageCount(t *testing.T, so *stageObserver, want int64, what string) {
 	for so.count.Load() < want {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for the stager to stage %s: staged=%d, want>=%d "+
-				"(10s liveness bound; the pre-pipeline writer never fires the stage hook)",
+				"(10s liveness bound; a non-pipelined writer never fires the stage hook)",
 				what, so.count.Load(), want)
 		}
 		time.Sleep(200 * time.Microsecond)
@@ -99,7 +99,7 @@ func waitErrors(t *testing.T, ch <-chan error, n int, what string) []error {
 
 // stageObserver observes the stager through SetWALStageHookForTest. It counts
 // staged records and can park the stager inside chosen adds (by cumulative
-// staged count): parking the FIRST add of a batch until the test has
+// staged count): parking the first add of a batch until the test has
 // finished enqueueing the whole batch makes that batch's membership exact,
 // because the coalesce drain that follows the release then sees every
 // record. Brake points are needed whenever a batch is enqueued while the
@@ -176,9 +176,9 @@ func (so *stageObserver) releaseBrake() {
 // fsyncGate installs a group-commit-fsync hook where the listed calls park
 // until released (signalling entered[k] first); every other call passes
 // through to f.Sync(). A listed call mapped to a non-nil error returns that
-// error after release instead of syncing (P1-4's injected fsync failure).
+// error after release instead of syncing (the injected fsync failure).
 // writeCount, when non-nil, is sampled when each gated call begins so a test
-// can prove ordering between writes and fsync entry (P1-1).
+// can prove ordering between writes and fsync entry.
 type fsyncGate struct {
 	entered    []chan struct{} // entered[k-1] closes when gated call k begins
 	release    []chan struct{} // the test closes release[k-1] to finish call k
@@ -240,10 +240,10 @@ func (g *fsyncGate) releaseAll() {
 
 // walWriteRecorder counts and captures the bytes of every group-commit write
 // under dir (through SetWALWriteForTest), optionally short-writing one chosen
-// call (realN bytes then ENOSPC) the way installOneShotWriteHook does —
+// call (realN bytes then ENOSPC) the way installOneShotWriteHook does,
 // composed here so recording and faulting share the single write-hook slot.
-// The bytes are COPIED: the writer legally reuses its buffer as soon as
-// walWrite returns (A1), so an aliasing capture would be a race.
+// The bytes are copied: the writer legally reuses its buffer as soon as
+// walWrite returns, so an aliasing capture would be a race.
 type walWriteRecorder struct {
 	dir     string
 	count   atomic.Int64
@@ -307,7 +307,7 @@ func pipelineBody(off uint64, n int) []byte {
 	return b
 }
 
-// pipelineMsg builds the standard 64 KB test message (spec §1.5: bodies
+// pipelineMsg builds the standard 64 KB test message (bodies are
 // 64 KB).
 func pipelineMsg(off uint64) *protocol.Message {
 	return &protocol.Message{
@@ -319,7 +319,7 @@ func pipelineMsg(off uint64) *protocol.Message {
 }
 
 // serializePipelineRecords packs records for offsets first..last exactly the
-// way the stager serializes ordinary records — the byte-identical expectation
+// way the stager serializes ordinary records, the byte-identical expectation
 // for a batch of 64 KB bodies.
 func serializePipelineRecords(t *testing.T, first, last uint64) []byte {
 	t.Helper()
@@ -354,19 +354,18 @@ func requireCRCValidRecords(t *testing.T, b []byte) int {
 }
 
 // ---------------------------------------------------------------------------
-// P1-1 (a): the stager stages the next batch while the current fsync blocks.
+// the stager stages the next batch while the current fsync blocks.
 // ---------------------------------------------------------------------------
 
 // TestWALPipeline_StagesNextBatchWhileFsyncBlocked gates fsync #1 (batch A),
-// then enqueues batch B. While the gate is held, B must be fully STAGED
-// (drained from writeChan and serialized — stage hook reaches 16) but NOT
+// then enqueues batch B. While the gate is held, B must be fully staged
+// (drained from writeChan and serialized, stage hook reaches 16) but not
 // written (exactly one walWrite so far). After release, write(B) must be
 // issued before fsync(B) enters, and B's written bytes must be CRC-valid and
 // byte-identical to a direct serialization.
 //
-// On the pre-pipeline writer this fails at the first stage-hook wait: the
-// single writer is parked inside the fsync, so B is never even drained from
-// writeChan.
+// A non-pipelined writer fails at the first stage-hook wait: its single writer
+// is parked inside the fsync, so B is never even drained from writeChan.
 func TestWALPipeline_StagesNextBatchWhileFsyncBlocked(t *testing.T) {
 	dir := t.TempDir()
 	cfg := DefaultWALConfig()
@@ -382,7 +381,7 @@ func TestWALPipeline_StagesNextBatchWhileFsyncBlocked(t *testing.T) {
 	defer gate.releaseAll()
 	defer so.releaseBrake()
 
-	// Batch A: 8 async writes (offsets 1..8), staged as ONE exact batch.
+	// Batch A: 8 async writes (offsets 1..8), staged as one exact batch.
 	aDone := make(chan error, 8)
 	for i := 1; i <= 8; i++ {
 		off := uint64(i)
@@ -405,11 +404,11 @@ func TestWALPipeline_StagesNextBatchWhileFsyncBlocked(t *testing.T) {
 	require.EqualValues(t, 1, rec.count.Load(),
 		"while fsync #1 is held, only batch A's bytes may have been written (B is staged, not written)")
 
-	// Release #1: write(B) must be issued BEFORE fsync(B) enters (D3).
+	// Release #1: write(B) must be issued before fsync(B) enters.
 	gate.releaseCall(1)
 	waitSignal(t, gate.entered[1], "fsync #2 (batch B)")
 	require.EqualValues(t, 2, gate.enterWrite[1],
-		"write(B) must be issued before fsync(B) begins — at fsync #2's entry exactly 2 writes must have happened")
+		"write(B) must be issued before fsync(B) begins; at fsync #2's entry exactly 2 writes must have happened")
 	gate.releaseCall(2)
 
 	// B's written bytes are CRC-valid, 8 records, byte-identical to direct
@@ -428,12 +427,12 @@ func TestWALPipeline_StagesNextBatchWhileFsyncBlocked(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// P1-2 (c): confirms are withheld until the covering fsync.
+// confirms are withheld until the covering fsync.
 // ---------------------------------------------------------------------------
 
-// TestWALPipeline_ConfirmWithheldUntilCoveringFsync extends P1-1: after
+// TestWALPipeline_ConfirmWithheldUntilCoveringFsync extends the staging test: after
 // fsync #1 releases, exactly batch A's 8 completions fire, batch B's first
-// record is NOT readable (written but not yet fsynced, so not indexed), and
+// record is not readable (written but not yet fsynced, so not indexed), and
 // only after fsync #2 releases do B's completions fire.
 func TestWALPipeline_ConfirmWithheldUntilCoveringFsync(t *testing.T) {
 	dir := t.TempDir()
@@ -468,7 +467,7 @@ func TestWALPipeline_ConfirmWithheldUntilCoveringFsync(t *testing.T) {
 	waitStageCount(t, so, 16, "batch B staged while fsync #1 is held")
 
 	// Release #1: A becomes durable (8 completions) and the committer moves
-	// on to B — write(B), then fsync #2 enters and is held again.
+	// on to B, write(B), then fsync #2 enters and is held again.
 	gate.releaseCall(1)
 	waitSignal(t, gate.entered[1], "fsync #2 (batch B)")
 
@@ -483,7 +482,7 @@ func TestWALPipeline_ConfirmWithheldUntilCoveringFsync(t *testing.T) {
 	}
 	require.EqualValues(t, 2, rec.count.Load(), "batch B must have been written by now (write #2)")
 
-	// B is written but NOT durable: offset 9 must not be readable (the index
+	// B is written but not durable: offset 9 must not be readable (the index
 	// and currentFileOffsets are populated only after a successful fsync).
 	_, rerr := wm.Read("q", 9)
 	require.Error(t, rerr, "a written-but-not-fsynced record must not be readable")
@@ -495,30 +494,30 @@ func TestWALPipeline_ConfirmWithheldUntilCoveringFsync(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// P1-3 (b): completions strictly ordered and covered by the durable end.
+// completions strictly ordered and covered by the durable end.
 // ---------------------------------------------------------------------------
 
 // TestWALPipeline_CompletionsStrictlyOrderedAndCovered drives 2,000
 // WriteAsync of 4 KB bodies. The fsync hook records the durable end
 // (f.Sync() then the file size); every completion must find its record
-// indexed AND lying entirely at or below that durable end, and completions
+// indexed and lying entirely at or below that durable end, and completions
 // must arrive in per-producer enqueue order. It also asserts the pipeline
 // property itself: at least one record must be staged while an fsync is in
-// flight (stagedDuringFsync > 0) — the part that fails on the pre-pipeline
-// writer, where nothing is staged during an fsync.
+// flight (stagedDuringFsync > 0). A non-pipelined writer stages nothing during
+// an fsync, so it would fail this part.
 //
 // BatchSize is 64 (not 8): this test does not gate specific calls, and the
 // overlap the assertion needs must not be left to luck across the ~31
 // batch/fsync windows (under -race contention the stager can be scheduled
 // such that it never lands inside a window). Instead the two hooks
-// rendezvous: the stage hook PARKS the stager at the first record of its
+// rendezvous: the stage hook parks the stager at the first record of its
 // second batch (a batch is always handed off by then, so the committer is
 // already committing the first one) until an fsync window opens, and the
-// fsync hook HOLDS the window open after a successful f.Sync() until that
-// stage lands. The overlap is therefore established by the SETUP. Both waits
+// fsync hook holds the window open after a successful f.Sync() until that
+// stage lands. The overlap is therefore established by the setup. Both waits
 // are bounded by this file's 10s liveness pattern: with no staging pipeline
-// the stage hook never fires, the hold expires, and the assertion fails
-// exactly as before — it remains falsifiable.
+// the stage hook never fires, the hold expires, and the assertion fails,
+// so the assertion still detects a missing pipeline.
 func TestWALPipeline_CompletionsStrictlyOrderedAndCovered(t *testing.T) {
 	run := func(t *testing.T, producers int) {
 		dir := t.TempDir()
@@ -556,8 +555,8 @@ func TestWALPipeline_CompletionsStrictlyOrderedAndCovered(t *testing.T) {
 			// be scheduled out of every window). The wait is bounded by this
 			// file's 10s liveness pattern: with no staging pipeline (nothing
 			// fires the stage hook) it expires, inFsync drops, and
-			// require.Positive(stagedDuringFsync) fails exactly as before, so
-			// the assertion stays falsifiable. Only the first window attempts
+			// require.Positive(stagedDuringFsync) fails, so
+			// the assertion still detects a missing pipeline. Only the first window attempts
 			// the hold: the stager is parked waiting for it, so the
 			// rendezvous completes in microseconds, and holdSettled stops a
 			// no-pipeline writer paying the bound once per batch.
@@ -573,7 +572,7 @@ func TestWALPipeline_CompletionsStrictlyOrderedAndCovered(t *testing.T) {
 		})
 		defer fsyncRestore()
 		// The stage observer counts staged records and flags any add that
-		// happens while an fsync is in flight — the overlap the pipeline
+		// happens while an fsync is in flight: the overlap the pipeline
 		// exists to create.
 		stageRestore := SetWALStageHookForTest(func(stagedRecords int) {
 			stagedTotal.Store(int64(stagedRecords))
@@ -582,7 +581,7 @@ func TestWALPipeline_CompletionsStrictlyOrderedAndCovered(t *testing.T) {
 				overlapOnce.Do(func() { close(overlapSeen) })
 				return
 			}
-			// First record of the SECOND batch: the first batch has already
+			// First record of the second batch: the first batch has already
 			// been handed off (the stager can only reach the second batch
 			// after that send completed), so the committer is busy committing
 			// it. Park until an fsync window opens, then let the stager add
@@ -681,7 +680,7 @@ func waitCompletions(t *testing.T, done <-chan struct{}, n int, what string) {
 }
 
 // ---------------------------------------------------------------------------
-// P1-4: an fsync error nacks exactly its own batch; the staged successor
+// an fsync error nacks exactly its own batch; the staged successor
 // re-binds to the repaired base.
 // ---------------------------------------------------------------------------
 
@@ -723,13 +722,13 @@ func TestWALPipeline_FsyncErrorNacksOnlyItsBatch(t *testing.T) {
 	}
 	waitStageCount(t, so, 16, "batch B staged before the fsync error is delivered")
 
-	// fsync #1 fails: A is nacked (op "fsync", repaired), its bytes removed.
+	// fsync #1 fails: a is nacked (op "fsync", repaired), its bytes removed.
 	gate.releaseCall(1)
 	for _, e := range waitErrors(t, aDone, 8, "batch A nack completions") {
 		requireWALWriteError(t, e, "fsync", true)
 	}
 
-	// B commits at the REPAIRED base: the file is exactly header + B.
+	// B commits at the repaired base: the file is exactly header + B.
 	for _, e := range waitErrors(t, bDone, 8, "batch B completions") {
 		require.NoError(t, e)
 	}
@@ -759,16 +758,16 @@ func TestWALPipeline_FsyncErrorNacksOnlyItsBatch(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// P1-5: a short write nacks exactly its batch; a batch staged behind it is
-// durable at the repaired base; I3 holds.
+// a short write nacks exactly its batch; a batch staged behind it is
+// durable at the repaired base; the offset invariant holds.
 // ---------------------------------------------------------------------------
 
-// TestWALPipeline_ShortWriteWithStagedBatch writes a leading batch W0 whose
+// TestWALPipeline_ShortWriteWithStagedBatch writes a leading batch L0 whose
 // fsync is gated, stages batch A behind it, and short-writes A (100 real
 // bytes then ENOSPC, the installOneShotWriteHook fault shape). The repair is
 // parked through the truncate hook so batch B is provably staged before the
 // repair finishes. A must be nacked with op "write" repaired; B must land at
-// the repaired base, byte-exact; I3 (file size == fileOffset) must hold.
+// the repaired base, byte-exact; the offset invariant (file size == fileOffset) must hold.
 func TestWALPipeline_ShortWriteWithStagedBatch(t *testing.T) {
 	dir := t.TempDir()
 	cfg := DefaultWALConfig()
@@ -784,29 +783,29 @@ func TestWALPipeline_ShortWriteWithStagedBatch(t *testing.T) {
 	defer gate.releaseAll()
 	defer so.releaseBrake()
 
-	// W0: a leading batch whose (passthrough-after-release) fsync is gated so
+	// L0: a leading batch whose (passthrough-after-release) fsync is gated so
 	// the later batches can be staged deterministically behind it.
 	w0Done := make(chan error, 8)
 	for i := 1; i <= 8; i++ {
 		off := uint64(i)
 		wm.WriteAsync("q", pipelineMsg(off), off, func(e error) { w0Done <- e })
 	}
-	waitSignal(t, so.brakePoint(1).engaged, "first staged record of batch W0")
+	waitSignal(t, so.brakePoint(1).engaged, "first staged record of batch L0")
 	so.releaseBrake()
-	waitStageCount(t, so, 8, "batch W0 (8 records)")
-	waitSignal(t, gate.entered[0], "fsync #1 (batch W0)")
+	waitStageCount(t, so, 8, "batch L0 (8 records)")
+	waitSignal(t, gate.entered[0], "fsync #1 (batch L0)")
 
-	// The short write lands on the NEXT group-commit write: A's.
+	// The short write lands on the next group-commit write: A's.
 	rec.realN = 100
 	rec.faultAt.Store(2)
 
-	// Batch A staged while W0's fsync is held.
+	// Batch A staged while L0's fsync is held.
 	aDone := make(chan error, 8)
 	for i := 9; i <= 16; i++ {
 		off := uint64(i)
 		wm.WriteAsync("q", pipelineMsg(off), off, func(e error) { aDone <- e })
 	}
-	waitStageCount(t, so, 16, "batch A staged behind W0")
+	waitStageCount(t, so, 16, "batch A staged behind L0")
 
 	// Park the repair truncate so B's staging provably precedes the repair.
 	truncEntered := make(chan struct{})
@@ -823,9 +822,9 @@ func TestWALPipeline_ShortWriteWithStagedBatch(t *testing.T) {
 	})
 	defer truncRestore()
 
-	// Let W0 commit; A's write then fails short and its repair parks.
+	// Let L0 commit; A's write then fails short and its repair parks.
 	gate.releaseCall(1)
-	for _, e := range waitErrors(t, w0Done, 8, "batch W0 completions") {
+	for _, e := range waitErrors(t, w0Done, 8, "batch L0 completions") {
 		require.NoError(t, e)
 	}
 	waitSignal(t, truncEntered, "A's repair truncate (parked)")
@@ -846,12 +845,12 @@ func TestWALPipeline_ShortWriteWithStagedBatch(t *testing.T) {
 		require.NoError(t, e)
 	}
 
-	// B is durable at the REPAIRED base, byte-exact.
+	// B is durable at the repaired base, byte-exact.
 	wantW0 := serializePipelineRecords(t, 1, 8)
 	wantB := serializePipelineRecords(t, 17, 24)
 	base := int64(WALHeaderSize) + int64(len(wantW0))
 	require.Equal(t, base+int64(len(wantB)), walFileSize(t, wm),
-		"the file must be exactly W0 + B (A's short write repaired back to base)")
+		"the file must be exactly L0 + B (A's short write repaired back to base)")
 
 	sharedDir := filepath.Join(dir, "wal", "shared")
 	files, err := filepath.Glob(filepath.Join(sharedDir, "*.wal"))
@@ -862,10 +861,10 @@ func TestWALPipeline_ShortWriteWithStagedBatch(t *testing.T) {
 	assert.True(t, bytesEqual(data[base:base+int64(len(wantB))], wantB),
 		"B's bytes must sit byte-exact at the repaired base")
 
-	// I3: file size == fileOffset once the locks are released.
-	require.Equal(t, walFileSize(t, wm), wm.sharedWAL.fileOffset.Load(), "WAL invariant I3")
+	// Offset invariant: file size == fileOffset once the locks are released.
+	require.Equal(t, walFileSize(t, wm), wm.sharedWAL.fileOffset.Load(), "WAL offset invariant")
 
-	// W0 and B readable in-session; A (nacked) must not be.
+	// L0 and B readable in-session; A (nacked) must not be.
 	for i := 1; i <= 8; i++ {
 		_, rerr := wm.Read("q", uint64(i))
 		require.NoError(t, rerr)
@@ -880,7 +879,7 @@ func TestWALPipeline_ShortWriteWithStagedBatch(t *testing.T) {
 		assert.Error(t, rerr, "nacked A offset %d must not be readable", i)
 	}
 
-	// Session 2 recovers exactly W0 ∪ B.
+	// Session 2 recovers exactly L0 ∪ B.
 	wm2, cerr := NewWALManager(dir)
 	require.NoError(t, cerr)
 	defer wm2.Close()
@@ -894,18 +893,18 @@ func TestWALPipeline_ShortWriteWithStagedBatch(t *testing.T) {
 	for i := 17; i <= 24; i++ {
 		want[uint64(i)] = true
 	}
-	require.Equal(t, want, got, "session 2 must recover exactly W0 ∪ B")
+	require.Equal(t, want, got, "session 2 must recover exactly L0 ∪ B")
 }
 
 // ---------------------------------------------------------------------------
-// P1-6: a roll between staged batches (shared-unit locator bound to the new
+// a roll between staged batches (shared-unit locator bound to the new
 // file's base).
 // ---------------------------------------------------------------------------
 
 // TestWALPipeline_RollBetweenStagedBatches forces a roll after every batch
 // (FileSize 256 KiB vs 8x64 KiB batches) and includes a fused shared-body
 // unit (3 subs) in a batch staged while the previous batch is committing.
-// The unit's BodyRef locator must be bound to the NEW file's base at commit;
+// The unit's BodyRef locator must be bound to the new file's base at commit;
 // every offset must be readable in-session and after restart, and the shared
 // subs must resolve to the shared body.
 func TestWALPipeline_RollBetweenStagedBatches(t *testing.T) {
@@ -938,7 +937,7 @@ func TestWALPipeline_RollBetweenStagedBatches(t *testing.T) {
 	waitSignal(t, gate.entered[0], "fsync #1 (batch 1)")
 
 	// Batch 2 (staged while batch 1's fsync is held): 7 ordinary + one fused
-	// shared unit with 3 subs (offsets 16..18), so batch 1's commit ROLLS and
+	// shared unit with 3 subs (offsets 16..18), so batch 1's commit rolls and
 	// batch 2 binds to the new file's base.
 	sharedBody := pipelineBody(1000, 65536)
 	for i := 9; i <= 15; i++ {
@@ -1029,19 +1028,19 @@ func TestWALPipeline_RollBetweenStagedBatches(t *testing.T) {
 // the write and the truncate-repair (the truncate hook parks open via
 // enter/release channels so the test can stage B deterministically before the
 // poison completes). While the repair is parked, B seals and its hand-off
-// send blocks — no hand-off generation may advance (generations count only
+// send blocks, and no hand-off generation may advance (generations count only
 // completed hand-offs). After release the file is poisoned and rolled; B must
 // bind to the fresh file (its offsets decode from the newest file, A's do
 // not), be readable in-session, and survive restart.
 func TestWALPipeline_PoisonRollWithStagedSuccessor(t *testing.T) {
-	// W8 pre-creates the next WAL file; this test inspects the EXACT newest
+	// The pre-open helper pre-creates the next WAL file; this test inspects the exact newest
 	// on-disk WAL file, so pin the inline-roll path deterministically.
 	t.Cleanup(SetWALPreopenEnabledForTest(false))
 	dir := t.TempDir()
 	cfg := DefaultWALConfig()
 	cfg.BatchSize = 8
 
-	// Inject a write fault: the second walWrite (batch A after W0) fails with
+	// Inject a write fault: the second walWrite (batch A after L0) fails with
 	// ENOSPC after 100 bytes.
 	var writeCalls int64
 	restoreWrite := SetWALWriteForTest(func(f *os.File, b []byte) (int, error) {
@@ -1064,7 +1063,7 @@ func TestWALPipeline_PoisonRollWithStagedSuccessor(t *testing.T) {
 	truncateRelease := make(chan struct{})
 	var truncateOnce sync.Once
 	// releaseTruncate un-parks the hook exactly once; it is deferred (after
-	// the wm/gate/brake defers, so it runs BEFORE wm.Close's drain in LIFO)
+	// the wm/gate/brake defers, so it runs before wm.Close's drain in LIFO)
 	// to keep an assertion failure between park and release from wedging the
 	// committer goroutine. Race-safe via sync.Once, like every brake/gate
 	// cleanup.
@@ -1079,9 +1078,9 @@ func TestWALPipeline_PoisonRollWithStagedSuccessor(t *testing.T) {
 	})
 	defer restoreTruncate()
 
-	// Gate fsync #1 (batch W0) so we can stage A before it commits.
+	// Gate fsync #1 (batch L0) so we can stage A before it commits.
 	gate := installGatedFsync(t, map[int]error{1: nil}, nil)
-	// Brake at W0's first record (1), A's first record (9) and B's first
+	// Brake at L0's first record (1), A's first record (9) and B's first
 	// record (17) so each batch's membership is deterministic; the 17 brake
 	// also parks the stager while A's repair is stuck, giving the test a
 	// deterministic hand-off-generation baseline.
@@ -1096,18 +1095,18 @@ func TestWALPipeline_PoisonRollWithStagedSuccessor(t *testing.T) {
 	// committer (registered last = runs first in LIFO).
 	defer releaseTruncate()
 
-	// W0: leading batch to get past the initial header + first seal.
+	// L0: leading batch to get past the initial header + first seal.
 	w0Done := make(chan error, 16)
 	for i := 1; i <= 8; i++ {
 		off := uint64(i)
 		wm.WriteAsync("q", pipelineMsg(off), off, func(e error) { w0Done <- e })
 	}
-	waitSignal(t, so.brakePoint(1).engaged, "first staged record of W0")
+	waitSignal(t, so.brakePoint(1).engaged, "first staged record of L0")
 	so.releasePoint(1)
-	waitStageCount(t, so, 8, "W0 staged")
-	waitSignal(t, gate.entered[0], "fsync #1 (W0)")
+	waitStageCount(t, so, 8, "L0 staged")
+	waitSignal(t, gate.entered[0], "fsync #1 (L0)")
 	gate.releaseCall(1)
-	for _, e := range waitErrors(t, w0Done, 8, "W0 completions") {
+	for _, e := range waitErrors(t, w0Done, 8, "L0 completions") {
 		require.NoError(t, e)
 	}
 
@@ -1138,7 +1137,7 @@ func TestWALPipeline_PoisonRollWithStagedSuccessor(t *testing.T) {
 	}
 	waitSignal(t, so.brakePoint(17).engaged, "first staged record of batch B (A's repair parked)")
 
-	// Baseline: every hand-off completed so far (W0 and A) is published; B
+	// Baseline: every hand-off completed so far (L0 and A) is published; B
 	// holds one unsealed record, so it cannot hand off.
 	snapsParked := wm.sharedWAL.pipelineBufsForTest()
 	require.Len(t, snapsParked, 2, "the pipeline must own two staged batch objects")
@@ -1148,7 +1147,7 @@ func TestWALPipeline_PoisonRollWithStagedSuccessor(t *testing.T) {
 	}
 
 	// Release B's first record: the remaining 7 records coalesce into the
-	// batch, which seals (8/8) and hands off — the send parks because the
+	// batch, which seals (8/8) and hands off. The send parks because the
 	// committer is stuck inside A's repair. B is fully staged while the
 	// poison has not yet completed.
 	so.releasePoint(17)
@@ -1156,7 +1155,7 @@ func TestWALPipeline_PoisonRollWithStagedSuccessor(t *testing.T) {
 
 	// While the repair is parked, B's hand-off cannot have completed: its
 	// blocking send needs the committer, which is stuck inside A's repair.
-	// Because a hand-off generation is published only AFTER the send
+	// Because a hand-off generation is published only after the send
 	// succeeds, the max published generation must still equal the baseline.
 	snapsSealed := wm.sharedWAL.pipelineBufsForTest()
 	require.Len(t, snapsSealed, 2)
@@ -1190,7 +1189,7 @@ func TestWALPipeline_PoisonRollWithStagedSuccessor(t *testing.T) {
 	require.Greater(t, wm.sharedWAL.fileNum.Load(), uint64(1),
 		"file number must have advanced past the poisoned file (rolled)")
 
-	// B's hand-off generation is published on the stager goroutine AFTER its
+	// B's hand-off generation is published on the stager goroutine after its
 	// send succeeds, so it may still be in flight when B's completions fire.
 	// One further record is the stager-side barrier: its stage hook fires on
 	// the stager after [send B → publish B → next batch → add], so observing
@@ -1200,7 +1199,7 @@ func TestWALPipeline_PoisonRollWithStagedSuccessor(t *testing.T) {
 	waitStageCount(t, so, 25, "post-barrier record staged (B's publish settled)")
 	require.NoError(t, <-cDone, "the post-barrier record must commit on the rolled file")
 
-	// B's batch must have been handed off and published AFTER the poison/roll:
+	// B's batch must have been handed off and published after the poison/roll:
 	// the generation (which counts only completed hand-offs) advanced past the
 	// value observed while A's repair was parked.
 	snapsAfter := wm.sharedWAL.pipelineBufsForTest()
@@ -1212,7 +1211,7 @@ func TestWALPipeline_PoisonRollWithStagedSuccessor(t *testing.T) {
 	require.Greater(t, afterGen, parkedGen,
 		"B's hand-off generation must advance past the parked-repair generation")
 
-	// B must live on the NEW (rolled) file, not the poisoned one: the shared
+	// B must live on the new (rolled) file, not the poisoned one: the shared
 	// directory holds ≥2 files (glob returns them sorted; names are
 	// zero-padded, so lexicographic = numeric order), and B's offsets decode
 	// from the newest file while A's nacked offsets do not.
@@ -1237,11 +1236,11 @@ func TestWALPipeline_PoisonRollWithStagedSuccessor(t *testing.T) {
 			"nacked A offset %d must not appear in the newest (rolled) WAL file", i)
 	}
 
-	// In-session reads: W0 + B readable (A was nacked).
+	// In-session reads: L0 + B readable (A was nacked).
 	for i := 1; i <= 8; i++ {
 		msg, rerr := wm.Read("q", uint64(i))
-		require.NoError(t, rerr, "in-session read of W0 offset %d", i)
-		assert.True(t, bytesEqual(msg.Body, pipelineBody(uint64(i), 65536)), "W0 offset %d body", i)
+		require.NoError(t, rerr, "in-session read of L0 offset %d", i)
+		assert.True(t, bytesEqual(msg.Body, pipelineBody(uint64(i), 65536)), "L0 offset %d body", i)
 	}
 	for i := 17; i <= 24; i++ {
 		msg, rerr := wm.Read("q", uint64(i))
@@ -1249,7 +1248,7 @@ func TestWALPipeline_PoisonRollWithStagedSuccessor(t *testing.T) {
 		assert.True(t, bytesEqual(msg.Body, pipelineBody(uint64(i), 65536)), "B offset %d body", i)
 	}
 
-	// After restart: W0 + B recovered, A absent.
+	// After restart: L0 + B recovered, a absent.
 	require.NoError(t, wm.Close())
 	wm2, cerr := NewWALManager(dir)
 	require.NoError(t, cerr)
@@ -1264,17 +1263,17 @@ func TestWALPipeline_PoisonRollWithStagedSuccessor(t *testing.T) {
 	for i := 17; i <= 25; i++ {
 		want[uint64(i)] = true
 	}
-	require.Equal(t, want, got, "session 2 must recover W0, B and the post-barrier record (A was nacked and poisoned away)")
+	require.Equal(t, want, got, "session 2 must recover L0, B and the post-barrier record (A was nacked and poisoned away)")
 }
 
 // ---------------------------------------------------------------------------
-// P1-7: writeTxAtomic interleaves between staged batches.
+// writeTxAtomic interleaves between staged batches.
 // ---------------------------------------------------------------------------
 
 // TestWALPipeline_TxInterleavesBetweenBatches gates fsync #1 (batch A),
 // starts a WriteTxAtomic (which blocks on fileMutex), and stages batch B.
 // After release, the transaction and both batches must all complete and be
-// readable, session 2 must recover everything, and I3 (armed package-wide by
+// readable, session 2 must recover everything, and the offset invariant (armed package-wide by
 // TestMain) must never fire.
 func TestWALPipeline_TxInterleavesBetweenBatches(t *testing.T) {
 	dir := t.TempDir()
@@ -1376,8 +1375,8 @@ type scannedWALRecord struct {
 // summaries. Framing is [CRC 4][len 4] followed by a payload whose first byte
 // is the record type; the v4 message payload continues
 // [flags 2][queue shortstr][offset 8]... (see bodyRefLocatorOffset). It stops
-// at the first torn trailing record — recovery's complete-record-prefix rule
-// — so a damaged tail is skipped, never mis-decoded.
+// at the first torn trailing record (recovery's complete-record-prefix rule),
+// so a damaged tail is skipped, never mis-decoded.
 func scanWALRecords(t *testing.T, data []byte) []scannedWALRecord {
 	t.Helper()
 	var recs []scannedWALRecord
@@ -1421,10 +1420,10 @@ scan:
 //
 // Schedule:
 //  1. Gate A's fsync (#1). Stage A (8 records) sealed, hand-off blocked.
-//  2. Start tx in a goroutine — it blocks on fileMutex held by A's commit.
+//  2. Start tx in a goroutine; it blocks on fileMutex held by A's commit.
 //  3. Enqueue B's first record, park the stager at the stage brake (staged=9).
-//     While parked, B cannot seal or hand off — it has only 1 record.
-//  4. Release A's fsync so A commits and releases fileMutex.
+//     While parked, B cannot seal or hand off: it has only 1 record.
+//  4. Release A's fsync so a commits and releases fileMutex.
 //  5. The tx acquires fileMutex, writes its [Begin, record, Commit] unit,
 //     releases fileMutex, and completes (we wait for txErr).
 //  6. Only now release B's stage brake so B can fill, seal and commit.
@@ -1481,7 +1480,7 @@ func TestWALPipeline_TxCompletesBetweenStagedBatches(t *testing.T) {
 	default:
 	}
 
-	// Release A's fsync: A commits and releases fileMutex.
+	// Release A's fsync: a commits and releases fileMutex.
 	gate.releaseCall(1)
 	for _, e := range waitErrors(t, aDone, 8, "batch A completions") {
 		require.NoError(t, e)
@@ -1502,7 +1501,7 @@ func TestWALPipeline_TxCompletesBetweenStagedBatches(t *testing.T) {
 	}
 
 	// Verify the exact A→Tx→B sequence in the WAL file by decoding record
-	// types, offsets and byte positions — not just completion counters.
+	// types, offsets and byte positions, not just completion counters.
 	sharedDir := filepath.Join(dir, "wal", "shared")
 	files, err := filepath.Glob(filepath.Join(sharedDir, "*.wal"))
 	require.NoError(t, err)
@@ -1515,8 +1514,8 @@ func TestWALPipeline_TxCompletesBetweenStagedBatches(t *testing.T) {
 	// Exactly 8 A records + tx Begin + 2 tx records + tx Commit + 8 B records.
 	require.Len(t, records, 20, "the WAL must hold exactly 8 A + 4 tx + 8 B records")
 
-	// Offsets are disjoint per batch: A 1–8 on "q", the tx 9–10 on "qt",
-	// B 11–18 on "q".
+	// Offsets are disjoint per batch: A 1-8 on "q", the tx 9-10 on "qt",
+	// B 11-18 on "q".
 	aOK, txOK, bOK, boundaries := 0, 0, 0, 0
 	lastARecEnd, txBeginPos, txCommitPos, firstBRecStart := -1, -1, -1, -1
 	for _, r := range records {
@@ -1578,13 +1577,13 @@ func TestWALPipeline_TxCompletesBetweenStagedBatches(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// P1-8 (d): a torn trailing staged batch recovers.
+// a torn trailing staged batch recovers.
 // ---------------------------------------------------------------------------
 
-// TestWALPipeline_TornTrailingBatchRecovers makes A durable, gates fsync #2
+// TestWALPipeline_TornTrailingBatchRecovers makes a durable, gates fsync #2
 // (batch B, written but not fsynced) and stages C (never written: the file
-// ends at end(A)+len(B)). It snapshots the WAL three ways — as-is, cut
-// mid-record inside B, and cut plus 4 KiB of zeros — and requires every
+// ends at end(A)+len(B)). It snapshots the WAL three ways (as-is, cut
+// mid-record inside B, and cut plus 4 KiB of zeros) and requires every
 // snapshot to boot, recover without error, contain all of A, contain exactly
 // the complete-record prefix of B, and contain no byte of C.
 func TestWALPipeline_TornTrailingBatchRecovers(t *testing.T) {
@@ -1593,9 +1592,9 @@ func TestWALPipeline_TornTrailingBatchRecovers(t *testing.T) {
 	cfg.BatchSize = 8
 
 	gate := installGatedFsync(t, map[int]error{2: nil}, nil) // #1 passthrough, #2 gated
-	// Brake both A's and B's first add: A is staged while the committer is
+	// Brake both A's and B's first add: a is staged while the committer is
 	// idle, and B is staged after A's (real, passthrough) fsync has already
-	// completed — in both windows the committer can be idle, so only a brake
+	// completed. In both windows the committer can be idle, so only a brake
 	// makes each batch's membership exactly 8.
 	so := installStageObserver(t, 1, 9)
 
@@ -1638,7 +1637,7 @@ func TestWALPipeline_TornTrailingBatchRecovers(t *testing.T) {
 	}
 	waitStageCount(t, so, 24, "batch C staged while fsync #2 is held")
 
-	// The snapshot: one file, ending exactly at end(A)+len(B) — no C byte.
+	// The snapshot: one file, ending exactly at end(A)+len(B), no C byte.
 	sharedDir := filepath.Join(dir, "wal", "shared")
 	files, err := filepath.Glob(filepath.Join(sharedDir, "*.wal"))
 	require.NoError(t, err)
@@ -1650,7 +1649,7 @@ func TestWALPipeline_TornTrailingBatchRecovers(t *testing.T) {
 	wantB := serializePipelineRecords(t, 9, 16)
 	endA := int64(WALHeaderSize) + int64(len(wantA))
 	require.Equal(t, endA+int64(len(wantB)), int64(len(data)),
-		"the file must end at end(A)+len(B): batch C is staged but not written (D3)")
+		"the file must end at end(A)+len(B): batch C is staged but not written")
 	require.True(t, bytesEqual(data[WALHeaderSize:endA], wantA), "A's bytes")
 	require.True(t, bytesEqual(data[endA:], wantB), "B's bytes")
 
@@ -1722,7 +1721,7 @@ func offsets(first, last uint64) map[uint64]bool {
 }
 
 // ---------------------------------------------------------------------------
-// P1-9 (e): Close drains staged and queued work.
+// Close drains staged and queued work.
 // ---------------------------------------------------------------------------
 
 // TestWALPipeline_CloseDrainsStagedAndQueued gates fsync #1 (A), stages B
@@ -1822,7 +1821,7 @@ func TestWALPipeline_CloseDrainsStagedAndQueued(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// P1-10: the shared-unit locator patch equals direct serialization.
+// the shared-unit locator patch equals direct serialization.
 // ---------------------------------------------------------------------------
 
 // TestSharedUnit_LocatorPatchEqualsDirectSerialize pins the two pieces of
@@ -1843,7 +1842,7 @@ func TestSharedUnit_LocatorPatchEqualsDirectSerialize(t *testing.T) {
 	}{
 		{"q", &protocol.Message{Exchange: "", RoutingKey: "rk", Body: []byte("shared"), DeliveryMode: 2}},
 		{"queue-with-a-longer-name", &protocol.Message{Exchange: "amq.direct", RoutingKey: "a.b.c", Body: []byte("shared"), DeliveryMode: 2, ContentType: "application/json", Priority: 3}},
-		// Headers is a SINGLE-entry map on purpose: the field-table encoder
+		// Headers is a single-entry map on purpose: the field-table encoder
 		// iterates the map unordered (protocol/methods.go serializeFieldTable),
 		// so a multi-key table makes the two serializations' bytes legitimately
 		// differ. One entry still exercises the field-table arm that follows
@@ -1854,7 +1853,7 @@ func TestSharedUnit_LocatorPatchEqualsDirectSerialize(t *testing.T) {
 	}
 
 	for _, shape := range shapes {
-		// Direct: serialize with the FINAL locator already in place.
+		// Direct: serialize with the final locator already in place.
 		directMsg := *shape.msg
 		var loc [8]byte
 		binary.BigEndian.PutUint64(loc[:], finalLoc)
@@ -1862,7 +1861,7 @@ func TestSharedUnit_LocatorPatchEqualsDirectSerialize(t *testing.T) {
 		direct, err := appendMessageRecord(nil, shape.queue, &directMsg, 42, false)
 		require.NoError(t, err)
 
-		// Staged: serialize with the RELATIVE block position, then patch.
+		// Staged: serialize with the relative block position, then patch.
 		stagedMsg := *shape.msg
 		var rel [8]byte
 		binary.BigEndian.PutUint64(rel[:], stagedRel)
@@ -1891,7 +1890,7 @@ func TestSharedUnit_LocatorPatchEqualsDirectSerialize(t *testing.T) {
 // unreachable across bursts.
 // ---------------------------------------------------------------------------
 
-// TestWALPipeline_StagedBatchResetClearsReferences verifies that reset() does
+// TestWALPipeline_StagedBatchResetClearsReferences checks that reset() does
 // not retain message bodies or callbacks via the reqs and serErr backing
 // arrays. It drives writes through the production add/reset path directly (not
 // through a WAL manager) so there is no concurrent goroutine.
@@ -1965,7 +1964,7 @@ func TestWALPipeline_StagedBatchResetClearsReferences(t *testing.T) {
 		}
 
 		// Keep a pre-reset alias to serErr's backing array so the test can
-		// prove reset CLEARED the slots (not just dropped the header).
+		// prove reset cleared the slots (not just dropped the header).
 		serErrBacking := sb.serErr[:cap(sb.serErr):cap(sb.serErr)]
 
 		sb.reset()
@@ -2006,18 +2005,18 @@ func TestWALPipeline_StagedBatchResetClearsReferences(t *testing.T) {
 	})
 }
 
-// TestWALPipeline_HandoffSnapshotStructNoPointers verifies that handoffSnapshot
-// AND pendingHandoff contain no GC-pointer-bearing fields (only
+// TestWALPipeline_HandoffSnapshotStructNoPointers checks that handoffSnapshot
+// and pendingHandoff contain no GC-pointer-bearing fields (only
 // int/int64/uintptr scalars), so publishing a snapshot never retains the
 // backing array through its metadata, and that wal_manager.go never converts
-// the captured uintptr back into an unsafe.Pointer — the only uintptr
+// the captured uintptr back into an unsafe.Pointer (the only uintptr
 // conversion in the file is the immediate, same-expression
-// uintptr(unsafe.Pointer(&sb.buf[0])) capture.
+// uintptr(unsafe.Pointer(&sb.buf[0])) capture).
 func TestWALPipeline_HandoffSnapshotStructNoPointers(t *testing.T) {
 	for _, typ := range []reflect.Type{reflect.TypeOf(handoffSnapshot{}), reflect.TypeOf(pendingHandoff{})} {
 		for i := range typ.NumField() {
 			f := typ.Field(i)
-			// Allowed kinds: int, int64, uintptr — pointer-free scalars. Any
+			// Allowed kinds: int, int64, uintptr, pointer-free scalars. Any
 			// other kind (slice, string, pointer, interface, map, array of
 			// pointers, ...) would root GC references.
 			switch f.Type.Kind() {
@@ -2046,34 +2045,34 @@ func TestWALPipeline_HandoffSnapshotStructNoPointers(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// P1-11: batches are sealed at walBatchSealBytes; the two buffers are
+// batches are sealed at walBatchSealBytes; the two buffers are
 // retained, not reallocated. Uses non-rooting handoffSnapshot metadata.
 // ---------------------------------------------------------------------------
 
 // TestWALPipeline_BatchBytesSealedAndBufferRetained shrinks walBatchSealBytes
 // to 1 MiB (restored in Cleanup), enqueues 64x64 KB (four sealed batches of
 // ~1 MiB), and asserts every write is within the seal bound (+ one record of
-// slack), that BOTH staged buffers exist with capacity within
+// slack), that both staged buffers exist with capacity within
 // maxRetainedWALBatchBytes, and that their base addresses stay stable over 5
 // further rounds of 32 records (two sealed batches each).
 //
 // Uses the stage brake/observer so that each retention round's batch
 // membership is deterministic. Every round must write at least two sealed
-// batches (one walWrite each — deterministic under any scheduling, including
-// GOMAXPROCS=1, with no sleeps), and the max published handoff generation —
-// which counts only completed hand-offs — advances every round; each buffer
+// batches (one walWrite each, deterministic under any scheduling, including
+// GOMAXPROCS=1, with no sleeps), and the max published handoff generation
+// (which counts only completed hand-offs) advances every round; each buffer
 // claimed in a round must keep its base address and capacity (reused, not
 // reallocated).
 //
-// On the pre-pipeline writer this fails twice: one ~4 MiB write (no byte
-// seal) and no retained staged buffers to observe.
+// Without the byte seal the batch would be one ~4 MiB write, and without
+// retained staged buffers there would be nothing to observe.
 func TestWALPipeline_BatchBytesSealedAndBufferRetained(t *testing.T) {
 	prevSeal := walBatchSealBytes
 	walBatchSealBytes = 1 << 20
 	t.Cleanup(func() { walBatchSealBytes = prevSeal })
 
 	dir := t.TempDir()
-	cfg := DefaultWALConfig() // BatchSize 1000: the BYTE seal is the binding bound
+	cfg := DefaultWALConfig() // BatchSize 1000: the byte seal is the binding bound
 
 	rec := installWalWriteRecorder(t, dir)
 	gate := installGatedFsync(t, map[int]error{1: nil}, rec.count.Load)
@@ -2135,14 +2134,14 @@ func TestWALPipeline_BatchBytesSealedAndBufferRetained(t *testing.T) {
 	// per round. 32 x 64 KB records need at least two ≥1 MiB-sealed batches
 	// (each batch holds at most 16 such records), so every round performs at
 	// least two hand-offs, and therefore at least two batch writes,
-	// regardless of scheduling or GOMAXPROCS — with no sleeps and no timing
+	// regardless of scheduling or GOMAXPROCS, with no sleeps and no timing
 	// assumptions.
 	//
 	// Generation bookkeeping: a hand-off's snapshot is published on the stager
-	// goroutine AFTER its send succeeds, so the round's FINAL publish may
+	// goroutine after its send succeeds, so the round's final publish may
 	// still be in flight when the last completions fire. Every earlier publish
 	// happens on the stager before it stages the next batch, hence before the
-	// last batch's completions — so a round of m ≥ 2 hand-offs always shows at
+	// last batch's completions, so a round of m ≥ 2 hand-offs always shows at
 	// least m-1 ≥ 1 published generation advance. For each buffer whose
 	// generation advanced past the round's start, its base and capacity must
 	// be stable (reused, not reallocated).
@@ -2215,7 +2214,7 @@ func TestWALPipeline_BatchBytesSealedAndBufferRetained(t *testing.T) {
 	}
 }
 
-// TestWALPipeline_OversizedBufferRelease verifies that reset() releases a buf
+// TestWALPipeline_OversizedBufferRelease checks that reset() releases a buf
 // whose capacity exceeds maxRetainedWALBatchBytes, and that the staged batch
 // stays usable afterwards.
 func TestWALPipeline_OversizedBufferRelease(t *testing.T) {

@@ -35,8 +35,8 @@ type segmentRecord struct {
 	// bodyBlock is the shared body block this record references, captured
 	// when the record was added to its inventory.
 	//
-	// IT IS A POINTER AND NOT A LOOKUP BECAUSE THE ACKNOWLEDGEMENT PATH
-	// MUST NOT TOUCH THE INVENTORY. An inventory is PER FILE and is shared
+	// It is a pointer and not a lookup because the acknowledgement path
+	// must not touch the inventory. An inventory is per file and is shared
 	// by every index shard: a file's records carry tags of many different
 	// shards, so an acknowledgement that looked the block up in the
 	// inventory's map under its own shard lock would race the committer's
@@ -44,17 +44,17 @@ type segmentRecord struct {
 	//
 	// Capturing the block once, while the inventory's maps are still
 	// private to their builder, leaves the acknowledgement path touching
-	// only ATOMIC state -- exactly what it is allowed to touch.
+	// only atomic state, which is exactly what it is allowed to touch.
 	bodyBlock *segmentBodyBlock
 }
 
 type segmentInventory struct {
-	// records is the SOURCE OF TRUTH: every physical copy this inventory
+	// records is the source of truth: every physical copy this inventory
 	// holds, keyed by its file position.
 	records map[int64]*segmentRecord
 
 	// byTag indexes every physical copy of a delivery tag, so an ACK can be
-	// resolved without walking `records`. It is a CACHE over `records`, not
+	// resolved without walking `records`. It is a cache over `records`, not
 	// a second source of truth: byTagCount is compared with len(records) and
 	// an inventory whose two views disagree is resolved by the full scan of
 	// `records` instead (see recordsForTag). An ACK must never be dropped,
@@ -65,10 +65,10 @@ type segmentInventory struct {
 	byTagCount int
 
 	// tagIndex says whether this inventory maintains the tag index at all.
-	// It is OFF for the WAL tier's inventories: the index is a cache over
+	// It is off for the WAL tier's inventories: the index is a cache over
 	// `records`, and a tier that does not resolve records by tag must not
-	// pay the memory for it. The legacy segment tier - the one whose ACK
-	// path resolves a tag per ACK - has it ON.
+	// pay the memory for it. The legacy segment tier (the one whose ACK
+	// path resolves a tag per ACK) has it on.
 	tagIndex bool
 
 	blocks map[int64]*segmentBodyBlock
@@ -76,8 +76,8 @@ type segmentInventory struct {
 
 	// durableBytes is the file's durable size.
 	//
-	// IT IS ATOMIC because it is written by the WRITER (as each batch is
-	// appended) and read by the COMPACTOR (which decides whether a rolled
+	// It is atomic because it is written by the writer (as each batch is
+	// appended) and read by the compactor (which decides whether a rolled
 	// file is more than half garbage) with no common lock. A file can roll
 	// between the writer reading the current inventory and the writer
 	// updating it, so the compactor can observe the very inventory the
@@ -88,17 +88,17 @@ type segmentInventory struct {
 	deadBytes    atomic.Int64
 
 	// uninterpretableBytes is the number of bytes in the file that this build
-	// CANNOT INTERPRET: a message record whose payload sets the reserved
+	// cannot interpret: a message record whose payload sets the reserved
 	// continuation flag, or whose body kind this build does not know. Such a
-	// record is durable data a NEWER build could read, so it is never
+	// record is durable data a newer build could read, so it is never
 	// garbage.
 	//
-	// IT IS COUNTED SEPARATELY FROM `unacked` ON PURPOSE. `unacked` is the
+	// It is counted separately from `unacked` on purpose. `unacked` is the
 	// reclaim predicate's input ("unacked == 0" means "the file holds nothing
-	// live"), and the uninterpretable bytes DO keep a file out of the reclaim
-	// sweep. But they are not a RECORD, so the COMPACTION -- which copies the
-	// records the inventory holds -- would drop them. Counting them in a
-	// dedicated counter is what lets the compaction SKIP such a file
+	// live"), and the uninterpretable bytes do keep a file out of the reclaim
+	// sweep. But they are not a record, so the compaction, which copies the
+	// records the inventory holds, would drop them. Counting them in a
+	// dedicated counter is what lets the compaction skip such a file
 	// explicitly, instead of relying on a coincidence between two accounting
 	// rules.
 	//
@@ -151,7 +151,7 @@ func (inv *segmentInventory) addRecord(r *segmentRecord) {
 	}
 	if r.bodyRef >= 0 {
 		if block := inv.blocks[r.bodyRef]; block != nil {
-			// The block is captured HERE, while the inventory's maps are
+			// The block is captured here, while the inventory's maps are
 			// still private to their builder, so the acknowledgement path
 			// never has to look the map up (see segmentRecord.bodyBlock).
 			r.bodyBlock = block
@@ -199,8 +199,8 @@ func (inv *segmentInventory) tagIndexTrusted() bool {
 // recordsForTag returns every physical copy of one delivery tag.
 //
 // The fast path is the tag index: O(copies). The fallback is the full scan of
-// `records`, which is O(records) but NEVER drops an ACK. The two are kept
-// apart on purpose - `records` is authoritative and the index is only a cache
+// `records`, which is O(records) but never drops an ACK. The two are kept
+// apart on purpose: `records` is authoritative and the index is only a cache
 // over it.
 func (inv *segmentInventory) recordsForTag(tag uint64) []*segmentRecord {
 	if inv == nil {
@@ -270,22 +270,22 @@ func (inv *segmentInventory) addBlock(position, bytes int64) {
 // markAckDetailed settles this physical copy exactly once. A shared body
 // becomes dead only when its final committed reference is acknowledged.
 //
-// It reports TWO things:
+// It reports two things:
 //
-//   - settled: whether THIS call won the compare-and-swap, i.e. whether it is
+//   - settled: whether this call won the compare-and-swap, i.e. whether it is
 //     the call that settled the copy. A second acknowledgement of the same
 //     copy is a no-op and reports false.
-//   - blockFreed: whether the copy's body block lost its LAST reference, so
+//   - blockFreed: whether the copy's body block lost its last reference, so
 //     the caller may drop the block from the inventory.
 //
-// THE ACCOUNTING IS EXACTLY WHAT IT WAS. The copy's bytes become dead bytes,
-// the inventory's unacknowledged total drops by them, and a shared body whose
-// final reference was acknowledged has its bytes counted as dead too. What
-// the eager settling adds is only WHAT HAPPENS TO THE INDEX afterwards (see
+// The accounting: the copy's bytes become dead bytes, the inventory's
+// unacknowledged total drops by them, and a shared body whose final reference
+// was acknowledged has its bytes counted as dead too. The eager settling adds
+// only what happens to the index afterwards (see
 // walIndexShard.settleRecordLocked).
 //
-// IT TOUCHES NO MAP OF THE INVENTORY. The inventory is per file and shared by
-// every shard, so the acknowledgement path may only read ATOMIC state from
+// It touches no map of the inventory. The inventory is per file and shared by
+// every shard, so the acknowledgement path may only read atomic state from
 // it.
 func (r *segmentRecord) markAckDetailed() (settled bool, blockFreed bool) {
 	if r == nil || !r.acked.CompareAndSwap(false, true) {
@@ -297,8 +297,8 @@ func (r *segmentRecord) markAckDetailed() (settled bool, blockFreed bool) {
 	}
 	inv.deadBytes.Add(r.bytes)
 	inv.unacked.Add(-r.bytes)
-	// THE BLOCK IS THE ONE CAPTURED AT PUBLICATION TIME (see
-	// segmentRecord.bodyBlock), NOT A LOOKUP IN THE INVENTORY: the
+	// The block is the one captured at publication time (see
+	// segmentRecord.bodyBlock), not a lookup in the inventory: the
 	// acknowledgement path must not touch the inventory's maps, which are
 	// shared by every shard.
 	if block := r.bodyBlock; block != nil && block.refs.Add(-1) == 0 {
@@ -320,34 +320,32 @@ func recordPositionNewer(a, b recordPos) bool {
 	return a.segmentID > b.segmentID || (a.segmentID == b.segmentID && a.position > b.position)
 }
 
-// THE INDEX MAINTENANCE ITSELF LIVES IN wal_index_shards.go, next to the
+// The index maintenance itself lives in wal_index_shards.go, next to the
 // shard it operates on: the newest-copy map, the complete-copy map and their
-// lock are PER SHARD now, so "the index" is no longer one pair of maps behind
-// one lock but 64 pairs behind 64 locks.
+// lock are per shard, so "the index" is 64 pairs of maps behind 64 locks, not
+// one pair behind one lock.
 //
-// THE SHARD IS CHOSEN BY THE DELIVERY TAG ALONE, so every physical copy of
-// one (queue, tag) lands in the SAME shard and a copy list never spans two
+// The shard is chosen by the delivery tag alone, so every physical copy of
+// one (queue, tag) lands in the same shard and a copy list never spans two
 // shards.
 
 // ---------------------------------------------------------------------------
-// THE EAGER SETTLING.
+// The eager settling.
 //
-// The WAL index used to hold a record for EVERY MESSAGE EVER PUBLISHED: a
-// record left the index only when its whole WAL FILE was reclaimed, and the
-// reclaim sweep ran every five minutes while a 64 MiB WAL file at F4 rolls
-// about 28 times per SECOND. So the maps grew without bound -- 861,000 live
-// records (~260 MB) after a 30 s window, all of them ALREADY ACKNOWLEDGED --
-// and Go's GC (which targets twice the live heap) turned that into ~520 MB of
-// extra RSS.
+// The WAL index holds only records that are not yet acknowledged, so it is
+// bounded by the in-flight set. If a record left the index only when its whole
+// WAL file was reclaimed, with the reclaim sweep running every five minutes
+// while a 64 MiB WAL file rolls about 28 times per second, the maps would grow
+// without bound: 861,000 live records (~260 MB) after a 30 s window, all of
+// them already acknowledged, and Go's GC (which targets twice the live heap)
+// would turn that into ~520 MB of extra RSS.
 //
-// The fix is to DROP A SETTLED RECORD EAGERLY, so the index holds the records
-// that are NOT YET ACKNOWLEDGED and is therefore bounded by the in-flight set.
-// The removal itself is the shard's unindexSettledRecordLocked, in
-// wal_index_shards.go.
+// A settled record is therefore dropped eagerly. The removal itself is the
+// shard's unindexSettledRecordLocked, in wal_index_shards.go.
 //
-// WHAT DOES NOT CHANGE:
+// What is unaffected:
 //
-//   - the acknowledgement STATE lives in the queue-scoped roaring64 bitmap
+//   - the acknowledgement state lives in the queue-scoped roaring64 bitmap
 //     (ackBitmaps), not in the dropped record, so it survives;
 //   - the durable bytes are not deleted: the file still holds them until the
 //     reclaim sweep unlinks it or the compaction rewrites it;
@@ -355,16 +353,16 @@ func recordPositionNewer(a, b recordPos) bool {
 //     sent only after the record's fdatasync.
 // ---------------------------------------------------------------------------
 
-// settleInventoryRecordLocked removes an ALREADY SETTLED record from its
+// settleInventoryRecordLocked removes an already settled record from its
 // inventory. It is the compaction's own use: the copy it carried over was
-// acknowledged while the rewrite was being written, so the copy is NOT in the
+// acknowledged while the rewrite was being written, so the copy is not in the
 // rewritten file and must not be in the rewritten file's inventory either.
 //
-// IT TOUCHES ONLY THE INVENTORY, never the index: the record was never
+// It touches only the inventory, never the index: the record was never
 // published to the index (the eager settling already removed the copy it
 // replaced), so there is nothing to unindex.
 //
-// The inventory it mutates is the compaction's OWN new inventory, which is
+// The inventory it mutates is the compaction's own new inventory, which is
 // not published to anybody until the rename has been installed, so no other
 // goroutine can be looking at it.
 func settleInventoryRecordLocked(r *segmentRecord, blockFreed bool) {
@@ -382,23 +380,23 @@ func settleInventoryRecordLocked(r *segmentRecord, blockFreed bool) {
 }
 
 // ---------------------------------------------------------------------------
-// TEST-ONLY observation point: how much of an inventory a lookup walked.
+// Test-only observation point: how much of an inventory a lookup walked.
 //
 // The inventory lookups (recordsForTag, tagsInBand) are the ACK path's inner
-// loop. Before the tag index existed, resolving ONE delivery tag walked EVERY
-// record of the segment, under the segment's read lock, which blocked reads
-// and compaction of that segment for as long as the walk took. At a 64 MiB
-// segment that is ~200k records per ACK.
+// loop. Resolving one delivery tag by walking every record of the segment,
+// under the segment's read lock, would block reads and compaction of that
+// segment for as long as the walk took. At a 64 MiB segment that is ~200k
+// records per ACK.
 //
 // The hook below makes that cost observable: it reports the number of
 // inventory entries a lookup examined. It follows the pattern of
-// fault_hooks.go - an atomic.Pointer to a function type, a wrapper that
+// fault_hooks.go (an atomic.Pointer to a function type, a wrapper that
 // loads-and-calls the hook, and a SetXForTest setter that returns a restore
-// function - so the production cost when unset is ONE atomic pointer load per
+// function), so the production cost when unset is one atomic pointer load per
 // lookup.
 //
-// TEST-ONLY: production code never calls the setter. Tests that install it
-// must NOT be parallel (the hook is package-global).
+// Test-only: production code never calls the setter. Tests that install it
+// must not be parallel (the hook is package-global).
 // ---------------------------------------------------------------------------
 
 // invScanHookFn observes one inventory lookup. visited is the number of
@@ -418,7 +416,7 @@ func invScanObserve(visited int) {
 
 // SetSegmentInventoryScanObserverForTest installs fn as the observer of the
 // inventory lookups the ACK and purge paths perform, and returns a restore
-// function. TEST-ONLY: it lets a test assert that resolving one delivery tag
+// function. Test-only: it lets a test assert that resolving one delivery tag
 // does not walk the whole segment. Production never calls it.
 func SetSegmentInventoryScanObserverForTest(fn func(visited int)) (restore func()) {
 	prev := invScanHook.Load()

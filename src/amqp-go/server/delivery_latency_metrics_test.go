@@ -1,6 +1,6 @@
 package server
 
-// FINDING 2 — amqp_message_delivery_duration_seconds had no production
+// amqp_message_delivery_duration_seconds had no production
 // producer: RecordDeliveryLatency was called only from sendBasicDeliver, which
 // has no production caller. Every production delivery goes through
 // sendBatchedDeliveries (contiguous) or sendBatchedDeliveriesVectored

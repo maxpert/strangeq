@@ -19,35 +19,44 @@ Include affected version (`amqp-server --version`), configuration (redact secret
 We aim to acknowledge reports within 48 hours. Fixes are released as patch
 versions and announced through a GitHub Security Advisory.
 
+## Defaults
+
+Out of the box the broker listens on `127.0.0.1:5672` with authentication,
+authorization and TLS off. Telemetry (`/metrics`, `/health`) and the management
+API are off, and bind loopback when enabled. pprof is off. Binding a
+non-loopback address with authentication off, TLS off, or `ANONYMOUS` in
+`authmechanisms` logs a startup warning but still starts.
+
 ## Security Best Practices
 
 ### Authentication
-- Enable authentication in production
-- Use PLAIN mechanism with TLS to protect credentials
-- Never use ANONYMOUS mechanism in production
-- Rotate passwords regularly
-- Use strong passwords; the broker verifies them with bcrypt (`bcrypt.CompareHashAndPassword`). The cost factor comes from the stored hash — the shipped systemd example generates cost-10 hashes.
+
+Turn on authentication for anything beyond a local test. The broker supports
+SASL `PLAIN` and `ANONYMOUS`, with users in a JSON auth file (the only backend).
+Use `PLAIN` over TLS, and never enable `ANONYMOUS` on a reachable listener.
+Passwords are stored as bcrypt hashes. The cost factor comes from the stored
+hash, and the systemd example generates cost-10 hashes. Rotate passwords on a
+schedule. See [Authorization](docs/AUTHORIZATION.md).
 
 ### Network Security
-- Enable TLS for all production deployments
-- Use valid, trusted certificates
-- Restrict network access using firewalls
 
-### Configuration Security
-- Restrict configuration, auth-file, and private-key access to their owner or
-  the service group (for example, 0600 or root-owned 0640 with group `amqp`)
-- Never commit credentials to version control
-- Keep password hashes in the protected auth file. Load private keys from
-  protected files or your deployment secret manager
+Enable TLS on every listener that leaves the host, use certificates your clients
+trust, and firewall the AMQP, management, telemetry and cluster peer ports. A
+cluster's peer token lets any holder take part in consensus, so keep it in a
+file only the service account can read. See [TLS](docs/TLS.md) and
+[Clustering](docs/CLUSTERING.md).
 
-### Storage Security
-- Protect storage directories with appropriate file permissions
-- Regular backups of persistent storage
+### Configuration and Storage
+
+Restrict the config file, auth file and private keys to their owner or the
+service group (for example 0600, or root-owned 0640 with group `amqp`). Never
+commit credentials. Load private keys from protected files or your secret
+manager. Protect the storage directory with file permissions and back it up.
 
 ### Monitoring
-- Enable Prometheus metrics
-- Set up alerts for unusual activity
-- Log authentication failures
+
+Scrape the Prometheus metrics and alert on `amqp_auth_failures_total`, resource
+alarms and errors. Keep telemetry on loopback (or behind a proxy) and pprof off.
 
 ### Example Secure Configuration
 
@@ -90,14 +99,18 @@ setup and port selection, see [TLS configuration](docs/TLS.md).
 
 ## Known Limitations
 
-1. **Rate limiting**: Basic per-IPv4/per-IPv6-/64 failed-authentication limiting only (`security.authfailurelimit`); there is no general AMQP request-rate limiting
-2. **SASL EXTERNAL**: Not supported. Mutual TLS verifies client certificates at
-   the transport layer. It does not map certificate identities to broker users.
-   Enable SASL authentication and authorization separately. Management connection
-   `secure`/`ssl` flags report TLS transport, not user authorization.
-3. **Audit logging**: Standalone management mutations can emit structured audit
-   events through the broker logger. This is not a durable audit trail, and
-   there is no general AMQP operation audit trail.
+1. **Rate limiting**: only failed authentication is limited, per IPv4 address
+   or IPv6 /64 (`security.authfailurelimit`). There's no general AMQP request-rate
+   limit.
+2. **SASL EXTERNAL**: not supported. Mutual TLS verifies client certificates at
+   the transport layer but doesn't map them to broker users. Enable SASL
+   authentication and authorization separately. The management API's
+   `secure`/`ssl` connection flags report TLS transport, not user authorization.
+3. **Audit logging**: management API mutations write structured audit records
+   to the broker log. That's not a durable audit trail, and AMQP operations
+   aren't audited.
+4. **Virtual hosts**: a vhost is a permission key only. Queues and exchanges
+   aren't separated by vhost. Raft and cluster modes accept only `/`.
 
 ## Security Checklist
 

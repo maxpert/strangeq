@@ -14,25 +14,25 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// WI7 — byte-ratio WAL compaction.
+// Byte-ratio WAL compaction.
 //
 // The WAL tier keeps every acknowledged record's bytes on disk until the file
-// is reclaimed whole (WI6). A file whose acknowledged bytes are the majority
+// is reclaimed whole. A file whose acknowledged bytes are the majority
 // of its durable bytes is mostly garbage; compaction rewrites it with only the
 // committed, unacknowledged records.
 //
 // The invariants these tests pin:
 //
-//   - Selection is by BYTE RATIO and the comparison is STRICT: exactly 50%
+//   - Selection is by byte ratio and the comparison is strict: exactly 50%
 //     dead does not compact, more than 50% does.
 //   - A compaction never loses a live record, and never resurrects an
 //     acknowledged one.
-//   - Every failure before the rename leaves the old bytes AND the old index
+//   - Every failure before the rename leaves the old bytes and the old index
 //     exactly as they were.
-//   - An acknowledgement that lands WHILE a compaction is running settles the
+//   - An acknowledgement that lands while a compaction is running settles the
 //     copy that the compaction carries over, and leaves unrelated records
 //     live.
-//   - After a compaction the read path uses the NEW layout: the dead records
+//   - After a compaction the read path uses the new layout: the dead records
 //     are gone from the file and from the index.
 //   - A shared body and a committed transaction survive a compaction and a
 //     restart: exactly the live committed messages come back.
@@ -53,9 +53,9 @@ func compactionReadFile(t *testing.T, path string) []byte {
 
 // TestSegstoreCompactionThresholdStrict pins the selection predicate: the
 // comparison is `deadBytes > threshold * durableBytes`, so exactly 50% dead
-// does NOT compact and any ratio above it does.
+// does not compact and any ratio above it does.
 //
-// The fixture computes the body sizes it needs from the MEASURED per-record
+// The fixture computes the body sizes it needs from the measured per-record
 // overhead, so the test does not hard-code the on-disk framing.
 func TestSegstoreCompactionThresholdStrict(t *testing.T) {
 	dir := t.TempDir()
@@ -69,7 +69,7 @@ func TestSegstoreCompactionThresholdStrict(t *testing.T) {
 	r0 := compactionFileSize(t, qw.currentFile.Name()) - int64(WALHeaderSize)
 	require.Greater(t, r0, int64(0), "a record must occupy more than the file header")
 
-	// Records 2..5 are sized so that acknowledging 2 and 5 makes EXACTLY half
+	// Records 2..5 are sized so that acknowledging 2 and 5 makes exactly half
 	// of the file's durable bytes dead:
 	//
 	//   durable = header + 5*R0 + 2*b1 + b2
@@ -164,7 +164,7 @@ func TestSegstoreCompactionPreservesLive(t *testing.T) {
 		"the acknowledged body must be gone from the compacted file")
 }
 
-// TestSegstoreCompactionWriteFsyncRenameFaults proves every failure BEFORE
+// TestSegstoreCompactionWriteFsyncRenameFaults proves every failure before
 // the rename leaves the old bytes and the old index untouched.
 func TestSegstoreCompactionWriteFsyncRenameFaults(t *testing.T) {
 	newFixture := func(t *testing.T) (*WALManager, string) {
@@ -180,8 +180,8 @@ func TestSegstoreCompactionWriteFsyncRenameFaults(t *testing.T) {
 		return wm, path
 	}
 
-	// The control: with no fault injected, the SAME fixture IS compacted. It
-	// is what makes the three fault cases meaningful — "the bytes did not
+	// The control: with no fault injected, the same fixture is compacted. It
+	// is what makes the three fault cases meaningful: "the bytes did not
 	// change" is only evidence if "the bytes would have changed" is true.
 	t.Run("control", func(t *testing.T) {
 		wm, path := newFixture(t)
@@ -242,7 +242,7 @@ func TestSegstoreCompactionWriteFsyncRenameFaults(t *testing.T) {
 		before := compactionReadFile(t, path)
 
 		restore := SetWALRenameForTest(func(oldPath, newPath string) error {
-			// The install holds EVERY SHARD's WRITE lock, so neither a writer
+			// The install holds every shard's write lock, so neither a writer
 			// nor a reader can take a shard's lock while the rename happens.
 			for i := range qw.indexShards {
 				require.False(t, qw.indexShards[i].mu.TryLock(),
@@ -262,7 +262,7 @@ func TestSegstoreCompactionWriteFsyncRenameFaults(t *testing.T) {
 	})
 }
 
-// TestSegmentAckDuringCompaction proves an acknowledgement that lands WHILE
+// TestSegmentAckDuringCompaction proves an acknowledgement that lands while
 // a compaction is running settles the copy the compaction carries over, and
 // leaves the unrelated records live.
 //
@@ -323,7 +323,7 @@ func TestSegmentAckDuringCompaction(t *testing.T) {
 	require.True(t, errors.Is(err, fs.ErrNotExist))
 }
 
-// TestSegstoreCompactionReadLayoutExclusion proves the read path uses the NEW
+// TestSegstoreCompactionReadLayoutExclusion proves the read path uses the new
 // layout after a compaction: the dead records are gone from the file and from
 // the index, the live ones are read from their new positions, and the read
 // happens under the index read lock (so a compaction cannot swap the layout
@@ -335,7 +335,7 @@ func TestSegstoreCompactionReadLayoutExclusion(t *testing.T) {
 	t.Cleanup(func() { _ = wm.Close() })
 	qw := wm.sharedWAL
 
-	// The dead record is written FIRST, so dropping it shifts every live
+	// The dead record is written first, so dropping it shifts every live
 	// record to a new position: the read layout must change.
 	writeSegstoreReclaimRecord(t, wm, "dead", 1, strings.Repeat("d", 4096))
 	writeSegstoreReclaimRecord(t, wm, "live", 1, "one")
@@ -353,11 +353,11 @@ func TestSegstoreCompactionReadLayoutExclusion(t *testing.T) {
 	newPosition := newEntry.pos.position
 	require.NotEqual(t, oldPosition, newPosition, "the compacted layout must differ from the old one")
 
-	// The read must hit the NEW position, under the index read lock.
+	// The read must hit the new position, under the index read lock.
 	var seen []int64
 	restore := SetWALReadAtForTest(func(f *os.File, b []byte, off int64) (int, error) {
 		seen = append(seen, off)
-		// The read holds ITS SHARD's read lock through the ReadAt, so the
+		// The read holds its shard's read lock through the ReadAt, so the
 		// compaction (which takes every shard's write lock) cannot swap the
 		// layout under it.
 		sh := qw.shardForTag(1)
@@ -382,7 +382,7 @@ func TestSegstoreCompactionReadLayoutExclusion(t *testing.T) {
 }
 
 // TestSegstoreCompactionSharedBodyTxRestart proves a shared body and a
-// committed transaction survive a compaction AND a restart: exactly the live
+// committed transaction survive a compaction and a restart: exactly the live
 // committed messages come back, with their bodies intact.
 func TestSegstoreCompactionSharedBodyTxRestart(t *testing.T) {
 	dir := t.TempDir()
@@ -433,12 +433,12 @@ func TestSegstoreCompactionSharedBodyTxRestart(t *testing.T) {
 }
 
 // TestSegstoreCompactionSharedBodyLiveRead proves a shared body survives a
-// compaction ON THE LIVE PATH: the record's body locator is remapped to the
+// compaction on the live path: the record's body locator is remapped to the
 // block's new position, and the delivery path resolves the body through that
 // new locator.
 //
 // The restart path is covered by TestSegstoreCompactionSharedBodyTxRestart;
-// this one covers the read that happens WITHOUT a restart, which is the path
+// this one covers the read that happens without a restart, which is the path
 // that resolves a BodyBlock by absolute offset.
 func TestSegstoreCompactionSharedBodyLiveRead(t *testing.T) {
 	dir := t.TempDir()
@@ -447,7 +447,7 @@ func TestSegstoreCompactionSharedBodyLiveRead(t *testing.T) {
 	t.Cleanup(func() { _ = wm.Close() })
 	qw := wm.sharedWAL
 
-	// The acknowledged bulk is written FIRST, so dropping it moves the shared
+	// The acknowledged bulk is written first, so dropping it moves the shared
 	// BodyBlock and the remapping of the locator is observable.
 	writeSegstoreReclaimRecord(t, wm, "dead", 1, strings.Repeat("d", 8192))
 
@@ -485,7 +485,7 @@ func TestSegstoreCompactionSharedBodyLiveRead(t *testing.T) {
 // compacted copy is written" and "the compacted copy is installed" does not
 // leak a file forever: the boot removes the orphan.
 //
-// The orphan is a PARTIAL DUPLICATE of a file that still holds every record,
+// The orphan is a partial duplicate of a file that still holds every record,
 // so removing it loses nothing.
 func TestSegstoreCompactionBootRemovesOrphans(t *testing.T) {
 	dir := t.TempDir()
@@ -498,7 +498,7 @@ func TestSegstoreCompactionBootRemovesOrphans(t *testing.T) {
 	// The orphan a crashed compaction leaves behind.
 	orphan := path + ".compact"
 	require.NoError(t, os.WriteFile(orphan, []byte("partial copy"), 0644))
-	// A file that merely LOOKS similar is not an orphan and must survive.
+	// A file that merely looks similar is not an orphan and must survive.
 	foreign := filepath.Join(filepath.Dir(path), "not-a-number.wal.compact")
 	require.NoError(t, os.WriteFile(foreign, []byte("foreign"), 0644))
 

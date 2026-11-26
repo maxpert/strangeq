@@ -18,8 +18,8 @@ type pkgSection struct {
 }
 
 // splitByPackage splits a benchmark output stream that may contain results
-// from several packages — e.g. `make bench-gate` appends one `go test <pkg>
-// -bench=...` invocation's output per in-scope package into a single file —
+// from several packages (e.g. `make bench-gate` appends one `go test <pkg>
+// -bench=...` invocation's output per in-scope package into a single file)
 // into one section per package, keyed by the import path on each
 // "pkg: <import-path>" line.
 //
@@ -27,7 +27,7 @@ type pkgSection struct {
 // single committed baseline file: two benchmarks that happen to share a
 // name in different packages (root/broker/storage/protocol) never end up in
 // the same benchstat comparison, because they never share a benchstat input
-// file — each package's body is diffed against its own baseline body only
+// file: each package's body is diffed against its own baseline body only
 // (see main.go).
 //
 // Metadata-line attribution is not uniform, and getting it wrong silently
@@ -35,18 +35,17 @@ type pkgSection struct {
 //
 //	goos: / goarch: / pkg: / cpu:
 //
-// — goos and goarch BEFORE the "pkg:" line, cpu AFTER it. Treating all three
-// as "buffer until the next pkg: line" (which this function used to do)
-// therefore attached every package's cpu line to the FOLLOWING package's
-// section, left the first package with no cpu line at all, and dropped the
-// last package's entirely.
+// goos and goarch come before the "pkg:" line, cpu after it. Treating all three
+// as "buffer until the next pkg: line" would therefore attach every package's
+// cpu line to the following package's section, leave the first package with no
+// cpu line at all, and drop the last package's entirely.
 //
 // That is not cosmetic: the cpu line is the only record of which machine a
 // section was measured on, benchstat keys its configurations on it, and
 // main.go refuses to compare sections whose configurations differ. A section
 // that has lost its cpu line compares as if it were same-hardware.
 //
-// The rule used instead: a metadata line belongs to the OPEN section if that
+// The rule used instead: a metadata line belongs to the open section if that
 // section has not started emitting results yet (i.e. it is still inside its
 // own header), and otherwise begins the preamble of the next section.
 func splitByPackage(data []byte) []pkgSection {
@@ -120,7 +119,7 @@ func isMetadataLine(line string) bool {
 }
 
 // sectionConfig extracts a section's machine/toolchain identity. A key absent
-// from the section is absent from the map — callers must treat
+// from the section is absent from the map; callers must treat
 // present-on-one-side-only as a mismatch, not as a match, since a section
 // that never recorded its cpu is a section whose hardware is unknown, not one
 // whose hardware agrees.

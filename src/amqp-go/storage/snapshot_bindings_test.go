@@ -20,7 +20,6 @@ func newMetaStore(t *testing.T) *PersistentMetadataStore {
 // TestSnapshotBindings_QueueFromCacheNoDisk proves the queue-binding path is
 // served entirely from the authoritative in-memory cache: after the on-disk
 // bindings directory is renamed away, the snapshot still returns every binding
-// (spec mgmt-04 §5.1 test 1 / C-1).
 func TestSnapshotBindings_QueueFromCacheNoDisk(t *testing.T) {
 	pm := newMetaStore(t)
 
@@ -46,7 +45,7 @@ func TestSnapshotBindings_QueueFromCacheNoDisk(t *testing.T) {
 }
 
 // TestSnapshotBindings_ExchangeFromDisk proves exchange-to-exchange bindings are
-// read from the metadata directory (spec mgmt-04 §5.1 test 2).
+// read from the metadata directory.
 func TestSnapshotBindings_ExchangeFromDisk(t *testing.T) {
 	pm := newMetaStore(t)
 
@@ -71,7 +70,7 @@ func TestSnapshotBindings_ExchangeFromDisk(t *testing.T) {
 type exchangeBindingView struct{ src, dst string }
 
 // TestSnapshotBindings_EmptyIsEmptySlice proves an empty store yields two empty
-// (non-nil) slices and no error (spec mgmt-04 §5.1 test 3).
+// (non-nil) slices and no error.
 func TestSnapshotBindings_EmptyIsEmptySlice(t *testing.T) {
 	pm := newMetaStore(t)
 

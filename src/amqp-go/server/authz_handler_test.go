@@ -23,7 +23,7 @@ type serializer interface {
 }
 
 // ============================================================================
-// B4: Per-operation authorization checks in handlers (spec-driven)
+// Per-operation authorization checks in handlers
 //
 // RabbitMQ permission table (AMQP 0.9.1 operation → permission mapping):
 //
@@ -81,7 +81,7 @@ func newB4Server(t *testing.T, authEnabled bool, users []auth.UserEntry) *Server
 		MetricsCollector: &NoOpMetricsCollector{},
 		Authenticator:    authenticator,
 	}
-	// E8/C4: bare &Server{} ⇒ Shutdown closes neither broker nor storage. Close
+	// Bare &Server{} ⇒ Shutdown closes neither broker nor storage. Close
 	// explicitly, broker FIRST then storage.
 	t.Cleanup(func() {
 		storageBroker.Close() // does NOT close storage

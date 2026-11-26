@@ -60,42 +60,32 @@ func TestTransientRace_NoStrandUnderConcurrentPublishers(t *testing.T) {
 		close(start)
 		wg.Wait()
 
-		// Wait for every message to be HANDED OFF, not merely claimed.
+		// Wait for every message to be handed off, not merely claimed.
 		//
-		// This predicate was `qs.tail.Load() >= qs.head.Load()` and was unsound
-		// from the day it was written (it failed ~12/100 here and ~3/100 on
-		// pristine main — same mechanism, different timing luck). Claim's CAS
-		// advances tail BEFORE deliverMessage runs, so tail >= head certifies
-		// "all tags CLAIMED", not "all messages DELIVERED". It goes true while
-		// the last delivery is still in flight; UnregisterConsumer then closes
-		// stopCh, deliverMessage's select has both cases ready, Go picks at
-		// random, and when stopCh wins the message is requeued — which is
-		// CORRECT basic.cancel semantics (AMQP 0-9-1 §1.8.3.6). WaitingCount()
-		// == 1 is then the true ready depth, not a leak: the counters are
-		// right and the old predicate was asserting something the code never
-		// promised.
+		// The predicate `qs.tail.Load() >= qs.head.Load()` is unsound here. Claim's
+		// CAS advances tail before deliverMessage runs, so tail >= head certifies
+		// "all tags claimed", not "all messages delivered". It goes true while the
+		// last delivery is still in flight; UnregisterConsumer then closes stopCh,
+		// deliverMessage's select has both cases ready, Go picks at random, and
+		// when stopCh wins the message is requeued, which is correct basic.cancel
+		// semantics (AMQP 0-9-1). WaitingCount() == 1 is then the true ready depth,
+		// not a leak: the counters are right and the predicate asserts something
+		// the code never promises.
 		//
-		// delivered == total is the contract this test's own doc comment
-		// already claims ("every published message must be delivered") but
-		// never asserted. It is deterministic: once all 40 are delivered AND
-		// drained, the requeue branch above is unreachable, so waiting and
-		// inflight are provably 0 by the time they are sampled.
+		// delivered == total is the contract this test's own doc comment claims
+		// ("every published message must be delivered"). It is deterministic: once
+		// all 40 are delivered and drained, the requeue branch above is
+		// unreachable, so waiting and inflight are provably 0 by the time they are
+		// sampled.
 		//
-		// Evidence, kept separate from the reasoning:
-		//   MEASURED here — 0 failures in 1,000 iterations (-count=10 x 100
-		//   queues) in isolation, against a ~12.5% failure rate for the old
-		//   predicate; and mutation-proven — deleting the reserve-at-mint
-		//   line in FrontierReserve (the exact "without always-reserve-at-mint"
-		//   condition this test's header names) fails it loudly with
-		//   "consumer did not deliver all 40 messages".
-		//   ANALYTICAL, not measured — that this is strictly stronger than
-		//   tail >= head because a gap-skipped strand still satisfies the old
-		//   predicate. Under the mutation above the old predicate's run also
-		//   failed, but via the WaitingCount assertion (-3970) rather than the
-		//   drain check, so that mutation does not by itself separate the two.
+		// Measured: 0 failures in 1,000 iterations (-count=10 x 100 queues) in
+		// isolation, against a ~12.5% failure rate for the tail >= head predicate.
+		// Deleting the reserve-at-mint line in FrontierReserve fails it loudly with
+		// "consumer did not deliver all 40 messages". By analysis it is strictly
+		// stronger than tail >= head, because a gap-skipped strand still satisfies
+		// the tail >= head predicate.
 		//
-		// Approved by team-lead on the Fable root-cause analysis; a settle
-		// window or retry was explicitly refused and is NOT what this is.
+		// A settle window or retry is not what this is.
 		const wantDelivered = publishersPerQueue * msgsPerPublisher
 		require.Eventually(t, func() bool {
 			return delivered.Load() == int64(wantDelivered)

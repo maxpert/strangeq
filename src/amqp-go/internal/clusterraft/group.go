@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/maxpert/amqp-go/internal/clusterproposal"
@@ -30,6 +31,9 @@ var (
 	ErrTooLarge          = errors.New("raft command exceeds size limit")
 	// ErrBusy identifies a proposal rejected before entering the Raft log.
 	ErrBusy = errors.New("raft could not accept proposal")
+	// ErrNotProposed identifies a proposal refused before it entered the Raft
+	// log because the group had stopped or the caller's context had ended.
+	ErrNotProposed = errors.New("raft proposal refused before the log")
 )
 
 // Methods on Machine execute serially in Raft log order. Returned byte slices
@@ -60,6 +64,9 @@ type Config struct {
 	Machine     Machine
 	// DeferJournalCommit allows independent commit progress to wait for a
 	// later durability fence. Only use it for journal-backed data shards.
+	// It also lets committed, locally durable entries apply and answer before
+	// the record of their commit is journaled; that record follows in the next
+	// append, and is journaled before any checkpoint and at close.
 	DeferJournalCommit bool
 	// ProcessDurability permits kernel-write completion for this data group when
 	// its journal owner is in isolated process mode. Catalog groups leave it off.
@@ -68,9 +75,21 @@ type Config struct {
 	// lock. Only use it for journal-backed data shards.
 	BackgroundJournalCheckpoints bool
 	AssignmentReplicaBodies      bool
+	// RefSnapshotTransfer makes Raft's Snapshot() return a small token instead
+	// of the blob. It only applies to a machine that snapshots body references.
+	RefSnapshotTransfer bool
 	// GatherProposal may assign an idle-writer wait to selected commands.
 	// Later proposals and Raft inputs can flush the accepted command early.
 	GatherProposal func([]byte) time.Duration
+	// PeerPressure reports whether any other voter of this group is pressured
+	// and the smallest room those voters have left for bounded growth, with
+	// PeerBoundedSlack already taken off and the rest split among the leader
+	// nodes. With no pressured peer it must return (false, math.MaxInt64)
+	// after one atomic load. PeerDebit, set with it, grants a bounded command
+	// of n bytes only if every pressured voter has n of that room, and charges
+	// it to them.
+	PeerPressure func() (pressured bool, minRoom int64)
+	PeerDebit    func(n, slack int64) bool
 	// Send enqueues a message and returns promptly. The transport owns its
 	// message and reports the eventual transport outcome of every snapshot.
 	Send                                          func(*pb.Message) error
@@ -95,6 +114,10 @@ type key [clusterproposal.PrefixBytes]byte
 type response struct {
 	body []byte
 	err  error
+	// encode and finish are set only by handOffCapturedReply. The receiver
+	// materializes the reply off Group.mu and calls finish exactly once.
+	encode func() ([]byte, error)
+	finish func()
 }
 
 type configProposal struct {
@@ -109,6 +132,7 @@ type Group struct {
 	storeFailed                                   <-chan struct{}
 	node                                          *raft.RawNode
 	conf                                          *pb.ConfState
+	voters                                        atomic.Pointer[[]uint64] // voters of conf, sorted; replaced on each conf change
 	applied, configIndex, snapshotIndex, logBytes uint64
 	appliedLogBytes                               uint64
 	pending                                       map[key]chan response
@@ -127,6 +151,18 @@ type Group struct {
 	checkpointWorkers                             sync.WaitGroup
 	replyWorkers                                  sync.WaitGroup
 	routineCheckpoint                             *routineJournalCheckpoint
+	pressureCheckpoint                            bool
+	lastPressureCheckpoint                        time.Time
+	followers                                     map[uint64]followerWatch // leader only; under mu
+	checkpointReleaseMark                         uint64
+	holdMu                                        sync.Mutex
+	holds                                         map[*checkpointHold]struct{}
+	skipConfigCheckpoint                          func() bool // Test seam.
+	addsNoBody                                    func([]byte) bool
+	bounded                                       func([]byte) bool
+	boundedQueued                                 int64 // charged, submitted, not yet in a taken Ready; under mu
+	inboundQueued                                 int64 // peer appends' charges, held like boundedQueued; under mu
+	staleSnapDrops                                atomic.Int64
 	appendJobs                                    chan *appendJob
 	appending                                     *appendJob
 	proposalGather                                *time.Timer
@@ -215,6 +251,13 @@ func (n *journalGroupNode) openValidatedGroup(config Config) (_ *Group, err erro
 		maxReadyInputBytes: maxReadyInputBytes, maxBufferedBytes: min(maxUncommittedBytes, maxReadyInputBytes),
 	}
 	defer g.stopOnStoreReadError(&err)
+	if machine, ok := config.Machine.(interface{ AddsNoBody([]byte) bool }); ok {
+		g.addsNoBody = machine.AddsNoBody
+	}
+	if machine, ok := config.Machine.(interface{ BoundedUnderPressure([]byte) bool }); ok {
+		g.bounded = machine.BoundedUnderPressure
+	}
+	store.configIndex = func() uint64 { return g.configIndex }
 	if !raft.IsEmptySnap(snapshot) {
 		if err := g.restore(snapshot); err != nil {
 			return nil, err
@@ -261,19 +304,35 @@ func (g *Group) runTicks() {
 	}
 }
 
-func (g *Group) restore(snapshot *pb.Snapshot) error {
-	confIndex, data, err := decodeSnapshot(snapshot)
-	if err != nil {
-		return err
+// setConf installs a new configuration and publishes its voters (both halves
+// of a joint configuration, learners excluded) for lock-free readers.
+func (g *Group) setConf(conf *pb.ConfState) {
+	g.conf = conf
+	voters := slices.Concat(conf.GetVoters(), conf.GetVotersOutgoing())
+	slices.Sort(voters)
+	voters = slices.Compact(voters)
+	g.voters.Store(&voters)
+}
+
+// Voters returns the group's current voters, sorted. The slice is shared and
+// must not be modified. It never takes g.mu.
+func (g *Group) Voters() []uint64 {
+	if voters := g.voters.Load(); voters != nil {
+		return *voters
 	}
-	if err := g.cfg.Machine.Restore(data); err != nil {
+	return nil
+}
+
+func (g *Group) restore(snapshot *pb.Snapshot) error {
+	confIndex, err := g.restoreSnapshot(snapshot)
+	if err != nil {
 		return err
 	}
 	meta := snapshot.GetMetadata()
 	g.applied = meta.GetIndex()
 	g.snapshotIndex = g.applied
 	g.configIndex = confIndex
-	g.conf = meta.GetConfState()
+	g.setConf(meta.GetConfState())
 	g.logBytes, g.appliedLogBytes = 0, 0
 	g.discardObsoleteRoutineCheckpoint()
 	return nil
@@ -305,7 +364,7 @@ func (g *Group) apply(entry *pb.Entry) error {
 		if err := proto.Unmarshal(entry.GetData(), change); err != nil {
 			return err
 		}
-		g.conf = g.node.ApplyConfChange(change)
+		g.setConf(g.node.ApplyConfChange(change))
 		g.configIndex = entry.GetIndex()
 		g.complete(change.GetContext(), nil)
 	case pb.EntryConfChangeV2:
@@ -313,7 +372,7 @@ func (g *Group) apply(entry *pb.Entry) error {
 		if err := proto.Unmarshal(entry.GetData(), change); err != nil {
 			return err
 		}
-		g.conf = g.node.ApplyConfChange(change)
+		g.setConf(g.node.ApplyConfChange(change))
 		g.configIndex = entry.GetIndex()
 		g.complete(change.GetContext(), nil)
 	default:
@@ -360,7 +419,7 @@ func (g *Group) applyCommand(entry *pb.Entry) error {
 			var encode func() ([]byte, error)
 			reply, encode, err = captured.ApplyJournaledReply(command, wantReply, source)
 			if err == nil && encode != nil && wantReply {
-				return g.completeCapturedReply(key(id), journal, encode)
+				return g.handOffCapturedReply(key(id), encode)
 			}
 		} else {
 			reply, err = machine.ApplyJournaled(command, wantReply, source)
@@ -399,6 +458,16 @@ func (g *Group) checkpoint() error {
 	if g.applied == g.snapshotIndex {
 		return nil
 	}
+	// Read before capture, so a release that races the capture re-arms the
+	// pressure trigger instead of being lost.
+	mark := g.groupSpanReleases()
+	if machine, ok := g.cfg.Machine.(refSnapshotMachine); ok {
+		if err := g.refCheckpoint(machine); err != nil {
+			return err
+		}
+		g.checkpointReleaseMark = mark
+		return nil
+	}
 	data, err := g.checkpointData()
 	if err != nil {
 		return err
@@ -407,6 +476,7 @@ func (g *Group) checkpoint() error {
 		return err
 	}
 	g.recordCheckpoint(g.applied)
+	g.checkpointReleaseMark = mark
 	return nil
 }
 
@@ -439,6 +509,12 @@ func (g *Group) stop(err error) {
 		g.terminal = errors.Join(ErrStopped, err)
 		close(g.done)
 		g.takeGatheredProposal()
+		g.releaseCharges(g.boundedQueued, g.inboundQueued)
+		g.boundedQueued, g.inboundQueued = 0, 0
+		if g.appending != nil {
+			g.releaseCharges(g.appending.bounded, g.appending.inbound)
+			g.appending.bounded, g.appending.inbound = 0, 0
+		}
 		if work := g.routineCheckpoint; work != nil && work.ref.name != "" {
 			g.releaseRoutineCheckpoint(true)
 		}
@@ -483,6 +559,10 @@ func (g *Group) drive(syncWrites bool) error {
 			return err
 		}
 		status := g.node.BasicStatus()
+		if err := g.applyAhead(status); err != nil {
+			g.stop(err)
+			return err
+		}
 		if status.RaftState != raft.StateLeader {
 			g.failPending(ErrLeadershipLost)
 		}
@@ -520,17 +600,17 @@ func (g *Group) changeAndDrive(ctx context.Context, inputBytes uint64, syncWrite
 		}
 	}
 	if err := g.stopped(); err != nil {
-		return err
+		return errors.Join(ErrNotProposed, err)
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return errors.Join(ErrNotProposed, err)
 	}
 	if !syncWrites && g.exclusiveWaiters > 0 {
 		return ErrBusy
 	}
 	if g.appending != nil {
 		// Bound inputs RawNode can retain while the current write is stalled.
-		if g.bufferedOps >= min(64, g.cfg.MaxPending) || inputBytes > g.maxBufferedBytes-g.bufferedBytes {
+		if g.bufferedOps >= min(1024, g.cfg.MaxPending) || inputBytes > g.maxBufferedBytes-g.bufferedBytes {
 			return ErrBusy
 		}
 		g.bufferedOps++
@@ -572,9 +652,16 @@ func (g *Group) Campaign(ctx context.Context) error {
 func (g *Group) Tick(ctx context.Context) error {
 	return g.change(ctx, func() error {
 		g.node.Tick()
+		g.watchStalledFollowers(time.Now())
+		if q := g.groupQuota(); q != nil && q.maintenanceDue(time.Now()) {
+			g.store.node.kickPressureMaintenance()
+			if g.pressureCheckpointDue(time.Now()) {
+				g.pressureCheckpoint = true
+			}
+		}
 		// An idle shard might have no Ready work of its own while other
 		// shards rotate the journal files it references.
-		if g.appending == nil && g.journalCheckpointNeeded() {
+		if g.appending == nil && (g.journalCheckpointNeeded() || g.pressureCheckpoint) {
 			if err := g.maintainCheckpoint(false); err != nil {
 				g.stop(err)
 				return err
@@ -591,33 +678,107 @@ func (g *Group) Step(ctx context.Context, message *pb.Message) error {
 	if message.GetType() == pb.MsgReadIndex || message.GetType() == pb.MsgReadIndexResp {
 		return errors.New("raft read index must be requested locally on the leader")
 	}
-	inputBytes, err := g.journalPeerInputBytes(message, uint64(proto.Size(message)))
+	if err := g.checkInboundSnapshot(message); err != nil {
+		return err
+	}
+	encodedSize := uint64(proto.Size(message))
+	var charge int64
+	if g.addsNoBody != nil {
+		var admitted bool
+		if charge, admitted = g.admitPeerAppend(message, encodedSize); !admitted {
+			return nil
+		}
+	}
+	inputBytes, err := g.journalPeerInputBytes(message, encodedSize)
 	if err != nil {
+		g.releaseInbound(charge)
 		return err
 	}
 	// A successful snapshot transport receipt still represents a durable
 	// installation (or an already-applied snapshot). Other messages are
 	// accepted for processing; Raft acknowledgements carry durability.
-	return g.changeWithStorage(ctx, inputBytes, message.GetType() == pb.MsgSnap, func() error {
-		if err := g.node.Step(message); !errors.Is(err, raft.ErrStepPeerNotFound) {
-			return err
+	// The append's charge goes to the group with its entries and is released
+	// once the Ready holding them is written.
+	var handedOver bool
+	err = g.changeWithStorage(ctx, inputBytes, message.GetType() == pb.MsgSnap, func() error {
+		err := g.node.Step(message)
+		if errors.Is(err, raft.ErrStepPeerNotFound) {
+			return nil
 		}
-		return nil
+		if err == nil {
+			g.inboundQueued += charge
+			handedOver = true
+		}
+		return err
 	})
+	if !handedOver {
+		g.releaseInbound(charge)
+	}
+	return err
 }
 
 func (g *Group) Propose(ctx context.Context, data []byte) ([]byte, error) {
-	inputBytes, err := g.proposalInputBytes(len(data))
+	w, _, err := g.acceptData(ctx, data, true)
 	if err != nil {
 		return nil, err
 	}
+	return w.wait(ctx)
+}
+
+// ProposeAsync returns once data is in RawNode, without waiting for it to
+// commit. An error means nothing was proposed, except that a failed drive after
+// the entry was accepted returns a wait whose result is ErrLeadershipLost. wait
+// must be called exactly once: it returns the apply reply, or on ctx expiry
+// abandons the proposal and returns ErrLeadershipLost joined with ctx's error.
+// It skips GatherProposal: a gathered command is not yet in RawNode, and the
+// caller's window already batches.
+func (g *Group) ProposeAsync(ctx context.Context, data []byte) (wait func(context.Context) ([]byte, error), err error) {
+	w, accepted, err := g.acceptData(ctx, data, false)
+	return w.asyncWait(accepted, err)
+}
+
+// acceptData runs Propose's admission and registers the entry, stopping at the
+// point pending[id] is set. accepted reports that RawNode took the entry, even
+// when err is a later drive failure.
+func (g *Group) acceptData(ctx context.Context, data []byte, useGather bool) (proposalWaiter, bool, error) {
+	var charge int64
+	if g.addsNoBody != nil {
+		var err error
+		if charge, err = g.admitUnderPressure(data, g.addsNoBody, g.bounded); err != nil {
+			return proposalWaiter{}, false, err
+		}
+	}
+	inputBytes, err := g.proposalInputBytes(len(data))
+	if err != nil {
+		g.releaseBounded(charge)
+		return proposalWaiter{}, false, err
+	}
 	var gather time.Duration
-	if g.cfg.GatherProposal != nil {
+	if useGather && g.cfg.GatherProposal != nil {
 		gather = g.cfg.GatherProposal(data)
 	}
-	return g.propose(ctx, inputBytes, false, func(id key) error {
-		return g.proposeOrdinary(newProposalCommand(id, data), gather)
+	// The closure runs under g.mu on this goroutine. Once the command is in
+	// RawNode the group owns the charge and releases it after the append.
+	var handedOver bool
+	w, accepted, err := g.accept(ctx, inputBytes, false, func(id key) error {
+		err := g.proposeOrdinary(newProposalCommand(id, data), gather)
+		if err == nil && charge != 0 {
+			g.boundedQueued += charge
+			handedOver = true
+		}
+		return err
 	})
+	if !handedOver {
+		g.releaseBounded(charge)
+	}
+	return w, accepted, err
+}
+
+// QuotaUnderPressure reports whether the journal quota is close enough to
+// full that publishes are being refused.
+func (g *Group) QuotaUnderPressure() bool {
+	q := g.groupQuota()
+	return q != nil && q.underPressure()
 }
 
 func newProposalCommand(id key, data []byte) []byte {
@@ -630,40 +791,93 @@ func newProposalCommand(id key, data []byte) []byte {
 // leader/pending/storage admission as Propose. It saves its full command copy;
 // Raft still makes its existing immutable entry clone.
 func (g *Group) ProposeOwned(ctx context.Context, owned *clusterproposal.Submission) ([]byte, error) {
-	data := owned.Command()
-	if data == nil {
-		return nil, clusterproposal.ErrConsumed
-	}
-	inputBytes, err := g.proposalInputBytes(len(data))
+	w, _, err := g.acceptOwned(ctx, owned, true)
 	if err != nil {
 		return nil, err
 	}
+	return w.wait(ctx)
+}
+
+// ProposeOwnedAsync is ProposeAsync for an owned submission.
+func (g *Group) ProposeOwnedAsync(ctx context.Context, owned *clusterproposal.Submission) (wait func(context.Context) ([]byte, error), err error) {
+	w, accepted, err := g.acceptOwned(ctx, owned, false)
+	return w.asyncWait(accepted, err)
+}
+
+func (g *Group) acceptOwned(ctx context.Context, owned *clusterproposal.Submission, useGather bool) (proposalWaiter, bool, error) {
+	data := owned.Command()
+	if data == nil {
+		return proposalWaiter{}, false, clusterproposal.ErrConsumed
+	}
+	var charge int64
+	if g.addsNoBody != nil {
+		var err error
+		if charge, err = g.admitUnderPressure(data, nil, nil); err != nil {
+			return proposalWaiter{}, false, err
+		}
+	}
+	inputBytes, err := g.proposalInputBytes(len(data))
+	if err != nil {
+		g.releaseBounded(charge)
+		return proposalWaiter{}, false, err
+	}
 	var gather time.Duration
-	if g.cfg.GatherProposal != nil {
+	if useGather && g.cfg.GatherProposal != nil {
 		gather = g.cfg.GatherProposal(data)
 	}
-	return g.propose(ctx, inputBytes, false, func(id key) error {
+	var handedOver bool
+	w, accepted, err := g.accept(ctx, inputBytes, false, func(id key) error {
+		var err error
 		if !g.cfg.ProcessDurability || !g.store.node.writer.durability.processAllowed() {
 			// Activation can fence the process owner after the routing check.
 			command := newProposalCommand(id, data)
 			owned.Discard()
-			return g.proposeOrdinary(command, gather)
+			err = g.proposeOrdinary(command, gather)
+		} else {
+			var command []byte
+			if command, err = owned.Take(id[:]); err == nil {
+				err = g.proposeOrdinary(command, gather)
+			}
 		}
-		command, err := owned.Take(id[:])
-		if err != nil {
-			return err
+		if err == nil && charge != 0 {
+			g.boundedQueued += charge
+			handedOver = true
 		}
-		return g.proposeOrdinary(command, gather)
+		return err
 	})
+	if !handedOver {
+		g.releaseBounded(charge)
+	}
+	return w, accepted, err
 }
 
 func (g *Group) propose(ctx context.Context, inputBytes uint64, configuration bool, submit func(key) error) ([]byte, error) {
-	var id key
-	if _, err := rand.Read(id[:]); err != nil {
+	w, _, err := g.accept(ctx, inputBytes, configuration, submit)
+	if err != nil {
 		return nil, err
 	}
-	result := make(chan response, 1)
-	err := g.changeAndDrive(ctx, inputBytes, configuration, !configuration, func() error {
+	return w.wait(ctx)
+}
+
+// proposalWaiter is the reply slot of one accepted proposal.
+type proposalWaiter struct {
+	g      *Group
+	id     key
+	result chan response
+}
+
+// accept admits a proposal and returns once submit has put it in RawNode and
+// pending[id] is registered. accepted reports that submit succeeded, so a
+// non-nil err with accepted set is a drive failure after the entry was taken.
+func (g *Group) accept(ctx context.Context, inputBytes uint64, configuration bool, submit func(key) error) (w proposalWaiter, accepted bool, err error) {
+	w.g = g
+	if _, err := rand.Read(w.id[:]); err != nil {
+		return proposalWaiter{}, false, err
+	}
+	id := w.id
+	w.result = make(chan response, 1)
+	result := w.result
+	err = g.changeAndDrive(ctx, inputBytes, configuration, !configuration, func() error {
 		if g.node.BasicStatus().RaftState != raft.StateLeader {
 			return ErrNotLeader
 		}
@@ -691,6 +905,7 @@ func (g *Group) propose(ctx context.Context, inputBytes uint64, configuration bo
 			}
 			return err
 		}
+		accepted = true
 		g.pending[id] = result
 		if configuration {
 			g.configuration = configProposal{id: id, index: configIndex}
@@ -698,17 +913,53 @@ func (g *Group) propose(ctx context.Context, inputBytes uint64, configuration bo
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		// The submit can have registered pending[id] and handed off a reply
+		// before a later step of the drive failed.
+		w.abandon()
+		return proposalWaiter{}, accepted, err
 	}
+	return w, true, nil
+}
+
+// abandon runs when the caller stops waiting. Every send happens under
+// g.mu while pending[id] exists, so a reply handed off before the delete
+// is already in the buffer, and its capture must still be finished.
+func (w proposalWaiter) abandon() {
+	w.g.mu.Lock()
+	delete(w.g.pending, w.id)
+	w.g.mu.Unlock()
 	select {
-	case got := <-result:
+	case got := <-w.result:
+		if got.finish != nil {
+			got.finish()
+		}
+	default:
+	}
+}
+
+func (w proposalWaiter) wait(ctx context.Context) ([]byte, error) {
+	select {
+	case got := <-w.result:
+		if got.encode != nil {
+			return w.g.materializeCapturedReply(got)
+		}
 		return got.body, got.err
 	case <-ctx.Done():
-		g.mu.Lock()
-		delete(g.pending, id)
-		g.mu.Unlock()
+		w.abandon()
 		return nil, errors.Join(ErrLeadershipLost, ctx.Err())
 	}
+}
+
+// asyncWait turns an accept result into ProposeAsync's return values.
+func (w proposalWaiter) asyncWait(accepted bool, err error) (func(context.Context) ([]byte, error), error) {
+	if err == nil {
+		return w.wait, nil
+	}
+	if accepted {
+		unknown := errors.Join(ErrLeadershipLost, err)
+		return func(context.Context) ([]byte, error) { return nil, unknown }, nil
+	}
+	return nil, err
 }
 
 func (g *Group) ChangeMember(ctx context.Context, typ pb.ConfChangeType, id uint64) error {
@@ -748,6 +999,10 @@ func (g *Group) Remove(ctx context.Context, id uint64) error {
 	return g.ChangeMember(ctx, pb.ConfChangeRemoveNode, id)
 }
 
+// caughtUpSlack is how many committed entries a learner may trail by and
+// still be promoted.
+const caughtUpSlack = 64
+
 func (g *Group) caughtUp(id uint64) bool {
 	status := g.node.BasicStatus()
 	if status.RaftState != raft.StateLeader {
@@ -756,7 +1011,9 @@ func (g *Group) caughtUp(id uint64) bool {
 	var result bool
 	g.node.WithProgress(func(peer uint64, _ raft.ProgressType, progress tracker.Progress) {
 		if peer == id {
-			result = progress.RecentActive && progress.Match >= status.GetCommit()
+			// A leader under continuous load commits a little ahead of any
+			// follower, so exact equality is rarely observed.
+			result = progress.RecentActive && progress.Match+caughtUpSlack >= status.GetCommit()
 		}
 	})
 	return result

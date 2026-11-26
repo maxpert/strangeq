@@ -2,13 +2,12 @@ package protocol
 
 import "testing"
 
-// SQ-0 root cause (wire layer): the bit-flags field of basic.consume and
-// basic.get is a SINGLE octet in AMQP 0.9.1, not a uint16. The previous
-// codec read/wrote 2 bytes, so a spec-compliant client (e.g. rabbitmq/
-// amqp091-go) that auto-acks had its no-ack bit decoded from the wrong byte
-// and always came through as NoAck=false. The broker then treated the
-// auto-ack consumer as manual-ack, exhausted the prefetch gate after 2000
-// unacked deliveries, and deadlocked. These tests pin the on-wire layout to
+// The bit-flags field of basic.consume and basic.get is a single octet in
+// AMQP 0.9.1, not a uint16. A codec that read or wrote 2 bytes would decode a
+// spec-compliant client's (e.g. rabbitmq/amqp091-go) no-ack bit from the wrong
+// byte, so it would always come through as NoAck=false. The broker would then
+// treat the auto-ack consumer as manual-ack, exhaust the prefetch gate after
+// 2000 unacked deliveries, and deadlock. These tests pin the on-wire layout to
 // the spec so a real client's no-ack flag survives decoding.
 
 // TestBasicConsumeDeserializeSpecFlagsOctet feeds the exact bytes a

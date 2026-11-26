@@ -26,7 +26,7 @@ func TestWALConfigFromEngine_CrashModelMapping(t *testing.T) {
 	assert.Equal(t, walConfirmForceFlush, cfg.ConfirmSync,
 		"engine CrashModel %q must map to the full flush", interfaces.CrashModelForceFlush)
 
-	// The zero value of the enum IS the barrier, so DefaultWALConfig() and a
+	// The zero value of the enum is the barrier, so DefaultWALConfig() and a
 	// zero-value WALConfig{} stay on the shipped default.
 	assert.Equal(t, walConfirmBarrier, WALConfig{}.ConfirmSync)
 	assert.Equal(t, walConfirmBarrier, DefaultWALConfig().ConfirmSync)

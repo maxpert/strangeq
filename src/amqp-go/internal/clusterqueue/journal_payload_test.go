@@ -4,6 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"math"
+	"math/bits"
+	"os"
+	"os/exec"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -145,4 +149,34 @@ func TestJournaledSessionPublishSurfacesStorageFailure(t *testing.T) {
 		require.NoError(t, apply(t, machine, session).Err(), "a recovered replica can apply the same sequence")
 		require.Len(t, queue.Ready, 1)
 	}
+}
+
+// TestJournalPayloadBuilds32Bit keeps the linux/386 release target compiling:
+// 32-bit int cannot hold math.MaxUint32, so size checks must widen first.
+func TestJournalPayloadBuilds32Bit(t *testing.T) {
+	if testing.Short() {
+		t.Skip("cross-compiles the package")
+	}
+	goTool, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go tool not on PATH")
+	}
+	cmd := exec.Command(goTool, "build", "-o", os.DevNull, ".")
+	cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH=386", "CGO_ENABLED=0")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "linux/386 build failed:\n%s", out)
+}
+
+func TestJournalBodyRefRejectsSizesBeyondUint32(t *testing.T) {
+	if bits.UintSize < 64 {
+		t.Skip("int cannot express a size beyond uint32")
+	}
+	origin := journalBodyOrigin{}
+	source := &spanSource{start: 0, end: 1 << 40, base: 0}
+	oversize := uint64(math.MaxUint32) + 1
+	_, err := origin.bodyRef(source, int(oversize))
+	require.Error(t, err)
+	ref, err := origin.bodyRef(source, 1<<20)
+	require.NoError(t, err)
+	require.EqualValues(t, 1<<20, ref.Size)
 }

@@ -11,15 +11,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// M3 — WriteAsync, WriteSharedAsync, and Write must guard against sending on
+// WriteAsync, WriteSharedAsync, and Write must guard against sending on
 // writeChan after the WAL's stopChan is closed (send-on-closed-channel panic)
 // and against a nil sharedWAL pointer race during concurrent Close. The existing
 // Acknowledge method already uses a select-on-stopChan guard; these three write
 // paths must follow the same pattern.
 
-// TestM3_WriteAsync_AfterClose_DoesNotPanicOrBlock proves that WriteAsync called
+// TestWriteAsync_AfterClose_DoesNotPanicOrBlock proves that WriteAsync called
 // after Close returns promptly with an error callback and does not panic.
-func TestM3_WriteAsync_AfterClose_DoesNotPanicOrBlock(t *testing.T) {
+func TestWriteAsync_AfterClose_DoesNotPanicOrBlock(t *testing.T) {
 	wm, err := NewWALManagerWithConfig(t.TempDir(), DefaultWALConfig())
 	require.NoError(t, err)
 	require.NoError(t, wm.Close())
@@ -45,9 +45,9 @@ func TestM3_WriteAsync_AfterClose_DoesNotPanicOrBlock(t *testing.T) {
 	require.Equal(t, int64(100), callbacks.Load(), "all onDone callbacks must fire")
 }
 
-// TestM3_WriteSharedAsync_AfterClose_ReturnsError proves WriteSharedAsync
+// TestWriteSharedAsync_AfterClose_ReturnsError proves WriteSharedAsync
 // returns an error (not a panic, not a block) after Close.
-func TestM3_WriteSharedAsync_AfterClose_ReturnsError(t *testing.T) {
+func TestWriteSharedAsync_AfterClose_ReturnsError(t *testing.T) {
 	wm, err := NewWALManagerWithConfig(t.TempDir(), DefaultWALConfig())
 	require.NoError(t, err)
 	require.NoError(t, wm.Close())
@@ -60,9 +60,9 @@ func TestM3_WriteSharedAsync_AfterClose_ReturnsError(t *testing.T) {
 	require.Error(t, err, "WriteSharedAsync must return error after close")
 }
 
-// TestM3_Write_AfterClose_ReturnsError proves the synchronous Write returns an
+// TestWrite_AfterClose_ReturnsError proves the synchronous Write returns an
 // error (not a panic, not a block) after Close.
-func TestM3_Write_AfterClose_ReturnsError(t *testing.T) {
+func TestWrite_AfterClose_ReturnsError(t *testing.T) {
 	wm, err := NewWALManagerWithConfig(t.TempDir(), DefaultWALConfig())
 	require.NoError(t, err)
 	require.NoError(t, wm.Close())
@@ -80,10 +80,10 @@ func TestM3_Write_AfterClose_ReturnsError(t *testing.T) {
 	}
 }
 
-// TestM3_ConcurrentClose_NoPanic races WriteAsync calls against Close to verify
+// TestConcurrentClose_NoPanic races WriteAsync calls against Close to verify
 // the nil-pointer race on sharedWAL is eliminated (local capture prevents the
 // dereference-after-nil race).
-func TestM3_ConcurrentClose_NoPanic(t *testing.T) {
+func TestConcurrentClose_NoPanic(t *testing.T) {
 	wm, err := NewWALManagerWithConfig(t.TempDir(), DefaultWALConfig())
 	require.NoError(t, err)
 

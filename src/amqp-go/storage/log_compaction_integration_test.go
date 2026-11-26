@@ -13,37 +13,30 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// SEGSTORE V1 — WHAT "LOG COMPACTION" MEANS NOW.
+// Segstore v1: what "log compaction" means.
 //
-// THE CHECKPOINT IS GONE. The WAL no longer copies records into the legacy
+// There is no checkpoint. The WAL does not copy records into the legacy
 // segment tier, so nothing moves out of the WAL: a record is written to the
 // WAL, served from the WAL, acknowledged in the WAL, and its bytes are
-// released either by the RECLAIM SWEEP (a file whose records are all
-// acknowledged is unlinked whole) or by the COMPACTION (a sealed file whose
+// released either by the reclaim sweep (a file whose records are all
+// acknowledged is unlinked whole) or by the compaction (a sealed file whose
 // acknowledged bytes are the majority is rewritten with the records that are
 // still live).
 //
-// THE TESTS IN THIS FILE WERE VACUOUS. They called performCheckpoint() -- a
-// NO-OP STUB since checkpoint copying was removed -- and then asserted that
-// the number of old WAL files had gone DOWN. The count went down because the
-// RECLAIM SWEEP ran on its own ticker, so the assertions passed no matter
-// what the code under test did (deleting both performCheckpoint() calls left
-// all four tests passing).
-//
-// WHAT REPLACES THEM: the invariants segstore v1 actually ships.
+// The tests in this file check the invariants segstore v1 ships:
 //
 //   - a durable write is in the WAL and is readable from it;
-//   - acknowledging a record removes it from the WAL INDEX and stops it being
+//   - acknowledging a record removes it from the WAL index and stops it being
 //     served, while the unacknowledged records stay readable;
-//   - a ROLLED WAL file whose records are ALL acknowledged is UNLINKED by
+//   - a rolled WAL file whose records are all acknowledged is unlinked by
 //     qw.tryReclaimOldFiles(), and a rolled file that still holds an
-//     unacknowledged record is NOT;
-//   - a rolled file that is mostly garbage is COMPACTED by
+//     unacknowledged record is not;
+//   - a rolled file that is mostly garbage is compacted by
 //     qw.tryCompactOldFiles(), and the records that are still live survive;
 //   - retention authorises nothing: age never deletes unacknowledged data.
 //
-// EVERY MAINTENANCE FUNCTION IS CALLED DIRECTLY, AND THE BACKGROUND CLEANUP
-// TICK IS SET TO AN HOUR, so no assertion in this file can be satisfied by a
+// Every maintenance function is called directly, and the background cleanup
+// tick is set to an hour, so no assertion in this file can be satisfied by a
 // ticker that happened to fire. There is no time.Sleep anywhere in this file:
 // the durable write path blocks until the fsync, and the maintenance functions
 // are invoked explicitly.
@@ -51,8 +44,8 @@ import (
 // logCompactionEngineConfig returns an engine configuration whose background
 // maintenance tick is an hour away.
 //
-// THE TICK IS AN HOUR BECAUSE EVERY MAINTENANCE FUNCTION IN THIS FILE IS
-// CALLED DIRECTLY. A background sweep can then never be what makes an
+// The tick is an hour because every maintenance function in this file is
+// called directly. A background sweep can then never be what makes an
 // assertion pass, and a test can never race one.
 func logCompactionEngineConfig() interfaces.EngineConfig {
 	return interfaces.EngineConfig{
@@ -68,11 +61,11 @@ func logCompactionEngineConfig() interfaces.EngineConfig {
 	}
 }
 
-// TestLogCompaction_FullLifecycle is the end-to-end lifecycle of the WAL tier
+// TestLogCompaction_FullLifecycle is the full lifecycle of the WAL tier
 // in segstore v1: durable write → WAL → acknowledge → index and read
 // invariants → restart.
 //
-// WHAT A MUTATION WOULD BREAK:
+// What it guards:
 //
 //   - if the eager settling stopped dropping an acknowledged record from the
 //     WAL index, the "the acknowledged records are gone from the index"
@@ -93,7 +86,7 @@ func TestLogCompaction_FullLifecycle(t *testing.T) {
 	const perQueue = 30
 	const acked = 24
 
-	// === 1. EVERY DURABLE WRITE IS IN THE WAL AND IS READABLE FROM IT ===
+	// === 1. Every durable write is in the WAL and is readable from it ===
 	for _, queue := range queues {
 		ds.getOrCreateQueueHot(queue)
 		for i := 1; i <= perQueue; i++ {
@@ -117,14 +110,14 @@ func TestLogCompaction_FullLifecycle(t *testing.T) {
 		}
 	}
 
-	// === 2. ACKNOWLEDGING A SHARE OF THE MESSAGES ===
+	// === 2. Acknowledging a share of the messages ===
 	for _, queue := range queues {
 		for i := 1; i <= acked; i++ {
 			require.NoError(t, ds.DeleteMessage(queue, uint64(i)))
 		}
 	}
 
-	// THE ACKNOWLEDGED RECORDS ARE GONE FROM THE WAL INDEX AND ARE NOT SERVED.
+	// The acknowledged records are gone from the WAL index and are not served.
 	for _, queue := range queues {
 		for i := 1; i <= acked; i++ {
 			key := recordKey{queueName: queue, deliveryTag: uint64(i)}
@@ -134,9 +127,9 @@ func TestLogCompaction_FullLifecycle(t *testing.T) {
 				"an acknowledged record must leave the physical index of queue %s", queue)
 			require.False(t, indexed,
 				"an acknowledged record must leave the newest-copy index of queue %s", queue)
-			// The PER-FILE INVENTORY is the compaction's copy set: a record
-			// that is still in it AND not acknowledged would be copied into
-			// the rewritten file. A SETTLED record stays in the inventory
+			// The per-file inventory is the compaction's copy set: a record
+			// that is still in it and not acknowledged would be copied into
+			// the rewritten file. A settled record stays in the inventory
 			// (the inventory is per file and bounded by the file's size) but
 			// the compaction skips it, so it is not part of the copy set.
 			require.False(t, walInventoryHolds(qw, queue, uint64(i)),
@@ -147,7 +140,7 @@ func TestLogCompaction_FullLifecycle(t *testing.T) {
 		}
 	}
 
-	// THE UNACKNOWLEDGED ONES ARE STILL READABLE FROM THE WAL.
+	// The unacknowledged ones are still readable from the WAL.
 	for _, queue := range queues {
 		for i := acked + 1; i <= perQueue; i++ {
 			msg, err := ds.wal.Read(queue, uint64(i))
@@ -157,12 +150,12 @@ func TestLogCompaction_FullLifecycle(t *testing.T) {
 		}
 	}
 
-	// === 3. THE UNACKNOWLEDGED RECORDS SURVIVE A RESTART ===
+	// === 3. The unacknowledged records survive a restart ===
 	//
-	// Acknowledgement is PROCESS-VOLATILE: the ack bitmap is not durable, so
+	// Acknowledgement is process-volatile: the ack bitmap is not durable, so
 	// after a restart a record whose bytes are still on disk is served again
 	// even though this incarnation acknowledged it. What the restart proves is
-	// that the DURABLE BYTES are still there.
+	// that the durable bytes are still there.
 	require.NoError(t, ds.Close())
 
 	ds2, err := NewStorageEngineWithConfig(tmpDir, engineCfg)
@@ -179,14 +172,14 @@ func TestLogCompaction_FullLifecycle(t *testing.T) {
 	}
 }
 
-// walInventoryHolds reports whether ANY WAL file inventory -- the active
-// file's or a sealed file's -- still holds a physical copy of one (queue, tag).
+// walInventoryHolds reports whether any WAL file inventory (the active
+// file's or a sealed file's) still holds a physical copy of one (queue, tag).
 //
-// The per-file inventory is the COMPACTION's copy set: a record that is still
+// The per-file inventory is the compaction's copy set: a record that is still
 // in it is a record the compaction would carry over into the rewritten file.
 func walInventoryHolds(qw *QueueWAL, queue string, tag uint64) bool {
-	// The CURRENT file's inventory is written by the committer under
-	// fileMutex, and a SEALED file's inventory is immutable, so the read
+	// The current file's inventory is written by the committer under
+	// fileMutex, and a sealed file's inventory is immutable, so the read
 	// takes fileMutex (and the old-files lock for the sealed ones).
 	qw.fileMutex.Lock()
 	defer qw.fileMutex.Unlock()
@@ -203,8 +196,8 @@ func walInventoryHolds(qw *QueueWAL, queue string, tag uint64) bool {
 	}
 	for _, inv := range invs {
 		for _, r := range inv.records {
-			// A SETTLED record stays in the inventory, but the compaction
-			// SKIPS it, so it is not part of the copy set.
+			// A settled record stays in the inventory, but the compaction
+			// skips it, so it is not part of the copy set.
 			if r.queueName == queue && r.deliveryTag == tag && !r.acked.Load() {
 				return true
 			}
@@ -214,20 +207,20 @@ func walInventoryHolds(qw *QueueWAL, queue string, tag uint64) bool {
 }
 
 // TestLogCompaction_ReclaimUnlinksFullyAckedRolledFile pins the reclaim
-// sweep's contract in segstore v1: a ROLLED file whose records are ALL
-// acknowledged is UNLINKED, and a rolled file that still holds an
-// unacknowledged record is NOT.
+// sweep's contract in segstore v1: a rolled file whose records are all
+// acknowledged is unlinked, and a rolled file that still holds an
+// unacknowledged record is not.
 //
-// The sweep is called DIRECTLY (qw.tryReclaimOldFiles) and the background
+// The sweep is called directly (qw.tryReclaimOldFiles) and the background
 // cleanup tick is an hour away, so this assertion is about the sweep and
 // nothing else.
 //
-// WHAT A MUTATION WOULD BREAK:
+// What it guards:
 //
 //   - if the sweep stopped unlinking a fully acknowledged rolled file, the
 //     file would still be on disk here;
 //   - if the sweep unlinked a file that still held an unacknowledged record,
-//     the file would be gone here AND the record would be unreadable -- a
+//     the file would be gone here and the record would be unreadable: a
 //     silent loss of confirmed durable data.
 func TestLogCompaction_ReclaimUnlinksFullyAckedRolledFile(t *testing.T) {
 	dir := t.TempDir()
@@ -260,7 +253,7 @@ func TestLogCompaction_ReclaimUnlinksFullyAckedRolledFile(t *testing.T) {
 		return num, path
 	}
 
-	// --- A ROLLED FILE WHOSE RECORDS ARE ALL ACKNOWLEDGED IS UNLINKED ---
+	// --- A rolled file whose records are all acknowledged is unlinked ---
 	write("acked", 1, 2, 3)
 	ackedNum, ackedPath := roll()
 	for tag := uint64(1); tag <= 3; tag++ {
@@ -276,7 +269,7 @@ func TestLogCompaction_ReclaimUnlinksFullyAckedRolledFile(t *testing.T) {
 	qw.oldFilesMutex.RUnlock()
 	require.False(t, registered, "an unlinked file must leave the old-files registry")
 
-	// --- A ROLLED FILE THAT STILL HOLDS AN UNACKNOWLEDGED RECORD IS NOT ---
+	// --- A rolled file that still holds an unacknowledged record is not ---
 	write("live", 11, 12, 13)
 	liveNum, livePath := roll()
 	wm.Acknowledge("live", 11)
@@ -297,19 +290,19 @@ func TestLogCompaction_ReclaimUnlinksFullyAckedRolledFile(t *testing.T) {
 
 // TestLogCompaction_CompactionKeepsLiveRecords pins the compaction's
 // contract in segstore v1: a sealed file whose acknowledged bytes are the
-// majority is REWRITTEN with the records that are still live, and the
+// majority is rewritten with the records that are still live, and the
 // acknowledged records are gone from the file and from the index.
 //
-// The sweep is called DIRECTLY (qw.tryCompactOldFiles) and the background
+// The sweep is called directly (qw.tryCompactOldFiles) and the background
 // cleanup tick is an hour away.
 //
-// WHAT A MUTATION WOULD BREAK:
+// What it guards:
 //
 //   - if the compaction stopped running, the file would keep its garbage and
 //     the "the file was rewritten" assertion fails;
-//   - if the compaction dropped a LIVE record, the "still readable"
+//   - if the compaction dropped a live record, the "still readable"
 //     assertions fail;
-//   - if the compaction kept an ACKNOWLEDGED record, the "gone from the
+//   - if the compaction kept an acknowledged record, the "gone from the
 //     index" assertions fail.
 func TestLogCompaction_CompactionKeepsLiveRecords(t *testing.T) {
 	dir := t.TempDir()
@@ -354,12 +347,12 @@ func TestLogCompaction_CompactionKeepsLiveRecords(t *testing.T) {
 	require.Less(t, sizeAfter, sizeBefore,
 		"a file above the threshold must be rewritten with its live records only")
 
-	// THE LIVE RECORD SURVIVES, WITH ITS BODY INTACT.
+	// The live record survives, with its body intact.
 	msg, err := wm.Read("compact", 10)
 	require.NoError(t, err, "the live record must survive the compaction")
 	require.Equal(t, "compact-body-10-0123456789", string(msg.Body))
 
-	// THE ACKNOWLEDGED RECORDS ARE GONE FROM THE INDEX AND FROM THE FILE.
+	// The acknowledged records are gone from the index and from the file.
 	for tag := uint64(1); tag <= 9; tag++ {
 		_, err := wm.Read("compact", tag)
 		require.Error(t, err, "an acknowledged record must not be served after the compaction")
@@ -373,10 +366,10 @@ func TestLogCompaction_CompactionKeepsLiveRecords(t *testing.T) {
 // TestLogCompaction_RetentionKeepsUnacked proves that expiry neither
 // force-checkpoints nor deletes unacknowledged WAL records.
 //
-// RETENTION AUTHORISES NOTHING. The reclaim sweep deletes a file only when
+// Retention authorises nothing. The reclaim sweep deletes a file only when
 // every record in it has been acknowledged; age is never a reason.
 //
-// WHAT A MUTATION WOULD BREAK:
+// What it guards:
 //
 //   - if the sweep gained a time-based deletion path, the "the file is still
 //     there" assertion fails;
@@ -428,7 +421,7 @@ func TestLogCompaction_RetentionKeepsUnacked(t *testing.T) {
 	require.Greater(t, oldCount, 0)
 
 	// The retention window is already expired, so the sweep's age rule (if it
-	// had one) would be live NOW. No waiting: the sweep is called directly.
+	// had one) would be live now. No waiting: the sweep is called directly.
 	wm.sharedWAL.tryReclaimOldFiles()
 
 	wm.sharedWAL.oldFilesMutex.RLock()
@@ -444,9 +437,9 @@ func TestLogCompaction_RetentionKeepsUnacked(t *testing.T) {
 		}
 		_, err := wm.Read(queue, i)
 		require.NoError(t, err, "record %d must still be readable", i)
-		// THE WAL DOES NOT CHECKPOINT INTO THE LEGACY SEGMENT TIER. Nothing
+		// The WAL does not checkpoint into the legacy segment tier. Nothing
 		// copies a WAL record into a segment, so the segment tier holds no
-		// copy of it -- and a retention sweep must not "help" by moving one
+		// copy of it, and a retention sweep must not "help" by moving one
 		// there.
 		_, err = sm.Read(queue, i)
 		require.Error(t, err, "retention must not checkpoint just to time-delete")
@@ -462,11 +455,11 @@ func TestLogCompaction_RetentionKeepsUnacked(t *testing.T) {
 	require.Zero(t, remaining, "acknowledgement permits whole-file reclaim")
 }
 
-// TestLogCompaction_LargeOffsetLifecycle verifies the whole-file reclaim
-// works with uint64 offsets larger than the uint32 maximum, confirming the
-// roaring64 fix.
+// TestLogCompaction_LargeOffsetLifecycle checks that the whole-file reclaim
+// works with uint64 offsets larger than the uint32 maximum, which needs the
+// roaring64 ack bitmap.
 //
-// WHAT A MUTATION WOULD BREAK:
+// What it guards:
 //
 //   - if the ack bitmap were 32-bit, the acknowledgements below would not
 //     take effect and the file would never be reclaimable, so the
@@ -509,8 +502,8 @@ func TestLogCompaction_LargeOffsetLifecycle(t *testing.T) {
 		wm.Acknowledge("large_queue", baseOffset+i)
 	}
 
-	// THE ACKNOWLEDGED ONES ARE GONE FROM THE INDEX AND NOT SERVED; THE REST
-	// ARE STILL READABLE.
+	// The acknowledged ones are gone from the index and not served; the rest
+	// are still readable.
 	qw := wm.sharedWAL
 	for i := uint64(0); i < 5; i++ {
 		_, err := wm.Read("large_queue", baseOffset+i)
@@ -546,16 +539,12 @@ func TestLogCompaction_LargeOffsetLifecycle(t *testing.T) {
 // TestLogCompaction_TierFallback walks the three read tiers: the hot cache,
 // the WAL, and the legacy segment tier.
 //
-// SEGSTORE V1 RE-POINT. Tier 3 used to be produced by the CHECKPOINT: the
-// record was copied into a segment and the WAL copy was then removed from the
-// index, so the read had to fall back to the segment tier. Checkpoint copying
-// is gone — nothing moves records out of the WAL — so the segment tier now
-// holds only LEGACY records: the ones a broker finds on disk after it upgrades
-// from the checkpointing build. The tier-3 copy is therefore written as a
-// legacy segment record instead, and the three tiers are still walked in the
-// same order against the same delivery tag.
+// The tier-3 copy is a legacy segment record: nothing moves records out of
+// the WAL, so the segment tier holds only legacy records (the ones a broker
+// finds on disk after it upgrades from the checkpointing build). The three
+// tiers are walked in order against the same delivery tag.
 //
-// WHAT A MUTATION WOULD BREAK:
+// What it guards:
 //
 //   - if the WAL tier stopped answering, the tier-2 assertion fails;
 //   - if the legacy segment tier stopped answering, the tier-3 assertion
@@ -575,8 +564,8 @@ func TestLogCompaction_TierFallback(t *testing.T) {
 		DeliveryTag:  42,
 	}
 
-	// The legacy segment copy of the SAME record — the only way the segment
-	// tier holds anything now. It is written before the storage opens the
+	// The legacy segment copy of the same record, the only way the segment
+	// tier holds anything. It is written before the storage opens the
 	// directory, exactly as a broker finds it at boot.
 	writeLegacyFixture(t, tmpDir, queue, &RecoveryMessage{
 		QueueName: queue,

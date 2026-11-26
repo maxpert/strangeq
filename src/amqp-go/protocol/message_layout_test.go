@@ -13,9 +13,9 @@ import (
 // fsync:off depth high-water mark (~52k messages, ~43.5k of them hot at 1 KiB)
 // the 320 B class costs ~1.4 MB more live heap than the 288 B class, doubled
 // by the GC goal. The four one-byte fields (Redelivered, DeliveryMode,
-// Priority, Mandatory) used to sit between pointer-aligned fields and padded
-// three of them out to a full word each (296 B -> the 320 B class); packed
-// together they share one word (280 B -> 288 B).
+// Priority, Mandatory) must not sit between pointer-aligned fields: each would
+// pad out to a full word (296 B, the 320 B class). Packed together they share
+// one word (280 B, the 288 B class).
 func TestMessage_FitsThe288ByteSizeClass(t *testing.T) {
 	if got := unsafe.Sizeof(Message{}); got > 288 {
 		t.Fatalf("unsafe.Sizeof(protocol.Message) = %d B, want <= 288 (the next Go size class "+

@@ -12,15 +12,15 @@ import (
 )
 
 // ----------------------------------------------------------------------------
-// SQ-9 W7-lock divergences: ttl=0 with a ready consumer, and malformed /
+// TTL divergences locked against RabbitMQ: ttl=0 with a ready consumer, and malformed /
 // non-numeric per-message expiration.
 // ----------------------------------------------------------------------------
 
-// ttl=0 with a READY consumer.
+// ttl=0 with a ready consumer.
 // RabbitMQ: delivers a ttl=0 message iff a consumer is ready at publish time.
 // StrangeQ: has no publish-time direct-handoff, so a ttl=0 message is stamped
-// deadline==enqueue and dropped at the first head-check — never delivered.
-// Documented divergence (w4-report ttl=0 decision).
+// deadline==enqueue and dropped at the first head-check, so it is never delivered.
+// Documented divergence (ttl=0 decision).
 func TestConformance_TTLZero_ReadyConsumer(t *testing.T) {
 	b := newConfBroker(t)
 	defer b.cleanup()
@@ -29,7 +29,7 @@ func TestConformance_TTLZero_ReadyConsumer(t *testing.T) {
 	q := uniqueName("ttl0")
 	declareDurable(t, ch, q, nil)
 
-	// Register the consumer FIRST so a ready consumer exists at publish time.
+	// Register the consumer first so a ready consumer exists at publish time.
 	deliveries, err := ch.Consume(q, uniqueName("ctag"), false, false, false, false, nil)
 	require.NoError(t, err)
 	time.Sleep(200 * time.Millisecond) // let the consumer register server-side
@@ -52,7 +52,7 @@ func TestConformance_TTLZero_ReadyConsumer(t *testing.T) {
 }
 
 // Malformed / non-numeric per-message expiration.
-// StrangeQ: treats a malformed Expiration as NO per-message TTL (delivered
+// StrangeQ: treats a malformed Expiration as no per-message TTL (delivered
 // normally; queue TTL still applies). Lock what RabbitMQ does (it may reject
 // the publish with a channel exception, or ignore the field).
 func TestConformance_MalformedExpiration(t *testing.T) {
@@ -80,7 +80,7 @@ func TestConformance_MalformedExpiration(t *testing.T) {
 
 	wantSurvived := expectByTarget(t, "malformed-expiration-channel-survives",
 		targetIsRabbit() && channelSurvived, // rabbit: captured live (see report)
-		true,                                // strangeq: treats as no-TTL, channel survives
+		true,                                // strangeq: treats as no-ttl, channel survives
 	)
 	if !targetIsRabbit() {
 		assert.True(t, wantSurvived, "StrangeQ must treat a malformed expiration as no-TTL and keep the channel usable")

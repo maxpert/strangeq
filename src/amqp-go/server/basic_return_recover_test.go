@@ -50,7 +50,7 @@ func parseMethodFrame(t *testing.T, frame *protocol.Frame) (classID, methodID ui
 }
 
 // ============================================================================
-// basic.return — protocol-level tests
+// basic.return, protocol-level tests
 // ============================================================================
 
 func TestBasicReturnMethodSerialize(t *testing.T) {
@@ -122,7 +122,7 @@ func TestBasicReturnMethodDeserializeTooShort(t *testing.T) {
 }
 
 // ============================================================================
-// basic.recover / basic.recover-ok — protocol-level tests
+// basic.recover / basic.recover-ok, protocol-level tests
 // ============================================================================
 
 func TestBasicRecoverMethodSerialize(t *testing.T) {
@@ -183,7 +183,7 @@ func TestBasicRecoverOKMethodSerialize(t *testing.T) {
 }
 
 // ============================================================================
-// PublishMessage — mandatory / ErrNoRoute broker tests
+// PublishMessage: mandatory / ErrNoRoute broker tests
 // ============================================================================
 
 func TestPublishMessageMandatoryNoRoute(t *testing.T) {
@@ -249,7 +249,7 @@ func TestPublishMessageMandatoryNoRouteOnNamedExchange(t *testing.T) {
 }
 
 // ============================================================================
-// RequeueAllForConsumer — broker tests
+// RequeueAllForConsumer: broker tests
 // ============================================================================
 
 func TestRequeueAllForConsumer(t *testing.T) {
@@ -365,7 +365,7 @@ func TestRequeueAllForConsumerMultipleMessages(t *testing.T) {
 }
 
 // ============================================================================
-// sendBasicReturn — server frame tests
+// sendBasicReturn, server frame tests
 // ============================================================================
 
 func TestSendBasicReturn(t *testing.T) {
@@ -452,7 +452,7 @@ func TestSendBasicReturnEmptyBody(t *testing.T) {
 }
 
 // ============================================================================
-// sendBasicRecoverOK — server frame tests
+// sendBasicRecoverOK, server frame tests
 // ============================================================================
 
 func TestSendBasicRecoverOK(t *testing.T) {
@@ -483,7 +483,7 @@ func TestSendBasicRecoverOK(t *testing.T) {
 }
 
 // ============================================================================
-// processCompleteMessage — mandatory return integration tests
+// processCompleteMessage, mandatory return integration tests
 // ============================================================================
 
 func TestProcessCompleteMessageMandatoryReturn(t *testing.T) {
@@ -587,7 +587,7 @@ func TestProcessCompleteMessageNonMandatoryNoReturn(t *testing.T) {
 }
 
 // ============================================================================
-// handleBasicRecover — server handler tests
+// handleBasicRecover, server handler tests
 // ============================================================================
 
 func TestHandleBasicRecoverSendsRecoverOK(t *testing.T) {

@@ -9,13 +9,13 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// walDataExtents calls fn(start, end) for each ALLOCATED (data) extent of f
+// walDataExtents calls fn(start, end) for each allocated (data) extent of f
 // that intersects [from, end), using SEEK_DATA / SEEK_HOLE. It returns
 // ok=true when the walk completed with the platform's hole information, and
 // ok=false when the filesystem or platform does not support the seek modes
 // (the caller then falls back to a byte scan).
 //
-// IT EXISTS SO A SPARSE TAIL DOES NOT COST A FULL ZERO READ. A preallocated
+// It exists so a sparse tail does not cost a full zero read. A preallocated
 // WAL file is sparse (the written prefix is a data extent, the tail is a hole),
 // and a barrier tail the drive has not materialised is likewise a hole.
 // Deciding "is the tail all zeros" by reading it would read the whole extent;

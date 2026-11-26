@@ -89,7 +89,8 @@ func (n *Node) waitReadiness(ctx context.Context, queue string, data []byte) err
 }
 
 func (n *Node) WaitCommand(ctx context.Context, data []byte) ([]byte, error) {
-	if len(data) < 16 || len(data) > 16+clusterqueue.MaxAssignmentRequestBytes {
+	// An assignment poll carries one tag byte ahead of its request.
+	if len(data) < 16 || len(data) > 17+clusterqueue.MaxAssignmentRequestBytes {
 		return nil, errInvalidWait
 	}
 	id := binary.BigEndian.Uint64(data[:8])
@@ -99,12 +100,15 @@ func (n *Node) WaitCommand(ctx context.Context, data []byte) ([]byte, error) {
 	if err := n.Ready(); err != nil {
 		return nil, err
 	}
-	return encodeReply(n.executeWait(ctx, id, data[8:])), nil
+	return encodeReply(n.executeWait(ctx, id, data[8:], nil)), nil
 }
 
-func (n *Node) executeWait(ctx context.Context, id uint64, data []byte) reply {
+func (n *Node) executeWait(ctx context.Context, id uint64, data []byte, local *localAssignmentResult) reply {
 	if len(data) < 8 {
 		return reply{code: invalidRead}
+	}
+	if len(data) > 8 && data[8] == assignmentPollTag && binary.BigEndian.Uint64(data[:8]) == 0 {
+		return n.executeAssignmentPoll(ctx, id, data[9:], local)
 	}
 	var observe func(clusterraft.Machine) (bool, error)
 	incarnation := clusterqueue.QueueID(binary.BigEndian.Uint64(data[:8]))

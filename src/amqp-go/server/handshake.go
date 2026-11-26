@@ -14,20 +14,20 @@ import (
 
 const (
 	// handshakeTimeout is the single absolute deadline for the whole AMQP
-	// handshake, measured from the end of the protocol header (§1.2).
+	// handshake, measured from the end of the protocol header.
 	handshakeTimeout = 30 * time.Second
 	// connectionCloseOKTimeout bounds how long the server waits for a client's
 	// connection.close-ok (or close) after sending connection.close before
-	// force-closing the socket (§0.2 D5). Closing sooner, while client bytes
+	// force-closing the socket (close-ok grace). Closing sooner, while client bytes
 	// are still unread in our receive buffer, makes the kernel send RST and
 	// the client sees a bare reset instead of the close reason.
 	connectionCloseOKTimeout = 3 * time.Second
 	// protocolHeaderTimeout bounds the read of the 8-byte AMQP protocol header
 	// plus the TLS handshake it drives on a *tls.Conn (TLS 1.2 is 2 RTT, so
 	// even a 1s-RTT link finishes well under 5s). No legitimate client sends
-	// its header late (§2.2).
+	// its header late.
 	protocolHeaderTimeout = 5 * time.Second
-	// minPendingHandshakes is the floor for the pending-handshake limit (§2.2).
+	// minPendingHandshakes is the floor for the pending-handshake limit.
 	minPendingHandshakes = 64
 )
 
@@ -57,10 +57,10 @@ func (s *Server) closeOKTimeout() time.Duration {
 }
 
 // errHandshakeIO signals a read error or deadline during the handshake: the
-// connection is closed silently (no close frame — the peer may be gone).
+// connection is closed silently (no close frame; the peer may be gone).
 var errHandshakeIO = errors.New("handshake I/O failure")
 
-// handshakeCap bounds a single handshake frame (same value the pre-WS-B code
+// handshakeCap bounds a single handshake frame (same value the earlier code
 // used for every handshake read).
 const handshakeCap = uint32(131072 + 8)
 
@@ -70,7 +70,7 @@ const handshakeCap = uint32(131072 + 8)
 // connection.close where the rules say so); the caller just returns (running
 // awaitHandshakeCloseOK when a close was sent).
 //
-// Rules, in order (§1.2): read error/deadline → silent close; channel-0
+// Rules, in order: read error/deadline → silent close; channel-0
 // heartbeat → ignore, keep reading (same absolute deadline); non-method frame
 // → 505; method on channel ≠ 0 → 505; payload < 4 → 501; client 10.50 →
 // close-ok + errClientRequestedClose; 10.<wantMethod> → payload; anything else
@@ -166,13 +166,13 @@ func (s *Server) awaitHandshakeCloseOK(conn *protocol.Connection) {
 	}
 }
 
-// --- Pre-auth limits (§2) ---
+// --- Pre-auth limits ---
 
 // dispatchAccepted gates a freshly accepted socket: refused outright while
 // shutting down or once the pending-handshake budget is exhausted; otherwise a
 // handshake slot is taken and handleConnection runs on its own goroutine.
 // connWG.Add runs under RLock: Shutdown sets ShuttingDown under Lock before
-// connWG.Wait (§11), so no Add races a Wait.
+// connWG.Wait, so no Add races a Wait.
 func (s *Server) dispatchAccepted(nc net.Conn) {
 	s.Mutex.RLock()
 	if s.ShuttingDown {
@@ -186,7 +186,7 @@ func (s *Server) dispatchAccepted(nc net.Conn) {
 		if s.MetricsCollector != nil {
 			s.MetricsCollector.RecordConnectionError("handshake_backlog")
 			// The socket never became a Connection; the refusal is its own
-			// bounded close cause (spec 06 §3.5).
+			// bounded close cause.
 			s.MetricsCollector.RecordConnectionClosedByCause(ConnectionCloseHandshakeBacklog)
 		}
 		s.Log.Debug("pending-handshake limit reached; refusing socket",
@@ -224,7 +224,7 @@ func (s *Server) tryAcquireHandshakeSlot() bool {
 
 // readProtocolHeader reads and validates the 8-byte AMQP protocol header under
 // one deadline that ALSO bounds the TLS handshake the read drives on a
-// *tls.Conn (§2.4). On a version mismatch it replies with the supported header
+// *tls.Conn. On a version mismatch it replies with the supported header
 // as AMQP 0-9-1 §4.2.2 requires, then closes.
 func (s *Server) readProtocolHeader(nc net.Conn) bool {
 	_ = nc.SetDeadline(time.Now().Add(s.headerTimeout())) // read AND write: bounds the TLS handshake both ways

@@ -11,18 +11,18 @@ import (
 )
 
 // ============================================================================
-// P0 Correctness fix verification tests (server-level)
+// Correctness fix verification tests (server-level)
 //
-// C1: WriteMutex in sendBasicDeliver — delivery writes must hold
+// WriteMutex in sendBasicDeliver: delivery writes must hold
 //     conn.WriteMutex to prevent frame corruption race with heartbeats.
 //
-// C2: Double consumerDeliveryLoop removed — only one delivery loop goroutine
+// Double consumerDeliveryLoop removed; only one delivery loop goroutine
 //     per connection, started in processConnectionFrames with done channel.
 // ============================================================================
 
-// TestSendBasicDeliverHoldsWriteMutex verifies that sendBasicDeliver acquires
-// conn.WriteMutex before writing to the socket (C1 fix). We verify this by
-// confirming that WriteMutex is held during the write — if it weren't, a
+// TestSendBasicDeliverHoldsWriteMutex checks that sendBasicDeliver acquires
+// conn.WriteMutex before writing to the socket. We verify this by
+// confirming that WriteMutex is held during the write, if it weren't, a
 // concurrent writer could interleave frames. The test uses a custom connection
 // that tracks concurrent access.
 func TestSendBasicDeliverHoldsWriteMutex(t *testing.T) {
@@ -57,17 +57,17 @@ func TestSendBasicDeliverHoldsWriteMutex(t *testing.T) {
 		}
 	}()
 
-	// Call sendBasicDeliver — should acquire WriteMutex and write without panic.
+	// Call sendBasicDeliver: should acquire WriteMutex and write without panic.
 	// With -race, this verifies no concurrent write to conn.Conn.
 	err := srv.sendBasicDeliver(conn, 1, "test-consumer", 1, false, "", "test", msg)
 	// Error is acceptable (pipe may close), but no panic or race
 	_ = err
 }
 
-// TestConsumerDeliveryLoopDoneChannel verifies that consumerDeliveryLoop
-// closes the done channel when it exits (C2 fix). Before the fix, the
-// done channel was never closed, making the select in processConnectionFrames
-// dead code.
+// TestConsumerDeliveryLoopDoneChannel checks that consumerDeliveryLoop
+// closes the done channel when it exits. The
+// done channel must be closed, or the select in processConnectionFrames
+// is dead code.
 func TestConsumerDeliveryLoopDoneChannel(t *testing.T) {
 	logger := zap.NewNop()
 	_, serverConn := net.Pipe()
@@ -87,7 +87,7 @@ func TestConsumerDeliveryLoopDoneChannel(t *testing.T) {
 
 	select {
 	case <-done:
-		// Success — done channel was closed when loop exited
+		// Success: done channel was closed when loop exited
 	case <-time.After(2 * time.Second):
 		t.Fatal("consumerDeliveryLoop did not close done channel within 2s")
 	}

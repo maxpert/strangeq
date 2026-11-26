@@ -212,7 +212,7 @@ func TestFieldTableUnsupportedTypeReturnsError(t *testing.T) {
 }
 
 // TestDecodeFieldTablePublicXDeath verifies the public DecodeFieldTable wrapper
-// (used by the durable storage layer, W2) reconstructs an x-death field array
+// (used by the durable storage layer) reconstructs an x-death field array
 // with its field types intact: int64 count, timestamp time, and a field-array
 // of longstr routing-keys. These are the exact types RabbitMQ's dead-letter
 // x-death header carries, and losing any of them on recovery corrupts x-death.
@@ -289,12 +289,13 @@ func TestDecodeFieldTableEmpty(t *testing.T) {
 	}
 }
 
-// TestDecimalRoundTrip pins the AMQP decimal-value 'D' encode path. Before it
-// existed, DecodeFieldTable could PRODUCE a Decimal (from an inbound header) but
-// writeFieldValue had no encode case, so persisting such a header errored — and
-// appendMessageExtensions turned that error into an EMPTY table, silently
-// dropping EVERY header (including x-death) on that message. This asserts the
-// Decimal itself round-trips AND that sibling headers survive alongside it.
+// TestDecimalRoundTrip pins the AMQP decimal-value 'D' encode path.
+// DecodeFieldTable can produce a Decimal (from an inbound header), so
+// writeFieldValue must be able to encode it. Without an encode case, persisting
+// such a header would error, and appendMessageExtensions would turn that error
+// into an empty table, silently dropping every header (including x-death) on
+// that message. This asserts the Decimal itself round-trips and that sibling
+// headers survive alongside it.
 func TestDecimalRoundTrip(t *testing.T) {
 	original := map[string]interface{}{
 		"price": Decimal{Scale: 2, Value: 12345}, // 123.45
@@ -321,7 +322,7 @@ func TestDecimalRoundTrip(t *testing.T) {
 	if d, ok := decoded["neg"].(Decimal); !ok || d.Scale != 4 || d.Value != -67890 {
 		t.Fatalf("neg Decimal did not round-trip: got %#v", decoded["neg"])
 	}
-	// The regression guard: sibling headers must NOT be lost because a Decimal
+	// The regression guard: sibling headers must not be lost because a Decimal
 	// shares the table.
 	if decoded["note"] != "kept" {
 		t.Fatalf("sibling string header lost: got %#v", decoded["note"])

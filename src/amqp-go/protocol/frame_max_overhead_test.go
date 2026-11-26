@@ -17,7 +17,7 @@ func frameWithPayload(n int) []byte {
 }
 
 func TestReadFrameOptimizedWithLimit_AcceptsFrameMaxMinus8(t *testing.T) {
-	// frame-max bounds the WHOLE frame: the largest legal payload is
+	// frame-max bounds the whole frame: the largest legal payload is
 	// frame-max - FrameOverhead.
 	frame, err := ReadFrameOptimizedWithLimit(bytes.NewReader(frameWithPayload(4088)), 4096)
 	if err != nil {

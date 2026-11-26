@@ -8,7 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestQueuePolicyIntegration exercises SQ-7 declare-time policy resolution
+// TestQueuePolicyIntegration exercises declare-time policy resolution
 // through a real AMQP 0.9.1 client (rabbitmq/amqp091-go):
 //   - declaring with valid known x-arguments succeeds,
 //   - unknown x-arguments are tolerated (ignored),

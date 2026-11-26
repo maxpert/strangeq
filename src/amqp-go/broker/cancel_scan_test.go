@@ -8,14 +8,14 @@ import (
 	"github.com/maxpert/amqp-go/protocol"
 )
 
-// TestCancelInflightScanExcludesBasicGet is the Step-5 cancel-with-inflight scan
-// test. After deleting QueueState.inflightOwners, UnregisterConsumer finds a
-// cancelled consumer's still-in-flight deliveries by scanning the deliveryIndex
+// TestCancelInflightScanExcludesBasicGet is the cancel-with-inflight scan
+// test. UnregisterConsumer finds a cancelled consumer's still-in-flight
+// deliveries by scanning the deliveryIndex
 // ledger filtered by the consumer's broker-internal identity (Consumer.ID), not
-// by its wire tag. This pins the §5.1 correctness claim that the
+// by its wire tag. This pins the correctness claim that the
 // filter is exact: a concurrent basic.get delivery (which lives in the same
-// deliveryIndex under the empty consumer identity "") is NOT swept by the scan, while
-// every one of the push consumer's own in-flight tags IS requeued for
+// deliveryIndex under the empty consumer identity "") is not swept by the scan, while
+// every one of the push consumer's own in-flight tags is requeued for
 // redelivery to another consumer.
 func TestCancelInflightScanExcludesBasicGet(t *testing.T) {
 	broker, cleanup := createTestBroker(t)
@@ -53,9 +53,9 @@ func TestCancelInflightScanExcludesBasicGet(t *testing.T) {
 		}
 	}
 
-	// Pull all push deliveries OUT of the channel so they are in-flight
+	// Pull all push deliveries out of the channel so they are in-flight
 	// (recorded only in deliveryIndex, not buffered in consumer.Messages and not
-	// acked) — this is exactly the forwarder-already-pulled case the scan exists
+	// acked). This is exactly the forwarder-already-pulled case the scan exists
 	// to recover.
 	deliveries := receiveN(t, consumerA.Messages, pushCount, 5*time.Second)
 	pushTags := make(map[uint64]bool, pushCount)

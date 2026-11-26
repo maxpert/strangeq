@@ -37,14 +37,19 @@ func (r PublishRecord) packedVersion() byte {
 
 // EncodePublishCommand builds a sessionless publish for one target.
 func EncodePublishCommand(queue string, incarnation QueueID, record PublishRecord) ([]byte, error) {
-	command := QueueCommand{Kind: PublishMessage, Queue: queue, Incarnation: incarnation, Body: record.Body, packedVersion: record.packedVersion()}
-	return encodeCommand(command, record.Prefix)
+	return EncodeTaggedPublishCommand(queue, incarnation, record, PublishTag{})
 }
 
 // EncodeOwnedPublishCommand reserves the proposal key in the final allocation.
 // The queue frame is byte-for-byte identical to EncodePublishCommand.
 func EncodeOwnedPublishCommand(queue string, incarnation QueueID, record PublishRecord) (*clusterproposal.Owned, error) {
-	command := QueueCommand{Kind: PublishMessage, Queue: queue, Incarnation: incarnation, Body: record.Body, packedVersion: record.packedVersion()}
+	return EncodeOwnedTaggedPublishCommand(queue, incarnation, record, PublishTag{})
+}
+
+// EncodeOwnedTaggedPublishCommand is EncodeOwnedPublishCommand for a channel's enqueuer.
+func EncodeOwnedTaggedPublishCommand(queue string, incarnation QueueID, record PublishRecord, tag PublishTag) (*clusterproposal.Owned, error) {
+	command := QueueCommand{Kind: PublishMessage, Queue: queue, Incarnation: incarnation, Body: record.Body,
+		packedVersion: record.packedVersion(), CommandDedup: dedupFor(tag)}
 	frame, err := encodeCommandReserved(command, record.Prefix, clusterproposal.PrefixBytes)
 	if err != nil {
 		return nil, err
@@ -77,19 +82,32 @@ func EncodePublishBatch(queue string, incarnation QueueID, bodies [][]byte) ([]b
 
 // EncodePublishBatchRecords writes the same batch format from split records.
 func EncodePublishBatchRecords(queue string, incarnation QueueID, records []PublishRecord) ([]byte, error) {
-	return encodePublishBatchRecordsReserved(queue, incarnation, records, 0)
+	return EncodeTaggedPublishBatchRecords(queue, incarnation, records, PublishTag{})
+}
+
+// EncodeTaggedPublishBatchRecords is EncodePublishBatchRecords for a channel's
+// enqueuer: record i carries sequence tag.Seq+i.
+func EncodeTaggedPublishBatchRecords(queue string, incarnation QueueID, records []PublishRecord, tag PublishTag) ([]byte, error) {
+	return encodePublishBatchRecordsReserved(queue, incarnation, records, tag, 0)
 }
 
 func EncodeOwnedPublishBatchRecords(queue string, incarnation QueueID, records []PublishRecord) (*clusterproposal.Owned, error) {
-	frame, err := encodePublishBatchRecordsReserved(queue, incarnation, records, clusterproposal.PrefixBytes)
+	return EncodeOwnedTaggedPublishBatchRecords(queue, incarnation, records, PublishTag{})
+}
+
+func EncodeOwnedTaggedPublishBatchRecords(queue string, incarnation QueueID, records []PublishRecord, tag PublishTag) (*clusterproposal.Owned, error) {
+	frame, err := encodePublishBatchRecordsReserved(queue, incarnation, records, tag, clusterproposal.PrefixBytes)
 	if err != nil {
 		return nil, err
 	}
 	return clusterproposal.Adopt(frame)
 }
 
-func encodePublishBatchRecordsReserved(queue string, incarnation QueueID, records []PublishRecord, reserved int) ([]byte, error) {
+func encodePublishBatchRecordsReserved(queue string, incarnation QueueID, records []PublishRecord, tag PublishTag, reserved int) ([]byte, error) {
 	if !validQueueName(queue) || len(records) < 2 || len(records) > MaxPublishBatchMessages {
+		return nil, ErrInvalidCommand
+	}
+	if command := (QueueCommand{Kind: PublishBatch, CommandDedup: dedupFor(tag)}); !validPublisherFields(&command) || !validBatchTag(tag, len(records)) {
 		return nil, ErrInvalidCommand
 	}
 	size := 0
@@ -105,8 +123,13 @@ func encodePublishBatchRecordsReserved(queue string, incarnation QueueID, record
 		size += publishBatchLengthBytes + length
 		packedVersion = max(packedVersion, record.packedVersion())
 	}
-	command := QueueCommand{Kind: PublishBatch, Queue: queue, Incarnation: incarnation}
-	frame, err := encodeFrameHeaderReserved(command, size, reserved)
+	command := commandPool.Get().(*QueueCommand)
+	*command = QueueCommand{Kind: PublishBatch, Queue: queue, Incarnation: incarnation, CommandDedup: dedupFor(tag)}
+	var members [publisherTailBytes]byte
+	tail := takePublisherTail(command, members[:0])
+	frame, err := encodeFrameHeaderTail(command, tail, size, reserved)
+	*command = QueueCommand{}
+	commandPool.Put(command)
 	if err != nil {
 		return nil, err
 	}
@@ -152,15 +175,64 @@ func validPublishBatchCommand(c QueueCommand) bool {
 		}
 		body = body[end:]
 	}
-	return count >= 2
+	return count >= 2 && validBatchTag(c.PublisherTag(), count)
+}
+
+// depthReplyFloor is the fewest ready messages a publish reply reports. A queue
+// holding fewer has no backlog to pace publishers against, and the gateway
+// reads a reply without depth as shallow. Skipping the member keeps the reply of
+// a drained queue as small as it was, which the publish path measures.
+const depthReplyFloor = 2
+
+// withDepth stamps a publish reply with the queue's depth after the publish.
+// The depth is reply-only: it is never replicated state, and the gateway uses it
+// to pace publishers against consumer drain. A queue under the floor still
+// reports while it has dead letters that no destination holds yet.
+func (m *Machine) withDepth(q *queueState, reply QueueResponse) QueueResponse {
+	deadLettering := m.DeadLettering(q.name)
+	if len(q.Ready) >= depthReplyFloor || deadLettering != 0 {
+		reply.Queue = QueueInfo{Ready: uint64(len(q.Ready)), Consumers: q.consumers, DeadLettering: deadLettering}
+	}
+	return reply
+}
+
+// withConsumers stamps a dead-letter destination's reply with the queue's
+// depth while it has consumers. Like withDepth it is reply-only. The source's
+// worker moves dead letters into a consumed queue by reference, which pins
+// their source bodies only until those consumers settle them.
+func (q *queueState) withConsumers(reply QueueResponse) QueueResponse {
+	if q.consumers != 0 {
+		reply.Queue = QueueInfo{Ready: uint64(len(q.Ready)), Unacknowledged: q.unacked, Consumers: q.consumers}
+	}
+	return reply
 }
 
 // publishBatch walks the already validated command. A rejection leaves its
-// message and the following suffix unattempted.
-func (m *Machine) publishBatch(q *queueState, body []byte, origin journalBodyOrigin, packed bool) QueueResponse {
+// message and the following suffix unattempted. A tagged batch stops at the
+// first sequence that is stale or fenced, and counts a stored one as accepted
+// without storing it again. A batch whose predecessor is not stored is refused
+// whole and marks nothing.
+func (m *Machine) publishBatch(q *queueState, body []byte, origin journalBodyOrigin, packed bool, tag PublishTag) QueueResponse {
 	var result QueueResponse
-	for len(body) > 0 {
+	gate := m.beginPublish(tag)
+	defer gate.end()
+	if !gate.ordered() {
+		result.Code = errorsToCode[ErrPublishOrder]
+		return result
+	}
+	for i := 0; len(body) > 0; i++ {
 		end := publishBatchLengthBytes + int(binary.BigEndian.Uint32(body))
+		switch gate.check(i) {
+		case seqStale, seqFenced:
+			result.Code = errorsToCode[ErrStaleSequence]
+			return result
+		case seqStored:
+			gate.duplicate()
+			result.Count++
+			origin.offset += int64(end)
+			body = body[end:]
+			continue
+		}
 		messageOrigin := origin
 		messageOrigin.offset += publishBatchLengthBytes
 		record := body[publishBatchLengthBytes:end]
@@ -177,6 +249,7 @@ func (m *Machine) publishBatch(q *queueState, body []byte, origin journalBodyOri
 			result.Code = published.Code
 			return result
 		}
+		gate.stored(i)
 		result.Count++
 		origin.offset += int64(end)
 		body = body[end:]

@@ -273,7 +273,7 @@ func (lm *LifecycleManager) Shutdown() error {
 
 // forceShutdown performs a forceful shutdown
 func (lm *LifecycleManager) forceShutdown() error {
-	// Stop the server — cancels metrics collector and closes the listener.
+	// Stop the server: cancels metrics collector and closes the listener.
 	// Guard against double-close: Server.Stop may have already been called
 	// and the listener may already be closed.
 	if err := lm.server.Stop(); err != nil {

@@ -16,9 +16,9 @@ import (
 	"testing"
 )
 
-// TestUI_NoFrameworkOrCDN (FR-UI-001) proves app.js is a dependency-free
-// vanilla script: no ES module import from a URL, no dynamic import of a URL,
-// no CommonJS require, and no external origin.
+// TestUI_NoFrameworkOrCDN proves app.js is a dependency-free vanilla script: no
+// ES module import from a URL, no dynamic import of a URL, no CommonJS require,
+// and no external origin.
 func TestUI_NoFrameworkOrCDN(t *testing.T) {
 	js := string(readAsset(t, "app.js"))
 	for _, bad := range []string{"import(", "require(", "http://", "https://", "cdn.", "@import"} {
@@ -32,9 +32,8 @@ func TestUI_NoFrameworkOrCDN(t *testing.T) {
 	}
 }
 
-// TestUI_MetricsSameOriginOnly pins the same-origin contract (spec mgmt-07 §8.4
-// test 15): the SPA declares "/metrics" (the route literal TestUI_StubContract
-// consumes), its only metrics fetch is the same-origin METRICS_API (never
+// TestUI_MetricsSameOriginOnly pins the same-origin contract: the SPA declares "/metrics" (the route
+// literal TestUI_StubContract consumes), its only metrics fetch is the same-origin METRICS_API (never
 // METRICS_URL), and the CSP constant is not loosened.
 func TestUI_MetricsSameOriginOnly(t *testing.T) {
 	js := string(readAsset(t, "app.js"))
@@ -58,8 +57,8 @@ func TestUI_MetricsSameOriginOnly(t *testing.T) {
 	}
 }
 
-// TestUI_MetricsNavLinkIsPlain (spec test 36): the nav entry is a plain
-// same-origin link — no target=_blank and no #metrics-link id — so it can never
+// TestUI_MetricsNavLinkIsPlain checks that the nav entry is a plain same-origin
+// link, no target=_blank and no #metrics-link id, so it can never
 // be mistaken for the raw-endpoint shortcut.
 func TestUI_MetricsNavLinkIsPlain(t *testing.T) {
 	idx := string(readAsset(t, "index.html"))
@@ -83,7 +82,7 @@ func TestUI_MetricsNavLinkIsPlain(t *testing.T) {
 // consumes and that the stub it is developed against answers the documented
 // top-level shape. It is a self-consistency check of the UI against its stub,
 // not a contract with the real API: the real-mux cross-check is
-// TestUI_RoutesMatchAPI plus the lead's composed-server integration test.
+// TestUI_RoutesMatchAPI plus the composed-server integration test.
 func TestUI_StubContract(t *testing.T) {
 	routes := []string{
 		"/whoami", "/strangeq/session", "/strangeq/version", "/health", "/overview",
@@ -273,8 +272,8 @@ func isRouteRegistration(fn ast.Expr) bool {
 // asserts every path template the SPA calls is still registered there, so a
 // rename on either side breaks a test. A missing package (no .go at all) skips;
 // a present package whose route registrations are gone fails rather than
-// silently skipping. The composed real-mux assertion is a lead integration
-// item.
+// silently skipping. The composed real-mux assertion is a separate integration
+// test.
 func TestUI_RoutesMatchAPI(t *testing.T) {
 	routes, files, err := scanAPIRouteSources("..")
 	if err != nil {

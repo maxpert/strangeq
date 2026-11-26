@@ -8,7 +8,7 @@ import (
 )
 
 // PanicCount reports how many panics have been recovered in per-connection
-// goroutines since boot (§8). WS-E may export it as amqp_panics_total.
+// goroutines since boot. It is exported as amqp_panics_total.
 func (s *Server) PanicCount() int64 { return s.panics.Load() }
 
 func (s *Server) notePanic(where, connID string, r any) {
@@ -24,14 +24,14 @@ func (s *Server) notePanic(where, connID string, r any) {
 // goConn starts fn as a per-connection goroutine: registered in rt.wg, counted
 // in rt.liveGoroutines, panic-recovered. On panic the connection is marked
 // closed and its socket closed; the reader then fails, the standard teardown
-// (§13) runs, and cleanupConnection executes exactly once via finishConnection.
+// runs, and cleanupConnection executes exactly once via finishConnection.
 //
 // Known limitation: if a goroutine panics while holding channel.Mutex with a
 // manual Unlock (e.g. basic_handlers.go), cleanupConnection's
 // channel.Mutex.Lock() deadlocks and that one connection's teardown hangs. The
 // process stays alive and other connections are unaffected. WriteMutex is safe
 // because writeLocked uses defer. Converting manual unlocks to defer is out of
-// scope (§8).
+// scope.
 func (s *Server) goConn(rt *connRuntime, name string, fn func()) {
 	rt.wg.Add(1)
 	rt.liveGoroutines.Add(1)
@@ -62,7 +62,7 @@ func (s *Server) recoverConnection(nc net.Conn, where string) {
 // observability hook (all per-connection goroutines already joined), then
 // cleanupConnection behind its own recover, then runtime bookkeeping.
 func (s *Server) finishConnection(rt *connRuntime) {
-	rt.leaseCancel() // WS-I: unblock a reader parked in a lease Reserve (idempotent)
+	rt.leaseCancel() // Unblock a reader parked in a lease Reserve (idempotent)
 	if s.onConnTornDown != nil {
 		s.onConnTornDown(rt)
 	}

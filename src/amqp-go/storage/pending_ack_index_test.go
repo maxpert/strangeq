@@ -69,10 +69,10 @@ func TestConsumerPendingAcksIndex_BasicCorrectness(t *testing.T) {
 // The broker's contract (which this test honours) is:
 //   - For a given tag, at most one Store races one Delete (the window between
 //     the channel send and StorePendingAck, during which an ack can arrive).
-//     There is no "pre-store" -- the Store that races is the first and only one
+//     There is no "pre-store": the Store that races is the first and only one
 //     for that delivery.
-//   - A re-Store of a tag (re-delivery after requeue) happens strictly AFTER
-//     the prior Delete returns -- requeue is issued after DeletePendingAck.
+//   - A re-Store of a tag (re-delivery after requeue) happens strictly after
+//     the prior Delete returns: requeue is issued after DeletePendingAck.
 //
 // Run under `-race` to also validate that all individual sync.Map operations
 // are data-race-free under this load.
@@ -86,7 +86,7 @@ func TestConsumerPendingAcksIndex_SupersetInvariant(t *testing.T) {
 	require.NoError(t, err)
 	var wg sync.WaitGroup
 
-	// Phase 1: every consumer stores its own disjoint tag range concurrently.
+	// Step 1: every consumer stores its own disjoint tag range concurrently.
 	for c := 0; c < consumers; c++ {
 		c := c
 		wg.Add(1)
@@ -111,7 +111,7 @@ func TestConsumerPendingAcksIndex_SupersetInvariant(t *testing.T) {
 	wg.Wait()
 	assertIndexEqualsPrimary(t, ds) // Store-only concurrency: invariant holds.
 
-	// Phase 2: delete the first half of each consumer's tags concurrently.
+	// Step 2: delete the first half of each consumer's tags concurrently.
 	// No re-Store of these tags runs here (broker never re-stores a tag while a
 	// delete of it is in flight; requeue happens after the delete returns).
 	for c := 0; c < consumers; c++ {
@@ -127,7 +127,7 @@ func TestConsumerPendingAcksIndex_SupersetInvariant(t *testing.T) {
 	wg.Wait()
 	assertIndexEqualsPrimary(t, ds)
 
-	// Phase 3: re-delivery after requeue -- re-Store the tags deleted in Phase 2.
+	// Step 3: re-delivery after requeue: re-Store the tags deleted in step 2.
 	// This runs strictly after those deletes completed (broker ordering), so no
 	// same-tag Store races a delete here.
 	for c := 0; c < consumers; c++ {
@@ -143,8 +143,8 @@ func TestConsumerPendingAcksIndex_SupersetInvariant(t *testing.T) {
 	wg.Wait()
 	assertIndexEqualsPrimary(t, ds)
 
-	// Phase 4: the ack-during-deliver race on FRESH tags (never pre-stored). For
-	// each tag, a SINGLE Store races a SINGLE Delete -- the only same-tag race
+	// Step 4: the ack-during-deliver race on fresh tags (never pre-stored). For
+	// each tag, a single Store races a single Delete: the only same-tag race
 	// the broker produces. There is no second Store, so the violating
 	// interleaving (a re-Store landing between a delete's two steps) cannot
 	// occur. Each tag ends either present in both maps or absent from both.
@@ -168,7 +168,7 @@ func TestConsumerPendingAcksIndex_SupersetInvariant(t *testing.T) {
 	wg.Wait()
 	assertIndexEqualsPrimary(t, ds)
 
-	// Phase 5: drain every tag. After all deletes, both maps must be empty
+	// Step 5: drain every tag. After all deletes, both maps must be empty
 	// (orphan empty inner maps may remain but must contain no tags).
 	for c := 0; c < consumers; c++ {
 		c := c
@@ -191,9 +191,9 @@ func TestConsumerPendingAcksIndex_SupersetInvariant(t *testing.T) {
 }
 
 // TestConsumerPendingAcksIndex_ReStoreRace is the focused regression test for
-// the pending-ack index lost-tag bug. It exercises the exact interleaving that
+// the pending-ack index lost-tag case. It exercises the exact interleaving that
 // a non-atomic two-map index cannot tolerate: a re-Store (re-delivery after
-// requeue) racing a Delete (ack) on a tag that is ALREADY present in both maps.
+// requeue) racing a Delete (ack) on a tag that is already present in both maps.
 //
 // Without per-tag atomicity between StorePendingAck and DeletePendingAck the
 // following schedule loses the tag from the index while it survives in the
@@ -204,12 +204,12 @@ func TestConsumerPendingAcksIndex_SupersetInvariant(t *testing.T) {
 //  3. Delete:   index.Delete(t)             // index loses t
 //  4. re-Store: primary.Store(t)            // primary has t, index does NOT
 //
-// Step 3 deletes the re-Store's index entry (same key), while step 4 lands the
-// re-Store's primary entry after the Delete already removed the old one. The
+// The delete removes the re-Store's index entry (same key), while the re-Store
+// lands its primary entry after the Delete already removed the old one. The
 // tag is now pending in the primary but invisible to GetConsumerPendingAcks.
 //
 // Every tag is pre-stored (a delivered, unacked message), then a re-Store in a
-// fresh goroutine races a synchronous Delete for that tag -- the broker's
+// fresh goroutine races a synchronous Delete for that tag: the broker's
 // ack-during-re-delivery window. assertIndexEqualsPrimary must hold at
 // quiescence. Run with -race.
 func TestConsumerPendingAcksIndex_ReStoreRace(t *testing.T) {
@@ -230,7 +230,7 @@ func TestConsumerPendingAcksIndex_ReStoreRace(t *testing.T) {
 	}
 
 	// Re-Store (re-delivery) in a fresh goroutine races Delete (ack) run
-	// synchronously in the loop -- one Store races one Delete per tag, on a
+	// synchronously in the loop: one Store races one Delete per tag, on a
 	// tag that is already pending. This is the schedule above.
 	for c := 0; c < consumers; c++ {
 		c := c
@@ -253,7 +253,7 @@ func TestConsumerPendingAcksIndex_ReStoreRace(t *testing.T) {
 }
 
 // TestConsumerPendingAcksIndex_AdversarialNoRaces hammers the index with
-// repeated same-tag Store/Delete cycles that EXCEED the broker's per-tag
+// repeated same-tag Store/Delete cycles that exceed the broker's per-tag
 // contract. The strong index==primary invariant is not claimed under this
 // pattern; this test instead validates that the underlying sync.Map operations
 // are data-race-free (via `-race`) and never panic under arbitrary concurrency.
@@ -299,7 +299,7 @@ func assertIndexEqualsPrimary(t *testing.T, ds *StorageEngine) {
 	})
 
 	// Direction 1: for every consumer the index knows, its indexed tag set must
-	// equal the primary's tag set for that consumer. (An orphaned EMPTY inner
+	// equal the primary's tag set for that consumer. (An orphaned empty inner
 	// map is allowed and yields no tags.)
 	ds.consumerPendingAcks.Range(func(cTag, innerVal interface{}) bool {
 		idx := innerVal.(*sync.Map)
@@ -318,7 +318,7 @@ func assertIndexEqualsPrimary(t *testing.T, ds *StorageEngine) {
 	})
 
 	// Direction 2 (safety-critical): every primary entry must be reachable via
-	// its consumer's index -- GetConsumerPendingAcks must never miss a tag that
+	// its consumer's index: GetConsumerPendingAcks must never miss a tag that
 	// is still pending.
 	for cTag, tags := range primary {
 		got, err := ds.GetConsumerPendingAcks(cTag)
@@ -389,7 +389,7 @@ func BenchmarkGetConsumerPendingAcks_Indexed(b *testing.B) {
 	}
 }
 
-// BenchmarkGetConsumerPendingAcks_FullScanBaseline replicates the OLD O(N)
+// BenchmarkGetConsumerPendingAcks_FullScanBaseline replicates the old O(N)
 // implementation for direct comparison against the indexed version above.
 func BenchmarkGetConsumerPendingAcks_FullScanBaseline(b *testing.B) {
 	const consumers = 200

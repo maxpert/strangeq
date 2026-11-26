@@ -9,7 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// fakeQueueListerCounts adds the QueueMessageCounts seam (spec 06 §3.5) to the
+// fakeQueueListerCounts adds the QueueMessageCounts seam to the
 // base fake lister.
 type fakeQueueListerCounts struct {
 	fakeQueueLister
@@ -20,7 +20,7 @@ func (f fakeQueueListerCounts) QueueMessageCounts(name string) broker.QueueMessa
 	return f.counts[name]
 }
 
-// TestQueueStatsProvider_UnackedWired (spec 06 §5 test #18): a queue with a
+// TestQueueStatsProvider_UnackedWired checks that a queue with a
 // known QueueMessageCounts is published with its unacked depth; an unknown
 // queue emits none.
 func TestQueueStatsProvider_UnackedWired(t *testing.T) {

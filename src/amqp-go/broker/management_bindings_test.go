@@ -7,11 +7,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// --- BOB-4: aggregate listing ------------------------------------------------
+// --- aggregate listing ------------------------------------------------
 
 // TestListBindings_MapsTypes declares a queue binding and an exchange-to-exchange
 // binding and proves ListBindings returns one of each with the right
-// destination_type (spec mgmt-04 §5.1 test 4).
+// destination_type.
 func TestListBindings_MapsTypes(t *testing.T) {
 	b, cleanup := createTestBroker(t)
 	defer cleanup()
@@ -59,7 +59,7 @@ func TestListBindings_Empty(t *testing.T) {
 }
 
 // TestBindQueue_MissingExchangeIsSentinel pins the sentinel the management layer
-// maps to 404 (spec mgmt-04 §5.1 test 5).
+// maps to 404.
 func TestBindQueue_MissingExchangeIsSentinel(t *testing.T) {
 	b, cleanup := createTestBroker(t)
 	defer cleanup()
@@ -82,8 +82,8 @@ func TestBindQueue_MissingQueueIsSentinel(t *testing.T) {
 	require.ErrorIs(t, err, interfaces.ErrQueueNotFound)
 }
 
-// TestBindExchange_CycleError pins the broker-side cycle detection (spec §5.1
-// test 6): a self-cycle and a two-node cycle both fail, so the management layer
+// TestBindExchange_CycleError pins the broker-side cycle detection (
+// a self-cycle and a two-node cycle both fail, so the management layer
 // maps them to 400 without re-implementing detection.
 func TestBindExchange_CycleError(t *testing.T) {
 	b, cleanup := createTestBroker(t)
@@ -103,10 +103,10 @@ func TestBindExchange_CycleError(t *testing.T) {
 	require.Contains(t, err.Error(), "cycle")
 }
 
-// --- BOB-4: binding entity deltas -------------------------------------------
+// --- binding entity deltas -------------------------------------------
 
 // TestEntityObserver_BindingDeltas pins the exact (kind="binding", delta)
-// sequence for create/rebind/unbind (spec §5.1 test 10).
+// sequence for create/rebind/unbind.
 func TestEntityObserver_BindingDeltas(t *testing.T) {
 	b, cleanup := createTestBroker(t)
 	defer cleanup()
@@ -136,7 +136,7 @@ func TestEntityObserver_BindingDeltas(t *testing.T) {
 
 // TestEntityObserver_BulkSweepDeltas proves a queue delete fires exactly one
 // binding delta for the whole sweep, and an exchange delete fires one per
-// category (spec §5.1 test 11).
+// category.
 func TestEntityObserver_BulkSweepDeltas(t *testing.T) {
 	t.Run("queue sweep is one delta", func(t *testing.T) {
 		b, cleanup := createTestBroker(t)
@@ -191,7 +191,7 @@ func TestEntityObserver_BulkSweepDeltas(t *testing.T) {
 }
 
 // TestEntityObserver_NotFiredOnMissingUnbind proves an unbind of a binding that
-// does not exist emits no delta (spec §5.1 test 12), for both the
+// does not exist emits no delta, for both the
 // arguments-qualified and the legacy triple unbind.
 func TestEntityObserver_NotFiredOnMissingUnbind(t *testing.T) {
 	b, cleanup := createTestBroker(t)
@@ -213,7 +213,7 @@ func TestEntityObserver_NotFiredOnMissingUnbind(t *testing.T) {
 
 // TestEntityObserver_NoDeltaWhenArgumentsDiffer proves the argument-qualified
 // unbind refuses to remove a binding whose arguments differ, so the count is
-// untouched (DATA-010/DIV-12 on the broker side).
+// untouched on the broker side.
 func TestEntityObserver_NoDeltaWhenArgumentsDiffer(t *testing.T) {
 	b, cleanup := createTestBroker(t)
 	defer cleanup()

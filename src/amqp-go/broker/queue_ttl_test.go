@@ -44,9 +44,9 @@ func TestEffectiveTTLMillis_MinOfPerMessageAndQueue(t *testing.T) {
 	}
 }
 
-// TestMessageDeadlineMillis_RequiresAnchor verifies that an unstamped message
-// (EnqueueUnixMilli==0) has no deadline even when a TTL policy is present — the
-// zero-cost gate — and that a stamped one yields enqueue+ttl.
+// TestMessageDeadlineMillis_RequiresAnchor checks that an unstamped message
+// (EnqueueUnixMilli==0) has no deadline even when a TTL policy is present (the
+// zero-cost gate), and that a stamped one yields enqueue+ttl.
 func TestMessageDeadlineMillis_RequiresAnchor(t *testing.T) {
 	p := &QueuePolicy{HasMessageTTL: true, MessageTTL: 10 * time.Second}
 

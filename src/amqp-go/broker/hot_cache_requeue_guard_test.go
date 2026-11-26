@@ -1,10 +1,9 @@
 package broker
 
-// TASK 2 — the requeue-on-consumer-cancel path is unchanged by the hot-cache
-// pacing fix.
+// The requeue-on-consumer-cancel path is unaffected by hot-cache pacing.
 //
 // A tiny hot budget makes every durable publish disk-only, so every delivery
-// and every REDELIVERY is a cold WAL read: exactly the path the pacing change
+// and every redelivery is a cold WAL read: exactly the path the pacing change
 // could break if it had touched the settle/requeue machinery. Cancelling the
 // consumer must still requeue its delivered-but-unacked messages, and another
 // consumer must still receive them.

@@ -14,10 +14,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// WS-I Phase B: broker retention accounting (RB-*). PublishMessageAsyncConfirm
-// gains an onReleased callback that must fire EXACTLY ONCE — after every
+// Broker retention accounting. PublishMessageAsyncConfirm
+// gains an onReleased callback that must fire exactly once, after every
 // accepted durable copy completes, or synchronously on every non-durable /
-// error / teardown path — so the server's publish lease is never stranded and
+// error / teardown path, so the server's publish lease is never stranded and
 // never double-released.
 
 // retentionEvents records callback firing order and counts.
@@ -55,8 +55,8 @@ func (e *retentionEvents) callbacks() (func(error), protocol.PublishLeaseToken) 
 }
 
 // testLeaseSink implements the protocol lease-ops interface (exported
-// methods) so broker tests observe BrokerDone firings — the old onReleased
-// callback — through the generational-token API.
+// methods) so broker tests observe BrokerDone firings (the onReleased
+// callback) through the generational-token API.
 type testLeaseSink struct{ ev *retentionEvents }
 
 func (l testLeaseSink) LeaseAbort(uint32)        {}
@@ -73,10 +73,10 @@ func newLeaseSinkToken(e *retentionEvents) protocol.PublishLeaseToken {
 // gateWALFsync holds every WAL group-commit fsync on a token channel so no
 // durable completion fires until the test releases it.
 //
-// The gate MUST be released BEFORE any teardown that closes the
+// The gate must be released before any teardown that closes the
 // broker/storage: Close joins the WAL commit loop, which is parked here while
 // the gate is closed. A test that fails before calling release() runs its
-// DEFERRED cleanup first (Goexit), and only THEN t.Cleanup — so registering
+// deferred cleanup first (Goexit), and only then t.Cleanup, so registering
 // the release solely under t.Cleanup is not enough: closing the broker while
 // the commit loop is parked wedges Close() and turns a test failure into a
 // package-wide timeout. Callers must therefore release the gate *inside* the
@@ -95,9 +95,9 @@ func gateWALFsync(t *testing.T) (release func()) {
 	return func() { once.Do(func() { close(gate) }) }
 }
 
-// clampStagerUntilReleased holds the WAL STAGER on its first staged record
+// clampStagerUntilReleased holds the WAL stager on its first staged record
 // until the returned release is called. Used to force a multi-copy publish's
-// durable copies into ONE staged batch (see publishCoalescedAsyncConfirm).
+// durable copies into one staged batch (see publishCoalescedAsyncConfirm).
 func clampStagerUntilReleased(t *testing.T) (release func()) {
 	t.Helper()
 	gate := make(chan struct{})
@@ -108,21 +108,21 @@ func clampStagerUntilReleased(t *testing.T) (release func()) {
 	return release
 }
 
-// publishCoalescedAsyncConfirm publishes ONE durable message through
+// publishCoalescedAsyncConfirm publishes one durable message through
 // PublishMessageAsyncConfirm with all of its per-queue copies forced into a
 // single WAL batch.
 //
-// WHY: gateWALFsync parks the group-commit fsync. The WAL committer is
-// strictly serial — "write(i+1) is never issued before fsync(i) returns" (D3)
-// — so a multi-copy publish whose copies split across two batches has its
-// SECOND batch's write blocked forever behind the FIRST batch's parked fsync;
+// Why: gateWALFsync parks the group-commit fsync. The WAL committer is
+// strictly serial: write(i+1) is never issued before fsync(i) returns,
+// so a multi-copy publish whose copies split across two batches has its
+// second batch's write blocked forever behind the first batch's parked fsync;
 // the lease fan-in never reaches zero and the test times out. The copies split
 // whenever the stager drains writeChan between the broker's two enqueues (it
 // hands a partial batch off as soon as writeChan is momentarily empty), which
 // is schedule-dependent and therefore passes on an idle machine and loses on a
 // loaded one.
 //
-// The fix holds the stager until every copy is enqueued (PublishMessageAsyncConfirm
+// So the helper holds the stager until every copy is enqueued (PublishMessageAsyncConfirm
 // returns only after its last StoreMessageAsync), so the copies coalesce. The
 // release runs as soon as the publish returns; on any earlier exit the
 // t.Cleanup in clampStagerUntilReleased opens it so a failing test cannot wedge
@@ -189,13 +189,14 @@ func durableMsg(routingKey string) *protocol.Message {
 	return &protocol.Message{Body: []byte("durable-body"), RoutingKey: routingKey, DeliveryMode: 2}
 }
 
-// RB-1: a single durable copy: the LEASE is released at the WAL WRITE (the
-// broker does not hold the body once the record's bytes are in the file),
-// while the CONFIRM (onDurable) waits for the fsync.
+// TestRetention_SingleDurableCopy checks that for a single durable copy the
+// lease is released at the WAL write (the broker does not hold the body once the
+// record's bytes are in the file), while the confirm (onDurable) waits for the
+// fsync.
 func TestRetention_SingleDurableCopy(t *testing.T) {
 	release := gateWALFsync(t)
 	b, _, cleanup := newRetentionBroker(t, nil)
-	// Release the gated WAL fsync BEFORE cleanup() joins the WAL commit loop:
+	// Release the gated WAL fsync before cleanup() joins the WAL commit loop:
 	// a failure before release() must not wedge store.Close() and take the
 	// whole package down with it.
 	defer func() { release(); cleanup() }()
@@ -210,8 +211,8 @@ func TestRetention_SingleDurableCopy(t *testing.T) {
 	require.True(t, durableInflight)
 
 	// The WAL write has returned (the fsync is gated), so the broker does
-	// not hold the body any more and the lease is released — while the
-	// CONFIRM is still outstanding (the durability barrier is intact).
+	// not hold the body any more and the lease is released, while the
+	// confirm is still outstanding (the durability barrier is intact).
 	assert.Equal(t, 0, ev.count("durable"), "onDurable must not fire before the fsync")
 	require.Eventually(t, func() bool { return ev.count("released") == 1 }, 30*time.Second, time.Millisecond,
 		"the lease must be released at the WAL write")
@@ -224,7 +225,8 @@ func TestRetention_SingleDurableCopy(t *testing.T) {
 		"the lease releases at the write and the confirm at the fsync, exactly once each")
 }
 
-// RB-2: transient / no-route / mandatory-ErrNoRoute: synchronous release; no
+// TestRetention_TransientAndNoRouteSync checks that transient, no-route and
+// mandatory-ErrNoRoute publishes release the lease synchronously and never call
 // onDurable.
 func TestRetention_TransientAndNoRouteSync(t *testing.T) {
 	b, _, cleanup := newRetentionBroker(t, nil)
@@ -275,12 +277,13 @@ func declareRejectQueue(t *testing.T, b *StorageBroker, name string) {
 	require.NoError(t, err)
 }
 
-// RB-3: 3 queues, one rejecting: ErrMaxLengthExceeded; no onDurable; release
-// only after the 2 accepted copies complete.
+// TestRetention_PartialFanoutReject verifies a fan-out to 3 queues where one
+// rejects with ErrMaxLengthExceeded: onDurable never fires, and the lease is
+// released only after the 2 accepted copies complete.
 func TestRetention_PartialFanoutReject(t *testing.T) {
 	release := gateWALFsync(t)
 	b, _, cleanup := newRetentionBroker(t, nil)
-	// Release the gated WAL fsync BEFORE cleanup() joins the WAL commit loop:
+	// Release the gated WAL fsync before cleanup() joins the WAL commit loop:
 	// a failure before release() must not wedge store.Close() and take the
 	// whole package down with it.
 	defer func() { release(); cleanup() }()
@@ -301,7 +304,7 @@ func TestRetention_PartialFanoutReject(t *testing.T) {
 	require.ErrorIs(t, perr, ErrMaxLengthExceeded)
 
 	assert.Equal(t, 0, ev.count("durable"), "a rejected publish never fires onDurable")
-	// The lease is released once the 2 accepted copies are WRITTEN (the
+	// The lease is released once the 2 accepted copies are written (the
 	// broker does not hold their bodies any more).
 	require.Eventually(t, func() bool { return ev.count("released") == 1 }, 30*time.Second, time.Millisecond,
 		"the lease must be released once the accepted copies are written")
@@ -310,12 +313,13 @@ func TestRetention_PartialFanoutReject(t *testing.T) {
 	release()
 }
 
-// RB-4: a queue torn down mid-fanout (StopCh): release after the 1st enqueued
-// copy completes.
+// TestRetention_StopChMidFanout checks that when a queue is torn down
+// mid-fanout (StopCh), the lease is released after the 1st enqueued copy
+// completes.
 func TestRetention_StopChMidFanout(t *testing.T) {
 	release := gateWALFsync(t)
 	b, _, cleanup := newRetentionBroker(t, nil)
-	// Release the gated WAL fsync BEFORE cleanup() joins the WAL commit loop:
+	// Release the gated WAL fsync before cleanup() joins the WAL commit loop:
 	// a failure before release() must not wedge store.Close() and take the
 	// whole package down with it.
 	defer func() { release(); cleanup() }()
@@ -337,7 +341,7 @@ func TestRetention_StopChMidFanout(t *testing.T) {
 	_, _, perr := publishCoalescedAsyncConfirm(t, b, "fx", "", durableMsg(""), onDurable, lease)
 	require.ErrorIs(t, perr, ErrQueueClosed)
 
-	// The lease is released once the enqueued q1 copy is WRITTEN (the broker
+	// The lease is released once the enqueued q1 copy is written (the broker
 	// does not hold its body any more).
 	require.Eventually(t, func() bool { return ev.count("released") == 1 }, 30*time.Second, time.Millisecond,
 		"the lease must be released once the enqueued copy is written")
@@ -345,12 +349,13 @@ func TestRetention_StopChMidFanout(t *testing.T) {
 	release()
 }
 
-// RB-5: the shared (fused) fan-out: release after all subs complete; a
-// StoreSharedAsync error releases exactly once, synchronously.
+// TestRetention_SharedFanoutSuccessAndEnqueueError verifies the shared (fused)
+// fan-out: the lease is released after all subs complete, and a StoreSharedAsync
+// error releases it exactly once, synchronously.
 func TestRetention_SharedFanoutSuccessAndEnqueueError(t *testing.T) {
 	release := gateWALFsync(t)
 	b, _, cleanup := newRetentionBroker(t, nil)
-	// Release the gated WAL fsync BEFORE cleanup() joins the WAL commit loop:
+	// Release the gated WAL fsync before cleanup() joins the WAL commit loop:
 	// a failure before release() must not wedge store.Close() and take the
 	// whole package down with it.
 	defer func() { release(); cleanup() }()
@@ -396,9 +401,9 @@ func TestRetention_SharedFanoutSuccessAndEnqueueError(t *testing.T) {
 	assert.Equal(t, 0, ev2.count("durable"))
 }
 
-// RB-6: a closed WAL completes synchronously with ErrWALClosed and returns
-// nil (wal_manager.go's documented behavior): exactly one release, onDurable
-// carries the error.
+// TestRetention_WALClosed checks that a closed WAL completes synchronously with
+// ErrWALClosed and returns nil (wal_manager.go's documented behavior): exactly
+// one release, and onDurable carries the error.
 func TestRetention_WALClosed(t *testing.T) {
 	b, fake, cleanup := newRetentionBroker(t, nil)
 	defer cleanup()
@@ -421,7 +426,8 @@ func TestRetention_WALClosed(t *testing.T) {
 		"the lease settles at the write, the confirm at the completion")
 }
 
-// RB-7: a backend without async durable support: synchronous release.
+// TestRetention_NonAsyncBackendFallback checks that a backend without async
+// durable support releases the lease synchronously.
 func TestRetention_NonAsyncBackendFallback(t *testing.T) {
 	tmpDir := t.TempDir()
 	store, err := storage.NewStorageEngineWithDataDir(tmpDir)
@@ -451,10 +457,10 @@ func TestRetention_NonAsyncBackendFallback(t *testing.T) {
 	assert.Equal(t, 0, ev.count("durable"))
 }
 
-// RB-8: per copy, exactly one of {completion fires, enqueue returns an
-// error}. A 5-queue fan-out where q5's enqueue fails: 4 completions + 1
-// enqueue error = 5 copies; the release fires exactly once, after the 4
-// completions.
+// TestRetention_PerCopyExactlyOne checks that per copy, exactly one of
+// {completion fires, enqueue returns an error} happens. In a 5-queue fan-out
+// where q5's enqueue fails, 4 completions + 1 enqueue error = 5 copies, and the
+// release fires exactly once, after the 4 completions.
 func TestRetention_PerCopyExactlyOne(t *testing.T) {
 	b, fake, cleanup := newRetentionBroker(t, nil)
 	defer cleanup()
@@ -497,11 +503,11 @@ func TestRetention_PerCopyExactlyOne(t *testing.T) {
 	assert.Equal(t, 1, ev.count("released"), "4 completions + 1 enqueue error = 5 copies: exactly one release")
 }
 
-// RB-9: a StoreSharedAsync that fires all completions synchronously before
-// returning must not release early: addN(len(subs)) runs BEFORE the call and
-// the setup guard is still held, so onReleased fires only after the call
-// returns and the guard drops. The error variant uses doneN(len(subs)) and
-// fires once.
+// TestRetention_SharedAddNBeforeStore checks that a StoreSharedAsync that fires
+// all completions synchronously before returning does not release early:
+// addN(len(subs)) runs before the call and the setup guard is still held, so
+// onReleased fires only after the call returns and the guard drops. The error
+// variant uses doneN(len(subs)) and fires once.
 func TestRetention_SharedAddNBeforeStore(t *testing.T) {
 	b, fake, cleanup := newRetentionBroker(t, nil)
 	defer cleanup()
@@ -554,8 +560,9 @@ func TestRetention_SharedAddNBeforeStore(t *testing.T) {
 	assert.Equal(t, 0, ev2.count("durable"))
 }
 
-// RB-10: 4 targets — accepted, rejected, accepted, enqueue error — release
-// exactly after the 2 accepted copies complete; no onDurable.
+// TestRetention_AcceptedRejectEnqueueMix verifies a fan-out to 4 targets
+// (accepted, rejected, accepted, enqueue error): the lease is released exactly
+// after the 2 accepted copies complete, and onDurable never fires.
 func TestRetention_AcceptedRejectEnqueueMix(t *testing.T) {
 	b, fake, cleanup := newRetentionBroker(t, nil)
 	defer cleanup()
@@ -605,18 +612,18 @@ func TestRetention_AcceptedRejectEnqueueMix(t *testing.T) {
 	assert.Equal(t, 0, ev.count("durable"), "no onDurable on the reject/enqueue-error path")
 }
 
-// RB-12: the PER-QUEUE multi-copy happy path (2+ targets, body BELOW the
-// shared-body threshold => the per-queue loop, not the fused shared path):
-// the confirm fan-in drops the setup guard, onDurable fires once when the
-// LAST accepted copy completed, and the lease settles EXACTLY ONCE, after
-// onDurable. This is the only path where the lease fan-in rides the multi-copy
-// aggregator's zero transition on the SUCCESS path (RB-5 covers the fused
-// shared path), so it is the path that would silently leak the lease if the
-// guard drop were lost.
+// TestRetention_PerQueueMultiCopySuccess covers the per-queue multi-copy happy
+// path (2+ targets, body below the shared-body threshold, so the per-queue loop
+// runs, not the fused shared path). The confirm fan-in drops the setup guard,
+// onDurable fires once when the last accepted copy completes, and the lease
+// settles exactly once, after onDurable. This is the only path where the lease
+// fan-in rides the multi-copy aggregator's zero transition on the success path
+// (the shared fan-out test covers the fused shared path), so it is the path that
+// would silently leak the lease if the guard drop were lost.
 func TestRetention_PerQueueMultiCopySuccess(t *testing.T) {
 	release := gateWALFsync(t)
 	b, _, cleanup := newRetentionBroker(t, nil)
-	// Release the gated WAL fsync BEFORE cleanup() joins the WAL commit loop:
+	// Release the gated WAL fsync before cleanup() joins the WAL commit loop:
 	// a failure before release() must not wedge store.Close() and take the
 	// whole package down with it.
 	defer func() { release(); cleanup() }()
@@ -635,7 +642,7 @@ func TestRetention_PerQueueMultiCopySuccess(t *testing.T) {
 	require.NoError(t, perr)
 	require.True(t, durableInflight)
 
-	// The lease is released once EVERY accepted copy is WRITTEN (the broker
+	// The lease is released once every accepted copy is written (the broker
 	// does not hold their bodies any more); the confirm waits for the fsync.
 	assert.Equal(t, 0, ev.count("durable"), "onDurable must not fire before the fsync")
 	require.Eventually(t, func() bool { return ev.count("released") == 1 }, 30*time.Second, time.Millisecond,
@@ -648,10 +655,10 @@ func TestRetention_PerQueueMultiCopySuccess(t *testing.T) {
 		"exactly one release (at the write) + one durable (at the fsync)")
 }
 
-// RB-13: the mid-fanout StopCh bail with NO copy ever accepted (the FIRST
-// routed target is already closed): the fan-in is abandoned with an empty
-// outstanding set, so the lease settles IMMEDIATELY (synchronously, before the
-// call returns) and onDurable never fires.
+// TestRetention_StopChBeforeAnyCopyAccepted covers the mid-fanout StopCh bail
+// with no copy ever accepted (the first routed target is already closed). The
+// fan-in is abandoned with an empty outstanding set, so the lease settles
+// immediately (synchronously, before the call returns) and onDurable never fires.
 func TestRetention_StopChBeforeAnyCopyAccepted(t *testing.T) {
 	b, _, cleanup := newRetentionBroker(t, nil)
 	defer cleanup()
@@ -677,9 +684,10 @@ func TestRetention_StopChBeforeAnyCopyAccepted(t *testing.T) {
 	assert.Equal(t, 0, ev.count("durable"))
 }
 
-// RB-14: the exchange-error path (a durable publish to a non-existent
-// exchange): the broker settles the lease SYNCHRONOUSLY (exactly once) before
-// returning the routing error, and onDurable never fires.
+// TestRetention_ExchangeErrorSettlesLease covers the exchange-error path (a
+// durable publish to a non-existent exchange): the broker settles the lease
+// synchronously (exactly once) before returning the routing error, and onDurable
+// never fires.
 func TestRetention_ExchangeErrorSettlesLease(t *testing.T) {
 	b, _, cleanup := newRetentionBroker(t, nil)
 	defer cleanup()
@@ -694,7 +702,7 @@ func TestRetention_ExchangeErrorSettlesLease(t *testing.T) {
 	assert.Equal(t, 0, ev.count("durable"), "a routing error never fires onDurable")
 }
 
-// RB-11: a nil onReleased is safe on every path.
+// TestRetention_NilOnReleased checks that a nil onReleased is safe on every path.
 func TestRetention_NilOnReleased(t *testing.T) {
 	b, fake, cleanup := newRetentionBroker(t, nil)
 	defer cleanup()

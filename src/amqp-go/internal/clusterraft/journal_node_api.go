@@ -1,8 +1,34 @@
 package clusterraft
 
 import (
+	"errors"
+	"fmt"
+	"math"
 	"slices"
 )
+
+// DefaultJournalRetainedBytes is the journal quota used when
+// JournalOptions.RetainedBytes is zero.
+const DefaultJournalRetainedBytes = journalGroupMaxFileBytes
+
+// journalQuotaKey names the operator-facing setting in quota errors.
+const journalQuotaKey = "cluster.journal_quota_bytes"
+
+func retainedBytesOrDefault(configured int64) int64 {
+	if configured == 0 {
+		return DefaultJournalRetainedBytes
+	}
+	return configured
+}
+
+// quotaOpenError names the config key when recovery finds more journal data
+// than the configured quota allows.
+func quotaOpenError(err error, retained int64) error {
+	if errors.Is(err, errJournalTooLarge) {
+		return fmt.Errorf("%s=%d is below the current journal usage: %w", journalQuotaKey, retained, err)
+	}
+	return err
+}
 
 // NodeJournal owns the single append writer and reader shared by the catalog
 // and data groups on an replicated node.
@@ -33,6 +59,9 @@ func OpenNodeJournalWithRangeSync(dir string, create bool) (*NodeJournal, error)
 type JournalOptions struct {
 	RangeSync         bool
 	ProcessDurability bool
+	// RetainedBytes caps the bytes the journal may retain on disk. Zero means
+	// DefaultJournalRetainedBytes. A value below current usage fails the open.
+	RetainedBytes int64
 	// ValidateBeforeRecovery runs after acquiring ownership and before
 	// modifying recovery state. A journal pair runs it under stream 0's lock.
 	ValidateBeforeRecovery func() error
@@ -52,9 +81,10 @@ func openNodeJournalOptions(dir string, create bool, options JournalOptions, dur
 		return nil, err
 	}
 	hooks.validateBeforeRecovery = options.ValidateBeforeRecovery
-	store, err := openSegmentedGroupNode(dir, create, options.RangeSync, extent, journalGroupMaxFileBytes, nil, hooks)
+	retained := retainedBytesOrDefault(options.RetainedBytes)
+	store, err := openSegmentedGroupNode(dir, create, options.RangeSync, extent, retained, nil, hooks)
 	if err != nil {
-		return nil, err
+		return nil, quotaOpenError(err, retained)
 	}
 	if options.ProcessDurability {
 		if durability == nil {
@@ -90,6 +120,58 @@ func (n *NodeJournal) HasGroup(id uint64) bool {
 	n.store.mu.Lock()
 	defer n.store.mu.Unlock()
 	return n.store.groups[id] != nil
+}
+
+// RetainedBytes reports the bytes the journal currently charges against its
+// quota and the quota itself.
+func (n *NodeJournal) RetainedBytes() (used, limit int64) {
+	reader, ok := n.store.reader.(*journalSegmentReader)
+	if !ok {
+		return 0, 0
+	}
+	quota := reader.store.quota
+	quota.mu.Lock()
+	defer quota.mu.Unlock()
+	return quota.used, quota.limit
+}
+
+// RetentionStats splits the journal's retained bytes by what holds them.
+func (n *NodeJournal) RetentionStats() JournalRetentionStats {
+	reader, ok := n.store.reader.(*journalSegmentReader)
+	if !ok {
+		return JournalRetentionStats{}
+	}
+	return reader.store.retentionStats(&reader.store.punch)
+}
+
+// AlarmBand reports the bytes in use and the used-bytes values at which the
+// usage alarm raises and clears, read under one lock.
+func (n *NodeJournal) AlarmBand() (used, set, clear int64) {
+	reader, ok := n.store.reader.(*journalSegmentReader)
+	if !ok {
+		return 0, 0, 0
+	}
+	return reader.store.quota.alarmBand()
+}
+
+// PressureRoom reports whether the journal quota is under pressure and how
+// much bounded growth still fits under its ceiling (negative once past it).
+func (n *NodeJournal) PressureRoom() (pressured bool, room int64) {
+	reader, ok := n.store.reader.(*journalSegmentReader)
+	if !ok {
+		return false, math.MaxInt64
+	}
+	return reader.store.quota.pressureRoom()
+}
+
+// PublishRoom reports how many more bytes fit below the quota's pressure line,
+// after usage and every charged command in flight.
+func (n *NodeJournal) PublishRoom() int64 {
+	reader, ok := n.store.reader.(*journalSegmentReader)
+	if !ok {
+		return math.MaxInt64
+	}
+	return reader.store.quota.publishRoom()
 }
 
 func (n *NodeJournal) Failure() error { return n.store.writer.failure() }

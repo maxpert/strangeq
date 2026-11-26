@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# Comprehensive Crash Recovery Stress Test
+# Crash recovery stress test
 # Tests WAL recovery at multiple scales: 100, 1K, 10K, 100K messages
 # Usage: ./scripts/test_crash_recovery_all.sh
 

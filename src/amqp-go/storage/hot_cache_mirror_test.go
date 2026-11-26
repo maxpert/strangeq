@@ -8,8 +8,8 @@ import (
 // hotCacheMirror returns the observable mirror of the cache's per-queue byte
 // accounting as a map: every queue whose resident bytes are non-zero.
 //
-// It reads hotCacheQueue.usedMirror — the OBSERVABLE projection, an atomic —
-// NOT the authoritative hotCacheQueue.used. That is what makes the accounting
+// It reads hotCacheQueue.usedMirror (the observable projection, an atomic),
+// not the authoritative hotCacheQueue.used. That is what makes the accounting
 // tests meaningful: they compare the mirror the pace gate and the management
 // surface actually read against the authoritative per-queue counter, so a leak
 // or a stale mirror shows up as a mismatch. (Reading `used` here would compare
@@ -28,16 +28,16 @@ func hotCacheMirror(cache *hotCache) map[string]int64 {
 	return mirror
 }
 
-// TestHotCacheHotCountersDoNotShareACacheLine pins the FALSE-SHARING fix: the
+// TestHotCacheHotCountersDoNotShareACacheLine pins the false-sharing layout: the
 // two counters that every operation read-modify-writes (globalUsed, seq) and
 // the read-mostly queues header must not share a cache line. Without the
 // padding, globalUsed (offset 0), seq (offset 32) and the sync.Map header
-// (offset 40) all sat inside the first 128-byte line, so every queue's every
-// operation dirtied the line every other queue was reading.
+// (offset 40) would all sit inside the first 128-byte line, so every queue's
+// every operation would dirty the line every other queue was reading.
 //
-// It pins ABSOLUTE offsets against the machine's real cache line size (128 on
-// darwin/arm64, hw.cachelinesize = 128) rather than dividing by hotCacheLineSize
-// — dividing by the constant under test would make the assertion tautological.
+// It pins absolute offsets against the machine's real cache line size (128 on
+// darwin/arm64, hw.cachelinesize = 128) rather than dividing by hotCacheLineSize:
+// dividing by the constant under test would make the assertion tautological.
 //
 // The 8-byte alignment assertions matter independently: atomic.Uint64/int64
 // operations require 64-bit alignment, which the padding must preserve.

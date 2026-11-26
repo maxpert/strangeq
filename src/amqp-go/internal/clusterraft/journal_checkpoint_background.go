@@ -50,6 +50,7 @@ func (a *journalCheckpointAdmission) release() {
 type routineJournalCheckpoint struct {
 	index, term, configIndex uint64
 	ref                      journalSnapshotRef
+	releaseMark              uint64
 }
 
 func (g *Group) checkpointDue() bool {
@@ -59,7 +60,14 @@ func (g *Group) checkpointDue() bool {
 func (g *Group) maintainCheckpoint(synchronous bool) error {
 	store := g.store
 	background := g.cfg.BackgroundJournalCheckpoints && !synchronous
-	if g.configIndex > g.snapshotIndex {
+	wanted := store.checkpointWanted
+	configDue := g.configIndex > g.snapshotIndex
+	if configDue && !wanted && g.skipConfigCheckpoint != nil && g.skipConfigCheckpoint() {
+		configDue = false
+	}
+	if configDue || wanted {
+		store.checkpointWanted = false
+		g.obsoleteHoldsBelow(g.configIndex)
 		return g.checkpoint()
 	}
 	if background {
@@ -67,14 +75,30 @@ func (g *Group) maintainCheckpoint(synchronous bool) error {
 			return err
 		}
 	}
+	if g.checkpointsHeld() {
+		return nil
+	}
+	pressure := g.pressureCheckpoint && !(g.cfg.BackgroundJournalCheckpoints && synchronous)
+	if pressure && g.applied == g.snapshotIndex {
+		g.pressureCheckpoint, pressure = false, false
+	}
 	due, force := g.checkpointPressure()
+	due = due || pressure
 	if force || (!background && due) {
-		return g.checkpoint()
+		err := g.checkpoint()
+		if err == nil && pressure {
+			g.pressureCheckpoint, g.lastPressureCheckpoint = false, time.Now()
+		}
+		return err
 	}
 	if !background || !due || g.routineCheckpoint != nil || g.applied == g.snapshotIndex {
 		return nil
 	}
-	return g.startRoutineCheckpoint(store)
+	err := g.startRoutineCheckpoint(store)
+	if pressure && g.routineCheckpoint != nil {
+		g.pressureCheckpoint, g.lastPressureCheckpoint = false, time.Now()
+	}
+	return err
 }
 
 func (g *Group) startRoutineCheckpoint(store *journalGroupStore) error {
@@ -88,6 +112,7 @@ func (g *Group) startRoutineCheckpoint(store *journalGroupStore) error {
 		}
 	}()
 	index := g.applied
+	releaseMark := g.groupSpanReleases()
 	term, err := store.checkpointTerm(index)
 	if err != nil {
 		return err
@@ -96,7 +121,20 @@ func (g *Group) startRoutineCheckpoint(store *journalGroupStore) error {
 		Metadata: &pb.SnapshotMetadata{Index: new(index), Term: new(term), ConfState: proto.CloneOf(g.conf)},
 	}
 	var encode func() ([]byte, error)
-	if machine, ok := g.cfg.Machine.(interface {
+	var stageRef func() (journalSnapshotRef, error)
+	if machine, ok := g.cfg.Machine.(refSnapshotMachine); ok {
+		unpin, err := g.pinJournalCapture()
+		if err != nil {
+			return err
+		}
+		captured, configIndex := machine.CaptureRefSnapshot(), g.configIndex
+		stageRef = func() (journalSnapshotRef, error) {
+			// The capture stays pinned until registerPins has run, so an ACK
+			// during encoding cannot let reclaim take a span the blob needs.
+			defer unpin()
+			return store.stageCaptured(captured, index, term, snapshot.GetMetadata().GetConfState(), configIndex)
+		}
+	} else if machine, ok := g.cfg.Machine.(interface {
 		CaptureSnapshot() func([]byte) ([]byte, error)
 	}); ok {
 		unpin, err := g.pinJournalCapture()
@@ -115,20 +153,25 @@ func (g *Group) startRoutineCheckpoint(store *journalGroupStore) error {
 			return err
 		}
 	}
-	g.routineCheckpoint = &routineJournalCheckpoint{index: index, term: term, configIndex: g.configIndex}
-	g.checkpointWorkers.Go(func() { g.stageRoutineCheckpoint(store, snapshot, encode) })
+	g.routineCheckpoint = &routineJournalCheckpoint{index: index, term: term, configIndex: g.configIndex, releaseMark: releaseMark}
+	g.checkpointWorkers.Go(func() { g.stageRoutineCheckpoint(store, snapshot, encode, stageRef) })
 	started = true
 	return nil
 }
 
-func (g *Group) stageRoutineCheckpoint(store *journalGroupStore, snapshot *pb.Snapshot, encode func() ([]byte, error)) {
+func (g *Group) stageRoutineCheckpoint(store *journalGroupStore, snapshot *pb.Snapshot, encode func() ([]byte, error),
+	stageRef func() (journalSnapshotRef, error)) {
 	var ref journalSnapshotRef
 	var err error
-	if encode != nil {
-		snapshot.Data, err = encode()
-	}
-	if err == nil {
-		ref, err = store.node.stageSnapshot(snapshot)
+	if stageRef != nil {
+		ref, err = stageRef()
+	} else {
+		if encode != nil {
+			snapshot.Data, err = encode()
+		}
+		if err == nil {
+			ref, err = store.node.stageSnapshot(snapshot)
+		}
 	}
 	snapshot.Data = nil
 	g.mu.Lock()
@@ -175,7 +218,7 @@ func (g *Group) publishRoutineCheckpoint(store *journalGroupStore) error {
 	if work == nil || work.ref.name == "" || g.appending != nil {
 		return nil
 	}
-	if g.routineCheckpointObsolete() {
+	if g.routineCheckpointObsolete() || g.checkpointsHeld() {
 		g.releaseRoutineCheckpoint(true)
 		return nil
 	}
@@ -196,5 +239,6 @@ func (g *Group) publishRoutineCheckpoint(store *journalGroupStore) error {
 		return err
 	}
 	g.recordCheckpoint(work.index)
+	g.checkpointReleaseMark = work.releaseMark
 	return nil
 }

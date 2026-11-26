@@ -221,3 +221,31 @@ func TestJournalWriterShortWriteFailsWithoutSync(t *testing.T) {
 	}
 	require.ErrorIs(t, writer.close(), io.ErrShortWrite)
 }
+
+func TestJournalGroupWriterLimitsCaps(t *testing.T) {
+	limits := journalGroupWriterLimits()
+	require.Equal(t, 1024, limits.batchRequests)
+	require.Equal(t, 32<<20, limits.batchBytes)
+	require.Equal(t, 1024, limits.pendingRequests)
+	require.LessOrEqual(t, limits.batchRequests, maxJournalFrameRecords)
+	require.LessOrEqual(t, limits.batchBytes, maxJournalFrameBytes)
+	require.LessOrEqual(t, limits.batchBytes, limits.pendingBytes)
+}
+
+// An idle writer keeps a reusable frame buffer, but never one larger than
+// journalFrameRetainBytes, however large the batch limit allows frames.
+func TestJournalWriterDropsLargeFrameBuffer(t *testing.T) {
+	limits := journalLimits{pendingBytes: 128 << 20, pendingRequests: 8, batchBytes: 32 << 20, batchRequests: 8}
+	writer, file := openGatedJournal(t, limits, false)
+	write := func(size int) {
+		pending := enqueueJournal(t, writer, 1, make([]byte, size), true)
+		awaitJournalSync(t, file, pending)
+		file.syncRelease <- nil
+		require.NoError(t, awaitJournalCompletion(t, pending).err)
+	}
+	write(1 << 20)
+	require.GreaterOrEqual(t, cap(writer.frameBuffer), 1<<20, "a small frame buffer is reused")
+	require.LessOrEqual(t, cap(writer.frameBuffer), journalFrameRetainBytes)
+	write(20 << 20)
+	require.LessOrEqual(t, cap(writer.frameBuffer), journalFrameRetainBytes, "a 20 MiB frame must not stay allocated")
+}

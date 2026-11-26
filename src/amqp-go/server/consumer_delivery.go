@@ -25,7 +25,7 @@ type consumerInfo struct {
 // channel. Exits when the Messages channel is closed or stop is signaled,
 // returning the number of auto-ack deliveries it could not forward.
 // Sends *protocol.Delivery directly (no wrapper) to avoid per-message
-// heap allocations — Delivery.ConsumerID is what the fan-in loop routes by,
+// heap allocations. Delivery.ConsumerID is what the fan-in loop routes by,
 // and the client-visible wire tag is read once per consumer off consumerInfo.tag.
 //
 // Flow control: before forwarding, a single atomic load of channel.FlowActive
@@ -96,7 +96,7 @@ func (s *Server) recordDiscardedAutoAckDeliveries(dropped int) {
 // Keyed by the broker-internal consumer identity, NOT the wire tag: a
 // connection may hold two channels whose consumers legitimately present the
 // same tag (AMQP 0-9-1 scopes the tag per channel), and a tag-keyed table
-// collapses them into one entry — one forwarder never started, one consumer's
+// collapses them into one entry; one forwarder never started, one consumer's
 // deliveries written to the other's channel.
 func (s *Server) discoverConsumers(
 	rt *connRuntime,
@@ -243,10 +243,9 @@ func (s *Server) consumerDeliveryLoop(rt *connRuntime) {
 			info, exists := consumerInfos[delivery.ConsumerID]
 			if !exists {
 				delivery.ReleaseBody()
-				// Consumer was removed after forwarding — the delivery is
+				// Consumer was removed after forwarding; the delivery is
 				// dropped without requeue. This is a SILENT message-loss path:
-				// it is counted explicitly so the loss is never invisible
-				// (spec 06 §3.4).
+				// it is counted explicitly so the loss is never invisible.
 				if s.MetricsCollector != nil {
 					s.MetricsCollector.RecordDeliveriesDropped(DeliveryDropConsumerRemoved, 1)
 				}
@@ -324,7 +323,7 @@ func (s *Server) sendExtraDeliveries(conn *protocol.Connection, consumerInfos ma
 			// delivery is dropped without requeue; for a NoAck consumer the
 			// broker already settled and deleted it on enqueue, so this fan-in
 			// copy is the ONLY copy. Counted explicitly so the loss is never
-			// invisible (spec 06 §3.4), exactly as the main dispatch path does.
+			// invisible, exactly as the main dispatch path does.
 			if s.MetricsCollector != nil {
 				s.MetricsCollector.RecordDeliveriesDropped(DeliveryDropConsumerRemoved, 1)
 			}
@@ -372,7 +371,7 @@ func (s *Server) requeueFailedDeliveries(batch []*protocol.Delivery, extras []*p
 		// Count what was ACTUALLY requeued, not what was handed to the path:
 		// a delivery whose consumer vanished is stranded otherwise (neither
 		// requeued nor counted anywhere). The remainder is a bounded
-		// consumer_removed delivery loss (spec 06 §3.4).
+		// consumer_removed delivery loss.
 		s.MetricsCollector.RecordDeliveriesRequeued(DeliveryRequeueWriteError, requeued)
 		s.MetricsCollector.RecordDeliveriesDropped(DeliveryDropConsumerRemoved, dropped)
 	}
@@ -389,7 +388,7 @@ func (s *Server) requeueFailedDeliveries(batch []*protocol.Delivery, extras []*p
 // may already have requeued this delivery tag and cleared the delivery index
 // with the same LoadAndDelete guard, in which case the tag is simply no longer
 // resolvable here. The counter is an upper bound on stranded deliveries, which
-// is the safe direction for an operator — it never understates loss.
+// is the safe direction for an operator; it never understates loss.
 func (s *Server) requeueSingleDelivery(d *protocol.Delivery) bool {
 	if d == nil {
 		return false

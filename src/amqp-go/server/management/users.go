@@ -8,7 +8,7 @@ import (
 	"github.com/maxpert/amqp-go/interfaces"
 )
 
-// userRecord is the read-only projection of one auth.json user (SEC-070: no
+// userRecord is the read-only projection of one auth.json user (no
 // hashes, no metadata, no groups).
 type userRecord struct {
 	Name             string
@@ -25,8 +25,8 @@ type permissionRecord struct {
 	Read      string
 }
 
-// userSource reads auth.json directly (SEC-091) as the read-only source of the
-// user and permission lists. Writes are 501 (BOB-6); this type never mutates
+// userSource reads auth.json directly as the read-only source of the
+// user and permission lists. Writes are 501; this type never mutates
 // the file.
 type userSource struct {
 	path string
@@ -39,7 +39,7 @@ type userSource struct {
 
 // loadUserSource parses the auth file if it exists. A missing or unreadable
 // file yields an empty source with loaded=false: the management API reports
-// `200 []`, never an error (FR-API-111).
+// `200 []`, never an error.
 func loadUserSource(path string) *userSource {
 	u := &userSource{path: path}
 	u.reload()
@@ -55,7 +55,7 @@ type rawAuthFile struct {
 }
 
 // reload re-reads the file. It returns the list of usernames that changed or
-// were removed so a caller (SIGHUP) can invalidate their sessions (AUTH-051).
+// were removed so a caller (SIGHUP) can invalidate their sessions.
 func (u *userSource) reload() []string {
 	u.mu.Lock()
 	defer u.mu.Unlock()

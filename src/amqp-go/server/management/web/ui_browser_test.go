@@ -21,7 +21,7 @@ import (
 	"github.com/chromedp/chromedp"
 )
 
-/* ------------------------------------------------------------------ setup -- */
+/* ------------------------------------------------------------------ setup */
 
 // Per-tab deadline policy. A UI test opens one fresh tab from the package
 // browser; every I/O step on that tab is bounded so no test can hang. The
@@ -191,8 +191,8 @@ func tabFailure(ctx context.Context, t *testing.T, err error) string {
 // browser was up (TestMain proved it) and the tab simply exceeded its bound.
 // Treating that as a skip would turn a wedged browser into a green suite with
 // the whole UI pass skipped, so it must fail the test loudly with the bound
-// named. Everything else — the genuine unavailability decided in TestMain, a
-// cancelled parent, an allocator refusal — keeps the historical skip.
+// named. Everything else, the genuine unavailability decided in TestMain, a
+// cancelled parent, an allocator refusal, keeps the historical skip.
 func setupIsFatal(err error) bool {
 	return errors.Is(err, context.DeadlineExceeded)
 }
@@ -203,7 +203,7 @@ func setupIsFatal(err error) bool {
 // slow host is attributed to the tab, not the go-test binary.
 //
 // A setup that blows the bound FAILS the test (setupIsFatal); only a genuine
-// unavailability — browserErr from TestMain, or a non-deadline setup error —
+// unavailability, browserErr from TestMain, or a non-deadline setup error,
 // skips. Either way the browserTab attached by boundedTab makes the bound
 // available for the message.
 func newTab(t *testing.T) (context.Context, context.CancelFunc) {
@@ -262,7 +262,7 @@ func boundedTabWithin(t *testing.T, parent context.Context, bound time.Duration)
 // browser that has no attached client. It exists for the tab-setup failure path:
 // a first chromedp.Do cut by the tab bound can leave the page target open in the
 // browser without ever attaching it, so Context.Target stays nil and the
-// cancelTab() handle is gone — nothing else can close it, and every orphan holds
+// cancelTab() handle is gone; nothing else can close it, and every orphan holds
 // a renderer. At that moment the only live page target without a client is the
 // orphan this setup just created: every live harness tab (browserCtx's, newTab's)
 // reports Attached=true.
@@ -272,8 +272,8 @@ func boundedTabWithin(t *testing.T, parent context.Context, bound time.Duration)
 // browser (a parent that was cancelled before it ever ran) is a no-op.
 //
 // NOTE: if this package ever adopts t.Parallel, the Attached rule must become a
-// snapshot-diff — record the page-target IDs before the Do and close only the
-// IDs that appeared — because a live tab could momentarily be unattached.
+// snapshot-diff, record the page-target IDs before the Do and close only the
+// IDs that appeared, because a live tab could momentarily be unattached.
 func reapUnattachedPageTargets(ctx context.Context) {
 	if chromedp.FromContext(ctx) == nil {
 		return
@@ -382,7 +382,7 @@ func refreshAwait(expr string) chromedp.Action[string] {
 	return chromedp.Evaluate[string](expr, chromedp.EvalAwaitPromise)
 }
 
-// login drives the real login form (FR-UI-002).
+// login drives the real login form.
 func login(t *testing.T, ctx context.Context, url string) {
 	t.Helper()
 	mustDo(t, ctx,
@@ -409,7 +409,7 @@ func waitFor(t *testing.T, deadline time.Duration, cond func() bool) bool {
 	return false
 }
 
-/* ------------------------------------------------------- harness self-test -- */
+/* ------------------------------------------------------- harness self-test */
 
 // TestUI_BrowserDeadlineBudget pins the tab-deadline arithmetic: the bound is
 // generous by default, honours SQ_BROWSER_DEADLINE, never drops below the hard
@@ -523,8 +523,8 @@ func TestUI_BrowserTabSetupIsBounded(t *testing.T) {
 	})
 
 	// An already-expired bound must cut the real tab-creation Do. This is the
-	// assertion that fails if setup runs on an unbounded context (the pre-fix
-	// ordering): chromedp then creates the tab successfully and returns no
+	// assertion that fails if setup runs on an unbounded context:
+	// chromedp then creates the tab successfully and returns no
 	// error even though the bound is long gone.
 	t.Run("expired bound cuts the setup Do", func(t *testing.T) {
 		t.Setenv("SQ_BROWSER_DEADLINE", "1ns")
@@ -546,8 +546,7 @@ func TestUI_BrowserTabSetupIsBounded(t *testing.T) {
 		}
 	})
 
-	// The harness contract itself is unchanged: newTab still returns a context
-	// that carries the bound.
+	// newTab must still return a context that carries the bound.
 	t.Run("newTab context carries the bound", func(t *testing.T) {
 		t.Setenv("SQ_BROWSER_DEADLINE", "")
 		ctx, cancel := newTab(t)
@@ -564,7 +563,7 @@ func TestUI_BrowserTabSetupIsBounded(t *testing.T) {
 // the UI suite skipped); a cancelled parent or a generic allocator error keeps
 // skipping. setupIsFatal is consulted with both the chromedp error and the
 // context's own Err(), so the timeout must be recognised through chromedp's
-// wrapping — the "expired bound cuts the setup Do" case above proves the 1ns
+// wrapping; the "expired bound cuts the setup Do" case above proves the 1ns
 // bound produces a context.DeadlineExceeded that errors.Is sees through the
 // wrap.
 func TestUI_BrowserTabSetupOutcome(t *testing.T) {
@@ -673,7 +672,7 @@ func waitForTargetIDs(ctx context.Context, want []string, timeout, settle time.D
 }
 
 // timedOutSetup runs one tab setup with a 1ns bound and reports whether the
-// resulting chromedp context has no Target — the state that makes cancelTab()
+// resulting chromedp context has no Target, the state that makes cancelTab()
 // unable to close a target the timed-out Do may have created in the browser.
 func timedOutSetup(t *testing.T, parent context.Context) (nilTarget bool) {
 	t.Helper()
@@ -691,8 +690,8 @@ func timedOutSetup(t *testing.T, parent context.Context) (nilTarget bool) {
 // without ever attaching it, so Context.Target stays nil and cancelTab() has no
 // handle to close it. boundedTab must reap the browser's unattached page targets
 // on that path, or each timed-out setup can orphan a renderer. Roughly half of
-// timed-out setups leak, so 12 attempts leave an orphan with p ~ 0.9998 pre-fix
-// and none with the fix.
+// timed-out setups leak, so without the reaping, 12 attempts leave an orphan with
+// p ~ 0.9998.
 func TestUI_BrowserTabSetupDoesNotLeakTabs(t *testing.T) {
 	if browserErr != nil {
 		t.Skipf("headless browser unavailable: %v", browserErr)
@@ -746,9 +745,9 @@ func onNewDocument(script string) chromedp.Action[chromedp.Void] {
 	})
 }
 
-/* -------------------------------------------------------------- SPA tests -- */
+/* -------------------------------------------------------------- SPA tests */
 
-// TestUI_Login_NoCredentialInStorage (FR-UI-002/MIL-011): after login nothing
+// TestUI_Login_NoCredentialInStorage checks that after login nothing
 // credential-bearing ends up in localStorage, sessionStorage or document.cookie.
 func TestUI_Login_NoCredentialInStorage(t *testing.T) {
 	stub := newStub()
@@ -780,7 +779,7 @@ func TestUI_Login_NoCredentialInStorage(t *testing.T) {
 	}
 }
 
-// TestUI_CSRF_MutationTokenAttached (FR-UI-003/MIL-012): a declare carries
+// TestUI_CSRF_MutationTokenAttached checks that a declare carries an
 // X-CSRF-Token; stripping it yields 403 and the UI shows the error state.
 func TestUI_CSRF_MutationTokenAttached(t *testing.T) {
 	stub := newStub()
@@ -850,9 +849,9 @@ type foldResult struct {
 	Table    rect    `json:"table"`
 }
 
-// TestUI_S1_AboveFold (FR-UI-020/FR-UI-007/MIL-008): at 1280x720 the headline
-// elements are all inside the viewport and the page does not scroll.
-func TestUI_S1_AboveFold(t *testing.T) {
+// TestUI_AboveFold checks that at 1280x720 the headline elements are all inside
+// the viewport and the page does not scroll.
+func TestUI_AboveFold(t *testing.T) {
 	stub := newStub()
 	srv := appServer(t, stub)
 	ctx, cancel := newTab(t)
@@ -889,8 +888,8 @@ func TestUI_S1_AboveFold(t *testing.T) {
 	}
 }
 
-// TestUI_S1_NoFlickerOn304 (FR-UI-111): a 304 never re-renders the table.
-func TestUI_S1_NoFlickerOn304(t *testing.T) {
+// TestUI_NoFlickerOn304 checks that a 304 never re-renders the table.
+func TestUI_NoFlickerOn304(t *testing.T) {
 	stub := newStub()
 	srv := appServer(t, stub)
 	ctx, cancel := newTab(t)
@@ -915,9 +914,9 @@ func TestUI_S1_NoFlickerOn304(t *testing.T) {
 	}
 }
 
-// TestUI_S1_HeadlineFromOverview (FR-UI-020): queues_with_messages comes from
-// /api/overview, never client-side aggregation of /api/queues.
-func TestUI_S1_HeadlineFromOverview(t *testing.T) {
+// TestUI_HeadlineFromOverview checks that queues_with_messages comes from
+// /api/overview, never from client-side aggregation of /api/queues.
+func TestUI_HeadlineFromOverview(t *testing.T) {
 	stub := newStub()
 	stub.set(func(s *stubAPI) {
 		s.overview["queue_totals"] = map[string]any{"messages_ready": 12, "messages_unacknowledged": 1, "messages": 13, "queues_with_messages": 7}
@@ -933,8 +932,8 @@ func TestUI_S1_HeadlineFromOverview(t *testing.T) {
 	}
 }
 
-// TestUI_NullRendersDashNotZero (FR-UI-005/MIL-005): null stats render an
-// em-dash, never a fabricated 0.
+// TestUI_NullRendersDashNotZero checks that null stats render a dash, never a
+// fabricated 0.
 func TestUI_NullRendersDashNotZero(t *testing.T) {
 	stub := newStub()
 	stub.set(func(s *stubAPI) {
@@ -955,8 +954,8 @@ func TestUI_NullRendersDashNotZero(t *testing.T) {
 	}
 }
 
-// TestUI_UnsupportedState_Bindings (FR-IA-041/FR-IA-082): a 501 renders the
-// capability notice, not an empty list.
+// TestUI_UnsupportedState_Bindings checks that a 501 renders the capability
+// notice, not an empty list.
 func TestUI_UnsupportedState_Bindings(t *testing.T) {
 	stub := newStub()
 	stub.set(func(s *stubAPI) { s.caps["bindings"] = true; s.bindings501 = true })
@@ -966,7 +965,7 @@ func TestUI_UnsupportedState_Bindings(t *testing.T) {
 
 	mustDo(t, ctx, chromedp.Navigate(srv.URL+"/bindings"), chromedp.WaitVisible(chromedp.CSS("#content .notice")))
 	txt := mustRun(t, ctx, chromedp.Text(chromedp.CSS("#content .notice")))
-	if !strings.Contains(txt, "BOB-4") && !strings.Contains(txt, "not implemented") {
+	if !strings.Contains(txt, "501") {
 		t.Fatalf("bindings notice did not name the missing aggregate listing: %q", txt)
 	}
 	if n := mustRun(t, ctx, chromedp.Evaluate[int](`document.querySelectorAll('#content .data-table').length`)); n != 0 {
@@ -974,7 +973,7 @@ func TestUI_UnsupportedState_Bindings(t *testing.T) {
 	}
 }
 
-// TestUI_PermissionDeniedState (AUTH-019/FR-IA-042): a 403 renders the
+// TestUI_PermissionDeniedState checks that a 403 renders the
 // required-permission explanation, not an empty list.
 func TestUI_PermissionDeniedState(t *testing.T) {
 	stub := newStub()
@@ -990,8 +989,8 @@ func TestUI_PermissionDeniedState(t *testing.T) {
 	}
 }
 
-// TestUI_DeletedDeepLink (FR-IA-013): a deep link to a missing queue renders
-// the not-found state with a back link.
+// TestUI_DeletedDeepLink checks that a deep link to a missing queue renders the
+// not-found state with a back link.
 func TestUI_DeletedDeepLink(t *testing.T) {
 	stub := newStub()
 	srv := appServer(t, stub)
@@ -1004,8 +1003,8 @@ func TestUI_DeletedDeepLink(t *testing.T) {
 	}
 }
 
-// TestUI_ConfirmGestures (FR-UI-105/MIL-027): purge needs the checkbox and
-// delete needs the exact name before Confirm enables.
+// TestUI_ConfirmGestures checks that purge needs the checkbox and delete needs
+// the exact name before Confirm enables.
 func TestUI_ConfirmGestures(t *testing.T) {
 	stub := newStub()
 	srv := appServer(t, stub)
@@ -1042,8 +1041,7 @@ func TestUI_ConfirmGestures(t *testing.T) {
 	}
 }
 
-// TestUI_XSS_QueueNameScript (SEC-030/MIL-011): a hostile queue name renders
-// inert.
+// TestUI_XSS_QueueNameScript checks that a hostile queue name renders inert.
 func TestUI_XSS_QueueNameScript(t *testing.T) {
 	const hostile = `<script>window.__pwned=1</script>`
 	stub := newStub()
@@ -1068,8 +1066,8 @@ func TestUI_XSS_QueueNameScript(t *testing.T) {
 	}
 }
 
-// TestUI_A11y_FocusTrap (FR-UI-008/FR-IA-061): closing a destructive dialog
-// with Esc restores focus to the trigger.
+// TestUI_A11y_FocusTrap checks that closing a destructive dialog with Esc
+// restores focus to the trigger.
 func TestUI_A11y_FocusTrap(t *testing.T) {
 	stub := newStub()
 	srv := appServer(t, stub)
@@ -1096,7 +1094,7 @@ func TestUI_A11y_FocusTrap(t *testing.T) {
 	}
 }
 
-// TestUI_TabHiddenPausesRefresh (FR-UI-113): a hidden document stops fetching.
+// TestUI_TabHiddenPausesRefresh checks that a hidden document stops fetching.
 func TestUI_TabHiddenPausesRefresh(t *testing.T) {
 	stub := newStub()
 	srv := appServer(t, stub)
@@ -1131,8 +1129,8 @@ func TestUI_TabHiddenPausesRefresh(t *testing.T) {
 	}
 }
 
-// TestUI_BackoffOnError (FR-UI-112): the retry interval grows 2-4-8-30 s and
-// the table is never cleared.
+// TestUI_BackoffOnError checks that the retry interval grows 2-4-8-30 s and the
+// table is never cleared.
 func TestUI_BackoffOnError(t *testing.T) {
 	stub := newStub()
 	srv := appServer(t, stub)
@@ -1160,11 +1158,11 @@ func TestUI_BackoffOnError(t *testing.T) {
 	}
 }
 
-// TestUI_AuthChallengeDoesNotBlockShell (FR-UI-002) proves the SPA never hangs
+// TestUI_AuthChallengeDoesNotBlockShell proves the SPA never hangs
 // when the API's 401 carries WWW-Authenticate: Basic: the bounded auth probe
-// times out and the login form renders. This is the production header (spec 01
-// §5.2); Chromium defers a credentials-carrying fetch on it waiting for the
-// native prompt, so the SPA must not depend on the fetch ever settling.
+// times out and the login form renders. This is the production header;
+// Chromium defers a credentials-carrying fetch on it waiting for the native
+// prompt, so the SPA must not depend on the fetch ever settling.
 func TestUI_AuthChallengeDoesNotBlockShell(t *testing.T) {
 	stub := newStub()
 	stub.set(func(s *stubAPI) { s.requireLogin = true; s.challenge = true })
@@ -1179,8 +1177,8 @@ func TestUI_AuthChallengeDoesNotBlockShell(t *testing.T) {
 	)
 }
 
-// TestUI_CapabilitiesHideUnsupported (COMPAT-043): the Bindings screen renders
-// the unsupported state when the capability is false and the controls when the
+// TestUI_CapabilitiesHideUnsupported checks that the Bindings screen renders the
+// unsupported state when the capability is false and the controls when the
 // capability is true. The unsupported state must name the missing feature and
 // must not render a data table.
 func TestUI_CapabilitiesHideUnsupported(t *testing.T) {
@@ -1192,7 +1190,7 @@ func TestUI_CapabilitiesHideUnsupported(t *testing.T) {
 		defer cancel()
 		mustDo(t, ctx, chromedp.Navigate(srv.URL+"/bindings"), chromedp.WaitVisible(chromedp.CSS("#content .notice")))
 		txt := mustRun(t, ctx, chromedp.Text(chromedp.CSS("#content .notice")))
-		if !strings.Contains(txt, "not implemented") && !strings.Contains(txt, "BOB-4") {
+		if !strings.Contains(txt, "501") {
 			t.Fatalf("unsupported notice did not name the missing feature: %q", txt)
 		}
 		if n := mustRun(t, ctx, chromedp.Evaluate[int](`document.querySelectorAll('#content .data-table').length`)); n != 0 {

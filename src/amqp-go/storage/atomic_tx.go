@@ -8,9 +8,9 @@ import (
 )
 
 // txStagingStorage is the all-or-nothing storage view handed to the callback of
-// StorageEngine.ExecuteAtomic (SQ-8). It embeds the real *StorageEngine so
+// StorageEngine.ExecuteAtomic. It embeds the real *StorageEngine so
 // every read/metadata method is delegated unchanged, but it intercepts the two
-// mutating message operations — StoreMessage and DeleteMessage — and BUFFERS
+// mutating message operations (StoreMessage and DeleteMessage) and buffers
 // them instead of applying them immediately.
 //
 // If the callback returns an error, the buffer is simply dropped: nothing was
@@ -20,9 +20,9 @@ import (
 // the WAL bracketed by transaction-boundary markers (a single fsync), then the
 // in-memory ring state and any settlements are applied.
 //
-// Before SQ-8, ExecuteAtomic simply ran the callback against the live storage,
-// so a failure partway through a transaction's operations left the earlier
-// operations applied — the atomicity guarantee was a lie on partial failure.
+// Running the callback against the live storage instead would leave the
+// earlier operations applied after a failure partway through a transaction,
+// which breaks atomicity.
 type txStagingStorage struct {
 	*StorageEngine
 
@@ -62,9 +62,9 @@ func (s *txStagingStorage) DeleteMessage(queueName string, deliveryTag uint64) e
 func (s *txStagingStorage) commit() error {
 	ds := s.StorageEngine
 
-	// Phase 1 — durability. Collect the durable publishes and write them to the
+	// Step 1, durability. Collect the durable publishes and write them to the
 	// WAL as a single all-or-nothing transaction unit bracketed by begin/commit
-	// markers. A crash before this returns leaves NO commit marker on disk, so
+	// markers. A crash before this returns leaves no commit marker on disk, so
 	// recovery discards every record in the unit (recovery atomicity). If this
 	// fails, no ring state has been touched yet, so the transaction aborts clean.
 	var durableRecords []*RecoveryMessage
@@ -84,7 +84,7 @@ func (s *txStagingStorage) commit() error {
 		}
 	}
 
-	// Phase 2 — in-memory cache state. Durable messages are already in the WAL
+	// Step 2, in-memory cache state. Durable messages are already in the WAL
 	// (via WriteTxAtomic above), so they only need cache admission (mirroring
 	// StoreMessage minus its per-message WAL write). Transient messages take
 	// the normal StoreMessage path, including WAL spill on admission failure.
@@ -101,7 +101,7 @@ func (s *txStagingStorage) commit() error {
 		}
 	}
 
-	// Phase 3 — settlements (acks / dropped rejects).
+	// Step 3, settlements (acks / dropped rejects).
 	for _, d := range s.deletes {
 		if err := ds.DeleteMessage(d.queueName, d.deliveryTag); err != nil {
 			return fmt.Errorf("atomic transaction commit failed settling delivery: %w", err)

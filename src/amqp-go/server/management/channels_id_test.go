@@ -7,7 +7,7 @@ import (
 	"github.com/maxpert/amqp-go/protocol"
 )
 
-// TestChannelByID_DeterministicWithDuplicateNumbers pins WS4 review finding 5:
+// TestChannelByID_DeterministicWithDuplicateNumbers pins that
 // GET /api/channels/{id} must be deterministic when two connections each own a
 // channel numbered 1. The bare integer is accepted ONLY when it is unambiguous;
 // the canonical composite "{connection}:{number}" always names one channel.

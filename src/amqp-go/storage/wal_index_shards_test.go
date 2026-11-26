@@ -1,18 +1,18 @@
 package storage
 
-// THE SHARDED WAL INDEX -- the tests.
+// Tests for the sharded WAL index.
 //
-// WHAT THIS FILE PINS.
+// What this file pins.
 //
-//   - the acknowledgement path takes ONLY its own shard's write lock, so the
+//   - the acknowledgement path takes only its own shard's write lock, so the
 //     acknowledgements of different tags do not exclude each other. That is
-//     the whole point of the shard: at F2 the acknowledgement path runs about
-//     100,000 times per second, and ONE global exclusive lock saturated it
-//     (96% of the F2 mutex profile's contention was
-//     WALManager.Acknowledge -> RWMutex.Unlock);
-//   - every physical copy of one (queue, tag) lives in the SAME shard, so a
-//     copy list -- which is ONE slice -- never spans two shards;
-//   - the recovery scan still returns every unacknowledged record EXACTLY
+//     the whole point of the shard: in the 1 KiB / 10 producer benchmark the
+//     acknowledgement path runs about 100,000 times per second, and one
+//     global exclusive lock saturated it (96% of the benchmark's mutex
+//     profile contention was WALManager.Acknowledge -> RWMutex.Unlock);
+//   - every physical copy of one (queue, tag) lives in the same shard, so a
+//     copy list (which is one slice) never spans two shards;
+//   - the recovery scan still returns every unacknowledged record exactly
 //     once and never serves an acknowledged one, with the sharded index;
 //   - the acknowledgement path, the committer and the readers can run at the
 //     same time without a data race and without a deadlock.
@@ -29,7 +29,7 @@ import (
 )
 
 // walIndexEntry returns the newest copy of one key and whether the key is
-// indexed at all. It reads the key's OWN shard, under that shard's read
+// indexed at all. It reads the key's own shard, under that shard's read
 // lock.
 func walIndexEntry(qw *QueueWAL, key recordKey) (*segmentRecord, bool) {
 	sh := qw.shardForKey(key)
@@ -40,7 +40,7 @@ func walIndexEntry(qw *QueueWAL, key recordKey) (*segmentRecord, bool) {
 }
 
 // walIndexCopies returns every physical copy of one key, read under that
-// key's own shard's read lock. The slice is COPIED, so the caller may keep
+// key's own shard's read lock. The slice is copied, so the caller may keep
 // it after the lock is released.
 func walIndexCopies(qw *QueueWAL, key recordKey) []*segmentRecord {
 	sh := qw.shardForKey(key)
@@ -58,7 +58,7 @@ func walIndexHasCopy(qw *QueueWAL, key recordKey) bool {
 }
 
 // walIndexCopiesForTag returns every indexed physical copy of one delivery
-// tag, across EVERY shard. It is the test-side view of the whole index: the
+// tag, across every shard. It is the test-side view of the whole index: the
 // index is sharded, so a tag's copies are looked up shard by shard.
 func walIndexCopiesForTag(qw *QueueWAL, tag uint64) []*segmentRecord {
 	var out []*segmentRecord
@@ -76,14 +76,14 @@ func walIndexCopiesForTag(qw *QueueWAL, tag uint64) []*segmentRecord {
 	return out
 }
 
-// TestWALIndexShards_AcknowledgeTakesOnlyItsOwnShardsLock pins THE property
+// TestWALIndexShards_AcknowledgeTakesOnlyItsOwnShardsLock pins the property
 // the shard exists for: an acknowledgement excludes the acknowledgements of
-// the OTHER shards, and nothing else.
+// the other shards, and nothing else.
 //
 // The test holds one shard's write lock and asserts that an acknowledgement
-// of a tag in ANOTHER shard still completes -- it must not be excluded by a
-// lock that has nothing to do with it -- while an acknowledgement of a tag in
-// the HELD shard does not, because it takes that shard's own write lock.
+// of a tag in another shard still completes (it must not be excluded by a
+// lock that has nothing to do with it), while an acknowledgement of a tag in
+// the held shard does not, because it takes that shard's own write lock.
 func TestWALIndexShards_AcknowledgeTakesOnlyItsOwnShardsLock(t *testing.T) {
 	dir := t.TempDir()
 	wm, err := NewWALManagerWithConfig(dir, walIndexBoundConfig())
@@ -107,10 +107,10 @@ func TestWALIndexShards_AcknowledgeTakesOnlyItsOwnShardsLock(t *testing.T) {
 
 	shardA := qw.shardForTag(tagA)
 
-	// HOLD SHARD A's WRITE LOCK.
+	// Hold shard A's write lock.
 	shardA.mu.Lock()
 
-	// An acknowledgement of a tag in ANOTHER shard must not be excluded.
+	// An acknowledgement of a tag in another shard must not be excluded.
 	otherDone := make(chan struct{})
 	go func() {
 		defer close(otherDone)
@@ -123,7 +123,7 @@ func TestWALIndexShards_AcknowledgeTakesOnlyItsOwnShardsLock(t *testing.T) {
 			"the acknowledgement path must take ONLY its own shard's lock")
 	}
 
-	// An acknowledgement of a tag in the HELD shard must be excluded.
+	// An acknowledgement of a tag in the held shard must be excluded.
 	ownDone := make(chan struct{})
 	go func() {
 		defer close(ownDone)
@@ -147,14 +147,14 @@ func TestWALIndexShards_AcknowledgeTakesOnlyItsOwnShardsLock(t *testing.T) {
 }
 
 // TestWALIndexShards_EveryPhysicalCopyOfATagLivesInOneShard pins the
-// invariant that makes the shard safe: a key's copy list is ONE slice, so
-// every physical copy of one (queue, tag) must live in the SAME shard.
+// invariant that makes the shard safe: a key's copy list is one slice, so
+// every physical copy of one (queue, tag) must live in the same shard.
 //
-// The fixture publishes a MIXED set of tags, and then publishes ONE tag TWICE,
-// into two different WAL files, and COMPACTS one of them -- so that tag's
-// copy in that file MOVES to a new position and is re-published under the
+// The fixture publishes a mixed set of tags, and then publishes one tag twice,
+// into two different WAL files, and compacts one of them, so that tag's
+// copy in that file moves to a new position and is re-published under the
 // same key. The tag's copies are then spread over two files and two
-// positions, and they must still be in ONE shard.
+// positions, and they must still be in one shard.
 func TestWALIndexShards_EveryPhysicalCopyOfATagLivesInOneShard(t *testing.T) {
 	dir := t.TempDir()
 	cfg := walIndexBoundConfig()
@@ -177,23 +177,23 @@ func TestWALIndexShards_EveryPhysicalCopyOfATagLivesInOneShard(t *testing.T) {
 		}, 1000+i))
 	}
 
-	// THE TAG WHOSE COPIES ARE MOVED BY A COMPACTION.
+	// The tag whose copies are moved by a compaction.
 	const queue = "one-shard-q"
 	const tag = uint64(4242)
 	key := recordKey{queueName: queue, deliveryTag: tag}
 
-	// COPY A, in file 1.
+	// Copy A, in file 1.
 	require.NoError(t, wm.Write(queue, &protocol.Message{
 		RoutingKey: queue, Body: []byte("copy-a"), DeliveryMode: 2, DeliveryTag: tag,
 	}, tag))
-	// GARBAGE in file 1: acknowledged, so the file becomes compaction-eligible.
+	// Garbage in file 1: acknowledged, so the file becomes compaction-eligible.
 	require.NoError(t, wm.Write("garbage-q", &protocol.Message{
 		RoutingKey: "garbage-q", Body: []byte(strings.Repeat("G", 4096)), DeliveryMode: 2, DeliveryTag: 1,
 	}, 1))
 	fileA, _ := rollSegstoreReclaimWAL(t, wm)
 	wm.Acknowledge("garbage-q", 1)
 
-	// COPY B, in file 2.
+	// Copy B, in file 2.
 	require.NoError(t, wm.Write(queue, &protocol.Message{
 		RoutingKey: queue, Body: []byte("copy-b"), DeliveryMode: 2, DeliveryTag: tag,
 	}, tag))
@@ -203,11 +203,11 @@ func TestWALIndexShards_EveryPhysicalCopyOfATagLivesInOneShard(t *testing.T) {
 	require.Len(t, walIndexCopies(qw, key), 2,
 		"PREMISE BROKEN: the fixture must hold two physical copies of the tag")
 
-	// THE COMPACTION: it rewrites file A, so the tag's copy in file A moves
+	// The compaction: it rewrites file A, so the tag's copy in file A moves
 	// to a new position and is re-published under the same key.
 	qw.tryCompactOldFiles()
 
-	// THE INVARIANT, over the WHOLE index: every key's copy list lives in
+	// The invariant, over the whole index: every key's copy list lives in
 	// the shard its delivery tag selects, and every copy in the list carries
 	// that key.
 	for i := range qw.indexShards {
@@ -226,8 +226,8 @@ func TestWALIndexShards_EveryPhysicalCopyOfATagLivesInOneShard(t *testing.T) {
 		sh.mu.RUnlock()
 	}
 
-	// AND THE COMPACTED TAG SPECIFICALLY: exactly ONE shard holds it, and
-	// that shard holds EVERY physical copy of it.
+	// And the compacted tag specifically: exactly one shard holds it, and
+	// that shard holds every physical copy of it.
 	holders := 0
 	for i := range qw.indexShards {
 		sh := &qw.indexShards[i]
@@ -241,7 +241,7 @@ func TestWALIndexShards_EveryPhysicalCopyOfATagLivesInOneShard(t *testing.T) {
 	}
 	require.Equal(t, 1, holders, "a tag's copies must never be spread over two shards")
 
-	// The two copies are the compacted one (at its NEW position) and the
+	// The two copies are the compacted one (at its new position) and the
 	// untouched one, and the compacted position really moved.
 	posA := walCopyPositionsInInventory(qw.oldFiles[fileA].inv, tag)
 	posB := walCopyPositionsInInventory(qw.oldFiles[fileB].inv, tag)
@@ -262,11 +262,11 @@ func TestWALIndexShards_EveryPhysicalCopyOfATagLivesInOneShard(t *testing.T) {
 // TestWALIndexShards_RecoverFromWALReturnsEachRecordOnceAndHidesAcknowledgedTags
 // pins the recovery scan against the sharded index.
 //
-// THE TWO PROPERTIES.
+// The two properties.
 //
-//   - every record that is NOT acknowledged is recovered EXACTLY once, even
-//     though its key lives in ONE shard and the scan walks EVERY shard;
-//   - an acknowledged tag is NOT served, even though its bytes are still on
+//   - every record that is not acknowledged is recovered exactly once, even
+//     though its key lives in one shard and the scan walks every shard;
+//   - an acknowledged tag is not served, even though its bytes are still on
 //     disk: the eager settling removed it from the index and the volatile
 //     read gate says it was acknowledged.
 func TestWALIndexShards_RecoverFromWALReturnsEachRecordOnceAndHidesAcknowledgedTags(t *testing.T) {
@@ -283,7 +283,7 @@ func TestWALIndexShards_RecoverFromWALReturnsEachRecordOnceAndHidesAcknowledgedT
 			RoutingKey: queue, Body: []byte("payload"), DeliveryMode: 2, DeliveryTag: i,
 		}, i))
 	}
-	// Every third tag is published a SECOND time, so it has TWO physical
+	// Every third tag is published a second time, so it has two physical
 	// copies: an older one and a newer one. The older copy is what a
 	// re-pointing removal would revive.
 	for i := uint64(3); i <= total; i += 3 {
@@ -299,7 +299,7 @@ func TestWALIndexShards_RecoverFromWALReturnsEachRecordOnceAndHidesAcknowledgedT
 			acked[i] = true
 		}
 	}
-	// The records are in a SEALED file, so the scan reads them from disk.
+	// The records are in a sealed file, so the scan reads them from disk.
 	rollSegstoreReclaimWAL(t, wm)
 
 	recovered, err := wm.RecoverFromWAL()
@@ -321,14 +321,14 @@ func TestWALIndexShards_RecoverFromWALReturnsEachRecordOnceAndHidesAcknowledgedT
 }
 
 // TestWALIndexShards_AcknowledgeRacesWithTheCommitterAndTheReaders runs the
-// three paths that touch the index AT THE SAME TIME: the acknowledgement path
+// three paths that touch the index at the same time: the acknowledgement path
 // (which takes a shard's write lock), the committer (which publishes into a
 // shard's write lock) and the readers (which take a shard's read lock
 // through the ReadAt).
 //
-// Under -race this asserts that the sharded index has NO data race between
-// them, and the timeout asserts that the lock order admits NO DEADLOCK: the
-// committer and the acknowledger take ONE shard at a time, and the cold
+// Under -race this asserts that the sharded index has no data race between
+// them, and the timeout asserts that the lock order admits no deadlock: the
+// committer and the acknowledger take one shard at a time, and the cold
 // paths that take every shard take them in ascending order.
 func TestWALIndexShards_AcknowledgeRacesWithTheCommitterAndTheReaders(t *testing.T) {
 	dir := t.TempDir()
@@ -342,8 +342,8 @@ func TestWALIndexShards_AcknowledgeRacesWithTheCommitterAndTheReaders(t *testing
 
 	var wg sync.WaitGroup
 
-	// THE PUBLISHER. The writes are asynchronous, so the committer batches
-	// them and the acknowledgements below overlap the NEXT batch's commit.
+	// The publisher. The writes are asynchronous, so the committer batches
+	// them and the acknowledgements below overlap the next batch's commit.
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -355,13 +355,12 @@ func TestWALIndexShards_AcknowledgeRacesWithTheCommitterAndTheReaders(t *testing
 		}
 	}()
 
-	// THE ACKNOWLEDGER. It waits for the record to be INDEXED -- which is
-	// what the completion fires after -- and then acknowledges it, so the
+	// The acknowledger. It waits for the record to be indexed (which is
+	// what the completion fires after) and then acknowledges it, so the
 	// acknowledgement runs while the committer is already committing the
-	// NEXT batch. That is the overlap the global index lock used to
-	// serialize.
+	// next batch. A single global index lock would serialize that overlap.
 	//
-	// IT IS NOT DONE IN THE COMPLETION CALLBACK ON PURPOSE: the completion
+	// It is not done in the completion callback on purpose: the completion
 	// runs on the committer's goroutine, and Close() holds the manager's
 	// lock while it waits for that goroutine, so a callback that called back
 	// into the manager would deadlock the shutdown.
@@ -380,7 +379,7 @@ func TestWALIndexShards_AcknowledgeRacesWithTheCommitterAndTheReaders(t *testing
 		}
 	}()
 
-	// THE READERS.
+	// The readers.
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -389,7 +388,7 @@ func TestWALIndexShards_AcknowledgeRacesWithTheCommitterAndTheReaders(t *testing
 		}
 	}()
 
-	// THE RECOVERY SCAN, which walks EVERY shard.
+	// The recovery scan, which walks every shard.
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -419,8 +418,8 @@ func TestWALIndexShards_AcknowledgeRacesWithTheCommitterAndTheReaders(t *testing
 }
 
 // TestWALIndexShards_ShardSelectionIsStableAndSpread asserts the shard
-// function's two properties: it is a FUNCTION of the delivery tag alone (so
-// every copy of a tag lands in the same shard), and it SPREADS the tags over
+// function's two properties: it is a function of the delivery tag alone (so
+// every copy of a tag lands in the same shard), and it spreads the tags over
 // the shards (so the contention is actually spread).
 func TestWALIndexShards_ShardSelectionIsStableAndSpread(t *testing.T) {
 	for _, tag := range []uint64{0, 1, 7, 1 << 20, 1 << 44, 1<<64 - 1} {
@@ -430,7 +429,7 @@ func TestWALIndexShards_ShardSelectionIsStableAndSpread(t *testing.T) {
 		require.Less(t, walIndexShardOf(tag), walIndexShardCount)
 	}
 
-	// SPREAD: the broker's tags are dense per queue, so a raw tag % N would
+	// Spread: the broker's tags are dense per queue, so a raw tag % N would
 	// crowd them into a few shards. The finalizer must spread them.
 	counts := make([]int, walIndexShardCount)
 	const n = 4096

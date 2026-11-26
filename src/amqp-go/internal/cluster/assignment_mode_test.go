@@ -8,52 +8,81 @@ import (
 	"time"
 
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
+	"github.com/maxpert/amqp-go/internal/clusterraft"
 	"github.com/maxpert/amqp-go/internal/clusterwire"
 	"github.com/stretchr/testify/require"
 )
 
+// Assignment frames are gated by the shard's applied machine version, not by
+// the node's mode. Below version 6 every route refuses them before any
+// proposal; once the shard applies the upgrade they are proposed and accepted.
 func TestLegacyClusterRejectsAssignmentCommandsBeforeProposal(t *testing.T) {
-	config := journalTestNodeConfig(t)
-	require.NoError(t, Initialize(config))
-	node, err := Open(config)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, node.Close()) })
+	c := newQueueClusterAt(t, 3, 3, 0, 1, clusterqueue.MachineVersionPipelines)
+	for i := range c.nodes {
+		c.start(i)
+	}
 	const queue = "mode-fence"
-	require.Eventually(t, func() bool {
-		if node.Ready() != nil {
-			return false
-		}
-		status, _, ok := node.LocalQueueShardStatus(queue)
-		return ok && status.Leader == config.Peer.ID && status.Applied > 1
-	}, 4*time.Second, 20*time.Millisecond)
-	before, _, ok := node.LocalQueueShardStatus(queue)
-	require.True(t, ok)
+	leader := c.leader()
+	follower := c.nodes[(leader+1)%3]
+	declared := submitCommand(t, c.nodes[leader], clusterqueue.QueueCommand{Kind: clusterqueue.DeclareQueue, Queue: queue})
 	open := clusterqueue.QueueCommand{
-		Kind: clusterqueue.OpenQueueSession, Queue: queue, Incarnation: 1,
-		Owner: "registered-consumer", Session: 1, Consumer: true, AutoAssign: true, Prefetch: 2, Deadline: 1,
+		Kind: clusterqueue.OpenQueueSession, Queue: queue, Incarnation: declared.Queue.Incarnation,
+		Owner: "registered-consumer", Session: 1, Consumer: true, AutoAssign: true, Prefetch: 2,
+		Deadline: time.Now().Add(time.Hour).UnixNano(),
 	}
 	credit := clusterqueue.QueueCommand{
-		Kind: clusterqueue.SetAssignmentCredit, Queue: queue, Incarnation: 1,
+		Kind: clusterqueue.SetAssignmentCredit, Queue: queue, Incarnation: open.Incarnation,
 		Owner: open.Owner, Session: 1, Sequence: 1, Prefetch: 1,
 	}
+	requireInvalid := func(body []byte) {
+		t.Helper()
+		reply, err := clusterqueue.DecodeResponse(body)
+		require.NoError(t, err)
+		require.ErrorIs(t, reply.Err(), clusterqueue.ErrInvalidCommand)
+		require.NotErrorIs(t, reply.Err(), ErrUncertain)
+	}
+	status := func() clusterraft.Status { return c.nodes[leader].group(1).Status() }
+	before := status()
 	for _, command := range []clusterqueue.QueueCommand{open, credit} {
 		wire, err := clusterqueue.EncodeCommand(command)
 		require.NoError(t, err)
-		local, err := node.Submit(t.Context(), queue, wire)
-		require.NoError(t, err)
-		remote, err := node.client.CommandForGroup(t.Context(), config.Listen, before.GroupID, wire)
-		require.NoError(t, err)
-		require.GreaterOrEqual(t, len(remote), 9)
-		for _, body := range [][]byte{local, remote[9:]} {
-			reply, err := clusterqueue.DecodeResponse(body)
-			require.NoError(t, err)
-			require.ErrorIs(t, reply.Err(), clusterqueue.ErrInvalidCommand)
+		for name, n := range map[string]*Node{"leader": c.nodes[leader], "follower": follower} {
+			// A gateway reads this refusal from the reply, so it must neither come
+			// back as a retryable Submit error nor take a retry deadline.
+			start := time.Now()
+			body, err := n.Submit(t.Context(), queue, wire)
+			require.NoError(t, err, name)
+			require.Less(t, time.Since(start), time.Second, name)
+			requireInvalid(body)
+			wait, err := n.SubmitOrdered(t.Context(), queue, wire)
+			require.NoError(t, err, name)
+			body, err = wait(t.Context())
+			require.NoError(t, err, name)
+			requireInvalid(body)
 		}
 	}
-	after, _, ok := node.LocalQueueShardStatus(queue)
-	require.True(t, ok)
+	after := status()
 	require.Equal(t, before.Applied, after.Applied)
 	require.Equal(t, before.Commit, after.Commit)
+
+	upgrade, err := clusterqueue.EncodeUpgradeMachine(clusterqueue.MachineVersionPushAssignments)
+	require.NoError(t, err)
+	submitData(t, follower, queue, upgrade)
+	require.Eventually(t, func() bool {
+		// Node.MachineVersion caches the first value at or above 5, so read
+		// each replica's machine.
+		for _, n := range c.nodes {
+			var version uint8
+			require.NoError(t, n.group(1).ObserveMachine(func(m clusterraft.Machine) { version = m.(versionedMachine).MachineVersion() }))
+			if version < clusterqueue.MachineVersionPushAssignments {
+				return false
+			}
+		}
+		return true
+	}, 10*time.Second, 20*time.Millisecond, "every replica applies the upgrade")
+	submitCommand(t, follower, open)
+	require.Greater(t, status().Applied, after.Applied, "at version 6 the session open is proposed and applied")
+	submitCommand(t, c.nodes[leader], credit)
 }
 
 func TestAssignmentsRequireFreshJournalAndMatchingPeerMode(t *testing.T) {
@@ -84,7 +113,7 @@ func TestAssignmentsRequireFreshJournalAndMatchingPeerMode(t *testing.T) {
 
 	peer, err := clusterwire.NewClient(clusterwire.Config{
 		Listen: fresh.Listen, ClusterID: fresh.ClusterID, Token: fresh.Token, AllowInsecure: true,
-		ProtocolVersion: deadLetterPeerProtocolOffset + ackAndClaimPeerProtocol,
+		ProtocolVersion: deadLetterPeerProtocolOffset + indexedStatePeerProtocolOffset + refMovePeerProtocolOffset + crossShardLendPeerProtocolOffset + publishDedupPeerProtocolOffset + pipelinesPeerProtocolOffset + orderedSubmitPeerProtocolOffset + pushAssignmentsPeerProtocolOffset + ackAndClaimPeerProtocol,
 	})
 	require.NoError(t, err)
 	t.Cleanup(peer.Close)
@@ -120,7 +149,7 @@ func TestSmallBodyCompressionFencesLegacyStorageAndPeers(t *testing.T) {
 
 	peer, err := clusterwire.NewClient(clusterwire.Config{
 		Listen: small.Listen, ClusterID: small.ClusterID, Token: small.Token, AllowInsecure: true,
-		ProtocolVersion: deadLetterPeerProtocolOffset + compressedBodyPeerProtocol,
+		ProtocolVersion: deadLetterPeerProtocolOffset + indexedStatePeerProtocolOffset + refMovePeerProtocolOffset + crossShardLendPeerProtocolOffset + publishDedupPeerProtocolOffset + pipelinesPeerProtocolOffset + orderedSubmitPeerProtocolOffset + pushAssignmentsPeerProtocolOffset + compressedBodyPeerProtocol,
 	})
 	require.NoError(t, err)
 	t.Cleanup(peer.Close)

@@ -2,10 +2,24 @@ package config
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"strconv"
 	"strings"
+
+	"github.com/maxpert/amqp-go/internal/clusterqueue"
 )
+
+// The journal quota bounds how many bytes the Raft journal may retain on disk.
+// 0 selects the default, which is also the upper bound.
+const (
+	DefaultJournalQuotaBytes int64 = 8 << 30
+	MinJournalQuotaBytes     int64 = 1 << 30
+)
+
+// clusterEnvelopeOverheadBytes is the largest envelope prefix around the properties header:
+// 1 type + 1 exchange len + 1 key len + 4 header len, then exchange and key (255 each), per server/cluster_message.go.
+const clusterEnvelopeOverheadBytes = 7 + 255 + 255
 
 type ClusterConfig struct {
 	Local                                   bool     `json:"local"`
@@ -16,6 +30,7 @@ type ClusterConfig struct {
 	Seeds                                   []string `json:"seeds"`
 	Discovery                               []string `json:"discovery"`
 	Shards                                  uint64   `json:"shards"`
+	JournalQuotaBytes                       int64    `json:"journal_quota_bytes"`
 	TokenFile                               string   `json:"token_file"`
 	PeerCertFile                            string   `json:"peer_cert_file"`
 	PeerKeyFile                             string   `json:"peer_key_file"`
@@ -32,18 +47,54 @@ type ClusterConfig struct {
 
 func (c ClusterConfig) Enabled() bool { return c.Local || c.ID != "" }
 
+// JournalQuota resolves JournalQuotaBytes, mapping 0 to the default.
+func (c ClusterConfig) JournalQuota() int64 {
+	if c.JournalQuotaBytes == 0 {
+		return DefaultJournalQuotaBytes
+	}
+	return c.JournalQuotaBytes
+}
+
+func (c ClusterConfig) validateJournalQuota() error {
+	if q := c.JournalQuota(); q < MinJournalQuotaBytes || q > DefaultJournalQuotaBytes {
+		return fmt.Errorf("cluster.journal_quota_bytes must be 0 (default %d) or between %d and %d, got %d",
+			DefaultJournalQuotaBytes, MinJournalQuotaBytes, DefaultJournalQuotaBytes, c.JournalQuotaBytes)
+	}
+	return nil
+}
+
+// validateClusterMessageSize keeps server.max_message_size below what a queue can admit once the
+// cluster header (bounded by the AMQP frame max) is added, so oversize publishes get the 406 before routing.
+func (c *AMQPConfig) validateClusterMessageSize() error {
+	if !c.Cluster.Enabled() {
+		return nil
+	}
+	limit := int64(clusterqueue.MaxPublishEnvelopeBytes) - int64(c.Server.MaxFrameSize) - clusterEnvelopeOverheadBytes
+	if c.Server.MaxMessageSize > limit {
+		return fmt.Errorf("server.max_message_size must be at most %d in cluster mode (queue envelope limit %d minus server.max_frame_size %d minus envelope overhead %d), got %d",
+			limit, clusterqueue.MaxPublishEnvelopeBytes, c.Server.MaxFrameSize, clusterEnvelopeOverheadBytes, c.Server.MaxMessageSize)
+	}
+	return nil
+}
+
 func (c *AMQPConfig) validateCluster() error {
 	cfg := c.Cluster
 	if !cfg.Enabled() {
 		if cfg.NodeID != 0 || cfg.PeerAddress != "" || cfg.PeerListen != "" || len(cfg.Seeds) != 0 ||
 			len(cfg.Discovery) != 0 ||
-			cfg.Shards != 0 || cfg.TokenFile != "" || cfg.PeerCertFile != "" || cfg.PeerKeyFile != "" ||
+			cfg.Shards != 0 || cfg.JournalQuotaBytes != 0 || cfg.TokenFile != "" || cfg.PeerCertFile != "" || cfg.PeerKeyFile != "" ||
 			cfg.PeerCAFile != "" || cfg.AllowLoopbackPlaintext ||
 			cfg.ExperimentalRaftRangeSync || cfg.ExperimentalRaftJournalDualStream || cfg.ExperimentalAckAndClaim || cfg.ExperimentalAssignments ||
 			cfg.ExperimentalReplicaBodies || cfg.ExperimentalJournalBodyCompression || cfg.ExperimentalJournalSmallBodyCompression {
 			return errors.New("cluster.id is required with cluster options")
 		}
 		return nil
+	}
+	if err := cfg.validateJournalQuota(); err != nil {
+		return err
+	}
+	if err := c.validateClusterMessageSize(); err != nil {
+		return err
 	}
 	if cfg.ExperimentalRaftJournalDualStream && !cfg.ExperimentalRaftRangeSync {
 		return errors.New("experimental_raft_journal_dual_stream requires experimental_raft_range_sync")

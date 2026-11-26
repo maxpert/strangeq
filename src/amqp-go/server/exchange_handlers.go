@@ -45,8 +45,6 @@ func (s *Server) processExchangeMethod(conn *protocol.Connection, channelID uint
 func (s *Server) handleExchangeDeclare(conn *protocol.Connection, channelID uint16, payload []byte) error {
 	// Deserialize the exchange.declare method
 	declareMethod := &protocol.ExchangeDeclareMethod{}
-	// We need to implement deserialization from the payload
-	// Since we only have serialization, let's implement a simple approach
 	err := declareMethod.Deserialize(payload)
 	if err != nil {
 		s.Log.Error("Failed to deserialize exchange.declare",
@@ -56,13 +54,13 @@ func (s *Server) handleExchangeDeclare(conn *protocol.Connection, channelID uint
 		return s.malformed(conn, err, 40, 10)
 	}
 
-	// WS-D §1.4 (R4 check_not_default_exchange): declaring the default
+	// check_not_default_exchange: declaring the default
 	// exchange is refused, passive or not.
 	if declareMethod.Exchange == "" {
 		return s.closeChannelWith(conn, channelID, uint16(amqperrors.AccessRefused),
 			"ACCESS_REFUSED - operation not permitted on the default exchange", 40, 10)
 	}
-	// WS-D §1.4: passive declare is a strictly read-only path (R1).
+	// Passive declare is a strictly read-only path.
 	if declareMethod.Passive {
 		return s.handleExchangeDeclarePassive(conn, channelID, declareMethod)
 	}
@@ -108,7 +106,7 @@ func (s *Server) handleExchangeDeclare(conn *protocol.Connection, channelID uint
 	)
 
 	if err != nil {
-		// WS-D: every known broker semantic error (type mismatch and the whole
+		// Every known broker semantic error (type mismatch and the whole
 		// inequivalent-args family, exchange-limit 406, ...) goes through the
 		// shared mapping; the connection stays alive. Unknown errors keep the
 		// log-and-return path.
@@ -132,8 +130,8 @@ func (s *Server) handleExchangeDeclare(conn *protocol.Connection, channelID uint
 	return s.sendExchangeDeclareOK(conn, channelID)
 }
 
-// handleExchangeDeclarePassive implements WS-D §1.4: a strictly read-only
-// exchange.declare (R1). Type/durable/auto-delete/internal/arguments in the
+// handleExchangeDeclarePassive implements a strictly read-only
+// exchange.declare. Type/durable/auto-delete/internal/arguments in the
 // frame are IGNORED (the passive clause never calls assert_equivalence).
 // Missing → 404 via the shared broker-error mapping.
 func (s *Server) handleExchangeDeclarePassive(conn *protocol.Connection, channelID uint16, declareMethod *protocol.ExchangeDeclareMethod) error {
@@ -188,7 +186,7 @@ func (s *Server) handleExchangeDelete(conn *protocol.Connection, channelID uint1
 		zap.String("exchange", deleteMethod.Exchange),
 		zap.Bool("if_unused", deleteMethod.IfUnused))
 
-	// WS-D §3.6 (R4 check_not_default_exchange /
+	// check_not_default_exchange /
 	// check_exchange_deletion): deleting the default exchange or an amq.*
 	// system exchange is a 403 channel error.
 	if deleteMethod.Exchange == "" {
@@ -213,7 +211,7 @@ func (s *Server) handleExchangeDelete(conn *protocol.Connection, channelID uint1
 	// Call the broker to delete the exchange
 	err = s.Broker.DeleteExchange(deleteMethod.Exchange, deleteMethod.IfUnused)
 	if err != nil {
-		// WS-D §3.6: if-unused refusal is a 406 channel error (M9).
+		// If-unused refusal is a 406 channel error.
 		if _, _, ok := brokerErrorReply(err); ok {
 			return s.closeChannelWithBrokerError(conn, channelID, err, 40, 20)
 		}

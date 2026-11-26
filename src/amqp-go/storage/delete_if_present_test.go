@@ -10,7 +10,7 @@ import (
 )
 
 // TestDeleteMessageIfPresent_SingleWinner is the linearization primitive behind
-// the SQ-9 reaper/head-check: for a ring-resident tag, exactly one of many
+// the TTL reaper/head-check: for a ring-resident tag, exactly one of many
 // concurrent DeleteMessageIfPresent callers observes true. Without this, the
 // reaper and a racing consumer could both decrement queue depth for the same
 // waiting message.
@@ -47,7 +47,7 @@ func TestDeleteMessageIfPresent_SingleWinner(t *testing.T) {
 	require.Error(t, getErr, "message must be gone after removal")
 }
 
-// TestDeleteMessageIfPresent_AbsentTagFalse verifies a tag never stored reports
+// TestDeleteMessageIfPresent_AbsentTagFalse checks a tag never stored reports
 // false (the reaper must not decrement depth for a non-existent tag).
 func TestDeleteMessageIfPresent_AbsentTagFalse(t *testing.T) {
 	ds, err := NewStorageEngineWithDataDir(t.TempDir())

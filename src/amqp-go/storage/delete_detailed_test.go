@@ -58,16 +58,16 @@ func spillTags(t *testing.T, ds *StorageEngine, queue string, n int) (resident, 
 	return resident, spilled
 }
 
-// TestDeleteIfPresentDetailed_Outcomes (T8.2) pins the four-outcome contract:
+// TestDeleteIfPresentDetailed_Outcomes pins the four-outcome contract:
 //
 //	removed=true,  wasResident=true : won the ring CAS
 //	removed=false, wasResident=true : lost the ring CAS to a concurrent remover
 //	removed=true,  wasResident=false: spilled/WAL-only, present, this call acked it
 //	removed=false, wasResident=false: absent (gap tag, never stored, already acked)
 //
-// Pre-fix mechanism: DeleteMessageIfPresent returned the ring CAS result, so a
-// spilled tag reported false even though it WAL-acked the record — and every
-// caller gated its depth decrement on true, leaking depth for spilled messages.
+// Returning only the ring CAS result would report false for a spilled tag even
+// though it WAL-acked the record, and every caller gates its depth decrement on
+// true, so depth would leak for spilled messages.
 func TestDeleteIfPresentDetailed_Outcomes(t *testing.T) {
 	ds := newSmallRingStorage(t)
 	require.NoError(t, ds.StoreQueue(&protocol.Queue{Name: "q"}))
@@ -120,7 +120,7 @@ func TestDeleteIfPresentDetailed_Outcomes(t *testing.T) {
 	assert.False(t, legacyRemoved, "legacy wrapper: spilled win reports false (ring CAS only)")
 }
 
-// TestDeleteIfPresentDetailed_ConcurrentSpilledExactlyOnce (T8.3): the
+// TestDeleteIfPresentDetailed_ConcurrentSpilledExactlyOnce checks that the
 // per-tag stripe serialises concurrent removers of a spilled tag so exactly
 // one observes removed=true.
 func TestDeleteIfPresentDetailed_ConcurrentSpilledExactlyOnce(t *testing.T) {
@@ -157,7 +157,7 @@ func TestDeleteIfPresentDetailed_ConcurrentSpilledExactlyOnce(t *testing.T) {
 	}
 }
 
-// TestDeleteIfPresentDetailed_ConcurrentRingExactlyOnce: the stripe also
+// TestDeleteIfPresentDetailed_ConcurrentRingExactlyOnce checks that the stripe also
 // covers the ring path, so a durable ring winner's WAL ack cannot be
 // double-issued by a loser reaching the cold path in between.
 func TestDeleteIfPresentDetailed_ConcurrentRingExactlyOnce(t *testing.T) {

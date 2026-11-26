@@ -13,25 +13,24 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// F5 — THE BOOT INDEX AND THE RECOVERY SCAN MUST READ A WAL FILE THE SAME
-// WAY.
+// The boot index and the recovery scan must read a WAL file the same way.
 //
-// The two readers used to be two grammars. The boot-time physical index
-// (indexWALFile -> parseWalPayload) accepted a payload the recovery scan
-// (scanWALFile -> parseMessagePayload) refused — a payload with the reserved
-// continuation bit set, or a body kind the scan did not know. Such a record
-// was INDEXED (its key and its position were in the offset index) but never
-// SCANNED, and RecoverFromWAL dropped it with a bare `continue` on the
-// index/scan position mismatch: a CONFIRMED DURABLE RECORD, SILENTLY GONE.
+// The boot-time physical index (indexWALFile -> parseWalPayload) and the
+// recovery scan (scanWALFile -> parseMessagePayload) share one grammar. If the
+// index accepted a payload the scan refused (a payload with the reserved
+// continuation bit set, or a body kind the scan did not know), such a record
+// would be indexed (its key and its position in the offset index) but never
+// scanned, and RecoverFromWAL would drop it with a bare `continue` on the
+// index/scan position mismatch: a confirmed durable record, silently gone.
 //
-// These tests pin the three properties that fix must hold:
+// These tests pin the three properties that must hold:
 //
-//	(a) a record the two readers disagree about is served exactly once OR
-//	    reported as a classified fault — never silently dropped;
+//	(a) a record the two readers disagree about is served exactly once or
+//	    reported as a classified fault, never silently dropped;
 //	(b) a shared-body record whose BodyBlock is missing is reported, not
 //	    skipped in silence;
-//	(c) a file whose records are all well formed recovers EVERY record and
-//	    produces NO fault.
+//	(c) a file whose records are all well formed recovers every record and
+//	    produces no fault.
 
 // grammarWALDir returns the shared-WAL directory of a data directory.
 func grammarWALDir(dataDir string) string {
@@ -40,7 +39,7 @@ func grammarWALDir(dataDir string) string {
 
 // grammarMessagePayload builds a v4 message payload: the presence bitmap, the
 // queue name, the delivery tag, the exchange, the routing key, the delivery
-// mode and an INLINE body.
+// mode and an inline body.
 func grammarMessagePayload(queue string, offset uint64, body []byte, flags uint16) []byte {
 	p := binary.BigEndian.AppendUint16(nil, flags)
 	p = append(p, byte(len(queue)))
@@ -56,7 +55,7 @@ func grammarMessagePayload(queue string, offset uint64, body []byte, flags uint1
 }
 
 // grammarReferencePayload builds a v4 message payload whose body is a
-// REFERENCE to a BodyBlock at the given file-relative offset.
+// reference to a BodyBlock at the given file-relative offset.
 func grammarReferencePayload(queue string, offset uint64, blockOffset uint64) []byte {
 	p := grammarMessagePayload(queue, offset, nil, 0)
 	// Replace the inline arm (bodyKind byte + bodyLen word) with the
@@ -128,19 +127,19 @@ func grammarFaultsFor(t *testing.T, err error) []*interfaces.RecoveryFault {
 //
 // A message payload with the reserved continuation bit set is durable data
 // this build cannot interpret (a future format appended a second flags
-// word, so nothing after the flags word can be trusted). It must NOT be
+// word, so nothing after the flags word can be trusted). It must not be
 // silently dropped: it is either served exactly once, or reported as a
 // classified fault that names the file.
 //
-// BEFORE THE FIX the record was INDEXED but never SCANNED, and the
-// index/scan mismatch was a silent `continue`: the record vanished and
-// recovery reported success.
+// The failure to guard against: the record is indexed but never scanned, and
+// the index/scan mismatch is a silent `continue`, so the record vanishes and
+// recovery reports success.
 func TestWALRecovery_ContinuationFlaggedRecordIsNeverSilentlyDropped(t *testing.T) {
 	dir := t.TempDir()
 
-	// One ordinary record and one continuation-flagged record, in the SAME
+	// One ordinary record and one continuation-flagged record, in the same
 	// file: the ordinary one must still be recovered (a fault must not cost
-	// the records that CAN be read).
+	// the records that can be read).
 	writeGrammarWALFile(t, dir, "00000000000000000001.wal", [][]byte{
 		grammarWALRecord(WALRecordTypeMessage, grammarMessagePayload("q-ok", 1, []byte("fine"), 0)),
 		grammarWALRecord(WALRecordTypeMessage, grammarMessagePayload("q-cont", 2, []byte("future"), msgFlagContinuation)),
@@ -152,7 +151,7 @@ func TestWALRecovery_ContinuationFlaggedRecordIsNeverSilentlyDropped(t *testing.
 
 	recovered, rerr := wm.RecoverFromWAL()
 
-	// The ordinary record is recovered EXACTLY ONCE.
+	// The ordinary record is recovered exactly once.
 	assert.Equal(t, 1, grammarCountRecovered(recovered, "q-ok", 1),
 		"a well-formed record must be recovered exactly once")
 
@@ -161,7 +160,7 @@ func TestWALRecovery_ContinuationFlaggedRecordIsNeverSilentlyDropped(t *testing.
 	assert.LessOrEqual(t, served, 1, "a record must never be recovered twice")
 
 	if served == 0 {
-		// It was not served, so it must be REPORTED. This is the assertion
+		// It was not served, so it must be reported. This is the assertion
 		// the old silent `continue` failed.
 		faults := grammarFaultsFor(t, rerr)
 		degraded := false
@@ -175,7 +174,7 @@ func TestWALRecovery_ContinuationFlaggedRecordIsNeverSilentlyDropped(t *testing.
 		assert.True(t, degraded,
 			"an unreadable durable record must be reported as a DEGRADED fault, got %v", faults)
 	} else {
-		// It was served: then it must ALSO be reported, because this build
+		// It was served: then it must also be reported, because this build
 		// cannot vouch for the record's full contents.
 		assert.Error(t, rerr, "a record this build cannot fully interpret must still be reported")
 	}
@@ -184,9 +183,9 @@ func TestWALRecovery_ContinuationFlaggedRecordIsNeverSilentlyDropped(t *testing.
 // TestWALRecovery_SharedBodyWithoutItsBlockIsReported is (b).
 //
 // A shared-body record whose BodyBlock is missing (the unit was torn, or the
-// block was lost) is a CONFIRMED durable record whose body this boot cannot
+// block was lost) is a confirmed durable record whose body this boot cannot
 // find. The old code skipped it with a bare `continue`: the message was lost
-// AND the file stayed un-reclaimable forever, with nothing said.
+// and the file stayed un-reclaimable forever, with nothing said.
 func TestWALRecovery_SharedBodyWithoutItsBlockIsReported(t *testing.T) {
 	dir := t.TempDir()
 	shared := grammarWALDir(dir)
@@ -194,9 +193,9 @@ func TestWALRecovery_SharedBodyWithoutItsBlockIsReported(t *testing.T) {
 
 	body := []byte("the shared body")
 	blockRec := grammarWALRecord(WALRecordTypeBodyBlock, grammarBodyBlockPayload(body, 1))
-	// The reference points at the block that IS in the file...
+	// The reference points at the block that is in the file...
 	refRec := grammarWALRecord(WALRecordTypeMessage, grammarReferencePayload("q-ref", 11, uint64(WALHeaderSize)))
-	// ...and is then patched to point at a block that is NOT there, which is
+	// ...and is then patched to point at a block that is not there, which is
 	// what a torn unit looks like to the reader.
 	layout := parseWalPayload(refRec[9:])
 	require.True(t, layout.ok)
@@ -214,11 +213,11 @@ func TestWALRecovery_SharedBodyWithoutItsBlockIsReported(t *testing.T) {
 
 	recovered, rerr := wm.RecoverFromWAL()
 
-	// The record cannot be served without its body, so it is NOT served.
+	// The record cannot be served without its body, so it is not served.
 	assert.Equal(t, 0, grammarCountRecovered(recovered, "q-ref", 11),
 		"a record whose body block is missing must not be served with an empty body")
 
-	// And it must be REPORTED.
+	// And it must be reported.
 	faults := grammarFaultsFor(t, rerr)
 	degraded := false
 	for _, f := range faults {
@@ -259,7 +258,7 @@ func TestWALRecovery_WellFormedFileRecoversEveryRecordWithoutFaults(t *testing.T
 }
 
 // TestWALRecovery_WellFormedFileWrittenByTheRealPathRecoversWithoutFaults is
-// (c) for the REAL write path (not a hand-built file): the ordinary durable
+// (c) for the real write path (not a hand-built file): the ordinary durable
 // message, written and recovered through the production code, must produce no
 // fault either.
 func TestWALRecovery_WellFormedFileWrittenByTheRealPathRecoversWithoutFaults(t *testing.T) {
@@ -291,14 +290,14 @@ func TestWALRecovery_WellFormedFileWrittenByTheRealPathRecoversWithoutFaults(t *
 	}
 }
 
-// TestWALGrammar_IndexAndScanShareOneWalk pins the ROOT CAUSE fix directly:
+// TestWALGrammar_IndexAndScanShareOneWalk pins the shared grammar directly:
 // the two readers of a v4 message payload must agree about the record's
-// identity — its queue name, its delivery tag, its body kind and its body
-// locator — and must agree about WHETHER they can read it at all.
+// identity, its queue name, its delivery tag, its body kind and its body
+// locator, and must agree about whether they can read it at all.
 //
-// Before the fix they were two grammars: the index accepted a payload with
-// the reserved continuation bit set and any body kind, while the scan
-// refused both, so a record could be indexed and never scanned.
+// Were they two grammars, the index could accept a payload with the reserved
+// continuation bit set and any body kind while the scan refused both, so a
+// record could be indexed and never scanned.
 func TestWALGrammar_IndexAndScanShareOneWalk(t *testing.T) {
 	unknownKind := grammarMessagePayload("q", 9, []byte("body"), 0)
 	unknownLayout := parseWalPayload(unknownKind)
@@ -306,10 +305,10 @@ func TestWALGrammar_IndexAndScanShareOneWalk(t *testing.T) {
 	unknownKind[unknownLayout.bodyOff-1] = 0x7F // an arm this build does not know
 
 	// A payload whose presence bitmap claims a field the payload does not
-	// carry: the STRUCTURAL PREFIX is intact (the index reads the record's
+	// carry: the structural prefix is intact (the index reads the record's
 	// identity) but the optional fields cannot be read (the scan cannot build
 	// the message). This is the one legitimate difference between the two
-	// readers, and the scan REPORTS it.
+	// readers, and the scan reports it.
 	truncatedOptional := grammarMessagePayload("q", 11, []byte("body"), msgFlagContentType)
 
 	withContentType := grammarMessagePayload("q", 6, []byte("body"), msgFlagContentType)
@@ -333,7 +332,7 @@ func TestWALGrammar_IndexAndScanShareOneWalk(t *testing.T) {
 			layout := parseWalPayload(tc.payload)
 			queue, offset, msg, ok := parseMessagePayload(tc.payload)
 
-			// The two walks must agree about WHETHER the record is readable.
+			// The two walks must agree about whether the record is readable.
 			assert.Equal(t, layout.ok, ok,
 				"the index and the scan must agree about a payload's readability")
 
@@ -343,7 +342,7 @@ func TestWALGrammar_IndexAndScanShareOneWalk(t *testing.T) {
 				return
 			}
 
-			// ... and about the record's IDENTITY.
+			// ... and about the record's identity.
 			assert.Equal(t, layout.queueName, queue, "the queue name must come from the same walk")
 			assert.Equal(t, layout.offset, offset, "the delivery tag must come from the same walk")
 			require.NotNil(t, msg)
@@ -361,10 +360,10 @@ func TestWALGrammar_IndexAndScanShareOneWalk(t *testing.T) {
 		})
 	}
 
-	// THE ONE LEGITIMATE DIFFERENCE: the structural prefix is intact but the
-	// optional fields are not. The index still knows WHICH record this is
+	// The one legitimate difference: the structural prefix is intact but the
+	// optional fields are not. The index still knows which record this is
 	// (it must, or its file could be reclaimed); the scan cannot build the
-	// message. The scan must REPORT that, not skip the record in silence.
+	// message. The scan must report that, not skip the record in silence.
 	t.Run("optional-fields-truncated", func(t *testing.T) {
 		layout := parseWalPayload(truncatedOptional)
 		require.True(t, layout.ok, "the structural prefix is intact")
@@ -377,9 +376,9 @@ func TestWALGrammar_IndexAndScanShareOneWalk(t *testing.T) {
 }
 
 // TestWALRecovery_SameIncarnationRecoveryDoesNotDisagreeWithTheIndex guards
-// the OTHER direction of the index/scan comparison: a record written by THIS
+// the other direction of the index/scan comparison: a record written by this
 // incarnation is in the offset index (the write path publishes it) and in the
-// file the scan reads. The two must agree about WHERE it is, or the new
+// file the scan reads. The two must agree about where it is, or the new
 // disagreement fault would fire on a perfectly healthy WAL.
 func TestWALRecovery_SameIncarnationRecoveryDoesNotDisagreeWithTheIndex(t *testing.T) {
 	dir := t.TempDir()

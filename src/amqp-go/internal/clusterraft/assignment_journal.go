@@ -31,6 +31,14 @@ type assignmentJournalSource struct {
 	index, term uint64
 }
 
+func (s *assignmentJournalSource) JournalSpan() (spanStart, spanEnd, base int64) {
+	return forwardJournalSpan(s.journalCommandReader)
+}
+
+func (s *assignmentJournalSource) JournalRangeReader() io.ReaderAt {
+	return forwardJournalRangeReader(s.journalCommandReader)
+}
+
 func (s *assignmentJournalSource) Retain() (io.ReaderAt, func(), error) {
 	if source, ok := s.journalCommandReader.(interface {
 		Retain() (io.ReaderAt, func(), error)

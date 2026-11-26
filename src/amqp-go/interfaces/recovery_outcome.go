@@ -9,10 +9,10 @@ import (
 // RecoveryOutcome classifies how safe it is to serve traffic from a data
 // directory after recovery has looked at it.
 //
-// THE ZERO VALUE IS RecoveryFatal, AND THAT IS THE POINT. Before Step 3 the
-// broker classified recovery errors with an ALLOW-LIST of two sentinels
-// (ErrLegacyDataDirectory, ErrOrdinalMismatch); everything else — including
-// every error nobody had thought of yet — logged one line and fell through to
+// The zero value is RecoveryFatal, and that is the point. The broker
+// does not classify recovery errors with an ALLOW-LIST of fatal sentinels
+// (ErrLegacyDataDirectory, ErrOrdinalMismatch), under which everything else, including
+// every error nobody had thought of yet, would log one line and fall through to
 // "boot with an empty broker and start confirming durable publishes". An
 // allow-list of fatal conditions makes the DEFAULT for an unclassified error
 // "proceed", and an unclassified error is precisely the one nobody has
@@ -27,28 +27,26 @@ import (
 //     silently (it is still counted). A torn WAL tail lives here: the partial
 //     trailing record was never fsynced, therefore never confirmed, therefore
 //     no durability promise is broken. No broker in the reference study asks
-//     for operator action on one (ref-rabbitmq.md §1.6).
+//     for operator action on one.
 //   - RecoveryDegraded: something that WAS confirmed has been abandoned, but
-//     the loss is bounded and nameable — a quarantined unreadable WAL file, a
+//     the loss is bounded and nameable; a quarantined unreadable WAL file, a
 //     queue that could not be redeclared, a record that could not be loaded.
 //     Refuses the boot unless --unsafe-recovery is set.
 //   - RecoveryFatal: an artifact cannot be interpreted at all. Its records are
 //     abandoned wholesale. Refuses the boot unless --unsafe-recovery is set.
 //
-// The split is Ra's (RabbitMQ's own quorum-queue WAL, see
-// .notes/loop-2/ref-rabbitmq.md §1.3): a checksum failure on the LAST record
+// The split is Ra's (RabbitMQ's own quorum-queue WAL): a checksum failure on the LAST record
 // drops that record and resumes; a checksum failure on an INTERIOR record
 // throws, because everything after it is unintelligible; an unknown framing
-// version exits. "Last record" is Ra's is_last_record/3 — a test of the
-// remaining BYTES, not of an offset against the file size — because a
+// version exits. "Last record" is Ra's is_last_record/3, a test of the
+// remaining BYTES, not of an offset against the file size, because a
 // zero-filled tail is what a power loss leaves.
 //
-// WHAT A GATING OUTCOME MEANS FOR THE REST OF THE DIRECTORY: nothing. Neither
+// What a gating outcome means for the rest of the directory: nothing. Neither
 // class abandons anything beyond its own artifact. Recovery scans every file
 // and enumerates every fault before the boot decision is taken, so the artifact
 // list a refusal prints is the COMPLETE set of what --unsafe-recovery would
-// discard. That is what makes the cost statement true, and it is the property
-// review-3 found broken.
+// discard. That is what makes the cost statement true.
 type RecoveryOutcome uint8
 
 const (
@@ -74,7 +72,7 @@ func (o RecoveryOutcome) String() string {
 func (o RecoveryOutcome) GatesBoot() bool { return o != RecoveryBenign }
 
 // worseOf returns the more severe of two outcomes. Severity runs DOWN the
-// numeric order (Fatal == 0), so "worse" is min — which also means a
+// numeric order (Fatal == 0), so "worse" is min, which also means a
 // zero-value RecoveryOutcome poisons any aggregation toward Fatal, matching
 // the type's whole design.
 func worseOf(a, b RecoveryOutcome) RecoveryOutcome {
@@ -85,7 +83,7 @@ func worseOf(a, b RecoveryOutcome) RecoveryOutcome {
 }
 
 // RecoveryFault is one classified thing that went wrong during recovery,
-// produced AT THE SITE THAT KNOWS THE SEMANTICS. A torn WAL tail is degraded
+// produced at the site that knows the semantics. A torn WAL tail is degraded
 // because the code that found it knows a partial trailing record was never
 // fsynced; an unknown framing version is fatal because the code that read the
 // header knows it cannot interpret a single byte after it. Nothing downstream
@@ -95,7 +93,7 @@ type RecoveryFault struct {
 	Outcome RecoveryOutcome
 
 	// Stage names the recovery phase, e.g. "wal-scan", "metadata",
-	// "queue-recovery", "segment-scan". Step 4 adds segment stages here
+	// "queue-recovery", "segment-scan". Segment stages can be added here
 	// without touching anything else in this file.
 	Stage string
 
@@ -173,7 +171,7 @@ func BenignFault(stage, artifact, detail string) *RecoveryFault {
 // worst", and that distinction is load-bearing. A collect-then-worst
 // implementation reports `errors.Join(BenignFault, errors.New("..."))` as
 // BENIGN, because the unclassified sibling contributes no fault to collect and
-// therefore disappears behind its classified neighbour — reopening exactly the
+// therefore disappears behind its classified neighbour, reopening exactly the
 // silent-empty-boot hole this type exists to close, in the one shape (a joined
 // error, which is how multi-file WAL faults are returned) where it is most
 // likely to occur. Walking branches makes an unclassified leaf a Fatal branch
@@ -216,7 +214,7 @@ func outcomeOfBranch(e error) RecoveryOutcome {
 	return RecoveryFatal
 }
 
-// ExplainedFaults returns an artifact list that ACCOUNTS FOR OutcomeOf(err).
+// ExplainedFaults returns an artifact list that accounts for OutcomeOf(err).
 //
 // FaultsOf alone is not enough to drive a refusal message: an error can gate
 // the boot through an unclassified branch that contributes no enumerable
@@ -225,8 +223,7 @@ func outcomeOfBranch(e error) RecoveryOutcome {
 // fatal fault is appended so the two can never disagree.
 //
 // Every site that turns an error into a boot decision must use this rather
-// than FaultsOf, so the enumeration and the classification stay one fact
-// (canon rule 12).
+// than FaultsOf, so the enumeration and the classification stay one fact.
 func ExplainedFaults(stage string, err error) []*RecoveryFault {
 	if err == nil {
 		return nil
@@ -278,7 +275,7 @@ func FaultsOf(err error) []*RecoveryFault {
 
 // UnsafeRecoveryFlag is the operator-facing name of the override, in one place
 // so the flag definition, the refusal message and the degraded-boot log can
-// never drift apart (canon rule 12).
+// never drift apart.
 const UnsafeRecoveryFlag = "--unsafe-recovery"
 
 // RecoveryRefusalMessage renders the message an operator sees when the broker
@@ -320,7 +317,7 @@ func RecoveryRefusalMessage(context string, faults []*RecoveryFault) string {
 		"The list above is COMPLETE: recovery scanned every file before refusing, so this is the "+
 			"whole report and not the first problem of several. To start anyway, restart with %s. "+
 			"That flag is a data-loss switch: the broker will boot while discarding the artifacts "+
-			"listed above AND ONLY THOSE — their confirmed durable messages will not be recovered, "+
+			"listed above AND ONLY THOSE; their confirmed durable messages will not be recovered, "+
 			"everything else in the data directory is recovered normally, and the boot stays "+
 			"flagged for the lifetime of the process. The safe alternative is to restore the data "+
 			"directory from a backup, or to move the listed files OUT OF THE DIRECTORY (not merely "+

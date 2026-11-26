@@ -1,9 +1,8 @@
 package metrics
 
-// FINDING 13 — amqp_wal_settle_drained_total was a GAUGE carrying a `_total`
-// name, which Prometheus convention reserves for counters (and which makes
-// `rate()` on it meaningless). It is renamed to amqp_wal_settle_drained, which
-// is what the type and the doc now say.
+// amqp_wal_settle_drained is a GAUGE, so it must not carry a `_total` name:
+// Prometheus convention reserves that suffix for counters (and `rate()` on a
+// gauge is meaningless).
 
 import (
 	"testing"

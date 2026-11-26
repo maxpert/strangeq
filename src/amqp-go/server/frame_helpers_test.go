@@ -77,7 +77,7 @@ func TestBuildPropertyFlags(t *testing.T) {
 }
 
 func TestSendMethodResponse(t *testing.T) {
-	// This test verifies that sendMethodResponse correctly serializes methods
+	// This test checks that sendMethodResponse correctly serializes methods
 	// and constructs frames. We test that serialization works, not the actual sending.
 	tests := []struct {
 		name      string

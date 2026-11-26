@@ -168,13 +168,13 @@ func TestStorageEngine_DurableMessageAcknowledge(t *testing.T) {
 	// Allow ACKs to propagate
 	time.Sleep(50 * time.Millisecond)
 
-	// Split at the acknowledgement boundary and assert BOTH directions.
+	// Split at the acknowledgement boundary and assert both directions.
 	//
-	// This replaces an undiscriminating "all 10 still readable". That assertion's
-	// own rationale was about PHYSICAL retention — "WAL doesn't delete, just marks
-	// as ACKed… compaction will clean them up later" — which remains true, because
-	// nothing here deletes a record. But it stated physical retention as LOGICAL
-	// readability, and the module already disagreed: RecoverFromWAL filters on
+	// An undiscriminating "all 10 still readable" assertion would rest on a
+	// rationale about physical retention ("WAL doesn't delete, just marks
+	// as ACKed… compaction will clean them up later"), which remains true because
+	// nothing here deletes a record. But it would state physical retention as
+	// logical readability, and the module already disagrees: RecoverFromWAL filters on
 	// ackBitmap.Contains, and broker/queue_reaper.go reapTTLSweep probes acked tags
 	// on every sweep documenting that they must read back empty.
 	for i := 1; i <= ackedThrough; i++ {
@@ -290,7 +290,7 @@ func TestStorageEngine_WALFallback(t *testing.T) {
 	// Clear ring buffer to simulate message eviction
 	storage.hot.Delete("test_queue", 1)
 
-	// Try to retrieve message - should fall back to WAL
+	// Try to retrieve message; it should fall back to WAL
 	retrievedMsg, err := storage.GetMessage("test_queue", 1)
 	require.NoError(t, err, "Should fall back to WAL")
 	assert.Equal(t, msg.Exchange, retrievedMsg.Exchange)

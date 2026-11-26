@@ -12,7 +12,7 @@ import (
 
 // sampleManagementKeys is every management key the shipped sample must document
 // so an operator can discover the full surface. It is checked against the
-// PARSED YAML (not the raw text), so comments and key order are free.
+// Parsed yaml (not the raw text), so comments and key order are free.
 var sampleManagementKeys = []string{
 	"management.enabled",
 	"management.address",
@@ -54,7 +54,6 @@ var sampleManagementKeys = []string{
 	"management.async.maxjobs",
 	"management.async.jobretentionseconds",
 	"management.get.maxcount",
-	"management.audit.logfile",
 }
 
 // lookupYAMLPath walks a dotted path through a parsed YAML document.

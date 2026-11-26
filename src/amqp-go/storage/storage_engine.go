@@ -21,10 +21,10 @@ const (
 
 type StorageMetrics interface {
 	UpdateDiskMetrics(freeBytes, usedBytes float64)
-	// RecordHotCacheDeliveryHit counts ONE GetMessageForDelivery served from
+	// RecordHotCacheDeliveryHit counts one GetMessageForDelivery served from
 	// the hot cache (no cold-tier read).
 	RecordHotCacheDeliveryHit(queue string)
-	// RecordHotCacheDeliveryColdRead counts ONE GetMessageForDelivery that
+	// RecordHotCacheDeliveryColdRead counts one GetMessageForDelivery that
 	// missed the hot cache and took a cold-tier read (WAL or segment).
 	RecordHotCacheDeliveryColdRead(queue string)
 	// RecordHotCacheDeliveryPread counts positional reads issued by the
@@ -36,15 +36,15 @@ type StorageMetrics interface {
 	SegmentMetrics
 }
 
-// hotCacheDeliveryMetrics is ONE queue's RESOLVED delivery-classification
+// hotCacheDeliveryMetrics is one queue's resolved delivery-classification
 // handles: closures that increment that queue's three series directly.
 //
 // A resolved handle is the standard client_golang idiom for a hot label
 // vector: WithLabelValues hashes the label set and takes the vector's internal
-// RWMutex read lock, and doing that ON EVERY DELIVERED MESSAGE cost 26 ns
+// RWMutex read lock, and doing that on every delivered message cost 26 ns
 // serially and 117-124 ns/op with 8 goroutines delivering at once (the
 // contention is the vector's metricMap reader count, not the per-label
-// counter). Resolving the child ONCE per queue reduces the hot call to the
+// counter). Resolving the child once per queue reduces the hot call to the
 // child's own atomic add.
 type hotCacheDeliveryMetrics struct {
 	hit       func()
@@ -52,9 +52,9 @@ type hotCacheDeliveryMetrics struct {
 	addPreads func(n int)
 }
 
-// hotCacheDeliveryMetricsResolver is an OPTIONAL capability a StorageMetrics
+// hotCacheDeliveryMetricsResolver is an optional capability a StorageMetrics
 // implementation may provide. When it is present the delivery path resolves
-// each queue's series ONCE (at queue creation, or when a collector is bound
+// each queue's series once (at queue creation, or when a collector is bound
 // afterwards) and calls the returned closures directly; when it is absent the
 // path falls back to the three RecordHotCacheDelivery* methods, so a
 // minimal/test collector keeps working unchanged.
@@ -84,7 +84,7 @@ func (q *QueueHot) resolveDeliveryMetrics(m StorageMetrics) {
 }
 
 // deliveryMetricsFor returns this queue's resolved delivery-metric handle,
-// resolving it LAZILY on first use when the collector was bound after the queue
+// resolving it lazily on first use when the collector was bound after the queue
 // was created. It returns nil when no collector is bound or the collector
 // cannot resolve, in which case the caller uses the interface methods.
 func (ds *StorageEngine) deliveryMetricsFor(q *QueueHot) *hotCacheDeliveryMetrics {
@@ -103,7 +103,7 @@ func (ds *StorageEngine) deliveryMetricsFor(q *QueueHot) *hotCacheDeliveryMetric
 // is bound, the exported Prometheus series. The in-process atomics are always
 // maintained so the classification is observable without a metrics collector.
 //
-// THE EXPORTED SERIES IS INCREMENTED THROUGH THE QUEUE'S RESOLVED HANDLE when
+// The exported series is incremented through the queue's resolved handle when
 // the collector can provide one, so the label vector is hashed once per queue
 // rather than once per message.
 func (ds *StorageEngine) recordHotCacheDeliveryHit(queue *QueueHot) {
@@ -144,7 +144,7 @@ func (ds *StorageEngine) recordHotCacheDeliveryPread(queue *QueueHot, n int) {
 
 // DeliveryCacheStats returns the delivery-path classification counters since
 // process start: (hot-cache hits, cold reads, cold-path positional reads).
-// DIAGNOSTIC ONLY (Task 2): the hot-hit ratio is hits/(hits+coldReads) and
+// Diagnostic only: the hot-hit ratio is hits/(hits+coldReads) and
 // preads per delivered message is preads/deliveries.
 func (ds *StorageEngine) DeliveryCacheStats() (hits, coldReads, preads uint64) {
 	return ds.deliveryHits.Load(), ds.deliveryColdReads.Load(), ds.deliveryPreads.Load()
@@ -167,24 +167,24 @@ type StorageEngine struct {
 	// consumerPendingAcks is a secondary index over pendingAcks keyed by the
 	// broker-internal consumer identity (protocol.Consumer.ID, carried in the
 	// PendingAck.ConsumerTag field, which keeps its name for on-disk
-	// compatibility) -> *sync.Map{ deliveryTag -> *PendingAck }. It is NOT
+	// compatibility) -> *sync.Map{ deliveryTag -> *PendingAck }. It is not
 	// keyed by the client-visible wire tag: AMQP 0-9-1 scopes that tag per
 	// channel, so two consumers may legitimately share one.
 	//
-	// Safety invariant: at all times the index is a SUPERSET of pendingAcks for
+	// Safety invariant: at all times the index is a superset of pendingAcks for
 	// every consumer, so GetConsumerPendingAcks can transiently observe an
 	// extra (already-acked) entry but can never drop a tag that is still
 	// pending. This keeps GetConsumerPendingAcks lock-free and O(M) in the
 	// consumer's own pending set instead of O(N) over the global map.
 	//
 	// The invariant is enforced by making StorePendingAck and DeletePendingAck
-	// mutually exclusive FOR A GIVEN DELIVERY TAG. Each tag selects one shard of
+	// mutually exclusive for a given delivery tag. Each tag selects one shard of
 	// pendingAckShards (a striped lock set); both methods hold that shard's
 	// mutex across their entire two-map update, so the update is atomic with
-	// respect to any other Store/Delete of the SAME tag:
-	//   - StorePendingAck writes the index BEFORE the primary (under the shard
+	// respect to any other Store/Delete of the same tag:
+	//   - StorePendingAck writes the index before the primary (under the shard
 	//     lock), so the primary only gains a tag after the index already has it.
-	//   - DeletePendingAck deletes from the primary BEFORE the index (under the
+	//   - DeletePendingAck deletes from the primary before the index (under the
 	//     shard lock), so the index only loses a tag after the primary lost it.
 	//
 	// Same-tag atomicity rules out the lost-tag interleaving that a non-atomic
@@ -192,7 +192,7 @@ type StorageEngine struct {
 	// longer be undone by a concurrent Delete's index delete while the
 	// re-Store's primary write lands after that Delete's primary delete. This
 	// holds even when a re-Store of a previously-stored tag (re-delivery after
-	// requeue) races the ack's Delete -- the two are serialized on the tag's
+	// requeue) races the ack's Delete: the two are serialized on the tag's
 	// shard, leaving the tag present in both maps or absent from both.
 	//
 	// Distinct tags may map to different shards and run concurrently, even when
@@ -210,8 +210,8 @@ type StorageEngine struct {
 	metrics StorageMetrics
 	dataDir string
 
-	// Delivery-path classification counters (Task 2; diagnostic). Always
-	// maintained so the cold-read fix is observable without a collector bound.
+	// Delivery-path classification counters (diagnostic). Always
+	// maintained so cold reads are observable without a collector bound.
 	deliveryHits      atomic.Uint64
 	deliveryColdReads atomic.Uint64
 	deliveryPreads    atomic.Uint64
@@ -222,13 +222,13 @@ type QueueHot struct {
 	ack    *AckCursor
 	closed atomic.Bool
 
-	// deliveryMetrics is this queue's RESOLVED delivery-metric handle (see
-	// hotCacheDeliveryMetrics). It is resolved ONCE, so the delivery hot path
+	// deliveryMetrics is this queue's resolved delivery-metric handle (see
+	// hotCacheDeliveryMetrics). It is resolved once, so the delivery hot path
 	// never hashes the Prometheus label vector per message. nil when no
 	// collector is bound or it cannot resolve; the path then falls back to the
 	// three RecordHotCacheDelivery* methods.
 	//
-	// It is an ATOMIC because SetMetrics may bind a collector after this queue
+	// It is an atomic because SetMetrics may bind a collector after this queue
 	// already exists and re-resolve it, concurrently with deliveries.
 	deliveryMetrics atomic.Pointer[hotCacheDeliveryMetrics]
 }
@@ -243,14 +243,14 @@ func NewStorageEngineWithDataDir(dataDir string) (*StorageEngine, error) {
 
 func WALConfigFromEngine(ec interfaces.EngineConfig) WALConfig {
 	cfg := DefaultWALConfig()
-	// Unconditional copy is safe: both zero values mean fsync ON (durable) and
-	// CRC ON (safe).
+	// Unconditional copy is safe: both zero values mean fsync on (durable) and
+	// CRC on (safe).
 	cfg.SyncDisabled = ec.WALSyncDisabled
 	cfg.CRCDisabled = ec.WALCRCDisabled
 	cfg.UnsafeRecovery = ec.UnsafeRecovery
 	// ConfirmSync: the zero value (walConfirmBarrier) is the default, so any
-	// value other than the explicit "force_flush" — including the empty string
-	// of a zero-value EngineConfig{} — keeps the barrier. This mirrors the
+	// value other than the explicit "force_flush", including the empty string
+	// of a zero-value EngineConfig{}, keeps the barrier. This mirrors the
 	// zero-value-means-safe contract of the fields above.
 	if ec.CrashModel == interfaces.CrashModelForceFlush {
 		cfg.ConfirmSync = walConfirmForceFlush
@@ -276,7 +276,7 @@ func WALConfigFromEngine(ec interfaces.EngineConfig) WALConfig {
 	if ec.SharedBodyMaxPinAgeMS > 0 {
 		cfg.SharedBodyMaxPinAge = time.Duration(ec.SharedBodyMaxPinAgeMS) * time.Millisecond
 	}
-	// Only a POSITIVE engine value overrides the default: 0 would mean
+	// Only a positive engine value overrides the default: 0 would mean
 	// "compact as soon as anything is dead", which is not what an unset
 	// engine threshold means.
 	if ec.CompactionThreshold > 0 {
@@ -308,21 +308,18 @@ func SegmentConfigFromEngine(ec interfaces.EngineConfig) SegmentConfig {
 }
 
 func NewStorageEngineWithConfig(dataDir string, engineCfg interfaces.EngineConfig) (*StorageEngine, error) {
-	// review-4 N-4. Every recovery fault names its artifact by path, and the
-	// refusal message instructs the operator to "move the listed files OUT OF
-	// THE DIRECTORY" — advice that is only actionable if the path is absolute.
-	// The tests asserted filepath.IsAbs and passed because t.TempDir() is
-	// absolute; there was no filepath.Abs anywhere in production code, and
-	// config.DefaultConfig() ships Storage.Path: "./data". So at SHIPPED
-	// DEFAULTS every artifact in a refusal message was relative to whatever
-	// directory the process happened to start in. Absolutised ONCE, here, at the
-	// single point every tier's dataDir flows from (canon rule 12).
+	// Every recovery fault names its artifact by path, and the refusal message
+	// instructs the operator to "move the listed files out of the directory",
+	// advice that is only actionable if the path is absolute. The shipped
+	// default is config.DefaultConfig() Storage.Path: "./data", so without
+	// absolutising, every artifact in a refusal message would be relative to
+	// whatever directory the process happened to start in. Absolutised once,
+	// here, at the single point every tier's dataDir flows from.
 	//
-	// A failure here is REPORTED, not swallowed. filepath.Abs fails only when
-	// the process has no working directory (its cwd was removed), and the old
-	// no-else form fell back silently to the relative path — reinstating, in
-	// the one place that fixes it, exactly the condition the paragraph above
-	// says makes every refusal message unactionable (review-5 MINOR-10).
+	// A failure here is reported, not swallowed. filepath.Abs fails only when
+	// the process has no working directory (its cwd was removed), and falling
+	// back silently to the relative path would reinstate, in the one place that
+	// fixes it, exactly the condition described above.
 	abs, aerr := filepath.Abs(dataDir)
 	if aerr != nil {
 		return nil, fmt.Errorf("the storage data directory %q could not be resolved to an absolute path, "+
@@ -332,12 +329,12 @@ func NewStorageEngineWithConfig(dataDir string, engineCfg interfaces.EngineConfi
 
 	hotCacheQueueBytes := engineCfg.HotCacheQueueBytes
 	if hotCacheQueueBytes <= 0 {
-		// The shipped default. The per-queue ready set must not be SMALLER
-		// than the 52,428-message ring it replaces: an LRU evicts the OLDEST
+		// The shipped default. The per-queue ready set must not be smaller
+		// than the 52,428-message ring it replaces: an LRU evicts the oldest
 		// entry, which is exactly a FIFO consumer's next target, so a
 		// too-small ready set turns nearly every read into a cold read.
 		//
-		// THIS IS THE EFFECTIVE VALUE the configuration validation compares
+		// This is the effective value the configuration validation compares
 		// the global budget against, so the two live in one place.
 		hotCacheQueueBytes = DefaultHotCacheQueueBytes
 	}
@@ -374,22 +371,22 @@ func NewStorageEngineWithConfig(dataDir string, engineCfg interfaces.EngineConfi
 }
 
 // hotCachePaceExemptsPendingDurable reports whether the hot cache exempts
-// NOT-YET-DURABLE bodies (up to queueBytes/8) from the pace budget.
+// not-yet-durable bodies (up to queueBytes/8) from the pace budget.
 //
-// IT IS TRUE ONLY IN THE BARRIER CONFIGURATION: the exemption exists because in
+// It is true only in the barrier configuration: the exemption exists because in
 // that mode a body whose covering fence has not returned occupies budget that
-// the deliverable backlog needs. With storage.fsync DISABLED there is no
-// barrier and every admitted body is durable at once, so the exemption is OFF
-// and the charging is byte-identical to before. Under crash_model: force_flush
-// it is OFF too -- the pace gate is not wired there at all (the full-flush
-// makes batch size the limiter), and the charging must stay unchanged.
+// the deliverable backlog needs. With storage.fsync disabled there is no
+// barrier and every admitted body is durable at once, so the exemption is off
+// and the charging is unchanged. Under crash_model: force_flush it is off
+// too: the pace gate is not wired there at all (the full-flush makes batch
+// size the limiter), and the charging must stay unchanged.
 func hotCachePaceExemptsPendingDurable(walCfg WALConfig, ec interfaces.EngineConfig) bool {
 	return !walCfg.SyncDisabled && ec.CrashModel != interfaces.CrashModelForceFlush
 }
 
 func (ds *StorageEngine) SetMetrics(metrics StorageMetrics) {
 	ds.metrics = metrics
-	// A collector bound AFTER queues already exist must take effect for them:
+	// A collector bound after queues already exist must take effect for them:
 	// re-resolve every existing queue's delivery-metric handle so its hot path
 	// stops using the fallback (or the previous collector's counters).
 	ds.queues.Range(func(_, v any) bool {
@@ -405,19 +402,19 @@ func (ds *StorageEngine) SetMetrics(metrics StorageMetrics) {
 }
 
 // HotCachePaceGate returns the publisher backpressure gate the broker arms to
-// pace a producer to this queue's hot-cache BYTE budget, or nil when the queue
+// pace a producer to this queue's hot-cache byte budget, or nil when the queue
 // has room for one more message the size of m.
 //
-// IT IS THE D-B CREDIT SIGNAL (Task 2). The returned gate reports
+// This is the publisher's credit signal. The returned gate reports
 // AtHighWaterMark while the queue's resident bytes plus this message's charge
 // exceed the per-queue budget; the broker's reader then stops pulling the
 // producer's publishes off the socket (TCP backpressure) until an
 // acknowledgement frees the room, keeping the backlog inside the hot cache so
 // the delivered head is served from memory rather than by a cold WAL pread.
 //
-// A message that is LARGER than the whole per-queue budget can never be
+// A message that is larger than the whole per-queue budget can never be
 // admitted (the documented "oversized durable publish succeeds disk-only"
-// path); such a message must NOT arm a gate, because that gate would never
+// path); such a message must not arm a gate, because that gate would never
 // clear and the producer would park forever.
 func (ds *StorageEngine) HotCachePaceGate(queue string, m *protocol.Message) protocol.DepthGate {
 	if ds.hot == nil || m == nil {
@@ -443,7 +440,7 @@ func (ds *StorageEngine) HotCacheResidentBytes(queue string) int64 {
 }
 
 // WALBookkeepingStats exposes the WAL tier's in-memory bookkeeping for the
-// telemetry scrape (WS-MEMORY-CUT §8). Diagnostic only; never gated. Returns
+// telemetry scrape. Diagnostic only; never gated. Returns
 // zeroes when the WAL tier is not built.
 func (ds *StorageEngine) WALBookkeepingStats() (inventoryRecords, indexCopies int, drained uint64) {
 	if ds.wal == nil {
@@ -476,7 +473,7 @@ func (ds *StorageEngine) getOrCreateQueueHot(queueName string) *QueueHot {
 		ack:  NewAckCursor(),
 	}
 	if ds.metrics != nil {
-		// Resolve this queue's delivery-metric series ONCE, here, so the
+		// Resolve this queue's delivery-metric series once, here, so the
 		// delivery hot path never hashes the label vector per message.
 		ring.resolveDeliveryMetrics(ds.metrics)
 	}
@@ -524,21 +521,21 @@ func (ds *StorageEngine) StoreMessage(queueName string, message *protocol.Messag
 
 // StoreMessageAsync durably writes before making the message visible.
 //
-// THE BODY IS ADMITTED TO THE HOT CACHE AT THE WRITE, NOT AT THE COMPLETION.
-// The hot cache is a RAM HOLDER, not the visibility gate: the moment the WAL
+// The body is admitted to the hot cache at the write, not at the completion.
+// The hot cache is a RAM holder, not the visibility gate: the moment the WAL
 // write returns, the record's bytes are in the file and are re-readable by
 // this process, so the cache can take the body for delivery.
 //
-// THE ADMITTED ENTRY IS NOT YET DURABLE. The record's covering fdatasync has
-// NOT returned at the write, so the entry is admitted NOT-DURABLE: it is
+// The admitted entry is not yet durable. The record's covering fdatasync has
+// not returned at the write, so the entry is admitted not-durable: it is
 // backed (the body is in the file) but it must not be served, counted or
-// listed, exactly like a message that is not in the WAL yet. The DURABILITY
-// POINT is the completion (after the fdatasync): it marks the entry durable,
-// and only then does the queue DEPTH — the gate every consumer's claim goes
-// through — advance. So a consumer is never handed a message that is not yet
+// listed, exactly like a message that is not in the WAL yet. The durability
+// point is the completion (after the fdatasync): it marks the entry durable,
+// and only then does the queue depth (the gate every consumer's claim goes
+// through) advance. So a consumer is never handed a message that is not yet
 // durable.
 //
-// A record whose fdatasync FAILS is not durable: the completion removes the
+// A record whose fdatasync fails is not durable: the completion removes the
 // cache entry the write admitted, so a non-durable message is never
 // delivered from RAM.
 //
@@ -555,14 +552,14 @@ func (ds *StorageEngine) StoreMessageAsync(queueName string, message *protocol.M
 	// order, so the handoff needs no synchronization.
 	//
 	// entry is the hot-cache entry the write admitted. The completion marks
-	// IT durable, which takes no lock (the flag is an atomic): the
+	// it durable, which takes no lock (the flag is an atomic): the
 	// committer goroutine is the broker's serialisation point for every
 	// publish, and a second queue-lock acquisition there would contend with
 	// the consumers' delivery and acknowledgement paths.
 	var entry *hotCacheEntry
 	admitted := false
 	ds.wal.WriteAsyncObserved(queueName, message, tag, func() {
-		// NOT YET DURABLE: the record's bytes are in the file, but the
+		// Not yet durable: the record's bytes are in the file, but the
 		// covering fdatasync has not returned. The entry is backed (the body
 		// is re-readable from the file) but it must not be served until the
 		// completion marks it durable.
@@ -575,14 +572,14 @@ func (ds *StorageEngine) StoreMessageAsync(queueName string, message *protocol.M
 	}, func(err error) {
 		if err == nil {
 			if admitted {
-				// THE DURABILITY POINT: the covering fdatasync returned.
+				// The durability point: the covering fdatasync returned.
 				// The entry becomes servable, and only now does the queue
 				// depth advance.
 				ds.hot.MarkDurableEntry(entry)
 				queue.ack.OnPublish(tag)
 			}
 		} else {
-			// The record is NOT durable: the body must not stay in the hot
+			// The record is not durable: the body must not stay in the hot
 			// cache, or a consumer could be handed a message the broker
 			// never made durable.
 			ds.hot.Delete(queueName, tag)
@@ -625,19 +622,18 @@ func (ds *StorageEngine) StoreSharedAsync(subs []interfaces.SharedDurableSub) er
 	return ds.wal.WriteSharedAsync(walSubs, body, uint32(len(walSubs)))
 }
 
-// GetMessage reads a message WITHOUT admitting it into the hot cache.
+// GetMessage reads a message without admitting it into the hot cache.
 //
-// IT IS A PEEK. The hot cache holds PUBLISHED messages, and
+// It is a peek. The hot cache holds published messages, and
 // GetQueueMessages / GetQueueMessageCount are hot-resident operations over
-// exactly that set (WI3: "Range/count methods remain hot-resident operations
-// AS TODAY" — the legacy ring only ever held published records). A read that
-// admitted what it read would turn a READ into a PUBLISH as far as the count
+// exactly that set (the legacy ring only ever held published records). A read
+// that admitted what it read would turn a read into a publish as far as the count
 // was concerned: the TTL reaper probes every ready tag on every sweep
 // (broker/queue_reaper.go, reapTTLSweep), and each probe would insert a
 // durable record into the cache and inflate the count it then reports.
 //
-// The delivery path uses GetMessageForDelivery, which DOES admit what it
-// read (the write-through admission is attributable to a CONSUMER DELIVERY,
+// The delivery path uses GetMessageForDelivery, which does admit what it
+// read (the write-through admission is attributable to a consumer delivery,
 // not to a probe).
 //
 // The acknowledgement re-check is unaffected by the missing admission: it
@@ -666,38 +662,38 @@ func (ds *StorageEngine) GetMessage(queueName string, deliveryTag uint64) (*prot
 	return msg, err
 }
 
-// GetMessageForDelivery reads a message for a CONSUMER DELIVERY and admits
+// GetMessageForDelivery reads a message for a consumer delivery and admits
 // what it read into the hot cache (the write-through admission).
 //
-// THE ADMISSION IS ATTRIBUTABLE TO A DELIVERY. A read that is not a delivery
+// The admission is attributable to a delivery. A read that is not a delivery
 // (a probe, a peek, an existence check) must not admit: the hot cache's
 // budget is spent on the working set the consumers are actually reading, and
 // the reported message count must not count a message that no consumer asked
 // for. The non-delivery reads use GetMessage, which does not admit.
 //
-// THE ADMISSION IS ATOMIC WITH THE ACKNOWLEDGEMENT. The reader takes the
+// The admission is atomic with the acknowledgement. The reader takes the
 // same per-tag shard lock the acknowledgement paths take
 // (coldRemovalShards), and holds it across
 //
 //	(acknowledgement re-check + admission)
 //
 // so an acknowledgement that lands while the reader is between its read and
-// its admission can never leave an ACKNOWLEDGED tag resident in the hot
+// its admission can never leave an acknowledged tag resident in the hot
 // cache (see the ack paths: DeleteMessage and DeleteMessageIfPresentDetailed).
 //
-// NO LOCK IS HELD ACROSS THE COLD READ: the disk read happens first, and the
+// No lock is held across the cold read: the disk read happens first, and the
 // shard lock is taken only for the (check + admit).
 //
-// THE ADMISSION IS ALSO GUARDED AGAINST THE RANGE REMOVALS (the range purge
-// and the queue deletion). Those settle a BAND of tags in the COLD tiers and
-// they do NOT take the per-tag shard lock — they cannot, they settle many
-// tags at once — so a reader parked between its cold read and its admission
-// could re-admit a tag the range removal had just settled.
+// The admission is also guarded against the range removals (the range purge
+// and the queue deletion). Those settle a band of tags in the cold tiers and
+// they do not take the per-tag shard lock (they settle many tags at once), so
+// a reader parked between its cold read and its admission could re-admit a
+// tag the range removal had just settled.
 //
-// So the reader CAPTURES the queue's incarnation (its QueueHot handle) and
-// the hot cache's ADMISSION EPOCH immediately before the cold read, and the
-// admission validates BOTH under the queue's own lock (see
-// putBestEffortIfCurrent). A reader whose capture is stale admits NOTHING:
+// So the reader captures the queue's incarnation (its QueueHot handle) and
+// the hot cache's admission epoch immediately before the cold read, and the
+// admission validates both under the queue's own lock (see
+// putBestEffortIfCurrent). A reader whose capture is stale admits nothing:
 // a settled message cannot come back to the hot cache, be counted by the
 // queue's reported message count, or be served from there again.
 func (ds *StorageEngine) GetMessageForDelivery(queueName string, deliveryTag uint64) (*protocol.Message, error) {
@@ -713,8 +709,8 @@ func (ds *StorageEngine) GetMessageForDelivery(queueName string, deliveryTag uin
 		return nil, interfaces.ErrMessageNotFound
 	}
 
-	// THE CAPTURE. The queue's incarnation and the hot cache's admission
-	// epoch are captured IMMEDIATELY BEFORE the cold read, so the admission
+	// The capture. The queue's incarnation and the hot cache's admission
+	// epoch are captured immediately before the cold read, so the admission
 	// that follows the read can tell whether the queue was swept or purged
 	// while the read was in flight.
 	//
@@ -727,7 +723,7 @@ func (ds *StorageEngine) GetMessageForDelivery(queueName string, deliveryTag uin
 	}
 	capturedEpoch, hotQueue := ds.hot.captureAdmission(queueName)
 
-	// THE COLD READ. No lock is held across it. This is a DELIVERY, so the
+	// The cold read. No lock is held across it. This is a delivery, so the
 	// positional reads it issues are attributed to the delivery metric.
 	ds.recordHotCacheDeliveryColdRead(captured)
 	msg, err := ds.readColdMessageCounted(captured, deliveryTag, true)
@@ -738,48 +734,48 @@ func (ds *StorageEngine) GetMessageForDelivery(queueName string, deliveryTag uin
 		return nil, err
 	}
 
-	// THE ADMISSION. The per-tag shard lock makes the (acknowledgement
+	// The admission. The per-tag shard lock makes the (acknowledgement
 	// re-check + admission) atomic with respect to the acknowledgement
 	// paths, which take the same lock.
 	mu := &coldRemovalShards[deliveryTag&63]
 	mu.Lock()
 	defer mu.Unlock()
 
-	// The acknowledgement re-check, UNDER THE LOCK: an acknowledgement that
+	// The acknowledgement re-check, under the lock: an acknowledgement that
 	// landed while the cold read was in flight must refuse the message, and
-	// it must NOT be admitted.
+	// it must not be admitted.
 	if ds.wal != nil && ds.wal.IsAcknowledged(queueName, deliveryTag) {
 		return nil, interfaces.ErrMessageNotFound
 	}
 
-	// THE SEAM BETWEEN THE RE-CHECK AND THE ADMISSION. TEST-ONLY observer:
+	// The seam between the re-check and the admission. Test-only observer:
 	// it lets a test force an acknowledgement into exactly this window.
 	//
-	// IT RUNS WHILE THE PER-TAG SHARD LOCK IS HELD, so a hook must not take
+	// It runs while the per-tag shard lock is held, so a hook must not take
 	// that lock itself (it would deadlock); issue the acknowledgement from
 	// another goroutine instead.
 	coldReadAdmissionFire(queueName, deliveryTag)
 
-	// THE ADMISSION IS VALIDATED BEFORE IT RESERVES ANYTHING. The admission
-	// is BEST-EFFORT: it never evicts anything to make room for itself, so
+	// The admission is validated before it reserves anything. The admission
+	// is best-effort: it never evicts anything to make room for itself, so
 	// a full cache simply leaves the message disk-only (the next read is a
 	// cold read again) and nothing else changes.
 	//
-	// It is backed=true: the body is BACKED BY A READABLE COLD COPY IN THE
-	// WAL OR THE SEGMENT TIER, so evicting the entry later is safe (the body
+	// It is backed=true: the body is backed by a readable cold copy in the
+	// WAL or the segment tier, so evicting the entry later is safe (the body
 	// can be read back from the cold tiers). A segment-only cold read is
 	// admitted with backed=true as well, even though its WAL copy may
 	// already have been reclaimed: the segment tier is a cold copy too, and
-	// that is SAFE for the current eviction, readback and acknowledgement
+	// that is safe for the current eviction, readback and acknowledgement
 	// behaviour.
 	//
-	// It is durable=TRUE: the WAL's index is published only after the
+	// It is durable=true: the WAL's index is published only after the
 	// covering fdatasync, so a WAL read can only ever find durable
 	// messages.
 	if err := ds.putBestEffortIfCurrent(queueName, captured, hotQueue, capturedEpoch, msg); err != nil {
-		// AN EPOCH MISMATCH IS NOT AN ERROR THE CALLER SEES: the message was
+		// An epoch mismatch is not an error the caller sees: the message was
 		// read successfully, and the purge that moved the epoch may have been
-		// aimed at a DIFFERENT band, so failing the delivery would be a
+		// aimed at a different band, so failing the delivery would be a
 		// spurious delivery error. The message is returned, unadmitted.
 		if errors.Is(err, errStaleAdmissionEpoch) {
 			return msg, nil
@@ -790,39 +786,39 @@ func (ds *StorageEngine) GetMessageForDelivery(queueName string, deliveryTag uin
 }
 
 // errStaleAdmissionEpoch reports that the hot cache's admission epoch for the
-// queue MOVED between the delivery reader's capture and its admission.
+// queue moved between the delivery reader's capture and its admission.
 //
-// IT IS NOT AN ERROR THE CALLER SEES: the reader returns the message it read
+// It is not an error the caller sees: the reader returns the message it read
 // and admits nothing (see GetMessageForDelivery).
 var errStaleAdmissionEpoch = errors.New("storage: the hot cache's admission epoch moved")
 
 // putBestEffortIfCurrent admits msg into the hot cache for queueName, but
-// ONLY IF the reader's capture is still CURRENT.
+// only if the reader's capture is still current.
 //
-// THE CAPTURE IS (the queue's incarnation, the hot cache's admission epoch).
+// The capture is (the queue's incarnation, the hot cache's admission epoch).
 // The incarnation is the queue's QueueHot handle: the hot cache keys its
-// per-queue state by NAME and never removes it, so a deleted queue's
+// per-queue state by name and never removes it, so a deleted queue's
 // successor inherits the deleted queue's state, and only the handle tells
 // the two apart. The epoch is the hot cache's per-queue admission counter,
 // which the range removals advance (see hotCacheQueue.admissionEpoch).
 //
-// THE VALIDATION AND THE ADMISSION ARE ATOMIC. The queue's lock is held
+// The validation and the admission are atomic. The queue's lock is held
 // across both, so a range removal that starts after the validation waits for
 // the admission and then removes it (that ordering is acceptable and is
 // documented on hotCache.DeleteRange), and a range removal that finished
 // before the validation has already advanced the epoch, so the validation
 // refuses the admission.
 //
-// EVERY VALIDATION HAPPENS BEFORE ANY MUTATION: before the global
+// Every validation happens before any mutation: before the global
 // reservation, before the map/LRU mutation and before the accounting. A
-// refused admission therefore needs NO ROLLBACK.
+// refused admission therefore needs no rollback.
 //
-// THE OUTCOMES:
+// The outcomes:
 //
-//   - the epoch moved (errStaleAdmissionEpoch): the message is NOT admitted
-//     and the caller returns it to its caller WITHOUT an error — the purge
+//   - the epoch moved (errStaleAdmissionEpoch): the message is not admitted
+//     and the caller returns it to its caller without an error (the purge
 //     may have been aimed at a different band, and failing the delivery
-//     would be a spurious delivery error;
+//     would be a spurious delivery error);
 //   - the incarnation moved, or the queue is closed
 //     (interfaces.ErrQueueNotFound): the queue is gone (or is a different
 //     incarnation), so the delivery fails and nothing is admitted.
@@ -831,7 +827,7 @@ func (ds *StorageEngine) putBestEffortIfCurrent(queueName string, captured *Queu
 		return nil
 	}
 
-	// THE CHARGE IS COMPUTED OUTSIDE THE LOCK: it walks the message's
+	// The charge is computed outside the lock: it walks the message's
 	// headers, and it does not depend on the cache's state.
 	charge := cacheCharge(queueName, msg)
 
@@ -839,15 +835,15 @@ func (ds *StorageEngine) putBestEffortIfCurrent(queueName string, captured *Queu
 	defer q.mu.Unlock()
 	hotCacheQueueLockFire(q.name)
 
-	// THE INCARNATION CHECK COMES FIRST. A queue that was deleted (and
-	// possibly redeclared) while the read was in flight must NOT deliver the
+	// The incarnation check comes first. A queue that was deleted (and
+	// possibly redeclared) while the read was in flight must not deliver the
 	// old message: the old queue's messages are settled, and the successor
 	// is a different queue.
 	//
-	// IT COMES FIRST BECAUSE A DELETION MOVES BOTH. The deletion advances
-	// the epoch (its DeleteRange) AND replaces the incarnation, so the two
+	// It comes first because a deletion moves both. The deletion advances
+	// the epoch (its DeleteRange) and replaces the incarnation, so the two
 	// checks would both fail and the two outcomes would contradict each
-	// other. The incarnation is the STRONGER statement: the queue is gone,
+	// other. The incarnation is the stronger statement: the queue is gone,
 	// so the delivery fails with ErrQueueNotFound, while a pure purge (the
 	// incarnation is intact) is the epoch mismatch that returns the message
 	// without an error.
@@ -858,24 +854,24 @@ func (ds *StorageEngine) putBestEffortIfCurrent(queueName string, captured *Queu
 		return interfaces.ErrQueueNotFound
 	}
 
-	// THE EPOCH CHECK. A range removal (the range purge, the queue deletion)
+	// The epoch check. A range removal (the range purge, the queue deletion)
 	// advances the epoch under this very lock, so the check and the
 	// admission below are atomic with respect to it.
 	if q.admissionEpoch != epoch {
 		return errStaleAdmissionEpoch
 	}
 
-	// THE ADMISSION. Nothing was reserved and nothing was mutated yet, so a
+	// The admission. Nothing was reserved and nothing was mutated yet, so a
 	// refusal above needs no rollback.
 	ds.hot.putBestEffortLocked(q, queueName, msg, charge, true, true)
 	return nil
 }
 
 // readColdMessageCounted reads a message from the cold tiers (the WAL, then the
-// segment tier). It NEVER admits and it NEVER acknowledges: it is the read half
+// segment tier). It never admits and it never acknowledges: it is the read half
 // of both the peek and the delivery path.
 //
-// countPreads attributes the WAL's positional reads to the DELIVERY metric. It
+// countPreads attributes the WAL's positional reads to the delivery metric. It
 // is true only on the delivery path: the peek (GetMessage) is used by the TTL
 // reaper's per-tag probes, and counting those would inflate preads per
 // delivered message with reads no consumer asked for.
@@ -918,14 +914,14 @@ func (ds *StorageEngine) readColdMessageCounted(queue *QueueHot, deliveryTag uin
 // DeleteMessage removes a message from the hot cache and acknowledges it in
 // the cold tiers.
 //
-// IT TAKES THE PER-TAG SHARD LOCK, so the (hot-cache removal + cold-tier
-// acknowledgement) is ATOMIC with respect to the delivery reader's
+// It takes the per-tag shard lock, so the (hot-cache removal + cold-tier
+// acknowledgement) is atomic with respect to the delivery reader's
 // (acknowledgement re-check + admission). Without it, an acknowledgement
 // could land between the reader's re-check and its admission, and the
-// reader would admit an ALREADY-ACKNOWLEDGED tag into the hot cache: it
+// reader would admit an already-acknowledged tag into the hot cache: it
 // would then be served from there, counted by the queue's message count,
-// and its later removal would report a win — decrementing the queue depth a
-// SECOND time for one message.
+// and its later removal would report a win, decrementing the queue depth a
+// second time for one message.
 //
 // It never holds a WAL/segment lock while taking the shard lock, and it is
 // never called with the shard lock already held (see
@@ -940,8 +936,8 @@ func (ds *StorageEngine) DeleteMessage(queueName string, deliveryTag uint64) err
 	defer mu.Unlock()
 
 	// TakeResident, not Get: a settlement must find an entry that is resident
-	// even when it is not yet durable. It probes and removes in ONE critical
-	// section and does NOT promote the doomed entry in the LRU.
+	// even when it is not yet durable. It probes and removes in one critical
+	// section and does not promote the doomed entry in the LRU.
 	msg, backed, foundHot := ds.hot.TakeResident(queueName, deliveryTag)
 	if !foundHot || msg.DeliveryMode == 2 || backed {
 		ds.ackColdTiers(queueName, deliveryTag)
@@ -949,9 +945,9 @@ func (ds *StorageEngine) DeleteMessage(queueName string, deliveryTag uint64) err
 	return nil
 }
 
-// DeleteMessageIfPresent removes a message and reports whether THIS call won
-// the hot-cache removal — hotCache.Delete's unique-winner result only (the
-// legacy resident-only contract). New callers that account queue depth MUST use
+// DeleteMessageIfPresent removes a message and reports whether this call won
+// the hot-cache removal (hotCache.Delete's unique-winner result only, the
+// legacy resident-only contract). New callers that account queue depth must use
 // DeleteMessageIfPresentDetailed: a spilled (WAL/segment-only) tag wins its
 // removal through the detailed cold path but reports false here.
 func (ds *StorageEngine) DeleteMessageIfPresent(queueName string, deliveryTag uint64) (bool, error) {
@@ -960,8 +956,8 @@ func (ds *StorageEngine) DeleteMessageIfPresent(queueName string, deliveryTag ui
 }
 
 // coldRemovalShards serialises the per-tag removal and admission so that
-// concurrent removers of the same tag — hot-resident OR cold — observe
-// exactly one winner, AND so that an acknowledgement can never race an
+// concurrent removers of the same tag, hot-resident or cold, observe
+// exactly one winner, and so that an acknowledgement can never race an
 // admission into the hot cache.
 //
 // It is taken by:
@@ -981,7 +977,7 @@ func (ds *StorageEngine) DeleteMessageIfPresent(queueName string, deliveryTag ui
 var coldRemovalShards [64]sync.Mutex
 
 // DeleteMessageIfPresentDetailed removes a ready message and reports whether
-// THIS call is the unique remover of a message that was actually present.
+// this call is the unique remover of a message that was actually present.
 //
 //	removed=true,  wasResident=true : won the hot-cache delete
 //	removed=false, wasResident=true : lost the hot-cache delete to a concurrent remover
@@ -1012,7 +1008,7 @@ func (ds *StorageEngine) DeleteMessageIfPresentDetailed(queueName string, delive
 	if ds.wal != nil && ds.wal.IsAcknowledged(queueName, deliveryTag) {
 		return false, false, nil
 	}
-	// The cold read: GetMessage is a PEEK, so it does not admit anything —
+	// The cold read: GetMessage is a peek, so it does not admit anything;
 	// this path settles the message itself.
 	m, gerr := ds.GetMessage(queueName, deliveryTag)
 	if gerr != nil || m == nil {
@@ -1099,20 +1095,20 @@ func (ds *StorageEngine) GetQueueMessageCount(queueName string) (int, error) {
 // delivery tag once, even when it has multiple physical copies or resides in
 // more than one tier. Caller has verified that the queue exists.
 //
-// IT INVALIDATES THE IN-FLIGHT DELIVERIES OF THE BAND. The purge settles a
-// BAND of tags in the cold tiers, and it does not take the per-tag shard
+// It invalidates the in-flight deliveries of the band. The purge settles a
+// band of tags in the cold tiers, and it does not take the per-tag shard
 // lock, so a delivery reader that is between its cold read and its admission
 // could re-admit a tag the purge has just settled. The queue's admission
-// epoch is advanced FIRST — before the cold tiers are settled — so such a
+// epoch is advanced first, before the cold tiers are settled, so such a
 // reader is refused, and the hot tier's DeleteRange advances it again when
 // it removes the band's entries.
 func (ds *StorageEngine) purgeQueueRange(queueName string, minTag, maxTag uint64) int {
 	if minTag > maxTag {
 		return 0
 	}
-	// THE EPOCH IS ADVANCED BEFORE THE COLD TIERS ARE SETTLED, so a reader
+	// The epoch is advanced before the cold tiers are settled, so a reader
 	// that captured it before this purge cannot admit a tag this purge is
-	// about to settle — not even in the window between the cold-tier
+	// about to settle, not even in the window between the cold-tier
 	// settlement and the hot tier's DeleteRange below.
 	ds.hot.bumpAdmissionEpoch(queueName)
 	unique := make(map[uint64]struct{})
@@ -1126,7 +1122,7 @@ func (ds *StorageEngine) purgeQueueRange(queueName string, minTag, maxTag uint64
 			unique[tag] = struct{}{}
 		}
 	}
-	// The hot tier is settled by the ENTRY'S OWNED TAG. The message the cache
+	// The hot tier is settled by the entry's owned tag. The message the cache
 	// hands out is the live pointer, so its DeliveryTag field can be mutated
 	// after admission; settling by that field would delete the wrong key and
 	// report the wrong tag set.
@@ -1238,12 +1234,11 @@ func (ds *StorageEngine) DeleteQueue(name string) error {
 
 // ListQueues enumerates persisted queue metadata records.
 //
-// Its errors are CLASSIFIED HERE, at the site that knows both the semantics and
-// the absolute path (review-3 H-3). broker.initOrdinalAllocator used to build
-// the fault itself and could only name the artifact `metadata/queues` — a
-// RELATIVE path, in a refusal message an operator with several brokers has to
-// act on. RecoveryFault.Artifact's own doc requires an absolute path when a
-// file is involved.
+// Its errors are classified here, at the site that knows both the semantics and
+// the absolute path. A fault that named the artifact `metadata/queues`, a
+// relative path, would be hard for an operator with several brokers to act on
+// in a refusal message. RecoveryFault.Artifact's own doc requires an absolute
+// path when a file is involved.
 func (ds *StorageEngine) ListQueues() ([]*protocol.Queue, error) {
 	queuesDir := filepath.Join(ds.dataDir, MetadataDir, QueuesDir)
 	if ds.metadataStore == nil {
@@ -1290,7 +1285,7 @@ func (ds *StorageEngine) GetQueueBindings(queueName string) ([]*interfaces.Queue
 	return ds.metadataStore.GetQueueBindings(queueName)
 }
 
-// SnapshotBindings forwards to the metadata store (BOB-4).
+// SnapshotBindings forwards to the metadata store.
 func (ds *StorageEngine) SnapshotBindings() ([]*interfaces.QueueBinding, []*interfaces.ExchangeBinding, error) {
 	if ds.metadataStore == nil {
 		return nil, nil, fmt.Errorf("metadata store not initialized")
@@ -1328,11 +1323,11 @@ func (ds *StorageEngine) GetExchangeBindingsFrom(source string) ([]*interfaces.E
 
 // SetLogger wires a structured logger into the storage tiers' cold paths.
 //
-// Before this existed the storage package had NO logger, so three durability
+// Before this existed the storage package had no logger, so three durability
 // conditions were completely invisible: a checkpoint that could not run (the
-// queue's WAL then grows every 5 minutes forever — review-4 B-2), a segment
-// withdrawn from compaction (review-4 B-4), and a segment fault discovered on
-// the write path rather than at boot (review-4 N-7). nil disables logging.
+// queue's WAL then grows every 5 minutes forever), a segment
+// withdrawn from compaction, and a segment fault discovered on
+// the write path rather than at boot. nil disables logging.
 func (ds *StorageEngine) SetLogger(l interfaces.Logger) {
 	if ds.wal != nil {
 		ds.wal.SetLogger(l)
@@ -1624,11 +1619,11 @@ func (ds *StorageEngine) RepairCorruption(autoRepair bool) (*protocol.RecoverySt
 }
 
 // GetRecoverableMessages returns everything recovery should consider, together
-// with a CLASSIFIED fault (interfaces.RecoveryOutcome) describing anything that
+// with a classified fault (interfaces.RecoveryOutcome) describing anything that
 // went wrong reading it.
 //
 // It returns partial data alongside a non-fatal fault deliberately: a torn tail
-// or one quarantined file must not cost the caller the records it DID read, and
+// or one quarantined file must not cost the caller the records it did read, and
 // the boot decision belongs to the caller, not here. A fatal fault means the
 // map cannot be trusted as an inventory of the directory.
 func (ds *StorageEngine) GetRecoverableMessages() (map[string][]*protocol.Message, error) {
@@ -1636,20 +1631,19 @@ func (ds *StorageEngine) GetRecoverableMessages() (map[string][]*protocol.Messag
 	var faults []error
 
 	if ds.wal != nil {
-		// PARTIAL DATA IS KEPT EVEN WHEN THE FAULT IS FATAL. RecoverFromWAL
+		// Partial data is kept even when the fault is fatal. RecoverFromWAL
 		// confines a fatal fault to the file that produced it and scans the
 		// rest of the directory anyway, so what comes back is the complete
-		// inventory of everything that COULD be read. Discarding it here — the
-		// previous behaviour — is half of review-3's B-1: five healthy 59 MB
-		// files' worth of confirmed durable messages were thrown away because
-		// a sixth file had one flipped bit.
+		// inventory of everything that could be read. Discarding it here would
+		// throw away, say, five healthy 59 MB files' worth of confirmed
+		// durable messages because a sixth file had one flipped bit.
 		recoveredMessages, err := ds.wal.RecoverFromWAL()
 		if err != nil {
 			faults = append(faults, err)
 		}
 
-		// walKeys is the WAL's recovery inventory keyed EXPLICITLY by
-		// RecoveryMessage.Offset — the same key segments use (C8), rather than
+		// walKeys is the WAL's recovery inventory keyed explicitly by
+		// RecoveryMessage.Offset, the same key segments use, rather than
 		// the reconstructed DeliveryTag (the two are equal today; this makes
 		// the key the deliberate one).
 		walKeys := make(map[string]map[uint64]bool)
@@ -1665,22 +1659,21 @@ func (ds *StorageEngine) GetRecoverableMessages() (map[string][]*protocol.Messag
 		}
 
 		if ds.segments != nil {
-			// STEP 4 SLOT. RecoverFromSegments cannot currently return a non-nil
+			// Segment slot. RecoverFromSegments cannot currently return a non-nil
 			// error (it swallows its own ReadDir failure and every per-segment
-			// read error), so this branch is unreachable today. Step 4 makes the
-			// segment tier authoritative — performCheckpoint unlinks the source WAL
-			// file, so the segment becomes the only copy — and its error
-			// classification lands HERE, in exactly this shape: a segment fault is
-			// constructed with interfaces.FatalFault/DegradedFault at the site that
-			// knows the semantics and appended to `faults`. Nothing above or below
-			// needs restructuring; the outcome type, the join, the refusal message
+			// read error), so this branch is unreachable today. Once the
+			// segment tier is authoritative, its error classification lands
+			// here, in exactly this shape: a segment fault is constructed with
+			// interfaces.FatalFault/DegradedFault at the site that knows the
+			// semantics and appended to `faults`. Nothing above or below needs
+			// restructuring; the outcome type, the join, the refusal message
 			// and the --unsafe-recovery gate are all tier-agnostic.
 			//
-			// STEP 3-FIX CHANGED THIS SLOT'S CONTRACT, and Step 4 must honour it:
-			// a fatal fault no longer returns early and no longer discards the map.
-			// RecoverFromSegments must therefore confine a fatal segment fault to
-			// the segment file that produced it — quarantine it, keep scanning, and
-			// return everything else — exactly as RecoverFromWAL now does.
+			// This slot's contract: a fatal fault neither returns early nor
+			// discards the map. RecoverFromSegments must therefore confine a
+			// fatal segment fault to the segment file that produced it,
+			// quarantine it, keep scanning, and return everything else, exactly
+			// as RecoverFromWAL does.
 			segmentMessages, err := ds.segments.RecoverFromSegments()
 			if err != nil {
 				faults = append(faults, err)
@@ -1725,11 +1718,11 @@ func (ds *StorageEngine) MarkRecoveryComplete(stats *protocol.RecoveryStats) err
 	return nil
 }
 
-// ExecuteAtomic runs operations as one all-or-nothing unit (SQ-8).
+// ExecuteAtomic runs operations as one all-or-nothing unit.
 //
-// The callback is handed a staging storage view that BUFFERS every StoreMessage
+// The callback is handed a staging storage view that buffers every StoreMessage
 // (publish) and DeleteMessage (settlement) rather than applying it. If the
-// callback returns an error, the buffer is dropped and nothing is applied — no
+// callback returns an error, the buffer is dropped and nothing is applied: no
 // partial publishes land in a queue, no partial settlements take effect. If the
 // callback succeeds, the buffered set is committed atomically: durable publishes
 // are written to the WAL bracketed by transaction-boundary markers with a single

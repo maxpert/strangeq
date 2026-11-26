@@ -20,11 +20,16 @@ import (
 
 func openPrototypeProcessNode(t *testing.T, dir, boot string, create, process bool, syncs *atomic.Int64) *journalGroupNode {
 	t.Helper()
+	return openPrototypeProcessNodeQuota(t, dir, boot, create, process, syncs, 2<<20)
+}
+
+func openPrototypeProcessNodeQuota(t *testing.T, dir, boot string, create, process bool, syncs *atomic.Int64, retained int64) *journalGroupNode {
+	t.Helper()
 	hooks := journalSegmentHooks{processRoots: process, processBootID: boot}
 	if syncs != nil {
 		hooks.syncFile = func(file *os.File) error { syncs.Add(1); return syncJournalFile(file) }
 	}
-	node, err := openSegmentedGroupNode(dir, create, false, 64<<10, 2<<20, nil, hooks)
+	node, err := openSegmentedGroupNode(dir, create, false, 64<<10, retained, nil, hooks)
 	require.NoError(t, err)
 	if process {
 		node.writer.durability = &journalDurability{}
@@ -50,7 +55,7 @@ func copyPrototypeImage(t *testing.T, source string) string {
 	return target
 }
 
-// This first integrated proof uses the real queue Group, routine Group.Snapshot
+// This integrated proof uses the real queue Group, routine Group.Snapshot
 // compaction, real retained body references and one physical volume. Images are
 // captured before either owner close can accidentally certify the live suffix.
 func TestPrototypeDualRootsRecoverLiveSurvivorAndExactPhysicalState(t *testing.T) {
@@ -58,7 +63,12 @@ func TestPrototypeDualRootsRecoverLiveSurvivorAndExactPhysicalState(t *testing.T
 	defer cancel()
 	dir := t.TempDir()
 	var syncs atomic.Int64
-	node := openPrototypeProcessNode(t, dir, "kernel-A", true, true, &syncs)
+	// A quota below the 64 MiB alarm reserve has a clear line of zero, so
+	// every writer pass is pressured and certifies the roots once per
+	// pressureSealInterval. A slow run then counts those syncs. Keep usage far
+	// below the alarm band so this proof sees only normal rolling.
+	node := openPrototypeProcessNodeQuota(t, dir, "kernel-A", true, true, &syncs, 1<<30)
+	output := node.writer.file.(*journalSegmentOutput)
 	group := openTestJournalGroup(t, node, Config{ID: 1, GroupID: 11, Dir: filepath.Join(dir, "group"), Peers: []uint64{1}, Machine: &clusterqueue.Machine{}, TickInterval: -1, DeferJournalCommit: true, ProcessDurability: true, SnapshotBytes: 1 << 30})
 	require.NoError(t, group.Campaign(ctx))
 	apply := func(command clusterqueue.QueueCommand) clusterqueue.QueueResponse {
@@ -109,6 +119,7 @@ func TestPrototypeDualRootsRecoverLiveSurvivorAndExactPhysicalState(t *testing.T
 		storage.mu.RUnlock()
 	}
 	require.NoError(t, waitTestLocalWrites(ctx, group))
+	require.Zero(t, output.pressurePasses.Load(), "the proof needs an unpressured quota")
 	require.Equal(t, before, syncs.Load(), "normal process rolling and Group compaction cannot fence disposable bodies")
 	require.FileExists(t, filepath.Join(dir, oldSnapshot), "previous physical snapshot must survive live compaction")
 	for _, extent := range physicalManifest.extents {

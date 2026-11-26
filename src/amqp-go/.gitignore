@@ -11,6 +11,7 @@
 /amqp-go
 /amqp-server
 /benchgate
+/perftest
 /dist
 /bin
 /benchmark/benchmark
@@ -46,8 +47,9 @@ logs/
 
 # Test coverage
 coverage.out
-cover.htmltest-data/
+cover.html
+test-data/
 
 # Perf-gate scratch output (bench-gate/bench-baseline-refresh intermediate
-# results; only testdata/bench-baseline.txt is committed — see Makefile).
+# results; only testdata/bench-baseline.txt is committed; see Makefile).
 /build/

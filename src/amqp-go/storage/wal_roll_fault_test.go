@@ -13,13 +13,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// WS-C C3: rollFile used to close the current write handle BEFORE opening the
-// next file, and discarded the open error. A failed open left fileNum advanced
-// and currentFile set to a closed handle, so every following Write failed with
-// "file already closed" until restart.
+// rollFile must open the next file before closing the current write handle, and
+// must not discard the open error. Closing first would leave fileNum advanced
+// and currentFile set to a closed handle after a failed open, and every
+// following Write would fail with "file already closed" until restart.
 
 // walRollTestBody keeps record bodies big enough that a 100-byte partial write
-// can never complete a record (used by the C1 fault tests that share this
+// can never complete a record (used by the write-fault tests that share this
 // file's helpers).
 const walRollTestBody = "roll-fault-test-body-padding-padding-padding-padding-padding"
 
@@ -34,7 +34,8 @@ func rollFaultMessage(off uint64, body string) *protocol.Message {
 	}
 }
 
-// TestWAL_RollFile_OpenFails_WritesRecoverAfterRetry (TDD test 14).
+// TestWAL_RollFile_OpenFails_WritesRecoverAfterRetry checks that writes survive a
+// failing roll and the roll succeeds on retry.
 //
 // The open hook returns EMFILE for the first 3 roll attempts, then passes
 // through. Every Write must still return nil (a failed roll never nacks a
@@ -124,11 +125,12 @@ func TestWAL_RollFile_OpenFails_WritesRecoverAfterRetry(t *testing.T) {
 	}
 }
 
-// TestWAL_RollFile_HeaderWriteFails_NoPoisonedStub (TDD test 15).
+// TestWAL_RollFile_HeaderWriteFails_NoPoisonedStub checks that a failed header write
+// leaves no stub file behind.
 //
 // The open hook returns a read-only handle for the first open, so the new
-// file's header write fails with EBADF. The roll must fail WITHOUT leaving a
-// 1–5 byte stub file behind (the "refuse foreign header forever" trap), the
+// file's header write fails with EBADF. The roll must fail without leaving a
+// 1-5 byte stub file behind (the "refuse foreign header forever" trap), the
 // WAL must stay writable on the current file, and the retry must succeed.
 func TestWAL_RollFile_HeaderWriteFails_NoPoisonedStub(t *testing.T) {
 	dir := t.TempDir()
@@ -144,7 +146,7 @@ func TestWAL_RollFile_HeaderWriteFails_NoPoisonedStub(t *testing.T) {
 	var opens atomic.Int32
 	restore := SetWALOpenFileForTest(func(name string, flag int, perm os.FileMode) (*os.File, error) {
 		if opens.Add(1) == 1 && strings.HasPrefix(name, dir) {
-			// Create the real file, then hand back a READ-ONLY handle so the
+			// Create the real file, then hand back a read-only handle so the
 			// header write fails with EBADF.
 			if f, cerr := os.OpenFile(name, flag, perm); cerr == nil {
 				_ = f.Close()
@@ -161,7 +163,7 @@ func TestWAL_RollFile_HeaderWriteFails_NoPoisonedStub(t *testing.T) {
 	require.Error(t, rerr, "the roll must fail when the header write fails")
 
 	// The WAL is untouched and still writable: offset invariant holds and a
-	// write succeeds into the CURRENT (oversized) file.
+	// write succeeds into the current (oversized) file.
 	require.Equal(t, preRoll, sw.fileOffset.Load())
 	require.NoError(t, wm.Write("q", rollFaultMessage(2, walRollTestBody), 2))
 	_, rerr = wm.Read("q", 2)

@@ -22,9 +22,9 @@ func scrapeEnv(t *testing.T, mutate func(*config.AMQPConfig), fn func() ([]byte,
 
 const fakeScrape = "# HELP x Total messages\n# TYPE x_total counter\nx_total 5\n"
 
-// TestMetrics_ServesScrapeTextJSON: telemetry enabled, scrape ok ⇒ 200 with the
-// JSON {text} wrapper, an ETag, no-store, and Vary: Authorization (spec mgmt-07
-// §3).
+// TestMetrics_ServesScrapeTextJSON checks that with telemetry enabled and a
+// successful scrape, the endpoint returns 200 with the JSON {text} wrapper, an
+// ETag, no-store, and Vary: Authorization.
 func TestMetrics_ServesScrapeTextJSON(t *testing.T) {
 	e := scrapeEnv(t, nil, func() ([]byte, error) { return []byte(fakeScrape), nil })
 	rec := e.get("/api/metrics")
@@ -47,8 +47,8 @@ func TestMetrics_ServesScrapeTextJSON(t *testing.T) {
 	}
 }
 
-// TestMetrics_ETag304: replaying the ETag as If-None-Match ⇒ 304, empty body,
-// same validator.
+// TestMetrics_ETag304 checks that replaying the ETag as If-None-Match returns
+// 304 with an empty body and the same validator.
 func TestMetrics_ETag304(t *testing.T) {
 	e := scrapeEnv(t, nil, func() ([]byte, error) { return []byte(fakeScrape), nil })
 	first := e.get("/api/metrics")
@@ -65,9 +65,9 @@ func TestMetrics_ETag304(t *testing.T) {
 	}
 }
 
-// TestMetrics_TelemetryDisabled501: a nil MetricsScrape (telemetry disabled) ⇒
-// 501 not_implemented naming telemetry.enabled, never a fabricated empty matrix
-// (spec §2.2 / R10).
+// TestMetrics_TelemetryDisabled501 checks that a nil MetricsScrape (telemetry
+// disabled) returns 501 not_implemented naming telemetry.enabled, never a
+// fabricated empty matrix.
 func TestMetrics_TelemetryDisabled501(t *testing.T) {
 	e := newEnv(t, false, nil) // no scrape seam → telemetry disabled
 	rec := e.get("/api/metrics")
@@ -81,9 +81,9 @@ func TestMetrics_TelemetryDisabled501(t *testing.T) {
 	}
 }
 
-// TestMetrics_ScrapeError503: a failing scrape ⇒ 503 unavailable with a fixed
-// reason, Retry-After: 1, and the injected error text never reaches the client
-// (spec §2.2).
+// TestMetrics_ScrapeError503 checks that a failing scrape returns 503
+// unavailable with a fixed reason and Retry-After: 1, and that the underlying
+// error text never reaches the client.
 func TestMetrics_ScrapeError503(t *testing.T) {
 	e := scrapeEnv(t, nil, func() ([]byte, error) { return nil, errors.New("boom-secret-detail") })
 	rec := e.get("/api/metrics")
@@ -103,9 +103,9 @@ func TestMetrics_ScrapeError503(t *testing.T) {
 	}
 }
 
-// TestMetrics_ResponseCapHonest: a scrape larger than
-// limits.max_response_bytes ⇒ the standard over-cap 503 envelope, never a
-// silently truncated JSON body (spec §3 / R12).
+// TestMetrics_ResponseCapHonest checks that a scrape larger than
+// limits.max_response_bytes returns the standard over-cap 503 envelope, never a
+// silently truncated JSON body.
 func TestMetrics_ResponseCapHonest(t *testing.T) {
 	big := strings.Repeat("amqp_alpha_total 1\n", 200) // > 64 bytes once wrapped
 	e := scrapeEnv(t, func(cfg *config.AMQPConfig) {
@@ -125,7 +125,8 @@ func TestMetrics_ResponseCapHonest(t *testing.T) {
 	}
 }
 
-// TestMetrics_AuthRequired401: no credential ⇒ 401 with a Basic challenge.
+// TestMetrics_AuthRequired401 checks that a request with no credential gets 401
+// with a Basic challenge.
 func TestMetrics_AuthRequired401(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	// basicEnv does not inject a scrape seam, but the auth gate fires first.
@@ -136,8 +137,8 @@ func TestMetrics_AuthRequired401(t *testing.T) {
 	}
 }
 
-// TestMetrics_RequiresReadTopology403: a user whose tags grant nothing is
-// refused 403 access_refused on the metrics read too (spec §2.2 auth model).
+// TestMetrics_RequiresReadTopology403 checks that a user whose tags grant
+// nothing is refused 403 access_refused on the metrics read too.
 func TestMetrics_RequiresReadTopology403(t *testing.T) {
 	e := inheritEnv(t, `{"users":[{"username":"plain","password_hash":"`+secretHash(t)+`",
 		"tags":[],"vhost_permissions":[{"vhost":"/","permission":{"configure":".*","write":".*","read":".*"}}]}]}`, nil)
@@ -151,10 +152,10 @@ func TestMetrics_RequiresReadTopology403(t *testing.T) {
 	}
 }
 
-// TestMetrics_NotVhostScoped: a principal holding read_topology but NO
-// VHostPermissions entry for "/" still gets 200 from /api/metrics, while an
-// entity route (/api/queues) is 403. Pins that isEntityReadRoute was NOT
-// extended (spec §2.2 / test 10).
+// TestMetrics_NotVhostScoped checks that a principal holding read_topology but
+// NO VHostPermissions entry for "/" still gets 200 from /api/metrics, while an
+// entity route (/api/queues) is 403. Metrics must stay outside
+// isEntityReadRoute.
 func TestMetrics_NotVhostScoped(t *testing.T) {
 	// An inherit-mode user holding "management" (read_topology) and no vhost
 	// permissions.
@@ -172,7 +173,8 @@ func TestMetrics_NotVhostScoped(t *testing.T) {
 	}
 }
 
-// TestMetrics_MethodNotAllowed: any verb but GET ⇒ 405 with Allow: GET.
+// TestMetrics_MethodNotAllowed checks that any verb but GET returns 405 with
+// Allow: GET.
 func TestMetrics_MethodNotAllowed(t *testing.T) {
 	e := scrapeEnv(t, nil, func() ([]byte, error) { return []byte(fakeScrape), nil })
 	rec := e.do(http.MethodPost, "/api/metrics", nil, nil)
@@ -182,8 +184,8 @@ func TestMetrics_MethodNotAllowed(t *testing.T) {
 	}
 }
 
-// TestMetrics_ListedInVersionEndpoints: the route is discoverable from
-// GET /api/strangeq/version (which needs a real broker for its capability
+// TestMetrics_ListedInVersionEndpoints checks that the route is discoverable
+// from GET /api/strangeq/version (which needs a real broker for its capability
 // report).
 func TestMetrics_ListedInVersionEndpoints(t *testing.T) {
 	e := newEnv(t, true, nil)
@@ -205,8 +207,7 @@ func TestMetrics_ListedInVersionEndpoints(t *testing.T) {
 
 // TestMetrics_IsolationGateStillPasses pins that the new handler runs on the
 // forbidden-lock-free path: it returns within a bounded deadline while the
-// mechanical AST gate (TestForbiddenLockGate_ASTScan) covers the static side
-// (spec §8.2 test 13).
+// mechanical AST gate (TestForbiddenLockGate_ASTScan) covers the static side.
 func TestMetrics_IsolationGateStillPasses(t *testing.T) {
 	e := scrapeEnv(t, nil, func() ([]byte, error) { return []byte(fakeScrape), nil })
 	done := make(chan int, 1)

@@ -10,6 +10,15 @@ const (
 type DeadLetterPage struct {
 	Through uint64
 	Entries []DeadLetterPageEntry
+	// RefMoves tells the local worker that the shard accepts by-reference
+	// moves. It is not replicated state.
+	RefMoves bool `json:",omitempty"`
+	// Lends tells the local worker that the shard accepts lends. Like
+	// RefMoves it is not replicated state.
+	Lends bool `json:",omitempty"`
+	// CopyKeys tells the local worker that the shard drops a resent cross-shard
+	// copy by its source key. It is not replicated state.
+	CopyKeys bool `json:",omitempty"`
 }
 
 type DeadLetterPageEntry struct {
@@ -22,8 +31,19 @@ type DeadLetterPageEntry struct {
 // CaptureDeadLetterPage fixes a high-water mark for each sweep so continuous
 // arrivals cannot starve old retries. The encoder requires a journal capture pin.
 func (m *Machine) CaptureDeadLetterPage(after, through uint64) (func() ([]byte, error), int, int) {
+	return m.CaptureDeadLetterLanePage(after, through, 0, 1, maxDeadLetterPageMessages)
+}
+
+// CaptureDeadLetterLanePage is CaptureDeadLetterPage over only the dead letters
+// whose ID is lane modulo lanes, so that several workers can sweep one shard
+// without ever sharing an entry, and over at most limit of them (at least one,
+// at most a page's maximum). It is a local read and changes no state.
+func (m *Machine) CaptureDeadLetterLanePage(after, through, lane, lanes uint64, limit int) (func() ([]byte, error), int, int) {
+	lanes = max(lanes, 1)
+	limit = min(max(limit, 1), maxDeadLetterPageMessages)
 	s := &m.state
-	page := DeadLetterPage{Through: through}
+	page := DeadLetterPage{Through: through, RefMoves: s.Version >= MachineVersionRefMove, Lends: s.Version >= MachineVersionCrossLend,
+		CopyKeys: s.Version >= MachineVersionPublishDedup}
 	var bodies []Delivery
 	wireBytes, logicalBytes := 0, 0
 	capture := func(ids []uint64) {
@@ -31,12 +51,15 @@ func (m *Machine) CaptureDeadLetterPage(after, through uint64) (func() ([]byte, 
 			if id > page.Through {
 				break
 			}
+			if id%lanes != lane {
+				continue
+			}
 			entry, ok := s.DeadLetters[id]
 			if !ok {
 				continue
 			}
 			size := entry.Message.logicalBodySize()
-			if len(bodies) >= maxDeadLetterPageMessages || len(bodies) != 0 && size > DeadLetterPageBytes-logicalBytes {
+			if len(bodies) >= limit || len(bodies) != 0 && size > DeadLetterPageBytes-logicalBytes {
 				break
 			}
 			delivery := entry.Message.delivery(0)

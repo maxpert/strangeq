@@ -1,6 +1,6 @@
 package protocol
 
-// WI-6: ReadContentHeader validates class-id, weight, the property-flags
+// ReadContentHeader validates class-id, weight, the property-flags
 // continuation bit and trailing bytes, wraps every failure in
 // ErrInvalidContentHeader, and releases the pooled header on every error path.
 // H1/H2 are real amqp091-go v1.10.0 content headers (captured wire bytes).
@@ -171,7 +171,7 @@ func TestReadContentHeader_HappyPathAllocs(t *testing.T) {
 		h, _ := ReadContentHeader(&Frame{Type: FrameHeader, Payload: H1})
 		PutContentHeader(h)
 	})
-	// baseline measured at 07c391d
+	// A happy-path read costs at most one allocation.
 	const baseline = 1
 	if allocs > baseline {
 		t.Fatalf("happy-path allocs/run = %v, want <= %d", allocs, baseline)

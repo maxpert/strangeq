@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# Build script for AMQP-Go Server
+# Build script for the StrangeQ server
 
 set -e  # Exit immediately if a command exits with a non-zero status
 
@@ -14,8 +14,7 @@ BINARY_NAME="amqp-server"
 # Create bin directory if it doesn't exist
 mkdir -p "${BIN_DIR}"
 
-# Optionally clean previous builds BEFORE building (this used to run after the
-# build, deleting the binary it had just produced).
+# Optionally remove the previous build before building.
 if [ "$1" == "--clean" ] || [ "$2" == "--clean" ]; then
     echo "Cleaning up previous builds..."
     rm -f "${BIN_DIR}/${BINARY_NAME}"*
@@ -32,7 +31,7 @@ go build \
 echo "Build completed successfully!"
 echo "Binary location: ${BIN_DIR}/${BINARY_NAME}"
 
-# Optionally, run tests before building
+# Optionally run tests after building
 if [ "$1" == "--test" ]; then
     echo "Running tests..."
     go test ./...

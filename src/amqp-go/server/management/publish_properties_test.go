@@ -3,16 +3,16 @@ package management
 // Persistence + property-mapping contract for the management publish endpoint
 // (POST /api/exchanges/{vhost}/{name}/publish).
 //
-// DATA-074: the endpoint accepts a RabbitMQ-style `properties` map. Every AMQP
+// The endpoint accepts a RabbitMQ-style `properties` map. Every AMQP
 // basic.properties field must land on the protocol.Message, and delivery_mode
 // must drive the broker's durability decision exactly as it does for an AMQP
 // basic.publish: delivery_mode 2 ⇒ the message is stored in the WAL and
 // survives a restart; delivery_mode 1 (or absent) ⇒ transient, lost on restart.
 //
-// These tests pin that contract. Before the fix, applyProperties omitted
-// delivery_mode/priority/timestamp and the handler additionally copied the raw
-// `properties` map into msg.Headers, so a `{"properties":{"delivery_mode":2}}`
-// publish was silently transient AND leaked content_type/delivery_mode as
+// These tests pin that contract. applyProperties must apply
+// delivery_mode/priority/timestamp, and the handler must not copy the raw
+// `properties` map into msg.Headers; otherwise a `{"properties":{"delivery_mode":2}}`
+// publish would be silently transient AND leak content_type/delivery_mode as
 // headers.
 
 import (
@@ -187,9 +187,9 @@ func TestPublish_PropertiesMappedOntoMessage(t *testing.T) {
 }
 
 // TestPublish_RawPropertiesNotCopiedIntoHeaders pins the second half of
-// DATA-074: when a publish carries properties but NO explicit `headers` field,
+// When a publish carries properties but NO explicit `headers` field,
 // the message's Headers must be empty. The handler must not copy the raw
-// `properties` map into msg.Headers — content_type/delivery_mode are message
+// `properties` map into msg.Headers, content_type/delivery_mode are message
 // properties, not headers.
 func TestPublish_RawPropertiesNotCopiedIntoHeaders(t *testing.T) {
 	e := basicEnv(t, true, nil)

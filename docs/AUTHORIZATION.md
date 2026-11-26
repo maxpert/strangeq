@@ -1,6 +1,12 @@
 # Authorization
 
-StrangeQ implements RabbitMQ-compatible authorization using per-user, per-vhost permission triples.
+StrangeQ uses RabbitMQ-style authorization: per-user, per-vhost permission triples.
+It works the same in standalone mode, on the single-node Raft journal and in a
+cluster.
+
+Authentication uses one backend, a JSON auth file with bcrypt password hashes
+(`security.authenticationbackend: file`, the default). Any other backend value
+fails at startup. The SASL mechanisms are `PLAIN` and `ANONYMOUS`.
 
 ## Permission Model
 
@@ -12,7 +18,7 @@ Each user has a set of **virtual host permissions**, one per vhost. Each vhost p
 | **write** | Publishing to exchanges, purging queues, binding destinations |
 | **read** | Consuming/getting from queues, binding sources |
 
-Each regex pattern is matched against the resource name. Patterns are **unanchored** (Go regexp default) — use `^...$` to restrict matches. An empty pattern denies all operations for that action.
+Each regex pattern is matched against the resource name. Patterns are **unanchored** (Go regexp default), so use `^...$` to restrict matches. An empty pattern denies all operations for that action.
 
 ### Operation → Permission Mapping
 
@@ -37,7 +43,7 @@ The AMQP default exchange (empty name) is mapped to `amq.default` for permission
 
 ### Reserved Names
 
-Exchange and queue names starting with `amq.` are reserved for pre-declared and standardized resources. A client may declare an `amq.*` name only with the **passive** flag (checking existence). A non-passive declaration is refused with **403 (access-refused)** whether or not the resource already exists — the reserved-name check runs before the broker looks the resource up. Deleting the default exchange or an `amq.*` exchange is likewise refused with 403.
+Exchange and queue names starting with `amq.` are reserved for pre-declared and standardized resources. A client may declare an `amq.*` name only with the **passive** flag (checking existence). A non-passive declaration is refused with **403 (access-refused)** whether or not the resource already exists, because the reserved-name check runs before the broker looks the resource up. Deleting the default exchange or an `amq.*` exchange is likewise refused with 403.
 
 Server-generated queue names use the `amq.gen.` prefix and are exempt from this restriction.
 
@@ -154,7 +160,7 @@ AMQP_SECURITY_AUTHORIZATION_ENABLED=true \
 
 The file backend reads the auth file on startup. SIGHUP (or `systemctl reload
 amqp-server` for the shipped unit) reloads users for new AMQP connections.
-existing AMQP connections keep their authenticated user snapshot. Reconnect those
+Existing AMQP connections keep their authenticated user snapshot. Reconnect those
 clients when changing their permissions. Configuration changes require a restart.
 
 ## Connection access control
@@ -174,7 +180,7 @@ security:
   matching them would require reverse DNS on the accept path.
 - **Precedence:** a blocked match wins; otherwise, when `allowedhosts` is
   non-empty, the peer must match it. `allowedhosts` has no implicit loopback
-  exemption — add `localhost` or `127.0.0.0/8` if local clients should connect.
+  exemption. Add `localhost` or `127.0.0.0/8` if local clients should connect.
 - **IPv4-mapped IPv6** peers (`::ffff:10.0.0.5`) match IPv4 entries.
 - **Host lists apply even when authentication is disabled.** They are network
   policy, not identity policy.
@@ -182,8 +188,6 @@ security:
   every connection is the unverified `guest` identity. Usernames are matched
   exactly (case-sensitive). A refusal sends the same `Authentication failed`
   text as a wrong password, so it does not reveal whether the username exists.
-- A non-TCP peer (for example a test `net.Pipe`) is allowed only when both host
-  lists are empty; otherwise it is refused (fail closed).
 
 ### Failed-authentication limiting
 
@@ -199,16 +203,23 @@ security:
 The budget is per IPv4 address, and per IPv6 `/64` prefix (a single host
 usually owns an entire /64, so per-address keys are easy to evade). Set
 `authfailurelimit: 0` to disable. Behind a TCP proxy every client appears as
-the proxy's address and shares one budget — raise the limit or disable it in
+the proxy's address and shares one budget. Raise the limit or disable it in
 that topology.
 
 Refusals are counted in `amqp_auth_failures_total{reason}` with one of
 `host_blocked`, `host_not_allowed`, `user_blocked`, `user_not_allowed`,
 `rate_limited`, `bad_credentials`, or `unsupported_mechanism`.
 
-
 ## Error Handling
 
-Authorization failures are **channel-level soft errors** (403 access-refused). The server sends a `channel.close` frame with reply code 403 and closes the channel. The connection remains alive — only the channel is closed. The client can open a new channel and continue.
+Authorization failures are **channel-level soft errors** (403 access-refused). The server sends `channel.close` with reply code 403. The connection stays open, so the client can open a new channel and continue.
 
-Vhost access denial at `connection.open` is a **connection-level error** (402 invalid-path). The server sends `connection.close` and terminates the connection.
+Vhost access denial at `connection.open` is a **connection-level error** (402 invalid-path). The server sends `connection.close` and ends the connection.
+
+## Virtual hosts
+
+A vhost name is a permission key. The broker keeps one set of queues and
+exchanges, so resources aren't separated by vhost. In standalone mode a client
+may open any vhost its user has permissions for. The Raft journal and cluster
+modes serve only the default vhost `/`. Opening any other vhost there fails with
+402 (invalid-path).

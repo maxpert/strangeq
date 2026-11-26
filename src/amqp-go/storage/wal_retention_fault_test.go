@@ -11,12 +11,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// WS-C C5: retention used to force-delete an expired WAL file even when its
-// checkpoint had failed (or when there was no segment manager at all) —
-// destroying the only copy of unacknowledged durable records. Retention never
-// wins over durability.
+// Retention must not force-delete an expired WAL file when its checkpoint has
+// failed (or when there is no segment manager at all): that would destroy the
+// only copy of unacknowledged durable records. Retention never wins over
+// durability.
 
-// TestRetention_CheckpointFailure_KeepsWAL (TDD test 19).
+// TestRetention_CheckpointFailure_KeepsWAL checks that an expired WAL file whose
+// records could not be copied out is kept, stays registered, and is reclaimed
+// only once every record is acknowledged.
 func TestRetention_CheckpointFailure_KeepsWAL(t *testing.T) {
 	dir := t.TempDir()
 	cfg := coldTailWALConfig()
@@ -78,8 +80,8 @@ func TestRetention_CheckpointFailure_KeepsWAL(t *testing.T) {
 	require.True(t, os.IsNotExist(serr), "the file is reclaimed after every record is acked")
 }
 
-// TestRetention_NilSegmentManager_KeepsUnackedWAL (TDD test 20): with no
-// segment manager there is nowhere to copy unacked records, so an expired
+// TestRetention_NilSegmentManager_KeepsUnackedWAL checks that, with no
+// segment manager, there is nowhere to copy unacked records, so an expired
 // file is kept; once everything is acked, the allAcked route deletes it.
 func TestRetention_NilSegmentManager_KeepsUnackedWAL(t *testing.T) {
 	dir := t.TempDir()
@@ -88,7 +90,7 @@ func TestRetention_NilSegmentManager_KeepsUnackedWAL(t *testing.T) {
 	wm, err := NewWALManagerWithConfig(dir, cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = wm.Close() })
-	// NOTE: no segment manager.
+	// Note: no segment manager.
 
 	const n = 3
 	for off := uint64(1); off <= n; off++ {

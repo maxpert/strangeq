@@ -7,21 +7,21 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// THE PUBLISH LEASE IS RELEASED AT THE WAL WRITE, NOT AT THE CONFIRM.
+// The publish lease is released at the WAL write, not at the confirm.
 //
 // The lease bounds the publish body bytes the broker HOLDS. Once the record's
 // bytes are in the WAL file, the broker no longer holds the body: it lives in
 // the file (and in the hot cache's bounded copy). The client is only told
-// "durable" after the fdatasync, so a crash before that loses the message —
+// "durable" after the fdatasync, so a crash before that loses the message,
 // and the client, which was never confirmed, re-publishes. That is
 // at-least-once, which is exactly what the broker already promises.
 //
-// So the lease's budget must bound the BODIES IN THE WRITE PIPELINE, not the
+// So the lease's budget must bound the bodies in the write pipeline, not the
 // outstanding publish window: the bytes come back when the write returns.
 
-// TestLease_ReleasedAtTheWriteNotAtTheFsync (TDD): with the WAL's fdatasync
-// gated open, the publish's lease must already be released (the write
-// returned), while the publisher confirm is still outstanding.
+// TestLease_ReleasedAtTheWriteNotAtTheFsync checks that, with the WAL's
+// fdatasync gated open, the publish's lease is already released (the write
+// returned) while the publisher confirm is still outstanding.
 func TestLease_ReleasedAtTheWriteNotAtTheFsync(t *testing.T) {
 	release := gateWALFsync(t)
 	// Released on every exit path, BEFORE the cleanups: the server's

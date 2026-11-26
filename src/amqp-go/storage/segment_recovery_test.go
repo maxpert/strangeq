@@ -77,12 +77,11 @@ func TestSegmentResidentMessagesRecoveredAfterRestart(t *testing.T) {
 	}
 }
 
-// Renamed in Step 4 (canon rule 1 record): the old name asserted a REMEDY
-// (truncation) rather than the property. Recovery no longer truncates — a
-// segment is the only copy of its data once performCheckpoint unlinks the
-// source WAL file, and nothing appends to a loaded segment — so the file is
-// left exactly as found. No assertion was removed or softened; two were added
-// (the file must not shrink, and the torn tail must not gate the boot).
+// The torn-tail test asserts the property, not a remedy (truncation).
+// Recovery does not truncate: a segment is the only copy of its data once
+// performCheckpoint unlinks the source WAL file, and nothing appends to a
+// loaded segment, so the file is left exactly as found. The test asserts the
+// file must not shrink and that the torn tail must not gate the boot.
 func TestSegmentRecovery_TornTailIsBenignAndDoesNotRewriteTheFile(t *testing.T) {
 	tmpDir := t.TempDir()
 

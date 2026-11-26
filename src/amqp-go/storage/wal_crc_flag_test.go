@@ -13,13 +13,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// C0 — CRC verification must be ON by default (safe), and making it configurable
+// CRC verification must be on by default (safe), and making it configurable
 // must not break the record format (CRC field is always present, just zero when
 // disabled). The read path must handle mixed files: zero-CRC records skip
 // verification, non-zero records verify as normal.
 
 // TestWALCRCFlag_ZeroValueDefaultsOn pins the safe-by-default contract: CRC
-// verification is ON at every zero-value path, just like fsync.
+// verification is on at every zero-value path, just like fsync.
 func TestWALCRCFlag_ZeroValueDefaultsOn(t *testing.T) {
 	assert.False(t, WALConfig{}.CRCDisabled, "zero-value WALConfig must have CRC on (CRCDisabled=false)")
 	assert.False(t, DefaultWALConfig().CRCDisabled, "DefaultWALConfig must have CRC on (CRCDisabled=false)")
@@ -67,8 +67,8 @@ func TestWALCRCFlag_Honored(t *testing.T) {
 	})
 }
 
-// TestWALCRC_MixedFiles_SafeRead writes batch 1 with CRC ON into one WAL file
-// and batch 2 with CRC OFF into a second WAL file, then recovers both. This
+// TestWALCRC_MixedFiles_SafeRead writes batch 1 with CRC on into one WAL file
+// and batch 2 with CRC off into a second WAL file, then recovers both. This
 // proves the read path handles mixed files gracefully: zero-CRC records skip
 // verification while non-zero-CRC records verify as normal.
 func TestWALCRC_MixedFiles_SafeRead(t *testing.T) {
@@ -109,7 +109,7 @@ func TestWALCRC_MixedFiles_SafeRead(t *testing.T) {
 	assert.Equal(t, []byte("crc-off"), bodies[20], "CRC-off record must recover")
 }
 
-// TestCRCReadPath_IncrementalHash verifies the incremental hash (crc32.NewIEEE
+// TestCRCReadPath_IncrementalHash checks the incremental hash (crc32.NewIEEE
 // + Write + Sum32) produces the same result as crc32.ChecksumIEEE for various
 // data sizes, including the two-write pattern used on the read path
 // (header[4:8] then data).

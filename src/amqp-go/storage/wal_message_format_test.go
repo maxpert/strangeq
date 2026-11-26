@@ -13,16 +13,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestAppendMessageRecord_SharedBufferByteIdentical is the STAGE A A1 byte-
-// identity golden for the v4 record. It proves the in-place record serializer
-// (appendMessageRecord, which writes each record onto the tail of a SHARED batch
-// buffer with record-relative CRC/length backpatch) emits the EXACT same on-disk
+// TestAppendMessageRecord_SharedBufferByteIdentical is the byte-identity
+// golden for the v4 record. It proves the in-place record serializer
+// (appendMessageRecord, which writes each record onto the tail of a shared batch
+// buffer with record-relative CRC/length backpatch) emits the exact same on-disk
 // bytes whether it starts from a fresh buffer or is appended onto a non-empty
-// one — for every body size and field combination the production path produces,
+// one, for every body size and field combination the production path produces,
 // including a full basic.properties set.
 //
-// Byte identity is the load-bearing durability invariant (A1). The test
-// deliberately appends records into a NON-EMPTY shared buffer so a bug that used
+// Byte identity is the load-bearing durability invariant. The test
+// deliberately appends records into a non-empty shared buffer so a bug that used
 // absolute offsets (buf[0:4]/buf[4:]) instead of record-relative offsets
 // (buf[recStart:...]) would corrupt the CRC/length of every record but the first
 // and fail here.
@@ -106,9 +106,9 @@ func TestAppendMessageRecord_SharedBufferByteIdentical(t *testing.T) {
 }
 
 // TestAppendMessageRecord_MultiRecordSharedBuffer proves several records packed
-// back-to-back into ONE shared buffer each recover independently: every record's
+// back-to-back into one shared buffer each recover independently: every record's
 // carved slice re-parses to its own CRC-valid, correctly-lengthed image, matching
-// the legacy per-record serialization. This mirrors exactly what the stager does.
+// a per-record serialization. This mirrors exactly what the stager does.
 func TestAppendMessageRecord_MultiRecordSharedBuffer(t *testing.T) {
 	wm, err := NewWALManager(t.TempDir())
 	require.NoError(t, err)
@@ -143,7 +143,7 @@ func TestAppendMessageRecord_MultiRecordSharedBuffer(t *testing.T) {
 }
 
 // sampleXDeathHeaders builds a Headers map containing an x-death field array
-// with the exact field types RabbitMQ (and W1's annotateXDeath) emits: an
+// with the exact field types RabbitMQ (and the broker's annotateXDeath) emits: an
 // int64 count, a longstr reason/queue/exchange, a timestamp time, and a
 // field-array of longstr routing-keys. It is the canonical durability fixture:
 // these types must survive encode -> persist -> recover with types intact.
@@ -197,7 +197,7 @@ func assertXDeathIntact(t *testing.T, headers map[string]interface{}, deathTime 
 
 // TestWAL_MessageExtensions_RoundTrip drives the full durable path: publish a
 // message carrying Headers (x-death), Expiration and EnqueueUnixMilli through
-// the WAL, close, reopen, and recover it — proving all three extension fields
+// the WAL, close, reopen, and recover it, proving all three extension fields
 // round-trip through the bumped record format with x-death types intact.
 func TestWAL_MessageExtensions_RoundTrip(t *testing.T) {
 	tmpDir := t.TempDir()
@@ -307,8 +307,8 @@ func TestSegment_MessageExtensions_RoundTrip(t *testing.T) {
 }
 
 // TestSegment_TwoRecords_BackToBack proves readSegmentMessageAt reads two v4
-// segment records laid out back-to-back in one file — the layout compaction and
-// batch checkpoint produce — reconstructing each record's fields and preserving
+// segment records laid out back-to-back in one file (the layout compaction and
+// batch checkpoint produce), reconstructing each record's fields and preserving
 // the position boundary between them.
 func TestSegment_TwoRecords_BackToBack(t *testing.T) {
 	dir := t.TempDir()

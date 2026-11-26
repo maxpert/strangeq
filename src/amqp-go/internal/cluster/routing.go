@@ -29,6 +29,8 @@ const (
 	waitIdle
 	waitQueueMissing
 	waitQueueChanged
+	busy
+	quotaPressure
 )
 
 type routeMode uint8
@@ -40,6 +42,7 @@ const (
 )
 
 var errInvalidRead = errors.New("invalid shard read")
+var errInvalidShard = errors.New("invalid shard ID")
 
 func (n *Node) Submit(ctx context.Context, queue string, data []byte) ([]byte, error) {
 	if err := n.Ready(); err != nil {
@@ -55,6 +58,25 @@ func (n *Node) Query(ctx context.Context, key string, data []byte) ([]byte, erro
 	}
 	return n.retryRoute(ctx, groupFor(key, n.cfg.Shards), data, n.tryQuery)
 }
+
+// SubmitShard routes a command to one data shard's leader by id, for callers
+// that already computed the shard from a queue name they don't own.
+func (n *Node) SubmitShard(ctx context.Context, id uint64, data []byte) ([]byte, error) {
+	if !n.dataShard(id) {
+		return nil, errInvalidShard
+	}
+	return n.retryRoute(ctx, id, data, n.trySubmit)
+}
+
+// QueryShard is the read-only twin of SubmitShard, fenced by the leader's quorum.
+func (n *Node) QueryShard(ctx context.Context, id uint64, data []byte) ([]byte, error) {
+	if !n.dataShard(id) {
+		return nil, errInvalidShard
+	}
+	return n.retryRoute(ctx, id, data, n.tryQuery)
+}
+
+func (n *Node) dataShard(id uint64) bool { return id != catalogID && n.validGroup(id) }
 
 func (n *Node) SubmitEachShard(ctx context.Context, data []byte) ([][]byte, error) {
 	if err := n.Ready(); err != nil {
@@ -86,11 +108,17 @@ func (n *Node) retryRoute(ctx context.Context, id uint64, data []byte, try func(
 		if !errors.Is(err, ErrUnavailable) {
 			return response, err
 		}
+		// A busy refusal proposed nothing. Retrying here would re-send the
+		// full payload to the leader every 40 ms for the whole deadline, so
+		// hand it back and let the server pace the resubmission.
+		if errors.Is(err, clusterraft.ErrBusy) {
+			return nil, err
+		}
 		timer := time.NewTimer(40 * time.Millisecond)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return nil, ErrUnavailable
+			return nil, err
 		case <-timer.C:
 		}
 	}
@@ -128,6 +156,7 @@ func (n *Node) tryRouteWithAssignment(ctx context.Context, id uint64, data []byt
 		}
 	}
 	var frame []byte
+	var refused, pressured bool
 	visited := make(map[uint64]bool)
 	for len(targets) > 0 && ctx.Err() == nil {
 		peer := targets[0]
@@ -157,7 +186,7 @@ func (n *Node) tryRouteWithAssignment(ctx context.Context, id uint64, data []byt
 				}
 				response = n.executeReadWithAssignment(attempt, id, localData, localAssignment)
 			case routeWait:
-				response = n.executeWait(attempt, id, data)
+				response = n.executeWait(attempt, id, data, localAssignment)
 			default:
 				if owned != nil && n.SupportsOwnedPublishes() {
 					response = n.executeProposal(attempt, id, data, owned)
@@ -198,11 +227,15 @@ func (n *Node) tryRouteWithAssignment(ctx context.Context, id uint64, data []byt
 				return nil, fmt.Errorf("%w: %v", ErrUncertain, wireErr)
 			}
 			maxCode := oversize
+			if mode == routeCommand && len(wire) > 0 && (wire[0] == busy || wire[0] == quotaPressure) {
+				maxCode = quotaPressure
+			}
 			switch mode {
 			case routeRead:
 				maxCode = invalidRead
 			case routeWait:
-				maxCode = waitQueueChanged
+				// An assignment poll refused by an admission cap answers busy.
+				maxCode = busy
 			}
 			if len(wire) < 9 || wire[0] > maxCode {
 				if readOnly {
@@ -220,7 +253,9 @@ func (n *Node) tryRouteWithAssignment(ctx context.Context, id uint64, data []byt
 				n.routeMu.Unlock()
 			}
 			return response.body, nil
-		case redirect, unavailable:
+		case redirect, unavailable, busy, quotaPressure:
+			refused = refused || response.code == busy || response.code == quotaPressure
+			pressured = pressured || response.code == quotaPressure
 			if response.leader != 0 && !visited[response.leader] {
 				targets = append([]uint64{response.leader}, targets...)
 			}
@@ -241,7 +276,84 @@ func (n *Node) tryRouteWithAssignment(ctx context.Context, id uint64, data []byt
 			return nil, ErrUncertain
 		}
 	}
+	if pressured {
+		// Journal pressure must survive the hop: the dead-letter worker backs
+		// off only on ErrQuotaPressure, and plain busy resets that backoff.
+		return nil, fmt.Errorf("%w: %w", ErrUnavailable, clusterraft.ErrQuotaPressure)
+	}
+	if refused {
+		return nil, fmt.Errorf("%w: %w", ErrUnavailable, clusterraft.ErrBusy)
+	}
 	return nil, ErrUnavailable
+}
+
+// SubmitOrdered proposes a command on queue's shard and returns once the leader
+// has accepted the entry into its log, without waiting for the commit. An error
+// means nothing was proposed. wait returns the committed reply; its error is
+// ErrUncertain unless the leader reported a refusal before the log. Calls from
+// one goroutine reach the leader's log in call order. A local leader is served
+// directly; any other leader through the streamed command path.
+func (n *Node) SubmitOrdered(ctx context.Context, queue string, data []byte) (wait func(context.Context) ([]byte, error), err error) {
+	if err := n.Ready(); err != nil {
+		return nil, err
+	}
+	id := groupFor(queue, n.cfg.Shards)
+	if len(data) > maxEntryBytes-128 {
+		return nil, clusterraft.ErrTooLarge
+	}
+	if wait, local, err := n.submitOrderedLocal(ctx, id, data); local {
+		return wait, err
+	}
+	return n.submitOrderedRoute(ctx, id, data, n.startAsync)
+}
+
+// submitOrderedLocal handles a shard this node leads. local is false when the
+// shard has no local leader or lost leadership before the log, and nothing was
+// proposed.
+func (n *Node) submitOrderedLocal(ctx context.Context, id uint64, data []byte) (wait func(context.Context) ([]byte, error), local bool, err error) {
+	deadline := time.Now().Add(requestTimeout)
+	proposed, early := n.executeProposalAsync(ctx, id, data, nil)
+	if proposed == nil {
+		switch early.code {
+		case redirect, unavailable:
+			return nil, false, nil
+		case committed:
+			return resolvedWait(early.body, nil), true, nil
+		}
+		return nil, true, orderedReplyError(early)
+	}
+	return func(ctx context.Context) ([]byte, error) {
+		ctx, cancel := context.WithDeadline(ctx, deadline)
+		defer cancel()
+		r := proposed(ctx)
+		if r.code == committed {
+			return r.body, nil
+		}
+		if r.code == busy || r.code == quotaPressure {
+			return nil, orderedReplyError(r)
+		}
+		return nil, ErrUncertain
+	}, true, nil
+}
+
+// orderedReplyError maps a reply that ended a request before the log to the
+// error Submit returns for it.
+func orderedReplyError(r reply) error {
+	switch r.code {
+	case quotaPressure:
+		return fmt.Errorf("%w: %w", ErrUnavailable, clusterraft.ErrQuotaPressure)
+	case busy:
+		return fmt.Errorf("%w: %w", ErrUnavailable, clusterraft.ErrBusy)
+	case oversize:
+		return clusterraft.ErrTooLarge
+	case redirect, unavailable:
+		return ErrUnavailable
+	}
+	return ErrUncertain
+}
+
+func resolvedWait(body []byte, err error) func(context.Context) ([]byte, error) {
+	return func(context.Context) ([]byte, error) { return body, err }
 }
 
 func (n *Node) execute(ctx context.Context, id uint64, data []byte) reply {
@@ -249,21 +361,9 @@ func (n *Node) execute(ctx context.Context, id uint64, data []byte) reply {
 }
 
 func (n *Node) executeProposal(ctx context.Context, id uint64, data []byte, owned *clusterproposal.Submission) reply {
-	if n.cfg.ExperimentalRaftJournalDualStream && n.journal != nil && n.journal.Failure() != nil {
-		return reply{code: unavailable}
-	}
-	if !n.cfg.ExperimentalAssignments && clusterqueue.IsAssignmentCommand(data) ||
-		!n.cfg.ExperimentalJournalBodyCompression && clusterqueue.IsPackedPublish(data) ||
-		!n.cfg.ExperimentalJournalSmallBodyCompression && clusterqueue.IsSmallPackedPublish(data) {
-		return reply{body: clusterqueue.InvalidCommandReply()}
-	}
-	g := n.group(id)
+	g, early := n.proposalTarget(id, data)
 	if g == nil {
-		return reply{code: unavailable}
-	}
-	leader := g.Status().Leader
-	if leader != n.cfg.Peer.ID {
-		return reply{code: redirect, leader: leader}
+		return early
 	}
 	var result []byte
 	var err error
@@ -276,12 +376,88 @@ func (n *Node) executeProposal(ctx context.Context, id uint64, data []byte, owne
 		// old semantics with an ordinary copy after ownership was consumed.
 		result, err = g.Propose(ctx, data)
 	}
-	switch {
-	case err == nil:
+	if err == nil {
 		return reply{body: result}
+	}
+	return n.proposalReply(err, g.Status)
+}
+
+// proposalTarget returns the group this node leads for id. When it returns a
+// nil group, early is the reply that ends the request.
+func (n *Node) proposalTarget(id uint64, data []byte) (g *clusterraft.Group, early reply) {
+	if n.cfg.ExperimentalRaftJournalDualStream && n.journal != nil && n.journal.Failure() != nil {
+		return nil, reply{code: unavailable}
+	}
+	if !n.cfg.ExperimentalJournalBodyCompression && clusterqueue.IsPackedPublish(data) ||
+		!n.cfg.ExperimentalJournalSmallBodyCompression && clusterqueue.IsSmallPackedPublish(data) {
+		return nil, reply{body: clusterqueue.InvalidCommandReply()}
+	}
+	g = n.group(id)
+	if g == nil {
+		return nil, reply{code: unavailable}
+	}
+	leader := g.Status().Leader
+	if leader != n.cfg.Peer.ID {
+		return nil, reply{code: redirect, leader: leader}
+	}
+	if refusal, refused := n.assignmentRefusal(g, id, data); refused {
+		return nil, refusal
+	}
+	return g, reply{}
+}
+
+// executeProposalAsync is executeProposal split at the point the entry is in
+// RawNode. A nil wait means the request ended before the log and early is its
+// reply; otherwise wait blocks for the commit and returns the final reply.
+func (n *Node) executeProposalAsync(ctx context.Context, id uint64, data []byte, owned *clusterproposal.Submission) (wait func(context.Context) reply, early reply) {
+	g, early := n.proposalTarget(id, data)
+	if g == nil {
+		return nil, early
+	}
+	var raftWait func(context.Context) ([]byte, error)
+	var err error
+	if owned != nil && owned.Available() {
+		raftWait, err = g.ProposeOwnedAsync(ctx, owned)
+	} else {
+		raftWait, err = g.ProposeAsync(ctx, data)
+	}
+	if err != nil {
+		return nil, n.proposalReply(err, g.Status)
+	}
+	return func(ctx context.Context) reply {
+		result, err := raftWait(ctx)
+		if err == nil {
+			return reply{body: result}
+		}
+		return n.proposalReply(err, g.Status)
+	}, reply{}
+}
+
+// proposalReply maps a Propose error to a wire reply and counts a busy refusal
+// in the journal's write stats.
+func (n *Node) proposalReply(err error, status func() clusterraft.Status) reply {
+	r := proposalErrorReply(err, status)
+	if r.code == busy && n.journal != nil {
+		n.journal.NoteBusyRefusal()
+	}
+	return r
+}
+
+// proposalErrorReply maps a Propose error to a wire reply. Group.stop fails
+// proposals already in the log with ErrLeadershipLost joined to its cause, so
+// that check comes before the pre-propose sentinels: a cause wrapping ErrBusy
+// must not answer busy and have the publish stored twice.
+func proposalErrorReply(err error, status func() clusterraft.Status) reply {
+	switch {
+	case errors.Is(err, clusterraft.ErrLeadershipLost):
+		return reply{code: uncertain}
 	case errors.Is(err, clusterraft.ErrNotLeader):
-		return reply{code: redirect, leader: g.Status().Leader}
+		return reply{code: redirect, leader: status().Leader}
+	case errors.Is(err, clusterraft.ErrQuotaPressure):
+		return reply{code: quotaPressure}
 	case errors.Is(err, clusterraft.ErrBusy):
+		return reply{code: busy}
+	case errors.Is(err, clusterraft.ErrNotProposed):
 		return reply{code: unavailable}
 	case errors.Is(err, clusterraft.ErrTooLarge):
 		return reply{code: oversize}
@@ -359,6 +535,7 @@ func (n *Node) executeReadWithAssignment(ctx context.Context, id uint64, data []
 	if len(data) > maxEntryBytes-128 {
 		return reply{code: oversize}
 	}
+	borrowed := clusterqueue.IsBorrowedBodyRequest(data)
 	assignments := clusterqueue.IsAssignmentRequest(data)
 	replicaBodies := clusterqueue.IsAssignmentReplica(data)
 	var coverage clusterqueue.AssignmentCoverage
@@ -373,7 +550,7 @@ func (n *Node) executeReadWithAssignment(ctx context.Context, id uint64, data []
 		} else {
 			request, err = clusterqueue.DecodeAssignmentRequest(data)
 		}
-		if err != nil || !n.cfg.ExperimentalAssignments || groupFor(request.Queue, n.cfg.Shards) != id {
+		if err != nil || groupFor(request.Queue, n.cfg.Shards) != id {
 			return reply{code: invalidRead}
 		}
 	}
@@ -386,35 +563,24 @@ func (n *Node) executeReadWithAssignment(ctx context.Context, id uint64, data []
 	}
 	var result []byte
 	var err error
-	if assignments && localAssignment != nil && n.SupportsOwnedPublishes() {
+	if borrowed {
+		// Tested before the Query fallback so the tag is never read as a query.
 		result, err = g.ReadCaptured(ctx, func(machine clusterraft.Machine) (func() ([]byte, error), int, error) {
-			if query, ok := machine.(interface {
-				CaptureLocalAssignmentPage(clusterqueue.AssignmentRequest, bool) (func() (*clusterqueue.BorrowedAssignmentPage, error), int, error)
-			}); ok {
-				encode, size, err := query.CaptureLocalAssignmentPage(request, g.ProcessReadAllowed())
-				if err != nil {
-					if assignmentResultError(err) {
-						return func() ([]byte, error) { localAssignment.domainErr = err; return nil, nil }, 0, nil
-					}
-					return nil, 0, err
-				}
-				return func() ([]byte, error) {
-					page, err := encode()
-					if err != nil {
-						return nil, err
-					}
-					localAssignment.page = page
-					return nil, nil
-				}, size, nil
+			query, ok := machine.(interface {
+				CaptureBorrowedBodies([]byte) (func() ([]byte, error), int, error)
+			})
+			if !ok {
+				return nil, 0, errInvalidRead
 			}
-			// A legacy local machine keeps the same portable capture inside
-			// this one authorized read, without selecting a second time.
-			if query, ok := machine.(interface {
-				CaptureAssignmentPage(clusterqueue.AssignmentRequest) (func() ([]byte, error), int, error)
-			}); ok {
-				return query.CaptureAssignmentPage(request)
+			encode, size, err := query.CaptureBorrowedBodies(data)
+			if errors.Is(err, clusterqueue.ErrInvalidCommand) {
+				return nil, 0, errInvalidRead
 			}
-			return nil, 0, errInvalidRead
+			return encode, size, err
+		}, clusterraft.CaptureOffLock)
+	} else if assignments && localAssignment != nil && n.SupportsOwnedPublishes() {
+		result, err = g.ReadCaptured(ctx, func(machine clusterraft.Machine) (func() ([]byte, error), int, error) {
+			return captureLocalAssignment(machine, request, g.ProcessReadAllowed(), localAssignment)
 		}, clusterraft.CaptureOffLock)
 		if err != nil {
 			localAssignment.release()

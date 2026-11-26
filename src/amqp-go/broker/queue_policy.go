@@ -1,18 +1,18 @@
 package broker
 
-// Queue policy resolution (SQ-7 scaffolding).
+// Queue policy resolution.
 //
 // AMQP 0.9.1 queue.declare carries optional x-arguments in an AMQP field
-// table (map[string]interface{}). Wave 2 features (per-message TTL, dead
-// lettering, max-length limiting) must not pay for map lookups and type
+// table (map[string]interface{}). Features such as per-message TTL, dead
+// lettering and max-length limiting must not pay for map lookups and type
 // assertions per message on the hot path, so the arguments are parsed and
-// validated ONCE here, at declare time, into a typed QueuePolicy that is
+// validated once here, at declare time, into a typed QueuePolicy that is
 // attached to the queue's runtime state (QueueState) behind an
-// atomic.Pointer. The future hot-path cost is a single atomic load plus a
+// atomic.Pointer. The hot-path cost is a single atomic load plus a
 // nil check.
 //
-// This file implements resolution and validation only — no policy is
-// enforced anywhere yet.
+// This file implements resolution and validation only. Enforcement lives with
+// the code that applies each policy (TTL, dead-lettering, max-length).
 
 import (
 	"errors"
@@ -29,11 +29,11 @@ import (
 var ErrInvalidQueueArgument = errors.New("invalid queue argument")
 
 // OverflowBehavior selects what happens when a queue exceeds its configured
-// x-max-length / x-max-length-bytes limit (enforcement lands with SQ-11).
+// x-max-length / x-max-length-bytes limit.
 type OverflowBehavior uint8
 
 const (
-	// OverflowDropHead drops the oldest message(s) to make room — RabbitMQ's
+	// OverflowDropHead drops the oldest message(s) to make room. This is RabbitMQ's
 	// default behavior when x-overflow is absent.
 	OverflowDropHead OverflowBehavior = iota
 	// OverflowRejectPublish rejects new publishes while the queue is full.
@@ -52,7 +52,7 @@ func (o OverflowBehavior) String() string {
 }
 
 // QueuePolicy holds the parsed, validated queue x-arguments. A nil
-// *QueuePolicy means "no policy" — queues declared without any known
+// *QueuePolicy means "no policy": queues declared without any known
 // x-argument never allocate one, so the hot path stays a nil-pointer branch.
 //
 // Duration/limit fields are paired with Has* flags because zero is a valid
@@ -60,18 +60,18 @@ func (o OverflowBehavior) String() string {
 // "expire immediately", distinct from "no TTL").
 type QueuePolicy struct {
 	// MessageTTL is the per-message time-to-live (x-message-ttl, milliseconds
-	// on the wire). Valid only when HasMessageTTL is true. Enforced by SQ-9.
+	// on the wire). Valid only when HasMessageTTL is true.
 	MessageTTL    time.Duration
 	HasMessageTTL bool
 
 	// QueueExpires is the queue auto-expiry after disuse (x-expires,
 	// milliseconds on the wire, must be positive). Valid only when
-	// HasQueueExpires is true. Enforced by SQ-9.
+	// HasQueueExpires is true.
 	QueueExpires    time.Duration
 	HasQueueExpires bool
 
 	// DeadLetterExchange / DeadLetterRoutingKey configure dead lettering
-	// (x-dead-letter-exchange / x-dead-letter-routing-key). Enforced by SQ-10.
+	// (x-dead-letter-exchange / x-dead-letter-routing-key).
 	DeadLetterExchange      string
 	HasDeadLetterExchange   bool
 	DeadLetterRoutingKey    string
@@ -79,14 +79,14 @@ type QueuePolicy struct {
 	ReliableDeadLetter      bool
 
 	// MaxLength / MaxLengthBytes cap queue depth (x-max-length /
-	// x-max-length-bytes, non-negative). Enforced by SQ-11.
+	// x-max-length-bytes, non-negative).
 	MaxLength         int64
 	HasMaxLength      bool
 	MaxLengthBytes    int64
 	HasMaxLengthBytes bool
 
 	// Overflow selects the over-limit behavior (x-overflow). Defaults to
-	// OverflowDropHead like RabbitMQ. Meaningful once SQ-11 lands.
+	// OverflowDropHead like RabbitMQ.
 	Overflow OverflowBehavior
 }
 
@@ -223,7 +223,7 @@ var errNotInteger = errors.New("not an integer")
 // tableInt64 coerces an AMQP field-table value to int64. Client libraries
 // encode table integers as any of Go's integer widths depending on magnitude
 // and encoder choices, and the durable-metadata JSON round-trip on recovery
-// turns numbers into float64 — so all reasonable numeric encodings must be
+// turns numbers into float64, so all reasonable numeric encodings must be
 // accepted. Floats are accepted only when integral; uint64 values above
 // math.MaxInt64 are rejected as overflow.
 func tableInt64(v interface{}) (int64, error) {

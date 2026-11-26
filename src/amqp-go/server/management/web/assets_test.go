@@ -13,7 +13,7 @@ import (
 	"testing"
 )
 
-// assetNames are the three files the UI bundle must contain (spec 02 §1.1).
+// assetNames are the three files the UI bundle must contain.
 var assetNames = []string{"index.html", "app.js", "styles.css"}
 
 func readAsset(t *testing.T, name string) []byte {
@@ -35,8 +35,8 @@ func do(h http.Handler, method, target string, hdr map[string]string) *httptest.
 	return rec
 }
 
-// TestAssets_EmbeddedAndOffline (FR-UI-001/SEC-033, R-11) proves the bundle is
-// present, within the 220 KiB budget, and references no external origin.
+// TestAssets_EmbeddedAndOffline proves the bundle is present, within the 220 KiB
+// budget, and references no external origin.
 func TestAssets_EmbeddedAndOffline(t *testing.T) {
 	const maxBytes = 220 * 1024
 	total := 0
@@ -66,7 +66,7 @@ func TestAssets_EmbeddedAndOffline(t *testing.T) {
 	}
 }
 
-// TestAssets_NoInlineScriptOrStyle (SEC-031) proves the shell has no inline
+// TestAssets_NoInlineScriptOrStyle proves the shell has no inline
 // <script>/<style> body and no inline style/event attributes, which the CSP
 // (script-src 'self') would otherwise block.
 func TestAssets_NoInlineScriptOrStyle(t *testing.T) {
@@ -89,7 +89,7 @@ func TestAssets_NoInlineScriptOrStyle(t *testing.T) {
 	}
 }
 
-// TestAssets_ContentTypes checks the per-extension content types from §1.2.
+// TestAssets_ContentTypes checks the per-extension content types.
 func TestAssets_ContentTypes(t *testing.T) {
 	cases := map[string]string{
 		"index.html": "text/html; charset=utf-8",
@@ -113,8 +113,8 @@ func TestAssets_ContentTypes(t *testing.T) {
 	}
 }
 
-// TestAssets_ETagAnd304 (FR-UI-111/FR-CONV-064) proves a strong content-hash
-// ETag and a 304 on If-None-Match for the static assets.
+// TestAssets_ETagAnd304 proves a strong content-hash ETag and a 304 on
+// If-None-Match for the static assets.
 func TestAssets_ETagAnd304(t *testing.T) {
 	h := Handler()
 	for _, name := range []string{"app.js", "styles.css"} {
@@ -165,7 +165,7 @@ func TestAssets_ShellNoStore(t *testing.T) {
 	}
 }
 
-// TestAssets_SPAFallback (FR-IA-014) proves unknown non-/api paths survive a
+// TestAssets_SPAFallback proves unknown non-/api paths survive a
 // hard reload by returning the shell.
 func TestAssets_SPAFallback(t *testing.T) {
 	h := Handler()
@@ -199,7 +199,7 @@ func TestAssets_APIRequestsNotServed(t *testing.T) {
 	}
 }
 
-// TestAssets_MethodNotAllowed (SEC-023) proves non-GET/HEAD verbs are refused
+// TestAssets_MethodNotAllowed proves non-GET/HEAD verbs are refused
 // with an Allow header.
 func TestAssets_MethodNotAllowed(t *testing.T) {
 	h := Handler()
@@ -225,7 +225,7 @@ func TestAssets_UnknownAssetNotFound(t *testing.T) {
 	}
 }
 
-// TestAssets_PathTraversal (F13/SEC) proves a /assets/ request that escapes the
+// TestAssets_PathTraversal proves a /assets/ request that escapes the
 // prefix through ".." is a 404 after path.Clean, never a shell fallback or a
 // file read.
 func TestAssets_PathTraversal(t *testing.T) {
@@ -248,8 +248,8 @@ func TestAssets_PathTraversal(t *testing.T) {
 	}
 }
 
-// TestAssets_SecurityHeaders (MIL-011/SEC-031/032/035) proves the security
-// headers are present on asset, shell and error responses.
+// TestAssets_SecurityHeaders proves the security headers are present on asset,
+// shell and error responses.
 func TestAssets_SecurityHeaders(t *testing.T) {
 	h := Handler()
 	type tc struct {
@@ -298,7 +298,7 @@ func TestAssets_HEAD(t *testing.T) {
 	}
 }
 
-// TestAssets_NoFilesystemRead (SEC-091) proves serving is satisfied entirely
+// TestAssets_NoFilesystemRead proves serving is satisfied entirely
 // from the embed.FS: it succeeds with an unreadable working directory.
 func TestAssets_NoFilesystemRead(t *testing.T) {
 	t.Chdir(t.TempDir())

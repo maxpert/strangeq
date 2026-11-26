@@ -15,7 +15,7 @@ import (
 // "queue-known" rule. Returns the resolved name, or errNoCurrentQueue if the
 // name is empty and no queue was previously declared on the channel; the
 // dispatcher maps errNoCurrentQueue to 404 NOT_FOUND (classify in
-// amqp_errors.go), matching RabbitMQ's expand_queue_name_shortcut — the
+// amqp_errors.go), matching RabbitMQ's expand_queue_name_shortcut; the
 // AMQP-XML "502" for this case is a hard code and would kill the connection.
 func resolveQueueName(conn *protocol.Connection, channelID uint16, queueName string) (string, error) {
 	if queueName != "" {
@@ -70,8 +70,8 @@ func (s *Server) handleQueueDeclare(conn *protocol.Connection, channelID uint16,
 		return s.malformed(conn, err, 50, 10)
 	}
 
-	// WS-D §1.3: passive declare is a strictly read-only path (R1) — it never
-	// generates a name, never resolves the empty-name shortcut (D1), never
+	// Passive declare is a strictly read-only path; it never
+	// generates a name, never resolves the empty-name shortcut, never
 	// creates anything, and never runs redeclare equivalence.
 	if declareMethod.Passive {
 		return s.handleQueueDeclarePassive(conn, channelID, declareMethod)
@@ -121,7 +121,7 @@ func (s *Server) handleQueueDeclare(conn *protocol.Connection, channelID uint16,
 	}
 
 	if err != nil {
-		// WS-D: every known broker semantic error (invalid-argument 406,
+		// Every known broker semantic error (invalid-argument 406,
 		// inequivalent-args 406, queue-locked 405, queue-limit 406, ...) is a
 		// channel-level soft error through the shared mapping; the connection
 		// stays alive. Unknown errors keep the log-and-return path.
@@ -159,7 +159,7 @@ func (s *Server) handleQueueDeclare(conn *protocol.Connection, channelID uint16,
 		return nil
 	}
 
-	// message-count must reflect the real READY depth — RabbitMQ returns the
+	// message-count must reflect the real READY depth; RabbitMQ returns the
 	// count of messages available for delivery (excluding delivered-but-unacked)
 	// on every declare, passive or not. The protocol.Queue.MessageCount runtime
 	// counter is never maintained, so query the broker's ready count; fall back
@@ -171,19 +171,19 @@ func (s *Server) handleQueueDeclare(conn *protocol.Connection, channelID uint16,
 	return s.sendQueueDeclareOK(conn, channelID, queue.Name, msgCount, consumerCount)
 }
 
-// handleQueueDeclarePassive implements WS-D §1.3: a strictly read-only
-// queue.declare (R1). It never generates a server name and never resolves the
-// empty-name "queue-known" shortcut (D1: queue.declare is not in RabbitMQ's
+// handleQueueDeclarePassive implements a strictly read-only
+// queue.declare. It never generates a server name and never resolves the
+// empty-name "queue-known" shortcut (queue.declare is not in RabbitMQ's
 // expand_shortcuts), so an empty name is a plain 404 for queue ”. Flags and
 // arguments in the frame are IGNORED: the passive clause never calls
 // assert_equivalence, so a passive declare matching an existing queue with
 // different flags/args still returns declare-ok with the real counts.
 func (s *Server) handleQueueDeclarePassive(conn *protocol.Connection, channelID uint16, declareMethod *protocol.QueueDeclareMethod) error {
-	// 1. D1: no name generation, no resolveQueueName.
+	// 1. No name generation, no resolveQueueName.
 	name := declareMethod.Queue
 
 	// 2. Authorization: same configure check as the active path (changing the
-	// required permission class is the authz owner's call, spec §16).
+	// required permission class is the authz owner's call).
 	if err := s.authorize(conn, channelID, interfaces.Operation{
 		Action:       interfaces.ActionConfigure,
 		ResourceType: interfaces.ResourceQueue,
@@ -213,7 +213,7 @@ func (s *Server) handleQueueDeclarePassive(conn *protocol.Connection, channelID 
 		return s.closeChannelWithBrokerError(conn, channelID, err, 50, 10)
 	}
 
-	// 4. Exclusive access (lax, R1 check_exclusive_access): 405 when the queue
+	// 4. Exclusive access (lax, check_exclusive_access): 405 when the queue
 	// is exclusively owned by ANOTHER connection.
 	if ok {
 		if owner, exists := sb.broker.GetQueueOwner(queue.Name); exists && owner != conn.ID {
@@ -403,7 +403,7 @@ func (s *Server) handleQueuePurge(conn *protocol.Connection, channelID uint16, p
 		return s.authzChannelError(conn, channelID, err, 50, 30)
 	}
 
-	// WS-D §4.4 (RabbitMQ with_exclusive_access_or_die): purging an exclusive
+	// RabbitMQ with_exclusive_access_or_die: purging an exclusive
 	// queue owned by another connection is 405.
 	if sb, ok := s.Broker.(*StorageBrokerAdapter); ok {
 		if ownerID, exists := sb.broker.GetQueueOwner(queueName); exists && ownerID != conn.ID {
@@ -416,7 +416,7 @@ func (s *Server) handleQueuePurge(conn *protocol.Connection, channelID uint16, p
 
 	count, err := s.Broker.PurgeQueue(queueName)
 	if err != nil {
-		// WS-D §4.4: a purge of a nonexistent queue is 404 via the shared
+		// A purge of a nonexistent queue is 404 via the shared
 		// mapping (the broker's closed-state path).
 		if _, _, ok := brokerErrorReply(err); ok {
 			return s.closeChannelWithBrokerError(conn, channelID, err, 50, 30)
@@ -483,8 +483,8 @@ func (s *Server) handleQueueDelete(conn *protocol.Connection, channelID uint16, 
 
 	count, err := s.Broker.DeleteQueue(queueName, deleteMethod.IfUnused, deleteMethod.IfEmpty)
 	if err != nil {
-		// WS-D §3.6: if-unused/if-empty refusals are 406 channel errors
-		// (M8); the connection stays alive.
+		// If-unused/if-empty refusals are 406 channel errors
+		// the connection stays alive.
 		if _, _, ok := brokerErrorReply(err); ok {
 			return s.closeChannelWithBrokerError(conn, channelID, err, 50, 40)
 		}
@@ -522,7 +522,7 @@ func (s *Server) handleQueueDelete(conn *protocol.Connection, channelID uint16, 
 // consumer that was attached to a just-deleted queue.
 //
 // The consumers are addressed by broker-internal identity, and the scan
-// compares Consumer.ID — NOT the map key. A bare wire tag does not identify a
+// compares Consumer.ID, NOT the map key. A bare wire tag does not identify a
 // consumer across the server: AMQP 0-9-1 scopes it per channel, so a tag-keyed
 // scan cancels whichever channel it reaches first and can close a live consumer
 // belonging to an unrelated connection. Once the identity is matched, the

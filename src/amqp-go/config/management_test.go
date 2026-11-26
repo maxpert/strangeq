@@ -9,15 +9,15 @@ import (
 )
 
 // TestConfig_ManagementDefaults pins the safe defaults: the management surface
-// is OFF, loopback, on 15672, with broker-auth inherited (spec §11 test 1).
+// is OFF, loopback, on 15672, with broker-auth inherited.
 func TestConfig_ManagementDefaults(t *testing.T) {
 	cfg := DefaultConfig()
 	m := cfg.Management
 	if m.Enabled {
-		t.Fatalf("management must be disabled by default (SEC-001), got Enabled=true")
+		t.Fatalf("management must be disabled by default, got Enabled=true")
 	}
 	if m.Address != "127.0.0.1" {
-		t.Fatalf("management.address default = %q, want 127.0.0.1 (SEC-002)", m.Address)
+		t.Fatalf("management.address default = %q, want 127.0.0.1", m.Address)
 	}
 	if m.Port != 15672 {
 		t.Fatalf("management.port default = %d, want 15672", m.Port)
@@ -34,7 +34,7 @@ func TestConfig_ManagementDefaults(t *testing.T) {
 	if m.Limits.MaxPageSize != 500 || m.Limits.MaxInFlight != 64 || m.Limits.MaxResponseBytes != 4<<20 {
 		t.Fatalf("limits defaults wrong: %+v", m.Limits)
 	}
-	// Import body cap is 20 MiB (SEC-065 / FR-API-124 spec default), distinct
+	// Import body cap is 20 MiB (the documented default), distinct
 	// from the ordinary 2 MiB endpoint cap.
 	if m.Limits.MaxBodyBytes != 2<<20 {
 		t.Fatalf("limits.max_body_bytes default = %d, want %d", m.Limits.MaxBodyBytes, 2<<20)
@@ -42,7 +42,7 @@ func TestConfig_ManagementDefaults(t *testing.T) {
 	if m.Limits.MaxImportBodyBytes != 20<<20 {
 		t.Fatalf("limits.max_import_body_bytes default = %d, want %d", m.Limits.MaxImportBodyBytes, 20<<20)
 	}
-	// SEC-067: definitions import is rate-limited out of the box (10 s window).
+	// Definitions import is rate-limited out of the box (10 s window).
 	if m.RateLimits.DefinitionsImportSeconds != 10 {
 		t.Fatalf("rate_limits.definitions_import_seconds default = %d, want 10", m.RateLimits.DefinitionsImportSeconds)
 	}
@@ -57,9 +57,8 @@ func TestConfig_ManagementDefaults(t *testing.T) {
 	}
 }
 
-// TestConfig_RefusesInheritAuthOffWithoutAllow: inherit + broker auth disabled
-// without allow_unauthenticated must refuse AND name the exact key
-// (AUTH-040/MIL-003, spec §11 test 2).
+// TestConfig_RefusesInheritAuthOffWithoutAllow checks that inherit + broker auth disabled
+// without allow_unauthenticated is refused AND the error names the exact key.
 func TestConfig_RefusesInheritAuthOffWithoutAllow(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Management.Enabled = true
@@ -87,7 +86,8 @@ func TestConfig_RefusesInheritAuthOffWithoutAllow(t *testing.T) {
 	}
 }
 
-// TestConfig_RefusesBasicWithBadHash (AUTH-003, spec §11 test 3).
+// TestConfig_RefusesBasicWithBadHash checks that basic auth with a non-bcrypt
+// password hash is refused, and a real bcrypt hash validates.
 func TestConfig_RefusesBasicWithBadHash(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Management.Enabled = true
@@ -109,7 +109,8 @@ func TestConfig_RefusesBasicWithBadHash(t *testing.T) {
 	}
 }
 
-// TestConfig_RefusesNoneOnNonLoopback (SEC-111, spec §11 test 4).
+// TestConfig_RefusesNoneOnNonLoopback checks that authentication "none" is refused on a
+// non-loopback address and accepted on loopback.
 func TestConfig_RefusesNoneOnNonLoopback(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Management.Enabled = true
@@ -125,7 +126,7 @@ func TestConfig_RefusesNoneOnNonLoopback(t *testing.T) {
 }
 
 // TestConfig_DisabledIgnoresBadManagement pins the fail-closed note: a disabled
-// surface ignores bad management.* values rather than refusing to boot (§2).
+// surface ignores bad management.* values rather than refusing to boot.
 func TestConfig_DisabledIgnoresBadManagement(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Management.Enabled = false
@@ -138,7 +139,7 @@ func TestConfig_DisabledIgnoresBadManagement(t *testing.T) {
 }
 
 // TestConfig_ManagementEnvBinding proves AMQP_MANAGEMENT_* flows through the
-// existing env transform (OPS-030).
+// existing env transform.
 func TestConfig_ManagementEnvBinding(t *testing.T) {
 	t.Setenv("AMQP_MANAGEMENT_PORT", "15673")
 	t.Setenv("AMQP_MANAGEMENT_ENABLED", "true")
@@ -160,7 +161,7 @@ func TestConfig_ManagementEnvBinding(t *testing.T) {
 	}
 }
 
-// TestConfig_RequireTagKnobIsUnknownKey pins OPS-030: there is deliberately no
+// TestConfig_RequireTagKnobIsUnknownKey pins that there is deliberately no
 // capability-requirement knob, so management.capabilities.require_tag must be
 // reported as an unknown key and ignored.
 func TestConfig_RequireTagKnobIsUnknownKey(t *testing.T) {

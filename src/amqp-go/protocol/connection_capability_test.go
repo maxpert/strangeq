@@ -2,7 +2,7 @@ package protocol
 
 import "testing"
 
-// TestClientSupportsBlocked covers the client-capability query SQ-12 uses to
+// TestClientSupportsBlocked covers the client-capability query the resource alarm uses to
 // decide whether to emit connection.blocked/unblocked to a given connection.
 func TestClientSupportsBlocked(t *testing.T) {
 	cases := []struct {

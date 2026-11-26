@@ -18,7 +18,7 @@ import (
 )
 
 // ============================================================================
-// A2: Builder wiring and CLI flag tests
+// Builder wiring and CLI flag tests
 //
 // Tests that WithTLS() and WithTLSMutualAuth() correctly configure the
 // server via the builder pattern, and that config.Validate() properly

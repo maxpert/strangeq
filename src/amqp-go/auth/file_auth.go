@@ -128,7 +128,7 @@ func (f *FileAuthenticator) load() error {
 			user.VHostPermissions = []interfaces.VHostPermission{
 				{VHost: "/", Permission: migrated},
 			}
-			log.Printf("[auth] WARNING: migrated legacy permissions for user %q to vhost_permissions on / — please update auth file", user.Username)
+			log.Printf("[auth] WARNING: migrated legacy permissions for user %q to vhost_permissions on /; please update auth file", user.Username)
 		}
 		f.users[user.Username] = user
 	}

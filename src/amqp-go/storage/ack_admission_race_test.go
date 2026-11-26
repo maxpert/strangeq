@@ -1,45 +1,45 @@
 package storage
 
-// AN ACKNOWLEDGED TAG MUST NEVER BE ADMITTED INTO THE HOT CACHE.
+// An acknowledged tag must never be admitted into the hot cache.
 //
-// The hot cache is a RAM HOLDER, and the delivery path admits what it reads
-// (the write-through admission). That admission has ONE invariant to keep:
+// The hot cache is a RAM holder, and the delivery path admits what it reads
+// (the write-through admission). That admission has one invariant to keep:
 //
 //	an acknowledged delivery tag is never present in the hot cache, is never
 //	served from it, is never counted by it, and is never admitted to it
 //	after the acknowledgement.
 //
-// WHY IT MATTERS. The hot cache's removal path REPORTS A WIN to the broker
-// (DeleteMessageIfPresentDetailed), and the broker decrements the queue
-// depth on that win. So an acknowledged tag that is resurrected into the hot
-// cache is removed a SECOND time, and the queue depth is decremented a
-// SECOND time for one message — the depth under-counts, and the queue can
+// This matters because the hot cache's removal path reports a win to the
+// broker (DeleteMessageIfPresentDetailed), and the broker decrements the queue
+// depth on that win. An acknowledged tag that is resurrected into the hot
+// cache is removed a second time, and the queue depth is decremented a
+// second time for one message. The depth under-counts, and the queue can
 // exceed its configured limit.
 //
-// THE WINDOW. The reader's admission and the acknowledgement are two
+// The window: the reader's admission and the acknowledgement are two
 // separate acts. If the reader checks the acknowledgement and then admits
-// WITHOUT holding anything that excludes the acknowledgement, an
+// without holding anything that excludes the acknowledgement, an
 // acknowledgement that lands in between is resurrected into the cache.
 //
-// THE FIX (mechanism A). The reader takes the SAME per-tag shard lock the
+// The reader therefore takes the same per-tag shard lock the
 // acknowledgement paths take (coldRemovalShards) and holds it across
 //
 //	(acknowledgement re-check + admission)
 //
-// and DeleteMessage — the OTHER acknowledgement path — takes that lock too.
-// The two are therefore mutually exclusive per tag:
+// and DeleteMessage, the other acknowledgement path, takes that lock too.
+// The two are mutually exclusive per tag:
 //
-//   - the reader first: it admits a tag that is not acknowledged YET; the
+//   - the reader first: it admits a tag that is not acknowledged yet; the
 //     acknowledgement that follows removes the entry (under the same lock)
 //     and acknowledges the WAL, so nothing acknowledged is left resident;
 //   - the acknowledgement first: the reader's re-check (under the lock)
-//     SEES the acknowledgement and refuses the message, admitting nothing.
+//     sees the acknowledgement and refuses the message, admitting nothing.
 //
-// THE FIXTURES force the interleaving deterministically: the seam between the
+// The fixtures force the interleaving deterministically: the seam between the
 // reader's re-check and its admission is a test-only observer
 // (SetColdReadAdmissionForTest). The acknowledgement is issued from another
-// goroutine, through the REAL acknowledgement path, so it takes the same
-// per-tag lock the reader holds — and is therefore BLOCKED for exactly as
+// goroutine, through the real acknowledgement path, so it takes the same
+// per-tag lock the reader holds, and is blocked for exactly as
 // long as the reader's window is open.
 
 import (
@@ -55,13 +55,13 @@ import (
 const ackAdmissionQueue = "ack-admission-race-q"
 
 // ackWindowWait bounds how long the fixture waits for the acknowledgement to
-// land WHILE the reader is parked in the window.
+// land while the reader is parked in the window.
 //
-// It is NOT a threshold on any verdict: the verdict comes from what the
-// reader and the acknowledgement DID, observed after both have finished. The
+// It is not a threshold on any verdict: the verdict comes from what the
+// reader and the acknowledgement did, observed after both have finished. The
 // wait only decides whether the fixture has to keep waiting for an
-// acknowledgement that CANNOT land yet (because the reader holds the
-// per-tag lock) — and in that case the fixture proceeds and asserts the
+// acknowledgement that cannot land yet (because the reader holds the
+// per-tag lock), and in that case the fixture proceeds and asserts the
 // final state.
 const ackWindowWait = 2 * time.Second
 
@@ -69,7 +69,7 @@ const ackWindowWait = 2 * time.Second
 // reader is parked in its (re-check + admission) window.
 //
 // It returns a channel that is closed once the acknowledgement has completed,
-// and a flag that reports whether the acknowledgement completed WHILE the
+// and a flag that reports whether the acknowledgement completed while the
 // reader was still parked (i.e. the reader's window was open).
 func ackInWindow(t *testing.T, ds *StorageEngine, queue string, tag uint64, path string) (done <-chan struct{}, landedInWindow *atomic.Bool) {
 	t.Helper()
@@ -80,7 +80,7 @@ func ackInWindow(t *testing.T, ds *StorageEngine, queue string, tag uint64, path
 		if q != queue || gotTag != tag {
 			return
 		}
-		// The acknowledgement, through the REAL acknowledgement path, from
+		// The acknowledgement, through the real acknowledgement path, from
 		// another goroutine: that path takes the per-tag shard lock, which
 		// the reader holds for exactly the window under test.
 		go func() {
@@ -94,7 +94,7 @@ func ackInWindow(t *testing.T, ds *StorageEngine, queue string, tag uint64, path
 		}()
 		select {
 		case <-ackFinished:
-			// The acknowledgement landed WHILE the reader was still parked:
+			// The acknowledgement landed while the reader was still parked:
 			// the reader's window was open.
 			landed.Store(true)
 		case <-time.After(ackWindowWait):
@@ -108,7 +108,7 @@ func ackInWindow(t *testing.T, ds *StorageEngine, queue string, tag uint64, path
 }
 
 // TestDeliveryRead_DoesNotAdmitAnAcknowledgedTag_PlainAckPath forces the
-// interleaving on the PLAIN acknowledgement path (DeleteMessage: the hot-cache
+// interleaving on the plain acknowledgement path (DeleteMessage: the hot-cache
 // removal and the WAL acknowledgement, both under the per-tag shard lock).
 func TestDeliveryRead_DoesNotAdmitAnAcknowledgedTag_PlainAckPath(t *testing.T) {
 	ds := newColdReadStorage(t, t.TempDir())
@@ -130,7 +130,7 @@ func TestDeliveryRead_DoesNotAdmitAnAcknowledgedTag_PlainAckPath(t *testing.T) {
 		t.Fatal("the acknowledgement never completed")
 	}
 
-	// (1) THE READER MUST NOT LEAVE AN ACKNOWLEDGED ENTRY RESIDENT.
+	// (1) The reader must not leave an acknowledged entry resident.
 	_, _, resident := ds.hot.GetResident(ackAdmissionQueue, tag)
 	require.False(t, resident,
 		"an acknowledged tag must never be resident in the hot cache")
@@ -138,7 +138,7 @@ func TestDeliveryRead_DoesNotAdmitAnAcknowledgedTag_PlainAckPath(t *testing.T) {
 	require.False(t, served,
 		"an acknowledged tag must never be served from the hot cache")
 
-	// (2) A SUBSEQUENT READ MUST NOT SERVE IT.
+	// (2) A subsequent read must not serve it.
 	again, err := ds.GetMessageForDelivery(ackAdmissionQueue, tag)
 	require.ErrorIs(t, err, interfaces.ErrMessageNotFound,
 		"an acknowledged tag must not be served by a later read")
@@ -148,15 +148,15 @@ func TestDeliveryRead_DoesNotAdmitAnAcknowledgedTag_PlainAckPath(t *testing.T) {
 		"an acknowledged tag must not be served by a later peek")
 	require.Nil(t, peeked)
 
-	// (3) THE REPORTED COUNT MUST NOT INCLUDE IT.
+	// (3) The reported count must not include it.
 	count, err := ds.GetQueueMessageCount(ackAdmissionQueue)
 	require.NoError(t, err)
 	require.Equal(t, 0, count,
 		"an acknowledged tag must never be counted by the hot cache")
 
-	// (4) THE QUEUE DEPTH MUST NOT BE DECREMENTED TWICE FOR ONE MESSAGE.
+	// (4) The queue depth must not be decremented twice for one message.
 	// The removal reports a win to the broker, and the broker decrements the
-	// depth on that win — so an acknowledged tag must NOT report a win.
+	// depth on that win, so an acknowledged tag must not report a win.
 	removed, wasResident, err := ds.DeleteMessageIfPresentDetailed(ackAdmissionQueue, tag)
 	require.NoError(t, err)
 	require.False(t, removed,
@@ -171,7 +171,7 @@ func TestDeliveryRead_DoesNotAdmitAnAcknowledgedTag_PlainAckPath(t *testing.T) {
 }
 
 // TestDeliveryRead_DoesNotAdmitAnAcknowledgedTag_DetailedAckPath forces the
-// SAME interleaving on the OTHER acknowledgement path
+// same interleaving on the other acknowledgement path
 // (DeleteMessageIfPresentDetailed: the broker's deleteIfPresent). It is the
 // path the broker uses for a consumer ack, so it is the one whose double
 // decrement the queue depth actually suffers.
@@ -212,8 +212,8 @@ func TestDeliveryRead_DoesNotAdmitAnAcknowledgedTag_DetailedAckPath(t *testing.T
 			"window: the reader's check and admission are not atomic with the acknowledgement")
 }
 
-// TestDeliveryRead_RefusesAnAlreadyAcknowledgedTag: a tag that is
-// ALREADY acknowledged is refused by the delivery read, and nothing is
+// TestDeliveryRead_RefusesAnAlreadyAcknowledgedTag checks that a tag that is
+// already acknowledged is refused by the delivery read, and nothing is
 // admitted.
 func TestDeliveryRead_RefusesAnAlreadyAcknowledgedTag(t *testing.T) {
 	ds := newColdReadStorage(t, t.TempDir())
@@ -238,8 +238,8 @@ func TestDeliveryRead_RefusesAnAlreadyAcknowledgedTag(t *testing.T) {
 	require.Equal(t, 0, count, "an acknowledged tag must not be counted")
 }
 
-// TestDeliveryRead_AdmitsAnUnacknowledgedTag is the POSITIVE CONTROL: with no
-// acknowledgement in the window, the delivery read DOES admit what it read.
+// TestDeliveryRead_AdmitsAnUnacknowledgedTag is the positive control: with no
+// acknowledgement in the window, the delivery read does admit what it read.
 // Without it, the fixtures above would pass on a reader that admits nothing
 // at all.
 func TestDeliveryRead_AdmitsAnUnacknowledgedTag(t *testing.T) {

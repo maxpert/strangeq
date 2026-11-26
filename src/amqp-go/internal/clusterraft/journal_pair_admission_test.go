@@ -11,6 +11,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// pairNodeRequestCap is the node-wide admission limit both streams share.
+const pairNodeRequestCap = 1024
+
 type pairAdmissionGate struct {
 	*os.File
 	enabled atomic.Bool
@@ -29,8 +32,8 @@ func (f *pairAdmissionGate) Sync() error {
 	return f.File.Sync()
 }
 
-// This fixture compiles against the already-verified, independent-owner
-// prototype. Expected RED there: the 65th aggregate reservation is accepted.
+// Two streams on one node share the node request cap: a reservation past the
+// cap is refused even when neither per-stream limit has been reached.
 func TestNodeJournalPairPreservesOriginalAggregateRequestAdmission(t *testing.T) {
 	var gates [2]*pairAdmissionGate
 	for index := range gates {
@@ -55,15 +58,15 @@ func TestNodeJournalPairPreservesOriginalAggregateRequestAdmission(t *testing.T)
 			t.Fatal("stream never reached its held active durability fence")
 		}
 	}
-	// Both active copies are still reserved. Add 62 queued copies, split
-	// evenly, so neither original per-stream limit would reject the next one.
-	for request := range 62 {
+	// Both active copies are still reserved. Add queued copies up to the node
+	// cap, split evenly, so neither per-stream limit would reject the next one.
+	for request := range pairNodeRequestCap - 2 {
 		index := request % 2
 		_, err := node.streams[index].store.writer.enqueue(uint64(index+1), []byte("queued"), true)
 		require.NoError(t, err)
 	}
 	result, err := node.streams[1].store.writer.enqueue(2, []byte("excess"), true)
-	require.ErrorIs(t, err, errJournalBusy, "two streams must retain the original 64-request node cap")
+	require.ErrorIs(t, err, errJournalBusy, "two streams must share the node request cap")
 	require.Nil(t, result)
 }
 
@@ -113,7 +116,7 @@ func TestNodeJournalPairRecoversSharedBudgetFromSyncedValidatedEnds(t *testing.T
 	require.Equal(t, expected, actual)
 	require.Equal(t, int64(8<<30), quota.limit)
 	require.Equal(t, 128<<20, budget.maxPendingBytes)
-	require.Equal(t, 64, budget.maxPendingRequests)
+	require.Equal(t, pairNodeRequestCap, budget.maxPendingRequests)
 	var physical int64
 	for _, path := range paths {
 		info, err := os.Stat(path)

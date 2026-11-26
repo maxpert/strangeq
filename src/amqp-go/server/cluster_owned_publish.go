@@ -20,9 +20,9 @@ func (b *ClusterBroker) ownedPublisher() clusterOwnedPublisher {
 	return nil
 }
 
-func (b *ClusterBroker) submitPublishRecord(ctx context.Context, target clusterTarget, record clusterqueue.PublishRecord) (clusterqueue.QueueResponse, error) {
+func (b *ClusterBroker) submitPublishRecord(ctx context.Context, target clusterTarget, record clusterqueue.PublishRecord, tag clusterqueue.PublishTag) (clusterqueue.QueueResponse, error) {
 	if owned := b.ownedPublisher(); owned != nil {
-		command, err := clusterqueue.EncodeOwnedPublishCommand(target.Queue, target.Incarnation, record)
+		command, err := clusterqueue.EncodeOwnedTaggedPublishCommand(target.Queue, target.Incarnation, record, tag)
 		if err != nil {
 			return clusterqueue.QueueResponse{}, err
 		}
@@ -32,22 +32,22 @@ func (b *ClusterBroker) submitPublishRecord(ctx context.Context, target clusterT
 		}
 		return clusterqueue.DecodeResponse(wire)
 	}
-	command, err := clusterqueue.EncodePublishCommand(target.Queue, target.Incarnation, record)
+	command, err := clusterqueue.EncodeTaggedPublishCommand(target.Queue, target.Incarnation, record, tag)
 	if err != nil {
 		return clusterqueue.QueueResponse{}, err
 	}
 	return b.executeEncoded(ctx, target.Queue, command, false)
 }
 
-func (b *ClusterBroker) submitPublishBatch(ctx context.Context, target clusterTarget, records []clusterqueue.PublishRecord) ([]byte, error) {
+func (b *ClusterBroker) submitPublishBatch(ctx context.Context, target clusterTarget, records []clusterqueue.PublishRecord, tag clusterqueue.PublishTag) ([]byte, error) {
 	if owned := b.ownedPublisher(); owned != nil {
-		command, err := clusterqueue.EncodeOwnedPublishBatchRecords(target.Queue, target.Incarnation, records)
+		command, err := clusterqueue.EncodeOwnedTaggedPublishBatchRecords(target.Queue, target.Incarnation, records, tag)
 		if err != nil {
 			return nil, err
 		}
 		return owned.SubmitOwned(ctx, target.Queue, command)
 	}
-	command, err := clusterqueue.EncodePublishBatchRecords(target.Queue, target.Incarnation, records)
+	command, err := clusterqueue.EncodeTaggedPublishBatchRecords(target.Queue, target.Incarnation, records, tag)
 	if err != nil {
 		return nil, err
 	}

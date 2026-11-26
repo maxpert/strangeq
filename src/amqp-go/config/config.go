@@ -29,14 +29,14 @@ func DefaultConfig() *AMQPConfig {
 			HeartbeatIntervalMS:    60000, // 60 seconds
 			TCPKeepAlive:           true,
 			TCPKeepAliveIntervalMS: 30000,      // 30 seconds
-			ReadBufferSize:         256 * 1024, // 256 KiB SO_RCVBUF (SQ-2)
-			WriteBufferSize:        256 * 1024, // 256 KiB SO_SNDBUF (SQ-2)
-			ReadCoalesceBufferSize: 64 * 1024,  // 64 KiB bufio read-coalescing buffer (SQ-1)
+			ReadBufferSize:         256 * 1024, // 256 KiB SO_RCVBUF
+			WriteBufferSize:        256 * 1024, // 256 KiB SO_SNDBUF
+			ReadCoalesceBufferSize: 64 * 1024,  // 64 KiB bufio read-coalescing buffer
 
 			ReaderOverflowFlowBytes:    8 << 20,  // 8 MiB: assert channel.flow(false)
 			ReaderOverflowHardCapBytes: 64 << 20, // 64 MiB: close the connection
-			ReaderBackpressureProbeMS:  5,        // 5 ms reader-backpressure probe (SQ-13)
-			// WS-I Phase B: 0 = default publish-inflight lease budget
+			ReaderBackpressureProbeMS:  5,        // 5 ms reader-backpressure probe
+			// 0 = default publish-inflight lease budget
 			// (4 × storage.WALBatchSealBytesDefault = 256 MiB).
 			PublishInflightBudgetBytes: 0,
 		},
@@ -85,10 +85,9 @@ func DefaultConfig() *AMQPConfig {
 			Port:         9419,
 			PprofEnabled: false,
 		},
-		// Management (control plane) is OFF and loopback-only by default
-		// (SEC-001/002). Every value here is the documented default of
-		// spec mgmt-01 §2; the surface refuses to start on an unsafe
-		// combination rather than degrading silently (AUTH-040/041/SEC-111).
+		// Management (control plane) is OFF and loopback-only by default.
+		// Every value here is the documented default; the surface refuses to start on an unsafe
+		// combination rather than degrading silently.
 		Management: interfaces.ManagementConfig{
 			Enabled:        false,
 			Address:        "127.0.0.1",
@@ -102,17 +101,17 @@ func DefaultConfig() *AMQPConfig {
 				MaxPageSize:           500,
 				RequestTimeoutSeconds: 30,
 				MaxInFlight:           64,
-				MaxBodyBytes:          2 << 20,  // 2 MiB (SEC-065)
-				MaxImportBodyBytes:    20 << 20, // 20 MiB (SEC-065/FR-API-124, spec default)
-				MaxResponseBytes:      4 << 20,  // 4 MiB (FR-CONV-083)
-				MaxNameBytes:          256,      // SEC-085
+				MaxBodyBytes:          2 << 20,  // 2 MiB
+				MaxImportBodyBytes:    20 << 20, // 20 MiB
+				MaxResponseBytes:      4 << 20,  // 4 MiB
+				MaxNameBytes:          256,
 			},
 			RateLimits: interfaces.ManagementRateLimitsConfig{
 				Publish: 0,
 				Get:     0,
 				Purge:   0,
 				Declare: 0,
-				// SEC-067: one definitions import per principal per 10 s by
+				// One definitions import per principal per 10 s by
 				// default. 0 disables the limit.
 				DefinitionsImportSeconds: 10,
 			},
@@ -170,16 +169,16 @@ func DefaultConfig() *AMQPConfig {
 			// byte-bounded rather than entry-bounded.
 			//
 			// The hot cache replaces the 64K-slot ring, whose 80% spill
-			// threshold was 52,428 ENTRIES -- an entry count, with no byte
+			// threshold was 52,428 ENTRIES, an entry count with no byte
 			// bound at all, so its capacity in bytes grew with the body size.
 			// An entry-count budget of 52,428 would therefore hold 3.3 GiB of
 			// 64 KiB bodies for ONE queue, which is exactly the memory the
 			// byte bound exists to prevent.
 			//
-			// 16 MiB was too small: at the charge formula
+			// 16 MiB is too small: at the charge formula
 			// (512 + queue + body + ...) it holds only ~25.4k messages, and
-			// the LRU evicts the OLDEST entry -- which is precisely a FIFO
-			// consumer's next target -- so nearly every read became a cold
+			// the LRU evicts the OLDEST entry, which is precisely a FIFO
+			// consumer's next target, so nearly every read becomes a cold
 			// read and the durable queue's delivery rate was pinned to the
 			// fsync cadence. 64 MiB roughly doubles the resident set.
 			//
@@ -187,7 +186,7 @@ func DefaultConfig() *AMQPConfig {
 			// bodies: 129,553 at an empty body, 65,154 at 512 B, 52,184 at
 			// 768 B, 43,520 at 1 KiB and 14,544 at 4 KiB. At 1 KiB and above
 			// the resident set is smaller than the ring's, by design: that
-			// is the memory the 64 KiB rows win on.
+			// is where the large-body memory savings come from.
 			//
 			// The global budget stays at 256 MiB.
 			HotCacheQueueBytes:  storage.DefaultHotCacheQueueBytes,  // 64 MiB per queue
@@ -200,12 +199,12 @@ func DefaultConfig() *AMQPConfig {
 
 			// Background Maintenance
 			//
-			// The WAL RECLAIM (unlink a file whose records are all
-			// acknowledged) runs every second. Its LATENCY IS A MEMORY BOUND:
+			// The WAL reclaim (unlink a file whose records are all
+			// acknowledged) runs every second. Its latency is a memory bound:
 			// a file that is not reclaimed keeps its per-file inventory alive,
 			// and at 64 KiB bodies the WAL rolls ~28 times a second, so a
 			// slow reclaim retains thousands of files' worth of inventory.
-			// The sweep itself is cheap -- it walks the old files and unlinks
+			// The sweep itself is cheap: it walks the old files and unlinks
 			// the fully acknowledged ones; it does not touch the acknowledged
 			// records themselves.
 			//
@@ -231,7 +230,7 @@ type AMQPConfig struct {
 	Cluster        ClusterConfig                  `json:"cluster,omitzero"`
 }
 
-// Management authentication modes (spec mgmt-01 §5.1).
+// Management authentication modes.
 const (
 	ManagementAuthenticationInherit = "inherit"
 	ManagementAuthenticationBasic   = "basic"
@@ -328,7 +327,7 @@ func (c *AMQPConfig) Validate() error {
 		return fmt.Errorf("reader backpressure probe interval must be non-negative: %d ms", c.Network.ReaderBackpressureProbeMS)
 	}
 
-	// WS-I Phase B: the publish-inflight lease budget is -1 (disabled), 0
+	// The publish-inflight lease budget is -1 (disabled), 0
 	// (default 256 MiB), or an explicit budget of at least 1 MiB.
 	if v := c.Network.PublishInflightBudgetBytes; v < -1 || (v > 0 && v < 1<<20) {
 		return fmt.Errorf("publish inflight budget must be -1 (disabled), 0 (default), or >= 1 MiB: %d", v)
@@ -398,7 +397,7 @@ func (c *AMQPConfig) Validate() error {
 
 	// Hot cache validation (segstore v1)
 	//
-	// THE COMPARISON IS BETWEEN THE EFFECTIVE BUDGETS.
+	// The comparison is between the effective budgets.
 	//
 	// The storage layer SUBSTITUTES a default when the engine configuration
 	// leaves a budget unset (storage.DefaultHotCacheQueueBytes /
@@ -406,11 +405,11 @@ func (c *AMQPConfig) Validate() error {
 	// exactly the case where a default is what the broker will actually run
 	// with. Comparing the RAW values therefore let a configuration through
 	// whose GLOBAL budget is smaller than the PER-QUEUE budget the storage
-	// layer will apply -- e.g. `hot_cache_queue_bytes: 0` (unset, so 64 MiB)
+	// layer will apply, e.g. `hot_cache_queue_bytes: 0` (unset, so 64 MiB)
 	// with `hot_cache_global_bytes: 33554432` (32 MiB). That configuration
 	// produces newHotCache(64 MiB, 32 MiB): the per-queue budget can never
 	// bind, the GLOBAL eviction is always the one that fires, and the
-	// queue-local eviction -- the fix for the multi-queue starvation -- is
+	// queue-local eviction, which prevents multi-queue starvation, is
 	// dead in that configuration.
 	//
 	// So the defaults are resolved FIRST and the EFFECTIVE budgets are the
@@ -497,7 +496,7 @@ func (c *AMQPConfig) Validate() error {
 
 	// Management (control plane). Only validated when enabled: an explicitly
 	// disabled surface ignores bad management.* values rather than refusing to
-	// boot the broker (spec mgmt-01 §2 fail-closed note).
+	// boot the broker (fail-closed).
 	if err := c.validateManagement(); err != nil {
 		return err
 	}

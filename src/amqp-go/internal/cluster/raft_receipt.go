@@ -56,6 +56,9 @@ func (n *Node) Raft(ctx context.Context, id uint64, messages []*pb.Message) erro
 	if err != nil {
 		return err
 	}
+	if err := prepareSnapshotTokens(group, batch.messages); err != nil {
+		return err
+	}
 	if err := n.admitRaftBatch(ctx, id, group, batch); err != nil {
 		return err
 	}
@@ -204,6 +207,9 @@ func (n *Node) stepRaftBatch(group *clusterraft.Group, batch raftInboundBatch) e
 	for _, message := range batch.messages {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if message.GetType() == pb.MsgApp && len(message.GetEntries()) != 0 && n.dropAppends.Load() {
+			continue
 		}
 		err := group.Step(ctx, message)
 		if errors.Is(err, clusterraft.ErrBusy) {

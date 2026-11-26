@@ -3,9 +3,8 @@ package main
 import "testing"
 
 // TestEvaluate_SecOp_CatchesRegressionOverThreshold is the unit-level proof
-// that a >2% significant sec/op delta fails the gate — the same rule
-// exercised end-to-end in the injected-regression proof documented in the
-// W0 report.
+// that a >2% significant sec/op delta fails the gate, using the same rule
+// exercised end-to-end against an injected regression.
 func TestEvaluate_SecOp_CatchesRegressionOverThreshold(t *testing.T) {
 	results := []benchResult{
 		{metric: "sec/op", name: "Foo-8", significant: true, deltaPct: 6.0},
@@ -20,8 +19,8 @@ func TestEvaluate_SecOp_CatchesRegressionOverThreshold(t *testing.T) {
 }
 
 // TestEvaluate_SecOp_PassesUnderThreshold proves the gate does not fire on
-// a significant but sub-2% delta (the "one atomic load" case the design
-// doc's standing performance gate is calibrated for).
+// a significant but sub-2% delta (the "one atomic load" case the standing
+// performance gate is calibrated for).
 func TestEvaluate_SecOp_PassesUnderThreshold(t *testing.T) {
 	results := []benchResult{
 		{metric: "sec/op", name: "Foo-8", significant: true, deltaPct: 1.5},
@@ -31,8 +30,8 @@ func TestEvaluate_SecOp_PassesUnderThreshold(t *testing.T) {
 	}
 }
 
-// TestEvaluate_SecOp_PassesAtExactThreshold: the gate's own wording is
-// "any benchmark mean delta > +2%" — strictly greater than, so exactly 2.0%
+// TestEvaluate_SecOp_PassesAtExactThreshold checks that the gate's wording is
+// "any benchmark mean delta > +2%", strictly greater than, so exactly 2.0%
 // must pass.
 func TestEvaluate_SecOp_PassesAtExactThreshold(t *testing.T) {
 	results := []benchResult{
@@ -44,7 +43,7 @@ func TestEvaluate_SecOp_PassesAtExactThreshold(t *testing.T) {
 }
 
 // TestEvaluate_SecOp_NonSignificantNeverFails proves noise (a large raw
-// delta that benchstat itself called "~") never fails the gate — this is
+// delta that benchstat itself called "~") never fails the gate. This is
 // what -count=10 and benchstat's two-sample test are for, versus a naive
 // raw-percentage-only check.
 func TestEvaluate_SecOp_NonSignificantNeverFails(t *testing.T) {
@@ -56,7 +55,7 @@ func TestEvaluate_SecOp_NonSignificantNeverFails(t *testing.T) {
 	}
 }
 
-// TestEvaluate_SecOp_ImprovementNeverFails: a significant DECREASE
+// TestEvaluate_SecOp_ImprovementNeverFails checks that a significant decrease
 // (deltaPct negative) is an improvement, never a regression, regardless of
 // magnitude.
 func TestEvaluate_SecOp_ImprovementNeverFails(t *testing.T) {
@@ -69,8 +68,8 @@ func TestEvaluate_SecOp_ImprovementNeverFails(t *testing.T) {
 }
 
 // TestEvaluate_AllocsOp_AnySignificantIncreaseFails proves allocs/op (and
-// B/op) are gated by significance alone, not a magnitude threshold — brief
-// point 4: "not a raw 0-delta" (existing benches jitter ±1 alloc) but ANY
+// B/op) are gated by significance alone, not a magnitude threshold or a raw
+// zero delta (existing benchmarks jitter by about one alloc). Any
 // benchstat-significant increase, however small the percentage, is still a
 // real allocation added on a path that is supposed to add none when its
 // feature is unset.
@@ -84,8 +83,8 @@ func TestEvaluate_AllocsOp_AnySignificantIncreaseFails(t *testing.T) {
 	}
 }
 
-// TestEvaluate_AllocsOp_JitterNeverFails proves the ±1-alloc jitter the
-// brief calls out (existing benches) is absorbed by benchstat's own
+// TestEvaluate_AllocsOp_JitterNeverFails proves the one-alloc jitter of
+// existing benchmarks is absorbed by benchstat's own
 // significance test, not by this function re-deriving a tolerance.
 func TestEvaluate_AllocsOp_JitterNeverFails(t *testing.T) {
 	results := []benchResult{
@@ -118,7 +117,7 @@ func TestEvaluate_MissingFromNew_HardFailsOnce(t *testing.T) {
 }
 
 // TestEvaluate_MissingFromBaseline_NeverFails proves a benchmark newly
-// added in this run (not yet in the baseline) never fails — it's
+// added in this run (not yet in the baseline) never fails. It's
 // informational, so adding coverage doesn't self-block before
 // make bench-baseline-refresh is run.
 func TestEvaluate_MissingFromBaseline_NeverFails(t *testing.T) {

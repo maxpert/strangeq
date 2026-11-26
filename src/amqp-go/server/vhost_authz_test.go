@@ -17,7 +17,7 @@ import (
 )
 
 // ============================================================================
-// B3: Vhost access check + loopback restriction tests (spec-driven)
+// Vhost access check + loopback restriction tests (spec-driven)
 //
 // AMQP 0.9.1 spec, connection.open "security" rule (SHOULD):
 //   "The server SHOULD verify that the client has permission to access
@@ -67,7 +67,7 @@ func newNonLoopbackPipeConn(t *testing.T) *protocol.Connection {
 }
 
 // encodeConnectionOpen builds the method payload of a connection.open frame
-// (class 10, method 40, after the 4-byte prefix) with the given virtual host —
+// (class 10, method 40, after the 4-byte prefix) with the given virtual host,
 // the shape processConnectionOpen takes.
 func encodeConnectionOpen(t *testing.T, vhost string) []byte {
 	t.Helper()
@@ -108,7 +108,7 @@ func newAuthzTestServer(t *testing.T, authEnabled bool, authenticator interfaces
 		registry.Register(&auth.PlainMechanism{})
 		srv.MechanismRegistry = NewMechanismRegistryAdapter(registry)
 	}
-	// E8/C4: a bare &Server{} has ownsBroker=false, ownsStorage=false and
+	// A bare &Server{} has ownsBroker=false, ownsStorage=false and
 	// storage==nil, so Shutdown closes neither. Close explicitly, broker FIRST
 	// (it stops the per-queue reapers), storage second.
 	t.Cleanup(func() {
@@ -164,7 +164,7 @@ func TestVHostAccessAllowed(t *testing.T) {
 		t.Fatalf("GetUser failed: %v", err)
 	}
 	conn.User = user
-	conn.Username = user.Username // WS-B: production sets both at start-ok
+	conn.Username = user.Username // Production sets both at start-ok
 
 	// Process connection.open for vhost "/"
 	err = srv.processConnectionOpen(conn, encodeConnectionOpen(t, "/"))
@@ -195,7 +195,7 @@ func TestVHostAccessRefused(t *testing.T) {
 		t.Fatalf("GetUser failed: %v", err)
 	}
 	conn.User = user
-	conn.Username = user.Username // WS-B: production sets both at start-ok
+	conn.Username = user.Username // Production sets both at start-ok
 
 	// User has permission for /prod but not /dev
 	err = srv.processConnectionOpen(conn, encodeConnectionOpen(t, "/dev"))
@@ -238,7 +238,7 @@ func TestLoopbackGuestAllowed(t *testing.T) {
 		t.Fatalf("GetUser failed: %v", err)
 	}
 	conn.User = user
-	conn.Username = user.Username // WS-B: production sets both at start-ok
+	conn.Username = user.Username // Production sets both at start-ok
 
 	// Guest from localhost should be allowed
 	err = srv.processConnectionOpen(conn, encodeConnectionOpen(t, "/"))
@@ -267,7 +267,7 @@ func TestLoopbackGuestRefused(t *testing.T) {
 		t.Fatalf("GetUser failed: %v", err)
 	}
 	conn.User = user
-	conn.Username = user.Username // WS-B: production sets both at start-ok
+	conn.Username = user.Username // Production sets both at start-ok
 
 	// Guest from non-localhost should be refused
 	err = srv.processConnectionOpen(conn, encodeConnectionOpen(t, "/"))
@@ -296,7 +296,7 @@ func TestLoopbackNonGuestAllowed(t *testing.T) {
 		t.Fatalf("GetUser failed: %v", err)
 	}
 	conn.User = user
-	conn.Username = user.Username // WS-B: production sets both at start-ok
+	conn.Username = user.Username // Production sets both at start-ok
 
 	// Non-guest user from non-localhost should be allowed
 	err = srv.processConnectionOpen(conn, encodeConnectionOpen(t, "/"))
@@ -306,7 +306,7 @@ func TestLoopbackNonGuestAllowed(t *testing.T) {
 }
 
 func TestVHostAccessAuthEnabledNilUser(t *testing.T) {
-	// MAJOR-2: When authorization is enabled but conn.User is nil,
+	// When authorization is enabled but conn.User is nil,
 	// the connection must be refused (fail-closed, not fail-open).
 	srv := newAuthzTestServer(t, true, nil) // auth enabled, no authenticator
 	conn := newLoopbackPipeConn(t)
@@ -319,7 +319,7 @@ func TestVHostAccessAuthEnabledNilUser(t *testing.T) {
 }
 
 func TestVHostAccessEmptyPermissions(t *testing.T) {
-	// MINOR-5: User with no VHostPermissions at all should be refused
+	// User with no VHostPermissions at all should be refused
 	authenticator := writeAuthFileForTest(t, []auth.UserEntry{
 		{
 			Username:         "noperm",
@@ -336,7 +336,7 @@ func TestVHostAccessEmptyPermissions(t *testing.T) {
 		t.Fatalf("GetUser failed: %v", err)
 	}
 	conn.User = user
-	conn.Username = user.Username // WS-B: production sets both at start-ok
+	conn.Username = user.Username // Production sets both at start-ok
 
 	err = srv.processConnectionOpen(conn, encodeConnectionOpen(t, "/"))
 	if err == nil {

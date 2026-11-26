@@ -45,7 +45,7 @@ func startDaemon(logFile string) error {
 
 	if err := waitDaemonReady(readPipe); err != nil {
 		if logFile == "" {
-			fmt.Fprintf(os.Stderr, "daemon failed to start: %v; stderr was /dev/null — set server.logfile to capture the failure\n", err)
+			fmt.Fprintf(os.Stderr, "daemon failed to start: %v; stderr was /dev/null; set server.logfile to capture the failure\n", err)
 		} else {
 			fmt.Fprintf(os.Stderr, "daemon failed to start: %v; see %s\n", err, logFile)
 		}

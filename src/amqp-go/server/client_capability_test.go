@@ -10,7 +10,7 @@ import (
 )
 
 // TestHandleConnectionStartOK_StoresClientCapabilities exercises the full
-// SQ-12 parse->store->query path: the client-advertised capabilities in
+// Resource-alarm parse->store->query path: the client-advertised capabilities in
 // connection.start-ok land on protocol.Connection so emission can later be
 // gated on the client's connection.blocked opt-in.
 func TestHandleConnectionStartOK_StoresClientCapabilities(t *testing.T) {
@@ -59,7 +59,7 @@ func TestHandleConnectionStartOK_StoresClientCapabilities(t *testing.T) {
 }
 
 // TestHandleConnectionStartOK_NoBlockedCapability verifies a client that omits
-// the connection.blocked capability is not treated as opted-in — SQ-12 must
+// the connection.blocked capability is not treated as opted-in; the resource alarm must
 // never emit blocked frames to it.
 func TestHandleConnectionStartOK_NoBlockedCapability(t *testing.T) {
 	cfg := config.DefaultConfig()

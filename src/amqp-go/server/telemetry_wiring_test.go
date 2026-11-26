@@ -39,13 +39,14 @@ type noConsumerBroker struct{ UnifiedBroker }
 
 func (noConsumerBroker) GetConsumerForDelivery(uint64) (string, bool) { return "", false }
 
-// wireSpy records the spec 06 server-side hot-path families through the
+// wireSpy records the server-side hot-path families through the
 // MetricsCollector surface (the methods this spy does not override fall
 // through to NoOpMetricsCollector).
 type wireSpy struct {
 	NoOpMetricsCollector
 	pubRefusedMaxLen  atomic.Int64
 	pubRefusedClosed  atomic.Int64
+	pubRefusedUnres   atomic.Int64
 	depthGateArmed    atomic.Int64
 	consumerRegErrors atomic.Int64
 	dropped           atomic.Int64
@@ -86,6 +87,8 @@ func (s *wireSpy) RecordPublishRefused(reason string) {
 		s.pubRefusedMaxLen.Add(1)
 	case PublishRefusedQueueClosed:
 		s.pubRefusedClosed.Add(1)
+	case PublishRefusedUnresolved:
+		s.pubRefusedUnres.Add(1)
 	}
 }
 func (s *wireSpy) RecordDepthGateArmed()        { s.depthGateArmed.Add(1) }
@@ -105,7 +108,7 @@ func (s *wireSpy) RecordStorageCloseError()       { s.storageCloseErrs.Add(1) }
 func (s *wireSpy) RecordResourceAlarmTrip(string) { s.alarmTrips.Add(1) }
 func (s *wireSpy) RecordPanic(string)             { s.panics.Add(1) }
 
-// TestRecoveryFaultSink_Forwards pins the recovery sink wiring (spec 06 §3.2):
+// TestRecoveryFaultSink_Forwards pins the recovery sink wiring:
 // a fault and a discarded-record count pass through to the sink by value.
 func TestRecoveryFaultSink_Forwards(t *testing.T) {
 	var gotFaults []string
@@ -135,9 +138,8 @@ func (r *recordingRecoverySink) RecordRecoveryDiscardedRecords(stage string, n i
 	r.disc(stage, n)
 }
 
-// TestApplyAlarmBits_TripCounter (spec 06 §5 test #22): the 0->nonzero edge
-// counts one trip per active resource; a repeat inside the alarmed state and a
-// clear do not.
+// TestApplyAlarmBits_TripCounter checks that the 0->nonzero edge counts one trip per active
+// resource; a repeat inside the alarmed state and a clear do not.
 func TestApplyAlarmBits_TripCounter(t *testing.T) {
 	spy := &wireSpy{}
 	s := &Server{Log: zap.NewNop(), MetricsCollector: spy}
@@ -157,9 +159,8 @@ func TestApplyAlarmBits_TripCounter(t *testing.T) {
 	assert.Equal(t, int64(4), spy.alarmTrips.Load(), "both resources ticking on one edge counts two trips")
 }
 
-// TestPanicsCounter_Component (spec 06 §5 test #23): a recovered panic is
-// counted under its bounded component; an unknown goroutine name maps to
-// "other" rather than leaking the raw name.
+// TestPanicsCounter_Component checks that a recovered panic is counted under its bounded component;
+// an unknown goroutine name maps to "other" rather than leaking the raw name.
 func TestPanicsCounter_Component(t *testing.T) {
 	spy := &wireSpy{}
 	s := &Server{Log: zap.NewNop(), MetricsCollector: spy}
@@ -174,8 +175,8 @@ func TestPanicsCounter_Component(t *testing.T) {
 	assert.Equal(t, PanicComponentOther, panicComponent("ack-processor"))
 }
 
-// TestPublishRefused_MaxLength (spec 06 §5 test #11): publishing past
-// x-max-length:1 with reject-publish counts a bounded refusal, once.
+// TestPublishRefused_MaxLength checks that publishing past x-max-length:1 with reject-publish counts
+// a bounded refusal, once.
 func TestPublishRefused_MaxLength(t *testing.T) {
 	srv := newTinyRingServer(t)
 	spy := &wireSpy{}
@@ -200,8 +201,8 @@ func TestPublishRefused_MaxLength(t *testing.T) {
 		"the second publish must be counted as an x_max_length refusal")
 }
 
-// TestPublishRefused_QueueClosed (spec 06 §5 test #12): a publish refused with
-// ErrQueueClosed after routing counts the bounded queue_closed reason.
+// TestPublishRefused_QueueClosed checks that a publish refused with ErrQueueClosed after routing
+// counts the bounded queue_closed reason.
 func TestPublishRefused_QueueClosed(t *testing.T) {
 	spy := &wireSpy{}
 	srv := newTinyRingServer(t)
@@ -216,7 +217,7 @@ func TestPublishRefused_QueueClosed(t *testing.T) {
 	assert.Equal(t, int64(0), spy.pubRefusedMaxLen.Load())
 }
 
-// TestDeliveriesRequeued_Counter (spec 06 §5 test #15, counter half): a
+// TestDeliveriesRequeued_Counter (counter half): a
 // vanished consumer's deliveries are DROPPED, not counted as requeued. The
 // requeue counter counts only deliveries whose RejectMessage actually landed.
 func TestDeliveriesRequeued_Counter(t *testing.T) {
@@ -231,8 +232,7 @@ func TestDeliveriesRequeued_Counter(t *testing.T) {
 	assert.Equal(t, int64(2), spy.dropped.Load())
 }
 
-// TestConsumerRegisterError (spec 06 §5 test #16): a refused basic.consume
-// registration is counted.
+// TestConsumerRegisterError checks that a refused basic.consume registration is counted.
 func TestConsumerRegisterError(t *testing.T) {
 	srv := newTransactionTestServer(t)
 	spy := &wireSpy{}
@@ -247,9 +247,9 @@ func TestConsumerRegisterError(t *testing.T) {
 	assert.Equal(t, int64(1), spy.consumerRegErrors.Load())
 }
 
-// TestConnectionsClosedByCause_ForcedShutdown (spec 06 §5 test #19): a live
-// connection torn down by broker shutdown records the forced_shutdown cause,
-// and a failed socket write records exactly one write_error cause.
+// TestConnectionsClosedByCause_ForcedShutdown checks that a live connection torn down by broker
+// shutdown records the forced_shutdown cause, and a failed socket write records exactly one
+// write_error cause.
 func TestConnectionsClosedByCause_ForcedShutdown(t *testing.T) {
 	srv := newTransactionTestServer(t)
 	spy := &wireSpy{}
@@ -278,15 +278,14 @@ func TestConnectionsClosedByCause_ForcedShutdown(t *testing.T) {
 		"a failed write must record exactly one write_error cause")
 }
 
-// TestDepthGateArmed_CounterAndGauge (spec 06 §5 test #13): arming the
-// queue-depth reader gate on a producer-only connection increments the counter
-// and the live gauge reads the gated-connection count.
+// TestDepthGateArmed_CounterAndGauge checks that arming the queue-depth reader gate on a
+// producer-only connection increments the counter and the live gauge reads the gated-connection count.
 func TestDepthGateArmed_CounterAndGauge(t *testing.T) {
 	srv := newTinyRingServer(t)
 	spy := &wireSpy{}
 	srv.MetricsCollector = spy
 	conn, frameCh := newPipeConnWithFrames(t)
-	sq5Setup(t, srv, conn, frameCh, "tele-depth-q")
+	confirmSetup(t, srv, conn, frameCh, "tele-depth-q")
 
 	done := make(chan struct{})
 	go srv.confirmFlusher(conn, done)
@@ -316,8 +315,8 @@ type errCloser struct {
 
 func (e errCloser) Close() error { return e.err }
 
-// TestStorageCloseError_Counter (spec 06 §5 test #21): a storage Close failure
-// during shutdown increments the storage-close-error counter.
+// TestStorageCloseError_Counter checks that a storage Close failure during shutdown increments the
+// storage-close-error counter.
 func TestStorageCloseError_Counter(t *testing.T) {
 	srv := newTransactionTestServer(t)
 	spy := &wireSpy{}
@@ -332,8 +331,7 @@ func TestStorageCloseError_Counter(t *testing.T) {
 	assert.Equal(t, int64(1), spy.storageCloseErrs.Load())
 }
 
-// TestShutdownMetrics_Recorded pins the shutdown telemetry site (spec 06
-// §3.5): a Shutdown records exactly one result.
+// TestShutdownMetrics_Recorded pins the shutdown telemetry site: a Shutdown records exactly one result.
 func TestShutdownMetrics_Recorded(t *testing.T) {
 	srv := newTransactionTestServer(t)
 	spy := &wireSpy{}
@@ -346,12 +344,12 @@ func TestShutdownMetrics_Recorded(t *testing.T) {
 	assert.Equal(t, int64(1), spy.shutdowns.Load(), "exactly one shutdown result is recorded")
 }
 
-// TestFanInExtras_ConsumerRemovedDropCounted (spec 06 §3.4, test #14's fan-in
+// TestFanInExtras_ConsumerRemovedDropCounted (the fan-in
 // half): the deliveries drained alongside a batch that belong to OTHER
 // consumers are the "extras". When a consumer is removed after its delivery was
 // forwarded, the extras loop drops that delivery; for a NoAck consumer the
 // broker already settled and deleted it on enqueue, so this fan-in copy is the
-// ONLY copy and the drop MUST be counted — exactly as the main dispatch path
+// ONLY copy and the drop MUST be counted; exactly as the main dispatch path
 // counts it. Two consumers vanished in one discovery pass ⇒ two counted drops,
 // where the bug counted zero.
 func TestFanInExtras_ConsumerRemovedDropCounted(t *testing.T) {
@@ -413,7 +411,7 @@ func TestFanInExtras_ConsumerRemovedDropCounted(t *testing.T) {
 		2*time.Second, time.Millisecond, "forwarding goroutine leaked after the consumers were removed")
 }
 
-// recoveryStages are the DOCUMENTED metric stages of spec 06 §3.2. The dead
+// recoveryStages are the DOCUMENTED metric stages. The dead
 // "recovery" arm was dropped from the enum (see recovery_metrics.go): no
 // classified fault ever carried it, so it was a permanently-zero series.
 var recoveryStages = []string{
@@ -428,7 +426,7 @@ var recoveryStages = []string{
 }
 
 // TestRecoveryStageEnum_AllDocumentedStagesProduceSeries pins the closed metric
-// enum of spec 06 §3.2: every documented recovery stage const must be usable as
+// enum: every documented recovery stage const must be usable as
 // a label and produce an amqp_recovery_faults_total series, so a stage rename or
 // a stray literal at a recording site is visible here rather than as an
 // unbounded label domain in production.
@@ -461,12 +459,10 @@ func TestRecoveryStageEnum_AllDocumentedStagesProduceSeries(t *testing.T) {
 		"the family must carry exactly the documented stages; a stray literal would add one")
 }
 
-// TestReaderCloseCause_OnceGuardUnderWriteError (spec 06 §3.5): the reader
-// goroutine's close cause and a concurrent write-error close of the SAME
-// connection must produce exactly ONE connections_closed_by_cause_total
-// increment. Before the fix the reader recorded directly, bypassing the
-// per-runtime once-guard, so the later write-error site added a second cause
-// for one close.
+// TestReaderCloseCause_OnceGuardUnderWriteError checks that the reader goroutine's close cause and a
+// concurrent write-error close of the SAME connection produce exactly ONE
+// connections_closed_by_cause_total increment. The reader must go through the
+// per-runtime once-guard, or the write-error site adds a second cause for one close.
 func TestReaderCloseCause_OnceGuardUnderWriteError(t *testing.T) {
 	spy := &wireSpy{}
 	s := &Server{Log: zap.NewNop(), MetricsCollector: spy}

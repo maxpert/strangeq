@@ -8,8 +8,8 @@ import (
 
 // metricsResponse is the GET /api/metrics payload: the Prometheus text
 // exposition wrapped in a JSON object so the same-origin management API can
-// carry it under connect-src 'self' (spec mgmt-07 §3). The JSON wrapper is a
-// StrangeQ extension with no RabbitMQ counterpart (DIV-metrics-2).
+// carry it under connect-src 'self'. The JSON wrapper is a
+// StrangeQ extension with no RabbitMQ counterpart.
 type metricsResponse struct {
 	Text string `json:"text"`
 }
@@ -20,13 +20,13 @@ type metricsResponse struct {
 //
 // When the seam is nil, telemetry is disabled and the route answers 501 naming
 // telemetry.enabled: the screen renders a truthful notice rather than a
-// fabricated empty matrix (spec mgmt-07 §2.2 / R10). A scrape failure is a 503
+// fabricated empty matrix. A scrape failure is a 503
 // with a fixed reason; the upstream error never reaches the client (it would
 // merely be scrubbed for a 500) and goes to the log with the correlation id.
 //
-// Everything else — no-store, Vary: Authorization, security headers,
+// Everything else: no-store, Vary: Authorization, security headers,
 // authentication + read_topology, 405 + Allow, the request timeout, panic
-// isolation, ETag/304 and the max_response_bytes cap — is inherited from
+// isolation, ETag/304 and the max_response_bytes cap, is inherited from
 // serveHTTP/writeJSON with no code here.
 func (s *Server) hMetrics(w http.ResponseWriter, r *http.Request) {
 	if s.opts.MetricsScrape == nil {

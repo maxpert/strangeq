@@ -3,20 +3,22 @@ package storage
 // WAL file-incarnation contract.
 //
 // QueueWAL.fileNum is an atomic.Uint64 whose only mutation site in the whole
-// repository is `qw.fileNum.Add(1)` in openNextFile, and it starts at zero on
-// every construction. So every boot opens 00000000000000000001.wal, with
-// O_APPEND, on top of whatever a previous incarnation left there. Nothing at
-// boot reconstructs oldFiles, currentFileOffsets, offsetIndex or ackBitmap.
+// repository is `qw.fileNum.Add(1)` in openNextFile. If it started at zero on
+// every construction, every boot would open 00000000000000000001.wal, with
+// O_APPEND, on top of whatever a previous incarnation left there. So boot
+// reconstructs fileNum, oldFiles, currentFileOffsets and offsetIndex (not
+// ackBitmap, which is volatile; see wal_boot_state.go).
 //
-// The consequence these tests pin: when the reopened file eventually rolls,
-// rollFile registers it in oldFiles carrying ONLY this incarnation's offset
-// bitmap, so tryReclaimOldFiles evaluates "every message in this file is acked"
-// against a set that does not contain the previous incarnation's records — and
-// os.Remove()s a file full of confirmed, unacknowledged durable messages.
+// The consequence these tests pin: when a reopened file eventually rolls,
+// rollFile must not register it in oldFiles carrying only this incarnation's
+// offset bitmap. Otherwise tryReclaimOldFiles would evaluate "every message in
+// this file is acked" against a set that does not contain the previous
+// incarnation's records, and os.Remove() a file full of confirmed,
+// unacknowledged durable messages.
 //
 // These are correctness tests. The cleanup path is driven directly instead of
 // being waited for, so nothing here depends on which of two same-period tickers
-// the runtime services first (canon rule 9: assert what happens, not how fast).
+// the runtime services first.
 
 import (
 	"os"
@@ -36,7 +38,7 @@ import (
 const (
 	// incarnationWALFileSize is small enough that a few hundred small records
 	// roll the file inside a test, and large enough that the first
-	// incarnation's handful of records do NOT roll it. Both halves matter and
+	// incarnation's handful of records do not roll it. Both halves matter and
 	// both are asserted at runtime below rather than assumed here.
 	incarnationWALFileSize = 32 * 1024
 
@@ -48,7 +50,7 @@ const (
 // checkpoint) so that this test decides when reclamation runs. In production
 // these two tick at the same 5-minute period under config.DefaultConfig() and
 // race each other for the file; a test that waited on that race would be a coin
-// flip, and a green coin flip is not evidence.
+// flip, and a passing coin flip is not evidence.
 func incarnationWALConfig() WALConfig {
 	cfg := DefaultWALConfig()
 	cfg.FileSize = incarnationWALFileSize
@@ -75,15 +77,15 @@ type walIncarnation struct {
 	// sharedDir is the directory the shared WAL actually writes into, read off
 	// the manager itself rather than reconstructed from path literals here. The
 	// layout is dataDir/wal/shared, and a test that hardcoded that would keep
-	// reporting "no WAL files" — indistinguishable from a pass — if it ever
+	// reporting "no WAL files" (indistinguishable from a pass) if it ever
 	// moved. Captured at boot because Close() nils out sharedWAL.
 	sharedDir string
 }
 
 func bootIncarnation(t *testing.T, dir string) *walIncarnation {
 	t.Helper()
-	// W8 creates the next WAL file ahead of time; these fixtures reason about
-	// the EXACT on-disk file set, so pin the inline-roll path deterministically.
+	// The pre-open helper creates the next WAL file ahead of time; these fixtures reason about
+	// the exact on-disk file set, so pin the inline-roll path deterministically.
 	t.Cleanup(SetWALPreopenEnabledForTest(false))
 	wal, err := NewWALManagerWithConfig(dir, incarnationWALConfig())
 	require.NoError(t, err)
@@ -101,7 +103,7 @@ func (in *walIncarnation) close() {
 
 // write performs one durable write. WALManager.Write returns only after the
 // record has been fsynced, so a nil return is the broker's durability promise
-// — the same promise a publisher confirm carries.
+// the same promise a publisher confirm carries.
 func (in *walIncarnation) write(queue string, offset uint64, body string) {
 	in.t.Helper()
 	require.NoError(in.t, in.wal.Write(queue, &protocol.Message{
@@ -134,14 +136,13 @@ func walFilesOnDisk(t *testing.T, sharedDir string) []string {
 }
 
 // recoverableOffsets returns every offset a fresh boot over dir could still
-// hand back to the broker, from EITHER durable tier.
+// hand back to the broker, from either durable tier.
 //
 // Both tiers are consulted on purpose: this is the contract ("a confirmed
-// durable message is still recoverable"), not a claim about where it lives. A
-// fix that migrates the previous incarnation's records into segments before
-// reclaiming the file satisfies it just as well as a fix that stops reusing the
-// file number, and the test must not pick the implementation for the
-// implementer.
+// durable message is still recoverable"), not a claim about where it lives.
+// Migrating the previous incarnation's records into segments before reclaiming
+// the file satisfies it just as well as no longer reusing the file number, and
+// the test must not pick the implementation.
 func recoverableOffsets(t *testing.T, dir, queue string) map[uint64]bool {
 	t.Helper()
 
@@ -166,14 +167,15 @@ func recoverableOffsets(t *testing.T, dir, queue string) map[uint64]bool {
 	return found
 }
 
-// waitForAcksApplied retains the old test hook's name, but acknowledgement is
-// now synchronous. Verify the physical records rather than a cleanup goroutine.
+// waitForAcksApplied keeps its name from an older test hook, but
+// acknowledgement is synchronous. It verifies the physical records rather than
+// a cleanup goroutine.
 //
-// THE EAGER SETTLING. An acknowledged record LEAVES the physical index, so
-// the copy's ABSENCE is the evidence that the acknowledgement was applied --
-// and it is STRONGER evidence than "the copy is there and its flag is set",
-// because a copy that is still indexed after its acknowledgement is exactly
-// the unbounded-growth defect this change closes.
+// An acknowledged record leaves the physical index (the eager settling), so the
+// copy's absence is the evidence that the acknowledgement was applied. It is
+// stronger evidence than "the copy is there and its flag is set", because a
+// copy that is still indexed after its acknowledgement is exactly the
+// unbounded-growth defect the eager settling closes.
 func waitForAcksApplied(t *testing.T, wal *WALManager, offsets []uint64) {
 	t.Helper()
 	for _, off := range offsets {
@@ -216,24 +218,21 @@ func (in *walIncarnation) fillUntilRoll(queue string, firstOffset uint64) []uint
 }
 
 // ---------------------------------------------------------------------------
-// C-2 primary: a previous incarnation's confirmed records must survive
+// Primary: a previous incarnation's confirmed records must survive
 // ---------------------------------------------------------------------------
 
 // TestWALIncarnation_PriorIncarnationRecordsSurviveReclamation is the primary
-// C-2 assertion.
+// assertion.
 //
-// Contract: a durable record whose Write() returned nil — the broker's
-// durability promise, the thing a publisher confirm is built on — and which has
-// NOT been acknowledged must still be recoverable after a later incarnation of
+// Contract: a durable record whose Write() returned nil (the broker's
+// durability promise, the thing a publisher confirm is built on) and which has
+// not been acknowledged must still be recoverable after a later incarnation of
 // the broker runs its WAL reclamation over the same data directory.
 //
-// Note what the first incarnation does here: it shuts down GRACEFULLY, and its
-// file never rolls. That is enough. performCheckpoint's own contract is "only
-// operates on old/rolled files — never touches the current active file", so a
-// clean Close() leaves an unrolled file, with its unacknowledged records,
-// exactly where the next boot will reopen it with O_APPEND. The claim that this
-// defect requires an unclean stop holds only for the case where the first
-// incarnation had already rolled.
+// Note what the first incarnation does here: it shuts down gracefully, and its
+// file never rolls. That is enough. A clean Close() leaves an unrolled file,
+// with its unacknowledged records, exactly where the next boot will reopen it
+// with O_APPEND, so the defect does not require an unclean stop.
 func TestWALIncarnation_PriorIncarnationRecordsSurviveReclamation(t *testing.T) {
 	dir := t.TempDir()
 
@@ -258,7 +257,7 @@ func TestWALIncarnation_PriorIncarnationRecordsSurviveReclamation(t *testing.T) 
 			"active WAL file on disk; if it does not, the starting state of this test is wrong")
 
 	// The promise, restated as a fact: at this instant the canaries are
-	// recoverable. Anything that is not recoverable AFTER the next incarnation
+	// recoverable. Anything that is not recoverable after the next incarnation
 	// runs was therefore destroyed by it, not missing all along.
 	beforeReuse := recoverableOffsets(t, dir, incarnationCanaryQueue)
 	for _, off := range canaries {
@@ -302,17 +301,17 @@ func TestWALIncarnation_PriorIncarnationRecordsSurviveReclamation(t *testing.T) 
 // precondition of the reclamation decision itself, one level below the
 // end-to-end test above.
 //
-// Contract: tryReclaimOldFiles may physically remove a WAL file only when EVERY
+// Contract: tryReclaimOldFiles may physically remove a WAL file only when every
 // record actually present in that file is acknowledged. The production
 // predicate tests `info.offsets ⊆ ackBitmap`, where info.offsets is whatever
-// currentFileOffsets happened to accumulate during THIS incarnation — so the
+// currentFileOffsets happened to accumulate during this incarnation, so the
 // predicate is sound only if that bitmap is a complete inventory of the file.
 // It is not, for any file this process did not create from empty.
 //
 // Stating it as "the file it decided to delete really did contain only acked
-// records" keeps the test independent of how the defect is fixed: restoring
-// fileNum, registering pre-existing files as un-reclaimable, or rebuilding the
-// offset bitmap from a scan all satisfy it.
+// records" keeps the test independent of the mechanism: restoring fileNum,
+// registering pre-existing files as un-reclaimable, or rebuilding the offset
+// bitmap from a scan all satisfy it.
 func TestWALIncarnation_ReclaimedFileHeldOnlyAckedRecords(t *testing.T) {
 	dir := t.TempDir()
 
@@ -340,12 +339,11 @@ func TestWALIncarnation_ReclaimedFileHeldOnlyAckedRecords(t *testing.T) {
 	inspected := 0
 
 	qw := b.wal.sharedWAL
-	// THE PRODUCTION PREDICATE, verbatim: a file is reclaimable when its
-	// inventory is valid and holds no unacknowledged bytes. The extra
-	// "the inventory holds at least one record" condition this test used to
-	// carry is GONE with the eager settling: a fully acknowledged file's
-	// inventory is EMPTY, so that condition would have excluded exactly the
-	// files this test exists to examine.
+	// The production predicate, verbatim: a file is reclaimable when its
+	// inventory is valid and holds no unacknowledged bytes. A "the inventory
+	// holds at least one record" condition would be wrong here: with the eager
+	// settling a fully acknowledged file's inventory is empty, so it would
+	// exclude exactly the files this test exists to examine.
 	type candidate struct {
 		path    string
 		records []*RecoveryMessage
@@ -370,12 +368,12 @@ func TestWALIncarnation_ReclaimedFileHeldOnlyAckedRecords(t *testing.T) {
 	for _, c := range candidates {
 		v := verdict{path: filepath.Base(c.path), inventory: len(c.records)}
 		for _, rec := range c.records {
-			// THE EAGER SETTLING: a SETTLED record leaves the inventory, so
-			// its absence is not evidence that it was never acknowledged --
-			// the acknowledgement STATE lives in the volatile read gate, and
+			// The eager settling: a settled record leaves the inventory, so
+			// its absence is not evidence that it was never acknowledged.
+			// The acknowledgement state lives in the volatile read gate, and
 			// that is what answers the question.
 			//
-			// The inventory is read UNDER THE INDEX LOCK (the eager settling
+			// The inventory is read under the index lock (the eager settling
 			// mutates it) and the read gate is consulted after that lock is
 			// released (bitmapMutex is a leaf: it is never held while the
 			// index lock is taken).
@@ -408,7 +406,7 @@ func TestWALIncarnation_ReclaimedFileHeldOnlyAckedRecords(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// controls — these are green on the unfixed tree and must stay green
+// controls: these must hold with or without the incarnation defect
 // ---------------------------------------------------------------------------
 
 // TestWALIncarnation_SingleIncarnationReclamationControl is the A/B control
@@ -417,7 +415,7 @@ func TestWALIncarnation_ReclaimedFileHeldOnlyAckedRecords(t *testing.T) {
 // single incarnation that created every file it reclaims, must lose nothing.
 //
 // If this ever fails, the fixture is broken and no conclusion may be drawn from
-// its siblings.
+// the other tests in this file.
 func TestWALIncarnation_SingleIncarnationReclamationControl(t *testing.T) {
 	dir := t.TempDir()
 
@@ -449,13 +447,12 @@ func TestWALIncarnation_SingleIncarnationReclamationControl(t *testing.T) {
 
 // TestWALIncarnation_UnackedRolledFileIsNotReclaimedControl bounds the defect:
 // reclamation is triggered by the all-acked predicate, not by the mere passage
-// of a cleanup tick. A rolled file holding unacknowledged records of THIS
+// of a cleanup tick. A rolled file holding unacknowledged records of this
 // incarnation survives reclamation.
 //
 // This is the control that keeps the primary tests honest about their
 // mechanism: without it, "the file disappeared" would be compatible with
-// "cleanup deletes rolled files unconditionally", which is a different defect
-// with a different fix.
+// "cleanup deletes rolled files unconditionally", which is a different defect.
 func TestWALIncarnation_UnackedRolledFileIsNotReclaimedControl(t *testing.T) {
 	dir := t.TempDir()
 

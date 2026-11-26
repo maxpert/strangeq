@@ -5,7 +5,7 @@ import (
 	"sync/atomic"
 )
 
-// WS-C (C10) TEST FAULT HOOKS.
+// Test fault hooks.
 //
 // Every hook in this file follows the pattern walGroupCommitFsync set
 // (wal_manager.go): an atomic.Pointer to a function type, a wrapper that
@@ -13,15 +13,14 @@ import (
 // returns a restore function. nil = default path; the cost when unset is one
 // atomic pointer load per call site.
 //
-// ALL of these are TEST-ONLY injection points. Production code never calls a
-// setter. They exist so the durability tests (and the later crash-recovery
-// harness wave) can inject write, fsync, truncate, open, unlink and
-// directory-fsync faults deterministically at exactly the syscall the
-// production path performs, instead of simulating damage by editing files
-// behind the broker's back.
+// All of these are test-only injection points. Production code never calls a
+// setter. They exist so the durability tests (and crash-recovery tests) can
+// inject write, fsync, truncate, open, unlink and directory-fsync faults
+// deterministically at exactly the syscall the production path performs,
+// instead of simulating damage by editing files behind the broker's back.
 //
-// Usage rules (see the WS-C spec §12):
-//   - Hooks are package-global. Tests that install one must NOT be parallel,
+// Usage rules:
+//   - Hooks are package-global. Tests that install one must not be parallel,
 //     and every hook fn filters by path prefix and passes everything else to
 //     the default, so unrelated I/O from other tests is unaffected.
 //   - Always defer the returned restore func.
@@ -33,8 +32,8 @@ import (
 // writeTxAtomic's single-shot unit and the WAL compaction's copy of a record
 // into its temporary file.
 //
-// The group-commit batch writer does NOT use this seam: it writes a record's
-// PIECES (the WAL-owned header and the ALIASED message body) with the vector
+// The group-commit batch writer does not use this seam: it writes a record's
+// pieces (the WAL-owned header and the aliased message body) with the vector
 // seam below (walWriteVec), so the message body is never copied into a
 // staging buffer.
 type walWriteFn func(f *os.File, b []byte) (int, error)
@@ -52,17 +51,17 @@ func walWrite(f *os.File, b []byte) (int, error) {
 
 // SetWALWriteForTest installs fn as the write used by the shared-WAL
 // group-commit batch writer, the transaction slow path, and the WAL
-// compaction's copy of a record, and returns a restore function. TEST-ONLY: it
+// compaction's copy of a record, and returns a restore function. Test-only: it
 // lets tests inject a short write (n < len(b) with an error) or a hard write
 // error deterministically. Production never calls it.
 //
-// IT ALSO INTERCEPTS THE GROUP-COMMIT BATCH WRITE. The batch writer hands the
-// kernel a record's PIECES (header + body) rather than one contiguous buffer,
+// It also intercepts the group-commit batch write. The batch writer hands the
+// kernel a record's pieces (header + body) rather than one contiguous buffer,
 // so the legacy single-buffer hook is adapted here: the pieces are
-// concatenated and handed to fn as ONE buffer, exactly as the pre-pieces
-// writer did. Every existing fault-injection user therefore keeps seeing the
-// whole batch's bytes in a single call, and a write failure can still be
-// injected at exactly the syscall the production path performs.
+// concatenated and handed to fn as one buffer, exactly as a single-buffer
+// writer would. Every fault-injection user therefore sees the whole batch's
+// bytes in a single call, and a write failure can still be injected at
+// exactly the syscall the production path performs.
 func SetWALWriteForTest(fn func(f *os.File, b []byte) (int, error)) (restore func()) {
 	prev := walWriteHook.Load()
 	f := walWriteFn(fn)
@@ -92,13 +91,13 @@ func SetWALWriteForTest(fn func(f *os.File, b []byte) (int, error)) (restore fun
 // --- WAL write (vector) ----------------------------------------------------
 
 // walWriteVecFn is the signature of the WAL record-append performed by
-// commitBatch's group-commit batch: the record's PIECES written as ONE
+// commitBatch's group-commit batch: the record's pieces written as one
 // contiguous byte run.
 //
-// The pieces are the record's WAL-owned header, the message's body (PASSED BY
-// REFERENCE — the WAL never copies it), and the record's optional-property
-// tail. The file layout is byte-for-byte what the single-buffer writer
-// produced: the pieces are simply handed to the kernel in order.
+// The pieces are the record's WAL-owned header, the message's body (passed by
+// reference: the WAL never copies it), and the record's optional-property
+// tail. The file layout is byte-for-byte what a single-buffer writer
+// would produce: the pieces are simply handed to the kernel in order.
 type walWriteVecFn func(f *os.File, parts [][]byte) (int, error)
 
 var walWriteVecHook atomic.Pointer[walWriteVecFn]
@@ -113,9 +112,9 @@ func walWriteVec(f *os.File, parts [][]byte) (int, error) {
 }
 
 // SetWALWriteVecForTest installs fn as the write used by the shared-WAL
-// group-commit batch writer, and returns a restore function. TEST-ONLY: it
-// lets a test observe the EXACT pieces the WAL hands to the kernel (so a test
-// can prove the message body is passed by reference and NOT copied) and
+// group-commit batch writer, and returns a restore function. Test-only: it
+// lets a test observe the exact pieces the WAL hands to the kernel (so a test
+// can prove the message body is passed by reference and not copied) and
 // inject a write failure at exactly the syscall the production path
 // performs. Production never calls it.
 func SetWALWriteVecForTest(fn func(f *os.File, parts [][]byte) (int, error)) (restore func()) {
@@ -125,11 +124,11 @@ func SetWALWriteVecForTest(fn func(f *os.File, parts [][]byte) (int, error)) (re
 	return func() { walWriteVecHook.Store(prev) }
 }
 
-// --- WAL stager (WS-F phase 1) ----------------------------------------------
+// --- WAL stager ----------------------------------------------
 
 // walStageHookFn observes the stager's progress. It is invoked after every
 // request the stager serializes onto its current batch, with the cumulative
-// number of requests staged so far. TEST-ONLY.
+// number of requests staged so far. Test-only.
 type walStageHookFn func(stagedRecords int)
 
 var walStageHook atomic.Pointer[walStageHookFn]
@@ -145,9 +144,9 @@ func walStageHookFire(stagedRecords int) {
 }
 
 // SetWALStageHookForTest installs fn as the stager observer and returns a
-// restore function. TEST-ONLY: the WS-F phase 1 pipeline tests use it to
-// prove the NEXT batch is staged while the current batch's fsync is still in
-// flight, and — by blocking inside the hook on the first add — to make
+// restore function. Test-only: the pipeline tests use it to
+// prove the next batch is staged while the current batch's fsync is still in
+// flight and, by blocking inside the hook on the first add, to make
 // first-batch membership deterministic. Never called by production code; nil
 // = default (no observation).
 func SetWALStageHookForTest(fn func(stagedRecords int)) (restore func()) {
@@ -162,8 +161,8 @@ func SetWALStageHookForTest(fn func(stagedRecords int)) (restore func()) {
 // walSyncCmdFn is the signature of the raw ordered-sync fcntl a confirm barrier
 // issues: fcntl(fd, cmd), where cmd is F_BARRIERFSYNC (85) for the
 // crash_model: barrier fence and F_FULLFSYNC (51) for the full drive-cache
-// flush, on darwin. It is consulted by BOTH fullFsyncFD and barrierFsyncFD
-// (fdatasync_darwin.go), so a test can observe — and fault — exactly which
+// flush, on darwin. It is consulted by both fullFsyncFD and barrierFsyncFD
+// (fdatasync_darwin.go), so a test can observe and fault exactly which
 // command each durability site issues, and can make either command report
 // EINVAL/ENOTSUP to drive the barrier -> full-flush fallback.
 //
@@ -174,11 +173,11 @@ type walSyncCmdFn func(fd uintptr, cmd int) error
 var walSyncCmdHook atomic.Pointer[walSyncCmdFn]
 
 // SetWALSyncCmdForTest installs fn as the raw fcntl issued by the darwin
-// confirm fence and full flush, and returns a restore function. TEST-ONLY: the
+// confirm fence and full flush, and returns a restore function. Test-only: the
 // site-pin tests use it to record the command each durability site issues (51
-// at the FULL sites, 85 at the two confirm sites under the default), so a
-// later change that quietly routes a FULL site through the barrier fails the
-// pin. Never called by production code; nil = the real x/sys/unix call.
+// at the full-flush sites, 85 at the two confirm sites under the default), so a
+// later change that quietly routes a full-flush site through the barrier fails
+// the pin. Never called by production code; nil = the real x/sys/unix call.
 func SetWALSyncCmdForTest(fn func(fd uintptr, cmd int) error) (restore func()) {
 	prev := walSyncCmdHook.Load()
 	f := walSyncCmdFn(fn)
@@ -193,10 +192,10 @@ func SetWALSyncCmdForTest(fn func(fd uintptr, cmd int) error) (restore func()) {
 var walTxFsyncHook atomic.Pointer[walFsyncFn]
 
 // walTxFsync is the confirm barrier performed by writeTxAtomic. The hook, when
-// installed, wins and REPLACES the primitive entirely. Otherwise the policy
+// installed, wins and replaces the primitive entirely. Otherwise the policy
 // selects the primitive: in barrier mode the fence (barrierSyncFile), in
 // force_flush the full drive-cache flush (fdatasyncFile). It is deliberately
-// NOT routed through walGroupCommitFsync: tests that fault the group-commit
+// not routed through walGroupCommitFsync: tests that fault the group-commit
 // barrier must not break transaction commits (and vice versa).
 func walTxFsync(f *os.File, p syncPolicy) error {
 	if h := walTxFsyncHook.Load(); h != nil {
@@ -206,7 +205,7 @@ func walTxFsync(f *os.File, p syncPolicy) error {
 }
 
 // SetWALTxFsyncForTest installs fn as the fsync used by the transaction slow
-// path (WriteTxAtomic). TEST-ONLY.
+// path (WriteTxAtomic). Test-only.
 func SetWALTxFsyncForTest(fn func(*os.File) error) (restore func()) {
 	prev := walTxFsyncHook.Load()
 	f := walFsyncFn(fn)
@@ -217,8 +216,8 @@ func SetWALTxFsyncForTest(fn func(*os.File) error) (restore func()) {
 // --- WAL truncate (write-error repair) ------------------------------------
 
 // walTruncateFn is the signature of the truncate-back-to-pre-write-offset
-// performed by repairAfterFailedWriteLocked. The hook REPLACES the truncate
-// AND its fsync (see walTruncateDefault).
+// performed by repairAfterFailedWriteLocked. The hook replaces the truncate
+// and its fsync (see walTruncateDefault).
 type walTruncateFn func(f *os.File, size int64) error
 
 var walTruncateHook atomic.Pointer[walTruncateFn]
@@ -228,20 +227,20 @@ var walTruncateHook atomic.Pointer[walTruncateFn]
 // fdatasync flushes the i_size change from ftruncate (POSIX: metadata needed
 // to retrieve the data), so it is sufficient to make the truncation durable.
 //
-// It deliberately does NOT route the fsync through walGroupCommitFsync:
+// It deliberately does not route the fsync through walGroupCommitFsync:
 // existing tests install an always-failing group-commit fsync hook and expect
-// "batch nacked, WAL healthy, next batch OK" — if the repair's fsync went
+// "batch nacked, WAL healthy, next batch OK"; if the repair's fsync went
 // through that hook, every such test would poison the WAL instead.
 func walTruncateDefault(f *os.File, size int64, sync bool) error {
 	if err := f.Truncate(size); err != nil {
 		return err
 	}
 	if sync {
-		// DELIBERATELY the full drive-cache flush, in BOTH crash models: this
+		// Deliberately the full drive-cache flush, in both crash models: this
 		// is the I/O-error repair path (a truncated-back failed write must get
 		// real media confirmation before the broker retries). It fires off the
 		// traffic path by nature, so it is exempt from the barrier-everywhere
-		// rule (spec §2).
+		// rule.
 		return fdatasyncFileSite(f, siteRepair)
 	}
 	return nil
@@ -259,7 +258,7 @@ func walTruncate(f *os.File, size int64, sync bool) error {
 }
 
 // SetWALTruncateForTest installs fn as the truncate (including its fsync)
-// used by the WAL write-error repair. TEST-ONLY: returning an error from it
+// used by the WAL write-error repair. Test-only: returning an error from it
 // drives the poison-and-roll path.
 func SetWALTruncateForTest(fn func(f *os.File, size int64) error) (restore func()) {
 	prev := walTruncateHook.Load()
@@ -285,7 +284,7 @@ func walOpenFile(name string, flag int, perm os.FileMode) (*os.File, error) {
 }
 
 // SetWALOpenFileForTest installs fn as the open used for WAL write handles
-// (file creation at boot and at roll). TEST-ONLY: returning EMFILE simulates
+// (file creation at boot and at roll). Test-only: returning EMFILE simulates
 // descriptor exhaustion; returning a read-only handle forces the file-header
 // write to fail.
 func SetWALOpenFileForTest(fn func(name string, flag int, perm os.FileMode) (*os.File, error)) (restore func()) {
@@ -295,7 +294,7 @@ func SetWALOpenFileForTest(fn func(name string, flag int, perm os.FileMode) (*os
 	return func() { walOpenFileHook.Store(prev) }
 }
 
-// --- W8 pre-open helper completion (observability) ------------------------
+// --- pre-open helper completion (observability) ------------------------
 
 // walPreopenDoneFn is the signature of the pre-open completion hook.
 type walPreopenDoneFn func()
@@ -311,7 +310,7 @@ func walPreopenDoneHookFire() {
 }
 
 // SetWALPreopenDoneForTest installs fn to run on the pre-open helper goroutine
-// after each pre-open attempt that did work. TEST-ONLY: the W8 tests use it to
+// after each pre-open attempt that did work. Test-only: the pre-open tests use it to
 // wait for a parked file (or a failed pre-open) deterministically instead of
 // sleeping.
 func SetWALPreopenDoneForTest(fn func()) (restore func()) {
@@ -321,8 +320,8 @@ func SetWALPreopenDoneForTest(fn func()) (restore func()) {
 	return func() { walPreopenDoneHook.Store(prev) }
 }
 
-// walPreopenEnabled (TEST-ONLY) pins the pre-W8 inline-roll behaviour when set
-// false, so a fixture that counts or inspects the EXACT on-disk WAL file set is
+// walPreopenEnabled (test-only) pins the inline-roll behaviour (no pre-open) when set
+// false, so a fixture that counts or inspects the exact on-disk WAL file set is
 // deterministic: the background pre-open otherwise creates the next WAL file
 // (header only) ahead of time. Production never calls the setter, so the helper
 // is always enabled there.
@@ -331,10 +330,10 @@ var walPreopenEnabled atomic.Bool
 func init() { walPreopenEnabled.Store(true) }
 
 // SetWALPreopenEnabledForTest toggles the background pre-open of the next WAL
-// file (W8). TEST-ONLY: with it false, signalPreopen is a no-op and rollFile
-// therefore never finds a parked file, taking the inline open — exactly the
-// pre-W8 roll path. Install it BEFORE the WAL is created (or before its first
-// roll) so no file is already parked.
+// file. Test-only: with it false, signalPreopen is a no-op and rollFile
+// therefore never finds a parked file, so it takes the inline open, which is
+// exactly the no-pre-open roll path. Install it before the WAL is created (or
+// before its first roll) so no file is already parked.
 func SetWALPreopenEnabledForTest(enabled bool) (restore func()) {
 	prev := walPreopenEnabled.Swap(enabled)
 	return func() { walPreopenEnabled.Store(prev) }
@@ -348,7 +347,7 @@ type segmentWriteFn func(f *os.File, b []byte) (int, error)
 var segmentWriteHook atomic.Pointer[segmentWriteFn]
 
 // SetSegmentWriteForTest installs fn as the write used by the segment
-// checkpoint batch path. TEST-ONLY: it lets tests inject a short write
+// checkpoint batch path. Test-only: it lets tests inject a short write
 // (ENOSPC after N bytes) deterministically.
 func SetSegmentWriteForTest(fn func(f *os.File, b []byte) (int, error)) (restore func()) {
 	prev := segmentWriteHook.Load()
@@ -362,7 +361,7 @@ func SetSegmentWriteForTest(fn func(f *os.File, b []byte) (int, error)) (restore
 var segmentFsyncHook atomic.Pointer[walFsyncFn]
 
 // SetSegmentFsyncForTest installs fn as the fsync used by the segment
-// rewrite (compaction temp-file) path. TEST-ONLY.
+// rewrite (compaction temp-file) path. Test-only.
 func SetSegmentFsyncForTest(fn func(*os.File) error) (restore func()) {
 	prev := segmentFsyncHook.Load()
 	f := walFsyncFn(fn)
@@ -371,14 +370,13 @@ func SetSegmentFsyncForTest(fn func(*os.File) error) (restore func()) {
 }
 
 // segmentFsync is the fsync applied to a segment file's rewrite barrier. The
-// hook, when installed, wins and REPLACES the primitive entirely; otherwise
+// hook, when installed, wins and replaces the primitive entirely; otherwise
 // the crash-model policy selects it (fence in barrier mode, full flush in
 // force_flush), exactly like every other durability site.
 //
-// The segstore-v1 rework removed the WAL->segment checkpoint COPY (the old
-// CheckpointBatch) that this seam originally faulted; the surviving segment
-// file fsync site is the compaction rewrite's temp-file barrier, so the seam
-// is wired there. This is the spec 06 §3.3 "segment fsync error" site.
+// The segment file fsync site that survives in segstore v1 is the compaction
+// rewrite's temp-file barrier, so the seam is wired there. This is the
+// "segment fsync error" site.
 func segmentFsync(f *os.File, p syncPolicy) error {
 	if h := segmentFsyncHook.Load(); h != nil {
 		return (*h)(f)
@@ -395,7 +393,7 @@ type segmentTruncateFn func(f *os.File, size int64) error
 var segmentTruncateHook atomic.Pointer[segmentTruncateFn]
 
 // SetSegmentTruncateForTest installs fn as the truncate (including its fsync
-// and Stat check) used by the segment write-error repair. TEST-ONLY:
+// and Stat check) used by the segment write-error repair. Test-only:
 // returning an error drives the retire-segment path.
 func SetSegmentTruncateForTest(fn func(f *os.File, size int64) error) (restore func()) {
 	prev := segmentTruncateHook.Load()
@@ -421,7 +419,7 @@ func segmentOpenFile(name string, flag int, perm os.FileMode) (*os.File, error) 
 }
 
 // SetSegmentOpenFileForTest installs fn as the open used to create segment
-// files. TEST-ONLY: returning EMFILE simulates a failed segment roll.
+// files. Test-only: returning EMFILE simulates a failed segment roll.
 func SetSegmentOpenFileForTest(fn func(name string, flag int, perm os.FileMode) (*os.File, error)) (restore func()) {
 	prev := segmentOpenFileHook.Load()
 	f := segmentOpenFileFn(fn)
@@ -438,7 +436,7 @@ var syncDirHook atomic.Pointer[syncDirFn]
 
 // SetSyncDirForTest installs fn as the directory fsync used at every
 // durability-relevant directory mutation (WAL/segment file creation, queue
-// directory creation, WAL unlink). TEST-ONLY: tests use it to observe the
+// directory creation, WAL unlink). Test-only: tests use it to observe the
 // ordering of durability barriers or to inject a directory-fsync failure.
 func SetSyncDirForTest(fn func(dir string) error) (restore func()) {
 	prev := syncDirHook.Load()
@@ -465,14 +463,13 @@ func walUnlink(path string) error {
 }
 
 // SetCheckpointUnlinkForTest installs fn as the unlink performed on a WAL
-// file whose every record is acknowledged. TEST-ONLY: the hook runs before
+// file whose every record is acknowledged. Test-only: the hook runs before
 // the unlink, so a test can block in it (to inspect state) or return an error
 // to simulate an unlink failure at exactly that point.
 //
-// THE NAME IS LEGACY: it says "checkpoint" because the unlink used to
-// follow a checkpoint copy into the segments. Checkpoint copying was removed
-// in segstore v1 (WI8) and the unlink now follows the reclaim sweep.
-// RENAME IT WHEN THE CHECKPOINT-ERA TESTS ARE DELETED.
+// The name is legacy: it says "checkpoint" because the unlink once followed a
+// checkpoint copy into the segments. The unlink now follows the reclaim sweep.
+// Rename it when the checkpoint-era tests are deleted.
 func SetCheckpointUnlinkForTest(fn func(path string) error) (restore func()) {
 	prev := walUnlinkHook.Load()
 	f := walUnlinkFn(fn)
@@ -491,7 +488,7 @@ var walCompactionFsyncHook atomic.Pointer[walFsyncFn]
 // file. The hook, when installed, wins. Otherwise the policy selects the
 // primitive: in barrier mode the fence (a compaction is rare and off the commit
 // path, but a full flush here would still stall every concurrent confirm for
-// 100–300 ms — the §1 rule is "any call that can fire while serving traffic
+// 100-300 ms; the rule is "any call that can fire while serving traffic
 // uses the fence"), in force_flush the full drive-cache flush.
 func walCompactionFsync(f *os.File, p syncPolicy) error {
 	if h := walCompactionFsyncHook.Load(); h != nil {
@@ -502,7 +499,7 @@ func walCompactionFsync(f *os.File, p syncPolicy) error {
 
 // SetWALCompactionFsyncForTest installs fn as the fsync used by the WAL
 // compaction before it renames its temporary file over the original.
-// TEST-ONLY: returning an error aborts the compaction before the rename, so
+// Test-only: returning an error aborts the compaction before the rename, so
 // the original bytes and index stay untouched.
 func SetWALCompactionFsyncForTest(fn func(*os.File) error) (restore func()) {
 	prev := walCompactionFsyncHook.Load()
@@ -519,7 +516,7 @@ var walCompactionBeforeInstallHook atomic.Pointer[walCompactionBeforeInstallFn]
 
 type walCompactionBeforeInstallFn func(fileNum uint64)
 
-// walCompactionBeforeInstall fires the before-install hook. TEST-ONLY
+// walCompactionBeforeInstall fires the before-install hook. Test-only
 // observability: it lets a test land an acknowledgement at the exact point
 // between "the copy is written" and "the copy is installed", with no timing.
 func walCompactionBeforeInstall(fileNum uint64) {
@@ -529,7 +526,7 @@ func walCompactionBeforeInstall(fileNum uint64) {
 }
 
 // SetWALCompactionBeforeInstallForTest installs fn as the before-install
-// observer of the WAL compaction. TEST-ONLY.
+// observer of the WAL compaction. Test-only.
 func SetWALCompactionBeforeInstallForTest(fn func(fileNum uint64)) (restore func()) {
 	prev := walCompactionBeforeInstallHook.Load()
 	f := walCompactionBeforeInstallFn(fn)
@@ -544,8 +541,8 @@ var walRenameHook atomic.Pointer[walRenameFn]
 
 type walRenameFn func(oldPath, newPath string) error
 
-// walRename renames oldPath to newPath. Default: os.Rename — atomic on every
-// supported platform, so a reader never observes a half-installed file.
+// walRename renames oldPath to newPath. Default: os.Rename (atomic on every
+// supported platform), so a reader never observes a half-installed file.
 func walRename(oldPath, newPath string) error {
 	if p := walRenameHook.Load(); p != nil {
 		return (*p)(oldPath, newPath)
@@ -554,7 +551,7 @@ func walRename(oldPath, newPath string) error {
 }
 
 // SetWALRenameForTest installs fn as the rename used by the WAL compaction.
-// TEST-ONLY: returning an error aborts the compaction BEFORE the rename, so
+// Test-only: returning an error aborts the compaction before the rename, so
 // the original bytes and the original index are left exactly as they were.
 func SetWALRenameForTest(fn func(oldPath, newPath string) error) (restore func()) {
 	prev := walRenameHook.Load()
@@ -580,8 +577,8 @@ func walReadAt(f *os.File, b []byte, off int64) (int, error) {
 }
 
 // SetWALReadAtForTest installs fn as the positional read used by the WAL
-// delivery path (record parsing, body-block reads and read-ahead). TEST-ONLY:
-// it lets a test observe WHICH offsets the delivery path reads, and assert
+// delivery path (record parsing, body-block reads and read-ahead). Test-only:
+// it lets a test observe which offsets the delivery path reads, and assert
 // the locking discipline that read runs under.
 func SetWALReadAtForTest(fn func(f *os.File, b []byte, off int64) (int, error)) (restore func()) {
 	prev := walReadAtHook.Load()
@@ -594,7 +591,7 @@ func SetWALReadAtForTest(fn func(f *os.File, b []byte, off int64) (int, error)) 
 
 // walInventoryDrainHookFn observes the settle-drain's per-shard step. It is
 // invoked with the number of shard locks the drain holds at that instant,
-// which must always be exactly 1: the drain takes ONE shard at a time and
+// which must always be exactly 1: the drain takes one shard at a time and
 // never two.
 type walInventoryDrainHookFn func(heldShardLocks int)
 
@@ -609,8 +606,8 @@ func walInventoryDrainFire(heldShardLocks int) {
 }
 
 // SetWALInventoryDrainHookForTest installs fn as the observer of the WAL
-// inventory drain's per-shard step and returns a restore function. TEST-ONLY:
-// it lets a test prove the drain never holds two shard locks at once (T2).
+// inventory drain's per-shard step and returns a restore function. Test-only:
+// it lets a test prove the drain never holds two shard locks at once.
 // Never called by production code; nil = default (no observation).
 func SetWALInventoryDrainHookForTest(fn func(heldShardLocks int)) (restore func()) {
 	prev := walInventoryDrainHook.Load()
@@ -621,9 +618,9 @@ func SetWALInventoryDrainHookForTest(fn func(heldShardLocks int)) (restore func(
 
 // --- hot cache per-queue lock (test observer) ------------------------------
 
-// hotCacheQueueLockFn observes the PER-QUEUE lock acquisitions of the hot
-// cache. It is invoked with the queue's name AFTER that queue's own lock has
-// been taken, so a hook that blocks inside it holds that queue's lock -- and
+// hotCacheQueueLockFn observes the per-queue lock acquisitions of the hot
+// cache. It is invoked with the queue's name after that queue's own lock has
+// been taken, so a hook that blocks inside it holds that queue's lock and
 // only that queue's lock.
 type hotCacheQueueLockFn func(queue string)
 
@@ -640,8 +637,8 @@ func hotCacheQueueLockFire(queue string) {
 }
 
 // SetHotCacheQueueLockForTest installs fn as the observer of the hot cache's
-// per-queue lock acquisitions and returns a restore function. TEST-ONLY: it
-// lets a test prove that two DIFFERENT queues do not share a lock -- the
+// per-queue lock acquisitions and returns a restore function. Test-only: it
+// lets a test prove that two different queues do not share a lock: the
 // hook blocks inside one queue's lock while the other queue's operations
 // must still complete. Never called by production code; nil = default (no
 // observation).
@@ -661,11 +658,11 @@ type coldReadAdmissionFn func(queue string, tag uint64)
 var coldReadAdmissionHook atomic.Pointer[coldReadAdmissionFn]
 
 // coldReadAdmissionFire reports the seam to the installed hook. It is called
-// by the delivery reader BETWEEN its acknowledgement re-check and its
-// hot-cache admission — the window in which an acknowledgement must not be
+// by the delivery reader between its acknowledgement re-check and its
+// hot-cache admission, the window in which an acknowledgement must not be
 // able to land.
 //
-// IT RUNS WHILE THE READER HOLDS THE PER-TAG SHARD LOCK, so a hook must not
+// It runs while the reader holds the per-tag shard lock, so a hook must not
 // take that lock itself (it would deadlock the reader): issue the
 // acknowledgement from another goroutine.
 func coldReadAdmissionFire(queue string, tag uint64) {
@@ -676,7 +673,7 @@ func coldReadAdmissionFire(queue string, tag uint64) {
 
 // SetColdReadAdmissionForTest installs fn as the observer of the seam
 // between the delivery reader's acknowledgement re-check and its hot-cache
-// admission, and returns a restore function. TEST-ONLY: it lets a test force
+// admission, and returns a restore function. Test-only: it lets a test force
 // the interleaving "the tag is acknowledged while the reader is between its
 // re-check and its admission" deterministically, with no race and no timing
 // dependency. Never called by production code; nil = default (no

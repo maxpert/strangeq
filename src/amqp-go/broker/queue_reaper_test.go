@@ -20,8 +20,8 @@ func publishTracked(t *testing.T, b *StorageBroker, queue, body, expiration stri
 
 // TestReaper_MidQueueExpiry_ConsumerLess exercises the "internally better than
 // RabbitMQ" mid-queue expiry: on a consumer-less x-message-ttl queue the reaper
-// expires a short-TTL message that sits BEHIND a longer-lived head message —
-// something RabbitMQ (head-only expiry without a consumer) cannot do. The head
+// expires a short-TTL message that sits behind a longer-lived head message,
+// which RabbitMQ (head-only expiry without a consumer) cannot do. The head
 // and tail (long TTL) survive; only the middle (short per-message TTL) is reaped.
 func TestReaper_MidQueueExpiry_ConsumerLess(t *testing.T) {
 	b, cleanup := createTestBroker(t)
@@ -54,7 +54,7 @@ func TestReaper_MidQueueExpiry_ConsumerLess(t *testing.T) {
 }
 
 // TestReaper_DeadLettersExpired_ConsumerLess verifies the consumer-less reaper
-// dead-letters (reason=expired) an expired message through the W3 seam and
+// dead-letters (reason=expired) an expired message through the dead-letter seam and
 // removes it from the source, decrementing depth exactly once. A single reaper
 // goroutine owns the sweep, so the dead-letter is exactly-once here.
 func TestReaper_DeadLettersExpired_ConsumerLess(t *testing.T) {
@@ -99,8 +99,8 @@ func TestXExpires_AutoDeletesIdleQueue(t *testing.T) {
 	}, 2*time.Second, 5*time.Millisecond, "an idle x-expires queue must be auto-deleted")
 }
 
-// TestXExpires_ActivityResetsIdleClock verifies the three "queue use" signals —
-// basic.get, consumer register, and (re)declare — each reset the x-expires idle
+// TestXExpires_ActivityResetsIdleClock verifies the three "queue use" signals:
+// basic.get, consumer register, and (re)declare. Each resets the x-expires idle
 // clock (MarkActivity), so an active queue is never auto-deleted. It asserts the
 // reset directly against a manual clock to stay deterministic (independent of
 // reaper timing).
@@ -134,12 +134,12 @@ func TestXExpires_ActivityResetsIdleClock(t *testing.T) {
 }
 
 // TestReaperClaimLinearization_NoDoubleDecrement is the correctness heart of
-// SQ-9: it proves that for undelivered (waiting) messages, at most one of
+// It proves that for undelivered (waiting) messages, at most one of
 // {reaper drop, basic.get head-check} decrements queue depth per tag. It floods
 // a consumer-less TTL queue with instantly-expired messages, then hammers the
-// reaper sweep AND the basic.get head-check concurrently over the same tags. The
+// reaper sweep and the basic.get head-check concurrently over the same tags. The
 // ring Delete-returns-bool single-winner (coordinated with the tail cursor) must
-// leave depth at exactly zero — never negative (double decrement) and never
+// leave depth at exactly zero, never negative (double decrement) and never
 // stuck above zero (a lost tag). Run under -race, it also exercises the lock-free
 // tail/ring coordination for data races.
 func TestReaperClaimLinearization_NoDoubleDecrement(t *testing.T) {
@@ -208,11 +208,11 @@ func TestReaperClaimLinearization_NoDoubleDecrement(t *testing.T) {
 	require.Equal(t, 0, cnt, "storage must hold no leftover messages")
 }
 
-// TestPublishMessageTx_StampsDurableAnchorAtCommit pins SQ-9's transactional
-// rule: the TTL anchor is stamped inside PublishMessageTx — which the tx manager
-// runs at COMMIT time (it buffers publish operations and executes them within
-// ExecuteAtomic) — and BEFORE the durable stage, so the anchor both counts from
-// commit AND is part of the durable write (it survives restart; see
+// TestPublishMessageTx_StampsDurableAnchorAtCommit pins the transactional
+// rule: the TTL anchor is stamped inside PublishMessageTx, which the tx manager
+// runs at commit time (it buffers publish operations and executes them within
+// ExecuteAtomic), and before the durable stage, so the anchor both counts from
+// commit and is part of the durable write (it survives restart; see
 // TestRecovery_DurableTxTTL_ExpiredWhileDown). The message object is created "at
 // client-publish time" with no anchor; only the commit-time PublishMessageTx run
 // stamps it, with the commit-instant clock.
@@ -245,7 +245,7 @@ func TestPublishMessageTx_StampsDurableAnchorAtCommit(t *testing.T) {
 		fn(true)
 	}
 
-	// And it is part of the durable store write (stamped BEFORE StoreMessage).
+	// And it is part of the durable store write (stamped before StoreMessage).
 	stored, err := b.storage.GetMessage("q", msg.DeliveryTag)
 	require.NoError(t, err)
 	require.Equal(t, commitTime, stored.EnqueueUnixMilli,

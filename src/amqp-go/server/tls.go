@@ -13,7 +13,7 @@ import (
 // loadTLSConfig builds a *tls.Config from SecurityConfig settings.
 //
 // AMQP 0.9.1 spec: TLS is an out-of-band transport concern. The AMQP
-// protocol runs on top of TLS unchanged — no protocol-level modifications.
+// protocol runs on top of TLS unchanged; no protocol-level modifications.
 //
 // Configuration:
 //   - TLSCertFile/TLSKeyFile: server certificate and private key (required)

@@ -11,13 +11,12 @@ import (
 )
 
 // ============================================================================
-// SQ-0 step 6 reader-overflow backstops, re-scoped for SQ-13 reader
-// backpressure.
+// Reader-overflow backstops, re-scoped for reader backpressure.
 //
-// Under SQ-13 the reader BLOCKS on the FrameQueue hand-off while backlogged
+// Under reader backpressure the reader BLOCKS on the FrameQueue hand-off while backlogged
 // (blocking IS the backpressure), so on a healthy connection the backlog is
-// paced to the consumer's drain rate and never accumulates. The two SQ-0
-// backstops therefore now fire ONLY for a GENUINELY WEDGED flooder: a client
+// paced to the consumer's drain rate and never accumulates. The two
+// backstops therefore now fire ONLY for a genuinely wedged flooder: a client
 // that floods publishes AND never lets its own FrameQueue drain. In that state
 // the reader's probe breaks the hand-off block every probe interval to read one
 // more frame, so the backlog still grows one frame per probe interval into:
@@ -27,7 +26,7 @@ import (
 //     bound even for a peer that ignores flow and never drains).
 //
 // These tests drive readFrames directly over a synchronous net.Pipe with NO
-// drainer on FrameQueue — modelling exactly that wedged flooder — and set a
+// drainer on FrameQueue, modelling exactly that wedged flooder, and set a
 // small backpressure probe so the probe reads advance to the cap/threshold
 // promptly and deterministically.
 // ============================================================================
@@ -53,7 +52,7 @@ func newOverflowTestConn(serverConn net.Conn) *protocol.Connection {
 	return &protocol.Connection{
 		ID:   "overflow-test",
 		Conn: serverConn,
-		// readFrames reads through Reader (SQ-1), never the raw Conn; a
+		// readFrames reads through Reader, never the raw Conn; a
 		// struct-literal Connection must wire it up explicitly.
 		Reader:     bufio.NewReader(serverConn),
 		FrameQueue: make(chan *protocol.Frame, 1),
@@ -83,7 +82,7 @@ func TestReaderOverflowHardCapClosesConnection(t *testing.T) {
 
 	// Flood ~104-byte publish frames. FrameQueue(1) swallows the first, the next
 	// parks the reader on the hand-off, and each probe read piles one more frame
-	// into pending — crossing the 200-byte hard cap within a couple of probes.
+	// into pending, crossing the 200-byte hard cap within a couple of probes.
 	go func() {
 		data := nonAckPublishFrameBytes(t, 100)
 		for i := 0; i < 100; i++ {
@@ -95,7 +94,7 @@ func TestReaderOverflowHardCapClosesConnection(t *testing.T) {
 
 	select {
 	case <-readerDone:
-		// reader returned — connection closed by the hard cap
+		// reader returned, connection closed by the hard cap
 	case <-time.After(5 * time.Second):
 		t.Fatal("reader did not close the connection on hard-cap overflow")
 	}

@@ -14,7 +14,7 @@ import (
 )
 
 // vhostParam reads the {vhost} path segment and enforces the "only %2F
-// (decoded to /)" rule (FR-CONV-003/D-1). Any other decoded value is 404
+// (decoded to /)" rule. Any other decoded value is 404
 // "unknown vhost".
 func vhostParam(r *http.Request) (string, *apiError) {
 	v := pathValue(endpointLabel(r), r.URL.EscapedPath(), "vhost")
@@ -88,7 +88,7 @@ type connectionInfo struct {
 	// is the legacy alias RabbitMQ also emits; the two are kept equal here.
 	// SASL EXTERNAL (which would make a non-TLS connection secure by
 	// certificate) is a documented divergence: this broker never accepts it, so
-	// no `|| external` term exists — if EXTERNAL is ever accepted, its OR
+	// no `|| external` term exists, if EXTERNAL is ever accepted, its OR
 	// belongs in this derivation.
 	Secure bool `json:"secure"`
 	SSL    bool `json:"ssl"`
@@ -235,8 +235,8 @@ type channelInfo struct {
 	StatsPartial  bool   `json:"stats_partial"`
 }
 
-// channelState derives the DATA-006 `state` with the frozen precedence
-// closing > flow > running (spec mgmt-04 §3.4). It is never fabricated: an open
+// channelState derives the `state` with the frozen precedence
+// closing > flow > running. It is never fabricated: an open
 // channel with flow active is running, a flow-stopped one is flow, and only a
 // server-initiated close awaiting close-ok is closing.
 func channelState(v server.ChannelView) string {
@@ -270,9 +270,9 @@ func (s *Server) channelsSnapshot() []channelInfo {
 				PrefetchCount: v.PrefetchCount,
 				Transactional: v.Transactional,
 			}
-			// BOB-3: state precedence closing > flow > running; never fabricated.
+			// State precedence closing > flow > running; never fabricated.
 			ci.State = channelState(v)
-			// unacked is the only remaining nullable field (mgmt-03 §2.1): it is
+			// unacked is the only remaining nullable field: it is
 			// null exactly when an owning consumer's delivered set is unknown.
 			if v.HasUnacked {
 				ci.Unacked = v.Unacked
@@ -285,7 +285,7 @@ func (s *Server) channelsSnapshot() []channelInfo {
 	}
 	_ = hasSeam
 	// Fallback: enumerate channels from the connection registry, reading only
-	// lock-free atomics (BOB-3 promoted PrefetchCount/Transactional to atomics).
+	// lock-free atomics (PrefetchCount/Transactional are atomics).
 	var out []channelInfo
 	lockStart := time.Now()
 	srv.Mutex.RLock()
@@ -344,10 +344,10 @@ func (s *Server) hChannel(w http.ResponseWriter, r *http.Request) {
 	s.writeAPIError(w, r, errNotFoundMsg("unknown channel"))
 }
 
-// resolveChannelID resolves the `{id}` path key deterministically (WS4 finding
-// 5). The canonical key is the percent-decoded "{connection}:{number}"
-// composite (connection ids are colon-free, so the split is unambiguous; spec
-// mgmt-04 §3.6) and always resolves to exactly one channel.
+// resolveChannelID resolves the `{id}` path key deterministically.
+// The canonical key is the percent-decoded "{connection}:{number}"
+// composite (connection ids are colon-free, so the split is unambiguous)
+// and always resolves to exactly one channel.
 //
 // A bare integer is ALSO accepted, but only when it is UNAMBIGUOUS: it must
 // match exactly one channel across every connection. When two connections both
@@ -387,7 +387,7 @@ func resolveChannelID(raw string, channels []channelInfo) (channelInfo, bool) {
 	return match, found
 }
 
-// hConnectionChannels serves GET /api/connections/{name}/channels (FR-API-024):
+// hConnectionChannels serves GET /api/connections/{name}/channels:
 // the connection's channels. An absent connection is 404.
 func (s *Server) hConnectionChannels(w http.ResponseWriter, r *http.Request) {
 	name := pathValue(endpointLabel(r), r.URL.EscapedPath(), "name")
@@ -463,7 +463,7 @@ func (s *Server) consumersSnapshot() []consumerInfo {
 		}
 		return out
 	}
-	// M0 contract: core fields only; linkage/counts null.
+	// Core fields only; linkage/counts null.
 	out := make([]consumerInfo, 0)
 	for _, c := range b.GetConsumers() {
 		ci := consumerInfo{
@@ -643,7 +643,7 @@ type queueFullInfo struct {
 	EffectivePolicyDefinition any `json:"effective_policy_definition"`
 }
 
-// queueCounts computes a queue's ready/unacked/total from the BOB-1 seam, with
+// queueCounts computes a queue's ready/unacked/total from the totals seam, with
 // the existing QueueReadyCount seam as the ready fallback. Unknown → nil.
 func (s *Server) queueCounts(name string) (ready any, unacked any, total any, partial bool) {
 	b := s.broker()
@@ -719,7 +719,7 @@ func (s *Server) queueFulls(summaries []queueSummaryInfo) []queueFullInfo {
 	for _, qs := range summaries {
 		out = append(out, queueFullInfo{
 			queueSummaryInfo: qs,
-			// messages_persistent has no source (DATA-002) and stays null.
+			// messages_persistent has no source and stays null.
 		})
 	}
 	return out

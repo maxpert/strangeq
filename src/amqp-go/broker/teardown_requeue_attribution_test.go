@@ -8,16 +8,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// teardown_requeue_attribution_test.go — the attribution fixture for the leak
+// This file is the attribution fixture for the leak
 // shape {leakedWaiting=1, leakedInflight=0} that frontier_flip_strand_test.go
 // asserts against.
 //
 // That shape has exactly two producers (see the writer enumeration at the top of
 // frontier_flip_strand_test.go): a real strand, or a cancelled in-flight
 // delivery returning to the ready set. The two are indistinguishable from the
-// leak counters alone, which is what made an intermittent failure there
-// unattributable. This file pins the SECOND producer deterministically — no
-// scheduling race, no repetition count — so the shape can be attributed instead
+// leak counters alone. This file pins the second producer deterministically: no
+// scheduling race, no repetition count, so the shape can be attributed instead
 // of argued about, and so the discriminator (RequeueDepth) is itself gated.
 //
 // It is also a production contract in its own right: cancelling a consumer with
@@ -26,8 +25,8 @@ import (
 // broker that dropped it instead would lose the message silently.
 
 // TestTeardownRequeue_ProducesTheStrandLeakShape drives a no-ack consumer whose
-// Messages channel is UNBUFFERED and never read. The poll loop therefore blocks
-// in deliverMessage's {send | <-stopCh} select — the exact window that
+// Messages channel is unbuffered and never read. The poll loop therefore blocks
+// in deliverMessage's {send | <-stopCh} select: the exact window that
 // tail>=head does not cover, because Claim advances tail by CAS before
 // deliverMessage runs.
 //
@@ -70,14 +69,14 @@ func TestTeardownRequeue_ProducesTheStrandLeakShape(t *testing.T) {
 	require.NoError(t, b.UnregisterConsumer("c"))
 
 	// The shape. leakedWaiting=1 / leakedInflight=0 is byte-for-byte what a
-	// strand reports; requeueDepth=1 is what a strand does NOT report, and is
+	// strand reports; requeueDepth=1 is what a strand does not report, and is
 	// the only thing that separates them.
 	require.EqualValues(t, 1, qs.WaitingCount(),
 		"a cancelled in-flight delivery must return to the ready set")
 	require.EqualValues(t, 0, qs.InflightCount(),
 		"the requeue must balance inflight back to zero, not leave it negative or held")
 	require.EqualValues(t, 1, qs.RequeueDepth(),
-		"the requeued message must be in the requeue ring — this is the discriminator "+
+		"the requeued message must be in the requeue ring; this is the discriminator "+
 			"that tells a teardown requeue apart from a strand, which leaves it at 0")
 }
 
@@ -88,9 +87,9 @@ func TestTeardownRequeue_ProducesTheStrandLeakShape(t *testing.T) {
 //
 // It shares the fixture above's shape except that the delivery is allowed to
 // complete first, so the poll loop is back in Claim/park when stopCh closes and
-// there is no select arm to lose. If this ever goes red while the fixture above
-// stays green, the quiescence predicate has stopped implying "no delivery in
-// flight" and the harness's wait is no longer sound.
+// there is no select arm to lose. If this ever fails while the fixture above
+// passes, the quiescence predicate no longer implies "no delivery in
+// flight" and the harness's wait is not sound.
 func TestTeardownRequeue_QuiescedConsumerCancelLeaksNothing(t *testing.T) {
 	b, cleanup := createTestBroker(t)
 	defer cleanup()

@@ -121,6 +121,7 @@ func (w *journalSegmentOutput) installCheckpoint(staged stagedJournalSegmentChec
 	s.checkpointOwners = staged.owners
 	s.manifest = manifest
 	s.mu.Unlock()
+	s.wakePunch() // extents the checkpoint covers or no longer owns may now hold dead bytes
 	return nil
 }
 

@@ -70,12 +70,12 @@ func TestSplitByPackage_MultiplePackagesAppended(t *testing.T) {
 
 // TestSplitByPackage_CPULineBelongsToItsOwnPackage pins the metadata
 // attribution contract that the two tests above cannot see, because both use
-// the SAME cpu string for every package.
+// the same cpu string for every package.
 //
-// `go test` emits its header in the order goos:, goarch:, pkg:, cpu: — the
-// cpu line comes AFTER the pkg line, unlike the other two. Classifying all
+// `go test` emits its header in the order goos, goarch, pkg, cpu. The
+// cpu line comes after the pkg line, unlike the other two. Classifying all
 // three as "preamble buffered until the next pkg: line" therefore attaches
-// each package's cpu line to the FOLLOWING package's section, leaves the
+// each package's cpu line to the following package's section, leaves the
 // first package with no cpu line at all, and drops the last package's
 // entirely.
 //
@@ -105,7 +105,7 @@ func TestSplitByPackage_CPULineBelongsToItsOwnPackage(t *testing.T) {
 			t.Fatalf("section %d pkg = %q, want %q", i, sections[i].pkg, want.pkg)
 		}
 		if !strings.Contains(body, want.cpu) {
-			t.Errorf("section %d (%s) is missing its own %q — the machine it was measured on is unrecorded:\n%s",
+			t.Errorf("section %d (%s) is missing its own %q; the machine it was measured on is unrecorded:\n%s",
 				i, want.pkg, want.cpu, body)
 		}
 		if strings.Contains(body, want.notCPU) {

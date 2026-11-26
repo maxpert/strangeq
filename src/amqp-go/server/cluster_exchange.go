@@ -103,6 +103,9 @@ func NewClusterHotPayloadAssignmentMachine(cache *clusterqueue.HotPayloadCache) 
 	return &ClusterMachine{queues: clusterqueue.NewHotPayloadAssignmentMachine(cache)}
 }
 
+// MachineVersion is the queue machine's replicated version.
+func (m *ClusterMachine) MachineVersion() uint8 { return m.queues.MachineVersion() }
+
 func (m *ClusterMachine) Apply(data []byte) []byte {
 	result, _ := m.ApplyCommitted(data, true)
 	return result
@@ -317,19 +320,54 @@ func (m *ClusterMachine) Snapshot() ([]byte, error) {
 
 // AppendSnapshot appends a complete AMQP shard snapshot to dst.
 func (m *ClusterMachine) AppendSnapshot(dst []byte) ([]byte, error) {
-	exchangeSnapshot, err := json.Marshal(m.exchanges)
+	header, exchangeSnapshot, err := exchangeSnapshotPrefix(m.exchanges)
 	if err != nil {
 		return nil, err
 	}
-	if len(exchangeSnapshot) > maxExchangeSnapshot {
-		return nil, errors.New("cluster exchange snapshot exceeds its size limit")
-	}
-	header := [5]byte{1}
-	binary.BigEndian.PutUint32(header[1:], uint32(len(exchangeSnapshot)))
 	return m.queues.AppendSnapshot(dst, header[:], exchangeSnapshot)
 }
 
+func exchangeSnapshotPrefix(exchanges map[string]clusterExchange) ([5]byte, []byte, error) {
+	exchangeSnapshot, err := json.Marshal(exchanges)
+	if err != nil {
+		return [5]byte{}, nil, err
+	}
+	if len(exchangeSnapshot) > maxExchangeSnapshot {
+		return [5]byte{}, nil, errors.New("cluster exchange snapshot exceeds its size limit")
+	}
+	header := [5]byte{1}
+	binary.BigEndian.PutUint32(header[1:], uint32(len(exchangeSnapshot)))
+	return header, exchangeSnapshot, nil
+}
+
+// CaptureRefSnapshot freezes shard state for one encoder, which runs off-lock.
+// The exchange JSON precedes the queue state exactly as in AppendSnapshot.
+func (m *ClusterMachine) CaptureRefSnapshot() func() ([]byte, []clusterproposal.BodyRef, bool, error) {
+	exchanges := maps.Clone(m.exchanges)
+	encode := m.queues.CaptureRefSnapshotWithPrefix()
+	return func() ([]byte, []clusterproposal.BodyRef, bool, error) {
+		header, exchangeSnapshot, err := exchangeSnapshotPrefix(exchanges)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		return encode(header[:], exchangeSnapshot)
+	}
+}
+
+// RestoreRefs restores a snapshot from CaptureRefSnapshot. retain re-pins one
+// journal span; its reader has offset 0 at the span start.
+func (m *ClusterMachine) RestoreRefs(data []byte, refs []clusterproposal.BodyRef,
+	retain func(start, end int64) (io.ReaderAt, func(), error)) error {
+	return m.restore(data, func(queues *clusterqueue.Machine, state []byte) error {
+		return queues.RestoreRefs(state, refs, retain)
+	})
+}
+
 func (m *ClusterMachine) Restore(data []byte) error {
+	return m.restore(data, (*clusterqueue.Machine).Restore)
+}
+
+func (m *ClusterMachine) restore(data []byte, restoreQueues func(*clusterqueue.Machine, []byte) error) error {
 	if len(data) < 5 || data[0] != 1 {
 		return errors.New("invalid AMQP shard snapshot")
 	}
@@ -350,7 +388,7 @@ func (m *ClusterMachine) Restore(data []byte) error {
 		}
 		restored.exchangeBytes += exchangeRecordSize(exchange)
 	}
-	if err := restored.queues.Restore(data[5+length:]); err != nil {
+	if err := restoreQueues(&restored.queues, data[5+length:]); err != nil {
 		return err
 	}
 	*m = restored
@@ -386,7 +424,10 @@ func (b *ClusterBroker) exchange(ctx context.Context, name string, request clust
 			raw, err = b.submitReplay(ctx, key, encoded)
 		}
 	} else {
-		raw, err = b.cluster.Submit(ctx, key, encoded)
+		err = retryMetadataBusy(ctx, func() (err error) {
+			raw, err = b.cluster.Submit(ctx, key, encoded)
+			return err
+		})
 	}
 	if err != nil {
 		return clusterExchangeReply{}, err

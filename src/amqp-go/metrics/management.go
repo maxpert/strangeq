@@ -6,12 +6,11 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-// managementMetrics holds the amqp_management_* families of mgmt-01 §9 /
-// 14-observability-and-operability.md §14.1. They are created ONLY by
+// managementMetrics holds the amqp_management_* families. They are created ONLY by
 // RegisterManagement, so with the management surface disabled (or telemetry
-// off) none of them is registered (OPS-002/SEC-001).
+// off) none of them is registered.
 //
-// Cardinality discipline (OPS-004/005): every label is bounded — `endpoint` is
+// Cardinality discipline: every label is bounded; `endpoint` is
 // the route TEMPLATE (e.g. "/api/queues/{vhost}/{name}"), `method` is the HTTP
 // verb, `status_class` is 2/3/4/5, `reason`/`capability`/`state`/`lock` come
 // from closed enums in the management package. No entity name, user, vhost, or
@@ -35,18 +34,18 @@ type managementMetrics struct {
 	insecureBind        prometheus.Gauge
 	uiRequests          *prometheus.CounterVec
 	// managementPanics counts recovered management-handler panics by bounded
-	// route TEMPLATE (OPS-060). It must stay 0; a non-zero value means the
+	// route TEMPLATE. It must stay 0; a non-zero value means the
 	// dispatch recover fired.
 	managementPanics *prometheus.CounterVec
 }
 
 // RegisterManagement creates and registers the amqp_management_* families on
-// the telemetry registry (mgmt-01 §9). It is idempotent (sync.Once): a second
+// the telemetry registry. It is idempotent (sync.Once): a second
 // call is a no-op, so a re-entrant Start cannot panic on duplicate
 // registration.
 //
 // It MUST be called only when the management surface is enabled: until it runs
-// every ManagementMetricsSink method is a no-op, and OPS-002 requires that a
+// every ManagementMetricsSink method is a no-op, and a
 // disabled surface register no amqp_management_* series at all.
 func (c *Collector) RegisterManagement() {
 	c.mgmtOnce.Do(func() {
@@ -70,27 +69,27 @@ func (c *Collector) RegisterManagement() {
 			inFlight: prometheus.NewGauge(prometheus.GaugeOpts{
 				Namespace: ns,
 				Name:      "management_in_flight",
-				Help:      "Management API requests currently being served (SEC-061)",
+				Help:      "Management API requests currently being served",
 			}),
 			sessions: prometheus.NewGauge(prometheus.GaugeOpts{
 				Namespace: ns,
 				Name:      "management_sessions",
-				Help:      "Management session-store usage (SEC-064)",
+				Help:      "Management session-store usage",
 			}),
 			authFailures: prometheus.NewCounterVec(prometheus.CounterOpts{
 				Namespace: ns,
 				Name:      "management_auth_failures_total",
-				Help:      "Refused management authentication attempts by reason (SEC-050)",
+				Help:      "Refused management authentication attempts by reason",
 			}, []string{"reason"}),
 			rateLimited: prometheus.NewCounter(prometheus.CounterOpts{
 				Namespace: ns,
 				Name:      "management_rate_limited_total",
-				Help:      "Management requests refused by a rate or in-flight limit",
+				Help:      "Management requests refused by the in-flight cap (503) or the failed-login lockout (429, Basic and session)",
 			}),
 			snapshotPartial: prometheus.NewCounterVec(prometheus.CounterOpts{
 				Namespace: ns,
 				Name:      "management_snapshot_partial_total",
-				Help:      "Degraded management snapshots by bounded route template (DATA-053)",
+				Help:      "Degraded management snapshots by bounded route template",
 			}, []string{"endpoint"}),
 			snapshotDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 				Namespace: ns,
@@ -101,43 +100,43 @@ func (c *Collector) RegisterManagement() {
 			snapshotLockWait: prometheus.NewHistogram(prometheus.HistogramOpts{
 				Namespace: ns,
 				Name:      "management_snapshot_lock_wait_seconds",
-				Help:      "Wait on the permitted Server.Mutex read lock during a snapshot (NFR-011)",
+				Help:      "Time a management snapshot waited for the server's read lock",
 				Buckets:   prometheus.ExponentialBuckets(0.0001, 2, 15),
 			}),
 			forbiddenLock: prometheus.NewCounterVec(prometheus.CounterOpts{
 				Namespace: ns,
 				Name:      "management_forbidden_lock_acquired_total",
-				Help:      "Acquisitions of a forbidden hot-path lock by a management request; MUST stay 0 (NFR-011)",
+				Help:      "Acquisitions of a forbidden hot-path lock by a management request; MUST stay 0",
 			}, []string{"lock"}),
 			publishBackpressure: prometheus.NewCounter(prometheus.CounterOpts{
 				Namespace: ns,
 				Name:      "management_publish_backpressure_total",
-				Help:      "HTTP publishes refused 503 by a queue high-water gate (FR-API-058)",
+				Help:      "HTTP publishes refused 503 by a queue high-water gate",
 			}),
 			jobs: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 				Namespace: ns,
 				Name:      "management_jobs",
-				Help:      "Management async job pool by state (FR-API-142)",
+				Help:      "Management async job pool by state",
 			}, []string{"state"}),
 			auditDropped: prometheus.NewCounter(prometheus.CounterOpts{
 				Namespace: ns,
 				Name:      "management_audit_dropped_total",
-				Help:      "Non-destructive audit records dropped; destructive records never drop (SEC-084)",
+				Help:      "Non-destructive audit records dropped; destructive records never drop",
 			}),
 			capabilityDenied: prometheus.NewCounterVec(prometheus.CounterOpts{
 				Namespace: ns,
 				Name:      "management_capability_denied_total",
-				Help:      "Management requests denied by the capability gate, by capability (AUTH-010/023)",
+				Help:      "Management requests denied by the capability gate, by capability",
 			}, []string{"capability"}),
 			unauthenticated: prometheus.NewGauge(prometheus.GaugeOpts{
 				Namespace: ns,
 				Name:      "management_unauthenticated",
-				Help:      "1 when the management surface runs with authentication disabled (AUTH-004)",
+				Help:      "1 when the management surface runs with authentication disabled",
 			}),
 			insecureBind: prometheus.NewGauge(prometheus.GaugeOpts{
 				Namespace: ns,
 				Name:      "management_insecure_bind",
-				Help:      "1 when the management listener is non-loopback without TLS (SEC-110)",
+				Help:      "1 when the management listener is non-loopback without TLS",
 			}),
 			uiRequests: prometheus.NewCounterVec(prometheus.CounterOpts{
 				Namespace: ns,
@@ -147,7 +146,7 @@ func (c *Collector) RegisterManagement() {
 			managementPanics: prometheus.NewCounterVec(prometheus.CounterOpts{
 				Namespace: ns,
 				Name:      "management_panics_total",
-				Help:      "Management handler panics recovered by the dispatch guard, by bounded route template (OPS-060)",
+				Help:      "Management handler panics recovered by the dispatch guard, by bounded route template",
 			}, []string{"endpoint"}),
 		}
 		reg.MustRegister(
@@ -170,7 +169,7 @@ func (c *Collector) mgmtOrNil() *managementMetrics { return c.mgmt.Load() }
 func statusClassLabel(statusClass int) string { return strconv.Itoa(statusClass) }
 
 // ManagementRequests counts one management request by bounded route template,
-// method and status class (OPS-001/004).
+// method and status class.
 func (c *Collector) ManagementRequests(endpoint, method string, statusClass int) {
 	if m := c.mgmtOrNil(); m != nil {
 		m.requests.WithLabelValues(endpoint, method, statusClassLabel(statusClass)).Inc()
@@ -237,7 +236,7 @@ func (c *Collector) ManagementSnapshotLockWait(seconds float64) {
 // ManagementForbiddenLock counts an acquisition of a forbidden hot-path lock by
 // a management request. It is NOT runtime-reachable: no management code path
 // calls it, and the AST gate plus the hold-the-lock deadline tests are the real
-// barrier (NFR-011). It exists so a future regression has a name to fire.
+// barrier. It exists so a future regression has a name to fire.
 func (c *Collector) ManagementForbiddenLock(lock string) {
 	if m := c.mgmtOrNil(); m != nil {
 		m.forbiddenLock.WithLabelValues(lock).Inc()
@@ -256,8 +255,8 @@ func (c *Collector) ManagementPublishBackpressure() {
 // the management HTTP API. It increments the CORE published counters (the same
 // families the AMQP basic.publish path writes), NOT an amqp_management_* family:
 // a management-API publish is a real publish and must be visible in
-// amqp_messages_published_total{,_bytes_total} (finding 9). It is intentionally
-// NOT gated on RegisterManagement — the core families are always registered.
+// amqp_messages_published_total{,_bytes_total}. It is intentionally
+// NOT gated on RegisterManagement; the core families are always registered.
 func (c *Collector) ManagementMessagePublished(size int) {
 	c.RecordMessagePublished(size)
 }
@@ -313,8 +312,8 @@ func (c *Collector) ManagementUIRequests(statusClass int) {
 }
 
 // ManagementPanic counts one recovered management-handler panic by bounded
-// route TEMPLATE (OPS-060), never the raw path. No-op while management metrics
-// are disabled (OPS-002).
+// route TEMPLATE, never the raw path. No-op while management metrics
+// are disabled.
 func (c *Collector) ManagementPanic(endpoint string) {
 	if m := c.mgmtOrNil(); m != nil {
 		m.managementPanics.WithLabelValues(endpoint).Inc()

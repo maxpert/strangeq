@@ -14,13 +14,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// D2 (F3/F4 root cause, 2026-11-03). With storage.fsync disabled the WAL file's
-// CONTENTS are not durable, so making its DIRECTORY ENTRY durable buys nothing —
+// With storage.fsync disabled the WAL file's
+// contents are not durable, so making its directory entry durable buys nothing,
 // and on APFS a directory F_FULLFSYNC flushes the volume's whole dirty set
-// (measured 16–128 ms per 512 MiB roll with ~2 GB/s of un-fsynced WAL writes
-// pending). The roll path (openWALFile, C4) and the reclaim path
-// (tryReclaimOldFiles) must therefore skip their directory fsync when
-// SyncDisabled is set, and behave exactly as before when it is not.
+// (measured 16-128 ms per 512 MiB roll with ~2 GB/s of un-fsynced WAL writes
+// pending). The roll path and the reclaim path (tryReclaimOldFiles) must
+// therefore skip their directory fsync when SyncDisabled is set, and sync it
+// when it is not.
 //
 // These tests use the SetSyncDirForTest seam to observe whether syncDir was
 // called at all; the call itself is passed through to the real platform
@@ -46,11 +46,11 @@ func (c *dirSyncCounter) snapshot() []string {
 }
 
 // TestWAL_Roll_DirSyncHonorsSyncDisabled asserts that the directory fsync the
-// WAL roll performs at file creation (openWALFile C4) is skipped when
+// WAL roll performs at file creation is skipped when
 // SyncDisabled is true and present when it is false. The file creation itself
 // and the roll must succeed in both modes.
 func TestWAL_Roll_DirSyncHonorsSyncDisabled(t *testing.T) {
-	// W8 pre-creates the next WAL file; these tests count directory fsyncs
+	// The pre-open helper pre-creates the next WAL file; these tests count directory fsyncs
 	// exactly, so pin the inline-roll path (no background pre-open).
 	t.Cleanup(SetWALPreopenEnabledForTest(false))
 	sharedDir := func(dir string) string { return filepath.Join(dir, "wal", "shared") }
@@ -72,7 +72,7 @@ func TestWAL_Roll_DirSyncHonorsSyncDisabled(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = wm.Close() })
 
-			// Installed AFTER boot: boot's own first-file creation already
+			// Installed after boot: boot's own first-file creation already
 			// synced the directory and is not the event under test.
 			counter := &dirSyncCounter{}
 			restore := SetSyncDirForTest(counter.record)
@@ -96,10 +96,10 @@ func TestWAL_Roll_DirSyncHonorsSyncDisabled(t *testing.T) {
 
 // TestWAL_Reclaim_DirSyncHonorsSyncDisabled asserts the reclaim sweep's
 // post-unlink directory fsync is skipped when SyncDisabled is true and present
-// when it is false. The UNLINK itself is independent of the fsync gate: a fully
+// when it is false. The unlink itself is independent of the fsync gate: a fully
 // acknowledged file is removed in both modes.
 func TestWAL_Reclaim_DirSyncHonorsSyncDisabled(t *testing.T) {
-	// W8 pre-creates the next WAL file; these tests count directory fsyncs
+	// The pre-open helper pre-creates the next WAL file; these tests count directory fsyncs
 	// exactly, so pin the inline-roll path (no background pre-open).
 	t.Cleanup(SetWALPreopenEnabledForTest(false))
 	sharedDir := func(dir string) string { return filepath.Join(dir, "wal", "shared") }
@@ -174,10 +174,10 @@ func txDirSyncRecord(queue string, tag uint64) *RecoveryMessage {
 	}
 }
 
-// TestWAL_Tx_DirSyncWhenFsyncDisabled (finding 1, D2 amendment) pins the
+// TestWAL_Tx_DirSyncWhenFsyncDisabled pins the
 // WriteTxAtomic "always durable" contract under storage.fsync:false. A roll
-// creates the file with no directory barrier (D2 preserves the publish-path
-// behaviour), so the FIRST transaction into that file must issue the barrier
+// creates the file with no directory barrier (preserving the publish-path
+// behaviour), so the first transaction into that file must issue the barrier
 // itself before writing; the flag then latches, a second transaction adds no
 // sync, and a roll resets it so the next transaction syncs once more.
 func TestWAL_Tx_DirSyncWhenFsyncDisabled(t *testing.T) {
@@ -194,12 +194,12 @@ func TestWAL_Tx_DirSyncWhenFsyncDisabled(t *testing.T) {
 
 	sw := wm.sharedWAL
 
-	// 1. A roll under SyncDisabled creates the new file with NO barrier.
+	// 1. A roll under SyncDisabled creates the new file with no barrier.
 	sw.fileMutex.Lock()
 	require.NoError(t, sw.rollFile())
 	sw.fileMutex.Unlock()
 	require.Len(t, counter.snapshot(), 0,
-		"a roll must not sync the directory when SyncDisabled is set (D2)")
+		"a roll must not sync the directory when SyncDisabled is set")
 
 	// 2. The first transaction makes the entry durable: exactly one sync.
 	require.NoError(t, wm.WriteTxAtomic([]*RecoveryMessage{txDirSyncRecord("tx-q", 1)}))
@@ -226,10 +226,10 @@ func TestWAL_Tx_DirSyncWhenFsyncDisabled(t *testing.T) {
 		"after a roll the next transaction must sync the new file's entry")
 }
 
-// TestWAL_Tx_DirSyncFailureAbortsTx (finding 1, D2 amendment) pins the failure
-// semantics: a directory barrier that returns an error must abort the
-// transaction BEFORE any byte is written — the record is not indexed, the file
-// offset does not move, and a restart sees no Begin marker.
+// TestWAL_Tx_DirSyncFailureAbortsTx pins the failure semantics: a directory
+// barrier that returns an error must abort the transaction before any byte is
+// written. The record is not indexed, the file offset does not move, and a
+// restart sees no Begin marker.
 func TestWAL_Tx_DirSyncFailureAbortsTx(t *testing.T) {
 	dir := t.TempDir()
 	cfg := txDirSyncWALConfig(true)
@@ -240,7 +240,7 @@ func TestWAL_Tx_DirSyncFailureAbortsTx(t *testing.T) {
 	sw := wm.sharedWAL
 
 	// Roll so the active file was created with the barrier skipped, i.e. its
-	// directory entry is NOT durable.
+	// directory entry is not durable.
 	sw.fileMutex.Lock()
 	require.NoError(t, sw.rollFile())
 	sw.fileMutex.Unlock()
@@ -248,7 +248,7 @@ func TestWAL_Tx_DirSyncFailureAbortsTx(t *testing.T) {
 	beforeOffset := sw.fileOffset.Load()
 
 	restore := SetSyncDirForTest(func(string) error { return syscall.EIO })
-	t.Cleanup(restore) // E6: restore the global hook even on an early return
+	t.Cleanup(restore) // restore the global hook even on an early return
 	terr := wm.WriteTxAtomic([]*RecoveryMessage{txDirSyncRecord("fail-q", 1)})
 	restore()
 
@@ -272,11 +272,11 @@ func TestWAL_Tx_DirSyncFailureAbortsTx(t *testing.T) {
 	}
 }
 
-// TestWAL_Tx_NoExtraSyncWhenFsyncEnabled (finding 1 control) proves the new
+// TestWAL_Tx_NoExtraSyncWhenFsyncEnabled proves the new
 // barrier is not paid when fsync is on: the roll already made the file's
 // directory entry durable, so WriteTxAtomic must add no directory sync.
 func TestWAL_Tx_NoExtraSyncWhenFsyncEnabled(t *testing.T) {
-	// W8 pre-creates the next WAL file; these tests count directory fsyncs
+	// The pre-open helper pre-creates the next WAL file; these tests count directory fsyncs
 	// exactly, so pin the inline-roll path (no background pre-open).
 	t.Cleanup(SetWALPreopenEnabledForTest(false))
 	dir := t.TempDir()

@@ -64,6 +64,7 @@ func TestWaitAdmissionLeavesCommandsAndRaftAvailable(t *testing.T) {
 		}
 		_, err := client.Wait(ctx, address, []byte("idle"))
 		require.ErrorContains(t, err, "HTTP status 429")
+		require.ErrorIs(t, err, ErrUnsent, "admission refuses before the request runs")
 		require.Zero(t, waits.Load(), "the full wait queue rejects before dispatch")
 
 		command, err := client.Command(ctx, address, []byte("command"))

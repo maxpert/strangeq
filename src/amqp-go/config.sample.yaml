@@ -1,39 +1,14 @@
-# AMQP-Go Server Configuration
-# Complete configuration file with all available options and their defaults
+# StrangeQ server configuration
+# Commented configuration with the broker's settings and their defaults
 # Load with: amqp-server --config config.yaml
 # Override any setting with environment variables, e.g. AMQP_NETWORK_ADDRESS=0.0.0.0:5672
 #
-# ============================================================================
-# Metadata Caching Architecture
-# ============================================================================
+# Exchange, queue and binding metadata is cached in memory, so routing does no
+# disk reads. It's persisted on every change and reloaded on restart.
 #
-# All metadata (exchanges, queues, bindings) is cached in memory using lock-free
-# sync.Map structures for O(1) lookup performance. This eliminates disk I/O on
-# the critical message routing path.
-#
-# Benefits:
-# - Zero disk reads for routing lookups during message publish
-# - Lock-free concurrent access for high-throughput routing
-# - Warm cache preloaded on startup (all metadata in memory)
-# - O(1) binding lookups (previously O(n) disk scans)
-#
-# Memory Impact:
-# - Exchange metadata: ~1-2 KB per exchange
-# - Queue metadata: ~1-2 KB per queue
-# - Binding metadata: ~500 bytes per binding
-# - Typical setup (100 queues, 200 bindings): ~200 KB total
-#
-# Cached Metadata:
-# ✓ Exchanges - All exchange definitions with properties
-# ✓ Queues - All queue definitions with properties
-# ✓ Bindings - Three-tier cache (individual, queue-indexed, exchange-indexed)
-# ✓ Consumers - Lock-free sync.Map in broker
-#
-# Cache Invalidation:
-# - Automatic on create/update/delete operations
-# - Persisted to disk atomically (CBOR format for speed)
-# - Rebuilt on server restart (warm cache)
-#
+# Keys are written in lower-case, concatenated spelling (authenticationenabled).
+# The loader also accepts snake_case (authentication_enabled). The cluster
+# section below uses snake_case to match docs/CLUSTERING.md.
 
 # ============================================================================
 # Network Configuration
@@ -67,10 +42,27 @@ network:
   # TCP write buffer size (bytes), default 256 KiB
   writebuffersize: 262144
 
-  # Publish-inflight lease budget (bytes): bounds DECLARED publish body bytes
-  # (plus fixed framing) in flight between the content-header read and
-  # durability/return/teardown (WS-I). 0 = default (4 x WAL batch seal =
-  # 256 MiB); -1 = disabled; any other value must be >= 1 MiB.
+  # Per-connection read buffer that coalesces frame reads (bytes, default 64 KiB)
+  readcoalescebuffersize: 65536
+
+  # Per-connection backlog of unread inbound frames (bytes) at which the server
+  # sends channel.flow(active=false) to ask the client to pause publishing.
+  # Default 8 MiB, 0 disables the signal.
+  readeroverflowflowbytes: 8388608
+
+  # Per-connection backlog cap (bytes). Past it the connection is closed.
+  # Must exceed readeroverflowflowbytes. Default 64 MiB, 0 disables the cap
+  # (not recommended).
+  readeroverflowhardcapbytes: 67108864
+
+  # How long the reader waits on a full frame queue before it reads one more
+  # frame off the socket, so acks behind a publish flood still get through
+  # (milliseconds, default 5)
+  readerbackpressureprobems: 5
+
+  # Cap on publish body bytes the broker has read but not yet stored or
+  # returned (bytes). Publishers wait when it's full. 0 = default (256 MiB);
+  # -1 = no cap; any other value must be >= 1 MiB.
   publishinflightbudgetbytes: 0
 
 # ============================================================================
@@ -80,38 +72,28 @@ storage:
   # Directory path for persistent storage
   path: ./data
 
-  # Durability of a confirmed message — the single option that names the crash
-  # class a publisher confirm is guaranteed to survive (macOS; on Linux and every
-  # non-darwin platform barrier and flush both fdatasync per confirmed message —
-  # power-loss safe — so barrier vs flush is inert there, but none issues no
-  # group-commit barrier at all and is NOT power-loss safe).
+  # What a publisher confirm survives.
   #
-  #   none    = no WAL group-commit barrier (the retired fsync: false). A
-  #             confirmed message survives the broker staying up but NOT a
-  #             process kill. Transactions always fsync.
-  #   process = cluster.local only: process-kill recovery while the kernel
-  #             stays alive, without an OS-crash or power-loss guarantee.
-  #             Peer activation permanently upgrades the same journal to full
-  #             durability, including failed activation attempts.
-  #   barrier = fcntl(F_BARRIERFSYNC) (the default): the batch is handed to the
-  #             drive under an ordering barrier. Confirmed messages survive
-  #             kill -9 and an OS crash; a sudden power loss can lose the most
-  #             recent confirmed messages still in the drive's volatile cache
-  #             (survivors are a prefix in WAL order).
-  #   flush   = fcntl(F_FULLFSYNC): the full drive-cache flush, so confirmed
-  #             messages also survive power loss.
+  #   none    = no disk sync before the confirm. A process crash can lose
+  #             confirmed messages. Standalone engine only: the Raft journal
+  #             treats it as barrier. Transactions still sync.
+  #   process = Raft journal on a single node (cluster.local) only. Survives a
+  #             broker process crash while the OS stays up, not an OS crash.
+  #             Adding peers switches the node to full durability for good.
+  #   barrier = the default. Survives a process crash and an OS crash. On macOS
+  #             (F_BARRIERFSYNC) a power loss can lose the last confirmed
+  #             messages still in the drive's cache.
+  #   flush   = also survives power loss (F_FULLFSYNC on macOS).
   #
-  # Omitting this key defaults to barrier. Anything else fails at boot.
+  # On Linux barrier and flush are the same (fdatasync). Omitting this key
+  # means barrier. Any other value fails at startup.
   durability: barrier
 
   # Enable CRC32 integrity checks for WAL/segment records
-  # true = compute and verify CRC32 per record (safe, costs ~8% CPU) — the default
+  # true = compute and verify CRC32 per record (safe, costs ~8% CPU). The default.
   # false = skip CRC computation (write zero, skip verification on read; faster)
-  # Omitting this key defaults to CRC ON (safe). Record format is unchanged.
+  # Omitting this key keeps CRC checks on. Record format is unchanged.
   crccheck: true
-
-  # Message TTL in seconds (0 = no expiration)
-  messagettl: 0
 
 # ============================================================================
 # Security Configuration
@@ -133,7 +115,7 @@ security:
   # Enable client authentication
   authenticationenabled: false
 
-  # Authentication backend type ("file" or "ldap")
+  # Authentication backend type. Only "file" is supported.
   authenticationbackend: file
 
   # Backend-specific authentication configuration
@@ -222,39 +204,40 @@ server:
 
 # ============================================================================
 # Engine Configuration (Performance Tuning)
-# Configurable hot-path parameters for performance optimization
+# Most of these keys tune the standalone engine, and the Raft journal engine
+# ignores them. consumerselecttimeoutms and consumermaxbatchsize apply to client
+# connections on both engines.
 # ============================================================================
 engine:
-  # ========================================
-  # Queue State Management
-  # ========================================
-
   # ========================================
   # Publisher Backpressure Depth
   # ========================================
 
-  # Per-queue publisher backpressure depth high-water mark, in MESSAGES: at
-  # this many messages in flight (head - min ack cursor) the publisher blocks
-  # or spills. 0 = the default 52428.
+  # Per-queue limit on messages published but not yet acked. At this depth
+  # publishers are held back. 0 = the default 52428.
   #
-  # This is a SECONDARY gate: the hot-cache BYTE budget
-  # (hotcachequeuebytes) usually binds first.
+  # The per-queue cache budget (hotcachequeuebytes) usually limits first.
   maxqueuebacklog: 52428
+
+  # In-memory cache of recent messages that serves reads without touching disk.
+  # Per-queue byte budget, 1 to 64 MiB (0 = default 64 MiB).
+  hotcachequeuebytes: 67108864
+  # Budget shared by all queues. At least hotcachequeuebytes, at most 256 MiB
+  # (0 = default 256 MiB).
+  hotcacheglobalbytes: 268435456
 
   # ========================================
   # Write-Ahead Log (WAL)
   # ========================================
 
-  # WAL batch size - how many messages to batch before flushing WAL
-  # Larger = better throughput, higher latency, more data loss risk on crash
-  # Smaller = lower latency, more fsync calls, lower throughput
+  # Messages written to the WAL per batch. Larger batches raise throughput
+  # and latency. Confirms still wait for the sync either way.
   # Default: 1,000 messages
   walbatchsize: 1000
 
-  # Retained for compatibility; not used (flushing is drain-then-flush, not
-  # timer-gated). Kept because existing configs spell it.
+  # Not used. Kept so existing configs still load.
   # Default: 5 (5ms)
-  walbatchtimeoutms: 10
+  walbatchtimeoutms: 5
 
   # Maximum size of each WAL file before rotation (bytes)
   # Larger = fewer files, longer replay on restart
@@ -275,8 +258,8 @@ engine:
   # Segment file size - max size of each segment file (bytes)
   # Larger = fewer files, longer compaction time
   # Smaller = more files, faster compaction, more file handles
-  # Code default: 67108864 (64 MiB); this sample sets 268435456 (256 MB).
-  segmentsize: 268435456
+  # Default: 67108864 (64 MiB)
+  segmentsize: 67108864
 
   # Segment checkpoint interval - how often to checkpoint metadata (milliseconds)
   # Longer = less I/O overhead, more replay on restart
@@ -311,6 +294,12 @@ engine:
   # Smaller = better fairness, lower throughput
   # Default: 100
   consumermaxbatchsize: 100
+
+  # Cap on unacked messages for a manual-ack consumer that asks for prefetch 0
+  # (unlimited). It must be larger than the biggest multiple-ack interval your
+  # clients use, or such a consumer stalls. No-ack consumers ignore it.
+  # Default: 2000
+  unlimitedprefetchcap: 2000
 
   # ========================================
   # Background Maintenance
@@ -355,20 +344,20 @@ telemetry:
 # ============================================================================
 # Management (control plane: REST API + embedded web UI)
 # ============================================================================
-# OFF BY DEFAULT and loopback-only by default (SEC-001/002). Enable with
+# Off by default, and bound to loopback by default. Enable with
 # management.enabled or the --management flag. The surface refuses to start on
 # an unsafe authentication combination rather than degrading silently, and logs
 # startup security warnings before it is exposed. See docs/MANAGEMENT.md.
 #
-# Keys are written in the loader's concatenated spelling (every segment is
-# lower-cased and underscores are dropped before binding), matching the rest of
-# this file.
+# Keys are written in the loader's concatenated spelling, matching the rest of
+# this file, except rate_limits. The loader lower-cases every segment and drops
+# underscores before binding, so rate_limits and ratelimits are the same key.
 management:
   # Enable the management REST API and web UI (default false).
   enabled: false
 
   # Bind address. Loopback by default; a non-loopback bind without TLS is
-  # refused unless deliberately allowed (SEC-110).
+  # refused unless deliberately allowed.
   address: "127.0.0.1"
 
   # HTTP port (RabbitMQ's management default: 15672).
@@ -380,30 +369,30 @@ management:
   # Authentication: inherit | basic | none.
   #   inherit = reuse the broker's authentication. With broker auth disabled it
   #             additionally requires allowunauthenticated: true and a loopback
-  #             bind (AUTH-002/040).
+  #             bind.
   #   basic   = a single HTTP Basic principal configured under basic.*.
-  #   none    = no authentication; loopback bind only (SEC-111).
+  #   none    = no authentication; loopback bind only.
   authentication: inherit
 
   # Permit unauthenticated loopback reads ("inherit" mode, broker auth off).
   allowunauthenticated: false
-  # Permit unauthenticated loopback topology mutations (AUTH-041).
+  # Permit unauthenticated loopback topology mutations.
   allowunauthenticatedmutations: false
-  # Permit the connection-close endpoint (AUTH-015).
+  # Permit the connection-close endpoint.
   allowconnectionclose: false
 
   # Users granted administrator-equivalent capabilities (tags).
   adminusers: []
   # Reverse proxies whose forwarded client address may be trusted (CIDRs/IPs;
-  # an entry that forwards no client address fails closed) (SEC-112).
+  # an entry that forwards no client address fails closed).
   trustedproxies: []
 
   # Single basic-auth principal (used when authentication: basic).
   basic:
     username: ""
-    # A bcrypt hash, never a plaintext password (AUTH-003).
+    # A bcrypt hash, never a plaintext password.
     passwordhash: ""
-    # Grant this principal administrator-equivalent capabilities (AUTH-042).
+    # Grant this principal administrator-equivalent capabilities.
     admin: false
 
   # TLS for the management listener.
@@ -411,11 +400,10 @@ management:
     enabled: false
     certfile: ""
     keyfile: ""
-    # Client mTLS is refused until a certificate-to-identity mapping exists
-    # (OQ-015).
+    # Client mTLS is refused until a certificate-to-identity mapping exists.
     cafile: ""
 
-  # Cross-origin access. Empty means CORS is off; "*" is forbidden (SEC-094).
+  # Cross-origin access. Empty means CORS is off; "*" is forbidden.
   cors:
     allowedorigins: []
 
@@ -432,7 +420,7 @@ management:
     maxpagesize: 500
     # Per-request deadline (seconds).
     requesttimeoutseconds: 30
-    # Concurrent in-flight requests before shed-load 503s (default 64; SEC-061).
+    # Concurrent in-flight requests before shed-load 503s (default 64).
     maxinflight: 64
     # Request body cap for non-import requests (bytes; default 2 MiB).
     maxbodybytes: 2097152
@@ -440,29 +428,32 @@ management:
     maximportbodybytes: 20971520
     # Response body cap (bytes; default 4 MiB).
     maxresponsebytes: 4194304
-    # Cap on an entity name in bytes (default 256; SEC-085).
+    # Cap on an entity name in bytes (default 256).
     maxnamebytes: 256
 
-  # Fixed-window rate limits (requests per window; 0 = unlimited; SEC-067/068/069).
+  # Rate limits: requests per principal per one-minute window (0 = unlimited).
   rate_limits:
     publish: 0
     get: 0
     purge: 0
     declare: 0
-    # One definitions import per principal per N seconds (0 disables; SEC-067).
+    # One definitions import per principal per N seconds (0 disables).
     definitionsimportseconds: 10
 
-  # Definition-import size caps (0 = unlimited; COMPAT-027).
+  # Definition-import size caps (0 = unlimited).
   definitions:
     maxqueues: 0
     maxexchanges: 0
     maxbindings: 0
 
-  # Async job pool for large snapshot/import operations.
+  # Large purges and definition imports run in the background. The request
+  # returns 202 with a job URL to poll.
   async:
-    # Spill to an async job past this many messages (default 10000).
+    # Purge a queue in the background when it holds more than this many
+    # messages (default 10000).
     messagethreshold: 10000
-    # Spill to an async job past this many entities (default 1000).
+    # Import definitions in the background when they hold more than this many
+    # entities (default 1000).
     entitythreshold: 1000
     # Maximum concurrent async jobs (default 128).
     maxjobs: 128
@@ -474,7 +465,55 @@ management:
     # Maximum messages one get returns (default 100).
     maxcount: 100
 
-  # Audit log (non-destructive records may drop; destructive never do; SEC-084).
-  audit:
-    logfile: ""
-
+# ============================================================================
+# Cluster (Raft journal engine)
+# ============================================================================
+# Leave this section out for the standalone engine. Setting any cluster key
+# switches the broker to the Raft journal, which needs a fresh data directory.
+# See docs/CLUSTERING.md for the walkthroughs. The examples below are commented
+# out; use one of them, not both.
+#
+# Option 1: a single node that can take peers later.
+#
+# cluster:
+#   local: true
+#   # Number of shards (1 to 1024, default 32). Fixed for the life of the
+#   # cluster and identical on every broker.
+#   shards: 32
+#   # Disk the journal may keep on this node, in bytes. 0 = 8 GiB. Allowed
+#   # range is 1 GiB to 8 GiB.
+#   journal_quota_bytes: 0
+#
+# Option 2: a cluster with fixed seed voters. Use the same shards, seeds and
+# token on every broker, and a different node_id and peer_address on each.
+# Run `amqp-server --initialize-cluster` once per original voter first.
+#
+# cluster:
+#   id: "example"                      # cluster ID
+#   node_id: 1                         # unique, positive
+#   peer_address: "10.0.0.1:7661"      # advertised host:port for peer traffic
+#   peer_listen: ""                    # bind address, if different from peer_address
+#   seeds: ["1@10.0.0.1:7661", "2@10.0.0.2:7661", "3@10.0.0.3:7661"]  # one to three voters, node_id@host:port
+#   discovery: []                      # extra host:port addresses of enrolled brokers
+#   shards: 32
+#   journal_quota_bytes: 0
+#   token_file: ./peer.token           # shared 32-byte token, unpadded base64url
+#   # Peer TLS. peer_ca_file is only for a private CA.
+#   peer_cert_file: ./peer.crt
+#   peer_key_file: ./peer.key
+#   peer_ca_file: ""
+#   # Plaintext peer traffic, numeric loopback addresses only. Local tests.
+#   # allow_loopback_plaintext: true
+#
+# Experimental options (cluster.*). Off by default, not covered by the published
+# benchmarks. Most change the on-disk format: choose them when you create the
+# cluster, set them the same on every broker and keep them on across restarts.
+# See docs/CLUSTERING.md#experimental-options for details.
+#
+#   experimental_raft_range_sync: false              # Linux only
+#   experimental_raft_journal_dual_stream: false     # needs experimental_raft_range_sync
+#   experimental_ack_and_claim: false                # not with experimental_assignments
+#   experimental_assignments: false
+#   experimental_replica_bodies: false               # needs experimental_assignments
+#   experimental_journal_body_compression: false     # needs experimental_assignments
+#   experimental_journal_small_body_compression: false  # needs experimental_journal_body_compression

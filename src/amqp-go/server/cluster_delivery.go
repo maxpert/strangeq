@@ -29,6 +29,7 @@ type clusterDelivery struct {
 }
 
 type clusterConsumer struct {
+	id       string
 	protocol *protocol.Consumer
 	session  *clusterSession
 	credit   atomic.Uint32
@@ -49,16 +50,23 @@ type clusterSession struct {
 	incarnation clusterqueue.QueueID
 	owner       string
 	autoAssign  bool
+	consumer    bool
+	push        *pushSession // non-nil: the machine assigns and the gateway polls for pages
 	ctx         context.Context
 	cancel      context.CancelFunc
 	creditWake  chan struct{}
 
 	mu        sync.Mutex
-	seq       uint64
+	seq       uint64 // the newest command applied; issued is the newest sent
+	issued    uint64
+	window    []*sessionFlight // sent, not yet applied, in sequence order
+	projected int32            // what window's commands will add to holds if they settle and claim in full
 	failed    error
 	holds     atomic.Int32
 	refill    []clusterqueue.Delivery // broker.mu protects the mailbox and its contribution to holds
 	readyWait context.CancelFunc
+	settles   *settleQueue  // nil: settlements commit synchronously
+	flushes   atomic.Uint64 // flushQueuedLocked calls, so tests can see a dispatcher spin
 
 	// broker.mu serializes the dispatcher and settlement reply.
 	assignmentCursor clusterqueue.AttemptID
@@ -72,7 +80,14 @@ func (b *ClusterBroker) openSession(ctx context.Context, queue string, consumer 
 		return nil, err
 	}
 	owner := hex.EncodeToString(token[:])
-	for range 8 {
+	// The machine only accepts the queue's next session ID, so this gateway's
+	// own opens of one queue go one at a time instead of racing for it.
+	unlock, err := b.opens.lock(ctx, queue)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	for {
 		info, err := b.describe(ctx, queue)
 		if err != nil {
 			return nil, clusterQueueError(queue, err)
@@ -82,7 +97,10 @@ func (b *ClusterBroker) openSession(ctx context.Context, queue string, consumer 
 			Prefetch: credit, Consumer: consumer, AutoAssign: autoAssign, Deadline: time.Now().Add(clusterLease).UnixNano(),
 		}
 		_, err = b.repeatableQueue(ctx, command)
-		if errors.Is(err, clusterqueue.ErrSessionConflict) || errors.Is(err, clusterqueue.ErrSessionOrder) {
+		// Another gateway took the ID first, and may have closed it already.
+		// It made progress, so read the next ID and retry until ctx ends.
+		if errors.Is(err, clusterqueue.ErrSessionConflict) || errors.Is(err, clusterqueue.ErrSessionOrder) ||
+			errors.Is(err, clusterqueue.ErrSessionClosed) {
 			continue
 		}
 		if err != nil {
@@ -91,10 +109,53 @@ func (b *ClusterBroker) openSession(ctx context.Context, queue string, consumer 
 		lifetime, cancel := context.WithCancel(context.Background())
 		return &clusterSession{
 			broker: b, queue: queue, id: info.NextSession, incarnation: info.Incarnation,
-			owner: owner, autoAssign: autoAssign, ctx: lifetime, cancel: cancel,
+			owner: owner, autoAssign: autoAssign, consumer: consumer, ctx: lifetime, cancel: cancel,
 		}, nil
 	}
-	return nil, errors.New("queue session allocation is busy")
+}
+
+// queueLocks is a per-queue mutex whose wait honors a context. An entry
+// lives only while someone holds or waits for it.
+type queueLocks struct {
+	mu    sync.Mutex
+	locks map[string]*queueLock
+}
+
+type queueLock struct {
+	token chan struct{}
+	refs  int
+}
+
+func (k *queueLocks) lock(ctx context.Context, queue string) (func(), error) {
+	k.mu.Lock()
+	if k.locks == nil {
+		k.locks = make(map[string]*queueLock)
+	}
+	l := k.locks[queue]
+	if l == nil {
+		l = &queueLock{token: make(chan struct{}, 1)}
+		k.locks[queue] = l
+	}
+	l.refs++
+	k.mu.Unlock()
+	select {
+	case l.token <- struct{}{}:
+		return func() {
+			<-l.token
+			k.drop(queue, l)
+		}, nil
+	case <-ctx.Done():
+		k.drop(queue, l)
+		return nil, ctx.Err()
+	}
+}
+
+func (k *queueLocks) drop(queue string, l *queueLock) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if l.refs--; l.refs == 0 {
+		delete(k.locks, queue)
+	}
 }
 
 func (s *clusterSession) command(kind clusterqueue.QueueCommandKind) clusterqueue.QueueCommand {
@@ -118,25 +179,16 @@ func (s *clusterSession) runCommand(ctx context.Context, command clusterqueue.Qu
 }
 
 func (s *clusterSession) runCommandLocked(ctx context.Context, command clusterqueue.QueueCommand) (clusterqueue.QueueResponse, error) {
-	if s.failed != nil {
-		return clusterqueue.QueueResponse{}, s.failed
-	}
-	if err := s.ctx.Err(); err != nil {
+	if _, err := s.issueLocked(ctx, command, 0, false); err != nil {
 		return clusterqueue.QueueResponse{}, err
 	}
-	if err := ctx.Err(); err != nil {
-		return clusterqueue.QueueResponse{}, err
-	}
-	command.Sequence = s.seq + 1
-	s.requestAssignmentPage(&command)
-	result, err := s.broker.execute(ctx, command, true)
-	if err != nil {
-		s.failed = fmt.Errorf("queue session outcome uncertain: %w", err)
-		s.cancel()
-		return clusterqueue.QueueResponse{}, s.failed
-	}
+	_, result, _, err := s.completeHeadLocked(ctx)
+	return result, err
+}
 
-	err = result.Err()
+// applyLocked applies a command's outcome to the session's holds and credit.
+func (s *clusterSession) applyLocked(command clusterqueue.QueueCommand, result clusterqueue.QueueResponse) (clusterqueue.QueueResponse, error) {
+	err := result.Err()
 	switch command.Kind {
 	case clusterqueue.SetAssignmentCredit:
 		// Existing flights remain reserved across a credit change.
@@ -148,7 +200,13 @@ func (s *clusterSession) runCommandLocked(ctx context.Context, command clusterqu
 		}
 		s.broker.mu.Lock()
 		s.holds.Add(int32(result.Count) - int32(result.Settled))
-		s.refill = result.Deliveries
+		// An earlier command of the window may have left deliveries that the
+		// dispatcher has not taken yet.
+		if len(s.refill) == 0 {
+			s.refill = result.Deliveries
+		} else {
+			s.refill = append(s.refill, result.Deliveries...)
+		}
 		s.broker.mu.Unlock()
 		if errors.Is(result.ClaimErr(), clusterqueue.ErrIDsExhausted) {
 			s.failed = result.ClaimErr()
@@ -197,6 +255,9 @@ func (s *clusterSession) runCommandLocked(ctx context.Context, command clusterqu
 		}
 	}
 	s.seq = command.Sequence
+	if result.Count != 0 && (command.Kind == clusterqueue.ClaimBatch || command.Kind == clusterqueue.AckAndClaim) {
+		s.broker.depth.observeDrain(s.queue, result.Queue.Ready)
+	}
 	if err == nil {
 		s.bufferAssignmentPage(command.AssignmentAfter, result)
 	}
@@ -280,6 +341,16 @@ func (b *ClusterBroker) claim(ctx context.Context, s *clusterSession, noAck bool
 		return nil, 0, 0, err
 	}
 	delivery := res.Result.Delivery
+	if isBorrowedEnvelope(delivery.Body) {
+		// The body is read before any noAck ack below, because that ack queues
+		// the custodian's release.
+		var empty bool
+		if res, delivery, empty, err = b.resolveClaimed(ctx, s, res); err != nil {
+			return nil, 0, 0, err
+		} else if empty {
+			return nil, 0, clusterCount(res.Queue.Ready), nil
+		}
+	}
 	message, err := decodeStoredClusterMessage(delivery.Body, delivery.Packed)
 	if err != nil {
 		return nil, 0, 0, err
@@ -321,7 +392,7 @@ func (b *ClusterBroker) getSession(ctx context.Context, key clusterGetKey) (*clu
 		return old, nil
 	}
 	if old != nil {
-		b.purgeDeliveryLocked(old)
+		b.purgeDeliveryLocked(old, nil)
 	}
 	b.gets[key] = session
 	b.mu.Unlock()
@@ -372,7 +443,7 @@ func (b *ClusterBroker) requeueGets(connection string, channel uint16) {
 		if key.Connection == connection && (channel == 0 || key.Channel == channel) {
 			session.cancel()
 			delete(b.gets, key)
-			b.purgeDeliveryLocked(session)
+			b.purgeDeliveryLocked(session, nil)
 			sessions = append(sessions, session)
 		}
 	}
@@ -384,12 +455,54 @@ func (b *ClusterBroker) requeueGets(connection string, channel uint16) {
 	}
 }
 
-func (b *ClusterBroker) purgeDeliveryLocked(session *clusterSession) {
+// purgeDeliveryLocked drops a session's deliveries. Those of a consumer are
+// remembered as ended under channel, the consumer's channel.
+func (b *ClusterBroker) purgeDeliveryLocked(session *clusterSession, channel *protocol.Channel) {
 	clusterqueue.ReleaseDeliveryBodies(session.assignmentPage.deliveries)
 	session.assignmentPage = bufferedAssignmentPage{}
 	for tag, delivery := range b.deliveries {
 		if delivery.Session == session {
 			delete(b.deliveries, tag)
+			if delivery.Consumer != "" {
+				// The client may still acknowledge this delivery. That late
+				// settlement is ignored, not an error.
+				b.rememberEndedLocked(tag, delivery.Consumer, channel)
+			}
+		}
+	}
+}
+
+// dropLateSettlesLocked counts and discards the acks queued after the drain
+// that ran before the session was cancelled. The release requeues their
+// messages.
+func (b *ClusterBroker) dropLateSettlesLocked(session *clusterSession) {
+	b.queuedSettlesDropped.Add(uint64(session.settles.discard()))
+}
+
+func (b *ClusterBroker) rememberEndedLocked(tag uint64, consumer string, channel *protocol.Channel) {
+	if b.ended == nil {
+		b.ended = make(map[uint64]endedDelivery)
+		b.endedByChannel = make(map[*protocol.Channel]map[uint64]struct{})
+	}
+	b.ended[tag] = endedDelivery{consumer: consumer, channel: channel}
+	tags := b.endedByChannel[channel]
+	if tags == nil {
+		tags = make(map[uint64]struct{})
+		b.endedByChannel[channel] = tags
+	}
+	tags[tag] = struct{}{}
+}
+
+func (b *ClusterBroker) forgetEndedLocked(tag uint64) {
+	record, ok := b.ended[tag]
+	if !ok {
+		return
+	}
+	delete(b.ended, tag)
+	if tags := b.endedByChannel[record.channel]; tags != nil {
+		delete(tags, tag)
+		if len(tags) == 0 {
+			delete(b.endedByChannel, record.channel)
 		}
 	}
 }
@@ -412,6 +525,9 @@ func (b *ClusterBroker) settle(consumer string, tag uint64, multiple bool, kind 
 		}
 	} else if entry, ok := b.deliveries[tag]; ok && entry.Consumer == consumer {
 		tags = append(tags, tag)
+	} else if b.ignoreEndedLocked(tag) {
+		b.mu.Unlock()
+		return nil
 	}
 	b.mu.Unlock()
 	if len(tags) == 0 {
@@ -435,7 +551,7 @@ func (b *ClusterBroker) settleAttempt(ctx context.Context, consumer string, tag 
 	if !ok || entry.Consumer != consumer {
 		return clusterqueue.ErrUnknownAttempt
 	}
-	if _, err := entry.Session.run(ctx, kind, entry.Attempt); err != nil {
+	if _, err := entry.Session.runAfterQueued(ctx, kind, entry.Attempt); err != nil {
 		return err
 	}
 	b.mu.Lock()
@@ -457,18 +573,41 @@ func (b *ClusterBroker) settleWireTags(channel *protocol.Channel, upto uint64, k
 	ctx, cancel := clusterContext()
 	defer cancel()
 	settled := 0
-	for settled < len(refs) {
-		count, err := b.settleWireRun(ctx, command, refs[settled:])
+	for i := 0; i < len(refs); {
+		if b.ignoreEnded(refs[i].MsgID) {
+			i++
+			continue
+		}
+		count, err := b.settleWireRun(ctx, command, refs[i:])
+		i += count
 		settled += count
 		if err != nil {
-			for j := settled; j < len(refs); j++ {
+			for j := i; j < len(refs); j++ {
 				unsettled := refs[j]
 				channel.TrackDelivery(tags[j], unsettled.MsgID, unsettled.ConsumerID, unsettled.IsGet)
 			}
-			return settled, fmt.Errorf("cluster cumulative settlement at delivery tag %d: %w", tags[settled], err)
+			return settled, fmt.Errorf("cluster cumulative settlement at delivery tag %d: %w", tags[i], err)
 		}
 	}
 	return settled, nil
+}
+
+// ignoreEnded reports whether broker tag tag is a delivery of a consumer that
+// has ended: its session requeued it at cancel or exit. The settlement is then
+// ignored and counted, and the record dropped.
+func (b *ClusterBroker) ignoreEnded(tag uint64) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.ignoreEndedLocked(tag)
+}
+
+func (b *ClusterBroker) ignoreEndedLocked(tag uint64) bool {
+	if _, ok := b.ended[tag]; !ok {
+		return false
+	}
+	b.forgetEndedLocked(tag)
+	b.lateSettlesIgnored.Add(1)
+	return true
 }
 
 // A run contains only consecutive tags in one session. Splitting at a
@@ -485,6 +624,9 @@ func (b *ClusterBroker) settleWireRun(ctx context.Context, kind clusterqueue.Que
 	session := first.Session
 	session.mu.Lock()
 	defer session.mu.Unlock()
+	if _, err := session.flushQueuedLocked(ctx); err != nil {
+		return 0, err
+	}
 	b.mu.Lock()
 	for _, ref := range refs[:min(len(refs), len(attempts))] {
 		delivery, ok := b.deliveries[ref.MsgID]
@@ -577,17 +719,33 @@ func (b *ClusterBroker) registerConsumer(queue, id string, consumer *protocol.Co
 	reservation := uint32(clusterDeliveryCredit)
 	runtime, supportsAssignments := b.cluster.(clusterAssignmentRuntime)
 	autoAssign := !consumer.NoAck && supportsAssignments && runtime.SupportsAssignments()
+	pushRuntime, supportsPush := b.cluster.(clusterPushRuntime)
+	push := !consumer.NoAck && supportsPush && pushRuntime.SupportsPushAssignments()
+	if push {
+		autoAssign = true
+	}
 	if autoAssign {
 		reservation = credit
 	}
 	session, err := b.openSession(ctx, queue, true, reservation, autoAssign)
+	if push && pushRefused(err) {
+		// A certain refusal changed nothing, so the shard can still serve claims.
+		push, autoAssign, reservation = false, false, clusterDeliveryCredit
+		session, err = b.openSession(ctx, queue, true, reservation, false)
+	}
 	if err != nil {
 		return err
 	}
 	if !consumer.NoAck {
 		session.creditWake = make(chan struct{}, 1)
 	}
-	entry := &clusterConsumer{protocol: consumer, session: session}
+	if !consumer.NoAck && (!autoAssign || push) {
+		session.settles = &settleQueue{}
+	}
+	if push {
+		session.push = newPushSession(b.commitsLocally())
+	}
+	entry := &clusterConsumer{id: id, protocol: consumer, session: session}
 	entry.credit.Store(credit)
 	b.mu.Lock()
 	if b.consumers[id] != nil {
@@ -618,7 +776,6 @@ func clusterCredit(prefetch uint16) uint32 {
 }
 
 func (b *ClusterBroker) consume(id string, entry *clusterConsumer) {
-	s := entry.session
 	defer func() {
 		select {
 		case <-entry.protocol.Cancel:
@@ -631,39 +788,7 @@ func (b *ClusterBroker) consume(id string, entry *clusterConsumer) {
 		b.consumeManualBatch(id, entry)
 		return
 	}
-	delay := time.NewTimer(time.Hour)
-	delay.Stop()
-	defer delay.Stop()
-	for s.ctx.Err() == nil {
-		if uint32(s.holds.Load()) < entry.credit.Load() {
-			ctx, cancel := context.WithTimeout(s.ctx, clusterRPCDeadline)
-			message, tag, _, err := b.claim(ctx, s, entry.protocol.NoAck, id)
-			cancel()
-			if err != nil {
-				return
-			}
-			if message != nil {
-				delivery := &protocol.Delivery{Message: message, DeliveryTag: tag, ConsumerID: id,
-					Exchange: message.Exchange, RoutingKey: message.RoutingKey, Redelivered: message.Redelivered, NoAck: entry.protocol.NoAck}
-				select {
-				case entry.protocol.Messages <- delivery:
-					continue
-				case <-s.ctx.Done():
-					return
-				case <-entry.protocol.Cancel:
-					return
-				}
-			}
-		}
-		delay.Reset(100 * time.Millisecond)
-		select {
-		case <-delay.C:
-		case <-s.ctx.Done():
-			return
-		case <-entry.protocol.Cancel:
-			return
-		}
-	}
+	b.consumeNoAckBatch(id, entry)
 }
 
 func (b *ClusterBroker) consumeManualBatch(id string, entry *clusterConsumer) {
@@ -681,12 +806,18 @@ func (b *ClusterBroker) consumeManualBatch(id string, entry *clusterConsumer) {
 		clusterqueue.ReleaseDeliveryBodies(pending)
 	}()
 	var cursor clusterqueue.AttemptID
+	if s.push != nil && !s.push.inline {
+		go b.runPushPoller(entry, b.cluster.(clusterPushRuntime))
+	}
 	for s.ctx.Err() == nil {
 		if len(pending) == 0 {
 			ctx, cancel := context.WithTimeout(s.ctx, clusterRPCDeadline)
 			result, next, err := entry.nextManualPage(ctx, cursor)
 			cancel()
 			if errors.Is(err, clusterqueue.ErrNoCredit) {
+				if s.settles.pending() {
+					continue
+				}
 				if !entry.waitForBatchDispatch(timer, 0) {
 					return
 				}
@@ -707,6 +838,16 @@ func (b *ClusterBroker) consumeManualBatch(id string, entry *clusterConsumer) {
 			}
 		}
 
+		// A borrowed body is read only when its delivery is next, so a page
+		// never holds more than one read's worth of resolved bodies.
+		for len(pending) != 0 && isBorrowedEnvelope(pending[0].Body) {
+			if !b.resolveManualHead(s, &pending, entry.flushQueued) {
+				return
+			}
+		}
+		if len(pending) == 0 {
+			continue
+		}
 		claimed := pending[0]
 		if message == nil {
 			var err error
@@ -730,6 +871,18 @@ func (b *ClusterBroker) consumeManualBatch(id string, entry *clusterConsumer) {
 		claimed.Body = nil
 		issued, delay := b.offerBatchDelivery(id, entry, claimed.Attempt, message, len(pending))
 		if !issued {
+			// Queued acknowledgements are what open credit. Commit them
+			// before waiting, and retry at once only if that freed anything.
+			// A pumped push session has its settle pump do that.
+			if s.ctx.Err() == nil && !s.pumped() {
+				committed, err := entry.flushQueued()
+				if err != nil {
+					return
+				}
+				if committed != 0 {
+					continue
+				}
+			}
 			if !entry.waitForBatchDispatch(timer, delay) {
 				return
 			}
@@ -743,6 +896,11 @@ func (b *ClusterBroker) consumeManualBatch(id string, entry *clusterConsumer) {
 
 func (entry *clusterConsumer) waitForQueueReady(timer *time.Timer, claimErr error) bool {
 	session := entry.session
+	// Queued settlements never wait behind an idle queue: the next claim
+	// commits them.
+	if session.settles.pending() {
+		return session.ctx.Err() == nil
+	}
 	waiter, ok := session.broker.cluster.(clusterQueueWaiter)
 	if !ok || !errors.Is(claimErr, clusterqueue.ErrEmpty) {
 		return entry.waitForBatchDispatch(timer, 100*time.Millisecond)
@@ -758,13 +916,23 @@ func (entry *clusterConsumer) waitForQueueReady(timer *time.Timer, claimErr erro
 		ctx, cancel := context.WithCancel(session.ctx)
 		session.readyWait = cancel
 		session.mu.Unlock()
+		// A settlement queued from here on cancels the wait; one queued
+		// before it keeps the wait from starting.
+		if !session.settles.park(cancel) {
+			cancel()
+			session.mu.Lock()
+			session.readyWait = nil
+			session.mu.Unlock()
+			return session.ctx.Err() == nil
+		}
 		err := waiter.WaitQueueReady(ctx, session.queue, session.incarnation)
 		cancel()
+		session.settles.unpark()
 		session.mu.Lock()
 		session.readyWait = nil
 		refilled := session.hasRefill()
 		session.mu.Unlock()
-		if refilled {
+		if refilled || session.settles.pending() {
 			return session.ctx.Err() == nil
 		}
 		if err == nil || errors.Is(err, clusterqueue.ErrQueueNotFound) || errors.Is(err, clusterqueue.ErrQueueIncarnation) {
@@ -839,6 +1007,18 @@ func (b *ClusterBroker) offerBatchDelivery(id string, entry *clusterConsumer, at
 
 func (b *ClusterBroker) consumerExited(id string, entry *clusterConsumer) {
 	b.mu.Lock()
+	current := b.consumers[id] == entry
+	b.mu.Unlock()
+	if !current {
+		return
+	}
+	// A failed session discards and counts its queue; otherwise queued
+	// acknowledgements commit before the release requeues the rest.
+	ctx, cancel := clusterContext()
+	entry.session.drainSettles(ctx)
+	cancel()
+
+	b.mu.Lock()
 	if b.consumers[id] != entry {
 		b.mu.Unlock()
 		return
@@ -850,7 +1030,8 @@ func (b *ClusterBroker) consumerExited(id string, entry *clusterConsumer) {
 	if !entry.protocol.NoAck {
 		drainConsumerBodyLeases(entry.protocol.Messages)
 	}
-	b.purgeDeliveryLocked(entry.session)
+	b.purgeDeliveryLocked(entry.session, entry.protocol.Channel)
+	b.dropLateSettlesLocked(entry.session)
 	b.mu.Unlock()
 
 	_ = entry.session.release()
@@ -864,6 +1045,22 @@ func (b *ClusterBroker) UnregisterConsumer(id string) error {
 }
 
 func (b *ClusterBroker) unregisterConsumers(ids []string) error {
+	// Acknowledgements queued before this close, cancel or teardown commit
+	// first, so the release below never requeues an acked message.
+	b.mu.Lock()
+	var queued []*clusterSession
+	for _, id := range ids {
+		if entry := b.consumers[id]; entry != nil && entry.session.settles != nil {
+			queued = append(queued, entry.session)
+		}
+	}
+	b.mu.Unlock()
+	for _, s := range queued {
+		ctx, cancel := clusterContext()
+		s.drainSettles(ctx)
+		cancel()
+	}
+
 	b.mu.Lock()
 	var sessions []*clusterSession
 	for _, id := range ids {
@@ -873,7 +1070,8 @@ func (b *ClusterBroker) unregisterConsumers(ids []string) error {
 			if !entry.protocol.NoAck {
 				drainConsumerBodyLeases(entry.protocol.Messages)
 			}
-			b.purgeDeliveryLocked(entry.session)
+			b.purgeDeliveryLocked(entry.session, entry.protocol.Channel)
+			b.dropLateSettlesLocked(entry.session)
 			sessions = append(sessions, entry.session)
 		}
 	}

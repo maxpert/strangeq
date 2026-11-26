@@ -27,13 +27,13 @@ type QueueStat struct {
 	Ready      int
 	ReadyKnown bool
 	// Unacked is the inflight (delivered, unsettled) depth and UnackedKnown its
-	// availability. Wired from the broker's QueueMessageCounts (spec 06 §3.5);
+	// availability. Wired from the broker's QueueMessageCounts;
 	// when unknown, no unacked/total series is emitted.
 	Unacked      int
 	UnackedKnown bool
 	Consumers    int
 	// HighWater is the maximum queue depth (waiting + inflight) observed since
-	// the queue was created, when the provider exposes it (Task 2). Diagnostic
+	// the queue was created, when the provider exposes it. Diagnostic
 	// only.
 	HighWater    int
 	HighWaterSet bool
@@ -102,6 +102,13 @@ func (p *queuePoller) tick(opts PollerOptions) {
 // pollOnce performs a single poll. Exposed as a method for tests: no clock, no
 // goroutine, no sleeps.
 func (p *queuePoller) pollOnce(q QueueStatsProvider, alarms AlarmStateProvider) {
+	// The alarm gauge does not depend on queue count, so it is set before any
+	// early return below.
+	if alarms != nil {
+		state := alarms()
+		p.collector.ResourceAlarmActive.WithLabelValues("memory").Set(boolFloat(state&alarmMemory != 0))
+		p.collector.ResourceAlarmActive.WithLabelValues("disk").Set(boolFloat(state&alarmDisk != 0))
+	}
 	if q == nil {
 		p.collector.QueuesTotal.Set(0)
 		return
@@ -144,12 +151,6 @@ func (p *queuePoller) pollOnce(q QueueStatsProvider, alarms AlarmStateProvider) 
 	p.last = current
 
 	p.collector.QueuesTotal.Set(float64(len(stats)))
-
-	if alarms != nil {
-		state := alarms()
-		p.collector.ResourceAlarmActive.WithLabelValues("memory").Set(boolFloat(state&alarmMemory != 0))
-		p.collector.ResourceAlarmActive.WithLabelValues("disk").Set(boolFloat(state&alarmDisk != 0))
-	}
 }
 
 func boolFloat(v bool) float64 {

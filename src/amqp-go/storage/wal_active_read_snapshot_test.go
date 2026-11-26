@@ -1,8 +1,8 @@
 package storage
 
-// Snapshot-inspection fixtures for N1. These reference the new API
-// (QueueWAL.activeRead / walActiveRead) directly, so they live apart from the
-// purely behavioral fixtures in wal_active_read_test.go.
+// Snapshot-inspection fixtures for the lock-free active-file read. These
+// reference the QueueWAL.activeRead / walActiveRead API directly, so they live
+// apart from the purely behavioral fixtures in wal_active_read_test.go.
 
 import (
 	"os"
@@ -13,14 +13,14 @@ import (
 	"github.com/maxpert/amqp-go/protocol"
 )
 
-// TestQueueWALActiveReadIsOffCommitterLine pinned the cache-line separation a
-// padded activeRead would have bought. Measurement showed no effect (the
-// snapshot is written only on a roll, not per batch), so it is intentionally
-// NOT padded and this assertion is not made.
+// There is deliberately no cache-line separation test for activeRead:
+// measurement showed a padded activeRead has no effect (the snapshot is written
+// only on a roll, not per batch), so it is intentionally not padded and no such
+// assertion is made.
 
 // TestWALActiveReadSnapshotTracksRoll pins that the published snapshot advances
-// with the active file on a roll, and that records in a ROLLED file are still
-// served (through the sealed arm) so the fast path did not narrow the read path.
+// with the active file on a roll, and that records in a rolled file are still
+// served (through the sealed arm) so the fast path does not narrow the read path.
 func TestWALActiveReadSnapshotTracksRoll(t *testing.T) {
 	wm, sw := newActiveReadWAL(t, oldHandleWALFileSize)
 
@@ -64,7 +64,7 @@ func TestWALActiveReadSnapshotTracksRoll(t *testing.T) {
 }
 
 // TestWALActiveReadDegradesOnClosedHandle proves the ErrClosed arm is a
-// DEGRADE, not a fault: when the snapshot's handle has been closed under the
+// degrade, not a fault: when the snapshot's handle has been closed under the
 // reader (the one window close() opens), the read falls back to the locked
 // authoritative path instead of reporting a transient close as a read error.
 func TestWALActiveReadDegradesOnClosedHandle(t *testing.T) {
@@ -72,7 +72,7 @@ func TestWALActiveReadDegradesOnClosedHandle(t *testing.T) {
 
 	require.NoError(t, wm.Write(activeReadQueue, activeReadMessage(t, activeReadQueue, 1), 1))
 
-	// A SECOND, independent read handle to the active file, closed so its
+	// A second, independent read handle to the active file, closed so its
 	// ReadAt returns a typed os.ErrClosed (the platform guarantee asserted by
 	// TestClosedOldFileHandle_ReadAtYieldsTypedErrClosed).
 	closed, err := os.Open(sw.currentFile.Name())

@@ -1,17 +1,16 @@
 package storage
 
-// TWO-PHASE RECLAIM (2026-11-07).
+// The reclaim sweep must not hold every index shard's write lock while it
+// performs the file's os.Remove. On APFS each unlink of a fully-fenced WAL file
+// is a large extent-free transaction that competes with the group-commit's
+// fence transactions, so a sweep that unlinks under the locks stalls the
+// committer (which needs one shard lock for indexRecord while holding
+// fileMutex) inside the sweep's lock envelope. Every confirm and durable
+// delivery behind it freezes with it: measured, 516 ms of syscall delay per 6 s
+// window and confirm p99.9 431 ms.
 //
-// The reclaim sweep used to hold EVERY index shard's write lock while it
-// performed the file's os.Remove. On APFS each unlink of a fully-fenced WAL file
-// is a large extent-free transaction that competes with the group-commit's fence
-// transactions, so the committer -- which needs ONE shard lock for indexRecord
-// while holding fileMutex -- stalled inside the sweep's lock envelope. Every
-// confirm and durable delivery behind it froze with it: 516 ms of syscall delay
-// per 6 s window, confirm p99.9 431 ms.
-//
-// The fix splits the sweep: phase A (under the locks) unregisters and unindexes,
-// phase B (after EVERY lock is released) unlinks. These tests pin (1) that a
+// So the sweep is split: phase A (under the locks) unregisters and unindexes,
+// phase B (after every lock is released) unlinks. These tests pin (1) that a
 // commit completes while a reclaim's unlink is parked, (2) the failure/orphan
 // semantics, (3) that boot tolerates the crash-between-phases orphan, and (4)
 // that concurrent sweeps never unlink one path twice.
@@ -29,11 +28,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestReclaimUnlinkDoesNotBlockCommitter is the fix's core assertion: while the
-// reclaim's DELETION syscall is parked, a NEW durable publish must complete end
-// to end (write, fence, index, readable). Before the fix the sweep held every
-// shard's write lock across the unlink, so the committer's indexRecord blocked
-// while it held fileMutex and the publish never returned -- RED.
+// TestReclaimUnlinkDoesNotBlockCommitter is the core assertion: while the
+// reclaim's deletion syscall is parked, a new durable publish must complete end
+// to end (write, fence, index, readable). If the sweep held every shard's write
+// lock across the unlink, the committer's indexRecord would block while it held
+// fileMutex and the publish would never return.
 func TestReclaimUnlinkDoesNotBlockCommitter(t *testing.T) {
 	dir := t.TempDir()
 	wm, err := NewWALManagerWithConfig(dir, segstoreReclaimWALConfig())
@@ -69,8 +68,8 @@ func TestReclaimUnlinkDoesNotBlockCommitter(t *testing.T) {
 		t.Fatal("reclaim never reached the deletion syscall")
 	}
 
-	// The deletion is parked. A durable publish on ANOTHER tag must complete:
-	// the committer takes ONE shard lock for indexRecord while holding
+	// The deletion is parked. A durable publish on another tag must complete:
+	// the committer takes one shard lock for indexRecord while holding
 	// fileMutex, and the parked sweep must hold no shard lock.
 	published := make(chan error, 1)
 	go func() {
@@ -109,12 +108,11 @@ func TestReclaimUnlinkDoesNotBlockCommitter(t *testing.T) {
 		"the reclaimed file must be removed once the deletion returns: %v", serr)
 }
 
-// TestReclaimUnlinkFailureOrphansFileAndRetries pins the new failure semantics:
-// phase A unregisters and unindexes BEFORE the deletion, so a failed deletion
-// leaves the fully-acknowledged file ON DISK with no in-memory reference, its
-// path recorded for retry; the next sweep retries and succeeds. (Before the fix
-// the file stayed registered and indexed; see the package comment on
-// reclaimUnlinkPass.)
+// TestReclaimUnlinkFailureOrphansFileAndRetries pins the failure semantics:
+// phase A unregisters and unindexes before the deletion, so a failed deletion
+// leaves the fully-acknowledged file on disk with no in-memory reference, its
+// path recorded for retry; the next sweep retries and succeeds. (See the
+// package comment on reclaimUnlinkPass.)
 func TestReclaimUnlinkFailureOrphansFileAndRetries(t *testing.T) {
 	dir := t.TempDir()
 	wm, err := NewWALManagerWithConfig(dir, segstoreReclaimWALConfig())
@@ -162,9 +160,9 @@ func TestReclaimUnlinkFailureOrphansFileAndRetries(t *testing.T) {
 // TestReclaimCrashBetweenPhasesOrphanToleratedAtBoot models a crash between the
 // two phases: phase A unregisters and unindexes the file, then the process dies
 // before the deletion. The state left on disk is an unreferenced <digits>.wal.
-// Boot must TOLERATE it -- rebuildBootState re-enumerates and re-indexes it --
-// and the all-acknowledged records become readable (and redelivered) again, the
-// same at-least-once duplicate a crash before a single-phase unlink produced.
+// Boot must tolerate it (rebuildBootState re-enumerates and re-indexes it), and
+// the all-acknowledged records become readable (and redelivered) again: the
+// same at-least-once duplicate a crash before a single-phase unlink produces.
 func TestReclaimCrashBetweenPhasesOrphanToleratedAtBoot(t *testing.T) {
 	dir := t.TempDir()
 	cfg := segstoreReclaimWALConfig()
@@ -176,7 +174,7 @@ func TestReclaimCrashBetweenPhasesOrphanToleratedAtBoot(t *testing.T) {
 	wm.Acknowledge("q", 5)
 	qw := wm.sharedWAL
 
-	// CRASH BETWEEN THE PHASES: phase A runs (unregister + unindex), then the
+	// Crash between the phases: phase A runs (unregister + unindex), then the
 	// deletion never happens (EIO models "the process died before the syscall").
 	restore := SetCheckpointUnlinkForTest(func(candidate string) error {
 		if candidate == path {
@@ -197,7 +195,7 @@ func TestReclaimCrashBetweenPhasesOrphanToleratedAtBoot(t *testing.T) {
 	// The process (and its volatile ack state) is gone.
 	require.NoError(t, wm.Close())
 
-	// BOOT TOLERATES THE ORPHAN.
+	// Boot tolerates the orphan.
 	reopened, err := NewWALManagerWithConfig(dir, cfg)
 	require.NoError(t, err,
 		"an unreferenced <digits>.wal left between the reclaim phases must not refuse the boot")

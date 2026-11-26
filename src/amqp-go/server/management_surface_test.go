@@ -11,7 +11,7 @@ import (
 )
 
 // fakeManagementSurface records the builder/shutdown lifecycle of the
-// control-plane seam (spec mgmt-01 §4).
+// control-plane seam.
 type fakeManagementSurface struct {
 	started         atomic.Int64
 	addr            atomic.Value // net.Addr
@@ -38,8 +38,8 @@ func (f *fakeManagementSurface) Shutdown(ctx context.Context) error {
 	return nil
 }
 
-// TestManagementSurface_BuilderSeam: the builder STORES the surface but does
-// not Start it; Server.Shutdown stops it exactly once.
+// TestManagementSurface_BuilderSeam checks that the builder STORES the surface but does not Start
+// it; Server.Shutdown stops it exactly once.
 func TestManagementSurface_BuilderSeam(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Storage.Path = t.TempDir()
@@ -74,8 +74,8 @@ func TestManagementSurface_BuilderSeam(t *testing.T) {
 	}
 }
 
-// TestManagementSurface_DefaultIsAbsent: without WithManagement the Server has
-// no surface, so the disabled control plane costs nothing (SEC-001).
+// TestManagementSurface_DefaultIsAbsent checks that without WithManagement the Server has no
+// surface, so the disabled control plane costs nothing.
 func TestManagementSurface_DefaultIsAbsent(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Storage.Path = t.TempDir()

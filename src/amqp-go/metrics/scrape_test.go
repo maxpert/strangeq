@@ -16,7 +16,7 @@ import (
 // sample line is `name[{labels}] value`, with a `# TYPE` family declaration and
 // the default Go collector's go_goroutines family present (the default registry
 // always carries it). It also pins the shared-handler source: the bytes are the
-// same ones GET /metrics on the telemetry listener serves (spec mgmt-07 §2.1).
+// same ones GET /metrics on the telemetry listener serves.
 func TestScrapeText_IsTextExposition(t *testing.T) {
 	body, err := ScrapeText()
 	if err != nil {

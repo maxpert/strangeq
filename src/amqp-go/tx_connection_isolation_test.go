@@ -1,12 +1,11 @@
 package main
 
-// S3 (WS-D D-NEW-1) regression test: channel numbers are per-CONNECTION in
-// AMQP 0-9-1. Two connections that both run tx on their channel 1 must have
-// fully independent transaction state — a rollback on one must not affect the
-// other's commit. Pre-seam, the server keyed transaction state by channelID
-// alone, so the second connection's tx.select collided with the first's
-// (541'd), and any shared key would let one connection's rollback discard the
-// other's buffered publishes.
+// Regression test: channel numbers are per-connection in AMQP 0-9-1. Two
+// connections that both run tx on their channel 1 must have fully independent
+// transaction state: a rollback on one must not affect the other's commit.
+// Keying transaction state by channelID alone would make the second
+// connection's tx.select collide with the first's (a 541), and any shared key
+// would let one connection's rollback discard the other's buffered publishes.
 
 import (
 	"testing"
@@ -27,7 +26,7 @@ func TestTxPerConnectionIsolation_RollbackDoesNotTouchOtherConnection(t *testing
 	require.NoError(t, err)
 	defer connB.Close()
 
-	// The FIRST channel each connection opens is channel number 1 on the wire,
+	// The first channel each connection opens is channel number 1 on the wire,
 	// so both connections operate on (their own) channel 1.
 	chA, err := connA.Channel()
 	require.NoError(t, err)
@@ -77,7 +76,7 @@ func TestTxPerConnectionIsolation_RollbackDoesNotTouchOtherConnection(t *testing
 	}
 
 	// A's channel is still transactional and usable after the rollback:
-	// publish again and commit — it must land.
+	// publish again and commit: it must land.
 	require.NoError(t, chA.Publish("", "txiso-a", false, false,
 		amqp.Publishing{Body: []byte("a2")}))
 	require.NoError(t, chA.TxCommit())

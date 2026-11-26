@@ -36,7 +36,7 @@ func newTransactionTestServer(t *testing.T) *Server {
 	executor := transaction.NewUnifiedBrokerExecutor(unifiedBroker)
 	tm.SetExecutor(executor)
 
-	// E8/C4: bare &Server{} ⇒ Shutdown closes neither broker nor storage. Close
+	// Bare &Server{} ⇒ Shutdown closes neither broker nor storage. Close
 	// explicitly, broker FIRST then storage.
 	t.Cleanup(func() {
 		storageBroker.Close() // does NOT close storage
@@ -71,7 +71,7 @@ func makePendingMessage(exchange, routingKey, body string) *protocol.PendingMess
 }
 
 // The ack/reject/nack payload builders emit the AMQP 0.9.1 wire format:
-// delivery-tag (longlong) + a SINGLE OCTET bit-field — 9 bytes, exactly what
+// delivery-tag (longlong) + a single octet bit-field, 9 bytes, exactly what
 // spec clients send.
 func makeAckPayload(deliveryTag uint64, multiple bool) []byte {
 	payload := make([]byte, 9)
@@ -166,7 +166,7 @@ func TestTxPublishBuffers(t *testing.T) {
 	err := srv.processCompleteMessage(conn, 1, makePendingMessage("", "tx-pub-buffer", "hello"))
 	require.NoError(t, err)
 
-	// Message should NOT be in the queue — it was buffered
+	// Message should NOT be in the queue; it was buffered
 	msg, _, _, err := srv.Broker.GetMessageForGet("tx-pub-buffer", true)
 	require.NoError(t, err)
 	assert.Nil(t, msg, "message should be buffered, not published")
@@ -229,7 +229,7 @@ func TestTxNonTransactionalPublishWorks(t *testing.T) {
 	conn, frameCh := newPipeConnWithFrames(t)
 	setupTxChannelAndQueue(t, srv, conn, frameCh, "tx-non-tx-pub")
 
-	// No tx.select — publish should go through immediately
+	// No tx.select: publish should go through immediately
 	err := srv.processCompleteMessage(conn, 1, makePendingMessage("", "tx-non-tx-pub", "direct"))
 	require.NoError(t, err)
 
@@ -262,7 +262,7 @@ func TestTxAckBuffers(t *testing.T) {
 	err := srv.handleBasicAck(conn, 1, makeAckPayload(deliveryTag, false))
 	require.NoError(t, err)
 
-	// Delivery should still be tracked — ack was buffered, not executed
+	// Delivery should still be tracked: ack was buffered, not executed
 	_, ok = srv.Broker.GetConsumerForDelivery(msgID)
 	assert.True(t, ok, "delivery should still be tracked after buffered ack")
 
@@ -293,7 +293,7 @@ func TestTxAckCommitExecutes(t *testing.T) {
 
 	txCommit(t, srv, conn, frameCh, 1)
 
-	// Delivery should be removed — ack was executed
+	// Delivery should be removed: ack was executed
 	_, ok = srv.Broker.GetConsumerForDelivery(msgID)
 	assert.False(t, ok, "delivery should be removed after committed ack")
 }
@@ -314,7 +314,7 @@ func TestTxAckRollbackDiscards(t *testing.T) {
 
 	txRollback(t, srv, conn, frameCh, 1)
 
-	// Delivery should still be tracked — ack was discarded
+	// Delivery should still be tracked: ack was discarded
 	_, ok := srv.Broker.GetConsumerForDelivery(msgID)
 	assert.True(t, ok, "delivery should still be tracked after rolled-back ack")
 
@@ -413,13 +413,13 @@ func TestTxMultipleOperationsCommit(t *testing.T) {
 
 	txCommit(t, srv, conn, frameCh, 1)
 
-	// Publish should have executed — message available in queue
+	// Publish should have executed: message available in queue
 	msg, _, _, err = srv.Broker.GetMessageForGet("tx-multi", true)
 	require.NoError(t, err)
 	require.NotNil(t, msg)
 	assert.Equal(t, "published-in-tx", string(msg.Body))
 
-	// Ack should have executed — delivery removed
+	// Ack should have executed: delivery removed
 	_, ok = srv.Broker.GetConsumerForDelivery(msgID)
 	assert.False(t, ok)
 

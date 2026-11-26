@@ -9,10 +9,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// WS-I closure (Sol HIGH): PublishMessageAdmitted synchronously STORES even
+// PublishMessageAdmitted synchronously stores even
 // when at HWM (bounded one-publish overshoot, exactly like the async durable
-// path) AND returns the HWM gate for reader-level backpressure. StopCh and
-// ALL targets are checked before any partial store. It NEVER parks in
+// path) and returns the HWM gate for reader-level backpressure. StopCh and
+// all targets are checked before any partial store. It never parks in
 // WaitForCapacity.
 func TestPublishMessageAdmitted_StoresAtHWMWithGate(t *testing.T) {
 	b, cleanup := createTestBroker(t)
@@ -32,8 +32,8 @@ func TestPublishMessageAdmitted_StoresAtHWMWithGate(t *testing.T) {
 	require.Equal(t, uint32(1), b.GetQueueReadyCount("q"))
 	require.True(t, qs.AtHighWaterMark())
 
-	// AT HWM: the publish STILL STORES (bounded overshoot) AND returns the
-	// gate — PROMPTLY (a WaitForCapacity park would block this goroutine
+	// At HWM: the publish still stores (bounded overshoot) and returns the
+	// gate promptly (a WaitForCapacity park would block this goroutine
 	// forever with no consumer).
 	done := make(chan protocol.DepthGate, 1)
 	go func() {
@@ -53,7 +53,7 @@ func TestPublishMessageAdmitted_StoresAtHWMWithGate(t *testing.T) {
 	assert.Equal(t, uint32(2), b.GetQueueReadyCount("q"), "stored even at HWM (bounded overshoot)")
 }
 
-// PublishMessageAdmitted: a fanout with one closed target errors BEFORE any
+// PublishMessageAdmitted: a fanout with one closed target errors before any
 // partial store (StopCh checked across all targets first).
 func TestPublishMessageAdmitted_NoPartialStoreOnClosedTarget(t *testing.T) {
 	b, cleanup := createTestBroker(t)

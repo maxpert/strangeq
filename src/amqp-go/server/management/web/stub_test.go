@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-// stubAPI is a minimal, self-contained stand-in for the spec-01 management API.
+// stubAPI is a minimal, self-contained stand-in for the management API.
 // The headless-browser tests drive the real SPA against it over the same
 // origin, so the SPA's fetch/route/refresh behaviour is exercised end to end
 // without depending on the (separately owned) API package.
@@ -96,7 +96,7 @@ type stubAPI struct {
 	purgeStatus   int
 	purgeLocation string
 
-	// metricsText / metricsStatus drive GET /api/metrics (spec mgmt-07 §8.5).
+	// metricsText / metricsStatus drive GET /api/metrics.
 	// The default text is a small three-family fixture; metricsStatus=501/503
 	// exercises the telemetry-disabled and scrape-error notices.
 	metricsText   string
@@ -250,9 +250,9 @@ func defaultBindings() []map[string]any {
 }
 
 // defaultMetricsFixture is the three-family Prometheus text the stub answers
-// GET /api/metrics with unless a test overrides metricsText (spec mgmt-07
-// §8.5). It deliberately lacks amqp_wal_fsync_errors_total so a tile can be
-// shown rendering an em-dash, and carries amqp_wal_write_errors_total 0 so the
+// GET /api/metrics with unless a test overrides metricsText. It deliberately
+// lacks amqp_wal_fsync_errors_total so a tile can be shown rendering an
+// em-dash, and carries amqp_wal_write_errors_total 0 so the
 // present-zero case is observable.
 const defaultMetricsFixture = `# HELP amqp_alpha_total Alpha counter
 # TYPE amqp_alpha_total counter
@@ -426,7 +426,7 @@ func (s *stubAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// puts a capability-gated button into its disabled state (app.js
 			// bindingsWriteState/closeConnectionState return "unknown" until
 			// state.capabilities lands), so a test that clicks such a button must
-			// wait for it to be ENABLED, not merely visible — a click on a disabled
+			// wait for it to be ENABLED, not merely visible; a click on a disabled
 			// button is swallowed by the button's own guard and the dialog never
 			// opens. This knob lets a test force that window deterministically
 			// instead of hoping to hit it.
@@ -565,8 +565,8 @@ func (s *stubAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if skipped == nil {
 				skipped = []map[string]any{
 					{"type": "vhost", "name": "/", "reason": "already exists"},
-					{"type": "user", "name": "guest", "reason": "user/permission management is not implemented (BOB-6)"},
-					{"type": "permission", "name": "guest", "vhost": "/", "reason": "user/permission management is not implemented (BOB-6)"},
+					{"type": "user", "name": "guest", "reason": "user/permission management is not implemented"},
+					{"type": "permission", "name": "guest", "vhost": "/", "reason": "user/permission management is not implemented"},
 				}
 			}
 			if failed == nil {
@@ -636,7 +636,7 @@ func (s *stubAPI) sessionOK(r *http.Request) bool {
 }
 
 // handleMetrics answers GET /api/metrics: 200 {text} for a scrape, or the
-// 501/503 envelope a test installs via metricsStatus (spec mgmt-07 §8.5).
+// 501/503 envelope a test installs via metricsStatus.
 func (s *stubAPI) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	status := s.metricsStatus

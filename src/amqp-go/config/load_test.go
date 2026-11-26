@@ -219,7 +219,7 @@ func TestConfig_EnvWithoutConfigFile(t *testing.T) {
 	})
 
 	t.Run("resource alarms section aliases", func(t *testing.T) {
-		// Spec 1.3 step 4: both RESOURCE_ALARMS and the concatenated
+		// Both RESOURCE_ALARMS and the concatenated
 		// RESOURCEALARMS alias map onto the resourcealarms section.
 		for _, name := range []string{"AMQP_RESOURCE_ALARMS_ENABLED", "AMQP_RESOURCEALARMS_ENABLED"} {
 			t.Run(name, func(t *testing.T) {

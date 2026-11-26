@@ -70,6 +70,9 @@ func (s *journalBodyChecksumSource) Retain() (io.ReaderAt, func(), error) {
 	}
 	return s.source, func() {}, nil
 }
+func (s *journalBodyChecksumSource) JournalSpan() (spanStart, spanEnd, base int64) {
+	return forwardJournalSpan(s.source)
+}
 func (s *journalBodyChecksumSource) ImmutableJournalCommandBacking() (int, int) {
 	if source, ok := s.source.(interface{ ImmutableJournalCommandBacking() (int, int) }); ok {
 		return source.ImmutableJournalCommandBacking()

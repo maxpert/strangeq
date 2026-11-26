@@ -205,8 +205,8 @@ func labelsMatch(pairs []*dto.LabelPair, want map[string]string) bool {
 	return true
 }
 
-// TestCollector_ManagementDisabledNoSeries (OPS-002/SEC-001): with the
-// management surface disabled RegisterManagement is never called, so the
+// TestCollector_ManagementDisabledNoSeries checks that, with the
+// management surface disabled, RegisterManagement is never called, so the
 // telemetry registry carries NO amqp_management_* family. The enabled-path test
 // registers into a private registry, so this assertion is order-independent.
 func TestCollector_ManagementDisabledNoSeries(t *testing.T) {
@@ -221,10 +221,9 @@ func TestCollector_ManagementDisabledNoSeries(t *testing.T) {
 	}
 }
 
-// TestCollector_ManagementEnabledRecordsFamilies (OPS-001/003/004/005,
-// NFR-050): with the surface enabled, RegisterManagement registers the mgmt-01
-// §9 families and one GET /api/overview is counted under the bounded route
-// template label, with the in-flight gauge present.
+// TestCollector_ManagementEnabledRecordsFamilies checks that, with the surface enabled,
+// RegisterManagement registers the management families and one GET /api/overview is
+// counted under the bounded route template label, with the in-flight gauge present.
 func TestCollector_ManagementEnabledRecordsFamilies(t *testing.T) {
 	registerManagementMetrics()
 	m := managementTestServer(t)
@@ -249,9 +248,9 @@ func TestCollector_ManagementEnabledRecordsFamilies(t *testing.T) {
 	}
 }
 
-// TestManagementInFlightGauge_ReturnsToZero (MEDIUM-1): the in-flight gauge is
-// set at request ENTRY and MUST be decremented at completion. Before the fix it
-// stuck at >= 1 forever.
+// TestManagementInFlightGauge_ReturnsToZero checks that the in-flight gauge is
+// set at request ENTRY and decremented at completion, so it does not stay at
+// >= 1 after the request finishes.
 func TestManagementInFlightGauge_ReturnsToZero(t *testing.T) {
 	registerManagementMetrics()
 	m := managementTestServer(t)
@@ -264,8 +263,8 @@ func TestManagementInFlightGauge_ReturnsToZero(t *testing.T) {
 	}
 }
 
-// TestManagementInFlightGauge_Barrier (MEDIUM-1): with N handlers held inside
-// serveHTTP the gauge reads exactly N, and after they complete one at a time it
+// TestManagementInFlightGauge_Barrier checks that, with N handlers held inside
+// serveHTTP, the gauge reads exactly N, and after they complete one at a time it
 // returns to 0. The barrier is a test-only sink wrapper (no sleeps).
 func TestManagementInFlightGauge_Barrier(t *testing.T) {
 	registerManagementMetrics()
@@ -314,7 +313,7 @@ func TestManagementInFlightGauge_Barrier(t *testing.T) {
 	}
 }
 
-// TestManagementSnapshotDuration_RecordedOnOverview (MEDIUM-2): one GET
+// TestManagementSnapshotDuration_RecordedOnOverview checks that one GET
 // /api/overview observes the snapshot duration on the bounded route template.
 func TestManagementSnapshotDuration_RecordedOnOverview(t *testing.T) {
 	registerManagementMetrics()

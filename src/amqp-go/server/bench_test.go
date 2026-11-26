@@ -12,7 +12,7 @@ import (
 
 // newProcessCompleteMessageBenchServer builds a Server backed by real
 // in-memory storage with a Nop logger (see basic_get_purge_test.go's
-// newGetPurgeTestServer for the *testing.T equivalent — this one takes
+// newGetPurgeTestServer for the *testing.T equivalent; this one takes
 // testing.TB's *testing.B specifically and skips the network listener,
 // TransactionManager, etc. that processCompleteMessage's plain-publish path
 // never touches). A large depth high-water mark keeps the publisher unparked
@@ -20,7 +20,7 @@ import (
 // per-queue depth gate parks a publisher once the in-flight depth reaches
 // EngineConfig.MaxQueueBacklog. The shipped default (52,428) sits well within
 // reach of the large -benchtime this benchmark needs (see
-// BenchmarkProcessCompleteMessage's doc comment) — crossing it mid-run would
+// BenchmarkProcessCompleteMessage's doc comment), crossing it mid-run would
 // silently switch the back half of the run onto the synchronous WAL
 // group-commit path instead of the pure in-memory path, which is both a
 // correctness-of-measurement problem (only LATER iterations pay a completely
@@ -52,15 +52,15 @@ func newProcessCompleteMessageBenchServer(b *testing.B) *Server {
 }
 
 // BenchmarkProcessCompleteMessage drives server.processCompleteMessage
-// directly — the frame-processing layer a publish actually goes through
-// (basic_handlers.go:314), one level above broker.PublishMessage.
+// directly, the frame-processing layer a publish actually goes through,
+// one level above broker.PublishMessage.
 // broker/bench_test.go's publish benchmarks call PublishMessage in isolation
 // and never reach this layer, so a gate check inserted at the top of
-// processCompleteMessage (the SQ-12 alarm gate is planned to land here) would
+// processCompleteMessage (the resource-alarm gate is planned to land here) would
 // otherwise be defended only by the noisier root-package versus benchmarks
-// (real TCP round trips). This exercises the plain publish case — no
+// (real TCP round trips). This exercises the plain publish case, no
 // confirm mode, no mandatory flag, no transaction, no per-message
-// Expiration — the zero-cost path that must stay one atomic load plus one
+// Expiration, the zero-cost path that must stay one atomic load plus one
 // not-taken branch once that gate lands.
 //
 // conn is built with a nil net.Conn: NewConnection documents this as
@@ -93,7 +93,7 @@ func BenchmarkProcessCompleteMessage(b *testing.B) {
 		// PendingMessage/BasicPublishMethod/ContentHeader per iteration
 		// measures its own harness overhead, not the hot path: those three
 		// struct literals are exactly the "3 allocs/op, 544 B/op" this
-		// benchmark used to report before switching to the pools, none of
+		// benchmark would report without the pools, none of
 		// it attributable to processCompleteMessage itself.
 		method := protocol.GetBasicPublishMethod()
 		method.RoutingKey = queueName

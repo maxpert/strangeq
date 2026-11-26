@@ -9,8 +9,8 @@ import (
 )
 
 // failDeleteBindingStorage fails queue/exchange binding deletes while armed,
-// leaving the binding rows in place. It pins WS4 review finding 3: the entity
-// counter must only be decremented for bindings that were ACTUALLY removed, so
+// leaving the binding rows in place. It pins that the entity
+// counter must only be decremented for bindings that were actually removed, so
 // object_totals.bindings can never fall below len(ListBindings()).
 type failDeleteBindingStorage struct {
 	interfaces.Storage

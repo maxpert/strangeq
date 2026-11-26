@@ -1,44 +1,44 @@
 package storage
 
-// THE COMMITTER'S FILE LOCK IS HELD ACROSS THE FSYNC.
+// The committer's file lock is held across the fsync.
 //
-// This file pins the invariant that makes that lock NON-RELEASABLE, so the
+// This file pins the invariant that makes that lock non-releasable, so the
 // question "can the committer release fileMutex across the fdatasync?" has an
-// ANSWER instead of an opinion.
+// answer instead of an opinion.
 //
-// WHY IT CANNOT BE RELEASED.
+// Why it cannot be released.
 //
-// The WAL file is APPEND-ONLY and the batch's offset is reserved by HOLDING
+// The WAL file is append-only and the batch's offset is reserved by holding
 // the lock:
 //
 //	base = fileOffset.Load()      // the write position
 //	walWrite(currentFile, buf)    // the bytes land at base
 //	fsync                         // the durability barrier
-//	fileOffset.Add(n)             // the offset advances PAST the fsync
+//	fileOffset.Add(n)             // the offset advances past the fsync
 //
-// Releasing the lock between the write and the fsync would break THREE
+// Releasing the lock between the write and the fsync would break three
 // things at once:
 //
-//   - I3 (invariants.go): "whenever fileMutex is released and the WAL is not
+//   - the WAL offset invariant (invariants.go): "whenever fileMutex is released and the WAL is not
 //     poisoned, qw.fileOffset == Stat(currentFile).Size()". The write makes
 //     the file's size base+n while fileOffset is still base, so the invariant
 //     is violated at the release point by construction.
-//   - THE OFFSET RESERVATION: base is the write position. A second writer
-//     that enters while the first is in its fsync would read the SAME base
+//   - The offset reservation: base is the write position. A second writer
+//     that enters while the first is in its fsync would read the same base
 //     and write over (or after) the first batch's bytes, while the first
 //     batch advances fileOffset by its own length. The two writers' length
 //     accounting no longer matches the file.
-//   - THE REPAIR'S SOUNDNESS: repairAfterFailedWriteLocked(pre) truncates the
-//     file back to `pre` when the fsync fails. ftruncate can only SHORTEN a
+//   - The repair's soundness: repairAfterFailedWriteLocked(pre) truncates the
+//     file back to `pre` when the fsync fails. ftruncate can only shorten a
 //     file from its end, so a truncate to `pre` would destroy bytes a
-//     concurrent writer had already appended past `pre` -- bytes that writer
-//     may already have been told were DURABLE.
+//     concurrent writer had already appended past `pre`, and that writer may
+//     already have been told those bytes were durable.
 //
 // The transaction path (writeTxAtomic) bypasses the writeChan pipeline and
 // takes fileMutex itself, so it is exactly such a concurrent writer.
 //
-// THE TEST BELOW makes the invariant executable: while the committer is
-// inside its fsync, NOBODY can take fileMutex, so a concurrent writer cannot
+// The test below makes the invariant executable: while the committer is
+// inside its fsync, nobody can take fileMutex, so a concurrent writer cannot
 // enter the write path at all.
 
 import (
@@ -90,7 +90,7 @@ func TestWALFileMutexIsHeldAcrossTheFsync(t *testing.T) {
 		t.Fatal("fileMutex was NOT held across the fsync: the batch's offset reservation " +
 			"is not exclusive, so a concurrent writer would reserve the same offset")
 	case <-time.After(250 * time.Millisecond):
-		// EXPECTED: the lock is held for the whole fsync.
+		// Expected: the lock is held for the whole fsync.
 	}
 
 	close(release)

@@ -9,7 +9,7 @@ import (
 	"github.com/chromedp/chromedp"
 )
 
-// TestUI_Purge202_AsyncNotice (mgmt-01 §7.2 async purge): a 202 + Location from
+// TestUI_Purge202_AsyncNotice (async purge): a 202 + Location from
 // DELETE /api/queues/{vhost}/{name}/contents is NOT a purge of 0 messages. The
 // SPA must render the "accepted as a background job" notice linking to the job
 // endpoint, and must never show a "Purged …" count.
@@ -52,7 +52,7 @@ func TestUI_Purge202_AsyncNotice(t *testing.T) {
 	}
 }
 
-// TestUI_DefinitionsImport202_AsyncNotice (mgmt-05 async import): a 202 +
+// TestUI_DefinitionsImport202_AsyncNotice (async import): a 202 +
 // Location from POST /api/definitions is not a completed merge. The SPA must
 // render the async notice and never show "Import complete".
 func TestUI_DefinitionsImport202_AsyncNotice(t *testing.T) {

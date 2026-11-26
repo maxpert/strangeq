@@ -24,18 +24,27 @@ const (
 	readPath       = "/strangeq/peer/v1/read"
 	waitPath       = "/strangeq/peer/v1/wait"
 	membershipPath = "/strangeq/peer/v1/membership"
+	snapshotPath   = "/strangeq/peer/v1/snapshot"
 
 	defaultTimeout      = 5 * time.Second
 	defaultMaxBodyBytes = 32 << 20
 	MaxWaitQueueBytes   = 1024
-	maxWaitBodyBytes    = 16 + (8 << 10)
+	// An assignment poll adds one tag byte to the 16-byte routing prefix and the request.
+	maxWaitBodyBytes = 17 + (8 << 10)
 )
+
+// commandAsyncPath answers a group command in two phases on one stream: one
+// byte once the leader's log accepted the entry, then the reply frame.
+const commandAsyncPath = "/strangeq/peer/v1/command-async"
 
 var (
 	// ErrUnsent indicates the peer could not have executed the request. Other
 	// transport errors leave the command outcome uncertain.
 	ErrUnsent   = errors.New("peer request was not sent")
 	ErrTooLarge = errors.New("cluster peer message exceeds its size limit")
+	// ErrAsyncUnsupported means the peer authenticated but does not serve the
+	// two-phase command path. Nothing was proposed.
+	ErrAsyncUnsupported = errors.New("peer does not support streamed commands")
 )
 
 type Handler interface {
@@ -44,10 +53,33 @@ type Handler interface {
 	Membership(context.Context, []byte) ([]byte, error)
 }
 
+// A pressure handler reports its journal pressure after a successful Raft
+// batch. The status rides in the response body; nil sends nothing.
+type pressureHandler interface {
+	PressureStatus() []byte
+}
+
 // A command parts handler returns the consecutive, owned slices of one reply.
 // The slices must remain immutable while the server signs and writes them.
 type commandPartsHandler interface {
 	CommandParts(context.Context, []byte) ([]byte, []byte, error)
+}
+
+// AsyncCommand is a leader's answer to a two-phase command. Wait is set once the
+// entry was accepted into the log; it returns the reply frame (prefix, output)
+// when the command commits, and an error only when the stream must be dropped.
+// Without Wait the command was refused before the log and Prefix and Output hold
+// the final reply frame.
+type AsyncCommand struct {
+	Wait           func(context.Context) (prefix, output []byte, err error)
+	Prefix, Output []byte
+}
+
+// An async command handler starts a group command and returns once the leader
+// accepted it or refused it, without waiting for the commit. The body carries
+// the same group prefix as Command. ErrAsyncUnsupported answers 404.
+type asyncCommandHandler interface {
+	CommandAsync(context.Context, []byte) (AsyncCommand, error)
 }
 
 type readHandler interface {

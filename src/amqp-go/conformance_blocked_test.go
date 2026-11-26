@@ -18,9 +18,9 @@ import (
 )
 
 // ----------------------------------------------------------------------------
-// Case 7 — connection.blocked / unblocked + the negative-capability case.
+// Case 7: connection.blocked / unblocked plus the negative-capability case.
 //
-// StrangeQ can only be forced into a resource alarm black-box via its DISK arm
+// StrangeQ can only be forced into a resource alarm black-box via its disk arm
 // (the memory arm is disarmed on non-Linux hosts), so the end-to-end dual-target
 // assertion uses the disk alarm. The memory + combined reason strings are locked
 // against real RabbitMQ (TestConformance_RabbitMQAlarmReasons, rabbit-only) and
@@ -29,7 +29,7 @@ import (
 // ----------------------------------------------------------------------------
 
 // armDiskAlarmBroker returns a dual-target broker whose embedded StrangeQ side is
-// configured so its DISK arm trips immediately (disk-free floor set absurdly high
+// configured so its disk arm trips immediately (disk-free floor set absurdly high
 // so real free space is always below it). For RabbitMQ the config is ignored and
 // the caller forces the alarm via rabbitmqctl.
 func armDiskAlarmBroker(t *testing.T) *confBroker {
@@ -96,8 +96,7 @@ func TestConformance_ConnectionBlockedDiskAlarm(t *testing.T) {
 }
 
 // TestConformance_RabbitMQAlarmReasons forces RabbitMQ through memory, disk, and
-// combined alarms and LOCKS the exact reason shortstrs (recorded in w7-report.md
-// and mirrored by the white-box server conformance test). RabbitMQ-only.
+// combined alarms and locks the exact reason shortstrs (mirrored by the white-box server conformance test). RabbitMQ-only.
 func TestConformance_RabbitMQAlarmReasons(t *testing.T) {
 	if !targetIsRabbit() {
 		t.Skip("rabbit-only: locks the real RabbitMQ reason strings")
@@ -147,8 +146,8 @@ func TestConformance_RabbitMQAlarmReasons(t *testing.T) {
 }
 
 // ----------------------------------------------------------------------------
-// Negative capability case — a client that did NOT advertise the
-// connection.blocked capability must receive NO connection.blocked frame.
+// Negative capability case: a client that did not advertise the
+// connection.blocked capability must receive no connection.blocked frame.
 // amqp091-go always advertises it, so this is a hand-rolled raw AMQP client.
 // ----------------------------------------------------------------------------
 
@@ -158,8 +157,8 @@ func TestConformance_NegativeCapabilityNoBlockedFrame(t *testing.T) {
 	forceDiskAlarm(t, b)
 	defer clearDiskAlarm(t, b)
 
-	// CONTROL: a capability-advertising client (amqp091 always advertises
-	// connection.blocked) that publishes under the same active alarm MUST be
+	// Control: a capability-advertising client (amqp091 always advertises
+	// connection.blocked) that publishes under the same active alarm must be
 	// blocked. This proves the alarm is genuinely active in this window, so the
 	// negative assertion below is meaningful rather than trivially true.
 	ctlConn, ctlCh := b.dial(t)
@@ -172,7 +171,7 @@ func TestConformance_NegativeCapabilityNoBlockedFrame(t *testing.T) {
 		require.True(t, bl.Active, "control (capability-advertising) client must be BLOCKED under the active alarm")
 		t.Logf("target=%s: control client correctly received connection.blocked (alarm is active)", confTarget())
 	case <-time.After(6 * time.Second):
-		t.Fatalf("target=%s: alarm not active — control client received no connection.blocked, so the negative case would be vacuous", confTarget())
+		t.Fatalf("target=%s: alarm not active; control client received no connection.blocked, so the negative case would be vacuous", confTarget())
 	}
 
 	u, err := url.Parse(b.uri)
@@ -185,11 +184,11 @@ func TestConformance_NegativeCapabilityNoBlockedFrame(t *testing.T) {
 	rc.handshakeWithoutBlockedCapability()
 	rc.openChannel(1)
 	// Publish once so StrangeQ marks this a publisher connection (HasPublished);
-	// the alarm is already active, so a capability-advertising client WOULD be
-	// blocked here — this one must not be.
+	// the alarm is already active, so a capability-advertising client would be
+	// blocked here and this one must not be.
 	rc.publish(1, "", uniqueName("negcap-nq"), []byte("p"))
 
-	// Read frames for a window; assert NO connection.blocked (class 10 / method 60).
+	// Read frames for a window; assert no connection.blocked (class 10 / method 60).
 	deadline := time.Now().Add(3 * time.Second)
 	_ = conn.SetReadDeadline(deadline)
 	for {
@@ -209,7 +208,7 @@ func TestConformance_NegativeCapabilityNoBlockedFrame(t *testing.T) {
 }
 
 // ----------------------------------------------------------------------------
-// Minimal raw AMQP 0-9-1 client — only enough to complete the handshake without
+// Minimal raw AMQP 0-9-1 client: only enough to complete the handshake without
 // the connection.blocked capability and to emit one basic.publish.
 // ----------------------------------------------------------------------------
 
@@ -238,14 +237,14 @@ func (rc *rawClient) handshakeWithoutBlockedCapability() {
 
 	rc.readFrame() // connection.start (10.10)
 
-	// connection.start-ok WITHOUT the connection.blocked capability.
+	// connection.start-ok without the connection.blocked capability.
 	startOK := &protocol.ConnectionStartOKMethod{
 		ClientProperties: map[string]interface{}{
-			"product":  "sq-w7-negcap-client",
+			"product":  "sq-negcap-client",
 			"platform": "go",
 			"capabilities": map[string]interface{}{
 				"consumer_cancel_notify": true,
-				// connection.blocked deliberately OMITTED.
+				// connection.blocked deliberately omitted.
 			},
 		},
 		Mechanism: "PLAIN",

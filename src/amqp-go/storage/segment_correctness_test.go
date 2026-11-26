@@ -22,14 +22,14 @@ import (
 // ---------------------------------------------------------------------------
 // Shared fixture helpers
 //
-// Every test in this file asserts its own premise at runtime (canon rule 11):
+// Every test in this file asserts its own premise at runtime:
 // a compaction fixture that never compacts, or a corruption fixture whose
 // corruption lands outside the record it meant to damage, is a vacuous pass.
 // ---------------------------------------------------------------------------
 
 // segTestConfig is deliberately tiny so that a handful of records rolls the
-// active segment into sealedSegments — compaction only ever considers SEALED
-// segments, so a fixture at the 1 GB default would never compact anything.
+// active segment into sealedSegments (compaction only ever considers sealed
+// segments, so a fixture at the 1 GB default would never compact anything).
 // CompactionInterval is an hour so the background compactionLoop cannot race
 // the explicit compactSegment call each test makes.
 func segTestConfig() SegmentConfig {
@@ -64,7 +64,7 @@ func segBodyMarker(offset uint64) []byte {
 }
 
 // buildSealedSegment writes `count` records for `queueName` and asserts that
-// EXACTLY ONE sealed segment resulted holding EVERY record. Both halves are
+// exactly one sealed segment resulted holding every record. Both halves are
 // premises the compaction tests depend on; neither is documented, both are
 // checked.
 func buildSealedSegment(t *testing.T, sm *SegmentManager, queueName string, count int) (*QueueSegments, *SegmentFile) {
@@ -74,11 +74,11 @@ func buildSealedSegment(t *testing.T, sm *SegmentManager, queueName string, coun
 	for i := 1; i <= count; i++ {
 		offsets = append(offsets, uint64(i))
 	}
-	// ONE batch: writeMessageBatch appends every record and only then re-checks
+	// One batch: writeMessageBatch appends every record and only then re-checks
 	// the roll condition, so the whole set lands in a single segment which is
-	// then sealed. Writing record-by-record would seal a PREFIX and leave the
-	// rest in the active segment, where compaction never looks — the fixture
-	// would sit outside the regime the defect lives in.
+	// then sealed. Writing record-by-record would seal a prefix and leave the
+	// rest in the active segment, where compaction never looks, so the fixture
+	// would sit outside the regime under test.
 	require.NoError(t, writeLegacyBatchForTest(sm, queueName, segTestMessages(queueName, offsets)))
 
 	val, ok := sm.queueSegments.Load(queueName)
@@ -106,9 +106,9 @@ func buildSealedSegment(t *testing.T, sm *SegmentManager, queueName string, coun
 }
 
 // ackMost acknowledges the odd offsets plus offset 2, so the sealed segment
-// crosses the 0.5 compaction threshold (exactly half would NOT: tryCompaction
+// crosses the 0.5 compaction threshold (exactly half would not: tryCompaction
 // uses a strict >), and asserts that it really did. The survivors stay
-// INTERLEAVED with the acked records, which is what makes a compacted layout
+// interleaved with the acked records, which is what makes a compacted layout
 // differ from the original at every surviving position.
 func ackMost(t *testing.T, qs *QueueSegments, seg *SegmentFile, count int) (acked, unacked []uint64) {
 	t.Helper()
@@ -135,7 +135,7 @@ func readFileBytes(t *testing.T, path string) []byte {
 }
 
 // ---------------------------------------------------------------------------
-// S-7 — queue names are client-controlled and reach the filesystem
+// Queue names are client-controlled and reach the filesystem
 // ---------------------------------------------------------------------------
 
 func TestSegmentPath_ClientControlledQueueNameCannotEscapeTheDataDirectory(t *testing.T) {
@@ -144,7 +144,7 @@ func TestSegmentPath_ClientControlledQueueNameCannotEscapeTheDataDirectory(t *te
 	require.NoError(t, os.MkdirAll(dataDir, 0o755))
 
 	// A canary the traversal would land next to. Its directory is the parent of
-	// the data directory, i.e. OUTSIDE everything the broker owns.
+	// the data directory, i.e. outside everything the broker owns.
 	canaryDir := filepath.Join(root, "outside")
 	require.NoError(t, os.MkdirAll(canaryDir, 0o755))
 
@@ -185,7 +185,7 @@ func TestSegmentPath_ClientControlledQueueNameCannotEscapeTheDataDirectory(t *te
 			require.False(t, strings.HasPrefix(rel, ".."),
 				"ESCAPE: queue %q resolved to %q which is outside %q", name, qs.dataDir, sm.dataDir)
 
-			// (c) the data must still be there, under the ORIGINAL queue name
+			// (c) the data must still be there, under the original queue name
 			msg, err := sm.Read(name, 2)
 			require.NoError(t, err, "queue %q: message 2 must still be readable", name)
 			require.Equal(t, segBodyMarker(2), msg.Body)
@@ -193,7 +193,7 @@ func TestSegmentPath_ClientControlledQueueNameCannotEscapeTheDataDirectory(t *te
 	}
 
 	// (d) a fresh manager over the same directory must map every directory back
-	//     to the queue name that created it — otherwise the checkpointed copy is
+	//     to the queue name that created it, otherwise the checkpointed copy is
 	//     unreachable and performCheckpoint has already unlinked the WAL file.
 	require.NoError(t, sm.Close())
 	sm2, err := NewSegmentManagerWithConfig(dataDir, segTestConfig())
@@ -210,11 +210,10 @@ func TestSegmentPath_ClientControlledQueueNameCannotEscapeTheDataDirectory(t *te
 	}
 }
 
-// Found while building the S-7 fixture: SegmentManager.Close is reachable
-// twice on a real shutdown path (StorageEngine.Close calls it, and a
-// deferred Close in any caller calls it again) and the second call panics on
-// `close of closed channel` — a panic during shutdown, on the tier that holds
-// the only copy of checkpointed data.
+// SegmentManager.Close is reachable twice on a real shutdown path
+// (StorageEngine.Close calls it, and a deferred Close in any caller calls it
+// again), and the second call must not panic on `close of closed channel`
+// during shutdown, on the tier that holds the only copy of checkpointed data.
 func TestSegmentManager_CloseIsIdempotent(t *testing.T) {
 	dataDir := t.TempDir()
 	sm, err := NewSegmentManagerWithConfig(dataDir, segTestConfig())
@@ -234,9 +233,9 @@ func keysOf(m map[string][]*RecoveryMessage) []string {
 	return out
 }
 
-// A queue name that is already a safe single path element must keep the EXACT
-// directory it has today. This is what makes the S-7 fix migration-free: an
-// existing data directory's segment folders are untouched.
+// A queue name that is already a safe single path element must keep the exact
+// directory it has today. This is what makes the name encoding migration-free:
+// an existing data directory's segment folders are untouched.
 func TestSegmentPath_OrdinaryQueueNamesKeepTheirExistingDirectory(t *testing.T) {
 	dataDir := t.TempDir()
 	sm, err := NewSegmentManagerWithConfig(dataDir, segTestConfig())
@@ -262,7 +261,7 @@ func TestSegmentPath_OrdinaryQueueNamesKeepTheirExistingDirectory(t *testing.T) 
 }
 
 // ---------------------------------------------------------------------------
-// S-1 — compactSegment destroys records it cannot read or write
+// CompactSegment destroys records it cannot read or write
 // ---------------------------------------------------------------------------
 
 func TestSegmentCompaction_ReadFailureMustNotDestroyTheRecord(t *testing.T) {
@@ -276,7 +275,7 @@ func TestSegmentCompaction_ReadFailureMustNotDestroyTheRecord(t *testing.T) {
 	qs, seg := buildSealedSegment(t, sm, queueName, count)
 	_, unacked := ackMost(t, qs, seg, count)
 
-	// Corrupt the CRC field of ONE unacked record, in the file, with real bytes.
+	// Corrupt the CRC field of one unacked record, in the file, with real bytes.
 	// This is not a hook: readSegmentMessageAt fails on it exactly as it would
 	// on a real bit-rot or torn write.
 	victim := unacked[0]
@@ -291,7 +290,7 @@ func TestSegmentCompaction_ReadFailureMustNotDestroyTheRecord(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.Close())
 
-	// PREMISE: the corruption must actually make the read fail, and must not
+	// Premise: the corruption must actually make the read fail, and must not
 	// have damaged any other record.
 	_, rerr := readSegmentMessageAt(seg.file, pos)
 	require.Error(t, rerr, "PREMISE: the corrupted record must be unreadable")
@@ -314,7 +313,7 @@ func TestSegmentCompaction_ReadFailureMustNotDestroyTheRecord(t *testing.T) {
 
 	after := readFileBytes(t, seg.path)
 	assert.Contains(t, string(after), string(segBodyMarker(victim)),
-		"DESTROYED: the record that could not be read is gone from the segment file — compaction dropped it and renamed anyway")
+		"DESTROYED: the record that could not be read is gone from the segment file; compaction dropped it and renamed anyway")
 	assert.Equal(t, before, after,
 		"the segment file must be byte-identical after a failed compaction")
 
@@ -364,7 +363,7 @@ func TestSegmentCompaction_ControlArmWithNoFaultCompactsSuccessfully(t *testing.
 	}
 }
 
-// A write failure inside compactSegment, driven by a REAL kernel-enforced
+// A write failure inside compactSegment, driven by a real kernel-enforced
 // condition (RLIMIT_FSIZE -> EFBIG on write), not by a production hook. The
 // limit is process-wide, so the experiment runs in a re-exec of this same test
 // binary; the parent only asserts the child's exit status.
@@ -397,13 +396,13 @@ func segmentWriteFaultChild(t *testing.T) {
 	before := readFileBytes(t, seg.path)
 
 	// Cap any file at 32 bytes. Every segment record is larger than that, so the
-	// FIRST write into the compaction temp file returns EFBIG from the kernel.
+	// first write into the compaction temp file returns EFBIG from the kernel.
 	var saved syscall.Rlimit
 	require.NoError(t, syscall.Getrlimit(syscall.RLIMIT_FSIZE, &saved))
 	limited := syscall.Rlimit{Cur: 32, Max: saved.Max}
 	require.NoError(t, syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limited))
 
-	// PREMISE: the limit must really be in force, or this fixture is vacuous.
+	// Premise: the limit must really be in force, or this fixture is vacuous.
 	probe := filepath.Join(dataDir, "rlimit-probe")
 	perr := os.WriteFile(probe, make([]byte, 4096), 0o644)
 	_ = os.Remove(probe)
@@ -434,7 +433,7 @@ func segmentWriteFaultChild(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// S-2 — a failed os.Rename installs the new index over the old file
+// A failed os.Rename installs the new index over the old file
 // ---------------------------------------------------------------------------
 
 func TestSegmentCompaction_RenameFailureMustNotInstallTheNewIndex(t *testing.T) {
@@ -450,8 +449,8 @@ func TestSegmentCompaction_RenameFailureMustNotInstallTheNewIndex(t *testing.T) 
 
 	before := readFileBytes(t, seg.path)
 
-	// REAL filesystem condition, no hooks: pre-create the compaction temp file,
-	// then make its DIRECTORY read-only. O_CREATE on an existing writable file
+	// Real filesystem condition, no hooks: pre-create the compaction temp file,
+	// then make its directory read-only. O_CREATE on an existing writable file
 	// still succeeds and writes still succeed (no directory entry is created),
 	// but os.Rename needs write permission on the directory and gets EACCES.
 	tempPath := seg.path + segmentCompactSuffix
@@ -459,7 +458,7 @@ func TestSegmentCompaction_RenameFailureMustNotInstallTheNewIndex(t *testing.T) 
 	require.NoError(t, os.Chmod(qs.dataDir, 0o500))
 	t.Cleanup(func() { _ = os.Chmod(qs.dataDir, 0o755) })
 
-	// PREMISE: the directory must really be un-writable, or the rename would
+	// Premise: the directory must really be un-writable, or the rename would
 	// succeed and this fixture would assert nothing.
 	probe := filepath.Join(qs.dataDir, "rename-probe")
 	if err := os.WriteFile(probe, []byte("x"), 0o644); err == nil {
@@ -474,7 +473,7 @@ func TestSegmentCompaction_RenameFailureMustNotInstallTheNewIndex(t *testing.T) 
 	after := readFileBytes(t, seg.path)
 	assert.Equal(t, before, after, "the segment file must be unchanged when the rename failed")
 
-	// The killer assertion: every offset must still resolve to ITS OWN record.
+	// The killer assertion: every offset must still resolve to its own record.
 	// With the new index installed over the old file, offset N returns some
 	// other (frequently already-acked) record's bytes, silently.
 	for _, o := range unacked {
@@ -489,10 +488,10 @@ func TestSegmentCompaction_RenameFailureMustNotInstallTheNewIndex(t *testing.T) 
 }
 
 // ---------------------------------------------------------------------------
-// S-4 / S-5 — segment scan classification
+// Segment scan classification
 // ---------------------------------------------------------------------------
 
-// segRecordBounds walks a segment file with an INDEPENDENT implementation of
+// segRecordBounds walks a segment file with an independent implementation of
 // the framing (so the code under test is never the authority on where its own
 // records are) and returns each record's [start,end).
 func segRecordBounds(t *testing.T, path string) [][2]int64 {
@@ -571,7 +570,7 @@ func TestSegmentScan_InteriorCRCFailureIsFatalAndDoesNotTruncate(t *testing.T) {
 	require.NoError(t, f.Close())
 
 	sizeBefore := int64(len(readFileBytes(t, segPath)))
-	// PREMISE: real data must follow the damaged record, or this is a tail case,
+	// Premise: real data must follow the damaged record, or this is a tail case,
 	// not an interior one.
 	raw := readFileBytes(t, segPath)
 	allZero := true
@@ -713,7 +712,7 @@ func TestSegmentScan_UnreadableSegmentFileIsDegradedAndQuarantined(t *testing.T)
 }
 
 // The premise walBlankRecordHeader rests on, asserted at runtime for the
-// SEGMENT write path rather than documented: no record this build writes can
+// segment write path rather than documented: no record this build writes can
 // have a zero length, so an all-zero header is a zero region and never data.
 func TestSegmentScan_TheWritePathNeverProducesAZeroLengthRecord(t *testing.T) {
 	dataDir := t.TempDir()
@@ -734,7 +733,7 @@ func TestSegmentScan_TheWritePathNeverProducesAZeroLengthRecord(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// S-8 — .seg.compact orphans
+// .seg.compact orphans
 // ---------------------------------------------------------------------------
 
 func TestSegmentLoad_CompactionOrphansAreReclaimed(t *testing.T) {
@@ -754,14 +753,14 @@ func TestSegmentLoad_CompactionOrphansAreReclaimed(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// The compaction/read race in the same swap S-2 is about
+// The compaction/read race in the same swap a failed rename touches
 // ---------------------------------------------------------------------------
 
-// compactSegment replaces segment.file AND segment.index together, but
+// compactSegment replaces segment.file and segment.index together, but
 // readMessage takes segment.mutex only for the index lookup and then reads
-// segment.file OUTSIDE it. A reader caught in that window pairs a position
-// from one layout with a handle to the other — the same wrong-record outcome
-// S-2 produces through a failed rename, reached instead by a plain data race
+// segment.file outside it. A reader caught in that window pairs a position
+// from one layout with a handle to the other: the same wrong-record outcome
+// a failed rename produces, reached instead by a plain data race
 // on segment.file (which -race reports).
 func TestSegmentCompaction_ConcurrentReadsNeverSeeAMismatchedFileAndIndex(t *testing.T) {
 	dataDir := t.TempDir()

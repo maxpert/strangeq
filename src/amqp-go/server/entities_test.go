@@ -74,7 +74,7 @@ func attachConnection(srv *Server, connID, user, vhost string, channels ...*prot
 	return conn
 }
 
-// --- BOB-11: coherent entity snapshot ---------------------------------------
+// --- Coherent entity snapshot ---------------------------------------
 
 func TestInitEntityCounters_SeedsFromRegistries(t *testing.T) {
 	srv, sb := newEntityTestServer(t)
@@ -130,10 +130,10 @@ func TestSnapshotEntityTotals_ChangesWithTopology(t *testing.T) {
 func TestSnapshotEntityTotals_BindingsCounted(t *testing.T) {
 	srv, sb := newEntityTestServer(t)
 	srv.InitEntityCounters()
-	// BOB-4 is built: the aggregate binding seam is present, so bindings is a
+	// The aggregate binding seam is present, so bindings is a
 	// real count (0 here) rather than JSON null.
 	first := srv.SnapshotEntityTotals()
-	require.NotNil(t, first.Bindings, "BOB-4 is built; the binding seam is present")
+	require.NotNil(t, first.Bindings, "the binding seam is present")
 	require.EqualValues(t, 0, *first.Bindings)
 
 	_, err := sb.DeclareQueue("q", false, false, false, nil)
@@ -166,7 +166,7 @@ func TestSnapshotEntityTotals_BindingsNilWithoutSeam(t *testing.T) {
 // bindingSeedErrBroker has the aggregate binding seam but its seed read fails.
 // capabilities.bindings will still be true (the seam is present), so the seed
 // failure must be logged rather than silently leaving object_totals.bindings
-// null forever (WS4 review finding 8).
+// null forever.
 type bindingSeedErrBroker struct {
 	UnifiedBroker
 }
@@ -216,7 +216,7 @@ func TestEntityObserverWired_OnlyForSeamBroker(t *testing.T) {
 	require.True(t, real.EntityObserverWired())
 }
 
-// --- BOB-11: lock-free channel registry read --------------------------------
+// --- Lock-free channel registry read --------------------------------
 
 func TestChannelViews_LockFreeFields(t *testing.T) {
 	srv, sb := newEntityTestServer(t)
@@ -261,15 +261,15 @@ func TestChannelViews_LockFreeFields(t *testing.T) {
 	require.False(t, v2.FlowActive)
 	require.Equal(t, 0, v2.Consumers)
 
-	// The struct carries the BOB-3 lock-free fields and no Channel.Mutex-guarded
+	// The struct carries the lock-free fields and no Channel.Mutex-guarded
 	// field: PrefetchCount/Transactional are atomics, Closing is runtime-derived,
 	// and Closed (a plain bool under Channel.Mutex) is deliberately absent.
 	_, hasPrefetch := reflect.TypeOf(ChannelView{}).FieldByName("PrefetchCount")
-	require.True(t, hasPrefetch, "ChannelView must expose the atomic prefetch_count (BOB-3)")
+	require.True(t, hasPrefetch, "ChannelView must expose the atomic prefetch_count")
 	_, hasTx := reflect.TypeOf(ChannelView{}).FieldByName("Transactional")
-	require.True(t, hasTx, "ChannelView must expose the atomic transactional mirror (BOB-3)")
+	require.True(t, hasTx, "ChannelView must expose the atomic transactional mirror")
 	_, hasClosing := reflect.TypeOf(ChannelView{}).FieldByName("Closing")
-	require.True(t, hasClosing, "ChannelView must expose the runtime-derived closing signal (BOB-3)")
+	require.True(t, hasClosing, "ChannelView must expose the runtime-derived closing signal")
 	_, hasClosed := reflect.TypeOf(ChannelView{}).FieldByName("Closed")
 	require.False(t, hasClosed, "ChannelView must not expose Channel.Closed")
 }
@@ -458,7 +458,7 @@ func TestAccessors_RaceWithLiveTraffic(t *testing.T) {
 	}
 }
 
-// TestAccessors_RaceWithChannelChurn exercises §10.4's "clean -race with a
+// TestAccessors_RaceWithChannelChurn exercises a "clean -race with a
 // concurrently-closing channel": one bounded goroutine repeatedly creates and
 // tears down a fresh channel through the same path a client channel.close takes
 // (conn.Channels.Delete + ChannelCount.Add(-1) + entity delta) while readers
@@ -568,7 +568,7 @@ func TestForbiddenLockGate_HoldEveryForbiddenLock(t *testing.T) {
 	run("channel.confirmOrderMu", func() func() { return lockUnexported(t, ch, "confirmOrderMu") })
 	run("channel.confirmFlushMu", func() func() { return lockUnexported(t, ch, "confirmFlushMu") })
 
-	// The transaction manager mutex is forbidden to management (BOB-3 §4). Attach
+	// The transaction manager mutex is forbidden to management. Attach
 	// a real manager so the hold-the-lock arm is not vacuous, then hold its
 	// unexported mutex across every management accessor.
 	srv.TransactionManager = transaction.NewTransactionManager()
@@ -582,7 +582,7 @@ func TestForbiddenLockGate_HoldEveryForbiddenLock(t *testing.T) {
 // The scan is syntactic (the repo's established source-guard style): the
 // unambiguous lock/field names are forbidden on ANY receiver, while the
 // Channel-only mutex-guarded names (Consumers/Closed/PrefetchCount) are flagged
-// only when the receiver is provably a *protocol.Channel — an explicitly
+// only when the receiver is provably a *protocol.Channel, an explicitly
 // annotated parameter/var, a type-assertion target, a channel-returning
 // selector, or a conventional channel identifier. A *protocol.Connection
 // receiver is tracked separately: Connection.Closed is an atomic and is
@@ -590,8 +590,7 @@ func TestForbiddenLockGate_HoldEveryForbiddenLock(t *testing.T) {
 func TestForbiddenLockGate_ASTScan(t *testing.T) {
 	paths := []string{"entities.go", "queue_stats.go", "close_connection.go", "../broker/management_accessors.go", "../broker/management_bindings.go"}
 
-	// The management package is owned by a sibling workstream; scan it when it
-	// exists (it does not on this branch).
+	// Also scan the management package.
 	if entries, err := os.ReadDir("management"); err == nil {
 		for _, e := range entries {
 			if !e.IsDir() && strings.HasSuffix(e.Name(), ".go") && !strings.HasSuffix(e.Name(), "_test.go") {
@@ -659,7 +658,7 @@ func use() {
 	require.Contains(t, joined, "TransactionManager", "the tx-manager must be caught: %v", findings)
 }
 
-// TestForbiddenLockGate_ASTScan_CatchesChannelMutex pins the BOB-3 extension:
+// TestForbiddenLockGate_ASTScan_CatchesChannelMutex pins the extension:
 // Channel.Mutex is forbidden to a management request (the receiver is
 // channel-typed), while an untyped/Server receiver named `s` is not flagged.
 func TestForbiddenLockGate_ASTScan_CatchesChannelMutex(t *testing.T) {
@@ -752,8 +751,8 @@ func writeScanFixture(t *testing.T, name, src string) string {
 // on any receiver. The three names shared with the immutable protocol.Consumer
 // (Consumers/Closed/PrefetchCount) are Channel-only, mutex-guarded fields and
 // are flagged only on a receiver proven to be a *protocol.Channel. In
-// particular protocol.Connection.Closed is an atomic.Bool — a safe lock-free
-// read — and is deliberately NOT forbidden.
+// particular protocol.Connection.Closed is an atomic.Bool, a safe lock-free
+// read, and is deliberately NOT forbidden.
 func scanForbidden(paths []string) ([]string, error) {
 	alwaysForbidden := map[string]bool{
 		"GetStats":           true,
@@ -764,7 +763,7 @@ func scanForbidden(paths []string) ([]string, error) {
 		"TransactionManager": true,
 	}
 	// Channel-only, mutex-guarded fields. PrefetchCount/Transactional are now
-	// atomics (BOB-3) and are read lock-free by ChannelViews, so they are NOT
+	// atomics and are read lock-free by ChannelViews, so they are NOT
 	// forbidden; Consumers/Closed/Mutex remain Channel.Mutex-guarded.
 	chanOnlyFields := map[string]bool{
 		"Consumers": true,
@@ -972,9 +971,9 @@ func isChanConnType(e ast.Expr) recvKind {
 // entity units preloaded. The snapshot reads five counters under entityGate and
 // never touches the registries, so it must allocate zero.
 //
-// Deviation from spec item 24: preloading 10 000 *metadata* queues would cost
-// 10 000 metadata fsyncs (~3 minutes). The snapshot's cost is independent of the
-// registry, so the counters are seeded directly (same value, no I/O).
+// Preloading 10 000 *metadata* queues would cost 10 000 metadata fsyncs
+// (~3 minutes). The snapshot's cost is independent of the registry, so the
+// counters are seeded directly (same value, no I/O).
 func BenchmarkSnapshotEntityTotals(b *testing.B) {
 	srv, _ := newEntityTestServer(b)
 

@@ -29,7 +29,7 @@ func TestRegistryForMechanisms_Strict(t *testing.T) {
 	})
 
 	t.Run("all-unknown list still falls back to PLAIN", func(t *testing.T) {
-		// Spec §10.4: if the result is empty, register PLAIN. A config of
+		// If the result is empty, register PLAIN. A config of
 		// authmechanisms: [EXTERNAL] must not leave the broker advertising zero
 		// mechanisms and refusing every login.
 		registry, unknown := RegistryForMechanismsReport([]string{"EXTERNAL"})

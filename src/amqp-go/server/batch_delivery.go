@@ -17,8 +17,8 @@ const deliveryOverheadEstimate = 256
 // contiguous copy plus a single Write is cache-friendly and cheaper than the
 // per-iovec setup; at/above it the body-proportional memmove dominates and
 // zero-copy wins. 32 KiB is a safe crossover: comfortably below the 64 KiB
-// durable target cell and far above the 1 KiB / small-message hot cells, whose
-// batches therefore keep the byte-identical contiguous path.
+// durable target workload and far above the 1 KiB / small-message hot
+// workloads, whose batches therefore keep the byte-identical contiguous path.
 const writevBodyThreshold = 32 * 1024
 
 // sendBatchedDeliveries serializes all deliveries in a batch into a single
@@ -35,7 +35,7 @@ func (s *Server) sendBatchedDeliveries(conn *protocol.Connection, channelID uint
 		zap.Uint16("channel_id", channelID),
 		zap.Int("batch_size", len(deliveries)))
 
-	// SQ-18: resolve the channel so each delivery can be stamped with a
+	// Resolve the channel so each delivery can be stamped with a
 	// per-channel monotonic wire delivery tag (and manual-ack deliveries tracked
 	// for later ack translation). A missing channel (e.g. some unit tests invoke
 	// this without a registered channel) falls back to the broker msgID as the
@@ -51,7 +51,7 @@ func (s *Server) sendBatchedDeliveries(conn *protocol.Connection, channelID uint
 	// batch total, so a single large delivery (whose batch total may still fit
 	// the pool) also avoids the body copy. Batches whose bodies are all small
 	// fall through to the byte-identical contiguous path below, so the hot
-	// small-message / winning cells are not touched.
+	// small-message workloads are not touched.
 	for _, d := range deliveries {
 		if d.Message != nil && len(d.Message.Body) >= writevBodyThreshold {
 			return s.sendBatchedDeliveriesVectored(conn, channelID, consumerTag, channel, deliveries)
@@ -130,8 +130,7 @@ func (s *Server) sendBatchedDeliveries(conn *protocol.Connection, channelID uint
 	if s.MetricsCollector != nil {
 		// Observe the whole-batch write duration once per delivered message:
 		// this batched writer is a production delivery path, and
-		// amqp_message_delivery_duration_seconds had no producer on it
-		// (finding 2).
+		// amqp_message_delivery_duration_seconds had no producer on it.
 		elapsed := time.Since(writeStart).Seconds()
 		for _, delivery := range deliveries {
 			s.MetricsCollector.RecordMessageDelivered(len(delivery.Message.Body))
@@ -168,8 +167,8 @@ type vecSegment struct {
 }
 
 // deliveryVec builds the iovec list (net.Buffers) for a batch of large-body
-// deliveries. All SMALL frame scaffolding — the method frame, the
-// content-header frame, and each body frame's 7-byte prefix — is appended into
+// deliveries. All SMALL frame scaffolding, the method frame, the
+// content-header frame, and each body frame's 7-byte prefix, is appended into
 // ONE pooled scratch slab; each message body chunk is recorded as a zero-copy
 // slice of Message.Body; each body frame's trailing 0xCE is emitted from the
 // shared read-only protocol.FrameEndSlice().
@@ -206,7 +205,7 @@ func (v *deliveryVec) appendSmallFrame(frameType byte, channelID uint16, payload
 
 // appendBodyFrame emits one AMQP body frame as three iovecs: the 7-byte prefix
 // (type|chan|size) in scratch, then the zero-copy body slice, then the shared
-// frame-end octet. It records the body as an alias of message.Body — never a
+// frame-end octet. It records the body as an alias of message.Body, never a
 // copy (see the buffer-lifetime note at the write site).
 func (v *deliveryVec) appendBodyFrame(channelID uint16, body []byte) {
 	*v.scratch = append(*v.scratch, protocol.FrameBody)
@@ -263,7 +262,7 @@ func (s *Server) serializeDeliveryIntoVec(vec *deliveryVec, channelID uint16, co
 // content-header frame into the vec's scratch and emits each body chunk as a
 // zero-copy iovec. It uses the SAME buildContentHeaderPayload and the SAME
 // maxBodyPerFrame chunking as the contiguous encoder, so the framing is
-// byte-identical — only the body bytes move from a copy into an iovec.
+// byte-identical; only the body bytes move from a copy into an iovec.
 func (s *Server) appendHeaderAndBodyFramesVec(vec *deliveryVec, channelID uint16, message *protocol.Message) error {
 	hdrPayload, err := buildContentHeaderPayload(message)
 	if err != nil {
@@ -293,21 +292,21 @@ func (s *Server) appendHeaderAndBodyFramesVec(vec *deliveryVec, channelID uint16
 // (batch) build their net.Buffers separately and delegate the write + metrics
 // here so the duplicated write-tail logic lives in one place.
 //
-// BUFFER-LIFETIME SAFETY (invariant BL): the body iovecs in bufs alias each
+// BUFFER-lifetime safety (invariant BL): the body iovecs in bufs alias each
 // message.Body DIRECTLY (zero-copy). This is safe only because a published
-// body's backing array is immutable and is NEVER returned to any pool — it is
+// body's backing array is immutable and is NEVER returned to any pool; it is
 // GC-managed and kept alive for the entire WriteTo by the caller's live
 // delivery / Message references on the goroutine stack. Ring Delete/wrap,
 // consumer ack, requeue, channel close, and shared-body all only move
 // pointers; none mutate or recycle body bytes. This is exactly the lifetime
 // the contiguous path already relied on when AppendFrame memmoved the body
-// under the same mutex — writev only removes the copy, it does not extend the
+// under the same mutex, writev only removes the copy, it does not extend the
 // required lifetime.
 //
-// WARNING: iter3's deferred "pool-return the receive body on ack" (B2) would
-// turn these aliases into a use-after-free (a Put on ack could hand the array
-// to a new publish while a slow consumer's WriteTo is still reading it). B2
-// MUST NOT land without a refcount that keeps the body pinned across this
+// WARNING: returning the receive body to a pool on ack would turn these
+// aliases into a use-after-free (a Put on ack could hand the array to a new
+// publish while a slow consumer's WriteTo is still reading it). That must not
+// be added without a refcount that keeps the body pinned across this
 // in-flight write. The -race mixed-size publish/consume/ack stress test
 // guards this invariant.
 func (s *Server) writeVectored(conn *protocol.Connection, bufs *net.Buffers, bodySizes []int, consumerTag string, channelID uint16) error {
@@ -388,7 +387,7 @@ func (s *Server) sendBatchedDeliveriesVectored(conn *protocol.Connection, channe
 	if s.MetricsCollector != nil {
 		// Observe the whole-batch write duration once per delivered message:
 		// the vectored writer is the other production delivery path and must
-		// feed amqp_message_delivery_duration_seconds too (finding 2).
+		// feed amqp_message_delivery_duration_seconds too.
 		elapsed := time.Since(writeStart).Seconds()
 		for range deliveries {
 			s.MetricsCollector.RecordDeliveryLatency(elapsed)

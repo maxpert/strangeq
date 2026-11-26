@@ -11,7 +11,7 @@ import (
 	"github.com/maxpert/amqp-go/protocol"
 )
 
-// txKey scopes a channel transaction to (connection, channel) (WS-D D-NEW-1):
+// txKey scopes a channel transaction to (connection, channel):
 // channel numbers are per-CONNECTION in AMQP, so keying by channelID alone
 // made connection A's tx.select swallow every connection's same-numbered
 // channel. The legacy (zero connID) scope preserves the original API.
@@ -35,7 +35,7 @@ type ChannelTransaction struct {
 	state      interfaces.TransactionState
 	operations []*interfaces.TransactionOperation
 	// undos restore the channel-side state consumed when an operation was
-	// buffered (WS-D §5.4/§6: wire-tag table entries taken at buffer time).
+	// buffered (wire-tag table entries taken at buffer time).
 	// They run in REVERSE order on rollback and on a failed commit; a
 	// successful commit clears them without running; Close drops them.
 	undos []func()
@@ -79,7 +79,7 @@ func (tm *DefaultTransactionManager) Select(channelID uint16) error {
 	return tm.SelectForConnection("", channelID)
 }
 
-// SelectForConnection is Select scoped to a connection (D-NEW-1).
+// SelectForConnection is Select scoped to a connection.
 func (tm *DefaultTransactionManager) SelectForConnection(connID string, channelID uint16) error {
 	tm.mutex.Lock()
 	defer tm.mutex.Unlock()
@@ -171,10 +171,9 @@ func (tm *DefaultTransactionManager) AddOperationForConnection(connID string, ch
 	return nil
 }
 
-// AddOperationWithUndo buffers op and registers undo, which restores the
-// channel-side state consumed when op was buffered (wire-tag table entry,
-// WS-D §6). It behaves like AddOperation; on error it runs undo itself and
-// returns.
+// AddOperationWithUndo buffers op and registers undo, which restores the channel-side state
+// consumed when op was buffered (wire-tag table entry). It behaves like AddOperation; on error it
+// runs undo itself and returns.
 func (tm *DefaultTransactionManager) AddOperationWithUndo(channelID uint16, op *interfaces.TransactionOperation, undo func()) error {
 	return tm.AddOperationWithUndoForConnection("", channelID, op, undo)
 }
@@ -233,8 +232,8 @@ func (tm *DefaultTransactionManager) CommitForConnection(connID string, channelI
 
 	if tm.executor == nil {
 		// Restore the channel-side state consumed at buffer time, exactly like
-		// a failed commit (WS-D §5.4): undos run in REVERSE order. Dropping the
-		// operations without running them leaked the taken wire-tag entries —
+		// a failed commit: undos run in REVERSE order. Dropping the
+		// operations without running them leaked the taken wire-tag entries,
 		// never settled, never restored.
 		undos := tx.undos
 		tx.operations = tx.operations[:0]
@@ -258,7 +257,7 @@ func (tm *DefaultTransactionManager) CommitForConnection(connID string, channelI
 	tx.undos = nil
 
 	if err != nil {
-		// WS-D §5.4: a FAILED commit restores the channel-side state consumed
+		// A FAILED commit restores the channel-side state consumed
 		// at buffer time (wire-tag entries), in reverse order; the server then
 		// closes the channel.
 		for i := len(undos) - 1; i >= 0; i-- {
@@ -300,7 +299,7 @@ func (tm *DefaultTransactionManager) RollbackForConnection(connID string, channe
 	}
 
 	// Discard all pending operations, restoring the channel-side state
-	// consumed at buffer time (WS-D §5.4: undos run in REVERSE order).
+	// consumed at buffer time (undos run in REVERSE order).
 	undos := tx.undos
 	tx.operations = tx.operations[:0]
 	tx.undos = nil
@@ -321,7 +320,7 @@ func (tm *DefaultTransactionManager) Close(channelID uint16) error {
 }
 
 // CloseForConnection is Close scoped to a connection: only THAT connection's
-// channel state is dropped (D-NEW-1). Undos are dropped without running (the
+// channel state is dropped. Undos are dropped without running (the
 // channel is gone).
 func (tm *DefaultTransactionManager) CloseForConnection(connID string, channelID uint16) error {
 	tm.mutex.Lock()
@@ -367,29 +366,29 @@ func (tm *DefaultTransactionManager) ExecuteAtomic(channelID uint16, operations 
 }
 
 // txStagingExecutor is implemented by executors that can route a publish through
-// a transactional storage staging view (SQ-8).
+// a transactional storage staging view.
 type txStagingExecutor interface {
 	ExecutePublishStaged(txnStore interfaces.Storage, exchange, routingKey string, message *protocol.Message) (deferred []func(bool), err error)
 }
 
 // executeAtomically executes all operations within a single all-or-nothing
-// transaction (SQ-8). Publishes are routed through the storage staging view so
+// transaction. Publishes are routed through the storage staging view so
 // their durable writes and ring inserts are committed atomically (bracketed by
 // WAL transaction-boundary markers); their consumer-visibility side effects are
 // deferred. On a successful commit, the deferred closures run with commit=true
 // (FrontierComplete(tag, true) makes each message visible). If any operation
 // fails, ExecuteAtomic rolls back the whole buffered unit and the deferred
 // closures run with commit=false (FrontierComplete(tag, false) releases each
-// reserved frontier slot so the tag is gap-skipped, never stranded) — nothing
+// reserved frontier slot so the tag is gap-skipped, never stranded); nothing
 // published in the transaction becomes durable or visible.
 //
-// WS-D §5: settlements (acks/nacks/rejects) are NOT applied inside the atomic
-// scope — an acknowledgement is never a durable record, so it lands nowhere in
+// Settlements (acks/nacks/rejects) are NOT applied inside the atomic
+// scope; an acknowledgement is never a durable record, so it lands nowhere in
 // the WAL unit; applying it against the LIVE broker inside the scope meant a
 // later op's failure left the settlement applied while the publishes aborted
 // (and txStagingStorage.DeleteMessage was dead code). Settlements are COLLECTED
-// during staging and applied AFTER the unit commits, in RabbitMQ's commit order
-// (R14): publishes visible first (deferred(true)), then settlements in buffered
+// during staging and applied AFTER the unit commits, in RabbitMQ's commit order:
+// publishes visible first (deferred(true)), then settlements in buffered
 // order. A crash between the WAL commit and the settlement application is
 // exactly as durable as any non-tx ack today (at-least-once redelivery).
 func (tm *DefaultTransactionManager) executeAtomically(operations []*interfaces.TransactionOperation) error {
@@ -407,14 +406,14 @@ func (tm *DefaultTransactionManager) executeAtomically(operations []*interfaces.
 	}
 
 	for _, apply := range deferred {
-		apply(true) // publishes visible first (R14 order)
+		apply(true) // publishes visible first (publishes first)
 	}
 	return tm.applySettlements(settles)
 }
 
 // applySettlements applies the transaction's settlement operations against the
 // LIVE broker, in buffered order. Every op is attempted; the first error is
-// returned wrapped — the server treats it as a commit failure (channel closed;
+// returned wrapped; the server treats it as a commit failure (channel closed;
 // teardown requeues anything still unacked). In practice the broker methods
 // return nil, and the broker's LoadAndDelete settle paths make a stale
 // settlement (e.g. a tag already requeued by a consumer cancel) a no-op.
@@ -439,7 +438,7 @@ func (tm *DefaultTransactionManager) applySettlements(settles []*interfaces.Tran
 // executeStaged runs the transaction's operations against the staging storage.
 // Publishes use the staged path (deferred visibility) when the executor
 // supports it; if not, they fall back to immediate execution. Settlements are
-// COLLECTED (never executed here — see executeAtomically's doc).
+// COLLECTED (never executed here: see executeAtomically's doc).
 func (tm *DefaultTransactionManager) executeStaged(txnStorage interfaces.Storage, operations []*interfaces.TransactionOperation, deferred *[]func(bool), settles *[]*interfaces.TransactionOperation) error {
 	stager, canStage := tm.executor.(txStagingExecutor)
 
@@ -491,10 +490,10 @@ func (tm *DefaultTransactionManager) executePublishInline(op *interfaces.Transac
 }
 
 // executeSequentially executes operations one by one (non-atomic manager).
-// WS-D §5.3: pass 1 executes all OpPublish; pass 2 applies the settlement ops
-// in buffered order via applySettlements — a publish failure in pass 1 means
-// NO settlement is applied (previously a settlement buffered before a failing
-// publish was applied anyway).
+// Pass 1 executes all OpPublish; pass 2 applies the settlement ops
+// in buffered order via applySettlements; a publish failure in pass 1 means
+// NO settlement is applied (a settlement buffered before a failing
+// publish is not applied).
 func (tm *DefaultTransactionManager) executeSequentially(operations []*interfaces.TransactionOperation) error {
 	var settles []*interfaces.TransactionOperation
 	for _, op := range operations {
@@ -526,9 +525,9 @@ func (tm *DefaultTransactionManager) GetTransactionStats() *interfaces.Transacti
 	channelStates := make(map[uint16]interfaces.TransactionState)
 	pendingOpsCount := 0
 
-	// Aggregate across ALL (conn, channel) keys (D-NEW-1): two connections may
+	// Aggregate across ALL (conn, channel) keys: two connections may
 	// share a channel number, so channelStates is keyed by channel ID with
-	// last-write-wins — it is a stats view, not a correctness surface.
+	// last-write-wins; it is a stats view, not a correctness surface.
 	for key, tx := range tm.channels {
 		tx.mutex.RLock()
 		state := tx.state
@@ -561,8 +560,8 @@ func (tm *DefaultTransactionManager) GetTransactionStats() *interfaces.Transacti
 }
 
 // ForConnection returns a view implementing interfaces.TransactionManager
-// (plus AddOperationWithUndo) whose channel IDs are scoped to connID
-// (D-NEW-1). The legacy channelID-only methods on the manager itself keep
+// (plus AddOperationWithUndo) whose channel IDs are scoped to connID.
+// The legacy channelID-only methods on the manager itself keep
 // working through the zero-connID scope.
 func (tm *DefaultTransactionManager) ForConnection(connID string) interfaces.TransactionManager {
 	return &connTxView{tm: tm, connID: connID}
@@ -590,7 +589,7 @@ func (v *connTxView) AddOperation(channelID uint16, operation *interfaces.Transa
 	return v.tm.AddOperationForConnection(v.connID, channelID, operation)
 }
 
-// AddOperationWithUndo is the §6 undo-carrying variant, scoped to the view's
+// AddOperationWithUndo is the undo-carrying variant, scoped to the view's
 // connection. It is not part of interfaces.TransactionManager; the server
 // discovers it via the same anonymous-interface assertion as the legacy path.
 func (v *connTxView) AddOperationWithUndo(channelID uint16, op *interfaces.TransactionOperation, undo func()) error {

@@ -10,8 +10,8 @@ import (
 
 // DeadLetterReason is the wire value recorded in the x-death "reason" field of
 // a dead-lettered message. The three emitted reasons match RabbitMQ exactly and
-// are part of the Wave 2 frozen contract; quorum-queue delivery_limit dead-
-// lettering is out of scope for this wave and is deliberately NOT defined here
+// are part of the frozen contract; quorum-queue delivery_limit dead-
+// lettering is out of scope here and is deliberately not defined here
 // (reserved, never emitted).
 type DeadLetterReason string
 
@@ -57,7 +57,7 @@ const (
 // message headers. It is grouped into a struct (rather than a long parameter
 // list) so callers read at the call site and the annotation stays gofmt-clean.
 type xDeathEvent struct {
-	// queue is the source queue the message was dead-lettered FROM.
+	// queue is the source queue the message was dead-lettered from.
 	queue string
 	// reason is the wire reason (rejected/expired/maxlen).
 	reason DeadLetterReason
@@ -71,7 +71,7 @@ type xDeathEvent struct {
 	// resolution on the wire).
 	deathTime time.Time
 	// originalExpiration is the message's original expiration property. Recorded
-	// as original-expiration ONLY when reason==expired and it is non-empty.
+	// as original-expiration only when reason==expired and it is non-empty.
 	originalExpiration string
 }
 
@@ -88,21 +88,21 @@ type xDeathEvent struct {
 //	time                timestamp (time.Time, second resolution)
 //	exchange            longstr (string)
 //	routing-keys        field array of longstr ([]interface{} of string)
-//	original-expiration longstr (string) — present ONLY when reason==expired
+//	original-expiration longstr (string), present only when reason==expired
 //
 // Aggregation is keyed by the (queue,reason) pair: a repeat of an existing pair
-// increments that entry's count and moves it to the FRONT (head-insertion), so
+// increments that entry's count and moves it to the front (head-insertion), so
 // x-death[0] is always the most recent death; a new pair is prepended with
-// count=1. On a repeat (R13, mc.erl update_death), the EXISTING entry is
-// PRESERVED VERBATIM — exchange, routing-keys, time and ttl
-// (original-expiration) are NOT merged from the new event; only count
+// count=1. On a repeat (RabbitMQ mc.erl update_death), the existing entry is
+// preserved verbatim: exchange, routing-keys, time and ttl
+// (original-expiration) are not merged from the new event; only count
 // advances; time (first death) is preserved. x-first-death-{reason,queue,
 // exchange} are set exactly once, gated on the absence of
 // x-first-death-reason (so a message recovered with a prior first-death keeps
 // it).
 //
-// CONTRACT: annotateXDeath MUST be called on a message clone's Headers, never on
-// the live message pointer — see deadLetter.
+// Contract: annotateXDeath must be called on a message clone's Headers, never on
+// the live message pointer (see deadLetter).
 func annotateXDeath(headers map[string]interface{}, ev xDeathEvent) map[string]interface{} {
 	if headers == nil {
 		headers = make(map[string]interface{})
@@ -137,8 +137,8 @@ func annotateXDeath(headers map[string]interface{}, ev xDeathEvent) map[string]i
 
 // mergeXDeath folds entry into the existing x-death array (existing may be nil
 // or of an unexpected type, in which case it is treated as empty). If an entry
-// for (queue,reason) already exists, that entry is PRESERVED VERBATIM with
-// count+1 (R13, mc.erl update_death: exchange, routing-keys, first time and
+// for (queue,reason) already exists, that entry is preserved verbatim with
+// count+1 (RabbitMQ mc.erl update_death: exchange, routing-keys, first time and
 // original-expiration are kept, not merged) and moved to the head; the freshly
 // built entry is discarded. With no match, the fresh entry is prepended. Either
 // way x-death[0] is the most recent death.
@@ -183,7 +183,7 @@ func routingKeysToField(keys []string) []interface{} {
 }
 
 // asInt64 coerces a decoded x-death count to int64. The count is written as
-// int64, but a value recovered through a JSON durable-metadata path (W2) may
+// int64, but a value recovered through a JSON durable-metadata path may
 // arrive as float64 or a differently-sized integer; coercing defensively keeps
 // aggregation correct across the storage boundary.
 func asInt64(v interface{}) int64 {
@@ -208,36 +208,36 @@ func asInt64(v interface{}) int64 {
 }
 
 // deadLetter republishes msg to its source queue's configured dead-letter
-// exchange. This is the single frozen DLX seam every Wave 2 consumer (SQ-9 TTL,
-// SQ-10 reject/nack, SQ-11 max-length) routes through; the signature must NOT
+// exchange. This is the single frozen DLX seam every consumer (TTL,
+// reject/nack, max-length) routes through; the signature must not
 // change once parallel work starts.
 //
-// FROZEN CONTRACT (spec §3, W1):
-//   - policy is passed IN and NEVER re-loaded inside. The caller does the single
+// Frozen contract:
+//   - policy is passed in and never re-loaded inside. The caller does the single
 //     qs.Policy() load and the `if p != nil && p.HasDeadLetterExchange` guard
 //     before fetching the message body, so paths where dead-lettering does not
 //     apply (ack, requeue=true redelivery, publish) pay zero.
 //   - Returns nil on drop (no DLX / absent or misconfigured DLX / cycle / zero
-//     routed queues). Dropping is normal, not an error — the caller still
+//     routed queues). Dropping is normal, not an error; the caller still
 //     deletes the source message.
-//   - Re-enters ONLY through routeMessage via a NON-BLOCKING republish. It must
-//     NOT call queueState.WaitForCapacity: a DLX target at its high-water mark
+//   - Re-enters only through routeMessage via a non-blocking republish. It must
+//     not call queueState.WaitForCapacity: a DLX target at its high-water mark
 //     (dead-letter queues typically have no consumers) must never block
 //     basic.reject/nack on the connection's frame goroutine. Drop-on-full (or
-//     the target's own SQ-11 overflow policy) is applied at this seam so all
+//     the target's own max-length overflow policy) is applied at this seam so all
 //     three consumers inherit it.
-//   - Cycle detection is REASON-CONDITIONAL: skipped entirely when
-//     reason==rejected (an A<->B reject loop cycles forever and does NOT drop,
-//     matching rabbit_dead_letter.erl); for expired/maxlen it matches on QUEUE
-//     NAME ONLY, applied as post-routeMessage per-target filtering so a fanout
+//   - Cycle detection is reason-conditional: skipped entirely when
+//     reason==rejected (an A<->B reject loop cycles forever and does not drop,
+//     matching rabbit_dead_letter.erl); for expired/maxlen it matches on queue
+//     name only, applied as post-routeMessage per-target filtering so a fanout
 //     DLX with one cyclic + one non-cyclic bound queue delivers to the
 //     non-cyclic and drops only the cyclic.
 //   - Clones the message (deep-copying Headers, resetting DeliveryTag to 0) and
-//     annotates x-death on the CLONE, never the live pointer. Strips Expiration
-//     from the clone ONLY when reason==expired (recording original-expiration);
+//     annotates x-death on the clone, never the live pointer. Strips Expiration
+//     from the clone only when reason==expired (recording original-expiration);
 //     preserves it for rejected/maxlen.
 //
-// SQ-10 (W3) fills the body. It is best-effort: every path that cannot deliver
+// It is best-effort: every path that cannot deliver
 // (no/absent DLX, zero routed queues, all targets cyclic, a target at capacity,
 // a storage error on republish) returns nil and lets the caller delete the
 // source. The only durable state it mutates is the DLX target queues.
@@ -260,11 +260,11 @@ func (b *StorageBroker) deadLetter(policy *QueuePolicy, srcQueueName string, msg
 
 	clone := MakeDeadLetter(policy, srcQueueName, msg, reason, time.Now())
 
-	// Re-enter routing ONLY through routeMessage (never a second router). The
+	// Re-enter routing only through routeMessage (never a second router). The
 	// scratch is pooled and owned by this goroutine until releaseRouteScratch;
 	// republish happens before that release, so iterating rs.queues is safe.
-	// NOTE (§11): DLX republish intentionally bypasses ErrExchangeInternal —
-	// RabbitMQ allows a DLX to be an internal exchange (R11's
+	// Note: DLX republish intentionally bypasses ErrExchangeInternal:
+	// RabbitMQ allows a DLX to be an internal exchange (rabbit_channel's
 	// check_internal_exchange guards only the basic.publish entry points,
 	// which this path never calls).
 	rs := acquireRouteScratch()
@@ -276,11 +276,11 @@ func (b *StorageBroker) deadLetter(policy *QueuePolicy, srcQueueName string, msg
 		return nil
 	}
 
-	// Reason-conditional cycle detection (spec §3 item 2), applied as
-	// post-routeMessage PER-TARGET filtering:
+	// Reason-conditional cycle detection, applied as
+	// post-routeMessage per-target filtering:
 	//   - rejected: skip entirely. RabbitMQ's detect_cycles returns all targets
-	//     for a reject, so an A<->B reject loop cycles forever and must NOT drop.
-	//   - expired/maxlen: drop any target whose queue NAME already appears in the
+	//     for a reject, so an A<->B reject loop cycles forever and must not drop.
+	//   - expired/maxlen: drop any target whose queue name already appears in the
 	//     message's x-death (which now includes srcQueueName). A fanout DLX with
 	//     one cyclic and one non-cyclic bound queue delivers to the non-cyclic and
 	//     drops only the cyclic one.
@@ -392,10 +392,10 @@ func (b *StorageBroker) trimDeadLetterTarget(qs *QueueState, p *QueuePolicy, tar
 	}
 }
 
-// deadLetterDropRecorder is an OPTIONAL metrics hook. A MetricsCollector may
-// additionally implement it to count dead-letter republishes dropped — whether
+// deadLetterDropRecorder is an optional metrics hook. A MetricsCollector may
+// additionally implement it to count dead-letter republishes dropped, whether
 // because the target store failed (a genuine message loss) or because the target
-// refused the dead-letter under its x-overflow=reject-publish policy (Bug#3). It
+// refused the dead-letter under its x-overflow=reject-publish policy. It
 // is discovered via a type assertion, so existing collectors need not implement
 // it.
 type deadLetterDropRecorder interface {
@@ -418,12 +418,12 @@ func (b *StorageBroker) recordDeadLetterDrop(srcQueueName, target string, cause 
 	}
 }
 
-// recordDeadLetterOverflow surfaces a policy-driven overflow drop (Bug#3): a dead-
-// letter refused because the TARGET queue is at its x-max-length with
+// recordDeadLetterOverflow surfaces a policy-driven overflow drop: a dead-
+// letter refused because the target queue is at its x-max-length with
 // x-overflow=reject-publish. A system-generated dead-letter cannot be nacked back
 // to a publisher, so RabbitMQ-equivalent behavior is to drop it. This is a
 // deliberate policy outcome (unlike a store-failure loss), but a silently
-// vanishing dead-letter is still worth surfacing — a WARN plus the shared optional
+// vanishing dead-letter is still worth surfacing: a WARN plus the shared optional
 // metrics counter.
 func (b *StorageBroker) recordDeadLetterOverflow(srcQueueName, target string) {
 	if b.logger != nil {
@@ -438,7 +438,7 @@ func (b *StorageBroker) recordDeadLetterOverflow(srcQueueName, target string) {
 
 // recordDeadLetterTargetGone surfaces a dead-letter dropped because the target
 // queue was deleted concurrently with the republish (getOrCreateQueueState
-// returns a closed, record-less QueueState in that case — see
+// returns a closed, record-less QueueState in that case; see
 // createQueueStateLocked). Same convention as recordDeadLetterOverflow: a WARN
 // plus the shared optional metrics counter.
 func (b *StorageBroker) recordDeadLetterTargetGone(srcQueueName, target string) {
@@ -455,7 +455,7 @@ func (b *StorageBroker) recordDeadLetterTargetGone(srcQueueName, target string) 
 // cloneForDeadLetter produces a dead-letter copy of msg: a shallow struct copy
 // with a deep-copied Headers map and DeliveryTag reset to 0. Annotation and any
 // Expiration strip happen on this copy so the caller's live message is never
-// mutated. Allocation here is acceptable — this is the cold dead-letter path.
+// mutated. Allocation here is acceptable: this is the cold dead-letter path.
 func cloneForDeadLetter(msg *protocol.Message) *protocol.Message {
 	clone := *msg
 	clone.DeliveryTag = 0
@@ -470,8 +470,8 @@ func cloneForDeadLetter(msg *protocol.Message) *protocol.Message {
 }
 
 // xDeathQueueSet returns the set of queue names recorded in the message's
-// x-death header. It is the queue-name-only cycle key for expired/maxlen deaths
-// (spec §3 item 2): a target queue is cyclic iff its name appears here. Because
+// x-death header. It is the queue-name-only cycle key for expired/maxlen deaths:
+// a target queue is cyclic iff its name appears here. Because
 // annotateXDeath runs before this, the set includes the current source queue, so
 // a DLX routing straight back to the source is correctly detected.
 func xDeathQueueSet(headers map[string]interface{}) map[string]struct{} {

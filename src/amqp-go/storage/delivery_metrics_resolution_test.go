@@ -8,13 +8,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// hotCacheDeliveryResolverSpy implements the OPTIONAL
-// hotCacheDeliveryMetricsResolver capability. It counts RESOLUTIONS and the
+// hotCacheDeliveryResolverSpy implements the optional
+// hotCacheDeliveryMetricsResolver capability. It counts resolutions and the
 // increments that reach the resolved handles, and it counts the fallback
 // RecordHotCacheDelivery* calls, so a test can prove:
 //
-//   - the resolver runs ONCE per queue (not once per delivered message), and
-//   - the resolved path does NOT also call the per-call methods (which would
+//   - the resolver runs once per queue (not once per delivered message), and
+//   - the resolved path does not also call the per-call methods (which would
 //     double-count).
 type hotCacheDeliveryResolverSpy struct {
 	durabilityMetricsSpy // the rest of the StorageMetrics surface
@@ -57,9 +57,9 @@ func deliveryMetricsTestEngine(t *testing.T) *StorageEngine {
 	return ds
 }
 
-// TestDeliveryMetricsResolvedOncePerQueue is the falsifiable form of T4: the
-// queue's Prometheus counters must be resolved ONCE and then incremented
-// through the resolved handle — not re-resolved (label hash + vector RWMutex)
+// TestDeliveryMetricsResolvedOncePerQueue checks that the
+// queue's Prometheus counters are resolved once and then incremented
+// through the resolved handle, not re-resolved (label hash + vector RWMutex)
 // on every delivered message.
 func TestDeliveryMetricsResolvedOncePerQueue(t *testing.T) {
 	ds := deliveryMetricsTestEngine(t)
@@ -132,7 +132,7 @@ func TestDeliveryMetricsFallbackWithoutResolver(t *testing.T) {
 }
 
 // TestDeliveryMetricsResolvedForQueueCreatedBeforeSetMetrics pins the ordering
-// hazard: a queue created BEFORE the collector is bound must still be resolved,
+// hazard: a queue created before the collector is bound must still be resolved,
 // not left on the fallback path forever.
 func TestDeliveryMetricsResolvedForQueueCreatedBeforeSetMetrics(t *testing.T) {
 	ds := deliveryMetricsTestEngine(t)
