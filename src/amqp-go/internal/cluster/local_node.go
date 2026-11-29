@@ -134,8 +134,18 @@ func requireNoPeerActivation(path string) error {
 func (n *Node) Identity() (string, uint64) { return n.cfg.ClusterID, n.cfg.Peer.ID }
 
 func peerWireConfig(cfg Config) clusterwire.Config {
-	w := clusterwire.Config{ProtocolVersion: peerProtocolBase, Listen: cfg.Listen, ClusterID: cfg.ClusterID, Token: cfg.Token, TLS: cfg.TLS,
-		AllowInsecure: cfg.AllowInsecure, Timeout: requestTimeout + time.Second, MaxBodyBytes: maxWireBytes}
+	w := clusterwire.Config{
+		ProtocolVersion:    peerProtocolBase,
+		MinProtocolVersion: cfg.MinProtocolVersion,
+		MaxProtocolVersion: cfg.MaxProtocolVersion,
+		Listen:             cfg.Listen,
+		ClusterID:          cfg.ClusterID,
+		Token:              cfg.Token,
+		TLS:                cfg.TLS,
+		AllowInsecure:      cfg.AllowInsecure,
+		Timeout:            requestTimeout + time.Second,
+		MaxBodyBytes:       maxWireBytes,
+	}
 	if cfg.ExperimentalAckAndClaim {
 		w.ProtocolVersion = peerProtocolBase + ackAndClaimPeerProtocol
 	}
@@ -197,6 +207,12 @@ func (n *Node) ActivatePeers(options Config) error {
 	options.ExperimentalAssignments = n.cfg.ExperimentalAssignments
 	options.ExperimentalJournalBodyCompression = n.cfg.ExperimentalJournalBodyCompression
 	options.ExperimentalJournalSmallBodyCompression = n.cfg.ExperimentalJournalSmallBodyCompression
+	if options.MinProtocolVersion == 0 {
+		options.MinProtocolVersion = n.cfg.MinProtocolVersion
+	}
+	if options.MaxProtocolVersion == 0 {
+		options.MaxProtocolVersion = n.cfg.MaxProtocolVersion
+	}
 	wcfg := peerWireConfig(options)
 	client, err := clusterwire.NewClient(wcfg)
 	if err != nil {
@@ -337,6 +353,12 @@ func (h *activationHandler) WaitCommand(ctx context.Context, b []byte) ([]byte, 
 		return nil, ErrUnavailable
 	}
 	return h.node.WaitCommand(ctx, b)
+}
+func (h *activationHandler) PeerStatus(ctx context.Context) ([]byte, error) {
+	if !h.transport.ready.Load() {
+		return nil, ErrUnavailable
+	}
+	return h.node.PeerStatus(ctx)
 }
 
 // LocalGroupStatuses reports actual applied Raft membership, including the

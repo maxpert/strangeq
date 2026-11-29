@@ -25,12 +25,14 @@ const (
 	waitPath       = "/strangeq/peer/v1/wait"
 	membershipPath = "/strangeq/peer/v1/membership"
 	snapshotPath   = "/strangeq/peer/v1/snapshot"
+	statusPath     = "/strangeq/peer/v1/status"
 
 	defaultTimeout      = 5 * time.Second
 	defaultMaxBodyBytes = 32 << 20
 	MaxWaitQueueBytes   = 1024
 	// An assignment poll adds one tag byte to the 16-byte routing prefix and the request.
-	maxWaitBodyBytes = 17 + (8 << 10)
+	maxWaitBodyBytes   = 17 + (8 << 10)
+	maxStatusBodyBytes = 64 << 10
 )
 
 // commandAsyncPath answers a group command in two phases on one stream: one
@@ -95,15 +97,31 @@ type waitHandler interface {
 	WaitCommand(context.Context, []byte) ([]byte, error)
 }
 
+type statusHandler interface {
+	PeerStatus(context.Context) ([]byte, error)
+}
+
 type Config struct {
-	Listen          string
-	ClusterID       string
-	Token           string // 32 random bytes encoded as unpadded base64url.
-	TLS             *tls.Config
-	AllowInsecure   bool // Enable cleartext on numeric loopback when TLS is nil.
-	Timeout         time.Duration
-	MaxBodyBytes    int64
-	ProtocolVersion uint8 // Zero retains the original peer authentication domain.
+	Listen             string
+	ClusterID          string
+	Token              string // 32 random bytes encoded as unpadded base64url.
+	TLS                *tls.Config
+	AllowInsecure      bool // Enable cleartext on numeric loopback when TLS is nil.
+	Timeout            time.Duration
+	MaxBodyBytes       int64
+	ProtocolVersion    uint8 // Zero retains the original peer authentication domain.
+	MinProtocolVersion uint8 // Minimum accepted peer protocol version; defaults to ProtocolVersion when unset.
+	MaxProtocolVersion uint8 // Maximum accepted peer protocol version; defaults to ProtocolVersion when unset.
+}
+
+func deriveProtocolKey(baseKey []byte, version uint8) []byte {
+	if version == 0 {
+		return baseKey
+	}
+	scope := hmac.New(sha256.New, baseKey)
+	_, _ = scope.Write([]byte("StrangeQ peer protocol"))
+	_, _ = scope.Write([]byte{version})
+	return scope.Sum(nil)
 }
 
 func normalize(cfg Config) (Config, authenticator, error) {
@@ -114,11 +132,28 @@ func normalize(cfg Config) (Config, authenticator, error) {
 	if err != nil || len(key) != 32 {
 		return cfg, authenticator{}, errors.New("peer token must encode 32 bytes as unpadded base64url")
 	}
-	if cfg.ProtocolVersion != 0 {
-		scope := hmac.New(sha256.New, key)
-		_, _ = scope.Write([]byte("StrangeQ peer protocol"))
-		_, _ = scope.Write([]byte{cfg.ProtocolVersion})
-		key = scope.Sum(nil)
+	minProto, maxProto := cfg.MinProtocolVersion, cfg.MaxProtocolVersion
+	if minProto == 0 && maxProto == 0 {
+		minProto, maxProto = cfg.ProtocolVersion, cfg.ProtocolVersion
+	} else {
+		if minProto == 0 {
+			minProto = cfg.ProtocolVersion
+		}
+		if maxProto == 0 {
+			maxProto = max(cfg.ProtocolVersion, minProto)
+		}
+	}
+	if minProto > maxProto {
+		return cfg, authenticator{}, errors.New("invalid peer protocol version interval")
+	}
+	if cfg.ProtocolVersion < minProto || cfg.ProtocolVersion > maxProto {
+		return cfg, authenticator{}, errors.New("peer protocol version outside accepted interval")
+	}
+	cfg.MinProtocolVersion = minProto
+	cfg.MaxProtocolVersion = maxProto
+	keys := make([][]byte, int(maxProto)-int(minProto)+1)
+	for v := int(minProto); v <= int(maxProto); v++ {
+		keys[v-int(minProto)] = deriveProtocolKey(key, uint8(v))
 	}
 	if cfg.Timeout < 0 || cfg.MaxBodyBytes < 0 || cfg.MaxBodyBytes > 1<<30 {
 		return cfg, authenticator{}, errors.New("invalid peer timeout or body limit")
@@ -139,7 +174,13 @@ func normalize(cfg Config) (Config, authenticator, error) {
 			return cfg, authenticator{}, errors.New("invalid peer TLS version interval")
 		}
 	}
-	return cfg, authenticator{cluster: cfg.ClusterID, key: key}, nil
+	return cfg, authenticator{
+		cluster:         cfg.ClusterID,
+		protocolVersion: cfg.ProtocolVersion,
+		minVersion:      minProto,
+		maxVersion:      maxProto,
+		keys:            keys,
+	}, nil
 }
 
 func validateAddress(address string, listener, cleartext bool) error {

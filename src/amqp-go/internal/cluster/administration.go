@@ -2,37 +2,239 @@ package cluster
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"slices"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/maxpert/amqp-go/internal/clusteradmin"
 	"github.com/maxpert/amqp-go/internal/clusterraft"
 )
 
-// Observe exposes one broker's local catalog and Raft observations. A catalog
-// member's presence is independent of the reachability of its broker process.
+const defaultPeerObserveTimeout = 500 * time.Millisecond
+
+// ProtocolRange describes the inclusive peer wire protocol interval a node accepts.
+type ProtocolRange struct {
+	Current uint8 `json:"current"`
+	Min     uint8 `json:"min"`
+	Max     uint8 `json:"max"`
+}
+
+// DrainState describes whether a node is actively serving, draining leadership
+// for maintenance/upgrade, or drained.
+type DrainState string
+
+const (
+	DrainStateActive   DrainState = "active"
+	DrainStateDraining DrainState = "draining"
+	DrainStateDrained  DrainState = "drained"
+)
+
+const (
+	drainCodeActive   int32 = 0
+	drainCodeDraining int32 = 1
+	drainCodeDrained  int32 = 2
+)
+
+// PeerVersion describes one node's live protocol, readiness, and drain metadata
+// for rolling-upgrade observation.
+type PeerVersion struct {
+	NodeID      uint64        `json:"node_id"`
+	Address     string        `json:"address,omitempty"`
+	Protocol    ProtocolRange `json:"protocol"`
+	Ready       bool          `json:"ready"`
+	DrainState  DrainState    `json:"drain_state"`
+	StorageMode string        `json:"storage_mode,omitempty"`
+}
+
+// PeerObservation is the structured per-peer result of a cluster-wide
+// observation fan-out.
+type PeerObservation struct {
+	Peer      Peer
+	Reachable bool
+	Version   PeerVersion
+	Err       error
+}
+
+// ProtocolRange returns the node's effective current, minimum, and maximum
+// accepted peer protocol versions.
+func (n *Node) ProtocolRange() ProtocolRange {
+	w := peerWireConfig(n.cfg)
+	minP, maxP := w.MinProtocolVersion, w.MaxProtocolVersion
+	if minP == 0 && maxP == 0 {
+		minP, maxP = w.ProtocolVersion, w.ProtocolVersion
+	} else {
+		if minP == 0 {
+			minP = w.ProtocolVersion
+		}
+		if maxP == 0 {
+			maxP = max(w.ProtocolVersion, minP)
+		}
+	}
+	return ProtocolRange{
+		Current: w.ProtocolVersion,
+		Min:     minP,
+		Max:     maxP,
+	}
+}
+
+// DrainState reports whether this node is active, draining, or drained.
+func (n *Node) DrainState() DrainState {
+	switch n.drainState.Load() {
+	case drainCodeDraining:
+		return DrainStateDraining
+	case drainCodeDrained:
+		return DrainStateDrained
+	default:
+		if n.steppingDown.Load() {
+			return DrainStateDraining
+		}
+		return DrainStateActive
+	}
+}
+
+// SetDrainState updates the node's advertised drain state for rolling-upgrade
+// observation.
+func (n *Node) SetDrainState(state DrainState) {
+	switch state {
+	case DrainStateDraining:
+		n.drainState.Store(drainCodeDraining)
+	case DrainStateDrained:
+		n.drainState.Store(drainCodeDrained)
+	default:
+		n.drainState.Store(drainCodeActive)
+	}
+}
+
+// PeerVersion returns this node's live version, protocol interval, readiness,
+// and drain state.
+func (n *Node) PeerVersion() PeerVersion {
+	_, mode, _ := n.storageIdentity()
+	return PeerVersion{
+		NodeID:      n.cfg.Peer.ID,
+		Address:     n.peerAddress(),
+		Protocol:    n.ProtocolRange(),
+		Ready:       n.Ready() == nil,
+		DrainState:  n.DrainState(),
+		StorageMode: mode,
+	}
+}
+
+// PeerStatus serves the authenticated peer status endpoint for cluster-wide
+// observation and rolling-upgrade checks.
+func (n *Node) PeerStatus(ctx context.Context) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return json.Marshal(n.PeerVersion())
+}
+
+// ObservePeers fans out live status queries to all peers in the current catalog
+// view with a bounded per-peer timeout.
+func (n *Node) ObservePeers(ctx context.Context) []PeerObservation {
+	return n.observePeersWithTimeout(ctx, n.view().Nodes, defaultPeerObserveTimeout)
+}
+
+func (n *Node) observePeersWithTimeout(ctx context.Context, peers []Peer, timeout time.Duration) []PeerObservation {
+	results := make([]PeerObservation, len(peers))
+	client := n.peerClient()
+	var wg sync.WaitGroup
+	for i, peer := range peers {
+		results[i].Peer = peer
+		if peer.ID == n.cfg.Peer.ID {
+			results[i].Reachable = true
+			results[i].Version = n.PeerVersion()
+			continue
+		}
+		if client == nil || peer.Address == "" {
+			continue
+		}
+		wg.Add(1)
+		go func(idx int, p Peer) {
+			defer wg.Done()
+			peerCtx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			raw, err := client.Status(peerCtx, p.Address)
+			if err != nil {
+				results[idx].Err = err
+				return
+			}
+			var pv PeerVersion
+			if err := json.Unmarshal(raw, &pv); err != nil {
+				results[idx].Err = err
+				return
+			}
+			results[idx].Reachable = true
+			results[idx].Version = pv
+		}(i, peer)
+	}
+	wg.Wait()
+	return results
+}
+
+func nodeStateFromDrain(state DrainState) string {
+	switch state {
+	case DrainStateDraining:
+		return "draining"
+	case DrainStateDrained:
+		return "drained"
+	default:
+		return "running"
+	}
+}
+
+func formatPeerVersionDetail(pv PeerVersion) string {
+	drain := pv.DrainState
+	if drain == "" {
+		drain = DrainStateActive
+	}
+	return fmt.Sprintf("protocol=%d [%d..%d] drain=%s", pv.Protocol.Current, pv.Protocol.Min, pv.Protocol.Max, drain)
+}
+
+// Observe exposes one broker's local catalog and Raft observations together
+// with live peer status fan-out when peer transport is active. Unreachable
+// peers are reported as "unreachable" without blocking the observation.
 func (n *Node) Observe(ctx context.Context) (clusteradmin.Status, error) {
 	if err := ctx.Err(); err != nil {
 		return clusteradmin.Status{}, err
 	}
 	view := n.view()
 	observer := strconv.FormatUint(n.cfg.Peer.ID, 10)
+	peerObs := n.observePeersWithTimeout(ctx, view.Nodes, defaultPeerObserveTimeout)
+	if err := ctx.Err(); err != nil {
+		return clusteradmin.Status{}, err
+	}
 	report := clusteradmin.Status{
 		ClusterID: n.cfg.ClusterID,
 		Observer:  observer,
 		Nodes:     make([]clusteradmin.Node, 0, len(view.Nodes)),
 	}
-	for _, peer := range view.Nodes {
+	client := n.peerClient()
+	for _, obs := range peerObs {
+		peer := obs.Peer
 		node := clusteradmin.Node{
 			ID:      strconv.FormatUint(peer.ID, 10),
 			Address: peer.Address,
 			State:   "unknown",
 		}
-		if peer.ID == n.cfg.Peer.ID {
-			ready := n.Ready() == nil
+		switch {
+		case obs.Reachable:
+			ready := obs.Version.Ready
 			node.Ready = &ready
-			node.State = "running"
+			node.State = nodeStateFromDrain(obs.Version.DrainState)
+			node.Detail = formatPeerVersionDetail(obs.Version)
+		case peer.ID != n.cfg.Peer.ID && client != nil && peer.Address != "" && obs.Err != nil:
+			if strings.Contains(obs.Err.Error(), "HTTP status 404") {
+				// Peer authenticated cleanly but does not serve /status yet.
+				node.State = "running"
+				node.Detail = "status endpoint unsupported"
+			} else {
+				node.State = "unreachable"
+				node.Detail = obs.Err.Error()
+			}
 		}
 		report.Nodes = append(report.Nodes, node)
 	}

@@ -20,6 +20,53 @@ import (
 	"go.uber.org/zap"
 )
 
+// applyUnifiedEngineDefault selects the unified Raft journal engine
+// (cluster.local: true) by default when amqp-server starts without explicit
+// cluster configuration on a fresh data directory (non-existent or empty) or an
+// existing unified-local data directory (containing only cluster/).
+//
+// Existing legacy standalone data directories (containing wal/, metadata/,
+// segments/, etc. without cluster/) are preserved on the legacy engine so
+// existing installations continue to boot without data loss. A directory that
+// mixes cluster/ with legacy or unknown entries is rejected.
+func applyUnifiedEngineDefault(cfg *config.AMQPConfig, initializeCluster bool) (bool, error) {
+	if cfg.Cluster.Enabled() || initializeCluster || cfg.Storage.UnsafeRecovery {
+		return false, nil
+	}
+	entries, err := os.ReadDir(cfg.Storage.Path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			cfg.Cluster.Local = true
+			if err := cfg.Validate(); err != nil {
+				cfg.Cluster.Local = false
+				return false, err
+			}
+			return true, nil
+		}
+		return false, err
+	}
+	var hasCluster, hasOther bool
+	for _, entry := range entries {
+		if entry.Name() == "cluster" && entry.IsDir() {
+			hasCluster = true
+		} else {
+			hasOther = true
+		}
+	}
+	if hasCluster && hasOther {
+		return false, errors.New("storage root contains both cluster and legacy data")
+	}
+	if hasOther {
+		return false, nil
+	}
+	cfg.Cluster.Local = true
+	if err := cfg.Validate(); err != nil {
+		cfg.Cluster.Local = false
+		return false, err
+	}
+	return true, nil
+}
+
 func openCluster(cfg *config.AMQPConfig, bootstrap bool) (*cluster.Node, error) {
 	c := cfg.Cluster
 	if !c.Enabled() {

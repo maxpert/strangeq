@@ -55,7 +55,7 @@ type Server struct {
 	cancel     context.CancelFunc
 
 	raftAdmission, commandAdmission, waitAdmission, membershipAdmission, snapshotAdmission *admission
-	asyncAdmission                                                                         *admission
+	asyncAdmission, statusAdmission                                                        *admission
 	raftBodies                                                                             raftBodyPool
 
 	mu       sync.Mutex
@@ -88,6 +88,7 @@ func NewServer(cfg Config, handler Handler) (*Server, error) {
 		membershipAdmission: newAdmission(8, cfg.MaxBodyBytes),
 		snapshotAdmission:   newAdmission(4, maxSnapshotBodyBytes),
 		asyncAdmission:      newAdmission(asyncStreams, cfg.MaxBodyBytes),
+		statusAdmission:     newAdmission(16, maxStatusBodyBytes),
 		raftBodies:          raftBodyPool{free: raftBodySlots},
 	}
 	s.server = &http.Server{
@@ -190,6 +191,10 @@ func (s *Server) handle(w http.ResponseWriter, req *http.Request) {
 		replay = &s.waitReplay
 	case membershipPath:
 		quota = s.membershipAdmission
+	case statusPath:
+		quota = s.statusAdmission
+		maxBody = min(maxBody, maxStatusBodyBytes)
+		maxReply = maxBody
 	case snapshotPath:
 		quota = s.snapshotAdmission
 		maxBody = min(maxBody, maxSnapshotBodyBytes)
@@ -272,6 +277,13 @@ func (s *Server) handle(w http.ResponseWriter, req *http.Request) {
 		output, err = waiter.WaitCommand(ctx, body)
 	case membershipPath:
 		output, err = s.handler.Membership(ctx, body)
+	case statusPath:
+		statuser, ok := s.handler.(statusHandler)
+		if !ok {
+			http.NotFound(w, req)
+			return
+		}
+		output, err = statuser.PeerStatus(ctx)
 	case snapshotPath:
 		receiver, ok := s.handler.(snapshotChunkHandler)
 		if !ok {

@@ -250,6 +250,10 @@ func main() {
 		return
 	}
 
+	if _, err := applyUnifiedEngineDefault(cfg, *opts.initializeCluster); err != nil {
+		log.Fatalf("Invalid storage engine configuration: %v", err)
+	}
+
 	// Daemon stages. Stage 0 waits for READY; stage 1 detaches and forks; the
 	// final process resolves paths (above) before finalizeDaemon chdirs.
 	switch os.Getenv(daemonEnv) {

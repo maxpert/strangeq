@@ -24,6 +24,8 @@ type Client struct {
 	auth                      authenticator
 	rpc, raft, wait, snapshot *http.Client
 	ordered                   *http.Client
+	peerProtoMu               sync.RWMutex
+	peerProto                 map[string]uint8
 }
 
 func NewClient(cfg Config) (*Client, error) {
@@ -32,6 +34,46 @@ func NewClient(cfg Config) (*Client, error) {
 		return nil, err
 	}
 	return &Client{config: cfg, auth: auth, rpc: newHTTPClient(cfg), raft: newRaftHTTPClient(cfg), wait: newHTTPClient(cfg), snapshot: newSnapshotHTTPClient(cfg), ordered: newOrderedHTTPClient(cfg)}, nil
+}
+
+func (c *Client) protocolFor(address string) uint8 {
+	if c.auth.minVersion == c.auth.maxVersion {
+		return c.auth.protocolVersion
+	}
+	c.peerProtoMu.RLock()
+	v, ok := c.peerProto[address]
+	c.peerProtoMu.RUnlock()
+	if ok {
+		return v
+	}
+	return c.auth.protocolVersion
+}
+
+func (c *Client) rememberProtocol(address string, version uint8) {
+	if c.auth.minVersion == c.auth.maxVersion {
+		return
+	}
+	c.peerProtoMu.Lock()
+	if c.peerProto == nil {
+		c.peerProto = make(map[string]uint8)
+	}
+	c.peerProto[address] = version
+	c.peerProtoMu.Unlock()
+}
+
+func (c *Client) protocolCandidates(address string) []uint8 {
+	if c.auth.minVersion == c.auth.maxVersion {
+		return []uint8{c.auth.protocolVersion}
+	}
+	preferred := c.protocolFor(address)
+	out := make([]uint8, 0, int(c.auth.maxVersion)-int(c.auth.minVersion)+1)
+	out = append(out, preferred)
+	for v := int(c.auth.maxVersion); v >= int(c.auth.minVersion); v-- {
+		if uint8(v) != preferred {
+			out = append(out, uint8(v))
+		}
+	}
+	return out
 }
 
 // raftPeerConns is the idle and total connection cap per peer for the Raft
@@ -142,15 +184,30 @@ func (c *Client) CommandForGroup(ctx context.Context, address string, group uint
 // means nothing was proposed; any other error leaves the outcome uncertain. The
 // caller keeps body immutable until the call returns.
 func (c *Client) CommandForGroupAsync(ctx context.Context, address string, group uint64, body []byte) (wait func(context.Context) ([]byte, error), refusal []byte, err error) {
+	candidates := c.protocolCandidates(address)
+	for i, version := range candidates {
+		w, r, e, retryAuth := c.commandForGroupAsyncVersion(ctx, address, group, body, version, i+1 < len(candidates))
+		if retryAuth {
+			continue
+		}
+		if e == nil {
+			c.rememberProtocol(address, version)
+		}
+		return w, r, e
+	}
+	return nil, nil, fmt.Errorf("peer operation HTTP status %d", http.StatusUnauthorized)
+}
+
+func (c *Client) commandForGroupAsyncVersion(ctx context.Context, address string, group uint64, body []byte, version uint8, canFallback bool) (wait func(context.Context) ([]byte, error), refusal []byte, err error, retryAuth bool) {
 	cleartext := c.config.AllowInsecure && c.config.TLS == nil
 	if err := validateAddress(address, false, cleartext); err != nil {
-		return nil, nil, fmt.Errorf("%w: %w", ErrUnsent, err)
+		return nil, nil, fmt.Errorf("%w: %w", ErrUnsent, err), false
 	}
 	var prefix [8]byte
 	binary.BigEndian.PutUint64(prefix[:], group)
 	maxBody := c.config.MaxBodyBytes
 	if int64(len(prefix)) > maxBody || int64(len(body)) > maxBody-int64(len(prefix)) {
-		return nil, nil, fmt.Errorf("%w: %w", ErrUnsent, ErrTooLarge)
+		return nil, nil, fmt.Errorf("%w: %w", ErrUnsent, ErrTooLarge), false
 	}
 	scheme := "https"
 	if cleartext {
@@ -172,10 +229,10 @@ func (c *Client) CommandForGroupAsync(ctx context.Context, address string, group
 		stop()
 		acceptCancel()
 	}
-	abandon := func(err error) (func(context.Context) ([]byte, error), []byte, error) {
+	abandon := func(err error) (func(context.Context) ([]byte, error), []byte, error, bool) {
 		stopAccept()
 		cancel()
-		return nil, nil, err
+		return nil, nil, err, false
 	}
 	req, err := http.NewRequestWithContext(streamCtx, http.MethodPost, target.String(), command)
 	if err != nil {
@@ -184,7 +241,7 @@ func (c *Client) CommandForGroupAsync(ctx context.Context, address string, group
 	req.ContentLength = int64(len(prefix) + len(body))
 	req.GetBody = nil
 	req.Header.Set("Content-Type", "application/octet-stream")
-	auth, err := c.auth.signRequestParts(req, prefix[:], body)
+	auth, err := c.auth.signRequestPartsForVersion(req, prefix[:], body, version)
 	if err != nil {
 		return abandon(fmt.Errorf("%w: %w", ErrUnsent, err))
 	}
@@ -200,6 +257,11 @@ func (c *Client) CommandForGroupAsync(ctx context.Context, address string, group
 	if response.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
 		response.Body.Close()
+		if response.StatusCode == http.StatusUnauthorized && canFallback {
+			stopAccept()
+			cancel()
+			return nil, nil, nil, true
+		}
 		switch response.StatusCode {
 		case http.StatusTooManyRequests:
 			err = fmt.Errorf("%w: peer operation HTTP status %d", ErrUnsent, response.StatusCode)
@@ -238,9 +300,9 @@ func (c *Client) CommandForGroupAsync(ctx context.Context, address string, group
 		defer cancel()
 		frame, err := readFrame()
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, err, false
 		}
-		return nil, frame, nil
+		return nil, frame, nil, false
 	case asyncAccepted:
 		stopAccept()
 		var once sync.Once
@@ -256,7 +318,7 @@ func (c *Client) CommandForGroupAsync(ctx context.Context, address string, group
 				}
 			})
 			return frame, waitErr
-		}, nil, nil
+		}, nil, nil, false
 	default:
 		response.Body.Close()
 		return abandon(fmt.Errorf("invalid streamed command tag %d", tag[0]))
@@ -275,6 +337,12 @@ func (c *Client) Membership(ctx context.Context, address string, body []byte) ([
 	return c.request(ctx, c.rpc, address, membershipPath, body)
 }
 
+// Status queries a peer's live node status payload (version, protocol range,
+// readiness, drain state).
+func (c *Client) Status(ctx context.Context, address string) ([]byte, error) {
+	return c.request(ctx, c.rpc, address, statusPath, nil)
+}
+
 func (c *Client) Close() {
 	c.rpc.CloseIdleConnections()
 	c.raft.CloseIdleConnections()
@@ -288,22 +356,40 @@ func (c *Client) request(ctx context.Context, client *http.Client, address, path
 }
 
 func (c *Client) requestWithPrefix(ctx context.Context, client *http.Client, address, path string, prefix, data []byte) ([]byte, error) {
+	candidates := c.protocolCandidates(address)
+	for i, version := range candidates {
+		body, err, retryAuth := c.requestWithPrefixVersion(ctx, client, address, path, prefix, data, version, i+1 < len(candidates))
+		if retryAuth {
+			continue
+		}
+		if err == nil {
+			c.rememberProtocol(address, version)
+		}
+		return body, err
+	}
+	return nil, fmt.Errorf("peer operation HTTP status %d", http.StatusUnauthorized)
+}
+
+func (c *Client) requestWithPrefixVersion(ctx context.Context, client *http.Client, address, path string, prefix, data []byte, version uint8, canFallback bool) ([]byte, error, bool) {
 	cleartext := c.config.AllowInsecure && c.config.TLS == nil
 	if err := validateAddress(address, false, cleartext); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrUnsent, err)
+		return nil, fmt.Errorf("%w: %w", ErrUnsent, err), false
 	}
 	maxBody := c.config.MaxBodyBytes
 	maxReply := maxBody // a wait reply is an assignment page, larger than its request
 	switch path {
 	case waitPath:
 		maxBody = min(maxBody, maxWaitBodyBytes)
+	case statusPath:
+		maxBody = min(maxBody, maxStatusBodyBytes)
+		maxReply = maxBody
 	case snapshotPath:
 		maxBody = min(maxBody, maxSnapshotBodyBytes)
 		maxReply = maxBody
 	}
 	prefixBytes, dataBytes := int64(len(prefix)), int64(len(data))
 	if prefixBytes > maxBody || dataBytes > maxBody-prefixBytes {
-		return nil, fmt.Errorf("%w: %w", ErrUnsent, ErrTooLarge)
+		return nil, fmt.Errorf("%w: %w", ErrUnsent, ErrTooLarge), false
 	}
 	scheme := "https"
 	if cleartext {
@@ -320,7 +406,7 @@ func (c *Client) requestWithPrefix(ctx context.Context, client *http.Client, add
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.String(), reader)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrUnsent, err)
+		return nil, fmt.Errorf("%w: %w", ErrUnsent, err), false
 	}
 	if len(prefix) != 0 {
 		req.ContentLength = prefixBytes + dataBytes
@@ -328,9 +414,9 @@ func (c *Client) requestWithPrefix(ctx context.Context, client *http.Client, add
 	// Leave replay decisions to the shard caller, which knows command identity.
 	req.GetBody = nil
 	req.Header.Set("Content-Type", "application/octet-stream")
-	auth, err := c.auth.signRequestParts(req, prefix, data)
+	auth, err := c.auth.signRequestPartsForVersion(req, prefix, data, version)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrUnsent, err)
+		return nil, fmt.Errorf("%w: %w", ErrUnsent, err), false
 	}
 
 	var connected atomic.Bool
@@ -338,30 +424,33 @@ func (c *Client) requestWithPrefix(ctx context.Context, client *http.Client, add
 	response, err := client.Do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
 	if err != nil {
 		if !connected.Load() {
-			return nil, fmt.Errorf("%w: %w", ErrUnsent, err)
+			return nil, fmt.Errorf("%w: %w", ErrUnsent, err), false
 		}
-		return nil, err
+		return nil, err, false
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
+		if response.StatusCode == http.StatusUnauthorized && canFallback {
+			return nil, nil, true
+		}
 		if response.StatusCode == http.StatusTooManyRequests {
 			// Admission refuses before the peer runs anything.
-			return nil, fmt.Errorf("%w: peer operation HTTP status %d", ErrUnsent, response.StatusCode)
+			return nil, fmt.Errorf("%w: peer operation HTTP status %d", ErrUnsent, response.StatusCode), false
 		}
-		return nil, fmt.Errorf("peer operation HTTP status %d", response.StatusCode)
+		return nil, fmt.Errorf("peer operation HTTP status %d", response.StatusCode), false
 	}
 	body, err := readPeerResponseBody(response, maxReply)
 	if err != nil {
-		return nil, err
+		return nil, err, false
 	}
 	if int64(len(body)) > maxReply {
-		return nil, ErrTooLarge
+		return nil, ErrTooLarge, false
 	}
 	if err := c.auth.verifyResponse(response.Header, path, auth, body); err != nil {
-		return nil, err
+		return nil, err, false
 	}
-	return body, nil
+	return body, nil, false
 }
 
 func readPeerResponseBody(response *http.Response, limit int64) ([]byte, error) {

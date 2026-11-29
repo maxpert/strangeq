@@ -5,8 +5,11 @@
 // This is the fidelity referee. One set of amqp091-go assertions runs against whichever broker AMQP_TARGET selects, so both are held
 // to byte-identical wire expectations:
 //
-//	# embedded StrangeQ (default):
+//	# embedded StrangeQ legacy engine (default):
 //	go test -tags=conformance -run TestConformance . -v
+//	# embedded StrangeQ unified Raft engine:
+//	AMQP_TARGET=strangeq-raft go test -tags=conformance -run TestConformance . -v
+//	# (or AMQP_ENGINE=raft go test -tags=conformance -run TestConformance . -v)
 //	# real RabbitMQ 4.x in docker on localhost:5672:
 //	AMQP_TARGET=rabbitmq go test -tags=conformance -run TestConformance . -v
 //
@@ -23,6 +26,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"sync/atomic"
 	"testing"
@@ -33,6 +37,9 @@ import (
 
 	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/interfaces"
+	"github.com/maxpert/amqp-go/internal/cluster"
+	"github.com/maxpert/amqp-go/internal/clusterqueue"
+	"github.com/maxpert/amqp-go/internal/clusterraft"
 	"github.com/maxpert/amqp-go/server"
 	"github.com/maxpert/amqp-go/storage"
 )
@@ -71,8 +78,14 @@ const (
 // ----------------------------------------------------------------------------
 
 func confTarget() string {
-	if os.Getenv("AMQP_TARGET") == "rabbitmq" {
+	switch os.Getenv("AMQP_TARGET") {
+	case "rabbitmq":
 		return "rabbitmq"
+	case "strangeq-raft":
+		return "strangeq-raft"
+	}
+	if os.Getenv("AMQP_ENGINE") == "raft" {
+		return "strangeq-raft"
 	}
 	return "strangeq"
 }
@@ -125,9 +138,10 @@ type confBroker struct {
 	storeDir string
 
 	// embedded-only
-	srv *server.Server
-	st  interfaces.Storage
-	cfg *config.AMQPConfig
+	srv         *server.Server
+	st          interfaces.Storage
+	clusterNode *cluster.Node
+	cfg         *config.AMQPConfig
 }
 
 // newConfBroker builds a plain dual-target broker (alarms disabled).
@@ -152,15 +166,58 @@ func newConfBrokerCfg(t *testing.T, mutate func(*config.AMQPConfig)) *confBroker
 	b.cfg.Network.Address = "127.0.0.1:0" // OS-assigned free port
 	b.cfg.Storage.Path = b.storeDir
 	b.cfg.Storage.Durability = interfaces.DurabilityBarrier // strict durability for the round-trip case
+	if b.target == "strangeq-raft" {
+		b.cfg.Cluster.Local = true
+		b.cfg.Cluster.Shards = 1
+	}
 	if mutate != nil {
 		mutate(b.cfg)
 	}
+	t.Cleanup(b.cleanup)
 	b.startEmbedded()
 	return b
 }
 
 func (b *confBroker) startEmbedded() {
 	t := b.t
+	if b.target == "strangeq-raft" {
+		clusterraft.SetFullFlushSync(b.cfg.Durability() == interfaces.DurabilityFlush)
+		hotPayloads := clusterqueue.NewShardedHotPayloadCache()
+		shards := b.cfg.Cluster.Shards
+		if shards == 0 {
+			shards = 1
+		}
+		opts := cluster.Config{
+			Directory:         filepath.Join(b.cfg.Storage.Path, "cluster"),
+			Shards:            shards,
+			ProcessDurability: b.cfg.Durability() == interfaces.DurabilityProcess,
+			JournalQuotaBytes: b.cfg.Cluster.JournalQuota(),
+			NewMachine: func(shard uint64) clusterraft.Machine {
+				return server.NewClusterHotPayloadMachine(hotPayloads.ForShard(shard))
+			},
+			ExpiryCommand: func(now time.Time) []byte {
+				request, _ := clusterqueue.EncodeCommand(clusterqueue.QueueCommand{Kind: clusterqueue.ExpireSessions, Deadline: now.UnixNano()})
+				return request
+			},
+		}
+		node, err := cluster.OpenLocal(opts)
+		require.NoError(t, err, "open local cluster at %s", opts.Directory)
+		b.clusterNode = node
+		require.Eventually(t, func() bool {
+			return node.Ready() == nil
+		}, 15*time.Second, 20*time.Millisecond, "local cluster node did not become ready")
+
+		srv, err := server.NewServerBuilder().
+			WithConfig(b.cfg).
+			WithUnifiedBroker(server.NewClusterBroker(node)).
+			Build()
+		require.NoError(t, err, "build embedded raft server")
+		b.srv = srv
+		waitForListening(t, srv)
+		b.uri = fmt.Sprintf("amqp://guest:guest@%s/", srv.Listener.Addr().String())
+		return
+	}
+
 	st, err := storage.NewStorageEngineWithConfig(b.cfg.Storage.Path, b.cfg.GetEngine())
 	require.NoError(t, err, "open storage at %s", b.cfg.Storage.Path)
 	b.st = st
@@ -178,11 +235,19 @@ func (b *confBroker) restart() {
 	if b.target == "rabbitmq" {
 		return
 	}
-	testShutdownServer(b.t, b.srv)
+	if b.srv != nil {
+		testShutdownServer(b.t, b.srv)
+		b.srv = nil
+	}
+	if b.clusterNode != nil {
+		require.NoError(b.t, b.clusterNode.Close(), "close local cluster before reopen")
+		b.clusterNode = nil
+	}
 	if c, ok := b.st.(interface{ Close() error }); ok {
 		require.NoError(b.t, c.Close(), "close storage before reopen")
+		b.st = nil
 	}
-	// Fresh config sharing the same storage path; recovery runs in Build().
+	// Fresh config sharing the same storage path; recovery runs in Build() / OpenLocal().
 	b.cfg.Network.Address = "127.0.0.1:0"
 	b.startEmbedded()
 }
@@ -193,9 +258,15 @@ func (b *confBroker) cleanup() {
 	}
 	if b.srv != nil {
 		testShutdownServer(b.t, b.srv)
+		b.srv = nil
+	}
+	if b.clusterNode != nil {
+		_ = b.clusterNode.Close()
+		b.clusterNode = nil
 	}
 	if c, ok := b.st.(interface{ Close() error }); ok {
 		_ = c.Close()
+		b.st = nil
 	}
 }
 

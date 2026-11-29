@@ -588,6 +588,7 @@ func (b *ClusterBroker) publishMessageDepth(exchange, key string, message *proto
 	var stale []clusterTarget
 	var gated string
 	published := 0
+	maxLenExceeded := false
 	for _, target := range targets {
 		result, err := b.publishRecordWaiting(wait, target, record, len(header)+len(message.Body), pub)
 		if err == nil {
@@ -597,7 +598,7 @@ func (b *ClusterBroker) publishMessageDepth(exchange, key string, message *proto
 		case errors.Is(err, clusterqueue.ErrQueueNotFound), errors.Is(err, clusterqueue.ErrQueueIncarnation):
 			stale = append(stale, target)
 		case errors.Is(err, clusterqueue.ErrMaxLength):
-			return "", broker.ErrMaxLengthExceeded
+			maxLenExceeded = true
 		case err != nil:
 			return "", err
 		default:
@@ -612,6 +613,9 @@ func (b *ClusterBroker) publishMessageDepth(exchange, key string, message *proto
 		pruneCtx, pruneCancel := clusterContext()
 		defer pruneCancel()
 		_, _ = b.exchange(pruneCtx, exchange, clusterExchangeCommand{Kind: exchangePrune, Prune: stale})
+	}
+	if maxLenExceeded {
+		return gated, broker.ErrMaxLengthExceeded
 	}
 	if published == 0 && message.Mandatory {
 		return "", broker.ErrNoRoute

@@ -56,6 +56,8 @@ type Config struct {
 	ExperimentalRaftJournalDualStream       bool
 	ExperimentalJournalBodyCompression      bool
 	ExperimentalJournalSmallBodyCompression bool
+	MinProtocolVersion                      uint8
+	MaxProtocolVersion                      uint8
 	TLS                                     *tls.Config
 	NewMachine                              func(uint64) clusterraft.Machine
 	ExpiryCommand                           func(time.Time) []byte
@@ -91,7 +93,8 @@ type Node struct {
 	closeOnce              sync.Once
 	closeErr               error
 	snapshotsStreamed      atomic.Int64
-	steppingDown           atomic.Bool // a hand-off sweep is running
+	steppingDown           atomic.Bool  // a hand-off sweep is running
+	drainState             atomic.Int32 // 0=active, 1=draining, 2=drained
 	// Test seams. openTransfer replaces the group's snapshot transfer and
 	// observeSend sees each send outcome that is reported to Raft.
 	openTransfer func(group uint64, token []byte) (snapshotSource, error)

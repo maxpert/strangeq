@@ -13,24 +13,29 @@ import (
 )
 
 const (
-	headerMAC     = "X-Strangeq-Mac"
-	headerTime    = "X-Strangeq-Time"
-	headerNonce   = "X-Strangeq-Nonce"
-	headerDigest  = "X-Strangeq-Digest"
-	freshness     = 15
-	nonceBuckets  = 2*freshness + 1
-	maxRemembered = 1 << 20
+	headerMAC      = "X-Strangeq-Mac"
+	headerTime     = "X-Strangeq-Time"
+	headerNonce    = "X-Strangeq-Nonce"
+	headerDigest   = "X-Strangeq-Digest"
+	headerProtocol = "X-Strangeq-Protocol"
+	freshness      = 15
+	nonceBuckets   = 2*freshness + 1
+	maxRemembered  = 1 << 20
 )
 
 type authenticator struct {
-	cluster string
-	key     []byte
+	cluster         string
+	protocolVersion uint8
+	minVersion      uint8
+	maxVersion      uint8
+	keys            [][]byte // derived keys indexed by version - minVersion
 }
 
 type credentials struct {
 	timestamp string
 	nonce     string
 	digest    string
+	protocol  uint8
 }
 
 func bodyDigest(body []byte) string {
@@ -38,8 +43,16 @@ func bodyDigest(body []byte) string {
 	return hex.EncodeToString(digest[:])
 }
 
+func (a authenticator) keyFor(version uint8) []byte {
+	if version < a.minVersion || version > a.maxVersion {
+		return nil
+	}
+	return a.keys[int(version)-int(a.minVersion)]
+}
+
 func (a authenticator) mac(label, path string, auth credentials) []byte {
-	sum := hmac.New(sha256.New, a.key)
+	key := a.keyFor(auth.protocol)
+	sum := hmac.New(sha256.New, key)
 	for _, field := range []string{label, a.cluster, path, auth.timestamp, auth.nonce, auth.digest} {
 		_, _ = sum.Write([]byte(field))
 		_, _ = sum.Write([]byte("\n"))
@@ -52,6 +65,13 @@ func (a authenticator) signRequest(req *http.Request, body []byte) (credentials,
 }
 
 func (a authenticator) signRequestParts(req *http.Request, prefix, body []byte) (credentials, error) {
+	return a.signRequestPartsForVersion(req, prefix, body, a.protocolVersion)
+}
+
+func (a authenticator) signRequestPartsForVersion(req *http.Request, prefix, body []byte, version uint8) (credentials, error) {
+	if a.keyFor(version) == nil {
+		return credentials{}, errors.New("unsupported peer protocol version")
+	}
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return credentials{}, err
@@ -60,10 +80,12 @@ func (a authenticator) signRequestParts(req *http.Request, prefix, body []byte) 
 		timestamp: strconv.FormatInt(time.Now().Unix(), 10),
 		nonce:     hex.EncodeToString(nonce[:]),
 		digest:    bodyPartsDigest(prefix, body),
+		protocol:  version,
 	}
 	req.Header.Set(headerTime, auth.timestamp)
 	req.Header.Set(headerNonce, auth.nonce)
 	req.Header.Set(headerDigest, auth.digest)
+	req.Header.Set(headerProtocol, strconv.FormatUint(uint64(version), 10))
 	req.Header.Set(headerMAC, hex.EncodeToString(a.mac("request", req.URL.Path, auth)))
 	return auth, nil
 }
@@ -81,8 +103,37 @@ func (a authenticator) verifyRequest(req *http.Request, cache *replayCache) (cre
 	var nonce [16]byte
 	var digest, signature [sha256.Size]byte
 	if !decodeHex(nonce[:], auth.nonce) || !decodeHex(digest[:], auth.digest) ||
-		!decodeHex(signature[:], req.Header.Get(headerMAC)) ||
-		!hmac.Equal(signature[:], a.mac("request", req.URL.Path, auth)) {
+		!decodeHex(signature[:], req.Header.Get(headerMAC)) {
+		return credentials{}, false
+	}
+	matched := false
+	if rawProto := req.Header.Get(headerProtocol); rawProto != "" {
+		v, err := strconv.ParseUint(rawProto, 10, 8)
+		if err != nil || uint8(v) < a.minVersion || uint8(v) > a.maxVersion {
+			return credentials{}, false
+		}
+		auth.protocol = uint8(v)
+		matched = hmac.Equal(signature[:], a.mac("request", req.URL.Path, auth))
+	} else {
+		// Backward compatibility for peers that do not send X-Strangeq-Protocol:
+		// check the preferred version first, then any other accepted version.
+		auth.protocol = a.protocolVersion
+		if hmac.Equal(signature[:], a.mac("request", req.URL.Path, auth)) {
+			matched = true
+		} else {
+			for v := int(a.minVersion); v <= int(a.maxVersion); v++ {
+				if uint8(v) == a.protocolVersion {
+					continue
+				}
+				auth.protocol = uint8(v)
+				if hmac.Equal(signature[:], a.mac("request", req.URL.Path, auth)) {
+					matched = true
+					break
+				}
+			}
+		}
+	}
+	if !matched {
 		return credentials{}, false
 	}
 	return auth, cache.remember(nonce, second, now)
@@ -127,6 +178,9 @@ func (a authenticator) verifyResponse(header http.Header, path string, auth cred
 }
 
 func (a authenticator) verifyResponseDigest(header http.Header, path string, auth credentials, digest string) error {
+	if a.keyFor(auth.protocol) == nil {
+		return errors.New("invalid peer response authentication")
+	}
 	auth.digest = digest
 	var sig [sha256.Size]byte
 	if !decodeHex(sig[:], header.Get(headerMAC)) || !hmac.Equal(sig[:], a.mac("response", path, auth)) {

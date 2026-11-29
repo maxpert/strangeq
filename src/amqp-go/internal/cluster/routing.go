@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/maxpert/amqp-go/internal/clusterproposal"
@@ -78,17 +80,72 @@ func (n *Node) QueryShard(ctx context.Context, id uint64, data []byte) ([]byte, 
 
 func (n *Node) dataShard(id uint64) bool { return id != catalogID && n.validGroup(id) }
 
+const maxSubmitShardWorkers = 16
+
 func (n *Node) SubmitEachShard(ctx context.Context, data []byte) ([][]byte, error) {
 	if err := n.Ready(); err != nil {
 		return nil, err
 	}
-	out := make([][]byte, 0, n.cfg.Shards)
-	for id := uint64(1); id <= n.cfg.Shards; id++ {
-		response, err := n.submit(ctx, id, data)
+	return submitEachShard(ctx, n.cfg.Shards, func(ctx context.Context, id uint64) ([]byte, error) {
+		return n.submit(ctx, id, data)
+	})
+}
+
+func submitEachShard(ctx context.Context, shards uint64, submit func(context.Context, uint64) ([]byte, error)) ([][]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if shards == 0 {
+		return nil, nil
+	}
+	if shards == 1 {
+		response, err := submit(ctx, 1)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, response)
+		return [][]byte{response}, nil
+	}
+	out := make([][]byte, shards)
+	workers := min(int(shards), maxSubmitShardWorkers)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		next     atomic.Uint64
+		firstErr error
+		errOnce  sync.Once
+		wg       sync.WaitGroup
+	)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				if runCtx.Err() != nil {
+					return
+				}
+				id := next.Add(1)
+				if id > shards {
+					return
+				}
+				response, err := submit(runCtx, id)
+				if err != nil {
+					errOnce.Do(func() {
+						firstErr = err
+						cancel()
+					})
+					return
+				}
+				out[id-1] = response
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
