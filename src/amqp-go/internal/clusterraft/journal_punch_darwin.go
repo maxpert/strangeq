@@ -79,31 +79,10 @@ func journalAllocatedBytes(f *os.File) (int64, error) {
 	return min(st.Size, st.Blocks*512), nil
 }
 
-// syncPunchedFile makes the deallocation durable. It uses F_BARRIERFSYNC like
-// syncJournalFile, falls back to F_FULLFSYNC when the device rejects the
-// barrier, and to fsync when neither is supported.
+// syncPunchedFile makes the deallocation durable. It uses F_BARRIERFSYNC
+// (ignoring fullFlushSync, since losing a space-reclamation punch on power cut
+// cannot lose committed data), falls back to F_FULLFSYNC when the device
+// rejects the barrier, and to fsync when neither is supported.
 func syncPunchedFile(f *os.File) error {
-	conn, err := f.SyscallConn()
-	if err != nil {
-		return err
-	}
-	var syncErr error
-	err = conn.Control(func(fd uintptr) {
-		syncErr = journalFcntlRetry(fd, unix.F_BARRIERFSYNC)
-		if journalSyncUnsupported(syncErr) {
-			syncErr = journalFcntlRetry(fd, unix.F_FULLFSYNC)
-		}
-		if errors.Is(syncErr, unix.ENOTSUP) {
-			for {
-				syncErr = journalFsync(int(fd))
-				if !errors.Is(syncErr, unix.EINTR) {
-					break
-				}
-			}
-		}
-	})
-	if err != nil {
-		return err
-	}
-	return syncErr
+	return syncDarwinFile(f, false)
 }

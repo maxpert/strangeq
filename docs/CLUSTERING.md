@@ -327,8 +327,10 @@ Operational limits:
 - `--unsafe-recovery` isn't available in cluster mode.
 
 The [management API](MANAGEMENT.md#cluster-administration) runs on every broker and
-shows nodes and Raft groups, read-only. There are no Raft or replication metrics in
-Prometheus yet.
+shows nodes and Raft groups, read-only. When telemetry is enabled, Prometheus exports
+27 `amqp_cluster_*` metrics covering the node journal, Raft leadership, entry cache, and
+queue-machine deliveries (see [METRICS.md](METRICS.md#cluster--raft-journal-amqp_cluster_)),
+and `amqp_disk_usage_bytes` refreshes every 5s.
 The [three-node demo](../src/amqp-go/examples/cluster-demo/README.md) starts a local
 cluster you can stop and start from the browser.
 

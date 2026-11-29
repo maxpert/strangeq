@@ -1,48 +1,55 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"log"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 )
 
 const (
-	amqpURL = "amqp://guest:guest@localhost:5672/"
+	//nolint:gosec // Default local test broker URL for crash recovery testing.
+	defaultAMQPURL = "amqp://guest:guest@localhost:5672/"
+	messagePrefix  = "crash test message "
+	confirmTimeout = 30 * time.Second
+	consumeTimeout = 10 * time.Second
+	drainTimeout   = 250 * time.Millisecond
 )
 
 func main() {
-	// Define subcommands
 	publishCmd := flag.NewFlagSet("publish", flag.ExitOnError)
 	publishCount := publishCmd.Int("count", 1000, "number of messages to publish")
 	publishQueue := publishCmd.String("queue", "crash_test_queue", "queue name")
-	publishURL := publishCmd.String("url", amqpURL, "AMQP URL of the broker")
+	publishURL := publishCmd.String("url", defaultAMQPURL, "AMQP URL of the broker")
 
 	verifyCmd := flag.NewFlagSet("verify", flag.ExitOnError)
 	verifyCount := verifyCmd.Int("count", 1000, "expected number of messages")
 	verifyQueue := verifyCmd.String("queue", "crash_test_queue", "queue name")
-	verifyURL := verifyCmd.String("url", amqpURL, "AMQP URL of the broker")
+	verifyURL := verifyCmd.String("url", defaultAMQPURL, "AMQP URL of the broker")
 
 	if len(os.Args) < 2 {
-		fmt.Println("Usage: crash_test_tool [publish|verify] [options]")
-		fmt.Println("\nPublish messages:")
-		fmt.Println("  crash_test_tool publish --count 1000 --queue test_queue [--url amqp://guest:guest@127.0.0.1:5672/]")
-		fmt.Println("\nVerify recovery:")
-		fmt.Println("  crash_test_tool verify --count 1000 --queue test_queue [--url amqp://guest:guest@127.0.0.1:5672/]")
+		printUsage()
 		os.Exit(1)
 	}
 
 	switch os.Args[1] {
 	case "publish":
-		publishCmd.Parse(os.Args[2:])
+		if err := publishCmd.Parse(os.Args[2:]); err != nil {
+			os.Exit(2)
+		}
 		if err := publishMessages(*publishURL, *publishCount, *publishQueue); err != nil {
 			log.Fatalf("Publish failed: %v", err)
 		}
 	case "verify":
-		verifyCmd.Parse(os.Args[2:])
+		if err := verifyCmd.Parse(os.Args[2:]); err != nil {
+			os.Exit(2)
+		}
 		if err := verifyRecovery(*verifyURL, *verifyCount, *verifyQueue); err != nil {
 			log.Fatalf("Verify failed: %v", err)
 		}
@@ -53,25 +60,37 @@ func main() {
 	}
 }
 
+func printUsage() {
+	fmt.Println("Usage: crash_test_tool [publish|verify] [options]")
+	fmt.Println("\nPublish messages:")
+	fmt.Println("  crash_test_tool publish --count 1000 --queue test_queue [--url amqp://guest:guest@127.0.0.1:5672/]")
+	fmt.Println("\nVerify recovery:")
+	fmt.Println("  crash_test_tool verify --count 1000 --queue test_queue [--url amqp://guest:guest@127.0.0.1:5672/]")
+}
+
 func publishMessages(amqpURL string, count int, queueName string) error {
-	// Connect to AMQP server
+	if count < 0 {
+		return fmt.Errorf("count must be >= 0, got %d", count)
+	}
+
 	conn, err := amqp.Dial(amqpURL)
 	if err != nil {
 		return fmt.Errorf("failed to connect: %w", err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	ch, err := conn.Channel()
 	if err != nil {
 		return fmt.Errorf("failed to open channel: %w", err)
 	}
-	defer ch.Close()
+	defer func() { _ = ch.Close() }()
 
-	// Publisher confirms are implemented but this tool uses a simple delay
-	// for crash testing; confirms would add complexity without benefit here
-	fmt.Println("Using delay to allow TCP buffers to flush before crash")
+	if err := ch.Confirm(false); err != nil {
+		return fmt.Errorf("failed to enable publisher confirms: %w", err)
+	}
+	confirms := ch.NotifyPublish(make(chan amqp.Confirmation, 1024))
+	fmt.Println("Publisher confirms enabled; awaiting broker confirmation for all messages")
 
-	// Declare queue
 	_, err = ch.QueueDeclare(
 		queueName, // name
 		true,      // durable
@@ -84,17 +103,25 @@ func publishMessages(amqpURL string, count int, queueName string) error {
 		return fmt.Errorf("failed to declare queue: %w", err)
 	}
 
-	// Publish messages
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	confirmErrCh := make(chan error, 1)
+	go func() {
+		confirmErrCh <- awaitConfirms(ctx, confirms, count)
+	}()
+
 	start := time.Now()
 	for i := 1; i <= count; i++ {
-		body := fmt.Sprintf("crash test message %d", i)
-		err = ch.Publish(
+		body := fmt.Sprintf("%s%d", messagePrefix, i)
+		err = ch.PublishWithContext(
+			ctx,
 			"",        // exchange
 			queueName, // routing key
 			false,     // mandatory
 			false,     // immediate
 			amqp.Publishing{
-				DeliveryMode: 2, // persistent (durable)
+				DeliveryMode: amqp.Persistent,
 				ContentType:  "text/plain",
 				Body:         []byte(body),
 			},
@@ -103,48 +130,68 @@ func publishMessages(amqpURL string, count int, queueName string) error {
 			return fmt.Errorf("failed to publish message %d: %w", i, err)
 		}
 
-		// Progress indicator
 		if i%1000 == 0 || i == count {
 			elapsed := time.Since(start)
-			rate := float64(i) / elapsed.Seconds()
+			rate := float64(i) / maxFloat(elapsed.Seconds(), 1e-9)
 			fmt.Printf("\rPublishing %d/%d messages (%.0f msg/s)...", i, count, rate)
 		}
 	}
-	fmt.Println()
+	if count > 0 {
+		fmt.Println()
+	}
+
+	if err := <-confirmErrCh; err != nil {
+		return err
+	}
 
 	elapsed := time.Since(start)
-	rate := float64(count) / elapsed.Seconds()
-	fmt.Printf("OK: published %d durable messages in %v (%.0f msg/s)\n", count, elapsed, rate)
-
-	// Without confirms, sleep to allow TCP buffers to flush
-	// This makes it "probable" (not guaranteed) that messages reach server
-	// Per rabbitmq/amqp091-go docs: calling conn.Close() (via defer) helps ensure delivery
-	sleepDuration := 2 * time.Second
-	if count > 10000 {
-		sleepDuration = 5 * time.Second
-	}
-	fmt.Printf("Sleeping %v to allow buffers to flush...\n", sleepDuration)
-	time.Sleep(sleepDuration)
+	rate := float64(count) / maxFloat(elapsed.Seconds(), 1e-9)
+	fmt.Printf("OK: published and confirmed %d durable messages in %v (%.0f msg/s)\n", count, elapsed, rate)
 
 	return nil
 }
 
+func awaitConfirms(ctx context.Context, confirms <-chan amqp.Confirmation, expected int) error {
+	timer := time.NewTimer(confirmTimeout)
+	defer timer.Stop()
+
+	for confirmed := 0; confirmed < expected; confirmed++ {
+		resetTimer(timer, confirmTimeout)
+
+		select {
+		case c, ok := <-confirms:
+			if !ok {
+				return fmt.Errorf("confirm channel closed after %d/%d confirmations", confirmed, expected)
+			}
+			if !c.Ack {
+				return fmt.Errorf("broker nacked message (delivery tag %d)", c.DeliveryTag)
+			}
+		case <-timer.C:
+			return fmt.Errorf("timed out waiting for publisher confirm (%d/%d confirmed)", confirmed, expected)
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
 func verifyRecovery(amqpURL string, expectedCount int, queueName string) error {
-	// Connect to AMQP server
+	if expectedCount < 0 {
+		return fmt.Errorf("expected count must be >= 0, got %d", expectedCount)
+	}
+
 	conn, err := amqp.Dial(amqpURL)
 	if err != nil {
 		return fmt.Errorf("failed to connect: %w", err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	ch, err := conn.Channel()
 	if err != nil {
 		return fmt.Errorf("failed to open channel: %w", err)
 	}
-	defer ch.Close()
+	defer func() { _ = ch.Close() }()
 
-	// Redeclare queue (idempotent - will succeed if queue already exists)
-	// This ensures the queue exists before we try to consume from it
 	_, err = ch.QueueDeclare(
 		queueName, // name
 		true,      // durable
@@ -157,9 +204,8 @@ func verifyRecovery(amqpURL string, expectedCount int, queueName string) error {
 		return fmt.Errorf("failed to declare queue: %w", err)
 	}
 
-	fmt.Printf("Checking recovery by consuming messages...\n")
+	fmt.Printf("Checking recovery by consuming all %d expected messages...\n", expectedCount)
 
-	// Consume messages to verify they're readable
 	msgs, err := ch.Consume(
 		queueName, // queue
 		"",        // consumer
@@ -173,46 +219,153 @@ func verifyRecovery(amqpURL string, expectedCount int, queueName string) error {
 		return fmt.Errorf("failed to start consuming: %w", err)
 	}
 
-	// Read a sample of messages to verify integrity
-	sampleSize := min(100, expectedCount)
 	start := time.Now()
-
-	for i := 0; i < sampleSize; i++ {
-		select {
-		case msg, ok := <-msgs:
-			if !ok {
-				return fmt.Errorf("channel closed after %d messages", i)
-			}
-
-			// The redelivered flag is not set on messages recovered from disk, so only
-			// readability and ack are checked here.
-
-			// Acknowledge message
-			if err := msg.Ack(false); err != nil {
-				return fmt.Errorf("failed to ack message %d: %w", i+1, err)
-			}
-
-			// Progress indicator
-			if (i+1)%10 == 0 || i+1 == sampleSize {
-				fmt.Printf("\rVerified %d/%d sample messages...", i+1, sampleSize)
-			}
-
-		case <-time.After(5 * time.Second):
-			return fmt.Errorf("timeout waiting for message %d", i+1)
-		}
+	stats, err := consumeAndVerify(msgs, expectedCount)
+	if err != nil {
+		return err
 	}
-	fmt.Println()
 
+	missing, missingSamples := stats.collectMissing(expectedCount)
 	elapsed := time.Since(start)
-	fmt.Printf("OK: verified %d sample messages in %v\n", sampleSize, elapsed)
-	fmt.Printf("OK: recovery successful: messages can be consumed and acknowledged\n")
-	fmt.Printf("NOTE: Queue metadata persistence and Redelivered flag not yet implemented\n")
+	fmt.Printf("Verified summary: consumed=%d unique=%d expected=%d missing=%d duplicates=%d corrupted=%d in %v\n",
+		stats.consumed, stats.unique, expectedCount, missing, stats.duplicates, stats.corrupted, elapsed)
 
+	if missing > 0 || stats.duplicates > 0 || stats.corrupted > 0 || stats.consumed != expectedCount {
+		return fmt.Errorf(
+			"recovery verification mismatch: consumed=%d expected=%d missing=%d (samples=%v) duplicates=%d (samples=%v) corrupted=%d (samples=%v)",
+			stats.consumed, expectedCount, missing, missingSamples, stats.duplicates, stats.duplicateIDs, stats.corrupted, stats.corruptedSamples,
+		)
+	}
+
+	fmt.Printf("OK: recovery successful: all %d messages verified and acknowledged\n", expectedCount)
 	return nil
 }
 
-func min(a, b int) int {
-	if a < b {
+type recoveryStats struct {
+	seen             []int
+	duplicateIDs     []int
+	corruptedSamples []string
+	consumed         int
+	unique           int
+	duplicates       int
+	corrupted        int
+}
+
+func newRecoveryStats(expectedCount int) *recoveryStats {
+	return &recoveryStats{
+		seen: make([]int, expectedCount+1),
+	}
+}
+
+func (s *recoveryStats) record(body string, expectedCount int) {
+	s.consumed++
+	id, valid := parseMessageID(body, expectedCount)
+	if !valid {
+		s.corrupted++
+		if len(s.corruptedSamples) < 5 {
+			s.corruptedSamples = append(s.corruptedSamples, fmt.Sprintf("%q", body))
+		}
+		return
+	}
+
+	s.seen[id]++
+	if s.seen[id] == 1 {
+		s.unique++
+		return
+	}
+
+	s.duplicates++
+	if len(s.duplicateIDs) < 5 {
+		s.duplicateIDs = append(s.duplicateIDs, id)
+	}
+}
+
+func (s *recoveryStats) collectMissing(expectedCount int) (missing int, samples []int) {
+	for id := 1; id <= expectedCount; id++ {
+		if s.seen[id] == 0 {
+			missing++
+			if len(samples) < 10 {
+				samples = append(samples, id)
+			}
+		}
+	}
+	return missing, samples
+}
+
+func consumeAndVerify(msgs <-chan amqp.Delivery, expectedCount int) (*recoveryStats, error) {
+	stats := newRecoveryStats(expectedCount)
+	progressStep := 1000
+	if expectedCount <= 100 {
+		progressStep = 10
+	}
+
+	timer := time.NewTimer(consumeTimeout)
+	defer timer.Stop()
+
+	for {
+		wait := consumeTimeout
+		if stats.unique >= expectedCount {
+			wait = drainTimeout
+		}
+		resetTimer(timer, wait)
+
+		select {
+		case msg, ok := <-msgs:
+			if !ok {
+				if stats.unique < expectedCount {
+					return nil, fmt.Errorf("channel closed after %d/%d unique messages (%d total consumed)", stats.unique, expectedCount, stats.consumed)
+				}
+				if stats.consumed > 0 {
+					fmt.Println()
+				}
+				return stats, nil
+			}
+
+			stats.record(string(msg.Body), expectedCount)
+			if err := msg.Ack(false); err != nil {
+				return nil, fmt.Errorf("failed to ack message %d: %w", stats.consumed, err)
+			}
+
+			if stats.consumed%progressStep == 0 || (stats.unique == expectedCount && stats.consumed == expectedCount) {
+				fmt.Printf("\rVerified %d/%d unique messages (%d consumed)...", stats.unique, expectedCount, stats.consumed)
+			}
+
+		case <-timer.C:
+			if stats.consumed > 0 {
+				fmt.Println()
+			}
+			return stats, nil
+		}
+	}
+}
+
+func resetTimer(timer *time.Timer, d time.Duration) {
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	timer.Reset(d)
+}
+
+func parseMessageID(body string, expectedCount int) (int, bool) {
+	if !strings.HasPrefix(body, messagePrefix) {
+		return 0, false
+	}
+	rawID := strings.TrimPrefix(body, messagePrefix)
+	id, err := strconv.Atoi(rawID)
+	if err != nil || id < 1 || id > expectedCount {
+		return 0, false
+	}
+	if body != fmt.Sprintf("%s%d", messagePrefix, id) {
+		return 0, false
+	}
+	return id, true
+}
+
+func maxFloat(a, b float64) float64 {
+	if a > b {
 		return a
 	}
 	return b

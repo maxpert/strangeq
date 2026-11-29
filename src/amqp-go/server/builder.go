@@ -464,6 +464,12 @@ func (b *ServerBuilder) Build() (*Server, error) {
 
 	if clusterMode {
 		clusterBroker.cancelConsumers = server.notifyConsumersCancelled
+		// InitEntityCounters and SetEntityObserver are intentionally skipped in
+		// cluster mode: Build() runs before Raft shards are ready, and queue/
+		// exchange/binding mutations occur across peers via Raft so a local
+		// observer cannot stay authoritative. Reporting snapshot_coherent: true
+		// in cluster mode would require a replicated cross-shard entity counter
+		// snapshot coordinated with per-node connection/channel counters.
 		return server, nil
 	}
 

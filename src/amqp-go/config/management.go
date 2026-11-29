@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"net/netip"
+	"os"
 	"strings"
 
 	"golang.org/x/crypto/bcrypt"
@@ -128,6 +129,12 @@ func (c *AMQPConfig) validateManagement() error {
 		// a user is exactly the insecure default.
 		if m.TLS.CAFile != "" {
 			return fmt.Errorf("management.tls.ca_file (mutual TLS) is not supported: no certificate-to-identity mapping exists yet")
+		}
+		if _, err := os.Stat(m.TLS.CertFile); err != nil {
+			return fmt.Errorf("management.tls.cert_file: %w", err)
+		}
+		if _, err := os.Stat(m.TLS.KeyFile); err != nil {
+			return fmt.Errorf("management.tls.key_file: %w", err)
 		}
 	}
 

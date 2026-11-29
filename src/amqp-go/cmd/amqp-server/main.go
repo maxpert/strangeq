@@ -437,7 +437,11 @@ func main() {
 		// Attach it so Server.Shutdown stops the control plane before storage
 		// closes.
 		amqpServer.SetManagement(mgmtServer)
-		base := "http://" + mgmtServer.Addr().String()
+		scheme := "http://"
+		if cfg.Management.TLS.Enabled {
+			scheme = "https://"
+		}
+		base := scheme + mgmtServer.Addr().String()
 		fmt.Printf("Management API listening on %s\n", base)
 		fmt.Printf("  Version:  %s/api/strangeq/version\n", base)
 		fmt.Printf("  Overview: %s/api/overview\n", base)

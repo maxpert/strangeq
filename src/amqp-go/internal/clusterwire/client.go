@@ -52,12 +52,17 @@ func newRaftHTTPClient(cfg Config) *http.Client {
 
 // newOrderedHTTPClient gives streamed commands their own pool: each in-flight
 // command holds a connection until its commit, so a window of them must not
-// starve the ordinary command pool.
+// starve the ordinary command pool. Like newSnapshotHTTPClient, it leaves
+// http.Client.Timeout at 0 so wait(waitCtx) can outlive cfg.Timeout; waiting
+// for response headers before acceptance remains bounded by ResponseHeaderTimeout
+// and the submit context.
 func newOrderedHTTPClient(cfg Config) *http.Client {
 	client := newHTTPClient(cfg)
+	client.Timeout = 0
 	transport := client.Transport.(*http.Transport)
 	transport.MaxIdleConnsPerHost = asyncStreams
 	transport.MaxConnsPerHost = asyncStreams
+	transport.ResponseHeaderTimeout = cfg.Timeout
 	return client
 }
 
@@ -154,12 +159,21 @@ func (c *Client) CommandForGroupAsync(ctx context.Context, address string, group
 	target := url.URL{Scheme: scheme, Host: address, Path: commandAsyncPath}
 	command := newCommandBody(prefix[:], body)
 	defer command.Close()
-	// The caller's ctx governs only the phase before acceptance; after it the
-	// stream runs until its reply or its own timeout.
+	// The caller's ctx (bounded by c.config.Timeout) governs only the phase
+	// before acceptance; after it the stream runs until its reply or waitCtx.
+	acceptCtx := ctx
+	var acceptCancel context.CancelFunc = func() {}
+	if c.config.Timeout > 0 {
+		acceptCtx, acceptCancel = context.WithTimeout(ctx, c.config.Timeout)
+	}
 	streamCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	stop := context.AfterFunc(ctx, cancel)
-	abandon := func(err error) (func(context.Context) ([]byte, error), []byte, error) {
+	stop := context.AfterFunc(acceptCtx, cancel)
+	stopAccept := func() {
 		stop()
+		acceptCancel()
+	}
+	abandon := func(err error) (func(context.Context) ([]byte, error), []byte, error) {
+		stopAccept()
 		cancel()
 		return nil, nil, err
 	}
@@ -220,7 +234,7 @@ func (c *Client) CommandForGroupAsync(ctx context.Context, address string, group
 	}
 	switch tag[0] {
 	case asyncRefused:
-		defer stop()
+		defer stopAccept()
 		defer cancel()
 		frame, err := readFrame()
 		if err != nil {
@@ -228,7 +242,7 @@ func (c *Client) CommandForGroupAsync(ctx context.Context, address string, group
 		}
 		return nil, frame, nil
 	case asyncAccepted:
-		stop()
+		stopAccept()
 		var once sync.Once
 		var frame []byte
 		var waitErr error

@@ -41,6 +41,23 @@ var knownEnvSections = []string{
 	"cluster",
 }
 
+// knownManagementSubsections lists nested structs under ManagementConfig so
+// AMQP_MANAGEMENT_<SUB>_<KEY> maps to management.<sub>.<key>. Longest prefix
+// wins so "rate_limits" matches before any shorter name.
+var knownManagementSubsections = []string{
+	"rate_limits",
+	"ratelimits",
+	"definitions",
+	"session",
+	"limits",
+	"basic",
+	"async",
+	"audit",
+	"cors",
+	"tls",
+	"get",
+}
+
 // normalizeSection strips underscores from a section name.
 func normalizeSection(s string) string {
 	return strings.ReplaceAll(strings.ToLower(s), "_", "")
@@ -110,11 +127,22 @@ func envTransform(report *LoadReport) func(string, string) (string, any) {
 			if !strings.HasPrefix(lower, prefix) {
 				continue
 			}
-			rest := strings.ReplaceAll(lower[len(prefix):], "_", "")
+			restRaw := lower[len(prefix):]
+			normSection := normalizeSection(section)
+			key := normSection + "." + strings.ReplaceAll(restRaw, "_", "")
+			if normSection == "management" {
+				for _, sub := range knownManagementSubsections {
+					subPrefix := sub + "_"
+					if strings.HasPrefix(restRaw, subPrefix) && len(restRaw) > len(subPrefix) {
+						key = normSection + "." + normalizeSection(sub) + "." + strings.ReplaceAll(restRaw[len(subPrefix):], "_", "")
+						break
+					}
+				}
+			}
 			if report != nil {
 				report.EnvKeys = append(report.EnvKeys, name)
 			}
-			return normalizeSection(section) + "." + rest, value
+			return key, value
 		}
 		if report != nil {
 			report.IgnoredEnv = append(report.IgnoredEnv, name)

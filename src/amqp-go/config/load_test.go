@@ -389,6 +389,9 @@ func TestConfig_ResolvePaths(t *testing.T) {
 	cfg.Security.TLSCertFile = "certs/x.pem"
 	cfg.Security.TLSKeyFile = "certs/y.pem"
 	cfg.Security.TLSCAFile = "certs/ca.pem"
+	cfg.Management.TLS.CertFile = "mgmt/cert.pem"
+	cfg.Management.TLS.KeyFile = "mgmt/key.pem"
+	cfg.Management.TLS.CAFile = "mgmt/ca.pem"
 	cfg.Security.AuthenticationConfig["user_file"] = "users.json"
 
 	cfg.ResolvePaths(base)
@@ -398,15 +401,96 @@ func TestConfig_ResolvePaths(t *testing.T) {
 	assert.Equal(t, filepath.Join(base, "run/server.pid"), cfg.Server.PidFile)
 	assert.Equal(t, filepath.Join(base, "auth.json"), cfg.Security.AuthenticationFilePath)
 	assert.Equal(t, filepath.Join(base, "certs/x.pem"), cfg.Security.TLSCertFile)
+	assert.Equal(t, filepath.Join(base, "certs/y.pem"), cfg.Security.TLSKeyFile)
+	assert.Equal(t, filepath.Join(base, "certs/ca.pem"), cfg.Security.TLSCAFile)
+	assert.Equal(t, filepath.Join(base, "mgmt/cert.pem"), cfg.Management.TLS.CertFile)
+	assert.Equal(t, filepath.Join(base, "mgmt/key.pem"), cfg.Management.TLS.KeyFile)
+	assert.Equal(t, filepath.Join(base, "mgmt/ca.pem"), cfg.Management.TLS.CAFile)
 	assert.Equal(t, filepath.Join(base, "users.json"), cfg.Security.AuthenticationConfig["user_file"])
 
 	t.Run("absolute and empty paths are untouched", func(t *testing.T) {
 		cfg := DefaultConfig()
 		cfg.Storage.Path = "/abs/data"
 		cfg.Server.LogFile = ""
+		cfg.Management.TLS.CertFile = "/abs/mgmt-cert.pem"
+		cfg.Management.TLS.KeyFile = ""
 		cfg.ResolvePaths(base)
 		assert.Equal(t, "/abs/data", cfg.Storage.Path)
 		assert.Equal(t, "", cfg.Server.LogFile)
+		assert.Equal(t, "/abs/mgmt-cert.pem", cfg.Management.TLS.CertFile)
+		assert.Equal(t, "", cfg.Management.TLS.KeyFile)
+	})
+}
+
+func TestConfig_ZeroValueLoadPreservesExplicitZeroAndCustomValues(t *testing.T) {
+	t.Run("explicit zero hot cache and rate_limits values are preserved", func(t *testing.T) {
+		path := writeConfigFile(t, `network:
+  address: "127.0.0.1:5672"
+  port: 5672
+  maxconnections: 100
+storage:
+  path: ./data
+server:
+  maxchannelsperconnection: 16
+  maxframesize: 131072
+  maxmessagesize: 16777216
+engine:
+  hot_cache_queue_bytes: 0
+  hot_cache_global_bytes: 0
+  walbatchsize: 100
+  walbatchtimeoutms: 5
+  walfilesize: 1048576
+  walchannelbuffer: 100
+  segmentsize: 1048576
+  segmentcheckpointintervalms: 1000
+  compactionthreshold: 0.5
+  compactionintervalms: 1000
+  consumermaxbatchsize: 10
+  walcleanupcheckintervalms: 1000
+management:
+  enabled: true
+  authentication: none
+  rate_limits:
+    publish: 5
+    definitions_import_seconds: 0
+`)
+		cfg := &AMQPConfig{}
+		require.NoError(t, cfg.Load(path))
+		assert.Equal(t, int64(0), cfg.Engine.HotCacheQueueBytes)
+		assert.Equal(t, int64(0), cfg.Engine.HotCacheGlobalBytes)
+		assert.Equal(t, 5, cfg.Management.RateLimits.Publish)
+		assert.Equal(t, 0, cfg.Management.RateLimits.DefinitionsImportSeconds)
+	})
+
+	t.Run("custom hot cache values are preserved", func(t *testing.T) {
+		path := writeConfigFile(t, `network:
+  address: "127.0.0.1:5672"
+  port: 5672
+  maxconnections: 100
+storage:
+  path: ./data
+server:
+  maxchannelsperconnection: 16
+  maxframesize: 131072
+  maxmessagesize: 16777216
+engine:
+  hot_cache_queue_bytes: 2097152
+  hot_cache_global_bytes: 16777216
+  walbatchsize: 100
+  walbatchtimeoutms: 5
+  walfilesize: 1048576
+  walchannelbuffer: 100
+  segmentsize: 1048576
+  segmentcheckpointintervalms: 1000
+  compactionthreshold: 0.5
+  compactionintervalms: 1000
+  consumermaxbatchsize: 10
+  walcleanupcheckintervalms: 1000
+`)
+		cfg := &AMQPConfig{}
+		require.NoError(t, cfg.Load(path))
+		assert.Equal(t, int64(2097152), cfg.Engine.HotCacheQueueBytes)
+		assert.Equal(t, int64(16777216), cfg.Engine.HotCacheGlobalBytes)
 	})
 }
 

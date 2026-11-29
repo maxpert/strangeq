@@ -53,6 +53,14 @@ jobs:
           name: codecov-umbrella
           fail_ci_if_error: false
 
+      - name: Run embedded conformance tests
+        run: |
+          cd src/amqp-go
+          go test -tags=conformance -run 'TestConformance' -count=1 -timeout 5m . ./server
+
+      - name: Run Python script unit tests
+        run: python3 -m unittest discover -s src/amqp-go/scripts -p 'test_*.py'
+
   lint:
     name: Lint
     runs-on: ubuntu-latest
@@ -60,6 +68,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -86,6 +96,26 @@ jobs:
           cd src/amqp-go
           # Use go list to get all packages except examples and testdata
           go list ./... | grep -v '/examples' | grep -v '/testdata' | xargs go vet
+
+      - name: Determine lint baseline revision
+        id: lint-base
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo "args=--new-from-rev=${{ github.event.pull_request.base.sha }}" >> "$GITHUB_OUTPUT"
+          elif [ -n "${{ github.event.before }}" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${{ github.event.before }}^{commit}" 2>/dev/null; then
+            echo "args=--new-from-rev=${{ github.event.before }}" >> "$GITHUB_OUTPUT"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            echo "args=--new-from-rev=HEAD~1" >> "$GITHUB_OUTPUT"
+          else
+            echo "args=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v7
+        with:
+          working-directory: src/amqp-go
+          version: v2.15.0
+          args: --timeout=5m ${{ steps.lint-base.outputs.args }}
 
       - name: msgp generated code is current
         run: make gen-check
@@ -123,5 +153,23 @@ jobs:
         run: bash scripts/systemd_smoke.sh src/amqp-go/amqp-server
 
       - name: Shell script syntax
-        run: bash -n src/amqp-go/scripts/crash_test.sh src/amqp-go/scripts/low_stress_test.sh
+        run: |
+          bash -n \
+            build.sh \
+            scripts/*.sh \
+            src/amqp-go/scripts/*.sh \
+            src/amqp-go/scripts/lib/*.sh \
+            src/amqp-go/examples/cluster-demo/run.sh \
+            src/amqp-go/protocol/run-rabbitmq-tests.sh
+
+  docker:
+    name: Docker Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build -f src/amqp-go/Dockerfile src/amqp-go
 

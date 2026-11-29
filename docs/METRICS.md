@@ -70,11 +70,12 @@ the fixed values listed, unless noted. Per-queue metrics carry `queue` (and some
 `vhost`) labels.
 
 A metric being registered doesn't mean every storage engine updates it. The WAL and
-segment metrics below come from the standalone storage engine. The Raft journal used by
-`cluster.local` and clustered brokers doesn't export journal, Raft, replication or
-fsync metrics yet. On those brokers, watch the broker log, the resource-alarm metrics
-(the journal alarm shows up as `disk`, see [below](#resources-alarms-and-authentication))
-and publisher confirms.
+segment metrics below come from the standalone storage engine. `cluster.local` and
+clustered brokers instead export 27 `amqp_cluster_*` metrics covering the Raft node
+journal, shard leadership, recent-entry cache, and queue-machine apply/delivery activity
+(see [Cluster / Raft journal](#cluster--raft-journal-amqp_cluster_)), along with
+`amqp_disk_usage_bytes` (refreshed every 5s in cluster mode) and the resource-alarm metrics
+(the journal alarm shows up as `disk`, see [below](#resources-alarms-and-authentication)).
 
 ### Startup, build, and process
 
@@ -88,7 +89,7 @@ and publisher confirms.
 | `amqp_goroutines_total` | gauge | none | Number of active goroutines. |
 | `amqp_file_descriptors_open` | gauge | none | Open process file descriptors from `/proc/self/fd` on Linux. Always `0` on macOS and Windows. |
 | `amqp_disk_free_bytes` | gauge | none | Free disk space in the data directory. |
-| `amqp_disk_usage_bytes` | gauge | none | Total disk used by server data. |
+| `amqp_disk_usage_bytes` | gauge | none | Total disk used by server data (refreshed every 5s in cluster mode, every 60s in standalone mode). |
 | `amqp_unsafe_recovery_discarded_artifacts` | gauge | none | Artifacts discarded at boot because `--unsafe-recovery` was set; `0` on a clean boot. **Non-zero means the broker is serving from data it could not fully recover.** |
 
 ### Connections
@@ -292,6 +293,40 @@ These metrics exist **only** when the management listener is enabled (and teleme
 | `amqp_management_ui_requests_total` | counter | `status_class` | UI asset/route requests by status class. |
 | `amqp_management_panics_total` | counter | `endpoint` | Management handler panics recovered by the dispatch guard, by route template; **must stay 0**. |
 
+### Cluster / Raft journal (`amqp_cluster_*`)
+
+These 27 metrics are exported when running with `cluster.local` or clustered peers (and telemetry is on). They are read from the cluster node at scrape time.
+
+| Metric | Type | Labels | Meaning |
+|--------|------|--------|---------|
+| `amqp_cluster_journal_frames_total` | counter | none | Frames the node journal writer wrote. |
+| `amqp_cluster_journal_syncs_total` | counter | none | Physical syncs of the node journal. |
+| `amqp_cluster_journal_records_total` | counter | none | Records the node journal writer wrote. |
+| `amqp_cluster_journal_entries_total` | counter | none | Raft entries the node journal writer wrote. |
+| `amqp_cluster_journal_bytes_total` | counter | none | Bytes the node journal writer wrote. |
+| `amqp_cluster_journal_busy_refusals_total` | counter | none | Proposals refused as busy before entering the log. |
+| `amqp_cluster_journal_busy_seconds_total` | counter | none | Time the journal writer spent working (seconds). |
+| `amqp_cluster_journal_idle_seconds_total` | counter | none | Time the journal writer waited with nothing queued (seconds). |
+| `amqp_cluster_journal_sync_seconds_total` | counter | none | Time the journal writer spent inside syncs (seconds). |
+| `amqp_cluster_journal_dir_syncs_total` | counter | none | Directory syncs by this process. |
+| `amqp_cluster_journal_dir_sync_seconds_total` | counter | none | Time this process spent in directory syncs (seconds). |
+| `amqp_cluster_journal_retention_bytes` | gauge | `holder` | Journal bytes by what holds them (`sealed`, `leased`, `pinned_only`, `owner`, `root`, `uncovered`, `active`, `deferred_retiring`). |
+| `amqp_cluster_journal_extents` | gauge | none | Journal extents on disk. |
+| `amqp_cluster_journal_punch_syncs_total` | counter | none | Syncs the journal punch worker issued. |
+| `amqp_cluster_journal_punch_failures_total` | counter | none | Journal punch passes that failed. |
+| `amqp_cluster_journal_recent_entry_hits_total` | counter | none | Raft entry reads served from the recent-entry cache. |
+| `amqp_cluster_journal_recent_entry_misses_total` | counter | none | Raft entry reads that went to disk. |
+| `amqp_cluster_journal_recent_entry_miss_bytes_total` | counter | none | Bytes the missed entry reads took from disk. |
+| `amqp_cluster_raft_groups_led` | gauge | none | Data shards this node currently leads. |
+| `amqp_cluster_applied_entries_total` | counter | `kind` | Entries the queue machines applied, by command kind (`exchange` for exchange entries, or numeric command kind for non-zero kinds with applied entries). |
+| `amqp_cluster_applied_bytes_total` | counter | `kind` | Bytes of the entries the queue machines applied, by command kind (same `kind` values). |
+| `amqp_cluster_delivery_total` | counter | `source` | Bodies appended to delivery frames, by read source (`inline`, `hot`, `cold`). |
+| `amqp_cluster_delivery_bytes_total` | counter | `source` | Body bytes appended to delivery frames, by read source (`inline`, `hot`, `cold`). |
+| `amqp_cluster_dead_letter_read_bytes_total` | counter | none | Body bytes read for dead-letter pages. |
+| `amqp_cluster_borrowed_read_bytes_total` | counter | none | Body bytes read for lent-body replies. |
+| `amqp_cluster_dict_batches_total` | counter | none | Publish batches applied with a header dictionary. |
+| `amqp_cluster_dict_headed_records_total` | counter | none | Records stored without their own envelope header, by dictionary. |
+
 ## Alerting: "is something wrong?"
 
 The queries below are starting points. Tune thresholds and windows to your traffic.
@@ -392,8 +427,9 @@ amqp_management_unauthenticated == 1   # auth disabled
 
 Some missing or constant values mean something specific.
 
-- There are no Raft, replication or cluster journal metrics yet. See the note at
-  the top of the [metric reference](#metric-reference).
+- `amqp_cluster_*` metrics are emitted only when running with `cluster.local` or
+  clustered peers; WAL and segment metrics are emitted only by the standalone storage
+  engine.
 - `amqp_management_forbidden_lock_acquired_total` is registered but always
   zero. Management requests never take the broker's message-path locks.
 - `amqp_messages_dropped_total` remains registered for compatibility, without

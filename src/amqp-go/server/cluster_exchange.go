@@ -637,3 +637,95 @@ func (b *ClusterBroker) GetExchanges() map[string]*protocol.Exchange {
 	}
 	return result
 }
+
+// ListBindings returns every live queue binding in the replicated cluster
+// exchange catalog. Bindings targeting deleted or superseded queue
+// incarnations are filtered out against the live queue catalog so management
+// listings and DELETE /api/bindings match only active bindings.
+func (b *ClusterBroker) ListBindings() ([]broker.BindingView, error) {
+	if b == nil || b.cluster == nil {
+		return nil, nil
+	}
+	query, ok := b.cluster.(clusterShardReader)
+	if !ok {
+		return []broker.BindingView{}, nil
+	}
+	ctx, cancel := clusterContext()
+	defer cancel()
+
+	exData, err := exchangeRequest(clusterExchangeCommand{Kind: exchangeList})
+	if err != nil {
+		return nil, err
+	}
+	exReplies, err := query.SubmitEachShard(ctx, exData)
+	if err != nil {
+		return nil, err
+	}
+	var exchanges []clusterExchange
+	hasBindings := false
+	for _, raw := range exReplies {
+		var reply clusterExchangeReply
+		if err := unmarshalExchange(&reply, raw); err != nil {
+			return nil, err
+		}
+		if reply.Code != "" {
+			return nil, reply.err("")
+		}
+		for _, ex := range reply.Exchanges {
+			if len(ex.Bindings) > 0 {
+				hasBindings = true
+			}
+			exchanges = append(exchanges, ex)
+		}
+	}
+	if !hasBindings {
+		return []broker.BindingView{}, nil
+	}
+
+	queueCmd, err := clusterqueue.EncodeCommand(clusterqueue.QueueCommand{Kind: clusterqueue.ListQueues})
+	if err != nil {
+		return nil, err
+	}
+	queueReplies, err := query.SubmitEachShard(ctx, queueCmd)
+	if err != nil {
+		return nil, err
+	}
+	liveQueues := make(map[string]clusterqueue.QueueID)
+	for _, raw := range queueReplies {
+		reply, err := clusterqueue.DecodeResponse(raw)
+		if err != nil {
+			return nil, err
+		}
+		if err := reply.Err(); err != nil {
+			return nil, err
+		}
+		for _, info := range reply.Queues {
+			liveQueues[info.Name] = info.Incarnation
+		}
+	}
+
+	var out []broker.BindingView
+	for _, ex := range exchanges {
+		for _, binding := range ex.Bindings {
+			inc, exists := liveQueues[binding.Target.Queue]
+			if !exists || inc != binding.Target.Incarnation {
+				continue
+			}
+			args, err := decodeClusterArguments(binding.Arguments)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, broker.BindingView{
+				Source:          ex.Name,
+				Destination:     binding.Target.Queue,
+				DestinationType: "queue",
+				RoutingKey:      binding.Key,
+				Arguments:       args,
+			})
+		}
+	}
+	if out == nil {
+		return []broker.BindingView{}, nil
+	}
+	return out, nil
+}

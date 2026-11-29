@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -183,5 +184,117 @@ func TestConfig_RequireTagKnobIsUnknownKey(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("management.capabilities.require_tag must be reported as an unknown key, got %v", report.UnknownKeys)
+	}
+}
+
+func TestConfig_ManagementNestedEnvBinding(t *testing.T) {
+	dir := t.TempDir()
+	certFile := filepath.Join(dir, "cert.pem")
+	keyFile := filepath.Join(dir, "key.pem")
+	if err := os.WriteFile(certFile, []byte("cert"), 0o600); err != nil {
+		t.Fatalf("write cert: %v", err)
+	}
+	if err := os.WriteFile(keyFile, []byte("key"), 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+
+	t.Setenv("AMQP_MANAGEMENT_ENABLED", "true")
+	t.Setenv("AMQP_MANAGEMENT_AUTHENTICATION", "basic")
+	t.Setenv("AMQP_MANAGEMENT_ALLOW_UNAUTHENTICATED_MUTATIONS", "true")
+	t.Setenv("AMQP_MANAGEMENT_TLS_ENABLED", "true")
+	t.Setenv("AMQP_MANAGEMENT_TLS_CERT_FILE", certFile)
+	t.Setenv("AMQP_MANAGEMENT_TLS_KEY_FILE", keyFile)
+	t.Setenv("AMQP_MANAGEMENT_RATE_LIMITS_PUBLISH", "12")
+	t.Setenv("AMQP_MANAGEMENT_RATE_LIMITS_DEFINITIONS_IMPORT_SECONDS", "0")
+	t.Setenv("AMQP_MANAGEMENT_SESSION_IDLE_TIMEOUT_SECONDS", "600")
+	t.Setenv("AMQP_MANAGEMENT_LIMITS_MAX_PAGE_SIZE", "100")
+	t.Setenv("AMQP_MANAGEMENT_BASIC_USERNAME", "ops")
+	t.Setenv("AMQP_MANAGEMENT_BASIC_ADMIN", "true")
+	t.Setenv("AMQP_MANAGEMENT_CORS_ALLOWED_ORIGINS", "https://console.example")
+	t.Setenv("AMQP_MANAGEMENT_DEFINITIONS_MAX_QUEUES", "42")
+	t.Setenv("AMQP_MANAGEMENT_ASYNC_MAX_JOBS", "16")
+	t.Setenv("AMQP_MANAGEMENT_GET_MAX_COUNT", "25")
+	t.Setenv("AMQP_MANAGEMENT_AUDIT_LOGFILE", "/tmp/mgmt-audit.log")
+
+	cfg, report, err := LoadConfig("")
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if len(report.UnknownKeys) > 0 {
+		t.Fatalf("unexpected unknown keys: %v", report.UnknownKeys)
+	}
+	if len(report.IgnoredEnv) > 0 {
+		t.Fatalf("unexpected ignored env vars: %v", report.IgnoredEnv)
+	}
+	if !cfg.Management.AllowUnauthenticatedMutations {
+		t.Fatalf("flat management flag did not bind")
+	}
+	if !cfg.Management.TLS.Enabled || cfg.Management.TLS.CertFile != certFile || cfg.Management.TLS.KeyFile != keyFile {
+		t.Fatalf("management.tls.* env did not bind: %+v", cfg.Management.TLS)
+	}
+	if cfg.Management.RateLimits.Publish != 12 || cfg.Management.RateLimits.DefinitionsImportSeconds != 0 {
+		t.Fatalf("management.rate_limits.* env did not bind: %+v", cfg.Management.RateLimits)
+	}
+	if cfg.Management.Session.IdleTimeoutSeconds != 600 {
+		t.Fatalf("management.session.* env did not bind: %+v", cfg.Management.Session)
+	}
+	if cfg.Management.Limits.MaxPageSize != 100 {
+		t.Fatalf("management.limits.* env did not bind: %+v", cfg.Management.Limits)
+	}
+	if cfg.Management.Basic.Username != "ops" || !cfg.Management.Basic.Admin {
+		t.Fatalf("management.basic.* env did not bind: %+v", cfg.Management.Basic)
+	}
+	if len(cfg.Management.CORS.AllowedOrigins) != 1 || cfg.Management.CORS.AllowedOrigins[0] != "https://console.example" {
+		t.Fatalf("management.cors.* env did not bind: %+v", cfg.Management.CORS)
+	}
+	if cfg.Management.Definitions.MaxQueues != 42 {
+		t.Fatalf("management.definitions.* env did not bind: %+v", cfg.Management.Definitions)
+	}
+	if cfg.Management.Async.MaxJobs != 16 {
+		t.Fatalf("management.async.* env did not bind: %+v", cfg.Management.Async)
+	}
+	if cfg.Management.Get.MaxCount != 25 {
+		t.Fatalf("management.get.* env did not bind: %+v", cfg.Management.Get)
+	}
+	if cfg.Management.Audit.Logfile != "/tmp/mgmt-audit.log" {
+		t.Fatalf("management.audit.* env did not bind: %+v", cfg.Management.Audit)
+	}
+}
+
+func TestConfig_ManagementTLSValidation(t *testing.T) {
+	dir := t.TempDir()
+	certFile := filepath.Join(dir, "cert.pem")
+	keyFile := filepath.Join(dir, "key.pem")
+	if err := os.WriteFile(certFile, []byte("cert"), 0o600); err != nil {
+		t.Fatalf("write cert: %v", err)
+	}
+	if err := os.WriteFile(keyFile, []byte("key"), 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+
+	base := func() *AMQPConfig {
+		cfg := DefaultConfig()
+		cfg.Management.Enabled = true
+		cfg.Management.Authentication = ManagementAuthenticationNone
+		cfg.Management.TLS.Enabled = true
+		cfg.Management.TLS.CertFile = certFile
+		cfg.Management.TLS.KeyFile = keyFile
+		return cfg
+	}
+
+	if err := base().Validate(); err != nil {
+		t.Fatalf("valid management TLS config rejected: %v", err)
+	}
+
+	missingCert := base()
+	missingCert.Management.TLS.CertFile = filepath.Join(dir, "missing-cert.pem")
+	if err := missingCert.Validate(); err == nil || !strings.Contains(err.Error(), "management.tls.cert_file") {
+		t.Fatalf("expected missing cert error, got %v", err)
+	}
+
+	missingKey := base()
+	missingKey.Management.TLS.KeyFile = filepath.Join(dir, "missing-key.pem")
+	if err := missingKey.Validate(); err == nil || !strings.Contains(err.Error(), "management.tls.key_file") {
+		t.Fatalf("expected missing key error, got %v", err)
 	}
 }

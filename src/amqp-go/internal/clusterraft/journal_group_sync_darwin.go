@@ -19,6 +19,10 @@ var (
 // barrier gets F_FULLFSYNC, which is stronger, and only then plain fsync.
 func syncJournalFile(file *os.File) error {
 	probeJournalSync()
+	return syncDarwinFile(file, fullFlushSync.Load())
+}
+
+func syncDarwinFile(file *os.File, fullFlush bool) error {
 	conn, err := file.SyscallConn()
 	if err != nil {
 		return err
@@ -26,7 +30,7 @@ func syncJournalFile(file *os.File) error {
 	var syncErr error
 	err = conn.Control(func(fd uintptr) {
 		// The scheduler can release its processor during a slow storage fence.
-		if fullFlushSync.Load() {
+		if fullFlush {
 			syncErr = journalFcntlRetry(fd, unix.F_FULLFSYNC)
 		} else {
 			syncErr = journalFcntlRetry(fd, unix.F_BARRIERFSYNC)

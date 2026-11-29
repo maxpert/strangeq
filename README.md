@@ -209,9 +209,12 @@ Also on the Raft journal:
   replaced yet.
 - Upgrades stop and restart the whole cluster. There's no rolling upgrade and no
   downgrade: once a cluster runs this release, older builds refuse its data.
-- No Raft or replication metrics in Prometheus yet.
 - Several `cluster.experimental_*` options exist. They're off by default and change the
   on-disk format. See [Experimental options](docs/CLUSTERING.md#experimental-options).
+
+Clustered and `cluster.local` brokers export 27 `amqp_cluster_*` Prometheus metrics
+covering the Raft node journal, shard leadership, entry cache, and queue-machine
+deliveries (see [METRICS.md](docs/METRICS.md#cluster--raft-journal-amqp_cluster_)).
 
 The published numbers come from one laptop. They haven't been confirmed on separate
 server hosts yet.

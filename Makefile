@@ -69,8 +69,8 @@ bench-protocol: ## Run protocol benchmarks
 
 clean: ## Clean build artifacts
 	@echo "Cleaning..."
-	rm -f $(SRC_DIR)/$(BINARY_NAME)
-	rm -rf $(BUILD_DIR)
+	rm -f $(SRC_DIR)/$(BINARY_NAME) $(SRC_DIR)/perftest $(SRC_DIR)/crash_test_tool
+	rm -rf $(BUILD_DIR) $(SRC_DIR)/build $(SRC_DIR)/bin
 	rm -f $(SRC_DIR)/coverage.out $(SRC_DIR)/coverage.html
 	rm -f $(SRC_DIR)/*.test
 	@echo "Clean complete"

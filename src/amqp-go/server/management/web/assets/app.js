@@ -2537,6 +2537,7 @@
     ["Transactions", ["amqp_transactions_"]],
     ["Server", ["amqp_server_", "amqp_build_info", "amqp_panics_", "amqp_shutdown_", "amqp_storage_close_"]],
     ["Management surface", ["amqp_management_"]],
+    ["Cluster \u2014 Raft journal", ["amqp_cluster_"]],
     ["Go runtime", ["go_"]],
     ["Process", ["process_"]],
     ["Scrape handler", ["promhttp_"]]
@@ -2698,9 +2699,11 @@
     return Math.floor(s / 86400) + "d" + Math.floor((s % 86400) / 3600) + "h";
   }
 
-  /* The vital-stat tiles, rendered in declaration order and grouped
-   * into three rows. Every tile is a selector evaluated against the parsed
-   * text; nothing here is a literal metric value. */
+  /* The vital-stat tiles, rendered in declaration order and grouped into rows.
+   * Cluster / Raft Journal tiles are included only when amqp_cluster_* metrics
+   * are emitted, keeping standalone mode uncluttered. Every tile is a selector
+   * evaluated against the parsed text; nothing here is a literal metric value. */
+  var CLUSTER_VITALS_GROUP = "Cluster / Raft Journal";
   var VITALS = [
     { id: "pub_rate", label: "Messages in", group: "Throughput", sel: "rate(amqp_messages_published_total)", render: "rate", sev: null },
     { id: "deliv_rate", label: "Messages out", group: "Throughput", sel: "rate(amqp_messages_delivered_total)", render: "rate", sev: null },
@@ -2748,7 +2751,22 @@
     { id: "lease_leaked", label: "Publish leases leaked", group: "Health", sel: "amqp_publish_lease_leaked_total", render: "count", sev: "bad" },
     { id: "disk_free", label: "Disk free", group: "Health", sel: "amqp_disk_free_bytes", render: "bytes", sev: null },
     { id: "memory_used", label: "Memory used", group: "Health", sel: "amqp_memory_used_bytes", render: "bytes", sev: null },
-    { id: "goroutines", label: "Goroutines", group: "Health", sel: "amqp_goroutines_total", render: "count", sev: null }
+    { id: "goroutines", label: "Goroutines", group: "Health", sel: "amqp_goroutines_total", render: "count", sev: null },
+
+    { id: "cluster_groups_led", label: "Raft groups led", group: "Cluster / Raft Journal", sel: "amqp_cluster_raft_groups_led", render: "count", sev: null },
+    { id: "cluster_journal_frames_rate", label: "Journal frames/s", group: "Cluster / Raft Journal", sel: "rate(amqp_cluster_journal_frames_total)", render: "rate", sev: null },
+    { id: "cluster_journal_syncs_rate", label: "Journal syncs/s", group: "Cluster / Raft Journal", sel: "rate(amqp_cluster_journal_syncs_total)", render: "rate", sev: null },
+    { id: "cluster_journal_bytes_rate", label: "Journal write rate", group: "Cluster / Raft Journal", sel: "rate(amqp_cluster_journal_bytes_total)", render: "bytesrate", sev: null },
+    { id: "cluster_busy_refusals", label: "Journal busy refusals", group: "Cluster / Raft Journal", sel: "amqp_cluster_journal_busy_refusals_total", render: "count", sev: "warn" },
+    { id: "cluster_punch_failures", label: "Journal punch failures", group: "Cluster / Raft Journal", sel: "amqp_cluster_journal_punch_failures_total", render: "count", sev: "bad" },
+    { id: "cluster_journal_retention", label: "Journal retention", group: "Cluster / Raft Journal", sel: "sum(amqp_cluster_journal_retention_bytes)", render: "bytes", sev: null },
+    { id: "cluster_journal_extents", label: "Journal extents", group: "Cluster / Raft Journal", sel: "amqp_cluster_journal_extents", render: "count", sev: null },
+    { id: "cluster_cache_hits", label: "Entry cache hits", group: "Cluster / Raft Journal", sel: "amqp_cluster_journal_recent_entry_hits_total", render: "count", sev: null },
+    { id: "cluster_cache_misses", label: "Entry cache misses", group: "Cluster / Raft Journal", sel: "amqp_cluster_journal_recent_entry_misses_total", render: "count", sev: null },
+    { id: "cluster_delivery_inline", label: "Deliveries (inline)", group: "Cluster / Raft Journal", sel: "amqp_cluster_delivery_total{source=\"inline\"}", render: "count", sev: null },
+    { id: "cluster_delivery_hot", label: "Deliveries (hot)", group: "Cluster / Raft Journal", sel: "amqp_cluster_delivery_total{source=\"hot\"}", render: "count", sev: null },
+    { id: "cluster_delivery_cold", label: "Deliveries (cold)", group: "Cluster / Raft Journal", sel: "amqp_cluster_delivery_total{source=\"cold\"}", render: "count", sev: null },
+    { id: "cluster_dict_batches", label: "Header-dict batches", group: "Cluster / Raft Journal", sel: "amqp_cluster_dict_batches_total", render: "count", sev: null }
   ];
 
   function parseSelector(selText) {
@@ -2886,10 +2904,18 @@
     return groupInt(v);
   }
 
+  function hasClusterMetrics(model) {
+    return !!(model && model.families && model.families.some(function (f) {
+      return f.name.indexOf("amqp_cluster_") === 0;
+    }));
+  }
+
   function computeTiles(model, prev, curr) {
+    var showCluster = hasClusterMetrics(model);
     var out = [];
     for (var i = 0; i < VITALS.length; i++) {
       var t = VITALS[i];
+      if (t.group === CLUSTER_VITALS_GROUP && !showCluster) continue;
       var ev = evalTile(model, t.sel, { prev: prev, curr: curr });
       var state = "unknown";
       var text = DASH;
@@ -2929,11 +2955,13 @@
   function pad2(n) { return (n < 10 ? "0" : "") + n; }
 
   function buildMetricsSkeleton(container, route) {
-    var groups = ["Throughput", "Topology", "Health"];
+    var groups = ["Throughput", "Topology", "Health", CLUSTER_VITALS_GROUP];
     var rows = groups.map(function (g) {
       var cards = h("div", { class: "cards", dataset: { group: g } });
       VITALS.forEach(function (t) { if (t.group === g) cards.appendChild(metricCardEl(t)); });
-      return h("div", { class: "card-group" }, [h("h2", { text: g }), cards]);
+      var row = h("div", { class: "card-group", dataset: { vitalsGroup: g } }, [h("h2", { text: g }), cards]);
+      if (g === CLUSTER_VITALS_GROUP) row.hidden = true;
+      return row;
     });
 
     var filter = h("input", {
@@ -3025,6 +3053,8 @@
   }
 
   function renderMetricsVitals(container, tiles) {
+    var clusterRow = container.querySelector('.card-group[data-vitals-group="' + CLUSTER_VITALS_GROUP + '"]');
+    if (clusterRow) clusterRow.hidden = !hasClusterMetrics(state.metrics.model);
     if (!tiles) return;
     for (var i = 0; i < tiles.length; i++) {
       var t = tiles[i];

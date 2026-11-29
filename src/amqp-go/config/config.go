@@ -582,10 +582,10 @@ func (c *AMQPConfig) Load(source string) error {
 		c.Telemetry.Port = DefaultConfig().Telemetry.Port
 	}
 	// Segstore v1: seed hot-cache defaults when absent
-	if c.Engine.HotCacheQueueBytes == 0 && !k.Exists("engine.hot_cache_queue_bytes") {
+	if c.Engine.HotCacheQueueBytes == 0 && !k.Exists("engine.hotcachequeuebytes") {
 		c.Engine.HotCacheQueueBytes = DefaultConfig().Engine.HotCacheQueueBytes
 	}
-	if c.Engine.HotCacheGlobalBytes == 0 && !k.Exists("engine.hot_cache_global_bytes") {
+	if c.Engine.HotCacheGlobalBytes == 0 && !k.Exists("engine.hotcacheglobalbytes") {
 		c.Engine.HotCacheGlobalBytes = DefaultConfig().Engine.HotCacheGlobalBytes
 	}
 	// Management (control plane): a zero-value Load caller omits the whole
@@ -601,7 +601,7 @@ func (c *AMQPConfig) Load(source string) error {
 		if !k.Exists("management.limits") {
 			c.Management.Limits = def.Limits
 		}
-		if !k.Exists("management.rate_limits") {
+		if !k.Exists("management.ratelimits") {
 			c.Management.RateLimits = def.RateLimits
 		}
 		if !k.Exists("management.definitions") {
@@ -648,6 +648,10 @@ func (c *AMQPConfig) ResolvePaths(base string) {
 	c.Security.TLSCertFile = resolve(c.Security.TLSCertFile)
 	c.Security.TLSKeyFile = resolve(c.Security.TLSKeyFile)
 	c.Security.TLSCAFile = resolve(c.Security.TLSCAFile)
+	c.Management.TLS.CertFile = resolve(c.Management.TLS.CertFile)
+	c.Management.TLS.KeyFile = resolve(c.Management.TLS.KeyFile)
+	c.Management.TLS.CAFile = resolve(c.Management.TLS.CAFile)
+	c.Management.Audit.Logfile = resolve(c.Management.Audit.Logfile)
 	if c.Security.AuthenticationConfig != nil {
 		if userFile, ok := c.Security.AuthenticationConfig["user_file"].(string); ok {
 			c.Security.AuthenticationConfig["user_file"] = resolve(userFile)

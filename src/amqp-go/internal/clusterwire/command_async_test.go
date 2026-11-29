@@ -355,3 +355,63 @@ func TestAsyncCommandsPipelineOnOneClient(t *testing.T) {
 		require.Equal(t, []byte{0, byte(i)}, frame)
 	}
 }
+
+func TestAsyncCommandOutlivesClientTimeout(t *testing.T) {
+	t.Parallel()
+	serverCfg := asyncConfig()
+	serverCfg.Timeout = 3 * time.Second
+
+	clientCfg := asyncConfig()
+	clientCfg.Timeout = 100 * time.Millisecond
+
+	t.Run("succeeds when waitCtx allows reply after client timeout", func(t *testing.T) {
+		t.Parallel()
+		handler, release := heldCommit([]byte{0}, []byte("slow:"))
+		server, err := NewServer(serverCfg, handler)
+		require.NoError(t, err)
+		require.NoError(t, server.Start())
+		t.Cleanup(func() { _ = server.Close(context.Background()) })
+
+		client, err := NewClient(clientCfg)
+		require.NoError(t, err)
+		t.Cleanup(client.Close)
+
+		wait, refusal, err := client.CommandForGroupAsync(context.Background(), server.Addr().String(), 1, []byte("ok"))
+		require.NoError(t, err)
+		require.Nil(t, refusal)
+		require.NotNil(t, wait)
+
+		go func() {
+			time.Sleep(250 * time.Millisecond)
+			close(release)
+		}()
+
+		waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		frame, err := wait(waitCtx)
+		require.NoError(t, err)
+		require.Equal(t, []byte("\x00slow:ok"), frame)
+	})
+
+	t.Run("fails when waitCtx expires before reply", func(t *testing.T) {
+		t.Parallel()
+		handler, release := heldCommit([]byte{0}, []byte("slow:"))
+		defer close(release)
+		server, err := NewServer(serverCfg, handler)
+		require.NoError(t, err)
+		require.NoError(t, server.Start())
+		t.Cleanup(func() { _ = server.Close(context.Background()) })
+
+		client, err := NewClient(clientCfg)
+		require.NoError(t, err)
+		t.Cleanup(client.Close)
+
+		wait, _, err := client.CommandForGroupAsync(context.Background(), server.Addr().String(), 1, []byte("expired"))
+		require.NoError(t, err)
+
+		waitCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		_, err = wait(waitCtx)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	})
+}

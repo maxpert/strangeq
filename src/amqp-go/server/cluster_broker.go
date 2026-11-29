@@ -499,3 +499,100 @@ func (b *ClusterBroker) GetQueues() map[string]*protocol.Queue {
 	}
 	return result
 }
+
+// QueueReadyCount reports a queue's READY depth (messages available for
+// delivery, excluding delivered-but-unacked). Unknown queues or RPC failures
+// report 0, matching StorageBrokerAdapter.
+func (b *ClusterBroker) QueueReadyCount(name string) uint32 {
+	if b == nil || b.cluster == nil || name == "" {
+		return 0
+	}
+	ctx, cancel := clusterContext()
+	defer cancel()
+	info, err := b.describe(ctx, name)
+	if err != nil {
+		return 0
+	}
+	return clusterCount(info.Ready)
+}
+
+// QueueMessageCounts reports a queue's ready/unacked/total depth from the
+// replicated queue state machine. Unknown queues or RPC failures report
+// Known: false.
+func (b *ClusterBroker) QueueMessageCounts(name string) broker.QueueMessageCounts {
+	if b == nil || b.cluster == nil || name == "" {
+		return broker.QueueMessageCounts{}
+	}
+	ctx, cancel := clusterContext()
+	defer cancel()
+	info, err := b.describe(ctx, name)
+	if err != nil {
+		return broker.QueueMessageCounts{}
+	}
+	ready := int64(min(info.Ready, math.MaxInt64))
+	unacked := int64(min(info.Unacknowledged, math.MaxInt64))
+	total := int64(math.MaxInt64)
+	if unacked <= math.MaxInt64-ready {
+		total = ready + unacked
+	}
+	return broker.QueueMessageCounts{
+		Ready:   ready,
+		Unacked: unacked,
+		Total:   total,
+		Known:   true,
+	}
+}
+
+// ConsumerViews returns one management view per live consumer on this gateway.
+func (b *ClusterBroker) ConsumerViews() []broker.ConsumerView {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.consumers) == 0 {
+		return nil
+	}
+	unackedByConsumer := make(map[string]int64)
+	for _, d := range b.deliveries {
+		unackedByConsumer[d.Consumer]++
+	}
+	views := make([]broker.ConsumerView, 0, len(b.consumers))
+	for id, entry := range b.consumers {
+		if entry == nil || entry.protocol == nil {
+			continue
+		}
+		c := entry.protocol
+		v := broker.ConsumerView{
+			ID:            id,
+			Tag:           c.Tag,
+			Queue:         c.Queue,
+			NoAck:         c.NoAck,
+			Exclusive:     c.Exclusive,
+			Args:          c.Args,
+			PrefetchCount: c.PrefetchCount,
+		}
+		if c.Channel != nil {
+			v.HasChannel = true
+			v.ChannelID = c.Channel.ID
+			if c.Channel.Connection != nil {
+				v.ConnectionID = c.Channel.Connection.ID
+			}
+		}
+		switch {
+		case c.NoAck:
+			v.Unacked = 0
+			v.AckKnown = true
+		case c.PrefetchCount > 0:
+			v.Unacked = unackedByConsumer[id]
+			v.AckKnown = true
+		default:
+			// Manual-ack, prefetch-count 0 ("unlimited"): keep Unacked unknown
+			// (rendered as null) to match StorageBroker.ConsumerViews.
+			v.Unacked = 0
+			v.AckKnown = false
+		}
+		views = append(views, v)
+	}
+	return views
+}

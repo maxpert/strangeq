@@ -50,6 +50,8 @@ var (
 	// Only names INSIDE a block count, so a family merely mentioned in a
 	// comment is not treated as part of the pinned set.
 	inventoryListRe = regexp.MustCompile(`(?s)\[\]string\{(.*?)\n\s*\}`)
+	// clusterDescRe pulls the cluster_* family names out of metrics/cluster_telemetry.go.
+	clusterDescRe = regexp.MustCompile(`desc\("(cluster_[a-zA-Z0-9_]+)"`)
 )
 
 // labelDomains is the enumerable label-literal domain for every family the
@@ -66,6 +68,12 @@ var labelDomains = map[string]map[string]bool{
 	"amqp_management_requests_total":    {"2": true, "3": true, "4": true, "5": true},
 	"amqp_management_ui_requests_total": {"2": true, "3": true, "4": true, "5": true},
 	"amqp_wal_full_flush_total":         walFullFlushSiteDomain(),
+	"amqp_cluster_delivery_total":       {"inline": true, "hot": true, "cold": true},
+	"amqp_cluster_delivery_bytes_total": {"inline": true, "hot": true, "cold": true},
+	"amqp_cluster_journal_retention_bytes": {
+		"sealed": true, "leased": true, "pinned_only": true, "owner": true,
+		"root": true, "uncovered": true, "active": true, "deferred_retiring": true,
+	},
 }
 
 // walFullFlushSiteDomain builds the site-label domain for
@@ -257,6 +265,32 @@ func loadInventoryGolden(t *testing.T) map[string]bool {
 	return golden
 }
 
+// loadClusterTelemetryGolden parses the 27 amqp_cluster_* family names from
+// metrics/cluster_telemetry.go so VITALS selectors and METRIC_GROUPS stay
+// pinned to the real cluster telemetry collector.
+func loadClusterTelemetryGolden(t *testing.T) map[string]bool {
+	t.Helper()
+	path := filepath.Join("..", "..", "..", "metrics", "cluster_telemetry.go")
+	data, err := os.ReadFile(path)
+	require.NoErrorf(t, err, "reading cluster telemetry %s", path)
+	matches := clusterDescRe.FindAllStringSubmatch(string(data), -1)
+	require.Lenf(t, matches, 27, "expected 27 cluster telemetry families in %s, got %d", path, len(matches))
+	golden := make(map[string]bool, len(matches))
+	for _, m := range matches {
+		golden["amqp_"+m[1]] = true
+	}
+	return golden
+}
+
+func loadAllMetricFamilies(t *testing.T) map[string]bool {
+	t.Helper()
+	all := loadInventoryGolden(t)
+	for name := range loadClusterTelemetryGolden(t) {
+		all[name] = true
+	}
+	return all
+}
+
 /* -------------------------------------------- METRIC_GROUPS static gate ---- */
 
 var (
@@ -406,11 +440,22 @@ func TestUI_MetricGroupsHomeEveryEmittedFamily(t *testing.T) {
 				prefix, gotFams, wantFams)
 		}
 	}
+	clusterGolden := loadClusterTelemetryGolden(t)
+	for name := range clusterGolden {
+		if got := metricGroupFor(groups, name); got != "Cluster \u2014 Raft journal" {
+			t.Errorf("cluster family %q grouped as %q, want Cluster \u2014 Raft journal", name, got)
+		}
+	}
+	for name := range golden {
+		if strings.HasPrefix(name, "amqp_cluster_") {
+			t.Errorf("base inventory golden unexpectedly contains cluster family %q", name)
+		}
+	}
 }
 
 // TestUI_VitalsSelectorsMatchInventory is the static gate: every metric name and
 // every enumerable label literal the Metrics tab's VITALS table selects must
-// exist in the broker's real metric inventory. A selector that can never match
+// exist in the broker's real metric inventory (including cluster telemetry). A selector that can never match
 // renders a permanent "unknown" tile, a silent lie, so a typo such as
 // status_class="5xx" (the metric emits "5") must fail here, not on a dashboard.
 func TestUI_VitalsSelectorsMatchInventory(t *testing.T) {
@@ -419,7 +464,7 @@ func TestUI_VitalsSelectorsMatchInventory(t *testing.T) {
 	if len(sels) < 40 {
 		t.Fatalf("parsed %d VITALS selectors; the table or this parser changed", len(sels))
 	}
-	golden := loadInventoryGolden(t)
+	golden := loadAllMetricFamilies(t)
 
 	for _, p := range vitalSelectorProblems(sels, golden, labelDomains) {
 		t.Error(p)
@@ -490,7 +535,7 @@ func TestUI_VitalsSelectorProblems_RejectsFilteredRate(t *testing.T) {
 
 	// The shipped VITALS table must stay green: no real tile uses a filtered
 	// rate, so this gate cannot reject the selectors that actually ship.
-	golden := loadInventoryGolden(t)
+	golden := loadAllMetricFamilies(t)
 	for _, p := range vitalSelectorProblems(parseVitalSelectors(t, string(readAsset(t, "app.js"))), golden, labelDomains) {
 		t.Errorf("shipped VITALS selector reported a problem: %s", p)
 	}

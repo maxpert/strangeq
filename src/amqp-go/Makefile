@@ -35,14 +35,15 @@ bench-large: build-perftest
 	./perftest -url $(AMQP_URL) -producers 1 -consumers 1 -duration 30s -size 65536
 
 clean:
-	rm -f amqp-server perftest
+	rm -f amqp-server perftest crash_test_tool
+	rm -rf build bin
 
 # ----------------------------------------------------------------------------
 # RabbitMQ conformance suite.
 # One set of amqp091-go assertions, behind the `conformance` build tag, runs
 # against whichever broker AMQP_TARGET selects, so both are held to
 # byte-identical wire expectations. `conformance` runs the embedded-StrangeQ
-# side (no external broker needed; CI doesn't run it). `conformance-rabbitmq`
+# side (no external broker needed; also run in CI). `conformance-rabbitmq`
 # runs the same suite against a real RabbitMQ 4.x on $(AMQP_URL) to re-lock the
 # expected bytes. Start one with:
 #   docker run -d --rm --name sq-conformance-rmq -p 5672:5672 -p 15672:15672 \

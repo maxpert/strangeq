@@ -62,6 +62,6 @@ else
     echo "=================================================="
     echo "✗ $FAILED TEST(S) FAILED"
     echo "=================================================="
-    echo "Check logs in /tmp/amqp-crash-test*.log"
+    echo "See the per-run server logs printed above by crash_test.sh."
     exit 1
 fi

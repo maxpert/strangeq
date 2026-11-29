@@ -97,6 +97,12 @@ func (s *Server) entityTotals() (server.EntityTotals, bool) {
 			t.Consumers = int64(len(b.GetConsumers()))
 			t.Queues = int64(len(b.GetQueues()))
 			t.Exchanges = int64(len(b.GetExchanges()))
+			if lister, ok := b.(bindingLister); ok {
+				if views, err := lister.ListBindings(); err == nil {
+					n := int64(len(views))
+					t.Bindings = &n
+				}
+			}
 		}
 	}
 	return t, false
@@ -130,23 +136,20 @@ func (s *Server) queueTotals() (queueTotalsResult, bool) {
 	var ready, unacked int64
 	withMsgs := int64(0)
 	for name := range b.GetQueues() {
-		if hasRC {
-			ready += int64(rc.QueueReadyCount(name))
-		}
 		if ok {
 			c := qt.QueueMessageCounts(name)
 			if c.Known {
 				if c.Total > 0 {
 					withMsgs++
 				}
-				if !hasRC {
-					ready += c.Ready
-				}
+				ready += c.Ready
 				unacked += c.Unacked
 			}
+		} else if hasRC {
+			ready += int64(rc.QueueReadyCount(name))
 		}
 	}
-	if hasRC {
+	if ok || hasRC {
 		out.messagesReady = ready
 	}
 	if ok {
