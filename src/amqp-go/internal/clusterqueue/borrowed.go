@@ -193,6 +193,9 @@ func (m *Machine) borrowDeadLetter(q *queueState, env []byte) string {
 		s.appendBorrowRelease(key, 0)
 		return ""
 	}
+	if q.Spec.isRejectPublish() && q.exceedsRejectLimit() {
+		return errorsToCode[ErrMaxLength]
+	}
 	if s.splicedBytes+s.borrowedBytes+uint64(len(env)) > maxSplicedBytes {
 		return errorsToCode[ErrCapacity]
 	}
@@ -200,13 +203,13 @@ func (m *Machine) borrowDeadLetter(q *queueState, env []byte) string {
 	if err != nil {
 		return errorsToCode[err]
 	}
-	m.appendReady(q, messageState{ID: q.LastMessage + 1, Body: bytes.Clone(env), Borrowed: true}, admission, 0, len(env))
 	if s.borrows == nil {
 		s.borrows = make(map[borrowKey]struct{})
 	}
 	s.borrows[key] = struct{}{}
 	s.borrowedBytes += uint64(len(env))
 	s.addCopyKey(ref.Custodian, ref.DeadLetter, q.ID)
+	m.appendReady(q, messageState{ID: q.LastMessage + 1, Body: bytes.Clone(env), Borrowed: true}, admission, 0, len(env))
 	return ""
 }
 

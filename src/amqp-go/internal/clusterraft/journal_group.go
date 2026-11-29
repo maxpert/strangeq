@@ -246,8 +246,13 @@ func (n *journalGroupNode) persistModePrepared(group uint64, op journalGroupOp, 
 		return journalGroupDelta{}, err
 	}
 	var delta journalGroupDelta
-	if immutableReady && processEligible && n.writer.preparedProcessAllowed() && op.canPrepareJournalRecord() {
-		result, err := n.writer.enqueuePreparedMode(group, size, &delta, op)
+	preparedProcess := processEligible && n.writer.preparedProcessAllowed()
+	preparedStrict := !processEligible && size >= journalFrameCRCReuseMinBytes
+	if immutableReady && (preparedProcess || preparedStrict) && op.canPrepareJournalRecord() {
+		if !processEligible {
+			op.bodyCRCRanges = nil
+		}
+		result, err := n.writer.enqueuePreparedWithMode(group, size, processEligible, &delta, op)
 		if err != nil {
 			return journalGroupDelta{}, err
 		}

@@ -44,6 +44,7 @@ func (m *Machine) CloneForSnapshot() Machine {
 	for name, original := range captured.state.Queues {
 		queue := *original
 		queue.Ready = slices.Clone(original.Ready)
+		queue.expirations = maps.Clone(original.expirations)
 		queue.Sessions = maps.Clone(original.Sessions)
 		for id, originalSession := range queue.Sessions {
 			session := *originalSession
@@ -103,8 +104,8 @@ func (s *machineState) validate() error {
 		}
 		ids[q.ID] = true
 		q.name = name
-		if q.Spec.DeadLetter != nil && (!q.Spec.Durable || !q.Spec.DeadLetter.valid()) {
-			return errors.New("invalid dead-letter policy in snapshot")
+		if !q.Spec.valid() {
+			return errors.New("invalid queue policy in snapshot")
 		}
 		if err := s.validateQueue(q); err != nil {
 			return fmt.Errorf("snapshot queue %q: %w", name, err)
@@ -127,12 +128,16 @@ func (s *machineState) validateQueue(q *queueState) error {
 	if q.LastAssignedSession > q.LastSession {
 		return errors.New("invalid consumer assignment cursor in snapshot")
 	}
+	if q.LastActiveUnixNS < 0 {
+		return errors.New("invalid queue activity timestamp in snapshot")
+	}
 	messages := make(map[MessageID]bool, min(len(q.Ready), maxIndexedMessages))
 	attempts := make(map[AttemptID]bool)
 	for _, message := range q.Ready {
 		if err := s.validateMessage(q, messages, message); err != nil {
 			return err
 		}
+		q.readyBytes += uint64(message.logicalBodySize())
 	}
 	for id, sess := range q.Sessions {
 		if id == 0 || id > q.LastSession || sess == nil || sess.Owner == "" || len(sess.Owner) > 128 ||
@@ -177,6 +182,11 @@ func (s *machineState) validateQueue(q *queueState) error {
 		}
 	}
 	slices.Sort(q.pushEligible)
+	for id, exp := range q.expirations {
+		if exp <= 0 || !messages[id] {
+			return errors.New("invalid message expiration in snapshot")
+		}
+	}
 	return nil
 }
 

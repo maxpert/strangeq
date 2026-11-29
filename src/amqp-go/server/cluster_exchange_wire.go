@@ -17,22 +17,35 @@ type clusterBinding struct {
 	Arguments []byte        `msg:"a,omitempty"`
 }
 
+type clusterExchangeBinding struct {
+	Destination string `msg:"d"`
+	Key         string `msg:"k,omitempty"`
+	Arguments   []byte `msg:"a,omitempty"`
+}
+
+func (b clusterExchangeBinding) IsZero() bool {
+	return b.Destination == "" && b.Key == "" && len(b.Arguments) == 0
+}
+
 type clusterExchange struct {
-	Name      string      `msg:"n,omitempty"`
-	Type      string      `msg:"t,omitempty"`
-	Durable   bool        `msg:"d,omitempty"`
-	Internal  bool        `msg:"i,omitempty"`
-	Arguments []byte      `msg:"a,omitempty"`
-	Bindings  bindingList `msg:"b,omitzero"`
+	Name             string              `msg:"n,omitempty"`
+	Type             string              `msg:"t,omitempty"`
+	Durable          bool                `msg:"d,omitempty"`
+	AutoDelete       bool                `msg:"D,omitempty"`
+	Internal         bool                `msg:"i,omitempty"`
+	Arguments        []byte              `msg:"a,omitempty"`
+	Bindings         bindingList         `msg:"b,omitzero"`
+	ExchangeBindings exchangeBindingList `msg:"e,omitzero"`
 }
 
 type clusterExchangeCommand struct {
-	Kind     string          `msg:"k,omitempty"`
-	Name     string          `msg:"n,omitempty"`
-	Exchange clusterExchange `msg:"x"`
-	Binding  clusterBinding  `msg:"b"`
-	IfUnused bool            `msg:"u,omitempty"`
-	Prune    targetList      `msg:"p,omitzero"`
+	Kind            string                 `msg:"k,omitempty"`
+	Name            string                 `msg:"n,omitempty"`
+	Exchange        clusterExchange        `msg:"x"`
+	Binding         clusterBinding         `msg:"b"`
+	ExchangeBinding clusterExchangeBinding `msg:"E,omitzero"`
+	IfUnused        bool                   `msg:"u,omitempty"`
+	Prune           targetList             `msg:"p,omitzero"`
 }
 
 type clusterExchangeReply struct {

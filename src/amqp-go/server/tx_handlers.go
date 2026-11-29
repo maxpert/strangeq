@@ -7,6 +7,7 @@ import (
 	amqperrors "github.com/maxpert/amqp-go/errors"
 	"github.com/maxpert/amqp-go/interfaces"
 	"github.com/maxpert/amqp-go/protocol"
+	"github.com/maxpert/amqp-go/transaction"
 	"go.uber.org/zap"
 )
 
@@ -41,10 +42,6 @@ func (s *Server) handleTxSelect(conn *protocol.Connection, channelID uint16, pay
 		return s.malformed(conn, err, 90, 10)
 	}
 
-	if _, clusterMode := s.Broker.(*ClusterBroker); clusterMode {
-		return s.connectionError(conn, amqperrors.NotImplemented, "NOT_IMPLEMENTED - transactions are unavailable in cluster mode", 90, 10)
-	}
-
 	// Check if channel is in confirm mode; can't be in both
 	if val, ok := conn.Channels.Load(channelID); ok {
 		ch := val.(*protocol.Channel)
@@ -54,6 +51,12 @@ func (s *Server) handleTxSelect(conn *protocol.Connection, channelID uint16, pay
 				zap.String("connection_id", conn.ID))
 			return s.channelError(conn, channelID, amqperrors.PreconditionFailed,
 				"PRECONDITION_FAILED - cannot switch from confirm to tx mode", 90, 10)
+		}
+	}
+
+	if cb, clusterMode := s.Broker.(*ClusterBroker); clusterMode {
+		if dtm, ok := s.TransactionManager.(*transaction.DefaultTransactionManager); ok {
+			dtm.UpgradeUnifiedExecutor(NewClusterTransactionExecutor(cb))
 		}
 	}
 
@@ -209,6 +212,10 @@ func (s *Server) handleTxRollback(conn *protocol.Connection, channelID uint16, p
 			s.Log.Error("Failed to rollback transaction",
 				zap.Error(err),
 				zap.Uint16("channel_id", channelID))
+			if errors.Is(err, interfaces.ErrTransactionNotActive) || errors.Is(err, interfaces.ErrTransactionNotFound) {
+				return s.channelError(conn, channelID, amqperrors.PreconditionFailed,
+					"PRECONDITION_FAILED - channel is not transactional", 90, 30)
+			}
 			return err
 		}
 	} else {

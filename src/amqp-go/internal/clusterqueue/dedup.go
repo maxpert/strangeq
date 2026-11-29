@@ -258,7 +258,7 @@ func (g *publishGate) end() {
 }
 
 // publishTagged applies one tagged sessionless publish (kind 9).
-func (m *Machine) publishTagged(q *queueState, tag PublishTag, body []byte, logical int, origin journalBodyOrigin) QueueResponse {
+func (m *Machine) publishTagged(q *queueState, tag PublishTag, body []byte, logical int, origin journalBodyOrigin, nowUnixNS, msgExpiresAtMS int64) QueueResponse {
 	g := m.beginPublish(tag)
 	if !g.ordered() {
 		return failure(ErrPublishOrder)
@@ -271,7 +271,7 @@ func (m *Machine) publishTagged(q *queueState, tag PublishTag, body []byte, logi
 		g.end()
 		return QueueResponse{Count: 1}
 	}
-	reply := m.publish(q, body, origin, logical)
+	reply := m.publishAt(q, body, origin, logical, deadLetterPublishCredit{}, nowUnixNS, msgExpiresAtMS)
 	if reply.storageErr == nil && reply.Code == "" {
 		g.stored(0)
 		g.end()
@@ -387,7 +387,8 @@ func dedupFor(tag PublishTag) *CommandDedup {
 // EncodeTaggedPublishCommand is EncodePublishCommand for a channel's enqueuer.
 func EncodeTaggedPublishCommand(queue string, incarnation QueueID, record PublishRecord, tag PublishTag) ([]byte, error) {
 	command := QueueCommand{Kind: PublishMessage, Queue: queue, Incarnation: incarnation, Body: record.Body,
-		packedVersion: record.packedVersion(), CommandDedup: dedupFor(tag)}
+		packedVersion: record.packedVersion(), CommandDedup: dedupFor(tag),
+		NowUnixNS: record.NowUnixNS, PublishTTL: publishTTLFor(record.ExpiresAtUnixMS, nil)}
 	return encodeCommand(command, record.Prefix)
 }
 

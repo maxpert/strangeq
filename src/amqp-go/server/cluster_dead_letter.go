@@ -66,14 +66,13 @@ type clusterLocalWorker interface {
 }
 
 func (b *ClusterBroker) clusterDeadLetterPolicy(p *broker.QueuePolicy, durable bool) (*clusterqueue.DeadLetterPolicy, error) {
-	if p == nil {
+	if p == nil || !p.HasDeadLetterExchange {
 		return nil, nil
 	}
-	if !p.ReliableDeadLetter || p.HasMessageTTL || p.HasQueueExpires || p.HasMaxLength || p.HasMaxLengthBytes {
-		return nil, fmt.Errorf("%w: cluster mode supports only the at-least-once dead-letter queue policy", broker.ErrInvalidQueueArgument)
-	}
-	if _, ok := b.cluster.(clusterLocalWorker); !ok || !durable {
-		return nil, fmt.Errorf("%w: clustered at-least-once dead-lettering requires a durable source queue and local Raft workers", broker.ErrInvalidQueueArgument)
+	if p.ReliableDeadLetter {
+		if _, ok := b.cluster.(clusterLocalWorker); !ok || !durable {
+			return nil, fmt.Errorf("%w: clustered at-least-once dead-lettering requires a durable source queue and local Raft workers", broker.ErrInvalidQueueArgument)
+		}
 	}
 	if len(p.DeadLetterExchange) > 255 || len(p.DeadLetterRoutingKey) > 255 ||
 		!utf8.ValidString(p.DeadLetterExchange) || !utf8.ValidString(p.DeadLetterRoutingKey) {
@@ -573,13 +572,27 @@ func (b *ClusterBroker) advanceClusterDeadLetter(ctx context.Context, worker clu
 		if err != nil {
 			continue
 		}
+		reason := broker.DeadLetterRejected
+		switch entry.Reason {
+		case "expired":
+			reason = broker.DeadLetterExpired
+		case "maxlen":
+			reason = broker.DeadLetterMaxLen
+		}
 		message = broker.MakeDeadLetter(&broker.QueuePolicy{
 			DeadLetterExchange: entry.Policy.Exchange, DeadLetterRoutingKey: entry.Policy.RoutingKey,
 			HasDeadLetterRoutingKey: entry.Policy.HasRoutingKey,
-		}, entry.Source, message, broker.DeadLetterRejected, time.Unix(0, entry.Rejected))
+		}, entry.Source, message, reason, time.Unix(0, entry.Rejected))
 		message.DeliveryMode = 2
 		targets := b.deadLetterDestinations(routeCtx, exchanges, message)
 		lent := lentUnconfirmed(entry.DeadLetterTransfer)
+		if reason != broker.DeadLetterRejected && len(targets) > 0 {
+			targets = filterCyclicDeadLetterTargets(targets, message.Headers)
+			if len(targets) == 0 && len(lent) == 0 {
+				updates, _ = ackOrphanSource(updates, entry.DeadLetterTransfer)
+				continue
+			}
+		}
 		if len(targets) == 0 && len(lent) == 0 {
 			continue
 		}
@@ -920,6 +933,23 @@ func submitClusterDeadLetterUpdates(ctx context.Context, worker clusterLocalWork
 	return result.DeadLetterApplied
 }
 
+func filterCyclicDeadLetterTargets(targets map[string]clusterqueue.QueueID, headers map[string]interface{}) map[string]clusterqueue.QueueID {
+	deaths, ok := headers["x-death"].([]interface{})
+	if !ok {
+		return targets
+	}
+	for _, entry := range deaths {
+		tbl, ok := entry.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if q, ok := tbl["queue"].(string); ok {
+			delete(targets, q)
+		}
+	}
+	return targets
+}
+
 func (b *ClusterBroker) deadLetterDestinations(ctx context.Context, exchanges map[string]*clusterExchange, message *protocol.Message) map[string]clusterqueue.QueueID {
 	if message.Exchange == "" {
 		if message.RoutingKey == "" {
@@ -945,9 +975,85 @@ func (b *ClusterBroker) deadLetterDestinations(ctx context.Context, exchanges ma
 	if ex == nil {
 		return nil
 	}
-	targets, err := routeClusterExchange(*ex, message.RoutingKey, message.Headers)
-	if err != nil {
-		return nil
+	lookupExchange := func(name string) (*clusterExchange, error) {
+		if ex, ok := exchanges[name]; ok {
+			return ex, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		lookup, cancel := context.WithTimeout(ctx, clusterDeadLetterLookupDeadline)
+		reply, err := b.exchange(lookup, name, clusterExchangeCommand{Kind: exchangeDescribe})
+		cancel()
+		if err != nil {
+			exchanges[name] = nil
+			return nil, err
+		}
+		got := reply.Exchange
+		got.Internal = false
+		exchanges[name] = &got
+		return &got, nil
+	}
+	var targets []clusterTarget
+	visited := make(map[string]bool)
+	seen := make(map[clusterTarget]bool)
+	curName := message.Exchange
+	for {
+		if visited[curName] {
+			break
+		}
+		cur, err := lookupExchange(curName)
+		if err != nil || cur == nil {
+			break
+		}
+		before := len(targets)
+		var walk func(ex clusterExchange) error
+		walk = func(ex clusterExchange) error {
+			if visited[ex.Name] {
+				return nil
+			}
+			visited[ex.Name] = true
+			matched, err := routeClusterExchange(ex, message.RoutingKey, message.Headers)
+			if err != nil {
+				return err
+			}
+			for _, t := range matched {
+				if !seen[t] {
+					seen[t] = true
+					targets = append(targets, t)
+				}
+			}
+			for _, eb := range ex.ExchangeBindings {
+				matchedEx, err := matchClusterBinding(ex.Type, eb.Key, eb.Arguments, message.RoutingKey, message.Headers)
+				if err != nil {
+					return err
+				}
+				if matchedEx {
+					if visited[eb.Destination] {
+						continue
+					}
+					dst, err := lookupExchange(eb.Destination)
+					if err != nil || dst == nil {
+						continue
+					}
+					if err := walk(*dst); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}
+		if err := walk(*cur); err != nil {
+			return nil
+		}
+		if len(targets) > before {
+			break
+		}
+		alt := alternateExchangeName(cur.Arguments)
+		if alt == "" || visited[alt] {
+			break
+		}
+		curName = alt
 	}
 	names := make(map[string]clusterqueue.QueueID, len(targets))
 	for _, target := range targets {

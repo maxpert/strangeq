@@ -141,8 +141,8 @@ func (z *clusterBinding) Msgsize() (s int) {
 func (z *clusterExchange) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
 	// check for omitted fields
-	zb0001Len := uint32(6)
-	var zb0001Mask uint8 /* 6 bits */
+	zb0001Len := uint32(8)
+	var zb0001Mask uint8 /* 8 bits */
 	_ = zb0001Mask
 	if z.Name == "" {
 		zb0001Len--
@@ -156,17 +156,25 @@ func (z *clusterExchange) MarshalMsg(b []byte) (o []byte, err error) {
 		zb0001Len--
 		zb0001Mask |= 0x4
 	}
-	if z.Internal == false {
+	if z.AutoDelete == false {
 		zb0001Len--
 		zb0001Mask |= 0x8
 	}
-	if z.Arguments == nil {
+	if z.Internal == false {
 		zb0001Len--
 		zb0001Mask |= 0x10
 	}
-	if z.Bindings.IsZero() {
+	if z.Arguments == nil {
 		zb0001Len--
 		zb0001Mask |= 0x20
+	}
+	if z.Bindings.IsZero() {
+		zb0001Len--
+		zb0001Mask |= 0x40
+	}
+	if z.ExchangeBindings.IsZero() {
+		zb0001Len--
+		zb0001Mask |= 0x80
 	}
 	// variable map header, size zb0001Len
 	o = append(o, 0x80|uint8(zb0001Len))
@@ -189,21 +197,35 @@ func (z *clusterExchange) MarshalMsg(b []byte) (o []byte, err error) {
 			o = msgp.AppendBool(o, z.Durable)
 		}
 		if (zb0001Mask & 0x8) == 0 { // if not omitted
+			// string "D"
+			o = append(o, 0xa1, 0x44)
+			o = msgp.AppendBool(o, z.AutoDelete)
+		}
+		if (zb0001Mask & 0x10) == 0 { // if not omitted
 			// string "i"
 			o = append(o, 0xa1, 0x69)
 			o = msgp.AppendBool(o, z.Internal)
 		}
-		if (zb0001Mask & 0x10) == 0 { // if not omitted
+		if (zb0001Mask & 0x20) == 0 { // if not omitted
 			// string "a"
 			o = append(o, 0xa1, 0x61)
 			o = msgp.AppendBytes(o, z.Arguments)
 		}
-		if (zb0001Mask & 0x20) == 0 { // if not omitted
+		if (zb0001Mask & 0x40) == 0 { // if not omitted
 			// string "b"
 			o = append(o, 0xa1, 0x62)
 			o, err = z.Bindings.MarshalMsg(o)
 			if err != nil {
 				err = msgp.WrapError(err, "Bindings")
+				return
+			}
+		}
+		if (zb0001Mask & 0x80) == 0 { // if not omitted
+			// string "e"
+			o = append(o, 0xa1, 0x65)
+			o, err = z.ExchangeBindings.MarshalMsg(o)
+			if err != nil {
+				err = msgp.WrapError(err, "ExchangeBindings")
 				return
 			}
 		}
@@ -247,6 +269,12 @@ func (z *clusterExchange) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				err = msgp.WrapError(err, "Durable")
 				return
 			}
+		case "D":
+			z.AutoDelete, bts, err = msgp.ReadBoolBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "AutoDelete")
+				return
+			}
 		case "i":
 			z.Internal, bts, err = msgp.ReadBoolBytes(bts)
 			if err != nil {
@@ -265,6 +293,12 @@ func (z *clusterExchange) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				err = msgp.WrapError(err, "Bindings")
 				return
 			}
+		case "e":
+			bts, err = z.ExchangeBindings.UnmarshalMsg(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "ExchangeBindings")
+				return
+			}
 		default:
 			bts, err = msgp.Skip(bts)
 			if err != nil {
@@ -279,7 +313,98 @@ func (z *clusterExchange) UnmarshalMsg(bts []byte) (o []byte, err error) {
 
 // Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
 func (z *clusterExchange) Msgsize() (s int) {
-	s = 1 + 2 + msgp.StringPrefixSize + len(z.Name) + 2 + msgp.StringPrefixSize + len(z.Type) + 2 + msgp.BoolSize + 2 + msgp.BoolSize + 2 + msgp.BytesPrefixSize + len(z.Arguments) + 2 + z.Bindings.Msgsize()
+	s = 1 + 2 + msgp.StringPrefixSize + len(z.Name) + 2 + msgp.StringPrefixSize + len(z.Type) + 2 + msgp.BoolSize + 2 + msgp.BoolSize + 2 + msgp.BoolSize + 2 + msgp.BytesPrefixSize + len(z.Arguments) + 2 + z.Bindings.Msgsize() + 2 + z.ExchangeBindings.Msgsize()
+	return
+}
+
+// MarshalMsg implements msgp.Marshaler
+func (z *clusterExchangeBinding) MarshalMsg(b []byte) (o []byte, err error) {
+	o = msgp.Require(b, z.Msgsize())
+	// check for omitted fields
+	zb0001Len := uint32(3)
+	var zb0001Mask uint8 /* 3 bits */
+	_ = zb0001Mask
+	if z.Key == "" {
+		zb0001Len--
+		zb0001Mask |= 0x2
+	}
+	if z.Arguments == nil {
+		zb0001Len--
+		zb0001Mask |= 0x4
+	}
+	// variable map header, size zb0001Len
+	o = append(o, 0x80|uint8(zb0001Len))
+
+	// skip if no fields are to be emitted
+	if zb0001Len != 0 {
+		// string "d"
+		o = append(o, 0xa1, 0x64)
+		o = msgp.AppendString(o, z.Destination)
+		if (zb0001Mask & 0x2) == 0 { // if not omitted
+			// string "k"
+			o = append(o, 0xa1, 0x6b)
+			o = msgp.AppendString(o, z.Key)
+		}
+		if (zb0001Mask & 0x4) == 0 { // if not omitted
+			// string "a"
+			o = append(o, 0xa1, 0x61)
+			o = msgp.AppendBytes(o, z.Arguments)
+		}
+	}
+	return
+}
+
+// UnmarshalMsg implements msgp.Unmarshaler
+func (z *clusterExchangeBinding) UnmarshalMsg(bts []byte) (o []byte, err error) {
+	var field []byte
+	_ = field
+	var zb0001 uint32
+	zb0001, bts, err = msgp.ReadMapHeaderBytes(bts)
+	if err != nil {
+		err = msgp.WrapError(err)
+		return
+	}
+	for zb0001 > 0 {
+		zb0001--
+		field, bts, err = msgp.ReadMapKeyZC(bts)
+		if err != nil {
+			err = msgp.WrapError(err)
+			return
+		}
+		switch msgp.UnsafeString(field) {
+		case "d":
+			z.Destination, bts, err = msgp.ReadStringBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Destination")
+				return
+			}
+		case "k":
+			z.Key, bts, err = msgp.ReadStringBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Key")
+				return
+			}
+		case "a":
+			z.Arguments, bts, err = msgp.ReadBytesBytes(bts, z.Arguments)
+			if err != nil {
+				err = msgp.WrapError(err, "Arguments")
+				return
+			}
+		default:
+			bts, err = msgp.Skip(bts)
+			if err != nil {
+				err = msgp.WrapError(err)
+				return
+			}
+		}
+	}
+	o = bts
+	return
+}
+
+// Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
+func (z *clusterExchangeBinding) Msgsize() (s int) {
+	s = 1 + 2 + msgp.StringPrefixSize + len(z.Destination) + 2 + msgp.StringPrefixSize + len(z.Key) + 2 + msgp.BytesPrefixSize + len(z.Arguments)
 	return
 }
 
@@ -287,8 +412,8 @@ func (z *clusterExchange) Msgsize() (s int) {
 func (z *clusterExchangeCommand) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
 	// check for omitted fields
-	zb0001Len := uint32(6)
-	var zb0001Mask uint8 /* 6 bits */
+	zb0001Len := uint32(7)
+	var zb0001Mask uint8 /* 7 bits */
 	_ = zb0001Mask
 	if z.Kind == "" {
 		zb0001Len--
@@ -298,13 +423,17 @@ func (z *clusterExchangeCommand) MarshalMsg(b []byte) (o []byte, err error) {
 		zb0001Len--
 		zb0001Mask |= 0x2
 	}
-	if z.IfUnused == false {
+	if z.ExchangeBinding.IsZero() {
 		zb0001Len--
 		zb0001Mask |= 0x10
 	}
-	if z.Prune.IsZero() {
+	if z.IfUnused == false {
 		zb0001Len--
 		zb0001Mask |= 0x20
+	}
+	if z.Prune.IsZero() {
+		zb0001Len--
+		zb0001Mask |= 0x40
 	}
 	// variable map header, size zb0001Len
 	o = append(o, 0x80|uint8(zb0001Len))
@@ -336,11 +465,46 @@ func (z *clusterExchangeCommand) MarshalMsg(b []byte) (o []byte, err error) {
 			return
 		}
 		if (zb0001Mask & 0x10) == 0 { // if not omitted
+			// string "E"
+			o = append(o, 0xa1, 0x45)
+			// check for omitted fields
+			zb0002Len := uint32(3)
+			var zb0002Mask uint8 /* 3 bits */
+			_ = zb0002Mask
+			if z.ExchangeBinding.Key == "" {
+				zb0002Len--
+				zb0002Mask |= 0x2
+			}
+			if z.ExchangeBinding.Arguments == nil {
+				zb0002Len--
+				zb0002Mask |= 0x4
+			}
+			// variable map header, size zb0002Len
+			o = append(o, 0x80|uint8(zb0002Len))
+
+			// skip if no fields are to be emitted
+			if zb0002Len != 0 {
+				// string "d"
+				o = append(o, 0xa1, 0x64)
+				o = msgp.AppendString(o, z.ExchangeBinding.Destination)
+				if (zb0002Mask & 0x2) == 0 { // if not omitted
+					// string "k"
+					o = append(o, 0xa1, 0x6b)
+					o = msgp.AppendString(o, z.ExchangeBinding.Key)
+				}
+				if (zb0002Mask & 0x4) == 0 { // if not omitted
+					// string "a"
+					o = append(o, 0xa1, 0x61)
+					o = msgp.AppendBytes(o, z.ExchangeBinding.Arguments)
+				}
+			}
+		}
+		if (zb0001Mask & 0x20) == 0 { // if not omitted
 			// string "u"
 			o = append(o, 0xa1, 0x75)
 			o = msgp.AppendBool(o, z.IfUnused)
 		}
-		if (zb0001Mask & 0x20) == 0 { // if not omitted
+		if (zb0001Mask & 0x40) == 0 { // if not omitted
 			// string "p"
 			o = append(o, 0xa1, 0x70)
 			o, err = z.Prune.MarshalMsg(o)
@@ -395,6 +559,47 @@ func (z *clusterExchangeCommand) UnmarshalMsg(bts []byte) (o []byte, err error) 
 				err = msgp.WrapError(err, "Binding")
 				return
 			}
+		case "E":
+			var zb0002 uint32
+			zb0002, bts, err = msgp.ReadMapHeaderBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "ExchangeBinding")
+				return
+			}
+			for zb0002 > 0 {
+				zb0002--
+				field, bts, err = msgp.ReadMapKeyZC(bts)
+				if err != nil {
+					err = msgp.WrapError(err, "ExchangeBinding")
+					return
+				}
+				switch msgp.UnsafeString(field) {
+				case "d":
+					z.ExchangeBinding.Destination, bts, err = msgp.ReadStringBytes(bts)
+					if err != nil {
+						err = msgp.WrapError(err, "ExchangeBinding", "Destination")
+						return
+					}
+				case "k":
+					z.ExchangeBinding.Key, bts, err = msgp.ReadStringBytes(bts)
+					if err != nil {
+						err = msgp.WrapError(err, "ExchangeBinding", "Key")
+						return
+					}
+				case "a":
+					z.ExchangeBinding.Arguments, bts, err = msgp.ReadBytesBytes(bts, z.ExchangeBinding.Arguments)
+					if err != nil {
+						err = msgp.WrapError(err, "ExchangeBinding", "Arguments")
+						return
+					}
+				default:
+					bts, err = msgp.Skip(bts)
+					if err != nil {
+						err = msgp.WrapError(err, "ExchangeBinding")
+						return
+					}
+				}
+			}
 		case "u":
 			z.IfUnused, bts, err = msgp.ReadBoolBytes(bts)
 			if err != nil {
@@ -421,7 +626,7 @@ func (z *clusterExchangeCommand) UnmarshalMsg(bts []byte) (o []byte, err error) 
 
 // Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
 func (z *clusterExchangeCommand) Msgsize() (s int) {
-	s = 1 + 2 + msgp.StringPrefixSize + len(z.Kind) + 2 + msgp.StringPrefixSize + len(z.Name) + 2 + z.Exchange.Msgsize() + 2 + z.Binding.Msgsize() + 2 + msgp.BoolSize + 2 + z.Prune.Msgsize()
+	s = 1 + 2 + msgp.StringPrefixSize + len(z.Kind) + 2 + msgp.StringPrefixSize + len(z.Name) + 2 + z.Exchange.Msgsize() + 2 + z.Binding.Msgsize() + 2 + 1 + 2 + msgp.StringPrefixSize + len(z.ExchangeBinding.Destination) + 2 + msgp.StringPrefixSize + len(z.ExchangeBinding.Key) + 2 + msgp.BytesPrefixSize + len(z.ExchangeBinding.Arguments) + 2 + msgp.BoolSize + 2 + z.Prune.Msgsize()
 	return
 }
 

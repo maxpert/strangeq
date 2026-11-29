@@ -89,12 +89,9 @@ func clusterOptions(cfg *config.AMQPConfig) (cluster.Config, error) {
 		}
 		seeds = append(seeds, cluster.Peer{ID: id, Address: addr})
 	}
-	// This isolated experiment applies only to local process durability. All
-	// data shards on the node share one payload budget, rather than one each.
-	var hotPayloads *clusterqueue.HotPayloadCacheSet
-	if c.Local && cfg.Durability() == interfaces.DurabilityProcess {
-		hotPayloads = clusterqueue.NewShardedHotPayloadCache()
-	}
+	// All data shards on the node share one bounded payload cache across both
+	// local and multi-node cluster modes to avoid cold journal read pressure.
+	hotPayloads := clusterqueue.NewShardedHotPayloadCache()
 	options := cluster.Config{
 		ClusterID: c.ID, Peer: cluster.Peer{ID: c.NodeID, Address: c.PeerAddress}, Seeds: seeds,
 		Discovery: c.Discovery,
@@ -110,10 +107,7 @@ func clusterOptions(cfg *config.AMQPConfig) (cluster.Config, error) {
 		ExperimentalJournalBodyCompression:      c.ExperimentalJournalBodyCompression,
 		ExperimentalJournalSmallBodyCompression: c.ExperimentalJournalSmallBodyCompression,
 		NewMachine: func(shard uint64) clusterraft.Machine {
-			if hotPayloads != nil {
-				return server.NewClusterHotPayloadMachine(hotPayloads.ForShard(shard))
-			}
-			return server.NewClusterMachine()
+			return server.NewClusterHotPayloadMachine(hotPayloads.ForShard(shard))
 		},
 		ExpiryCommand: func(now time.Time) []byte {
 			request, _ := clusterqueue.EncodeCommand(clusterqueue.QueueCommand{Kind: clusterqueue.ExpireSessions, Deadline: now.UnixNano()})

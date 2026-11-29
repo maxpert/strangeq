@@ -8,6 +8,7 @@ import (
 	"hash/crc32"
 	"io"
 	"maps"
+	"math"
 	"slices"
 
 	"github.com/maxpert/amqp-go/internal/clusterproposal"
@@ -72,11 +73,12 @@ func (m *Machine) CaptureRefSnapshotWithPrefix() func(prefixes ...[]byte) ([]byt
 }
 
 type refEncoder struct {
-	pages   []byte
-	page    []byte
-	scratch []byte
-	refs    []clusterproposal.BodyRef
-	prevID  uint64
+	pages          []byte
+	page           []byte
+	scratch        []byte
+	refs           []clusterproposal.BodyRef
+	prevID         uint64
+	hasExpirations bool
 	// prevHead is the dictionary header of the record before, or nil.
 	prevHead *journalHead
 }
@@ -94,6 +96,10 @@ func (e *refEncoder) flush() {
 
 // record appends one message. attempt is nonzero only for flights.
 func (e *refEncoder) record(m messageState, attempt uint64) error {
+	return e.recordWithExpiry(m, attempt, 0)
+}
+
+func (e *refEncoder) recordWithExpiry(m messageState, attempt uint64, expiresAtMS int64) error {
 	var head *journalHead
 	if m.cold != nil {
 		head = m.cold.head
@@ -103,14 +109,14 @@ func (e *refEncoder) record(m messageState, attempt uint64) error {
 	}
 	refs := len(e.refs)
 	repeat := head != nil && head == e.prevHead && len(e.page) > 0
-	rec, err := e.compose(m, attempt, repeat)
+	rec, err := e.compose(m, attempt, expiresAtMS, repeat)
 	if err != nil {
 		return err
 	}
 	if repeat && len(e.page)+len(rec) > refPageBytes {
 		// The record opens the next page, and a page never starts with a repeat.
 		e.refs = e.refs[:refs]
-		if rec, err = e.compose(m, attempt, false); err != nil {
+		if rec, err = e.compose(m, attempt, expiresAtMS, false); err != nil {
 			return err
 		}
 	}
@@ -123,7 +129,7 @@ func (e *refEncoder) record(m messageState, attempt uint64) error {
 }
 
 // compose encodes the record of m. It appends m's refs to e.refs, but leaves the delta base to record.
-func (e *refEncoder) compose(m messageState, attempt uint64, repeat bool) ([]byte, error) {
+func (e *refEncoder) compose(m messageState, attempt uint64, expiresAtMS int64, repeat bool) ([]byte, error) {
 	rec := e.scratch[:0]
 	if attempt != 0 {
 		rec = binary.AppendUvarint(rec, attempt)
@@ -156,6 +162,9 @@ func (e *refEncoder) compose(m messageState, attempt uint64, repeat bool) ([]byt
 		}
 	}
 	rec = append(rec, flags)
+	if e.hasExpirations {
+		rec = binary.AppendUvarint(rec, uint64(expiresAtMS))
+	}
 	if m.LogicalSize != 0 {
 		rec = binary.AppendUvarint(rec, uint64(m.LogicalSize))
 	}
@@ -187,15 +196,24 @@ func (e *refEncoder) compose(m messageState, attempt uint64, repeat bool) ([]byt
 	return rec, nil
 }
 
+func (m *Machine) hasMessageExpirations() bool {
+	for _, q := range m.state.Queues {
+		if len(q.expirations) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Machine) encodeRefSnapshot(prefixes [][]byte) ([]byte, []clusterproposal.BodyRef, error) {
 	s := &m.state
-	var e refEncoder
+	e := refEncoder{hasExpirations: m.hasMessageExpirations()}
 	header := refSnapshotHeader{Format: machineFormat, Queues: make(map[string]refQueueCounts, len(s.Queues))}
 	for _, name := range m.queueNames() {
 		q := s.Queues[name]
 		counts := refQueueCounts{Ready: uint64(len(q.Ready))}
 		for _, message := range q.Ready {
-			if err := e.record(message, 0); err != nil {
+			if err := e.recordWithExpiry(message, 0, q.expiration(message.ID)); err != nil {
 				return nil, nil, err
 			}
 		}
@@ -211,7 +229,8 @@ func (m *Machine) encodeRefSnapshot(prefixes [][]byte) ([]byte, []clusterproposa
 			e.prevID = 0
 			var prev AttemptID
 			for _, attempt := range slices.Sorted(maps.Keys(sess.Flights)) {
-				if err := e.record(sess.Flights[attempt], uint64(attempt-prev)); err != nil {
+				msg := sess.Flights[attempt]
+				if err := e.recordWithExpiry(msg, uint64(attempt-prev), q.expiration(msg.ID)); err != nil {
 					return nil, nil, err
 				}
 				prev = attempt
@@ -219,6 +238,7 @@ func (m *Machine) encodeRefSnapshot(prefixes [][]byte) ([]byte, []clusterproposa
 			sess.Flights = nil
 		}
 		q.Ready = nil
+		q.expirations = nil
 		header.Queues[name] = counts
 	}
 	header.DeadLetters = uint64(len(s.DeadLetters))
@@ -234,6 +254,7 @@ func (m *Machine) encodeRefSnapshot(prefixes [][]byte) ([]byte, []clusterproposa
 	s.Enqueuers = s.sortedEnqueuers()
 	header.State = *s
 	wire := header.wire()
+	wire.Expirations = e.hasExpirations
 	hdr, err := wire.MarshalMsg(make([]byte, 0, wire.Msgsize()))
 	if err != nil {
 		return nil, nil, err
@@ -285,13 +306,15 @@ func (m *Machine) RestoreRefs(state []byte, refs []clusterproposal.BodyRef,
 }
 
 type refDecoder struct {
-	pages  []byte
-	page   []byte
-	refs   []clusterproposal.BodyRef
-	used   int
-	retain func(start, end int64) (io.ReaderAt, func(), error)
-	state  *machineState
-	prevID uint64
+	pages          []byte
+	page           []byte
+	refs           []clusterproposal.BodyRef
+	used           int
+	retain         func(start, end int64) (io.ReaderAt, func(), error)
+	state          *machineState
+	prevID         uint64
+	hasExpirations bool
+	lastExpiresAt  int64
 	// prevHead is the dictionary header of the record before on this page, or nil.
 	prevHead *journalHead
 }
@@ -356,6 +379,17 @@ func (d *refDecoder) message(reserve uint16, flight bool, prevAttempt AttemptID)
 	}
 	m = messageState{ID: MessageID(d.prevID), Redelivered: flags&recRedelivered != 0,
 		DeadLetterCopyUsed: flags&recCopyUsed != 0, DeadLetterReserve: reserve, Borrowed: flags&recBorrowed != 0}
+	d.lastExpiresAt = 0
+	if d.hasExpirations {
+		exp, err := d.uvarint()
+		if err != nil {
+			return m, 0, err
+		}
+		if exp > math.MaxInt64 {
+			return m, 0, fmt.Errorf("%w: bad expiration", errInvalidRefSnapshot)
+		}
+		d.lastExpiresAt = int64(exp)
+	}
 	if m.Borrowed && flags&(recInline|recLogical|recSpliced) != recInline {
 		return m, 0, fmt.Errorf("%w: unexpected borrowed record", errInvalidRefSnapshot)
 	}
@@ -509,7 +543,7 @@ func (m *Machine) buildRefState(next *machineState, data []byte, refs []clusterp
 		budget -= count
 		return nil
 	}
-	d := &refDecoder{pages: pages, refs: refs, retain: retain, state: next}
+	d := &refDecoder{pages: pages, refs: refs, retain: retain, state: next, hasExpirations: wire.Expirations}
 	for _, name := range slices.Sorted(maps.Keys(next.Queues)) {
 		q, counts := next.Queues[name], header.Queues[name]
 		if _, counted := header.Queues[name]; q == nil || !counted {
@@ -526,6 +560,9 @@ func (m *Machine) buildRefState(next *machineState, data []byte, refs []clusterp
 				return err
 			}
 			q.Ready = append(q.Ready, message)
+			if d.lastExpiresAt > 0 {
+				q.setExpiration(message.ID, d.lastExpiresAt)
+			}
 		}
 		if len(q.Ready) == 0 {
 			q.Ready = nil
@@ -550,6 +587,9 @@ func (m *Machine) buildRefState(next *machineState, data []byte, refs []clusterp
 					return err
 				}
 				sess.Flights[attempt] = message
+				if d.lastExpiresAt > 0 {
+					q.setExpiration(message.ID, d.lastExpiresAt)
+				}
 			}
 		}
 	}

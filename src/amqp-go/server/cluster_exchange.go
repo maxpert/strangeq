@@ -29,6 +29,9 @@ const (
 	exchangeBind                 = "bind"
 	exchangeUnbind               = "unbind"
 	exchangePrune                = "prune"
+	exchangeBindEx               = "bind-ex"
+	exchangeUnbindEx             = "unbind-ex"
+	exchangePruneEx              = "prune-ex"
 	exchangeList                 = "list"
 	maxExchangeSnapshot          = 8 << 20
 	exchangeSnapshotFraming      = 8 // an empty exchangeSnapshot: map header, key "x", array header
@@ -219,7 +222,7 @@ func (m *ClusterMachine) applyExchange(request clusterExchangeCommand) clusterEx
 			return clusterExchangeReply{Code: "invalid"}
 		}
 		if exists || builtinOK {
-			if want.Type != old.Type || want.Durable != old.Durable || want.Internal != old.Internal || !bytes.Equal(want.Arguments, old.Arguments) {
+			if want.Type != old.Type || want.Durable != old.Durable || want.AutoDelete != old.AutoDelete || want.Internal != old.Internal || !exchangeArgsEquivalent(want.Arguments, old.Arguments) {
 				return clusterExchangeReply{Code: "inequivalent"}
 			}
 			return clusterExchangeReply{}
@@ -228,12 +231,13 @@ func (m *ClusterMachine) applyExchange(request clusterExchangeCommand) clusterEx
 			return clusterExchangeReply{Code: "limit"}
 		}
 		want.Bindings = nil
+		want.ExchangeBindings = nil
 		old = want
 	case exchangeDelete:
 		if builtinOK {
 			return clusterExchangeReply{Code: "binding"}
 		}
-		if request.IfUnused && len(old.Bindings) > 0 {
+		if request.IfUnused && (len(old.Bindings) > 0 || len(old.ExchangeBindings) > 0) {
 			return clusterExchangeReply{Code: "in-use"}
 		}
 		m.exchangeBytes -= exchangeRecordSize(old)
@@ -252,19 +256,63 @@ func (m *ClusterMachine) applyExchange(request clusterExchangeCommand) clusterEx
 		old.Bindings = slices.DeleteFunc(slices.Clone(old.Bindings), func(existing clusterBinding) bool {
 			return existing.Target.Queue == binding.Target.Queue && existing.Target.Incarnation < binding.Target.Incarnation
 		})
-		if len(old.Bindings) >= maxExchangeBindings {
+		if len(old.Bindings)+len(old.ExchangeBindings) >= maxExchangeBindings {
 			return clusterExchangeReply{Code: "limit"}
 		}
 		old.Bindings = append(old.Bindings, binding)
 	case exchangeUnbind:
 		binding := request.Binding
+		before := len(old.Bindings)
 		old.Bindings = slices.DeleteFunc(slices.Clone(old.Bindings), func(existing clusterBinding) bool {
 			return existing.Target == binding.Target && existing.Key == binding.Key && bytes.Equal(existing.Arguments, binding.Arguments)
 		})
+		if m.maybeAutoDeleteLocked(request.Name, prior, old, builtinOK, len(old.Bindings) < before) {
+			return clusterExchangeReply{}
+		}
 	case exchangePrune:
+		before := len(old.Bindings)
 		old.Bindings = slices.DeleteFunc(slices.Clone(old.Bindings), func(binding clusterBinding) bool {
 			return slices.Contains(request.Prune, binding.Target)
 		})
+		if m.maybeAutoDeleteLocked(request.Name, prior, old, builtinOK, len(old.Bindings) < before) {
+			return clusterExchangeReply{}
+		}
+	case exchangeBindEx:
+		eb := request.ExchangeBinding
+		if eb.Destination == "" || len(eb.Destination) > 255 || eb.Destination == request.Name || len(eb.Key) > 255 || len(eb.Arguments) > 64<<10 {
+			return clusterExchangeReply{Code: "binding"}
+		}
+		for _, existing := range old.ExchangeBindings {
+			if existing.Destination == eb.Destination && existing.Key == eb.Key && bytes.Equal(existing.Arguments, eb.Arguments) {
+				return clusterExchangeReply{}
+			}
+		}
+		if len(old.Bindings)+len(old.ExchangeBindings) >= maxExchangeBindings {
+			return clusterExchangeReply{Code: "limit"}
+		}
+		old.ExchangeBindings = append(slices.Clone(old.ExchangeBindings), eb)
+	case exchangeUnbindEx:
+		eb := request.ExchangeBinding
+		before := len(old.ExchangeBindings)
+		old.ExchangeBindings = slices.DeleteFunc(slices.Clone(old.ExchangeBindings), func(existing clusterExchangeBinding) bool {
+			if existing.Destination != eb.Destination || existing.Key != eb.Key {
+				return false
+			}
+			return len(eb.Arguments) == 0 || bytes.Equal(existing.Arguments, eb.Arguments)
+		})
+		if m.maybeAutoDeleteLocked(request.Name, prior, old, builtinOK, len(old.ExchangeBindings) < before) {
+			return clusterExchangeReply{}
+		}
+	case exchangePruneEx:
+		before := len(old.ExchangeBindings)
+		old.ExchangeBindings = slices.DeleteFunc(slices.Clone(old.ExchangeBindings), func(existing clusterExchangeBinding) bool {
+			return slices.ContainsFunc(request.Prune, func(t clusterTarget) bool {
+				return t.Queue == existing.Destination
+			})
+		})
+		if m.maybeAutoDeleteLocked(request.Name, prior, old, builtinOK, len(old.ExchangeBindings) < before) {
+			return clusterExchangeReply{}
+		}
 	default:
 		return clusterExchangeReply{Code: "invalid"}
 	}
@@ -278,6 +326,41 @@ func (m *ClusterMachine) applyExchange(request clusterExchangeCommand) clusterEx
 	m.exchanges[request.Name] = old
 	m.exchangeBytes = used
 	return clusterExchangeReply{}
+}
+
+func (m *ClusterMachine) maybeAutoDeleteLocked(name string, prior, updated clusterExchange, builtinOK, removed bool) bool {
+	if !removed || !updated.AutoDelete || builtinOK || len(updated.Bindings) > 0 || len(updated.ExchangeBindings) > 0 {
+		return false
+	}
+	m.exchangeBytes -= exchangeRecordSize(prior)
+	delete(m.exchanges, name)
+	return true
+}
+
+func exchangeArgsEquivalent(wantWire, oldWire []byte) bool {
+	if bytes.Equal(wantWire, oldWire) {
+		return true
+	}
+	wantMap, err := decodeClusterArguments(wantWire)
+	if err != nil {
+		return false
+	}
+	oldMap, err := decodeClusterArguments(oldWire)
+	if err != nil {
+		return false
+	}
+	o, oOK := oldMap["alternate-exchange"]
+	n, nOK := wantMap["alternate-exchange"]
+	if oOK != nOK {
+		return false
+	}
+	if !oOK {
+		return true
+	}
+	return protocol.FieldTablesEqual(
+		map[string]interface{}{"alternate-exchange": o},
+		map[string]interface{}{"alternate-exchange": n},
+	)
 }
 
 // sortedExchanges lists the exchanges by name, the order every snapshot and list reply uses.
@@ -383,7 +466,9 @@ func (m *ClusterMachine) restore(data []byte, restoreQueues func(*clusterqueue.M
 	previous := ""
 	for _, exchange := range snapshot.Exchanges {
 		// Names strictly increase, so a slice cannot collapse duplicates into one map entry.
-		if exchange.Name == "" || exchange.Name <= previous || !isSupportedExchangeType(exchange.Type) || len(exchange.Bindings) > maxExchangeBindings {
+		if exchange.Name == "" || exchange.Name <= previous || !isSupportedExchangeType(exchange.Type) ||
+			len(exchange.Bindings) > maxExchangeBindings || len(exchange.ExchangeBindings) > maxExchangeBindings ||
+			len(exchange.Bindings)+len(exchange.ExchangeBindings) > maxExchangeBindings {
 			return errors.New("invalid exchange in snapshot")
 		}
 		previous = exchange.Name
@@ -439,9 +524,6 @@ func (b *ClusterBroker) exchange(ctx context.Context, name string, request clust
 }
 
 func (b *ClusterBroker) DeclareExchange(name, kind string, durable, autoDelete, internal bool, args map[string]interface{}) error {
-	if autoDelete || args["alternate-exchange"] != nil {
-		return fmt.Errorf("%w: auto-delete and alternate exchanges are unavailable in cluster mode", broker.ErrInvalidBindingArgument)
-	}
 	wire, err := protocol.EncodeCanonicalFieldTable(args)
 	if err != nil {
 		return fmt.Errorf("%w: %w", broker.ErrInvalidBindingArgument, err)
@@ -449,7 +531,7 @@ func (b *ClusterBroker) DeclareExchange(name, kind string, durable, autoDelete, 
 	ctx, cancel := clusterContext()
 	defer cancel()
 	_, err = b.exchange(ctx, name, clusterExchangeCommand{Kind: exchangeDeclare, Exchange: clusterExchange{
-		Name: name, Type: kind, Durable: durable, Internal: internal, Arguments: wire,
+		Name: name, Type: kind, Durable: durable, AutoDelete: autoDelete, Internal: internal, Arguments: wire,
 	}})
 	return err
 }
@@ -475,7 +557,11 @@ func (b *ClusterBroker) DeleteExchange(name string, ifUnused bool) error {
 	if errors.Is(err, interfaces.ErrExchangeNotFound) {
 		return nil
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	b.cleanupIncomingExchangeBindings(ctx, name)
+	return nil
 }
 
 func (b *ClusterBroker) pruneObsoleteBindings(ctx context.Context, name string) error {
@@ -488,6 +574,7 @@ func (b *ClusterBroker) pruneObsoleteBindings(ctx context.Context, name string) 
 	}
 	var stale []clusterTarget
 	seen := make(map[clusterTarget]struct{})
+	hasLive := false
 	for _, binding := range reply.Exchange.Bindings {
 		target := binding.Target
 		if _, ok := seen[target]; ok {
@@ -497,21 +584,120 @@ func (b *ClusterBroker) pruneObsoleteBindings(ctx context.Context, name string) 
 		info, err := b.describe(ctx, target.Queue)
 		switch {
 		case errors.Is(err, clusterqueue.ErrQueueNotFound):
+			stale = append(stale, target)
 		case err != nil:
 			return err
 		case info.Incarnation == target.Incarnation:
-			return fmt.Errorf("%w: exchange %q", broker.ErrExchangeInUse, name)
+			hasLive = true
+		default:
+			stale = append(stale, target)
 		}
-		stale = append(stale, target)
 	}
-	if len(stale) == 0 {
-		return nil
+	var staleEx []clusterTarget
+	seenEx := make(map[string]struct{})
+	for _, eb := range reply.Exchange.ExchangeBindings {
+		if _, ok := seenEx[eb.Destination]; ok {
+			continue
+		}
+		seenEx[eb.Destination] = struct{}{}
+		_, err := b.exchange(ctx, eb.Destination, clusterExchangeCommand{Kind: exchangeDescribe})
+		switch {
+		case errors.Is(err, interfaces.ErrExchangeNotFound):
+			staleEx = append(staleEx, clusterTarget{Queue: eb.Destination, Incarnation: 1})
+		case err != nil:
+			return err
+		default:
+			hasLive = true
+		}
 	}
-	_, err = b.exchange(ctx, name, clusterExchangeCommand{Kind: exchangePrune, Prune: stale})
-	if errors.Is(err, interfaces.ErrExchangeNotFound) {
-		return nil
+	if len(stale) > 0 {
+		if _, err := b.exchange(ctx, name, clusterExchangeCommand{Kind: exchangePrune, Prune: stale}); err != nil && !errors.Is(err, interfaces.ErrExchangeNotFound) {
+			return err
+		}
 	}
-	return err
+	if len(staleEx) > 0 {
+		if _, err := b.exchange(ctx, name, clusterExchangeCommand{Kind: exchangePruneEx, Prune: staleEx}); err != nil && !errors.Is(err, interfaces.ErrExchangeNotFound) {
+			return err
+		}
+	}
+	if hasLive {
+		return fmt.Errorf("%w: exchange %q", broker.ErrExchangeInUse, name)
+	}
+	return nil
+}
+
+func (b *ClusterBroker) cleanupIncomingExchangeBindings(ctx context.Context, deleted string) {
+	exchanges, err := b.listAllExchanges(ctx)
+	if err != nil {
+		return
+	}
+	toClean := []string{deleted}
+	cleaned := map[string]struct{}{deleted: {}}
+	for len(toClean) > 0 {
+		dst := toClean[0]
+		toClean = toClean[1:]
+		pruneArg := []clusterTarget{{Queue: dst, Incarnation: 1}}
+		for _, ex := range exchanges {
+			hasDest := false
+			for _, eb := range ex.ExchangeBindings {
+				if eb.Destination == dst {
+					hasDest = true
+					break
+				}
+			}
+			if !hasDest {
+				continue
+			}
+			if _, err := b.exchange(ctx, ex.Name, clusterExchangeCommand{Kind: exchangePruneEx, Prune: pruneArg}); err != nil {
+				continue
+			}
+			if ex.AutoDelete {
+				if _, visited := cleaned[ex.Name]; visited {
+					continue
+				}
+				_, derr := b.exchange(ctx, ex.Name, clusterExchangeCommand{Kind: exchangeDescribe})
+				if errors.Is(derr, interfaces.ErrExchangeNotFound) {
+					cleaned[ex.Name] = struct{}{}
+					toClean = append(toClean, ex.Name)
+				}
+			}
+		}
+	}
+}
+
+func (b *ClusterBroker) listAllExchanges(ctx context.Context) ([]clusterExchange, error) {
+	if b == nil || b.cluster == nil {
+		return nil, nil
+	}
+	data, err := exchangeRequest(clusterExchangeCommand{Kind: exchangeList})
+	if err != nil {
+		return nil, err
+	}
+	var replies [][]byte
+	if query, ok := b.cluster.(clusterShardReader); ok {
+		replies, err = query.SubmitEachShard(ctx, data)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		raw, err := b.cluster.Submit(ctx, "\x00exchange:", data)
+		if err != nil {
+			return nil, err
+		}
+		replies = [][]byte{raw}
+	}
+	var out []clusterExchange
+	for _, raw := range replies {
+		var reply clusterExchangeReply
+		if err := unmarshalExchange(&reply, raw); err != nil {
+			return nil, err
+		}
+		if reply.Code != "" {
+			return nil, reply.err("")
+		}
+		out = append(out, reply.Exchanges...)
+	}
+	return out, nil
 }
 
 func (b *ClusterBroker) BindQueue(queue, exchange, key string, args map[string]interface{}) error {
@@ -560,11 +746,91 @@ func (b *ClusterBroker) UnbindQueueWithArguments(queue, exchange, key string, ar
 	return err
 }
 
-func (*ClusterBroker) BindExchange(string, string, string, map[string]interface{}) error {
-	return fmt.Errorf("%w: exchange-to-exchange bindings are unavailable in cluster mode", broker.ErrInvalidBindingArgument)
+func (b *ClusterBroker) BindExchange(destination, source, routingKey string, arguments map[string]interface{}) error {
+	if source == "" {
+		return fmt.Errorf("%w: cannot bind from default exchange", broker.ErrInvalidBindingArgument)
+	}
+	if destination == "" {
+		return fmt.Errorf("%w: cannot bind to default exchange", broker.ErrInvalidBindingArgument)
+	}
+	ctx, cancel := clusterContext()
+	defer cancel()
+	src, err := b.exchange(ctx, source, clusterExchangeCommand{Kind: exchangeDescribe})
+	if err != nil {
+		return err
+	}
+	if src.Exchange.Type == "headers" {
+		if err := broker.ValidateHeadersBinding(arguments); err != nil {
+			return err
+		}
+	}
+	if _, err := b.exchange(ctx, destination, clusterExchangeCommand{Kind: exchangeDescribe}); err != nil {
+		return err
+	}
+	if source == destination {
+		return fmt.Errorf("%w: exchange binding cycle detected: %s -> %s", broker.ErrInvalidBindingArgument, destination, source)
+	}
+	cycle, err := b.wouldCreateExchangeCycle(ctx, destination, source)
+	if err != nil {
+		return err
+	}
+	if cycle {
+		return fmt.Errorf("%w: exchange binding cycle detected: binding %s -> %s would create a cycle", broker.ErrInvalidBindingArgument, destination, source)
+	}
+	wire, err := protocol.EncodeCanonicalFieldTable(arguments)
+	if err != nil {
+		return fmt.Errorf("%w: %w", broker.ErrInvalidBindingArgument, err)
+	}
+	_, err = b.exchange(ctx, source, clusterExchangeCommand{
+		Kind:            exchangeBindEx,
+		ExchangeBinding: clusterExchangeBinding{Destination: destination, Key: routingKey, Arguments: wire},
+	})
+	return err
 }
-func (*ClusterBroker) UnbindExchange(string, string, string) error {
-	return fmt.Errorf("%w: exchange-to-exchange bindings are unavailable in cluster mode", broker.ErrInvalidBindingArgument)
+
+func (b *ClusterBroker) wouldCreateExchangeCycle(ctx context.Context, destination, source string) (bool, error) {
+	visited := make(map[string]struct{})
+	var reachable func(string) (bool, error)
+	reachable = func(current string) (bool, error) {
+		if current == source {
+			return true, nil
+		}
+		if _, ok := visited[current]; ok {
+			return false, nil
+		}
+		visited[current] = struct{}{}
+		reply, err := b.exchange(ctx, current, clusterExchangeCommand{Kind: exchangeDescribe})
+		if errors.Is(err, interfaces.ErrExchangeNotFound) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		for _, eb := range reply.Exchange.ExchangeBindings {
+			hit, err := reachable(eb.Destination)
+			if err != nil || hit {
+				return hit, err
+			}
+		}
+		return false, nil
+	}
+	return reachable(destination)
+}
+
+func (b *ClusterBroker) UnbindExchange(destination, source, routingKey string) error {
+	if source == "" || destination == "" {
+		return nil
+	}
+	ctx, cancel := clusterContext()
+	defer cancel()
+	_, err := b.exchange(ctx, source, clusterExchangeCommand{
+		Kind:            exchangeUnbindEx,
+		ExchangeBinding: clusterExchangeBinding{Destination: destination, Key: routingKey},
+	})
+	if errors.Is(err, interfaces.ErrExchangeNotFound) {
+		return nil
+	}
+	return err
 }
 
 func (b *ClusterBroker) route(ctx context.Context, name, key string, headers map[string]interface{}) ([]clusterTarget, error) {
@@ -572,7 +838,127 @@ func (b *ClusterBroker) route(ctx context.Context, name, key string, headers map
 	if err != nil {
 		return nil, err
 	}
-	return routeClusterExchange(reply.Exchange, key, headers)
+	if reply.Exchange.Internal {
+		return nil, broker.ErrExchangeInternal
+	}
+	if len(reply.Exchange.ExchangeBindings) == 0 && len(reply.Exchange.Arguments) == 0 {
+		return routeClusterExchange(reply.Exchange, key, headers)
+	}
+
+	visited := make(map[string]struct{})
+	seen := make(map[clusterTarget]struct{})
+	targets := make([]clusterTarget, 0)
+	if err := b.collectClusterTargets(ctx, reply.Exchange, key, headers, visited, seen, &targets); err != nil {
+		return nil, err
+	}
+	cur := reply.Exchange
+	for len(targets) == 0 {
+		ae := alternateExchangeName(cur.Arguments)
+		if ae == "" {
+			break
+		}
+		if _, already := visited[ae]; already {
+			break
+		}
+		aeReply, err := b.exchange(ctx, ae, clusterExchangeCommand{Kind: exchangeDescribe})
+		if errors.Is(err, interfaces.ErrExchangeNotFound) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		if err := b.collectClusterTargets(ctx, aeReply.Exchange, key, headers, visited, seen, &targets); err != nil {
+			return nil, err
+		}
+		cur = aeReply.Exchange
+	}
+	return targets, nil
+}
+
+func (b *ClusterBroker) collectClusterTargets(
+	ctx context.Context,
+	ex clusterExchange,
+	key string,
+	headers map[string]interface{},
+	visited map[string]struct{},
+	seen map[clusterTarget]struct{},
+	targets *[]clusterTarget,
+) error {
+	if _, ok := visited[ex.Name]; ok {
+		return nil
+	}
+	visited[ex.Name] = struct{}{}
+
+	for _, binding := range ex.Bindings {
+		match, err := matchClusterBinding(ex.Type, binding.Key, binding.Arguments, key, headers)
+		if err != nil {
+			return err
+		}
+		if _, ok := seen[binding.Target]; match && !ok {
+			seen[binding.Target] = struct{}{}
+			*targets = append(*targets, binding.Target)
+		}
+	}
+
+	var staleEx []clusterTarget
+	for _, eb := range ex.ExchangeBindings {
+		match, err := matchClusterBinding(ex.Type, eb.Key, eb.Arguments, key, headers)
+		if err != nil {
+			return err
+		}
+		if !match {
+			continue
+		}
+		if _, ok := visited[eb.Destination]; ok {
+			continue
+		}
+		destReply, err := b.exchange(ctx, eb.Destination, clusterExchangeCommand{Kind: exchangeDescribe})
+		if errors.Is(err, interfaces.ErrExchangeNotFound) {
+			staleEx = append(staleEx, clusterTarget{Queue: eb.Destination, Incarnation: 1})
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if err := b.collectClusterTargets(ctx, destReply.Exchange, key, headers, visited, seen, targets); err != nil {
+			return err
+		}
+	}
+	if len(staleEx) > 0 {
+		_, _ = b.exchange(ctx, ex.Name, clusterExchangeCommand{Kind: exchangePruneEx, Prune: staleEx})
+	}
+	return nil
+}
+
+func alternateExchangeName(rawArgs []byte) string {
+	if len(rawArgs) == 0 {
+		return ""
+	}
+	args, err := decodeClusterArguments(rawArgs)
+	if err != nil {
+		return ""
+	}
+	ae, _ := args["alternate-exchange"].(string)
+	return ae
+}
+
+func matchClusterBinding(exType, bindKey string, bindArgs []byte, routingKey string, headers map[string]interface{}) (bool, error) {
+	switch exType {
+	case "direct":
+		return bindKey == routingKey, nil
+	case "fanout":
+		return true, nil
+	case "topic":
+		return broker.MatchTopicPattern(bindKey, routingKey), nil
+	case "headers":
+		args, err := decodeClusterArguments(bindArgs)
+		if err != nil {
+			return false, err
+		}
+		return broker.MatchHeaders(args, headers), nil
+	default:
+		return false, nil
+	}
 }
 
 func routeClusterExchange(ex clusterExchange, key string, headers map[string]interface{}) ([]clusterTarget, error) {
@@ -582,20 +968,9 @@ func routeClusterExchange(ex clusterExchange, key string, headers map[string]int
 	targets := make([]clusterTarget, 0)
 	seen := make(map[clusterTarget]struct{})
 	for _, binding := range ex.Bindings {
-		var match bool
-		switch ex.Type {
-		case "direct":
-			match = binding.Key == key
-		case "fanout":
-			match = true
-		case "topic":
-			match = broker.MatchTopicPattern(binding.Key, key)
-		case "headers":
-			args, err := decodeClusterArguments(binding.Arguments)
-			if err != nil {
-				return nil, err
-			}
-			match = broker.MatchHeaders(args, headers)
+		match, err := matchClusterBinding(ex.Type, binding.Key, binding.Arguments, key, headers)
+		if err != nil {
+			return nil, err
 		}
 		if _, ok := seen[binding.Target]; match && !ok {
 			seen[binding.Target] = struct{}{}
@@ -631,17 +1006,16 @@ func (b *ClusterBroker) GetExchanges() map[string]*protocol.Exchange {
 		for _, ex := range reply.Exchanges {
 			args, err := decodeClusterArguments(ex.Arguments)
 			if err == nil {
-				result[ex.Name] = &protocol.Exchange{Name: ex.Name, Kind: ex.Type, Durable: ex.Durable, Internal: ex.Internal, Arguments: args}
+				result[ex.Name] = &protocol.Exchange{Name: ex.Name, Kind: ex.Type, Durable: ex.Durable, AutoDelete: ex.AutoDelete, Internal: ex.Internal, Arguments: args}
 			}
 		}
 	}
 	return result
 }
 
-// ListBindings returns every live queue binding in the replicated cluster
-// exchange catalog. Bindings targeting deleted or superseded queue
-// incarnations are filtered out against the live queue catalog so management
-// listings and DELETE /api/bindings match only active bindings.
+// ListBindings returns every live queue and exchange-to-exchange binding in the
+// replicated cluster exchange catalog. Bindings targeting deleted or superseded
+// queue incarnations (or deleted destination exchanges) are filtered out.
 func (b *ClusterBroker) ListBindings() ([]broker.BindingView, error) {
 	if b == nil || b.cluster == nil {
 		return nil, nil
@@ -662,7 +1036,14 @@ func (b *ClusterBroker) ListBindings() ([]broker.BindingView, error) {
 		return nil, err
 	}
 	var exchanges []clusterExchange
+	hasQueueBindings := false
 	hasBindings := false
+	liveExchanges := map[string]struct{}{
+		"amq.direct":  {},
+		"amq.fanout":  {},
+		"amq.topic":   {},
+		"amq.headers": {},
+	}
 	for _, raw := range exReplies {
 		var reply clusterExchangeReply
 		if err := unmarshalExchange(&reply, raw); err != nil {
@@ -672,7 +1053,12 @@ func (b *ClusterBroker) ListBindings() ([]broker.BindingView, error) {
 			return nil, reply.err("")
 		}
 		for _, ex := range reply.Exchanges {
+			liveExchanges[ex.Name] = struct{}{}
 			if len(ex.Bindings) > 0 {
+				hasQueueBindings = true
+				hasBindings = true
+			}
+			if len(ex.ExchangeBindings) > 0 {
 				hasBindings = true
 			}
 			exchanges = append(exchanges, ex)
@@ -682,25 +1068,28 @@ func (b *ClusterBroker) ListBindings() ([]broker.BindingView, error) {
 		return []broker.BindingView{}, nil
 	}
 
-	queueCmd, err := clusterqueue.EncodeCommand(clusterqueue.QueueCommand{Kind: clusterqueue.ListQueues})
-	if err != nil {
-		return nil, err
-	}
-	queueReplies, err := query.SubmitEachShard(ctx, queueCmd)
-	if err != nil {
-		return nil, err
-	}
-	liveQueues := make(map[string]clusterqueue.QueueID)
-	for _, raw := range queueReplies {
-		reply, err := clusterqueue.DecodeResponse(raw)
+	var liveQueues map[string]clusterqueue.QueueID
+	if hasQueueBindings {
+		queueCmd, err := clusterqueue.EncodeCommand(clusterqueue.QueueCommand{Kind: clusterqueue.ListQueues})
 		if err != nil {
 			return nil, err
 		}
-		if err := reply.Err(); err != nil {
+		queueReplies, err := query.SubmitEachShard(ctx, queueCmd)
+		if err != nil {
 			return nil, err
 		}
-		for _, info := range reply.Queues {
-			liveQueues[info.Name] = info.Incarnation
+		liveQueues = make(map[string]clusterqueue.QueueID)
+		for _, raw := range queueReplies {
+			reply, err := clusterqueue.DecodeResponse(raw)
+			if err != nil {
+				return nil, err
+			}
+			if err := reply.Err(); err != nil {
+				return nil, err
+			}
+			for _, info := range reply.Queues {
+				liveQueues[info.Name] = info.Incarnation
+			}
 		}
 	}
 
@@ -720,6 +1109,22 @@ func (b *ClusterBroker) ListBindings() ([]broker.BindingView, error) {
 				Destination:     binding.Target.Queue,
 				DestinationType: "queue",
 				RoutingKey:      binding.Key,
+				Arguments:       args,
+			})
+		}
+		for _, eb := range ex.ExchangeBindings {
+			if _, exists := liveExchanges[eb.Destination]; !exists {
+				continue
+			}
+			args, err := decodeClusterArguments(eb.Arguments)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, broker.BindingView{
+				Source:          ex.Name,
+				Destination:     eb.Destination,
+				DestinationType: "exchange",
+				RoutingKey:      eb.Key,
 				Arguments:       args,
 			})
 		}

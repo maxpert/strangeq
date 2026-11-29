@@ -1,6 +1,8 @@
 package clusterqueue
 
 import (
+	"bytes"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -220,4 +222,186 @@ func TestRegisteredConsumerCreditAssignsOnPublishAndAckWithoutClaims(t *testing.
 		DeclareQueue, OpenQueueSession, OpenQueueSession, PublishMessage, PublishBatch,
 		AckMessage, AckMessage, ClaimMessage, AckMessage, AckMessage, PublishMessage, AckMessage,
 	}, kinds, "the only added transitions are ordinary publish and ordered ACK commits, including their exact retries")
+}
+
+func TestReadAssignmentsDenseWindowSparseFallbackLookaheadAndByteLimit(t *testing.T) {
+	setup := func(t *testing.T, prefetch uint32) (*Machine, QueueCommand) {
+		t.Helper()
+		m := new(Machine)
+		declared := apply(t, m, QueueCommand{Kind: DeclareQueue, Queue: queueName})
+		require.NoError(t, declared.Err())
+		reg := QueueCommand{
+			Kind: OpenQueueSession, Queue: queueName, Incarnation: declared.Queue.Incarnation,
+			Session: 1, Owner: "registered", Prefetch: prefetch, Consumer: true, AutoAssign: true, Deadline: 100,
+		}
+		require.NoError(t, apply(t, m, reg).Err())
+		return m, reg
+	}
+
+	t.Run("dense_window_partial_lookahead_and_gaps", func(t *testing.T) {
+		m, reg := setup(t, 10)
+		for i := range 7 {
+			require.NoError(t, apply(t, m, QueueCommand{
+				Kind: PublishMessage, Queue: queueName, Incarnation: reg.Incarnation, Body: []byte{byte('a' + i)},
+			}).Err())
+		}
+		// Ack attempt 2 to introduce a gap inside a dense window:
+		// Flights={1,3,4,5,6,7} (len 6), AssignedThrough=7, from after=1 width=6 <= min(6, 4*MaxClaimBatchMessages).
+		require.NoError(t, apply(t, m, QueueCommand{
+			Kind: AckMessage, Queue: queueName, Incarnation: reg.Incarnation,
+			Session: reg.Session, Owner: reg.Owner, Sequence: 1, Attempt: 2,
+		}).Err())
+
+		req := QueueCommand{
+			Queue: reg.Queue, Incarnation: reg.Incarnation, Session: reg.Session, Owner: reg.Owner,
+			ClaimLimit: 2, ClaimBytes: MaxClaimBatchBytes,
+		}
+		// Partial cursor lookahead: 3rd attempt (5) exists after {3,4}, so cursor stops at 4.
+		deliveries, through, err := m.ReadAssignments(req, 1)
+		require.NoError(t, err)
+		require.Equal(t, []Delivery{
+			{MessageID: 3, Attempt: 3, Body: []byte{'c'}},
+			{MessageID: 4, Attempt: 4, Body: []byte{'d'}},
+		}, deliveries)
+		require.Equal(t, AttemptID(4), through)
+
+		// Next page has 3 attempts {5,6,7} with limit 3: exact fit advances to AssignedThrough (7).
+		req.ClaimLimit = 3
+		deliveries, through, err = m.ReadAssignments(req, through)
+		require.NoError(t, err)
+		require.Equal(t, []Delivery{
+			{MessageID: 5, Attempt: 5, Body: []byte{'e'}},
+			{MessageID: 6, Attempt: 6, Body: []byte{'f'}},
+			{MessageID: 7, Attempt: 7, Body: []byte{'g'}},
+		}, deliveries)
+		require.Equal(t, AttemptID(7), through)
+
+		// Ack the tail attempt (7) while reading an earlier suffix: when no attempt
+		// exists past the returned prefix, cursor advances all the way to AssignedThrough.
+		require.NoError(t, apply(t, m, QueueCommand{
+			Kind: AckMessage, Queue: queueName, Incarnation: reg.Incarnation,
+			Session: reg.Session, Owner: reg.Owner, Sequence: 2, Attempt: 7,
+		}).Err())
+		req.ClaimLimit = 2
+		deliveries, through, err = m.ReadAssignments(req, 4)
+		require.NoError(t, err)
+		require.Equal(t, []Delivery{
+			{MessageID: 5, Attempt: 5, Body: []byte{'e'}},
+			{MessageID: 6, Attempt: 6, Body: []byte{'f'}},
+		}, deliveries)
+		require.Equal(t, AttemptID(7), through)
+	})
+
+	t.Run("dense_window_byte_limit_truncation", func(t *testing.T) {
+		m, reg := setup(t, 10)
+		for _, n := range []int{60, 60, 10} {
+			require.NoError(t, apply(t, m, QueueCommand{
+				Kind: PublishMessage, Queue: queueName, Incarnation: reg.Incarnation, Body: bytes.Repeat([]byte{'x'}, n),
+			}).Err())
+		}
+		req := QueueCommand{
+			Queue: reg.Queue, Incarnation: reg.Incarnation, Session: reg.Session, Owner: reg.Owner,
+			ClaimLimit: 3, ClaimBytes: 100,
+		}
+		deliveries, through, err := m.ReadAssignments(req, 0)
+		require.NoError(t, err)
+		require.Len(t, deliveries, 1)
+		require.Equal(t, AttemptID(1), deliveries[0].Attempt)
+		require.Equal(t, AttemptID(1), through)
+
+		deliveries, through, err = m.ReadAssignments(req, through)
+		require.NoError(t, err)
+		require.Len(t, deliveries, 2)
+		require.Equal(t, AttemptID(2), deliveries[0].Attempt)
+		require.Equal(t, AttemptID(3), deliveries[1].Attempt)
+		require.Equal(t, AttemptID(3), through)
+
+		// Single message exceeding ClaimBytes is still delivered when deliveries is empty,
+		// then truncated before the next attempt.
+		req.ClaimBytes = 30
+		deliveries, through, err = m.ReadAssignments(req, 0)
+		require.NoError(t, err)
+		require.Len(t, deliveries, 1)
+		require.Equal(t, AttemptID(1), deliveries[0].Attempt)
+		require.Equal(t, AttemptID(1), through)
+	})
+
+	t.Run("sparse_window_fallback_and_byte_truncation", func(t *testing.T) {
+		m, reg := setup(t, 1)
+		// Publish 1 so registered session is at credit=1/1 (full), preventing further auto-assigns.
+		require.NoError(t, apply(t, m, QueueCommand{
+			Kind: PublishMessage, Queue: queueName, Incarnation: reg.Incarnation, Body: []byte("init"),
+		}).Err())
+
+		// Have a legacy pull session claim 150 attempts to advance LastAttempt far ahead,
+		// then ack attempt 1, raise registered credit to 4, and publish 3.
+		pull := QueueCommand{
+			Kind: OpenQueueSession, Queue: queueName, Incarnation: reg.Incarnation,
+			Session: 2, Owner: "pull", Prefetch: 200, Consumer: true, Deadline: 100,
+		}
+		require.NoError(t, apply(t, m, pull).Err())
+		for i := range 150 {
+			require.NoError(t, apply(t, m, QueueCommand{
+				Kind: PublishMessage, Queue: queueName, Incarnation: reg.Incarnation, Body: []byte("pull"),
+			}).Err())
+			claim := pull
+			claim.Kind, claim.Sequence = ClaimMessage, uint64(i+1)
+			require.NoError(t, apply(t, m, claim).Err())
+		}
+		require.NoError(t, apply(t, m, QueueCommand{
+			Kind: AckMessage, Queue: queueName, Incarnation: reg.Incarnation,
+			Session: reg.Session, Owner: reg.Owner, Sequence: 1, Attempt: 1,
+		}).Err())
+		require.NoError(t, apply(t, m, QueueCommand{
+			Kind: SetAssignmentCredit, Queue: queueName, Incarnation: reg.Incarnation,
+			Session: reg.Session, Owner: reg.Owner, Sequence: 2, Prefetch: 4,
+		}).Err())
+		for _, n := range []int{60, 60, 10} {
+			require.NoError(t, apply(t, m, QueueCommand{
+				Kind: PublishMessage, Queue: queueName, Incarnation: reg.Incarnation, Body: bytes.Repeat([]byte{'s'}, n),
+			}).Err())
+		}
+
+		// width = 154 - 1 = 153 > min(3, 4*MaxClaimBatchMessages), forcing sparse fallback.
+		req := QueueCommand{
+			Queue: reg.Queue, Incarnation: reg.Incarnation, Session: reg.Session, Owner: reg.Owner,
+			ClaimLimit: 3, ClaimBytes: 100,
+		}
+		deliveries, through, err := m.ReadAssignments(req, 1)
+		require.NoError(t, err)
+		require.Len(t, deliveries, 1)
+		require.Equal(t, AttemptID(152), deliveries[0].Attempt)
+		require.Equal(t, AttemptID(152), through)
+
+		deliveries, through, err = m.ReadAssignments(req, through)
+		require.NoError(t, err)
+		require.Len(t, deliveries, 2)
+		require.Equal(t, AttemptID(153), deliveries[0].Attempt)
+		require.Equal(t, AttemptID(154), deliveries[1].Attempt)
+		require.Equal(t, AttemptID(154), through)
+	})
+
+	t.Run("dense_window_max_uint64_boundary_no_overflow", func(t *testing.T) {
+		m, reg := setup(t, 4)
+		q := m.state.Queues[queueName]
+		sess := q.Sessions[reg.Session]
+		const base = AttemptID(math.MaxUint64 - 2)
+		if sess.Flights == nil {
+			sess.Flights = make(map[AttemptID]messageState)
+		}
+		sess.Flights[base+1] = messageState{ID: 1, Body: []byte("a")}
+		sess.Flights[base+2] = messageState{ID: 2, Body: []byte("b")}
+		sess.AssignedThrough = math.MaxUint64
+
+		req := QueueCommand{
+			Queue: reg.Queue, Incarnation: reg.Incarnation, Session: reg.Session, Owner: reg.Owner,
+			ClaimLimit: 2, ClaimBytes: MaxClaimBatchBytes,
+		}
+		deliveries, through, err := m.ReadAssignments(req, base)
+		require.NoError(t, err)
+		require.Len(t, deliveries, 2)
+		require.Equal(t, base+1, deliveries[0].Attempt)
+		require.Equal(t, AttemptID(math.MaxUint64), deliveries[1].Attempt)
+		require.Equal(t, AttemptID(math.MaxUint64), through)
+	})
 }

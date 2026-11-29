@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maxpert/amqp-go/internal/clusterproposal"
 	"github.com/stretchr/testify/require"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -229,6 +230,129 @@ func TestJournalPreparedRecordWriteBoundaryChargingAndFailure(t *testing.T) {
 			writer.mu.Unlock()
 		})
 	}
+}
+
+func TestJournalPreparedRecordStrictImmutableWriteEnforcesSyncAndSkipsStaging(t *testing.T) {
+	file := &gatedJournalFile{
+		syncStarted: make(chan struct{}, 4),
+		syncRelease: make(chan error, 4),
+	}
+	limits := journalLimits{pendingBytes: 1 << 20, pendingRequests: 4, batchBytes: 1 << 20, batchRequests: 4}
+	writer, err := newJournalWriter(file, 0, 1, limits)
+	require.NoError(t, err)
+	writer.durability = &journalDurability{}
+	t.Cleanup(func() {
+		close(file.syncRelease)
+		_ = writer.close()
+	})
+	require.False(t, writer.preparedProcessAllowed())
+
+	op := preparedRecordOp(65536, 7)
+	rangeResolved := false
+	op.bodyCRCRanges = func(command []byte) []clusterproposal.BodyRange {
+		rangeResolved = true
+		return []clusterproposal.BodyRange{{Offset: 0, Length: clusterproposal.MinBodyChecksumBytes}}
+	}
+	size, err := op.size()
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, size, journalFrameCRCReuseMinBytes)
+
+	type persistResult struct {
+		delta journalGroupDelta
+		err   error
+	}
+	done := make(chan persistResult, 1)
+	node := journalGroupNode{writer: writer}
+	go func() {
+		delta, persistErr := node.persistModePrepared(11, op, false, true)
+		done <- persistResult{delta: delta, err: persistErr}
+	}()
+
+	select {
+	case <-file.syncStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("strict prepared write never reached sync gate")
+	}
+	select {
+	case early := <-done:
+		t.Fatalf("strict prepared write completed before sync: %+v", early)
+	default:
+	}
+
+	// Staging slots stay lazy/untouched when the strict write takes the prepared path.
+	for range cap(writer.staging.free) {
+		b := <-writer.staging.free
+		require.Nil(t, b)
+		writer.staging.free <- b
+	}
+
+	file.syncRelease <- nil
+	var res persistResult
+	select {
+	case res = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("strict prepared write did not complete after sync release")
+	}
+	require.NoError(t, res.err)
+	require.False(t, rangeResolved, "strict writes must clear bodyCRCRanges before preparing")
+	require.Nil(t, res.delta.bodyChecksums, "strict writes must not emit process-mode body checksums")
+	require.EqualValues(t, 1, writer.stats.syncs.Load())
+
+	raw := make([]byte, size)
+	_, err = op.encode(raw)
+	require.NoError(t, err)
+	want, _, err := encodeJournalFrameRawCRCReference(nil, 1, []journalRecord{{group: 11, body: raw}})
+	require.NoError(t, err)
+	require.Equal(t, want, file.bytes())
+	_, err = scanJournal(bytes.NewReader(file.bytes()), int64(len(file.bytes())), -1, 1, func(records []journalRecord) error {
+		_, err := decodeJournalGroupOp(records[0])
+		return err
+	})
+	require.NoError(t, err)
+}
+
+func TestJournalPreparedRecordStrictSegmentSyncAndNonImmutableFallback(t *testing.T) {
+	syncCalls := 0
+	out, reader, state, err := openJournalSegmentsWithQuota(t.TempDir(), true, 2<<20, 4<<20, journalSegmentHooks{
+		syncFile: func(f *os.File) error {
+			syncCalls++
+			return f.Sync()
+		},
+	}, nil)
+	require.NoError(t, err)
+	limits := journalLimits{pendingBytes: 1 << 20, pendingRequests: 4, batchBytes: 1 << 20, batchRequests: 4}
+	writer, err := newJournalWriter(out, state.end, state.nextSequence, limits)
+	require.NoError(t, err)
+	writer.durability = &journalDurability{}
+	t.Cleanup(func() { _ = writer.close(); _ = reader.Close() })
+
+	node := journalGroupNode{writer: writer}
+	syncCalls = 0
+	op := preparedRecordOp(65536, 7)
+	delta, err := node.persistModePrepared(11, op, false, true)
+	require.NoError(t, err)
+	require.Nil(t, delta.bodyChecksums)
+	require.Equal(t, 1, syncCalls, "strict immutable prepared write must sync segment")
+	require.EqualValues(t, 1, writer.stats.syncs.Load())
+	for range cap(writer.staging.free) {
+		b := <-writer.staging.free
+		require.Nil(t, b)
+		writer.staging.free <- b
+	}
+
+	// Non-immutable strict writes must still use the raw staging encoder and sync.
+	_, err = node.persistModePrepared(11, op, false, false)
+	require.NoError(t, err)
+	require.Equal(t, 2, syncCalls)
+	acquiredStaging := false
+	for range cap(writer.staging.free) {
+		b := <-writer.staging.free
+		if b != nil {
+			acquiredStaging = true
+		}
+		writer.staging.free <- b
+	}
+	require.True(t, acquiredStaging, "non-immutable write must use staging buffer")
 }
 
 func BenchmarkJournalPreparedRecordPipeline(b *testing.B) {

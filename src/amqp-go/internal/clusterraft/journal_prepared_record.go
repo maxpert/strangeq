@@ -54,10 +54,19 @@ func (op journalGroupOp) canPrepareJournalRecord() bool {
 }
 
 func (w *journalWriter) enqueuePreparedMode(group uint64, size int, delta *journalGroupDelta, op journalGroupOp) (<-chan journalCompletion, error) {
-	return w.enqueueRecordMode(group, size, false, true, delta, func() (journalRecord, journalScratchLoan, error) {
-		// Activation can withdraw relaxation while this constructor waits for
-		// admission. If so, retain the original staging encoder and sync behavior.
-		if !w.preparedProcessAllowed() || !op.canPrepareJournalRecord() {
+	return w.enqueuePreparedWithMode(group, size, true, delta, op)
+}
+
+func (w *journalWriter) enqueuePreparedWithMode(group uint64, size int, processEligible bool, delta *journalGroupDelta, op journalGroupOp) (<-chan journalCompletion, error) {
+	if !processEligible {
+		op.bodyCRCRanges = nil
+	}
+	return w.enqueueRecordMode(group, size, !processEligible, processEligible, delta, func() (journalRecord, journalScratchLoan, error) {
+		// Activation can withdraw relaxation while a process-eligible
+		// constructor waits for admission. If so, retain the original staging
+		// encoder and sync behavior. Strict writes prepare directly with
+		// syncRequired = true and no process-mode body CRC proofs.
+		if (processEligible && !w.preparedProcessAllowed()) || !op.canPrepareJournalRecord() {
 			staging := w.staging.acquire(size)
 			body := staging.buffer[:size:size]
 			var err error

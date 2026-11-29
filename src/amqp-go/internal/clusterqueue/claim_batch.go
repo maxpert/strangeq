@@ -21,11 +21,13 @@ func validClaimBatchCommand(c QueueCommand) bool {
 		c.ClaimLimit > 0 && c.ClaimLimit <= MaxClaimBatchMessages &&
 		c.ClaimBytes > 0 && c.ClaimBytes <= MaxClaimBatchBytes &&
 		len(c.Body) == 0 && c.Attempt == 0 && c.Settlement == 0 && len(c.Attempts) == 0 &&
-		c.Prefetch == 0 && !c.Consumer && c.Deadline == 0 && !c.IfEmpty && !c.IfUnused &&
-		!c.QueueSpec.Durable && !c.QueueSpec.AutoDelete && !c.QueueSpec.Exclusive && len(c.QueueSpec.Arguments) == 0
+		c.Prefetch == 0 && !c.Consumer && c.Deadline == 0 && !c.IfEmpty && !c.IfUnused && c.QueueSpec.IsZero()
 }
 
-func (q *queueState) claimBatch(c QueueCommand, sess *sessionState) outcome {
+func (m *Machine) claimBatch(c QueueCommand, q *queueState, sess *sessionState) outcome {
+	if c.NowUnixNS > 0 {
+		m.expireHeadReady(q, c.NowUnixNS)
+	}
 	first := q.claim(sess)
 	if first.Code != "" {
 		return outcome{Code: first.Code, Ready: uint64(len(q.Ready))}
@@ -35,7 +37,13 @@ func (q *queueState) claimBatch(c QueueCommand, sess *sessionState) outcome {
 	// budget. The byte limit applies to all additional records.
 	batch := outcome{BatchFirst: first.Attempt, BatchCount: 1}
 	remainingBytes := int(c.ClaimBytes) - sess.Flights[first.Attempt].logicalBodySize()
-	for batch.BatchCount < c.ClaimLimit && len(q.Ready) > 0 && q.Ready[0].logicalBodySize() <= remainingBytes {
+	for batch.BatchCount < c.ClaimLimit {
+		if c.NowUnixNS > 0 {
+			m.expireHeadReady(q, c.NowUnixNS)
+		}
+		if len(q.Ready) == 0 || q.Ready[0].logicalBodySize() > remainingBytes {
+			break
+		}
 		size := q.Ready[0].logicalBodySize()
 		if next := q.claim(sess); next.Code != "" {
 			break

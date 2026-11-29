@@ -79,19 +79,36 @@ func (m *Machine) ReadAssignments(request QueueCommand, after AttemptID) ([]Deli
 		return nil, after, nil
 	}
 
-	attempts := make([]AttemptID, 0, len(session.Flights))
-	for attempt := range session.Flights {
-		if attempt > after {
-			attempts = append(attempts, attempt)
+	limit := int(request.ClaimLimit)
+	var stackAttempts [MaxClaimBatchMessages + 1]AttemptID
+	var attempts []AttemptID
+	width := session.AssignedThrough - after
+	if width <= AttemptID(min(len(session.Flights), 4*MaxClaimBatchMessages)) {
+		attempts = stackAttempts[:0]
+		for offset := AttemptID(1); offset <= width; offset++ {
+			id := after + offset
+			if _, ok := session.Flights[id]; ok {
+				attempts = append(attempts, id)
+				if len(attempts) > limit {
+					break
+				}
+			}
 		}
+	} else {
+		attempts = make([]AttemptID, 0, len(session.Flights))
+		for attempt := range session.Flights {
+			if attempt > after {
+				attempts = append(attempts, attempt)
+			}
+		}
+		slices.Sort(attempts)
 	}
-	slices.Sort(attempts)
-	deliveries := make([]Delivery, 0, min(len(attempts), int(request.ClaimLimit)))
+	deliveries := make([]Delivery, 0, min(len(attempts), limit))
 	remaining := int(request.ClaimBytes)
 	for _, attempt := range attempts {
 		message := session.Flights[attempt]
 		size := message.logicalBodySize()
-		if len(deliveries) == int(request.ClaimLimit) || len(deliveries) != 0 && size > remaining {
+		if len(deliveries) == limit || len(deliveries) != 0 && size > remaining {
 			return deliveries, after, nil
 		}
 		deliveries = append(deliveries, message.delivery(attempt))

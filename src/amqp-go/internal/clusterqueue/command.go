@@ -51,9 +51,109 @@ const (
 
 const MaxSettlementBatch = 64
 
+func (p QueuePolicySpec) IsZero() bool {
+	return p == QueuePolicySpec{}
+}
+
 // PublisherTag is the command's tag, or the zero tag when it has none.
 func (s QueueSpec) IsZero() bool {
-	return !s.Durable && !s.AutoDelete && !s.Exclusive && len(s.Arguments) == 0 && s.DeadLetter == nil
+	return !s.Durable && !s.AutoDelete && !s.Exclusive && len(s.Arguments) == 0 && s.DeadLetter == nil &&
+		(s.Policy == nil || s.Policy.IsZero())
+}
+
+func (s QueueSpec) hasMessageTTL() bool {
+	return s.Policy != nil && (s.Policy.HasMessageTTL || s.Policy.MessageTTLMS > 0)
+}
+func (s QueueSpec) messageTTLMS() int64 {
+	if s.Policy == nil {
+		return 0
+	}
+	return s.Policy.MessageTTLMS
+}
+func (s QueueSpec) queueExpiresMS() int64 {
+	if s.Policy == nil {
+		return 0
+	}
+	return s.Policy.QueueExpiresMS
+}
+func (s QueueSpec) hasMaxLength() bool {
+	return s.Policy != nil && (s.Policy.HasMaxLength || s.Policy.MaxLength > 0)
+}
+func (s QueueSpec) maxLength() int64 {
+	if s.Policy == nil {
+		return 0
+	}
+	return s.Policy.MaxLength
+}
+func (s QueueSpec) hasMaxLengthBytes() bool {
+	return s.Policy != nil && (s.Policy.HasMaxLengthBytes || s.Policy.MaxLengthBytes > 0)
+}
+func (s QueueSpec) maxLengthBytes() int64 {
+	if s.Policy == nil {
+		return 0
+	}
+	return s.Policy.MaxLengthBytes
+}
+func (s QueueSpec) overflow() string {
+	if s.Policy == nil {
+		return ""
+	}
+	return s.Policy.Overflow
+}
+func (s QueueSpec) isRejectPublish() bool {
+	o := s.overflow()
+	return o == "reject-publish" || o == "reject-publish-dlx"
+}
+func (s QueueSpec) deadLetterStrategy() string {
+	if s.Policy == nil {
+		return ""
+	}
+	return s.Policy.DeadLetterStrategy
+}
+
+func (s QueueSpec) valid() bool {
+	if p := s.Policy; p != nil {
+		if p.MessageTTLMS < 0 || p.QueueExpiresMS < 0 || p.MaxLength < 0 || p.MaxLengthBytes < 0 {
+			return false
+		}
+		switch p.Overflow {
+		case "", "drop-head", "reject-publish", "reject-publish-dlx":
+		default:
+			return false
+		}
+		switch p.DeadLetterStrategy {
+		case "", "at-most-once", "at-least-once":
+		default:
+			return false
+		}
+	}
+	if s.DeadLetter != nil {
+		if !s.DeadLetter.valid() {
+			return false
+		}
+		if s.deadLetterStrategy() == "at-least-once" && !s.Durable {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *PublishTTL) IsZero() bool {
+	return p == nil || (p.ExpiresAtUnixMS == 0 && len(p.BatchExpiresAtUnixMS) == 0)
+}
+
+func (c QueueCommand) expiresAtUnixMS() int64 {
+	if c.PublishTTL == nil {
+		return 0
+	}
+	return c.PublishTTL.ExpiresAtUnixMS
+}
+
+func (c QueueCommand) batchExpiresAtUnixMS() []int64 {
+	if c.PublishTTL == nil {
+		return nil
+	}
+	return c.PublishTTL.BatchExpiresAtUnixMS
 }
 
 // IsZero is the test of the wire fields only, which is what omitzero needs.
@@ -105,6 +205,7 @@ var (
 	ErrNoCredit         = errors.New("no delivery credit")
 	ErrEmpty            = errors.New("queue empty")
 	ErrUnknownAttempt   = errors.New("attempt is not outstanding for this session")
+	ErrMaxLength        = errors.New("queue max length exceeded")
 )
 
 var errorCodes = map[string]error{
@@ -116,6 +217,7 @@ var errorCodes = map[string]error{
 	"invalid-sequence": ErrInvalidSequence, "sequence-stale": ErrStaleSequence,
 	"sequence-gap": ErrSequenceGap, "sequence-conflict": ErrSequenceConflict, "ids-exhausted": ErrIDsExhausted,
 	"no-credit": ErrNoCredit, "empty": ErrEmpty, "unknown-attempt": ErrUnknownAttempt, "publish-order": ErrPublishOrder,
+	"max-length": ErrMaxLength,
 }
 
 var errorsToCode = func() map[error]string {
@@ -176,6 +278,9 @@ func encodeCommandReserved(c QueueCommand, prefix []byte, reserved int) ([]byte,
 func commandFrame(c *QueueCommand, flags byte, bodySize, reserved int) ([]byte, error) {
 	if c.CommandDedup != nil && *c.CommandDedup == (CommandDedup{}) {
 		c.CommandDedup = nil
+	}
+	if c.PublishTTL.IsZero() {
+		c.PublishTTL = nil
 	}
 	var scratch [metaScratchBytes]byte
 	meta, err := c.MarshalMsg(scratch[:0])
@@ -243,6 +348,9 @@ func decodeCommandInto(data []byte, c *QueueCommand) error {
 	}
 	if c.CommandDedup != nil && *c.CommandDedup == (CommandDedup{}) {
 		c.CommandDedup = nil
+	}
+	if c.PublishTTL.IsZero() {
+		c.PublishTTL = nil
 	}
 	if !validCommandPayload(*c) {
 		return ErrInvalidCommand
@@ -344,7 +452,16 @@ func validCommandPayload(c QueueCommand) bool {
 		return len(c.Body) == 0 && validDeadLetterUpdate(c.DeadLetter) &&
 			c.DeadLetter.Authorize == "" && c.DeadLetter.Lend == "" && c.DeadLetter.Release == ""
 	}
-	if c.DeadLetter != nil || c.QueueSpec.DeadLetter != nil && c.Kind != DeclareQueue ||
+	if c.NowUnixNS < 0 || c.expiresAtUnixMS() < 0 {
+		return false
+	}
+	if c.expiresAtUnixMS() != 0 && c.Kind != PublishMessage {
+		return false
+	}
+	if len(c.batchExpiresAtUnixMS()) != 0 && c.Kind != PublishBatch {
+		return false
+	}
+	if c.DeadLetter != nil || !c.QueueSpec.IsZero() && c.Kind != DeclareQueue ||
 		c.RejectedAt < 0 || c.RejectedAt != 0 && c.Kind != DropMessage && (c.Kind != SettleBatch || c.Settlement != DropMessage) {
 		return false
 	}
@@ -369,8 +486,7 @@ func validCommandPayload(c QueueCommand) bool {
 		return validQueueName(c.Queue) && c.Incarnation != 0 && c.Session != 0 && c.Sequence != 0 &&
 			c.Owner != "" && len(c.Owner) <= 128 && c.Prefetch > 0 && c.Prefetch <= maxRegisteredConsumerCredit &&
 			len(c.Body) == 0 && c.Attempt == 0 && c.Settlement == 0 && len(c.Attempts) == 0 &&
-			!c.Consumer && c.Deadline == 0 && !c.IfEmpty && !c.IfUnused &&
-			!c.QueueSpec.Durable && !c.QueueSpec.AutoDelete && !c.QueueSpec.Exclusive && len(c.QueueSpec.Arguments) == 0
+			!c.Consumer && c.Deadline == 0 && !c.IfEmpty && !c.IfUnused && c.QueueSpec.IsZero()
 	}
 	if c.Kind == PublishBatch {
 		return validPublishBatchCommand(c)
@@ -380,8 +496,7 @@ func validCommandPayload(c QueueCommand) bool {
 	}
 	if !validQueueName(c.Queue) || c.Incarnation == 0 || c.Session == 0 || c.Sequence == 0 || len(c.Owner) == 0 || len(c.Owner) > 128 ||
 		c.Attempt != 0 || len(c.Body) != 0 || len(c.Attempts) < 2 || len(c.Attempts) > MaxSettlementBatch ||
-		c.Prefetch != 0 || c.Consumer || c.Deadline != 0 || c.IfEmpty || c.IfUnused ||
-		c.QueueSpec.Durable || c.QueueSpec.AutoDelete || c.QueueSpec.Exclusive || len(c.QueueSpec.Arguments) != 0 {
+		c.Prefetch != 0 || c.Consumer || c.Deadline != 0 || c.IfEmpty || c.IfUnused || !c.QueueSpec.IsZero() {
 		return false
 	}
 	switch c.Settlement {

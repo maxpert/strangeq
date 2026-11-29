@@ -1510,9 +1510,11 @@ func (s *Server) readFrames(rt *connRuntime, done chan struct{}) {
 			if !s.admitOversizedAckFrame(conn, frame) {
 				return
 			}
-			// Cluster publishes have bounded RPCs and no queue-depth wait.
-			// Keep settlements in FrameQueue so later channel methods cannot
-			// overtake a committed ack, nack, or reject.
+			// Keep settlements in FrameQueue in cluster mode: diverting to
+			// AckQueue bypasses clusterSingleSettlementBatch (SettleBatch and
+			// barrier flushing) and allows later FrameQueue methods (tx.commit,
+			// basic.recover, channel.close teardown, and queue.declare barriers)
+			// to overtake in-flight ack/nack/reject settlements.
 			if _, clustered := s.Broker.(*ClusterBroker); !clustered {
 				select {
 				case conn.AckQueue <- frame:

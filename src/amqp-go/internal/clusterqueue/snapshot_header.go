@@ -19,7 +19,8 @@ func (h *refSnapshotHeader) wire() snapshotHeaderWire {
 	for _, name := range slices.Sorted(maps.Keys(s.Queues)) {
 		q := s.Queues[name]
 		qw := queueHeader{Name: name, ID: q.ID, Spec: q.Spec, LastSession: q.LastSession, LastMessage: q.LastMessage,
-			LastAttempt: q.LastAttempt, LastAssignedSession: q.LastAssignedSession, Ready: h.Queues[name].Ready}
+			LastAttempt: q.LastAttempt, LastAssignedSession: q.LastAssignedSession, Ready: h.Queues[name].Ready,
+			LastActiveUnixNS: q.LastActiveUnixNS}
 		for _, id := range slices.Sorted(maps.Keys(q.Sessions)) {
 			sess := q.Sessions[id]
 			sw := sessionHeader{ID: id, Owner: sess.Owner, Prefetch: sess.Prefetch, Consumer: sess.Consumer,
@@ -63,7 +64,7 @@ func (w *snapshotHeaderWire) header() (refSnapshotHeader, error) {
 			return h, errHeaderOrder("queues")
 		}
 		q := &queueState{ID: qw.ID, Spec: qw.Spec, LastSession: qw.LastSession, LastMessage: qw.LastMessage,
-			LastAttempt: qw.LastAttempt, LastAssignedSession: qw.LastAssignedSession}
+			LastAttempt: qw.LastAttempt, LastAssignedSession: qw.LastAssignedSession, LastActiveUnixNS: qw.LastActiveUnixNS}
 		if len(qw.Sessions) != 0 {
 			q.Sessions = make(map[SessionID]*sessionState, len(qw.Sessions))
 		}

@@ -71,7 +71,12 @@ func io8Fixtures(t *testing.T) []io8Fixture {
 	tag := PublishTag{ID: EnqueuerID{0x1122334455667788, 0x99aabbccddeeff00}, Seq: 5000, T: 1_764_000_000_000, P: 4998}
 	fence := PublishTag{ID: EnqueuerID{1, 2}, Seq: 7, T: 1_764_000_000_000, N: 2}
 	spec := QueueSpec{Durable: true, AutoDelete: true, Exclusive: true, Arguments: []byte("arguments"),
-		DeadLetter: &DeadLetterPolicy{Exchange: "dlx", RoutingKey: "dead", HasRoutingKey: true}}
+		DeadLetter: &DeadLetterPolicy{Exchange: "dlx", RoutingKey: "dead", HasRoutingKey: true},
+		Policy: &QueuePolicySpec{
+			MessageTTLMS: 1000, HasMessageTTL: true, QueueExpiresMS: 5000,
+			MaxLength: 10, HasMaxLength: true, MaxLengthBytes: 4096, HasMaxLengthBytes: true,
+			Overflow: "drop-head", DeadLetterStrategy: "at-least-once",
+		}}
 	after := AttemptID(41)
 	updates := []DeadLetterUpdate{
 		{ID: 1, Plan: []string{"a", "b", "c"}}, {ID: 2, Completed: "a"}, {ID: 3, Authorize: "b"},
@@ -139,6 +144,11 @@ func io8Fixtures(t *testing.T) []io8Fixture {
 	records := []PublishRecord{{Body: []byte("one")}, {Body: []byte("two")}}
 	wire, err := EncodePublishBatchRecords(queueName, 3, records)
 	add("batch", PublishBatch, 0, wire, err)
+	wire, err = EncodePublishBatchRecords(queueName, 3, []PublishRecord{
+		{Body: []byte("one"), NowUnixNS: 10, ExpiresAtUnixMS: 100},
+		{Body: []byte("two")},
+	})
+	add("ttl batch", PublishBatch, 0, wire, err)
 	wire, err = EncodeTaggedPublishBatchRecords(queueName, 3, records, tag)
 	add("tagged batch", PublishBatch, 0, wire, err)
 	wire, err = EncodePublishCommand(queueName, 3, packed)

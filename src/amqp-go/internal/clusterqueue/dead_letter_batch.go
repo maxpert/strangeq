@@ -148,9 +148,9 @@ func onlyDeadLetterMetadata(c QueueCommand) bool {
 	return !c.AutoAssign && !c.Consumer && c.Session == 0 && c.Sequence == 0 && c.Owner == "" &&
 		c.Attempt == 0 && c.Settlement == 0 && len(c.Attempts) == 0 &&
 		c.ClaimLimit == 0 && c.ClaimBytes == 0 && c.Prefetch == 0 && c.Deadline == 0 &&
+		c.NowUnixNS == 0 && c.PublishTTL.IsZero() &&
 		c.AssignmentAfter == nil && c.RejectedAt == 0 && !c.IfEmpty && !c.IfUnused &&
-		c.DeadLetter == nil && c.QueueSpec.DeadLetter == nil && !c.QueueSpec.Durable &&
-		!c.QueueSpec.AutoDelete && !c.QueueSpec.Exclusive && len(c.QueueSpec.Arguments) == 0
+		c.DeadLetter == nil && c.QueueSpec.IsZero()
 }
 
 func validateDeadLetterPublishRecords(body []byte, command QueueCommand) error {

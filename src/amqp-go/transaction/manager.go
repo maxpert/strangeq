@@ -11,6 +11,17 @@ import (
 	"github.com/maxpert/amqp-go/protocol"
 )
 
+const (
+	// DefaultMaxTxStagedBytes caps buffered transaction payload bytes per channel.
+	DefaultMaxTxStagedBytes int64 = 64 << 20
+	// DefaultMaxTxStagedOps caps buffered transaction operations per channel.
+	DefaultMaxTxStagedOps int = 100_000
+)
+
+// ErrTxStagingLimitExceeded is returned when buffering an operation would
+// exceed a channel transaction's staged byte or operation-count limit.
+var ErrTxStagingLimitExceeded = errors.New("transaction staging limit exceeded")
+
 // txKey scopes a channel transaction to (connection, channel):
 // channel numbers are per-CONNECTION in AMQP, so keying by channelID alone
 // made connection A's tx.select swallow every connection's same-numbered
@@ -22,18 +33,21 @@ type txKey struct {
 
 // DefaultTransactionManager provides the default implementation of TransactionManager
 type DefaultTransactionManager struct {
-	mutex         sync.RWMutex
-	channels      map[txKey]*ChannelTransaction
-	executor      interfaces.TransactionExecutor
-	stats         *TransactionStats
-	atomicStorage interfaces.AtomicStorage // For atomic operations when available
+	mutex          sync.RWMutex
+	channels       map[txKey]*ChannelTransaction
+	executor       interfaces.TransactionExecutor
+	stats          *TransactionStats
+	atomicStorage  interfaces.AtomicStorage // For atomic operations when available
+	maxStagedBytes int64
+	maxStagedOps   int
 }
 
 // ChannelTransaction holds the transaction state for a single channel
 type ChannelTransaction struct {
-	channelID  uint16
-	state      interfaces.TransactionState
-	operations []*interfaces.TransactionOperation
+	channelID   uint16
+	state       interfaces.TransactionState
+	operations  []*interfaces.TransactionOperation
+	stagedBytes int64
 	// undos restore the channel-side state consumed when an operation was
 	// buffered (wire-tag table entries taken at buffer time).
 	// They run in REVERSE order on rollback and on a failed commit; a
@@ -57,6 +71,8 @@ func NewTransactionManager() *DefaultTransactionManager {
 		stats: &TransactionStats{
 			operationCounts: make(map[interfaces.TransactionOperationType]int64),
 		},
+		maxStagedBytes: DefaultMaxTxStagedBytes,
+		maxStagedOps:   DefaultMaxTxStagedOps,
 	}
 }
 
@@ -67,6 +83,35 @@ func NewTransactionManagerWithStorage(atomicStorage interfaces.AtomicStorage) *D
 	return tm
 }
 
+// SetStagingLimits configures the per-channel staged byte and operation caps.
+// Non-positive values fall back to the package defaults.
+func (tm *DefaultTransactionManager) SetStagingLimits(maxBytes int64, maxOps int) {
+	tm.mutex.Lock()
+	defer tm.mutex.Unlock()
+	if maxBytes > 0 {
+		tm.maxStagedBytes = maxBytes
+	} else {
+		tm.maxStagedBytes = DefaultMaxTxStagedBytes
+	}
+	if maxOps > 0 {
+		tm.maxStagedOps = maxOps
+	} else {
+		tm.maxStagedOps = DefaultMaxTxStagedOps
+	}
+}
+
+func (tm *DefaultTransactionManager) stagingLimitsLocked() (int64, int) {
+	maxBytes := tm.maxStagedBytes
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxTxStagedBytes
+	}
+	maxOps := tm.maxStagedOps
+	if maxOps <= 0 {
+		maxOps = DefaultMaxTxStagedOps
+	}
+	return maxBytes, maxOps
+}
+
 // SetExecutor sets the executor for performing actual operations
 func (tm *DefaultTransactionManager) SetExecutor(executor interfaces.TransactionExecutor) {
 	tm.mutex.Lock()
@@ -74,22 +119,38 @@ func (tm *DefaultTransactionManager) SetExecutor(executor interfaces.Transaction
 	tm.executor = executor
 }
 
+// UpgradeUnifiedExecutor replaces a generic UnifiedBrokerExecutor with a
+// specialized executor (such as a cluster batch executor) if still installed.
+func (tm *DefaultTransactionManager) UpgradeUnifiedExecutor(executor interfaces.TransactionExecutor) {
+	if executor == nil {
+		return
+	}
+	tm.mutex.Lock()
+	defer tm.mutex.Unlock()
+	if _, isUnified := tm.executor.(*UnifiedBrokerExecutor); isUnified {
+		tm.executor = executor
+	}
+}
+
 // Select puts the channel into transactional mode
 func (tm *DefaultTransactionManager) Select(channelID uint16) error {
 	return tm.SelectForConnection("", channelID)
 }
 
-// SelectForConnection is Select scoped to a connection.
+// SelectForConnection is Select scoped to a connection. Per AMQP 0-9-1,
+// selecting an already-transactional channel is idempotent.
 func (tm *DefaultTransactionManager) SelectForConnection(connID string, channelID uint16) error {
 	tm.mutex.Lock()
 	defer tm.mutex.Unlock()
 
 	key := txKey{connID, channelID}
 
-	// Check if channel already has a transaction
 	if existing, exists := tm.channels[key]; exists {
-		if existing.state != interfaces.TransactionStateNone {
-			return fmt.Errorf("channel %d already has an active transaction", channelID)
+		existing.mutex.RLock()
+		active := existing.state != interfaces.TransactionStateNone
+		existing.mutex.RUnlock()
+		if active {
+			return nil
 		}
 	}
 
@@ -144,31 +205,7 @@ func (tm *DefaultTransactionManager) AddOperation(channelID uint16, operation *i
 
 // AddOperationForConnection is AddOperation scoped to a connection.
 func (tm *DefaultTransactionManager) AddOperationForConnection(connID string, channelID uint16, operation *interfaces.TransactionOperation) error {
-	tm.mutex.RLock()
-	tx, exists := tm.channels[txKey{connID, channelID}]
-	tm.mutex.RUnlock()
-
-	if !exists {
-		return fmt.Errorf("channel %d is not in transactional mode", channelID)
-	}
-
-	tx.mutex.Lock()
-	defer tx.mutex.Unlock()
-
-	if tx.state != interfaces.TransactionStateActive && tx.state != interfaces.TransactionStatePending {
-		return fmt.Errorf("channel %d transaction is not active", channelID)
-	}
-
-	// Add operation to pending list
-	tx.operations = append(tx.operations, operation)
-	tx.state = interfaces.TransactionStatePending
-
-	// Update operation statistics
-	tm.stats.operationMutex.Lock()
-	tm.stats.operationCounts[operation.Type]++
-	tm.stats.operationMutex.Unlock()
-
-	return nil
+	return tm.addOperationForConnection(connID, channelID, operation, nil)
 }
 
 // AddOperationWithUndo buffers op and registers undo, which restores the channel-side state
@@ -180,25 +217,52 @@ func (tm *DefaultTransactionManager) AddOperationWithUndo(channelID uint16, op *
 
 // AddOperationWithUndoForConnection is AddOperationWithUndo scoped to a connection.
 func (tm *DefaultTransactionManager) AddOperationWithUndoForConnection(connID string, channelID uint16, op *interfaces.TransactionOperation, undo func()) error {
+	return tm.addOperationForConnection(connID, channelID, op, undo)
+}
+
+func (tm *DefaultTransactionManager) addOperationForConnection(connID string, channelID uint16, op *interfaces.TransactionOperation, undo func()) error {
 	tm.mutex.RLock()
 	tx, exists := tm.channels[txKey{connID, channelID}]
+	maxBytes, maxOps := tm.stagingLimitsLocked()
 	tm.mutex.RUnlock()
 
 	if !exists {
-		undo()
-		return fmt.Errorf("channel %d is not in transactional mode", channelID)
+		if undo != nil {
+			undo()
+		}
+		return fmt.Errorf("%w: channel %d is not in transactional mode", interfaces.ErrTransactionNotActive, channelID)
 	}
 
 	tx.mutex.Lock()
 	defer tx.mutex.Unlock()
 
 	if tx.state != interfaces.TransactionStateActive && tx.state != interfaces.TransactionStatePending {
-		undo()
-		return fmt.Errorf("channel %d transaction is not active", channelID)
+		if undo != nil {
+			undo()
+		}
+		return fmt.Errorf("%w: channel %d transaction is not active", interfaces.ErrTransactionNotActive, channelID)
+	}
+
+	if len(tx.operations)+1 > maxOps {
+		if undo != nil {
+			undo()
+		}
+		return fmt.Errorf("%w: pending operation count %d exceeds limit %d", ErrTxStagingLimitExceeded, len(tx.operations)+1, maxOps)
+	}
+
+	addBytes := opStagedBytes(op)
+	if tx.stagedBytes+addBytes > maxBytes {
+		if undo != nil {
+			undo()
+		}
+		return fmt.Errorf("%w: staged bytes %d exceeds limit %d", ErrTxStagingLimitExceeded, tx.stagedBytes+addBytes, maxBytes)
 	}
 
 	tx.operations = append(tx.operations, op)
-	tx.undos = append(tx.undos, undo)
+	tx.stagedBytes += addBytes
+	if undo != nil {
+		tx.undos = append(tx.undos, undo)
+	}
 	tx.state = interfaces.TransactionStatePending
 
 	tm.stats.operationMutex.Lock()
@@ -206,6 +270,32 @@ func (tm *DefaultTransactionManager) AddOperationWithUndoForConnection(connID st
 	tm.stats.operationMutex.Unlock()
 
 	return nil
+}
+
+func opStagedBytes(op *interfaces.TransactionOperation) int64 {
+	if op == nil {
+		return 0
+	}
+	n := int64(len(op.Exchange)) + int64(len(op.RoutingKey)) + int64(len(op.ConsumerTag))
+	if op.Message != nil {
+		n += int64(len(op.Message.Body)) +
+			int64(len(op.Message.ContentType)) +
+			int64(len(op.Message.ContentEncoding)) +
+			int64(len(op.Message.CorrelationID)) +
+			int64(len(op.Message.ReplyTo)) +
+			int64(len(op.Message.MessageID)) +
+			int64(len(op.Message.Type)) +
+			int64(len(op.Message.UserID)) +
+			int64(len(op.Message.AppID)) +
+			int64(len(op.Message.ClusterID))
+	}
+	return n
+}
+
+// txBatchExecutor is implemented by executors (such as ClusterTransactionExecutor)
+// that can batch staged publishes and apply settlements after publish commit.
+type txBatchExecutor interface {
+	ExecuteBatch(operations []*interfaces.TransactionOperation) error
 }
 
 // Commit commits all pending operations in the transaction
@@ -217,26 +307,29 @@ func (tm *DefaultTransactionManager) Commit(channelID uint16) error {
 func (tm *DefaultTransactionManager) CommitForConnection(connID string, channelID uint16) error {
 	tm.mutex.RLock()
 	tx, exists := tm.channels[txKey{connID, channelID}]
+	executor := tm.executor
 	tm.mutex.RUnlock()
 
 	if !exists {
-		return fmt.Errorf("channel %d is not in transactional mode", channelID)
+		return fmt.Errorf("%w: channel %d is not in transactional mode", interfaces.ErrTransactionNotActive, channelID)
 	}
 
 	tx.mutex.Lock()
 	defer tx.mutex.Unlock()
 
 	if tx.state == interfaces.TransactionStateNone {
-		return fmt.Errorf("channel %d is not in transactional mode", channelID)
+		return fmt.Errorf("%w: channel %d is not in transactional mode", interfaces.ErrTransactionNotActive, channelID)
 	}
 
-	if tm.executor == nil {
+	if executor == nil {
 		// Restore the channel-side state consumed at buffer time, exactly like
 		// a failed commit: undos run in REVERSE order. Dropping the
 		// operations without running them leaked the taken wire-tag entries,
 		// never settled, never restored.
 		undos := tx.undos
+		clear(tx.operations)
 		tx.operations = tx.operations[:0]
+		tx.stagedBytes = 0
 		tx.undos = nil
 		for i := len(undos) - 1; i >= 0; i-- {
 			undos[i]()
@@ -248,11 +341,15 @@ func (tm *DefaultTransactionManager) CommitForConnection(connID string, channelI
 	var err error
 	if tm.atomicStorage != nil {
 		err = tm.executeAtomically(tx.operations)
+	} else if batcher, ok := executor.(txBatchExecutor); ok {
+		err = batcher.ExecuteBatch(tx.operations)
 	} else {
 		err = tm.executeSequentially(tx.operations)
 	}
 
+	clear(tx.operations)
 	tx.operations = tx.operations[:0]
+	tx.stagedBytes = 0
 	undos := tx.undos
 	tx.undos = nil
 
@@ -288,20 +385,22 @@ func (tm *DefaultTransactionManager) RollbackForConnection(connID string, channe
 	tm.mutex.RUnlock()
 
 	if !exists {
-		return fmt.Errorf("channel %d is not in transactional mode", channelID)
+		return fmt.Errorf("%w: channel %d is not in transactional mode", interfaces.ErrTransactionNotActive, channelID)
 	}
 
 	tx.mutex.Lock()
 	defer tx.mutex.Unlock()
 
 	if tx.state == interfaces.TransactionStateNone {
-		return fmt.Errorf("channel %d is not in transactional mode", channelID)
+		return fmt.Errorf("%w: channel %d is not in transactional mode", interfaces.ErrTransactionNotActive, channelID)
 	}
 
 	// Discard all pending operations, restoring the channel-side state
 	// consumed at buffer time (undos run in REVERSE order).
 	undos := tx.undos
+	clear(tx.operations)
 	tx.operations = tx.operations[:0]
+	tx.stagedBytes = 0
 	tx.undos = nil
 	for i := len(undos) - 1; i >= 0; i-- {
 		undos[i]()

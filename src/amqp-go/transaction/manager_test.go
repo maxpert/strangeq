@@ -138,10 +138,11 @@ func TestTransactionManagerSelect(t *testing.T) {
 	assert.True(t, tm.IsTransactional(channelID))
 	assert.Equal(t, interfaces.TransactionStateActive, tm.GetState(channelID))
 
-	// Selecting again should fail
+	// Selecting again on an already-transactional channel is idempotent (AMQP 0-9-1)
 	err = tm.Select(channelID)
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "already has an active transaction")
+	assert.NoError(t, err)
+	assert.True(t, tm.IsTransactional(channelID))
+	assert.Equal(t, interfaces.TransactionStateActive, tm.GetState(channelID))
 }
 
 func TestTransactionManagerOperations(t *testing.T) {

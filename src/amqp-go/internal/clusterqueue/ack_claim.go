@@ -23,7 +23,7 @@ func (m *Machine) ackAndClaim(c QueueCommand, q *queueState, sess *sessionState)
 			return outcome{Settled: uint64(i), Code: errorsToCode[err], Ready: uint64(len(q.Ready))}
 		}
 	}
-	last := q.claimBatch(c, sess)
+	last := m.claimBatch(c, q, sess)
 	last.Settled = uint64(len(c.Attempts))
 	last.ClaimCode = last.Code
 	last.Code = ""

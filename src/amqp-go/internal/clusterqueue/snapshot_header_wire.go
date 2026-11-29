@@ -20,6 +20,7 @@ type snapshotHeaderWire struct {
 	DedupHorizon   int64             `msg:"h,omitempty"`
 	Enqueuers      enqueuerList      `msg:"e,omitzero"`
 	CopyKeys       copyKeyList       `msg:"c,omitzero"`
+	Expirations    bool              `msg:"x,omitempty"`
 }
 
 // queueHeader is a queue's counters and its sessions. Ready is the count of its ready messages
@@ -33,6 +34,7 @@ type queueHeader struct {
 	LastAttempt         AttemptID         `msg:"a,omitempty"`
 	LastAssignedSession SessionID         `msg:"g,omitempty"`
 	Ready               uint64            `msg:"r,omitempty"`
+	LastActiveUnixNS    int64             `msg:"L,omitempty"`
 	Sessions            sessionHeaderList `msg:"x,omitzero"`
 	Flights             flightCountList   `msg:"f,omitzero"`
 }

@@ -9,6 +9,12 @@ import (
 	"math"
 	"slices"
 	"unicode/utf8"
+	"unsafe"
+)
+
+const (
+	_ = uint(256 - unsafe.Sizeof(QueueCommand{}))
+	_ = uint(64 - unsafe.Sizeof(messageState{}))
 )
 
 const (
@@ -107,7 +113,10 @@ type queueState struct {
 	LastMessage         MessageID
 	LastAttempt         AttemptID
 	LastAssignedSession SessionID
+	LastActiveUnixNS    int64
 	Ready               []messageState
+	readyBytes          uint64
+	expirations         map[MessageID]int64
 	Sessions            map[SessionID]*sessionState
 	unacked             uint64
 	consumers           uint64
@@ -326,6 +335,9 @@ func (m *Machine) apply(c QueueCommand, wantReply bool, origin journalBodyOrigin
 		return failure(ErrQueueNotFound)
 	}
 	if c.Kind == DescribeQueue {
+		if c.NowUnixNS > 0 {
+			m.expireHeadReady(q, c.NowUnixNS)
+		}
 		info := q.info(c.Queue)
 		info.DeadLettering = m.DeadLettering(c.Queue)
 		return QueueResponse{Queue: info}
@@ -347,7 +359,7 @@ func (m *Machine) apply(c QueueCommand, wantReply bool, origin journalBodyOrigin
 	case ReleaseQueueSession, RenewQueueSession:
 		return m.updateLease(c, q)
 	case PublishBatch:
-		return m.withDepth(q, m.publishBatch(q, c.Body, origin, c.packedVersion != 0, c.headerDict, c.PublisherTag()))
+		return m.withDepth(q, m.publishBatch(q, c.Body, origin, c.packedVersion != 0, c.headerDict, c.PublisherTag(), c.NowUnixNS, c.batchExpiresAtUnixMS()))
 	case PublishDeadLetter:
 		return q.withConsumers(m.publishDeadLetter(c, q, origin))
 	case PublishDeadLetterBatch:
@@ -364,10 +376,14 @@ func (m *Machine) apply(c QueueCommand, wantReply bool, origin journalBodyOrigin
 			if c.Sequence != 0 {
 				return failure(ErrInvalidSequence)
 			}
-			if c.CommandDedup != nil && !c.Publisher.IsZero() {
-				return m.withDepth(q, m.publishTagged(q, c.Publisher, c.Body, int(c.logicalSize), origin))
+			nowUnixNS := c.NowUnixNS
+			if nowUnixNS == 0 && c.CommandDedup != nil && c.Publisher.T > 0 {
+				nowUnixNS = clampMillisToNanos(c.Publisher.T)
 			}
-			return m.withDepth(q, m.publish(q, c.Body, origin, int(c.logicalSize)))
+			if c.CommandDedup != nil && !c.Publisher.IsZero() {
+				return m.withDepth(q, m.publishTagged(q, c.Publisher, c.Body, int(c.logicalSize), origin, nowUnixNS, c.expiresAtUnixMS()))
+			}
+			return m.withDepth(q, m.publishAt(q, c.Body, origin, int(c.logicalSize), deadLetterPublishCredit{}, nowUnixNS, c.expiresAtUnixMS()))
 		}
 	}
 	return m.operate(c, q, wantReply, origin)
@@ -378,15 +394,17 @@ func (m *Machine) declare(c QueueCommand, q *queueState) QueueResponse {
 	if len(spec.Arguments) > maxArgumentsBytes {
 		return failure(ErrCapacity)
 	}
-	if spec.DeadLetter != nil && (!spec.Durable || !spec.DeadLetter.valid()) {
+	if !spec.valid() {
 		return failure(ErrInvalidCommand)
 	}
+	if spec.Policy != nil && spec.Policy.IsZero() {
+		spec.Policy = nil
+	}
 	if q != nil {
-		old := q.Spec
-		if old.Durable != spec.Durable || old.Exclusive != spec.Exclusive || old.AutoDelete != spec.AutoDelete ||
-			!bytes.Equal(old.Arguments, spec.Arguments) || !sameDeadLetterPolicy(old.DeadLetter, spec.DeadLetter) {
+		if !sameQueueSpec(q.Spec, spec) {
 			return failure(ErrQueueMismatch)
 		}
+		q.touch(c.NowUnixNS)
 		return QueueResponse{Queue: q.info(c.Queue)}
 	}
 	if len(m.state.Queues) >= maxQueues {
@@ -396,12 +414,28 @@ func (m *Machine) declare(c QueueCommand, q *queueState) QueueResponse {
 		return failure(ErrIDsExhausted)
 	}
 	m.state.LastQueue++
-	q = &queueState{name: c.Queue, ID: m.state.LastQueue, Spec: spec}
+	q = &queueState{name: c.Queue, ID: m.state.LastQueue, Spec: spec, LastActiveUnixNS: c.NowUnixNS}
 	if m.state.Queues == nil {
 		m.state.Queues = make(map[string]*queueState)
 	}
 	m.state.Queues[c.Queue] = q
 	return QueueResponse{Queue: q.info(c.Queue)}
+}
+
+func sameQueuePolicySpec(a, b *QueuePolicySpec) bool {
+	if a == nil || a.IsZero() {
+		return b == nil || b.IsZero()
+	}
+	if b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+func sameQueueSpec(a, b QueueSpec) bool {
+	return a.Durable == b.Durable && a.AutoDelete == b.AutoDelete && a.Exclusive == b.Exclusive &&
+		bytes.Equal(a.Arguments, b.Arguments) && sameDeadLetterPolicy(a.DeadLetter, b.DeadLetter) &&
+		sameQueuePolicySpec(a.Policy, b.Policy)
 }
 
 func (q *queueState) info(name string) QueueInfo {
@@ -440,9 +474,11 @@ func (m *Machine) delete(c QueueCommand, q *queueState) QueueResponse {
 func (m *Machine) purge(q *queueState) uint64 {
 	count := uint64(len(q.Ready))
 	for _, message := range q.Ready {
+		q.deleteExpiration(message.ID)
 		m.removeBody(message)
 	}
 	q.Ready = nil
+	q.readyBytes = 0
 	return count
 }
 
@@ -462,6 +498,7 @@ func (m *Machine) open(c QueueCommand, q *queueState) QueueResponse {
 			prior.AutoAssign != c.AutoAssign {
 			return failure(ErrSessionConflict)
 		}
+		q.touch(c.NowUnixNS)
 		return QueueResponse{Queue: q.info(c.Queue)}
 	}
 	if c.Session-q.LastSession != 1 {
@@ -470,6 +507,7 @@ func (m *Machine) open(c QueueCommand, q *queueState) QueueResponse {
 	if m.state.sessions >= maxSessions {
 		return failure(ErrCapacity)
 	}
+	q.touch(c.NowUnixNS)
 	if q.Sessions == nil {
 		q.Sessions = make(map[SessionID]*sessionState)
 	}
@@ -485,6 +523,9 @@ func (m *Machine) open(c QueueCommand, q *queueState) QueueResponse {
 	if session.AutoAssign {
 		session.RegisteredCredit = c.Prefetch
 		q.addEligibleConsumer(c.Session)
+		if c.NowUnixNS > 0 {
+			m.expireHeadReady(q, c.NowUnixNS)
+		}
 		q.assignReady()
 	}
 	return QueueResponse{Queue: q.info(c.Queue)}
@@ -514,6 +555,10 @@ func (m *Machine) updateLease(c QueueCommand, q *queueState) QueueResponse {
 	}
 	if c.Kind == ReleaseQueueSession {
 		m.release(q, c.Session, sess)
+		if c.NowUnixNS > 0 {
+			q.touch(c.NowUnixNS)
+			m.expireHeadReady(q, c.NowUnixNS)
+		}
 		q.assignReady()
 		return QueueResponse{}
 	}
@@ -566,25 +611,35 @@ func (m *Machine) list() QueueResponse {
 }
 
 func (m *Machine) expire(cutoff int64) uint64 {
-	if m.state.sessions == 0 {
-		return 0
-	}
 	var count uint64
 	for _, name := range m.queueNames() {
 		q := m.state.Queues[name]
-		ids := make([]SessionID, 0)
-		for id, sess := range q.Sessions {
-			if sess.Deadline <= cutoff {
-				ids = append(ids, id)
+		if len(q.Sessions) != 0 && count < maxExpiryBatch {
+			ids := make([]SessionID, 0)
+			for id, sess := range q.Sessions {
+				if sess.Deadline <= cutoff {
+					ids = append(ids, id)
+				}
+			}
+			slices.Sort(ids)
+			for _, id := range ids {
+				m.release(q, id, q.Sessions[id])
+				q.touch(cutoff)
+				count++
+				if count == maxExpiryBatch {
+					break
+				}
 			}
 		}
-		slices.Sort(ids)
-		for _, id := range ids {
-			m.release(q, id, q.Sessions[id])
-			count++
-			if count == maxExpiryBatch {
-				q.assignReady()
-				return count
+		m.expireHeadReady(q, cutoff)
+		if expMS := q.Spec.queueExpiresMS(); expMS > 0 && len(q.Sessions) == 0 {
+			if q.LastActiveUnixNS == 0 {
+				q.LastActiveUnixNS = cutoff
+			} else if cutoff > q.LastActiveUnixNS && (cutoff-q.LastActiveUnixNS)/1_000_000 >= expMS {
+				m.purge(q)
+				m.dropDeadLetters(name)
+				delete(m.state.Queues, name)
+				continue
 			}
 		}
 		q.assignReady()
@@ -592,21 +647,192 @@ func (m *Machine) expire(cutoff int64) uint64 {
 	return count
 }
 
+func (q *queueState) setExpiration(id MessageID, expiresAtMS int64) {
+	if expiresAtMS <= 0 {
+		return
+	}
+	if q.expirations == nil {
+		q.expirations = make(map[MessageID]int64)
+	}
+	q.expirations[id] = expiresAtMS
+}
+
+func (q *queueState) expiration(id MessageID) int64 {
+	return q.expirations[id]
+}
+
+func (q *queueState) deleteExpiration(id MessageID) {
+	if q.expirations == nil {
+		return
+	}
+	delete(q.expirations, id)
+	if len(q.expirations) == 0 {
+		q.expirations = nil
+	}
+}
+
+func (q *queueState) touch(nowUnixNS int64) {
+	if nowUnixNS > q.LastActiveUnixNS {
+		q.LastActiveUnixNS = nowUnixNS
+	}
+}
+
+func (q *queueState) pushReady(message messageState) {
+	q.Ready = append(q.Ready, message)
+	q.readyBytes += uint64(message.logicalBodySize())
+}
+
+func (q *queueState) popReadyHead() messageState {
+	head := q.Ready[0]
+	q.Ready[0] = messageState{}
+	q.Ready = q.Ready[1:]
+	if len(q.Ready) == 0 {
+		q.Ready = nil
+	}
+	q.readyBytes -= uint64(head.logicalBodySize())
+	return head
+}
+
+func (q *queueState) exceedsRejectLimit() bool {
+	if q.Spec.hasMaxLength() && int64(len(q.Ready)) >= q.Spec.maxLength() {
+		return true
+	}
+	if q.Spec.hasMaxLengthBytes() && int64(q.readyBytes) >= q.Spec.maxLengthBytes() {
+		return true
+	}
+	return false
+}
+
+func effectiveExpiresAtMS(q *queueState, nowUnixNS, msgExpiresAtMS int64) int64 {
+	var expiresAt int64
+	if msgExpiresAtMS > 0 {
+		expiresAt = msgExpiresAtMS
+	}
+	if q.Spec.hasMessageTTL() {
+		ttlMS := q.Spec.messageTTLMS()
+		var qExp int64
+		if nowUnixNS > 0 {
+			nowMS := nowUnixNS / 1_000_000
+			if ttlMS > math.MaxInt64-nowMS {
+				qExp = math.MaxInt64
+			} else {
+				qExp = nowMS + ttlMS
+			}
+			if qExp == 0 {
+				qExp = 1
+			}
+		} else if ttlMS == 0 && q.Spec.Policy != nil && q.Spec.Policy.HasMessageTTL {
+			qExp = 1
+		}
+		if qExp > 0 && (expiresAt == 0 || qExp < expiresAt) {
+			expiresAt = qExp
+		}
+	}
+	return expiresAt
+}
+
+func (m *Machine) expireHeadReady(q *queueState, nowUnixNS int64) {
+	if nowUnixNS <= 0 || len(q.expirations) == 0 {
+		return
+	}
+	nowMS := nowUnixNS / 1_000_000
+	for len(q.Ready) > 0 {
+		head := q.Ready[0]
+		exp := q.expiration(head.ID)
+		if exp == 0 || nowMS < exp {
+			return
+		}
+		head = q.popReadyHead()
+		q.deleteExpiration(head.ID)
+		if q.Spec.DeadLetter != nil && m.state.LastDeadLetter != math.MaxUint64 {
+			m.stageDeadLetterWithReason(q, head, nowUnixNS, "expired")
+		} else {
+			m.removeBody(head)
+		}
+	}
+}
+
+func (m *Machine) evictHeadMaxLen(q *queueState, nowUnixNS int64) {
+	if q.Spec.isRejectPublish() || (!q.Spec.hasMaxLength() && !q.Spec.hasMaxLengthBytes()) {
+		return
+	}
+	for len(q.Ready) > 0 {
+		overCount := q.Spec.hasMaxLength() && int64(len(q.Ready)) > q.Spec.maxLength()
+		overBytes := q.Spec.hasMaxLengthBytes() && int64(q.readyBytes) > q.Spec.maxLengthBytes() && len(q.Ready) > 1
+		if !overCount && !overBytes {
+			return
+		}
+		head := q.popReadyHead()
+		q.deleteExpiration(head.ID)
+		if q.Spec.DeadLetter != nil && m.state.LastDeadLetter != math.MaxUint64 {
+			rejectedAt := nowUnixNS
+			if rejectedAt <= 0 {
+				rejectedAt = 1
+			}
+			m.stageDeadLetterWithReason(q, head, rejectedAt, "maxlen")
+		} else {
+			m.removeBody(head)
+		}
+	}
+}
+
 func (m *Machine) publish(q *queueState, body []byte, origin journalBodyOrigin, logical int) QueueResponse {
 	return m.publishWithCredit(q, body, origin, logical, deadLetterPublishCredit{})
 }
 
 func (m *Machine) publishWithCredit(q *queueState, body []byte, origin journalBodyOrigin, logical int, credit deadLetterPublishCredit) QueueResponse {
-	admission, err := m.publishAdmission(q, max(logical, len(body)), credit)
+	return m.publishAt(q, body, origin, logical, credit, 0, 0)
+}
+
+func (m *Machine) publishAt(q *queueState, body []byte, origin journalBodyOrigin, logical int, credit deadLetterPublishCredit, nowUnixNS, msgExpiresAtMS int64) QueueResponse {
+	return m.publishBuild(q, body, origin, nil, 0, max(logical, len(body)), logical, len(body), credit, nowUnixNS, msgExpiresAtMS)
+}
+
+func (m *Machine) publishBuild(q *queueState, body []byte, origin journalBodyOrigin, dict *batchDict, entry, envelopeSize, logical, stored int, credit deadLetterPublishCredit, nowUnixNS, msgExpiresAtMS int64) QueueResponse {
+	if nowUnixNS > 0 {
+		q.touch(nowUnixNS)
+		m.expireHeadReady(q, nowUnixNS)
+	}
+	if q.Spec.isRejectPublish() && q.exceedsRejectLimit() {
+		if q.Spec.overflow() == "reject-publish-dlx" && q.Spec.DeadLetter != nil {
+			if resp, failed := m.rejectPublishDeadLetter(q, body, origin, dict, entry, envelopeSize, logical, stored, credit, nowUnixNS); failed {
+				return resp
+			}
+		}
+		return failure(ErrMaxLength)
+	}
+	admission, err := m.publishAdmission(q, envelopeSize, credit)
 	if err != nil {
 		return failure(err)
 	}
-	message, err := origin.message(q.LastMessage+1, body)
+	message, err := origin.build(q.LastMessage+1, body, dict, entry)
 	if err != nil {
 		return QueueResponse{storageErr: err}
 	}
-	m.appendReady(q, message, admission, logical, len(body))
+	m.appendReadyWithExpiry(q, message, admission, logical, stored, nowUnixNS, effectiveExpiresAtMS(q, nowUnixNS, msgExpiresAtMS))
 	return QueueResponse{Result: Result{MessageID: q.LastMessage}}
+}
+
+func (m *Machine) rejectPublishDeadLetter(q *queueState, body []byte, origin journalBodyOrigin, dict *batchDict, entry, envelopeSize, logical, stored int, credit deadLetterPublishCredit, nowUnixNS int64) (QueueResponse, bool) {
+	if m.state.LastDeadLetter == math.MaxUint64 {
+		return failure(ErrIDsExhausted), true
+	}
+	admission, err := m.publishAdmission(q, envelopeSize, credit)
+	if err != nil {
+		return failure(err), true
+	}
+	message, err := origin.build(q.LastMessage+1, body, dict, entry)
+	if err != nil {
+		return QueueResponse{storageErr: err}, true
+	}
+	q.LastMessage++
+	m.accountMessage(&message, admission, logical, stored)
+	rejectedAt := nowUnixNS
+	if rejectedAt <= 0 {
+		rejectedAt = 1
+	}
+	m.stageDeadLetterWithReason(q, message, rejectedAt, "maxlen")
+	return QueueResponse{}, false
 }
 
 // publishAdmission is what a publish of envelopeSize bytes costs and whether it fits.
@@ -637,13 +863,26 @@ func (m *Machine) publishAdmission(q *queueState, envelopeSize int, credit deadL
 
 // appendReady commits message, which holds stored envelope bytes whose unpacked size is logical.
 func (m *Machine) appendReady(q *queueState, message messageState, a publishAdmission, logical, stored int) {
+	m.appendReadyWithExpiry(q, message, a, logical, stored, 0, 0)
+}
+
+func (m *Machine) appendReadyWithExpiry(q *queueState, message messageState, a publishAdmission, logical, stored int, nowUnixNS, expiresAtMS int64) {
 	q.LastMessage++
+	m.accountMessage(&message, a, logical, stored)
+	if expiresAtMS > 0 {
+		q.setExpiration(message.ID, expiresAtMS)
+	}
+	q.pushReady(message)
+	m.evictHeadMaxLen(q, nowUnixNS)
+	q.assignReady()
+}
+
+func (m *Machine) accountMessage(message *messageState, a publishAdmission, logical, stored int) {
 	message.DeadLetterReserve = a.reserve
 	if logical > stored {
 		message.LogicalSize = logical
 		m.state.packingSavings += uint64(logical - stored)
 	}
-	q.Ready = append(q.Ready, message)
 	if message.cold != nil && !message.inline {
 		m.state.coldBytes += uint64(stored)
 	}
@@ -658,7 +897,6 @@ func (m *Machine) appendReady(q *queueState, message messageState, a publishAdmi
 	m.state.deadLetterCopyBytes += a.copyBytes
 	m.state.deadLetterCopySlots += a.copySlots
 	m.state.messages++
-	q.assignReady()
 }
 
 func (m *Machine) removeBody(message messageState) {
@@ -712,7 +950,7 @@ func (m *Machine) operate(c QueueCommand, q *queueState, wantReply bool, origin 
 	} else {
 		var result outcome
 		if c.Kind == PublishMessage {
-			reply := m.publish(q, c.Body, origin, 0)
+			reply := m.publishAt(q, c.Body, origin, 0, deadLetterPublishCredit{}, c.NowUnixNS, c.expiresAtUnixMS())
 			if reply.storageErr != nil {
 				return reply
 			}
@@ -732,6 +970,9 @@ func (m *Machine) operate(c QueueCommand, q *queueState, wantReply bool, origin 
 				} else {
 					q.removeEligibleConsumer(c.Session)
 				}
+			}
+			if c.NowUnixNS > 0 {
+				m.expireHeadReady(q, c.NowUnixNS)
 			}
 			q.assignReady()
 		}
@@ -808,12 +1049,23 @@ func (m *Machine) applyOperation(c QueueCommand, q *queueState, sess *sessionSta
 		sess.RegisteredCredit = c.Prefetch
 		return outcome{}
 	case ClaimMessage:
+		if c.NowUnixNS > 0 {
+			q.touch(c.NowUnixNS)
+			m.expireHeadReady(q, c.NowUnixNS)
+		}
 		result := q.claim(sess)
 		result.Ready = uint64(len(q.Ready))
 		return result
 	case ClaimBatch:
-		return q.claimBatch(c, sess)
+		if c.NowUnixNS > 0 {
+			q.touch(c.NowUnixNS)
+			m.expireHeadReady(q, c.NowUnixNS)
+		}
+		return m.claimBatch(c, q, sess)
 	case AckAndClaim:
+		if c.NowUnixNS > 0 {
+			q.touch(c.NowUnixNS)
+		}
 		return m.ackAndClaim(c, q, sess)
 	case AckMessage, RequeueMessage, DropMessage:
 		if err := m.settle(q, sess, c.Kind, c.Attempt, c.RejectedAt); err != nil {
@@ -854,8 +1106,10 @@ func (m *Machine) settle(q *queueState, sess *sessionState, kind QueueCommandKin
 	if kind == RequeueMessage {
 		q.requeue(old)
 	} else if deadLetter {
-		m.stageDeadLetter(q, old, rejectedAt)
+		q.deleteExpiration(old.ID)
+		m.stageDeadLetterWithReason(q, old, rejectedAt, "")
 	} else {
+		q.deleteExpiration(old.ID)
 		m.removeBody(old)
 	}
 	return nil
@@ -874,12 +1128,7 @@ func (q *queueState) claim(sess *sessionState) outcome {
 	case q.LastAttempt == math.MaxUint64:
 		return outcome{Code: errorsToCode[ErrIDsExhausted]}
 	}
-	next := q.Ready[0]
-	q.Ready[0] = messageState{}
-	q.Ready = q.Ready[1:]
-	if len(q.Ready) == 0 {
-		q.Ready = nil
-	}
+	next := q.popReadyHead()
 	if sess.Flights == nil {
 		sess.Flights = make(map[AttemptID]messageState)
 	}
@@ -891,7 +1140,7 @@ func (q *queueState) claim(sess *sessionState) outcome {
 
 func (q *queueState) requeue(old messageState) {
 	old.Redelivered = true
-	q.Ready = append(q.Ready, old)
+	q.pushReady(old)
 }
 
 // failureFrame is the reply frame for err, with no body.

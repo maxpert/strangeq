@@ -168,6 +168,9 @@ func (m *Machine) moveDeadLetterByReference(q *queueState, id uint64, skip int, 
 		return errorsToCode[ErrCapacity]
 	}
 
+	if q.Spec.isRejectPublish() && q.exceedsRejectLimit() {
+		return errorsToCode[ErrMaxLength]
+	}
 	copyBytes, copySlots := src.deadLetterCopyCredit()
 	credit := deadLetterPublishCredit{copyBytes: copyBytes, copySlots: copySlots}
 	if len(entry.Remaining) == 1 && len(entry.Lent) == 0 {

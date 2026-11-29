@@ -13,12 +13,33 @@ type MessageID uint64
 type AttemptID uint64
 type QueueCommandKind uint8
 
+type QueuePolicySpec struct {
+	MessageTTLMS       int64  `msg:"t,omitempty"`
+	HasMessageTTL      bool   `msg:"T,omitempty"`
+	QueueExpiresMS     int64  `msg:"e,omitempty"`
+	MaxLength          int64  `msg:"m,omitempty"`
+	HasMaxLength       bool   `msg:"M,omitempty"`
+	MaxLengthBytes     int64  `msg:"b,omitempty"`
+	HasMaxLengthBytes  bool   `msg:"B,omitempty"`
+	Overflow           string `msg:"o,omitempty"`
+	DeadLetterStrategy string `msg:"s,omitempty"`
+}
+
 type QueueSpec struct {
 	Durable    bool              `msg:"d,omitempty"`
 	AutoDelete bool              `msg:"a,omitempty"`
 	Exclusive  bool              `msg:"x,omitempty"`
 	Arguments  []byte            `msg:"g,omitempty"`
 	DeadLetter *DeadLetterPolicy `msg:"l,omitempty"`
+	Policy     *QueuePolicySpec  `msg:"p,omitempty"`
+}
+
+// PublishTTL holds per-message expiration metadata on a publish command. It is
+// allocated only when a message carries an explicit expiration, keeping normal
+// QueueCommand structs within the 256-byte size class.
+type PublishTTL struct {
+	ExpiresAtUnixMS      int64   `msg:"e,omitempty"`
+	BatchExpiresAtUnixMS []int64 `msg:"B,omitempty,limit=64"`
 }
 
 // Sequence orders the commands in a session. A caller resolves an uncertain
@@ -43,17 +64,20 @@ type QueueCommand struct {
 	Owner       string           `msg:"o,omitempty"`
 	Sequence    uint64           `msg:"n,omitempty"`
 	Prefetch    uint32           `msg:"p,omitempty"`
-	Consumer    bool             `msg:"c,omitempty"`
-	Attempt     AttemptID        `msg:"a,omitempty"`
 	Settlement  QueueCommandKind `msg:"t,omitempty"`
+	Consumer    bool             `msg:"c,omitempty"`
+	IfEmpty     bool             `msg:"e,omitempty"`
+	IfUnused    bool             `msg:"u,omitempty"`
+	Attempt     AttemptID        `msg:"a,omitempty"`
 	Attempts    []AttemptID      `msg:"A,omitempty,limit=64"`
 	ClaimLimit  uint32           `msg:"l,omitempty"`
 	ClaimBytes  uint32           `msg:"b,omitempty"`
 	// Deadline is absolute Unix nanoseconds. The leader supplies expiry cutoffs.
-	Deadline  int64     `msg:"d,omitempty"`
+	Deadline int64 `msg:"d,omitempty"`
+	// NowUnixNS is the gateway/leader wall-clock timestamp (Unix nanoseconds)
+	// carried deterministically on commands that enforce TTL or queue expiry.
+	NowUnixNS int64     `msg:"W,omitempty"`
 	QueueSpec QueueSpec `msg:"Q,omitzero"`
-	IfEmpty   bool      `msg:"e,omitempty"`
-	IfUnused  bool      `msg:"u,omitempty"`
 
 	// AssignmentAfter requests an optional page of newly assigned flights.
 	AssignmentAfter   *AttemptID          `msg:"f,omitempty"`
@@ -61,6 +85,7 @@ type QueueCommand struct {
 	DeadLetter        *DeadLetterUpdate   `msg:"D,omitempty"`
 	DeadLetterUpdates *[]DeadLetterUpdate `msg:"U,omitempty,limit=64"`
 	DeadLetterMove    uint64              `msg:"m,omitempty"`
+	PublishTTL        *PublishTTL         `msg:"P,omitempty"`
 	// CommandDedup is nil unless the command is tagged. It stays after every
 	// older member so untagged commands encode as they always did. Read its
 	// fields only through the nil-safe PublisherTag and copySource methods.
@@ -174,6 +199,7 @@ type DeadLetterTransfer struct {
 	Rejected  int64            `msg:"r,omitempty"`
 	Remaining QueueNames       `msg:"R,omitzero"`
 	Lent      QueueNames       `msg:"L,omitzero"`
+	Reason    string           `msg:"n,omitempty"`
 }
 
 type AssignmentRequest struct {

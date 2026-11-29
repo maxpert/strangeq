@@ -3,6 +3,7 @@ package clusterqueue
 import (
 	"bytes"
 	"encoding/binary"
+	"math"
 
 	"github.com/maxpert/amqp-go/internal/clusterpayload"
 	"github.com/maxpert/amqp-go/internal/clusterproposal"
@@ -155,9 +156,11 @@ func parseBatchDict(body []byte) (d batchDict, rest []byte, ok bool) {
 // PublishRecord holds the two parts of a single message body. The encoder
 // copies both into the final command without assembling an intermediate body.
 type PublishRecord struct {
-	Prefix []byte
-	Body   []byte
-	Packed bool
+	Prefix          []byte
+	Body            []byte
+	Packed          bool
+	ExpiresAtUnixMS int64
+	NowUnixNS       int64
 }
 
 func (r PublishRecord) packedVersion() byte {
@@ -185,10 +188,18 @@ func EncodeOwnedPublishCommand(queue string, incarnation QueueID, record Publish
 	return EncodeOwnedTaggedPublishCommand(queue, incarnation, record, PublishTag{})
 }
 
+func publishTTLFor(exp int64, batch []int64) *PublishTTL {
+	if exp == 0 && len(batch) == 0 {
+		return nil
+	}
+	return &PublishTTL{ExpiresAtUnixMS: exp, BatchExpiresAtUnixMS: batch}
+}
+
 // EncodeOwnedTaggedPublishCommand is EncodeOwnedPublishCommand for a channel's enqueuer.
 func EncodeOwnedTaggedPublishCommand(queue string, incarnation QueueID, record PublishRecord, tag PublishTag) (*clusterproposal.Owned, error) {
 	command := QueueCommand{Kind: PublishMessage, Queue: queue, Incarnation: incarnation, Body: record.Body,
-		packedVersion: record.packedVersion(), CommandDedup: dedupFor(tag)}
+		packedVersion: record.packedVersion(), CommandDedup: dedupFor(tag),
+		NowUnixNS: record.NowUnixNS, PublishTTL: publishTTLFor(record.ExpiresAtUnixMS, nil)}
 	frame, err := encodeCommandReserved(command, record.Prefix, clusterproposal.PrefixBytes)
 	if err != nil {
 		return nil, err
@@ -251,7 +262,18 @@ func encodePublishBatchRecordsReserved(queue string, incarnation QueueID, record
 	}
 	size := 0
 	var flags byte
+	var nowUnixNS int64
+	hasExpiry := false
 	for _, record := range records {
+		if record.NowUnixNS < 0 || record.ExpiresAtUnixMS < 0 {
+			return nil, ErrInvalidCommand
+		}
+		if record.NowUnixNS > nowUnixNS {
+			nowUnixNS = record.NowUnixNS
+		}
+		if record.ExpiresAtUnixMS != 0 {
+			hasExpiry = true
+		}
 		if len(record.Prefix) > maxMessageBytes-len(record.Body) {
 			return nil, ErrInvalidCommand
 		}
@@ -262,13 +284,23 @@ func encodePublishBatchRecordsReserved(queue string, incarnation QueueID, record
 		size += publishBatchLengthBytes + length
 		flags = max(flags, record.packedVersion())
 	}
+	var batchExpires []int64
+	if hasExpiry {
+		batchExpires = make([]int64, len(records))
+		for i, record := range records {
+			batchExpires[i] = record.ExpiresAtUnixMS
+		}
+	}
 	var dict dictPlan
 	if flags == 0 {
 		if dict.plan(records); dict.n != 0 {
 			size, flags = dict.size(records), flagHeaderDict
 		}
 	}
-	command := QueueCommand{Kind: PublishBatch, Queue: queue, Incarnation: incarnation, CommandDedup: dedupFor(tag)}
+	command := QueueCommand{
+		Kind: PublishBatch, Queue: queue, Incarnation: incarnation, CommandDedup: dedupFor(tag),
+		NowUnixNS: nowUnixNS, PublishTTL: publishTTLFor(0, batchExpires),
+	}
 	frame, err := commandFrame(&command, flags, size, reserved)
 	if err != nil {
 		return nil, err
@@ -296,8 +328,7 @@ func encodePublishBatchRecordsReserved(queue string, incarnation QueueID, record
 func validPublishBatchCommand(c QueueCommand) bool {
 	if !validQueueName(c.Queue) || len(c.Body) > MaxPublishBatchBytes ||
 		c.Session != 0 || c.Owner != "" || c.Sequence != 0 || c.Prefetch != 0 || c.Consumer || c.Deadline != 0 ||
-		c.Attempt != 0 || c.Settlement != 0 || len(c.Attempts) != 0 || c.IfEmpty || c.IfUnused ||
-		c.QueueSpec.Durable || c.QueueSpec.AutoDelete || c.QueueSpec.Exclusive || len(c.QueueSpec.Arguments) != 0 {
+		c.Attempt != 0 || c.Settlement != 0 || len(c.Attempts) != 0 || c.IfEmpty || c.IfUnused || !c.QueueSpec.IsZero() {
 		return false
 	}
 	count := 0
@@ -346,6 +377,16 @@ func validPublishBatchCommand(c QueueCommand) bool {
 		}
 		body = body[end:]
 	}
+	if batchExpires := c.batchExpiresAtUnixMS(); len(batchExpires) != 0 {
+		if len(batchExpires) != count {
+			return false
+		}
+		for _, exp := range batchExpires {
+			if exp < 0 {
+				return false
+			}
+		}
+	}
 	return count >= 2 && validBatchTag(c.PublisherTag(), count)
 }
 
@@ -383,7 +424,17 @@ func (q *queueState) withConsumers(reply QueueResponse) QueueResponse {
 // first sequence that is stale or fenced, and counts a stored one as accepted
 // without storing it again. A batch whose predecessor is not stored is refused
 // whole and marks nothing.
-func (m *Machine) publishBatch(q *queueState, body []byte, origin journalBodyOrigin, packed, headerDict bool, tag PublishTag) QueueResponse {
+func clampMillisToNanos(ms int64) int64 {
+	if ms > math.MaxInt64/1_000_000 {
+		return math.MaxInt64
+	}
+	return ms * 1_000_000
+}
+
+func (m *Machine) publishBatch(q *queueState, body []byte, origin journalBodyOrigin, packed, headerDict bool, tag PublishTag, nowUnixNS int64, batchExpires []int64) QueueResponse {
+	if nowUnixNS == 0 && tag.T > 0 {
+		nowUnixNS = clampMillisToNanos(tag.T)
+	}
 	var result QueueResponse
 	gate := m.beginPublish(tag)
 	defer gate.end()
@@ -414,11 +465,15 @@ func (m *Machine) publishBatch(q *queueState, body []byte, origin journalBodyOri
 			body = body[end:]
 			continue
 		}
+		var msgExpiresAtMS int64
+		if i < len(batchExpires) {
+			msgExpiresAtMS = batchExpires[i]
+		}
 		messageOrigin := origin
 		messageOrigin.offset += publishBatchLengthBytes
 		record := body[publishBatchLengthBytes:end]
 		if index != 0 {
-			published := m.publishHeaded(q, record, messageOrigin, dict, index-1)
+			published := m.publishHeaded(q, record, messageOrigin, dict, index-1, nowUnixNS, msgExpiresAtMS)
 			if published.storageErr != nil {
 				return published
 			}
@@ -438,7 +493,7 @@ func (m *Machine) publishBatch(q *queueState, body []byte, origin journalBodyOri
 			// DecodeCommand already validated each envelope in this batch.
 			logical, _ = clusterpayload.EnvelopeSize(record)
 		}
-		published := m.publish(q, record, messageOrigin, logical)
+		published := m.publishAt(q, record, messageOrigin, logical, deadLetterPublishCredit{}, nowUnixNS, msgExpiresAtMS)
 		if published.storageErr != nil {
 			return published
 		}
@@ -456,16 +511,7 @@ func (m *Machine) publishBatch(q *queueState, body []byte, origin journalBodyOri
 
 // publishHeaded stores a record that holds only what follows dictionary entry entry. The message
 // is the whole envelope: its size, admission and accounting are those of the plain record.
-func (m *Machine) publishHeaded(q *queueState, rest []byte, origin journalBodyOrigin, dict *batchDict, entry int) QueueResponse {
+func (m *Machine) publishHeaded(q *queueState, rest []byte, origin journalBodyOrigin, dict *batchDict, entry int, nowUnixNS, msgExpiresAtMS int64) QueueResponse {
 	size := int(dict.size[entry]) + len(rest)
-	admission, err := m.publishAdmission(q, size, deadLetterPublishCredit{})
-	if err != nil {
-		return failure(err)
-	}
-	message, err := origin.build(q.LastMessage+1, rest, dict, entry)
-	if err != nil {
-		return QueueResponse{storageErr: err}
-	}
-	m.appendReady(q, message, admission, 0, size)
-	return QueueResponse{Result: Result{MessageID: q.LastMessage}}
+	return m.publishBuild(q, rest, origin, dict, entry, size, 0, size, deadLetterPublishCredit{}, nowUnixNS, msgExpiresAtMS)
 }

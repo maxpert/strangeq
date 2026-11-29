@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -158,6 +159,22 @@ func (b *ClusterBroker) publishRecord(header, body []byte) clusterqueue.PublishR
 	return clusterqueue.PublishRecord{Prefix: header, Body: body}
 }
 
+func (b *ClusterBroker) publishRecordWithTTL(header, body []byte, expiration string, now time.Time) clusterqueue.PublishRecord {
+	record := b.publishRecord(header, body)
+	record.NowUnixNS = now.UnixNano()
+	if expiration != "" {
+		if expMS, err := strconv.ParseInt(expiration, 10, 64); err == nil && expMS >= 0 {
+			nowMS := now.UnixMilli()
+			if expMS > math.MaxInt64-nowMS {
+				record.ExpiresAtUnixMS = math.MaxInt64
+			} else {
+				record.ExpiresAtUnixMS = nowMS + expMS
+			}
+		}
+	}
+	return record
+}
+
 var _ UnifiedBroker = (*ClusterBroker)(nil)
 var _ NonBlockingPublisher = (*ClusterBroker)(nil)
 
@@ -279,7 +296,11 @@ func clusterQueueError(name string, err error) error {
 }
 
 func (b *ClusterBroker) describe(ctx context.Context, name string) (clusterqueue.QueueInfo, error) {
-	result, err := b.repeatableQueue(ctx, clusterqueue.QueueCommand{Kind: clusterqueue.DescribeQueue, Queue: name})
+	result, err := b.repeatableQueue(ctx, clusterqueue.QueueCommand{
+		Kind:      clusterqueue.DescribeQueue,
+		Queue:     name,
+		NowUnixNS: time.Now().UnixNano(),
+	})
 	return result.Queue, err
 }
 
@@ -325,9 +346,39 @@ func (b *ClusterBroker) DeclareQueueWithCounts(name string, durable, autoDelete,
 	if err != nil {
 		return nil, 0, 0, fmt.Errorf("%w: %w", broker.ErrInvalidQueueArgument, err)
 	}
+	spec := clusterqueue.QueueSpec{Durable: durable, Arguments: encoded, DeadLetter: deadLetter}
+	if policy != nil {
+		ps := &clusterqueue.QueuePolicySpec{}
+		if policy.HasMessageTTL {
+			ps.HasMessageTTL = true
+			ps.MessageTTLMS = policy.MessageTTL.Milliseconds()
+		}
+		if policy.HasQueueExpires {
+			ps.QueueExpiresMS = policy.QueueExpires.Milliseconds()
+		}
+		if policy.HasMaxLength {
+			ps.HasMaxLength = true
+			ps.MaxLength = policy.MaxLength
+		}
+		if policy.HasMaxLengthBytes {
+			ps.HasMaxLengthBytes = true
+			ps.MaxLengthBytes = policy.MaxLengthBytes
+		}
+		if _, ok := args["x-overflow"]; ok || policy.Overflow != broker.OverflowDropHead {
+			ps.Overflow = policy.Overflow.String()
+		}
+		if s, ok := args["x-dead-letter-strategy"].(string); ok {
+			ps.DeadLetterStrategy = s
+		}
+		if !ps.IsZero() {
+			spec.Policy = ps
+		}
+	}
 	ctx, cancel := clusterContext()
 	defer cancel()
-	reply, err := b.queue(ctx, clusterqueue.QueueCommand{Kind: clusterqueue.DeclareQueue, Queue: name, QueueSpec: clusterqueue.QueueSpec{Durable: durable, Arguments: encoded, DeadLetter: deadLetter}})
+	reply, err := b.queue(ctx, clusterqueue.QueueCommand{
+		Kind: clusterqueue.DeclareQueue, Queue: name, QueueSpec: spec, NowUnixNS: time.Now().UnixNano(),
+	})
 	if err != nil {
 		return nil, 0, 0, clusterQueueError(name, err)
 	}
@@ -393,9 +444,6 @@ func (b *ClusterBroker) publishMessage(exchange, key string, message *protocol.M
 // The queue it returns is one whose consumers fell behind: a producer-only
 // connection should be gated on it.
 func (b *ClusterBroker) publishMessageDepth(exchange, key string, message *protocol.Message, header []byte, wait *capacityWaiter, pub *protocol.PublisherIdentity) (string, error) {
-	if message.Expiration != "" {
-		return "", errors.New("per-message expiration is unavailable in cluster mode")
-	}
 	ctx, cancel := clusterContext()
 	defer cancel()
 	targets := []clusterTarget{{Queue: key}}
@@ -420,7 +468,7 @@ func (b *ClusterBroker) publishMessageDepth(exchange, key string, message *proto
 			return "", err
 		}
 	}
-	record := b.publishRecord(header, message.Body)
+	record := b.publishRecordWithTTL(header, message.Body, message.Expiration, time.Now())
 	var stale []clusterTarget
 	var gated string
 	published := 0
@@ -432,6 +480,8 @@ func (b *ClusterBroker) publishMessageDepth(exchange, key string, message *proto
 		switch {
 		case errors.Is(err, clusterqueue.ErrQueueNotFound), errors.Is(err, clusterqueue.ErrQueueIncarnation):
 			stale = append(stale, target)
+		case errors.Is(err, clusterqueue.ErrMaxLength):
+			return "", broker.ErrMaxLengthExceeded
 		case err != nil:
 			return "", err
 		default:

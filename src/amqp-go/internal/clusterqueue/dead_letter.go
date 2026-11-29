@@ -63,11 +63,15 @@ func deadLetterNamesBytes(names []string) uint64 {
 }
 
 func (m *Machine) stageDeadLetter(q *queueState, message messageState, rejectedAt int64) {
+	m.stageDeadLetterWithReason(q, message, rejectedAt, "")
+}
+
+func (m *Machine) stageDeadLetterWithReason(q *queueState, message messageState, rejectedAt int64, reason string) {
 	s := &m.state
 	s.LastDeadLetter++
 	id := s.LastDeadLetter
 	s.putDeadLetter(id, pendingDeadLetter{
-		DeadLetterTransfer: DeadLetterTransfer{ID: id, Source: q.name, Policy: *q.Spec.DeadLetter, Rejected: rejectedAt},
+		DeadLetterTransfer: DeadLetterTransfer{ID: id, Source: q.name, Policy: *q.Spec.DeadLetter, Rejected: rejectedAt, Reason: reason},
 		Message:            message,
 	})
 	s.deadLetterIDs = append(s.deadLetterIDs, id)
@@ -353,6 +357,7 @@ func (s *machineState) validateDeadLetters() error {
 	for id, entry := range s.DeadLetters {
 		if id == 0 || id > s.LastDeadLetter || entry.ID != id || !validQueueName(entry.Source) ||
 			!entry.Policy.valid() || entry.Rejected <= 0 || entry.Message.ID == 0 ||
+			!validDeadLetterReason(entry.Reason) ||
 			entry.Message.DeadLetterReserve != entry.Policy.reserve(entry.Source) ||
 			(entry.Message.DeadLetterCopyUsed && len(entry.Remaining) == 0 && len(entry.Lent) == 0) ||
 			!validDeadLetterNames(entry.Remaining) || !validDeadLetterNames(entry.Lent) ||
@@ -379,4 +384,13 @@ func (s *machineState) validateDeadLetters() error {
 	slices.Sort(s.deadLetterIDs)
 	slices.Sort(s.parkedIDs)
 	return nil
+}
+
+func validDeadLetterReason(reason string) bool {
+	switch reason {
+	case "", "rejected", "expired", "maxlen":
+		return true
+	default:
+		return false
+	}
 }

@@ -115,30 +115,48 @@ func (t PublishLeaseToken) State() int32 {
 	return 0
 }
 
+const tokenQueueInitialCap = 8
+
 // TokenQueue is a small mutex-guarded FIFO pairing each content-header frame
 // with the publish lease the reader reserved for it. The reader
 // Pushes once per enqueued header frame (zero token for a malformed or
 // over-MaxMessageSize header), the processor Pops on dequeue, and teardown
 // Drains the rest. FIFO order equals frame order because the reader enqueues
-// headers in read order. The backing slice is consumed with a moving head and
-// compacted, so queue churn does not drift the backing array forward forever.
+// headers in read order. The backing slice is a power-of-two circular buffer
+// (len(items) = live count, cap(items) = power-of-two slot count), so steady
+// churn stays bounded by peak concurrent headers instead of drifting forward.
 type TokenQueue struct {
 	mu   sync.Mutex
 	head int
-	// items holds the queue with items[:head] logically popped (nil'd
-	// lazily on compaction).
+	// items has len(items) == live count and cap(items) == power-of-two slot
+	// count; items[:cap(items)] exposes the full circular ring.
 	items []PublishLeaseToken
 }
 
-// Push appends one token token to the FIFO.
+// Push appends one token to the FIFO.
 func (q *TokenQueue) Push(t PublishLeaseToken) {
 	q.mu.Lock()
-	if q.head > 0 && q.head == len(q.items) {
-		// Reset when fully drained: reuse the backing array from the front.
-		q.items = q.items[:0]
+	n := len(q.items)
+	if n == cap(q.items) {
+		newCap := tokenQueueInitialCap
+		if cap(q.items) > 0 {
+			newCap = cap(q.items) * 2
+		}
+		next := make([]PublishLeaseToken, newCap)
+		if n > 0 {
+			slots := q.items[:cap(q.items)]
+			first := min(n, len(slots)-q.head)
+			copy(next, slots[q.head:q.head+first])
+			if first < n {
+				copy(next[first:], slots[:n-first])
+			}
+		}
+		q.items = next[:n]
 		q.head = 0
 	}
-	q.items = append(q.items, t)
+	slots := q.items[:cap(q.items)]
+	slots[(q.head+n)&(len(slots)-1)] = t
+	q.items = slots[:n+1]
 	q.mu.Unlock()
 }
 
@@ -146,34 +164,45 @@ func (q *TokenQueue) Push(t PublishLeaseToken) {
 // empty.
 func (q *TokenQueue) Pop() PublishLeaseToken {
 	q.mu.Lock()
-	defer q.mu.Unlock()
-	if q.head >= len(q.items) {
+	n := len(q.items)
+	if n == 0 {
+		q.mu.Unlock()
 		return PublishLeaseToken{}
 	}
-	t := q.items[q.head]
-	q.items[q.head] = PublishLeaseToken{}
-	q.head++
-	if q.head == len(q.items) {
-		q.items = q.items[:0]
-		q.head = 0
-	}
+	slots := q.items[:cap(q.items)]
+	t := slots[q.head]
+	slots[q.head] = PublishLeaseToken{}
+	q.head = (q.head + 1) & (len(slots) - 1)
+	q.items = slots[:n-1]
+	q.mu.Unlock()
 	return t
 }
 
 // Drain removes and returns every queued token in FIFO order (teardown).
 func (q *TokenQueue) Drain() []PublishLeaseToken {
 	q.mu.Lock()
-	defer q.mu.Unlock()
-	out := make([]PublishLeaseToken, len(q.items)-q.head)
-	copy(out, q.items[q.head:])
-	q.items = q.items[:0]
+	n := len(q.items)
+	out := make([]PublishLeaseToken, n)
+	if n > 0 {
+		slots := q.items[:cap(q.items)]
+		first := min(n, len(slots)-q.head)
+		copy(out, slots[q.head:q.head+first])
+		clear(slots[q.head : q.head+first])
+		if first < n {
+			copy(out[first:], slots[:n-first])
+			clear(slots[:n-first])
+		}
+		q.items = slots[:0]
+	}
 	q.head = 0
+	q.mu.Unlock()
 	return out
 }
 
 // Len returns the number of queued tokens.
 func (q *TokenQueue) Len() int {
 	q.mu.Lock()
-	defer q.mu.Unlock()
-	return len(q.items) - q.head
+	n := len(q.items)
+	q.mu.Unlock()
+	return n
 }

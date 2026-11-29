@@ -92,9 +92,11 @@ func (b *ClusterBroker) openSession(ctx context.Context, queue string, consumer 
 		if err != nil {
 			return nil, clusterQueueError(queue, err)
 		}
+		now := time.Now()
 		command := clusterqueue.QueueCommand{
 			Kind: clusterqueue.OpenQueueSession, Queue: queue, Incarnation: info.Incarnation, Session: info.NextSession, Owner: owner,
-			Prefetch: credit, Consumer: consumer, AutoAssign: autoAssign, Deadline: time.Now().Add(clusterLease).UnixNano(),
+			Prefetch: credit, Consumer: consumer, AutoAssign: autoAssign, Deadline: now.Add(clusterLease).UnixNano(),
+			NowUnixNS: now.UnixNano(),
 		}
 		_, err = b.repeatableQueue(ctx, command)
 		// Another gateway took the ID first, and may have closed it already.
@@ -160,8 +162,15 @@ func (k *queueLocks) drop(queue string, l *queueLock) {
 
 func (s *clusterSession) command(kind clusterqueue.QueueCommandKind) clusterqueue.QueueCommand {
 	command := clusterqueue.QueueCommand{Kind: kind, Queue: s.queue, Incarnation: s.incarnation, Session: s.id, Owner: s.owner}
-	if kind == clusterqueue.DropMessage {
-		command.RejectedAt = time.Now().UnixNano()
+	switch kind {
+	case clusterqueue.DropMessage:
+		now := time.Now().UnixNano()
+		command.RejectedAt = now
+		command.NowUnixNS = now
+	case clusterqueue.ReleaseQueueSession, clusterqueue.ClaimMessage, clusterqueue.ClaimBatch,
+		clusterqueue.AckAndClaim, clusterqueue.AckMessage, clusterqueue.RequeueMessage,
+		clusterqueue.SettleBatch, clusterqueue.SetAssignmentCredit:
+		command.NowUnixNS = time.Now().UnixNano()
 	}
 	return command
 }
