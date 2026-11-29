@@ -15,7 +15,15 @@ var errBatch = errors.New("invalid peer Raft batch")
 
 // A batch consists of its group, message count, and length-delimited protobufs.
 // Frame size is validated before allocation and every byte belongs to one frame.
+// encodeBatch returns a caller-owned slice because callers pass it directly to
+// net/http without a post-send release hook.
 func encodeBatch(group uint64, messages []*raftpb.Message, limit int64) ([]byte, error) {
+	return encodeBatchInto(nil, group, messages, limit)
+}
+
+// encodeBatchInto encodes a Raft batch into dst[:0], reusing dst when its
+// capacity is at least the validated frame size.
+func encodeBatchInto(dst []byte, group uint64, messages []*raftpb.Message, limit int64) ([]byte, error) {
 	if group == 0 || len(messages) == 0 || len(messages) > maxBatch {
 		return nil, errBatch
 	}
@@ -33,9 +41,14 @@ func encodeBatch(group uint64, messages []*raftpb.Message, limit int64) ([]byte,
 			return nil, ErrTooLarge
 		}
 	}
-	output := make([]byte, 10, size)
+	var output []byte
+	if int64(cap(dst)) >= size {
+		output = dst[:10]
+	} else {
+		output = make([]byte, 10, size)
+	}
 	binary.BigEndian.PutUint64(output[:8], group)
-	binary.BigEndian.PutUint16(output[8:], uint16(len(messages)))
+	binary.BigEndian.PutUint16(output[8:10], uint16(len(messages)))
 	for _, msg := range messages {
 		output = binary.BigEndian.AppendUint32(output, uint32(proto.Size(msg)))
 		var err error

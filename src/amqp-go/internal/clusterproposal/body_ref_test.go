@@ -121,3 +121,48 @@ func TestBodyRefsRejectInvalidAfterPrevious(t *testing.T) {
 		require.ErrorIs(t, err, ErrInvalidBodyRefs, name)
 	}
 }
+
+func FuzzDecodeBodyRefs(f *testing.F) {
+	single := []BodyRef{{SpanStart: 4096, SpanEnd: 8192, Offset: 0, Size: 1024, CRC: 0xdeadbeef}}
+	multi := []BodyRef{
+		{SpanStart: 4096, SpanEnd: 8192, Offset: 0, Size: 1024, CRC: 0xdeadbeef},
+		{SpanStart: 4096, SpanEnd: 8192, Offset: 1024, Size: 3072, CRC: 1},
+		{SpanStart: 1 << 40, SpanEnd: 1<<40 + 70000, Offset: 5, Size: 65536, CRC: 2},
+		{SpanStart: 10, SpanEnd: 11, Offset: 0, Size: 1, CRC: 3},
+	}
+	singleBytes := AppendBodyRefs(nil, single)
+	multiBytes := AppendBodyRefs(nil, multi)
+
+	f.Add([]byte(nil), 0)
+	f.Add([]byte(nil), 1)
+	f.Add([]byte(nil), -1)
+	f.Add([]byte(nil), MaxBodyRefs)
+	f.Add([]byte(nil), MaxBodyRefs+1)
+	f.Add(singleBytes, 1)
+	f.Add(singleBytes, 2)
+	f.Add(multiBytes, len(multi))
+	f.Add(append(slices.Clone(multiBytes), 0xaa), len(multi))
+	f.Add(singleBytes[:len(singleBytes)-1], 1)
+
+	f.Fuzz(func(t *testing.T, data []byte, count int) {
+		refs, n, err := DecodeBodyRefs(data, count)
+		if err != nil {
+			return
+		}
+		require.Len(t, refs, count)
+		require.GreaterOrEqual(t, n, 0)
+		require.LessOrEqual(t, n, len(data))
+		for _, r := range refs {
+			require.GreaterOrEqual(t, r.SpanStart, int64(0))
+			require.Greater(t, r.SpanEnd, r.SpanStart)
+			require.NotZero(t, r.Size)
+			require.LessOrEqual(t, int64(r.Offset)+int64(r.Size), r.SpanEnd-r.SpanStart)
+		}
+
+		reencoded := AppendBodyRefs(nil, refs)
+		got, n2, err2 := DecodeBodyRefs(reencoded, count)
+		require.NoError(t, err2)
+		require.Equal(t, len(reencoded), n2)
+		require.Equal(t, refs, got)
+	})
+}

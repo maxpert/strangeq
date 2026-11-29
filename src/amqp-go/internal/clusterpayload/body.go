@@ -75,6 +75,13 @@ func packedSize(body []byte, version byte) (int, error) {
 }
 
 func Unpack(body []byte, expected uint64, version byte) ([]byte, error) {
+	return UnpackInto(nil, body, expected, version)
+}
+
+// UnpackInto decodes a packed cluster body into dst when its capacity is at
+// least expected, avoiding an allocation on bounded egress paths. dst and body
+// must not overlap.
+func UnpackInto(dst, body []byte, expected uint64, version byte) ([]byte, error) {
 	if !IsPackedEnvelope(version) {
 		return nil, errPackedBody
 	}
@@ -82,7 +89,12 @@ func Unpack(body []byte, expected uint64, version byte) ([]byte, error) {
 	if err != nil || uint64(size) != expected {
 		return nil, errPackedBody
 	}
-	return s2.Decode(nil, body)
+	if cap(dst) >= size {
+		dst = dst[:size]
+	} else {
+		dst = nil
+	}
+	return s2.Decode(dst, body)
 }
 
 // RawHeaderLen is the length of the raw envelope header at the start of envelope: 7 bytes, the
