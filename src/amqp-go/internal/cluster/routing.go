@@ -78,7 +78,9 @@ func (n *Node) QueryShard(ctx context.Context, id uint64, data []byte) ([]byte, 
 	return n.retryRoute(ctx, id, data, n.tryQuery)
 }
 
-func (n *Node) dataShard(id uint64) bool { return id != catalogID && n.validGroup(id) }
+func (n *Node) dataShard(id uint64) bool {
+	return id != catalogID && id != authGroupID && n.validGroup(id)
+}
 
 const maxSubmitShardWorkers = 16
 
@@ -207,7 +209,7 @@ func (n *Node) tryRouteWithAssignment(ctx context.Context, id uint64, data []byt
 		targets = append(targets, g.Leader(), n.cfg.Peer.ID)
 	}
 	targets = append(targets, groupPlacement(v, id).Voters...)
-	if id == catalogID {
+	if id == catalogID || id == authGroupID {
 		for _, p := range n.catalog.initial.Nodes {
 			targets = append(targets, p.ID)
 		}
@@ -572,7 +574,7 @@ func (n *Node) readReply(ctx context.Context, data []byte) (reply, error) {
 		return reply{}, errInvalidRead
 	}
 	id := binary.BigEndian.Uint64(data[:8])
-	if id == catalogID || !n.validGroup(id) {
+	if id == catalogID || id == authGroupID || !n.validGroup(id) {
 		return reply{}, errInvalidRead
 	}
 	if err := n.Ready(); err != nil {

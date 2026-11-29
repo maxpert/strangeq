@@ -38,7 +38,7 @@ func (n *Node) maintain() {
 					continue
 				}
 				working[id] = true
-				expire := id != catalogID && n.cfg.ExpiryCommand != nil && now.Sub(lastExpiry[id]) > 5*time.Second
+				expire := id != catalogID && id != authGroupID && n.cfg.ExpiryCommand != nil && now.Sub(lastExpiry[id]) > 5*time.Second
 				if expire {
 					lastExpiry[id] = now
 				}
@@ -51,7 +51,11 @@ func (n *Node) maintain() {
 						case <-n.ctx.Done():
 						}
 					}()
-					n.reconcile(id, g)
+					if id == authGroupID {
+						n.reconcileAuth(g)
+					} else {
+						n.reconcile(id, g)
+					}
 					if expire {
 						ctx, cancel := context.WithTimeout(n.ctx, time.Second)
 						defer cancel()
@@ -139,6 +143,7 @@ func (n *Node) adjustLocal() {
 		return
 	}
 	n.ensureLocal(v, v.Catalog)
+	n.ensureLocalAuth(v)
 	for _, p := range v.Placements {
 		n.ensureLocal(v, p)
 	}

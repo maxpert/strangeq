@@ -94,7 +94,7 @@ func (n *Node) WaitCommand(ctx context.Context, data []byte) ([]byte, error) {
 		return nil, errInvalidWait
 	}
 	id := binary.BigEndian.Uint64(data[:8])
-	if id == catalogID || !n.validGroup(id) {
+	if id == catalogID || id == authGroupID || !n.validGroup(id) {
 		return nil, errInvalidWait
 	}
 	if err := n.Ready(); err != nil {

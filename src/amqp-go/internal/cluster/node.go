@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/maxpert/amqp-go/internal/clusterauth"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/internal/clusterraft"
 	"github.com/maxpert/amqp-go/internal/clusterwire"
@@ -61,6 +62,8 @@ type Config struct {
 	TLS                                     *tls.Config
 	NewMachine                              func(uint64) clusterraft.Machine
 	ExpiryCommand                           func(time.Time) []byte
+	EnableAuthGroup                         bool
+	AuthOnChange                            func(clusterauth.ChangeEvent)
 }
 
 type Node struct {
@@ -69,6 +72,8 @@ type Node struct {
 	cfg                    Config
 	nonce                  string
 	catalog                *catalog
+	authMachine            *clusterauth.Machine
+	authOnChange           atomic.Pointer[func(clusterauth.ChangeEvent)]
 	current                atomic.Pointer[view]
 	viewMu                 sync.Mutex
 	client                 *clusterwire.Client
@@ -183,6 +188,7 @@ func open(cfg Config, initialize bool) (*Node, error) {
 	if err := n.prepareJournal(); err != nil {
 		return nil, err
 	}
+	n.initAuthMachine()
 	n.current.Store(&c.initial)
 	cache, err := os.ReadFile(n.path(catalogCacheFile))
 	if err == nil {
@@ -226,11 +232,13 @@ func open(cfg Config, initialize bool) (*Node, error) {
 	return n, nil
 }
 
-func (n *Node) path(name string) string   { return filepath.Join(n.cfg.Directory, name) }
-func (n *Node) store(id uint64) string    { return n.path(strconv.FormatUint(id, 10)) }
-func (n *Node) opened(id uint64) string   { return n.path("opened-" + strconv.FormatUint(id, 10)) }
-func (n *Node) retired(id uint64) string  { return n.path("retired-" + strconv.FormatUint(id, 10)) }
-func (n *Node) validGroup(id uint64) bool { return id == catalogID || (id > 0 && id <= n.cfg.Shards) }
+func (n *Node) path(name string) string  { return filepath.Join(n.cfg.Directory, name) }
+func (n *Node) store(id uint64) string   { return n.path(strconv.FormatUint(id, 10)) }
+func (n *Node) opened(id uint64) string  { return n.path("opened-" + strconv.FormatUint(id, 10)) }
+func (n *Node) retired(id uint64) string { return n.path("retired-" + strconv.FormatUint(id, 10)) }
+func (n *Node) validGroup(id uint64) bool {
+	return id == catalogID || (n.cfg.EnableAuthGroup && id == authGroupID) || (id > 0 && id <= n.cfg.Shards)
+}
 
 func (n *Node) prepareIdentity(seed, initialize bool) error {
 	name, mode, err := n.storageIdentity()
@@ -414,6 +422,9 @@ func (n *Node) openExisting(seed, initialize bool) error {
 	}
 	if seed {
 		ids[catalogID] = true
+		if n.cfg.EnableAuthGroup {
+			ids[authGroupID] = true
+		}
 		for id := uint64(1); id <= n.cfg.Shards; id++ {
 			ids[id] = true
 		}
@@ -430,12 +441,18 @@ func (n *Node) openExisting(seed, initialize bool) error {
 		if err != nil {
 			return err
 		}
-		if !exists && seed && initialized {
+		if !exists && seed && initialized && id != authGroupID {
 			return fmt.Errorf("shard %d lost its persistent store", id)
 		}
 		var peers []uint64
 		if initializing {
 			peers = n.catalog.initial.Placements[0].Voters
+		} else if id == authGroupID && !exists {
+			if voters := n.view().Catalog.Voters; len(voters) > 0 {
+				peers = voters
+			} else {
+				peers = n.catalog.initial.Placements[0].Voters
+			}
 		}
 		if err := n.openGroup(id, peers); err != nil {
 			return fmt.Errorf("shard %d: %w", id, err)
@@ -469,22 +486,25 @@ func (n *Node) openGroup(id uint64, peers []uint64) error {
 	if opened && !exists {
 		return errors.New("replica lost its persistent store")
 	}
+	isControl := id == catalogID || id == authGroupID
 	var machine clusterraft.Machine = n.catalog
-	if id != catalogID {
+	if id == authGroupID {
+		machine = n.authMachine
+	} else if id != catalogID {
 		machine = n.cfg.NewMachine(id)
 	}
 	var gatherProposal func([]byte) time.Duration
-	if n.cfg.ExperimentalAssignments && id != catalogID {
+	if n.cfg.ExperimentalAssignments && !isControl {
 		gatherProposal = gatherSettlement
 	}
 	peerPressure, peerDebit := n.peerPressure(id)
 	g, err := n.journal.OpenGroup(clusterraft.Config{
 		ID: n.cfg.Peer.ID, GroupID: id, Dir: n.store(id), Peers: peers, Machine: machine, MaxEntryBytes: maxEntryBytes,
-		DeferJournalCommit:           id != catalogID,
-		ProcessDurability:            id != catalogID && n.cfg.ProcessDurability,
-		BackgroundJournalCheckpoints: id != catalogID,
-		RefSnapshotTransfer:          id != catalogID,
-		AssignmentReplicaBodies:      n.assignmentReplicaSlots != nil && id != catalogID,
+		DeferJournalCommit:           !isControl,
+		ProcessDurability:            !isControl && n.cfg.ProcessDurability,
+		BackgroundJournalCheckpoints: !isControl,
+		RefSnapshotTransfer:          !isControl,
+		AssignmentReplicaBodies:      n.assignmentReplicaSlots != nil && !isControl,
 		GatherProposal:               gatherProposal,
 		PeerPressure:                 peerPressure,
 		PeerDebit:                    peerDebit,

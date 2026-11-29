@@ -512,7 +512,7 @@ func checkPlacement(v view, p placement) bool {
 }
 
 func groupPlacement(v view, id uint64) placement {
-	if id == catalogID {
+	if id == catalogID || id == authGroupID {
 		return v.Catalog
 	}
 	return v.Placements[id-1]
@@ -549,7 +549,7 @@ func preferNonDraining(v view, members []uint64) []uint64 {
 }
 
 func desiredMembers(v view, id uint64) []uint64 {
-	if id == catalogID {
+	if id == catalogID || id == authGroupID {
 		return preferNonDraining(v, v.CatalogTarget)
 	}
 	return preferNonDraining(v, rank(v, id))

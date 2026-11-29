@@ -342,6 +342,25 @@ telemetry:
   pprofenabled: false
 
 # ============================================================================
+# MQTT (MQTT 3.1.1 / 5.0 TCP/TLS Broker Listener)
+# ============================================================================
+# Off by default, and bound to loopback by default. Override with AMQP_MQTT_*
+# environment variables (e.g. AMQP_MQTT_ENABLED=true, AMQP_MQTT_ADDRESS=:1883).
+mqtt:
+  # Enable the MQTT 3.1.1 / 5.0 listener (default false)
+  enabled: false
+  # Bind address (format: "host:port" or ":port", default loopback:1883)
+  address: "127.0.0.1:1883"
+  # Maximum MQTT packet size in bytes (default 16 MiB)
+  maxpacketsize: 16777216
+  # Enable TLS for MQTT connections (MQTTS, standard port 8883)
+  tlsenabled: false
+  # Path to TLS certificate file (required if mqtt.tlsenabled is true, PEM)
+  tlscertfile: ""
+  # Path to TLS private key file (required if mqtt.tlsenabled is true, PEM)
+  tlskeyfile: ""
+
+# ============================================================================
 # Management (control plane: REST API + embedded web UI)
 # ============================================================================
 # Off by default, and bound to loopback by default. Enable with

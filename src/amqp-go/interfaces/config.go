@@ -216,6 +216,16 @@ type TelemetryConfig struct {
 	PprofEnabled bool
 }
 
+// MQTTConfig configures the optional MQTT 3.1.1 / 5.0 TCP/TLS broker listener.
+type MQTTConfig struct {
+	Enabled       bool   `json:"enabled"`         // default false
+	Address       string `json:"address"`         // default "127.0.0.1:1883"
+	MaxPacketSize int    `json:"max_packet_size"` // default 16 MiB
+	TLSEnabled    bool   `json:"tls_enabled"`     // default false
+	TLSCertFile   string `json:"tls_cert_file"`
+	TLSKeyFile    string `json:"tls_key_file"`
+}
+
 // ManagementConfig configures the management (control-plane) HTTP surface.
 // The zero value is the safe default: DISABLED, loopback
 // bind, broker-auth inherited, mutations refused. Every key is deniable,

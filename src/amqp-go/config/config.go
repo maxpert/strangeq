@@ -85,6 +85,11 @@ func DefaultConfig() *AMQPConfig {
 			Port:         9419,
 			PprofEnabled: false,
 		},
+		MQTT: interfaces.MQTTConfig{
+			Enabled:       false,
+			Address:       "127.0.0.1:1883",
+			MaxPacketSize: 16 << 20, // 16 MiB
+		},
 		// Management (control plane) is OFF and loopback-only by default.
 		// Every value here is the documented default; the surface refuses to start on an unsafe
 		// combination rather than degrading silently.
@@ -226,6 +231,7 @@ type AMQPConfig struct {
 	Engine         interfaces.EngineConfig        `json:"engine"`
 	ResourceAlarms interfaces.ResourceAlarmConfig `json:"resource_alarms"`
 	Telemetry      interfaces.TelemetryConfig     `json:"telemetry"`
+	MQTT           interfaces.MQTTConfig          `json:"mqtt"`
 	Management     interfaces.ManagementConfig    `json:"management"`
 	Cluster        ClusterConfig                  `json:"cluster,omitzero"`
 }
@@ -501,6 +507,27 @@ func (c *AMQPConfig) Validate() error {
 		return err
 	}
 
+	// MQTT listener. Only validated when enabled.
+	if c.MQTT.Enabled {
+		if strings.TrimSpace(c.MQTT.Address) == "" {
+			return fmt.Errorf("mqtt.address cannot be empty when MQTT is enabled")
+		}
+		if c.MQTT.MaxPacketSize <= 0 {
+			return fmt.Errorf("mqtt.maxpacketsize must be positive: %d", c.MQTT.MaxPacketSize)
+		}
+		if c.MQTT.TLSEnabled {
+			if c.MQTT.TLSCertFile == "" || c.MQTT.TLSKeyFile == "" {
+				return fmt.Errorf("mqtt.tlscertfile and mqtt.tlskeyfile are required when MQTT TLS is enabled")
+			}
+			if _, err := os.Stat(c.MQTT.TLSCertFile); err != nil {
+				return fmt.Errorf("MQTT TLS cert file %s: %w", c.MQTT.TLSCertFile, err)
+			}
+			if _, err := os.Stat(c.MQTT.TLSKeyFile); err != nil {
+				return fmt.Errorf("MQTT TLS key file %s: %w", c.MQTT.TLSKeyFile, err)
+			}
+		}
+	}
+
 	// Log level. "" is accepted for zero-value Load callers (mapped to info);
 	// "silent" is accepted because benchmarks use it.
 	switch c.Server.LogLevel {
@@ -623,6 +650,15 @@ func (c *AMQPConfig) Load(source string) error {
 			c.Management.Authentication = def.Authentication
 		}
 	}
+	{
+		def := DefaultConfig().MQTT
+		if c.MQTT.Address == "" && !k.Exists("mqtt.address") {
+			c.MQTT.Address = def.Address
+		}
+		if c.MQTT.MaxPacketSize == 0 && !k.Exists("mqtt.maxpacketsize") {
+			c.MQTT.MaxPacketSize = def.MaxPacketSize
+		}
+	}
 	return c.Validate()
 }
 
@@ -652,6 +688,8 @@ func (c *AMQPConfig) ResolvePaths(base string) {
 	c.Management.TLS.KeyFile = resolve(c.Management.TLS.KeyFile)
 	c.Management.TLS.CAFile = resolve(c.Management.TLS.CAFile)
 	c.Management.Audit.Logfile = resolve(c.Management.Audit.Logfile)
+	c.MQTT.TLSCertFile = resolve(c.MQTT.TLSCertFile)
+	c.MQTT.TLSKeyFile = resolve(c.MQTT.TLSKeyFile)
 	if c.Security.AuthenticationConfig != nil {
 		if userFile, ok := c.Security.AuthenticationConfig["user_file"].(string); ok {
 			c.Security.AuthenticationConfig["user_file"] = resolve(userFile)

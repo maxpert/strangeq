@@ -37,6 +37,7 @@ var knownEnvSections = []string{
 	"server",
 	"engine",
 	"telemetry",
+	"mqtt",
 	"management",
 	"cluster",
 }

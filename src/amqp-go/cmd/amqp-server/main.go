@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -17,9 +18,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/maxpert/amqp-go/auth"
 	"github.com/maxpert/amqp-go/config"
+	"github.com/maxpert/amqp-go/internal/cluster"
 	"github.com/maxpert/amqp-go/internal/clusteradmin"
+	"github.com/maxpert/amqp-go/internal/clusterauth"
 	"github.com/maxpert/amqp-go/metrics"
+	"github.com/maxpert/amqp-go/mqtt"
 	"github.com/maxpert/amqp-go/server"
 	"github.com/maxpert/amqp-go/server/management"
 	"github.com/maxpert/amqp-go/server/management/web"
@@ -296,11 +301,30 @@ func main() {
 			metrics.RegisterClusterTelemetry(prometheus.DefaultRegisterer, clusterNode.Telemetry)
 		}
 	}
+	var raftAuth *auth.RaftAuthenticator
+	if clusterNode != nil && clusterNode.AuthMachine() != nil {
+		raftAuth = auth.NewRaftAuthenticator(clusterNode.AuthMachine(), clusterAuthSubmitter{node: clusterNode})
+		if raftAuth.Epoch() == 0 && cfg.Security.AuthenticationFilePath != "" {
+			if _, statErr := os.Stat(cfg.Security.AuthenticationFilePath); statErr == nil {
+				importCtx, cancelImport := context.WithTimeout(context.Background(), 10*time.Second)
+				imported, importErr := raftAuth.ImportFromFileAuth(importCtx, cfg.Security.AuthenticationFilePath)
+				cancelImport()
+				if importErr != nil {
+					log.Printf("Warning: failed to import auth file %s into Raft auth store: %v", cfg.Security.AuthenticationFilePath, importErr)
+				} else if imported > 0 {
+					fmt.Printf("Imported %d user(s) from %s into Raft auth store\n", imported, cfg.Security.AuthenticationFilePath)
+				}
+			}
+		}
+	}
 	serverBuilder := server.NewServerBuilder().WithConfig(cfg)
 	var clusterBroker *server.ClusterBroker
 	if clusterNode != nil {
 		clusterBroker = server.NewClusterBroker(clusterNode)
 		serverBuilder.WithUnifiedBroker(clusterBroker)
+	}
+	if raftAuth != nil && cfg.Security.AuthenticationEnabled {
+		serverBuilder = serverBuilder.WithAuthenticator(raftAuth)
 	}
 	if collector != nil {
 		serverBuilder = serverBuilder.WithMetrics(collector)
@@ -412,11 +436,15 @@ func main() {
 		if clusterNode != nil {
 			clusterObserver = clusterNode
 		}
+		mgmtAuth := amqpServer.Authenticator
+		if raftAuth != nil {
+			mgmtAuth = raftAuth
+		}
 		managementOptions := management.Options{
 			Server:        amqpServer,
 			Config:        cfg,
 			Cluster:       clusterObserver,
-			Authenticator: amqpServer.Authenticator,
+			Authenticator: mgmtAuth,
 			AuthFile:      authFile,
 			Logger:        amqpServer.Log,
 			Metrics:       mgmtSink,
@@ -449,6 +477,43 @@ func main() {
 		fmt.Printf("Management API listening on %s\n", base)
 		fmt.Printf("  Version:  %s/api/strangeq/version\n", base)
 		fmt.Printf("  Overview: %s/api/overview\n", base)
+	}
+
+	var mqttServer *mqtt.Server
+	if cfg.MQTT.Enabled {
+		var mqttTLS *tls.Config
+		if cfg.MQTT.TLSEnabled {
+			cert, tlsErr := tls.LoadX509KeyPair(cfg.MQTT.TLSCertFile, cfg.MQTT.TLSKeyFile)
+			if tlsErr != nil {
+				log.Fatalf("mqtt: load TLS key pair: %v", tlsErr)
+			}
+			mqttTLS = &tls.Config{
+				MinVersion:   tls.VersionTLS12,
+				Certificates: []tls.Certificate{cert},
+			}
+		}
+		var mqttAuth mqtt.Authenticator
+		if raftAuth != nil {
+			mqttAuth = raftAuth
+		}
+		mqttServer = mqtt.NewServer(mqtt.Config{
+			Address:       cfg.MQTT.Address,
+			TLSConfig:     mqttTLS,
+			MaxPacketSize: cfg.MQTT.MaxPacketSize,
+			Authenticator: mqttAuth,
+		})
+		if err := mqttServer.Start(); err != nil {
+			log.Fatalf("mqtt: %v", err)
+		}
+		scheme := "mqtt://"
+		if cfg.MQTT.TLSEnabled {
+			scheme = "mqtts://"
+		}
+		fmt.Printf("MQTT server listening on %s%s\n", scheme, mqttServer.Addr().String())
+	}
+
+	if clusterNode != nil && clusterNode.AuthMachine() != nil && (mqttServer != nil || mgmtServer != nil) {
+		clusterNode.SetAuthOnChange(newAuthRevocationHook(clusterNode.AuthMachine(), mqttServer, mgmtServer))
 	}
 
 	// Signal handling must be installed before Start: SIGHUP's default action
@@ -526,6 +591,9 @@ func main() {
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 30*time.Second)
 	shutdownErr := shutdownServer(amqpServer, shutdownCtx)
 	cancelShutdown()
+	if mqttServer != nil {
+		shutdownErr = errors.Join(shutdownErr, mqttServer.Stop())
+	}
 	stopRetentionLog()
 	if clusterNode != nil {
 		if stats, ok := clusterNode.JournalWriteStats(); ok {
@@ -554,6 +622,52 @@ func main() {
 	}
 	fmt.Println("Server stopped")
 	os.Exit(0)
+}
+
+// clusterAuthSubmitter adapts *cluster.Node.SubmitAuth to auth.Submitter.
+type clusterAuthSubmitter struct {
+	node *cluster.Node
+}
+
+var _ auth.Submitter = clusterAuthSubmitter{}
+
+func (s clusterAuthSubmitter) Submit(ctx context.Context, cmd []byte) ([]byte, error) {
+	return s.node.SubmitAuth(ctx, cmd)
+}
+
+// newAuthRevocationHook returns a non-blocking clusterauth onChange callback
+// that disconnects MQTT clients and invalidates management sessions when users
+// are deleted or disabled.
+func newAuthRevocationHook(machine *clusterauth.Machine, mqttServer *mqtt.Server, mgmtServer *management.Server) func(clusterauth.ChangeEvent) {
+	return func(ev clusterauth.ChangeEvent) {
+		var revoked []string
+		switch ev.Kind {
+		case clusterauth.ChangeDeleteUser:
+			revoked = append(revoked, ev.Usernames...)
+		case clusterauth.ChangeUpsertUser, clusterauth.ChangeBatchUpsert:
+			if machine != nil {
+				view := machine.View()
+				for _, u := range ev.Usernames {
+					if rec, ok := view.Users[u]; !ok || rec.Disabled {
+						revoked = append(revoked, u)
+					}
+				}
+			}
+		}
+		if len(revoked) == 0 {
+			return
+		}
+		go func(users []string) {
+			if mqttServer != nil {
+				for _, u := range users {
+					mqttServer.KickClient(u)
+				}
+			}
+			if mgmtServer != nil {
+				mgmtServer.ReloadUsers()
+			}
+		}(revoked)
+	}
 }
 
 // reloadAuth implements SIGHUP: re-read the auth file when the authenticator
