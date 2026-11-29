@@ -33,6 +33,8 @@ type viewWire struct {
 	Catalog       placement     `msg:"k"`
 	CatalogTarget []uint64      `msg:"t,limit=3"`
 	Nonces        nonceList     `msg:"o"`
+	Draining      nodeIDList    `msg:"d,omitempty"`
+	Retired       nonceList     `msg:"x,omitempty"`
 }
 
 type catalogCommand struct {
@@ -40,6 +42,9 @@ type catalogCommand struct {
 	Nonce        string     `msg:"o,omitempty"`
 	Report       *placement `msg:"r,omitempty"`
 	ActivateSeed *Peer      `msg:"a,omitempty"`
+	DrainNode    uint64     `msg:"d,omitempty"`
+	UndrainNode  uint64     `msg:"u,omitempty"`
+	RemoveNode   uint64     `msg:"m,omitempty"`
 }
 
 type catalogReply struct {

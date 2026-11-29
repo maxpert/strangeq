@@ -8,10 +8,17 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/maxpert/amqp-go/interfaces"
 	"github.com/maxpert/amqp-go/server"
 )
+
+// apiKeyAuthenticator is the optional interface satisfied by authenticators
+// that support bearer API key authentication (such as *auth.RaftAuthenticator).
+type apiKeyAuthenticator interface {
+	AuthenticateAPIKey(token string, nowUnixNS int64) (*interfaces.User, bool)
+}
 
 // clientInfo is the effective client of a request.
 type clientInfo struct {
@@ -100,9 +107,10 @@ func (s *Server) authMode() string {
 	return m
 }
 
-// authenticate resolves the request's principal from Basic credentials or the
-// session cookie. A missing or invalid credential is 401 with a reason that
-// does not distinguish unknown-user from wrong-password.
+// authenticate resolves the request's principal from the session cookie,
+// Bearer API key token, or Basic credentials. A missing or invalid credential
+// is 401 with a reason that does not distinguish unknown-user from
+// wrong-password.
 func (s *Server) authenticate(r *http.Request) (*Principal, clientInfo, *apiError) {
 	ci := s.resolveClient(r)
 
@@ -111,6 +119,17 @@ func (s *Server) authenticate(r *http.Request) (*Principal, clientInfo, *apiErro
 	// replayed cookie exactly as they do to a fresh Basic login:
 	// the cookie authenticates the identity, not a network location.
 	if p, ok := s.principalFromCookie(r, ci); ok {
+		if ae := s.checkPrincipalClient(p, ci); ae != nil {
+			return nil, ci, ae
+		}
+		return p, ci, nil
+	}
+
+	if tok, ok := bearerToken(r); ok {
+		p, err := s.loginBearer(tok, ci)
+		if err != nil {
+			return nil, ci, err
+		}
 		if ae := s.checkPrincipalClient(p, ci); ae != nil {
 			return nil, ci, ae
 		}
@@ -136,6 +155,47 @@ func (s *Server) authenticate(r *http.Request) (*Principal, clientInfo, *apiErro
 		return p, ci, nil
 	}
 	return nil, ci, errUnauth("authentication required")
+}
+
+// bearerToken extracts the raw token from an `Authorization: Bearer <token>` header.
+func bearerToken(r *http.Request) (string, bool) {
+	auth := r.Header.Get("Authorization")
+	if len(auth) < 7 || !strings.EqualFold(auth[:7], "Bearer ") {
+		return "", false
+	}
+	return strings.TrimSpace(auth[7:]), true
+}
+
+// loginBearer authenticates a Bearer API key token via the optional
+// apiKeyAuthenticator seam on Options.Authenticator. Returned principals have
+// ViaCookie=false so service-to-service API clients bypass cookie CSRF, and
+// User=nil so authorization is governed by the key's tag capabilities.
+func (s *Server) loginBearer(token string, ci clientInfo) (*Principal, *apiError) {
+	if s.authMode() != "inherit" {
+		return nil, errUnauth("invalid credentials")
+	}
+	if s.authFailLimit.exhausted(authFailKey(ci)) {
+		s.countLockout()
+		s.sink.ManagementAuthFailure("locked_out")
+		return nil, s.lockoutError(ci)
+	}
+	if token == "" || s.opts.Authenticator == nil {
+		return nil, errUnauth("invalid credentials")
+	}
+	aka, ok := s.opts.Authenticator.(apiKeyAuthenticator)
+	if !ok {
+		return nil, errUnauth("invalid credentials")
+	}
+	user, valid := aka.AuthenticateAPIKey(token, time.Now().UnixNano())
+	if !valid || user == nil {
+		return nil, errUnauth("invalid credentials")
+	}
+	return &Principal{
+		Name:          user.Username,
+		Tags:          append([]string(nil), user.Tags...),
+		Caps:          capabilitiesFor(user.Tags, "", nil),
+		Authenticated: true,
+	}, nil
 }
 
 // principalFromCookie resolves the SQ_SESSION cookie to a Principal. It returns

@@ -27,6 +27,84 @@ type view struct {
 	Catalog       placement
 	CatalogTarget []uint64
 	Nonces        map[uint64]string
+	Draining      []uint64
+	Retired       map[uint64]string
+}
+
+var errUnsortedNodeIDs = errors.New("node ID list must be strictly increasing")
+
+// nodeIDList is a bounded, strictly increasing list of node IDs.
+type nodeIDList []uint64
+
+func (l *nodeIDList) UnmarshalMsg(b []byte) ([]byte, error) {
+	n, rest, err := msgp.ReadArrayHeaderBytes(b)
+	if err != nil {
+		*l = nil
+		return b, msgp.WrapError(err)
+	}
+	if uint64(n) > uint64(maxPeers) {
+		*l = nil
+		return b, msgp.ErrLimitExceeded
+	}
+	if uint64(n) > uint64(len(rest)) {
+		*l = nil
+		return b, msgp.ErrShortBytes
+	}
+	if n == 0 {
+		*l = nil
+		return rest, nil
+	}
+	s := make([]uint64, n)
+	for i := range s {
+		var id uint64
+		if id, rest, err = msgp.ReadUint64Bytes(rest); err != nil {
+			*l = nil
+			return rest, msgp.WrapError(err, i)
+		}
+		if i > 0 && id <= s[i-1] {
+			*l = nil
+			return rest, errUnsortedNodeIDs
+		}
+		s[i] = id
+	}
+	*l = s
+	return rest, nil
+}
+
+func (l nodeIDList) MarshalMsg(b []byte) ([]byte, error) {
+	b = msgp.AppendArrayHeader(b, uint32(len(l)))
+	for _, id := range l {
+		b = msgp.AppendUint64(b, id)
+	}
+	return b, nil
+}
+
+func (l nodeIDList) Msgsize() int {
+	return msgp.ArrayHeaderSize + len(l)*msgp.Uint64Size
+}
+
+var _ msgp.Unmarshaler = (*nodeIDList)(nil)
+
+func (v view) isDraining(id uint64) bool {
+	_, ok := slices.BinarySearch(v.Draining, id)
+	return ok
+}
+
+func (v view) isRetired(id uint64) bool {
+	_, ok := v.Retired[id]
+	return ok
+}
+
+func (v view) isRetiredNonce(nonce string) bool {
+	if nonce == "" || len(v.Retired) == 0 {
+		return false
+	}
+	for _, retiredNonce := range v.Retired {
+		if retiredNonce == nonce {
+			return true
+		}
+	}
+	return false
 }
 
 type catalog struct {
@@ -133,7 +211,7 @@ func rank(v view, group uint64) []uint64 {
 	return result
 }
 
-// wire converts a view to its encoded form, with the nonces sorted by node ID.
+// wire converts a view to its encoded form, with the nonces, draining IDs, and retired tombstones sorted by node ID.
 func (v view) wire() viewWire {
 	w := viewWire{Cluster: v.Cluster, Shards: v.Shards, Epoch: v.Epoch, Nodes: v.Nodes, Placements: v.Placements,
 		Catalog: v.Catalog, CatalogTarget: v.CatalogTarget}
@@ -143,6 +221,17 @@ func (v view) wire() viewWire {
 			w.Nonces = append(w.Nonces, nodeNonce{ID: id, Nonce: nonce})
 		}
 		slices.SortFunc(w.Nonces, func(a, b nodeNonce) int { return compareID(a.ID, b.ID) })
+	}
+	if len(v.Draining) != 0 {
+		w.Draining = nodeIDList(slices.Clone(v.Draining))
+		slices.Sort(w.Draining)
+	}
+	if len(v.Retired) != 0 {
+		w.Retired = make(nonceList, 0, len(v.Retired))
+		for id, nonce := range v.Retired {
+			w.Retired = append(w.Retired, nodeNonce{ID: id, Nonce: nonce})
+		}
+		slices.SortFunc(w.Retired, func(a, b nodeNonce) int { return compareID(a.ID, b.ID) })
 	}
 	return w
 }
@@ -154,6 +243,15 @@ func (w viewWire) view() view {
 		v.Nonces = make(map[uint64]string, len(w.Nonces))
 		for _, n := range w.Nonces {
 			v.Nonces[n.ID] = n.Nonce
+		}
+	}
+	if len(w.Draining) != 0 {
+		v.Draining = slices.Clone([]uint64(w.Draining))
+	}
+	if len(w.Retired) != 0 {
+		v.Retired = make(map[uint64]string, len(w.Retired))
+		for _, n := range w.Retired {
+			v.Retired[n.ID] = n.Nonce
 		}
 	}
 	return v
@@ -214,7 +312,7 @@ func (c *catalog) Apply(raw []byte) []byte {
 	}
 	changed := false
 	switch {
-	case cmd.ActivateSeed != nil && cmd.Join == nil && cmd.Report == nil && cmd.Nonce == "":
+	case cmd.ActivateSeed != nil && cmd.Join == nil && cmd.Report == nil && cmd.Nonce == "" && cmd.DrainNode == 0 && cmd.UndrainNode == 0 && cmd.RemoveNode == 0:
 		p := *cmd.ActivateSeed
 		current, known := lookupPeer(v, p.ID)
 		switch {
@@ -228,7 +326,7 @@ func (c *catalog) Apply(raw []byte) []byte {
 			v.Nodes = []Peer{p}
 			changed = true
 		}
-	case cmd.Join != nil && cmd.ActivateSeed == nil && cmd.Report == nil:
+	case cmd.Join != nil && cmd.ActivateSeed == nil && cmd.Report == nil && cmd.DrainNode == 0 && cmd.UndrainNode == 0 && cmd.RemoveNode == 0:
 		p := *cmd.Join
 		known, enrolled := lookupPeer(v, p.ID)
 		switch {
@@ -236,9 +334,15 @@ func (c *catalog) Apply(raw []byte) []byte {
 			reply.Error = "activate the seed peer address before enrollment"
 		case !validNonce(cmd.Nonce):
 			reply.Error = "invalid enrollment identity"
+		case v.isRetired(p.ID):
+			reply.Error = "node identity permanently retired"
+		case v.isRetiredNonce(cmd.Nonce):
+			reply.Error = "enrollment identity permanently retired"
 		case enrolled && known.Address == p.Address && v.Nonces[p.ID] == cmd.Nonce:
 		case enrolled:
 			reply.Error = "node identity already enrolled"
+		case len(v.Nodes) >= maxPeers:
+			reply.Error = "cluster peer limit reached"
 		default:
 			nodes := append(slices.Clone(v.Nodes), p)
 			slices.SortFunc(nodes, comparePeer)
@@ -257,7 +361,7 @@ func (c *catalog) Apply(raw []byte) []byte {
 			}
 			changed = true
 		}
-	case cmd.Report != nil && cmd.Join == nil && cmd.ActivateSeed == nil && cmd.Nonce == "":
+	case cmd.Report != nil && cmd.Join == nil && cmd.ActivateSeed == nil && cmd.Nonce == "" && cmd.DrainNode == 0 && cmd.UndrainNode == 0 && cmd.RemoveNode == 0:
 		p := *cmd.Report
 		if !checkPlacement(v, p) {
 			reply.Error = "invalid committed placement"
@@ -275,6 +379,110 @@ func (c *catalog) Apply(raw []byte) []byte {
 			}
 			changed = true
 		}
+	case cmd.DrainNode != 0 && cmd.Join == nil && cmd.ActivateSeed == nil && cmd.Report == nil && cmd.Nonce == "" && cmd.UndrainNode == 0 && cmd.RemoveNode == 0:
+		id := cmd.DrainNode
+		if _, known := lookupPeer(v, id); !known {
+			reply.Error = "unknown node"
+			break
+		}
+		if !v.isDraining(id) {
+			draining := append(slices.Clone(v.Draining), id)
+			slices.Sort(draining)
+			v.Draining = draining
+			changed = true
+		}
+	case cmd.UndrainNode != 0 && cmd.Join == nil && cmd.ActivateSeed == nil && cmd.Report == nil && cmd.Nonce == "" && cmd.DrainNode == 0 && cmd.RemoveNode == 0:
+		id := cmd.UndrainNode
+		if _, known := lookupPeer(v, id); !known {
+			reply.Error = "unknown node"
+			break
+		}
+		if v.isDraining(id) {
+			draining := make([]uint64, 0, len(v.Draining)-1)
+			for _, existing := range v.Draining {
+				if existing != id {
+					draining = append(draining, existing)
+				}
+			}
+			if len(draining) == 0 {
+				v.Draining = nil
+			} else {
+				v.Draining = draining
+			}
+			changed = true
+		}
+	case cmd.RemoveNode != 0 && cmd.Join == nil && cmd.ActivateSeed == nil && cmd.Report == nil && cmd.Nonce == "" && cmd.DrainNode == 0 && cmd.UndrainNode == 0:
+		id := cmd.RemoveNode
+		if _, known := lookupPeer(v, id); !known {
+			if v.isRetired(id) {
+				// Idempotent retry of an already-retired node.
+				break
+			}
+			reply.Error = "unknown node"
+			break
+		}
+		if len(v.Nodes) <= 1 {
+			reply.Error = "cannot remove the last node in the cluster"
+			break
+		}
+		if len(v.Retired) >= maxNonces {
+			reply.Error = "retired node limit reached"
+			break
+		}
+		retired := maps.Clone(v.Retired)
+		if retired == nil {
+			retired = make(map[uint64]string)
+		}
+		retired[id] = v.Nonces[id]
+		v.Retired = retired
+		if _, hasNonce := v.Nonces[id]; hasNonce {
+			nonces := maps.Clone(v.Nonces)
+			delete(nonces, id)
+			if len(nonces) == 0 {
+				v.Nonces = nil
+			} else {
+				v.Nonces = nonces
+			}
+		}
+		if v.isDraining(id) {
+			draining := make([]uint64, 0, len(v.Draining)-1)
+			for _, existing := range v.Draining {
+				if existing != id {
+					draining = append(draining, existing)
+				}
+			}
+			if len(draining) == 0 {
+				v.Draining = nil
+			} else {
+				v.Draining = draining
+			}
+		}
+		nodes := make([]Peer, 0, len(v.Nodes)-1)
+		for _, p := range v.Nodes {
+			if p.ID != id {
+				nodes = append(nodes, p)
+			}
+		}
+		v.Nodes = nodes
+		if contains(v.CatalogTarget, id) {
+			target := make([]uint64, 0, min(replicaCount, len(v.Nodes)))
+			for _, existing := range v.CatalogTarget {
+				if existing != id {
+					target = append(target, existing)
+				}
+			}
+			wantLen := min(replicaCount, len(v.Nodes))
+			for _, p := range v.Nodes {
+				if len(target) >= wantLen {
+					break
+				}
+				if !contains(target, p.ID) {
+					target = append(target, p.ID)
+				}
+			}
+			v.CatalogTarget = target
+		}
+		changed = true
 	default:
 		reply.Error = "invalid catalog command"
 	}
@@ -293,7 +501,8 @@ func checkPlacement(v view, p placement) bool {
 	for _, list := range [][]uint64{p.Voters, p.Learners} {
 		var prior uint64
 		for _, id := range list {
-			if _, known := lookupPeer(v, id); id <= prior || !known {
+			_, known := lookupPeer(v, id)
+			if id <= prior || (!known && !v.isRetired(id)) {
 				return false
 			}
 			prior = id
@@ -309,11 +518,41 @@ func groupPlacement(v view, id uint64) placement {
 	return v.Placements[id-1]
 }
 
+// preferNonDraining returns members with non-draining peers ordered before
+// draining peers while preserving relative order within each partition.
+func preferNonDraining(v view, members []uint64) []uint64 {
+	if len(v.Draining) == 0 || len(members) <= 1 {
+		return members
+	}
+	hasDraining := false
+	for _, id := range members {
+		if v.isDraining(id) {
+			hasDraining = true
+			break
+		}
+	}
+	if !hasDraining {
+		return members
+	}
+	out := make([]uint64, 0, len(members))
+	for _, id := range members {
+		if !v.isDraining(id) {
+			out = append(out, id)
+		}
+	}
+	for _, id := range members {
+		if v.isDraining(id) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 func desiredMembers(v view, id uint64) []uint64 {
 	if id == catalogID {
-		return v.CatalogTarget
+		return preferNonDraining(v, v.CatalogTarget)
 	}
-	return rank(v, id)
+	return preferNonDraining(v, rank(v, id))
 }
 
 const catalogSnapshotVersion = 2
@@ -335,13 +574,38 @@ func (c *catalog) Restore(data []byte) error {
 }
 func (c *catalog) valid(v view) bool {
 	if v.Cluster != c.initial.Cluster || v.Shards != c.initial.Shards || v.Epoch < 1 ||
-		len(v.Placements) != int(v.Shards) || checkPeers(v.Nodes) != nil {
+		len(v.Placements) != int(v.Shards) || len(v.Nodes) == 0 || checkPeers(v.Nodes) != nil {
 		return false
 	}
-	if len(v.Nonces) != len(v.Nodes)-len(c.initial.Nodes) {
-		return false
+	for id, retiredNonce := range v.Retired {
+		if !clusterraft.ValidMemberID(id) {
+			return false
+		}
+		if _, active := lookupPeer(v, id); active {
+			return false
+		}
+		if _, hasActiveNonce := v.Nonces[id]; hasActiveNonce {
+			return false
+		}
+		if _, original := lookupPeer(c.initial, id); original {
+			if retiredNonce != "" {
+				return false
+			}
+		} else if !validNonce(retiredNonce) {
+			return false
+		}
+	}
+	var priorDraining uint64
+	for _, id := range v.Draining {
+		if _, known := lookupPeer(v, id); id <= priorDraining || !known {
+			return false
+		}
+		priorDraining = id
 	}
 	for _, p := range c.initial.Nodes {
+		if v.isRetired(p.ID) {
+			continue
+		}
 		peer, known := lookupPeer(v, p.ID)
 		// A singleton's endpoint is established by the replicated activation.
 		// A joiner's discovery address need not be its authoritative endpoint.
@@ -349,10 +613,17 @@ func (c *catalog) valid(v view) bool {
 			return false
 		}
 	}
+	joinedActive := 0
 	for _, p := range v.Nodes {
-		if _, original := lookupPeer(c.initial, p.ID); !original && !validNonce(v.Nonces[p.ID]) {
-			return false
+		if _, original := lookupPeer(c.initial, p.ID); !original {
+			if !validNonce(v.Nonces[p.ID]) {
+				return false
+			}
+			joinedActive++
 		}
+	}
+	if len(v.Nonces) != joinedActive {
+		return false
 	}
 	if v.Catalog.Group != catalogID || !checkPlacement(v, v.Catalog) ||
 		len(v.CatalogTarget) != min(replicaCount, len(v.Nodes)) {
@@ -366,12 +637,15 @@ func (c *catalog) valid(v view) bool {
 		targets[id] = true
 	}
 	for _, peer := range c.initial.Nodes {
+		if v.isRetired(peer.ID) {
+			continue
+		}
 		if !targets[peer.ID] {
 			return false
 		}
 	}
 	for _, id := range append(slices.Clone(v.Catalog.Voters), v.Catalog.Learners...) {
-		if !targets[id] {
+		if !targets[id] && !v.isRetired(id) {
 			return false
 		}
 	}

@@ -1,13 +1,36 @@
 package management
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
+	"strings"
 
+	"github.com/maxpert/amqp-go/internal/cluster"
 	"github.com/maxpert/amqp-go/internal/clusteradmin"
 )
+
+// ClusterOps is an optional interface implemented by cluster observers that
+// support rolling-upgrade preflight planning and membership/drain operations.
+type ClusterOps interface {
+	PlanOperation(context.Context, cluster.PlanRequest) (cluster.PlanResponse, error)
+	ExecuteOperation(context.Context, cluster.ExecRequest) (cluster.OperationResult, error)
+}
+
+func (s *Server) clusterOps() ClusterOps {
+	if ops, ok := s.opts.Cluster.(ClusterOps); ok {
+		return ops
+	}
+	return nil
+}
+
+func (s *Server) canManageClusterOps(p *Principal) bool {
+	return p != nil && p.Authenticated && !p.Unauthenticated && p.Has(capManageUsers)
+}
 
 func (s *Server) canControlCluster(p *Principal) bool {
 	return s.opts.ClusterControl != nil && p != nil && p.Authenticated && !p.Unauthenticated && p.Has(capManageUsers)
@@ -77,8 +100,121 @@ func canonicalClusterNodeID(id string) bool {
 	return err == nil && strconv.FormatUint(n, 10) == id
 }
 
+func decodeStrictClusterJSON(body []byte, dst any) error {
+	if len(bytes.TrimSpace(body)) == 0 {
+		return errors.New("request body is required")
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return errors.New("unexpected trailing JSON content")
+	}
+	return nil
+}
+
+// hClusterPlan handles POST /api/strangeq/cluster/plans.
+func (s *Server) hClusterPlan(w http.ResponseWriter, r *http.Request) {
+	if !s.canManageClusterOps(principalFrom(r)) {
+		s.sink.ManagementCapabilityDenied(capManageUsers)
+		s.writeAPIError(w, r, errRefused("cluster operations require an authenticated administrator"))
+		return
+	}
+	ops := s.clusterOps()
+	if ops == nil {
+		s.writeAPIError(w, r, apiErr(http.StatusNotImplemented, errNotImplemented, "cluster operations are not supported by this cluster observer"))
+		return
+	}
+	body, aerr := s.readBodyLimited(r, s.mcfg.Limits.MaxBodyBytes)
+	if aerr != nil {
+		s.writeAPIError(w, r, aerr)
+		return
+	}
+	var req cluster.PlanRequest
+	if err := decodeStrictClusterJSON(body, &req); err != nil {
+		s.writeAPIError(w, r, errBad("invalid JSON body: "+err.Error()))
+		return
+	}
+	if !cluster.ValidClusterAction(req.Action) {
+		s.writeAPIError(w, r, errBad("unsupported cluster action "+strconv.Quote(req.Action)))
+		return
+	}
+	if req.Action != cluster.ActionBalanceLeaders && !canonicalClusterNodeID(req.NodeID) {
+		s.writeAPIError(w, r, errBad("node_id must be a canonical positive decimal integer"))
+		return
+	}
+	plan, err := ops.PlanOperation(r.Context(), req)
+	if err != nil {
+		s.writeAPIError(w, r, clusterAPIError(err))
+		return
+	}
+	s.writeJSON(w, r, http.StatusOK, plan)
+}
+
+// hClusterOperation handles POST /api/strangeq/cluster/operations.
+func (s *Server) hClusterOperation(w http.ResponseWriter, r *http.Request) {
+	if !s.canManageClusterOps(principalFrom(r)) {
+		s.sink.ManagementCapabilityDenied(capManageUsers)
+		s.writeAPIError(w, r, errRefused("cluster operations require an authenticated administrator"))
+		return
+	}
+	ops := s.clusterOps()
+	if ops == nil {
+		s.writeAPIError(w, r, apiErr(http.StatusNotImplemented, errNotImplemented, "cluster operations are not supported by this cluster observer"))
+		return
+	}
+	body, aerr := s.readBodyLimited(r, s.mcfg.Limits.MaxBodyBytes)
+	if aerr != nil {
+		s.writeAPIError(w, r, aerr)
+		return
+	}
+	var req cluster.ExecRequest
+	if err := decodeStrictClusterJSON(body, &req); err != nil {
+		s.writeAPIError(w, r, errBad("invalid JSON body: "+err.Error()))
+		return
+	}
+	if !cluster.ValidClusterAction(req.Action) {
+		s.writeAPIError(w, r, errBad("unsupported cluster action "+strconv.Quote(req.Action)))
+		return
+	}
+	if req.Action != cluster.ActionBalanceLeaders && !canonicalClusterNodeID(req.NodeID) {
+		s.writeAPIError(w, r, errBad("node_id must be a canonical positive decimal integer"))
+		return
+	}
+	if strings.TrimSpace(req.PlanDigest) == "" {
+		s.writeAPIError(w, r, errBad("plan_digest is required"))
+		return
+	}
+	target := req.NodeID
+	if target == "" {
+		target = "cluster"
+	}
+	if ae := s.auditDestructive(r, "cluster_operation", target, req.Action+"_requested", http.StatusAccepted); ae != nil {
+		s.writeAPIError(w, r, ae)
+		return
+	}
+	res, err := ops.ExecuteOperation(r.Context(), req)
+	if err != nil {
+		apiErr := clusterAPIError(err)
+		s.auditMutation(r, "cluster_operation", target, req.Action, apiErr.status)
+		s.writeAPIError(w, r, apiErr)
+		return
+	}
+	s.auditMutation(r, "cluster_operation", target, req.Action, http.StatusOK)
+	s.writeJSON(w, r, http.StatusOK, res)
+}
+
 func clusterAPIError(err error) *apiError {
 	switch {
+	case errors.Is(err, cluster.ErrInvalidOperation):
+		return errBad(err.Error())
+	case errors.Is(err, cluster.ErrPlanDigestMismatch):
+		return apiErr(http.StatusConflict, errConflict, "cluster plan digest does not match current cluster state; re-plan and retry")
+	case errors.Is(err, cluster.ErrPlanBlocked):
+		return apiErr(http.StatusConflict, errConflict, err.Error())
 	case errors.Is(err, clusteradmin.ErrNodeNotFound):
 		return errNotFoundMsg("unknown cluster node")
 	case errors.Is(err, clusteradmin.ErrUseAnotherBroker):

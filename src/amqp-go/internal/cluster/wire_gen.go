@@ -71,8 +71,8 @@ func (z Peer) Msgsize() (s int) {
 func (z *catalogCommand) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
 	// check for omitted fields
-	zb0001Len := uint32(4)
-	var zb0001Mask uint8 /* 4 bits */
+	zb0001Len := uint32(7)
+	var zb0001Mask uint8 /* 7 bits */
 	_ = zb0001Mask
 	if z.Join == nil {
 		zb0001Len--
@@ -89,6 +89,18 @@ func (z *catalogCommand) MarshalMsg(b []byte) (o []byte, err error) {
 	if z.ActivateSeed == nil {
 		zb0001Len--
 		zb0001Mask |= 0x8
+	}
+	if z.DrainNode == 0 {
+		zb0001Len--
+		zb0001Mask |= 0x10
+	}
+	if z.UndrainNode == 0 {
+		zb0001Len--
+		zb0001Mask |= 0x20
+	}
+	if z.RemoveNode == 0 {
+		zb0001Len--
+		zb0001Mask |= 0x40
 	}
 	// variable map header, size zb0001Len
 	o = append(o, 0x80|uint8(zb0001Len))
@@ -142,6 +154,21 @@ func (z *catalogCommand) MarshalMsg(b []byte) (o []byte, err error) {
 				o = append(o, 0xa1, 0x61)
 				o = msgp.AppendString(o, z.ActivateSeed.Address)
 			}
+		}
+		if (zb0001Mask & 0x10) == 0 { // if not omitted
+			// string "d"
+			o = append(o, 0xa1, 0x64)
+			o = msgp.AppendUint64(o, z.DrainNode)
+		}
+		if (zb0001Mask & 0x20) == 0 { // if not omitted
+			// string "u"
+			o = append(o, 0xa1, 0x75)
+			o = msgp.AppendUint64(o, z.UndrainNode)
+		}
+		if (zb0001Mask & 0x40) == 0 { // if not omitted
+			// string "m"
+			o = append(o, 0xa1, 0x6d)
+			o = msgp.AppendUint64(o, z.RemoveNode)
 		}
 	}
 	return
@@ -280,6 +307,24 @@ func (z *catalogCommand) UnmarshalMsg(bts []byte) (o []byte, err error) {
 					}
 				}
 			}
+		case "d":
+			z.DrainNode, bts, err = msgp.ReadUint64Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "DrainNode")
+				return
+			}
+		case "u":
+			z.UndrainNode, bts, err = msgp.ReadUint64Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "UndrainNode")
+				return
+			}
+		case "m":
+			z.RemoveNode, bts, err = msgp.ReadUint64Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "RemoveNode")
+				return
+			}
 		default:
 			bts, err = msgp.Skip(bts)
 			if err != nil {
@@ -312,6 +357,7 @@ func (z *catalogCommand) Msgsize() (s int) {
 	} else {
 		s += 1 + 2 + msgp.Uint64Size + 2 + msgp.StringPrefixSize + len(z.ActivateSeed.Address)
 	}
+	s += 2 + msgp.Uint64Size + 2 + msgp.Uint64Size + 2 + msgp.Uint64Size
 	return
 }
 
@@ -955,49 +1001,72 @@ func (z *placement) Msgsize() (s int) {
 // MarshalMsg implements msgp.Marshaler
 func (z *viewWire) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
-	// map header, size 8
-	// string "c"
-	o = append(o, 0x88, 0xa1, 0x63)
-	o = msgp.AppendString(o, z.Cluster)
-	// string "s"
-	o = append(o, 0xa1, 0x73)
-	o = msgp.AppendUint64(o, z.Shards)
-	// string "e"
-	o = append(o, 0xa1, 0x65)
-	o = msgp.AppendUint64(o, z.Epoch)
-	// string "n"
-	o = append(o, 0xa1, 0x6e)
-	o, err = z.Nodes.MarshalMsg(o)
-	if err != nil {
-		err = msgp.WrapError(err, "Nodes")
-		return
-	}
-	// string "p"
-	o = append(o, 0xa1, 0x70)
-	o, err = z.Placements.MarshalMsg(o)
-	if err != nil {
-		err = msgp.WrapError(err, "Placements")
-		return
-	}
-	// string "k"
-	o = append(o, 0xa1, 0x6b)
-	o, err = z.Catalog.MarshalMsg(o)
-	if err != nil {
-		err = msgp.WrapError(err, "Catalog")
-		return
-	}
-	// string "t"
-	o = append(o, 0xa1, 0x74)
-	o = msgp.AppendArrayHeader(o, uint32(len(z.CatalogTarget)))
-	for za0001 := range z.CatalogTarget {
-		o = msgp.AppendUint64(o, z.CatalogTarget[za0001])
-	}
-	// string "o"
-	o = append(o, 0xa1, 0x6f)
-	o, err = z.Nonces.MarshalMsg(o)
-	if err != nil {
-		err = msgp.WrapError(err, "Nonces")
-		return
+	// check for omitted fields
+	zb0001Len := uint32(10)
+	var zb0001Mask uint16 /* 10 bits */
+	_ = zb0001Mask
+	// variable map header, size zb0001Len
+	o = append(o, 0x80|uint8(zb0001Len))
+
+	// skip if no fields are to be emitted
+	if zb0001Len != 0 {
+		// string "c"
+		o = append(o, 0xa1, 0x63)
+		o = msgp.AppendString(o, z.Cluster)
+		// string "s"
+		o = append(o, 0xa1, 0x73)
+		o = msgp.AppendUint64(o, z.Shards)
+		// string "e"
+		o = append(o, 0xa1, 0x65)
+		o = msgp.AppendUint64(o, z.Epoch)
+		// string "n"
+		o = append(o, 0xa1, 0x6e)
+		o, err = z.Nodes.MarshalMsg(o)
+		if err != nil {
+			err = msgp.WrapError(err, "Nodes")
+			return
+		}
+		// string "p"
+		o = append(o, 0xa1, 0x70)
+		o, err = z.Placements.MarshalMsg(o)
+		if err != nil {
+			err = msgp.WrapError(err, "Placements")
+			return
+		}
+		// string "k"
+		o = append(o, 0xa1, 0x6b)
+		o, err = z.Catalog.MarshalMsg(o)
+		if err != nil {
+			err = msgp.WrapError(err, "Catalog")
+			return
+		}
+		// string "t"
+		o = append(o, 0xa1, 0x74)
+		o = msgp.AppendArrayHeader(o, uint32(len(z.CatalogTarget)))
+		for za0001 := range z.CatalogTarget {
+			o = msgp.AppendUint64(o, z.CatalogTarget[za0001])
+		}
+		// string "o"
+		o = append(o, 0xa1, 0x6f)
+		o, err = z.Nonces.MarshalMsg(o)
+		if err != nil {
+			err = msgp.WrapError(err, "Nonces")
+			return
+		}
+		// string "d"
+		o = append(o, 0xa1, 0x64)
+		o, err = z.Draining.MarshalMsg(o)
+		if err != nil {
+			err = msgp.WrapError(err, "Draining")
+			return
+		}
+		// string "x"
+		o = append(o, 0xa1, 0x78)
+		o, err = z.Retired.MarshalMsg(o)
+		if err != nil {
+			err = msgp.WrapError(err, "Retired")
+			return
+		}
 	}
 	return
 }
@@ -1085,6 +1154,18 @@ func (z *viewWire) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				err = msgp.WrapError(err, "Nonces")
 				return
 			}
+		case "d":
+			bts, err = z.Draining.UnmarshalMsg(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Draining")
+				return
+			}
+		case "x":
+			bts, err = z.Retired.UnmarshalMsg(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Retired")
+				return
+			}
 		default:
 			bts, err = msgp.Skip(bts)
 			if err != nil {
@@ -1099,6 +1180,6 @@ func (z *viewWire) UnmarshalMsg(bts []byte) (o []byte, err error) {
 
 // Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
 func (z *viewWire) Msgsize() (s int) {
-	s = 1 + 2 + msgp.StringPrefixSize + len(z.Cluster) + 2 + msgp.Uint64Size + 2 + msgp.Uint64Size + 2 + z.Nodes.Msgsize() + 2 + z.Placements.Msgsize() + 2 + z.Catalog.Msgsize() + 2 + msgp.ArrayHeaderSize + (len(z.CatalogTarget) * (msgp.Uint64Size)) + 2 + z.Nonces.Msgsize()
+	s = 1 + 2 + msgp.StringPrefixSize + len(z.Cluster) + 2 + msgp.Uint64Size + 2 + msgp.Uint64Size + 2 + z.Nodes.Msgsize() + 2 + z.Placements.Msgsize() + 2 + z.Catalog.Msgsize() + 2 + msgp.ArrayHeaderSize + (len(z.CatalogTarget) * (msgp.Uint64Size)) + 2 + z.Nonces.Msgsize() + 2 + z.Draining.Msgsize() + 2 + z.Retired.Msgsize()
 	return
 }

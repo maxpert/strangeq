@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/maxpert/amqp-go/internal/clusterraft"
@@ -112,13 +113,24 @@ func (n *Node) syncCatalog() {
 }
 
 func (n *Node) catalogWrite(ctx context.Context, cmd catalogCommand) {
+	_, _ = n.catalogWriteChecked(ctx, cmd)
+}
+
+func (n *Node) catalogWriteChecked(ctx context.Context, cmd catalogCommand) (view, error) {
 	raw, err := n.submit(ctx, catalogID, encodeWire(&cmd))
 	if err != nil {
-		return
+		return view{}, err
 	}
-	if reply, err := decodeCatalogReply(raw); err == nil && reply.Error == "" {
-		n.install(reply.View.view())
+	reply, err := decodeCatalogReply(raw)
+	if err != nil {
+		return view{}, err
 	}
+	if reply.Error != "" {
+		return view{}, errors.New(reply.Error)
+	}
+	updated := reply.View.view()
+	n.install(updated)
+	return updated, nil
 }
 
 func (n *Node) adjustLocal() {
@@ -195,7 +207,7 @@ func (n *Node) reconcile(id uint64, g *clusterraft.Group) {
 			}
 		}
 		for _, target := range wanted {
-			if target != st.Leader && !n.excludedPeer(target) && g.CaughtUp(target) {
+			if target != st.Leader && !v.isDraining(target) && !n.excludedPeer(target) && g.CaughtUp(target) {
 				_ = g.TransferLeadership(ctx, target)
 				return
 			}
@@ -208,7 +220,16 @@ func (n *Node) reconcile(id uint64, g *clusterraft.Group) {
 			return
 		}
 	}
-	if id != catalogID && wanted[0] != st.Leader && !n.excludedPeer(wanted[0]) && g.CaughtUp(wanted[0]) {
+	if v.isDraining(st.Leader) {
+		for _, target := range wanted {
+			if target != st.Leader && !v.isDraining(target) && !n.excludedPeer(target) && g.CaughtUp(target) {
+				_ = g.TransferLeadership(ctx, target)
+				return
+			}
+		}
+		return
+	}
+	if id != catalogID && len(wanted) > 0 && wanted[0] != st.Leader && !v.isDraining(wanted[0]) && !n.excludedPeer(wanted[0]) && g.CaughtUp(wanted[0]) {
 		_ = g.TransferLeadership(ctx, wanted[0])
 	}
 }

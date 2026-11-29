@@ -1,0 +1,1284 @@
+package mqtt
+
+import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"math"
+	"strings"
+	"unicode/utf8"
+)
+
+// EncodeVarint encodes v (0..MaxRemainingLength) into MQTT variable-byte integer format.
+func EncodeVarint(dst []byte, v uint32) ([]byte, error) {
+	if v > MaxRemainingLength {
+		return nil, ErrMalformedRemainingLength
+	}
+	for {
+		b := byte(v & 0x7F)
+		v >>= 7
+		if v > 0 {
+			b |= 0x80
+		}
+		dst = append(dst, b)
+		if v == 0 {
+			return dst, nil
+		}
+	}
+}
+
+// DecodeVarint decodes an MQTT variable-byte integer from data, returning value and bytes consumed.
+func DecodeVarint(data []byte) (uint32, int, error) {
+	var val uint32
+	var shift uint
+	for i := 0; i < 4; i++ {
+		if i >= len(data) {
+			return 0, 0, io.ErrUnexpectedEOF
+		}
+		b := data[i]
+		// Reject non-canonical (overlong) varint encodings like 0x80 0x00.
+		if i > 0 && b == 0 {
+			return 0, 0, ErrMalformedRemainingLength
+		}
+		val |= uint32(b&0x7F) << shift
+		if (b & 0x80) == 0 {
+			return val, i + 1, nil
+		}
+		shift += 7
+	}
+	return 0, 0, ErrMalformedRemainingLength
+}
+
+// ReadVarint reads an MQTT variable-byte integer from r, returning value and bytes read.
+func ReadVarint(r io.Reader) (uint32, int, error) {
+	var val uint32
+	var shift uint
+	var buf [1]byte
+	for i := 0; i < 4; i++ {
+		if _, err := io.ReadFull(r, buf[:]); err != nil {
+			return 0, i, err
+		}
+		b := buf[0]
+		if i > 0 && b == 0 {
+			return 0, i + 1, ErrMalformedRemainingLength
+		}
+		val |= uint32(b&0x7F) << shift
+		if (b & 0x80) == 0 {
+			return val, i + 1, nil
+		}
+		shift += 7
+	}
+	return 0, 4, ErrMalformedRemainingLength
+}
+
+// ReadPacket reads and decodes a single MQTT control packet from r.
+// For CONNECT packets, protocolLevel is read from the packet itself.
+// If maxPacketSize <= 0, DefaultMaxPacketSize (16 MiB) is used.
+func ReadPacket(r io.Reader, protocolLevel byte, maxPacketSize int) (Packet, error) {
+	if maxPacketSize <= 0 {
+		maxPacketSize = DefaultMaxPacketSize
+	}
+
+	var hdr [1]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return nil, err
+	}
+
+	remLen, varintBytes, err := ReadVarint(r)
+	if err != nil {
+		if err == io.EOF {
+			return nil, io.ErrUnexpectedEOF
+		}
+		return nil, err
+	}
+
+	totalSize := 1 + varintBytes + int(remLen)
+	if totalSize > maxPacketSize {
+		return nil, fmt.Errorf("%w: size %d exceeds limit %d", ErrPacketTooLarge, totalSize, maxPacketSize)
+	}
+
+	var body []byte
+	if remLen > 0 {
+		body, err = io.ReadAll(io.LimitReader(r, int64(remLen)))
+		if err != nil {
+			return nil, err
+		}
+		if len(body) < int(remLen) {
+			return nil, io.ErrUnexpectedEOF
+		}
+	}
+
+	return decodeBody(hdr[0], body, protocolLevel)
+}
+
+// DecodePacket decodes a single MQTT control packet from data, returning the packet and total bytes consumed.
+// If maxPacketSize <= 0, DefaultMaxPacketSize (16 MiB) is used.
+func DecodePacket(data []byte, protocolLevel byte, maxPacketSize int) (Packet, int, error) {
+	if maxPacketSize <= 0 {
+		maxPacketSize = DefaultMaxPacketSize
+	}
+	if len(data) < 2 {
+		return nil, 0, io.ErrUnexpectedEOF
+	}
+	header := data[0]
+	remLen, n, err := DecodeVarint(data[1:])
+	if err != nil {
+		return nil, 0, err
+	}
+	totalSize := 1 + n + int(remLen)
+	if totalSize > maxPacketSize {
+		return nil, 0, fmt.Errorf("%w: size %d exceeds limit %d", ErrPacketTooLarge, totalSize, maxPacketSize)
+	}
+	if len(data) < totalSize {
+		return nil, 0, io.ErrUnexpectedEOF
+	}
+	pkt, err := decodeBody(header, data[1+n:totalSize], protocolLevel)
+	if err != nil {
+		return nil, 0, err
+	}
+	return pkt, totalSize, nil
+}
+
+// WritePacket encodes pkt and writes it to w.
+func WritePacket(w io.Writer, pkt Packet, protocolLevel byte) error {
+	raw, err := EncodePacket(pkt, protocolLevel)
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(raw)
+	return err
+}
+
+// EncodePacket encodes pkt to its MQTT wire representation for the given protocolLevel.
+func EncodePacket(pkt Packet, protocolLevel byte) ([]byte, error) {
+	if pkt == nil {
+		return nil, ErrMalformedPacket
+	}
+
+	var flags byte
+	var body []byte
+	var err error
+
+	switch p := pkt.(type) {
+	case *ConnectPacket:
+		body, err = encodeConnect(p)
+	case *ConnAckPacket:
+		body, err = encodeConnAck(p, protocolLevel)
+	case *PublishPacket:
+		if p.QoS > 2 {
+			return nil, ErrInvalidQoS
+		}
+		if p.Dup {
+			flags |= 0x08
+		}
+		flags |= (p.QoS & 0x03) << 1
+		if p.Retain {
+			flags |= 0x01
+		}
+		body, err = encodePublish(p, protocolLevel)
+	case *PubAckPacket:
+		body, err = encodePubAckLike(p.PacketID, p.ReasonCode, p.Properties, protocolLevel)
+	case *PubRecPacket:
+		body, err = encodePubAckLike(p.PacketID, p.ReasonCode, p.Properties, protocolLevel)
+	case *PubRelPacket:
+		flags = 0x02
+		body, err = encodePubAckLike(p.PacketID, p.ReasonCode, p.Properties, protocolLevel)
+	case *PubCompPacket:
+		body, err = encodePubAckLike(p.PacketID, p.ReasonCode, p.Properties, protocolLevel)
+	case *SubscribePacket:
+		flags = 0x02
+		body, err = encodeSubscribe(p, protocolLevel)
+	case *SubAckPacket:
+		body, err = encodeSubAck(p, protocolLevel)
+	case *UnsubscribePacket:
+		flags = 0x02
+		body, err = encodeUnsubscribe(p, protocolLevel)
+	case *UnsubAckPacket:
+		body, err = encodeUnsubAck(p, protocolLevel)
+	case *PingReqPacket:
+		// empty body
+	case *PingRespPacket:
+		// empty body
+	case *DisconnectPacket:
+		body, err = encodeDisconnect(p, protocolLevel)
+	default:
+		return nil, ErrUnsupportedPacketType
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > MaxRemainingLength {
+		return nil, ErrPacketTooLarge
+	}
+
+	out := make([]byte, 0, 5+len(body))
+	out = append(out, (pkt.Type()<<4)|(flags&0x0F))
+	out, err = EncodeVarint(out, uint32(len(body)))
+	if err != nil {
+		return nil, err
+	}
+	out = append(out, body...)
+	return out, nil
+}
+
+func decodeBody(header byte, body []byte, protocolLevel byte) (Packet, error) {
+	pktType := header >> 4
+	flags := header & 0x0F
+
+	switch pktType {
+	case PacketCONNECT:
+		if flags != 0 {
+			return nil, fmt.Errorf("%w: invalid CONNECT flags 0x%02x", ErrMalformedPacket, flags)
+		}
+		return decodeConnect(body)
+	case PacketCONNACK:
+		if flags != 0 {
+			return nil, fmt.Errorf("%w: invalid CONNACK flags 0x%02x", ErrMalformedPacket, flags)
+		}
+		return decodeConnAck(body, protocolLevel)
+	case PacketPUBLISH:
+		return decodePublish(flags, body, protocolLevel)
+	case PacketPUBACK:
+		if flags != 0 {
+			return nil, fmt.Errorf("%w: invalid PUBACK flags 0x%02x", ErrMalformedPacket, flags)
+		}
+		id, rc, props, err := decodePubAckLike(body, protocolLevel)
+		if err != nil {
+			return nil, err
+		}
+		return &PubAckPacket{PacketID: id, ReasonCode: rc, Properties: props}, nil
+	case PacketPUBREC:
+		if flags != 0 {
+			return nil, fmt.Errorf("%w: invalid PUBREC flags 0x%02x", ErrMalformedPacket, flags)
+		}
+		id, rc, props, err := decodePubAckLike(body, protocolLevel)
+		if err != nil {
+			return nil, err
+		}
+		return &PubRecPacket{PacketID: id, ReasonCode: rc, Properties: props}, nil
+	case PacketPUBREL:
+		if flags != 0x02 {
+			return nil, fmt.Errorf("%w: invalid PUBREL flags 0x%02x", ErrMalformedPacket, flags)
+		}
+		id, rc, props, err := decodePubAckLike(body, protocolLevel)
+		if err != nil {
+			return nil, err
+		}
+		return &PubRelPacket{PacketID: id, ReasonCode: rc, Properties: props}, nil
+	case PacketPUBCOMP:
+		if flags != 0 {
+			return nil, fmt.Errorf("%w: invalid PUBCOMP flags 0x%02x", ErrMalformedPacket, flags)
+		}
+		id, rc, props, err := decodePubAckLike(body, protocolLevel)
+		if err != nil {
+			return nil, err
+		}
+		return &PubCompPacket{PacketID: id, ReasonCode: rc, Properties: props}, nil
+	case PacketSUBSCRIBE:
+		if flags != 0x02 {
+			return nil, fmt.Errorf("%w: invalid SUBSCRIBE flags 0x%02x", ErrMalformedPacket, flags)
+		}
+		return decodeSubscribe(body, protocolLevel)
+	case PacketSUBACK:
+		if flags != 0 {
+			return nil, fmt.Errorf("%w: invalid SUBACK flags 0x%02x", ErrMalformedPacket, flags)
+		}
+		return decodeSubAck(body, protocolLevel)
+	case PacketUNSUBSCRIBE:
+		if flags != 0x02 {
+			return nil, fmt.Errorf("%w: invalid UNSUBSCRIBE flags 0x%02x", ErrMalformedPacket, flags)
+		}
+		return decodeUnsubscribe(body, protocolLevel)
+	case PacketUNSUBACK:
+		if flags != 0 {
+			return nil, fmt.Errorf("%w: invalid UNSUBACK flags 0x%02x", ErrMalformedPacket, flags)
+		}
+		return decodeUnsubAck(body, protocolLevel)
+	case PacketPINGREQ:
+		if flags != 0 || len(body) != 0 {
+			return nil, fmt.Errorf("%w: invalid PINGREQ", ErrMalformedPacket)
+		}
+		return &PingReqPacket{}, nil
+	case PacketPINGRESP:
+		if flags != 0 || len(body) != 0 {
+			return nil, fmt.Errorf("%w: invalid PINGRESP", ErrMalformedPacket)
+		}
+		return &PingRespPacket{}, nil
+	case PacketDISCONNECT:
+		if flags != 0 {
+			return nil, fmt.Errorf("%w: invalid DISCONNECT flags 0x%02x", ErrMalformedPacket, flags)
+		}
+		return decodeDisconnect(body, protocolLevel)
+	default:
+		return nil, fmt.Errorf("%w: %d", ErrUnsupportedPacketType, pktType)
+	}
+}
+
+// --- Primitive readers/writers ---
+
+type reader struct {
+	b   []byte
+	pos int
+}
+
+func (r *reader) remaining() int { return len(r.b) - r.pos }
+
+func (r *reader) readByte() (byte, error) {
+	if r.remaining() < 1 {
+		return 0, fmt.Errorf("%w: unexpected end of packet", ErrMalformedPacket)
+	}
+	v := r.b[r.pos]
+	r.pos++
+	return v, nil
+}
+
+func (r *reader) readUint16() (uint16, error) {
+	if r.remaining() < 2 {
+		return 0, fmt.Errorf("%w: unexpected end of packet", ErrMalformedPacket)
+	}
+	v := binary.BigEndian.Uint16(r.b[r.pos:])
+	r.pos += 2
+	return v, nil
+}
+
+func (r *reader) readUint32() (uint32, error) {
+	if r.remaining() < 4 {
+		return 0, fmt.Errorf("%w: unexpected end of packet", ErrMalformedPacket)
+	}
+	v := binary.BigEndian.Uint32(r.b[r.pos:])
+	r.pos += 4
+	return v, nil
+}
+
+func (r *reader) readVarint() (uint32, error) {
+	v, n, err := DecodeVarint(r.b[r.pos:])
+	if err != nil {
+		return 0, fmt.Errorf("%w: %v", ErrMalformedPacket, err)
+	}
+	r.pos += n
+	return v, nil
+}
+
+func (r *reader) readBytes() ([]byte, error) {
+	n, err := r.readUint16()
+	if err != nil {
+		return nil, err
+	}
+	if r.remaining() < int(n) {
+		return nil, fmt.Errorf("%w: truncated binary field", ErrMalformedPacket)
+	}
+	out := append([]byte(nil), r.b[r.pos:r.pos+int(n)]...)
+	r.pos += int(n)
+	return out, nil
+}
+
+func (r *reader) readString() (string, error) {
+	n, err := r.readUint16()
+	if err != nil {
+		return "", err
+	}
+	if r.remaining() < int(n) {
+		return "", fmt.Errorf("%w: truncated string field", ErrMalformedPacket)
+	}
+	raw := r.b[r.pos : r.pos+int(n)]
+	r.pos += int(n)
+	if !utf8.Valid(raw) || bytes.IndexByte(raw, 0) >= 0 {
+		return "", ErrInvalidUTF8
+	}
+	return string(raw), nil
+}
+
+func appendUint16(dst []byte, v uint16) []byte {
+	return binary.BigEndian.AppendUint16(dst, v)
+}
+
+func appendUint32(dst []byte, v uint32) []byte {
+	return binary.BigEndian.AppendUint32(dst, v)
+}
+
+func appendBytes(dst []byte, b []byte) ([]byte, error) {
+	if len(b) > math.MaxUint16 {
+		return nil, fmt.Errorf("%w: binary field length %d exceeds 65535", ErrMalformedPacket, len(b))
+	}
+	dst = appendUint16(dst, uint16(len(b)))
+	return append(dst, b...), nil
+}
+
+func appendString(dst []byte, s string) ([]byte, error) {
+	if len(s) > math.MaxUint16 {
+		return nil, fmt.Errorf("%w: string length %d exceeds 65535", ErrMalformedPacket, len(s))
+	}
+	if !utf8.ValidString(s) || strings.IndexByte(s, 0) >= 0 {
+		return nil, ErrInvalidUTF8
+	}
+	dst = appendUint16(dst, uint16(len(s)))
+	return append(dst, s...), nil
+}
+
+// --- MQTT 5.0 Properties ---
+
+func encodeProperties(dst []byte, p Properties) ([]byte, error) {
+	var buf []byte
+	var err error
+
+	if p.PayloadFormatIndicator != nil {
+		buf = append(buf, PropPayloadFormatIndicator, *p.PayloadFormatIndicator)
+	}
+	if p.MessageExpiryInterval != nil {
+		buf = append(buf, PropMessageExpiryInterval)
+		buf = appendUint32(buf, *p.MessageExpiryInterval)
+	}
+	if p.ContentType != "" {
+		buf = append(buf, PropContentType)
+		if buf, err = appendString(buf, p.ContentType); err != nil {
+			return nil, err
+		}
+	}
+	if p.ResponseTopic != "" {
+		buf = append(buf, PropResponseTopic)
+		if buf, err = appendString(buf, p.ResponseTopic); err != nil {
+			return nil, err
+		}
+	}
+	if len(p.CorrelationData) > 0 {
+		buf = append(buf, PropCorrelationData)
+		if buf, err = appendBytes(buf, p.CorrelationData); err != nil {
+			return nil, err
+		}
+	}
+	if p.SubscriptionIdentifier != nil {
+		buf = append(buf, PropSubscriptionIdentifier)
+		if buf, err = EncodeVarint(buf, *p.SubscriptionIdentifier); err != nil {
+			return nil, err
+		}
+	}
+	if p.SessionExpiryInterval != nil {
+		buf = append(buf, PropSessionExpiryInterval)
+		buf = appendUint32(buf, *p.SessionExpiryInterval)
+	}
+	if p.AssignedClientID != "" {
+		buf = append(buf, PropAssignedClientID)
+		if buf, err = appendString(buf, p.AssignedClientID); err != nil {
+			return nil, err
+		}
+	}
+	if p.ServerKeepAlive != nil {
+		buf = append(buf, PropServerKeepAlive)
+		buf = appendUint16(buf, *p.ServerKeepAlive)
+	}
+	if p.WillDelayInterval != nil {
+		buf = append(buf, PropWillDelayInterval)
+		buf = appendUint32(buf, *p.WillDelayInterval)
+	}
+	if p.ReasonString != "" {
+		buf = append(buf, PropReasonString)
+		if buf, err = appendString(buf, p.ReasonString); err != nil {
+			return nil, err
+		}
+	}
+	if p.ReceiveMaximum != nil {
+		buf = append(buf, PropReceiveMaximum)
+		buf = appendUint16(buf, *p.ReceiveMaximum)
+	}
+	if p.TopicAliasMaximum != nil {
+		buf = append(buf, PropTopicAliasMaximum)
+		buf = appendUint16(buf, *p.TopicAliasMaximum)
+	}
+	if p.TopicAlias != nil {
+		buf = append(buf, PropTopicAlias)
+		buf = appendUint16(buf, *p.TopicAlias)
+	}
+	if p.MaximumQoS != nil {
+		buf = append(buf, PropMaximumQoS, *p.MaximumQoS)
+	}
+	if p.RetainAvailable != nil {
+		buf = append(buf, PropRetainAvailable, *p.RetainAvailable)
+	}
+	for _, up := range p.UserProperties {
+		buf = append(buf, PropUserProperty)
+		if buf, err = appendString(buf, up.Key); err != nil {
+			return nil, err
+		}
+		if buf, err = appendString(buf, up.Value); err != nil {
+			return nil, err
+		}
+	}
+	if p.MaximumPacketSize != nil {
+		buf = append(buf, PropMaximumPacketSize)
+		buf = appendUint32(buf, *p.MaximumPacketSize)
+	}
+	if p.WildcardSubAvailable != nil {
+		buf = append(buf, PropWildcardSubAvailable, *p.WildcardSubAvailable)
+	}
+	if p.SubIDAvailable != nil {
+		buf = append(buf, PropSubIDAvailable, *p.SubIDAvailable)
+	}
+	if p.SharedSubAvailable != nil {
+		buf = append(buf, PropSharedSubAvailable, *p.SharedSubAvailable)
+	}
+
+	dst, err = EncodeVarint(dst, uint32(len(buf)))
+	if err != nil {
+		return nil, err
+	}
+	return append(dst, buf...), nil
+}
+
+func (r *reader) readProperties() (Properties, error) {
+	var props Properties
+	propLen, err := r.readVarint()
+	if err != nil {
+		return props, err
+	}
+	if int(propLen) > r.remaining() {
+		return props, fmt.Errorf("%w: property length %d exceeds remaining %d", ErrMalformedPacket, propLen, r.remaining())
+	}
+	end := r.pos + int(propLen)
+	sub := reader{b: r.b[:end], pos: r.pos}
+	for sub.pos < end {
+		id, err := sub.readVarint()
+		if err != nil {
+			return props, err
+		}
+		if id > 0xFF {
+			return props, fmt.Errorf("%w: unknown property id 0x%x", ErrMalformedPacket, id)
+		}
+		switch byte(id) {
+		case PropPayloadFormatIndicator:
+			v, err := sub.readByte()
+			if err != nil {
+				return props, err
+			}
+			props.PayloadFormatIndicator = &v
+		case PropMessageExpiryInterval:
+			v, err := sub.readUint32()
+			if err != nil {
+				return props, err
+			}
+			props.MessageExpiryInterval = &v
+		case PropContentType:
+			v, err := sub.readString()
+			if err != nil {
+				return props, err
+			}
+			props.ContentType = v
+		case PropResponseTopic:
+			v, err := sub.readString()
+			if err != nil {
+				return props, err
+			}
+			props.ResponseTopic = v
+		case PropCorrelationData:
+			v, err := sub.readBytes()
+			if err != nil {
+				return props, err
+			}
+			props.CorrelationData = v
+		case PropSubscriptionIdentifier:
+			v, err := sub.readVarint()
+			if err != nil {
+				return props, err
+			}
+			if v == 0 {
+				return props, fmt.Errorf("%w: subscription identifier must not be 0", ErrMalformedPacket)
+			}
+			props.SubscriptionIdentifier = &v
+		case PropSessionExpiryInterval:
+			v, err := sub.readUint32()
+			if err != nil {
+				return props, err
+			}
+			props.SessionExpiryInterval = &v
+		case PropAssignedClientID:
+			v, err := sub.readString()
+			if err != nil {
+				return props, err
+			}
+			props.AssignedClientID = v
+		case PropServerKeepAlive:
+			v, err := sub.readUint16()
+			if err != nil {
+				return props, err
+			}
+			props.ServerKeepAlive = &v
+		case PropWillDelayInterval:
+			v, err := sub.readUint32()
+			if err != nil {
+				return props, err
+			}
+			props.WillDelayInterval = &v
+		case PropReasonString:
+			v, err := sub.readString()
+			if err != nil {
+				return props, err
+			}
+			props.ReasonString = v
+		case PropReceiveMaximum:
+			v, err := sub.readUint16()
+			if err != nil {
+				return props, err
+			}
+			if v == 0 {
+				return props, fmt.Errorf("%w: receive maximum must not be 0", ErrMalformedPacket)
+			}
+			props.ReceiveMaximum = &v
+		case PropTopicAliasMaximum:
+			v, err := sub.readUint16()
+			if err != nil {
+				return props, err
+			}
+			props.TopicAliasMaximum = &v
+		case PropTopicAlias:
+			v, err := sub.readUint16()
+			if err != nil {
+				return props, err
+			}
+			props.TopicAlias = &v
+		case PropMaximumQoS:
+			v, err := sub.readByte()
+			if err != nil {
+				return props, err
+			}
+			props.MaximumQoS = &v
+		case PropRetainAvailable:
+			v, err := sub.readByte()
+			if err != nil {
+				return props, err
+			}
+			props.RetainAvailable = &v
+		case PropUserProperty:
+			k, err := sub.readString()
+			if err != nil {
+				return props, err
+			}
+			v, err := sub.readString()
+			if err != nil {
+				return props, err
+			}
+			props.UserProperties = append(props.UserProperties, UserProperty{Key: k, Value: v})
+		case PropMaximumPacketSize:
+			v, err := sub.readUint32()
+			if err != nil {
+				return props, err
+			}
+			if v == 0 {
+				return props, fmt.Errorf("%w: maximum packet size must not be 0", ErrMalformedPacket)
+			}
+			props.MaximumPacketSize = &v
+		case PropWildcardSubAvailable:
+			v, err := sub.readByte()
+			if err != nil {
+				return props, err
+			}
+			props.WildcardSubAvailable = &v
+		case PropSubIDAvailable:
+			v, err := sub.readByte()
+			if err != nil {
+				return props, err
+			}
+			props.SubIDAvailable = &v
+		case PropSharedSubAvailable:
+			v, err := sub.readByte()
+			if err != nil {
+				return props, err
+			}
+			props.SharedSubAvailable = &v
+		default:
+			return props, fmt.Errorf("%w: unknown property id 0x%02x", ErrMalformedPacket, id)
+		}
+	}
+	r.pos = end
+	return props, nil
+}
+
+// --- Packet encoders & decoders ---
+
+func encodeConnect(p *ConnectPacket) ([]byte, error) {
+	protoName := p.ProtocolName
+	if protoName == "" {
+		protoName = "MQTT"
+	}
+	level := p.ProtocolLevel
+	if level == 0 {
+		level = ProtocolMQTT311
+	}
+	if p.WillQoS > 2 {
+		return nil, ErrInvalidQoS
+	}
+
+	var buf []byte
+	var err error
+	if buf, err = appendString(buf, protoName); err != nil {
+		return nil, err
+	}
+	buf = append(buf, level)
+
+	var flags byte
+	if p.CleanStart {
+		flags |= 0x02
+	}
+	if p.WillFlag {
+		flags |= 0x04
+		flags |= (p.WillQoS & 0x03) << 3
+		if p.WillRetain {
+			flags |= 0x20
+		}
+	}
+	if p.PasswordFlag || len(p.Password) > 0 {
+		flags |= 0x40
+	}
+	if p.UsernameFlag || p.Username != "" {
+		flags |= 0x80
+	}
+	buf = append(buf, flags)
+	buf = appendUint16(buf, p.KeepAlive)
+
+	if level == ProtocolMQTT50 {
+		if buf, err = encodeProperties(buf, p.Properties); err != nil {
+			return nil, err
+		}
+	}
+
+	if buf, err = appendString(buf, p.ClientID); err != nil {
+		return nil, err
+	}
+	if p.WillFlag {
+		if level == ProtocolMQTT50 {
+			if buf, err = encodeProperties(buf, p.WillProperties); err != nil {
+				return nil, err
+			}
+		}
+		if buf, err = appendString(buf, p.WillTopic); err != nil {
+			return nil, err
+		}
+		if buf, err = appendBytes(buf, p.WillPayload); err != nil {
+			return nil, err
+		}
+	}
+	if (flags & 0x80) != 0 {
+		if buf, err = appendString(buf, p.Username); err != nil {
+			return nil, err
+		}
+	}
+	if (flags & 0x40) != 0 {
+		if buf, err = appendBytes(buf, p.Password); err != nil {
+			return nil, err
+		}
+	}
+	return buf, nil
+}
+
+func decodeConnect(body []byte) (*ConnectPacket, error) {
+	r := &reader{b: body}
+	protoName, err := r.readString()
+	if err != nil {
+		return nil, err
+	}
+	level, err := r.readByte()
+	if err != nil {
+		return nil, err
+	}
+	flags, err := r.readByte()
+	if err != nil {
+		return nil, err
+	}
+	// Reserved bit 0 MUST be 0 (MQTT 3.1.1 §3.1.2.3, MQTT 5.0 §3.1.2.3).
+	if (flags & 0x01) != 0 {
+		return nil, fmt.Errorf("%w: CONNECT reserved flag bit set", ErrMalformedPacket)
+	}
+	keepAlive, err := r.readUint16()
+	if err != nil {
+		return nil, err
+	}
+
+	p := &ConnectPacket{
+		ProtocolName:  protoName,
+		ProtocolLevel: level,
+		CleanStart:    (flags & 0x02) != 0,
+		WillFlag:      (flags & 0x04) != 0,
+		WillQoS:       (flags >> 3) & 0x03,
+		WillRetain:    (flags & 0x20) != 0,
+		PasswordFlag:  (flags & 0x40) != 0,
+		UsernameFlag:  (flags & 0x80) != 0,
+		KeepAlive:     keepAlive,
+	}
+
+	if !p.WillFlag && (p.WillQoS != 0 || p.WillRetain) {
+		return nil, fmt.Errorf("%w: will QoS/retain set without will flag", ErrMalformedPacket)
+	}
+	if p.WillQoS > 2 {
+		return nil, ErrInvalidQoS
+	}
+	if level == ProtocolMQTT311 && p.PasswordFlag && !p.UsernameFlag {
+		return nil, fmt.Errorf("%w: password flag set without username flag in MQTT 3.1.1", ErrMalformedPacket)
+	}
+
+	if level == ProtocolMQTT50 {
+		p.Properties, err = r.readProperties()
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	p.ClientID, err = r.readString()
+	if err != nil {
+		return nil, err
+	}
+	if p.WillFlag {
+		if level == ProtocolMQTT50 {
+			p.WillProperties, err = r.readProperties()
+			if err != nil {
+				return nil, err
+			}
+		}
+		p.WillTopic, err = r.readString()
+		if err != nil {
+			return nil, err
+		}
+		p.WillPayload, err = r.readBytes()
+		if err != nil {
+			return nil, err
+		}
+	}
+	if p.UsernameFlag {
+		p.Username, err = r.readString()
+		if err != nil {
+			return nil, err
+		}
+	}
+	if p.PasswordFlag {
+		p.Password, err = r.readBytes()
+		if err != nil {
+			return nil, err
+		}
+	}
+	if r.remaining() != 0 {
+		return nil, fmt.Errorf("%w: trailing bytes in CONNECT", ErrMalformedPacket)
+	}
+	return p, nil
+}
+
+func encodeConnAck(p *ConnAckPacket, protocolLevel byte) ([]byte, error) {
+	var flags byte
+	if p.SessionPresent {
+		flags = 0x01
+	}
+	buf := []byte{flags, p.ReasonCode}
+	if protocolLevel == ProtocolMQTT50 {
+		return encodeProperties(buf, p.Properties)
+	}
+	return buf, nil
+}
+
+func decodeConnAck(body []byte, protocolLevel byte) (*ConnAckPacket, error) {
+	r := &reader{b: body}
+	flags, err := r.readByte()
+	if err != nil {
+		return nil, err
+	}
+	if (flags & 0xFE) != 0 {
+		return nil, fmt.Errorf("%w: invalid CONNACK flags 0x%02x", ErrMalformedPacket, flags)
+	}
+	rc, err := r.readByte()
+	if err != nil {
+		return nil, err
+	}
+	p := &ConnAckPacket{
+		SessionPresent: (flags & 0x01) != 0,
+		ReasonCode:     rc,
+	}
+	if protocolLevel == ProtocolMQTT50 {
+		p.Properties, err = r.readProperties()
+		if err != nil {
+			return nil, err
+		}
+	}
+	if r.remaining() != 0 {
+		return nil, fmt.Errorf("%w: trailing bytes in CONNACK", ErrMalformedPacket)
+	}
+	return p, nil
+}
+
+func encodePublish(p *PublishPacket, protocolLevel byte) ([]byte, error) {
+	var buf []byte
+	var err error
+	if buf, err = appendString(buf, p.Topic); err != nil {
+		return nil, err
+	}
+	if p.QoS > 0 {
+		if p.PacketID == 0 {
+			return nil, fmt.Errorf("%w: PUBLISH QoS %d requires non-zero packet ID", ErrMalformedPacket, p.QoS)
+		}
+		buf = appendUint16(buf, p.PacketID)
+	}
+	if protocolLevel == ProtocolMQTT50 {
+		if buf, err = encodeProperties(buf, p.Properties); err != nil {
+			return nil, err
+		}
+	}
+	buf = append(buf, p.Payload...)
+	return buf, nil
+}
+
+func decodePublish(flags byte, body []byte, protocolLevel byte) (*PublishPacket, error) {
+	qos := (flags >> 1) & 0x03
+	if qos > 2 {
+		return nil, ErrInvalidQoS
+	}
+	dup := (flags & 0x08) != 0
+	if qos == 0 && dup {
+		return nil, fmt.Errorf("%w: DUP flag must be 0 for QoS 0 PUBLISH", ErrMalformedPacket)
+	}
+
+	r := &reader{b: body}
+	topic, err := r.readString()
+	if err != nil {
+		return nil, err
+	}
+	var pktID uint16
+	if qos > 0 {
+		pktID, err = r.readUint16()
+		if err != nil {
+			return nil, err
+		}
+		if pktID == 0 {
+			return nil, fmt.Errorf("%w: PUBLISH QoS %d has zero packet ID", ErrMalformedPacket, qos)
+		}
+	}
+	var props Properties
+	if protocolLevel == ProtocolMQTT50 {
+		props, err = r.readProperties()
+		if err != nil {
+			return nil, err
+		}
+	}
+	payload := append([]byte(nil), r.b[r.pos:]...)
+	return &PublishPacket{
+		Dup:        dup,
+		QoS:        qos,
+		Retain:     (flags & 0x01) != 0,
+		Topic:      topic,
+		PacketID:   pktID,
+		Properties: props,
+		Payload:    payload,
+	}, nil
+}
+
+func encodePubAckLike(pktID uint16, reasonCode byte, props Properties, protocolLevel byte) ([]byte, error) {
+	if pktID == 0 {
+		return nil, fmt.Errorf("%w: zero packet ID", ErrMalformedPacket)
+	}
+	buf := appendUint16(nil, pktID)
+	if protocolLevel == ProtocolMQTT50 {
+		propBytes, err := encodeProperties(nil, props)
+		if err != nil {
+			return nil, err
+		}
+		// In MQTT 5.0, if reasonCode == 0x00 and no properties, we may omit reasonCode & properties.
+		if reasonCode != ReasonSuccess || len(propBytes) > 1 {
+			buf = append(buf, reasonCode)
+			if len(propBytes) > 1 {
+				buf = append(buf, propBytes...)
+			}
+		}
+	}
+	return buf, nil
+}
+
+func decodePubAckLike(body []byte, protocolLevel byte) (uint16, byte, Properties, error) {
+	r := &reader{b: body}
+	pktID, err := r.readUint16()
+	if err != nil {
+		return 0, 0, Properties{}, err
+	}
+	if pktID == 0 {
+		return 0, 0, Properties{}, fmt.Errorf("%w: zero packet ID", ErrMalformedPacket)
+	}
+	if protocolLevel != ProtocolMQTT50 {
+		if r.remaining() != 0 {
+			return 0, 0, Properties{}, fmt.Errorf("%w: trailing bytes in ACK packet", ErrMalformedPacket)
+		}
+		return pktID, ReasonSuccess, Properties{}, nil
+	}
+	if r.remaining() == 0 {
+		return pktID, ReasonSuccess, Properties{}, nil
+	}
+	rc, err := r.readByte()
+	if err != nil {
+		return 0, 0, Properties{}, err
+	}
+	var props Properties
+	if r.remaining() > 0 {
+		props, err = r.readProperties()
+		if err != nil {
+			return 0, 0, Properties{}, err
+		}
+	}
+	if r.remaining() != 0 {
+		return 0, 0, Properties{}, fmt.Errorf("%w: trailing bytes in MQTT 5.0 ACK packet", ErrMalformedPacket)
+	}
+	return pktID, rc, props, nil
+}
+
+func encodeSubscribe(p *SubscribePacket, protocolLevel byte) ([]byte, error) {
+	if p.PacketID == 0 || len(p.Subscriptions) == 0 {
+		return nil, fmt.Errorf("%w: SUBSCRIBE requires non-zero packet ID and at least one filter", ErrMalformedPacket)
+	}
+	buf := appendUint16(nil, p.PacketID)
+	var err error
+	if protocolLevel == ProtocolMQTT50 {
+		if buf, err = encodeProperties(buf, p.Properties); err != nil {
+			return nil, err
+		}
+	}
+	for _, sub := range p.Subscriptions {
+		if sub.QoS > 2 {
+			return nil, ErrInvalidQoS
+		}
+		if buf, err = appendString(buf, sub.TopicFilter); err != nil {
+			return nil, err
+		}
+		opts := sub.QoS & 0x03
+		if protocolLevel == ProtocolMQTT50 {
+			if sub.NoLocal {
+				opts |= 0x04
+			}
+			if sub.RetainAsPublished {
+				opts |= 0x08
+			}
+			opts |= (sub.RetainHandling & 0x03) << 4
+		}
+		buf = append(buf, opts)
+	}
+	return buf, nil
+}
+
+func decodeSubscribe(body []byte, protocolLevel byte) (*SubscribePacket, error) {
+	r := &reader{b: body}
+	pktID, err := r.readUint16()
+	if err != nil {
+		return nil, err
+	}
+	if pktID == 0 {
+		return nil, fmt.Errorf("%w: SUBSCRIBE zero packet ID", ErrMalformedPacket)
+	}
+	p := &SubscribePacket{PacketID: pktID}
+	if protocolLevel == ProtocolMQTT50 {
+		p.Properties, err = r.readProperties()
+		if err != nil {
+			return nil, err
+		}
+	}
+	for r.remaining() > 0 {
+		filter, err := r.readString()
+		if err != nil {
+			return nil, err
+		}
+		opts, err := r.readByte()
+		if err != nil {
+			return nil, err
+		}
+		if protocolLevel != ProtocolMQTT50 && (opts&0xFC) != 0 {
+			return nil, fmt.Errorf("%w: reserved SUBSCRIBE option bits set in MQTT 3.1.1", ErrMalformedPacket)
+		}
+		if protocolLevel == ProtocolMQTT50 && (opts&0xC0) != 0 {
+			return nil, fmt.Errorf("%w: reserved SUBSCRIBE option bits set in MQTT 5.0", ErrMalformedPacket)
+		}
+		qos := opts & 0x03
+		if qos > 2 {
+			return nil, ErrInvalidQoS
+		}
+		sub := Subscription{
+			TopicFilter: filter,
+			QoS:         qos,
+		}
+		if protocolLevel == ProtocolMQTT50 {
+			sub.NoLocal = (opts & 0x04) != 0
+			sub.RetainAsPublished = (opts & 0x08) != 0
+			sub.RetainHandling = (opts >> 4) & 0x03
+			if sub.RetainHandling > 2 {
+				return nil, fmt.Errorf("%w: invalid retain handling %d", ErrMalformedPacket, sub.RetainHandling)
+			}
+		}
+		p.Subscriptions = append(p.Subscriptions, sub)
+	}
+	if len(p.Subscriptions) == 0 {
+		return nil, fmt.Errorf("%w: SUBSCRIBE contains no topic filters", ErrMalformedPacket)
+	}
+	return p, nil
+}
+
+func encodeSubAck(p *SubAckPacket, protocolLevel byte) ([]byte, error) {
+	if p.PacketID == 0 || len(p.ReasonCodes) == 0 {
+		return nil, fmt.Errorf("%w: SUBACK requires non-zero packet ID and reason codes", ErrMalformedPacket)
+	}
+	buf := appendUint16(nil, p.PacketID)
+	var err error
+	if protocolLevel == ProtocolMQTT50 {
+		if buf, err = encodeProperties(buf, p.Properties); err != nil {
+			return nil, err
+		}
+	}
+	buf = append(buf, p.ReasonCodes...)
+	return buf, nil
+}
+
+func decodeSubAck(body []byte, protocolLevel byte) (*SubAckPacket, error) {
+	r := &reader{b: body}
+	pktID, err := r.readUint16()
+	if err != nil {
+		return nil, err
+	}
+	if pktID == 0 {
+		return nil, fmt.Errorf("%w: SUBACK zero packet ID", ErrMalformedPacket)
+	}
+	p := &SubAckPacket{PacketID: pktID}
+	if protocolLevel == ProtocolMQTT50 {
+		p.Properties, err = r.readProperties()
+		if err != nil {
+			return nil, err
+		}
+	}
+	if r.remaining() == 0 {
+		return nil, fmt.Errorf("%w: SUBACK has no reason codes", ErrMalformedPacket)
+	}
+	p.ReasonCodes = append([]byte(nil), r.b[r.pos:]...)
+	return p, nil
+}
+
+func encodeUnsubscribe(p *UnsubscribePacket, protocolLevel byte) ([]byte, error) {
+	if p.PacketID == 0 || len(p.TopicFilters) == 0 {
+		return nil, fmt.Errorf("%w: UNSUBSCRIBE requires non-zero packet ID and filters", ErrMalformedPacket)
+	}
+	buf := appendUint16(nil, p.PacketID)
+	var err error
+	if protocolLevel == ProtocolMQTT50 {
+		if buf, err = encodeProperties(buf, p.Properties); err != nil {
+			return nil, err
+		}
+	}
+	for _, f := range p.TopicFilters {
+		if buf, err = appendString(buf, f); err != nil {
+			return nil, err
+		}
+	}
+	return buf, nil
+}
+
+func decodeUnsubscribe(body []byte, protocolLevel byte) (*UnsubscribePacket, error) {
+	r := &reader{b: body}
+	pktID, err := r.readUint16()
+	if err != nil {
+		return nil, err
+	}
+	if pktID == 0 {
+		return nil, fmt.Errorf("%w: UNSUBSCRIBE zero packet ID", ErrMalformedPacket)
+	}
+	p := &UnsubscribePacket{PacketID: pktID}
+	if protocolLevel == ProtocolMQTT50 {
+		p.Properties, err = r.readProperties()
+		if err != nil {
+			return nil, err
+		}
+	}
+	for r.remaining() > 0 {
+		f, err := r.readString()
+		if err != nil {
+			return nil, err
+		}
+		p.TopicFilters = append(p.TopicFilters, f)
+	}
+	if len(p.TopicFilters) == 0 {
+		return nil, fmt.Errorf("%w: UNSUBSCRIBE has no topic filters", ErrMalformedPacket)
+	}
+	return p, nil
+}
+
+func encodeUnsubAck(p *UnsubAckPacket, protocolLevel byte) ([]byte, error) {
+	if p.PacketID == 0 {
+		return nil, fmt.Errorf("%w: UNSUBACK zero packet ID", ErrMalformedPacket)
+	}
+	buf := appendUint16(nil, p.PacketID)
+	var err error
+	if protocolLevel == ProtocolMQTT50 {
+		if buf, err = encodeProperties(buf, p.Properties); err != nil {
+			return nil, err
+		}
+		buf = append(buf, p.ReasonCodes...)
+	}
+	return buf, nil
+}
+
+func decodeUnsubAck(body []byte, protocolLevel byte) (*UnsubAckPacket, error) {
+	r := &reader{b: body}
+	pktID, err := r.readUint16()
+	if err != nil {
+		return nil, err
+	}
+	if pktID == 0 {
+		return nil, fmt.Errorf("%w: UNSUBACK zero packet ID", ErrMalformedPacket)
+	}
+	p := &UnsubAckPacket{PacketID: pktID}
+	if protocolLevel == ProtocolMQTT50 {
+		p.Properties, err = r.readProperties()
+		if err != nil {
+			return nil, err
+		}
+		if r.remaining() == 0 {
+			return nil, fmt.Errorf("%w: MQTT 5.0 UNSUBACK requires reason codes", ErrMalformedPacket)
+		}
+		p.ReasonCodes = append([]byte(nil), r.b[r.pos:]...)
+		return p, nil
+	}
+	if r.remaining() != 0 {
+		return nil, fmt.Errorf("%w: trailing bytes in MQTT 3.1.1 UNSUBACK", ErrMalformedPacket)
+	}
+	return p, nil
+}
+
+func encodeDisconnect(p *DisconnectPacket, protocolLevel byte) ([]byte, error) {
+	if protocolLevel != ProtocolMQTT50 {
+		return nil, nil
+	}
+	propBytes, err := encodeProperties(nil, p.Properties)
+	if err != nil {
+		return nil, err
+	}
+	if p.ReasonCode == ReasonSuccess && len(propBytes) <= 1 {
+		return nil, nil
+	}
+	buf := []byte{p.ReasonCode}
+	if len(propBytes) > 1 {
+		buf = append(buf, propBytes...)
+	}
+	return buf, nil
+}
+
+func decodeDisconnect(body []byte, protocolLevel byte) (*DisconnectPacket, error) {
+	if protocolLevel != ProtocolMQTT50 {
+		if len(body) != 0 {
+			return nil, fmt.Errorf("%w: MQTT 3.1.1 DISCONNECT must have empty body", ErrMalformedPacket)
+		}
+		return &DisconnectPacket{}, nil
+	}
+	if len(body) == 0 {
+		return &DisconnectPacket{ReasonCode: ReasonSuccess}, nil
+	}
+	r := &reader{b: body}
+	rc, err := r.readByte()
+	if err != nil {
+		return nil, err
+	}
+	var props Properties
+	if r.remaining() > 0 {
+		props, err = r.readProperties()
+		if err != nil {
+			return nil, err
+		}
+	}
+	if r.remaining() != 0 {
+		return nil, fmt.Errorf("%w: trailing bytes in DISCONNECT", ErrMalformedPacket)
+	}
+	return &DisconnectPacket{ReasonCode: rc, Properties: props}, nil
+}

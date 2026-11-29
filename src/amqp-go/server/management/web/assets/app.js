@@ -1699,6 +1699,117 @@
       data.can_control === true && node.managed === true;
   }
 
+  function clusterOpsAllowed() {
+    if (!state.authed || state.cluster.readError) return false;
+    var caps = state.principal && Array.isArray(state.principal.capabilities) ? state.principal.capabilities : [];
+    return caps.indexOf("manage_users") !== -1;
+  }
+
+  function clusterUpgradeControls(node) {
+    if (!clusterOpsAllowed()) return h("span", { class: "null", text: "Read only" });
+    var isDraining = node.state === "draining" || node.state === "drained";
+    var action = isDraining ? "undrain" : "drain_for_upgrade";
+    var label = isDraining ? "Undrain" : "Drain for Upgrade";
+    var disabled = !isDraining && node.state !== "running";
+    var btn = h("button", {
+      type: "button",
+      id: "cluster-upgrade-" + action + "-" + encodeURIComponent(node.id),
+      class: "row-action" + (isDraining ? "" : " secondary"),
+      text: label,
+      disabled: disabled,
+      "aria-label": label + " node " + node.id,
+      title: disabled ? ("Cannot drain node in state: " + (node.state || "unknown")) : null
+    });
+    btn.addEventListener("click", function () { openClusterUpgradeOp(action, node); });
+    return btn;
+  }
+
+  function openClusterUpgradeOp(action, node) {
+    var titles = {
+      drain_for_upgrade: "Drain node " + (node ? node.id : "") + " for upgrade?",
+      undrain: "Undrain node " + (node ? node.id : "") + "?",
+      balance_leaders: "Balance shard leaders?"
+    };
+    var confirmLabels = {
+      drain_for_upgrade: "Drain for Upgrade",
+      undrain: "Undrain",
+      balance_leaders: "Balance Leaders"
+    };
+    var descriptions = {
+      drain_for_upgrade: "Marks the node draining in the cluster catalog and evacuates Raft leadership off all shards and the catalog group so it can be restarted safely.",
+      undrain: "Clears the node's draining flag in the cluster catalog so it can resume leading Raft shards.",
+      balance_leaders: "Transfers shard leadership back to each shard's preferred non-draining leader."
+    };
+    var plan = null;
+    var submitting = false;
+    var preflightBox = h("div", { class: "preflight-status", role: "status" }, [
+      h("p", { class: "null", text: "Running quorum safety preflight…" })
+    ]);
+    var error = h("p", { class: "error", role: "alert" });
+    var body = h("div", null, [
+      h("p", { text: descriptions[action] || "" }),
+      preflightBox,
+      error
+    ]);
+    var modal = openModal({
+      title: titles[action] || "Cluster operation",
+      confirmLabel: confirmLabels[action] || "Execute",
+      danger: action === "drain_for_upgrade",
+      body: body,
+      guard: function () { return !!(plan && plan.ready === true && !submitting); },
+      onConfirm: function () {
+        if (!plan || !plan.ready) return Promise.resolve(true);
+        submitting = true;
+        error.textContent = "";
+        var execBody = { action: action, plan_id: plan.plan_id, plan_digest: plan.plan_digest };
+        if (node) execBody.node_id = node.id;
+        return api(API + "/strangeq/cluster/operations", { method: "POST", body: execBody }).then(function (r) {
+          submitting = false;
+          if (r.status >= 400) throw new Error(errorDetail(r.data));
+          refreshNow();
+          return false;
+        }).catch(function (err) {
+          submitting = false;
+          error.textContent = (confirmLabels[action] || "Operation") + " failed: " + (err.message || "request failed") + ".";
+          return true;
+        });
+      }
+    });
+
+    var planBody = { action: action };
+    if (node) planBody.node_id = node.id;
+    api(API + "/strangeq/cluster/plans", { method: "POST", body: planBody }).then(function (r) {
+      if (r.status >= 400 || !r.data) {
+        preflightBox.replaceChildren(h("p", { class: "error", text: "Preflight failed: " + errorDetail(r.data) }));
+        return;
+      }
+      plan = r.data;
+      if (plan.ready === true) {
+        var meta = "Plan " + (plan.plan_id || "") + " (epoch " + String(plan.epoch || 0) + ")";
+        if (node && typeof plan.leadership_count === "number") {
+          meta += " — currently leads " + String(plan.leadership_count) + " group(s)";
+        }
+        preflightBox.replaceChildren(h("div", { class: "notice" }, [
+          badge("Ready", "ok"), " ", h("span", { text: meta })
+        ]));
+      } else {
+        var blockers = Array.isArray(plan.blockers) ? plan.blockers : [];
+        preflightBox.replaceChildren(h("div", { class: "notice permission" }, [
+          h("p", null, [badge("Blocked", "warn"), " ", h("span", { text: "Preflight checks blocked this operation:" })]),
+          h("ul", null, blockers.map(function (b) {
+            var prefix = b.code + (b.group_id ? " (group " + b.group_id + ")" : "");
+            return h("li", { text: prefix + ": " + (b.detail || "") });
+          }))
+        ]));
+      }
+      var confirmBtn = document.getElementById("modal-confirm");
+      if (confirmBtn) confirmBtn.disabled = !(plan && plan.ready === true && !submitting);
+    }).catch(function (err) {
+      preflightBox.replaceChildren(h("p", { class: "error", text: "Preflight request failed: " + (err.message || "network error") }));
+    });
+    return modal;
+  }
+
   function clusterActionID(id) { return "cluster-action-" + encodeURIComponent(id); }
 
   function clusterAction(data, node) {
@@ -1751,9 +1862,23 @@
     var nodes = Array.isArray(data.nodes) ? data.nodes : [];
     var groups = Array.isArray(data.groups) ? data.groups : [];
     var running = nodes.filter(function (n) { return n.state === "running"; }).length;
+    var draining = nodes.filter(function (n) { return n.state === "draining" || n.state === "drained"; }).length;
+    var unreachable = nodes.filter(function (n) { return n.state === "unreachable"; }).length;
     var pending = Object.keys(state.cluster.pending);
+    var canOps = clusterOpsAllowed();
+    var balanceBtn = canOps ? h("button", {
+      type: "button",
+      id: "cluster-balance-leaders",
+      class: "secondary",
+      text: "Balance Leaders",
+      onclick: function () { openClusterUpgradeOp("balance_leaders", null); }
+    }) : null;
     return h("div", { class: "screen screen-nodes screen-cluster", id: "cluster-screen" }, [
-      h("div", { class: "page-head" }, [h("h1", { id: "cluster-heading", tabindex: "-1", text: "Nodes" }), badge("Cluster", "system")]),
+      h("div", { class: "page-head" }, [
+        h("h1", { id: "cluster-heading", tabindex: "-1", text: "Nodes" }),
+        badge("Cluster", "system"),
+        balanceBtn
+      ]),
       h("dl", { class: "props" }, [
         h("dt", { text: "Cluster" }), h("dd", null, [clusterUnknown(data.cluster_id)]),
         h("dt", { text: "Observed at" }), h("dd", null, [fmtTime(data.observed_at)]),
@@ -1762,6 +1887,8 @@
       h("div", { class: "summary-strip" }, [
         h("span", null, [h("strong", { text: "Nodes: " }), String(nodes.length)]),
         h("span", null, [h("strong", { text: "Observed running: " }), String(running)]),
+        draining ? h("span", null, [h("strong", { text: "Draining / drained: " }), String(draining)]) : null,
+        unreachable ? h("span", null, [h("strong", { text: "Unreachable: " }), String(unreachable)]) : null,
         h("span", null, [h("strong", { text: "Raft groups: " }), String(groups.length)])
       ]),
       h("div", { id: "cluster-read-error" }),
@@ -1774,6 +1901,7 @@
         { key: "state", label: "Observed state", render: function (n) { return stateCell(n.state); } },
         { key: "ready", label: "Ready", render: function (n) { return isNull(n.ready) ? clusterUnknown(null) : boolCell(n.ready, "yes", "no"); } },
         { key: "detail", label: "Detail", render: function (n) { return n.detail || DASH; } },
+        { key: "upgrade", label: "Rolling upgrade", render: function (n) { return clusterUpgradeControls(n); } },
         { key: "control", label: "Control", render: function (n) { return clusterAction(data, n); } }
       ], nodes, { id: "cluster-nodes", rowKey: function (n) { return n.id; } }) : emptyState("No nodes reported by this observer."),
       h("h2", { text: "Shard leadership and replication" }),

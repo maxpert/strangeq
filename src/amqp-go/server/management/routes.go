@@ -132,6 +132,8 @@ func buildRouter(s *Server) *router {
 	get("/api/whoami", s.hWhoami)
 	if s.opts.Cluster != nil {
 		get("/api/strangeq/cluster", s.hCluster)
+		post("/api/strangeq/cluster/plans", s.hClusterPlan)
+		post("/api/strangeq/cluster/operations", s.hClusterOperation)
 		if s.opts.ClusterControl != nil {
 			post("/api/strangeq/cluster/nodes/{id}/start", s.hClusterNodeRunning(true))
 			post("/api/strangeq/cluster/nodes/{id}/stop", s.hClusterNodeRunning(false))
@@ -207,18 +209,32 @@ func buildRouter(s *Server) *router {
 	get("/api/vhosts/{vhost}/connections", s.hVHostConnections)
 	get("/api/vhosts/{name}", s.hVHost)
 
-	// --- users / permissions (read-only from auth.json) ---
+	// --- users / permissions (dynamic via Raft AuthStore when wired, 501 fallback otherwise) ---
 	get("/api/users", s.hUsers)
 	get("/api/users/{user}/permissions", s.hUserPermissions)
 	get("/api/users/{name}", s.hUser)
-	put("/api/users/{name}", s.hNotImplementedUser("runtime user management"))
-	del("/api/users/{name}", s.hNotImplementedUser("runtime user management"))
+	put("/api/users/{name}", s.hPutUser)
+	del("/api/users/{name}", s.hDeleteUser)
 	post("/api/users/{name}", s.hNotImplementedUser("runtime user management"))
 	get("/api/permissions", s.hPermissions)
 	get("/api/permissions/{vhost}/{user}", s.hPermission)
-	put("/api/permissions/{vhost}/{user}", s.hNotImplementedUser("runtime permission management"))
-	del("/api/permissions/{vhost}/{user}", s.hNotImplementedUser("runtime permission management"))
-	post("/api/auth/hash_password", s.hNotImplementedUser("password hashing"))
+	put("/api/permissions/{vhost}/{user}", s.hPutPermission)
+	del("/api/permissions/{vhost}/{user}", s.hDeletePermission)
+	put("/api/topic-permissions/{vhost}/{user}", s.hPutTopicPermission)
+	del("/api/topic-permissions/{vhost}/{user}", s.hDeleteTopicPermission)
+	post("/api/auth/hash_password", s.hHashPassword)
+
+	// --- StrangeQ unified auth / MQTT topic ACL / API key provisioning ---
+	get("/api/strangeq/auth/users/{name}/acls", s.hStrangeQGetUserACLs)
+	put("/api/strangeq/auth/users/{name}/acls", s.hStrangeQPutUserACLs)
+	del("/api/strangeq/auth/users/{name}/acls", s.hStrangeQDeleteUserACLs)
+	get("/api/strangeq/auth/users/{name}", s.hStrangeQGetUser)
+	put("/api/strangeq/auth/users/{name}", s.hStrangeQPutUser)
+	del("/api/strangeq/auth/users/{name}", s.hStrangeQDeleteUser)
+	post("/api/strangeq/auth/batch", s.hStrangeQBatchAuth)
+	get("/api/strangeq/auth/apikeys", s.hStrangeQListAPIKeys)
+	post("/api/strangeq/auth/apikeys", s.hStrangeQCreateAPIKey)
+	del("/api/strangeq/auth/apikeys/{id}", s.hStrangeQRevokeAPIKey)
 
 	// --- definitions ---
 	get("/api/definitions", s.hDefinitionsExport)

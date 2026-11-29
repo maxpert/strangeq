@@ -83,13 +83,20 @@ func (n *Node) ProtocolRange() ProtocolRange {
 
 // DrainState reports whether this node is active, draining, or drained.
 func (n *Node) DrainState() DrainState {
+	v := n.view()
 	switch n.drainState.Load() {
 	case drainCodeDraining:
 		return DrainStateDraining
 	case drainCodeDrained:
-		return DrainStateDrained
-	default:
+		if v.isDraining(n.cfg.Peer.ID) {
+			return DrainStateDrained
+		}
 		if n.steppingDown.Load() {
+			return DrainStateDraining
+		}
+		return DrainStateActive
+	default:
+		if n.steppingDown.Load() || v.isDraining(n.cfg.Peer.ID) {
 			return DrainStateDraining
 		}
 		return DrainStateActive
@@ -225,15 +232,25 @@ func (n *Node) Observe(ctx context.Context) (clusteradmin.Status, error) {
 			ready := obs.Version.Ready
 			node.Ready = &ready
 			node.State = nodeStateFromDrain(obs.Version.DrainState)
+			if view.isDraining(peer.ID) && node.State == "running" {
+				node.State = "draining"
+			}
 			node.Detail = formatPeerVersionDetail(obs.Version)
 		case peer.ID != n.cfg.Peer.ID && client != nil && peer.Address != "" && obs.Err != nil:
 			if strings.Contains(obs.Err.Error(), "HTTP status 404") {
 				// Peer authenticated cleanly but does not serve /status yet.
 				node.State = "running"
+				if view.isDraining(peer.ID) {
+					node.State = "draining"
+				}
 				node.Detail = "status endpoint unsupported"
 			} else {
 				node.State = "unreachable"
 				node.Detail = obs.Err.Error()
+			}
+		default:
+			if view.isDraining(peer.ID) {
+				node.State = "draining"
 			}
 		}
 		report.Nodes = append(report.Nodes, node)

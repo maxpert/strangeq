@@ -541,6 +541,11 @@ func (n *Node) install(v view) {
 	wire := v.wire()
 	if durableFile(n.path(catalogCacheFile), encodeWire(&wire)) == nil {
 		n.current.Store(&v)
+		if !v.isDraining(n.cfg.Peer.ID) {
+			if st := n.drainState.Load(); st == drainCodeDraining || st == drainCodeDrained {
+				n.drainState.Store(drainCodeActive)
+			}
+		}
 	}
 }
 func (n *Node) enrolled(v view) bool {
