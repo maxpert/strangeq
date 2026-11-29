@@ -28,7 +28,7 @@ func TestIO8DictWideSectionNeverPanics(t *testing.T) {
 			require.NoError(t, err)
 			command, err := DecodeCommand(frame)
 			require.NoError(t, err, "validation accepts the batch")
-			require.True(t, command.headerDict)
+			require.True(t, command.isHeaderDict())
 			dict, _, ok := parseBatchDict(command.Body)
 			require.True(t, ok)
 			require.Equal(t, maxDictEntries, dict.n)

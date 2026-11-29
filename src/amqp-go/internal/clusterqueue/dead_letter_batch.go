@@ -168,7 +168,7 @@ func validateDeadLetterPublishRecords(body []byte, command QueueCommand) error {
 			return ErrInvalidCommand
 		}
 		end := deadLetterRecordHeaderBytes + int(size)
-		if command.packedVersion != 0 {
+		if command.packedFlags() != 0 {
 			record := body[deadLetterRecordHeaderBytes:end]
 			if !command.allowsPackedEnvelope(record) {
 				return ErrInvalidCommand
@@ -246,7 +246,7 @@ func (m *Machine) applyDeadLetterPublishBatch(q *queueState, command QueueComman
 		messageOrigin.offset += deadLetterRecordHeaderBytes
 		record := body[deadLetterRecordHeaderBytes:end]
 		logical := 0
-		if command.packedVersion != 0 {
+		if command.packedFlags() != 0 {
 			logical, _ = clusterpayload.EnvelopeSize(record)
 		}
 		var published QueueResponse

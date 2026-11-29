@@ -137,7 +137,7 @@ func dictFuzzForged(t *testing.T, data []byte) {
 		require.ErrorIs(t, err, ErrInvalidCommand)
 		return
 	}
-	require.True(t, decoded.headerDict)
+	require.True(t, decoded.isHeaderDict())
 	reencoded, err := EncodeCommand(decoded)
 	require.NoError(t, err)
 	round, err := DecodeCommand(reencoded)

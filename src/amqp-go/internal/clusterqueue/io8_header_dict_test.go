@@ -82,7 +82,7 @@ func TestIO8DictEncoderStoresEachHeaderOnce(t *testing.T) {
 
 	command, err := DecodeCommand(frame)
 	require.NoError(t, err)
-	require.True(t, command.headerDict)
+	require.True(t, command.isHeaderDict())
 	dict, rest, ok := parseBatchDict(command.Body)
 	require.True(t, ok)
 	require.Equal(t, 2, dict.n, "only the headers that repeat enter the dictionary")
@@ -105,7 +105,7 @@ func TestIO8DictEncoderStoresEachHeaderOnce(t *testing.T) {
 		require.NoError(t, err)
 		command, err := DecodeCommand(frame)
 		require.NoError(t, err)
-		require.True(t, command.headerDict)
+		require.True(t, command.isHeaderDict())
 		dict, _, ok := parseBatchDict(command.Body)
 		require.True(t, ok)
 		require.Equal(t, maxDictEntries, dict.n)

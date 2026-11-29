@@ -11,7 +11,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/maxpert/amqp-go/broker"
 	"github.com/maxpert/amqp-go/interfaces"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/protocol"
@@ -75,6 +74,10 @@ type clusterSession struct {
 }
 
 func (b *ClusterBroker) openSession(ctx context.Context, queue string, consumer bool, credit uint32, autoAssign bool) (*clusterSession, error) {
+	return b.openSessionWithOptions(ctx, queue, consumer, credit, autoAssign, false, "")
+}
+
+func (b *ClusterBroker) openSessionWithOptions(ctx context.Context, queue string, consumer bool, credit uint32, autoAssign, exclusive bool, connID string) (*clusterSession, error) {
 	var token [16]byte
 	if _, err := rand.Read(token[:]); err != nil {
 		return nil, err
@@ -92,10 +95,14 @@ func (b *ClusterBroker) openSession(ctx context.Context, queue string, consumer 
 		if err != nil {
 			return nil, clusterQueueError(queue, err)
 		}
+		sessionOwner := owner
+		if info.QueueSpec.Exclusive && connID != "" {
+			sessionOwner = connID
+		}
 		now := time.Now()
 		command := clusterqueue.QueueCommand{
-			Kind: clusterqueue.OpenQueueSession, Queue: queue, Incarnation: info.Incarnation, Session: info.NextSession, Owner: owner,
-			Prefetch: credit, Consumer: consumer, AutoAssign: autoAssign, Deadline: now.Add(clusterLease).UnixNano(),
+			Kind: clusterqueue.OpenQueueSession, Queue: queue, Incarnation: info.Incarnation, Session: info.NextSession, Owner: sessionOwner,
+			Prefetch: credit, Consumer: consumer, AutoAssign: autoAssign, Exclusive: exclusive, Deadline: now.Add(clusterLease).UnixNano(),
 			NowUnixNS: now.UnixNano(),
 		}
 		_, err = b.repeatableQueue(ctx, command)
@@ -111,7 +118,7 @@ func (b *ClusterBroker) openSession(ctx context.Context, queue string, consumer 
 		lifetime, cancel := context.WithCancel(context.Background())
 		return &clusterSession{
 			broker: b, queue: queue, id: info.NextSession, incarnation: info.Incarnation,
-			owner: owner, autoAssign: autoAssign, consumer: consumer, ctx: lifetime, cancel: cancel,
+			owner: sessionOwner, autoAssign: autoAssign, consumer: consumer, ctx: lifetime, cancel: cancel,
 		}, nil
 	}
 }
@@ -388,7 +395,7 @@ func (b *ClusterBroker) getSession(ctx context.Context, key clusterGetKey) (*clu
 		return old, nil
 	}
 	b.mu.Unlock()
-	session, err := b.openSession(ctx, key.Queue, false, clusterDeliveryCredit, false)
+	session, err := b.openSessionWithOptions(ctx, key.Queue, false, clusterDeliveryCredit, false, false, key.Connection)
 	if err != nil {
 		return nil, err
 	}
@@ -719,11 +726,12 @@ func (b *ClusterBroker) RegisterConsumer(queue, id string, consumer *protocol.Co
 }
 
 func (b *ClusterBroker) registerConsumer(queue, id string, consumer *protocol.Consumer) error {
-	if consumer.Exclusive {
-		return fmt.Errorf("%w: exclusive consumers are unavailable in cluster mode", broker.ErrInvalidQueueArgument)
-	}
 	ctx, cancel := clusterContext()
 	defer cancel()
+	var connID string
+	if consumer != nil && consumer.Channel != nil && consumer.Channel.Connection != nil {
+		connID = consumer.Channel.Connection.ID
+	}
 	credit := clusterCredit(consumer.PrefetchCount)
 	reservation := uint32(clusterDeliveryCredit)
 	runtime, supportsAssignments := b.cluster.(clusterAssignmentRuntime)
@@ -736,11 +744,11 @@ func (b *ClusterBroker) registerConsumer(queue, id string, consumer *protocol.Co
 	if autoAssign {
 		reservation = credit
 	}
-	session, err := b.openSession(ctx, queue, true, reservation, autoAssign)
+	session, err := b.openSessionWithOptions(ctx, queue, true, reservation, autoAssign, consumer.Exclusive, connID)
 	if push && pushRefused(err) {
 		// A certain refusal changed nothing, so the shard can still serve claims.
 		push, autoAssign, reservation = false, false, clusterDeliveryCredit
-		session, err = b.openSession(ctx, queue, true, reservation, false)
+		session, err = b.openSessionWithOptions(ctx, queue, true, reservation, false, consumer.Exclusive, connID)
 	}
 	if err != nil {
 		return err

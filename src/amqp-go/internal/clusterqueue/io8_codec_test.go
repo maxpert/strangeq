@@ -548,7 +548,7 @@ func TestIO8DecodeTargetsStartZero(t *testing.T) {
 
 func isZeroCommand(c QueueCommand) bool {
 	return c.Kind == 0 && c.Queue == "" && c.Owner == "" && len(c.Attempts) == 0 && c.CommandDedup == nil && c.Body == nil &&
-		c.DeadLetter == nil && c.DeadLetterUpdates == nil && c.AssignmentAfter == nil && !c.AutoAssign && c.packedVersion == 0
+		c.DeadLetter == nil && c.DeadLetterUpdates == nil && c.AssignmentAfter == nil && !c.AutoAssign && !c.Exclusive && c.packedFlags() == 0
 }
 
 func TestIO8EncodingIsDeterministic(t *testing.T) {

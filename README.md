@@ -93,8 +93,7 @@ journal.
 
 - Direct, fanout, topic and headers exchanges. Exchange-to-exchange bindings
   (standalone).
-- Durable and non-durable queues. Exclusive, auto-delete and server-named queues
-  (exclusive and auto-delete are standalone only).
+- Durable and non-durable queues. Exclusive, auto-delete and server-named queues.
 - Publisher confirms, `mandatory` returns, consumer acks, nacks and rejects with
   requeue, `basic.get`, `basic.recover`, `basic.qos` prefetch, consumer cancel
   notifications, heartbeats.
@@ -193,10 +192,9 @@ Known differences:
 ## Limitations
 
 The Raft journal refuses some features the standalone engine has: transactions,
-exclusive and auto-delete queues, exclusive consumers, TTL and queue expiry, length
-limits, at-most-once dead-lettering, auto-delete and alternate exchanges, and
-exchange-to-exchange bindings. Using one returns an error instead of being silently
-ignored.
+TTL and queue expiry, length limits, at-most-once dead-lettering, auto-delete and
+alternate exchanges, and exchange-to-exchange bindings. Using one returns an error
+instead of being silently ignored.
 
 Also on the Raft journal:
 

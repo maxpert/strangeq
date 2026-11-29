@@ -178,6 +178,8 @@ func (f *fanoutRun) submitOne(t *fanoutTarget, at int) targetResult {
 		return targetResult{published: 1, queue: t.target.Queue, depth: result.Queue}
 	case errors.Is(err, clusterqueue.ErrQueueNotFound), errors.Is(err, clusterqueue.ErrQueueIncarnation):
 		return targetResult{stale: true}
+	case errors.Is(err, clusterqueue.ErrMaxLength):
+		return targetResult{fail: broker.ErrMaxLengthExceeded}
 	}
 	return abortOr(err)
 }

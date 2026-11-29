@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -42,6 +44,7 @@ type ClusterBroker struct {
 	consumers           map[string]*clusterConsumer
 	gets                map[clusterGetKey]*clusterSession
 	deliveries          map[uint64]clusterDelivery
+	exclusiveQueues     map[string]map[string]clusterqueue.QueueID // connID -> exclusive queue name -> incarnation declared on this gateway
 	ended               map[uint64]endedDelivery                  // broker tag to its record, for deliveries whose consumer session has ended; mu protects it and endedByChannel
 	endedByChannel      map[*protocol.Channel]map[uint64]struct{} // the same tags by owning channel, so teardown forgets only that channel's
 	nextTag             atomic.Uint64
@@ -288,6 +291,8 @@ func clusterQueueError(name string, err error) error {
 		return fmt.Errorf("%w: %q", broker.ErrQueueInUse, name)
 	case errors.Is(err, clusterqueue.ErrQueueNotEmpty):
 		return fmt.Errorf("%w: %q", broker.ErrQueueNotEmpty, name)
+	case errors.Is(err, clusterqueue.ErrResourceLocked):
+		return fmt.Errorf("%w: %q", broker.ErrQueueLocked, name)
 	case errors.Is(err, clusterqueue.ErrInvalidQueueName):
 		return fmt.Errorf("%w: %w", broker.ErrInvalidQueueArgument, err)
 	default:
@@ -296,9 +301,14 @@ func clusterQueueError(name string, err error) error {
 }
 
 func (b *ClusterBroker) describe(ctx context.Context, name string) (clusterqueue.QueueInfo, error) {
+	return b.describeAs(ctx, name, "")
+}
+
+func (b *ClusterBroker) describeAs(ctx context.Context, name, owner string) (clusterqueue.QueueInfo, error) {
 	result, err := b.repeatableQueue(ctx, clusterqueue.QueueCommand{
 		Kind:      clusterqueue.DescribeQueue,
 		Queue:     name,
+		Owner:     owner,
 		NowUnixNS: time.Now().UnixNano(),
 	})
 	return result.Queue, err
@@ -331,9 +341,10 @@ func (b *ClusterBroker) DeclareQueue(name string, durable, autoDelete, exclusive
 }
 
 func (b *ClusterBroker) DeclareQueueWithCounts(name string, durable, autoDelete, exclusive bool, args map[string]interface{}) (*protocol.Queue, uint32, uint32, error) {
-	if autoDelete || exclusive {
-		return nil, 0, 0, fmt.Errorf("%w: exclusive and auto-delete queues are unavailable in cluster mode", broker.ErrInvalidQueueArgument)
-	}
+	return b.DeclareQueueWithOwner(name, durable, autoDelete, exclusive, args, "")
+}
+
+func (b *ClusterBroker) DeclareQueueWithOwner(name string, durable, autoDelete, exclusive bool, args map[string]interface{}, owner string) (*protocol.Queue, uint32, uint32, error) {
 	policy, err := broker.ResolveQueuePolicy(args)
 	if err != nil {
 		return nil, 0, 0, err
@@ -346,7 +357,13 @@ func (b *ClusterBroker) DeclareQueueWithCounts(name string, durable, autoDelete,
 	if err != nil {
 		return nil, 0, 0, fmt.Errorf("%w: %w", broker.ErrInvalidQueueArgument, err)
 	}
-	spec := clusterqueue.QueueSpec{Durable: durable, Arguments: encoded, DeadLetter: deadLetter}
+	spec := clusterqueue.QueueSpec{
+		Durable:    durable,
+		AutoDelete: autoDelete,
+		Exclusive:  exclusive,
+		Arguments:  encoded,
+		DeadLetter: deadLetter,
+	}
 	if policy != nil {
 		ps := &clusterqueue.QueuePolicySpec{}
 		if policy.HasMessageTTL {
@@ -377,22 +394,107 @@ func (b *ClusterBroker) DeclareQueueWithCounts(name string, durable, autoDelete,
 	ctx, cancel := clusterContext()
 	defer cancel()
 	reply, err := b.queue(ctx, clusterqueue.QueueCommand{
-		Kind: clusterqueue.DeclareQueue, Queue: name, QueueSpec: spec, NowUnixNS: time.Now().UnixNano(),
+		Kind: clusterqueue.DeclareQueue, Queue: name, Owner: owner, QueueSpec: spec, NowUnixNS: time.Now().UnixNano(),
 	})
 	if err != nil {
 		return nil, 0, 0, clusterQueueError(name, err)
 	}
 	queue, err := queueFromClusterInfo(reply.Queue)
+	if err == nil && exclusive && owner != "" {
+		queue.OwnerConnID = owner
+		b.recordExclusiveQueue(owner, name, reply.Queue.Incarnation)
+	}
 	return queue, clusterCount(reply.Queue.Ready), clusterCount(reply.Queue.Consumers), err
 }
 
+func (b *ClusterBroker) recordExclusiveQueue(owner, name string, incarnation clusterqueue.QueueID) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.exclusiveQueues == nil {
+		b.exclusiveQueues = make(map[string]map[string]clusterqueue.QueueID)
+	}
+	owned := b.exclusiveQueues[owner]
+	if owned == nil {
+		owned = make(map[string]clusterqueue.QueueID)
+		b.exclusiveQueues[owner] = owned
+	}
+	owned[name] = incarnation
+}
+
+func (b *ClusterBroker) forgetExclusiveQueue(owner, name string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if owner != "" {
+		if owned := b.exclusiveQueues[owner]; owned != nil {
+			delete(owned, name)
+			if len(owned) == 0 {
+				delete(b.exclusiveQueues, owner)
+			}
+		}
+		return
+	}
+	for id, owned := range b.exclusiveQueues {
+		delete(owned, name)
+		if len(owned) == 0 {
+			delete(b.exclusiveQueues, id)
+		}
+	}
+}
+
+// GetQueuesOwnedByConnection returns the sorted names of exclusive queues
+// declared by connID on this gateway.
+func (b *ClusterBroker) GetQueuesOwnedByConnection(connID string) []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	owned := b.exclusiveQueues[connID]
+	if len(owned) == 0 {
+		return nil
+	}
+	return slices.Sorted(maps.Keys(owned))
+}
+
+// TakeExclusiveQueuesOwnedByConnection atomically removes and returns the
+// exclusive queues (name -> incarnation) declared by connID on this gateway.
+func (b *ClusterBroker) TakeExclusiveQueuesOwnedByConnection(connID string) map[string]clusterqueue.QueueID {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	owned := b.exclusiveQueues[connID]
+	if len(owned) == 0 {
+		return nil
+	}
+	delete(b.exclusiveQueues, connID)
+	return owned
+}
+
+// DeleteExclusiveQueueByIncarnation deletes a specific queue incarnation owned
+// by owner, returning deleted=false, err=nil if that incarnation is already gone.
+func (b *ClusterBroker) DeleteExclusiveQueueByIncarnation(name string, incarnation clusterqueue.QueueID, owner string) (bool, error) {
+	ctx, cancel := clusterContext()
+	defer cancel()
+	_, err := b.queue(ctx, clusterqueue.QueueCommand{
+		Kind: clusterqueue.DeleteQueue, Queue: name, Incarnation: incarnation, Owner: owner,
+	})
+	if errors.Is(err, clusterqueue.ErrQueueNotFound) || errors.Is(err, clusterqueue.ErrQueueIncarnation) {
+		return false, nil
+	}
+	if err != nil {
+		return false, clusterQueueError(name, err)
+	}
+	b.depth.forget(name)
+	return true, nil
+}
+
 func (b *ClusterBroker) QueueDeclarePassiveWithCounts(name string) (*protocol.Queue, uint32, uint32, error) {
+	return b.QueueDeclarePassiveWithOwner(name, "")
+}
+
+func (b *ClusterBroker) QueueDeclarePassiveWithOwner(name, owner string) (*protocol.Queue, uint32, uint32, error) {
 	if name == "" {
 		return nil, 0, 0, broker.QueueNotFoundError(name)
 	}
 	ctx, cancel := clusterContext()
 	defer cancel()
-	info, err := b.describe(ctx, name)
+	info, err := b.describeAs(ctx, name, owner)
 	if err != nil {
 		return nil, 0, 0, clusterQueueError(name, err)
 	}
@@ -401,30 +503,44 @@ func (b *ClusterBroker) QueueDeclarePassiveWithCounts(name string) (*protocol.Qu
 }
 
 func (b *ClusterBroker) DeleteQueue(name string, ifUnused, ifEmpty bool) (int, error) {
+	return b.DeleteQueueWithOwner(name, ifUnused, ifEmpty, "")
+}
+
+func (b *ClusterBroker) DeleteQueueWithOwner(name string, ifUnused, ifEmpty bool, owner string) (int, error) {
 	ctx, cancel := clusterContext()
 	defer cancel()
-	info, err := b.describe(ctx, name)
+	info, err := b.describeAs(ctx, name, owner)
 	if errors.Is(err, clusterqueue.ErrQueueNotFound) {
+		b.forgetExclusiveQueue(owner, name)
 		return 0, nil
 	}
 	if err != nil {
-		return 0, err
+		return 0, clusterQueueError(name, err)
 	}
 	reply, err := b.queue(ctx, clusterqueue.QueueCommand{
-		Kind: clusterqueue.DeleteQueue, Queue: name, Incarnation: info.Incarnation, IfEmpty: ifEmpty, IfUnused: ifUnused,
+		Kind: clusterqueue.DeleteQueue, Queue: name, Incarnation: info.Incarnation, Owner: owner, IfEmpty: ifEmpty, IfUnused: ifUnused,
 	})
-	b.depth.forget(name)
+	if err == nil {
+		b.depth.forget(name)
+		b.forgetExclusiveQueue(owner, name)
+	}
 	return int(clusterCount(reply.Count)), clusterQueueError(name, err)
 }
 
 func (b *ClusterBroker) PurgeQueue(name string) (int, error) {
+	return b.PurgeQueueWithOwner(name, "")
+}
+
+func (b *ClusterBroker) PurgeQueueWithOwner(name, owner string) (int, error) {
 	ctx, cancel := clusterContext()
 	defer cancel()
-	info, err := b.describe(ctx, name)
+	info, err := b.describeAs(ctx, name, owner)
 	if err != nil {
 		return 0, clusterQueueError(name, err)
 	}
-	result, err := b.queue(ctx, clusterqueue.QueueCommand{Kind: clusterqueue.PurgeQueue, Queue: name, Incarnation: info.Incarnation})
+	result, err := b.queue(ctx, clusterqueue.QueueCommand{
+		Kind: clusterqueue.PurgeQueue, Queue: name, Incarnation: info.Incarnation, Owner: owner,
+	})
 	return int(clusterCount(result.Count)), clusterQueueError(name, err)
 }
 

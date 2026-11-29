@@ -89,7 +89,7 @@ func EncodeDeadLetterCopy(queue string, incarnation QueueID, source, deadLetter 
 	}
 	command := QueueCommand{
 		Kind: PublishDeadLetter, Queue: queue, Incarnation: incarnation, DeadLetterMove: deadLetter,
-		Body: record.Body, packedVersion: record.packedVersion(), CommandDedup: &CommandDedup{CopySource: source},
+		Body: record.Body, wireFlags: record.packedVersion(), CommandDedup: &CommandDedup{CopySource: source},
 	}
 	return encodeCommand(command, record.Prefix)
 }

@@ -115,7 +115,7 @@ func (s *Server) handleQueueDeclare(conn *protocol.Connection, channelID uint16,
 	var queue *protocol.Queue
 	var msgCount, consumerCount uint32
 	if distributed, ok := s.Broker.(*ClusterBroker); ok {
-		queue, msgCount, consumerCount, err = distributed.DeclareQueueWithCounts(queueName, declareMethod.Durable, declareMethod.AutoDelete, declareMethod.Exclusive, declareMethod.Arguments)
+		queue, msgCount, consumerCount, err = distributed.DeclareQueueWithOwner(queueName, declareMethod.Durable, declareMethod.AutoDelete, declareMethod.Exclusive, declareMethod.Arguments, conn.ID)
 	} else {
 		queue, err = s.Broker.DeclareQueue(queueName, declareMethod.Durable, declareMethod.AutoDelete, declareMethod.Exclusive, declareMethod.Arguments)
 	}
@@ -202,7 +202,7 @@ func (s *Server) handleQueueDeclarePassive(conn *protocol.Connection, channelID 
 	if ok {
 		queue, err = sb.broker.QueueDeclarePassive(name)
 	} else if distributed, ok := s.Broker.(*ClusterBroker); ok {
-		queue, msgCount, consumerCount, err = distributed.QueueDeclarePassiveWithCounts(name)
+		queue, msgCount, consumerCount, err = distributed.QueueDeclarePassiveWithOwner(name, conn.ID)
 	} else {
 		queue = s.Broker.GetQueues()[name]
 		if queue == nil {
@@ -414,7 +414,12 @@ func (s *Server) handleQueuePurge(conn *protocol.Connection, channelID uint16, p
 		}
 	}
 
-	count, err := s.Broker.PurgeQueue(queueName)
+	var count int
+	if distributed, ok := s.Broker.(*ClusterBroker); ok {
+		count, err = distributed.PurgeQueueWithOwner(queueName, conn.ID)
+	} else {
+		count, err = s.Broker.PurgeQueue(queueName)
+	}
 	if err != nil {
 		// A purge of a nonexistent queue is 404 via the shared
 		// mapping (the broker's closed-state path).
@@ -481,7 +486,12 @@ func (s *Server) handleQueueDelete(conn *protocol.Connection, channelID uint16, 
 		consumerIDs = sb.broker.GetQueueConsumerIDs(queueName)
 	}
 
-	count, err := s.Broker.DeleteQueue(queueName, deleteMethod.IfUnused, deleteMethod.IfEmpty)
+	var count int
+	if distributed, ok := s.Broker.(*ClusterBroker); ok {
+		count, err = distributed.DeleteQueueWithOwner(queueName, deleteMethod.IfUnused, deleteMethod.IfEmpty, conn.ID)
+	} else {
+		count, err = s.Broker.DeleteQueue(queueName, deleteMethod.IfUnused, deleteMethod.IfEmpty)
+	}
 	if err != nil {
 		// If-unused/if-empty refusals are 406 channel errors
 		// the connection stays alive.

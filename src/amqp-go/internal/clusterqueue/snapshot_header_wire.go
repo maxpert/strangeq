@@ -35,6 +35,8 @@ type queueHeader struct {
 	LastAssignedSession SessionID         `msg:"g,omitempty"`
 	Ready               uint64            `msg:"r,omitempty"`
 	LastActiveUnixNS    int64             `msg:"L,omitempty"`
+	HadConsumer         bool              `msg:"H,omitempty"`
+	ExclusiveOwner      string            `msg:"O,omitempty"`
 	Sessions            sessionHeaderList `msg:"x,omitzero"`
 	Flights             flightCountList   `msg:"f,omitzero"`
 }
@@ -45,6 +47,7 @@ type sessionHeader struct {
 	Prefetch         uint32          `msg:"p,omitempty"`
 	Consumer         bool            `msg:"c,omitempty"`
 	AutoAssign       bool            `msg:"a,omitempty"`
+	Exclusive        bool            `msg:"e,omitempty"`
 	AssignedThrough  AttemptID       `msg:"t,omitempty"`
 	RegisteredCredit uint32          `msg:"g,omitempty"`
 	Deadline         int64           `msg:"d,omitempty"`

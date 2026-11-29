@@ -206,6 +206,7 @@ var (
 	ErrEmpty            = errors.New("queue empty")
 	ErrUnknownAttempt   = errors.New("attempt is not outstanding for this session")
 	ErrMaxLength        = errors.New("queue max length exceeded")
+	ErrResourceLocked   = errors.New("resource locked")
 )
 
 var errorCodes = map[string]error{
@@ -217,7 +218,7 @@ var errorCodes = map[string]error{
 	"invalid-sequence": ErrInvalidSequence, "sequence-stale": ErrStaleSequence,
 	"sequence-gap": ErrSequenceGap, "sequence-conflict": ErrSequenceConflict, "ids-exhausted": ErrIDsExhausted,
 	"no-credit": ErrNoCredit, "empty": ErrEmpty, "unknown-attempt": ErrUnknownAttempt, "publish-order": ErrPublishOrder,
-	"max-length": ErrMaxLength,
+	"max-length": ErrMaxLength, "resource-locked": ErrResourceLocked,
 }
 
 var errorsToCode = func() map[error]string {
@@ -254,16 +255,21 @@ func encodeCommand(c QueueCommand, prefix []byte) ([]byte, error) {
 	return encodeCommandReserved(c, prefix, 0)
 }
 
+func (c QueueCommand) packedFlags() byte {
+	return c.wireFlags & (flagPacked | flagSmallPacked)
+}
+
+func (c QueueCommand) isHeaderDict() bool {
+	return c.wireFlags&flagHeaderDict != 0
+}
+
 func encodeCommandReserved(c QueueCommand, prefix []byte, reserved int) ([]byte, error) {
 	if len(prefix) > maxMessageBytes-len(c.Body) || !validCommandPayload(c) {
 		return nil, ErrInvalidCommand
 	}
-	flags := c.packedVersion
+	flags := c.wireFlags & (flagPacked | flagSmallPacked | flagHeaderDict)
 	if c.AutoAssign {
 		flags |= flagAutoAssign
-	}
-	if c.headerDict {
-		flags |= flagHeaderDict
 	}
 	frame, err := commandFrame(&c, flags, len(prefix)+len(c.Body), reserved)
 	if err != nil {
@@ -327,9 +333,8 @@ func decodeCommandInto(data []byte, c *QueueCommand) error {
 	}
 	c.Kind, c.Body = QueueCommandKind(kind), body
 	c.AutoAssign = flags&flagAutoAssign != 0
-	c.packedVersion = flags & (flagPacked | flagSmallPacked)
-	c.headerDict = flags&flagHeaderDict != 0
-	if c.packedVersion != 0 {
+	c.wireFlags = flags & (flagPacked | flagSmallPacked | flagHeaderDict)
+	if c.packedFlags() != 0 {
 		switch c.Kind {
 		case PublishMessage, PublishDeadLetter:
 			if !c.allowsPackedEnvelope(c.Body) {
@@ -398,7 +403,7 @@ func IsSmallPackedPublish(data []byte) bool {
 }
 
 func (c QueueCommand) allowsPackedEnvelope(body []byte) bool {
-	return len(body) != 0 && (body[0] != clusterpayload.SmallPackedEnvelope || c.packedVersion == flagSmallPacked)
+	return len(body) != 0 && (body[0] != clusterpayload.SmallPackedEnvelope || c.packedFlags() == flagSmallPacked)
 }
 
 // IsSettlementCommand recognizes the normal bodyless encoding for scheduling.
@@ -415,6 +420,12 @@ func InvalidCommandReply() []byte {
 
 func validCommandPayload(c QueueCommand) bool {
 	if !validPublisherFields(&c) {
+		return false
+	}
+	if len(c.Owner) > 128 {
+		return false
+	}
+	if c.Exclusive && (c.Kind != OpenQueueSession || !c.Consumer) {
 		return false
 	}
 	if c.Kind == MoveDeadLetterRefs {

@@ -48,15 +48,15 @@ type PublishTTL struct {
 // if its reply is lost. It can fence a named binding with Incarnation or use
 // zero to select the current queue with Queue at commit time.
 type QueueCommand struct {
-	// Kind is byte 1 of the frame. The next three are not in the metadata either. They sit in
-	// the padding after Kind, and Body at the end, so the struct stays in the 256-byte size
-	// class that the pointer to CommandDedup would otherwise push it out of. packedVersion
-	// holds the packed flag bits of the frame and headerDict its header-dictionary bit.
-	Kind          QueueCommandKind `msg:"-"`
-	AutoAssign    bool             `msg:"-"`
-	packedVersion byte             `msg:"-"`
-	headerDict    bool             `msg:"-"`
-	logicalSize   uint32           `msg:"-"`
+	// Kind is byte 1 of the frame. AutoAssign and wireFlags are not in the metadata either.
+	// They sit in the padding after Kind, along with Exclusive and Body at the end, so the
+	// struct stays in the 256-byte size class that the pointer to CommandDedup would otherwise
+	// push it out of. wireFlags holds the frame's packed and header-dictionary flag bits.
+	Kind        QueueCommandKind `msg:"-"`
+	AutoAssign  bool             `msg:"-"`
+	wireFlags   byte             `msg:"-"`
+	Exclusive   bool             `msg:"X,omitempty"`
+	logicalSize uint32           `msg:"-"`
 
 	Queue       string           `msg:"q,omitempty"`
 	Incarnation QueueID          `msg:"i,omitempty"`

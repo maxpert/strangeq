@@ -20,12 +20,13 @@ func (h *refSnapshotHeader) wire() snapshotHeaderWire {
 		q := s.Queues[name]
 		qw := queueHeader{Name: name, ID: q.ID, Spec: q.Spec, LastSession: q.LastSession, LastMessage: q.LastMessage,
 			LastAttempt: q.LastAttempt, LastAssignedSession: q.LastAssignedSession, Ready: h.Queues[name].Ready,
-			LastActiveUnixNS: q.LastActiveUnixNS}
+			LastActiveUnixNS: q.LastActiveUnixNS, HadConsumer: q.hadConsumer, ExclusiveOwner: q.exclusiveOwner}
 		for _, id := range slices.Sorted(maps.Keys(q.Sessions)) {
 			sess := q.Sessions[id]
 			sw := sessionHeader{ID: id, Owner: sess.Owner, Prefetch: sess.Prefetch, Consumer: sess.Consumer,
-				AutoAssign: sess.AutoAssign, AssignedThrough: sess.AssignedThrough, RegisteredCredit: sess.RegisteredCredit,
-				Deadline: sess.Deadline, Sequence: sess.Sequence, LastKey: wireKey(sess.LastKey), Last: wireOutcome(sess.Last)}
+				AutoAssign: sess.AutoAssign, Exclusive: sess.Exclusive, AssignedThrough: sess.AssignedThrough,
+				RegisteredCredit: sess.RegisteredCredit, Deadline: sess.Deadline, Sequence: sess.Sequence,
+				LastKey: wireKey(sess.LastKey), Last: wireOutcome(sess.Last)}
 			for _, e := range sess.Ring {
 				sw.Ring = append(sw.Ring, wireRingEntry{Seq: e.Seq, Key: wireKey(e.Key), Last: wireOutcome(e.Last)})
 			}
@@ -64,7 +65,8 @@ func (w *snapshotHeaderWire) header() (refSnapshotHeader, error) {
 			return h, errHeaderOrder("queues")
 		}
 		q := &queueState{ID: qw.ID, Spec: qw.Spec, LastSession: qw.LastSession, LastMessage: qw.LastMessage,
-			LastAttempt: qw.LastAttempt, LastAssignedSession: qw.LastAssignedSession, LastActiveUnixNS: qw.LastActiveUnixNS}
+			LastAttempt: qw.LastAttempt, LastAssignedSession: qw.LastAssignedSession, LastActiveUnixNS: qw.LastActiveUnixNS,
+			hadConsumer: qw.HadConsumer, exclusiveOwner: qw.ExclusiveOwner}
 		if len(qw.Sessions) != 0 {
 			q.Sessions = make(map[SessionID]*sessionState, len(qw.Sessions))
 		}
@@ -74,8 +76,8 @@ func (w *snapshotHeaderWire) header() (refSnapshotHeader, error) {
 				return h, errHeaderOrder("sessions")
 			}
 			sess := &sessionState{Owner: sw.Owner, Prefetch: sw.Prefetch, Consumer: sw.Consumer, AutoAssign: sw.AutoAssign,
-				AssignedThrough: sw.AssignedThrough, RegisteredCredit: sw.RegisteredCredit, Deadline: sw.Deadline,
-				Sequence: sw.Sequence, LastKey: commandKey(sw.LastKey), Last: outcome(sw.Last)}
+				Exclusive: sw.Exclusive, AssignedThrough: sw.AssignedThrough, RegisteredCredit: sw.RegisteredCredit,
+				Deadline: sw.Deadline, Sequence: sw.Sequence, LastKey: commandKey(sw.LastKey), Last: outcome(sw.Last)}
 			for _, e := range sw.Ring {
 				sess.Ring = append(sess.Ring, ringEntry{Seq: e.Seq, Key: commandKey(e.Key), Last: outcome(e.Last)})
 			}

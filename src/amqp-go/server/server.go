@@ -652,17 +652,30 @@ func (s *Server) cleanupConnection(connection *protocol.Connection) {
 
 	if s.Broker != nil {
 		if sb, ok := s.Broker.(*StorageBrokerAdapter); ok {
-			ownedQueues := sb.broker.GetQueuesOwnedByConnection(connection.ID)
-			for _, qName := range ownedQueues {
+			for _, qName := range sb.broker.GetQueuesOwnedByConnection(connection.ID) {
 				if _, err := s.Broker.DeleteQueue(qName, false, false); err != nil {
 					s.Log.Warn("Failed to delete exclusive queue on connection close",
 						zap.String("queue", qName),
 						zap.String("connection_id", connection.ID),
 						zap.Error(err))
 				} else {
-					// An exclusive/auto-delete queue reclaimed by connection
-					// teardown is a queue deletion and must move the counter,
-					// or amqp_queues_deleted_total under-reports.
+					if s.MetricsCollector != nil {
+						s.MetricsCollector.RecordQueueDeleted()
+					}
+					s.Log.Debug("Deleted exclusive queue on connection close",
+						zap.String("queue", qName),
+						zap.String("connection_id", connection.ID))
+				}
+			}
+		} else if clustered {
+			for qName, inc := range distributed.TakeExclusiveQueuesOwnedByConnection(connection.ID) {
+				deleted, err := distributed.DeleteExclusiveQueueByIncarnation(qName, inc, connection.ID)
+				if err != nil {
+					s.Log.Warn("Failed to delete exclusive queue on connection close",
+						zap.String("queue", qName),
+						zap.String("connection_id", connection.ID),
+						zap.Error(err))
+				} else if deleted {
 					if s.MetricsCollector != nil {
 						s.MetricsCollector.RecordQueueDeleted()
 					}

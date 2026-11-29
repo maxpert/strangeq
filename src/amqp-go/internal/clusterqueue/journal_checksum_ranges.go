@@ -13,7 +13,7 @@ func (*Machine) JournalBodyCRCRanges(data []byte) []clusterproposal.BodyRange {
 		return nil
 	}
 	c, err := DecodeCommand(data)
-	if err != nil || c.packedVersion != 0 {
+	if err != nil || c.packedFlags() != 0 {
 		return nil
 	}
 	offset := len(data) - len(c.Body)
@@ -29,7 +29,7 @@ func (*Machine) JournalBodyCRCRanges(data []byte) []clusterproposal.BodyRange {
 		var ranges []clusterproposal.BodyRange
 		body := c.Body
 		var dict *batchDict
-		if c.headerDict {
+		if c.isHeaderDict() {
 			// The dictionary section holds only headers, which carry no body range. A headed
 			// record is under minJournalBodyBytes in full, so it gets none either.
 			parsed, rest, _ := parseBatchDict(body)

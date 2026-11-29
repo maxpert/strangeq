@@ -235,7 +235,7 @@ func msgpMap(pairs ...any) []byte {
 // encodeCommandFrame is the frame of c around body with no validation, for tests that forge
 // frames the validators refuse.
 func encodeCommandFrame(c QueueCommand, body []byte) ([]byte, error) {
-	flags := c.packedVersion
+	flags := c.packedFlags()
 	if c.AutoAssign {
 		flags |= flagAutoAssign
 	}
@@ -248,7 +248,7 @@ func encodeCommandFrame(c QueueCommand, body []byte) ([]byte, error) {
 
 // encodeCommandFrameHeader is encodeCommandFrame up to the body, which the caller appends.
 func encodeCommandFrameHeader(c QueueCommand, bodySize int) ([]byte, error) {
-	flags := c.packedVersion
+	flags := c.packedFlags()
 	if c.AutoAssign {
 		flags |= flagAutoAssign
 	}

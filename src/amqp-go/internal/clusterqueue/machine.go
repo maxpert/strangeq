@@ -120,6 +120,9 @@ type queueState struct {
 	Sessions            map[SessionID]*sessionState
 	unacked             uint64
 	consumers           uint64
+	hadConsumer         bool
+	exclusiveConsumer   bool
+	exclusiveOwner      string
 	pushEligible        []SessionID
 }
 
@@ -128,6 +131,7 @@ type sessionState struct {
 	Prefetch         uint32
 	Consumer         bool
 	AutoAssign       bool
+	Exclusive        bool
 	AssignedThrough  AttemptID
 	RegisteredCredit uint32
 	Deadline         int64
@@ -335,6 +339,9 @@ func (m *Machine) apply(c QueueCommand, wantReply bool, origin journalBodyOrigin
 		return failure(ErrQueueNotFound)
 	}
 	if c.Kind == DescribeQueue {
+		if q.lockedFor(c.Owner) {
+			return failure(ErrResourceLocked)
+		}
 		if c.NowUnixNS > 0 {
 			m.expireHeadReady(q, c.NowUnixNS)
 		}
@@ -353,13 +360,16 @@ func (m *Machine) apply(c QueueCommand, wantReply bool, origin journalBodyOrigin
 	case DeleteQueue:
 		return m.delete(c, q)
 	case PurgeQueue:
+		if q.lockedFor(c.Owner) {
+			return failure(ErrResourceLocked)
+		}
 		return QueueResponse{Count: m.purge(q)}
 	case OpenQueueSession:
 		return m.open(c, q)
 	case ReleaseQueueSession, RenewQueueSession:
 		return m.updateLease(c, q)
 	case PublishBatch:
-		return m.withDepth(q, m.publishBatch(q, c.Body, origin, c.packedVersion != 0, c.headerDict, c.PublisherTag(), c.NowUnixNS, c.batchExpiresAtUnixMS()))
+		return m.withDepth(q, m.publishBatch(q, c.Body, origin, c.packedFlags() != 0, c.isHeaderDict(), c.PublisherTag(), c.NowUnixNS, c.batchExpiresAtUnixMS()))
 	case PublishDeadLetter:
 		return q.withConsumers(m.publishDeadLetter(c, q, origin))
 	case PublishDeadLetterBatch:
@@ -389,6 +399,10 @@ func (m *Machine) apply(c QueueCommand, wantReply bool, origin journalBodyOrigin
 	return m.operate(c, q, wantReply, origin)
 }
 
+func (q *queueState) lockedFor(owner string) bool {
+	return q.Spec.Exclusive && q.exclusiveOwner != "" && owner != "" && owner != q.exclusiveOwner
+}
+
 func (m *Machine) declare(c QueueCommand, q *queueState) QueueResponse {
 	spec := c.QueueSpec
 	if len(spec.Arguments) > maxArgumentsBytes {
@@ -401,6 +415,9 @@ func (m *Machine) declare(c QueueCommand, q *queueState) QueueResponse {
 		spec.Policy = nil
 	}
 	if q != nil {
+		if q.lockedFor(c.Owner) {
+			return failure(ErrResourceLocked)
+		}
 		if !sameQueueSpec(q.Spec, spec) {
 			return failure(ErrQueueMismatch)
 		}
@@ -414,7 +431,14 @@ func (m *Machine) declare(c QueueCommand, q *queueState) QueueResponse {
 		return failure(ErrIDsExhausted)
 	}
 	m.state.LastQueue++
-	q = &queueState{name: c.Queue, ID: m.state.LastQueue, Spec: spec, LastActiveUnixNS: c.NowUnixNS}
+	var exclusiveOwner string
+	if spec.Exclusive {
+		exclusiveOwner = c.Owner
+	}
+	q = &queueState{
+		name: c.Queue, ID: m.state.LastQueue, Spec: spec,
+		LastActiveUnixNS: c.NowUnixNS, exclusiveOwner: exclusiveOwner,
+	}
 	if m.state.Queues == nil {
 		m.state.Queues = make(map[string]*queueState)
 	}
@@ -450,12 +474,19 @@ func (q *queueState) info(name string) QueueInfo {
 }
 
 func (m *Machine) delete(c QueueCommand, q *queueState) QueueResponse {
+	if q.lockedFor(c.Owner) {
+		return failure(ErrResourceLocked)
+	}
 	if c.IfUnused && q.consumers != 0 {
 		return failure(ErrQueueInUse)
 	}
 	if c.IfEmpty && (len(q.Ready) != 0 || q.unacked != 0) {
 		return failure(ErrQueueNotEmpty)
 	}
+	return QueueResponse{Count: m.removeQueue(c.Queue, q)}
+}
+
+func (m *Machine) removeQueue(name string, q *queueState) uint64 {
 	count := m.purge(q) + q.unacked
 	// removeBody appends to the borrow outbox, so replicas must visit flights
 	// in the same order.
@@ -465,10 +496,10 @@ func (m *Machine) delete(c QueueCommand, q *queueState) QueueResponse {
 			m.removeBody(sess.Flights[attempt])
 		}
 	}
-	m.dropDeadLetters(c.Queue)
+	m.dropDeadLetters(name)
 	m.state.sessions -= uint64(len(q.Sessions))
-	delete(m.state.Queues, c.Queue)
-	return QueueResponse{Count: count}
+	delete(m.state.Queues, name)
+	return count
 }
 
 func (m *Machine) purge(q *queueState) uint64 {
@@ -483,8 +514,11 @@ func (m *Machine) purge(q *queueState) uint64 {
 }
 
 func (m *Machine) open(c QueueCommand, q *queueState) QueueResponse {
-	if c.Deadline <= 0 || c.Owner == "" || len(c.Owner) > 128 || (c.Consumer && c.Prefetch == 0) {
+	if c.Deadline <= 0 || c.Owner == "" || len(c.Owner) > 128 || (c.Consumer && c.Prefetch == 0) || (c.Exclusive && !c.Consumer) {
 		return failure(ErrInvalidCommand)
+	}
+	if q.lockedFor(c.Owner) {
+		return failure(ErrResourceLocked)
 	}
 	if c.Session == 0 {
 		return failure(ErrSessionOrder)
@@ -495,7 +529,7 @@ func (m *Machine) open(c QueueCommand, q *queueState) QueueResponse {
 			return failure(ErrSessionClosed)
 		}
 		if prior.Owner != c.Owner || prior.Prefetch != c.Prefetch || prior.Consumer != c.Consumer ||
-			prior.AutoAssign != c.AutoAssign {
+			prior.AutoAssign != c.AutoAssign || prior.Exclusive != c.Exclusive {
 			return failure(ErrSessionConflict)
 		}
 		q.touch(c.NowUnixNS)
@@ -503,6 +537,9 @@ func (m *Machine) open(c QueueCommand, q *queueState) QueueResponse {
 	}
 	if c.Session-q.LastSession != 1 {
 		return failure(ErrSessionOrder)
+	}
+	if c.Consumer && (q.exclusiveConsumer || (c.Exclusive && q.consumers > 0)) {
+		return failure(ErrResourceLocked)
 	}
 	if m.state.sessions >= maxSessions {
 		return failure(ErrCapacity)
@@ -512,13 +549,18 @@ func (m *Machine) open(c QueueCommand, q *queueState) QueueResponse {
 		q.Sessions = make(map[SessionID]*sessionState)
 	}
 	session := &sessionState{
-		Owner: c.Owner, Deadline: c.Deadline, Prefetch: c.Prefetch, Consumer: c.Consumer, AutoAssign: c.AutoAssign,
+		Owner: c.Owner, Deadline: c.Deadline, Prefetch: c.Prefetch, Consumer: c.Consumer,
+		AutoAssign: c.AutoAssign, Exclusive: c.Exclusive,
 	}
 	q.Sessions[c.Session] = session
 	q.LastSession = c.Session
 	m.state.sessions++
 	if c.Consumer {
 		q.consumers++
+		q.hadConsumer = true
+		if c.Exclusive {
+			q.exclusiveConsumer = true
+		}
 	}
 	if session.AutoAssign {
 		session.RegisteredCredit = c.Prefetch
@@ -555,6 +597,10 @@ func (m *Machine) updateLease(c QueueCommand, q *queueState) QueueResponse {
 	}
 	if c.Kind == ReleaseQueueSession {
 		m.release(q, c.Session, sess)
+		if q.Spec.AutoDelete && q.hadConsumer && q.consumers == 0 {
+			m.removeQueue(c.Queue, q)
+			return QueueResponse{}
+		}
 		if c.NowUnixNS > 0 {
 			q.touch(c.NowUnixNS)
 			m.expireHeadReady(q, c.NowUnixNS)
@@ -584,6 +630,9 @@ func (m *Machine) release(q *queueState, id SessionID, sess *sessionState) {
 	q.unacked -= uint64(len(sess.Flights))
 	if sess.Consumer {
 		q.consumers--
+		if sess.Exclusive {
+			q.exclusiveConsumer = false
+		}
 	}
 	delete(q.Sessions, id)
 	if len(q.Sessions) == 0 {
@@ -631,14 +680,16 @@ func (m *Machine) expire(cutoff int64) uint64 {
 				}
 			}
 		}
+		if q.Spec.AutoDelete && q.hadConsumer && q.consumers == 0 {
+			m.removeQueue(name, q)
+			continue
+		}
 		m.expireHeadReady(q, cutoff)
 		if expMS := q.Spec.queueExpiresMS(); expMS > 0 && len(q.Sessions) == 0 {
 			if q.LastActiveUnixNS == 0 {
 				q.LastActiveUnixNS = cutoff
 			} else if cutoff > q.LastActiveUnixNS && (cutoff-q.LastActiveUnixNS)/1_000_000 >= expMS {
-				m.purge(q)
-				m.dropDeadLetters(name)
-				delete(m.state.Queues, name)
+				m.removeQueue(name, q)
 				continue
 			}
 		}

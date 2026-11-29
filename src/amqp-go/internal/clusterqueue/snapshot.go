@@ -131,6 +131,9 @@ func (s *machineState) validateQueue(q *queueState) error {
 	if q.LastActiveUnixNS < 0 {
 		return errors.New("invalid queue activity timestamp in snapshot")
 	}
+	if len(q.exclusiveOwner) > 128 || (q.exclusiveOwner != "" && !q.Spec.Exclusive) {
+		return errors.New("invalid exclusive owner in snapshot")
+	}
 	messages := make(map[MessageID]bool, min(len(q.Ready), maxIndexedMessages))
 	attempts := make(map[AttemptID]bool)
 	for _, message := range q.Ready {
@@ -149,6 +152,15 @@ func (s *machineState) validateQueue(q *queueState) error {
 				return errors.New("snapshot consumer has no delivery credit")
 			}
 			q.consumers++
+			q.hadConsumer = true
+			if sess.Exclusive {
+				if q.exclusiveConsumer {
+					return errors.New("snapshot queue has multiple exclusive consumers")
+				}
+				q.exclusiveConsumer = true
+			}
+		} else if sess.Exclusive {
+			return errors.New("snapshot non-consumer session is exclusive")
 		}
 		if sess.AutoAssign {
 			if !sess.Consumer || sess.Prefetch > maxRegisteredConsumerCredit ||
@@ -180,6 +192,9 @@ func (s *machineState) validateQueue(q *queueState) error {
 			}
 			q.unacked++
 		}
+	}
+	if q.exclusiveConsumer && q.consumers > 1 {
+		return errors.New("snapshot queue has exclusive consumer alongside other consumers")
 	}
 	slices.Sort(q.pushEligible)
 	for id, exp := range q.expirations {

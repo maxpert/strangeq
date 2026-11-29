@@ -387,7 +387,7 @@ func dedupFor(tag PublishTag) *CommandDedup {
 // EncodeTaggedPublishCommand is EncodePublishCommand for a channel's enqueuer.
 func EncodeTaggedPublishCommand(queue string, incarnation QueueID, record PublishRecord, tag PublishTag) ([]byte, error) {
 	command := QueueCommand{Kind: PublishMessage, Queue: queue, Incarnation: incarnation, Body: record.Body,
-		packedVersion: record.packedVersion(), CommandDedup: dedupFor(tag),
+		wireFlags: record.packedVersion(), CommandDedup: dedupFor(tag),
 		NowUnixNS: record.NowUnixNS, PublishTTL: publishTTLFor(record.ExpiresAtUnixMS, nil)}
 	return encodeCommand(command, record.Prefix)
 }

@@ -198,7 +198,7 @@ func publishTTLFor(exp int64, batch []int64) *PublishTTL {
 // EncodeOwnedTaggedPublishCommand is EncodeOwnedPublishCommand for a channel's enqueuer.
 func EncodeOwnedTaggedPublishCommand(queue string, incarnation QueueID, record PublishRecord, tag PublishTag) (*clusterproposal.Owned, error) {
 	command := QueueCommand{Kind: PublishMessage, Queue: queue, Incarnation: incarnation, Body: record.Body,
-		packedVersion: record.packedVersion(), CommandDedup: dedupFor(tag),
+		wireFlags: record.packedVersion(), CommandDedup: dedupFor(tag),
 		NowUnixNS: record.NowUnixNS, PublishTTL: publishTTLFor(record.ExpiresAtUnixMS, nil)}
 	frame, err := encodeCommandReserved(command, record.Prefix, clusterproposal.PrefixBytes)
 	if err != nil {
@@ -212,7 +212,7 @@ func EncodeOwnedTaggedPublishCommand(queue string, incarnation QueueID, record P
 func EncodeDeadLetterPublish(queue string, incarnation QueueID, move uint64, record PublishRecord) ([]byte, error) {
 	command := QueueCommand{
 		Kind: PublishDeadLetter, Queue: queue, Incarnation: incarnation, DeadLetterMove: move,
-		Body: record.Body, packedVersion: record.packedVersion(),
+		Body: record.Body, wireFlags: record.packedVersion(),
 	}
 	return encodeCommand(command, record.Prefix)
 }
@@ -335,7 +335,7 @@ func validPublishBatchCommand(c QueueCommand) bool {
 	logicalBatch := 0
 	body := c.Body
 	var dict *batchDict
-	if c.headerDict {
+	if c.isHeaderDict() {
 		parsed, rest, ok := parseBatchDict(body)
 		if !ok {
 			return false
@@ -364,7 +364,7 @@ func validPublishBatchCommand(c QueueCommand) bool {
 			}
 			logicalBatch += publishBatchLengthBytes + logical
 		}
-		if c.packedVersion != 0 {
+		if c.packedFlags() != 0 {
 			record := body[publishBatchLengthBytes:end]
 			if !c.allowsPackedEnvelope(record) {
 				return false

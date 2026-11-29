@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math/bits"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/maxpert/amqp-go/broker"
+	"github.com/maxpert/amqp-go/interfaces"
 	"github.com/maxpert/amqp-go/internal/cluster"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/protocol"
@@ -445,12 +447,27 @@ func (p *clusterPublishBurst) routeBurst(start int) burstRoute {
 	if err != nil {
 		return burstRoute{kind: routeFailed, err: err}
 	}
-	if reply.Exchange.Type == "headers" && !reply.Exchange.Internal {
+	if reply.Exchange.Internal {
+		return burstRoute{kind: routeFailed, err: broker.ErrExchangeInternal}
+	}
+	if reply.Exchange.Type == "headers" {
 		return burstRoute{kind: routeSingles}
 	}
-	targets, err := routeClusterExchange(reply.Exchange, first.RoutingKey, first.Headers)
-	if err != nil {
-		return burstRoute{kind: routeFailed, err: err}
+	var targets []clusterTarget
+	if len(reply.Exchange.ExchangeBindings) == 0 && alternateExchangeName(reply.Exchange.Arguments) == "" {
+		targets, err = routeClusterExchange(reply.Exchange, first.RoutingKey, first.Headers)
+		if err != nil {
+			return burstRoute{kind: routeFailed, err: err}
+		}
+	} else {
+		var perMessage bool
+		targets, perMessage, err = p.routeClusterBurstExchange(routeCtx, reply.Exchange, first.RoutingKey, first.Headers)
+		if err != nil {
+			return burstRoute{kind: routeFailed, err: err}
+		}
+		if perMessage {
+			return burstRoute{kind: routeSingles}
+		}
 	}
 	switch len(targets) {
 	case 0:
@@ -459,6 +476,110 @@ func (p *clusterPublishBurst) routeBurst(start int) burstRoute {
 		return burstRoute{kind: routeOne, target: targets[0]}
 	}
 	return burstRoute{kind: routeFanout, targets: targets}
+}
+
+// routeClusterBurstExchange resolves exchange-to-exchange bindings and
+// alternate-exchange fallback from an already-described entry exchange,
+// matching ClusterBroker.route. It reports perMessage=true if routing reaches a
+// headers exchange so the burst falls back to per-message routing.
+func (p *clusterPublishBurst) routeClusterBurstExchange(
+	ctx context.Context,
+	entry clusterExchange,
+	key string,
+	headers map[string]interface{},
+) ([]clusterTarget, bool, error) {
+	visited := make(map[string]struct{})
+	seen := make(map[clusterTarget]struct{})
+	targets := make([]clusterTarget, 0)
+	perMessage, err := p.collectBurstTargets(ctx, entry, key, headers, visited, seen, &targets)
+	if err != nil || perMessage {
+		return nil, perMessage, err
+	}
+	cur := entry
+	for len(targets) == 0 {
+		ae := alternateExchangeName(cur.Arguments)
+		if ae == "" {
+			break
+		}
+		if _, already := visited[ae]; already {
+			break
+		}
+		aeReply, err := p.broker.exchange(ctx, ae, clusterExchangeCommand{Kind: exchangeDescribe})
+		if errors.Is(err, interfaces.ErrExchangeNotFound) {
+			break
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		if aeReply.Exchange.Type == "headers" {
+			return nil, true, nil
+		}
+		perMessage, err := p.collectBurstTargets(ctx, aeReply.Exchange, key, headers, visited, seen, &targets)
+		if err != nil || perMessage {
+			return nil, perMessage, err
+		}
+		cur = aeReply.Exchange
+	}
+	return targets, false, nil
+}
+
+func (p *clusterPublishBurst) collectBurstTargets(
+	ctx context.Context,
+	ex clusterExchange,
+	key string,
+	headers map[string]interface{},
+	visited map[string]struct{},
+	seen map[clusterTarget]struct{},
+	targets *[]clusterTarget,
+) (bool, error) {
+	if _, ok := visited[ex.Name]; ok {
+		return false, nil
+	}
+	visited[ex.Name] = struct{}{}
+
+	for _, binding := range ex.Bindings {
+		match, err := matchClusterBinding(ex.Type, binding.Key, binding.Arguments, key, headers)
+		if err != nil {
+			return false, err
+		}
+		if _, ok := seen[binding.Target]; match && !ok {
+			seen[binding.Target] = struct{}{}
+			*targets = append(*targets, binding.Target)
+		}
+	}
+
+	var staleEx []clusterTarget
+	for _, eb := range ex.ExchangeBindings {
+		match, err := matchClusterBinding(ex.Type, eb.Key, eb.Arguments, key, headers)
+		if err != nil {
+			return false, err
+		}
+		if !match {
+			continue
+		}
+		if _, ok := visited[eb.Destination]; ok {
+			continue
+		}
+		destReply, err := p.broker.exchange(ctx, eb.Destination, clusterExchangeCommand{Kind: exchangeDescribe})
+		if errors.Is(err, interfaces.ErrExchangeNotFound) {
+			staleEx = append(staleEx, clusterTarget{Queue: eb.Destination, Incarnation: 1})
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if destReply.Exchange.Type == "headers" {
+			return true, nil
+		}
+		perMessage, err := p.collectBurstTargets(ctx, destReply.Exchange, key, headers, visited, seen, targets)
+		if err != nil || perMessage {
+			return perMessage, err
+		}
+	}
+	if len(staleEx) > 0 {
+		_, _ = p.broker.exchange(ctx, ex.Name, clusterExchangeCommand{Kind: exchangePruneEx, Prune: staleEx})
+	}
+	return false, nil
 }
 
 // submitRemaining makes one attempt for items[start:]. It reports how many
@@ -575,7 +696,7 @@ func (p *clusterPublishBurst) targetOutcome(target clusterTarget, key string, pr
 	outcome := result.Err()
 	switch {
 	case outcome == nil && result.Count == uint64(n):
-	case (errors.Is(outcome, clusterqueue.ErrCapacity) || errors.Is(outcome, clusterqueue.ErrIDsExhausted)) && result.Count < uint64(n):
+	case (errors.Is(outcome, clusterqueue.ErrCapacity) || errors.Is(outcome, clusterqueue.ErrIDsExhausted) || errors.Is(outcome, clusterqueue.ErrMaxLength)) && result.Count < uint64(n):
 	case outcome != nil && result.Count == 0:
 	default:
 		p.broker.capacity.released(key, probe)
@@ -600,6 +721,8 @@ func (p *clusterPublishBurst) targetOutcome(target clusterTarget, key string, pr
 		// The batch's predecessor was not stored, so it marked nothing. The
 		// predecessor is settled first, so the batch goes again behind it.
 		res.retry = retryResolved
+	case errors.Is(outcome, clusterqueue.ErrMaxLength):
+		res.fail = broker.ErrMaxLengthExceeded
 	default:
 		res.fail = outcome
 	}

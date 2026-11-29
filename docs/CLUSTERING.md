@@ -278,8 +278,9 @@ its data.
 
 What works on the Raft journal, single node or cluster:
 
-- Durable and non-durable queues, publish, `basic.get`, consume, ack, nack, reject and
-  requeue, in the default virtual host `/`.
+- Durable, non-durable, exclusive, auto-delete and server-named queues, exclusive
+  consumers, publish, `basic.get`, consume, ack, nack, reject and requeue, in the
+  default virtual host `/`.
 - Direct, fanout, topic and headers exchanges.
 - Publisher confirms, `mandatory` returns, `basic.qos` prefetch.
 - [At-least-once dead-lettering](DEAD_LETTERING.md#raft-journal-and-clusters) from
@@ -290,8 +291,6 @@ What works on the Raft journal, single node or cluster:
 Refused on the Raft journal (the standalone engine supports them):
 
 - Transactions (`tx.select` gets `540 NOT_IMPLEMENTED`).
-- Exclusive and auto-delete queues, and exclusive consumers. Server-named queues work
-  but aren't cleaned up when the connection closes.
 - Message TTL (`x-message-ttl`, per-message `expiration`), queue expiry (`x-expires`),
   and length limits (`x-max-length`, `x-max-length-bytes`).
 - At-most-once dead-lettering. Only `x-dead-letter-strategy=at-least-once` with
