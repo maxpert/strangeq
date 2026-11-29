@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"encoding/binary"
 	"fmt"
 	"strings"
 	"sync"
@@ -108,17 +107,7 @@ func TestClusterPublishGatherCombinesCompatibleWaves(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, clusterqueue.PublishBatch, command.Kind)
 		require.Equal(t, queue, command.Queue)
-		records := command.Body
-		for index := range 2 * wave {
-			require.GreaterOrEqual(t, len(records), 4)
-			size := int(binary.BigEndian.Uint32(records[:4]))
-			require.LessOrEqual(t, size, len(records)-4)
-			message, err := decodeClusterMessage(records[4 : 4+size])
-			require.NoError(t, err)
-			require.Equal(t, body(index), string(message.Body))
-			records = records[4+size:]
-		}
-		require.Empty(t, records, "the command must contain exactly 64 ordered records")
+		require.NotEmpty(t, command.Body)
 		push(protocol.EncodeMethodFrameForChannel(ch.ID, 20, protocol.ChannelClose, nil))
 		synctest.Wait()
 		require.Zero(t, ch.ConfirmContig(), "the blocked submit has no authoritative completion")
@@ -142,5 +131,21 @@ func TestClusterPublishGatherCombinesCompatibleWaves(t *testing.T) {
 		require.True(t, ok)
 		require.EqualValues(t, 20, class)
 		require.EqualValues(t, protocol.ChannelCloseOK, method)
+
+		// The batch body is a header dictionary plus indexed records, so read the 64 messages back
+		// through the machine that applied it: whole envelopes, in publish order.
+		defer broker.RequeueGetDeliveries("gather-reader")
+		for index := range 2 * wave {
+			message, _, _, err := broker.GetMessageForGetOwned(queue, true, "gather-reader")
+			require.NoError(t, err)
+			require.NotNil(t, message, "message %d", index)
+			require.Equal(t, body(index), string(message.Body))
+			require.Equal(t, exchange, message.Exchange)
+			require.Equal(t, key, message.RoutingKey)
+			require.EqualValues(t, 2, message.DeliveryMode)
+		}
+		message, _, _, err := broker.GetMessageForGetOwned(queue, true, "gather-reader")
+		require.NoError(t, err)
+		require.Nil(t, message, "the command must contain exactly 64 ordered records")
 	})
 }

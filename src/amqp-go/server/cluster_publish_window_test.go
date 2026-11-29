@@ -15,7 +15,7 @@ import (
 // so what they see is what a connection does while its batches are in flight.
 
 func TestPublishWindowKeepsBatchesInFlight(t *testing.T) {
-	w := newWindowRig(t, 5, nil)
+	w := newWindowRig(t, nil)
 	w.wf.holdCommits()
 	w.start()
 
@@ -48,7 +48,7 @@ func TestPublishWindowKeepsBatchesInFlight(t *testing.T) {
 // Sixteen full batches from one connection ride one commit: the journal sees
 // 1,024 entries behind a single sync.
 func TestPublishWindowFillsOneSyncWithSixteenFullBatches(t *testing.T) {
-	w := newWindowRig(t, 5, nil)
+	w := newWindowRig(t, nil)
 	w.wf.holdCommits()
 	w.start()
 
@@ -72,7 +72,7 @@ func TestPublishWindowFillsOneSyncWithSixteenFullBatches(t *testing.T) {
 // A batch refused for room while later batches are already in the log must not
 // let them overtake it: they name it as their predecessor and are refused too.
 func TestPublishWindowCapacityRefusalKeepsQueueOrder(t *testing.T) {
-	w := newWindowRig(t, 5, nil)
+	w := newWindowRig(t, nil)
 	full := fullShardReply(t)
 	w.wf.reply = func(call int, _ []byte) ([]byte, bool) { return full, call == 1 }
 	w.wf.holdCommits()
@@ -104,7 +104,7 @@ func TestPublishWindowCapacityRefusalKeepsQueueOrder(t *testing.T) {
 func TestPublishWindowCrashStoresEveryMessageOnce(t *testing.T) {
 	for _, applied := range []int{0, 1, 2, 4} {
 		t.Run(string(rune('0'+applied))+" applied", func(t *testing.T) {
-			w := newWindowRig(t, 5, nil)
+			w := newWindowRig(t, nil)
 			w.wf.holdCommits()
 			w.start()
 
@@ -127,16 +127,12 @@ func TestPublishWindowCrashStoresEveryMessageOnce(t *testing.T) {
 // basic.return for an unroutable message is on the wire before the confirm that
 // covers it, with a later batch of the same channel still in flight.
 func TestPublishWindowReturnPrecedesConfirm(t *testing.T) {
-	w := newWindowRig(t, 5, withCatalog)
+	w := newWindowRig(t, withCatalog)
 	require.NoError(t, w.b.DeclareExchange("x", "direct", true, false, false, nil))
 	require.NoError(t, w.b.BindQueue(w.queue, "x", "k", nil))
 
 	// The queue is gone by the time the first batch commits.
 	var empty clusterqueue.Machine
-	upgrade, err := clusterqueue.EncodeUpgradeMachine(5)
-	require.NoError(t, err)
-	_, err = empty.ApplyCommitted(upgrade, true)
-	require.NoError(t, err)
 	w.wf.reply = func(call int, data []byte) ([]byte, bool) {
 		if call != 1 {
 			return nil, false
@@ -184,7 +180,7 @@ func TestPublishWindowReturnPrecedesConfirm(t *testing.T) {
 
 // Closing the frame queue settles what is in flight before the processor ends.
 func TestPublishWindowCloseDrainsInFlightBatches(t *testing.T) {
-	w := newWindowRig(t, 5, nil)
+	w := newWindowRig(t, nil)
 	w.wf.holdCommits()
 	w.start()
 
@@ -212,7 +208,7 @@ func TestPublishWindowCloseDrainsInFlightBatches(t *testing.T) {
 
 // A channel method sees every earlier publish stored and confirmed.
 func TestPublishWindowChannelCloseWaitsForInFlightBatches(t *testing.T) {
-	w := newWindowRig(t, 5, nil)
+	w := newWindowRig(t, nil)
 	w.wf.holdCommits()
 	w.start()
 	w.sendBatch(1, "a", "b")
@@ -229,7 +225,7 @@ func TestPublishWindowChannelCloseWaitsForInFlightBatches(t *testing.T) {
 
 // A message that cannot join a batch is published behind the batches in flight.
 func TestPublishWindowSingleMessageStaysBehindBatches(t *testing.T) {
-	w := newWindowRig(t, 5, nil)
+	w := newWindowRig(t, nil)
 	w.wf.holdCommits()
 	w.start()
 	w.sendBatch(1, "a", "b")
@@ -245,7 +241,7 @@ func TestPublishWindowSingleMessageStaysBehindBatches(t *testing.T) {
 // A refusal before the log leaves nothing proposed. The window settles first,
 // so the batch that was refused is sent behind the one already in the log.
 func TestPublishWindowAcceptRefusalIsSentBehindEarlierBatches(t *testing.T) {
-	w := newWindowRig(t, 5, nil)
+	w := newWindowRig(t, nil)
 	w.wf.refuseAccept = func(call int) error {
 		if call == 2 {
 			return clusterraft.ErrBusy
@@ -270,7 +266,7 @@ func TestPublishWindowAcceptRefusalIsSentBehindEarlierBatches(t *testing.T) {
 // byte the window held is given back once its batches settle.
 func TestPublishWindowKeepsOneBatchWithoutJournalRoom(t *testing.T) {
 	var room atomic.Int64
-	w := newWindowRig(t, 5, func(wf *windowFake) ClusterSubmitter { return roomWindowFake{windowFake: wf, room: &room} })
+	w := newWindowRig(t, func(wf *windowFake) ClusterSubmitter { return roomWindowFake{windowFake: wf, room: &room} })
 	w.wf.holdCommits()
 	w.start()
 	first := numbered("a", 0, 2)
@@ -289,31 +285,4 @@ func TestPublishWindowKeepsOneBatchWithoutJournalRoom(t *testing.T) {
 	w.requireAcked(len(first) + len(rest))
 	require.Equal(t, append(first, rest...), w.drain(), "every message is stored once, in publish order")
 	require.Zero(t, w.b.windowBytes.Load(), "settled batches hold no room")
-}
-
-// Without machine version 5 a refusal could not hold later batches back, so
-// the connection keeps one batch in flight and never uses ordered submission.
-func TestPublishWindowIsOffBelowVersion5(t *testing.T) {
-	w := newWindowRig(t, 4, nil)
-	w.start()
-	for i := range 3 {
-		for _, body := range numbered("m", 2*i, 2*i+2) {
-			w.send("", w.queue, body, false)
-		}
-	}
-	w.requireAcked(6)
-	_, _, _, submits := w.wf.stats()
-	require.Zero(t, submits)
-	require.Equal(t, numbered("m", 0, 6), w.drain())
-}
-
-// The cluster node reads the machine version through the server's machine, which
-// wraps the queue machine.
-func TestClusterMachineReportsTheAppliedVersion(t *testing.T) {
-	m := NewClusterMachine()
-	require.Zero(t, m.MachineVersion())
-	upgrade, err := clusterqueue.EncodeUpgradeMachine(clusterqueue.MachineVersionPipelines)
-	require.NoError(t, err)
-	m.Apply(upgrade)
-	require.EqualValues(t, clusterqueue.MachineVersionPipelines, m.MachineVersion())
 }

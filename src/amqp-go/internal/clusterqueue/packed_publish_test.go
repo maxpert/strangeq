@@ -37,17 +37,15 @@ func TestPackedPublishKeepsLogicalQuotaAcrossRestore(t *testing.T) {
 
 	wire, err := EncodePublishCommand(queue, declared.Queue.Incarnation, compact)
 	require.NoError(t, err)
-	maxLegal := maxBodyBytes / logical
-	for i := 2; i < maxLegal; i++ {
-		require.NoError(t, m.applyCommand(wire, true, nil).Err())
-	}
-	require.ErrorIs(t, m.applyCommand(wire, true, nil).Err(), ErrCapacity)
-	image, err := m.Snapshot()
-	require.NoError(t, err)
+	image := mustSnapshot(t, &m)
 	var restored Machine
 	require.NoError(t, restored.Restore(image))
 	require.Equal(t, m.state.bodies, restored.state.bodies)
 	require.Equal(t, m.state.packingSavings, restored.state.packingSavings)
+
+	// Room for one more logical body: the packed wire is far smaller than that, but the quota counts logical bytes.
+	restored.state.bodies = restored.state.bodyCap() - uint64(logical)
+	require.NoError(t, restored.applyCommand(wire, true, nil).Err())
 	require.ErrorIs(t, restored.applyCommand(wire, true, nil).Err(), ErrCapacity)
 
 	broken := compact
@@ -67,7 +65,7 @@ func TestPackedPublishKeepsLogicalQuotaAcrossRestore(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidCommand)
 }
 
-func TestSmallPackedPublishUsesItsOwnCommandVersion(t *testing.T) {
+func TestSmallPackedPublishUsesItsOwnCommandFlag(t *testing.T) {
 	body := bytes.Repeat([]byte("ABCD"), 256)
 	packed, version := clusterpayload.PackSmall(body)
 	require.NotEmpty(t, packed)
@@ -90,17 +88,16 @@ func TestSmallPackedPublishUsesItsOwnCommandVersion(t *testing.T) {
 	require.NoError(t, applied.Err())
 	require.EqualValues(t, 2, applied.Count)
 	require.EqualValues(t, 2*(len(header)+len(body)), machine.state.bodies)
-	image, err := machine.Snapshot()
-	require.NoError(t, err)
+	image := mustSnapshot(t, &machine)
 	var restored Machine
 	require.NoError(t, restored.Restore(image))
 	require.Equal(t, machine.state.bodies, restored.state.bodies)
 	for _, command := range [][]byte{single, batch} {
-		require.NotEqual(t, byte(packedPublishVersion), command[0], "small bodies need a distinct command version")
+		require.EqualValues(t, flagSmallPacked, command[2], "small bodies need a distinct command flag")
 		_, err := DecodeCommand(command)
 		require.NoError(t, err)
-		command[0] = packedPublishVersion
+		command[2] = flagPacked
 		_, err = DecodeCommand(command)
-		require.ErrorIs(t, err, ErrInvalidCommand, "legacy packed commands must reject small envelopes")
+		require.ErrorIs(t, err, ErrInvalidCommand, "the plain packed flag must reject small envelopes")
 	}
 }

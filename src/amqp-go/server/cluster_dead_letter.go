@@ -228,8 +228,8 @@ type deadLetterCursor struct {
 	retryAfter uint64
 	retryAt    time.Time
 	// copyKeySkipUntil holds a destination queue off keyed copies after it
-	// refused one as a whole command, which a shard below machine version 4
-	// does. It is per queue because a non-durable queue refuses them too.
+	// refused one as a whole command, as a non-durable queue does. It is per
+	// queue because the refusal depends on the destination.
 	copyKeySkipUntil map[string]time.Time
 }
 
@@ -382,20 +382,16 @@ type deadLetterLendBatch struct {
 // deadLetterRound is what one advance learned about sending. Rounds run on one
 // goroutine, so it needs no lock.
 type deadLetterRound struct {
-	// refMoves is the shard's by-reference support, from the captured page.
-	refMoves     bool
-	copyKeys     bool
 	candidates   []deadLetterCandidate
 	byID         map[uint64]int
 	refFirst     bool
 	refSkipUntil time.Time
 	sends        int
 	pressure     int
-	// lends is the page's lend support. cursor holds the per-shard lend
-	// state, worker maps a destination to its shard, shard is the shard this
-	// round works for, and now is when the round began. armed reports that a
-	// refused copy opened a lend window that one of its messages can use.
-	lends  bool
+	// cursor holds the per-shard lend state, worker maps a destination to
+	// its shard, shard is the shard this round works for, and now is when the
+	// round began. armed reports that a refused copy opened a lend window that
+	// one of its messages can use.
 	cursor *deadLetterCursor
 	worker clusterLocalWorker
 	shard  uint64
@@ -436,9 +432,6 @@ func (r *deadLetterRound) index() map[uint64]int {
 // batch: its message isn't a borrowed source, and a borrowed envelope can name
 // its body.
 func (r *deadLetterRound) couldLend(batch deadLetterDestinationBatch) bool {
-	if !r.lends {
-		return false
-	}
 	byID := r.index()
 	for _, id := range batch.ids {
 		index, found := byID[id]
@@ -613,7 +606,7 @@ func (b *ClusterBroker) advanceClusterDeadLetter(ctx context.Context, worker clu
 			if err != nil {
 				break
 			}
-			if isLent || page.Lends && !borrowed[entry.ID] {
+			if isLent || !borrowed[entry.ID] {
 				// A lent destination takes no copy, even when the exchange no
 				// longer routes to it. Any other cross-shard destination lends
 				// while its shard's window is open, or while it is live and its
@@ -621,7 +614,7 @@ func (b *ClusterBroker) advanceClusterDeadLetter(ctx context.Context, worker clu
 				targetShard := worker.WorkShard(name)
 				held := cursor.lendSkipped(targetShard, now)
 				live := b.deadLetterLive.live(name, now) && !held
-				if page.Lends && !borrowed[entry.ID] && targetShard != shard && (isLent || cursor.lending(targetShard, now) || live) {
+				if !borrowed[entry.ID] && targetShard != shard && (isLent || cursor.lending(targetShard, now) || live) {
 					if held {
 						break
 					}
@@ -654,15 +647,9 @@ func (b *ClusterBroker) advanceClusterDeadLetter(ctx context.Context, worker clu
 			}
 			// A borrowed source has no body to share by reference or to lend.
 			if !borrowed[entry.ID] {
-				if page.RefMoves {
-					candidate.stored = entry.Body
-				}
-				if page.RefMoves || page.Lends {
-					candidate.header = header
-				}
-				if page.Lends {
-					candidate.source = &page.Entries[at]
-				}
+				candidate.stored = entry.Body
+				candidate.header = header
+				candidate.source = &page.Entries[at]
 			}
 			candidates = append(candidates, candidate)
 			break
@@ -701,8 +688,8 @@ func (b *ClusterBroker) advanceClusterDeadLetter(ctx context.Context, worker clu
 	lendBatches := groupClusterDeadLetterLends(candidates, applied)
 
 	round := deadLetterRound{
-		refMoves: page.RefMoves, copyKeys: page.CopyKeys, candidates: candidates, refSkipUntil: cursor.refSkipUntil,
-		lends: page.Lends, cursor: &cursor, worker: worker, shard: shard, now: now,
+		candidates: candidates, refSkipUntil: cursor.refSkipUntil,
+		cursor: &cursor, worker: worker, shard: shard, now: now,
 	}
 	anyAccepted := false
 	if len(batches) != 0 {
@@ -977,7 +964,7 @@ func (b *ClusterBroker) publishClusterDeadLetterBatch(ctx context.Context, worke
 	// into a live destination. Otherwise a moved message would pin its
 	// original extent while it sits in a parking lot.
 	sameShard := batch.moves[0].Move != 0
-	byRef := sameShard && round.refMoves && (round.refFirst || b.deadLetterLive.live(batch.target.Queue, round.now)) &&
+	byRef := sameShard && (round.refFirst || b.deadLetterLive.live(batch.target.Queue, round.now)) &&
 		time.Now().After(round.refSkipUntil)
 	if byRef {
 		return b.publishClusterDeadLetterRefs(ctx, worker, shard, batch, round)
@@ -985,7 +972,7 @@ func (b *ClusterBroker) publishClusterDeadLetterBatch(ctx context.Context, worke
 	// A cross-shard copy names its source when the source shard knows keys, so
 	// the destination drops a resend. Same-shard moves, kind 25 and kind 26
 	// never carry one.
-	keyed := !sameShard && round.copyKeys && !round.cursor.copyKeysSkipped(batch.target.Queue, round.now)
+	keyed := !sameShard && !round.cursor.copyKeysSkipped(batch.target.Queue, round.now)
 	single := len(batch.moves) == 1
 	command, err := encodeDeadLetterCopy(batch, shard, keyed)
 	if err != nil {
@@ -1022,15 +1009,14 @@ func (b *ClusterBroker) publishClusterDeadLetterBatch(ctx context.Context, worke
 		}
 	}
 	if keyed && copyKeysRefused(result) {
-		// The destination shard is still below machine version 4, or the queue
-		// can't take copies at all. Send it untagged copies for a while. The
-		// next round resends this batch.
+		// The queue can't take copies at all. Send it untagged copies for a
+		// while. The next round resends this batch.
 		round.cursor.skipCopyKeys(batch.target.Queue, time.Now())
 		b.deadLetterCopyFallbacks.Add(1)
 		return 0
 	}
 	if err != nil {
-		if !sameShard && round.lends && errors.Is(err, clusterraft.ErrQuotaPressure) {
+		if !sameShard && errors.Is(err, clusterraft.ErrQuotaPressure) {
 			// Only journal pressure justifies lending: from the next round the
 			// destination's shard takes borrowed envelopes in place of copies.
 			// The round skips the pressure backoff only if a lend can replace
@@ -1039,7 +1025,7 @@ func (b *ClusterBroker) publishClusterDeadLetterBatch(ctx context.Context, worke
 			round.armed = round.armed || !round.cursor.lending(targetShard, round.now) && round.couldLend(batch)
 			round.cursor.armLend(targetShard, time.Now())
 		}
-		if sameShard && errors.Is(err, clusterraft.ErrQuotaPressure) && round.refMoves && time.Now().After(round.refSkipUntil) {
+		if sameShard && errors.Is(err, clusterraft.ErrQuotaPressure) && time.Now().After(round.refSkipUntil) {
 			// Only journal pressure justifies by-reference: from here the
 			// rest of the page's same-shard batches skip the copy attempt.
 			round.refFirst = true

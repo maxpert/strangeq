@@ -400,9 +400,6 @@ func (n *Node) proposalTarget(id uint64, data []byte) (g *clusterraft.Group, ear
 	if leader != n.cfg.Peer.ID {
 		return nil, reply{code: redirect, leader: leader}
 	}
-	if refusal, refused := n.assignmentRefusal(g, id, data); refused {
-		return nil, refusal
-	}
 	return g, reply{}
 }
 
@@ -642,5 +639,6 @@ func (n *Node) Membership(_ context.Context, data []byte) ([]byte, error) {
 	if len(data) != 0 || !n.enrolled(n.view()) {
 		return nil, ErrUnavailable
 	}
-	return encode(n.view()), nil
+	wire := n.view().wire()
+	return encodeWire(&wire), nil
 }

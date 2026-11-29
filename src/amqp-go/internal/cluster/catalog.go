@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"github.com/maxpert/amqp-go/internal/clusterraft"
 	"maps"
@@ -13,20 +12,12 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+
+	"github.com/tinylib/msgp/msgp"
 )
 
 const catalogID = ^uint64(0)
 const replicaCount = 3
-
-type Peer struct {
-	ID      uint64
-	Address string
-}
-
-type placement struct {
-	Group, Index     uint64
-	Voters, Learners []uint64
-}
 
 type view struct {
 	Cluster       string
@@ -36,18 +27,6 @@ type view struct {
 	Catalog       placement
 	CatalogTarget []uint64
 	Nonces        map[uint64]string
-}
-
-type catalogCommand struct {
-	Join         *Peer
-	Nonce        string
-	Report       *placement
-	ActivateSeed *Peer `json:",omitempty"`
-}
-
-type catalogReply struct {
-	View  view
-	Error string
 }
 
 type catalog struct {
@@ -153,7 +132,69 @@ func rank(v view, group uint64) []uint64 {
 	}
 	return result
 }
-func encode(value any) []byte { data, _ := json.Marshal(value); return data }
+
+// wire converts a view to its encoded form, with the nonces sorted by node ID.
+func (v view) wire() viewWire {
+	w := viewWire{Cluster: v.Cluster, Shards: v.Shards, Epoch: v.Epoch, Nodes: v.Nodes, Placements: v.Placements,
+		Catalog: v.Catalog, CatalogTarget: v.CatalogTarget}
+	if len(v.Nonces) != 0 {
+		w.Nonces = make(nonceList, 0, len(v.Nonces))
+		for id, nonce := range v.Nonces {
+			w.Nonces = append(w.Nonces, nodeNonce{ID: id, Nonce: nonce})
+		}
+		slices.SortFunc(w.Nonces, func(a, b nodeNonce) int { return compareID(a.ID, b.ID) })
+	}
+	return w
+}
+
+func (w viewWire) view() view {
+	v := view{Cluster: w.Cluster, Shards: w.Shards, Epoch: w.Epoch, Nodes: w.Nodes, Placements: w.Placements,
+		Catalog: w.Catalog, CatalogTarget: w.CatalogTarget}
+	if len(w.Nonces) != 0 {
+		v.Nonces = make(map[uint64]string, len(w.Nonces))
+		for _, n := range w.Nonces {
+			v.Nonces[n.ID] = n.Nonce
+		}
+	}
+	return v
+}
+
+// encodeWire encodes a generated wire value. Encoding a wire type cannot fail.
+func encodeWire(m msgp.Marshaler) []byte {
+	data, err := m.MarshalMsg(nil)
+	if err != nil {
+		panic(err)
+	}
+	return data
+}
+
+// decodeWire decodes into a target the caller has just zeroed and refuses trailing bytes.
+func decodeWire(raw []byte, target msgp.Unmarshaler) error {
+	rest, err := target.UnmarshalMsg(raw)
+	if err != nil {
+		return err
+	}
+	if len(rest) != 0 {
+		return errTrailingBytes
+	}
+	return nil
+}
+
+var errTrailingBytes = errors.New("trailing bytes after wire value")
+
+func decodeView(raw []byte) (view, error) {
+	var w viewWire
+	if err := decodeWire(raw, &w); err != nil {
+		return view{}, err
+	}
+	return w.view(), nil
+}
+
+func decodeCatalogReply(raw []byte) (catalogReply, error) {
+	var reply catalogReply
+	err := decodeWire(raw, &reply)
+	return reply, err
+}
 
 func validNonce(s string) bool {
 	if len(s) != 32 {
@@ -165,11 +206,11 @@ func validNonce(s string) bool {
 
 func (c *catalog) Apply(raw []byte) []byte {
 	v := c.view()
-	reply := catalogReply{View: v}
+	reply := catalogReply{View: v.wire()}
 	var cmd catalogCommand
-	if json.Unmarshal(raw, &cmd) != nil {
+	if decodeWire(raw, &cmd) != nil {
 		reply.Error = "invalid catalog command"
-		return encode(reply)
+		return encodeWire(&reply)
 	}
 	changed := false
 	switch {
@@ -240,9 +281,9 @@ func (c *catalog) Apply(raw []byte) []byte {
 	if changed {
 		v.Epoch++
 		c.current.Store(&v)
-		reply.View = v
+		reply.View = v.wire()
 	}
-	return encode(reply)
+	return encodeWire(&reply)
 }
 
 func checkPlacement(v view, p placement) bool {
@@ -275,21 +316,21 @@ func desiredMembers(v view, id uint64) []uint64 {
 	return rank(v, id)
 }
 
-type catalogSnapshot struct {
-	Version uint16
-	View    view
-}
+const catalogSnapshotVersion = 2
 
-func (c *catalog) Snapshot() ([]byte, error) { return json.Marshal(catalogSnapshot{1, c.view()}) }
+func (c *catalog) Snapshot() ([]byte, error) {
+	return encodeWire(&catalogSnapshot{Version: catalogSnapshotVersion, View: c.view().wire()}), nil
+}
 func (c *catalog) Restore(data []byte) error {
 	var snap catalogSnapshot
-	if err := json.Unmarshal(data, &snap); err != nil {
+	if err := decodeWire(data, &snap); err != nil {
 		return err
 	}
-	if snap.Version != 1 || !c.valid(snap.View) {
+	v := snap.View.view()
+	if snap.Version != catalogSnapshotVersion || !c.valid(v) {
 		return errors.New("invalid catalog snapshot")
 	}
-	c.current.Store(&snap.View)
+	c.current.Store(&v)
 	return nil
 }
 func (c *catalog) valid(v view) bool {

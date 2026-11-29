@@ -1,7 +1,6 @@
 package clusterqueue
 
 import (
-	"encoding/json"
 	"slices"
 	"testing"
 
@@ -9,15 +8,10 @@ import (
 )
 
 func TestDecodeResponseClearsFieldsOnDecodeError(t *testing.T) {
-	wire, err := encodeFrame(struct {
-		Count uint64
-		Queue string
-	}{Count: 1, Queue: "invalid queue information"}, nil)
-	require.NoError(t, err)
+	wire := metaFrame(kindReply, 0, msgpMap("n", uint64(1), "q", "invalid queue information"), nil)
 
 	response, err := DecodeResponse(wire)
-	var fieldType *json.UnmarshalTypeError
-	require.ErrorAs(t, err, &fieldType)
+	require.ErrorIs(t, err, ErrInvalidCommand)
 	require.Equal(t, QueueResponse{}, response)
 }
 
@@ -75,15 +69,13 @@ func TestSettlementBatchReplaysOnlySuccessfulPrefixAfterRestore(t *testing.T) {
 	require.Zero(t, redelivered.Queue.Ready)
 }
 
-func TestSettlementBatchCodecBoundsAndLegacyAck(t *testing.T) {
-	legacyAck := []byte("\x01\x00\x00\x00\x65\x00\x00\x00\x00" +
-		`{"Kind":11,"Queue":"/integration","Incarnation":1,"Session":1,"Owner":"old","Sequence":2,"Attempt":1}`)
-	decoded, err := DecodeCommand(legacyAck)
+func TestSettlementBatchCodecBounds(t *testing.T) {
+	ack := QueueCommand{Kind: AckMessage, Queue: queueName, Incarnation: 1, Session: 1, Owner: "old", Sequence: 2, Attempt: 1}
+	encoded, err := EncodeCommand(ack)
 	require.NoError(t, err)
-	require.Equal(t, QueueCommand{Kind: AckMessage, Queue: queueName, Incarnation: 1, Session: 1, Owner: "old", Sequence: 2, Attempt: 1}, decoded)
-	encoded, err := EncodeCommand(decoded)
+	decoded, err := DecodeCommand(encoded)
 	require.NoError(t, err)
-	require.Equal(t, legacyAck, encoded)
+	require.Equal(t, ack, decoded)
 	require.True(t, IsSettlementCommand(encoded))
 
 	attempts := make([]AttemptID, MaxSettlementBatch)
@@ -120,7 +112,7 @@ func TestSettlementBatchCodecBoundsAndLegacyAck(t *testing.T) {
 			tc.edit(&command)
 			_, err := EncodeCommand(command)
 			require.ErrorIs(t, err, ErrInvalidCommand)
-			malformed, err := encodeFrame(command, command.Body)
+			malformed, err := encodeCommandFrame(command, command.Body)
 			require.NoError(t, err)
 			_, err = DecodeCommand(malformed)
 			require.ErrorIs(t, err, ErrInvalidCommand)

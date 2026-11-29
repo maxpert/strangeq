@@ -37,20 +37,17 @@ func claimBatchFixture(t *testing.T, prefetch uint32, bodies ...[]byte) (*Machin
 func claimBatchRequest(t *testing.T, session QueueCommand, limit, maxBytes uint32) []byte {
 	t.Helper()
 	session.Kind = claimBatchWireKind
-	wire, err := encodeFrame(struct {
-		QueueCommand
-		ClaimLimit uint32
-		ClaimBytes uint32
-	}{session, limit, maxBytes}, nil)
+	session.ClaimLimit, session.ClaimBytes = limit, maxBytes
+	wire, err := encodeCommandFrame(session, nil)
 	require.NoError(t, err)
 	return wire
 }
 
 func decodeClaimBatchFixture(t *testing.T, wire []byte) claimBatchFixtureResult {
 	t.Helper()
-	var result claimBatchFixtureResult
-	body, err := decodeFrame(wire, &result)
+	reply, body, err := decodeReplyFrame(wire)
 	require.NoError(t, err)
+	result := claimBatchFixtureResult{Queue: reply.Queue, Count: reply.Count, Code: reply.Code, DeliveryBatch: reply.DeliveryBatch}
 	if result.Code != "" {
 		require.Zero(t, result.Count)
 		require.Empty(t, body)
@@ -205,10 +202,9 @@ func TestClaimBatchCommandAndResponseCodec(t *testing.T) {
 	require.EqualValues(t, 2, response.Count)
 	require.Equal(t, []Delivery{{MessageID: 1, Attempt: 1, Body: body}, {MessageID: 2, Attempt: 2}}, response.Deliveries)
 
-	var metadata QueueResponse
-	records, err := decodeFrame(wire, &metadata)
+	metadata, records, err := decodeReplyFrame(wire)
 	require.NoError(t, err)
-	truncated, err := encodeFrame(metadata, records[:len(records)-1])
+	truncated, err := encodeReplyFrame(metadata, records[:len(records)-1])
 	require.NoError(t, err)
 	invalid, err := DecodeResponse(truncated)
 	require.ErrorIs(t, err, ErrInvalidCommand)

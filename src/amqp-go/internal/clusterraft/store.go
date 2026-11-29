@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"sync/atomic"
+	"time"
 
 	"go.etcd.io/raft/v3"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -38,13 +40,21 @@ func checkIdentity(value []byte, config Config) bool {
 	return true
 }
 
+// dirSyncCount and dirSyncNanos count every syncDirectory call in the process,
+// whichever journal made it.
+var dirSyncCount, dirSyncNanos atomic.Uint64
+
 func syncDirectory(path string) error {
 	dir, err := os.Open(path)
 	if err != nil {
 		return err
 	}
 	defer dir.Close()
-	return dir.Sync()
+	start := time.Now()
+	err = dir.Sync()
+	dirSyncCount.Add(1)
+	dirSyncNanos.Add(uint64(time.Since(start)))
+	return err
 }
 
 type entryWireMetadata struct {

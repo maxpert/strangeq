@@ -4,13 +4,11 @@ import (
 	"context"
 	"sync"
 	"sync/atomic"
-	"testing"
 	"time"
 
 	"github.com/maxpert/amqp-go/internal/cluster"
 	"github.com/maxpert/amqp-go/internal/clusterproposal"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
-	"github.com/stretchr/testify/require"
 )
 
 // orderedFate is what a leader does to one command proposed in order.
@@ -22,12 +20,10 @@ const (
 	fateDrop                         // never commits, the reply is lost
 )
 
-// windowRuntime is a runtime over the real queue machine, at a chosen machine
-// version, that accepts commands in order, applies them as it accepts them and
+// windowRuntime is a runtime over the real queue machine that accepts commands in order, applies them as it accepts them and
 // can hold their replies or lose some of them.
 type windowRuntime struct {
 	state   localClusterMachine
-	version uint32
 	latency time.Duration // each session command takes this long to commit
 
 	hold atomic.Pointer[holdGate] // set while the test holds session replies
@@ -46,19 +42,9 @@ type windowRuntime struct {
 	maxInflight atomic.Int32
 }
 
-// newWindowRuntime returns a runtime whose machine is upgraded to version.
-func newWindowRuntime(t *testing.T, version uint8) *windowRuntime {
-	t.Helper()
-	r := &windowRuntime{version: uint32(version)}
-	upgrade, err := clusterqueue.EncodeUpgradeMachine(version)
-	require.NoError(t, err)
-	_, err = r.state.machine.ApplyCommitted(upgrade, true)
-	require.NoError(t, err)
-	return r
-}
+func newWindowRuntime() *windowRuntime { return &windowRuntime{} }
 
 func (r *windowRuntime) AppliesAckAndClaim() bool { return true }
-func (r *windowRuntime) MachineVersion() uint32   { return r.version }
 
 func (r *windowRuntime) enter() {
 	n := r.inflight.Add(1)
@@ -171,13 +157,12 @@ func (r *windowRuntime) count(kinds ...clusterqueue.QueueCommandKind) int {
 	return n
 }
 
-// withoutOrder hides SubmitOrdered, like a runtime from before it.
+// withoutOrder hides SubmitOrdered, like a cluster that can't submit in order.
 func (r *windowRuntime) withoutOrder() ClusterSubmitter {
 	return struct {
 		ClusterSubmitter
 		clusterAckClaimCommand
-		clusterMachineVersion
-	}{clusterSubmitFunc(r.Submit), r, r}
+	}{clusterSubmitFunc(r.Submit), r}
 }
 
 // localProcessRuntime is the runtime on a lone process-durability node, which
@@ -193,13 +178,4 @@ func (r localProcessRuntime) SubmitOwned(ctx context.Context, queue string, comm
 	}
 	defer owned.Discard()
 	return r.Submit(ctx, queue, owned.Command())
-}
-
-// withoutVersion hides MachineVersion, so its value is unknown.
-func (r *windowRuntime) withoutVersion() ClusterSubmitter {
-	return struct {
-		ClusterSubmitter
-		clusterAckClaimCommand
-		clusterOrderedSubmitter
-	}{clusterSubmitFunc(r.Submit), r, r}
 }

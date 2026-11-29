@@ -68,8 +68,7 @@ func checkClusterBodyCompression(t *testing.T, submitter ClusterSubmitter, state
 	require.GreaterOrEqual(t, len(state.lastPublish), len(incompressible))
 	require.Less(t, len(state.lastPublish), len(incompressible)+1024)
 
-	snapshot, err := state.machine.Snapshot()
-	require.NoError(t, err)
+	snapshot := captureShardSnapshot(t, &state.machine)
 	restored := &compactClusterTestMachine{}
 	require.NoError(t, restored.machine.Restore(snapshot))
 	reader := NewClusterBroker(restored)

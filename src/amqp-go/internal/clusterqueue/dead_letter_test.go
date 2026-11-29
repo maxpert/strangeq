@@ -3,6 +3,7 @@ package clusterqueue
 import (
 	"bytes"
 	"encoding/binary"
+	"io"
 	"testing"
 
 	"github.com/maxpert/amqp-go/internal/clusterpayload"
@@ -119,16 +120,17 @@ func TestDeadLetterKeepsJournalBodyAndFanoutProgressThroughSnapshot(t *testing.T
 	require.EqualValues(t, 0, m.state.Queues[queueName].unacked)
 	require.Len(t, m.state.DeadLetters, 1)
 	require.Empty(t, m.state.DeadLetters[1].Message.Body)
-	require.NoError(t, apply(t, m, QueueCommand{Kind: DeleteQueue, Queue: queueName, Incarnation: session.Incarnation}).Err())
 
 	deadLetterUpdate(t, m, DeadLetterUpdate{ID: 1, Plan: []string{"first", "second"}})
 	deadLetterUpdate(t, m, DeadLetterUpdate{ID: 1, Completed: "first"})
 	deadLetterUpdate(t, m, DeadLetterUpdate{ID: 1, Plan: []string{"first", "third"}})
-	checkpoint := m.CloneForSnapshot()
-	require.NoError(t, m.Restore(mustSnapshot(t, &checkpoint)))
+	state, refs := capture(t, m)
+	require.NoError(t, m.RestoreRefs(state, refs, func(start, end int64) (io.ReaderAt, func(), error) {
+		return source, func() {}, nil
+	}))
 	reply := deadLetterView(t, m)
 	require.Equal(t, body, reply.Body)
-	require.Equal(t, []string{"second"}, reply.Remaining)
+	require.Equal(t, QueueNames{"second"}, reply.Remaining)
 	require.Equal(t, queueName, reply.Source)
 	require.EqualValues(t, deadLetterTestTime, reply.Rejected)
 	require.EqualValues(t, 1, m.state.messages)
@@ -170,13 +172,13 @@ func TestDeadLetterSameShardMoveUsesFinalSourceCreditAndFencesDestination(t *tes
 	require.ErrorIs(t, publish(old.Incarnation).Err(), ErrQueueIncarnation)
 
 	// Treat the unused budget as occupied by unrelated queues.
-	m.state.bodies = maxBodyBytes - m.state.deadLetterCopyBytes
-	m.state.messages = maxMessages - m.state.deadLetterCopySlots
+	m.state.bodies = m.state.bodyCap() - m.state.deadLetterCopyBytes
+	m.state.messages = m.state.messageCap() - m.state.deadLetterCopySlots
 	require.ErrorIs(t, apply(t, m, QueueCommand{Kind: PublishMessage, Queue: target, Body: body}).Err(), ErrCapacity)
 	require.NoError(t, publish(newQueue.Incarnation).Err())
 	require.NoError(t, publish(newQueue.Incarnation).Err(), "replayed move is a no-op")
 	require.False(t, m.HasDeadLetters())
-	require.EqualValues(t, maxMessages-1, m.state.messages)
+	require.EqualValues(t, m.state.messageCap()-1, m.state.messages)
 	require.Len(t, m.state.Queues[target].Ready, 1)
 	require.Equal(t, body, m.state.Queues[target].Ready[0].Body)
 }
@@ -196,8 +198,8 @@ func TestDeadLetterReservesAnIntermediateLocalCopyAtCapacity(t *testing.T) {
 	for _, queue := range []string{first, second} {
 		require.NoError(t, apply(t, m, QueueCommand{Kind: DeclareQueue, Queue: queue, QueueSpec: QueueSpec{Durable: true}}).Err())
 	}
-	m.state.bodies = maxBodyBytes - m.state.deadLetterCopyBytes
-	m.state.messages = maxMessages - m.state.deadLetterCopySlots
+	m.state.bodies = m.state.bodyCap() - m.state.deadLetterCopyBytes
+	m.state.messages = m.state.messageCap() - m.state.deadLetterCopySlots
 	for _, queue := range []string{first, second} {
 		wire, err := EncodeDeadLetterPublish(queue, 0, 1, PublishRecord{Body: body})
 		require.NoError(t, err)
@@ -248,16 +250,14 @@ func TestDeadLetterFanoutCanReachDeadLetterSourcesAtCapacity(t *testing.T) {
 		}).Err())
 	}
 
-	// Fill the unreserved capacity with real messages to verify that a
-	// checkpoint can recover a funded local move before its target is ACKed.
+	// Treat the unreserved capacity as occupied by unrelated queues, to verify that a
+	// checkpoint can recover a funded local move before its target is ACKed. A restore
+	// derives the byte count from the messages, so the fill is repeated after it.
 	const unrelated = "unrelated"
 	require.NoError(t, apply(t, m, QueueCommand{Kind: DeclareQueue, Queue: unrelated}).Err())
 	filler := m.state.Queues[unrelated]
-	for remaining := maxBodyBytes - m.state.bodies - m.state.deadLetterCopyBytes; remaining > 0; {
-		size := min(remaining, maxMessageBytes)
-		require.NoError(t, m.publish(filler, make([]byte, size), journalBodyOrigin{}, 0).Err())
-		remaining -= size
-	}
+	fill := func() { m.state.bodies = m.state.bodyCap() - m.state.deadLetterCopyBytes }
+	fill()
 
 	move := func(target string) {
 		t.Helper()
@@ -269,12 +269,13 @@ func TestDeadLetterFanoutCanReachDeadLetterSourcesAtCapacity(t *testing.T) {
 		require.Len(t, m.state.Queues[target].Ready, 1)
 	}
 	move(first)
-	require.Greater(t, m.state.bodies+m.state.deadLetterCopyBytes, uint64(maxBodyBytes))
+	require.Greater(t, m.state.bodies+m.state.deadLetterCopyBytes, m.state.bodyCap())
 	require.ErrorIs(t, m.publish(filler, []byte{1}, journalBodyOrigin{}, 0).Err(), ErrCapacity)
 
 	restored := &Machine{}
 	require.NoError(t, restored.Restore(mustSnapshot(t, m)))
 	m = restored
+	fill()
 	target := QueueCommand{
 		Kind: OpenQueueSession, Queue: first, Incarnation: m.state.Queues[first].ID,
 		Session: 1, Owner: "target-consumer", Deadline: deadLetterTestTime, Prefetch: 1,

@@ -20,31 +20,9 @@ const assignmentPollTag byte = 0xaa
 // that a push session is worth opening: every binary at this peer protocol can
 // poll, once the node is open and enrolled, but a lone voter has no replication
 // to hide and its claim path settles and claims in one command, so only a node
-// with peers pushes. A shard accepts assignment sessions only after it applies
-// machine version 6; until then the open is refused with ErrInvalidCommand and
-// the caller keeps the claim path.
+// with peers pushes.
 func (n *Node) SupportsPushAssignments() bool {
 	return n.Ready() == nil && len(n.view().Nodes) > 1
-}
-
-// assignmentFramesAllowed reports whether assignment commands may be proposed
-// to shard id: the node runs the experimental assignment mode, or the local
-// replica has applied machine version 6. A replica that has not applied it
-// would answer the same refusal, but only after the proposal reached the log.
-func (n *Node) assignmentFramesAllowed(id uint64) bool {
-	if n.cfg.ExperimentalAssignments {
-		return true
-	}
-	g := n.group(id)
-	if g == nil {
-		return false
-	}
-	allowed := false
-	err := g.ObserveMachine(func(m clusterraft.Machine) {
-		v, ok := m.(versionedMachine)
-		allowed = ok && v.MachineVersion() >= clusterqueue.MachineVersionPushAssignments
-	})
-	return err == nil && allowed
 }
 
 var errStaleAssignmentLeader = errors.New("assignment poll cursor is past this leader's watermark")
@@ -65,31 +43,6 @@ func (n *Node) noteStaleAssignmentPoll(request clusterqueue.AssignmentRequest) {
 	if now-last >= int64(staleAssignmentPollLogEvery) && n.stalePollLogAt.CompareAndSwap(last, now) {
 		log.Printf("node %d sent an assignment poll on as stale (queue %q session %d after %d), %d so far", n.cfg.Peer.ID, request.Queue, request.Session, request.After, total)
 	}
-}
-
-// assignmentRefusal is the reply of the leader g of shard id to an assignment
-// command its machine can't apply yet. It is certain only once the leader has
-// applied an entry of its own term, because only then has it applied every
-// version upgrade committed before: a fresh leader that still trails answers
-// unavailable, so the caller retries instead of reading a refusal that a
-// later leader may not repeat.
-func (n *Node) assignmentRefusal(g *clusterraft.Group, id uint64, data []byte) (reply, bool) {
-	if !clusterqueue.IsAssignmentCommand(data) || n.assignmentFramesAllowed(id) {
-		return reply{}, false
-	}
-	if !n.currentTermApplied(g) {
-		return reply{code: unavailable}, true
-	}
-	return reply{body: clusterqueue.InvalidCommandReply()}, true
-}
-
-func (n *Node) currentTermApplied(g *clusterraft.Group) bool {
-	if n.leaderCaughtUp != nil {
-		return n.leaderCaughtUp(g)
-	}
-	caughtUp := false
-	err := g.ObserveMachine(func(clusterraft.Machine) { caughtUp = g.CurrentTermApplied() })
-	return err == nil && caughtUp
 }
 
 // PollAssignmentPage parks at the shard leader until the session has an

@@ -40,6 +40,9 @@ type journalBody struct {
 	assignmentDigest *[sha256.Size]byte
 	// splice is nil unless a dead-letter move replaced this body's envelope header.
 	splice *journalSplice
+	// head is nil unless the envelope starts with a dictionary header that is stored apart from
+	// the body. size is then head.size + stored(), and ref, checksum and offset cover stored().
+	head *journalHead
 	// Only hotPayloads.mu may access these fields. Payload slices may escape
 	// through an explicit charged lease that pins their cache ownership.
 	hotPayload *hotPayloadEntry
@@ -57,17 +60,27 @@ func hasJournalSpan(source io.ReaderAt) (journalSpanSource, bool) {
 	return span, start != 0 || end != 0 || base != 0
 }
 
+// message builds the message for one record body.
 func (origin journalBodyOrigin) message(id MessageID, body []byte) (messageState, error) {
-	span, spanned := hasJournalSpan(origin.source)
-	if origin.source == nil || len(body) == 0 || !spanned && len(body) < minJournalBodyBytes {
-		return messageState{ID: id, Body: bytes.Clone(body)}, nil
+	return origin.build(id, body, nil, 0)
+}
+
+// build makes the message for one record. With a dictionary, body is what follows dictionary entry
+// entry, and the message's envelope is that header followed by body. The header stays in the
+// journal: a cold message holds a journalHead for it, shared by every record of the batch that uses it.
+func (origin journalBodyOrigin) build(id MessageID, body []byte, dict *batchDict, entry int) (messageState, error) {
+	var header []byte
+	if dict != nil {
+		header = dict.header(entry)
 	}
-	var ref clusterproposal.BodyRef
-	if spanned {
-		var err error
-		if ref, err = origin.bodyRef(span, len(body)); err != nil {
-			return messageState{}, err
-		}
+	if origin.source == nil || len(body) == 0 {
+		return messageState{ID: id, Body: joinEnvelope(header, body), Head: uint16(len(header))}, nil
+	}
+	// applyCommand refuses a source without a span before any record is built.
+	span, _ := hasJournalSpan(origin.source)
+	ref, err := origin.bodyRef(span, len(body))
+	if err != nil {
+		return messageState{}, err
 	}
 	large := len(body) >= minJournalBodyBytes
 	// Apply's candidate command may borrow its whole input allocation. Never
@@ -91,14 +104,14 @@ func (origin journalBodyOrigin) message(id MessageID, body []byte) (messageState
 	ref.CRC = checksum
 	cold := &journalBody{
 		journalBodyOrigin: coldOrigin,
-		size:              len(body),
+		size:              len(header) + len(body),
 		checksum:          checksum,
 		ref:               ref,
 	}
 	if source, ok := origin.source.(interface {
 		Retain() (io.ReaderAt, func(), error)
 	}); ok {
-		if spanned && origin.state != nil {
+		if origin.state != nil {
 			lease, err := acquireSpanLease(origin.state, source, ref.SpanStart, ref.SpanEnd)
 			if err != nil {
 				return messageState{}, err
@@ -115,21 +128,107 @@ func (origin journalBodyOrigin) message(id MessageID, body []byte) (messageState
 			cold.lease = &spanLease{release: release, refs: 1}
 		}
 	}
+	if header != nil {
+		if cold.head, err = dict.acquireHead(origin, coldOrigin.source, span, entry); err != nil {
+			return messageState{}, err
+		}
+	}
 	if _, ok := origin.source.(assignmentJournalEntry); ok && large && len(body) <= maxAssignmentReferenceBody {
 		digest := sha256.Sum256(body)
 		cold.assignmentDigest = &digest
 	}
-	message := messageState{ID: id, cold: cold}
+	message := messageState{ID: id, cold: cold, Head: uint16(len(header))}
 	if large {
 		// Retain only after checksum provenance and source ownership exist.
 		// Certified commands share one charged backing; other callers get a copy.
 		origin.hotPayloads.admit(cold, body, origin.hotCommand)
-	} else if origin.state != nil && origin.state.inlineBytes+uint64(len(body)) <= maxInlineBodyBytes {
+	} else if origin.state != nil && origin.state.inlineBytes+uint64(cold.size) <= maxInlineBodyBytes {
 		// A cache only. The cold body stays authoritative and nothing replicated reads this copy.
-		message.Body, message.inline = bytes.Clone(body), true
-		origin.state.inlineBytes += uint64(len(body))
+		message.Body, message.inline = joinEnvelope(header, body), true
+		origin.state.inlineBytes += uint64(cold.size)
 	}
 	return message, nil
+}
+
+// joinEnvelope returns header followed by body in one new allocation. A nil header is a plain copy of body.
+func joinEnvelope(header, body []byte) []byte {
+	if header == nil {
+		return bytes.Clone(body)
+	}
+	whole := make([]byte, 0, len(header)+len(body))
+	return append(append(whole, header...), body...)
+}
+
+// journalHead is a dictionary header that lives in the journal. reader and offset say where its bytes
+// are read from; lease only keeps the span readable, and every message that holds the head owns one
+// reference on it. rel is the header's offset inside its span, for snapshots.
+type journalHead struct {
+	reader io.ReaderAt
+	offset int64
+	lease  *spanLease
+	rel    uint32
+	crc    uint32
+	size   uint16
+}
+
+// acquireHead gives one more message a reference on entry's head, creating the head on its first use.
+func (d *batchDict) acquireHead(origin journalBodyOrigin, reader io.ReaderAt, span journalSpanSource, entry int) (*journalHead, error) {
+	if head := d.shared[entry]; head != nil {
+		head.lease.refs++
+		return head, nil
+	}
+	header := d.header(entry)
+	origin.offset = d.at + int64(d.start[entry])
+	ref, err := origin.bodyRef(span, len(header))
+	if err != nil {
+		return nil, err
+	}
+	head := &journalHead{reader: reader, offset: origin.offset, rel: ref.Offset, size: uint16(len(header)),
+		crc: crc32.Checksum(header, journalBodyChecksum)}
+	if source, ok := origin.source.(interface {
+		Retain() (io.ReaderAt, func(), error)
+	}); !ok {
+		head.lease = &spanLease{release: func() {}, refs: 1, key: [2]int64{ref.SpanStart, ref.SpanEnd}}
+	} else if origin.state != nil {
+		if head.lease, err = acquireSpanLease(origin.state, source, ref.SpanStart, ref.SpanEnd); err != nil {
+			return nil, err
+		}
+	} else {
+		_, release, err := source.Retain()
+		if err != nil {
+			return nil, err
+		}
+		head.lease = &spanLease{release: release, refs: 1, key: [2]int64{ref.SpanStart, ref.SpanEnd}}
+	}
+	d.shared[entry] = head
+	return head, nil
+}
+
+// ref is the head's journal location, the BodyRef a snapshot carries for it.
+func (h *journalHead) ref() clusterproposal.BodyRef {
+	return clusterproposal.BodyRef{SpanStart: h.lease.key[0], SpanEnd: h.lease.key[1], Offset: h.rel, Size: uint32(h.size), CRC: h.crc}
+}
+
+func (h *journalHead) read(dst []byte) error {
+	n, err := h.reader.ReadAt(dst, h.offset)
+	if err != nil && !(n == len(dst) && errors.Is(err, io.EOF)) {
+		return fmt.Errorf("read journal queue header: %w", err)
+	}
+	if n != len(dst) {
+		return fmt.Errorf("read journal queue header: %w", io.ErrUnexpectedEOF)
+	}
+	if crc32.Checksum(dst, journalBodyChecksum) != h.crc {
+		return errors.New("journal queue header checksum mismatch")
+	}
+	return nil
+}
+
+// stored is the length of the body's own journal range: the envelope without its dictionary header.
+func (b *journalBody) stored() int {
+	if b.head == nil {
+		return b.size
+	}
+	return b.size - int(b.head.size)
 }
 
 func (origin journalBodyOrigin) bodyRef(source journalSpanSource, size int) (clusterproposal.BodyRef, error) {
@@ -148,6 +247,9 @@ func (m messageState) releaseJournalSource() {
 		m.cold.hotPayloads.remove(m.cold)
 		if m.cold.lease != nil {
 			m.cold.lease.unref()
+		}
+		if m.cold.head != nil {
+			m.cold.head.lease.unref()
 		}
 	}
 }
@@ -173,6 +275,17 @@ func (b *journalBody) read(dst []byte) error {
 	if b.splice != nil {
 		return b.readSpliced(dst)
 	}
+	if b.head != nil {
+		if err := b.head.read(dst[:b.head.size]); err != nil {
+			return err
+		}
+		dst = dst[b.head.size:]
+	}
+	return b.readStored(dst)
+}
+
+// readStored fills dst, which is stored() bytes, from the body's own journal range.
+func (b *journalBody) readStored(dst []byte) error {
 	if err := b.readAt(dst, b.offset); err != nil {
 		return err
 	}
@@ -227,90 +340,21 @@ func (d Delivery) bodySize() int {
 	return len(d.Body)
 }
 
-func (d Delivery) appendBody(frame []byte) ([]byte, error) {
+// appendBody counts the body in st, which is nil to skip counting.
+func (d Delivery) appendBody(frame []byte, st *readStats) ([]byte, error) {
 	if d.cold == nil || d.Body != nil {
+		st.inlineRead(len(d.Body))
 		return append(frame, d.Body...), nil
 	}
 	start := len(frame)
 	frame = frame[:start+d.cold.size]
-	if !d.cold.hotPayloads.copyBody(d.cold, frame[start:]) {
-		if err := d.cold.read(frame[start:]); err != nil {
-			return nil, err
-		}
+	if d.cold.hotPayloads.copyBody(d.cold, frame[start:]) {
+		st.hotRead(d.cold.size)
+		return frame, nil
 	}
+	if err := d.cold.read(frame[start:]); err != nil {
+		return nil, err
+	}
+	st.coldRead(d.cold.size)
 	return frame, nil
-}
-
-// Snapshot encoding continues to see the original message representation.
-// The caller serializes machine operations and clears the borrowed slices on exit.
-func (s *machineState) loadJournalBodies() error {
-	scratch := make([]byte, int(s.coldBytes))
-	load := func(message *messageState) error {
-		if message.cold == nil || message.inline {
-			return nil
-		}
-		size := message.cold.size
-		if size > len(scratch) {
-			return errors.New("journal queue body accounting mismatch")
-		}
-		body := scratch[:size:size]
-		if err := message.cold.read(body); err != nil {
-			return err
-		}
-		message.Body = body
-		scratch = scratch[size:]
-		return nil
-	}
-	for _, queue := range s.Queues {
-		for i := range queue.Ready {
-			if err := load(&queue.Ready[i]); err != nil {
-				return err
-			}
-		}
-		for _, session := range queue.Sessions {
-			for attempt, message := range session.Flights {
-				if message.cold == nil || message.inline {
-					continue
-				}
-				if err := load(&message); err != nil {
-					return err
-				}
-				session.Flights[attempt] = message
-			}
-		}
-	}
-	for id, entry := range s.DeadLetters {
-		if err := load(&entry.Message); err != nil {
-			return err
-		}
-		s.putDeadLetter(id, entry)
-	}
-	if len(scratch) != 0 {
-		return errors.New("journal queue body accounting mismatch")
-	}
-	return nil
-}
-
-func (s *machineState) clearJournalBodies() {
-	for id, entry := range s.DeadLetters {
-		if entry.Message.cold != nil && !entry.Message.inline {
-			entry.Message.Body = nil
-			s.putDeadLetter(id, entry)
-		}
-	}
-	for _, queue := range s.Queues {
-		for i := range queue.Ready {
-			if queue.Ready[i].cold != nil && !queue.Ready[i].inline {
-				queue.Ready[i].Body = nil
-			}
-		}
-		for _, session := range queue.Sessions {
-			for attempt, message := range session.Flights {
-				if message.cold != nil && !message.inline {
-					message.Body = nil
-					session.Flights[attempt] = message
-				}
-			}
-		}
-	}
 }

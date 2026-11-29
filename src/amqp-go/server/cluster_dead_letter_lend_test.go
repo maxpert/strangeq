@@ -362,7 +362,6 @@ func (f *lendFixture) update(t *testing.T, m *deadLetterWorkerFixture, updates .
 }
 
 type lendOptions struct {
-	version uint8
 	// next gives the dead-letter queue a policy into queue "next" on the
 	// custodian's shard, for second generation dead letters.
 	next bool
@@ -374,20 +373,11 @@ type lendOptions struct {
 // the dead-letter queue on the borrower's shard.
 func newLendRig(t *testing.T, options lendOptions, bodies [][]byte) (*ClusterBroker, *lendFixture) {
 	t.Helper()
-	if options.version == 0 {
-		options.version = clusterqueue.MachineVersionCrossLend
-	}
 	f := &lendFixture{
 		s: &deadLetterWorkerFixture{}, d: &deadLetterWorkerFixture{},
 		kinds: map[uint64]map[clusterqueue.QueueCommandKind]int{}, fences: map[uint64]int{},
 	}
 	b := NewClusterBroker(f)
-	upgrade, err := clusterqueue.EncodeUpgradeMachine(options.version)
-	require.NoError(t, err)
-	for _, m := range []*deadLetterWorkerFixture{f.s, f.d} {
-		_, err = m.Submit(t.Context(), "", upgrade)
-		require.NoError(t, err)
-	}
 	sourcePolicy := refPolicy(lendDLQ)
 	if options.exchange != "" {
 		sourcePolicy = refPolicy("k")
@@ -397,10 +387,10 @@ func newLendRig(t *testing.T, options lendOptions, bodies [][]byte) (*ClusterBro
 	var dlqPolicy map[string]interface{}
 	if options.next {
 		dlqPolicy = refPolicy("next")
-		_, err = b.DeclareQueue("next", true, false, false, nil)
+		_, err := b.DeclareQueue("next", true, false, false, nil)
 		require.NoError(t, err)
 	}
-	_, err = b.DeclareQueue(lendDLQ, true, false, false, dlqPolicy)
+	_, err := b.DeclareQueue(lendDLQ, true, false, false, dlqPolicy)
 	require.NoError(t, err)
 	if options.exchange != "" {
 		require.NoError(t, b.BindQueue(lendDLQ, options.exchange, "k", nil))
@@ -512,19 +502,6 @@ func TestClusterDeadLetterNoLendOnPlainBusy(t *testing.T) {
 	require.Zero(t, f.fenceCommits(lendCustodian))
 	require.Positive(t, f.copyCommands(), "the worker keeps copying")
 	require.True(t, f.pending(f.s))
-}
-
-func TestClusterDeadLetterNoLendBelowVersion3(t *testing.T) {
-	b, f := newLendRig(t, lendOptions{version: clusterqueue.MachineVersionRefMove}, refBodies(3, 1<<10))
-	f.setCopyErr(refuseWith(clusterraft.ErrQuotaPressure))
-	var cursor deadLetterCursor
-	for range 4 {
-		cursor, _ = f.advance(t, b, lendCustodian, cursor)
-	}
-	require.Empty(t, cursor.lendUntil, "a shard below version 3 never lends")
-	require.Zero(t, f.kind26())
-	require.Zero(t, f.fenceCommits(lendCustodian))
-	require.True(t, f.pending(f.s), "the worker keeps today's safe stall")
 }
 
 func TestClusterDeadLetterLentUnconfirmedResendsWithoutCopy(t *testing.T) {

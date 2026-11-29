@@ -2,22 +2,12 @@
 package clusterqueue
 
 import (
-	"bytes"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
-	"sync"
 
 	"github.com/maxpert/amqp-go/internal/clusterpayload"
 )
-
-type QueueID uint64
-type SessionID uint64
-type MessageID uint64
-type AttemptID uint64
-type QueueCommandKind uint8
 
 const (
 	DeclareQueue QueueCommandKind = iota + 1
@@ -45,91 +35,39 @@ const (
 	PublishDeadLetter
 	PublishDeadLetterBatch
 	UpdateDeadLetterBatch
-	// UpgradeMachine raises the machine version. It carries no other field.
-	UpgradeMachine
+	_ // 24: retired
 	// MoveDeadLetterRefs moves pending dead letters into a durable queue by
-	// sharing their journal records under a new envelope header. It needs
-	// machine version 2.
+	// sharing their journal records under a new envelope header.
 	MoveDeadLetterRefs
 	// PublishBorrowedDeadLetters stores borrowed envelopes that name a body
-	// held by a dead letter's custodian shard. It needs machine version 3.
+	// held by a dead letter's custodian shard.
 	PublishBorrowedDeadLetters
 	// ClearBorrowReleases drops borrow releases that the custodian applied.
-	// It needs machine version 3.
 	ClearBorrowReleases
 	// FencePublishes reports which tagged publish sequences were stored and
-	// makes sure the rest never are. It needs machine version 4.
+	// makes sure the rest never are.
 	FencePublishes
 )
 
 const MaxSettlementBatch = 64
 
-type QueueSpec struct {
-	Durable    bool
-	AutoDelete bool
-	Exclusive  bool
-	Arguments  []byte
-	DeadLetter *DeadLetterPolicy `json:",omitempty" cbor:",omitempty"`
-}
-
-// Sequence orders the commands in a session. A caller resolves an uncertain
-// outcome before advancing its sequence. The latest outcome is repeatable.
-// A publish without a session is a single command with an ambiguous outcome
-// if its reply is lost. It can fence a named binding with Incarnation or use
-// zero to select the current queue with Queue at commit time.
-type QueueCommand struct {
-	Kind QueueCommandKind
-	// The next three have no JSON member. They sit in the padding after Kind,
-	// and Body at the end, so the struct stays in the 256-byte size class that
-	// the pointer to CommandDedup would otherwise push it out of.
-	AutoAssign    bool `json:"-"`
-	packedVersion byte
-	logicalSize   uint32
-
-	Queue       string           `json:",omitempty"`
-	Incarnation QueueID          `json:",omitempty"`
-	Session     SessionID        `json:",omitempty"`
-	Owner       string           `json:",omitempty"`
-	Sequence    uint64           `json:",omitempty"`
-	Prefetch    uint32           `json:",omitempty"`
-	Consumer    bool             `json:",omitempty"`
-	Attempt     AttemptID        `json:",omitempty"`
-	Settlement  QueueCommandKind `json:",omitempty"`
-	Attempts    []AttemptID      `json:",omitempty"`
-	ClaimLimit  uint32           `json:",omitempty"`
-	ClaimBytes  uint32           `json:",omitempty"`
-	// Deadline is absolute Unix nanoseconds. The leader supplies expiry cutoffs.
-	Deadline  int64     `json:",omitempty"`
-	QueueSpec QueueSpec `json:",omitzero"`
-	IfEmpty   bool      `json:",omitempty"`
-	IfUnused  bool      `json:",omitempty"`
-
-	// AssignmentAfter requests an optional page of newly assigned flights.
-	AssignmentAfter   *AttemptID          `json:",omitempty"`
-	RejectedAt        int64               `json:",omitempty"`
-	DeadLetter        *DeadLetterUpdate   `json:",omitempty"`
-	DeadLetterUpdates *[]DeadLetterUpdate `json:",omitempty"`
-	DeadLetterMove    uint64              `json:",omitempty"`
-	MachineVersion    uint8               `json:",omitempty"`
-	// CommandDedup is nil unless the command is tagged. It stays after every
-	// older member so untagged commands encode as they always did. Read its
-	// fields only through the nil-safe PublisherTag and copySource methods.
-	*CommandDedup
-	Body []byte `json:"-"`
-}
-
-// CommandDedup holds the members only a tagged publish, fence or cross-shard
-// dead-letter copy carries. Embedded by pointer, encoding/json puts them at
-// the top level of the command and allocates this only when one is present.
-type CommandDedup struct {
-	// Publisher tags a sessionless publish or fence with its enqueuer.
-	Publisher PublishTag `json:"PT,omitzero"`
-	// CopySource marks a cross-shard dead-letter copy. The move slot then holds
-	// the source dead-letter ID.
-	CopySource uint64 `json:"CopyOf,omitempty"`
-}
-
 // PublisherTag is the command's tag, or the zero tag when it has none.
+func (s QueueSpec) IsZero() bool {
+	return !s.Durable && !s.AutoDelete && !s.Exclusive && len(s.Arguments) == 0 && s.DeadLetter == nil
+}
+
+// IsZero is the test of the wire fields only, which is what omitzero needs.
+func (d Delivery) IsZero() bool {
+	return d.MessageID == 0 && d.Attempt == 0 && !d.Redelivered && !d.Packed
+}
+
+func (r Result) IsZero() bool { return r.MessageID == 0 && r.Delivery.IsZero() }
+
+func (q QueueInfo) IsZero() bool {
+	return q.Name == "" && q.Incarnation == 0 && q.Ready == 0 && q.Unacknowledged == 0 && q.Consumers == 0 &&
+		q.NextSession == 0 && q.QueueSpec.IsZero() && q.DeadLettering == 0
+}
+
 func (d *CommandDedup) PublisherTag() PublishTag {
 	if d == nil {
 		return PublishTag{}
@@ -142,60 +80,6 @@ func (d *CommandDedup) copySource() uint64 {
 		return 0
 	}
 	return d.CopySource
-}
-
-type QueueInfo struct {
-	Name           string
-	Incarnation    QueueID
-	Ready          uint64
-	Unacknowledged uint64
-	Consumers      uint64
-	NextSession    SessionID
-	QueueSpec      QueueSpec
-	// DeadLettering counts the queue's dead letters that no destination holds
-	// yet. Only publish replies, assignment pages and DescribeQueue fill it,
-	// as a reply-only figure the gateway paces publishers by.
-	DeadLettering uint64 `json:",omitempty" cbor:",omitempty"`
-}
-
-type Delivery struct {
-	MessageID   MessageID
-	Attempt     AttemptID
-	Body        []byte `json:"-"`
-	Redelivered bool
-	Packed      bool `json:",omitempty"`
-	cold        *journalBody
-	BodyLease   BodyLease `json:"-" cbor:"-"`
-}
-
-type Result struct {
-	MessageID MessageID `json:",omitempty"`
-	Delivery  Delivery  `json:",omitzero"`
-}
-
-type QueueResponse struct {
-	storageErr        error
-	DeadLetterApplied uint64      `json:",omitempty"`
-	Queue             QueueInfo   `json:",omitzero"`
-	Result            Result      `json:",omitzero"`
-	Count             uint64      `json:",omitempty"`
-	Queues            []QueueInfo `json:",omitempty"`
-	Code              string      `json:",omitempty"`
-	DeliveryBatch     bool        `json:",omitempty"`
-	Deliveries        []Delivery  `json:"-"`
-	// AckClaim distinguishes a combined result, including partial settlement
-	// and empty refill. Count still counts deliveries; Settled counts ACKs.
-	AckClaim  bool   `json:",omitempty"`
-	Settled   uint64 `json:",omitempty"`
-	ClaimCode string `json:",omitempty"`
-	// A settlement can include a read-only page of already assigned flights.
-	AssignmentAfter      *AttemptID `json:",omitempty"`
-	AssignmentPage       []byte     `json:"-"`
-	assignmentPageEncode func() ([]byte, error)
-	assignmentPageBytes  int
-
-	// Stored answers FencePublishes: bit i is set when sequence Seq+i was stored.
-	Stored uint64 `json:",omitempty"`
 }
 
 var (
@@ -260,84 +144,6 @@ func (r QueueResponse) ClaimErr() error {
 	return (QueueResponse{Code: r.ClaimCode}).Err()
 }
 
-const (
-	frameVersion              = 1
-	assignmentCommandVersion  = 2
-	packedPublishVersion      = 3
-	smallPackedPublishVersion = 4
-	framePrefix               = 9
-	maxFrame                  = 128 << 20
-)
-
-type assignmentCommandMetadata struct {
-	*QueueCommand
-	AutoAssign bool `json:",omitempty"`
-}
-
-// Commands and replies carry raw payload bytes after a typed metadata header.
-// This keeps publish and delivery bodies out of the metadata codec.
-func encodeFrame(metadata any, body []byte) ([]byte, error) {
-	frame, err := encodeFrameHeader(metadata, len(body))
-	if err != nil {
-		return nil, err
-	}
-	return append(frame, body...), nil
-}
-
-func encodeFrameHeader(metadata any, bodySize int) ([]byte, error) {
-	return encodeFrameHeaderReserved(metadata, bodySize, 0)
-}
-
-// Reserved bytes are outside the unchanged queue frame and its size limits.
-func encodeFrameHeaderReserved(metadata any, bodySize, reserved int) ([]byte, error) {
-	return encodeFrameHeaderTail(metadata, nil, bodySize, reserved)
-}
-
-// encodeFrameHeaderTail replaces the closing brace of the marshaled metadata
-// with tail, which carries the last members and the brace.
-func encodeFrameHeaderTail(metadata any, tail []byte, bodySize, reserved int) ([]byte, error) {
-	header, err := json.Marshal(metadata)
-	if err != nil {
-		return nil, err
-	}
-	if len(tail) != 0 {
-		header = header[:len(header)-1]
-	}
-	size := framePrefix + len(header) + len(tail) + bodySize
-	if size > maxFrame {
-		return nil, ErrCapacity
-	}
-	allocation := make([]byte, reserved+framePrefix, reserved+size)
-	frame := allocation[reserved:]
-	frame[0] = frameVersion
-	binary.BigEndian.PutUint32(frame[1:5], uint32(len(header)+len(tail)))
-	binary.BigEndian.PutUint32(frame[5:9], uint32(bodySize))
-	allocation = append(allocation, header...)
-	return append(allocation, tail...), nil
-}
-
-func decodeFrame(data []byte, metadata any) ([]byte, error) {
-	return decodeFrameVersion(data, metadata, frameVersion)
-}
-
-func decodeFrameVersion(data []byte, metadata any, version byte) ([]byte, error) {
-	if len(data) < framePrefix || len(data) > maxFrame || data[0] != version {
-		return nil, ErrInvalidCommand
-	}
-	header := uint64(binary.BigEndian.Uint32(data[1:5])) + framePrefix
-	body := uint64(binary.BigEndian.Uint32(data[5:9]))
-	if header+body != uint64(len(data)) {
-		return nil, ErrInvalidCommand
-	}
-	if err := json.Unmarshal(data[framePrefix:header], metadata); err != nil {
-		return nil, err
-	}
-	if body == 0 {
-		return nil, nil
-	}
-	return data[header:], nil
-}
-
 func EncodeCommand(c QueueCommand) ([]byte, error) {
 	return encodeCommand(c, nil)
 }
@@ -346,42 +152,37 @@ func encodeCommand(c QueueCommand, prefix []byte) ([]byte, error) {
 	return encodeCommandReserved(c, prefix, 0)
 }
 
-// commandPool holds the QueueCommand that encoding/json needs a pointer to.
-// The struct is past a malloc size class, so a fresh one per call costs more
-// than the tag it carries.
-var commandPool = sync.Pool{New: func() any { return new(QueueCommand) }}
-
 func encodeCommandReserved(c QueueCommand, prefix []byte, reserved int) ([]byte, error) {
 	if len(prefix) > maxMessageBytes-len(c.Body) || !validCommandPayload(c) {
 		return nil, ErrInvalidCommand
 	}
-	p := commandPool.Get().(*QueueCommand)
-	*p = c
-	frame, err := marshalCommand(p, prefix, reserved)
-	*p = QueueCommand{}
-	commandPool.Put(p)
-	return frame, err
-}
-
-func marshalCommand(c *QueueCommand, prefix []byte, reserved int) ([]byte, error) {
-	assignment := c.AutoAssign || c.Kind == SetAssignmentCredit
-	var metadata any = c
-	if assignment {
-		metadata = assignmentCommandMetadata{QueueCommand: c, AutoAssign: c.AutoAssign}
+	flags := c.packedVersion
+	if c.AutoAssign {
+		flags |= flagAutoAssign
 	}
-	var members [publisherTailBytes]byte
-	tail := takePublisherTail(c, members[:0])
-	frame, err := encodeFrameHeaderTail(metadata, tail, len(prefix)+len(c.Body), reserved)
+	if c.headerDict {
+		flags |= flagHeaderDict
+	}
+	frame, err := commandFrame(&c, flags, len(prefix)+len(c.Body), reserved)
 	if err != nil {
 		return nil, err
 	}
-	if assignment {
-		frame[reserved] = assignmentCommandVersion
-	} else if c.packedVersion != 0 {
-		frame[reserved] = c.packedVersion
-	}
 	frame = append(frame, prefix...)
 	return append(frame, c.Body...), nil
+}
+
+// commandFrame marshals c's metadata on the stack and allocates the whole frame once, with len
+// up to the end of the metadata. The caller appends exactly bodySize bytes.
+func commandFrame(c *QueueCommand, flags byte, bodySize, reserved int) ([]byte, error) {
+	if c.CommandDedup != nil && *c.CommandDedup == (CommandDedup{}) {
+		c.CommandDedup = nil
+	}
+	var scratch [metaScratchBytes]byte
+	meta, err := c.MarshalMsg(scratch[:0])
+	if err != nil {
+		return nil, err
+	}
+	return appendFrame(frameTag, byte(c.Kind), flags, meta, bodySize, reserved)
 }
 
 // decodeCommand is DecodeCommand into the machine's own target.
@@ -389,6 +190,7 @@ func (m *Machine) decodeCommand(data []byte) (c QueueCommand, err error) {
 	if len(data) > maxCommandBytes {
 		return c, ErrInvalidCommand
 	}
+	m.decoded = QueueCommand{}
 	if err = decodeCommandInto(data, &m.decoded); err == nil {
 		c = m.decoded
 	}
@@ -401,89 +203,101 @@ func DecodeCommand(data []byte) (c QueueCommand, err error) {
 	if len(data) > maxCommandBytes {
 		return c, ErrInvalidCommand
 	}
-	p := commandPool.Get().(*QueueCommand)
-	if err = decodeCommandInto(data, p); err == nil {
-		c = *p
+	if err = decodeCommandInto(data, &c); err != nil {
+		return QueueCommand{}, err
 	}
-	*p = QueueCommand{}
-	commandPool.Put(p)
-	return c, err
+	return c, nil
 }
 
+// decodeCommandInto fills c, which it zeroes first: msgp leaves absent fields alone.
 func decodeCommandInto(data []byte, c *QueueCommand) error {
-	var err error
-	if IsAssignmentCommand(data) {
-		metadata := assignmentCommandMetadata{QueueCommand: c}
-		c.Body, err = decodeFrameVersion(data, &metadata, assignmentCommandVersion)
-		c.AutoAssign = metadata.AutoAssign
-		if !c.AutoAssign && c.Kind != SetAssignmentCredit {
-			return ErrInvalidCommand
-		}
-	} else {
-		version := byte(frameVersion)
-		if IsPackedPublish(data) {
-			version = data[0]
-			c.packedVersion = version
-		}
-		c.Body, err = decodeFrameVersion(data, c, version)
-		if c.Kind == SetAssignmentCredit {
-			return ErrInvalidCommand
-		}
+	*c = QueueCommand{}
+	kind, flags, meta, body, err := parseFrame(data, frameTag)
+	if err != nil || !validCommandFlags(QueueCommandKind(kind), flags) {
+		return ErrInvalidCommand
 	}
-	if err == nil && c.packedVersion != 0 {
+	rest, err := c.UnmarshalMsg(meta)
+	if err != nil || len(rest) != 0 {
+		return ErrInvalidCommand
+	}
+	c.Kind, c.Body = QueueCommandKind(kind), body
+	c.AutoAssign = flags&flagAutoAssign != 0
+	c.packedVersion = flags & (flagPacked | flagSmallPacked)
+	c.headerDict = flags&flagHeaderDict != 0
+	if c.packedVersion != 0 {
 		switch c.Kind {
 		case PublishMessage, PublishDeadLetter:
 			if !c.allowsPackedEnvelope(c.Body) {
 				return ErrInvalidCommand
 			}
-			var logical int
-			logical, err = clusterpayload.ValidateEnvelope(c.Body)
-			if c.Session != 0 || logical <= len(c.Body) || logical > maxMessageBytes {
-				err = ErrInvalidCommand
+			logical, err := clusterpayload.ValidateEnvelope(c.Body)
+			if err != nil || c.Session != 0 || logical <= len(c.Body) || logical > maxMessageBytes {
+				return ErrInvalidCommand
 			}
 			c.logicalSize = uint32(logical)
 		case PublishBatch, PublishDeadLetterBatch:
 			// Batch validation checks the decoded size of each record.
 		default:
-			err = ErrInvalidCommand
+			return ErrInvalidCommand
 		}
 	}
 	if c.CommandDedup != nil && *c.CommandDedup == (CommandDedup{}) {
 		c.CommandDedup = nil
 	}
-	if err != nil || !validCommandPayload(*c) {
+	if !validCommandPayload(*c) {
 		return ErrInvalidCommand
 	}
 	return nil
 }
 
-func IsAssignmentCommand(data []byte) bool {
-	return len(data) != 0 && data[0] == assignmentCommandVersion
+// validCommandFlags is the flag rule of a command frame: a packed bit only on a publish kind and
+// never both, the auto-assign bit only on OpenQueueSession, the header-dictionary bit only on
+// PublishBatch and never with a packed bit.
+func validCommandFlags(kind QueueCommandKind, flags byte) bool {
+	if flags&flagPacked != 0 && flags&flagSmallPacked != 0 {
+		return false
+	}
+	if flags&flagHeaderDict != 0 && (kind != PublishBatch || flags&(flagPacked|flagSmallPacked) != 0) {
+		return false
+	}
+	if flags&(flagPacked|flagSmallPacked) != 0 {
+		switch kind {
+		case PublishMessage, PublishBatch, PublishDeadLetter, PublishDeadLetterBatch:
+		default:
+			return false
+		}
+	}
+	return flags&flagAutoAssign == 0 || kind == OpenQueueSession
 }
 
+// The sniffers read the kind and flag bytes of a frame without decoding it. The replicated state
+// machine still decodes and validates the whole command.
+func isCommandFrame(data []byte) bool {
+	return len(data) >= framePrefix && data[0] == frameTag
+}
+
+func IsAssignmentCommand(data []byte) bool {
+	return isCommandFrame(data) && (data[1] == byte(SetAssignmentCredit) || data[2]&flagAutoAssign != 0)
+}
+
+// IsPackedPublish is true for both packed encodings; IsSmallPackedPublish only for the small one.
 func IsPackedPublish(data []byte) bool {
-	return len(data) != 0 && (data[0] == packedPublishVersion || data[0] == smallPackedPublishVersion)
+	return isCommandFrame(data) && data[2]&(flagPacked|flagSmallPacked) != 0
 }
 
 func IsSmallPackedPublish(data []byte) bool {
-	return len(data) != 0 && data[0] == smallPackedPublishVersion
+	return isCommandFrame(data) && data[2]&flagSmallPacked != 0
 }
 
 func (c QueueCommand) allowsPackedEnvelope(body []byte) bool {
-	return len(body) != 0 && (body[0] != clusterpayload.SmallPackedEnvelope || c.packedVersion == smallPackedPublishVersion)
+	return len(body) != 0 && (body[0] != clusterpayload.SmallPackedEnvelope || c.packedVersion == flagSmallPacked)
 }
-
-var ackCommandPrefix = fmt.Appendf(nil, `{"Kind":%d,`, AckMessage)
-var settleBatchCommandPrefix = fmt.Appendf(nil, `{"Kind":%d,`, SettleBatch)
 
 // IsSettlementCommand recognizes the normal bodyless encoding for scheduling.
 // The replicated state machine still decodes and validates the whole command.
 func IsSettlementCommand(data []byte) bool {
-	if len(data) < framePrefix || data[0] != frameVersion || binary.BigEndian.Uint32(data[5:9]) != 0 {
-		return false
-	}
-	return bytes.HasPrefix(data[framePrefix:], ackCommandPrefix) ||
-		bytes.HasPrefix(data[framePrefix:], settleBatchCommandPrefix)
+	return isCommandFrame(data) && (data[1] == byte(AckMessage) || data[1] == byte(SettleBatch)) &&
+		binary.BigEndian.Uint32(data[7:11]) == 0
 }
 
 func InvalidCommandReply() []byte {
@@ -491,23 +305,9 @@ func InvalidCommandReply() []byte {
 	return frame
 }
 
-// EncodeUpgradeMachine builds the command that moves a shard to version.
-func EncodeUpgradeMachine(version uint8) ([]byte, error) {
-	return EncodeCommand(QueueCommand{Kind: UpgradeMachine, MachineVersion: version})
-}
-
-func validUpgradeMachine(c QueueCommand) bool {
-	version := c.MachineVersion
-	c.Kind, c.MachineVersion = 0, 0
-	return version >= MachineVersionIndexed && version <= MachineVersionPushAssignments && reflect.ValueOf(c).IsZero()
-}
-
 func validCommandPayload(c QueueCommand) bool {
 	if !validPublisherFields(&c) {
 		return false
-	}
-	if c.Kind == UpgradeMachine {
-		return validUpgradeMachine(c)
 	}
 	if c.Kind == MoveDeadLetterRefs {
 		return validDeadLetterRefMoves(c)
@@ -600,7 +400,7 @@ func validCommandPayload(c QueueCommand) bool {
 // DecodeResponse returns a zero response if decoding or validation fails.
 func DecodeResponse(data []byte) (QueueResponse, error) {
 	var r QueueResponse
-	body, err := decodeFrame(data, &r)
+	body, err := decodeReply(data, &r)
 	if err != nil {
 		return QueueResponse{}, err
 	}

@@ -20,14 +20,14 @@ func TestDeadLetterPublishBatchReportsOnlyAcceptedRecords(t *testing.T) {
 	m := &Machine{}
 	info := apply(t, m, QueueCommand{Kind: DeclareQueue, Queue: queue, QueueSpec: QueueSpec{Durable: true}}).Queue
 	// The large middle record cannot fit. The later small one can.
-	m.state.bodies = maxBodyBytes - 6
+	m.state.bodies = m.state.bodyCap() - 6
 	var records []byte
 	for _, body := range []string{"one", "large", "two"} {
 		records = binary.BigEndian.AppendUint64(records, 0)
 		records = binary.BigEndian.AppendUint32(records, uint32(len(body)))
 		records = append(records, body...)
 	}
-	command, err := encodeFrame(QueueCommand{Kind: wireKind, Queue: queue, Incarnation: info.Incarnation}, records)
+	command, err := encodeCommandFrame(QueueCommand{Kind: wireKind, Queue: queue, Incarnation: info.Incarnation}, records)
 	require.NoError(t, err)
 	reply, err := DecodeResponse(m.Apply(command))
 	require.NoError(t, err)
@@ -63,7 +63,7 @@ func TestDeadLetterPublishBatchReadsColdBodiesAfterFencedMove(t *testing.T) {
 		t.Helper()
 		wire, err := EncodeDeadLetterPublishBatch(queue, id, records)
 		require.NoError(t, err)
-		reply, err := m.ApplyJournaled(wire, true, bytes.NewReader(wire))
+		reply, err := m.ApplyJournaled(wire, true, &countedCommandSource{Reader: bytes.NewReader(wire)})
 		require.NoError(t, err)
 		decoded, err := DecodeResponse(reply)
 		require.NoError(t, err)
@@ -135,9 +135,9 @@ func TestDeadLetterUpdateBatchAcknowledgesOnlyExactPlans(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, reply.Err())
 	require.EqualValues(t, 0b10101110100, reply.DeadLetterApplied)
-	require.Equal(t, []string{"two"}, m.state.DeadLetters[1].Remaining)
+	require.Equal(t, QueueNames{"two"}, m.state.DeadLetters[1].Remaining)
 	require.NotContains(t, m.state.DeadLetters, uint64(2))
-	require.Equal(t, []string{"last"}, m.state.DeadLetters[3].Remaining)
+	require.Equal(t, QueueNames{"last"}, m.state.DeadLetters[3].Remaining)
 }
 
 type deadLetterRetainFailure struct {
@@ -146,9 +146,11 @@ type deadLetterRetainFailure struct {
 	err   error
 }
 
+func (r *deadLetterRetainFailure) JournalSpan() (int64, int64, int64) { return 0, r.Size(), 0 }
+
 func (r *deadLetterRetainFailure) Retain() (io.ReaderAt, func(), error) {
 	r.count++
-	if r.count == 2 {
+	if r.count == 1 {
 		return nil, nil, r.err
 	}
 	return r, func() {}, nil
@@ -166,7 +168,7 @@ func TestDeadLetterPublishBatchStorageFailureSuppressesReply(t *testing.T) {
 	reply, err := m.ApplyJournaled(wire, true, r)
 	require.ErrorIs(t, err, diskErr)
 	require.Empty(t, reply)
-	require.Len(t, m.state.Queues[queue].Ready, 1, "storage failure stops the group before attempting the suffix")
+	require.Empty(t, m.state.Queues[queue].Ready, "a storage failure stores nothing")
 }
 
 func TestDeadLetterPublishBatchRejectsMalformedSuffixAndOversizedLogicalBody(t *testing.T) {
@@ -228,11 +230,11 @@ func TestDeadLetterUpdateBatchValidatesTheWholeFrameBeforeApplying(t *testing.T)
 		updates := []DeadLetterUpdate{{ID: 1, Completed: "destination"}, bad}
 		_, err := EncodeDeadLetterUpdates(updates)
 		require.ErrorIs(t, err, ErrInvalidCommand)
-		wire, err := encodeFrame(QueueCommand{Kind: UpdateDeadLetterBatch, DeadLetterUpdates: &updates}, nil)
+		wire, err := encodeCommandFrame(QueueCommand{Kind: UpdateDeadLetterBatch, DeadLetterUpdates: &updates}, nil)
 		require.NoError(t, err)
 		reply, err := DecodeResponse(m.Apply(wire))
 		require.NoError(t, err)
 		require.ErrorIs(t, reply.Err(), ErrInvalidCommand)
-		require.Equal(t, []string{"destination"}, m.state.DeadLetters[1].Remaining)
+		require.Equal(t, QueueNames{"destination"}, m.state.DeadLetters[1].Remaining)
 	}
 }

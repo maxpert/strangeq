@@ -13,6 +13,9 @@ func (missingAssignmentSource) AssignmentJournalEntry() (uint64, uint64, int64) 
 	return 92, 8, 256 << 10
 }
 
+// JournalSpan is the whole entry, so a body at offset 37 has a span to ref.
+func (missingAssignmentSource) JournalSpan() (int64, int64, int64) { return 0, 256 << 10, 0 }
+
 func (missingAssignmentSource) ReadAt([]byte, int64) (int, error) {
 	return 0, errors.New("leader must not read a referenced body")
 }
@@ -38,7 +41,7 @@ func TestAssignmentReplicaMixedPage(t *testing.T) {
 	cold.Redelivered = true
 	inline := Delivery{MessageID: 12, Attempt: 6, Body: []byte("restored-inline")}
 	header := assignmentPageHeader{Through: 7, Count: 2}
-	encode, _, err := captureAssignmentReplica([]Delivery{cold, inline}, header, coverage)
+	encode, _, err := captureAssignmentReplica([]Delivery{cold, inline}, header, coverage, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,11 +98,11 @@ func TestAssignmentReplicaUncoveredPageUsesExactLegacyCodec(t *testing.T) {
 	request := AssignmentRequest{Queue: "queue", Incarnation: 10, Session: 12, Owner: "owner", Limit: 1, Bytes: 128 << 10}
 	deliveries := []Delivery{{MessageID: 4, Attempt: 1, Body: bytes.Repeat([]byte{7}, 64<<10)}}
 	header := assignmentPageHeader{Through: 1, Count: 1}
-	base, size, err := captureInlineAssignmentPage(deliveries, header)
+	base, size, err := captureInlineAssignmentPage(deliveries, header, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	mode, modeSize, err := captureAssignmentReplica(deliveries, header, AssignmentCoverage{Term: 8, First: 90, Last: 95})
+	mode, modeSize, err := captureAssignmentReplica(deliveries, header, AssignmentCoverage{Term: 8, First: 90, Last: 95}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

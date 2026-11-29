@@ -33,7 +33,7 @@ func (m *selectedCountingMachine) CaptureAssignmentPage(request clusterqueue.Ass
 
 func TestSelectedAssignmentNormalEntryOneSelectionOnSaturationAndPromotion(t *testing.T) {
 	cache := clusterqueue.NewShardedHotPayloadCache()
-	machine := &selectedCountingMachine{ClusterMachine: NewClusterHotPayloadAssignmentMachine(cache.ForShard(1))}
+	machine := &selectedCountingMachine{ClusterMachine: NewClusterHotPayloadMachine(cache.ForShard(1))}
 	node, err := cluster.OpenLocal(cluster.Config{Directory: t.TempDir(), Shards: 1, ProcessDurability: true, ExperimentalAssignments: true, NewMachine: func(uint64) clusterraft.Machine { return machine }})
 	require.NoError(t, err)
 	defer node.Close()

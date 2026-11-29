@@ -122,7 +122,6 @@ func TestJournalDeferredReplyRestoredBodySurvivesDeleteBeforeEncode(t *testing.T
 	r := &deferredBodyRig{coldClaimRig: coldClaimRig{t: t, ctx: ctx}}
 	r.openGroup(node)
 
-	r.propose(clusterqueue.QueueCommand{Kind: clusterqueue.UpgradeMachine, MachineVersion: clusterqueue.MachineVersionPublishDedup})
 	b := r.declare("b")
 	want := r.publish("b", b, coldClaimPage)
 	r.open("b", b, 1)
@@ -149,7 +148,6 @@ func TestJournalDeferredReplyLiveColdBodySurvivesDeleteBeforeEncode(t *testing.T
 	r := &deferredBodyRig{coldClaimRig: coldClaimRig{t: t, ctx: ctx}}
 	r.openGroup(node)
 
-	r.propose(clusterqueue.QueueCommand{Kind: clusterqueue.UpgradeMachine, MachineVersion: clusterqueue.MachineVersionPublishDedup})
 	a, b := r.declare("a"), r.declare("b")
 	for range coldClaimFillerBatches {
 		r.publish("a", a, clusterqueue.MaxPublishBatchMessages)

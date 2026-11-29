@@ -25,7 +25,7 @@ func TestClusterPublishWaitsForShardCapacityInsteadOfNack(t *testing.T) {
 		total    = 1000
 		bodySize = 64 << 10
 	)
-	state := &localClusterMachine{}
+	state := &localClusterMachine{capMessages: shardTestMessages}
 	var refusals atomic.Int64
 	b := NewClusterBroker(clusterSubmitFunc(func(ctx context.Context, key string, wire []byte) ([]byte, error) {
 		reply, err := state.Submit(ctx, key, wire)
@@ -152,7 +152,7 @@ func isPublish(wire []byte) bool {
 }
 
 func TestClusterCapacityBusyIsRetriedAndUncertainIsNot(t *testing.T) {
-	state := &localClusterMachine{}
+	state := &localClusterMachine{capMessages: shardTestMessages}
 	var busy, uncertain atomic.Int64
 	var committed atomic.Int64
 	busy.Store(2)
@@ -181,7 +181,7 @@ func TestClusterCapacityBusyIsRetriedAndUncertainIsNot(t *testing.T) {
 }
 
 func TestClusterCapacityWaitEndsWithConnectionOrDeadline(t *testing.T) {
-	state := &localClusterMachine{}
+	state := &localClusterMachine{capMessages: shardTestMessages}
 	b := NewClusterBroker(state)
 	_, err := b.DeclareQueue("full", true, false, false, nil)
 	require.NoError(t, err)
@@ -215,7 +215,7 @@ func TestClusterCapacityWaitEndsWithConnectionOrDeadline(t *testing.T) {
 
 func TestClusterCapacityBurstClosedConnectionAbortsAndBusyResubmits(t *testing.T) {
 	const queue = "burst-wait"
-	state := &localClusterMachine{}
+	state := &localClusterMachine{capMessages: shardTestMessages}
 	var busy atomic.Int64
 	busy.Store(1)
 	var commits atomic.Int64
@@ -329,7 +329,7 @@ func TestClusterCapacityConcurrentFirstRefusalsCountOnce(t *testing.T) {
 
 func TestClusterCapacityConcurrentBurstsProposeAtMostTwicePerStep(t *testing.T) {
 	const queue = "stepped"
-	state := &localClusterMachine{}
+	state := &localClusterMachine{capMessages: shardTestMessages}
 	var proposals atomic.Int64
 	var counting atomic.Bool
 	b := NewClusterBroker(clusterSubmitFunc(func(ctx context.Context, key string, wire []byte) ([]byte, error) {
@@ -366,7 +366,7 @@ func TestClusterCapacityConcurrentBurstsProposeAtMostTwicePerStep(t *testing.T) 
 }
 
 func TestClusterPublishMessageAdmittedNeverWaits(t *testing.T) {
-	b := NewClusterBroker(&localClusterMachine{})
+	b := NewClusterBroker(&localClusterMachine{capMessages: shardTestMessages})
 	_, err := b.DeclareQueue("full", true, false, false, nil)
 	require.NoError(t, err)
 	fillShard(t, b, "full")
@@ -378,7 +378,7 @@ func TestClusterPublishMessageAdmittedNeverWaits(t *testing.T) {
 
 func TestClusterPublishOversizeIsNackedNotParked(t *testing.T) {
 	var proposed atomic.Int64
-	state := &localClusterMachine{}
+	state := &localClusterMachine{capMessages: shardTestMessages}
 	b := NewClusterBroker(clusterSubmitFunc(func(ctx context.Context, key string, wire []byte) ([]byte, error) {
 		if isPublish(wire) {
 			proposed.Add(1)
@@ -403,7 +403,7 @@ func TestClusterPublishRecordEncodeCapacityMapsToMaxLength(t *testing.T) {
 }
 
 func TestClusterPublishBurstToMissingQueueSettlesAllItems(t *testing.T) {
-	b := NewClusterBroker(&localClusterMachine{})
+	b := NewClusterBroker(&localClusterMachine{capMessages: shardTestMessages})
 	srv := &Server{Broker: b, Log: zap.NewNop(), Config: config.DefaultConfig()}
 	conn, _ := newPipeConnWithFrames(t)
 	ch := protocol.NewChannel(1, conn)
@@ -424,7 +424,7 @@ func (*shardedSubmitter) WorkShard(string) uint64 { return 7 }
 func TestClusterCapacityKeyIsTheShardWhenKnown(t *testing.T) {
 	require.Equal(t, "7", NewClusterBroker(&shardedSubmitter{}).capacityKey("a"))
 	require.Equal(t, "7", NewClusterBroker(&shardedSubmitter{}).capacityKey("b"))
-	require.Equal(t, "a", NewClusterBroker(&localClusterMachine{}).capacityKey("a"))
+	require.Equal(t, "a", NewClusterBroker(&localClusterMachine{capMessages: shardTestMessages}).capacityKey("a"))
 }
 
 // A busy refusal means the shard cannot take a proposal now, like a full one.
@@ -432,7 +432,7 @@ func TestClusterCapacityKeyIsTheShardWhenKnown(t *testing.T) {
 // backoff step instead of hammering the leader.
 func TestClusterCapacityBusyFeedsGateAndBoundsAttempts(t *testing.T) {
 	const queue = "busy-gate"
-	state := &localClusterMachine{}
+	state := &localClusterMachine{capMessages: shardTestMessages}
 	var attempts, commits atomic.Int64
 	var refuse atomic.Bool
 	refuse.Store(true)
@@ -472,7 +472,7 @@ func TestClusterCapacityBusyFeedsGateAndBoundsAttempts(t *testing.T) {
 
 func TestClusterBurstBusyFeedsGate(t *testing.T) {
 	const queue = "busy-burst"
-	state := &localClusterMachine{}
+	state := &localClusterMachine{capMessages: shardTestMessages}
 	var attempts atomic.Int64
 	var refuse atomic.Bool
 	refuse.Store(true)

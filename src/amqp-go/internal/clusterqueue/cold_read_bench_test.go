@@ -67,11 +67,6 @@ func BenchmarkColdClaimBatchEncode(b *testing.B) {
 				return response
 			}
 			inc := send(QueueCommand{Kind: DeclareQueue, Queue: "/cold-bench"}).Queue.Incarnation
-			upgrade, err := EncodeUpgradeMachine(MachineVersionIndexed)
-			if err != nil {
-				b.Fatal(err)
-			}
-			m.Apply(upgrade)
 			open := QueueCommand{Kind: OpenQueueSession, Queue: "/cold-bench", Incarnation: inc, Session: 1,
 				Owner: "bench", Prefetch: 100, Consumer: true, Deadline: 10}
 			send(open)

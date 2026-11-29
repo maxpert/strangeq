@@ -98,7 +98,7 @@ func TestClusterDeadLetterHeldLiveDestinationTakesCopies(t *testing.T) {
 
 func TestClusterDeadLetterRefMovesIntoLiveDestinationWithoutPressure(t *testing.T) {
 	const source, target = "source", "destination"
-	b, f := newRefMoveFixture(t, clusterqueue.MachineVersionRefMove)
+	b, f := newRefMoveFixture(t)
 	first := liveBodies(0, 2, 4<<10)
 	stageRefSource(t, b, source, target, first)
 	openLiveConsumer(t, b, target)

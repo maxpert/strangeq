@@ -24,12 +24,15 @@ func (b *journalBody) rawLen() int {
 	if b.splice != nil {
 		return b.splice.rawSize
 	}
-	return b.size
+	return b.stored()
 }
 
 // shareSpliced returns a new body that delivers prefix followed by b's
 // delivered bytes from skip on. b is never changed: captures and other
 // messages share it. The new body owns one reference on b's lease and hot entry.
+//
+// A headed b has no header in its journal record: the caller checked that skip is exactly the
+// head, so the spliced body is prefix followed by the whole record, and it drops the head.
 func (b *journalBody) shareSpliced(skip int, prefix []byte) *journalBody {
 	var oldPrefix []byte
 	var oldSkip int
@@ -37,6 +40,9 @@ func (b *journalBody) shareSpliced(skip int, prefix []byte) *journalBody {
 		oldPrefix, oldSkip = b.splice.prefix, b.splice.rawSkip
 	}
 	next := *b
+	if b.head != nil {
+		skip, next.head = 0, nil
+	}
 	next.assignmentDigest = nil
 	next.hotPayload, next.hotStart = nil, 0
 	sp := &journalSplice{rawSize: b.rawLen()}

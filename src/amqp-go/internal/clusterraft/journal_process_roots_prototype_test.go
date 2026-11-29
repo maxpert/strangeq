@@ -102,6 +102,7 @@ func TestPrototypeDualRootsRecoverLiveSurvivorAndExactPhysicalState(t *testing.T
 	survivor := bytes.Repeat([]byte{0xa3}, 24<<10)
 	apply(clusterqueue.QueueCommand{Kind: clusterqueue.PublishMessage, Queue: "held", Incarnation: held.Incarnation, Body: survivor})
 	var seenExtents = make(map[uint64]bool)
+	var fencedCommit uint64
 	storage := node.reader.(*journalSegmentReader).store
 	for i := range 16 {
 		body := bytes.Repeat([]byte{byte(i + 1)}, 24<<10)
@@ -112,6 +113,9 @@ func TestPrototypeDualRootsRecoverLiveSurvivorAndExactPhysicalState(t *testing.T
 		op.Kind, op.Sequence, op.Attempt = clusterqueue.AckMessage, op.Sequence+1, delivery.Attempt
 		apply(op)
 		require.NoError(t, group.Snapshot(ctx))
+		if i == 0 {
+			fencedCommit = group.Status().Commit
+		}
 		storage.mu.RLock()
 		for _, extent := range storage.manifest.extents {
 			seenExtents[extent.id] = true
@@ -120,7 +124,9 @@ func TestPrototypeDualRootsRecoverLiveSurvivorAndExactPhysicalState(t *testing.T
 	}
 	require.NoError(t, waitTestLocalWrites(ctx, group))
 	require.Zero(t, output.pressurePasses.Load(), "the proof needs an unpressured quota")
-	require.Equal(t, before, syncs.Load(), "normal process rolling and Group compaction cannot fence disposable bodies")
+	// The first checkpoint pins the survivor's span, which fences it: one journal
+	// sync and one root certification. The 16 disposable bodies add none.
+	require.Equal(t, before+2, syncs.Load(), "normal process rolling and Group compaction fence only the survivor")
 	require.FileExists(t, filepath.Join(dir, oldSnapshot), "previous physical snapshot must survive live compaction")
 	for _, extent := range physicalManifest.extents {
 		require.FileExists(t, storage.path(extent.id), "physical-root extent closure must remain owned")
@@ -133,6 +139,12 @@ func TestPrototypeDualRootsRecoverLiveSurvivorAndExactPhysicalState(t *testing.T
 		}
 		return false
 	}, time.Second, time.Millisecond, "normal compaction must dispose some process-only extent bytes")
+	// The survivor's fence moved the physical root to the checkpoint that pinned it.
+	physical, err = readProcessRecoveryRoot(filepath.Join(dir, processPhysicalRoot))
+	require.NoError(t, err)
+	physicalManifest, err = decodeJournalSegmentManifest(physical.Manifest)
+	require.NoError(t, err)
+	physicalCommit = fencedCommit
 	liveDir := copyPrototypeImage(t, dir)
 	resetDir := copyPrototypeImage(t, dir)
 	intentDir := copyPrototypeImage(t, dir)
@@ -159,26 +171,23 @@ func TestPrototypeDualRootsRecoverLiveSurvivorAndExactPhysicalState(t *testing.T
 		state, err := clusterqueue.DecodeResponse(reply)
 		require.NoError(t, err)
 		require.NoError(t, state.Err())
-		if expectSurvivor {
-			require.EqualValues(t, 1, state.Queue.Ready)
-			request, err := clusterqueue.EncodeCommand(clusterqueue.QueueCommand{Kind: clusterqueue.OpenQueueSession, Queue: "held", Incarnation: held.Incarnation, Session: 1, Owner: "survivor-reader", Consumer: true, Prefetch: 1, Deadline: 100})
-			require.NoError(t, err)
-			reply, err := restored.Propose(ctx, request)
-			require.NoError(t, err)
-			response, err := clusterqueue.DecodeResponse(reply)
-			require.NoError(t, err)
-			require.NoError(t, response.Err())
-			request, err = clusterqueue.EncodeCommand(clusterqueue.QueueCommand{Kind: clusterqueue.ClaimMessage, Queue: "held", Incarnation: held.Incarnation, Session: 1, Owner: "survivor-reader", Sequence: 1})
-			require.NoError(t, err)
-			reply, err = restored.Propose(ctx, request)
-			require.NoError(t, err)
-			response, err = clusterqueue.DecodeResponse(reply)
-			require.NoError(t, err)
-			require.NoError(t, response.Err())
-			require.Equal(t, survivor, response.Result.Delivery.Body)
-		} else {
-			require.Zero(t, state.Queue.Ready)
-		}
+		// The checkpoint that pinned the survivor fenced it, so every image holds it.
+		require.EqualValues(t, 1, state.Queue.Ready)
+		request, err := clusterqueue.EncodeCommand(clusterqueue.QueueCommand{Kind: clusterqueue.OpenQueueSession, Queue: "held", Incarnation: held.Incarnation, Session: 1, Owner: "survivor-reader", Consumer: true, Prefetch: 1, Deadline: 100})
+		require.NoError(t, err)
+		reply, err = restored.Propose(ctx, request)
+		require.NoError(t, err)
+		response, err := clusterqueue.DecodeResponse(reply)
+		require.NoError(t, err)
+		require.NoError(t, response.Err())
+		request, err = clusterqueue.EncodeCommand(clusterqueue.QueueCommand{Kind: clusterqueue.ClaimMessage, Queue: "held", Incarnation: held.Incarnation, Session: 1, Owner: "survivor-reader", Sequence: 1})
+		require.NoError(t, err)
+		reply, err = restored.Propose(ctx, request)
+		require.NoError(t, err)
+		response, err = clusterqueue.DecodeResponse(reply)
+		require.NoError(t, err)
+		require.NoError(t, response.Err())
+		require.Equal(t, survivor, response.Result.Delivery.Body)
 		if !process {
 			cert, err := readProcessRecoveryRoot(filepath.Join(image, processPhysicalRoot))
 			require.NoError(t, err)

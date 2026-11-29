@@ -23,6 +23,7 @@ import (
 	"github.com/maxpert/amqp-go/server"
 	"github.com/maxpert/amqp-go/server/management"
 	"github.com/maxpert/amqp-go/server/management/web"
+	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
 )
 
@@ -287,6 +288,9 @@ func main() {
 	if clusterNode != nil {
 		lineage, nodeID := clusterNode.Identity()
 		fmt.Printf("Cluster lineage: %s; node ID: %d\n", lineage, nodeID)
+		if collector != nil {
+			metrics.RegisterClusterTelemetry(prometheus.DefaultRegisterer, clusterNode.Telemetry)
+		}
 	}
 	serverBuilder := server.NewServerBuilder().WithConfig(cfg)
 	var clusterBroker *server.ClusterBroker

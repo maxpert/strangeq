@@ -169,15 +169,7 @@ type testClusterBroker struct {
 	config *config.AMQPConfig
 	node   *cluster.Node
 	broker *server.Server
-	// windowOff reports machine version 4 to the broker, so the publish window
-	// stays shut and every publish takes the synchronous path.
-	windowOff bool
 }
-
-// machineV4Node is a node whose broker sees machine version 4.
-type machineV4Node struct{ *cluster.Node }
-
-func (machineV4Node) MachineVersion() uint32 { return 4 }
 
 func (f *testClusterBroker) start(t *testing.T, initialize bool) {
 	t.Helper()
@@ -185,11 +177,7 @@ func (f *testClusterBroker) start(t *testing.T, initialize bool) {
 	n, err := openCluster(f.config, initialize)
 	require.NoError(t, err)
 	f.node = n
-	var submitter server.ClusterSubmitter = n
-	if f.windowOff {
-		submitter = machineV4Node{n}
-	}
-	b, err := server.NewServerBuilder().WithConfig(f.config).WithUnifiedBroker(server.NewClusterBroker(submitter)).Build()
+	b, err := server.NewServerBuilder().WithConfig(f.config).WithUnifiedBroker(server.NewClusterBroker(n)).Build()
 	require.NoError(t, err)
 	f.broker = b
 	exited := make(chan error, 1)

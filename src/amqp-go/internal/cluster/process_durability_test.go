@@ -156,7 +156,7 @@ func TestProcessActivationExistingIntentRequiresDirectoryFence(t *testing.T) {
 	want := peerActivation{Peer: Peer{ID: 1, Address: "127.0.0.1:7661"}, Listen: "127.0.0.1:7661"}
 	// Reproduce the state left by a successful link followed by a failed
 	// directory sync: the matching intent is visible but not yet trusted.
-	require.NoError(t, os.WriteFile(path, encode(want), 0600))
+	require.NoError(t, os.WriteFile(path, encodeWire(&want), 0600))
 	fenceFailure := errors.New("injected activation directory sync failure")
 	calls := 0
 	err := preparePeerActivationIntent(path, want, func(parent string) error {
@@ -175,5 +175,5 @@ func TestProcessActivationExistingIntentRequiresDirectoryFence(t *testing.T) {
 	require.Equal(t, 2, calls)
 	actual, err := os.ReadFile(path)
 	require.NoError(t, err)
-	require.Equal(t, encode(want), actual)
+	require.Equal(t, encodeWire(&want), actual)
 }

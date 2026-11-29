@@ -15,9 +15,8 @@ const publishBenchChunk = 256
 // full batch and one single record, 1 KiB each message.
 var publishBenchShapes = []struct{ messages, size int }{{64, 1 << 10}, {1, 1 << 10}}
 
-// publishBenchMachine is a machine at the newest version this tree accepts. It
-// only uses API that exists on the commit before publish dedup, so the same
-// file runs there.
+// publishBenchMachine is a machine with one queue. It only uses API that
+// exists on the commit before publish dedup, so the same file runs there.
 func publishBenchMachine(b *testing.B) (*Machine, QueueID) {
 	b.Helper()
 	m := &Machine{}
@@ -28,11 +27,6 @@ func publishBenchMachine(b *testing.B) (*Machine, QueueID) {
 	reply, err := DecodeResponse(m.Apply(declare))
 	if err != nil || reply.Err() != nil {
 		b.Fatalf("declare: %v %v", err, reply.Err())
-	}
-	for version := uint8(1); version < 16; version++ {
-		if upgrade, err := EncodeUpgradeMachine(version); err == nil {
-			m.Apply(upgrade)
-		}
 	}
 	return m, reply.Queue.Incarnation
 }

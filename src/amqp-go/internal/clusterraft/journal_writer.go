@@ -353,7 +353,11 @@ func (w *journalWriter) writeBatch(batch []journalRequest) error {
 		}
 		// A synchronous range write cannot fence earlier dirty frames. Only
 		// select it when this entire batch starts from a durable prefix.
+		syncStart := time.Now()
 		n, synced, err := writeJournalFrame(w.file, frame, w.offset, syncRequired && !w.dirty)
+		if synced {
+			w.stats.syncNanos.Add(uint64(time.Since(syncStart)))
+		}
 		if err != nil {
 			return fmt.Errorf("write raft journal at offset %d: %w", w.offset, err)
 		}
@@ -402,7 +406,10 @@ func (w *journalWriter) writeBatch(batch []journalRequest) error {
 		}
 	}
 	if segment, ok := w.file.(*journalSegmentOutput); ok && segment.store.processRoots != nil && syncRequired {
-		if err := segment.store.processRoots.certify(segment); err != nil {
+		certifyStart := time.Now()
+		err := segment.store.processRoots.certify(segment)
+		w.stats.syncNanos.Add(uint64(time.Since(certifyStart)))
+		if err != nil {
 			return err
 		}
 		w.dirty = false
@@ -422,7 +429,10 @@ func (w *journalWriter) sync() error {
 	if !w.dirty {
 		return nil
 	}
-	if err := w.file.Sync(); err != nil {
+	syncStart := time.Now()
+	err := w.file.Sync()
+	w.stats.syncNanos.Add(uint64(time.Since(syncStart)))
+	if err != nil {
 		return fmt.Errorf("sync raft journal at offset %d: %w", w.offset, err)
 	}
 	w.stats.syncs.Add(1)

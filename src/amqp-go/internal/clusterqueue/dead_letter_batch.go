@@ -40,21 +40,18 @@ func encodeDeadLetterPublishBatch(queue string, incarnation QueueID, records []D
 		return nil, ErrInvalidCommand
 	}
 	size := 0
-	var version byte
+	var flags byte
 	for _, record := range records {
 		if record.WireBytes() > MaxDeadLetterPublishBatchBytes-size {
 			return nil, ErrCapacity
 		}
 		size += record.WireBytes()
-		version = max(version, record.Record.packedVersion())
+		flags = max(flags, record.Record.packedVersion())
 	}
 	command := QueueCommand{Kind: PublishDeadLetterBatch, Queue: queue, Incarnation: incarnation, CommandDedup: dedup}
-	frame, err := encodeFrameHeader(command, size)
+	frame, err := commandFrame(&command, flags, size, 0)
 	if err != nil {
 		return nil, err
-	}
-	if version != 0 {
-		frame[0] = version
 	}
 	logicalBytes := size
 	for i, record := range records {
@@ -192,7 +189,6 @@ func validateDeadLetterPublishRecords(body []byte, command QueueCommand) error {
 
 func (m *Machine) applyDeadLetterUpdates(updates []DeadLetterUpdate) QueueResponse {
 	var reply QueueResponse
-	crossLend := m.state.Version >= MachineVersionCrossLend
 	for i, update := range updates {
 		switch {
 		case update.Authorize != "":
@@ -206,15 +202,13 @@ func (m *Machine) applyDeadLetterUpdates(updates []DeadLetterUpdate) QueueRespon
 			}
 			continue
 		case update.Lend != "":
-			if crossLend && m.lendDeadLetter(update.ID, update.Lend) {
+			if m.lendDeadLetter(update.ID, update.Lend) {
 				reply.DeadLetterApplied |= uint64(1) << i
 			}
 			continue
 		case update.Release != "":
-			if crossLend {
-				m.releaseDeadLetter(update.ID, update.Release)
-				reply.DeadLetterApplied |= uint64(1) << i
-			}
+			m.releaseDeadLetter(update.ID, update.Release)
+			reply.DeadLetterApplied |= uint64(1) << i
 			continue
 		}
 		if result := m.updateDeadLetter(update); result.Code != "" {
@@ -228,7 +222,7 @@ func (m *Machine) applyDeadLetterUpdates(updates []DeadLetterUpdate) QueueRespon
 			if !slices.Equal(entry.Remaining, update.Plan) {
 				continue
 			}
-			if crossLend && len(entry.Lent) != 0 {
+			if len(entry.Lent) != 0 {
 				// The Plan bit fences a copy, and a lent destination takes none.
 				continue
 			}

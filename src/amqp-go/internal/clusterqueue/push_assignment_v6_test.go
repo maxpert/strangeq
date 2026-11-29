@@ -32,7 +32,7 @@ func pageRequest(open QueueCommand, after AttemptID) AssignmentRequest {
 }
 
 func TestAssignmentPageReadyRoundTrip(t *testing.T) {
-	m := new(NewAssignmentMachine())
+	m := new(Machine)
 	open := pushFixture(t, m, 2)
 	publishN(t, m, open.Incarnation, 5)
 	request := pageRequest(open, 0)
@@ -73,14 +73,14 @@ func mustPage(t *testing.T, m *Machine, request AssignmentRequest) []byte {
 
 func TestAssignmentPageReadyIsBoundedAndOmittedAtZero(t *testing.T) {
 	request := AssignmentRequest{Queue: queueName, Incarnation: 1, Session: 1, Owner: "o", Limit: 1, Bytes: 1}
-	over, err := encodeFrame(assignmentPageHeader{Through: 0, Ready: maxIndexedMessages + 1}, nil)
-	require.NoError(t, err)
-	_, _, _, err = DecodeAssignmentPageReady(over, request)
+	over := pageFrame(t, frameTag, kindAssignmentPage, &assignmentPageHeader{Through: 0, Ready: maxIndexedMessages + 1}, nil)
+	_, _, _, err := DecodeAssignmentPageReady(over, request)
 	require.ErrorIs(t, err, ErrInvalidCommand)
 
-	zero, err := encodeFrame(assignmentPageHeader{}, nil)
+	zero := pageFrame(t, frameTag, kindAssignmentPage, &assignmentPageHeader{}, nil)
+	_, _, meta, _, err := parseFrame(zero, frameTag)
 	require.NoError(t, err)
-	require.NotContains(t, string(zero), "Ready", "a zero depth keeps the pre-V6 page bytes")
+	require.Equal(t, []byte{0x80}, meta, "a zero depth is not written")
 }
 
 func TestLocalAssignmentPageCarriesReady(t *testing.T) {
@@ -98,47 +98,12 @@ func TestLocalAssignmentPageCarriesReady(t *testing.T) {
 	}
 }
 
-func upgradeToVersion(t *testing.T, m *Machine, version uint8) {
-	t.Helper()
-	data, err := EncodeUpgradeMachine(version)
-	require.NoError(t, err)
-	require.NoError(t, mustDecode(t, m.Apply(data)).Err())
-	require.Equal(t, version, m.MachineVersion())
-}
-
 // defaultMachines are the two machines the default engine builds: plain and
 // with the node-wide hot payload cache. Neither is an assignment machine.
 func defaultMachines() map[string]func() *Machine {
 	return map[string]func() *Machine{
 		"default":     func() *Machine { return &Machine{} },
 		"hot payload": func() *Machine { return new(NewHotPayloadMachine(NewHotPayloadCache())) },
-	}
-}
-
-func TestV6AssignmentFramesRefusedBelowV6(t *testing.T) {
-	for name, build := range defaultMachines() {
-		t.Run(name, func(t *testing.T) {
-			m := build()
-			upgradeToVersion(t, m, MachineVersionPipelines)
-			declared := apply(t, m, QueueCommand{Kind: DeclareQueue, Queue: queueName})
-			require.NoError(t, declared.Err())
-			pull := QueueCommand{Kind: OpenQueueSession, Queue: queueName, Incarnation: declared.Queue.Incarnation,
-				Session: 1, Owner: "pull", Prefetch: 3, Consumer: true, Deadline: 100}
-			require.NoError(t, apply(t, m, pull).Err())
-			before := stateImage(t, m)
-
-			push := pull
-			push.Session, push.Owner, push.AutoAssign = 2, "push", true
-			require.ErrorIs(t, apply(t, m, push).Err(), ErrInvalidCommand, "AutoAssign open below V6")
-			credit := QueueCommand{Kind: SetAssignmentCredit, Queue: queueName, Incarnation: pull.Incarnation,
-				Session: 1, Owner: "pull", Sequence: 1, Prefetch: 5}
-			require.ErrorIs(t, apply(t, m, credit).Err(), ErrInvalidCommand, "SetAssignmentCredit below V6")
-			require.Equal(t, before, stateImage(t, m), "a refused frame changes nothing")
-
-			upgradeToVersion(t, m, MachineVersionPushAssignments)
-			require.NoError(t, apply(t, m, push).Err(), "AutoAssign open at V6")
-			require.True(t, m.state.Queues[queueName].Sessions[2].AutoAssign)
-		})
 	}
 }
 
@@ -233,7 +198,6 @@ func TestV6DefaultMachineAssignsOnPublishAndSettle(t *testing.T) {
 		for _, dead := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/dead-letter=%v", name, dead), func(t *testing.T) {
 				m := build()
-				upgradeToVersion(t, m, MachineVersionPushAssignments)
 				pushScript(t, m, dead)
 			})
 		}
@@ -242,7 +206,6 @@ func TestV6DefaultMachineAssignsOnPublishAndSettle(t *testing.T) {
 
 func TestV6SnapshotRoundTripDefaultMachine(t *testing.T) {
 	m := &Machine{}
-	upgradeToVersion(t, m, MachineVersionPushAssignments)
 	declared := apply(t, m, QueueCommand{Kind: DeclareQueue, Queue: queueName})
 	require.NoError(t, declared.Err())
 	inc := declared.Queue.Incarnation
@@ -255,15 +218,14 @@ func TestV6SnapshotRoundTripDefaultMachine(t *testing.T) {
 	q := m.state.Queues[queueName]
 	require.Equal(t, []SessionID{2}, q.pushEligible, "session 1 is full, session 2 still has credit")
 
-	state, refs, legacy, err := m.CaptureRefSnapshot()()
+	state, refs, err := m.CaptureRefSnapshot()()
 	require.NoError(t, err)
-	require.False(t, legacy)
 	restored := &Machine{}
 	require.NoError(t, restored.RestoreRefs(state, refs, (&fakeJournal{}).retain))
 	rq := restored.state.Queues[queueName]
 	require.Equal(t, q.pushEligible, rq.pushEligible)
 	require.Equal(t, q.LastAssignedSession, rq.LastAssignedSession)
-	require.Equal(t, stateImage(t, m), stateImage(t, restored))
+	require.Equal(t, mustSnapshot(t, m), mustSnapshot(t, restored))
 
 	for step, c := range []QueueCommand{
 		{Kind: PublishMessage, Queue: queueName, Incarnation: inc, Body: []byte("next")},
@@ -273,59 +235,12 @@ func TestV6SnapshotRoundTripDefaultMachine(t *testing.T) {
 	} {
 		require.Equal(t, apply(t, m, c), apply(t, restored, c), "step %d", step)
 	}
-	require.Equal(t, stateImage(t, m), stateImage(t, restored))
+	require.Equal(t, mustSnapshot(t, m), mustSnapshot(t, restored))
 	require.Equal(t, q.pushEligible, rq.pushEligible)
-}
-
-func TestV6RestoreGatesAutoAssignOnTheSnapshotVersion(t *testing.T) {
-	v6 := &Machine{}
-	upgradeToVersion(t, v6, MachineVersionPushAssignments)
-	open := pushFixture(t, v6, 2)
-	publishN(t, v6, open.Incarnation, 3)
-	state, refs, _, err := v6.CaptureRefSnapshot()()
-	require.NoError(t, err)
-
-	forged := forgeRefHeader(t, state, func(h *refSnapshotHeader) { h.State.Version = MachineVersionPipelines })
-	target := &Machine{}
-	err = target.RestoreRefs(forged, refs, (&fakeJournal{}).retain)
-	require.Error(t, err, "a V5 snapshot cannot hold a registered consumer")
-	require.ErrorContains(t, err, "in snapshot")
-
-	require.NoError(t, (&Machine{}).RestoreRefs(state, refs, (&fakeJournal{}).retain))
-}
-
-func TestV6V5SnapshotRestoresThenUpgrades(t *testing.T) {
-	v5 := &Machine{}
-	upgradeToVersion(t, v5, MachineVersionPipelines)
-	declared := apply(t, v5, QueueCommand{Kind: DeclareQueue, Queue: queueName})
-	require.NoError(t, declared.Err())
-	inc := declared.Queue.Incarnation
-	pull := QueueCommand{Kind: OpenQueueSession, Queue: queueName, Incarnation: inc, Session: 1, Owner: "pull",
-		Prefetch: 2, Consumer: true, Deadline: 100}
-	require.NoError(t, apply(t, v5, pull).Err())
-	publishN(t, v5, inc, 3)
-	require.NoError(t, apply(t, v5, QueueCommand{Kind: ClaimMessage, Queue: queueName, Incarnation: inc,
-		Session: 1, Owner: "pull", Sequence: 1}).Err())
-
-	state, refs, _, err := v5.CaptureRefSnapshot()()
-	require.NoError(t, err)
-	restored := &Machine{}
-	require.NoError(t, restored.RestoreRefs(state, refs, (&fakeJournal{}).retain))
-	require.EqualValues(t, MachineVersionPipelines, restored.MachineVersion())
-
-	push := pull
-	push.Session, push.Owner, push.AutoAssign = 2, "push", true
-	require.ErrorIs(t, apply(t, restored, push).Err(), ErrInvalidCommand)
-	upgradeToVersion(t, restored, MachineVersionPushAssignments)
-	require.NoError(t, apply(t, restored, push).Err())
-	rq := restored.state.Queues[queueName]
-	require.Len(t, rq.Sessions[2].Flights, 2, "the new push consumer takes the 2 ready messages")
-	require.Len(t, rq.Sessions[1].Flights, 1, "the pull session keeps its claim")
 }
 
 func TestV6WindowedSettlesReplayOnPushSession(t *testing.T) {
 	m := &Machine{}
-	upgradeToVersion(t, m, MachineVersionPushAssignments)
 	open := pushFixture(t, m, 8)
 	publishN(t, m, open.Incarnation, 16)
 	settle := func(seq uint64, attempts ...AttemptID) QueueCommand {
@@ -340,12 +255,12 @@ func TestV6WindowedSettlesReplayOnPushSession(t *testing.T) {
 	sess := m.state.Queues[queueName].Sessions[1]
 	require.Len(t, sess.Flights, 8, "every settle refilled its credit")
 	require.EqualValues(t, 16, sess.AssignedThrough)
-	image := stateImage(t, m)
+	image := mustSnapshot(t, m)
 
 	replay := apply(t, m, settle(2, 3, 4))
 	require.NoError(t, replay.Err())
 	require.Equal(t, replies[2], replay, "sequence 2 answers from the ring")
-	require.Equal(t, image, stateImage(t, m), "a replay settles and assigns nothing")
+	require.Equal(t, image, mustSnapshot(t, m), "a replay settles and assigns nothing")
 	require.ErrorIs(t, apply(t, m, settle(2, 3, 5)).Err(), ErrSequenceConflict)
 	require.ErrorIs(t, apply(t, m, settle(6, 9, 10)).Err(), ErrSequenceGap)
 	require.NoError(t, apply(t, m, settle(5, 9, 10)).Err())
@@ -359,7 +274,6 @@ func coldPushPair(t *testing.T, prefetch uint32) (m, twin *Machine, node *nodeJo
 	node.pad(777)
 	m, twin = &Machine{}, &Machine{}
 	for _, machine := range []*Machine{m, twin} {
-		upgradeToVersion(t, machine, MachineVersionPushAssignments)
 		open = pushFixture(t, machine, prefetch)
 	}
 	m.state.inlineBytes = maxInlineBodyBytes

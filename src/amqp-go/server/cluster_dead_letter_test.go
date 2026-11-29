@@ -261,7 +261,7 @@ func TestClusterDeadLetterRetriesAnAmbiguousTargetBatch(t *testing.T) {
 	require.False(t, f.machine.queues.HasDeadLetters())
 	target, err = b.describe(t.Context(), deadLetterBatchTarget)
 	require.NoError(t, err)
-	require.EqualValues(t, 2*count, target.Ready, "ambiguous cross-shard outcomes may duplicate")
+	require.EqualValues(t, count, target.Ready, "a resent cross-shard copy names its source, so it stores once")
 }
 
 func TestClusterDeadLetterBlockedExchangeDoesNotStallPage(t *testing.T) {

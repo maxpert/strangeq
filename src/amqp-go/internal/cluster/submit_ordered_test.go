@@ -48,7 +48,6 @@ func TestSubmitOrderedKeepsCallOrderOnLeaderAndFollower(t *testing.T) {
 	leaderIndex := c.leader()
 	leader, follower := c.nodes[leaderIndex], c.nodes[1-leaderIndex]
 	s := openQueueSession(t, leader, "ordered")
-	submitCommand(t, leader, clusterqueue.QueueCommand{Kind: clusterqueue.UpgradeMachine, MachineVersion: clusterqueue.MachineVersionIndexed})
 
 	submitOrderedPublishes(t, leader, s.queue, "L", 16)
 	submitOrderedPublishes(t, follower, s.queue, "F", 4)
@@ -118,7 +117,7 @@ func TestSubmitOrderedAnswersRefusedCommandWithoutProposing(t *testing.T) {
 		c.start(i)
 	}
 	leader := c.nodes[c.leader()]
-	wait, err := leader.SubmitOrdered(context.Background(), "q", []byte{2, 0, 0})
+	wait, err := leader.SubmitOrdered(context.Background(), "q", []byte{5, byte(clusterqueue.SetAssignmentCredit), 0, 0, 0, 0, 0, 0, 0, 0, 0})
 	require.NoError(t, err)
 	body, err := wait(context.Background())
 	require.NoError(t, err)

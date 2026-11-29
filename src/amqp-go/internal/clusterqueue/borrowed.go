@@ -32,16 +32,6 @@ type borrowKey struct {
 	queue                 string
 }
 
-// BorrowRelease is one outbox entry: the borrowed message of Queue that names
-// the custodian's dead letter is gone, and the custodian may release the body.
-// Bytes is the envelope size that the entry keeps charged against the shard's
-// heap cap until the entry is cleared. A cleared slot has Custodian zero.
-type BorrowRelease struct {
-	Custodian, DeadLetter uint64
-	Queue                 string
-	Bytes                 uint32
-}
-
 func (r BorrowRelease) key() borrowKey { return borrowKey{r.Custodian, r.DeadLetter, r.Queue} }
 
 func borrowKeyOf(ref clusterpayload.BorrowRef) borrowKey {
@@ -64,7 +54,7 @@ func nextBorrowedRecord(body []byte) (env, rest []byte, ok bool) {
 // validBorrowedDeadLetters checks what a kind 26 command alone can show: every
 // record is a well formed borrowed envelope for the command's own queue.
 func validBorrowedDeadLetters(c QueueCommand) bool {
-	if !validQueueName(c.Queue) || c.DeadLetterMove != 0 || c.DeadLetterUpdates != nil || c.MachineVersion != 0 ||
+	if !validQueueName(c.Queue) || c.DeadLetterMove != 0 || c.DeadLetterUpdates != nil ||
 		!onlyDeadLetterMetadata(c) || len(c.Body) == 0 || len(c.Body) > MaxBorrowedBatchBytes {
 		return false
 	}
@@ -100,7 +90,8 @@ func EncodeBorrowedDeadLetters(queue string, incarnation QueueID, envelopes [][]
 	if size > MaxBorrowedBatchBytes {
 		return nil, ErrCapacity
 	}
-	frame, err := encodeFrameHeader(QueueCommand{Kind: PublishBorrowedDeadLetters, Queue: queue, Incarnation: incarnation}, size)
+	command := QueueCommand{Kind: PublishBorrowedDeadLetters, Queue: queue, Incarnation: incarnation}
+	frame, err := commandFrame(&command, 0, size, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -126,7 +117,7 @@ func nextBorrowKey(body []byte) (key borrowKey, rest []byte, ok bool) {
 }
 
 func validClearBorrowReleases(c QueueCommand) bool {
-	if c.Queue != "" || c.Incarnation != 0 || c.DeadLetterMove != 0 || c.DeadLetterUpdates != nil || c.MachineVersion != 0 ||
+	if c.Queue != "" || c.Incarnation != 0 || c.DeadLetterMove != 0 || c.DeadLetterUpdates != nil ||
 		!onlyDeadLetterMetadata(c) || len(c.Body) == 0 {
 		return false
 	}
@@ -156,7 +147,12 @@ func EncodeClearBorrowReleases(releases []BorrowRelease) ([]byte, error) {
 		body = binary.BigEndian.AppendUint64(body, r.DeadLetter)
 		body = append(append(body, byte(len(r.Queue))), r.Queue...)
 	}
-	return encodeFrame(QueueCommand{Kind: ClearBorrowReleases}, body)
+	command := QueueCommand{Kind: ClearBorrowReleases}
+	frame, err := commandFrame(&command, 0, len(body), 0)
+	if err != nil {
+		return nil, err
+	}
+	return append(frame, body...), nil
 }
 
 // applyBorrowedPublish stores each record as a borrowed message. The caller
@@ -190,15 +186,12 @@ func (m *Machine) borrowDeadLetter(q *queueState, env []byte) string {
 	if _, waiting := s.releaseIndex[key]; waiting {
 		return ""
 	}
-	dedup := s.Version >= MachineVersionPublishDedup
-	if dedup {
-		if _, copied := s.copyIndex[copyKey{ref.Custodian, ref.DeadLetter, q.ID}]; copied {
-			// The queue already holds this dead letter. Store no loan: release
-			// the custodian's body at once. This needs no room, so it also runs
-			// at the cap.
-			s.appendBorrowRelease(key, 0)
-			return ""
-		}
+	if _, copied := s.copyIndex[copyKey{ref.Custodian, ref.DeadLetter, q.ID}]; copied {
+		// The queue already holds this dead letter. Store no loan: release
+		// the custodian's body at once. This needs no room, so it also runs
+		// at the cap.
+		s.appendBorrowRelease(key, 0)
+		return ""
 	}
 	if s.splicedBytes+s.borrowedBytes+uint64(len(env)) > maxSplicedBytes {
 		return errorsToCode[ErrCapacity]
@@ -213,9 +206,7 @@ func (m *Machine) borrowDeadLetter(q *queueState, env []byte) string {
 	}
 	s.borrows[key] = struct{}{}
 	s.borrowedBytes += uint64(len(env))
-	if dedup {
-		s.addCopyKey(ref.Custodian, ref.DeadLetter, q.ID)
-	}
+	s.addCopyKey(ref.Custodian, ref.DeadLetter, q.ID)
 	return ""
 }
 
@@ -310,16 +301,28 @@ func (m *Machine) CaptureBorrowReleasePage(after int) (func() ([]byte, error), i
 	if next >= len(all) {
 		next = 0
 	}
-	return func() ([]byte, error) { return encodeFrame(page, nil) }, next
+	return func() ([]byte, error) {
+		release := borrowReleasePage{Releases: page}
+		var scratch [metaScratchBytes]byte
+		meta, err := release.MarshalMsg(scratch[:0])
+		if err != nil {
+			return nil, err
+		}
+		return appendFrame(frameTag, kindBorrowReleasePage, 0, meta, 0, 0)
+	}, next
 }
 
 // DecodeBorrowReleasePage reads a page from CaptureBorrowReleasePage.
 func DecodeBorrowReleasePage(frame []byte) ([]BorrowRelease, error) {
-	var page []BorrowRelease
-	body, err := decodeFrame(frame, &page)
-	if err != nil || len(body) != 0 || len(page) > MaxClearBorrowReleases {
+	kind, flags, meta, body, err := parseFrame(frame, frameTag)
+	if err != nil || kind != kindBorrowReleasePage || flags != 0 || len(body) != 0 {
 		return nil, ErrInvalidCommand
 	}
+	var release borrowReleasePage
+	if rest, err := release.UnmarshalMsg(meta); err != nil || len(rest) != 0 {
+		return nil, ErrInvalidCommand
+	}
+	page := release.Releases
 	for _, r := range page {
 		if r.Custodian == 0 || r.DeadLetter == 0 || !validQueueName(r.Queue) {
 			return nil, ErrInvalidCommand
@@ -337,13 +340,10 @@ func (s *machineState) validateBorrowReleases() error {
 	if len(s.BorrowReleases) == 0 {
 		return nil
 	}
-	if s.Version < MachineVersionCrossLend {
-		return fmt.Errorf("%w: outbox at version %d", errInvalidBorrowSnapshot, s.Version)
-	}
 	s.releaseIndex = make(map[borrowKey]int, len(s.BorrowReleases))
 	for i, r := range s.BorrowReleases {
 		if r.Custodian == 0 || r.DeadLetter == 0 || !validQueueName(r.Queue) || len(r.Queue) > 255 ||
-			r.Bytes == 0 && s.Version < MachineVersionPublishDedup || r.Bytes > maxMessageBytes {
+			r.Bytes > maxMessageBytes {
 			return fmt.Errorf("%w: bad outbox entry", errInvalidBorrowSnapshot)
 		}
 		if _, dup := s.releaseIndex[r.key()]; dup {
@@ -360,7 +360,7 @@ func (s *machineState) validateBorrowReleases() error {
 // uses, and rebuilds the live set. container is the queue that holds it, or the
 // source of a pending dead letter.
 func (s *machineState) registerBorrow(container string, message messageState) error {
-	if s.Version < MachineVersionCrossLend || message.cold != nil || message.LogicalSize != 0 || message.Spliced != 0 {
+	if message.cold != nil || message.LogicalSize != 0 || message.Spliced != 0 {
 		return fmt.Errorf("%w: unexpected borrowed message", errInvalidBorrowSnapshot)
 	}
 	_, ref, err := clusterpayload.ParseBorrowedEnvelope(message.Body, maxMessageBytes)

@@ -85,6 +85,20 @@ func Unpack(body []byte, expected uint64, version byte) ([]byte, error) {
 	return s2.Decode(nil, body)
 }
 
+// RawHeaderLen is the length of the raw envelope header at the start of envelope: 7 bytes, the
+// exchange, the routing key and the content header the u32 at byte 3 sizes. It is 0 unless
+// envelope starts with a complete one.
+func RawHeaderLen(envelope []byte) int {
+	if len(envelope) < 7 || envelope[0] != RawEnvelope {
+		return 0
+	}
+	end := 7 + uint64(envelope[1]) + uint64(envelope[2]) + uint64(binary.BigEndian.Uint32(envelope[3:7]))
+	if end > uint64(len(envelope)) {
+		return 0
+	}
+	return int(end)
+}
+
 // EnvelopeSize accounts for a packed envelope at its original size. The
 // queue retains the encoded bytes, which need no expansion until delivery.
 func EnvelopeSize(envelope []byte) (int, error) {

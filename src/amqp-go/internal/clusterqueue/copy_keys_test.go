@@ -10,14 +10,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// copyFix is a destination shard with one durable queue, borrowDLQ, at a
-// machine version.
+// copyFix is a destination shard with one durable queue, borrowDLQ.
 type copyFix struct{ *borrowFix }
 
-func newCopyFix(t *testing.T, version uint8) *copyFix {
+func newCopyFix(t *testing.T) *copyFix {
 	t.Helper()
 	f := &borrowFix{t: t, m: &Machine{}, inc: map[string]QueueID{}, sess: map[string]QueueCommand{}}
-	toVersion(t, f.m, version)
 	f.declare(borrowDLQ, false)
 	return &copyFix{f}
 }
@@ -78,7 +76,7 @@ func requireCopyState(t *testing.T, m *Machine) {
 }
 
 func TestCopyKeyDedupesResentCopy(t *testing.T) {
-	f := newCopyFix(t, MachineVersionPublishDedup)
+	f := newCopyFix(t)
 
 	first := f.copy(7, 5)
 	require.NoError(t, first.Err())
@@ -110,7 +108,7 @@ func TestCopyKeyDedupesResentCopy(t *testing.T) {
 }
 
 func TestCopyKeyRecordsNothingForARefusedCopy(t *testing.T) {
-	f := newCopyFix(t, MachineVersionPublishDedup)
+	f := newCopyFix(t)
 	f.m.state.messages = maxIndexedMessages
 	refused := f.copy(7, 5)
 	require.ErrorIs(t, refused.Err(), ErrCapacity)
@@ -128,7 +126,7 @@ func TestCopyKeyRecordsNothingForARefusedCopy(t *testing.T) {
 
 func TestCopyKeyEvictionAndTTL(t *testing.T) {
 	t.Run("the oldest key goes at the cap", func(t *testing.T) {
-		f := newCopyFix(t, MachineVersionPublishDedup)
+		f := newCopyFix(t)
 		for id := uint64(1); id <= maxCopyKeys; id++ {
 			wire, err := EncodeDeadLetterCopy(borrowDLQ, f.inc[borrowDLQ], 7, id, PublishRecord{Body: []byte("x")})
 			require.NoError(t, err)
@@ -160,7 +158,7 @@ func TestCopyKeyEvictionAndTTL(t *testing.T) {
 	})
 
 	t.Run("120 ticks drop the head only", func(t *testing.T) {
-		f := newCopyFix(t, MachineVersionPublishDedup)
+		f := newCopyFix(t)
 		require.NoError(t, f.copy(7, 1).Err()) // tick 0
 		f.tick(5)
 		require.NoError(t, f.copy(7, 2).Err()) // tick 5
@@ -184,7 +182,7 @@ func TestCopyKeyEvictionAndTTL(t *testing.T) {
 	})
 
 	t.Run("a wall clock never expires a key", func(t *testing.T) {
-		f := newCopyFix(t, MachineVersionPublishDedup)
+		f := newCopyFix(t)
 		require.NoError(t, f.copy(7, 1).Err())
 		for i := range 119 {
 			expireTick(t, f.m, deadLetterTestTime/2+int64(i)*int64(3600e9))
@@ -197,56 +195,18 @@ func TestCopyKeyEvictionAndTTL(t *testing.T) {
 	})
 }
 
-func TestCopySourceVersionGate(t *testing.T) {
-	for _, version := range []uint8{0, MachineVersionIndexed, MachineVersionCrossLend} {
-		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
-			m := &Machine{}
-			if version != 0 {
-				toVersion(t, m, version)
-			}
-			wireCopy, err := EncodeDeadLetterCopy("nowhere", 0, 7, 5, copyRecord(5))
-			require.NoError(t, err)
-			wireBatch, err := EncodeDeadLetterCopyBatch("nowhere", 0, 7, []uint64{5}, []DeadLetterPublishRecord{{Record: copyRecord(5)}})
-			require.NoError(t, err)
-			before := stateImage(t, m)
-			for _, wire := range [][]byte{wireCopy, wireBatch} {
-				require.ErrorIs(t, mustDecode(t, m.Apply(wire)).Err(), ErrInvalidCommand,
-					"refused before the queue lookup, so before ErrQueueNotFound")
-			}
-			require.Equal(t, before, stateImage(t, m), "state is unchanged")
-		})
-	}
-
-	t.Run("an existing queue stores nothing", func(t *testing.T) {
-		f := newCopyFix(t, MachineVersionCrossLend)
-		require.ErrorIs(t, f.copy(7, 5).Err(), ErrInvalidCommand)
-		require.ErrorIs(t, f.copyBatch(7, 5).Err(), ErrInvalidCommand)
-		require.Zero(t, f.depth())
-		require.Empty(t, f.m.state.CopyKeys)
-	})
-
-	t.Run("version 4 reaches the queue lookup", func(t *testing.T) {
-		m, _ := dedupMachine(t, MachineVersionPublishDedup)
-		wire, err := EncodeDeadLetterCopy("nowhere", 0, 7, 5, copyRecord(5))
-		require.NoError(t, err)
-		require.ErrorIs(t, mustDecode(t, m.Apply(wire)).Err(), ErrQueueNotFound)
-	})
-
-	t.Run("plain dead-letter publishes are unchanged below 4", func(t *testing.T) {
-		f := newCopyFix(t, MachineVersionCrossLend)
-		wire, err := EncodeDeadLetterPublish(borrowDLQ, f.inc[borrowDLQ], 0, copyRecord(5))
-		require.NoError(t, err)
-		require.NoError(t, mustDecode(t, f.m.Apply(wire)).Err())
-		batch, err := EncodeDeadLetterPublishBatch(borrowDLQ, f.inc[borrowDLQ], []DeadLetterPublishRecord{{Record: copyRecord(6)}})
-		require.NoError(t, err)
-		require.NoError(t, mustDecode(t, f.m.Apply(batch)).Err())
-		require.Equal(t, 2, f.depth())
-	})
+func TestCopyToAMissingQueueReachesTheQueueLookup(t *testing.T) {
+	m := &Machine{}
+	wire, err := EncodeDeadLetterCopy("nowhere", 0, 7, 5, copyRecord(5))
+	require.NoError(t, err)
+	require.ErrorIs(t, mustDecode(t, m.Apply(wire)).Err(), ErrQueueNotFound)
+	batch, err := EncodeDeadLetterCopyBatch("nowhere", 0, 7, []uint64{5}, []DeadLetterPublishRecord{{Record: copyRecord(5)}})
+	require.NoError(t, err)
+	require.ErrorIs(t, mustDecode(t, m.Apply(batch)).Err(), ErrQueueNotFound)
 }
 
 func TestCopyToNonDurableQueueIsRefusedWholesale(t *testing.T) {
 	m := &Machine{}
-	toVersion(t, m, MachineVersionPublishDedup)
 	declared := apply(t, m, QueueCommand{Kind: DeclareQueue, Queue: "transient"})
 	require.NoError(t, declared.Err())
 	wire, err := EncodeDeadLetterCopy("transient", declared.Queue.Incarnation, 7, 5, copyRecord(5))
@@ -260,9 +220,9 @@ func TestCopyToNonDurableQueueIsRefusedWholesale(t *testing.T) {
 }
 
 func TestLendAfterCopyQueuesRelease(t *testing.T) {
-	custodian := newCustodyFix(t, MachineVersionPublishDedup, 1, 40<<10, borrowDLQ)
+	custodian := newCustodyFix(t, 1, 40<<10, borrowDLQ)
 	id := custodian.ids[0]
-	dest := newCopyFix(t, MachineVersionPublishDedup)
+	dest := newCopyFix(t)
 
 	require.NoError(t, dest.copy(borrowCustodian, id).Err())
 	require.Equal(t, 1, dest.depth())
@@ -300,7 +260,7 @@ func TestLendAfterCopyQueuesRelease(t *testing.T) {
 
 func TestCopyAfterLendIsNoOp(t *testing.T) {
 	t.Run("a live borrow", func(t *testing.T) {
-		f := newCopyFix(t, MachineVersionPublishDedup)
+		f := newCopyFix(t)
 		require.EqualValues(t, 1, f.borrow(borrowDLQ, f.env(borrowDLQ, 5)).DeadLetterApplied)
 		require.Equal(t, 1, f.depth())
 
@@ -316,7 +276,7 @@ func TestCopyAfterLendIsNoOp(t *testing.T) {
 	})
 
 	t.Run("a release waiting in the outbox", func(t *testing.T) {
-		f := newCopyFix(t, MachineVersionPublishDedup)
+		f := newCopyFix(t)
 		require.EqualValues(t, 1, f.borrow(borrowDLQ, f.env(borrowDLQ, 5)).DeadLetterApplied)
 		f.settle(borrowDLQ, AckMessage, f.claim(borrowDLQ))
 		require.Len(t, outbox(f.m), 1)
@@ -327,26 +287,10 @@ func TestCopyAfterLendIsNoOp(t *testing.T) {
 		require.Zero(t, f.depth())
 		requireBorrowState(t, f.m)
 	})
-
-	t.Run("a loan made before the upgrade has no copy key", func(t *testing.T) {
-		f := newCopyFix(t, MachineVersionCrossLend)
-		require.EqualValues(t, 1, f.borrow(borrowDLQ, f.env(borrowDLQ, 5)).DeadLetterApplied)
-		require.EqualValues(t, 1, f.borrow(borrowDLQ, f.env(borrowDLQ, 6)).DeadLetterApplied)
-		f.settle(borrowDLQ, AckMessage, f.claim(borrowDLQ))
-		toVersion(t, f.m, MachineVersionPublishDedup)
-		require.Empty(t, f.m.state.CopyKeys)
-		require.Len(t, outbox(f.m), 1, "5 waits in the outbox, 6 is live")
-
-		require.NoError(t, f.copy(borrowCustodian, 5).Err())
-		require.NoError(t, f.copy(borrowCustodian, 6).Err())
-		require.NoError(t, f.copyBatch(borrowCustodian, 5, 6).Err())
-		require.Equal(t, 1, f.depth(), "the live loan and the waiting release both hold the copy off")
-		require.Empty(t, f.m.state.CopyKeys, "and the no-op records no key")
-	})
 }
 
 func TestLendAddsCopyKeyAfterClear(t *testing.T) {
-	f := newCopyFix(t, MachineVersionPublishDedup)
+	f := newCopyFix(t)
 	require.EqualValues(t, 1, f.borrow(borrowDLQ, f.env(borrowDLQ, 5)).DeadLetterApplied)
 	require.True(t, f.hasKey(borrowCustodian, 5), "a stored lend leaves a copy key")
 	f.settle(borrowDLQ, AckMessage, f.claim(borrowDLQ))
@@ -372,7 +316,7 @@ func TestLendAddsCopyKeyAfterClear(t *testing.T) {
 }
 
 func TestLendWithCopyKeyBeatsTheHeapCap(t *testing.T) {
-	f := newCopyFix(t, MachineVersionPublishDedup)
+	f := newCopyFix(t)
 	require.NoError(t, f.copy(borrowCustodian, 5).Err())
 	f.m.state.splicedBytes = maxSplicedBytes - f.m.state.borrowedBytes
 	over := f.borrow(borrowDLQ, f.env(borrowDLQ, 6))
@@ -384,27 +328,15 @@ func TestLendWithCopyKeyBeatsTheHeapCap(t *testing.T) {
 	require.Len(t, outbox(f.m), 1)
 }
 
-func TestLendBelowVersion4AddsNoCopyKey(t *testing.T) {
-	f := newCopyFix(t, MachineVersionCrossLend)
-	require.EqualValues(t, 1, f.borrow(borrowDLQ, f.env(borrowDLQ, 5)).DeadLetterApplied)
-	require.Empty(t, f.m.state.CopyKeys)
-	require.Empty(t, f.m.state.copyIndex)
-	f.settle(borrowDLQ, AckMessage, f.claim(borrowDLQ))
-	f.clearAll(outbox(f.m)...)
-	again := f.borrow(borrowDLQ, f.env(borrowDLQ, 5))
-	require.EqualValues(t, 1, again.DeadLetterApplied)
-	require.Equal(t, 1, f.depth(), "version 3 still makes the orphan it always did")
-}
-
 // A copy carries the source shard's dead-letter ID in the move slot. It must
 // never be taken for a local move of a pending dead letter with the same ID.
 func TestCopyNeverTouchesALocalPendingDeadLetter(t *testing.T) {
-	f := newCustodyFix(t, MachineVersionPublishDedup, 2, 100, borrowDLQ)
+	f := newCustodyFix(t, 2, 100, borrowDLQ)
 	declared := apply(t, f.m, QueueCommand{Kind: DeclareQueue, Queue: borrowDLQ, QueueSpec: QueueSpec{Durable: true}})
 	require.NoError(t, declared.Err())
 	pending := func() (pendingDeadLetter, pendingDeadLetter) { return f.entry(0), f.entry(1) }
 	before0, before1 := pending()
-	require.Equal(t, []string{borrowDLQ}, before0.Remaining)
+	require.Equal(t, QueueNames{borrowDLQ}, before0.Remaining)
 
 	single, err := EncodeDeadLetterCopy(borrowDLQ, declared.Queue.Incarnation, 99, f.ids[0], copyRecord(1))
 	require.NoError(t, err)
@@ -482,7 +414,7 @@ func TestDeadLetterCopyWireFormat(t *testing.T) {
 	require.Equal(t, copyRecord(9).Body, c.Body)
 	plain, err := EncodeDeadLetterPublish(queueName, 3, 9, copyRecord(9))
 	require.NoError(t, err)
-	require.Equal(t, len(plain)+len(`,"CopyOf":7`), len(single), "the copy adds one member and nothing else")
+	require.Equal(t, len(plain)+len([]byte{0xa1, 'x', 0x81, 0xa1, 'c', 0x07}), len(single), "the copy adds one member and nothing else")
 
 	records := []DeadLetterPublishRecord{{Record: copyRecord(1)}, {Move: 99, Record: copyRecord(2)}}
 	batch, err := EncodeDeadLetterCopyBatch(queueName, 3, 7, []uint64{11, 12}, records)
@@ -502,21 +434,16 @@ func TestDeadLetterCopyWireFormat(t *testing.T) {
 	// Without the source the same records encode as they always did.
 	local, err := EncodeDeadLetterPublishBatch(queueName, 3, []DeadLetterPublishRecord{{Move: 11, Record: copyRecord(1)}, {Move: 12, Record: copyRecord(2)}})
 	require.NoError(t, err)
-	require.Equal(t, len(local)+len(`,"CopyOf":7`), len(batch))
-	tail := func(frame []byte) []byte { return frame[framePrefix+int(binary.BigEndian.Uint32(frame[1:5])):] }
+	require.Equal(t, len(local)+len([]byte{0xa1, 'x', 0x81, 0xa1, 'c', 0x07}), len(batch))
+	tail := func(frame []byte) []byte { return frame[framePrefix+int(binary.BigEndian.Uint32(frame[3:7])):] }
 	require.Equal(t, tail(local), tail(batch), "the records are byte-identical")
-	require.NotContains(t, string(local), "CopyOf")
-}
-
-func TestDeadLetterPageAdvertisesCopyKeys(t *testing.T) {
-	for version, want := range map[uint8]bool{MachineVersionCrossLend: false, MachineVersionPublishDedup: true} {
-		f := newCustodyFix(t, version, 1, 100, borrowDLQ)
-		require.Equal(t, want, f.page().CopyKeys, "version %d", version)
-	}
+	localCommand, err := DecodeCommand(local)
+	require.NoError(t, err)
+	require.Zero(t, localCommand.copySource())
 }
 
 func TestCopyKeySnapshotRoundTrip(t *testing.T) {
-	f := newCopyFix(t, MachineVersionPublishDedup)
+	f := newCopyFix(t)
 	require.NoError(t, f.copy(7, 1).Err())
 	f.tick(3)
 	require.NoError(t, f.copyBatch(7, 2, 3).Err())
@@ -533,8 +460,7 @@ func TestCopyKeySnapshotRoundTrip(t *testing.T) {
 	}
 	require.Equal(t, 1, zero)
 
-	state, refs, legacy := capture(t, f.m)
-	require.False(t, legacy)
+	state, refs := capture(t, f.m)
 	require.Empty(t, f.m.state.Enqueuers)
 	restored := &Machine{}
 	require.NoError(t, restored.RestoreRefs(state, refs, nil))
@@ -542,7 +468,7 @@ func TestCopyKeySnapshotRoundTrip(t *testing.T) {
 	require.Equal(t, outbox(f.m), outbox(restored))
 	requireCopyState(t, restored)
 	requireBorrowState(t, restored)
-	again, _, _ := capture(t, restored)
+	again, _ := capture(t, restored)
 	require.Equal(t, state, again, "restore then capture is byte-identical")
 
 	// The restored machine dedupes the same copies and expires keys alike.
@@ -554,28 +480,20 @@ func TestCopyKeySnapshotRoundTrip(t *testing.T) {
 		require.Equal(t, before, fix.depth())
 		fix.tick(118)
 	}
-	left, _, _ := capture(t, f.m)
-	right, _, _ := capture(t, restored)
+	left, _ := capture(t, f.m)
+	right, _ := capture(t, restored)
 	require.Equal(t, left, right)
 	require.Empty(t, restored.state.CopyKeys, "the old keys expired on both")
 	requireCopyState(t, restored)
 }
 
-func TestRestoreRejectsZeroByteReleaseBelowVersion4(t *testing.T) {
-	f := newCopyFix(t, MachineVersionPublishDedup)
+func TestRestoreAcceptsZeroByteReleaseAndRejectsOversize(t *testing.T) {
+	f := newCopyFix(t)
 	require.NoError(t, f.copy(7, 1).Err())
 	require.EqualValues(t, 1, f.borrow(borrowDLQ, f.env(borrowDLQ, 1)).DeadLetterApplied)
 	require.Len(t, outbox(f.m), 1)
-	state, refs, _ := capture(t, f.m)
-	require.NoError(t, (&Machine{}).RestoreRefs(state, refs, nil), "at version 4 a zero-byte entry restores")
-
-	below := forgeRefHeader(t, state, func(h *refSnapshotHeader) {
-		h.State.Version = MachineVersionCrossLend
-		h.State.CopyKeys, h.State.Enqueuers, h.State.DedupTick = nil, nil, 0
-	})
-	target := &Machine{}
-	require.ErrorIs(t, target.RestoreRefs(below, refs, nil), errInvalidBorrowSnapshot)
-	require.Zero(t, target.state.Version, "a refused restore changes nothing")
+	state, refs := capture(t, f.m)
+	require.NoError(t, (&Machine{}).RestoreRefs(state, refs, nil), "a zero-byte entry restores")
 
 	for name, mutate := range map[string]func(*refSnapshotHeader){
 		"outbox bytes above the maximum": func(h *refSnapshotHeader) { h.State.BorrowReleases[0].Bytes = maxMessageBytes + 1 },
@@ -587,7 +505,7 @@ func TestRestoreRejectsZeroByteReleaseBelowVersion4(t *testing.T) {
 
 // A capture is encoded off the apply lock, so later commands must not reach it.
 func TestCaptureCopyKeysIsIsolatedFromLaterApplies(t *testing.T) {
-	f := newCopyFix(t, MachineVersionPublishDedup)
+	f := newCopyFix(t)
 	for id := uint64(1); id <= 40; id++ {
 		require.NoError(t, f.copy(7, id).Err())
 		if id%10 == 0 {
@@ -596,7 +514,7 @@ func TestCaptureCopyKeysIsIsolatedFromLaterApplies(t *testing.T) {
 	}
 	require.Less(t, len(f.m.state.CopyKeys), cap(f.m.state.CopyKeys), "the array has room, so appends share it")
 	encode := f.m.CaptureRefSnapshot()
-	want, _, _ := capture(t, f.m)
+	want, _ := capture(t, f.m)
 
 	// The head expires while the tail stays, so the live slice is resliced and
 	// appended to, never edited under the capture.
@@ -611,14 +529,13 @@ func TestCaptureCopyKeysIsIsolatedFromLaterApplies(t *testing.T) {
 	require.Len(t, f.m.state.CopyKeys, 40)
 	require.EqualValues(t, 100, f.m.state.CopyKeys[0].DeadLetter)
 
-	got, _, legacy, err := encode()
+	got, _, err := encode()
 	require.NoError(t, err)
-	require.False(t, legacy)
 	require.Equal(t, want, got)
 }
 
 func TestEstimatedSnapshotBytesCoversCopyKeysAtTheCaps(t *testing.T) {
-	m, _ := dedupMachine(t, MachineVersionPublishDedup)
+	m, _ := dedupMachine(t)
 	m.state.DedupTick = math.MaxUint64
 	m.state.DedupHorizon = math.MaxInt64
 	m.state.CopyKeys = make([]CopyKey, maxCopyKeys)
@@ -626,7 +543,7 @@ func TestEstimatedSnapshotBytesCoversCopyKeysAtTheCaps(t *testing.T) {
 		m.state.CopyKeys[i] = CopyKey{Source: math.MaxUint64 - uint64(i), DeadLetter: math.MaxUint64 - 3*uint64(i),
 			Queue: math.MaxUint64 - QueueID(i), Touched: math.MaxUint64}
 	}
-	with, _, _ := capture(t, m)
+	with, _ := capture(t, m)
 	estimate := m.EstimatedSnapshotBytes()
 	require.GreaterOrEqual(t, estimate, uint64(len(with)), "the estimate is an upper bound")
 	require.Less(t, estimate, 2*uint64(len(with)), "and not a wild one")
@@ -638,7 +555,7 @@ type modelKey struct{ source, id uint64 }
 // replica restored from a snapshot partway through.
 func TestCopyKeysAgainstModel(t *testing.T) {
 	rng := rand.New(rand.NewPCG(7, 11))
-	a := newCopyFix(t, MachineVersionPublishDedup)
+	a := newCopyFix(t)
 	b := (*copyFix)(nil)
 
 	keys := map[modelKey]uint64{}
@@ -703,7 +620,7 @@ func TestCopyKeysAgainstModel(t *testing.T) {
 			both(func(f *copyFix) { f.tick(1) })
 		}
 		if step == 1500 {
-			state, refs, _ := capture(t, a.m)
+			state, refs := capture(t, a.m)
 			restored := &Machine{}
 			require.NoError(t, restored.RestoreRefs(state, refs, nil))
 			b = &copyFix{&borrowFix{t: t, m: restored, inc: a.inc, sess: a.sess}}
@@ -723,7 +640,7 @@ func TestCopyKeysAgainstModel(t *testing.T) {
 	requireCopyState(t, a.m)
 	requireBorrowState(t, a.m)
 	requireCopyState(t, b.m)
-	left, _, _ := capture(t, a.m)
-	right, _, _ := capture(t, b.m)
+	left, _ := capture(t, a.m)
+	right, _ := capture(t, b.m)
 	require.Equal(t, left, right, "the restored replica is byte-identical")
 }

@@ -1,59 +1,30 @@
 package clusterqueue
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"slices"
 
-	"github.com/fxamacker/cbor/v2"
 	"github.com/maxpert/amqp-go/internal/clusterpayload"
 )
 
 // Reserve wire space for the Raft envelope and protocol-specific shard state.
 const maxSnapshotBytes = 112 << 20
-const snapshotVersion byte = 2
-const legacySnapshotVersion = 1
 
 var errIndexedStateNeedsRefSnapshot = errors.New("indexed queue state needs a ref snapshot")
 
 const (
-	snapshotMessageFraming = 64
 	snapshotSessionFraming = 512
 	snapshotQueueFraming   = 256
 	// refSnapshotMessageBytes is the v3 cost of one message: a BodyRef plus its index entry.
 	refSnapshotMessageBytes = 16
+	// snapshotHeadedBytes is what a headed record adds: its uvarint head length, and the ref of its
+	// head. Messages that share a head share that ref, so this is an upper bound.
+	snapshotHeadedBytes = 2 + refSnapshotMessageBytes
+	// sessionRingBytes bounds what a session's outcome ring adds to its record.
+	sessionRingBytes = sessionRingSize * 96
 )
-
-var snapshotEncoding = func() cbor.UserBufferEncMode {
-	mode, err := cbor.CoreDetEncOptions().UserBufferEncMode()
-	if err != nil {
-		panic(err)
-	}
-	return mode
-}()
-
-var snapshotDecoding = func() cbor.DecMode {
-	mode, err := (cbor.DecOptions{
-		DupMapKey:        cbor.DupMapKeyEnforcedAPF,
-		IndefLength:      cbor.IndefLengthForbidden,
-		TagsMd:           cbor.TagsForbidden,
-		MaxArrayElements: maxMessages,
-		MaxMapPairs:      maxMessages,
-	}).DecMode()
-	if err != nil {
-		panic(err)
-	}
-	return mode
-}()
-
-type legacySnapshot struct {
-	Version uint16
-	State   *machineState
-}
 
 // CloneForSnapshot copies the mutable containers used by the snapshot encoder.
 // The caller serializes capture with apply and restore. Payloads, arguments and
@@ -86,143 +57,26 @@ func (m *Machine) CloneForSnapshot() Machine {
 	return captured
 }
 
-func (m *Machine) Snapshot() ([]byte, error) {
-	return m.AppendSnapshot(nil)
-}
+// Snapshot and AppendSnapshot always refuse: the machine's state is indexed, so only
+// CaptureRefSnapshot writes it.
+func (m *Machine) Snapshot() ([]byte, error) { return nil, errIndexedStateNeedsRefSnapshot }
 
-// AppendSnapshot appends the prefix fragments and versioned queue state to dst.
-// Only the encoded queue state counts toward the queue snapshot size limit.
 func (m *Machine) AppendSnapshot(dst []byte, prefixes ...[]byte) ([]byte, error) {
-	if m.state.Version >= MachineVersionIndexed {
-		return nil, errIndexedStateNeedsRefSnapshot
-	}
-	queueStart := len(dst)
-	for _, prefix := range prefixes {
-		if len(prefix) > math.MaxInt-queueStart {
-			return nil, errors.New("queue snapshot prefix exceeds size limit")
-		}
-		queueStart += len(prefix)
-	}
-	if m.state.coldBytes != 0 {
-		defer m.state.clearJournalBodies()
-		if err := m.state.loadJournalBodies(); err != nil {
-			return nil, err
-		}
-	}
-	hint := m.state.snapshotCapacity()
-	if hint > math.MaxInt-queueStart {
-		return nil, errors.New("queue snapshot prefix exceeds size limit")
-	}
-	if capacity := queueStart + hint; capacity > cap(dst) {
-		grown := make([]byte, len(dst), capacity)
-		copy(grown, dst)
-		dst = grown
-	}
-	out := bytes.NewBuffer(dst)
-	for _, prefix := range prefixes {
-		_, _ = out.Write(prefix)
-	}
-	_ = out.WriteByte(snapshotVersion)
-	if err := snapshotEncoding.MarshalToBuffer(&m.state, out); err != nil {
-		return nil, err
-	}
-	if out.Len()-queueStart > maxSnapshotBytes {
-		return nil, errors.New("queue snapshot exceeds peer size limit")
-	}
-	return out.Bytes(), nil
+	return nil, errIndexedStateNeedsRefSnapshot
 }
 
-// EstimatedSnapshotBytes estimates the encoded live queue image. At version 3 that is refs plus
-// the bodies that have no ref, which are written inline.
+// EstimatedSnapshotBytes estimates the encoded live queue image: refs plus the bodies that have
+// no ref, which are written inline.
 func (m *Machine) EstimatedSnapshotBytes() uint64 {
-	if s := &m.state; s.Version >= MachineVersionIndexed {
-		return 64 + s.messages*refSnapshotMessageBytes + s.sessions*(snapshotSessionFraming+s.sessionRingBytes()) +
-			uint64(len(s.Queues))*snapshotQueueFraming + s.deadLetterPlanBytes + s.unrefBytes + s.splicedBytes + s.borrowedBytes +
-			uint64(len(s.enqueuers))*s.enqueuerBytes() + uint64(len(s.CopyKeys))*copyKeyRecordBytes
-	}
-	return m.state.snapshotBaseBytes()
+	s := &m.state
+	return 64 + s.messages*refSnapshotMessageBytes + s.sessions*(snapshotSessionFraming+sessionRingBytes) +
+		uint64(len(s.Queues))*snapshotQueueFraming + s.deadLetterPlanBytes + s.unrefBytes + s.splicedBytes + s.borrowedBytes +
+		s.headed*snapshotHeadedBytes +
+		uint64(len(s.enqueuers))*enqueuerRecordBytes + uint64(len(s.CopyKeys))*copyKeyRecordBytes
 }
 
-// sessionRingBytes bounds what a session's outcome ring adds to its record.
-func (s *machineState) sessionRingBytes() uint64 {
-	if s.Version >= MachineVersionPipelines {
-		return sessionRingSize * 96
-	}
-	return 0
-}
-
-func (s *machineState) enqueuerBytes() uint64 {
-	if s.Version >= MachineVersionPipelines {
-		return enqueuerWideRecordBytes
-	}
-	return enqueuerRecordBytes
-}
-
-func (s *machineState) snapshotBaseBytes() uint64 {
-	return 64 + s.bodies - s.packingSavings + s.messages*snapshotMessageFraming + s.sessions*snapshotSessionFraming +
-		uint64(len(s.Queues))*snapshotQueueFraming + s.deadLetterPlanBytes
-}
-
-// snapshotCapacity estimates encoded bytes and the encoder's temporary space
-// for rearranging map entries into deterministic order.
-func (s *machineState) snapshotCapacity() int {
-	size := int(s.snapshotBaseBytes())
-	for name, queue := range s.Queues {
-		size += len(name) + len(queue.Spec.Arguments)
-	}
-	size = min(size, maxSnapshotBytes)
-	if len(s.Queues) > 1 {
-		// Sorting the outer queue map can temporarily duplicate its content.
-		return 2 * size
-	}
-	for _, queue := range s.Queues {
-		if len(queue.Sessions) > 1 || queue.unacked > 1 {
-			// A single queue need only sort its sessions and flight maps.
-			scratch := int(s.sessions) * snapshotSessionFraming
-			for _, session := range queue.Sessions {
-				for _, message := range session.Flights {
-					scratch += snapshotMessageFraming + message.bodySize()
-				}
-			}
-			return size + min(scratch, maxSnapshotBytes)
-		}
-	}
-	return size
-}
-
-// Restore validates the snapshot and reconstructs the resource counters before
-// replacing the state. An invalid snapshot leaves the current machine intact.
-func (m *Machine) Restore(data []byte) error {
-	if len(data) > maxSnapshotBytes {
-		return errors.New("queue snapshot exceeds peer size limit")
-	}
-	var state *machineState
-	switch {
-	case len(data) > 0 && data[0] == snapshotVersion:
-		if err := snapshotDecoding.Unmarshal(data[1:], &state); err != nil {
-			return fmt.Errorf("invalid queue snapshot: %w", err)
-		}
-	case len(data) > 0 && data[0] == '{':
-		var legacy legacySnapshot
-		if err := json.Unmarshal(data, &legacy); err != nil {
-			return fmt.Errorf("invalid queue snapshot: %w", err)
-		}
-		if legacy.Version == legacySnapshotVersion {
-			state = legacy.State
-		}
-	}
-	if state == nil {
-		return errors.New("unsupported queue snapshot")
-	}
-	if state.Version != 0 {
-		return errors.New("unsupported queue snapshot version")
-	}
-	if err := state.validate(m.assignments); err != nil {
-		return err
-	}
-	m.swapState(state)
-	return nil
-}
+// Restore is RestoreRefs for a state with no refs.
+func (m *Machine) Restore(data []byte) error { return m.RestoreRefs(data, nil, refuseRetain) }
 
 // swapState installs a fully built state, then releases the old state's leases.
 func (m *Machine) swapState(state *machineState) {
@@ -231,7 +85,7 @@ func (m *Machine) swapState(state *machineState) {
 	old.ReleaseJournalSources()
 }
 
-func (s *machineState) validate(assignments bool) error {
+func (s *machineState) validate() error {
 	if len(s.Queues) > maxQueues {
 		return ErrCapacity
 	}
@@ -252,7 +106,7 @@ func (s *machineState) validate(assignments bool) error {
 		if q.Spec.DeadLetter != nil && (!q.Spec.Durable || !q.Spec.DeadLetter.valid()) {
 			return errors.New("invalid dead-letter policy in snapshot")
 		}
-		if err := s.validateQueue(q, assignments); err != nil {
+		if err := s.validateQueue(q); err != nil {
 			return fmt.Errorf("snapshot queue %q: %w", name, err)
 		}
 	}
@@ -265,15 +119,15 @@ func (s *machineState) validate(assignments bool) error {
 	return nil
 }
 
-func (s *machineState) validateQueue(q *queueState, assignments bool) error {
+func (s *machineState) validateQueue(q *queueState) error {
 	s.sessions += uint64(len(q.Sessions))
 	if s.sessions > maxSessions {
 		return ErrCapacity
 	}
-	if q.LastAssignedSession > q.LastSession || !assignments && q.LastAssignedSession != 0 {
+	if q.LastAssignedSession > q.LastSession {
 		return errors.New("invalid consumer assignment cursor in snapshot")
 	}
-	messages := make(map[MessageID]bool, min(len(q.Ready), maxMessages))
+	messages := make(map[MessageID]bool, min(len(q.Ready), maxIndexedMessages))
 	attempts := make(map[AttemptID]bool)
 	for _, message := range q.Ready {
 		if err := s.validateMessage(q, messages, message); err != nil {
@@ -292,7 +146,7 @@ func (s *machineState) validateQueue(q *queueState, assignments bool) error {
 			q.consumers++
 		}
 		if sess.AutoAssign {
-			if !assignments || !sess.Consumer || sess.Prefetch > maxRegisteredConsumerCredit ||
+			if !sess.Consumer || sess.Prefetch > maxRegisteredConsumerCredit ||
 				sess.RegisteredCredit == 0 || sess.RegisteredCredit > maxRegisteredConsumerCredit ||
 				len(sess.Flights) > maxRegisteredConsumerCredit ||
 				sess.AssignedThrough > q.LastAttempt || isPullCommand(sess.LastKey.Kind) {
@@ -361,8 +215,12 @@ func (s *machineState) accountSnapshotMessage(message messageState, container st
 		}
 		s.packingSavings += uint64(logical - message.bodySize())
 	}
+	if message.Head != 0 && (message.Spliced != 0 || message.LogicalSize != 0 || message.Borrowed ||
+		int(message.Head) >= message.bodySize()) {
+		return errors.New("invalid headed message in snapshot")
+	}
 	if message.Spliced != 0 {
-		if s.Version < MachineVersionRefMove || int(message.Spliced) > message.bodySize() {
+		if int(message.Spliced) > message.bodySize() {
 			return errors.New("invalid spliced message in snapshot")
 		}
 		s.splicedBytes += uint64(message.Spliced)
@@ -372,9 +230,11 @@ func (s *machineState) accountSnapshotMessage(message messageState, container st
 	}
 	if message.cold != nil {
 		s.coldBytes += uint64(message.cold.size)
-	}
-	if !hasRef(message) {
+	} else {
 		s.unrefBytes += uint64(message.bodySize())
+	}
+	if message.Head != 0 {
+		s.headed++
 	}
 	s.messages++
 	s.bodies += uint64(message.logicalBodySize()) + uint64(message.DeadLetterReserve)

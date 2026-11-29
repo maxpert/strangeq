@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/maxpert/amqp-go/internal/clusterproposal"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
@@ -114,9 +115,16 @@ type bodyChecksumQueueProbe struct {
 	last  *journalBodyChecksumSource
 }
 
-func (m *bodyChecksumQueueProbe) Apply(data []byte) []byte              { return m.inner.Apply(data) }
-func (m *bodyChecksumQueueProbe) Snapshot() ([]byte, error)             { return m.inner.Snapshot() }
-func (m *bodyChecksumQueueProbe) Restore(data []byte) error             { return m.inner.Restore(data) }
+func (m *bodyChecksumQueueProbe) Apply(data []byte) []byte  { return m.inner.Apply(data) }
+func (m *bodyChecksumQueueProbe) Snapshot() ([]byte, error) { return m.inner.Snapshot() }
+func (m *bodyChecksumQueueProbe) Restore(data []byte) error { return m.inner.Restore(data) }
+func (m *bodyChecksumQueueProbe) CaptureRefSnapshot() func() ([]byte, []clusterproposal.BodyRef, error) {
+	return m.inner.CaptureRefSnapshot()
+}
+func (m *bodyChecksumQueueProbe) RestoreRefs(state []byte, refs []clusterproposal.BodyRef,
+	retain func(start, end int64) (io.ReaderAt, func(), error)) error {
+	return m.inner.RestoreRefs(state, refs, retain)
+}
 func (m *bodyChecksumQueueProbe) ReleaseJournalSources()                { m.inner.ReleaseJournalSources() }
 func (m *bodyChecksumQueueProbe) AcceptsImmutableJournalCommands() bool { return true }
 func (m *bodyChecksumQueueProbe) JournalBodyCRCRanges(data []byte) []clusterproposal.BodyRange {
@@ -183,9 +191,9 @@ func TestJournalBodyChecksumRealGroupApplyHitsThenStrictFallbackAndColdCorruptio
 	require.NoError(t, err)
 	require.NoError(t, waitTestLocalWrites(t.Context(), group))
 	require.Equal(t, 1, machine.hits, "strict activation must not attach a proof")
-	_, err = machine.Snapshot()
+	_, _, err = machine.inner.CaptureRefSnapshot()()
 	require.NoError(t, err)
-	// No hot payload cache is used by this probe: Snapshot must verify the
+	// No hot payload cache is used by this probe: a claim must verify the
 	// physically stored body against the CRC that was reused at live apply.
 	spans := machine.JournalBodyCRCRanges(raw)
 	require.Len(t, spans, 1)
@@ -204,6 +212,24 @@ func TestJournalBodyChecksumRealGroupApplyHitsThenStrictFallbackAndColdCorruptio
 	_, err = file.WriteAt([]byte{body[0] ^ 1}, at-extent.base)
 	require.NoError(t, err)
 	require.NoError(t, file.Close())
-	_, err = machine.Snapshot()
+	open, err := clusterqueue.EncodeCommand(clusterqueue.QueueCommand{Kind: clusterqueue.OpenQueueSession, Queue: "crc",
+		Incarnation: declared.Queue.Incarnation, Owner: "c", Session: 1, Consumer: true, Prefetch: 1, Deadline: time.Now().Add(time.Hour).UnixNano()})
+	require.NoError(t, err)
+	reply, err = group.Propose(t.Context(), open)
+	require.NoError(t, err)
+	opened, err := clusterqueue.DecodeResponse(reply)
+	require.NoError(t, err)
+	require.NoError(t, opened.Err())
+	claim, err := clusterqueue.EncodeCommand(clusterqueue.QueueCommand{Kind: clusterqueue.ClaimMessage, Queue: "crc",
+		Incarnation: declared.Queue.Incarnation, Owner: "c", Session: 1, Sequence: 1})
+	require.NoError(t, err)
+	reply, err = group.Propose(t.Context(), claim)
+	if err == nil {
+		var claimed clusterqueue.QueueResponse
+		claimed, err = clusterqueue.DecodeResponse(reply)
+		if err == nil {
+			err = claimed.Err()
+		}
+	}
 	require.ErrorContains(t, err, "checksum")
 }

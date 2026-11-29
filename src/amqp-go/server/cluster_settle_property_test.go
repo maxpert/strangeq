@@ -17,7 +17,6 @@ import (
 	"github.com/maxpert/amqp-go/internal/cluster"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/protocol"
-	"github.com/stretchr/testify/require"
 )
 
 // A seeded model of one client over the real frame processor and delivery
@@ -37,8 +36,8 @@ import (
 //	    answered while the commit is held)
 //	I8  a parked readiness wait is cancelled once a settlement is queued
 //
-// In window mode the runtime accepts commands in order, as a leader does, with
-// the machine at version 5 so a session may keep several in flight. Each command
+// In window mode the runtime accepts commands in order, as a leader does, so a
+// session may keep several in flight. Each command
 // is applied as it is accepted and its reply comes later, and now and then a
 // leader loss drops the replies of the commands in flight and the log tail
 // behind the first of them. I1-I6 then also hold for commands that were
@@ -92,14 +91,6 @@ func newPropRuntime(seed int64, applies bool) *propRuntime {
 }
 
 func (r *propRuntime) AppliesAckAndClaim() bool { return r.applies }
-
-// MachineVersion is 0, unknown, unless the run keeps a window.
-func (r *propRuntime) MachineVersion() uint32 {
-	if r.window {
-		return clusterqueue.MachineVersionPipelines
-	}
-	return 0
-}
 
 func (r *propRuntime) violate(format string, args ...any) {
 	r.mu.Lock()
@@ -1398,14 +1389,18 @@ var propRequiredOps = []string{"publish", "ack", "ack_burst", "dup_ack", "unknow
 
 func runSettleProperty(t *testing.T, seed int64, applies, window bool, steps int) map[string]int {
 	rt := newPropRuntime(seed, applies)
+	var submitter ClusterSubmitter = rt
 	if window {
-		upgrade, err := clusterqueue.EncodeUpgradeMachine(clusterqueue.MachineVersionPipelines)
-		require.NoError(t, err)
-		_, err = rt.state.machine.ApplyCommitted(upgrade, true)
-		require.NoError(t, err)
 		rt.window = true
+	} else {
+		// Without SubmitOrdered a session keeps one command in flight.
+		submitter = struct {
+			ClusterSubmitter
+			clusterAckClaimCommand
+			clusterQueueWaiter
+		}{rt, rt, rt}
 	}
-	h := newFrameHarness(t, rt, 4)
+	h := newFrameHarness(t, submitter, 4)
 	rt.b = h.b
 	h.declare(propQueue, nil)
 	h.start()

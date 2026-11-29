@@ -62,12 +62,9 @@ type pdCluster struct {
 	nodes []testClusterBroker
 	proxy *replyDropProxy
 	queue string
-	// v4 holds the publish window shut (the gateway sees machine version 4), so
-	// every publish takes the synchronous /command path.
-	v4 bool
 }
 
-func newPublishDedupClusterV(t *testing.T, v4 bool) *pdCluster {
+func newPublishDedupCluster(t *testing.T) *pdCluster {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("PD proofs publish 4,000 messages through a three-node cluster")
@@ -78,7 +75,6 @@ func newPublishDedupClusterV(t *testing.T, v4 bool) *pdCluster {
 	for i := range nodes {
 		_, err := openCluster(nodes[i].config, true)
 		require.NoError(t, err)
-		nodes[i].windowOff = v4
 	}
 	for i := range nodes {
 		nodes[i].start(t, false)
@@ -86,7 +82,7 @@ func newPublishDedupClusterV(t *testing.T, v4 bool) *pdCluster {
 	for i := range nodes {
 		waitClusterBroker(t, &nodes[i])
 	}
-	c := &pdCluster{nodes: nodes, proxy: proxy, v4: v4}
+	c := &pdCluster{nodes: nodes, proxy: proxy}
 	// Queue names hash onto 32 shards, so scan names until one has node 2 as
 	// its settled leader, and fail (never skip) if none does.
 	require.Eventually(t, func() bool {
@@ -99,28 +95,8 @@ func newPublishDedupClusterV(t *testing.T, v4 bool) *pdCluster {
 		}
 		return false
 	}, 30*time.Second, 200*time.Millisecond, "no queue has node 2 as the settled leader of its shard")
-	c.requireMachineV4(t)
 	t.Logf("placement: queue %s, shard leader node 2 (proxy %s)", c.queue, proxy.address())
 	return c
-}
-
-// requireMachineV4 checks, with one probe, that the queue's shard machine
-// accepts a fence. A new shard starts at version 4, so this must hold as soon as
-// the cluster is up: a publish on a lower version applies untracked and its fence
-// is refused as invalid. The probe fences a throwaway enqueuer.
-func (c *pdCluster) requireMachineV4(t *testing.T) {
-	t.Helper()
-	probe, err := clusterqueue.EncodeFencePublishes(c.queue, clusterqueue.PublishTag{
-		ID: clusterqueue.EnqueuerID{0x70, 0x64}, Seq: 1, T: time.Now().UnixMilli(), N: 1,
-	})
-	require.NoError(t, err)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	raw, err := c.nodes[pdGateway].node.Submit(ctx, c.queue, probe)
-	require.NoError(t, err, "a new shard must accept a fence at once")
-	reply, err := clusterqueue.DecodeResponse(raw)
-	require.NoError(t, err)
-	require.NoError(t, reply.Err(), "the shard machine is below version 4")
 }
 
 // leaderIsNode2 reports whether every node sees node 2 as leader of the
@@ -202,12 +178,9 @@ func startDropBeforeAfter(p *replyDropProxy, knob *atomic.Int64, gap int64) *dro
 	return d
 }
 
-// startDropBefore opens the fault for the cluster's publish path: any command
-// when the window is shut, publish-sized streamed commands when it is open.
+// startDropBefore opens the fault for the cluster's publish path: publish-sized
+// streamed commands.
 func (c *pdCluster) startDropBefore() *dropBeforeTicker {
-	if c.v4 {
-		return startDropBefore(c.proxy)
-	}
 	return startDropBeforeAfter(c.proxy, &c.proxy.dropBeforeAsync, clusterWindowDepth+1)
 }
 
@@ -425,14 +398,10 @@ func (c *pdCluster) assertResolved(t *testing.T) (resolutions, stored, unresolve
 }
 
 // requireStreamed checks that the faults reached the publish window's streamed
-// path, or that none did while the window is held shut.
+// path.
 func (c *pdCluster) requireStreamed(t *testing.T, requestDrops bool) {
 	t.Helper()
 	p := c.proxy
-	if c.v4 {
-		assert.Zero(t, p.asyncCommands.Load(), "the window is shut, so no publish may be streamed")
-		return
-	}
 	assert.Positive(t, p.asyncCommands.Load(), "no publish took the streamed path, so the window never opened")
 	assert.Positive(t, p.asyncDroppedAccepted.Load()+p.asyncDroppedFrames.Load(), "no streamed reply was dropped")
 	if requestDrops {
@@ -440,12 +409,9 @@ func (c *pdCluster) requireStreamed(t *testing.T, requestDrops bool) {
 	}
 }
 
-func TestPublishDedupDroppedReplies(t *testing.T)   { pdDroppedReplies(t, false) }
-func TestPublishDedupDroppedRepliesV4(t *testing.T) { pdDroppedReplies(t, true) }
-
-func pdDroppedReplies(t *testing.T, v4 bool) {
+func TestPublishDedupDroppedReplies(t *testing.T) {
 	began := time.Now()
-	c := newPublishDedupClusterV(t, v4)
+	c := newPublishDedupCluster(t)
 	_, ch := c.declare(t, true)
 
 	var ticker *dropBeforeTicker
@@ -503,12 +469,9 @@ func pdStop(f *testClusterBroker) error {
 	return nil
 }
 
-func TestPublishDedupLeaderShutdown(t *testing.T)   { pdLeaderShutdown(t, false) }
-func TestPublishDedupLeaderShutdownV4(t *testing.T) { pdLeaderShutdown(t, true) }
-
-func pdLeaderShutdown(t *testing.T, v4 bool) {
+func TestPublishDedupLeaderShutdown(t *testing.T) {
 	began := time.Now()
-	c := newPublishDedupClusterV(t, v4)
+	c := newPublishDedupCluster(t)
 	_, ch := c.declare(t, true)
 
 	stopped := make(chan error, 1)
@@ -521,13 +484,9 @@ func pdLeaderShutdown(t *testing.T, v4 bool) {
 				// the leader goes away right after. That makes "uncertain,
 				// then leader loss" certain instead of a matter of whether
 				// a command happened to be in flight at the shutdown.
-				if c.v4 {
-					c.proxy.drop.Store(1)
-				} else {
-					// With the window open the publishes are streamed, and a
-					// poll must not take the drop that is meant for one.
-					c.proxy.dropAsync.Store(1)
-				}
+				// The publishes are streamed, and a poll must not take the
+				// drop that is meant for one.
+				c.proxy.dropAsync.Store(1)
 				deadline := time.Now().Add(15 * time.Second)
 				for c.proxy.droppedReplies.Load() == 0 && time.Now().Before(deadline) {
 					time.Sleep(time.Millisecond)
@@ -610,12 +569,9 @@ func pdLeaderShutdown(t *testing.T, v4 bool) {
 	t.Logf("leader-shutdown run took %v", time.Since(began).Round(time.Millisecond))
 }
 
-func TestPublishDedupNonConfirm(t *testing.T)   { pdNonConfirm(t, false) }
-func TestPublishDedupNonConfirmV4(t *testing.T) { pdNonConfirm(t, true) }
-
-func pdNonConfirm(t *testing.T, v4 bool) {
+func TestPublishDedupNonConfirm(t *testing.T) {
 	began := time.Now()
-	c := newPublishDedupClusterV(t, v4)
+	c := newPublishDedupCluster(t)
 	conn, ch := c.declare(t, false)
 	connClosed := conn.NotifyClose(make(chan *amqp.Error, 1))
 	chClosed := ch.NotifyClose(make(chan *amqp.Error, 1))

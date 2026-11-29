@@ -23,6 +23,11 @@ func (s *countedCommandSource) ReadAt(data []byte, offset int64) (int, error) {
 	return s.Reader.ReadAt(data, offset)
 }
 
+// The command is the whole span, as in a journal-backed source.
+func (s *countedCommandSource) JournalSpan() (int64, int64, int64) { return 0, s.Size(), 0 }
+
+func (s *countedCommandSource) Retain() (io.ReaderAt, func(), error) { return s, func() {}, nil }
+
 func TestJournaledBatchKeepsBodiesOffHeapAndReadsOnlyForReply(t *testing.T) {
 	cold, session := claimBatchFixture(t, 2)
 	hot, _ := claimBatchFixture(t, 2)
@@ -60,10 +65,15 @@ func TestJournaledBatchKeepsBodiesOffHeapAndReadsOnlyForReply(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 2, source.reads)
 	require.Equal(t, want, reply, "retry returns the identical attempts and payloads")
-	portable := mustSnapshot(t, cold)
-	require.Equal(t, mustSnapshot(t, hot), portable, "snapshots include portable message bytes")
+	reads := source.reads
+	state, refs := capture(t, cold)
+	require.Equal(t, reads, source.reads, "checkpoint construction reads no body")
+	require.Len(t, refs, 2, "a snapshot names its bodies by ref")
+	require.Less(t, len(state), len(first), "a snapshot carries no body bytes")
 	restored := &Machine{}
-	require.NoError(t, restored.Restore(portable))
+	require.NoError(t, restored.RestoreRefs(state, refs, func(start, end int64) (io.ReaderAt, func(), error) {
+		return source, func() {}, nil
+	}))
 	require.Equal(t, want, restored.Apply(claim))
 	flights := cold.state.Queues[queueName].Sessions[session.Session].Flights
 	require.Empty(t, flights[1].Body, "checkpoint construction must not retain a temporary copy")
@@ -76,9 +86,7 @@ func TestJournaledBatchKeepsBodiesOffHeapAndReadsOnlyForReply(t *testing.T) {
 	reply, err = cold.ApplyCommitted(claim, true)
 	require.Error(t, err)
 	require.Empty(t, reply)
-	_, err = cold.Snapshot()
-	require.Error(t, err)
-	require.Empty(t, flights[1].Body, "a later snapshot read failure must release the first temporary body")
+	require.Empty(t, flights[1].Body, "a read failure must release the first temporary body")
 }
 
 func TestCapturedJournalClaimOwnsTheCommittedReplyUntilEncoding(t *testing.T) {
@@ -124,6 +132,8 @@ type failingJournalRetain struct {
 	*bytes.Reader
 	cause error
 }
+
+func (s failingJournalRetain) JournalSpan() (int64, int64, int64) { return 0, s.Size(), 0 }
 
 func (s failingJournalRetain) Retain() (io.ReaderAt, func(), error) {
 	return nil, nil, s.cause

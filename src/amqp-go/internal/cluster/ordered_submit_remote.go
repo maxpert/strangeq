@@ -51,9 +51,6 @@ func (n *Node) startAsync(ctx context.Context, id uint64, data []byte) (asyncSta
 	if leader := g.Status().Leader; leader != n.cfg.Peer.ID {
 		return asyncStart{refusal: reply{code: redirect, leader: leader}}, nil
 	}
-	if refusal, refused := n.assignmentRefusal(g, id, data); refused {
-		return asyncStart{refusal: refusal}, nil
-	}
 	wait, err := n.proposeAsync(ctx, g, data)
 	if errors.Is(err, errAsyncUnsupported) {
 		return asyncStart{}, clusterwire.ErrAsyncUnsupported

@@ -49,7 +49,7 @@ func (g *Group) PrepareSnapshotInstall(msg *pb.Message) (*pb.Message, error) {
 		token.term != meta.GetTerm() || meta.GetConfState() == nil {
 		return nil, fmt.Errorf("%w: token does not match its message", errInvalidSnapshotToken)
 	}
-	if _, ok := g.cfg.Machine.(refSnapshotMachine); !ok {
+	if _, ok := g.cfg.Machine.(RefSnapshotMachine); !ok {
 		return nil, errors.New("machine cannot restore a streamed snapshot")
 	}
 	return g.store.prepareInstall(msg, token)

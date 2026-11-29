@@ -1,7 +1,6 @@
 package clusterqueue
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -10,6 +9,7 @@ import (
 )
 
 func TestQueueSnapshotFitsAtLegalCapacity(t *testing.T) {
+	const maxMessages, maxBodyBytes = 131072, 48 << 20
 	machine := &Machine{}
 	machine.state.Queues = make(map[string]*queueState, maxQueues)
 	machine.state.LastQueue = maxQueues
@@ -47,9 +47,8 @@ func TestQueueSnapshotFitsAtLegalCapacity(t *testing.T) {
 		}
 		machine.state.Queues[name] = q
 	}
-	require.NoError(t, machine.state.validate(machine.assignments))
-	data, err := machine.Snapshot()
-	require.NoError(t, err)
+	require.NoError(t, machine.state.validate())
+	data := mustSnapshot(t, machine)
 	require.Less(t, len(data), maxSnapshotBytes)
 
 	restored := &Machine{}
@@ -58,15 +57,4 @@ func TestQueueSnapshotFitsAtLegalCapacity(t *testing.T) {
 	require.Equal(t, machine.state.messages, restored.state.messages)
 	require.Equal(t, machine.state.sessions, restored.state.sessions)
 	require.Equal(t, body, restored.state.Queues[firstQueue].Sessions[1].Flights[1].Body)
-}
-
-func TestQueueSnapshotRestoresLegacyJSON(t *testing.T) {
-	machine := &Machine{}
-	require.NoError(t, apply(t, machine, QueueCommand{Kind: DeclareQueue, Queue: queueName}).Err())
-	require.NoError(t, apply(t, machine, QueueCommand{Kind: PublishMessage, Queue: queueName, Body: []byte("legacy payload")}).Err())
-	data, err := json.Marshal(legacySnapshot{Version: legacySnapshotVersion, State: &machine.state})
-	require.NoError(t, err)
-	restored := &Machine{}
-	require.NoError(t, restored.Restore(data))
-	require.Equal(t, machine.state, restored.state)
 }

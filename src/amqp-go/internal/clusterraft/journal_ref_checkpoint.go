@@ -12,14 +12,13 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// refSnapshotMachine snapshots a machine whose message bodies live in the
+// RefSnapshotMachine snapshots a machine whose message bodies live in the
 // local journal. Its snapshot is a small state plus body references, so a
 // checkpoint is possible at any index regardless of how many bodies are live.
-type refSnapshotMachine interface {
+type RefSnapshotMachine interface {
 	// CaptureRefSnapshot runs under Group.mu. The encoder runs off-lock and
-	// reads no journal bodies unless it reports legacy (Version 0 state, which
-	// may read cold bodies).
-	CaptureRefSnapshot() func() (state []byte, refs []clusterproposal.BodyRef, legacy bool, err error)
+	// reads no journal bodies.
+	CaptureRefSnapshot() func() (state []byte, refs []clusterproposal.BodyRef, err error)
 	// RestoreRefs re-pins one span per retain call. The reader it returns has
 	// offset 0 equal to the span start.
 	RestoreRefs(state []byte, refs []clusterproposal.BodyRef,
@@ -50,28 +49,21 @@ func (s *journalGroupStore) retainBodySpan(start, end int64) (io.ReaderAt, func(
 	return lease, lease.retire, nil
 }
 
-// stageCaptured runs a captured encoder off-lock and stages its result. A
-// legacy encoder takes today's raw-blob path unchanged. The caller keeps its
-// capture pinned until this returns, which is after registerPins succeeded
+// stageCaptured runs a captured encoder off-lock and stages its result. The
+// caller keeps its capture pinned until this returns, which is after registerPins succeeded
 // inside stageRefCheckpoint or the staged blob was discarded.
-func (s *journalGroupStore) stageCaptured(encode func() ([]byte, []clusterproposal.BodyRef, bool, error),
+func (s *journalGroupStore) stageCaptured(encode func() ([]byte, []clusterproposal.BodyRef, error),
 	index, term uint64, conf *pb.ConfState, configIndex uint64) (journalSnapshotRef, error) {
-	state, refs, legacy, err := encode()
+	state, refs, err := encode()
 	if err != nil {
 		return journalSnapshotRef{}, err
-	}
-	if legacy {
-		return s.node.stageSnapshot(&pb.Snapshot{
-			Metadata: &pb.SnapshotMetadata{Index: new(index), Term: new(term), ConfState: conf},
-			Data:     encodeSnapshot(configIndex, state),
-		})
 	}
 	return s.stageRefCheckpoint(index, term, conf, journalSnapshotContainer{configIndex: configIndex, state: state, refs: refs})
 }
 
-// refCheckpoint is the synchronous checkpoint of a refSnapshotMachine, inline
+// refCheckpoint is the synchronous checkpoint of a RefSnapshotMachine, inline
 // under g.mu. It starts no background work.
-func (g *Group) refCheckpoint(machine refSnapshotMachine) error {
+func (g *Group) refCheckpoint(machine RefSnapshotMachine) error {
 	store := g.store
 	index := g.applied
 	term, err := store.checkpointTerm(index)
@@ -136,7 +128,7 @@ func (g *Group) restoreSnapshot(snapshot *pb.Snapshot) (uint64, error) {
 		return 0, err
 	}
 	if isContainer {
-		machine, ok := g.cfg.Machine.(refSnapshotMachine)
+		machine, ok := g.cfg.Machine.(RefSnapshotMachine)
 		if !ok {
 			return 0, errors.New("raft snapshot holds body references but the machine cannot restore them")
 		}

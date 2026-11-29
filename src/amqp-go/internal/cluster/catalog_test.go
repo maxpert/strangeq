@@ -1,7 +1,6 @@
 package cluster
 
 import (
-	"encoding/json"
 	"fmt"
 	"testing"
 
@@ -14,9 +13,8 @@ func TestPlacementRetainsShardAndLimitsMovement(t *testing.T) {
 	require.NoError(t, err)
 	before := c.view()
 	peer := Peer{4, "127.0.0.1:20004"}
-	cmd, _ := json.Marshal(catalogCommand{Join: &peer, Nonce: "0102030405060708090a0b0c0d0e0f10"})
-	var result catalogReply
-	require.NoError(t, json.Unmarshal(c.Apply(cmd), &result))
+	cmd := encodeWire(&catalogCommand{Join: &peer, Nonce: "0102030405060708090a0b0c0d0e0f10"})
+	result := applyRaw(t, c, cmd)
 	require.Empty(t, result.Error)
 	after := c.view()
 	require.Equal(t, before.Shards, after.Shards)
@@ -41,20 +39,17 @@ func TestPlacementRetainsShardAndLimitsMovement(t *testing.T) {
 	require.Positive(t, moved)
 	require.Less(t, moved, int(after.Shards))
 
-	require.NoError(t, json.Unmarshal(c.Apply(cmd), &result))
+	result = applyRaw(t, c, cmd)
 	require.Equal(t, after.Epoch, result.View.Epoch)
-	mismatch, _ := json.Marshal(catalogCommand{Join: &peer, Nonce: "10ff030405060708090a0b0c0d0e0f10"})
-	require.NoError(t, json.Unmarshal(c.Apply(mismatch), &result))
+	result = applyRaw(t, c, encodeWire(&catalogCommand{Join: &peer, Nonce: "10ff030405060708090a0b0c0d0e0f10"}))
 	require.NotEmpty(t, result.Error)
 
 	report := placement{Group: 1, Index: 10, Voters: []uint64{1, 2, 4}}
-	raw, _ := json.Marshal(catalogCommand{Report: &report})
-	require.NoError(t, json.Unmarshal(c.Apply(raw), &result))
+	result = applyRaw(t, c, encodeWire(&catalogCommand{Report: &report}))
 	require.Empty(t, result.Error)
 	require.Equal(t, report, c.view().Placements[0])
 	report.Index--
-	raw, _ = json.Marshal(catalogCommand{Report: &report})
-	c.Apply(raw)
+	c.Apply(encodeWire(&catalogCommand{Report: &report}))
 	require.Equal(t, uint64(10), c.view().Placements[0].Index)
 
 	snapshot, err := c.Snapshot()
@@ -79,11 +74,9 @@ func TestCatalogLocalSeedActivationAndJoin(t *testing.T) {
 	require.NoError(t, err, "one persistent voter must be usable before it has a peer endpoint")
 	require.Equal(t, []uint64{seed.ID}, desiredMembers(c.view(), 1))
 
-	command := func(c *catalog, cmd any) catalogReply {
+	command := func(c *catalog, cmd catalogCommand) catalogReply {
 		t.Helper()
-		var result catalogReply
-		require.NoError(t, json.Unmarshal(c.Apply(encode(cmd)), &result))
-		return result
+		return applyRaw(t, c, encodeWire(&cmd))
 	}
 	report := catalogCommand{Report: &placement{Group: 1, Index: 7, Voters: []uint64{seed.ID}}}
 	require.Empty(t, command(c, report).Error, "a voter without an endpoint can report a committed placement")
@@ -92,12 +85,12 @@ func TestCatalogLocalSeedActivationAndJoin(t *testing.T) {
 	require.NotEmpty(t, command(c, join).Error)
 	local, err := c.Snapshot()
 	require.NoError(t, err)
-	activate := map[string]any{"ActivateSeed": endpoint}
-	for _, invalid := range []any{
-		map[string]any{"ActivateSeed": seed},
-		map[string]any{"ActivateSeed": joining},
-		map[string]any{"ActivateSeed": endpoint, "Report": report.Report},
-		map[string]any{"ActivateSeed": endpoint, "Join": joining, "Nonce": nonce},
+	activate := catalogCommand{ActivateSeed: &endpoint}
+	for _, invalid := range []catalogCommand{
+		{ActivateSeed: &seed},
+		{ActivateSeed: &joining},
+		{ActivateSeed: &endpoint, Report: report.Report},
+		{ActivateSeed: &endpoint, Join: &joining, Nonce: nonce},
 	} {
 		require.NotEmpty(t, command(c, invalid).Error)
 	}
@@ -115,10 +108,10 @@ func TestCatalogLocalSeedActivationAndJoin(t *testing.T) {
 		applied := command(replica, activate)
 		require.Empty(t, applied.Error)
 		require.Equal(t, before.Epoch+1, applied.View.Epoch)
-		require.Equal(t, endpoint.Address, address(applied.View, seed.ID))
+		require.Equal(t, endpoint.Address, address(applied.View.view(), seed.ID))
 		require.Empty(t, before.Nodes[0].Address, "activation changed an earlier published view")
 		require.Equal(t, applied.View, command(replica, activate).View)
-		require.NotEmpty(t, command(replica, map[string]any{"ActivateSeed": Peer{seed.ID, "wrong.example:7001"}}).Error)
+		require.NotEmpty(t, command(replica, catalogCommand{ActivateSeed: &Peer{seed.ID, "wrong.example:7001"}}).Error)
 		require.NotEmpty(t, command(replica, catalogCommand{Join: &endpoint, Nonce: nonce}).Error)
 		require.Empty(t, command(replica, join).Error)
 		require.Empty(t, command(replica, activate).Error, "activation retry after a successful join")
@@ -142,9 +135,11 @@ func TestCatalogLocalSeedActivationAndJoin(t *testing.T) {
 		func(v *view) { v.Nonces[joining.ID] = "" },
 	} {
 		var snap catalogSnapshot
-		require.NoError(t, json.Unmarshal(joined, &snap))
-		damage(&snap.View)
-		require.Error(t, follower.Restore(encode(snap)))
+		require.NoError(t, decodeWire(joined, &snap))
+		v := snap.View.view()
+		damage(&v)
+		snap.View = v.wire()
+		require.Error(t, follower.Restore(encodeWire(&snap)))
 		require.Equal(t, c.view(), follower.view())
 	}
 }
@@ -157,14 +152,20 @@ func TestCatalogConfiguredSeedEndpoints(t *testing.T) {
 	require.Error(t, err)
 	c, err := newCatalog("configured", 1, seeds)
 	require.NoError(t, err)
-	var reply catalogReply
-	require.NoError(t, json.Unmarshal(c.Apply(encode(map[string]any{"ActivateSeed": seeds[0]})), &reply))
+	reply := applyRaw(t, c, encodeWire(&catalogCommand{ActivateSeed: &seeds[0]}))
 	require.NotEmpty(t, reply.Error)
 	snapshot, err := c.Snapshot()
 	require.NoError(t, err)
 	var snap catalogSnapshot
-	require.NoError(t, json.Unmarshal(snapshot, &snap))
+	require.NoError(t, decodeWire(snapshot, &snap))
 	snap.View.Nodes[0].Address = "rebound.example:7001"
-	require.Error(t, c.Restore(encode(snap)))
+	require.Error(t, c.Restore(encodeWire(&snap)))
 	require.Equal(t, seeds, c.view().Nodes)
+}
+
+func applyRaw(t *testing.T, c *catalog, raw []byte) catalogReply {
+	t.Helper()
+	reply, err := decodeCatalogReply(c.Apply(raw))
+	require.NoError(t, err)
+	return reply
 }

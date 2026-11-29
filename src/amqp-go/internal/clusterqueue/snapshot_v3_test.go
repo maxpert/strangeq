@@ -4,12 +4,11 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
-	"maps"
-	"os"
-	"slices"
 	"testing"
 
+	"github.com/maxpert/amqp-go/internal/clusterpayload"
 	"github.com/maxpert/amqp-go/internal/clusterproposal"
 	"github.com/stretchr/testify/require"
 )
@@ -63,9 +62,6 @@ func (j *fakeJournal) retain(start, end int64) (io.ReaderAt, func(), error) {
 
 func (j *fakeJournal) live() int { return j.retained - j.released }
 
-// plainSource has no JournalSpan: bodies read from it are cold without a ref.
-type plainSource struct{ *bytes.Reader }
-
 func applyWire(t *testing.T, m *Machine, wire []byte, source io.ReaderAt) []byte {
 	t.Helper()
 	reply, err := m.ApplyJournaled(wire, true, source)
@@ -73,35 +69,97 @@ func applyWire(t *testing.T, m *Machine, wire []byte, source io.ReaderAt) []byte
 	return reply
 }
 
-func upgrade(t *testing.T, m *Machine) {
+func capture(t *testing.T, m *Machine) ([]byte, []clusterproposal.BodyRef) {
 	t.Helper()
-	data, err := EncodeUpgradeMachine(MachineVersionIndexed)
+	state, refs, err := m.CaptureRefSnapshot()()
 	require.NoError(t, err)
-	require.NoError(t, mustDecode(t, m.Apply(data)).Err())
+	return state, refs
 }
 
-func capture(t *testing.T, m *Machine) ([]byte, []clusterproposal.BodyRef, bool) {
+func goldenBody(size, fill, i int) []byte {
+	body := make([]byte, size)
+	for j := range body {
+		body[j] = byte(fill + (j*7+i)%13)
+	}
+	return body
+}
+
+// goldenWires is a small script over three queues: a dead-letter queue with two consumers, a
+// plain one, and a scratch queue. It holds in-flight, requeued, dropped and packed messages.
+func goldenWires(t *testing.T) [][]byte {
 	t.Helper()
-	state, refs, legacy, err := m.CaptureRefSnapshot()()
+	var wires [][]byte
+	add := func(c QueueCommand) {
+		wire, err := EncodeCommand(c)
+		require.NoError(t, err)
+		wires = append(wires, wire)
+	}
+	incarnation := map[string]QueueID{"jobs": 1, "plain": 2, "scratch": 3}
+	for _, c := range []QueueCommand{
+		{Kind: DeclareQueue, Queue: "jobs", QueueSpec: QueueSpec{Durable: true,
+			DeadLetter: &DeadLetterPolicy{Exchange: "dlx", RoutingKey: "dead", HasRoutingKey: true}}},
+		{Kind: DeclareQueue, Queue: "plain", QueueSpec: QueueSpec{Durable: true}},
+		{Kind: DeclareQueue, Queue: "scratch"},
+	} {
+		add(c)
+	}
+	open := func(queue string, session SessionID, owner string, prefetch uint32) {
+		add(QueueCommand{Kind: OpenQueueSession, Queue: queue, Incarnation: incarnation[queue], Session: session,
+			Owner: owner, Prefetch: prefetch, Consumer: true, Deadline: 1000})
+	}
+	open("jobs", 1, "c1", 4)
+	open("jobs", 2, "c2", 4)
+	open("plain", 1, "p1", 2)
+	publish := func(queue string, size, fill, count int) {
+		for i := range count {
+			add(QueueCommand{Kind: PublishMessage, Queue: queue, Body: goldenBody(size, fill, i)})
+		}
+	}
+	publish("jobs", 1024, 1, 3)
+	publish("jobs", 40960, 2, 2)
+	packed := bytes.Repeat([]byte("ABCD"), 65536/4)
+	header := make([]byte, 21)
+	header[0] = clusterpayload.PackedEnvelope
+	binary.BigEndian.PutUint32(header[3:7], 14)
+	binary.BigEndian.PutUint64(header[11:19], uint64(len(packed)))
+	wire, err := EncodePublishCommand("jobs", incarnation["jobs"],
+		PublishRecord{Prefix: header, Body: clusterpayload.Pack(packed), Packed: true})
 	require.NoError(t, err)
-	return state, refs, legacy
+	wires = append(wires, wire)
+	publish("jobs", 1024, 3, 2)
+	publish("plain", 1024, 4, 2)
+	publish("scratch", 40960, 5, 1)
+
+	sequence := map[[2]any]uint64{}
+	owners := map[[2]any]string{{"jobs", SessionID(1)}: "c1", {"jobs", SessionID(2)}: "c2", {"plain", SessionID(1)}: "p1"}
+	session := func(queue string, id SessionID, kind QueueCommandKind) QueueCommand {
+		key := [2]any{queue, id}
+		sequence[key]++
+		return QueueCommand{Kind: kind, Queue: queue, Incarnation: incarnation[queue], Session: id,
+			Owner: owners[key], Sequence: sequence[key]}
+	}
+	claim := func(queue string, id SessionID, count int) {
+		for range count {
+			add(session(queue, id, ClaimMessage))
+		}
+	}
+	claim("jobs", 1, 2)
+	claim("jobs", 2, 2)
+	requeue := session("jobs", 1, RequeueMessage)
+	requeue.Attempt = 1
+	add(requeue)
+	claim("jobs", 1, 1)
+	drop := session("jobs", 2, DropMessage)
+	drop.Attempt, drop.RejectedAt = 3, 77
+	add(drop)
+	claim("plain", 1, 1)
+	return wires
 }
 
-// stateImage is the snapshot of m at any machine version.
-func stateImage(t *testing.T, m *Machine) []byte {
-	t.Helper()
-	state, _, _ := capture(t, m)
-	return state
-}
-
-func goldenMachine(t *testing.T, j *fakeJournal, upgraded bool) *Machine {
+func goldenMachine(t *testing.T, j *fakeJournal) *Machine {
 	t.Helper()
 	m := &Machine{}
-	wires := goldenWires(t)
-	for i, wire := range wires {
-		if i == len(wires)-1 && upgraded {
-			upgrade(t, m)
-		}
+	for i, wire := range goldenWires(t) {
 		var source io.ReaderAt
 		if j != nil {
 			source = j.source(wire)
@@ -116,7 +174,7 @@ type pageInfo struct{ start, length int }
 // splitPages returns the header and the pages of v3 queue state.
 func splitPages(t *testing.T, state []byte) (header []byte, pages []pageInfo) {
 	t.Helper()
-	require.Equal(t, refSnapshotVersion, state[0])
+	require.Equal(t, refSnapshotFormat, state[0])
 	hdrLen, n := binary.Uvarint(state[1:])
 	at := 1 + n + int(hdrLen)
 	header = state[1+n : at]
@@ -130,7 +188,7 @@ func splitPages(t *testing.T, state []byte) (header []byte, pages []pageInfo) {
 }
 
 func TestRefSnapshotOmitsBodies(t *testing.T) {
-	m, _ := upgradedMachine(t)
+	m, _ := claimBatchFixture(t, 4)
 	body := bytes.Repeat([]byte{0x42}, 1<<10)
 	wire := publishWire(t, body)
 	const count = 200_000
@@ -143,8 +201,7 @@ func TestRefSnapshotOmitsBodies(t *testing.T) {
 		require.Nil(t, reply)
 	}
 	require.EqualValues(t, count, m.state.messages)
-	state, refs, legacy := capture(t, m)
-	require.False(t, legacy)
+	state, refs := capture(t, m)
 	require.Len(t, refs, count)
 	total := len(state) + len(clusterproposal.AppendBodyRefs(nil, refs))
 	require.LessOrEqual(t, total, 3200<<10, "state %d + refs: %d bytes for %d x 1 KiB", len(state), total, count)
@@ -159,7 +216,7 @@ func TestRefSnapshotOmitsBodies(t *testing.T) {
 }
 
 func TestRefSnapshotPagesBounded(t *testing.T) {
-	m, _ := upgradedMachine(t)
+	m, _ := claimBatchFixture(t, 4)
 	chunk := publishWire(t, bytes.Repeat([]byte{7}, 200<<10))
 	huge := publishWire(t, bytes.Repeat([]byte{9}, 10<<20))
 	for range 100 {
@@ -169,7 +226,7 @@ func TestRefSnapshotPagesBounded(t *testing.T) {
 	for range 40 {
 		require.NoError(t, mustDecode(t, applyWire(t, m, chunk, nil)).Err())
 	}
-	state, refs, _ := capture(t, m)
+	state, refs := capture(t, m)
 	require.Empty(t, refs, "no journal source means every body is inline")
 	_, pages := splitPages(t, state)
 	require.GreaterOrEqual(t, len(pages), 4)
@@ -185,16 +242,15 @@ func TestRefSnapshotPagesBounded(t *testing.T) {
 	restored := &Machine{}
 	require.NoError(t, restored.RestoreRefs(state, nil, nil))
 	require.Equal(t, m.state.bodies, restored.state.bodies)
-	again, _, _ := capture(t, restored)
+	again, _ := capture(t, restored)
 	require.Equal(t, state, again)
 }
 
 func TestRefSnapshotRoundTripCounters(t *testing.T) {
 	var j fakeJournal
-	m := goldenMachine(t, &j, true)
+	m := goldenMachine(t, &j)
 	require.NotEmpty(t, m.state.DeadLetters)
-	state, refs, legacy := capture(t, m)
-	require.False(t, legacy)
+	state, refs := capture(t, m)
 	require.NotEmpty(t, refs)
 
 	var j2 fakeJournal
@@ -202,7 +258,6 @@ func TestRefSnapshotRoundTripCounters(t *testing.T) {
 	restored := &Machine{}
 	require.NoError(t, restored.RestoreRefs(state, refs, j2.retain))
 	a, b := m.state, restored.state
-	require.Equal(t, a.Version, b.Version)
 	require.Equal(t, a.messages, b.messages)
 	require.Equal(t, a.bodies, b.bodies)
 	require.Equal(t, a.sessions, b.sessions)
@@ -219,7 +274,7 @@ func TestRefSnapshotRoundTripCounters(t *testing.T) {
 		require.Equal(t, q.pushEligible, r.pushEligible, name)
 		require.Equal(t, len(q.Ready), len(r.Ready), name)
 	}
-	again, againRefs, _ := capture(t, restored)
+	again, againRefs := capture(t, restored)
 	require.Equal(t, state, again)
 	require.Equal(t, refs, againRefs)
 	require.Equal(t, j2.retained, len(m.state.spanLeases), "one retain per distinct span")
@@ -254,17 +309,17 @@ func drainBoth(t *testing.T, a, b *Machine) {
 
 func TestRefSnapshotRestoreFailsClosedOnRetainError(t *testing.T) {
 	var source fakeJournal
-	m := goldenMachine(t, &source, true)
-	state, refs, _ := capture(t, m)
+	m := goldenMachine(t, &source)
+	state, refs := capture(t, m)
 	spans := len(m.state.spanLeases)
 	require.Greater(t, spans, 3)
 
 	var oldJ fakeJournal
-	target := goldenMachine(t, &oldJ, true)
+	target := goldenMachine(t, &oldJ)
 	extra := mustEncode(t, QueueCommand{Kind: PublishMessage, Queue: "jobs", Body: []byte("only the target has this message")})
 	require.NoError(t, mustDecode(t, applyWire(t, target, extra, oldJ.source(extra))).Err())
 	require.NotEqual(t, m.state.messages, target.state.messages)
-	before, _, _ := capture(t, target)
+	before, _ := capture(t, target)
 	held := oldJ.live()
 	require.NotZero(t, held)
 
@@ -273,7 +328,7 @@ func TestRefSnapshotRestoreFailsClosedOnRetainError(t *testing.T) {
 		err := target.RestoreRefs(state, refs, failing.retain)
 		require.ErrorContains(t, err, "injected retain failure", "fail at %d", failAt)
 		require.Zero(t, failing.live(), "every lease taken before the failure is released (fail at %d)", failAt)
-		after, _, _ := capture(t, target)
+		after, _ := capture(t, target)
 		require.Equal(t, before, after, "the machine is unchanged (fail at %d)", failAt)
 		require.Equal(t, held, oldJ.live(), "the old state keeps its leases (fail at %d)", failAt)
 	}
@@ -285,7 +340,7 @@ func TestRefSnapshotRestoreFailsClosedOnRetainError(t *testing.T) {
 	require.NoError(t, target.RestoreRefs(state, refs, good.retain))
 	require.Zero(t, oldJ.live(), "the old leases go only after the swap")
 	require.Equal(t, spans, good.live())
-	after, _, _ := capture(t, target)
+	after, _ := capture(t, target)
 	require.Equal(t, state, after)
 	target.ReleaseJournalSources()
 	require.Zero(t, good.live())
@@ -293,8 +348,8 @@ func TestRefSnapshotRestoreFailsClosedOnRetainError(t *testing.T) {
 
 func TestRefSnapshotRejectsCorruptInput(t *testing.T) {
 	var j fakeJournal
-	m := goldenMachine(t, &j, true)
-	state, refs, _ := capture(t, m)
+	m := goldenMachine(t, &j)
+	state, refs := capture(t, m)
 	_, pages := splitPages(t, state)
 	restore := func(state []byte, refs []clusterproposal.BodyRef) (*Machine, *fakeJournal, error) {
 		target := &Machine{}
@@ -316,17 +371,17 @@ func TestRefSnapshotRejectsCorruptInput(t *testing.T) {
 		state []byte
 		refs  []clusterproposal.BodyRef
 	}{
-		"page crc":       {flip(pages[0].start + refPageHeader), refs},
-		"page length":    {flip(pages[0].start + 2), refs},
-		"truncated page": {state[:len(state)-3], refs},
-		"missing pages":  {state[:pages[0].start], refs},
-		"extra byte":     {append(bytes.Clone(state), 0), refs},
-		"fewer refs":     {state, refs[:len(refs)-1]},
-		"more refs":      {state, append(slicesClone(refs), refs[0])},
-		"bad ref":        {state, append(slicesClone(refs[:len(refs)-1]), clusterproposal.BodyRef{SpanStart: 1, SpanEnd: 2, Offset: 1, Size: 1})},
-		"header":         {flip(3), refs},
-		"empty":          {[]byte{refSnapshotVersion}, nil},
-		"refs with v2":   {mustSnapshot(t, goldenMachine(t, nil, false)), refs},
+		"page crc":                    {flip(pages[0].start + refPageHeader), refs},
+		"page length":                 {flip(pages[0].start + 2), refs},
+		"truncated page":              {state[:len(state)-3], refs},
+		"missing pages":               {state[:pages[0].start], refs},
+		"extra byte":                  {append(bytes.Clone(state), 0), refs},
+		"fewer refs":                  {state, refs[:len(refs)-1]},
+		"more refs":                   {state, append(slicesClone(refs), refs[0])},
+		"bad ref":                     {state, append(slicesClone(refs[:len(refs)-1]), clusterproposal.BodyRef{SpanStart: 1, SpanEnd: 2, Offset: 1, Size: 1})},
+		"header":                      {flip(3), refs},
+		"empty":                       {[]byte{refSnapshotFormat}, nil},
+		"refs with inline-only state": {mustSnapshot(t, goldenMachine(t, nil)), refs},
 	}
 	for name, c := range cases {
 		_, _, err := restore(c.state, c.refs)
@@ -338,111 +393,53 @@ func slicesClone(refs []clusterproposal.BodyRef) []clusterproposal.BodyRef {
 	return append([]clusterproposal.BodyRef(nil), refs...)
 }
 
-func TestRefSnapshotOfAVersionZeroMachineIsLegacyAndRestoresAtVersionZero(t *testing.T) {
-	m := goldenMachine(t, nil, false)
-	data, refs, legacy := capture(t, m)
-	require.True(t, legacy)
-	require.Nil(t, refs)
-	target := &Machine{}
-	require.NoError(t, target.RestoreRefs(data, nil, nil))
-	require.Zero(t, target.MachineVersion())
-}
-
-func TestIndexedStateRefusesTheLegacyEncoder(t *testing.T) {
-	m := goldenMachine(t, nil, true)
+func TestStateRefusesTheLegacyEncoder(t *testing.T) {
+	m := goldenMachine(t, nil)
 	_, err := m.Snapshot()
 	require.ErrorIs(t, err, errIndexedStateNeedsRefSnapshot)
-	data := mustSnapshot(t, goldenMachine(t, nil, false))
-	var v2 machineState
-	require.NoError(t, snapshotDecoding.Unmarshal(data[1:], &v2))
-	v2.Version = 1
-	var forged bytes.Buffer
-	forged.WriteByte(snapshotVersion)
-	require.NoError(t, snapshotEncoding.MarshalToBuffer(&v2, &forged))
-	require.ErrorContains(t, (&Machine{}).Restore(forged.Bytes()), "version")
+	_, err = m.AppendSnapshot([]byte("prefix"), []byte("more"))
+	require.ErrorIs(t, err, errIndexedStateNeedsRefSnapshot)
 }
 
-func TestVersionZeroSnapshotByteIdentical(t *testing.T) {
-	fixture, err := os.ReadFile("testdata/v2_golden_queue.bin")
-	require.NoError(t, err)
-	var j fakeJournal
-	for name, journal := range map[string]*fakeJournal{"span source": &j, "nil source": nil} {
-		m := goldenMachine(t, journal, false)
-		state, refs, legacy := capture(t, m)
-		require.True(t, legacy, name)
-		require.Nil(t, refs, name)
-		require.Equal(t, fixture, state, name)
-		legacyBytes, err := m.Snapshot()
-		require.NoError(t, err)
-		require.Equal(t, fixture, legacyBytes, name)
-		restored := &Machine{}
-		require.NoError(t, restored.RestoreRefs(fixture, nil, nil))
-		require.Equal(t, fixture, mustSnapshot(t, restored), name)
-	}
-}
-
-func TestV2RestoreThenUpgradeInlineSection(t *testing.T) {
-	v2 := mustSnapshot(t, goldenMachine(t, nil, false))
+func TestRestoredInlineBodiesStayInlineWhileNewBodiesGetRefs(t *testing.T) {
+	inline := mustSnapshot(t, goldenMachine(t, nil))
 	m := &Machine{}
-	require.NoError(t, m.RestoreRefs(v2, nil, nil))
-	require.Zero(t, m.MachineVersion())
-	upgrade(t, m)
+	require.NoError(t, m.RestoreRefs(inline, nil, nil))
 
 	var j fakeJournal
 	wire := mustEncode(t, QueueCommand{Kind: PublishMessage, Queue: "jobs", Body: bytes.Repeat([]byte{3}, 5<<10)})
 	for range 3 {
 		require.NoError(t, mustDecode(t, applyWire(t, m, wire, j.source(wire))).Err())
 	}
-	state, refs, legacy := capture(t, m)
-	require.False(t, legacy)
-	require.Len(t, refs, 3, "restored v2 bodies stay inline; only new bodies get refs")
+	state, refs := capture(t, m)
+	require.Len(t, refs, 3, "restored inline bodies stay inline; only new bodies get refs")
 
 	j2 := fakeJournal{data: j.data}
 	restored := &Machine{}
 	require.NoError(t, restored.RestoreRefs(state, refs, j2.retain))
-	again, againRefs, _ := capture(t, restored)
+	again, againRefs := capture(t, restored)
 	require.Equal(t, state, again)
 	require.Equal(t, refs, againRefs)
 	drainBoth(t, m, restored)
 }
 
-func TestColdBodyWithoutSpanIsWrittenInlineAfterUpgrade(t *testing.T) {
-	m := &Machine{}
-	require.NoError(t, apply(t, m, QueueCommand{Kind: DeclareQueue, Queue: queueName}).Err())
-	body := bytes.Repeat([]byte{5}, 64<<10)
-	wire := publishWire(t, body)
-	require.NoError(t, mustDecode(t, applyWire(t, m, wire, plainSource{bytes.NewReader(wire)})).Err())
-	require.NotNil(t, m.state.Queues[queueName].Ready[0].cold)
-	require.False(t, hasRef(m.state.Queues[queueName].Ready[0]))
-	upgrade(t, m)
-	state, refs, _ := capture(t, m)
-	require.Empty(t, refs)
-	restored := &Machine{}
-	require.NoError(t, restored.RestoreRefs(state, nil, nil))
-	require.Equal(t, body, restored.state.Queues[queueName].Ready[0].Body)
-
-	// A cold body that no longer reads back fails the capture instead of writing garbage.
-	m.state.Queues[queueName].Ready[0].cold.source = bytes.NewReader(nil)
-	_, _, _, err := m.CaptureRefSnapshot()()
-	require.Error(t, err)
-}
-
-func TestIndexedRestoreAcceptsBeyondLegacyCaps(t *testing.T) {
-	m, _ := upgradedMachine(t)
+func TestRestoreAcceptsBeyondTheOldCaps(t *testing.T) {
+	const oldMessageCap = 131072
+	m, _ := claimBatchFixture(t, 4)
 	declared := mustDecode(t, m.Apply(mustEncode(t, QueueCommand{Kind: DescribeQueue, Queue: queueName})))
 	open := QueueCommand{Kind: OpenQueueSession, Queue: queueName, Incarnation: declared.Queue.Incarnation, Session: 2,
 		Owner: "late", Prefetch: 1, Consumer: true, Deadline: 100}
 	require.NoError(t, mustDecode(t, m.Apply(mustEncode(t, open))).Err())
 	wire := publishWire(t, []byte("x"))
-	for range maxMessages + 10 {
+	for range oldMessageCap + 10 {
 		m.Apply(wire)
 	}
 	claim := QueueCommand{Kind: ClaimMessage, Queue: queueName, Incarnation: declared.Queue.Incarnation, Session: 2, Owner: "late", Sequence: 1}
 	require.NoError(t, mustDecode(t, m.Apply(mustEncode(t, claim))).Err())
-	state, refs, _ := capture(t, m)
+	state, refs := capture(t, m)
 	restored := &Machine{}
-	require.NoError(t, restored.RestoreRefs(state, refs, nil), "latest ready count above the legacy cap is valid at version 1")
-	require.EqualValues(t, maxMessages+10, restored.state.messages)
+	require.NoError(t, restored.RestoreRefs(state, refs, nil), "latest ready count above the old cap is valid")
+	require.EqualValues(t, oldMessageCap+10, restored.state.messages)
 }
 
 func mustEncode(t *testing.T, c QueueCommand) []byte {
@@ -452,70 +449,107 @@ func mustEncode(t *testing.T, c QueueCommand) []byte {
 	return wire
 }
 
-// forgeRefHeader re-encodes the CBOR header of a v3 blob after mutate edits
-// it. The pages are kept as they are, so every checksum still holds.
+// forgeRefHeader re-encodes the header of a ref snapshot after mutate edits its in-memory form.
+// The pages are kept as they are, so every checksum still holds.
 func forgeRefHeader(t *testing.T, state []byte, mutate func(*refSnapshotHeader)) []byte {
 	t.Helper()
+	return forgeWireHeader(t, state, func(w *snapshotHeaderWire) {
+		header, err := w.header()
+		require.NoError(t, err)
+		mutate(&header)
+		*w = header.wire()
+	})
+}
+
+// forgeWireHeader is forgeRefHeader on the wire form, where a list can be out of order.
+func forgeWireHeader(t *testing.T, state []byte, mutate func(*snapshotHeaderWire)) []byte {
+	t.Helper()
 	hdrLen, n := binary.Uvarint(state[1:])
-	var header refSnapshotHeader
-	require.NoError(t, refSnapshotDecoding.Unmarshal(state[1+n:1+n+int(hdrLen)], &header))
-	mutate(&header)
-	var hdr bytes.Buffer
-	require.NoError(t, snapshotEncoding.MarshalToBuffer(&header, &hdr))
-	out := binary.AppendUvarint([]byte{refSnapshotVersion}, uint64(hdr.Len()))
-	out = append(out, hdr.Bytes()...)
+	var wire snapshotHeaderWire
+	rest, err := wire.UnmarshalMsg(state[1+n : 1+n+int(hdrLen)])
+	require.NoError(t, err)
+	require.Empty(t, rest)
+	mutate(&wire)
+	hdr, err := wire.MarshalMsg(nil)
+	require.NoError(t, err)
+	out := binary.AppendUvarint([]byte{refSnapshotFormat}, uint64(len(hdr)))
+	out = append(out, hdr...)
 	return append(out, state[1+n+int(hdrLen):]...)
 }
 
 func TestRefSnapshotRejectsForgedHeaders(t *testing.T) {
 	var j fakeJournal
-	m := goldenMachine(t, &j, true)
-	state, refs, _ := capture(t, m)
+	m := goldenMachine(t, &j)
+	state, refs := capture(t, m)
 	restore := func(blob []byte) error {
-		target := goldenMachine(t, nil, true)
-		before, _, _ := capture(t, target)
+		target := goldenMachine(t, nil)
+		before, _ := capture(t, target)
 		jj := &fakeJournal{data: j.data}
 		err := target.RestoreRefs(blob, refs, jj.retain)
 		if err != nil {
 			require.Zero(t, jj.live(), "a failed restore holds no lease")
-			after, _, _ := capture(t, target)
+			after, _ := capture(t, target)
 			require.Equal(t, before, after, "a failed restore leaves the machine unchanged")
 		}
 		return err
 	}
 	require.NoError(t, restore(forgeRefHeader(t, state, func(*refSnapshotHeader) {})), "the re-encoding itself is valid")
 
-	var queue string
-	var session SessionID
-	forgeRefHeader(t, state, func(h *refSnapshotHeader) {
-		for _, name := range slices.Sorted(maps.Keys(h.State.Queues)) {
-			for _, id := range slices.Sorted(maps.Keys(h.State.Queues[name].Sessions)) {
-				if queue == "" {
-					queue, session = name, id
+	// A list that isn't strictly increasing by key is refused: a duplicate of its first entry
+	// appended, and its first two entries swapped.
+	order := map[string]func(*snapshotHeaderWire, bool) bool{
+		"queues": func(w *snapshotHeaderWire, swap bool) bool { return disorder(&w.Queues, swap) },
+		"sessions": func(w *snapshotHeaderWire, swap bool) bool {
+			for i := range w.Queues {
+				if disorder(&w.Queues[i].Sessions, swap) {
+					return true
 				}
 			}
+			return false
+		},
+		"flight counts": func(w *snapshotHeaderWire, swap bool) bool {
+			for i := range w.Queues {
+				if disorder(&w.Queues[i].Flights, swap) {
+					return true
+				}
+			}
+			return false
+		},
+		"dead letters": func(w *snapshotHeaderWire, swap bool) bool { return disorder(&w.DeadLetters, swap) },
+	}
+	for name, unsort := range order {
+		for _, swap := range []bool{false, true} {
+			var applied bool
+			blob := forgeWireHeader(t, state, func(w *snapshotHeaderWire) { applied = unsort(w, swap) })
+			if !applied {
+				continue
+			}
+			t.Run(fmt.Sprintf("%s swap %v", name, swap), func(t *testing.T) {
+				require.ErrorIs(t, restore(blob), errInvalidRefSnapshot)
+			})
 		}
-	})
-	require.NotEmpty(t, queue, "the golden state has a session")
+	}
 
 	for name, mutate := range map[string]func(*refSnapshotHeader){
-		"version 7": func(h *refSnapshotHeader) { h.State.Version = MachineVersionPushAssignments + 1 },
-		"flight in the header": func(h *refSnapshotHeader) {
-			h.State.Queues[queue].Sessions[session].Flights = map[AttemptID]messageState{1: {ID: 1, Body: []byte("x")}}
-		},
-		"ready in the header": func(h *refSnapshotHeader) {
-			h.State.Queues[queue].Ready = []messageState{{ID: 1, Body: []byte("x")}}
-		},
-		"dead letter body in the header": func(h *refSnapshotHeader) {
-			for id, entry := range h.State.DeadLetters {
-				entry.Message = messageState{ID: 1, Body: []byte("x")}
-				h.State.DeadLetters[id] = entry
-				return
-			}
-		},
+		"format 7":  func(h *refSnapshotHeader) { h.Format = machineFormat - 1 },
+		"format 9":  func(h *refSnapshotHeader) { h.Format = machineFormat + 1 },
+		"no format": func(h *refSnapshotHeader) { h.Format = 0 },
 	} {
 		t.Run(name, func(t *testing.T) {
 			require.ErrorIs(t, restore(forgeRefHeader(t, state, mutate)), errInvalidRefSnapshot)
 		})
 	}
+}
+
+// disorder breaks the order of list and reports whether it could: with swap it needs two entries.
+func disorder[S ~[]E, E any](list *S, swap bool) bool {
+	switch {
+	case swap && len(*list) >= 2:
+		(*list)[0], (*list)[1] = (*list)[1], (*list)[0]
+	case !swap && len(*list) >= 1:
+		*list = append(*list, (*list)[0])
+	default:
+		return false
+	}
+	return true
 }

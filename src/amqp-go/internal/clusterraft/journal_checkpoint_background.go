@@ -122,7 +122,7 @@ func (g *Group) startRoutineCheckpoint(store *journalGroupStore) error {
 	}
 	var encode func() ([]byte, error)
 	var stageRef func() (journalSnapshotRef, error)
-	if machine, ok := g.cfg.Machine.(refSnapshotMachine); ok {
+	if machine, ok := g.cfg.Machine.(RefSnapshotMachine); ok {
 		unpin, err := g.pinJournalCapture()
 		if err != nil {
 			return err

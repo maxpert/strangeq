@@ -34,16 +34,6 @@ func (c *spanCounters) source(wire []byte, start, end, base int64) *spanSource {
 		retained: &c.retained, released: &c.released}
 }
 
-func upgradedMachine(t *testing.T) (*Machine, QueueCommand) {
-	t.Helper()
-	m, session := claimBatchFixture(t, 4)
-	data, err := EncodeUpgradeMachine(MachineVersionIndexed)
-	require.NoError(t, err)
-	require.NoError(t, mustDecode(t, m.Apply(data)).Err())
-	require.EqualValues(t, MachineVersionIndexed, m.MachineVersion())
-	return m, session
-}
-
 func mustDecode(t *testing.T, reply []byte) QueueResponse {
 	t.Helper()
 	response, err := DecodeResponse(reply)
@@ -65,50 +55,22 @@ func publishJournaled(t *testing.T, m *Machine, wire []byte, source io.ReaderAt)
 	return mustDecode(t, reply)
 }
 
-func TestIndexedMachineAccepts64KiBBacklogBeyondLegacyCap(t *testing.T) {
+func TestMachineAccepts64KiBBacklogBeyondTheOldCap(t *testing.T) {
 	body := bytes.Repeat([]byte{0x5a}, 64<<10)
 	wire := publishWire(t, body)
-	const count = 1000 // 62.5 MiB, above the legacy 48 MiB cap of 768 bodies
+	const count = 1000 // 62.5 MiB, above the old 48 MiB cap of 768 bodies
 
 	var counters spanCounters
-	indexed, _ := upgradedMachine(t)
+	m, _ := claimBatchFixture(t, 4)
 	for i := range count {
-		response := publishJournaled(t, indexed, wire, counters.source(wire, 0, int64(len(wire)), 0))
+		response := publishJournaled(t, m, wire, counters.source(wire, 0, int64(len(wire)), 0))
 		require.NoError(t, response.Err(), "publish %d", i)
 	}
-	require.EqualValues(t, count, indexed.state.messages)
-
-	legacy, _ := claimBatchFixture(t, 4)
-	accepted := 0
-	for range count {
-		response := publishJournaled(t, legacy, wire, counters.source(wire, 0, int64(len(wire)), 0))
-		if response.Err() != nil {
-			require.ErrorIs(t, response.Err(), ErrCapacity)
-			break
-		}
-		accepted++
-	}
-	require.Equal(t, maxBodyBytes/len(body), accepted, "version 0 keeps the legacy body cap")
-}
-
-func TestVersionZeroSpanSourceDecidesCapacityLikeNilSource(t *testing.T) {
-	body := bytes.Repeat([]byte{1}, 64<<10)
-	wire := publishWire(t, body)
-	var counters spanCounters
-	withSpan, _ := claimBatchFixture(t, 4)
-	plain, _ := claimBatchFixture(t, 4)
-	for i := range 800 {
-		a := publishJournaled(t, withSpan, wire, counters.source(wire, 0, int64(len(wire)), 0))
-		b := publishJournaled(t, plain, wire, nil)
-		require.Equal(t, b.Code, a.Code, "publish %d", i)
-		require.Equal(t, b.Result, a.Result, "publish %d", i)
-	}
-	require.Equal(t, plain.state.bodies, withSpan.state.bodies)
-	require.Equal(t, mustSnapshot(t, plain), mustSnapshot(t, withSpan), "version 0 v2 bytes are unchanged")
+	require.EqualValues(t, count, m.state.messages)
 }
 
 func TestEveryBodyGetsARefWithInlineCacheForSmallBodies(t *testing.T) {
-	m, _ := upgradedMachine(t)
+	m, _ := claimBatchFixture(t, 4)
 	small, large := []byte("tiny"), bytes.Repeat([]byte{7}, 40<<10)
 	var counters spanCounters
 	smallWire := publishWire(t, small)
@@ -139,7 +101,7 @@ func TestEveryBodyGetsARefWithInlineCacheForSmallBodies(t *testing.T) {
 }
 
 func TestInlineCacheStopsAtThePerShardBudget(t *testing.T) {
-	m, _ := upgradedMachine(t)
+	m, _ := claimBatchFixture(t, 4)
 	body := bytes.Repeat([]byte{9}, 30<<10)
 	wire := publishWire(t, body)
 	var counters spanCounters
@@ -161,13 +123,10 @@ func TestInlineCacheStopsAtThePerShardBudget(t *testing.T) {
 	require.Equal(t, maxInlineBodyBytes/len(body), inline)
 	require.EqualValues(t, (count-inline)*len(body), m.state.coldBytes)
 
-	// A snapshot never loses or double counts the cache, and reads uncached bodies.
-	reference, _ := claimBatchFixture(t, 4)
-	for range count {
-		require.NoError(t, publishJournaled(t, reference, wire, nil).Err())
-	}
-	m.state.Version = 0
-	require.Equal(t, mustSnapshot(t, reference), mustSnapshot(t, m))
+	// A snapshot never loses or double counts the cache.
+	state, refs := capture(t, m)
+	require.Len(t, refs, count, "every body travels as a ref, cached or not")
+	require.Less(t, len(state), count*len(body)/10, "no body bytes are written")
 	require.EqualValues(t, maxInlineBodyBytes/len(body), inlineCount(m))
 }
 
@@ -183,7 +142,7 @@ func inlineCount(m *Machine) int {
 
 func TestDeliveriesAreIdenticalWithAndWithoutRefs(t *testing.T) {
 	bodies := [][]byte{[]byte("a"), bytes.Repeat([]byte{3}, 33<<10), bytes.Repeat([]byte{4}, 100)}
-	refs, session := upgradedMachine(t)
+	refs, session := claimBatchFixture(t, 4)
 	plain, _ := claimBatchFixture(t, 4)
 	var counters spanCounters
 	for _, body := range bodies {
@@ -203,7 +162,7 @@ func TestDeliveriesAreIdenticalWithAndWithoutRefs(t *testing.T) {
 }
 
 func TestSpanLeasesReleaseWhenLastBodyLeaves(t *testing.T) {
-	m, session := upgradedMachine(t)
+	m, session := claimBatchFixture(t, 4)
 	var counters spanCounters
 	body := bytes.Repeat([]byte{2}, 40<<10)
 	wire := publishWire(t, body)
@@ -231,36 +190,29 @@ func TestSpanLeasesReleaseWhenLastBodyLeaves(t *testing.T) {
 	require.Equal(t, counters.retained, counters.released)
 }
 
-func TestIndexedMachineRejectsSourceWithoutJournalSpan(t *testing.T) {
-	m, _ := upgradedMachine(t)
+func TestMachineRejectsSourceWithoutJournalSpan(t *testing.T) {
+	m, _ := claimBatchFixture(t, 4)
 	wire := publishWire(t, []byte("body"))
 	_, err := m.ApplyJournaled(wire, true, bytes.NewReader(wire))
 	require.ErrorIs(t, err, errIndexedSourceNeedsSpan)
 	require.Zero(t, m.state.messages)
-	// A nil source stays valid, and a version 0 machine accepts any source.
+	// A nil source stays valid.
 	require.NoError(t, publishJournaled(t, m, wire, nil).Err())
-	legacy, _ := claimBatchFixture(t, 4)
-	require.NoError(t, publishJournaled(t, legacy, wire, bytes.NewReader(wire)).Err())
 }
 
 func TestZeroJournalSpanIsUnspanned(t *testing.T) {
 	var counters spanCounters
 	for _, size := range []int{1, 100, minJournalBodyBytes} {
 		wire := publishWire(t, bytes.Repeat([]byte{7}, size))
-		legacy, _ := claimBatchFixture(t, 4)
-		require.NoError(t, publishJournaled(t, legacy, wire, counters.source(wire, 0, 0, 0)).Err(), "V0 publish of %d bytes", size)
-		require.EqualValues(t, 1, legacy.state.messages)
-		require.Empty(t, legacy.state.spanLeases)
-
-		m, _ := upgradedMachine(t)
+		m, _ := claimBatchFixture(t, 4)
 		_, err := m.ApplyJournaled(wire, true, counters.source(wire, 0, 0, 0))
-		require.ErrorIs(t, err, errIndexedSourceNeedsSpan, "a V1 machine still needs a real span")
+		require.ErrorIs(t, err, errIndexedSourceNeedsSpan, "a publish of %d bytes needs a real span", size)
 		require.Zero(t, m.state.messages)
 	}
 }
 
 func TestInvalidJournalSpanIsAStorageError(t *testing.T) {
-	m, _ := upgradedMachine(t)
+	m, _ := claimBatchFixture(t, 4)
 	wire := publishWire(t, []byte("body"))
 	var counters spanCounters
 	for _, source := range []*spanSource{
@@ -301,7 +253,7 @@ func TestRetainSpanSharesOneRetain(t *testing.T) {
 // the inline budget, then an auto-assign session with four queued bodies.
 func buildSettlementPair(t *testing.T, spanned bool) (*Machine, QueueCommand) {
 	t.Helper()
-	m := new(NewAssignmentMachine())
+	m := new(Machine)
 	var counters spanCounters
 	publish := func(queue string, body []byte) {
 		wire, err := EncodeCommand(QueueCommand{Kind: PublishMessage, Queue: queue, Body: body})
@@ -340,7 +292,7 @@ func TestSettlementPageIgnoresInlineBudget(t *testing.T) {
 }
 
 func TestSpanLeaseSharedAcrossBatch(t *testing.T) {
-	m, session := upgradedMachine(t)
+	m, session := claimBatchFixture(t, 4)
 	m.state.Queues[queueName].Sessions[1].Prefetch = 64
 	var counters spanCounters
 	bodies := make([][]byte, 64)
@@ -380,11 +332,8 @@ func TestSpanLeaseSharedAcrossBatch(t *testing.T) {
 }
 
 func TestSmallBodiesGetRefsAndBoundedHeapCopy(t *testing.T) {
-	refs, session := upgradedMachine(t)
+	refs, session := claimBatchFixture(t, 4)
 	plain, _ := claimBatchFixture(t, 4)
-	data, err := EncodeUpgradeMachine(MachineVersionIndexed)
-	require.NoError(t, err)
-	require.NoError(t, mustDecode(t, plain.Apply(data)).Err())
 	refs.state.Queues[queueName].Sessions[1].Prefetch = 64
 	plain.state.Queues[queueName].Sessions[1].Prefetch = 64
 
@@ -501,16 +450,9 @@ func (p *differentialPair) committed(what string, i int, wire []byte) []byte {
 	return want
 }
 
-func runRefsLocalOnly(t *testing.T, version uint8) {
+func TestRefsLocalOnly(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1, 2))
-	p := &differentialPair{t: t, refs: new(NewAssignmentMachine()), plain: new(NewAssignmentMachine())}
-	if version > 0 {
-		upgrade, err := EncodeUpgradeMachine(MachineVersionIndexed)
-		require.NoError(t, err)
-		for _, m := range []*Machine{p.refs, p.plain} {
-			require.NoError(t, mustDecode(t, m.Apply(upgrade)).Err())
-		}
-	}
+	p := &differentialPair{t: t, refs: new(Machine), plain: new(Machine)}
 	both := func(c QueueCommand) QueueResponse {
 		data, err := EncodeCommand(c)
 		require.NoError(t, err)
@@ -612,12 +554,4 @@ func runRefsLocalOnly(t *testing.T, version uint8) {
 		}
 	}
 	require.NotEmpty(t, p.refs.state.Queues[queueName].Sessions)
-	if version == 0 {
-		require.Equal(t, mustSnapshot(t, p.plain), mustSnapshot(t, p.refs))
-	}
-}
-
-func TestRefsLocalOnly(t *testing.T) {
-	t.Run("version0", func(t *testing.T) { runRefsLocalOnly(t, 0) })
-	t.Run("version1", func(t *testing.T) { runRefsLocalOnly(t, 1) })
 }

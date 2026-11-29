@@ -67,13 +67,13 @@ func TestOwnedPublishNormalBurstAndSinglePreserveConfirmsAndAmbiguity(t *testing
 	}
 	require.Len(t, burst.items, 3)
 	require.NoError(t, burst.flush())
-	for tag := uint64(2); tag <= 4; tag++ {
-		_, method, payload := nextMethodFrame(t, output)
-		require.EqualValues(t, protocol.BasicNack, method)
-		nack := &protocol.BasicNackMethod{}
-		require.NoError(t, nack.Deserialize(payload))
-		require.Equal(t, tag, nack.DeliveryTag)
-	}
+	// The reply is lost after the commit, so the fence finds the sequence stored and the burst is acked.
+	_, method, payload := nextMethodFrame(t, output)
+	require.EqualValues(t, protocol.BasicAck, method)
+	ack := &protocol.BasicAckMethod{}
+	require.NoError(t, ack.Deserialize(payload))
+	require.EqualValues(t, 4, ack.DeliveryTag)
+	require.True(t, ack.Multiple)
 	require.Equal(t, []clusterqueue.QueueCommandKind{clusterqueue.PublishMessage, clusterqueue.PublishBatch}, peer.kinds,
 		"normal burst must call owned submission once, including a committed ambiguous result")
 	require.EqualValues(t, 4, ch.ConfirmContig())

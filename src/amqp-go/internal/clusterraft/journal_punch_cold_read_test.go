@@ -30,7 +30,6 @@ func TestColdReadCoalescedAcrossPunchedGap(t *testing.T) {
 	r := &coldClaimRig{t: t, ctx: ctx, node: node, group: openRefGroup(t, node, coldClaimConfig(node))}
 	other := openPinGroup(t, node, 99, false)
 
-	r.propose(clusterqueue.QueueCommand{Kind: clusterqueue.UpgradeMachine, MachineVersion: clusterqueue.MachineVersionPublishDedup})
 	a, b, c, d := r.declare("a"), r.declare("b"), r.declare("c"), r.declare("d")
 	for range coldClaimFillerBatches {
 		r.publish("a", a, clusterqueue.MaxPublishBatchMessages)

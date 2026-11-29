@@ -461,7 +461,7 @@ func (g *Group) checkpoint() error {
 	// Read before capture, so a release that races the capture re-arms the
 	// pressure trigger instead of being lost.
 	mark := g.groupSpanReleases()
-	if machine, ok := g.cfg.Machine.(refSnapshotMachine); ok {
+	if machine, ok := g.cfg.Machine.(RefSnapshotMachine); ok {
 		if err := g.refCheckpoint(machine); err != nil {
 			return err
 		}

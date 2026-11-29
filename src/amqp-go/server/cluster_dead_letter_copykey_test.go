@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maxpert/amqp-go/internal/cluster"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/internal/clusterraft"
 	"github.com/maxpert/amqp-go/protocol"
@@ -27,7 +26,7 @@ type sentCommand struct {
 
 // copyKeyRig is a lendFixture whose destination commands are recorded, and
 // whose copies can be applied with their reply lost. The custodian (shard 1)
-// and the destination (shards 2 and 3) can run different machine versions.
+// and the destination (shards 2 and 3) are separate machines.
 type copyKeyRig struct {
 	*lendFixture
 	cmu  sync.Mutex
@@ -35,22 +34,11 @@ type copyKeyRig struct {
 	sent []sentCommand
 }
 
-func newCopyKeyRig(t *testing.T, options lendOptions, sourceVersion uint8, bodies [][]byte) (*ClusterBroker, *copyKeyRig) {
+func newCopyKeyRig(t *testing.T, options lendOptions, bodies [][]byte) (*ClusterBroker, *copyKeyRig) {
 	t.Helper()
 	_, f := newLendRig(t, options, bodies)
 	r := &copyKeyRig{lendFixture: f}
-	if sourceVersion != 0 {
-		r.upgrade(t, f.s, sourceVersion)
-	}
 	return NewClusterBroker(r), r
-}
-
-func (r *copyKeyRig) upgrade(t *testing.T, m *deadLetterWorkerFixture, version uint8) {
-	t.Helper()
-	command, err := clusterqueue.EncodeUpgradeMachine(version)
-	require.NoError(t, err)
-	_, err = m.Submit(t.Context(), "", command)
-	require.NoError(t, err)
 }
 
 func (r *copyKeyRig) Submit(ctx context.Context, key string, data []byte) ([]byte, error) {
@@ -177,7 +165,7 @@ func TestDeadLetterCopyKeyUncertainCopyResentStoresOnce(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bodies := refBodies(tc.count, 4<<10)
-			b, r := newCopyKeyRig(t, lendOptions{version: clusterqueue.MachineVersionPublishDedup}, 0, bodies)
+			b, r := newCopyKeyRig(t, lendOptions{}, bodies)
 			ids := r.deadLetterIDs(t, r.s)
 			require.Len(t, ids, tc.count)
 
@@ -206,43 +194,6 @@ func TestDeadLetterCopyKeyUncertainCopyResentStoresOnce(t *testing.T) {
 	}
 }
 
-func TestDeadLetterCopyKeyBelowVersion4StaysUntagged(t *testing.T) {
-	// A custodian below version 4 doesn't advertise copy keys, so nothing is
-	// tagged even though the destination could take it.
-	bodies := refBodies(3, 4<<10)
-	b, r := newCopyKeyRig(t, lendOptions{version: clusterqueue.MachineVersionCrossLend}, 0, bodies)
-	r.settle(t, b, deadLetterCursor{}, 6)
-	keyed, untagged := r.keyed("")
-	require.Zero(t, keyed)
-	require.Positive(t, untagged)
-	require.EqualValues(t, len(bodies), readyOf(t, b, lendDLQ))
-	require.Zero(t, b.DeadLetterCopyFallbacks())
-}
-
-func TestDeadLetterCopyKeyV3DestinationRefusesOnceThenUntagged(t *testing.T) {
-	bodies := refBodies(4, 4<<10)
-	b, r := newCopyKeyRig(t, lendOptions{version: clusterqueue.MachineVersionCrossLend}, clusterqueue.MachineVersionPublishDedup, bodies)
-
-	before := time.Now()
-	cursor, _ := r.advance(t, b, deadLetterCursor{})
-	keyed, untagged := r.keyed("")
-	require.Equal(t, 1, keyed, "one keyed copy, refused as a whole command")
-	require.Zero(t, untagged)
-	require.EqualValues(t, 1, b.DeadLetterCopyFallbacks())
-	require.Zero(t, readyOf(t, b, lendDLQ), "a V3 destination stored nothing from it")
-	until := cursor.copyKeySkipUntil[lendDLQ]
-	require.WithinDuration(t, before.Add(clusterDeadLetterCopyKeySkip), until, time.Second, "the hold is 5 s")
-	require.True(t, cursor.copyKeysSkipped(lendDLQ, time.Now()))
-
-	r.settle(t, b, cursor, 6)
-	keyed, untagged = r.keyed("")
-	require.Equal(t, 1, keyed, "no further keyed copy inside the window")
-	require.Positive(t, untagged)
-	require.EqualValues(t, 1, b.DeadLetterCopyFallbacks(), "later copies aren't fallbacks")
-	require.EqualValues(t, len(bodies), readyOf(t, b, lendDLQ), "the untagged copies were stored, once each")
-	require.ElementsMatch(t, bodies, consume(t, b, lendDLQ, len(bodies)))
-}
-
 func TestDeadLetterCopyKeySkipWindowExpires(t *testing.T) {
 	now := time.Now()
 	for _, tc := range []struct {
@@ -254,7 +205,7 @@ func TestDeadLetterCopyKeySkipWindowExpires(t *testing.T) {
 		{"after the window", now.Add(-time.Second), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			b, r := newCopyKeyRig(t, lendOptions{version: clusterqueue.MachineVersionPublishDedup}, 0, refBodies(2, 4<<10))
+			b, r := newCopyKeyRig(t, lendOptions{}, refBodies(2, 4<<10))
 			cursor := deadLetterCursor{copyKeySkipUntil: map[string]time.Time{lendDLQ: tc.until}}
 			cursor = r.settle(t, b, cursor, 6)
 			keyed, untagged := r.keyed(lendDLQ)
@@ -268,11 +219,10 @@ func TestDeadLetterCopyKeySkipWindowExpires(t *testing.T) {
 }
 
 func TestDeadLetterCopyKeyHoldIsPerDestinationQueue(t *testing.T) {
-	// At version 4 a copy to a non-durable queue is refused as a whole
-	// command too. That must not turn keys off for a durable queue on the same
+	// A copy to a non-durable queue is refused as a whole command. That must not turn keys off for a durable queue on the same
 	// shard.
 	const exchange = "fanout-x"
-	b, r := newCopyKeyRig(t, lendOptions{version: clusterqueue.MachineVersionPublishDedup, exchange: exchange}, 0, refBodies(1, 4<<10))
+	b, r := newCopyKeyRig(t, lendOptions{exchange: exchange}, refBodies(1, 4<<10))
 	const volatile = "dlqn"
 	_, err := b.DeclareQueue(volatile, false, false, false, nil)
 	require.NoError(t, err)
@@ -315,7 +265,7 @@ func TestDeadLetterCopyKeyHoldIsPerDestinationQueue(t *testing.T) {
 }
 
 func TestDeadLetterCopyKeySameShardMovesAndRefMovesAreUnchanged(t *testing.T) {
-	b, f := newRefMoveFixture(t, clusterqueue.MachineVersionPublishDedup)
+	b, f := newRefMoveFixture(t)
 	stageRefSource(t, b, "source", "destination", refBodies(6, 4<<10))
 
 	// The first round's copy is refused for pressure, so the page goes by
@@ -353,7 +303,7 @@ func TestDeadLetterCopyKeySameShardMovesAndRefMovesAreUnchanged(t *testing.T) {
 func TestDeadLetterCopyThenLendUnderPressureStoresOnce(t *testing.T) {
 	const count = 3
 	bodies := refBodies(count, 4<<10)
-	b, r := newCopyKeyRig(t, lendOptions{version: clusterqueue.MachineVersionPublishDedup}, 0, bodies)
+	b, r := newCopyKeyRig(t, lendOptions{}, bodies)
 	ids := r.deadLetterIDs(t, r.s)
 
 	// Round 1: the copy lands, its reply is lost.
@@ -404,53 +354,4 @@ func (r *copyKeyRig) settleAfterLend(t *testing.T, b *ClusterBroker, cursor dead
 	}
 	require.Fail(t, "the lend should queue its release")
 	return cursor
-}
-
-// A shard below version 4 has no copy keys, so every copy to or from it goes
-// untagged and a resend stores a second copy. A new cluster's shards must
-// therefore start at version 4, not wait for their first leader to upgrade
-// them. The node is reopened without an upgrade command, so the version can
-// only come from the shards' durable state.
-func TestFreshLocalClusterShardsStartWithCopyKeys(t *testing.T) {
-	upgrade, err := clusterqueue.EncodeUpgradeMachine(clusterqueue.MachineVersionPublishDedup)
-	require.NoError(t, err)
-	caches := clusterqueue.NewShardedHotPayloadCache()
-	for _, tc := range []struct {
-		name        string
-		process     bool
-		assignments bool
-		machine     func(uint64) clusterraft.Machine
-	}{
-		{"memory", false, false, func(uint64) clusterraft.Machine { return NewClusterMachine() }},
-		{"process", true, false, func(uint64) clusterraft.Machine { return NewClusterMachine() }},
-		{"process-hot-payloads", true, false, func(id uint64) clusterraft.Machine { return NewClusterHotPayloadMachine(caches.ForShard(id)) }},
-		{"assignments", true, true, func(id uint64) clusterraft.Machine { return NewClusterHotPayloadAssignmentMachine(caches.ForShard(id)) }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := cluster.Config{Directory: t.TempDir(), Shards: 3, ProcessDurability: tc.process, UpgradeCommand: upgrade,
-				ExperimentalAssignments: tc.assignments, NewMachine: tc.machine}
-			node, err := cluster.OpenLocal(cfg)
-			require.NoError(t, err)
-			require.NoError(t, node.Close())
-
-			cfg.UpgradeCommand = nil
-			node, err = cluster.OpenLocal(cfg)
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = node.Close() })
-			for shard := uint64(1); shard <= cfg.Shards; shard++ {
-				var wire []byte
-				require.Eventually(t, func() bool {
-					// The read waits for the shard's leader.
-					wire, err = node.ReadLocalWork(t.Context(), shard, func(m clusterraft.Machine) (func() ([]byte, error), int, error) {
-						encode, size, _ := m.(*ClusterMachine).queues.CaptureDeadLetterPage(0, 0)
-						return encode, size, nil
-					})
-					return err == nil
-				}, 10*time.Second, 10*time.Millisecond)
-				page, err := clusterqueue.DecodeDeadLetterPage(wire)
-				require.NoError(t, err)
-				require.True(t, page.CopyKeys, "shard %d starts at version 4", shard)
-			}
-		})
-	}
 }

@@ -10,9 +10,6 @@ import (
 
 	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/interfaces"
-	"github.com/maxpert/amqp-go/internal/cluster"
-	"github.com/maxpert/amqp-go/internal/clusterqueue"
-	"github.com/maxpert/amqp-go/internal/clusterraft"
 	"github.com/maxpert/amqp-go/server"
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/stretchr/testify/require"
@@ -32,28 +29,7 @@ type pushEnv struct {
 	local   bool
 }
 
-// openClusterAtVersion is openCluster with a chosen machine version for the
-// leaders' upgrade command: 5 keeps a shard on the claim path, 6 is the build.
-func openClusterAtVersion(cfg *config.AMQPConfig, bootstrap bool, version uint8) (*cluster.Node, error) {
-	clusterraft.SetFullFlushSync(cfg.Durability() == interfaces.DurabilityFlush)
-	options, err := clusterOptions(cfg)
-	if err != nil {
-		return nil, err
-	}
-	options.UpgradeCommand, err = clusterqueue.EncodeUpgradeMachine(version)
-	if err != nil {
-		return nil, err
-	}
-	switch {
-	case cfg.Cluster.Local:
-		return cluster.OpenLocal(options)
-	case bootstrap:
-		return nil, cluster.Initialize(options)
-	}
-	return cluster.Open(options)
-}
-
-func newPushCluster(t *testing.T, shards uint64, version uint8) *pushEnv {
+func newPushCluster(t *testing.T, shards uint64) *pushEnv {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("push-delivery proofs run 3-node clusters")
@@ -61,14 +37,14 @@ func newPushCluster(t *testing.T, shards uint64, version uint8) *pushEnv {
 	e := &pushEnv{t: t, nodes: newTestCluster(t, 3, 3, shards)}
 	e.brokers = make([]*server.ClusterBroker, len(e.nodes))
 	for i := range e.nodes {
-		_, err := openClusterAtVersion(e.nodes[i].config, true, version)
+		_, err := openCluster(e.nodes[i].config, true)
 		require.NoError(t, err)
 	}
-	e.startAll(version)
+	e.startAll()
 	return e
 }
 
-func newPushLocal(t *testing.T, version uint8) *pushEnv {
+func newPushLocal(t *testing.T) *pushEnv {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("push-delivery proofs move thousands of messages")
@@ -77,24 +53,24 @@ func newPushLocal(t *testing.T, version uint8) *pushEnv {
 	e.nodes[0].config.Cluster = config.ClusterConfig{Local: true, Shards: 1}
 	e.nodes[0].config.Storage.Durability = interfaces.DurabilityProcess
 	e.brokers = make([]*server.ClusterBroker, 1)
-	e.startAll(version)
+	e.startAll()
 	return e
 }
 
-func (e *pushEnv) startAll(version uint8) {
+func (e *pushEnv) startAll() {
 	for i := range e.nodes {
-		e.startNode(i, version)
+		e.startNode(i)
 	}
 	for i := range e.nodes {
 		waitClusterBroker(e.t, &e.nodes[i])
 	}
 }
 
-func (e *pushEnv) startNode(i int, version uint8) {
+func (e *pushEnv) startNode(i int) {
 	t, f := e.t, &e.nodes[i]
 	t.Helper()
 	require.NoError(t, f.config.Validate())
-	n, err := openClusterAtVersion(f.config, false, version)
+	n, err := openCluster(f.config, false)
 	require.NoError(t, err)
 	f.node = n
 	e.brokers[i] = server.NewClusterBroker(n)
@@ -103,14 +79,6 @@ func (e *pushEnv) startNode(i int, version uint8) {
 	f.broker = b
 	go func() { _ = b.Start() }()
 	require.Eventually(t, b.IsListening, 4*time.Second, 10*time.Millisecond)
-}
-
-// restart stops every node and starts each again on its data dir.
-func (e *pushEnv) restart(version uint8) {
-	for i := range e.nodes {
-		e.nodes[i].close(e.t)
-	}
-	e.startAll(version)
 }
 
 // gateway is the node a client connects to: the one lone node, or a follower of
@@ -157,13 +125,13 @@ func pushPublishConfirmed(t *testing.T, conn *amqp.Connection, queue string, fro
 	require.NoError(t, ch.Close())
 }
 
-// TestPushConsumerIssuesNoClaims is the push-delivery proof: on a V6 cluster a consumer
+// TestPushConsumerIssuesNoClaims is the push-delivery proof: on a cluster a consumer
 // that acks and rejects to a dead-letter queue takes every message through
 // assignment pages and issues no claim command. Without push assignments the counter would be the
 // claims the same workload issues, and PushPages would stay zero.
 func TestPushConsumerIssuesNoClaims(t *testing.T) {
 	const total, size, source, dead = 400, 64 << 10, "push-claims-src", "push-claims-dlq"
-	env := newPushCluster(t, 2, clusterqueue.MachineVersionPushAssignments)
+	env := newPushCluster(t, 2)
 	gw, _ := env.gateway(source)
 	conn := gw.dial(t)
 	admin := openClusterChannel(t, conn)
@@ -277,7 +245,7 @@ func TestLeaderFailoverRedeliversUnackedOnce(t *testing.T) {
 
 	t.Run("leader lost, gateway survives", func(t *testing.T) {
 		const queue, total = "push-leader-loss", 120
-		env := newPushCluster(t, 1, clusterqueue.MachineVersionPushAssignments)
+		env := newPushCluster(t, 1)
 		gw, leader := env.gateway(queue)
 		rec := pushRecord{}
 		deliveries, held := consumeFirst(t, env, gw, queue, total, rec)
@@ -332,7 +300,7 @@ func TestLeaderFailoverRedeliversUnackedOnce(t *testing.T) {
 
 	t.Run("gateway lost, leader survives", func(t *testing.T) {
 		const queue, total = "push-gateway-loss", 100
-		env := newPushCluster(t, 1, clusterqueue.MachineVersionPushAssignments)
+		env := newPushCluster(t, 1)
 		gw, leader := env.gateway(queue)
 		rec := pushRecord{}
 		_, held := consumeFirst(t, env, gw, queue, total, rec)
@@ -372,68 +340,6 @@ func TestLeaderFailoverRedeliversUnackedOnce(t *testing.T) {
 	})
 }
 
-// TestV5DataDirKeepsClaimsUntilUpgrade runs a cluster whose leaders propose
-// machine version 5: consumers fall back to claims. After a restart on the same
-// data with the V6 build the shards upgrade, new consumers take pages, and the
-// messages that were waiting come out once each, in order, unflagged.
-func TestV5DataDirKeepsClaimsUntilUpgrade(t *testing.T) {
-	const drained, kept, drainedQueue, keptQueue, probeQueue = 60, 100, "push-v5-drained", "push-v5-kept", "push-v5-probe"
-	env := newPushCluster(t, 1, clusterqueue.MachineVersionPipelines)
-	gw, _ := env.gateway(keptQueue)
-	conn := gw.dial(t)
-	admin := openClusterChannel(t, conn)
-	for _, q := range []string{drainedQueue, keptQueue, probeQueue} {
-		consDeclare(t, admin, q, nil)
-	}
-	pushPublishConfirmed(t, conn, drainedQueue, 0, drained, 1024)
-	pushPublishConfirmed(t, conn, keptQueue, 0, kept, 1024)
-
-	ch := openClusterChannel(t, conn)
-	seen := map[int]int{}
-	consRecv(t, consConsume(t, ch, drainedQueue, 16, false), drained, func(_ int, d amqp.Delivery) {
-		seen[consSeq(d)]++
-		require.NoError(t, d.Ack(false))
-	})
-	consRequireExactlyOnce(t, seen, 0, drained, "V5 consume")
-	waitClusterQueueDepth(t, gw, drainedQueue, 0, 0)
-	require.Positive(t, env.claims(), "a shard at version 5 serves its consumers by claims")
-	require.Zero(t, env.pushPages(), "a shard at version 5 cannot assign")
-
-	env.restart(clusterqueue.MachineVersionPushAssignments)
-	gw, _ = env.gateway(keptQueue)
-	waitClusterQueueDepth(t, gw, keptQueue, kept, 0)
-	conn = gw.dial(t)
-	probe := openClusterChannel(t, conn)
-	require.NoError(t, probe.Confirm(false))
-
-	// Until the leader's upgrade commits, a new consumer still falls back to
-	// claims; the first one that takes a page proves the shard is at version 6.
-	deadline := time.Now().Add(60 * time.Second)
-	for env.pushPages() == 0 {
-		require.True(t, time.Now().Before(deadline), "the shard never upgraded to version 6")
-		ch, err := conn.Channel()
-		require.NoError(t, err)
-		require.NoError(t, consPublish(ch, probeQueue, 0, 1, 64))
-		deliveries := consConsume(t, ch, probeQueue, 4, false)
-		consRecv(t, deliveries, 1, func(_ int, d amqp.Delivery) { require.NoError(t, d.Ack(false)) })
-		require.NoError(t, ch.Close())
-		time.Sleep(100 * time.Millisecond)
-	}
-	waitClusterQueueDepth(t, gw, probeQueue, 0, 0)
-
-	claimsBefore := env.claims()
-	ch = openClusterChannel(t, conn)
-	next := 0
-	consRecv(t, consConsume(t, ch, keptQueue, 32, false), kept, func(_ int, d amqp.Delivery) {
-		require.Equal(t, next, consSeq(d), "the old data replays in order")
-		require.False(t, d.Redelivered)
-		next++
-		require.NoError(t, d.Ack(false))
-	})
-	waitClusterQueueDepth(t, gw, keptQueue, 0, 0)
-	require.Equal(t, claimsBefore, env.claims(), "after the upgrade the consumer issues no claim")
-}
-
 // TestWireSemantics runs the wire checklist against a 3-node
 // cluster (a follower gateway polling the leader over the peer wait path) and
 // a lone process node, which keeps the claim path (no peers to replicate to).
@@ -444,8 +350,8 @@ func TestWireSemantics(t *testing.T) {
 		name  string
 		start func(*testing.T) *pushEnv
 	}{
-		{"cluster", func(t *testing.T) *pushEnv { return newPushCluster(t, 2, clusterqueue.MachineVersionPushAssignments) }},
-		{"lone-node", func(t *testing.T) *pushEnv { return newPushLocal(t, clusterqueue.MachineVersionPushAssignments) }},
+		{"cluster", func(t *testing.T) *pushEnv { return newPushCluster(t, 2) }},
+		{"lone-node", func(t *testing.T) *pushEnv { return newPushLocal(t) }},
 	} {
 		t.Run(mode.name, func(t *testing.T) {
 			env := mode.start(t)

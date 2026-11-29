@@ -100,10 +100,10 @@ func (m *Machine) CaptureAssignmentReplica(request AssignmentRequest, coverage A
 		return nil, 0, ErrInvalidCommand
 	}
 	deliveries, header := m.captureAssignmentDeliveries(request)
-	return captureAssignmentReplica(deliveries, header, coverage)
+	return captureAssignmentReplica(deliveries, header, coverage, m.stats.deliveryReads())
 }
 
-func captureAssignmentReplica(deliveries []Delivery, header assignmentPageHeader, coverage AssignmentCoverage) (func() ([]byte, error), int, error) {
+func captureAssignmentReplica(deliveries []Delivery, header assignmentPageHeader, coverage AssignmentCoverage, st *readStats) (func() ([]byte, error), int, error) {
 	var refs [MaxClaimBatchMessages]AssignmentReference
 	size, omitted := len(deliveries)*claimBatchRecordBytes, 0
 	for i, delivery := range deliveries {
@@ -116,18 +116,17 @@ func captureAssignmentReplica(deliveries []Delivery, header assignmentPageHeader
 		}
 	}
 	if omitted == 0 {
-		return captureInlineAssignmentPage(deliveries, header)
+		return captureInlineAssignmentPage(deliveries, header, st)
 	}
 	return func() ([]byte, error) {
-		frame, err := encodeFrameHeader(header, size)
+		frame, err := assignmentPageFrame(assignmentReplicaTag, header, size)
 		if err != nil {
 			return nil, err
 		}
-		frame[0] = assignmentReplicaTag
 		for i, d := range deliveries {
 			ref := refs[i]
 			if ref.Length == 0 {
-				frame, err = d.appendRecord(frame)
+				frame, err = d.appendRecord(frame, st)
 				if err != nil {
 					return nil, err
 				}
@@ -167,8 +166,7 @@ func DecodeAssignmentReplicaPage(data []byte, request AssignmentRequest, c Assig
 	if !request.valid() || !c.valid() {
 		return nil, ErrInvalidCommand
 	}
-	var header assignmentPageHeader
-	body, err := decodeFrameVersion(data, &header, assignmentReplicaTag)
+	header, body, err := decodeAssignmentPageHeader(data, assignmentReplicaTag)
 	if err != nil || header.Code != "" || header.Count == 0 || header.Count > request.Limit || header.Through < request.After {
 		return nil, ErrInvalidCommand
 	}

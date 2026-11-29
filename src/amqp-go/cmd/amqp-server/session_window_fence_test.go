@@ -8,38 +8,10 @@ import (
 	"time"
 
 	"github.com/maxpert/amqp-go/interfaces"
-	"github.com/maxpert/amqp-go/internal/cluster"
-	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/internal/clusterraft"
-	"github.com/maxpert/amqp-go/server"
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/stretchr/testify/require"
 )
-
-// versionedNode tells the broker which machine version the cluster runs. A
-// node does not report one yet, and a fresh cluster starts every shard at the
-// version the build proposes.
-type versionedNode struct {
-	*cluster.Node
-	version uint32
-}
-
-func (v versionedNode) MachineVersion() uint32 { return v.version }
-
-// startWithMachineVersion is testClusterBroker.start with a broker that reports
-// version, so a test can run the same cluster with the session window on and off.
-func (f *testClusterBroker) startWithMachineVersion(t *testing.T, version uint32) {
-	t.Helper()
-	require.NoError(t, f.config.Validate())
-	n, err := openCluster(f.config, false)
-	require.NoError(t, err)
-	f.node = n
-	b, err := server.NewServerBuilder().WithConfig(f.config).WithUnifiedBroker(server.NewClusterBroker(versionedNode{n, version})).Build()
-	require.NoError(t, err)
-	f.broker = b
-	go func() { _ = b.Start() }()
-	require.Eventually(t, b.IsListening, 4*time.Second, 10*time.Millisecond)
-}
 
 const (
 	windowFenceMessages = 20000
@@ -48,33 +20,26 @@ const (
 
 // sessionWindowSyncBudget is the most journal syncs one node may spend per
 // message while one consumer drains a prefilled queue, on a 3-node barrier
-// cluster, with the session window on. Three runs on darwin/arm64 with the
-// consumer on the shard's leader: window on 1/31 to 1/32 on every node and 49-79k
-// msgs/s; window off 1/21 to 1/29 and 52-59k msgs/s; the amqp091 consumer paces
-// both, and some runs on a busy laptop drop to 9-13k either way. The original target
+// cluster. Three runs on darwin/arm64 with the consumer on the shard's leader:
+// 1/31 to 1/32 on every node and 49-79k msgs/s; the amqp091 consumer paces
+// it, and some runs on a busy laptop drop to 9-13k. The original target
 // of 1/48 is not reached by this client. The budget (1/16) catches a window
 // that sends a command per message.
 const sessionWindowSyncBudget = 1.0 / 16
 
-// TestSessionWindowConsumeSyncs measures the consume phase alone, with the
-// window off (a node that reports no machine version) and on, from the leader
-// of the queue's shard and from a follower. It reports syncs and records per
-// message on every node. Only the leader with the window on has a budget: a
-// follower's commands take the synchronous path until the remote ordered submit
-// exists.
+// TestSessionWindowConsumeSyncs measures the consume phase alone, from the
+// leader of the queue's shard and from a follower. It reports syncs and records
+// per message on every node, and holds each to the budget.
 func TestSessionWindowConsumeSyncs(t *testing.T) {
 	if testing.Short() {
 		t.Skip("runs a 20,000 message 3-node workload")
 	}
 	for _, tc := range []struct {
 		name     string
-		version  uint32
 		follower bool
 	}{
-		{"leader window off", 0, false},
-		{"leader window on", clusterqueue.MachineVersionPipelines, false},
-		{"follower window off", 0, true},
-		{"follower window on", clusterqueue.MachineVersionPipelines, true},
+		{"leader", false},
+		{"follower", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const queue = "window-fence"
@@ -85,7 +50,7 @@ func TestSessionWindowConsumeSyncs(t *testing.T) {
 				require.NoError(t, err)
 			}
 			for i := range nodes {
-				nodes[i].startWithMachineVersion(t, tc.version)
+				nodes[i].start(t, false)
 			}
 			producerConn := waitQueue(t, &nodes[0], queue, false)
 			for i := range nodes {
@@ -130,9 +95,7 @@ func TestSessionWindowConsumeSyncs(t *testing.T) {
 				}
 				t.Logf("node %d (%s, consumer on node %d): consume %.0f msgs/s, syncs/msg %.4f (1/%.0f), records/msg %.4f",
 					i+1, role, reader+1, windowFenceMessages/elapsed.Seconds(), syncs, 1/syncs, records)
-				if tc.version != 0 {
-					require.LessOrEqual(t, syncs, sessionWindowSyncBudget, "node %d syncs per consumed message", i+1)
-				}
+				require.LessOrEqual(t, syncs, sessionWindowSyncBudget, "node %d syncs per consumed message", i+1)
 			}
 		})
 	}

@@ -20,7 +20,6 @@ import (
 // once everything accepted before them has committed.
 type windowFake struct {
 	*uncertainSubmitter
-	version uint32
 
 	wmu     sync.Mutex
 	hold    bool
@@ -44,8 +43,6 @@ type windowCall struct {
 	reply []byte
 	err   error
 }
-
-func (f *windowFake) MachineVersion() uint32 { return f.version }
 
 func (f *windowFake) SubmitOrdered(_ context.Context, _ string, data []byte) (func(context.Context) ([]byte, error), error) {
 	f.wmu.Lock()
@@ -158,7 +155,7 @@ func (r *windowRouter) Submit(ctx context.Context, key string, data []byte) ([]b
 }
 
 // windowRig is a confirm-mode channel on a gateway whose frame processor runs
-// for real, over a version 5 shard that holds commits on demand.
+// for real, over a shard that holds commits on demand.
 type windowRig struct {
 	*dedupRig
 	wf     *windowFake
@@ -168,10 +165,10 @@ type windowRig struct {
 	started bool
 }
 
-func newWindowRig(t *testing.T, version uint8, sub func(*windowFake) ClusterSubmitter) *windowRig {
+func newWindowRig(t *testing.T, sub func(*windowFake) ClusterSubmitter) *windowRig {
 	t.Helper()
-	r := newDedupRig(t, version, true)
-	wf := &windowFake{uncertainSubmitter: r.fake, version: uint32(version)}
+	r := newDedupRig(t, true)
+	wf := &windowFake{uncertainSubmitter: r.fake}
 	var submitter ClusterSubmitter = wf
 	if sub != nil {
 		submitter = sub(wf)

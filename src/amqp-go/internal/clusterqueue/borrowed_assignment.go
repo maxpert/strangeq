@@ -112,6 +112,7 @@ func (m *Machine) CaptureLocalAssignmentPage(request AssignmentRequest, allowBor
 		}
 		copyBytes += size
 	}
+	st := m.stats.deliveryReads()
 	return singleLocalPage(func() (*BorrowedAssignmentPage, error) {
 		// This is ordinary copied response storage, bounded by the selected
 		// page and existing reply slots. It is not charged to the hot cache.
@@ -120,7 +121,7 @@ func (m *Machine) CaptureLocalAssignmentPage(request AssignmentRequest, allowBor
 			size := items[i].bodySize()
 			// Preserve the established hot-copy then checked-journal fallback.
 			// A page-budget/mixed miss does not make its other hot spans cold.
-			data, err := items[i].appendBody(scratch[:0:size])
+			data, err := items[i].appendBody(scratch[:0:size], st)
 			if err != nil {
 				return nil, err
 			}

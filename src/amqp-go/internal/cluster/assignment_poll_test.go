@@ -13,22 +13,21 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// pushCluster starts every shard at machine version 6, the default engine.
+// pushCluster starts a size-node cluster over one data shard.
 func pushCluster(t *testing.T, size int) *queueCluster {
 	t.Helper()
-	c := newQueueClusterAt(t, size, size, 0, 1, clusterqueue.MachineVersionPushAssignments)
+	c := newQueueClusterShards(t, size, size, 0, 1)
 	for i := range c.nodes {
 		c.start(i)
 	}
 	leader := c.leader()
-	// Every node must know the leader, and every replica must have applied the
-	// leader's version 6 upgrade, before a test counts applied entries or parks
-	// a poll: a follower that doesn't know the leader answers a redirect to
-	// nobody, and a late upgrade moves the applied index under a parked poll.
+	// Every node must know the leader before a test counts applied entries or
+	// parks a poll: a follower that doesn't know the leader answers a redirect to
+	// nobody.
 	want := c.nodes[leader].cfg.Peer.ID
 	require.Eventually(t, func() bool {
 		for _, n := range c.nodes {
-			if g := n.group(1); g == nil || g.Status().Leader != want || !n.assignmentFramesAllowed(1) {
+			if g := n.group(1); g == nil || g.Status().Leader != want {
 				return false
 			}
 		}
@@ -306,18 +305,16 @@ func TestPollRequestOnTheWaitPathValidatesShardAndPacket(t *testing.T) {
 	require.Equal(t, invalidRead, response[0])
 }
 
-func TestPeerProtocolFencesAClientWithoutThePushAssignmentsOffset(t *testing.T) {
+func TestPeerProtocolFencesAnOlderBuildsClient(t *testing.T) {
 	c := pushCluster(t, 1)
 	cfg := c.cfgs[0]
-	v5 := deadLetterPeerProtocolOffset + indexedStatePeerProtocolOffset + refMovePeerProtocolOffset + crossShardLendPeerProtocolOffset +
-		publishDedupPeerProtocolOffset + pipelinesPeerProtocolOffset + orderedSubmitPeerProtocolOffset
 	for _, tc := range []struct {
 		name    string
 		version int
 		ok      bool
 	}{
-		{"V5 sum", v5, false},
-		{"V6 sum", v5 + pushAssignmentsPeerProtocolOffset, true},
+		{"older build sum", 152, false},
+		{"current base", peerProtocolBase, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			peer, err := clusterwire.NewClient(clusterwire.Config{
@@ -341,9 +338,6 @@ func TestPeerProtocolFencesAClientWithoutThePushAssignmentsOffset(t *testing.T) 
 func TestPollAssignmentPageOnALocalProcessNodeDeliversTheBorrowedPage(t *testing.T) {
 	cfg := localTestConfig(t)
 	cfg.ProcessDurability = true
-	upgrade, err := clusterqueue.EncodeUpgradeMachine(clusterqueue.MachineVersionPushAssignments)
-	require.NoError(t, err)
-	cfg.UpgradeCommand = upgrade
 	cache := clusterqueue.NewShardedHotPayloadCache()
 	cfg.NewMachine = func(shard uint64) clusterraft.Machine {
 		m := clusterqueue.NewHotPayloadMachine(cache.ForShard(shard))
@@ -354,7 +348,6 @@ func TestPollAssignmentPageOnALocalProcessNodeDeliversTheBorrowedPage(t *testing
 	t.Cleanup(func() { _ = n.Close() })
 	require.Eventually(t, func() bool { g := n.group(1); return g != nil && g.Leader() == n.cfg.Peer.ID }, 5*time.Second, 10*time.Millisecond)
 	require.True(t, n.SupportsOwnedPublishes())
-	require.Eventually(t, func() bool { return n.assignmentFramesAllowed(1) }, 10*time.Second, 20*time.Millisecond)
 
 	request, session := openPushSession(t, n, "poll-local", 3)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
@@ -379,11 +372,6 @@ func TestPollAssignmentPageOnALocalProcessNodeDeliversTheBorrowedPage(t *testing
 	foreign.Owner = "someone-else"
 	got = awaitPoll(t, startPoll(ctx, n, foreign), 5*time.Second)
 	require.ErrorIs(t, got.err, clusterqueue.ErrSessionOwner)
-}
-
-func TestAssignmentFramesAreAllowedByMode(t *testing.T) {
-	require.True(t, (&Node{cfg: Config{ExperimentalAssignments: true}}).assignmentFramesAllowed(1))
-	require.False(t, (&Node{groups: map[uint64]*clusterraft.Group{}}).assignmentFramesAllowed(1), "a shard this node does not host is refused")
 }
 
 // The group's waiter cap answers busy over the wire, and the gateway sees an
@@ -513,52 +501,6 @@ func TestSupportsPushAssignmentsNeedsPeers(t *testing.T) {
 	for _, n := range c.nodes {
 		require.True(t, n.SupportsPushAssignments())
 	}
-}
-
-// The assignment gate answers from the shard's leader. A node that does not lead
-// redirects, whatever version it has applied, and a leader that has not applied
-// an entry of its own term can't tell a shard that never upgraded from one whose
-// upgrade it has not applied yet, so it answers unavailable and the caller
-// retries. Only a caught-up leader's refusal is certain.
-func TestAssignmentGateAnswersFromTheLeaderOnly(t *testing.T) {
-	c := newQueueClusterAt(t, 3, 3, 0, 1, clusterqueue.MachineVersionPipelines)
-	for i := range c.nodes {
-		c.start(i)
-	}
-	leaderIndex := c.leader()
-	leader, follower := c.nodes[leaderIndex], c.nodes[(leaderIndex+1)%3]
-	require.Eventually(t, func() bool {
-		return follower.group(1) != nil && follower.group(1).Status().Leader == leader.cfg.Peer.ID
-	}, 10*time.Second, 10*time.Millisecond)
-	command := []byte{2, 0, 0}
-	assert := func(t *testing.T, n *Node, id uint64, want int) {
-		t.Helper()
-		_, early := n.proposalTarget(id, command)
-		require.Equal(t, want, int(early.code), "proposalTarget")
-		started, err := n.startAsync(context.Background(), id, command)
-		require.NoError(t, err)
-		require.Nil(t, started.accepted)
-		require.Equal(t, want, int(started.refusal.code), "startAsync")
-		if want == int(committed) {
-			require.Equal(t, clusterqueue.InvalidCommandReply(), started.refusal.body)
-		}
-	}
-
-	t.Run("follower redirects", func(t *testing.T) {
-		assert(t, follower, 1, int(redirect))
-	})
-	t.Run("fresh leader is unavailable", func(t *testing.T) {
-		leader.leaderCaughtUp = func(*clusterraft.Group) bool { return false }
-		t.Cleanup(func() { leader.leaderCaughtUp = nil })
-		assert(t, leader, 1, int(unavailable))
-	})
-	t.Run("caught-up leader refuses for certain", func(t *testing.T) {
-		require.Eventually(t, func() bool {
-			_, early := leader.proposalTarget(1, command)
-			return early.code == committed
-		}, 10*time.Second, 10*time.Millisecond)
-		assert(t, leader, 1, int(committed))
-	})
 }
 
 // A cursor past the session's watermark means the leader trails the state the

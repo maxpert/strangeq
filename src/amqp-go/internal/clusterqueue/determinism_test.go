@@ -24,16 +24,7 @@ type replicaPair struct {
 }
 
 func newReplicaPair(t *testing.T, seed uint64) *replicaPair {
-	a, b := NewAssignmentMachine(), NewAssignmentMachine()
-	return &replicaPair{t: t, rng: rand.New(rand.NewPCG(seed, seed+1)), ref: &a, cycled: &b, fresh: NewAssignmentMachine}
-}
-
-// newPushReplicaPair uses default machines, which take assignment sessions
-// only from machine version 6.
-func newPushReplicaPair(t *testing.T, seed uint64) *replicaPair {
-	p := newReplicaPair(t, seed)
-	p.ref, p.cycled, p.fresh = &Machine{}, &Machine{}, func() Machine { return Machine{} }
-	return p
+	return &replicaPair{t: t, rng: rand.New(rand.NewPCG(seed, seed+1)), ref: &Machine{}, cycled: &Machine{}, fresh: func() Machine { return Machine{} }}
 }
 
 func (p *replicaPair) apply(what string, step int, c QueueCommand) QueueResponse {
@@ -54,9 +45,8 @@ func (p *replicaPair) apply(what string, step int, c QueueCommand) QueueResponse
 
 func (p *replicaPair) cycle(step int, compareState bool) {
 	p.t.Helper()
-	state, refs, legacy, err := p.cycled.CaptureRefSnapshot()()
+	state, refs, err := p.cycled.CaptureRefSnapshot()()
 	require.NoError(p.t, err)
-	require.Equal(p.t, p.cycled.MachineVersion() == 0, legacy)
 	target := p.cycled
 	if p.rng.IntN(3) == 0 {
 		fresh := p.fresh()
@@ -81,11 +71,11 @@ func (p *replicaPair) compare(step int, compareState bool) {
 	if !compareState {
 		return
 	}
-	want, _, _, err := p.ref.CaptureRefSnapshot()()
+	want, _, err := p.ref.CaptureRefSnapshot()()
 	require.NoError(p.t, err)
-	got, _, _, err := p.cycled.CaptureRefSnapshot()()
+	got, _, err := p.cycled.CaptureRefSnapshot()()
 	require.NoError(p.t, err)
-	require.Equal(p.t, want, got, "v3 state bytes differ at step %d", step)
+	require.Equal(p.t, want, got, "ref state bytes differ at step %d", step)
 }
 
 func (p *replicaPair) body() []byte {
@@ -156,27 +146,15 @@ func (p *replicaPair) step(i int, names []string) {
 	}
 }
 
-func runDeterminism(t *testing.T, seed uint64, upgradeAt int) {
-	runDeterminismTo(t, newReplicaPair(t, seed), upgradeAt, MachineVersionIndexed)
-}
-
-func runDeterminismTo(t *testing.T, p *replicaPair, upgradeAt int, version uint8) {
+func runDeterminism(t *testing.T, p *replicaPair) {
 	names := []string{"dl", "work", "scratch"}
 	for i := range 500 {
-		if i == upgradeAt {
-			data, err := EncodeUpgradeMachine(version)
-			require.NoError(t, err)
-			for _, m := range []*Machine{p.ref, p.cycled} {
-				require.NoError(t, mustDecode(t, m.Apply(data)).Err())
-			}
-		}
 		p.step(i, names)
 		if p.rng.IntN(20) == 0 {
-			// Restoring a v2 snapshot drops refs, so state bytes only match from the start at version 1.
-			p.cycle(i, upgradeAt == 0)
+			p.cycle(i, true)
 		}
 	}
-	p.cycle(500, upgradeAt == 0)
+	p.cycle(500, true)
 	require.NotZero(t, p.cycles)
 	require.NotEmpty(t, p.ref.state.Queues)
 	// Leases never leak across cycles: the cycled replica holds one per distinct live span.
@@ -190,26 +168,22 @@ func runDeterminismTo(t *testing.T, p *replicaPair, upgradeAt int, version uint8
 
 func TestRefSnapshotDeterminismProperty(t *testing.T) {
 	for seed := uint64(1); seed <= 6; seed++ {
-		t.Run(fmt.Sprintf("indexed-seed%d", seed), func(t *testing.T) { runDeterminism(t, seed, 0) })
-		t.Run(fmt.Sprintf("upgrade-mid-stream-seed%d", seed), func(t *testing.T) { runDeterminism(t, seed, 250) })
+		t.Run(fmt.Sprintf("seed%d", seed), func(t *testing.T) { runDeterminism(t, newReplicaPair(t, seed)) })
 	}
 }
 
-// Version 6 admits assignment sessions on the default machine. Replicas that
-// apply the same stream, one of them through snapshots, must agree, whether the
-// shard starts at version 6 or reaches it with a stream already running.
+// The default machine admits assignment sessions. Replicas that apply the same
+// stream, one of them through snapshots, must agree.
 func TestPushAssignmentDeterminismProperty(t *testing.T) {
 	for seed := uint64(1); seed <= 6; seed++ {
-		for _, upgradeAt := range []int{0, 250} {
-			t.Run(fmt.Sprintf("v6-at-%d-seed%d", upgradeAt, seed), func(t *testing.T) {
-				p := newPushReplicaPair(t, seed)
-				runDeterminismTo(t, p, upgradeAt, MachineVersionPushAssignments)
-				assigned := false
-				for _, q := range p.ref.state.Queues {
-					assigned = assigned || q.LastAssignedSession != 0
-				}
-				require.True(t, assigned, "the stream must assign to a registered consumer")
-			})
-		}
+		t.Run(fmt.Sprintf("seed%d", seed), func(t *testing.T) {
+			p := newReplicaPair(t, seed)
+			runDeterminism(t, p)
+			assigned := false
+			for _, q := range p.ref.state.Queues {
+				assigned = assigned || q.LastAssignedSession != 0
+			}
+			require.True(t, assigned, "the stream must assign to a registered consumer")
+		})
 	}
 }

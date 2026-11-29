@@ -34,7 +34,6 @@ type refTestMachine struct {
 	next       uint64
 	order      []uint64
 	msgs       map[uint64]*refTestMsg
-	legacy     bool
 	failLegacy bool
 	rawState   bool // RestoreRefs ignores state and keeps the refs only.
 	journal    io.ReaderAt
@@ -149,25 +148,22 @@ func (m *refTestMachine) Restore(data []byte) error {
 	return nil
 }
 
-func (m *refTestMachine) CaptureRefSnapshot() func() ([]byte, []clusterproposal.BodyRef, bool, error) {
+func (m *refTestMachine) CaptureRefSnapshot() func() ([]byte, []clusterproposal.BodyRef, error) {
 	m.mu.Lock()
 	state, refs := m.state()
-	legacy, hook, encodeErr := m.legacy, m.encodeHook, m.encodeErr
+	hook, encodeErr := m.encodeHook, m.encodeErr
 	if m.badRef {
 		refs = append(refs, clusterproposal.BodyRef{SpanStart: 0, SpanEnd: 1 << 50, Offset: 0, Size: 1, CRC: 1})
 	}
 	m.mu.Unlock()
-	return func() ([]byte, []clusterproposal.BodyRef, bool, error) {
+	return func() ([]byte, []clusterproposal.BodyRef, error) {
 		if hook != nil {
 			hook()
 		}
 		if encodeErr != nil {
-			return nil, nil, false, encodeErr
+			return nil, nil, encodeErr
 		}
-		if legacy {
-			return state, nil, true, nil
-		}
-		return state, refs, false, nil
+		return state, refs, nil
 	}
 }
 
@@ -472,23 +468,6 @@ func TestRefRestoreAfterReopen(t *testing.T) {
 	require.NotZero(t, proposeRef(t, group, refTestBody(2000, 'q')))
 	require.NoError(t, group.Snapshot(t.Context()))
 	reopened.bodiesReadable(t, node)
-}
-
-func TestRefCheckpointLegacyEncoderKeepsRawBlob(t *testing.T) {
-	node := openPinNode(t, t.TempDir(), true, journalSegmentHooks{})
-	t.Cleanup(func() { _ = node.close() })
-	machine := newRefTestMachine()
-	machine.legacy = true
-	group := openRefGroup(t, node, refGroupConfig(node, 23, machine))
-	proposeRef(t, group, refTestBody(500, 'a'))
-	require.NoError(t, group.Snapshot(t.Context()))
-	snap, err := node.readSnapshot(node.groups[23].snapshot)
-	require.NoError(t, err)
-	require.False(t, isJournalSnapshotContainer(snap.GetData()))
-	_, state, err := decodeSnapshot(snap)
-	require.NoError(t, err)
-	require.NoError(t, newRefTestMachine().Restore(state))
-	require.Empty(t, node.pinStore().pins)
 }
 
 func TestRefCheckpointAtAnyIndexWithStuckMessage(t *testing.T) {
@@ -1207,15 +1186,7 @@ func TestBootstrapSnapshotDataMatchesCheckpointEncoding(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, encodeSnapshot(1, state), data, "a machine without ref snapshots keeps the plain format")
 
-	legacy := newRefTestMachine()
-	legacy.legacy = true
-	data, err = bootstrapSnapshotData(legacy)
-	require.NoError(t, err)
-	state, err = legacy.Snapshot()
-	require.NoError(t, err)
-	require.Equal(t, encodeSnapshot(1, state), data, "legacy state keeps the plain format")
-
-	// Indexed state can only be captured by reference, so the first snapshot
+	// A ref machine can only be captured by reference, so the first snapshot
 	// is a container, with no references for a new machine.
 	indexed := newRefTestMachine()
 	indexed.failLegacy = true

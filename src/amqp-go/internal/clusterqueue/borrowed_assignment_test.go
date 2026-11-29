@@ -15,7 +15,7 @@ func borrowedAssignmentFixture(t *testing.T, count int) (*Machine, *HotPayloadCa
 func borrowedAssignmentFixtureSize(t *testing.T, count, bodyBytes int) (*Machine, *HotPayloadCache, AssignmentRequest, []byte) {
 	t.Helper()
 	cache := NewHotPayloadCache()
-	m := new(NewHotPayloadAssignmentMachine(cache))
+	m := new(NewHotPayloadMachine(cache))
 	declared := apply(t, m, QueueCommand{Kind: DeclareQueue, Queue: queueName})
 	require.NoError(t, declared.Err())
 	open := QueueCommand{Kind: OpenQueueSession, Queue: queueName, Incarnation: declared.Queue.Incarnation,
@@ -82,14 +82,14 @@ func TestBorrowedAssignmentSaturatedPinsNeverWaitOrInflateBudget(t *testing.T) {
 	require.NoError(t, err)
 	entry := m.state.Queues[queueName].Sessions[1].Flights[1].cold.hotPayload
 	charge := cache.bytes
-	cold, err := (journalBodyOrigin{source: bytes.NewReader(body), hotPayloads: cache}).message(99, body)
+	cold, err := (journalBodyOrigin{source: &hotPayloadSource{Reader: bytes.NewReader(body)}, hotPayloads: cache}).message(99, body)
 	require.NoError(t, err)
 	require.Nil(t, cold.cold.hotPayload, "no free bytes means cold admission, with no copy or wait")
 	require.False(t, entry.linked)
 	require.NotNil(t, entry.data)
 	require.Equal(t, charge, cache.bytes)
 	require.Nil(t, cache.first)
-	got, err := cold.delivery(1).appendBody(make([]byte, 0, len(body)))
+	got, err := cold.delivery(1).appendBody(make([]byte, 0, len(body)), nil)
 	require.NoError(t, err)
 	require.Equal(t, body, got)
 	m.ReleaseJournalSources() // Close drops cache owners; loans remain valid.

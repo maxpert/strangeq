@@ -47,7 +47,8 @@ func EncodeDeadLetterRefMoves(queue string, incarnation QueueID, records []DeadL
 	if size > MaxDeadLetterRefBatchBytes {
 		return nil, ErrCapacity
 	}
-	frame, err := encodeFrameHeader(QueueCommand{Kind: MoveDeadLetterRefs, Queue: queue, Incarnation: incarnation}, size)
+	command := QueueCommand{Kind: MoveDeadLetterRefs, Queue: queue, Incarnation: incarnation}
+	frame, err := commandFrame(&command, 0, size, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -90,7 +91,7 @@ func nextDeadLetterRef(body []byte) (move uint64, skip uint32, prefix, rest []by
 }
 
 func validDeadLetterRefMoves(c QueueCommand) bool {
-	if !validQueueName(c.Queue) || c.DeadLetterMove != 0 || c.DeadLetterUpdates != nil || c.MachineVersion != 0 ||
+	if !validQueueName(c.Queue) || c.DeadLetterMove != 0 || c.DeadLetterUpdates != nil ||
 		!onlyDeadLetterMetadata(c) || len(c.Body) == 0 || len(c.Body) > MaxDeadLetterRefBatchBytes {
 		return false
 	}
@@ -145,7 +146,8 @@ func (m *Machine) moveDeadLetterByReference(q *queueState, id uint64, skip int, 
 	}
 	src := entry.Message
 	stored, logical := src.bodySize(), src.LogicalSize
-	if skip > stored || !refPrefixMatches(prefix, stored, logical, skip) {
+	// A headed source has no header in its journal record, so the move must replace exactly the head.
+	if skip > stored || src.Head != 0 && skip != int(src.Head) || !refPrefixMatches(prefix, stored, logical, skip) {
 		return errorsToCode[ErrInvalidCommand]
 	}
 	movedStored := stored - skip + len(prefix)
@@ -153,7 +155,7 @@ func (m *Machine) moveDeadLetterByReference(q *queueState, id uint64, skip int, 
 	if logical != 0 {
 		movedLogical = logical - skip + len(prefix)
 	}
-	splicedSize := uint64(len(prefix)) + uint64(max(0, int(src.Spliced)-skip))
+	splicedSize := uint64(len(prefix)) + uint64(max(0, int(src.Spliced)+int(src.Head)-skip))
 	// The last destination's completion removes the source and gives back its
 	// own prefix, so only the net growth counts against the cap. A lender keeps
 	// the source, so then nothing is given back.

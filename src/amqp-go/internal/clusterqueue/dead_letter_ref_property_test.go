@@ -252,12 +252,12 @@ func (r *propRun) check(step int) {
 
 	for name, rep := range map[string]*propReplica{"span": r.span, "heap": r.heap} {
 		live := rep.f.m
-		image := stateImage(t, live)
+		image := mustSnapshot(t, live)
 		restored, _ := restoreFrom(t, rep.f)
 		require.Equal(t, countersOf(live), countersOf(restored), "step %d %s restored counters", step, name)
 		require.Equal(t, live.state.splicedBytes, restored.state.splicedBytes, "step %d %s restored splicedBytes", step, name)
 		require.Equal(t, delivered, deliveredAll(t, restored), "step %d %s restored delivered bytes", step, name)
-		require.Equal(t, image, stateImage(t, restored), "step %d %s restored snapshot", step, name)
+		require.Equal(t, image, mustSnapshot(t, restored), "step %d %s restored snapshot", step, name)
 
 		// The command buffers may be reused by the caller once Apply returns.
 		for _, buffer := range rep.buffers {
@@ -267,7 +267,7 @@ func (r *propRun) check(step int) {
 		}
 		rep.buffers = nil
 		require.Equal(t, delivered, deliveredAll(t, live), "step %d %s: scribbling the command buffers changed a delivered body", step, name)
-		require.Equal(t, image, stateImage(t, live), "step %d %s: scribbling the command buffers changed the state", step, name)
+		require.Equal(t, image, mustSnapshot(t, live), "step %d %s: scribbling the command buffers changed the state", step, name)
 	}
 }
 

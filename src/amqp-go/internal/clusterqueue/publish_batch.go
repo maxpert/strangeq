@@ -1,6 +1,7 @@
 package clusterqueue
 
 import (
+	"bytes"
 	"encoding/binary"
 
 	"github.com/maxpert/amqp-go/internal/clusterpayload"
@@ -12,6 +13,144 @@ const (
 	MaxPublishBatchBytes    = 1 << 20
 	publishBatchLengthBytes = 4
 )
+
+// A batch with flagHeaderDict starts with a dictionary: u8 n (1..maxDictEntries), then n entries of
+// u16 length and one raw envelope header. Each record's length word then carries the dictionary
+// index in its top 7 bits: 0 is a whole envelope, k says the record stores only what follows
+// entry k-1.
+const (
+	maxDictEntries = 16
+	minDictHeader  = 7
+	maxDictHeader  = 4096
+	dictIndexShift = 25
+	dictSizeMask   = 1<<dictIndexShift - 1
+)
+
+const _ = uint(dictSizeMask - maxMessageBytes)
+
+// dictPlan is the dictionary an encoder chose for one batch: the headers worth storing once and,
+// for each record, the entry it uses (0 for none).
+type dictPlan struct {
+	n       int
+	headers [maxDictEntries][]byte
+	index   [MaxPublishBatchMessages]uint8
+}
+
+// headable reports whether the record may store only its body after a dictionary header.
+func (r PublishRecord) headable() bool {
+	return !r.Packed && len(r.Body) >= 1 && len(r.Prefix) >= minDictHeader && len(r.Prefix) <= maxDictHeader &&
+		len(r.Prefix)+len(r.Body) < minJournalBodyBytes && clusterpayload.RawHeaderLen(r.Prefix) == len(r.Prefix)
+}
+
+// plan keeps each header that at least two records share, up to maxDictEntries distinct candidates
+// in first-seen order. n stays 0 when nothing repeats.
+func (p *dictPlan) plan(records []PublishRecord) {
+	var candidates [maxDictEntries][]byte
+	var uses [maxDictEntries]int
+	var candidate [MaxPublishBatchMessages]int8
+	found := 0
+	for i, record := range records {
+		candidate[i] = -1
+		if !record.headable() {
+			continue
+		}
+		for j := range found {
+			if bytes.Equal(candidates[j], record.Prefix) {
+				candidate[i] = int8(j)
+				break
+			}
+		}
+		if candidate[i] < 0 && found < maxDictEntries {
+			candidates[found], candidate[i] = record.Prefix, int8(found)
+			found++
+		}
+		if candidate[i] >= 0 {
+			uses[candidate[i]]++
+		}
+	}
+	var entry [maxDictEntries]uint8
+	for j := range found {
+		if uses[j] >= 2 {
+			p.headers[p.n] = candidates[j]
+			p.n++
+			entry[j] = uint8(p.n)
+		}
+	}
+	for i := range records {
+		if candidate[i] >= 0 {
+			p.index[i] = entry[candidate[i]]
+		}
+	}
+}
+
+// size is the body bytes the dictionary section and every record take.
+func (p *dictPlan) size(records []PublishRecord) int {
+	size := 1
+	for _, header := range p.headers[:p.n] {
+		size += 2 + len(header)
+	}
+	for i, record := range records {
+		size += publishBatchLengthBytes + len(record.Body)
+		if p.index[i] == 0 {
+			size += len(record.Prefix)
+		}
+	}
+	return size
+}
+
+// batchDict is a validated dictionary section. Only a headed batch makes one, so a plain batch
+// never pays for its arrays.
+type batchDict struct {
+	n       int
+	section []byte
+	// start and size place each header in section.
+	start, size [maxDictEntries]uint16
+	// at is the command offset of section's first byte, the way journalBodyOrigin.offset counts.
+	at int64
+	// shared holds the journal head of each entry once a record of this apply uses it.
+	shared [maxDictEntries]*journalHead
+}
+
+// header adds in int: the last of 16 headers of 4094 B or more ends past 65,535, though its start
+// (at most 61,473) still fits a uint16. parseBatchDict checked every entry against the section.
+func (d *batchDict) header(i int) []byte {
+	start := int(d.start[i])
+	return d.section[start : start+int(d.size[i])]
+}
+
+// word splits a record's length word into its dictionary index and stored size. Without a
+// dictionary the whole word is the size.
+func (d *batchDict) word(w uint32) (index int, size uint32) {
+	if d == nil {
+		return 0, w
+	}
+	return int(w >> dictIndexShift), w & dictSizeMask
+}
+
+// parseBatchDict reads the dictionary section at the start of body and returns the records after
+// it. The result is by value: a method that stored body in its receiver would leak the whole
+// command to the heap in every caller.
+func parseBatchDict(body []byte) (d batchDict, rest []byte, ok bool) {
+	if len(body) < 1 || body[0] < 1 || body[0] > maxDictEntries {
+		return d, nil, false
+	}
+	n, at := int(body[0]), 1
+	for i := range n {
+		if len(body)-at < 2 {
+			return d, nil, false
+		}
+		size := int(binary.BigEndian.Uint16(body[at:]))
+		at += 2
+		if size < minDictHeader || size > maxDictHeader || size > len(body)-at ||
+			clusterpayload.RawHeaderLen(body[at:at+size]) != size {
+			return d, nil, false
+		}
+		d.start[i], d.size[i] = uint16(at), uint16(size)
+		at += size
+	}
+	d.n, d.section = n, body[:at]
+	return d, body[at:], true
+}
 
 // PublishRecord holds the two parts of a single message body. The encoder
 // copies both into the final command without assembling an intermediate body.
@@ -30,9 +169,9 @@ func (r PublishRecord) packedVersion() byte {
 		prefix = r.Body
 	}
 	if len(prefix) != 0 && prefix[0] == clusterpayload.SmallPackedEnvelope {
-		return smallPackedPublishVersion
+		return flagSmallPacked
 	}
-	return packedPublishVersion
+	return flagPacked
 }
 
 // EncodePublishCommand builds a sessionless publish for one target.
@@ -111,7 +250,7 @@ func encodePublishBatchRecordsReserved(queue string, incarnation QueueID, record
 		return nil, ErrInvalidCommand
 	}
 	size := 0
-	var packedVersion byte
+	var flags byte
 	for _, record := range records {
 		if len(record.Prefix) > maxMessageBytes-len(record.Body) {
 			return nil, ErrInvalidCommand
@@ -121,22 +260,32 @@ func encodePublishBatchRecordsReserved(queue string, incarnation QueueID, record
 			return nil, ErrCapacity
 		}
 		size += publishBatchLengthBytes + length
-		packedVersion = max(packedVersion, record.packedVersion())
+		flags = max(flags, record.packedVersion())
 	}
-	command := commandPool.Get().(*QueueCommand)
-	*command = QueueCommand{Kind: PublishBatch, Queue: queue, Incarnation: incarnation, CommandDedup: dedupFor(tag)}
-	var members [publisherTailBytes]byte
-	tail := takePublisherTail(command, members[:0])
-	frame, err := encodeFrameHeaderTail(command, tail, size, reserved)
-	*command = QueueCommand{}
-	commandPool.Put(command)
+	var dict dictPlan
+	if flags == 0 {
+		if dict.plan(records); dict.n != 0 {
+			size, flags = dict.size(records), flagHeaderDict
+		}
+	}
+	command := QueueCommand{Kind: PublishBatch, Queue: queue, Incarnation: incarnation, CommandDedup: dedupFor(tag)}
+	frame, err := commandFrame(&command, flags, size, reserved)
 	if err != nil {
 		return nil, err
 	}
-	if packedVersion != 0 {
-		frame[reserved] = packedVersion
+	if dict.n != 0 {
+		frame = append(frame, byte(dict.n))
+		for _, header := range dict.headers[:dict.n] {
+			frame = binary.BigEndian.AppendUint16(frame, uint16(len(header)))
+			frame = append(frame, header...)
+		}
 	}
-	for _, record := range records {
+	for i, record := range records {
+		if index := dict.index[i]; index != 0 {
+			frame = binary.BigEndian.AppendUint32(frame, uint32(index)<<dictIndexShift|uint32(len(record.Body)))
+			frame = append(frame, record.Body...)
+			continue
+		}
 		frame = binary.BigEndian.AppendUint32(frame, uint32(len(record.Prefix)+len(record.Body)))
 		frame = append(frame, record.Prefix...)
 		frame = append(frame, record.Body...)
@@ -153,15 +302,37 @@ func validPublishBatchCommand(c QueueCommand) bool {
 	}
 	count := 0
 	logicalBatch := 0
-	for body := c.Body; len(body) > 0; count++ {
+	body := c.Body
+	var dict *batchDict
+	if c.headerDict {
+		parsed, rest, ok := parseBatchDict(body)
+		if !ok {
+			return false
+		}
+		body, dict = rest, &parsed
+	}
+	for ; len(body) > 0; count++ {
 		if count == MaxPublishBatchMessages || len(body) < publishBatchLengthBytes {
 			return false
 		}
-		size := binary.BigEndian.Uint32(body)
-		if size > maxMessageBytes || uint64(size) > uint64(len(body)-publishBatchLengthBytes) {
+		index, size := dict.word(binary.BigEndian.Uint32(body))
+		if size > maxMessageBytes || uint64(size) > uint64(len(body)-publishBatchLengthBytes) || dict != nil && index > dict.n {
 			return false
 		}
 		end := publishBatchLengthBytes + int(size)
+		if dict != nil {
+			logical := int(size)
+			if index != 0 {
+				logical += int(dict.size[index-1])
+				if size == 0 || logical >= minJournalBodyBytes {
+					return false
+				}
+			}
+			if logical > MaxPublishBatchBytes-logicalBatch-publishBatchLengthBytes {
+				return false
+			}
+			logicalBatch += publishBatchLengthBytes + logical
+		}
 		if c.packedVersion != 0 {
 			record := body[publishBatchLengthBytes:end]
 			if !c.allowsPackedEnvelope(record) {
@@ -212,7 +383,7 @@ func (q *queueState) withConsumers(reply QueueResponse) QueueResponse {
 // first sequence that is stale or fenced, and counts a stored one as accepted
 // without storing it again. A batch whose predecessor is not stored is refused
 // whole and marks nothing.
-func (m *Machine) publishBatch(q *queueState, body []byte, origin journalBodyOrigin, packed bool, tag PublishTag) QueueResponse {
+func (m *Machine) publishBatch(q *queueState, body []byte, origin journalBodyOrigin, packed, headerDict bool, tag PublishTag) QueueResponse {
 	var result QueueResponse
 	gate := m.beginPublish(tag)
 	defer gate.end()
@@ -220,8 +391,18 @@ func (m *Machine) publishBatch(q *queueState, body []byte, origin journalBodyOri
 		result.Code = errorsToCode[ErrPublishOrder]
 		return result
 	}
+	var dict *batchDict
+	if headerDict {
+		// DecodeCommand already validated the section.
+		parsed, rest, _ := parseBatchDict(body)
+		parsed.at = origin.offset
+		origin.offset += int64(len(body) - len(rest))
+		body, dict = rest, &parsed
+		m.stats.noteDictBatch()
+	}
 	for i := 0; len(body) > 0; i++ {
-		end := publishBatchLengthBytes + int(binary.BigEndian.Uint32(body))
+		index, size := dict.word(binary.BigEndian.Uint32(body))
+		end := publishBatchLengthBytes + int(size)
 		switch gate.check(i) {
 		case seqStale, seqFenced:
 			result.Code = errorsToCode[ErrStaleSequence]
@@ -236,6 +417,22 @@ func (m *Machine) publishBatch(q *queueState, body []byte, origin journalBodyOri
 		messageOrigin := origin
 		messageOrigin.offset += publishBatchLengthBytes
 		record := body[publishBatchLengthBytes:end]
+		if index != 0 {
+			published := m.publishHeaded(q, record, messageOrigin, dict, index-1)
+			if published.storageErr != nil {
+				return published
+			}
+			if published.Code != "" {
+				result.Code = published.Code
+				return result
+			}
+			gate.stored(i)
+			m.stats.noteDictHeaded()
+			result.Count++
+			origin.offset += int64(end)
+			body = body[end:]
+			continue
+		}
 		logical := 0
 		if packed {
 			// DecodeCommand already validated each envelope in this batch.
@@ -255,4 +452,20 @@ func (m *Machine) publishBatch(q *queueState, body []byte, origin journalBodyOri
 		body = body[end:]
 	}
 	return result
+}
+
+// publishHeaded stores a record that holds only what follows dictionary entry entry. The message
+// is the whole envelope: its size, admission and accounting are those of the plain record.
+func (m *Machine) publishHeaded(q *queueState, rest []byte, origin journalBodyOrigin, dict *batchDict, entry int) QueueResponse {
+	size := int(dict.size[entry]) + len(rest)
+	admission, err := m.publishAdmission(q, size, deadLetterPublishCredit{})
+	if err != nil {
+		return failure(err)
+	}
+	message, err := origin.build(q.LastMessage+1, rest, dict, entry)
+	if err != nil {
+		return QueueResponse{storageErr: err}
+	}
+	m.appendReady(q, message, admission, 0, size)
+	return QueueResponse{Result: Result{MessageID: q.LastMessage}}
 }

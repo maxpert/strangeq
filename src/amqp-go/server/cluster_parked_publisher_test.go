@@ -15,7 +15,7 @@ import (
 // full, and returns the AMQP endpoint.
 func startFullShardServer(t *testing.T, queue string) (*Server, string) {
 	t.Helper()
-	b := NewClusterBroker(&localClusterMachine{})
+	b := NewClusterBroker(&localClusterMachine{capMessages: shardTestMessages})
 	_, err := b.DeclareQueue(queue, true, false, false, nil)
 	require.NoError(t, err)
 	fillShard(t, b, queue)

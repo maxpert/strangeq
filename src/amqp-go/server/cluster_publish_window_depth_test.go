@@ -15,7 +15,7 @@ import (
 func TestPublishWindowHoldsQueueDepthAtTheMarkWhileConsumersDrain(t *testing.T) {
 	const producers, prime, burst = 10, 16, 200
 	body := make([]byte, 64<<10)
-	f := newFleet(t, producers, 5, true)
+	f := newFleet(t, producers, true, true)
 	frozen := time.Unix(1_000_000, 0)
 	f.b.depth.clock = func() time.Time { return frozen }
 
@@ -52,9 +52,9 @@ func TestPublishWindowHoldsQueueDepthAtTheMarkWhileConsumersDrain(t *testing.T) 
 // connection over a journal that syncs for 2 ms, and returns the batches the
 // journal saw per message and, when the connection used its window, how many
 // batches each commit carried.
-func recordsPerMessage(t *testing.T, version uint8, messages, clump int, gap time.Duration) (perMessage, perCommit float64) {
+func recordsPerMessage(t *testing.T, windowed bool, messages, clump int, gap time.Duration) (perMessage, perCommit float64) {
 	t.Helper()
-	f := newFleet(t, 1, version, false)
+	f := newFleet(t, 1, windowed, false)
 	f.ff.groupCommits(t)
 	f.conns[0].publishPaced(messages, clump, make([]byte, 64<<10), gap)
 	f.requireAcked(30 * time.Second)
@@ -73,8 +73,8 @@ func recordsPerMessage(t *testing.T, version uint8, messages, clump int, gap tim
 func TestPublishWindowCoalescesSlowBurstsBehindBatchesInFlight(t *testing.T) {
 	const messages, clump = 400, 4
 	const gap = 250 * time.Microsecond
-	sync, _ := recordsPerMessage(t, 4, messages, clump, gap)
-	windowed, _ := recordsPerMessage(t, 5, messages, clump, gap)
+	sync, _ := recordsPerMessage(t, false, messages, clump, gap)
+	windowed, _ := recordsPerMessage(t, true, messages, clump, gap)
 	t.Logf("batches per message: synchronous %.4f, windowed %.4f", sync, windowed)
 	require.LessOrEqual(t, windowed, sync*1.25, "the window may not cut bursts smaller than the synchronous path did")
 }
@@ -83,8 +83,8 @@ func TestPublishWindowCoalescesSlowBurstsBehindBatchesInFlight(t *testing.T) {
 // several in each commit.
 func TestPublishWindowKeepsSeveralBatchesPerCommitForAFastProducer(t *testing.T) {
 	const messages = 640
-	sync, _ := recordsPerMessage(t, 4, messages, 1, 0)
-	windowed, perCommit := recordsPerMessage(t, 5, messages, 1, 0)
+	sync, _ := recordsPerMessage(t, false, messages, 1, 0)
+	windowed, perCommit := recordsPerMessage(t, true, messages, 1, 0)
 	t.Logf("batches per message: synchronous %.4f, windowed %.4f; windowed batches per commit %.2f", sync, windowed, perCommit)
 	require.LessOrEqual(t, windowed, sync*1.1)
 	require.GreaterOrEqual(t, perCommit, 1.8, "a commit carries several batches")
@@ -93,7 +93,7 @@ func TestPublishWindowKeepsSeveralBatchesPerCommitForAFastProducer(t *testing.T)
 // With consumers draining and the queue shallow, the depth hold does not cut
 // the window: it still keeps a full window of batches in flight.
 func TestPublishWindowStillFillsWhenDepthIsLow(t *testing.T) {
-	f := newFleet(t, 1, 5, true)
+	f := newFleet(t, 1, true, true)
 	c := f.conns[0]
 	small := make([]byte, 128)
 	c.publishAll(8, small)
@@ -112,7 +112,7 @@ func TestPublishWindowStillFillsWhenDepthIsLow(t *testing.T) {
 
 // A batch the connection abandons gives its depth share back too.
 func TestPublishWindowAbandonReleasesDepth(t *testing.T) {
-	f := newFleet(t, 1, 5, true)
+	f := newFleet(t, 1, true, true)
 	c := f.conns[0]
 	f.ff.holdCommits()
 	c.publishAll(2, []byte("a"))

@@ -104,7 +104,6 @@ type refPressureRig struct {
 
 func newRefPressureRig(t *testing.T, ctx context.Context, group *Group, size int) *refPressureRig {
 	r := &refPressureRig{t: t, ctx: ctx, group: group, size: size}
-	r.propose(clusterqueue.QueueCommand{Kind: clusterqueue.UpgradeMachine, MachineVersion: clusterqueue.MachineVersionRefMove})
 	spec := clusterqueue.QueueSpec{Durable: true}
 	r.dlq = r.propose(clusterqueue.QueueCommand{Kind: clusterqueue.DeclareQueue, Queue: "dlq", QueueSpec: spec}).Queue.Incarnation
 	spec.DeadLetter = &clusterqueue.DeadLetterPolicy{Exchange: "dlx"}

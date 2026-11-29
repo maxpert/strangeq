@@ -35,6 +35,7 @@ type journalGroupNode struct {
 	writer        *journalWriter
 	readScratch   journalScratchPool
 	recentEntries journalRecentEntries
+	readStats     journalReadCounters
 	replySlots    chan struct{}
 
 	mu        sync.Mutex
@@ -163,7 +164,7 @@ func (n *journalGroupNode) openStore(config Config) (*journalGroupStore, *pb.Sna
 	}
 	n.owners[config.GroupID] = true
 	store := &journalGroupStore{node: n, group: config.GroupID, state: state, processDurability: config.ProcessDurability, senderID: config.ID}
-	_, refMachine := config.Machine.(refSnapshotMachine)
+	_, refMachine := config.Machine.(RefSnapshotMachine)
 	store.refTransfer = config.RefSnapshotTransfer && refMachine
 	if machine, ok := config.Machine.(interface {
 		AcceptsImmutableJournalCommands() bool
@@ -208,7 +209,7 @@ func (n *journalGroupNode) provisionGroup(config Config) error {
 // gets a body-reference container. A new machine holds no bodies, so the
 // container references nothing and needs no pins.
 func bootstrapSnapshotData(machine Machine) ([]byte, error) {
-	refMachine, ok := machine.(refSnapshotMachine)
+	refMachine, ok := machine.(RefSnapshotMachine)
 	if !ok {
 		data, err := machine.Snapshot()
 		if err != nil {
@@ -216,12 +217,9 @@ func bootstrapSnapshotData(machine Machine) ([]byte, error) {
 		}
 		return encodeSnapshot(1, data), nil
 	}
-	state, refs, legacy, err := refMachine.CaptureRefSnapshot()()
+	state, refs, err := refMachine.CaptureRefSnapshot()()
 	if err != nil {
 		return nil, err
-	}
-	if legacy {
-		return encodeSnapshot(1, state), nil
 	}
 	if len(refs) != 0 {
 		return nil, errors.New("a new raft group's machine references journal bodies")
@@ -542,10 +540,13 @@ func (s *journalGroupStore) Entries(lo, hi, maxSize uint64) ([]*pb.Entry, error)
 			break
 		}
 		if entry := s.node.recentEntries.lookup(ref); entry != nil {
+			s.node.readStats.hits.Add(1)
 			entries = append(entries, entry)
 			size += uint64(ref.size)
 			continue
 		}
+		s.node.readStats.misses.Add(1)
+		s.node.readStats.missBytes.Add(uint64(ref.size))
 		if int(ref.size) > cap(loan.buffer) {
 			s.node.readScratch.release(loan)
 			loan = s.node.readScratch.acquire(int(ref.size))

@@ -9,7 +9,7 @@ import (
 // commands. DecodeCommand is the canonical validator, including batch bounds.
 // Packed envelopes and tiny bodies deliberately retain the original CRC path.
 func (*Machine) JournalBodyCRCRanges(data []byte) []clusterproposal.BodyRange {
-	if len(data) < clusterproposal.MinBodyChecksumBytes || data[0] == packedPublishVersion || data[0] == smallPackedPublishVersion {
+	if len(data) < clusterproposal.MinBodyChecksumBytes || !isCommandFrame(data) || data[2]&(flagPacked|flagSmallPacked) != 0 {
 		return nil
 	}
 	c, err := DecodeCommand(data)
@@ -27,8 +27,18 @@ func (*Machine) JournalBodyCRCRanges(data []byte) []clusterproposal.BodyRange {
 		// DecodeCommand already used validPublishBatchCommand; use the same frame
 		// length constant and slices as publishBatch, with no payload decoding/copy.
 		var ranges []clusterproposal.BodyRange
-		for body := c.Body; len(body) > 0; {
-			size := int(binary.BigEndian.Uint32(body))
+		body := c.Body
+		var dict *batchDict
+		if c.headerDict {
+			// The dictionary section holds only headers, which carry no body range. A headed
+			// record is under minJournalBodyBytes in full, so it gets none either.
+			parsed, rest, _ := parseBatchDict(body)
+			offset += len(body) - len(rest)
+			body, dict = rest, &parsed
+		}
+		for len(body) > 0 {
+			_, word := dict.word(binary.BigEndian.Uint32(body))
+			size := int(word)
 			end := publishBatchLengthBytes + size
 			if size >= clusterproposal.MinBodyChecksumBytes {
 				ranges = append(ranges, clusterproposal.BodyRange{Offset: uint32(offset + publishBatchLengthBytes), Length: uint32(size)})

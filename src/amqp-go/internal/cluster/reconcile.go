@@ -2,7 +2,6 @@ package cluster
 
 import (
 	"context"
-	"encoding/json"
 	"time"
 
 	"github.com/maxpert/amqp-go/internal/clusterraft"
@@ -42,7 +41,6 @@ func (n *Node) maintain() {
 				if expire {
 					lastExpiry[id] = now
 				}
-				upgrade := id != catalogID && n.cfg.UpgradeCommand != nil && n.upgrades.due(id, st.Term)
 				n.wg.Add(1)
 				go func() {
 					defer n.wg.Done()
@@ -53,9 +51,6 @@ func (n *Node) maintain() {
 						}
 					}()
 					n.reconcile(id, g)
-					if upgrade {
-						n.upgrades.proposeUpgrade(n.ctx, id, st.Term, n.cfg.UpgradeCommand, g.Propose)
-					}
 					if expire {
 						ctx, cancel := context.WithTimeout(n.ctx, time.Second)
 						defer cancel()
@@ -103,8 +98,7 @@ func (n *Node) syncCatalog() {
 		if err != nil {
 			continue
 		}
-		var v view
-		if json.Unmarshal(raw, &v) == nil {
+		if v, err := decodeView(raw); err == nil {
 			n.install(v)
 		}
 	}
@@ -118,13 +112,12 @@ func (n *Node) syncCatalog() {
 }
 
 func (n *Node) catalogWrite(ctx context.Context, cmd catalogCommand) {
-	raw, err := n.submit(ctx, catalogID, encode(cmd))
+	raw, err := n.submit(ctx, catalogID, encodeWire(&cmd))
 	if err != nil {
 		return
 	}
-	var reply catalogReply
-	if json.Unmarshal(raw, &reply) == nil && reply.Error == "" {
-		n.install(reply.View)
+	if reply, err := decodeCatalogReply(raw); err == nil && reply.Error == "" {
+		n.install(reply.View.view())
 	}
 }
 

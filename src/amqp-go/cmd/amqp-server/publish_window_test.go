@@ -10,7 +10,6 @@ import (
 	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/interfaces"
 	"github.com/maxpert/amqp-go/internal/cluster"
-	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/stretchr/testify/require"
 )
@@ -20,11 +19,10 @@ var (
 	_ interface {
 		SubmitOrdered(ctx context.Context, queue string, data []byte) (wait func(context.Context) ([]byte, error), err error)
 	} = (*cluster.Node)(nil)
-	_ interface{ MachineVersion() uint32 } = (*cluster.Node)(nil)
 )
 
 // A publish-only run of 20,000 confirmed 1 KiB messages through one connection
-// opens the window (machine version 5) and batches the leader's journal: at most
+// opens the window and batches the leader's journal: at most
 // one sync per 32 messages (fence, relaxed from 1/64). Every message is
 // confirmed, none is lost, and one consumer then sees them in publish order.
 func TestPublishWindowOneNodeProcess(t *testing.T) {
@@ -75,10 +73,6 @@ func runPublishWindow(t *testing.T, brokers int, durability string, viaLeader bo
 		}
 		return false
 	}, 30*time.Second, 50*time.Millisecond)
-	for i := range nodes {
-		require.Eventually(t, func() bool { return nodes[i].node.MachineVersion() >= clusterqueue.MachineVersionPipelines },
-			30*time.Second, 50*time.Millisecond, "node %d never reached machine version 5", i+1)
-	}
 	publisher := leader
 	if !viaLeader {
 		publisher = (leader + 1) % brokers

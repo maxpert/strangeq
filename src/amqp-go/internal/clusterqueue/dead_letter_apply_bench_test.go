@@ -26,11 +26,6 @@ func BenchmarkDeadLetterCopyApply(b *testing.B) {
 			if err != nil || reply.Err() != nil {
 				b.Fatalf("declare: %v %v", err, reply.Err())
 			}
-			for version := uint8(1); version < 16; version++ {
-				if upgrade, err := EncodeUpgradeMachine(version); err == nil {
-					m.Apply(upgrade)
-				}
-			}
 			incarnation := reply.Queue.Incarnation
 			body := make([]byte, 1<<10)
 			var command []byte

@@ -116,7 +116,8 @@ type fleetConn struct {
 }
 
 // fleet is several connections, one queue each, on one gateway whose frame
-// processors run for real over a version 5 shard.
+// processors run for real over a shard. Without windowed the cluster can't submit
+// in order, so each connection keeps one batch in flight.
 type fleet struct {
 	t     *testing.T
 	ff    *fleetFake
@@ -127,20 +128,20 @@ type fleet struct {
 
 // newFleet opens n publisher connections. With consumers every queue has one
 // consumer session, so publish replies carry a nonzero consumer count.
-func newFleet(t *testing.T, n int, version uint8, consumers bool) *fleet {
+func newFleet(t *testing.T, n int, windowed, consumers bool) *fleet {
 	t.Helper()
 	fake := &uncertainSubmitter{}
-	upgrade, err := clusterqueue.EncodeUpgradeMachine(version)
-	require.NoError(t, err)
-	_, err = fake.machine.ApplyCommitted(upgrade, true)
-	require.NoError(t, err)
 	ff := &fleetFake{
-		windowFake:   &windowFake{uncertainSubmitter: fake, version: uint32(version)},
+		windowFake:   &windowFake{uncertainSubmitter: fake},
 		syncDelay:    2 * time.Millisecond,
 		pendingBytes: map[string]int{},
 		peakBytes:    map[string]int{},
 	}
-	b := NewClusterBroker(ff)
+	var submitter ClusterSubmitter = ff
+	if !windowed {
+		submitter = struct{ ClusterSubmitter }{ff}
+	}
+	b := NewClusterBroker(submitter)
 	f := &fleet{t: t, ff: ff, b: b, srv: &Server{Broker: b, Log: zap.NewNop(), Config: config.DefaultConfig()}}
 	for i := range n {
 		queue := "fleet-q" + string(rune('a'+i))

@@ -2,7 +2,6 @@ package clusterraft
 
 import (
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"hash/crc32"
 	"os"
@@ -11,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/tinylib/msgp/msgp"
 )
 
 func contractBoot(boot string) func(string) ([]byte, error) {
@@ -95,6 +95,35 @@ func TestProcessRootServingOptionsContract(t *testing.T) {
 	})
 }
 
+// rewriteRootVersion copies a msgp root map and either drops its version key or replaces the value.
+func rewriteRootVersion(t *testing.T, payload []byte, drop bool, version uint32) []byte {
+	t.Helper()
+	n, rest, err := msgp.ReadMapHeaderBytes(payload)
+	require.NoError(t, err)
+	var entries []byte
+	kept := uint32(0)
+	for ; n > 0; n-- {
+		var key []byte
+		key, rest, err = msgp.ReadMapKeyZC(rest)
+		require.NoError(t, err)
+		next, err := msgp.Skip(rest)
+		require.NoError(t, err)
+		if string(key) == "v" {
+			if !drop {
+				entries = msgp.AppendString(entries, "v")
+				entries = msgp.AppendUint32(entries, version)
+				kept++
+			}
+		} else {
+			entries = msgp.AppendString(entries, string(key))
+			entries = append(entries, rest[:len(rest)-len(next)]...)
+			kept++
+		}
+		rest = next
+	}
+	return append(msgp.AppendMapHeader(nil, kept), entries...)
+}
+
 func TestProcessRootVersionContract(t *testing.T) {
 	dir := t.TempDir()
 	node := openContractProcessNode(t, dir, "kernel-A", true, true)
@@ -108,15 +137,7 @@ func TestProcessRootVersionContract(t *testing.T) {
 		for _, version := range []string{"missing", "unknown"} {
 			t.Run(name+"/"+version, func(t *testing.T) {
 				image := copyPrototypeImage(t, dir)
-				var fields map[string]json.RawMessage
-				require.NoError(t, json.Unmarshal(original[:len(original)-4], &fields))
-				if version == "missing" {
-					delete(fields, "version")
-				} else {
-					fields["version"] = json.RawMessage("99")
-				}
-				data, err := json.Marshal(fields)
-				require.NoError(t, err)
+				data := rewriteRootVersion(t, original[:len(original)-4], version == "missing", 99)
 				data = binary.BigEndian.AppendUint32(data, crc32.Checksum(data, journalChecksum))
 				require.NoError(t, os.WriteFile(filepath.Join(image, name), data, 0600))
 				_, err = readProcessRecoveryRoot(filepath.Join(image, name))

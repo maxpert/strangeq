@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -33,7 +32,6 @@ const (
 	assignmentPeerProtocol          = 3
 	compressedBodyPeerProtocol      = 4
 	smallCompressedBodyPeerProtocol = 5
-	deadLetterPeerProtocolOffset    = 16
 )
 
 var ErrUnavailable = errors.New("shard leader unavailable")
@@ -61,14 +59,12 @@ type Config struct {
 	TLS                                     *tls.Config
 	NewMachine                              func(uint64) clusterraft.Machine
 	ExpiryCommand                           func(time.Time) []byte
-	UpgradeCommand                          []byte
 }
 
 type Node struct {
 	activationMu           sync.Mutex
 	transport              atomic.Pointer[peerTransport]
 	cfg                    Config
-	upgrades               upgradeTerms
 	nonce                  string
 	catalog                *catalog
 	current                atomic.Pointer[view]
@@ -95,29 +91,16 @@ type Node struct {
 	closeOnce              sync.Once
 	closeErr               error
 	snapshotsStreamed      atomic.Int64
-	steppingDown           atomic.Bool   // a hand-off sweep is running
-	machineVersion         atomic.Uint32 // lowest applied version once it reaches the pipelines version
+	steppingDown           atomic.Bool // a hand-off sweep is running
 	// Test seams. openTransfer replaces the group's snapshot transfer and
 	// observeSend sees each send outcome that is reported to Raft.
 	openTransfer func(group uint64, token []byte) (snapshotSource, error)
 	observeSend  func(group, peer uint64, snapshot, ok bool)
 	// asyncPropose replaces the group's asynchronous propose (proposeAsync).
 	asyncPropose func(ctx context.Context, g *clusterraft.Group, data []byte) (func(context.Context) ([]byte, error), error)
-	// leaderCaughtUp replaces the check that a leader applied an entry of its own
-	// term (assignmentRefusal); tests use it to hold a leader fresh.
-	leaderCaughtUp func(g *clusterraft.Group) bool
 	// dropAppends drops inbound appends that carry entries while it is set,
 	// so a test can make this node a follower that lags but still answers.
 	dropAppends atomic.Bool
-}
-
-type identity struct {
-	Local   bool `json:",omitempty"`
-	Peer    Peer
-	Cluster string
-	Shards  uint64
-	Seeds   []Peer
-	Nonce   string
 }
 
 // Initialize provisions one original voter's empty storage. Provision all
@@ -133,6 +116,11 @@ func Initialize(cfg Config) error {
 func Open(cfg Config) (*Node, error) { return open(cfg, false) }
 
 func open(cfg Config, initialize bool) (*Node, error) {
+	if cfg.Directory != "" {
+		if err := refuseOlderFormat(cfg.Directory); err != nil {
+			return nil, err
+		}
+	}
 	if cfg.ProcessDurability && !cfg.local {
 		return nil, errors.New("process durability requires a local node")
 	}
@@ -193,10 +181,10 @@ func open(cfg Config, initialize bool) (*Node, error) {
 		return nil, err
 	}
 	n.current.Store(&c.initial)
-	cache, err := os.ReadFile(n.path("catalog-cache"))
+	cache, err := os.ReadFile(n.path(catalogCacheFile))
 	if err == nil {
-		var v view
-		if json.Unmarshal(cache, &v) != nil || !c.valid(v) {
+		v, err := decodeView(cache)
+		if err != nil || !c.valid(v) {
 			return nil, errors.New("invalid cached catalog")
 		}
 		n.current.Store(&v)
@@ -293,7 +281,7 @@ func (n *Node) prepareIdentity(seed, initialize bool) error {
 			}
 			want.Nonce = hex.EncodeToString(b[:])
 		}
-		if err := provisionFile(p, encode(want)); !errors.Is(err, os.ErrExist) {
+		if err := provisionFile(p, encodeWire(&want)); !errors.Is(err, os.ErrExist) {
 			if err == nil {
 				n.nonce = want.Nonce
 			}
@@ -310,7 +298,7 @@ func (n *Node) prepareIdentity(seed, initialize bool) error {
 		return err
 	}
 	var prior identity
-	if json.Unmarshal(raw, &prior) != nil || prior.Local != want.Local || prior.Peer != want.Peer || prior.Cluster != want.Cluster ||
+	if decodeWire(raw, &prior) != nil || prior.Local != want.Local || prior.Peer != want.Peer || prior.Cluster != want.Cluster ||
 		prior.Shards != want.Shards || !slices.Equal(prior.Seeds, want.Seeds) ||
 		(seed && prior.Nonce != "") || (!seed && !validNonce(prior.Nonce)) {
 		return errors.New("persistent cluster identity does not match configuration")
@@ -481,13 +469,6 @@ func (n *Node) openGroup(id uint64, peers []uint64) error {
 	var machine clusterraft.Machine = n.catalog
 	if id != catalogID {
 		machine = n.cfg.NewMachine(id)
-		if len(peers) != 0 && !exists && n.cfg.UpgradeCommand != nil {
-			// A new group's first state is a snapshot of this machine, taken
-			// before Raft starts. Upgrading it here starts the group at the
-			// current version, so no command ever applies below it. Every
-			// bootstrapping voter runs the same binary, so their snapshots match.
-			machine.Apply(n.cfg.UpgradeCommand)
-		}
 	}
 	var gatherProposal func([]byte) time.Duration
 	if n.cfg.ExperimentalAssignments && id != catalogID {
@@ -554,7 +535,8 @@ func (n *Node) install(v view) {
 	if v.Epoch <= n.view().Epoch {
 		return
 	}
-	if durableFile(n.path("catalog-cache"), encode(v)) == nil {
+	wire := v.wire()
+	if durableFile(n.path(catalogCacheFile), encodeWire(&wire)) == nil {
 		n.current.Store(&v)
 	}
 }

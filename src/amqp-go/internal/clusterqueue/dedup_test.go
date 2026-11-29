@@ -18,14 +18,11 @@ func eid(n uint64) EnqueuerID { return EnqueuerID{1, n} }
 
 func tagOf(n, seq uint64, ms int64) PublishTag { return PublishTag{ID: eid(n), Seq: seq, T: ms} }
 
-// dedupMachine is a machine at version with one queue, which has the given incarnation.
-func dedupMachine(t *testing.T, version uint8) (*Machine, QueueID) {
+// dedupMachine is a machine with one queue, which has the given incarnation.
+func dedupMachine(t *testing.T) (*Machine, QueueID) {
 	t.Helper()
 	m := &Machine{}
 	incarnation := apply(t, m, QueueCommand{Kind: DeclareQueue, Queue: queueName}).Queue.Incarnation
-	if version != 0 {
-		toVersion(t, m, version)
-	}
 	return m, incarnation
 }
 
@@ -87,7 +84,7 @@ func bodies(m *Machine) []string {
 
 func classifyAt(m *Machine, id, seq uint64) seqClass {
 	e := m.state.enqueuers[eid(id)]
-	return e.classify(seq, dedupWindowFor(m.state.Version))
+	return e.classify(seq, dedupWindow)
 }
 
 func storedBits(e enqueuerState) int {
@@ -99,7 +96,7 @@ func storedBits(e enqueuerState) int {
 }
 
 func TestTaggedPublishDedupesLateCopy(t *testing.T) {
-	m, inc := dedupMachine(t, MachineVersionPublishDedup)
+	m, inc := dedupMachine(t)
 	batch := taggedCommand(t, inc, tagOf(1, 1, 100), 5)
 	first := mustDecode(t, m.Apply(batch))
 	require.NoError(t, first.Err())
@@ -132,7 +129,7 @@ func TestTaggedPublishDedupesLateCopy(t *testing.T) {
 }
 
 func TestTaggedBatchPartialCapacityKeepsBitsClear(t *testing.T) {
-	m, inc := dedupMachine(t, MachineVersionPublishDedup)
+	m, inc := dedupMachine(t)
 	real := m.state.messages
 	const k = 3
 	m.state.messages = m.state.messageCap() - k
@@ -148,7 +145,7 @@ func TestTaggedBatchPartialCapacityKeepsBitsClear(t *testing.T) {
 		if i < k {
 			want = seqStored
 		}
-		require.Equal(t, want, e.classify(10+uint64(i), dedupWindowV4), "sequence %d", 10+i)
+		require.Equal(t, want, e.classify(10+uint64(i), dedupWindow), "sequence %d", 10+i)
 	}
 
 	fresh := applyTagged(t, m, inc, tagOf(1, 16, 101), 3)
@@ -156,7 +153,7 @@ func TestTaggedBatchPartialCapacityKeepsBitsClear(t *testing.T) {
 	require.EqualValues(t, 3, fresh.Count)
 	require.Equal(t, []string{"m10", "m11", "m12", "m16", "m17", "m18"}, bodies(m), "the refused suffix gets fresh sequences and is stored once")
 
-	m2, inc2 := dedupMachine(t, MachineVersionPublishDedup)
+	m2, inc2 := dedupMachine(t)
 	m2.state.messages = m2.state.messageCap()
 	refused := applyTagged(t, m2, inc2, tagOf(1, 1, 100), 1)
 	require.ErrorIs(t, refused.Err(), ErrCapacity)
@@ -164,7 +161,7 @@ func TestTaggedBatchPartialCapacityKeepsBitsClear(t *testing.T) {
 }
 
 func TestFenceReportsStoredAndBlocksLateCopy(t *testing.T) {
-	m, inc := dedupMachine(t, MachineVersionPublishDedup)
+	m, inc := dedupMachine(t)
 	fence := fenceOf(t, m, fenceTag(1, 1, 100, 4))
 	require.NoError(t, fence.Err())
 	require.Zero(t, fence.Stored, "nothing was stored before the fence")
@@ -186,7 +183,7 @@ func TestFenceReportsStoredAndBlocksLateCopy(t *testing.T) {
 	require.Equal(t, fence.Stored, replay.Stored, "a replayed fence gives the same answer")
 
 	// A fence after the apply sees every sequence stored.
-	m2, inc2 := dedupMachine(t, MachineVersionPublishDedup)
+	m2, inc2 := dedupMachine(t)
 	require.NoError(t, applyTagged(t, m2, inc2, tagOf(1, 1, 100), 4).Err())
 	after := fenceOf(t, m2, fenceTag(1, 1, 100, 4))
 	require.NoError(t, after.Err())
@@ -194,7 +191,7 @@ func TestFenceReportsStoredAndBlocksLateCopy(t *testing.T) {
 	require.Equal(t, after, fenceOf(t, m2, fenceTag(1, 1, 100, 4)))
 
 	// A fence over a partly applied attempt reports the prefix and blocks the rest.
-	m3, inc3 := dedupMachine(t, MachineVersionPublishDedup)
+	m3, inc3 := dedupMachine(t)
 	require.NoError(t, applyTagged(t, m3, inc3, tagOf(1, 1, 100), 3).Err())
 	partial := fenceOf(t, m3, fenceTag(1, 1, 100, 5))
 	require.EqualValues(t, 0b00111, partial.Stored)
@@ -209,13 +206,13 @@ func TestFenceReportsStoredAndBlocksLateCopy(t *testing.T) {
 }
 
 func TestFenceAbsentRecordRespectsHorizon(t *testing.T) {
-	m, _ := dedupMachine(t, MachineVersionPublishDedup)
+	m, _ := dedupMachine(t)
 	m.state.DedupHorizon = 100
-	before := stateImage(t, m)
+	before := mustSnapshot(t, m)
 	for _, ms := range []int64{100, 99, 0, -5} {
 		reply := fenceOf(t, m, fenceTag(1, 1, ms, 2))
 		require.ErrorIs(t, reply.Err(), ErrStaleSequence, "T %d", ms)
-		require.Equal(t, before, stateImage(t, m), "an unknown answer changes nothing (T %d)", ms)
+		require.Equal(t, before, mustSnapshot(t, m), "an unknown answer changes nothing (T %d)", ms)
 	}
 	reply := fenceOf(t, m, fenceTag(1, 1, 101, 2))
 	require.NoError(t, reply.Err())
@@ -230,9 +227,8 @@ func TestFenceAbsentRecordRespectsHorizon(t *testing.T) {
 // A record vouches for the sequences it never marked only above the horizon it
 // was created at, and that horizon stays fixed while DedupHorizon moves on.
 func TestFenceRecordHorizon(t *testing.T) {
-	m, inc := dedupMachine(t, MachineVersionCrossLend)
-	require.NoError(t, applyTagged(t, m, inc, tagOf(9, 1, 200), 1).Err())
-	toVersion(t, m, MachineVersionPublishDedup)
+	m, inc := dedupMachine(t)
+	m.state.DedupHorizon = 200 // what an untracked publish or an expired record leaves behind
 	require.NoError(t, applyTagged(t, m, inc, tagOf(1, 1, 150), 2).Err())
 	require.EqualValues(t, 200, m.state.enqueuers[eid(1)].Horizon, "a publish creates the record at the horizon")
 
@@ -244,10 +240,10 @@ func TestFenceRecordHorizon(t *testing.T) {
 	require.Zero(t, later.Stored)
 	require.Equal(t, later, fenceOf(t, m, fenceTag(1, 3, 201, 2)), "a replayed fence gives the same answer")
 
-	before := stateImage(t, m)
+	before := mustSnapshot(t, m)
 	for _, tag := range []PublishTag{fenceTag(1, 5, 200, 1), fenceTag(1, 5, 120, 3), fenceTag(1, 6, 150, 1)} {
 		require.ErrorIs(t, fenceOf(t, m, tag).Err(), ErrStaleSequence, "%+v: an unmarked sequence at or below the record's horizon", tag)
-		require.Equal(t, before, stateImage(t, m), "an unknown answer changes nothing (%+v)", tag)
+		require.Equal(t, before, mustSnapshot(t, m), "an unknown answer changes nothing (%+v)", tag)
 	}
 	require.NoError(t, applyTagged(t, m, inc, tagOf(1, 5, 120), 1).Err(), "the unknown answer fenced nothing")
 	require.Contains(t, bodies(m), "m5")
@@ -258,7 +254,7 @@ func TestFenceRecordHorizon(t *testing.T) {
 	require.ErrorIs(t, fenceOf(t, m, fenceTag(2, 5, 200, 1)).Err(), ErrStaleSequence)
 
 	// DedupHorizon rising later does not reach a record created below it.
-	m2, inc2 := dedupMachine(t, MachineVersionPublishDedup)
+	m2, inc2 := dedupMachine(t)
 	require.NoError(t, applyTagged(t, m2, inc2, tagOf(1, 1, 100), 1).Err())
 	require.NoError(t, fenceOf(t, m2, fenceTag(3, 1, 10_000, 1)).Err())
 	for range enqueuerTTLTicks - 1 {
@@ -274,7 +270,7 @@ func TestFenceRecordHorizon(t *testing.T) {
 	require.Zero(t, m2.state.enqueuers[eid(1)].Horizon)
 
 	// The record's horizon survives a snapshot.
-	state, refs, _ := capture(t, m)
+	state, refs := capture(t, m)
 	restored := &Machine{}
 	require.NoError(t, restored.RestoreRefs(state, refs, nil))
 	require.Equal(t, m.state.enqueuers, restored.state.enqueuers)
@@ -282,43 +278,47 @@ func TestFenceRecordHorizon(t *testing.T) {
 }
 
 func TestDedupWindowStaleAndFloor(t *testing.T) {
-	m, inc := dedupMachine(t, MachineVersionPublishDedup)
+	m, inc := dedupMachine(t)
 	require.NoError(t, applyTagged(t, m, inc, tagOf(1, 10, 1), 1).Err())
 	below := applyTagged(t, m, inc, tagOf(1, 9, 1), 1)
 	require.ErrorIs(t, below.Err(), ErrStaleSequence, "below the floor")
 	require.Len(t, bodies(m), 1)
 
-	m2, inc2 := dedupMachine(t, MachineVersionPublishDedup)
-	require.NoError(t, applyTagged(t, m2, inc2, tagOf(1, 1, 1), 64).Err())
-	require.NoError(t, applyTagged(t, m2, inc2, tagOf(1, 65, 1), 64).Err())
+	m2, inc2 := dedupMachine(t)
+	for seq := uint64(1); seq <= dedupWindow; seq += 64 {
+		require.NoError(t, applyTagged(t, m2, inc2, tagOf(1, seq, 1), 64).Err())
+	}
 	e := m2.state.enqueuers[eid(1)]
-	require.EqualValues(t, 128, e.High)
-	require.Equal(t, seqStored, e.classify(1, dedupWindowV4), "127 behind High is still in the window")
-	require.NoError(t, applyTagged(t, m2, inc2, tagOf(1, 129, 1), 1).Err())
-	require.Equal(t, seqStale, classifyAt(m2, 1, 1), "128 behind High is stale")
+	require.EqualValues(t, dedupWindow, e.High)
+	require.Equal(t, seqStored, e.classify(1, dedupWindow), "1023 behind High is still in the window")
+	require.NoError(t, applyTagged(t, m2, inc2, tagOf(1, dedupWindow+1, 1), 1).Err())
+	require.Equal(t, seqStale, classifyAt(m2, 1, 1), "1024 behind High is stale")
 	stale := applyTagged(t, m2, inc2, tagOf(1, 1, 1), 2)
 	require.ErrorIs(t, stale.Err(), ErrStaleSequence)
 	require.Zero(t, stale.Count)
-	require.Len(t, bodies(m2), 129)
+	require.Len(t, bodies(m2), dedupWindow+1)
 	fence := fenceOf(t, m2, fenceTag(1, 1, 1, 2))
 	require.ErrorIs(t, fence.Err(), ErrStaleSequence, "a fence over a stale sequence changes nothing")
 
-	m3, inc3 := dedupMachine(t, MachineVersionPublishDedup)
+	m3, inc3 := dedupMachine(t)
 	require.NoError(t, applyTagged(t, m3, inc3, tagOf(1, 5, 1), 1).Err())
-	require.NoError(t, applyTagged(t, m3, inc3, tagOf(1, 200, 1), 1).Err())
+	const jump = 5 + dedupWindow + 72
+	require.NoError(t, applyTagged(t, m3, inc3, tagOf(1, jump, 1), 1).Err())
 	jumped := m3.state.enqueuers[eid(1)]
-	require.EqualValues(t, 200, jumped.High)
-	require.Equal(t, [dedupWords]uint64{1}, jumped.Seen, "a jump of 128 or more clears the bitmaps")
+	require.EqualValues(t, jump, jumped.High)
+	require.Equal(t, [dedupWords]uint64{1}, jumped.Seen, "a jump of dedupWindow or more clears the bitmaps")
 	require.Equal(t, jumped.Seen, jumped.Stored)
-	require.Equal(t, seqStale, jumped.classify(5, dedupWindowV4))
-	require.Equal(t, seqOpen, jumped.classify(199, dedupWindowV4), "an unseen sequence inside the window stays open")
-	require.NoError(t, applyTagged(t, m3, inc3, tagOf(1, 199, 1), 1).Err(), "an open sequence can still be stored")
-	require.Equal(t, seqStored, classifyAt(m3, 1, 199))
+	require.Equal(t, seqStale, jumped.classify(5, dedupWindow))
+	require.Equal(t, seqOpen, jumped.classify(jump-1, dedupWindow), "an unseen sequence inside the window stays open")
+	require.NoError(t, applyTagged(t, m3, inc3, tagOf(1, jump-1, 1), 1).Err(), "an open sequence can still be stored")
+	require.Equal(t, seqStored, classifyAt(m3, 1, jump-1))
 }
 
 func TestEnqueuerWindowMatchesModel(t *testing.T) {
 	type mark struct{ seen, stored bool }
-	for _, window := range []uint64{dedupWindowV4, dedupWindow} {
+	// A window of two words covers the bitmap shifts at another word count than production.
+	const narrowWindow = 128
+	for _, window := range []uint64{narrowWindow, dedupWindow} {
 		rng := rand.New(rand.NewPCG(7, 11+window))
 		for run := range 300 {
 			floor := 1 + rng.Uint64N(2000)
@@ -379,7 +379,7 @@ func TestEnqueuerWindowMatchesModel(t *testing.T) {
 }
 
 func TestEnqueuerCapGoesUntracked(t *testing.T) {
-	m, inc := dedupMachine(t, MachineVersionPublishDedup)
+	m, inc := dedupMachine(t)
 	for i := range uint64(maxEnqueuers) {
 		require.NoError(t, applyTagged(t, m, inc, tagOf(i, 1, 10), 1).Err())
 	}
@@ -411,7 +411,7 @@ func TestEnqueuerCapGoesUntracked(t *testing.T) {
 }
 
 func TestExpireSessionsSweepsEnqueuers(t *testing.T) {
-	m, _ := dedupMachine(t, MachineVersionPublishDedup)
+	m, _ := dedupMachine(t)
 	require.NoError(t, fenceOf(t, m, fenceTag(1, 1, 500, 2)).Err())
 	for tick := 1; tick < enqueuerTTLTicks; tick++ {
 		expireTick(t, m, int64(tick))
@@ -426,7 +426,7 @@ func TestExpireSessionsSweepsEnqueuers(t *testing.T) {
 	require.NoError(t, fenceOf(t, m, fenceTag(1, 1, 501, 2)).Err())
 
 	// Use refreshes the record, and the horizon is the maximum over what is dropped.
-	m2, _ := dedupMachine(t, MachineVersionPublishDedup)
+	m2, _ := dedupMachine(t)
 	require.NoError(t, fenceOf(t, m2, fenceTag(1, 1, 100, 1)).Err())
 	require.NoError(t, fenceOf(t, m2, fenceTag(2, 1, 900, 1)).Err())
 	require.NoError(t, fenceOf(t, m2, fenceTag(3, 1, 300, 1)).Err())
@@ -449,7 +449,7 @@ func TestExpireSessionsSweepsEnqueuers(t *testing.T) {
 	require.EqualValues(t, 900, m2.state.DedupHorizon, "300 and 301 are below 900")
 
 	// Ticks ignore the Deadline: a backwards or far-future clock changes nothing.
-	m3, _ := dedupMachine(t, MachineVersionPublishDedup)
+	m3, _ := dedupMachine(t)
 	require.NoError(t, fenceOf(t, m3, fenceTag(1, 1, 5, 1)).Err())
 	for i := range enqueuerTTLTicks - 1 {
 		expireTick(t, m3, []int64{math.MaxInt64, 1, math.MaxInt64 / 2}[i%3])
@@ -458,7 +458,7 @@ func TestExpireSessionsSweepsEnqueuers(t *testing.T) {
 
 	// At 3/4 of the cap the TTL drops to 36 ticks.
 	pressured := func(records int) *Machine {
-		m, _ := dedupMachine(t, MachineVersionPublishDedup)
+		m, _ := dedupMachine(t)
 		for i := range uint64(records) {
 			require.NoError(t, fenceOf(t, m, fenceTag(i, 1, 10, 1)).Err())
 		}
@@ -477,21 +477,10 @@ func TestExpireSessionsSweepsEnqueuers(t *testing.T) {
 		expireTick(t, cool, 1)
 	}
 	require.Len(t, cool.state.enqueuers, pressuredEnqueuers-1, "one record short of 3/4 keeps 48 ticks")
-
-	// Below version 4 a tick is not counted and nothing is kept: V3 bytes do not change.
-	for _, version := range []uint8{0, MachineVersionIndexed, MachineVersionRefMove, MachineVersionCrossLend} {
-		m, _ := dedupMachine(t, version)
-		before := stateImage(t, m)
-		for range 30 {
-			expireTick(t, m, 5)
-		}
-		require.Zero(t, m.state.DedupTick, "version %d", version)
-		require.Equal(t, before, stateImage(t, m), "version %d", version)
-	}
 }
 
 func TestLateCopyAfterClockJumpStaysDeduped(t *testing.T) {
-	m, inc := dedupMachine(t, MachineVersionPublishDedup)
+	m, inc := dedupMachine(t)
 	require.NoError(t, fenceOf(t, m, fenceTag(1, 1, 100, 4)).Err())
 	const hour = int64(3600e9)
 	expireTick(t, m, 1_000_000_000_000_000_000+hour)
@@ -519,7 +508,7 @@ func TestEnqueuerTTLOutlivesLateCopyAtFastestTickRate(t *testing.T) {
 	for nodes := 1; nodes <= 4; nodes++ {
 		step := interval / float64(nodes)
 		for _, records := range []int{1, pressuredEnqueuers} {
-			m, _ := dedupMachine(t, MachineVersionPublishDedup)
+			m, _ := dedupMachine(t)
 			for i := range uint64(records) {
 				require.NoError(t, fenceOf(t, m, fenceTag(i, 1, 10, 1)).Err())
 			}
@@ -537,74 +526,14 @@ func TestEnqueuerTTLOutlivesLateCopyAtFastestTickRate(t *testing.T) {
 	}
 }
 
-func TestTaggedBelowVersion4Untracked(t *testing.T) {
-	for _, version := range []uint8{0, MachineVersionIndexed, MachineVersionRefMove, MachineVersionCrossLend} {
-		tagged, inc := dedupMachine(t, version)
-		plain, plainInc := dedupMachine(t, version)
-		batch := taggedCommand(t, inc, tagOf(1, 1, 400), 3)
-		require.NoError(t, mustDecode(t, tagged.Apply(batch)).Err())
-		require.NoError(t, mustDecode(t, tagged.Apply(batch)).Err(), "untracked: a resend stores again")
-		single := taggedCommand(t, inc, tagOf(2, 1, 300), 1)
-		require.NoError(t, mustDecode(t, tagged.Apply(single)).Err())
-		for range 2 {
-			data, err := EncodePublishBatchRecords(queueName, plainInc, dedupRecords(1, 3))
-			require.NoError(t, err)
-			require.NoError(t, mustDecode(t, plain.Apply(data)).Err())
-		}
-		data, err := EncodePublishCommand(queueName, plainInc, dedupRecords(1, 1)[0])
-		require.NoError(t, err)
-		require.NoError(t, mustDecode(t, plain.Apply(data)).Err())
-
-		require.Len(t, bodies(tagged), 7, "version %d", version)
-		require.Empty(t, tagged.state.enqueuers)
-		require.EqualValues(t, 400, tagged.state.DedupHorizon, "the horizon takes the largest T (version %d)", version)
-		require.Zero(t, plain.state.DedupHorizon)
-		tagged.state.DedupHorizon = 0
-		require.Equal(t, stateImage(t, plain), stateImage(t, tagged), "tagged equals untagged apart from the horizon (version %d)", version)
-
-		before := stateImage(t, plain)
-		require.ErrorIs(t, fenceOf(t, plain, fenceTag(1, 1, 5, 1)).Err(), ErrInvalidCommand, "version %d", version)
-		require.Equal(t, before, stateImage(t, plain))
-		for _, name := range []string{"DedupTick", "DedupHorizon", "Enqueuers", "CopyKeys"} {
-			require.NotContains(t, string(stateImage(t, plain)), name, "an untagged state encodes no %s (version %d)", name, version)
-		}
-	}
-}
-
-func TestUpgradeMachineReachesVersionFourFromEveryVersion(t *testing.T) {
-	data, err := EncodeUpgradeMachine(MachineVersionPublishDedup)
-	require.NoError(t, err)
-	for _, from := range []uint8{0, MachineVersionIndexed, MachineVersionRefMove, MachineVersionCrossLend, MachineVersionPublishDedup} {
-		m := &Machine{}
-		m.state.Version = from
-		require.NoError(t, mustDecode(t, m.Apply(data)).Err(), "from %d", from)
-		require.EqualValues(t, MachineVersionPublishDedup, m.MachineVersion(), "from %d", from)
-	}
-	m := &Machine{}
-	m.state.Version = MachineVersionPublishDedup
-	lower, err := EncodeUpgradeMachine(MachineVersionCrossLend)
-	require.NoError(t, err)
-	require.NoError(t, mustDecode(t, m.Apply(lower)).Err())
-	require.EqualValues(t, MachineVersionPublishDedup, m.MachineVersion(), "an older upgrade never lowers version 4")
-}
-
-// The upgrade window: a publish applied untracked at version 3 is later fenced at version 4.
-func TestFenceAfterUpgradeSeesUntrackedPublishAsUnknown(t *testing.T) {
-	m, inc := dedupMachine(t, MachineVersionCrossLend)
-	require.NoError(t, applyTagged(t, m, inc, tagOf(1, 1, 250), 3).Err())
-	toVersion(t, m, MachineVersionPublishDedup)
-	require.ErrorIs(t, fenceOf(t, m, fenceTag(1, 1, 250, 3)).Err(), ErrStaleSequence)
-	require.NoError(t, fenceOf(t, m, fenceTag(1, 1, 251, 3)).Err(), "a later attempt is unaffected")
-}
-
 func TestUntaggedEncodersByteIdentical(t *testing.T) {
-	// Golden bytes of the four existing encoders, captured from the original encoders.
+	// Golden bytes of the untagged encoders: prefix 05 kind flags metaLen bodyLen, then a msgp map of q (queue) and i (incarnation).
 	golden := map[string]string{
-		"single":      "0100000031000000087b224b696e64223a392c225175657565223a222f696e746567726174696f6e222c22496e6361726e6174696f6e223a377d70726568656c6c6f",
-		"batch":       "01000000320000001c7b224b696e64223a31362c225175657565223a222f696e746567726174696f6e222c22496e6361726e6174696f6e223a377d0000000870726568656c6c6f00000005776f726c6400000003703221",
-		"zero":        "0100000021000000017b224b696e64223a392c225175657565223a222f696e746567726174696f6e227d78",
-		"ownedSingle": "0100000031000000087b224b696e64223a392c225175657565223a222f696e746567726174696f6e222c22496e6361726e6174696f6e223a377d70726568656c6c6f",
-		"ownedBatch":  "01000000320000001c7b224b696e64223a31362c225175657565223a222f696e746567726174696f6e222c22496e6361726e6174696f6e223a377d0000000870726568656c6c6f00000005776f726c6400000003703221",
+		"single":      "050900000000130000000882a171ac2f696e746567726174696f6ea1690770726568656c6c6f",
+		"batch":       "051000000000130000001c82a171ac2f696e746567726174696f6ea169070000000870726568656c6c6f00000005776f726c6400000003703221",
+		"zero":        "050900000000100000000181a171ac2f696e746567726174696f6e78",
+		"ownedSingle": "050900000000130000000882a171ac2f696e746567726174696f6ea1690770726568656c6c6f",
+		"ownedBatch":  "051000000000130000001c82a171ac2f696e746567726174696f6ea169070000000870726568656c6c6f00000005776f726c6400000003703221",
 	}
 	record := PublishRecord{Prefix: []byte("pre"), Body: []byte("hello")}
 	records := []PublishRecord{record, {Body: []byte("world")}, {Prefix: []byte("p2"), Body: []byte("!")}}
@@ -631,12 +560,16 @@ func TestUntaggedEncodersByteIdentical(t *testing.T) {
 	tag := PublishTag{ID: EnqueuerID{3, 4}, Seq: 5, T: 6}
 	tagged, err := EncodeTaggedPublishCommand(queueName, 7, record, tag)
 	require.NoError(t, err)
-	require.True(t, bytes.HasPrefix(tagged[framePrefix:], []byte(`{"Kind":9,`)))
-	require.Contains(t, string(tagged), `,"PT":{"I":[3,4],"S":5,"T":6}}`)
+	require.EqualValues(t, PublishMessage, tagged[1], "a tagged command keeps its kind byte")
+	taggedCommand, err := DecodeCommand(tagged)
+	require.NoError(t, err)
+	require.Equal(t, tag, taggedCommand.PublisherTag())
 	taggedBatch, err := EncodeTaggedPublishBatchRecords(queueName, 7, records, tag)
 	require.NoError(t, err)
-	require.True(t, bytes.HasPrefix(taggedBatch[framePrefix:], []byte(`{"Kind":16,`)))
-	require.Contains(t, string(taggedBatch), `"PT":{"I":[3,4],"S":5,"T":6}}`)
+	require.EqualValues(t, PublishBatch, taggedBatch[1])
+	taggedBatchCommand, err := DecodeCommand(taggedBatch)
+	require.NoError(t, err)
+	require.Equal(t, tag, taggedBatchCommand.PublisherTag())
 	ownedTagged, err := EncodeOwnedTaggedPublishCommand(queueName, 7, record, tag)
 	require.NoError(t, err)
 	require.Equal(t, tagged, ownedTagged.Command())
@@ -645,7 +578,7 @@ func TestUntaggedEncodersByteIdentical(t *testing.T) {
 	require.Equal(t, taggedBatch, ownedTaggedBatch.Command())
 	fence, err := EncodeFencePublishes(queueName, PublishTag{ID: EnqueuerID{3, 4}, Seq: 5, T: 6, N: 2})
 	require.NoError(t, err)
-	require.Equal(t, `{"Kind":28,"Queue":"/integration","PT":{"I":[3,4],"S":5,"T":6,"N":2}}`, string(fence[framePrefix:]))
+	require.EqualValues(t, FencePublishes, fence[1])
 	decoded, err := DecodeCommand(fence)
 	require.NoError(t, err)
 	require.Equal(t, PublishTag{ID: EnqueuerID{3, 4}, Seq: 5, T: 6, N: 2}, decoded.PublisherTag())
@@ -696,7 +629,6 @@ func TestValidCommandPayloadTagRules(t *testing.T) {
 		"batch overflow":         {Kind: PublishBatch, Queue: queueName, Body: three, CommandDedup: &CommandDedup{Publisher: PublishTag{ID: tag.ID, Seq: math.MaxUint64 - 1}}},
 		"fence with a body":      {Kind: FencePublishes, Queue: queueName, Body: body, CommandDedup: &CommandDedup{Publisher: fenceFor(1)}},
 		"fence incarnation":      {Kind: FencePublishes, Queue: queueName, Incarnation: 1, CommandDedup: &CommandDedup{Publisher: fenceFor(1)}},
-		"fence version":          {Kind: FencePublishes, Queue: queueName, MachineVersion: 1, CommandDedup: &CommandDedup{Publisher: fenceFor(1)}},
 		"fence copy source":      {Kind: FencePublishes, Queue: queueName, CommandDedup: &CommandDedup{CopySource: 1, Publisher: fenceFor(1)}},
 		"fence move":             {Kind: FencePublishes, Queue: queueName, DeadLetterMove: 1, CommandDedup: &CommandDedup{Publisher: fenceFor(1)}},
 		"fence updates":          {Kind: FencePublishes, Queue: queueName, DeadLetterUpdates: &[]DeadLetterUpdate{{ID: 1, Authorize: "a"}}, CommandDedup: &CommandDedup{Publisher: fenceFor(1)}},
@@ -706,7 +638,6 @@ func TestValidCommandPayloadTagRules(t *testing.T) {
 		"copy source on publish": {Kind: PublishMessage, Queue: queueName, Body: body, CommandDedup: &CommandDedup{CopySource: 1}},
 		"copy source on batch":   {Kind: PublishBatch, Queue: queueName, Body: two, CommandDedup: &CommandDedup{CopySource: 1}},
 		"copy source on update":  {Kind: UpdateDeadLetterBatch, DeadLetterUpdates: &[]DeadLetterUpdate{{ID: 1, Authorize: "a"}}, CommandDedup: &CommandDedup{CopySource: 1}},
-		"copy source on upgrade": {Kind: UpgradeMachine, MachineVersion: 1, CommandDedup: &CommandDedup{CopySource: 1}},
 	} {
 		require.False(t, valid(c), name)
 	}
@@ -714,7 +645,7 @@ func TestValidCommandPayloadTagRules(t *testing.T) {
 	require.True(t, valid(QueueCommand{Kind: FencePublishes, Queue: queueName, CommandDedup: &CommandDedup{Publisher: PublishTag{ID: tag.ID, Seq: math.MaxUint64 - 1, N: 2}}}))
 	require.True(t, valid(QueueCommand{Kind: PublishMessage, Queue: queueName, Body: body, CommandDedup: &CommandDedup{Publisher: PublishTag{ID: tag.ID, Seq: math.MaxUint64}}}))
 
-	// A tag is refused on every other kind, including kinds 24-27 that return early.
+	// A tag is refused on every other kind, including kinds 25-27 that return early.
 	record := PublishRecord{Body: body}
 	deadLetter, err := EncodeDeadLetterPublish(queueName, 1, 0, record)
 	require.NoError(t, err)
@@ -726,11 +657,9 @@ func TestValidCommandPayloadTagRules(t *testing.T) {
 	require.NoError(t, err)
 	clearRelease, err := EncodeClearBorrowReleases([]BorrowRelease{{Custodian: 1, DeadLetter: 1, Queue: queueName}})
 	require.NoError(t, err)
-	upgradeCommand, err := EncodeUpgradeMachine(MachineVersionIndexed)
-	require.NoError(t, err)
 	plan := []DeadLetterUpdate{{ID: 1, Completed: "dlx"}}
 	others := map[QueueCommandKind][]byte{PublishDeadLetter: deadLetter, PublishDeadLetterBatch: deadLetterBatch, MoveDeadLetterRefs: refMove,
-		PublishBorrowedDeadLetters: borrowed, ClearBorrowReleases: clearRelease, UpgradeMachine: upgradeCommand}
+		PublishBorrowedDeadLetters: borrowed, ClearBorrowReleases: clearRelease}
 	for kind, data := range others {
 		c, err := DecodeCommand(data)
 		require.NoError(t, err, "kind %d", kind)
@@ -765,18 +694,18 @@ func TestValidCommandPayloadTagRules(t *testing.T) {
 	}
 
 	// The same rules hold on the decoding side, where the machine reads them.
-	require.ErrorIs(t, mustDecode(t, (&Machine{}).Apply(mustTagFrame(t, `{"Kind":9,"Queue":"/integration","PT":{"I":[1,2],"S":0,"T":1}}`))).Err(), ErrInvalidCommand)
-	require.ErrorIs(t, mustDecode(t, (&Machine{}).Apply(mustTagFrame(t, `{"Kind":28,"Queue":"/integration","PT":{"I":[1,2],"S":1,"T":1,"N":300}}`))).Err(), ErrInvalidCommand)
-	require.ErrorIs(t, mustDecode(t, (&Machine{}).Apply(mustTagFrame(t, `{"Kind":28,"Queue":"/integration","PT":{"I":[1,2],"S":1,"T":1,"N":2},"CopyOf":4}`))).Err(), ErrInvalidCommand)
-}
-
-func mustTagFrame(t *testing.T, header string) []byte {
-	t.Helper()
-	return rawFrame(header, nil)
+	forged := func(c QueueCommand) []byte { return mustCommandFrameBody(t, c, nil) }
+	id := EnqueuerID{1, 2}
+	require.ErrorIs(t, mustDecode(t, (&Machine{}).Apply(forged(QueueCommand{Kind: PublishMessage, Queue: queueName,
+		CommandDedup: &CommandDedup{Publisher: PublishTag{ID: id, Seq: 0, T: 1}}}))).Err(), ErrInvalidCommand)
+	require.ErrorIs(t, mustDecode(t, (&Machine{}).Apply(forged(QueueCommand{Kind: FencePublishes, Queue: queueName,
+		CommandDedup: &CommandDedup{Publisher: PublishTag{ID: id, Seq: 1, T: 1, N: MaxFencePublishes + 1}}}))).Err(), ErrInvalidCommand)
+	require.ErrorIs(t, mustDecode(t, (&Machine{}).Apply(forged(QueueCommand{Kind: FencePublishes, Queue: queueName,
+		CommandDedup: &CommandDedup{Publisher: PublishTag{ID: id, Seq: 1, T: 1, N: 2}, CopySource: 4}}))).Err(), ErrInvalidCommand)
 }
 
 func TestDedupStateSizes(t *testing.T) {
 	require.EqualValues(t, 64, unsafe.Sizeof(messageState{}))
 	require.EqualValues(t, 296, unsafe.Sizeof(enqueuerState{}), "two 1024-bit bitmaps and five words: the original design said 280, which two 128-byte bitmaps alone leave no room for")
-	require.LessOrEqual(t, unsafe.Sizeof(journalBody{}), uintptr(136))
+	require.LessOrEqual(t, unsafe.Sizeof(journalBody{}), uintptr(144), "136 and 144 bytes are one malloc size class")
 }

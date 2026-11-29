@@ -121,7 +121,6 @@ func TestColdClaimReplyReadsJournalOnceOffLock(t *testing.T) {
 	config := coldClaimConfig(node)
 	r := &coldClaimRig{t: t, ctx: ctx, node: node, group: openRefGroup(t, node, config)}
 
-	r.propose(clusterqueue.QueueCommand{Kind: clusterqueue.UpgradeMachine, MachineVersion: clusterqueue.MachineVersionPublishDedup})
 	a, b := r.declare("a"), r.declare("b")
 	for range coldClaimFillerBatches {
 		r.publish("a", a, clusterqueue.MaxPublishBatchMessages)

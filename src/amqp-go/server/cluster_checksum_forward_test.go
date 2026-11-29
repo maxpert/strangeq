@@ -21,10 +21,14 @@ type clusterCRCResolver interface {
 type clusterCRCProofSource struct {
 	*bytes.Reader
 	command []byte
+	start   int64
 	spans   []clusterproposal.BodyChecksum
 	hits    int
 }
 
+func (s *clusterCRCProofSource) JournalSpan() (int64, int64, int64) {
+	return s.start, s.start + int64(len(s.command)), s.start
+}
 func (s *clusterCRCProofSource) ColdJournalSource() io.ReaderAt { return s.Reader }
 func (s *clusterCRCProofSource) JournalBodyCRC32C(offset int64, body []byte) (uint32, bool) {
 	if offset < 0 || len(body) == 0 || offset >= int64(len(s.command)) || len(body) > len(s.command)-int(offset) || &body[0] != &s.command[int(offset)] {
@@ -45,7 +49,7 @@ func TestClusterMachineForwardsChecksumResolverAndUsesItOnPublish(t *testing.T) 
 			cache := clusterqueue.NewHotPayloadCache()
 			machine := NewClusterHotPayloadMachine(cache)
 			if assignment {
-				machine = NewClusterHotPayloadAssignmentMachine(cache)
+				machine = NewClusterHotPayloadMachine(cache)
 			}
 			defer machine.ReleaseJournalSources()
 			resolver, ok := any(machine).(clusterCRCResolver)
@@ -61,12 +65,14 @@ func TestClusterMachineForwardsChecksumResolverAndUsesItOnPublish(t *testing.T) 
 			require.NoError(t, err)
 			batch, err := clusterqueue.EncodePublishBatchRecords("crc-wrapper", declared.Queue.Incarnation, []clusterqueue.PublishRecord{{Body: first}, {Body: second}})
 			require.NoError(t, err)
+			var journalEnd int64
 			for _, wire := range [][]byte{single, batch} {
 				ranges := resolver.JournalBodyCRCRanges(wire)
 				require.NotEmpty(t, ranges)
 				want := machine.queues.JournalBodyCRCRanges(wire)
 				require.Equal(t, want, ranges, "wrapper must preserve canonical offsets and sizes")
-				source := &clusterCRCProofSource{Reader: bytes.NewReader(bytes.Clone(wire)), command: wire}
+				source := &clusterCRCProofSource{Reader: bytes.NewReader(bytes.Clone(wire)), command: wire, start: journalEnd}
+				journalEnd += int64(len(wire))
 				table := crc32.MakeTable(crc32.Castagnoli)
 				for _, span := range ranges {
 					body := wire[int(span.Offset):int(span.Offset+span.Length)]
@@ -88,7 +94,7 @@ func TestClusterMachineForwardsChecksumResolverAndUsesItOnPublish(t *testing.T) 
 			require.Nil(t, resolver.JournalBodyCRCRanges(tiny))
 			require.Nil(t, resolver.JournalBodyCRCRanges([]byte{exchangePrefix}))
 			// The cold source retained by each message must remain independently usable.
-			_, err = machine.Snapshot()
+			_, _, err = machine.CaptureRefSnapshot()()
 			require.NoError(t, err)
 		})
 	}

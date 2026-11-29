@@ -48,7 +48,7 @@ func newBorrowSnapshotBase(t *testing.T) *borrowSnapshotBase {
 	b := &borrowSnapshotBase{m: f.m, j: j}
 	b.envs = [][]byte{f.env(borrowQueue, 1), f.env(borrowQueue, 2)}
 	require.EqualValues(t, 3, f.borrow(borrowQueue, b.envs...).DeadLetterApplied)
-	b.state, b.refs, _ = capture(t, f.m)
+	b.state, b.refs = capture(t, f.m)
 	require.Len(t, b.refs, 1)
 
 	// The cold queue sorts first, its message has ID 1, and so does the first
@@ -70,12 +70,12 @@ func (b *borrowSnapshotBase) restore(t *testing.T, blob []byte, refs []clusterpr
 	target := newBorrowFix(t)
 	target.declare(coldQueue, false)
 	target.borrow(coldQueue, target.env(coldQueue, 77))
-	before, _, _ := capture(t, target.m)
+	before, _ := capture(t, target.m)
 	jj := &fakeJournal{data: b.j.data}
 	err := target.m.RestoreRefs(blob, refs, jj.retain)
 	if err != nil {
 		require.Zero(t, jj.live(), "a failed restore holds no lease")
-		after, _, _ := capture(t, target.m)
+		after, _ := capture(t, target.m)
 		require.Equal(t, before, after, "a failed restore leaves the machine unchanged")
 		requireBorrowState(t, target.m)
 	}
@@ -122,13 +122,12 @@ func TestRefSnapshotBorrowedRoundTrip(t *testing.T) {
 	require.Len(t, f.m.state.Queues[borrowQueue].Sessions[1].Flights, 1)
 	requireBorrowState(t, f.m)
 
-	state, refs, legacy := capture(t, f.m)
-	require.False(t, legacy)
+	state, refs := capture(t, f.m)
 	require.Len(t, refs, 1)
 	restored := &Machine{}
 	jj := &fakeJournal{data: j.data}
 	require.NoError(t, restored.RestoreRefs(state, refs, jj.retain))
-	again, againRefs, _ := capture(t, restored)
+	again, againRefs := capture(t, restored)
 	require.Equal(t, state, again, "the v3 snapshot round-trips byte for byte")
 	require.Equal(t, refs, againRefs)
 	requireBorrowState(t, restored)
@@ -183,7 +182,7 @@ func TestRefSnapshotBorrowedRoundTrip(t *testing.T) {
 		other.borrow(borrowQueue, other.env(borrowQueue, 501))
 		require.NoError(t, other.m.RestoreRefs(state, refs, (&fakeJournal{data: j.data}).retain))
 		requireBorrowState(t, other.m)
-		again, _, _ := capture(t, other.m)
+		again, _ := capture(t, other.m)
 		require.Equal(t, state, again)
 		other.m.ReleaseJournalSources()
 	})
@@ -192,7 +191,7 @@ func TestRefSnapshotBorrowedRoundTrip(t *testing.T) {
 func TestRefSnapshotWithoutBorrowedStateAddsNothing(t *testing.T) {
 	f := newBorrowFix(t)
 	f.declare(borrowDLQ, false)
-	state, _, _ := capture(t, f.m)
+	state, _ := capture(t, f.m)
 	header, _ := splitPages(t, state)
 	require.NotContains(t, string(header), "BorrowReleases", "the outbox is omitted when empty")
 	require.NotContains(t, string(header), "Borrowed")
@@ -225,25 +224,20 @@ func TestRefSnapshotRejectsBadBorrowed(t *testing.T) {
 		blob []byte
 		want error
 	}{
-		"flag under header version 2": {header(func(h *refSnapshotHeader) { h.State.Version = MachineVersionRefMove }), errInvalidRefSnapshot},
-		"flag under header version 1": {header(func(h *refSnapshotHeader) { h.State.Version = MachineVersionIndexed }), errInvalidRefSnapshot},
-		"unknown flag 1<<6":           {tail(borrowedRecord(0, borrowedFlags|1<<6, b.envs[0]), b.borrowRec[1]), errInvalidRefSnapshot},
-		"not inline":                  {tail(borrowedRecord(0, recBorrowed, b.envs[0]), b.borrowRec[1]), nil},
-		"with a logical size":         {tail(withLogical, b.borrowRec[1]), nil},
-		"with a spliced size":         {tail(splicedInline(0, borrowedFlags|recSpliced, 21, b.envs[0]), b.borrowRec[1]), errInvalidRefSnapshot},
-		"garbage envelope":            {tail(borrowedRecord(0, borrowedFlags, []byte("not an envelope at all")), b.borrowRec[1]), nil},
-		"empty envelope":              {tail(borrowedRecord(0, borrowedFlags, nil), b.borrowRec[1]), nil},
-		"bad trailer":                 {tail(borrowedRecord(0, borrowedFlags, bad), b.borrowRec[1]), nil},
-		"truncated trailer":           {tail(borrowedRecord(0, borrowedFlags, truncated), b.borrowRec[1]), nil},
-		"another queue's envelope":    {tail(borrowedRecord(0, borrowedFlags, env(coldQueue, 1)), b.borrowRec[1]), nil},
-		"duplicate key":               {tail(b.borrowRec[0], borrowedRecord(1, borrowedFlags, b.envs[0])), nil},
+		"header format 7":          {header(func(h *refSnapshotHeader) { h.Format = machineFormat - 1 }), errInvalidRefSnapshot},
+		"unknown flag 1<<6":        {tail(borrowedRecord(0, borrowedFlags|1<<6, b.envs[0]), b.borrowRec[1]), errInvalidRefSnapshot},
+		"not inline":               {tail(borrowedRecord(0, recBorrowed, b.envs[0]), b.borrowRec[1]), nil},
+		"with a logical size":      {tail(withLogical, b.borrowRec[1]), nil},
+		"with a spliced size":      {tail(splicedInline(0, borrowedFlags|recSpliced, 21, b.envs[0]), b.borrowRec[1]), errInvalidRefSnapshot},
+		"garbage envelope":         {tail(borrowedRecord(0, borrowedFlags, []byte("not an envelope at all")), b.borrowRec[1]), nil},
+		"empty envelope":           {tail(borrowedRecord(0, borrowedFlags, nil), b.borrowRec[1]), nil},
+		"bad trailer":              {tail(borrowedRecord(0, borrowedFlags, bad), b.borrowRec[1]), nil},
+		"truncated trailer":        {tail(borrowedRecord(0, borrowedFlags, truncated), b.borrowRec[1]), nil},
+		"another queue's envelope": {tail(borrowedRecord(0, borrowedFlags, env(coldQueue, 1)), b.borrowRec[1]), nil},
+		"duplicate key":            {tail(b.borrowRec[0], borrowedRecord(1, borrowedFlags, b.envs[0])), nil},
 		"live and in the outbox": {header(func(h *refSnapshotHeader) {
 			h.State.BorrowReleases = outboxFor(b.envs[1])
 		}), nil},
-		"outbox under version 2": {header(func(h *refSnapshotHeader) {
-			h.State.Version = MachineVersionRefMove
-			h.State.BorrowReleases = outboxFor(env(borrowQueue, 9))
-		}), errInvalidRefSnapshot},
 		"outbox duplicate": {header(func(h *refSnapshotHeader) {
 			h.State.BorrowReleases = outboxFor(env(borrowQueue, 9), env(borrowQueue, 9))
 		}), nil},
@@ -259,9 +253,6 @@ func TestRefSnapshotRejectsBadBorrowed(t *testing.T) {
 		"outbox name over 255": {header(func(h *refSnapshotHeader) {
 			h.State.BorrowReleases = []BorrowRelease{{Custodian: 1, DeadLetter: 1, Queue: string(bytes.Repeat([]byte{'q'}, 256)), Bytes: 5}}
 		}), nil},
-		"outbox zero bytes": {header(func(h *refSnapshotHeader) {
-			h.State.BorrowReleases = []BorrowRelease{{Custodian: 1, DeadLetter: 1, Queue: borrowQueue}}
-		}), nil},
 		"outbox bytes over the message cap": {header(func(h *refSnapshotHeader) {
 			h.State.BorrowReleases = []BorrowRelease{{Custodian: 1, DeadLetter: 1, Queue: borrowQueue, Bytes: maxMessageBytes + 1}}
 		}), nil},
@@ -271,13 +262,6 @@ func TestRefSnapshotRejectsBadBorrowed(t *testing.T) {
 		"cap: outbox plus live": {header(func(h *refSnapshotHeader) {
 			h.State.BorrowReleases = []BorrowRelease{{Custodian: 1, DeadLetter: 1, Queue: borrowQueue, Bytes: maxSplicedBytes - 10}}
 		}), ErrCapacity},
-		"borrowed message in the header": {header(func(h *refSnapshotHeader) {
-			h.State.DeadLetters = map[uint64]pendingDeadLetter{1: {
-				DeadLetterTransfer: DeadLetterTransfer{ID: 1, Source: borrowQueue, Policy: DeadLetterPolicy{Exchange: "dlx"}, Rejected: 1},
-				Message:            messageState{Borrowed: true},
-			}}
-			h.State.LastDeadLetter, h.DeadLetters = 1, 1
-		}), errInvalidRefSnapshot},
 	} {
 		t.Run(name, func(t *testing.T) {
 			err := b.restore(t, tc.blob, b.refs)
@@ -296,7 +280,7 @@ func TestRefSnapshotBorrowedPendingEntry(t *testing.T) {
 	env := f.env(borrowDLQ, 1)
 	require.EqualValues(t, 1, f.borrow(borrowDLQ, env).DeadLetterApplied)
 	f.settle(borrowDLQ, DropMessage, f.claim(borrowDLQ))
-	state, refs, _ := capture(t, f.m)
+	state, refs := capture(t, f.m)
 	restore := func(blob []byte) error {
 		return (&Machine{}).RestoreRefs(blob, refs, nil)
 	}
@@ -314,38 +298,15 @@ func TestRefSnapshotBorrowedPendingEntry(t *testing.T) {
 	require.Error(t, restore(forgeRefHeader(t, state, func(h *refSnapshotHeader) {
 		h.State.BorrowReleases = []BorrowRelease{releaseOf(env)}
 	})), "live in the dead letter and in the outbox")
-	require.Error(t, restore(forgeRefHeader(t, state, func(h *refSnapshotHeader) {
-		entry := h.State.DeadLetters[1]
-		entry.Message = messageState{Borrowed: true}
-		h.State.DeadLetters[1] = entry
-	})), "the header carries no messages, so a flag there is a second encoding")
 }
 
-// An outbox needs version 3 even when nothing else in the blob is borrowed.
-func TestRefSnapshotOutboxNeedsVersionThree(t *testing.T) {
+func TestRefSnapshotAcceptsAnOutboxOnItsOwn(t *testing.T) {
 	f := newBorrowFix(t)
 	f.declare(borrowDLQ, false)
-	state, refs, _ := capture(t, f.m)
+	state, refs := capture(t, f.m)
 	entry := []BorrowRelease{releaseOf(f.env(borrowDLQ, 1))}
 	withOutbox := forgeRefHeader(t, state, func(h *refSnapshotHeader) { h.State.BorrowReleases = entry })
 	restored := &Machine{}
-	require.NoError(t, restored.RestoreRefs(withOutbox, refs, nil), "version 3 accepts an outbox of its own")
+	require.NoError(t, restored.RestoreRefs(withOutbox, refs, nil), "an outbox needs nothing else in the blob to be borrowed")
 	require.Equal(t, entry, restored.state.BorrowReleases)
-	for _, version := range []uint8{MachineVersionIndexed, MachineVersionRefMove} {
-		blob := forgeRefHeader(t, state, func(h *refSnapshotHeader) {
-			h.State.Version = version
-			h.State.BorrowReleases = entry
-		})
-		require.ErrorIs(t, (&Machine{}).RestoreRefs(blob, refs, nil), errInvalidBorrowSnapshot, "version %d", version)
-	}
-}
-
-// Version 0 state cannot carry a borrowed message, however it is forged.
-func TestRestoreRejectsBorrowedAtVersionZero(t *testing.T) {
-	m := &Machine{}
-	require.NoError(t, apply(t, m, QueueCommand{Kind: DeclareQueue, Queue: queueName}).Err())
-	require.NoError(t, apply(t, m, QueueCommand{Kind: PublishMessage, Queue: queueName, Body: []byte("body")}).Err())
-	require.NoError(t, (&Machine{}).Restore(mustSnapshot(t, m)))
-	m.state.Queues[queueName].Ready[0].Borrowed = true
-	require.Error(t, (&Machine{}).Restore(mustSnapshot(t, m)))
 }

@@ -257,7 +257,6 @@ func (p *refPair) sameState() {
 			return mustEncodeReply(p.t, reply)
 		})
 	}
-	require.Equal(p.t, p.cp.m.state.Version, p.rf.m.state.Version)
 }
 
 func mustEncodeReply(t *testing.T, r QueueResponse) []byte {
@@ -333,23 +332,17 @@ func evictHot(f *spliceFix) {
 // restoreLike replaces f's machine with one restored from its own snapshot.
 func restoreLike(t *testing.T, f *spliceFix) {
 	t.Helper()
-	state, refs, legacy := capture(t, f.m)
-	require.False(t, legacy)
+	state, refs := capture(t, f.m)
 	rj := &fakeJournal{data: f.j.data}
 	var m Machine
 	switch {
-	case f.opts.hot && f.opts.assign:
-		f.cache = NewHotPayloadCache()
-		m = NewHotPayloadAssignmentMachine(f.cache)
 	case f.opts.hot:
 		f.cache = NewHotPayloadCache()
 		m = NewHotPayloadMachine(f.cache)
-	case f.opts.assign:
-		m = NewAssignmentMachine()
 	}
 	require.NoError(t, m.RestoreRefs(state, refs, rj.retain))
 	require.Equal(t, f.m.state.splicedBytes, m.state.splicedBytes, "restore rebuilds splicedBytes")
-	again, _, _ := capture(t, &m)
+	again, _ := capture(t, &m)
 	require.Equal(t, state, again, "the v3 snapshot round-trips byte for byte")
 	f.m, f.j = &m, rj
 }

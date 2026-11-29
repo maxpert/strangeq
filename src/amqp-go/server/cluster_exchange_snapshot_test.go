@@ -21,23 +21,31 @@ func TestClusterExchangeAdmissionKeepsSnapshotWithinLimit(t *testing.T) {
 			break
 		}
 		require.NoError(t, declared.err(name))
-		bound := machine.applyExchange(clusterExchangeCommand{
-			Kind: exchangeBind, Name: name,
-			Binding: clusterBinding{
-				Target: clusterTarget{Queue: controlCharacters, Incarnation: 1},
-				Key:    controlCharacters,
-			},
-		})
-		if bound.Code == "limit" {
+		// msgp writes a control character as one byte, so it takes several maximal
+		// bindings per exchange to reach the byte budget before the count cap.
+		limited := false
+		for key := range 8 {
+			bound := machine.applyExchange(clusterExchangeCommand{
+				Kind: exchangeBind, Name: name,
+				Binding: clusterBinding{
+					Target: clusterTarget{Queue: controlCharacters, Incarnation: 1},
+					Key:    fmt.Sprintf("%s%d", controlCharacters[:254], key),
+				},
+			})
+			if bound.Code == "limit" {
+				limited = true
+				break
+			}
+			require.NoError(t, bound.err(name))
+		}
+		if limited {
 			break
 		}
-		require.NoError(t, bound.err(name))
 	}
 	require.NotEmpty(t, machine.exchanges)
 	require.Less(t, len(machine.exchanges), maxClusterExchanges, "fixture must reach the snapshot byte budget")
 
-	snapshot, err := machine.Snapshot()
-	require.NoError(t, err, "admitted topology must be checkpointable")
+	snapshot := captureShardSnapshot(t, machine)
 	restored := NewClusterMachine()
 	require.NoError(t, restored.Restore(snapshot))
 	require.Equal(t, machine.exchanges, restored.exchanges)

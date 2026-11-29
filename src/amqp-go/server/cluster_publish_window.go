@@ -45,18 +45,8 @@ type clusterOrderedSubmitter interface {
 	SubmitOrdered(ctx context.Context, queue string, data []byte) (wait func(context.Context) ([]byte, error), err error)
 }
 
-// clusterMachineVersion reports the machine version every shard has applied,
-// or 0 if it is not known. The publish window needs version 5 for the
-// predecessor tag, the session window for the session outcome ring.
-type clusterMachineVersion interface {
-	MachineVersion() uint32
-}
-
 // publishWindowLimit is how many batches a connection may keep in flight: 1
-// unless the cluster can submit in order, runs machine version 5 and doesn't
-// commit locally. Version 4
-// has no predecessor tag, so a refusal could let a later batch overtake an
-// earlier one.
+// unless the cluster can submit in order and doesn't commit locally.
 func (b *ClusterBroker) publishWindowLimit() int {
 	if b == nil {
 		return 1
@@ -64,8 +54,7 @@ func (b *ClusterBroker) publishWindowLimit() int {
 	if _, ok := b.cluster.(clusterOrderedSubmitter); !ok {
 		return 1
 	}
-	v, ok := b.cluster.(clusterMachineVersion)
-	if !ok || v.MachineVersion() < clusterqueue.MachineVersionPipelines || b.commitsLocally() {
+	if b.commitsLocally() {
 		return 1
 	}
 	return clusterWindowBatches

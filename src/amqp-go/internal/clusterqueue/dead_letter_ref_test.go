@@ -2,12 +2,12 @@ package clusterqueue
 
 import (
 	"encoding/binary"
-	"encoding/json"
 	"strings"
 	"testing"
 
 	"github.com/maxpert/amqp-go/internal/clusterpayload"
 	"github.com/stretchr/testify/require"
+	"github.com/tinylib/msgp/msgp"
 )
 
 // refPrefix is an n byte envelope header (21 <= n <= 531) of the given kind
@@ -46,7 +46,7 @@ func refFrame(t *testing.T, queue string, incarnation QueueID, body []byte, muta
 	if mutate != nil {
 		mutate(&command)
 	}
-	frame, err := encodeFrameHeader(command, len(body))
+	frame, err := encodeCommandFrameHeader(command, len(body))
 	require.NoError(t, err)
 	return append(frame, body...)
 }
@@ -89,9 +89,10 @@ func TestEncodeDeadLetterRefMovesRoundTrip(t *testing.T) {
 	wire, err := EncodeDeadLetterRefMoves("/q", 7, records)
 	require.NoError(t, err)
 	require.EqualValues(t, 316, records[0].WireBytes())
-	require.Equal(t, byte(frameVersion), wire[0])
-	headerLen := int(binary.BigEndian.Uint32(wire[1:5]))
-	require.Equal(t, `{"Kind":25,"Queue":"/q","Incarnation":7}`, string(wire[framePrefix:framePrefix+headerLen]))
+	require.Equal(t, byte(frameTag), wire[0])
+	require.EqualValues(t, MoveDeadLetterRefs, wire[1])
+	headerLen := int(binary.BigEndian.Uint32(wire[3:7]))
+	require.Equal(t, msgpMap("q", "/q", "i", uint64(7)), wire[framePrefix:framePrefix+headerLen])
 	command, err := DecodeCommand(wire)
 	require.NoError(t, err)
 	require.Equal(t, MoveDeadLetterRefs, command.Kind)
@@ -140,7 +141,7 @@ func TestEncodeDeadLetterRefMovesRejects(t *testing.T) {
 	}
 	wire, err := EncodeDeadLetterRefMoves("/q", 1, []DeadLetterRefRecord{{Move: 1, Skip: 21, Prefix: bigPrefix(MaxDeadLetterRefBatchBytes - 16)}})
 	require.NoError(t, err, "exactly 64 KiB of records fits")
-	require.Len(t, wire, framePrefix+len(`{"Kind":25,"Queue":"/q","Incarnation":1}`)+MaxDeadLetterRefBatchBytes)
+	require.Len(t, wire, framePrefix+len(msgpMap("q", "/q", "i", uint64(1)))+MaxDeadLetterRefBatchBytes)
 	_, err = DecodeCommand(wire)
 	require.NoError(t, err)
 }
@@ -174,22 +175,18 @@ func TestDeadLetterRefMoveRejectsInvalidFrames(t *testing.T) {
 		"session":         refFrame(t, "/q", 1, record, func(c *QueueCommand) { c.Session = 1 }),
 		"owner":           refFrame(t, "/q", 1, record, func(c *QueueCommand) { c.Owner = "o" }),
 		"updates":         refFrame(t, "/q", 1, record, func(c *QueueCommand) { c.DeadLetterUpdates = &[]DeadLetterUpdate{} }),
-		"version":         refFrame(t, "/q", 1, record, func(c *QueueCommand) { c.MachineVersion = 2 }),
 		"spec":            refFrame(t, "/q", 1, record, func(c *QueueCommand) { c.QueueSpec.Durable = true }),
 	} {
 		_, err := DecodeCommand(frame)
 		require.ErrorIs(t, err, ErrInvalidCommand, name)
 		m := &Machine{}
-		m.state.Version = MachineVersionRefMove
 		require.ErrorIs(t, mustDecode(t, m.Apply(frame)).Err(), ErrInvalidCommand, name)
 	}
 	// A packed frame version is never valid for this kind.
 	frame := refFrame(t, "/q", 1, record, nil)
-	for _, version := range []byte{assignmentCommandVersion, packedPublishVersion, smallPackedPublishVersion} {
-		forged := bytesClone(frame)
-		forged[0] = version
-		_, err := DecodeCommand(forged)
-		require.ErrorIs(t, err, ErrInvalidCommand, "frame version %d", version)
+	for _, flags := range []byte{flagAutoAssign, flagPacked, flagSmallPacked} {
+		_, err := DecodeCommand(withFlags(frame, flags))
+		require.ErrorIs(t, err, ErrInvalidCommand, "flags %d", flags)
 	}
 	_, err := DecodeCommand(frame)
 	require.NoError(t, err)
@@ -202,66 +199,6 @@ func setRefSize(prefix []byte, size uint64) {
 }
 
 func bytesClone(b []byte) []byte { return append([]byte(nil), b...) }
-
-func TestDeadLetterRefMoveVersionGate(t *testing.T) {
-	for _, version := range []uint8{0, MachineVersionIndexed} {
-		f, records, ids := refSetup(t, spliceOpts{version0: true}, 2)
-		f.m.state.Version = version
-		moves := []DeadLetterRefRecord{{Move: ids[0], Skip: 21, Prefix: validPrefix(records[0], 60, 1)}}
-		wire, err := EncodeDeadLetterRefMoves(spliceDLQ, f.inc[spliceDLQ], moves)
-		require.NoError(t, err)
-		v3 := stateImage(t, f.m)
-		var v2 []byte
-		if version == 0 {
-			v2 = mustSnapshot(t, f.m)
-		}
-		reply := mustDecode(t, f.applyJournaled(wire))
-		require.ErrorIs(t, reply.Err(), ErrInvalidCommand, "version %d", version)
-		require.Zero(t, reply.Count)
-		require.Empty(t, f.ready(spliceDLQ))
-		require.Len(t, f.m.state.DeadLetters, 2, "both stay pending")
-		if version == 0 {
-			require.Equal(t, v2, mustSnapshot(t, f.m), "v2 bytes unchanged")
-		}
-		require.Equal(t, v3, stateImage(t, f.m), "v3 bytes unchanged")
-		require.Zero(t, f.m.state.splicedBytes)
-	}
-
-	for _, from := range []uint8{0, MachineVersionIndexed} {
-		m := &Machine{}
-		m.state.Version = from
-		upgrade, err := EncodeUpgradeMachine(MachineVersionRefMove)
-		require.NoError(t, err)
-		require.NoError(t, mustDecode(t, m.Apply(upgrade)).Err())
-		require.EqualValues(t, MachineVersionRefMove, m.MachineVersion(), "from %d", from)
-	}
-	_, err := EncodeUpgradeMachine(MachineVersionPushAssignments + 1)
-	require.ErrorIs(t, err, ErrInvalidCommand)
-	forged, err := encodeFrame(struct {
-		Kind           QueueCommandKind
-		MachineVersion uint8
-	}{UpgradeMachine, MachineVersionPushAssignments + 1}, nil)
-	require.NoError(t, err)
-	m := &Machine{}
-	require.ErrorIs(t, mustDecode(t, m.Apply(forged)).Err(), ErrInvalidCommand)
-	require.Zero(t, m.MachineVersion())
-
-	for _, version := range []uint8{MachineVersionIndexed, MachineVersionRefMove} {
-		f, _, _ := refSetup(t, spliceOpts{version0: true}, 1)
-		f.m.state.Version = version
-		encode, _, _ := f.m.CaptureDeadLetterPage(0, 0)
-		wire, err := encode()
-		require.NoError(t, err)
-		page, err := DecodeDeadLetterPage(wire)
-		require.NoError(t, err)
-		require.Equal(t, version == MachineVersionRefMove, page.RefMoves, "version %d", version)
-		var header map[string]any
-		_, err = decodeFrame(wire, &header)
-		require.NoError(t, err)
-		_, present := header["RefMoves"]
-		require.Equal(t, version == MachineVersionRefMove, present, "the flag is omitted unless set")
-	}
-}
 
 func TestDeadLetterRefMoveValidation(t *testing.T) {
 	rec := func(i int) PublishRecord { return rawRecord(4<<10, uint64(200+i)) }
@@ -285,7 +222,7 @@ func TestDeadLetterRefMoveValidation(t *testing.T) {
 			bad(&first)
 			second := good(records, 1)
 			second.Move = ids[1]
-			before := stateImage(t, f.m)
+			before := mustSnapshot(t, f.m)
 			reply := f.moveRefs(spliceDLQ, first, second)
 			require.ErrorIs(t, reply.Err(), ErrInvalidCommand, name)
 			require.EqualValues(t, 1, reply.Count, name)
@@ -293,7 +230,7 @@ func TestDeadLetterRefMoveValidation(t *testing.T) {
 			require.Len(t, f.ready(spliceDLQ), 1, name)
 			require.Contains(t, f.m.state.DeadLetters, ids[0], "%s: the bad record stays pending", name)
 			require.NotContains(t, f.m.state.DeadLetters, ids[1], name)
-			require.NotEqual(t, before, stateImage(t, f.m))
+			require.NotEqual(t, before, mustSnapshot(t, f.m))
 			// Once the record is corrected it applies.
 			fixed := good(records, 0)
 			fixed.Move = ids[0]
@@ -327,7 +264,7 @@ func TestDeadLetterRefMoveValidation(t *testing.T) {
 	t.Run("a missing entry and an unplanned target are applied no-ops", func(t *testing.T) {
 		f, records, ids := refSetup(t, spliceOpts{}, 1)
 		f.declare(spliceDLQ2, false)
-		before := stateImage(t, f.m)
+		before := mustSnapshot(t, f.m)
 		prefix := validPrefix(records[0], 80, 1)
 		reply := f.moveRefs(spliceDLQ, DeadLetterRefRecord{Move: ids[0] + 50, Skip: 21, Prefix: prefix})
 		require.NoError(t, reply.Err())
@@ -336,13 +273,13 @@ func TestDeadLetterRefMoveValidation(t *testing.T) {
 		reply = f.moveRefs(spliceDLQ2, DeadLetterRefRecord{Move: ids[0], Skip: 21, Prefix: prefix})
 		require.NoError(t, reply.Err(), "the entry is not waiting for this target")
 		require.EqualValues(t, 1, reply.DeadLetterApplied)
-		require.Equal(t, before, stateImage(t, f.m))
+		require.Equal(t, before, mustSnapshot(t, f.m))
 		// A replay after completion is the same no-op.
 		require.NoError(t, f.moveRefs(spliceDLQ, DeadLetterRefRecord{Move: ids[0], Skip: 21, Prefix: prefix}).Err())
-		after := stateImage(t, f.m)
+		after := mustSnapshot(t, f.m)
 		replay := f.moveRefs(spliceDLQ, DeadLetterRefRecord{Move: ids[0], Skip: 21, Prefix: prefix})
 		require.EqualValues(t, 1, replay.DeadLetterApplied)
-		require.Equal(t, after, stateImage(t, f.m))
+		require.Equal(t, after, mustSnapshot(t, f.m))
 		require.Len(t, f.ready(spliceDLQ), 1)
 	})
 
@@ -355,7 +292,7 @@ func TestDeadLetterRefMoveValidation(t *testing.T) {
 		id := f.reject(queueName, 1)[0]
 		f.plan(id, spliceDLQ, "/transient")
 		move := DeadLetterRefRecord{Move: id, Skip: 21, Prefix: validPrefix(record, 80, 1)}
-		before := stateImage(t, f.m)
+		before := mustSnapshot(t, f.m)
 		wire, err := EncodeDeadLetterRefMoves("/transient", 0, []DeadLetterRefRecord{move})
 		require.NoError(t, err)
 		require.ErrorIs(t, mustDecode(t, f.applyJournaled(wire)).Err(), ErrInvalidCommand, "a non-durable target")
@@ -365,7 +302,7 @@ func TestDeadLetterRefMoveValidation(t *testing.T) {
 		wire, err = EncodeDeadLetterRefMoves(spliceDLQ, f.inc[spliceDLQ]+9, []DeadLetterRefRecord{move})
 		require.NoError(t, err)
 		require.ErrorIs(t, mustDecode(t, f.applyJournaled(wire)).Err(), ErrQueueIncarnation, "a named stale incarnation")
-		require.Equal(t, before, stateImage(t, f.m))
+		require.Equal(t, before, mustSnapshot(t, f.m))
 		wire, err = EncodeDeadLetterRefMoves(spliceDLQ, 0, []DeadLetterRefRecord{move})
 		require.NoError(t, err)
 		require.NoError(t, mustDecode(t, f.applyJournaled(wire)).Err(), "incarnation 0 selects the current queue")
@@ -383,14 +320,14 @@ func TestDeadLetterRefMoveValidation(t *testing.T) {
 			}
 			return n
 		}
-		before, refs := stateImage(t, f.m), liveRefs()
+		before, refs := mustSnapshot(t, f.m), liveRefs()
 
 		f.m.state.splicedBytes = maxSplicedBytes - 79
 		reply := f.moveRefs(spliceDLQ, move(0))
 		require.ErrorIs(t, reply.Err(), ErrCapacity, "the replicated 8 MiB cap")
 		require.Zero(t, reply.Count)
 		f.m.state.splicedBytes = 0
-		require.Equal(t, before, stateImage(t, f.m), "a refusal changes nothing")
+		require.Equal(t, before, mustSnapshot(t, f.m), "a refusal changes nothing")
 		require.Equal(t, refs, liveRefs(), "a refusal takes no lease reference")
 
 		f.m.state.splicedBytes = maxSplicedBytes - 80
@@ -420,7 +357,7 @@ func TestDeadLetterRefMoveValidation(t *testing.T) {
 		require.NoError(t, err)
 		id := f.reject(queueName, 1)[0]
 		f.plan(id, spliceDLQ, long)
-		before := stateImage(t, f.m)
+		before := mustSnapshot(t, f.m)
 
 		// The stored result alone is past the cap.
 		wire, err = EncodeDeadLetterRefMoves(spliceDLQ, 0, []DeadLetterRefRecord{{Move: id, Skip: 21, Prefix: bigPrefixSized(60<<10, size)}})
@@ -430,7 +367,7 @@ func TestDeadLetterRefMoveValidation(t *testing.T) {
 		wire, err = EncodeDeadLetterRefMoves(long, 0, []DeadLetterRefRecord{{Move: id, Skip: 21, Prefix: refPrefix(1, 21, uint64(size), 2)}})
 		require.NoError(t, err)
 		require.ErrorIs(t, mustDecode(t, f.applyJournaled(wire)).Err(), ErrCapacity)
-		require.Equal(t, before, stateImage(t, f.m))
+		require.Equal(t, before, mustSnapshot(t, f.m))
 	})
 }
 
@@ -569,17 +506,17 @@ func TestDeadLetterRefCommandBytesBoundedByPrefixes(t *testing.T) {
 	}
 	wire, err := EncodeDeadLetterRefMoves(spliceDLQ, f.inc[spliceDLQ], refs)
 	require.NoError(t, err)
-	metadata := int(binary.BigEndian.Uint32(wire[1:5]))
+	metadata := int(binary.BigEndian.Uint32(wire[3:7]))
 	require.LessOrEqual(t, metadata, 64+len(spliceDLQ)+20)
-	require.LessOrEqual(t, len(wire), sum+9+metadata)
-	require.Equal(t, sum+9+metadata, len(wire), "the body is exactly the records")
+	require.LessOrEqual(t, len(wire), sum+framePrefix+metadata)
+	require.Equal(t, sum+framePrefix+metadata, len(wire), "the body is exactly the records")
 	copyWire, err := EncodeDeadLetterPublishBatch(spliceDLQ, f.inc[spliceDLQ], copies)
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, len(copyWire), bodies)
 	require.Less(t, len(wire)*8, len(copyWire), "a by-reference move writes a small fraction of a copy")
-	var meta map[string]any
-	require.NoError(t, json.Unmarshal(wire[framePrefix:framePrefix+metadata], &meta))
-	require.Len(t, meta, 3)
+	keys, _, err := msgp.ReadMapHeaderBytes(wire[framePrefix : framePrefix+metadata])
+	require.NoError(t, err)
+	require.EqualValues(t, 2, keys, "the kind is a header byte, so only the queue and incarnation remain")
 }
 
 func TestSpaceFreeingClassifierRefMoves(t *testing.T) {
@@ -589,14 +526,14 @@ func TestSpaceFreeingClassifierRefMoves(t *testing.T) {
 	require.False(t, IsSpaceFreeingCommand(move), "kind 25 adds journal bytes, so it is not space freeing")
 	require.True(t, IsBoundedUnderPressure(move))
 	for name, data := range map[string][]byte{
-		"nil":           nil,
-		"garbage":       []byte("not a command at all"),
-		"truncated":     move[:len(move)-2],
-		"short":         move[:framePrefix+3],
-		"wrong version": append([]byte{assignmentCommandVersion}, move[1:]...),
-		"bad frame":     refFrame(t, queueName, 1, nil, nil),
-		"bad record":    refFrame(t, queueName, 1, refRecordBytes(0, 21, prefix), nil),
-		"other kind":    mustFrame(t, struct{ Kind QueueCommandKind }{MoveDeadLetterRefs + 1}),
+		"nil":         nil,
+		"garbage":     []byte("not a command at all"),
+		"truncated":   move[:len(move)-2],
+		"short":       move[:framePrefix+3],
+		"wrong flags": withFlags(move, flagAutoAssign),
+		"bad frame":   refFrame(t, queueName, 1, nil, nil),
+		"bad record":  refFrame(t, queueName, 1, refRecordBytes(0, 21, prefix), nil),
+		"other kind":  mustFrame(t, MoveDeadLetterRefs+1),
 	} {
 		require.False(t, IsBoundedUnderPressure(data), name)
 	}
@@ -609,9 +546,7 @@ func TestSpaceFreeingClassifierRefMoves(t *testing.T) {
 	require.NoError(t, err)
 	update, err := EncodeDeadLetterUpdates([]DeadLetterUpdate{{ID: 1, Completed: "x"}})
 	require.NoError(t, err)
-	upgrade, err := EncodeUpgradeMachine(MachineVersionRefMove)
-	require.NoError(t, err)
-	for name, data := range map[string][]byte{"publish": publish, "ack": ack, "copy": copyMove, "update": update, "upgrade": upgrade} {
+	for name, data := range map[string][]byte{"publish": publish, "ack": ack, "copy": copyMove, "update": update} {
 		require.False(t, IsBoundedUnderPressure(data), name)
 	}
 	// The prefix test must stop before any decode.
@@ -725,11 +660,11 @@ func TestDeadLetterRefMoveSplicedCapCountsNetChange(t *testing.T) {
 		f.plan(id, second)
 		pad := maxSplicedBytes - f.m.state.splicedBytes
 		f.m.state.splicedBytes += pad
-		before := stateImage(t, f.m)
+		before := mustSnapshot(t, f.m)
 		// 81 added, 80 released: net +1 over the cap.
 		reply := f.moveRefs(second, DeadLetterRefRecord{Move: id, Skip: 80, Prefix: validPrefix(record, 81, 2)})
 		require.ErrorIs(t, reply.Err(), ErrCapacity)
-		require.Equal(t, before, stateImage(t, f.m))
+		require.Equal(t, before, mustSnapshot(t, f.m))
 	})
 
 	t.Run("a move that leaves the source pending for another destination gets no credit", func(t *testing.T) {

@@ -15,7 +15,7 @@ func (r *sessionRig) reject(i int) {
 // A rejecting consumer's claim joins the window behind its drops instead of
 // waiting for them to commit, as an ack's claim rides on the ack.
 func TestSessionWindowClaimRidesBehindDrops(t *testing.T) {
-	r := newSessionRig(t, plainSubmitter, clusterqueue.MachineVersionPipelines, 8, 40)
+	r := newSessionRig(t, plainSubmitter, 8, 40)
 	release := r.rt.holdReplies()
 	t.Cleanup(release)
 
@@ -43,7 +43,7 @@ func TestSessionWindowClaimRidesBehindDrops(t *testing.T) {
 // flight, so a rejecting consumer of large bodies isn't held to one claim's
 // bytes per commit.
 func TestSessionWindowTwoClaimsRideBehindDrops(t *testing.T) {
-	r := newSessionRig(t, plainSubmitter, clusterqueue.MachineVersionPipelines, 8, 40)
+	r := newSessionRig(t, plainSubmitter, 8, 40)
 	release := r.rt.holdReplies()
 	t.Cleanup(release)
 
@@ -72,7 +72,7 @@ func TestSessionWindowTwoClaimsRideBehindDrops(t *testing.T) {
 // At most clusterRefillClaims refill claims ride behind drops, and a claim the
 // dispatcher issued itself, or one riding acks, still stops them.
 func TestSessionWindowRefillClaimsAreCapped(t *testing.T) {
-	r := newSessionRig(t, plainSubmitter, clusterqueue.MachineVersionPipelines, 8, 40)
+	r := newSessionRig(t, plainSubmitter, 8, 40)
 	s := r.session
 	flight := func(kind clusterqueue.QueueCommandKind, refill bool) *sessionFlight {
 		command := clusterqueue.QueueCommand{Kind: kind}
@@ -106,7 +106,7 @@ func TestSessionWindowRefillClaimsAreCapped(t *testing.T) {
 
 // Many rejects in a row never claim past the credit the drops before them free.
 func TestSessionWindowClaimBehindDropsNeverOverClaims(t *testing.T) {
-	r := newSessionRig(t, plainSubmitter, clusterqueue.MachineVersionPipelines, 8, 80)
+	r := newSessionRig(t, plainSubmitter, 8, 80)
 	r.rt.latency = 300 * time.Microsecond
 	for i := range 8 {
 		r.reject(i)

@@ -207,9 +207,6 @@ func newXLRun(t *testing.T, data []byte, cfg xlConfig, stats *xlStats) *xlRun {
 		msgs: map[uint64]xlMsg{}, serialOf: map[uint64]uint64{}, planned: map[uint64]bool{}, releasedApplied: map[borrowKey]bool{},
 		released: map[borrowKey]bool{}, late: map[borrowKey]bool{}, open: map[xlOb]bool{}, held: map[string]xlHeld{}}
 	r.s, r.d = newSpliceFix(t, spliceOpts{}), newSpliceFix(t, spliceOpts{})
-	for _, f := range []*spliceFix{r.s, r.d} {
-		f.m.state.Version = MachineVersionCrossLend
-	}
 	r.s.declare(xlSrc, true)
 	r.d.declare(xlDLQ1, true)
 	r.d.declare(xlDLQ2, false)
@@ -837,12 +834,12 @@ func (r *xlRun) cycle(sel byte) {
 	if sel&1 == 1 {
 		f = r.d
 	}
-	image, counters := stateImage(r.t, f.m), countersOf(f.m)
+	image, counters := mustSnapshot(r.t, f.m), countersOf(f.m)
 	parked, sweep, borrows := slices.Clone(f.m.state.parkedIDs), xlSweep(f.m), maps.Clone(f.m.state.borrows)
 	pending := maps.Clone(f.m.state.deadLetterPending)
 	borrowed, has := f.m.state.borrowedBytes, f.m.HasDeadLetters()
 	restoreLike(r.t, f)
-	require.Equal(r.t, image, stateImage(r.t, f.m), "a restored machine writes the same snapshot")
+	require.Equal(r.t, image, mustSnapshot(r.t, f.m), "a restored machine writes the same snapshot")
 	require.Equal(r.t, counters, countersOf(f.m))
 	require.True(r.t, slices.Equal(parked, f.m.state.parkedIDs), "%v vs %v", parked, f.m.state.parkedIDs)
 	require.True(r.t, slices.Equal(sweep, xlSweep(f.m)), "%v vs %v", sweep, xlSweep(f.m))
@@ -906,7 +903,7 @@ func (r *xlRun) check() {
 }
 
 func (r *xlRun) fingerprint() string {
-	return fmt.Sprintf("%x|%x|%d %d %d", stateImage(r.t, r.s.m), stateImage(r.t, r.d.m), len(r.net), len(r.receipts), len(r.selfRelease))
+	return fmt.Sprintf("%x|%x|%d %d %d", mustSnapshot(r.t, r.s.m), mustSnapshot(r.t, r.d.m), len(r.net), len(r.receipts), len(r.selfRelease))
 }
 
 // drain runs the workers and consumers over a reliable network until nothing

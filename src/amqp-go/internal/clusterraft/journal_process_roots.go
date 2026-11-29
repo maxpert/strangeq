@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -23,17 +22,7 @@ const processPhysicalRoot = "process-physical.root"
 const processLiveRoot = "process-live.root"
 const processRootLimit = 1 << 20
 const processRootTempPrefix = ".process-root-"
-const processRecoveryRootVersion = 1
-
-type processRecoveryRoot struct {
-	Version        uint32 `json:"version"`
-	Boot, Epoch    string
-	Manifest       []byte
-	End            int64
-	Next           uint64
-	Snapshots      []string
-	SnapshotGroups map[string]uint64
-}
+const processRecoveryRootVersion = 2
 
 type journalProcessRoots struct {
 	dir, boot, epoch     string
@@ -65,8 +54,8 @@ func readProcessRecoveryRoot(path string) (processRecoveryRoot, error) {
 		return processRecoveryRoot{}, fmt.Errorf("%w: invalid process recovery root checksum", errJournalCorrupt)
 	}
 	var root processRecoveryRoot
-	if err := json.Unmarshal(data[:len(data)-4], &root); err != nil {
-		return root, fmt.Errorf("%w: process root decode", errJournalCorrupt)
+	if rest, err := root.UnmarshalMsg(data[:len(data)-4]); err != nil || len(rest) != 0 {
+		return processRecoveryRoot{}, fmt.Errorf("%w: process root decode", errJournalCorrupt)
 	}
 	if root.Version != processRecoveryRootVersion {
 		return root, fmt.Errorf("%w: unsupported process recovery root version %d", errJournalCorrupt, root.Version)
@@ -87,7 +76,7 @@ func readProcessRecoveryRoot(path string) (processRecoveryRoot, error) {
 
 func (r *journalProcessRoots) writeRoot(name string, root processRecoveryRoot, physical bool) error {
 	root.Version = processRecoveryRootVersion
-	data, err := json.Marshal(root)
+	data, err := root.MarshalMsg(make([]byte, 0, root.Msgsize()+4))
 	if err != nil {
 		return err
 	}

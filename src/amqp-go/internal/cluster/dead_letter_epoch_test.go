@@ -29,10 +29,13 @@ func TestDeadLetterEpochFencesOlderClusterPeersAndStores(t *testing.T) {
 	stub := &Node{cfg: cfg}
 	_, mode, err := stub.storageIdentity()
 	require.NoError(t, err)
-	for _, olderMode := range []string{
-		strings.TrimSuffix(mode, deadLetterStorageModeSuffix),
-		strings.TrimSuffix(mode, deadLetterStorageModeSuffix) + "-dead-letter-v1",
+	base := strings.TrimSuffix(mode, deadLetterStorageModeSuffix+formatEpochSuffix)
+	for _, tc := range []struct{ olderMode, want string }{
+		{base, "older StrangeQ storage format"},
+		{base + "-dead-letter-v1", "older StrangeQ storage format"},
+		{base + "-dead-letter-v1" + formatEpochSuffix, "conflicts with persistent mode"},
 	} {
+		olderMode := tc.olderMode
 		require.NotEqual(t, mode, olderMode)
 		require.NoError(t, durableFile(stub.path(clusterStorageModeFile), []byte(olderMode)))
 		before := journalTestStorageDigest(t, cfg.Directory)
@@ -40,8 +43,8 @@ func TestDeadLetterEpochFencesOlderClusterPeersAndStores(t *testing.T) {
 		if node != nil {
 			_ = node.Close()
 		}
-		require.ErrorContains(t, err, "conflicts with persistent mode")
-		require.ErrorContains(t, Initialize(cfg), "conflicts with persistent mode")
+		require.ErrorContains(t, err, tc.want)
+		require.ErrorContains(t, Initialize(cfg), tc.want)
 		require.Equal(t, before, journalTestStorageDigest(t, cfg.Directory), "rejecting an older epoch must not upgrade its marker or change its authority")
 	}
 
@@ -64,8 +67,7 @@ func TestDeadLetterEpochFencesOlderClusterPeersAndStores(t *testing.T) {
 	_, err = older.Membership(ctx, address, nil)
 	require.ErrorContains(t, err, "HTTP status 401")
 
-	wireConfig.ProtocolVersion = deadLetterPeerProtocolOffset + indexedStatePeerProtocolOffset + refMovePeerProtocolOffset + crossShardLendPeerProtocolOffset +
-		publishDedupPeerProtocolOffset + pipelinesPeerProtocolOffset + orderedSubmitPeerProtocolOffset + pushAssignmentsPeerProtocolOffset
+	wireConfig.ProtocolVersion = peerProtocolBase
 	current, err := clusterwire.NewClient(wireConfig)
 	require.NoError(t, err)
 	defer current.Close()

@@ -17,7 +17,7 @@ import (
 func startParkedClusterPublisher(t *testing.T) (*Server, *amqp.Connection, <-chan amqp.Confirmation) {
 	t.Helper()
 	const queue = "park-release"
-	b := NewClusterBroker(&localClusterMachine{})
+	b := NewClusterBroker(&localClusterMachine{capMessages: shardTestMessages})
 	_, err := b.DeclareQueue(queue, true, false, false, nil)
 	require.NoError(t, err)
 	fillShard(t, b, queue)

@@ -52,7 +52,7 @@ func TestOutboxOrderDeterministicOnDelete(t *testing.T) {
 				m := deleteWithFlights(t, shape.sessions, shape.perSession, shape.ready)
 				got := outbox(m)
 				require.Len(t, got, shape.sessions*shape.perSession+shape.ready)
-				snap, _, _, err := m.CaptureRefSnapshot()()
+				snap, _, err := m.CaptureRefSnapshot()()
 				require.NoError(t, err)
 				if i == 0 {
 					wantOrder, wantSnap = got, snap

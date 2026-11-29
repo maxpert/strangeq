@@ -33,7 +33,6 @@ func TestSpaceFreeingClassifier(t *testing.T) {
 		SetAssignmentCredit:   {Kind: SetAssignmentCredit, Queue: queueName, Incarnation: 1, Session: 1, Sequence: 1, Owner: "o", Prefetch: 1},
 		UpdateDeadLetter:      {Kind: UpdateDeadLetter, DeadLetter: &plan[0]},
 		UpdateDeadLetterBatch: {Kind: UpdateDeadLetterBatch, DeadLetterUpdates: &plan},
-		UpgradeMachine:        {Kind: UpgradeMachine, MachineVersion: MachineVersionIndexed},
 	}
 	clearRelease, err := EncodeClearBorrowReleases([]BorrowRelease{{Custodian: 1, DeadLetter: 1, Queue: queueName}})
 	require.NoError(t, err)
@@ -88,10 +87,13 @@ func TestSpaceFreeingClassifier(t *testing.T) {
 		require.False(t, IsBoundedUnderPressure(data), "a tagged publish is refused under pressure, not bounded")
 	}
 	for kind := DeclareQueue; kind <= FencePublishes; kind++ {
+		if kind == 24 {
+			continue
+		}
 		_, covered := freeing[kind]
 		require.True(t, covered, "kind %d has no explicit assertion", kind)
 	}
-	require.Len(t, freeing, 28)
+	require.Len(t, freeing, 27)
 
 	owned, err := EncodeOwnedPublishCommand(queueName, 1, record)
 	require.NoError(t, err)
@@ -146,18 +148,18 @@ func TestSpaceFreeingClassifierUndecodableInput(t *testing.T) {
 		"empty":     {},
 		"garbage":   []byte("not a command at all"),
 		"truncated": ack[:len(ack)-3],
-		"bad kind":  mustFrame(t, struct{ Kind QueueCommandKind }{99}),
-		"kind zero": mustFrame(t, struct{ Kind QueueCommandKind }{0}),
+		"bad kind":  mustFrame(t, 99),
+		"kind zero": mustFrame(t, 0),
 		"too large": make([]byte, maxCommandBytes+1),
 	} {
 		require.False(t, IsSpaceFreeingCommand(data), name)
 	}
 }
 
-func mustFrame(t *testing.T, metadata any) []byte {
-	frame, err := encodeFrame(metadata, nil)
-	require.NoError(t, err)
-	return frame
+// mustFrame is a frame of the given kind byte with empty metadata.
+func mustFrame(t *testing.T, kind QueueCommandKind) []byte {
+	t.Helper()
+	return metaFrame(byte(kind), 0, []byte{0x80}, nil)
 }
 
 func TestSpaceFreeingClassifierAuthorizeOnlyRounds(t *testing.T) {
@@ -204,7 +206,7 @@ func TestSpaceFreeingClassifierAuthorizeOnlyRounds(t *testing.T) {
 	for name, data := range map[string][]byte{
 		"truncated":  good[:len(good)-3],
 		"garbage":    []byte("not a command at all"),
-		"no updates": mustFrame(t, struct{ Kind QueueCommandKind }{UpdateDeadLetterBatch}),
+		"no updates": mustFrame(t, UpdateDeadLetterBatch),
 	} {
 		require.False(t, IsBoundedUnderPressure(data), name)
 		require.False(t, IsSpaceFreeingCommand(data), name)
@@ -239,36 +241,29 @@ func TestSpaceFreeingClassifierBorrowedPublish(t *testing.T) {
 	require.False(t, IsSpaceFreeingCommand(good))
 
 	record := append(binary.BigEndian.AppendUint32(nil, uint32(len(env))), env...)
-	frame := func(metadata any, body []byte) []byte {
-		out, err := encodeFrameHeader(metadata, len(body))
+	frame := func(command QueueCommand, body []byte) []byte {
+		out, err := encodeCommandFrameHeader(command, len(body))
 		require.NoError(t, err)
 		return append(out, body...)
 	}
 	for name, data := range map[string][]byte{
-		"nil":             nil,
-		"garbage":         []byte("not a command at all"),
-		"truncated":       good[:len(good)-2],
-		"short":           good[:framePrefix+3],
-		"wrong version":   append([]byte{assignmentCommandVersion}, good[1:]...),
-		"packed version":  append([]byte{packedPublishVersion}, good[1:]...),
-		"no records":      frame(QueueCommand{Kind: PublishBorrowedDeadLetters, Queue: queueName}, nil),
-		"bad record":      frame(QueueCommand{Kind: PublishBorrowedDeadLetters, Queue: queueName}, record[:len(record)-1]),
-		"foreign queue":   frame(QueueCommand{Kind: PublishBorrowedDeadLetters, Queue: "/other"}, record),
-		"duplicate Kind":  rawFrame(`{"Kind":26,"Kind":25}`, nil),
-		"not the prefix":  frame(struct{ Kind QueueCommandKind }{PublishBorrowedDeadLetters}, record),
-		"kind 26 no body": frame(struct{ Kind QueueCommandKind }{PublishBorrowedDeadLetters}, nil),
+		"nil":              nil,
+		"garbage":          []byte("not a command at all"),
+		"truncated":        good[:len(good)-2],
+		"short":            good[:framePrefix+3],
+		"auto-assign flag": withFlags(good, flagAutoAssign),
+		"packed flag":      withFlags(good, flagPacked),
+		"no records":       frame(QueueCommand{Kind: PublishBorrowedDeadLetters, Queue: queueName}, nil),
+		"bad record":       frame(QueueCommand{Kind: PublishBorrowedDeadLetters, Queue: queueName}, record[:len(record)-1]),
+		"foreign queue":    frame(QueueCommand{Kind: PublishBorrowedDeadLetters, Queue: "/other"}, record),
+		"no queue":         frame(QueueCommand{Kind: PublishBorrowedDeadLetters}, record),
+		"kind 26 no body":  frame(QueueCommand{Kind: PublishBorrowedDeadLetters}, nil),
+		"wrong tag":        append([]byte{assignmentRequestTag}, good[1:]...),
+		"garbage meta":     metaFrame(byte(PublishBorrowedDeadLetters), 0, []byte{0xc1}, record),
 	} {
 		require.False(t, IsBoundedUnderPressure(data), name)
 		require.False(t, IsSpaceFreeingCommand(data), "%s: a body-adding kind must never look space freeing", name)
 	}
-}
-
-// rawFrame is a frame around a hand-written metadata header.
-func rawFrame(header string, body []byte) []byte {
-	out := []byte{frameVersion}
-	out = binary.BigEndian.AppendUint32(out, uint32(len(header)))
-	out = binary.BigEndian.AppendUint32(out, uint32(len(body)))
-	return append(append(out, header...), body...)
 }
 
 func TestSpaceFreeingClassifierFencePublishes(t *testing.T) {
@@ -281,10 +276,10 @@ func TestSpaceFreeingClassifierFencePublishes(t *testing.T) {
 		"nil":          nil,
 		"truncated":    good[:len(good)-2],
 		"short":        good[:framePrefix+3],
-		"no tag":       rawFrame(`{"Kind":28,"Queue":"/integration"}`, nil),
-		"not a prefix": mustFrame(t, struct{ Kind QueueCommandKind }{FencePublishes}),
-		"with a body":  rawFrame(`{"Kind":28,"Queue":"/integration","PT":{"I":[1,2],"S":1,"T":5,"N":1}}`, []byte("x")),
-		"kind 9 tag":   rawFrame(`{"Kind":9,"Queue":"/integration","PT":{"I":[1,2],"S":1,"T":5,"N":1}}`, []byte("x")),
+		"no tag":       mustFrameCommand(t, QueueCommand{Kind: FencePublishes, Queue: queueName}),
+		"not a prefix": mustFrame(t, FencePublishes),
+		"with a body":  mustCommandFrameBody(t, QueueCommand{Kind: FencePublishes, Queue: queueName, CommandDedup: &CommandDedup{Publisher: tag}}, []byte("x")),
+		"kind 9 tag":   mustCommandFrameBody(t, QueueCommand{Kind: PublishMessage, Queue: queueName, CommandDedup: &CommandDedup{Publisher: tag}}, []byte("x")),
 	} {
 		require.False(t, IsBoundedUnderPressure(data), name)
 		require.False(t, IsSpaceFreeingCommand(data), name)

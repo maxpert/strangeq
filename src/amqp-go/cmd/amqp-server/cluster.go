@@ -95,10 +95,6 @@ func clusterOptions(cfg *config.AMQPConfig) (cluster.Config, error) {
 	if c.Local && cfg.Durability() == interfaces.DurabilityProcess {
 		hotPayloads = clusterqueue.NewShardedHotPayloadCache()
 	}
-	upgrade, err := clusterqueue.EncodeUpgradeMachine(clusterqueue.MachineVersionPushAssignments)
-	if err != nil {
-		return cluster.Config{}, fmt.Errorf("encode machine upgrade: %w", err)
-	}
 	options := cluster.Config{
 		ClusterID: c.ID, Peer: cluster.Peer{ID: c.NodeID, Address: c.PeerAddress}, Seeds: seeds,
 		Discovery: c.Discovery,
@@ -114,12 +110,6 @@ func clusterOptions(cfg *config.AMQPConfig) (cluster.Config, error) {
 		ExperimentalJournalBodyCompression:      c.ExperimentalJournalBodyCompression,
 		ExperimentalJournalSmallBodyCompression: c.ExperimentalJournalSmallBodyCompression,
 		NewMachine: func(shard uint64) clusterraft.Machine {
-			if c.ExperimentalAssignments {
-				if hotPayloads != nil {
-					return server.NewClusterHotPayloadAssignmentMachine(hotPayloads.ForShard(shard))
-				}
-				return server.NewClusterAssignmentMachine()
-			}
 			if hotPayloads != nil {
 				return server.NewClusterHotPayloadMachine(hotPayloads.ForShard(shard))
 			}
@@ -129,7 +119,6 @@ func clusterOptions(cfg *config.AMQPConfig) (cluster.Config, error) {
 			request, _ := clusterqueue.EncodeCommand(clusterqueue.QueueCommand{Kind: clusterqueue.ExpireSessions, Deadline: now.UnixNano()})
 			return request
 		},
-		UpgradeCommand: upgrade,
 	}
 	return options, nil
 }
@@ -242,8 +231,9 @@ func startJournalRetentionLog(log *zap.Logger, node *cluster.Node, interval time
 // journalWriteStatsLine is the one line logged at shutdown. A benchmark reads
 // syncs, records and bytes per message from it.
 func journalWriteStatsLine(stats clusterraft.JournalWriteStats) string {
-	return fmt.Sprintf("journal write stats: frames=%d syncs=%d records=%d entries=%d bytes=%d busy_ns=%d idle_ns=%d busy_refusals=%d",
-		stats.Frames, stats.Syncs, stats.Records, stats.Entries, stats.Bytes, stats.BusyNanos, stats.IdleWithQueueEmptyNanos, stats.BusyRefusals)
+	return fmt.Sprintf("journal write stats: frames=%d syncs=%d records=%d entries=%d bytes=%d busy_ns=%d idle_ns=%d busy_refusals=%d sync_ns=%d dir_syncs=%d dir_sync_ns=%d",
+		stats.Frames, stats.Syncs, stats.Records, stats.Entries, stats.Bytes, stats.BusyNanos, stats.IdleWithQueueEmptyNanos, stats.BusyRefusals,
+		stats.SyncNanos, stats.DirSyncs, stats.DirSyncNanos)
 }
 
 // consumerDeliveryStatsLine follows the journal line at shutdown: the claim

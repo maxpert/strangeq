@@ -20,6 +20,11 @@ func (s *hotPayloadSource) ReadAt(dst []byte, offset int64) (int, error) {
 	return s.Reader.ReadAt(dst, offset)
 }
 
+// The command is the whole span, as in a journal-backed source.
+func (s *hotPayloadSource) JournalSpan() (int64, int64, int64) { return 0, s.Size(), 0 }
+
+func (s *hotPayloadSource) Retain() (io.ReaderAt, func(), error) { return s, func() {}, nil }
+
 func TestHotPayloadOwnsInputAndPreservesCheckedJournalSource(t *testing.T) {
 	cache := NewHotPayloadCache()
 	body := bytes.Repeat([]byte{0x5a}, 64<<10)
@@ -28,7 +33,7 @@ func TestHotPayloadOwnsInputAndPreservesCheckedJournalSource(t *testing.T) {
 	message, err := (journalBodyOrigin{source: source, hotPayloads: cache}).message(1, body)
 	require.NoError(t, err)
 	clear(body) // Apply's borrowed command buffer may be reused immediately.
-	got, err := message.delivery(1).appendBody(make([]byte, 0, len(stored)))
+	got, err := message.delivery(1).appendBody(make([]byte, 0, len(stored)), nil)
 	require.NoError(t, err)
 	require.Equal(t, stored, got)
 	require.Zero(t, source.reads.Load())
@@ -40,7 +45,7 @@ func TestHotPayloadOwnsInputAndPreservesCheckedJournalSource(t *testing.T) {
 	require.ErrorContains(t, message.cold.read(make([]byte, len(stored))), "checksum mismatch")
 	message.releaseJournalSource()
 	require.Zero(t, cache.bytes)
-	_, err = message.delivery(1).appendBody(make([]byte, 0, len(stored)))
+	_, err = message.delivery(1).appendBody(make([]byte, 0, len(stored)), nil)
 	require.ErrorContains(t, err, "checksum mismatch")
 	message.releaseJournalSource() // Retiring a cache entry is idempotent.
 	require.Zero(t, cache.bytes)
@@ -52,7 +57,7 @@ func TestHotPayloadBudgetIsSharedAndEvictionReleasesOwnership(t *testing.T) {
 	var messages []messageState
 	for i := 0; i <= maxHotPayloadBytes/len(body); i++ {
 		// Distinct origins model independent shard machines using one node cap.
-		origin := journalBodyOrigin{source: bytes.NewReader(body), hotPayloads: cache}
+		origin := journalBodyOrigin{source: &hotPayloadSource{Reader: bytes.NewReader(body)}, hotPayloads: cache}
 		message, err := origin.message(MessageID(i+1), body)
 		require.NoError(t, err)
 		messages = append(messages, message)
@@ -75,7 +80,7 @@ func TestHotPayloadBudgetIsSharedAndEvictionReleasesOwnership(t *testing.T) {
 	require.Nil(t, cache.last)
 
 	oversize := make([]byte, maxHotPayloadBytes+1)
-	message, err := (journalBodyOrigin{source: bytes.NewReader(oversize), hotPayloads: cache}).message(1, oversize)
+	message, err := (journalBodyOrigin{source: &hotPayloadSource{Reader: bytes.NewReader(oversize)}, hotPayloads: cache}).message(1, oversize)
 	require.NoError(t, err)
 	require.Nil(t, message.cold.hotPayload)
 	require.Zero(t, cache.bytes)
@@ -141,7 +146,7 @@ func TestHotPayloadAssignmentPageUsesHandoffAndChecksColdFallback(t *testing.T) 
 	cache := NewHotPayloadCache()
 	// This isolated fixture deliberately exercises the owned-copy path for
 	// direct uncertified callers. Production constructors require provenance.
-	machine := new(NewAssignmentMachine())
+	machine := new(Machine)
 	machine.hotPayloads = cache
 	declared := apply(t, machine, QueueCommand{Kind: DeclareQueue, Queue: queueName})
 	require.NoError(t, declared.Err())
@@ -173,13 +178,11 @@ func TestHotPayloadAssignmentPageUsesHandoffAndChecksColdFallback(t *testing.T) 
 	require.Equal(t, first, deliveries[0].Body)
 	require.Equal(t, second, deliveries[1].Body)
 	require.Zero(t, source.reads.Load(), "assignment appendRecord must use the same delivery handoff")
-	_, err = machine.Snapshot()
+	_, _, err = machine.CaptureRefSnapshot()()
 	require.NoError(t, err)
-	require.EqualValues(t, 2, source.reads.Load(), "snapshot must read and check the journal")
+	require.EqualValues(t, 0, source.reads.Load(), "a snapshot names bodies by ref and reads none")
 
 	stored[bytes.Index(stored, second)] ^= 1
-	_, err = machine.Snapshot()
-	require.ErrorContains(t, err, "checksum mismatch")
 	machine.ReleaseJournalSources()
 	require.Zero(t, cache.bytes)
 	_, err = encode()
@@ -216,12 +219,12 @@ func TestShardedHotPayloadCacheHasOneDeterministicNodeBudget(t *testing.T) {
 		}
 		require.Nil(t, first[shard].cold.hotPayload.data)
 		require.Equal(t, cache.limit, cache.bytes)
-		got, err := first[shard].delivery(1).appendBody(make([]byte, 0, len(body)))
+		got, err := first[shard].delivery(1).appendBody(make([]byte, 0, len(body)), nil)
 		require.NoError(t, err)
 		require.Equal(t, body, got)
 		require.EqualValues(t, 1, source.reads.Load(), "bucket eviction uses the original checked cold source")
 		stored[0] ^= 1
-		_, err = first[shard].delivery(1).appendBody(make([]byte, 0, len(body)))
+		_, err = first[shard].delivery(1).appendBody(make([]byte, 0, len(body)), nil)
 		require.ErrorContains(t, err, "checksum mismatch")
 	}
 	live := 0
@@ -277,7 +280,7 @@ func TestOwnedHotPayloadBatchSharesOneFullBackingCharge(t *testing.T) {
 	require.Nil(t, a.hotCommand, "retained origin must never own apply's candidate")
 	require.Nil(t, b.hotCommand)
 	for i, want := range [][]byte{first, second} {
-		got, err := ready[i].delivery(AttemptID(i + 1)).appendBody(make([]byte, 0, len(want)))
+		got, err := ready[i].delivery(AttemptID(i+1)).appendBody(make([]byte, 0, len(want)), nil)
 		require.NoError(t, err)
 		require.Equal(t, want, got)
 	}
@@ -315,16 +318,16 @@ func TestOwnedHotPayloadEvictionDropsBackingAndUsesOriginalColdRange(t *testing.
 	// Force FIFO eviction while retaining a captured delivery and its source.
 	captured := message.delivery(1)
 	for i := 0; i < maxHotPayloadBytes/len(body); i++ {
-		_, err := (journalBodyOrigin{source: bytes.NewReader(body), hotPayloads: cache}).message(MessageID(i+2), body)
+		_, err := (journalBodyOrigin{source: &hotPayloadSource{Reader: bytes.NewReader(body)}, hotPayloads: cache}).message(MessageID(i+2), body)
 		require.NoError(t, err)
 	}
 	require.Nil(t, entry.data)
-	got, err := captured.appendBody(make([]byte, 0, len(body)))
+	got, err := captured.appendBody(make([]byte, 0, len(body)), nil)
 	require.NoError(t, err)
 	require.Equal(t, body, got)
 	require.EqualValues(t, 1, source.reads.Load())
 	stored[0] ^= 1
-	_, err = captured.appendBody(make([]byte, 0, len(body)))
+	_, err = captured.appendBody(make([]byte, 0, len(body)), nil)
 	require.ErrorContains(t, err, "checksum mismatch")
 	message.releaseJournalSource()
 }
@@ -355,7 +358,7 @@ func TestOwnedHotPayloadRejectsUnrelatedEqualSizeSubspan(t *testing.T) {
 			require.Nil(t, message.cold.hotPayload)
 			require.Nil(t, candidate.data)
 			require.Zero(t, cache.bytes, "reject before retaining the unrelated command allocation")
-			got, err := message.delivery(1).appendBody(make([]byte, 0, len(body)))
+			got, err := message.delivery(1).appendBody(make([]byte, 0, len(body)), nil)
 			if sameBytes {
 				require.NoError(t, err)
 				require.Equal(t, body, got)
@@ -387,7 +390,7 @@ func TestOwnedHotPayloadRejectsUnrelatedEqualSizeSubspan(t *testing.T) {
 		require.NoError(t, err)
 		require.Nil(t, second.cold.hotPayload)
 		require.Equal(t, 1, first.cold.hotPayload.bodies)
-		got, err := second.delivery(2).appendBody(make([]byte, 0, len(body)))
+		got, err := second.delivery(2).appendBody(make([]byte, 0, len(body)), nil)
 		require.NoError(t, err)
 		require.Equal(t, body, got)
 		require.EqualValues(t, 1, source.reads.Load())
@@ -403,7 +406,6 @@ func TestProductionHotPayloadMachineRequiresCommandProvenance(t *testing.T) {
 		newMachine func(*HotPayloadCache) Machine
 	}{
 		{name: "ordinary", newMachine: NewHotPayloadMachine},
-		{name: "assignments", newMachine: NewHotPayloadAssignmentMachine},
 	} {
 		for _, marker := range []string{"missing", "withdrawn"} {
 			t.Run(constructor.name+"/"+marker, func(t *testing.T) {
@@ -427,7 +429,7 @@ func TestProductionHotPayloadMachineRequiresCommandProvenance(t *testing.T) {
 				require.NotNil(t, message.cold)
 				require.Nil(t, message.cold.hotPayload)
 				require.Zero(t, cache.bytes, "production must not create a private hot clone without provenance")
-				got, err := message.delivery(1).appendBody(make([]byte, 0, len(body)))
+				got, err := message.delivery(1).appendBody(make([]byte, 0, len(body)), nil)
 				require.NoError(t, err)
 				require.Equal(t, body, got)
 				require.EqualValues(t, 1, reader.reads.Load())

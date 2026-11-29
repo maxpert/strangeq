@@ -138,7 +138,7 @@ func (c *pushCore) queueReady(queue string) uint64 {
 
 var _ clusterPushRuntime = (*pushCore)(nil)
 
-// pushRuntime is a windowed runtime (machine version 5, ordered submit) that
+// pushRuntime is a windowed runtime (ordered submit) that
 // also answers push polls, and logs every command it sees in order.
 type pushRuntime struct {
 	*windowRuntime
@@ -148,20 +148,25 @@ type pushRuntime struct {
 	all   []clusterqueue.QueueCommand
 	// openErr is returned for an AutoAssign open instead of the command being sent.
 	openErr atomic.Pointer[error]
+	// refusal, once set, is the reply to an AutoAssign open, which the machine
+	// answers as invalid and applies nothing.
+	refusal atomic.Pointer[[]byte]
 }
 
-// newPushRuntime's machine accepts assignment frames, or refuses them like a
-// shard that hasn't upgraded when assignments is false.
+func (p *pushRuntime) refuseOpens(t *testing.T) {
+	t.Helper()
+	reply := fakeRefReply(t, clusterqueue.QueueResponse{Code: "invalid-command"})
+	p.refusal.Store(&reply)
+}
+
+// newPushRuntime's machine is the assignment machine when assignments is true,
+// and the plain one otherwise.
 func newPushRuntime(t *testing.T, assignments bool) *pushRuntime {
 	t.Helper()
-	r := &windowRuntime{version: 5}
+	r := newWindowRuntime()
 	if assignments {
-		r.state.machine = *NewClusterAssignmentMachine()
+		r.state.machine = *NewClusterMachine()
 	}
-	upgrade, err := clusterqueue.EncodeUpgradeMachine(5)
-	require.NoError(t, err)
-	_, err = r.state.machine.ApplyCommitted(upgrade, true)
-	require.NoError(t, err)
 	p := &pushRuntime{windowRuntime: r}
 	p.init(&r.state)
 	return p
@@ -191,6 +196,9 @@ func (p *pushRuntime) Submit(ctx context.Context, queue string, request []byte) 
 	if command, ok := p.record(request); ok {
 		if err := p.refusedOpen(command); err != nil {
 			return nil, err
+		}
+		if reply := p.refusal.Load(); reply != nil && command.Kind == clusterqueue.OpenQueueSession && command.AutoAssign {
+			return *reply, nil
 		}
 	}
 	data, err := p.windowRuntime.Submit(ctx, queue, request)
@@ -384,7 +392,8 @@ func TestPushAckFreesCreditWhileAPollIsParked(t *testing.T) {
 }
 
 func TestPushOpenFallsBackToClaimsOnACertainRefusal(t *testing.T) {
-	rt := newPushRuntime(t, false) // the machine refuses assignment frames
+	rt := newPushRuntime(t, false)
+	rt.refuseOpens(t) // the shard refuses assignment frames
 	h := newFrameHarness(t, rt, 4)
 	h.declare("jobs", nil)
 	h.publish("jobs", "a", "b", "c")
@@ -957,6 +966,7 @@ func (r *openThenRefuse) Submit(ctx context.Context, queue string, request []byt
 // a pull session next to it.
 func TestPushRefusalAfterAnUncertainAttemptIsNotCertain(t *testing.T) {
 	rt := &openThenRefuse{pushRuntime: newPushRuntime(t, false)}
+	rt.refuseOpens(t)
 	h := newFrameHarness(t, rt, 4)
 	h.declare("jobs", nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

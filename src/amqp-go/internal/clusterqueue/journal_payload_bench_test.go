@@ -14,7 +14,7 @@ func BenchmarkColdAppendBody(b *testing.B) {
 	for i := range body {
 		body[i] = byte(rng.Uint32())
 	}
-	message, err := (journalBodyOrigin{source: bytes.NewReader(body)}).message(1, body)
+	message, err := (journalBodyOrigin{source: &hotPayloadSource{Reader: bytes.NewReader(body)}}).message(1, body)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -23,7 +23,7 @@ func BenchmarkColdAppendBody(b *testing.B) {
 	b.SetBytes(int64(len(body)))
 	b.ReportAllocs()
 	for b.Loop() {
-		if _, err := delivery.appendBody(dst[:0]); err != nil {
+		if _, err := delivery.appendBody(dst[:0], nil); err != nil {
 			b.Fatal(err)
 		}
 	}

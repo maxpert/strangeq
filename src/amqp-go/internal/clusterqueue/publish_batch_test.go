@@ -23,9 +23,9 @@ func TestSplitPublishEncodersPreserveOwnedWireBytes(t *testing.T) {
 		clear(part.Prefix)
 		clear(part.Body)
 	}
-	wantSingle, err := encodeFrame(QueueCommand{Kind: PublishMessage, Queue: queueName, Incarnation: 42}, first)
+	wantSingle, err := encodeCommandFrame(QueueCommand{Kind: PublishMessage, Queue: queueName, Incarnation: 42}, first)
 	require.NoError(t, err)
-	wantBatch, err := encodeFrame(QueueCommand{Kind: PublishBatch, Queue: queueName, Incarnation: 42},
+	wantBatch, err := encodeCommandFrame(QueueCommand{Kind: PublishBatch, Queue: queueName, Incarnation: 42},
 		publishBatchWireBody(first, second))
 	require.NoError(t, err)
 	require.True(t, bytes.Equal(wantSingle, single), "single publish must own the original wire bytes")
@@ -47,7 +47,7 @@ func publishBatchWireBody(bodies ...[]byte) []byte {
 
 func applyPublishBatchWire(t *testing.T, m *Machine, command QueueCommand, wireBody []byte) QueueResponse {
 	t.Helper()
-	wire, err := encodeFrame(command, wireBody)
+	wire, err := encodeCommandFrame(command, wireBody)
 	require.NoError(t, err)
 	response, err := DecodeResponse(m.Apply(wire))
 	require.NoError(t, err)
@@ -114,19 +114,10 @@ func TestPublishBatchCommitsOnlySuccessfulPrefix(t *testing.T) {
 	m := &Machine{}
 	q := apply(t, m, QueueCommand{Kind: DeclareQueue, Queue: queueName})
 	require.NoError(t, q.Err())
-	const filler = "filler"
-	require.NoError(t, apply(t, m, QueueCommand{Kind: DeclareQueue, Queue: filler}).Err())
 
-	// Two immutable ready bodies leave a small genuine shard-byte budget.
-	// Sharing the test backing slice keeps the fixture small while snapshot
-	// validation checks and accounts for both logical records.
-	body := make([]byte, maxMessageBytes)
-	full := m.state.Queues[filler]
-	full.LastMessage = 2
-	full.Ready = []messageState{{ID: 1, Body: body}, {ID: 2, Body: body}}
-	require.NoError(t, m.state.validate(m.assignments))
-	remaining := maxBodyBytes - int(m.state.bodies)
-	require.Positive(t, remaining)
+	// The shard's byte budget is nearly spent, so a batch can store only a prefix.
+	const remaining = 64
+	m.state.bodies = m.state.bodyCap() - remaining
 
 	first, tail := []byte("first"), []byte("tail")
 	require.LessOrEqual(t, len(first)+len(tail), remaining, "tail would fit if the failed message were bypassed")
@@ -184,7 +175,7 @@ func TestPublishBatchWireBoundsAndSingleMessageFallback(t *testing.T) {
 
 func TestPublishBatchEncoderMatchesWire(t *testing.T) {
 	bodies := [][]byte{{0xff, 0, 0xc0}, nil, {0x80, 2}}
-	want, err := encodeFrame(QueueCommand{Kind: publishBatchWireKind, Queue: queueName, Incarnation: 7}, publishBatchWireBody(bodies...))
+	want, err := encodeCommandFrame(QueueCommand{Kind: publishBatchWireKind, Queue: queueName, Incarnation: 7}, publishBatchWireBody(bodies...))
 	require.NoError(t, err)
 	wire, err := EncodePublishBatch(queueName, 7, bodies)
 	require.NoError(t, err)

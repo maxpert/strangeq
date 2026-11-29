@@ -17,7 +17,7 @@ func (s *Server) startSystemMetricsCollection(ctx context.Context) {
 		return
 	}
 
-	ticker := time.NewTicker(60 * time.Second) // 60s: filepath.Walk over data dir is O(files)
+	ticker := time.NewTicker(s.systemMetricsInterval())
 	defer ticker.Stop()
 
 	// Collect once immediately
@@ -31,6 +31,16 @@ func (s *Server) startSystemMetricsCollection(ctx context.Context) {
 			return
 		}
 	}
+}
+
+// systemMetricsInterval is how often the data dir is walked. The walk is
+// O(files), so the legacy engine keeps 60 s. A cluster journal grows to GiBs
+// in one run, where a 60 s gauge read 299 KB on a 2.9 GiB dir.
+func (s *Server) systemMetricsInterval() time.Duration {
+	if _, clustered := s.Broker.(*ClusterBroker); clustered {
+		return 5 * time.Second
+	}
+	return 60 * time.Second
 }
 
 // collectSystemMetrics collects various system-level metrics

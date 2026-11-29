@@ -39,8 +39,31 @@
   brokers. See [the runner's guide](src/amqp-go/benchmark/CLUSTER_COMPARISON.md).
 - Experimental `cluster.experimental_*` options, off by default. See
   [Experimental options](docs/CLUSTERING.md#experimental-options).
+- Cluster telemetry on `/metrics` (2026-11-28). New `amqp_cluster_*` families: applied
+  entries and bytes per command kind, deliveries by source (inline, hot cache, disk),
+  journal recent-entry hits and misses, sync and directory-sync counts and time, retention
+  bytes per holder, and shard groups led. The disk-usage gauge now refreshes every 5 s in
+  cluster mode instead of 60 s, and the shutdown journal line adds `sync_ns`, `dir_syncs`
+  and `dir_sync_ns`. Files: `internal/clusterqueue/stats.go`,
+  `internal/clusterraft/journal_read_stats.go`, `internal/cluster/telemetry.go`,
+  `metrics/cluster_telemetry.go`, `server/system_metrics.go`, `server/cluster_exchange.go`.
 
 ### Changed
+
+- Internal storage and replication formats are now msgp keyed maps (2026-11-28). This covers queue
+  commands, replies and pages, the cluster catalog, identity and activation files, the exchange
+  machine, process recovery roots and the ref snapshot header. Each record frame carries its kind
+  at byte 1, and every decoder checks lengths before it allocates. Publish batches share repeated
+  envelope headers through a per-batch dictionary, so each header is stored once per batch. On
+  the 1 KiB cells the journal writes about 70 B less per message (-6%), settle entries are about
+  half the size, and the 3-node 64 KiB dead-letter cell confirms 7% faster. The queue machine has
+  one format, and the upgrade command and old snapshot paths are gone.
+  **Breaking:** the broker refuses a data dir written by an older build, with an error that names
+  the file it found, and leaves the dir unchanged. Peers on older builds can't join (peer protocol
+  166). Files: `internal/clusterqueue/` (`wire.go`, `frame.go`, `publish_batch.go`,
+  `snapshot_header*.go`), `internal/cluster/wire.go`, `internal/cluster/journal_node.go`,
+  `server/cluster_exchange_wire.go`, `internal/clusterraft/journal_process_root_wire.go`,
+  `internal/wirebound/`, `Makefile` (`gen-check`).
 
 - The Raft journal syncs the way RabbitMQ quorum queues do: `F_BARRIERFSYNC` on macOS
   and `fdatasync` on Linux under `barrier`. `flush` issues `F_FULLFSYNC` on macOS.

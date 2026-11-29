@@ -1,10 +1,5 @@
 package clusterqueue
 
-import (
-	"bytes"
-	"fmt"
-)
-
 // IsSpaceFreeingCommand reports whether a replicated command can be admitted
 // while the journal quota is nearly full. It is a deny-list: only commands
 // that add message bodies, and input that does not decode, are refused. A
@@ -12,13 +7,16 @@ import (
 // body-adding kind must be added to the switch. A fence adds no body but frees
 // nothing, so it is listed too and IsBoundedUnderPressure admits it.
 func IsSpaceFreeingCommand(data []byte) bool {
-	c, err := DecodeCommand(data)
-	if err != nil {
+	if !isCommandFrame(data) {
 		return false
 	}
-	switch c.Kind {
+	switch QueueCommandKind(data[1]) {
 	case PublishMessage, PublishBatch, PublishDeadLetter, PublishDeadLetterBatch, MoveDeadLetterRefs, PublishBorrowedDeadLetters,
 		FencePublishes:
+		return false
+	}
+	c, err := DecodeCommand(data)
+	if err != nil {
 		return false
 	}
 	if c.Kind == UpdateDeadLetterBatch {
@@ -42,42 +40,26 @@ func fenceOnly(c QueueCommand) bool {
 	return true
 }
 
-var (
-	refMoveCommandPrefix    = fmt.Appendf(nil, `{"Kind":%d,`, MoveDeadLetterRefs)
-	borrowedPublishPrefix   = fmt.Appendf(nil, `{"Kind":%d,`, PublishBorrowedDeadLetters)
-	deadLetterUpdatesPrefix = fmt.Appendf(nil, `{"Kind":%d,`, UpdateDeadLetterBatch)
-	fencePublishesPrefix    = fmt.Appendf(nil, `{"Kind":%d,`, FencePublishes)
-)
-
 // IsBoundedUnderPressure reports whether data is a valid by-reference
 // dead-letter move, a borrowed-envelope publish, a fence-only dead-letter
 // update round or a publish fence. All add journal bytes without freeing any,
 // so under pressure the journal admits them only against a ceiling below the
-// follower refusal line. The prefix test comes first because every refused
+// follower refusal line. The kind byte test comes first because every refused
 // publish passes through here and most are none of them.
 func IsBoundedUnderPressure(data []byte) bool {
-	if len(data) < framePrefix || data[0] != frameVersion {
+	if !isCommandFrame(data) {
 		return false
 	}
-	body := data[framePrefix:]
-	move := bytes.HasPrefix(body, refMoveCommandPrefix)
-	borrowed := !move && bytes.HasPrefix(body, borrowedPublishPrefix)
-	fence := !move && !borrowed && bytes.HasPrefix(body, fencePublishesPrefix)
-	if !move && !borrowed && !fence && !bytes.HasPrefix(body, deadLetterUpdatesPrefix) {
+	kind := QueueCommandKind(data[1])
+	if kind != MoveDeadLetterRefs && kind != PublishBorrowedDeadLetters && kind != FencePublishes && kind != UpdateDeadLetterBatch {
 		return false
 	}
 	c, err := DecodeCommand(data)
 	if err != nil {
 		return false
 	}
-	if move {
-		return c.Kind == MoveDeadLetterRefs
+	if kind == UpdateDeadLetterBatch {
+		return c.Kind == UpdateDeadLetterBatch && fenceOnly(c)
 	}
-	if borrowed {
-		return c.Kind == PublishBorrowedDeadLetters
-	}
-	if fence {
-		return c.Kind == FencePublishes
-	}
-	return c.Kind == UpdateDeadLetterBatch && fenceOnly(c)
+	return c.Kind == kind
 }

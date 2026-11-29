@@ -22,7 +22,7 @@ const (
 )
 
 // borrowFixture is the borrower shard (D, shard 1) and one custodian shard
-// (S, shard 2), both real machines at version 3. Commands to either are
+// (S, shard 2), both real machines. Commands to either are
 // recorded in order.
 type borrowFixture struct {
 	mu        sync.Mutex
@@ -62,13 +62,6 @@ func newBorrowFixture(t *testing.T, entries int) *borrowFixture {
 func newBorrowFixtureFor(t *testing.T, entries int, custodianOf func(id uint64) uint64) *borrowFixture {
 	t.Helper()
 	f := &borrowFixture{releaseKeys: make(map[borrowReleaseKey]int), clearKeys: make(map[borrowReleaseKey]int), shardCalls: make(map[uint64]int)}
-	upgrade, err := clusterqueue.EncodeUpgradeMachine(clusterqueue.MachineVersionCrossLend)
-	require.NoError(t, err)
-	for _, m := range []*ClusterMachine{&f.borrower, &f.custodian} {
-		reply, err := clusterqueue.DecodeResponse(m.Apply(upgrade))
-		require.NoError(t, err)
-		require.NoError(t, reply.Err())
-	}
 	declare, err := clusterqueue.EncodeCommand(clusterqueue.QueueCommand{Kind: clusterqueue.DeclareQueue, Queue: borrowTestQueue,
 		QueueSpec: clusterqueue.QueueSpec{Durable: true}})
 	require.NoError(t, err)
@@ -407,19 +400,6 @@ func TestBorrowReleaseSameShardCustodianUsesLocalWork(t *testing.T) {
 	failed := b.releaseBorrowedPage(t.Context(), f, borrowTestShard, page, state)
 	require.False(t, failed)
 	require.Contains(t, state.released, borrowReleaseKey{borrowTestShard, 9, borrowTestQueue})
-}
-
-func TestBorrowReleaseRejectedReplyIsFailure(t *testing.T) {
-	f := newBorrowFixture(t, 1)
-	// A V2 custodian does not apply Release, so no bit is set.
-	f.custodian = ClusterMachine{}
-	b := NewClusterBroker(f)
-	state := newBorrowState()
-	more, failed := advanceBorrowRelease(t.Context(), b, f, state)
-	require.True(t, more)
-	require.True(t, failed)
-	require.Empty(t, state.released)
-	require.Zero(t, f.clearCalls)
 }
 
 func TestBorrowReleaseCommandsAreSpaceFreeing(t *testing.T) {

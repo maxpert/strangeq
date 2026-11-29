@@ -1,0 +1,1 @@
+{"Cluster":"110b00d9c45a921e7f87a718816c725d","Shards":1,"Epoch":3,"Nodes":[{"ID":1900962383338176043,"Address":""}],"Placements":[{"Group":1,"Index":1,"Voters":[1900962383338176043],"Learners":null}],"Catalog":{"Group":18446744073709551615,"Index":1,"Voters":[1900962383338176043],"Learners":null},"CatalogTarget":[1900962383338176043],"Nonces":null}

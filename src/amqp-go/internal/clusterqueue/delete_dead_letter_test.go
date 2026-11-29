@@ -74,10 +74,10 @@ func deleteQueue(t *testing.T, m *Machine, name string) {
 // identical bytes and counters, which is what another replica would hold.
 func requireRestoreMatches(t *testing.T, m *Machine, j *fakeJournal) {
 	t.Helper()
-	state, refs, _ := capture(t, m)
+	state, refs := capture(t, m)
 	fresh := &Machine{}
 	require.NoError(t, fresh.RestoreRefs(state, refs, j.retain))
-	freshState, freshRefs, _ := capture(t, fresh)
+	freshState, freshRefs := capture(t, fresh)
 	require.Equal(t, state, freshState)
 	require.Equal(t, refs, freshRefs)
 	require.Equal(t, deleteCountersOf(m).bodies, deleteCountersOf(fresh).bodies)
@@ -92,7 +92,6 @@ func requireRestoreMatches(t *testing.T, m *Machine, j *fakeJournal) {
 func TestDeleteQueueDropsItsPendingDeadLetters(t *testing.T) {
 	for _, plan := range []bool{false, true} {
 		m := &Machine{}
-		upgrade(t, m)
 		var j fakeJournal
 		before := deleteCountersOf(m)
 		rejectInto(t, m, &j, "src", 5, plan)
@@ -113,7 +112,6 @@ func TestDeleteQueueDropsItsPendingDeadLetters(t *testing.T) {
 
 func TestDeleteQueueKeepsOtherSourcesDeadLetters(t *testing.T) {
 	m := &Machine{}
-	upgrade(t, m)
 	var j fakeJournal
 	rejectInto(t, m, &j, "a", 3, true)
 	afterA := deleteCountersOf(m)
@@ -140,16 +138,8 @@ func TestDeleteQueueKeepsOtherSourcesDeadLetters(t *testing.T) {
 	require.Zero(t, j.live())
 }
 
-func TestDeleteQueueKeepsDeadLettersAtVersionZero(t *testing.T) {
-	m := &Machine{}
-	var j fakeJournal
-	rejectInto(t, m, &j, "src", 2, false)
-	deleteQueue(t, m, "src")
-	require.Equal(t, 2, pendingFrom(m, "src"), "version 0 replicas keep them, so replicas replaying old logs agree")
-}
-
 func TestDeleteSourceKeepsLentDestinations(t *testing.T) {
-	f := newCustodyFix(t, MachineVersionCrossLend, 4, 40<<10)
+	f := newCustodyFix(t, 4, 40<<10)
 	a, b, c, d := f.ids[0], f.ids[1], f.ids[2], f.ids[3]
 	require.EqualValues(t, 1, f.update(DeadLetterUpdate{ID: a, Plan: []string{"a", "b"}}))
 	require.EqualValues(t, 1, f.update(DeadLetterUpdate{ID: b, Plan: []string{"a"}}))
@@ -164,11 +154,11 @@ func TestDeleteSourceKeepsLentDestinations(t *testing.T) {
 	deleteQueue(t, f.m, "src")
 
 	_, gone := f.m.state.DeadLetters[c]
-	require.False(t, gone, "an entry with no lend is dropped as at version 2")
-	require.Equal(t, []string{"a"}, f.m.state.DeadLetters[a].Remaining, "a lent, unconfirmed destination is kept")
-	require.Equal(t, []string{"a"}, f.m.state.DeadLetters[a].Lent)
+	require.False(t, gone, "an entry with no lend is dropped")
+	require.Equal(t, QueueNames{"a"}, f.m.state.DeadLetters[a].Remaining, "a lent, unconfirmed destination is kept")
+	require.Equal(t, QueueNames{"a"}, f.m.state.DeadLetters[a].Lent)
 	require.Empty(t, f.m.state.DeadLetters[d].Remaining, "a non-lent destination is dropped")
-	require.Equal(t, []string{"a"}, f.m.state.DeadLetters[d].Lent)
+	require.Equal(t, QueueNames{"a"}, f.m.state.DeadLetters[d].Lent)
 	require.Equal(t, 3, f.j.live())
 	require.True(t, f.m.HasDeadLetters(), "a is still owed its kind 26 record")
 	require.Equal(t, []uint64{a}, f.m.state.deadLetterIDs)
@@ -184,13 +174,12 @@ func TestDeleteSourceKeepsLentDestinations(t *testing.T) {
 	f.requireNoLeak()
 }
 
-func TestDeleteSourceAtVersionTwoStillDropsEverything(t *testing.T) {
-	f := newCustodyFix(t, MachineVersionRefMove, 3, 40<<10, "a", "b")
+func TestDeleteSourceWithoutLendsDropsEverything(t *testing.T) {
+	f := newCustodyFix(t, 3, 40<<10, "a", "b")
 	deleteQueue(t, f.m, "src")
 	f.requireNoLeak()
 	for _, plan := range []bool{false, true} {
 		m := &Machine{}
-		toVersion(t, m, MachineVersionRefMove)
 		var j fakeJournal
 		rejectInto(t, m, &j, "src", 3, plan)
 		deleteQueue(t, m, "src")

@@ -29,13 +29,10 @@ func TestQueueMachineFencesAttemptsAcrossReplayAndRestore(t *testing.T) {
 	require.EqualValues(t, 1, first.Queue.Ready)
 	require.Equal(t, first, apply(t, m, a))
 
-	before, err := m.Snapshot()
-	require.NoError(t, err)
+	before := mustSnapshot(t, m)
 	restored := &Machine{}
 	require.NoError(t, restored.Restore(before))
-	after, err := restored.Snapshot()
-	require.NoError(t, err)
-	require.Equal(t, before, after)
+	require.Equal(t, before, mustSnapshot(t, restored))
 	require.Equal(t, first, apply(t, restored, a))
 
 	b.Kind, b.Sequence, b.Attempt = AckMessage, 1, first.Result.Delivery.Attempt
@@ -115,17 +112,17 @@ func TestQueueMachineOwnerAndSequencingAreDurable(t *testing.T) {
 	require.NoError(t, apply(t, m, c).Err())
 	require.NoError(t, apply(t, m, c).Err())
 
-	snap, err := m.Snapshot()
-	require.NoError(t, err)
+	snap := mustSnapshot(t, m)
 	require.Error(t, m.Restore([]byte(`{"Version":1}`)))
 	require.Equal(t, snap, mustSnapshot(t, m))
 }
 
+// mustSnapshot is the ref snapshot state of m without its refs, which is all there is when no
+// body has a journal span.
 func mustSnapshot(t *testing.T, m *Machine) []byte {
 	t.Helper()
-	snap, err := m.Snapshot()
-	require.NoError(t, err)
-	return snap
+	state, _ := capture(t, m)
+	return state
 }
 
 func apply(t *testing.T, m *Machine, command QueueCommand) QueueResponse {

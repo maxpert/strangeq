@@ -66,7 +66,7 @@ func TestDefaultJournalClusterBootstrapsAndRestartsWithoutBolt(t *testing.T) {
 		}))
 		require.Empty(t, boltFiles, "journal broker wrote bbolt Raft state")
 		require.Len(t, journals, 1, "all catalog and data groups must share one node journal")
-		require.FileExists(t, filepath.Join(dir, "journal-identity-v1.json"))
+		require.FileExists(t, filepath.Join(dir, "journal-identity-v2.msgp"))
 		require.NoFileExists(t, filepath.Join(dir, "identity.json"), "old binaries must stop at the missing legacy identity")
 	}
 }

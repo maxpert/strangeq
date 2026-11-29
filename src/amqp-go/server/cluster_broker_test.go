@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"net"
 	"sync"
@@ -20,12 +21,48 @@ import (
 type localClusterMachine struct {
 	mu      sync.Mutex
 	machine ClusterMachine
+	// capMessages, when set, refuses a publish to a queue that already holds that
+	// many messages, as a full shard does. The machine's own caps are far too
+	// large for a test to reach.
+	capMessages int
 }
+
+// shardTestMessages is the per-queue message cap of a test shard that must fill.
+const shardTestMessages = 64
 
 func (c *localClusterMachine) Submit(_ context.Context, _ string, p []byte) ([]byte, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.capMessages != 0 && c.machineFull(p) {
+		return capacityFrame(), nil
+	}
 	return c.machine.Apply(p), nil
+}
+
+func (c *localClusterMachine) machineFull(wire []byte) bool {
+	command, err := clusterqueue.DecodeCommand(wire)
+	if err != nil || command.Kind != clusterqueue.PublishMessage && command.Kind != clusterqueue.PublishBatch {
+		return false
+	}
+	describe, err := clusterqueue.EncodeCommand(clusterqueue.QueueCommand{Kind: clusterqueue.DescribeQueue, Queue: command.Queue})
+	if err != nil {
+		return false
+	}
+	info, err := clusterqueue.DecodeResponse(c.machine.Apply(describe))
+	return err == nil && info.Err() == nil && info.Queue.Ready+info.Queue.Unacknowledged >= uint64(c.capMessages)
+}
+
+// capacityFrame is the reply of a shard that refuses a publish for room.
+func capacityFrame() []byte {
+	refusal := clusterqueue.QueueResponse{Code: "capacity"}
+	metadata, err := refusal.MarshalMsg(nil)
+	if err != nil {
+		panic(err)
+	}
+	// Tag 5, reply kind 0xC0, no flags, then metaLen and bodyLen.
+	frame := binary.BigEndian.AppendUint32([]byte{5, 0xC0, 0}, uint32(len(metadata)))
+	frame = binary.BigEndian.AppendUint32(frame, 0)
+	return append(frame, metadata...)
 }
 
 func TestClusterBrokersShareQueueAndFenceSettlement(t *testing.T) {
@@ -74,8 +111,7 @@ func TestClusterNamedExchangeFencesDeletedQueueAfterRestore(t *testing.T) {
 	require.NoError(t, b.DeclareExchange("events", "topic", true, false, false, nil))
 	require.NoError(t, b.BindQueue("jobs", "events", "jobs.*", nil))
 
-	snapshot, err := state.machine.Snapshot()
-	require.NoError(t, err)
+	snapshot := captureShardSnapshot(t, &state.machine)
 	restored := &localClusterMachine{}
 	require.NoError(t, restored.machine.Restore(snapshot))
 	remote := NewClusterBroker(restored)

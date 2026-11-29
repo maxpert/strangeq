@@ -100,7 +100,7 @@ func TestAckClaimRunLimitGuards(t *testing.T) {
 	})
 
 	t.Run("assignment_session", func(t *testing.T) {
-		peer := &assignmentApplyingPeer{&assignmentAckGatherPeer{localClusterMachine: localClusterMachine{machine: *NewClusterAssignmentMachine()},
+		peer := &assignmentApplyingPeer{&assignmentAckGatherPeer{localClusterMachine: localClusterMachine{machine: *NewClusterMachine()},
 			acks: make(chan clusterqueue.QueueCommand, 8), commit: make(chan struct{})}}
 		close(peer.commit)
 		b := NewClusterBroker(peer)

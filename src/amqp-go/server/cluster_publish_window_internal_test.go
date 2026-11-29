@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -12,42 +11,29 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-var (
-	_ clusterOrderedSubmitter = (*windowFake)(nil)
-	_ clusterMachineVersion   = (*windowFake)(nil)
-)
+var _ clusterOrderedSubmitter = (*windowFake)(nil)
 
-// versionless has SubmitOrdered but cannot say which machine version runs.
-type versionless struct{ ClusterSubmitter }
-
-func (versionless) SubmitOrdered(context.Context, string, []byte) (func(context.Context) ([]byte, error), error) {
-	return nil, errors.New("unused")
-}
-
-func TestPublishWindowLimitNeedsOrderedSubmitAndVersion5(t *testing.T) {
+func TestPublishWindowLimitNeedsOrderedSubmit(t *testing.T) {
 	var none *ClusterBroker
 	require.Equal(t, 1, none.publishWindowLimit())
 	require.Equal(t, 1, NewClusterBroker(&localClusterMachine{}).publishWindowLimit(), "a cluster that submits synchronously keeps one batch in flight")
-	require.Equal(t, 1, NewClusterBroker(versionless{&localClusterMachine{}}).publishWindowLimit(), "an unknown machine version is not trusted")
-	for version, want := range map[uint32]int{0: 1, 4: 1, 5: clusterWindowBatches} {
-		require.Equal(t, want, NewClusterBroker(&windowFake{uncertainSubmitter: &uncertainSubmitter{}, version: version}).publishWindowLimit(), "version %d", version)
-	}
+	require.Equal(t, clusterWindowBatches, NewClusterBroker(&windowFake{uncertainSubmitter: &uncertainSubmitter{}}).publishWindowLimit())
 }
 
-// localWindowFake is a version 5 cluster on a lone process-durability node,
+// localWindowFake is a cluster on a lone process-durability node,
 // which takes owned publishes.
 type localWindowFake struct{ *windowFake }
 
 func (localWindowFake) SupportsOwnedPublishes() bool { return true }
 
 func TestPublishWindowShutOnALocalProcessNode(t *testing.T) {
-	fake := &windowFake{uncertainSubmitter: &uncertainSubmitter{}, version: uint32(clusterqueue.MachineVersionPipelines)}
+	fake := &windowFake{uncertainSubmitter: &uncertainSubmitter{}}
 	require.Equal(t, clusterWindowBatches, NewClusterBroker(fake).publishWindowLimit())
 	require.Equal(t, 1, NewClusterBroker(localWindowFake{fake}).publishWindowLimit(),
 		"a commit that waits for no sync and no peer has nothing for a window to overlap")
 }
 
-// roomWindowFake is a version 5 cluster whose node reports how many bytes its
+// roomWindowFake is a cluster whose node reports how many bytes its
 // publish windows may keep in flight.
 type roomWindowFake struct {
 	*windowFake
@@ -193,7 +179,7 @@ func TestPublishWindowIssueIgnoresEmptyAndClosedBursts(t *testing.T) {
 	require.NoError(t, (*clusterPublishBurst)(nil).issue())
 	require.NoError(t, (&clusterPublishBurst{}).issue())
 
-	w := newWindowRig(t, 5, nil)
+	w := newWindowRig(t, nil)
 	w.conn.Closed.Store(true)
 	w.add("", w.queue, "a", "b")
 	require.NoError(t, w.burst.issue())
@@ -203,7 +189,7 @@ func TestPublishWindowIssueIgnoresEmptyAndClosedBursts(t *testing.T) {
 
 func TestPublishWindowIssueFallsBackToTheSynchronousPath(t *testing.T) {
 	t.Run("one message", func(t *testing.T) {
-		w := newWindowRig(t, 5, nil)
+		w := newWindowRig(t, nil)
 		w.add("", w.queue, "a")
 		require.NoError(t, w.burst.issue())
 		w.requireAcked(1)
@@ -211,7 +197,7 @@ func TestPublishWindowIssueFallsBackToTheSynchronousPath(t *testing.T) {
 		require.Zero(t, submits, "a lone message is not a batch")
 	})
 	t.Run("capacity hint", func(t *testing.T) {
-		w := newWindowRig(t, 5, nil)
+		w := newWindowRig(t, nil)
 		w.b.capacity.refused(w.b.capacityKey(w.queue), false)
 		w.add("", w.queue, "a", "b")
 		require.NoError(t, w.burst.issue())
@@ -220,7 +206,7 @@ func TestPublishWindowIssueFallsBackToTheSynchronousPath(t *testing.T) {
 		require.Zero(t, submits, "a shard that refused for room is probed one batch at a time")
 	})
 	t.Run("no channel", func(t *testing.T) {
-		w := newWindowRig(t, 5, nil)
+		w := newWindowRig(t, nil)
 		w.add("", w.queue, "a", "b")
 		w.conn.Channels.Delete(w.ch.ID)
 		require.NoError(t, w.burst.issue())
@@ -228,7 +214,7 @@ func TestPublishWindowIssueFallsBackToTheSynchronousPath(t *testing.T) {
 		require.Zero(t, submits)
 	})
 	t.Run("fanout and unroutable", func(t *testing.T) {
-		w := newWindowRig(t, 5, withCatalog)
+		w := newWindowRig(t, withCatalog)
 		_, err := w.b.DeclareQueue("other", true, false, false, nil)
 		require.NoError(t, err)
 		require.NoError(t, w.b.DeclareExchange("fan", "fanout", true, false, false, nil))
@@ -248,7 +234,7 @@ func TestPublishWindowIssueFallsBackToTheSynchronousPath(t *testing.T) {
 
 // A synchronous publish settles every batch issued before it.
 func TestPublishWindowFlushSettlesIssuedBatchesFirst(t *testing.T) {
-	w := newWindowRig(t, 5, nil)
+	w := newWindowRig(t, nil)
 	w.wf.holdCommits()
 	w.add("", w.queue, "a", "b")
 	require.NoError(t, w.burst.issue())
@@ -267,7 +253,7 @@ func TestPublishWindowFlushSettlesIssuedBatchesFirst(t *testing.T) {
 // A batch that cannot be encoded fails like any other publish error, and the
 // batches issued before it still settle.
 func TestPublishWindowFailsABatchItCannotEncode(t *testing.T) {
-	w := newWindowRig(t, 5, nil)
+	w := newWindowRig(t, nil)
 	w.wf.holdCommits()
 	w.add("", w.queue, "a", "b")
 	require.NoError(t, w.burst.issue())
@@ -280,7 +266,7 @@ func TestPublishWindowFailsABatchItCannotEncode(t *testing.T) {
 }
 
 func TestPublishWindowSettlesAfterWakeWithoutFrames(t *testing.T) {
-	w := newWindowRig(t, 5, nil)
+	w := newWindowRig(t, nil)
 	w.wf.holdCommits()
 	w.add("", w.queue, "a", "b")
 	require.NoError(t, w.burst.issue())

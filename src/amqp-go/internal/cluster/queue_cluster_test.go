@@ -41,12 +41,6 @@ func newQueueCluster(t *testing.T, size, seeds int, quota int64) *queueCluster {
 
 func newQueueClusterShards(t *testing.T, size, seeds int, quota int64, shards uint64) *queueCluster {
 	t.Helper()
-	return newQueueClusterAt(t, size, seeds, quota, shards, clusterqueue.MachineVersionIndexed)
-}
-
-// newQueueClusterAt starts every new group at machine version version.
-func newQueueClusterAt(t *testing.T, size, seeds int, quota int64, shards uint64, version uint8) *queueCluster {
-	t.Helper()
 	token := make([]byte, 32)
 	_, err := rand.Read(token)
 	require.NoError(t, err)
@@ -54,15 +48,13 @@ func newQueueClusterAt(t *testing.T, size, seeds int, quota int64, shards uint64
 	for i := range peers {
 		peers[i] = Peer{ID: uint64(i + 1), Address: journalTestPeerAddress(t)}
 	}
-	upgrade, err := clusterqueue.EncodeUpgradeMachine(version)
-	require.NoError(t, err)
 	c := &queueCluster{t: t, nodes: make([]*Node, size), machines: make([]*clusterqueue.Machine, size)}
 	root := t.TempDir()
 	for i, peer := range peers {
 		cfg := Config{
 			ClusterID: "queue-cluster", Peer: peer, Listen: peer.Address, Directory: filepath.Join(root, fmt.Sprint(peer.ID)),
 			Seeds: peers[:seeds], Shards: shards, AllowInsecure: true, Token: base64.RawURLEncoding.EncodeToString(token),
-			UpgradeCommand: upgrade, JournalQuotaBytes: quota,
+			JournalQuotaBytes: quota,
 		}
 		cfg.NewMachine = func(uint64) clusterraft.Machine {
 			m := &clusterqueue.Machine{}
@@ -211,9 +203,8 @@ type machineImage struct {
 
 func captureImage(t *testing.T, m *clusterqueue.Machine) machineImage {
 	t.Helper()
-	state, refs, legacy, err := m.CaptureRefSnapshot()()
+	state, refs, err := m.CaptureRefSnapshot()()
 	require.NoError(t, err)
-	require.False(t, legacy, "the shard must be upgraded to the indexed state")
 	var crcs []uint32
 	for _, ref := range refs {
 		crcs = append(crcs, ref.CRC)
@@ -245,7 +236,6 @@ func TestTokenMsgSnapInstalledEndToEnd(t *testing.T) {
 	leader := c.start(0)
 	require.Equal(t, 0, c.leader())
 	s := openQueueSession(t, leader, "backlog")
-	submitCommand(t, leader, clusterqueue.QueueCommand{Kind: clusterqueue.UpgradeMachine, MachineVersion: clusterqueue.MachineVersionIndexed})
 	for i := 0; i < 5; i++ {
 		s.publish(leader, queueBodies(i*20, 20, 4096))
 	}
@@ -291,7 +281,6 @@ func TestFollowerCatchesUpPastOldCapsByTokenSnapshot(t *testing.T) {
 	leader := c.nodes[leaderIndex]
 	followerIndex := (leaderIndex + 1) % 3
 	s := openQueueSession(t, leader, "backlog")
-	submitCommand(t, leader, clusterqueue.QueueCommand{Kind: clusterqueue.UpgradeMachine, MachineVersion: clusterqueue.MachineVersionIndexed})
 	s.publish(leader, queueBodies(0, batch, bodySize))
 	c.waitCaughtUp(followerIndex, leaderIndex)
 
@@ -343,7 +332,6 @@ func TestPromotionUnderContinuousLoad(t *testing.T) {
 	leader := c.start(0)
 	require.Equal(t, 0, c.leader())
 	s := openQueueSession(t, leader, "load")
-	submitCommand(t, leader, clusterqueue.QueueCommand{Kind: clusterqueue.UpgradeMachine, MachineVersion: clusterqueue.MachineVersionIndexed})
 	s.publish(leader, queueBodies(0, 20, 2048))
 
 	ctx, stop := context.WithCancel(context.Background())

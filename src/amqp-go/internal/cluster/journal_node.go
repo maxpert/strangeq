@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -13,14 +14,56 @@ import (
 
 const (
 	boltIdentityFile             = "identity.json"
-	journalIdentityFile          = "journal-identity-v1.json"
-	smallBodyJournalIdentityFile = "journal-small-body-identity-v1.json"
+	journalIdentityFile          = "journal-identity-v2.msgp"
+	smallBodyJournalIdentityFile = "journal-small-body-identity-v2.msgp"
+	catalogCacheFile             = "catalog-cache-v2"
 	clusterStorageModeFile       = "raft-storage-mode-v1"
 	clusterProvisionTemp         = ".cluster-provision-"
 	journalDirectory             = "raft-journal"
 	journalProvisionedFile       = "journal-provisioned-v1"
 	deadLetterStorageModeSuffix  = "-dead-letter-v2"
+	// formatEpochSuffix ends every storage mode this build writes. Bump it, machineFormat and
+	// peerProtocolBase together on the next format change.
+	formatEpochSuffix = "-format-io8b"
 )
+
+// ErrOlderDataDir is returned when a data directory was written by an older storage format.
+var ErrOlderDataDir = errors.New("data directory was written by an older StrangeQ storage format")
+
+// olderFormatMarkers are the files an earlier build wrote under names this build no longer uses.
+var olderFormatMarkers = [...]string{"journal-identity-v1.json", "journal-small-body-identity-v1.json", "peer-activation-v1.json", "catalog-cache"}
+
+// refuseOlderFormat fails when dir holds an older build's identity, activation or catalog cache
+// file, or a storage mode that doesn't end in the current epoch. It only reads, so a refused
+// directory is left exactly as it was.
+func refuseOlderFormat(dir string) error {
+	for _, name := range olderFormatMarkers {
+		_, err := os.Lstat(filepath.Join(dir, name))
+		if err == nil {
+			return olderDataDir(dir, name)
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	mode, err := os.ReadFile(filepath.Join(dir, clusterStorageModeFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !strings.HasSuffix(string(mode), formatEpochSuffix) {
+		return olderDataDir(dir, fmt.Sprintf("%s = %q", clusterStorageModeFile, mode))
+	}
+	return nil
+}
+
+func olderDataDir(dir, evidence string) error {
+	return fmt.Errorf("%w: %s holds %s; this build reads only storage format %q and does not migrate. "+
+		"Move the directory aside and start with an empty one, or run the build that wrote it",
+		ErrOlderDataDir, dir, evidence, strings.TrimPrefix(formatEpochSuffix, "-format-"))
+}
 
 type nodeJournalOwner interface {
 	OpenGroup(clusterraft.Config) (*clusterraft.Group, error)
@@ -34,6 +77,7 @@ type nodeJournalOwner interface {
 	PublishRoom() int64
 	WriteStats() clusterraft.JournalWriteStats
 	RetentionStats() clusterraft.JournalRetentionStats
+	ReadStats() clusterraft.JournalReadStats
 	NoteBusyRefusal()
 	Close() error
 }
@@ -90,7 +134,7 @@ func (n *Node) storageIdentity() (name, mode string, err error) {
 			return "", "", fmt.Errorf("cluster storage mode %s conflicts with persistent %s", mode, other)
 		}
 	}
-	mode += deadLetterStorageModeSuffix
+	mode += deadLetterStorageModeSuffix + formatEpochSuffix
 	if err := n.checkStorageModeClaim(mode); err != nil {
 		return "", "", err
 	}

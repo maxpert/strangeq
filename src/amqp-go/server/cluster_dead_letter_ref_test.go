@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"fmt"
 	"sync"
 	"testing"
@@ -34,17 +33,10 @@ type refMoveFixture struct {
 	committed [][]byte
 }
 
-func newRefMoveFixture(t *testing.T, version uint8) (*ClusterBroker, *refMoveFixture) {
+func newRefMoveFixture(t *testing.T) (*ClusterBroker, *refMoveFixture) {
 	t.Helper()
 	f := &refMoveFixture{kinds: map[clusterqueue.QueueCommandKind]int{}}
-	b := NewClusterBroker(f)
-	if version != 0 {
-		upgrade, err := clusterqueue.EncodeUpgradeMachine(version)
-		require.NoError(t, err)
-		_, err = f.Submit(t.Context(), "", upgrade)
-		require.NoError(t, err)
-	}
-	return b, f
+	return NewClusterBroker(f), f
 }
 
 func (f *refMoveFixture) WorkShard(string) uint64 {
@@ -220,7 +212,7 @@ func claimAll(t *testing.T, b *ClusterBroker, queue string, count int) []cluster
 
 func TestClusterDeadLetterFallsBackToRefMoveWhenBusy(t *testing.T) {
 	const count = 8
-	b, f := newRefMoveFixture(t, clusterqueue.MachineVersionRefMove)
+	b, f := newRefMoveFixture(t)
 	stageRefSource(t, b, "source", "destination", refBodies(count, 4<<10))
 	f.setErrors(clusterraft.ErrQuotaPressure, nil)
 
@@ -243,7 +235,7 @@ func TestClusterDeadLetterFallsBackToRefMoveWhenBusy(t *testing.T) {
 }
 
 func TestClusterDeadLetterCopiesWhenNotBusy(t *testing.T) {
-	b, f := newRefMoveFixture(t, clusterqueue.MachineVersionRefMove)
+	b, f := newRefMoveFixture(t)
 	stageRefSource(t, b, "source", "destination", refBodies(4, 1<<10))
 	drain(t, b, f)
 	require.Zero(t, f.count(clusterqueue.MoveDeadLetterRefs))
@@ -264,11 +256,11 @@ func TestClusterDeadLetterRefMoveMatchesCopyBytes(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const count = 3
-			byRef, fRef := newRefMoveFixture(t, clusterqueue.MachineVersionRefMove)
+			byRef, fRef := newRefMoveFixture(t)
 			byRef.compressBodies, byRef.compressSmallBodies = tc.pack, tc.small
 			stageRefSource(t, byRef, "source", "destination", refBodies(count, tc.size))
 
-			byCopy, fCopy := newRefMoveFixture(t, clusterqueue.MachineVersionRefMove)
+			byCopy, fCopy := newRefMoveFixture(t)
 			byCopy.compressBodies, byCopy.compressSmallBodies = tc.pack, tc.small
 			fRef.replayInto(t, fCopy)
 
@@ -322,7 +314,7 @@ func xDeathCount(t *testing.T, message *protocol.Message, queue string) int64 {
 }
 
 func TestClusterDeadLetterRefMoveCycleIncrementsXDeath(t *testing.T) {
-	b, f := newRefMoveFixture(t, clusterqueue.MachineVersionRefMove)
+	b, f := newRefMoveFixture(t)
 	f.setErrors(clusterraft.ErrQuotaPressure, nil)
 	body := bytes.Repeat([]byte("cycle"), 1000)
 	for name, target := range map[string]string{"a": "b", "b": "a"} {
@@ -346,21 +338,8 @@ func TestClusterDeadLetterRefMoveCycleIncrementsXDeath(t *testing.T) {
 	require.EqualValues(t, 1, xDeathCount(t, message, "b"))
 }
 
-func TestClusterDeadLetterNoRefMoveBelowVersion2(t *testing.T) {
-	b, f := newRefMoveFixture(t, clusterqueue.MachineVersionIndexed)
-	stageRefSource(t, b, "source", "destination", refBodies(3, 1<<10))
-	f.setErrors(clusterraft.ErrQuotaPressure, nil)
-	var cursor deadLetterCursor
-	for range 3 {
-		cursor, _ = b.advanceClusterDeadLetter(t.Context(), f, 1, cursor)
-	}
-	require.Zero(t, f.count(clusterqueue.MoveDeadLetterRefs), "a version 1 shard refuses kind 25")
-	require.Zero(t, b.DeadLetterRefMoves())
-	require.True(t, f.pending(), "entries stay pending")
-}
-
 func TestClusterDeadLetterCrossShardNeverRefMoves(t *testing.T) {
-	b, f := newRefMoveFixture(t, clusterqueue.MachineVersionRefMove)
+	b, f := newRefMoveFixture(t)
 	f.crossed = true
 	stageRefSource(t, b, "source", "destination", refBodies(3, 1<<10))
 	f.setErrors(clusterraft.ErrQuotaPressure, nil)
@@ -370,11 +349,10 @@ func TestClusterDeadLetterCrossShardNeverRefMoves(t *testing.T) {
 	}
 	require.Zero(t, f.count(clusterqueue.MoveDeadLetterRefs))
 	require.Positive(t, f.copies())
-	require.True(t, f.pending())
 }
 
 func TestClusterDeadLetterNoRefMoveOnPlainBusy(t *testing.T) {
-	b, f := newRefMoveFixture(t, clusterqueue.MachineVersionRefMove)
+	b, f := newRefMoveFixture(t)
 	stageRefSource(t, b, "source", "destination", refBodies(3, 1<<10))
 	f.setErrors(clusterraft.ErrBusy, nil)
 	var cursor deadLetterCursor
@@ -387,7 +365,7 @@ func TestClusterDeadLetterNoRefMoveOnPlainBusy(t *testing.T) {
 }
 
 func TestClusterDeadLetterRestOfPageGoesStraightToRefMoves(t *testing.T) {
-	b, f := newRefMoveFixture(t, clusterqueue.MachineVersionRefMove)
+	b, f := newRefMoveFixture(t)
 	stageRefSource(t, b, "source-0", "target-0", refBodies(1, 1<<10))
 	stageRefSource(t, b, "source-1", "target-1", refBodies(1, 1<<10))
 	stageRefSource(t, b, "source-2", "target-2", refBodies(1, 1<<10))
@@ -402,7 +380,7 @@ func TestClusterDeadLetterRestOfPageGoesStraightToRefMoves(t *testing.T) {
 }
 
 func TestClusterDeadLetterRefCapacityReplySkipsShardForASecond(t *testing.T) {
-	b, f := newRefMoveFixture(t, clusterqueue.MachineVersionRefMove)
+	b, f := newRefMoveFixture(t)
 	stageRefSource(t, b, "source", "destination", refBodies(3, 1<<10))
 	f.setErrors(clusterraft.ErrQuotaPressure, nil)
 	f.refReply = fakeRefReply(t, clusterqueue.QueueResponse{Code: "capacity"})
@@ -440,7 +418,7 @@ func TestClusterDeadLetterRefReplyAcceptance(t *testing.T) {
 		{"nothing applied", clusterqueue.QueueResponse{Code: "invalid-command"}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			b, f := newRefMoveFixture(t, clusterqueue.MachineVersionRefMove)
+			b, f := newRefMoveFixture(t)
 			stageRefSource(t, b, "source", "destination", refBodies(2, 1<<10))
 			f.setErrors(clusterraft.ErrQuotaPressure, nil)
 			f.refReply = fakeRefReply(t, tc.reply)
@@ -453,7 +431,7 @@ func TestClusterDeadLetterRefReplyAcceptance(t *testing.T) {
 func TestClusterDeadLetterSplitsRefBatchAtCapacity(t *testing.T) {
 	// 31 prefixes of 3 KiB fit the 32 record limit but not 64 KiB.
 	const count = 31
-	b, f := newRefMoveFixture(t, clusterqueue.MachineVersionRefMove)
+	b, f := newRefMoveFixture(t)
 	_, err := b.DeclareQueue("source", true, false, false, refPolicy("destination"))
 	require.NoError(t, err)
 	_, err = b.DeclareQueue("destination", true, false, false, nil)
@@ -475,9 +453,10 @@ func TestClusterDeadLetterSplitsRefBatchAtCapacity(t *testing.T) {
 
 func fakeRefReply(t *testing.T, r clusterqueue.QueueResponse) []byte {
 	t.Helper()
-	metadata, err := json.Marshal(r)
+	metadata, err := r.MarshalMsg(nil)
 	require.NoError(t, err)
-	frame := []byte{1}
+	// Tag 5, reply kind 0xC0, no flags, then metaLen and bodyLen.
+	frame := []byte{5, 0xC0, 0}
 	frame = binary.BigEndian.AppendUint32(frame, uint32(len(metadata)))
 	frame = binary.BigEndian.AppendUint32(frame, 0)
 	return append(frame, metadata...)
@@ -516,7 +495,7 @@ func TestClusterDeadLetterPressureBacksOffAndSkipsAuthorizeRounds(t *testing.T) 
 		t.Skip("runs the worker for five seconds")
 	}
 	const count = 4
-	b, f := newRefMoveFixture(t, clusterqueue.MachineVersionRefMove)
+	b, f := newRefMoveFixture(t)
 	stageRefSource(t, b, "source", "destination", refBodies(count, 1<<10))
 	f.setErrors(clusterraft.ErrQuotaPressure, clusterraft.ErrQuotaPressure)
 
@@ -542,13 +521,10 @@ func TestClusterDeadLetterPressureBacksOffAndSkipsAuthorizeRounds(t *testing.T) 
 }
 
 // A cross-shard copy is routed to a remote leader, and the refusal comes back
-// as the routed error: unavailable wrapping the pressure sentinel. The backoff
-// must engage exactly as it does for a direct refusal.
-func TestClusterDeadLetterCrossShardPressureBacksOff(t *testing.T) {
-	if testing.Short() {
-		t.Skip("runs the worker for five seconds")
-	}
-	b, f := newRefMoveFixture(t, clusterqueue.MachineVersionRefMove)
+// as the routed error: unavailable wrapping the pressure sentinel. It must count
+// as pressure exactly as a direct refusal does, so the shard lends instead.
+func TestClusterDeadLetterCrossShardRoutedPressureLends(t *testing.T) {
+	b, f := newRefMoveFixture(t)
 	f.crossed = true
 	stageRefSource(t, b, "source", "destination", refBodies(4, 1<<10))
 	routed := fmt.Errorf("%w: %w", cluster.ErrUnavailable, clusterraft.ErrQuotaPressure)
@@ -560,11 +536,8 @@ func TestClusterDeadLetterCrossShardPressureBacksOff(t *testing.T) {
 		defer close(done)
 		b.runClusterDeadLetterShard(ctx, f, 1, make(chan struct{}, 1), semaphore.NewWeighted(clusterDeadLetterPayloadBudget))
 	}()
-	time.Sleep(5 * time.Second)
-	rounds := f.authorizeOnlyRounds()
-	require.True(t, f.pending())
-	require.LessOrEqual(t, rounds, 6, "Authorize-only rounds")
-	require.GreaterOrEqual(t, rounds, 3, "the worker keeps trying")
+	require.Eventually(t, func() bool { return f.count(clusterqueue.PublishBorrowedDeadLetters) > 0 }, 5*time.Second, 20*time.Millisecond,
+		"routed pressure opens the lend window")
 	require.Zero(t, f.count(clusterqueue.MoveDeadLetterRefs), "cross-shard never moves by reference")
 
 	f.setErrors(nil, nil)
@@ -574,7 +547,7 @@ func TestClusterDeadLetterCrossShardPressureBacksOff(t *testing.T) {
 }
 
 func TestClusterDeadLetterPressureBackoffDoublesAndResets(t *testing.T) {
-	b, f := newRefMoveFixture(t, clusterqueue.MachineVersionRefMove)
+	b, f := newRefMoveFixture(t)
 	stageRefSource(t, b, "source", "destination", refBodies(2, 1<<10))
 	f.setErrors(clusterraft.ErrQuotaPressure, clusterraft.ErrQuotaPressure)
 
@@ -597,7 +570,7 @@ func TestClusterDeadLetterPressureBackoffDoublesAndResets(t *testing.T) {
 }
 
 func TestClusterDeadLetterPlainFailuresDoNotBackOff(t *testing.T) {
-	b, f := newRefMoveFixture(t, clusterqueue.MachineVersionRefMove)
+	b, f := newRefMoveFixture(t)
 	stageRefSource(t, b, "source", "destination", refBodies(2, 1<<10))
 	f.setErrors(clusterraft.ErrBusy, nil)
 	cursor, _ := b.advanceClusterDeadLetter(t.Context(), f, 1, deadLetterCursor{})

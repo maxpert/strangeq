@@ -25,7 +25,6 @@ func TestPublishFenceBoundedUnderPressure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Minute)
 	defer cancel()
 	rig := newRefPressureRig(t, ctx, group, refPressureEnvelope)
-	rig.propose(clusterqueue.QueueCommand{Kind: clusterqueue.UpgradeMachine, MachineVersion: clusterqueue.MachineVersionPublishDedup})
 
 	for fills := 0; !q.underPressure(); fills++ {
 		require.Less(t, fills, refPressureMaxFills, "no pressure: %s", env.diagnostics())

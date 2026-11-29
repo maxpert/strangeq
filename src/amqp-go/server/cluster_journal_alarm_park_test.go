@@ -29,6 +29,7 @@ func TestClusterJournalAlarmKeepsParkedProducerConnected(t *testing.T) {
 	}
 	const queue, messages, bodySize = "parked-alarm", 300, 256 << 10
 	submitter := &liveJournalSubmitter{}
+	submitter.capMessages = shardTestMessages
 	b := NewClusterBroker(submitter)
 	_, err := b.DeclareQueue(queue, true, false, false, nil)
 	require.NoError(t, err)

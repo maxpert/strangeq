@@ -6,28 +6,6 @@ const assignmentRequestTag = 0xa7
 const MaxAssignmentRequestBytes = 8 << 10
 const MaxSettlementAssignmentPageBytes = 64 << 10
 
-type AssignmentRequest struct {
-	Queue       string
-	Incarnation QueueID
-	Session     SessionID
-	Owner       string
-	After       AttemptID
-	Limit       uint32
-	Bytes       uint32
-}
-
-type assignmentPageHeader struct {
-	Through AttemptID
-	Count   uint32 `json:",omitempty"`
-	Code    string `json:",omitempty"`
-	// Ready is the queue depth after assignment, so a push consumer's gateway
-	// learns drain from pages the way a claim reply tells it.
-	Ready uint64 `json:",omitempty"`
-	// DeadLettering is the queue's dead letters still owed a destination copy.
-	// A peer that omits it reads as 0.
-	DeadLettering uint64 `json:",omitempty"`
-}
-
 // AssignmentDepth is the backlog a page reports besides its deliveries: the
 // queue's ready messages, and its dead letters that no destination holds yet.
 type AssignmentDepth struct {
@@ -48,23 +26,24 @@ func EncodeAssignmentRequest(request AssignmentRequest) ([]byte, error) {
 	if !request.valid() {
 		return nil, ErrInvalidCommand
 	}
-	frame, err := encodeFrame(request, nil)
+	var scratch [metaScratchBytes]byte
+	meta, err := request.MarshalMsg(scratch[:0])
 	if err != nil {
 		return nil, err
 	}
-	if len(frame) >= MaxAssignmentRequestBytes {
-		return nil, ErrInvalidCommand
-	}
-	return append([]byte{assignmentRequestTag}, frame...), nil
+	return appendFrame(assignmentRequestTag, kindAssignmentRequest, 0, meta, 0, 0)
 }
 
 func DecodeAssignmentRequest(data []byte) (AssignmentRequest, error) {
 	if !IsAssignmentRequest(data) || len(data) > MaxAssignmentRequestBytes {
 		return AssignmentRequest{}, ErrInvalidCommand
 	}
+	kind, flags, meta, body, err := parseFrame(data, assignmentRequestTag)
+	if err != nil || kind != kindAssignmentRequest || flags != 0 || len(body) != 0 {
+		return AssignmentRequest{}, ErrInvalidCommand
+	}
 	var request AssignmentRequest
-	body, err := decodeFrame(data[1:], &request)
-	if err != nil || len(body) != 0 || !request.valid() {
+	if rest, err := request.UnmarshalMsg(meta); err != nil || len(rest) != 0 || !request.valid() {
 		return AssignmentRequest{}, ErrInvalidCommand
 	}
 	return request, nil
@@ -77,7 +56,7 @@ func (m *Machine) CaptureAssignmentPage(request AssignmentRequest) (func() ([]by
 		return nil, 0, ErrInvalidCommand
 	}
 	deliveries, header := m.captureAssignmentDeliveries(request)
-	encode, size, err := captureInlineAssignmentPage(deliveries, header)
+	encode, size, err := captureInlineAssignmentPage(deliveries, header, m.stats.deliveryReads())
 	for _, delivery := range deliveries {
 		if delivery.readsJournal() {
 			// Even a small cold body is read when the page is encoded, so the
@@ -108,7 +87,7 @@ func (m *Machine) captureSettlementAssignment(c QueueCommand, queue *queueState,
 			return
 		}
 	}
-	encode, size, err := captureInlineAssignmentPage(deliveries, header)
+	encode, size, err := captureInlineAssignmentPage(deliveries, header, m.stats.deliveryReads())
 	if err == nil && size < MaxSettlementAssignmentPageBytes {
 		reply.AssignmentAfter = &after
 		reply.assignmentPageEncode = encode
@@ -138,17 +117,17 @@ func (m *Machine) readyCount(queue string) uint64 {
 	return 0
 }
 
-func captureInlineAssignmentPage(deliveries []Delivery, header assignmentPageHeader) (func() ([]byte, error), int, error) {
+func captureInlineAssignmentPage(deliveries []Delivery, header assignmentPageHeader, st *readStats) (func() ([]byte, error), int, error) {
 	size := len(deliveries) * claimBatchRecordBytes
 	for _, delivery := range deliveries {
 		size += delivery.bodySize()
 	}
 	return func() ([]byte, error) {
-		page, encodeErr := encodeFrameHeader(header, size)
+		page, encodeErr := assignmentPageFrame(frameTag, header, size)
 		if encodeErr != nil {
 			return nil, encodeErr
 		}
-		var plan coldReadPlan
+		plan := coldReadPlan{st: st}
 		for _, delivery := range deliveries {
 			page = delivery.appendPlannedRecord(page, &plan)
 		}
@@ -174,6 +153,29 @@ func (m *Machine) AssignmentReady(request AssignmentRequest) (bool, error) {
 	return request.After < session.AssignedThrough || assignmentsExhausted(queue, session), nil
 }
 
+// assignmentPageFrame starts an inline or replica page of the given tag: the prefix and metadata,
+// with room for bodySize more.
+func assignmentPageFrame(tag byte, header assignmentPageHeader, bodySize int) ([]byte, error) {
+	var scratch [metaScratchBytes]byte
+	meta, err := header.MarshalMsg(scratch[:0])
+	if err != nil {
+		return nil, err
+	}
+	return appendFrame(tag, kindAssignmentPage, 0, meta, bodySize, 0)
+}
+
+func decodeAssignmentPageHeader(data []byte, tag byte) (assignmentPageHeader, []byte, error) {
+	kind, flags, meta, body, err := parseFrame(data, tag)
+	if err != nil || kind != kindAssignmentPage || flags != 0 {
+		return assignmentPageHeader{}, nil, ErrInvalidCommand
+	}
+	var header assignmentPageHeader
+	if rest, err := header.UnmarshalMsg(meta); err != nil || len(rest) != 0 {
+		return assignmentPageHeader{}, nil, ErrInvalidCommand
+	}
+	return header, body, nil
+}
+
 func DecodeAssignmentPage(data []byte, request AssignmentRequest) ([]Delivery, AttemptID, error) {
 	deliveries, through, _, err := DecodeAssignmentPageReady(data, request)
 	return deliveries, through, err
@@ -184,8 +186,7 @@ func DecodeAssignmentPageReady(data []byte, request AssignmentRequest) ([]Delive
 	if !request.valid() {
 		return nil, request.After, AssignmentDepth{}, ErrInvalidCommand
 	}
-	var page assignmentPageHeader
-	body, err := decodeFrame(data, &page)
+	page, body, err := decodeAssignmentPageHeader(data, frameTag)
 	if err != nil || page.Through < request.After || page.Count > request.Limit ||
 		page.Ready > maxIndexedMessages || page.Code != "" && (page.Count != 0 || page.Through != request.After) {
 		return nil, request.After, AssignmentDepth{}, ErrInvalidCommand

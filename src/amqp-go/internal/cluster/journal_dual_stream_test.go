@@ -38,7 +38,7 @@ func TestDualJournalNodeUsesFreshStableParityStorage(t *testing.T) {
 	require.NoDirExists(t, filepath.Join(cfg.Directory, "raft-journal"))
 	mode, err := os.ReadFile(filepath.Join(cfg.Directory, "raft-storage-mode-v1"))
 	require.NoError(t, err)
-	require.Equal(t, "segmented-journal-two-stream-parity-v1"+deadLetterStorageModeSuffix, string(mode))
+	require.Equal(t, "segmented-journal-two-stream-parity-v1"+deadLetterStorageModeSuffix+formatEpochSuffix, string(mode))
 
 	assertInventory := func() {
 		t.Helper()
@@ -84,7 +84,7 @@ func TestDualJournalNodeResumesPartialProvisioning(t *testing.T) {
 	name, mode, err := stub.storageIdentity()
 	require.NoError(t, err)
 	require.NoError(t, stub.claimStorageMode(mode))
-	require.NoError(t, provisionFile(stub.path(name), encode(identity{
+	require.NoError(t, provisionFile(stub.path(name), encodeWire(&identity{
 		Peer: cfg.Peer, Cluster: cfg.ClusterID, Shards: cfg.Shards, Seeds: cfg.Seeds,
 	})))
 	first, err := clusterraft.OpenNodeJournalWithRangeSync(dualStreamTestPath(cfg, 0), true)

@@ -4,19 +4,21 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/maxpert/amqp-go/broker"
 	"github.com/maxpert/amqp-go/interfaces"
 	"github.com/maxpert/amqp-go/internal/clusterproposal"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
+	"github.com/maxpert/amqp-go/internal/clusterraft"
 	"github.com/maxpert/amqp-go/protocol"
+	"github.com/tinylib/msgp/msgp"
 )
 
 const (
@@ -29,38 +31,14 @@ const (
 	exchangePrune                = "prune"
 	exchangeList                 = "list"
 	maxExchangeSnapshot          = 8 << 20
-	exchangeSnapshotFraming      = 2
+	exchangeSnapshotFraming      = 8 // an empty exchangeSnapshot: map header, key "x", array header
+	exchangeSnapshotFormat  byte = 2
 	maxClusterExchanges          = 2048
 	maxExchangeBindings          = 4096
+	// maxExchangeCommand bounds a whole exchange entry. The largest legal one is a prune of
+	// maxExchangeBindings targets, about 1.1 MiB, so anything larger is refused unread.
+	maxExchangeCommand = 2 << 20
 )
-
-type clusterTarget struct {
-	Queue       string
-	Incarnation clusterqueue.QueueID
-}
-type clusterBinding struct {
-	Target    clusterTarget
-	Key       string
-	Arguments []byte
-}
-type clusterExchange struct {
-	Name, Type        string
-	Durable, Internal bool
-	Arguments         []byte
-	Bindings          []clusterBinding
-}
-type clusterExchangeCommand struct {
-	Kind, Name string
-	Exchange   clusterExchange
-	Binding    clusterBinding
-	IfUnused   bool
-	Prune      []clusterTarget
-}
-type clusterExchangeReply struct {
-	Code      string
-	Exchange  clusterExchange
-	Exchanges []clusterExchange
-}
 
 func (r clusterExchangeReply) err(name string) error {
 	switch r.Code {
@@ -86,25 +64,32 @@ type ClusterMachine struct {
 	queues        clusterqueue.Machine
 	exchanges     map[string]clusterExchange
 	exchangeBytes int
+	// exchangeStats is local telemetry behind a pointer, so the by-value copy a
+	// snapshot capture takes shares the counters. Apply is its only writer.
+	exchangeStats *exchangeStats
 }
 
-func NewClusterMachine() *ClusterMachine { return &ClusterMachine{} }
+// exchangeStats counts the exchange entries a machine applied and their bytes.
+type exchangeStats struct{ entries, bytes atomic.Uint64 }
+
+func NewClusterMachine() *ClusterMachine { return &ClusterMachine{exchangeStats: new(exchangeStats)} }
 
 // NewClusterHotPayloadMachine uses the node's shared, bounded delivery cache.
 func NewClusterHotPayloadMachine(cache *clusterqueue.HotPayloadCache) *ClusterMachine {
-	return &ClusterMachine{queues: clusterqueue.NewHotPayloadMachine(cache)}
+	return &ClusterMachine{queues: clusterqueue.NewHotPayloadMachine(cache), exchangeStats: new(exchangeStats)}
 }
 
-func NewClusterAssignmentMachine() *ClusterMachine {
-	return &ClusterMachine{queues: clusterqueue.NewAssignmentMachine()}
+// QueueStats reports the queue machine's counters with the exchange entries
+// this machine applied in slot 0, which no queue command kind uses. The caller
+// serializes it with apply, as Group.ObserveMachine does.
+func (m *ClusterMachine) QueueStats() clusterqueue.QueueStats {
+	stats := m.queues.QueueStats()
+	if m.exchangeStats != nil {
+		stats.AppliedEntries[0] = m.exchangeStats.entries.Load()
+		stats.AppliedBytes[0] = m.exchangeStats.bytes.Load()
+	}
+	return stats
 }
-
-func NewClusterHotPayloadAssignmentMachine(cache *clusterqueue.HotPayloadCache) *ClusterMachine {
-	return &ClusterMachine{queues: clusterqueue.NewHotPayloadAssignmentMachine(cache)}
-}
-
-// MachineVersion is the queue machine's replicated version.
-func (m *ClusterMachine) MachineVersion() uint8 { return m.queues.MachineVersion() }
 
 func (m *ClusterMachine) Apply(data []byte) []byte {
 	result, _ := m.ApplyCommitted(data, true)
@@ -134,9 +119,16 @@ func (m *ClusterMachine) ApplyCommitted(data []byte, wantReply bool) ([]byte, er
 	}
 	var request clusterExchangeCommand
 	var response clusterExchangeReply
-	if err := json.Unmarshal(data[1:], &request); err != nil {
+	if len(data) > maxExchangeCommand {
+		response.Code = "invalid"
+	} else if err := unmarshalExchange(&request, data[1:]); err != nil {
 		response.Code = "invalid"
 	} else {
+		if m.exchangeStats == nil {
+			m.exchangeStats = new(exchangeStats)
+		}
+		m.exchangeStats.entries.Add(1)
+		m.exchangeStats.bytes.Add(uint64(len(data)))
 		if !wantReply && (request.Kind == exchangeDescribe || request.Kind == exchangeList) {
 			return nil, nil
 		}
@@ -145,7 +137,17 @@ func (m *ClusterMachine) ApplyCommitted(data []byte, wantReply bool) ([]byte, er
 	if !wantReply {
 		return nil, nil
 	}
-	return json.Marshal(response)
+	return response.MarshalMsg(make([]byte, 0, response.Msgsize()))
+}
+
+// unmarshalExchange decodes exactly one value and refuses trailing bytes. msgp leaves absent
+// fields alone, so callers pass a zero target.
+func unmarshalExchange(target msgp.Unmarshaler, data []byte) error {
+	rest, err := target.UnmarshalMsg(data)
+	if err == nil && len(rest) != 0 {
+		err = errors.New("trailing bytes after cluster exchange value")
+	}
+	return err
 }
 
 // Query accepts exchange descriptions. The caller establishes a quorum fence.
@@ -153,14 +155,18 @@ func (m *ClusterMachine) Query(data []byte) ([]byte, error) {
 	if len(data) == 0 || data[0] != exchangePrefix {
 		return nil, errors.New("invalid cluster exchange query")
 	}
+	if len(data) > maxExchangeCommand {
+		return nil, errors.New("cluster exchange query exceeds its size limit")
+	}
 	var request clusterExchangeCommand
-	if err := json.Unmarshal(data[1:], &request); err != nil {
+	if err := unmarshalExchange(&request, data[1:]); err != nil {
 		return nil, err
 	}
 	if request.Kind != exchangeDescribe {
 		return nil, errors.New("unsupported cluster exchange query")
 	}
-	return json.Marshal(m.describeExchange(request.Name))
+	reply := m.describeExchange(request.Name)
+	return reply.MarshalMsg(make([]byte, 0, reply.Msgsize()))
 }
 
 func knownClusterExchange(name string) (clusterExchange, bool) {
@@ -192,12 +198,7 @@ func (m *ClusterMachine) applyExchange(request clusterExchangeCommand) clusterEx
 		return m.describeExchange(request.Name)
 	}
 	if request.Kind == exchangeList {
-		exchanges := make([]clusterExchange, 0, len(m.exchanges))
-		for _, exchange := range m.exchanges {
-			exchanges = append(exchanges, exchange)
-		}
-		slices.SortFunc(exchanges, func(a, b clusterExchange) int { return strings.Compare(a.Name, b.Name) })
-		return clusterExchangeReply{Exchanges: exchanges}
+		return clusterExchangeReply{Exchanges: sortedExchanges(m.exchanges)}
 	}
 	if len(request.Name) == 0 || len(request.Name) > 255 {
 		return clusterExchangeReply{Code: "invalid"}
@@ -279,25 +280,24 @@ func (m *ClusterMachine) applyExchange(request clusterExchangeCommand) clusterEx
 	return clusterExchangeReply{}
 }
 
-// An exchange appears both as a map key and as a record in the snapshot.
-// Include the colon and reserve a comma for every record.
+// sortedExchanges lists the exchanges by name, the order every snapshot and list reply uses.
+func sortedExchanges(exchanges map[string]clusterExchange) exchangeRecords {
+	list := make(exchangeRecords, 0, len(exchanges))
+	for _, exchange := range exchanges {
+		list = append(list, exchange)
+	}
+	slices.SortFunc(list, func(a, b clusterExchange) int { return strings.Compare(a.Name, b.Name) })
+	return list
+}
+
+// exchangeRecordSize is what an exchange charges against maxExchangeSnapshot. Msgsize is an upper
+// bound that depends only on field lengths, so every replica reaches the same decision whatever
+// bytes the strings hold.
 func exchangeRecordSize(ex clusterExchange) int {
 	if ex.Name == "" {
 		return 0
 	}
-	key, _ := json.Marshal(ex.Name)
-	record, _ := json.Marshal(ex)
-	return len(key) + 1 + len(record) + 1
-}
-
-// CaptureSnapshot freezes shard state for one encoder. The caller serializes
-// capture with machine changes and keeps journal sources open through encoding.
-func (m *ClusterMachine) CaptureSnapshot() func([]byte) ([]byte, error) {
-	captured := *m
-	captured.queues = m.queues.CloneForSnapshot()
-	// Binding updates replace their slices by copy, and arguments are immutable.
-	captured.exchanges = maps.Clone(m.exchanges)
-	return captured.AppendSnapshot
+	return ex.Msgsize()
 }
 
 func (m *ClusterMachine) AcceptsImmutableJournalCommands() bool {
@@ -314,41 +314,35 @@ func (m *ClusterMachine) CheckpointCostBytes() uint64 {
 	return m.queues.EstimatedSnapshotBytes() + uint64(m.exchangeBytes)
 }
 
-func (m *ClusterMachine) Snapshot() ([]byte, error) {
-	return m.AppendSnapshot(nil)
-}
-
-// AppendSnapshot appends a complete AMQP shard snapshot to dst.
-func (m *ClusterMachine) AppendSnapshot(dst []byte) ([]byte, error) {
-	header, exchangeSnapshot, err := exchangeSnapshotPrefix(m.exchanges)
-	if err != nil {
-		return nil, err
-	}
-	return m.queues.AppendSnapshot(dst, header[:], exchangeSnapshot)
-}
+// Snapshot only satisfies clusterraft.Machine: the shard state is indexed, so
+// CaptureRefSnapshot is the one way out and this always refuses.
+func (m *ClusterMachine) Snapshot() ([]byte, error) { return m.queues.Snapshot() }
 
 func exchangeSnapshotPrefix(exchanges map[string]clusterExchange) ([5]byte, []byte, error) {
-	exchangeSnapshot, err := json.Marshal(exchanges)
+	snapshot := exchangeSnapshot{Exchanges: sortedExchanges(exchanges)}
+	encoded, err := snapshot.MarshalMsg(make([]byte, 0, snapshot.Msgsize()))
 	if err != nil {
 		return [5]byte{}, nil, err
 	}
-	if len(exchangeSnapshot) > maxExchangeSnapshot {
+	if len(encoded) > maxExchangeSnapshot {
 		return [5]byte{}, nil, errors.New("cluster exchange snapshot exceeds its size limit")
 	}
-	header := [5]byte{1}
-	binary.BigEndian.PutUint32(header[1:], uint32(len(exchangeSnapshot)))
-	return header, exchangeSnapshot, nil
+	header := [5]byte{exchangeSnapshotFormat}
+	binary.BigEndian.PutUint32(header[1:], uint32(len(encoded)))
+	return header, encoded, nil
 }
 
+var _ clusterraft.RefSnapshotMachine = (*ClusterMachine)(nil)
+
 // CaptureRefSnapshot freezes shard state for one encoder, which runs off-lock.
-// The exchange JSON precedes the queue state exactly as in AppendSnapshot.
-func (m *ClusterMachine) CaptureRefSnapshot() func() ([]byte, []clusterproposal.BodyRef, bool, error) {
+// The exchange snapshot precedes the queue state, as in the ref snapshot layout.
+func (m *ClusterMachine) CaptureRefSnapshot() func() ([]byte, []clusterproposal.BodyRef, error) {
 	exchanges := maps.Clone(m.exchanges)
 	encode := m.queues.CaptureRefSnapshotWithPrefix()
-	return func() ([]byte, []clusterproposal.BodyRef, bool, error) {
+	return func() ([]byte, []clusterproposal.BodyRef, error) {
 		header, exchangeSnapshot, err := exchangeSnapshotPrefix(exchanges)
 		if err != nil {
-			return nil, nil, false, err
+			return nil, nil, err
 		}
 		return encode(header[:], exchangeSnapshot)
 	}
@@ -368,24 +362,32 @@ func (m *ClusterMachine) Restore(data []byte) error {
 }
 
 func (m *ClusterMachine) restore(data []byte, restoreQueues func(*clusterqueue.Machine, []byte) error) error {
-	if len(data) < 5 || data[0] != 1 {
+	if len(data) < 5 || data[0] != exchangeSnapshotFormat {
 		return errors.New("invalid AMQP shard snapshot")
 	}
 	length := int(binary.BigEndian.Uint32(data[1:5]))
 	if length > maxExchangeSnapshot || length > len(data)-5 {
 		return errors.New("invalid AMQP exchange snapshot length")
 	}
-	restored := ClusterMachine{queues: m.queues}
-	if err := json.Unmarshal(data[5:5+length], &restored.exchanges); err != nil {
+	restored := ClusterMachine{queues: m.queues, exchangeStats: m.exchangeStats}
+	var snapshot exchangeSnapshot
+	if err := unmarshalExchange(&snapshot, data[5:5+length]); err != nil {
 		return err
 	}
-	if len(restored.exchanges) > maxClusterExchanges {
+	if len(snapshot.Exchanges) > maxClusterExchanges {
 		return errors.New("too many exchanges in snapshot")
 	}
-	for name, exchange := range restored.exchanges {
-		if name != exchange.Name || name == "" || !isSupportedExchangeType(exchange.Type) || len(exchange.Bindings) > maxExchangeBindings {
+	if len(snapshot.Exchanges) > 0 {
+		restored.exchanges = make(map[string]clusterExchange, len(snapshot.Exchanges))
+	}
+	previous := ""
+	for _, exchange := range snapshot.Exchanges {
+		// Names strictly increase, so a slice cannot collapse duplicates into one map entry.
+		if exchange.Name == "" || exchange.Name <= previous || !isSupportedExchangeType(exchange.Type) || len(exchange.Bindings) > maxExchangeBindings {
 			return errors.New("invalid exchange in snapshot")
 		}
+		previous = exchange.Name
+		restored.exchanges[exchange.Name] = exchange
 		restored.exchangeBytes += exchangeRecordSize(exchange)
 	}
 	if err := restoreQueues(&restored.queues, data[5+length:]); err != nil {
@@ -396,11 +398,8 @@ func (m *ClusterMachine) restore(data []byte, restoreQueues func(*clusterqueue.M
 }
 
 func exchangeRequest(request clusterExchangeCommand) ([]byte, error) {
-	data, err := json.Marshal(request)
-	if err != nil {
-		return nil, err
-	}
-	return append([]byte{exchangePrefix}, data...), nil
+	data := append(make([]byte, 0, 1+request.Msgsize()), exchangePrefix)
+	return request.MarshalMsg(data)
 }
 
 type exchangeReader interface {
@@ -433,7 +432,7 @@ func (b *ClusterBroker) exchange(ctx context.Context, name string, request clust
 		return clusterExchangeReply{}, err
 	}
 	var reply clusterExchangeReply
-	if err := json.Unmarshal(raw, &reply); err != nil {
+	if err := unmarshalExchange(&reply, raw); err != nil {
 		return reply, err
 	}
 	return reply, reply.err(name)
@@ -626,7 +625,7 @@ func (b *ClusterBroker) GetExchanges() map[string]*protocol.Exchange {
 	}
 	for _, raw := range replies {
 		var reply clusterExchangeReply
-		if err := json.Unmarshal(raw, &reply); err != nil || reply.Code != "" {
+		if err := unmarshalExchange(&reply, raw); err != nil || reply.Code != "" {
 			continue
 		}
 		for _, ex := range reply.Exchanges {

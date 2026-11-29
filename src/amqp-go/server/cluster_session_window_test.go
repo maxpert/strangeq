@@ -23,9 +23,9 @@ type sessionRig struct {
 	session *clusterSession
 }
 
-func newSessionRig(t *testing.T, submitter func(*windowRuntime) ClusterSubmitter, version uint8, prefetch uint16, published int) *sessionRig {
+func newSessionRig(t *testing.T, submitter func(*windowRuntime) ClusterSubmitter, prefetch uint16, published int) *sessionRig {
 	t.Helper()
-	rt := newWindowRuntime(t, version)
+	rt := newWindowRuntime()
 	h := newFrameHarness(t, submitter(rt), prefetch)
 	h.declare(windowQueue, nil)
 	for i := range published {
@@ -76,7 +76,7 @@ func pickFate(fates []orderedFate, n int) orderedFate {
 func plainSubmitter(r *windowRuntime) ClusterSubmitter { return r }
 
 func TestSessionWindowKeepsKCommandsInFlight(t *testing.T) {
-	r := newSessionRig(t, plainSubmitter, clusterqueue.MachineVersionPipelines, 8, 40)
+	r := newSessionRig(t, plainSubmitter, 8, 40)
 	release := r.rt.holdReplies()
 	t.Cleanup(release)
 
@@ -110,7 +110,7 @@ func TestSessionWindowKeepsKCommandsInFlight(t *testing.T) {
 }
 
 func TestSessionWindowNeverOverClaims(t *testing.T) {
-	r := newSessionRig(t, plainSubmitter, clusterqueue.MachineVersionPipelines, 8, 60)
+	r := newSessionRig(t, plainSubmitter, 8, 60)
 	release := r.rt.holdReplies()
 	t.Cleanup(release)
 	r.ack(0)
@@ -135,16 +135,11 @@ func TestSessionWindowNeverOverClaims(t *testing.T) {
 func TestSessionWindowStaysOneBelowItsRequirements(t *testing.T) {
 	for name, tc := range map[string]struct {
 		submitter func(*windowRuntime) ClusterSubmitter
-		version   uint8
 	}{
-		"version 4":          {plainSubmitter, clusterqueue.MachineVersionPublishDedup},
-		"no ordered submit":  {func(r *windowRuntime) ClusterSubmitter { return r.withoutOrder() }, clusterqueue.MachineVersionPipelines},
-		"unknown version":    {func(r *windowRuntime) ClusterSubmitter { return r.withoutVersion() }, clusterqueue.MachineVersionPipelines},
-		"unknown and old":    {func(r *windowRuntime) ClusterSubmitter { return r.withoutVersion() }, clusterqueue.MachineVersionPublishDedup},
-		"version 4 no order": {func(r *windowRuntime) ClusterSubmitter { return r.withoutOrder() }, clusterqueue.MachineVersionPublishDedup},
+		"no ordered submit": {func(r *windowRuntime) ClusterSubmitter { return r.withoutOrder() }},
 	} {
 		t.Run(name, func(t *testing.T) {
-			r := newSessionRig(t, tc.submitter, tc.version, 8, 40)
+			r := newSessionRig(t, tc.submitter, 8, 40)
 			require.Equal(t, 1, r.session.windowLimit())
 			release := r.rt.holdReplies()
 			t.Cleanup(release)
@@ -172,7 +167,7 @@ func TestSessionWindowReplaysACommittedWindowAfterLeaderLoss(t *testing.T) {
 		"middle lost":                 {fateApply, fateDrop, fateApply},
 	} {
 		t.Run(name, func(t *testing.T) {
-			r := newSessionRig(t, plainSubmitter, clusterqueue.MachineVersionPipelines, 8, 40)
+			r := newSessionRig(t, plainSubmitter, 8, 40)
 			release := r.rt.holdReplies()
 			t.Cleanup(release)
 			r.rt.setFate(func(n int, _ clusterqueue.QueueCommand) orderedFate { return pickFate(fates, n) })
@@ -244,7 +239,7 @@ func TestSessionWindowDrainsOnCancelAndClose(t *testing.T) {
 		"close":  {func(r *sessionRig) { r.h.closeChannel() }, 20, protocol.ChannelCloseOK},
 	} {
 		t.Run(name, func(t *testing.T) {
-			r := newSessionRig(t, plainSubmitter, clusterqueue.MachineVersionPipelines, 8, 40)
+			r := newSessionRig(t, plainSubmitter, 8, 40)
 			release := r.rt.holdReplies()
 			t.Cleanup(release)
 			for i := range 3 {
@@ -273,9 +268,9 @@ func TestSessionWindowDrainsOnCancelAndClose(t *testing.T) {
 
 // consumeAll publishes n messages and has a client ack each delivery as it
 // arrives, then returns the session commands the broker issued.
-func consumeAll(t *testing.T, rt *windowRuntime, n int, prefetch uint16) (commands int) {
+func consumeAll(t *testing.T, rt *windowRuntime, submitter ClusterSubmitter, n int, prefetch uint16) (commands int) {
 	t.Helper()
-	h := newFrameHarness(t, rt, prefetch)
+	h := newFrameHarness(t, submitter, prefetch)
 	h.declare(windowQueue, nil)
 	for i := range n {
 		h.publish(windowQueue, fmt.Sprintf("m%04d", i))
@@ -300,18 +295,18 @@ func consumeAll(t *testing.T, rt *windowRuntime, n int, prefetch uint16) (comman
 func TestSessionWindowCommandsPerDelivery(t *testing.T) {
 	const n = 1000
 	for _, tc := range []struct {
-		name     string
-		version  uint8
-		budget   int
-		inflight int32
+		name      string
+		submitter func(*windowRuntime) ClusterSubmitter
+		budget    int
+		inflight  int32
 	}{
-		{"one at a time", clusterqueue.MachineVersionPublishDedup, 60, 1},
-		{"window of four", clusterqueue.MachineVersionPipelines, 155, clusterSessionWindow},
+		{"one at a time", func(r *windowRuntime) ClusterSubmitter { return r.withoutOrder() }, 60, 1},
+		{"window of four", plainSubmitter, 155, clusterSessionWindow},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rt := newWindowRuntime(t, tc.version)
+			rt := newWindowRuntime()
 			rt.latency = 300 * time.Microsecond
-			commands := consumeAll(t, rt, n, 100)
+			commands := consumeAll(t, rt, tc.submitter(rt), n, 100)
 			t.Logf("%d session commands for %d deliveries, at most %d in flight", commands, n, rt.maxInflight.Load())
 			if !raceEnabled {
 				require.LessOrEqual(t, commands, tc.budget*n/1000, "session commands per 1,000 deliveries")
@@ -325,7 +320,7 @@ func TestSessionWindowCommandsPerDelivery(t *testing.T) {
 // window would only split deliveries into smaller batches: one at a time.
 func TestSessionWindowShutOnALocalProcessNode(t *testing.T) {
 	local := func(r *windowRuntime) ClusterSubmitter { return localProcessRuntime{r} }
-	r := newSessionRig(t, local, clusterqueue.MachineVersionPipelines, 8, 40)
+	r := newSessionRig(t, local, 8, 40)
 	require.Equal(t, 1, r.session.windowLimit())
 	release := r.rt.holdReplies()
 	t.Cleanup(release)
@@ -343,7 +338,7 @@ func TestSessionWindowShutOnALocalProcessNode(t *testing.T) {
 // A leader that refuses before the log took nothing, so the command runs in
 // place after the ones before it, with the next sequence.
 func TestSessionWindowRunsInPlaceWhenNothingWasProposed(t *testing.T) {
-	r := newSessionRig(t, plainSubmitter, clusterqueue.MachineVersionPipelines, 8, 40)
+	r := newSessionRig(t, plainSubmitter, 8, 40)
 	r.ack(0)
 	require.Eventually(t, func() bool { return r.rt.count(clusterqueue.AckAndClaim) == 1 }, 2*time.Second, time.Millisecond)
 	r.rt.refuse.Store(true)
@@ -378,7 +373,7 @@ func windowConsumer(t *testing.T, rt *windowRuntime, n int) (*frameHarness, *clu
 // Draining a queue of runs of different kinds keeps up to K in flight and
 // commits every run, in order.
 func TestSessionWindowFlushIssuesQueuedRunsInOrder(t *testing.T) {
-	rt := newWindowRuntime(t, clusterqueue.MachineVersionPipelines)
+	rt := newWindowRuntime()
 	h, entry, a := windowConsumer(t, rt, 8)
 	s := entry.session
 	release := rt.holdReplies()
@@ -427,7 +422,7 @@ func TestSessionWindowFlushIssuesQueuedRunsInOrder(t *testing.T) {
 // A window that cannot learn a command's outcome ends the session and counts
 // what it carried, as a synchronous command does.
 func TestSessionWindowFailsTheSessionWhenAnOutcomeStaysUnknown(t *testing.T) {
-	rt := newWindowRuntime(t, clusterqueue.MachineVersionPipelines)
+	rt := newWindowRuntime()
 	_, entry, a := windowConsumer(t, rt, 4)
 	s := entry.session
 	release := rt.holdReplies()
@@ -446,7 +441,7 @@ func TestSessionWindowFailsTheSessionWhenAnOutcomeStaysUnknown(t *testing.T) {
 
 // A command whose reply was lost and cannot be replayed ends the session too.
 func TestSessionWindowFailsTheSessionWhenAReplayFails(t *testing.T) {
-	rt := newWindowRuntime(t, clusterqueue.MachineVersionPipelines)
+	rt := newWindowRuntime()
 	_, entry, a := windowConsumer(t, rt, 4)
 	s := entry.session
 	rt.setFate(func(int, clusterqueue.QueueCommand) orderedFate { return fateLoseReply })

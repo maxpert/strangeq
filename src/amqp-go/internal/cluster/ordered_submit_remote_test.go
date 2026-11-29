@@ -470,7 +470,7 @@ func TestStartAsyncRefusesBeforeTheLog(t *testing.T) {
 	require.Nil(t, started.accepted)
 	require.Equal(t, unavailable, started.refusal.code, "a node without the group proposed nothing")
 
-	started, err = node.startAsync(context.Background(), 1, []byte{3, 0, 0})
+	started, err = node.startAsync(context.Background(), 1, []byte{5, byte(clusterqueue.PublishMessage), 1, 0, 0, 0, 0, 0, 0, 0, 0})
 	require.NoError(t, err)
 	require.Nil(t, started.accepted)
 	require.Equal(t, committed, started.refusal.code)

@@ -87,6 +87,9 @@ jobs:
           # Use go list to get all packages except examples and testdata
           go list ./... | grep -v '/examples' | grep -v '/testdata' | xargs go vet
 
+      - name: msgp generated code is current
+        run: make gen-check
+
   build:
     name: Build
     runs-on: ubuntu-latest

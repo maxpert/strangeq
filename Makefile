@@ -1,4 +1,4 @@
-.PHONY: help build test bench clean install lint fmt docker-build docker-run release-local
+.PHONY: help build test bench clean install lint fmt gen-check docker-build docker-run release-local
 
 # Variables
 BINARY_NAME=amqp-server
@@ -89,6 +89,10 @@ fmt: ## Format code
 	cd $(SRC_DIR) && $(GOFMT) ./...
 	cd $(SRC_DIR) && $(GOCMD) mod tidy
 	@echo "Format complete"
+
+gen-check: ## Fail if generated msgp code is stale
+	@echo "Checking generated code..."
+	cd $(SRC_DIR) && $(GOCMD) generate ./internal/clusterqueue/ ./internal/cluster/ ./internal/clusterraft/ ./server/ && git diff --exit-code -- '*_gen.go' && test -z "$$(git status --porcelain -- '*_gen.go')"
 
 vet: ## Run go vet
 	@echo "Running go vet..."

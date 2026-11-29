@@ -7,12 +7,7 @@ import (
 	"unicode/utf8"
 )
 
-// DeadLetterPolicy enables reliable dead-lettering for non-requeued settlements.
-type DeadLetterPolicy struct {
-	Exchange      string
-	RoutingKey    string
-	HasRoutingKey bool
-}
+func (p DeadLetterPolicy) IsZero() bool { return p == DeadLetterPolicy{} }
 
 func (p *DeadLetterPolicy) valid() bool {
 	return len(p.Exchange) <= 255 && utf8.ValidString(p.Exchange) &&
@@ -41,24 +36,6 @@ const (
 	maxDeadLetterPlanBytes = 4 << 20
 	maxDeadLetterReserve   = 2048 + 3*1024 + 2*255
 )
-
-type DeadLetterUpdate struct {
-	ID        uint64
-	Plan      []string `json:",omitempty"`
-	Completed string   `json:",omitempty"`
-	Authorize string   `json:",omitempty"`
-	Lend      string   `json:",omitempty"`
-	Release   string   `json:",omitempty"`
-}
-
-type DeadLetterTransfer struct {
-	ID        uint64
-	Source    string
-	Policy    DeadLetterPolicy
-	Rejected  int64
-	Remaining []string `json:",omitempty" cbor:",omitempty"`
-	Lent      []string `json:",omitempty" cbor:",omitempty"`
-}
 
 type pendingDeadLetter struct {
 	DeadLetterTransfer
@@ -278,8 +255,7 @@ func (m *Machine) updateDeadLetter(update DeadLetterUpdate) QueueResponse {
 }
 
 // dropDeadLetters abandons the pending dead letters of a deleted source so
-// their bodies stop pinning journal space. Version 0 replicas keep them, so
-// the caller gates on the machine version. An entry that lent its body keeps
+// their bodies stop pinning journal space. An entry that lent its body keeps
 // the lent destinations, because a borrower still reads it from here.
 func (m *Machine) dropDeadLetters(source string) {
 	s := &m.state
@@ -380,7 +356,7 @@ func (s *machineState) validateDeadLetters() error {
 			entry.Message.DeadLetterReserve != entry.Policy.reserve(entry.Source) ||
 			(entry.Message.DeadLetterCopyUsed && len(entry.Remaining) == 0 && len(entry.Lent) == 0) ||
 			!validDeadLetterNames(entry.Remaining) || !validDeadLetterNames(entry.Lent) ||
-			len(entry.Lent) != 0 && (s.Version < MachineVersionCrossLend || entry.Message.Borrowed) {
+			len(entry.Lent) != 0 && entry.Message.Borrowed {
 			return errors.New("invalid dead letter in snapshot")
 		}
 		if err := s.accountSnapshotMessage(entry.Message, entry.Source); err != nil {

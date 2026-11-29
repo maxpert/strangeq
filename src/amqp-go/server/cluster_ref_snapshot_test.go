@@ -3,9 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/binary"
-	"encoding/json"
 	"io"
-	"os"
 	"testing"
 
 	"github.com/maxpert/amqp-go/internal/clusterpayload"
@@ -14,23 +12,23 @@ import (
 )
 
 type goldenClusterStep struct {
-	Op         string `json:"op"`
-	Name       string `json:"name"`
-	Type       string `json:"type"`
-	Key        string `json:"key"`
-	Queue      string `json:"queue"`
-	Session    uint64 `json:"session"`
-	Owner      string `json:"owner"`
-	Prefetch   uint32 `json:"prefetch"`
-	Consumer   bool   `json:"consumer"`
-	Durable    bool   `json:"durable"`
-	DLX        string `json:"dlx"`
-	DLKey      string `json:"dlkey"`
-	Size       int    `json:"size"`
-	Fill       int    `json:"fill"`
-	Count      int    `json:"count"`
-	Attempt    uint64 `json:"attempt"`
-	RejectedAt int64  `json:"rejected_at"`
+	Op         string
+	Name       string
+	Type       string
+	Key        string
+	Queue      string
+	Session    uint64
+	Owner      string
+	Prefetch   uint32
+	Consumer   bool
+	Durable    bool
+	DLX        string
+	DLKey      string
+	Size       int
+	Fill       int
+	Count      int
+	Attempt    uint64
+	RejectedAt int64
 }
 
 func goldenClusterBody(size, fill, i int) []byte {
@@ -41,14 +39,32 @@ func goldenClusterBody(size, fill, i int) []byte {
 	return body
 }
 
-// goldenClusterWires replays the script shared with the clusterqueue golden
-// test as shard command wires, exchange steps included.
+var goldenClusterScript = []goldenClusterStep{
+	{Op: "declare", Queue: "jobs", Durable: true, DLX: "dlx", DLKey: "dead"},
+	{Op: "declare", Queue: "plain", Durable: true},
+	{Op: "declare", Queue: "scratch"},
+	{Op: "open", Queue: "jobs", Session: 1, Owner: "c1", Prefetch: 4, Consumer: true},
+	{Op: "open", Queue: "jobs", Session: 2, Owner: "c2", Prefetch: 4, Consumer: true},
+	{Op: "open", Queue: "plain", Session: 1, Owner: "p1", Prefetch: 2, Consumer: true},
+	{Op: "publish", Queue: "jobs", Size: 1024, Fill: 1, Count: 3},
+	{Op: "publish", Queue: "jobs", Size: 40960, Fill: 2, Count: 2},
+	{Op: "publish_packed", Queue: "jobs", Size: 65536},
+	{Op: "publish", Queue: "jobs", Size: 1024, Fill: 3, Count: 2},
+	{Op: "publish", Queue: "plain", Size: 1024, Fill: 4, Count: 2},
+	{Op: "publish", Queue: "scratch", Size: 40960, Fill: 5, Count: 1},
+	{Op: "claim", Queue: "jobs", Session: 1, Count: 2},
+	{Op: "claim", Queue: "jobs", Session: 2, Count: 2},
+	{Op: "requeue", Queue: "jobs", Session: 1, Attempt: 1},
+	{Op: "claim", Queue: "jobs", Session: 1, Count: 1},
+	{Op: "drop", Queue: "jobs", Session: 2, Attempt: 3, RejectedAt: 77},
+	{Op: "claim", Queue: "plain", Session: 1, Count: 1},
+	{Op: "exchange", Name: "events", Type: "direct", Queue: "jobs", Key: "job.created"},
+}
+
+// goldenClusterWires replays goldenClusterScript as shard command wires,
+// exchange steps included.
 func goldenClusterWires(t *testing.T) [][]byte {
 	t.Helper()
-	raw, err := os.ReadFile("../internal/clusterqueue/testdata/v2_golden_script.json")
-	require.NoError(t, err)
-	var script struct{ Steps []goldenClusterStep }
-	require.NoError(t, json.Unmarshal(raw, &script))
 	incarnation := map[string]clusterqueue.QueueID{}
 	sequence := map[[2]any]uint64{}
 	owners := map[[2]any]string{}
@@ -64,7 +80,7 @@ func goldenClusterWires(t *testing.T) [][]byte {
 		return clusterqueue.QueueCommand{Kind: kind, Queue: s.Queue, Incarnation: incarnation[s.Queue],
 			Session: clusterqueue.SessionID(s.Session), Owner: owners[key], Sequence: sequence[key]}
 	}
-	for _, s := range script.Steps {
+	for _, s := range goldenClusterScript {
 		count := max(s.Count, 1)
 		switch s.Op {
 		case "declare":
@@ -142,15 +158,9 @@ func (j *spanJournal) retain(start, end int64) (io.ReaderAt, func(), error) {
 	return bytes.NewReader(j.data[start:end]), func() { j.released++ }, nil
 }
 
-func applyGolden(t *testing.T, m *ClusterMachine, wires [][]byte, journal *spanJournal, upgradeLast bool) {
+func applyGolden(t *testing.T, m *ClusterMachine, wires [][]byte, journal *spanJournal) {
 	t.Helper()
 	for i, wire := range wires {
-		if upgradeLast && i == len(wires)-1 {
-			upgrade, err := clusterqueue.EncodeUpgradeMachine(clusterqueue.MachineVersionIndexed)
-			require.NoError(t, err)
-			_, err = m.ApplyCommitted(upgrade, true)
-			require.NoError(t, err)
-		}
 		var source io.ReaderAt
 		if journal != nil && wire[0] != exchangePrefix {
 			source = journal.source(wire)
@@ -165,64 +175,50 @@ func applyGolden(t *testing.T, m *ClusterMachine, wires [][]byte, journal *spanJ
 	}
 }
 
-func TestClusterMachineVersionZeroSnapshotByteIdentical(t *testing.T) {
-	fixture, err := os.ReadFile("testdata/v2_golden_cluster.bin")
+// captureShardSnapshot returns m's snapshot for a machine whose bodies are all
+// inline, so it names no journal spans.
+func captureShardSnapshot(t *testing.T, m *ClusterMachine) []byte {
+	t.Helper()
+	state, refs, err := m.CaptureRefSnapshot()()
 	require.NoError(t, err)
-	wires := goldenClusterWires(t)
-	for name, journal := range map[string]*spanJournal{"span source": {}, "nil source": nil} {
-		m := NewClusterMachine()
-		applyGolden(t, m, wires, journal, false)
-		state, refs, legacy, err := m.CaptureRefSnapshot()()
-		require.NoError(t, err)
-		require.True(t, legacy, name)
-		require.Nil(t, refs, name)
-		require.Equal(t, fixture, state, name)
-		plain, err := m.Snapshot()
-		require.NoError(t, err)
-		require.Equal(t, fixture, plain, name)
-
-		restored := NewClusterMachine()
-		require.NoError(t, restored.RestoreRefs(fixture, nil, nil))
-		again, err := restored.Snapshot()
-		require.NoError(t, err)
-		require.Equal(t, fixture, again, name)
-	}
+	require.Empty(t, refs)
+	return state
 }
 
 func TestClusterMachineRefSnapshotRoundTrip(t *testing.T) {
 	var journal spanJournal
-	m := NewClusterAssignmentMachine()
-	applyGolden(t, m, goldenClusterWires(t), &journal, true)
-	require.EqualValues(t, clusterqueue.MachineVersionIndexed, m.queues.MachineVersion())
-	state, refs, legacy, err := m.CaptureRefSnapshot()()
+	m := NewClusterMachine()
+	applyGolden(t, m, goldenClusterWires(t), &journal)
+	state, refs, err := m.CaptureRefSnapshot()()
 	require.NoError(t, err)
-	require.False(t, legacy)
 	require.NotEmpty(t, refs)
-	require.Equal(t, byte(1), state[0], "the exchange header comes first, as in v2")
+	require.Equal(t, byte(2), state[0], "the exchange header comes first, as format 2")
 	length := int(binary.BigEndian.Uint32(state[1:5]))
-	var exchanges map[string]clusterExchange
-	require.NoError(t, json.Unmarshal(state[5:5+length], &exchanges))
-	require.Contains(t, exchanges, "events")
+	var exchanges exchangeSnapshot
+	rest, err := exchanges.UnmarshalMsg(state[5 : 5+length])
+	require.NoError(t, err)
+	require.Empty(t, rest)
+	require.Equal(t, "events", exchanges.Exchanges[0].Name)
 	_, err = m.Snapshot()
-	require.Error(t, err, "indexed state has no legacy encoding")
+	require.Error(t, err, "state with body references has no plain encoding")
 
-	target := NewClusterAssignmentMachine()
+	target := NewClusterMachine()
 	other := &spanJournal{data: journal.data}
 	require.NoError(t, target.RestoreRefs(state, refs, other.retain))
 	require.Equal(t, m.exchanges, target.exchanges)
 	require.Equal(t, m.exchangeBytes, target.exchangeBytes)
 	require.Equal(t, m.CheckpointCostBytes(), target.CheckpointCostBytes())
-	again, againRefs, _, err := target.CaptureRefSnapshot()()
+	again, againRefs, err := target.CaptureRefSnapshot()()
 	require.NoError(t, err)
 	require.Equal(t, state, again)
 	require.Equal(t, refs, againRefs)
 
 	// A bad ref set leaves both the exchanges and the queues untouched.
 	failing := &spanJournal{data: journal.data}
-	broken := NewClusterAssignmentMachine()
+	broken := NewClusterMachine()
 	require.Error(t, broken.RestoreRefs(state, refs[:len(refs)-1], failing.retain))
 	require.Empty(t, broken.exchanges)
 	require.Equal(t, failing.retained, failing.released, "every lease from the failed restore is released")
 	require.Error(t, broken.RestoreRefs(state[:4], nil, nil))
-	require.Error(t, broken.RestoreRefs(append([]byte{2}, state[1:]...), refs, other.retain))
+	require.Error(t, broken.RestoreRefs(append([]byte{1}, state[1:]...), refs, other.retain))
 }

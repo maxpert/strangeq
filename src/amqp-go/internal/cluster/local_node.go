@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -18,12 +17,12 @@ import (
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
-const peerActivationFile = "peer-activation-v1.json"
+const peerActivationFile = "peer-activation-v2.msgp"
 
-type peerActivation struct {
-	Peer   Peer
-	Listen string
-}
+// peerProtocolBase keeps this build's peer authentication scopes (166-171) clear of every earlier
+// build's (up to 165), so an older peer fails authentication instead of decoding frames it can't read.
+const peerProtocolBase = 166
+
 type peerTransport struct {
 	client     *clusterwire.Client
 	server     *clusterwire.Server
@@ -40,6 +39,9 @@ func OpenLocal(cfg Config) (*Node, error) {
 	if cfg.Directory == "" || cfg.NewMachine == nil {
 		return nil, errors.New("local node requires storage directory and machine")
 	}
+	if err := refuseOlderFormat(cfg.Directory); err != nil {
+		return nil, err
+	}
 	if cfg.Shards > 1024 {
 		return nil, errors.New("local node permits at most 1024 shards")
 	}
@@ -50,7 +52,7 @@ func OpenLocal(cfg Config) (*Node, error) {
 	raw, err := os.ReadFile(filepath.Join(cfg.Directory, name))
 	if err == nil {
 		var prior identity
-		if json.Unmarshal(raw, &prior) != nil || !prior.Local || !clusterraft.ValidMemberID(prior.Peer.ID) || prior.Peer.Address != "" || prior.Cluster == "" || prior.Shards == 0 || prior.Shards > 1024 || len(prior.Seeds) != 1 || prior.Seeds[0] != prior.Peer || prior.Nonce != "" {
+		if decodeWire(raw, &prior) != nil || !prior.Local || !clusterraft.ValidMemberID(prior.Peer.ID) || prior.Peer.Address != "" || prior.Cluster == "" || prior.Shards == 0 || prior.Shards > 1024 || len(prior.Seeds) != 1 || prior.Seeds[0] != prior.Peer || prior.Nonce != "" {
 			return nil, errors.New("invalid persistent local identity")
 		}
 		if (cfg.ClusterID != "" && cfg.ClusterID != prior.Cluster) || (cfg.Peer.ID != 0 && cfg.Peer.ID != prior.Peer.ID) || (cfg.Shards != 0 && cfg.Shards != prior.Shards) {
@@ -91,7 +93,7 @@ func OpenLocal(cfg Config) (*Node, error) {
 		intent, err := os.ReadFile(intentPath)
 		if err == nil {
 			var want peerActivation
-			if json.Unmarshal(intent, &want) != nil || want.Peer.ID != cfg.Peer.ID || !validAddress(want.Peer.Address) || want.Listen == "" {
+			if decodeWire(intent, &want) != nil || want.Peer.ID != cfg.Peer.ID || !validAddress(want.Peer.Address) || want.Listen == "" {
 				return nil, errors.New("invalid persistent peer activation")
 			}
 		} else if !errors.Is(err, os.ErrNotExist) {
@@ -132,22 +134,20 @@ func requireNoPeerActivation(path string) error {
 func (n *Node) Identity() (string, uint64) { return n.cfg.ClusterID, n.cfg.Peer.ID }
 
 func peerWireConfig(cfg Config) clusterwire.Config {
-	w := clusterwire.Config{Listen: cfg.Listen, ClusterID: cfg.ClusterID, Token: cfg.Token, TLS: cfg.TLS,
+	w := clusterwire.Config{ProtocolVersion: peerProtocolBase, Listen: cfg.Listen, ClusterID: cfg.ClusterID, Token: cfg.Token, TLS: cfg.TLS,
 		AllowInsecure: cfg.AllowInsecure, Timeout: requestTimeout + time.Second, MaxBodyBytes: maxWireBytes}
 	if cfg.ExperimentalAckAndClaim {
-		w.ProtocolVersion = ackAndClaimPeerProtocol
+		w.ProtocolVersion = peerProtocolBase + ackAndClaimPeerProtocol
 	}
 	if cfg.ExperimentalAssignments {
-		w.ProtocolVersion = assignmentPeerProtocol
+		w.ProtocolVersion = peerProtocolBase + assignmentPeerProtocol
 	}
 	if cfg.ExperimentalJournalBodyCompression {
-		w.ProtocolVersion = compressedBodyPeerProtocol
+		w.ProtocolVersion = peerProtocolBase + compressedBodyPeerProtocol
 	}
 	if cfg.ExperimentalJournalSmallBodyCompression {
-		w.ProtocolVersion = smallCompressedBodyPeerProtocol
+		w.ProtocolVersion = peerProtocolBase + smallCompressedBodyPeerProtocol
 	}
-	w.ProtocolVersion += deadLetterPeerProtocolOffset + indexedStatePeerProtocolOffset + refMovePeerProtocolOffset + crossShardLendPeerProtocolOffset +
-		publishDedupPeerProtocolOffset + pipelinesPeerProtocolOffset + orderedSubmitPeerProtocolOffset + pushAssignmentsPeerProtocolOffset
 	return w
 }
 
@@ -248,15 +248,15 @@ func (n *Node) ActivatePeers(options Config) error {
 	}
 	ctx, cancel := context.WithTimeout(n.ctx, requestTimeout)
 	defer cancel()
-	raw, err := n.submit(ctx, catalogID, encode(catalogCommand{ActivateSeed: &want.Peer}))
+	raw, err := n.submit(ctx, catalogID, encodeWire(&catalogCommand{ActivateSeed: &want.Peer}))
 	if err != nil {
 		return err
 	}
-	var reply catalogReply
-	if json.Unmarshal(raw, &reply) != nil || reply.Error != "" {
+	reply, err := decodeCatalogReply(raw)
+	if err != nil || reply.Error != "" {
 		return errors.New("catalog rejected peer activation")
 	}
-	n.install(reply.View)
+	n.install(reply.View.view())
 	if address(n.view(), n.cfg.Peer.ID) != want.Peer.Address {
 		return errors.New("committed peer endpoint could not be installed")
 	}
@@ -272,7 +272,7 @@ func preparePeerActivationIntent(path string, want peerActivation, syncDirectory
 	raw, err := os.ReadFile(path)
 	if err == nil {
 		var prior peerActivation
-		if json.Unmarshal(raw, &prior) != nil || prior != want {
+		if decodeWire(raw, &prior) != nil || prior != want {
 			return errors.New("persistent peer activation does not match endpoint")
 		}
 		if err := syncDirectory(filepath.Dir(path)); err != nil {
@@ -281,7 +281,7 @@ func preparePeerActivationIntent(path string, want peerActivation, syncDirectory
 		return nil
 	}
 	if errors.Is(err, os.ErrNotExist) {
-		return provisionFile(path, encode(want))
+		return provisionFile(path, encodeWire(&want))
 	}
 	return err
 }

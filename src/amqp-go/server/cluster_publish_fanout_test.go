@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -61,10 +60,6 @@ func (f *fanoutFake) stateFor(key string) *localClusterMachine {
 	}
 	if f.states[shard] == nil {
 		state := &localClusterMachine{}
-		upgrade, err := clusterqueue.EncodeUpgradeMachine(clusterqueue.MachineVersionPublishDedup)
-		require.NoError(f.t, err)
-		_, err = state.Submit(context.Background(), "", upgrade)
-		require.NoError(f.t, err)
 		f.states[shard] = state
 	}
 	return f.states[shard]
@@ -83,7 +78,7 @@ func (f *fanoutFake) totalSubmits() int {
 func (f *fanoutFake) Submit(ctx context.Context, key string, wire []byte) ([]byte, error) {
 	if len(wire) > 0 && wire[0] == exchangePrefix {
 		var request clusterExchangeCommand
-		if json.Unmarshal(wire[1:], &request) == nil && request.Kind == exchangeDescribe {
+		if _, err := request.UnmarshalMsg(wire[1:]); err == nil && request.Kind == exchangeDescribe {
 			f.mu.Lock()
 			f.routeReads++
 			f.mu.Unlock()
@@ -330,34 +325,10 @@ type fanoutScenario struct {
 	stale []string
 }
 
-var capacityReply []byte
-
-// fullShardReply is a real answer of a full shard.
+// fullShardReply is the answer of a full shard.
 func fullShardReply(t *testing.T) []byte {
 	t.Helper()
-	if capacityReply != nil {
-		return capacityReply
-	}
-	state := &localClusterMachine{}
-	b := NewClusterBroker(state)
-	_, err := b.DeclareQueue("full", true, false, false, nil)
-	require.NoError(t, err)
-	record := b.publishRecord(nil, make([]byte, 64<<10))
-	for range 2000 {
-		command, err := clusterqueue.EncodeTaggedPublishCommand("full", 0, record, clusterqueue.PublishTag{})
-		require.NoError(t, err)
-		wire, err := state.Submit(context.Background(), "full", command)
-		require.NoError(t, err)
-		response, err := clusterqueue.DecodeResponse(wire)
-		require.NoError(t, err)
-		if response.Err() != nil {
-			require.ErrorIs(t, response.Err(), clusterqueue.ErrCapacity)
-			capacityReply = wire
-			return wire
-		}
-	}
-	t.Fatal("shard never reached capacity")
-	return nil
+	return capacityFrame()
 }
 
 func hookOnly(r *fanoutRig, queue string, reply func(call int, wire []byte) ([]byte, error, bool)) {

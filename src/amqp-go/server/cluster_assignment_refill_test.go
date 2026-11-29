@@ -86,7 +86,7 @@ func TestClusterSettlementCanDeliverWhileOrdinaryPageReadIsHeld(t *testing.T) {
 		const queue = "assignment-refill"
 		peer := &heldAssignmentPagePeer{
 			assignmentAckGatherPeer: assignmentAckGatherPeer{
-				localClusterMachine: localClusterMachine{machine: *NewClusterAssignmentMachine()},
+				localClusterMachine: localClusterMachine{machine: *NewClusterMachine()},
 				acks:                make(chan clusterqueue.QueueCommand, 1),
 				commit:              make(chan struct{}),
 			},

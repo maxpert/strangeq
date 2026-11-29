@@ -31,24 +31,13 @@ func (s spliceSource) AssignmentJournalEntry() (uint64, uint64, int64) {
 	return 1, 1, s.size
 }
 
-// retainOnlySource has Retain but no JournalSpan: its bodies are cold without a ref.
-type retainOnlySource struct {
-	*bytes.Reader
-	retained, released *int
-}
-
-func (s retainOnlySource) Retain() (io.ReaderAt, func(), error) {
-	*s.retained++
-	return s.Reader, func() { *s.released++ }, nil
-}
-
 type failingReaderAt struct{}
 
 func (failingReaderAt) ReadAt([]byte, int64) (int, error) {
 	return 0, errors.New("injected read failure")
 }
 
-type spliceOpts struct{ hot, assign, version0 bool }
+type spliceOpts struct{ hot, assign bool }
 
 type spliceFix struct {
 	t        *testing.T
@@ -66,19 +55,11 @@ func newSpliceFix(t *testing.T, o spliceOpts) *spliceFix {
 	f := &spliceFix{t: t, j: &fakeJournal{}, opts: o, inc: map[string]QueueID{}, sessions: map[string]QueueCommand{}}
 	var m Machine
 	switch {
-	case o.hot && o.assign:
-		f.cache = NewHotPayloadCache()
-		m = NewHotPayloadAssignmentMachine(f.cache)
 	case o.hot:
 		f.cache = NewHotPayloadCache()
 		m = NewHotPayloadMachine(f.cache)
-	case o.assign:
-		m = NewAssignmentMachine()
 	}
 	f.m = &m
-	if !o.version0 {
-		f.m.state.Version = MachineVersionRefMove
-	}
 	f.declare(queueName, true)
 	return f
 }
@@ -199,7 +180,7 @@ func (f *spliceFix) pending(id uint64) []byte {
 
 func deliveredBytes(m messageState) ([]byte, error) {
 	d := m.delivery(1)
-	return d.appendBody(make([]byte, 0, d.bodySize()))
+	return d.appendBody(make([]byte, 0, d.bodySize()), nil)
 }
 
 // moveForTest stands in for the by-reference dead-letter command: it builds the
@@ -476,53 +457,6 @@ func TestShareSplicedLeaseAndHotAccounting(t *testing.T) {
 	}
 }
 
-func TestShareSplicedWithoutASpan(t *testing.T) {
-	record := rawRecord(48<<10, 14)
-	want := record.stored()
-	t.Run("retain only", func(t *testing.T) {
-		f := newSpliceFix(t, spliceOpts{version0: true})
-		f.declare(spliceDLQ, false)
-		wire, err := EncodePublishCommand(queueName, f.inc[queueName], record)
-		require.NoError(t, err)
-		var retained, released int
-		f.publishWire(wire, retainOnlySource{Reader: bytes.NewReader(wire), retained: &retained, released: &released})
-		id := f.reject(queueName, 1)[0]
-		f.plan(id, spliceDLQ)
-		f.m.state.Version = MachineVersionRefMove
-		prefix := pattern(90, 15)
-		f.move(id, spliceDLQ, 30, prefix)
-		got, err := deliveredBytes(f.ready(spliceDLQ)[0])
-		require.NoError(t, err)
-		require.Equal(t, concat(prefix, want[30:]), got)
-		require.Equal(t, 1, retained)
-		require.Zero(t, released, "the source's completion hands its reference to the moved body")
-		f.purge(spliceDLQ)
-		require.Equal(t, 1, released, "one release after both bodies are gone")
-		require.Empty(t, f.m.state.spanLeases)
-		require.Zero(t, f.m.state.unrefBytes)
-	})
-	t.Run("no lease", func(t *testing.T) {
-		f := newSpliceFix(t, spliceOpts{version0: true})
-		f.declare(spliceDLQ, false)
-		wire, err := EncodePublishCommand(queueName, f.inc[queueName], record)
-		require.NoError(t, err)
-		f.publishWire(wire, plainSource{bytes.NewReader(wire)})
-		id := f.reject(queueName, 1)[0]
-		f.plan(id, spliceDLQ)
-		f.m.state.Version = MachineVersionRefMove
-		prefix := pattern(90, 16)
-		f.move(id, spliceDLQ, 30, prefix)
-		moved := f.ready(spliceDLQ)[0]
-		require.Nil(t, moved.cold.lease)
-		got, err := deliveredBytes(moved)
-		require.NoError(t, err)
-		require.Equal(t, concat(prefix, want[30:]), got)
-		f.purge(spliceDLQ)
-		require.Zero(t, f.m.state.messages)
-		require.Zero(t, f.m.state.bodies)
-	})
-}
-
 func TestSplicedInlineSourceOverBudget(t *testing.T) {
 	record := rawRecord(4<<10, 17)
 	want := record.stored()
@@ -696,7 +630,7 @@ func TestAssignmentReplicaInlinesSplicedBodies(t *testing.T) {
 }
 
 func TestSplicedSizesStayInSizeClass(t *testing.T) {
-	require.LessOrEqual(t, unsafe.Sizeof(journalBody{}), uintptr(136), "journalBody must not grow a size class")
+	require.LessOrEqual(t, unsafe.Sizeof(journalBody{}), uintptr(144), "journalBody must stay in the 144-byte size class")
 	require.Equal(t, uintptr(64), unsafe.Sizeof(messageState{}))
 }
 

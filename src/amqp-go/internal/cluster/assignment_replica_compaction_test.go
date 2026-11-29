@@ -55,7 +55,7 @@ func checkAssignmentReplicaRetry(t *testing.T, localMismatch bool) {
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, journal.Close()) })
 
-		machine := clusterqueue.NewAssignmentMachine()
+		machine := clusterqueue.Machine{}
 		group, err := journal.OpenGroup(clusterraft.Config{
 			ID: id, GroupID: groupID, Dir: filepath.Join(root, "group"), Peers: []uint64{id},
 			Machine: &machine, TickInterval: -1, AssignmentReplicaBodies: true,

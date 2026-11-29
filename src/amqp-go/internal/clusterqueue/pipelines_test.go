@@ -1,8 +1,6 @@
 package clusterqueue
 
 import (
-	"bytes"
-	"encoding/binary"
 	"fmt"
 	"math"
 	"math/rand/v2"
@@ -40,7 +38,7 @@ func imageOf(m *Machine, id uint64) enqueuerImage {
 func TestPublishPredecessorRefusedUntilStored(t *testing.T) {
 	for _, n := range []int{1, 4} {
 		t.Run(fmt.Sprintf("records=%d", n), func(t *testing.T) {
-			m, inc := dedupMachine(t, MachineVersionPipelines)
+			m, inc := dedupMachine(t)
 			stored := applyTagged(t, m, inc, tagOf(1, 1, 100), 4)
 			require.NoError(t, stored.Err())
 			// Sequences 5-8 are the predecessor batch. It has not arrived.
@@ -72,7 +70,7 @@ func TestPublishPredecessorRefusedUntilStored(t *testing.T) {
 
 func TestPublishPredecessorClasses(t *testing.T) {
 	t.Run("fenced is refused", func(t *testing.T) {
-		m, inc := dedupMachine(t, MachineVersionPipelines)
+		m, inc := dedupMachine(t)
 		require.NoError(t, applyTagged(t, m, inc, tagOf(1, 1, 100), 4).Err())
 		fence := fenceOf(t, m, fenceTag(1, 5, 100, 4))
 		require.NoError(t, fence.Err())
@@ -84,14 +82,14 @@ func TestPublishPredecessorClasses(t *testing.T) {
 		require.Equal(t, before, imageOf(m, 1))
 	})
 	t.Run("open gap is refused", func(t *testing.T) {
-		m, inc := dedupMachine(t, MachineVersionPipelines)
+		m, inc := dedupMachine(t)
 		require.NoError(t, applyTagged(t, m, inc, tagOf(1, 1, 100), 4).Err())
 		require.NoError(t, applyTagged(t, m, inc, tagOf(1, 7, 100), 2).Err())
 		require.Equal(t, seqOpen, classifyAt(m, 1, 6))
 		require.ErrorIs(t, applyTagged(t, m, inc, orderedTag(1, 9, 100, 6), 2).Err(), ErrPublishOrder)
 	})
 	t.Run("older than the window is satisfied", func(t *testing.T) {
-		m, inc := dedupMachine(t, MachineVersionPipelines)
+		m, inc := dedupMachine(t)
 		for seq := uint64(1); seq <= 1088; seq += 64 {
 			require.NoError(t, applyTagged(t, m, inc, tagOf(1, seq, 100), 64).Err())
 		}
@@ -100,7 +98,7 @@ func TestPublishPredecessorClasses(t *testing.T) {
 		require.Equal(t, seqStored, classifyAt(m, 1, 1089))
 	})
 	t.Run("below the floor is refused", func(t *testing.T) {
-		m, inc := dedupMachine(t, MachineVersionPipelines)
+		m, inc := dedupMachine(t)
 		require.NoError(t, applyTagged(t, m, inc, tagOf(1, 10, 100), 2).Err())
 		before := imageOf(m, 1)
 		require.ErrorIs(t, applyTagged(t, m, inc, orderedTag(1, 20, 100, 5), 2).Err(), ErrPublishOrder,
@@ -108,7 +106,7 @@ func TestPublishPredecessorClasses(t *testing.T) {
 		require.Equal(t, before, imageOf(m, 1))
 	})
 	t.Run("an unseen enqueuer is refused and gets no record", func(t *testing.T) {
-		m, inc := dedupMachine(t, MachineVersionPipelines)
+		m, inc := dedupMachine(t)
 		before := imageOf(m, 7)
 		reply := applyTagged(t, m, inc, orderedTag(7, 10, 500, 9), 2)
 		require.ErrorIs(t, reply.Err(), ErrPublishOrder)
@@ -119,7 +117,7 @@ func TestPublishPredecessorClasses(t *testing.T) {
 		require.NoError(t, applyTagged(t, m, inc, orderedTag(7, 10, 500, 0), 2).Err())
 	})
 	t.Run("a late copy of a stored publish is still a duplicate", func(t *testing.T) {
-		m, inc := dedupMachine(t, MachineVersionPipelines)
+		m, inc := dedupMachine(t)
 		require.NoError(t, applyTagged(t, m, inc, tagOf(1, 1, 100), 4).Err())
 		require.NoError(t, applyTagged(t, m, inc, orderedTag(1, 5, 100, 4), 4).Err())
 		late := applyTagged(t, m, inc, orderedTag(1, 5, 100, 4), 4)
@@ -128,25 +126,12 @@ func TestPublishPredecessorClasses(t *testing.T) {
 		require.Len(t, bodies(m), 8)
 	})
 	t.Run("the enqueuer cap lets an untracked publish through", func(t *testing.T) {
-		m, inc := dedupMachine(t, MachineVersionPipelines)
+		m, inc := dedupMachine(t)
 		fillEnqueuers(t, m, maxEnqueuers, 50)
 		reply := applyTagged(t, m, inc, orderedTag(1<<30, 10, 500, 9), 2)
 		require.NoError(t, reply.Err(), "with no record there is nothing to check the predecessor against")
 		require.Len(t, bodies(m), 2)
 	})
-}
-
-func TestPublishPredecessorNeedsVersionFive(t *testing.T) {
-	m, inc := dedupMachine(t, MachineVersionPublishDedup)
-	require.NoError(t, applyTagged(t, m, inc, tagOf(1, 1, 100), 4).Err())
-	before := imageOf(m, 1)
-	for _, n := range []int{1, 3} {
-		reply := applyTagged(t, m, inc, orderedTag(1, 5, 100, 4), n)
-		require.ErrorIs(t, reply.Err(), ErrInvalidCommand, "a version 4 shard answers as a binary that cannot decode P")
-	}
-	require.Equal(t, before, imageOf(m, 1))
-	toVersion(t, m, MachineVersionPipelines)
-	require.NoError(t, applyTagged(t, m, inc, orderedTag(1, 5, 100, 4), 3).Err(), "the same command applies at version 5")
 }
 
 func TestPublishPredecessorValidation(t *testing.T) {
@@ -189,14 +174,11 @@ func storeRange(t *testing.T, m *Machine, inc QueueID, n uint64, first, last uin
 func TestFenceOfTheOldestOfSixteenInFlightBatchesIsExact(t *testing.T) {
 	// 16 batches of 64 are in flight. The first one's reply is lost and the
 	// other 15 are stored before its fence arrives.
-	run := func(t *testing.T, version uint8) (*Machine, QueueID, QueueResponse) {
-		m, inc := dedupMachine(t, version)
-		// The oldest batch stored its first 10 records and no more.
-		require.NoError(t, applyTagged(t, m, inc, tagOf(1, 1, 100), 10).Err())
-		storeRange(t, m, inc, 1, 65, 1024)
-		return m, inc, fenceOf(t, m, fenceTag(1, 1, 200, 64))
-	}
-	m, inc, fence := run(t, MachineVersionPipelines)
+	m, inc := dedupMachine(t)
+	// The oldest batch stored its first 10 records and no more.
+	require.NoError(t, applyTagged(t, m, inc, tagOf(1, 1, 100), 10).Err())
+	storeRange(t, m, inc, 1, 65, 1024)
+	fence := fenceOf(t, m, fenceTag(1, 1, 200, 64))
 	require.NoError(t, fence.Err())
 	require.EqualValues(t, 1<<10-1, fence.Stored, "exactly the 10 stored records are reported")
 	require.Equal(t, seqStored, classifyAt(m, 1, 10))
@@ -206,13 +188,10 @@ func TestFenceOfTheOldestOfSixteenInFlightBatchesIsExact(t *testing.T) {
 	late := applyTagged(t, m, inc, tagOf(1, 11, 100), 54)
 	require.Error(t, late.Err(), "a late copy of the fenced tail is refused")
 	require.Len(t, bodies(m), 1024-54)
-
-	_, _, narrow := run(t, MachineVersionPublishDedup)
-	require.ErrorIs(t, narrow.Err(), ErrStaleSequence, "a 128-sequence window has already forgotten the oldest batch")
 }
 
-func TestDedupWindowBoundaryAtVersionFive(t *testing.T) {
-	m, inc := dedupMachine(t, MachineVersionPipelines)
+func TestDedupWindowBoundary(t *testing.T) {
+	m, inc := dedupMachine(t)
 	storeRange(t, m, inc, 1, 1, 1024)
 	require.Equal(t, seqStored, classifyAt(m, 1, 1), "1023 behind High is the oldest sequence in the window")
 	require.NoError(t, applyTagged(t, m, inc, tagOf(1, 1025, 100), 1).Err())
@@ -224,43 +203,11 @@ func TestDedupWindowBoundaryAtVersionFive(t *testing.T) {
 	require.Len(t, bodies(m), 1025)
 }
 
-func TestUpgradeToVersionFiveKeepsOldSequencesStale(t *testing.T) {
-	m, inc := dedupMachine(t, MachineVersionPublishDedup)
-	storeRange(t, m, inc, 1, 1, 500)
-	require.Equal(t, seqStale, classifyAt(m, 1, 372), "128 behind High is stale at version 4")
-	require.Equal(t, seqStored, classifyAt(m, 1, 373))
-	toVersion(t, m, MachineVersionPipelines)
-	// A sequence version 4 had already forgotten may have been stored. It must
-	// not read as open, or a late copy of it would be stored a second time.
-	require.Equal(t, seqStale, classifyAt(m, 1, 372))
-	require.Equal(t, seqStale, classifyAt(m, 1, 1))
-	require.Equal(t, seqStored, classifyAt(m, 1, 373))
-	ready := len(bodies(m))
-	late := applyTagged(t, m, inc, tagOf(1, 300, 100), 2)
-	require.ErrorIs(t, late.Err(), ErrStaleSequence)
-	require.Len(t, bodies(m), ready)
-	// From here the window grows toward 1024.
-	storeRange(t, m, inc, 1, 501, 1000)
-	require.Equal(t, seqStored, classifyAt(m, 1, 373), "373 is 627 behind High and stays in the widened window")
-	require.Equal(t, seqStale, classifyAt(m, 1, 372))
-	again := applyTagged(t, m, inc, tagOf(1, 373, 100), 2)
-	require.NoError(t, again.Err())
-	require.EqualValues(t, 2, again.Count)
-	require.Len(t, bodies(m), ready+500, "a late copy inside the widened window stores nothing")
-
-	// Upgrading again changes nothing.
-	before := stateImage(t, m)
-	toVersion(t, m, MachineVersionPipelines)
-	require.Equal(t, before, stateImage(t, m))
-	jump, _ := dedupMachine(t, MachineVersionCrossLend)
-	toVersion(t, jump, MachineVersionPipelines)
-}
-
-// ringFixture is a machine at version with one queue holding 40 messages and a
+// ringFixture is a machine with one queue holding 40 messages and a
 // pull consumer with prefetch 40, whose next command has sequence 1.
-func ringFixture(t *testing.T, version uint8) (*Machine, QueueCommand) {
+func ringFixture(t *testing.T) (*Machine, QueueCommand) {
 	t.Helper()
-	m, inc := dedupMachine(t, version)
+	m, inc := dedupMachine(t)
 	for i := range 40 {
 		require.NoError(t, apply(t, m, QueueCommand{Kind: PublishMessage, Queue: queueName, Body: fmt.Appendf(nil, "body%d", i+1)}).Err())
 	}
@@ -277,14 +224,14 @@ func runSession(t *testing.T, m *Machine, c QueueCommand, kind QueueCommandKind,
 }
 
 func TestSessionReplayOfAnOlderCommandReturnsItsOutcome(t *testing.T) {
-	m, c := ringFixture(t, MachineVersionPipelines)
+	m, c := ringFixture(t)
 	var claimed [10]QueueResponse
 	for seq := uint64(1); seq <= 4; seq++ {
 		claimed[seq] = runSession(t, m, c, ClaimMessage, seq)
 		require.NoError(t, claimed[seq].Err())
 		require.Equal(t, fmt.Sprintf("body%d", seq), string(claimed[seq].Result.Delivery.Body))
 	}
-	image := stateImage(t, m)
+	image := mustSnapshot(t, m)
 
 	replay := runSession(t, m, c, ClaimMessage, 2)
 	require.NoError(t, replay.Err(), "sequence 2 after sequence 4 applied")
@@ -293,14 +240,14 @@ func TestSessionReplayOfAnOlderCommandReturnsItsOutcome(t *testing.T) {
 	require.Equal(t, "body2", string(replay.Result.Delivery.Body))
 	require.Equal(t, claimed[2].Queue.Ready, replay.Queue.Ready)
 	require.Equal(t, claimed[4].Result.Delivery.Attempt, runSession(t, m, c, ClaimMessage, 4).Result.Delivery.Attempt, "the newest still repeats")
-	require.Equal(t, image, stateImage(t, m), "a replay changes nothing")
+	require.Equal(t, image, mustSnapshot(t, m), "a replay changes nothing")
 
 	other := c
 	other.Attempt = claimed[1].Result.Delivery.Attempt
 	require.ErrorIs(t, runSession(t, m, other, AckMessage, 2).Err(), ErrSequenceConflict, "sequence 2 ran a claim, not this ack")
 	require.ErrorIs(t, runSession(t, m, c, ClaimMessage, 6).Err(), ErrSequenceGap)
 	require.ErrorIs(t, runSession(t, m, c, ClaimMessage, 0).Err(), ErrInvalidSequence)
-	require.Equal(t, image, stateImage(t, m))
+	require.Equal(t, image, mustSnapshot(t, m))
 
 	for seq := uint64(5); seq <= 9; seq++ {
 		require.NoError(t, runSession(t, m, c, ClaimMessage, seq).Err())
@@ -316,18 +263,8 @@ func TestSessionReplayOfAnOlderCommandReturnsItsOutcome(t *testing.T) {
 	require.NoError(t, runSession(t, m, c, ClaimMessage, 3).Err())
 }
 
-func TestSessionReplayBelowVersionFiveIsStale(t *testing.T) {
-	m, c := ringFixture(t, MachineVersionPublishDedup)
-	for seq := uint64(1); seq <= 4; seq++ {
-		require.NoError(t, runSession(t, m, c, ClaimMessage, seq).Err())
-	}
-	require.ErrorIs(t, runSession(t, m, c, ClaimMessage, 2).Err(), ErrStaleSequence)
-	require.Empty(t, m.state.Queues[queueName].Sessions[1].Ring, "a version 4 session keeps one outcome")
-	require.NoError(t, runSession(t, m, c, ClaimMessage, 4).Err())
-}
-
 func TestSessionReplayOfASettledDeliveryIsStale(t *testing.T) {
-	m, c := ringFixture(t, MachineVersionPipelines)
+	m, c := ringFixture(t)
 	batch := c
 	batch.ClaimLimit, batch.ClaimBytes = 3, 1<<20
 	first := runSession(t, m, batch, ClaimBatch, 1)
@@ -357,17 +294,17 @@ func TestSessionReplayOfASettledDeliveryIsStale(t *testing.T) {
 }
 
 func TestSessionRingSnapshotRoundTrip(t *testing.T) {
-	m, c := ringFixture(t, MachineVersionPipelines)
+	m, c := ringFixture(t)
 	for seq := uint64(1); seq <= 12; seq++ {
 		require.NoError(t, runSession(t, m, c, ClaimMessage, seq).Err())
 	}
-	state, refs, _ := capture(t, m)
-	again, _, _ := capture(t, m)
+	state, refs := capture(t, m)
+	again, _ := capture(t, m)
 	require.Equal(t, state, again, "a snapshot has one encoding")
 
 	restored := &Machine{}
 	require.NoError(t, restored.RestoreRefs(state, refs, (&fakeJournal{}).retain))
-	after, _, _ := capture(t, restored)
+	after, _ := capture(t, restored)
 	require.Equal(t, state, after, "restore then capture is byte-identical")
 	require.Equal(t, m.state.Queues[queueName].Sessions[1].Ring, restored.state.Queues[queueName].Sessions[1].Ring)
 	for seq := uint64(5); seq <= 11; seq++ {
@@ -378,39 +315,38 @@ func TestSessionRingSnapshotRoundTrip(t *testing.T) {
 	require.ErrorIs(t, runSession(t, restored, c, ClaimMessage, 4).Err(), ErrStaleSequence)
 	require.NoError(t, runSession(t, restored, c, ClaimMessage, 13).Err())
 	require.NoError(t, runSession(t, m, c, ClaimMessage, 13).Err())
-	left, _, _ := capture(t, m)
-	right, _, _ := capture(t, restored)
+	left, _ := capture(t, m)
+	right, _ := capture(t, restored)
 	require.Equal(t, left, right)
 }
 
 func TestSessionRingCaptureIsNotAliasedByLaterApply(t *testing.T) {
-	m, c := ringFixture(t, MachineVersionPipelines)
+	m, c := ringFixture(t)
 	for seq := uint64(1); seq <= 9; seq++ {
 		require.NoError(t, runSession(t, m, c, ClaimMessage, seq).Err())
 	}
 	encode := m.CaptureRefSnapshot()
-	want := stateImage(t, m)
+	want := mustSnapshot(t, m)
 	for seq := uint64(10); seq <= 14; seq++ {
 		require.NoError(t, runSession(t, m, c, ClaimMessage, seq).Err())
 	}
-	got, _, _, err := encode()
+	got, _, err := encode()
 	require.NoError(t, err)
 	require.Equal(t, want, got, "apply after capture overwrites live ring slots, never the captured ones")
 }
 
 func TestSessionRingRejectsForgedSnapshots(t *testing.T) {
-	m, c := ringFixture(t, MachineVersionPipelines)
+	m, c := ringFixture(t)
 	for seq := uint64(1); seq <= 12; seq++ {
 		require.NoError(t, runSession(t, m, c, ClaimMessage, seq).Err())
 	}
-	state, refs, _ := capture(t, m)
+	state, refs := capture(t, m)
 	ring := func(h *refSnapshotHeader) *[]ringEntry { return &h.State.Queues[queueName].Sessions[1].Ring }
 	restore := func(blob []byte) error {
 		return (&Machine{}).RestoreRefs(blob, refs, (&fakeJournal{}).retain)
 	}
 	require.NoError(t, restore(forgeRefHeader(t, state, func(*refSnapshotHeader) {})))
 	for name, mutate := range map[string]func(*refSnapshotHeader){
-		"version 4 with a ring":    func(h *refSnapshotHeader) { h.State.Version = MachineVersionPublishDedup },
 		"short ring":               func(h *refSnapshotHeader) { *ring(h) = (*ring(h))[:3] },
 		"long ring":                func(h *refSnapshotHeader) { *ring(h) = append(*ring(h), ringEntry{}) },
 		"entry in the wrong slot":  func(h *refSnapshotHeader) { r := *ring(h); r[0], r[1] = r[1], r[0] },
@@ -427,142 +363,42 @@ func TestSessionRingRejectsForgedSnapshots(t *testing.T) {
 		require.Error(t, restore(forgeRefHeader(t, state, mutate)), name)
 	}
 
-	// A ring that holds fewer entries than the sequence allows is what a
-	// version 4 session looks like right after the upgrade, and is valid.
+	// A blank slot is valid: replay answers it as stale.
 	require.NoError(t, restore(forgeRefHeader(t, state, func(h *refSnapshotHeader) {
 		r := *ring(h)
 		r[12%ringSlots] = ringEntry{}
 	})))
 }
 
-func TestSessionStartedAtVersionFourFillsItsRingAfterTheUpgrade(t *testing.T) {
-	m, c := ringFixture(t, MachineVersionPublishDedup)
-	for seq := uint64(1); seq <= 5; seq++ {
-		require.NoError(t, runSession(t, m, c, ClaimMessage, seq).Err())
-	}
-	toVersion(t, m, MachineVersionPipelines)
-	require.ErrorIs(t, runSession(t, m, c, ClaimMessage, 4).Err(), ErrStaleSequence, "no ring entry yet for what ran at version 4")
-	require.NoError(t, runSession(t, m, c, ClaimMessage, 5).Err(), "the newest repeats as it always did")
-	require.NoError(t, runSession(t, m, c, ClaimMessage, 6).Err())
-	require.NoError(t, runSession(t, m, c, ClaimMessage, 7).Err())
-	require.NoError(t, runSession(t, m, c, ClaimMessage, 5).Err(), "sequence 5 entered the ring when 6 applied")
-	require.ErrorIs(t, runSession(t, m, c, ClaimMessage, 4).Err(), ErrStaleSequence)
-	state, refs, _ := capture(t, m)
-	restored := &Machine{}
-	require.NoError(t, restored.RestoreRefs(state, refs, (&fakeJournal{}).retain))
-	after, _, _ := capture(t, restored)
-	require.Equal(t, state, after)
-}
-
-// oldDedupFormat rewrites the dedup bitmaps of a version 3 snapshot the way a
-// binary with two-word windows wrote them.
-func oldDedupFormat(t *testing.T, state []byte) []byte {
-	t.Helper()
-	return forgeRefHeaderAny(t, state, func(header map[any]any) {
-		records, _ := header["State"].(map[any]any)["Enqueuers"].([]any)
-		for _, r := range records {
-			record := r.(map[any]any)
-			for _, name := range []string{"Seen", "Stored"} {
-				words := record[name].([]any)
-				for _, w := range words[2:] {
-					require.Zero(t, w, "version 4 never sets a word above the second")
-				}
-				record[name] = words[:2]
-			}
-		}
-	})
-}
-
-func TestVersionFourSnapshotRestoresIntoVersionFive(t *testing.T) {
-	m, inc := dedupMachine(t, MachineVersionPublishDedup)
-	storeRange(t, m, inc, 5, 1, 500)
-	require.NoError(t, applyTagged(t, m, inc, tagOf(6, 1, 100), 3).Err())
-	require.NoError(t, fenceOf(t, m, fenceTag(6, 4, 200, 5)).Err())
-	require.NoError(t, applyTagged(t, m, inc, tagOf(7, 40, 100), 2).Err())
-	require.EqualValues(t, MachineVersionPublishDedup, m.MachineVersion())
-	state, refs, _ := capture(t, m)
-	old := oldDedupFormat(t, state)
-	require.NotEqual(t, state, old)
-	require.Less(t, len(old), len(state), "the old format is shorter")
-
-	restore := func(blob []byte) *Machine {
-		restored := &Machine{}
-		require.NoError(t, restored.RestoreRefs(blob, refs, (&fakeJournal{}).retain))
-		return restored
-	}
-	for name, blob := range map[string][]byte{"two-word arrays": old, "sixteen-word arrays": state} {
-		restored := restore(blob)
-		require.EqualValues(t, MachineVersionPublishDedup, restored.MachineVersion())
-		require.Equal(t, m.state.enqueuers, restored.state.enqueuers, name)
-		again, _, _ := capture(t, restored)
-		require.Equal(t, state, again, "%s: identical state encodes identically", name)
-
-		toVersion(t, restored, MachineVersionPipelines)
-		upgraded := restore(state)
-		toVersion(t, upgraded, MachineVersionPipelines)
-		left, _, _ := capture(t, restored)
-		right, _, _ := capture(t, upgraded)
-		require.Equal(t, left, right, name)
-		e := restored.state.enqueuers[eid(5)]
-		require.EqualValues(t, 500, e.High)
-		require.EqualValues(t, 373, e.Floor, "the old window's oldest sequence becomes the floor")
-		require.EqualValues(t, 1, restored.state.enqueuers[eid(6)].Floor, "a record inside its first 128 sequences keeps its floor")
-		require.Equal(t, seqStale, classifyAt(restored, 5, 372))
-		require.Equal(t, seqStored, classifyAt(restored, 6, 3))
-		require.Equal(t, seqFenced, classifyAt(restored, 6, 5))
-	}
-
-	// A version 4 binary reads the sixteen-word encoding of a version 4 state
-	// too, since the words it ignores are zero.
-	type v4Record struct {
-		ID           EnqueuerID
-		Floor, High  uint64
-		Seen, Stored [2]uint64
-		LastT        int64
-		Touched      uint64
-		Horizon      int64
-	}
-	for id, e := range m.state.enqueuers {
-		blob, err := snapshotEncoding.Marshal(EnqueuerRecord{ID: id, Floor: e.Floor, High: e.High, Seen: e.Seen, Stored: e.Stored,
-			LastT: e.LastT, Touched: e.Touched, Horizon: e.Horizon})
-		require.NoError(t, err)
-		var decoded v4Record
-		require.NoError(t, snapshotDecoding.Unmarshal(blob, &decoded))
-		require.Equal(t, [2]uint64{e.Seen[0], e.Seen[1]}, decoded.Seen)
-		require.Equal(t, [2]uint64{e.Stored[0], e.Stored[1]}, decoded.Stored)
-		require.Equal(t, make([]uint64, dedupWords-2), e.Seen[2:])
-	}
-}
-
 func TestEnqueuerRecordsStayInsideTheEstimate(t *testing.T) {
-	for _, version := range []uint8{MachineVersionPublishDedup, MachineVersionPipelines} {
-		m, _ := dedupMachine(t, version)
-		base, _, _ := capture(t, m)
-		m.state.DedupTick, m.state.DedupHorizon = math.MaxUint64, math.MaxInt64
-		const records = 500
-		m.state.enqueuers = make(map[EnqueuerID]enqueuerState, records)
-		dense := enqueuerState{Floor: 1, High: 1 << 62, LastT: math.MaxInt64, Touched: math.MaxUint64, Horizon: math.MaxInt64}
-		for i := range int(dedupWindowFor(version) / 64) {
-			dense.Seen[i], dense.Stored[i] = math.MaxUint64, math.MaxUint64
-		}
-		for i := range uint64(records) {
-			e := dense
-			e.High = math.MaxUint64 - i
-			e.Floor = e.High - dedupWindowFor(version) + 1
-			m.state.enqueuers[EnqueuerID{math.MaxUint64 - i, math.MaxUint64 - 3*i}] = e
-		}
-		state, _, _ := capture(t, m)
-		perRecord := (len(state) - len(base)) / records
-		require.LessOrEqual(t, uint64(perRecord), m.state.enqueuerBytes(), "version %d: %d bytes per record", version, perRecord)
-		require.GreaterOrEqual(t, m.EstimatedSnapshotBytes(), uint64(len(state)))
+	m, _ := dedupMachine(t)
+	base, _ := capture(t, m)
+	m.state.DedupTick, m.state.DedupHorizon = math.MaxUint64, math.MaxInt64
+	const records = 500
+	m.state.enqueuers = make(map[EnqueuerID]enqueuerState, records)
+	dense := enqueuerState{Floor: 1, High: 1 << 62, LastT: math.MaxInt64, Touched: math.MaxUint64, Horizon: math.MaxInt64}
+	for i := range int(dedupWindow / 64) {
+		dense.Seen[i], dense.Stored[i] = math.MaxUint64, math.MaxUint64
 	}
+	for i := range uint64(records) {
+		e := dense
+		e.High = math.MaxUint64 - i
+		e.Floor = e.High - dedupWindow + 1
+		m.state.enqueuers[EnqueuerID{math.MaxUint64 - i, math.MaxUint64 - 3*i}] = e
+	}
+	state, _ := capture(t, m)
+	perRecord := (len(state) - len(base)) / records
+	require.LessOrEqual(t, perRecord, enqueuerRecordBytes, "%d bytes per record", perRecord)
+	require.GreaterOrEqual(t, m.EstimatedSnapshotBytes(), uint64(len(state)))
 }
 
 // TestPublishGateFlushMatchesSequentialMarks checks that marking a command's
 // stored records together leaves the state a mark per record gives.
 func TestPublishGateFlushMatchesSequentialMarks(t *testing.T) {
 	rng := rand.New(rand.NewPCG(3, 5))
-	for _, window := range []uint64{dedupWindowV4, dedupWindow} {
+	// A window of two words covers the bitmap shifts at another word count than production.
+	const narrowWindow = 128
+	for _, window := range []uint64{narrowWindow, dedupWindow} {
 		for run := range 2000 {
 			e := enqueuerState{Floor: 1 + rng.Uint64N(300), High: 0}
 			e.High = e.Floor - 1
@@ -592,7 +428,7 @@ func TestPublishGateFlushMatchesSequentialMarks(t *testing.T) {
 }
 
 func TestEstimatedSnapshotBytesCoversSessionRings(t *testing.T) {
-	m, inc := dedupMachine(t, MachineVersionPipelines)
+	m, inc := dedupMachine(t)
 	for i := range 40 {
 		require.NoError(t, apply(t, m, QueueCommand{Kind: PublishMessage, Queue: queueName, Body: []byte("x")}).Err())
 		c := QueueCommand{Kind: OpenQueueSession, Queue: queueName, Incarnation: inc, Session: SessionID(i + 1),
@@ -610,12 +446,12 @@ func TestEstimatedSnapshotBytesCoversSessionRings(t *testing.T) {
 			_ = runSession(t, m, c, kind, seq)
 		}
 	}
-	state, _, _ := capture(t, m)
+	state, _ := capture(t, m)
 	require.GreaterOrEqual(t, m.EstimatedSnapshotBytes(), uint64(len(state)), "the estimate is an upper bound")
 	require.Less(t, m.EstimatedSnapshotBytes(), 4*uint64(len(state)))
 }
 
-// TestPipelinesFootprint is the fence for what V5 adds to replicated
+// TestPipelinesFootprint is the fence for what pipelining adds to replicated
 // state. The original design said 280 B per enqueuer, but two 128-byte bitmaps plus
 // five words are 296 B in memory. A session ring costs 136 B per entry in
 // memory and, encoded, stays inside the K x 96 B bound.
@@ -628,36 +464,22 @@ func TestPipelinesFootprint(t *testing.T) {
 
 	// The largest outcome a session keeps is an AckAndClaim: a 32-byte key hash
 	// plus the settled count, a batch range and the depth.
-	grow := func(version uint8) int {
-		m, c := ringFixture(t, version)
-		c.ClaimLimit, c.ClaimBytes = 1, 1<<20
-		first := runSession(t, m, c, ClaimBatch, 1)
-		require.NoError(t, first.Err())
-		held := first.Deliveries[0].Attempt
-		for seq := uint64(2); seq <= 20; seq++ {
-			c.Attempts = []AttemptID{held}
-			reply := runSession(t, m, c, AckAndClaim, seq)
-			require.NoError(t, reply.Err())
-			held = reply.Deliveries[0].Attempt
-		}
-		return len(stateImage(t, m))
+	m, c := ringFixture(t)
+	c.ClaimLimit, c.ClaimBytes = 1, 1<<20
+	first := runSession(t, m, c, ClaimBatch, 1)
+	require.NoError(t, first.Err())
+	held := first.Deliveries[0].Attempt
+	for seq := uint64(2); seq <= 20; seq++ {
+		c.Attempts = []AttemptID{held}
+		reply := runSession(t, m, c, AckAndClaim, seq)
+		require.NoError(t, reply.Err())
+		held = reply.Deliveries[0].Attempt
 	}
-	grown := grow(MachineVersionPipelines) - grow(MachineVersionPublishDedup)
+	withRing := len(mustSnapshot(t, m))
+	sess := m.state.Queues[queueName].Sessions[1]
+	require.NotEmpty(t, sess.Ring)
+	sess.Ring = nil
+	grown := withRing - len(mustSnapshot(t, m))
 	require.Positive(t, grown)
 	require.LessOrEqual(t, grown, sessionRingSize*96, "snapshot header bytes a full ring adds to one session: K x 96")
-}
-
-// forgeRefHeaderAny is forgeRefHeader over the generic CBOR tree, for edits
-// that change the shape of a field.
-func forgeRefHeaderAny(t *testing.T, state []byte, mutate func(map[any]any)) []byte {
-	t.Helper()
-	hdrLen, n := binary.Uvarint(state[1:])
-	var header map[any]any
-	require.NoError(t, refSnapshotDecoding.Unmarshal(state[1+n:1+n+int(hdrLen)], &header))
-	mutate(header)
-	var hdr bytes.Buffer
-	require.NoError(t, snapshotEncoding.MarshalToBuffer(&header, &hdr))
-	out := binary.AppendUvarint([]byte{refSnapshotVersion}, uint64(hdr.Len()))
-	out = append(out, hdr.Bytes()...)
-	return append(out, state[1+n+int(hdrLen):]...)
 }

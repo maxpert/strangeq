@@ -82,15 +82,9 @@ func (r *dedupRig) fault(_ int, data []byte) faultMode {
 
 const dedupQueue = "dedup-q"
 
-func newDedupRig(t *testing.T, version uint8, confirm bool) *dedupRig {
+func newDedupRig(t *testing.T, confirm bool) *dedupRig {
 	t.Helper()
 	fake := &uncertainSubmitter{}
-	if version > 0 {
-		upgrade, err := clusterqueue.EncodeUpgradeMachine(version)
-		require.NoError(t, err)
-		_, err = fake.machine.ApplyCommitted(upgrade, true)
-		require.NoError(t, err)
-	}
 	r := &dedupRig{t: t, fake: fake, queue: dedupQueue}
 	fake.fault = r.fault
 	r.attach(fake, confirm)
@@ -264,7 +258,7 @@ func onlyKind(kind clusterqueue.QueueCommandKind, n int, mode faultMode) func(cl
 }
 
 func TestClusterPublishResolvesLostReplyWithAck(t *testing.T) {
-	r := newDedupRig(t, clusterqueue.MachineVersionPublishDedup, true)
+	r := newDedupRig(t, true)
 	r.plan = onlyKind(clusterqueue.PublishBatch, 1, faultApplyLoseReply)
 	applied := r.fake.totalApplies()
 	require.NoError(t, r.publish("a", "b", "c"))
@@ -287,7 +281,7 @@ func TestClusterPublishResolvesLostReplyWithAck(t *testing.T) {
 }
 
 func TestClusterPublishResolvesLostReplyWithAckSingleRecord(t *testing.T) {
-	r := newDedupRig(t, clusterqueue.MachineVersionPublishDedup, true)
+	r := newDedupRig(t, true)
 	r.plan = onlyKind(clusterqueue.PublishMessage, 1, faultApplyLoseReply)
 	require.NoError(t, r.publish("only"))
 	acked, nacked := r.confirms(1)
@@ -299,7 +293,7 @@ func TestClusterPublishResolvesLostReplyWithAckSingleRecord(t *testing.T) {
 }
 
 func TestClusterPublishResubmitsWhenNotStored(t *testing.T) {
-	r := newDedupRig(t, clusterqueue.MachineVersionPublishDedup, true)
+	r := newDedupRig(t, true)
 	r.plan = onlyKind(clusterqueue.PublishBatch, 1, faultLoseBeforeApply)
 	require.NoError(t, r.publish("a", "b", "c"))
 	acked, nacked := r.confirms(3)
@@ -320,7 +314,7 @@ func TestClusterPublishResubmitsWhenNotStored(t *testing.T) {
 }
 
 func TestClusterPublishResubmitsSingleRecordWhenNotStored(t *testing.T) {
-	r := newDedupRig(t, clusterqueue.MachineVersionPublishDedup, true)
+	r := newDedupRig(t, true)
 	r.plan = onlyKind(clusterqueue.PublishMessage, 1, faultLoseBeforeApply)
 	require.NoError(t, r.publish("only"))
 	acked, _ := r.confirms(1)
@@ -333,7 +327,7 @@ func TestClusterPublishResubmitsSingleRecordWhenNotStored(t *testing.T) {
 }
 
 func TestClusterPublishPartialBatchAfterFence(t *testing.T) {
-	r := newDedupRig(t, clusterqueue.MachineVersionPublishDedup, true)
+	r := newDedupRig(t, true)
 	clusterPublisherOf(r.ch)
 	r.seed(1, "a", "b")
 	r.plan = onlyKind(clusterqueue.PublishBatch, 1, faultLoseBeforeApply)
@@ -352,7 +346,7 @@ func TestClusterPublishPartialBatchAfterFence(t *testing.T) {
 }
 
 func TestClusterPublishNonPrefixFenceAnswerAcksPrefixAndNacksRest(t *testing.T) {
-	r := newDedupRig(t, clusterqueue.MachineVersionPublishDedup, true)
+	r := newDedupRig(t, true)
 	clusterPublisherOf(r.ch)
 	r.seed(1, "a")
 	r.seed(3, "c")
@@ -397,10 +391,6 @@ func TestClusterPublishSingleAndMultiTarget(t *testing.T) {
 			var logs [2]cmdLog
 			for i := range router.shards {
 				fake := &uncertainSubmitter{}
-				upgrade, err := clusterqueue.EncodeUpgradeMachine(clusterqueue.MachineVersionPublishDedup)
-				require.NoError(t, err)
-				_, err = fake.machine.ApplyCommitted(upgrade, true)
-				require.NoError(t, err)
 				router.shards[i] = fake
 				log := &logs[i]
 				shard := i
@@ -454,7 +444,7 @@ func TestClusterPublishSingleAndMultiTarget(t *testing.T) {
 
 func TestClusterPublishUnresolvedNacksAfterWindow(t *testing.T) {
 	setResolveWindow(t, 300*time.Millisecond)
-	r := newDedupRig(t, clusterqueue.MachineVersionPublishDedup, true)
+	r := newDedupRig(t, true)
 	r.plan = func(c clusterqueue.QueueCommand, n int) faultMode {
 		switch {
 		case c.Kind == clusterqueue.PublishBatch && n == 1:
@@ -479,7 +469,7 @@ func TestClusterPublishUnresolvedNacksAfterWindow(t *testing.T) {
 
 func TestClusterPublishConsumerConnectionBoundsFence(t *testing.T) {
 	setResolveWindow(t, 8*time.Second)
-	r := newDedupRig(t, clusterqueue.MachineVersionPublishDedup, true)
+	r := newDedupRig(t, true)
 	r.ch.Consumers["c"] = &protocol.Consumer{}
 	r.plan = func(c clusterqueue.QueueCommand, n int) faultMode {
 		switch {
@@ -505,7 +495,7 @@ func TestClusterPublishConsumerConnectionBoundsFence(t *testing.T) {
 func TestClusterPublishChannelCloseAbortsResolution(t *testing.T) {
 	for _, consumer := range []bool{false, true} {
 		t.Run(fmt.Sprintf("consumer=%v", consumer), func(t *testing.T) {
-			r := newDedupRig(t, clusterqueue.MachineVersionPublishDedup, true)
+			r := newDedupRig(t, true)
 			if consumer {
 				r.ch.Consumers["c"] = &protocol.Consumer{}
 			}
@@ -541,7 +531,7 @@ func TestClusterPublishChannelCloseAbortsResolution(t *testing.T) {
 func TestClusterPublishConsumerConnectionCloseAbortsResolution(t *testing.T) {
 	for _, consumer := range []bool{false, true} {
 		t.Run(fmt.Sprintf("consumer=%v", consumer), func(t *testing.T) {
-			r := newDedupRig(t, clusterqueue.MachineVersionPublishDedup, true)
+			r := newDedupRig(t, true)
 			if consumer {
 				r.ch.Consumers["c"] = &protocol.Consumer{}
 			}
@@ -571,23 +561,10 @@ func TestClusterPublishConsumerConnectionCloseAbortsResolution(t *testing.T) {
 	}
 }
 
-func TestClusterPublishBelowVersion4KeepsNack(t *testing.T) {
-	r := newDedupRig(t, clusterqueue.MachineVersionCrossLend, true)
-	r.plan = onlyKind(clusterqueue.PublishBatch, 1, faultApplyLoseReply)
-	require.NoError(t, r.publish("a", "b", "c"))
-	acked, nacked := r.confirms(3)
-	require.Empty(t, acked)
-	require.ElementsMatch(t, []uint64{1, 2, 3}, nacked)
-	require.Len(t, r.log.of(clusterqueue.PublishBatch), 1)
-	require.Len(t, r.log.of(clusterqueue.FencePublishes), 1, "the refused fence is not retried")
-	require.EqualValues(t, 1, r.b.PublishUnresolved())
-	require.EqualValues(t, 3, r.describe())
-}
-
 func TestClusterPublishNonConfirmPublishResolves(t *testing.T) {
 	for name, mode := range map[string]faultMode{"stored": faultApplyLoseReply, "not stored": faultLoseBeforeApply} {
 		t.Run(name, func(t *testing.T) {
-			r := newDedupRig(t, clusterqueue.MachineVersionPublishDedup, false)
+			r := newDedupRig(t, false)
 			r.plan = onlyKind(clusterqueue.PublishBatch, 1, mode)
 			require.NoError(t, r.publish("a", "b", "c"), "no connection error for a resolved publish")
 			require.NoError(t, r.fake.replayLate())
@@ -605,7 +582,7 @@ func TestClusterPublishNonConfirmUnresolvedKeepsConnection(t *testing.T) {
 	setResolveWindow(t, 300*time.Millisecond)
 	for name, bodies := range map[string][]string{"batch": {"a", "b"}, "single record": {"a"}} {
 		t.Run(name, func(t *testing.T) {
-			r := newDedupRig(t, clusterqueue.MachineVersionPublishDedup, false)
+			r := newDedupRig(t, false)
 			spy := &wireSpy{}
 			r.srv.MetricsCollector = spy
 			kind := clusterqueue.PublishBatch
@@ -634,7 +611,7 @@ func TestClusterPublishNonConfirmUnresolvedKeepsConnection(t *testing.T) {
 }
 
 func TestClusterPublishBigBodyResolvesWithConsumerBudget(t *testing.T) {
-	r := newDedupRig(t, clusterqueue.MachineVersionPublishDedup, true)
+	r := newDedupRig(t, true)
 	r.plan = onlyKind(clusterqueue.PublishMessage, 1, faultApplyLoseReply)
 	body := make([]byte, clusterqueue.MaxPublishBatchBytes+1)
 	require.NoError(t, r.srv.processCompleteMessageWithBurst(r.conn, r.ch.ID, makeDurablePendingMessage("", r.queue, string(body)), r.burst))
@@ -651,7 +628,7 @@ func TestClusterPublishBigBodyResolvesWithConsumerBudget(t *testing.T) {
 
 func TestClusterPublishBigBodyResolveIsBoundedLikeAConsumer(t *testing.T) {
 	setResolveWindow(t, 8*time.Second)
-	r := newDedupRig(t, clusterqueue.MachineVersionPublishDedup, true)
+	r := newDedupRig(t, true)
 	r.plan = func(c clusterqueue.QueueCommand, n int) faultMode {
 		switch {
 		case c.Kind == clusterqueue.PublishMessage && n == 1:
@@ -673,7 +650,7 @@ func TestClusterPublishBigBodyResolveIsBoundedLikeAConsumer(t *testing.T) {
 }
 
 func TestClusterPublishMaxResolutionsPerBurst(t *testing.T) {
-	r := newDedupRig(t, clusterqueue.MachineVersionPublishDedup, true)
+	r := newDedupRig(t, true)
 	r.plan = func(c clusterqueue.QueueCommand, n int) faultMode {
 		if c.Kind == clusterqueue.PublishBatch {
 			return faultLoseBeforeApply
@@ -694,7 +671,7 @@ func TestClusterPublishMaxResolutionsPerBurst(t *testing.T) {
 
 func TestClusterPublishBurstSharesOneResolveBudget(t *testing.T) {
 	setResolveWindow(t, 700*time.Millisecond)
-	r := newDedupRig(t, clusterqueue.MachineVersionPublishDedup, true)
+	r := newDedupRig(t, true)
 	start := time.Now()
 	r.plan = func(c clusterqueue.QueueCommand, n int) faultMode {
 		switch {
@@ -736,7 +713,7 @@ func (s *refusingSubmitter) Submit(ctx context.Context, key string, data []byte)
 
 func newRefusingRig(t *testing.T, refusals int64, confirm bool) (*dedupRig, *refusingSubmitter) {
 	t.Helper()
-	r := newDedupRig(t, clusterqueue.MachineVersionPublishDedup, confirm)
+	r := newDedupRig(t, confirm)
 	sub := &refusingSubmitter{uncertainSubmitter: r.fake}
 	sub.refuse.Store(refusals)
 	r.attach(sub, confirm)
@@ -818,7 +795,7 @@ func TestClusterPublishUnavailableWindowResetsAfterAnAttemptGetsThrough(t *testi
 	for name, bodies := range map[string][]string{"batch": {"a", "b"}, "single record": {"a"}} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			r := newDedupRig(t, clusterqueue.MachineVersionPublishDedup, true)
+			r := newDedupRig(t, true)
 			kind := clusterqueue.PublishBatch
 			if len(bodies) == 1 {
 				kind = clusterqueue.PublishMessage
@@ -905,7 +882,7 @@ func (s *leaderlessSubmitter) Submit(ctx context.Context, key string, data []byt
 
 func newLeaderlessRig(t *testing.T, until time.Time, route bool) (*dedupRig, *leaderlessSubmitter) {
 	t.Helper()
-	r := newDedupRig(t, clusterqueue.MachineVersionPublishDedup, true)
+	r := newDedupRig(t, true)
 	sub := &leaderlessSubmitter{uncertainSubmitter: r.fake, until: until, route: route}
 	r.attach(sub, true)
 	return r, sub
@@ -979,7 +956,7 @@ func TestClusterPublishShortElectionAcks(t *testing.T) {
 }
 
 func TestClusterPublishBurstWithoutQueueIsUnroutable(t *testing.T) {
-	r := newDedupRig(t, clusterqueue.MachineVersionPublishDedup, true)
+	r := newDedupRig(t, true)
 	r.add("", "", "a", "b")
 	require.NoError(t, r.burst.flush())
 	acked, nacked := r.confirms(2)
@@ -1078,7 +1055,7 @@ type ownedUncertainSubmitter struct{ *uncertainSubmitter }
 func (ownedUncertainSubmitter) SupportsOwnedPublishes() bool { return true }
 
 func TestClusterPublishOwnedRouteCarriesTags(t *testing.T) {
-	r := newDedupRig(t, clusterqueue.MachineVersionPublishDedup, true)
+	r := newDedupRig(t, true)
 	r.attach(ownedUncertainSubmitter{r.fake}, true)
 	require.NotNil(t, r.b.ownedPublisher())
 	r.plan = func(c clusterqueue.QueueCommand, n int) faultMode {
@@ -1103,10 +1080,6 @@ func TestClusterPublishOwnedRouteCarriesTags(t *testing.T) {
 func TestClusterPublishResolveStopsOnDefiniteFailure(t *testing.T) {
 	setResolveWindow(t, 5*time.Second)
 	fake := &uncertainSubmitter{}
-	upgrade, err := clusterqueue.EncodeUpgradeMachine(clusterqueue.MachineVersionPublishDedup)
-	require.NoError(t, err)
-	_, err = fake.machine.ApplyCommitted(upgrade, true)
-	require.NoError(t, err)
 	var fences int
 	b := NewClusterBroker(clusterSubmitFunc(func(ctx context.Context, key string, data []byte) ([]byte, error) {
 		if c, err := clusterqueue.DecodeCommand(data); err == nil && c.Kind == clusterqueue.FencePublishes {
@@ -1117,7 +1090,7 @@ func TestClusterPublishResolveStopsOnDefiniteFailure(t *testing.T) {
 	}))
 	tag := clusterqueue.PublishTag{ID: clusterqueue.EnqueuerID{1, 2}, Seq: 1, T: time.Now().UnixMilli()}
 	start := time.Now()
-	_, err = b.resolvePublishes(&capacityWaiter{}, clusterTarget{Queue: "q"}, tag, 1)
+	_, err := b.resolvePublishes(&capacityWaiter{}, clusterTarget{Queue: "q"}, tag, 1)
 	require.ErrorIs(t, err, errPublishUnresolved)
 	require.Equal(t, 1, fences, "an error that is neither busy, unavailable nor uncertain is not retried")
 	require.Less(t, time.Since(start), time.Second)
@@ -1148,7 +1121,7 @@ func TestClusterPublishUnavailableWaitEndsOnCloseSingleRecord(t *testing.T) {
 }
 
 func TestClusterPublishResolvedAckSurfacesWireFailure(t *testing.T) {
-	r := newDedupRig(t, clusterqueue.MachineVersionPublishDedup, true)
+	r := newDedupRig(t, true)
 	client, server := net.Pipe()
 	t.Cleanup(func() { _ = client.Close(); _ = server.Close() })
 	wireError := errors.New("injected ack write failure")

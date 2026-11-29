@@ -52,7 +52,7 @@ func releaseOf(env []byte) BorrowRelease {
 	return BorrowRelease{Custodian: ref.Custodian, DeadLetter: ref.DeadLetter, Queue: ref.Queue, Bytes: uint32(len(env))}
 }
 
-// borrowFix is a borrower shard at machine version 3.
+// borrowFix is a borrower shard.
 type borrowFix struct {
 	t    *testing.T
 	m    *Machine
@@ -63,7 +63,6 @@ type borrowFix struct {
 func newBorrowFix(t *testing.T) *borrowFix {
 	t.Helper()
 	f := &borrowFix{t: t, m: &Machine{}, inc: map[string]QueueID{}, sess: map[string]QueueCommand{}}
-	toVersion(t, f.m, MachineVersionCrossLend)
 	return f
 }
 
@@ -268,8 +267,10 @@ func TestBorrowedPublishDedupesByKey(t *testing.T) {
 	require.Empty(t, outbox(f.m))
 	again := f.borrow(borrowDLQ, env)
 	require.EqualValues(t, 1, again.DeadLetterApplied)
-	require.Len(t, q.Ready, 1, "once cleared, the same key is a new message (an orphan at the custodian)")
-	require.EqualValues(t, 2, q.LastMessage)
+	require.Empty(t, q.Ready, "the queue remembers the copy, so a cleared key is not stored again")
+	require.EqualValues(t, 1, q.LastMessage)
+	require.Equal(t, []BorrowRelease{{Custodian: releaseOf(env).Custodian, DeadLetter: releaseOf(env).DeadLetter,
+		Queue: releaseOf(env).Queue}}, outbox(f.m), "and the custodian's body is released again at once")
 	requireBorrowState(t, f.m)
 
 	// Several records in one command: the order and the bitmap follow the records.
@@ -277,7 +278,7 @@ func TestBorrowedPublishDedupesByKey(t *testing.T) {
 	mixed := f.borrow(borrowDLQ, e2, env, e3, e2)
 	require.EqualValues(t, 4, mixed.Count)
 	require.EqualValues(t, 0b1111, mixed.DeadLetterApplied)
-	require.Len(t, q.Ready, 3)
+	require.Len(t, q.Ready, 2, "the key the queue already copied is not stored again")
 	requireBorrowState(t, f.m)
 }
 
@@ -514,35 +515,18 @@ func TestBorrowedEnvelopesFillTheHeapCap(t *testing.T) {
 	}
 	require.Greater(t, f.m.state.borrowedBytes+uint64(len(last)), uint64(maxSplicedBytes), "the refused envelope did not fit")
 	requireBorrowState(t, f.m)
-	state, refs, _ := capture(t, f.m)
+	state, refs := capture(t, f.m)
 	restored := &Machine{}
 	require.NoError(t, restored.RestoreRefs(state, refs, nil))
 	require.Equal(t, f.m.state.borrowedBytes, restored.state.borrowedBytes)
 }
 
-func TestBorrowedVersionGate(t *testing.T) {
-	for _, version := range []uint8{0, MachineVersionIndexed, MachineVersionRefMove} {
-		m := &Machine{}
-		if version != 0 {
-			toVersion(t, m, version)
-		}
-		before := stateImage(t, m)
-		// No queue exists: the gate must answer before the queue lookup.
-		env := borrowedEnvelope(t, borrowDLQ, 1, 100, 20)
-		publish, err := EncodeBorrowedDeadLetters(borrowDLQ, 0, [][]byte{env})
-		require.NoError(t, err)
-		clear, err := EncodeClearBorrowReleases([]BorrowRelease{releaseOf(env)})
-		require.NoError(t, err)
-		for name, wire := range map[string][]byte{"kind 26": publish, "kind 27": clear} {
-			require.ErrorIs(t, mustDecode(t, m.Apply(wire)).Err(), ErrInvalidCommand, "version %d %s", version, name)
-		}
-		require.Equal(t, before, stateImage(t, m), "version %d", version)
-	}
+func TestBorrowedKindsReachTheQueueLookup(t *testing.T) {
 	f := newBorrowFix(t)
 	env := f.env(borrowDLQ, 1)
 	publish, err := EncodeBorrowedDeadLetters(borrowDLQ, 0, [][]byte{env})
 	require.NoError(t, err)
-	require.ErrorIs(t, mustDecode(t, f.m.Apply(publish)).Err(), ErrQueueNotFound, "version 3 gets as far as the queue")
+	require.ErrorIs(t, mustDecode(t, f.m.Apply(publish)).Err(), ErrQueueNotFound, "kind 26 gets as far as the queue")
 	require.NoError(t, f.clear(releaseOf(env)).Err(), "kind 27 names no queue, so it must not reach the queue name check")
 }
 
@@ -559,7 +543,7 @@ func TestBorrowedBatchCodec(t *testing.T) {
 	want := binary.BigEndian.AppendUint32(nil, uint32(len(envs[0])))
 	want = append(append(want, envs[0]...), binary.BigEndian.AppendUint32(nil, uint32(len(envs[1])))...)
 	require.Equal(t, append(want, envs[1]...), c.Body)
-	require.True(t, bytesHasPrefix(wire[framePrefix:], `{"Kind":26,`), "the pressure classifier keys on this prefix")
+	require.EqualValues(t, PublishBorrowedDeadLetters, wire[1], "the pressure classifier keys on the kind byte")
 
 	t.Run("encoder rejects", func(t *testing.T) {
 		many := make([][]byte, 33)
@@ -600,7 +584,7 @@ func TestBorrowedBatchCodec(t *testing.T) {
 			if mutate != nil {
 				mutate(&command)
 			}
-			out, err := encodeFrameHeader(command, len(body))
+			out, err := encodeCommandFrameHeader(command, len(body))
 			require.NoError(t, err)
 			return append(out, body...)
 		}
@@ -610,21 +594,20 @@ func TestBorrowedBatchCodec(t *testing.T) {
 		bad := bytesClone(envs[0])
 		bad[len(bad)-1] = 0
 		for name, data := range map[string][]byte{
-			"empty body":        frame(nil, nil),
-			"short length":      frame(nil, good[:3]),
-			"length too long":   frame(nil, append(binary.BigEndian.AppendUint32(nil, uint32(len(envs[0])+1)), envs[0]...)),
-			"trailing bytes":    frame(nil, append(bytesClone(good), 0)),
-			"not an envelope":   frame(nil, record([]byte("plain old bytes"))),
-			"bad trailer":       frame(nil, record(bad)),
-			"wrong queue":       frame(nil, wrongQueue),
-			"bad queue name":    frame(func(c *QueueCommand) { c.Queue = "" }, good),
-			"a session":         frame(func(c *QueueCommand) { c.Session = 1 }, good),
-			"an owner":          frame(func(c *QueueCommand) { c.Owner = "o" }, good),
-			"a move":            frame(func(c *QueueCommand) { c.DeadLetterMove = 1 }, good),
-			"a machine version": frame(func(c *QueueCommand) { c.MachineVersion = 3 }, good),
-			"an update list":    frame(func(c *QueueCommand) { c.DeadLetterUpdates = &[]DeadLetterUpdate{{ID: 1, Authorize: "a"}} }, good),
-			"a reject time":     frame(func(c *QueueCommand) { c.RejectedAt = 5 }, good),
-			"a packed frame":    append([]byte{packedPublishVersion}, frame(nil, good)[1:]...),
+			"empty body":      frame(nil, nil),
+			"short length":    frame(nil, good[:3]),
+			"length too long": frame(nil, append(binary.BigEndian.AppendUint32(nil, uint32(len(envs[0])+1)), envs[0]...)),
+			"trailing bytes":  frame(nil, append(bytesClone(good), 0)),
+			"not an envelope": frame(nil, record([]byte("plain old bytes"))),
+			"bad trailer":     frame(nil, record(bad)),
+			"wrong queue":     frame(nil, wrongQueue),
+			"bad queue name":  frame(func(c *QueueCommand) { c.Queue = "" }, good),
+			"a session":       frame(func(c *QueueCommand) { c.Session = 1 }, good),
+			"an owner":        frame(func(c *QueueCommand) { c.Owner = "o" }, good),
+			"a move":          frame(func(c *QueueCommand) { c.DeadLetterMove = 1 }, good),
+			"an update list":  frame(func(c *QueueCommand) { c.DeadLetterUpdates = &[]DeadLetterUpdate{{ID: 1, Authorize: "a"}} }, good),
+			"a reject time":   frame(func(c *QueueCommand) { c.RejectedAt = 5 }, good),
+			"a packed frame":  withFlags(frame(nil, good), flagPacked),
 		} {
 			_, err := DecodeCommand(data)
 			require.ErrorIs(t, err, ErrInvalidCommand, name)
@@ -647,10 +630,6 @@ func TestBorrowedBatchCodec(t *testing.T) {
 		_, err = DecodeCommand(frame(nil, many[:32*len(good)]))
 		require.NoError(t, err, "32 records")
 	})
-}
-
-func bytesHasPrefix(b []byte, prefix string) bool {
-	return len(b) >= len(prefix) && string(b[:len(prefix)]) == prefix
 }
 
 func TestClearBorrowReleasesCodec(t *testing.T) {
@@ -694,7 +673,7 @@ func TestClearBorrowReleasesCodec(t *testing.T) {
 		if mutate != nil {
 			mutate(&command)
 		}
-		out, err := encodeFrameHeader(command, len(body))
+		out, err := encodeCommandFrameHeader(command, len(body))
 		require.NoError(t, err)
 		return append(out, body...)
 	}
@@ -709,9 +688,8 @@ func TestClearBorrowReleasesCodec(t *testing.T) {
 		"an incarnation": frame(func(c *QueueCommand) { c.Incarnation = 1 }, one),
 		"a session":      frame(func(c *QueueCommand) { c.Session = 1 }, one),
 		"a move":         frame(func(c *QueueCommand) { c.DeadLetterMove = 1 }, one),
-		"a version":      frame(func(c *QueueCommand) { c.MachineVersion = 3 }, one),
 		"bad utf8":       frame(nil, append(bytesClone(one[:16]), 1, 0xff)),
-		"packed frame":   append([]byte{smallPackedPublishVersion}, frame(nil, one)[1:]...),
+		"packed frame":   withFlags(frame(nil, one), flagSmallPacked),
 	} {
 		_, err := DecodeCommand(data)
 		require.ErrorIs(t, err, ErrInvalidCommand, name)
@@ -796,7 +774,7 @@ func TestBorrowOutboxCompactsOnlyInApply(t *testing.T) {
 	encode, _ := f.m.CaptureBorrowReleasePage(0)
 	_, err := encode()
 	require.NoError(t, err)
-	state, _, _ := capture(t, f.m)
+	state, _ := capture(t, f.m)
 	require.Len(t, f.m.state.BorrowReleases, 200)
 	require.Equal(t, 64, f.m.state.releaseRemoved)
 
@@ -869,7 +847,9 @@ func TestCaptureBorrowReleasePage(t *testing.T) {
 }
 
 func TestDecodeBorrowReleasePageRejects(t *testing.T) {
-	frameOf := func(v any) []byte { return mustFrame(t, v) }
+	frameOf := func(releases []BorrowRelease) []byte {
+		return pageFrame(t, frameTag, kindBorrowReleasePage, &borrowReleasePage{Releases: releases}, nil)
+	}
 	good := []BorrowRelease{{Custodian: 1, DeadLetter: 2, Queue: "q", Bytes: 3}}
 	got, err := DecodeBorrowReleasePage(frameOf(good))
 	require.NoError(t, err)
@@ -888,8 +868,7 @@ func TestDecodeBorrowReleasePageRejects(t *testing.T) {
 		_, err := DecodeBorrowReleasePage(data)
 		require.ErrorIs(t, err, ErrInvalidCommand, name)
 	}
-	frame, err := encodeFrame(good, []byte("trailing"))
-	require.NoError(t, err)
+	frame := pageFrame(t, frameTag, kindBorrowReleasePage, &borrowReleasePage{Releases: good}, []byte("trailing"))
 	_, err = DecodeBorrowReleasePage(frame)
 	require.ErrorIs(t, err, ErrInvalidCommand, "a page carries no body")
 }
@@ -919,7 +898,7 @@ func TestSingleUpdateRejectsLendAndRelease(t *testing.T) {
 // mustFrameCommand frames a command's metadata without the encoder's checks.
 func mustFrameCommand(t *testing.T, c QueueCommand) []byte {
 	t.Helper()
-	frame, err := encodeFrameHeader(c, 0)
+	frame, err := encodeCommandFrameHeader(c, 0)
 	require.NoError(t, err)
 	return frame
 }
@@ -951,36 +930,28 @@ func TestSameShardMoveRefusesLentDestination(t *testing.T) {
 		}},
 	}
 	for _, k := range kinds {
-		t.Run(k.name+"/version 3 lent", func(t *testing.T) {
-			f := newCustodyFix(t, MachineVersionCrossLend, 1, 40<<10, target, "b")
+		t.Run(k.name+"/lent", func(t *testing.T) {
+			f := newCustodyFix(t, 1, 40<<10, target, "b")
 			inc := apply(t, f.m, QueueCommand{Kind: DeclareQueue, Queue: target, QueueSpec: QueueSpec{Durable: true}}).Queue.Incarnation
 			require.EqualValues(t, 1, f.update(DeadLetterUpdate{ID: f.ids[0], Lend: target}))
-			before := stateImage(t, f.m)
+			before := mustSnapshot(t, f.m)
 			reply := mustDecode(t, f.m.Apply(k.wire(f, inc)))
 			require.ErrorIs(t, reply.Err(), ErrInvalidCommand)
 			require.Zero(t, reply.DeadLetterApplied, "the bit stays clear")
 			require.Zero(t, reply.Count)
 			require.Empty(t, f.m.state.Queues[target].Ready)
-			require.Equal(t, before, stateImage(t, f.m), "nothing changed")
-			require.Equal(t, []string{target}, f.entry(0).Lent)
-			require.Equal(t, []string{target, "b"}, f.entry(0).Remaining)
+			require.Equal(t, before, mustSnapshot(t, f.m), "nothing changed")
+			require.Equal(t, QueueNames{target}, f.entry(0).Lent)
+			require.Equal(t, QueueNames{target, "b"}, f.entry(0).Remaining)
 		})
-		t.Run(k.name+"/version 3 other destination", func(t *testing.T) {
-			f := newCustodyFix(t, MachineVersionCrossLend, 1, 40<<10, target, "b")
+		t.Run(k.name+"/other destination", func(t *testing.T) {
+			f := newCustodyFix(t, 1, 40<<10, target, "b")
 			inc := apply(t, f.m, QueueCommand{Kind: DeclareQueue, Queue: target, QueueSpec: QueueSpec{Durable: true}}).Queue.Incarnation
 			require.EqualValues(t, 1, f.update(DeadLetterUpdate{ID: f.ids[0], Lend: "b"}))
 			reply := mustDecode(t, f.m.Apply(k.wire(f, inc)))
 			require.NoError(t, reply.Err(), "only the lent destination is refused")
 			require.Len(t, f.m.state.Queues[target].Ready, 1)
-			require.Equal(t, []string{"b"}, f.entry(0).Remaining)
-		})
-		t.Run(k.name+"/version 2 unchanged", func(t *testing.T) {
-			f := newCustodyFix(t, MachineVersionRefMove, 1, 40<<10, target, "b")
-			inc := apply(t, f.m, QueueCommand{Kind: DeclareQueue, Queue: target, QueueSpec: QueueSpec{Durable: true}}).Queue.Incarnation
-			require.Zero(t, f.update(DeadLetterUpdate{ID: f.ids[0], Lend: target}), "no lend exists below version 3")
-			reply := mustDecode(t, f.m.Apply(k.wire(f, inc)))
-			require.NoError(t, reply.Err())
-			require.Len(t, f.m.state.Queues[target].Ready, 1)
+			require.Equal(t, QueueNames{"b"}, f.entry(0).Remaining)
 		})
 	}
 }
@@ -1004,19 +975,19 @@ func TestRefMoveRefusesBorrowedSource(t *testing.T) {
 	prefix := refPrefix(clusterpayload.RawEnvelope, 40, uint64(len(env)-skip), 5)
 	wire, err := EncodeDeadLetterRefMoves(gen2, f.inc[gen2], []DeadLetterRefRecord{{Move: 1, Skip: uint32(skip), Prefix: prefix}})
 	require.NoError(t, err)
-	before := stateImage(t, f.m)
+	before := mustSnapshot(t, f.m)
 	reply := mustDecode(t, f.m.Apply(wire))
 	require.ErrorIs(t, reply.Err(), ErrInvalidCommand)
 	require.Zero(t, reply.DeadLetterApplied)
 	require.Empty(t, f.m.state.Queues[gen2].Ready)
-	require.Equal(t, before, stateImage(t, f.m), "the record is not applied")
+	require.Equal(t, before, mustSnapshot(t, f.m), "the record is not applied")
 
 	t.Run("a lend of a borrowed source is not applied", func(t *testing.T) {
 		data, err := EncodeDeadLetterUpdates([]DeadLetterUpdate{{ID: 1, Lend: gen2}})
 		require.NoError(t, err)
 		require.Zero(t, mustDecode(t, f.m.Apply(data)).DeadLetterApplied)
 		require.Empty(t, f.m.state.DeadLetters[1].Lent)
-		require.Equal(t, before, stateImage(t, f.m))
+		require.Equal(t, before, mustSnapshot(t, f.m))
 	})
 	t.Run("a copy of its resolved body still completes", func(t *testing.T) {
 		stored, _ := borrowedStored(1, 200)
@@ -1045,7 +1016,6 @@ func TestRefMoveCreditExcludesLentSource(t *testing.T) {
 		f.plan(id, first)
 		require.NoError(t, f.moveRefs(first, DeadLetterRefRecord{Move: id, Skip: 21, Prefix: validPrefix(record, 80, 1)}).Err())
 		id = f.reject(first, 1)[0]
-		f.m.state.Version = MachineVersionCrossLend
 		plan := []string{second}
 		if lent {
 			plan = []string{second, remote}
@@ -1058,8 +1028,8 @@ func TestRefMoveCreditExcludesLentSource(t *testing.T) {
 			data, err = EncodeDeadLetterUpdates([]DeadLetterUpdate{{ID: id, Completed: remote}})
 			require.NoError(t, err)
 			require.EqualValues(t, 1, mustDecode(t, f.m.Apply(data)).DeadLetterApplied)
-			require.Equal(t, []string{second}, f.m.state.DeadLetters[id].Remaining)
-			require.Equal(t, []string{remote}, f.m.state.DeadLetters[id].Lent)
+			require.Equal(t, QueueNames{second}, f.m.state.DeadLetters[id].Remaining)
+			require.Equal(t, QueueNames{remote}, f.m.state.DeadLetters[id].Lent)
 		}
 		return f, record, id
 	}

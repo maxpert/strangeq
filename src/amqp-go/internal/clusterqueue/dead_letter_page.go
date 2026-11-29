@@ -7,27 +7,6 @@ const (
 	DeadLetterPageBytes       = 2 << 20
 )
 
-type DeadLetterPage struct {
-	Through uint64
-	Entries []DeadLetterPageEntry
-	// RefMoves tells the local worker that the shard accepts by-reference
-	// moves. It is not replicated state.
-	RefMoves bool `json:",omitempty"`
-	// Lends tells the local worker that the shard accepts lends. Like
-	// RefMoves it is not replicated state.
-	Lends bool `json:",omitempty"`
-	// CopyKeys tells the local worker that the shard drops a resent cross-shard
-	// copy by its source key. It is not replicated state.
-	CopyKeys bool `json:",omitempty"`
-}
-
-type DeadLetterPageEntry struct {
-	DeadLetterTransfer
-	Packed bool `json:",omitempty"`
-	Size   int
-	Body   []byte `json:"-"`
-}
-
 // CaptureDeadLetterPage fixes a high-water mark for each sweep so continuous
 // arrivals cannot starve old retries. The encoder requires a journal capture pin.
 func (m *Machine) CaptureDeadLetterPage(after, through uint64) (func() ([]byte, error), int, int) {
@@ -42,8 +21,7 @@ func (m *Machine) CaptureDeadLetterLanePage(after, through, lane, lanes uint64, 
 	lanes = max(lanes, 1)
 	limit = min(max(limit, 1), maxDeadLetterPageMessages)
 	s := &m.state
-	page := DeadLetterPage{Through: through, RefMoves: s.Version >= MachineVersionRefMove, Lends: s.Version >= MachineVersionCrossLend,
-		CopyKeys: s.Version >= MachineVersionPublishDedup}
+	page := DeadLetterPage{Through: through}
 	var bodies []Delivery
 	wireBytes, logicalBytes := 0, 0
 	capture := func(ids []uint64) {
@@ -80,13 +58,19 @@ func (m *Machine) CaptureDeadLetterLanePage(after, through, lane, lanes uint64, 
 		page.Through = s.LastDeadLetter
 		capture(s.deadLetterIDs)
 	}
+	st := m.stats.deadLetterReads()
 	return func() ([]byte, error) {
-		frame, err := encodeFrameHeader(page, wireBytes)
+		var scratch [metaScratchBytes]byte
+		meta, err := page.MarshalMsg(scratch[:0])
+		if err != nil {
+			return nil, err
+		}
+		frame, err := appendFrame(frameTag, kindDeadLetterPage, 0, meta, wireBytes, 0)
 		if err != nil {
 			return nil, err
 		}
 		for _, body := range bodies {
-			frame, err = body.appendBody(frame)
+			frame, err = body.appendBody(frame, st)
 			if err != nil {
 				return nil, err
 			}
@@ -96,9 +80,12 @@ func (m *Machine) CaptureDeadLetterLanePage(after, through, lane, lanes uint64, 
 }
 
 func DecodeDeadLetterPage(frame []byte) (DeadLetterPage, error) {
+	kind, flags, meta, body, err := parseFrame(frame, frameTag)
+	if err != nil || kind != kindDeadLetterPage || flags != 0 {
+		return DeadLetterPage{}, ErrInvalidCommand
+	}
 	var page DeadLetterPage
-	body, err := decodeFrame(frame, &page)
-	if err != nil || len(page.Entries) > maxDeadLetterPageMessages {
+	if rest, err := page.UnmarshalMsg(meta); err != nil || len(rest) != 0 {
 		return DeadLetterPage{}, ErrInvalidCommand
 	}
 	var last uint64

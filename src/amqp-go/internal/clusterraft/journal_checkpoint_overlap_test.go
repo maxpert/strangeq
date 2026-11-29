@@ -23,7 +23,8 @@ func TestRoutineJournalCheckpointDoesNotStallCommittedClaim(t *testing.T) {
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
 	defer unblock()
 	var armed atomic.Bool
-	node := openTestJournalGroupNode(t, dir, nil)
+	node := openPinNode(t, dir, true, journalSegmentHooks{})
+	t.Cleanup(func() { _ = node.close() })
 	syncFile := node.syncFile
 	node.syncFile = func(file *os.File) error {
 		if armed.CompareAndSwap(true, false) {
@@ -103,7 +104,8 @@ func TestRoutineJournalCheckpointDoesNotStallCommittedClaim(t *testing.T) {
 	require.NoError(t, node.close())
 
 	config.Peers, config.Machine = nil, &clusterqueue.Machine{}
-	reopened := openTestJournalGroupNode(t, dir, nil)
+	reopened := openPinNode(t, dir, false, journalSegmentHooks{})
+	t.Cleanup(func() { _ = reopened.close() })
 	restored := openTestJournalGroup(t, reopened, config)
 	require.NoError(t, restored.Campaign(ctx))
 	retry, err := restored.Propose(ctx, claim)

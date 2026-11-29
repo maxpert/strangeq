@@ -10,7 +10,9 @@ import (
 	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/interfaces"
 	"github.com/maxpert/amqp-go/internal/clusterraft"
+	"github.com/maxpert/amqp-go/metrics"
 	"github.com/maxpert/amqp-go/server"
+	"github.com/prometheus/client_golang/prometheus"
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/stretchr/testify/require"
 )
@@ -175,8 +177,92 @@ func publishAndConsume(t *testing.T, broker *testClusterBroker, producerConn *am
 }
 
 func TestJournalWriteStatsLineNamesEveryCounter(t *testing.T) {
-	line := journalWriteStatsLine(clusterraft.JournalWriteStats{Frames: 1, Syncs: 2, Records: 3, Entries: 4, Bytes: 5, BusyNanos: 6, IdleWithQueueEmptyNanos: 7, BusyRefusals: 8})
-	require.Equal(t, "journal write stats: frames=1 syncs=2 records=3 entries=4 bytes=5 busy_ns=6 idle_ns=7 busy_refusals=8", line)
+	line := journalWriteStatsLine(clusterraft.JournalWriteStats{Frames: 1, Syncs: 2, Records: 3, Entries: 4, Bytes: 5, BusyNanos: 6, IdleWithQueueEmptyNanos: 7, BusyRefusals: 8,
+		SyncNanos: 9, DirSyncs: 10, DirSyncNanos: 11})
+	require.Equal(t, "journal write stats: frames=1 syncs=2 records=3 entries=4 bytes=5 busy_ns=6 idle_ns=7 busy_refusals=8 sync_ns=9 dir_syncs=10 dir_sync_ns=11", line)
+}
+
+// A local node with two shards publishes and consumes 100 messages, and the
+// registry then reports what the journal, the raft groups and the queue
+// machines did.
+func TestIO0ClusterMetricsScrape(t *testing.T) {
+	const queue, exchange, messages, shards = "io0-scrape", "io0-scrape-x", 100, 2
+	nodes := newTestCluster(t, 1, 1, 1)
+	nodes[0].config.Cluster = config.ClusterConfig{Local: true, Shards: shards}
+	nodes[0].start(t, false)
+	reg := prometheus.NewRegistry()
+	metrics.RegisterClusterTelemetry(reg, nodes[0].node.Telemetry)
+
+	conn := waitQueue(t, &nodes[0], queue, false)
+	waitClusterBroker(t, &nodes[0])
+	ch := openClusterChannel(t, conn)
+	require.NoError(t, ch.ExchangeDeclare(exchange, "direct", true, false, false, false, nil))
+	require.NoError(t, ch.QueueBind(queue, queue, exchange, false, nil))
+	require.NoError(t, ch.Confirm(false))
+	require.NoError(t, ch.Qos(messages, 0, false))
+	deliveries, err := ch.Consume(queue, "", false, false, false, false, nil)
+	require.NoError(t, err)
+	// Publishing without waiting on each confirm lets the broker batch them.
+	confirms := make([]*amqp.DeferredConfirmation, messages)
+	for i := range confirms {
+		confirms[i], err = ch.PublishWithDeferredConfirmWithContext(context.Background(), "", queue, true, false,
+			amqp.Publishing{DeliveryMode: amqp.Persistent, Body: []byte("scrape")})
+		require.NoError(t, err)
+	}
+	for _, confirm := range confirms {
+		ok, err := confirm.WaitContext(context.Background())
+		require.NoError(t, err)
+		require.True(t, ok)
+	}
+	for i := 0; i < messages; i++ {
+		select {
+		case d := <-deliveries:
+			require.NoError(t, d.Ack(false))
+		case <-time.After(10 * time.Second):
+			t.Fatalf("delivery %d never arrived", i)
+		}
+	}
+
+	scraped := func(name string, labels map[string]string) float64 {
+		families, err := reg.Gather()
+		require.NoError(t, err)
+		for _, family := range families {
+			if family.GetName() != name {
+				continue
+			}
+		metric:
+			for _, m := range family.GetMetric() {
+				for _, l := range m.GetLabel() {
+					if want, ok := labels[l.GetName()]; !ok || want != l.GetValue() {
+						continue metric
+					}
+				}
+				if len(m.GetLabel()) != len(labels) {
+					continue
+				}
+				switch {
+				case m.GetCounter() != nil:
+					return m.GetCounter().GetValue()
+				case m.GetGauge() != nil:
+					return m.GetGauge().GetValue()
+				}
+			}
+		}
+		return -1
+	}
+	require.Greater(t, scraped("amqp_cluster_applied_entries_total", map[string]string{"kind": "16"}), 0.0, "publish batches applied")
+	require.Greater(t, scraped("amqp_cluster_applied_entries_total", map[string]string{"kind": "exchange"}), 0.0, "exchange entries applied")
+	require.Greater(t, scraped("amqp_cluster_applied_bytes_total", map[string]string{"kind": "16"}), 0.0)
+	var delivered float64
+	for _, source := range []string{"inline", "hot", "cold"} {
+		delivered += scraped("amqp_cluster_delivery_total", map[string]string{"source": source})
+	}
+	require.Greater(t, delivered, 0.0, "deliveries counted by source")
+	require.Greater(t, scraped("amqp_cluster_journal_frames_total", nil), 0.0)
+	require.Greater(t, scraped("amqp_cluster_journal_entries_total", nil), 0.0)
+	require.Greater(t, scraped("amqp_cluster_journal_sync_seconds_total", nil), 0.0)
+	require.Greater(t, scraped("amqp_cluster_journal_dir_syncs_total", nil), 0.0)
+	require.EqualValues(t, shards, scraped("amqp_cluster_raft_groups_led", nil))
 }
 
 func TestConsumerDeliveryStatsLineNamesBothCounters(t *testing.T) {

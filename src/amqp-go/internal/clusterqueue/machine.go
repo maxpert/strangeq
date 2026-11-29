@@ -14,68 +14,41 @@ import (
 const (
 	maxQueues         = 4096
 	maxSessions       = 8192
-	maxMessages       = 131072
-	maxBodyBytes      = 48 << 20
 	maxCommandBytes   = 32 << 20
 	maxMessageBytes   = (24 << 20) - 4096
 	maxArgumentsBytes = 4096
 	maxExpiryBatch    = 128
 )
 
-// Machine version 1 admits bodies by reference, so its caps do not
-// reflect heap use. Version 0 keeps the original caps.
+// maxIndexedMessages and maxIndexedBodyBytes cap a shard by reference, so they do not
+// reflect heap use. maxSplicedBytes caps the replicated sum of messageState.Spliced per shard.
 const (
-	MachineVersionIndexed = 1
-	maxIndexedMessages    = 2_000_000
-	maxIndexedBodyBytes   = 1 << 40
-	maxInlineBodyBytes    = 8 << 20
+	maxIndexedMessages  = 2_000_000
+	maxIndexedBodyBytes = 1 << 40
+	maxInlineBodyBytes  = 8 << 20
+	maxSplicedBytes     = 8 << 20
 )
 
-// Machine version 2 lets a dead-letter move share the source's journal record
-// and replace only its envelope header. maxSplicedBytes caps the replicated
-// sum of messageState.Spliced per shard.
-const (
-	MachineVersionRefMove = 2
-	maxSplicedBytes       = 8 << 20
-)
-
-// Machine version 3 lets a dead-letter source keep custody of a body that a
-// destination on another shard borrows by replicated identity (Lend and
-// Release updates).
-const MachineVersionCrossLend = 3
-
-// Machine version 4 remembers what each publishing channel stored, so an
-// uncertain publish can be fenced and resolved instead of nacked (dedup.go).
-const MachineVersionPublishDedup = 4
-
-// Machine version 5 lets one connection keep several publishes and one session
-// several commands in flight: the dedup window is 1024 sequences, a tagged
-// publish names its predecessor (PublishTag.P, ErrPublishOrder), and a session
-// remembers its last sessionRingSize outcomes instead of one.
-const MachineVersionPipelines = 5
-
-// Machine version 6 accepts assignment sessions on any machine: an AutoAssign
-// open and SetAssignmentCredit, which before were refused unless the machine
-// was built for the experimental assignments storage mode. Assignment itself
-// is old; only the gate moves.
-const MachineVersionPushAssignments = 6
+// machineFormat is the one replicated state format. The queue snapshot header carries it and
+// restore refuses any other.
+const machineFormat uint8 = 8
 
 type Machine struct {
 	state                   machineState
-	assignments             bool
 	hotPayloads             *HotPayloadCache
 	requireImmutableCommand bool
 	// decoded is the decode target of applyCommand. The caller serializes apply,
 	// so one inline struct replaces a pool round trip per applied command.
 	decoded QueueCommand
+	// stats is local telemetry behind a pointer, so copying a Machine for a
+	// snapshot shares the counters. Apply sets it when nil (stats.go).
+	stats *machineStats
 }
-
-func NewAssignmentMachine() Machine { return Machine{assignments: true} }
 
 // NewHotPayloadMachine shares a node-wide delivery handoff budget. The cache
 // affects only local body materialization, never replicated queue state.
 func NewHotPayloadMachine(cache *HotPayloadCache) Machine {
-	return Machine{hotPayloads: cache, requireImmutableCommand: true}
+	return Machine{hotPayloads: cache, requireImmutableCommand: true, stats: new(machineStats)}
 }
 
 // DeadLettering is the number of source's dead letters that no destination
@@ -87,18 +60,12 @@ func (m *Machine) DeadLettering(source string) uint64 { return m.state.deadLette
 // capability. The source itself never owns or exposes a command buffer.
 func (m *Machine) AcceptsImmutableJournalCommands() bool { return m.hotPayloads != nil }
 
-func NewHotPayloadAssignmentMachine(cache *HotPayloadCache) Machine {
-	return Machine{assignments: true, hotPayloads: cache, requireImmutableCommand: true}
-}
-
 type machineState struct {
-	// Version is omitted from encoded state at 0, so version 0 stays byte for byte.
-	Version             uint8 `json:"-" cbor:",omitempty"`
 	LastQueue           QueueID
 	Queues              map[string]*queueState
-	LastDeadLetter      uint64                       `json:",omitempty" cbor:",omitempty"`
-	DeadLetters         map[uint64]pendingDeadLetter `json:",omitempty" cbor:",omitempty"`
-	BorrowReleases      []BorrowRelease              `json:",omitempty" cbor:",omitempty"`
+	LastDeadLetter      uint64
+	DeadLetters         map[uint64]pendingDeadLetter
+	BorrowReleases      []BorrowRelease
 	deadLetterIDs       []uint64
 	parkedIDs           []uint64
 	deadLetterPending   map[string]uint64
@@ -114,19 +81,20 @@ type machineState struct {
 	coldBytes           uint64
 	inlineBytes         uint64
 	unrefBytes          uint64
+	headed              uint64
 	spanLeases          map[[2]int64]*spanLease
 	packingSavings      uint64
 	messages            uint64
 	sessions            uint64
 
-	// DedupTick counts applied ExpireSessions commands at version 4. DedupHorizon
+	// DedupTick counts applied ExpireSessions commands. DedupHorizon
 	// is the largest gateway attempt time (ms) of a publish whose dedupe record
 	// is gone or was never kept. Enqueuers carries the records in the snapshot
 	// header only (sorted by ID); the live state keeps them in enqueuers.
-	DedupTick    uint64           `json:",omitempty" cbor:",omitempty"`
-	DedupHorizon int64            `json:",omitempty" cbor:",omitempty"`
-	Enqueuers    []EnqueuerRecord `json:"-" cbor:",omitempty"`
-	CopyKeys     []CopyKey        `json:"-" cbor:",omitempty"`
+	DedupTick    uint64
+	DedupHorizon int64
+	Enqueuers    []EnqueuerRecord
+	CopyKeys     []CopyKey
 	enqueuers    map[EnqueuerID]enqueuerState
 	copyIndex    map[copyKey]struct{}
 }
@@ -138,7 +106,7 @@ type queueState struct {
 	LastSession         SessionID
 	LastMessage         MessageID
 	LastAttempt         AttemptID
-	LastAssignedSession SessionID `json:",omitempty" cbor:",omitempty"`
+	LastAssignedSession SessionID
 	Ready               []messageState
 	Sessions            map[SessionID]*sessionState
 	unacked             uint64
@@ -150,50 +118,53 @@ type sessionState struct {
 	Owner            string
 	Prefetch         uint32
 	Consumer         bool
-	AutoAssign       bool      `json:",omitempty" cbor:",omitempty"`
-	AssignedThrough  AttemptID `json:",omitempty" cbor:",omitempty"`
-	RegisteredCredit uint32    `json:",omitempty" cbor:",omitempty"`
+	AutoAssign       bool
+	AssignedThrough  AttemptID
+	RegisteredCredit uint32
 	Deadline         int64
 	Sequence         uint64
 	LastKey          commandKey
 	Last             outcome
-	// Ring holds the outcomes before Last from version 5, in the slot
+	// Ring holds the outcomes before Last, in the slot
 	// Seq%ringSlots (see ring.go).
-	Ring    []ringEntry `json:",omitempty" cbor:",omitempty"`
+	Ring    []ringEntry
 	Flights map[AttemptID]messageState
 }
 
 type messageState struct {
 	ID                 MessageID
-	Body               []byte `json:",omitempty"`
-	Redelivered        bool   `json:",omitempty"`
-	DeadLetterCopyUsed bool   `json:",omitempty" cbor:",omitempty"`
-	DeadLetterReserve  uint16 `json:",omitempty" cbor:",omitempty"`
-	Spliced            uint32 `json:"-" cbor:",omitempty"`
-	LogicalSize        int    `json:",omitempty" cbor:",omitempty"`
+	Body               []byte
+	Redelivered        bool
+	DeadLetterCopyUsed bool
+	DeadLetterReserve  uint16
+	Spliced            uint32
+	LogicalSize        int
 	cold               *journalBody
 	// inline marks Body as a local cache of a cold body. It is never encoded.
 	inline bool
 	// Borrowed marks Body as a borrowed envelope: the body stays at the
 	// custodian shard and the message holds only its replicated identity.
-	Borrowed bool `json:"-" cbor:",omitempty"`
+	Borrowed bool
+	// Head is the length of the dictionary header the message's envelope starts with, or 0. The
+	// journal stores those bytes once per batch entry, and never together with a splice.
+	Head uint16
 }
 
 type commandKey struct {
 	Kind    QueueCommandKind
-	Attempt AttemptID         `json:",omitempty"`
-	Hash    [sha256.Size]byte `json:",omitzero"`
+	Attempt AttemptID
+	Hash    [sha256.Size]byte
 }
 
 type outcome struct {
-	Message    MessageID `json:",omitempty"`
-	Attempt    AttemptID `json:",omitempty"`
-	Code       string    `json:",omitempty"`
-	Ready      uint64    `json:",omitempty"`
-	Settled    uint64    `json:",omitempty" cbor:",omitempty"`
-	ClaimCode  string    `json:",omitempty" cbor:",omitempty"`
-	BatchFirst AttemptID `json:",omitempty" cbor:",omitempty"`
-	BatchCount uint32    `json:",omitempty" cbor:",omitempty"`
+	Message    MessageID
+	Attempt    AttemptID
+	Code       string
+	Ready      uint64
+	Settled    uint64
+	ClaimCode  string
+	BatchFirst AttemptID
+	BatchCount uint32
 }
 
 // Apply executes one committed queue command. The caller serializes machine
@@ -247,36 +218,22 @@ func (m *Machine) applyCommitted(data []byte, wantReply bool, source io.ReaderAt
 	return encode(reply)
 }
 
-// MachineVersion reports the replicated version set by UpgradeMachine.
-func (m *Machine) MachineVersion() uint8 { return m.state.Version }
+func (s *machineState) messageCap() uint64 { return maxIndexedMessages }
 
-func (s *machineState) messageCap() uint64 {
-	if s.Version >= MachineVersionIndexed {
-		return maxIndexedMessages
-	}
-	return maxMessages
-}
-
-func (s *machineState) bodyCap() uint64 {
-	if s.Version >= MachineVersionIndexed {
-		return maxIndexedBodyBytes
-	}
-	return maxBodyBytes
-}
+func (s *machineState) bodyCap() uint64 { return maxIndexedBodyBytes }
 
 func (m *Machine) applyCommand(data []byte, wantReply bool, source io.ReaderAt) QueueResponse {
-	if source != nil && m.state.Version >= MachineVersionIndexed {
+	stats := m.ensureStats()
+	if source != nil {
 		if _, ok := hasJournalSpan(source); !ok {
 			return QueueResponse{storageErr: errIndexedSourceNeedsSpan}
 		}
-	}
-	if IsAssignmentCommand(data) && !m.assignments && m.state.Version < MachineVersionPushAssignments {
-		return failure(ErrInvalidCommand)
 	}
 	c, err := m.decodeCommand(data)
 	if err != nil {
 		return failure(ErrInvalidCommand)
 	}
+	stats.noteApplied(c.Kind, len(data))
 	// The validated command body is the suffix of data.
 	origin := journalBodyOrigin{source: source, offset: int64(len(data) - len(c.Body)), hotPayloads: m.hotPayloads, state: &m.state}
 	if m.hotPayloads != nil {
@@ -287,7 +244,9 @@ func (m *Machine) applyCommand(data []byte, wantReply bool, source io.ReaderAt) 
 			origin.hotPayloads = nil
 		}
 	}
-	return m.apply(c, wantReply, origin)
+	reply := m.apply(c, wantReply, origin)
+	reply.stats = stats
+	return reply
 }
 
 func encodeQueueReply(r QueueResponse) ([]byte, error) {
@@ -297,7 +256,11 @@ func encodeQueueReply(r QueueResponse) ([]byte, error) {
 			return nil, err
 		}
 		if len(page) <= MaxSettlementAssignmentPageBytes {
-			return encodeFrame(r, page)
+			frame, err := replyFrame(&r, len(page))
+			if err != nil {
+				return nil, err
+			}
+			return append(frame, page...), nil
 		}
 		r.AssignmentAfter = nil
 	}
@@ -305,11 +268,16 @@ func encodeQueueReply(r QueueResponse) ([]byte, error) {
 		return encodeClaimBatchResponse(r)
 	}
 	delivery := r.Result.Delivery
-	frame, err := encodeFrameHeader(r, delivery.bodySize())
+	frame, err := replyFrame(&r, delivery.bodySize())
 	if err != nil {
-		return encodeFrame(failure(ErrCapacity), nil)
+		return failureFrame(ErrCapacity)
 	}
-	return delivery.appendBody(frame)
+	// Only a claim carries a delivery. Every other reply appends an empty body.
+	var st *readStats
+	if delivery.MessageID != 0 {
+		st = r.stats.deliveryReads()
+	}
+	return delivery.appendBody(frame, st)
 }
 
 func validQueueName(name string) bool {
@@ -317,67 +285,30 @@ func validQueueName(name string) bool {
 }
 
 func (m *Machine) apply(c QueueCommand, wantReply bool, origin journalBodyOrigin) QueueResponse {
-	// A predecessor is a version 5 member. A version 4 binary cannot decode it
-	// and answers the same, so every replica refuses before any queue lookup.
-	if c.CommandDedup != nil && c.Publisher.P != 0 && m.state.Version < MachineVersionPipelines {
-		return failure(ErrInvalidCommand)
-	}
 	switch c.Kind {
-	case UpgradeMachine:
-		if c.MachineVersion < MachineVersionIndexed || c.MachineVersion > MachineVersionPushAssignments {
-			return failure(ErrInvalidCommand)
-		}
-		if c.MachineVersion >= MachineVersionPipelines && m.state.Version < MachineVersionPipelines {
-			m.state.widenEnqueuerWindows()
-		}
-		m.state.Version = max(m.state.Version, c.MachineVersion)
-		return QueueResponse{}
 	case UpdateDeadLetter:
 		return m.updateDeadLetter(*c.DeadLetter)
 	case UpdateDeadLetterBatch:
 		return m.applyDeadLetterUpdates(*c.DeadLetterUpdates)
 	case ClearBorrowReleases:
 		// It names no queue, so it must be decided before the queue name check.
-		if m.state.Version < MachineVersionCrossLend {
-			return failure(ErrInvalidCommand)
-		}
 		return m.clearBorrowReleases(c.Body)
 	case FencePublishes:
-		if m.state.Version < MachineVersionPublishDedup {
-			return failure(ErrInvalidCommand)
-		}
 		return m.fencePublishes(c.PublisherTag())
 	case ExpireSessions:
 		if c.Deadline <= 0 {
 			return failure(ErrInvalidCommand)
 		}
-		if m.state.Version >= MachineVersionPublishDedup {
-			m.state.sweepEnqueuers()
-			m.state.sweepCopyKeys()
-		}
+		m.state.sweepEnqueuers()
+		m.state.sweepCopyKeys()
 		return QueueResponse{Count: m.expire(c.Deadline)}
 	case ListQueues:
 		if !wantReply {
 			return QueueResponse{}
 		}
 		return m.list()
-	case MoveDeadLetterRefs:
-		// Every replica decides from its replicated version, never from its
-		// binary, so an old shard refuses the command identically everywhere.
-		if m.state.Version < MachineVersionRefMove {
-			return failure(ErrInvalidCommand)
-		}
-	case PublishBorrowedDeadLetters:
-		if m.state.Version < MachineVersionCrossLend {
-			return failure(ErrInvalidCommand)
-		}
-	case PublishDeadLetter, PublishDeadLetterBatch:
-		// A keyed copy is a version 4 command. It is refused before the queue
-		// lookup so that every replica answers alike.
-		if c.copySource() != 0 && m.state.Version < MachineVersionPublishDedup {
-			return failure(ErrInvalidCommand)
-		}
-	case DeclareQueue, DescribeQueue, DeleteQueue, PurgeQueue, OpenQueueSession, RenewQueueSession,
+	case MoveDeadLetterRefs, PublishBorrowedDeadLetters, PublishDeadLetter, PublishDeadLetterBatch,
+		DeclareQueue, DescribeQueue, DeleteQueue, PurgeQueue, OpenQueueSession, RenewQueueSession,
 		ReleaseQueueSession, PublishMessage, ClaimMessage, AckMessage, RequeueMessage, DropMessage, SettleBatch,
 		PublishBatch, ClaimBatch, AckAndClaim, SetAssignmentCredit:
 	default:
@@ -416,7 +347,7 @@ func (m *Machine) apply(c QueueCommand, wantReply bool, origin journalBodyOrigin
 	case ReleaseQueueSession, RenewQueueSession:
 		return m.updateLease(c, q)
 	case PublishBatch:
-		return m.withDepth(q, m.publishBatch(q, c.Body, origin, c.packedVersion != 0, c.PublisherTag()))
+		return m.withDepth(q, m.publishBatch(q, c.Body, origin, c.packedVersion != 0, c.headerDict, c.PublisherTag()))
 	case PublishDeadLetter:
 		return q.withConsumers(m.publishDeadLetter(c, q, origin))
 	case PublishDeadLetterBatch:
@@ -433,7 +364,7 @@ func (m *Machine) apply(c QueueCommand, wantReply bool, origin journalBodyOrigin
 			if c.Sequence != 0 {
 				return failure(ErrInvalidSequence)
 			}
-			if c.CommandDedup != nil && !c.Publisher.isZero() {
+			if c.CommandDedup != nil && !c.Publisher.IsZero() {
 				return m.withDepth(q, m.publishTagged(q, c.Publisher, c.Body, int(c.logicalSize), origin))
 			}
 			return m.withDepth(q, m.publish(q, c.Body, origin, int(c.logicalSize)))
@@ -500,9 +431,7 @@ func (m *Machine) delete(c QueueCommand, q *queueState) QueueResponse {
 			m.removeBody(sess.Flights[attempt])
 		}
 	}
-	if m.state.Version >= MachineVersionIndexed {
-		m.dropDeadLetters(c.Queue)
-	}
+	m.dropDeadLetters(c.Queue)
 	m.state.sessions -= uint64(len(q.Sessions))
 	delete(m.state.Queues, c.Queue)
 	return QueueResponse{Count: count}
@@ -718,8 +647,11 @@ func (m *Machine) appendReady(q *queueState, message messageState, a publishAdmi
 	if message.cold != nil && !message.inline {
 		m.state.coldBytes += uint64(stored)
 	}
-	if !hasRef(message) {
+	if message.cold == nil {
 		m.state.unrefBytes += uint64(stored)
+	}
+	if message.Head != 0 {
+		m.state.headed++
 	}
 	m.state.splicedBytes += uint64(message.Spliced)
 	m.state.bodies += a.size
@@ -735,8 +667,11 @@ func (m *Machine) removeBody(message messageState) {
 	m.releaseDeadLetterCopyCredit(message)
 	m.state.packingSavings -= size - uint64(message.bodySize())
 	m.state.splicedBytes -= uint64(message.Spliced)
-	if !hasRef(message) {
+	if message.cold == nil {
 		m.state.unrefBytes -= uint64(message.bodySize())
+	}
+	if message.Head != 0 {
+		m.state.headed--
 	}
 	if message.cold != nil {
 		if message.inline {
@@ -764,9 +699,6 @@ func (m *Machine) operate(c QueueCommand, q *queueState, wantReply bool, origin 
 	case c.Sequence == 0:
 		return failure(ErrInvalidSequence)
 	case c.Sequence < sess.Sequence:
-		if m.state.Version < MachineVersionPipelines {
-			return failure(ErrStaleSequence)
-		}
 		return sess.replay(c.Sequence, operateKey(c), wantReply)
 	case c.Sequence-sess.Sequence > 1:
 		return failure(ErrSequenceGap)
@@ -788,9 +720,7 @@ func (m *Machine) operate(c QueueCommand, q *queueState, wantReply bool, origin 
 		} else {
 			result = m.applyOperation(c, q, sess)
 		}
-		if m.state.Version >= MachineVersionPipelines {
-			sess.remember()
-		}
+		sess.remember()
 		sess.Sequence = c.Sequence
 		sess.LastKey = key
 		sess.Last = result
@@ -962,4 +892,10 @@ func (q *queueState) claim(sess *sessionState) outcome {
 func (q *queueState) requeue(old messageState) {
 	old.Redelivered = true
 	q.Ready = append(q.Ready, old)
+}
+
+// failureFrame is the reply frame for err, with no body.
+func failureFrame(err error) ([]byte, error) {
+	r := failure(err)
+	return replyFrame(&r, 0)
 }

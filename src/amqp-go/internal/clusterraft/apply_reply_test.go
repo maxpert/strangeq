@@ -203,6 +203,16 @@ func submitReplyTestCommand(t *testing.T, ctx context.Context, cluster *testClus
 	return result.body
 }
 
+func replyTestState(t *testing.T, group *Group) []byte {
+	t.Helper()
+	group.mu.Lock()
+	capture := group.cfg.Machine.(RefSnapshotMachine).CaptureRefSnapshot()
+	group.mu.Unlock()
+	state, _, err := capture()
+	require.NoError(t, err)
+	return state
+}
+
 func assertReplyTestSnapshots(t *testing.T, ctx context.Context, cluster *testCluster, leader *Group) []byte {
 	t.Helper()
 	// Two ticks guarantee a heartbeat that propagates the committed index
@@ -212,13 +222,10 @@ func assertReplyTestSnapshots(t *testing.T, ctx context.Context, cluster *testCl
 		cluster.drain()
 	}
 	commit := leader.Status().Applied
-	want, err := leader.MachineSnapshot(ctx)
-	require.NoError(t, err)
+	want := replyTestState(t, leader)
 	for id, group := range cluster.groups {
 		require.Equal(t, commit, group.Status().Applied, "replica %d must apply through the same index", id)
-		got, err := group.MachineSnapshot(ctx)
-		require.NoError(t, err)
-		require.Equal(t, want, got, "replica %d must keep exact queue state", id)
+		require.Equal(t, want, replyTestState(t, group), "replica %d must keep exact queue state", id)
 	}
 	return want
 }

@@ -1,0 +1,159 @@
+package metrics
+
+import (
+	"strconv"
+
+	"github.com/maxpert/amqp-go/internal/cluster"
+	"github.com/maxpert/amqp-go/internal/clusterqueue"
+	"github.com/prometheus/client_golang/prometheus"
+)
+
+const clusterTelemetryNamespace = "amqp"
+
+// clusterTelemetry exposes a cluster node's journal, raft and queue-machine
+// counters. It reads the node once per scrape and keeps no state, so the hot
+// paths pay nothing. Series are bounded: holder has 8 values, source 3, and
+// kind at most clusterqueue.QueueKindSlots, of which only the kinds that
+// applied an entry appear.
+type clusterTelemetry struct {
+	source func() (cluster.Telemetry, bool)
+
+	frames, syncs, records, entries, bytes, busyRefusals *prometheus.Desc
+	busySeconds, idleSeconds, syncSeconds                *prometheus.Desc
+	dirSyncs, dirSyncSeconds                             *prometheus.Desc
+	retention, extents, punchSyncs, punchFailures        *prometheus.Desc
+	recentHits, recentMisses, recentMissBytes            *prometheus.Desc
+	groupsLed                                            *prometheus.Desc
+	appliedEntries, appliedBytes                         *prometheus.Desc
+	deliveries, deliveryBytes                            *prometheus.Desc
+	deadLetterReadBytes, borrowedReadBytes               *prometheus.Desc
+	dictBatches, dictHeadedRecords                       *prometheus.Desc
+}
+
+// RegisterClusterTelemetry registers the amqp_cluster_* families on reg. They
+// read source at every scrape and report nothing while it returns false (a
+// broker without a cluster node).
+func RegisterClusterTelemetry(reg prometheus.Registerer, source func() (cluster.Telemetry, bool)) {
+	desc := func(name, help string, labels ...string) *prometheus.Desc {
+		return prometheus.NewDesc(prometheus.BuildFQName(clusterTelemetryNamespace, "", name), help, labels, nil)
+	}
+	reg.MustRegister(&clusterTelemetry{
+		source: source,
+
+		frames:         desc("cluster_journal_frames_total", "Frames the node journal writer wrote"),
+		syncs:          desc("cluster_journal_syncs_total", "Physical syncs of the node journal"),
+		records:        desc("cluster_journal_records_total", "Records the node journal writer wrote"),
+		entries:        desc("cluster_journal_entries_total", "Raft entries the node journal writer wrote"),
+		bytes:          desc("cluster_journal_bytes_total", "Bytes the node journal writer wrote"),
+		busyRefusals:   desc("cluster_journal_busy_refusals_total", "Proposals refused as busy before entering the log"),
+		busySeconds:    desc("cluster_journal_busy_seconds_total", "Time the journal writer spent working"),
+		idleSeconds:    desc("cluster_journal_idle_seconds_total", "Time the journal writer waited with nothing queued"),
+		syncSeconds:    desc("cluster_journal_sync_seconds_total", "Time the journal writer spent inside syncs"),
+		dirSyncs:       desc("cluster_journal_dir_syncs_total", "Directory syncs by this process"),
+		dirSyncSeconds: desc("cluster_journal_dir_sync_seconds_total", "Time this process spent in directory syncs"),
+
+		retention:     desc("cluster_journal_retention_bytes", "Journal bytes by what holds them", "holder"),
+		extents:       desc("cluster_journal_extents", "Journal extents on disk"),
+		punchSyncs:    desc("cluster_journal_punch_syncs_total", "Syncs the journal punch worker issued"),
+		punchFailures: desc("cluster_journal_punch_failures_total", "Journal punch passes that failed"),
+
+		recentHits:      desc("cluster_journal_recent_entry_hits_total", "Raft entry reads served from the recent-entry cache"),
+		recentMisses:    desc("cluster_journal_recent_entry_misses_total", "Raft entry reads that went to disk"),
+		recentMissBytes: desc("cluster_journal_recent_entry_miss_bytes_total", "Bytes the missed entry reads took from disk"),
+
+		groupsLed: desc("cluster_raft_groups_led", "Data shards this node currently leads"),
+
+		appliedEntries: desc("cluster_applied_entries_total", "Entries the queue machines applied, by command kind (exchange for exchange entries)", "kind"),
+		appliedBytes:   desc("cluster_applied_bytes_total", "Bytes of the entries the queue machines applied, by command kind", "kind"),
+
+		deliveries:    desc("cluster_delivery_total", "Bodies appended to delivery frames, by where they were read from", "source"),
+		deliveryBytes: desc("cluster_delivery_bytes_total", "Body bytes appended to delivery frames, by source", "source"),
+
+		deadLetterReadBytes: desc("cluster_dead_letter_read_bytes_total", "Body bytes read for dead-letter pages"),
+		borrowedReadBytes:   desc("cluster_borrowed_read_bytes_total", "Body bytes read for lent-body replies"),
+
+		dictBatches:       desc("cluster_dict_batches_total", "Publish batches applied with a header dictionary"),
+		dictHeadedRecords: desc("cluster_dict_headed_records_total", "Records stored without their own envelope header, by dictionary"),
+	})
+}
+
+func (c *clusterTelemetry) Describe(ch chan<- *prometheus.Desc) {
+	for _, d := range []*prometheus.Desc{
+		c.frames, c.syncs, c.records, c.entries, c.bytes, c.busyRefusals, c.busySeconds, c.idleSeconds, c.syncSeconds,
+		c.dirSyncs, c.dirSyncSeconds, c.retention, c.extents, c.punchSyncs, c.punchFailures,
+		c.recentHits, c.recentMisses, c.recentMissBytes, c.groupsLed, c.appliedEntries, c.appliedBytes,
+		c.deliveries, c.deliveryBytes, c.deadLetterReadBytes, c.borrowedReadBytes,
+		c.dictBatches, c.dictHeadedRecords,
+	} {
+		ch <- d
+	}
+}
+
+func (c *clusterTelemetry) Collect(ch chan<- prometheus.Metric) {
+	t, ok := c.source()
+	if !ok {
+		return
+	}
+	counter := func(d *prometheus.Desc, v float64, labels ...string) {
+		ch <- prometheus.MustNewConstMetric(d, prometheus.CounterValue, v, labels...)
+	}
+	gauge := func(d *prometheus.Desc, v float64, labels ...string) {
+		ch <- prometheus.MustNewConstMetric(d, prometheus.GaugeValue, v, labels...)
+	}
+	const seconds = 1e-9
+	w, r, h := t.Write, t.Read, t.Retention
+	counter(c.frames, float64(w.Frames))
+	counter(c.syncs, float64(w.Syncs))
+	counter(c.records, float64(w.Records))
+	counter(c.entries, float64(w.Entries))
+	counter(c.bytes, float64(w.Bytes))
+	counter(c.busyRefusals, float64(w.BusyRefusals))
+	counter(c.busySeconds, float64(w.BusyNanos)*seconds)
+	counter(c.idleSeconds, float64(w.IdleWithQueueEmptyNanos)*seconds)
+	counter(c.syncSeconds, float64(w.SyncNanos)*seconds)
+	counter(c.dirSyncs, float64(w.DirSyncs))
+	counter(c.dirSyncSeconds, float64(w.DirSyncNanos)*seconds)
+
+	for _, holder := range []struct {
+		name  string
+		bytes uint64
+	}{
+		{"sealed", h.SealedBytes}, {"leased", h.LeasedBytes}, {"pinned_only", h.PinnedOnlyBytes},
+		{"owner", h.OwnerExtentBytes}, {"root", h.RootExtentBytes}, {"uncovered", h.UncoveredBytes},
+		{"active", h.ActiveBytes}, {"deferred_retiring", h.DeferredRetiringBytes},
+	} {
+		gauge(c.retention, float64(holder.bytes), holder.name)
+	}
+	gauge(c.extents, float64(h.Extents))
+	counter(c.punchSyncs, float64(h.PunchSyncs))
+	counter(c.punchFailures, float64(h.PunchFailures))
+
+	counter(c.recentHits, float64(r.RecentHits))
+	counter(c.recentMisses, float64(r.RecentMisses))
+	counter(c.recentMissBytes, float64(r.MissBytes))
+	gauge(c.groupsLed, float64(t.GroupsLed))
+
+	q := t.Queue
+	for kind := range q.AppliedEntries {
+		if q.AppliedEntries[kind] == 0 {
+			continue
+		}
+		label := strconv.Itoa(kind)
+		if kind == 0 {
+			label = "exchange"
+		}
+		counter(c.appliedEntries, float64(q.AppliedEntries[kind]), label)
+		counter(c.appliedBytes, float64(q.AppliedBytes[kind]), label)
+	}
+	for _, source := range []struct {
+		name  string
+		reads clusterqueue.ReadCount
+	}{{"inline", q.DeliveryInline}, {"hot", q.DeliveryHot}, {"cold", q.DeliveryCold}} {
+		counter(c.deliveries, float64(source.reads.Bodies), source.name)
+		counter(c.deliveryBytes, float64(source.reads.Bytes), source.name)
+	}
+	counter(c.deadLetterReadBytes, float64(q.DeadLetterReadBytes))
+	counter(c.borrowedReadBytes, float64(q.BorrowedReadBytes))
+	counter(c.dictBatches, float64(q.DictBatches))
+	counter(c.dictHeadedRecords, float64(q.DictHeadedRecords))
+}

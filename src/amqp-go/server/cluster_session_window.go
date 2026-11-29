@@ -9,14 +9,12 @@ import (
 )
 
 // clusterSessionWindow is how many commands a consumer session may keep in
-// flight. The machine keeps the last eight outcomes of a session at version 5,
+// flight. The machine keeps the last eight outcomes of a session,
 // so a replay of any command in the window gets its recorded outcome.
 const clusterSessionWindow = 4
 
 // sessionWindowLimit is how many commands one consumer session may keep in
-// flight: 1 unless the cluster can submit in order, runs machine version 5 and
-// doesn't commit locally. Below version 5 a session remembers only its last outcome, so a replay of an
-// older command in the window would fail.
+// flight: 1 unless the cluster can submit in order and doesn't commit locally.
 func (b *ClusterBroker) sessionWindowLimit() int {
 	if b == nil {
 		return 1
@@ -24,8 +22,7 @@ func (b *ClusterBroker) sessionWindowLimit() int {
 	if _, ok := b.cluster.(clusterOrderedSubmitter); !ok {
 		return 1
 	}
-	v, ok := b.cluster.(clusterMachineVersion)
-	if !ok || v.MachineVersion() < clusterqueue.MachineVersionPipelines || b.commitsLocally() {
+	if b.commitsLocally() {
 		return 1
 	}
 	return clusterSessionWindow
@@ -128,7 +125,7 @@ func (s *clusterSession) abandonWindowLocked() {
 // room in the window, it returns once the leader has accepted the command in
 // order, and completeHeadLocked collects the reply later. Otherwise it first
 // completes every earlier command and then executes in place, which is the
-// only mode below version 5. The caller holds s.mu.
+// mode when async is unset. The caller holds s.mu.
 func (s *clusterSession) issueLocked(ctx context.Context, command clusterqueue.QueueCommand, queued int, async bool) (*sessionFlight, error) {
 	if s.failed != nil {
 		return nil, s.failed

@@ -74,11 +74,11 @@ func (r QueueResponse) deliveryBytes() int {
 // body. No per-delivery JSON or separate payload buffer is needed.
 func encodeClaimBatchResponse(response QueueResponse) ([]byte, error) {
 	size := len(response.Deliveries)*claimBatchRecordBytes + response.deliveryBytes()
-	frame, err := encodeFrameHeader(response, size)
+	frame, err := replyFrame(&response, size)
 	if err != nil {
-		return encodeFrame(failure(ErrCapacity), nil)
+		return failureFrame(ErrCapacity)
 	}
-	var plan coldReadPlan
+	plan := coldReadPlan{st: response.stats.deliveryReads()}
 	for _, delivery := range response.Deliveries {
 		frame = delivery.appendPlannedRecord(frame, &plan)
 	}
@@ -88,8 +88,8 @@ func encodeClaimBatchResponse(response QueueResponse) ([]byte, error) {
 	return frame, nil
 }
 
-func (d Delivery) appendRecord(frame []byte) ([]byte, error) {
-	return d.appendBody(appendRecordHeader(frame, d))
+func (d Delivery) appendRecord(frame []byte, st *readStats) ([]byte, error) {
+	return d.appendBody(appendRecordHeader(frame, d), st)
 }
 
 // appendPlannedRecord reserves the slot of a body that is neither inline nor
@@ -97,11 +97,14 @@ func (d Delivery) appendRecord(frame []byte) ([]byte, error) {
 func (d Delivery) appendPlannedRecord(frame []byte, plan *coldReadPlan) []byte {
 	frame = appendRecordHeader(frame, d)
 	if d.cold == nil || d.Body != nil {
+		plan.st.inlineRead(len(d.Body))
 		return append(frame, d.Body...)
 	}
 	start := len(frame)
 	frame = frame[:start+d.cold.size]
-	if !d.cold.hotPayloads.copyBody(d.cold, frame[start:]) {
+	if d.cold.hotPayloads.copyBody(d.cold, frame[start:]) {
+		plan.st.hotRead(d.cold.size)
+	} else {
 		plan.add(start, d.cold)
 	}
 	return frame

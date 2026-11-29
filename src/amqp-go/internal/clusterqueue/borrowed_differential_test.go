@@ -47,7 +47,6 @@ func newBorrowPair(t *testing.T, fl refFlavour, shape refShape, spliced bool, pu
 	}
 
 	p.s = newSpliceFix(t, spliceOpts{})
-	p.s.m.state.Version = MachineVersionCrossLend
 	for i := range refN {
 		p.s.publish(shape.record(i))
 	}
@@ -83,7 +82,6 @@ func newBorrowPair(t *testing.T, fl refFlavour, shape refShape, spliced bool, pu
 	for _, f := range []**spliceFix{&p.cp, &p.bw} {
 		*f = newSpliceFix(t, fl.opts)
 		g := *f
-		g.m.state.Version = MachineVersionCrossLend
 		g.declare(refPull, true)
 		g.declare(refDLQ2, false)
 		if fl.opts.assign {

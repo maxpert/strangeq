@@ -27,7 +27,6 @@ func TestQuotaPressureParksPublishesAndStillCommitsAcks(t *testing.T) {
 	leaderIndex := c.leader()
 	leader, remote := c.nodes[leaderIndex], c.nodes[1-leaderIndex]
 	s := openQueueSession(t, leader, "stuck")
-	submitCommand(t, leader, clusterqueue.QueueCommand{Kind: clusterqueue.UpgradeMachine, MachineVersion: clusterqueue.MachineVersionIndexed})
 	s.publishOne(leader, []byte("stuck"))
 	claim := s.command(clusterqueue.ClaimMessage)
 	claimed := submitCommand(t, leader, claim)

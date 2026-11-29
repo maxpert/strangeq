@@ -24,26 +24,26 @@ type wideStats struct {
 	purges, expiries, sourcedPublishes, packed int
 	deletes, deletesWithPending                int
 
-	refMoves, refAccepted, refRejectedByVersion int
-	secondGeneration, cyclesWithSpliced         int
+	refMoves, refAccepted               int
+	secondGeneration, cyclesWithSpliced int
 
 	updateBatches, lends, releases, planReplays, planReplaysRefused int
 	borrowPublishes, borrowAccepted, borrowDeduped, clears, cleared int
-	refusedByVersion, cyclesWithParked, cyclesWithOutbox            int
+	cyclesWithParked, cyclesWithOutbox                              int
 	cyclesWithBorrows, cyclesWithBorrowedPending                    int
 
-	taggedStored, taggedDeduped, taggedStale, taggedBeforeVersion4 int
-	fences, fencesStored, fencesUnknown, fencesRefusedByVersion    int
-	sweepBursts, enqueuersDropped, horizonRaised, copyKeysExpired  int
-	copies, copiesStored, copiesDeduped, copiesRefusedByVersion    int
-	cyclesWithEnqueuers, cyclesWithCopyKeys, cyclesWithHorizon     int
-	cyclesWithZeroByteOutbox                                       int
+	taggedStored, taggedDeduped, taggedStale                      int
+	fences, fencesStored, fencesUnknown                           int
+	sweepBursts, enqueuersDropped, horizonRaised, copyKeysExpired int
+	copies, copiesStored, copiesDeduped                           int
+	cyclesWithEnqueuers, cyclesWithCopyKeys, cyclesWithHorizon    int
+	cyclesWithZeroByteOutbox                                      int
 
-	orderStored, orderRefused, orderRefusedByVersion     int
+	orderStored, orderRefused                            int
 	ringReplays, ringStale, ringConflict, cyclesWithRing int
 }
 
-// wideTagger is one publisher channel of the version 4 schedules: an enqueuer
+// wideTagger is one publisher channel: an enqueuer
 // with a sequence counter and a gateway clock that only moves forward.
 type wideTagger struct {
 	id        EnqueuerID
@@ -66,7 +66,6 @@ type wideRun struct {
 	hotCycled bool
 	chasing   bool
 	stats     *wideStats
-	dedup     bool
 	taggers   []wideTagger
 	sent      [][]byte
 	issued    map[wideIssued]QueueCommand
@@ -80,9 +79,9 @@ type wideIssued struct {
 }
 
 func newWideMachine(hot bool) *Machine {
-	m := NewAssignmentMachine()
+	m := Machine{}
 	if hot {
-		m = NewHotPayloadAssignmentMachine(NewHotPayloadCache())
+		m = NewHotPayloadMachine(NewHotPayloadCache())
 	}
 	return &m
 }
@@ -144,8 +143,7 @@ type wideQueueCounters struct {
 // wideCounters holds every replicated counter. deadLetterIDs is left out on
 // purpose: the live replica keeps stale IDs until compaction while a restored
 // one is dense, and nothing replicated reads it. coldBytes and inlineBytes are
-// local caches. unrefBytes is only comparable once no v2 restore has dropped
-// refs, so the caller decides.
+// local caches.
 type wideCounters struct {
 	messages, bodies, sessions               uint64
 	copyBytes, copySlots, savings, planBytes uint64
@@ -159,16 +157,14 @@ type wideCounters struct {
 	queues                                   map[string]wideQueueCounters
 }
 
-func wideCountersOf(m *Machine, withUnref bool) wideCounters {
+func wideCountersOf(m *Machine) wideCounters {
 	s := &m.state
 	c := wideCounters{messages: s.messages, bodies: s.bodies, sessions: s.sessions, copyBytes: s.deadLetterCopyBytes,
 		copySlots: s.deadLetterCopySlots, savings: s.packingSavings, planBytes: s.deadLetterPlanBytes,
 		splicedBytes: s.splicedBytes, borrowedBytes: s.borrowedBytes, parked: len(s.parkedIDs), deadLetterPending: maps.Clone(s.deadLetterPending),
 		outbox: len(liveBorrowReleases(s.BorrowReleases)), borrows: len(s.borrows), enqueuers: len(s.enqueuers),
-		copyKeys: len(s.CopyKeys), horizon: s.DedupHorizon, tick: s.DedupTick, queues: map[string]wideQueueCounters{}}
-	if withUnref {
-		c.unrefBytes = s.unrefBytes
-	}
+		copyKeys: len(s.CopyKeys), horizon: s.DedupHorizon, tick: s.DedupTick, unrefBytes: s.unrefBytes,
+		queues: map[string]wideQueueCounters{}}
 	for name, q := range s.Queues {
 		qc := wideQueueCounters{unacked: q.unacked, consumers: q.consumers}
 		if len(q.pushEligible) != 0 {
@@ -179,11 +175,10 @@ func wideCountersOf(m *Machine, withUnref bool) wideCounters {
 	return c
 }
 
-func (r *wideRun) cycle(step int, exact bool) {
+func (r *wideRun) cycle(step int) {
 	r.t.Helper()
-	state, refs, legacy, err := r.cycled.CaptureRefSnapshotWithPrefix()()
+	state, refs, err := r.cycled.CaptureRefSnapshotWithPrefix()()
 	require.NoError(r.t, err)
-	require.Equal(r.t, r.cycled.state.Version == 0, legacy)
 	if r.cycled.state.splicedBytes != 0 {
 		r.stats.cyclesWithSpliced++
 	}
@@ -199,27 +194,24 @@ func (r *wideRun) cycle(step int, exact bool) {
 	}
 	r.cycled = target
 	r.stats.cycles++
-	r.compare(step, exact)
+	r.compare(step)
 }
 
-func (r *wideRun) compare(step int, exact bool) {
+func (r *wideRun) compare(step int) {
 	r.t.Helper()
 	list := r.cmd("list", step, QueueCommand{Kind: ListQueues})
 	for _, info := range list.Queues {
 		r.cmd("describe "+info.Name, step, QueueCommand{Kind: DescribeQueue, Queue: info.Name})
 	}
-	require.Equal(r.t, wideCountersOf(r.ref, exact), wideCountersOf(r.cycled, exact), "counters differ at step %d", step)
+	require.Equal(r.t, wideCountersOf(r.ref), wideCountersOf(r.cycled), "counters differ at step %d", step)
 	requireBorrowState(r.t, r.ref)
 	requireBorrowState(r.t, r.cycled)
-	if !exact {
-		return
-	}
-	want, wantRefs, _, err := r.ref.CaptureRefSnapshotWithPrefix()()
+	want, wantRefs, err := r.ref.CaptureRefSnapshotWithPrefix()()
 	require.NoError(r.t, err)
-	got, gotRefs, _, err := r.cycled.CaptureRefSnapshotWithPrefix()()
+	got, gotRefs, err := r.cycled.CaptureRefSnapshotWithPrefix()()
 	require.NoError(r.t, err)
-	require.Equal(r.t, want, got, "v3 state bytes differ at step %d", step)
-	require.Equal(r.t, wantRefs, gotRefs, "v3 refs differ at step %d", step)
+	require.Equal(r.t, want, got, "ref state bytes differ at step %d", step)
+	require.Equal(r.t, wantRefs, gotRefs, "refs differ at step %d", step)
 }
 
 // sessionCmd sends a session command and remembers it, so that a later step
@@ -232,9 +224,8 @@ func (r *wideRun) sessionCmd(what string, i int, c QueueCommand) QueueResponse {
 }
 
 // replaySession repeats a session command of one of the last 8 sequences, or
-// sends a different command under that sequence. A version 5 session answers
-// the first from its ring and refuses the second; below version 5 anything
-// older than the newest sequence is stale.
+// sends a different command under that sequence. A session answers the first
+// from its ring and refuses the second.
 func (r *wideRun) replaySession(i int, name string, id SessionID, sess *sessionState, template QueueCommand) {
 	back := uint64(1 + r.rng.IntN(8))
 	if sess.Sequence <= back {
@@ -246,16 +237,13 @@ func (r *wideRun) replaySession(i int, name string, id SessionID, sess *sessionS
 		c = template
 		c.Kind, c.Sequence = ClaimMessage, seq
 	}
-	v5 := r.ref.state.Version >= MachineVersionPipelines
 	reply := r.cmd("session replay", i, c)
 	switch reply.Code {
 	case "":
-		require.True(r.t, v5, "an older sequence below version 5 never succeeds, step %d", i)
 		r.stats.ringReplays++
 	case errorsToCode[ErrStaleSequence]:
 		r.stats.ringStale++
 	case errorsToCode[ErrSequenceConflict]:
-		require.True(r.t, v5, "step %d", i)
 		r.stats.ringConflict++
 	}
 }
@@ -263,7 +251,7 @@ func (r *wideRun) replaySession(i int, name string, id SessionID, sess *sessionS
 func (r *wideRun) step(i int, names []string) {
 	name := names[r.rng.IntN(len(names))]
 	q := r.ref.state.Queues[name]
-	if r.dedup && q != nil && r.rng.IntN(5) == 0 {
+	if q != nil && r.rng.IntN(5) == 0 {
 		r.dedupStep(i, name, q)
 		return
 	}
@@ -376,13 +364,10 @@ func (r *wideRun) step(i int, names []string) {
 	}
 }
 
-// dedupStep sends version 4 traffic: tagged publishes and late copies of them,
+// dedupStep sends dedup traffic: tagged publishes and late copies of them,
 // fences, bursts of ExpireSessions with deadlines that jump either way, and
-// keyed dead-letter copies. Below version 4 the same commands must apply
-// untracked (a tagged publish raises the horizon) or be refused (a fence, a
-// keyed copy).
+// keyed dead-letter copies.
 func (r *wideRun) dedupStep(i int, name string, q *queueState) {
-	v4 := r.ref.state.Version >= MachineVersionPublishDedup
 	tg := &r.taggers[r.rng.IntN(len(r.taggers))]
 	small := func() PublishRecord {
 		body := make([]byte, 1+r.rng.IntN(60))
@@ -421,11 +406,6 @@ func (r *wideRun) dedupStep(i int, name string, q *queueState) {
 		require.NoError(r.t, err)
 		reply := r.send("tagged publish", i, wire, true)
 		switch {
-		case tag.P != 0 && r.ref.state.Version < MachineVersionPipelines:
-			require.Equal(r.t, errorsToCode[ErrInvalidCommand], reply.Code, "a predecessor below version 5 at step %d", i)
-			r.stats.orderRefusedByVersion++
-		case !v4:
-			r.stats.taggedBeforeVersion4++
 		case reply.Code == errorsToCode[ErrPublishOrder]:
 			r.stats.orderRefused++
 		case reply.Code == "":
@@ -441,7 +421,6 @@ func (r *wideRun) dedupStep(i int, name string, q *queueState) {
 	case op == 4 && len(r.sent) != 0:
 		reply := r.send("tagged replay", i, r.sent[r.rng.IntN(len(r.sent))], true)
 		switch {
-		case !v4:
 		case reply.Code == errorsToCode[ErrStaleSequence]:
 			r.stats.taggedStale++
 		case reply.Code == "" && reply.Count > 0:
@@ -456,9 +435,6 @@ func (r *wideRun) dedupStep(i int, name string, q *queueState) {
 		require.NoError(r.t, err)
 		reply := r.send("fence", i, wire, false)
 		switch {
-		case !v4:
-			require.Equal(r.t, errorsToCode[ErrInvalidCommand], reply.Code, "a fence below version 4 at step %d", i)
-			r.stats.fencesRefusedByVersion++
 		case reply.Code == "":
 			r.stats.fences++
 			if reply.Stored != 0 {
@@ -481,12 +457,10 @@ func (r *wideRun) dedupStep(i int, name string, q *queueState) {
 			r.cmd("expire", i, QueueCommand{Kind: ExpireSessions, Deadline: 1 + int64(r.rng.IntN(110))})
 		}
 		r.stats.sweepBursts++
-		if v4 {
-			r.stats.enqueuersDropped += max(0, enqueuers-len(s.enqueuers))
-			r.stats.copyKeysExpired += max(0, keys-len(s.CopyKeys))
-			if s.DedupHorizon > horizon {
-				r.stats.horizonRaised++
-			}
+		r.stats.enqueuersDropped += max(0, enqueuers-len(s.enqueuers))
+		r.stats.copyKeysExpired += max(0, keys-len(s.CopyKeys))
+		if s.DedupHorizon > horizon {
+			r.stats.horizonRaised++
 		}
 	default:
 		source := uint64(borrowCustodian + r.rng.IntN(2))
@@ -507,9 +481,6 @@ func (r *wideRun) dedupStep(i int, name string, q *queueState) {
 		require.NoError(r.t, err)
 		reply := r.send("keyed copy", i, wire, true)
 		switch {
-		case !v4:
-			require.Equal(r.t, errorsToCode[ErrInvalidCommand], reply.Code, "a keyed copy below version 4 at step %d", i)
-			r.stats.copiesRefusedByVersion++
 		case reply.Code == "":
 			r.stats.copies++
 			if len(q.Ready) > depth {
@@ -617,17 +588,8 @@ func (r *wideRun) refMove(i int, ids []uint64, target string, dest *queueState) 
 	}
 	wire, err := EncodeDeadLetterRefMoves(target, dest.ID, records)
 	require.NoError(r.t, err)
-	version := r.ref.state.Version
-	before := len(r.ref.state.DeadLetters)
 	reply := r.send("ref move", i, wire, true)
 	r.stats.refMoves++
-	if version < MachineVersionRefMove {
-		require.Equal(r.t, errorsToCode[ErrInvalidCommand], reply.Code, "kind 25 below version 2 at step %d", i)
-		require.Zero(r.t, reply.Count)
-		require.Len(r.t, r.ref.state.DeadLetters, before)
-		r.stats.refRejectedByVersion++
-		return true
-	}
 	r.stats.refAccepted += int(reply.Count)
 	for j := range records {
 		if reply.DeadLetterApplied&(uint64(1)<<j) != 0 && spliced[j] {
@@ -696,7 +658,7 @@ func (r *wideRun) rejectUpTo(i int, name string, id MessageID) {
 	}
 }
 
-// countBorrowState records which version 3 state a snapshot cycle is about to cover.
+// countBorrowState records which borrow state a snapshot cycle is about to cover.
 func (r *wideRun) countBorrowState() {
 	s := &r.cycled.state
 	if len(s.parkedIDs) != 0 {
@@ -737,8 +699,7 @@ func (r *wideRun) countBorrowState() {
 // crossLendUpdates sends one kind 23 batch of 1-3 custody updates: a Lend, a
 // Release, an Authorize, a replayed or fresh Plan, or a Completed, each for a
 // pending entry (or an unknown one) and mostly for one of its destinations.
-// Below version 3 a Lend and a Release must leave their bits clear, and a
-// replayed Plan must be refused while the entry has a lent destination.
+// A replayed Plan must be refused while the entry has a lent destination.
 func (r *wideRun) crossLendUpdates(i int, ids []uint64) {
 	if len(ids) == 0 {
 		ids = slices.Sorted(maps.Keys(r.ref.state.DeadLetters))
@@ -787,7 +748,6 @@ func (r *wideRun) crossLendUpdates(i int, ids []uint64) {
 	}
 	wire, err := EncodeDeadLetterUpdates(updates)
 	require.NoError(r.t, err)
-	version := r.ref.state.Version
 	reply := r.send("custody updates", i, wire, false)
 	r.stats.updateBatches++
 	for j, update := range updates {
@@ -796,22 +756,13 @@ func (r *wideRun) crossLendUpdates(i int, ids []uint64) {
 		switch {
 		case update.Lend != "":
 			r.stats.lends++
-			if version < MachineVersionCrossLend {
-				require.False(r.t, bit, "a lend below version 3 at step %d", i)
-				r.stats.refusedByVersion++
-			}
 		case update.Release != "":
-			if version < MachineVersionCrossLend {
-				require.False(r.t, bit, "a release below version 3 at step %d", i)
-				r.stats.refusedByVersion++
-			} else {
-				r.stats.releases++
-			}
+			r.stats.releases++
 		case len(update.Plan) != 0 && slices.Equal(entry.Remaining, update.Plan) && len(entry.Remaining) != 0 && j == 0:
 			// Only the first update sees the entry as read: later updates of
 			// the batch may have changed it.
 			r.stats.planReplays++
-			if version >= MachineVersionCrossLend && len(entry.Lent) != 0 {
+			if len(entry.Lent) != 0 {
 				require.False(r.t, bit, "a plan replay while lent at step %d", i)
 				r.stats.planReplaysRefused++
 			}
@@ -836,16 +787,9 @@ func (r *wideRun) borrowPublish(i int, queue string) {
 	}
 	wire, err := EncodeBorrowedDeadLetters(queue, incarnation, envs)
 	require.NoError(r.t, err)
-	version, before := r.ref.state.Version, len(r.ref.state.borrows)
+	before := len(r.ref.state.borrows)
 	reply := r.send("borrowed publish", i, wire, false)
 	r.stats.borrowPublishes++
-	if version < MachineVersionCrossLend {
-		require.Equal(r.t, errorsToCode[ErrInvalidCommand], reply.Code, "kind 26 below version 3 at step %d", i)
-		require.Zero(r.t, reply.Count)
-		require.Len(r.t, r.ref.state.borrows, before)
-		r.stats.refusedByVersion++
-		return
-	}
 	r.stats.borrowAccepted += int(reply.Count)
 	r.stats.borrowDeduped += int(reply.Count) - (len(r.ref.state.borrows) - before)
 }
@@ -864,82 +808,31 @@ func (r *wideRun) clearReleases(i int) {
 	}
 	wire, err := EncodeClearBorrowReleases(drop)
 	require.NoError(r.t, err)
-	version, before := r.ref.state.Version, len(outbox(r.ref))
+	before := len(outbox(r.ref))
 	reply := r.send("clear releases", i, wire, false)
 	r.stats.clears++
-	if version < MachineVersionCrossLend {
-		require.Equal(r.t, errorsToCode[ErrInvalidCommand], reply.Code, "kind 27 below version 3 at step %d", i)
-		require.Len(r.t, outbox(r.ref), before)
-		r.stats.refusedByVersion++
-		return
-	}
 	require.NoError(r.t, reply.Err())
 	r.stats.cleared += before - len(outbox(r.ref))
 }
 
-// wideUpgrade applies UpgradeMachine(version) at step at.
-type wideUpgrade struct {
-	at      int
-	version uint8
-}
-
-// wideSchedules are the upgrade schedules each seed runs: version 2 early,
-// late after a version 1 phase, straight from version 0, and never. The
-// mid-stream starts leave unupgraded history that a v2 restore replays. The
-// last four end at version 4 and add tagged publishes, fences, sweeps and keyed
-// copies; the tagged traffic before the upgrade applies untracked.
-func wideSchedules(steps int) [][]wideUpgrade {
-	return [][]wideUpgrade{
-		{{0, MachineVersionIndexed}, {steps / 3, MachineVersionRefMove}},
-		{{0, MachineVersionRefMove}},
-		{{steps / 2, MachineVersionIndexed}, {2 * steps / 3, MachineVersionRefMove}},
-		{{0, MachineVersionIndexed}},
-		{{0, MachineVersionCrossLend}},
-		{{0, MachineVersionIndexed}, {steps / 3, MachineVersionRefMove}, {2 * steps / 3, MachineVersionCrossLend}},
-		{{steps / 2, MachineVersionCrossLend}},
-		{{0, MachineVersionPublishDedup}},
-		{{0, MachineVersionCrossLend}, {steps / 2, MachineVersionPublishDedup}},
-		{{0, MachineVersionIndexed}, {steps / 3, MachineVersionRefMove}, {2 * steps / 3, MachineVersionPublishDedup}},
-		{{steps / 2, MachineVersionPublishDedup}},
-		{{0, MachineVersionPipelines}},
-		{{0, MachineVersionCrossLend}, {steps / 2, MachineVersionPipelines}},
-		{{0, MachineVersionPublishDedup}, {steps / 2, MachineVersionPipelines}},
-		{{0, MachineVersionIndexed}, {steps / 3, MachineVersionPublishDedup}, {2 * steps / 3, MachineVersionPipelines}},
-		{{steps / 2, MachineVersionPipelines}},
-	}
-}
-
-func runWideDeterminism(t *testing.T, seed uint64, schedule []wideUpgrade, steps int, stats *wideStats) {
+func runWideDeterminism(t *testing.T, seed uint64, steps int, stats *wideStats) {
 	t.Helper()
 	// Rotate plain/plain, hot/hot and plain reference against a hot replica.
 	hotRef, hotCycled := []bool{false, true, false}[seed%3], []bool{false, true, true}[seed%3]
 	r := &wideRun{t: t, rng: rand.New(rand.NewPCG(seed, seed*7+3)), ref: newWideMachine(hotRef),
 		cycled: newWideMachine(hotCycled), hotCycled: hotCycled, stats: stats,
-		dedup:  schedule[len(schedule)-1].version >= MachineVersionPublishDedup,
 		issued: map[wideIssued]QueueCommand{}}
 	for k := range uint64(4) {
 		r.taggers = append(r.taggers, wideTagger{id: EnqueuerID{seed<<8 | k + 1, 99}, t: int64(1000 * (k + 1))})
 	}
-	// Restoring a v2 snapshot drops refs, so v3 bytes and unrefBytes only match when version 1 starts at step 0.
-	exact := schedule[0].at == 0
 	names := []string{"dl", "dl", "work", "scratch", "dead"}
 	for i := range steps {
-		for _, upgrade := range schedule {
-			if i != upgrade.at {
-				continue
-			}
-			data, err := EncodeUpgradeMachine(upgrade.version)
-			require.NoError(t, err)
-			for _, m := range []*Machine{r.ref, r.cycled} {
-				require.NoError(t, mustDecode(t, m.Apply(data)).Err())
-			}
-		}
 		r.step(i, names)
 		if r.rng.IntN(16) == 0 {
-			r.cycle(i, exact)
+			r.cycle(i)
 		}
 	}
-	r.cycle(steps, exact)
+	r.cycle(steps)
 	require.NotEmpty(t, r.ref.state.Queues)
 	for _, lease := range r.cycled.state.spanLeases {
 		require.Positive(t, lease.refs)
@@ -949,19 +842,17 @@ func runWideDeterminism(t *testing.T, seed uint64, schedule []wideUpgrade, steps
 }
 
 func TestRefSnapshotDeterminismWide(t *testing.T) {
-	seeds, steps := 30, 700
+	seeds, steps := 120, 700
 	if testing.Short() {
-		seeds, steps = 12, 500
+		seeds, steps = 48, 500
 	}
 	var stats wideStats
 	for seed := uint64(1); seed <= uint64(seeds); seed++ {
-		for n, schedule := range wideSchedules(steps) {
-			t.Run(fmt.Sprintf("seed%d-schedule%d", seed, n), func(t *testing.T) {
-				runWideDeterminism(t, seed, schedule, steps, &stats)
-			})
-		}
+		t.Run(fmt.Sprintf("seed%d", seed), func(t *testing.T) {
+			runWideDeterminism(t, seed, steps, &stats)
+		})
 	}
-	require.GreaterOrEqual(t, stats.cycles, seeds*len(wideSchedules(steps))*(steps/32), "capture and restore cycles")
+	require.GreaterOrEqual(t, stats.cycles, seeds*(steps/32), "capture and restore cycles")
 	require.NotZero(t, stats.restoredFresh)
 	require.NotZero(t, stats.batchPublishes)
 	require.NotZero(t, stats.packed)
@@ -976,7 +867,6 @@ func TestRefSnapshotDeterminismWide(t *testing.T) {
 	require.NotZero(t, stats.deletesWithPending, "deletes must reach queues with pending dead letters")
 	require.NotZero(t, stats.refMoves)
 	require.NotZero(t, stats.refAccepted, "by-reference moves must land")
-	require.NotZero(t, stats.refRejectedByVersion, "kind 25 below version 2 must be refused")
 	require.NotZero(t, stats.secondGeneration, "a moved message must be dead-lettered and moved again")
 	require.NotZero(t, stats.cyclesWithSpliced, "snapshots must carry spliced messages")
 	require.NotZero(t, stats.updateBatches)
@@ -989,7 +879,6 @@ func TestRefSnapshotDeterminismWide(t *testing.T) {
 	require.NotZero(t, stats.borrowDeduped, "retried kind 26 records must be deduped")
 	require.NotZero(t, stats.clears)
 	require.NotZero(t, stats.cleared)
-	require.NotZero(t, stats.refusedByVersion, "version 3 commands must be refused below version 3")
 	require.NotZero(t, stats.cyclesWithParked, "snapshots must carry parked entries")
 	require.NotZero(t, stats.cyclesWithOutbox, "snapshots must carry an outbox")
 	require.NotZero(t, stats.cyclesWithBorrows, "snapshots must carry borrowed messages")
@@ -997,11 +886,9 @@ func TestRefSnapshotDeterminismWide(t *testing.T) {
 	require.NotZero(t, stats.taggedStored)
 	require.NotZero(t, stats.taggedDeduped, "a late copy of a tagged publish must be deduped")
 	require.NotZero(t, stats.taggedStale, "a fenced or old sequence must be refused")
-	require.NotZero(t, stats.taggedBeforeVersion4, "tagged publishes must reach machines below version 4")
 	require.NotZero(t, stats.fences)
 	require.NotZero(t, stats.fencesStored, "a fence must meet a stored publish")
 	require.NotZero(t, stats.fencesUnknown, "a fence must meet the horizon")
-	require.NotZero(t, stats.fencesRefusedByVersion, "kind 28 below version 4 must be refused")
 	require.NotZero(t, stats.sweepBursts)
 	require.NotZero(t, stats.enqueuersDropped, "the sweep must expire enqueuer records")
 	require.NotZero(t, stats.horizonRaised, "the sweep must raise the horizon")
@@ -1009,11 +896,9 @@ func TestRefSnapshotDeterminismWide(t *testing.T) {
 	require.NotZero(t, stats.copies)
 	require.NotZero(t, stats.copiesStored)
 	require.NotZero(t, stats.copiesDeduped, "a resent keyed copy must be deduped")
-	require.NotZero(t, stats.copiesRefusedByVersion, "a keyed copy below version 4 must be refused")
 	require.NotZero(t, stats.orderStored, "a publish with a stored predecessor must apply")
 	require.NotZero(t, stats.orderRefused, "a publish with an unstored predecessor must be refused")
-	require.NotZero(t, stats.orderRefusedByVersion, "a predecessor below version 5 must be refused")
-	require.NotZero(t, stats.ringReplays, "a version 5 session must repeat an older outcome")
+	require.NotZero(t, stats.ringReplays, "a session must repeat an older outcome")
 	require.NotZero(t, stats.ringStale)
 	require.NotZero(t, stats.ringConflict, "a different command under an old sequence must conflict")
 	require.NotZero(t, stats.cyclesWithRing, "snapshots must carry session rings")

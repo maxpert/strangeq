@@ -1,36 +1,10 @@
 package clusterqueue
 
 import (
-	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
-
-func TestLegacyQueueCommandIgnoresUnknownAssignmentMetadata(t *testing.T) {
-	machine := &Machine{}
-	command, err := EncodeCommand(QueueCommand{Kind: DeclareQueue, Queue: queueName})
-	require.NoError(t, err)
-	declared, err := DecodeResponse(machine.Apply(command))
-	require.NoError(t, err)
-	require.NoError(t, declared.Err())
-
-	legacy, err := encodeFrame(struct {
-		QueueCommand
-		AutoAssign json.RawMessage
-	}{
-		QueueCommand: QueueCommand{
-			Kind: OpenQueueSession, Queue: queueName, Incarnation: declared.Queue.Incarnation,
-			Session: 1, Owner: "legacy", Prefetch: 1, Consumer: true, Deadline: 1,
-		},
-		AutoAssign: json.RawMessage(`{"unknown": true}`),
-	}, nil)
-	require.NoError(t, err)
-	opened, err := DecodeResponse(machine.Apply(legacy))
-	require.NoError(t, err)
-	require.NoError(t, opened.Err(), "legacy commands must ignore unknown JSON fields")
-	require.False(t, machine.state.Queues[queueName].Sessions[1].AutoAssign)
-}
 
 // This test-only interface keeps the baseline compilable without implementing
 // the proposed API in a fixture. Reads expose committed outstanding assignments
@@ -46,15 +20,15 @@ func readRegisteredAssignments(t *testing.T, m *Machine, session QueueCommand, a
 	require.True(t, ok, "the machine must expose a non-mutating cursor read of committed assignments")
 	request := QueueCommand{Queue: session.Queue, Incarnation: session.Incarnation,
 		Session: session.Session, Owner: session.Owner, ClaimLimit: 1, ClaimBytes: MaxClaimBatchBytes}
-	before := stateImage(t, m)
+	before := mustSnapshot(t, m)
 	deliveries, next, err := reader.ReadAssignments(request, after)
 	require.NoError(t, err)
-	require.Equal(t, before, stateImage(t, m), "reading assignments must not change ownership, credit, history, or cursor state")
+	require.Equal(t, before, mustSnapshot(t, m), "reading assignments must not change ownership, credit, history, or cursor state")
 	return deliveries, next
 }
 
 func TestSettlementAssignmentPageDoesNotChangeReplay(t *testing.T) {
-	m := new(NewAssignmentMachine())
+	m := new(Machine)
 	declared := apply(t, m, QueueCommand{Kind: DeclareQueue, Queue: queueName})
 	require.NoError(t, declared.Err())
 	open := QueueCommand{
@@ -74,7 +48,7 @@ func TestSettlementAssignmentPageDoesNotChangeReplay(t *testing.T) {
 		Kind: AckMessage, Queue: queueName, Incarnation: open.Incarnation, Session: open.Session,
 		Owner: open.Owner, Sequence: 1, Attempt: first[0].Attempt,
 	}
-	control := new(NewAssignmentMachine())
+	control := new(Machine)
 	require.NoError(t, control.Restore(before))
 	controlReply := apply(t, control, ack)
 	require.NoError(t, controlReply.Err())
@@ -100,14 +74,14 @@ func TestSettlementAssignmentPageDoesNotChangeReplay(t *testing.T) {
 	check(apply(t, m, ack))
 	afterAck := mustSnapshot(t, m)
 	require.Equal(t, mustSnapshot(t, control), afterAck, "the reply page must have no Raft state")
-	reopened := new(NewAssignmentMachine())
+	reopened := new(Machine)
 	require.NoError(t, reopened.Restore(afterAck))
 	require.Equal(t, controlReply, apply(t, reopened, ack), "a retry can fetch the page separately")
 	require.Equal(t, afterAck, mustSnapshot(t, reopened), "retry must not settle or assign again")
 }
 
 func TestRegisteredConsumerCreditAssignsOnPublishAndAckWithoutClaims(t *testing.T) {
-	m := new(NewAssignmentMachine())
+	m := new(Machine)
 	var committed []QueueCommand
 	commit := func(wire []byte, wantReply bool) []byte {
 		t.Helper()
@@ -188,7 +162,7 @@ func TestRegisteredConsumerCreditAssignsOnPublishAndAckWithoutClaims(t *testing.
 	// The ACK committed and assigned c, but the serving process lost its
 	// reply. Recovery must retain the ACK result and the same assignment IDs.
 	state := mustSnapshot(t, m)
-	m = new(NewAssignmentMachine())
+	m = new(Machine)
 	require.NoError(t, m.Restore(state))
 	require.Equal(t, ackReply, commit(ackWire, true))
 	require.Equal(t, state, mustSnapshot(t, m), "ACK replay must not free or refill credit twice")
@@ -214,7 +188,7 @@ func TestRegisteredConsumerCreditAssignsOnPublishAndAckWithoutClaims(t *testing.
 	require.Len(t, q.Sessions[pull.Session].Flights, 1)
 
 	state = mustSnapshot(t, m)
-	m = new(NewAssignmentMachine())
+	m = new(Machine)
 	require.NoError(t, m.Restore(state))
 	empty, recoveredCursor := readRegisteredAssignments(t, m, registered, 0)
 	require.Empty(t, empty)

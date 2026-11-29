@@ -20,19 +20,18 @@ import (
 // lost, lost before apply and replayed late, busy, a capacity refusal at record
 // k. Fences are lost and retried too. Between them the model ticks
 // ExpireSessions with clocks that jump either way, steps gateway clocks back
-// and forth (so T is not monotone per channel), restores snapshots, upgrades
-// 3 to 4 mid-stream, floods the enqueuer table to its cap, and sends keyed
-// dead-letter copies and lends with resends.
+// and forth (so T is not monotone per channel), restores snapshots, floods the
+// enqueuer table to its cap, and sends keyed dead-letter copies and lends with
+// resends.
 //
 // Invariants, checked as they can be observed:
 //
 //	I1 every record the gateway acked is stored exactly once
 //	I2 no record is stored twice
 //	I3 a sequence a fence reported not stored is never stored later
-//	I4 a fence answers unknown only after the cap, the horizon (at the fence for
-//	   an absent record, at the record's creation for a present one) or
-//	   version < 4 (an unresolved nack also follows a spent resolve budget or
-//	   three fences)
+//	I4 a fence answers unknown only after the cap or the horizon (at the fence
+//	   for an absent record, at the record's creation for a present one); an
+//	   unresolved nack also follows a spent resolve budget or three fences
 //	I5 the replicas stay byte-identical after every step and cycle
 //	I6 a dead letter is held at most once per key while its key is kept
 //	I7 no record expires within 36 ticks of its last use
@@ -63,9 +62,8 @@ type dedupPropStats struct {
 	acked, ackedAfterFence                    int
 	unresolvedBudget, unresolvedFences        int
 	unresolvedHorizon, unresolvedCap          int
-	unresolvedVersion, expiredThenFenced      int
+	expiredThenFenced                         int
 	unresolvedRecord, recordHorizonSaves      int
-	probeUpgradeCopy, probeUpgradeFence       int
 	probeCapFence, probeOpen                  int
 	lateCopies, lateBlocked, lateReplays      int
 	lateReplayDeduped, lateStoredUnresolved   int
@@ -74,11 +72,10 @@ type dedupPropStats struct {
 	gatewaySteps, gatewayStepsBack            int
 	forwardJumps, untrackedAtCap, floods      int
 	delayedFences                             int
-	upgrades, taggedBeforeUpgrade             int
 	cycles, cyclesFresh, cyclesWithRecords    int
 	cyclesWithCopyKeys, healthChecks          int
 	copies, copiesDeduped, copyHeldByLoan     int
-	copyRestoredAfterExpiry, copyRefusedV3    int
+	copyRestoredAfterExpiry                   int
 	lends, lendsStored, lendsReleased         int
 	lendsDeduped, clears, keysExpired         int
 }
@@ -193,7 +190,7 @@ type dedupRun struct {
 	copies      dedupCopies
 }
 
-func newDedupRun(t *testing.T, seed uint64, start uint8, st *dedupPropStats) *dedupRun {
+func newDedupRun(t *testing.T, seed uint64, st *dedupPropStats) *dedupRun {
 	t.Helper()
 	r := &dedupRun{t: t, seed: seed, rng: rand.New(rand.NewPCG(seed, seed*13+5)), st: st, now: 1_000_000, clock: 1_000,
 		tries: map[int]int{}, byBody: map[string]int{}, byMsg: map[int]int{}, notStored: map[string]bool{},
@@ -204,7 +201,6 @@ func newDedupRun(t *testing.T, seed uint64, start uint8, st *dedupPropStats) *de
 	for i, m := range []*Machine{r.ref, r.cyc} {
 		inc := apply(t, m, QueueCommand{Kind: DeclareQueue, Queue: queueName}).Queue.Incarnation
 		dlq := apply(t, m, QueueCommand{Kind: DeclareQueue, Queue: dedupDLQ, QueueSpec: QueueSpec{Durable: true}}).Queue.Incarnation
-		toVersion(t, m, start)
 		if i == 0 {
 			r.inc, r.dlqInc = inc, dlq
 		}
@@ -213,8 +209,6 @@ func newDedupRun(t *testing.T, seed uint64, start uint8, st *dedupPropStats) *de
 	}
 	return r
 }
-
-func (r *dedupRun) version() uint8 { return r.ref.state.Version }
 
 // send applies wire to both replicas and requires the same reply bytes.
 func (r *dedupRun) send(wire []byte) QueueResponse {
@@ -309,7 +303,7 @@ func (r *dedupRun) sendAs(id EnqueuerID, wire []byte, capAt int) QueueResponse {
 // touch records the use of an enqueuer by a command that stored or accepted
 // something, for I7.
 func (r *dedupRun) touch(id EnqueuerID, used bool) {
-	if !used || r.version() < MachineVersionPublishDedup {
+	if !used {
 		return
 	}
 	if _, ok := r.ref.state.enqueuers[id]; ok {
@@ -390,11 +384,7 @@ func (r *dedupRun) attempt(c *dedupCall) {
 		wire, err = EncodeTaggedPublishBatchRecords(queueName, r.inc, records, tag)
 	}
 	require.NoError(r.t, err)
-	if r.version() < MachineVersionPublishDedup {
-		r.st.taggedBeforeUpgrade++
-	}
-	if _, known := r.ref.state.enqueuers[ch.id]; !known && r.version() >= MachineVersionPublishDedup &&
-		len(r.ref.state.enqueuers) >= maxEnqueuers {
+	if _, known := r.ref.state.enqueuers[ch.id]; !known && len(r.ref.state.enqueuers) >= maxEnqueuers {
 		r.st.untrackedAtCap++
 	}
 
@@ -452,7 +442,6 @@ func (r *dedupRun) attempt(c *dedupCall) {
 		r.st.loseReply++
 		run()
 		_, tracked := r.ref.state.enqueuers[ch.id]
-		tracked = tracked && r.version() >= MachineVersionPublishDedup
 		if tracked && r.rng.IntN(100) < 60 {
 			r.late = append(r.late, lateOp{kind: lateReplay, att: att, wire: wire, by: r.tick + dedupLateTicks})
 		}
@@ -509,14 +498,10 @@ func (r *dedupRun) fenceTry(c *dedupCall) {
 func (r *dedupRun) applyFence(att *dedupAttempt, wire []byte, immediate bool) QueueResponse {
 	r.t.Helper()
 	s := &r.ref.state
-	version := s.Version
 	_, present := s.enqueuers[att.tag.ID]
 	horizon, records := s.DedupHorizon, len(s.enqueuers)
 	resp := r.sendAs(att.tag.ID, wire, -1)
 	switch {
-	case version < MachineVersionPublishDedup:
-		require.Equal(r.t, errorsToCode[ErrInvalidCommand], resp.Code, "a fence below version 4 is invalid")
-		return resp
 	case resp.Code == errorsToCode[ErrStaleSequence]:
 		if !present {
 			if immediate && att.tag.T > horizon && records < maxEnqueuers+fenceSlack {
@@ -533,7 +518,7 @@ func (r *dedupRun) applyFence(att *dedupAttempt, wire []byte, immediate bool) Qu
 		// called a stored record new or open.
 		e := s.enqueuers[att.tag.ID]
 		for i, body := range att.bodies {
-			if class := e.classify(att.tag.Seq+uint64(i), dedupWindowFor(s.Version)); r.byBody[body] != 0 && (class == seqNew || class == seqOpen) {
+			if class := e.classify(att.tag.Seq+uint64(i), dedupWindow); r.byBody[body] != 0 && (class == seqNew || class == seqOpen) {
 				r.st.recordHorizonSaves++
 				break
 			}
@@ -550,7 +535,7 @@ func (r *dedupRun) applyFence(att *dedupAttempt, wire []byte, immediate bool) Qu
 	}
 	if resp.Stored != want {
 		e := s.enqueuers[att.tag.ID]
-		r.t.Logf("version %d present %v horizon %d tag %+v record %+v bodies %v tick %d immediate %v", version, present, horizon, att.tag, e, att.bodies, r.tick, immediate)
+		r.t.Logf("present %v horizon %d tag %+v record %+v bodies %v tick %d immediate %v", present, horizon, att.tag, e, att.bodies, r.tick, immediate)
 		r.t.Fatalf("a fence reported %b stored, the machine holds %b (seed %d, step %d)", resp.Stored, want, r.seed, r.step)
 	}
 	for i, body := range att.bodies {
@@ -566,10 +551,6 @@ func (r *dedupRun) applyFence(att *dedupAttempt, wire []byte, immediate bool) Qu
 func (r *dedupRun) resolve(c *dedupCall, resp QueueResponse) {
 	att, n := c.pending, len(c.pending.msgs)
 	switch resp.Code {
-	case errorsToCode[ErrInvalidCommand]:
-		r.st.unresolvedVersion++
-		r.unresolve(c)
-		return
 	case errorsToCode[ErrStaleSequence]:
 		s := &r.ref.state
 		_, present := s.enqueuers[att.tag.ID]
@@ -671,7 +652,6 @@ func (r *dedupRun) tickOnce() {
 	wire, err := EncodeCommand(QueueCommand{Kind: ExpireSessions, Deadline: r.clock})
 	require.NoError(r.t, err)
 	s := &r.ref.state
-	v4 := s.Version >= MachineVersionPublishDedup
 	was := make(map[EnqueuerID]bool, len(r.lastUse))
 	for id := range r.lastUse {
 		_, was[id] = s.enqueuers[id]
@@ -679,9 +659,6 @@ func (r *dedupRun) tickOnce() {
 	before, horizon, pressured := len(s.enqueuers), s.DedupHorizon, len(s.enqueuers) >= pressuredEnqueuers
 	require.NoError(r.t, r.send(wire).Err())
 	r.tick = s.DedupTick
-	if !v4 {
-		return
-	}
 	r.st.sweeps++
 	if pressured {
 		r.st.pressuredSweeps++
@@ -733,20 +710,20 @@ func (r *dedupRun) sweepCopies() {
 func (r *dedupRun) compare(full bool) {
 	r.t.Helper()
 	a, b := &r.ref.state, &r.cyc.state
-	require.Equal(r.t, []any{len(a.enqueuers), len(a.CopyKeys), a.DedupHorizon, a.DedupTick, a.messages, a.Version},
-		[]any{len(b.enqueuers), len(b.CopyKeys), b.DedupHorizon, b.DedupTick, b.messages, b.Version}, "step %d", r.step)
+	require.Equal(r.t, []any{len(a.enqueuers), len(a.CopyKeys), a.DedupHorizon, a.DedupTick, a.messages},
+		[]any{len(b.enqueuers), len(b.CopyKeys), b.DedupHorizon, b.DedupTick, b.messages}, "step %d", r.step)
 	if !full && len(a.enqueuers) > 256 {
 		return
 	}
-	want, wantRefs, _ := capture(r.t, r.ref)
-	got, gotRefs, _ := capture(r.t, r.cyc)
+	want, wantRefs := capture(r.t, r.ref)
+	got, gotRefs := capture(r.t, r.cyc)
 	require.Equal(r.t, want, got, "snapshot bytes differ at step %d", r.step)
 	require.Equal(r.t, wantRefs, gotRefs)
 }
 
 func (r *dedupRun) cycle() {
 	r.t.Helper()
-	state, refs, _ := capture(r.t, r.cyc)
+	state, refs := capture(r.t, r.cyc)
 	target := r.cyc
 	if r.rng.IntN(3) == 0 {
 		target = &Machine{}
@@ -766,14 +743,6 @@ func (r *dedupRun) cycle() {
 	requireBorrowState(r.t, r.cyc)
 }
 
-func (r *dedupRun) upgrade(version uint8) {
-	r.t.Helper()
-	for _, m := range []*Machine{r.ref, r.cyc} {
-		toVersion(r.t, m, version)
-	}
-	r.st.upgrades++
-}
-
 // flood fills the enqueuer table with fences from unseen enqueuers, up to a
 // level that is pressured, at the cap or at the fence slack.
 func (r *dedupRun) flood(level int) {
@@ -784,7 +753,7 @@ func (r *dedupRun) flood(level int) {
 	r.hot = 120
 	if level == 1 {
 		for range 2 {
-			r.probeRecordAfterUntracked(true, nil)
+			r.probeRecordAfterUntracked()
 		}
 	}
 	if level == 2 {
@@ -815,7 +784,7 @@ func (r *dedupRun) fill(target int) {
 // fence then meets the horizon and not the bits.
 func (r *dedupRun) delayedFence() {
 	r.t.Helper()
-	if r.version() < MachineVersionPublishDedup || r.delays >= 1 {
+	if r.delays >= 1 {
 		return
 	}
 	for _, ch := range r.chans {
@@ -840,22 +809,17 @@ func (r *dedupRun) delayedFence() {
 }
 
 // probeRecordAfterUntracked runs the gateway through the one order in which a
-// record is created after a publish of its enqueuer applied untracked, below
-// version 4 (between runs at the upgrade) or at the cap. Call 1 is lost before
+// record is created after a publish of its enqueuer applied untracked, at the
+// cap. Call 1 is lost before
 // apply and every fence of it is lost, so it ends unresolved and leaves no
 // record. Call 2, after a backward clock step, applies untracked and loses its
 // reply. A late copy or a late fence of call 1 then creates the record, and the
 // fence of call 2 must not call its stored records new. Half the time a first
 // fence of call 2 is lost and lands only after call 3 stored above it, where
 // the stored records of call 2 are open inside the window.
-func (r *dedupRun) probeRecordAfterUntracked(viaFence bool, between func()) {
+func (r *dedupRun) probeRecordAfterUntracked() {
 	r.t.Helper()
-	atCap, open := between == nil, r.rng.IntN(2) == 0
-	defer func() {
-		if between != nil {
-			between()
-		}
-	}()
+	open := r.rng.IntN(2) == 0
 	ch := r.newChannel()
 	ch.skew = r.ref.state.DedupHorizon - r.now + 1000 + int64(r.rng.IntN(1000))
 	r.keep, r.forced = true, [2]int{90, -1}
@@ -866,8 +830,6 @@ func (r *dedupRun) probeRecordAfterUntracked(viaFence bool, between func()) {
 		c := ch.call
 		switch {
 		case c.tries >= dedupFenceTries:
-		case r.version() < MachineVersionPublishDedup && c.tries > 0:
-			r.forced[1] = 0
 		default:
 			r.forced[1] = 90
 		}
@@ -882,18 +844,10 @@ func (r *dedupRun) probeRecordAfterUntracked(viaFence bool, between func()) {
 	if c == nil || c.pending == nil || !c.pending.applied {
 		return
 	}
-	if _, tracked := r.ref.state.enqueuers[ch.id]; tracked && r.version() >= MachineVersionPublishDedup {
+	if _, tracked := r.ref.state.enqueuers[ch.id]; tracked {
 		return
 	}
-	if between != nil {
-		between()
-		between = nil
-	}
-	kind := lateCopy
-	if viaFence {
-		kind = lateFence
-	}
-	i := slices.IndexFunc(r.late, func(op lateOp) bool { return op.att == first && op.kind == kind })
+	i := slices.IndexFunc(r.late, func(op lateOp) bool { return op.att == first && op.kind == lateFence })
 	if i < 0 {
 		return
 	}
@@ -915,14 +869,7 @@ func (r *dedupRun) probeRecordAfterUntracked(viaFence bool, between func()) {
 	if r.st.recordHorizonSaves == saves {
 		return
 	}
-	switch {
-	case atCap:
-		r.st.probeCapFence++
-	case viaFence:
-		r.st.probeUpgradeFence++
-	default:
-		r.st.probeUpgradeCopy++
-	}
+	r.st.probeCapFence++
 	if !open || ch.call != nil {
 		return
 	}
@@ -930,7 +877,7 @@ func (r *dedupRun) probeRecordAfterUntracked(viaFence bool, between func()) {
 	r.startCall(ch)
 	i = slices.IndexFunc(r.late, func(op lateOp) bool { return op.att == second && op.kind == lateFence })
 	e, ok := r.ref.state.enqueuers[ch.id]
-	if i < 0 || !ok || e.classify(second.tag.Seq, dedupWindowFor(r.ref.state.Version)) != seqOpen {
+	if i < 0 || !ok || e.classify(second.tag.Seq, dedupWindow) != seqOpen {
 		return
 	}
 	op = r.late[i]
@@ -980,7 +927,6 @@ func (r *dedupRun) copyOp() {
 	r.t.Helper()
 	c := &r.copies
 	q := r.ref.state.Queues[dedupDLQ]
-	v4 := r.version() >= MachineVersionPublishDedup
 	depth, waiting := len(q.Ready), len(outbox(r.ref))
 	pick := func() dedupCopyKey {
 		return dedupCopyKey{source: uint64(borrowCustodian + r.rng.IntN(dedupSources)), id: uint64(1 + r.rng.IntN(dedupIDs))}
@@ -993,9 +939,7 @@ func (r *dedupRun) copyOp() {
 		if c.gens[k] > 1 {
 			r.st.copyRestoredAfterExpiry++
 		}
-		if v4 {
-			c.keys = append(c.keys, dedupKeyStamp{k, r.tick})
-		}
+		c.keys = append(c.keys, dedupKeyStamp{k, r.tick})
 	}
 	// copy applies one keyed copy to the model and returns whether it stores.
 	copyOne := func(k dedupCopyKey) int {
@@ -1016,11 +960,6 @@ func (r *dedupRun) copyOp() {
 		wire, err := EncodeDeadLetterCopy(dedupDLQ, r.dlqInc, k.source, k.id, body(k))
 		require.NoError(r.t, err)
 		resp := r.send(wire)
-		if !v4 {
-			require.ErrorIs(r.t, resp.Err(), ErrInvalidCommand, "a keyed copy below version 4")
-			r.st.copyRefusedV3++
-			break
-		}
 		require.NoError(r.t, resp.Err())
 		stored := copyOne(k)
 		require.Equal(r.t, depth+stored, len(r.ref.state.Queues[dedupDLQ].Ready), "copy %v at step %d", k, r.step)
@@ -1036,11 +975,6 @@ func (r *dedupRun) copyOp() {
 		wire, err := EncodeDeadLetterCopyBatch(dedupDLQ, r.dlqInc, source, ids, records)
 		require.NoError(r.t, err)
 		resp := r.send(wire)
-		if !v4 {
-			require.ErrorIs(r.t, resp.Err(), ErrInvalidCommand)
-			r.st.copyRefusedV3++
-			break
-		}
 		require.NoError(r.t, resp.Err())
 		stored := 0
 		for _, k := range keys {
@@ -1064,7 +998,7 @@ func (r *dedupRun) copyOp() {
 			switch {
 			case c.live[k] || c.waiting[k]:
 				r.st.lendsDeduped++
-			case v4 && c.kept(k):
+			case c.kept(k):
 				c.waiting[k] = true
 				released++
 				r.st.lendsReleased++
@@ -1153,41 +1087,17 @@ func (r *dedupRun) finish() {
 	r.cycle()
 }
 
-type dedupSchedule struct {
-	start     uint8
-	upgradeAt int   // step of the upgrade to the target, -1 for none
-	target    uint8 // the version the upgrade reaches
-}
-
-func dedupSchedules(steps int) []dedupSchedule {
-	return []dedupSchedule{{MachineVersionPublishDedup, -1, 0}, {MachineVersionCrossLend, steps / 3, MachineVersionPublishDedup},
-		{MachineVersionCrossLend, 2 * steps / 3, MachineVersionPublishDedup}}
-}
-
-// pipelinesSchedules run the same model on version 5 shards: from the start,
-// after a 4 to 5 upgrade with records in flight, and straight from version 3.
-func pipelinesSchedules(steps int) []dedupSchedule {
-	return []dedupSchedule{{MachineVersionPipelines, -1, 0}, {MachineVersionPublishDedup, steps / 3, MachineVersionPipelines},
-		{MachineVersionPublishDedup, 2 * steps / 3, MachineVersionPipelines}, {MachineVersionCrossLend, steps / 2, MachineVersionPipelines}}
-}
-
-func runPublishDedupProperty(t *testing.T, seed uint64, s dedupSchedule, steps int, floodLevel int, st *dedupPropStats) {
+func runPublishDedupProperty(t *testing.T, seed uint64, steps int, floodLevel int, st *dedupPropStats) {
 	t.Helper()
-	r := newDedupRun(t, seed, s.start, st)
+	r := newDedupRun(t, seed, st)
 	t.Cleanup(func() {
 		if t.Failed() {
-			t.Logf("reproduce with seed %d, start version %d, upgrade at %d, failed at step %d", seed, s.start, s.upgradeAt, r.step)
+			t.Logf("reproduce with seed %d, failed at step %d", seed, r.step)
 		}
 	})
 	floodAt := steps / 4
-	if s.upgradeAt >= 0 {
-		floodAt = s.upgradeAt + steps/6
-	}
 	for r.step = 0; r.step < steps; r.step++ {
-		if r.step == s.upgradeAt {
-			r.probeRecordAfterUntracked(r.rng.IntN(2) == 0, func() { r.upgrade(s.target) })
-		}
-		if floodLevel >= 0 && !r.flooded && r.step >= floodAt && r.version() >= MachineVersionPublishDedup {
+		if floodLevel >= 0 && !r.flooded && r.step >= floodAt {
 			r.flood(floodLevel)
 		}
 		r.now += int64(1 + r.rng.IntN(30))
@@ -1212,21 +1122,19 @@ func runPublishDedupProperty(t *testing.T, seed uint64, s dedupSchedule, steps i
 }
 
 func TestPublishDedupProperty(t *testing.T) {
-	seeds, steps := 24, 500
+	seeds, steps := 96, 500
 	if testing.Short() {
-		seeds, steps = 8, 500
+		seeds, steps = 32, 500
 	}
 	var st dedupPropStats
 	for seed := uint64(1); seed <= uint64(seeds); seed++ {
-		for n, schedule := range slices.Concat(dedupSchedules(steps), pipelinesSchedules(steps)) {
-			t.Run(fmt.Sprintf("seed%d-schedule%d", seed, n), func(t *testing.T) {
-				floodLevel := -1
-				if seed%4 == 1 {
-					floodLevel = 2 - n%3
-				}
-				runPublishDedupProperty(t, seed, schedule, steps, floodLevel, &st)
-			})
-		}
+		t.Run(fmt.Sprintf("seed%d", seed), func(t *testing.T) {
+			floodLevel := -1
+			if seed%4 == 1 {
+				floodLevel = int(seed/4) % 3
+			}
+			runPublishDedupProperty(t, seed, steps, floodLevel, &st)
+		})
 	}
 	t.Logf("%+v", st)
 	st.requireAllNonzero(t)
@@ -1241,8 +1149,8 @@ func fillEnqueuers(t *testing.T, m *Machine, n int, ms int64) {
 }
 
 // TestFenceAfterUntrackedPublishThenRecord covers every way an enqueuer gets a
-// record after one of its publishes was stored without one: below version 4, at
-// the enqueuer cap, or in a record that expired. The horizon covers that publish,
+// record after one of its publishes was stored without one: at the enqueuer cap,
+// or in a record that expired. The horizon covers that publish,
 // so the record is created knowing that sequences it never marked may be stored,
 // and a fence for one of them with T at or below that horizon says unknown.
 func TestFenceAfterUntrackedPublishThenRecord(t *testing.T) {
@@ -1253,14 +1161,8 @@ func TestFenceAfterUntrackedPublishThenRecord(t *testing.T) {
 		require.NoError(t, fenceOf(t, m, fenceTag(1, 1, 300, 1)).Err())
 	}
 	// Each setup stores sequence 2 (T 200) of enqueuer 1 so that no record shows it.
-	belowV4 := func(t *testing.T) (*Machine, QueueID) {
-		m, inc := dedupMachine(t, MachineVersionCrossLend)
-		require.NoError(t, applyTagged(t, m, inc, tagOf(1, 2, 200), 1).Err())
-		toVersion(t, m, MachineVersionPublishDedup)
-		return m, inc
-	}
 	atCap := func(t *testing.T) (*Machine, QueueID) {
-		m, inc := dedupMachine(t, MachineVersionPublishDedup)
+		m, inc := dedupMachine(t)
 		fillEnqueuers(t, m, maxEnqueuers, 50)
 		require.NoError(t, applyTagged(t, m, inc, tagOf(1, 2, 200), 1).Err())
 		require.NotContains(t, m.state.enqueuers, eid(1), "the publish applied untracked")
@@ -1275,7 +1177,7 @@ func TestFenceAfterUntrackedPublishThenRecord(t *testing.T) {
 		return m, inc
 	}
 	expired := func(t *testing.T) (*Machine, QueueID) {
-		m, inc := dedupMachine(t, MachineVersionPublishDedup)
+		m, inc := dedupMachine(t)
 		require.NoError(t, applyTagged(t, m, inc, tagOf(1, 2, 200), 1).Err())
 		for range enqueuerTTLTicks {
 			expireTick(t, m, 1)
@@ -1289,13 +1191,6 @@ func TestFenceAfterUntrackedPublishThenRecord(t *testing.T) {
 		arrives func(t *testing.T, m *Machine, inc QueueID)
 		fence   PublishTag
 	}{
-		{"below v4, late copy of an older attempt", belowV4, lateCopy, fenceTag(1, 2, 200, 1)},
-		{"below v4, fence of an older attempt after a backward clock step", belowV4, olderFence, fenceTag(1, 2, 200, 1)},
-		{"below v4, open inside the window", belowV4, func(t *testing.T, m *Machine, inc QueueID) {
-			lateCopy(t, m, inc)
-			require.NoError(t, fenceOf(t, m, fenceTag(1, 3, 300, 1)).Err())
-			require.Equal(t, seqOpen, classifyAt(m, 1, 2))
-		}, fenceTag(1, 2, 200, 1)},
 		{"at the cap, fence slack creates the record", atCap, olderFence, fenceTag(1, 2, 200, 1)},
 		{"at the cap, late copy after the table drains", capCleared, lateCopy, fenceTag(1, 2, 200, 1)},
 		{"at the cap, fence after the table drains", capCleared, olderFence, fenceTag(1, 2, 200, 1)},
@@ -1307,11 +1202,11 @@ func TestFenceAfterUntrackedPublishThenRecord(t *testing.T) {
 			// The enqueuer's record is created by an older sequence.
 			tc.arrives(t, m, inc)
 			require.Contains(t, m.state.enqueuers, eid(1))
-			before := stateImage(t, m)
+			before := mustSnapshot(t, m)
 			reply := fenceOf(t, m, tc.fence)
 			require.ErrorIs(t, reply.Err(), ErrStaleSequence,
 				"a stored publish must not be reported not stored: mask %b", reply.Stored)
-			require.Equal(t, before, stateImage(t, m), "an unknown answer changes nothing")
+			require.Equal(t, before, mustSnapshot(t, m), "an unknown answer changes nothing")
 			require.Contains(t, bodies(m), "m2")
 		})
 	}

@@ -1,7 +1,6 @@
 package clusterqueue
 
 import (
-	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -77,7 +76,7 @@ func TestDescribeReportsDeadLetteringAndDeclareDoesNot(t *testing.T) {
 }
 
 func TestAssignmentPageCarriesDeadLettering(t *testing.T) {
-	m := new(NewAssignmentMachine())
+	m := new(Machine)
 	incarnation := deadLetterBacklog(t, m, 3)
 	push := QueueCommand{Kind: OpenQueueSession, Queue: queueName, Incarnation: incarnation,
 		Session: 2, Owner: "push", Prefetch: 2, Consumer: true, AutoAssign: true, Deadline: deadLetterTestTime}
@@ -117,35 +116,23 @@ func TestLocalBorrowedPageCarriesDeadLettering(t *testing.T) {
 	m.ReleaseJournalSources()
 }
 
-// An old peer neither sends nor reads the member: it reads as 0, and a zero is
-// not written, so a page without a backlog keeps its old bytes.
+// A zero backlog is not written, and a page that omits it reads as 0.
 func TestDeadLetteringIsOmittedAtZeroAndTolerated(t *testing.T) {
 	request := AssignmentRequest{Queue: queueName, Incarnation: 1, Session: 1, Owner: "o", Limit: 1, Bytes: 1}
-	zero, err := encodeFrame(assignmentPageHeader{}, nil)
+	zero := pageFrame(t, frameTag, kindAssignmentPage, &assignmentPageHeader{}, nil)
+	_, _, zeroMeta, _, err := parseFrame(zero, frameTag)
 	require.NoError(t, err)
-	require.NotContains(t, string(zero), "DeadLettering")
-	info, err := json.Marshal(QueueInfo{Ready: 3})
+	require.Equal(t, []byte{0x80}, zeroMeta, "a zero backlog is not written")
+	info, err := (&QueueInfo{Ready: 3}).MarshalMsg(nil)
 	require.NoError(t, err)
-	require.NotContains(t, string(info), "DeadLettering")
+	require.Equal(t, msgpMap("r", uint64(3)), info, "a zero depth is not written")
 
-	type oldHeader struct {
-		Through AttemptID
-		Count   uint32 `json:",omitempty"`
-		Code    string `json:",omitempty"`
-		Ready   uint64 `json:",omitempty"`
-	}
-	old, err := encodeFrame(oldHeader{Ready: 7}, nil)
+	omitted := pageFrame(t, frameTag, kindAssignmentPage, &assignmentPageHeader{Ready: 7}, nil)
+	_, _, depth, err := DecodeAssignmentPageReady(omitted, request)
 	require.NoError(t, err)
-	_, _, depth, err := DecodeAssignmentPageReady(old, request)
-	require.NoError(t, err)
-	require.Equal(t, AssignmentDepth{Ready: 7}, depth, "a page from an old peer reports no backlog")
+	require.Equal(t, AssignmentDepth{Ready: 7}, depth, "a page without the member reports no backlog")
 
-	current, err := encodeFrame(assignmentPageHeader{Ready: 7, DeadLettering: 5}, nil)
-	require.NoError(t, err)
-	var read oldHeader
-	_, err = decodeFrame(current, &read)
-	require.NoError(t, err, "an old peer ignores the member")
-	require.EqualValues(t, 7, read.Ready)
+	current := pageFrame(t, frameTag, kindAssignmentPage, &assignmentPageHeader{Ready: 7, DeadLettering: 5}, nil)
 	_, _, depth, err = DecodeAssignmentPageReady(current, request)
 	require.NoError(t, err)
 	require.Equal(t, AssignmentDepth{Ready: 7, DeadLettering: 5}, depth)

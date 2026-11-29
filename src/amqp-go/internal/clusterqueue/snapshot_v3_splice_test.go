@@ -84,24 +84,17 @@ func splicedZoo(t *testing.T) *spliceFix {
 	session.Attempt, session.RejectedAt = 0, 0
 	require.NoError(t, apply(t, f.m, session).Err())
 	f.sessions["/zoo-b"] = session
-	// Unspanned: a retained body without a span, published before the upgrade.
-	f.m.state.Version = 0
-	unspanned := rawRecord(40<<10, 35)
-	wire, err := EncodePublishCommand(queueName, f.inc[queueName], unspanned)
-	require.NoError(t, err)
-	var retained, released int
-	f.publishWire(wire, retainOnlySource{Reader: bytes.NewReader(wire), retained: &retained, released: &released})
-	f.m.state.Version = MachineVersionRefMove
+	tail := rawRecord(40<<10, 35)
+	f.publish(tail)
 	last := f.reject(queueName, 1)[0]
 	f.plan(last, "/zoo-c")
-	f.move(last, "/zoo-c", 21, validPrefix(unspanned, 45, 52))
+	f.move(last, "/zoo-c", 21, validPrefix(tail, 45, 52))
 	return f
 }
 
 func restoreFrom(t *testing.T, f *spliceFix) (*Machine, *fakeJournal) {
 	t.Helper()
-	state, refs, legacy := capture(t, f.m)
-	require.False(t, legacy)
+	state, refs := capture(t, f.m)
 	rj := &fakeJournal{data: f.j.data}
 	restored := &Machine{}
 	require.NoError(t, restored.RestoreRefs(state, refs, rj.retain))
@@ -122,9 +115,9 @@ func TestRefSnapshotSplicedRoundTrip(t *testing.T) {
 	}
 	require.GreaterOrEqual(t, spliced, 5)
 
-	state, refs, _ := capture(t, m)
+	state, refs := capture(t, m)
 	restored, rj := restoreFrom(t, f)
-	state2, refs2, _ := capture(t, restored)
+	state2, refs2 := capture(t, restored)
 	require.Equal(t, state, state2, "a restored machine writes identical v3 bytes")
 	require.Equal(t, refs, refs2)
 	require.Equal(t, deliveredAll(t, m), deliveredAll(t, restored))
@@ -168,10 +161,10 @@ func TestRefSnapshotHeapPackedSplicedBodyWithAnyBoundaryRoundTrips(t *testing.T)
 	f.plan(id, spliceDLQ)
 	// Apply cannot tell where the header ends, so this is a state apply produces.
 	f.move(id, spliceDLQ, 5, pattern(30, 61))
-	state, refs, _ := capture(t, f.m)
+	state, refs := capture(t, f.m)
 	restored := &Machine{}
 	require.NoError(t, restored.RestoreRefs(state, refs, nil))
-	state2, _, _ := capture(t, restored)
+	state2, _ := capture(t, restored)
 	require.Equal(t, state, state2)
 	require.Equal(t, deliveredAll(t, f.m), deliveredAll(t, restored))
 }
@@ -213,7 +206,7 @@ func TestRefSnapshotRejectsBadSplice(t *testing.T) {
 		f.plan(id, spliceDLQ)
 		f.move(id, spliceDLQ, 21, pattern(40, uint64(80+i)))
 	}
-	state, refs, _ := capture(t, f.m)
+	state, refs := capture(t, f.m)
 	require.Len(t, refs, 2)
 	size := uint64(refs[0].Size)
 
@@ -226,25 +219,19 @@ func TestRefSnapshotRejectsBadSplice(t *testing.T) {
 	id := heap.reject(queueName, 1)[0]
 	heap.plan(id, spliceDLQ)
 	heap.move(id, spliceDLQ, 21, pattern(40, 91))
-	heapState, heapRefs, _ := capture(t, heap.m)
+	heapState, heapRefs := capture(t, heap.m)
 	require.Empty(t, heapRefs)
-
-	pending := newSpliceFix(t, spliceOpts{})
-	pending.declare(spliceDLQ, false)
-	pending.publish(rawRecord(40<<10, 92))
-	pending.reject(queueName, 1)
-	pendingState, pendingRefs, _ := capture(t, pending.m)
 
 	restore := func(t *testing.T, blob []byte, refs []clusterproposal.BodyRef, journal []byte) error {
 		t.Helper()
 		target := newSpliceFix(t, spliceOpts{})
 		target.publish(rawRecord(40<<10, 99))
-		before, _, _ := capture(t, target.m)
+		before, _ := capture(t, target.m)
 		jj := &fakeJournal{data: journal}
 		err := target.m.RestoreRefs(blob, refs, jj.retain)
 		if err != nil {
 			require.Zero(t, jj.live(), "a failed restore holds no lease")
-			after, _, _ := capture(t, target.m)
+			after, _ := capture(t, target.m)
 			require.Equal(t, before, after, "a failed restore leaves the machine unchanged")
 		}
 		return err
@@ -264,8 +251,8 @@ func TestRefSnapshotRejectsBadSplice(t *testing.T) {
 		blob []byte
 		refs []clusterproposal.BodyRef
 	}{
-		"recSpliced under header version 1": {forgeRefHeader(t, valid, func(h *refSnapshotHeader) { h.State.Version = MachineVersionIndexed }), refs},
-		"header version 7":                  {forgeRefHeader(t, valid, func(h *refSnapshotHeader) { h.State.Version = MachineVersionPushAssignments + 1 }), refs},
+		"header format 7": {forgeRefHeader(t, valid, func(h *refSnapshotHeader) { h.Format = machineFormat - 1 }), refs},
+		"header format 9": {forgeRefHeader(t, valid, func(h *refSnapshotHeader) { h.Format = machineFormat + 1 }), refs},
 		"unknown flag 1<<6": {forgePages(state, splicedRef(1, recSpliced|1<<6, 40, 5, pattern(40, 1)),
 			splicedRef(1, recSpliced, 40, 5, pattern(40, 2))), refs},
 		"rawSkip beyond the ref": {forgePages(state, splicedRef(1, recSpliced, 40, size+1, pattern(40, 1)),
@@ -280,39 +267,17 @@ func TestRefSnapshotRejectsBadSplice(t *testing.T) {
 			splicedRef(1, recSpliced, 5<<20, 5, bigPrefix)), refs},
 		"Spliced beyond the inline body": {forgePages(heapState, splicedInline(1, recSpliced, 200, pattern(100, 3))), nil},
 		"Spliced zero inline":            {forgePages(heapState, splicedInline(1, recSpliced, 0, pattern(100, 3))), nil},
-		"header message with Spliced": {forgeRefHeader(t, pendingState, func(h *refSnapshotHeader) {
-			for id, entry := range h.State.DeadLetters {
-				entry.Message = messageState{Spliced: 1}
-				h.State.DeadLetters[id] = entry
-				return
-			}
-		}), pendingRefs},
 	} {
 		t.Run(name, func(t *testing.T) {
 			journal := f.j.data
 			if tc.refs == nil {
 				journal = nil
 			}
-			if name == "header message with Spliced" {
-				journal = pending.j.data
-			}
 			err := restore(t, tc.blob, tc.refs, journal)
 			require.Error(t, err)
 			require.True(t, refused(err), "%v", err)
 		})
 	}
-
-	t.Run("version 0 state with a forged Spliced", func(t *testing.T) {
-		m := &Machine{}
-		require.NoError(t, apply(t, m, QueueCommand{Kind: DeclareQueue, Queue: queueName}).Err())
-		require.NoError(t, apply(t, m, QueueCommand{Kind: PublishMessage, Queue: queueName, Body: []byte("body")}).Err())
-		snapshot := mustSnapshot(t, m)
-		require.NoError(t, (&Machine{}).Restore(snapshot))
-		m.state.Queues[queueName].Ready[0].Spliced = 2
-		forged := mustSnapshot(t, m)
-		err := (&Machine{}).Restore(forged)
-		require.Error(t, err)
-	})
 }
 
 func TestEstimatedSnapshotBytesCountsSplicedPrefixes(t *testing.T) {
@@ -327,8 +292,7 @@ func TestEstimatedSnapshotBytesCountsSplicedPrefixes(t *testing.T) {
 		f.move(id, spliceDLQ, 64, pattern(512, 1))
 	}
 	require.EqualValues(t, count*512, f.m.state.splicedBytes)
-	state, refs, legacy := capture(t, f.m)
-	require.False(t, legacy)
+	state, refs := capture(t, f.m)
 	actual := uint64(len(state) + len(clusterproposal.AppendBodyRefs(nil, refs)))
 	estimate := f.m.EstimatedSnapshotBytes()
 	require.GreaterOrEqual(t, estimate, uint64(count*512), "the prefixes are counted")

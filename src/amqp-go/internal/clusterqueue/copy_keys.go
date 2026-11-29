@@ -82,7 +82,7 @@ func (m *Machine) publishDeadLetterCopy(q *queueState, source, deadLetter uint64
 // EncodeDeadLetterCopy builds a cross-shard dead-letter copy for one target.
 // The move slot holds the dead letter's ID at the source shard, and source
 // names that shard, so a resent copy can be recognized and dropped. Both must
-// be nonzero. It needs machine version 4 at the target.
+// be nonzero.
 func EncodeDeadLetterCopy(queue string, incarnation QueueID, source, deadLetter uint64, record PublishRecord) ([]byte, error) {
 	if source == 0 || deadLetter == 0 {
 		return nil, ErrInvalidCommand

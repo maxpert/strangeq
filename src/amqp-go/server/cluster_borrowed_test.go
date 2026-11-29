@@ -226,15 +226,9 @@ func newBorrowRigMachine(t *testing.T, count, size int, mode packMode, dlqPolicy
 	sb := NewClusterBroker(sf)
 	df := &borrowerFixture{custodian: sf}
 	if assignments {
-		df.machine = *NewClusterAssignmentMachine()
+		df.machine = *NewClusterMachine()
 	}
 	db := NewClusterBroker(df)
-	upgrade, err := clusterqueue.EncodeUpgradeMachine(clusterqueue.MachineVersionCrossLend)
-	require.NoError(t, err)
-	for _, submit := range []func(context.Context, string, []byte) ([]byte, error){sf.Submit, df.Submit} {
-		_, err = submit(t.Context(), "", upgrade)
-		require.NoError(t, err)
-	}
 	for _, b := range []*ClusterBroker{sb, db} {
 		b.compressBodies, b.compressSmallBodies = mode != packRaw, mode == packSmall
 	}
@@ -256,7 +250,6 @@ func newBorrowRigMachine(t *testing.T, count, size int, mode packMode, dlqPolicy
 		page, err := clusterqueue.DecodeDeadLetterPage(wire)
 		require.NoError(t, err)
 		require.NotEmpty(t, page.Entries)
-		require.True(t, page.Lends)
 		for _, entry := range page.Entries {
 			entry.Body = bytes.Clone(entry.Body)
 			entries = append(entries, entry)
@@ -279,10 +272,10 @@ func newBorrowRigMachine(t *testing.T, count, size int, mode packMode, dlqPolicy
 	policy := map[string]interface{}(nil)
 	if dlqPolicy {
 		policy = refPolicy("target2")
-		_, err = db.DeclareQueue("target2", true, false, false, nil)
+		_, err := db.DeclareQueue("target2", true, false, false, nil)
 		require.NoError(t, err)
 	}
-	_, err = db.DeclareQueue(borrowedDLQ, true, false, false, policy)
+	_, err := db.DeclareQueue(borrowedDLQ, true, false, false, policy)
 	require.NoError(t, err)
 
 	for _, entry := range entries {
@@ -742,10 +735,6 @@ func TestBorrowedPermanentFailures(t *testing.T) {
 		require.NoError(t, err)
 		info, err := blind.describe(t.Context(), borrowedDLQ)
 		require.NoError(t, err)
-		command, err := clusterqueue.EncodeUpgradeMachine(clusterqueue.MachineVersionCrossLend)
-		require.NoError(t, err)
-		_, err = blind.cluster.Submit(t.Context(), "", command)
-		require.NoError(t, err)
 		publish, err := clusterqueue.EncodeBorrowedDeadLetters(borrowedDLQ, info.Incarnation, [][]byte{r.envs[0]})
 		require.NoError(t, err)
 		_, err = blind.cluster.Submit(t.Context(), borrowedDLQ, publish)
@@ -884,14 +873,10 @@ func TestBorrowedWorkerPageMarksBorrowedEntries(t *testing.T) {
 func TestBorrowedDeliveryOnRealNode(t *testing.T) {
 	caches := clusterqueue.NewShardedHotPayloadCache()
 	node, err := cluster.OpenLocal(cluster.Config{Directory: t.TempDir(), Shards: 1, ProcessDurability: true, ExperimentalAssignments: true,
-		NewMachine: func(id uint64) clusterraft.Machine { return NewClusterHotPayloadAssignmentMachine(caches.ForShard(id)) }})
+		NewMachine: func(id uint64) clusterraft.Machine { return NewClusterHotPayloadMachine(caches.ForShard(id)) }})
 	require.NoError(t, err)
 	defer node.Close()
 	b := NewClusterBroker(node)
-	upgrade, err := clusterqueue.EncodeUpgradeMachine(clusterqueue.MachineVersionCrossLend)
-	require.NoError(t, err)
-	_, err = node.SubmitEachShard(t.Context(), upgrade)
-	require.NoError(t, err)
 
 	stageRefSource(t, b, "source", "target", refBodies(2, 8<<10))
 	wire, err := node.ReadLocalWork(t.Context(), 1, func(m clusterraft.Machine) (func() ([]byte, error), int, error) {

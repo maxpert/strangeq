@@ -567,25 +567,6 @@ func TestSnapshotTransferReadAtWindows(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestSnapshotTransferOfLegacyBlob(t *testing.T) {
-	e := newXferEnv(t, journalServingExtentBytes, journalServingExtentBytes)
-	for i := range 4 {
-		require.NotZero(t, proposeRef(t, e.leader, refTestBody(500+i, byte('a'+i))))
-	}
-	e.lm.mu.Lock()
-	e.lm.legacy = true
-	e.lm.mu.Unlock()
-	msg := e.snapshotMessage()
-	tr := e.open(msg)
-	require.Positive(t, tr.Size())
-	xferPump(t, tr, e.follower, 1<<10, nil)
-	e.install(msg)
-	require.Empty(t, e.fm.ids(), "a raw blob carries no body refs")
-	e.fm.mu.Lock()
-	require.EqualValues(t, e.lm.next, e.fm.next)
-	e.fm.mu.Unlock()
-}
-
 func TestHoldPreventsCompactionDuringTransfer(t *testing.T) {
 	node := openPinNode(t, t.TempDir(), true, journalSegmentHooks{})
 	t.Cleanup(func() { _ = node.close() })

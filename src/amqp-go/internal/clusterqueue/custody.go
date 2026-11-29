@@ -82,23 +82,11 @@ func (m *Machine) releaseDeadLetter(id uint64, dest string) {
 	}
 }
 
-// BorrowedBodyItem names one lent body: the dead letter at the custodian and
-// the destination queue that borrowed it.
-type BorrowedBodyItem struct {
-	DeadLetter uint64
-	Queue      string
-}
-
 // BorrowedBody is one answer. Found is false when the entry is gone or the
 // queue does not hold a loan on it.
 type BorrowedBody struct {
 	Found bool
 	Body  []byte
-}
-
-type borrowedBodyRecord struct {
-	Found bool `json:",omitempty"`
-	Size  int  `json:",omitempty"`
 }
 
 func validBorrowedBodyItems(items []BorrowedBodyItem) bool {
@@ -118,14 +106,13 @@ func EncodeBorrowedBodyRequest(items []BorrowedBodyItem) ([]byte, error) {
 	if !validBorrowedBodyItems(items) {
 		return nil, ErrInvalidCommand
 	}
-	frame, err := encodeFrame(items, nil)
+	request := borrowedBodyRequest{Items: items}
+	var scratch [metaScratchBytes]byte
+	meta, err := request.MarshalMsg(scratch[:0])
 	if err != nil {
 		return nil, err
 	}
-	if len(frame) >= maxBorrowedBodyRequestBytes {
-		return nil, ErrInvalidCommand
-	}
-	return append([]byte{borrowedBodyRequestTag}, frame...), nil
+	return appendFrame(borrowedBodyRequestTag, kindBorrowedBodyRequest, 0, meta, 0, 0)
 }
 
 // IsBorrowedBodyRequest is the cheap tag check that routes a read.
@@ -137,12 +124,15 @@ func decodeBorrowedBodyRequest(data []byte) ([]BorrowedBodyItem, error) {
 	if !IsBorrowedBodyRequest(data) || len(data) > maxBorrowedBodyRequestBytes {
 		return nil, ErrInvalidCommand
 	}
-	var items []BorrowedBodyItem
-	body, err := decodeFrame(data[1:], &items)
-	if err != nil || len(body) != 0 || !validBorrowedBodyItems(items) {
+	kind, flags, meta, body, err := parseFrame(data, borrowedBodyRequestTag)
+	if err != nil || kind != kindBorrowedBodyRequest || flags != 0 || len(body) != 0 {
 		return nil, ErrInvalidCommand
 	}
-	return items, nil
+	var request borrowedBodyRequest
+	if rest, err := request.UnmarshalMsg(meta); err != nil || len(rest) != 0 || !validBorrowedBodyItems(request.Items) {
+		return nil, ErrInvalidCommand
+	}
+	return request.Items, nil
 }
 
 // CaptureBorrowedBodies answers a lent-body read with a served prefix of the
@@ -180,13 +170,20 @@ func (m *Machine) CaptureBorrowedBodies(data []byte) (func() ([]byte, error), in
 		wire += delivery.bodySize()
 		logical += size
 	}
+	st := m.stats.borrowedReads()
 	return func() ([]byte, error) {
-		frame, err := encodeFrameHeader(records, wire)
+		reply := borrowedBodyReply{Records: records}
+		var scratch [metaScratchBytes]byte
+		meta, err := reply.MarshalMsg(scratch[:0])
+		if err != nil {
+			return nil, err
+		}
+		frame, err := appendFrame(frameTag, kindBorrowedBodyReply, 0, meta, wire, 0)
 		if err != nil {
 			return nil, err
 		}
 		for _, body := range bodies {
-			if frame, err = body.appendBody(frame); err != nil {
+			if frame, err = body.appendBody(frame, st); err != nil {
 				return nil, err
 			}
 		}
@@ -198,13 +195,17 @@ func (m *Machine) CaptureBorrowedBodies(data []byte) (func() ([]byte, error), in
 // served prefix, so it can be shorter than the request. An item beyond it was
 // not served and must be asked again, never treated as missing.
 func DecodeBorrowedBodies(frame []byte, items int) ([]BorrowedBody, error) {
-	var records []borrowedBodyRecord
-	body, err := decodeFrame(frame, &records)
-	if err != nil || items < 1 || len(records) == 0 || len(records) > items {
+	kind, flags, meta, body, err := parseFrame(frame, frameTag)
+	if err != nil || kind != kindBorrowedBodyReply || flags != 0 {
 		return nil, ErrInvalidCommand
 	}
-	out := make([]BorrowedBody, len(records))
-	for i, record := range records {
+	var reply borrowedBodyReply
+	if rest, err := reply.UnmarshalMsg(meta); err != nil || len(rest) != 0 ||
+		items < 1 || len(reply.Records) == 0 || len(reply.Records) > items {
+		return nil, ErrInvalidCommand
+	}
+	out := make([]BorrowedBody, len(reply.Records))
+	for i, record := range reply.Records {
 		if !record.Found {
 			if record.Size != 0 {
 				return nil, ErrInvalidCommand

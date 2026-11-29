@@ -28,7 +28,7 @@ func requireDeadLetterPending(t *testing.T, m *Machine, msgAndArgs ...any) {
 }
 
 func TestDeadLetterPendingFollowsEveryTransition(t *testing.T) {
-	f := newCustodyFix(t, MachineVersionCrossLend, 3, 40<<10)
+	f := newCustodyFix(t, 3, 40<<10)
 	other := rejectBodies(t, f.m, f.j, "other", [][]byte{filled(40<<10, 7), filled(40<<10, 8), filled(40<<10, 9)}, nil)
 	step := func(src, others uint64, what string) {
 		t.Helper()
@@ -82,13 +82,10 @@ func TestDeadLetterPendingFollowsEveryTransition(t *testing.T) {
 	f.requireNoLeak()
 }
 
-func TestDeadLetterPendingSurvivesAChangedMessageBody(t *testing.T) {
-	f := newCustodyFix(t, MachineVersionCrossLend, 2, 40<<10, "a")
+func TestDeadLetterPendingIsRebuiltByRestoreAfterALendedCompletion(t *testing.T) {
+	f := newCustodyFix(t, 2, 40<<10, "a")
 	require.EqualValues(t, 1, f.update(DeadLetterUpdate{ID: f.ids[0], Lend: "a"}))
 	require.EqualValues(t, 1, f.update(DeadLetterUpdate{ID: f.ids[0], Completed: "a"}))
-	require.EqualValues(t, 1, f.m.DeadLettering("src"))
-	// A snapshot capture clears and reloads entry bodies in place.
-	f.m.state.clearJournalBodies()
 	require.EqualValues(t, 1, f.m.DeadLettering("src"))
 	requireDeadLetterPending(t, f.m)
 	f.requireRestoreRebuilds()
@@ -97,7 +94,7 @@ func TestDeadLetterPendingSurvivesAChangedMessageBody(t *testing.T) {
 // The snapshot encoder runs on the clone off the apply loop, so the clone must
 // not share the live pending count.
 func TestCloneForSnapshotDoesNotShareDeadLetterPending(t *testing.T) {
-	f := newCustodyFix(t, MachineVersionCrossLend, 3, 40<<10)
+	f := newCustodyFix(t, 3, 40<<10)
 	require.Equal(t, uint64(3), f.m.DeadLettering("src"))
 	clone := f.m.CloneForSnapshot()
 	require.Equal(t, uint64(3), clone.DeadLettering("src"))

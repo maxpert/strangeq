@@ -38,16 +38,17 @@ func ackClaimRequest(t *testing.T, session QueueCommand, attempts []AttemptID, l
 	session.Kind = ackAndClaimWireKind
 	session.Attempts = attempts
 	session.ClaimLimit, session.ClaimBytes = limit, maxBytes
-	wire, err := encodeFrame(session, nil)
+	wire, err := encodeCommandFrame(session, nil)
 	require.NoError(t, err)
 	return wire
 }
 
 func decodeAckClaimFixture(t *testing.T, wire []byte) ackClaimFixtureResult {
 	t.Helper()
-	var result ackClaimFixtureResult
-	body, err := decodeFrame(wire, &result)
+	reply, body, err := decodeReplyFrame(wire)
 	require.NoError(t, err)
+	result := ackClaimFixtureResult{Queue: reply.Queue, Count: reply.Count, Settled: reply.Settled, Code: reply.Code,
+		ClaimCode: reply.ClaimCode, DeliveryBatch: reply.DeliveryBatch}
 	require.LessOrEqual(t, result.Count, uint64(MaxClaimBatchMessages))
 	require.LessOrEqual(t, result.Settled, uint64(MaxSettlementBatch))
 	if result.Count == 0 {

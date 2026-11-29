@@ -57,9 +57,9 @@ func (m queryOnlyMachine) Query(data []byte) ([]byte, error) {
 	return []byte("query"), nil
 }
 
-// The group was created at version 4 with a body-reference snapshot, so the
-// machine that reopens it must restore one.
-func (m queryOnlyMachine) CaptureRefSnapshot() func() ([]byte, []clusterproposal.BodyRef, bool, error) {
+// The group was created with a body-reference snapshot, so the machine that
+// reopens it must restore one.
+func (m queryOnlyMachine) CaptureRefSnapshot() func() ([]byte, []clusterproposal.BodyRef, error) {
 	return m.Machine.(queueMachine).CaptureRefSnapshot()
 }
 

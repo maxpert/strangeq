@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/json"
 	"net"
 	"os"
 	"path/filepath"
@@ -16,6 +15,7 @@ import (
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/internal/clusterraft"
 	"github.com/stretchr/testify/require"
+	"github.com/tinylib/msgp/msgp"
 )
 
 func TestClusterExchangeDescribeFollowsBindWithoutRaftWrite(t *testing.T) {
@@ -86,21 +86,75 @@ func exchangeReadExtentDigests(t *testing.T, directory string) map[string][sha25
 	return digests
 }
 
+type cachedPlacement struct{ Group, Index uint64 }
+
+type catalogCacheView struct {
+	Epoch      uint64
+	Catalog    cachedPlacement
+	Placements []cachedPlacement
+}
+
+// readCatalogCacheView walks the cluster package's catalog cache (a msgp map) and takes the keys
+// e (epoch), k (catalog placement) and p (placements), so the test needs no cluster API.
+func readCatalogCacheView(raw []byte) (view catalogCacheView, err error) {
+	readPlacement := func(b []byte) (p cachedPlacement, rest []byte, err error) {
+		n, b, err := msgp.ReadMapHeaderBytes(b)
+		for ; err == nil && n > 0; n-- {
+			var key []byte
+			if key, b, err = msgp.ReadMapKeyZC(b); err != nil {
+				break
+			}
+			switch string(key) {
+			case "g":
+				p.Group, b, err = msgp.ReadUint64Bytes(b)
+			case "x":
+				p.Index, b, err = msgp.ReadUint64Bytes(b)
+			default:
+				b, err = msgp.Skip(b)
+			}
+		}
+		return p, b, err
+	}
+	n, b, err := msgp.ReadMapHeaderBytes(raw)
+	for ; err == nil && n > 0; n-- {
+		var key []byte
+		if key, b, err = msgp.ReadMapKeyZC(b); err != nil {
+			break
+		}
+		switch string(key) {
+		case "e":
+			view.Epoch, b, err = msgp.ReadUint64Bytes(b)
+		case "k":
+			view.Catalog, b, err = readPlacement(b)
+		case "p":
+			var count uint32
+			if count, b, err = msgp.ReadArrayHeaderBytes(b); err != nil {
+				break
+			}
+			for ; count > 0 && err == nil; count-- {
+				var p cachedPlacement
+				p, b, err = readPlacement(b)
+				view.Placements = append(view.Placements, p)
+			}
+		default:
+			b, err = msgp.Skip(b)
+		}
+	}
+	return view, err
+}
+
 func waitExchangeReadPlacementReports(t *testing.T, nodes []*cluster.Node, directories []string) {
 	t.Helper()
-	type placement struct{ Group, Index uint64 }
-	type catalogView struct {
-		Epoch      uint64
-		Catalog    placement
-		Placements []placement
-	}
 	require.Eventually(t, func() bool {
 		var epoch uint64
 		var reference map[uint64]clusterraft.Status
 		for i, node := range nodes {
-			raw, err := os.ReadFile(filepath.Join(directories[i], "catalog-cache"))
-			var view catalogView
-			if err != nil || json.Unmarshal(raw, &view) != nil || view.Epoch == 0 || len(view.Placements) != 1 {
+			raw, err := os.ReadFile(filepath.Join(directories[i], "catalog-cache-v2"))
+			if err != nil {
+				return false
+			}
+			view, err := readCatalogCacheView(raw)
+			if err != nil || view.Epoch == 0 || len(view.Placements) != 1 {
 				return false
 			}
 			statuses := node.LocalGroupStatuses()
@@ -138,10 +192,9 @@ func TestClusterMachineQueryAcceptsOnlyExchangeDescribe(t *testing.T) {
 	})
 	require.NoError(t, err)
 	var declaration clusterExchangeReply
-	require.NoError(t, json.Unmarshal(machine.Apply(declare), &declaration))
+	require.NoError(t, unmarshalExchange(&declaration, machine.Apply(declare)))
 	require.Empty(t, declaration.Code)
-	before, err := machine.Snapshot()
-	require.NoError(t, err)
+	before := captureShardSnapshot(t, machine)
 
 	removeExchange, err := exchangeRequest(clusterExchangeCommand{Kind: exchangeDelete, Name: name})
 	require.NoError(t, err)
@@ -164,15 +217,14 @@ func TestClusterMachineQueryAcceptsOnlyExchangeDescribe(t *testing.T) {
 		raw, err := machine.Query(describe)
 		require.NoError(t, err)
 		var result clusterExchangeReply
-		require.NoError(t, json.Unmarshal(raw, &result))
+		require.NoError(t, unmarshalExchange(&result, raw))
 		require.Equal(t, item.code, result.Code)
 		if item.code == "" {
 			require.Equal(t, item.name, result.Exchange.Name)
 		}
 		require.Equal(t, machine.Apply(describe), raw, "old describe log entries have the same result")
 	}
-	after, err := machine.Snapshot()
-	require.NoError(t, err)
+	after := captureShardSnapshot(t, machine)
 	require.Equal(t, before, after, "queries cannot mutate the shard state")
 }
 

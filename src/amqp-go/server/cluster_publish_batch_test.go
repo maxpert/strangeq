@@ -19,10 +19,14 @@ import (
 
 func TestClusterPublishAmbiguousBurstNacksEveryTagAndContinues(t *testing.T) {
 	const queue = "ambiguous-batch"
+	setResolveWindow(t, 100*time.Millisecond)
 	state := &localClusterMachine{}
 	var submits int
 	b := NewClusterBroker(clusterSubmitFunc(func(ctx context.Context, key string, wire []byte) ([]byte, error) {
 		command, err := clusterqueue.DecodeCommand(wire)
+		if err == nil && command.Kind == clusterqueue.FencePublishes {
+			return nil, fmt.Errorf("fence reply lost: %w", cluster.ErrUncertain)
+		}
 		if err == nil && (command.Kind == clusterqueue.PublishBatch || command.Kind == clusterqueue.PublishMessage) {
 			submits++
 			if submits == 1 {

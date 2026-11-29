@@ -18,7 +18,7 @@ import (
 
 func TestClusterPublishOnConsumingConnectionNacksInsteadOfParking(t *testing.T) {
 	const queue = "mixed-conn"
-	b := NewClusterBroker(&localClusterMachine{})
+	b := NewClusterBroker(&localClusterMachine{capMessages: shardTestMessages})
 	_, err := b.DeclareQueue(queue, true, false, false, nil)
 	require.NoError(t, err)
 	fillShard(t, b, queue)
@@ -65,7 +65,7 @@ func TestClusterParkedProducerStaysConnectedUntilShardDrains(t *testing.T) {
 		t.Skip("holds a producer parked for 40 s")
 	}
 	const queue, messages, bodySize = "parked", 300, 256 << 10
-	b := NewClusterBroker(&localClusterMachine{})
+	b := NewClusterBroker(&localClusterMachine{capMessages: shardTestMessages})
 	_, err := b.DeclareQueue(queue, true, false, false, nil)
 	require.NoError(t, err)
 	full := make([]byte, 64<<10)

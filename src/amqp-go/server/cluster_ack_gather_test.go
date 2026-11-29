@@ -63,7 +63,7 @@ func TestClusterAckGatherCombinesSparseWaves(t *testing.T) {
 		const queue = "ack-gather"
 		const maxGather = 125 * time.Microsecond
 		peer := &assignmentAckGatherPeer{
-			localClusterMachine: localClusterMachine{machine: *NewClusterAssignmentMachine()},
+			localClusterMachine: localClusterMachine{machine: *NewClusterMachine()},
 			acks:                make(chan clusterqueue.QueueCommand, 3),
 			commit:              make(chan struct{}),
 		}

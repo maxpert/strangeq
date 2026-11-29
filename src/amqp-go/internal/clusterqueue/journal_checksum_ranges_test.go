@@ -29,9 +29,9 @@ func TestJournalBodyCRCRangesUseCanonicalUnpackedLayout(t *testing.T) {
 	tiny, err := EncodePublishCommand("q", 7, PublishRecord{Body: bytes.Repeat([]byte{8}, 1024)})
 	require.NoError(t, err)
 	require.Nil(t, m.JournalBodyCRCRanges(tiny))
-	for _, version := range []byte{packedPublishVersion, smallPackedPublishVersion} {
+	for _, flags := range []byte{flagPacked, flagSmallPacked} {
 		packed := bytes.Clone(single)
-		packed[0] = version
+		packed[2] = flags
 		require.Nil(t, m.JournalBodyCRCRanges(packed))
 	}
 	invalid := bytes.Clone(wire)
@@ -55,7 +55,8 @@ func (s *bodyCRCQueueSource) JournalBodyCRC32C(offset int64, body []byte) (uint3
 	}
 	return s.sum, true
 }
-func (s *bodyCRCQueueSource) ColdJournalSource() io.ReaderAt { return s.cold }
+func (s *bodyCRCQueueSource) JournalSpan() (int64, int64, int64) { return 0, s.Size(), 0 }
+func (s *bodyCRCQueueSource) ColdJournalSource() io.ReaderAt     { return s.cold }
 
 func TestJournalBodyCRCUsesProofButColdStateStripsItAndChecksActualBytes(t *testing.T) {
 	body := bytes.Repeat([]byte{0x76}, 65536)

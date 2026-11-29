@@ -1,24 +1,20 @@
 package clusterqueue
 
 import (
-	"errors"
 	"fmt"
 	"math"
 	"math/bits"
 	"slices"
-	"strconv"
 )
 
-// Publish deduplication (machine version 4). An enqueuer is one AMQP channel.
-// Per shard the machine keeps a window of what each enqueuer stored: 128
-// sequences at version 4 and 1024 from version 5 (dedupWindowFor). A fence
+// Publish deduplication. An enqueuer is one AMQP channel. Per shard the machine
+// keeps a window of what each enqueuer stored: dedupWindow sequences. A fence
 // answers which sequences of an uncertain publish were stored and stops the
 // rest from ever being stored by a late copy.
 const (
-	dedupWindowV4 = 128
-	dedupWindow   = 1024
-	dedupWords    = dedupWindow / 64
-	maxEnqueuers  = 16384
+	dedupWindow  = 1024
+	dedupWords   = dedupWindow / 64
+	maxEnqueuers = 16384
 	// fenceSlack lets fences create records above maxEnqueuers.
 	fenceSlack = 1024
 	// Expiry counts applied ExpireSessions commands, never wall-clock time, so a
@@ -35,180 +31,14 @@ const (
 	MaxFencePublishes = 64
 	maxCopyKeys       = 16384
 
-	// enqueuerRecordBytes bounds one EnqueuerRecord in the CBOR snapshot header
-	// below version 5, where only two words of each bitmap can be set.
-	// enqueuerWideRecordBytes bounds it from version 5.
-	enqueuerRecordBytes     = 192
-	enqueuerWideRecordBytes = 416
+	// enqueuerRecordBytes bounds one EnqueuerRecord in the CBOR snapshot header.
+	enqueuerRecordBytes = 416
 )
-
-// dedupWindowFor is the number of sequences a record covers. Every replica
-// decides from its replicated version, so the widening lands at one log index.
-func dedupWindowFor(version uint8) uint64 {
-	if version >= MachineVersionPipelines {
-		return dedupWindow
-	}
-	return dedupWindowV4
-}
-
-// EnqueuerID is a random 128-bit channel identity. The zero value means untracked.
-type EnqueuerID [2]uint64
-
-// PublishTag names the sequences of one publish attempt. A publish covers
-// Seq..Seq+records-1. T is the gateway's attempt time in Unix milliseconds and
-// is only compared with DedupHorizon. N is set on a fence. P (version 5) is the
-// last sequence of the same enqueuer's previous unresolved publish to the same
-// queue, or 0: the publish is refused while that sequence is not stored.
-type PublishTag struct {
-	ID  EnqueuerID `json:"I"`
-	Seq uint64     `json:"S"`
-	T   int64      `json:"T"`
-	P   uint64     `json:"P,omitempty"`
-	N   uint8      `json:"N,omitempty"`
-}
 
 func (t PublishTag) Tracked() bool { return t.ID != EnqueuerID{} }
 
-// isZero is unexported so encoding/json does not call it: through an interface
-// it would box the tag and allocate on every encode. omitzero checks the value.
-func (t PublishTag) isZero() bool { return t == PublishTag{} }
-
-var errInvalidPublishTag = errors.New("invalid publish tag")
-
-// appendJSON writes {"I":[hi,lo],"S":seq,"T":ms} plus ,"P":p when P is set and
-// ,"N":n when N is set: the bytes encoding/json writes for this struct.
-func (t *PublishTag) appendJSON(b []byte) []byte {
-	b = append(b, `{"I":[`...)
-	b = strconv.AppendUint(b, t.ID[0], 10)
-	b = append(b, ',')
-	b = strconv.AppendUint(b, t.ID[1], 10)
-	b = append(b, `],"S":`...)
-	b = strconv.AppendUint(b, t.Seq, 10)
-	b = append(b, `,"T":`...)
-	b = strconv.AppendInt(b, t.T, 10)
-	if t.P != 0 {
-		b = append(b, `,"P":`...)
-		b = strconv.AppendUint(b, t.P, 10)
-	}
-	if t.N != 0 {
-		b = append(b, `,"N":`...)
-		b = strconv.AppendUint(b, uint64(t.N), 10)
-	}
-	return append(b, '}')
-}
-
-// publisherTailBytes holds the longest ,"PT":{...},"CopyOf":n} tail.
-const publisherTailBytes = 192
-
-// takePublisherTail clears the tag and copy source from c and returns the JSON
-// members they would add, in the order and bytes encoding/json writes them,
-// followed by the closing brace. It returns nil when both are unset. The tag
-// has the last slots of the header, so the encoder splices this tail over the
-// brace instead of paying for encoding/json's handling of the tag.
-func takePublisherTail(c *QueueCommand, tail []byte) []byte {
-	d := c.CommandDedup
-	if d == nil || d.Publisher.isZero() && d.CopySource == 0 {
-		c.CommandDedup = nil
-		return nil
-	}
-	if !d.Publisher.isZero() {
-		tail = append(tail, `,"PT":`...)
-		tail = d.Publisher.appendJSON(tail)
-	}
-	if d.CopySource != 0 {
-		tail = append(tail, `,"CopyOf":`...)
-		tail = strconv.AppendUint(tail, d.CopySource, 10)
-	}
-	c.CommandDedup = nil
-	return append(tail, '}')
-}
-
-// UnmarshalJSON accepts exactly what appendJSON writes for a nonzero tag: that
-// field order, no spaces, no leading zeros or signs except a minus on T, no
-// other fields, and P and N only when they are nonzero. Anything else is an
-// error, so a command has one encoding.
-func (t *PublishTag) UnmarshalJSON(data []byte) error {
-	var v PublishTag
-	var ok bool
-	rest := data
-	if rest, ok = cutLiteral(rest, `{"I":[`); !ok {
-		return errInvalidPublishTag
-	}
-	if v.ID[0], rest, ok = cutUint(rest, math.MaxUint64); !ok {
-		return errInvalidPublishTag
-	}
-	if rest, ok = cutLiteral(rest, ","); !ok {
-		return errInvalidPublishTag
-	}
-	if v.ID[1], rest, ok = cutUint(rest, math.MaxUint64); !ok {
-		return errInvalidPublishTag
-	}
-	if rest, ok = cutLiteral(rest, `],"S":`); !ok {
-		return errInvalidPublishTag
-	}
-	if v.Seq, rest, ok = cutUint(rest, math.MaxUint64); !ok {
-		return errInvalidPublishTag
-	}
-	if rest, ok = cutLiteral(rest, `,"T":`); !ok {
-		return errInvalidPublishTag
-	}
-	if v.T, rest, ok = cutInt(rest); !ok {
-		return errInvalidPublishTag
-	}
-	if next, hasP := cutLiteral(rest, `,"P":`); hasP {
-		if v.P, rest, ok = cutUint(next, math.MaxUint64); !ok || v.P == 0 {
-			return errInvalidPublishTag
-		}
-	}
-	if next, hasN := cutLiteral(rest, `,"N":`); hasN {
-		var n uint64
-		if n, rest, ok = cutUint(next, math.MaxUint8); !ok || n == 0 {
-			return errInvalidPublishTag
-		}
-		v.N = uint8(n)
-	}
-	if len(rest) != 1 || rest[0] != '}' || v.isZero() {
-		return errInvalidPublishTag
-	}
-	*t = v
-	return nil
-}
-
-func cutLiteral(b []byte, literal string) ([]byte, bool) {
-	if len(b) < len(literal) || string(b[:len(literal)]) != literal {
-		return b, false
-	}
-	return b[len(literal):], true
-}
-
-// cutUint reads a JSON integer with no sign, fraction, exponent or leading zero.
-func cutUint(b []byte, limit uint64) (uint64, []byte, bool) {
-	n := 0
-	var v uint64
-	for ; n < len(b) && b[n] >= '0' && b[n] <= '9'; n++ {
-		d := uint64(b[n] - '0')
-		if v > (limit-d)/10 {
-			return 0, b, false
-		}
-		v = v*10 + d
-	}
-	if n == 0 || n > 1 && b[0] == '0' {
-		return 0, b, false
-	}
-	return v, b[n:], true
-}
-
-func cutInt(b []byte) (int64, []byte, bool) {
-	if len(b) == 0 || b[0] != '-' {
-		v, rest, ok := cutUint(b, math.MaxInt64)
-		return int64(v), rest, ok
-	}
-	v, rest, ok := cutUint(b[1:], 1<<63)
-	if !ok || v == 0 {
-		return 0, b, false
-	}
-	return -int64(v), rest, true
-}
+// IsZero is what msgp's omitzero asks, so an untagged command carries no tag.
+func (t PublishTag) IsZero() bool { return t == PublishTag{} }
 
 // EnqueuerRecord is one enqueuer in the snapshot header.
 type EnqueuerRecord struct {
@@ -233,8 +63,7 @@ type copyKey struct {
 }
 
 // enqueuerState is what the machine remembers about one enqueuer. Bit i of
-// Seen and Stored stands for sequence High-i, i < the window of the machine
-// version (words above it stay zero at version 4). Seen is stored
+// Seen and Stored stands for sequence High-i, i < dedupWindow. Seen is stored
 // or fenced. Floor is the first sequence the record covers. Touched is the
 // DedupTick at last use. Horizon is DedupHorizon when the record was created:
 // an attempt with T at or below it may have been stored before the record
@@ -339,18 +168,14 @@ type publishGate struct {
 	touched bool
 }
 
-// beginPublish raises DedupHorizon when the publish applies untracked (below
-// version 4, or at the enqueuer cap), so that a later fence for it says unknown.
+// beginPublish raises DedupHorizon when the publish applies untracked (at the
+// enqueuer cap), so that a later fence for it says unknown.
 func (m *Machine) beginPublish(tag PublishTag) publishGate {
 	g := publishGate{m: m, tag: tag}
 	if !tag.Tracked() {
 		return g
 	}
 	s := &m.state
-	if s.Version < MachineVersionPublishDedup {
-		s.DedupHorizon = max(s.DedupHorizon, tag.T)
-		return g
-	}
 	e, known := s.enqueuers[tag.ID]
 	if !known {
 		if len(s.enqueuers) >= maxEnqueuers {
@@ -359,7 +184,7 @@ func (m *Machine) beginPublish(tag PublishTag) publishGate {
 		}
 		e = newEnqueuer(tag.Seq, s.DedupHorizon)
 	}
-	g.e, g.tracked, g.window = e, true, dedupWindowFor(s.Version)
+	g.e, g.tracked, g.window = e, true, dedupWindow
 	return g
 }
 
@@ -468,7 +293,7 @@ func (m *Machine) fencePublishes(tag PublishTag) QueueResponse {
 		e = newEnqueuer(tag.Seq, s.DedupHorizon)
 	}
 	n := int(tag.N)
-	window := dedupWindowFor(s.Version)
+	const window = dedupWindow
 	var classes [MaxFencePublishes]seqClass
 	for i := range n {
 		classes[i] = e.classify(tag.Seq+uint64(i), window)
@@ -492,20 +317,6 @@ func (m *Machine) fencePublishes(tag PublishTag) QueueResponse {
 	}
 	s.enqueuers[tag.ID] = e
 	return QueueResponse{Stored: stored}
-}
-
-// widenEnqueuerWindows runs once, when the shard moves from version 4 to 5. A
-// sequence that fell out of a 128-sequence window was stale and must stay
-// stale under the 1024 window, so each floor rises to the oldest sequence the
-// old window still held. Each record is changed on its own, so map order
-// cannot differ between replicas.
-func (s *machineState) widenEnqueuerWindows() {
-	for id, e := range s.enqueuers {
-		if e.High >= dedupWindowV4 {
-			e.Floor = max(e.Floor, e.High-(dedupWindowV4-1))
-			s.enqueuers[id] = e
-		}
-	}
 }
 
 // sweepEnqueuers counts one ExpireSessions tick and drops records unused for
@@ -538,7 +349,7 @@ func validPublisherFields(c *QueueCommand) bool {
 		return false
 	}
 	t := d.Publisher
-	if t.isZero() {
+	if t.IsZero() {
 		return c.Kind != FencePublishes
 	}
 	if !t.Tracked() || t.Seq == 0 || t.P >= t.Seq {
@@ -557,17 +368,17 @@ func validPublisherFields(c *QueueCommand) bool {
 
 // validBatchTag checks that a tagged batch's sequences do not overflow.
 func validBatchTag(t PublishTag, records int) bool {
-	return t.isZero() || t.Seq <= math.MaxUint64-uint64(records-1)
+	return t.IsZero() || t.Seq <= math.MaxUint64-uint64(records-1)
 }
 
 func validFencePublishes(c QueueCommand) bool {
-	return validQueueName(c.Queue) && c.Incarnation == 0 && c.MachineVersion == 0 && c.copySource() == 0 &&
+	return validQueueName(c.Queue) && c.Incarnation == 0 && c.copySource() == 0 &&
 		len(c.Body) == 0 && c.DeadLetterMove == 0 && c.DeadLetterUpdates == nil && onlyDeadLetterMetadata(c)
 }
 
 // dedupFor wraps tag for a command. The zero tag needs no wrapper.
 func dedupFor(tag PublishTag) *CommandDedup {
-	if tag.isZero() {
+	if tag.IsZero() {
 		return nil
 	}
 	return &CommandDedup{Publisher: tag}
@@ -635,21 +446,15 @@ func windowMask(floor, high, window uint64) [dedupWords]uint64 {
 }
 
 // validateDedup checks the dedup part of a restored state and builds the maps
-// the machine reads. Below version 4 nothing may be present.
+// the machine reads.
 func (s *machineState) validateDedup() error {
 	if s.DedupHorizon < 0 {
 		return errInvalidDedupSnapshot
 	}
-	if s.Version < MachineVersionPublishDedup {
-		if len(s.Enqueuers) != 0 || len(s.CopyKeys) != 0 || s.DedupTick != 0 {
-			return errInvalidDedupSnapshot
-		}
-		return nil
-	}
 	if len(s.Enqueuers) > maxEnqueuers+fenceSlack || len(s.CopyKeys) > maxCopyKeys {
 		return errInvalidDedupSnapshot
 	}
-	window := dedupWindowFor(s.Version)
+	const window = dedupWindow
 	var enqueuers map[EnqueuerID]enqueuerState
 	if len(s.Enqueuers) != 0 {
 		enqueuers = make(map[EnqueuerID]enqueuerState, len(s.Enqueuers))

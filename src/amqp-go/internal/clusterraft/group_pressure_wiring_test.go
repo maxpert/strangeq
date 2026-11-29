@@ -62,8 +62,6 @@ func TestQuotaReserveAdmitsAcksUnderPressure(t *testing.T) {
 		require.NoError(t, reply.Err())
 		return reply
 	}
-	// Version 0 caps a shard at 48 MiB of bodies, below the pressure point.
-	ok(clusterqueue.QueueCommand{Kind: clusterqueue.UpgradeMachine, MachineVersion: clusterqueue.MachineVersionIndexed})
 	const queue = "stuck"
 	declared := ok(clusterqueue.QueueCommand{Kind: clusterqueue.DeclareQueue, Queue: queue})
 	session := clusterqueue.QueueCommand{Queue: queue, Incarnation: declared.Queue.Incarnation, Session: 1, Owner: "c"}
@@ -162,7 +160,6 @@ func TestQuotaPressureReclaimsWithServingExtents(t *testing.T) {
 		require.NoError(t, reply.Err())
 		return reply
 	}
-	ok(clusterqueue.QueueCommand{Kind: clusterqueue.UpgradeMachine, MachineVersion: clusterqueue.MachineVersionIndexed})
 	const queue = "stuck"
 	declared := ok(clusterqueue.QueueCommand{Kind: clusterqueue.DeclareQueue, Queue: queue})
 	session := clusterqueue.QueueCommand{Queue: queue, Incarnation: declared.Queue.Incarnation, Session: 1, Owner: "c"}

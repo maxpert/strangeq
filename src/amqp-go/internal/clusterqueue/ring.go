@@ -2,18 +2,17 @@ package clusterqueue
 
 import "errors"
 
-// A session keeps the outcomes of its last sessionRingSize commands from
-// machine version 5, so a command that was issued before its predecessors'
-// replies arrived can be repeated. Last and LastKey stay the newest entry,
-// which is all a version 4 session holds. Ring holds the ringSlots before it,
-// and the outcome of sequence s sits in slot s%ringSlots.
+// A session keeps the outcomes of its last sessionRingSize commands, so a
+// command that was issued before its predecessors' replies arrived can be
+// repeated. Last and LastKey stay the newest entry. Ring holds the ringSlots
+// before it, and the outcome of sequence s sits in slot s%ringSlots.
 const (
 	sessionRingSize = 8
 	ringSlots       = sessionRingSize - 1
 )
 
 type ringEntry struct {
-	Seq  uint64 `json:",omitempty" cbor:",omitempty"`
+	Seq  uint64
 	Key  commandKey
 	Last outcome
 }
@@ -31,8 +30,7 @@ func (sess *sessionState) remember() {
 }
 
 // replay answers a command whose sequence is below the newest one. It changes
-// nothing. A sequence the ring no longer holds, or never held (a session that
-// ran at version 4), is stale. A delivery the session has since settled can't
+// nothing. A sequence the ring no longer holds, or never held, is stale. A delivery the session has since settled can't
 // be repeated, so that outcome is stale too.
 func (sess *sessionState) replay(seq uint64, key commandKey, wantReply bool) QueueResponse {
 	if sess.Sequence-seq >= sessionRingSize || len(sess.Ring) == 0 {
@@ -74,7 +72,7 @@ func (s *machineState) validateRing(q *queueState, sess *sessionState) error {
 	if len(sess.Ring) == 0 {
 		return nil
 	}
-	if s.Version < MachineVersionPipelines || len(sess.Ring) != ringSlots {
+	if len(sess.Ring) != ringSlots {
 		return errInvalidRing
 	}
 	for slot, e := range sess.Ring {
