@@ -92,7 +92,7 @@ fmt: ## Format code
 
 gen-check: ## Fail if generated msgp code is stale
 	@echo "Checking generated code..."
-	cd $(SRC_DIR) && $(GOCMD) generate ./internal/clusterqueue/ ./internal/cluster/ ./internal/clusterraft/ ./server/ && git diff --exit-code -- '*_gen.go' && test -z "$$(git status --porcelain -- '*_gen.go')"
+	cd $(SRC_DIR) && $(GOCMD) generate ./internal/clusterqueue/ ./internal/cluster/ ./internal/clusterraft/ ./internal/clustermqtt/ ./server/ && git diff --exit-code -- '*_gen.go' && test -z "$$(git status --porcelain -- '*_gen.go')"
 
 vet: ## Run go vet
 	@echo "Running go vet..."

@@ -27,6 +27,8 @@ func acceptsJSON(r *http.Request) bool {
 			return true
 		case strings.HasPrefix(mt, "application/json"):
 			return true
+		case mt == "text/event-stream" && r.URL != nil && r.URL.Path == "/api/strangeq/mqtt/subscribe":
+			return true
 		}
 	}
 	return false
