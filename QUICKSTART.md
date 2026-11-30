@@ -220,6 +220,38 @@ server:
 
 Keys you leave out keep their defaults, so a short file like this is valid.
 
+## MQTT over WebSockets and HTTP/SSE
+
+Enable the embedded MQTT broker and its dedicated WebSocket + HTTP/SSE data-plane
+listener (zero admin routes) in `config.yaml`:
+
+```yaml
+mqtt:
+  enabled: true
+  address: "127.0.0.1:1883"
+  ws_enabled: true
+  ws_address: "127.0.0.1:8083"
+```
+
+WebSocket MQTT clients connect to `ws://127.0.0.1:8083/mqtt` or `/ws`. For HTTP
+publish, retained inspection, and Server-Sent Events:
+
+```bash
+# Subscribe to matching topics over SSE (run in a separate terminal)
+curl -N "http://127.0.0.1:8083/subscribe?filter=sensors/%2B/temp"
+
+# Publish a retained message
+curl -X POST http://127.0.0.1:8083/publish \
+  -H 'Content-Type: application/json' \
+  -d '{"topic":"sensors/kitchen/temp","payload":"21.5","qos":1,"retain":true}'
+
+# List retained messages (optional ?prefix=...)
+curl "http://127.0.0.1:8083/retained?prefix=sensors/"
+```
+
+When broker authentication is enabled, pass `-u user:pass` (HTTP Basic) or
+`-H "Authorization: Bearer <api-key>"`.
+
 ## Production deployment
 
 Follow the [systemd guide](deployment/systemd/README.md) to create the service

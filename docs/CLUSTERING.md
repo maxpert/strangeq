@@ -307,6 +307,25 @@ What works on the unified Raft journal, single node or cluster:
   journal nears its quota.
 - Optional sibling `auth` Raft group (`RaftAuthenticator`) for dynamic users,
   RabbitMQ-style permissions, MQTT topic ACLs, and Bearer API keys.
+- Optional sibling `mqtt` Raft group (`mqttGroupID = ^uint64(2)`, enabled via
+  `EnableMQTTGroup`) for clustered MQTT session metadata and retained messages.
+
+### Clustered MQTT persistence
+
+When the embedded MQTT broker runs on a Raft cluster (`EnableMQTTGroup`), session
+metadata and retained messages are replicated through the sibling
+`internal/clustermqtt` Raft group (`mqttGroupID = ^uint64(2)`):
+
+- **0-RTT local reads:** Each node hydrates an in-memory retained trie from committed
+  Raft applies and restores, so retained lookups stay local with zero Raft round-trips.
+- **Session fencing:** Monotonic `Epoch` numbers fence cross-node ClientID takeovers so
+  stale connections from an older epoch are disconnected cleanly.
+- **Bounded `msgp` snapshots and memory caps:** State snapshots use bounded
+  MessagePack decoding with hard limits of `100,000` sessions and `100,000` retained
+  messages (`64 MiB` total retained payload bytes).
+- **Offline QoS 1/2 queues:** Persistent session and shared-subscription backlogs are
+  stored in `clusterqueue` shards under internal queue names
+  `\x00mqtt.session.<clientID>` and `\x00mqtt.share.<group>.<filter>`.
 
 Refused:
 

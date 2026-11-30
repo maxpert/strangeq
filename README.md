@@ -106,11 +106,24 @@ clustered deployments:
 
 ### Embedded MQTT 3.1.1 & 5.0
 
-- Zero-dependency MQTT TCP/TLS listener configured under `mqtt:` (`127.0.0.1:1883`
-  default, off by default).
+- Zero-dependency MQTT TCP/TLS listener configured under `mqtt:` (`mqtt.enabled`,
+  `mqtt.address` default `127.0.0.1:1883`, `mqtt.max_packet_size`, `mqtt.tls_enabled`,
+  `mqtt.tls_cert_file`, `mqtt.tls_key_file`; off by default).
 - QoS 0, 1, and 2, per-node O(depth) topic trie with `$share/` shared subscriptions,
   retained message store, Last Will and Testament (LWT), and ClientID session
   takeover.
+- Clustered MQTT persistence via the sibling `internal/clustermqtt` Raft group
+  (`mqttGroupID = ^uint64(2)`), `clusterqueue`-backed offline QoS 1/2 queues,
+  cross-node `Epoch` session takeover, and a 0-RTT local retained trie hydrated from
+  committed Raft state.
+- Separated MQTT data-plane listener (`mqtt.ws_enabled`, `mqtt.ws_address` default
+  `127.0.0.1:8083`, zero admin routes): RFC 6455 MQTT over WebSockets (`GET /mqtt`,
+  `GET /ws`), HTTP publish (`POST /publish`), retained messages (`GET /retained`,
+  `DELETE /retained/{topic}`), and Server-Sent Events (`GET /subscribe?filter=...`),
+  all enforced by Raft authentication and topic ACLs.
+- Admin-side MQTT endpoints on the Management listener (`15672`):
+  `/api/strangeq/mqtt/{publish,retained,clients,subscribe}`.
+- AMQP ↔ MQTT topic/filter translation helpers (`mqtt/bridge.go`).
 - Live per-publish and per-delivery Topic ACL enforcement backed by the Raft auth
   group (`+`/`#` wildcards, `${username}`/`${clientid}` templates, ordered
   `allow`/`deny` rules).

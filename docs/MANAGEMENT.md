@@ -430,6 +430,28 @@ and is empty when authentication is off. SASL `EXTERNAL` isn't supported.
 |--------|------|---------|
 | GET | `/api/strangeq/jobs/{id}` | Poll a background job (`purge`, `definitions_import`). `200`, `404`. |
 
+### MQTT (admin control plane)
+
+When the embedded MQTT broker is enabled (`mqtt.enabled: true`), the management
+listener (`15672`) exposes operator endpoints under `/api/strangeq/mqtt/*`
+(returning `501` when MQTT is disabled):
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| POST | `/api/strangeq/mqtt/publish` | Publish an MQTT message (`topic`, `payload`, `payload_encoding`, `qos`, `retain`). `200`, `400`, `403`, `413`, `429`. |
+| GET | `/api/strangeq/mqtt/retained` | List retained messages (`?prefix=` filter, subject to MQTT topic ACLs). `200`. |
+| DELETE | `/api/strangeq/mqtt/retained/{topic}` | Clear a retained message for `{topic}`. `204`, `400`, `403`. |
+| GET | `/api/strangeq/mqtt/clients` | List connected MQTT clients and their subscriptions. `200`. |
+| DELETE | `/api/strangeq/mqtt/clients/{clientid}` | Disconnect an MQTT client by ClientID. `204`, `404`. |
+| GET | `/api/strangeq/mqtt/subscribe` | Stream live messages matching `?filter=` over Server-Sent Events (`text/event-stream`). `200`, `400`, `403`, `503`. |
+
+> **Network separation:** Keep the Management listener (`15672`) restricted to
+> internal/ops networks. Public or IoT WebSocket (`GET /mqtt`, `GET /ws`) and
+> HTTP/SSE (`POST /publish`, `GET /retained`, `DELETE /retained/{topic}`,
+> `GET /subscribe?filter=...`) traffic belongs on the dedicated MQTT data-plane
+> listener (`mqtt.ws_enabled: true`, `mqtt.ws_address` default `127.0.0.1:8083`),
+> which mounts zero management or admin routes.
+
 ### Empty and not-implemented routes
 
 These routes exist so RabbitMQ tools get a clear answer instead of a 404.
