@@ -267,7 +267,7 @@ func (n *Node) voters(id uint64) []uint64 {
 
 // peerPressure builds the clusterraft hooks for one data shard.
 func (n *Node) peerPressure(id uint64) (func() (bool, int64), func(size, slack int64) bool) {
-	if id == catalogID || id == authGroupID {
+	if id == catalogID || id == authGroupID || id == mqttGroupID {
 		return nil, nil
 	}
 	self := n.cfg.Peer.ID

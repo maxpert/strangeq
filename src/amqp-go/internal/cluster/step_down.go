@@ -35,7 +35,7 @@ func (n *Node) handOffLeadership(now time.Time) {
 	n.groupsMu.RLock()
 	groups := make([]*clusterraft.Group, 0, len(n.groups))
 	for id, g := range n.groups {
-		if id != catalogID && id != authGroupID {
+		if id != catalogID && id != authGroupID && id != mqttGroupID {
 			groups = append(groups, g)
 		}
 	}

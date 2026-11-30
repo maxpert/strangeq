@@ -38,7 +38,7 @@ func (n *Node) maintain() {
 					continue
 				}
 				working[id] = true
-				expire := id != catalogID && id != authGroupID && n.cfg.ExpiryCommand != nil && now.Sub(lastExpiry[id]) > 5*time.Second
+				expire := id != catalogID && id != authGroupID && id != mqttGroupID && n.cfg.ExpiryCommand != nil && now.Sub(lastExpiry[id]) > 5*time.Second
 				if expire {
 					lastExpiry[id] = now
 				}
@@ -53,6 +53,8 @@ func (n *Node) maintain() {
 					}()
 					if id == authGroupID {
 						n.reconcileAuth(g)
+					} else if id == mqttGroupID {
+						n.reconcileMQTT(g)
 					} else {
 						n.reconcile(id, g)
 					}
@@ -144,6 +146,7 @@ func (n *Node) adjustLocal() {
 	}
 	n.ensureLocal(v, v.Catalog)
 	n.ensureLocalAuth(v)
+	n.ensureLocalMQTT(v)
 	for _, p := range v.Placements {
 		n.ensureLocal(v, p)
 	}

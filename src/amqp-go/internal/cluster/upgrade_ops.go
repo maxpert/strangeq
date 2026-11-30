@@ -597,7 +597,7 @@ func (n *Node) balanceLocalLeaders(ctx context.Context, v view) []string {
 		g  *clusterraft.Group
 	}, 0, len(n.groups))
 	for id, g := range n.groups {
-		if id != catalogID && id != authGroupID {
+		if id != catalogID && id != authGroupID && id != mqttGroupID {
 			groups = append(groups, struct {
 				id uint64
 				g  *clusterraft.Group

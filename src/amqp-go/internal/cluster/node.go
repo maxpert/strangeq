@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/maxpert/amqp-go/internal/clusterauth"
+	"github.com/maxpert/amqp-go/internal/clustermqtt"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/internal/clusterraft"
 	"github.com/maxpert/amqp-go/internal/clusterwire"
@@ -64,6 +65,8 @@ type Config struct {
 	ExpiryCommand                           func(time.Time) []byte
 	EnableAuthGroup                         bool
 	AuthOnChange                            func(clusterauth.ChangeEvent)
+	EnableMQTTGroup                         bool
+	MQTTOnChange                            func(clustermqtt.ChangeEvent)
 }
 
 type Node struct {
@@ -74,6 +77,8 @@ type Node struct {
 	catalog                *catalog
 	authMachine            *clusterauth.Machine
 	authOnChange           atomic.Pointer[func(clusterauth.ChangeEvent)]
+	mqttMachine            *clustermqtt.Machine
+	mqttOnChange           atomic.Pointer[func(clustermqtt.ChangeEvent)]
 	current                atomic.Pointer[view]
 	viewMu                 sync.Mutex
 	client                 *clusterwire.Client
@@ -189,6 +194,7 @@ func open(cfg Config, initialize bool) (*Node, error) {
 		return nil, err
 	}
 	n.initAuthMachine()
+	n.initMQTTMachine()
 	n.current.Store(&c.initial)
 	cache, err := os.ReadFile(n.path(catalogCacheFile))
 	if err == nil {
@@ -237,7 +243,7 @@ func (n *Node) store(id uint64) string   { return n.path(strconv.FormatUint(id, 
 func (n *Node) opened(id uint64) string  { return n.path("opened-" + strconv.FormatUint(id, 10)) }
 func (n *Node) retired(id uint64) string { return n.path("retired-" + strconv.FormatUint(id, 10)) }
 func (n *Node) validGroup(id uint64) bool {
-	return id == catalogID || (n.cfg.EnableAuthGroup && id == authGroupID) || (id > 0 && id <= n.cfg.Shards)
+	return id == catalogID || (n.cfg.EnableAuthGroup && id == authGroupID) || (n.cfg.EnableMQTTGroup && id == mqttGroupID) || (id > 0 && id <= n.cfg.Shards)
 }
 
 func (n *Node) prepareIdentity(seed, initialize bool) error {
@@ -425,6 +431,9 @@ func (n *Node) openExisting(seed, initialize bool) error {
 		if n.cfg.EnableAuthGroup {
 			ids[authGroupID] = true
 		}
+		if n.cfg.EnableMQTTGroup {
+			ids[mqttGroupID] = true
+		}
 		for id := uint64(1); id <= n.cfg.Shards; id++ {
 			ids[id] = true
 		}
@@ -441,13 +450,13 @@ func (n *Node) openExisting(seed, initialize bool) error {
 		if err != nil {
 			return err
 		}
-		if !exists && seed && initialized && id != authGroupID {
+		if !exists && seed && initialized && id != authGroupID && id != mqttGroupID {
 			return fmt.Errorf("shard %d lost its persistent store", id)
 		}
 		var peers []uint64
 		if initializing {
 			peers = n.catalog.initial.Placements[0].Voters
-		} else if id == authGroupID && !exists {
+		} else if (id == authGroupID || id == mqttGroupID) && !exists {
 			if voters := n.view().Catalog.Voters; len(voters) > 0 {
 				peers = voters
 			} else {
@@ -486,10 +495,12 @@ func (n *Node) openGroup(id uint64, peers []uint64) error {
 	if opened && !exists {
 		return errors.New("replica lost its persistent store")
 	}
-	isControl := id == catalogID || id == authGroupID
+	isControl := id == catalogID || id == authGroupID || id == mqttGroupID
 	var machine clusterraft.Machine = n.catalog
 	if id == authGroupID {
 		machine = n.authMachine
+	} else if id == mqttGroupID {
+		machine = n.mqttMachine
 	} else if id != catalogID {
 		machine = n.cfg.NewMachine(id)
 	}
