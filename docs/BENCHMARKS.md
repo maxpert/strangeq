@@ -442,6 +442,12 @@ msg/s and RabbitMQ averaged 23,480 msg/s. The p99 delivery latency was 86 ms
 and 616 ms, respectively.
 [Follow-up samples](benchmarks/mqtt-2026-11-30/persistent-pipelined-compact.jsonl).
 
+A 30-second repeat of the four-publisher profile delivered 20,135 msg/s at
+110 MiB peak RSS for StrangeQ and 24,000 msg/s at 272 MiB for RabbitMQ.
+Both drained every ID with zero loss. StrangeQ built a backlog during this
+repeat. Including warmup and drain, it averaged 21,408 msg/s.
+[30-second repeat](benchmarks/mqtt-2026-11-30/persistent-pipelined-compact-repeat.jsonl).
+
 An eMQTT-Bench repeat used four synchronous publishers offering 4,000
 messages/s. StrangeQ delivered 3,316/s over TCP and 3,470/s over WebSocket.
 RabbitMQ classic delivered about 4,000/s over each transport.
