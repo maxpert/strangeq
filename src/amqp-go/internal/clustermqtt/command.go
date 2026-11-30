@@ -1,0 +1,628 @@
+package clustermqtt
+
+import (
+	"errors"
+	"fmt"
+
+	"github.com/tinylib/msgp/msgp"
+)
+
+// Op identifies the mutation encoded in a Command.
+type Op uint8
+
+const (
+	OpClaimSession       Op = 1
+	OpDisconnectSession  Op = 2
+	OpSetSubscription    Op = 3
+	OpRemoveSubscription Op = 4
+	OpRecordQoS2Inbound  Op = 5
+	OpReleaseQoS2Inbound Op = 6
+	OpSetRetained        Op = 7
+	OpExpire             Op = 8
+)
+
+// Default hard memory caps enforced by Machine.Apply.
+const (
+	DefaultMaxSessions               = 100_000
+	DefaultMaxRetainedMessages       = 100_000
+	DefaultMaxRetainedBytes    int64 = 64 * 1024 * 1024 // 64 MiB
+	DefaultMaxSubscriptionsPer       = 1_024
+	DefaultMaxQoS2InflightPer        = 4_096
+	MaxCommandBytes                  = 16*1024*1024 + 64*1024
+	MaxSnapshotBytes                 = 128 * 1024 * 1024
+)
+
+// Limits configures the hard caps enforced deterministically inside Apply and Restore.
+type Limits struct {
+	MaxSessions                int
+	MaxRetainedMessages        int
+	MaxRetainedBytes           int64
+	MaxSubscriptionsPerSession int
+	MaxQoS2InflightPerSession  int
+}
+
+// DefaultLimits returns the production default hard caps.
+func DefaultLimits() Limits {
+	return Limits{
+		MaxSessions:                DefaultMaxSessions,
+		MaxRetainedMessages:        DefaultMaxRetainedMessages,
+		MaxRetainedBytes:           DefaultMaxRetainedBytes,
+		MaxSubscriptionsPerSession: DefaultMaxSubscriptionsPer,
+		MaxQoS2InflightPerSession:  DefaultMaxQoS2InflightPer,
+	}
+}
+
+func (l Limits) normalized() Limits {
+	def := DefaultLimits()
+	if l.MaxSessions <= 0 {
+		l.MaxSessions = def.MaxSessions
+	}
+	if l.MaxRetainedMessages <= 0 {
+		l.MaxRetainedMessages = def.MaxRetainedMessages
+	}
+	if l.MaxRetainedBytes <= 0 {
+		l.MaxRetainedBytes = def.MaxRetainedBytes
+	}
+	if l.MaxSubscriptionsPerSession <= 0 {
+		l.MaxSubscriptionsPerSession = def.MaxSubscriptionsPerSession
+	}
+	if l.MaxQoS2InflightPerSession <= 0 {
+		l.MaxQoS2InflightPerSession = def.MaxQoS2InflightPerSession
+	}
+	return l
+}
+
+var (
+	ErrInvalidCommand              = errors.New("clustermqtt: invalid command")
+	ErrTrailingBytes               = errors.New("clustermqtt: trailing bytes after wire payload")
+	ErrSessionNotFound             = errors.New("clustermqtt: session not found")
+	ErrMaxSessionsExceeded         = errors.New("clustermqtt: max sessions limit exceeded")
+	ErrMaxRetainedMessagesExceeded = errors.New("clustermqtt: max retained messages limit exceeded")
+	ErrMaxRetainedBytesExceeded    = errors.New("clustermqtt: max retained bytes limit exceeded")
+	ErrMaxSubscriptionsExceeded    = errors.New("clustermqtt: max subscriptions per session exceeded")
+	ErrMaxQoS2InflightExceeded     = errors.New("clustermqtt: max QoS 2 inflight per session exceeded")
+	ErrSnapshotTooLarge            = errors.New("clustermqtt: snapshot exceeds size limit")
+	ErrUnsupportedSnapshotVersion  = errors.New("clustermqtt: unsupported snapshot version")
+)
+
+// WillRecord holds a session's Last Will and Testament message.
+type WillRecord struct {
+	Topic            string
+	Payload          []byte
+	QoS              byte
+	Retain           bool
+	DelayIntervalSec uint32
+	PayloadFormat    byte
+	HasPayloadFormat bool
+	ContentType      string
+	ResponseTopic    string
+	CorrelationData  []byte
+}
+
+func cloneWill(w *WillRecord) *WillRecord {
+	if w == nil {
+		return nil
+	}
+	cp := *w
+	if w.Payload != nil {
+		cp.Payload = append([]byte(nil), w.Payload...)
+	}
+	if w.CorrelationData != nil {
+		cp.CorrelationData = append([]byte(nil), w.CorrelationData...)
+	}
+	return &cp
+}
+
+func willToWire(w *WillRecord) *willWire {
+	if w == nil {
+		return nil
+	}
+	return &willWire{
+		Topic:            w.Topic,
+		Payload:          append([]byte(nil), w.Payload...),
+		QoS:              w.QoS,
+		Retain:           w.Retain,
+		DelayIntervalSec: w.DelayIntervalSec,
+		PayloadFormat:    w.PayloadFormat,
+		HasPayloadFormat: w.HasPayloadFormat,
+		ContentType:      w.ContentType,
+		ResponseTopic:    w.ResponseTopic,
+		CorrelationData:  append([]byte(nil), w.CorrelationData...),
+	}
+}
+
+func willFromWire(w *willWire) *WillRecord {
+	if w == nil {
+		return nil
+	}
+	return &WillRecord{
+		Topic:            w.Topic,
+		Payload:          append([]byte(nil), w.Payload...),
+		QoS:              w.QoS,
+		Retain:           w.Retain,
+		DelayIntervalSec: w.DelayIntervalSec,
+		PayloadFormat:    w.PayloadFormat,
+		HasPayloadFormat: w.HasPayloadFormat,
+		ContentType:      w.ContentType,
+		ResponseTopic:    w.ResponseTopic,
+		CorrelationData:  append([]byte(nil), w.CorrelationData...),
+	}
+}
+
+// SubscriptionRecord stores one MQTT subscription belonging to a session.
+type SubscriptionRecord struct {
+	Filter            string
+	QoS               byte
+	NoLocal           bool
+	RetainAsPublished bool
+	RetainHandling    byte
+	SubID             uint32
+}
+
+func subToWire(s SubscriptionRecord) subscriptionWire {
+	return subscriptionWire{
+		Filter:            s.Filter,
+		QoS:               s.QoS,
+		NoLocal:           s.NoLocal,
+		RetainAsPublished: s.RetainAsPublished,
+		RetainHandling:    s.RetainHandling,
+		SubID:             s.SubID,
+	}
+}
+
+func subFromWire(w subscriptionWire) SubscriptionRecord {
+	return SubscriptionRecord{
+		Filter:            w.Filter,
+		QoS:               w.QoS,
+		NoLocal:           w.NoLocal,
+		RetainAsPublished: w.RetainAsPublished,
+		RetainHandling:    w.RetainHandling,
+		SubID:             w.SubID,
+	}
+}
+
+// SessionRecord is the immutable replicated state of one MQTT client session.
+type SessionRecord struct {
+	ClientID         string
+	OwnerNodeID      uint64
+	Epoch            uint64
+	CleanSession     bool
+	Connected        bool
+	SessionExpiryNS  int64
+	DisconnectedAtNS int64
+	Will             *WillRecord
+	Subscriptions    map[string]SubscriptionRecord
+	QoS2InboundPIDs  map[uint16]struct{}
+	UpdatedAtNS      int64
+}
+
+// RetainedRecord is the immutable replicated state of one retained MQTT message.
+type RetainedRecord struct {
+	Topic            string
+	Payload          []byte
+	QoS              byte
+	ExpiresAtNS      int64
+	PayloadFormat    byte
+	HasPayloadFormat bool
+	ContentType      string
+	ResponseTopic    string
+	CorrelationData  []byte
+	UpdatedAtNS      int64
+}
+
+func cloneRetained(r *RetainedRecord) *RetainedRecord {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	if r.Payload != nil {
+		cp.Payload = append([]byte(nil), r.Payload...)
+	}
+	if r.CorrelationData != nil {
+		cp.CorrelationData = append([]byte(nil), r.CorrelationData...)
+	}
+	return &cp
+}
+
+// retainedRecordBytes returns the deterministic byte footprint accounted against MaxRetainedBytes.
+func retainedRecordBytes(r *RetainedRecord) int64 {
+	if r == nil {
+		return 0
+	}
+	return int64(len(r.Topic) + len(r.Payload) + len(r.ContentType) + len(r.ResponseTopic) + len(r.CorrelationData))
+}
+
+// ClaimSessionCmd claims or takes over an MQTT client session on OwnerNodeID.
+type ClaimSessionCmd struct {
+	ClientID        string
+	OwnerNodeID     uint64
+	CleanSession    bool
+	SessionExpiryNS int64
+	Will            *WillRecord
+	NowUnixNS       int64
+}
+
+// DisconnectSessionCmd disconnects a session if its epoch matches Epoch.
+type DisconnectSessionCmd struct {
+	ClientID                 string
+	Epoch                    uint64
+	NowUnixNS                int64
+	ClearWill                bool
+	HasSessionExpiryOverride bool
+	SessionExpiryNS          int64
+}
+
+// SetSubscriptionCmd inserts or updates a subscription on a session.
+type SetSubscriptionCmd struct {
+	ClientID     string
+	Epoch        uint64
+	Subscription SubscriptionRecord
+	NowUnixNS    int64
+}
+
+// RemoveSubscriptionCmd removes a subscription filter from a session.
+type RemoveSubscriptionCmd struct {
+	ClientID  string
+	Epoch     uint64
+	Filter    string
+	NowUnixNS int64
+}
+
+// QoS2InboundCmd records or releases an inbound QoS 2 packet ID for a session.
+type QoS2InboundCmd struct {
+	ClientID  string
+	Epoch     uint64
+	PacketID  uint16
+	NowUnixNS int64
+}
+
+// SetRetainedCmd sets or deletes (when len(Payload) == 0) a retained message.
+type SetRetainedCmd struct {
+	Topic            string
+	Payload          []byte
+	QoS              byte
+	ExpiresAtNS      int64
+	PayloadFormat    byte
+	HasPayloadFormat bool
+	ContentType      string
+	ResponseTopic    string
+	CorrelationData  []byte
+	NowUnixNS        int64
+}
+
+// ExpireCmd deterministically evicts expired retained messages and expired disconnected sessions.
+type ExpireCmd struct {
+	NowUnixNS int64
+}
+
+// Command is a single Raft-replicated MQTT state machine mutation.
+type Command struct {
+	Op                 Op
+	ClaimSession       *ClaimSessionCmd
+	DisconnectSession  *DisconnectSessionCmd
+	SetSubscription    *SetSubscriptionCmd
+	RemoveSubscription *RemoveSubscriptionCmd
+	RecordQoS2Inbound  *QoS2InboundCmd
+	ReleaseQoS2Inbound *QoS2InboundCmd
+	SetRetained        *SetRetainedCmd
+	Expire             *ExpireCmd
+}
+
+// Reply is the encoded result returned by Machine.Apply.
+type Reply struct {
+	Epoch           uint64
+	Error           string
+	SessionEpoch    uint64
+	PrevOwnerNodeID uint64
+	PrevEpoch       uint64
+	PrevConnected   bool
+	SessionPresent  bool
+	Fenced          bool
+	Duplicate       bool
+	ExpiredSessions uint32
+	ExpiredRetained uint32
+}
+
+// ChangeKind classifies committed state changes delivered to Machine's onChange callback.
+type ChangeKind uint8
+
+const (
+	ChangeSessionClaimed ChangeKind = iota + 1
+	ChangeSessionDisconnected
+	ChangeSubscriptionSet
+	ChangeSubscriptionRemoved
+	ChangeQoS2Recorded
+	ChangeQoS2Released
+	ChangeRetainedSet
+	ChangeRetainedDeleted
+	ChangeExpired
+	ChangeRestore
+)
+
+// ChangeEvent describes a committed mutation or snapshot restore on Machine.
+type ChangeEvent struct {
+	Kind           ChangeKind
+	Epoch          uint64
+	ClientID       string
+	Topic          string
+	Retained       *RetainedRecord
+	ExpiredTopics  []string
+	ExpiredClients []string
+}
+
+func encodeWire(m msgp.Marshaler) ([]byte, error) {
+	return m.MarshalMsg(nil)
+}
+
+func decodeWire(raw []byte, m msgp.Unmarshaler) error {
+	rest, err := m.UnmarshalMsg(raw)
+	if err != nil {
+		return err
+	}
+	if len(rest) != 0 {
+		return ErrTrailingBytes
+	}
+	return nil
+}
+
+// EncodeCommand serializes a Command using bounded msgp wire format.
+func EncodeCommand(cmd Command) ([]byte, error) {
+	w := commandWire{Op: uint8(cmd.Op)}
+	switch cmd.Op {
+	case OpClaimSession:
+		if cmd.ClaimSession == nil {
+			return nil, fmt.Errorf("%w: missing ClaimSession payload", ErrInvalidCommand)
+		}
+		c := cmd.ClaimSession
+		w.ClaimSession = &claimSessionWire{
+			ClientID:        c.ClientID,
+			OwnerNodeID:     c.OwnerNodeID,
+			CleanSession:    c.CleanSession,
+			SessionExpiryNS: c.SessionExpiryNS,
+			Will:            willToWire(c.Will),
+			NowUnixNS:       c.NowUnixNS,
+		}
+	case OpDisconnectSession:
+		if cmd.DisconnectSession == nil {
+			return nil, fmt.Errorf("%w: missing DisconnectSession payload", ErrInvalidCommand)
+		}
+		d := cmd.DisconnectSession
+		w.DisconnectSession = &disconnectSessionWire{
+			ClientID:                 d.ClientID,
+			Epoch:                    d.Epoch,
+			NowUnixNS:                d.NowUnixNS,
+			ClearWill:                d.ClearWill,
+			HasSessionExpiryOverride: d.HasSessionExpiryOverride,
+			SessionExpiryNS:          d.SessionExpiryNS,
+		}
+	case OpSetSubscription:
+		if cmd.SetSubscription == nil {
+			return nil, fmt.Errorf("%w: missing SetSubscription payload", ErrInvalidCommand)
+		}
+		s := cmd.SetSubscription
+		w.SetSubscription = &setSubscriptionWire{
+			ClientID:     s.ClientID,
+			Epoch:        s.Epoch,
+			Subscription: subToWire(s.Subscription),
+			NowUnixNS:    s.NowUnixNS,
+		}
+	case OpRemoveSubscription:
+		if cmd.RemoveSubscription == nil {
+			return nil, fmt.Errorf("%w: missing RemoveSubscription payload", ErrInvalidCommand)
+		}
+		r := cmd.RemoveSubscription
+		w.RemoveSubscription = &removeSubscriptionWire{
+			ClientID:  r.ClientID,
+			Epoch:     r.Epoch,
+			Filter:    r.Filter,
+			NowUnixNS: r.NowUnixNS,
+		}
+	case OpRecordQoS2Inbound:
+		if cmd.RecordQoS2Inbound == nil {
+			return nil, fmt.Errorf("%w: missing RecordQoS2Inbound payload", ErrInvalidCommand)
+		}
+		q := cmd.RecordQoS2Inbound
+		w.RecordQoS2Inbound = &qos2InboundWire{
+			ClientID:  q.ClientID,
+			Epoch:     q.Epoch,
+			PacketID:  q.PacketID,
+			NowUnixNS: q.NowUnixNS,
+		}
+	case OpReleaseQoS2Inbound:
+		if cmd.ReleaseQoS2Inbound == nil {
+			return nil, fmt.Errorf("%w: missing ReleaseQoS2Inbound payload", ErrInvalidCommand)
+		}
+		q := cmd.ReleaseQoS2Inbound
+		w.ReleaseQoS2Inbound = &qos2InboundWire{
+			ClientID:  q.ClientID,
+			Epoch:     q.Epoch,
+			PacketID:  q.PacketID,
+			NowUnixNS: q.NowUnixNS,
+		}
+	case OpSetRetained:
+		if cmd.SetRetained == nil {
+			return nil, fmt.Errorf("%w: missing SetRetained payload", ErrInvalidCommand)
+		}
+		r := cmd.SetRetained
+		w.SetRetained = &setRetainedWire{
+			Topic:            r.Topic,
+			Payload:          r.Payload,
+			QoS:              r.QoS,
+			ExpiresAtNS:      r.ExpiresAtNS,
+			PayloadFormat:    r.PayloadFormat,
+			HasPayloadFormat: r.HasPayloadFormat,
+			ContentType:      r.ContentType,
+			ResponseTopic:    r.ResponseTopic,
+			CorrelationData:  r.CorrelationData,
+			NowUnixNS:        r.NowUnixNS,
+		}
+	case OpExpire:
+		if cmd.Expire == nil {
+			return nil, fmt.Errorf("%w: missing Expire payload", ErrInvalidCommand)
+		}
+		w.Expire = &expireWire{NowUnixNS: cmd.Expire.NowUnixNS}
+	default:
+		return nil, fmt.Errorf("%w: unknown op %d", ErrInvalidCommand, cmd.Op)
+	}
+	raw, err := encodeWire(&w)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > MaxCommandBytes {
+		return nil, fmt.Errorf("%w: command size %d exceeds limit %d", ErrInvalidCommand, len(raw), MaxCommandBytes)
+	}
+	return raw, nil
+}
+
+// DecodeCommand deserializes a bounded msgp Command.
+func DecodeCommand(raw []byte) (Command, error) {
+	if len(raw) == 0 || len(raw) > MaxCommandBytes {
+		return Command{}, fmt.Errorf("%w: invalid command length %d", ErrInvalidCommand, len(raw))
+	}
+	var w commandWire
+	if err := decodeWire(raw, &w); err != nil {
+		return Command{}, fmt.Errorf("%w: %v", ErrInvalidCommand, err)
+	}
+	cmd := Command{Op: Op(w.Op)}
+	switch cmd.Op {
+	case OpClaimSession:
+		if w.ClaimSession == nil {
+			return Command{}, fmt.Errorf("%w: missing ClaimSession payload", ErrInvalidCommand)
+		}
+		c := w.ClaimSession
+		cmd.ClaimSession = &ClaimSessionCmd{
+			ClientID:        c.ClientID,
+			OwnerNodeID:     c.OwnerNodeID,
+			CleanSession:    c.CleanSession,
+			SessionExpiryNS: c.SessionExpiryNS,
+			Will:            willFromWire(c.Will),
+			NowUnixNS:       c.NowUnixNS,
+		}
+	case OpDisconnectSession:
+		if w.DisconnectSession == nil {
+			return Command{}, fmt.Errorf("%w: missing DisconnectSession payload", ErrInvalidCommand)
+		}
+		d := w.DisconnectSession
+		cmd.DisconnectSession = &DisconnectSessionCmd{
+			ClientID:                 d.ClientID,
+			Epoch:                    d.Epoch,
+			NowUnixNS:                d.NowUnixNS,
+			ClearWill:                d.ClearWill,
+			HasSessionExpiryOverride: d.HasSessionExpiryOverride,
+			SessionExpiryNS:          d.SessionExpiryNS,
+		}
+	case OpSetSubscription:
+		if w.SetSubscription == nil {
+			return Command{}, fmt.Errorf("%w: missing SetSubscription payload", ErrInvalidCommand)
+		}
+		s := w.SetSubscription
+		cmd.SetSubscription = &SetSubscriptionCmd{
+			ClientID:     s.ClientID,
+			Epoch:        s.Epoch,
+			Subscription: subFromWire(s.Subscription),
+			NowUnixNS:    s.NowUnixNS,
+		}
+	case OpRemoveSubscription:
+		if w.RemoveSubscription == nil {
+			return Command{}, fmt.Errorf("%w: missing RemoveSubscription payload", ErrInvalidCommand)
+		}
+		r := w.RemoveSubscription
+		cmd.RemoveSubscription = &RemoveSubscriptionCmd{
+			ClientID:  r.ClientID,
+			Epoch:     r.Epoch,
+			Filter:    r.Filter,
+			NowUnixNS: r.NowUnixNS,
+		}
+	case OpRecordQoS2Inbound:
+		if w.RecordQoS2Inbound == nil {
+			return Command{}, fmt.Errorf("%w: missing RecordQoS2Inbound payload", ErrInvalidCommand)
+		}
+		q := w.RecordQoS2Inbound
+		cmd.RecordQoS2Inbound = &QoS2InboundCmd{
+			ClientID:  q.ClientID,
+			Epoch:     q.Epoch,
+			PacketID:  q.PacketID,
+			NowUnixNS: q.NowUnixNS,
+		}
+	case OpReleaseQoS2Inbound:
+		if w.ReleaseQoS2Inbound == nil {
+			return Command{}, fmt.Errorf("%w: missing ReleaseQoS2Inbound payload", ErrInvalidCommand)
+		}
+		q := w.ReleaseQoS2Inbound
+		cmd.ReleaseQoS2Inbound = &QoS2InboundCmd{
+			ClientID:  q.ClientID,
+			Epoch:     q.Epoch,
+			PacketID:  q.PacketID,
+			NowUnixNS: q.NowUnixNS,
+		}
+	case OpSetRetained:
+		if w.SetRetained == nil {
+			return Command{}, fmt.Errorf("%w: missing SetRetained payload", ErrInvalidCommand)
+		}
+		r := w.SetRetained
+		cmd.SetRetained = &SetRetainedCmd{
+			Topic:            r.Topic,
+			Payload:          r.Payload,
+			QoS:              r.QoS,
+			ExpiresAtNS:      r.ExpiresAtNS,
+			PayloadFormat:    r.PayloadFormat,
+			HasPayloadFormat: r.HasPayloadFormat,
+			ContentType:      r.ContentType,
+			ResponseTopic:    r.ResponseTopic,
+			CorrelationData:  r.CorrelationData,
+			NowUnixNS:        r.NowUnixNS,
+		}
+	case OpExpire:
+		if w.Expire == nil {
+			return Command{}, fmt.Errorf("%w: missing Expire payload", ErrInvalidCommand)
+		}
+		cmd.Expire = &ExpireCmd{NowUnixNS: w.Expire.NowUnixNS}
+	default:
+		return Command{}, fmt.Errorf("%w: unknown op %d", ErrInvalidCommand, cmd.Op)
+	}
+	return cmd, nil
+}
+
+// EncodeReply serializes a Reply to bounded msgp wire format.
+func EncodeReply(r Reply) []byte {
+	w := replyWire{
+		Epoch:           r.Epoch,
+		Error:           r.Error,
+		SessionEpoch:    r.SessionEpoch,
+		PrevOwnerNodeID: r.PrevOwnerNodeID,
+		PrevEpoch:       r.PrevEpoch,
+		PrevConnected:   r.PrevConnected,
+		SessionPresent:  r.SessionPresent,
+		Fenced:          r.Fenced,
+		Duplicate:       r.Duplicate,
+		ExpiredSessions: r.ExpiredSessions,
+		ExpiredRetained: r.ExpiredRetained,
+	}
+	raw, err := encodeWire(&w)
+	if err != nil {
+		// replyWire only holds primitives and a string; MarshalMsg cannot fail.
+		panic(fmt.Sprintf("clustermqtt: encode reply: %v", err))
+	}
+	return raw
+}
+
+// DecodeReply deserializes a Reply from msgp wire format.
+func DecodeReply(raw []byte) (Reply, error) {
+	var w replyWire
+	if err := decodeWire(raw, &w); err != nil {
+		return Reply{}, err
+	}
+	return Reply{
+		Epoch:           w.Epoch,
+		Error:           w.Error,
+		SessionEpoch:    w.SessionEpoch,
+		PrevOwnerNodeID: w.PrevOwnerNodeID,
+		PrevEpoch:       w.PrevEpoch,
+		PrevConnected:   w.PrevConnected,
+		SessionPresent:  w.SessionPresent,
+		Fenced:          w.Fenced,
+		Duplicate:       w.Duplicate,
+		ExpiredSessions: w.ExpiredSessions,
+		ExpiredRetained: w.ExpiredRetained,
+	}, nil
+}
