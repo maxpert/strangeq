@@ -2,6 +2,7 @@ package mqtt
 
 import (
 	"bufio"
+	"bytes"
 	"net"
 	"sync"
 	"testing"
@@ -12,6 +13,48 @@ import (
 	"github.com/maxpert/amqp-go/server"
 	"github.com/stretchr/testify/require"
 )
+
+func TestAppendBareMQTT5PubAckMatchesCodec(t *testing.T) {
+	var wire, expected []byte
+	for i, reason := range []byte{ReasonSuccess, ReasonNotAuthorized, ReasonUnspecifiedError} {
+		id := uint16(257 + i)
+		wire = appendBareMQTT5PubAck(wire, id, reason)
+		packet, err := EncodePacket(&PubAckPacket{PacketID: id, ReasonCode: reason}, ProtocolMQTT50)
+		require.NoError(t, err)
+		expected = append(expected, packet...)
+	}
+	require.Equal(t, expected, wire)
+}
+
+func TestReadBufferedQoS1PreservesPacketBoundaries(t *testing.T) {
+	packet := &PublishPacket{Topic: "jobs", QoS: 1, PacketID: 3, Payload: []byte("body")}
+	publish, err := EncodePacket(packet, ProtocolMQTT50)
+	require.NoError(t, err)
+	ping, err := EncodePacket(&PingReqPacket{}, ProtocolMQTT50)
+	require.NoError(t, err)
+	wire := append(publish, ping...)
+	reader := bufio.NewReader(bytes.NewReader(wire))
+	_, err = reader.Peek(len(wire))
+	require.NoError(t, err)
+	sess := &clientSession{reader: reader, protocolLevel: ProtocolMQTT50}
+	srv := NewServer(Config{})
+
+	result, buffered := srv.readBufferedQoS1(sess, len(publish)-1)
+	require.True(t, buffered && result.barrier)
+	require.Equal(t, len(wire), reader.Buffered())
+
+	result, buffered = srv.readBufferedQoS1(sess, len(publish))
+	require.True(t, buffered)
+	require.NoError(t, result.err)
+	require.Equal(t, len(publish), result.packetBytes)
+	require.Equal(t, packet, result.packet)
+
+	result, buffered = srv.readBufferedQoS1(sess, len(publish))
+	require.True(t, buffered && result.barrier)
+	next, err := ReadPacket(reader, ProtocolMQTT50, DefaultMaxPacketSize)
+	require.NoError(t, err)
+	require.IsType(t, &PingReqPacket{}, next)
+}
 
 func TestBufferedQoS1PublishesWaitForDurabilityAndKeepPacketOrder(t *testing.T) {
 	node, err := cluster.OpenLocal(cluster.Config{

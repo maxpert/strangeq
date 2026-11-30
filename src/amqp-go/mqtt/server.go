@@ -1890,8 +1890,8 @@ func (s *Server) routeWithPublishBatch(topic string, payload []byte, pubQoS byte
 				continue
 			}
 			err := s.enqueueDurablePublish(target.ClientID, target.QueueGeneration, OfflineMessage{
-				Topic: topic, Payload: append([]byte(nil), payload...), QoS: qos,
-				Properties: props.Clone(), ExpiresAtUnixNS: expiresAt,
+				Topic: topic, Payload: payload, QoS: qos,
+				Properties: props, ExpiresAtUnixNS: expiresAt,
 			}, nil, batch)
 			if err != nil {
 				return delivered, err
@@ -2088,8 +2088,8 @@ func (s *Server) deliverMatchedToSessionWithBatch(sess *clientSession, topic str
 			expiresAt = s.cfg.Now().UnixNano() + int64(*props.MessageExpiryInterval)*int64(time.Second)
 		}
 		err := s.enqueueDurablePublish(sess.clientID, sess.queueGeneration, OfflineMessage{
-			Topic: topic, Payload: append([]byte(nil), payload...), QoS: qos, Retain: retain,
-			Properties: props.Clone(), ExpiresAtUnixNS: expiresAt,
+			Topic: topic, Payload: payload, QoS: qos, Retain: retain,
+			Properties: props, ExpiresAtUnixNS: expiresAt,
 		}, sess, batch)
 		if err != nil {
 			return 0, fmt.Errorf("mqtt: persist live QoS 1 delivery: %w", err)

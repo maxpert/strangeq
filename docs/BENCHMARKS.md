@@ -427,6 +427,21 @@ ordering gaps. Including warmup and drain, the unrestricted run averaged
 delivery latency in that run was 8.8 ms, compared with 1,069 ms for RabbitMQ.
 [Pipelined samples](benchmarks/mqtt-2026-11-30/persistent-pipelined.jsonl).
 
+After reducing the size of the MQTT queue records and removing packet copies
+and reader handoffs from the publish path, a follow-up used the same broker
+settings with a 15-second measurement window.
+
+| Profile | StrangeQ deliveries/s | RabbitMQ classic deliveries/s | Peak RSS StrangeQ / RabbitMQ (MiB) |
+|---|---:|---:|---:|
+| Four publishers, offered 24,000/s | 23,966 | 23,085 | 52 / 271 |
+| One publisher, unrestricted offer | 17,551 | 20,947 | 41 / 281 |
+
+Both brokers drained every message ID without duplicates or ordering gaps.
+With four publishers, including warmup and drain, StrangeQ averaged 23,978
+msg/s and RabbitMQ averaged 23,480 msg/s. The p99 delivery latency was 86 ms
+and 616 ms, respectively.
+[Follow-up samples](benchmarks/mqtt-2026-11-30/persistent-pipelined-compact.jsonl).
+
 An eMQTT-Bench repeat used four synchronous publishers offering 4,000
 messages/s. StrangeQ delivered 3,316/s over TCP and 3,470/s over WebSocket.
 RabbitMQ classic delivered about 4,000/s over each transport.
@@ -436,7 +451,10 @@ A repeat process-kill probe recovered 100 accepted offline payloads and
 eight online payloads awaiting subscriber acknowledgments on both brokers.
 StrangeQ replayed the eight online messages with their original packet IDs
 and `DUP=1`. RabbitMQ replayed them with `DUP=1` and different packet IDs.
-[Process-kill samples](benchmarks/mqtt-2026-11-30/recovery-repeat.jsonl).
+The compact-record build also recovered all 100 offline messages and all
+eight unacknowledged online messages with their original packet IDs.
+[Process-kill samples](benchmarks/mqtt-2026-11-30/recovery-repeat.jsonl) ·
+[Compact-record recovery samples](benchmarks/mqtt-2026-11-30/persistent-pipelined-compact-recovery.jsonl).
 
 #### Three-voter StrangeQ check
 

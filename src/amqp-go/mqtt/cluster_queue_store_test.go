@@ -2,6 +2,7 @@ package mqtt
 
 import (
 	"context"
+	"encoding/json"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,6 +15,29 @@ import (
 	"github.com/maxpert/amqp-go/server"
 	"github.com/stretchr/testify/require"
 )
+
+func TestOfflineMessageJSONPreservesStoredFields(t *testing.T) {
+	message := OfflineMessage{Topic: "jobs", Payload: []byte("body"), QoS: 1}
+	wire, err := json.Marshal(message)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"Topic":"jobs","Payload":"Ym9keQ==","QoS":1}`, string(wire))
+
+	var decoded OfflineMessage
+	require.NoError(t, json.Unmarshal([]byte(`{
+		"Topic":"jobs","Payload":"Ym9keQ==","QoS":1,"Retain":false,
+		"Properties":{"ContentType":"","UserProperties":null},"ExpiresAtUnixNS":0
+	}`), &decoded))
+	require.Equal(t, message, decoded)
+
+	message.Retain = true
+	message.Properties.ContentType = "text/plain"
+	message.ExpiresAtUnixNS = 123
+	wire, err = json.Marshal(message)
+	require.NoError(t, err)
+	decoded = OfflineMessage{}
+	require.NoError(t, json.Unmarshal(wire, &decoded))
+	require.Equal(t, message, decoded)
+}
 
 type countingQueueSubmitter struct {
 	node    *cluster.Node

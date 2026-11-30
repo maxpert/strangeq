@@ -33,8 +33,8 @@ type mqttIngressResult struct {
 }
 
 // mqttIngressReader is started only after a publish has staged durable work.
-// It remains the sole network reader for the rest of the connection, but is
-// request driven so it never reads past the packet the read loop asked for.
+// It owns the buffered reader for each outstanding request so the read loop
+// can wait for either the next packet or a durable outcome.
 type mqttIngressReader struct {
 	requests chan mqttIngressRequest
 	results  chan mqttIngressResult
@@ -171,6 +171,10 @@ func (s *Server) enqueueDurablePublish(clientID string, generation uint64, msg O
 		}
 		return err
 	}
+	// Custom stores can retain the message after returning. Staged publishes
+	// already own the encoded body created synchronously by submitOffline.
+	msg.Payload = append([]byte(nil), msg.Payload...)
+	msg.Properties = msg.Properties.Clone()
 	err := s.cfg.PersistentStore.EnqueueOffline(ctx, clientID, generation, msg)
 	if err == nil && target != nil {
 		s.scheduleCommittedOfflineRefill(target)
@@ -201,6 +205,36 @@ func bufferedPacket(reader *bufio.Reader, header, optionalFlags byte) bool {
 	return err == nil && n >= 1+width+int(remaining)
 }
 
+// The ingress reader touches the buffer only while a request is outstanding.
+// Decode complete buffered packets on the connection goroutine so a burst
+// needs a handoff only when it crosses a socket read.
+func (s *Server) readBufferedQoS1(sess *clientSession, room int) (mqttIngressResult, bool) {
+	if sess.ingress != nil && sess.ingress.pending {
+		return mqttIngressResult{}, false
+	}
+	n := sess.reader.Buffered()
+	if n == 0 {
+		return mqttIngressResult{}, false
+	}
+	wire, _ := sess.reader.Peek(min(n, 5))
+	if !batchableQoS1Header(wire[0]) {
+		return mqttIngressResult{barrier: true}, true
+	}
+	remaining, width, err := DecodeVarint(wire[1:])
+	if err != nil {
+		return mqttIngressResult{}, false
+	}
+	size := 1 + width + int(remaining)
+	if size > room {
+		return mqttIngressResult{barrier: true}, true
+	}
+	if n < size {
+		return mqttIngressResult{}, false
+	}
+	packet, err := ReadPacket(sess.reader, sess.protocolLevel, s.cfg.MaxPacketSize)
+	return mqttIngressResult{packet: packet, packetBytes: size, err: err}, true
+}
+
 func (s *Server) handlePublishPacket(sess *clientSession, first *PublishPacket) bool {
 	if sess.protocolLevel != ProtocolMQTT50 || first.QoS != 1 || first.Retain {
 		return s.handlePublish(sess, first)
@@ -225,6 +259,8 @@ func (s *Server) handleBufferedPublishBatch(sess *clientSession, p *PublishPacke
 	}
 	var replies [mqttPublishBatchLimit]pubAck
 	var count int
+	var firstOutcome error
+	var haveFirstOutcome bool
 	// The first packet is already decoded before the durable path is known.
 	// Account its retained memory conservatively; every subsequent packet is
 	// checked by exact wire size before it is consumed.
@@ -248,39 +284,42 @@ func (s *Server) handleBufferedPublishBatch(sess *clientSession, p *PublishPacke
 			break
 		}
 
-		in := s.startIngressReader(sess)
-		if !requestIngress(sess, mqttIngressRequest{durableOnly: true, maxBytes: mqttPublishBatchBytesLimit - windowBytes}) {
-			return false
-		}
-		select {
-		case result := <-in.results:
-			in.pending = false
-			if result.err != nil {
+		room := mqttPublishBatchBytesLimit - windowBytes
+		result, buffered := s.readBufferedQoS1(sess, room)
+		if !buffered {
+			in := s.startIngressReader(sess)
+			if !requestIngress(sess, mqttIngressRequest{durableOnly: true, maxBytes: room}) {
 				return false
-			}
-			if result.barrier {
-				break
 			}
 			select {
+			case result = <-in.results:
+				in.pending = false
+			case err := <-batch.results[0]:
+				// Use the selected outcome in the ordered settlement below.
+				firstOutcome, haveFirstOutcome = err, true
 			case <-sess.done:
 				return false
-			default:
 			}
-			if s.fenceSuperseded(sess) {
-				return false
+			if haveFirstOutcome {
+				break
 			}
-			p = result.packet.(*PublishPacket)
-			windowBytes += result.packetBytes
-			continue
-		case err := <-batch.results[0]:
-			// Preserve the selected outcome for the ordered settlement loop below.
-			ready := make(chan error, 1)
-			ready <- err
-			batch.results[0] = ready
-		case <-sess.done:
+		}
+		if result.err != nil {
 			return false
 		}
-		break
+		if result.barrier {
+			break
+		}
+		select {
+		case <-sess.done:
+			return false
+		default:
+		}
+		if s.fenceSuperseded(sess) {
+			return false
+		}
+		p = result.packet.(*PublishPacket)
+		windowBytes += result.packetBytes
 	}
 
 	first := 0
@@ -289,21 +328,25 @@ func (s *Server) handleBufferedPublishBatch(sess *clientSession, p *PublishPacke
 	for _, reply := range replies[:count] {
 		for _, result := range batch.results[first:reply.through] {
 			var err error
-			select {
-			case err = <-result:
-			default:
-				// A subsequent queue write may be waiting for capacity.
-				// Return any earlier durable acknowledgments first.
-				if len(wire) != 0 {
-					if sess.writePackets(wire) != nil {
-						return false
-					}
-					wire = wire[:0]
-				}
+			if haveFirstOutcome {
+				err, haveFirstOutcome = firstOutcome, false
+			} else {
 				select {
 				case err = <-result:
-				case <-sess.done:
-					return false
+				default:
+					// A subsequent queue write may be waiting for capacity.
+					// Return any earlier durable acknowledgments first.
+					if len(wire) != 0 {
+						if sess.writePackets(wire) != nil {
+							return false
+						}
+						wire = wire[:0]
+					}
+					select {
+					case err = <-result:
+					case <-sess.done:
+						return false
+					}
 				}
 			}
 			if err != nil && reply.code == ReasonSuccess {
@@ -311,12 +354,7 @@ func (s *Server) handleBufferedPublishBatch(sess *clientSession, p *PublishPacke
 			}
 		}
 		first = reply.through
-		packet, err := EncodePacket(&PubAckPacket{PacketID: reply.packetID, ReasonCode: reply.code}, sess.protocolLevel)
-		if err != nil {
-			valid = false
-		} else {
-			wire = append(wire, packet...)
-		}
+		wire = appendBareMQTT5PubAck(wire, reply.packetID, reply.code)
 	}
 	if len(wire) != 0 && sess.writePackets(wire) != nil {
 		return false

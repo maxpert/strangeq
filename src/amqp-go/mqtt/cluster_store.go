@@ -62,9 +62,9 @@ type OfflineMessage struct {
 	Topic           string
 	Payload         []byte
 	QoS             byte
-	Retain          bool
-	Properties      Properties
-	ExpiresAtUnixNS int64
+	Retain          bool       `json:",omitempty"`
+	Properties      Properties `json:",omitzero"`
+	ExpiresAtUnixNS int64      `json:",omitempty"`
 }
 
 // OfflineQueueStore abstracts the durable clusterqueue / ClusterBroker backend
