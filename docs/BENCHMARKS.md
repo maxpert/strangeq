@@ -522,6 +522,36 @@ The JSON codec build repeated the same recovery result with all eight
 original packet IDs and `DUP=1`.
 [JSON codec recovery samples](benchmarks/mqtt-2026-11-30/persistent-json-codec-recovery.jsonl).
 
+#### MessagePack queue records
+
+The single-voter StrangeQ node used barrier durability and registered queue
+assignments. Each broker used the same four pinned CPUs and 2 GiB memory limit.
+TCP publishers used a window of 32 with verified random 1 KiB payloads, two
+seconds of warmup, and 12 seconds of measurement. Every run drained without
+missing, duplicate, or reordered messages.
+
+| Profile | Deliveries/s StrangeQ / RabbitMQ Classic | End-to-end msg/s StrangeQ / RabbitMQ Classic | Peak RSS MiB StrangeQ / RabbitMQ Classic |
+|---|---:|---:|---:|
+| One publisher, unrestricted offer | 21,832 / 21,058 | 21,700 / 22,143 | 37 / 267 |
+| One publisher, reverse-order repeat | 21,371 / 21,138 | 21,410 / 22,048 | 39 / 281 |
+| Four publishers, offered 28,000/s | 28,004 / 25,041 | 27,999 / 26,156 | 45 / 289 |
+
+End-to-end rates include warmup and drain. In the first one-publisher
+MessagePack run, the journal spent 9.28 of its 9.54 busy seconds syncing,
+with 16,437 syncs for 16,437 frames. The four-publisher JSON control delivered
+28,002 msg/s at 67 MiB peak RSS and 236 ms p99 latency. MessagePack reduced
+that p99 to 24 ms.
+
+[Verified payload samples with journal counters](benchmarks/mqtt-2026-11-30/persistent-pipelined-msgp-classic.jsonl).
+
+An io8c-to-io8d upgrade replayed 16 JSON records and 16 MessagePack records
+in order, and the io8c broker refused to reopen the upgraded directory.
+A process-kill probe recovered all 100 accepted offline messages and all
+eight unacknowledged online messages. The eight online replays retained their
+original packet IDs and had `DUP=1`.
+[Upgrade sample](benchmarks/mqtt-2026-11-30/persistent-msgp-upgrade.jsonl) ·
+[Process-kill samples](benchmarks/mqtt-2026-11-30/persistent-msgp-recovery.jsonl).
+
 #### Three-voter StrangeQ check
 
 Three native macOS processes shared one host and its CPU budget. All 35 Raft
