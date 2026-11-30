@@ -2,10 +2,13 @@ package mqtt
 
 import (
 	"bufio"
+	"cmp"
 	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -82,6 +85,7 @@ type clientSession struct {
 	clientID      string
 	username      string
 	keepAlive     uint16
+	connectedAt   time.Time
 	will          *willMessage
 
 	suppressWill atomic.Bool
@@ -218,6 +222,33 @@ func (c *clientSession) unsubscribeAll(trie *TopicTrie) {
 	}
 }
 
+// ClientView is a read-only snapshot of a connected MQTT client session.
+type ClientView struct {
+	ClientID      string
+	Username      string
+	ProtocolLevel byte
+	KeepAlive     uint16
+	RemoteAddr    string
+	ConnectedAt   time.Time
+	Subscriptions []string
+}
+
+// LiveMessage represents a live MQTT publish delivered to an ephemeral
+// in-process subscriber (e.g. HTTP SSE).
+type LiveMessage struct {
+	Topic           string
+	Payload         []byte
+	QoS             uint8
+	Retain          bool
+	TimestampUnixNS int64
+}
+
+type ephemeralSub struct {
+	id     uint64
+	filter string
+	ch     chan LiveMessage
+}
+
 // Server is a standalone MQTT 3.1.1 and 5.0 TCP/TLS broker server.
 type Server struct {
 	cfg      Config
@@ -232,6 +263,10 @@ type Server struct {
 	clients   map[string]*clientSession
 	conns     map[net.Conn]struct{}
 
+	ephMu   sync.RWMutex
+	ephSubs map[uint64]*ephemeralSub
+	ephSeq  atomic.Uint64
+
 	clientSeq atomic.Uint64
 	wg        sync.WaitGroup
 }
@@ -244,6 +279,7 @@ func NewServer(cfg Config) *Server {
 		retained: NewRetainedStore(),
 		clients:  make(map[string]*clientSession),
 		conns:    make(map[net.Conn]struct{}),
+		ephSubs:  make(map[uint64]*ephemeralSub),
 	}
 }
 
@@ -339,8 +375,23 @@ func (s *Server) Stop() error {
 		_ = conn.Close()
 	}
 
+	s.ephMu.Lock()
+	for id, sub := range s.ephSubs {
+		delete(s.ephSubs, id)
+		close(sub.ch)
+	}
+	s.ephMu.Unlock()
+
 	s.wg.Wait()
 	return err
+}
+
+// ServeConn serves a single pre-accepted connection (e.g. an upgraded
+// WebSocket net.Conn) using the broker's MQTT protocol loop.
+func (s *Server) ServeConn(conn net.Conn) {
+	s.wg.Add(1)
+	defer s.wg.Done()
+	s.handleConn(conn)
 }
 
 // Close is an alias for Stop.
@@ -375,6 +426,101 @@ func (s *Server) ClientCount() int {
 // Retained returns the broker's retained message store.
 func (s *Server) Retained() *RetainedStore {
 	return s.retained
+}
+
+// RetainedStore returns the broker's retained message store.
+func (s *Server) RetainedStore() *RetainedStore {
+	return s.retained
+}
+
+// ClientViews returns a deterministic snapshot of all currently connected MQTT
+// clients, sorted by ClientID.
+func (s *Server) ClientViews() []ClientView {
+	s.clientsMu.RLock()
+	out := make([]ClientView, 0, len(s.clients))
+	for _, c := range s.clients {
+		c.subMu.Lock()
+		subs := make([]string, 0, len(c.subscriptions))
+		for f := range c.subscriptions {
+			subs = append(subs, f)
+		}
+		c.subMu.Unlock()
+		slices.Sort(subs)
+
+		remote := ""
+		if c.conn != nil && c.conn.RemoteAddr() != nil {
+			remote = c.conn.RemoteAddr().String()
+		}
+		out = append(out, ClientView{
+			ClientID:      c.clientID,
+			Username:      c.username,
+			ProtocolLevel: c.protocolLevel,
+			KeepAlive:     c.keepAlive,
+			RemoteAddr:    remote,
+			ConnectedAt:   c.connectedAt,
+			Subscriptions: subs,
+		})
+	}
+	s.clientsMu.RUnlock()
+
+	slices.SortFunc(out, func(a, b ClientView) int {
+		return cmp.Compare(a.ClientID, b.ClientID)
+	})
+	return out
+}
+
+// PublishInternal publishes a message from an in-process producer (e.g. the
+// HTTP MQTT data plane or AMQP bridge) directly into the MQTT broker, updating
+// the retained store if retain is true and routing to all matching MQTT and
+// ephemeral subscribers. It returns the number of matched deliveries.
+func (s *Server) PublishInternal(topic string, payload []byte, qos uint8, retain bool) int {
+	if !IsValidTopicName(topic) || qos > 2 {
+		return 0
+	}
+	cp := append([]byte(nil), payload...)
+	s.applyRetain(topic, cp, qos, retain, Properties{})
+	return s.route(topic, cp, qos, Properties{})
+}
+
+// SubscribeEphemeral registers an in-process subscriber for live publishes
+// matching filter (e.g. for HTTP SSE streaming). It returns a receive-only
+// channel and an idempotent unsubscribe function that unregisters the
+// subscriber and closes the channel.
+func (s *Server) SubscribeEphemeral(filter string, bufSize int) (<-chan LiveMessage, func(), error) {
+	if !IsValidTopicFilter(filter) {
+		return nil, nil, fmt.Errorf("mqtt: invalid topic filter %q", filter)
+	}
+	if bufSize <= 0 {
+		bufSize = 64
+	}
+	id := s.ephSeq.Add(1)
+	sub := &ephemeralSub{
+		id:     id,
+		filter: filter,
+		ch:     make(chan LiveMessage, bufSize),
+	}
+
+	s.ephMu.Lock()
+	if s.closed.Load() {
+		s.ephMu.Unlock()
+		close(sub.ch)
+		return sub.ch, func() {}, nil
+	}
+	s.ephSubs[id] = sub
+	s.ephMu.Unlock()
+
+	var once sync.Once
+	cancel := func() {
+		once.Do(func() {
+			s.ephMu.Lock()
+			if cur, ok := s.ephSubs[id]; ok && cur == sub {
+				delete(s.ephSubs, id)
+				close(sub.ch)
+			}
+			s.ephMu.Unlock()
+		})
+	}
+	return sub.ch, cancel, nil
 }
 
 // Trie returns the broker's subscription topic trie.
@@ -477,6 +623,7 @@ func (s *Server) handleConn(conn net.Conn) {
 		clientID:        clientID,
 		username:        connectPkt.Username,
 		keepAlive:       connectPkt.KeepAlive,
+		connectedAt:     s.cfg.Now(),
 		subscriptions:   make(map[string]byte),
 		outbox:          make(chan *PublishPacket, defaultOutboxSize),
 		done:            make(chan struct{}),
@@ -796,33 +943,92 @@ func (s *Server) publishWill(sess *clientSession) {
 	s.route(w.Topic, w.Payload, w.QoS, w.Properties)
 }
 
-func (s *Server) route(topic string, payload []byte, pubQoS byte, props Properties) {
+func (s *Server) route(topic string, payload []byte, pubQoS byte, props Properties) int {
+	delivered := 0
 	matches := s.trie.Match(topic)
-	if len(matches) == 0 {
-		return
-	}
+	if len(matches) > 0 {
+		s.clientsMu.RLock()
+		targets := make([]struct {
+			sess *clientSession
+			qos  byte
+		}, 0, len(matches))
+		for _, m := range matches {
+			if c, ok := s.clients[m.ClientID]; ok {
+				targets = append(targets, struct {
+					sess *clientSession
+					qos  byte
+				}{sess: c, qos: min(pubQoS, m.QoS)})
+			}
+		}
+		s.clientsMu.RUnlock()
 
-	s.clientsMu.RLock()
-	targets := make([]struct {
-		sess *clientSession
-		qos  byte
-	}, 0, len(matches))
-	for _, m := range matches {
-		if c, ok := s.clients[m.ClientID]; ok {
-			targets = append(targets, struct {
-				sess *clientSession
-				qos  byte
-			}{sess: c, qos: min(pubQoS, m.QoS)})
+		for _, t := range targets {
+			if s.cfg.Authenticator != nil && !s.cfg.Authenticator.AuthorizeMQTT(t.sess.username, t.sess.clientID, "subscribe", topic, t.qos, false) {
+				continue
+			}
+			if err := s.deliverToSession(t.sess, topic, payload, t.qos, false, props); err == nil {
+				delivered++
+			}
 		}
 	}
-	s.clientsMu.RUnlock()
 
-	for _, t := range targets {
-		if s.cfg.Authenticator != nil && !s.cfg.Authenticator.AuthorizeMQTT(t.sess.username, t.sess.clientID, "subscribe", topic, t.qos, false) {
-			continue
+	s.ephMu.RLock()
+	if len(s.ephSubs) > 0 {
+		nowNS := s.cfg.Now().UnixNano()
+		for _, sub := range s.ephSubs {
+			if !matchTopicFilter(sub.filter, topic) {
+				continue
+			}
+			msg := LiveMessage{
+				Topic:           topic,
+				Payload:         append([]byte(nil), payload...),
+				QoS:             pubQoS,
+				TimestampUnixNS: nowNS,
+			}
+			select {
+			case sub.ch <- msg:
+				delivered++
+			default:
+				// Drop on slow ephemeral subscriber so broker routing never blocks.
+			}
 		}
-		_ = s.deliverToSession(t.sess, topic, payload, t.qos, false, props)
 	}
+	s.ephMu.RUnlock()
+
+	return delivered
+}
+
+// matchTopicFilter reports whether concrete MQTT topic matches filter according
+// to MQTT §4.7 (including '+', '#', empty levels, and '$'-prefix isolation).
+func matchTopicFilter(filter, topic string) bool {
+	if filter == "" || topic == "" {
+		return false
+	}
+	// MQTT §4.7.2: filters starting with '+' or '#' never match topics starting with '$'.
+	if topic[0] == '$' && (filter[0] == '+' || filter[0] == '#') {
+		return false
+	}
+	fLevels := strings.Split(filter, "/")
+	tLevels := strings.Split(topic, "/")
+
+	for i := 0; i < len(fLevels); i++ {
+		fl := fLevels[i]
+		if fl == "#" {
+			return true
+		}
+		if i >= len(tLevels) {
+			return false
+		}
+		if fl != "+" && fl != tLevels[i] {
+			return false
+		}
+	}
+	if len(tLevels) == len(fLevels) {
+		return true
+	}
+	// Trailing "/#" matches parent level (already handled when i == len(tLevels)
+	// and fLevels[i] == "#"). Check that case explicitly when loop ended early.
+	return false
 }
 
 func (s *Server) deliverToSession(sess *clientSession, topic string, payload []byte, qos byte, retain bool, props Properties) error {
