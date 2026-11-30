@@ -55,7 +55,7 @@ type OfflineMessage struct {
 	// DeliveryID names the current queue reservation. QueueMessageID is the
 	// stable durable identity retained across requeue, and Redelivered records
 	// whether the queue has exposed this message in an earlier reservation.
-	// None are part of the stored JSON body.
+	// None are part of the stored message body.
 	DeliveryID      uint64 `json:"-"`
 	QueueMessageID  uint64 `json:"-"`
 	Redelivered     bool   `json:"-"`

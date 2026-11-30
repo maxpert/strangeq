@@ -476,7 +476,7 @@ All runs drained without loss, duplicates, or reordering.
 
 #### Verified random payloads
 
-The faster offline-message codec keeps the existing JSON record format.
+This historical build used the optimized JSON offline-message codec.
 In the following comparison, each broker used the same four pinned CPUs
 and 2 GiB memory limit. StrangeQ used barrier durability and registered
 assignments. Each publisher used a window of 32 and the subscriber verified

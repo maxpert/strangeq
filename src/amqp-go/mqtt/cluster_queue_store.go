@@ -54,11 +54,11 @@ func (s *ClusterQueueStore) submitOffline(ctx context.Context, queueName string,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	body, err := marshalOfflineJSON(msg)
+	body, err := marshalOfflineMessage(&msg)
 	if err != nil {
 		return nil, err
 	}
-	p := &protocol.Message{Body: body, DeliveryMode: 2, ContentType: "application/vnd.strangeq.mqtt+json", Mandatory: true}
+	p := &protocol.Message{Body: body, DeliveryMode: 2, ContentType: offlineMsgpContentType, Mandatory: true}
 	if ttl > 0 {
 		millis := ttl.Milliseconds()
 		if millis < 1 {
@@ -136,9 +136,9 @@ func (s *ClusterQueueStore) drainWithReady(ctx context.Context, queueName string
 }
 
 func decodeOfflineClaim(claim server.ClaimedGetMessage) (OfflineMessage, error) {
-	var msg OfflineMessage
 	packet := claim.Message
-	if err := unmarshalOfflineJSON(packet.Body, &msg); err != nil {
+	msg, err := unmarshalOfflineMessage(packet.ContentType, packet.Body)
+	if err != nil {
 		return OfflineMessage{}, err
 	}
 	msg.DeliveryID = packet.DeliveryTag

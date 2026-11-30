@@ -131,11 +131,11 @@ type Config struct {
 }
 
 const (
-	ProtocolVersionBase                  = 172
-	ProtocolVersionAckAndClaim           = 173
-	ProtocolVersionAssignments           = 174
-	ProtocolVersionCompressedBodies      = 175
-	ProtocolVersionSmallCompressedBodies = 176
+	ProtocolVersionBase                  = 177
+	ProtocolVersionAckAndClaim           = 178
+	ProtocolVersionAssignments           = 179
+	ProtocolVersionCompressedBodies      = 180
+	ProtocolVersionSmallCompressedBodies = 181
 )
 
 // ValidateRaftProtocolBounds fences older replicas that could acknowledge
@@ -185,7 +185,7 @@ func deriveProtocolKey(baseKey []byte, version uint8) []byte {
 	if version >= ProtocolVersionBase {
 		// A previous binary can be configured to negotiate a future number.
 		// It must still fail authentication if it lacks this Raft epoch.
-		label = "StrangeQ peer protocol io8c"
+		label = "StrangeQ peer protocol io8d"
 	}
 	_, _ = scope.Write([]byte(label))
 	_, _ = scope.Write([]byte{version})

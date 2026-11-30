@@ -112,12 +112,6 @@ var (
 	ErrInvalidQoS               = errors.New("mqtt: invalid QoS level")
 )
 
-// UserProperty represents an MQTT 5.0 key-value UTF-8 string pair.
-type UserProperty struct {
-	Key   string
-	Value string
-}
-
 // Properties holds MQTT 5.0 packet properties.
 type Properties struct {
 	PayloadFormatIndicator *byte

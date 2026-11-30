@@ -426,7 +426,7 @@ management:
 #   peer_key_file: ./peer.key
 #   peer_ca_file: ""
 #   # Inclusive peer protocol compatibility window for controlled rolling
-#   # upgrades within the current Raft command epoch (172 or higher).
+#   # upgrades within the current Raft command epoch (177 or higher).
 #   # Leave both at 0 for strict current-version-only peers.
 #   min_peer_protocol_version: 0
 #   max_peer_protocol_version: 0

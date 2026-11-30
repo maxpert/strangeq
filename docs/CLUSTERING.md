@@ -280,10 +280,12 @@ upgrades. During an upgrade, set the inclusive
 brokers that need to accept both versions. A zero bound resolves to the
 broker's own protocol version. The configured range must include the running
 version. After the rollout, return both bounds to zero for strict matching.
-The current Raft command epoch requires peer protocol 172 or later. Upgrade
-all source-build peers from the previous epoch together. The broker opens
-existing io8b journals and advances their storage marker before writing new
-commands. Once opened, the data directory requires the new build.
+The current Raft command epoch requires peer protocol 177 or later. Stop
+all peers from the previous epoch before starting the new build. The broker opens
+existing io8b and io8c journals and advances their storage marker before accepting
+new writes. Once opened, the data directory requires the new build. New durable
+MQTT queue records use MessagePack with binary payloads. Existing JSON records
+remain readable and are delivered as subscribers drain their queues.
 
 Cluster administration is available through the management API and web UI.
 

@@ -55,6 +55,8 @@ advertised Maximum Packet Size is not used to cap outgoing packets.
 - Persistent shared QoS 2 deliveries can resume with their original packet
   identifier and handshake stage after the broker records the assignment.
   Routing before that point depends on the selected member's availability.
+- Durable MQTT queue records store payloads as binary in MessagePack.
+  Queues created by io8b and io8c can still deliver their existing JSON records.
 - See [clustered MQTT persistence](CLUSTERING.md#clustered-mqtt-persistence)
   for the rolling-upgrade, retry, and Will behavior.
 

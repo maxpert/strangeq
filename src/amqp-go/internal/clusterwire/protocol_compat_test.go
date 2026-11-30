@@ -346,7 +346,7 @@ func TestNormalizeProtocolVersionBounds(t *testing.T) {
 	}
 }
 
-func TestRaftEpochAuthenticationRejectsOldBinaryWithOverlappingNumber(t *testing.T) {
+func TestRaftEpochAuthenticationRejectsIO8CWithOverlappingNumber(t *testing.T) {
 	cfg := Config{
 		Listen: "127.0.0.1:0", ClusterID: testCluster, Token: token(7), AllowInsecure: true,
 		ProtocolVersion: ProtocolVersionBase,
@@ -366,7 +366,7 @@ func TestRaftEpochAuthenticationRejectsOldBinaryWithOverlappingNumber(t *testing
 		t.Fatal(err)
 	}
 	scope := hmac.New(sha256.New, secret)
-	_, _ = scope.Write([]byte("StrangeQ peer protocol"))
+	_, _ = scope.Write([]byte("StrangeQ peer protocol io8c"))
 	_, _ = scope.Write([]byte{ProtocolVersionBase})
 	prior.auth.keys[0] = scope.Sum(nil)
 

@@ -23,9 +23,10 @@ const (
 	journalProvisionedFile       = "journal-provisioned-v1"
 	deadLetterStorageModeSuffix  = "-dead-letter-v2"
 	// The snapshot representation is unchanged. The new epoch fences
-	// older binaries that cannot replay the added Raft commands.
-	formatEpochSuffix      = "-format-io8c"
-	priorFormatEpochSuffix = "-format-io8b"
+	// older binaries that cannot decode newly queued MQTT messages.
+	formatEpochSuffix      = "-format-io8d"
+	priorFormatEpochSuffix = "-format-io8c"
+	olderFormatEpochSuffix = "-format-io8b"
 )
 
 // ErrOlderDataDir is returned when a data directory was written by an older storage format.
@@ -35,7 +36,7 @@ var ErrOlderDataDir = errors.New("data directory was written by an older Strange
 var olderFormatMarkers = [...]string{"journal-identity-v1.json", "journal-small-body-identity-v1.json", "peer-activation-v1.json", "catalog-cache"}
 
 // refuseOlderFormat fails when dir holds an older build's identity, activation or catalog cache
-// file, or a storage mode that doesn't end in the current epoch. It only reads, so a refused
+// file, or a storage mode outside the supported epochs. It only reads, so a refused
 // directory is left exactly as it was.
 func refuseOlderFormat(dir string) error {
 	for _, name := range olderFormatMarkers {
@@ -54,16 +55,25 @@ func refuseOlderFormat(dir string) error {
 	if err != nil {
 		return err
 	}
-	if !strings.HasSuffix(string(mode), formatEpochSuffix) && !strings.HasSuffix(string(mode), priorFormatEpochSuffix) {
+	if _, ok := storageModePrefix(string(mode)); !ok {
 		return olderDataDir(dir, fmt.Sprintf("%s = %q", clusterStorageModeFile, mode))
 	}
 	return nil
 }
 
 func olderDataDir(dir, evidence string) error {
-	return fmt.Errorf("%w: %s holds %s; this build accepts storage formats %q and %q. "+
+	return fmt.Errorf("%w: %s holds %s; this build accepts storage formats %q, %q, and %q. "+
 		"Move the directory aside and start with an empty one, or run the build that wrote it",
-		ErrOlderDataDir, dir, evidence, strings.TrimPrefix(formatEpochSuffix, "-format-"), strings.TrimPrefix(priorFormatEpochSuffix, "-format-"))
+		ErrOlderDataDir, dir, evidence, strings.TrimPrefix(formatEpochSuffix, "-format-"), strings.TrimPrefix(priorFormatEpochSuffix, "-format-"), strings.TrimPrefix(olderFormatEpochSuffix, "-format-"))
+}
+
+func storageModePrefix(mode string) (string, bool) {
+	for _, suffix := range [...]string{formatEpochSuffix, priorFormatEpochSuffix, olderFormatEpochSuffix} {
+		if prefix, ok := strings.CutSuffix(mode, suffix); ok {
+			return prefix, true
+		}
+	}
+	return mode, false
 }
 
 type nodeJournalOwner interface {
@@ -150,7 +160,7 @@ func (n *Node) checkStorageModeClaim(mode string) error {
 	if err != nil {
 		return err
 	}
-	if mode != string(prior) && strings.TrimSuffix(mode, formatEpochSuffix)+priorFormatEpochSuffix != string(prior) {
+	if prefix, ok := storageModePrefix(string(prior)); !ok || prefix+formatEpochSuffix != mode {
 		return fmt.Errorf("cluster storage mode %s conflicts with persistent mode %q", mode, prior)
 	}
 	return nil
@@ -177,8 +187,8 @@ func (n *Node) upgradeStorageMode() error {
 	if err != nil {
 		return err
 	}
-	prefix, prior := strings.CutSuffix(string(mode), priorFormatEpochSuffix)
-	if !prior {
+	prefix, ok := storageModePrefix(string(mode))
+	if !ok || prefix+formatEpochSuffix == string(mode) {
 		return nil
 	}
 	return durableFile(path, []byte(prefix+formatEpochSuffix))

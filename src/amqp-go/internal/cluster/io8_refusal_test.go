@@ -90,6 +90,13 @@ func TestIO8RefuseOlderDataDir(t *testing.T) {
 }
 
 func TestLocalStorageUpgradesPriorReplayEpoch(t *testing.T) {
+	for _, suffix := range []string{priorFormatEpochSuffix, olderFormatEpochSuffix} {
+		t.Run(suffix, func(t *testing.T) { testLocalStorageUpgradesPriorReplayEpoch(t, suffix) })
+	}
+}
+
+func testLocalStorageUpgradesPriorReplayEpoch(t *testing.T, suffix string) {
+	t.Helper()
 	cfg := localTestConfig(t)
 	node, err := OpenLocal(cfg)
 	require.NoError(t, err)
@@ -102,7 +109,7 @@ func TestLocalStorageUpgradesPriorReplayEpoch(t *testing.T) {
 	require.NoError(t, err)
 	prefix, ok := strings.CutSuffix(string(current), formatEpochSuffix)
 	require.True(t, ok)
-	prior := []byte(prefix + priorFormatEpochSuffix)
+	prior := []byte(prefix + suffix)
 	require.NoError(t, durableFile(path, prior))
 
 	wrongConfig := cfg

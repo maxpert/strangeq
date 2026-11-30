@@ -2,7 +2,6 @@ package mqtt
 
 import (
 	"context"
-	"encoding/json"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,27 +15,55 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestOfflineMessageJSONPreservesStoredFields(t *testing.T) {
-	message := OfflineMessage{Topic: "jobs", Payload: []byte("body"), QoS: 1}
-	wire, err := json.Marshal(message)
+func TestClusterQueueStoreReplaysMixedFormatsAfterRestart(t *testing.T) {
+	const queue = "\x00mqtt.mixed-formats"
+	cfg := cluster.Config{
+		Directory: t.TempDir(), Shards: 1,
+		NewMachine: func(uint64) clusterraft.Machine { return server.NewClusterHotPayloadMachine(nil) },
+	}
+	node, err := cluster.OpenLocal(cfg)
 	require.NoError(t, err)
-	require.JSONEq(t, `{"Topic":"jobs","Payload":"Ym9keQ==","QoS":1}`, string(wire))
+	t.Cleanup(func() { require.NoError(t, node.Close()) })
+	broker := server.NewClusterBroker(node)
+	store := NewClusterQueueStore(broker)
+	require.NoError(t, store.EnsureQueue(t.Context(), queue, nil))
+	require.NoError(t, broker.PublishMessage("", queue, &protocol.Message{
+		Body:        []byte(`{"Topic":"jobs/old","Payload":"AP8=","QoS":1,"Properties":{"ContentType":"legacy"}}`),
+		ContentType: offlineJSONContentType, DeliveryMode: 2,
+	}))
+	newMessage := OfflineMessage{Topic: "jobs/new", Payload: []byte{0xff, 0}, QoS: 2}
+	require.NoError(t, store.Enqueue(t.Context(), queue, newMessage, 0))
+	require.NoError(t, node.Close())
 
-	var decoded OfflineMessage
-	require.NoError(t, json.Unmarshal([]byte(`{
-		"Topic":"jobs","Payload":"Ym9keQ==","QoS":1,"Retain":false,
-		"Properties":{"ContentType":"","UserProperties":null},"ExpiresAtUnixNS":0
-	}`), &decoded))
-	require.Equal(t, message, decoded)
-
-	message.Retain = true
-	message.Properties.ContentType = "text/plain"
-	message.ExpiresAtUnixNS = 123
-	wire, err = json.Marshal(message)
+	reopened, err := cluster.OpenLocal(cfg)
 	require.NoError(t, err)
-	decoded = OfflineMessage{}
-	require.NoError(t, json.Unmarshal(wire, &decoded))
-	require.Equal(t, message, decoded)
+	t.Cleanup(func() { require.NoError(t, reopened.Close()) })
+	broker = server.NewClusterBroker(reopened)
+	store = NewClusterQueueStore(broker)
+	messages, err := store.Drain(t.Context(), queue, 2)
+	require.NoError(t, err)
+	require.Len(t, messages, 2)
+	want := []OfflineMessage{
+		{Topic: "jobs/old", Payload: []byte{0, 0xff}, QoS: 1, Properties: Properties{ContentType: "legacy"}},
+		newMessage,
+	}
+	for i, message := range messages {
+		require.NotZero(t, message.DeliveryID)
+		require.NotZero(t, message.QueueMessageID)
+		want[i].DeliveryID, want[i].QueueMessageID = message.DeliveryID, message.QueueMessageID
+		require.Equal(t, want[i], message)
+	}
+	require.NoError(t, store.AckBatch(t.Context(), queue, []uint64{messages[0].DeliveryID, messages[1].DeliveryID}))
+
+	require.NoError(t, store.Enqueue(t.Context(), queue, newMessage, 0))
+	claims, _, err := broker.GetMessagesForGetWithIdentity(t.Context(), queue, 1, DefaultMaxPacketSize)
+	require.NoError(t, err)
+	require.Len(t, claims, 1)
+	packet := claims[0].Message
+	defer packet.ReleaseBody()
+	require.Equal(t, offlineMsgpContentType, packet.ContentType)
+	require.EqualValues(t, 2, packet.DeliveryMode)
+	require.NoError(t, store.Ack(t.Context(), queue, packet.DeliveryTag))
 }
 
 type countingQueueSubmitter struct {
@@ -120,14 +147,14 @@ func TestClusterQueueStoreRequeuePreservesStableMessageIdentity(t *testing.T) {
 	require.NoError(t, store.Ack(t.Context(), queue, replayed[0].DeliveryID))
 }
 
-func TestClusterQueueStoreDrainCorruptJSONRollsBackClaimedPage(t *testing.T) {
+func TestClusterQueueStoreDrainCorruptMsgpRollsBackClaimedPage(t *testing.T) {
 	const queue = "\x00mqtt.batch-corrupt"
 	store, b, submitter := newClusterQueueStoreTestRig(t)
 	require.NoError(t, store.EnsureQueue(t.Context(), queue, nil))
 	for _, topic := range []string{"first", "second"} {
 		require.NoError(t, store.Enqueue(t.Context(), queue, OfflineMessage{Topic: topic, Payload: []byte(topic), QoS: 1}, 0))
 	}
-	require.NoError(t, b.PublishMessage("", queue, &protocol.Message{Body: []byte("{"), DeliveryMode: 2}))
+	require.NoError(t, b.PublishMessage("", queue, &protocol.Message{Body: []byte{0x83}, ContentType: offlineMsgpContentType, DeliveryMode: 2}))
 
 	cancelled, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -141,7 +168,7 @@ func TestClusterQueueStoreDrainCorruptJSONRollsBackClaimedPage(t *testing.T) {
 	counts := b.QueueMessageCounts(queue)
 	require.True(t, counts.Known)
 	require.EqualValues(t, 3, counts.Ready)
-	require.Zero(t, counts.Unacked, "valid JSON decoded before the failure must also be requeued")
+	require.Zero(t, counts.Unacked, "valid messages decoded before the failure must also be requeued")
 	require.EqualValues(t, 1, submitter.batches.Load())
 	require.Zero(t, submitter.singles.Load())
 
