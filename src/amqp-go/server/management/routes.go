@@ -236,6 +236,14 @@ func buildRouter(s *Server) *router {
 	post("/api/strangeq/auth/apikeys", s.hStrangeQCreateAPIKey)
 	del("/api/strangeq/auth/apikeys/{id}", s.hStrangeQRevokeAPIKey)
 
+	// --- StrangeQ HTTP MQTT data plane (501 when Options.MQTT == nil) ---
+	post("/api/strangeq/mqtt/publish", s.hMQTTPublish)
+	get("/api/strangeq/mqtt/retained", s.hMQTTRetainedList)
+	del("/api/strangeq/mqtt/retained/{topic}", s.hMQTTRetainedDelete)
+	get("/api/strangeq/mqtt/clients", s.hMQTTClientsList)
+	del("/api/strangeq/mqtt/clients/{clientid}", s.hMQTTClientKick)
+	get("/api/strangeq/mqtt/subscribe", s.hMQTTSubscribe)
+
 	// --- definitions ---
 	get("/api/definitions", s.hDefinitionsExport)
 	get("/api/definitions/{vhost}", s.hDefinitionsExport)

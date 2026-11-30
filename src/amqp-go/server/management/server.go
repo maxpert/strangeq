@@ -53,6 +53,10 @@ type Options struct {
 	// answers 501 (telemetry disabled). It is injected exactly like UIHandler:
 	// the management package never imports metrics, prometheus or promhttp.
 	MetricsScrape func() ([]byte, error)
+
+	// MQTT, when non-nil, exposes the HTTP MQTT data plane endpoints under
+	// /api/strangeq/mqtt/*. nil ⇒ those routes answer 501 Not Implemented.
+	MQTT MQTTBridge
 }
 
 // Server is the management control-plane HTTP surface.
