@@ -2,7 +2,6 @@ package mqtt
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"strconv"
 	"sync"
@@ -55,7 +54,7 @@ func (s *ClusterQueueStore) submitOffline(ctx context.Context, queueName string,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	body, err := json.Marshal(msg)
+	body, err := marshalOfflineJSON(msg)
 	if err != nil {
 		return nil, err
 	}
@@ -139,7 +138,7 @@ func (s *ClusterQueueStore) drainWithReady(ctx context.Context, queueName string
 func decodeOfflineClaim(claim server.ClaimedGetMessage) (OfflineMessage, error) {
 	var msg OfflineMessage
 	packet := claim.Message
-	if err := json.Unmarshal(packet.Body, &msg); err != nil {
+	if err := unmarshalOfflineJSON(packet.Body, &msg); err != nil {
 		return OfflineMessage{}, err
 	}
 	msg.DeliveryID = packet.DeliveryTag

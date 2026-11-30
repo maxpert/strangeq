@@ -474,6 +474,26 @@ A 25-second head-to-head compared the staged build with RabbitMQ Classic.
 All runs drained without loss, duplicates, or reordering.
 [Staged-build head-to-head samples](benchmarks/mqtt-2026-11-30/persistent-pipelined-staged-classic.jsonl).
 
+#### Verified random payloads
+
+The faster offline-message codec keeps the existing JSON record format.
+In the following comparison, each broker used the same four pinned CPUs
+and 2 GiB memory limit. StrangeQ used barrier durability and registered
+assignments. Each publisher used a window of 32 and the subscriber verified
+the 1 KiB pseudorandom payloads, along with message identity and ordering.
+The runs used two seconds of warmup and 22 seconds of measurement.
+
+| Profile | StrangeQ deliveries/s | RabbitMQ Classic deliveries/s | Peak RSS StrangeQ / RabbitMQ (MiB) |
+|---|---:|---:|---:|
+| Four publishers, offered 28,000/s | 28,016 | 24,833 | 83 / 277 |
+| One publisher, unrestricted offer | 18,153 | 21,152 | 51 / 285 |
+
+The four-publisher rates including warmup and drain were 27,996 msg/s
+for StrangeQ and 25,814 msg/s for RabbitMQ. Both validated every payload
+and drained without loss, duplicates, or reordering. The p99 delivery
+latencies were 681 ms and 2,609 ms, respectively.
+[Random-payload head-to-head samples](benchmarks/mqtt-2026-11-30/persistent-pipelined-random-classic.jsonl).
+
 An eMQTT-Bench repeat used four synchronous publishers offering 4,000
 messages/s. StrangeQ delivered 3,316/s over TCP and 3,470/s over WebSocket.
 RabbitMQ classic delivered about 4,000/s over each transport.
