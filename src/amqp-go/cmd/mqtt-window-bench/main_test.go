@@ -1,8 +1,14 @@
 package main
 
 import (
+	"bufio"
+	"encoding/binary"
+	"net"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/maxpert/amqp-go/mqtt"
 )
 
 func TestDeliveryTrackerUsesExactPublisherSequences(t *testing.T) {
@@ -46,5 +52,36 @@ func TestSetExpectedCompletesAlreadyDeliveredWork(t *testing.T) {
 	case <-tracker.done:
 	default:
 		t.Fatal("expected completion when target is set after delivery")
+	}
+}
+
+func TestRandomBodyVerificationRejectsCorruption(t *testing.T) {
+	conn, peer := net.Pipe()
+	defer conn.Close()
+	defer peer.Close()
+	if err := conn.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config{topic: "bench", publishers: 1, randomBody: true}
+	payload := make([]byte, payloadBytes)
+	binary.BigEndian.PutUint64(payload[8:16], 1)
+	fillPayloadBody(payload[payloadHeader:], 0, 1)
+	payload[payloadHeader] ^= 1
+	sent := make(chan error, 1)
+	go func() {
+		sent <- mqtt.WritePacket(peer, &mqtt.PublishPacket{
+			Topic: cfg.topic, QoS: 1, PacketID: 1, Payload: payload,
+		}, protocol)
+	}()
+	sub := &client{Conn: conn, reader: bufio.NewReader(conn)}
+	err := receiveLoop(sub, cfg, time.Now(), time.Now(), newDeliveryTracker(1))
+	if err == nil || !strings.Contains(err.Error(), "invalid message body publisher=0 sequence=1") {
+		t.Fatalf("receiveLoop returned %v, want corrupt body error", err)
+	}
+	if err := <-sent; err != nil {
+		t.Fatal(err)
 	}
 }

@@ -63,7 +63,9 @@ MQTT_BENCH_USERNAME=bench MQTT_BENCH_PASSWORD=example \
 The JSON result reports successful PUBACKs and unique deliveries separately.
 It checks each publisher's sequence through the drain deadline, records
 missing, duplicate, and out-of-order deliveries, and exits with an error if
-delivery verification fails. Use the steady-window delivery rate for
+delivery verification fails. Use `-random-body` for a reproducible
+pseudorandom body that the subscriber verifies byte for byte. Use the same
+body option on both brokers. Use the steady-window delivery rate for
 sustainable throughput and the work-plus-drain rate for runs that build a
 backlog. Use `-rate 0` to explore saturation. Sample broker RSS separately at the
 same cadence for each broker.

@@ -5,12 +5,14 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"os"
 	"sort"
@@ -23,6 +25,7 @@ import (
 const (
 	protocol       = mqtt.ProtocolMQTT50
 	payloadBytes   = 1024
+	payloadHeader  = 24
 	maxPacketBytes = 16 << 20
 )
 
@@ -30,6 +33,7 @@ type config struct {
 	endpoint, topic                string
 	duration, warmup, drainTimeout time.Duration
 	publishers, window, rate       int
+	randomBody                     bool
 }
 
 type result struct {
@@ -37,6 +41,7 @@ type result struct {
 	Window             int     `json:"window"`
 	OfferedRate        int     `json:"offered_rate"`
 	MessageBytes       int     `json:"message_bytes"`
+	RandomBody         bool    `json:"random_body,omitempty"`
 	MeasurementSeconds float64 `json:"measurement_seconds"`
 	ConfirmedInWindow  uint64  `json:"confirmed_in_window"`
 	ConfirmedRate      float64 `json:"confirmed_rate"`
@@ -237,21 +242,35 @@ func (t *deliveryTracker) snapshot() deliveryStats {
 	return s
 }
 
-func receiveLoop(sub *client, topic string, publishers int, measureStart, measureEnd time.Time, tracker *deliveryTracker) error {
+func fillPayloadBody(body []byte, publisher, sequence uint64) {
+	var seed [32]byte
+	binary.LittleEndian.PutUint64(seed[:8], publisher)
+	binary.LittleEndian.PutUint64(seed[8:16], sequence)
+	_, _ = rand.NewChaCha8(seed).Read(body)
+}
+
+func receiveLoop(sub *client, cfg config, measureStart, measureEnd time.Time, tracker *deliveryTracker) error {
+	var expectedBody [payloadBytes - payloadHeader]byte
 	for {
 		packet, err := sub.read()
 		if err != nil {
 			return err
 		}
 		publish, ok := packet.(*mqtt.PublishPacket)
-		if !ok || publish.Topic != topic || publish.QoS != 1 || len(publish.Payload) != payloadBytes {
+		if !ok || publish.Topic != cfg.topic || publish.QoS != 1 || len(publish.Payload) != payloadBytes {
 			return fmt.Errorf("unexpected subscriber packet %T", packet)
 		}
 		publisher := binary.BigEndian.Uint64(publish.Payload[:8])
 		sequence := binary.BigEndian.Uint64(publish.Payload[8:16])
 		sent := int64(binary.BigEndian.Uint64(publish.Payload[16:24]))
-		if publisher >= uint64(publishers) || sequence == 0 {
+		if publisher >= uint64(cfg.publishers) || sequence == 0 {
 			return fmt.Errorf("invalid message identity publisher=%d sequence=%d", publisher, sequence)
+		}
+		if cfg.randomBody {
+			fillPayloadBody(expectedBody[:], publisher, sequence)
+			if !bytes.Equal(publish.Payload[payloadHeader:], expectedBody[:]) {
+				return fmt.Errorf("invalid message body publisher=%d sequence=%d", publisher, sequence)
+			}
 		}
 		now := time.Now()
 		if err := mqtt.WritePacket(sub, &mqtt.PubAckPacket{PacketID: publish.PacketID}, protocol); err != nil {
@@ -295,6 +314,9 @@ func publishLoop(c *client, cfg config, publisher int, topic string, begin, meas
 				break
 			}
 			binary.BigEndian.PutUint64(payload[8:16], sequence)
+			if cfg.randomBody {
+				fillPayloadBody(payload[payloadHeader:], uint64(publisher), sequence)
+			}
 			binary.BigEndian.PutUint64(payload[16:24], uint64(time.Now().UnixNano()))
 			frame, err := mqtt.EncodePacket(&mqtt.PublishPacket{
 				Topic: topic, QoS: 1, PacketID: uint16(batch + 1), Payload: payload,
@@ -406,7 +428,7 @@ func run(cfg config) (result, error) {
 	}
 	tracker := newDeliveryTracker(cfg.publishers)
 	receiverDone := make(chan error, 1)
-	go func() { receiverDone <- receiveLoop(sub, cfg.topic, cfg.publishers, measureStart, end, tracker) }()
+	go func() { receiverDone <- receiveLoop(sub, cfg, measureStart, end, tracker) }()
 
 	pubResults := make([]publisherResult, cfg.publishers)
 	var wg sync.WaitGroup
@@ -465,7 +487,7 @@ func run(cfg config) (result, error) {
 	elapsed := finished.Sub(begin).Seconds()
 	out := result{
 		Publishers: cfg.publishers, Window: cfg.window, OfferedRate: cfg.rate,
-		MessageBytes: payloadBytes, MeasurementSeconds: cfg.duration.Seconds(),
+		MessageBytes: payloadBytes, RandomBody: cfg.randomBody, MeasurementSeconds: cfg.duration.Seconds(),
 		ConfirmedInWindow: confirmed, ConfirmedRate: float64(confirmed) / cfg.duration.Seconds(),
 		DeliveredInWindow: stats.inWindow, DeliveredRate: float64(stats.inWindow) / cfg.duration.Seconds(),
 		Acknowledged: acknowledged, Received: stats.received, ReceivedUnique: stats.unique,
@@ -496,6 +518,7 @@ func main() {
 	flag.IntVar(&cfg.publishers, "publishers", 1, "publisher connections")
 	flag.IntVar(&cfg.window, "window", 16, "ordered PUBACK pipeline per publisher")
 	flag.IntVar(&cfg.rate, "rate", 0, "maximum aggregate offered messages/second (0 is unlimited)")
+	flag.BoolVar(&cfg.randomBody, "random-body", false, "generate and verify a reproducible pseudorandom body for each message")
 	flag.Parse()
 
 	out, err := run(cfg)
