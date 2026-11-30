@@ -18,9 +18,6 @@ type ClusterQueueAssignment struct {
 	runtime clusterAssignmentRuntime
 	session *clusterSession
 
-	cursorMu sync.Mutex
-	cursor   clusterqueue.AttemptID
-
 	closeMu  sync.Mutex
 	closed   bool
 	released bool
@@ -44,7 +41,6 @@ func (b *ClusterBroker) OpenQueueAssignment(ctx context.Context, queue string, c
 	if err != nil {
 		return nil, err
 	}
-	session.externalAssignment = true
 	assignment := &ClusterQueueAssignment{broker: b, runtime: runtime, session: session}
 	go session.renew()
 	return assignment, nil
@@ -64,29 +60,52 @@ func (a *ClusterQueueAssignment) Read(ctx context.Context, maxCount, maxBytes in
 		return nil, nil
 	}
 
-	a.cursorMu.Lock()
-	after := a.cursor
-	a.cursorMu.Unlock()
+	a.broker.mu.Lock()
+	after := a.session.assignmentCursor
+	page := a.session.takeBufferedAssignmentPageBounded(maxCount, maxBytes)
+	if len(page.deliveries) != 0 {
+		a.session.assignmentCursor = page.through
+	}
+	a.broker.mu.Unlock()
+	if len(page.deliveries) != 0 {
+		return a.materialize(ctx, page.deliveries)
+	}
+
 	request := a.session.assignmentRequest(after)
 	request.Limit = uint32(min(maxCount, clusterqueue.MaxClaimBatchMessages))
 	request.Bytes = uint32(min(maxBytes, clusterqueue.MaxClaimBatchBytes))
 	readCtx, cancel := a.sessionContext(ctx)
 	deliveries, through, err := a.runtime.ReadAssignmentPage(readCtx, request)
 	cancel()
+
+	// A settlement may have installed the same assignments while the ordinary
+	// page read was in flight. Prefer that committed reply and discard the
+	// duplicate read. The cursor belongs to the assignment stream, not to
+	// successful decoding: once a page is captured it must not be exposed twice.
+	a.broker.mu.Lock()
+	page = a.session.takeBufferedAssignmentPageBounded(maxCount, maxBytes)
+	if len(page.deliveries) != 0 {
+		a.session.assignmentCursor = page.through
+	} else if err == nil {
+		a.session.assignmentCursor = through
+	}
+	a.broker.mu.Unlock()
+	if len(page.deliveries) != 0 {
+		clusterqueue.ReleaseDeliveryBodies(deliveries)
+		deliveries = page.deliveries
+		err = nil
+	}
 	if err != nil {
 		clusterqueue.ReleaseDeliveryBodies(deliveries)
 		return nil, clusterQueueError(a.session.queue, err)
 	}
-
-	// The cursor belongs to the assignment stream, not to successful decoding.
-	// Once a page has been captured its attempts must not be exposed twice; the
-	// materializer either publishes every live tag or settles the whole page.
-	a.cursorMu.Lock()
-	a.cursor = through
-	a.cursorMu.Unlock()
 	if len(deliveries) == 0 {
 		return nil, nil
 	}
+	return a.materialize(ctx, deliveries)
+}
+
+func (a *ClusterQueueAssignment) materialize(ctx context.Context, deliveries []clusterqueue.Delivery) ([]ClaimedGetMessage, error) {
 	a.session.holds.Add(int32(len(deliveries)))
 	result := clusterqueue.QueueResponse{
 		Count:         uint64(len(deliveries)),
@@ -102,9 +121,13 @@ func (a *ClusterQueueAssignment) WaitReady(ctx context.Context) error {
 	if err := a.session.ctx.Err(); err != nil {
 		return err
 	}
-	a.cursorMu.Lock()
-	after := a.cursor
-	a.cursorMu.Unlock()
+	a.broker.mu.Lock()
+	after := a.session.assignmentCursor
+	buffered := a.session.assignmentPage.ready(after)
+	a.broker.mu.Unlock()
+	if buffered {
+		return nil
+	}
 	waitCtx, cancel := a.sessionContext(ctx)
 	err := a.runtime.WaitAssignmentReady(waitCtx, a.session.assignmentRequest(after))
 	cancel()

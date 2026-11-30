@@ -1,0 +1,325 @@
+package mqtt
+
+import (
+	"bufio"
+	"errors"
+	"io"
+	"net"
+)
+
+const (
+	mqttPublishBatchLimit      = 32
+	mqttPublishBatchBytesLimit = 1 << 20
+)
+
+type mqttPublishBatch struct {
+	store    *ClusterSessionStore
+	queue    *ClusterQueueStore
+	results  [mqttPublishBatchLimit]<-chan error
+	count    int
+	pipeline bool
+}
+
+type mqttIngressRequest struct {
+	durableOnly bool
+	maxBytes    int
+}
+
+type mqttIngressResult struct {
+	packet      Packet
+	err         error
+	barrier     bool
+	packetBytes int
+}
+
+// mqttIngressReader is started only after a publish has staged durable work.
+// It remains the sole network reader for the rest of the connection, but is
+// request driven so it never reads past the packet the read loop asked for.
+type mqttIngressReader struct {
+	requests chan mqttIngressRequest
+	results  chan mqttIngressResult
+	pending  bool // read-loop owned
+}
+
+func batchableQoS1Header(header byte) bool {
+	return header&^byte(0x08) == PacketPUBLISH<<4|0x02
+}
+
+func peekPacketBytes(reader *bufio.Reader) (int, error) {
+	for n := 2; n <= 5; n++ {
+		wire, err := reader.Peek(n)
+		if err != nil {
+			return 0, err
+		}
+		remaining, width, err := DecodeVarint(wire[1:])
+		if err == nil {
+			return 1 + width + int(remaining), nil
+		}
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			return 0, err
+		}
+	}
+	return 0, ErrMalformedRemainingLength
+}
+
+func (s *Server) startIngressReader(sess *clientSession) *mqttIngressReader {
+	if sess.ingress != nil {
+		return sess.ingress
+	}
+	in := &mqttIngressReader{
+		requests: make(chan mqttIngressRequest),
+		results:  make(chan mqttIngressResult, 1),
+	}
+	sess.ingress = in
+	go func() {
+		for {
+			var req mqttIngressRequest
+			select {
+			case req = <-in.requests:
+			case <-sess.done:
+				return
+			}
+
+			packetBytes := 0
+			if req.durableOnly {
+				header, err := sess.reader.Peek(1)
+				if err != nil {
+					in.results <- mqttIngressResult{err: err}
+					continue
+				}
+				if !batchableQoS1Header(header[0]) {
+					in.results <- mqttIngressResult{barrier: true}
+					continue
+				}
+				packetBytes, err = peekPacketBytes(sess.reader)
+				if err != nil {
+					in.results <- mqttIngressResult{err: err}
+					continue
+				}
+				if packetBytes > req.maxBytes {
+					in.results <- mqttIngressResult{barrier: true}
+					continue
+				}
+			}
+
+			packet, err := ReadPacket(sess.reader, sess.protocolLevel, s.cfg.MaxPacketSize)
+			in.results <- mqttIngressResult{packet: packet, err: err, packetBytes: packetBytes}
+		}
+	}()
+	return in
+}
+
+func requestIngress(sess *clientSession, req mqttIngressRequest) bool {
+	in := sess.ingress
+	if in.pending {
+		return true
+	}
+	select {
+	case in.requests <- req:
+		in.pending = true
+		return true
+	case <-sess.done:
+		return false
+	}
+}
+
+func receiveIngress(sess *clientSession) mqttIngressResult {
+	in := sess.ingress
+	select {
+	case result := <-in.results:
+		in.pending = false
+		return result
+	case <-sess.done:
+		return mqttIngressResult{err: net.ErrClosed}
+	}
+}
+
+func (s *Server) readIngressPacket(sess *clientSession) (Packet, error) {
+	in := sess.ingress
+	if in == nil {
+		return ReadPacket(sess.reader, sess.protocolLevel, s.cfg.MaxPacketSize)
+	}
+	if !requestIngress(sess, mqttIngressRequest{}) {
+		return nil, net.ErrClosed
+	}
+	result := receiveIngress(sess)
+	if result.err != nil {
+		return nil, result.err
+	}
+	if result.barrier {
+		if !requestIngress(sess, mqttIngressRequest{}) {
+			return nil, net.ErrClosed
+		}
+		result = receiveIngress(sess)
+	}
+	return result.packet, result.err
+}
+
+func (s *Server) enqueueDurablePublish(clientID string, generation uint64, msg OfflineMessage, target *clientSession, batch *mqttPublishBatch) error {
+	ctx, cancel := s.storeContext()
+	defer cancel()
+	if batch != nil && batch.count < len(batch.results) {
+		queue := OfflineSessionQueueNameForGeneration(clientID, generation)
+		var onCommit func()
+		if target != nil {
+			onCommit = func() { s.scheduleCommittedOfflineRefill(target) }
+		}
+		result, err := batch.queue.submitOffline(ctx, queue, msg, batch.store.messageTTL(msg.ExpiresAtUnixNS), onCommit, batch.pipeline)
+		if err == nil {
+			batch.results[batch.count] = result
+			batch.count++
+		}
+		return err
+	}
+	err := s.cfg.PersistentStore.EnqueueOffline(ctx, clientID, generation, msg)
+	if err == nil && target != nil {
+		s.scheduleCommittedOfflineRefill(target)
+	}
+	return err
+}
+
+func (s *Server) scheduleCommittedOfflineRefill(target *clientSession) {
+	s.scheduleOfflineRefill(target)
+	select {
+	case <-target.done:
+		s.refillReplacementSession(target)
+	default:
+		// If it closes later, reservation cleanup wakes the replacement.
+	}
+}
+
+func bufferedPacket(reader *bufio.Reader, header, optionalFlags byte) bool {
+	n := reader.Buffered()
+	if n < 2 {
+		return false
+	}
+	wire, _ := reader.Peek(min(n, 5))
+	if wire[0]&^optionalFlags != header {
+		return false
+	}
+	remaining, width, err := DecodeVarint(wire[1:])
+	return err == nil && n >= 1+width+int(remaining)
+}
+
+func (s *Server) handlePublishPacket(sess *clientSession, first *PublishPacket) bool {
+	if sess.protocolLevel != ProtocolMQTT50 || first.QoS != 1 || first.Retain {
+		return s.handlePublish(sess, first)
+	}
+	store, ok := s.cfg.PersistentStore.(*ClusterSessionStore)
+	if !ok {
+		return s.handlePublish(sess, first)
+	}
+	queue, ok := store.offline.(*ClusterQueueStore)
+	if !ok {
+		return s.handlePublish(sess, first)
+	}
+	return s.handleBufferedPublishBatch(sess, first, store, queue)
+}
+
+func (s *Server) handleBufferedPublishBatch(sess *clientSession, p *PublishPacket, store *ClusterSessionStore, queue *ClusterQueueStore) bool {
+	batch := mqttPublishBatch{store: store, queue: queue}
+	type pubAck struct {
+		packetID uint16
+		code     byte
+		through  int
+	}
+	var replies [mqttPublishBatchLimit]pubAck
+	var count int
+	// The first packet is already decoded before the durable path is known.
+	// Account its retained memory conservatively; every subsequent packet is
+	// checked by exact wire size before it is consumed.
+	windowBytes := publishMemoryBytes(p) + clusterQueuePublishHeaderReserve
+	valid := true
+	for {
+		if !IsValidTopicName(p.Topic) {
+			valid = false
+			break
+		}
+		batch.pipeline = count != 0
+		code := ReasonSuccess
+		if auth := s.cfg.Authenticator; auth != nil && !auth.AuthorizeMQTT(sess.username, sess.clientID, "publish", p.Topic, 1, false) {
+			code = ReasonNotAuthorized
+		} else if _, err := s.publishOriginWithBatch(p.Topic, p.Payload, 1, false, p.Properties, true, &batch); err != nil {
+			code = ReasonUnspecifiedError
+		}
+		replies[count] = pubAck{packetID: p.PacketID, code: code, through: batch.count}
+		count++
+		if count == len(replies) || batch.count == 0 || batch.count == len(batch.results) || windowBytes >= mqttPublishBatchBytesLimit {
+			break
+		}
+
+		in := s.startIngressReader(sess)
+		if !requestIngress(sess, mqttIngressRequest{durableOnly: true, maxBytes: mqttPublishBatchBytesLimit - windowBytes}) {
+			return false
+		}
+		select {
+		case result := <-in.results:
+			in.pending = false
+			if result.err != nil {
+				return false
+			}
+			if result.barrier {
+				break
+			}
+			select {
+			case <-sess.done:
+				return false
+			default:
+			}
+			if s.fenceSuperseded(sess) {
+				return false
+			}
+			p = result.packet.(*PublishPacket)
+			windowBytes += result.packetBytes
+			continue
+		case err := <-batch.results[0]:
+			// Preserve the selected outcome for the ordered settlement loop below.
+			ready := make(chan error, 1)
+			ready <- err
+			batch.results[0] = ready
+		case <-sess.done:
+			return false
+		}
+		break
+	}
+
+	first := 0
+	var scratch [mqttPublishBatchLimit * 6]byte
+	wire := scratch[:0]
+	for _, reply := range replies[:count] {
+		for _, result := range batch.results[first:reply.through] {
+			var err error
+			select {
+			case err = <-result:
+			default:
+				// A subsequent queue write may be waiting for capacity.
+				// Return any earlier durable acknowledgments first.
+				if len(wire) != 0 {
+					if sess.writePackets(wire) != nil {
+						return false
+					}
+					wire = wire[:0]
+				}
+				select {
+				case err = <-result:
+				case <-sess.done:
+					return false
+				}
+			}
+			if err != nil && reply.code == ReasonSuccess {
+				reply.code = ReasonUnspecifiedError
+			}
+		}
+		first = reply.through
+		packet, err := EncodePacket(&PubAckPacket{PacketID: reply.packetID, ReasonCode: reply.code}, sess.protocolLevel)
+		if err != nil {
+			valid = false
+		} else {
+			wire = append(wire, packet...)
+		}
+	}
+	if len(wire) != 0 && sess.writePackets(wire) != nil {
+		return false
+	}
+	return valid
+}

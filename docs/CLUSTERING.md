@@ -433,7 +433,7 @@ every broker, and keep them on every restart.
 
 | Key under `cluster` | What it does | Requires |
 |---|---|---|
-| `experimental_raft_range_sync` | Linux only: uses `pwritev2(RWF_SYNC)` for eligible journal appends. Other platforms keep normal sync. Can change between restarts and doesn't need to match across brokers. | |
+| `experimental_raft_range_sync` | Linux only: uses `pwritev2(RWF_DSYNC)` for eligible journal appends. Other platforms keep normal sync. Can change between restarts and doesn't need to match across brokers. | |
 | `experimental_raft_journal_dual_stream` | Two journal streams per node. Pick at provisioning. | `experimental_raft_range_sync` |
 | `experimental_ack_and_claim` | Combines manual acks and delivery refill in one replicated command. Fresh cluster, every broker. | not with `experimental_assignments` |
 | `experimental_assignments` | Delivers through committed consumer assignments. Fresh cluster, every broker. | not with `experimental_ack_and_claim` |

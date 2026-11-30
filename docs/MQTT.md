@@ -43,8 +43,8 @@ advertised Maximum Packet Size is not used to cap outgoing packets.
   reconstructed.
 - With `cluster.experimental_assignments: true`, the shard reserves deliveries
   when it commits a publish or subscriber acknowledgment. MQTT reads those
-  reservations without a separate queue write. The mode requires a fresh
-  journal and matching peer configuration.
+  reservations without a separate queue write, with up to 128 messages in
+  flight. The mode requires a fresh journal and matching peer configuration.
 - A replacement connection watches its queue when another broker still
   holds reservations or recovery detects excess unacknowledged messages.
   The bounded watch covers two queue-session leases so requeues after a
@@ -59,10 +59,11 @@ advertised Maximum Packet Size is not used to cap outgoing packets.
   for the rolling-upgrade, retry, and Will behavior.
 
 The default MQTT packet limit is 16 MiB, and the initial CONNECT is capped at
-64 KiB. Offline replay reserves up to 16 messages at a time, subject to the
-client's receive window. The outbound buffer holds up to 256 publications per
-session. When it fills, the broker drops QoS 0 messages and closes the
-connection for QoS 1 or 2. Cluster limits include 100,000 sessions, 1,024
+64 KiB. With the default queue mode, offline replay reserves up to 16 messages
+at a time. Both queue modes honor the client's receive window. The outbound
+buffer holds up to 256 publications per session. When it fills, the broker
+drops QoS 0 messages and closes the connection for QoS 1 or 2. Cluster limits
+include 100,000 sessions, 1,024
 subscriptions per session, and 100,000 retained messages with up to 64 MiB of
 retained payload data.
 

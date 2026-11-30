@@ -1,6 +1,7 @@
 package mqtt_test
 
 import (
+	"bytes"
 	"fmt"
 	"path/filepath"
 	"testing"
@@ -134,6 +135,72 @@ func TestLiveRegisteredQoS1RefillsOnSettlementAtReceiveMaximum(t *testing.T) {
 		require.False(t, next.Dup)
 		subscriber.send(&mqtt.PubAckPacket{PacketID: next.PacketID})
 	}
+}
+
+func TestLiveRegisteredQoS1FillsReceiveCreditAcrossAssignmentPages(t *testing.T) {
+	node, gateway := newRegisteredMQTTTestGateway(t)
+	const clientID, topic = "registered-page-window", "assignment-pages"
+	maximum, expiry := uint16(100), uint32(60)
+	connect := func() (*testClient, bool) {
+		t.Helper()
+		sub := dialMQTT(t, gateway.Addr().String(), mqtt.ProtocolMQTT50)
+		sub.send(&mqtt.ConnectPacket{
+			ProtocolName: "MQTT", ProtocolLevel: mqtt.ProtocolMQTT50, ClientID: clientID,
+			Properties: mqtt.Properties{ReceiveMaximum: &maximum, SessionExpiryInterval: &expiry},
+		})
+		ack := sub.mustRecv(5 * time.Second).(*mqtt.ConnAckPacket)
+		require.Equal(t, mqtt.ConnAckAccepted, ack.ReasonCode)
+		return sub, ack.SessionPresent
+	}
+	waitDisconnected := func() {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			record, ok := node.MQTTMachine().Session(clientID)
+			return ok && !record.Connected
+		}, 5*time.Second, 20*time.Millisecond)
+	}
+	sub, present := connect()
+	require.False(t, present)
+	sub.send(&mqtt.SubscribePacket{PacketID: 1, Subscriptions: []mqtt.Subscription{{TopicFilter: topic, QoS: 1}}})
+	require.IsType(t, &mqtt.SubAckPacket{}, sub.mustRecv(5*time.Second))
+	sub.send(&mqtt.DisconnectPacket{})
+	waitDisconnected()
+
+	pub := dialMQTT(t, gateway.Addr().String(), mqtt.ProtocolMQTT50)
+	pub.connect("assignment-page-publisher", "", "", nil)
+	for packetID := uint16(1); packetID <= maximum+1; packetID++ {
+		pub.send(&mqtt.PublishPacket{Topic: topic, QoS: 1, PacketID: packetID, Payload: []byte{byte(packetID)}})
+		require.Equal(t, packetID, pub.mustRecv(5*time.Second).(*mqtt.PubAckPacket).PacketID)
+	}
+	resumed, present := connect()
+	require.True(t, present)
+	var firstID uint16
+	var acks bytes.Buffer
+	for i := uint16(1); i <= maximum; i++ {
+		p := resumed.mustRecv(5 * time.Second).(*mqtt.PublishPacket)
+		require.Equal(t, []byte{byte(i)}, p.Payload)
+		if i == 1 {
+			firstID = p.PacketID
+		} else {
+			require.NoError(t, mqtt.WritePacket(&acks, &mqtt.PubAckPacket{PacketID: p.PacketID}, mqtt.ProtocolMQTT50))
+		}
+	}
+	_, err := resumed.recv(100 * time.Millisecond)
+	require.Error(t, err, "no delivery exceeds the client's receive credit")
+	resumed.send(&mqtt.PubAckPacket{PacketID: firstID})
+	last := resumed.mustRecv(5 * time.Second).(*mqtt.PublishPacket)
+	require.Equal(t, []byte{byte(maximum + 1)}, last.Payload)
+	require.NoError(t, mqtt.WritePacket(&acks, &mqtt.PubAckPacket{PacketID: last.PacketID}, mqtt.ProtocolMQTT50))
+	require.NoError(t, mqtt.WritePacket(&acks, &mqtt.DisconnectPacket{}, mqtt.ProtocolMQTT50))
+	require.NoError(t, resumed.conn.SetWriteDeadline(time.Now().Add(2*time.Second)))
+	_, err = resumed.conn.Write(acks.Bytes())
+	require.NoError(t, err)
+	waitDisconnected()
+
+	reconnected, present := connect()
+	require.True(t, present)
+	_, err = reconnected.recv(100 * time.Millisecond)
+	require.Error(t, err, "all acknowledgments before DISCONNECT must commit before the lease is released")
 }
 
 func newRegisteredMQTTTestGateway(t *testing.T) (*cluster.Node, *mqtt.Server) {

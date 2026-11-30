@@ -15,16 +15,23 @@ import (
 )
 
 type gatedQueuePublishSubmitter struct {
-	node    *cluster.Node
-	started chan struct{}
-	release chan struct{}
-	batches atomic.Int32
+	node        *cluster.Node
+	started     chan struct{}
+	release     chan struct{}
+	batches     atomic.Int32
+	settlements atomic.Int32
+	holdSingles bool
 }
 
 func (s *gatedQueuePublishSubmitter) Submit(ctx context.Context, key string, wire []byte) ([]byte, error) {
 	command, err := clusterqueue.DecodeCommand(wire)
-	if err == nil && command.Kind == clusterqueue.PublishBatch {
-		s.batches.Add(1)
+	if err == nil && (command.Kind == clusterqueue.AckMessage || command.Kind == clusterqueue.SettleBatch && command.Settlement == clusterqueue.AckMessage) {
+		s.settlements.Add(1)
+	}
+	if err == nil && (command.Kind == clusterqueue.PublishBatch || s.holdSingles && command.Kind == clusterqueue.PublishMessage) {
+		if command.Kind == clusterqueue.PublishBatch {
+			s.batches.Add(1)
+		}
 		select {
 		case s.started <- struct{}{}:
 		default:
@@ -101,7 +108,8 @@ func TestClusterQueuePublishAdmissionCancellationWinsSpaceWake(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
-		done <- store.enqueuePublish(ctx, queue, &protocol.Message{Body: []byte("waiting")})
+		_, err := store.submitPublish(ctx, queue, &protocol.Message{Body: []byte("waiting")}, nil, false)
+		done <- err
 	}()
 
 	// Cancellation and a capacity wake may become selectable together. The

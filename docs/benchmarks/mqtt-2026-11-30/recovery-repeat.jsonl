@@ -1,0 +1,4 @@
+{"broker": "strangeq", "profile": "offline-crash", "acks_before_crash": 100, "session_present": true, "unique_recovered": 100, "duplicates": 0, "matching_packet_ids": null, "duplicate_flags": 0, "ready_seconds": 3.548}
+{"broker": "strangeq", "profile": "online-unacknowledged-crash", "acks_before_crash": 8, "session_present": true, "unique_recovered": 8, "duplicates": 0, "matching_packet_ids": 8, "duplicate_flags": 8, "ready_seconds": 3.554}
+{"broker": "rabbitmq", "profile": "offline-crash", "acks_before_crash": 100, "session_present": true, "unique_recovered": 100, "duplicates": 0, "matching_packet_ids": null, "duplicate_flags": 100, "ready_seconds": 3.674}
+{"broker": "rabbitmq", "profile": "online-unacknowledged-crash", "acks_before_crash": 8, "session_present": true, "unique_recovered": 8, "duplicates": 0, "matching_packet_ids": 0, "duplicate_flags": 8, "ready_seconds": 3.433}

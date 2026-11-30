@@ -48,6 +48,26 @@ go test ./mqtt -run '^$' -bench '^BenchmarkMatchOfflineWithUnrelatedSessions$' -
 
 The [AMQP perf harness](README.md) remains the reference for AMQP-specific workloads.
 
+## Pipelined persistent QoS 1
+
+`mqtt-window-bench` sends a fixed window of MQTT 5 QoS 1 messages per publisher
+over TCP. It uses one persistent subscriber and 1 KiB payloads. Use the same
+publisher count, window, and offered rate on both brokers.
+
+```sh
+MQTT_BENCH_USERNAME=bench MQTT_BENCH_PASSWORD=example \
+  go run ./cmd/mqtt-window-bench -endpoint 127.0.0.1:1883 \
+  -publishers 4 -window 32 -rate 18000 -warmup 2s -duration 30s
+```
+
+The JSON result reports successful PUBACKs and unique deliveries separately.
+It checks each publisher's sequence through the drain deadline, records
+missing, duplicate, and out-of-order deliveries, and exits with an error if
+delivery verification fails. Use the steady-window delivery rate for
+sustainable throughput and the work-plus-drain rate for runs that build a
+backlog. Use `-rate 0` to explore saturation. Sample broker RSS separately at the
+same cadence for each broker.
+
 ## RabbitMQ head-to-head
 
 See the [recorded comparison](../../../docs/BENCHMARKS.md#mqtt-5-head-to-head)

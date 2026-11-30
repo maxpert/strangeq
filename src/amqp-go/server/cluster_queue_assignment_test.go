@@ -17,6 +17,8 @@ type observedAssignmentNode struct {
 	*cluster.Node
 	mu          sync.Mutex
 	commands    []clusterqueue.QueueCommand
+	pageReads   int
+	pageReplies int
 	waitStarted chan struct{}
 }
 
@@ -26,7 +28,13 @@ func (n *observedAssignmentNode) Submit(ctx context.Context, queue string, wire 
 		n.commands = append(n.commands, command)
 		n.mu.Unlock()
 	}
-	return n.Node.Submit(ctx, queue, wire)
+	reply, err := n.Node.Submit(ctx, queue, wire)
+	if result, decodeErr := clusterqueue.DecodeResponse(reply); err == nil && decodeErr == nil && result.AssignmentAfter != nil {
+		n.mu.Lock()
+		n.pageReplies++
+		n.mu.Unlock()
+	}
+	return reply, err
 }
 
 func (n *observedAssignmentNode) WaitAssignmentReady(ctx context.Context, request clusterqueue.AssignmentRequest) error {
@@ -38,6 +46,13 @@ func (n *observedAssignmentNode) WaitAssignmentReady(ctx context.Context, reques
 	}
 	n.mu.Unlock()
 	return n.Node.WaitAssignmentReady(ctx, request)
+}
+
+func (n *observedAssignmentNode) ReadAssignmentPage(ctx context.Context, request clusterqueue.AssignmentRequest) ([]clusterqueue.Delivery, clusterqueue.AttemptID, error) {
+	n.mu.Lock()
+	n.pageReads++
+	n.mu.Unlock()
+	return n.Node.ReadAssignmentPage(ctx, request)
 }
 
 func (n *observedAssignmentNode) observeNextWait() <-chan struct{} {
@@ -69,6 +84,86 @@ func (n *observedAssignmentNode) settlementAssignmentRequests() int {
 		}
 	}
 	return count
+}
+
+func (n *observedAssignmentNode) assignmentPageReads() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.pageReads
+}
+
+func (n *observedAssignmentNode) settlementAssignmentReplies() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.pageReplies
+}
+
+func TestClusterQueueAssignmentAckReplySuppliesNextFlight(t *testing.T) {
+	node, err := cluster.OpenLocal(cluster.Config{
+		Directory: t.TempDir(), Shards: 1, ExperimentalAssignments: true,
+		NewMachine: func(uint64) clusterraft.Machine { return NewClusterMachine() },
+	})
+	require.NoError(t, err)
+	defer node.Close()
+	peer := &observedAssignmentNode{Node: node}
+	b := NewClusterBroker(peer)
+	const queue = "mqtt-committed-refill"
+	_, err = b.DeclareQueue(queue, true, false, false, nil)
+	require.NoError(t, err)
+	// Keep one item ready after the ACK assigns its replacement: settlement
+	// pages are an opportunistic reply produced while the queue remains hot.
+	for _, body := range []string{"first", "replacement", "still-ready"} {
+		require.NoError(t, b.PublishMessage("", queue, &protocol.Message{Body: []byte(body)}))
+	}
+
+	assignment, err := b.OpenQueueAssignment(t.Context(), queue, 1)
+	require.NoError(t, err)
+	defer assignment.Close(t.Context())
+	first, err := assignment.Read(t.Context(), 1, clusterqueue.MaxClaimBatchBytes)
+	require.NoError(t, err)
+	require.Len(t, first, 1)
+	require.Equal(t, "first", string(first[0].Message.Body))
+	first[0].Message.ReleaseBody()
+	require.Equal(t, 1, peer.assignmentPageReads())
+
+	require.NoError(t, b.AcknowledgeGetDelivery(first[0].Message.DeliveryTag))
+	require.Equal(t, 1, peer.settlementAssignmentRequests(), "the ACK requests its newly committed replacement")
+	require.Equal(t, 1, peer.settlementAssignmentReplies(), "the committed ACK returns the replacement page")
+	replacement, err := assignment.Read(t.Context(), 1, clusterqueue.MaxClaimBatchBytes)
+	require.NoError(t, err)
+	require.Len(t, replacement, 1)
+	require.Equal(t, "replacement", string(replacement[0].Message.Body))
+	replacement[0].Message.ReleaseBody()
+	require.Equal(t, 1, peer.assignmentPageReads(), "the next flight came from the committed ACK reply")
+}
+
+func TestClusterQueueAssignmentBufferedPageHonorsReadBudgets(t *testing.T) {
+	session := &clusterSession{assignmentPage: bufferedAssignmentPage{
+		after: 0, through: 3,
+		deliveries: []clusterqueue.Delivery{
+			{Attempt: 1, Body: []byte("four")},
+			{Attempt: 2, Body: []byte("five!")},
+			{Attempt: 3, Body: []byte("six!!!")},
+		},
+	}}
+
+	page := session.takeBufferedAssignmentPageBounded(2, 8)
+	require.Equal(t, []clusterqueue.AttemptID{1}, assignmentAttempts(page.deliveries), "the byte budget leaves the second flight buffered")
+	session.assignmentCursor = page.through
+	page = session.takeBufferedAssignmentPageBounded(1, clusterqueue.MaxClaimBatchBytes)
+	require.Equal(t, []clusterqueue.AttemptID{2}, assignmentAttempts(page.deliveries), "the count budget leaves the third flight buffered")
+	session.assignmentCursor = page.through
+	page = session.takeBufferedAssignmentPageBounded(2, clusterqueue.MaxClaimBatchBytes)
+	require.Equal(t, []clusterqueue.AttemptID{3}, assignmentAttempts(page.deliveries))
+	require.Empty(t, session.assignmentPage.deliveries)
+}
+
+func assignmentAttempts(deliveries []clusterqueue.Delivery) []clusterqueue.AttemptID {
+	attempts := make([]clusterqueue.AttemptID, len(deliveries))
+	for i := range deliveries {
+		attempts[i] = deliveries[i].Attempt
+	}
+	return attempts
 }
 
 func TestClusterQueueAssignmentUsesRegisteredFlightsAndKeepsMessageIdentity(t *testing.T) {
@@ -144,7 +239,7 @@ func TestClusterQueueAssignmentUsesRegisteredFlightsAndKeepsMessageIdentity(t *t
 	require.NoError(t, b.AcknowledgeGetDelivery(recovered[0].Message.DeliveryTag))
 
 	require.Zero(t, peer.count(clusterqueue.ClaimBatch), "registered assignment reads do not replicate ClaimBatch")
-	require.Zero(t, peer.settlementAssignmentRequests(), "dedicated reads do not request unused settlement response pages")
+	require.Equal(t, 1, peer.settlementAssignmentRequests(), "dedicated ACKs request a committed replacement page")
 	require.Equal(t, 1, peer.count(clusterqueue.RequeueMessage))
 	require.Equal(t, 1, peer.count(clusterqueue.AckMessage))
 	require.Equal(t, 1, peer.count(clusterqueue.ReleaseQueueSession), "the explicitly closed handle releases exactly once")

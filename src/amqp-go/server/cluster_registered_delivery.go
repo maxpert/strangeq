@@ -6,6 +6,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/maxpert/amqp-go/internal/clusterpayload"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 )
 
@@ -134,7 +135,7 @@ func (entry *clusterConsumer) waitForManualPage(timer *time.Timer, cursor cluste
 }
 
 func (s *clusterSession) requestAssignmentPage(command *clusterqueue.QueueCommand) {
-	if !s.autoAssign || s.externalAssignment || s.push != nil || command.Kind != clusterqueue.AckMessage &&
+	if !s.autoAssign || s.push != nil || command.Kind != clusterqueue.AckMessage &&
 		(command.Kind != clusterqueue.SettleBatch || command.Settlement != clusterqueue.AckMessage) {
 		return
 	}
@@ -170,6 +171,7 @@ func (s *clusterSession) bufferAssignmentPage(requested *clusterqueue.AttemptID,
 	if s.assignmentPage.through <= s.assignmentCursor {
 		s.assignmentPage = page
 	} else if !s.assignmentPage.extend(page) {
+		clusterqueue.ReleaseDeliveryBodies(page.deliveries)
 		return
 	}
 	if s.assignmentWait != nil && s.assignmentPage.ready(s.assignmentCursor) {
@@ -194,6 +196,53 @@ func (s *clusterSession) takeBufferedAssignmentPage() bufferedAssignmentPage {
 	clusterqueue.ReleaseDeliveryBodies(page.deliveries[:start])
 	page.deliveries = page.deliveries[start:]
 	return page
+}
+
+// takeBufferedAssignmentPageBounded gives a dedicated assignment handle only
+// the prefix requested by its protocol. The remainder stays in the session's
+// existing mailbox and is consumed without another runtime read.
+// The caller holds the broker lock.
+func (s *clusterSession) takeBufferedAssignmentPageBounded(maxCount, maxBytes int) bufferedAssignmentPage {
+	page := s.takeBufferedAssignmentPage()
+	if len(page.deliveries) == 0 {
+		return page
+	}
+	limit := min(maxCount, clusterqueue.MaxClaimBatchMessages, len(page.deliveries))
+	maxBytes = min(maxBytes, clusterqueue.MaxClaimBatchBytes)
+	count, bytes := 0, 0
+	for count < limit {
+		size := assignmentDeliveryBytes(page.deliveries[count])
+		// As with ordinary assignment reads, one oversized first message is
+		// allowed; the byte budget bounds every additional message.
+		if count != 0 && size > maxBytes-bytes {
+			break
+		}
+		bytes += size
+		count++
+	}
+	if count == len(page.deliveries) {
+		return page
+	}
+	prefix := page
+	prefix.deliveries = page.deliveries[:count]
+	prefix.through = prefix.deliveries[count-1].Attempt
+	page.after = prefix.through
+	page.deliveries = page.deliveries[count:]
+	s.assignmentPage = page
+	return prefix
+}
+
+func assignmentDeliveryBytes(delivery clusterqueue.Delivery) int {
+	if !delivery.Packed {
+		return len(delivery.Body)
+	}
+	size, err := clusterpayload.EnvelopeSize(delivery.Body)
+	if err != nil {
+		// DecodeAssignmentPage already validated a packed envelope. Retaining
+		// this fallback keeps a malformed in-memory fixture safely bounded.
+		return len(delivery.Body)
+	}
+	return size
 }
 
 func assignmentEnded(err error) bool {

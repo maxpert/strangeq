@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"runtime"
@@ -18,10 +19,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Server-integration tests. Deterministic hooks:
-// storage.SetWALGroupCommitFsyncForTest gates durability, the limiter's
-// Stats/hooks expose leasing, and net.Pipe rigs drive the reader directly.
-// Channel waits carry a 30 s liveness bound; no sleeps.
+// Server integration tests exercise leases with the live journal, limiter
+// counters, and net.Pipe fixtures for the frame reader.
 
 // --- harness ---------------------------------------------------------------
 
@@ -664,7 +663,18 @@ func TestLease_HeaderOnlyStallClosesAtOwedDeadline(t *testing.T) {
 
 	// Wait on the close event (not on time): the connection must die at the
 	// owed deadline (200 ms) even though heartbeats keep arriving.
-	r.expectEOF()
+	r.armStallCap()
+	for {
+		frame, err := protocol.ReadFrameOptimizedWithLimit(r.r, 131072+8)
+		if err != nil {
+			require.True(t, errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, net.ErrClosed),
+				"expected EOF/reset, got %v", err)
+			break
+		}
+		require.Equal(t, byte(protocol.FrameHeartbeat), frame.Type)
+		require.Zero(t, frame.Channel)
+		protocol.PutFrame(frame)
+	}
 	require.Eventually(t, func() bool { return probe.bodyStallCloses.Load() == 1 }, 30*time.Second, time.Millisecond,
 		"the close must be accounted as a body stall, not a heartbeat death")
 	require.Eventually(t, func() bool { return leaseUsed(srv) == 0 }, 30*time.Second, time.Millisecond,

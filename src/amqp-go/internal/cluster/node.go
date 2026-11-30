@@ -514,7 +514,9 @@ func (n *Node) openGroup(id uint64, peers []uint64) error {
 	}
 	var gatherProposal func([]byte) time.Duration
 	if n.cfg.ExperimentalAssignments && !isControl {
-		gatherProposal = gatherSettlement
+		gatherProposal = func(data []byte) time.Duration {
+			return gatherSettlement(data, n.cfg.EnableMQTTGroup)
+		}
 	}
 	peerPressure, peerDebit := n.peerPressure(id)
 	g, err := n.journal.OpenGroup(clusterraft.Config{
@@ -544,11 +546,19 @@ func (n *Node) openGroup(id uint64, peers []uint64) error {
 	return nil
 }
 
-func gatherSettlement(data []byte) time.Duration {
-	if len(data) <= 4096 && clusterqueue.IsSettlementCommand(data) {
-		return 125 * time.Microsecond
+func gatherSettlement(data []byte, mqttEnabled bool) time.Duration {
+	if len(data) > 4096 || !clusterqueue.IsSettlementCommand(data) {
+		return 0
 	}
-	return 0
+	if mqttEnabled {
+		command, err := clusterqueue.DecodeCommand(data)
+		if err == nil && len(command.Attempts) <= 4 && strings.HasPrefix(command.Queue, clustermqtt.OfflineSessionQueuePrefix) {
+			// A sparse MQTT settlement can share a journal sync with the next
+			// publication. Busy subscribers already amortize the sync.
+			return 450 * time.Microsecond
+		}
+	}
+	return 125 * time.Microsecond
 }
 
 func (n *Node) group(id uint64) *clusterraft.Group {

@@ -7,6 +7,9 @@ import (
 	"github.com/tinylib/msgp/msgp"
 )
 
+// OfflineSessionQueuePrefix identifies the durable queue backing a session.
+const OfflineSessionQueuePrefix = "\x00mqtt.session."
+
 // Op identifies the mutation encoded in a Command.
 type Op uint8
 

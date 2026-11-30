@@ -212,6 +212,33 @@ func TestDurableQoS1IdentityWaitsForRestoredQoS2PacketID(t *testing.T) {
 	require.True(t, publish.Dup)
 }
 
+func TestOfflineRefillWaitsForOlderDeliveriesToReleaseCredit(t *testing.T) {
+	offline := newMemOfflineStore()
+	store := newTestClusterStore(t, 7, clustermqtt.NewMachine(nil), offline)
+	claim := claimPersistentTestSession(t, store, "occupied-receive-credit")
+	server := NewServer(Config{PersistentStore: store, MaxPacketSize: 64 << 10})
+	sess := readyPersistentTestSession("occupied-receive-credit", claim)
+	sess.receiveMaximum = 4
+	for id := uint16(100); id < 104; id++ {
+		sess.qos2Sent[id] = struct{}{}
+	}
+	for i := 0; i < 80; i++ {
+		require.NoError(t, store.EnqueueOffline(t.Context(), sess.clientID, sess.queueGeneration, OfflineMessage{
+			Topic: "jobs/one", Payload: make([]byte, 4<<10), QoS: 1,
+		}))
+	}
+	require.True(t, server.refillOffline(sess))
+	require.Empty(t, sess.offlineDeliveries, "still-queued payloads should not be claimed")
+	require.Empty(t, sess.pendingQoS2)
+	require.True(t, sess.offlineMore)
+
+	delete(sess.qos2Sent, 100)
+	require.True(t, server.refillOffline(sess))
+	require.Len(t, sess.offlineDeliveries, 1)
+	require.Len(t, sess.outbox, 1)
+	require.Empty(t, sess.pendingQoS2)
+}
+
 func TestDurableQoS1CollisionRefillsAfterDirectQoS1Ack(t *testing.T) {
 	offline := newMemOfflineStore()
 	store := newTestClusterStore(t, 7, clustermqtt.NewMachine(nil), offline)

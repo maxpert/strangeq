@@ -44,12 +44,20 @@ func (s *ClusterQueueStore) DeleteQueue(ctx context.Context, queueName string) e
 }
 
 func (s *ClusterQueueStore) Enqueue(ctx context.Context, queueName string, msg OfflineMessage, ttl time.Duration) error {
-	if err := ctx.Err(); err != nil {
+	result, err := s.submitOffline(ctx, queueName, msg, ttl, nil, false)
+	if err != nil {
 		return err
+	}
+	return <-result
+}
+
+func (s *ClusterQueueStore) submitOffline(ctx context.Context, queueName string, msg OfflineMessage, ttl time.Duration, onCommit func(), pipeline bool) (<-chan error, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	body, err := json.Marshal(msg)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	p := &protocol.Message{Body: body, DeliveryMode: 2, ContentType: "application/vnd.strangeq.mqtt+json", Mandatory: true}
 	if ttl > 0 {
@@ -59,7 +67,7 @@ func (s *ClusterQueueStore) Enqueue(ctx context.Context, queueName string, msg O
 		}
 		p.Expiration = strconv.FormatInt(millis, 10)
 	}
-	return s.enqueuePublish(ctx, queueName, p)
+	return s.submitPublish(ctx, queueName, p, onCommit, pipeline)
 }
 
 func (s *ClusterQueueStore) Drain(ctx context.Context, queueName string, maxCount int) ([]OfflineMessage, error) {

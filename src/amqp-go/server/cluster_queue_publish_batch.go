@@ -21,15 +21,27 @@ type clusterQueuePublishItem struct {
 // successful result is returned only after the batch proposal that contains
 // that message has completed.
 func (b *ClusterBroker) PublishMessageBatch(queue string, messages []*protocol.Message) []error {
-	switch len(messages) {
-	case 0:
+	if len(messages) == 0 {
 		return nil
-	case 1:
-		return []error{b.PublishMessage("", queue, messages[0])}
+	}
+	errs := make([]error, len(messages))
+	b.PublishMessageBatchResults(queue, messages, func(index int, err error) {
+		errs[index] = err
+	})
+	return errs
+}
+
+// PublishMessageBatchResults streams outcomes by index. A committed prefix is
+// reported before waiting for capacity for the suffix, so the receiver can
+// deliver and settle the prefix while the submission is still in progress.
+func (b *ClusterBroker) PublishMessageBatchResults(queue string, messages []*protocol.Message, complete func(int, error)) {
+	if len(messages) == 1 {
+		complete(0, b.PublishMessage("", queue, messages[0]))
+		return
 	}
 
-	errs := make([]error, len(messages))
 	items := make([]clusterQueuePublishItem, len(messages))
+	errs := make([]error, len(messages))
 	now := time.Now()
 	for i, message := range messages {
 		header, err := encodeClusterMessageHeader(message)
@@ -47,11 +59,12 @@ func (b *ClusterBroker) PublishMessageBatch(queue string, messages []*protocol.M
 
 	for start := 0; start < len(items); {
 		if errs[start] != nil {
+			complete(start, errs[start])
 			start++
 			continue
 		}
 		if items[start].logical > clusterqueue.MaxPublishEnvelopeBytes {
-			errs[start] = broker.ErrMaxLengthExceeded
+			complete(start, broker.ErrMaxLengthExceeded)
 			start++
 			continue
 		}
@@ -66,40 +79,41 @@ func (b *ClusterBroker) PublishMessageBatch(queue string, messages []*protocol.M
 			end++
 		}
 		if end-start < 2 {
-			errs[start] = b.publishDirectItem(newCapacityWaiter(nil), queue, items[start])
+			complete(start, b.publishDirectItem(newCapacityWaiter(nil), queue, items[start]))
 			start++
 			continue
 		}
 
-		batch := items[start:end]
-		batchErrs := b.publishDirectBatch(queue, batch)
-		for i, err := range batchErrs {
-			errs[start+i] = err
-		}
+		b.publishDirectBatch(queue, items[start:end], func(index int, err error) {
+			complete(start+index, err)
+		})
 		start = end
 	}
-	return errs
 }
 
 // publishDirectBatch submits a protocol-sized run. A partial response commits
 // its Count-prefix; only a capacity-refused suffix is retried.
-func (b *ClusterBroker) publishDirectBatch(queue string, items []clusterQueuePublishItem) []error {
-	errs := make([]error, len(items))
+func (b *ClusterBroker) publishDirectBatch(queue string, items []clusterQueuePublishItem, complete func(int, error)) {
 	wait := newCapacityWaiter(nil)
 	target := clusterTarget{Queue: queue}
 	key := b.capacityKey(queue)
 	offset := 0
 	var busy busyBackoff
+	failRemaining := func(err error) {
+		for index := offset; index < len(items); index++ {
+			complete(index, err)
+		}
+	}
 
 	for offset < len(items) {
 		remaining := items[offset:]
 		if len(remaining) == 1 {
-			errs[offset] = b.publishDirectItem(wait, queue, remaining[0])
+			complete(offset, b.publishDirectItem(wait, queue, remaining[0]))
 			break
 		}
 		probe, err := b.capacity.admit(wait, key)
 		if err != nil {
-			fillErrors(errs[offset:], err)
+			failRemaining(err)
 			break
 		}
 		records := make([]clusterqueue.PublishRecord, len(remaining))
@@ -114,19 +128,19 @@ func (b *ClusterBroker) publishDirectBatch(queue string, items []clusterQueuePub
 			if isBusy(err) {
 				b.capacity.refused(key, probe)
 				if waitErr := busy.wait(wait); waitErr != nil {
-					fillErrors(errs[offset:], waitErr)
+					failRemaining(waitErr)
 					break
 				}
 				continue
 			}
 			b.capacity.released(key, probe)
-			fillErrors(errs[offset:], err)
+			failRemaining(err)
 			break
 		}
 		result, err := clusterqueue.DecodeResponse(wire)
 		if err != nil {
 			b.capacity.released(key, probe)
-			fillErrors(errs[offset:], err)
+			failRemaining(err)
 			break
 		}
 		outcome := result.Err()
@@ -137,7 +151,7 @@ func (b *ClusterBroker) publishDirectBatch(queue string, items []clusterQueuePub
 			outcome != nil && result.Count == 0
 		if !valid {
 			b.capacity.released(key, probe)
-			fillErrors(errs[offset:], fmt.Errorf("invalid cluster queue publish batch outcome (count %d)", result.Count))
+			failRemaining(fmt.Errorf("invalid cluster queue publish batch outcome (count %d)", result.Count))
 			break
 		}
 		committed := int(result.Count)
@@ -147,28 +161,30 @@ func (b *ClusterBroker) publishDirectBatch(queue string, items []clusterQueuePub
 				logical += item.logical
 			}
 			b.depth.observePublish(queue, result.Queue, logical, committed)
-			offset += committed
 		}
-		switch {
-		case outcome == nil:
-			b.capacity.accepted(key)
-		case errors.Is(outcome, clusterqueue.ErrCapacity):
+		capacityRefused := errors.Is(outcome, clusterqueue.ErrCapacity)
+		if capacityRefused {
 			b.capacity.refused(key, probe)
+		} else {
+			b.capacity.accepted(key)
+		}
+		for index := offset; index < offset+committed; index++ {
+			complete(index, nil)
+		}
+		offset += committed
+		switch {
+		case outcome == nil, capacityRefused:
 		case errors.Is(outcome, clusterqueue.ErrQueueNotFound), errors.Is(outcome, clusterqueue.ErrQueueIncarnation):
-			b.capacity.accepted(key)
-			fillErrors(errs[offset:], broker.ErrNoRoute)
-			return errs
+			failRemaining(broker.ErrNoRoute)
+			return
 		case errors.Is(outcome, clusterqueue.ErrMaxLength):
-			b.capacity.accepted(key)
-			fillErrors(errs[offset:], broker.ErrMaxLengthExceeded)
-			return errs
+			failRemaining(broker.ErrMaxLengthExceeded)
+			return
 		default:
-			b.capacity.accepted(key)
-			fillErrors(errs[offset:], outcome)
-			return errs
+			failRemaining(outcome)
+			return
 		}
 	}
-	return errs
 }
 
 func (b *ClusterBroker) publishDirectItem(wait *capacityWaiter, queue string, item clusterQueuePublishItem) error {
@@ -186,11 +202,5 @@ func (b *ClusterBroker) publishDirectItem(wait *capacityWaiter, queue string, it
 	default:
 		b.depth.observePublish(queue, result.Queue, item.logical, 1)
 		return nil
-	}
-}
-
-func fillErrors(dst []error, err error) {
-	for i := range dst {
-		dst[i] = err
 	}
 }

@@ -9,8 +9,10 @@ import (
 )
 
 const (
-	clusterSettlementGatherDelay = 125 * time.Microsecond
-	clusterSettlementGatherLimit = 8
+	clusterSettlementGatherDelay        = 125 * time.Microsecond
+	clusterSettlementGatherLimit        = 8
+	clusterBarrierSettlementGatherDelay = 250 * time.Microsecond
+	clusterBarrierSettlementGatherLimit = 32
 )
 
 // The frame processor owns this list. Tags retain the client's exact frame
@@ -21,7 +23,8 @@ type clusterSingleSettlementBatch struct {
 	methodID    uint16
 	tags        [clusterqueue.MaxSettlementBatch]uint64
 	count       int
-	allowGather bool
+	gatherDelay time.Duration
+	gatherLimit int
 	gatherTimer *time.Timer
 	gatherReady <-chan time.Time
 	gatherUntil time.Time
@@ -74,13 +77,13 @@ func (a *clusterSingleSettlementBatch) gatherExpired() bool {
 // Wait once at a transient idle point for another small wave of exact settlements.
 // Larger runs already amortize the durable mutation and flush at idle.
 func (a *clusterSingleSettlementBatch) waitAtIdle() bool {
-	if !a.allowGather || a.count >= clusterSettlementGatherLimit {
+	if a.count >= a.gatherLimit {
 		return false
 	}
 	if a.gatherReady != nil {
 		return !a.gatherExpired()
 	}
-	a.gatherUntil = time.Now().Add(clusterSettlementGatherDelay)
+	a.gatherUntil = time.Now().Add(a.gatherDelay)
 	wait := time.Until(a.gatherUntil)
 	if a.gatherTimer == nil {
 		a.gatherTimer = time.NewTimer(wait)
@@ -168,11 +171,10 @@ const (
 	settleFlushFirst                      // a synchronous run must commit before this tag queues
 )
 
-// queueSettle validates one known wire tag against the broker's delivery map
-// and, for a default-mode manual consumer delivery, queues its settlement on
-// the session. syncPending means earlier tags of this run still wait to settle
-// synchronously, so a queueable tag must wait for them.
-func (b *ClusterBroker) queueSettle(channel *protocol.Channel, tag uint64, ref protocol.WireDeliveryRef, kind clusterqueue.QueueCommandKind, syncPending bool) settleOutcome {
+// queueSettle validates the leading tag, then queues as many consecutive tags
+// for that same asynchronous consumer session as possible before waking it.
+// syncPending means earlier tags must settle synchronously first.
+func (b *ClusterBroker) queueSettle(channel *protocol.Channel, tags []uint64, ref protocol.WireDeliveryRef, kind clusterqueue.QueueCommandKind, syncPending bool) (settleOutcome, int) {
 	b.mu.Lock()
 	delivery, ok := b.deliveries[ref.MsgID]
 	if !ok || delivery.Consumer != ref.ConsumerID {
@@ -180,43 +182,59 @@ func (b *ClusterBroker) queueSettle(channel *protocol.Channel, tag uint64, ref p
 		if !ok && ended && record.consumer == ref.ConsumerID {
 			if syncPending {
 				b.mu.Unlock()
-				return settleFlushFirst
+				return settleFlushFirst, 0
 			}
 			b.forgetEndedLocked(ref.MsgID)
 			b.mu.Unlock()
-			channel.TakeWireTag(tag)
+			channel.TakeWireTag(tags[0])
 			b.lateSettlesIgnored.Add(1)
-			return settleIgnored
+			return settleIgnored, 1
 		}
 		b.mu.Unlock()
-		return settleMissing
+		return settleMissing, 0
 	}
 	session := delivery.Session
 	if ref.IsGet || session.settles == nil {
 		b.mu.Unlock()
-		return settleSync
+		return settleSync, 0
 	}
 	if syncPending {
 		b.mu.Unlock()
-		return settleFlushFirst
+		return settleFlushFirst, 0
 	}
 	delete(b.deliveries, ref.MsgID)
 	if session.ctx.Err() != nil {
 		b.mu.Unlock()
-		channel.TakeWireTag(tag)
+		channel.TakeWireTag(tags[0])
 		b.lateSettlesIgnored.Add(1)
-		return settleIgnored
+		return settleIgnored, 1
 	}
-	one := [1]clusterqueue.AttemptID{delivery.Attempt}
-	wake := session.settles.push(kind, one[:])
+	attempts := [clusterqueue.MaxSettlementBatch]clusterqueue.AttemptID{delivery.Attempt}
+	count := 1
+	for _, tag := range tags[1:min(len(tags), len(attempts))] {
+		next, known := channel.ResolveWireTag(tag)
+		if !known || next.IsGet {
+			break
+		}
+		entry, found := b.deliveries[next.MsgID]
+		if !found || entry.Session != session || entry.Consumer != next.ConsumerID {
+			break
+		}
+		delete(b.deliveries, next.MsgID)
+		attempts[count] = entry.Attempt
+		count++
+	}
+	wake := session.settles.push(kind, attempts[:count])
 	b.mu.Unlock()
-	channel.TakeWireTag(tag)
+	for _, tag := range tags[:count] {
+		channel.TakeWireTag(tag)
+	}
 	session.wakeCredit()
 	if wake != nil {
 		wake()
 	}
 	session.kickSettlePump()
-	return settleQueued
+	return settleQueued, count
 }
 
 // settleClusterSingleFrames settles single acks, rejects or nacks in frame
@@ -293,14 +311,15 @@ func (s *Server) settleClusterSingleFrames(conn *protocol.Connection, broker *Cl
 			}
 			return s.unknownDeliveryTag(conn, channelID, tag, methodID)
 		}
-		switch broker.queueSettle(channel, tag, ref, kind, i > start) {
+		outcome, count := broker.queueSettle(channel, tags[i:], ref, kind, i > start)
+		switch outcome {
 		case settleFlushFirst:
 			if err := flushRun(i); err != nil {
 				return err
 			}
 		case settleQueued:
-			queued++
-			i++
+			queued += count
+			i += count
 			start = i
 		case settleIgnored:
 			i++

@@ -48,15 +48,11 @@ type clusterSession struct {
 	incarnation clusterqueue.QueueID
 	owner       string
 	autoAssign  bool
-	// externalAssignment is a dedicated registered-assignment handle. It reads
-	// pages directly and must not ask settlements to fill the AMQP dispatcher's
-	// assignmentPage mailbox.
-	externalAssignment bool
-	consumer           bool
-	push               *pushSession // non-nil: the machine assigns and the gateway polls for pages
-	ctx                context.Context
-	cancel             context.CancelFunc
-	creditWake         chan struct{}
+	consumer    bool
+	push        *pushSession // non-nil: the machine assigns and the gateway polls for pages
+	ctx         context.Context
+	cancel      context.CancelFunc
+	creditWake  chan struct{}
 
 	mu        sync.Mutex
 	seq       uint64 // the newest command applied; issued is the newest sent

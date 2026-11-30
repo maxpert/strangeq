@@ -1,0 +1,139 @@
+package mqtt
+
+import (
+	"bufio"
+	"net"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/maxpert/amqp-go/internal/cluster"
+	"github.com/maxpert/amqp-go/internal/clusterraft"
+	"github.com/maxpert/amqp-go/server"
+	"github.com/stretchr/testify/require"
+)
+
+func TestBufferedQoS1PublishesWaitForDurabilityAndKeepPacketOrder(t *testing.T) {
+	node, err := cluster.OpenLocal(cluster.Config{
+		Directory: t.TempDir(), Shards: 1, EnableMQTTGroup: true,
+		NewMachine: func(uint64) clusterraft.Machine { return server.NewClusterHotPayloadMachine(nil) },
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, node.Close()) })
+	gated := &gatedQueuePublishSubmitter{
+		node: node, holdSingles: true, started: make(chan struct{}, 1), release: make(chan struct{}),
+	}
+	queue := NewClusterQueueStore(server.NewClusterBroker(gated))
+	_, nodeID := node.Identity()
+	store, err := NewClusterSessionStore(ClusterStoreConfig{
+		NodeID: nodeID, Machine: node.MQTTMachine(), Submitter: node, OfflineQueues: queue,
+	})
+	require.NoError(t, err)
+	node.SetMQTTOnChange(store.OnChange)
+	srv := NewServer(Config{Address: "127.0.0.1:0", PersistentStore: store})
+	require.NoError(t, srv.Start())
+	t.Cleanup(func() { require.NoError(t, srv.Stop()) })
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(gated.release) }) }
+	t.Cleanup(release)
+
+	dial := func(clientID string, expiry uint32) (net.Conn, *bufio.Reader) {
+		conn, err := net.DialTimeout("tcp", srv.Addr().String(), 5*time.Second)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = conn.Close() })
+		require.NoError(t, conn.SetDeadline(time.Now().Add(10*time.Second)))
+		reader := bufio.NewReader(conn)
+		require.NoError(t, WritePacket(conn, &ConnectPacket{
+			ProtocolName: "MQTT", ProtocolLevel: ProtocolMQTT50, ClientID: clientID, CleanStart: true,
+			Properties: Properties{SessionExpiryInterval: &expiry},
+		}, ProtocolMQTT50))
+		reply, err := ReadPacket(reader, ProtocolMQTT50, DefaultMaxPacketSize)
+		require.NoError(t, err)
+		require.Equal(t, ConnAckAccepted, reply.(*ConnAckPacket).ReasonCode)
+		return conn, reader
+	}
+	const clientID = "batch-subscriber"
+	const topic = "batched/publish"
+	sub, subReader := dial(clientID, 60)
+	require.NoError(t, WritePacket(sub, &SubscribePacket{
+		PacketID: 1, Subscriptions: []Subscription{{TopicFilter: topic, QoS: 1}},
+	}, ProtocolMQTT50))
+	reply, err := ReadPacket(subReader, ProtocolMQTT50, DefaultMaxPacketSize)
+	require.NoError(t, err)
+	require.IsType(t, &SubAckPacket{}, reply)
+	record, ok := node.MQTTMachine().Session(clientID)
+	require.True(t, ok)
+	queueName := OfflineSessionQueueNameForGeneration(clientID, record.QueueGeneration)
+
+	pub, pubReader := dial("batch-publisher", 0)
+	var wire [][]byte
+	ids := []uint16{8, 3, 17}
+	for i, id := range ids {
+		packet, err := EncodePacket(&PublishPacket{Topic: topic, QoS: 1, PacketID: id, Payload: []byte{byte(i)}}, ProtocolMQTT50)
+		require.NoError(t, err)
+		wire = append(wire, packet)
+	}
+	ping, err := EncodePacket(&PingReqPacket{}, ProtocolMQTT50)
+	require.NoError(t, err)
+	_, err = pub.Write(wire[0])
+	require.NoError(t, err)
+
+	select {
+	case <-gated.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("durable publish did not reach the barrier")
+	}
+	// The remaining packets are separate network reads, and the second is
+	// fragmented after its fixed header. They must still join the first
+	// publish's durability window instead of waiting for its PUBACK.
+	_, err = pub.Write(wire[1][:1])
+	require.NoError(t, err)
+	time.Sleep(time.Millisecond)
+	_, err = pub.Write(wire[1][1:])
+	require.NoError(t, err)
+	_, err = pub.Write(wire[2])
+	require.NoError(t, err)
+	_, err = pub.Write(ping)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		queue.publishMu.Lock()
+		defer queue.publishMu.Unlock()
+		return queue.publish[queueName] != nil && queue.publish[queueName].pendingCount == len(ids)
+	}, 2*time.Second, time.Millisecond, "later publishes must be admitted while the first durable commit is blocked")
+	require.NoError(t, pub.SetReadDeadline(time.Now().Add(30*time.Millisecond)))
+	_, err = pubReader.Peek(1)
+	require.Error(t, err, "PUBACK cannot precede durable commit")
+	require.NoError(t, pub.SetReadDeadline(time.Now().Add(5*time.Second)))
+	release()
+	var subscriberAcks []byte
+	for i, id := range ids {
+		reply, err := ReadPacket(pubReader, ProtocolMQTT50, DefaultMaxPacketSize)
+		require.NoError(t, err)
+		ack := reply.(*PubAckPacket)
+		require.Equal(t, id, ack.PacketID)
+		require.Equal(t, ReasonSuccess, ack.ReasonCode)
+		delivery, err := ReadPacket(subReader, ProtocolMQTT50, DefaultMaxPacketSize)
+		require.NoError(t, err)
+		publish := delivery.(*PublishPacket)
+		require.Equal(t, []byte{byte(i)}, publish.Payload)
+		ackWire, err := EncodePacket(&PubAckPacket{PacketID: publish.PacketID}, ProtocolMQTT50)
+		require.NoError(t, err)
+		subscriberAcks = append(subscriberAcks, ackWire...)
+	}
+	srv.clientsMu.RLock()
+	subscriberSession := srv.clients[clientID]
+	srv.clientsMu.RUnlock()
+	require.NotNil(t, subscriberSession)
+	require.Eventually(t, func() bool { return subscriberSession.offlineWork.Load() == 0 }, time.Second, time.Millisecond)
+	_, err = sub.Write(subscriberAcks)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		subscriberSession.inflightMu.Lock()
+		defer subscriberSession.inflightMu.Unlock()
+		return len(subscriberSession.offlineDeliveries) == 0
+	}, time.Second, time.Millisecond)
+	require.EqualValues(t, 1, gated.settlements.Load(), "the buffered subscriber ACKs settle together")
+	reply, err = ReadPacket(pubReader, ProtocolMQTT50, DefaultMaxPacketSize)
+	require.NoError(t, err)
+	require.IsType(t, &PingRespPacket{}, reply)
+}

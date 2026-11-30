@@ -10,10 +10,43 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/maxpert/amqp-go/internal/clustermqtt"
+	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/internal/clusterraft"
 	"github.com/stretchr/testify/require"
 )
+
+func TestSettlementGatherKeepsLongerWindowForSparseMQTT(t *testing.T) {
+	mqttQueue := clustermqtt.OfflineSessionQueuePrefix + "subscriber"
+	for _, tc := range []struct {
+		name, queue string
+		mqttEnabled bool
+		attempts    []clusterqueue.AttemptID
+		want        time.Duration
+	}{
+		{"single MQTT ACK", mqttQueue, true, nil, 450 * time.Microsecond},
+		{"sparse MQTT batch", mqttQueue, true, []clusterqueue.AttemptID{1, 2, 3, 4}, 450 * time.Microsecond},
+		{"busy MQTT batch", mqttQueue, true, []clusterqueue.AttemptID{1, 2, 3, 4, 5}, 125 * time.Microsecond},
+		{"AMQP on MQTT-enabled broker", "jobs", true, nil, 125 * time.Microsecond},
+		{"MQTT disabled", mqttQueue, false, nil, 125 * time.Microsecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			command := clusterqueue.QueueCommand{
+				Kind: clusterqueue.AckMessage, Queue: tc.queue, Incarnation: 1,
+				Session: 1, Owner: "broker", Sequence: 1, Attempt: 1,
+			}
+			if len(tc.attempts) != 0 {
+				command.Kind, command.Settlement = clusterqueue.SettleBatch, clusterqueue.AckMessage
+				command.Attempt, command.Attempts = 0, tc.attempts
+			}
+			wire, err := clusterqueue.EncodeCommand(command)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, gatherSettlement(wire, tc.mqttEnabled))
+		})
+	}
+}
 
 func journalTestPeerAddress(t *testing.T) string {
 	t.Helper()

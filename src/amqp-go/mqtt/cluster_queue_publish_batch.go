@@ -13,6 +13,8 @@ const (
 	clusterQueuePublishPendingBytes    = 4 * clusterqueue.MaxPublishBatchBytes
 	clusterQueuePublishGatherWindow    = 150 * time.Microsecond
 	clusterQueuePublishReadyBatch      = 4
+	clusterQueuePipelinedGatherWindow  = 250 * time.Microsecond
+	clusterQueuePipelinedReadyBatch    = 32
 	// Enqueue constructs a fixed, small AMQP envelope (delivery mode, content
 	// type, mandatory flag, and at most one decimal expiration). Reserving 512
 	// bytes keeps every gathered multi-message run within the cluster batch's
@@ -21,10 +23,12 @@ const (
 )
 
 type clusterQueuePublishRequest struct {
-	message *protocol.Message
-	bytes   int
-	wire    int
-	result  chan error
+	message  *protocol.Message
+	bytes    int
+	wire     int
+	result   chan error
+	onCommit func()
+	pipeline bool
 }
 
 type clusterQueuePublishQueue struct {
@@ -34,20 +38,20 @@ type clusterQueuePublishQueue struct {
 	pendingBytes int
 }
 
-// enqueuePublish reserves bounded space before handing a request to the lazy
-// per-queue publisher. Once admitted, it waits for the durable result even if
-// the caller's context is subsequently canceled, matching PublishMessage's
-// submission semantics.
-func (s *ClusterQueueStore) enqueuePublish(ctx context.Context, queue string, message *protocol.Message) error {
+// submitPublish admits the request in queue order. Its result becomes
+// available only after the worker learns the durable outcome.
+func (s *ClusterQueueStore) submitPublish(ctx context.Context, queue string, message *protocol.Message, onCommit func(), pipeline bool) (<-chan error, error) {
 	req := &clusterQueuePublishRequest{
-		message: message,
-		bytes:   len(message.Body),
-		wire:    4 + clusterQueuePublishHeaderReserve + len(message.Body),
-		result:  make(chan error, 1),
+		message:  message,
+		bytes:    len(message.Body),
+		wire:     4 + clusterQueuePublishHeaderReserve + len(message.Body),
+		result:   make(chan error, 1),
+		onCommit: onCommit,
+		pipeline: pipeline,
 	}
 	for {
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
 		s.publishMu.Lock()
 		q := s.publish[queue]
@@ -69,13 +73,13 @@ func (s *ClusterQueueStore) enqueuePublish(ctx context.Context, queue string, me
 				go s.runPublishQueue(queue, q)
 			}
 			s.publishMu.Unlock()
-			return <-req.result
+			return req.result, nil
 		}
 		space := q.space
 		s.publishMu.Unlock()
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return nil, ctx.Err()
 		case <-space:
 		}
 	}
@@ -91,13 +95,15 @@ func (s *ClusterQueueStore) runPublishQueue(queue string, q *clusterQueuePublish
 		}
 		batch := []*clusterQueuePublishRequest{first}
 		batchBytes := first.wire
+		start := time.Now()
+		readyBatch := clusterQueuePublishReadyBatch
 		timer := time.NewTimer(clusterQueuePublishGatherWindow)
 	gather:
 		for len(batch) < clusterqueue.MaxPublishBatchMessages {
 			// Once a small batch is ready, take already queued work without
 			// waiting out the timer. Synchronous publishers cannot send
 			// their next messages until this batch reaches the barrier.
-			if len(batch) >= clusterQueuePublishReadyBatch && len(q.requests) == 0 {
+			if len(batch) >= readyBatch && len(q.requests) == 0 {
 				break
 			}
 			select {
@@ -108,6 +114,12 @@ func (s *ClusterQueueStore) runPublishQueue(queue string, q *clusterQueuePublish
 				}
 				batch = append(batch, req)
 				batchBytes += req.wire
+				// Only a follow-on packet from a publisher that still has
+				// unresolved writes warrants waiting for a wider burst.
+				if readyBatch == clusterQueuePublishReadyBatch && (first.pipeline || req.pipeline) {
+					readyBatch = clusterQueuePipelinedReadyBatch
+					timer.Reset(time.Until(start.Add(clusterQueuePipelinedGatherWindow)))
+				}
 			case <-timer.C:
 				break gather
 			}
@@ -123,10 +135,13 @@ func (s *ClusterQueueStore) runPublishQueue(queue string, q *clusterQueuePublish
 		for i, req := range batch {
 			messages[i] = req.message
 		}
-		errs := s.broker.PublishMessageBatch(queue, messages)
-		for i, req := range batch {
-			req.result <- errs[i]
-		}
+		s.broker.PublishMessageBatchResults(queue, messages, func(index int, err error) {
+			req := batch[index]
+			if err == nil && req.onCommit != nil {
+				req.onCommit()
+			}
+			req.result <- err
+		})
 
 		s.publishMu.Lock()
 		for _, req := range batch {

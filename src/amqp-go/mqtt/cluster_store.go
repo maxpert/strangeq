@@ -17,7 +17,7 @@ import (
 )
 
 // Offline queue naming prefixes for durable clusterqueue-backed MQTT queues.
-const OfflineSessionQueuePrefix = "\x00mqtt.session."
+const OfflineSessionQueuePrefix = clustermqtt.OfflineSessionQueuePrefix
 
 var (
 	ErrClusterStoreConfig = errors.New("mqtt: cluster store requires machine and submitter")

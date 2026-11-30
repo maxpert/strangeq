@@ -257,6 +257,37 @@ confirms/s row and `-v f=dlq:` for the dead-letter queue deliveries row.
 For peak RSS, sample the broker process once a second during the run, for example with
 `ps -o rss= -p PID`.
 
+### AMQP barrier follow-up on Linux ARM64
+
+These runs used Linux ARM64 containers on the same Apple Silicon host, one
+producer and consumer, one durable queue, and unique random 1 KiB persistent
+messages. Each run used a 30-second window, publisher confirms, 1,000 outstanding
+publishes, prefetch 100, and individual consumer acknowledgments. StrangeQ
+used `barrier` with 32 shards. RabbitMQ 4.4.0 used classic queues for the single
+broker and a verified three-member quorum queue for the replicated run.
+
+| Workload | StrangeQ average deliveries/s | RabbitMQ average deliveries/s | Peak RSS StrangeQ / RabbitMQ (MiB) |
+|---|---:|---:|---:|
+| Single broker, unrestricted offer | 32,849 | 57,269 | 71 / 288 |
+| Three voters, offered 18,000/s | 17,993 | 16,909 | 173–216 / 1,079 |
+
+Both three-voter configurations confirmed and drained about 540,000 messages,
+and their queues were empty after the run. StrangeQ repeated the delivery
+rate in a second run. RabbitMQ accumulated a backlog during the measurement
+window and drained it after publishing stopped.
+The rate is the average over the full measurement window. RSS is the peak
+of one-second samples, summed across voters for the three-voter comparison.
+All replicas ran on one host.
+
+Use the common perftest flags above with `-size 1024 -durable -multiack 1`.
+Add `-rate 18000` to reproduce the paced three-voter workload, and select
+`-queue-type quorum` when running it against RabbitMQ. Inspect the queue after
+the client exits to verify that deliveries and acknowledgments finished.
+
+The historical v0.15.0 single-broker barrier build reached 82,266 deliveries/s
+when rerun on the same host with the same client settings. It used the storage
+engine from that release.
+
 
 ## MQTT 5 head-to-head
 
@@ -376,6 +407,36 @@ With a distinct durable topic per publisher/subscriber pair, 32 pairs delivered
 8,467 msg/s for StrangeQ and 16,493 msg/s for RabbitMQ Classic. Both rates tracked
 publisher completions during the sample. Peak RSS was 115 MiB and 236 MiB,
 respectively. [Distinct-topic raw samples](benchmarks/mqtt-2026-11-30/persistent-classic-distinct-topics.jsonl)
+
+#### Pipelined publishers
+
+`mqtt-window-bench` used a window of 32 outstanding MQTT 5 QoS 1 publishes
+per client, a single persistent subscriber, and 1 KiB messages over TCP.
+The Linux ARM64 broker containers each had four CPUs and a 2 GiB memory
+limit. StrangeQ used barrier durability with registered queue assignments.
+Each run used two seconds of warmup and a 12-second measurement window.
+
+| Profile | StrangeQ deliveries/s | RabbitMQ classic deliveries/s | Peak RSS StrangeQ / RabbitMQ (MiB) |
+|---|---:|---:|---:|
+| Four publishers, offered 18,000/s | 18,003 | 18,000 | 65 / 245 |
+| One publisher, unrestricted offer | 15,352 | 19,356 | 55 / 274 |
+
+Every run drained all acknowledged message IDs with zero duplicates or
+ordering gaps. Including warmup and drain, the unrestricted run averaged
+15,448 msg/s for StrangeQ and 19,887 msg/s for RabbitMQ. StrangeQ's p99
+delivery latency in that run was 8.8 ms, compared with 1,069 ms for RabbitMQ.
+[Pipelined samples](benchmarks/mqtt-2026-11-30/persistent-pipelined.jsonl).
+
+An eMQTT-Bench repeat used four synchronous publishers offering 4,000
+messages/s. StrangeQ delivered 3,316/s over TCP and 3,470/s over WebSocket.
+RabbitMQ classic delivered about 4,000/s over each transport.
+[Synchronous samples](benchmarks/mqtt-2026-11-30/persistent-synchronous-repeat.jsonl).
+
+A repeat process-kill probe recovered 100 accepted offline payloads and
+eight online payloads awaiting subscriber acknowledgments on both brokers.
+StrangeQ replayed the eight online messages with their original packet IDs
+and `DUP=1`. RabbitMQ replayed them with `DUP=1` and different packet IDs.
+[Process-kill samples](benchmarks/mqtt-2026-11-30/recovery-repeat.jsonl).
 
 #### Three-voter StrangeQ check
 

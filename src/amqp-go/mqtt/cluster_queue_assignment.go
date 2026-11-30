@@ -11,7 +11,7 @@ import (
 // settlement operation. The caller holds the MQTT session's delivery lock.
 func (s *ClusterQueueStore) drainSessionAssignments(ctx context.Context, sess *clientSession, queue string, room int) ([]OfflineMessage, bool, error) {
 	if sess.offlineAssignment == nil {
-		credit := uint32(min(offlineReplayBatch, int(sess.receiveMaximum)))
+		credit := uint32(min(registeredOfflineWindow, int(sess.receiveMaximum)))
 		assignment, err := s.broker.OpenQueueAssignment(ctx, queue, credit)
 		if errors.Is(err, interfaces.ErrQueueNotFound) {
 			return nil, false, nil

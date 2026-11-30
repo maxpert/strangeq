@@ -6,9 +6,12 @@ import (
 	"errors"
 	"slices"
 	"time"
+
+	"github.com/maxpert/amqp-go/internal/clusterqueue"
 )
 
 const offlineReplayBatch = 16
+const registeredOfflineWindow = 2 * clusterqueue.MaxSettlementBatch
 
 const maxOfflineReplayBatches = defaultOutboxSize / offlineReplayBatch
 
@@ -60,12 +63,19 @@ func (s *Server) refillOfflineLocked(sess *clientSession) bool {
 		return true
 	default:
 	}
+	window := offlineReplayBatch
+	if queue := s.clusterOfflineQueue(); queue != nil && queue.broker.SupportsQueueAssignments() {
+		window = registeredOfflineWindow
+	}
+	window = min(window, int(sess.receiveMaximum))
 	for batches := 0; batches < maxOfflineReplayBatches; batches++ {
 		sess.inflightMu.Lock()
-		window := min(offlineReplayBatch, int(sess.receiveMaximum))
-		room := window - len(sess.offlineDeliveries)
+		room := min(window-len(sess.offlineDeliveries), int(sess.receiveMaximum)-len(sess.qos2Sent))
+		pendingLive := len(sess.pendingQoS2) != 0
 		sess.inflightMu.Unlock()
-		if room <= 0 {
+		if room <= 0 || pendingLive {
+			// The ACK path refills after older deliveries release credit.
+			// Keep durable payloads in the queue until they can be sent.
 			sess.offlineMore = true
 			return true
 		}
@@ -116,7 +126,9 @@ func (s *Server) refillOfflineLocked(sess *clientSession) bool {
 				return sess.offlineMore
 			}
 		}
-		if sent {
+		// A full registered page can leave room for more bounded reads.
+		fullPageWithRoom := sess.offlineAssignment != nil && len(queued) == clusterqueue.MaxClaimBatchMessages && len(queued) < room
+		if sent && !fullPageWithRoom {
 			return true
 		}
 		// A batch may consist entirely of expired or forbidden messages.
@@ -127,14 +139,12 @@ func (s *Server) refillOfflineLocked(sess *clientSession) bool {
 }
 
 func (s *Server) drainOfflineWithReady(ctx context.Context, sess *clientSession, room int) ([]OfflineMessage, bool, error) {
-	if store, ok := s.cfg.PersistentStore.(*ClusterSessionStore); ok {
-		if queue, ok := store.offline.(*ClusterQueueStore); ok {
-			name := OfflineSessionQueueNameForGeneration(sess.clientID, sess.queueGeneration)
-			if queue.broker.SupportsQueueAssignments() {
-				return queue.drainSessionAssignments(ctx, sess, name, room)
-			}
-			return queue.drainWithReady(ctx, name, room)
+	if queue := s.clusterOfflineQueue(); queue != nil {
+		name := OfflineSessionQueueNameForGeneration(sess.clientID, sess.queueGeneration)
+		if queue.broker.SupportsQueueAssignments() {
+			return queue.drainSessionAssignments(ctx, sess, name, room)
 		}
+		return queue.drainWithReady(ctx, name, room)
 	}
 	// Keep the existing acknowledgement-driven refill for stores that
 	// do not return the remaining ready depth with their claim.
@@ -142,10 +152,23 @@ func (s *Server) drainOfflineWithReady(ctx context.Context, sess *clientSession,
 	return messages, len(messages) != 0, err
 }
 
+func (s *Server) clusterOfflineQueue() *ClusterQueueStore {
+	if store, ok := s.cfg.PersistentStore.(*ClusterSessionStore); ok {
+		queue, _ := store.offline.(*ClusterQueueStore)
+		return queue
+	}
+	return nil
+}
+
 func (s *Server) releaseOfflineReservations(sess *clientSession) {
 	// Wait for an in-progress refill and settle received PUBACKs before release.
 	sess.deliveryMu.Lock()
-	_, _ = s.flushOfflineAcksLocked(sess)
+	for {
+		flushed, err := s.flushOfflineAcksLocked(sess)
+		if !flushed || err != nil {
+			break
+		}
+	}
 	assignment := sess.offlineAssignment
 	sess.inflightMu.Lock()
 	var pending []offlineDelivery
@@ -164,7 +187,7 @@ func (s *Server) releaseOfflineReservations(sess *clientSession) {
 		err := assignment.Close(ctx)
 		cancel()
 		if err == nil {
-			s.refillReplacementAfterRequeue(sess)
+			s.refillReplacementSession(sess)
 		} else {
 			// Let disconnection and Will processing proceed while the old
 			// lease has one more chance to release after a leader change.
@@ -172,7 +195,7 @@ func (s *Server) releaseOfflineReservations(sess *clientSession) {
 				ctx, cancel := s.storeContext()
 				defer cancel()
 				if assignment.Close(ctx) == nil {
-					s.refillReplacementAfterRequeue(sess)
+					s.refillReplacementSession(sess)
 				}
 			}()
 		}
@@ -187,9 +210,7 @@ func (s *Server) releaseOfflineReservations(sess *clientSession) {
 		_ = s.cfg.PersistentStore.RequeueOffline(ctx, sess.clientID, delivery.queueGeneration, delivery.deliveryID)
 		cancel()
 	}
-	if len(pending) != 0 {
-		s.refillReplacementAfterRequeue(sess)
-	}
+	s.refillReplacementSession(sess)
 }
 
 func (s *Server) settleOffline(sess *clientSession, packetID uint16) bool {
@@ -226,18 +247,42 @@ func (s *Server) ackOfflineDelivery(sess *clientSession, packetID uint16) (settl
 	return true, empty, nil
 }
 
-// PUBACK has no reply. Record it against the durable reservation so the
-// read loop can receive the rest of the window while settlement is in flight.
-func (s *Server) handlePubAck(sess *clientSession, id uint16) bool {
+func queueOfflineAck(sess *clientSession, id uint16) bool {
 	sess.inflightMu.Lock()
+	defer sess.inflightMu.Unlock()
 	delivery, offline := sess.offlineDeliveries[id]
 	if offline && !delivery.ackQueued {
 		delivery.ackQueued = true
 		sess.offlineDeliveries[id] = delivery
 		sess.offlineAcks = append(sess.offlineAcks, id)
 	}
-	sess.inflightMu.Unlock()
-	if offline {
+	return offline
+}
+
+// PUBACK has no reply. Collect adjacent ACKs already in the reader before
+// waking the durable settlement worker.
+func (s *Server) handlePubAckPacket(sess *clientSession, first *PubAckPacket) bool {
+	if !bufferedPacket(sess.reader, PacketPUBACK<<4, 0) || !queueOfflineAck(sess, first.PacketID) {
+		return s.handlePubAck(sess, first.PacketID)
+	}
+	for n := 1; n < clusterqueue.MaxSettlementBatch && bufferedPacket(sess.reader, PacketPUBACK<<4, 0); n++ {
+		packet, err := ReadPacket(sess.reader, sess.protocolLevel, s.cfg.MaxPacketSize)
+		if err != nil || s.cfg.PersistentStore != nil && s.fenceSuperseded(sess) {
+			s.scheduleOfflineWork(sess, offlineAckRequested)
+			return false
+		}
+		id := packet.(*PubAckPacket).PacketID
+		if !queueOfflineAck(sess, id) {
+			s.scheduleOfflineWork(sess, offlineAckRequested)
+			return s.handlePubAck(sess, id)
+		}
+	}
+	s.scheduleOfflineWork(sess, offlineAckRequested)
+	return true
+}
+
+func (s *Server) handlePubAck(sess *clientSession, id uint16) bool {
+	if queueOfflineAck(sess, id) {
 		s.scheduleOfflineWork(sess, offlineAckRequested)
 		return true
 	}
@@ -265,6 +310,17 @@ func (s *Server) advanceOffline(sess *clientSession, claimRequested bool) bool {
 			break
 		}
 		settled = true
+		if sess.offlineAssignment != nil {
+			// Deliver replacements from this committed settlement before
+			// another batch of acknowledgments waits on the journal.
+			sess.inflightMu.Lock()
+			pending := len(sess.offlineAcks) != 0
+			sess.inflightMu.Unlock()
+			if pending {
+				sess.offlineWork.Or(offlineAckRequested)
+			}
+			break
+		}
 	}
 	select {
 	case <-sess.done:
@@ -290,10 +346,10 @@ func (s *Server) requeueOfflineClaims(sess *clientSession, claimed []OfflineMess
 // Retain packet IDs and reservations until database acknowledgment, so
 // graceful shutdown can settle earlier PUBACKs before requeueing the rest.
 func (s *Server) flushOfflineAcksLocked(sess *clientSession) (bool, error) {
-	var deliveries [offlineReplayBatch]uint64
+	var deliveries [clusterqueue.MaxSettlementBatch]uint64
 	sess.inflightMu.Lock()
-	count := len(sess.offlineAcks)
-	for i, id := range sess.offlineAcks {
+	count := min(len(sess.offlineAcks), len(deliveries))
+	for i, id := range sess.offlineAcks[:count] {
 		deliveries[i] = sess.offlineDeliveries[id].deliveryID
 	}
 	sess.inflightMu.Unlock()

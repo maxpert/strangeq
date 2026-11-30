@@ -38,6 +38,12 @@ The 3-node clusters ran as three processes on one machine, so there's no network
 between hosts in these numbers. [Benchmarks](docs/BENCHMARKS.md) has every workload,
 the versions, run counts, the method, and the commands to rerun them yourself.
 
+In a separate Linux ARM64 barrier run at 18,000 offered AMQP messages/s,
+three StrangeQ voters delivered 17,993 msg/s at 173–216 MiB peak RSS. RabbitMQ
+quorum delivered 16,909 msg/s at 1,079 MiB. Both drained about 540,000 confirmed
+messages. RabbitMQ Classic leads the single-broker barrier comparison on
+throughput. [Linux ARM64 results](docs/BENCHMARKS.md#amqp-barrier-follow-up-on-linux-arm64).
+
 ### MQTT performance
 
 In a separate single-node MQTT 5 comparison, StrangeQ delivered about 32,000
@@ -50,6 +56,10 @@ about 4,000 msg/s at 202 MiB. Single-member quorum queues reached 3,288–3,392
 msg/s at 216–217 MiB. After a process kill, StrangeQ replayed all eight
 unacknowledged online deliveries with their original packet IDs and `DUP=1`.
 [MQTT results and methodology](docs/BENCHMARKS.md#mqtt-5-head-to-head).
+
+With four pipelined publishers and one persistent subscriber, both brokers
+delivered about 18,000 QoS 1 messages/s over TCP. Peak RSS was 65 MiB for
+StrangeQ and 245 MiB for RabbitMQ. [Pipelined MQTT results](docs/BENCHMARKS.md#pipelined-publishers).
 
 ## Quick start
 

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/maxpert/amqp-go/broker"
 	"github.com/maxpert/amqp-go/internal/cluster"
@@ -16,11 +17,13 @@ import (
 )
 
 type queuePublishBatchSubmitter struct {
-	state   *localClusterMachine
-	batches atomic.Int32
-	singles atomic.Int32
-	fail    error
-	reply   []byte
+	state         *localClusterMachine
+	batches       atomic.Int32
+	singles       atomic.Int32
+	fail          error
+	reply         []byte
+	singleStarted chan struct{}
+	releaseSingle chan struct{}
 }
 
 func (s *queuePublishBatchSubmitter) Submit(ctx context.Context, key string, wire []byte) ([]byte, error) {
@@ -37,9 +40,54 @@ func (s *queuePublishBatchSubmitter) Submit(ctx context.Context, key string, wir
 			}
 		case clusterqueue.PublishMessage:
 			s.singles.Add(1)
+			if s.singleStarted != nil {
+				select {
+				case s.singleStarted <- struct{}{}:
+				default:
+				}
+				select {
+				case <-s.releaseSingle:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
 		}
 	}
 	return s.state.Submit(ctx, key, wire)
+}
+
+func TestClusterQueuePublishResultsReleasePrefixBeforeCapacityRetry(t *testing.T) {
+	submitter := &queuePublishBatchSubmitter{
+		state: &localClusterMachine{}, singleStarted: make(chan struct{}, 1), releaseSingle: make(chan struct{}),
+	}
+	defer close(submitter.releaseSingle)
+	submitter.reply = queuePublishResponseFrame(t, clusterqueue.QueueResponse{Count: 1, Code: "capacity"})
+	b := NewClusterBroker(submitter)
+	_, err := b.DeclareQueue("jobs", true, false, false, nil)
+	require.NoError(t, err)
+	type result struct {
+		index          int
+		err            error
+		capacityHinted bool
+	}
+	done := make(chan result, 2)
+	go b.PublishMessageBatchResults("jobs", []*protocol.Message{
+		{Body: []byte("first"), Mandatory: true},
+		{Body: []byte("second"), Mandatory: true},
+	}, func(index int, err error) { done <- result{index, err, b.capacity.hinted.Load() != 0} })
+	select {
+	case <-submitter.singleStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("capacity retry did not start")
+	}
+	select {
+	case first := <-done:
+		require.Equal(t, 0, first.index)
+		require.NoError(t, first.err)
+		require.True(t, first.capacityHinted, "the drain must be signaled after the capacity hint is recorded")
+	default:
+		t.Fatal("the durable prefix is waiting behind the capacity retry")
+	}
 }
 
 func queuePublishResponseFrame(t *testing.T, response clusterqueue.QueueResponse) []byte {

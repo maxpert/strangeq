@@ -364,7 +364,7 @@ func TestGracefulPersistentResumeSkipsPeerWatcherWithoutOldReservations(t *testi
 	require.Zero(t, offline.waitCalls.Load(), "an authoritative zero excess-unacked count avoids a takeover watch")
 }
 
-func TestReplacementRefillWaitsForReadyAndPreservesQueueGeneration(t *testing.T) {
+func TestCommittedPublishRefillsReadyReplacementWithSameQueueGeneration(t *testing.T) {
 	for _, sameGeneration := range []bool{true, false} {
 		t.Run(map[bool]string{true: "wait-for-ready", false: "clean-start"}[sameGeneration], func(t *testing.T) {
 			offline := newMemOfflineStore()
@@ -382,7 +382,8 @@ func TestReplacementRefillWaitsForReadyAndPreservesQueueGeneration(t *testing.T)
 			require.NoError(t, store.EnqueueOffline(t.Context(), replacement.clientID, replacement.queueGeneration, OfflineMessage{
 				Topic: "jobs/one", Payload: []byte("ready"), QoS: 1,
 			}))
-			srv.refillReplacementAfterRequeue(previous)
+			close(previous.done)
+			srv.scheduleCommittedOfflineRefill(previous)
 			select {
 			case <-replacement.outbox:
 				t.Fatal("cleanup started replay before the replacement became ready")

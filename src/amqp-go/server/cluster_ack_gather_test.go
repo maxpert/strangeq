@@ -58,16 +58,39 @@ func (*assignmentAckGatherPeer) WaitAssignmentReady(ctx context.Context, _ clust
 	return ctx.Err()
 }
 
+type barrierAckGatherPeer struct {
+	*assignmentAckGatherPeer
+}
+
+func (*barrierAckGatherPeer) SupportsAssignments() bool { return false }
+
+func (p *barrierAckGatherPeer) SubmitOrdered(ctx context.Context, queue string, request []byte) (func(context.Context) ([]byte, error), error) {
+	reply, err := p.Submit(ctx, queue, request)
+	return func(context.Context) ([]byte, error) { return reply, err }, nil
+}
+
 func TestClusterAckGatherCombinesSparseWaves(t *testing.T) {
+	t.Run("assignments", func(t *testing.T) {
+		testClusterAckGatherCombinesSparseWaves(t, true, clusterSettlementGatherDelay)
+	})
+	t.Run("default barrier", func(t *testing.T) {
+		testClusterAckGatherCombinesSparseWaves(t, false, clusterBarrierSettlementGatherDelay)
+	})
+}
+
+func testClusterAckGatherCombinesSparseWaves(t *testing.T, assignments bool, maxGather time.Duration) {
 	synctest.Test(t, func(t *testing.T) {
 		const queue = "ack-gather"
-		const maxGather = 125 * time.Microsecond
 		peer := &assignmentAckGatherPeer{
 			localClusterMachine: localClusterMachine{machine: *NewClusterMachine()},
 			acks:                make(chan clusterqueue.QueueCommand, 3),
 			commit:              make(chan struct{}),
 		}
-		b := NewClusterBroker(peer)
+		var submitter ClusterSubmitter = peer
+		if !assignments {
+			submitter = &barrierAckGatherPeer{assignmentAckGatherPeer: peer}
+		}
+		b := NewClusterBroker(submitter)
 		_, err := b.DeclareQueue(queue, true, false, false, nil)
 		require.NoError(t, err)
 		for _, body := range []string{"first", "skipped", "last"} {
@@ -124,7 +147,7 @@ func TestClusterAckGatherCombinesSparseWaves(t *testing.T) {
 			session = entry.Session
 			attempts = append(attempts, entry.Attempt)
 		}
-		require.True(t, session.autoAssign)
+		require.Equal(t, assignments, session.autoAssign)
 		require.EqualValues(t, 3, session.holds.Load())
 
 		push(encodeAckFrame(t, ch.ID, tags[0], false))
@@ -138,7 +161,9 @@ func TestClusterAckGatherCombinesSparseWaves(t *testing.T) {
 
 		synctest.Wait()
 		require.Len(t, peer.acks, 1, "the earlier ACKs reach the held durable mutation")
-		require.Empty(t, output, "the control reply cannot overtake the blocked settlement")
+		if assignments {
+			require.Empty(t, output, "the control reply cannot overtake the blocked settlement")
+		}
 		require.EqualValues(t, 3, session.holds.Load(), "holds still include all uncommitted ACKs")
 		info, err := b.describe(context.Background(), queue)
 		require.NoError(t, err)

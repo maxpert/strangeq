@@ -1533,7 +1533,14 @@ func (s *Server) processFrames(rt *connRuntime, done chan struct{}) {
 		publishes = &clusterPublishBurst{
 			server: s, broker: broker, conn: conn, allowGather: allowGather,
 		}
-		settlements = &clusterSingleSettlementBatch{broker: broker, allowGather: allowGather}
+		settlements = &clusterSingleSettlementBatch{broker: broker}
+		if broker.publishWindowLimit() > 1 {
+			settlements.gatherDelay = clusterBarrierSettlementGatherDelay
+			settlements.gatherLimit = clusterBarrierSettlementGatherLimit
+		} else if allowGather {
+			settlements.gatherDelay = clusterSettlementGatherDelay
+			settlements.gatherLimit = clusterSettlementGatherLimit
+		}
 		defer publishes.discard()
 		defer publishes.closeWindow()
 		defer settlements.stopGather()
