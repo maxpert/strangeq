@@ -35,8 +35,8 @@ sudo mv amqp-server /usr/local/bin/
 ```
 
 Releases can lag behind the source. Build from source to get features that
-haven't shipped in a release yet, including the Raft journal engine described
-below.
+haven't shipped in a release yet, including the unified Raft journal engine,
+clustering, dynamic auth, and MQTT.
 
 ## Start the server
 
@@ -58,25 +58,17 @@ amqp-server --config config.yaml --enable-telemetry
 
 Run `amqp-server -h` for every flag.
 
-### Pick a storage engine
+### Storage and durability
 
-A plain `amqp-server` start uses the standalone engine. It has the widest AMQP
-feature set: transactions, exclusive and auto-delete queues, TTL, max-length
-and exchange-to-exchange bindings.
+StrangeQ uses one unified Raft journal engine for both single-node and
+multi-node deployments. A plain `amqp-server` start opens a single-node local
+Raft instance (32 shards, 8 GiB journal quota) under `./data/cluster` with the
+full AMQP 0.9.1 feature set. You can promote that running node to a multi-node
+cluster later via `SIGHUP` without AMQP downtime (see
+[the clustering guide](docs/CLUSTERING.md)).
 
-The Raft journal engine is the one that clusters, and it's the engine behind
-the [published benchmarks](docs/BENCHMARKS.md). Turn it on for a single node
-with `cluster.local: true` and a fresh data directory. You can add peers to that
-node later. It supports fewer AMQP features today, so check
-[the clustering guide](docs/CLUSTERING.md) for the list before you switch.
-
-```yaml
-storage:
-  path: ./raft-data
-  durability: process
-cluster:
-  local: true
-```
+Legacy standalone WAL directories (`wal/`, `metadata/`, `segments/`) are
+rejected at startup — start with a fresh `storage.path`.
 
 `storage.durability` sets what a publisher confirm survives:
 
@@ -84,13 +76,14 @@ cluster:
 - `flush` also survives power loss on macOS. On Linux it behaves like `barrier`,
   which already syncs to the drive.
 - `process` survives a process kill while the OS keeps running. It's only
-  allowed with `cluster.local: true`. Adding peers later switches that node to
-  full durability for good.
-- `none` doesn't wait for the disk at all. A process kill can lose confirmed
-  messages. Standalone only; the Raft journal treats it as `barrier`.
+  allowed in single-node local mode (without `cluster.id`). Adding peers later
+  switches that node to full durability for good.
 
-The two engines use different data formats. Existing standalone data isn't
-imported into the Raft engine.
+```yaml
+storage:
+  path: ./data
+  durability: process
+```
 
 ### Environment variables
 

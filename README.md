@@ -1,9 +1,10 @@
 # StrangeQ
 
 StrangeQ is an AMQP 0.9.1 message broker written in Go, built as a drop-in
-replacement for RabbitMQ. It's one binary. RabbitMQ client libraries connect to it
-unchanged. Run it as a single node, or as a Raft cluster where each queue has up to
-three replicas. With three, a queue keeps working when one node goes down.
+replacement for RabbitMQ, with an opt-in embedded MQTT 3.1.1 / 5.0 broker. It's
+one binary. RabbitMQ client libraries connect to it unchanged. Run it as a single
+node, or as a Raft cluster where each queue has up to three replicas. With three,
+a queue keeps working when one node goes down.
 
 [![Build Status](https://github.com/maxpert/strangeq/actions/workflows/build.yml/badge.svg)](https://github.com/maxpert/strangeq/actions/workflows/build.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -45,68 +46,74 @@ Download a [release binary](https://github.com/maxpert/strangeq/releases), check
 ./amqp-server
 ```
 
-The broker listens on `127.0.0.1:5672`, stores data in `./data`, and has authentication
-off. Point any AMQP 0.9.1 client at it. The [client examples](CLIENT_EXAMPLES.md) cover
-Python, Node.js and Go. Before you let remote clients in, set up
-[authentication](docs/AUTHORIZATION.md) and [TLS](docs/TLS.md).
+The broker listens on `127.0.0.1:5672`, stores data in `./data/cluster` using the
+unified Raft journal engine, and has authentication off. Point any AMQP 0.9.1 client
+at it. The [client examples](CLIENT_EXAMPLES.md) cover Python, Node.js and Go. Before
+you let remote clients in, set up [authentication](docs/AUTHORIZATION.md) and
+[TLS](docs/TLS.md).
 
-The v0.15.0 release predates the Raft journal and clustering. To try them, build from
-source:
+The v0.15.0 release predates the unified Raft journal, clustering, dynamic auth, and
+MQTT. To run the current engine, build from source:
 
 ```sh
 git clone https://github.com/maxpert/strangeq.git
 cd strangeq/src/amqp-go
 go build -o amqp-server ./cmd/amqp-server
+./amqp-server
 ```
 
-Then start a single Raft node with this `local.yaml` and a fresh data directory:
+A single node starts out of the box with no cluster config and can be promoted to a
+multi-node cluster later via live peer activation (`SIGHUP`) with zero AMQP downtime.
+[Quick start](QUICKSTART.md) has more, and [Clustering](docs/CLUSTERING.md) walks
+through a 3-node setup.
 
-```yaml
-storage:
-  path: "./raft-data"
-cluster:
-  local: true
-```
+## Unified Raft journal engine
 
-```sh
-./amqp-server --config local.yaml
-```
+StrangeQ runs **one** unified storage engine — the segmented Raft journal — for both
+single-node and multi-node deployments. The legacy standalone WAL engine has been
+retired.
 
-You can add peers to that node later. [Quick start](QUICKSTART.md) has more, and
-[Clustering](docs/CLUSTERING.md) walks through a 3-node setup.
-
-## Two storage engines
-
-**Standalone** is what a plain `amqp-server` start uses. It has the widest AMQP feature
-set.
-
-**Raft journal** turns on with `cluster.local: true` (one node) or a cluster config. It's
-the engine that clusters and the one the benchmarks measure. It supports fewer AMQP
-features today (see [Limitations](#limitations)).
-
-The two use different data formats. Standalone data isn't imported into the Raft
-journal.
+- Starting `./amqp-server` with `cluster.id` unset opens a single-node local Raft
+  instance (32 shards, 8 GiB journal quota, `storage.durability: barrier` by default).
+- You can add peers to a running single node later with a config change and `SIGHUP`,
+  without restarting or dropping AMQP connections.
+- Legacy WAL data directories (`wal/`, `metadata/`, `segments/`) are rejected at
+  startup; use a fresh `storage.path`.
 
 ## Features
 
 ### AMQP 0.9.1
 
-- Direct, fanout, topic and headers exchanges. Exchange-to-exchange bindings
-  (standalone).
-- Durable and non-durable queues. Exclusive, auto-delete and server-named queues.
+All AMQP 0.9.1 features run on the unified Raft engine in both single-node and
+clustered deployments:
+
+- Direct, fanout, topic and headers exchanges, exchange-to-exchange (E2E) bindings,
+  auto-delete exchanges, and `alternate-exchange` routing.
+- Durable and non-durable queues. Exclusive, auto-delete and server-named queues, and
+  exclusive consumers.
 - Publisher confirms, `mandatory` returns, consumer acks, nacks and rejects with
   requeue, `basic.get`, `basic.recover`, `basic.qos` prefetch, consumer cancel
   notifications, heartbeats.
-- Transactions: `tx.select`, `tx.commit`, `tx.rollback` (standalone).
+- Transactions: `tx.select`, `tx.commit`, `tx.rollback` with bounded staging.
 - Message TTL (`x-message-ttl`, per-message `expiration`) and queue expiry
-  (`x-expires`) (standalone).
+  (`x-expires`).
 - Queue length limits: `x-max-length`, `x-max-length-bytes`, with `x-overflow`
-  `drop-head` or `reject-publish` (standalone).
-- [Dead-letter exchanges](docs/DEAD_LETTERING.md) with `x-death` headers, at-most-once
-  or at-least-once. Standalone dead-letters on reject, TTL expiry and length limits.
-  The Raft journal dead-letters rejections, at-least-once.
-- Memory and disk alarms with `connection.blocked`. Off by default on standalone, on by
-  default on the Raft journal, which also alarms when its journal nears its quota.
+  `drop-head`, `reject-publish`, or `reject-publish-dlx`.
+- [Dead-letter exchanges](docs/DEAD_LETTERING.md) with `x-death` headers, both
+  `at-least-once` and `at-most-once`, on rejection, TTL expiry, and length limits.
+- Memory and disk alarms with `connection.blocked`, plus an always-on alarm when the
+  journal nears its quota.
+
+### Embedded MQTT 3.1.1 & 5.0
+
+- Zero-dependency MQTT TCP/TLS listener configured under `mqtt:` (`127.0.0.1:1883`
+  default, off by default).
+- QoS 0, 1, and 2, per-node O(depth) topic trie with `$share/` shared subscriptions,
+  retained message store, Last Will and Testament (LWT), and ClientID session
+  takeover.
+- Live per-publish and per-delivery Topic ACL enforcement backed by the Raft auth
+  group (`+`/`#` wildcards, `${username}`/`${clientid}` templates, ordered
+  `allow`/`deny` rules).
 
 ### Storage and durability
 
@@ -116,32 +123,44 @@ journal.
   `fdatasync` on Linux.
 - `flush`: power loss too, with `F_FULLFSYNC` on macOS. Same as `barrier` on Linux.
 - `process`: process crash while the OS stays up. No disk sync before the confirm.
-  Single Raft node only.
-- `none`: standalone only (the Raft journal treats it as `barrier`). No sync, so a
-  process crash can lose confirmed messages.
+  Single-node local mode only; turning on peers switches the node to full durability
+  permanently.
 
-On the Raft journal each node keeps at most `cluster.journal_quota_bytes` of journal
-(8 GiB by default) and reclaims space as messages are acked.
+Each node keeps at most `cluster.journal_quota_bytes` of journal (8 GiB by default)
+and reclaims space as messages are acked.
 
-### Clustering
+### Clustering and rolling upgrades
 
 - Raft (etcd's library) with queues spread over a fixed set of shards (32 by default).
   Each shard has up to 3 voting replicas.
 - Clients connect to any node. The node routes each queue operation to its shard.
 - Publisher confirms mean the message is on a majority of replicas. A leader change
   doesn't duplicate a published message while its channel stays open.
-- Start with one node and add peers later with a config change and SIGHUP, or start
-  with up to three seed nodes.
+- Start with one node and add peers later with a config change and `SIGHUP` with zero
+  AMQP downtime, or start with up to three seed nodes.
 - Peers authenticate with a shared token. Traffic between hosts requires TLS.
+- Rolling upgrades and cluster administration: N/N-1 mixed-version peer protocol
+  coexistence, peer-fanned live cluster observation (`GET /api/strangeq/cluster`), and
+  catalog-persisted `drain_for_upgrade`, `undrain`, `remove_node`, and
+  `balance_leaders` operations with permanent retirement tombstones and
+  quorum/observation preflight checks (`POST /api/strangeq/cluster/plans`,
+  `POST /api/strangeq/cluster/operations`).
 
 See [Clustering](docs/CLUSTERING.md).
 
-### Security
+### Security and dynamic auth
 
-- SASL PLAIN and ANONYMOUS. Users live in a JSON file with bcrypt hashes, reloaded on
-  SIGHUP.
+- SASL PLAIN and ANONYMOUS. TLS 1.2+ for clients, with optional mutual TLS.
 - RabbitMQ-style configure, write and read permissions per user.
-- TLS 1.2+ for clients, with optional mutual TLS.
+- Optional sibling `auth` Raft group (`RaftAuthenticator`) replacing static `auth.json`
+  at runtime (importing an existing `auth.json` when empty) and replicating credentials,
+  permissions, MQTT topic ACLs, and API keys across the cluster:
+  - RabbitMQ-compatible endpoints: `PUT`/`DELETE /api/users/*`, `/api/permissions/*`,
+    `/api/topic-permissions/*`, and `POST /api/auth/hash_password`.
+  - StrangeQ unified IoT provisioning API: atomic user + inline MQTT topic ACLs
+    (`PUT /api/strangeq/auth/users/{name}`), `/api/strangeq/auth/users/{name}/acls`,
+    up to 1,000-op `/api/strangeq/auth/batch`, and `/api/strangeq/auth/apikeys` with
+    `Authorization: Bearer` auth and live MQTT client / management session revocation.
 - Host and user allow and block lists, and a limit on failed logins (5 per minute per
   address by default).
 - Everything listens on loopback by default.
@@ -152,10 +171,11 @@ See [Authorization](docs/AUTHORIZATION.md), [TLS](docs/TLS.md) and the
 ### Operations
 
 - [Management API and web UI](docs/MANAGEMENT.md): a subset of the RabbitMQ 4.4
-  management API on port 15672, off by default. On a cluster it shows nodes and Raft
-  groups.
+  management API (including `/api/bindings*` parity) on port 15672, off by default.
+  Includes rolling-upgrade controls, live cluster topology, and 14 `amqp_cluster_*`
+  Metrics Vitals tiles.
 - [Prometheus metrics and a `/health` readiness probe](docs/METRICS.md) on port 9419,
-  off by default. pprof is opt-in.
+  off by default, exporting 27 `amqp_cluster_*` metrics. pprof is opt-in.
 - [systemd unit and config](deployment/systemd/README.md), and a
   [Prometheus and Grafana setup](scripts/README.md) for local monitoring.
 
@@ -178,41 +198,25 @@ RabbitMQ.
 
 Known differences:
 
-- Virtual hosts aren't isolated. Permissions take a vhost name, but every vhost shares
-  one set of queues and exchanges. The Raft journal accepts only `/`.
+- Only the default virtual host `/` is accepted.
 - `x-max-priority`, `x-priority`, `x-single-active-consumer`, `x-queue-mode` and
   `x-queue-type` are accepted and ignored.
-- Alternate exchanges aren't routed. Prefetch by size isn't supported, and global
-  prefetch applies per consumer.
+- Prefetch by size isn't supported, and global prefetch applies per consumer.
 - No policies, streams, federation or shovel.
-- On the Raft journal, a cancelled consumer's unacked messages go back to the queue
-  right away instead of at channel close. More in
-  [Behavior and limits](docs/CLUSTERING.md#behavior-and-limits).
+- A cancelled consumer's unacked messages go back to the queue right away instead of
+  at channel close. More in [Behavior and limits](docs/CLUSTERING.md#behavior-and-limits).
 
 ## Limitations
 
-The Raft journal refuses some features the standalone engine has: transactions,
-TTL and queue expiry, length limits, at-most-once dead-lettering, auto-delete and
-alternate exchanges, and exchange-to-exchange bindings. Using one returns an error
-instead of being silently ignored.
-
-Also on the Raft journal:
-
 - At-least-once dead letters with no route wait on the source and keep their journal
-  space. With nothing bound to the dead-letter exchange they can fill the quota. A
-  dead-letter source can't also set a length limit.
+  space. With nothing bound to the dead-letter exchange they can fill the quota.
 - A publish to several queues commits per queue, so a failure can leave a partial
   fanout.
-- The shard count is fixed for the life of a cluster. Nodes can't be removed or
-  replaced yet.
-- Upgrades stop and restart the whole cluster. There's no rolling upgrade and no
-  downgrade: once a cluster runs this release, older builds refuse its data.
+- The shard count is fixed for the life of a cluster.
+- Retired node IDs receive a permanent tombstone and cannot rejoin. Downgrading a
+  cluster's on-disk data to an older incompatible format isn't supported.
 - Several `cluster.experimental_*` options exist. They're off by default and change the
   on-disk format. See [Experimental options](docs/CLUSTERING.md#experimental-options).
-
-Clustered and `cluster.local` brokers export 27 `amqp_cluster_*` Prometheus metrics
-covering the Raft node journal, shard leadership, entry cache, and queue-machine
-deliveries (see [METRICS.md](docs/METRICS.md#cluster--raft-journal-amqp_cluster_)).
 
 The published numbers come from one laptop. They haven't been confirmed on separate
 server hosts yet.

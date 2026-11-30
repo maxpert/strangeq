@@ -1,8 +1,9 @@
 # Clustering and the Raft journal
 
-StrangeQ has two storage engines. The default startup uses the standalone engine.
-The Raft journal engine is the one that clusters, and it also runs as a single node.
-It's what the [benchmarks](BENCHMARKS.md) measure.
+StrangeQ uses one unified storage engine — the segmented Raft journal — for both
+single-node and multi-node deployments. Starting `amqp-server` without `cluster.id`
+opens a single-node local Raft instance that can be promoted to a multi-node cluster
+later without restarting or dropping AMQP connections.
 
 With the Raft journal, queues are spread over a fixed number of shards (32 by default).
 Each shard is its own Raft group with up to 3 voting replicas. On a cluster, a shard
@@ -10,26 +11,26 @@ keeps committing while one of its 3 replicas is down. Clients connect to any bro
 the cluster, and that broker routes each queue operation to the shard that owns the
 queue.
 
-The Raft journal supports fewer AMQP features than the standalone engine. Read
-[Behavior and limits](#behavior-and-limits) before you move an app to it.
-
 ## Availability
 
 The [v0.15.0](https://github.com/maxpert/strangeq/releases/tag/v0.15.0) release
-predates clustering. Build `amqp-server` from source at the same revision as this guide.
+predates the unified Raft journal and clustering. Build `amqp-server` from source at
+the same revision as this guide.
 [Source build instructions](../QUICKSTART.md#from-source)
 
-The Raft journal needs a fresh data directory. It doesn't import data from the
-standalone engine.
+The legacy standalone WAL engine has been retired. Existing legacy WAL directories
+(`wal/`, `metadata/`, `segments/`) are rejected at startup; start with a fresh
+`storage.path`.
 
 ## Start one node, add peers later
 
-This runs two brokers on one machine. The first one starts as a single-node Raft
-journal that can accept peers later.
+This runs two brokers on one machine. The first one starts as a single-node local Raft
+broker that can accept peers later.
 
 ### Start the first broker
 
-Save this as `local.yaml` with a fresh data directory:
+Save this as `local.yaml` with a fresh data directory (omitting `cluster.id` already
+starts in single-node local mode):
 
 ```yaml
 network:
@@ -37,7 +38,6 @@ network:
 storage:
   path: "./local-data"
 cluster:
-  local: true
   shards: 32
 ```
 
@@ -62,8 +62,8 @@ openssl rand -base64 32 | tr -- '+/' '-_' | tr -d '=\n' > peer.token
 
 ### Turn on peer connections
 
-While the first broker runs, add these lines under its `cluster` key. Keep
-`local: true`, the data directory, and the shard and storage settings.
+While the first broker runs, add these lines under its `cluster` key. Keep the data
+directory and the shard and storage settings.
 
 ```yaml
   peer_address: "127.0.0.1:7661"
@@ -176,7 +176,7 @@ Client TLS and authentication are set up separately. See [TLS](TLS.md) and
 
 | Key under `cluster` | Default | Purpose |
 |---|---|---|
-| `local` | `false` | Single-node Raft journal. Creates its identity on first start. Keep `true` after you turn on peers. |
+| `local` | `false` | Optional compatibility flag. Single-node local Raft is the default whenever `cluster.id` is unset. |
 | `id` | empty | Cluster ID. Turns on cluster mode for addressed brokers. Joiners use the lineage the first local broker printed. |
 | `node_id` | required for peers | Unique positive node ID. Generated on first start for `local`. |
 | `peer_address` | required for peers | Advertised peer `host:port`. |
@@ -205,9 +205,9 @@ frame size. The default of 16 MiB is fine. Startup fails if the value is too lar
 |---|---|---|
 | `barrier` (default) | The write reaches a majority of replicas, each issuing `F_BARRIERFSYNC` on macOS or `fdatasync` on Linux | Process crash and OS crash. On macOS, a power cut can lose the last few confirmed writes still in the drive cache. |
 | `flush` | Same, but with `F_FULLFSYNC` on macOS | Power loss too. On Linux it's the same as `barrier`. |
-| `process` | No disk sync. Only for a `local` broker before peers are turned on | Broker process crash while the OS keeps running. Not an OS crash or power loss. |
+| `process` | No disk sync. Only for single-node local mode (without `cluster.id`) before peers are turned on | Broker process crash while the OS keeps running. Not an OS crash or power loss. |
 
-`none` isn't a separate mode on the Raft journal. It syncs like `barrier`.
+Any other `storage.durability` value fails at startup.
 
 `process` is the single-node mode the benchmarks compare with RabbitMQ classic queues,
 which also don't sync before confirming. `barrier` on 3 nodes is compared with RabbitMQ
@@ -223,9 +223,8 @@ When the journal nears its quota, the broker raises the disk alarm and sends
 journal alarm is always on and doesn't force-pause connections. If the quota does fill,
 publishes wait for space instead of failing. The alarm clears as space comes back.
 
-Cluster mode also turns the memory and disk resource alarms on by default (set
-`resourcealarms.enabled` to change that). Those pause publishing connections, as in
-standalone mode. See [Metrics](METRICS.md) for the alarm gauges.
+Memory and disk resource alarms are configured under `resourcealarms` and pause
+publishing connections when enabled. See [Metrics](METRICS.md) for the alarm gauges.
 
 A long backlog, slow consumers, or dead letters that can't be delivered (see
 [Behavior and limits](#behavior-and-limits)) all hold journal space.
@@ -260,42 +259,57 @@ stored, acks those, and resends the rest. A leader change doesn't duplicate a me
 - Nothing is deduplicated across a closed channel or connection. A client that
   republishes after reconnecting can create duplicates, and so can a confirm lost on
   the client socket.
-- `tx.*` isn't available in cluster mode, and publishes through the management API
-  aren't deduplicated.
+- Publishes through the management API aren't deduplicated, and `tx.*` commits staged
+  operations per queue on `tx.commit`.
 
 If the broker the client is connected to dies, reconnect to another broker. Use
 publisher confirms and idempotent consumers, and expect redelivery after a failure.
 
-## Upgrades
+## Upgrades and cluster administration
 
-Run the same StrangeQ build on every broker. To upgrade, stop all brokers, replace the
-binary, and start them again. Rolling upgrades aren't supported.
+StrangeQ supports N/N-1 mixed-version peer protocol coexistence for rolling upgrades
+and catalog-persisted membership operations through the management API and web UI:
 
-There's no downgrade. Once a cluster has run this release, older builds refuse to open
-its data.
+- `GET /api/strangeq/cluster` fans out live observation across peers (version,
+  leadership, replication lag, drained/retired state).
+- `POST /api/strangeq/cluster/plans` runs quorum and observation preflight checks
+  without mutating state.
+- `POST /api/strangeq/cluster/operations` executes catalog-persisted
+  `drain_for_upgrade`, `undrain`, `remove_node`, and `balance_leaders` operations.
+
+To perform a rolling upgrade one broker at a time:
+
+1. Drain the target node with `drain_for_upgrade` so shard leaders step down cleanly.
+2. Stop the drained broker, replace the binary, and start it again.
+3. Run `undrain` (and `balance_leaders` once all nodes are upgraded).
+
+To retire a node permanently, run `remove_node`. The catalog writes a permanent
+retirement tombstone so the removed node ID cannot rejoin. Downgrading a cluster's
+on-disk data to an older incompatible format isn't supported.
 
 ## Behavior and limits
 
-What works on the Raft journal, single node or cluster:
+What works on the unified Raft journal, single node or cluster:
 
+- Direct, fanout, topic and headers exchanges, exchange-to-exchange (E2E) bindings,
+  auto-delete exchanges, and `alternate-exchange` routing.
 - Durable, non-durable, exclusive, auto-delete and server-named queues, exclusive
   consumers, publish, `basic.get`, consume, ack, nack, reject and requeue, in the
   default virtual host `/`.
-- Direct, fanout, topic and headers exchanges.
-- Publisher confirms, `mandatory` returns, `basic.qos` prefetch.
-- [At-least-once dead-lettering](DEAD_LETTERING.md#raft-journal-and-clusters) from
-  durable queues for `basic.reject` and `basic.nack` with `requeue=false`.
-- Memory and disk alarms with `connection.blocked`, plus an alarm when the journal nears
-  its quota.
-
-Refused on the Raft journal (the standalone engine supports them):
-
-- Transactions (`tx.select` gets `540 NOT_IMPLEMENTED`).
+- Publisher confirms, `mandatory` returns, `basic.qos` prefetch, and AMQP transactions
+  (`tx.*`) with bounded staging.
 - Message TTL (`x-message-ttl`, per-message `expiration`), queue expiry (`x-expires`),
-  and length limits (`x-max-length`, `x-max-length-bytes`).
-- At-most-once dead-lettering. Only `x-dead-letter-strategy=at-least-once` with
-  `x-overflow=reject-publish` on a durable queue is accepted.
-- Auto-delete exchanges, alternate exchanges and exchange-to-exchange bindings.
+  and queue length limits (`x-max-length`, `x-max-length-bytes`, with `x-overflow`
+  `drop-head`, `reject-publish`, or `reject-publish-dlx`).
+- [Dead-lettering](DEAD_LETTERING.md) (`at-least-once` and `at-most-once`) on
+  rejection, TTL expiry, and length limits.
+- Memory and disk alarms with `connection.blocked`, plus an always-on alarm when the
+  journal nears its quota.
+- Optional sibling `auth` Raft group (`RaftAuthenticator`) for dynamic users,
+  RabbitMQ-style permissions, MQTT topic ACLs, and Bearer API keys.
+
+Refused:
+
 - Virtual hosts other than `/`.
 
 Behavior that differs from RabbitMQ:
@@ -320,13 +334,13 @@ Operational limits:
 
 - The shard count is fixed for the life of the cluster. One queue lives on one shard.
 - Each shard holds up to 4,096 queues, 2,000,000 messages and 8,192 consumer sessions.
-- The membership catalog keeps its first three voters. A broker can't be removed or
-  replaced yet, and a lost original voter's disk can't be rebuilt with
+- Removing a broker via `remove_node` writes a permanent retirement tombstone; retired
+  node IDs cannot rejoin, and a lost original voter's disk shouldn't be rebuilt with
   `--initialize-cluster`.
-- `--unsafe-recovery` isn't available in cluster mode.
 
 The [management API](MANAGEMENT.md#cluster-administration) runs on every broker and
-shows nodes and Raft groups, read-only. When telemetry is enabled, Prometheus exports
+provides live cluster observation, rolling-upgrade controls, and 14 `amqp_cluster_*`
+Metrics Vitals tiles in the web UI. When telemetry is enabled, Prometheus exports
 27 `amqp_cluster_*` metrics covering the node journal, Raft leadership, entry cache, and
 queue-machine deliveries (see [METRICS.md](METRICS.md#cluster--raft-journal-amqp_cluster_)),
 and `amqp_disk_usage_bytes` refreshes every 5s.
