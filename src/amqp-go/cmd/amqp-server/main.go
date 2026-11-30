@@ -385,6 +385,62 @@ func main() {
 		})
 	}
 
+	var mqttServer *mqtt.Server
+	var mqttHTTPServer *mqtt.HTTPServer
+	if cfg.MQTT.Enabled {
+		var mqttTLS *tls.Config
+		if cfg.MQTT.TLSEnabled {
+			cert, tlsErr := tls.LoadX509KeyPair(cfg.MQTT.TLSCertFile, cfg.MQTT.TLSKeyFile)
+			if tlsErr != nil {
+				log.Fatalf("mqtt: load TLS key pair: %v", tlsErr)
+			}
+			mqttTLS = &tls.Config{
+				MinVersion:   tls.VersionTLS12,
+				Certificates: []tls.Certificate{cert},
+			}
+		}
+		var mqttAuth mqtt.Authenticator
+		if raftAuth != nil {
+			mqttAuth = raftAuth
+		}
+		mqttServer = mqtt.NewServer(mqtt.Config{
+			Address:       cfg.MQTT.Address,
+			TLSConfig:     mqttTLS,
+			MaxPacketSize: cfg.MQTT.MaxPacketSize,
+			Authenticator: mqttAuth,
+		})
+		if err := mqttServer.Start(); err != nil {
+			log.Fatalf("mqtt: %v", err)
+		}
+		scheme := "mqtt://"
+		if cfg.MQTT.TLSEnabled {
+			scheme = "mqtts://"
+		}
+		fmt.Printf("MQTT server listening on %s%s\n", scheme, mqttServer.Addr().String())
+
+		if cfg.MQTT.WSEnabled {
+			mqttHTTPServer = mqtt.NewHTTPServer(mqtt.HTTPConfig{
+				Address:       cfg.MQTT.WSAddress,
+				TLSConfig:     mqttTLS,
+				Server:        mqttServer,
+				Authenticator: mqttAuth,
+			})
+			if err := mqttHTTPServer.Start(); err != nil {
+				log.Fatalf("mqtt ws/http: %v", err)
+			}
+			httpScheme := "http://"
+			if cfg.MQTT.TLSEnabled {
+				httpScheme = "https://"
+			}
+			wsBase := httpScheme + mqttHTTPServer.Addr().String()
+			fmt.Printf("MQTT WS/HTTP data plane listening on %s\n", wsBase)
+			fmt.Printf("  WebSocket: %s/mqtt (alias: /ws)\n", wsBase)
+			fmt.Printf("  Publish:   %s/publish\n", wsBase)
+			fmt.Printf("  Retained:  %s/retained\n", wsBase)
+			fmt.Printf("  Subscribe: %s/subscribe\n", wsBase)
+		}
+	}
+
 	// Management (control-plane) HTTP surface: a separate listener from
 	// telemetry. It is off by default, loopback by default, and
 	// strictly optional; a bind failure is fatal before the broker serves
@@ -440,6 +496,9 @@ func main() {
 			UIHandler:     web.HandlerWithOptions(web.Options{MetricsURL: metricsURL, Durability: cfg.Durability()}),
 			MetricsScrape: metricsScrapeFunc(collector),
 		}
+		if mqttServer != nil {
+			managementOptions.MQTT = mqttServer
+		}
 		if demoControl != nil {
 			managementOptions.ClusterView = demoControl
 			managementOptions.ClusterControl = demoControl
@@ -462,39 +521,6 @@ func main() {
 		fmt.Printf("Management API listening on %s\n", base)
 		fmt.Printf("  Version:  %s/api/strangeq/version\n", base)
 		fmt.Printf("  Overview: %s/api/overview\n", base)
-	}
-
-	var mqttServer *mqtt.Server
-	if cfg.MQTT.Enabled {
-		var mqttTLS *tls.Config
-		if cfg.MQTT.TLSEnabled {
-			cert, tlsErr := tls.LoadX509KeyPair(cfg.MQTT.TLSCertFile, cfg.MQTT.TLSKeyFile)
-			if tlsErr != nil {
-				log.Fatalf("mqtt: load TLS key pair: %v", tlsErr)
-			}
-			mqttTLS = &tls.Config{
-				MinVersion:   tls.VersionTLS12,
-				Certificates: []tls.Certificate{cert},
-			}
-		}
-		var mqttAuth mqtt.Authenticator
-		if raftAuth != nil {
-			mqttAuth = raftAuth
-		}
-		mqttServer = mqtt.NewServer(mqtt.Config{
-			Address:       cfg.MQTT.Address,
-			TLSConfig:     mqttTLS,
-			MaxPacketSize: cfg.MQTT.MaxPacketSize,
-			Authenticator: mqttAuth,
-		})
-		if err := mqttServer.Start(); err != nil {
-			log.Fatalf("mqtt: %v", err)
-		}
-		scheme := "mqtt://"
-		if cfg.MQTT.TLSEnabled {
-			scheme = "mqtts://"
-		}
-		fmt.Printf("MQTT server listening on %s%s\n", scheme, mqttServer.Addr().String())
 	}
 
 	if clusterNode != nil && clusterNode.AuthMachine() != nil && (mqttServer != nil || mgmtServer != nil) {
@@ -575,6 +601,9 @@ func main() {
 
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 30*time.Second)
 	shutdownErr := shutdownServer(amqpServer, shutdownCtx)
+	if mqttHTTPServer != nil {
+		shutdownErr = errors.Join(shutdownErr, mqttHTTPServer.Shutdown(shutdownCtx))
+	}
 	cancelShutdown()
 	if mqttServer != nil {
 		shutdownErr = errors.Join(shutdownErr, mqttServer.Stop())

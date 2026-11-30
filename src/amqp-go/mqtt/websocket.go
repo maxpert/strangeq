@@ -46,12 +46,23 @@ var (
 	ErrWSProtocol = errors.New("mqtt: websocket protocol error")
 )
 
+// WebSocketOptions configures the MQTT-over-WebSockets HTTP upgrade handler.
+type WebSocketOptions struct {
+	// MaxFrameSize caps an inbound WebSocket frame or fragmented message in
+	// bytes. Zero defaults to the MQTT server's MaxPacketSize.
+	MaxFrameSize int
+}
+
 // WebSocketHandler returns an http.Handler that upgrades incoming HTTP
 // connections to RFC 6455 WebSockets (negotiating "mqtt" or "mqttv3.1"
 // subprotocols) and feeds the upgraded stream directly into (*Server).ServeConn.
-func (s *Server) WebSocketHandler() http.Handler {
+func (s *Server) WebSocketHandler(opts ...WebSocketOptions) http.Handler {
+	maxFrame := s.cfg.MaxPacketSize
+	if len(opts) > 0 && opts[0].MaxFrameSize > 0 {
+		maxFrame = opts[0].MaxFrameSize
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := UpgradeWebSocketWithLimit(w, r, s.cfg.MaxPacketSize)
+		conn, err := UpgradeWebSocketWithLimit(w, r, maxFrame)
 		if err != nil {
 			return
 		}

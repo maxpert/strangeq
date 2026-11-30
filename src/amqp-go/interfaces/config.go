@@ -162,7 +162,8 @@ type TelemetryConfig struct {
 	PprofEnabled bool
 }
 
-// MQTTConfig configures the optional MQTT 3.1.1 / 5.0 TCP/TLS broker listener.
+// MQTTConfig configures the optional MQTT 3.1.1 / 5.0 TCP/TLS broker listener
+// and its dedicated WebSocket + HTTP/SSE data-plane listener.
 type MQTTConfig struct {
 	Enabled       bool   `json:"enabled"`         // default false
 	Address       string `json:"address"`         // default "127.0.0.1:1883"
@@ -170,6 +171,8 @@ type MQTTConfig struct {
 	TLSEnabled    bool   `json:"tls_enabled"`     // default false
 	TLSCertFile   string `json:"tls_cert_file"`
 	TLSKeyFile    string `json:"tls_key_file"`
+	WSEnabled     bool   `json:"ws_enabled"` // default false
+	WSAddress     string `json:"ws_address"` // default "127.0.0.1:8083"
 }
 
 // ManagementConfig configures the management (control-plane) HTTP surface.

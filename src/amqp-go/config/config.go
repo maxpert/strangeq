@@ -83,6 +83,8 @@ func DefaultConfig() *AMQPConfig {
 			Enabled:       false,
 			Address:       "127.0.0.1:1883",
 			MaxPacketSize: 16 << 20, // 16 MiB
+			WSEnabled:     false,
+			WSAddress:     "127.0.0.1:8083",
 		},
 		// Management (control plane) is OFF and loopback-only by default.
 		// Every value here is the documented default; the surface refuses to start on an unsafe
@@ -329,6 +331,9 @@ func (c *AMQPConfig) Validate() error {
 		if strings.TrimSpace(c.MQTT.Address) == "" {
 			return fmt.Errorf("mqtt.address cannot be empty when MQTT is enabled")
 		}
+		if c.MQTT.WSEnabled && strings.TrimSpace(c.MQTT.WSAddress) == "" {
+			return fmt.Errorf("mqtt.ws_address cannot be empty when MQTT WebSocket/HTTP listener is enabled")
+		}
 		if c.MQTT.MaxPacketSize <= 0 {
 			return fmt.Errorf("mqtt.maxpacketsize must be positive: %d", c.MQTT.MaxPacketSize)
 		}
@@ -467,6 +472,9 @@ func (c *AMQPConfig) Load(source string) error {
 		}
 		if c.MQTT.MaxPacketSize == 0 && !k.Exists("mqtt.maxpacketsize") {
 			c.MQTT.MaxPacketSize = def.MaxPacketSize
+		}
+		if c.MQTT.WSAddress == "" && !k.Exists("mqtt.wsaddress") {
+			c.MQTT.WSAddress = def.WSAddress
 		}
 	}
 	return c.Validate()

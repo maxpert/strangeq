@@ -120,6 +120,7 @@ func clusterOptions(cfg *config.AMQPConfig) (cluster.Config, error) {
 		ExperimentalJournalBodyCompression:      c.ExperimentalJournalBodyCompression,
 		ExperimentalJournalSmallBodyCompression: c.ExperimentalJournalSmallBodyCompression,
 		EnableAuthGroup:                         cfg.MQTT.Enabled || cfg.Management.Enabled || cfg.Security.AuthenticationEnabled,
+		EnableMQTTGroup:                         cfg.MQTT.Enabled,
 		NewMachine: func(shard uint64) clusterraft.Machine {
 			return server.NewClusterHotPayloadMachine(hotPayloads.ForShard(shard))
 		},
