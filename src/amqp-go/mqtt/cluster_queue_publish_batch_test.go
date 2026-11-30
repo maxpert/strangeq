@@ -64,11 +64,10 @@ func TestClusterQueuePublishBatchDoesNotReturnBeforeDurableSubmit(t *testing.T) 
 		{message: &protocol.Message{Body: []byte("second"), Mandatory: true}, bytes: 6, result: make(chan error, 1)},
 	}
 	q := &clusterQueuePublishQueue{
-		requests: make(chan *clusterQueuePublishRequest, clusterQueuePublishPendingMessages),
-		space:    make(chan struct{}), pendingCount: len(requests), pendingBytes: 11,
+		wake: make(chan struct{}, 1),
 	}
 	for _, req := range requests {
-		q.requests <- req
+		q.stage(req)
 	}
 	store.publish[queue] = q
 	go store.runPublishQueue(queue, q)
@@ -101,8 +100,7 @@ func TestClusterQueuePublishAdmissionCancellationWinsSpaceWake(t *testing.T) {
 	const queue = "bounded"
 	store := &ClusterQueueStore{publish: make(map[string]*clusterQueuePublishQueue)}
 	q := &clusterQueuePublishQueue{
-		requests: make(chan *clusterQueuePublishRequest, clusterQueuePublishPendingMessages),
-		space:    make(chan struct{}), pendingCount: clusterQueuePublishPendingMessages,
+		space: make(chan struct{}), pendingCount: clusterQueuePublishPendingMessages,
 	}
 	store.publish[queue] = q
 	ctx, cancel := context.WithCancel(t.Context())
@@ -125,4 +123,90 @@ func TestClusterQueuePublishAdmissionCancellationWinsSpaceWake(t *testing.T) {
 	store.publishMu.Lock()
 	require.Equal(t, clusterQueuePublishPendingMessages-1, q.pendingCount)
 	store.publishMu.Unlock()
+}
+
+func TestClusterQueueStagesNextBatchDuringCommit(t *testing.T) {
+	const queue = "\x00mqtt.publish-overlap"
+	node, err := cluster.OpenLocal(cluster.Config{
+		Directory: t.TempDir(), Shards: 1,
+		NewMachine: func(uint64) clusterraft.Machine { return server.NewClusterHotPayloadMachine(nil) },
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, node.Close()) })
+	submitter := &gatedQueuePublishSubmitter{
+		node: node, started: make(chan struct{}, 1), release: make(chan struct{}), holdSingles: true,
+	}
+	t.Cleanup(func() { close(submitter.release) })
+	store := NewClusterQueueStore(server.NewClusterBroker(submitter))
+	require.NoError(t, store.EnsureQueue(t.Context(), queue, nil))
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	submit := func(body string) <-chan error {
+		result, err := store.submitPublish(ctx, queue, &protocol.Message{Body: []byte(body), Mandatory: true}, nil, true)
+		require.NoError(t, err)
+		return result
+	}
+	waitForSubmit := func() {
+		t.Helper()
+		select {
+		case <-submitter.started:
+		case <-ctx.Done():
+			t.Fatal("publish submission did not start")
+		}
+	}
+	release := func() {
+		t.Helper()
+		select {
+		case submitter.release <- struct{}{}:
+		case <-ctx.Done():
+			t.Fatal("publish submission was not waiting")
+		}
+	}
+	checkPending := func(results ...<-chan error) {
+		t.Helper()
+		for _, result := range results {
+			select {
+			case err := <-result:
+				t.Fatalf("publish returned before its durable submission completed: %v", err)
+			default:
+			}
+		}
+	}
+	await := func(result <-chan error) {
+		t.Helper()
+		select {
+		case err := <-result:
+			require.NoError(t, err)
+		case <-ctx.Done():
+			t.Fatal("publish result did not arrive")
+		}
+	}
+
+	first := submit("first")
+	waitForSubmit()
+	second, third := submit("second"), submit("third")
+	store.publishMu.Lock()
+	q := store.publish[queue]
+	queuedBatches, pending := len(q.batches), q.pendingCount
+	bodies := make([]string, 0, 2)
+	for _, batch := range q.batches {
+		for _, msg := range batch.messages[:batch.count] {
+			bodies = append(bodies, string(msg.Body))
+		}
+	}
+	store.publishMu.Unlock()
+	require.Equal(t, 3, pending, "admission includes the publishing batch")
+	require.Equal(t, 1, queuedBatches)
+	require.Equal(t, []string{"second", "third"}, bodies)
+	checkPending(first, second, third)
+
+	release()
+	await(first)
+	waitForSubmit()
+	checkPending(second, third)
+	release()
+	await(second)
+	await(third)
+	require.EqualValues(t, 1, submitter.batches.Load())
 }

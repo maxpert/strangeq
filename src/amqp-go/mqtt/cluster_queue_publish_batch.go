@@ -31,11 +31,54 @@ type clusterQueuePublishRequest struct {
 	pipeline bool
 }
 
+type clusterQueuePublishBatch struct {
+	requests  [clusterqueue.MaxPublishBatchMessages]*clusterQueuePublishRequest
+	messages  [clusterqueue.MaxPublishBatchMessages]*protocol.Message
+	count     int
+	wire      int
+	pipelined bool
+}
+
 type clusterQueuePublishQueue struct {
-	requests     chan *clusterQueuePublishRequest
+	batches      []*clusterQueuePublishBatch
+	spare        *clusterQueuePublishBatch
+	wake         chan struct{}
+	gathering    bool
 	space        chan struct{}
 	pendingCount int
 	pendingBytes int
+}
+
+// stage builds the next immutable submission while the worker commits the
+// preceding one. The store's publish lock serializes admissions and detaches
+// the batch before the worker passes it to the broker.
+func (q *clusterQueuePublishQueue) stage(req *clusterQueuePublishRequest) {
+	var batch *clusterQueuePublishBatch
+	if n := len(q.batches); n > 0 {
+		batch = q.batches[n-1]
+	}
+	if batch == nil || batch.count == len(batch.requests) ||
+		batch.wire+req.wire > clusterqueue.MaxPublishBatchBytes {
+		batch, q.spare = q.spare, nil
+		if batch == nil {
+			batch = &clusterQueuePublishBatch{}
+		}
+		q.batches = append(q.batches, batch)
+	}
+	batch.requests[batch.count], batch.messages[batch.count] = req, req.message
+	batch.count++
+	batch.wire += req.wire
+	if batch.count > 1 {
+		batch.pipelined = batch.pipelined || batch.requests[0].pipeline || req.pipeline
+	}
+	q.pendingCount++
+	q.pendingBytes += req.bytes
+	if q.gathering {
+		select {
+		case q.wake <- struct{}{}:
+		default:
+		}
+	}
 }
 
 // submitPublish admits the request in queue order. Its result becomes
@@ -58,22 +101,22 @@ func (s *ClusterQueueStore) submitPublish(ctx context.Context, queue string, mes
 		start := false
 		if q == nil {
 			q = &clusterQueuePublishQueue{
-				requests: make(chan *clusterQueuePublishRequest, clusterQueuePublishPendingMessages),
-				space:    make(chan struct{}),
+				wake: make(chan struct{}, 1),
 			}
 			s.publish[queue] = q
 			start = true
 		}
 		fitsBytes := q.pendingBytes+req.bytes <= clusterQueuePublishPendingBytes || q.pendingCount == 0
 		if q.pendingCount < clusterQueuePublishPendingMessages && fitsBytes {
-			q.pendingCount++
-			q.pendingBytes += req.bytes
-			q.requests <- req
+			q.stage(req)
 			if start {
 				go s.runPublishQueue(queue, q)
 			}
 			s.publishMu.Unlock()
 			return req.result, nil
+		}
+		if q.space == nil {
+			q.space = make(chan struct{})
 		}
 		space := q.space
 		s.publishMu.Unlock()
@@ -85,58 +128,53 @@ func (s *ClusterQueueStore) submitPublish(ctx context.Context, queue string, mes
 	}
 }
 
-func (s *ClusterQueueStore) runPublishQueue(queue string, q *clusterQueuePublishQueue) {
-	var carry *clusterQueuePublishRequest
+// nextPublishBatch takes a ready batch as soon as the preceding commit returns.
+// If the worker catches up with an underfilled batch, preserve the bounded
+// gather window so single publishers can fill it before the next barrier.
+func (s *ClusterQueueStore) nextPublishBatch(q *clusterQueuePublishQueue) *clusterQueuePublishBatch {
+	readyAt := time.Now()
+	var timer *time.Timer
 	for {
-		first := carry
-		carry = nil
-		if first == nil {
-			first = <-q.requests
+		s.publishMu.Lock()
+		batch := q.batches[0]
+		window, ready := clusterQueuePublishGatherWindow, clusterQueuePublishReadyBatch
+		if batch.pipelined {
+			window, ready = clusterQueuePipelinedGatherWindow, clusterQueuePipelinedReadyBatch
 		}
-		batch := []*clusterQueuePublishRequest{first}
-		batchBytes := first.wire
-		start := time.Now()
-		readyBatch := clusterQueuePublishReadyBatch
-		timer := time.NewTimer(clusterQueuePublishGatherWindow)
-	gather:
-		for len(batch) < clusterqueue.MaxPublishBatchMessages {
-			// Once a small batch is ready, take already queued work without
-			// waiting out the timer. Synchronous publishers cannot send
-			// their next messages until this batch reaches the barrier.
-			if len(batch) >= readyBatch && len(q.requests) == 0 {
-				break
-			}
-			select {
-			case req := <-q.requests:
-				if batchBytes+req.wire > clusterqueue.MaxPublishBatchBytes {
-					carry = req
-					break gather
-				}
-				batch = append(batch, req)
-				batchBytes += req.wire
-				// Only a follow-on packet from a publisher that still has
-				// unresolved writes warrants waiting for a wider burst.
-				if readyBatch == clusterQueuePublishReadyBatch && (first.pipeline || req.pipeline) {
-					readyBatch = clusterQueuePipelinedReadyBatch
-					timer.Reset(time.Until(start.Add(clusterQueuePipelinedGatherWindow)))
-				}
-			case <-timer.C:
-				break gather
-			}
+		wait := time.Until(readyAt.Add(window))
+		if len(q.batches) > 1 || batch.count >= ready || wait <= 0 {
+			newLen := copy(q.batches, q.batches[1:])
+			q.batches[newLen] = nil
+			q.batches = q.batches[:newLen]
+			q.gathering = false
+			s.publishMu.Unlock()
+			return batch
 		}
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
-			}
+		// A prior wake is already represented in the batch inspected above.
+		q.gathering = true
+		select {
+		case <-q.wake:
+		default:
 		}
+		s.publishMu.Unlock()
+		if timer == nil {
+			timer = time.NewTimer(wait)
+		} else {
+			timer.Reset(wait)
+		}
+		select {
+		case <-q.wake:
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
+}
 
-		messages := make([]*protocol.Message, len(batch))
-		for i, req := range batch {
-			messages[i] = req.message
-		}
-		s.broker.PublishMessageBatchResults(queue, messages, func(index int, err error) {
-			req := batch[index]
+func (s *ClusterQueueStore) runPublishQueue(queue string, q *clusterQueuePublishQueue) {
+	for {
+		batch := s.nextPublishBatch(q)
+		s.broker.PublishMessageBatchResults(queue, batch.messages[:batch.count], func(index int, err error) {
+			req := batch.requests[index]
 			if err == nil && req.onCommit != nil {
 				req.onCommit()
 			}
@@ -144,16 +182,24 @@ func (s *ClusterQueueStore) runPublishQueue(queue string, q *clusterQueuePublish
 		})
 
 		s.publishMu.Lock()
-		for _, req := range batch {
+		for _, req := range batch.requests[:batch.count] {
 			q.pendingCount--
 			q.pendingBytes -= req.bytes
 		}
-		close(q.space)
-		q.space = make(chan struct{})
+		if q.space != nil {
+			close(q.space)
+			q.space = nil
+		}
 		if q.pendingCount == 0 {
 			delete(s.publish, queue)
 			s.publishMu.Unlock()
 			return
+		}
+		if q.spare == nil {
+			clear(batch.requests[:batch.count])
+			clear(batch.messages[:batch.count])
+			batch.count, batch.wire, batch.pipelined = 0, 0, false
+			q.spare = batch
 		}
 		s.publishMu.Unlock()
 	}

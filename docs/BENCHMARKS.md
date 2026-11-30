@@ -448,6 +448,22 @@ Both drained every ID with zero loss. StrangeQ built a backlog during this
 repeat. Including warmup and drain, it averaged 21,408 msg/s.
 [30-second repeat](benchmarks/mqtt-2026-11-30/persistent-pipelined-compact-repeat.jsonl).
 
+Staging the next publish batch while the current batch commits improved both
+profiles in a 20-second comparison against the compact-record build.
+
+| Profile | Compact-record deliveries/s | Staged-batch deliveries/s | Peak RSS compact / staged (MiB) |
+|---|---:|---:|---:|
+| Four publishers, offered 24,000/s | 21,028 | 23,644 | 74 / 72 |
+| One publisher, unrestricted offer | 13,046 | 18,171 | 39 / 41 |
+
+The brokers used the same barrier and registered-assignment settings.
+Every run drained all message IDs without duplicates or ordering gaps.
+After a process kill, the staged build recovered 100 acknowledged offline
+messages and all eight unacknowledged online deliveries with their original
+packet IDs and `DUP=1`.
+[Staged-batch samples](benchmarks/mqtt-2026-11-30/persistent-pipelined-staged.jsonl) ·
+[Staged-batch recovery samples](benchmarks/mqtt-2026-11-30/persistent-pipelined-staged-recovery.jsonl).
+
 An eMQTT-Bench repeat used four synchronous publishers offering 4,000
 messages/s. StrangeQ delivered 3,316/s over TCP and 3,470/s over WebSocket.
 RabbitMQ classic delivered about 4,000/s over each transport.
