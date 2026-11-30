@@ -14,15 +14,38 @@ import (
 // DeliveryTag values are acknowledged or requeued through the ordinary get
 // settlement methods.
 func (b *ClusterBroker) GetMessagesForGet(ctx context.Context, queue string, maxCount, maxBytes int) ([]*protocol.Message, uint32, error) {
+	claimed, ready, err := b.GetMessagesForGetWithIdentity(ctx, queue, maxCount, maxBytes)
+	var messages []*protocol.Message
+	if claimed != nil {
+		messages = make([]*protocol.Message, len(claimed))
+	}
+	for i := range claimed {
+		messages[i] = claimed[i].Message
+	}
+	return messages, ready, err
+}
+
+// ClaimedGetMessage includes the queue-stable message identity that backs a
+// manual-get delivery. DeliveryTag identifies this particular reservation;
+// MessageID remains the same after requeue and is useful to protocols that
+// need a durable client-visible delivery identity without rewriting the body.
+type ClaimedGetMessage struct {
+	Message   *protocol.Message
+	MessageID uint64
+}
+
+// GetMessagesForGetWithIdentity is GetMessagesForGet with the stable queue
+// identity retained alongside each decoded message.
+func (b *ClusterBroker) GetMessagesForGetWithIdentity(ctx context.Context, queue string, maxCount, maxBytes int) ([]ClaimedGetMessage, uint32, error) {
 	for skipped := 0; ; skipped++ {
-		messages, ready, orphanProgress, err := b.getMessagesForGetPage(ctx, queue, maxCount, maxBytes)
+		messages, ready, orphanProgress, err := b.getMessagesForGetPageWithIdentity(ctx, queue, maxCount, maxBytes)
 		if err != nil || len(messages) != 0 || ready == 0 || !orphanProgress || skipped+1 == clusterBorrowedOrphanClaims {
 			return messages, ready, err
 		}
 	}
 }
 
-func (b *ClusterBroker) getMessagesForGetPage(ctx context.Context, queue string, maxCount, maxBytes int) ([]*protocol.Message, uint32, bool, error) {
+func (b *ClusterBroker) getMessagesForGetPageWithIdentity(ctx context.Context, queue string, maxCount, maxBytes int) ([]ClaimedGetMessage, uint32, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, 0, false, err
 	}
@@ -52,19 +75,27 @@ func (b *ClusterBroker) getMessagesForGetPage(ctx context.Context, queue string,
 		return nil, 0, false, clusterQueueError(queue, err)
 	}
 
+	messages, orphanProgress, err := b.materializeClaimedGetBatch(ctx, session, result)
+	return messages, clusterCount(result.Queue.Ready), orphanProgress, err
+}
+
+// materializeClaimedGetBatch resolves and decodes a committed claim response,
+// then publishes broker delivery tags atomically. Both ClaimBatch and
+// AckAndClaim use the same response shape and custody rules.
+func (b *ClusterBroker) materializeClaimedGetBatch(ctx context.Context, session *clusterSession, result clusterqueue.QueueResponse) ([]ClaimedGetMessage, bool, error) {
 	claimed := result.Deliveries
 	defer clusterqueue.ReleaseDeliveryBodies(claimed)
 	rollbackAttempts := make([]clusterqueue.AttemptID, len(claimed))
 	for i := range claimed {
 		rollbackAttempts[i] = claimed[i].Attempt
 	}
-	rollback := func(cause error) ([]*protocol.Message, uint32, bool, error) {
+	rollback := func(cause error) ([]ClaimedGetMessage, bool, error) {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), clusterRPCDeadline)
 		defer cancel()
 		if rollbackErr := settleClaimedGetBatch(cleanup, session, clusterqueue.RequeueMessage, rollbackAttempts); rollbackErr != nil {
 			cause = errors.Join(cause, fmt.Errorf("requeue claimed get batch: %w", rollbackErr))
 		}
-		return nil, 0, false, cause
+		return nil, false, cause
 	}
 
 	orphans, err := b.resolveBorrowed(ctx, claimed)
@@ -78,11 +109,11 @@ func (b *ClusterBroker) getMessagesForGetPage(ctx context.Context, queue string,
 			orphan[i] = struct{}{}
 		}
 	}
-	messages := make([]*protocol.Message, 0, len(claimed)-len(orphans))
+	messages := make([]ClaimedGetMessage, 0, len(claimed)-len(orphans))
 	for i := range claimed {
 		if err := ctx.Err(); err != nil {
 			for _, message := range messages {
-				message.ReleaseBody()
+				message.Message.ReleaseBody()
 			}
 			return rollback(err)
 		}
@@ -93,7 +124,7 @@ func (b *ClusterBroker) getMessagesForGetPage(ctx context.Context, queue string,
 		message, err := decodeStoredClusterMessage(delivery.Body, delivery.Packed)
 		if err != nil {
 			for _, decoded := range messages {
-				decoded.ReleaseBody()
+				decoded.Message.ReleaseBody()
 			}
 			return rollback(err)
 		}
@@ -102,7 +133,7 @@ func (b *ClusterBroker) getMessagesForGetPage(ctx context.Context, queue string,
 			message.SetBodyRelease(delivery.BodyLease.Release)
 			delivery.BodyLease = nil
 		}
-		messages = append(messages, message)
+		messages = append(messages, ClaimedGetMessage{Message: message, MessageID: uint64(delivery.MessageID)})
 	}
 
 	if len(orphans) != 0 {
@@ -112,7 +143,7 @@ func (b *ClusterBroker) getMessagesForGetPage(ctx context.Context, queue string,
 		}
 		if err := settleClaimedGetBatch(ctx, session, clusterqueue.AckMessage, attempts); err != nil {
 			for _, message := range messages {
-				message.ReleaseBody()
+				message.Message.ReleaseBody()
 			}
 			return rollback(err)
 		}
@@ -127,7 +158,7 @@ func (b *ClusterBroker) getMessagesForGetPage(ctx context.Context, queue string,
 
 	if err := ctx.Err(); err != nil {
 		for _, message := range messages {
-			message.ReleaseBody()
+			message.Message.ReleaseBody()
 		}
 		return rollback(err)
 	}
@@ -138,7 +169,7 @@ func (b *ClusterBroker) getMessagesForGetPage(ctx context.Context, queue string,
 	if session.ctx.Err() != nil {
 		b.mu.Unlock()
 		for _, message := range messages {
-			message.ReleaseBody()
+			message.Message.ReleaseBody()
 		}
 		return rollback(context.Canceled)
 	}
@@ -149,11 +180,11 @@ func (b *ClusterBroker) getMessagesForGetPage(ctx context.Context, queue string,
 		}
 		tag := b.nextTag.Add(1)
 		b.deliveries[tag] = clusterDelivery{Session: session, Attempt: claimed[i].Attempt}
-		messages[messageIndex].DeliveryTag = tag
+		messages[messageIndex].Message.DeliveryTag = tag
 		messageIndex++
 	}
 	b.mu.Unlock()
-	return messages, clusterCount(result.Queue.Ready), len(messages) == 0 && len(orphans) != 0, nil
+	return messages, len(messages) == 0 && len(orphans) != 0, nil
 }
 
 func (b *ClusterBroker) claimGetBatch(ctx context.Context, session *clusterSession, limit, bytes uint32) (clusterqueue.QueueResponse, error) {

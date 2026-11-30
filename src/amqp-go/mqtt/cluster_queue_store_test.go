@@ -4,8 +4,10 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/maxpert/amqp-go/internal/cluster"
+	"github.com/maxpert/amqp-go/internal/clustermqtt"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/internal/clusterraft"
 	"github.com/maxpert/amqp-go/protocol"
@@ -58,6 +60,8 @@ func TestClusterQueueStoreDrainUsesOneClaimBatchWithoutEmptyTail(t *testing.T) {
 	for i := range messages {
 		require.Equal(t, []byte{byte(i)}, messages[i].Payload)
 		require.NotZero(t, messages[i].DeliveryID)
+		require.NotZero(t, messages[i].QueueMessageID)
+		require.False(t, messages[i].Redelivered)
 	}
 	require.EqualValues(t, 1, submitter.batches.Load(), "the ready=0 reply prevents a trailing empty claim")
 	require.Zero(t, submitter.singles.Load())
@@ -68,6 +72,28 @@ func TestClusterQueueStoreDrainUsesOneClaimBatchWithoutEmptyTail(t *testing.T) {
 		}
 		return ids
 	}()))
+}
+
+func TestClusterQueueStoreRequeuePreservesStableMessageIdentity(t *testing.T) {
+	const queue = "\x00mqtt.identity-test"
+	store, _, _ := newClusterQueueStoreTestRig(t)
+	require.NoError(t, store.EnsureQueue(t.Context(), queue, nil))
+	require.NoError(t, store.Enqueue(t.Context(), queue, OfflineMessage{Topic: "jobs", QoS: 1}, 0))
+
+	first, err := store.Drain(t.Context(), queue, 1)
+	require.NoError(t, err)
+	require.Len(t, first, 1)
+	require.NotZero(t, first[0].QueueMessageID)
+	require.False(t, first[0].Redelivered)
+	require.NoError(t, store.Requeue(t.Context(), queue, first[0].DeliveryID))
+
+	replayed, err := store.Drain(t.Context(), queue, 1)
+	require.NoError(t, err)
+	require.Len(t, replayed, 1)
+	require.Equal(t, first[0].QueueMessageID, replayed[0].QueueMessageID)
+	require.NotEqual(t, first[0].DeliveryID, replayed[0].DeliveryID)
+	require.True(t, replayed[0].Redelivered)
+	require.NoError(t, store.Ack(t.Context(), queue, replayed[0].DeliveryID))
 }
 
 func TestClusterQueueStoreDrainCorruptJSONRollsBackClaimedPage(t *testing.T) {
@@ -100,4 +126,30 @@ func TestClusterQueueStoreDrainCorruptJSONRollsBackClaimedPage(t *testing.T) {
 	require.Len(t, recovered, 1)
 	require.Equal(t, "first", recovered[0].Topic)
 	require.NoError(t, store.Requeue(t.Context(), queue, recovered[0].DeliveryID))
+}
+
+func TestClusterQueueMQTTAckDoesNotWriteAnEmptyClaim(t *testing.T) {
+	queueStore, broker, submitter := newClusterQueueStoreTestRig(t)
+	store := newTestClusterStore(t, 7, clustermqtt.NewMachine(nil), queueStore)
+	claim := claimPersistentTestSession(t, store, "ready-depth")
+	srv := NewServer(Config{PersistentStore: store})
+	sess := readyPersistentTestSession("ready-depth", claim)
+	registerRegularTestSession(srv, sess, "jobs/#", 1)
+
+	count, err := srv.route("jobs/one", []byte("one"), 1, Properties{})
+	require.NoError(t, err)
+	require.Equal(t, 1, count)
+	select {
+	case publication := <-sess.outbox:
+		require.True(t, srv.handlePubAck(sess, publication.PacketID))
+	case <-time.After(3 * time.Second):
+		t.Fatal("MQTT subscriber did not receive the queued payload")
+	}
+
+	require.Eventually(t, func() bool { return sess.offlineWork.Load() == 0 }, 3*time.Second, time.Millisecond)
+	queue := OfflineSessionQueueNameForGeneration(sess.clientID, sess.queueGeneration)
+	counts := broker.QueueMessageCounts(queue)
+	require.Zero(t, counts.Unacked)
+	require.Zero(t, counts.Ready)
+	require.EqualValues(t, 1, submitter.batches.Load(), "acknowledging the last message must not propose an empty claim")
 }

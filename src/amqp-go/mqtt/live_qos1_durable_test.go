@@ -62,6 +62,7 @@ func TestLivePersistentRegularQoS1SurvivesUnacknowledgedRestart(t *testing.T) {
 
 	const count = 8
 	reservations := make([]offlineDelivery, 0, count)
+	packetIDs := make([]uint16, 0, count)
 	for i := 0; i < count; i++ {
 		payload := []byte(fmt.Sprintf("unsettled-%d", i))
 		delivered, err := server.route("jobs/one", payload, 1, Properties{})
@@ -70,6 +71,8 @@ func TestLivePersistentRegularQoS1SurvivesUnacknowledgedRestart(t *testing.T) {
 		publish := <-sess.outbox
 		require.Equal(t, byte(1), publish.QoS)
 		require.Equal(t, payload, publish.Payload)
+		require.False(t, publish.Dup)
+		packetIDs = append(packetIDs, publish.PacketID)
 
 		sess.inflightMu.Lock()
 		reservation := sess.offlineDeliveries[publish.PacketID]
@@ -91,6 +94,8 @@ func TestLivePersistentRegularQoS1SurvivesUnacknowledgedRestart(t *testing.T) {
 		replayed := <-resumed.outbox
 		require.Equal(t, "jobs/one", replayed.Topic)
 		require.Equal(t, []byte(fmt.Sprintf("unsettled-%d", i)), replayed.Payload)
+		require.Equal(t, packetIDs[i], replayed.PacketID)
+		require.True(t, replayed.Dup)
 		require.True(t, resumedServer.settleOffline(resumed, replayed.PacketID))
 	}
 
@@ -147,6 +152,86 @@ func TestLivePersistentQoS1HonorsBoundedReceiveWindow(t *testing.T) {
 	offline.mu.Lock()
 	require.Len(t, offline.queues[OfflineSessionQueueNameForGeneration("bounded-window", claim.QueueGeneration)], 5)
 	offline.mu.Unlock()
+}
+
+func TestDurableQoS1WrapCollisionWaitsForPacketIDSettlement(t *testing.T) {
+	offline := newMemOfflineStore()
+	store := newTestClusterStore(t, 7, clustermqtt.NewMachine(nil), offline)
+	claim := claimPersistentTestSession(t, store, "wrapped-packet-id")
+	server := NewServer(Config{PersistentStore: store})
+	sess := readyPersistentTestSession("wrapped-packet-id", claim)
+	sess.receiveMaximum = 2
+
+	for _, msg := range []OfflineMessage{
+		{QueueMessageID: 1, Topic: "jobs/one", Payload: []byte("first"), QoS: 1},
+		{QueueMessageID: 65536, Topic: "jobs/one", Payload: []byte("wrapped"), QoS: 1},
+	} {
+		require.NoError(t, store.EnqueueOffline(t.Context(), sess.clientID, sess.queueGeneration, msg))
+	}
+	require.True(t, server.refillOffline(sess))
+	first := <-sess.outbox
+	require.Equal(t, []byte("first"), first.Payload)
+	require.Equal(t, uint16(1), first.PacketID)
+	require.False(t, first.Dup)
+	select {
+	case packet := <-sess.outbox:
+		t.Fatalf("wrapped identity was sent concurrently as packet %d", packet.PacketID)
+	default:
+	}
+
+	// Settling the current owner wakes refill. The wrapped queue identity can
+	// now safely reuse packet 1, and its prior claim makes the retry DUP.
+	require.True(t, server.handlePubAck(sess, first.PacketID))
+	require.Eventually(t, func() bool { return len(sess.outbox) == 1 }, time.Second, time.Millisecond)
+	wrapped := <-sess.outbox
+	require.Equal(t, []byte("wrapped"), wrapped.Payload)
+	require.Equal(t, first.PacketID, wrapped.PacketID)
+	require.True(t, wrapped.Dup)
+}
+
+func TestDurableQoS1IdentityWaitsForRestoredQoS2PacketID(t *testing.T) {
+	offline := newMemOfflineStore()
+	store := newTestClusterStore(t, 7, clustermqtt.NewMachine(nil), offline)
+	claim := claimPersistentTestSession(t, store, "qos2-packet-id")
+	server := NewServer(Config{PersistentStore: store})
+	sess := readyPersistentTestSession("qos2-packet-id", claim)
+	sess.inflightQoS2[7] = struct{}{}
+	require.NoError(t, store.EnqueueOffline(t.Context(), sess.clientID, sess.queueGeneration, OfflineMessage{
+		QueueMessageID: 7, Topic: "jobs/one", Payload: []byte("blocked"), QoS: 1,
+	}))
+
+	require.True(t, server.refillOffline(sess))
+	require.Empty(t, sess.outbox)
+	sess.inflightMu.Lock()
+	delete(sess.inflightQoS2, 7)
+	sess.inflightMu.Unlock()
+	require.True(t, server.refillOffline(sess))
+	publish := <-sess.outbox
+	require.Equal(t, uint16(7), publish.PacketID)
+	require.Equal(t, []byte("blocked"), publish.Payload)
+	require.True(t, publish.Dup)
+}
+
+func TestDurableQoS1CollisionRefillsAfterDirectQoS1Ack(t *testing.T) {
+	offline := newMemOfflineStore()
+	store := newTestClusterStore(t, 7, clustermqtt.NewMachine(nil), offline)
+	claim := claimPersistentTestSession(t, store, "direct-packet-id")
+	server := NewServer(Config{PersistentStore: store})
+	sess := readyPersistentTestSession("direct-packet-id", claim)
+	// Retained and other non-queue QoS 1 deliveries share the packet ID space.
+	sess.inflightQoS1[11] = struct{}{}
+	require.NoError(t, store.EnqueueOffline(t.Context(), sess.clientID, sess.queueGeneration, OfflineMessage{
+		QueueMessageID: 11, Topic: "jobs/one", Payload: []byte("waiting"), QoS: 1,
+	}))
+
+	require.True(t, server.refillOffline(sess))
+	require.Empty(t, sess.outbox)
+	require.True(t, sess.offlineMore)
+	require.True(t, server.handlePubAck(sess, 11))
+	publish := <-sess.outbox
+	require.Equal(t, uint16(11), publish.PacketID)
+	require.Equal(t, []byte("waiting"), publish.Payload)
+	require.True(t, publish.Dup)
 }
 
 type gatedEnqueueStore struct {

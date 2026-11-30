@@ -2,6 +2,57 @@
 
 For MQTT 5 throughput over TCP and WebSockets, see the [MQTT benchmark suite](MQTT.md).
 
+## Go benchmarks for broker hot paths
+
+Run these from `src/amqp-go` with other broker load stopped. Use the same Go
+version and filesystem for both revisions. Capture several runs and use
+`benchstat` to compare throughput, time, and allocations.
+
+```bash
+go test ./mqtt -run '^$' \
+  -bench '^Benchmark(PublishEncode1KiB|PublishRead1KiB|TopicMatch|WSFrameRoundTrip)$' \
+  -benchtime=200ms -benchmem -count=5
+```
+
+The MQTT benchmarks cover 1 KiB QoS 1 PUBLISH encode and read, subscription
+matching, and WebSocket framing. These cases keep the journal and network outside
+the timed section.
+
+```bash
+go test ./server -run '^$' \
+  -bench '^Benchmark(AMQPDeliveryAck1KiB|AMQPPublisherConfirmFold|ProcessCompleteMessage)$' \
+  -benchtime=200ms -benchmem -count=5
+```
+
+The AMQP benchmarks measure small-message delivery encoding and delivery-tag
+settlement, publisher-confirm bookkeeping, and the handler for a complete
+publish. The confirm benchmark isolates the per-channel acknowledgment state.
+
+```bash
+go test ./server -run '^$' -bench '^BenchmarkClusterQueueBatchLifecycle$' \
+  -benchtime=120x -benchmem -count=5
+```
+
+The shared queue benchmark publishes, claims, and acknowledges 1 KiB messages
+in batches of 1, 4, and 16. The memory case runs the real queue state machine
+directly. The barrier case runs the same broker API against one local Raft
+shard and its journal. The assignment-barrier case uses the same durability
+and reads deliveries that publish and settlement assigned in their own Raft
+writes. Each iteration completes a batch. Use `msg/s` and
+`syncs/msg` to compare batch sizes, and `sync-ns/msg` to measure time inside
+the journal's physical sync calls. The benchmark excludes network transport.
+
+```bash
+go test ./server -run '^$' -bench '^BenchmarkClusterQueueBatchLifecycle$/^barrier$/^4msg$' \
+  -benchtime=500x -cpuprofile=/tmp/strangeq-queue.cpu \
+  -trace=/tmp/strangeq-queue.trace -o /tmp/strangeq-server.test
+go tool pprof -top /tmp/strangeq-server.test /tmp/strangeq-queue.cpu
+go tool trace -pprof=syscall /tmp/strangeq-queue.trace > /tmp/strangeq-queue.syscall
+go tool pprof -top /tmp/strangeq-queue.syscall
+```
+
+## AMQP load generator
+
 `cmd/perftest` is a load generator for any AMQP 0.9.1 broker. It uses
 [amqp091-go](https://github.com/rabbitmq/amqp091-go). Producers and consumers run on
 separate connections, and consumers use manual acks with a QoS prefetch unless you pass

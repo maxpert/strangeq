@@ -35,13 +35,20 @@ advertised Maximum Packet Size is not used to cap outgoing packets.
 
 ### Persistence and replay
 
-- Regular live QoS 1 messages to persistent subscribers use durable queues,
-  including deliveries exposed to the subscriber before it acknowledges them.
-  Reconnect can recover the payload. This replay path does not preserve the
-  original MQTT packet identifier and DUP state. A replacement on the same
-  broker is woken when the prior connection releases its reservations. Across
-  brokers, a reservation still held when the new connection drains may need
-  another matching publish or reconnect to trigger delivery.
+- Regular live QoS 1 messages to persistent subscribers enter durable queues
+  before delivery. A replay uses the original packet identifier and sets
+  `DUP` once the queue has reserved the message for an earlier attempt.
+  Previously queued messages remain readable. A message already sent by an
+  older build may have a historical packet identifier that cannot be
+  reconstructed.
+- With `cluster.experimental_assignments: true`, the shard reserves deliveries
+  when it commits a publish or subscriber acknowledgment. MQTT reads those
+  reservations without a separate queue write. The mode requires a fresh
+  journal and matching peer configuration.
+- A replacement connection watches its queue when another broker still
+  holds reservations or recovery detects excess unacknowledged messages.
+  The bounded watch covers two queue-session leases so requeues after a
+  gateway crash can trigger delivery without additional publish traffic.
 - Ordinary live QoS 2 has the connected-client handshake and offline queueing
   for disconnected persistent sessions. The outgoing handshake for a regular
   live delivery is not persisted across disconnect.

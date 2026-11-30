@@ -264,9 +264,10 @@ StrangeQ and RabbitMQ 4.4.0 ran on the same Apple Silicon host in isolated ARM64
 Linux containers, with four CPUs and a 2 GiB memory limit per broker. Each
 profile ran once per broker using eMQTT-Bench 0.6.4, with 1 KiB messages, one
 subscriber, 2 seconds of warmup, and an 8-second sample. StrangeQ used its
-default `barrier` durability. RabbitMQ used its default MQTT persistent queue
-type and an absolute memory alarm of 1228 MiB. The MQTT bridge and TLS were
-disabled for these measurements.
+default `barrier` durability. RabbitMQ used its default classic MQTT queues
+and an absolute memory alarm of 1228 MiB. Classic queues acknowledge without
+an fsync. The MQTT bridge and TLS were disabled for these measurements.
+[RabbitMQ classic-queue confirmation behavior](https://www.rabbitmq.com/blog/2025/01/17/how-are-the-messages-stored#what-about-fsync).
 
 | Delivery profile | Offered msg/s | StrangeQ received msg/s | RabbitMQ received msg/s | Peak sampled RSS StrangeQ / RabbitMQ (MiB) |
 |---|---:|---:|---:|---:|
@@ -294,3 +295,100 @@ broker replayed every expected payload once in these probes.
 [Clean-session samples](benchmarks/mqtt-2026-11-30/live.jsonl) ·
 [Persistent-session samples](benchmarks/mqtt-2026-11-30/persistent.jsonl) ·
 [Crash and retained-message samples](benchmarks/mqtt-2026-11-30/recovery.jsonl)
+
+### Persistent QoS 1 follow-up
+
+The follow-up used the same host and workload, with four and eight publishers
+over TCP and WebSocket. StrangeQ ran as one broker with one Raft voter per
+shard. It used barrier durability and waited for the durable publish before
+sending PUBACK. RabbitMQ
+4.4.0 ran with classic MQTT queues and, in a separate configuration, with
+single-member quorum MQTT queues. Each cell shows received messages per second
+and peak sampled RSS in MiB.
+[RabbitMQ MQTT quorum queue configuration](https://www.rabbitmq.com/docs/mqtt#using-quorum-queues).
+
+| Delivery profile | Offered msg/s | StrangeQ barrier | RabbitMQ classic | RabbitMQ quorum (one member) |
+|---|---:|---:|---:|---:|
+| TCP, four publishers | 4,000 | 3,055 / 48 | 4,001 / 202 | 3,288 / 217 |
+| WebSocket, four publishers | 4,000 | 2,790 / 50 | 4,000 / 202 | 3,392 / 216 |
+| TCP, eight publishers | 8,000 | 3,777 / 55 | 8,000 / 207 | 5,526 / 237 |
+| WebSocket, eight publishers | 8,000 | 3,665 / 52 | 7,999 / 211 | 5,869 / 224 |
+
+StrangeQ used less memory in all four profiles and received fewer messages
+per second. In a separate profiled run, `fdatasync` accounted for 95.5% of
+sampled syscall wait. The journal issued 32,847 syncs for 32,847 frames.
+
+In a process-kill probe, StrangeQ and RabbitMQ classic each recovered all 100
+accepted offline payloads and all eight online payloads awaiting subscriber
+acknowledgment. StrangeQ replayed all eight online deliveries with their
+original packet identifiers and `DUP=1`. RabbitMQ classic set `DUP=1` on
+all eight and assigned different identifiers.
+
+[Four-publisher samples](benchmarks/mqtt-2026-11-30/persistent-follow-up-4.jsonl) ·
+[Eight-publisher samples](benchmarks/mqtt-2026-11-30/persistent-follow-up-8.jsonl)
+
+### Persistent QoS 1 with registered queue assignments
+
+The same workload was rerun with the default StrangeQ queue mode and
+`cluster.experimental_assignments: true` on separate journals. Each was a
+single broker with one Raft voter per shard and `storage.durability: barrier`.
+RabbitMQ used separate classic and single-member
+quorum configurations. Each cell shows received msg/s and peak sampled RSS in MiB.
+
+| Delivery profile | StrangeQ default | StrangeQ assignments | RabbitMQ classic | RabbitMQ quorum (one member) |
+|---|---:|---:|---:|---:|
+| TCP, four publishers | 2,699 / 37 | 3,330 / 36 | 4,000 / 202 | 3,186 / 218 |
+| WebSocket, four publishers | 1,245 / 33 | 2,635 / 32 | 4,000 / 202 | 3,006 / 220 |
+| TCP, eight publishers | 2,882 / 37 | 4,901 / 37 | 8,000 / 205 | 6,216 / 232 |
+| WebSocket, eight publishers | 3,402 / 37 | 4,529 / 30 | 7,999 / 202 | 5,374 / 230 |
+
+The assignment mode recorded zero replicated claim batches across the four
+profiles. The default mode recorded 15,571. The shard created reservations
+within the durable publish and settlement operations. The isolated queue
+benchmark measured about two syncs per batch with assignments and three
+with manual claims. These are single throughput samples
+with variable disk-sync latency. The four-publisher TCP sample exceeded quorum
+throughput. Quorum led on the other three profiles and classic led on all four.
+
+After a process kill, StrangeQ with assignments recovered 100 of 100 accepted
+offline payloads. It also replayed all eight unacknowledged online payloads
+with their original packet identifiers and `DUP=1`.
+
+[Throughput and RSS samples](benchmarks/mqtt-2026-11-30/persistent-assignments.jsonl) ·
+[Process-crash samples](benchmarks/mqtt-2026-11-30/persistent-assignments-recovery.jsonl)
+
+#### One durable subscriber at higher load
+
+One local broker per run, TCP, 1 KiB messages, a single persistent subscriber,
+and a 10-second sample. StrangeQ used registered assignments and barrier
+durability. Both brokers built backlog under some profiles. The publish and
+receive rates show the gap inside the measurement window.
+
+| Publishers | StrangeQ PUBACK msg/s | StrangeQ received msg/s | RabbitMQ classic PUBACK msg/s | RabbitMQ classic received msg/s |
+|---|---:|---:|---:|---:|
+| 16 | 7,437 | 5,374 | 15,999 | 15,999 |
+| 32 | 12,731 | 4,866 | 27,587 | 16,259 |
+| 64 | 15,693 | 4,013 | 32,544 | 9,317 |
+
+[Higher-load raw samples](benchmarks/mqtt-2026-11-30/persistent-classic-capacity.jsonl)
+
+With a distinct durable topic per publisher/subscriber pair, 32 pairs delivered
+8,467 msg/s for StrangeQ and 16,493 msg/s for RabbitMQ Classic. Both rates tracked
+publisher completions during the sample. Peak RSS was 115 MiB and 236 MiB,
+respectively. [Distinct-topic raw samples](benchmarks/mqtt-2026-11-30/persistent-classic-distinct-topics.jsonl)
+
+#### Three-voter StrangeQ check
+
+Three native macOS processes shared one host and its CPU budget. All 35 Raft
+groups reported three active voters. Each StrangeQ broker used barrier
+durability and registered assignments. Four TCP publishers connected to node
+1 and one durable subscriber to node 3. The sample delivered 1,635 msg/s at
+141 MiB combined peak RSS. The sample has no matched three-voter RabbitMQ run.
+
+In a separate probe, node 3 was killed while it held eight unacknowledged
+deliveries. The subscriber resumed on node 2 and replayed all eight with their
+original packet IDs and `DUP=1` after about 33 seconds. No new publication
+was required to trigger the replay.
+
+[Three-voter throughput sample](benchmarks/mqtt-2026-11-30/persistent-three-voter.jsonl) ·
+[Gateway crash replay sample](benchmarks/mqtt-2026-11-30/persistent-three-voter-handoff.jsonl)

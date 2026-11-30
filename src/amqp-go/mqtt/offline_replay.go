@@ -1,8 +1,10 @@
 package mqtt
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"slices"
 	"time"
 )
 
@@ -11,29 +13,33 @@ const offlineReplayBatch = 16
 const maxOfflineReplayBatches = defaultOutboxSize / offlineReplayBatch
 
 const (
-	offlineIdle uint32 = iota
-	offlineRunning
-	offlineDirty
+	offlineWorkerRunning uint32 = 1 << iota
+	offlineClaimRequested
+	offlineAckRequested
 )
 
-// scheduleOfflineRefill wakes a single worker after the publish is durable.
-// If an enqueue arrives during a claim, the worker makes another pass.
+// An enqueue or follower requeue requires a claim. A subscriber ACK needs a
+// settlement and only triggers a claim if the last page showed more work.
 func (s *Server) scheduleOfflineRefill(sess *clientSession) {
+	s.scheduleOfflineWork(sess, offlineClaimRequested)
+}
+
+func (s *Server) scheduleOfflineWork(sess *clientSession, request uint32) {
 	select {
 	case <-sess.done:
 		return
 	default:
 	}
-	if sess.offlineWork.Swap(offlineDirty) != offlineIdle {
+	if sess.offlineWork.Or(offlineWorkerRunning|request)&offlineWorkerRunning != 0 {
 		return
 	}
 	go func() {
 		for {
-			sess.offlineWork.Store(offlineRunning)
-			if !s.advanceOffline(sess) {
+			work := sess.offlineWork.Swap(offlineWorkerRunning)
+			if !s.advanceOffline(sess, work&offlineClaimRequested != 0) {
 				sess.close()
 			}
-			if sess.offlineWork.CompareAndSwap(offlineRunning, offlineIdle) {
+			if sess.offlineWork.CompareAndSwap(offlineWorkerRunning, 0) {
 				return
 			}
 		}
@@ -60,11 +66,14 @@ func (s *Server) refillOfflineLocked(sess *clientSession) bool {
 		room := window - len(sess.offlineDeliveries)
 		sess.inflightMu.Unlock()
 		if room <= 0 {
+			sess.offlineMore = true
 			return true
 		}
+
 		ctx, cancel := s.storeContext()
-		queued, err := s.cfg.PersistentStore.DrainOffline(ctx, sess.clientID, sess.queueGeneration, room)
+		queued, more, err := s.drainOfflineWithReady(ctx, sess, room)
 		cancel()
+		sess.offlineMore = more
 		if err != nil {
 			return errors.Is(err, ErrOfflineStoreNil)
 		}
@@ -87,17 +96,24 @@ func (s *Server) refillOfflineLocked(sess *clientSession) bool {
 					remaining := uint32(max(1, time.Duration(msg.ExpiresAtUnixNS-now)/time.Second))
 					msg.Properties.MessageExpiryInterval = &remaining
 				}
-				_, err = s.deliverWindowedToSession(sess, msg.Topic, msg.Payload, msg.QoS, msg.Retain, msg.Properties, msg.ExpiresAtUnixNS,
-					offlineDelivery{queueGeneration: sess.queueGeneration, deliveryID: msg.DeliveryID})
+				delivery := offlineDelivery{
+					queueGeneration: sess.queueGeneration,
+					deliveryID:      msg.DeliveryID,
+				}
+				if msg.QoS == 1 {
+					delivery.packetID = durableQoS1PacketID(msg.QueueMessageID)
+					delivery.dup = msg.Redelivered
+				}
+				_, err = s.deliverWindowedToSession(sess, msg.Topic, msg.Payload, msg.QoS, msg.Retain, msg.Properties, msg.ExpiresAtUnixNS, delivery)
 				sent = sent || err == nil
 			}
 			if err != nil {
-				for _, remaining := range queued[i:] {
-					ctx, cancel := s.storeContext()
-					_ = s.cfg.PersistentStore.RequeueOffline(ctx, sess.clientID, sess.queueGeneration, remaining.DeliveryID)
-					cancel()
-				}
-				return false
+				s.requeueOfflineClaims(sess, queued[i:])
+				// A folded durable ID can collide after the 65,535-ID wrap.
+				// Keep the connection alive and retry after the current owner ACKs;
+				// substituting an ID would make a later replay ambiguous.
+				sess.offlineMore = errors.Is(err, errDurablePacketIDInUse)
+				return sess.offlineMore
 			}
 		}
 		if sent {
@@ -108,6 +124,72 @@ func (s *Server) refillOfflineLocked(sess *clientSession) bool {
 	// Bound synchronous cleanup of an arbitrarily large stale backlog. The
 	// connection closes and a later persistent resume continues from the queue.
 	return false
+}
+
+func (s *Server) drainOfflineWithReady(ctx context.Context, sess *clientSession, room int) ([]OfflineMessage, bool, error) {
+	if store, ok := s.cfg.PersistentStore.(*ClusterSessionStore); ok {
+		if queue, ok := store.offline.(*ClusterQueueStore); ok {
+			name := OfflineSessionQueueNameForGeneration(sess.clientID, sess.queueGeneration)
+			if queue.broker.SupportsQueueAssignments() {
+				return queue.drainSessionAssignments(ctx, sess, name, room)
+			}
+			return queue.drainWithReady(ctx, name, room)
+		}
+	}
+	// Keep the existing acknowledgement-driven refill for stores that
+	// do not return the remaining ready depth with their claim.
+	messages, err := s.cfg.PersistentStore.DrainOffline(ctx, sess.clientID, sess.queueGeneration, room)
+	return messages, len(messages) != 0, err
+}
+
+func (s *Server) releaseOfflineReservations(sess *clientSession) {
+	// Wait for an in-progress refill and settle received PUBACKs before release.
+	sess.deliveryMu.Lock()
+	_, _ = s.flushOfflineAcksLocked(sess)
+	assignment := sess.offlineAssignment
+	sess.inflightMu.Lock()
+	var pending []offlineDelivery
+	if assignment == nil {
+		pending = make([]offlineDelivery, 0, len(sess.offlineDeliveries))
+		for _, delivery := range sess.offlineDeliveries {
+			pending = append(pending, delivery)
+		}
+	}
+	clear(sess.offlineDeliveries)
+	sess.inflightMu.Unlock()
+	sess.deliveryMu.Unlock()
+
+	if assignment != nil {
+		ctx, cancel := s.storeContext()
+		err := assignment.Close(ctx)
+		cancel()
+		if err == nil {
+			s.refillReplacementAfterRequeue(sess)
+		} else {
+			// Let disconnection and Will processing proceed while the old
+			// lease has one more chance to release after a leader change.
+			go func() {
+				ctx, cancel := s.storeContext()
+				defer cancel()
+				if assignment.Close(ctx) == nil {
+					s.refillReplacementAfterRequeue(sess)
+				}
+			}()
+		}
+		return
+	}
+	// Preserve FIFO redelivery across a graceful close of a manual-get lease.
+	slices.SortFunc(pending, func(a, b offlineDelivery) int {
+		return cmp.Compare(a.deliveryID, b.deliveryID)
+	})
+	for _, delivery := range pending {
+		ctx, cancel := s.storeContext()
+		_ = s.cfg.PersistentStore.RequeueOffline(ctx, sess.clientID, delivery.queueGeneration, delivery.deliveryID)
+		cancel()
+	}
+	if len(pending) != 0 {
+		s.refillReplacementAfterRequeue(sess)
+	}
 }
 
 func (s *Server) settleOffline(sess *clientSession, packetID uint16) bool {
@@ -156,7 +238,7 @@ func (s *Server) handlePubAck(sess *clientSession, id uint16) bool {
 	}
 	sess.inflightMu.Unlock()
 	if offline {
-		s.scheduleOfflineRefill(sess)
+		s.scheduleOfflineWork(sess, offlineAckRequested)
 		return true
 	}
 
@@ -167,10 +249,10 @@ func (s *Server) handlePubAck(sess *clientSession, id uint16) bool {
 	delete(sess.qos2Sent, id)
 	sess.inflightMu.Unlock()
 	refilled, offlineDrained := s.refillQoS2Window(sess, false)
-	return refilled && (!offlineDrained || s.refillOfflineLocked(sess))
+	return refilled && (!(offlineDrained || sess.offlineMore) || s.refillOfflineLocked(sess))
 }
 
-func (s *Server) advanceOffline(sess *clientSession) bool {
+func (s *Server) advanceOffline(sess *clientSession, claimRequested bool) bool {
 	sess.deliveryMu.Lock()
 	defer sess.deliveryMu.Unlock()
 	settled := false
@@ -194,7 +276,15 @@ func (s *Server) advanceOffline(sess *clientSession) bool {
 			return false
 		}
 	}
-	return s.refillOfflineLocked(sess)
+	return !(claimRequested || sess.offlineMore) || s.refillOfflineLocked(sess)
+}
+
+func (s *Server) requeueOfflineClaims(sess *clientSession, claimed []OfflineMessage) {
+	for _, remaining := range claimed {
+		ctx, cancel := s.storeContext()
+		_ = s.cfg.PersistentStore.RequeueOffline(ctx, sess.clientID, sess.queueGeneration, remaining.DeliveryID)
+		cancel()
+	}
 }
 
 // Retain packet IDs and reservations until database acknowledgment, so

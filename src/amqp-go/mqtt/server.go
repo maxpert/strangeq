@@ -17,6 +17,7 @@ import (
 
 	"github.com/maxpert/amqp-go/interfaces"
 	"github.com/maxpert/amqp-go/internal/clustermqtt"
+	"github.com/maxpert/amqp-go/server"
 )
 
 // Authenticator validates MQTT client credentials and enforces per-topic ACLs.
@@ -173,14 +174,16 @@ type clientSession struct {
 	closed        bool
 	subscriptions map[string]byte
 
-	outbox      chan *PublishPacket
-	done        chan struct{}
-	ready       chan struct{}
-	readyOnce   sync.Once
-	deliveryMu  sync.Mutex
-	offlineWork atomic.Uint32
-	closeOnce   sync.Once
-	writerWg    sync.WaitGroup
+	outbox            chan *PublishPacket
+	done              chan struct{}
+	ready             chan struct{}
+	readyOnce         sync.Once
+	deliveryMu        sync.Mutex
+	offlineWork       atomic.Uint32
+	offlineMore       bool                           // guarded by deliveryMu
+	offlineAssignment *server.ClusterQueueAssignment // guarded by deliveryMu
+	closeOnce         sync.Once
+	writerWg          sync.WaitGroup
 
 	pktID        atomic.Uint32
 	qos2Sequence atomic.Uint64
@@ -205,7 +208,9 @@ type clientSession struct {
 type offlineDelivery struct {
 	queueGeneration uint64
 	deliveryID      uint64
+	packetID        uint16
 	ackQueued       bool
+	dup             bool
 }
 
 type pendingQoS2Delivery struct {
@@ -256,6 +261,41 @@ func (c *clientSession) reservePacketID(qos byte) uint16 {
 	}
 	return 0
 }
+
+// reserveQoS1PacketID reserves an identity selected by durable queue metadata.
+// Unlike reservePacketID it must not substitute another value: a requeued
+// PUBLISH has to retain its original MQTT Packet Identifier.
+func (c *clientSession) reserveQoS1PacketID(packetID uint16) bool {
+	if packetID == 0 {
+		return false
+	}
+	c.inflightMu.Lock()
+	defer c.inflightMu.Unlock()
+	if _, used := c.inflightQoS1[packetID]; used {
+		return false
+	}
+	if _, used := c.inflightQoS2[packetID]; used {
+		return false
+	}
+	if _, used := c.inflightQoS2Rel[packetID]; used {
+		return false
+	}
+	c.inflightQoS1[packetID] = struct{}{}
+	return true
+}
+
+// durableQoS1PacketID folds the queue's stable, non-zero MessageID into the
+// complete MQTT Packet Identifier space. A wrap collision is held until the
+// current owner settles; choosing a different free ID would lose replay
+// identity if that owner were acknowledged before the next reconnect.
+func durableQoS1PacketID(messageID uint64) uint16 {
+	if messageID == 0 {
+		return 0
+	}
+	return uint16((messageID-1)%uint64(^uint16(0))) + 1
+}
+
+var errDurablePacketIDInUse = errors.New("mqtt: durable packet ID is still in use")
 
 func (c *clientSession) writePacket(pkt Packet) error {
 	raw, err := EncodePacket(pkt, c.protocolLevel)
@@ -1078,30 +1118,7 @@ func (s *Server) handleConn(conn net.Conn) {
 
 		clearWill := graceful || sess.suppressWill.Load()
 		if s.cfg.PersistentStore != nil && sess.epoch != 0 {
-			// Wait for any claim already in progress before releasing its reservations.
-			sess.deliveryMu.Lock()
-			_, _ = s.flushOfflineAcksLocked(sess)
-			sess.inflightMu.Lock()
-			pendingOffline := make([]offlineDelivery, 0, len(sess.offlineDeliveries))
-			for _, delivery := range sess.offlineDeliveries {
-				pendingOffline = append(pendingOffline, delivery)
-			}
-			clear(sess.offlineDeliveries)
-			sess.inflightMu.Unlock()
-			sess.deliveryMu.Unlock()
-			// Release reservations in delivery order so graceful close preserves
-			// the durable queue's FIFO redelivery order.
-			slices.SortFunc(pendingOffline, func(a, b offlineDelivery) int {
-				return cmp.Compare(a.deliveryID, b.deliveryID)
-			})
-			for _, delivery := range pendingOffline {
-				ctx, cancel := s.storeContext()
-				_ = s.cfg.PersistentStore.RequeueOffline(ctx, clientID, delivery.queueGeneration, delivery.deliveryID)
-				cancel()
-			}
-			if len(pendingOffline) != 0 {
-				s.refillReplacementAfterRequeue(sess)
-			}
+			s.releaseOfflineReservations(sess)
 			req := DisconnectRequest{
 				ClientID: clientID, Epoch: sess.epoch,
 				ClearWill: clearWill, NowUnixNS: s.cfg.Now().UnixNano(),
@@ -1157,6 +1174,7 @@ func (s *Server) handleConn(conn net.Conn) {
 		return
 	}
 	sess.markReady()
+	s.watchPeerRequeues(sess, claim)
 
 	// Main packet read loop.
 	for {
@@ -1226,11 +1244,12 @@ func (s *Server) handleConn(conn net.Conn) {
 				delete(sess.qos2Sent, p.PacketID)
 				sess.inflightMu.Unlock()
 				refilled, offlineDrained := s.refillQoS2Window(sess, false)
+				refillOffline := offlineDrained || sess.offlineMore
 				sess.deliveryMu.Unlock()
 				if !refilled {
 					return
 				}
-				if offlineDrained && !s.refillOffline(sess) {
+				if refillOffline && !s.refillOffline(sess) {
 					return
 				}
 				continue
@@ -1290,11 +1309,12 @@ func (s *Server) handleConn(conn net.Conn) {
 			delete(sess.qos2Sent, p.PacketID)
 			sess.inflightMu.Unlock()
 			refilled, offlineDrained := s.refillQoS2Window(sess, false)
+			refillOffline := offlineDrained || sess.offlineMore
 			sess.deliveryMu.Unlock()
 			if !refilled {
 				return
 			}
-			if offlineDrained && !s.refillOffline(sess) {
+			if refillOffline && !s.refillOffline(sess) {
 				return
 			}
 		case *SubscribePacket:
@@ -2145,11 +2165,18 @@ func (s *Server) deliverWindowedToSession(sess *clientSession, topic string, pay
 	if qos == 0 {
 		return s.deliverToSession(sess, topic, payload, qos, retain, props)
 	}
-	packetID := sess.reservePacketID(qos)
+	packetID := offline.packetID
+	if packetID != 0 {
+		if qos != 1 || !sess.reserveQoS1PacketID(packetID) {
+			return 0, errDurablePacketIDInUse
+		}
+	} else {
+		packetID = sess.reservePacketID(qos)
+	}
 	if packetID == 0 {
 		return 0, errors.New("mqtt: no packet ID available")
 	}
-	pkt := &PublishPacket{QoS: qos, Retain: retain, Topic: topic, PacketID: packetID, Properties: props, Payload: payload}
+	pkt := &PublishPacket{Dup: offline.dup, QoS: qos, Retain: retain, Topic: topic, PacketID: packetID, Properties: props, Payload: payload}
 	sess.inflightMu.Lock()
 	if len(sess.pendingQoS2) > 0 || len(sess.qos2Sent) >= int(sess.receiveMaximum) {
 		bytes := publishMemoryBytes(pkt)

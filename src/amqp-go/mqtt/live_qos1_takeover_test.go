@@ -5,6 +5,7 @@ import (
 	"context"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +18,80 @@ type takeoverRequeueGate struct {
 	entered chan struct{}
 	release chan struct{}
 	once    sync.Once
+}
+
+type peerTakeoverRequeueGate struct {
+	*takeoverRequeueGate
+	ready         chan struct{}
+	sequenceMu    sync.Mutex
+	sequence      int
+	secondEntered chan struct{}
+	secondRelease chan struct{}
+	waitCalls     atomic.Int32
+	unackChecks   atomic.Int32
+}
+
+func (s *peerTakeoverRequeueGate) Requeue(ctx context.Context, queue string, deliveryID uint64) error {
+	s.sequenceMu.Lock()
+	sequence := s.sequence
+	s.sequence++
+	s.sequenceMu.Unlock()
+	var wait <-chan struct{}
+	switch sequence {
+	case 0:
+		s.once.Do(func() { close(s.entered) })
+		wait = s.release
+	case 1:
+		close(s.secondEntered)
+		wait = s.secondRelease
+	}
+	if wait != nil {
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if err := s.memOfflineStore.Requeue(ctx, queue, deliveryID); err != nil {
+		return err
+	}
+	select {
+	case s.ready <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (s *peerTakeoverRequeueGate) WaitReady(ctx context.Context, queue string) error {
+	s.waitCalls.Add(1)
+	s.mu.Lock()
+	ready := len(s.queues[queue]) != 0
+	s.mu.Unlock()
+	if ready {
+		return nil
+	}
+	select {
+	case <-s.ready:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *peerTakeoverRequeueGate) RequeueRecoveryWindow() time.Duration { return 2 * time.Second }
+
+func (s *peerTakeoverRequeueGate) QueueDepth(_ context.Context, queue string) (uint64, uint64, error) {
+	s.unackChecks.Add(1)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ready := uint64(len(s.queues[queue]))
+	var unacknowledged uint64
+	for _, delivery := range s.inflight {
+		if delivery.queue == queue {
+			unacknowledged++
+		}
+	}
+	return ready, unacknowledged, nil
 }
 
 func (s *takeoverRequeueGate) Requeue(ctx context.Context, queue string, deliveryID uint64) error {
@@ -122,6 +197,171 @@ func TestLiveQoS1ReplacementRefillsAfterOldConnectionRequeues(t *testing.T) {
 			replacement.send(t, &PubAckPacket{PacketID: replayed.PacketID})
 		})
 	}
+}
+
+func TestLiveQoS1CrossPeerTakeoverWakesReplacementAfterRequeue(t *testing.T) {
+	gate := &takeoverRequeueGate{
+		memOfflineStore: newMemOfflineStore(),
+		entered:         make(chan struct{}),
+		release:         make(chan struct{}),
+	}
+	offline := &peerTakeoverRequeueGate{
+		takeoverRequeueGate: gate,
+		ready:               make(chan struct{}, 1),
+		secondEntered:       make(chan struct{}),
+		secondRelease:       make(chan struct{}),
+	}
+	releaseFirst := sync.OnceFunc(func() { close(gate.release) })
+	releaseSecond := sync.OnceFunc(func() { close(offline.secondRelease) })
+	release := sync.OnceFunc(func() {
+		releaseFirst()
+		releaseSecond()
+	})
+	machine := clustermqtt.NewMachine(nil)
+	oldStore := newTestClusterStore(t, 7, machine, offline)
+	replacementStore := newTestClusterStore(t, 8, machine, offline)
+	oldServer := NewServer(Config{Address: "127.0.0.1:0", PersistentStore: oldStore})
+	replacementServer := NewServer(Config{Address: "127.0.0.1:0", PersistentStore: replacementStore})
+	require.NoError(t, oldServer.Start())
+	require.NoError(t, replacementServer.Start())
+	t.Cleanup(func() { require.NoError(t, replacementServer.Stop()) })
+	t.Cleanup(func() { require.NoError(t, oldServer.Stop()) })
+	t.Cleanup(release)
+
+	old := connectTakeoverTestClient(t, oldServer)
+	old.send(t, &SubscribePacket{PacketID: 1, Subscriptions: []Subscription{{TopicFilter: "jobs/#", QoS: 1}}})
+	require.IsType(t, &SubAckPacket{}, old.recv(t))
+	for _, payload := range []string{"cross-peer-one", "cross-peer-two"} {
+		count, err := oldServer.route("jobs/peer", []byte(payload), 1, Properties{})
+		require.NoError(t, err)
+		require.Equal(t, 1, count)
+		require.IsType(t, &PublishPacket{}, old.recv(t))
+	}
+
+	replacement := connectTakeoverTestClient(t, replacementServer)
+	replacement.send(t, &PingReqPacket{})
+	require.IsType(t, &PingRespPacket{}, replacement.recv(t))
+	oldServer.FenceSupersededSession("takeover-refill", replacementStore.LocalSessionEpoch("takeover-refill"))
+	select {
+	case <-gate.entered:
+	case <-time.After(time.Second):
+		t.Fatal("old peer did not begin releasing its queue reservation")
+	}
+	releaseFirst()
+	replayed, ok := replacement.recv(t).(*PublishPacket)
+	require.True(t, ok)
+	require.Equal(t, "cross-peer-one", string(replayed.Payload))
+	select {
+	case <-offline.secondEntered:
+	case <-time.After(time.Second):
+		t.Fatal("old peer did not proceed to its second reservation")
+	}
+	releaseSecond()
+	replayed, ok = replacement.recv(t).(*PublishPacket)
+	require.True(t, ok)
+	require.Equal(t, "cross-peer-two", string(replayed.Payload))
+	replacement.send(t, &PubAckPacket{PacketID: replayed.PacketID})
+}
+
+func TestLiveQoS1RecoveryDisconnectStillWatchesOldQueueReservations(t *testing.T) {
+	gate := &takeoverRequeueGate{
+		memOfflineStore: newMemOfflineStore(),
+		entered:         make(chan struct{}),
+		release:         make(chan struct{}),
+	}
+	offline := &peerTakeoverRequeueGate{
+		takeoverRequeueGate: gate,
+		ready:               make(chan struct{}, 1),
+		secondEntered:       make(chan struct{}),
+		secondRelease:       make(chan struct{}),
+	}
+	releaseFirst := sync.OnceFunc(func() { close(gate.release) })
+	releaseSecond := sync.OnceFunc(func() { close(offline.secondRelease) })
+	release := sync.OnceFunc(func() {
+		releaseFirst()
+		releaseSecond()
+	})
+	machine := clustermqtt.NewMachine(nil)
+	oldStore := newTestClusterStore(t, 7, machine, offline)
+	recoveryStore := newTestClusterStore(t, 7, machine, offline)
+	replacementStore := newTestClusterStore(t, 8, machine, offline)
+	oldServer := NewServer(Config{Address: "127.0.0.1:0", PersistentStore: oldStore})
+	replacementServer := NewServer(Config{Address: "127.0.0.1:0", PersistentStore: replacementStore})
+	require.NoError(t, oldServer.Start())
+	require.NoError(t, replacementServer.Start())
+	t.Cleanup(func() { require.NoError(t, replacementServer.Stop()) })
+	t.Cleanup(func() { require.NoError(t, oldServer.Stop()) })
+	t.Cleanup(release)
+
+	old := connectTakeoverTestClient(t, oldServer)
+	old.send(t, &SubscribePacket{PacketID: 1, Subscriptions: []Subscription{{TopicFilter: "jobs/#", QoS: 1}}})
+	require.IsType(t, &SubAckPacket{}, old.recv(t))
+	count, err := oldServer.route("jobs/recovered", []byte("recovered-owner"), 1, Properties{})
+	require.NoError(t, err)
+	require.Equal(t, 1, count)
+	require.IsType(t, &PublishPacket{}, old.recv(t))
+
+	_, err = recoveryStore.RecoverOwnedSessions(t.Context(), time.Now().UnixNano())
+	require.NoError(t, err)
+	recovered, ok := machine.Session("takeover-refill")
+	require.True(t, ok)
+	require.False(t, recovered.Connected)
+	require.Equal(t, uint64(7), recovered.OwnerNodeID)
+
+	replacement := connectTakeoverTestClient(t, replacementServer)
+	replacement.send(t, &PingReqPacket{})
+	require.IsType(t, &PingRespPacket{}, replacement.recv(t))
+	oldServer.FenceSupersededSession("takeover-refill", replacementStore.LocalSessionEpoch("takeover-refill"))
+	select {
+	case <-gate.entered:
+	case <-time.After(time.Second):
+		t.Fatal("recovered old owner did not begin releasing its queue reservation")
+	}
+	releaseFirst()
+
+	replayed, ok := replacement.recv(t).(*PublishPacket)
+	require.True(t, ok)
+	require.Equal(t, "recovered-owner", string(replayed.Payload))
+	require.Positive(t, offline.waitCalls.Load(), "disconnected recovery metadata must still arm the queue watcher")
+	replacement.send(t, &PubAckPacket{PacketID: replayed.PacketID})
+}
+
+func TestGracefulPersistentResumeSkipsPeerWatcherWithoutOldReservations(t *testing.T) {
+	offline := &peerTakeoverRequeueGate{
+		takeoverRequeueGate: &takeoverRequeueGate{
+			memOfflineStore: newMemOfflineStore(), entered: make(chan struct{}), release: make(chan struct{}),
+		},
+		ready: make(chan struct{}, 1),
+	}
+	machine := clustermqtt.NewMachine(nil)
+	oldStore := newTestClusterStore(t, 7, machine, offline)
+	oldClaim := claimPersistentTestSession(t, oldStore, "graceful-resume")
+	fenced, err := oldStore.Disconnect(t.Context(), DisconnectRequest{
+		ClientID: "graceful-resume", Epoch: oldClaim.Epoch, ClearWill: true, NowUnixNS: time.Now().UnixNano(),
+	})
+	require.NoError(t, err)
+	require.False(t, fenced)
+
+	replacementStore := newTestClusterStore(t, 8, machine, offline)
+	replacementClaim := claimPersistentTestSession(t, replacementStore, "graceful-resume")
+	require.True(t, replacementClaim.SessionPresent)
+	require.False(t, replacementClaim.PrevConnected)
+	srv := NewServer(Config{PersistentStore: replacementStore})
+	replacement := readyPersistentTestSession("graceful-resume", replacementClaim)
+	srv.clients[replacement.clientID] = replacement
+	require.NoError(t, replacementStore.EnqueueOffline(t.Context(), replacement.clientID, replacement.queueGeneration, OfflineMessage{
+		Topic: "jobs/ready-race", Payload: []byte("ready-race"), QoS: 1,
+	}))
+
+	srv.watchPeerRequeues(replacement, replacementClaim)
+	require.Eventually(t, func() bool { return offline.unackChecks.Load() != 0 }, time.Second, time.Millisecond)
+	select {
+	case packet := <-replacement.outbox:
+		require.Equal(t, "ready-race", string(packet.Payload))
+	case <-time.After(time.Second):
+		t.Fatal("ready work appearing between replay and the depth check was not refilled")
+	}
+	require.Zero(t, offline.waitCalls.Load(), "an authoritative zero excess-unacked count avoids a takeover watch")
 }
 
 func TestReplacementRefillWaitsForReadyAndPreservesQueueGeneration(t *testing.T) {

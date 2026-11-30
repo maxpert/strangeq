@@ -109,11 +109,12 @@ func (s *expiryCountingSubmitter) Count() int {
 
 // memOfflineStore is an in-memory OfflineQueueStore test double modeling clusterqueue semantics.
 type memOfflineStore struct {
-	mu       sync.Mutex
-	queues   map[string][]OfflineMessage
-	args     map[string]map[string]any
-	nextID   uint64
-	inflight map[uint64]struct {
+	mu            sync.Mutex
+	queues        map[string][]OfflineMessage
+	args          map[string]map[string]any
+	nextID        uint64
+	nextMessageID uint64
+	inflight      map[uint64]struct {
 		queue string
 		msg   OfflineMessage
 	}
@@ -159,6 +160,12 @@ func (m *memOfflineStore) DeleteQueue(_ context.Context, queueName string) error
 func (m *memOfflineStore) Enqueue(_ context.Context, queueName string, msg OfflineMessage, _ time.Duration) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if msg.QueueMessageID == 0 {
+		m.nextMessageID++
+		msg.QueueMessageID = m.nextMessageID
+	} else if msg.QueueMessageID > m.nextMessageID {
+		m.nextMessageID = msg.QueueMessageID
+	}
 	m.queues[queueName] = append(m.queues[queueName], msg)
 	return nil
 }
@@ -178,6 +185,12 @@ func (m *memOfflineStore) Drain(_ context.Context, queueName string, maxCount in
 	copy(out, q[:n])
 	m.queues[queueName] = q[n:]
 	for i := range out {
+		if out[i].QueueMessageID == 0 {
+			m.nextMessageID++
+			out[i].QueueMessageID = m.nextMessageID
+		} else if out[i].QueueMessageID > m.nextMessageID {
+			m.nextMessageID = out[i].QueueMessageID
+		}
 		m.nextID++
 		out[i].DeliveryID = m.nextID
 		m.inflight[m.nextID] = struct {
@@ -204,6 +217,7 @@ func (m *memOfflineStore) Requeue(_ context.Context, _ string, deliveryID uint64
 	}
 	delete(m.inflight, deliveryID)
 	delivery.msg.DeliveryID = 0
+	delivery.msg.Redelivered = true
 	m.queues[delivery.queue] = append([]OfflineMessage{delivery.msg}, m.queues[delivery.queue]...)
 	return nil
 }

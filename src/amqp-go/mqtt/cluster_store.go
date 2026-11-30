@@ -52,7 +52,13 @@ type MQTTSubmitter interface {
 // OfflineMessage represents a single QoS 1/2 PUBLISH persisted for an offline
 // persistent MQTT session.
 type OfflineMessage struct {
+	// DeliveryID names the current queue reservation. QueueMessageID is the
+	// stable durable identity retained across requeue, and Redelivered records
+	// whether the queue has exposed this message in an earlier reservation.
+	// None are part of the stored JSON body.
 	DeliveryID      uint64 `json:"-"`
+	QueueMessageID  uint64 `json:"-"`
+	Redelivered     bool   `json:"-"`
 	Topic           string
 	Payload         []byte
 	QoS             byte

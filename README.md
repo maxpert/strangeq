@@ -42,11 +42,13 @@ the versions, run counts, the method, and the commands to rerun them yourself.
 
 In a separate single-node MQTT 5 comparison, StrangeQ delivered about 32,000
 live QoS 1 messages/s over both TCP and WebSockets, versus 14,330 and 13,436
-respectively for RabbitMQ 4.4.0. StrangeQ used 58–77% less peak process RSS
-across the six measured profiles. Both brokers delivered close to the 32,000
-msg/s offered rate at QoS 0. RabbitMQ led on persistent QoS 1 at about 4,000
-msg/s, versus 1,488 over TCP and 1,786 over WebSockets for StrangeQ. Both
-recovered every message in the two tested QoS 1 crash scenarios.
+respectively for RabbitMQ 4.4.0. Both brokers delivered close to the 32,000
+msg/s offered rate at QoS 0. In the persistent QoS 1 follow-up with four
+publishers, StrangeQ with barrier durability delivered 3,055 msg/s over TCP
+and 2,790 over WebSocket, using 48–50 MiB peak RSS. RabbitMQ classic reached
+about 4,000 msg/s at 202 MiB. Single-member quorum queues reached 3,288–3,392
+msg/s at 216–217 MiB. After a process kill, StrangeQ replayed all eight
+unacknowledged online deliveries with their original packet IDs and `DUP=1`.
 [MQTT results and methodology](docs/BENCHMARKS.md#mqtt-5-head-to-head).
 
 ## Quick start

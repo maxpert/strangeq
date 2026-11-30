@@ -5,11 +5,36 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/protocol"
 	"github.com/stretchr/testify/require"
 )
+
+func TestExpiredManualGetLeaseRemovesCachedSessionAndTags(t *testing.T) {
+	const queue = "expired-get-lease"
+	b, _, _ := newClusterGetBatchBroker(t, queue, "message")
+	messages, _, err := b.GetMessagesForGet(t.Context(), queue, 1, clusterqueue.MaxClaimBatchBytes)
+	require.NoError(t, err)
+	require.Len(t, messages, 1)
+	tag := messages[0].DeliveryTag
+	key := clusterGetKey{Queue: queue}
+
+	b.mu.Lock()
+	session := b.gets[key]
+	b.mu.Unlock()
+	require.NotNil(t, session)
+	session.cancel()
+
+	require.Eventually(t, func() bool {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		_, sessionCached := b.gets[key]
+		_, tagCached := b.deliveries[tag]
+		return !sessionCached && !tagCached
+	}, time.Second, time.Millisecond)
+}
 
 func newClusterGetBatchBroker(t *testing.T, queue string, bodies ...string) (*ClusterBroker, *atomic.Int32, *atomic.Int32) {
 	t.Helper()

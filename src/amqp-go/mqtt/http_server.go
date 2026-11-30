@@ -199,7 +199,12 @@ func (s *HTTPServer) Shutdown(ctx context.Context) error {
 			closeErr = nil
 		}
 	}
-	return errors.Join(closeErr, s.httpSrv.Shutdown(ctx))
+	shutdownErr := s.httpSrv.Shutdown(ctx)
+	// Serve may already have registered the listener before we closed it.
+	if errors.Is(shutdownErr, net.ErrClosed) {
+		shutdownErr = nil
+	}
+	return errors.Join(closeErr, shutdownErr)
 }
 
 // authenticate validates HTTP Bearer or Basic credentials when an Authenticator

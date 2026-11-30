@@ -48,11 +48,15 @@ type clusterSession struct {
 	incarnation clusterqueue.QueueID
 	owner       string
 	autoAssign  bool
-	consumer    bool
-	push        *pushSession // non-nil: the machine assigns and the gateway polls for pages
-	ctx         context.Context
-	cancel      context.CancelFunc
-	creditWake  chan struct{}
+	// externalAssignment is a dedicated registered-assignment handle. It reads
+	// pages directly and must not ask settlements to fill the AMQP dispatcher's
+	// assignmentPage mailbox.
+	externalAssignment bool
+	consumer           bool
+	push               *pushSession // non-nil: the machine assigns and the gateway polls for pages
+	ctx                context.Context
+	cancel             context.CancelFunc
+	creditWake         chan struct{}
 
 	mu        sync.Mutex
 	seq       uint64 // the newest command applied; issued is the newest sent
@@ -411,7 +415,19 @@ func (b *ClusterBroker) getSession(ctx context.Context, key clusterGetKey) (*clu
 	}
 	b.gets[key] = session
 	b.mu.Unlock()
-	go session.renew()
+	go func() {
+		session.renew()
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		// The queue may have been deleted, or the broker may have replaced
+		// this lease while renewal was shutting down.
+		if b.gets[key] == session {
+			delete(b.gets, key)
+			if session.holds.Load() != 0 {
+				b.purgeDeliveryLocked(session, nil)
+			}
+		}
+	}()
 	return session, nil
 }
 

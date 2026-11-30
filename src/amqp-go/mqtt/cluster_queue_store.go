@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/maxpert/amqp-go/interfaces"
@@ -15,13 +16,15 @@ import (
 // ClusterQueueStore adapts the production replicated AMQP queue backend for
 // durable MQTT offline and shared-subscription messages.
 type ClusterQueueStore struct {
-	broker *server.ClusterBroker
+	broker    *server.ClusterBroker
+	publishMu sync.Mutex
+	publish   map[string]*clusterQueuePublishQueue
 }
 
 var _ OfflineQueueStore = (*ClusterQueueStore)(nil)
 
 func NewClusterQueueStore(b *server.ClusterBroker) *ClusterQueueStore {
-	return &ClusterQueueStore{broker: b}
+	return &ClusterQueueStore{broker: b, publish: make(map[string]*clusterQueuePublishQueue)}
 }
 
 func (s *ClusterQueueStore) EnsureQueue(ctx context.Context, queueName string, args map[string]any) error {
@@ -48,7 +51,7 @@ func (s *ClusterQueueStore) Enqueue(ctx context.Context, queueName string, msg O
 	if err != nil {
 		return err
 	}
-	p := &protocol.Message{Body: body, DeliveryMode: 2, ContentType: "application/vnd.strangeq.mqtt+json"}
+	p := &protocol.Message{Body: body, DeliveryMode: 2, ContentType: "application/vnd.strangeq.mqtt+json", Mandatory: true}
 	if ttl > 0 {
 		millis := ttl.Milliseconds()
 		if millis < 1 {
@@ -56,16 +59,22 @@ func (s *ClusterQueueStore) Enqueue(ctx context.Context, queueName string, msg O
 		}
 		p.Expiration = strconv.FormatInt(millis, 10)
 	}
-	return s.broker.PublishMessage("", queueName, p)
+	return s.enqueuePublish(ctx, queueName, p)
 }
 
 func (s *ClusterQueueStore) Drain(ctx context.Context, queueName string, maxCount int) ([]OfflineMessage, error) {
+	messages, _, err := s.drainWithReady(ctx, queueName, maxCount)
+	return messages, err
+}
+
+func (s *ClusterQueueStore) drainWithReady(ctx context.Context, queueName string, maxCount int) ([]OfflineMessage, bool, error) {
 	if maxCount <= 0 {
 		maxCount = defaultOutboxSize
 	}
 	out := make([]OfflineMessage, 0, min(maxCount, defaultOutboxSize))
 	claimed := make([]uint64, 0, min(maxCount, defaultOutboxSize))
 	claimedBytes := 0
+	var more bool
 	rollback := func() {
 		for _, deliveryID := range claimed {
 			_ = s.broker.RejectGetDelivery(deliveryID, true)
@@ -74,48 +83,61 @@ func (s *ClusterQueueStore) Drain(ctx context.Context, queueName string, maxCoun
 	for len(out) < maxCount && claimedBytes < DefaultMaxPacketSize {
 		if err := ctx.Err(); err != nil {
 			rollback()
-			return nil, err
+			return nil, false, err
 		}
-		page, ready, err := s.broker.GetMessagesForGet(ctx, queueName, maxCount-len(out), DefaultMaxPacketSize-claimedBytes)
+		page, ready, err := s.broker.GetMessagesForGetWithIdentity(ctx, queueName, maxCount-len(out), DefaultMaxPacketSize-claimedBytes)
 		if errors.Is(err, interfaces.ErrQueueNotFound) {
-			return out, nil
+			return out, false, nil
 		}
 		if err != nil {
 			rollback()
-			return nil, err
+			return nil, false, err
 		}
+		more = ready != 0
 		if len(page) == 0 {
-			return out, nil
+			return out, more, nil
 		}
-		for _, p := range page {
-			claimed = append(claimed, p.DeliveryTag)
+		for _, claimedMessage := range page {
+			claimed = append(claimed, claimedMessage.Message.DeliveryTag)
 		}
-		for _, p := range page {
+		for _, claimedMessage := range page {
+			p := claimedMessage.Message
 			if err := ctx.Err(); err != nil {
 				for _, pending := range page {
-					pending.ReleaseBody()
+					pending.Message.ReleaseBody()
 				}
 				rollback()
-				return nil, err
+				return nil, false, err
 			}
-			var msg OfflineMessage
-			if err := json.Unmarshal(p.Body, &msg); err != nil {
+			msg, err := decodeOfflineClaim(claimedMessage)
+			if err != nil {
 				for _, pending := range page {
-					pending.ReleaseBody()
+					pending.Message.ReleaseBody()
 				}
 				rollback()
-				return nil, err
+				return nil, false, err
 			}
-			msg.DeliveryID = p.DeliveryTag
 			out = append(out, msg)
 			claimedBytes += len(p.Body)
 			p.ReleaseBody()
 		}
-		if ready == 0 {
-			return out, nil
+		if !more {
+			break
 		}
 	}
-	return out, nil
+	return out, more, nil
+}
+
+func decodeOfflineClaim(claim server.ClaimedGetMessage) (OfflineMessage, error) {
+	var msg OfflineMessage
+	packet := claim.Message
+	if err := json.Unmarshal(packet.Body, &msg); err != nil {
+		return OfflineMessage{}, err
+	}
+	msg.DeliveryID = packet.DeliveryTag
+	msg.QueueMessageID = claim.MessageID
+	msg.Redelivered = packet.Redelivered
+	return msg, nil
 }
 
 func (s *ClusterQueueStore) Ack(ctx context.Context, _ string, deliveryID uint64) error {
@@ -137,4 +159,16 @@ func (s *ClusterQueueStore) AckBatch(ctx context.Context, _ string, deliveryIDs 
 		return err
 	}
 	return s.broker.AcknowledgeGetDeliveries(ctx, deliveryIDs)
+}
+
+func (s *ClusterQueueStore) WaitReady(ctx context.Context, queueName string) error {
+	return s.broker.WaitNamedQueueReady(ctx, queueName)
+}
+
+func (s *ClusterQueueStore) RequeueRecoveryWindow() time.Duration {
+	return 2 * s.broker.QueueSessionLease()
+}
+
+func (s *ClusterQueueStore) QueueDepth(ctx context.Context, queueName string) (uint64, uint64, error) {
+	return s.broker.NamedQueueDepth(ctx, queueName)
 }

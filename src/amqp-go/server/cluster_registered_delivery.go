@@ -134,7 +134,7 @@ func (entry *clusterConsumer) waitForManualPage(timer *time.Timer, cursor cluste
 }
 
 func (s *clusterSession) requestAssignmentPage(command *clusterqueue.QueueCommand) {
-	if !s.autoAssign || s.push != nil || command.Kind != clusterqueue.AckMessage &&
+	if !s.autoAssign || s.externalAssignment || s.push != nil || command.Kind != clusterqueue.AckMessage &&
 		(command.Kind != clusterqueue.SettleBatch || command.Settlement != clusterqueue.AckMessage) {
 		return
 	}
