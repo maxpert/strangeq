@@ -58,10 +58,10 @@ unacknowledged online deliveries with their original packet IDs and `DUP=1`.
 [MQTT results and methodology](docs/BENCHMARKS.md#mqtt-5-head-to-head).
 
 With four pipelined publishers offering 24,000 msg/s over TCP and one
-persistent subscriber, StrangeQ with barrier durability used 52–110 MiB
-peak RSS, compared with 271–272 MiB for RabbitMQ Classic. Throughput varied
-across runs, and Classic led the 30-second repeat and unrestricted
-single-publisher profile.
+persistent subscriber, StrangeQ with barrier durability delivered 23,854
+msg/s at 59 MiB peak RSS. RabbitMQ Classic delivered 24,000 msg/s at
+223 MiB. Classic also led the unrestricted single-publisher profile,
+delivering 21,752 msg/s versus 18,785 for StrangeQ.
 [Pipelined MQTT results](docs/BENCHMARKS.md#pipelined-publishers).
 
 ## Quick start

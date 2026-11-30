@@ -464,10 +464,26 @@ packet IDs and `DUP=1`.
 [Staged-batch samples](benchmarks/mqtt-2026-11-30/persistent-pipelined-staged.jsonl) ·
 [Staged-batch recovery samples](benchmarks/mqtt-2026-11-30/persistent-pipelined-staged-recovery.jsonl).
 
+A 25-second head-to-head compared the staged build with RabbitMQ Classic.
+
+| Profile | StrangeQ deliveries/s | RabbitMQ classic deliveries/s | Peak RSS StrangeQ / RabbitMQ (MiB) |
+|---|---:|---:|---:|
+| Four publishers, offered 24,000/s | 23,854 | 24,000 | 59 / 223 |
+| One publisher, unrestricted offer | 18,785 | 21,752 | 59 / 277 |
+
+All runs drained without loss, duplicates, or reordering.
+[Staged-build head-to-head samples](benchmarks/mqtt-2026-11-30/persistent-pipelined-staged-classic.jsonl).
+
 An eMQTT-Bench repeat used four synchronous publishers offering 4,000
 messages/s. StrangeQ delivered 3,316/s over TCP and 3,470/s over WebSocket.
 RabbitMQ classic delivered about 4,000/s over each transport.
 [Synchronous samples](benchmarks/mqtt-2026-11-30/persistent-synchronous-repeat.jsonl).
+
+The staged build reached the 4,000 msg/s offered rate over TCP and delivered
+3,949 msg/s over WebSocket in 10-second samples. RabbitMQ Classic reached
+4,000 msg/s on both transports. The measurement window can cause the observed
+rate to differ slightly from the configured offer.
+[Staged-build synchronous samples](benchmarks/mqtt-2026-11-30/persistent-synchronous-staged.jsonl).
 
 A repeat process-kill probe recovered 100 accepted offline payloads and
 eight online payloads awaiting subscriber acknowledgments on both brokers.
