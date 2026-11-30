@@ -290,6 +290,31 @@ func queueDepth(t *testing.T, url, queue string) int {
 	return q.Messages
 }
 
+func TestPrefillStatsExcludePublicationsBeforeConsumption(t *testing.T) {
+	const prefilled = 3000
+	st := newStats()
+	st.published.Store(prefilled)
+	st.consumed.Store(10)
+	var series recvSeries
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	output := captureStdout(t, func() {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			printPerSecondStats(ctx, st, &series, prefilled)
+		}()
+		for len(series.snapshot()) == 0 && ctx.Err() == nil {
+			time.Sleep(10 * time.Millisecond)
+		}
+		cancel()
+		<-done
+	})
+	if !strings.Contains(output, "sent: 0/s  recv: 10/s") {
+		t.Fatalf("want consume rates that exclude prefill publications, got:\n%s", output)
+	}
+}
+
 func TestPrefillConsumeOnly(t *testing.T) {
 	url, stop := startEmbeddedServer(t)
 	defer stop()

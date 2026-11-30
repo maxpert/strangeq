@@ -512,7 +512,7 @@ func runBenchmark(runCtx context.Context, cfg benchConfig, st *stats) benchResul
 
 	// Per-second printer runs across the measured window and the drain phase,
 	// stopping when consumeCtx is cancelled below.
-	go printPerSecondStats(consumeCtx, st, nil)
+	go printPerSecondStats(consumeCtx, st, nil, 0)
 
 	// 1. Producers finish the throughput window. In confirm mode drainConfirms
 	//    has run inside runProducer, so confirmed/unconfirmed/nacked are final.
@@ -644,12 +644,12 @@ func (r *recvSeries) snapshot() []int64 {
 	return append([]int64(nil), r.recv...)
 }
 
-func printPerSecondStats(ctx context.Context, st *stats, series *recvSeries) {
+func printPerSecondStats(ctx context.Context, st *stats, series *recvSeries, publishedAtStart int64) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 
 	var (
-		lastPub int64
+		lastPub = publishedAtStart
 		lastCon int64
 		sec     int
 
@@ -1243,7 +1243,7 @@ func runPrefillMode(runCtx context.Context, cfg benchConfig, st *stats) int {
 	consumeCtx, cancel := context.WithTimeout(runCtx, cfg.duration)
 	defer cancel()
 	var series recvSeries
-	go printPerSecondStats(consumeCtx, st, &series)
+	go printPerSecondStats(consumeCtx, st, &series, cfg.prefill)
 	start := time.Now()
 	for i := 0; i < cfg.consumers; i++ {
 		wg.Add(1)
