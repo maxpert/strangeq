@@ -218,6 +218,9 @@ func (b *ServerBuilder) Build() (*Server, error) {
 			return nil, errors.New("cluster configuration requires a distributed broker")
 		}
 	} else {
+		if b.config.Cluster.ID != "" && !b.config.Cluster.Local {
+			return nil, errors.New("cluster configuration requires a distributed broker")
+		}
 		clusterraft.SetFullFlushSync(b.config.Durability() == interfaces.DurabilityFlush)
 		shards := b.config.Cluster.Shards
 		if shards == 0 {
@@ -225,11 +228,12 @@ func (b *ServerBuilder) Build() (*Server, error) {
 		}
 		hotPayloads := clusterqueue.NewShardedHotPayloadCache()
 		node, err := cluster.OpenLocal(cluster.Config{
-			Directory:         filepath.Join(b.config.Storage.Path, "cluster"),
-			Shards:            shards,
-			JournalQuotaBytes: b.config.Cluster.JournalQuota(),
-			ProcessDurability: b.config.Durability() == interfaces.DurabilityProcess,
-			EnableAuthGroup:   b.config.MQTT.Enabled || b.config.Management.Enabled || b.config.Security.AuthenticationEnabled,
+			Directory:                 filepath.Join(b.config.Storage.Path, "cluster"),
+			Shards:                    shards,
+			JournalQuotaBytes:         b.config.Cluster.JournalQuota(),
+			ProcessDurability:         b.config.Durability() == interfaces.DurabilityProcess,
+			RecoverStandaloneMessages: true,
+			EnableAuthGroup:           b.config.MQTT.Enabled || b.config.Management.Enabled || b.config.Security.AuthenticationEnabled,
 			NewMachine: func(shard uint64) clusterraft.Machine {
 				return NewClusterHotPayloadMachine(hotPayloads.ForShard(shard))
 			},
@@ -257,6 +261,9 @@ func (b *ServerBuilder) Build() (*Server, error) {
 		clusterBroker = NewClusterBroker(ownedClusterNode)
 		unifiedBroker = clusterBroker
 		clusterMode = true
+	}
+	if clusterBroker != nil {
+		clusterBroker.setMaxQueues(b.config.Server.MaxQueues)
 	}
 
 	// Create transaction manager

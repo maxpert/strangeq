@@ -2,8 +2,7 @@ package server
 
 import "github.com/maxpert/amqp-go/protocol"
 
-// UnifiedBroker defines the interface that both broker implementations must satisfy
-// This allows the Server to work with either the original in-memory broker or the storage-backed broker
+// UnifiedBroker defines the broker operations used by Server.
 // leaseDone (generational tokens) is the publish-lease
 // retention handle: the broker signals LeaseDone.BrokerDone() exactly once,
 // after every accepted durable copy completed (in either direction), or
@@ -29,14 +28,9 @@ type UnifiedBroker interface {
 	// Message operations
 	PublishMessage(exchangeName, routingKey string, message *protocol.Message) error
 
-	// PublishMessageAsyncConfirm is the async-completion publish path for durable
-	// and/or publisher-confirm messages: it routes synchronously (returning
-	// ErrNoRoute / ErrMaxLengthExceeded inline) but enqueues a durable copy's WAL
-	// write for group commit and defers the copy's visibility to the fsync
-	// completion, firing onDurable once every durable copy is fsynced. Returns
-	// durableInflight=true iff onDurable will fire asynchronously (the caller must
-	// not settle the confirm itself); false for transient / no-route-non-mandatory
-	// success (the caller settles the confirm synchronously).
+	// PublishMessageAsyncConfirm routes the message and reports whether durable
+	// completion will be delivered asynchronously through onDurable. When it
+	// returns false, the caller settles publisher confirms synchronously.
 	//
 	// backpressure is non-nil iff a routed target queue is at/over its high-water
 	// mark: the caller (a producer-only connection) records it so the reader stops
@@ -91,15 +85,6 @@ type UnifiedBroker interface {
 	// Requeue the in-flight basic.get deliveries owned by connID on connection
 	// close (owner-less deliveries are never touched).
 	RequeueGetDeliveries(connID string)
-
-	// Recovery support: initializes a queue's dispatch cursor from the
-	// recovered message tag range [minTag, maxTag], making recovered
-	// messages immediately claimable by consumers. Replaces the old
-	// per-message EnqueueRecoveredMessage.
-	RecoverQueue(queueName string, minTag, maxTag, count uint64)
-
-	// Recovery support: rebuilds delivery index entry for a recovered pending ack
-	RebuildDeliveryIndex(deliveryTag uint64, consumerID string)
 
 	// Management operations (optional for some implementations).
 	// GetConsumers is keyed by internal consumer identity; each value's Tag

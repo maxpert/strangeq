@@ -11,9 +11,10 @@ a queue keeps working when one node goes down.
 
 ## Why StrangeQ
 
-It moves more messages than RabbitMQ 4.4 on the same hardware, with less memory, at the
-same durability. Same laptop (Apple M4 Max, 16 cores, macOS 27.2.1), same Go client, same
-settings, one broker at a time. Single node is StrangeQ `process` durability vs RabbitMQ
+In the AMQP workloads below, StrangeQ moved more messages than RabbitMQ 4.4
+on the same hardware with less memory at matched durability. The runs used
+the same laptop (Apple M4 Max, 16 cores, macOS 27.2.1), Go client, and settings,
+with one broker running at a time. Single node is StrangeQ `process` durability vs RabbitMQ
 classic queues: neither syncs to disk before confirming. The 3-node cluster is StrangeQ
 `barrier` durability vs RabbitMQ quorum queues: both sync on a majority before
 confirming. Publisher confirms and manual acks everywhere, unique random bodies.
@@ -37,23 +38,21 @@ The 3-node clusters ran as three processes on one machine, so there's no network
 between hosts in these numbers. [Benchmarks](docs/BENCHMARKS.md) has every workload,
 the versions, run counts, the method, and the commands to rerun them yourself.
 
+### MQTT performance
+
+In a separate single-node MQTT 5 comparison, StrangeQ delivered about 32,000
+live QoS 1 messages/s over both TCP and WebSockets, versus 14,330 and 13,436
+respectively for RabbitMQ 4.4.0. StrangeQ used 58–77% less peak process RSS
+across the six measured profiles. Both brokers delivered close to the 32,000
+msg/s offered rate at QoS 0. RabbitMQ led on persistent QoS 1 at about 4,000
+msg/s, versus 1,488 over TCP and 1,786 over WebSockets for StrangeQ. Both
+recovered every message in the two tested QoS 1 crash scenarios.
+[MQTT results and methodology](docs/BENCHMARKS.md#mqtt-5-head-to-head).
+
 ## Quick start
 
-Download a [release binary](https://github.com/maxpert/strangeq/releases), check its
-`.sha256` file, extract it, and run:
-
-```sh
-./amqp-server
-```
-
-The broker listens on `127.0.0.1:5672`, stores data in `./data/cluster` using the
-unified Raft journal engine, and has authentication off. Point any AMQP 0.9.1 client
-at it. The [client examples](CLIENT_EXAMPLES.md) cover Python, Node.js and Go. Before
-you let remote clients in, set up [authentication](docs/AUTHORIZATION.md) and
-[TLS](docs/TLS.md).
-
-The v0.15.0 release predates the unified Raft journal, clustering, dynamic auth, and
-MQTT. To run the current engine, build from source:
+Build from source to use the unified Raft journal, clustering, dynamic auth,
+and MQTT. The v0.15.0 release predates those features.
 
 ```sh
 git clone https://github.com/maxpert/strangeq.git
@@ -61,6 +60,11 @@ cd strangeq/src/amqp-go
 go build -o amqp-server ./cmd/amqp-server
 ./amqp-server
 ```
+
+The broker listens on `127.0.0.1:5672` and stores data in `./data/cluster`.
+Authentication is off by default. The [client examples](CLIENT_EXAMPLES.md)
+cover Python, Node.js and Go. See [authentication](docs/AUTHORIZATION.md) and
+[TLS](docs/TLS.md) for remote clients.
 
 A single node starts out of the box with no cluster config and can be promoted to a
 multi-node cluster later via live peer activation (`SIGHUP`) with zero AMQP downtime.
@@ -106,16 +110,18 @@ clustered deployments:
 
 ### Embedded MQTT 3.1.1 & 5.0
 
+See the [MQTT support matrix](docs/MQTT.md#support-matrix) for protocol and
+deployment details.
+
 - Zero-dependency MQTT TCP/TLS listener configured under `mqtt:` (`mqtt.enabled`,
   `mqtt.address` default `127.0.0.1:1883`, `mqtt.max_packet_size`, `mqtt.tls_enabled`,
   `mqtt.tls_cert_file`, `mqtt.tls_key_file`; off by default).
 - QoS 0, 1, and 2, per-node O(depth) topic trie with `$share/` shared subscriptions,
   retained message store, Last Will and Testament (LWT), and ClientID session
   takeover.
-- Clustered MQTT persistence via the sibling `internal/clustermqtt` Raft group
-  (`mqttGroupID = ^uint64(2)`), `clusterqueue`-backed offline QoS 1/2 queues,
-  cross-node `Epoch` session takeover, and a 0-RTT local retained trie hydrated from
-  committed Raft state.
+- Clustered MQTT sessions, retained messages, and offline QoS 1/2 delivery use
+  the MQTT Raft group and durable queue shards. Clients can resume a session on
+  another broker. Regular live subscriptions receive publications across peers.
 - Separated MQTT data-plane listener (`mqtt.ws_enabled`, `mqtt.ws_address` default
   `127.0.0.1:8083`, zero admin routes): RFC 6455 MQTT over WebSockets (`GET /mqtt`,
   `GET /ws`), HTTP publish (`POST /publish`), retained messages (`GET /retained`,
@@ -123,7 +129,8 @@ clustered deployments:
   all enforced by Raft authentication and topic ACLs.
 - Admin-side MQTT endpoints on the Management listener (`15672`):
   `/api/strangeq/mqtt/{publish,retained,clients,subscribe}`.
-- AMQP ↔ MQTT topic/filter translation helpers (`mqtt/bridge.go`).
+- Opt-in AMQP ↔ MQTT bridging via the `mqtt.ingress` and `mqtt.egress` AMQP
+  topic exchanges. See [MQTT bridging](QUICKSTART.md#amqpmqtt-bridge).
 - Live per-publish and per-delivery Topic ACL enforcement backed by the Raft auth
   group (`+`/`#` wildcards, `${username}`/`${clientid}` templates, ordered
   `allow`/`deny` rules).
@@ -152,7 +159,7 @@ and reclaims space as messages are acked.
 - Start with one node and add peers later with a config change and `SIGHUP` with zero
   AMQP downtime, or start with up to three seed nodes.
 - Peers authenticate with a shared token. Traffic between hosts requires TLS.
-- Rolling upgrades and cluster administration: N/N-1 mixed-version peer protocol
+- Rolling upgrades and cluster administration: configurable peer protocol
   coexistence, peer-fanned live cluster observation (`GET /api/strangeq/cluster`), and
   catalog-persisted `drain_for_upgrade`, `undrain`, `remove_node`, and
   `balance_leaders` operations with permanent retirement tombstones and
@@ -165,8 +172,8 @@ See [Clustering](docs/CLUSTERING.md).
 
 - SASL PLAIN and ANONYMOUS. TLS 1.2+ for clients, with optional mutual TLS.
 - RabbitMQ-style configure, write and read permissions per user.
-- Optional sibling `auth` Raft group (`RaftAuthenticator`) replacing static `auth.json`
-  at runtime (importing an existing `auth.json` when empty) and replicating credentials,
+- The sibling `auth` Raft group imports an existing `auth.json` when empty and
+  replicates credentials,
   permissions, MQTT topic ACLs, and API keys across the cluster:
   - RabbitMQ-compatible endpoints: `PUT`/`DELETE /api/users/*`, `/api/permissions/*`,
     `/api/topic-permissions/*`, and `POST /api/auth/hash_password`.

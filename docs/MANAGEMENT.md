@@ -58,16 +58,16 @@ learners, commit and applied indexes, and when the observation was taken.
 Active voter counts come from the leader this broker can see, so other nodes
 can show as unknown. `GET /api/strangeq/cluster` returns the same data.
 
-Everything else on the listener (Overview, Queues, Exchanges and the rest)
-works the same way on a Raft broker. Topology changes made through the API
-follow the [cluster-mode limits](CLUSTERING.md#behavior-and-limits), so for
-example an exclusive queue declare is refused there too. The About screen and
+Topology changes made through the API follow the
+[cluster-mode limits](CLUSTERING.md#behavior-and-limits). The About screen and
 `GET /api/strangeq/version` list which optional features the connected broker
 supports.
 
-The management API doesn't add, drain or remove cluster nodes. To enroll
-brokers, follow the [cluster guide](CLUSTERING.md#start-one-node-add-peers-later).
-Process lifecycle stays with your service manager or orchestrator.
+Use `POST /api/strangeq/cluster/plans` to check an operation before submitting it
+to `POST /api/strangeq/cluster/operations`. The operations are `drain_for_upgrade`,
+`undrain`, `remove_node`, and `balance_leaders`. For enrollment, follow the
+[cluster guide](CLUSTERING.md#start-one-node-add-peers-later). Process lifecycle
+stays with your service manager or orchestrator.
 
 The [three-node demo](../src/amqp-go/examples/cluster-demo/README.md) adds
 Start and Stop buttons to Nodes for its authenticated administrator. Its local
@@ -109,7 +109,7 @@ The six capabilities are `read_topology`, `read_cross_vhost`, `manage_policies`,
 
 | Mode | Behavior |
 |------|-----------|
-| `inherit` (default) | Authenticate against the broker's auth backend (`auth.json`). Needs broker authentication, unless `allow_unauthenticated: true` on a loopback bind. |
+| `inherit` (default) | Authenticate against the broker's auth backend. For `amqp-server`, this is the replicated store seeded from the configured auth file. Needs broker authentication, unless `allow_unauthenticated: true` on a loopback bind. |
 | `basic` | One principal from `management.basic.username` and `management.basic.password_hash` (a bcrypt hash). `admin: true` grants every capability. |
 | `none` | No authentication, loopback only. Every request is the unauthenticated `guest` identity. |
 
@@ -146,8 +146,9 @@ DELETE must echo the token in `X-CSRF-Token` and send a matching
 `Origin`/`Referer`, or it's refused with **403**. Requests authenticated with
 HTTP Basic don't need the token. Sessions are capped by
 `session.max_sessions` (oldest evicted first) and expire after
-`session.idle_timeout_seconds` of inactivity. `SIGHUP` re-reads `auth.json` and
-ends sessions for changed or removed users.
+`session.idle_timeout_seconds` of inactivity. Committed Raft user or permission
+changes end the affected management sessions. For file-backed embedders,
+`ReloadUsers` ends sessions when their auth records change or are removed.
 
 ### Client restrictions
 
@@ -291,7 +292,7 @@ return **401** (no or bad credential), **403** (capability or resource check),
 | POST | `/api/strangeq/session` | Log in. Returns the principal, capabilities and CSRF token and sets the cookies. Public. `200`, `401`, `429`. |
 | DELETE | `/api/strangeq/session` | Log out and clear cookies. `204`. |
 | GET | `/api/whoami` | The current principal, tags, capabilities and vhost permissions. `200`. |
-| GET | `/api/overview` | Totals, top queues by ready depth, alarms and unsafe-recovery state. `200`. |
+| GET | `/api/overview` | Totals, top queues by ready depth, and alarms. Raft-backed topology counts are read independently and return `snapshot_coherent: false`. `200`. |
 | GET | `/api/strangeq/version` | Product, version, commit, build date, Go version, `api_compatibility`, supported features and the endpoint list. `200`. |
 | GET | `/api/strangeq/cluster` | Raft brokers only: the cluster view described [above](#cluster-administration). `200`. |
 
@@ -402,7 +403,11 @@ and is empty when authentication is off. SASL `EXTERNAL` isn't supported.
 | GET | `/api/vhosts/{vhost}/topic-permissions` | `200 []`. |
 | GET | `/api/vhosts/{vhost}/connections` | Connections in the vhost. `200`. |
 
-### Users and permissions (read-only)
+### Users and permissions
+
+User and permission reads and definitions exports use the live Raft auth store
+when available. A file-backed embedded listener supports reads and returns
+`501` on user or permission mutations.
 
 | Method | Path | Purpose |
 |--------|------|---------|
@@ -411,9 +416,10 @@ and is empty when authentication is off. SASL `EXTERNAL` isn't supported.
 | GET | `/api/users/{user}/permissions` | A user's vhost permissions. Needs `manage_users`. `200`. |
 | GET | `/api/permissions` | All permission records. Needs `manage_users`. `200`. |
 | GET | `/api/permissions/{vhost}/{user}` | One permission record. Needs `manage_users`. `200`, `404`. |
-| PUT / POST / DELETE | `/api/users/{name}` | `501`: users come from `auth.json`. |
-| PUT / DELETE | `/api/permissions/{vhost}/{user}` | `501`: permissions come from `auth.json`. |
-| POST | `/api/auth/hash_password` | `501`. |
+| PUT / DELETE | `/api/users/{name}` | Create, update, or delete a Raft user. Needs `manage_users`. |
+| PUT / DELETE | `/api/permissions/{vhost}/{user}` | Set or delete the user's AMQP permission triple. Needs `manage_users`. |
+| POST | `/api/auth/hash_password` | Generate a bcrypt hash. Needs `manage_users`. |
+| PUT / DELETE | `/api/strangeq/auth/users/{name}` | Provision a user with inline AMQP permissions and MQTT topic ACLs, or delete a user. Needs `manage_users`. |
 
 ### Definitions
 
@@ -475,7 +481,7 @@ and shows broker data as plain text.
 
 | Screen | Route | Contents |
 |--------|-------|----------|
-| Overview | `/` | Health indicator, alarm and unsafe-recovery banners, totals for connections, channels, queues, consumers and exchanges, and the top queues by ready messages. Refreshes every 2 s while visible. |
+| Overview | `/` | Health indicator, alarm banners, totals for connections, channels, queues, consumers and exchanges, and the top queues by ready messages. Refreshes every 2 s while visible. |
 | Connections | `/connections` | Filter and sort, an `SSL` badge on TLS connections, Close per row. |
 | Connection detail | `/connections/{name}` | Connection fields (including `SSL` and `auth_mechanism`) and its channels. |
 | Channels | `/channels`, `/channels/{id}` | Read-only list and detail. There's no close-channel action. |
@@ -513,16 +519,14 @@ StrangeQ implements a subset of the RabbitMQ management API and UI.
 
 - **Vhosts.** Only `/` exists. Creating one returns `501` and deleting `/`
   returns `409`.
-- **Node operations.** `/api/nodes` always describes the local broker, and node
-  changes return `501`. Raft brokers add the [cluster view](#cluster-administration),
-  which is read-only outside the demo.
+- **Node operations.** `/api/nodes` describes the local broker. Use the StrangeQ
+  [cluster operations](#cluster-administration) for Raft membership changes.
 - **Federation and shovels.** Not implemented. Reads return `200 []`, writes `501`.
 - **Plugins.** No plugin support. The UI has no plugins screen.
 - **Policies, parameters, global parameters, feature flags, deprecated
   features, vhost limits, user limits.** Not implemented. Reads return
   `200 []`, writes `501`.
-- **Users and permissions.** Read-only. They come from `auth.json` (see
-  [AUTHORIZATION.md](AUTHORIZATION.md)), and changes return `501`.
+- **Users and permissions.** Runtime changes require the Raft auth store.
 - **Queue types.** Declaring a queue through the API with a `type` other than
   `classic` returns `400`.
 - **Health checks.** `virtual-hosts`, `node-is-quorum-critical`,

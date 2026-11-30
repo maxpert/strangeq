@@ -260,7 +260,7 @@ func checkActivation(t *testing.T, mode string) {
 	configPath := filepath.Join(t.TempDir(), "broker.yaml")
 	require.NoError(t, activation.Save(configPath))
 	groups := len(nodes[0].node.LocalGroupStatuses())
-	require.Equal(t, 2, groups, "catalog plus one data shard")
+	require.Equal(t, 4, groups, "catalog, authentication, MQTT, and one data shard")
 	activatedAt := time.Now()
 	require.NoError(t, reloadClusterPeers(nodes[0].node, nodes[0].config, configPath))
 	require.Same(t, original, nodes[0].node)

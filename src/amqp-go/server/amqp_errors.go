@@ -264,10 +264,13 @@ func (s *Server) handleFrameError(rt *connRuntime, fc frameCtx, err error, onPro
 	switch e := classified.(type) {
 	case *ChannelError:
 		if onProcessor {
-			// Release the channel's resources immediately: consumers are
-			// unregistered and unacked deliveries requeued. The ID stays in
-			// rt.closingChannels until the client's close/close-ok arrives.
-			s.teardownChannel(rt.conn, fc.channel)
+			// Stop channel activity immediately: consumers are unregistered,
+			// unacked deliveries are requeued, and transaction/publish state is
+			// released. Keep the channel identity registered while channel.close
+			// is awaiting the peer's close/close-ok so the management view can
+			// truthfully expose state=closing. The handshake completion performs
+			// the final registry/count removal.
+			s.releaseChannelResources(rt.conn, fc.channel)
 		}
 		if s.MetricsCollector != nil {
 			s.MetricsCollector.RecordChannelError(strconv.Itoa(int(e.Code)))

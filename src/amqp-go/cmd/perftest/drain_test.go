@@ -34,7 +34,7 @@ import (
 // ============================================================================
 
 // startEmbeddedServer boots an in-process StrangeQ server on a free loopback
-// port with storage in a temp dir, and returns its AMQP URL plus a stop func.
+// port with storage in a temp dir, and returns its AMQP URL plus a shutdown func.
 func startEmbeddedServer(t *testing.T) (string, func()) {
 	t.Helper()
 
@@ -44,7 +44,7 @@ func startEmbeddedServer(t *testing.T) (string, func()) {
 	cfg.Storage.Path = t.TempDir()
 	// Silence the embedded server's logger: go test folds the test binary's
 	// stdout and stderr into one stream, and the unconditional connection-close
-	// log on srv.Stop() would otherwise interleave with test output.
+	// log during server shutdown would otherwise interleave with test output.
 	cfg.Server.LogLevel = "silent"
 
 	srv, err := server.NewServerBuilder().WithConfig(cfg).Build()
@@ -56,6 +56,13 @@ func startEmbeddedServer(t *testing.T) (string, func()) {
 			log.Printf("embedded server stopped: %v", err)
 		}
 	}()
+	shutdown := func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(ctx); err != nil {
+			t.Errorf("shutdown embedded server: %v", err)
+		}
+	}
 	// Listener-readiness budget, not a behavioural deadline: too tight and the
 	// test fails before its subject has started, then reports as covered while
 	// never having run. 100 x 20ms = 2s would be too short, against a measured
@@ -73,10 +80,10 @@ func startEmbeddedServer(t *testing.T) (string, func()) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	if !srv.IsListening() {
-		srv.Stop()
+		shutdown()
 		t.Fatal("embedded server listener not ready")
 	}
-	return fmt.Sprintf("amqp://guest:guest@%s/", addr), func() { srv.Stop() }
+	return fmt.Sprintf("amqp://guest:guest@%s/", addr), shutdown
 }
 
 // freePort asks the OS for an unused loopback TCP port and returns it. The

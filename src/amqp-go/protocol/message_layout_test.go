@@ -8,11 +8,10 @@ import (
 // TestMessage_FitsThe288ByteSizeClass pins protocol.Message under Go's 288 B
 // allocation class.
 //
-// Every message resident in the hot cache holds one *Message for its whole
-// life, so the struct's size class is paid once per backlogged message: at the
-// fsync:off depth high-water mark (~52k messages, ~43.5k of them hot at 1 KiB)
-// the 320 B class costs ~1.4 MB more live heap than the 288 B class, doubled
-// by the GC goal. The four one-byte fields (Redelivered, DeliveryMode,
+// Each queued message holds one *Message, so the struct's size class is paid
+// once per backlogged message. At roughly 52k messages, the 320 B class costs
+// about 1.4 MB more live heap than the 288 B class, doubled by the GC goal. The
+// four one-byte fields (Redelivered, DeliveryMode,
 // Priority, Mandatory) must not sit between pointer-aligned fields: each would
 // pad out to a full word (296 B, the 320 B class). Packed together they share
 // one word (280 B, the 288 B class).

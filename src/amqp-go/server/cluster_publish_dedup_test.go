@@ -1010,19 +1010,25 @@ func TestClusterPublishUntrackedCallersSendUntaggedBytes(t *testing.T) {
 		return faultPass
 	}
 	message := &protocol.Message{Body: []byte("untracked"), DeliveryMode: 2}
+	before := time.Now().UnixNano()
 	require.NoError(t, b.PublishMessage("", dedupQueue, message))
 	_, err = b.PublishMessageAdmitted("", dedupQueue, message)
 	require.NoError(t, err)
+	after := time.Now().UnixNano()
 	header, err := encodeClusterMessageHeader(message)
-	require.NoError(t, err)
-	want, err := clusterqueue.EncodePublishCommand(dedupQueue, 0, b.publishRecord(header, message.Body))
 	require.NoError(t, err)
 	require.Len(t, sent, 2)
 	for _, got := range sent {
-		require.Equal(t, want, got)
 		command, err := clusterqueue.DecodeCommand(got)
 		require.NoError(t, err)
 		require.False(t, command.PublisherTag().Tracked())
+		require.GreaterOrEqual(t, command.NowUnixNS, before)
+		require.LessOrEqual(t, command.NowUnixNS, after)
+		record := b.publishRecord(header, message.Body)
+		record.NowUnixNS = command.NowUnixNS
+		want, err := clusterqueue.EncodePublishCommand(dedupQueue, 0, record)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
 	}
 }
 

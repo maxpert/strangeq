@@ -197,8 +197,8 @@ func TestUncertainSubmitterModes(t *testing.T) {
 	require.EqualValues(t, 4, describe(), "replay drains the kept bytes")
 }
 
-func TestUncertainSubmitterDrivesConfirmNack(t *testing.T) {
-	const queue = "uncertain-nack"
+func TestUncertainPublishConfirmsAfterFenceProvesItCommitted(t *testing.T) {
+	const queue = "uncertain-confirm"
 	fake := &uncertainSubmitter{}
 	b := NewClusterBroker(fake)
 	_, err := b.DeclareQueue(queue, true, false, false, nil)
@@ -218,6 +218,6 @@ func TestUncertainSubmitterDrivesConfirmNack(t *testing.T) {
 	require.NoError(t, srv.processCompleteMessageWithBurst(conn, ch.ID, makeDurablePendingMessage("", queue, "one"), burst))
 	require.NoError(t, burst.flush())
 	_, method, _ := nextMethodFrame(t, output)
-	require.EqualValues(t, protocol.BasicNack, method)
-	require.EqualValues(t, 1, describeReady(t, fake, queue), "the nacked publish was stored")
+	require.EqualValues(t, protocol.BasicAck, method)
+	require.EqualValues(t, 1, describeReady(t, fake, queue), "the recovered publish was stored exactly once")
 }

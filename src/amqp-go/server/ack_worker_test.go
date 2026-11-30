@@ -181,8 +181,6 @@ func (b *ackTestBroker) GetConsumerForDelivery(deliveryTag uint64) (string, bool
 	return tag, ok
 }
 
-func (b *ackTestBroker) RecoverQueue(queueName string, minTag, maxTag, count uint64) {}
-func (b *ackTestBroker) RebuildDeliveryIndex(deliveryTag uint64, consumerTag string) {}
 func (b *ackTestBroker) GetMessageForGet(queueName string, noAck bool) (*protocol.Message, uint64, uint32, error) {
 	return nil, 0, 0, nil
 }

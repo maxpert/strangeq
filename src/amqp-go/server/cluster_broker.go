@@ -40,6 +40,8 @@ type ClusterBroker struct {
 	cluster             ClusterSubmitter
 	compressBodies      bool
 	compressSmallBodies bool
+	declareMu           sync.Mutex
+	maxQueues           int
 	mu                  sync.Mutex
 	consumers           map[string]*clusterConsumer
 	gets                map[clusterGetKey]*clusterSession
@@ -143,6 +145,8 @@ func NewClusterBroker(cluster ClusterSubmitter) *ClusterBroker {
 		gets:                make(map[clusterGetKey]*clusterSession), deliveries: make(map[uint64]clusterDelivery),
 	}
 }
+
+func (b *ClusterBroker) setMaxQueues(maxQueues int) { b.maxQueues = maxQueues }
 
 func (b *ClusterBroker) publishRecord(header, body []byte) clusterqueue.PublishRecord {
 	if b.compressBodies {
@@ -292,11 +296,25 @@ func clusterQueueError(name string, err error) error {
 	case errors.Is(err, clusterqueue.ErrQueueNotEmpty):
 		return fmt.Errorf("%w: %q", broker.ErrQueueNotEmpty, name)
 	case errors.Is(err, clusterqueue.ErrResourceLocked):
-		return fmt.Errorf("%w: %q", broker.ErrQueueLocked, name)
+		return clusterQueueLocked(name)
 	case errors.Is(err, clusterqueue.ErrInvalidQueueName):
 		return fmt.Errorf("%w: %w", broker.ErrInvalidQueueArgument, err)
 	default:
 		return err
+	}
+}
+
+func clusterQueueLocked(name string) error {
+	return &broker.SemanticError{
+		Msg:       fmt.Sprintf("cannot obtain exclusive access to locked queue '%s' in vhost '/'", name),
+		Sentinels: []error{broker.ErrQueueLocked},
+	}
+}
+
+func clusterQueueLimitReached(limit int) error {
+	return &broker.SemanticError{
+		Msg:       fmt.Sprintf("queue limit in cluster (%d) is reached", limit),
+		Sentinels: []error{broker.ErrQueueLimitReached},
 	}
 }
 
@@ -335,6 +353,101 @@ func decodeClusterArguments(data []byte) (map[string]interface{}, error) {
 	return protocol.DecodeFieldTable(data)
 }
 
+func clusterQueueDeclarationMismatch(name string, requested, current clusterqueue.QueueSpec, requestedArgs map[string]interface{}) error {
+	for _, property := range []struct {
+		name               string
+		requested, current bool
+	}{
+		{"durable", requested.Durable, current.Durable},
+		{"auto_delete", requested.AutoDelete, current.AutoDelete},
+		{"exclusive", requested.Exclusive, current.Exclusive},
+	} {
+		if property.requested != property.current {
+			if property.name == "exclusive" {
+				return clusterQueueLocked(name)
+			}
+			return &broker.SemanticError{
+				Msg: fmt.Sprintf("inequivalent arg '%s' for queue '%s' in vhost '/': received '%t' but current is '%t'",
+					property.name, name, property.requested, property.current),
+				Sentinels: []error{broker.ErrInequivalentArgs},
+			}
+		}
+	}
+	currentArgs, err := decodeClusterArguments(current.Arguments)
+	if err == nil {
+		keys := make([]string, 0, len(requestedArgs)+len(currentArgs))
+		seen := make(map[string]struct{}, len(requestedArgs)+len(currentArgs))
+		for key := range requestedArgs {
+			seen[key] = struct{}{}
+			keys = append(keys, key)
+		}
+		for key := range currentArgs {
+			if _, ok := seen[key]; !ok {
+				keys = append(keys, key)
+			}
+		}
+		slices.Sort(keys)
+		for _, key := range keys {
+			received, receivedOK := requestedArgs[key]
+			stored, storedOK := currentArgs[key]
+			if receivedOK == storedOK && protocol.FieldTablesEqual(
+				map[string]interface{}{key: received}, map[string]interface{}{key: stored}) {
+				continue
+			}
+			return &broker.SemanticError{
+				Msg: fmt.Sprintf("inequivalent arg '%s' for queue '%s' in vhost '/': received %s but current is %s",
+					key, name, clusterArgumentDescription(received, receivedOK), clusterArgumentDescription(stored, storedOK)),
+				Sentinels: []error{broker.ErrInequivalentArgs},
+			}
+		}
+	}
+	return &broker.SemanticError{
+		Msg:       fmt.Sprintf("inequivalent arg 'arguments' for queue '%s' in vhost '/'", name),
+		Sentinels: []error{broker.ErrInequivalentArgs},
+	}
+}
+
+func clusterArgumentDescription(value interface{}, present bool) string {
+	if !present {
+		return "none"
+	}
+	return fmt.Sprintf("the value '%v' of type '%s'", value, clusterArgumentType(value))
+}
+
+func clusterArgumentType(value interface{}) string {
+	switch value.(type) {
+	case int8:
+		return "signedbyte"
+	case uint8:
+		return "byte"
+	case int16:
+		return "signedshort"
+	case int, int32:
+		return "signedint"
+	case int64:
+		return "signedlong"
+	case float32:
+		return "float"
+	case float64:
+		return "double"
+	case bool:
+		return "bool"
+	case string:
+		return "longstr"
+	case []byte:
+		return "bytearray"
+	case nil:
+		return "void"
+	default:
+		return fmt.Sprintf("%T", value)
+	}
+}
+
+func clusterQueueArgumentsEquivalent(requested map[string]interface{}, current clusterqueue.QueueSpec) bool {
+	currentArgs, err := decodeClusterArguments(current.Arguments)
+	return err == nil && protocol.FieldTablesEqual(requested, currentArgs)
+}
+
 func (b *ClusterBroker) DeclareQueue(name string, durable, autoDelete, exclusive bool, args map[string]interface{}) (*protocol.Queue, error) {
 	queue, _, _, err := b.DeclareQueueWithCounts(name, durable, autoDelete, exclusive, args)
 	return queue, err
@@ -345,6 +458,10 @@ func (b *ClusterBroker) DeclareQueueWithCounts(name string, durable, autoDelete,
 }
 
 func (b *ClusterBroker) DeclareQueueWithOwner(name string, durable, autoDelete, exclusive bool, args map[string]interface{}, owner string) (*protocol.Queue, uint32, uint32, error) {
+	if b.maxQueues > 0 {
+		b.declareMu.Lock()
+		defer b.declareMu.Unlock()
+	}
 	policy, err := broker.ResolveQueuePolicy(args)
 	if err != nil {
 		return nil, 0, 0, err
@@ -391,20 +508,92 @@ func (b *ClusterBroker) DeclareQueueWithOwner(name string, durable, autoDelete, 
 			spec.Policy = ps
 		}
 	}
+	if b.maxQueues > 0 {
+		ctx, cancel := clusterContext()
+		_, describeErr := b.describeAs(ctx, name, owner)
+		cancel()
+		switch {
+		case describeErr == nil:
+			// Existing queues may always be equivalently redeclared at the limit.
+		case errors.Is(describeErr, clusterqueue.ErrQueueNotFound):
+			count, countErr := b.clusterQueueCount()
+			if countErr != nil {
+				return nil, 0, 0, countErr
+			}
+			if count >= b.maxQueues {
+				return nil, 0, 0, clusterQueueLimitReached(b.maxQueues)
+			}
+		default:
+			return nil, 0, 0, clusterQueueError(name, describeErr)
+		}
+	}
 	ctx, cancel := clusterContext()
 	defer cancel()
-	reply, err := b.queue(ctx, clusterqueue.QueueCommand{
+	command := clusterqueue.QueueCommand{
 		Kind: clusterqueue.DeclareQueue, Queue: name, Owner: owner, QueueSpec: spec, NowUnixNS: time.Now().UnixNano(),
-	})
+	}
+	reply, err := b.queue(ctx, command)
 	if err != nil {
+		if errors.Is(err, clusterqueue.ErrQueueMismatch) && reply.Queue.Incarnation != 0 {
+			// AMQP integer widths form one equivalence class. If only the wire
+			// representation differs, retry against the exact committed argument
+			// bytes so the state machine still performs the authoritative check.
+			if spec.Durable == reply.Queue.QueueSpec.Durable &&
+				spec.AutoDelete == reply.Queue.QueueSpec.AutoDelete &&
+				spec.Exclusive == reply.Queue.QueueSpec.Exclusive &&
+				clusterQueueArgumentsEquivalent(args, reply.Queue.QueueSpec) {
+				command.QueueSpec.Arguments = reply.Queue.QueueSpec.Arguments
+				command.QueueSpec.DeadLetter = reply.Queue.QueueSpec.DeadLetter
+				command.QueueSpec.Policy = reply.Queue.QueueSpec.Policy
+				reply, err = b.queue(ctx, command)
+				if err == nil {
+					goto declared
+				}
+			}
+			if errors.Is(err, clusterqueue.ErrQueueMismatch) && reply.Queue.Incarnation != 0 {
+				return nil, 0, 0, clusterQueueDeclarationMismatch(name, spec, reply.Queue.QueueSpec, args)
+			}
+			return nil, 0, 0, clusterQueueError(name, err)
+		}
 		return nil, 0, 0, clusterQueueError(name, err)
 	}
+
+declared:
 	queue, err := queueFromClusterInfo(reply.Queue)
 	if err == nil && exclusive && owner != "" {
 		queue.OwnerConnID = owner
 		b.recordExclusiveQueue(owner, name, reply.Queue.Incarnation)
 	}
 	return queue, clusterCount(reply.Queue.Ready), clusterCount(reply.Queue.Consumers), err
+}
+
+func (b *ClusterBroker) clusterQueueCount() (int, error) {
+	query, ok := b.cluster.(clusterShardReader)
+	if !ok {
+		return 0, errors.New("cluster queue limit requires shard enumeration")
+	}
+	ctx, cancel := clusterContext()
+	defer cancel()
+	command, err := clusterqueue.EncodeCommand(clusterqueue.QueueCommand{Kind: clusterqueue.ListQueues})
+	if err != nil {
+		return 0, err
+	}
+	replies, err := query.SubmitEachShard(ctx, command)
+	if err != nil {
+		return 0, err
+	}
+	count := 0
+	for _, data := range replies {
+		reply, decodeErr := clusterqueue.DecodeResponse(data)
+		if decodeErr != nil {
+			return 0, decodeErr
+		}
+		if replyErr := reply.Err(); replyErr != nil {
+			return 0, replyErr
+		}
+		count += len(reply.Queues)
+	}
+	return count, nil
 }
 
 func (b *ClusterBroker) recordExclusiveQueue(owner, name string, incarnation clusterqueue.QueueID) {
@@ -638,9 +827,6 @@ func (b *ClusterBroker) PublishMessageAsyncConfirm(exchange, key string, message
 	}
 	return false, nil, err
 }
-
-func (*ClusterBroker) RecoverQueue(string, uint64, uint64, uint64) {}
-func (*ClusterBroker) RebuildDeliveryIndex(uint64, string)         {}
 
 func (b *ClusterBroker) GetQueues() map[string]*protocol.Queue {
 	result := make(map[string]*protocol.Queue)

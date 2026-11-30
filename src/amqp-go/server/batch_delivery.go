@@ -134,6 +134,9 @@ func (s *Server) sendBatchedDeliveries(conn *protocol.Connection, channelID uint
 		elapsed := time.Since(writeStart).Seconds()
 		for _, delivery := range deliveries {
 			s.MetricsCollector.RecordMessageDelivered(len(delivery.Message.Body))
+			if delivery.Redelivered {
+				s.MetricsCollector.RecordMessageRedelivered()
+			}
 			s.MetricsCollector.RecordDeliveryLatency(elapsed)
 		}
 	}
@@ -389,7 +392,10 @@ func (s *Server) sendBatchedDeliveriesVectored(conn *protocol.Connection, channe
 		// the vectored writer is the other production delivery path and must
 		// feed amqp_message_delivery_duration_seconds too.
 		elapsed := time.Since(writeStart).Seconds()
-		for range deliveries {
+		for _, delivery := range deliveries {
+			if delivery.Redelivered {
+				s.MetricsCollector.RecordMessageRedelivered()
+			}
 			s.MetricsCollector.RecordDeliveryLatency(elapsed)
 		}
 	}

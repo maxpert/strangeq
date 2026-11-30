@@ -526,6 +526,15 @@ func (s *Server) processCompleteMessageWithBurst(conn *protocol.Connection, chan
 
 	// Buffer into transaction if channel is in transactional mode (conn-scoped)
 	if txm := s.txm(conn); txm != nil && txm.IsTransactional(channelID) {
+		// basic.publish validates its exchange when the publish is received,
+		// even though a transaction defers routing and storage until tx.commit.
+		// Commit still validates again, covering exchange deletion after staging.
+		if err := s.validateTransactionalPublishExchange(message.Exchange); err != nil {
+			if flushErr := publishes.flush(); flushErr != nil {
+				return flushErr
+			}
+			return s.closeChannelWithBrokerError(conn, channelID, err, 60, 40)
+		}
 		op := transaction.NewPublishOperation(message.Exchange, message.RoutingKey, message)
 		if confirmTag > 0 {
 			op.DeliveryTag = confirmTag
@@ -643,6 +652,36 @@ func (s *Server) processCompleteMessageWithBurst(conn *protocol.Connection, chan
 	}
 
 	return s.finishPublish(conn, channelID, message, confirmCh, confirmTag, publishStart, durableInflight, err)
+}
+
+// validateTransactionalPublishExchange performs the immediate semantic check
+// that the normal publish path gets while routing. It deliberately does not
+// cache the result: tx.commit must route against current state and can still
+// fail if the exchange is deleted after this check.
+func (s *Server) validateTransactionalPublishExchange(name string) error {
+	if name == "" {
+		return nil // the default exchange always exists and is publishable
+	}
+	if distributed, ok := s.Broker.(*ClusterBroker); ok {
+		ctx, cancel := clusterContext()
+		defer cancel()
+		reply, err := distributed.exchange(ctx, name, clusterExchangeCommand{Kind: exchangeDescribe})
+		if err != nil {
+			return err
+		}
+		if reply.Exchange.Internal {
+			return broker.ErrExchangeInternal
+		}
+		return nil
+	}
+	exchange := s.Broker.GetExchanges()[name]
+	if exchange == nil {
+		return broker.ExchangeNotFoundError(name)
+	}
+	if exchange.Internal {
+		return broker.ErrExchangeInternal
+	}
+	return nil
 }
 
 func (s *Server) finishPublish(conn *protocol.Connection, channelID uint16, message *protocol.Message,
@@ -1164,6 +1203,9 @@ func (s *Server) handleBasicGet(conn *protocol.Connection, channelID uint16, pay
 
 	if s.MetricsCollector != nil {
 		s.MetricsCollector.RecordMessageDelivered(len(message.Body))
+		if message.Redelivered {
+			s.MetricsCollector.RecordMessageRedelivered()
+		}
 	}
 
 	s.messagesDelivered.Add(1)
@@ -1248,7 +1290,13 @@ func (s *Server) sendBasicDeliver(conn *protocol.Connection, channelID uint16, c
 			return err
 		}
 		bufs := vec.build()
-		return s.writeVectored(conn, &bufs, []int{len(message.Body)}, consumerTag, channelID)
+		if err := s.writeVectored(conn, &bufs, []int{len(message.Body)}, consumerTag, channelID); err != nil {
+			return err
+		}
+		if redelivered && s.MetricsCollector != nil {
+			s.MetricsCollector.RecordMessageRedelivered()
+		}
+		return nil
 	}
 
 	const maxPoolSize = 131 * 1024
@@ -1286,6 +1334,9 @@ func (s *Server) sendBasicDeliver(conn *protocol.Connection, channelID uint16, c
 
 	if s.MetricsCollector != nil {
 		s.MetricsCollector.RecordMessageDelivered(len(message.Body))
+		if redelivered {
+			s.MetricsCollector.RecordMessageRedelivered()
+		}
 	}
 
 	s.messagesDelivered.Add(1)

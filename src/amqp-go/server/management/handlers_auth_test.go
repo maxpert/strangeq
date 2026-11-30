@@ -37,49 +37,6 @@ func (d *directAuthSubmitter) Submit(_ context.Context, cmd []byte) ([]byte, err
 	return d.machine.Apply(cmd), nil
 }
 
-// setTestRoute replaces an existing matching route (same method + pattern) or
-// appends a new one so handlers_auth_test exercises the full middleware stack
-// both before and after routes.go wires the handlers.
-func setTestRoute(rt *router, method, pattern string, h func(http.ResponseWriter, *http.Request)) {
-	segs := splitPath(pattern)
-	for _, r := range rt.routes {
-		if r.method == method && r.pattern == pattern {
-			r.handler = h
-			return
-		}
-	}
-	rt.routes = append(rt.routes, &route{
-		method:  method,
-		pattern: pattern,
-		segs:    segs,
-		handler: h,
-	})
-}
-
-func wireAuthRoutesForTest(s *Server) {
-	rt := s.router
-	// RabbitMQ-compatible runtime user & permission CRUD
-	setTestRoute(rt, http.MethodPut, "/api/users/{name}", s.hPutUser)
-	setTestRoute(rt, http.MethodDelete, "/api/users/{name}", s.hDeleteUser)
-	setTestRoute(rt, http.MethodPut, "/api/permissions/{vhost}/{user}", s.hPutPermission)
-	setTestRoute(rt, http.MethodDelete, "/api/permissions/{vhost}/{user}", s.hDeletePermission)
-	setTestRoute(rt, http.MethodPut, "/api/topic-permissions/{vhost}/{user}", s.hPutTopicPermission)
-	setTestRoute(rt, http.MethodDelete, "/api/topic-permissions/{vhost}/{user}", s.hDeleteTopicPermission)
-	setTestRoute(rt, http.MethodPost, "/api/auth/hash_password", s.hHashPassword)
-
-	// StrangeQ Unified / EMQX-style IoT Provisioning API
-	setTestRoute(rt, http.MethodGet, "/api/strangeq/auth/users/{name}", s.hStrangeQGetUser)
-	setTestRoute(rt, http.MethodPut, "/api/strangeq/auth/users/{name}", s.hStrangeQPutUser)
-	setTestRoute(rt, http.MethodDelete, "/api/strangeq/auth/users/{name}", s.hStrangeQDeleteUser)
-	setTestRoute(rt, http.MethodGet, "/api/strangeq/auth/users/{name}/acls", s.hStrangeQGetUserACLs)
-	setTestRoute(rt, http.MethodPut, "/api/strangeq/auth/users/{name}/acls", s.hStrangeQPutUserACLs)
-	setTestRoute(rt, http.MethodDelete, "/api/strangeq/auth/users/{name}/acls", s.hStrangeQDeleteUserACLs)
-	setTestRoute(rt, http.MethodPost, "/api/strangeq/auth/batch", s.hStrangeQBatchAuth)
-	setTestRoute(rt, http.MethodGet, "/api/strangeq/auth/apikeys", s.hStrangeQListAPIKeys)
-	setTestRoute(rt, http.MethodPost, "/api/strangeq/auth/apikeys", s.hStrangeQCreateAPIKey)
-	setTestRoute(rt, http.MethodDelete, "/api/strangeq/auth/apikeys/{id}", s.hStrangeQRevokeAPIKey)
-}
-
 type raftAuthEnv struct {
 	*env
 	ra        *auth.RaftAuthenticator
@@ -134,13 +91,56 @@ func newRaftAuthEnv(t *testing.T) *raftAuthEnv {
 	if err != nil {
 		t.Fatalf("management.New: %v", err)
 	}
-	wireAuthRoutesForTest(mgmt)
 
 	return &raftAuthEnv{
 		env:       &env{t: t, cfg: cfg, mgmt: mgmt},
 		ra:        ra,
 		submitter: sub,
 	}
+}
+
+func TestManagementUserAndPermissionReadsFollowRaftWrites(t *testing.T) {
+	re := newRaftAuthEnv(t)
+	hdr := basicAuthHeader()
+	version := re.do(http.MethodGet, "/api/strangeq/version", nil, hdr)
+	wantStatus(t, version, http.StatusOK)
+	if !decode[versionResponse](t, version).Capabilities.UserCRUD {
+		t.Fatal("Raft user CRUD must be advertised by the management API")
+	}
+
+	user := re.do(http.MethodPut, "/api/strangeq/auth/users/device", re.jsonBody(t, map[string]any{
+		"password": "device-secret",
+		"tags":     []string{"management"},
+	}), hdr)
+	wantStatus(t, user, http.StatusCreated)
+
+	gotUser := re.do(http.MethodGet, "/api/users/device", nil, hdr)
+	wantStatus(t, gotUser, http.StatusOK)
+	if u := decode[userInfo](t, gotUser); u.Name != "device" || len(u.Tags) != 1 || u.Tags[0] != "management" {
+		t.Fatalf("user projection = %+v", u)
+	}
+
+	const permissionURL = "/api/permissions/%2F/device"
+	write := re.do(http.MethodPut, permissionURL, re.jsonBody(t, map[string]string{
+		"configure": "^$", "write": "^device$", "read": ".*",
+	}), hdr)
+	wantStatus(t, write, http.StatusCreated)
+	read := re.do(http.MethodGet, permissionURL, nil, hdr)
+	wantStatus(t, read, http.StatusOK)
+	if p := decode[permissionInfo](t, read); p.User != "device" || p.VHost != "/" || p.Write != "^device$" {
+		t.Fatalf("permission projection = %+v", p)
+	}
+	for _, path := range []string{"/api/permissions", "/api/users/device/permissions", "/api/vhosts/%2F/permissions"} {
+		got := re.do(http.MethodGet, path, nil, hdr)
+		wantStatus(t, got, http.StatusOK)
+		if !strings.Contains(got.Body.String(), "^device$") {
+			t.Fatalf("%s did not show the new permission: %s", path, got.Body.String())
+		}
+	}
+
+	wantStatus(t, re.do(http.MethodDelete, "/api/users/device", nil, hdr), http.StatusNoContent)
+	wantStatus(t, re.do(http.MethodGet, "/api/users/device", nil, hdr), http.StatusNotFound)
+	wantStatus(t, re.do(http.MethodGet, permissionURL, nil, hdr), http.StatusNotFound)
 }
 
 func TestStrangeQPutUser_AtomicCredentialsAndMQTTACLs(t *testing.T) {
@@ -493,7 +493,6 @@ func TestAPIKeys_CreateBearerAuthAndImmediateRevocation(t *testing.T) {
 
 func TestAuthHandlers_FallbackTo501WithoutRaftStore(t *testing.T) {
 	e := basicEnv(t, true, nil)
-	wireAuthRoutesForTest(e.mgmt)
 	hdr := basicAuthHeader()
 
 	cases := []struct {

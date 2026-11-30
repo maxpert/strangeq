@@ -74,6 +74,14 @@ func errNoExchange(name string) error {
 func QueueNotFoundError(name string) error    { return errNoQueue(name) }
 func ExchangeNotFoundError(name string) error { return errNoExchange(name) }
 
+// ExchangeDeclarationMismatch describes a rejected redeclaration.
+func ExchangeDeclarationMismatch(name, field, received, current string) error {
+	if field == "type" {
+		return inequivalent("exchange", name, field, received, current, ErrExchangeTypeMismatch)
+	}
+	return inequivalent("exchange", name, field, received, current)
+}
+
 // inequivalent builds the RabbitMQ-shaped redeclare-mismatch error:
 // "inequivalent arg '<k>' for <rs>: received <received> but current is <current>".
 // It always classifies as ErrInequivalentArgs; extra sentinels (e.g.

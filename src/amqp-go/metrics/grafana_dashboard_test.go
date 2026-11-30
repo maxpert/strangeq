@@ -17,6 +17,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/maxpert/amqp-go/internal/cluster"
 	"github.com/stretchr/testify/require"
 )
 
@@ -65,6 +66,11 @@ func TestGrafanaDashboard_ExpressionsReferenceKnownFamilies(t *testing.T) {
 
 	golden := make(map[string]bool, len(amqpFamilyGolden))
 	for _, name := range amqpFamilyGolden {
+		golden[name] = true
+	}
+	for name := range gatherClusterTelemetry(t, func() (cluster.Telemetry, bool) {
+		return cluster.Telemetry{}, true
+	}) {
 		golden[name] = true
 	}
 

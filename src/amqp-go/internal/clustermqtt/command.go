@@ -19,6 +19,12 @@ const (
 	OpReleaseQoS2Inbound Op = 6
 	OpSetRetained        Op = 7
 	OpExpire             Op = 8
+	// OpRecoveryFence is a read-after-commit synchronization point. It does
+	// not mutate state; its reply carries the leader's applied machine epoch.
+	OpRecoveryFence       Op = 9
+	OpRecordQoS2Outgoing  Op = 10
+	OpAdvanceQoS2Outgoing Op = 11
+	OpReleaseQoS2Outgoing Op = 12
 )
 
 // SessionNeverExpires indicates that a disconnected session never expires
@@ -29,13 +35,14 @@ const SessionNeverExpires int64 = -1
 
 // Default hard memory caps enforced by Machine.Apply.
 const (
-	DefaultMaxSessions               = 100_000
-	DefaultMaxRetainedMessages       = 100_000
-	DefaultMaxRetainedBytes    int64 = 64 * 1024 * 1024 // 64 MiB
-	DefaultMaxSubscriptionsPer       = 1_024
-	DefaultMaxQoS2InflightPer        = 4_096
-	MaxCommandBytes                  = 16*1024*1024 + 64*1024
-	MaxSnapshotBytes                 = 128 * 1024 * 1024
+	DefaultMaxSessions                = 100_000
+	DefaultMaxRetainedMessages        = 100_000
+	DefaultMaxRetainedBytes     int64 = 64 * 1024 * 1024 // 64 MiB
+	DefaultMaxSubscriptionsPer        = 1_024
+	DefaultMaxQoS2InflightPer         = 4_096
+	DefaultMaxQoS2OutgoingBytes int64 = 32 * 1024 * 1024
+	MaxCommandBytes                   = 16*1024*1024 + 64*1024
+	MaxSnapshotBytes                  = 128 * 1024 * 1024
 )
 
 // Limits configures the hard caps enforced deterministically inside Apply and Restore.
@@ -45,6 +52,7 @@ type Limits struct {
 	MaxRetainedBytes           int64
 	MaxSubscriptionsPerSession int
 	MaxQoS2InflightPerSession  int
+	MaxQoS2OutgoingBytes       int64
 }
 
 // DefaultLimits returns the production default hard caps.
@@ -55,6 +63,7 @@ func DefaultLimits() Limits {
 		MaxRetainedBytes:           DefaultMaxRetainedBytes,
 		MaxSubscriptionsPerSession: DefaultMaxSubscriptionsPer,
 		MaxQoS2InflightPerSession:  DefaultMaxQoS2InflightPer,
+		MaxQoS2OutgoingBytes:       DefaultMaxQoS2OutgoingBytes,
 	}
 }
 
@@ -83,24 +92,29 @@ func (l Limits) normalized() Limits {
 	} else if l.MaxQoS2InflightPerSession > maxWireQoS2PIDs {
 		l.MaxQoS2InflightPerSession = maxWireQoS2PIDs
 	}
+	if l.MaxQoS2OutgoingBytes <= 0 {
+		l.MaxQoS2OutgoingBytes = def.MaxQoS2OutgoingBytes
+	}
 	return l
 }
 
 var (
-	ErrInvalidCommand              = errors.New("clustermqtt: invalid command")
-	ErrTrailingBytes               = errors.New("clustermqtt: trailing bytes after wire payload")
-	ErrSessionNotFound             = errors.New("clustermqtt: session not found")
-	ErrMaxSessionsExceeded         = errors.New("clustermqtt: max sessions limit exceeded")
-	ErrMaxRetainedMessagesExceeded = errors.New("clustermqtt: max retained messages limit exceeded")
-	ErrMaxRetainedBytesExceeded    = errors.New("clustermqtt: max retained bytes limit exceeded")
-	ErrMaxSubscriptionsExceeded    = errors.New("clustermqtt: max subscriptions per session exceeded")
-	ErrMaxQoS2InflightExceeded     = errors.New("clustermqtt: max QoS 2 inflight per session exceeded")
-	ErrSnapshotTooLarge            = errors.New("clustermqtt: snapshot exceeds size limit")
-	ErrUnsupportedSnapshotVersion  = errors.New("clustermqtt: unsupported snapshot version")
+	ErrInvalidCommand               = errors.New("clustermqtt: invalid command")
+	ErrTrailingBytes                = errors.New("clustermqtt: trailing bytes after wire payload")
+	ErrSessionNotFound              = errors.New("clustermqtt: session not found")
+	ErrMaxSessionsExceeded          = errors.New("clustermqtt: max sessions limit exceeded")
+	ErrMaxRetainedMessagesExceeded  = errors.New("clustermqtt: max retained messages limit exceeded")
+	ErrMaxRetainedBytesExceeded     = errors.New("clustermqtt: max retained bytes limit exceeded")
+	ErrMaxSubscriptionsExceeded     = errors.New("clustermqtt: max subscriptions per session exceeded")
+	ErrMaxQoS2InflightExceeded      = errors.New("clustermqtt: max QoS 2 inflight per session exceeded")
+	ErrMaxQoS2OutgoingBytesExceeded = errors.New("clustermqtt: max outgoing QoS 2 bytes exceeded")
+	ErrSnapshotTooLarge             = errors.New("clustermqtt: snapshot exceeds size limit")
+	ErrUnsupportedSnapshotVersion   = errors.New("clustermqtt: unsupported snapshot version")
 )
 
 // WillRecord holds a session's Last Will and Testament message.
 type WillRecord struct {
+	Username         string
 	Topic            string
 	Payload          []byte
 	QoS              byte
@@ -111,6 +125,15 @@ type WillRecord struct {
 	ContentType      string
 	ResponseTopic    string
 	CorrelationData  []byte
+	MessageExpirySec uint32
+	HasMessageExpiry bool
+	UserProperties   []WillUserProperty
+}
+
+// WillUserProperty preserves one ordered MQTT User Property pair.
+type WillUserProperty struct {
+	Key   string
+	Value string
 }
 
 func cloneWill(w *WillRecord) *WillRecord {
@@ -124,6 +147,9 @@ func cloneWill(w *WillRecord) *WillRecord {
 	if w.CorrelationData != nil {
 		cp.CorrelationData = append([]byte(nil), w.CorrelationData...)
 	}
+	if w.UserProperties != nil {
+		cp.UserProperties = append([]WillUserProperty(nil), w.UserProperties...)
+	}
 	return &cp
 }
 
@@ -132,6 +158,7 @@ func willToWire(w *WillRecord) *willWire {
 		return nil
 	}
 	return &willWire{
+		Username:         w.Username,
 		Topic:            w.Topic,
 		Payload:          append([]byte(nil), w.Payload...),
 		QoS:              w.QoS,
@@ -142,6 +169,9 @@ func willToWire(w *WillRecord) *willWire {
 		ContentType:      w.ContentType,
 		ResponseTopic:    w.ResponseTopic,
 		CorrelationData:  append([]byte(nil), w.CorrelationData...),
+		MessageExpirySec: w.MessageExpirySec,
+		HasMessageExpiry: w.HasMessageExpiry,
+		UserProperties:   willUserPropertiesToWire(w.UserProperties),
 	}
 }
 
@@ -150,6 +180,7 @@ func willFromWire(w *willWire) *WillRecord {
 		return nil
 	}
 	return &WillRecord{
+		Username:         w.Username,
 		Topic:            w.Topic,
 		Payload:          append([]byte(nil), w.Payload...),
 		QoS:              w.QoS,
@@ -160,7 +191,32 @@ func willFromWire(w *willWire) *WillRecord {
 		ContentType:      w.ContentType,
 		ResponseTopic:    w.ResponseTopic,
 		CorrelationData:  append([]byte(nil), w.CorrelationData...),
+		MessageExpirySec: w.MessageExpirySec,
+		HasMessageExpiry: w.HasMessageExpiry,
+		UserProperties:   willUserPropertiesFromWire(w.UserProperties),
 	}
+}
+
+func willUserPropertiesToWire(in []WillUserProperty) willUserPropertyList {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(willUserPropertyList, len(in))
+	for i := range in {
+		out[i] = willUserPropertyWire{Key: in[i].Key, Value: in[i].Value}
+	}
+	return out
+}
+
+func willUserPropertiesFromWire(in willUserPropertyList) []WillUserProperty {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]WillUserProperty, len(in))
+	for i := range in {
+		out[i] = WillUserProperty{Key: in[i].Key, Value: in[i].Value}
+	}
+	return out
 }
 
 // SubscriptionRecord stores one MQTT subscription belonging to a session.
@@ -200,14 +256,65 @@ type SessionRecord struct {
 	ClientID         string
 	OwnerNodeID      uint64
 	Epoch            uint64
+	QueueGeneration  uint64
 	CleanSession     bool
 	Connected        bool
 	SessionExpiryNS  int64
 	DisconnectedAtNS int64
+	WillPublishAtNS  int64
+	WillPublishing   bool
+	WillLeaseUntilNS int64
+	WillAttemptID    uint64
 	Will             *WillRecord
 	Subscriptions    map[string]SubscriptionRecord
 	QoS2InboundPIDs  map[uint16]struct{}
+	QoS2Outgoing     map[uint16]QoS2OutgoingRecord
 	UpdatedAtNS      int64
+}
+
+const (
+	QoS2OutgoingUnsent  byte = 1
+	QoS2OutgoingPublish byte = 2
+	QoS2OutgoingPubRel  byte = 3
+)
+
+// QoS2OutgoingRecord is an assigned shared-subscription delivery whose QoS 2
+// exchange must continue on a resumed persistent session. Publish is an opaque
+// MQTT-layer encoding so the replicated state machine need not understand MQTT
+// properties.
+type QoS2OutgoingRecord struct {
+	PacketID     uint16
+	Sequence     uint64
+	Stage        byte
+	SharedFilter string
+	ExpiresAtNS  int64
+	Publish      []byte
+}
+
+func cloneQoS2Outgoing(r QoS2OutgoingRecord) QoS2OutgoingRecord {
+	r.Publish = append([]byte(nil), r.Publish...)
+	return r
+}
+
+func qos2OutgoingRecordBytes(r QoS2OutgoingRecord) int64 {
+	return int64(len(r.SharedFilter) + len(r.Publish))
+}
+
+func qos2OutgoingSessionBytes(records map[uint16]QoS2OutgoingRecord) int64 {
+	var total int64
+	for _, record := range records {
+		total += qos2OutgoingRecordBytes(record)
+	}
+	return total
+}
+
+func qos2OutgoingToWire(r QoS2OutgoingRecord) qos2OutgoingWire {
+	return qos2OutgoingWire{PacketID: r.PacketID, Sequence: r.Sequence, Stage: r.Stage, SharedFilter: r.SharedFilter, ExpiresAtNS: r.ExpiresAtNS, Publish: r.Publish}
+}
+
+func qos2OutgoingFromWire(r qos2OutgoingWire) QoS2OutgoingRecord {
+	// The wire decoder already copied Publish out of the encoded input.
+	return QoS2OutgoingRecord{PacketID: r.PacketID, Sequence: r.Sequence, Stage: r.Stage, SharedFilter: r.SharedFilter, ExpiresAtNS: r.ExpiresAtNS, Publish: r.Publish}
 }
 
 // RetainedRecord is the immutable replicated state of one retained MQTT message.
@@ -222,6 +329,7 @@ type RetainedRecord struct {
 	ResponseTopic    string
 	CorrelationData  []byte
 	UpdatedAtNS      int64
+	UserProperties   []WillUserProperty
 }
 
 func cloneRetained(r *RetainedRecord) *RetainedRecord {
@@ -235,6 +343,7 @@ func cloneRetained(r *RetainedRecord) *RetainedRecord {
 	if r.CorrelationData != nil {
 		cp.CorrelationData = append([]byte(nil), r.CorrelationData...)
 	}
+	cp.UserProperties = append([]WillUserProperty(nil), r.UserProperties...)
 	return &cp
 }
 
@@ -243,7 +352,14 @@ func retainedRecordBytes(r *RetainedRecord) int64 {
 	if r == nil {
 		return 0
 	}
-	return int64(len(r.Topic) + len(r.Payload) + len(r.ContentType) + len(r.ResponseTopic) + len(r.CorrelationData))
+	bytes := int64(len(r.Topic) + len(r.Payload) + len(r.ContentType) + len(r.ResponseTopic) + len(r.CorrelationData))
+	for _, property := range r.UserProperties {
+		// Include an upper bound for the MessagePack pair wrapper in the
+		// retained-byte budget, including pairs with empty strings.
+		overhead := msgp.MapHeaderSize + 4 + 2*msgp.StringPrefixSize
+		bytes += int64(overhead + len(property.Key) + len(property.Value))
+	}
+	return bytes
 }
 
 // ClaimSessionCmd claims or takes over an MQTT client session on OwnerNodeID.
@@ -254,14 +370,21 @@ type ClaimSessionCmd struct {
 	SessionExpiryNS int64
 	Will            *WillRecord
 	NowUnixNS       int64
+	WillAttemptID   uint64
 }
 
 // DisconnectSessionCmd disconnects a session if its epoch matches Epoch.
 type DisconnectSessionCmd struct {
-	ClientID                 string
-	Epoch                    uint64
-	NowUnixNS                int64
-	ClearWill                bool
+	ClientID  string
+	Epoch     uint64
+	NowUnixNS int64
+	ClearWill bool
+	// RecoverWill retains an otherwise immediately-expiring session until its
+	// stored Will has been published and acknowledged with ClearWill.
+	RecoverWill              bool
+	ResetWillPublishing      bool
+	ReleaseWillPublishing    bool
+	WillAttemptID            uint64
 	HasSessionExpiryOverride bool
 	SessionExpiryNS          int64
 }
@@ -290,6 +413,16 @@ type QoS2InboundCmd struct {
 	NowUnixNS int64
 }
 
+// QoS2OutgoingCmd records, advances, or releases one assigned outgoing QoS 2 exchange.
+type QoS2OutgoingCmd struct {
+	ClientID  string
+	Epoch     uint64
+	Record    QoS2OutgoingRecord
+	PacketID  uint16
+	Stage     byte
+	NowUnixNS int64
+}
+
 // SetRetainedCmd sets or deletes (when len(Payload) == 0) a retained message.
 type SetRetainedCmd struct {
 	Topic            string
@@ -302,6 +435,7 @@ type SetRetainedCmd struct {
 	ResponseTopic    string
 	CorrelationData  []byte
 	NowUnixNS        int64
+	UserProperties   []WillUserProperty
 }
 
 // ExpireCmd deterministically evicts expired retained messages and expired disconnected sessions.
@@ -311,33 +445,52 @@ type ExpireCmd struct {
 
 // Command is a single Raft-replicated MQTT state machine mutation.
 type Command struct {
-	Op                 Op
-	ClaimSession       *ClaimSessionCmd
-	DisconnectSession  *DisconnectSessionCmd
-	SetSubscription    *SetSubscriptionCmd
-	RemoveSubscription *RemoveSubscriptionCmd
-	RecordQoS2Inbound  *QoS2InboundCmd
-	ReleaseQoS2Inbound *QoS2InboundCmd
-	SetRetained        *SetRetainedCmd
-	Expire             *ExpireCmd
+	Op                  Op
+	ClaimSession        *ClaimSessionCmd
+	DisconnectSession   *DisconnectSessionCmd
+	SetSubscription     *SetSubscriptionCmd
+	RemoveSubscription  *RemoveSubscriptionCmd
+	RecordQoS2Inbound   *QoS2InboundCmd
+	ReleaseQoS2Inbound  *QoS2InboundCmd
+	RecordQoS2Outgoing  *QoS2OutgoingCmd
+	AdvanceQoS2Outgoing *QoS2OutgoingCmd
+	ReleaseQoS2Outgoing *QoS2OutgoingCmd
+	SetRetained         *SetRetainedCmd
+	Expire              *ExpireCmd
 }
 
 // Reply is the encoded result returned by Machine.Apply.
 type Reply struct {
-	Epoch           uint64
-	Error           string
-	SessionEpoch    uint64
-	PrevOwnerNodeID uint64
-	PrevEpoch       uint64
-	PrevConnected   bool
-	SessionPresent  bool
-	SessionDeleted  bool
-	Fenced          bool
-	Duplicate       bool
-	ExpiredSessions uint32
-	ExpiredRetained uint32
-	Subscriptions   []SubscriptionRecord
-	QoS2InboundPIDs []uint16
+	Epoch               uint64
+	Error               string
+	SessionEpoch        uint64
+	QueueGeneration     uint64
+	PrevQueueGeneration uint64
+	PrevOwnerNodeID     uint64
+	PrevEpoch           uint64
+	PrevConnected       bool
+	SessionPresent      bool
+	SessionDeleted      bool
+	Fenced              bool
+	Duplicate           bool
+	ExpiredSessions     uint32
+	ExpiredRetained     uint32
+	Subscriptions       []SubscriptionRecord
+	QoS2InboundPIDs     []uint16
+	QoS2Outgoing        []QoS2OutgoingRecord
+	ExpiredQueues       []QueueIdentity
+	Will                *WillRecord
+	WillPublishAtNS     int64
+	WillRequired        bool
+	WillAttemptID       uint64
+}
+
+// QueueIdentity identifies the durable offline queue owned by one logical
+// session. Generation zero is reserved for snapshots written before queue
+// fencing and therefore names the legacy client-ID queue.
+type QueueIdentity struct {
+	ClientID   string
+	Generation uint64
 }
 
 // ChangeKind classifies committed state changes delivered to Machine's onChange callback.
@@ -360,6 +513,7 @@ const (
 type ChangeEvent struct {
 	Kind           ChangeKind
 	Epoch          uint64
+	SessionEpoch   uint64
 	ClientID       string
 	Topic          string
 	Retained       *RetainedRecord
@@ -398,6 +552,7 @@ func EncodeCommand(cmd Command) ([]byte, error) {
 			SessionExpiryNS: c.SessionExpiryNS,
 			Will:            willToWire(c.Will),
 			NowUnixNS:       c.NowUnixNS,
+			WillAttemptID:   c.WillAttemptID,
 		}
 	case OpDisconnectSession:
 		if cmd.DisconnectSession == nil {
@@ -409,6 +564,10 @@ func EncodeCommand(cmd Command) ([]byte, error) {
 			Epoch:                    d.Epoch,
 			NowUnixNS:                d.NowUnixNS,
 			ClearWill:                d.ClearWill,
+			RecoverWill:              d.RecoverWill,
+			ResetWillPublishing:      d.ResetWillPublishing,
+			ReleaseWillPublishing:    d.ReleaseWillPublishing,
+			WillAttemptID:            d.WillAttemptID,
 			HasSessionExpiryOverride: d.HasSessionExpiryOverride,
 			SessionExpiryNS:          d.SessionExpiryNS,
 		}
@@ -456,6 +615,25 @@ func EncodeCommand(cmd Command) ([]byte, error) {
 			PacketID:  q.PacketID,
 			NowUnixNS: q.NowUnixNS,
 		}
+	case OpRecordQoS2Outgoing:
+		if cmd.RecordQoS2Outgoing == nil {
+			return nil, fmt.Errorf("%w: missing RecordQoS2Outgoing payload", ErrInvalidCommand)
+		}
+		q := cmd.RecordQoS2Outgoing
+		r := qos2OutgoingToWire(q.Record)
+		w.RecordQoS2Outgoing = &qos2OutgoingCmdWire{ClientID: q.ClientID, Epoch: q.Epoch, Record: &r, NowUnixNS: q.NowUnixNS}
+	case OpAdvanceQoS2Outgoing:
+		if cmd.AdvanceQoS2Outgoing == nil {
+			return nil, fmt.Errorf("%w: missing AdvanceQoS2Outgoing payload", ErrInvalidCommand)
+		}
+		q := cmd.AdvanceQoS2Outgoing
+		w.AdvanceQoS2Outgoing = &qos2OutgoingCmdWire{ClientID: q.ClientID, Epoch: q.Epoch, PacketID: q.PacketID, Stage: q.Stage, NowUnixNS: q.NowUnixNS}
+	case OpReleaseQoS2Outgoing:
+		if cmd.ReleaseQoS2Outgoing == nil {
+			return nil, fmt.Errorf("%w: missing ReleaseQoS2Outgoing payload", ErrInvalidCommand)
+		}
+		q := cmd.ReleaseQoS2Outgoing
+		w.ReleaseQoS2Outgoing = &qos2OutgoingCmdWire{ClientID: q.ClientID, Epoch: q.Epoch, PacketID: q.PacketID, NowUnixNS: q.NowUnixNS}
 	case OpSetRetained:
 		if cmd.SetRetained == nil {
 			return nil, fmt.Errorf("%w: missing SetRetained payload", ErrInvalidCommand)
@@ -471,6 +649,7 @@ func EncodeCommand(cmd Command) ([]byte, error) {
 			ContentType:      r.ContentType,
 			ResponseTopic:    r.ResponseTopic,
 			CorrelationData:  r.CorrelationData,
+			UserProperties:   willUserPropertiesToWire(r.UserProperties),
 			NowUnixNS:        r.NowUnixNS,
 		}
 	case OpExpire:
@@ -478,6 +657,8 @@ func EncodeCommand(cmd Command) ([]byte, error) {
 			return nil, fmt.Errorf("%w: missing Expire payload", ErrInvalidCommand)
 		}
 		w.Expire = &expireWire{NowUnixNS: cmd.Expire.NowUnixNS}
+	case OpRecoveryFence:
+		// No payload.
 	default:
 		return nil, fmt.Errorf("%w: unknown op %d", ErrInvalidCommand, cmd.Op)
 	}
@@ -514,6 +695,7 @@ func DecodeCommand(raw []byte) (Command, error) {
 			SessionExpiryNS: c.SessionExpiryNS,
 			Will:            willFromWire(c.Will),
 			NowUnixNS:       c.NowUnixNS,
+			WillAttemptID:   c.WillAttemptID,
 		}
 	case OpDisconnectSession:
 		if w.DisconnectSession == nil {
@@ -525,6 +707,10 @@ func DecodeCommand(raw []byte) (Command, error) {
 			Epoch:                    d.Epoch,
 			NowUnixNS:                d.NowUnixNS,
 			ClearWill:                d.ClearWill,
+			RecoverWill:              d.RecoverWill,
+			ResetWillPublishing:      d.ResetWillPublishing,
+			ReleaseWillPublishing:    d.ReleaseWillPublishing,
+			WillAttemptID:            d.WillAttemptID,
 			HasSessionExpiryOverride: d.HasSessionExpiryOverride,
 			SessionExpiryNS:          d.SessionExpiryNS,
 		}
@@ -572,6 +758,24 @@ func DecodeCommand(raw []byte) (Command, error) {
 			PacketID:  q.PacketID,
 			NowUnixNS: q.NowUnixNS,
 		}
+	case OpRecordQoS2Outgoing:
+		if w.RecordQoS2Outgoing == nil || w.RecordQoS2Outgoing.Record == nil {
+			return Command{}, fmt.Errorf("%w: missing RecordQoS2Outgoing payload", ErrInvalidCommand)
+		}
+		q := w.RecordQoS2Outgoing
+		cmd.RecordQoS2Outgoing = &QoS2OutgoingCmd{ClientID: q.ClientID, Epoch: q.Epoch, Record: qos2OutgoingFromWire(*q.Record), NowUnixNS: q.NowUnixNS}
+	case OpAdvanceQoS2Outgoing:
+		if w.AdvanceQoS2Outgoing == nil {
+			return Command{}, fmt.Errorf("%w: missing AdvanceQoS2Outgoing payload", ErrInvalidCommand)
+		}
+		q := w.AdvanceQoS2Outgoing
+		cmd.AdvanceQoS2Outgoing = &QoS2OutgoingCmd{ClientID: q.ClientID, Epoch: q.Epoch, PacketID: q.PacketID, Stage: q.Stage, NowUnixNS: q.NowUnixNS}
+	case OpReleaseQoS2Outgoing:
+		if w.ReleaseQoS2Outgoing == nil {
+			return Command{}, fmt.Errorf("%w: missing ReleaseQoS2Outgoing payload", ErrInvalidCommand)
+		}
+		q := w.ReleaseQoS2Outgoing
+		cmd.ReleaseQoS2Outgoing = &QoS2OutgoingCmd{ClientID: q.ClientID, Epoch: q.Epoch, PacketID: q.PacketID, NowUnixNS: q.NowUnixNS}
 	case OpSetRetained:
 		if w.SetRetained == nil {
 			return Command{}, fmt.Errorf("%w: missing SetRetained payload", ErrInvalidCommand)
@@ -587,6 +791,7 @@ func DecodeCommand(raw []byte) (Command, error) {
 			ContentType:      r.ContentType,
 			ResponseTopic:    r.ResponseTopic,
 			CorrelationData:  r.CorrelationData,
+			UserProperties:   willUserPropertiesFromWire(r.UserProperties),
 			NowUnixNS:        r.NowUnixNS,
 		}
 	case OpExpire:
@@ -594,6 +799,8 @@ func DecodeCommand(raw []byte) (Command, error) {
 			return Command{}, fmt.Errorf("%w: missing Expire payload", ErrInvalidCommand)
 		}
 		cmd.Expire = &ExpireCmd{NowUnixNS: w.Expire.NowUnixNS}
+	case OpRecoveryFence:
+		// No payload.
 	default:
 		return Command{}, fmt.Errorf("%w: unknown op %d", ErrInvalidCommand, cmd.Op)
 	}
@@ -613,21 +820,43 @@ func EncodeReply(r Reply) []byte {
 	if len(r.QoS2InboundPIDs) > 0 {
 		pids = append(uint16List(nil), r.QoS2InboundPIDs...)
 	}
+	var outgoing qos2OutgoingList
+	if len(r.QoS2Outgoing) > 0 {
+		outgoing = make(qos2OutgoingList, len(r.QoS2Outgoing))
+		for i, record := range r.QoS2Outgoing {
+			outgoing[i] = qos2OutgoingToWire(record)
+		}
+	}
+	var expiredQueues queueIdentityList
+	if len(r.ExpiredQueues) > 0 {
+		expiredQueues = make(queueIdentityList, len(r.ExpiredQueues))
+		for i, q := range r.ExpiredQueues {
+			expiredQueues[i] = queueIdentityWire{ClientID: q.ClientID, Generation: q.Generation}
+		}
+	}
 	w := replyWire{
-		Epoch:           r.Epoch,
-		Error:           r.Error,
-		SessionEpoch:    r.SessionEpoch,
-		PrevOwnerNodeID: r.PrevOwnerNodeID,
-		PrevEpoch:       r.PrevEpoch,
-		PrevConnected:   r.PrevConnected,
-		SessionPresent:  r.SessionPresent,
-		SessionDeleted:  r.SessionDeleted,
-		Fenced:          r.Fenced,
-		Duplicate:       r.Duplicate,
-		ExpiredSessions: r.ExpiredSessions,
-		ExpiredRetained: r.ExpiredRetained,
-		Subscriptions:   subs,
-		QoS2InboundPIDs: pids,
+		Epoch:               r.Epoch,
+		Error:               r.Error,
+		SessionEpoch:        r.SessionEpoch,
+		QueueGeneration:     r.QueueGeneration,
+		PrevQueueGeneration: r.PrevQueueGeneration,
+		PrevOwnerNodeID:     r.PrevOwnerNodeID,
+		PrevEpoch:           r.PrevEpoch,
+		PrevConnected:       r.PrevConnected,
+		SessionPresent:      r.SessionPresent,
+		SessionDeleted:      r.SessionDeleted,
+		Fenced:              r.Fenced,
+		Duplicate:           r.Duplicate,
+		ExpiredSessions:     r.ExpiredSessions,
+		ExpiredRetained:     r.ExpiredRetained,
+		Subscriptions:       subs,
+		QoS2InboundPIDs:     pids,
+		QoS2Outgoing:        outgoing,
+		ExpiredQueues:       expiredQueues,
+		Will:                willToWire(r.Will),
+		WillPublishAtNS:     r.WillPublishAtNS,
+		WillRequired:        r.WillRequired,
+		WillAttemptID:       r.WillAttemptID,
 	}
 	raw, err := encodeWire(&w)
 	if err != nil {
@@ -654,20 +883,42 @@ func DecodeReply(raw []byte) (Reply, error) {
 	if len(w.QoS2InboundPIDs) > 0 {
 		pids = append([]uint16(nil), w.QoS2InboundPIDs...)
 	}
+	var outgoing []QoS2OutgoingRecord
+	if len(w.QoS2Outgoing) > 0 {
+		outgoing = make([]QoS2OutgoingRecord, len(w.QoS2Outgoing))
+		for i, record := range w.QoS2Outgoing {
+			outgoing[i] = qos2OutgoingFromWire(record)
+		}
+	}
+	var expiredQueues []QueueIdentity
+	if len(w.ExpiredQueues) > 0 {
+		expiredQueues = make([]QueueIdentity, len(w.ExpiredQueues))
+		for i, q := range w.ExpiredQueues {
+			expiredQueues[i] = QueueIdentity{ClientID: q.ClientID, Generation: q.Generation}
+		}
+	}
 	return Reply{
-		Epoch:           w.Epoch,
-		Error:           w.Error,
-		SessionEpoch:    w.SessionEpoch,
-		PrevOwnerNodeID: w.PrevOwnerNodeID,
-		PrevEpoch:       w.PrevEpoch,
-		PrevConnected:   w.PrevConnected,
-		SessionPresent:  w.SessionPresent,
-		SessionDeleted:  w.SessionDeleted,
-		Fenced:          w.Fenced,
-		Duplicate:       w.Duplicate,
-		ExpiredSessions: w.ExpiredSessions,
-		ExpiredRetained: w.ExpiredRetained,
-		Subscriptions:   subs,
-		QoS2InboundPIDs: pids,
+		Epoch:               w.Epoch,
+		Error:               w.Error,
+		SessionEpoch:        w.SessionEpoch,
+		QueueGeneration:     w.QueueGeneration,
+		PrevQueueGeneration: w.PrevQueueGeneration,
+		PrevOwnerNodeID:     w.PrevOwnerNodeID,
+		PrevEpoch:           w.PrevEpoch,
+		PrevConnected:       w.PrevConnected,
+		SessionPresent:      w.SessionPresent,
+		SessionDeleted:      w.SessionDeleted,
+		Fenced:              w.Fenced,
+		Duplicate:           w.Duplicate,
+		ExpiredSessions:     w.ExpiredSessions,
+		ExpiredRetained:     w.ExpiredRetained,
+		Subscriptions:       subs,
+		QoS2InboundPIDs:     pids,
+		QoS2Outgoing:        outgoing,
+		ExpiredQueues:       expiredQueues,
+		Will:                willFromWire(w.Will),
+		WillPublishAtNS:     w.WillPublishAtNS,
+		WillRequired:        w.WillRequired,
+		WillAttemptID:       w.WillAttemptID,
 	}, nil
 }

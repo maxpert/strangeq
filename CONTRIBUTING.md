@@ -46,20 +46,19 @@ go test -coverprofile=coverage.out ./server/
 go tool cover -html=coverage.out
 
 # Benchmarks in a package
-go test -run '^$' -bench=. -benchmem ./storage/
+go test -run '^$' -bench=. -benchmem ./internal/clusterqueue/
 ```
 
 CI (`.github/workflows/build.yml`) runs `go test -race ./...` with a 25-minute
 timeout, `gofmt`, `go vet`, a version-stamp check, the systemd smoke test and a
 shell syntax check.
 
-`make bench-gate` compares a fixed set of hot-path benchmarks against
-`testdata/bench-baseline.txt` and fails on a mean regression over 2%. The baseline
-only compares on the same CPU it was captured on. Use
-`make bench-baseline-refresh` on your own machine first, with your change
-stashed, then run the gate with it applied. The refresh rewrites
-`testdata/bench-baseline.txt` with your machine's numbers, so don't commit it.
-Restore it with `git checkout testdata/bench-baseline.txt` when you're done.
+From the Go module directory, run `make bench-baseline-refresh` at the comparison
+revision, then run `make bench-gate` at the candidate revision on the same machine.
+Use the same Makefile in both checkouts so the benchmark selection matches. The
+default baseline is local at `build/bench/baseline.txt`. Set `BENCH_BASELINE` to
+share a file between checkouts. The gate checks latency and allocation regressions
+for a fixed set of AMQP and queue-state benchmarks.
 
 ## Making Changes
 

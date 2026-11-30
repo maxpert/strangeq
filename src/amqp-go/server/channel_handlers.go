@@ -167,18 +167,40 @@ func (s *Server) processChannelSpecificMethod(conn *protocol.Connection, channel
 	}
 }
 
-// teardownChannel releases all per-channel resources: cancels and
-// unregisters the channel's consumers, removes the channel from the
-// connection, closes its transaction state, and records metrics. Called for
-// both directions of the close handshake, client-initiated channel.close
-// and the client's close-ok reply to a server-initiated channel.close.
-// Idempotent: a second call for the same channel ID is a no-op.
-func (s *Server) teardownChannel(conn *protocol.Connection, channelID uint16) {
+// releaseChannelResources stops every active part of a channel without
+// removing its identity from conn.Channels. A server-initiated channel.close
+// uses this first phase so management can continue to enumerate the channel as
+// closing until the peer completes the handshake with close/close-ok.
+//
+// Processor-only: PendingMessages is owned by the connection frame processor.
+// Idempotent: handshake completion calls teardownChannel, which invokes this
+// again before doing the final registry/count removal.
+func (s *Server) releaseChannelResources(conn *protocol.Connection, channelID uint16) {
 	value, exists := conn.Channels.Load(channelID)
 	if !exists {
 		return
 	}
 	channel := value.(*protocol.Channel)
+
+	// Closed cannot serve as the idempotency guard because sendChannelClose
+	// marks it before the close frame is written, while the resources still
+	// need releasing here. Keep that phase marker in the connection runtime;
+	// it is cleared with the final registry removal so the ID can be reused.
+	rt := s.runtimeFor(conn)
+	if !rt.markChannelResourcesReleased(channelID) {
+		return
+	}
+
+	channel.Mutex.Lock()
+	consumerIDs := make([]string, 0, len(channel.Consumers))
+	for _, consumer := range channel.Consumers {
+		consumerIDs = append(consumerIDs, consumer.ID)
+	}
+	channel.Consumers = make(map[string]*protocol.Consumer)
+	channel.Closed = true
+	channel.Transactional.Store(false) // Leaving tx mode on teardown
+	channel.Mutex.Unlock()
+	conn.ConsumersDirty.Store(true)
 
 	// Wake any forwarder parked on flow control so it can observe stop
 	select {
@@ -196,23 +218,8 @@ func (s *Server) teardownChannel(conn *protocol.Connection, channelID uint16) {
 		_ = channel.FlushAndCloseConfirms(func(uint64, bool) error { return nil })
 	}
 
-	// Cancel all consumers on this channel. Collected as broker-internal
-	// identities: unregistering by wire tag would tear down whichever
-	// same-tagged consumer registered last on the broker, which may belong to
-	// an entirely different connection.
-	channel.Mutex.Lock()
-	consumerIDs := make([]string, 0, len(channel.Consumers))
-	for _, consumer := range channel.Consumers {
-		consumerIDs = append(consumerIDs, consumer.ID)
-	}
-	channel.Consumers = make(map[string]*protocol.Consumer) // Clear all consumers
-	channel.Closed = true
-	channel.Transactional.Store(false) // Leaving tx mode on teardown
-	channel.Mutex.Unlock()
-	conn.ConsumersDirty.Store(true)
-
 	// Drop a half-received publish on this channel (processor-owned map;
-	// teardownChannel only runs on the processor or after it has exited).
+	// releaseChannelResources only runs on the processor or after it has exited).
 	// PendingMessages is single-writer per the comment at structures.go, so
 	// this stays outside channel.Mutex.
 	if pm, ok := conn.PendingMessages[channelID]; ok {
@@ -261,19 +268,28 @@ func (s *Server) teardownChannel(conn *protocol.Connection, channelID uint16) {
 		distributed.forgetEndedTags(channel)
 	}
 
-	// Remove channel from connection
-	conn.Channels.Delete(channelID)
-	conn.ChannelCount.Add(-1)
-	s.withEntityDelta("channels", -1)
-
 	// Clean up transaction state for this channel (conn-scoped:
 	// closing this connection's channel must not drop another connection's
 	// same-numbered tx state).
 	if txm := s.txm(conn); txm != nil {
 		txm.Close(channelID)
 	}
+}
 
-	// Record channel closed metric
+// teardownChannel releases all per-channel resources and removes the channel
+// from the live registry. Client-initiated channel.close performs both phases
+// immediately before close-ok; a server-initiated close performs the resource
+// phase when the error is classified and this final phase only after the peer's
+// close/close-ok. Idempotent: LoadAndDelete makes the count and metric changes
+// occur exactly once.
+func (s *Server) teardownChannel(conn *protocol.Connection, channelID uint16) {
+	s.releaseChannelResources(conn, channelID)
+	if _, exists := conn.Channels.LoadAndDelete(channelID); !exists {
+		return
+	}
+	s.runtimeFor(conn).clearChannelResourcesReleased(channelID)
+	conn.ChannelCount.Add(-1)
+	s.withEntityDelta("channels", -1)
 	if s.MetricsCollector != nil {
 		s.MetricsCollector.RecordChannelClosed()
 	}

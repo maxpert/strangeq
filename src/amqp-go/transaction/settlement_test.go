@@ -12,17 +12,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// stubAtomicStorage implements interfaces.AtomicStorage for testing staged
-// atomic execution without a storage engine.
-type stubAtomicStorage struct{}
-
-func (stubAtomicStorage) ExecuteAtomic(operations func(txnStorage interfaces.Storage) error) error {
-	return operations(nil)
-}
-
-// recordingStagedExecutor implements TransactionExecutor and txStagingExecutor,
-// recording the exact order of staged publish-visibility callbacks vs live
-// settlement calls.
+// recordingStagedExecutor implements TransactionExecutor and records the exact
+// order of publishes and settlements.
 type recordingStagedExecutor struct {
 	mu             sync.Mutex
 	log            []string
@@ -38,21 +29,6 @@ func (r *recordingStagedExecutor) ExecutePublish(exchange, routingKey string, me
 	r.log = append(r.log, "publish")
 	r.mu.Unlock()
 	return nil
-}
-
-func (r *recordingStagedExecutor) ExecutePublishStaged(_ interfaces.Storage, exchange, routingKey string, message *protocol.Message) ([]func(bool), error) {
-	if r.failOnExchange != "" && exchange == r.failOnExchange {
-		return nil, errors.New("exchange not found")
-	}
-	return []func(bool){
-		func(commit bool) {
-			if commit {
-				r.mu.Lock()
-				r.log = append(r.log, "visibility")
-				r.mu.Unlock()
-			}
-		},
-	}, nil
 }
 
 func (r *recordingStagedExecutor) ExecuteAck(consumerTag string, deliveryTag uint64, multiple bool) error {
@@ -87,11 +63,9 @@ func (r *recordingStagedExecutor) ExecuteReject(consumerTag string, deliveryTag 
 
 // TestTx_CommitFailure_SettlementNotApplied checks that a tx buffering
 // [ack(get-delivery m1), publish to a MISSING exchange] fails at commit when
-// the publish errors inside ExecuteAtomic, and the settlement does NOT touch the
-// live broker. Settlements must not be applied inside the atomic scope, or the ack
-// would land even though the commit aborted.
+// the publish errors, and the settlement does NOT touch the live broker.
 func TestTx_CommitFailure_SettlementNotApplied(t *testing.T) {
-	tm := NewTransactionManagerWithStorage(stubAtomicStorage{})
+	tm := NewTransactionManager()
 	rec := &recordingStagedExecutor{
 		failOnExchange: "missing-exchange",
 		settledTags:    make(map[uint64]bool),
@@ -118,13 +92,13 @@ func TestTx_CommitFailure_SettlementNotApplied(t *testing.T) {
 	settled := rec.settledTags[m1tag]
 	rec.mu.Unlock()
 	assert.False(t, settled,
-		"the settlement must NOT be applied on a failed commit (it must not be applied live inside ExecuteAtomic)")
+		"the settlement must NOT be applied on a failed commit")
 }
 
-// TestTx_Commit_PublishesVisibleBeforeSettlements checks that commit delivers
-// publishes FIRST, then applies acks/rejects in buffered order.
-func TestTx_Commit_PublishesVisibleBeforeSettlements(t *testing.T) {
-	tm := NewTransactionManagerWithStorage(stubAtomicStorage{})
+// TestTx_Commit_PublishesBeforeSettlements checks that commit publishes FIRST,
+// then applies acks/rejects in buffered order.
+func TestTx_Commit_PublishesBeforeSettlements(t *testing.T) {
+	tm := NewTransactionManager()
 	rec := &recordingStagedExecutor{settledTags: make(map[uint64]bool)}
 	tm.SetExecutor(rec)
 
@@ -145,8 +119,8 @@ func TestTx_Commit_PublishesVisibleBeforeSettlements(t *testing.T) {
 	log := append([]string(nil), rec.log...)
 	settled := rec.settledTags[m1tag]
 	rec.mu.Unlock()
-	require.Equal(t, []string{"visibility", fmt.Sprintf("ack:%d", m1tag)}, log,
-		"publish-first order: the publish's visibility callback runs BEFORE the settlement")
+	require.Equal(t, []string{"publish", fmt.Sprintf("ack:%d", m1tag)}, log,
+		"publish-first order: the publish runs BEFORE the settlement")
 	assert.True(t, settled)
 }
 
@@ -154,7 +128,7 @@ func TestTx_Commit_PublishesVisibleBeforeSettlements(t *testing.T) {
 // settlement exactly once, in buffered order, even with multiple settlement
 // kinds mixed.
 func TestTx_SettlementsAppliedInBufferedOrder(t *testing.T) {
-	tm := NewTransactionManagerWithStorage(stubAtomicStorage{})
+	tm := NewTransactionManager()
 	rec := &recordingStagedExecutor{}
 	tm.SetExecutor(rec)
 

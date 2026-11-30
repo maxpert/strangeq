@@ -22,6 +22,12 @@ The legacy standalone WAL engine has been retired. Existing legacy WAL directori
 (`wal/`, `metadata/`, `segments/`) are rejected at startup; start with a fresh
 `storage.path`.
 
+On restart of a standalone broker that has never activated peers, AMQP messages with
+`delivery_mode: 1` or an omitted delivery mode are discarded and unsettled persistent deliveries
+are requeued. In a peer-enabled deployment, messages remain in replicated
+storage across individual broker restarts. Pending reliable dead-letter transfers
+survive standalone restarts.
+
 ## Start one node, add peers later
 
 This runs two brokers on one machine. The first one starts as a single-node local Raft
@@ -189,6 +195,7 @@ Client TLS and authentication are set up separately. See [TLS](TLS.md) and
 | `peer_cert_file`, `peer_key_file` | empty | PEM certificate and key for peer TLS. |
 | `peer_ca_file` | system roots | PEM roots for a private CA. |
 | `allow_loopback_plaintext` | `false` | Allow peer traffic without TLS on numeric loopback addresses, for local tests. |
+| `min_peer_protocol_version`, `max_peer_protocol_version` | `0` | Inclusive peer protocol bounds for compatible upgrades. Each unset bound defaults to the running protocol. |
 | `experimental_*` | `false` | See [Experimental options](#experimental-options). |
 
 Cluster data lives under `storage.path/cluster`. Relative paths resolve from the working
@@ -267,11 +274,21 @@ publisher confirms and idempotent consumers, and expect redelivery after a failu
 
 ## Upgrades and cluster administration
 
-StrangeQ supports N/N-1 mixed-version peer protocol coexistence for rolling upgrades
-and catalog-persisted membership operations through the management API and web UI:
+StrangeQ supports mixed-version peer protocol negotiation for compatible rolling
+upgrades. During an upgrade, set the inclusive
+`cluster.min_peer_protocol_version` and `cluster.max_peer_protocol_version` on
+brokers that need to accept both versions. A zero bound resolves to the
+broker's own protocol version. The configured range must include the running
+version. After the rollout, return both bounds to zero for strict matching.
+The current Raft command epoch requires peer protocol 172 or later. Upgrade
+all source-build peers from the previous epoch together. The broker opens
+existing io8b journals and advances their storage marker before writing new
+commands. Once opened, the data directory requires the new build.
 
-- `GET /api/strangeq/cluster` fans out live observation across peers (version,
-  leadership, replication lag, drained/retired state).
+Cluster administration is available through the management API and web UI.
+
+- `GET /api/strangeq/cluster` combines live peer metadata (protocol version,
+  readiness, and drain state) with local Raft leadership and replication data.
 - `POST /api/strangeq/cluster/plans` runs quorum and observation preflight checks
   without mutating state.
 - `POST /api/strangeq/cluster/operations` executes catalog-persisted
@@ -281,7 +298,8 @@ To perform a rolling upgrade one broker at a time:
 
 1. Drain the target node with `drain_for_upgrade` so shard leaders step down cleanly.
 2. Stop the drained broker, replace the binary, and start it again.
-3. Run `undrain` (and `balance_leaders` once all nodes are upgraded).
+3. Confirm the broker is ready, then run `undrain`. Run `balance_leaders` after
+   all nodes are upgraded if leadership needs rebalancing.
 
 To retire a node permanently, run `remove_node`. The catalog writes a permanent
 retirement tombstone so the removed node ID cannot rejoin. Downgrading a cluster's
@@ -305,16 +323,16 @@ What works on the unified Raft journal, single node or cluster:
   rejection, TTL expiry, and length limits.
 - Memory and disk alarms with `connection.blocked`, plus an always-on alarm when the
   journal nears its quota.
-- Optional sibling `auth` Raft group (`RaftAuthenticator`) for dynamic users,
-  RabbitMQ-style permissions, MQTT topic ACLs, and Bearer API keys.
-- Optional sibling `mqtt` Raft group (`mqttGroupID = ^uint64(2)`, enabled via
-  `EnableMQTTGroup`) for clustered MQTT session metadata and retained messages.
+- Sibling `auth` and `mqtt` Raft groups for replicated credentials, permissions,
+  MQTT sessions, and retained messages. Brokers host these groups even when
+  their local management or MQTT listeners are disabled.
 
 ### Clustered MQTT persistence
 
-When the embedded MQTT broker runs on a Raft cluster (`EnableMQTTGroup`), session
-metadata and retained messages are replicated through the sibling
-`internal/clustermqtt` Raft group (`mqttGroupID = ^uint64(2)`):
+See the [MQTT support matrix](MQTT.md#support-matrix) for client-facing behavior and limits.
+
+When MQTT is enabled, session metadata and retained messages are replicated
+through the sibling MQTT Raft group.
 
 - **0-RTT local reads:** Each node hydrates an in-memory retained trie from committed
   Raft applies and restores, so retained lookups stay local with zero Raft round-trips.
@@ -323,9 +341,50 @@ metadata and retained messages are replicated through the sibling
 - **Bounded `msgp` snapshots and memory caps:** State snapshots use bounded
   MessagePack decoding with hard limits of `100,000` sessions and `100,000` retained
   messages (`64 MiB` total retained payload bytes).
-- **Offline QoS 1/2 queues:** Persistent session and shared-subscription backlogs are
-  stored in `clusterqueue` shards under internal queue names
-  `\x00mqtt.session.<clientID>` and `\x00mqtt.share.<group>.<filter>`.
+- **Offline QoS 1/2 delivery.** Persistent sessions use durable queue shards.
+  Deferred deliveries settle after MQTT PUBACK or PUBCOMP. When the session's
+  owner is unreachable, a publishing broker can queue the delivery for the
+  client's next connection. Regular live QoS 1 deliveries to a persistent
+  subscriber also enter its durable queue before delivery. The broker batches
+  claims and acknowledges them as the subscriber returns PUBACK.
+- **Live routing.** Regular subscriptions receive live traffic from other MQTT
+  brokers over the peer transport. For every matching exact
+  `$share/<name>/<filter>` group, the broker that accepts the publication selects
+  one connected member from replicated session state and sends that decision with
+  the live peer publication. The selected broker rechecks that the client is still
+  connected and subscribed, applies the current topic ACL, and caps delivery QoS by
+  both the publication and subscription. Each matched group delivers its own copy,
+  even when the selected client also gets a regular delivery or a copy from
+  another shared group. Once a QoS 2 shared delivery starts on a persistent
+  session, reconnect resumes it with the original packet ID and handshake stage.
+  An assignment can expire while waiting for its first send. Session expiry
+  ends the assignment. Before a durable assignment, delivery can still fail
+  if the selected broker is unreachable.
+  Retrying an uncertain publish can select another group member.
+  Shared-target metadata is capped at 1,048,576 records, 65,535 bytes per client ID
+  or filter, and a 16 MiB total peer publication. The total-size limit is normally
+  reached first. When the metadata cannot be encoded, regular peer fanout continues
+  with the plain publication while remote shared selections are omitted.
+
+  Shared-target metadata uses a separate authenticated peer endpoint. During a
+  rolling update within the same Raft command epoch, a definitive HTTP 404 from a
+  peer without that endpoint occurs before dispatch, so the sender retries once on
+  the plain live endpoint. Regular
+  fanout therefore continues without retrying ambiguous failures, but cross-node
+  shared selections assigned to an older peer are omitted. Older senders likewise do
+  not make cluster-wide shared selections. Full clustered shared routing begins after
+  every MQTT broker has the new endpoint; the normal peer authentication protocol
+  range does not negotiate this endpoint independently.
+- **Delayed and recovered Wills.** The broker records the MQTT 5 Will deadline
+  as the earlier of the Will Delay Interval and session expiry. Reconnecting to
+  the same session before the deadline cancels a pending Will. The broker
+  preserves Will properties, including ordered User Properties and Message
+  Expiry Interval, when publishing after restart. Will Delay Interval stays
+  out of the PUBLISH packet. Topic ACLs use the original username and client ID.
+  A failed or uncertain publication can be retried and may be delivered more
+  than once. Non-retained QoS 0 Wills are best-effort when a peer is unavailable.
+  MQTT listeners and bridge ingress wait for startup recovery while AMQP and
+  peer transport can start.
 
 Refused:
 

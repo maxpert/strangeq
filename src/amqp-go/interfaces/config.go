@@ -166,6 +166,7 @@ type TelemetryConfig struct {
 // and its dedicated WebSocket + HTTP/SSE data-plane listener.
 type MQTTConfig struct {
 	Enabled       bool   `json:"enabled"`         // default false
+	BridgeEnabled bool   `json:"bridge_enabled"`  // default false; requires Enabled
 	Address       string `json:"address"`         // default "127.0.0.1:1883"
 	MaxPacketSize int    `json:"max_packet_size"` // default 16 MiB
 	TLSEnabled    bool   `json:"tls_enabled"`     // default false

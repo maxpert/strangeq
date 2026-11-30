@@ -187,10 +187,33 @@ func TestRunExitCodes(t *testing.T) {
 func TestSetupFailuresCounted(t *testing.T) {
 	st := newStats()
 	cfg := benchConfig{url: deadURL, queue: "q", size: 8, prefetch: 1, multiAck: 1, confirmGrace: time.Second}
-	runProducer(context.Background(), cfg, cfg.plan(), 0, nil, st)
-	runConsumer(context.Background(), cfg, cfg.plan(), 0, consSource, nil, st)
+	runProducer(context.Background(), cfg, cfg.plan(), 0, nil, st, nil)
+	runConsumer(context.Background(), cfg, cfg.plan(), 0, consSource, nil, st, nil)
 	if got := st.setupFailures.Load(); got != 2 {
 		t.Fatalf("setupFailures=%d, want 2", got)
+	}
+}
+
+func TestBenchmarkStartSetupFailureDoesNotStrandReadyWorker(t *testing.T) {
+	start := newBenchmarkStart(2)
+	waiterDone := make(chan bool, 1)
+	go func() {
+		waiterDone <- start.readyAndWait(context.Background())
+	}()
+
+	// A worker that fails during setup reports readiness through its deferred
+	// path instead of waiting at the start gate.
+	start.ready.Done()
+	start.ready.Wait()
+	start.release()
+
+	select {
+	case ok := <-waiterDone:
+		if !ok {
+			t.Fatal("ready worker did not observe benchmark start")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("ready worker remained blocked after peer setup failure")
 	}
 }
 

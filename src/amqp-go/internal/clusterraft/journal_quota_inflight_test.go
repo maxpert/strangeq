@@ -167,3 +167,28 @@ func probePressureLine(q *journalSegmentQuota) int64 {
 	q.mu.Unlock()
 	return lo
 }
+
+func TestPreviouslyReservedPeerAppendsReduceLocalPublishAndBoundedRoom(t *testing.T) {
+	const mib = int64(1 << 20)
+	q := &journalSegmentQuota{limit: 1024 * mib, streams: 2}
+	pressure := q.limit - journalFrameHeadroom(q) - journalPressureReserve(q.limit)
+	q.used = pressure - 8*mib
+
+	require.True(t, q.reservePeerAppend(7*mib))
+	require.Equal(t, mib, q.publishRoom())
+	require.True(t, q.chargeBelowPressure(2*mib), "one publish can cross the pressure line")
+	require.True(t, q.underPressure())
+	require.Equal(t, -mib, q.publishRoom())
+	require.False(t, q.chargeBelowPressure(1), "another publish must wait behind the inbound appends")
+
+	expected := boundedCeiling(q) - q.used - 7*mib - 2*mib
+	_, advertised := q.pressureRoom()
+	require.Equal(t, expected+7*mib, advertised, "peer leaders apply their own debit")
+	require.False(t, q.reserveBounded(expected+1), "bounded work cannot reuse space reserved for peers")
+	require.True(t, q.reserveBounded(expected))
+
+	q.releaseBounded(expected + 2*mib)
+	q.releaseInbound(7 * mib)
+	require.False(t, q.underPressure())
+	require.Equal(t, 8*mib, q.publishRoom())
+}

@@ -430,15 +430,15 @@ func (c *wsConn) writeFrameWithDeadline(opcode byte, payload []byte, timeout tim
 			}
 		}()
 	}
-	if _, err := c.conn.Write(hdr[:hdrLen]); err != nil {
+	if n == 0 {
+		_, err := c.conn.Write(hdr[:hdrLen])
 		return err
 	}
-	if n > 0 {
-		if _, err := c.conn.Write(payload); err != nil {
-			return err
-		}
-	}
-	return nil
+	// TCP uses writev, so the header and MQTT packet share a syscall without
+	// copying the payload. Other connection types use net.Buffers' fallback.
+	frame := net.Buffers{hdr[:hdrLen], payload}
+	_, err := frame.WriteTo(c.conn)
+	return err
 }
 
 func (c *wsConn) sendClose(code uint16) {

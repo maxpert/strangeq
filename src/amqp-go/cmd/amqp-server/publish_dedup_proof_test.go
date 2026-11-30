@@ -588,74 +588,26 @@ func TestPublishDedupNonConfirm(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Second)
 	defer cancel()
-	sent := make(chan error, 1)
-	go func() {
-		for i := range pdMessages {
-			if err := ch.PublishWithContext(ctx, "", c.queue, false, false, pdMessage(i)); err != nil {
-				sent <- fmt.Errorf("publish %d: %w", i, err)
-				return
-			}
+	sendThrough := func(from, to int) {
+		t.Helper()
+		for i := from; i < to; i++ {
+			require.NoErrorf(t, ch.PublishWithContext(ctx, "", c.queue, false, false, pdMessage(i)), "publish %d", i)
 		}
-		sent <- nil
-	}()
+		ready, unacked := settledDepth(t, &c.nodes[pdConsumer], c.queue, uint64(to), 30*time.Second)
+		require.EqualValues(t, to, ready)
+		require.Zero(t, unacked)
+		require.Nil(t, closedErr(), "publisher closed in the non-confirm publish window")
+	}
 
-	// A non-confirm client's message index says nothing about what the gateway
-	// is doing, so the fault windows follow progress seen elsewhere: the queue's
-	// stored count, polled through node 3 across the same lossy link (a failed
-	// poll is just retried), and the publishes the proxy has passed. The first
-	// window loses every third reply; the second loses a command before
-	// forwarding, at most one per burst (dropBeforeTicker). An uncertain publish
-	// is fenced before the next one, so no burst needs more than a few fences.
-	var ready uint64
-	var ticker *dropBeforeTicker
-	published := false
-	deadline := time.Now().Add(120 * time.Second)
-	for ready < pdMessages {
-		if time.Now().After(deadline) {
-			t.Fatalf("the queue never reached %d messages (last: %d ready)", pdMessages, ready)
-		}
-		if r, _, err := pdDepth(&c.nodes[pdConsumer], c.queue); err == nil {
-			ready = r
-		}
-		if e := closedErr(); e != nil {
-			t.Fatalf("publisher closed while publishing without confirms: %v (stored so far: %d)", e, ready)
-		}
-		select {
-		case err := <-sent:
-			require.NoError(t, err)
-			published = true
-		default:
-		}
-		// The stored count moves in steps of a whole window once the publish
-		// window is open, so a poll can jump over a fault window. The proxy sees
-		// every publish before it is stored, so the windows follow the publishes
-		// it has passed instead (a command holds at most 64 messages, so this
-		// never lags the stored count).
-		progress := int(c.proxy.publishesPassed.Load()) * clusterqueue.MaxPublishBatchMessages
-		switch {
-		case progress >= pdFaultTo:
-			if ticker != nil {
-				ticker.halt(c.proxy)
-				ticker = nil
-			}
-			c.proxy.every.Store(0)
-		case progress >= pdFaultMid:
-			c.proxy.every.Store(0)
-			if ticker == nil {
-				ticker = c.startDropBefore()
-			}
-		case progress >= pdFaultFrom:
-			c.proxy.every.Store(3)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	if ticker != nil {
-		ticker.halt(c.proxy)
-	}
-	c.proxy.every.Store(0)
-	if !published {
-		require.NoError(t, <-sent)
-	}
+	// Drain each phase before arming the next fault. A fast gateway can
+	// otherwise finish the stored-then-lost interval between two polls.
+	sendThrough(0, pdFaultFrom)
+	c.proxy.dropAsync.Store(1)
+	sendThrough(pdFaultFrom, pdFaultMid)
+	c.proxy.dropBeforeAsync.Store(1)
+	sendThrough(pdFaultMid, pdFaultTo)
+	sendThrough(pdFaultTo, pdMessages)
+
 	t.Logf("%d messages stored without confirms in %v", pdMessages, time.Since(began).Round(time.Millisecond))
 
 	resolutions, stored, _ := c.assertResolved(t)

@@ -667,6 +667,9 @@ func TestHandleBasicRecoverRequeuesMessages(t *testing.T) {
 	select {
 	case delivery := <-consumer.Messages:
 		assert.Equal(t, "recover-me", string(delivery.Message.Body))
+		// Production delivery registers the wire-to-broker tag mapping before
+		// writing basic.deliver. This fixture reads the broker delivery directly.
+		ch.TrackDelivery(1, delivery.DeliveryTag, consumer.ID, false)
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for initial delivery")
 	}

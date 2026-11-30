@@ -37,7 +37,6 @@ type DefaultTransactionManager struct {
 	channels       map[txKey]*ChannelTransaction
 	executor       interfaces.TransactionExecutor
 	stats          *TransactionStats
-	atomicStorage  interfaces.AtomicStorage // For atomic operations when available
 	maxStagedBytes int64
 	maxStagedOps   int
 }
@@ -74,13 +73,6 @@ func NewTransactionManager() *DefaultTransactionManager {
 		maxStagedBytes: DefaultMaxTxStagedBytes,
 		maxStagedOps:   DefaultMaxTxStagedOps,
 	}
-}
-
-// NewTransactionManagerWithStorage creates a transaction manager with atomic storage support
-func NewTransactionManagerWithStorage(atomicStorage interfaces.AtomicStorage) *DefaultTransactionManager {
-	tm := NewTransactionManager()
-	tm.atomicStorage = atomicStorage
-	return tm
 }
 
 // SetStagingLimits configures the per-channel staged byte and operation caps.
@@ -339,9 +331,7 @@ func (tm *DefaultTransactionManager) CommitForConnection(connID string, channelI
 	}
 
 	var err error
-	if tm.atomicStorage != nil {
-		err = tm.executeAtomically(tx.operations)
-	} else if batcher, ok := executor.(txBatchExecutor); ok {
+	if batcher, ok := executor.(txBatchExecutor); ok {
 		err = batcher.ExecuteBatch(tx.operations)
 	} else {
 		err = tm.executeSequentially(tx.operations)
@@ -453,63 +443,6 @@ func (tm *DefaultTransactionManager) GetPendingOperationsForConnection(connID st
 	return operations, nil
 }
 
-// ExecuteAtomic executes operations atomically using the underlying storage
-func (tm *DefaultTransactionManager) ExecuteAtomic(channelID uint16, operations func() error) error {
-	if tm.atomicStorage == nil {
-		return operations()
-	}
-
-	return tm.atomicStorage.ExecuteAtomic(func(txnStorage interfaces.Storage) error {
-		return operations()
-	})
-}
-
-// txStagingExecutor is implemented by executors that can route a publish through
-// a transactional storage staging view.
-type txStagingExecutor interface {
-	ExecutePublishStaged(txnStore interfaces.Storage, exchange, routingKey string, message *protocol.Message) (deferred []func(bool), err error)
-}
-
-// executeAtomically executes all operations within a single all-or-nothing
-// transaction. Publishes are routed through the storage staging view so
-// their durable writes and ring inserts are committed atomically (bracketed by
-// WAL transaction-boundary markers); their consumer-visibility side effects are
-// deferred. On a successful commit, the deferred closures run with commit=true
-// (FrontierComplete(tag, true) makes each message visible). If any operation
-// fails, ExecuteAtomic rolls back the whole buffered unit and the deferred
-// closures run with commit=false (FrontierComplete(tag, false) releases each
-// reserved frontier slot so the tag is gap-skipped, never stranded); nothing
-// published in the transaction becomes durable or visible.
-//
-// Settlements (acks/nacks/rejects) are NOT applied inside the atomic
-// scope; an acknowledgement is never a durable record, so it lands nowhere in
-// the WAL unit; applying it against the LIVE broker inside the scope meant a
-// later op's failure left the settlement applied while the publishes aborted
-// (and txStagingStorage.DeleteMessage was dead code). Settlements are COLLECTED
-// during staging and applied AFTER the unit commits, in RabbitMQ's commit order:
-// publishes visible first (deferred(true)), then settlements in buffered
-// order. A crash between the WAL commit and the settlement application is
-// exactly as durable as any non-tx ack today (at-least-once redelivery).
-func (tm *DefaultTransactionManager) executeAtomically(operations []*interfaces.TransactionOperation) error {
-	var deferred []func(bool)
-	var settles []*interfaces.TransactionOperation
-
-	err := tm.atomicStorage.ExecuteAtomic(func(txnStorage interfaces.Storage) error {
-		return tm.executeStaged(txnStorage, operations, &deferred, &settles)
-	})
-	if err != nil {
-		for _, apply := range deferred {
-			apply(false)
-		}
-		return err // settlements never touched the broker
-	}
-
-	for _, apply := range deferred {
-		apply(true) // publishes visible first (publishes first)
-	}
-	return tm.applySettlements(settles)
-}
-
 // applySettlements applies the transaction's settlement operations against the
 // LIVE broker, in buffered order. Every op is attempted; the first error is
 // returned wrapped; the server treats it as a commit failure (channel closed;
@@ -529,50 +462,6 @@ func (tm *DefaultTransactionManager) applySettlements(settles []*interfaces.Tran
 		}
 		if err != nil {
 			return fmt.Errorf("transaction committed but settlement failed: %w", err)
-		}
-	}
-	return nil
-}
-
-// executeStaged runs the transaction's operations against the staging storage.
-// Publishes use the staged path (deferred visibility) when the executor
-// supports it; if not, they fall back to immediate execution. Settlements are
-// COLLECTED (never executed here: see executeAtomically's doc).
-func (tm *DefaultTransactionManager) executeStaged(txnStorage interfaces.Storage, operations []*interfaces.TransactionOperation, deferred *[]func(bool), settles *[]*interfaces.TransactionOperation) error {
-	stager, canStage := tm.executor.(txStagingExecutor)
-
-	for _, op := range operations {
-		switch op.Type {
-		case interfaces.OpPublish:
-			if canStage {
-				d, err := stager.ExecutePublishStaged(txnStorage, op.Exchange, op.RoutingKey, op.Message)
-				if err != nil {
-					if errors.Is(err, errTxStagingUnsupported) {
-						// Executor advertises no staging for this broker: fall
-						// back to immediate publish for the rest of this op.
-						canStage = false
-						if perr := tm.executePublishInline(op); perr != nil {
-							return perr
-						}
-						continue
-					}
-					if !errors.Is(err, broker.ErrNoRoute) {
-						return fmt.Errorf("failed to execute publish: %w", err)
-					}
-					continue
-				}
-				*deferred = append(*deferred, d...)
-				continue
-			}
-			if err := tm.executePublishInline(op); err != nil {
-				return err
-			}
-
-		case interfaces.OpAck, interfaces.OpNack, interfaces.OpReject:
-			*settles = append(*settles, op)
-
-		default:
-			return fmt.Errorf("unknown transaction operation type: %d", op.Type)
 		}
 	}
 	return nil
@@ -713,10 +602,6 @@ func (v *connTxView) GetPendingOperations(channelID uint16) ([]*interfaces.Trans
 
 func (v *connTxView) SetExecutor(executor interfaces.TransactionExecutor) {
 	v.tm.SetExecutor(executor)
-}
-
-func (v *connTxView) ExecuteAtomic(channelID uint16, operations func() error) error {
-	return v.tm.ExecuteAtomic(channelID, operations)
 }
 
 func (v *connTxView) GetTransactionStats() *interfaces.TransactionStats {

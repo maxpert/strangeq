@@ -47,42 +47,12 @@ type MetricsCollector interface {
 	// Server metrics
 	UpdateServerUptime(seconds float64)
 
-	// SetUnsafeRecoveryArtifacts pins, for the lifetime of the process, how
-	// many artifacts this broker DISCARDED at boot because --unsafe-recovery
-	// was set. Zero on a clean boot. It is a gauge rather than a counter
-	// deliberately: the fact an operator needs is "this process is running on
-	// data it could not fully recover", which is true for as long as the
-	// process lives, not an event that scrolls out of a log.
-	SetUnsafeRecoveryArtifacts(count int)
-
 	// Latency metrics
 	RecordPublishLatency(duration float64)
 	RecordDeliveryLatency(duration float64)
 
 	// Disk metrics
 	UpdateDiskMetrics(freeBytes, usedBytes float64)
-
-	// WAL metrics
-	UpdateWALSize(bytes float64)
-	RecordWALWrite()
-	RecordWALFsync(duration float64)
-	RecordWALWriteError()
-
-	// Segment metrics
-	UpdateSegmentMetrics(queueName string, count, sizeBytes float64)
-	DeleteSegmentMetrics(queueName string)
-	RecordSegmentCompaction()
-	RecordSegmentCompactionFailure()
-	RecordSegmentReadError()
-
-	// Hot-cache delivery-path metrics. These mirror
-	// storage.StorageMetrics so the collector stays assignable to it, and they
-	// are what make the cold-read fix provable: the delivery hot-hit ratio is
-	// hits / (hits + cold_reads), and preads per delivered message is
-	// preads / deliveries.
-	RecordHotCacheDeliveryHit(queue string)
-	RecordHotCacheDeliveryColdRead(queue string)
-	RecordHotCacheDeliveryPread(queue string, n int)
 
 	// Publisher-park metrics: one call per completed queue-depth
 	// reader park, so the pacing is visible rather than inferred.
@@ -102,16 +72,6 @@ type MetricsCollector interface {
 	RecordMessageDropped(queueName, reason string)
 
 	// --- Broker outage telemetry (bounded-label families) ---
-
-	// Recovery. outcome is one of the closed
-	// recoveryOutcome* values; stage one of the bounded recoveryStage* values.
-	RecordRecoveryFault(stage, outcome string)
-	RecordRecoveryDiscardedRecords(stage string, n int)
-	RecordRecoveryDuration(seconds float64)
-	SetRecoveryMessagesRecovered(n int)
-
-	// WAL file-count gauge.
-	UpdateWALFileCount(n int)
 
 	// Publish / back-pressure / delivery. Reasons/causes are
 	// closed enums (publishRefused*, deliveryRequeue*, deliveryDrop*,
@@ -191,29 +151,12 @@ func (s *Server) leaseMetrics() LeaseMetrics {
 	return lm
 }
 
-// WALBookkeepingStatsBinder is implemented by the production collector: the
-// server binds the storage tier's bookkeeping accessor at build time so the
-// amqp_wal_bookkeeping_* gauges are read at scrape time (never stale).
-// Diagnostic only; never gated.
-type WALBookkeepingStatsBinder interface {
-	BindWALBookkeepingStats(stats func() (inventoryRecords, indexCopies int, drained uint64))
-}
-
 // PublisherParkStatsBinder is implemented by the production collector: the
 // server binds its publisher-park accessor at build time so the
 // amqp_publisher_parked_* gauges are read at scrape time (never stale).
 // Diagnostic only; never gated.
 type PublisherParkStatsBinder interface {
 	BindPublisherParkStats(stats func() (count uint64, seconds float64, current int64))
-}
-
-// WALFullFlushSinkBinder is implemented by the production collector: the server
-// wires the storage tier's full-flush counter into the
-// amqp_wal_full_flush_total{site} metric at build time. GATED on the barrier
-// arm: it must stay 0 across the measured window.
-type WALFullFlushSinkBinder interface {
-	RecordWALFullFlush(site string)
-	InitWALFullFlushSites(sites []string)
 }
 
 // NoOpMetricsCollector is a metrics collector that does nothing
@@ -243,7 +186,6 @@ func (n *NoOpMetricsCollector) RecordTransactionStarted()                  {}
 func (n *NoOpMetricsCollector) RecordTransactionCommitted()                {}
 func (n *NoOpMetricsCollector) RecordTransactionRolledback()               {}
 func (n *NoOpMetricsCollector) UpdateServerUptime(seconds float64)         {}
-func (n *NoOpMetricsCollector) SetUnsafeRecoveryArtifacts(count int)       {}
 
 // Latency metrics
 func (n *NoOpMetricsCollector) RecordPublishLatency(duration float64)  {}
@@ -251,25 +193,6 @@ func (n *NoOpMetricsCollector) RecordDeliveryLatency(duration float64) {}
 
 // Disk metrics
 func (n *NoOpMetricsCollector) UpdateDiskMetrics(freeBytes, usedBytes float64) {}
-
-// WAL metrics
-func (n *NoOpMetricsCollector) UpdateWALSize(bytes float64)     {}
-func (n *NoOpMetricsCollector) RecordWALWrite()                 {}
-func (n *NoOpMetricsCollector) RecordWALFsync(duration float64) {}
-func (n *NoOpMetricsCollector) RecordWALWriteError()            {}
-
-// Segment metrics
-func (n *NoOpMetricsCollector) UpdateSegmentMetrics(queueName string, count, sizeBytes float64) {}
-func (n *NoOpMetricsCollector) DeleteSegmentMetrics(queueName string)                           {}
-func (n *NoOpMetricsCollector) RecordSegmentCompaction()                                        {}
-func (n *NoOpMetricsCollector) RecordSegmentCompactionFailure()                                 {}
-func (n *NoOpMetricsCollector) RecordSegmentReadError()                                         {}
-
-// Hot-cache delivery-path metrics
-func (n *NoOpMetricsCollector) RecordHotCacheDeliveryHit(queue string)      {}
-func (n *NoOpMetricsCollector) RecordHotCacheDeliveryColdRead(queue string) {}
-func (n *NoOpMetricsCollector) RecordHotCacheDeliveryPread(queue string, count int) {
-}
 
 // Publisher-park metrics
 func (n *NoOpMetricsCollector) RecordPublisherPark(seconds float64) {}
@@ -288,21 +211,16 @@ func (n *NoOpMetricsCollector) RecordChannelError(errorType string)           {}
 func (n *NoOpMetricsCollector) RecordMessageDropped(queueName, reason string) {}
 
 // Broker outage telemetry
-func (n *NoOpMetricsCollector) RecordRecoveryFault(stage, outcome string)            {}
-func (n *NoOpMetricsCollector) RecordRecoveryDiscardedRecords(stage string, cnt int) {}
-func (n *NoOpMetricsCollector) RecordRecoveryDuration(seconds float64)               {}
-func (n *NoOpMetricsCollector) SetRecoveryMessagesRecovered(count int)               {}
-func (n *NoOpMetricsCollector) UpdateWALFileCount(count int)                         {}
-func (n *NoOpMetricsCollector) RecordPublishRefused(reason string)                   {}
-func (n *NoOpMetricsCollector) RecordConsumerRegisterError()                         {}
-func (n *NoOpMetricsCollector) RecordDepthGateArmed()                                {}
-func (n *NoOpMetricsCollector) RecordDeliverySendError()                             {}
-func (n *NoOpMetricsCollector) RecordDeliveriesRequeued(reason string, cnt int)      {}
-func (n *NoOpMetricsCollector) RecordDeliveriesDropped(reason string, cnt int)       {}
-func (n *NoOpMetricsCollector) RecordReaderPaused()                                  {}
-func (n *NoOpMetricsCollector) RecordConnectionClosedByCause(cause string)           {}
-func (n *NoOpMetricsCollector) RecordShutdown(result string, seconds float64)        {}
-func (n *NoOpMetricsCollector) RecordShutdownConnectionForced()                      {}
-func (n *NoOpMetricsCollector) RecordStorageCloseError()                             {}
-func (n *NoOpMetricsCollector) RecordResourceAlarmTrip(resource string)              {}
-func (n *NoOpMetricsCollector) RecordPanic(component string)                         {}
+func (n *NoOpMetricsCollector) RecordPublishRefused(reason string)              {}
+func (n *NoOpMetricsCollector) RecordConsumerRegisterError()                    {}
+func (n *NoOpMetricsCollector) RecordDepthGateArmed()                           {}
+func (n *NoOpMetricsCollector) RecordDeliverySendError()                        {}
+func (n *NoOpMetricsCollector) RecordDeliveriesRequeued(reason string, cnt int) {}
+func (n *NoOpMetricsCollector) RecordDeliveriesDropped(reason string, cnt int)  {}
+func (n *NoOpMetricsCollector) RecordReaderPaused()                             {}
+func (n *NoOpMetricsCollector) RecordConnectionClosedByCause(cause string)      {}
+func (n *NoOpMetricsCollector) RecordShutdown(result string, seconds float64)   {}
+func (n *NoOpMetricsCollector) RecordShutdownConnectionForced()                 {}
+func (n *NoOpMetricsCollector) RecordStorageCloseError()                        {}
+func (n *NoOpMetricsCollector) RecordResourceAlarmTrip(resource string)         {}
+func (n *NoOpMetricsCollector) RecordPanic(component string)                    {}

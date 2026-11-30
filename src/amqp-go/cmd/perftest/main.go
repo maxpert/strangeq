@@ -405,21 +405,68 @@ func run(args []string) int {
 // bounded drain phase so the backlog that was in flight at the cutoff (broker
 // queue + amqp091-go client prefetch buffers) is consumed and counted, instead
 // of being frozen and miscounted as loss.
+type benchmarkStart struct {
+	ready sync.WaitGroup
+	start chan struct{}
+	once  sync.Once
+}
+
+func newBenchmarkStart(workers int) *benchmarkStart {
+	b := &benchmarkStart{start: make(chan struct{})}
+	b.ready.Add(workers)
+	return b
+}
+
+// readyAndWait reports that one worker finished setup, then holds successful
+// workers until every peer has either finished setup or failed.
+func (b *benchmarkStart) readyAndWait(ctx context.Context) bool {
+	if b == nil {
+		return ctx.Err() == nil
+	}
+	b.ready.Done()
+	select {
+	case <-b.start:
+		return ctx.Err() == nil
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (b *benchmarkStart) release() {
+	if b != nil {
+		b.once.Do(func() { close(b.start) })
+	}
+}
+
 func runBenchmark(runCtx context.Context, cfg benchConfig, st *stats) benchResult {
-	// pubCtx bounds the producers to the throughput window.
-	pubCtx, pubCancel := context.WithTimeout(runCtx, cfg.duration)
+	// The producer timer starts only after connection/channel/topology setup.
+	// Charging setup against short windows made benchmark results depend on
+	// embedded-broker Raft startup rather than publish throughput.
+	pubCtx, pubCancel := context.WithCancel(runCtx)
 	defer pubCancel()
 	// consumeCtx keeps consumers alive; it is cancelled only after the drain.
 	consumeCtx, consumeCancel := context.WithCancel(runCtx)
 	defer consumeCancel()
 
-	startTime := time.Now()
 	st.dlx = cfg.dlx
 	pl := cfg.plan()
 	var recon *reconciler
 	if cfg.dlx && cfg.runsProducers() && cfg.runsConsumers() {
 		recon = newReconciler(cfg.producers)
 	}
+
+	workerCount := 0
+	if cfg.runsProducers() {
+		workerCount += cfg.producers
+	}
+	if cfg.runsConsumers() {
+		workerCount += cfg.consumers
+		if cfg.dlx {
+			workerCount += cfg.nDLQConsumers()
+		}
+	}
+	start := newBenchmarkStart(workerCount)
+	defer start.release()
 
 	var producerWg, consumerWg sync.WaitGroup
 
@@ -428,7 +475,7 @@ func runBenchmark(runCtx context.Context, cfg benchConfig, st *stats) benchResul
 			producerWg.Add(1)
 			go func() {
 				defer producerWg.Done()
-				runProducer(pubCtx, cfg, pl, i, recon, st)
+				runProducer(pubCtx, cfg, pl, i, recon, st, start)
 			}()
 		}
 	}
@@ -442,7 +489,7 @@ func runBenchmark(runCtx context.Context, cfg benchConfig, st *stats) benchResul
 			consumerWg.Add(1)
 			go func() {
 				defer consumerWg.Done()
-				runConsumer(consumeCtx, cfg, pl, i, kind, recon, st)
+				runConsumer(consumeCtx, cfg, pl, i, kind, recon, st, start)
 			}()
 		}
 		if cfg.dlx {
@@ -450,14 +497,21 @@ func runBenchmark(runCtx context.Context, cfg benchConfig, st *stats) benchResul
 				consumerWg.Add(1)
 				go func() {
 					defer consumerWg.Done()
-					runConsumer(consumeCtx, cfg, pl, i, consDLQ, recon, st)
+					runConsumer(consumeCtx, cfg, pl, i, consDLQ, recon, st, start)
 				}()
 			}
 		}
 	}
 
-	// Per-second printer runs across the window and the drain phase, stopping
-	// when consumeCtx is cancelled below.
+	// Every worker has now either completed setup or reported failure. Start the
+	// measurement and timeout before releasing successful workers together.
+	start.ready.Wait()
+	startTime := time.Now()
+	windowTimer := time.AfterFunc(cfg.duration, pubCancel)
+	start.release()
+
+	// Per-second printer runs across the measured window and the drain phase,
+	// stopping when consumeCtx is cancelled below.
 	go printPerSecondStats(consumeCtx, st, nil)
 
 	// 1. Producers finish the throughput window. In confirm mode drainConfirms
@@ -468,6 +522,8 @@ func runBenchmark(runCtx context.Context, cfg benchConfig, st *stats) benchResul
 	} else {
 		<-pubCtx.Done()
 	}
+	windowTimer.Stop()
+	pubCancel()
 	windowElapsed := time.Since(startTime)
 
 	// 2. Snapshot consumer throughput before the (idle) drain phase, so the
@@ -715,7 +771,18 @@ func formatDuration(d time.Duration) string {
 
 // runProducer is producer idx: it publishes to queue idx % N (or to the fanout
 // exchange). recon, when non-nil, records every confirmed message id.
-func runProducer(ctx context.Context, cfg benchConfig, pl plan, idx int, recon *reconciler, st *stats) {
+func runProducer(ctx context.Context, cfg benchConfig, pl plan, idx int, recon *reconciler, st *stats, start *benchmarkStart) {
+	setupReported := start == nil
+	defer func() {
+		if !setupReported {
+			start.ready.Done()
+		}
+	}()
+	awaitStart := func() bool {
+		setupReported = true
+		return start.readyAndWait(ctx)
+	}
+
 	url, exchange, size := cfg.url, pl.exchange, cfg.size
 	useConfirm, confirmGrace, outstanding := cfg.confirm, cfg.confirmGrace, cfg.outstanding
 	maxMessages, rate := cfg.maxMessages, cfg.rate
@@ -841,6 +908,10 @@ func runProducer(ctx context.Context, cfg benchConfig, pl plan, idx int, recon *
 			}
 		}
 
+		if !awaitStart() {
+			drainConfirms()
+			return
+		}
 		pace := newPacer(rate)
 		for {
 			select {
@@ -905,6 +976,9 @@ func runProducer(ctx context.Context, cfg benchConfig, pl plan, idx int, recon *
 	}
 
 	// No-confirm path (simpler, higher throughput)
+	if !awaitStart() {
+		return
+	}
 	pace := newPacer(rate)
 	for {
 		select {
@@ -947,7 +1021,18 @@ const (
 )
 
 // runConsumer is consumer idx of its kind: it reads queue (or DLQ) idx % N.
-func runConsumer(ctx context.Context, cfg benchConfig, pl plan, idx int, kind consumerKind, recon *reconciler, st *stats) {
+func runConsumer(ctx context.Context, cfg benchConfig, pl plan, idx int, kind consumerKind, recon *reconciler, st *stats, start *benchmarkStart) {
+	setupReported := start == nil
+	defer func() {
+		if !setupReported {
+			start.ready.Done()
+		}
+	}()
+	awaitStart := func() bool {
+		setupReported = true
+		return start.readyAndWait(ctx)
+	}
+
 	conn, err := amqp.Dial(cfg.url)
 	if err != nil {
 		st.setupFailures.Add(1)
@@ -989,6 +1074,9 @@ func runConsumer(ctx context.Context, cfg benchConfig, pl plan, idx int, kind co
 	if err != nil {
 		st.setupFailures.Add(1)
 		log.Printf("consumer: consume failed: %v", err)
+		return
+	}
+	if !awaitStart() {
 		return
 	}
 
@@ -1141,7 +1229,7 @@ func runPrefillMode(runCtx context.Context, cfg benchConfig, st *stats) int {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			runProducer(runCtx, pcfg, pl, i, nil, st)
+			runProducer(runCtx, pcfg, pl, i, nil, st, nil)
 		}()
 	}
 	wg.Wait()
@@ -1161,7 +1249,7 @@ func runPrefillMode(runCtx context.Context, cfg benchConfig, st *stats) int {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			runConsumer(consumeCtx, cfg, pl, i, consSource, nil, st)
+			runConsumer(consumeCtx, cfg, pl, i, consSource, nil, st, nil)
 		}()
 	}
 	consumeTarget := cfg.prefill * pl.fanoutFactor()

@@ -4,9 +4,10 @@ StrangeQ uses RabbitMQ-style authorization: per-user, per-vhost permission tripl
 It works the same in standalone mode, on the single-node Raft journal and in a
 cluster.
 
-Authentication uses one backend, a JSON auth file with bcrypt password hashes
-(`security.authenticationbackend: file`, the default). Any other backend value
-fails at startup. The SASL mechanisms are `PLAIN` and `ANONYMOUS`.
+The `amqp-server` executable uses Raft for runtime credentials and permissions.
+On startup with an empty auth store, it can import a JSON auth file with bcrypt
+password hashes. An embedded server can also use a file authenticator directly.
+The SASL mechanisms are `PLAIN` and `ANONYMOUS`.
 
 ## Permission Model
 
@@ -49,7 +50,7 @@ Server-generated queue names use the `amq.gen.` prefix and are exempt from this 
 
 ## Auth File Format
 
-Authorization is configured via the auth file (JSON). Each user has
+The bootstrap auth file is JSON. Each user has
 `vhost_permissions` with a permission triple per vhost. Replace every
 `password_hash` placeholder below with a real bcrypt hash before use. The
 placeholders cannot authenticate. The [systemd guide](../deployment/systemd/README.md#4-install-configuration-and-auth-file)
@@ -158,10 +159,12 @@ AMQP_SECURITY_AUTHORIZATION_ENABLED=true \
   amqp-server --config config.yaml
 ```
 
-The file backend reads the auth file on startup. SIGHUP (or `systemctl reload
-amqp-server` for the shipped unit) reloads users for new AMQP connections.
-Existing AMQP connections keep their authenticated user snapshot. Reconnect those
-clients when changing their permissions. Configuration changes require a restart.
+After import, use the [management auth endpoints](MANAGEMENT.md#users-and-permissions)
+to change users and permissions in the Raft store. Deleting or disabling a user
+disconnects their MQTT clients. MQTT topic ACL changes apply to subsequent
+publishes and deliveries. In an embedded server using the file authenticator,
+the application can reload the file for new connections. Existing AMQP sessions
+in file-backed mode keep their authenticated user snapshot.
 
 ## Connection access control
 

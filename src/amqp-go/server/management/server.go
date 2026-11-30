@@ -141,11 +141,15 @@ func New(o Options) (*Server, error) {
 		mcfg:       mcfg,
 		log:        log,
 		sink:       sinkOrNoop(o.Metrics),
-		users:      loadUserSource(o.AuthFile),
+		users:      &userSource{path: o.AuthFile},
 		startTime:  time.Now(),
 		sseSem:     make(chan struct{}, defaultMaxSSEStreams),
 		shutdownCh: make(chan struct{}),
 	}
+	if store := s.authStore(); store != nil {
+		s.users.raft = store.Machine()
+	}
+	s.users.reload()
 	s.bcryptMatch = func(hash, password string) bool {
 		return bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) == nil
 	}
@@ -443,15 +447,19 @@ func (s *Server) Close() error {
 	return nil
 }
 
-// ReloadUsers re-reads auth.json and invalidates sessions for users that
-// changed or were removed. Wired to SIGHUP by cmd/amqp-server.
+// ReloadUsers re-reads an embedded server's auth file and invalidates
+// sessions for users whose records changed or were removed.
 func (s *Server) ReloadUsers() int {
-	changed := s.users.reload()
-	if len(changed) == 0 {
+	return s.InvalidateUserSessions(s.users.reload()...)
+}
+
+// InvalidateUserSessions expires local sessions for the affected usernames.
+func (s *Server) InvalidateUserSessions(usernames ...string) int {
+	if len(usernames) == 0 {
 		return 0
 	}
-	set := make(map[string]struct{}, len(changed))
-	for _, n := range changed {
+	set := make(map[string]struct{}, len(usernames))
+	for _, n := range usernames {
 		set[n] = struct{}{}
 	}
 	n := s.sessions.invalidateUsers(func(name string) bool {

@@ -378,43 +378,85 @@ func TestPollAssignmentPageOnALocalProcessNodeDeliversTheBorrowedPage(t *testing
 // error it can back off on rather than a silent unavailable.
 func TestPollAssignmentPageGroupWaiterCapReachesTheGatewayAsBusy(t *testing.T) {
 	c := pushCluster(t, 3)
-	leader := c.leader()
-	gateway := c.nodes[(leader+1)%3]
-	request, _ := openPushSession(t, c.nodes[leader], "poll-busy", 4)
-	group := c.nodes[leader].group(1)
-	ctx, cancel := context.WithCancel(t.Context())
-	parked := make(chan error, 256)
-	for range 256 {
-		go func() {
-			parked <- group.WaitApplied(ctx, func(clusterraft.Machine) (bool, error) { return false, nil })
-		}()
-	}
-	t.Cleanup(func() {
-		cancel()
-		for range 256 {
-			<-parked
-		}
-	})
+	request, _ := openPushSession(t, c.nodes[c.leader()], "poll-busy", 4)
 	require.Eventually(t, func() bool {
-		_, _, _, err := gateway.PollAssignmentPage(t.Context(), request)
-		return errors.Is(err, clusterraft.ErrBusy)
-	}, 10*time.Second, 50*time.Millisecond)
-	_, _, _, err := c.nodes[leader].PollAssignmentPage(t.Context(), request)
-	require.ErrorIs(t, err, clusterraft.ErrBusy, "the leader's own gateway sees the same refusal")
+		const waiterCount = 256
+		for leader, node := range c.nodes {
+			group := node.group(1)
+			if group == nil || group.Leader() != node.cfg.Peer.ID {
+				continue
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			entered := make(chan struct{}, waiterCount)
+			finished := make(chan struct{}, waiterCount)
+			defer func() {
+				cancel()
+				for range waiterCount {
+					<-finished
+				}
+			}()
+			for range waiterCount {
+				go func() {
+					registered := false
+					_ = group.WaitApplied(ctx, func(clusterraft.Machine) (bool, error) {
+						if !registered {
+							registered = true
+							entered <- struct{}{}
+						}
+						return false, nil
+					})
+					finished <- struct{}{}
+				}()
+			}
+			for range waiterCount {
+				select {
+				case <-entered:
+				case <-ctx.Done():
+					return false
+				}
+			}
+			_, _, _, localErr := node.PollAssignmentPage(ctx, request)
+			_, _, _, remoteErr := c.nodes[(leader+1)%3].PollAssignmentPage(ctx, request)
+			return errors.Is(localErr, clusterraft.ErrBusy) && errors.Is(remoteErr, clusterraft.ErrBusy)
+		}
+		return false
+	}, 15*time.Second, 50*time.Millisecond, "both gateways must observe the current leader's waiter cap")
 }
 
 func TestPollAssignmentPageCanceledPollReturnsTheContextError(t *testing.T) {
 	c := pushCluster(t, 3)
-	leader := c.leader()
-	request, _ := openPushSession(t, c.nodes[leader], "poll-cancel", 4)
-	for name, n := range map[string]*Node{"leader": c.nodes[leader], "follower": c.nodes[(leader+1)%3]} {
-		ctx, cancel := context.WithCancel(t.Context())
-		done := startPoll(ctx, n, request)
-		requirePollParked(t, done)
-		cancel()
-		got := awaitPoll(t, done, 500*time.Millisecond)
-		require.ErrorIs(t, got.err, context.Canceled, name)
-		require.Empty(t, got.items, name)
+	request, _ := openPushSession(t, c.nodes[c.leader()], "poll-cancel", 4)
+	for offset, name := range []string{"leader", "follower"} {
+		t.Run(name, func(t *testing.T) {
+			var got pollResult
+			require.Eventually(t, func() bool {
+				for leader, n := range c.nodes {
+					if group := n.group(1); group == nil || group.Leader() != n.cfg.Peer.ID {
+						continue
+					}
+					ctx, cancel := context.WithCancel(t.Context())
+					defer cancel()
+					done := startPoll(ctx, c.nodes[(leader+offset)%3], request)
+					select {
+					case got = <-done:
+						// Startup may transfer leadership between the call
+						// and admission. Exercise a poll that actually parks.
+						return !errors.Is(got.err, ErrUnavailable)
+					case <-time.After(150 * time.Millisecond):
+						cancel()
+						select {
+						case got = <-done:
+							return true
+						case <-time.After(500 * time.Millisecond):
+							return false
+						}
+					}
+				}
+				return false
+			}, 10*time.Second, 50*time.Millisecond)
+			require.ErrorIs(t, got.err, context.Canceled)
+			require.Empty(t, got.items)
+		})
 	}
 }
 

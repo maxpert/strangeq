@@ -7,13 +7,11 @@ import (
 	"testing"
 )
 
-// TestOverview_FieldsAndCoherence verifies the /api/overview fields and that its
-// object totals agree with the queue list.
-func TestOverview_FieldsAndCoherence(t *testing.T) {
+// TestOverview_FieldsAndIndependentCounts checks the Raft-backed overview.
+func TestOverview_FieldsAndIndependentCounts(t *testing.T) {
 	e := basicEnv(t, true, nil)
 
-	// Declare a known number of queues BEFORE the snapshot so coherence can be
-	// verified honestly: object_totals.queues must equal exactly these.
+	// Keep the topology fixed while reading overview and the queue list.
 	const declared = 3
 	for i := 0; i < declared; i++ {
 		rec := e.do(http.MethodPut, "/api/queues/%2F/"+fmt.Sprintf("coh-q%d", i), e.jsonBody(t, queueDeclareRequest{Exclusive: true, AutoDelete: true}), basicAuthHeader())
@@ -27,7 +25,7 @@ func TestOverview_FieldsAndCoherence(t *testing.T) {
 	for _, key := range []string{
 		"management_version", "product", "product_version", "amqp_go_version",
 		"platform", "erlang_version", "node", "uptime_seconds", "listeners",
-		"snapshot_coherent", "object_totals", "queue_totals", "alarms", "unsafe_recovery",
+		"snapshot_coherent", "object_totals", "queue_totals", "alarms",
 	} {
 		if _, ok := out[key]; !ok {
 			t.Fatalf("overview is missing %q: %s", key, truncate(rec.Body.String()))
@@ -46,11 +44,9 @@ func TestOverview_FieldsAndCoherence(t *testing.T) {
 	if v, present := totals["bindings"]; !present || v == nil {
 		t.Fatalf("object_totals.bindings must be a real count once the binding seam is wired, got %#v", v)
 	}
-	// The entity snapshot seam is built: the snapshot is coherent, and coherence must be verified
-	// honestly, object_totals.queues equals the queues declared at snapshot
-	// time, and agrees with the queue list.
-	if coherent, ok := out["snapshot_coherent"].(bool); !ok || !coherent {
-		t.Fatalf("snapshot_coherent must be true with the entity snapshot seam wired, got %#v", out["snapshot_coherent"])
+	// Raft-backed entity counts are read independently.
+	if coherent, ok := out["snapshot_coherent"].(bool); !ok || coherent {
+		t.Fatalf("snapshot_coherent must be false for Raft-backed counts, got %#v", out["snapshot_coherent"])
 	}
 	if got, ok := totals["queues"].(float64); !ok || int(got) != declared {
 		t.Fatalf("object_totals.queues = %#v, want %d declared queues", totals["queues"], declared)

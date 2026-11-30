@@ -75,9 +75,6 @@ func (n *nonScopingTM) GetPendingOperations(channelID uint16) ([]*interfaces.Tra
 	return n.inner.GetPendingOperations(channelID)
 }
 func (n *nonScopingTM) SetExecutor(e interfaces.TransactionExecutor) { n.inner.SetExecutor(e) }
-func (n *nonScopingTM) ExecuteAtomic(channelID uint16, ops func() error) error {
-	return n.inner.ExecuteAtomic(channelID, ops)
-}
 func (n *nonScopingTM) GetTransactionStats() *interfaces.TransactionStats {
 	return n.inner.GetTransactionStats()
 }

@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/internal/clusterraft"
 	"github.com/maxpert/amqp-go/internal/clusterwire"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -19,9 +20,8 @@ import (
 
 const peerActivationFile = "peer-activation-v2.msgp"
 
-// peerProtocolBase keeps this build's peer authentication scopes (166-171) clear of every earlier
-// build's (up to 165), so an older peer fails authentication instead of decoding frames it can't read.
-const peerProtocolBase = 166
+// peerProtocolBase excludes replicas that lack the current Raft commands.
+const peerProtocolBase = clusterwire.ProtocolVersionBase
 
 type peerTransport struct {
 	client     *clusterwire.Client
@@ -50,6 +50,7 @@ func OpenLocal(cfg Config) (*Node, error) {
 		name = smallBodyJournalIdentityFile
 	}
 	raw, err := os.ReadFile(filepath.Join(cfg.Directory, name))
+	reopened := err == nil
 	if err == nil {
 		var prior identity
 		if decodeWire(raw, &prior) != nil || !prior.Local || !clusterraft.ValidMemberID(prior.Peer.ID) || prior.Peer.Address != "" || prior.Cluster == "" || prior.Shards == 0 || prior.Shards > 1024 || len(prior.Seeds) != 1 || prior.Seeds[0] != prior.Peer || prior.Nonce != "" {
@@ -87,11 +88,13 @@ func OpenLocal(cfg Config) (*Node, error) {
 		return nil, err
 	}
 	intentPath := filepath.Join(cfg.Directory, peerActivationFile)
+	priorPeerActivation := false
 	if cfg.localPeerEndpointConfigured {
 		// The endpoint requires strict recovery even if activation is new.
 		cfg.ProcessDurability = false
 		intent, err := os.ReadFile(intentPath)
 		if err == nil {
+			priorPeerActivation = true
 			var want peerActivation
 			if decodeWire(intent, &want) != nil || want.Peer.ID != cfg.Peer.ID || !validAddress(want.Peer.Address) || want.Listen == "" {
 				return nil, errors.New("invalid persistent peer activation")
@@ -109,6 +112,12 @@ func OpenLocal(cfg Config) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
+	if reopened && !priorPeerActivation && cfg.RecoverStandaloneMessages {
+		if err := n.discardStandaloneTransientMessages(); err != nil {
+			_ = n.Close()
+			return nil, fmt.Errorf("recover standalone AMQP messages: %w", err)
+		}
+	}
 	if cfg.localPeerEndpointConfigured {
 		if err := n.ActivatePeers(activation); err != nil {
 			_ = n.Close()
@@ -116,6 +125,40 @@ func OpenLocal(cfg Config) (*Node, error) {
 		}
 	}
 	return n, nil
+}
+
+func (n *Node) discardStandaloneTransientMessages() error {
+	command, err := clusterqueue.EncodeCommand(clusterqueue.QueueCommand{Kind: clusterqueue.DiscardTransientMessages})
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(n.ctx, time.Minute)
+	defer cancel()
+	_, err = submitEachShard(ctx, n.cfg.Shards, func(ctx context.Context, shard uint64) ([]byte, error) {
+		group := n.group(shard)
+		if group == nil {
+			return nil, fmt.Errorf("shard %d is unavailable", shard)
+		}
+		ticker := time.NewTicker(40 * time.Millisecond)
+		defer ticker.Stop()
+		for group.Leader() != n.cfg.Peer.ID {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-ticker.C:
+			}
+		}
+		reply, err := group.Propose(ctx, command)
+		if err != nil {
+			return nil, err
+		}
+		result, err := clusterqueue.DecodeResponse(reply)
+		if err != nil {
+			return nil, err
+		}
+		return nil, result.Err()
+	})
+	return err
 }
 
 func requireNoPeerActivation(path string) error {
@@ -147,16 +190,16 @@ func peerWireConfig(cfg Config) clusterwire.Config {
 		MaxBodyBytes:       maxWireBytes,
 	}
 	if cfg.ExperimentalAckAndClaim {
-		w.ProtocolVersion = peerProtocolBase + ackAndClaimPeerProtocol
+		w.ProtocolVersion = clusterwire.ProtocolVersionAckAndClaim
 	}
 	if cfg.ExperimentalAssignments {
-		w.ProtocolVersion = peerProtocolBase + assignmentPeerProtocol
+		w.ProtocolVersion = clusterwire.ProtocolVersionAssignments
 	}
 	if cfg.ExperimentalJournalBodyCompression {
-		w.ProtocolVersion = peerProtocolBase + compressedBodyPeerProtocol
+		w.ProtocolVersion = clusterwire.ProtocolVersionCompressedBodies
 	}
 	if cfg.ExperimentalJournalSmallBodyCompression {
-		w.ProtocolVersion = peerProtocolBase + smallCompressedBodyPeerProtocol
+		w.ProtocolVersion = clusterwire.ProtocolVersionSmallCompressedBodies
 	}
 	return w
 }
@@ -214,6 +257,9 @@ func (n *Node) ActivatePeers(options Config) error {
 		options.MaxProtocolVersion = n.cfg.MaxProtocolVersion
 	}
 	wcfg := peerWireConfig(options)
+	if err := clusterwire.ValidateRaftProtocolBounds(wcfg.ProtocolVersion, wcfg.MinProtocolVersion, wcfg.MaxProtocolVersion); err != nil {
+		return err
+	}
 	client, err := clusterwire.NewClient(wcfg)
 	if err != nil {
 		return err
@@ -359,6 +405,12 @@ func (h *activationHandler) PeerStatus(ctx context.Context) ([]byte, error) {
 		return nil, ErrUnavailable
 	}
 	return h.node.PeerStatus(ctx)
+}
+func (h *activationHandler) ReceiveMQTTLive(ctx context.Context, b []byte) ([]byte, error) {
+	if !h.transport.ready.Load() {
+		return nil, ErrUnavailable
+	}
+	return h.node.ReceiveMQTTLive(ctx, b)
 }
 
 // LocalGroupStatuses reports actual applied Raft membership, including the

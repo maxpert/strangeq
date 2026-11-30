@@ -771,11 +771,8 @@ type Exchange struct {
 	Internal   bool
 	Arguments  map[string]interface{}
 	Mutex      sync.RWMutex
-	// There is no Bindings field. Bindings live in the metadata store and are
-	// read from there by the routing path on every publish; see
-	// protocol/durability.go's DurableEntityMetadata for the mechanism. Old
-	// on-disk exchange records carrying a `Bindings` key still decode: cbor's
-	// default DecOptions ignore unknown fields.
+	// There is no Bindings field. The unified Raft exchange state stores
+	// bindings separately from the exchange definition.
 }
 
 // Copy returns a copy of the Exchange without the mutex.

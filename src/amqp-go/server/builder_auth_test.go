@@ -1,10 +1,12 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/maxpert/amqp-go/auth"
 	"github.com/maxpert/amqp-go/config"
@@ -71,6 +73,7 @@ func TestBuilderAuth_AuthenticatorSetInServer(t *testing.T) {
 
 	srv, err := NewServerBuilder().WithConfig(cfg).WithFileAuthentication(authPath).Build()
 	require.NoError(t, err)
+	closeBuiltTestServer(t, srv)
 	assert.NotNil(t, srv.Authenticator, "Authenticator must be set when auth is enabled")
 	assert.NotNil(t, srv.MechanismRegistry, "MechanismRegistry must be set when auth is enabled")
 	assert.True(t, srv.Config.Security.AuthenticationEnabled,
@@ -92,6 +95,7 @@ func TestBuilderAuth_NoAuthWhenDisabled(t *testing.T) {
 
 	srv, err := NewServerBuilder().WithConfig(cfg).Build()
 	require.NoError(t, err)
+	closeBuiltTestServer(t, srv)
 	assert.Nil(t, srv.Authenticator, "Authenticator should be nil when auth is disabled")
 }
 
@@ -106,6 +110,7 @@ func TestBuilderAuth_WithAuthenticatorImpliesEnabled(t *testing.T) {
 
 	srv, err := NewServerBuilder().WithConfig(cfg).WithAuthenticator(authenticator).Build()
 	require.NoError(t, err)
+	closeBuiltTestServer(t, srv)
 	assert.True(t, srv.Config.Security.AuthenticationEnabled,
 		"WithAuthenticator must set AuthenticationEnabled=true")
 	assert.NotNil(t, srv.Authenticator)
@@ -118,6 +123,7 @@ func TestBuilderAuth_DefaultMechanismsPlainOnly(t *testing.T) {
 
 	srv, err := NewServerBuilder().WithConfig(cfg).WithFileAuthentication(authPath).Build()
 	require.NoError(t, err)
+	closeBuiltTestServer(t, srv)
 
 	_, err = srv.MechanismRegistry.Get("PLAIN")
 	assert.NoError(t, err, "PLAIN must be registered by default")
@@ -134,6 +140,7 @@ func TestBuilderAuth_AnonymousOptInViaConfig(t *testing.T) {
 
 	srv, err := NewServerBuilder().WithConfig(cfg).WithFileAuthentication(authPath).Build()
 	require.NoError(t, err)
+	closeBuiltTestServer(t, srv)
 
 	_, err = srv.MechanismRegistry.Get("ANONYMOUS")
 	assert.NoError(t, err, "ANONYMOUS must be registered when listed in AuthMechanisms")
@@ -143,6 +150,7 @@ func TestBuilderAuth_SetMetricsCalled(t *testing.T) {
 	cfg := newAuthTestConfig(t)
 	srv, err := NewServerBuilder().WithConfig(cfg).Build()
 	require.NoError(t, err)
+	closeBuiltTestServer(t, srv)
 	assert.NotNil(t, srv)
 }
 
@@ -153,6 +161,7 @@ func TestBuilderAuth_WrongPasswordFails(t *testing.T) {
 
 	srv, err := NewServerBuilder().WithConfig(cfg).WithFileAuthentication(authPath).Build()
 	require.NoError(t, err)
+	closeBuiltTestServer(t, srv)
 
 	startOK := &protocol.ConnectionStartOKMethod{
 		Mechanism: "PLAIN",
@@ -173,6 +182,7 @@ func TestBuilderAuth_CorrectPasswordSucceeds(t *testing.T) {
 
 	srv, err := NewServerBuilder().WithConfig(cfg).WithFileAuthentication(authPath).Build()
 	require.NoError(t, err)
+	closeBuiltTestServer(t, srv)
 
 	startOK := &protocol.ConnectionStartOKMethod{
 		Mechanism: "PLAIN",
@@ -197,6 +207,7 @@ func TestBuilderAuth_FailClosedWhenEnabledButNoAuthenticator(t *testing.T) {
 	if err != nil {
 		return
 	}
+	closeBuiltTestServer(t, srv)
 
 	startOK := &protocol.ConnectionStartOKMethod{
 		Mechanism: "PLAIN",
@@ -207,4 +218,13 @@ func TestBuilderAuth_FailClosedWhenEnabledButNoAuthenticator(t *testing.T) {
 	conn := newLoopbackPipeConn(t)
 	err = srv.handleConnectionStartOK(conn, payload)
 	assert.Error(t, err, "when auth enabled but no authenticator, must fail-closed (not fall through to guest)")
+}
+
+func closeBuiltTestServer(t *testing.T, srv *Server) {
+	t.Helper()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		require.NoError(t, srv.Shutdown(ctx))
+	})
 }

@@ -140,9 +140,12 @@ func TestDeadLetterLivenessFollowsReplies(t *testing.T) {
 	l.observe("q", reply(1, clusterDeadLetterLiveDepth, 1))
 	require.False(t, l.live("q", time.Now()), "one past the bound is a parking lot")
 
+	observed := time.Now()
 	l.observe("q", reply(2, 0, 0))
+	require.True(t, l.live("q", observed.Add(clusterDeadLetterDeadline+clusterDeadLetterMaxBackoff)),
+		"a live reply spans a legal worker round and its maximum backoff")
 	l.observe("q", clusterqueue.QueueResponse{})
-	require.False(t, l.live("q", time.Now()), "a reply without consumers ends it")
+	require.False(t, l.live("q", time.Now()), "a reply without consumers revokes the hint immediately")
 
 	l.observe("q", reply(1, 0, 0))
 	require.False(t, l.live("other", time.Now()), "liveness is per queue")

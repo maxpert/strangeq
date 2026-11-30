@@ -326,10 +326,9 @@ func (s *Server) writePublishError(w http.ResponseWriter, r *http.Request, name 
 // app_id, cluster_id. A field absent from the map is left untouched.
 //
 // delivery_mode drives the broker's durability decision exactly as it does on
-// the AMQP basic.publish path: the storage layer keys persistence on
-// Message.DeliveryMode == 2 (storage.StorageEngine.StoreMessage), and this
-// handler publishes through the same broker path, so a `delivery_mode: 2`
-// publish is stored in the WAL and survives a restart.
+// the AMQP basic.publish path. This handler publishes through the same broker
+// path, so a `delivery_mode: 2` publish is committed durably before success is
+// reported.
 //
 // The `headers` field is the ONLY source of Message.Headers: the raw properties
 // map is never copied into headers.

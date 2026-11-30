@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maxpert/amqp-go/interfaces"
 	"github.com/maxpert/amqp-go/internal/clustermqtt"
 	"github.com/stretchr/testify/require"
 )
@@ -18,23 +19,115 @@ type directSubmitter struct {
 	machine *clustermqtt.Machine
 }
 
+type expiryCountingSubmitter struct {
+	mu      sync.Mutex
+	machine *clustermqtt.Machine
+	count   int
+}
+
+type barrierCatchupSubmitter struct {
+	leader   *clustermqtt.Machine
+	follower *clustermqtt.Machine
+}
+
+type aheadBarrierSubmitter struct{}
+
+func (aheadBarrierSubmitter) SubmitMQTT(_ context.Context, _ []byte) ([]byte, error) {
+	return clustermqtt.EncodeReply(clustermqtt.Reply{Epoch: 1}), nil
+}
+
+type failSecondWillCompletionSubmitter struct {
+	machine     *clustermqtt.Machine
+	completions int
+}
+
+type failOnceWillBridge struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (b *failOnceWillBridge) PublishMQTT(string, []byte, uint8, bool) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.calls++
+	if b.calls == 1 {
+		return errors.New("transient bridge failure")
+	}
+	return nil
+}
+
+func (s *failSecondWillCompletionSubmitter) SubmitMQTT(_ context.Context, raw []byte) ([]byte, error) {
+	cmd, err := clustermqtt.DecodeCommand(raw)
+	if err != nil {
+		return nil, err
+	}
+	if cmd.Op == clustermqtt.OpDisconnectSession && cmd.DisconnectSession.ClearWill {
+		s.completions++
+		if s.completions == 2 {
+			return nil, errors.New("injected completion failure")
+		}
+	}
+	return s.machine.Apply(raw), nil
+}
+
+func (s *barrierCatchupSubmitter) SubmitMQTT(_ context.Context, raw []byte) ([]byte, error) {
+	cmd, err := clustermqtt.DecodeCommand(raw)
+	if err != nil {
+		return nil, err
+	}
+	reply := s.leader.Apply(raw)
+	if cmd.Op == clustermqtt.OpRecoveryFence {
+		snapshot, err := s.leader.Snapshot()
+		if err != nil {
+			return nil, err
+		}
+		if err := s.follower.Restore(snapshot); err != nil {
+			return nil, err
+		}
+	}
+	return reply, nil
+}
+
 func (d *directSubmitter) SubmitMQTT(_ context.Context, cmd []byte) ([]byte, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.machine.Apply(cmd), nil
 }
 
+func (s *expiryCountingSubmitter) SubmitMQTT(_ context.Context, command []byte) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.count++
+	return s.machine.Apply(command), nil
+}
+
+func (s *expiryCountingSubmitter) Count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.count
+}
+
 // memOfflineStore is an in-memory OfflineQueueStore test double modeling clusterqueue semantics.
 type memOfflineStore struct {
-	mu     sync.Mutex
-	queues map[string][]OfflineMessage
-	args   map[string]map[string]any
+	mu       sync.Mutex
+	queues   map[string][]OfflineMessage
+	args     map[string]map[string]any
+	nextID   uint64
+	inflight map[uint64]struct {
+		queue string
+		msg   OfflineMessage
+	}
+	beforeDelete func(string)
 }
 
 func newMemOfflineStore() *memOfflineStore {
 	return &memOfflineStore{
 		queues: make(map[string][]OfflineMessage),
 		args:   make(map[string]map[string]any),
+		inflight: make(map[uint64]struct {
+			queue string
+			msg   OfflineMessage
+		}),
 	}
 }
 
@@ -53,6 +146,9 @@ func (m *memOfflineStore) EnsureQueue(_ context.Context, queueName string, args 
 }
 
 func (m *memOfflineStore) DeleteQueue(_ context.Context, queueName string) error {
+	if m.beforeDelete != nil {
+		m.beforeDelete(queueName)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.queues, queueName)
@@ -81,7 +177,35 @@ func (m *memOfflineStore) Drain(_ context.Context, queueName string, maxCount in
 	out := make([]OfflineMessage, n)
 	copy(out, q[:n])
 	m.queues[queueName] = q[n:]
+	for i := range out {
+		m.nextID++
+		out[i].DeliveryID = m.nextID
+		m.inflight[m.nextID] = struct {
+			queue string
+			msg   OfflineMessage
+		}{queueName, out[i]}
+	}
 	return out, nil
+}
+
+func (m *memOfflineStore) Ack(_ context.Context, _ string, deliveryID uint64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.inflight, deliveryID)
+	return nil
+}
+
+func (m *memOfflineStore) Requeue(_ context.Context, _ string, deliveryID uint64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delivery, ok := m.inflight[deliveryID]
+	if !ok {
+		return nil
+	}
+	delete(m.inflight, deliveryID)
+	delivery.msg.DeliveryID = 0
+	m.queues[delivery.queue] = append([]OfflineMessage{delivery.msg}, m.queues[delivery.queue]...)
+	return nil
 }
 
 func newTestClusterStore(t testing.TB, nodeID uint64, machine *clustermqtt.Machine, offline OfflineQueueStore) *ClusterSessionStore {
@@ -123,10 +247,11 @@ func TestClusterStoreSessionTakeoverAndOfflineQueue(t *testing.T) {
 	require.False(t, res1.SessionPresent)
 	require.Equal(t, uint64(0), res1.PrevOwnerNodeID)
 
-	// Verify offline queue was created with x-expires and x-message-ttl.
-	qName := OfflineSessionQueueName("sensor-42")
+	// The expiry sweep removes session queues relative to disconnect time;
+	// x-expires would incorrectly run while the client is connected.
+	qName := OfflineSessionQueueNameForGeneration("sensor-42", res1.QueueGeneration)
 	require.Contains(t, offline.args, qName)
-	require.Equal(t, int64(60_000), offline.args[qName]["x-expires"])
+	require.NotContains(t, offline.args[qName], "x-expires")
 	require.Equal(t, int64(300_000), offline.args[qName]["x-message-ttl"])
 
 	// Save subscription and QoS 2 inbound PID.
@@ -143,9 +268,9 @@ func TestClusterStoreSessionTakeoverAndOfflineQueue(t *testing.T) {
 	require.False(t, fenced)
 
 	// Enqueue offline messages: QoS 0 ignored, QoS 1 & 2 persisted.
-	require.NoError(t, store1.EnqueueOffline(ctx, "sensor-42", OfflineMessage{Topic: "t", Payload: []byte("q0"), QoS: 0}))
-	require.NoError(t, store1.EnqueueOffline(ctx, "sensor-42", OfflineMessage{Topic: "t", Payload: []byte("q1"), QoS: 1}))
-	require.NoError(t, store1.EnqueueOffline(ctx, "sensor-42", OfflineMessage{Topic: "t", Payload: []byte("q2"), QoS: 2}))
+	require.NoError(t, store1.EnqueueOffline(ctx, "sensor-42", res1.QueueGeneration, OfflineMessage{Topic: "t", Payload: []byte("q0"), QoS: 0}))
+	require.NoError(t, store1.EnqueueOffline(ctx, "sensor-42", res1.QueueGeneration, OfflineMessage{Topic: "t", Payload: []byte("q1"), QoS: 1}))
+	require.NoError(t, store1.EnqueueOffline(ctx, "sensor-42", res1.QueueGeneration, OfflineMessage{Topic: "t", Payload: []byte("q2"), QoS: 2}))
 
 	// Node 2 takes over the session without Node 1 having disconnected yet.
 	res2, err := store2.ClaimSession(ctx, ClaimSessionRequest{
@@ -160,6 +285,7 @@ func TestClusterStoreSessionTakeoverAndOfflineQueue(t *testing.T) {
 	require.Equal(t, uint64(1), res2.PrevEpoch)
 	require.True(t, res2.PrevConnected)
 	require.True(t, res2.SessionPresent)
+	require.Equal(t, res1.QueueGeneration, res2.QueueGeneration)
 	require.Contains(t, res2.Subscriptions, "factory/+/alerts")
 	require.Contains(t, res2.QoS2InboundPIDs, uint16(17))
 
@@ -173,7 +299,7 @@ func TestClusterStoreSessionTakeoverAndOfflineQueue(t *testing.T) {
 	require.True(t, fenced)
 
 	// Node 2 drains the 2 durable offline messages in FIFO order.
-	drained, err := store2.DrainOffline(ctx, "sensor-42", 10)
+	drained, err := store2.DrainOffline(ctx, "sensor-42", res2.QueueGeneration, 10)
 	require.NoError(t, err)
 	require.Len(t, drained, 2)
 	require.Equal(t, []byte("q1"), drained[0].Payload)
@@ -188,34 +314,6 @@ func TestClusterStoreSessionTakeoverAndOfflineQueue(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, res3.SessionPresent)
 	require.NotContains(t, offline.queues, qName)
-}
-
-func TestClusterStoreSharedSubscriptionQueues(t *testing.T) {
-	machine := clustermqtt.NewMachine(nil)
-	offline := newMemOfflineStore()
-	store := newTestClusterStore(t, 1, machine, offline)
-
-	ctx := context.Background()
-	require.NoError(t, store.EnqueueShared(ctx, "workers", "jobs/#", OfflineMessage{
-		Topic:   "jobs/resize",
-		Payload: []byte("img-1"),
-		QoS:     1,
-	}))
-	require.NoError(t, store.EnqueueShared(ctx, "workers", "jobs/#", OfflineMessage{
-		Topic:   "jobs/resize",
-		Payload: []byte("img-2"),
-		QoS:     1,
-	}))
-
-	batch, err := store.DrainShared(ctx, "workers", "jobs/#", 1)
-	require.NoError(t, err)
-	require.Len(t, batch, 1)
-	require.Equal(t, []byte("img-1"), batch[0].Payload)
-
-	batch, err = store.DrainShared(ctx, "workers", "jobs/#", 5)
-	require.NoError(t, err)
-	require.Len(t, batch, 1)
-	require.Equal(t, []byte("img-2"), batch[0].Payload)
 }
 
 func TestClusterStoreRetainedTrieSyncAndRestore(t *testing.T) {
@@ -279,6 +377,552 @@ func TestClusterStoreRetainedTrieSyncAndRestore(t *testing.T) {
 	got, ok := replicaStore.GetRetained("sensors/floor2/temp", 50_000)
 	require.True(t, ok)
 	require.Equal(t, []byte("23.0"), got.Payload)
+}
+
+func TestClusterStoreExpiryDeletesDurableOfflineQueue(t *testing.T) {
+	machine := clustermqtt.NewMachine(nil)
+	offline := newMemOfflineStore()
+	store := newTestClusterStore(t, 1, machine, offline)
+	ctx := context.Background()
+	claim, err := store.ClaimSession(ctx, ClaimSessionRequest{
+		ClientID: "expires", SessionExpiryNS: 10, NowUnixNS: 100,
+	})
+	require.NoError(t, err)
+	qName := OfflineSessionQueueNameForGeneration("expires", claim.QueueGeneration)
+	_, ok := offline.queues[qName]
+	require.True(t, ok)
+	_, err = store.Disconnect(ctx, DisconnectRequest{ClientID: "expires", Epoch: claim.Epoch, NowUnixNS: 200})
+	require.NoError(t, err)
+	expired, _, err := store.Expire(ctx, 210)
+	require.NoError(t, err)
+	require.Equal(t, uint32(1), expired)
+	_, ok = offline.queues[qName]
+	require.False(t, ok)
+}
+
+func TestClusterStoreExpireDueSkipsIdleConsensusAndKeepsManualSemantics(t *testing.T) {
+	machine := clustermqtt.NewMachine(nil)
+	submitter := &expiryCountingSubmitter{machine: machine}
+	offline := newMemOfflineStore()
+	store, err := NewClusterSessionStore(ClusterStoreConfig{
+		NodeID:        1,
+		Machine:       machine,
+		Submitter:     submitter,
+		OfflineQueues: offline,
+		Now:           func() time.Time { return time.Unix(0, 1_000) },
+	})
+	require.NoError(t, err)
+	ctx := context.Background()
+
+	// With no configured deadline, the periodic operation is entirely local.
+	expiredSessions, expiredRetained, err := store.ExpireDue(ctx, 100)
+	require.NoError(t, err)
+	require.Zero(t, expiredSessions)
+	require.Zero(t, expiredRetained)
+	require.Zero(t, submitter.Count())
+
+	claim, err := store.ClaimSession(ctx, ClaimSessionRequest{
+		ClientID: "due", SessionExpiryNS: 10, NowUnixNS: 100,
+	})
+	require.NoError(t, err)
+	_, err = store.Disconnect(ctx, DisconnectRequest{ClientID: "due", Epoch: claim.Epoch, NowUnixNS: 200})
+	require.NoError(t, err)
+	require.Equal(t, 2, submitter.Count())
+
+	queue := OfflineSessionQueueNameForGeneration("due", claim.QueueGeneration)
+	_, ok := offline.queues[queue]
+	require.True(t, ok)
+
+	_, _, err = store.ExpireDue(ctx, 209)
+	require.NoError(t, err)
+	require.Equal(t, 2, submitter.Count(), "future deadline must not propose an expiry command")
+
+	expiredSessions, expiredRetained, err = store.ExpireDue(ctx, 210)
+	require.NoError(t, err)
+	require.Equal(t, uint32(1), expiredSessions)
+	require.Zero(t, expiredRetained)
+	require.Equal(t, 3, submitter.Count())
+	_, ok = offline.queues[queue]
+	require.False(t, ok, "due periodic expiry must retain offline queue cleanup")
+
+	_, _, err = store.ExpireDue(ctx, 220)
+	require.NoError(t, err)
+	require.Equal(t, 3, submitter.Count(), "idle sweep after cleanup must remain local")
+
+	// Explicit/manual expiry remains unconditional even with no deadline.
+	_, _, err = store.Expire(ctx, 220)
+	require.NoError(t, err)
+	require.Equal(t, 4, submitter.Count())
+}
+
+func TestClusterStoreStaleExpiryDeletionCannotDeleteReplacementQueue(t *testing.T) {
+	machine := clustermqtt.NewMachine(nil)
+	offline := newMemOfflineStore()
+	store := newTestClusterStore(t, 1, machine, offline)
+	ctx := context.Background()
+
+	old, err := store.ClaimSession(ctx, ClaimSessionRequest{
+		ClientID: "replaced", SessionExpiryNS: 10, NowUnixNS: 100,
+	})
+	require.NoError(t, err)
+	_, err = store.Disconnect(ctx, DisconnectRequest{ClientID: "replaced", Epoch: old.Epoch, NowUnixNS: 200})
+	require.NoError(t, err)
+
+	oldQueue := OfflineSessionQueueNameForGeneration("replaced", old.QueueGeneration)
+	deleteStarted := make(chan struct{})
+	allowDelete := make(chan struct{})
+	var started sync.Once
+	offline.beforeDelete = func(queueName string) {
+		if queueName != oldQueue {
+			return
+		}
+		started.Do(func() { close(deleteStarted) })
+		<-allowDelete
+	}
+
+	expireDone := make(chan error, 1)
+	go func() {
+		_, _, err := store.Expire(ctx, 210)
+		expireDone <- err
+	}()
+	<-deleteStarted
+
+	replacement, err := store.ClaimSession(ctx, ClaimSessionRequest{
+		ClientID: "replaced", SessionExpiryNS: 10, NowUnixNS: 220,
+	})
+	require.NoError(t, err)
+	require.Greater(t, replacement.Epoch, old.Epoch)
+	require.Greater(t, replacement.QueueGeneration, old.QueueGeneration)
+	require.NoError(t, store.EnqueueOffline(ctx, "replaced", replacement.QueueGeneration, OfflineMessage{
+		Topic: "alerts/one", Payload: []byte("replacement"), QoS: 1,
+	}))
+
+	close(allowDelete)
+	require.NoError(t, <-expireDone)
+	drained, err := store.DrainOffline(ctx, "replaced", replacement.QueueGeneration, 10)
+	require.NoError(t, err)
+	require.Len(t, drained, 1)
+	require.Equal(t, []byte("replacement"), drained[0].Payload)
+}
+
+func TestClusterStoreRecoverOwnedSessionsAfterProcessRestart(t *testing.T) {
+	machine := clustermqtt.NewMachine(nil)
+	offline := newMemOfflineStore()
+	before := newTestClusterStore(t, 7, machine, offline)
+	ctx := context.Background()
+	claim, err := before.ClaimSession(ctx, ClaimSessionRequest{
+		ClientID: "crashed", SessionExpiryNS: clustermqtt.SessionNeverExpires, NowUnixNS: 100,
+	})
+	require.NoError(t, err)
+	fenced, err := before.SaveSubscription(ctx, "crashed", claim.Epoch, clustermqtt.SubscriptionRecord{
+		Filter: "jobs/#", QoS: 1,
+	}, 110)
+	require.NoError(t, err)
+	require.False(t, fenced)
+	require.Empty(t, before.MatchOffline("jobs/one", 120, nil))
+	require.Empty(t, before.MatchOffline("jobs/one", 120, map[uint64]bool{7: true}))
+	require.Equal(t, []OfflineTarget{{ClientID: "crashed", QueueGeneration: claim.QueueGeneration, QoS: 1}}, before.MatchOffline("jobs/one", 120, map[uint64]bool{}))
+
+	after := newTestClusterStore(t, 7, machine, offline)
+	recovered, err := after.RecoverOwnedSessions(ctx, 200)
+	require.NoError(t, err)
+	require.Empty(t, recovered.Wills)
+	session, ok := machine.Session("crashed")
+	require.True(t, ok)
+	require.False(t, session.Connected)
+	require.Equal(t, []OfflineTarget{{ClientID: "crashed", QueueGeneration: claim.QueueGeneration, QoS: 1}}, after.MatchOffline("jobs/one", 201, nil))
+}
+
+func TestRecoverOwnedSessionsWaitsForLocalCommittedCatchUp(t *testing.T) {
+	leader := clustermqtt.NewMachine(nil)
+	seed := newTestClusterStore(t, 7, leader, nil)
+	claim, err := seed.ClaimSession(context.Background(), ClaimSessionRequest{
+		ClientID: "latest-on-leader", CleanSession: true,
+		Will:      &clustermqtt.WillRecord{Topic: "status/latest", Payload: []byte("offline")},
+		NowUnixNS: 100,
+	})
+	require.NoError(t, err)
+
+	follower := clustermqtt.NewMachine(nil) // Deliberately starts behind.
+	store, err := NewClusterSessionStore(ClusterStoreConfig{
+		NodeID: 7, Machine: follower,
+		Submitter: &barrierCatchupSubmitter{leader: leader, follower: follower},
+	})
+	require.NoError(t, err)
+	pending, err := store.RecoverOwnedSessions(context.Background(), 200)
+	require.NoError(t, err)
+	require.Len(t, pending.Wills, 1)
+	require.Equal(t, "latest-on-leader", pending.Wills[0].ClientID)
+	require.Equal(t, claim.Epoch, pending.Wills[0].Epoch)
+	session, ok := leader.Session("latest-on-leader")
+	require.True(t, ok)
+	require.False(t, session.Connected)
+}
+
+func TestRecoverStoredWillsFailsBeforeListenWhenLocalReplicaCannotCatchUp(t *testing.T) {
+	store, err := NewClusterSessionStore(ClusterStoreConfig{
+		NodeID: 1, Machine: clustermqtt.NewMachine(nil), Submitter: aheadBarrierSubmitter{},
+	})
+	require.NoError(t, err)
+	server := NewServer(Config{Address: "127.0.0.1:0", PersistentStore: store})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	err = server.RecoverStoredWills(ctx)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Nil(t, server.Addr(), "startup must not listen after recovery catch-up fails")
+}
+
+type recordingWillAuthenticator struct {
+	username string
+	clientID string
+	topic    string
+	allow    bool
+}
+
+func (a *recordingWillAuthenticator) Authenticate(_, _ string) (*interfaces.User, error) {
+	return &interfaces.User{}, nil
+}
+
+func (a *recordingWillAuthenticator) AuthorizeMQTT(username, clientID, action, topic string, _ uint8, _ bool) bool {
+	if action == "publish" {
+		a.username, a.clientID, a.topic = username, clientID, topic
+	}
+	return a.allow
+}
+
+func TestRecoveredWillIsDurableUntilPublishedAndUsesOriginalACLIdentity(t *testing.T) {
+	machine := clustermqtt.NewMachine(nil)
+	store := newTestClusterStore(t, 7, machine, newMemOfflineStore())
+	ctx := context.Background()
+	claim, err := store.ClaimSession(ctx, ClaimSessionRequest{
+		ClientID: "crashed-with-will", CleanSession: true, NowUnixNS: 100,
+		Will: &clustermqtt.WillRecord{
+			Username: "device-owner", Topic: "status/crashed-with-will",
+			Payload: []byte("offline"), QoS: 1, Retain: true, DelayIntervalSec: 23,
+		},
+	})
+	require.NoError(t, err)
+
+	pending, err := store.RecoverOwnedSessions(ctx, 200)
+	require.NoError(t, err)
+	require.Len(t, pending.Wills, 1)
+	require.Equal(t, claim.Epoch, pending.Wills[0].Epoch)
+
+	// A crash after the recovery transition but before publication must expose
+	// the same pending Will on the next startup, including for clean sessions.
+	retried, err := store.RecoverOwnedSessions(ctx, 300)
+	require.NoError(t, err)
+	require.Len(t, retried.Wills, 1)
+	require.Equal(t, pending.Wills[0], retried.Wills[0])
+	session, ok := machine.Session("crashed-with-will")
+	require.True(t, ok)
+	require.False(t, session.Connected)
+	require.NotNil(t, session.Will)
+	_, _, err = store.Expire(ctx, 250)
+	require.NoError(t, err)
+	_, ok = machine.Session("crashed-with-will")
+	require.True(t, ok, "expiry must not discard an unacknowledged recovered Will")
+
+	auth := &recordingWillAuthenticator{allow: true}
+	var forwarded Properties
+	server := NewServer(Config{
+		PersistentStore: store, Authenticator: auth,
+		ForwardLive: func(_ string, _ []byte, _ byte, properties Properties, _ []SharedTarget) (int, map[uint64]bool) {
+			forwarded = properties.Clone()
+			return 0, nil
+		},
+	})
+	require.NoError(t, server.PublishRecoveredWills(ctx, retried.Wills))
+	require.Equal(t, "device-owner", auth.username)
+	require.Equal(t, "crashed-with-will", auth.clientID)
+	require.Equal(t, "status/crashed-with-will", auth.topic)
+	require.Nil(t, forwarded.WillDelayInterval, "Will Delay Interval must not leak into PUBLISH properties")
+	require.Equal(t, uint32(23), retried.Wills[0].Will.DelayIntervalSec, "stored retry metadata must remain untouched")
+	retained, ok := machine.Retained("status/crashed-with-will")
+	require.True(t, ok)
+	require.Equal(t, []byte("offline"), retained.Payload)
+
+	// Completion removes the ephemeral session and prevents a normal second
+	// restart from replaying the Will again.
+	_, ok = machine.Session("crashed-with-will")
+	require.False(t, ok)
+	afterAck, err := store.RecoverOwnedSessions(ctx, 500)
+	require.NoError(t, err)
+	require.Empty(t, afterAck.Wills)
+}
+
+func TestWillRecordRoundTripPreservesExpiryAndOrderedUserProperties(t *testing.T) {
+	expiry := uint32(41)
+	delay := uint32(7)
+	want := []UserProperty{
+		{Key: "trace", Value: "first"},
+		{Key: "trace", Value: "second"},
+		{Key: "region", Value: "central"},
+	}
+	record := willToRecord(&willMessage{
+		Topic: "status/device", Payload: []byte("offline"), QoS: 1, Retain: true,
+		Properties: Properties{
+			MessageExpiryInterval: &expiry, WillDelayInterval: &delay,
+			UserProperties: append([]UserProperty(nil), want...),
+		},
+	}, "owner")
+	require.True(t, record.HasMessageExpiry)
+	require.Equal(t, expiry, record.MessageExpirySec)
+	require.Equal(t, []clustermqtt.WillUserProperty{
+		{Key: "trace", Value: "first"},
+		{Key: "trace", Value: "second"},
+		{Key: "region", Value: "central"},
+	}, record.UserProperties)
+
+	restored := willFromRecord(record)
+	require.NotNil(t, restored.Properties.MessageExpiryInterval)
+	require.Equal(t, expiry, *restored.Properties.MessageExpiryInterval)
+	require.Equal(t, want, restored.Properties.UserProperties)
+	require.Equal(t, delay, *restored.Properties.WillDelayInterval)
+}
+
+func TestRecoveredWillWaitsForEarlierSessionExpiryThenPublishesProperties(t *testing.T) {
+	machine := clustermqtt.NewMachine(nil)
+	store := newTestClusterStore(t, 7, machine, nil)
+	now := time.Now()
+	expiry := uint32(19)
+	wantUserProperties := []clustermqtt.WillUserProperty{
+		{Key: "order", Value: "one"},
+		{Key: "order", Value: "two"},
+	}
+	_, err := store.ClaimSession(t.Context(), ClaimSessionRequest{
+		ClientID: "delayed-crash", SessionExpiryNS: int64(60 * time.Millisecond), NowUnixNS: now.UnixNano(),
+		Will: &clustermqtt.WillRecord{
+			Username: "owner", Topic: "status/delayed", Payload: []byte("offline"), QoS: 1,
+			DelayIntervalSec: 1, MessageExpirySec: expiry, HasMessageExpiry: true,
+			UserProperties: wantUserProperties,
+		},
+	})
+	require.NoError(t, err)
+
+	published := make(chan Properties, 1)
+	server := NewServer(Config{
+		PersistentStore: store,
+		ForwardLive: func(_ string, _ []byte, _ byte, properties Properties, _ []SharedTarget) (int, map[uint64]bool) {
+			published <- properties.Clone()
+			return 0, nil
+		},
+	})
+	require.NoError(t, server.RecoverStoredWills(t.Context()))
+	t.Cleanup(func() { require.NoError(t, server.Close()) })
+	select {
+	case <-published:
+		t.Fatal("Will published before original Session Expiry Interval")
+	case <-time.After(20 * time.Millisecond):
+	}
+	select {
+	case props := <-published:
+		require.Nil(t, props.WillDelayInterval)
+		require.NotNil(t, props.MessageExpiryInterval)
+		require.Equal(t, expiry, *props.MessageExpiryInterval)
+		require.Equal(t, []UserProperty{
+			{Key: "order", Value: "one"},
+			{Key: "order", Value: "two"},
+		}, props.UserProperties)
+	case <-time.After(time.Second):
+		t.Fatal("Will was not published when the original session expired")
+	}
+}
+
+func TestRecoverStoredWillsPaginatesFutureBacklogOnce(t *testing.T) {
+	machine := clustermqtt.NewMachine(nil)
+	store := newTestClusterStore(t, 7, machine, nil)
+	now := time.Now()
+	for i := 0; i < recoveryBatchMaxWills+9; i++ {
+		_, err := store.ClaimSession(t.Context(), ClaimSessionRequest{
+			ClientID: fmt.Sprintf("future-%03d", i), SessionExpiryNS: int64(time.Minute), NowUnixNS: now.UnixNano(),
+			Will: &clustermqtt.WillRecord{Topic: fmt.Sprintf("status/future/%03d", i), DelayIntervalSec: 30},
+		})
+		require.NoError(t, err)
+	}
+
+	server := NewServer(Config{PersistentStore: store})
+	t.Cleanup(func() { require.NoError(t, server.Close()) })
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	require.NoError(t, server.RecoverStoredWills(ctx))
+
+	disconnected := 0
+	machine.VisitSessions(func(session *clustermqtt.SessionRecord) {
+		if !session.Connected && session.Will != nil {
+			disconnected++
+		}
+	})
+	require.Equal(t, recoveryBatchMaxWills+9, disconnected)
+}
+
+func TestScheduledWillRetriesTransientRouteFailure(t *testing.T) {
+	machine := clustermqtt.NewMachine(nil)
+	store := newTestClusterStore(t, 7, machine, nil)
+	now := time.Now()
+	claim, err := store.ClaimSession(t.Context(), ClaimSessionRequest{
+		ClientID: "retry-will", SessionExpiryNS: int64(time.Minute), NowUnixNS: now.UnixNano(),
+		Will: &clustermqtt.WillRecord{Topic: "status/retry", Payload: []byte("offline")},
+	})
+	require.NoError(t, err)
+	fenced, err := store.Disconnect(t.Context(), DisconnectRequest{
+		ClientID: "retry-will", Epoch: claim.Epoch, NowUnixNS: now.UnixNano(),
+	})
+	require.NoError(t, err)
+	require.False(t, fenced)
+
+	bridge := &failOnceWillBridge{}
+	published := make(chan struct{}, 1)
+	server := NewServer(Config{
+		PersistentStore: store, BridgePublisher: bridge,
+		ForwardLive: func(string, []byte, byte, Properties, []SharedTarget) (int, map[uint64]bool) {
+			published <- struct{}{}
+			return 0, nil
+		},
+	})
+	t.Cleanup(func() { require.NoError(t, server.Close()) })
+	server.dispatchRecoveredWill(RecoveredWill{
+		ClientID: "retry-will", Epoch: claim.Epoch,
+		Will:            &clustermqtt.WillRecord{Topic: "status/retry", Payload: []byte("offline")},
+		PublishAtUnixNS: now.UnixNano(),
+	})
+	select {
+	case <-published:
+	case <-time.After(time.Second):
+		t.Fatal("Will was not retried after transient route failure")
+	}
+	_, ok := machine.Session("retry-will")
+	require.True(t, ok)
+	require.Nil(t, machine.View().Sessions["retry-will"].Will)
+}
+
+func TestRecoverySchedulesActiveLeaseWithoutBlockingStartup(t *testing.T) {
+	machine := clustermqtt.NewMachine(nil)
+	store := newTestClusterStore(t, 7, machine, nil)
+	now := time.Now()
+	claim, err := store.ClaimSession(t.Context(), ClaimSessionRequest{
+		ClientID: "leased-recovery", SessionExpiryNS: int64(time.Minute), NowUnixNS: now.UnixNano(),
+		Will: &clustermqtt.WillRecord{Topic: "status/leased"},
+	})
+	require.NoError(t, err)
+	_, err = store.Disconnect(t.Context(), DisconnectRequest{
+		ClientID: "leased-recovery", Epoch: claim.Epoch, NowUnixNS: now.UnixNano(),
+	})
+	require.NoError(t, err)
+	attempt, ready, fenced, err := store.BeginWillPublish(t.Context(), RecoveredWill{
+		ClientID: "leased-recovery", Epoch: claim.Epoch,
+		Will: &clustermqtt.WillRecord{Topic: "status/leased"}, PublishAtUnixNS: now.UnixNano(),
+	}, now.UnixNano())
+	require.NoError(t, err)
+	require.True(t, ready)
+	require.False(t, fenced)
+	require.NotZero(t, attempt)
+
+	server := NewServer(Config{PersistentStore: store})
+	t.Cleanup(func() { require.NoError(t, server.Close()) })
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	require.NoError(t, server.RecoverStoredWills(ctx), "an active publication lease must not gate startup")
+}
+
+func TestReplacementClaimCancelsObsoleteWillWorker(t *testing.T) {
+	machine := clustermqtt.NewMachine(nil)
+	store := newTestClusterStore(t, 7, machine, nil)
+	now := time.Now()
+	first, err := store.ClaimSession(t.Context(), ClaimSessionRequest{
+		ClientID: "timer-reconnect", SessionExpiryNS: int64(time.Minute), NowUnixNS: now.UnixNano(),
+		Will: &clustermqtt.WillRecord{Topic: "status/timer", DelayIntervalSec: 30},
+	})
+	require.NoError(t, err)
+	_, err = store.Disconnect(t.Context(), DisconnectRequest{
+		ClientID: "timer-reconnect", Epoch: first.Epoch, NowUnixNS: now.UnixNano(),
+	})
+	require.NoError(t, err)
+
+	server := NewServer(Config{PersistentStore: store})
+	t.Cleanup(func() { require.NoError(t, server.Close()) })
+	pending := RecoveredWill{
+		ClientID: "timer-reconnect", Epoch: first.Epoch,
+		Will:            &clustermqtt.WillRecord{Topic: "status/timer", DelayIntervalSec: 30},
+		PublishAtUnixNS: now.Add(30 * time.Second).UnixNano(),
+	}
+	server.dispatchRecoveredWill(pending)
+	server.dispatchRecoveredWill(pending)
+	server.willMu.Lock()
+	require.Len(t, server.willTimers, 1, "duplicate scheduling must replace the existing worker")
+	server.willMu.Unlock()
+
+	resumed, err := store.ClaimSession(t.Context(), ClaimSessionRequest{
+		ClientID: "timer-reconnect", SessionExpiryNS: int64(time.Minute), NowUnixNS: now.Add(time.Second).UnixNano(),
+	})
+	require.NoError(t, err)
+	require.True(t, resumed.SessionPresent)
+	server.FenceSupersededSession("timer-reconnect", resumed.Epoch)
+	server.dispatchRecoveredWill(pending) // A late disconnect result cannot recreate the old timer.
+	require.Eventually(t, func() bool {
+		server.willMu.Lock()
+		defer server.willMu.Unlock()
+		return len(server.willTimers) == 0
+	}, time.Second, 10*time.Millisecond)
+}
+
+func TestCompleteRecoveredWillIsFencedByReplacementClaim(t *testing.T) {
+	machine := clustermqtt.NewMachine(nil)
+	store := newTestClusterStore(t, 7, machine, newMemOfflineStore())
+	ctx := context.Background()
+	old, err := store.ClaimSession(ctx, ClaimSessionRequest{
+		ClientID: "taken-over", SessionExpiryNS: clustermqtt.SessionNeverExpires,
+		Will: &clustermqtt.WillRecord{Username: "old", Topic: "status/old", DelayIntervalSec: 30}, NowUnixNS: 100,
+	})
+	require.NoError(t, err)
+	pending, err := store.RecoverOwnedSessions(ctx, 200)
+	require.NoError(t, err)
+	require.Len(t, pending.Wills, 1)
+
+	replacement, err := store.ClaimSession(ctx, ClaimSessionRequest{
+		ClientID: "taken-over", SessionExpiryNS: clustermqtt.SessionNeverExpires,
+		Will: &clustermqtt.WillRecord{Username: "new", Topic: "status/new"}, NowUnixNS: 300,
+	})
+	require.NoError(t, err)
+	require.Greater(t, replacement.Epoch, old.Epoch)
+
+	fenced, err := store.CompleteRecoveredWill(ctx, "taken-over", old.Epoch, 400)
+	require.NoError(t, err)
+	require.True(t, fenced)
+	session, ok := machine.Session("taken-over")
+	require.True(t, ok)
+	require.True(t, session.Connected)
+	require.Equal(t, "status/new", session.Will.Topic)
+}
+
+func TestRecoveredWillBatchMakesProgressAcrossPartialCompletionFailure(t *testing.T) {
+	machine := clustermqtt.NewMachine(nil)
+	submitter := &failSecondWillCompletionSubmitter{machine: machine}
+	store, err := NewClusterSessionStore(ClusterStoreConfig{
+		NodeID: 1, Machine: machine, Submitter: submitter,
+	})
+	require.NoError(t, err)
+	ctx := context.Background()
+	for _, clientID := range []string{"first", "second"} {
+		_, err := store.ClaimSession(ctx, ClaimSessionRequest{
+			ClientID: clientID, CleanSession: true,
+			Will:      &clustermqtt.WillRecord{Topic: "status/" + clientID, Payload: []byte("offline")},
+			NowUnixNS: 100,
+		})
+		require.NoError(t, err)
+	}
+	batch, err := store.RecoverOwnedSessions(ctx, 200)
+	require.NoError(t, err)
+	require.Len(t, batch.Wills, 2)
+	gateway := NewServer(Config{PersistentStore: store})
+	require.ErrorContains(t, gateway.PublishRecoveredWills(ctx, batch.Wills), "injected completion failure")
+	require.Equal(t, 1, machine.SessionCount(), "the first completed Will must not be replayed")
+
+	retry, err := store.RecoverOwnedSessions(ctx, 300)
+	require.NoError(t, err)
+	require.Len(t, retry.Wills, 1)
+	require.NoError(t, gateway.PublishRecoveredWills(ctx, retry.Wills))
+	require.Zero(t, machine.SessionCount())
 }
 
 func TestClusterStoreFollowerStaleMachineClaimSessionReturnsRestoredState(t *testing.T) {
@@ -353,6 +997,8 @@ func TestClusterStoreFollowerStaleMachineClaimSessionReturnsRestoredState(t *tes
 	require.Equal(t, uint64(2), res2.Epoch)
 	require.True(t, res2.SessionPresent)
 	require.Equal(t, uint64(1), res2.PrevOwnerNodeID)
+	require.False(t, followerStore.SessionSuperseded("stale-follower-client", res2.Epoch, res2.ClaimEpoch))
+	require.True(t, leaderStore.SessionSuperseded("stale-follower-client", res1.Epoch, res1.ClaimEpoch))
 	require.Len(t, res2.Subscriptions, 2)
 	require.Equal(t, clustermqtt.SubscriptionRecord{Filter: "telemetry/+/metrics", QoS: 2, SubID: 7}, res2.Subscriptions["telemetry/+/metrics"])
 	require.Equal(t, clustermqtt.SubscriptionRecord{Filter: "alerts/#", QoS: 1}, res2.Subscriptions["alerts/#"])
@@ -375,9 +1021,9 @@ func TestClusterStoreMQTT5DisconnectExpiryZeroDeletesSessionAndOfflineQueue(t *t
 	})
 	require.NoError(t, err)
 
-	qName := OfflineSessionQueueName("mqtt5-client")
+	qName := OfflineSessionQueueNameForGeneration("mqtt5-client", res.QueueGeneration)
 	require.Contains(t, offline.queues, qName)
-	require.NoError(t, store.EnqueueOffline(ctx, "mqtt5-client", OfflineMessage{
+	require.NoError(t, store.EnqueueOffline(ctx, "mqtt5-client", res.QueueGeneration, OfflineMessage{
 		Topic:   "events/1",
 		Payload: []byte("queued"),
 		QoS:     1,
@@ -388,7 +1034,6 @@ func TestClusterStoreMQTT5DisconnectExpiryZeroDeletesSessionAndOfflineQueue(t *t
 	fenced, err := store.Disconnect(ctx, DisconnectRequest{
 		ClientID:                 "mqtt5-client",
 		Epoch:                    res.Epoch,
-		CleanSession:             false,
 		ClearWill:                true,
 		HasSessionExpiryOverride: true,
 		SessionExpiryNS:          0,
@@ -567,13 +1212,18 @@ func BenchmarkClusterStore_OfflineDrain(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		for j := 0; j < 16; j++ {
-			if err := store.EnqueueOffline(ctx, "offline-client", msg); err != nil {
+			if err := store.EnqueueOffline(ctx, "offline-client", 0, msg); err != nil {
 				b.Fatal(err)
 			}
 		}
-		msgs, err := store.DrainOffline(ctx, "offline-client", 16)
+		msgs, err := store.DrainOffline(ctx, "offline-client", 0, 16)
 		if err != nil || len(msgs) != 16 {
 			b.Fatalf("drain failed: len=%d err=%v", len(msgs), err)
+		}
+		for _, drained := range msgs {
+			if err := store.AckOffline(ctx, "offline-client", 0, drained.DeliveryID); err != nil {
+				b.Fatal(err)
+			}
 		}
 	}
 }

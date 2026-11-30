@@ -89,9 +89,6 @@ type TransactionManager interface {
 	// SetExecutor sets the executor for performing actual operations
 	SetExecutor(executor TransactionExecutor)
 
-	// ExecuteAtomic executes operations atomically using the underlying storage
-	ExecuteAtomic(channelID uint16, operations func() error) error
-
 	// GetTransactionStats returns current transaction statistics
 	GetTransactionStats() *TransactionStats
 }

@@ -19,7 +19,6 @@ func main() {
 
 	// Create configuration
 	cfg := config.DefaultConfig()
-	cfg.Storage.Backend = "memory"
 
 	// Build server with transaction support
 	amqpServer, err := server.NewServerBuilder().
@@ -31,7 +30,7 @@ func main() {
 	}
 
 	fmt.Printf("Server created with transaction support\n")
-	fmt.Printf("   Storage Backend: %s\n", cfg.Storage.Backend)
+	fmt.Printf("   Storage Path: %s\n", cfg.Storage.Path)
 
 	// Set up exchanges and queues for the demo
 	err = setupBrokerResources(amqpServer)

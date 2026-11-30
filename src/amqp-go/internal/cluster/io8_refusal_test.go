@@ -62,8 +62,7 @@ func TestIO8RefuseOlderDataDir(t *testing.T) {
 		stub := &Node{cfg: cfg}
 		_, mode, err := stub.storageIdentity()
 		require.NoError(t, err)
-		require.Equal(t, "-format-io8b", formatEpochSuffix)
-		old := strings.TrimSuffix(mode, "b")
+		old := strings.TrimSuffix(mode, formatEpochSuffix) + "-format-io8"
 		require.NotEqual(t, mode, old)
 		require.NoError(t, os.WriteFile(filepath.Join(cfg.Directory, clusterStorageModeFile), []byte(old), 0600))
 		requireRefusedUntouched(t, cfg, clusterStorageModeFile)
@@ -88,4 +87,37 @@ func TestIO8RefuseOlderDataDir(t *testing.T) {
 	t.Run("missing directory", func(t *testing.T) {
 		require.NoError(t, refuseOlderFormat(filepath.Join(t.TempDir(), "absent")))
 	})
+}
+
+func TestLocalStorageUpgradesPriorReplayEpoch(t *testing.T) {
+	cfg := localTestConfig(t)
+	node, err := OpenLocal(cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = node.Close() })
+	submitEventually(t, node, "q", "before", `["before"]`)
+	require.NoError(t, node.Close())
+
+	path := filepath.Join(cfg.Directory, clusterStorageModeFile)
+	current, err := os.ReadFile(path)
+	require.NoError(t, err)
+	prefix, ok := strings.CutSuffix(string(current), formatEpochSuffix)
+	require.True(t, ok)
+	prior := []byte(prefix + priorFormatEpochSuffix)
+	require.NoError(t, durableFile(path, prior))
+
+	wrongConfig := cfg
+	wrongConfig.Shards = 2
+	_, err = OpenLocal(wrongConfig)
+	require.ErrorContains(t, err, "persistent local identity does not match")
+	after, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, prior, after, "rejecting the configuration must leave the previous marker intact")
+
+	reopened, err := OpenLocal(cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = reopened.Close() })
+	after, err = os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, current, after)
+	submitEventually(t, reopened, "q", "after", `["before","after"]`)
 }

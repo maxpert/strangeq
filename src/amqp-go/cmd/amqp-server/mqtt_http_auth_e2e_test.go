@@ -280,7 +280,21 @@ func TestMQTTHTTPAuthEndToEnd(t *testing.T) {
 		t.Fatalf("expected sentinel devices/sensor-42/ping (proving admin/reset was blocked), got %#v", sentinelPkt)
 	}
 
-	// 5. Revoke sensor-42 via HTTP DELETE and verify future connections are rejected.
+	// 5. A different user may use the revoked user's name as its ClientID.
+	otherResp := doAuthReq(http.MethodPut, "/api/strangeq/auth/users/other-sensor", map[string]any{
+		"password": "other-sensor-secret",
+	})
+	_ = otherResp.Body.Close()
+	if otherResp.StatusCode != http.StatusCreated {
+		t.Fatalf("PUT other-sensor: got status %d", otherResp.StatusCode)
+	}
+	otherConn, otherReader, otherAck := mqttDialAndConnect(t, mqttAddr, "sensor-42", "other-sensor", "other-sensor-secret")
+	defer otherConn.Close()
+	if otherAck.ReasonCode != mqtt.ConnAckAccepted {
+		t.Fatalf("other-sensor CONNACK = 0x%02x, want 0x00", otherAck.ReasonCode)
+	}
+
+	// 6. Revoking sensor-42 disconnects both of its active connections.
 	delResp := doAuthReq(http.MethodDelete, "/api/strangeq/auth/users/sensor-42", nil)
 	delBody, _ := io.ReadAll(delResp.Body)
 	_ = delResp.Body.Close()
@@ -288,41 +302,34 @@ func TestMQTTHTTPAuthEndToEnd(t *testing.T) {
 		t.Fatalf("DELETE sensor-42: got status %d, body: %s", delResp.StatusCode, string(delBody))
 	}
 
+	for _, client := range []struct {
+		conn   net.Conn
+		reader *bufio.Reader
+	}{{subConn, subReader}, {pubConn, pubReader}} {
+		if err := client.conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		packet, err := mqtt.ReadPacket(client.reader, mqtt.ProtocolMQTT50, mqtt.DefaultMaxPacketSize)
+		if err == nil {
+			if disc, ok := packet.(*mqtt.DisconnectPacket); !ok || disc.ReasonCode != mqtt.ReasonAdministrativeAction {
+				t.Fatalf("expected administrative DISCONNECT or EOF, got %#v", packet)
+			}
+		} else if err != io.EOF {
+			t.Fatalf("waiting for revocation: %v", err)
+		}
+	}
+
+	if err := mqtt.WritePacket(otherConn, &mqtt.PingReqPacket{}, mqtt.ProtocolMQTT50); err != nil {
+		t.Fatalf("unrelated client ping: %v", err)
+	}
+	packet, err := mqtt.ReadPacket(otherReader, mqtt.ProtocolMQTT50, mqtt.DefaultMaxPacketSize)
+	if _, ok := packet.(*mqtt.PingRespPacket); err != nil || !ok {
+		t.Fatalf("unrelated client ping reply = %#v, %v", packet, err)
+	}
+
 	revokedConn, _, revokedAck := mqttDialAndConnect(t, mqttAddr, "sensor-42-after-delete", "sensor-42", "sensor-42-secret")
 	_ = revokedConn.Close()
 	if revokedAck.ReasonCode != mqtt.ReasonBadUserNameOrPassword {
-		t.Fatalf("expected CONNACK ReasonBadUserNameOrPassword (0x86) after DELETE, got 0x%02x", revokedAck.ReasonCode)
-	}
-
-	// 6. Verify live onChange revocation kicks an active MQTT client whose clientID matches the deleted username.
-	putKickResp := doAuthReq(http.MethodPut, "/api/strangeq/auth/users/sensor-kick", map[string]any{
-		"password": "kick-secret",
-	})
-	_ = putKickResp.Body.Close()
-	if putKickResp.StatusCode != http.StatusCreated && putKickResp.StatusCode != http.StatusOK {
-		t.Fatalf("PUT sensor-kick: got status %d", putKickResp.StatusCode)
-	}
-
-	kickConn, kickReader, kickAck := mqttDialAndConnect(t, mqttAddr, "sensor-kick", "sensor-kick", "kick-secret")
-	defer kickConn.Close()
-	if kickAck.ReasonCode != mqtt.ConnAckAccepted {
-		t.Fatalf("sensor-kick CONNACK = 0x%02x, want 0x00", kickAck.ReasonCode)
-	}
-
-	delKickResp := doAuthReq(http.MethodDelete, "/api/strangeq/auth/users/sensor-kick", nil)
-	_ = delKickResp.Body.Close()
-	if delKickResp.StatusCode != http.StatusNoContent {
-		t.Fatalf("DELETE sensor-kick: got status %d", delKickResp.StatusCode)
-	}
-
-	// MQTT 5.0 KickClient sends DISCONNECT(ReasonAdministrativeAction) and closes the socket.
-	_ = kickConn.SetReadDeadline(time.Now().Add(3 * time.Second))
-	kickPkt, kickErr := mqtt.ReadPacket(kickReader, mqtt.ProtocolMQTT50, mqtt.DefaultMaxPacketSize)
-	if kickErr == nil {
-		if disc, ok := kickPkt.(*mqtt.DisconnectPacket); !ok || disc.ReasonCode != mqtt.ReasonAdministrativeAction {
-			t.Fatalf("expected DISCONNECT ReasonAdministrativeAction or EOF on live kick, got %#v", kickPkt)
-		}
-	} else if ne, ok := kickErr.(net.Error); ok && ne.Timeout() {
-		t.Fatalf("timed out waiting for live kick after DELETE sensor-kick: %v", kickErr)
+		t.Fatalf("expected CONNACK ReasonBadUserNameOrPassword after DELETE, got 0x%02x", revokedAck.ReasonCode)
 	}
 }

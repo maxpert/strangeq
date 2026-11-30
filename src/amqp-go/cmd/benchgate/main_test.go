@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -13,6 +15,39 @@ import (
 // integration tests exercise the real subprocess, not a stub. Tests run
 // with cwd = this package directory (cmd/benchgate).
 const realToolsDir = "../../tools"
+
+func TestRefreshPreservesBaselineWhenBenchmarkSectionIsEmpty(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the benchmark recipe requires a POSIX shell")
+	}
+	makePath, err := exec.LookPath("make")
+	if err != nil {
+		t.Skipf("make unavailable: %v", err)
+	}
+	dir := t.TempDir()
+	baseline := filepath.Join(dir, "baseline.txt")
+	writeFileT(t, baseline, "previous results\n")
+	const goStub = `#!/bin/sh
+if [ "$2" = ./internal/clusterqueue ]; then
+  printf 'PASS\n'
+else
+  printf 'BenchmarkExample-8  10  100 ns/op\n'
+fi
+`
+	if err := os.WriteFile(filepath.Join(dir, "go"), []byte(goStub), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(makePath, "-C", "../..", "bench-baseline-refresh", "BENCH_OUT_DIR="+dir, "BENCH_BASELINE="+baseline)
+	cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	output, err := cmd.CombinedOutput()
+	if err == nil || !bytes.Contains(output, []byte("No benchmark results for ./internal/clusterqueue")) {
+		t.Fatalf("expected an empty-section failure, got %v\n%s", err, output)
+	}
+	data, err := os.ReadFile(baseline)
+	if err != nil || string(data) != "previous results\n" {
+		t.Fatalf("previous baseline changed: %q, %v", data, err)
+	}
+}
 
 // benchLines renders n synthetic go-test-benchmark result lines for name,
 // centered on baseNs nanoseconds with the given per-sample deltas (so

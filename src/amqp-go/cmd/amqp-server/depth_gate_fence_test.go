@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"os"
+	"os/exec"
 	"runtime"
 	"sync/atomic"
 	"testing"
@@ -25,6 +27,23 @@ const (
 )
 
 func TestDepthGateFenceSmallBodies(t *testing.T) {
+	if testing.Short() {
+		t.Skip("measures heap growth under a sustained publish workload")
+	}
+	// HeapInuse is process-wide. Other integration tests grow the heap and
+	// influence GC pacing, so measure the original bound in a fresh process.
+	const isolated = "STRANGEQ_DEPTH_GATE_HEAP_TEST"
+	if os.Getenv(isolated) != "1" {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestDepthGateFenceSmallBodies$", "-test.v", "-test.timeout=2m")
+		cmd.Env = append(os.Environ(), isolated+"=1")
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("isolated heap measurement: %v\n%s", err, output)
+		}
+		t.Logf("%s", output)
+		return
+	}
+
 	const rate = 5000
 	stats := runDepthGateFence(t, 1<<10, rate, 1000)
 	require.LessOrEqual(t, stats.maxReady, uint64(16384+depthFenceOverhead), "queue depth past the gate mark")

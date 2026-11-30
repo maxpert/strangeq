@@ -10,8 +10,8 @@ import (
 func (z *claimSessionWire) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
 	// check for omitted fields
-	zb0001Len := uint32(6)
-	var zb0001Mask uint8 /* 6 bits */
+	zb0001Len := uint32(7)
+	var zb0001Mask uint8 /* 7 bits */
 	_ = zb0001Mask
 	if z.CleanSession == false {
 		zb0001Len--
@@ -28,6 +28,10 @@ func (z *claimSessionWire) MarshalMsg(b []byte) (o []byte, err error) {
 	if z.NowUnixNS == 0 {
 		zb0001Len--
 		zb0001Mask |= 0x20
+	}
+	if z.WillAttemptID == 0 {
+		zb0001Len--
+		zb0001Mask |= 0x40
 	}
 	// variable map header, size zb0001Len
 	o = append(o, 0x80|uint8(zb0001Len))
@@ -67,6 +71,11 @@ func (z *claimSessionWire) MarshalMsg(b []byte) (o []byte, err error) {
 			// string "n"
 			o = append(o, 0xa1, 0x6e)
 			o = msgp.AppendInt64(o, z.NowUnixNS)
+		}
+		if (zb0001Mask & 0x40) == 0 { // if not omitted
+			// string "wa"
+			o = append(o, 0xa2, 0x77, 0x61)
+			o = msgp.AppendUint64(o, z.WillAttemptID)
 		}
 	}
 	return
@@ -137,6 +146,12 @@ func (z *claimSessionWire) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				err = msgp.WrapError(err, "NowUnixNS")
 				return
 			}
+		case "wa":
+			z.WillAttemptID, bts, err = msgp.ReadUint64Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "WillAttemptID")
+				return
+			}
 		default:
 			bts, err = msgp.Skip(bts)
 			if err != nil {
@@ -157,7 +172,7 @@ func (z *claimSessionWire) Msgsize() (s int) {
 	} else {
 		s += z.Will.Msgsize()
 	}
-	s += 2 + msgp.Int64Size
+	s += 2 + msgp.Int64Size + 3 + msgp.Uint64Size
 	return
 }
 
@@ -165,8 +180,8 @@ func (z *claimSessionWire) Msgsize() (s int) {
 func (z *commandWire) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
 	// check for omitted fields
-	zb0001Len := uint32(9)
-	var zb0001Mask uint16 /* 9 bits */
+	zb0001Len := uint32(12)
+	var zb0001Mask uint16 /* 12 bits */
 	_ = zb0001Mask
 	if z.ClaimSession == nil {
 		zb0001Len--
@@ -192,13 +207,25 @@ func (z *commandWire) MarshalMsg(b []byte) (o []byte, err error) {
 		zb0001Len--
 		zb0001Mask |= 0x40
 	}
-	if z.SetRetained == nil {
+	if z.RecordQoS2Outgoing == nil {
 		zb0001Len--
 		zb0001Mask |= 0x80
 	}
-	if z.Expire == nil {
+	if z.AdvanceQoS2Outgoing == nil {
 		zb0001Len--
 		zb0001Mask |= 0x100
+	}
+	if z.ReleaseQoS2Outgoing == nil {
+		zb0001Len--
+		zb0001Mask |= 0x200
+	}
+	if z.SetRetained == nil {
+		zb0001Len--
+		zb0001Mask |= 0x400
+	}
+	if z.Expire == nil {
+		zb0001Len--
+		zb0001Mask |= 0x800
 	}
 	// variable map header, size zb0001Len
 	o = append(o, 0x80|uint8(zb0001Len))
@@ -287,6 +314,45 @@ func (z *commandWire) MarshalMsg(b []byte) (o []byte, err error) {
 			}
 		}
 		if (zb0001Mask & 0x80) == 0 { // if not omitted
+			// string "ro"
+			o = append(o, 0xa2, 0x72, 0x6f)
+			if z.RecordQoS2Outgoing == nil {
+				o = msgp.AppendNil(o)
+			} else {
+				o, err = z.RecordQoS2Outgoing.MarshalMsg(o)
+				if err != nil {
+					err = msgp.WrapError(err, "RecordQoS2Outgoing")
+					return
+				}
+			}
+		}
+		if (zb0001Mask & 0x100) == 0 { // if not omitted
+			// string "ao"
+			o = append(o, 0xa2, 0x61, 0x6f)
+			if z.AdvanceQoS2Outgoing == nil {
+				o = msgp.AppendNil(o)
+			} else {
+				o, err = z.AdvanceQoS2Outgoing.MarshalMsg(o)
+				if err != nil {
+					err = msgp.WrapError(err, "AdvanceQoS2Outgoing")
+					return
+				}
+			}
+		}
+		if (zb0001Mask & 0x200) == 0 { // if not omitted
+			// string "lo"
+			o = append(o, 0xa2, 0x6c, 0x6f)
+			if z.ReleaseQoS2Outgoing == nil {
+				o = msgp.AppendNil(o)
+			} else {
+				o, err = z.ReleaseQoS2Outgoing.MarshalMsg(o)
+				if err != nil {
+					err = msgp.WrapError(err, "ReleaseQoS2Outgoing")
+					return
+				}
+			}
+		}
+		if (zb0001Mask & 0x400) == 0 { // if not omitted
 			// string "sr"
 			o = append(o, 0xa2, 0x73, 0x72)
 			if z.SetRetained == nil {
@@ -299,7 +365,7 @@ func (z *commandWire) MarshalMsg(b []byte) (o []byte, err error) {
 				}
 			}
 		}
-		if (zb0001Mask & 0x100) == 0 { // if not omitted
+		if (zb0001Mask & 0x800) == 0 { // if not omitted
 			// string "ex"
 			o = append(o, 0xa2, 0x65, 0x78)
 			if z.Expire == nil {
@@ -441,6 +507,57 @@ func (z *commandWire) UnmarshalMsg(bts []byte) (o []byte, err error) {
 					return
 				}
 			}
+		case "ro":
+			if msgp.IsNil(bts) {
+				bts, err = msgp.ReadNilBytes(bts)
+				if err != nil {
+					return
+				}
+				z.RecordQoS2Outgoing = nil
+			} else {
+				if z.RecordQoS2Outgoing == nil {
+					z.RecordQoS2Outgoing = new(qos2OutgoingCmdWire)
+				}
+				bts, err = z.RecordQoS2Outgoing.UnmarshalMsg(bts)
+				if err != nil {
+					err = msgp.WrapError(err, "RecordQoS2Outgoing")
+					return
+				}
+			}
+		case "ao":
+			if msgp.IsNil(bts) {
+				bts, err = msgp.ReadNilBytes(bts)
+				if err != nil {
+					return
+				}
+				z.AdvanceQoS2Outgoing = nil
+			} else {
+				if z.AdvanceQoS2Outgoing == nil {
+					z.AdvanceQoS2Outgoing = new(qos2OutgoingCmdWire)
+				}
+				bts, err = z.AdvanceQoS2Outgoing.UnmarshalMsg(bts)
+				if err != nil {
+					err = msgp.WrapError(err, "AdvanceQoS2Outgoing")
+					return
+				}
+			}
+		case "lo":
+			if msgp.IsNil(bts) {
+				bts, err = msgp.ReadNilBytes(bts)
+				if err != nil {
+					return
+				}
+				z.ReleaseQoS2Outgoing = nil
+			} else {
+				if z.ReleaseQoS2Outgoing == nil {
+					z.ReleaseQoS2Outgoing = new(qos2OutgoingCmdWire)
+				}
+				bts, err = z.ReleaseQoS2Outgoing.UnmarshalMsg(bts)
+				if err != nil {
+					err = msgp.WrapError(err, "ReleaseQoS2Outgoing")
+					return
+				}
+			}
 		case "sr":
 			if msgp.IsNil(bts) {
 				bts, err = msgp.ReadNilBytes(bts)
@@ -549,6 +666,24 @@ func (z *commandWire) Msgsize() (s int) {
 		s += z.ReleaseQoS2Inbound.Msgsize()
 	}
 	s += 3
+	if z.RecordQoS2Outgoing == nil {
+		s += msgp.NilSize
+	} else {
+		s += z.RecordQoS2Outgoing.Msgsize()
+	}
+	s += 3
+	if z.AdvanceQoS2Outgoing == nil {
+		s += msgp.NilSize
+	} else {
+		s += z.AdvanceQoS2Outgoing.Msgsize()
+	}
+	s += 3
+	if z.ReleaseQoS2Outgoing == nil {
+		s += msgp.NilSize
+	} else {
+		s += z.ReleaseQoS2Outgoing.Msgsize()
+	}
+	s += 3
 	if z.SetRetained == nil {
 		s += msgp.NilSize
 	} else {
@@ -567,8 +702,8 @@ func (z *commandWire) Msgsize() (s int) {
 func (z *disconnectSessionWire) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
 	// check for omitted fields
-	zb0001Len := uint32(6)
-	var zb0001Mask uint8 /* 6 bits */
+	zb0001Len := uint32(10)
+	var zb0001Mask uint16 /* 10 bits */
 	_ = zb0001Mask
 	if z.NowUnixNS == 0 {
 		zb0001Len--
@@ -578,13 +713,29 @@ func (z *disconnectSessionWire) MarshalMsg(b []byte) (o []byte, err error) {
 		zb0001Len--
 		zb0001Mask |= 0x8
 	}
-	if z.HasSessionExpiryOverride == false {
+	if z.RecoverWill == false {
 		zb0001Len--
 		zb0001Mask |= 0x10
 	}
-	if z.SessionExpiryNS == 0 {
+	if z.ResetWillPublishing == false {
 		zb0001Len--
 		zb0001Mask |= 0x20
+	}
+	if z.ReleaseWillPublishing == false {
+		zb0001Len--
+		zb0001Mask |= 0x40
+	}
+	if z.WillAttemptID == 0 {
+		zb0001Len--
+		zb0001Mask |= 0x80
+	}
+	if z.HasSessionExpiryOverride == false {
+		zb0001Len--
+		zb0001Mask |= 0x100
+	}
+	if z.SessionExpiryNS == 0 {
+		zb0001Len--
+		zb0001Mask |= 0x200
 	}
 	// variable map header, size zb0001Len
 	o = append(o, 0x80|uint8(zb0001Len))
@@ -608,11 +759,31 @@ func (z *disconnectSessionWire) MarshalMsg(b []byte) (o []byte, err error) {
 			o = msgp.AppendBool(o, z.ClearWill)
 		}
 		if (zb0001Mask & 0x10) == 0 { // if not omitted
+			// string "rw"
+			o = append(o, 0xa2, 0x72, 0x77)
+			o = msgp.AppendBool(o, z.RecoverWill)
+		}
+		if (zb0001Mask & 0x20) == 0 { // if not omitted
+			// string "rwp"
+			o = append(o, 0xa3, 0x72, 0x77, 0x70)
+			o = msgp.AppendBool(o, z.ResetWillPublishing)
+		}
+		if (zb0001Mask & 0x40) == 0 { // if not omitted
+			// string "awp"
+			o = append(o, 0xa3, 0x61, 0x77, 0x70)
+			o = msgp.AppendBool(o, z.ReleaseWillPublishing)
+		}
+		if (zb0001Mask & 0x80) == 0 { // if not omitted
+			// string "wa"
+			o = append(o, 0xa2, 0x77, 0x61)
+			o = msgp.AppendUint64(o, z.WillAttemptID)
+		}
+		if (zb0001Mask & 0x100) == 0 { // if not omitted
 			// string "ho"
 			o = append(o, 0xa2, 0x68, 0x6f)
 			o = msgp.AppendBool(o, z.HasSessionExpiryOverride)
 		}
-		if (zb0001Mask & 0x20) == 0 { // if not omitted
+		if (zb0001Mask & 0x200) == 0 { // if not omitted
 			// string "se"
 			o = append(o, 0xa2, 0x73, 0x65)
 			o = msgp.AppendInt64(o, z.SessionExpiryNS)
@@ -663,6 +834,30 @@ func (z *disconnectSessionWire) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				err = msgp.WrapError(err, "ClearWill")
 				return
 			}
+		case "rw":
+			z.RecoverWill, bts, err = msgp.ReadBoolBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "RecoverWill")
+				return
+			}
+		case "rwp":
+			z.ResetWillPublishing, bts, err = msgp.ReadBoolBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "ResetWillPublishing")
+				return
+			}
+		case "awp":
+			z.ReleaseWillPublishing, bts, err = msgp.ReadBoolBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "ReleaseWillPublishing")
+				return
+			}
+		case "wa":
+			z.WillAttemptID, bts, err = msgp.ReadUint64Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "WillAttemptID")
+				return
+			}
 		case "ho":
 			z.HasSessionExpiryOverride, bts, err = msgp.ReadBoolBytes(bts)
 			if err != nil {
@@ -689,7 +884,7 @@ func (z *disconnectSessionWire) UnmarshalMsg(bts []byte) (o []byte, err error) {
 
 // Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
 func (z *disconnectSessionWire) Msgsize() (s int) {
-	s = 1 + 2 + msgp.StringPrefixSize + len(z.ClientID) + 2 + msgp.Uint64Size + 2 + msgp.Int64Size + 3 + msgp.BoolSize + 3 + msgp.BoolSize + 3 + msgp.Int64Size
+	s = 1 + 2 + msgp.StringPrefixSize + len(z.ClientID) + 2 + msgp.Uint64Size + 2 + msgp.Int64Size + 3 + msgp.BoolSize + 3 + msgp.BoolSize + 4 + msgp.BoolSize + 4 + msgp.BoolSize + 3 + msgp.Uint64Size + 3 + msgp.BoolSize + 3 + msgp.Int64Size
 	return
 }
 
@@ -846,6 +1041,355 @@ func (z *qos2InboundWire) Msgsize() (s int) {
 }
 
 // MarshalMsg implements msgp.Marshaler
+func (z *qos2OutgoingCmdWire) MarshalMsg(b []byte) (o []byte, err error) {
+	o = msgp.Require(b, z.Msgsize())
+	// check for omitted fields
+	zb0001Len := uint32(6)
+	var zb0001Mask uint8 /* 6 bits */
+	_ = zb0001Mask
+	if z.Epoch == 0 {
+		zb0001Len--
+		zb0001Mask |= 0x2
+	}
+	if z.Record == nil {
+		zb0001Len--
+		zb0001Mask |= 0x4
+	}
+	if z.PacketID == 0 {
+		zb0001Len--
+		zb0001Mask |= 0x8
+	}
+	if z.Stage == 0 {
+		zb0001Len--
+		zb0001Mask |= 0x10
+	}
+	if z.NowUnixNS == 0 {
+		zb0001Len--
+		zb0001Mask |= 0x20
+	}
+	// variable map header, size zb0001Len
+	o = append(o, 0x80|uint8(zb0001Len))
+
+	// skip if no fields are to be emitted
+	if zb0001Len != 0 {
+		// string "c"
+		o = append(o, 0xa1, 0x63)
+		o = msgp.AppendString(o, z.ClientID)
+		if (zb0001Mask & 0x2) == 0 { // if not omitted
+			// string "e"
+			o = append(o, 0xa1, 0x65)
+			o = msgp.AppendUint64(o, z.Epoch)
+		}
+		if (zb0001Mask & 0x4) == 0 { // if not omitted
+			// string "r"
+			o = append(o, 0xa1, 0x72)
+			if z.Record == nil {
+				o = msgp.AppendNil(o)
+			} else {
+				o, err = z.Record.MarshalMsg(o)
+				if err != nil {
+					err = msgp.WrapError(err, "Record")
+					return
+				}
+			}
+		}
+		if (zb0001Mask & 0x8) == 0 { // if not omitted
+			// string "p"
+			o = append(o, 0xa1, 0x70)
+			o = msgp.AppendUint16(o, z.PacketID)
+		}
+		if (zb0001Mask & 0x10) == 0 { // if not omitted
+			// string "s"
+			o = append(o, 0xa1, 0x73)
+			o = msgp.AppendByte(o, z.Stage)
+		}
+		if (zb0001Mask & 0x20) == 0 { // if not omitted
+			// string "n"
+			o = append(o, 0xa1, 0x6e)
+			o = msgp.AppendInt64(o, z.NowUnixNS)
+		}
+	}
+	return
+}
+
+// UnmarshalMsg implements msgp.Unmarshaler
+func (z *qos2OutgoingCmdWire) UnmarshalMsg(bts []byte) (o []byte, err error) {
+	var field []byte
+	_ = field
+	var zb0001 uint32
+	zb0001, bts, err = msgp.ReadMapHeaderBytes(bts)
+	if err != nil {
+		err = msgp.WrapError(err)
+		return
+	}
+	for zb0001 > 0 {
+		zb0001--
+		field, bts, err = msgp.ReadMapKeyZC(bts)
+		if err != nil {
+			err = msgp.WrapError(err)
+			return
+		}
+		switch msgp.UnsafeString(field) {
+		case "c":
+			z.ClientID, bts, err = msgp.ReadStringBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "ClientID")
+				return
+			}
+		case "e":
+			z.Epoch, bts, err = msgp.ReadUint64Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Epoch")
+				return
+			}
+		case "r":
+			if msgp.IsNil(bts) {
+				bts, err = msgp.ReadNilBytes(bts)
+				if err != nil {
+					return
+				}
+				z.Record = nil
+			} else {
+				if z.Record == nil {
+					z.Record = new(qos2OutgoingWire)
+				}
+				bts, err = z.Record.UnmarshalMsg(bts)
+				if err != nil {
+					err = msgp.WrapError(err, "Record")
+					return
+				}
+			}
+		case "p":
+			z.PacketID, bts, err = msgp.ReadUint16Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "PacketID")
+				return
+			}
+		case "s":
+			z.Stage, bts, err = msgp.ReadByteBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Stage")
+				return
+			}
+		case "n":
+			z.NowUnixNS, bts, err = msgp.ReadInt64Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "NowUnixNS")
+				return
+			}
+		default:
+			bts, err = msgp.Skip(bts)
+			if err != nil {
+				err = msgp.WrapError(err)
+				return
+			}
+		}
+	}
+	o = bts
+	return
+}
+
+// Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
+func (z *qos2OutgoingCmdWire) Msgsize() (s int) {
+	s = 1 + 2 + msgp.StringPrefixSize + len(z.ClientID) + 2 + msgp.Uint64Size + 2
+	if z.Record == nil {
+		s += msgp.NilSize
+	} else {
+		s += z.Record.Msgsize()
+	}
+	s += 2 + msgp.Uint16Size + 2 + msgp.ByteSize + 2 + msgp.Int64Size
+	return
+}
+
+// MarshalMsg implements msgp.Marshaler
+func (z *qos2OutgoingWire) MarshalMsg(b []byte) (o []byte, err error) {
+	o = msgp.Require(b, z.Msgsize())
+	// check for omitted fields
+	zb0001Len := uint32(6)
+	var zb0001Mask uint8 /* 6 bits */
+	_ = zb0001Mask
+	if z.ExpiresAtNS == 0 {
+		zb0001Len--
+		zb0001Mask |= 0x10
+	}
+	// variable map header, size zb0001Len
+	o = append(o, 0x80|uint8(zb0001Len))
+
+	// skip if no fields are to be emitted
+	if zb0001Len != 0 {
+		// string "p"
+		o = append(o, 0xa1, 0x70)
+		o = msgp.AppendUint16(o, z.PacketID)
+		// string "o"
+		o = append(o, 0xa1, 0x6f)
+		o = msgp.AppendUint64(o, z.Sequence)
+		// string "s"
+		o = append(o, 0xa1, 0x73)
+		o = msgp.AppendByte(o, z.Stage)
+		// string "f"
+		o = append(o, 0xa1, 0x66)
+		o = msgp.AppendString(o, z.SharedFilter)
+		if (zb0001Mask & 0x10) == 0 { // if not omitted
+			// string "x"
+			o = append(o, 0xa1, 0x78)
+			o = msgp.AppendInt64(o, z.ExpiresAtNS)
+		}
+		// string "m"
+		o = append(o, 0xa1, 0x6d)
+		o = msgp.AppendBytes(o, z.Publish)
+	}
+	return
+}
+
+// UnmarshalMsg implements msgp.Unmarshaler
+func (z *qos2OutgoingWire) UnmarshalMsg(bts []byte) (o []byte, err error) {
+	var field []byte
+	_ = field
+	var zb0001 uint32
+	zb0001, bts, err = msgp.ReadMapHeaderBytes(bts)
+	if err != nil {
+		err = msgp.WrapError(err)
+		return
+	}
+	for zb0001 > 0 {
+		zb0001--
+		field, bts, err = msgp.ReadMapKeyZC(bts)
+		if err != nil {
+			err = msgp.WrapError(err)
+			return
+		}
+		switch msgp.UnsafeString(field) {
+		case "p":
+			z.PacketID, bts, err = msgp.ReadUint16Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "PacketID")
+				return
+			}
+		case "o":
+			z.Sequence, bts, err = msgp.ReadUint64Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Sequence")
+				return
+			}
+		case "s":
+			z.Stage, bts, err = msgp.ReadByteBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Stage")
+				return
+			}
+		case "f":
+			z.SharedFilter, bts, err = msgp.ReadStringBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "SharedFilter")
+				return
+			}
+		case "x":
+			z.ExpiresAtNS, bts, err = msgp.ReadInt64Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "ExpiresAtNS")
+				return
+			}
+		case "m":
+			z.Publish, bts, err = msgp.ReadBytesBytes(bts, z.Publish)
+			if err != nil {
+				err = msgp.WrapError(err, "Publish")
+				return
+			}
+		default:
+			bts, err = msgp.Skip(bts)
+			if err != nil {
+				err = msgp.WrapError(err)
+				return
+			}
+		}
+	}
+	o = bts
+	return
+}
+
+// Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
+func (z *qos2OutgoingWire) Msgsize() (s int) {
+	s = 1 + 2 + msgp.Uint16Size + 2 + msgp.Uint64Size + 2 + msgp.ByteSize + 2 + msgp.StringPrefixSize + len(z.SharedFilter) + 2 + msgp.Int64Size + 2 + msgp.BytesPrefixSize + len(z.Publish)
+	return
+}
+
+// MarshalMsg implements msgp.Marshaler
+func (z queueIdentityWire) MarshalMsg(b []byte) (o []byte, err error) {
+	o = msgp.Require(b, z.Msgsize())
+	// check for omitted fields
+	zb0001Len := uint32(2)
+	var zb0001Mask uint8 /* 2 bits */
+	_ = zb0001Mask
+	if z.Generation == 0 {
+		zb0001Len--
+		zb0001Mask |= 0x2
+	}
+	// variable map header, size zb0001Len
+	o = append(o, 0x80|uint8(zb0001Len))
+
+	// skip if no fields are to be emitted
+	if zb0001Len != 0 {
+		// string "c"
+		o = append(o, 0xa1, 0x63)
+		o = msgp.AppendString(o, z.ClientID)
+		if (zb0001Mask & 0x2) == 0 { // if not omitted
+			// string "g"
+			o = append(o, 0xa1, 0x67)
+			o = msgp.AppendUint64(o, z.Generation)
+		}
+	}
+	return
+}
+
+// UnmarshalMsg implements msgp.Unmarshaler
+func (z *queueIdentityWire) UnmarshalMsg(bts []byte) (o []byte, err error) {
+	var field []byte
+	_ = field
+	var zb0001 uint32
+	zb0001, bts, err = msgp.ReadMapHeaderBytes(bts)
+	if err != nil {
+		err = msgp.WrapError(err)
+		return
+	}
+	for zb0001 > 0 {
+		zb0001--
+		field, bts, err = msgp.ReadMapKeyZC(bts)
+		if err != nil {
+			err = msgp.WrapError(err)
+			return
+		}
+		switch msgp.UnsafeString(field) {
+		case "c":
+			z.ClientID, bts, err = msgp.ReadStringBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "ClientID")
+				return
+			}
+		case "g":
+			z.Generation, bts, err = msgp.ReadUint64Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Generation")
+				return
+			}
+		default:
+			bts, err = msgp.Skip(bts)
+			if err != nil {
+				err = msgp.WrapError(err)
+				return
+			}
+		}
+	}
+	o = bts
+	return
+}
+
+// Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
+func (z queueIdentityWire) Msgsize() (s int) {
+	s = 1 + 2 + msgp.StringPrefixSize + len(z.ClientID) + 2 + msgp.Uint64Size
+	return
+}
+
+// MarshalMsg implements msgp.Marshaler
 func (z *removeSubscriptionWire) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
 	// check for omitted fields
@@ -949,8 +1493,8 @@ func (z *removeSubscriptionWire) Msgsize() (s int) {
 func (z *replyWire) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
 	// check for omitted fields
-	zb0001Len := uint32(14)
-	var zb0001Mask uint16 /* 14 bits */
+	zb0001Len := uint32(22)
+	var zb0001Mask uint32 /* 22 bits */
 	_ = zb0001Mask
 	if z.Error == "" {
 		zb0001Len--
@@ -960,44 +1504,68 @@ func (z *replyWire) MarshalMsg(b []byte) (o []byte, err error) {
 		zb0001Len--
 		zb0001Mask |= 0x4
 	}
-	if z.PrevOwnerNodeID == 0 {
+	if z.QueueGeneration == 0 {
 		zb0001Len--
 		zb0001Mask |= 0x8
 	}
-	if z.PrevEpoch == 0 {
+	if z.PrevQueueGeneration == 0 {
 		zb0001Len--
 		zb0001Mask |= 0x10
 	}
-	if z.PrevConnected == false {
+	if z.PrevOwnerNodeID == 0 {
 		zb0001Len--
 		zb0001Mask |= 0x20
 	}
-	if z.SessionPresent == false {
+	if z.PrevEpoch == 0 {
 		zb0001Len--
 		zb0001Mask |= 0x40
 	}
-	if z.SessionDeleted == false {
+	if z.PrevConnected == false {
 		zb0001Len--
 		zb0001Mask |= 0x80
 	}
-	if z.Fenced == false {
+	if z.SessionPresent == false {
 		zb0001Len--
 		zb0001Mask |= 0x100
 	}
-	if z.Duplicate == false {
+	if z.SessionDeleted == false {
 		zb0001Len--
 		zb0001Mask |= 0x200
 	}
-	if z.ExpiredSessions == 0 {
+	if z.Fenced == false {
 		zb0001Len--
 		zb0001Mask |= 0x400
 	}
-	if z.ExpiredRetained == 0 {
+	if z.Duplicate == false {
 		zb0001Len--
 		zb0001Mask |= 0x800
 	}
+	if z.ExpiredSessions == 0 {
+		zb0001Len--
+		zb0001Mask |= 0x1000
+	}
+	if z.ExpiredRetained == 0 {
+		zb0001Len--
+		zb0001Mask |= 0x2000
+	}
+	if z.Will == nil {
+		zb0001Len--
+		zb0001Mask |= 0x40000
+	}
+	if z.WillPublishAtNS == 0 {
+		zb0001Len--
+		zb0001Mask |= 0x80000
+	}
+	if z.WillRequired == false {
+		zb0001Len--
+		zb0001Mask |= 0x100000
+	}
+	if z.WillAttemptID == 0 {
+		zb0001Len--
+		zb0001Mask |= 0x200000
+	}
 	// variable map header, size zb0001Len
-	o = append(o, 0x80|uint8(zb0001Len))
+	o = msgp.AppendMapHeader(o, zb0001Len)
 
 	// skip if no fields are to be emitted
 	if zb0001Len != 0 {
@@ -1015,46 +1583,56 @@ func (z *replyWire) MarshalMsg(b []byte) (o []byte, err error) {
 			o = msgp.AppendUint64(o, z.SessionEpoch)
 		}
 		if (zb0001Mask & 0x8) == 0 { // if not omitted
+			// string "qg"
+			o = append(o, 0xa2, 0x71, 0x67)
+			o = msgp.AppendUint64(o, z.QueueGeneration)
+		}
+		if (zb0001Mask & 0x10) == 0 { // if not omitted
+			// string "pqg"
+			o = append(o, 0xa3, 0x70, 0x71, 0x67)
+			o = msgp.AppendUint64(o, z.PrevQueueGeneration)
+		}
+		if (zb0001Mask & 0x20) == 0 { // if not omitted
 			// string "po"
 			o = append(o, 0xa2, 0x70, 0x6f)
 			o = msgp.AppendUint64(o, z.PrevOwnerNodeID)
 		}
-		if (zb0001Mask & 0x10) == 0 { // if not omitted
+		if (zb0001Mask & 0x40) == 0 { // if not omitted
 			// string "pe"
 			o = append(o, 0xa2, 0x70, 0x65)
 			o = msgp.AppendUint64(o, z.PrevEpoch)
 		}
-		if (zb0001Mask & 0x20) == 0 { // if not omitted
+		if (zb0001Mask & 0x80) == 0 { // if not omitted
 			// string "pc"
 			o = append(o, 0xa2, 0x70, 0x63)
 			o = msgp.AppendBool(o, z.PrevConnected)
 		}
-		if (zb0001Mask & 0x40) == 0 { // if not omitted
+		if (zb0001Mask & 0x100) == 0 { // if not omitted
 			// string "sp"
 			o = append(o, 0xa2, 0x73, 0x70)
 			o = msgp.AppendBool(o, z.SessionPresent)
 		}
-		if (zb0001Mask & 0x80) == 0 { // if not omitted
+		if (zb0001Mask & 0x200) == 0 { // if not omitted
 			// string "sd"
 			o = append(o, 0xa2, 0x73, 0x64)
 			o = msgp.AppendBool(o, z.SessionDeleted)
 		}
-		if (zb0001Mask & 0x100) == 0 { // if not omitted
+		if (zb0001Mask & 0x400) == 0 { // if not omitted
 			// string "f"
 			o = append(o, 0xa1, 0x66)
 			o = msgp.AppendBool(o, z.Fenced)
 		}
-		if (zb0001Mask & 0x200) == 0 { // if not omitted
+		if (zb0001Mask & 0x800) == 0 { // if not omitted
 			// string "d"
 			o = append(o, 0xa1, 0x64)
 			o = msgp.AppendBool(o, z.Duplicate)
 		}
-		if (zb0001Mask & 0x400) == 0 { // if not omitted
+		if (zb0001Mask & 0x1000) == 0 { // if not omitted
 			// string "es"
 			o = append(o, 0xa2, 0x65, 0x73)
 			o = msgp.AppendUint32(o, z.ExpiredSessions)
 		}
-		if (zb0001Mask & 0x800) == 0 { // if not omitted
+		if (zb0001Mask & 0x2000) == 0 { // if not omitted
 			// string "er"
 			o = append(o, 0xa2, 0x65, 0x72)
 			o = msgp.AppendUint32(o, z.ExpiredRetained)
@@ -1072,6 +1650,48 @@ func (z *replyWire) MarshalMsg(b []byte) (o []byte, err error) {
 		if err != nil {
 			err = msgp.WrapError(err, "QoS2InboundPIDs")
 			return
+		}
+		// string "qos"
+		o = append(o, 0xa3, 0x71, 0x6f, 0x73)
+		o, err = z.QoS2Outgoing.MarshalMsg(o)
+		if err != nil {
+			err = msgp.WrapError(err, "QoS2Outgoing")
+			return
+		}
+		// string "eq"
+		o = append(o, 0xa2, 0x65, 0x71)
+		o, err = z.ExpiredQueues.MarshalMsg(o)
+		if err != nil {
+			err = msgp.WrapError(err, "ExpiredQueues")
+			return
+		}
+		if (zb0001Mask & 0x40000) == 0 { // if not omitted
+			// string "w"
+			o = append(o, 0xa1, 0x77)
+			if z.Will == nil {
+				o = msgp.AppendNil(o)
+			} else {
+				o, err = z.Will.MarshalMsg(o)
+				if err != nil {
+					err = msgp.WrapError(err, "Will")
+					return
+				}
+			}
+		}
+		if (zb0001Mask & 0x80000) == 0 { // if not omitted
+			// string "wp"
+			o = append(o, 0xa2, 0x77, 0x70)
+			o = msgp.AppendInt64(o, z.WillPublishAtNS)
+		}
+		if (zb0001Mask & 0x100000) == 0 { // if not omitted
+			// string "wr"
+			o = append(o, 0xa2, 0x77, 0x72)
+			o = msgp.AppendBool(o, z.WillRequired)
+		}
+		if (zb0001Mask & 0x200000) == 0 { // if not omitted
+			// string "wa"
+			o = append(o, 0xa2, 0x77, 0x61)
+			o = msgp.AppendUint64(o, z.WillAttemptID)
 		}
 	}
 	return
@@ -1111,6 +1731,18 @@ func (z *replyWire) UnmarshalMsg(bts []byte) (o []byte, err error) {
 			z.SessionEpoch, bts, err = msgp.ReadUint64Bytes(bts)
 			if err != nil {
 				err = msgp.WrapError(err, "SessionEpoch")
+				return
+			}
+		case "qg":
+			z.QueueGeneration, bts, err = msgp.ReadUint64Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "QueueGeneration")
+				return
+			}
+		case "pqg":
+			z.PrevQueueGeneration, bts, err = msgp.ReadUint64Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "PrevQueueGeneration")
 				return
 			}
 		case "po":
@@ -1179,6 +1811,53 @@ func (z *replyWire) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				err = msgp.WrapError(err, "QoS2InboundPIDs")
 				return
 			}
+		case "qos":
+			bts, err = z.QoS2Outgoing.UnmarshalMsg(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "QoS2Outgoing")
+				return
+			}
+		case "eq":
+			bts, err = z.ExpiredQueues.UnmarshalMsg(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "ExpiredQueues")
+				return
+			}
+		case "w":
+			if msgp.IsNil(bts) {
+				bts, err = msgp.ReadNilBytes(bts)
+				if err != nil {
+					return
+				}
+				z.Will = nil
+			} else {
+				if z.Will == nil {
+					z.Will = new(willWire)
+				}
+				bts, err = z.Will.UnmarshalMsg(bts)
+				if err != nil {
+					err = msgp.WrapError(err, "Will")
+					return
+				}
+			}
+		case "wp":
+			z.WillPublishAtNS, bts, err = msgp.ReadInt64Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "WillPublishAtNS")
+				return
+			}
+		case "wr":
+			z.WillRequired, bts, err = msgp.ReadBoolBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "WillRequired")
+				return
+			}
+		case "wa":
+			z.WillAttemptID, bts, err = msgp.ReadUint64Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "WillAttemptID")
+				return
+			}
 		default:
 			bts, err = msgp.Skip(bts)
 			if err != nil {
@@ -1193,7 +1872,13 @@ func (z *replyWire) UnmarshalMsg(bts []byte) (o []byte, err error) {
 
 // Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
 func (z *replyWire) Msgsize() (s int) {
-	s = 1 + 2 + msgp.Uint64Size + 4 + msgp.StringPrefixSize + len(z.Error) + 3 + msgp.Uint64Size + 3 + msgp.Uint64Size + 3 + msgp.Uint64Size + 3 + msgp.BoolSize + 3 + msgp.BoolSize + 3 + msgp.BoolSize + 2 + msgp.BoolSize + 2 + msgp.BoolSize + 3 + msgp.Uint32Size + 3 + msgp.Uint32Size + 5 + z.Subscriptions.Msgsize() + 5 + z.QoS2InboundPIDs.Msgsize()
+	s = 3 + 2 + msgp.Uint64Size + 4 + msgp.StringPrefixSize + len(z.Error) + 3 + msgp.Uint64Size + 3 + msgp.Uint64Size + 4 + msgp.Uint64Size + 3 + msgp.Uint64Size + 3 + msgp.Uint64Size + 3 + msgp.BoolSize + 3 + msgp.BoolSize + 3 + msgp.BoolSize + 2 + msgp.BoolSize + 2 + msgp.BoolSize + 3 + msgp.Uint32Size + 3 + msgp.Uint32Size + 5 + z.Subscriptions.Msgsize() + 5 + z.QoS2InboundPIDs.Msgsize() + 4 + z.QoS2Outgoing.Msgsize() + 3 + z.ExpiredQueues.Msgsize() + 2
+	if z.Will == nil {
+		s += msgp.NilSize
+	} else {
+		s += z.Will.Msgsize()
+	}
+	s += 3 + msgp.Int64Size + 3 + msgp.BoolSize + 3 + msgp.Uint64Size
 	return
 }
 
@@ -1201,8 +1886,8 @@ func (z *replyWire) Msgsize() (s int) {
 func (z *retainedWire) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
 	// check for omitted fields
-	zb0001Len := uint32(10)
-	var zb0001Mask uint16 /* 10 bits */
+	zb0001Len := uint32(11)
+	var zb0001Mask uint16 /* 11 bits */
 	_ = zb0001Mask
 	if z.QoS == 0 {
 		zb0001Len--
@@ -1287,6 +1972,13 @@ func (z *retainedWire) MarshalMsg(b []byte) (o []byte, err error) {
 			o = append(o, 0xa1, 0x75)
 			o = msgp.AppendInt64(o, z.UpdatedAtNS)
 		}
+		// string "up"
+		o = append(o, 0xa2, 0x75, 0x70)
+		o, err = z.UserProperties.MarshalMsg(o)
+		if err != nil {
+			err = msgp.WrapError(err, "UserProperties")
+			return
+		}
 	}
 	return
 }
@@ -1369,6 +2061,12 @@ func (z *retainedWire) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				err = msgp.WrapError(err, "UpdatedAtNS")
 				return
 			}
+		case "up":
+			bts, err = z.UserProperties.UnmarshalMsg(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "UserProperties")
+				return
+			}
 		default:
 			bts, err = msgp.Skip(bts)
 			if err != nil {
@@ -1383,7 +2081,7 @@ func (z *retainedWire) UnmarshalMsg(bts []byte) (o []byte, err error) {
 
 // Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
 func (z *retainedWire) Msgsize() (s int) {
-	s = 1 + 2 + msgp.StringPrefixSize + len(z.Topic) + 2 + msgp.BytesPrefixSize + len(z.Payload) + 2 + msgp.ByteSize + 2 + msgp.Int64Size + 2 + msgp.ByteSize + 3 + msgp.BoolSize + 3 + msgp.StringPrefixSize + len(z.ContentType) + 3 + msgp.StringPrefixSize + len(z.ResponseTopic) + 3 + msgp.BytesPrefixSize + len(z.CorrelationData) + 2 + msgp.Int64Size
+	s = 1 + 2 + msgp.StringPrefixSize + len(z.Topic) + 2 + msgp.BytesPrefixSize + len(z.Payload) + 2 + msgp.ByteSize + 2 + msgp.Int64Size + 2 + msgp.ByteSize + 3 + msgp.BoolSize + 3 + msgp.StringPrefixSize + len(z.ContentType) + 3 + msgp.StringPrefixSize + len(z.ResponseTopic) + 3 + msgp.BytesPrefixSize + len(z.CorrelationData) + 2 + msgp.Int64Size + 3 + z.UserProperties.Msgsize()
 	return
 }
 
@@ -1391,35 +2089,55 @@ func (z *retainedWire) Msgsize() (s int) {
 func (z *sessionWire) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
 	// check for omitted fields
-	zb0001Len := uint32(11)
-	var zb0001Mask uint16 /* 11 bits */
+	zb0001Len := uint32(17)
+	var zb0001Mask uint32 /* 17 bits */
 	_ = zb0001Mask
-	if z.CleanSession == false {
+	if z.QueueGeneration == 0 {
 		zb0001Len--
 		zb0001Mask |= 0x8
 	}
-	if z.Connected == false {
+	if z.CleanSession == false {
 		zb0001Len--
 		zb0001Mask |= 0x10
 	}
-	if z.SessionExpiryNS == 0 {
+	if z.Connected == false {
 		zb0001Len--
 		zb0001Mask |= 0x20
 	}
-	if z.DisconnectedAtNS == 0 {
+	if z.SessionExpiryNS == 0 {
 		zb0001Len--
 		zb0001Mask |= 0x40
 	}
-	if z.Will == nil {
+	if z.DisconnectedAtNS == 0 {
 		zb0001Len--
 		zb0001Mask |= 0x80
 	}
-	if z.UpdatedAtNS == 0 {
+	if z.WillPublishAtNS == 0 {
+		zb0001Len--
+		zb0001Mask |= 0x100
+	}
+	if z.WillPublishing == false {
+		zb0001Len--
+		zb0001Mask |= 0x200
+	}
+	if z.WillLeaseUntilNS == 0 {
 		zb0001Len--
 		zb0001Mask |= 0x400
 	}
+	if z.WillAttemptID == 0 {
+		zb0001Len--
+		zb0001Mask |= 0x800
+	}
+	if z.Will == nil {
+		zb0001Len--
+		zb0001Mask |= 0x1000
+	}
+	if z.UpdatedAtNS == 0 {
+		zb0001Len--
+		zb0001Mask |= 0x10000
+	}
 	// variable map header, size zb0001Len
-	o = append(o, 0x80|uint8(zb0001Len))
+	o = msgp.AppendMapHeader(o, zb0001Len)
 
 	// skip if no fields are to be emitted
 	if zb0001Len != 0 {
@@ -1433,26 +2151,51 @@ func (z *sessionWire) MarshalMsg(b []byte) (o []byte, err error) {
 		o = append(o, 0xa1, 0x65)
 		o = msgp.AppendUint64(o, z.Epoch)
 		if (zb0001Mask & 0x8) == 0 { // if not omitted
+			// string "qg"
+			o = append(o, 0xa2, 0x71, 0x67)
+			o = msgp.AppendUint64(o, z.QueueGeneration)
+		}
+		if (zb0001Mask & 0x10) == 0 { // if not omitted
 			// string "cs"
 			o = append(o, 0xa2, 0x63, 0x73)
 			o = msgp.AppendBool(o, z.CleanSession)
 		}
-		if (zb0001Mask & 0x10) == 0 { // if not omitted
+		if (zb0001Mask & 0x20) == 0 { // if not omitted
 			// string "cn"
 			o = append(o, 0xa2, 0x63, 0x6e)
 			o = msgp.AppendBool(o, z.Connected)
 		}
-		if (zb0001Mask & 0x20) == 0 { // if not omitted
+		if (zb0001Mask & 0x40) == 0 { // if not omitted
 			// string "se"
 			o = append(o, 0xa2, 0x73, 0x65)
 			o = msgp.AppendInt64(o, z.SessionExpiryNS)
 		}
-		if (zb0001Mask & 0x40) == 0 { // if not omitted
+		if (zb0001Mask & 0x80) == 0 { // if not omitted
 			// string "da"
 			o = append(o, 0xa2, 0x64, 0x61)
 			o = msgp.AppendInt64(o, z.DisconnectedAtNS)
 		}
-		if (zb0001Mask & 0x80) == 0 { // if not omitted
+		if (zb0001Mask & 0x100) == 0 { // if not omitted
+			// string "wp"
+			o = append(o, 0xa2, 0x77, 0x70)
+			o = msgp.AppendInt64(o, z.WillPublishAtNS)
+		}
+		if (zb0001Mask & 0x200) == 0 { // if not omitted
+			// string "wi"
+			o = append(o, 0xa2, 0x77, 0x69)
+			o = msgp.AppendBool(o, z.WillPublishing)
+		}
+		if (zb0001Mask & 0x400) == 0 { // if not omitted
+			// string "wl"
+			o = append(o, 0xa2, 0x77, 0x6c)
+			o = msgp.AppendInt64(o, z.WillLeaseUntilNS)
+		}
+		if (zb0001Mask & 0x800) == 0 { // if not omitted
+			// string "wa"
+			o = append(o, 0xa2, 0x77, 0x61)
+			o = msgp.AppendUint64(o, z.WillAttemptID)
+		}
+		if (zb0001Mask & 0x1000) == 0 { // if not omitted
 			// string "w"
 			o = append(o, 0xa1, 0x77)
 			if z.Will == nil {
@@ -1479,7 +2222,14 @@ func (z *sessionWire) MarshalMsg(b []byte) (o []byte, err error) {
 			err = msgp.WrapError(err, "QoS2InboundPIDs")
 			return
 		}
-		if (zb0001Mask & 0x400) == 0 { // if not omitted
+		// string "qo"
+		o = append(o, 0xa2, 0x71, 0x6f)
+		o, err = z.QoS2Outgoing.MarshalMsg(o)
+		if err != nil {
+			err = msgp.WrapError(err, "QoS2Outgoing")
+			return
+		}
+		if (zb0001Mask & 0x10000) == 0 { // if not omitted
 			// string "u"
 			o = append(o, 0xa1, 0x75)
 			o = msgp.AppendInt64(o, z.UpdatedAtNS)
@@ -1524,6 +2274,12 @@ func (z *sessionWire) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				err = msgp.WrapError(err, "Epoch")
 				return
 			}
+		case "qg":
+			z.QueueGeneration, bts, err = msgp.ReadUint64Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "QueueGeneration")
+				return
+			}
 		case "cs":
 			z.CleanSession, bts, err = msgp.ReadBoolBytes(bts)
 			if err != nil {
@@ -1546,6 +2302,30 @@ func (z *sessionWire) UnmarshalMsg(bts []byte) (o []byte, err error) {
 			z.DisconnectedAtNS, bts, err = msgp.ReadInt64Bytes(bts)
 			if err != nil {
 				err = msgp.WrapError(err, "DisconnectedAtNS")
+				return
+			}
+		case "wp":
+			z.WillPublishAtNS, bts, err = msgp.ReadInt64Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "WillPublishAtNS")
+				return
+			}
+		case "wi":
+			z.WillPublishing, bts, err = msgp.ReadBoolBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "WillPublishing")
+				return
+			}
+		case "wl":
+			z.WillLeaseUntilNS, bts, err = msgp.ReadInt64Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "WillLeaseUntilNS")
+				return
+			}
+		case "wa":
+			z.WillAttemptID, bts, err = msgp.ReadUint64Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "WillAttemptID")
 				return
 			}
 		case "w":
@@ -1577,6 +2357,12 @@ func (z *sessionWire) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				err = msgp.WrapError(err, "QoS2InboundPIDs")
 				return
 			}
+		case "qo":
+			bts, err = z.QoS2Outgoing.UnmarshalMsg(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "QoS2Outgoing")
+				return
+			}
 		case "u":
 			z.UpdatedAtNS, bts, err = msgp.ReadInt64Bytes(bts)
 			if err != nil {
@@ -1597,13 +2383,13 @@ func (z *sessionWire) UnmarshalMsg(bts []byte) (o []byte, err error) {
 
 // Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
 func (z *sessionWire) Msgsize() (s int) {
-	s = 1 + 2 + msgp.StringPrefixSize + len(z.ClientID) + 2 + msgp.Uint64Size + 2 + msgp.Uint64Size + 3 + msgp.BoolSize + 3 + msgp.BoolSize + 3 + msgp.Int64Size + 3 + msgp.Int64Size + 2
+	s = 3 + 2 + msgp.StringPrefixSize + len(z.ClientID) + 2 + msgp.Uint64Size + 2 + msgp.Uint64Size + 3 + msgp.Uint64Size + 3 + msgp.BoolSize + 3 + msgp.BoolSize + 3 + msgp.Int64Size + 3 + msgp.Int64Size + 3 + msgp.Int64Size + 3 + msgp.BoolSize + 3 + msgp.Int64Size + 3 + msgp.Uint64Size + 2
 	if z.Will == nil {
 		s += msgp.NilSize
 	} else {
 		s += z.Will.Msgsize()
 	}
-	s += 2 + z.Subscriptions.Msgsize() + 2 + z.QoS2InboundPIDs.Msgsize() + 2 + msgp.Int64Size
+	s += 2 + z.Subscriptions.Msgsize() + 2 + z.QoS2InboundPIDs.Msgsize() + 3 + z.QoS2Outgoing.Msgsize() + 2 + msgp.Int64Size
 	return
 }
 
@@ -1611,8 +2397,8 @@ func (z *sessionWire) Msgsize() (s int) {
 func (z *setRetainedWire) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
 	// check for omitted fields
-	zb0001Len := uint32(10)
-	var zb0001Mask uint16 /* 10 bits */
+	zb0001Len := uint32(11)
+	var zb0001Mask uint16 /* 11 bits */
 	_ = zb0001Mask
 	if z.Payload == nil {
 		zb0001Len--
@@ -1703,6 +2489,13 @@ func (z *setRetainedWire) MarshalMsg(b []byte) (o []byte, err error) {
 			o = append(o, 0xa1, 0x6e)
 			o = msgp.AppendInt64(o, z.NowUnixNS)
 		}
+		// string "up"
+		o = append(o, 0xa2, 0x75, 0x70)
+		o, err = z.UserProperties.MarshalMsg(o)
+		if err != nil {
+			err = msgp.WrapError(err, "UserProperties")
+			return
+		}
 	}
 	return
 }
@@ -1785,6 +2578,12 @@ func (z *setRetainedWire) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				err = msgp.WrapError(err, "NowUnixNS")
 				return
 			}
+		case "up":
+			bts, err = z.UserProperties.UnmarshalMsg(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "UserProperties")
+				return
+			}
 		default:
 			bts, err = msgp.Skip(bts)
 			if err != nil {
@@ -1799,7 +2598,7 @@ func (z *setRetainedWire) UnmarshalMsg(bts []byte) (o []byte, err error) {
 
 // Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
 func (z *setRetainedWire) Msgsize() (s int) {
-	s = 1 + 2 + msgp.StringPrefixSize + len(z.Topic) + 2 + msgp.BytesPrefixSize + len(z.Payload) + 2 + msgp.ByteSize + 2 + msgp.Int64Size + 2 + msgp.ByteSize + 3 + msgp.BoolSize + 3 + msgp.StringPrefixSize + len(z.ContentType) + 3 + msgp.StringPrefixSize + len(z.ResponseTopic) + 3 + msgp.BytesPrefixSize + len(z.CorrelationData) + 2 + msgp.Int64Size
+	s = 1 + 2 + msgp.StringPrefixSize + len(z.Topic) + 2 + msgp.BytesPrefixSize + len(z.Payload) + 2 + msgp.ByteSize + 2 + msgp.Int64Size + 2 + msgp.ByteSize + 3 + msgp.BoolSize + 3 + msgp.StringPrefixSize + len(z.ContentType) + 3 + msgp.StringPrefixSize + len(z.ResponseTopic) + 3 + msgp.BytesPrefixSize + len(z.CorrelationData) + 2 + msgp.Int64Size + 3 + z.UserProperties.Msgsize()
 	return
 }
 
@@ -2140,100 +2939,195 @@ func (z *subscriptionWire) Msgsize() (s int) {
 }
 
 // MarshalMsg implements msgp.Marshaler
+func (z willUserPropertyWire) MarshalMsg(b []byte) (o []byte, err error) {
+	o = msgp.Require(b, z.Msgsize())
+	// map header, size 2
+	// string "k"
+	o = append(o, 0x82, 0xa1, 0x6b)
+	o = msgp.AppendString(o, z.Key)
+	// string "v"
+	o = append(o, 0xa1, 0x76)
+	o = msgp.AppendString(o, z.Value)
+	return
+}
+
+// UnmarshalMsg implements msgp.Unmarshaler
+func (z *willUserPropertyWire) UnmarshalMsg(bts []byte) (o []byte, err error) {
+	var field []byte
+	_ = field
+	var zb0001 uint32
+	zb0001, bts, err = msgp.ReadMapHeaderBytes(bts)
+	if err != nil {
+		err = msgp.WrapError(err)
+		return
+	}
+	for zb0001 > 0 {
+		zb0001--
+		field, bts, err = msgp.ReadMapKeyZC(bts)
+		if err != nil {
+			err = msgp.WrapError(err)
+			return
+		}
+		switch msgp.UnsafeString(field) {
+		case "k":
+			z.Key, bts, err = msgp.ReadStringBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Key")
+				return
+			}
+		case "v":
+			z.Value, bts, err = msgp.ReadStringBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Value")
+				return
+			}
+		default:
+			bts, err = msgp.Skip(bts)
+			if err != nil {
+				err = msgp.WrapError(err)
+				return
+			}
+		}
+	}
+	o = bts
+	return
+}
+
+// Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
+func (z willUserPropertyWire) Msgsize() (s int) {
+	s = 1 + 2 + msgp.StringPrefixSize + len(z.Key) + 2 + msgp.StringPrefixSize + len(z.Value)
+	return
+}
+
+// MarshalMsg implements msgp.Marshaler
 func (z *willWire) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
 	// check for omitted fields
-	zb0001Len := uint32(10)
-	var zb0001Mask uint16 /* 10 bits */
+	zb0001Len := uint32(14)
+	var zb0001Mask uint16 /* 14 bits */
 	_ = zb0001Mask
-	if z.Payload == nil {
+	if z.Username == "" {
 		zb0001Len--
-		zb0001Mask |= 0x2
+		zb0001Mask |= 0x1
 	}
-	if z.QoS == 0 {
+	if z.Payload == nil {
 		zb0001Len--
 		zb0001Mask |= 0x4
 	}
-	if z.Retain == false {
+	if z.QoS == 0 {
 		zb0001Len--
 		zb0001Mask |= 0x8
 	}
-	if z.DelayIntervalSec == 0 {
+	if z.Retain == false {
 		zb0001Len--
 		zb0001Mask |= 0x10
 	}
-	if z.PayloadFormat == 0 {
+	if z.DelayIntervalSec == 0 {
 		zb0001Len--
 		zb0001Mask |= 0x20
 	}
-	if z.HasPayloadFormat == false {
+	if z.PayloadFormat == 0 {
 		zb0001Len--
 		zb0001Mask |= 0x40
 	}
-	if z.ContentType == "" {
+	if z.HasPayloadFormat == false {
 		zb0001Len--
 		zb0001Mask |= 0x80
 	}
-	if z.ResponseTopic == "" {
+	if z.ContentType == "" {
 		zb0001Len--
 		zb0001Mask |= 0x100
 	}
-	if z.CorrelationData == nil {
+	if z.ResponseTopic == "" {
 		zb0001Len--
 		zb0001Mask |= 0x200
+	}
+	if z.CorrelationData == nil {
+		zb0001Len--
+		zb0001Mask |= 0x400
+	}
+	if z.MessageExpirySec == 0 {
+		zb0001Len--
+		zb0001Mask |= 0x800
+	}
+	if z.HasMessageExpiry == false {
+		zb0001Len--
+		zb0001Mask |= 0x1000
 	}
 	// variable map header, size zb0001Len
 	o = append(o, 0x80|uint8(zb0001Len))
 
 	// skip if no fields are to be emitted
 	if zb0001Len != 0 {
+		if (zb0001Mask & 0x1) == 0 { // if not omitted
+			// string "u"
+			o = append(o, 0xa1, 0x75)
+			o = msgp.AppendString(o, z.Username)
+		}
 		// string "t"
 		o = append(o, 0xa1, 0x74)
 		o = msgp.AppendString(o, z.Topic)
-		if (zb0001Mask & 0x2) == 0 { // if not omitted
+		if (zb0001Mask & 0x4) == 0 { // if not omitted
 			// string "p"
 			o = append(o, 0xa1, 0x70)
 			o = msgp.AppendBytes(o, z.Payload)
 		}
-		if (zb0001Mask & 0x4) == 0 { // if not omitted
+		if (zb0001Mask & 0x8) == 0 { // if not omitted
 			// string "q"
 			o = append(o, 0xa1, 0x71)
 			o = msgp.AppendByte(o, z.QoS)
 		}
-		if (zb0001Mask & 0x8) == 0 { // if not omitted
+		if (zb0001Mask & 0x10) == 0 { // if not omitted
 			// string "r"
 			o = append(o, 0xa1, 0x72)
 			o = msgp.AppendBool(o, z.Retain)
 		}
-		if (zb0001Mask & 0x10) == 0 { // if not omitted
+		if (zb0001Mask & 0x20) == 0 { // if not omitted
 			// string "d"
 			o = append(o, 0xa1, 0x64)
 			o = msgp.AppendUint32(o, z.DelayIntervalSec)
 		}
-		if (zb0001Mask & 0x20) == 0 { // if not omitted
+		if (zb0001Mask & 0x40) == 0 { // if not omitted
 			// string "f"
 			o = append(o, 0xa1, 0x66)
 			o = msgp.AppendByte(o, z.PayloadFormat)
 		}
-		if (zb0001Mask & 0x40) == 0 { // if not omitted
+		if (zb0001Mask & 0x80) == 0 { // if not omitted
 			// string "hf"
 			o = append(o, 0xa2, 0x68, 0x66)
 			o = msgp.AppendBool(o, z.HasPayloadFormat)
 		}
-		if (zb0001Mask & 0x80) == 0 { // if not omitted
+		if (zb0001Mask & 0x100) == 0 { // if not omitted
 			// string "ct"
 			o = append(o, 0xa2, 0x63, 0x74)
 			o = msgp.AppendString(o, z.ContentType)
 		}
-		if (zb0001Mask & 0x100) == 0 { // if not omitted
+		if (zb0001Mask & 0x200) == 0 { // if not omitted
 			// string "rt"
 			o = append(o, 0xa2, 0x72, 0x74)
 			o = msgp.AppendString(o, z.ResponseTopic)
 		}
-		if (zb0001Mask & 0x200) == 0 { // if not omitted
+		if (zb0001Mask & 0x400) == 0 { // if not omitted
 			// string "cd"
 			o = append(o, 0xa2, 0x63, 0x64)
 			o = msgp.AppendBytes(o, z.CorrelationData)
+		}
+		if (zb0001Mask & 0x800) == 0 { // if not omitted
+			// string "me"
+			o = append(o, 0xa2, 0x6d, 0x65)
+			o = msgp.AppendUint32(o, z.MessageExpirySec)
+		}
+		if (zb0001Mask & 0x1000) == 0 { // if not omitted
+			// string "hme"
+			o = append(o, 0xa3, 0x68, 0x6d, 0x65)
+			o = msgp.AppendBool(o, z.HasMessageExpiry)
+		}
+		// string "up"
+		o = append(o, 0xa2, 0x75, 0x70)
+		o, err = z.UserProperties.MarshalMsg(o)
+		if err != nil {
+			err = msgp.WrapError(err, "UserProperties")
+			return
 		}
 	}
 	return
@@ -2257,6 +3151,12 @@ func (z *willWire) UnmarshalMsg(bts []byte) (o []byte, err error) {
 			return
 		}
 		switch msgp.UnsafeString(field) {
+		case "u":
+			z.Username, bts, err = msgp.ReadStringBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Username")
+				return
+			}
 		case "t":
 			z.Topic, bts, err = msgp.ReadStringBytes(bts)
 			if err != nil {
@@ -2317,6 +3217,24 @@ func (z *willWire) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				err = msgp.WrapError(err, "CorrelationData")
 				return
 			}
+		case "me":
+			z.MessageExpirySec, bts, err = msgp.ReadUint32Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "MessageExpirySec")
+				return
+			}
+		case "hme":
+			z.HasMessageExpiry, bts, err = msgp.ReadBoolBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "HasMessageExpiry")
+				return
+			}
+		case "up":
+			bts, err = z.UserProperties.UnmarshalMsg(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "UserProperties")
+				return
+			}
 		default:
 			bts, err = msgp.Skip(bts)
 			if err != nil {
@@ -2331,6 +3249,6 @@ func (z *willWire) UnmarshalMsg(bts []byte) (o []byte, err error) {
 
 // Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
 func (z *willWire) Msgsize() (s int) {
-	s = 1 + 2 + msgp.StringPrefixSize + len(z.Topic) + 2 + msgp.BytesPrefixSize + len(z.Payload) + 2 + msgp.ByteSize + 2 + msgp.BoolSize + 2 + msgp.Uint32Size + 2 + msgp.ByteSize + 3 + msgp.BoolSize + 3 + msgp.StringPrefixSize + len(z.ContentType) + 3 + msgp.StringPrefixSize + len(z.ResponseTopic) + 3 + msgp.BytesPrefixSize + len(z.CorrelationData)
+	s = 1 + 2 + msgp.StringPrefixSize + len(z.Username) + 2 + msgp.StringPrefixSize + len(z.Topic) + 2 + msgp.BytesPrefixSize + len(z.Payload) + 2 + msgp.ByteSize + 2 + msgp.BoolSize + 2 + msgp.Uint32Size + 2 + msgp.ByteSize + 3 + msgp.BoolSize + 3 + msgp.StringPrefixSize + len(z.ContentType) + 3 + msgp.StringPrefixSize + len(z.ResponseTopic) + 3 + msgp.BytesPrefixSize + len(z.CorrelationData) + 3 + msgp.Uint32Size + 4 + msgp.BoolSize + 3 + z.UserProperties.Msgsize()
 	return
 }

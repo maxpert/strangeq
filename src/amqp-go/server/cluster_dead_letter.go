@@ -37,7 +37,12 @@ const (
 	clusterDeadLetterSourceDeadline = 500 * time.Millisecond
 	clusterDeadLetterActivePages    = 48
 	clusterDeadLetterPayloadBudget  = 96 << 20
-	clusterDeadLetterLiveWindow     = time.Second
+	// A live hint must survive the longest permitted gap between worker
+	// attempts. Otherwise a legal three-second round followed by pressure
+	// backoff forgets an active consumer and the next page copies all of its
+	// bodies. Replies that show no consumer or a deep queue still revoke the
+	// hint immediately.
+	clusterDeadLetterLiveWindow = clusterDeadLetterDeadline + clusterDeadLetterMaxBackoff + clusterDeadLetterScan
 	// clusterDeadLetterLiveDepth bounds the ready and unacknowledged messages of
 	// a destination that still takes dead letters by reference. A deeper queue,
 	// or one without consumers, is a parking lot and takes copies, which leave

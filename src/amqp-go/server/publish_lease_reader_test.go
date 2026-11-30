@@ -16,7 +16,9 @@ import (
 // frame/lease FIFO ordering must be preserved.
 func TestLease_PendingHandoffDuringLeaseWait(t *testing.T) {
 	srv := newTransactionTestServer(t)
-	srv.Config.Network.PublishInflightBudgetBytes = 2000
+	// Install the small fixture limiter before the reader starts. Build has
+	// already initialized the production limiter from the default config.
+	srv.limiter = NewPublishLimiter(2000)
 	// m1+h1+b1 ≈ 1016 bytes of frame cost; +m2 (≈74) exceeds 1050 → m2 waits
 	// in the reader's pending buffer while h2 waits on the lease.
 	srv.frameQueueByteBudgetOverride = 1050
@@ -100,7 +102,11 @@ func TestLease_ZeroLengthBodyFrameIsNotProgress(t *testing.T) {
 	})
 
 	r := dialRaw(t, addr)
-	r.handshake("guest", "guest", 4, 1)
+	// Heartbeats can legitimately put a frame on the wire just before the
+	// body-stall teardown, making a one-byte EOF assertion race the heartbeat.
+	// The owed-body deadline is independent of heartbeat negotiation, so keep
+	// heartbeats disabled and isolate the behavior this test is proving.
+	r.handshake("guest", "guest", 4, 0)
 	r.openChannel(1)
 	r.declareQueue(1, "sl6z-q")
 	leaseConfirmSelect(t, r, 1)

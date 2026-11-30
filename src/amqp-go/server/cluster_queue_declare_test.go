@@ -1,0 +1,67 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/maxpert/amqp-go/broker"
+	"github.com/stretchr/testify/require"
+)
+
+type enumerableClusterMachine struct{ localClusterMachine }
+
+func (m *enumerableClusterMachine) SubmitEachShard(ctx context.Context, command []byte) ([][]byte, error) {
+	reply, err := m.Submit(ctx, "", command)
+	if err != nil {
+		return nil, err
+	}
+	return [][]byte{reply}, nil
+}
+
+func TestClusterQueueDeclareSemanticEquivalenceAndErrors(t *testing.T) {
+	b := NewClusterBroker(&localClusterMachine{})
+	_, _, _, err := b.DeclareQueueWithOwner("q", true, false, false, map[string]interface{}{
+		"x-message-ttl": int32(1000),
+	}, "conn")
+	require.NoError(t, err)
+
+	// Integer widths are one AMQP argument class, while the state machine still
+	// authoritatively checks the exact committed declaration on the retry.
+	_, _, _, err = b.DeclareQueueWithOwner("q", true, false, false, map[string]interface{}{
+		"x-message-ttl": int64(1000),
+	}, "conn")
+	require.NoError(t, err)
+
+	_, _, _, err = b.DeclareQueueWithOwner("q", true, false, false, map[string]interface{}{
+		"x-message-ttl": int32(2000),
+	}, "conn")
+	require.ErrorIs(t, err, broker.ErrInequivalentArgs)
+	require.Contains(t, err.Error(), "inequivalent arg 'x-message-ttl' for queue 'q' in vhost '/'")
+	require.Contains(t, err.Error(), "the value '2000' of type 'signedint'")
+
+	_, _, _, err = b.DeclareQueueWithOwner("q", false, false, false, map[string]interface{}{
+		"x-message-ttl": int32(1000),
+	}, "conn")
+	require.ErrorIs(t, err, broker.ErrInequivalentArgs)
+	require.Contains(t, err.Error(), "inequivalent arg 'durable' for queue 'q' in vhost '/'")
+
+	_, _, _, err = b.DeclareQueueWithOwner("exclusive", false, false, true, nil, "conn")
+	require.NoError(t, err)
+	_, _, _, err = b.DeclareQueueWithOwner("exclusive", false, false, false, nil, "conn")
+	require.ErrorIs(t, err, broker.ErrQueueLocked)
+	require.Contains(t, err.Error(), "exclusive access")
+}
+
+func TestClusterQueueDeclareMaxQueuesProtectsNewDeclarations(t *testing.T) {
+	b := NewClusterBroker(&enumerableClusterMachine{})
+	b.setMaxQueues(1)
+
+	_, err := b.DeclareQueue("q1", false, false, false, nil)
+	require.NoError(t, err)
+	_, err = b.DeclareQueue("q1", false, false, false, nil)
+	require.NoError(t, err, "an equivalent redeclare is allowed at the limit")
+	_, err = b.DeclareQueue("q2", false, false, false, nil)
+	require.True(t, errors.Is(err, broker.ErrQueueLimitReached))
+	require.Contains(t, err.Error(), "queue limit in cluster (1) is reached")
+}

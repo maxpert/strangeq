@@ -189,7 +189,17 @@ func (s *HTTPServer) Shutdown(ctx context.Context) error {
 	s.shutdownOnce.Do(func() {
 		close(s.shutdownCh)
 	})
-	return s.httpSrv.Shutdown(ctx)
+	s.mu.Lock()
+	ln := s.ln
+	s.mu.Unlock()
+	var closeErr error
+	if ln != nil {
+		closeErr = ln.Close()
+		if errors.Is(closeErr, net.ErrClosed) {
+			closeErr = nil
+		}
+	}
+	return errors.Join(closeErr, s.httpSrv.Shutdown(ctx))
 }
 
 // authenticate validates HTTP Bearer or Basic credentials when an Authenticator
@@ -288,7 +298,11 @@ func (s *HTTPServer) handlePublish(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	delivered := s.cfg.Server.PublishInternal(req.Topic, payload, req.QoS, req.Retain)
+	delivered, publishErr := s.cfg.Server.PublishInternalResult(req.Topic, payload, req.QoS, req.Retain)
+	if publishErr != nil {
+		writeHTTPJSONError(w, http.StatusServiceUnavailable, "MQTT publish failed")
+		return
+	}
 	writeHTTPJSON(w, http.StatusOK, httpPublishResponse{
 		Published: true,
 		Topic:     req.Topic,
@@ -315,12 +329,9 @@ func (s *HTTPServer) handleRetainedList(w http.ResponseWriter, r *http.Request) 
 	}
 
 	prefix := r.URL.Query().Get("prefix")
-	msgs := store.Match("#", time.Now().UnixNano())
+	msgs := store.Prefix(prefix, time.Now().UnixNano())
 	out := make([]httpRetainedView, 0, len(msgs))
 	for _, m := range msgs {
-		if prefix != "" && !strings.HasPrefix(m.Topic, prefix) {
-			continue
-		}
 		if s.cfg.Authenticator != nil && !s.cfg.Authenticator.AuthorizeMQTT(username, "", "subscribe", m.Topic, m.QoS, false) {
 			continue
 		}
@@ -362,7 +373,10 @@ func (s *HTTPServer) handleRetainedDelete(w http.ResponseWriter, r *http.Request
 		}
 	}
 
-	s.cfg.Server.PublishInternal(topic, nil, 0, true)
+	if _, err := s.cfg.Server.PublishInternalResult(topic, nil, 0, true); err != nil {
+		writeHTTPJSONError(w, http.StatusServiceUnavailable, "MQTT retained delete failed")
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 

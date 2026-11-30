@@ -2,221 +2,147 @@ package mqtt
 
 import (
 	"errors"
+	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/maxpert/amqp-go/protocol"
 )
 
-func TestMQTTTopicToAMQPRoutingKey(t *testing.T) {
-	cases := []struct {
-		in   string
-		want string
+func TestBridgeConcreteTopicTranslation(t *testing.T) {
+	tests := []struct {
+		topic string
+		key   string
 	}{
-		{"", ""},
 		{"single", "single"},
 		{"sensors/room1/temp", "sensors.room1.temp"},
 		{"/leading/slash", ".leading.slash"},
 		{"trailing/slash/", "trailing.slash."},
 		{"a//b", "a..b"},
 	}
-	for _, tc := range cases {
-		if got := MQTTTopicToAMQPRoutingKey(tc.in); got != tc.want {
-			t.Errorf("MQTTTopicToAMQPRoutingKey(%q) = %q, want %q", tc.in, got, tc.want)
-		}
-	}
-}
-
-func TestAMQPRoutingKeyToMQTTTopic(t *testing.T) {
-	cases := []struct {
-		in   string
-		want string
-	}{
-		{"", ""},
-		{"single", "single"},
-		{"sensors.room1.temp", "sensors/room1/temp"},
-		{".leading.dot", "/leading/dot"},
-		{"trailing.dot.", "trailing/dot/"},
-		{"a..b", "a//b"},
-	}
-	for _, tc := range cases {
-		if got := AMQPRoutingKeyToMQTTTopic(tc.in); got != tc.want {
-			t.Errorf("AMQPRoutingKeyToMQTTTopic(%q) = %q, want %q", tc.in, got, tc.want)
-		}
-	}
-}
-
-func TestMQTTFilterToAMQPBindingKey(t *testing.T) {
-	validCases := []struct {
-		in   string
-		want string
-	}{
-		{"single", "single"},
-		{"#", "#"},
-		{"+", "*"},
-		{"sensors/+/temp", "sensors.*.temp"},
-		{"sensors/#", "sensors.#"},
-		{"sensors/+/temp/#", "sensors.*.temp.#"},
-		{"+/+/+", "*.*.*"},
-		{"/a/+/b/#", ".a.*.b.#"},
-		{"a/b/", "a.b."},
-	}
-	for _, tc := range validCases {
-		got, err := MQTTFilterToAMQPBindingKey(tc.in)
-		if err != nil {
-			t.Errorf("MQTTFilterToAMQPBindingKey(%q) unexpected error: %v", tc.in, err)
+	for _, test := range tests {
+		key, err := MQTTTopicToAMQPRoutingKey(test.topic)
+		if err != nil || key != test.key {
+			t.Errorf("MQTTTopicToAMQPRoutingKey(%q) = %q, %v; want %q", test.topic, key, err, test.key)
 			continue
 		}
-		if got != tc.want {
-			t.Errorf("MQTTFilterToAMQPBindingKey(%q) = %q, want %q", tc.in, got, tc.want)
-		}
-	}
-
-	invalidCases := []struct {
-		in      string
-		wantErr error
-	}{
-		{"", ErrInvalidTopicFilter},
-		{"a\x00b", ErrInvalidTopicFilter},
-		{"sensors/#/temp", ErrInvalidTopicFilter},
-		{"#/#", ErrInvalidTopicFilter},
-		{"sensors/a+b/temp", ErrInvalidTopicFilter},
-		{"sensors/temp#", ErrInvalidTopicFilter},
-		{"sensors/*/temp", ErrInvalidTopicFilter},
-		{"sensors/a*b/temp", ErrInvalidTopicFilter},
-		{"sensors/v1.0/temp", ErrInvalidTopicFilter},
-		{"$SYS/#", ErrReservedTopicPrefix},
-		{"$SYS/broker/clients", ErrReservedTopicPrefix},
-		{"$share/workers/sensors/#", ErrReservedTopicPrefix},
-	}
-	for _, tc := range invalidCases {
-		got, err := MQTTFilterToAMQPBindingKey(tc.in)
-		if err == nil {
-			t.Errorf("MQTTFilterToAMQPBindingKey(%q) = %q, want error %v", tc.in, got, tc.wantErr)
-			continue
-		}
-		if !errors.Is(err, tc.wantErr) {
-			t.Errorf("MQTTFilterToAMQPBindingKey(%q) err = %v, want errors.Is(_, %v)", tc.in, err, tc.wantErr)
+		topic, err := AMQPRoutingKeyToMQTTTopic(key)
+		if err != nil || topic != test.topic {
+			t.Errorf("AMQPRoutingKeyToMQTTTopic(%q) = %q, %v; want %q", key, topic, err, test.topic)
 		}
 	}
 }
 
-func TestAMQPBindingKeyToMQTTFilter(t *testing.T) {
-	validCases := []struct {
-		in   string
-		want string
-	}{
-		{"single", "single"},
-		{"#", "#"},
-		{"*", "+"},
-		{"sensors.*.temp", "sensors/+/temp"},
-		{"sensors.#", "sensors/#"},
-		{"sensors.*.temp.#", "sensors/+/temp/#"},
-		{"*.*.*", "+/+/+"},
-		{".a.*.b.#", "/a/+/b/#"},
-		{"a.b.", "a/b/"},
+func TestBridgeConcreteTopicTranslationRejectsAmbiguity(t *testing.T) {
+	if _, err := MQTTTopicToAMQPRoutingKey("sensor/v1.2/temp"); !errors.Is(err, ErrAmbiguousMQTTTopic) {
+		t.Fatalf("MQTT ambiguity error = %v", err)
 	}
-	for _, tc := range validCases {
-		got, err := AMQPBindingKeyToMQTTFilter(tc.in)
-		if err != nil {
-			t.Errorf("AMQPBindingKeyToMQTTFilter(%q) unexpected error: %v", tc.in, err)
-			continue
-		}
-		if got != tc.want {
-			t.Errorf("AMQPBindingKeyToMQTTFilter(%q) = %q, want %q", tc.in, got, tc.want)
-		}
+	if _, err := AMQPRoutingKeyToMQTTTopic("sensor/room.temp"); !errors.Is(err, ErrAmbiguousAMQPKey) {
+		t.Fatalf("AMQP ambiguity error = %v", err)
 	}
-
-	invalidCases := []struct {
-		in      string
-		wantErr error
-	}{
-		{"", ErrInvalidBindingKey},
-		{"a\x00b", ErrInvalidBindingKey},
-		{"#.temp", ErrInvalidBindingKey},
-		{"sensors.#.temp", ErrInvalidBindingKey},
-		{"sensors.a*b.temp", ErrInvalidBindingKey},
-		{"sensors.a#b", ErrInvalidBindingKey},
-		{"sensors.a+b", ErrInvalidBindingKey},
-		{"sensors.a/b", ErrInvalidBindingKey},
-		{"$SYS.#", ErrReservedTopicPrefix},
+	if _, err := MQTTTopicToAMQPRoutingKey(strings.Repeat("a", 256)); !errors.Is(err, ErrAMQPRoutingKeySize) {
+		t.Fatal("256-byte routing key unexpectedly accepted")
 	}
-	for _, tc := range invalidCases {
-		got, err := AMQPBindingKeyToMQTTFilter(tc.in)
-		if err == nil {
-			t.Errorf("AMQPBindingKeyToMQTTFilter(%q) = %q, want error %v", tc.in, got, tc.wantErr)
-			continue
-		}
-		if !errors.Is(err, tc.wantErr) {
-			t.Errorf("AMQPBindingKeyToMQTTFilter(%q) err = %v, want errors.Is(_, %v)", tc.in, err, tc.wantErr)
+	for _, invalid := range []string{"", "a.+", "a.#", "a\x00b"} {
+		if _, err := AMQPRoutingKeyToMQTTTopic(invalid); err == nil {
+			t.Errorf("AMQPRoutingKeyToMQTTTopic(%q) succeeded", invalid)
 		}
 	}
 }
 
-func TestBridgeFilterRoundTrip(t *testing.T) {
-	filters := []string{
-		"telemetry/device-42/metrics",
-		"telemetry/+/metrics",
-		"telemetry/#",
-		"telemetry/+/sub/#",
-		"single",
-		"#",
-		"+",
+func TestBridgeMetadata(t *testing.T) {
+	qos, retain, err := bridgeMetadata(map[string]interface{}{headerQoS: int32(1), headerRetain: true})
+	if err != nil || qos != 1 || !retain {
+		t.Fatalf("bridgeMetadata = %d, %v, %v", qos, retain, err)
 	}
-	for _, f := range filters {
-		binding, err := MQTTFilterToAMQPBindingKey(f)
-		if err != nil {
-			t.Fatalf("MQTTFilterToAMQPBindingKey(%q): %v", f, err)
+	if _, _, err := bridgeMetadata(map[string]interface{}{headerQoS: int32(3)}); err == nil {
+		t.Fatal("qos 3 unexpectedly accepted")
+	}
+	for _, invalid := range []interface{}{int16(256), int32(256), int64(256), int32(-1)} {
+		if _, _, err := bridgeMetadata(map[string]interface{}{headerQoS: invalid}); err == nil {
+			t.Errorf("qos value %v unexpectedly accepted", invalid)
 		}
-		back, err := AMQPBindingKeyToMQTTFilter(binding)
-		if err != nil {
-			t.Fatalf("AMQPBindingKeyToMQTTFilter(%q): %v", binding, err)
-		}
-		if back != f {
-			t.Errorf("round-trip mismatch: %q -> %q -> %q", f, binding, back)
-		}
+	}
+	if _, _, err := bridgeMetadata(map[string]interface{}{headerRetain: "true"}); err == nil {
+		t.Fatal("string retain unexpectedly accepted")
 	}
 }
 
-func BenchmarkTopicTranslation(b *testing.B) {
-	b.Run("MQTTTopicToAMQPRoutingKey", func(b *testing.B) {
-		b.ReportAllocs()
-		var out string
-		for i := 0; i < b.N; i++ {
-			out = MQTTTopicToAMQPRoutingKey("factory/zone-a/line-3/sensor-42/temperature")
-		}
-		_ = out
-	})
+type bridgeTestBroker struct {
+	mu            sync.Mutex
+	consumers     map[string]*protocol.Consumer
+	registrations int
+}
 
-	b.Run("AMQPRoutingKeyToMQTTTopic", func(b *testing.B) {
-		b.ReportAllocs()
-		var out string
-		for i := 0; i < b.N; i++ {
-			out = AMQPRoutingKeyToMQTTTopic("factory.zone-a.line-3.sensor-42.temperature")
-		}
-		_ = out
-	})
+func (b *bridgeTestBroker) DeclareExchange(string, string, bool, bool, bool, map[string]interface{}) error {
+	return nil
+}
+func (b *bridgeTestBroker) DeclareQueue(name string, _, _, _ bool, _ map[string]interface{}) (*protocol.Queue, error) {
+	return protocol.NewQueue(name, true, false, false, nil), nil
+}
+func (b *bridgeTestBroker) BindQueue(string, string, string, map[string]interface{}) error {
+	return nil
+}
+func (b *bridgeTestBroker) PublishMessage(string, string, *protocol.Message) error { return nil }
+func (b *bridgeTestBroker) RegisterConsumer(_ string, id string, consumer *protocol.Consumer) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.consumers == nil {
+		b.consumers = make(map[string]*protocol.Consumer)
+	}
+	b.consumers[id] = consumer
+	b.registrations++
+	return nil
+}
+func (b *bridgeTestBroker) UnregisterConsumer(id string) error {
+	b.mu.Lock()
+	delete(b.consumers, id)
+	b.mu.Unlock()
+	return nil
+}
+func (b *bridgeTestBroker) AcknowledgeMessage(string, uint64, bool) error { return nil }
+func (b *bridgeTestBroker) NacknowledgeMessage(string, uint64, bool, bool) error {
+	return nil
+}
+func (b *bridgeTestBroker) GetConsumers() map[string]*protocol.Consumer {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make(map[string]*protocol.Consumer, len(b.consumers))
+	for id, consumer := range b.consumers {
+		out[id] = consumer
+	}
+	return out
+}
 
-	b.Run("MQTTFilterToAMQPBindingKey", func(b *testing.B) {
-		b.ReportAllocs()
-		var out string
-		var err error
-		for i := 0; i < b.N; i++ {
-			out, err = MQTTFilterToAMQPBindingKey("factory/+/line-3/+/temperature/#")
+func TestBridgeClosedConsumerChannelRecoversWithoutSpin(t *testing.T) {
+	broker := &bridgeTestBroker{}
+	bridge, err := NewBridge(broker, NewServer(Config{}))
+	if err != nil {
+		t.Fatalf("NewBridge: %v", err)
+	}
+	close(bridge.consumer.Messages)
+	time.Sleep(100 * time.Millisecond)
+	broker.mu.Lock()
+	registrations := broker.registrations
+	broker.mu.Unlock()
+	if registrations != 1 {
+		t.Fatalf("closed channel retried too quickly: %d registrations", registrations)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		broker.mu.Lock()
+		registrations = broker.registrations
+		broker.mu.Unlock()
+		if registrations == 2 {
+			break
 		}
-		if err != nil {
-			b.Fatal(err)
-		}
-		_ = out
-	})
-
-	b.Run("AMQPBindingKeyToMQTTFilter", func(b *testing.B) {
-		b.ReportAllocs()
-		var out string
-		var err error
-		for i := 0; i < b.N; i++ {
-			out, err = AMQPBindingKeyToMQTTFilter("factory.*.line-3.*.temperature.#")
-		}
-		if err != nil {
-			b.Fatal(err)
-		}
-		_ = out
-	})
+		time.Sleep(20 * time.Millisecond)
+	}
+	if registrations != 2 {
+		t.Fatalf("closed channel was not recovered: %d registrations", registrations)
+	}
+	if err := bridge.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
 }

@@ -27,9 +27,8 @@ type journalSegmentQuota struct {
 	// charged at admission, released once their append returned.
 	bounded int64
 	// inbound is what admitted peer appends may still add, charged and
-	// released the same way. It counts against the peer-append refusal and
-	// snapshot staging lines only: the leaders that sent those appends
-	// already debited them from this node's reported room.
+	// released the same way. It counts against local admissions. Leaders
+	// already debited their appends from this node's reported room.
 	inbound int64
 	// boundedTrace is a test seam. It sees each decision with the state it
 	// was made on: 'g' grant, 'x' refusal, 'f' release.

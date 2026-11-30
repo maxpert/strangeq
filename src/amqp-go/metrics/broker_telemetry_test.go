@@ -16,53 +16,6 @@ func newTestCollector(t *testing.T) *Collector {
 	return newCollector(prometheus.NewRegistry(), "amqp")
 }
 
-// TestRecoveryMetrics_CountersAndGauges checks that the recovery families move
-// by the called value.
-func TestRecoveryMetrics_CountersAndGauges(t *testing.T) {
-	c := newTestCollector(t)
-	c.RecordRecoveryFault("queue-recovery", "degraded")
-	c.RecordRecoveryFault("queue-recovery", "degraded")
-	c.RecordRecoveryFault("queue-recovery", "fatal")
-	c.RecordRecoveryFault("wal-scan", "benign")
-	c.RecordRecoveryDiscardedRecords("queue-recovery", 3)
-	c.RecordRecoveryDuration(0.25)
-	c.SetRecoveryMessagesRecovered(7)
-
-	assert.Equal(t, 2.0, testutil.ToFloat64(c.RecoveryFaultsTotal.WithLabelValues("queue-recovery", "degraded")))
-	assert.Equal(t, 1.0, testutil.ToFloat64(c.RecoveryFaultsTotal.WithLabelValues("queue-recovery", "fatal")))
-	assert.Equal(t, 3.0, testutil.ToFloat64(c.RecoveryDiscardedRecordsTotal.WithLabelValues("queue-recovery")))
-	assert.Equal(t, 1, testutil.CollectAndCount(c.RecoveryDurationSeconds))
-	assert.Equal(t, 7.0, testutil.ToFloat64(c.RecoveryMessagesRecovered))
-}
-
-// TestWALSegmentErrorCountersAreDistinct checks that the fsync
-// error series and the generic write-error series are disjoint.
-func TestWALSegmentErrorCountersAreDistinct(t *testing.T) {
-	c := newTestCollector(t)
-	c.RecordWALFsyncError()
-	c.RecordWALRollError()
-	c.RecordWALCompactionError()
-	c.RecordWALReclaimFsyncError()
-	c.UpdateWALFileCount(4)
-	c.RecordSegmentRollError()
-	c.RecordSegmentFsyncError()
-
-	assert.Equal(t, 1.0, testutil.ToFloat64(c.WALFsyncErrorsTotal))
-	assert.Equal(t, 0.0, testutil.ToFloat64(c.WALWriteErrorsTotal),
-		"an fsync error must NOT increment the write-error series")
-	assert.Equal(t, 1.0, testutil.ToFloat64(c.WALRollErrorsTotal))
-	assert.Equal(t, 1.0, testutil.ToFloat64(c.WALCompactionErrorsTotal))
-	assert.Equal(t, 1.0, testutil.ToFloat64(c.WALReclaimFsyncErrorsTotal))
-	assert.Equal(t, 4.0, testutil.ToFloat64(c.WALFiles))
-	assert.Equal(t, 1.0, testutil.ToFloat64(c.SegmentRollErrorsTotal))
-	assert.Equal(t, 1.0, testutil.ToFloat64(c.SegmentFsyncErrorsTotal))
-
-	c.RecordWALWriteError()
-	assert.Equal(t, 1.0, testutil.ToFloat64(c.WALWriteErrorsTotal))
-	assert.Equal(t, 1.0, testutil.ToFloat64(c.WALFsyncErrorsTotal),
-		"a write error must NOT increment the fsync-error series")
-}
-
 // TestPublishDeliveryCounters checks that the bounded-reason families move.
 func TestPublishDeliveryCounters(t *testing.T) {
 	c := newTestCollector(t)

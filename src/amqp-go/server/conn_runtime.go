@@ -60,6 +60,14 @@ type connRuntime struct {
 
 	closingChannels sync.Map     // uint16 → struct{}: server sent channel.close, awaiting close-ok/close
 	closingCount    atomic.Int32 // fast-path gate: 0 ⇒ no channel is closing
+	// releasedChannelResources makes the first phase of a server-initiated
+	// channel close idempotent while the channel identity remains registered
+	// for management visibility until close-ok.
+	releasedChannelResources sync.Map // uint16 → struct{}
+	// An ack worker cannot touch processor-owned PendingMessages. Keep the
+	// exact channel instance so a delayed request cannot close a reused ID.
+	pendingChannelResourceReleases sync.Map // *protocol.Channel → struct{}
+	channelResourceReleaseWake     chan struct{}
 
 	liveGoroutines atomic.Int32 // test observability
 
@@ -123,6 +131,23 @@ func (rt *connRuntime) clearChannelClosing(id uint16) {
 	}
 }
 
+func (rt *connRuntime) markChannelResourcesReleased(id uint16) (first bool) {
+	_, loaded := rt.releasedChannelResources.LoadOrStore(id, struct{}{})
+	return !loaded
+}
+
+func (rt *connRuntime) clearChannelResourcesReleased(id uint16) {
+	rt.releasedChannelResources.Delete(id)
+}
+
+func (rt *connRuntime) requestChannelResourceRelease(channel *protocol.Channel) {
+	rt.pendingChannelResourceReleases.Store(channel, struct{}{})
+	select {
+	case rt.channelResourceReleaseWake <- struct{}{}:
+	default:
+	}
+}
+
 func (rt *connRuntime) requestClose() { rt.closeRequestedOnce.Do(func() { close(rt.closeRequested) }) }
 
 func (rt *connRuntime) channelAbort(id uint16) chan struct{} {
@@ -164,7 +189,10 @@ func (s *Server) closeSignal(conn *protocol.Connection) <-chan struct{} {
 
 // newConnRuntime creates and registers the runtime for c (handleConnection path).
 func (s *Server) newConnRuntime(c *protocol.Connection, slot *handshakeSlot) *connRuntime {
-	rt := &connRuntime{conn: c, slot: slot, torndown: make(chan struct{}), closeRequested: make(chan struct{})}
+	rt := &connRuntime{
+		conn: c, slot: slot, torndown: make(chan struct{}), closeRequested: make(chan struct{}),
+		channelResourceReleaseWake: make(chan struct{}, 1),
+	}
 	rt.leaseCtx, rt.leaseCancel = context.WithCancel(context.Background())
 	s.runtimes.Store(c, rt)
 	return rt
@@ -183,7 +211,10 @@ func (s *Server) runtimeFor(c *protocol.Connection) *connRuntime {
 }
 
 func newBareConnRuntime(c *protocol.Connection) *connRuntime {
-	rt := &connRuntime{conn: c, torndown: make(chan struct{}), closeRequested: make(chan struct{})}
+	rt := &connRuntime{
+		conn: c, torndown: make(chan struct{}), closeRequested: make(chan struct{}),
+		channelResourceReleaseWake: make(chan struct{}, 1),
+	}
 	rt.leaseCtx, rt.leaseCancel = context.WithCancel(context.Background())
 	return rt
 }

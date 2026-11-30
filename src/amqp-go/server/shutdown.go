@@ -172,7 +172,9 @@ func (s *Server) shutdown(ctx context.Context) (err error) {
 			// build bare connections). Recorded and closed synchronously, so the
 			// cause is visible the moment Shutdown returns.
 			s.recordConnectionClose(c, ConnectionCloseForcedShutdown)
-			_ = c.Conn.Close()
+			if c.Conn != nil {
+				_ = c.Conn.Close()
+			}
 		case rt.(*connRuntime).handshakeDone.Load():
 			// failConnection records the forced_shutdown cause once (the code
 			// is CONNECTION_FORCED), so this branch must NOT record it again.
@@ -202,7 +204,9 @@ func (s *Server) shutdown(ctx context.Context) (err error) {
 	if forced {
 		s.Mutex.RLock()
 		for _, c := range s.Connections {
-			_ = c.Conn.Close()
+			if c.Conn != nil {
+				_ = c.Conn.Close()
+			}
 		}
 		s.Mutex.RUnlock()
 		select {

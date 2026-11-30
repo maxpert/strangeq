@@ -1,9 +1,15 @@
 package mqtt
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
+	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -11,16 +17,13 @@ import (
 )
 
 // Offline queue naming prefixes for durable clusterqueue-backed MQTT queues.
-const (
-	OfflineSessionQueuePrefix = "\x00mqtt.session."
-	SharedSubQueuePrefix      = "\x00mqtt.share."
-)
+const OfflineSessionQueuePrefix = "\x00mqtt.session."
 
 var (
 	ErrClusterStoreConfig = errors.New("mqtt: cluster store requires machine and submitter")
 	ErrOfflineStoreNil    = errors.New("mqtt: offline queue store is not configured")
 	ErrInvalidTopic       = errors.New("mqtt: invalid topic name")
-	ErrInvalidSharedSub   = errors.New("mqtt: invalid shared subscription")
+	ErrWillPublishBusy    = errors.New("mqtt: Will publication is owned by another live attempt")
 )
 
 // OfflineSessionQueueName returns the internal durable queue name backing a
@@ -29,10 +32,15 @@ func OfflineSessionQueueName(clientID string) string {
 	return OfflineSessionQueuePrefix + clientID
 }
 
-// SharedSubQueueName returns the internal durable queue name backing an MQTT 5.0
-// shared subscription group ($share/{shareName}/{filter}).
-func SharedSubQueueName(shareName, filter string) string {
-	return SharedSubQueuePrefix + shareName + "." + filter
+// OfflineSessionQueueNameForGeneration returns the bounded internal name for a
+// logical session's durable queue. Generation zero names legacy queues written
+// before queue fencing was introduced.
+func OfflineSessionQueueNameForGeneration(clientID string, generation uint64) string {
+	if generation == 0 {
+		return OfflineSessionQueueName(clientID)
+	}
+	sum := sha256.Sum256([]byte(clientID))
+	return OfflineSessionQueuePrefix + "g." + hex.EncodeToString(sum[:]) + "." + strconv.FormatUint(generation, 10)
 }
 
 // MQTTSubmitter proposes encoded clustermqtt commands to the MQTT Raft group.
@@ -42,8 +50,9 @@ type MQTTSubmitter interface {
 }
 
 // OfflineMessage represents a single QoS 1/2 PUBLISH persisted for an offline
-// persistent MQTT session or a shared subscription group.
+// persistent MQTT session.
 type OfflineMessage struct {
+	DeliveryID      uint64 `json:"-"`
 	Topic           string
 	Payload         []byte
 	QoS             byte
@@ -53,13 +62,14 @@ type OfflineMessage struct {
 }
 
 // OfflineQueueStore abstracts the durable clusterqueue / ClusterBroker backend
-// used for MQTT offline session queues (\x00mqtt.session.<clientID>) and shared
-// subscription queues (\x00mqtt.share.<group>.<filter>).
+// used for MQTT offline session queues (\x00mqtt.session.<clientID>).
 type OfflineQueueStore interface {
 	EnsureQueue(ctx context.Context, queueName string, args map[string]any) error
 	DeleteQueue(ctx context.Context, queueName string) error
 	Enqueue(ctx context.Context, queueName string, msg OfflineMessage, ttl time.Duration) error
 	Drain(ctx context.Context, queueName string, maxCount int) ([]OfflineMessage, error)
+	Ack(ctx context.Context, queueName string, deliveryID uint64) error
+	Requeue(ctx context.Context, queueName string, deliveryID uint64) error
 }
 
 // ClaimSessionRequest describes a client CONNECT session claim on this node.
@@ -75,43 +85,100 @@ type ClaimSessionRequest struct {
 // and any restored persistent session state.
 type ClaimSessionResult struct {
 	Epoch           uint64
+	ClaimEpoch      uint64
+	QueueGeneration uint64
 	PrevOwnerNodeID uint64
 	PrevEpoch       uint64
 	PrevConnected   bool
 	SessionPresent  bool
 	Subscriptions   map[string]clustermqtt.SubscriptionRecord
 	QoS2InboundPIDs map[uint16]struct{}
+	QoS2Outgoing    []clustermqtt.QoS2OutgoingRecord
+	RequiredWill    *RecoveredWill
+	WillReady       bool
 }
 
 // DisconnectRequest describes a client disconnect fenced by Epoch.
 type DisconnectRequest struct {
 	ClientID                 string
 	Epoch                    uint64
-	CleanSession             bool
 	ClearWill                bool
 	HasSessionExpiryOverride bool
 	SessionExpiryNS          int64
 	NowUnixNS                int64
+	WillAttemptID            uint64
+}
+
+// RecoveredWill is a crash-surviving Will publication claimed by this node.
+// The Will remains replicated until CompleteRecoveredWill acknowledges that it
+// was handled, so a broker crash during publication causes a retry.
+type RecoveredWill struct {
+	ClientID        string
+	Epoch           uint64
+	Will            *clustermqtt.WillRecord
+	PublishAtUnixNS int64
+	AttemptID       uint64
+}
+
+// RecoveryBatch bounds startup recovery work and memory. More reports that
+// additional owned sessions remain after this batch; sessions without Wills
+// still count toward Processed so repeated attempts make forward progress.
+type RecoveryBatch struct {
+	Wills     []RecoveredWill
+	More      bool
+	NextAfter string
+}
+
+type recoveryCandidate struct {
+	clientID  string
+	epoch     uint64
+	hasWill   bool
+	willBytes int
+}
+
+const (
+	recoveryBatchSize         = 128
+	recoveryBatchMaxWills     = 32
+	recoveryBatchMaxWillBytes = 16 << 20
+)
+
+// OfflineTarget is a disconnected persistent session whose subscription
+// matches a published topic.
+type OfflineTarget struct {
+	ClientID        string
+	QueueGeneration uint64
+	QoS             byte
 }
 
 // PersistentSessionStore is the clean persistence boundary for clustered MQTT
 // sessions, retained messages, and offline QoS 1/2 queues.
 type PersistentSessionStore interface {
+	RecoverOwnedSessions(ctx context.Context, nowUnixNS int64) (RecoveryBatch, error)
+	RecoverOwnedSessionsAfter(ctx context.Context, nowUnixNS int64, afterClientID string) (RecoveryBatch, error)
 	ClaimSession(ctx context.Context, req ClaimSessionRequest) (ClaimSessionResult, error)
 	Disconnect(ctx context.Context, req DisconnectRequest) (fenced bool, err error)
+	CompleteRecoveredWill(ctx context.Context, clientID string, epoch uint64, nowUnixNS int64) (fenced bool, err error)
+	BeginWillPublish(ctx context.Context, pending RecoveredWill, nowUnixNS int64) (attemptID uint64, ready, fenced bool, err error)
+	AbortWillPublish(ctx context.Context, pending RecoveredWill, nowUnixNS int64) (fenced bool, err error)
+	CompleteWillPublish(ctx context.Context, pending RecoveredWill, nowUnixNS int64) (fenced bool, err error)
 	SaveSubscription(ctx context.Context, clientID string, epoch uint64, sub clustermqtt.SubscriptionRecord, nowUnixNS int64) (fenced bool, err error)
 	RemoveSubscription(ctx context.Context, clientID string, epoch uint64, filter string, nowUnixNS int64) (fenced bool, err error)
 	RecordQoS2Inbound(ctx context.Context, clientID string, epoch uint64, packetID uint16, nowUnixNS int64) (duplicate, fenced bool, err error)
 	ReleaseQoS2Inbound(ctx context.Context, clientID string, epoch uint64, packetID uint16, nowUnixNS int64) (fenced bool, err error)
-	EnqueueOffline(ctx context.Context, clientID string, msg OfflineMessage) error
-	DrainOffline(ctx context.Context, clientID string, maxCount int) ([]OfflineMessage, error)
-	EnqueueShared(ctx context.Context, shareName, filter string, msg OfflineMessage) error
-	DrainShared(ctx context.Context, shareName, filter string, maxCount int) ([]OfflineMessage, error)
+	RecordQoS2Outgoing(ctx context.Context, clientID string, epoch uint64, record clustermqtt.QoS2OutgoingRecord, nowUnixNS int64) (fenced bool, err error)
+	AdvanceQoS2Outgoing(ctx context.Context, clientID string, epoch uint64, packetID uint16, stage byte, nowUnixNS int64) (fenced bool, err error)
+	ReleaseQoS2Outgoing(ctx context.Context, clientID string, epoch uint64, packetID uint16, nowUnixNS int64) (fenced bool, err error)
+	EnqueueOffline(ctx context.Context, clientID string, queueGeneration uint64, msg OfflineMessage) error
+	DrainOffline(ctx context.Context, clientID string, queueGeneration uint64, maxCount int) ([]OfflineMessage, error)
+	AckOffline(ctx context.Context, clientID string, queueGeneration, deliveryID uint64) error
+	RequeueOffline(ctx context.Context, clientID string, queueGeneration, deliveryID uint64) error
 	SetRetained(ctx context.Context, msg RetainedMessage) error
 	MatchRetained(filter string, nowUnixNS int64) []RetainedMessage
 	GetRetained(topic string, nowUnixNS int64) (RetainedMessage, bool)
 	Expire(ctx context.Context, nowUnixNS int64) (expiredSessions, expiredRetained uint32, err error)
-	Session(clientID string) (*clustermqtt.SessionRecord, bool)
+	LocalSessionEpoch(clientID string) uint64
+	SessionSuperseded(clientID string, sessionEpoch, claimEpoch uint64) bool
+	MatchOffline(topic string, nowUnixNS int64, onlineOwners map[uint64]bool) []OfflineTarget
 }
 
 // Compile-time check that ClusterSessionStore satisfies PersistentSessionStore.
@@ -138,7 +205,14 @@ type ClusterSessionStore struct {
 	defaultMessageTTL time.Duration
 	now               func() time.Time
 
-	retained atomic.Pointer[RetainedStore]
+	retained     atomic.Pointer[RetainedStore]
+	retainedSync sync.Mutex
+	sharedSeq    atomic.Uint64
+	willAttempt  atomic.Uint64
+
+	recoveryMu         sync.Mutex
+	recoveryCandidates []recoveryCandidate
+	recoveryAfter      string
 }
 
 // NewClusterSessionStore creates a ClusterSessionStore and hydrates its local
@@ -158,6 +232,7 @@ func NewClusterSessionStore(cfg ClusterStoreConfig) (*ClusterSessionStore, error
 		defaultMessageTTL: cfg.DefaultMessageTTL,
 		now:               cfg.Now,
 	}
+	s.willAttempt.Store(uint64(cfg.Now().UnixNano()) ^ (cfg.NodeID << 32))
 	s.rebuildRetainedTrie()
 	return s, nil
 }
@@ -166,6 +241,8 @@ func NewClusterSessionStore(cfg ClusterStoreConfig) (*ClusterSessionStore, error
 // mutations and snapshot restores. Install it via node.SetMQTTOnChange(store.OnChange).
 // It runs on the Raft apply goroutine and never blocks on I/O.
 func (s *ClusterSessionStore) OnChange(ev clustermqtt.ChangeEvent) {
+	s.retainedSync.Lock()
+	defer s.retainedSync.Unlock()
 	switch ev.Kind {
 	case clustermqtt.ChangeRetainedSet:
 		if ev.Retained != nil {
@@ -185,15 +262,120 @@ func (s *ClusterSessionStore) OnChange(ev clustermqtt.ChangeEvent) {
 
 func (s *ClusterSessionStore) rebuildRetainedTrie() {
 	rs := NewRetainedStore()
-	view := s.machine.View()
-	if view != nil {
-		for _, rec := range view.Retained {
-			rs.Set(rec.Topic, retainedRecordToMessage(rec))
-		}
+	s.machine.VisitRetained(func(rec *clustermqtt.RetainedRecord) {
+		rs.Set(rec.Topic, retainedRecordToMessage(rec))
+	})
+	if current := s.retained.Load(); current != nil {
+		current.replaceFrom(rs)
+		return
 	}
 	s.retained.Store(rs)
 }
 
+// RetainedStore exposes the local committed retained trie used by management
+// and HTTP read paths. The pointer remains stable across snapshot restores.
+func (s *ClusterSessionStore) RetainedStore() *RetainedStore { return s.retained.Load() }
+
+// Refresh rebuilds the local retained index after installing OnChange, closing
+// the initialization window between the first snapshot read and callback registration.
+func (s *ClusterSessionStore) Refresh() {
+	s.retainedSync.Lock()
+	defer s.retainedSync.Unlock()
+	s.rebuildRetainedTrie()
+}
+
+// RecoverOwnedSessions fences sessions this node still owned when its previous
+// process stopped abruptly and returns their pending Wills. Call it before
+// accepting new MQTT connections. A Will remains durable until
+// CompleteRecoveredWill, so an interrupted publication is retried. A concurrent
+// takeover is protected by the session epoch and is left intact.
+func (s *ClusterSessionStore) RecoverOwnedSessions(ctx context.Context, nowUnixNS int64) (RecoveryBatch, error) {
+	return s.RecoverOwnedSessionsAfter(ctx, nowUnixNS, "")
+}
+
+// RecoverOwnedSessionsAfter returns the next stable ClientID-ordered recovery
+// page. A normal cursor sequence consumes one sorted candidate snapshot, so
+// later pages do not rescan the session table. Every saved candidate is still
+// revalidated by its epoch-fenced command before recovery mutates it.
+func (s *ClusterSessionStore) RecoverOwnedSessionsAfter(ctx context.Context, nowUnixNS int64, afterClientID string) (RecoveryBatch, error) {
+	s.recoveryMu.Lock()
+	defer s.recoveryMu.Unlock()
+	if err := s.syncCommitted(ctx); err != nil {
+		return RecoveryBatch{}, err
+	}
+	if afterClientID == "" || s.recoveryCandidates == nil || afterClientID != s.recoveryAfter {
+		candidates := make([]recoveryCandidate, 0)
+		s.machine.VisitSessions(func(session *clustermqtt.SessionRecord) {
+			if session.ClientID > afterClientID && session.OwnerNodeID == s.nodeID && (session.Connected || session.Will != nil) {
+				candidates = append(candidates, recoveryCandidate{
+					clientID: session.ClientID, epoch: session.Epoch, hasWill: session.Will != nil,
+					willBytes: recoveredWillBytes(session.Will),
+				})
+			}
+		})
+		slices.SortFunc(candidates, func(a, b recoveryCandidate) int { return cmp.Compare(a.clientID, b.clientID) })
+		s.recoveryCandidates = candidates
+		s.recoveryAfter = afterClientID
+	}
+	candidates := s.recoveryCandidates
+	pageSize := min(len(candidates), recoveryBatchSize)
+	batch := RecoveryBatch{Wills: make([]RecoveredWill, 0)}
+	willBytes := 0
+	consumed := 0
+	for i, session := range candidates[:pageSize] {
+		if len(batch.Wills) >= recoveryBatchMaxWills {
+			break
+		}
+		if session.hasWill && len(batch.Wills) > 0 && willBytes+session.willBytes > recoveryBatchMaxWillBytes {
+			break
+		}
+		batch.NextAfter = session.clientID
+		rep, err := s.submit(ctx, clustermqtt.Command{
+			Op: clustermqtt.OpDisconnectSession,
+			DisconnectSession: &clustermqtt.DisconnectSessionCmd{
+				ClientID: session.clientID, Epoch: session.epoch,
+				NowUnixNS: s.nowNS(nowUnixNS), RecoverWill: session.hasWill,
+				ResetWillPublishing: session.hasWill,
+			},
+		})
+		if err != nil {
+			s.recoveryCandidates = nil
+			s.recoveryAfter = ""
+			return batch, err
+		}
+		consumed = i + 1
+		if rep.Fenced || rep.Will == nil {
+			continue
+		}
+		batch.Wills = append(batch.Wills, RecoveredWill{
+			ClientID: session.clientID, Epoch: session.epoch, Will: rep.Will,
+			PublishAtUnixNS: rep.WillPublishAtNS,
+		})
+		willBytes += recoveredWillBytes(rep.Will)
+		if willBytes >= recoveryBatchMaxWillBytes {
+			break
+		}
+	}
+	batch.More = consumed < len(candidates)
+	if batch.More {
+		s.recoveryCandidates = candidates[consumed:]
+		s.recoveryAfter = batch.NextAfter
+	} else {
+		s.recoveryCandidates = nil
+		s.recoveryAfter = ""
+	}
+	return batch, nil
+}
+
+func recoveredWillBytes(w *clustermqtt.WillRecord) int {
+	if w == nil {
+		return 0
+	}
+	return len(w.Username) + len(w.Topic) + len(w.Payload) + len(w.ContentType) +
+		len(w.ResponseTopic) + len(w.CorrelationData)
+}
+
+// The retained store copies the payload and properties when inserting this view.
 func retainedRecordToMessage(rec *clustermqtt.RetainedRecord) RetainedMessage {
 	var props Properties
 	if rec.HasPayloadFormat {
@@ -202,12 +384,13 @@ func retainedRecordToMessage(rec *clustermqtt.RetainedRecord) RetainedMessage {
 	}
 	props.ContentType = rec.ContentType
 	props.ResponseTopic = rec.ResponseTopic
-	if len(rec.CorrelationData) > 0 {
-		props.CorrelationData = append([]byte(nil), rec.CorrelationData...)
+	props.CorrelationData = rec.CorrelationData
+	for _, property := range rec.UserProperties {
+		props.UserProperties = append(props.UserProperties, UserProperty(property))
 	}
 	return RetainedMessage{
 		Topic:           rec.Topic,
-		Payload:         append([]byte(nil), rec.Payload...),
+		Payload:         rec.Payload,
 		QoS:             rec.QoS,
 		Properties:      props,
 		TimestampUnixNS: rec.UpdatedAtNS,
@@ -241,6 +424,32 @@ func (s *ClusterSessionStore) nowNS(override int64) int64 {
 	return s.now().UnixNano()
 }
 
+// syncCommitted establishes a leader commit barrier, then waits until this
+// node's local MQTT state machine has applied through the returned machine
+// epoch. Recovery must not enumerate a follower snapshot before this point or
+// it could miss sessions committed immediately before the process crash.
+func (s *ClusterSessionStore) syncCommitted(ctx context.Context) error {
+	rep, err := s.submit(ctx, clustermqtt.Command{Op: clustermqtt.OpRecoveryFence})
+	if err != nil {
+		return err
+	}
+	if s.machine.Epoch() >= rep.Epoch {
+		return nil
+	}
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("mqtt: wait for committed recovery state: %w", ctx.Err())
+		case <-ticker.C:
+			if s.machine.Epoch() >= rep.Epoch {
+				return nil
+			}
+		}
+	}
+}
+
 // ClaimSession atomically claims or takes over a client session in Raft,
 // returning previous ownership info (for cross-node takeover without firing LWT)
 // and managing the durable offline session queue when OfflineQueues is configured.
@@ -255,6 +464,7 @@ func (s *ClusterSessionStore) ClaimSession(ctx context.Context, req ClaimSession
 			SessionExpiryNS: req.SessionExpiryNS,
 			Will:            req.Will,
 			NowUnixNS:       nowNS,
+			WillAttemptID:   s.willAttempt.Add(1),
 		},
 	})
 	if err != nil {
@@ -263,10 +473,21 @@ func (s *ClusterSessionStore) ClaimSession(ctx context.Context, req ClaimSession
 
 	res := ClaimSessionResult{
 		Epoch:           rep.SessionEpoch,
+		ClaimEpoch:      rep.Epoch,
+		QueueGeneration: rep.QueueGeneration,
 		PrevOwnerNodeID: rep.PrevOwnerNodeID,
 		PrevEpoch:       rep.PrevEpoch,
 		PrevConnected:   rep.PrevConnected,
 		SessionPresent:  rep.SessionPresent,
+	}
+	if rep.WillRequired && rep.Will != nil {
+		res.RequiredWill = &RecoveredWill{
+			ClientID: req.ClientID, Epoch: rep.SessionEpoch, Will: rep.Will,
+			PublishAtUnixNS: rep.WillPublishAtNS,
+			AttemptID:       rep.WillAttemptID,
+		}
+		res.WillReady = !rep.Duplicate
+		return res, nil
 	}
 	if len(rep.Subscriptions) > 0 {
 		res.Subscriptions = make(map[string]clustermqtt.SubscriptionRecord, len(rep.Subscriptions))
@@ -280,17 +501,26 @@ func (s *ClusterSessionStore) ClaimSession(ctx context.Context, req ClaimSession
 			res.QoS2InboundPIDs[pid] = struct{}{}
 		}
 	}
+	res.QoS2Outgoing = append([]clustermqtt.QoS2OutgoingRecord(nil), rep.QoS2Outgoing...)
 
 	if s.offline != nil {
-		qName := OfflineSessionQueueName(req.ClientID)
+		qName := OfflineSessionQueueNameForGeneration(req.ClientID, rep.QueueGeneration)
 		var offlineErr error
-		if req.CleanSession {
-			if err := s.offline.DeleteQueue(ctx, qName); err != nil {
-				offlineErr = fmt.Errorf("mqtt: delete clean-session offline queue: %w", err)
+		if !res.SessionPresent && (rep.PrevEpoch != 0 || req.CleanSession) {
+			previousGeneration := rep.PrevQueueGeneration
+			if rep.PrevEpoch == 0 {
+				// Preserve clean-start cleanup of pre-fencing orphan queues.
+				previousGeneration = 0
 			}
-		} else {
-			args := s.offlineQueueArgs(req.SessionExpiryNS)
-			if err := s.offline.EnsureQueue(ctx, qName, args); err != nil {
+			previousQueue := OfflineSessionQueueNameForGeneration(req.ClientID, previousGeneration)
+			if err := s.offline.DeleteQueue(ctx, previousQueue); err != nil {
+				offlineErr = fmt.Errorf("mqtt: clear previous offline queue: %w", err)
+			}
+		}
+		// MQTT 5 Clean Start only discards a previous session. A nonzero
+		// Session Expiry Interval can make this new session persistent.
+		if offlineErr == nil && (req.SessionExpiryNS != 0 || res.SessionPresent) {
+			if err := s.offline.EnsureQueue(ctx, qName, s.offlineQueueArgs()); err != nil {
 				offlineErr = fmt.Errorf("mqtt: ensure offline queue: %w", err)
 			}
 		}
@@ -315,15 +545,12 @@ func (s *ClusterSessionStore) ClaimSession(ctx context.Context, req ClaimSession
 	return res, nil
 }
 
-func (s *ClusterSessionStore) offlineQueueArgs(sessionExpiryNS int64) map[string]any {
-	args := make(map[string]any, 2)
-	if sessionExpiryNS > 0 {
-		expMS := sessionExpiryNS / int64(time.Millisecond)
-		if expMS <= 0 {
-			expMS = 1
-		}
-		args["x-expires"] = expMS
-	}
+func (s *ClusterSessionStore) offlineQueueArgs() map[string]any {
+	// Session expiry starts at disconnect, whereas AMQP x-expires starts when
+	// a queue becomes unused. Applying x-expires here could delete the queue
+	// during a long-lived connection, so the replicated expiry sweep deletes
+	// session queues explicitly instead.
+	args := make(map[string]any, 1)
 	if s.defaultMessageTTL > 0 {
 		args["x-message-ttl"] = s.defaultMessageTTL.Milliseconds()
 	}
@@ -341,6 +568,7 @@ func (s *ClusterSessionStore) Disconnect(ctx context.Context, req DisconnectRequ
 			Epoch:                    req.Epoch,
 			NowUnixNS:                s.nowNS(req.NowUnixNS),
 			ClearWill:                req.ClearWill,
+			WillAttemptID:            req.WillAttemptID,
 			HasSessionExpiryOverride: req.HasSessionExpiryOverride,
 			SessionExpiryNS:          req.SessionExpiryNS,
 		},
@@ -352,9 +580,70 @@ func (s *ClusterSessionStore) Disconnect(ctx context.Context, req DisconnectRequ
 		return true, nil
 	}
 	if s.offline != nil && rep.SessionDeleted {
-		_ = s.offline.DeleteQueue(ctx, OfflineSessionQueueName(req.ClientID))
+		_ = s.offline.DeleteQueue(ctx, OfflineSessionQueueNameForGeneration(req.ClientID, rep.QueueGeneration))
 	}
 	return false, nil
+}
+
+// CompleteRecoveredWill acknowledges a recovered Will after it has been
+// handled. Epoch fencing prevents a stale recovery from clearing a new
+// connection's Will. Ephemeral sessions are deleted at this point.
+func (s *ClusterSessionStore) CompleteRecoveredWill(ctx context.Context, clientID string, epoch uint64, nowUnixNS int64) (bool, error) {
+	return s.Disconnect(ctx, DisconnectRequest{
+		ClientID: clientID, Epoch: epoch, ClearWill: true,
+		NowUnixNS: s.nowNS(nowUnixNS),
+	})
+}
+
+// BeginWillPublish performs an authoritative epoch/deadline check at the send
+// boundary. The replicated publishing bit grants one healthy publisher.
+func (s *ClusterSessionStore) BeginWillPublish(ctx context.Context, pending RecoveredWill, nowUnixNS int64) (uint64, bool, bool, error) {
+	nowNS := s.nowNS(nowUnixNS)
+	attemptID := pending.AttemptID
+	if attemptID == 0 {
+		attemptID = s.willAttempt.Add(1)
+	}
+	rep, err := s.submit(ctx, clustermqtt.Command{
+		Op: clustermqtt.OpDisconnectSession,
+		DisconnectSession: &clustermqtt.DisconnectSessionCmd{
+			ClientID: pending.ClientID, Epoch: pending.Epoch,
+			NowUnixNS: nowNS, RecoverWill: true, WillAttemptID: attemptID,
+		},
+	})
+	if err != nil {
+		return 0, false, false, err
+	}
+	if rep.Fenced || rep.Will == nil {
+		return 0, false, rep.Fenced, nil
+	}
+	if rep.Duplicate {
+		return rep.WillAttemptID, false, false, ErrWillPublishBusy
+	}
+	ready := !rep.Duplicate && (rep.WillPublishAtNS == 0 || nowNS >= rep.WillPublishAtNS)
+	return rep.WillAttemptID, ready, false, nil
+}
+
+// AbortWillPublish releases a failed routing attempt without discarding the
+// durable Will, allowing a later authoritative retry or reconnect to win.
+func (s *ClusterSessionStore) AbortWillPublish(ctx context.Context, pending RecoveredWill, nowUnixNS int64) (bool, error) {
+	rep, err := s.submit(ctx, clustermqtt.Command{
+		Op: clustermqtt.OpDisconnectSession,
+		DisconnectSession: &clustermqtt.DisconnectSessionCmd{
+			ClientID: pending.ClientID, Epoch: pending.Epoch,
+			NowUnixNS: s.nowNS(nowUnixNS), ReleaseWillPublishing: true, WillAttemptID: pending.AttemptID,
+		},
+	})
+	if err != nil {
+		return false, err
+	}
+	return rep.Fenced, nil
+}
+
+func (s *ClusterSessionStore) CompleteWillPublish(ctx context.Context, pending RecoveredWill, nowUnixNS int64) (bool, error) {
+	return s.Disconnect(ctx, DisconnectRequest{
+		ClientID: pending.ClientID, Epoch: pending.Epoch, ClearWill: true,
+		WillAttemptID: pending.AttemptID, NowUnixNS: s.nowNS(nowUnixNS),
+	})
 }
 
 // SaveSubscription persists a session subscription in Raft, fenced by epoch.
@@ -426,9 +715,39 @@ func (s *ClusterSessionStore) ReleaseQoS2Inbound(ctx context.Context, clientID s
 	return rep.Fenced, nil
 }
 
+func (s *ClusterSessionStore) RecordQoS2Outgoing(ctx context.Context, clientID string, epoch uint64, record clustermqtt.QoS2OutgoingRecord, nowUnixNS int64) (bool, error) {
+	rep, err := s.submit(ctx, clustermqtt.Command{Op: clustermqtt.OpRecordQoS2Outgoing, RecordQoS2Outgoing: &clustermqtt.QoS2OutgoingCmd{
+		ClientID: clientID, Epoch: epoch, Record: record, NowUnixNS: s.nowNS(nowUnixNS),
+	}})
+	if err != nil {
+		return false, err
+	}
+	return rep.Fenced, nil
+}
+
+func (s *ClusterSessionStore) AdvanceQoS2Outgoing(ctx context.Context, clientID string, epoch uint64, packetID uint16, stage byte, nowUnixNS int64) (bool, error) {
+	rep, err := s.submit(ctx, clustermqtt.Command{Op: clustermqtt.OpAdvanceQoS2Outgoing, AdvanceQoS2Outgoing: &clustermqtt.QoS2OutgoingCmd{
+		ClientID: clientID, Epoch: epoch, PacketID: packetID, Stage: stage, NowUnixNS: s.nowNS(nowUnixNS),
+	}})
+	if err != nil {
+		return false, err
+	}
+	return rep.Fenced, nil
+}
+
+func (s *ClusterSessionStore) ReleaseQoS2Outgoing(ctx context.Context, clientID string, epoch uint64, packetID uint16, nowUnixNS int64) (bool, error) {
+	rep, err := s.submit(ctx, clustermqtt.Command{Op: clustermqtt.OpReleaseQoS2Outgoing, ReleaseQoS2Outgoing: &clustermqtt.QoS2OutgoingCmd{
+		ClientID: clientID, Epoch: epoch, PacketID: packetID, NowUnixNS: s.nowNS(nowUnixNS),
+	}})
+	if err != nil {
+		return false, err
+	}
+	return rep.Fenced, nil
+}
+
 // EnqueueOffline appends a QoS 1/2 message to the client's durable offline queue.
 // QoS 0 messages are ignored per MQTT specification.
-func (s *ClusterSessionStore) EnqueueOffline(ctx context.Context, clientID string, msg OfflineMessage) error {
+func (s *ClusterSessionStore) EnqueueOffline(ctx context.Context, clientID string, queueGeneration uint64, msg OfflineMessage) error {
 	if msg.QoS == 0 {
 		return nil
 	}
@@ -436,42 +755,47 @@ func (s *ClusterSessionStore) EnqueueOffline(ctx context.Context, clientID strin
 		return ErrOfflineStoreNil
 	}
 	ttl := s.messageTTL(msg.ExpiresAtUnixNS)
-	return s.offline.Enqueue(ctx, OfflineSessionQueueName(clientID), msg, ttl)
+	return s.offline.Enqueue(ctx, OfflineSessionQueueNameForGeneration(clientID, queueGeneration), msg, ttl)
 }
 
 // DrainOffline pops up to maxCount queued offline messages for clientID in FIFO order.
-func (s *ClusterSessionStore) DrainOffline(ctx context.Context, clientID string, maxCount int) ([]OfflineMessage, error) {
+func (s *ClusterSessionStore) DrainOffline(ctx context.Context, clientID string, queueGeneration uint64, maxCount int) ([]OfflineMessage, error) {
 	if s.offline == nil {
 		return nil, ErrOfflineStoreNil
 	}
-	return s.offline.Drain(ctx, OfflineSessionQueueName(clientID), maxCount)
+	return s.offline.Drain(ctx, OfflineSessionQueueNameForGeneration(clientID, queueGeneration), maxCount)
 }
 
-// EnqueueShared enqueues a message into the durable shared-subscription queue
-// for $share/{shareName}/{filter}.
-func (s *ClusterSessionStore) EnqueueShared(ctx context.Context, shareName, filter string, msg OfflineMessage) error {
-	if shareName == "" || !IsValidTopicFilter(filter) {
-		return ErrInvalidSharedSub
-	}
+func (s *ClusterSessionStore) AckOffline(ctx context.Context, clientID string, queueGeneration, deliveryID uint64) error {
 	if s.offline == nil {
 		return ErrOfflineStoreNil
 	}
-	qName := SharedSubQueueName(shareName, filter)
-	if err := s.offline.EnsureQueue(ctx, qName, s.offlineQueueArgs(0)); err != nil {
-		return err
-	}
-	return s.offline.Enqueue(ctx, qName, msg, s.messageTTL(msg.ExpiresAtUnixNS))
+	return s.offline.Ack(ctx, OfflineSessionQueueNameForGeneration(clientID, queueGeneration), deliveryID)
 }
 
-// DrainShared pops up to maxCount messages from a shared-subscription queue.
-func (s *ClusterSessionStore) DrainShared(ctx context.Context, shareName, filter string, maxCount int) ([]OfflineMessage, error) {
-	if shareName == "" || !IsValidTopicFilter(filter) {
-		return nil, ErrInvalidSharedSub
-	}
+func (s *ClusterSessionStore) AckOfflineBatch(ctx context.Context, clientID string, queueGeneration uint64, deliveryIDs []uint64) error {
 	if s.offline == nil {
-		return nil, ErrOfflineStoreNil
+		return ErrOfflineStoreNil
 	}
-	return s.offline.Drain(ctx, SharedSubQueueName(shareName, filter), maxCount)
+	queue := OfflineSessionQueueNameForGeneration(clientID, queueGeneration)
+	if batch, ok := s.offline.(interface {
+		AckBatch(context.Context, string, []uint64) error
+	}); ok {
+		return batch.AckBatch(ctx, queue, deliveryIDs)
+	}
+	for _, id := range deliveryIDs {
+		if err := s.offline.Ack(ctx, queue, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *ClusterSessionStore) RequeueOffline(ctx context.Context, clientID string, queueGeneration, deliveryID uint64) error {
+	if s.offline == nil {
+		return ErrOfflineStoreNil
+	}
+	return s.offline.Requeue(ctx, OfflineSessionQueueNameForGeneration(clientID, queueGeneration), deliveryID)
 }
 
 func (s *ClusterSessionStore) messageTTL(expiresAtUnixNS int64) time.Duration {
@@ -497,6 +821,10 @@ func (s *ClusterSessionStore) SetRetained(ctx context.Context, msg RetainedMessa
 		pf = *msg.Properties.PayloadFormatIndicator
 		hasPF = true
 	}
+	var userProperties []clustermqtt.WillUserProperty
+	for _, property := range msg.Properties.UserProperties {
+		userProperties = append(userProperties, clustermqtt.WillUserProperty(property))
+	}
 	_, err := s.submit(ctx, clustermqtt.Command{
 		Op: clustermqtt.OpSetRetained,
 		SetRetained: &clustermqtt.SetRetainedCmd{
@@ -509,6 +837,7 @@ func (s *ClusterSessionStore) SetRetained(ctx context.Context, msg RetainedMessa
 			ContentType:      msg.Properties.ContentType,
 			ResponseTopic:    msg.Properties.ResponseTopic,
 			CorrelationData:  msg.Properties.CorrelationData,
+			UserProperties:   userProperties,
 			NowUnixNS:        s.nowNS(msg.TimestampUnixNS),
 		},
 	})
@@ -528,12 +857,35 @@ func (s *ClusterSessionStore) GetRetained(topic string, nowUnixNS int64) (Retain
 
 // Expire proposes a deterministic expiry sweep at nowUnixNS through Raft.
 func (s *ClusterSessionStore) Expire(ctx context.Context, nowUnixNS int64) (uint32, uint32, error) {
+	return s.expireAt(ctx, s.nowNS(nowUnixNS))
+}
+
+// ExpireDue proposes an expiry sweep only when the committed local state has a
+// configured deadline at or before nowUnixNS. It is intended for periodic
+// gateway maintenance; Expire remains the unconditional/manual operation.
+func (s *ClusterSessionStore) ExpireDue(ctx context.Context, nowUnixNS int64) (uint32, uint32, error) {
+	nowUnixNS = s.nowNS(nowUnixNS)
+	deadline, ok := s.machine.NextExpiryDeadline()
+	if !ok || nowUnixNS < deadline {
+		return 0, 0, nil
+	}
+	return s.expireAt(ctx, nowUnixNS)
+}
+
+func (s *ClusterSessionStore) expireAt(ctx context.Context, nowUnixNS int64) (uint32, uint32, error) {
 	rep, err := s.submit(ctx, clustermqtt.Command{
 		Op:     clustermqtt.OpExpire,
-		Expire: &clustermqtt.ExpireCmd{NowUnixNS: s.nowNS(nowUnixNS)},
+		Expire: &clustermqtt.ExpireCmd{NowUnixNS: nowUnixNS},
 	})
 	if err != nil {
 		return 0, 0, err
+	}
+	if s.offline != nil {
+		for _, queue := range rep.ExpiredQueues {
+			if err := s.offline.DeleteQueue(ctx, OfflineSessionQueueNameForGeneration(queue.ClientID, queue.Generation)); err != nil {
+				return rep.ExpiredSessions, rep.ExpiredRetained, err
+			}
+		}
 	}
 	return rep.ExpiredSessions, rep.ExpiredRetained, nil
 }
@@ -541,4 +893,57 @@ func (s *ClusterSessionStore) Expire(ctx context.Context, nowUnixNS int64) (uint
 // Session returns a defensive snapshot copy of the committed session record.
 func (s *ClusterSessionStore) Session(clientID string) (*clustermqtt.SessionRecord, bool) {
 	return s.machine.Session(clientID)
+}
+
+func (s *ClusterSessionStore) LocalSessionEpoch(clientID string) uint64 {
+	return s.machine.SessionEpoch(clientID)
+}
+
+func (s *ClusterSessionStore) SessionSuperseded(clientID string, sessionEpoch, claimEpoch uint64) bool {
+	return s.machine.SessionSuperseded(clientID, sessionEpoch, claimEpoch)
+}
+
+// MatchOffline returns non-expired persistent sessions with at least one
+// matching non-shared subscription. Disconnected sessions always qualify;
+// connected sessions qualify only when onlineOwners is non-nil and does not
+// contain their recorded owner. A client appears once at its highest matching QoS.
+func (s *ClusterSessionStore) MatchOffline(topic string, nowUnixNS int64, onlineOwners map[uint64]bool) []OfflineTarget {
+	var out []OfflineTarget
+	s.machine.VisitMatchingSessions(topic, func(session *clustermqtt.SessionRecord, qos byte) {
+		if session.SessionExpiryNS == 0 {
+			return
+		}
+		if session.Connected {
+			if onlineOwners == nil || onlineOwners[session.OwnerNodeID] {
+				return
+			}
+		} else if session.SessionExpiryNS > 0 && session.DisconnectedAtNS > 0 &&
+			nowUnixNS-session.DisconnectedAtNS >= session.SessionExpiryNS {
+			return
+		}
+		out = append(out, OfflineTarget{ClientID: session.ClientID, QueueGeneration: session.QueueGeneration, QoS: qos})
+	})
+	return out
+}
+
+// MatchShared selects one connected member of every matching exact shared
+// filter from the replicated session view. Selection happens once at the
+// publication origin; the chosen targets are then carried to peers so a group
+// cannot be delivered once per broker.
+func (s *ClusterSessionStore) MatchShared(topic string) []SharedTarget {
+	matches := s.machine.MatchSharedSubscriptions(topic, func() uint64 {
+		return s.sharedSeq.Add(1) - 1
+	})
+	if len(matches) == 0 {
+		return nil
+	}
+	out := make([]SharedTarget, 0, len(matches))
+	for _, match := range matches {
+		out = append(out, SharedTarget{
+			ClientID: match.ClientID,
+			Filter:   match.Filter,
+			QoS:      match.QoS,
+		})
+	}
+	return out
 }

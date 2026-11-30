@@ -17,14 +17,10 @@ network:
 
 storage:
   path: ./data
-  # What a publisher confirm survives: none | process (cluster.local only) |
-  # barrier (default) | flush. barrier survives an OS crash, flush also
-  # survives power loss, none doesn't sync before the confirm.
-  # Transactions always sync. See config.sample.yaml for details.
+  # What a publisher confirm survives: process (single-node local mode only),
+  # barrier (default), or flush. barrier survives an OS crash; flush also
+  # survives power loss. See config.sample.yaml for details.
   durability: barrier
-  # CRC32 integrity checks for WAL/segment records (the safe default).
-  # Set false to trade integrity checking for speed (~8% CPU savings).
-  crccheck: true
 
 security:
   # Enable TLS in production
@@ -53,29 +49,7 @@ server:
   # Timeouts and intervals
   cleanupintervalms: 300000        # 5 minutes
 
-# Optional: Tune engine parameters for your workload
-# See config.sample.yaml for all available options
+# Optional consumer-delivery tuning
 engine:
-
-  # Per-queue limit on messages published but not yet acked (0 = default 52428).
-  # The per-queue cache budget usually limits first.
-  maxqueuebacklog: 52428
-
-  # WAL settings (balance throughput vs latency)
-  walbatchsize: 1000
-  walbatchtimeoutms: 10             # 10 milliseconds
-  walfilesize: 536870912            # 512 MB
-  walchannelbuffer: 10000           # 10K buffered requests
-
-  # Segment Storage
-  segmentsize: 1073741824           # 1 GB
-  segmentcheckpointintervalms: 300000  # 5 minutes
-  compactionthreshold: 0.5          # Compact at 50% deleted
-  compactionintervalms: 1800000     # 30 minutes
-
-  # Consumer Delivery
   consumerselecttimeoutms: 1        # 1 millisecond
   consumermaxbatchsize: 100         # Max 100 messages per poll
-
-  # Background Maintenance
-  walcleanupcheckintervalms: 1000        # 1 second

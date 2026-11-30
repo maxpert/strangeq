@@ -1,6 +1,6 @@
 // Command benchgate is the no-regression referee for StrangeQ's perf
 // gate. It compares a HEAD benchmark
-// run against the committed baseline (testdata/bench-baseline.txt) and
+// run against a local baseline (build/bench/baseline.txt) and
 // fails if any in-scope benchmark's mean regresses by more than
 // -max-delta-pct at p<0.05, or if any allocs/op (or other non-latency /op
 // metric) increases at all, benchstat-significantly.
@@ -14,7 +14,7 @@
 //
 // Usage:
 //
-//	go run ./cmd/benchgate -baseline testdata/bench-baseline.txt -new build/bench/new.txt
+//	go run ./cmd/benchgate -baseline build/bench/baseline.txt -new build/bench/new.txt
 package main
 
 import (
@@ -73,7 +73,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	for _, pkg := range newOrder {
 		baselineBody, ok := baselineByPkg[pkg]
 		if !ok {
-			fmt.Fprintf(stdout, "benchgate: %s: no baseline section found; new benchmark(s) not yet in testdata/bench-baseline.txt; skipping (run make bench-baseline-refresh once these are reviewed)\n", pkg)
+			fmt.Fprintf(stdout, "benchgate: %s: no baseline section found; new benchmark(s) not yet in the baseline; skipping (run make bench-baseline-refresh once these are reviewed)\n", pkg)
 			continue
 		}
 

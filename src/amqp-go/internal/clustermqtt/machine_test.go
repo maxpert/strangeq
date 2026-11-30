@@ -2,9 +2,122 @@ package clustermqtt
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestWillDeadlineUsesEarlierOfOriginalSessionExpiryAndDelay(t *testing.T) {
+	tests := []struct {
+		name       string
+		expiry     time.Duration
+		delaySec   uint32
+		wantOffset time.Duration
+	}{
+		{name: "session expiry first", expiry: 5 * time.Second, delaySec: 30, wantOffset: 5 * time.Second},
+		{name: "will delay first", expiry: 30 * time.Second, delaySec: 5, wantOffset: 5 * time.Second},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m := NewMachine(nil)
+			claim := mustApply(t, m, Command{Op: OpClaimSession, ClaimSession: &ClaimSessionCmd{
+				ClientID: "deadline", OwnerNodeID: 1, SessionExpiryNS: int64(tc.expiry),
+				Will: &WillRecord{Topic: "status/deadline", DelayIntervalSec: tc.delaySec}, NowUnixNS: 1,
+			}})
+			const disconnectedAt = int64(time.Second)
+			disc := mustApply(t, m, Command{Op: OpDisconnectSession, DisconnectSession: &DisconnectSessionCmd{
+				ClientID: "deadline", Epoch: claim.SessionEpoch, NowUnixNS: disconnectedAt,
+			}})
+			require.Equal(t, disconnectedAt+int64(tc.wantOffset), disc.WillPublishAtNS)
+			require.NotNil(t, disc.Will)
+		})
+	}
+}
+
+func TestWillResumeBeforeDeadlineCancelsAndFencesTimer(t *testing.T) {
+	m := NewMachine(nil)
+	first := mustApply(t, m, Command{Op: OpClaimSession, ClaimSession: &ClaimSessionCmd{
+		ClientID: "resume", OwnerNodeID: 1, SessionExpiryNS: int64(time.Minute),
+		Will: &WillRecord{Topic: "status/old", DelayIntervalSec: 30}, NowUnixNS: 1,
+	}})
+	mustApply(t, m, Command{Op: OpDisconnectSession, DisconnectSession: &DisconnectSessionCmd{
+		ClientID: "resume", Epoch: first.SessionEpoch, NowUnixNS: int64(time.Second),
+	}})
+	resumed := mustApply(t, m, Command{Op: OpClaimSession, ClaimSession: &ClaimSessionCmd{
+		ClientID: "resume", OwnerNodeID: 2, SessionExpiryNS: int64(time.Minute),
+		Will: &WillRecord{Topic: "status/new", DelayIntervalSec: 30}, NowUnixNS: int64(2 * time.Second),
+	}})
+	require.True(t, resumed.SessionPresent)
+	require.False(t, resumed.WillRequired)
+
+	lateTimer := mustApply(t, m, Command{Op: OpDisconnectSession, DisconnectSession: &DisconnectSessionCmd{
+		ClientID: "resume", Epoch: first.SessionEpoch, RecoverWill: true, NowUnixNS: int64(40 * time.Second),
+	}})
+	require.True(t, lateTimer.Fenced)
+	require.Equal(t, "status/new", m.View().Sessions["resume"].Will.Topic)
+}
+
+func TestDueWillBeginAndReconnectAreSerialized(t *testing.T) {
+	m := NewMachine(nil)
+	first := mustApply(t, m, Command{Op: OpClaimSession, ClaimSession: &ClaimSessionCmd{
+		ClientID: "race", OwnerNodeID: 1, SessionExpiryNS: int64(time.Minute),
+		Will: &WillRecord{Topic: "status/race", DelayIntervalSec: 1}, NowUnixNS: 1,
+	}})
+	mustApply(t, m, Command{Op: OpDisconnectSession, DisconnectSession: &DisconnectSessionCmd{
+		ClientID: "race", Epoch: first.SessionEpoch, NowUnixNS: int64(time.Second),
+	}})
+	begin := mustApply(t, m, Command{Op: OpDisconnectSession, DisconnectSession: &DisconnectSessionCmd{
+		ClientID: "race", Epoch: first.SessionEpoch, RecoverWill: true, NowUnixNS: int64(2 * time.Second),
+	}})
+	require.False(t, begin.Duplicate, "first authoritative sender owns the attempt")
+
+	reconnect := mustApply(t, m, Command{Op: OpClaimSession, ClaimSession: &ClaimSessionCmd{
+		ClientID: "race", OwnerNodeID: 2, SessionExpiryNS: int64(time.Minute), NowUnixNS: int64(2 * time.Second),
+	}})
+	require.True(t, reconnect.WillRequired)
+	require.True(t, reconnect.Duplicate, "claimant must not race the active publisher")
+	require.Equal(t, first.SessionEpoch, reconnect.SessionEpoch)
+
+	recoveredAfterLease := mustApply(t, m, Command{Op: OpDisconnectSession, DisconnectSession: &DisconnectSessionCmd{
+		ClientID: "race", Epoch: first.SessionEpoch, RecoverWill: true, WillAttemptID: 2, NowUnixNS: int64(33 * time.Second),
+	}})
+	require.False(t, recoveredAfterLease.Duplicate, "an abandoned publication lease must be reclaimable")
+	require.True(t, m.View().Sessions["race"].WillPublishing)
+}
+
+func TestWillLeaseRenewalAndAttemptFencing(t *testing.T) {
+	m := NewMachine(nil)
+	claim := mustApply(t, m, Command{Op: OpClaimSession, ClaimSession: &ClaimSessionCmd{
+		ClientID: "lease", OwnerNodeID: 1, SessionExpiryNS: int64(time.Minute),
+		Will: &WillRecord{Topic: "status/lease"}, NowUnixNS: 1,
+	}})
+	mustApply(t, m, Command{Op: OpDisconnectSession, DisconnectSession: &DisconnectSessionCmd{
+		ClientID: "lease", Epoch: claim.SessionEpoch, NowUnixNS: int64(time.Second),
+	}})
+	first := mustApply(t, m, Command{Op: OpDisconnectSession, DisconnectSession: &DisconnectSessionCmd{
+		ClientID: "lease", Epoch: claim.SessionEpoch, RecoverWill: true, WillAttemptID: 11, NowUnixNS: int64(time.Second),
+	}})
+	require.Equal(t, uint64(11), first.WillAttemptID)
+	renew := mustApply(t, m, Command{Op: OpDisconnectSession, DisconnectSession: &DisconnectSessionCmd{
+		ClientID: "lease", Epoch: claim.SessionEpoch, RecoverWill: true, WillAttemptID: 11, NowUnixNS: int64(20 * time.Second),
+	}})
+	require.False(t, renew.Duplicate)
+
+	competing := mustApply(t, m, Command{Op: OpDisconnectSession, DisconnectSession: &DisconnectSessionCmd{
+		ClientID: "lease", Epoch: claim.SessionEpoch, RecoverWill: true, WillAttemptID: 22, NowUnixNS: int64(40 * time.Second),
+	}})
+	require.True(t, competing.Duplicate, "renewal must keep a healthy slow publisher exclusive")
+
+	staleAbort := mustApply(t, m, Command{Op: OpDisconnectSession, DisconnectSession: &DisconnectSessionCmd{
+		ClientID: "lease", Epoch: claim.SessionEpoch, ReleaseWillPublishing: true, WillAttemptID: 22, NowUnixNS: int64(41 * time.Second),
+	}})
+	require.True(t, staleAbort.Fenced)
+	staleComplete := mustApply(t, m, Command{Op: OpDisconnectSession, DisconnectSession: &DisconnectSessionCmd{
+		ClientID: "lease", Epoch: claim.SessionEpoch, ClearWill: true, WillAttemptID: 22, NowUnixNS: int64(41 * time.Second),
+	}})
+	require.True(t, staleComplete.Fenced)
+	require.NotNil(t, m.View().Sessions["lease"].Will)
+}
 
 func mustApply(t *testing.T, m *Machine, cmd Command) Reply {
 	t.Helper()
@@ -169,6 +282,63 @@ func TestMachineCleanSessionDeletedOnDisconnect(t *testing.T) {
 	require.NotContains(t, m.View().Sessions, "ephemeral")
 }
 
+func TestMachineReplacementAfterDeletionGetsFreshEpochAndQueueGeneration(t *testing.T) {
+	m := NewMachine(nil)
+	first := mustApply(t, m, Command{
+		Op: OpClaimSession,
+		ClaimSession: &ClaimSessionCmd{
+			ClientID: "replace", OwnerNodeID: 1, SessionExpiryNS: 0, NowUnixNS: 100,
+		},
+	})
+	mustApply(t, m, Command{
+		Op: OpDisconnectSession,
+		DisconnectSession: &DisconnectSessionCmd{
+			ClientID: "replace", Epoch: first.SessionEpoch, NowUnixNS: 200,
+		},
+	})
+	replacement := mustApply(t, m, Command{
+		Op: OpClaimSession,
+		ClaimSession: &ClaimSessionCmd{
+			ClientID: "replace", OwnerNodeID: 2, SessionExpiryNS: 10, NowUnixNS: 300,
+		},
+	})
+	require.Greater(t, replacement.SessionEpoch, first.SessionEpoch)
+	require.Greater(t, replacement.QueueGeneration, first.QueueGeneration)
+
+	stale := mustApply(t, m, Command{
+		Op: OpDisconnectSession,
+		DisconnectSession: &DisconnectSessionCmd{
+			ClientID: "replace", Epoch: first.SessionEpoch, NowUnixNS: 400,
+		},
+	})
+	require.True(t, stale.Fenced)
+	require.True(t, m.View().Sessions["replace"].Connected)
+}
+
+func TestMachineLegacySnapshotRetainsGenerationZeroOnResume(t *testing.T) {
+	legacy, err := encodeWire(&snapshotWire{
+		Version: snapshotVersion,
+		Epoch:   7,
+		Sessions: sessionList{{
+			ClientID: "legacy", OwnerNodeID: 1, Epoch: 4, Connected: false,
+			SessionExpiryNS: SessionNeverExpires, DisconnectedAtNS: 100,
+		}},
+	})
+	require.NoError(t, err)
+
+	m := NewMachine(nil)
+	require.NoError(t, m.Restore(legacy))
+	resumed := mustApply(t, m, Command{
+		Op: OpClaimSession,
+		ClaimSession: &ClaimSessionCmd{
+			ClientID: "legacy", OwnerNodeID: 2, SessionExpiryNS: SessionNeverExpires, NowUnixNS: 200,
+		},
+	})
+	require.True(t, resumed.SessionPresent)
+	require.Zero(t, resumed.QueueGeneration)
+	require.Zero(t, m.View().Sessions["legacy"].QueueGeneration)
+}
+
 func TestMachineRetainedAndExpire(t *testing.T) {
 	var lastEvent ChangeEvent
 	m := NewMachine(func(ev ChangeEvent) {
@@ -256,6 +426,90 @@ func TestMachineRetainedAndExpire(t *testing.T) {
 	require.Equal(t, ChangeRetainedDeleted, lastEvent.Kind)
 	require.Empty(t, m.View().Retained)
 	require.Equal(t, int64(0), m.View().RetainedBytes)
+}
+
+func TestMachineNextExpiryDeadlineTracksUpdatesWillProtectionAndRestore(t *testing.T) {
+	m := NewMachine(nil)
+	deadline, ok := m.NextExpiryDeadline()
+	require.False(t, ok)
+	require.Zero(t, deadline)
+
+	// Permanent retained records never schedule a sweep. Replacing an expiring
+	// record updates its indexed item rather than leaving a stale deadline.
+	mustApply(t, m, Command{Op: OpSetRetained, SetRetained: &SetRetainedCmd{
+		Topic: "permanent", Payload: []byte("p"), NowUnixNS: 1,
+	}})
+	mustApply(t, m, Command{Op: OpSetRetained, SetRetained: &SetRetainedCmd{
+		Topic: "moving", Payload: []byte("v1"), ExpiresAtNS: 500, NowUnixNS: 1,
+	}})
+	deadline, ok = m.NextExpiryDeadline()
+	require.True(t, ok)
+	require.Equal(t, int64(500), deadline)
+	require.Len(t, m.expiries, 1)
+	mustApply(t, m, Command{Op: OpSetRetained, SetRetained: &SetRetainedCmd{
+		Topic: "moving", Payload: []byte("v2"), ExpiresAtNS: 1_000, NowUnixNS: 2,
+	}})
+	deadline, ok = m.NextExpiryDeadline()
+	require.True(t, ok)
+	require.Equal(t, int64(1_000), deadline)
+	require.Len(t, m.expiries, 1, "deadline replacement must update in place")
+
+	claim := mustApply(t, m, Command{Op: OpClaimSession, ClaimSession: &ClaimSessionCmd{
+		ClientID: "session", OwnerNodeID: 1, SessionExpiryNS: 100, NowUnixNS: 10,
+	}})
+	mustApply(t, m, Command{Op: OpDisconnectSession, DisconnectSession: &DisconnectSessionCmd{
+		ClientID: "session", Epoch: claim.SessionEpoch, NowUnixNS: 200,
+	}})
+	deadline, ok = m.NextExpiryDeadline()
+	require.True(t, ok)
+	require.Equal(t, int64(300), deadline)
+
+	protected := mustApply(t, m, Command{Op: OpClaimSession, ClaimSession: &ClaimSessionCmd{
+		ClientID: "protected", OwnerNodeID: 1, SessionExpiryNS: 10, NowUnixNS: 10,
+		Will: &WillRecord{Topic: "will/protected", Payload: []byte("will"), DelayIntervalSec: 60},
+	}})
+	mustApply(t, m, Command{Op: OpDisconnectSession, DisconnectSession: &DisconnectSessionCmd{
+		ClientID: "protected", Epoch: protected.SessionEpoch, NowUnixNS: 100,
+	}})
+	deadline, ok = m.NextExpiryDeadline()
+	require.True(t, ok)
+	require.Equal(t, int64(300), deadline, "unacknowledged Will must not schedule session expiry")
+	require.Len(t, m.expiries, 2)
+
+	// Clearing the Will exposes the already-due session expiry immediately.
+	mustApply(t, m, Command{Op: OpDisconnectSession, DisconnectSession: &DisconnectSessionCmd{
+		ClientID: "protected", Epoch: protected.SessionEpoch, ClearWill: true, NowUnixNS: 250,
+	}})
+	deadline, ok = m.NextExpiryDeadline()
+	require.True(t, ok)
+	require.Equal(t, int64(110), deadline)
+
+	reply := mustApply(t, m, Command{Op: OpExpire, Expire: &ExpireCmd{NowUnixNS: 110}})
+	require.Equal(t, uint32(1), reply.ExpiredSessions)
+	deadline, ok = m.NextExpiryDeadline()
+	require.True(t, ok)
+	require.Equal(t, int64(300), deadline)
+
+	snapshot, err := m.Snapshot()
+	require.NoError(t, err)
+	var restored *Machine
+	var callbackDeadline int64
+	restored = NewMachine(func(event ChangeEvent) {
+		if event.Kind == ChangeRestore {
+			callbackDeadline, _ = restored.NextExpiryDeadline()
+		}
+	})
+	require.NoError(t, restored.Restore(snapshot))
+	deadline, ok = restored.NextExpiryDeadline()
+	require.True(t, ok)
+	require.Equal(t, int64(300), deadline)
+	require.Equal(t, deadline, callbackDeadline, "restore callback must observe the rebuilt deadline index")
+
+	reply = mustApply(t, restored, Command{Op: OpExpire, Expire: &ExpireCmd{NowUnixNS: 1_000}})
+	require.Equal(t, uint32(1), reply.ExpiredSessions)
+	require.Equal(t, uint32(1), reply.ExpiredRetained)
+	_, ok = restored.NextExpiryDeadline()
+	require.False(t, ok)
 }
 
 func TestMachineHardCapsEnforced(t *testing.T) {

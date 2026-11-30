@@ -478,7 +478,7 @@ func (s *Server) cleanupConnection(connection *protocol.Connection) {
 	// (leasesRevoked was set at teardown step 3; this drain is once-only),
 	// BEFORE any channel lock or broker call below, so a panic/deadlock later
 	// in this function can never leak budget. Broker-owned transferred leases
-	// are untouched (they release on WAL completion, even after the
+	// are untouched (they release after Raft publish settlement, even after the
 	// connection is gone). The reader and processor have already exited, so
 	// this cannot race them.
 	if rt, ok := s.runtimes.Load(connection); ok {
@@ -1541,6 +1541,15 @@ func (s *Server) processFrames(rt *connRuntime, done chan struct{}) {
 
 	for {
 		select {
+		case <-rt.channelResourceReleaseWake:
+			rt.pendingChannelResourceReleases.Range(func(key, _ any) bool {
+				channel := key.(*protocol.Channel)
+				rt.pendingChannelResourceReleases.Delete(channel)
+				if s.wireChannel(conn, channel.ID) == channel {
+					s.releaseChannelResources(conn, channel.ID)
+				}
+				return true
+			})
 		case <-settlements.gatherSignal():
 			if s.flushClusterSingleSettlements(rt, settlements) {
 				return

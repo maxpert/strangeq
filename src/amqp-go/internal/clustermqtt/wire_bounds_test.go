@@ -14,7 +14,7 @@ func TestWireLintOnePerLine(t *testing.T) {
 }
 
 func TestWireLintHeadersBounded(t *testing.T) {
-	wirelint.HeadersBounded(t, "wire_gen.go", "Subscriptions", "QoS2InboundPIDs", "Sessions", "Retained")
+	wirelint.HeadersBounded(t, "wire_gen.go", "Subscriptions", "QoS2InboundPIDs", "Sessions", "Retained", "ExpiredQueues", "UserProperties")
 }
 
 func TestWireBoundsRefuseOversizedCounts(t *testing.T) {
@@ -58,6 +58,20 @@ func TestWireBoundsRefuseOversizedCounts(t *testing.T) {
 		var l uint16List
 		_, err := l.UnmarshalMsg(raw)
 		require.ErrorIs(t, err, msgp.ErrShortBytes)
+	})
+
+	t.Run("queueIdentityList exceeds max", func(t *testing.T) {
+		raw := msgp.AppendArrayHeader(nil, uint32(maxWireSessions+1))
+		var l queueIdentityList
+		_, err := l.UnmarshalMsg(raw)
+		require.ErrorIs(t, err, msgp.ErrLimitExceeded)
+	})
+
+	t.Run("will user properties exceed max", func(t *testing.T) {
+		raw := msgp.AppendArrayHeader(nil, uint32(maxWireWillUserProperties+1))
+		var l willUserPropertyList
+		_, err := l.UnmarshalMsg(raw)
+		require.ErrorIs(t, err, msgp.ErrLimitExceeded)
 	})
 }
 

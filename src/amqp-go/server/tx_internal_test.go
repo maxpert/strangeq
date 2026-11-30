@@ -52,7 +52,7 @@ func TestInternal_TxPublishRejectedAtPublishTime(t *testing.T) {
 	closeClassID := uint16(closePayload[3+textLen])<<8 | uint16(closePayload[3+textLen+1])
 	closeMethodID := uint16(closePayload[3+textLen+2])<<8 | uint16(closePayload[3+textLen+3])
 	assert.Equal(t, uint16(403), replyCode)
-	assert.Contains(t, replyText, "cannot publish to internal exchange 'ix' in vhost '/'")
+	assert.Contains(t, replyText, "exchange is internal")
 	assert.Equal(t, uint16(60), closeClassID)
 	assert.Equal(t, uint16(40), closeMethodID)
 

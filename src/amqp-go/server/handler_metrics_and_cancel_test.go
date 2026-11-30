@@ -33,47 +33,33 @@ type spyMetricsCollector struct {
 	consumersTotal atomic.Int64
 }
 
-func (s *spyMetricsCollector) RecordConnectionCreated()             {}
-func (s *spyMetricsCollector) RecordConnectionClosed()              {}
-func (s *spyMetricsCollector) RecordChannelCreated()                {}
-func (s *spyMetricsCollector) RecordChannelClosed()                 {}
-func (s *spyMetricsCollector) RecordQueueDeclared()                 {}
-func (s *spyMetricsCollector) SetUnsafeRecoveryArtifacts(count int) {}
-func (s *spyMetricsCollector) RecordQueueDeleted()                  {}
+func (s *spyMetricsCollector) RecordConnectionCreated() {}
+func (s *spyMetricsCollector) RecordConnectionClosed()  {}
+func (s *spyMetricsCollector) RecordChannelCreated()    {}
+func (s *spyMetricsCollector) RecordChannelClosed()     {}
+func (s *spyMetricsCollector) RecordQueueDeclared()     {}
+func (s *spyMetricsCollector) RecordQueueDeleted()      {}
 func (s *spyMetricsCollector) UpdateQueueMetrics(queueName, vhost string, ready, unacked, consumers int) {
 }
-func (s *spyMetricsCollector) DeleteQueueMetrics(queueName, vhost string)     {}
-func (s *spyMetricsCollector) RecordExchangeDeclared()                        {}
-func (s *spyMetricsCollector) RecordExchangeDeleted()                         {}
-func (s *spyMetricsCollector) RecordMessagePublished(size int)                { s.published.Add(1) }
-func (s *spyMetricsCollector) RecordMessageDelivered(size int)                { s.delivered.Add(1) }
-func (s *spyMetricsCollector) RecordMessageAcknowledged()                     { s.acks.Add(1) }
-func (s *spyMetricsCollector) RecordMessagesAcknowledged(n int)               { s.msgsAcked.Add(int64(n)) }
-func (s *spyMetricsCollector) RecordMessageRedelivered()                      { s.redeliver.Add(1) }
-func (s *spyMetricsCollector) RecordMessageRejected()                         { s.rejects.Add(1) }
-func (s *spyMetricsCollector) RecordMessagesRejected(n int)                   { s.msgsRejected.Add(int64(n)) }
-func (s *spyMetricsCollector) RecordMessageUnroutable()                       { s.unroutable.Add(1) }
-func (s *spyMetricsCollector) SetConsumersTotal(count int)                    { s.consumersTotal.Store(int64(count)) }
-func (s *spyMetricsCollector) RecordTransactionStarted()                      { s.txStart.Add(1) }
-func (s *spyMetricsCollector) RecordTransactionCommitted()                    { s.txCommit.Add(1) }
-func (s *spyMetricsCollector) RecordTransactionRolledback()                   { s.txRoll.Add(1) }
-func (s *spyMetricsCollector) UpdateServerUptime(seconds float64)             {}
-func (s *spyMetricsCollector) RecordPublishLatency(duration float64)          {}
-func (s *spyMetricsCollector) RecordDeliveryLatency(duration float64)         {}
-func (s *spyMetricsCollector) UpdateDiskMetrics(freeBytes, usedBytes float64) {}
-func (s *spyMetricsCollector) UpdateWALSize(bytes float64)                    {}
-func (s *spyMetricsCollector) RecordWALWrite()                                {}
-func (s *spyMetricsCollector) RecordWALFsync(duration float64)                {}
-func (s *spyMetricsCollector) RecordWALWriteError()                           {}
-func (s *spyMetricsCollector) UpdateSegmentMetrics(queueName string, count, sizeBytes float64) {
-}
-func (s *spyMetricsCollector) DeleteSegmentMetrics(queueName string)            {}
-func (s *spyMetricsCollector) RecordSegmentCompaction()                         {}
-func (s *spyMetricsCollector) RecordSegmentCompactionFailure()                  {}
-func (s *spyMetricsCollector) RecordSegmentReadError()                          {}
-func (s *spyMetricsCollector) RecordHotCacheDeliveryHit(queue string)           {}
-func (s *spyMetricsCollector) RecordHotCacheDeliveryColdRead(queue string)      {}
-func (s *spyMetricsCollector) RecordHotCacheDeliveryPread(queue string, n int)  {}
+func (s *spyMetricsCollector) DeleteQueueMetrics(queueName, vhost string)       {}
+func (s *spyMetricsCollector) RecordExchangeDeclared()                          {}
+func (s *spyMetricsCollector) RecordExchangeDeleted()                           {}
+func (s *spyMetricsCollector) RecordMessagePublished(size int)                  { s.published.Add(1) }
+func (s *spyMetricsCollector) RecordMessageDelivered(size int)                  { s.delivered.Add(1) }
+func (s *spyMetricsCollector) RecordMessageAcknowledged()                       { s.acks.Add(1) }
+func (s *spyMetricsCollector) RecordMessagesAcknowledged(n int)                 { s.msgsAcked.Add(int64(n)) }
+func (s *spyMetricsCollector) RecordMessageRedelivered()                        { s.redeliver.Add(1) }
+func (s *spyMetricsCollector) RecordMessageRejected()                           { s.rejects.Add(1) }
+func (s *spyMetricsCollector) RecordMessagesRejected(n int)                     { s.msgsRejected.Add(int64(n)) }
+func (s *spyMetricsCollector) RecordMessageUnroutable()                         { s.unroutable.Add(1) }
+func (s *spyMetricsCollector) SetConsumersTotal(count int)                      { s.consumersTotal.Store(int64(count)) }
+func (s *spyMetricsCollector) RecordTransactionStarted()                        { s.txStart.Add(1) }
+func (s *spyMetricsCollector) RecordTransactionCommitted()                      { s.txCommit.Add(1) }
+func (s *spyMetricsCollector) RecordTransactionRolledback()                     { s.txRoll.Add(1) }
+func (s *spyMetricsCollector) UpdateServerUptime(seconds float64)               {}
+func (s *spyMetricsCollector) RecordPublishLatency(duration float64)            {}
+func (s *spyMetricsCollector) RecordDeliveryLatency(duration float64)           {}
+func (s *spyMetricsCollector) UpdateDiskMetrics(freeBytes, usedBytes float64)   {}
 func (s *spyMetricsCollector) RecordPublisherPark(seconds float64)              {}
 func (s *spyMetricsCollector) UpdateMemoryMetrics(usedBytes, heapBytes float64) {}
 func (s *spyMetricsCollector) RecordGCPause(duration float64)                   {}
@@ -245,38 +231,44 @@ func TestMetricsRejectedAndRedeliveredThroughRealPath(t *testing.T) {
 	require.NoError(t, err)
 	drainFrame(t, frameCh)
 
-	ch, ok := conn.Channels.Load(uint16(1))
-	require.True(t, ok)
-	channel := ch.(*protocol.Channel)
-	channel.Mutex.RLock()
-	consumer := channel.Consumers["test-redeliver"]
-	channel.Mutex.RUnlock()
-	require.NotNil(t, consumer)
+	loopDone := make(chan struct{})
+	go func() {
+		srv.consumerDeliveryLoop(srv.runtimeFor(conn))
+		close(loopDone)
+	}()
+	t.Cleanup(func() {
+		conn.Closed.Store(true)
+		select {
+		case <-loopDone:
+		case <-time.After(2 * time.Second):
+			t.Error("consumer delivery loop did not stop")
+		}
+	})
+
+	nextDelivery := func() *protocol.BasicDeliverMethod {
+		classID, methodID, payload := nextMethodFrame(t, frameCh)
+		require.Equal(t, uint16(60), classID)
+		require.Equal(t, uint16(60), methodID)
+		delivery := &protocol.BasicDeliverMethod{}
+		require.NoError(t, delivery.Deserialize(payload))
+		drainFrame(t, frameCh) // content header
+		drainFrame(t, frameCh) // body
+		return delivery
+	}
 
 	publishMessageToQueue(t, srv, "metrics-redeliver-q", "redeliver-me")
 
-	select {
-	case delivery := <-consumer.Messages:
-		assert.False(t, delivery.Redelivered, "first delivery must not be redelivered")
-		// This test reads directly from consumer.Messages, bypassing the
-		// real delivery path that assigns and tracks the per-channel wire tag.
-		// Register that mapping so handleBasicReject can translate the tag back
-		// to the broker msgID.
-		channel.TrackDelivery(delivery.DeliveryTag, delivery.DeliveryTag, delivery.ConsumerID, false)
-		err := srv.handleBasicReject(conn, 1, makeRejectPayload(delivery.DeliveryTag, true))
-		require.NoError(t, err)
-		assert.Equal(t, int64(1), spy.rejects.Load(), "RecordMessageRejected must fire through handleBasicReject")
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for first delivery")
-	}
+	first := nextDelivery()
+	assert.False(t, first.Redelivered, "first delivery must not be redelivered")
+	err = srv.handleBasicReject(conn, 1, makeRejectPayload(first.DeliveryTag, true))
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), spy.rejects.Load(), "RecordMessageRejected must fire through handleBasicReject")
 
-	select {
-	case delivery := <-consumer.Messages:
-		assert.True(t, delivery.Redelivered, "second delivery must be redelivered")
-		assert.Equal(t, int64(1), spy.redeliver.Load(), "RecordMessageRedelivered must fire through broker deliverMessage")
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for redelivered message")
-	}
+	second := nextDelivery()
+	assert.True(t, second.Redelivered, "second delivery must be redelivered")
+	require.Eventually(t, func() bool { return spy.redeliver.Load() == 1 }, time.Second, time.Millisecond,
+		"RecordMessageRedelivered must fire once after the redelivery reaches the AMQP wire")
+	assert.Equal(t, int64(2), spy.delivered.Load(), "both successful wire deliveries must be counted")
 
 	_ = srv.Broker.UnregisterConsumer("test-redeliver")
 }

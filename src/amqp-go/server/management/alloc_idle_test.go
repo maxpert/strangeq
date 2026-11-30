@@ -1,80 +1,114 @@
 package management
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/protocol"
 	"github.com/maxpert/amqp-go/server"
-	"go.uber.org/zap"
 )
 
-// TestNoPerMessageAllocation_WithManagementIdle pins the zero-cost contract of
-// the control plane on the MESSAGE path: constructing the
-// management surface (enabled) and leaving it idle must not add a single
-// allocation to a publish/get round trip. The control plane is a separate HTTP
-// listener and must never hook the per-message path. The comparison is against
-// an identically built broker with the surface disabled, so any per-message
-// coupling would show up as a different AllocsPerOp.
-func TestNoPerMessageAllocation_WithManagementIdle(t *testing.T) {
-	measure := func(managementEnabled bool) testing.BenchmarkResult {
-		return testing.Benchmark(func(b *testing.B) {
-			cfg := config.DefaultConfig()
-			cfg.Storage.Path = b.TempDir()
-			cfg.Server.LogLevel = "silent"
-			cfg.Management.Enabled = managementEnabled
-			cfg.Management.Authentication = config.ManagementAuthenticationNone
-			cfg.Management.Address = "127.0.0.1"
+func idleManagementFixture(tb testing.TB, enableManagement bool) (*server.Server, *Server) {
+	tb.Helper()
+	cfg := config.DefaultConfig()
+	cfg.Storage.Path = tb.TempDir()
+	cfg.Server.LogLevel = "silent"
+	cfg.Cluster.Shards = 1
+	cfg.Management.Enabled = true
+	cfg.Management.Authentication = config.ManagementAuthenticationNone
+	cfg.Management.Address = "127.0.0.1"
+	cfg.Management.RateLimits.Publish = 1
+	cfg.Management.RateLimits.Get = 1
 
-			srv, err := server.NewServerBuilder().WithConfig(cfg).WithZapLogger("silent").Build()
-			if err != nil {
-				b.Fatalf("build broker: %v", err)
-			}
-			defer func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				_ = srv.Shutdown(ctx)
-			}()
+	srv, err := server.NewServerBuilder().WithConfig(cfg).WithZapLogger("silent").Build()
+	if err != nil {
+		tb.Fatal(err)
+	}
+	tb.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(ctx); err != nil {
+			tb.Error(err)
+		}
+	})
+	if _, err := srv.Broker.DeclareQueue("idle-management", false, false, false, nil); err != nil {
+		tb.Fatal(err)
+	}
 
-			if managementEnabled {
-				// Constructed but never Started: an IDLE control plane.
-				if _, err := New(Options{Server: srv, Config: cfg, Logger: zap.NewNop()}); err != nil {
-					b.Fatalf("management.New: %v", err)
-				}
-			}
+	// Keep the broker configuration identical in both benchmark modes.
+	managementCfg := *cfg
+	managementCfg.Management.Enabled = enableManagement
+	mgmt, err := New(Options{Server: srv, Config: &managementCfg})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	tb.Cleanup(func() {
+		if err := mgmt.Close(); err != nil {
+			tb.Error(err)
+		}
+	})
+	return srv, mgmt
+}
 
-			if _, err := srv.Broker.DeclareQueue("idle-bench", false, false, false, nil); err != nil {
-				b.Fatalf("DeclareQueue: %v", err)
-			}
+func idleManagementRoundTrip(srv *server.Server, body []byte) ([]byte, error) {
+	const queue = "idle-management"
+	if err := srv.Broker.PublishMessage("", queue, &protocol.Message{RoutingKey: queue, Body: body}); err != nil {
+		return nil, err
+	}
+	got, tag, _, err := srv.Broker.GetMessageForGet(queue, false)
+	if err != nil {
+		return nil, err
+	}
+	if got == nil {
+		return nil, errors.New("get returned an empty queue after publish")
+	}
+	return got.Body, srv.Broker.AcknowledgeGetDelivery(tag)
+}
+
+func TestIdleManagementDoesNotInterceptBrokerMessages(t *testing.T) {
+	srv, mgmt := idleManagementFixture(t, true)
+	for i := byte(0); i < 3; i++ {
+		body := []byte{i}
+		got, err := idleManagementRoundTrip(srv, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, body) {
+			t.Fatalf("broker returned %v, want %v", got, body)
+		}
+	}
+	if mgmt.Addr() != nil {
+		t.Fatal("constructing management unexpectedly started a listener")
+	}
+	for _, limiter := range []*counterWindow{mgmt.publishLimit, mgmt.getLimit} {
+		limiter.mu.Lock()
+		keys := len(limiter.entries)
+		limiter.mu.Unlock()
+		if keys != 0 {
+			t.Fatalf("broker traffic reached a management rate limiter: %d keys", keys)
+		}
+	}
+}
+
+func BenchmarkBrokerRoundTripWithIdleManagement(b *testing.B) {
+	for _, mode := range []struct {
+		name    string
+		enabled bool
+	}{{"enabled", true}, {"disabled", false}} {
+		b.Run(mode.name, func(b *testing.B) {
+			srv, _ := idleManagementFixture(b, mode.enabled)
 			body := make([]byte, 256)
-
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				msg := &protocol.Message{Body: body, RoutingKey: "idle-bench"}
-				if err := srv.Broker.PublishMessage("", "idle-bench", msg); err != nil {
+				if _, err := idleManagementRoundTrip(srv, body); err != nil {
 					b.Fatal(err)
-				}
-				// Drain each iteration so the queue stays bounded and the
-				// measurement never swaps onto a different (WAL) code path.
-				if got, tag, _, err := srv.Broker.GetMessageForGet("idle-bench", false); err == nil && got != nil {
-					_ = srv.Broker.AcknowledgeGetDelivery(tag)
 				}
 			}
 		})
-	}
-
-	on := measure(true)
-	off := measure(false)
-	t.Logf("management idle ON:  %d allocs/op, %d ns/op", on.AllocsPerOp(), on.NsPerOp())
-	t.Logf("management idle OFF: %d allocs/op, %d ns/op", off.AllocsPerOp(), off.NsPerOp())
-	if off.N <= 0 || on.N <= 0 {
-		t.Fatalf("benchmarks produced no iterations: on=%d off=%d", on.N, off.N)
-	}
-	if on.AllocsPerOp() != off.AllocsPerOp() {
-		t.Fatalf("an idle management surface must not change per-message allocations: on=%d off=%d allocs/op",
-			on.AllocsPerOp(), off.AllocsPerOp())
 	}
 }

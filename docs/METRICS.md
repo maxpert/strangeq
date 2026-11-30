@@ -2,7 +2,7 @@
 
 Enable the telemetry listener to scrape Prometheus metrics and check broker readiness.
 It's separate from the [management HTTP API and UI](MANAGEMENT.md) and works on
-standalone and Raft brokers. When both are on, the management listener can show the
+single-node and multi-node brokers. When both are on, the management listener can show the
 same metrics in its Metrics tab.
 
 ## Serving telemetry
@@ -58,7 +58,7 @@ authentication and can return these statuses.
 - `503` if the scrape fails (with `Retry-After`).
 
 The [Metrics tab](MANAGEMENT.md#metrics-tab) shows vital-stat tiles, a searchable
-metric browser and the raw text. It works the same on standalone and Raft brokers, as
+metric browser and the raw text. It works the same on single-node and multi-node brokers, as
 long as telemetry is on.
 
 ## Metric reference
@@ -69,12 +69,11 @@ Broker metrics use the `amqp_` prefix. The endpoint also serves the standard `go
 the fixed values listed, unless noted. Per-queue metrics carry `queue` (and sometimes
 `vhost`) labels.
 
-A metric being registered doesn't mean every storage engine updates it. The WAL and
-segment metrics below come from the standalone storage engine. `cluster.local` and
-clustered brokers instead export 27 `amqp_cluster_*` metrics covering the Raft node
-journal, shard leadership, recent-entry cache, and queue-machine apply/delivery activity
+A metric being registered doesn't mean every runtime path emits a series for it. All
+deployments export 27 `amqp_cluster_*` metrics covering the unified Raft node journal,
+shard leadership, recent-entry cache, and queue-machine apply/delivery activity
 (see [Cluster / Raft journal](#cluster--raft-journal-amqp_cluster_)), along with
-`amqp_disk_usage_bytes` (refreshed every 5s in cluster mode) and the resource-alarm metrics
+`amqp_disk_usage_bytes` and the resource-alarm metrics
 (the journal alarm shows up as `disk`, see [below](#resources-alarms-and-authentication)).
 
 ### Startup, build, and process
@@ -89,8 +88,7 @@ journal, shard leadership, recent-entry cache, and queue-machine apply/delivery 
 | `amqp_goroutines_total` | gauge | none | Number of active goroutines. |
 | `amqp_file_descriptors_open` | gauge | none | Open process file descriptors from `/proc/self/fd` on Linux. Always `0` on macOS and Windows. |
 | `amqp_disk_free_bytes` | gauge | none | Free disk space in the data directory. |
-| `amqp_disk_usage_bytes` | gauge | none | Total disk used by server data (refreshed every 5s in cluster mode, every 60s in standalone mode). |
-| `amqp_unsafe_recovery_discarded_artifacts` | gauge | none | Artifacts discarded at boot because `--unsafe-recovery` was set; `0` on a clean boot. **Non-zero means the broker is serving from data it could not fully recover.** |
+| `amqp_disk_usage_bytes` | gauge | none | Total disk used by server data. |
 
 ### Connections
 
@@ -194,51 +192,6 @@ journal, shard leadership, recent-entry cache, and queue-machine apply/delivery 
 | `amqp_deliveries_requeued_total` | counter | `reason` | Deliveries requeued after a delivery-path failure. `reason` = `write_error`. |
 | `amqp_deliveries_dropped_total` | counter | `reason` | Deliveries dropped without requeue. This is a **message-loss signal**. `reason` = `consumer_removed`. |
 | `amqp_delivery_send_errors_total` | counter | none | `basic.deliver` batch write failures to a consumer. |
-| `amqp_hot_cache_delivery_hits_total` | counter | `queue` | Deliveries served from the in-memory cache. |
-| `amqp_hot_cache_delivery_cold_reads_total` | counter | `queue` | Deliveries read from disk because the message was no longer in memory. |
-| `amqp_hot_cache_delivery_preads_total` | counter | `queue` | Disk reads issued to load those deliveries from the WAL. |
-
-### WAL and storage
-
-| Metric | Type | Labels | Meaning |
-|--------|------|--------|---------|
-| `amqp_wal_size_bytes` | gauge | none | Total size of WAL files. |
-| `amqp_wal_write_total` | counter | none | Messages written to the WAL. |
-| `amqp_wal_fsync_total` | counter | none | fsync operations on the WAL. |
-| `amqp_wal_fsync_duration_seconds` | histogram | none | Time taken for WAL fsync operations. |
-| `amqp_wal_write_errors_total` | counter | none | WAL write failures (page-cache write). |
-| `amqp_wal_fsync_errors_total` | counter | none | Failed WAL durability barriers (fdatasync / `F_BARRIERFSYNC` / `F_FULLFSYNC`); distinct from a failed write. |
-| `amqp_wal_roll_errors_total` | counter | none | Failed WAL roll (open the next file); the current file stays active. |
-| `amqp_wal_compaction_errors_total` | counter | none | Failed WAL compactions; the file keeps its bytes and index unchanged. |
-| `amqp_wal_reclaim_fsync_errors_total` | counter | none | Failed directory fsync after WAL reclamation. |
-| `amqp_wal_files` | gauge | none | Number of `.wal` files in the shared WAL directory (unreclaimed-file leak signal). |
-| `amqp_wal_full_flush_total` | counter | `site` | Full drive-cache flushes (`F_FULLFSYNC`) by code site. macOS only. Should stay `0` under `barrier`. A `site` ending in `:fence_fallback` means the filesystem doesn't support `F_BARRIERFSYNC`, so the broker used a full flush instead. |
-| `amqp_wal_inventory_records` | gauge (func) | none | Records tracked for the WAL file currently being written. |
-| `amqp_wal_index_copies` | gauge (func) | none | Message copies currently tracked by the WAL index. |
-| `amqp_wal_settle_drained` | gauge (func) | none | Settled records removed from tracking for the WAL file currently being written. It's a gauge, so **don't `rate()` it**. |
-| `amqp_storage_close_errors_total` | counter | none | Failures closing the storage tier during shutdown. |
-
-### Segments
-
-| Metric | Type | Labels | Meaning |
-|--------|------|--------|---------|
-| `amqp_segment_count` | gauge | `queue` | Number of segment files per queue. |
-| `amqp_segment_size_bytes` | gauge | `queue` | Total size of segment files per queue. |
-| `amqp_segment_compaction_total` | counter | none | Segment compactions performed. |
-| `amqp_segment_compaction_failures_total` | counter | none | Segments withdrawn from compaction because they cannot be rewritten (no data is lost). |
-| `amqp_segment_read_errors_total` | counter | none | Segment read failures. |
-| `amqp_segment_roll_errors_total` | counter | none | Failed segment file create/open (roll). |
-| `amqp_segment_fsync_errors_total` | counter | none | Failed segment fsync barriers (seal / temp-file) during a rewrite. |
-
-### Recovery
-
-| Metric | Type | Labels | Meaning |
-|--------|------|--------|---------|
-| `amqp_recovery_faults_total` | counter | `stage`, `outcome` | Classified recovery faults. `stage` is one of `storage-validation`, `metadata`, `exchange-recovery`, `queue-recovery`, `message-recovery`, `wal-scan`, `pending-acks`, `ordinal-allocator`; `outcome` is one of `benign`, `degraded`, `fatal`. A non-zero `degraded` or `fatal` value records an incomplete recovery; a fatal fault can prevent startup. |
-| `amqp_recovery_discarded_records_total` | counter | `stage` | Recovered records deliberately discarded or quarantined at boot, by stage (same enum). |
-| `amqp_recovery_duration_seconds` | histogram | none | Wall-clock duration of the boot recovery pass. |
-| `amqp_recovery_messages_recovered` | gauge | none | Persistent messages recovered into the running broker at boot. |
-
 ### Resources, alarms, and authentication
 
 | Metric | Type | Labels | Meaning |
@@ -247,10 +200,9 @@ journal, shard leadership, recent-entry cache, and queue-machine apply/delivery 
 | `amqp_resource_alarm_trips_total` | counter | `resource` | Alarms raised (counted when the broker goes from no alarm to an alarm). `resource` is `memory` or `disk`. |
 | `amqp_auth_failures_total` | counter | `reason` | Refused authentication attempts. `reason` is one of `host_blocked`, `host_not_allowed`, `user_blocked`, `user_not_allowed`, `rate_limited`, `bad_credentials`, `unsupported_mechanism`. |
 
-Memory and disk alarms (`resourcealarms.*`) are off by default on a standalone broker
-and on by default on Raft brokers (`cluster.local` or clustered) unless you set
-`resourcealarms.enabled` yourself. Raft brokers also have a journal alarm that is always
-on. It raises as the node's journal nears `cluster.journal_quota_bytes` and shows up in
+The optional memory and free-disk alarms (`resourcealarms.*`) are off by default unless
+you set `resourcealarms.enabled`. The Raft journal alarm is always on. It raises as the
+node's journal nears `cluster.journal_quota_bytes` and shows up in
 both alarm metrics as `resource="disk"`. Unlike a real disk alarm, the journal alarm
 sends `connection.blocked` to clients that support it but doesn't pause publishers.
 
@@ -261,6 +213,7 @@ sends `connection.blocked` to clients that support it but doesn't pause publishe
 | `amqp_shutdown_total` | counter | `result` | Broker shutdowns. `result` is one of `clean`, `forced`, `incomplete`. |
 | `amqp_shutdown_duration_seconds` | histogram | none | How long broker shutdown took. |
 | `amqp_shutdown_connections_forced_total` | counter | none | Connections told to close by broker shutdown. |
+| `amqp_storage_close_errors_total` | counter | none | Failures closing the storage tier during shutdown. |
 
 ### Panics
 
@@ -295,7 +248,8 @@ These metrics exist **only** when the management listener is enabled (and teleme
 
 ### Cluster / Raft journal (`amqp_cluster_*`)
 
-These 27 metrics are exported when running with `cluster.local` or clustered peers (and telemetry is on). They are read from the cluster node at scrape time.
+These 27 metrics are exported by both the unified single-node broker and multi-node
+clusters (when telemetry is on). They are read from the cluster node at scrape time.
 
 | Metric | Type | Labels | Meaning |
 |--------|------|--------|---------|
@@ -330,36 +284,12 @@ These 27 metrics are exported when running with `cluster.local` or clustered pee
 ## Alerting: "is something wrong?"
 
 The queries below are starting points. Tune thresholds and windows to your traffic.
-The WAL and segment alerts only cover the standalone storage engine.
 
-**Degraded boot / data loss.**
-
-```promql
-# The broker discarded artifacts during unsafe recovery.
-amqp_unsafe_recovery_discarded_artifacts > 0
-
-# Classified recovery faults that are not benign.
-sum by (stage, outcome) (amqp_recovery_faults_total{outcome!="benign"}) > 0
-
-# Records discarded or quarantined at boot.
-increase(amqp_recovery_discarded_records_total[1h]) > 0
-```
-
-**Durability failures (WAL and segments).**
+**Raft journal health.**
 
 ```promql
-increase(amqp_wal_write_errors_total[5m]) > 0
-increase(amqp_wal_fsync_errors_total[5m]) > 0
-increase(amqp_wal_roll_errors_total[5m]) > 0
-increase(amqp_wal_compaction_errors_total[5m]) > 0
-increase(amqp_wal_reclaim_fsync_errors_total[5m]) > 0
-increase(amqp_segment_fsync_errors_total[5m]) > 0
-increase(amqp_segment_roll_errors_total[5m]) > 0
-increase(amqp_segment_read_errors_total[5m]) > 0
-increase(amqp_segment_compaction_failures_total[5m]) > 0
-
-# A growing number of unreclaimed WAL files.
-amqp_wal_files > 100
+increase(amqp_cluster_journal_punch_failures_total[5m]) > 0
+amqp_resource_alarm_active{resource="disk"} == 1
 ```
 
 **Message loss / refusal / no-route.**
@@ -427,9 +357,7 @@ amqp_management_unauthenticated == 1   # auth disabled
 
 Some missing or constant values mean something specific.
 
-- `amqp_cluster_*` metrics are emitted only when running with `cluster.local` or
-  clustered peers; WAL and segment metrics are emitted only by the standalone storage
-  engine.
+- `amqp_cluster_*` metrics are emitted by both single-node and multi-node brokers.
 - `amqp_management_forbidden_lock_acquired_total` is registered but always
   zero. Management requests never take the broker's message-path locks.
 - `amqp_messages_dropped_total` remains registered for compatibility, without

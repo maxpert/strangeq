@@ -98,8 +98,8 @@ func TestNodeProtocolRangeAndNNMinusOneAcceptance(t *testing.T) {
 		Shards:             2,
 		AllowInsecure:      true,
 		Token:              base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{5}, 32)),
-		MinProtocolVersion: peerProtocolBase - 1,
-		MaxProtocolVersion: peerProtocolBase,
+		MinProtocolVersion: peerProtocolBase,
+		MaxProtocolVersion: peerProtocolBase + 1,
 		NewMachine:         func(uint64) clusterraft.Machine { return &testMachine{} },
 	}
 	require.NoError(t, Initialize(cfg))
@@ -109,11 +109,28 @@ func TestNodeProtocolRangeAndNNMinusOneAcceptance(t *testing.T) {
 
 	require.Equal(t, ProtocolRange{
 		Current: peerProtocolBase,
-		Min:     peerProtocolBase - 1,
-		Max:     peerProtocolBase,
+		Min:     peerProtocolBase,
+		Max:     peerProtocolBase + 1,
 	}, node.ProtocolRange())
 
-	// Peer on N-1 authenticates and can query /status cleanly.
+	// Peer on N+1 authenticates and can query /status cleanly.
+	clientNPlus1, err := clusterwire.NewClient(clusterwire.Config{
+		ClusterID:       cfg.ClusterID,
+		Token:           cfg.Token,
+		AllowInsecure:   true,
+		ProtocolVersion: peerProtocolBase + 1,
+	})
+	require.NoError(t, err)
+	t.Cleanup(clientNPlus1.Close)
+	raw, err := clientNPlus1.Status(t.Context(), address)
+	require.NoError(t, err)
+	var pv PeerVersion
+	require.NoError(t, json.Unmarshal(raw, &pv))
+	require.Equal(t, uint64(1), pv.NodeID)
+	require.Equal(t, node.ProtocolRange(), pv.Protocol)
+	require.Equal(t, DrainStateActive, pv.DrainState)
+
+	// Peer on N-1 (outside [N, N+1]) is rejected with 401.
 	clientNMinus1, err := clusterwire.NewClient(clusterwire.Config{
 		ClusterID:       cfg.ClusterID,
 		Token:           cfg.Token,
@@ -122,24 +139,7 @@ func TestNodeProtocolRangeAndNNMinusOneAcceptance(t *testing.T) {
 	})
 	require.NoError(t, err)
 	t.Cleanup(clientNMinus1.Close)
-	raw, err := clientNMinus1.Status(t.Context(), address)
-	require.NoError(t, err)
-	var pv PeerVersion
-	require.NoError(t, json.Unmarshal(raw, &pv))
-	require.Equal(t, uint64(1), pv.NodeID)
-	require.Equal(t, node.ProtocolRange(), pv.Protocol)
-	require.Equal(t, DrainStateActive, pv.DrainState)
-
-	// Peer on N-2 (outside [N-1, N]) is rejected with 401.
-	clientNMinus2, err := clusterwire.NewClient(clusterwire.Config{
-		ClusterID:       cfg.ClusterID,
-		Token:           cfg.Token,
-		AllowInsecure:   true,
-		ProtocolVersion: peerProtocolBase - 2,
-	})
-	require.NoError(t, err)
-	t.Cleanup(clientNMinus2.Close)
-	_, err = clientNMinus2.Status(t.Context(), address)
+	_, err = clientNMinus1.Status(t.Context(), address)
 	require.ErrorContains(t, err, "HTTP status 401")
 }
 

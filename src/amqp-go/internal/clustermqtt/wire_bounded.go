@@ -9,20 +9,62 @@ import (
 
 // Hard wire-decode caps enforced before allocating any slice.
 const (
-	maxWireSessions      = 100_000
-	maxWireRetained      = 100_000
-	maxWireSubscriptions = 1_024
-	maxWireQoS2PIDs      = 4_096
+	maxWireSessions           = 100_000
+	maxWireRetained           = 100_000
+	maxWireSubscriptions      = 1_024
+	maxWireQoS2PIDs           = 4_096
+	maxWireWillUserProperties = 1_024
 )
 
 var (
-	errUnsortedSessions      = errors.New("clustermqtt: snapshot sessions must be strictly increasing by client ID")
-	errUnsortedRetained      = errors.New("clustermqtt: snapshot retained messages must be strictly increasing by topic")
-	errUnsortedSubscriptions = errors.New("clustermqtt: subscriptions must be strictly increasing by filter")
-	errUnsortedQoS2PIDs      = errors.New("clustermqtt: QoS 2 inbound packet IDs must be strictly increasing")
+	errUnsortedSessions        = errors.New("clustermqtt: snapshot sessions must be strictly increasing by client ID")
+	errUnsortedRetained        = errors.New("clustermqtt: snapshot retained messages must be strictly increasing by topic")
+	errUnsortedSubscriptions   = errors.New("clustermqtt: subscriptions must be strictly increasing by filter")
+	errUnsortedQoS2PIDs        = errors.New("clustermqtt: QoS 2 inbound packet IDs must be strictly increasing")
+	errUnsortedQoS2Outgoing    = errors.New("clustermqtt: QoS 2 outgoing records must be strictly increasing by packet ID")
+	errUnsortedQueueIdentities = errors.New("clustermqtt: queue identities must be strictly increasing by client ID")
 )
 
+type qos2OutgoingList []qos2OutgoingWire
+
+func (l *qos2OutgoingList) UnmarshalMsg(b []byte) ([]byte, error) {
+	s, b, err := wirebound.ReadSliceChecked[qos2OutgoingWire](b, maxWireQoS2PIDs, func(prev, cur *qos2OutgoingWire) error {
+		if prev != nil && cur.PacketID <= prev.PacketID {
+			return errUnsortedQoS2Outgoing
+		}
+		return nil
+	})
+	*l = s
+	return b, err
+}
+
+func (l qos2OutgoingList) MarshalMsg(b []byte) ([]byte, error) {
+	return wirebound.AppendSlice[qos2OutgoingWire](b, l)
+}
+
+func (l qos2OutgoingList) Msgsize() int {
+	return wirebound.SliceSize[qos2OutgoingWire](l)
+}
+
 type subscriptionList []subscriptionWire
+
+type willUserPropertyList []willUserPropertyWire
+
+func (l *willUserPropertyList) UnmarshalMsg(b []byte) ([]byte, error) {
+	s, b, err := wirebound.ReadSliceChecked[willUserPropertyWire](b, maxWireWillUserProperties, func(_, _ *willUserPropertyWire) error {
+		return nil
+	})
+	*l = s
+	return b, err
+}
+
+func (l willUserPropertyList) MarshalMsg(b []byte) ([]byte, error) {
+	return wirebound.AppendSlice[willUserPropertyWire](b, l)
+}
+
+func (l willUserPropertyList) Msgsize() int {
+	return wirebound.SliceSize[willUserPropertyWire](l)
+}
 
 func (l *subscriptionList) UnmarshalMsg(b []byte) ([]byte, error) {
 	s, b, err := wirebound.ReadSliceChecked[subscriptionWire](b, maxWireSubscriptions, func(prev, cur *subscriptionWire) error {
@@ -132,9 +174,32 @@ func (l retainedList) Msgsize() int {
 	return wirebound.SliceSize[retainedWire](l)
 }
 
+type queueIdentityList []queueIdentityWire
+
+func (l *queueIdentityList) UnmarshalMsg(b []byte) ([]byte, error) {
+	s, b, err := wirebound.ReadSliceChecked[queueIdentityWire](b, maxWireSessions, func(prev, cur *queueIdentityWire) error {
+		if prev != nil && cur.ClientID <= prev.ClientID {
+			return errUnsortedQueueIdentities
+		}
+		return nil
+	})
+	*l = s
+	return b, err
+}
+
+func (l queueIdentityList) MarshalMsg(b []byte) ([]byte, error) {
+	return wirebound.AppendSlice[queueIdentityWire](b, l)
+}
+
+func (l queueIdentityList) Msgsize() int {
+	return wirebound.SliceSize[queueIdentityWire](l)
+}
+
 var (
 	_ msgp.Unmarshaler = (*subscriptionList)(nil)
 	_ msgp.Unmarshaler = (*uint16List)(nil)
 	_ msgp.Unmarshaler = (*sessionList)(nil)
 	_ msgp.Unmarshaler = (*retainedList)(nil)
+	_ msgp.Unmarshaler = (*queueIdentityList)(nil)
+	_ msgp.Unmarshaler = (*willUserPropertyList)(nil)
 )

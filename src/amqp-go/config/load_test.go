@@ -132,6 +132,14 @@ telemetry:
 			body: fileBody(t, repoFile(t, "../config.sample.yaml")),
 		},
 		{
+			name: "examples/config.yaml",
+			body: fileBody(t, repoFile(t, "../examples/config.yaml")),
+		},
+		{
+			name: "examples/config.json.example",
+			body: fileBody(t, repoFile(t, "../examples/config.json.example")),
+		},
+		{
 			name: "snake_case keys bind",
 			body: `security:
   authentication_enabled: true

@@ -89,6 +89,7 @@ func TestBuilderWithTLS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build failed: %v", err)
 	}
+	closeBuiltTestServer(t, srv)
 
 	if !srv.Config.Security.TLSEnabled {
 		t.Error("expected TLSEnabled to be true")
@@ -118,6 +119,7 @@ func TestBuilderWithTLSMutualAuth(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build failed: %v", err)
 	}
+	closeBuiltTestServer(t, srv)
 
 	if !srv.Config.Security.TLSEnabled {
 		t.Error("expected TLSEnabled to be true")
@@ -137,6 +139,7 @@ func TestBuilderWithoutTLS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build failed: %v", err)
 	}
+	closeBuiltTestServer(t, srv)
 
 	if srv.Config.Security.TLSEnabled {
 		t.Error("expected TLSEnabled to be false by default")

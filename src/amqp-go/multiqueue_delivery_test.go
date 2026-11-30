@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -230,7 +231,37 @@ const (
 	mqDrainInactivityWindow = 60 * time.Second
 	mqPublisherStopGuard    = 60 * time.Second
 	mqPrefetch              = 100
+	// Publish returns after writing an AMQP frame to the client socket, not
+	// after the broker has read it. Autotuned TCP buffers can therefore make
+	// tens of thousands of locally buffered frames look "published" when the
+	// full suite contends for CPU. Bound only this no-confirm load fixture's
+	// publisher sockets so its consumed/published ratio continues to measure
+	// broker delivery rather than scheduler-dependent kernel buffering.
+	mqPublisherWriteBuffer = 4 << 10
 )
+
+func mqDialPublisher(uri string) (*amqp.Connection, error) {
+	dial := amqp.DefaultDial(30 * time.Second)
+	return amqp.DialConfig(uri, amqp.Config{
+		Locale: "en_US",
+		Dial: func(network, address string) (net.Conn, error) {
+			conn, err := dial(network, address)
+			if err != nil {
+				return nil, err
+			}
+			tcp, ok := conn.(*net.TCPConn)
+			if !ok {
+				_ = conn.Close()
+				return nil, fmt.Errorf("publisher connection is %T, want *net.TCPConn", conn)
+			}
+			if err := tcp.SetWriteBuffer(mqPublisherWriteBuffer); err != nil {
+				_ = conn.Close()
+				return nil, fmt.Errorf("set publisher write buffer: %w", err)
+			}
+			return conn, nil
+		},
+	})
+}
 
 // mqStartBarrier releases producer goroutines together and always releases:
 // t.Cleanup (which runs on runtime.Goexit/FailNow) plus a sync.Once make both
@@ -545,7 +576,7 @@ func mqRunConcurrentMultiQueue(t *testing.T, shape string, durable []bool) {
 		}
 		for p := 0; p < mqProducersPerQueue; p++ {
 			successCounts[qi][p] = &atomic.Uint64{}
-			conn, err := amqp.Dial(uri)
+			conn, err := mqDialPublisher(uri)
 			require.NoError(t, err)
 			track(conn)
 			ch, err := conn.Channel()

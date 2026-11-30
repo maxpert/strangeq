@@ -22,7 +22,7 @@ Thank you for downloading StrangeQ (module: github.com/maxpert/amqp-go).
 ## Defaults
 
 - Address: 127.0.0.1:5672 (loopback only)
-- Storage: persistent, ./data (durability: barrier, CRC on)
+- Storage: persistent, ./data (durability: barrier; journal integrity checks are always on)
 - Authentication: disabled
 - TLS: disabled
 - Telemetry: disabled
@@ -59,8 +59,6 @@ Options:
         Path to TLS private key file (PEM)
   --tls-ca string
         Path to TLS CA file for mutual TLS client verification (PEM)
-  --unsafe-recovery
-        DATA-LOSS SWITCH: start even when recovery cannot complete safely
   --enable-telemetry
         Enable telemetry HTTP endpoint (/metrics, /health)
   --telemetry-port int

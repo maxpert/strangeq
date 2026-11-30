@@ -81,6 +81,7 @@ func DefaultConfig() *AMQPConfig {
 		},
 		MQTT: interfaces.MQTTConfig{
 			Enabled:       false,
+			BridgeEnabled: false,
 			Address:       "127.0.0.1:1883",
 			MaxPacketSize: 16 << 20, // 16 MiB
 			WSEnabled:     false,
@@ -324,6 +325,11 @@ func (c *AMQPConfig) Validate() error {
 	// boot the broker (fail-closed).
 	if err := c.validateManagement(); err != nil {
 		return err
+	}
+
+	// The bridge runs inside the MQTT listener and cannot be enabled on its own.
+	if c.MQTT.BridgeEnabled && !c.MQTT.Enabled {
+		return fmt.Errorf("mqtt.bridgeenabled requires mqtt.enabled")
 	}
 
 	// MQTT listener. Only validated when enabled.

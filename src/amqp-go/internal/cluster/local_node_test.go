@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -13,11 +14,48 @@ import (
 	"time"
 
 	"github.com/maxpert/amqp-go/internal/clusterraft"
+	"github.com/maxpert/amqp-go/internal/clusterwire"
 	"github.com/stretchr/testify/require"
 )
 
 func localTestConfig(t *testing.T) Config {
 	return Config{Directory: t.TempDir(), Shards: 1, NewMachine: func(uint64) clusterraft.Machine { return &testMachine{} }}
+}
+
+func TestLocalPeerActivationUsesStartupProtocolBounds(t *testing.T) {
+	cfg := localTestConfig(t)
+	cfg.MinProtocolVersion = peerProtocolBase
+	cfg.MaxProtocolVersion = peerProtocolBase + 1
+	node, err := OpenLocal(cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = node.Close() })
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	address := listener.Addr().String()
+	require.NoError(t, listener.Close())
+	token := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+	require.NoError(t, node.ActivatePeers(Config{
+		Peer: Peer{Address: address}, Token: token, AllowInsecure: true,
+	}))
+
+	clusterID, _ := node.Identity()
+	newer, err := clusterwire.NewClient(clusterwire.Config{
+		ClusterID: clusterID, Token: token, AllowInsecure: true,
+		ProtocolVersion: peerProtocolBase + 1,
+	})
+	require.NoError(t, err)
+	t.Cleanup(newer.Close)
+	status, err := newer.Status(t.Context(), address)
+	require.NoError(t, err)
+	require.Contains(t, string(status), fmt.Sprintf(`"current":%d`, peerProtocolBase))
+	prior, err := clusterwire.NewClient(clusterwire.Config{
+		ClusterID: clusterID, Token: token, AllowInsecure: true, ProtocolVersion: peerProtocolBase - 1,
+	})
+	require.NoError(t, err)
+	t.Cleanup(prior.Close)
+	_, err = prior.Status(t.Context(), address)
+	require.ErrorContains(t, err, "401")
 }
 
 func TestLocalIdentityAndBindFailureRetainUsableJournal(t *testing.T) {
@@ -74,6 +112,9 @@ func TestLocalMissingIdentityRejectsUnknownDataBeforeWrites(t *testing.T) {
 
 func TestLocalActivatedThreeVoterColdRestartNeedsNoInitialQuorum(t *testing.T) {
 	cfg := localTestConfig(t)
+	// A peer-enabled restart must bypass the standalone cleanup even when
+	// that option is set by the AMQP startup path.
+	cfg.RecoverStandaloneMessages = true
 	seed, err := OpenLocal(cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = seed.Close() })

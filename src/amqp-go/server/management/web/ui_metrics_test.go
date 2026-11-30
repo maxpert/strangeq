@@ -130,18 +130,18 @@ func TestUI_MetricsMissingFamilyRendersDash(t *testing.T) {
 
 	openMetrics(t, ctx, srv.URL, true, "")
 
-	if got := tileText(t, ctx, "wal_fsync_errors"); got != "\u2014" {
+	if got := tileText(t, ctx, "auth_failures"); got != "\u2014" {
 		t.Fatalf("missing-family tile = %q, want an em-dash", got)
 	}
-	if got := tileSeverity(t, ctx, "wal_fsync_errors"); got != "unknown" {
+	if got := tileSeverity(t, ctx, "auth_failures"); got != "unknown" {
 		t.Fatalf("missing-family severity = %q, want unknown", got)
 	}
 	// An unknown tile carries title="not emitted by this broker".
-	if got := evalStr(t, ctx, `document.getElementById('metrics-tile-wal_fsync_errors').title`); got != "not emitted by this broker" {
+	if got := evalStr(t, ctx, `document.getElementById('metrics-tile-auth_failures').title`); got != "not emitted by this broker" {
 		t.Fatalf("unknown tile title = %q, want %q", got, "not emitted by this broker")
 	}
 	// A present tile must NOT carry that title (it was emitted).
-	if got := evalStr(t, ctx, `document.getElementById('metrics-tile-wal_write_errors').title`); got != "" {
+	if got := evalStr(t, ctx, `document.getElementById('metrics-tile-refused').title`); got != "" {
 		t.Fatalf("present tile title = %q, want empty", got)
 	}
 }
@@ -156,10 +156,10 @@ func TestUI_MetricsPresentZeroRendersZero(t *testing.T) {
 
 	openMetrics(t, ctx, srv.URL, true, "")
 
-	if got := tileText(t, ctx, "wal_write_errors"); got != "0" {
+	if got := tileText(t, ctx, "refused"); got != "0" {
 		t.Fatalf("present-zero tile = %q, want 0", got)
 	}
-	if got := tileSeverity(t, ctx, "wal_write_errors"); got != "ok" {
+	if got := tileSeverity(t, ctx, "refused"); got != "ok" {
 		t.Fatalf("present-zero severity = %q, want ok", got)
 	}
 }
@@ -171,7 +171,7 @@ func TestUI_MetricsPresentZeroRendersZero(t *testing.T) {
 func TestUI_MetricsBadTileHighlights(t *testing.T) {
 	stub := newStub()
 	stub.set(func(s *stubAPI) {
-		s.metricsText = scalarFixture("amqp_wal_write_errors_total", "counter", "WAL write failures", "3")
+		s.metricsText = metricFixture("# HELP amqp_publish_refused_total Refused publishes", "# TYPE amqp_publish_refused_total counter", `amqp_publish_refused_total{reason="x_max_length"} 3`)
 	})
 	srv := appServer(t, stub)
 	ctx, cancel := newTab(t)
@@ -179,25 +179,20 @@ func TestUI_MetricsBadTileHighlights(t *testing.T) {
 
 	openMetrics(t, ctx, srv.URL, true, "")
 
-	if got := tileSeverity(t, ctx, "wal_write_errors"); got != "bad" {
+	if got := tileSeverity(t, ctx, "refused"); got != "bad" {
 		t.Fatalf("severity = %q, want bad", got)
 	}
 	notice := evalStr(t, ctx, `document.getElementById('metrics-notice').textContent`)
 	if !regexp.MustCompile(`1 vital signal`).MatchString(notice) {
 		t.Fatalf("banner does not count 1 bad signal: %q", notice)
 	}
-	if !strings.Contains(notice, "WAL write errors") {
+	if !strings.Contains(notice, "Publish refused") {
 		t.Fatalf("banner does not name the bad tile: %q", notice)
 	}
 }
 
-// TestUI_MetricsSeverityClassification pins the severity of each metric tile:
-// redelivered is warn (worth watching) and unroutable is warn too, a mandatory
-// publish with no matching binding is a normal caller outcome, not a broker
-// fault, so the banner counts bad only. A WAL full flush alarms only when it
-// fires on the traffic path: in barrier mode the boot/close sites are allowed
-// to fire legitimately, and the anchored site exclusion keeps them out of the
-// bad count.
+// TestUI_MetricsSeverityClassification pins warning metrics that should not
+// raise the bad-signal banner.
 func TestUI_MetricsSeverityClassification(t *testing.T) {
 	stub := newStub()
 	stub.set(func(s *stubAPI) {
@@ -208,12 +203,6 @@ func TestUI_MetricsSeverityClassification(t *testing.T) {
 			"# HELP amqp_messages_unroutable_total Unroutable messages",
 			"# TYPE amqp_messages_unroutable_total counter",
 			"amqp_messages_unroutable_total 2",
-			"# HELP amqp_wal_full_flush_total WAL full flushes",
-			"# TYPE amqp_wal_full_flush_total counter",
-			`amqp_wal_full_flush_total{site="group_commit"} 1`,
-			`amqp_wal_full_flush_total{site="boot_tail"} 1`,
-			`amqp_wal_full_flush_total{site="boot_mkdir"} 1`,
-			`amqp_wal_full_flush_total{site="close"} 1`,
 		)
 	})
 	srv := appServer(t, stub)
@@ -228,73 +217,16 @@ func TestUI_MetricsSeverityClassification(t *testing.T) {
 	if got := tileSeverity(t, ctx, "unroutable"); got != "warn" {
 		t.Fatalf("unroutable severity = %q, want warn (a no-route mandatory publish is a caller outcome)", got)
 	}
-	// Only the traffic-path full flush counts: group_commit is 1 and the boot
-	// and close sites are excluded, so the tile reads 1, not 4.
-	if got := tileText(t, ctx, "wal_full_flush"); got != "1" {
-		t.Fatalf("wal_full_flush = %q, want 1 (only the traffic-path site)", got)
-	}
-	if got := tileSeverity(t, ctx, "wal_full_flush"); got != "bad" {
-		t.Fatalf("wal_full_flush severity = %q, want bad", got)
-	}
 	notice := evalStr(t, ctx, `document.getElementById('metrics-notice').textContent`)
-	if !regexp.MustCompile(`1 vital signal`).MatchString(notice) {
-		t.Fatalf("banner must count exactly 1 bad signal: %q", notice)
+	if !strings.Contains(notice, "2 vital signal(s) to watch") {
+		t.Fatalf("warning-only banner does not count the warning signals: %q", notice)
 	}
-	if !strings.Contains(notice, "WAL full flushes") {
-		t.Fatalf("banner does not name the bad tile: %q", notice)
+	if !strings.Contains(notice, "Redelivered") || !strings.Contains(notice, "Unroutable") {
+		t.Fatalf("warning-only banner does not name both warning tiles: %q", notice)
 	}
-	if strings.Contains(notice, "Unroutable") {
-		t.Fatalf("a warn tile must not be named in the bad banner: %q", notice)
+	if got := evalStr(t, ctx, `document.getElementById('metrics-notice').dataset.severity`); got != "warn" {
+		t.Fatalf("warning-only banner severity = %q, want warn", got)
 	}
-
-	// A full flush at a boot/close site is legitimate off the traffic path: the
-	// tile renders a present zero (ok), never bad and never an unknown dash.
-	for _, site := range []string{"boot_tail", "boot_mkdir", "close"} {
-		t.Run(site, func(t *testing.T) {
-			s2 := newStub()
-			s2.set(func(s *stubAPI) {
-				s.metricsText = metricFixture(
-					"# HELP amqp_wal_full_flush_total WAL full flushes",
-					"# TYPE amqp_wal_full_flush_total counter",
-					`amqp_wal_full_flush_total{site="`+site+`"} 1`,
-				)
-			})
-			srv2 := appServer(t, s2)
-			ctx2, cancel2 := newTab(t)
-			defer cancel2()
-			openMetrics(t, ctx2, srv2.URL, true, "")
-			if got := tileText(t, ctx2, "wal_full_flush"); got != "0" {
-				t.Fatalf("a %s flush must not count as a traffic-path flush: tile = %q, want 0", site, got)
-			}
-			if got := tileSeverity(t, ctx2, "wal_full_flush"); got != "ok" {
-				t.Fatalf("a %s flush is legitimate: severity = %q, want ok", site, got)
-			}
-		})
-	}
-
-	// The site matcher is anchored (Prometheus regex semantics): segment_close
-	// is a traffic-path flush, so the bare "close" in the exclusion must NOT
-	// swallow it.
-	t.Run("segment_close is on the traffic path", func(t *testing.T) {
-		s3 := newStub()
-		s3.set(func(s *stubAPI) {
-			s.metricsText = metricFixture(
-				"# HELP amqp_wal_full_flush_total WAL full flushes",
-				"# TYPE amqp_wal_full_flush_total counter",
-				`amqp_wal_full_flush_total{site="segment_close"} 1`,
-			)
-		})
-		srv3 := appServer(t, s3)
-		ctx3, cancel3 := newTab(t)
-		defer cancel3()
-		openMetrics(t, ctx3, srv3.URL, true, "")
-		if got := tileText(t, ctx3, "wal_full_flush"); got != "1" {
-			t.Fatalf("segment_close must not be excluded by the anchored site matcher: tile = %q, want 1", got)
-		}
-		if got := tileSeverity(t, ctx3, "wal_full_flush"); got != "bad" {
-			t.Fatalf("a segment_close full flush is a traffic-path flush: severity = %q, want bad", got)
-		}
-	})
 }
 
 /* ------------------------------------------------------------- rates ------- */
@@ -491,15 +423,15 @@ func TestUI_MetricsFilter(t *testing.T) {
 
 	mustDo(t, ctx,
 		chromedp.Click(chromedp.CSS("#metrics-filter")),
-		chromedp.SendKeys(chromedp.CSS("#metrics-filter"), "wal"),
+		chromedp.SendKeys(chromedp.CSS("#metrics-filter"), "queue"),
 	)
 	if !waitFor(t, 3*time.Second, func() bool {
 		return evalIntOK(ctx, `document.querySelectorAll('.metric-family').length`) == 1
 	}) {
 		t.Fatalf("filter did not narrow to 1 family (got %d)", evalIntOK(ctx, `document.querySelectorAll('.metric-family').length`))
 	}
-	if fam := evalStr(t, ctx, `document.querySelector('.metric-family').dataset.family`); !strings.Contains(fam, "wal") {
-		t.Fatalf("remaining family = %q, want one containing wal", fam)
+	if fam := evalStr(t, ctx, `document.querySelector('.metric-family').dataset.family`); !strings.Contains(fam, "queue") {
+		t.Fatalf("remaining family = %q, want one containing queue", fam)
 	}
 	if cnt := evalStr(t, ctx, `document.getElementById('metrics-filter-count').textContent`); !strings.Contains(cnt, "1 of 3") {
 		t.Fatalf("filter count = %q, want 1 of 3", cnt)
@@ -643,8 +575,8 @@ func TestUI_MetricsA11yStateNotColourAlone(t *testing.T) {
 
 // TestUI_MetricsNominalNoticeCountsUnknown checks that the "no bad signals"
 // banner does not overstate health: it names how many tiles are unknown. The
-// default fixture emits two tile families (ready=3 and WAL write errors=0), so
-// 43 of 45 signals are unknown.
+// default fixture emits two tile families (ready=3 and refused=0), so 33 of 35
+// signals are unknown.
 func TestUI_MetricsNominalNoticeCountsUnknown(t *testing.T) {
 	stub := newStub()
 	srv := appServer(t, stub)
@@ -657,8 +589,8 @@ func TestUI_MetricsNominalNoticeCountsUnknown(t *testing.T) {
 	if !strings.Contains(notice, "unknown") {
 		t.Fatalf("nominal banner does not disclose unknown signals: %q", notice)
 	}
-	if !strings.Contains(notice, "43 of 45") {
-		t.Fatalf("nominal banner unknown count = %q, want 43 of 45", notice)
+	if !strings.Contains(notice, "33 of 35") {
+		t.Fatalf("nominal banner unknown count = %q, want 33 of 35", notice)
 	}
 	if strings.Contains(notice, "nominal") {
 		t.Fatalf("nominal banner still claims everything is nominal: %q", notice)
@@ -696,98 +628,6 @@ func TestUI_MetricsRawEndpointGated(t *testing.T) {
 	})
 }
 
-// TestUI_MetricsInvalidPatternStaysUnknown checks that a malformed or
-// match-everything regex degrades the tile to unknown instead of fabricating a
-// present zero. evalTile reports invalid:true and the rendered tile keeps the
-// em-dash, severity unknown, with a title naming the offending pattern.
-func TestUI_MetricsInvalidPatternStaysUnknown(t *testing.T) {
-	stub := newStub()
-	stub.set(func(s *stubAPI) {
-		s.metricsText = metricFixture(
-			"# HELP amqp_wal_full_flush_total WAL full flushes",
-			"# TYPE amqp_wal_full_flush_total counter",
-			`amqp_wal_full_flush_total{site="group_commit"} 5`,
-		)
-	})
-	srv := appServer(t, stub)
-	ctx, cancel := newTab(t)
-	defer cancel()
-
-	openMetrics(t, ctx, srv.URL, true, "")
-
-	// evalTile is the pure seam: a malformed pattern is a parse-time fact.
-	got := mustRun(t, ctx, chromedp.Evaluate[string](`(function(){
-	  var ev = window.SQ.evalTile(window.SQ.state.metrics.model, 'sum(amqp_wal_full_flush_total{site!~"boot["})', {prev:{}, curr:{}});
-	  return JSON.stringify({found: ev.found, invalid: !!ev.invalid, pattern: ev.pattern || ''});
-	})()`))
-	if !strings.Contains(got, `"found":false`) || !strings.Contains(got, `"invalid":true`) || !strings.Contains(got, "boot[") {
-		t.Fatalf("evalTile on a malformed pattern = %s, want found:false, invalid:true, pattern boot[", got)
-	}
-
-	// Swap the shipped selector for the malformed one, then force a fresh
-	// scrape (a changed body defeats the 304) so the real tile re-renders.
-	mustRun(t, ctx, chromedp.Evaluate[string](`(function(){
-	  for (var i=0;i<window.SQ.VITALS.length;i++){
-	    if (window.SQ.VITALS[i].id === 'wal_full_flush') {
-	      window.SQ.VITALS[i].sel = 'sum(amqp_wal_full_flush_total{site!~"boot["})';
-	      break;
-	    }
-	  }
-	  return 'ok';
-	})()`))
-	stub.set(func(s *stubAPI) {
-		s.metricsText = metricFixture(
-			"# HELP amqp_wal_full_flush_total WAL full flushes",
-			"# TYPE amqp_wal_full_flush_total counter",
-			`amqp_wal_full_flush_total{site="group_commit"} 6`,
-		)
-	})
-	mustRun(t, ctx, refreshAwait(`(async function(){ await window.SQ.refreshNow(); return 'ok'; })()`))
-
-	if got := tileText(t, ctx, "wal_full_flush"); got != "\u2014" {
-		t.Fatalf("invalid-pattern tile = %q, want an em-dash (never a fabricated 0)", got)
-	}
-	if got := tileSeverity(t, ctx, "wal_full_flush"); got != "unknown" {
-		t.Fatalf("invalid-pattern severity = %q, want unknown", got)
-	}
-	if got := evalStr(t, ctx, `document.getElementById('metrics-tile-wal_full_flush').title`); !strings.Contains(got, "boot[") {
-		t.Fatalf("invalid-pattern title = %q, want it to name the pattern", got)
-	}
-}
-
-// TestUI_MetricsWalFullFlushDurabilityFlush checks that under
-// durability: flush every confirm is a full drive-cache flush, so the
-// group_commit site is expected to climb and must not alarm. The number still
-// renders (nothing is hidden); only the alarm is scoped to barrier mode. The
-// barrier default keeps the strict alarm; TestUI_MetricsSeverityClassification
-// pins that direction.
-func TestUI_MetricsWalFullFlushDurabilityFlush(t *testing.T) {
-	stub := newStub()
-	stub.set(func(s *stubAPI) {
-		s.metricsText = metricFixture(
-			"# HELP amqp_wal_full_flush_total WAL full flushes",
-			"# TYPE amqp_wal_full_flush_total counter",
-			`amqp_wal_full_flush_total{site="group_commit"} 5`,
-		)
-	})
-	srv := appServer(t, stub)
-	ctx, cancel := newTab(t)
-	defer cancel()
-
-	openMetrics(t, ctx, srv.URL, true, `window.__SQ_CONFIG__ = { durability: "flush" };`)
-
-	if got := tileText(t, ctx, "wal_full_flush"); got != "5" {
-		t.Fatalf("flush-mode wal_full_flush = %q, want 5 (the count must still render)", got)
-	}
-	if got := tileSeverity(t, ctx, "wal_full_flush"); got != "ok" {
-		t.Fatalf("flush-mode wal_full_flush severity = %q, want ok (a flush-mode confirm is expected)", got)
-	}
-	notice := evalStr(t, ctx, `document.getElementById('metrics-notice').textContent`)
-	if strings.Contains(notice, "WAL full flushes") {
-		t.Fatalf("flush mode still alarms on WAL full flushes: %q", notice)
-	}
-}
-
 // TestUI_MetricsFilteredSumEmptyMatch covers the tile rule's third
 // outcome: a family present whose label matcher selects none of its series
 // renders a present 0 (ok), because a sum over an empty set is a defined zero.
@@ -799,12 +639,6 @@ func TestUI_MetricsFilteredSumEmptyMatch(t *testing.T) {
 			"# HELP amqp_management_requests_total Management requests",
 			"# TYPE amqp_management_requests_total counter",
 			`amqp_management_requests_total{status_class="2"} 3`,
-			"# HELP amqp_recovery_faults_total Recovery faults",
-			"# TYPE amqp_recovery_faults_total counter",
-			`amqp_recovery_faults_total{outcome="benign"} 3`,
-			"# HELP amqp_wal_full_flush_total WAL full flushes",
-			"# TYPE amqp_wal_full_flush_total counter",
-			`amqp_wal_full_flush_total{site="boot_tail"} 5`,
 		)
 	})
 	srv := appServer(t, stub)
@@ -813,7 +647,7 @@ func TestUI_MetricsFilteredSumEmptyMatch(t *testing.T) {
 
 	openMetrics(t, ctx, srv.URL, true, "")
 
-	for _, id := range []string{"mgmt_5xx", "recovery_faults", "wal_full_flush"} {
+	for _, id := range []string{"mgmt_5xx"} {
 		if got := tileText(t, ctx, id); got != "0" {
 			t.Errorf("%s = %q, want 0 (family present, matcher selects no series)", id, got)
 		}
@@ -831,14 +665,14 @@ func TestUI_MetricsFilteredSumEmptyMatch(t *testing.T) {
 // the tile stays an em-dash with the "not emitted by this broker" title and
 // never fabricates a 0.
 func TestUI_MetricsFilteredSumAbsentFamilyStaysUnknown(t *testing.T) {
-	stub := newStub() // default fixture: mgmt/recovery/wal_full_flush are absent
+	stub := newStub() // default fixture: management request metrics are absent
 	srv := appServer(t, stub)
 	ctx, cancel := newTab(t)
 	defer cancel()
 
 	openMetrics(t, ctx, srv.URL, true, "")
 
-	for _, id := range []string{"mgmt_5xx", "recovery_faults", "wal_full_flush"} {
+	for _, id := range []string{"mgmt_5xx"} {
 		if got := tileText(t, ctx, id); got != "\u2014" {
 			t.Errorf("%s = %q, want an em-dash (an absent family must never fabricate 0)", id, got)
 		}

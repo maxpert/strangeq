@@ -248,7 +248,7 @@ func (s *Server) hPutUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.invalidateUserSessions(name)
+	s.InvalidateUserSessions(name)
 
 	status := http.StatusNoContent
 	if !existed {
@@ -279,7 +279,7 @@ func (s *Server) hDeleteUser(w http.ResponseWriter, r *http.Request) {
 		s.writeAPIError(w, r, aerr)
 		return
 	}
-	s.invalidateUserSessions(name)
+	s.InvalidateUserSessions(name)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -326,6 +326,7 @@ func (s *Server) hPutPermission(w http.ResponseWriter, r *http.Request) {
 		s.writeAPIError(w, r, aerr)
 		return
 	}
+	s.InvalidateUserSessions(user)
 	status := http.StatusNoContent
 	if !existed {
 		status = http.StatusCreated
@@ -361,6 +362,7 @@ func (s *Server) hDeletePermission(w http.ResponseWriter, r *http.Request) {
 		s.writeAPIError(w, r, aerr)
 		return
 	}
+	s.InvalidateUserSessions(user)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -627,7 +629,7 @@ func (s *Server) hStrangeQPutUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.invalidateUserSessions(name)
+	s.InvalidateUserSessions(name)
 
 	status := http.StatusOK
 	if !existed {
@@ -910,7 +912,7 @@ func (s *Server) hStrangeQBatchAuth(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		for i := range records {
-			s.invalidateUserSessions(records[i].Username)
+			s.InvalidateUserSessions(records[i].Username)
 		}
 	}
 
@@ -922,7 +924,7 @@ func (s *Server) hStrangeQBatchAuth(w http.ResponseWriter, r *http.Request) {
 			s.writeAPIError(w, r, aerr)
 			return
 		}
-		s.invalidateUserSessions(username)
+		s.InvalidateUserSessions(username)
 		deleted++
 	}
 
@@ -1093,16 +1095,6 @@ func (s *Server) hStrangeQRevokeAPIKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
-}
-
-func (s *Server) invalidateUserSessions(username string) {
-	if s.sessions == nil {
-		return
-	}
-	s.sessions.invalidateUsers(func(name string) bool {
-		return name == username
-	})
-	s.sink.ManagementSessions(s.sessions.count())
 }
 
 func decodeStrictJSONBody(raw []byte, dst any) error {

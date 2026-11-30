@@ -110,6 +110,8 @@ func clusterOptions(cfg *config.AMQPConfig) (cluster.Config, error) {
 		Discovery: c.Discovery,
 		Listen:    listen, Directory: filepath.Join(cfg.Storage.Path, "cluster"), Token: strings.TrimSpace(string(token)),
 		Shards: c.Shards, AllowInsecure: c.AllowLoopbackPlaintext, TLS: tlsConfig,
+		MinProtocolVersion:                      c.MinPeerProtocolVersion,
+		MaxProtocolVersion:                      c.MaxPeerProtocolVersion,
 		ProcessDurability:                       cfg.Durability() == interfaces.DurabilityProcess,
 		JournalQuotaBytes:                       c.JournalQuota(),
 		ExperimentalRaftRangeSync:               c.ExperimentalRaftRangeSync,
@@ -119,8 +121,11 @@ func clusterOptions(cfg *config.AMQPConfig) (cluster.Config, error) {
 		ExperimentalRaftJournalDualStream:       c.ExperimentalRaftJournalDualStream,
 		ExperimentalJournalBodyCompression:      c.ExperimentalJournalBodyCompression,
 		ExperimentalJournalSmallBodyCompression: c.ExperimentalJournalSmallBodyCompression,
-		EnableAuthGroup:                         cfg.MQTT.Enabled || cfg.Management.Enabled || cfg.Security.AuthenticationEnabled,
-		EnableMQTTGroup:                         cfg.MQTT.Enabled,
+		// All broker peers host the control groups. Listener switches are local
+		// and must not change which peers can replicate existing group state.
+		RecoverStandaloneMessages: true,
+		EnableAuthGroup:           true,
+		EnableMQTTGroup:           true,
 		NewMachine: func(shard uint64) clusterraft.Machine {
 			return server.NewClusterHotPayloadMachine(hotPayloads.ForShard(shard))
 		},

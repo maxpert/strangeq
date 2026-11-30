@@ -11,7 +11,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/maxpert/amqp-go/interfaces"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/protocol"
 )
@@ -1103,16 +1102,11 @@ func (b *ClusterBroker) unregisterConsumers(ids []string) error {
 }
 
 func (b *ClusterBroker) RequeueAllForConsumer(id string) error {
-	if err := b.settle(id, 0, true, clusterqueue.RequeueMessage); errors.Is(err, clusterqueue.ErrUnknownAttempt) {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		if b.consumers[id] == nil {
-			return interfaces.ErrConsumerNotFound
-		}
+	err := b.settle(id, 0, true, clusterqueue.RequeueMessage)
+	if errors.Is(err, clusterqueue.ErrUnknownAttempt) {
 		return nil
-	} else {
-		return err
 	}
+	return err
 }
 
 func (b *ClusterBroker) GetConsumers() map[string]*protocol.Consumer {

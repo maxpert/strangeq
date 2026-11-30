@@ -3,6 +3,9 @@ package clusterwire
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"io"
 	"net/http"
@@ -310,5 +313,64 @@ func TestProtocolCompatConfigValidationAndDefaultStrictness(t *testing.T) {
 	defer other.Close()
 	if _, err := other.Command(context.Background(), addr, []byte("x")); err == nil || errors.Is(err, ErrUnsent) || !strings.Contains(err.Error(), "HTTP status 401") {
 		t.Fatalf("default strict peer accepted mismatched version: err=%v", err)
+	}
+}
+
+func TestNormalizeProtocolVersionBounds(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name                  string
+		current, minimum, max uint8
+		wantMinimum, wantMax  uint8
+		wantError             string
+	}{
+		{name: "strict defaults", current: 166, wantMinimum: 166, wantMax: 166},
+		{name: "minimum only", current: 166, minimum: 165, wantMinimum: 165, wantMax: 166},
+		{name: "maximum only", current: 166, max: 167, wantMinimum: 166, wantMax: 167},
+		{name: "explicit range", current: 166, minimum: 165, max: 167, wantMinimum: 165, wantMax: 167},
+		{name: "reversed", current: 166, minimum: 167, max: 166, wantError: "invalid peer protocol version interval"},
+		{name: "excludes current", current: 166, minimum: 164, max: 165, wantError: "outside accepted interval"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			minimum, maximum, err := NormalizeProtocolVersionBounds(tc.current, tc.minimum, tc.max)
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("NormalizeProtocolVersionBounds() error = %v, want substring %q", err, tc.wantError)
+				}
+				return
+			}
+			if err != nil || minimum != tc.wantMinimum || maximum != tc.wantMax {
+				t.Fatalf("NormalizeProtocolVersionBounds() = (%d, %d, %v), want (%d, %d, nil)", minimum, maximum, err, tc.wantMinimum, tc.wantMax)
+			}
+		})
+	}
+}
+
+func TestRaftEpochAuthenticationRejectsOldBinaryWithOverlappingNumber(t *testing.T) {
+	cfg := Config{
+		Listen: "127.0.0.1:0", ClusterID: testCluster, Token: token(7), AllowInsecure: true,
+		ProtocolVersion: ProtocolVersionBase,
+	}
+	current, address := startPeer(t, cfg, statusHandlerFunc{})
+	if _, err := current.Status(t.Context(), address); err != nil {
+		t.Fatalf("current peer: %v", err)
+	}
+
+	prior, err := NewClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(prior.Close)
+	secret, err := base64.RawURLEncoding.DecodeString(cfg.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := hmac.New(sha256.New, secret)
+	_, _ = scope.Write([]byte("StrangeQ peer protocol"))
+	_, _ = scope.Write([]byte{ProtocolVersionBase})
+	prior.auth.keys[0] = scope.Sum(nil)
+
+	if _, err := prior.Status(t.Context(), address); err == nil || !strings.Contains(err.Error(), "401") {
+		t.Fatalf("old authentication scope using the new protocol number: %v", err)
 	}
 }

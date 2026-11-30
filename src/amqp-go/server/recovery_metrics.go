@@ -7,32 +7,6 @@ package server
 // unnoticed. No value is a queue name, connection id, user name, routing key or
 // exchange name.
 
-// Recovery stages. These mirror the stage strings recovery
-// uses in its faults and are the CLOSED metric label domain for
-// amqp_recovery_faults_total{stage} / amqp_recovery_discarded_records_total{stage}.
-// Every recording site passes one of these consts; a string literal here would
-// silently widen the domain past the guard.
-//
-// The former `recovery` arm is deliberately absent: PerformRecovery classified
-// and recorded every fault at the site that created it, so the builder's
-// aggregate classifier could never mint a fault of that stage. It was a
-// permanently-zero series (see builder.go's classifier).
-const (
-	RecoveryStageStorageValidation = "storage-validation"
-	RecoveryStageMetadata          = "metadata"
-	RecoveryStageExchange          = "exchange-recovery"
-	RecoveryStageQueue             = "queue-recovery"
-	RecoveryStageMessage           = "message-recovery"
-	RecoveryStageWALScan           = "wal-scan"
-	RecoveryStagePendingAcks       = "pending-acks"
-	RecoveryStageOrdinalAllocator  = "ordinal-allocator"
-)
-
-// Recovery outcomes, matching interfaces.RecoveryOutcome.String().
-const (
-	RecoveryOutcomeDegraded = "degraded"
-)
-
 // Publish-refusal reasons. Unroutable is deliberately absent:
 // amqp_messages_unroutable_total carries that signal.
 const (
@@ -110,14 +84,4 @@ func panicComponent(where string) string {
 	default:
 		return PanicComponentOther
 	}
-}
-
-// RecoveryFaultSink is the optional metrics surface RecoveryManager writes its
-// classified faults and discarded-record counts through. It is a narrow
-// interface (not MetricsCollector) so the recovery manager has no other
-// dependency; the production *metrics.Collector implements it and a NoOp
-// collector simply does not (every call is then a no-op).
-type RecoveryFaultSink interface {
-	RecordRecoveryFault(stage, outcome string)
-	RecordRecoveryDiscardedRecords(stage string, n int)
 }

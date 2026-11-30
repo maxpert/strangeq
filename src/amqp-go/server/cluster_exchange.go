@@ -9,6 +9,7 @@ import (
 	"io"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 
@@ -223,7 +224,9 @@ func (m *ClusterMachine) applyExchange(request clusterExchangeCommand) clusterEx
 		}
 		if exists || builtinOK {
 			if want.Type != old.Type || want.Durable != old.Durable || want.AutoDelete != old.AutoDelete || want.Internal != old.Internal || !exchangeArgsEquivalent(want.Arguments, old.Arguments) {
-				return clusterExchangeReply{Code: "inequivalent"}
+				return clusterExchangeReply{Code: "inequivalent", Exchange: clusterExchange{
+					Type: old.Type, Durable: old.Durable, AutoDelete: old.AutoDelete, Internal: old.Internal,
+				}}
 			}
 			return clusterExchangeReply{}
 		}
@@ -530,9 +533,27 @@ func (b *ClusterBroker) DeclareExchange(name, kind string, durable, autoDelete, 
 	}
 	ctx, cancel := clusterContext()
 	defer cancel()
-	_, err = b.exchange(ctx, name, clusterExchangeCommand{Kind: exchangeDeclare, Exchange: clusterExchange{
+	reply, err := b.exchange(ctx, name, clusterExchangeCommand{Kind: exchangeDeclare, Exchange: clusterExchange{
 		Name: name, Type: kind, Durable: durable, AutoDelete: autoDelete, Internal: internal, Arguments: wire,
 	}})
+	if errors.Is(err, broker.ErrInequivalentArgs) && reply.Exchange.Type != "" {
+		current := reply.Exchange
+		if kind != current.Type {
+			return broker.ExchangeDeclarationMismatch(name, "type", "'"+kind+"'", "'"+current.Type+"'")
+		}
+		for _, field := range []struct {
+			name          string
+			want, current bool
+		}{
+			{"durable", durable, current.Durable},
+			{"auto_delete", autoDelete, current.AutoDelete},
+			{"internal", internal, current.Internal},
+		} {
+			if field.want != field.current {
+				return broker.ExchangeDeclarationMismatch(name, field.name, "'"+strconv.FormatBool(field.want)+"'", "'"+strconv.FormatBool(field.current)+"'")
+			}
+		}
+	}
 	return err
 }
 

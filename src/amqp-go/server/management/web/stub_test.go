@@ -250,19 +250,16 @@ func defaultBindings() []map[string]any {
 }
 
 // defaultMetricsFixture is the three-family Prometheus text the stub answers
-// GET /api/metrics with unless a test overrides metricsText. It deliberately
-// lacks amqp_wal_fsync_errors_total so a tile can be shown rendering an
-// em-dash, and carries amqp_wal_write_errors_total 0 so the
-// present-zero case is observable.
+// GET /api/metrics with unless a test overrides metricsText.
 const defaultMetricsFixture = `# HELP amqp_alpha_total Alpha counter
 # TYPE amqp_alpha_total counter
 amqp_alpha_total 5
 # HELP amqp_queue_messages_ready Ready messages
 # TYPE amqp_queue_messages_ready gauge
 amqp_queue_messages_ready{queue="orders"} 3
-# HELP amqp_wal_write_errors_total WAL write failures
-# TYPE amqp_wal_write_errors_total counter
-amqp_wal_write_errors_total 0
+# HELP amqp_publish_refused_total Refused publishes
+# TYPE amqp_publish_refused_total counter
+amqp_publish_refused_total{reason="x_max_length"} 0
 `
 
 func newStub() *stubAPI {
@@ -281,7 +278,6 @@ func newStub() *stubAPI {
 			"object_totals":     map[string]any{"connections": 1, "channels": 2, "queues": 3, "consumers": 2, "exchanges": 7, "bindings": nil},
 			"queue_totals":      map[string]any{"messages_ready": 12, "messages_unacknowledged": 1, "messages": 13, "queues_with_messages": 2},
 			"alarms":            map[string]any{"memory": false, "disk": false, "reason": ""},
-			"unsafe_recovery":   map[string]any{"degraded": false, "discarded_artifacts": 0},
 			"snapshot_coherent": true,
 		},
 		queues: []map[string]any{

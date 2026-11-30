@@ -17,23 +17,14 @@ func primeForInventory(c *Collector) {
 	// Base families with labels.
 	c.UpdateQueueReadyAndConsumers("q", "/", 1, true, 1, true, 1)
 	c.QueueDepthHighWater.WithLabelValues("q", "/").Set(1)
-	c.RecordWALFullFlush("group_commit")
-	c.UpdateSegmentMetrics("q", 1, 1)
 	c.RecordConnectionError("read")
 	c.RecordChannelError("x")
 	c.RecordMessageDropped("q", "consumer_removed")
 	c.RecordAuthFailure("bad_credentials")
 	c.ResourceAlarmActive.WithLabelValues("memory").Set(1)
 	c.SetBuildInfo("v", "c", "g")
-	c.RecordHotCacheDeliveryHit("q")
-	c.RecordHotCacheDeliveryColdRead("q")
-	c.RecordHotCacheDeliveryPread("q", 1)
 
 	// Outage telemetry families with labels.
-	c.RecordRecoveryFault("queue-recovery", "benign")
-	c.RecordRecoveryDiscardedRecords("queue-recovery", 1)
-	c.RecordRecoveryDuration(0.1)
-	c.SetRecoveryMessagesRecovered(1)
 	c.RecordPublishRefused("x_max_length")
 	c.RecordDeliveriesRequeued("write_error", 1)
 	c.RecordDeliveriesDropped("consumer_removed", 1)
@@ -76,15 +67,6 @@ func gatheredFamilyNames(t *testing.T, g prometheus.Gatherer) []string {
 // from a PRIVATE registry after a prime pass that touches every public
 // recorder. Any removal, rename, or new family without a matching edit here
 // fails it.
-//
-// Deliberately absent: amqp_segment_checkpoint_errors_total. The
-// design called for it, but the segstore-v1 rework removed the
-// WAL->segment checkpoint COPY path (performCheckpoint is now a no-op; there is
-// no CheckpointBatch). No surviving code path can ever increment it, so
-// registering it would be exactly the "permanently-zero series" the metrics
-// rules forbid. It is therefore NOT registered; the segment durability signal
-// lives in segment_fsync_errors_total and segment_roll_errors_total, which DO
-// have live sites.
 func TestMetricInventory_PinsFullSeriesSet(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	c := newCollector(reg, "amqp")
@@ -125,9 +107,6 @@ var amqpFamilyGolden = []string{
 	"amqp_exchanges_total",
 	"amqp_file_descriptors_open",
 	"amqp_goroutines_total",
-	"amqp_hot_cache_delivery_cold_reads_total",
-	"amqp_hot_cache_delivery_hits_total",
-	"amqp_hot_cache_delivery_preads_total",
 	"amqp_memory_gc_pause_seconds",
 	"amqp_memory_heap_bytes",
 	"amqp_memory_used_bytes",
@@ -164,41 +143,10 @@ var amqpFamilyGolden = []string{
 	"amqp_queues_deleted_total",
 	"amqp_queues_total",
 	"amqp_resource_alarm_active",
-	"amqp_segment_compaction_failures_total",
-	"amqp_segment_compaction_total",
-	"amqp_segment_count",
-	"amqp_segment_read_errors_total",
-	"amqp_segment_size_bytes",
 	"amqp_server_uptime_seconds",
 	"amqp_transactions_committed_total",
 	"amqp_transactions_rolledback_total",
 	"amqp_transactions_started_total",
-	"amqp_unsafe_recovery_discarded_artifacts",
-	"amqp_wal_fsync_duration_seconds",
-	"amqp_wal_fsync_total",
-	"amqp_wal_full_flush_total",
-	"amqp_wal_index_copies",
-	"amqp_wal_inventory_records",
-	"amqp_wal_settle_drained",
-	"amqp_wal_size_bytes",
-	"amqp_wal_write_errors_total",
-	"amqp_wal_write_total",
-
-	// --- recovery (4) ---
-	"amqp_recovery_discarded_records_total",
-	"amqp_recovery_duration_seconds",
-	"amqp_recovery_faults_total",
-	"amqp_recovery_messages_recovered",
-
-	// --- WAL / segment (7; checkpoint omitted, see doc) ---
-	"amqp_segment_fsync_errors_total",
-	"amqp_segment_roll_errors_total",
-	"amqp_wal_compaction_errors_total",
-	"amqp_wal_files",
-	"amqp_wal_fsync_errors_total",
-	"amqp_wal_reclaim_fsync_errors_total",
-	"amqp_wal_roll_errors_total",
-
 	// --- publish / backpressure / delivery (10) ---
 	"amqp_consumer_register_errors_total",
 	"amqp_deliveries_dropped_total",

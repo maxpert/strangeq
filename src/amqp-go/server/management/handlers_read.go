@@ -942,7 +942,7 @@ func (s *Server) hUsers(w http.ResponseWriter, r *http.Request) {
 		s.writeAPIError(w, r, aerr)
 		return
 	}
-	users := s.users.list()
+	users := s.users.snapshot().users
 	out := make([]userInfo, 0, len(users))
 	for _, u := range users {
 		tags := u.Tags
@@ -960,7 +960,7 @@ func (s *Server) hUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := pathValue(endpointLabel(r), r.URL.EscapedPath(), "name")
-	u, ok := s.users.get(name)
+	u, ok := s.users.snapshot().get(name)
 	if !ok {
 		s.writeAPIError(w, r, errNotFoundMsg("unknown user"))
 		return
@@ -993,7 +993,7 @@ func (s *Server) hPermissions(w http.ResponseWriter, r *http.Request) {
 		s.writeAPIError(w, r, aerr)
 		return
 	}
-	s.writeJSON(w, r, http.StatusOK, permissionInfos(s.users.permissions()))
+	s.writeJSON(w, r, http.StatusOK, permissionInfos(s.users.snapshot().perms))
 }
 
 func (s *Server) hPermission(w http.ResponseWriter, r *http.Request) {
@@ -1007,7 +1007,7 @@ func (s *Server) hPermission(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user := pathValue(endpointLabel(r), r.URL.EscapedPath(), "user")
-	p, ok := s.users.permission(vhost, user)
+	p, ok := s.users.snapshot().permission(vhost, user)
 	if !ok {
 		s.writeAPIError(w, r, errNotFoundMsg("unknown permission"))
 		return
@@ -1021,7 +1021,7 @@ func (s *Server) hUserPermissions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user := pathValue(endpointLabel(r), r.URL.EscapedPath(), "user")
-	s.writeJSON(w, r, http.StatusOK, permissionInfos(s.users.permissionsFor(user)))
+	s.writeJSON(w, r, http.StatusOK, permissionInfos(s.users.snapshot().permissionsFor(user)))
 }
 
 func (s *Server) hVHostPermissions(w http.ResponseWriter, r *http.Request) {
@@ -1033,7 +1033,7 @@ func (s *Server) hVHostPermissions(w http.ResponseWriter, r *http.Request) {
 		s.writeAPIError(w, r, aerr)
 		return
 	}
-	all := s.users.permissions()
+	all := s.users.snapshot().perms
 	filtered := make([]permissionRecord, 0, len(all))
 	for _, p := range all {
 		if p.VHost == "/" {

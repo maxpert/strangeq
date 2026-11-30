@@ -115,12 +115,12 @@ func runPublishWindow(t *testing.T, brokers int, durability string, viaLeader bo
 	t.Logf("%d node(s), publisher on node %d, leader node %d: leader syncs/msg=%.5f (1/%.0f), frames %d, entries %d, records %d",
 		brokers, publisher+1, leader+1, syncs, 1/max(syncs, 1e-9), after.Frames-before.Frames, after.Entries-before.Entries, after.Records-before.Records)
 	require.LessOrEqual(t, syncs, 1.0/32, "leader syncs per message")
-	if brokers > 1 {
-		// Without the window every batch is its own entry in its own frame
-		// (entries/frames = 0.99 at the parent commit); with it the leader's log
-		// holds several in flight.
-		require.Greater(t, float64(after.Entries-before.Entries), 1.1*float64(after.Frames-before.Frames), "the window keeps batches in flight")
-	}
+	// Entries per journal frame remains useful diagnostics, but is not an
+	// invariant: a fast commit or a CPU-starved publisher can settle each batch
+	// before the next one is issued. TestPublishWindowKeepsBatchesInFlight uses
+	// held replies to prove the complete window deterministically; this process
+	// test keeps the physical strict-durability sync budget as its performance
+	// fence.
 
 	consumer := openClusterChannel(t, nodes[publisher].dial(t))
 	require.NoError(t, consumer.Qos(budgetPrefetch, 0, false))

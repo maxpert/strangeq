@@ -13,6 +13,7 @@ import (
 	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/interfaces"
 	"github.com/maxpert/amqp-go/protocol"
+	"github.com/stretchr/testify/require"
 )
 
 // ============================================================================
@@ -196,15 +197,12 @@ func TestVHostAccessRefused(t *testing.T) {
 func TestVHostAccessAuthDisabled(t *testing.T) {
 	srv := newAuthzTestServer(t, false, nil)
 	conn := newLoopbackPipeConn(t)
+	require.NoError(t, srv.processConnectionOpen(conn, encodeConnectionOpen(t, "/")))
+	require.Equal(t, "/", conn.Vhost)
 
-	// When auth is disabled, any vhost should be allowed (not just "/")
-	err := srv.processConnectionOpen(conn, encodeConnectionOpen(t, "/custom-vhost"))
-	if err != nil {
-		t.Errorf("auth disabled: vhost /custom-vhost should be allowed: %v", err)
-	}
-	if conn.Vhost != "/custom-vhost" {
-		t.Errorf("conn.Vhost should be /custom-vhost, got %q", conn.Vhost)
-	}
+	custom := newLoopbackPipeConn(t)
+	require.ErrorContains(t, srv.processConnectionOpen(custom, encodeConnectionOpen(t, "/custom-vhost")), "clustered brokers serve the default virtual host /")
+	require.Empty(t, custom.Vhost, "the clustered broker serves only the default virtual host")
 }
 
 func TestLoopbackGuestAllowed(t *testing.T) {
@@ -297,9 +295,9 @@ func TestLoopbackNonGuestAllowed(t *testing.T) {
 func TestVHostAccessAuthEnabledNilUser(t *testing.T) {
 	// When authorization is enabled but conn.User is nil,
 	// the connection must be refused (fail-closed, not fail-open).
-	srv := newAuthzTestServer(t, true, nil) // auth enabled, no authenticator
+	srv := newAuthzTestServer(t, true, writeAuthFileForTest(t, nil))
 	conn := newLoopbackPipeConn(t)
-	// conn.User is nil (no authenticator configured to set it)
+	// conn.User is nil because this fixture bypasses connection.start-ok.
 
 	err := srv.processConnectionOpen(conn, encodeConnectionOpen(t, "/"))
 	if err == nil {

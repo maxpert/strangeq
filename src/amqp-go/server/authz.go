@@ -36,9 +36,16 @@ func (s *Server) authorize(conn *protocol.Connection, channelID uint16, op inter
 	return s.Authenticator.Authorize(user, op)
 }
 
-// sendChannelClose sends a channel.close method frame with the given error
-// code and reply text, then marks the channel as closed.
+// sendChannelClose fences the registered channel and releases its resources
+// through the frame processor before or during the wire close handshake.
 func (s *Server) sendChannelClose(conn *protocol.Connection, channelID uint16, replyCode uint16, replyText string, classID, methodID uint16) {
+	if channel := s.wireChannel(conn, channelID); channel != nil {
+		channel.Mutex.Lock()
+		channel.Closed = true
+		channel.Mutex.Unlock()
+		s.runtimeFor(conn).requestChannelResourceRelease(channel)
+	}
+
 	closeMethod := &protocol.ChannelCloseMethod{
 		ReplyCode: replyCode,
 		ReplyText: replyText,
@@ -58,13 +65,6 @@ func (s *Server) sendChannelClose(conn *protocol.Connection, channelID uint16, r
 		s.Log.Error("Failed to send channel.close", zap.Error(err))
 	}
 
-	// Mark channel as closed
-	if val, exists := conn.Channels.Load(channelID); exists {
-		ch := val.(*protocol.Channel)
-		ch.Mutex.Lock()
-		ch.Closed = true
-		ch.Mutex.Unlock()
-	}
 }
 
 // authzChannelError raises a channel-level 403 (access-refused) for the given

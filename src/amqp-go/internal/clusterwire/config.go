@@ -19,13 +19,15 @@ import (
 )
 
 const (
-	raftPath       = "/strangeq/peer/v1/raft"
-	commandPath    = "/strangeq/peer/v1/command"
-	readPath       = "/strangeq/peer/v1/read"
-	waitPath       = "/strangeq/peer/v1/wait"
-	membershipPath = "/strangeq/peer/v1/membership"
-	snapshotPath   = "/strangeq/peer/v1/snapshot"
-	statusPath     = "/strangeq/peer/v1/status"
+	raftPath           = "/strangeq/peer/v1/raft"
+	commandPath        = "/strangeq/peer/v1/command"
+	readPath           = "/strangeq/peer/v1/read"
+	waitPath           = "/strangeq/peer/v1/wait"
+	membershipPath     = "/strangeq/peer/v1/membership"
+	snapshotPath       = "/strangeq/peer/v1/snapshot"
+	statusPath         = "/strangeq/peer/v1/status"
+	mqttLivePath       = "/strangeq/peer/v1/mqtt-live"
+	mqttLiveSharedPath = "/strangeq/peer/v1/mqtt-live-shared"
 
 	defaultTimeout      = 5 * time.Second
 	defaultMaxBodyBytes = 32 << 20
@@ -48,6 +50,16 @@ var (
 	// two-phase command path. Nothing was proposed.
 	ErrAsyncUnsupported = errors.New("peer does not support streamed commands")
 )
+
+// HTTPStatusError reports a definitive peer HTTP response. Callers may use
+// errors.As to distinguish a route-level 404 from ambiguous transport errors.
+type HTTPStatusError struct {
+	StatusCode int
+}
+
+func (e *HTTPStatusError) Error() string {
+	return fmt.Sprintf("peer operation HTTP status %d", e.StatusCode)
+}
 
 type Handler interface {
 	Raft(context.Context, uint64, []*raftpb.Message) error
@@ -101,6 +113,10 @@ type statusHandler interface {
 	PeerStatus(context.Context) ([]byte, error)
 }
 
+type mqttLiveHandler interface {
+	ReceiveMQTTLive(context.Context, []byte) ([]byte, error)
+}
+
 type Config struct {
 	Listen             string
 	ClusterID          string
@@ -114,12 +130,64 @@ type Config struct {
 	MaxProtocolVersion uint8 // Maximum accepted peer protocol version; defaults to ProtocolVersion when unset.
 }
 
+const (
+	ProtocolVersionBase                  = 172
+	ProtocolVersionAckAndClaim           = 173
+	ProtocolVersionAssignments           = 174
+	ProtocolVersionCompressedBodies      = 175
+	ProtocolVersionSmallCompressedBodies = 176
+)
+
+// ValidateRaftProtocolBounds fences older replicas that could acknowledge
+// new consensus commands without applying them. Generic transport tests can
+// still use NormalizeProtocolVersionBounds without imposing a Raft epoch.
+func ValidateRaftProtocolBounds(current, minimum, maximum uint8) error {
+	minimum, _, err := NormalizeProtocolVersionBounds(current, minimum, maximum)
+	if err != nil {
+		return err
+	}
+	if minimum < ProtocolVersionBase {
+		return fmt.Errorf("peer protocol minimum %d predates Raft command compatibility (minimum %d)", minimum, ProtocolVersionBase)
+	}
+	return nil
+}
+
+// NormalizeProtocolVersionBounds resolves optional inclusive peer protocol
+// bounds and verifies that the running protocol is inside them. Zero on both
+// bounds keeps the historical strict-current behavior; a single zero makes
+// that side default to the current version.
+func NormalizeProtocolVersionBounds(current, minimum, maximum uint8) (uint8, uint8, error) {
+	if minimum == 0 && maximum == 0 {
+		minimum, maximum = current, current
+	} else {
+		if minimum == 0 {
+			minimum = current
+		}
+		if maximum == 0 {
+			maximum = max(current, minimum)
+		}
+	}
+	if minimum > maximum {
+		return 0, 0, errors.New("invalid peer protocol version interval")
+	}
+	if current < minimum || current > maximum {
+		return 0, 0, errors.New("peer protocol version outside accepted interval")
+	}
+	return minimum, maximum, nil
+}
+
 func deriveProtocolKey(baseKey []byte, version uint8) []byte {
 	if version == 0 {
 		return baseKey
 	}
 	scope := hmac.New(sha256.New, baseKey)
-	_, _ = scope.Write([]byte("StrangeQ peer protocol"))
+	label := "StrangeQ peer protocol"
+	if version >= ProtocolVersionBase {
+		// A previous binary can be configured to negotiate a future number.
+		// It must still fail authentication if it lacks this Raft epoch.
+		label = "StrangeQ peer protocol io8c"
+	}
+	_, _ = scope.Write([]byte(label))
 	_, _ = scope.Write([]byte{version})
 	return scope.Sum(nil)
 }
@@ -132,22 +200,9 @@ func normalize(cfg Config) (Config, authenticator, error) {
 	if err != nil || len(key) != 32 {
 		return cfg, authenticator{}, errors.New("peer token must encode 32 bytes as unpadded base64url")
 	}
-	minProto, maxProto := cfg.MinProtocolVersion, cfg.MaxProtocolVersion
-	if minProto == 0 && maxProto == 0 {
-		minProto, maxProto = cfg.ProtocolVersion, cfg.ProtocolVersion
-	} else {
-		if minProto == 0 {
-			minProto = cfg.ProtocolVersion
-		}
-		if maxProto == 0 {
-			maxProto = max(cfg.ProtocolVersion, minProto)
-		}
-	}
-	if minProto > maxProto {
-		return cfg, authenticator{}, errors.New("invalid peer protocol version interval")
-	}
-	if cfg.ProtocolVersion < minProto || cfg.ProtocolVersion > maxProto {
-		return cfg, authenticator{}, errors.New("peer protocol version outside accepted interval")
+	minProto, maxProto, err := NormalizeProtocolVersionBounds(cfg.ProtocolVersion, cfg.MinProtocolVersion, cfg.MaxProtocolVersion)
+	if err != nil {
+		return cfg, authenticator{}, err
 	}
 	cfg.MinProtocolVersion = minProto
 	cfg.MaxProtocolVersion = maxProto

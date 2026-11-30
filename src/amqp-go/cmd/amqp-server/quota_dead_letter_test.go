@@ -96,15 +96,20 @@ func quotaRun(t *testing.T, restart bool) {
 	}
 	logState := func(phase string, started time.Time) {
 		src, dl := depths()
-		var refMoves, lends uint64
+		var pending, refMoves, lends, releases uint64
+		for i := range pairs {
+			n, _ := dlDeadLettering(&nodes[0], source(i))
+			pending += n
+		}
 		for i := range nodes {
 			b := nodes[i].broker.Broker.(*server.ClusterBroker)
 			refMoves += b.DeadLetterRefMoves()
 			lends += b.DeadLetterLends()
+			releases += b.BorrowReleases()
 		}
-		t.Logf("%s +%3ds journal %.3f/%.3f/%.3f alarm=%v source=%d dlq=%d rejected=%d dlq-delivered=%d ref-moves=%d lends=%d",
+		t.Logf("%s +%3ds journal %.3f/%.3f/%.3f alarm=%v source=%d dead-lettering=%d dlq=%d rejected=%d dlq-delivered=%d ref-moves=%d lends=%d releases=%d",
 			phase, int(time.Since(started).Seconds()), proofJournalRatio(&nodes[0]), proofJournalRatio(&nodes[1]), proofJournalRatio(&nodes[2]),
-			alarmed(), src, dl, rejected.Load(), delivered(), refMoves, lends)
+			alarmed(), src, pending, dl, rejected.Load(), delivered(), refMoves, lends, releases)
 	}
 
 	// Step 1: one publisher per source queue, no consumers, until the alarm

@@ -237,30 +237,8 @@ func TestUI_AboutCapabilityStates(t *testing.T) {
 	}
 }
 
-// TestUI_DegradedDashNotZero proves a null discarded_artifacts renders an
-// em-dash in the degraded banner, never a fabricated 0.
-func TestUI_DegradedDashNotZero(t *testing.T) {
-	stub := newStub()
-	stub.set(func(s *stubAPI) {
-		s.overview["unsafe_recovery"] = map[string]any{"degraded": true, "discarded_artifacts": nil}
-	})
-	srv := appServer(t, stub)
-	ctx, cancel := newTab(t)
-	defer cancel()
-
-	mustDo(t, ctx, chromedp.Navigate(srv.URL+"/"), chromedp.WaitVisible(chromedp.CSS("#alarm-banner")))
-	txt := mustRun(t, ctx, chromedp.Text(chromedp.CSS("#alarm-banner")))
-	if !strings.Contains(txt, "\u2014") {
-		t.Fatalf("degraded banner must render an em-dash for a null discarded_artifacts: %q", txt)
-	}
-	if strings.Contains(txt, "0 unrecoverable files") {
-		t.Fatalf("null discarded_artifacts rendered as 0: %q", txt)
-	}
-}
-
 // TestUI_HealthAlarmFlip proves the banner flips to alarm within a
-// refresh interval and clears again when the alarm clears; the two banner
-// sources (health and degraded) must merge ordering-safely.
+// refresh interval and clears again when the alarm clears.
 func TestUI_HealthAlarmFlip(t *testing.T) {
 	stub := newStub()
 	srv := appServer(t, stub)

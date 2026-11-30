@@ -31,6 +31,7 @@ PERFTEST_TIMEOUT=$((DURATION_SECS + 60))
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+. "$SCRIPT_DIR/lib/test_env.sh"
 RESULTS_DIR="/tmp/benchmark_results"
 PROFILE_DIR="$RESULTS_DIR/$VERSION"
 
@@ -78,37 +79,7 @@ echo "Results directory: $PROFILE_DIR"
 
 # Step 3: Generate config file and start server
 echo "[3/7] Generating config and starting server..."
-cat > "$PROFILE_DIR/benchmark-config.yaml" <<EOF
-network:
-  address: 127.0.0.1:5672
-  port: 5672
-  maxconnections: 1000
-  heartbeatintervalms: 60000
-  tcpkeepalive: true
-  tcpkeepaliveintervalms: 30000
-storage:
-  path: $STORAGE_PATH
-  durability: barrier
-server:
-  loglevel: info
-  maxchannelsperconnection: 2047
-  maxframesize: 131072
-  maxmessagesize: 16777216
-  cleanupintervalms: 300000
-engine:
-  maxqueuebacklog: 52428
-  walbatchsize: 1000
-  walbatchtimeoutms: 10
-  walfilesize: 536870912
-  walchannelbuffer: 10000
-  segmentsize: 1073741824
-  segmentcheckpointintervalms: 300000
-  compactionthreshold: 0.5
-  compactionintervalms: 1800000
-  consumerselecttimeoutms: 1
-  consumermaxbatchsize: 100
-  walcleanupcheckintervalms: 1000
-EOF
+gen_config "$STORAGE_PATH" 5672 9419 > "$PROFILE_DIR/benchmark-config.yaml"
 
 ./amqp-server --config "$PROFILE_DIR/benchmark-config.yaml" --enable-telemetry --enable-pprof --telemetry-port 9419 > "$PROFILE_DIR/server.log" 2>&1 &
 SERVER_PID=$!

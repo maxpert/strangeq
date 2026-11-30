@@ -14,16 +14,11 @@ func TestReliableDeadLetter_AMQPRestartBeforeBinding(t *testing.T) {
 	const source, exchange, target = "dlx-source", "dlx-restart", "dlx-target"
 	dataDir := t.TempDir()
 	start := func() (*Server, *amqp.Connection) {
-		cfg := config.DefaultConfig()
-		cfg.Storage.Path = dataDir
-		srv, err := NewServerBuilder().WithConfig(cfg).Build()
-		require.NoError(t, err)
-		t.Cleanup(func() { stopReliableDeadLetterServer(t, srv) })
-		pipe := dialRawPipe(t, srv)
-		conn, err := amqp.Open(pipe.c, amqp.Config{
-			Vhost: "/",
-			SASL:  []amqp.Authentication{&amqp.PlainAuth{Username: "guest", Password: "guest"}},
-		})
+		srv, addr := startWireServer(t, func(cfg *config.AMQPConfig) {
+			cfg.Storage.Path = dataDir
+			cfg.Cluster.Shards = 1
+		}, nil)
+		conn, err := amqp.Dial("amqp://guest:guest@" + addr + "/")
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = conn.Close() })
 		return srv, conn

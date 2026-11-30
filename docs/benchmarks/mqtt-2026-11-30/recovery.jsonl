@@ -1,0 +1,8 @@
+{"broker": "strangeq", "profile": "offline-crash", "acks_before_crash": 100, "session_present": true, "unique_recovered": 100, "duplicates": 0, "ready_seconds": 3.406}
+{"broker": "strangeq", "profile": "online-unacknowledged-crash", "acks_before_crash": 8, "session_present": true, "unique_recovered": 8, "duplicates": 0, "ready_seconds": 3.553}
+{"broker": "strangeq", "profile": "retained-exact", "received": 1, "retained": true}
+{"broker": "strangeq", "profile": "retained-wildcard", "received": 1, "retained": true}
+{"broker": "rabbitmq", "profile": "offline-crash", "acks_before_crash": 100, "session_present": true, "unique_recovered": 100, "duplicates": 0, "ready_seconds": 3.433}
+{"broker": "rabbitmq", "profile": "online-unacknowledged-crash", "acks_before_crash": 8, "session_present": true, "unique_recovered": 8, "duplicates": 0, "ready_seconds": 3.282}
+{"broker": "rabbitmq", "profile": "retained-exact", "received": 1, "retained": true}
+{"broker": "rabbitmq", "profile": "retained-wildcard", "received": 0, "retained": false}

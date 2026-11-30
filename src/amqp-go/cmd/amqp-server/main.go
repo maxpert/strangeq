@@ -287,17 +287,21 @@ func main() {
 		}
 	}
 	var raftAuth *auth.RaftAuthenticator
-	if clusterNode != nil && clusterNode.AuthMachine() != nil {
+	if cfg.MQTT.Enabled || cfg.Management.Enabled || cfg.Security.AuthenticationEnabled {
 		raftAuth = auth.NewRaftAuthenticator(clusterNode.AuthMachine(), clusterAuthSubmitter{node: clusterNode})
-		if raftAuth.Epoch() == 0 && cfg.Security.AuthenticationFilePath != "" {
-			if _, statErr := os.Stat(cfg.Security.AuthenticationFilePath); statErr == nil {
+		authFile := cfg.Security.AuthenticationFilePath
+		if authFile == "" {
+			authFile, _ = cfg.Security.AuthenticationConfig["user_file"].(string)
+		}
+		if raftAuth.Epoch() == 0 && authFile != "" {
+			if _, statErr := os.Stat(authFile); statErr == nil {
 				importCtx, cancelImport := context.WithTimeout(context.Background(), 10*time.Second)
-				imported, importErr := raftAuth.ImportFromFileAuth(importCtx, cfg.Security.AuthenticationFilePath)
+				imported, importErr := raftAuth.ImportFromFileAuth(importCtx, authFile)
 				cancelImport()
 				if importErr != nil {
-					log.Printf("Warning: failed to import auth file %s into Raft auth store: %v", cfg.Security.AuthenticationFilePath, importErr)
+					log.Printf("Warning: failed to import auth file %s into Raft auth store: %v", authFile, importErr)
 				} else if imported > 0 {
-					fmt.Printf("Imported %d user(s) from %s into Raft auth store\n", imported, cfg.Security.AuthenticationFilePath)
+					fmt.Printf("Imported %d user(s) from %s into Raft auth store\n", imported, authFile)
 				}
 			}
 		}
@@ -385,8 +389,11 @@ func main() {
 		})
 	}
 
+	errCh := make(chan error, 2)
 	var mqttServer *mqtt.Server
 	var mqttHTTPServer *mqtt.HTTPServer
+	var mqttBridge *mqtt.Bridge
+	var mqttStarter *mqttRecoveryStarter
 	if cfg.MQTT.Enabled {
 		var mqttTLS *tls.Config
 		if cfg.MQTT.TLSEnabled {
@@ -403,21 +410,15 @@ func main() {
 		if raftAuth != nil {
 			mqttAuth = raftAuth
 		}
-		mqttServer = mqtt.NewServer(mqtt.Config{
+		mqttServer, err = newMQTTGateway(mqtt.Config{
 			Address:       cfg.MQTT.Address,
 			TLSConfig:     mqttTLS,
 			MaxPacketSize: cfg.MQTT.MaxPacketSize,
 			Authenticator: mqttAuth,
-		})
-		if err := mqttServer.Start(); err != nil {
-			log.Fatalf("mqtt: %v", err)
+		}, clusterNode, clusterBroker)
+		if err != nil {
+			log.Fatalf("mqtt: initialize persistent gateway: %v", err)
 		}
-		scheme := "mqtt://"
-		if cfg.MQTT.TLSEnabled {
-			scheme = "mqtts://"
-		}
-		fmt.Printf("MQTT server listening on %s%s\n", scheme, mqttServer.Addr().String())
-
 		if cfg.MQTT.WSEnabled {
 			mqttHTTPServer = mqtt.NewHTTPServer(mqtt.HTTPConfig{
 				Address:       cfg.MQTT.WSAddress,
@@ -425,20 +426,52 @@ func main() {
 				Server:        mqttServer,
 				Authenticator: mqttAuth,
 			})
-			if err := mqttHTTPServer.Start(); err != nil {
-				log.Fatalf("mqtt ws/http: %v", err)
-			}
-			httpScheme := "http://"
-			if cfg.MQTT.TLSEnabled {
-				httpScheme = "https://"
-			}
-			wsBase := httpScheme + mqttHTTPServer.Addr().String()
-			fmt.Printf("MQTT WS/HTTP data plane listening on %s\n", wsBase)
-			fmt.Printf("  WebSocket: %s/mqtt (alias: /ws)\n", wsBase)
-			fmt.Printf("  Publish:   %s/publish\n", wsBase)
-			fmt.Printf("  Retained:  %s/retained\n", wsBase)
-			fmt.Printf("  Subscribe: %s/subscribe\n", wsBase)
 		}
+		// newMQTTGateway installs the peer receiver for direct callers. The
+		// production startup gate keeps it unavailable, along with TCP and
+		// WS/HTTP, until the committed Will recovery fence succeeds.
+		clusterNode.SetMQTTLiveReceiver(nil)
+		ingressReady := make(chan struct{})
+		mqttStarter = startMQTTAfterRecovery(mqttServer, mqttHTTPServer, mqttStartupHooks{
+			prepareBridge: func() error {
+				var err error
+				mqttBridge, err = configureMQTTBridge(cfg.MQTT.BridgeEnabled, clusterBroker, mqttServer, ingressReady)
+				if err != nil {
+					return fmt.Errorf("mqtt bridge: %w", err)
+				}
+				return nil
+			},
+			activate: func() {
+				clusterNode.SetMQTTLiveReceiver(mqttServer.ReceivePeerPublish)
+				close(ingressReady)
+			},
+			onRetry: func(startErr error) {
+				log.Printf("mqtt: data plane waiting for recovery/readiness: %v", startErr)
+			},
+			onFatal: func(startErr error) {
+				errCh <- fmt.Errorf("mqtt data plane: %w", startErr)
+			},
+			onReady: func() {
+				scheme := "mqtt://"
+				if cfg.MQTT.TLSEnabled {
+					scheme = "mqtts://"
+				}
+				fmt.Printf("MQTT server listening on %s%s\n", scheme, mqttServer.Addr().String())
+				if mqttHTTPServer == nil {
+					return
+				}
+				httpScheme := "http://"
+				if cfg.MQTT.TLSEnabled {
+					httpScheme = "https://"
+				}
+				wsBase := httpScheme + mqttHTTPServer.Addr().String()
+				fmt.Printf("MQTT WS/HTTP data plane listening on %s\n", wsBase)
+				fmt.Printf("  WebSocket: %s/mqtt (alias: /ws)\n", wsBase)
+				fmt.Printf("  Publish:   %s/publish\n", wsBase)
+				fmt.Printf("  Retained:  %s/retained\n", wsBase)
+				fmt.Printf("  Subscribe: %s/subscribe\n", wsBase)
+			},
+		})
 	}
 
 	// Management (control-plane) HTTP surface: a separate listener from
@@ -447,15 +480,6 @@ func main() {
 	// (the surface is off-box-reachable, so silently skipping it would hide a
 	// misconfiguration).
 	if cfg.Management.Enabled {
-		var authFile string
-		if cfg.Security.AuthenticationEnabled {
-			authFile = cfg.Security.AuthenticationFilePath
-			if authFile == "" {
-				if uf, ok := cfg.Security.AuthenticationConfig["user_file"].(string); ok {
-					authFile = uf
-				}
-			}
-		}
 		// Register the amqp_management_* families only when the surface is
 		// enabled: with management disabled RegisterManagement is
 		// never called and no family is registered. The compile-time assertion
@@ -486,14 +510,13 @@ func main() {
 			Config:        cfg,
 			Cluster:       clusterObserver,
 			Authenticator: mgmtAuth,
-			AuthFile:      authFile,
 			Logger:        amqpServer.Log,
 			Metrics:       mgmtSink,
 			Version:       version,
 			Commit:        commit,
 			BuildDate:     date,
 			GoVersion:     runtime.Version(),
-			UIHandler:     web.HandlerWithOptions(web.Options{MetricsURL: metricsURL, Durability: cfg.Durability()}),
+			UIHandler:     web.HandlerWithOptions(web.Options{MetricsURL: metricsURL}),
 			MetricsScrape: metricsScrapeFunc(collector),
 		}
 		if mqttServer != nil {
@@ -538,12 +561,6 @@ func main() {
 			if err := reloadClusterPeers(clusterNode, cfg, configPath, cwd); err != nil {
 				amqpServer.Log.Error("failed to activate peer transport", zap.Error(err))
 			}
-			reloadAuth(amqpServer)
-			if mgmtServer != nil {
-				if n := mgmtServer.ReloadUsers(); n > 0 {
-					fmt.Printf("Management: invalidated %d session(s) for changed/removed users\n", n)
-				}
-			}
 		}
 	}()
 
@@ -557,13 +574,12 @@ func main() {
 		}
 	}
 	if cfg.Security.AuthenticationEnabled {
-		fmt.Printf("Authentication: Enabled (%s)\n", cfg.Security.AuthenticationBackend)
+		fmt.Println("Authentication: Enabled (Raft)")
 	}
 	fmt.Printf("Log level: %s\n", cfg.Server.LogLevel)
 
 	stopRetentionLog := startJournalRetentionLog(amqpServer.Log, clusterNode, time.Second)
 
-	errCh := make(chan error, 1)
 	go func() { errCh <- amqpServer.Start() }()
 
 	for !amqpServer.IsListening() {
@@ -600,12 +616,20 @@ func main() {
 	}()
 
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 30*time.Second)
-	shutdownErr := shutdownServer(amqpServer, shutdownCtx)
+	var shutdownErr error
+	if mqttStarter != nil {
+		mqttStarter.Stop()
+	}
+	if mqttBridge != nil {
+		shutdownErr = errors.Join(shutdownErr, mqttBridge.Stop())
+	}
+	shutdownErr = errors.Join(shutdownErr, shutdownServer(amqpServer, shutdownCtx))
 	if mqttHTTPServer != nil {
 		shutdownErr = errors.Join(shutdownErr, mqttHTTPServer.Shutdown(shutdownCtx))
 	}
 	cancelShutdown()
 	if mqttServer != nil {
+		clusterNode.SetMQTTLiveReceiver(nil)
 		shutdownErr = errors.Join(shutdownErr, mqttServer.Stop())
 	}
 	stopRetentionLog()
@@ -668,34 +692,20 @@ func newAuthRevocationHook(machine *clusterauth.Machine, mqttServer *mqtt.Server
 				}
 			}
 		}
-		if len(revoked) == 0 {
+		if len(ev.Usernames) == 0 {
 			return
 		}
-		go func(users []string) {
+		go func() {
+			if mgmtServer != nil {
+				mgmtServer.InvalidateUserSessions(ev.Usernames...)
+			}
 			if mqttServer != nil {
-				for _, u := range users {
-					mqttServer.KickClient(u)
+				for _, u := range revoked {
+					mqttServer.KickUser(u)
 				}
 			}
-			if mgmtServer != nil {
-				mgmtServer.ReloadUsers()
-			}
-		}(revoked)
+		}()
 	}
-}
-
-// reloadAuth implements SIGHUP: re-read the auth file when the authenticator
-// supports it; never exit. Existing connections keep their user snapshot.
-func reloadAuth(s *server.Server) {
-	if reloader, ok := s.Authenticator.(interface{ Reload() error }); ok {
-		if err := reloader.Reload(); err != nil {
-			s.Log.Error("failed to reload auth file", zap.Error(err))
-			return
-		}
-		s.Log.Info("auth file reloaded")
-		return
-	}
-	s.Log.Info("SIGHUP received: nothing to reload")
 }
 
 // runHealthcheck is the container probe mode. It reads the same config (and

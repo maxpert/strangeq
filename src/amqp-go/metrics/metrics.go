@@ -66,11 +66,6 @@ type Collector struct {
 	// Server metrics
 	ServerUptime prometheus.Gauge
 
-	// UnsafeRecoveryArtifacts is pinned for the lifetime of the process to the
-	// number of artifacts recovery DISCARDED because --unsafe-recovery was
-	// set. 0 on a clean boot. Alert on > 0.
-	UnsafeRecoveryArtifacts prometheus.Gauge
-
 	// Latency metrics
 	MessagePublishDuration  prometheus.Histogram
 	MessageDeliveryDuration prometheus.Histogram
@@ -78,30 +73,6 @@ type Collector struct {
 	// Disk metrics
 	DiskFreeBytes  prometheus.Gauge
 	DiskUsageBytes prometheus.Gauge
-
-	// WAL metrics
-	WALSizeBytes        prometheus.Gauge
-	WALWriteTotal       prometheus.Counter
-	WALFsyncTotal       prometheus.Counter
-	WALFsyncDuration    prometheus.Histogram
-	WALWriteErrorsTotal prometheus.Counter
-
-	// WALFullFlushTotal counts every fcntl(F_FULLFSYNC) the storage tier issues,
-	// labelled by the durability site. It is the barrier-arm gate input: in
-	// crash_model: barrier it MUST stay 0 for the whole measured window (the
-	// only full flushes allowed fire off the traffic path, at boot and close).
-	// Fed by the storage tier through BindWALFullFlushSink.
-	WALFullFlushTotal *prometheus.CounterVec
-
-	// Segment metrics
-	SegmentCount           *prometheus.GaugeVec
-	SegmentSizeBytes       *prometheus.GaugeVec
-	SegmentCompactionTotal prometheus.Counter
-	// SegmentCompactionFailuresTotal counts segments withdrawn from compaction
-	// because their bytes cannot be rewritten. It is monotonic and bounded by
-	// the number of damaged segments, not by the number of ticks.
-	SegmentCompactionFailuresTotal prometheus.Counter
-	SegmentReadErrorsTotal         prometheus.Counter
 
 	// Memory metrics
 	MemoryUsedBytes prometheus.Gauge
@@ -168,27 +139,7 @@ type Collector struct {
 	// the family through the ManagementPanic sink method, not this field.
 	ManagementPanics *prometheus.CounterVec
 
-	// WAL bookkeeping diagnostics (amqp_wal_bookkeeping_*). The three
-	// GaugeFuncs read the bound stats at scrape time (never stale); bind via
-	// BindWALBookkeepingStats. Diagnostic only; never gated.
-	WALInventoryRecords prometheus.GaugeFunc
-	WALIndexCopies      prometheus.GaugeFunc
-	WALSettleDrained    prometheus.GaugeFunc
-
-	// walBookkeeping points at the binding the GaugeFunc closures read
-	// (nil func → zero gauges). Set once by BindWALBookkeepingStats.
-	walBookkeeping *atomic.Value
-
-	// --- Cold-read / publisher-park instrumentation ---
-	//
-	// HotCacheDeliveryHits / ColdReads / Preads classify every
-	// GetMessageForDelivery call. The hot-hit ratio is
-	// hits / (hits + cold_reads); preads per delivered message is
-	// preads / deliveries. All three carry a queue label.
-	HotCacheDeliveryHits      *prometheus.CounterVec
-	HotCacheDeliveryColdReads *prometheus.CounterVec
-	HotCacheDeliveryPreads    *prometheus.CounterVec
-
+	// --- Publisher-park instrumentation ---
 	// Pacing metrics: PublisherParksTotal counts completed reader parks,
 	// PublisherParkSecondsTotal sums their duration, PublisherParkDuration is
 	// their histogram, and PublisherParkedCurrent is the number in progress
@@ -201,27 +152,6 @@ type Collector struct {
 	publisherParkStats *atomic.Value
 
 	// --- Broker outage telemetry (the broker families) ---
-
-	// Recovery. RecoveryFaultsTotal counts every classified
-	// recovery fault by stage and outcome; an unclassified error is FATAL by
-	// construction (interfaces.RecoveryOutcome zero value). The three others
-	// quantify a degraded boot: discarded record counts by stage, the boot
-	// recovery duration, and the messages actually recovered.
-	RecoveryFaultsTotal           *prometheus.CounterVec
-	RecoveryDiscardedRecordsTotal *prometheus.CounterVec
-	RecoveryDurationSeconds       prometheus.Histogram
-	RecoveryMessagesRecovered     prometheus.Gauge
-
-	// WAL durability failures. WALFsyncErrorsTotal is kept
-	// SEPARATE from WALWriteErrorsTotal: a failed durability barrier and a
-	// failed page-cache write are different outages.
-	WALFsyncErrorsTotal        prometheus.Counter
-	WALRollErrorsTotal         prometheus.Counter
-	WALCompactionErrorsTotal   prometheus.Counter
-	WALReclaimFsyncErrorsTotal prometheus.Counter
-	WALFiles                   prometheus.Gauge
-	SegmentRollErrorsTotal     prometheus.Counter
-	SegmentFsyncErrorsTotal    prometheus.Counter
 
 	// Publish refusal / consumer registration.
 	PublishRefusedTotal         *prometheus.CounterVec
@@ -289,11 +219,6 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 	// leaseStats is the shared cell the closures and BindPublishLeaseStats
 	// both use.
 	leaseStats := &atomic.Value{}
-
-	// The WAL bookkeeping GaugeFuncs read the bound stats function at scrape
-	// time; walBookkeeping is the shared cell they and
-	// BindWALBookkeepingStats both use.
-	walBookkeeping := &atomic.Value{}
 
 	// The publisher-park gauges read the server's accessor at scrape
 	// time; publisherParkStats is the shared cell the closures and
@@ -475,12 +400,6 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 			Help:      "Server uptime in seconds",
 		}),
 
-		UnsafeRecoveryArtifacts: factory.NewGauge(prometheus.GaugeOpts{
-			Namespace: namespace,
-			Name:      "unsafe_recovery_discarded_artifacts",
-			Help:      "Number of data artifacts discarded at boot because --unsafe-recovery was set; 0 on a clean boot. Non-zero means this broker is serving from data it could not fully recover.",
-		}),
-
 		// Latency metrics
 		MessagePublishDuration: factory.NewHistogram(prometheus.HistogramOpts{
 			Namespace: namespace,
@@ -505,66 +424,6 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 			Namespace: namespace,
 			Name:      "disk_usage_bytes",
 			Help:      "Total disk used by server data",
-		}),
-
-		// WAL metrics
-		WALSizeBytes: factory.NewGauge(prometheus.GaugeOpts{
-			Namespace: namespace,
-			Name:      "wal_size_bytes",
-			Help:      "Total size of WAL files",
-		}),
-		WALWriteTotal: factory.NewCounter(prometheus.CounterOpts{
-			Namespace: namespace,
-			Name:      "wal_write_total",
-			Help:      "Total number of messages written to WAL",
-		}),
-		WALFsyncTotal: factory.NewCounter(prometheus.CounterOpts{
-			Namespace: namespace,
-			Name:      "wal_fsync_total",
-			Help:      "Total number of fsync operations on WAL",
-		}),
-		WALFsyncDuration: factory.NewHistogram(prometheus.HistogramOpts{
-			Namespace: namespace,
-			Name:      "wal_fsync_duration_seconds",
-			Help:      "Time taken for WAL fsync operations",
-			Buckets:   prometheus.ExponentialBuckets(0.0001, 2, 15), // 0.1ms to ~3s
-		}),
-		WALWriteErrorsTotal: factory.NewCounter(prometheus.CounterOpts{
-			Namespace: namespace,
-			Name:      "wal_write_errors_total",
-			Help:      "Total number of WAL write failures",
-		}),
-		WALFullFlushTotal: factory.NewCounterVec(prometheus.CounterOpts{
-			Namespace: namespace,
-			Name:      "wal_full_flush_total",
-			Help:      "Full drive-cache flushes (F_FULLFSYNC) by code site. macOS only. Should stay 0 under barrier; :fence_fallback means the filesystem lacks F_BARRIERFSYNC.",
-		}, []string{"site"}),
-
-		// Segment metrics
-		SegmentCount: factory.NewGaugeVec(prometheus.GaugeOpts{
-			Namespace: namespace,
-			Name:      "segment_count",
-			Help:      "Number of segment files per queue",
-		}, []string{"queue"}),
-		SegmentSizeBytes: factory.NewGaugeVec(prometheus.GaugeOpts{
-			Namespace: namespace,
-			Name:      "segment_size_bytes",
-			Help:      "Total size of segment files per queue",
-		}, []string{"queue"}),
-		SegmentCompactionTotal: factory.NewCounter(prometheus.CounterOpts{
-			Namespace: namespace,
-			Name:      "segment_compaction_total",
-			Help:      "Total number of segment compactions performed",
-		}),
-		SegmentCompactionFailuresTotal: factory.NewCounter(prometheus.CounterOpts{
-			Namespace: namespace,
-			Name:      "segment_compaction_failures_total",
-			Help:      "Segments withdrawn from compaction because they cannot be rewritten (no data is lost; acked records are not reclaimed)",
-		}),
-		SegmentReadErrorsTotal: factory.NewCounter(prometheus.CounterOpts{
-			Namespace: namespace,
-			Name:      "segment_read_errors_total",
-			Help:      "Total number of segment read failures",
 		}),
 
 		// Memory metrics
@@ -707,67 +566,6 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 			Buckets:   prometheus.ExponentialBuckets(0.0001, 10, 7),
 		}),
 
-		// Memory diagnostics: the WAL tier's in-memory bookkeeping.
-		// Reported and NEVER gated; they exist to explain the
-		// magnitude question (why the index maps measure ~6× the standing backlog).
-		WALInventoryRecords: factory.NewGaugeFunc(prometheus.GaugeOpts{
-			Namespace: namespace,
-			Name:      "wal_inventory_records",
-			Help:      "Records held in the ACTIVE WAL file's inventory (diagnostic)",
-		}, func() float64 {
-			if fn, ok := walBookkeeping.Load().(func() (int, int, uint64)); ok && fn != nil {
-				inv, _, _ := fn()
-				return float64(inv)
-			}
-			return 0
-		}),
-		WALIndexCopies: factory.NewGaugeFunc(prometheus.GaugeOpts{
-			Namespace: namespace,
-			Name:      "wal_index_copies",
-			Help:      "Physical copies across every WAL index shard (diagnostic)",
-		}, func() float64 {
-			if fn, ok := walBookkeeping.Load().(func() (int, int, uint64)); ok && fn != nil {
-				_, copies, _ := fn()
-				return float64(copies)
-			}
-			return 0
-		}),
-		// WALSettleDrained is a GAUGE, not a counter: it reads the number of
-		// settled records deleted from the active WAL inventory at scrape time.
-		// The name deliberately has NO `_total` suffix; that suffix is
-		// reserved for counters, and rate() over a gauge is meaningless.
-		WALSettleDrained: factory.NewGaugeFunc(prometheus.GaugeOpts{
-			Namespace: namespace,
-			Name:      "wal_settle_drained",
-			Help:      "Settled records deleted from the active WAL inventory (diagnostic gauge, do not rate)",
-		}, func() float64 {
-			if fn, ok := walBookkeeping.Load().(func() (int, int, uint64)); ok && fn != nil {
-				_, _, drained := fn()
-				return float64(drained)
-			}
-			return 0
-		}),
-
-		// Delivery-path cold-read instrumentation. Every
-		// GetMessageForDelivery is exactly one of a hit or a cold read, so the
-		// hot-hit ratio is hits/(hits+cold_reads) and preads per delivered
-		// message is preads/deliveries.
-		HotCacheDeliveryHits: factory.NewCounterVec(prometheus.CounterOpts{
-			Namespace: namespace,
-			Name:      "hot_cache_delivery_hits_total",
-			Help:      "Deliveries served from the hot cache (no cold-tier read)",
-		}, []string{"queue"}),
-		HotCacheDeliveryColdReads: factory.NewCounterVec(prometheus.CounterOpts{
-			Namespace: namespace,
-			Name:      "hot_cache_delivery_cold_reads_total",
-			Help:      "Deliveries that missed the hot cache and read a cold tier",
-		}, []string{"queue"}),
-		HotCacheDeliveryPreads: factory.NewCounterVec(prometheus.CounterOpts{
-			Namespace: namespace,
-			Name:      "hot_cache_delivery_preads_total",
-			Help:      "Positional reads the delivery WAL parse issues (one header + one payload per record; the optional shared-body-block read is not counted)",
-		}, []string{"queue"}),
-
 		// Publisher pacing.
 		PublisherParksTotal: factory.NewCounter(prometheus.CounterOpts{
 			Namespace: namespace,
@@ -796,66 +594,6 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 			}
 			return 0
 		}),
-		// --- Recovery outage telemetry ---
-		RecoveryFaultsTotal: factory.NewCounterVec(prometheus.CounterOpts{
-			Namespace: namespace,
-			Name:      "recovery_faults_total",
-			Help:      "Classified recovery faults by stage and outcome; a non-zero outcome=degraded|fatal means the broker booted on data it could not fully recover",
-		}, []string{"stage", "outcome"}),
-		RecoveryDiscardedRecordsTotal: factory.NewCounterVec(prometheus.CounterOpts{
-			Namespace: namespace,
-			Name:      "recovery_discarded_records_total",
-			Help:      "Recovered records deliberately discarded or quarantined at boot, by recovery stage",
-		}, []string{"stage"}),
-		RecoveryDurationSeconds: factory.NewHistogram(prometheus.HistogramOpts{
-			Namespace: namespace,
-			Name:      "recovery_duration_seconds",
-			Help:      "Wall-clock duration of the boot recovery pass",
-			Buckets:   prometheus.ExponentialBuckets(0.001, 2, 16),
-		}),
-		RecoveryMessagesRecovered: factory.NewGauge(prometheus.GaugeOpts{
-			Namespace: namespace,
-			Name:      "recovery_messages_recovered",
-			Help:      "Persistent messages recovered into the running broker at boot",
-		}),
-
-		// --- WAL / segment durability failures ---
-		WALFsyncErrorsTotal: factory.NewCounter(prometheus.CounterOpts{
-			Namespace: namespace,
-			Name:      "wal_fsync_errors_total",
-			Help:      "Failed WAL durability barriers (fdatasync/F_BARRIERFSYNC/F_FULLFSYNC); distinct from a failed write",
-		}),
-		WALRollErrorsTotal: factory.NewCounter(prometheus.CounterOpts{
-			Namespace: namespace,
-			Name:      "wal_roll_errors_total",
-			Help:      "Failed WAL roll (open the next file); the current file stays active and writes continue past the size limit",
-		}),
-		WALCompactionErrorsTotal: factory.NewCounter(prometheus.CounterOpts{
-			Namespace: namespace,
-			Name:      "wal_compaction_errors_total",
-			Help:      "Failed WAL compactions; the file keeps its bytes and its index unchanged",
-		}),
-		WALReclaimFsyncErrorsTotal: factory.NewCounter(prometheus.CounterOpts{
-			Namespace: namespace,
-			Name:      "wal_reclaim_fsync_errors_total",
-			Help:      "Failed directory fsync after WAL reclamation; the completed reclaim remains valid but is not yet durable",
-		}),
-		WALFiles: factory.NewGauge(prometheus.GaugeOpts{
-			Namespace: namespace,
-			Name:      "wal_files",
-			Help:      "Number of .wal files in the shared WAL directory (unreclaimed-file leak signal)",
-		}),
-		SegmentRollErrorsTotal: factory.NewCounter(prometheus.CounterOpts{
-			Namespace: namespace,
-			Name:      "segment_roll_errors_total",
-			Help:      "Failed segment file create/open (roll)",
-		}),
-		SegmentFsyncErrorsTotal: factory.NewCounter(prometheus.CounterOpts{
-			Namespace: namespace,
-			Name:      "segment_fsync_errors_total",
-			Help:      "Failed segment fsync barriers (seal/temp-file) during a segment rewrite",
-		}),
-
 		// --- Publish refusal / backpressure / delivery ---
 		PublishRefusedTotal: factory.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace,
@@ -962,55 +700,11 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 		}, []string{"component"}),
 	}
 	c.publishLeaseStats = leaseStats
-	c.walBookkeeping = walBookkeeping
 	c.publisherParkStats = publisherParkStats
 	c.depthGateStats = depthGateStats
 	c.readerPausedStats = readerPausedStats
 	c.inflightStats = inflightStats
 	return c
-}
-
-// RecordHotCacheDeliveryHit counts one delivery served from the hot cache.
-func (c *Collector) RecordHotCacheDeliveryHit(queue string) {
-	c.HotCacheDeliveryHits.WithLabelValues(queue).Inc()
-}
-
-// RecordHotCacheDeliveryColdRead counts one delivery that read a cold tier.
-func (c *Collector) RecordHotCacheDeliveryColdRead(queue string) {
-	c.HotCacheDeliveryColdReads.WithLabelValues(queue).Inc()
-}
-
-// RecordHotCacheDeliveryPread counts n positional reads on the delivery cold
-// path.
-func (c *Collector) RecordHotCacheDeliveryPread(queue string, n int) {
-	if n <= 0 {
-		return
-	}
-	c.HotCacheDeliveryPreads.WithLabelValues(queue).Add(float64(n))
-}
-
-// ResolveHotCacheDeliveryMetrics resolves a queue's delivery-classification
-// series ONCE and returns the closures the storage engine calls on the hot
-// path (storage's optional hotCacheDeliveryMetricsResolver capability).
-//
-// This is what removes the per-message cost from the delivery hot path:
-// WithLabelValues hashes the label set and takes the vector's internal RWMutex
-// read lock, so calling it once per delivered message cost 26 ns serially and
-// 117-124 ns/op with 8 goroutines delivering at once; the contention is the
-// vector's metricMap reader count, not the per-label counter.
-//
-// The series produced are IDENTICAL to RecordHotCacheDeliveryHit /
-// ...ColdRead / ...Pread for the same queue; this is only a resolution cache.
-func (c *Collector) ResolveHotCacheDeliveryMetrics(queue string) (hit, coldRead func(), addPreads func(int)) {
-	hitCounter := c.HotCacheDeliveryHits.WithLabelValues(queue)
-	coldCounter := c.HotCacheDeliveryColdReads.WithLabelValues(queue)
-	preadCounter := c.HotCacheDeliveryPreads.WithLabelValues(queue)
-	return hitCounter.Inc, coldCounter.Inc, func(n int) {
-		if n <= 0 {
-			return
-		}
-		preadCounter.Add(float64(n))
-	}
 }
 
 // RecordPublisherPark observes one completed queue-depth reader park.
@@ -1024,13 +718,6 @@ func (c *Collector) RecordPublisherPark(seconds float64) {
 // amqp_publisher_parked_* gauge reads at scrape time. Diagnostic only.
 func (c *Collector) BindPublisherParkStats(stats func() (count uint64, seconds float64, current int64)) {
 	c.publisherParkStats.Store(stats)
-}
-
-// BindWALBookkeepingStats binds the WAL bookkeeping accessor the
-// amqp_wal_bookkeeping_* GaugeFuncs read at scrape time. Called once by the
-// server when the storage tier is created. Diagnostic only; never gated.
-func (c *Collector) BindWALBookkeepingStats(stats func() (inventoryRecords, indexCopies int, drained uint64)) {
-	c.walBookkeeping.Store(stats)
 }
 
 // RecordPublishLeaseWait observes one completed blocking lease wait.
@@ -1191,11 +878,7 @@ func (c *Collector) UpdateQueueMetrics(queueName, vhost string, ready, unacked, 
 
 // DeleteQueueMetrics removes every per-queue series for a deleted queue.
 //
-// The poller reads this as the reclamation point when a queue vanishes
-// (queue_poller.go). It must therefore drop not only the vhost-labelled queue
-// gauges but ALSO the queue-only-labelled families that share the queue name:
-// the segment gauges and the three hot-cache delivery counters. Leaving those
-// behind leaks one permanent series per deleted queue name.
+// The poller reads this as the reclamation point when a queue vanishes.
 func (c *Collector) DeleteQueueMetrics(queueName, vhost string) {
 	labels := prometheus.Labels{"queue": queueName, "vhost": vhost}
 	c.QueueMessagesReady.Delete(labels)
@@ -1203,15 +886,6 @@ func (c *Collector) DeleteQueueMetrics(queueName, vhost string) {
 	c.QueueMessagesTotal.Delete(labels)
 	c.QueueConsumers.Delete(labels)
 	c.QueueDepthHighWater.Delete(labels)
-
-	// The segment and hot-cache families carry only the queue label (no vhost):
-	// the broker is not vhost-scoped yet, so the label set must match exactly.
-	queueOnly := prometheus.Labels{"queue": queueName}
-	c.SegmentCount.Delete(queueOnly)
-	c.SegmentSizeBytes.Delete(queueOnly)
-	c.HotCacheDeliveryHits.Delete(queueOnly)
-	c.HotCacheDeliveryColdReads.Delete(queueOnly)
-	c.HotCacheDeliveryPreads.Delete(queueOnly)
 }
 
 // SetConsumersTotal sets the total number of consumers
@@ -1239,12 +913,6 @@ func (c *Collector) UpdateServerUptime(seconds float64) {
 	c.ServerUptime.Set(seconds)
 }
 
-// SetUnsafeRecoveryArtifacts pins the degraded-boot gauge for the lifetime of
-// the process. See MetricsCollector.SetUnsafeRecoveryArtifacts.
-func (c *Collector) SetUnsafeRecoveryArtifacts(count int) {
-	c.UnsafeRecoveryArtifacts.Set(float64(count))
-}
-
 // RecordPublishLatency records the time taken to publish a message
 func (c *Collector) RecordPublishLatency(duration float64) {
 	c.MessagePublishDuration.Observe(duration)
@@ -1259,69 +927,6 @@ func (c *Collector) RecordDeliveryLatency(duration float64) {
 func (c *Collector) UpdateDiskMetrics(freeBytes, usedBytes float64) {
 	c.DiskFreeBytes.Set(freeBytes)
 	c.DiskUsageBytes.Set(usedBytes)
-}
-
-// UpdateWALSize updates the total WAL file size
-func (c *Collector) UpdateWALSize(bytes float64) {
-	c.WALSizeBytes.Set(bytes)
-}
-
-// RecordWALWrite records a write to the WAL
-func (c *Collector) RecordWALWrite() {
-	c.WALWriteTotal.Inc()
-}
-
-// RecordWALFsync records an fsync operation
-func (c *Collector) RecordWALFsync(duration float64) {
-	c.WALFsyncTotal.Inc()
-	c.WALFsyncDuration.Observe(duration)
-}
-
-// RecordWALWriteError records a WAL write error
-func (c *Collector) RecordWALWriteError() {
-	c.WALWriteErrorsTotal.Inc()
-}
-
-// RecordWALFullFlush counts one issued fcntl(F_FULLFSYNC) at the given site. It
-// is the sink the storage tier calls through SetWALFullFlushSink.
-func (c *Collector) RecordWALFullFlush(site string) {
-	c.WALFullFlushTotal.WithLabelValues(site).Inc()
-}
-
-// InitWALFullFlushSites pre-initializes the per-site series to 0 so the metric
-// family is present (and therefore readable as 0) on a pristine barrier-mode
-// boot before any full flush has been issued.
-func (c *Collector) InitWALFullFlushSites(sites []string) {
-	for _, s := range sites {
-		c.WALFullFlushTotal.WithLabelValues(s).Add(0)
-	}
-}
-
-// UpdateSegmentMetrics updates segment count and size for a queue
-func (c *Collector) UpdateSegmentMetrics(queueName string, count, sizeBytes float64) {
-	c.SegmentCount.With(prometheus.Labels{"queue": queueName}).Set(count)
-	c.SegmentSizeBytes.With(prometheus.Labels{"queue": queueName}).Set(sizeBytes)
-}
-
-// DeleteSegmentMetrics removes segment metrics for a deleted queue
-func (c *Collector) DeleteSegmentMetrics(queueName string) {
-	c.SegmentCount.Delete(prometheus.Labels{"queue": queueName})
-	c.SegmentSizeBytes.Delete(prometheus.Labels{"queue": queueName})
-}
-
-// RecordSegmentCompaction records a segment compaction
-func (c *Collector) RecordSegmentCompaction() {
-	c.SegmentCompactionTotal.Inc()
-}
-
-// RecordSegmentCompactionFailure records a segment withdrawn from compaction
-func (c *Collector) RecordSegmentCompactionFailure() {
-	c.SegmentCompactionFailuresTotal.Inc()
-}
-
-// RecordSegmentReadError records a segment read error
-func (c *Collector) RecordSegmentReadError() {
-	c.SegmentReadErrorsTotal.Inc()
 }
 
 // UpdateMemoryMetrics updates memory usage metrics

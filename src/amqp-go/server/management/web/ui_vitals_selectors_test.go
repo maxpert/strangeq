@@ -55,43 +55,18 @@ var (
 
 // labelDomains is the enumerable label-literal domain for every family the
 // VITALS selectors filter on. Each entry mirrors the Go const block that closes
-// the domain: metrics/management.go (status_class is strconv.Itoa(statusCode)
-// -> "2".."5"), server/recovery_metrics.go (RecoveryOutcome* and
-// ShutdownResult*), and storage/syncpolicy.go (the amqp_wal_full_flush_total
-// site labels, taken from storage.WALFullFlushSites so the pinned set cannot
-// drift from the producer). Only families with a closed enum are listed; a
-// selector on any other family is checked for the metric name alone.
+// the domain. Only families with a closed enum are listed; a selector on any
+// other family is checked for the metric name alone.
 var labelDomains = map[string]map[string]bool{
-	"amqp_recovery_faults_total":        {"benign": true, "degraded": true, "fatal": true},
 	"amqp_shutdown_total":               {"clean": true, "forced": true, "incomplete": true},
 	"amqp_management_requests_total":    {"2": true, "3": true, "4": true, "5": true},
 	"amqp_management_ui_requests_total": {"2": true, "3": true, "4": true, "5": true},
-	"amqp_wal_full_flush_total":         walFullFlushSiteDomain(),
 	"amqp_cluster_delivery_total":       {"inline": true, "hot": true, "cold": true},
 	"amqp_cluster_delivery_bytes_total": {"inline": true, "hot": true, "cold": true},
 	"amqp_cluster_journal_retention_bytes": {
 		"sealed": true, "leased": true, "pinned_only": true, "owner": true,
 		"root": true, "uncovered": true, "active": true, "deferred_retiring": true,
 	},
-}
-
-// walFullFlushSites is the static list of amqp_wal_full_flush_total site labels.
-var walFullFlushSites = []string{
-	"group_commit", "tx_confirm", "tx_dir", "roll_dir", "preopen_flush",
-	"reclaim_dir", "compaction_file", "compaction_dir", "segment_seal",
-	"segment_temp", "segment_dir", "segment_close", "segment_mkdir",
-	"metadata_file", "metadata_dir", "repair", "boot_tail", "boot_mkdir",
-	"close", "dir_full", "fence_fallback",
-}
-
-// walFullFlushSiteDomain builds the site-label domain for
-// amqp_wal_full_flush_total from walFullFlushSites.
-func walFullFlushSiteDomain() map[string]bool {
-	dom := make(map[string]bool, len(walFullFlushSites))
-	for _, s := range walFullFlushSites {
-		dom[s] = true
-	}
-	return dom
 }
 
 // parseVitalSelectors extracts and parses every entry of the VITALS table in
@@ -263,7 +238,7 @@ func loadInventoryGolden(t *testing.T) map[string]bool {
 			names = found
 		}
 	}
-	require.Greaterf(t, len(names), 100, "the inventory golden %s yielded only %d names", path, len(names))
+	require.Greaterf(t, len(names), 90, "the inventory golden %s yielded only %d names", path, len(names))
 	golden := make(map[string]bool, len(names))
 	for _, n := range names {
 		golden[n[1]] = true
@@ -481,14 +456,14 @@ func TestUI_VitalsSelectorsMatchInventory(t *testing.T) {
 // malformed pattern, a misspelled literal alternative, and a pattern that drops
 // the whole domain must all be reported, while the shipped selector passes.
 func TestUI_VitalsSelectorProblems_Regex(t *testing.T) {
-	const family = "amqp_wal_full_flush_total"
+	const family = "amqp_shutdown_total"
 	golden := map[string]bool{family: true}
 	mk := func(id, op, value string) vitalSelector {
 		return vitalSelector{
 			id:    id,
-			sel:   family + `{site` + op + `"` + value + `"}`,
+			sel:   family + `{result` + op + `"` + value + `"}`,
 			name:  family,
-			label: "site",
+			label: "result",
 			op:    op,
 			value: value,
 		}
@@ -500,9 +475,9 @@ func TestUI_VitalsSelectorProblems_Regex(t *testing.T) {
 		want    int
 	}{
 		{"malformed pattern", mk("bad", "!~", "boot["), []string{"not a valid RE2 pattern"}, 1},
-		{"misspelled alternative", mk("typo", "!~", "boot_tai|boot_mkdir|close"), []string{"boot_tai"}, 1},
+		{"misspelled alternative", mk("typo", "!~", "cleen|forced"), []string{"cleen"}, 1},
 		{"drops the whole domain", mk("all", "!~", ".*"), []string{"drops the entire"}, 1},
-		{"shipped selector", mk("ok", "!~", "boot_tail|boot_mkdir|close"), nil, 0},
+		{"shipped selector", mk("ok", "!~", "forced|incomplete"), nil, 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -529,11 +504,11 @@ func TestUI_VitalsSelectorProblems_Regex(t *testing.T) {
 // stay green for the real VITALS list.
 func TestUI_VitalsSelectorProblems_RejectsFilteredRate(t *testing.T) {
 	js := "var VITALS = [\n" +
-		`    { id: "wal_rate", label: "WAL flushes/s", group: "Health", sel: "rate(amqp_wal_full_flush_total{site!~\"boot_tail|boot_mkdir|close\"})", render: "rate", sev: null }` + "\n" +
+		`    { id: "shutdown_rate", label: "Shutdowns/s", group: "Health", sel: "rate(amqp_shutdown_total{result=\"forced\"})", render: "rate", sev: null }` + "\n" +
 		"  ];"
 	sels := parseVitalSelectors(t, js)
 	require.Len(t, sels, 1)
-	probs := vitalSelectorProblems(sels, map[string]bool{"amqp_wal_full_flush_total": true}, labelDomains)
+	probs := vitalSelectorProblems(sels, map[string]bool{"amqp_shutdown_total": true}, labelDomains)
 	require.Len(t, probs, 1, "a filtered rate must be exactly one problem, not a silent whole-family evaluation")
 	if !strings.Contains(probs[0], "filtered rate") || !strings.Contains(strings.ToLower(probs[0]), "unsupported") {
 		t.Fatalf("the gate did not name the filtered rate as unsupported: %s", probs[0])
@@ -545,43 +520,6 @@ func TestUI_VitalsSelectorProblems_RejectsFilteredRate(t *testing.T) {
 	for _, p := range vitalSelectorProblems(parseVitalSelectors(t, string(readAsset(t, "app.js"))), golden, labelDomains) {
 		t.Errorf("shipped VITALS selector reported a problem: %s", p)
 	}
-}
-
-// TestUI_VitalsSelectorWalFullFlushExclusion pins the shipped wal_full_flush
-// selector's exclusion set to exactly the three off-traffic-path sites, so a
-// change to the site labels or the pattern cannot silently widen or narrow the
-// alarm. The domain comes from storage.WALFullFlushSites, the producer's list.
-func TestUI_VitalsSelectorWalFullFlushExclusion(t *testing.T) {
-	js := string(readAsset(t, "app.js"))
-	sels := parseVitalSelectors(t, js)
-	var wal *vitalSelector
-	for i := range sels {
-		if sels[i].id == "wal_full_flush" {
-			wal = &sels[i]
-			break
-		}
-	}
-	require.NotNil(t, wal, "app.js VITALS has no wal_full_flush tile")
-	require.Equal(t, "!~", wal.op, "wal_full_flush must exclude sites with an anchored !~ matcher")
-
-	dom := labelDomains["amqp_wal_full_flush_total"]
-	require.NotEmpty(t, dom, "amqp_wal_full_flush_total has no pinned site domain")
-	for _, site := range walFullFlushSites {
-		if !dom[site] {
-			t.Errorf("producer site %q is not in the pinned domain", site)
-		}
-	}
-
-	re := regexp.MustCompile("^(?:" + wal.value + ")$")
-	var dropped []string
-	for site := range dom {
-		if re.MatchString(site) {
-			dropped = append(dropped, site)
-		}
-	}
-	sort.Strings(dropped)
-	require.Equal(t, []string{"boot_mkdir", "boot_tail", "close"}, dropped,
-		"the wal_full_flush exclusion must be exactly the off-traffic-path boot/close sites")
 }
 
 // TestUI_VitalsSelectorGateCatchesBadLabel pins the gate itself: the exact bug

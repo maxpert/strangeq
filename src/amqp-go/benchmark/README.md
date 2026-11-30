@@ -1,5 +1,7 @@
 # perftest
 
+For MQTT 5 throughput over TCP and WebSockets, see the [MQTT benchmark suite](MQTT.md).
+
 `cmd/perftest` is a load generator for any AMQP 0.9.1 broker. It uses
 [amqp091-go](https://github.com/rabbitmq/amqp091-go). Producers and consumers run on
 separate connections, and consumers use manual acks with a QoS prefetch unless you pass

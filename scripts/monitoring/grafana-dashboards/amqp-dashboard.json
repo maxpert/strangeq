@@ -396,8 +396,8 @@
         "tooltip": {"mode": "single"}
       },
       "pluginVersion": "8.0.0",
-      "targets": [{"expr": "amqp_wal_size_bytes", "legendFormat": "WAL Size", "refId": "A"}],
-      "title": "WAL Size",
+      "targets": [{"expr": "sum by (holder) (amqp_cluster_journal_retention_bytes)", "legendFormat": "{{holder}}", "refId": "A"}],
+      "title": "Raft Journal Retention",
       "type": "timeseries"
     },
     {
@@ -437,8 +437,8 @@
         "tooltip": {"mode": "single"}
       },
       "pluginVersion": "8.0.0",
-      "targets": [{"expr": "histogram_quantile(0.99, rate(amqp_wal_fsync_duration_seconds_bucket[1m]))", "legendFormat": "p99 Fsync Latency", "refId": "A"}],
-      "title": "WAL Fsync Latency (p99)",
+      "targets": [{"expr": "rate(amqp_cluster_journal_sync_seconds_total[1m]) / rate(amqp_cluster_journal_syncs_total[1m])", "legendFormat": "Average Sync Latency", "refId": "A"}],
+      "title": "Raft Journal Sync Latency",
       "type": "timeseries"
     },
     {
@@ -731,12 +731,11 @@
       },
       "pluginVersion": "8.0.0",
       "targets": [
-        {"expr": "rate(amqp_wal_write_errors_total[1m])", "legendFormat": "WAL Write Errors", "refId": "A"},
-        {"expr": "rate(amqp_segment_read_errors_total[1m])", "legendFormat": "Segment Read Errors", "refId": "B"},
+        {"expr": "rate(amqp_cluster_journal_punch_failures_total[1m])", "legendFormat": "Journal Punch Failures", "refId": "A"},
         {"expr": "sum by (reason) (rate(amqp_deliveries_dropped_total[1m]))", "legendFormat": "Deliveries Dropped - {{reason}}", "refId": "C"},
         {"expr": "sum by (reason) (rate(amqp_publish_refused_total[1m]))", "legendFormat": "Publish Refused - {{reason}}", "refId": "D"}
       ],
-      "title": "Storage & Message Errors",
+      "title": "Journal & Message Errors",
       "type": "timeseries"
     }
   ],

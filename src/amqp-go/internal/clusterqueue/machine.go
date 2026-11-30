@@ -308,6 +308,8 @@ func (m *Machine) apply(c QueueCommand, wantReply bool, origin journalBodyOrigin
 		return m.clearBorrowReleases(c.Body)
 	case FencePublishes:
 		return m.fencePublishes(c.PublisherTag())
+	case DiscardTransientMessages:
+		return m.discardTransientMessages()
 	case ExpireSessions:
 		if c.Deadline <= 0 {
 			return failure(ErrInvalidCommand)
@@ -419,7 +421,9 @@ func (m *Machine) declare(c QueueCommand, q *queueState) QueueResponse {
 			return failure(ErrResourceLocked)
 		}
 		if !sameQueueSpec(q.Spec, spec) {
-			return failure(ErrQueueMismatch)
+			reply := failure(ErrQueueMismatch)
+			reply.Queue = q.info(c.Queue)
+			return reply
 		}
 		q.touch(c.NowUnixNS)
 		return QueueResponse{Queue: q.info(c.Queue)}
@@ -480,7 +484,9 @@ func (m *Machine) delete(c QueueCommand, q *queueState) QueueResponse {
 	if c.IfUnused && q.consumers != 0 {
 		return failure(ErrQueueInUse)
 	}
-	if c.IfEmpty && (len(q.Ready) != 0 || q.unacked != 0) {
+	// AMQP queue.delete's if-empty guard observes ready messages. In-flight
+	// deliveries are removed with the queue when the guard succeeds.
+	if c.IfEmpty && len(q.Ready) != 0 {
 		return failure(ErrQueueNotEmpty)
 	}
 	return QueueResponse{Count: m.removeQueue(c.Queue, q)}

@@ -772,9 +772,9 @@ func (s *Server) buildDefinitionsExport(cur defsTopology, manageUsers bool) defi
 		Bindings:  bindings,
 	}
 	if manageUsers {
-		users := s.users.list()
-		userOut := make([]defsUserOut, 0, len(users))
-		for _, u := range users {
+		authView := s.users.snapshot()
+		userOut := make([]defsUserOut, 0, len(authView.users))
+		for _, u := range authView.users {
 			tags := u.Tags
 			if tags == nil {
 				tags = []string{}
@@ -782,8 +782,8 @@ func (s *Server) buildDefinitionsExport(cur defsTopology, manageUsers bool) defi
 			userOut = append(userOut, defsUserOut{Name: u.Name, Tags: tags})
 		}
 		sortUserOuts(userOut)
-		permOut := make([]defsPermissionOut, 0, len(s.users.permissions()))
-		for _, pm := range s.users.permissions() {
+		permOut := make([]defsPermissionOut, 0, len(authView.perms))
+		for _, pm := range authView.perms {
 			permOut = append(permOut, defsPermissionOut{
 				User: pm.User, Vhost: pm.VHost, Configure: pm.Configure, Write: pm.Write, Read: pm.Read,
 			})

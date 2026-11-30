@@ -9,59 +9,6 @@ package metrics
 // reader_paused_current, messages_inflight) are GaugeFuncs over accessors the
 // server binds once, so the publish/deliver hot path pays nothing.
 
-// --- Recovery ---
-
-// RecordRecoveryFault counts one classified recovery fault by stage and
-// bounded outcome (benign|degraded|fatal).
-func (c *Collector) RecordRecoveryFault(stage, outcome string) {
-	c.RecoveryFaultsTotal.WithLabelValues(stage, outcome).Inc()
-}
-
-// RecordRecoveryDiscardedRecords counts n records discarded or quarantined at
-// boot by recovery stage.
-func (c *Collector) RecordRecoveryDiscardedRecords(stage string, n int) {
-	if n <= 0 {
-		return
-	}
-	c.RecoveryDiscardedRecordsTotal.WithLabelValues(stage).Add(float64(n))
-}
-
-// RecordRecoveryDuration observes the boot recovery pass duration.
-func (c *Collector) RecordRecoveryDuration(seconds float64) {
-	c.RecoveryDurationSeconds.Observe(seconds)
-}
-
-// SetRecoveryMessagesRecovered pins the number of persistent messages loaded
-// back into the running broker at boot.
-func (c *Collector) SetRecoveryMessagesRecovered(n int) {
-	c.RecoveryMessagesRecovered.Set(float64(n))
-}
-
-// --- WAL / segment durability ---
-
-// RecordWALFsyncError counts one failed WAL durability barrier. SEPARATE from
-// RecordWALWriteError: a barrier failure and a write failure are different
-// outages.
-func (c *Collector) RecordWALFsyncError() { c.WALFsyncErrorsTotal.Inc() }
-
-// RecordWALRollError counts one failed WAL roll.
-func (c *Collector) RecordWALRollError() { c.WALRollErrorsTotal.Inc() }
-
-// RecordWALCompactionError counts one failed WAL compaction.
-func (c *Collector) RecordWALCompactionError() { c.WALCompactionErrorsTotal.Inc() }
-
-// RecordWALReclaimFsyncError counts one failed directory fsync after reclaim.
-func (c *Collector) RecordWALReclaimFsyncError() { c.WALReclaimFsyncErrorsTotal.Inc() }
-
-// UpdateWALFileCount sets the number of .wal files in the shared WAL directory.
-func (c *Collector) UpdateWALFileCount(n int) { c.WALFiles.Set(float64(n)) }
-
-// RecordSegmentRollError counts one failed segment file create/open.
-func (c *Collector) RecordSegmentRollError() { c.SegmentRollErrorsTotal.Inc() }
-
-// RecordSegmentFsyncError counts one failed segment fsync barrier.
-func (c *Collector) RecordSegmentFsyncError() { c.SegmentFsyncErrorsTotal.Inc() }
-
 // --- Publish / back-pressure / delivery ---
 
 // RecordPublishRefused counts one publish refused after routing by bounded

@@ -26,14 +26,10 @@ import (
 )
 
 const (
-	defaultShards                   = 32
-	maxEntryBytes                   = 32 << 20
-	maxWireBytes                    = 128 << 20
-	requestTimeout                  = 6 * time.Second
-	ackAndClaimPeerProtocol         = 2
-	assignmentPeerProtocol          = 3
-	compressedBodyPeerProtocol      = 4
-	smallCompressedBodyPeerProtocol = 5
+	defaultShards  = 32
+	maxEntryBytes  = 32 << 20
+	maxWireBytes   = 128 << 20
+	requestTimeout = 6 * time.Second
 )
 
 var ErrUnavailable = errors.New("shard leader unavailable")
@@ -63,6 +59,7 @@ type Config struct {
 	TLS                                     *tls.Config
 	NewMachine                              func(uint64) clusterraft.Machine
 	ExpiryCommand                           func(time.Time) []byte
+	RecoverStandaloneMessages               bool
 	EnableAuthGroup                         bool
 	AuthOnChange                            func(clusterauth.ChangeEvent)
 	EnableMQTTGroup                         bool
@@ -79,6 +76,8 @@ type Node struct {
 	authOnChange           atomic.Pointer[func(clusterauth.ChangeEvent)]
 	mqttMachine            *clustermqtt.Machine
 	mqttOnChange           atomic.Pointer[func(clustermqtt.ChangeEvent)]
+	mqttLive               atomic.Pointer[func(context.Context, []byte) (int, error)]
+	mqttLiveSlots          chan struct{}
 	current                atomic.Pointer[view]
 	viewMu                 sync.Mutex
 	client                 *clusterwire.Client
@@ -168,6 +167,9 @@ func open(cfg Config, initialize bool) (*Node, error) {
 		return nil, errors.New("bootstrap peer identity mismatch")
 	}
 	wcfg := peerWireConfig(cfg)
+	if err := clusterwire.ValidateRaftProtocolBounds(wcfg.ProtocolVersion, wcfg.MinProtocolVersion, wcfg.MaxProtocolVersion); err != nil {
+		return nil, err
+	}
 	var client *clusterwire.Client
 	if !cfg.local {
 		client, err = clusterwire.NewClient(wcfg)
@@ -178,6 +180,9 @@ func open(cfg Config, initialize bool) (*Node, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	n := &Node{cfg: cfg, catalog: c, client: client, ctx: ctx, cancel: cancel, groups: map[uint64]*clusterraft.Group{},
 		routes: map[uint64]uint64{}, lanes: map[uint64][raftDataLanes + 1]chan packet{}}
+	if cfg.EnableMQTTGroup {
+		n.mqttLiveSlots = make(chan struct{}, 16)
+	}
 	if cfg.ExperimentalReplicaBodies && !initialize {
 		n.assignmentReplicaSlots = make(chan struct{}, maxAssignmentReplicaRequests)
 	}
@@ -191,6 +196,9 @@ func open(cfg Config, initialize bool) (*Node, error) {
 		return nil, err
 	}
 	if err := n.prepareJournal(); err != nil {
+		return nil, err
+	}
+	if err := n.upgradeStorageMode(); err != nil {
 		return nil, err
 	}
 	n.initAuthMachine()
@@ -320,7 +328,7 @@ func (n *Node) prepareIdentity(seed, initialize bool) error {
 		(seed && prior.Nonce != "") || (!seed && !validNonce(prior.Nonce)) {
 		return errors.New("persistent cluster identity does not match configuration")
 	}
-	if err := n.ensureStorageModeEpoch(mode); err != nil {
+	if err := n.ensureStorageModeClaim(mode); err != nil {
 		return err
 	}
 	n.nonce = prior.Nonce

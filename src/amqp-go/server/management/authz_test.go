@@ -300,8 +300,10 @@ func TestAuthzDisabled_NonLoopback403(t *testing.T) {
 // TestReloadAuth_SIGHUPInvalidatesSession checks that reloading the auth file on
 // SIGHUP invalidates existing sessions.
 func TestReloadAuth_SIGHUPInvalidatesSession(t *testing.T) {
-	path := writeAuthFile(t, `{"users":[{"username":"u1","password_hash":"`+secretHash(t)+`",
-		"tags":["administrator"],"vhost_permissions":[{"vhost":"/","permission":{"configure":".*","write":".*","read":".*"}}]}]}`)
+	const permissions = `"configure":".*","write":".*","read":".*"`
+	contents := `{"users":[{"username":"u1","password_hash":"` + secretHash(t) + `",
+		"tags":["administrator"],"vhost_permissions":[{"vhost":"/","permission":{` + permissions + `}}]}]}`
+	path := writeAuthFile(t, contents)
 	e := newEnv(t, false, func(cfg *config.AMQPConfig) {
 		cfg.Security.AuthenticationEnabled = true
 		cfg.Security.AuthorizationEnabled = true
@@ -312,15 +314,16 @@ func TestReloadAuth_SIGHUPInvalidatesSession(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create session: %v", err)
 	}
-	// Rewrite the file without u1.
-	if err := os.WriteFile(path, []byte(`{"users":[]}`), 0o600); err != nil {
+	// Keep the credentials and tags intact while changing a permission.
+	modified := strings.Replace(contents, permissions, `"configure":".*","write":"^$","read":".*"`, 1)
+	if err := os.WriteFile(path, []byte(modified), 0o600); err != nil {
 		t.Fatalf("rewrite: %v", err)
 	}
 	if n := e.mgmt.ReloadUsers(); n != 1 {
 		t.Fatalf("ReloadUsers invalidated %d sessions, want 1", n)
 	}
 	if _, ok := e.mgmt.sessions.get(sess.id); ok {
-		t.Fatalf("session for a removed user must be invalidated")
+		t.Fatalf("session with changed permissions must be invalidated")
 	}
 }
 

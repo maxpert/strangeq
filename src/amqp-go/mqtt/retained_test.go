@@ -100,6 +100,72 @@ func TestRetainedStore_WildcardMatchExpiryAndDollarIsolation(t *testing.T) {
 	}
 }
 
+func TestRetainedStore_PrefixIsLiteralSortedAndDollarIsolated(t *testing.T) {
+	st := NewRetainedStore()
+
+	const now int64 = 1_000
+	st.Set("sensor/room-2/temp", RetainedMessage{Payload: []byte("22")})
+	st.Set("sensor/room-1", RetainedMessage{Payload: []byte("room")})
+	st.Set("sensor/room-1/temp", RetainedMessage{Payload: []byte("21")})
+	st.Set("sensor/room-1/humidity", RetainedMessage{Payload: []byte("50")})
+	st.Set("sensor/room-10/temp", RetainedMessage{Payload: []byte("20")})
+	st.Set("sensor/other", RetainedMessage{Payload: []byte("other")})
+	st.Set("sensor/room-1/expired", RetainedMessage{Payload: []byte("old"), ExpiresAtUnixNS: now})
+	st.Set("$SYS/broker/version", RetainedMessage{Payload: []byte("1.0")})
+	st.Set("sensor/$meta", RetainedMessage{Payload: []byte("nested dollar")})
+
+	topics := func(msgs []RetainedMessage) []string {
+		out := make([]string, len(msgs))
+		for i, msg := range msgs {
+			out[i] = msg.Topic
+		}
+		return out
+	}
+
+	got := st.Prefix("sensor/room-1", now)
+	want := []string{
+		"sensor/room-1",
+		"sensor/room-1/humidity",
+		"sensor/room-1/temp",
+		"sensor/room-10/temp",
+	}
+	if !reflect.DeepEqual(topics(got), want) {
+		t.Fatalf("Prefix(sensor/room-1) = %v, want %v", topics(got), want)
+	}
+
+	// Prefix matching is literal, not MQTT-filter matching.
+	if got := st.Prefix("sensor/+", now); len(got) != 0 {
+		t.Fatalf("Prefix(sensor/+) = %v, want no matches", topics(got))
+	}
+	if got := topics(st.Prefix("sensor/$", now)); !reflect.DeepEqual(got, []string{"sensor/$meta"}) {
+		t.Fatalf("Prefix(sensor/$) = %v, want nested '$' topic", got)
+	}
+
+	// Preserve the HTTP endpoint's historical root '#' behavior: system topics
+	// are excluded even when the literal prefix itself starts with '$'.
+	if got := st.Prefix("$SYS", now); len(got) != 0 {
+		t.Fatalf("Prefix($SYS) = %v, want no matches", topics(got))
+	}
+	if got := topics(st.Prefix("", now)); !reflect.DeepEqual(got, []string{
+		"sensor/$meta",
+		"sensor/other",
+		"sensor/room-1",
+		"sensor/room-1/humidity",
+		"sensor/room-1/temp",
+		"sensor/room-10/temp",
+		"sensor/room-2/temp",
+	}) {
+		t.Fatalf("Prefix(empty) = %v", got)
+	}
+
+	// Returned messages remain independent snapshots of store-owned payloads.
+	got[0].Payload[0] = 'X'
+	stored, ok := st.Get(got[0].Topic, now)
+	if !ok || stored.Payload[0] == 'X' {
+		t.Fatal("Prefix returned a store-owned payload")
+	}
+}
+
 func TestRetainedStore_ConcurrentAccess(t *testing.T) {
 	st := NewRetainedStore()
 	var wg sync.WaitGroup
@@ -111,6 +177,7 @@ func TestRetainedStore_ConcurrentAccess(t *testing.T) {
 				topic := fmt.Sprintf("ns/%d/item/%d", id, i%10)
 				st.Set(topic, RetainedMessage{Payload: []byte("val"), QoS: 1})
 				_ = st.Match(fmt.Sprintf("ns/%d/#", id), 100)
+				_ = st.Prefix(fmt.Sprintf("ns/%d/item/", id), 100)
 				_ = st.List(100)
 				if i%3 == 0 {
 					st.Set(topic, RetainedMessage{Payload: nil})

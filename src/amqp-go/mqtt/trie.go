@@ -60,10 +60,12 @@ func ParseSharedSubscription(rawFilter string) (shareName, filter string, isShar
 	return shareName, filter, true, true
 }
 
-// MatchedSubscription represents a deduplicated subscriber match for a published topic.
+// MatchedSubscription identifies a regular delivery or a delivery for one
+// exact shared filter. A regular match has an empty SharedFilter.
 type MatchedSubscription struct {
-	ClientID string
-	QoS      byte
+	ClientID     string
+	QoS          byte
+	SharedFilter string
 }
 
 type shareMember struct {
@@ -72,6 +74,7 @@ type shareMember struct {
 }
 
 type shareGroup struct {
+	filter  string
 	mu      sync.RWMutex
 	removed bool
 	members []shareMember
@@ -79,9 +82,10 @@ type shareGroup struct {
 	rr      atomic.Uint64
 }
 
-func newShareGroup() *shareGroup {
+func newShareGroup(filter string) *shareGroup {
 	return &shareGroup{
-		index: make(map[string]int),
+		filter: filter,
+		index:  make(map[string]int),
 	}
 }
 
@@ -154,8 +158,8 @@ func (n *trieNode) isEmptyLocked() bool {
 
 // TopicTrie is a per-node concurrency-safe MQTT topic subscription trie supporting
 // '+', '#' wildcards, empty levels, '$'-prefix isolation, shared subscriptions
-// ($share/{ShareName}/{filter}) with atomic round-robin, and client deduplication
-// delivering at the highest granted QoS.
+// ($share/{ShareName}/{filter}) with atomic round-robin, and highest granted
+// QoS per client for overlapping regular subscriptions.
 type TopicTrie struct {
 	root *trieNode
 }
@@ -218,7 +222,7 @@ retry:
 			}
 			sg := curr.shared[shareName]
 			if sg == nil {
-				sg = newShareGroup()
+				sg = newShareGroup(rawFilter)
 				curr.shared[shareName] = sg
 			}
 			if !sg.upsert(clientID, qos) {
@@ -308,10 +312,13 @@ func (t *TopicTrie) Unsubscribe(clientID, rawFilter string) bool {
 	return true
 }
 
-// Match returns all deduplicated subscribers matching the concrete publish topic,
-// delivering at the highest granted QoS per client. Each matching shared subscription
-// group routes to exactly one member via atomic round-robin.
+// Match returns one regular delivery at the highest granted QoS per client
+// and one independent delivery per matching shared group.
 func (t *TopicTrie) Match(topic string) []MatchedSubscription {
+	return t.match(topic, true)
+}
+
+func (t *TopicTrie) match(topic string, includeShared bool) []MatchedSubscription {
 	if !IsValidTopicName(topic) {
 		return nil
 	}
@@ -320,26 +327,26 @@ func (t *TopicTrie) Match(topic string) []MatchedSubscription {
 
 	matched := make(map[string]byte)
 	var groups []*shareGroup
-
-	t.matchNode(t.root, levels, 0, isDollar, matched, &groups)
-
-	for _, sg := range groups {
-		if m, ok := sg.pick(); ok {
-			if existing, exists := matched[m.clientID]; !exists || m.qos > existing {
-				matched[m.clientID] = m.qos
-			}
-		}
+	var collectShared *[]*shareGroup
+	if includeShared {
+		collectShared = &groups
 	}
+	t.matchNode(t.root, levels, 0, isDollar, matched, collectShared)
 
-	if len(matched) == 0 {
+	if len(matched)+len(groups) == 0 {
 		return nil
 	}
-	out := make([]MatchedSubscription, 0, len(matched))
+	out := make([]MatchedSubscription, 0, len(matched)+len(groups))
 	for cid, qos := range matched {
 		out = append(out, MatchedSubscription{ClientID: cid, QoS: qos})
 	}
+	for _, group := range groups {
+		if member, ok := group.pick(); ok {
+			out = append(out, MatchedSubscription{ClientID: member.clientID, QoS: member.qos, SharedFilter: group.filter})
+		}
+	}
 	slices.SortFunc(out, func(a, b MatchedSubscription) int {
-		return cmp.Compare(a.ClientID, b.ClientID)
+		return cmp.Or(cmp.Compare(a.ClientID, b.ClientID), cmp.Compare(a.SharedFilter, b.SharedFilter))
 	})
 	return out
 }
@@ -351,8 +358,10 @@ func (t *TopicTrie) collectTerminal(node *trieNode, matched map[string]byte, gro
 			matched[cid] = qos
 		}
 	}
-	for _, sg := range node.shared {
-		*groups = append(*groups, sg)
+	if groups != nil {
+		for _, sg := range node.shared {
+			*groups = append(*groups, sg)
+		}
 	}
 	node.mu.RUnlock()
 }
@@ -367,8 +376,10 @@ func (t *TopicTrie) matchNode(node *trieNode, levels []string, depth int, isDoll
 				matched[cid] = qos
 			}
 		}
-		for _, sg := range node.shared {
-			*groups = append(*groups, sg)
+		if groups != nil {
+			for _, sg := range node.shared {
+				*groups = append(*groups, sg)
+			}
 		}
 		if !(depth == 0 && isDollar) {
 			hashChild = node.children["#"]

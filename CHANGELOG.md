@@ -4,8 +4,8 @@
 
 ### Added
 
-- **Raft journal engine and clustering.** A second storage engine that runs as a single
-  node (`cluster.local: true`) or as a Raft cluster. Queues are spread over a fixed set of
+- **Raft journal engine and clustering.** The default single-node broker and
+  multi-node clusters use the same journal. Queues are spread over a fixed set of
   shards (32 by default), each with up to 3 voting replicas, and a shard keeps committing
   while one replica is down. Clients connect to any broker. Start with one node and add
   peers later, or start with up to three seed nodes. Peers authenticate with a shared
@@ -24,8 +24,19 @@
   open, across leader changes, lost replies and restarts. When the outcome of a publish
   is unknown, the broker asks the shard what it stored, acks that, and resends the rest.
 - Memory and disk alarms are on by default on Raft brokers.
-- Management API and UI on Raft brokers. The Nodes screen and
-  `GET /api/strangeq/cluster` show cluster members and Raft groups, read-only.
+- Cluster observation, preflight plans, and management operations for draining,
+  removing, and rebalancing brokers. Compatible peers can negotiate a configured
+  protocol version range during rolling upgrades.
+- MQTT 3.1.1 and 5.0 over TCP/TLS and WebSockets, with HTTP publish, retained
+  message management, and SSE subscriptions. Raft backs persistent sessions and
+  retained messages. Regular and shared subscriptions route across peers, and
+  the broker recovers stored Wills after an abrupt restart. See the
+  [MQTT support matrix](docs/MQTT.md#support-matrix) and
+  [MQTT benchmark results](docs/BENCHMARKS.md#mqtt-5-head-to-head).
+- Opt-in AMQP and MQTT bridging with `mqtt.bridge_enabled` and dedicated
+  `mqtt.ingress` and `mqtt.egress` exchanges.
+- Replicated user, permission, MQTT ACL, and API key provisioning. Management
+  reads use live auth state, and revoked users' MQTT connections are closed.
 - A three-node demo under `src/amqp-go/examples/cluster-demo`.
 - perftest flags for the published benchmarks: `-queues`, `-dlx` with `-dlq-consumers`,
   `-body random`, `-persistent`, `-fanout`, `-role`, `-queue-type`, `-autoack`,
@@ -50,6 +61,13 @@
 
 ### Changed
 
+- A standalone restart discards transient AMQP deliveries and requeues unsettled
+  persistent deliveries. Peer-enabled deployments keep their replicated queues
+  across broker restarts. The Raft replay epoch requires peer protocol 172 or
+  later and opens journals from the previous source-build epoch in place.
+
+- Removed retired WAL storage options, recovery APIs, metrics, and management
+  tiles. The Grafana dashboard uses Raft journal metrics.
 - Internal storage and replication formats are now msgp keyed maps (2026-11-28). This covers queue
   commands, replies and pages, the cluster catalog, identity and activation files, the exchange
   machine, process recovery roots and the ref snapshot header. Each record frame carries its kind
@@ -124,10 +142,11 @@
 
 ### Upgrade notes
 
-- The standalone engine's data format is unchanged. The Raft journal needs a fresh data
-  directory and doesn't import standalone data.
-- To upgrade a cluster, stop all brokers, upgrade, then start them. There's no rolling
-  upgrade, and no downgrade once upgraded: older builds refuse the data.
+- The unified journal needs a fresh directory when migrating from legacy
+  standalone WAL storage. Startup refuses that older storage format.
+- Peer protocol negotiation supports rolling upgrades between compatible builds.
+  On-disk format changes can still require a separate migration and prevent
+  downgrade. See [Upgrades](docs/CLUSTERING.md#upgrades-and-cluster-administration).
 - Keep broker clocks in sync with NTP. A broker whose clock runs far ahead can't settle
   unknown publish outcomes until real time catches up, so those publishes are nacked.
 

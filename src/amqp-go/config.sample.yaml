@@ -247,6 +247,12 @@ telemetry:
 mqtt:
   # Enable the MQTT 3.1.1 / 5.0 listener (default false)
   enabled: false
+  # Opt in to the AMQP <-> MQTT bridge (requires enabled: true). The bridge
+  # declares durable topic exchanges mqtt.ingress (AMQP to MQTT) and
+  # mqtt.egress (MQTT to AMQP), kept separate to prevent feedback loops and
+  # allow independent AMQP permissions. MQTT '/' maps to AMQP '.'; MQTT topic
+  # levels containing literal '.' and topics over 255 bytes remain MQTT-only.
+  bridgeenabled: false
   # Bind address (format: "host:port" or ":port", default loopback:1883)
   address: "127.0.0.1:1883"
   # Maximum MQTT packet size in bytes (default 16 MiB)
@@ -419,6 +425,11 @@ management:
 #   peer_cert_file: ./peer.crt
 #   peer_key_file: ./peer.key
 #   peer_ca_file: ""
+#   # Inclusive peer protocol compatibility window for controlled rolling
+#   # upgrades within the current Raft command epoch (172 or higher).
+#   # Leave both at 0 for strict current-version-only peers.
+#   min_peer_protocol_version: 0
+#   max_peer_protocol_version: 0
 #   # Plaintext peer traffic, numeric loopback addresses only. Local tests.
 #   # allow_loopback_plaintext: true
 #

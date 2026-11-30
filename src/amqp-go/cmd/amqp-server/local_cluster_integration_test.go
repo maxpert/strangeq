@@ -78,7 +78,7 @@ func checkLocalAMQPPromotion(t *testing.T, mode string) {
 		require.Eventually(t, func() bool {
 			for i := 0; i < count; i++ {
 				statuses := nodes[i].node.LocalGroupStatuses()
-				if len(statuses) != 3 {
+				if len(statuses) != 5 { // catalog, authentication, MQTT, and two data shards
 					return false
 				}
 				for _, st := range statuses {
@@ -88,7 +88,7 @@ func checkLocalAMQPPromotion(t *testing.T, mode string) {
 				}
 			}
 			return true
-		}, 30*time.Second, 20*time.Millisecond, "catalog and every data group must apply %d voters", count)
+		}, 30*time.Second, 20*time.Millisecond, "every control and data group must apply %d voters", count)
 	}
 	for i := 1; i < 3; i++ {
 		nodes[i].config.Cluster.ID = lineage

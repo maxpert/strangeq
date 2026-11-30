@@ -60,7 +60,7 @@ func (q *journalSegmentQuota) underPressure() bool {
 }
 
 func (q *journalSegmentQuota) pressuredLocked() bool {
-	return q.extentsHigh || q.used+q.bounded+journalFrameHeadroom(q)+journalPressureReserve(q.limit) >= q.limit
+	return q.extentsHigh || q.used+q.bounded+q.inbound+journalFrameHeadroom(q)+journalPressureReserve(q.limit) >= q.limit
 }
 
 // publishRoom is how many more bytes fit below the pressure line after usage
@@ -69,10 +69,11 @@ func (q *journalSegmentQuota) pressuredLocked() bool {
 func (q *journalSegmentQuota) publishRoom() int64 {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	room := q.limit - journalFrameHeadroom(q) - journalPressureReserve(q.limit) - q.used - q.bounded - q.inbound
 	if q.extentsHigh {
-		return min(0, q.limit-journalFrameHeadroom(q)-journalPressureReserve(q.limit)-q.used-q.bounded)
+		return min(0, room)
 	}
-	return q.limit - journalFrameHeadroom(q) - journalPressureReserve(q.limit) - q.used - q.bounded
+	return room
 }
 
 // chargeBelowPressure charges n bytes of in-flight growth if used and
@@ -103,7 +104,7 @@ func boundedCeiling(q *journalSegmentQuota) int64 {
 func (q *journalSegmentQuota) reserveBounded(n int64) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	granted := n >= 0 && q.used+q.bounded+n <= boundedCeiling(q)
+	granted := n >= 0 && q.used+q.bounded+q.inbound+n <= boundedCeiling(q)
 	if q.boundedTrace != nil {
 		kind := byte('x')
 		if granted {
@@ -129,13 +130,15 @@ func (q *journalSegmentQuota) releaseBounded(n int64) {
 	}
 }
 
-// pressureRoom reads, under one lock, whether publishes are being refused and
-// how much bounded growth still fits: the ceiling less usage and less what is
-// already charged. It is negative once the ceiling is passed.
+// pressureRoom reports journal pressure and the bounded room to peer leaders.
+// Their debit already charges in-flight peer entries. Leave those entries out
+// of the report until written so the same debit is applied only once.
 func (q *journalSegmentQuota) pressureRoom() (pressured bool, room int64) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.pressuredLocked(), boundedCeiling(q) - q.used - q.bounded
+	used := q.used + q.bounded
+	pressured = q.extentsHigh || used+journalFrameHeadroom(q)+journalPressureReserve(q.limit) >= q.limit
+	return pressured, boundedCeiling(q) - used
 }
 
 func (q *journalSegmentQuota) boundedBytes() int64 {

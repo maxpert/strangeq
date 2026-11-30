@@ -196,10 +196,14 @@ func TestQueueBindEmptyNameResolvesCurrentQueue(t *testing.T) {
 		t.Fatalf("handleQueueDeclare failed: %v", err)
 	}
 
+	const exchange = "test-bind-exchange"
+	if err := srv.Broker.DeclareExchange(exchange, "direct", false, false, false, nil); err != nil {
+		t.Fatalf("declare exchange: %v", err)
+	}
 	// Now bind with empty queue name; should resolve to "my-queue"
 	bindMethod := &protocol.QueueBindMethod{
 		Queue:      "",
-		Exchange:   "",
+		Exchange:   exchange,
 		RoutingKey: "test-key",
 		NoWait:     false,
 		Arguments:  map[string]interface{}{},

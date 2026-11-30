@@ -47,6 +47,8 @@ const (
 	// FencePublishes reports which tagged publish sequences were stored and
 	// makes sure the rest never are.
 	FencePublishes
+	// DiscardTransientMessages is committed before a standalone broker reopens.
+	DiscardTransientMessages
 )
 
 const MaxSettlementBatch = 64
@@ -439,6 +441,9 @@ func validCommandPayload(c QueueCommand) bool {
 	}
 	if c.Kind == FencePublishes {
 		return validFencePublishes(c)
+	}
+	if c.Kind == DiscardTransientMessages {
+		return len(c.Body) == 0 && c.Queue == ""
 	}
 	if c.Kind < DeclareQueue || c.Kind > UpdateDeadLetterBatch {
 		return false

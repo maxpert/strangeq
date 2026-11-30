@@ -270,7 +270,7 @@ func TestTopicTrie_ConcurrentSubscribeUnsubscribePruningRace(t *testing.T) {
 		matches := tr.Match(topic)
 		want := []MatchedSubscription{
 			{ClientID: "keep-direct", QoS: 2},
-			{ClientID: "keep-shared", QoS: 1},
+			{ClientID: "keep-shared", QoS: 1, SharedFilter: sharedFilter},
 		}
 		if !reflect.DeepEqual(matches, want) {
 			t.Fatalf("round %d: Match(%q) = %+v, want %+v (subscription lost to pruning race)", round, topic, matches, want)

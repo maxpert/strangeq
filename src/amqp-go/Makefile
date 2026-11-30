@@ -1,6 +1,8 @@
 .PHONY: build build-server build-perftest test bench-baseline bench-throughput bench-durable bench-large clean bench-gate bench-baseline-refresh conformance conformance-strangeq conformance-rabbitmq
 
 AMQP_URL ?= amqp://guest:guest@localhost:5672/
+# The non-short broker suite includes multi-minute journal proof workloads.
+TEST_TIMEOUT ?= 60m
 
 VERSION ?= 0.1.0-dev
 COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
@@ -16,7 +18,7 @@ build-perftest:
 	go build -o perftest ./cmd/perftest
 
 test:
-	go test ./...
+	go test -timeout $(TEST_TIMEOUT) ./...
 
 # 1P-1C, 1KB messages, 30s: baseline latency and throughput
 bench-baseline: build-perftest
@@ -62,76 +64,47 @@ conformance-strangeq:
 conformance-rabbitmq:
 	AMQP_TARGET=rabbitmq go test -tags=conformance -run '$(CONFORMANCE_RUN)' $(CONFORMANCE_PKGS) -count=1 -v -timeout 300s
 
-# ----------------------------------------------------------------------------
-# Perf gate: a no-regression check for the hot path. A feature that is turned
-# off should cost at most one atomic load and one not-taken branch. bench-gate
-# fails on a mean regression over 2% (p<0.05) on the benchmarks below,
-# comparing HEAD against the committed testdata/bench-baseline.txt.
-#
-# -benchtime is a fixed iteration count, never the default time-based mode:
-# a time-based -benchtime lets b.N float run-to-run, which pollutes
-# benchstat's variance estimate (two runs of the "same" code would differ in
-# N, not just timing). -count=10 gives benchstat's two-sample test enough
-# samples to separate a real regression from run-to-run noise.
-#
-# Each in-scope package gets its own `go test <pkg> -bench=<regex>`
-# invocation, appended in sequence into one output file. The regex lists
-# below name each gated benchmark instead of using "-bench=." over a whole
-# package, so adding a benchmark to the gate is a deliberate edit here and
-# unrelated benchmarks added to these packages stay out of it. cmd/benchgate
-# splits that file back into per-package sections before invoking benchstat,
-# so same-named benchmarks in different packages are never compared against
-# each other (see cmd/benchgate/split.go).
-BENCH_COUNT      ?= 10
-BENCH_TIME       ?= 50000x
-BENCH_OUT_DIR    := build/bench
-BENCH_NEW        := $(BENCH_OUT_DIR)/new.txt
-BENCH_BASELINE   := testdata/bench-baseline.txt
+# Compare a fixed number of iterations on the same host against a local
+# baseline. The root benchmarks must target StrangeQ even when a caller has
+# been running the RabbitMQ conformance suite.
+BENCH_COUNT       ?= 10
+BENCH_TIME        ?= 50000x
+BENCH_TIME_SERVER ?= 1500000x
+BENCH_OUT_DIR     := build/bench
+BENCH_NEW         := $(BENCH_OUT_DIR)/new.txt
+BENCH_BASELINE    ?= $(BENCH_OUT_DIR)/baseline.txt
 
 BENCH_ROOT_REGEX   := ^BenchmarkVersus_(AutoAck|ManualAck|MultiAck1000)$$
-BENCH_BROKER_REGEX := ^Benchmark(QueueDispatch_(Claim|Publish|PublishClaimRoundtrip|ConcurrentPublishClaim|Requeue|AckAdvance)|PublishMessage_(SingleQueue|MultiQueue|MultiQueueTopic)|AcknowledgeMessage|PublishConsumeAck_Roundtrip|DeliverMessage_ManualAck)$$
+BENCH_QUEUE_REGEX  := ^Benchmark(PublishBatchApply|PublishClaimAckNoBorrow)$$
 BENCH_SERVER_REGEX := ^BenchmarkProcessCompleteMessage$$
 
-# BenchmarkProcessCompleteMessage's mean is far smaller than its siblings
-# (~500ns vs. the broker's multi-microsecond publish benchmarks). With the
-# shared BENCH_TIME each of its -count samples would last only ~25ms, too short
-# for the noise to average out and resolve a 2% change such as the always-on
-# resource-alarm alarmState.Load() on this path. BENCH_TIME_SERVER gives the
-# server package a larger iteration count so each sample takes at least
-# ~300ms. The root and broker packages keep BENCH_TIME.
-BENCH_TIME_SERVER ?= 1500000x
-
-# BENCH_SUITE is the single definition of what the gate measures and how.
-# bench-gate and bench-baseline-refresh both expand it, so the gated run and
-# the baseline run always use the same packages, -bench regex, -benchtime and
-# -count. benchstat compares fixed iteration counts, so a -benchtime that
-# differed between the two would make the comparison meaningless.
-# $(1) is the output file to append to.
-define BENCH_SUITE
-go test . -run='^$$' -bench='$(BENCH_ROOT_REGEX)' -benchmem -benchtime=$(BENCH_TIME) -count=$(BENCH_COUNT) >> $(1)
-go test ./broker -run='^$$' -bench='$(BENCH_BROKER_REGEX)' -benchmem -benchtime=$(BENCH_TIME) -count=$(BENCH_COUNT) >> $(1)
-go test ./server -run='^$$' -bench='$(BENCH_SERVER_REGEX)' -benchmem -benchtime=$(BENCH_TIME_SERVER) -count=$(BENCH_COUNT) >> $(1)
+# Validate each section before appending it. go test exits successfully when
+# a benchmark filter matches nothing, which would otherwise leave a gap in
+# a freshly captured baseline.
+define BENCH_SECTION
+	@set -e; section=$$(mktemp "$(BENCH_OUT_DIR)/section.XXXXXX"); \
+	trap 'rm -f "$$section"' EXIT; \
+	AMQP_TARGET=strangeq go test $(1) -run='^$$' -bench='$(2)' -benchmem -benchtime=$(3) -count=$(BENCH_COUNT) > "$$section" || { cat "$$section"; exit 1; }; \
+	grep -q '^Benchmark' "$$section" || { echo "No benchmark results for $(1)" >&2; exit 1; }; \
+	cat "$$section" >> "$(4)"
 endef
 
-# Runs the in-scope benchmarks against the current worktree and gates the
-# result against the committed baseline. Fails (non-zero) on any benchmark
-# whose mean regresses >2% at p<0.05, or whose allocs/op (or other
-# non-latency /op metric) increases at all, significantly.
-#
-# It also fails, without reporting any percentage, when the baseline was
-# captured on different hardware from the machine running the gate: the CPU
-# model and count are part of what makes two runs comparable. In that case,
-# re-capture with bench-baseline-refresh on this machine and review the diff.
-bench-gate:
-	@mkdir -p $(BENCH_OUT_DIR)
-	@rm -f $(BENCH_NEW)
-	$(call BENCH_SUITE,$(BENCH_NEW))
-	go run ./cmd/benchgate -baseline $(BENCH_BASELINE) -new $(BENCH_NEW)
+define BENCH_SUITE
+$(call BENCH_SECTION,.,$(BENCH_ROOT_REGEX),$(BENCH_TIME),$(1))
+$(call BENCH_SECTION,./internal/clusterqueue,$(BENCH_QUEUE_REGEX),$(BENCH_TIME),$(1))
+$(call BENCH_SECTION,./server,$(BENCH_SERVER_REGEX),$(BENCH_TIME_SERVER),$(1))
+endef
 
-# Regenerates the committed baseline from the current worktree. Run this
-# deliberately, with features unset or absent, and review the diff in the PR;
-# never as a way to silence a failing bench-gate.
+bench-gate:
+	@test -s "$(BENCH_BASELINE)" || { echo "No baseline at $(BENCH_BASELINE). Capture one from the comparison revision with make bench-baseline-refresh." >&2; exit 1; }
+	@mkdir -p "$(BENCH_OUT_DIR)"
+	@rm -f "$(BENCH_NEW)"
+	$(call BENCH_SUITE,$(BENCH_NEW))
+	go run ./cmd/benchgate -baseline "$(BENCH_BASELINE)" -new "$(BENCH_NEW)"
+
+# Replace the previous baseline only after a complete capture.
 bench-baseline-refresh:
-	@mkdir -p $(BENCH_OUT_DIR) testdata
-	@rm -f $(BENCH_BASELINE)
-	$(call BENCH_SUITE,$(BENCH_BASELINE))
+	@mkdir -p "$(BENCH_OUT_DIR)" "$(dir $(BENCH_BASELINE))"
+	@rm -f "$(BENCH_BASELINE).tmp"
+	$(call BENCH_SUITE,$(BENCH_BASELINE).tmp)
+	@mv "$(BENCH_BASELINE).tmp" "$(BENCH_BASELINE)"

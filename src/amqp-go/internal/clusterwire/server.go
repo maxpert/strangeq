@@ -51,11 +51,12 @@ type Server struct {
 	auth       authenticator
 	replay     replayCache
 	waitReplay replayCache
+	mqttReplay replayCache
 	server     *http.Server
 	cancel     context.CancelFunc
 
 	raftAdmission, commandAdmission, waitAdmission, membershipAdmission, snapshotAdmission *admission
-	asyncAdmission, statusAdmission                                                        *admission
+	asyncAdmission, statusAdmission, mqttAdmission                                         *admission
 	raftBodies                                                                             raftBodyPool
 
 	mu       sync.Mutex
@@ -89,6 +90,7 @@ func NewServer(cfg Config, handler Handler) (*Server, error) {
 		snapshotAdmission:   newAdmission(4, maxSnapshotBodyBytes),
 		asyncAdmission:      newAdmission(asyncStreams, cfg.MaxBodyBytes),
 		statusAdmission:     newAdmission(16, maxStatusBodyBytes),
+		mqttAdmission:       newAdmission(16, cfg.MaxBodyBytes),
 		raftBodies:          raftBodyPool{free: raftBodySlots},
 	}
 	s.server = &http.Server{
@@ -195,6 +197,10 @@ func (s *Server) handle(w http.ResponseWriter, req *http.Request) {
 		quota = s.statusAdmission
 		maxBody = min(maxBody, maxStatusBodyBytes)
 		maxReply = maxBody
+	case mqttLivePath, mqttLiveSharedPath:
+		quota = s.mqttAdmission
+		maxReply = 4
+		replay = &s.mqttReplay
 	case snapshotPath:
 		quota = s.snapshotAdmission
 		maxBody = min(maxBody, maxSnapshotBodyBytes)
@@ -284,6 +290,13 @@ func (s *Server) handle(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 		output, err = statuser.PeerStatus(ctx)
+	case mqttLivePath, mqttLiveSharedPath:
+		receiver, ok := s.handler.(mqttLiveHandler)
+		if !ok {
+			http.NotFound(w, req)
+			return
+		}
+		output, err = receiver.ReceiveMQTTLive(ctx, body)
 	case snapshotPath:
 		receiver, ok := s.handler.(snapshotChunkHandler)
 		if !ok {

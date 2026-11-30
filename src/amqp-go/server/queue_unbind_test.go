@@ -116,7 +116,7 @@ type customUnbindBroker struct {
 func (c *customUnbindBroker) UnbindQueueWithArguments(queue, exchange, key string, args map[string]interface{}) error {
 	c.argsCalls++
 	c.lastArgs = args
-	return c.UnifiedBroker.UnbindQueue(queue, exchange, key)
+	return c.UnifiedBroker.(*ClusterBroker).UnbindQueueWithArguments(queue, exchange, key, args)
 }
 
 // plainBroker exposes ONLY the UnifiedBroker surface (the embedded

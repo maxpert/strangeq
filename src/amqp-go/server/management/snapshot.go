@@ -186,26 +186,20 @@ type alarmsJSON struct {
 	Reason string `json:"reason"`
 }
 
-type unsafeRecoveryJSON struct {
-	Degraded           bool `json:"degraded"`
-	DiscardedArtifacts int  `json:"discarded_artifacts"`
-}
-
 type overviewResponse struct {
-	ManagementVersion string             `json:"management_version"`
-	Product           string             `json:"product"`
-	ProductVersion    string             `json:"product_version"`
-	AMQPGoVersion     string             `json:"amqp_go_version"`
-	Platform          string             `json:"platform"`
-	ErlangVersion     any                `json:"erlang_version"`
-	Node              string             `json:"node"`
-	UptimeSeconds     int64              `json:"uptime_seconds"`
-	Listeners         []listenerInfo     `json:"listeners"`
-	SnapshotCoherent  bool               `json:"snapshot_coherent"`
-	ObjectTotals      objectTotals       `json:"object_totals"`
-	QueueTotals       queueTotalsJSON    `json:"queue_totals"`
-	Alarms            alarmsJSON         `json:"alarms"`
-	UnsafeRecovery    unsafeRecoveryJSON `json:"unsafe_recovery"`
+	ManagementVersion string          `json:"management_version"`
+	Product           string          `json:"product"`
+	ProductVersion    string          `json:"product_version"`
+	AMQPGoVersion     string          `json:"amqp_go_version"`
+	Platform          string          `json:"platform"`
+	ErlangVersion     any             `json:"erlang_version"`
+	Node              string          `json:"node"`
+	UptimeSeconds     int64           `json:"uptime_seconds"`
+	Listeners         []listenerInfo  `json:"listeners"`
+	SnapshotCoherent  bool            `json:"snapshot_coherent"`
+	ObjectTotals      objectTotals    `json:"object_totals"`
+	QueueTotals       queueTotalsJSON `json:"queue_totals"`
+	Alarms            alarmsJSON      `json:"alarms"`
 }
 
 func (s *Server) hOverview(w http.ResponseWriter, r *http.Request) {
@@ -260,8 +254,7 @@ func (s *Server) hOverview(w http.ResponseWriter, r *http.Request) {
 			Messages:           qt.messages,
 			QueuesWithMessages: qt.queuesWithMsgs,
 		},
-		Alarms:         alarmsJSON{Memory: mem, Disk: disk, Reason: reason},
-		UnsafeRecovery: unsafeRecoveryJSON{},
+		Alarms: alarmsJSON{Memory: mem, Disk: disk, Reason: reason},
 	}
 	s.writeJSON(w, r, http.StatusOK, resp)
 }
@@ -332,8 +325,8 @@ func (s *Server) capabilitiesReport() capabilitiesJSON {
 		QueueMessageTotals: queueTotalsOK,
 		Channels:           channelOK,
 		Bindings:           bindingsOK,
-		CloseConnection:    true,  // graceful close with the recorded divergence
-		UserCRUD:           false, // user CRUD unbuilt
+		CloseConnection:    true, // graceful close with the recorded divergence
+		UserCRUD:           s.authStore() != nil,
 		TagCapabilities:    true,
 		ConsumerCounts:     consumerOK,
 		AtomicImport:       false, // atomic import unbuilt

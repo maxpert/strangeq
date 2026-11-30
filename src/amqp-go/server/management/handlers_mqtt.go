@@ -22,6 +22,10 @@ type MQTTBridge interface {
 	SubscribeEphemeral(filter string, bufSize int) (<-chan mqtt.LiveMessage, func(), error)
 }
 
+type mqttResultPublisher interface {
+	PublishInternalResult(topic string, payload []byte, qos uint8, retain bool) (int, error)
+}
+
 // mqttAuthorizer is an optional interface satisfied by authenticators that
 // enforce per-topic MQTT ACLs (such as *auth.RaftAuthenticator).
 type mqttAuthorizer interface {
@@ -174,7 +178,17 @@ func (s *Server) hMQTTPublish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	delivered := s.opts.MQTT.PublishInternal(req.Topic, payload, req.QoS, req.Retain)
+	delivered := 0
+	if publisher, ok := s.opts.MQTT.(mqttResultPublisher); ok {
+		var publishErr error
+		delivered, publishErr = publisher.PublishInternalResult(req.Topic, payload, req.QoS, req.Retain)
+		if publishErr != nil {
+			s.writeAPIError(w, r, errUnavailableMsg("MQTT publish failed"))
+			return
+		}
+	} else {
+		delivered = s.opts.MQTT.PublishInternal(req.Topic, payload, req.QoS, req.Retain)
+	}
 	s.sink.ManagementMessagePublished(len(payload))
 	s.auditMutation(r, "mqtt_topic", req.Topic, "publish", http.StatusOK)
 	s.writeJSON(w, r, http.StatusOK, mqttPublishResponse{

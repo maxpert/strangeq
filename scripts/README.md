@@ -64,9 +64,9 @@ Prometheus.
 
 `RATE` (default 1000) caps each producer's publish rate in msgs/s.
 
-The launcher starts the broker with its default settings, which use the
-standalone storage engine. The WAL panels and `amqp_wal_*` metrics come from that
-engine.
+The launcher starts the broker with its default single-node Raft journal. The
+dashboard's journal panels use the same `amqp_cluster_journal_*` families exported by
+multi-node deployments.
 
 ## Available Scripts
 
@@ -180,8 +180,8 @@ The Grafana dashboard includes:
 
 ### Storage & Disk
 - Disk usage (used/free)
-- WAL file size
-- WAL fsync latency (p99)
+- Raft journal retention by holder
+- Raft journal sync latency
 
 ### Memory & Resources
 - Memory usage (total and heap)
@@ -194,7 +194,7 @@ The Grafana dashboard includes:
 
 ### Errors & Health
 - Connection and channel errors by type
-- Storage errors (WAL writes, segment reads)
+- Raft journal punch failures
 - Dropped messages by queue and reason
 
 ## Viewing Logs

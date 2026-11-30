@@ -37,7 +37,7 @@ func io8ExchangeSeeds(t *testing.T) (commands, queries, replies, snapshots [][]b
 	full := clusterExchange{Name: "events", Type: "topic", Durable: true, Internal: true, Arguments: []byte{0, 0, 0, 0}, Bindings: bindingList{
 		{Target: clusterTarget{Queue: "jobs", Incarnation: 7}, Key: "a.*", Arguments: []byte{1, 2, 3}},
 		{Target: clusterTarget{Queue: "other", Incarnation: 1 << 40}},
-	}}
+	}, ExchangeBindings: exchangeBindingList{{Destination: "other-events", Key: "a.*"}}}
 	body := func(entry []byte) []byte { return entry[1:] }
 	for _, c := range []clusterExchangeCommand{
 		{Kind: exchangeDeclare, Name: "events", Exchange: full},

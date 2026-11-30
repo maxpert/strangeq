@@ -35,13 +35,6 @@
    * config value (javascript:, data:, vbscript:, an off-origin
    * scheme-relative URL) is rejected so it can never be promoted into a link. */
   var METRICS_URL = /^https?:[/][/]/i.test(CONFIG.metricsUrl || '') ? CONFIG.metricsUrl : '';
-  /* DURABILITY scopes the WAL full-flush alarm to the crash model the metric's
-   * contract is written for. Under durability: flush every confirm is a full
-   * drive-cache flush, so amqp_wal_full_flush_total{site="group_commit"} is
-   * expected to climb and must not raise the alarm. barrier (the default, and
-   * the fallback for an absent or unknown value) keeps the strict alarm, so a
-   * stale shell can only over-alarm, never silently suppress. */
-  var DURABILITY = CONFIG.durability === "flush" ? "flush" : "barrier";
   /* METRICS_API is the same-origin, auth-gated data source for the Metrics
    * screen: the management listener's JSON {text} wrapper around the process
    * registry scrape. connect-src 'self' covers it, so the CSP is untouched.
@@ -75,7 +68,6 @@
     etags: {},
     cache: {},
     displayed: null,
-    degraded: null,
     health: null,
     samples: {},
     cluster: { snapshot: null, pending: {}, readError: null },
@@ -803,9 +795,7 @@
     renderBanner();
   }
 
-  /* renderBanner merges the two banner sources (health alarm and boot-degraded
-   * recovery) so whichever function runs last cannot leave a stale banner.
-   * Precedence: alarm > not-ready > degraded. */
+  /* renderBanner presents the current health alarm/readiness state. */
   function renderBanner() {
     var banner = document.getElementById("alarm-banner");
     if (!banner) return;
@@ -822,23 +812,7 @@
       banner.textContent = "Not ready: " + (h.reason || "starting up");
       return;
     }
-    if (state.degraded) {
-      banner.hidden = false;
-      banner.dataset.kind = "danger";
-      var discarded = isNull(state.degraded.discarded_artifacts) ? DASH : String(state.degraded.discarded_artifacts);
-      banner.textContent = "Broker started degraded: " + discarded + " unrecoverable files were discarded at boot";
-      return;
-    }
     banner.hidden = true;
-  }
-
-  function applyDegraded(overview) {
-    if (overview && overview.unsafe_recovery && overview.unsafe_recovery.degraded) {
-      state.degraded = overview.unsafe_recovery;
-    } else {
-      state.degraded = null;
-    }
-    renderBanner();
   }
 
   function isCluster() { return state.capabilities.cluster === true; }
@@ -973,13 +947,11 @@
       }
       if (o.status === 304 && q.status === 304 && state.displayed === "overview") return;
       state.displayed = "overview";
-      applyDegraded(state.cache.overview);
       container.replaceChildren(buildOverview(state.cache.overview, state.cache.overviewTop || []));
     });
   }
 
   function buildOverview(overview, rows) {
-    if (overview) applyDegraded(overview);
     var ot = (overview && overview.object_totals) || {};
     var qt = (overview && overview.queue_totals) || {};
     var totals = [
@@ -2655,11 +2627,7 @@
     ["Broker \u2014 exchanges", ["amqp_exchanges_"]],
     ["Broker \u2014 queues", ["amqp_queues_", "amqp_queue_"]],
     ["Broker \u2014 messages", ["amqp_messages_", "amqp_message_", "amqp_deliveries_", "amqp_delivery_"]],
-    ["Broker \u2014 hot cache", ["amqp_hot_cache_"]],
     ["Back-pressure", ["amqp_publisher_par", "amqp_publish_lease_", "amqp_publish_refused_", "amqp_depth_gate", "amqp_reader_paused"]],
-    ["Durability \u2014 WAL", ["amqp_wal_"]],
-    ["Durability \u2014 segments", ["amqp_segment_"]],
-    ["Recovery", ["amqp_recovery_", "amqp_unsafe_recovery_"]],
     ["Resources", ["amqp_disk_", "amqp_memory_", "amqp_goroutines_", "amqp_file_descriptors_", "amqp_resource_alarm_"]],
     ["Authentication", ["amqp_auth_failures_"]],
     ["Transactions", ["amqp_transactions_"]],
@@ -2853,9 +2821,6 @@
     { id: "reader_paused", label: "Readers paused", group: "Topology", sel: "amqp_reader_paused_current", render: "count", sev: "warn" },
 
     { id: "alarms", label: "Resource alarms", group: "Health", sel: "max(amqp_resource_alarm_active)", render: "alarm", sev: "alarm" },
-    { id: "unsafe_artifacts", label: "Unsafe-recovery discards", group: "Health", sel: "amqp_unsafe_recovery_discarded_artifacts", render: "count", sev: "bad" },
-    { id: "recovery_faults", label: "Recovery faults", group: "Health", sel: "sum(amqp_recovery_faults_total{outcome!=\"benign\"})", render: "count", sev: "bad" },
-    { id: "recovery_discarded", label: "Recovery discards", group: "Health", sel: "sum(amqp_recovery_discarded_records_total)", render: "count", sev: "bad" },
     { id: "unroutable", label: "Unroutable", group: "Health", sel: "amqp_messages_unroutable_total", render: "count", sev: "warn" },
     { id: "refused", label: "Publish refused", group: "Health", sel: "sum(amqp_publish_refused_total)", render: "count", sev: "bad" },
     { id: "dropped", label: "Deliveries dropped", group: "Health", sel: "sum(amqp_deliveries_dropped_total)", render: "count", sev: "bad" },
@@ -2864,13 +2829,6 @@
     { id: "conn_errors", label: "Connection errors", group: "Health", sel: "sum(amqp_connection_errors_total)", render: "count", sev: "bad" },
     { id: "chan_errors", label: "Channel errors", group: "Health", sel: "sum(amqp_channel_errors_total)", render: "count", sev: "bad" },
     { id: "auth_failures", label: "Auth failures", group: "Health", sel: "sum(amqp_auth_failures_total)", render: "count", sev: "warn" },
-    { id: "wal_write_errors", label: "WAL write errors", group: "Health", sel: "amqp_wal_write_errors_total", render: "count", sev: "bad" },
-    { id: "wal_fsync_errors", label: "WAL fsync errors", group: "Health", sel: "amqp_wal_fsync_errors_total", render: "count", sev: "bad" },
-    { id: "wal_full_flush", label: "WAL full flushes", group: "Health", sel: "sum(amqp_wal_full_flush_total{site!~\"boot_tail|boot_mkdir|close\"})", render: "count", sev: "bad" },
-    { id: "wal_files", label: "WAL files", group: "Health", sel: "amqp_wal_files", render: "count", sev: null },
-    { id: "segment_read_errors", label: "Segment read errors", group: "Health", sel: "amqp_segment_read_errors_total", render: "count", sev: "bad" },
-    { id: "segment_fsync_errors", label: "Segment fsync errors", group: "Health", sel: "amqp_segment_fsync_errors_total", render: "count", sev: "bad" },
-    { id: "segment_compaction_failures", label: "Segment compaction withdrawn", group: "Health", sel: "amqp_segment_compaction_failures_total", render: "count", sev: "bad" },
     { id: "panics", label: "Recovered panics", group: "Health", sel: "sum(amqp_panics_total)", render: "count", sev: "bad" },
     { id: "storage_close_errors", label: "Storage close errors", group: "Health", sel: "amqp_storage_close_errors_total", render: "count", sev: "bad" },
     { id: "shutdown_incomplete", label: "Incomplete shutdowns", group: "Health", sel: "amqp_shutdown_total{result=\"incomplete\"}", render: "count", sev: "bad" },
@@ -3057,12 +3015,7 @@
           state = ev.value === 1 ? "bad" : "ok";
           text = ev.value === 1 ? "set" : "none";
         } else {
-          /* The WAL full-flush alarm is written for barrier mode, where a
-           * traffic-path full flush must stay 0. Under durability: flush every
-           * confirm is a full drive-cache flush, so the count is expected to
-           * climb and is rendered without an alarm. */
           var sev = t.sev;
-          if (t.id === "wal_full_flush" && DURABILITY === "flush") sev = null;
           state = (sev && ev.value > 0) ? sev : "ok";
           text = renderTile(t.render, ev.value);
         }

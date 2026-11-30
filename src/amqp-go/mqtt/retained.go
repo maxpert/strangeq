@@ -51,6 +51,15 @@ func NewRetainedStore() *RetainedStore {
 	}
 }
 
+// replaceFrom takes ownership of a freshly built store that has never been
+// published to readers. Keep s itself stable for callers holding its pointer.
+func (s *RetainedStore) replaceFrom(next *RetainedStore) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.messages = next.messages
+	s.root = next.root
+}
+
 // Set stores a retained message for topic. Per MQTT §3.3.1.3, setting a retained
 // message with an empty payload deletes any existing retained message for topic.
 func (s *RetainedStore) Set(topic string, msg RetainedMessage) {
@@ -144,6 +153,44 @@ func (s *RetainedStore) Match(filter string, nowUnixNS int64) []RetainedMessage 
 	s.mu.RLock()
 	var out []RetainedMessage
 	s.matchLocked(s.root, levels, 0, nowUnixNS, &out)
+	s.mu.RUnlock()
+
+	slices.SortFunc(out, func(a, b RetainedMessage) int {
+		return cmp.Compare(a.Topic, b.Topic)
+	})
+	return out
+}
+
+// Prefix returns all non-expired retained messages whose topics have the
+// literal prefix, sorted by Topic. As with a root-level "#" subscription,
+// topics whose first level begins with '$' are excluded.
+func (s *RetainedStore) Prefix(prefix string, nowUnixNS int64) []RetainedMessage {
+	levels := strings.Split(prefix, "/")
+
+	s.mu.RLock()
+	node := s.root
+	for depth, level := range levels[:len(levels)-1] {
+		if depth == 0 && strings.HasPrefix(level, "$") {
+			s.mu.RUnlock()
+			return nil
+		}
+		node = node.children[level]
+		if node == nil {
+			s.mu.RUnlock()
+			return nil
+		}
+	}
+
+	last := levels[len(levels)-1]
+	var out []RetainedMessage
+	for level, child := range node.children {
+		if node == s.root && strings.HasPrefix(level, "$") {
+			continue
+		}
+		if strings.HasPrefix(level, last) {
+			s.collectSubtreeLocked(child, nowUnixNS, &out)
+		}
+	}
 	s.mu.RUnlock()
 
 	slices.SortFunc(out, func(a, b RetainedMessage) int {

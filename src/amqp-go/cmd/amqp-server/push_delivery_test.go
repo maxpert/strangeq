@@ -368,7 +368,7 @@ func TestWireSemantics(t *testing.T) {
 				{"connection loss", pushWireConnectionLoss},
 				{"get mixed with push", pushWireGetMixed},
 				{"noAck", pushWireNoAck},
-				{"exclusive refused", pushWireExclusive},
+				{"exclusive lock", pushWireExclusive},
 			}
 			for _, c := range cases {
 				t.Run(c.name, func(t *testing.T) { c.run(t, env) })
@@ -643,10 +643,31 @@ func pushWireNoAck(t *testing.T, env *pushEnv) {
 func pushWireExclusive(t *testing.T, env *pushEnv) {
 	const queue = "push-wire-exclusive"
 	_, conn := pushWireQueue(t, env, queue, 1)
-	// The refusal closes the channel, so this one is not shared with others.
-	ch, err := conn.Channel()
+	owner, err := conn.Channel()
 	require.NoError(t, err)
-	_, err = ch.Consume(queue, "", false, true, false, false, nil)
-	require.Error(t, err, "exclusive consumers stay refused in cluster mode")
-	require.True(t, ch.IsClosed() || conn.IsClosed())
+	deliveries, err := owner.Consume(queue, "exclusive-owner", false, true, false, false, nil)
+	require.NoError(t, err, "the first exclusive consumer acquires the queue lock")
+
+	// Resource-locked closes only the contender's channel. The owner keeps its
+	// delivery and cancelling it releases the replicated session lock.
+	contender, err := conn.Channel()
+	require.NoError(t, err)
+	_, err = contender.Consume(queue, "contender", false, false, false, false, nil)
+	require.Error(t, err)
+	var amqpErr *amqp.Error
+	require.ErrorAs(t, err, &amqpErr)
+	require.Equal(t, 405, amqpErr.Code)
+	require.True(t, contender.IsClosed())
+	require.False(t, conn.IsClosed())
+
+	consRecv(t, deliveries, 1, func(_ int, d amqp.Delivery) {
+		require.Equal(t, 0, consSeq(d))
+		require.NoError(t, d.Ack(false))
+	})
+	require.NoError(t, owner.Cancel("exclusive-owner", false))
+
+	after, err := conn.Channel()
+	require.NoError(t, err)
+	_, err = after.Consume(queue, "after-exclusive", false, false, false, false, nil)
+	require.NoError(t, err, "cancelling the exclusive consumer releases the queue lock")
 }

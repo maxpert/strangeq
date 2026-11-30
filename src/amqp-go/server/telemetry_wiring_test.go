@@ -9,9 +9,9 @@ import (
 	"time"
 
 	"github.com/maxpert/amqp-go/broker"
+	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/metrics"
 	"github.com/maxpert/amqp-go/protocol"
-	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -250,27 +250,19 @@ func TestConnectionsClosedByCause_ForcedShutdown(t *testing.T) {
 // TestDepthGateArmed_CounterAndGauge checks that arming the queue-depth reader gate on a
 // producer-only connection increments the counter and the live gauge reads the gated-connection count.
 func TestDepthGateArmed_CounterAndGauge(t *testing.T) {
-	srv := newTransactionTestServer(t)
+	const queue = "tele-depth-q"
+	broker, srv := depthFixture(t, queue, true)
 	spy := &wireSpy{}
 	srv.MetricsCollector = spy
-	conn, frameCh := newPipeConnWithFrames(t)
-	confirmSetup(t, srv, conn, frameCh, "tele-depth-q")
+	conn, _ := newPipeConnWithFrames(t)
+	publisher := protocol.NewChannel(1, conn)
+	conn.Channels.Store(publisher.ID, publisher)
+	publisher.ConfirmMode.Store(true)
 
-	done := make(chan struct{})
-	go srv.confirmFlusher(conn, done)
-	defer func() { <-done }()
-	defer close(conn.Done)
-
-	deadline := time.After(5 * time.Second)
-	for !conn.DepthBackpressure.Load() {
-		select {
-		case <-deadline:
-			t.Fatal("depth gate never armed")
-		default:
-		}
-		require.NoError(t, srv.processCompleteMessage(conn, 1, makeDurablePendingMessage("", "tele-depth-q", "m")))
-		time.Sleep(time.Millisecond)
+	for range clusterDepthHWMMessages / clusterqueue.MaxPublishBatchMessages {
+		publishBurst(t, srv, broker, conn, publisher.ID, queue, clusterqueue.MaxPublishBatchMessages, "m")
 	}
+	require.True(t, conn.DepthBackpressure.Load())
 
 	assert.GreaterOrEqual(t, spy.depthGateArmed.Load(), int64(1))
 	assert.Equal(t, int64(1), srv.DepthGatedCurrent(), "exactly one connection is gated")
@@ -356,54 +348,6 @@ func TestFanInExtras_ConsumerRemovedDropCounted(t *testing.T) {
 		2*time.Second, time.Millisecond, "forwarding goroutine leaked after the consumers were removed")
 }
 
-// recoveryStages are the DOCUMENTED metric stages. The dead
-// "recovery" arm was dropped from the enum (see recovery_metrics.go): no
-// classified fault ever carried it, so it was a permanently-zero series.
-var recoveryStages = []string{
-	RecoveryStageStorageValidation,
-	RecoveryStageMetadata,
-	RecoveryStageExchange,
-	RecoveryStageQueue,
-	RecoveryStageMessage,
-	RecoveryStageWALScan,
-	RecoveryStagePendingAcks,
-	RecoveryStageOrdinalAllocator,
-}
-
-// TestRecoveryStageEnum_AllDocumentedStagesProduceSeries pins the closed metric
-// enum: every documented recovery stage const must be usable as
-// a label and produce an amqp_recovery_faults_total series, so a stage rename or
-// a stray literal at a recording site is visible here rather than as an
-// unbounded label domain in production.
-func TestRecoveryStageEnum_AllDocumentedStagesProduceSeries(t *testing.T) {
-	reg := prometheus.NewRegistry()
-	c := metrics.NewCollectorWithRegistry(reg, "amqp")
-	for _, st := range recoveryStages {
-		c.RecordRecoveryFault(st, RecoveryOutcomeDegraded)
-	}
-
-	fams, err := reg.Gather()
-	require.NoError(t, err)
-	seen := make(map[string]bool)
-	for _, f := range fams {
-		if f.GetName() != "amqp_recovery_faults_total" {
-			continue
-		}
-		for _, m := range f.GetMetric() {
-			for _, p := range m.GetLabel() {
-				if p.GetName() == "stage" {
-					seen[p.GetValue()] = true
-				}
-			}
-		}
-	}
-	for _, st := range recoveryStages {
-		assert.True(t, seen[st], "stage %q must produce an amqp_recovery_faults_total series", st)
-	}
-	assert.Len(t, seen, len(recoveryStages),
-		"the family must carry exactly the documented stages; a stray literal would add one")
-}
-
 // TestReaderCloseCause_OnceGuardUnderWriteError checks that the reader goroutine's close cause and a
 // concurrent write-error close of the SAME connection produce exactly ONE
 // connections_closed_by_cause_total increment. The reader must go through the
@@ -426,10 +370,6 @@ func TestReaderCloseCause_OnceGuardUnderWriteError(t *testing.T) {
 	assert.Equal(t, int64(0), spy.causeCount(ConnectionCloseWriteError),
 		"the later write-error site must not add a second cause to the same close")
 }
-
-// The production collector must satisfy the recovery sink interface, so a
-// build that drops a method fails here rather than at runtime (a no-op boot).
-var _ RecoveryFaultSink = (*metrics.Collector)(nil)
 
 // The production collector must also satisfy the three live-gauge binders.
 var (

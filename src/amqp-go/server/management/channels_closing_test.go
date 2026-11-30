@@ -181,4 +181,30 @@ func TestChannels_StateClosingOverHTTP(t *testing.T) {
 
 	// Complete the handshake so the channel is torn down cleanly.
 	raw.send(1, 20, 41, []byte{})
+
+	// Frame order on the connection makes this open-ok proof that close-ok was
+	// processed first. The connection remains usable, channel 1 is no longer in
+	// the management registry, and the new channel is running.
+	raw.openChannel(2)
+	rec = e.do(http.MethodGet, "/api/channels", nil, basicAuthHeader())
+	wantStatus(t, rec, http.StatusOK)
+	items = nil
+	if err := json.Unmarshal(rec.Body.Bytes(), &items); err != nil {
+		t.Fatalf("decode /api/channels after close-ok: %v (body=%s)", err, truncate(rec.Body.String()))
+	}
+	var foundTwo bool
+	for _, it := range items {
+		if it["number"] == float64(1) {
+			t.Fatalf("channel 1 is still listed after close-ok: %v", items)
+		}
+		if it["number"] == float64(2) {
+			foundTwo = true
+			if it["state"] != "running" {
+				t.Fatalf("channel 2 state = %v, want running", it["state"])
+			}
+		}
+	}
+	if !foundTwo {
+		t.Fatalf("replacement channel 2 is not listed after close-ok: %v", items)
+	}
 }

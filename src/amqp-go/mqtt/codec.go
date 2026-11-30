@@ -99,7 +99,17 @@ func ReadPacket(r io.Reader, protocolLevel byte, maxPacketSize int) (Packet, err
 	}
 
 	var body []byte
-	if remLen > 0 {
+	if remLen > 0 && remLen <= 4096 {
+		body = make([]byte, remLen)
+		if _, err := io.ReadFull(r, body); err != nil {
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
+	} else if remLen > 0 {
+		// For large frames grow with received bytes instead of allocating the
+		// entire advertised body before the sender transmits any of it.
 		body, err = io.ReadAll(io.LimitReader(r, int64(remLen)))
 		if err != nil {
 			return nil, err
@@ -109,7 +119,7 @@ func ReadPacket(r io.Reader, protocolLevel byte, maxPacketSize int) (Packet, err
 		}
 	}
 
-	return decodeBody(hdr[0], body, protocolLevel)
+	return decodeBody(hdr[0], body, protocolLevel, true)
 }
 
 // DecodePacket decodes a single MQTT control packet from data, returning the packet and total bytes consumed.
@@ -133,7 +143,7 @@ func DecodePacket(data []byte, protocolLevel byte, maxPacketSize int) (Packet, i
 	if len(data) < totalSize {
 		return nil, 0, io.ErrUnexpectedEOF
 	}
-	pkt, err := decodeBody(header, data[1+n:totalSize], protocolLevel)
+	pkt, err := decodeBody(header, data[1+n:totalSize], protocolLevel, false)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -159,6 +169,7 @@ func EncodePacket(pkt Packet, protocolLevel byte) ([]byte, error) {
 	var flags byte
 	var body []byte
 	var err error
+	const maxHeaderSize = 5
 
 	switch p := pkt.(type) {
 	case *ConnectPacket:
@@ -176,7 +187,27 @@ func EncodePacket(pkt Packet, protocolLevel byte) ([]byte, error) {
 		if p.Retain {
 			flags |= 0x01
 		}
-		body, err = encodePublish(p, protocolLevel)
+		// Reserve the largest fixed header so the PUBLISH payload is appended
+		// once and can be returned without copying the complete body again.
+		if len(p.Payload) > MaxRemainingLength {
+			return nil, ErrPacketTooLarge
+		}
+		body, err = encodePublish(make([]byte, maxHeaderSize, maxHeaderSize+len(p.Topic)+len(p.Payload)+5), p, protocolLevel)
+		if err != nil {
+			return nil, err
+		}
+		if len(body)-maxHeaderSize > MaxRemainingLength {
+			return nil, ErrPacketTooLarge
+		}
+		var header [maxHeaderSize]byte
+		header[0] = (pkt.Type() << 4) | flags
+		rawHeader, err := EncodeVarint(header[:1], uint32(len(body)-maxHeaderSize))
+		if err != nil {
+			return nil, err
+		}
+		start := maxHeaderSize - len(rawHeader)
+		copy(body[start:], rawHeader)
+		return body[start:], nil
 	case *PubAckPacket:
 		body, err = encodePubAckLike(p.PacketID, p.ReasonCode, p.Properties, protocolLevel)
 	case *PubRecPacket:
@@ -222,7 +253,7 @@ func EncodePacket(pkt Packet, protocolLevel byte) ([]byte, error) {
 	return out, nil
 }
 
-func decodeBody(header byte, body []byte, protocolLevel byte) (Packet, error) {
+func decodeBody(header byte, body []byte, protocolLevel byte, ownsBody bool) (Packet, error) {
 	pktType := header >> 4
 	flags := header & 0x0F
 
@@ -238,7 +269,7 @@ func decodeBody(header byte, body []byte, protocolLevel byte) (Packet, error) {
 		}
 		return decodeConnAck(body, protocolLevel)
 	case PacketPUBLISH:
-		return decodePublish(flags, body, protocolLevel)
+		return decodePublish(flags, body, protocolLevel, ownsBody)
 	case PacketPUBACK:
 		if flags != 0 {
 			return nil, fmt.Errorf("%w: invalid PUBACK flags 0x%02x", ErrMalformedPacket, flags)
@@ -900,8 +931,7 @@ func decodeConnAck(body []byte, protocolLevel byte) (*ConnAckPacket, error) {
 	return p, nil
 }
 
-func encodePublish(p *PublishPacket, protocolLevel byte) ([]byte, error) {
-	var buf []byte
+func encodePublish(buf []byte, p *PublishPacket, protocolLevel byte) ([]byte, error) {
 	var err error
 	if buf, err = appendString(buf, p.Topic); err != nil {
 		return nil, err
@@ -921,7 +951,7 @@ func encodePublish(p *PublishPacket, protocolLevel byte) ([]byte, error) {
 	return buf, nil
 }
 
-func decodePublish(flags byte, body []byte, protocolLevel byte) (*PublishPacket, error) {
+func decodePublish(flags byte, body []byte, protocolLevel byte, ownsBody bool) (*PublishPacket, error) {
 	qos := (flags >> 1) & 0x03
 	if qos > 2 {
 		return nil, ErrInvalidQoS
@@ -953,7 +983,13 @@ func decodePublish(flags byte, body []byte, protocolLevel byte) (*PublishPacket,
 			return nil, err
 		}
 	}
-	payload := append([]byte(nil), r.b[r.pos:]...)
+	var payload []byte
+	if r.pos < len(body) {
+		payload = body[r.pos:len(body):len(body)]
+		if !ownsBody {
+			payload = bytes.Clone(payload)
+		}
+	}
 	return &PublishPacket{
 		Dup:        dup,
 		QoS:        qos,

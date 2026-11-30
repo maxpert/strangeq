@@ -301,18 +301,15 @@ func TestPublish_DeliveryModePersistsAcrossRestart(t *testing.T) {
 	e1.declareQueue(t, "mgmt-durable-q", queueDeclareRequest{Durable: true})
 	e1.declareDurableExchangeAndBind(t, "mgmt-ex", "mgmt-durable-q", "rk")
 
-	publish := func(e *env, body string, deliveryMode float64) {
+	publish := func(e *env, body string, properties map[string]interface{}) {
 		t.Helper()
 		rec := e.do(http.MethodPost, "/api/exchanges/%2F/mgmt-ex/publish",
-			e.jsonBody(t, publishRequest{
-				RoutingKey: "rk",
-				Payload:    body,
-				Properties: map[string]interface{}{"delivery_mode": deliveryMode},
-			}), basicAuthHeader())
+			e.jsonBody(t, publishRequest{RoutingKey: "rk", Payload: body, Properties: properties}), basicAuthHeader())
 		wantStatus(t, rec, http.StatusOK)
 	}
-	publish(e1, "durable-body", 2)
-	publish(e1, "transient-body", 1)
+	publish(e1, "durable-body", map[string]interface{}{"delivery_mode": 2})
+	publish(e1, "transient-body", map[string]interface{}{"delivery_mode": 1})
+	publish(e1, "no-delivery-mode", nil)
 
 	// Restart over the same storage directory.
 	shutdownMgmtBroker(t, srv1)

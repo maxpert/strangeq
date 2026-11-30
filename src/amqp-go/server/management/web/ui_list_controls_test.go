@@ -207,59 +207,6 @@ func TestUI_BareArrayListsNotPaged(t *testing.T) {
 	})
 }
 
-/* alarm clears into the degraded */
-
-// TestUI_HealthAlarmThenDegraded proves the merged banner is ordering-safe: with
-// a degraded boot AND an active alarm the alarm wins, and when the alarm clears
-// the banner must fall back to the degraded warning. Off the overview screen
-// only refreshHealth drives the banner, so an applyHealth that ignored the
-// degraded state would leave the stale "Alarm active" text forever.
-func TestUI_HealthAlarmThenDegraded(t *testing.T) {
-	stub := newStub()
-	stub.set(func(s *stubAPI) {
-		s.overview["unsafe_recovery"] = map[string]any{"degraded": true, "discarded_artifacts": 5}
-	})
-	srv := appServer(t, stub)
-	ctx, cancel := newTab(t)
-	defer cancel()
-
-	mustDo(t, ctx,
-		onNewDocument(`window.__SQ_CONFIG__ = { refreshInterval: 200, refreshInterval: 200 };`),
-		chromedp.Navigate(srv.URL+"/"),
-		chromedp.WaitVisible(chromedp.CSS("#top-queues tbody tr")),
-	)
-	bannerHas := func(want string) func() bool {
-		return func() bool {
-			txt, err := evalStrOK(ctx, `document.getElementById('alarm-banner').textContent`)
-			return err == nil && strings.Contains(txt, want)
-		}
-	}
-	if !waitFor(t, 5*time.Second, bannerHas("Broker started degraded")) {
-		t.Fatal("degraded banner never rendered")
-	}
-
-	// Leave overview so applyDegraded no longer runs and only refreshHealth
-	// feeds the banner. Navigate within the SPA so the in-memory degraded
-	// state survives.
-	evalStr(t, ctx, `(function(){ window.SQ.navigate('/queues'); return 'ok'; })()`)
-	mustDo(t, ctx, chromedp.WaitVisible(chromedp.CSS("#content tbody tr")))
-	stub.set(func(s *stubAPI) { s.healthStatus = "alarm"; s.healthReason = "memory resource alarm active" })
-	if !waitFor(t, 5*time.Second, bannerHas("Alarm active")) {
-		t.Fatal("banner did not flip to alarm")
-	}
-	if txt, _ := evalStrOK(ctx, `document.getElementById('alarm-banner').textContent`); strings.Contains(txt, "degraded") {
-		t.Fatalf("alarm must take precedence over the degraded warning: %q", txt)
-	}
-	stub.set(func(s *stubAPI) { s.healthStatus = "ok"; s.healthReason = "" })
-	if !waitFor(t, 5*time.Second, bannerHas("Broker started degraded")) {
-		txt, _ := evalStrOK(ctx, `document.getElementById('alarm-banner').textContent`)
-		t.Fatalf("after the alarm cleared the banner stayed %q; it must fall back to the degraded warning", txt)
-	}
-	if txt, _ := evalStrOK(ctx, `document.getElementById('alarm-banner').textContent`); strings.Contains(txt, "Alarm active") {
-		t.Fatalf("the cleared alarm must not linger in the banner: %q", txt)
-	}
-}
-
 /* toolbar handlers pinned */
 
 // TestUI_ToolbarControls pins the Apply submit, the page-size

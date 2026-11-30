@@ -22,9 +22,10 @@ const (
 	journalDirectory             = "raft-journal"
 	journalProvisionedFile       = "journal-provisioned-v1"
 	deadLetterStorageModeSuffix  = "-dead-letter-v2"
-	// formatEpochSuffix ends every storage mode this build writes. Bump it, machineFormat and
-	// peerProtocolBase together on the next format change.
-	formatEpochSuffix = "-format-io8b"
+	// The snapshot representation is unchanged. The new epoch fences
+	// older binaries that cannot replay the added Raft commands.
+	formatEpochSuffix      = "-format-io8c"
+	priorFormatEpochSuffix = "-format-io8b"
 )
 
 // ErrOlderDataDir is returned when a data directory was written by an older storage format.
@@ -53,16 +54,16 @@ func refuseOlderFormat(dir string) error {
 	if err != nil {
 		return err
 	}
-	if !strings.HasSuffix(string(mode), formatEpochSuffix) {
+	if !strings.HasSuffix(string(mode), formatEpochSuffix) && !strings.HasSuffix(string(mode), priorFormatEpochSuffix) {
 		return olderDataDir(dir, fmt.Sprintf("%s = %q", clusterStorageModeFile, mode))
 	}
 	return nil
 }
 
 func olderDataDir(dir, evidence string) error {
-	return fmt.Errorf("%w: %s holds %s; this build reads only storage format %q and does not migrate. "+
+	return fmt.Errorf("%w: %s holds %s; this build accepts storage formats %q and %q. "+
 		"Move the directory aside and start with an empty one, or run the build that wrote it",
-		ErrOlderDataDir, dir, evidence, strings.TrimPrefix(formatEpochSuffix, "-format-"))
+		ErrOlderDataDir, dir, evidence, strings.TrimPrefix(formatEpochSuffix, "-format-"), strings.TrimPrefix(priorFormatEpochSuffix, "-format-"))
 }
 
 type nodeJournalOwner interface {
@@ -149,27 +150,38 @@ func (n *Node) checkStorageModeClaim(mode string) error {
 	if err != nil {
 		return err
 	}
-	if mode != string(prior) {
+	if mode != string(prior) && strings.TrimSuffix(mode, formatEpochSuffix)+priorFormatEpochSuffix != string(prior) {
 		return fmt.Errorf("cluster storage mode %s conflicts with persistent mode %q", mode, prior)
 	}
 	return nil
 }
 
-// Verify the exact current epoch before opening any Raft group. Fresh-format
-// releases reject older settlement semantics instead of upgrading a store.
-func (n *Node) ensureStorageModeEpoch(mode string) error {
-	path := n.path(clusterStorageModeFile)
-	prior, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return n.claimStorageMode(mode)
-	}
+// Establish the mode for a fresh identity or check the existing claim before
+// opening the journal.
+func (n *Node) ensureStorageModeClaim(mode string) error {
+	exists, err := pathExists(n.path(clusterStorageModeFile))
 	if err != nil {
 		return err
 	}
-	if mode != string(prior) {
-		return fmt.Errorf("cluster storage mode %s conflicts with persistent mode %q", mode, prior)
+	if !exists {
+		return n.claimStorageMode(mode)
 	}
-	return nil
+	return n.checkStorageModeClaim(mode)
+}
+
+// Advance the replay fence only after obtaining the journal owner and before
+// opening Raft groups or accepting any commands.
+func (n *Node) upgradeStorageMode() error {
+	path := n.path(clusterStorageModeFile)
+	mode, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	prefix, prior := strings.CutSuffix(string(mode), priorFormatEpochSuffix)
+	if !prior {
+		return nil
+	}
+	return durableFile(path, []byte(prefix+formatEpochSuffix))
 }
 
 func (n *Node) claimStorageMode(mode string) error {
@@ -179,7 +191,7 @@ func (n *Node) claimStorageMode(mode string) error {
 	}
 	// Two initializers may both find the directory empty. Only the first
 	// link publishes the mode. A matching retry may finish provisioning it.
-	if err := n.ensureStorageModeEpoch(mode); err != nil {
+	if err := n.ensureStorageModeClaim(mode); err != nil {
 		return err
 	}
 	return syncStorageDirectory(n.cfg.Directory)

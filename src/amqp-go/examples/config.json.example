@@ -8,8 +8,7 @@
   },
   "storage": {
     "path": "./data",
-    "durability": "barrier",
-    "crccheck": true
+    "durability": "barrier"
   },
   "security": {
     "tlsenabled": false,
@@ -38,16 +37,7 @@
     "cleanupintervalms": 300000
   },
   "engine": {
-    "maxqueuebacklog": 52428,
-    "walbatchsize": 1000,
-    "walfilesize": 536870912,
-    "walchannelbuffer": 10000,
-    "segmentsize": 67108864,
-    "segmentcheckpointintervalms": 300000,
-    "compactionthreshold": 0.5,
-    "compactionintervalms": 1800000,
     "consumerselecttimeoutms": 1,
-    "consumermaxbatchsize": 100,
-    "walcleanupcheckintervalms": 1000
+    "consumermaxbatchsize": 100
   }
 }

@@ -887,12 +887,16 @@ func (m *pmodel) sendQos(c *pchan, p uint16) {
 func (m *pmodel) setQos(p uint16) {
 	c := m.cur
 	before := m.qosOK
-	m.sendQos(c, p)
-	m.mustUntil(5*time.Second, "I6", "basic.qos-ok", func() bool { return m.qosOK > before })
-	c.prefetch = p
+	// The server can apply an increased window and emit newly admitted
+	// deliveries before the client reader observes the following qos-ok. Widen
+	// the model's safety bound before sending, but do not commit the client's
+	// requested prefetch until that reply is observed below.
 	if m.live != nil && p > m.live.maxPrefetch {
 		m.live.maxPrefetch = p
 	}
+	m.sendQos(c, p)
+	m.mustUntil(5*time.Second, "I6", "basic.qos-ok", func() bool { return m.qosOK > before })
+	c.prefetch = p
 }
 
 // barrier is a round trip through the frame processor: when it returns, every

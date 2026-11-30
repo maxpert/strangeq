@@ -507,7 +507,10 @@ func TestUI_BrowserTabSetupIsBounded(t *testing.T) {
 
 		bound := browserDeadline(t)
 		start := time.Now()
-		ctx, cancel, err := boundedTab(t, cancelled)
+		// Pass the computed bound through directly. Calling boundedTab here would
+		// resolve the shrinking go-test budget a second time, producing a
+		// nanosecond-different diagnostic under load.
+		ctx, cancel, err := boundedTabWithin(t, cancelled, bound)
 		elapsed := time.Since(start)
 		defer cancel()
 

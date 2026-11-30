@@ -83,8 +83,8 @@ func TestTx_Commit_AckAppliedOnce(t *testing.T) {
 	// Exactly once: inflight is 0 (not negative / not re-settled).
 	cb := srv.Broker.(*ClusterBroker)
 	counts := cb.QueueMessageCounts("tx-ack-once")
-	assert.Equal(t, uint64(0), counts.Ready)
-	assert.Equal(t, uint64(0), counts.Unacked, "the delivery settled exactly once")
+	assert.Equal(t, int64(0), counts.Ready)
+	assert.Equal(t, int64(0), counts.Unacked, "the delivery settled exactly once")
 }
 
 // TestTx_DuplicateAckInSameTx_SecondUnknown checks that, of two acks of the same tag in ONE tx, the
@@ -333,8 +333,8 @@ func TestTx_CumulativeNack_Rollback_RestoresAllTags(t *testing.T) {
 	cb := srv.Broker.(*ClusterBroker)
 	for _, q := range []string{"cnA", "cnB", "cnC"} {
 		counts := cb.QueueMessageCounts(q)
-		assert.Equal(t, uint64(0), counts.Ready, "%s: requeue never ran", q)
-		assert.Equal(t, uint64(1), counts.Unacked, "%s: deliveries still tracked", q)
+		assert.Equal(t, int64(0), counts.Ready, "%s: requeue never ran", q)
+		assert.Equal(t, int64(1), counts.Unacked, "%s: deliveries still tracked", q)
 	}
 }
 

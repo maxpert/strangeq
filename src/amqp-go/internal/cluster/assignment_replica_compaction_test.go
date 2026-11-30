@@ -123,7 +123,7 @@ func checkAssignmentReplicaRetry(t *testing.T, localMismatch bool) {
 	config := clusterwire.Config{
 		ClusterID: "assignment-replica-bodies-compaction", Listen: "127.0.0.1:0", Timeout: requestTimeout,
 		Token: base64.RawURLEncoding.EncodeToString(make([]byte, 32)), AllowInsecure: true,
-		ProtocolVersion: assignmentPeerProtocol,
+		ProtocolVersion: clusterwire.ProtocolVersionAssignments,
 	}
 
 	var calls atomic.Uint32

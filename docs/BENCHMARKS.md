@@ -1,5 +1,8 @@
 # Benchmarks
 
+For MQTT, see [MQTT 5 head-to-head](#mqtt-5-head-to-head). The opening
+sections describe the AMQP comparison.
+
 StrangeQ and RabbitMQ 4.4.0 ran the same workloads on the same laptop, with the same
 client and the same settings. Every run ended with 0 lost and 0 unconfirmed messages.
 The dead-lettering run also checked that every confirmed message reached a dead-letter
@@ -253,3 +256,41 @@ confirms/s row and `-v f=dlq:` for the dead-letter queue deliveries row.
 
 For peak RSS, sample the broker process once a second during the run, for example with
 `ps -o rss= -p PID`.
+
+
+## MQTT 5 head-to-head
+
+StrangeQ and RabbitMQ 4.4.0 ran on the same Apple Silicon host in isolated ARM64
+Linux containers, with four CPUs and a 2 GiB memory limit per broker. Each
+profile ran once per broker using eMQTT-Bench 0.6.4, with 1 KiB messages, one
+subscriber, 2 seconds of warmup, and an 8-second sample. StrangeQ used its
+default `barrier` durability. RabbitMQ used its default MQTT persistent queue
+type and an absolute memory alarm of 1228 MiB. The MQTT bridge and TLS were
+disabled for these measurements.
+
+| Delivery profile | Offered msg/s | StrangeQ received msg/s | RabbitMQ received msg/s | Peak sampled RSS StrangeQ / RabbitMQ (MiB) |
+|---|---:|---:|---:|---:|
+| TCP, clean QoS 0 | 32,000 | 32,051 | 32,001 | 73 / 235 |
+| WebSocket, clean QoS 0 | 32,000 | 31,889 | 32,009 | 71 / 273 |
+| TCP, clean QoS 1 | 32,000 | 32,004 | 14,330 | 73 / 315 |
+| WebSocket, clean QoS 1 | 32,000 | 31,871 | 13,436 | 71 / 308 |
+| TCP, persistent QoS 1 | 4,000 | 1,488 | 3,998 | 72 / 202 |
+| WebSocket, persistent QoS 1 | 4,000 | 1,786 | 4,001 | 85 / 200 |
+
+Clean sessions used 32 publishers and zero session expiry. Persistent runs
+used four publishers and a 60-second subscriber session expiry. Each
+publisher offered one message per millisecond. The QoS 0 rows show delivery
+at the offered rate. The persistent QoS 1 p99 histogram bucket ended at
+50 ms for StrangeQ on both transports, versus 1 ms over TCP and 5 ms over
+WebSockets for RabbitMQ. RSS came from the broker process's `VmRSS` at one-second
+intervals.
+
+In two forced-process-stop probes, both brokers recovered all 100
+publisher-acknowledged messages sent while the subscriber was offline and
+all eight sent to an online subscriber that withheld acknowledgments. Each
+broker replayed every expected payload once in these probes.
+
+[Benchmark guide](../src/amqp-go/benchmark/MQTT.md#rabbitmq-head-to-head) ·
+[Clean-session samples](benchmarks/mqtt-2026-11-30/live.jsonl) ·
+[Persistent-session samples](benchmarks/mqtt-2026-11-30/persistent.jsonl) ·
+[Crash and retained-message samples](benchmarks/mqtt-2026-11-30/recovery.jsonl)

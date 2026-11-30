@@ -222,10 +222,18 @@ Keys you leave out keep their defaults, so a short file like this is valid.
 
 ## MQTT over WebSockets and HTTP/SSE
 
-Enable the embedded MQTT broker and its dedicated WebSocket + HTTP/SSE data-plane
-listener (zero admin routes) in `config.yaml`:
+See the [MQTT support matrix](docs/MQTT.md#support-matrix) for protocol versions,
+QoS, and persistent-session behavior.
+
+Create an administrator in a [bootstrap auth file](docs/AUTHORIZATION.md#auth-file-format),
+then enable MQTT and management for provisioning in `config.yaml`.
 
 ```yaml
+security:
+  authentication_enabled: true
+  authentication_file_path: ./auth.json
+management:
+  enabled: true
 mqtt:
   enabled: true
   address: "127.0.0.1:1883"
@@ -233,24 +241,50 @@ mqtt:
   ws_address: "127.0.0.1:8083"
 ```
 
-WebSocket MQTT clients connect to `ws://127.0.0.1:8083/mqtt` or `/ws`. For HTTP
-publish, retained inspection, and Server-Sent Events:
+Start the broker with this configuration and provision a device user using the
+management listener. Replace `device-secret` with a password for this user.
+
+```bash
+curl -u admin -X PUT http://127.0.0.1:15672/api/strangeq/auth/users/device \
+  -H 'Content-Type: application/json' \
+  -d '{"password":"device-secret","topic_acls":[{"action":"all","permission":"allow","topic":"sensors/#"}]}'
+```
+
+WebSocket clients connect to `ws://127.0.0.1:8083/mqtt` or `/ws` and send their
+credentials in the MQTT CONNECT packet. HTTP publish, retained inspection, and
+Server-Sent Events use HTTP Basic or a Bearer API key.
 
 ```bash
 # Subscribe to matching topics over SSE (run in a separate terminal)
-curl -N "http://127.0.0.1:8083/subscribe?filter=sensors/%2B/temp"
+curl -u device -N "http://127.0.0.1:8083/subscribe?filter=sensors/%2B/temp"
 
 # Publish a retained message
-curl -X POST http://127.0.0.1:8083/publish \
+curl -u device -X POST http://127.0.0.1:8083/publish \
   -H 'Content-Type: application/json' \
   -d '{"topic":"sensors/kitchen/temp","payload":"21.5","qos":1,"retain":true}'
 
 # List retained messages (optional ?prefix=...)
-curl "http://127.0.0.1:8083/retained?prefix=sensors/"
+curl -u device "http://127.0.0.1:8083/retained?prefix=sensors/"
 ```
 
-When broker authentication is enabled, pass `-u user:pass` (HTTP Basic) or
-`-H "Authorization: Bearer <api-key>"`.
+### AMQP–MQTT bridge
+
+Set `mqtt.bridge_enabled: true` on brokers that accept MQTT publishes for the
+bridge. The broker creates two durable AMQP topic exchanges in `/`.
+
+| Exchange | How to use it |
+|---|---|
+| `mqtt.ingress` | Publish over AMQP using a key such as `sensors.kitchen.temp`. Matching MQTT subscribers receive it as `sensors/kitchen/temp`. |
+| `mqtt.egress` | Bind an AMQP queue using a key such as `sensors.*.temp` to receive MQTT publications from a bridge-enabled broker. |
+
+AMQP publishers need write permission on `mqtt.ingress`. MQTT subscribers need
+their usual topic ACLs. AMQP consumers need the permissions to bind and read
+their egress queue. Ingress accepts optional `x-mqtt-qos` (an integer from 0 to 2)
+and `x-mqtt-retain` (a boolean) headers. The defaults are QoS 0 and retain off.
+
+The bridge maps MQTT `/` separators to AMQP `.` separators. MQTT topics with
+literal dots or routing keys longer than 255 bytes stay on MQTT. Ingress traffic
+flows only toward MQTT. Egress copies originate from MQTT publishers.
 
 ## Production deployment
 

@@ -86,11 +86,10 @@ credentials from client examples for this account.
 The example grants full access to `/`. For application accounts, use only the
 permissions they need. See [Authorization](../../docs/AUTHORIZATION.md).
 
-The broker reads `auth.json` on startup and re-reads it on `systemctl reload`
-(SIGHUP). Existing AMQP connections keep their user snapshot. Reconnect clients
-when changing their permissions. Other settings require a restart, with one
-exception: a broker started with `cluster.local: true` also applies new peer
-settings on SIGHUP. See [Clustering](../../docs/CLUSTERING.md).
+The broker imports `auth.json` when the Raft auth store is empty. Use the
+[management auth API](../../docs/MANAGEMENT.md#users-and-permissions) for later
+user or permission changes. A local broker can activate new peer settings on
+SIGHUP. See [Clustering](../../docs/CLUSTERING.md).
 
 ### 5. Install Service File
 
@@ -129,12 +128,11 @@ sudo systemctl stop amqp-server
 # Restart
 sudo systemctl restart amqp-server
 
-# Re-read the auth file (users/permissions). Other settings need a restart.
+# Activate configured peer transport on a running local broker.
 sudo systemctl reload amqp-server
 ```
 
-`reload` sends SIGHUP. The broker reloads `/etc/amqp/auth.json` when the
-configured authenticator supports it and never exits on SIGHUP.
+`reload` sends SIGHUP. Use it for live peer activation while the broker stays online.
 
 ### Check Status
 

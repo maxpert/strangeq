@@ -475,7 +475,7 @@ func (c *deadlineRecordingConn) SetReadDeadline(t time.Time) error {
 // computed AFTER the Reserve returns (no stale deadline counts the wait).
 func TestLease_DeadlineAfterWait(t *testing.T) {
 	srv := newTransactionTestServer(t)
-	srv.Config.Network.PublishInflightBudgetBytes = 1400
+	srv.limiter = NewPublishLimiter(1400)
 	rec := &eventRecorder{}
 	srv.limiterStepHook = func(step string) { rec.add(step) }
 
@@ -489,7 +489,9 @@ func TestLease_DeadlineAfterWait(t *testing.T) {
 	go srv.readFrames(rt, done)
 
 	// First publish: lease 1384 of G=1400 granted immediately.
+	firstDone := make(chan struct{})
 	go func() {
+		defer close(firstDone)
 		w := func(f *protocol.Frame) { _ = protocol.WriteFrame(clientConn, f) }
 		pm := &protocol.BasicPublishMethod{Exchange: "", RoutingKey: "q"}
 		data, _ := pm.Serialize()
@@ -501,6 +503,15 @@ func TestLease_DeadlineAfterWait(t *testing.T) {
 	}()
 
 	require.Eventually(t, func() bool { return leaseUsed(srv) == 1384 }, 30*time.Second, time.Millisecond)
+	// net.Pipe permits concurrent writers, but AMQP content frames may not be
+	// interleaved. Wait until the first body has been consumed before starting
+	// the second publish, so this fixture exercises the lease waiter rather than
+	// the protocol-error path for a displaced pending message.
+	select {
+	case <-firstDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out writing first publish")
+	}
 
 	// Second publish: header's Reserve blocks. The client writes from a
 	// goroutine because net.Pipe is synchronous.

@@ -50,6 +50,5 @@ coverage.out
 cover.html
 test-data/
 
-# Perf-gate scratch output (bench-gate/bench-baseline-refresh intermediate
-# results; only testdata/bench-baseline.txt is committed; see Makefile).
+# Local benchmark baselines, results, and scratch output.
 /build/

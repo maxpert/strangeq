@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
+	"github.com/maxpert/amqp-go/internal/clusterwire"
 )
 
 // The journal quota bounds how many bytes the Raft journal may retain on disk.
@@ -36,6 +37,8 @@ type ClusterConfig struct {
 	PeerKeyFile                             string   `json:"peer_key_file"`
 	PeerCAFile                              string   `json:"peer_ca_file"`
 	AllowLoopbackPlaintext                  bool     `json:"allow_loopback_plaintext"`
+	MinPeerProtocolVersion                  uint8    `json:"min_peer_protocol_version"`
+	MaxPeerProtocolVersion                  uint8    `json:"max_peer_protocol_version"`
 	ExperimentalRaftRangeSync               bool     `json:"experimental_raft_range_sync"`
 	ExperimentalAckAndClaim                 bool     `json:"experimental_ack_and_claim"`
 	ExperimentalAssignments                 bool     `json:"experimental_assignments"`
@@ -43,6 +46,23 @@ type ClusterConfig struct {
 	ExperimentalRaftJournalDualStream       bool     `json:"experimental_raft_journal_dual_stream"`
 	ExperimentalJournalBodyCompression      bool     `json:"experimental_journal_body_compression"`
 	ExperimentalJournalSmallBodyCompression bool     `json:"experimental_journal_small_body_compression"`
+}
+
+func (c ClusterConfig) peerProtocolVersion() uint8 {
+	version := uint8(clusterwire.ProtocolVersionBase)
+	if c.ExperimentalAckAndClaim {
+		version = clusterwire.ProtocolVersionAckAndClaim
+	}
+	if c.ExperimentalAssignments {
+		version = clusterwire.ProtocolVersionAssignments
+	}
+	if c.ExperimentalJournalBodyCompression {
+		version = clusterwire.ProtocolVersionCompressedBodies
+	}
+	if c.ExperimentalJournalSmallBodyCompression {
+		version = clusterwire.ProtocolVersionSmallCompressedBodies
+	}
+	return version
 }
 
 // MultiNode reports whether this configuration joins a multi-node cluster
@@ -81,6 +101,9 @@ func (c *AMQPConfig) validateClusterMessageSize() error {
 
 func (c *AMQPConfig) validateCluster() error {
 	cfg := c.Cluster
+	if err := clusterwire.ValidateRaftProtocolBounds(cfg.peerProtocolVersion(), cfg.MinPeerProtocolVersion, cfg.MaxPeerProtocolVersion); err != nil {
+		return fmt.Errorf("cluster peer protocol bounds: %w", err)
+	}
 	if err := cfg.validateJournalQuota(); err != nil {
 		return err
 	}
