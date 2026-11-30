@@ -505,6 +505,11 @@ The staged build reached the 4,000 msg/s offered rate over TCP and delivered
 rate to differ slightly from the configured offer.
 [Staged-build synchronous samples](benchmarks/mqtt-2026-11-30/persistent-synchronous-staged.jsonl).
 
+With the JSON codec change, the four synchronous publishers delivered
+3,958 msg/s over TCP and 3,539 msg/s over WebSocket in a separate
+10-second comparison. RabbitMQ Classic delivered 4,000 msg/s over both.
+[JSON codec synchronous samples](benchmarks/mqtt-2026-11-30/persistent-json-codec-synchronous.jsonl).
+
 A repeat process-kill probe recovered 100 accepted offline payloads and
 eight online payloads awaiting subscriber acknowledgments on both brokers.
 StrangeQ replayed the eight online messages with their original packet IDs
@@ -513,6 +518,9 @@ The compact-record build also recovered all 100 offline messages and all
 eight unacknowledged online messages with their original packet IDs.
 [Process-kill samples](benchmarks/mqtt-2026-11-30/recovery-repeat.jsonl) ·
 [Compact-record recovery samples](benchmarks/mqtt-2026-11-30/persistent-pipelined-compact-recovery.jsonl).
+The JSON codec build repeated the same recovery result with all eight
+original packet IDs and `DUP=1`.
+[JSON codec recovery samples](benchmarks/mqtt-2026-11-30/persistent-json-codec-recovery.jsonl).
 
 #### Three-voter StrangeQ check
 
