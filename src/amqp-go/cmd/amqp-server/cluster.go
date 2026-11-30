@@ -20,89 +20,55 @@ import (
 	"go.uber.org/zap"
 )
 
-// applyUnifiedEngineDefault selects the unified Raft journal engine
-// (cluster.local: true) by default when amqp-server starts without explicit
-// cluster configuration on a fresh data directory (non-existent or empty) or an
-// existing unified-local data directory (containing only cluster/).
-//
-// Existing legacy standalone data directories (containing wal/, metadata/,
-// segments/, etc. without cluster/) are preserved on the legacy engine so
-// existing installations continue to boot without data loss. A directory that
-// mixes cluster/ with legacy or unknown entries is rejected.
-func applyUnifiedEngineDefault(cfg *config.AMQPConfig, initializeCluster bool) (bool, error) {
-	if cfg.Cluster.Enabled() || initializeCluster || cfg.Storage.UnsafeRecovery {
-		return false, nil
-	}
-	entries, err := os.ReadDir(cfg.Storage.Path)
+// rejectLegacyStorageDir fails closed when storage.path contains legacy
+// standalone WAL/metadata/segments data or any non-cluster entry.
+func rejectLegacyStorageDir(storagePath string) error {
+	entries, err := os.ReadDir(storagePath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			cfg.Cluster.Local = true
-			if err := cfg.Validate(); err != nil {
-				cfg.Cluster.Local = false
-				return false, err
-			}
-			return true, nil
+			return nil
 		}
-		return false, err
+		return err
 	}
-	var hasCluster, hasOther bool
 	for _, entry := range entries {
-		if entry.Name() == "cluster" && entry.IsDir() {
-			hasCluster = true
-		} else {
-			hasOther = true
+		name := entry.Name()
+		if name == "cluster" && entry.IsDir() {
+			continue
+		}
+		switch name {
+		case "wal", "metadata", "segments":
+			return fmt.Errorf("storage path %q contains legacy %s data; legacy WAL storage has been retired — start with a fresh storage.path for the unified Raft engine", storagePath, name)
+		default:
+			return fmt.Errorf("storage path %q contains unknown or legacy entry %q; expected only cluster/ for the unified Raft engine", storagePath, name)
 		}
 	}
-	if hasCluster && hasOther {
-		return false, errors.New("storage root contains both cluster and legacy data")
-	}
-	if hasOther {
-		return false, nil
-	}
-	cfg.Cluster.Local = true
-	if err := cfg.Validate(); err != nil {
-		cfg.Cluster.Local = false
-		return false, err
-	}
-	return true, nil
+	return nil
 }
 
 func openCluster(cfg *config.AMQPConfig, bootstrap bool) (*cluster.Node, error) {
 	c := cfg.Cluster
-	if !c.Enabled() {
-		if _, err := os.Stat(filepath.Join(cfg.Storage.Path, "cluster")); err == nil {
-			return nil, errors.New("persistent cluster storage requires its matching cluster configuration")
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
-		if bootstrap {
-			return nil, errors.New("--initialize-cluster requires cluster configuration")
-		}
-		return nil, nil
-	}
 	// The journal syncs while opening, recovering or initializing, so the level
 	// must be set before any of them.
 	clusterraft.SetFullFlushSync(cfg.Durability() == interfaces.DurabilityFlush)
-	if c.Local && bootstrap {
-		return nil, errors.New("local storage initializes when the broker opens")
-	}
-	if c.Local {
-		entries, err := os.ReadDir(cfg.Storage.Path)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if !c.MultiNode() {
+		if bootstrap {
+			return nil, errors.New("--initialize-cluster requires multi-node cluster configuration (cluster.id); local storage initializes when the broker opens")
+		}
+		if err := rejectLegacyStorageDir(cfg.Storage.Path); err != nil {
 			return nil, err
 		}
-		for _, entry := range entries {
-			if entry.Name() != "cluster" || !entry.IsDir() {
-				return nil, errors.New("local storage root contains unknown or legacy data")
-			}
+		options, err := clusterOptions(cfg)
+		if err != nil {
+			return nil, err
 		}
+		return cluster.OpenLocal(options)
+	}
+	if err := rejectLegacyStorageDir(cfg.Storage.Path); err != nil {
+		return nil, err
 	}
 	options, err := clusterOptions(cfg)
 	if err != nil {
 		return nil, err
-	}
-	if c.Local {
-		return cluster.OpenLocal(options)
 	}
 	if bootstrap {
 		return nil, cluster.Initialize(options)
@@ -190,7 +156,7 @@ func loadPeerTLS(c config.ClusterConfig) (*tls.Config, error) {
 // reloadClusterPeers reads only peer settings; the running AMQP gateway and
 // immutable local identity stay attached to the original node.
 func reloadClusterPeers(node *cluster.Node, startup *config.AMQPConfig, configPath string, originalDirectory ...string) error {
-	if node == nil || !startup.Cluster.Local {
+	if node == nil || startup.Cluster.MultiNode() {
 		return nil
 	}
 	cfg, _, err := config.LoadConfig(configPath)

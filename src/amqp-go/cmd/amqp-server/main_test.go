@@ -189,24 +189,24 @@ func TestFlagSet_HasDocumentedFlags(t *testing.T) {
 	fs, _ := newFlagSet()
 	for _, name := range []string{
 		"config", "version", "generate-config", "tls", "tls-cert", "tls-key",
-		"tls-ca", "unsafe-recovery", "enable-telemetry", "telemetry-port",
+		"tls-ca", "enable-telemetry", "telemetry-port",
 		"telemetry-address", "enable-pprof", "healthcheck",
 	} {
 		assert.NotNil(t, fs.Lookup(name), "missing flag --%s", name)
 	}
+	assert.Nil(t, fs.Lookup("unsafe-recovery"), "--unsafe-recovery must be removed")
 }
 
-func TestApplyFlagOverrides_TLSAndRecovery(t *testing.T) {
+func TestApplyFlagOverrides_TLSAndTelemetry(t *testing.T) {
 	cfg := config.DefaultConfig()
 	fs, _ := newFlagSet()
 	require.NoError(t, fs.Parse([]string{
 		"--tls", "--tls-cert", "c.pem", "--tls-key", "k.pem", "--tls-ca", "ca.pem",
-		"--unsafe-recovery", "--telemetry-address", "0.0.0.0", "--enable-pprof",
+		"--telemetry-address", "0.0.0.0", "--enable-pprof",
 	}))
 	require.NoError(t, applyFlagOverrides(cfg, fs))
 	assert.True(t, cfg.Security.TLSEnabled)
 	assert.Equal(t, "c.pem", cfg.Security.TLSCertFile)
-	assert.True(t, cfg.Storage.UnsafeRecovery)
 	assert.Equal(t, "0.0.0.0", cfg.Telemetry.Address)
 	assert.True(t, cfg.Telemetry.PprofEnabled)
 }

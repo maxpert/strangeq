@@ -120,14 +120,20 @@ func checkLocalAMQPPromotion(t *testing.T, mode string) {
 	waitClusterQueueDepth(t, &nodes[1], queue, 0, 0)
 }
 
-func TestLocalStorageCannotFallBackToLegacyStartup(t *testing.T) {
+func TestLocalStorageReopensWithDefaultUnifiedConfig(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Storage.Path = t.TempDir()
 	cfg.Cluster = config.ClusterConfig{Local: true, Shards: 1}
 	node, err := openCluster(cfg, false)
 	require.NoError(t, err)
+	lineage1, nodeID1 := node.Identity()
 	require.NoError(t, node.Close())
+
 	cfg.Cluster = config.ClusterConfig{}
-	_, err = openCluster(cfg, false)
-	require.ErrorContains(t, err, "persistent cluster storage requires")
+	reopened, err := openCluster(cfg, false)
+	require.NoError(t, err)
+	defer func() { _ = reopened.Close() }()
+	lineage2, nodeID2 := reopened.Identity()
+	require.Equal(t, lineage1, lineage2)
+	require.Equal(t, nodeID1, nodeID2)
 }

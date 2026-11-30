@@ -208,25 +208,18 @@ func applyAddressPortReconciliation(cfg *AMQPConfig, k *koanf.Koanf) error {
 }
 
 // legacyDurabilityMigration is the boot-time migration message for the retired
-// storage.fsync / storage.crash_model keys. The first line names the retired
-// key that was seen; the table maps both onto the single storage.durability
-// option. Kept as one string so file and env rejections read identically.
+// storage.fsync / storage.crash_model keys. Kept as one string so file and env
+// rejections read identically.
 const legacyDurabilityMigration = `%s is no longer supported; use storage.durability instead:
-  fsync: false                           -> durability: none
-  fsync: true                            -> durability: barrier   (default)
-  fsync: true + crash_model: force_flush -> durability: flush`
+  durability: process  (single-node local mode only; survives broker crash while OS stays up)
+  durability: barrier  (default; survives process and OS crash)
+  durability: flush    (full drive-cache flush; also survives power loss)`
 
-// legacyDurabilityError returns a hard boot-time error when a retired
-// durability key is present among the unbound keys, or nil when none is. The
+// legacyDurabilityError returns a hard boot-time error when a retired storage
+// or durability key is present among the unbound keys, or nil when none is. The
 // keys are matched on their NORMALIZED dotted path (see normalizeKey), so both
-// crash_model and crashmodel match; the environment variables
-// AMQP_STORAGE_FSYNC and AMQP_STORAGE_CRASH_MODEL flow through envTransform
-// onto the same paths and are covered by the one check.
-//
-// This MUST be an error rather than the generic unknown-key warning: ignoring
-// crash_model: force_flush silently downgrades durability (power loss ->
-// barrier) and ignoring fsync: false silently changes throughput, so the
-// legacy keys must never fall through to the warning.
+// crash_model and crashmodel match; environment variables flow through
+// envTransform onto the same paths and are covered by the one check.
 func legacyDurabilityError(unused []string) error {
 	for _, key := range unused {
 		switch strings.ToLower(key) {
@@ -234,56 +227,64 @@ func legacyDurabilityError(unused []string) error {
 			return fmt.Errorf(legacyDurabilityMigration, "storage.fsync")
 		case "storage.crashmodel":
 			return fmt.Errorf(legacyDurabilityMigration, "storage.crash_model")
+		case "storage.crccheck":
+			return fmt.Errorf("storage.crccheck is no longer supported; the unified Raft journal always verifies record integrity")
+		case "storage.messagettl":
+			return fmt.Errorf("storage.messagettl is no longer supported; configure per-queue x-message-ttl or per-message expiration instead")
+		case "storage.unsaferecovery":
+			return fmt.Errorf("storage.unsaferecovery is no longer supported; legacy WAL unsafe recovery has been removed")
 		}
 	}
 	return nil
 }
 
-// legacyEngineKeyMigration is the boot-time migration message for the retired
-// engine.ringbuffersize / engine.spillthresholdpercent /
-// engine.depthhighwmoverride / engine.depthhighwm keys. The first line names the
-// retired key that was seen; the table maps all of them onto the single
-// engine.maxqueuebacklog option. engine.depthhighwm was the short-lived earlier
-// name of that option and is rejected too, rather than being silently dropped to
-// the default. Kept as one string so file and env rejections read identically.
-const legacyEngineKeyMigration = `%s is no longer supported; use engine.maxqueuebacklog instead:
-  ringbuffersize: N + spillthresholdpercent: P -> maxqueuebacklog: N*P/100
-  depthhighwmoverride: N                        -> maxqueuebacklog: N
-  depthhighwm: N                                -> maxqueuebacklog: N`
+// legacyEngineKeyMigration is the boot-time migration message for retired
+// standalone WAL/segment/hot-cache/backlog engine keys.
+const legacyEngineKeyMigration = `%s is no longer supported; legacy standalone WAL/segment/hot-cache engine options have been removed in the unified Raft engine (only engine.consumerselecttimeoutms and engine.consumermaxbatchsize remain)`
 
-// legacyEngineKeyError returns a hard boot-time error when a retired engine
-// depth key is present among the unbound keys, or nil when none is. The keys are
-// matched on their NORMALIZED dotted path (see normalizeKey), so both
-// ring_buffer_size and ringbuffersize match; the environment variables
-// AMQP_ENGINE_RINGBUFFERSIZE, AMQP_ENGINE_SPILLTHRESHOLDPERCENT,
-// AMQP_ENGINE_DEPTHHIGHWMOVERRIDE and AMQP_ENGINE_DEPTHHIGHWM flow through
-// envTransform onto the same paths and are covered by the one check.
-//
-// This MUST be an error rather than the generic unknown-key warning: ignoring
-// ringbuffersize/spillthresholdpercent silently changes the per-queue publisher
-// backpressure depth, ignoring depthhighwmoverride changes where the producer
-// parks, and ignoring depthhighwm quietly drops the publisher's chosen backlog
-// to the default, so the retired keys must be migrated, not dropped.
+// legacyEngineKeyError returns a hard boot-time error when a retired legacy
+// engine key is present among the unbound keys, or nil when none is. Keys are
+// matched on their NORMALIZED dotted path (see normalizeKey), so both snake_case
+// and concatenated spellings (and AMQP_ENGINE_* env vars) match.
 func legacyEngineKeyError(unused []string) error {
 	for _, key := range unused {
 		switch strings.ToLower(key) {
-		case "engine.ringbuffersize":
-			return fmt.Errorf(legacyEngineKeyMigration, "engine.ringbuffersize")
-		case "engine.spillthresholdpercent":
-			return fmt.Errorf(legacyEngineKeyMigration, "engine.spillthresholdpercent")
-		case "engine.depthhighwmoverride":
-			return fmt.Errorf(legacyEngineKeyMigration, "engine.depthhighwmoverride")
-		case "engine.depthhighwm":
-			return fmt.Errorf(legacyEngineKeyMigration, "engine.depthhighwm")
+		case "engine.ringbuffersize",
+			"engine.spillthresholdpercent",
+			"engine.depthhighwmoverride",
+			"engine.depthhighwm",
+			"engine.maxqueuebacklog",
+			"engine.hotcachequeuebytes",
+			"engine.hotcacheglobalbytes",
+			"engine.walbatchsize",
+			"engine.walbatchtimeoutms",
+			"engine.walfilesize",
+			"engine.walchannelbuffer",
+			"engine.walcrcdisabled",
+			"engine.walsyncdisabled",
+			"engine.crashmodel",
+			"engine.walcrashmodel",
+			"engine.durability",
+			"engine.waldurability",
+			"engine.unsaferecovery",
+			"engine.sharedbodythreshold",
+			"engine.sharedbodymaxpinagems",
+			"engine.walcleanupcheckintervalms",
+			"engine.segmentsize",
+			"engine.segmentcheckpointintervalms",
+			"engine.compactionthreshold",
+			"engine.compactionintervalms",
+			"engine.unlimitedprefetchcap":
+			return fmt.Errorf(legacyEngineKeyMigration, strings.ToLower(key))
 		}
 	}
 	return nil
 }
 
 // decodeInto decodes k onto cfg and records keys that matched no field. A
-// retired durability key or engine depth key in the unbound set is a hard error
-// (see legacyDurabilityError / legacyEngineKeyError) and is checked BEFORE the
-// unknown-key fallthrough so it can never be silently warned and ignored.
+// retired durability/storage key, durability: none, or retired legacy engine
+// key is a hard error and is checked BEFORE the unknown-key fallthrough so it
+// can never be silently warned and ignored.
 func decodeInto(k *koanf.Koanf, cfg *AMQPConfig, report *LoadReport) error {
 	var md mapstructure.Metadata
 	err := k.UnmarshalWithConf("", cfg, koanf.UnmarshalConf{DecoderConfig: &mapstructure.DecoderConfig{
@@ -300,6 +301,9 @@ func decodeInto(k *koanf.Koanf, cfg *AMQPConfig, report *LoadReport) error {
 	}
 	if err := legacyDurabilityError(md.Unused); err != nil {
 		return err
+	}
+	if cfg.Storage.Durability == "none" {
+		return fmt.Errorf(`storage.durability "none" is no longer supported; use "process" (single-node local mode), "barrier" (default), or "flush"`)
 	}
 	if err := legacyEngineKeyError(md.Unused); err != nil {
 		return err
@@ -344,14 +348,14 @@ func LoadConfig(path string) (*AMQPConfig, *LoadReport, error) {
 	if err := decodeInto(k, cfg, report); err != nil {
 		return nil, nil, err
 	}
+	if err := cfg.Cluster.validateJournalQuota(); err != nil {
+		return nil, nil, err
+	}
+	if err := cfg.validateClusterMessageSize(); err != nil {
+		return nil, nil, err
+	}
 	if cfg.Cluster.Enabled() {
-		if err := cfg.Cluster.validateJournalQuota(); err != nil {
-			return nil, nil, err
-		}
-		if err := cfg.validateClusterMessageSize(); err != nil {
-			return nil, nil, err
-		}
-		// Cluster mode turns resource alarms on unless the operator set the key.
+		// Explicit cluster configuration turns resource alarms on unless the operator set the key.
 		if !k.Exists("resourcealarms.enabled") {
 			cfg.ResourceAlarms.Enabled = true
 		}

@@ -1,37 +1,88 @@
 package transaction
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
 
-	"github.com/maxpert/amqp-go/broker"
 	"github.com/maxpert/amqp-go/interfaces"
 	"github.com/maxpert/amqp-go/protocol"
-	"github.com/maxpert/amqp-go/storage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// newRealTxStack builds a StorageEngine + StorageBroker + tx manager wired
-// for atomic execution, mirroring the server's construction
-// (NewTransactionManagerWithStorage + UnifiedBrokerExecutor).
-func newRealTxStack(t *testing.T) (*storage.StorageEngine, *broker.StorageBroker, *DefaultTransactionManager) {
-	t.Helper()
-	ds, err := storage.NewStorageEngineWithDataDir(t.TempDir())
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = ds.Close() })
-	b := broker.NewStorageBroker(ds, interfaces.EngineConfig{
-		MaxQueueBacklog:         52428,
-		WALBatchSize:            1000,
-		WALBatchTimeoutMS:       10,
-		ConsumerSelectTimeoutMS: 1,
-		ConsumerMaxBatchSize:    100,
-	})
-	t.Cleanup(b.Close)
-	tm := NewTransactionManagerWithStorage(ds)
-	tm.SetExecutor(NewUnifiedBrokerExecutor(b))
-	return ds, b, tm
+// stubAtomicStorage implements interfaces.AtomicStorage for testing staged
+// atomic execution without a storage engine.
+type stubAtomicStorage struct{}
+
+func (stubAtomicStorage) ExecuteAtomic(operations func(txnStorage interfaces.Storage) error) error {
+	return operations(nil)
+}
+
+// recordingStagedExecutor implements TransactionExecutor and txStagingExecutor,
+// recording the exact order of staged publish-visibility callbacks vs live
+// settlement calls.
+type recordingStagedExecutor struct {
+	mu             sync.Mutex
+	log            []string
+	failOnExchange string
+	settledTags    map[uint64]bool
+}
+
+func (r *recordingStagedExecutor) ExecutePublish(exchange, routingKey string, message *protocol.Message) error {
+	if r.failOnExchange != "" && exchange == r.failOnExchange {
+		return errors.New("exchange not found")
+	}
+	r.mu.Lock()
+	r.log = append(r.log, "publish")
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *recordingStagedExecutor) ExecutePublishStaged(_ interfaces.Storage, exchange, routingKey string, message *protocol.Message) ([]func(bool), error) {
+	if r.failOnExchange != "" && exchange == r.failOnExchange {
+		return nil, errors.New("exchange not found")
+	}
+	return []func(bool){
+		func(commit bool) {
+			if commit {
+				r.mu.Lock()
+				r.log = append(r.log, "visibility")
+				r.mu.Unlock()
+			}
+		},
+	}, nil
+}
+
+func (r *recordingStagedExecutor) ExecuteAck(consumerTag string, deliveryTag uint64, multiple bool) error {
+	r.mu.Lock()
+	r.log = append(r.log, fmt.Sprintf("ack:%d", deliveryTag))
+	if r.settledTags != nil {
+		r.settledTags[deliveryTag] = true
+	}
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *recordingStagedExecutor) ExecuteNack(consumerTag string, deliveryTag uint64, multiple, requeue bool) error {
+	r.mu.Lock()
+	r.log = append(r.log, fmt.Sprintf("nack:%d", deliveryTag))
+	if r.settledTags != nil {
+		r.settledTags[deliveryTag] = true
+	}
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *recordingStagedExecutor) ExecuteReject(consumerTag string, deliveryTag uint64, requeue bool) error {
+	r.mu.Lock()
+	r.log = append(r.log, fmt.Sprintf("reject:%d", deliveryTag))
+	if r.settledTags != nil {
+		r.settledTags[deliveryTag] = true
+	}
+	r.mu.Unlock()
+	return nil
 }
 
 // TestTx_CommitFailure_SettlementNotApplied checks that a tx buffering
@@ -40,103 +91,47 @@ func newRealTxStack(t *testing.T) (*storage.StorageEngine, *broker.StorageBroker
 // live broker. Settlements must not be applied inside the atomic scope, or the ack
 // would land even though the commit aborted.
 func TestTx_CommitFailure_SettlementNotApplied(t *testing.T) {
-	_, b, tm := newRealTxStack(t)
+	tm := NewTransactionManagerWithStorage(stubAtomicStorage{})
+	rec := &recordingStagedExecutor{
+		failOnExchange: "missing-exchange",
+		settledTags:    make(map[uint64]bool),
+	}
+	tm.SetExecutor(rec)
 
-	// Queue Q1 with a message fetched via manual-ack basic.get (a get-delivery,
-	// tracked under consumer identity "").
-	_, err := b.DeclareQueue("q1", false, false, false, nil)
-	require.NoError(t, err)
-	require.NoError(t, b.PublishMessage("", "q1", &protocol.Message{Exchange: "", RoutingKey: "q1", Body: []byte("m1")}))
-	_, m1tag, _, err := b.GetMessageForGet("q1", false)
-	require.NoError(t, err)
-	require.NotZero(t, m1tag)
-
-	const ch = uint16(1)
+	const (
+		ch    = uint16(1)
+		m1tag = uint64(42)
+	)
 	require.NoError(t, tm.Select(ch))
-	// Op 1: settle the get-delivery (ConsumerTag "" routes to *GetDelivery).
 	require.NoError(t, tm.AddOperation(ch, &interfaces.TransactionOperation{
 		Type:        interfaces.OpAck,
 		ConsumerTag: "",
 		DeliveryTag: m1tag,
 	}))
-	// Op 2: publish to a missing exchange; fails inside ExecuteAtomic.
 	require.NoError(t, tm.AddOperation(ch, NewPublishOperation("missing-exchange", "k",
 		&protocol.Message{Exchange: "missing-exchange", RoutingKey: "k", Body: []byte("x")})))
 
-	err = tm.Commit(ch)
+	err := tm.Commit(ch)
 	require.Error(t, err, "the publish failure aborts the commit")
 
-	_, stillTracked := b.GetConsumerForDelivery(m1tag)
-	assert.True(t, stillTracked,
+	rec.mu.Lock()
+	settled := rec.settledTags[m1tag]
+	rec.mu.Unlock()
+	assert.False(t, settled,
 		"the settlement must NOT be applied on a failed commit (it must not be applied live inside ExecuteAtomic)")
-}
-
-// recordingExecutor wraps UnifiedBrokerExecutor and records the ORDER of
-// publish-visibility callbacks vs settlement calls.
-type recordingExecutor struct {
-	inner *UnifiedBrokerExecutor
-	mu    sync.Mutex
-	log   []string
-}
-
-func (r *recordingExecutor) ExecutePublish(exchange, routingKey string, message *protocol.Message) error {
-	r.mu.Lock()
-	r.log = append(r.log, "publish")
-	r.mu.Unlock()
-	return r.inner.ExecutePublish(exchange, routingKey, message)
-}
-
-func (r *recordingExecutor) ExecutePublishStaged(txnStore interfaces.Storage, exchange, routingKey string, message *protocol.Message) ([]func(bool), error) {
-	deferred, err := r.inner.ExecutePublishStaged(txnStore, exchange, routingKey, message)
-	if err != nil {
-		return nil, err
-	}
-	wrapped := make([]func(bool), 0, len(deferred))
-	for _, d := range deferred {
-		d := d
-		wrapped = append(wrapped, func(commit bool) {
-			r.mu.Lock()
-			r.log = append(r.log, "visibility")
-			r.mu.Unlock()
-			d(commit)
-		})
-	}
-	return wrapped, nil
-}
-
-func (r *recordingExecutor) ExecuteAck(consumerTag string, deliveryTag uint64, multiple bool) error {
-	r.mu.Lock()
-	r.log = append(r.log, fmt.Sprintf("ack:%d", deliveryTag))
-	r.mu.Unlock()
-	return r.inner.ExecuteAck(consumerTag, deliveryTag, multiple)
-}
-func (r *recordingExecutor) ExecuteNack(consumerTag string, deliveryTag uint64, multiple, requeue bool) error {
-	r.mu.Lock()
-	r.log = append(r.log, fmt.Sprintf("nack:%d", deliveryTag))
-	r.mu.Unlock()
-	return r.inner.ExecuteNack(consumerTag, deliveryTag, multiple, requeue)
-}
-func (r *recordingExecutor) ExecuteReject(consumerTag string, deliveryTag uint64, requeue bool) error {
-	r.mu.Lock()
-	r.log = append(r.log, fmt.Sprintf("reject:%d", deliveryTag))
-	r.mu.Unlock()
-	return r.inner.ExecuteReject(consumerTag, deliveryTag, requeue)
 }
 
 // TestTx_Commit_PublishesVisibleBeforeSettlements checks that commit delivers
 // publishes FIRST, then applies acks/rejects in buffered order.
 func TestTx_Commit_PublishesVisibleBeforeSettlements(t *testing.T) {
-	_, b, tm := newRealTxStack(t)
-	rec := &recordingExecutor{inner: NewUnifiedBrokerExecutor(b)}
+	tm := NewTransactionManagerWithStorage(stubAtomicStorage{})
+	rec := &recordingStagedExecutor{settledTags: make(map[uint64]bool)}
 	tm.SetExecutor(rec)
 
-	_, err := b.DeclareQueue("q", false, false, false, nil)
-	require.NoError(t, err)
-	require.NoError(t, b.PublishMessage("", "q", &protocol.Message{Exchange: "", RoutingKey: "q", Body: []byte("m1")}))
-	_, m1tag, _, err := b.GetMessageForGet("q", false)
-	require.NoError(t, err)
-
-	const ch = uint16(1)
+	const (
+		ch    = uint16(1)
+		m1tag = uint64(7)
+	)
 	require.NoError(t, tm.Select(ch))
 	require.NoError(t, tm.AddOperation(ch, &interfaces.TransactionOperation{
 		Type: interfaces.OpAck, ConsumerTag: "", DeliveryTag: m1tag,
@@ -148,33 +143,27 @@ func TestTx_Commit_PublishesVisibleBeforeSettlements(t *testing.T) {
 
 	rec.mu.Lock()
 	log := append([]string(nil), rec.log...)
+	settled := rec.settledTags[m1tag]
 	rec.mu.Unlock()
 	require.Equal(t, []string{"visibility", fmt.Sprintf("ack:%d", m1tag)}, log,
 		"publish-first order: the publish's visibility callback runs BEFORE the settlement")
-
-	// The settlement actually landed.
-	_, stillTracked := b.GetConsumerForDelivery(m1tag)
-	assert.False(t, stillTracked)
+	assert.True(t, settled)
 }
 
 // TestTx_SettlementsAppliedInBufferedOrder checks that commit applies each
 // settlement exactly once, in buffered order, even with multiple settlement
 // kinds mixed.
 func TestTx_SettlementsAppliedInBufferedOrder(t *testing.T) {
-	_, b, tm := newRealTxStack(t)
-	rec := &recordingExecutor{inner: NewUnifiedBrokerExecutor(b)}
+	tm := NewTransactionManagerWithStorage(stubAtomicStorage{})
+	rec := &recordingStagedExecutor{}
 	tm.SetExecutor(rec)
 
-	_, err := b.DeclareQueue("q", false, false, false, nil)
-	require.NoError(t, err)
-	for i := 0; i < 3; i++ {
-		require.NoError(t, b.PublishMessage("", "q", &protocol.Message{Exchange: "", RoutingKey: "q", Body: []byte{byte('a' + i)}}))
-	}
-	_, t1, _, _ := b.GetMessageForGet("q", false)
-	_, t2, _, _ := b.GetMessageForGet("q", false)
-	_, t3, _, _ := b.GetMessageForGet("q", false)
-
-	const ch = uint16(1)
+	const (
+		ch = uint16(1)
+		t1 = uint64(1)
+		t2 = uint64(2)
+		t3 = uint64(3)
+	)
 	require.NoError(t, tm.Select(ch))
 	require.NoError(t, tm.AddOperation(ch, &interfaces.TransactionOperation{Type: interfaces.OpAck, ConsumerTag: "", DeliveryTag: t1}))
 	require.NoError(t, tm.AddOperation(ch, &interfaces.TransactionOperation{Type: interfaces.OpReject, ConsumerTag: "", DeliveryTag: t2, Requeue: false}))

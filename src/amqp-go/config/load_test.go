@@ -114,8 +114,8 @@ server:
   loglevel: info
 
 engine:
-  maxqueuebacklog: 209715
-  walbatchsize: 1000
+  consumerselecttimeoutms: 1
+  consumermaxbatchsize: 200
 
 resourcealarms:
   enabled: true
@@ -161,8 +161,8 @@ telemetry:
 
 			// Unset keys retain DefaultConfig values; keys the snippet sets win.
 			def := DefaultConfig()
-			if !strings.Contains(tc.body, "maxqueuebacklog") {
-				assert.Equal(t, def.Engine.MaxQueueBacklog, cfg.Engine.MaxQueueBacklog)
+			if !strings.Contains(tc.body, "consumermaxbatchsize") {
+				assert.Equal(t, def.Engine.ConsumerMaxBatchSize, cfg.Engine.ConsumerMaxBatchSize)
 			}
 			assert.Equal(t, def.Server.MaxFrameSize, cfg.Server.MaxFrameSize)
 			if !strings.Contains(tc.body, "maxconnections") {
@@ -423,7 +423,7 @@ func TestConfig_ResolvePaths(t *testing.T) {
 }
 
 func TestConfig_ZeroValueLoadPreservesExplicitZeroAndCustomValues(t *testing.T) {
-	t.Run("explicit zero hot cache and rate_limits values are preserved", func(t *testing.T) {
+	t.Run("explicit zero consumer select timeout and rate_limits values are preserved", func(t *testing.T) {
 		path := writeConfigFile(t, `network:
   address: "127.0.0.1:5672"
   port: 5672
@@ -435,18 +435,8 @@ server:
   maxframesize: 131072
   maxmessagesize: 16777216
 engine:
-  hot_cache_queue_bytes: 0
-  hot_cache_global_bytes: 0
-  walbatchsize: 100
-  walbatchtimeoutms: 5
-  walfilesize: 1048576
-  walchannelbuffer: 100
-  segmentsize: 1048576
-  segmentcheckpointintervalms: 1000
-  compactionthreshold: 0.5
-  compactionintervalms: 1000
+  consumerselecttimeoutms: 0
   consumermaxbatchsize: 10
-  walcleanupcheckintervalms: 1000
 management:
   enabled: true
   authentication: none
@@ -456,41 +446,10 @@ management:
 `)
 		cfg := &AMQPConfig{}
 		require.NoError(t, cfg.Load(path))
-		assert.Equal(t, int64(0), cfg.Engine.HotCacheQueueBytes)
-		assert.Equal(t, int64(0), cfg.Engine.HotCacheGlobalBytes)
+		assert.Equal(t, int64(0), cfg.Engine.ConsumerSelectTimeoutMS)
+		assert.Equal(t, 10, cfg.Engine.ConsumerMaxBatchSize)
 		assert.Equal(t, 5, cfg.Management.RateLimits.Publish)
 		assert.Equal(t, 0, cfg.Management.RateLimits.DefinitionsImportSeconds)
-	})
-
-	t.Run("custom hot cache values are preserved", func(t *testing.T) {
-		path := writeConfigFile(t, `network:
-  address: "127.0.0.1:5672"
-  port: 5672
-  maxconnections: 100
-storage:
-  path: ./data
-server:
-  maxchannelsperconnection: 16
-  maxframesize: 131072
-  maxmessagesize: 16777216
-engine:
-  hot_cache_queue_bytes: 2097152
-  hot_cache_global_bytes: 16777216
-  walbatchsize: 100
-  walbatchtimeoutms: 5
-  walfilesize: 1048576
-  walchannelbuffer: 100
-  segmentsize: 1048576
-  segmentcheckpointintervalms: 1000
-  compactionthreshold: 0.5
-  compactionintervalms: 1000
-  consumermaxbatchsize: 10
-  walcleanupcheckintervalms: 1000
-`)
-		cfg := &AMQPConfig{}
-		require.NoError(t, cfg.Load(path))
-		assert.Equal(t, int64(2097152), cfg.Engine.HotCacheQueueBytes)
-		assert.Equal(t, int64(16777216), cfg.Engine.HotCacheGlobalBytes)
 	})
 }
 

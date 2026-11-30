@@ -526,14 +526,6 @@ func (s *Server) processCompleteMessageWithBurst(conn *protocol.Connection, chan
 
 	// Buffer into transaction if channel is in transactional mode (conn-scoped)
 	if txm := s.txm(conn); txm != nil && txm.IsTransactional(channelID) {
-		// RabbitMQ check_internal_exchange runs BEFORE tx buffering, in
-		// tx and non-tx mode alike): a publish to a missing/internal exchange
-		// fails NOW with the channel error, not at commit.
-		if sb, ok := s.Broker.(*StorageBrokerAdapter); ok {
-			if verr := sb.broker.ValidatePublishTarget(message.Exchange); verr != nil {
-				return s.closeChannelWithBrokerError(conn, channelID, verr, 60, 40)
-			}
-		}
 		op := transaction.NewPublishOperation(message.Exchange, message.RoutingKey, message)
 		if confirmTag > 0 {
 			op.DeliveryTag = confirmTag

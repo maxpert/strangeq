@@ -1,12 +1,13 @@
 package config
 
-import "github.com/maxpert/amqp-go/storage"
+// DefaultPublishInflightBudgetBytes is the default publish-inflight lease
+// budget G in bytes (256 MiB = 4 × 64 MiB).
+const DefaultPublishInflightBudgetBytes int64 = 256 << 20
 
 // PublishInflightBudget resolves Network.PublishInflightBudgetBytes to the
 // effective publish-inflight lease budget G in bytes:
 //
-//	 0 → 4 × storage.WALBatchSealBytesDefault (256 MiB, a batch in fsync, a
-//	     staging batch, and slack; tied to the WAL byte target, not the machine)
+//	 0 → DefaultPublishInflightBudgetBytes (256 MiB)
 //	−1 → disabled (the limiter grants everything, allocation-free)
 //	>0 → the explicit budget (Validate requires ≥ 1 MiB)
 //
@@ -14,7 +15,7 @@ import "github.com/maxpert/amqp-go/storage"
 func (c *AMQPConfig) PublishInflightBudget() int64 {
 	switch v := c.Network.PublishInflightBudgetBytes; {
 	case v == 0:
-		return 4 * storage.WALBatchSealBytesDefault
+		return DefaultPublishInflightBudgetBytes
 	case v < 0:
 		return -1
 	default:

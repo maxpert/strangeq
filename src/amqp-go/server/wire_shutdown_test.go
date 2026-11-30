@@ -13,7 +13,6 @@ import (
 
 	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/protocol"
-	"github.com/maxpert/amqp-go/storage"
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -278,43 +277,6 @@ func TestWire_Shutdown_ForceClosesNonCooperativeClient(t *testing.T) {
 	// then EOF from the force-close.
 	r.expectConnectionClose(320)
 	r.expectEOF()
-}
-
-// TestWire_Shutdown_LeavesInjectedStorageOpen checks that storage provided via WithStorage is NOT
-// closed by Shutdown (the caller owns it).
-func TestWire_Shutdown_LeavesInjectedStorageOpen(t *testing.T) {
-	st, err := storage.NewStorageEngineWithDataDir(t.TempDir())
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = st.Close() }) // the TEST owns and closes it
-
-	cfg := config.DefaultConfig()
-	cfg.Network.Address = "127.0.0.1:0"
-	cfg.Storage.Path = t.TempDir() // unused: storage is injected
-	cfg.Server.LogLevel = "silent"
-	srv, err := NewServerBuilder().WithConfig(cfg).WithStorage(st).Build()
-	require.NoError(t, err)
-	errCh := make(chan error, 1)
-	go func() { errCh <- srv.Start() }()
-	require.Eventually(t, srv.IsListening, 2*time.Second, 10*time.Millisecond)
-
-	srv.Mutex.RLock()
-	addr := srv.Listener.Addr().String()
-	srv.Mutex.RUnlock()
-	conn, err := amqp.Dial("amqp://guest:guest@" + addr + "/")
-	require.NoError(t, err)
-	ch, err := conn.Channel()
-	require.NoError(t, err)
-	_, err = ch.QueueDeclare("inj-q", true, false, false, false, nil)
-	require.NoError(t, err)
-	require.NoError(t, conn.Close())
-
-	ctx, cancel := wireCtx(5 * time.Second)
-	defer cancel()
-	require.NoError(t, srv.Shutdown(ctx))
-	assert.False(t, srv.storageClosed.Load(), "injected storage must NOT be closed by Shutdown")
-
-	_, err = st.GetQueue("inj-q")
-	assert.NoError(t, err, "injected storage must still work")
 }
 
 // TestWire_Stop_RemainsListenerOnly checks that Stop() is unchanged, existing connections keep

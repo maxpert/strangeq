@@ -22,81 +22,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/maxpert/amqp-go/config"
-	"github.com/maxpert/amqp-go/interfaces"
 	"github.com/maxpert/amqp-go/server"
 )
-
-// ---------------------------------------------------------------------------
-// premise: the spill threshold, resolved at runtime from config
-// ---------------------------------------------------------------------------
-
-// spillThresholdFor returns the per-queue publisher backpressure depth
-// high-water mark the broker resolves from the engine config: the configured
-// EngineConfig.MaxQueueBacklog, or interfaces.DefaultMaxQueueBacklog (52428) when it is
-// unset (0).
-//
-// It is computed, never written down. A test that hardcoded the number would
-// silently stop testing what it claims the next time the default moves.
-func spillThresholdFor(ec interfaces.EngineConfig) uint64 {
-	if ec.MaxQueueBacklog > 0 {
-		return ec.MaxQueueBacklog
-	}
-	return interfaces.DefaultMaxQueueBacklog
-}
-
-// requireBacklogCrossesSpillThreshold asserts, at runtime, the premise the
-// loss test depends on: the backlog standing at restart must exceed the live
-// depth high-water mark, because that is the boundary the test's regime depends
-// on. Above it the broker parks the publisher rather than admitting the record
-// unconditionally.
-//
-// This is asserted rather than described in a comment. If the
-// engine defaults or this test's knobs drift so that the backlog no longer
-// crosses the threshold, the test fails loudly with both numbers instead of
-// passing while testing nothing.
-func requireBacklogCrossesSpillThreshold(t *testing.T, cfg *config.AMQPConfig, backlog int) uint64 {
-	t.Helper()
-
-	threshold := spillThresholdFor(cfg.Engine)
-	require.NotZero(t, threshold,
-		"PREMISE BROKEN: this test's engine config resolves to a zero depth high-water mark "+
-			"(MaxQueueBacklog=%d); there is no boundary left to cross",
-		cfg.Engine.MaxQueueBacklog)
-
-	require.Greater(t, uint64(backlog), threshold,
-		"PREMISE BROKEN: the backlog standing at restart (%d) no longer exceeds this "+
-			"engine's depth high-water mark (%d = EngineConfig.MaxQueueBacklog). At or below that "+
-			"threshold this test cannot detect anything. Raise the backlog or lower the knob; "+
-			"do not delete this check.",
-		backlog, threshold)
-
-	t.Logf("PREMISE: backlog=%d > live depth high-water mark=%d (maxqueuebacklog=%d)",
-		backlog, threshold, cfg.Engine.MaxQueueBacklog)
-	return threshold
-}
-
-// requireLoweredKnobsModelProduction asserts that a test running with a shrunk
-// depth high-water mark is still a scale model of the shipped broker: that the
-// shipped defaults resolve their threshold through the same expression, and
-// that this test's threshold is genuinely below it.
-//
-// Without this, a config change that stopped honoring EngineConfig.MaxQueueBacklog
-// would leave the lowered-knob tests passing quickly while measuring a regime
-// production no longer has: the shape of "a load-bearing premise living in a
-// comment".
-func requireLoweredKnobsModelProduction(t *testing.T, cfg *config.AMQPConfig) {
-	t.Helper()
-	threshold := spillThresholdFor(cfg.Engine)
-	shipped := spillThresholdFor(config.DefaultConfig().Engine)
-	require.NotZero(t, shipped,
-		"PREMISE BROKEN: config.DefaultConfig() no longer resolves to a positive depth "+
-			"high-water mark, so a lowered-knob test is no longer a scale model of production")
-	require.Less(t, threshold, shipped,
-		"PREMISE BROKEN: this test's threshold (%d) is not below the shipped default (%d); "+
-			"the knobs exist to make the same defect reachable at a CI-affordable volume",
-		threshold, shipped)
-	t.Logf("PREMISE: lowered-knob threshold=%d models shipped default threshold=%d", threshold, shipped)
-}
 
 // ---------------------------------------------------------------------------
 // restartable broker harness
@@ -372,35 +299,14 @@ func missingIDs(seen map[int]bool, n int) (missing int, firstMissing int) {
 // adds about 14% to the root package's runtime for a defect this test already
 // detects with the identical signature. Its runtime is also set by the runner's
 // fsync throughput, which nobody controls on shared CI hardware.
-func loweredSpillEngine(cfg *config.AMQPConfig) {
-	cfg.Engine.MaxQueueBacklog = 256 // the retired 1024 x 25 / 100
-}
-
 // ---------------------------------------------------------------------------
 // Confirmed durable messages must survive a restart
 // ---------------------------------------------------------------------------
 
 const confirmedBacklog = 400
 
-// TestDurableRestart_EveryConfirmedMessageIsDeliveredAfterRestart is the
-// primary assertion.
-//
-// Contract: a message the broker positively confirmed to a publisher, sent
-// with DeliveryMode=2 to a durable queue, must be delivered to a consumer after
-// the broker restarts. Not "most of them", and not "the ones that happened to
-// fit in memory".
-//
-// The failure this guards against is a broker that delivers exactly `spill
-// threshold` messages and silently discards the rest: recovery would count
-// every WAL record and widen the queue's tag range to cover them, but
-// LoadMessageFromRecovery would return nil for every record past the
-// threshold, so the tags would be claimable and unreadable, and deliverMessage
-// would answer a read failure with releaseGate + GapSkipAdvance: no delivery,
-// no nack, no log, no metric.
 func TestDurableRestart_EveryConfirmedMessageIsDeliveredAfterRestart(t *testing.T) {
-	b := newRestartableBroker(t, loweredSpillEngine)
-	requireLoweredKnobsModelProduction(t, b.srv.Config)
-	requireBacklogCrossesSpillThreshold(t, b.srv.Config, confirmedBacklog)
+	b := newRestartableBroker(t, nil)
 
 	const queue = "restart.confirmed.durable"
 	publishConfirmedDurable(t, b.uri, queue, 0, confirmedBacklog)
@@ -417,15 +323,8 @@ func TestDurableRestart_EveryConfirmedMessageIsDeliveredAfterRestart(t *testing.
 			"(lowest missing publish index %d)", missing, confirmedBacklog, firstMissing)
 }
 
-// TestDurableRestart_NoRestartControl is the control that makes the test above
-// attributable, and the active-fixture check that keeps it from passing
-// vacuously: identical config, identical volume, identical drain, only the
-// restart removed. If this ever fails, the fixture is broken and no conclusion
-// may be drawn from its sibling.
 func TestDurableRestart_NoRestartControl(t *testing.T) {
-	b := newRestartableBroker(t, loweredSpillEngine)
-	requireLoweredKnobsModelProduction(t, b.srv.Config)
-	requireBacklogCrossesSpillThreshold(t, b.srv.Config, confirmedBacklog)
+	b := newRestartableBroker(t, nil)
 
 	const queue = "restart.control.norestart"
 	publishConfirmedDurable(t, b.uri, queue, 0, confirmedBacklog)
@@ -441,19 +340,9 @@ func TestDurableRestart_NoRestartControl(t *testing.T) {
 		missing, confirmedBacklog)
 }
 
-// TestDurableRestart_BelowSpillThresholdControl is the second control: the
-// same restart, below the threshold. It bounds the defect (the loss starts at
-// the threshold, it is not "restarts lose messages") and it fails if the
-// restart machinery itself is broken.
 func TestDurableRestart_BelowSpillThresholdControl(t *testing.T) {
-	b := newRestartableBroker(t, loweredSpillEngine)
-	requireLoweredKnobsModelProduction(t, b.srv.Config)
-
-	threshold := spillThresholdFor(b.srv.Config.Engine)
-	require.NotZero(t, threshold)
-	backlog := int(threshold / 2)
-	require.Greater(t, backlog, 0,
-		"PREMISE BROKEN: half the spill threshold (%d) is not a usable backlog", threshold)
+	b := newRestartableBroker(t, nil)
+	const backlog = 128
 
 	const queue = "restart.control.belowthreshold"
 	publishConfirmedDurable(t, b.uri, queue, 0, backlog)
@@ -462,38 +351,25 @@ func TestDurableRestart_BelowSpillThresholdControl(t *testing.T) {
 
 	seen := drainIDs(t, b.uri, queue, backlog, true, 5*time.Second, 2*time.Minute)
 	missing, firstMissing := missingIDs(seen, backlog)
-	t.Logf("CONTROL (below threshold %d): published+confirmed=%d delivered_after_restart=%d MISSING=%d first_missing_index=%d",
-		threshold, backlog, len(seen), missing, firstMissing)
+	t.Logf("CONTROL: published+confirmed=%d delivered_after_restart=%d MISSING=%d first_missing_index=%d",
+		backlog, len(seen), missing, firstMissing)
 
 	require.Zero(t, missing,
-		"CONTROL FAILED: %d of %d confirmed durable messages were lost across a restart even "+
-			"BELOW the spill threshold (%d). The defect is then not the one this suite describes",
-		missing, backlog, threshold)
+		"CONTROL FAILED: %d of %d confirmed durable messages were lost across a restart",
+		missing, backlog)
 }
 
 // fullScaleRecoveryEnv gates the production-default reproduction below.
 const fullScaleRecoveryEnv = "STRANGEQ_FULLSCALE_RECOVERY"
 
-// TestDurableRestart_FullScaleAtShippedDefaults is the same assertion as
-// TestDurableRestart_EveryConfirmedMessageIsDeliveredAfterRestart, run at
-// config.DefaultConfig() with no knob touched, which requires publishing past
-// the shipped spill threshold of 52,428.
-//
-// It is opt-in and is not part of the CI gate: set STRANGEQ_FULLSCALE_RECOVERY=1
-// to run it. It exists so that the claim "the lowered-knob test is a scale
-// model of the shipped configuration" stays executable rather than becoming an
-// assertion nobody can re-check. A skipped test gates nothing, so don't cite it
-// as coverage.
 func TestDurableRestart_FullScaleAtShippedDefaults(t *testing.T) {
 	if os.Getenv(fullScaleRecoveryEnv) == "" {
-		t.Skipf("opt-in: set %s=1 to run the production-default reproduction "+
-			"(it publishes past the shipped spill threshold and is not part of the CI gate)",
+		t.Skipf("opt-in: set %s=1 to run the full-scale restart recovery test",
 			fullScaleRecoveryEnv)
 	}
 
-	b := newRestartableBroker(t, nil) // shipped defaults, nothing lowered
-	backlog := int(spillThresholdFor(b.srv.Config.Engine)) + 7572
-	requireBacklogCrossesSpillThreshold(t, config.DefaultConfig(), backlog)
+	b := newRestartableBroker(t, nil)
+	const backlog = 60000
 
 	const queue = "restart.fullscale"
 	publishConfirmedDurable(t, b.uri, queue, 0, backlog)

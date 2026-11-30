@@ -147,10 +147,7 @@ func (s *Server) handleExchangeDeclarePassive(conn *protocol.Connection, channel
 
 	var exchange *protocol.Exchange
 	var err error
-	sb, ok := s.Broker.(*StorageBrokerAdapter)
-	if ok {
-		_, err = sb.broker.ExchangeDeclarePassive(declareMethod.Exchange)
-	} else if distributed, ok := s.Broker.(*ClusterBroker); ok {
+	if distributed, ok := s.Broker.(*ClusterBroker); ok {
 		err = distributed.ExchangeDeclarePassive(declareMethod.Exchange)
 	} else {
 		exchange = s.Broker.GetExchanges()[declareMethod.Exchange]

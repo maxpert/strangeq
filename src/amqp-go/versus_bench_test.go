@@ -3,7 +3,6 @@ package main
 import (
 	"fmt"
 	"os"
-	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -50,14 +49,6 @@ func versusURI(b *testing.B) (string, func()) {
 	// go test is concurrently assembling, corrupting the exact ns/op fields
 	// benchstat parses. See createZapLogger's "silent" level.
 	cfg.Server.LogLevel = "silent"
-	// Optional override for tuning the prefetch-0 gate cap (see
-	// EngineConfig.UnlimitedPrefetchCap), e.g. PREFETCH0_CAP=1024 to compare cap
-	// values head-to-head. Must stay > the MultiAck1000 ack cadence (1000).
-	if v := os.Getenv("PREFETCH0_CAP"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			cfg.Engine.UnlimitedPrefetchCap = n
-		}
-	}
 
 	srv, err := server.NewServerBuilder().WithConfig(cfg).Build()
 	if err != nil {

@@ -74,10 +74,7 @@ storage:
 
   # What a publisher confirm survives.
   #
-  #   none    = no disk sync before the confirm. A process crash can lose
-  #             confirmed messages. Standalone engine only: the Raft journal
-  #             treats it as barrier. Transactions still sync.
-  #   process = Raft journal on a single node (cluster.local) only. Survives a
+  #   process = single-node local mode (without cluster.id) only. Survives a
   #             broker process crash while the OS stays up, not an OS crash.
   #             Adding peers switches the node to full durability for good.
   #   barrier = the default. Survives a process crash and an OS crash. On macOS
@@ -88,12 +85,6 @@ storage:
   # On Linux barrier and flush are the same (fdatasync). Omitting this key
   # means barrier. Any other value fails at startup.
   durability: barrier
-
-  # Enable CRC32 integrity checks for WAL/segment records
-  # true = compute and verify CRC32 per record (safe, costs ~8% CPU). The default.
-  # false = skip CRC computation (write zero, skip verification on read; faster)
-  # Omitting this key keeps CRC checks on. Record format is unchanged.
-  crccheck: true
 
 # ============================================================================
 # Security Configuration
@@ -203,86 +194,9 @@ server:
   cleanupintervalms: 300000  # 5 minutes
 
 # ============================================================================
-# Engine Configuration (Performance Tuning)
-# Most of these keys tune the standalone engine, and the Raft journal engine
-# ignores them. consumerselecttimeoutms and consumermaxbatchsize apply to client
-# connections on both engines.
+# Engine Configuration (Consumer Delivery)
 # ============================================================================
 engine:
-  # ========================================
-  # Publisher Backpressure Depth
-  # ========================================
-
-  # Per-queue limit on messages published but not yet acked. At this depth
-  # publishers are held back. 0 = the default 52428.
-  #
-  # The per-queue cache budget (hotcachequeuebytes) usually limits first.
-  maxqueuebacklog: 52428
-
-  # In-memory cache of recent messages that serves reads without touching disk.
-  # Per-queue byte budget, 1 to 64 MiB (0 = default 64 MiB).
-  hotcachequeuebytes: 67108864
-  # Budget shared by all queues. At least hotcachequeuebytes, at most 256 MiB
-  # (0 = default 256 MiB).
-  hotcacheglobalbytes: 268435456
-
-  # ========================================
-  # Write-Ahead Log (WAL)
-  # ========================================
-
-  # Messages written to the WAL per batch. Larger batches raise throughput
-  # and latency. Confirms still wait for the sync either way.
-  # Default: 1,000 messages
-  walbatchsize: 1000
-
-  # Not used. Kept so existing configs still load.
-  # Default: 5 (5ms)
-  walbatchtimeoutms: 5
-
-  # Maximum size of each WAL file before rotation (bytes)
-  # Larger = fewer files, longer replay on restart
-  # Smaller = more files, faster replay, more file handles
-  # Default: 536,870,912 (512 MB)
-  walfilesize: 536870912
-
-  # WAL channel buffer size - buffered write/ack requests to WAL
-  # Larger = more buffering for bursts, more memory
-  # Smaller = less memory, potential blocking under load
-  # Default: 10,000
-  walchannelbuffer: 10000
-
-  # ========================================
-  # Segment Storage (Cold Path)
-  # ========================================
-
-  # Segment file size - max size of each segment file (bytes)
-  # Larger = fewer files, longer compaction time
-  # Smaller = more files, faster compaction, more file handles
-  # Default: 67108864 (64 MiB)
-  segmentsize: 67108864
-
-  # Segment checkpoint interval - how often to checkpoint metadata (milliseconds)
-  # Longer = less I/O overhead, more replay on restart
-  # Shorter = more I/O overhead, faster restart
-  # Default: 300000 (5 minutes)
-  segmentcheckpointintervalms: 300000
-
-  # Compaction threshold - fraction of deleted messages to trigger compaction (0.0-1.0)
-  # Higher = less frequent compaction, more wasted space
-  # Lower = more frequent compaction, less wasted space, more I/O
-  # Default: 0.5 (50% deleted)
-  compactionthreshold: 0.5
-
-  # Compaction interval - how often to check for segments needing compaction (milliseconds)
-  # Longer = less overhead checking, slower space reclamation
-  # Shorter = more frequent checks, faster space reclamation
-  # Default: 1800000 (30 minutes)
-  compactionintervalms: 1800000
-
-  # ========================================
-  # Consumer Delivery
-  # ========================================
-
   # Consumer select timeout - how long to wait when no messages available (milliseconds)
   # Longer = less CPU spinning, higher latency when messages arrive
   # Shorter = lower latency, more CPU usage
@@ -294,22 +208,6 @@ engine:
   # Smaller = better fairness, lower throughput
   # Default: 100
   consumermaxbatchsize: 100
-
-  # Cap on unacked messages for a manual-ack consumer that asks for prefetch 0
-  # (unlimited). It must be larger than the biggest multiple-ack interval your
-  # clients use, or such a consumer stalls. No-ack consumers ignore it.
-  # Default: 2000
-  unlimitedprefetchcap: 2000
-
-  # ========================================
-  # Background Maintenance
-  # ========================================
-
-  # Interval for WAL cleanup - removing fully-processed WAL files (milliseconds)
-  # Longer = slower cleanup, more disk usage
-  # Shorter = faster cleanup, more overhead
-  # Default: 1000 (1 second)
-  walcleanupcheckintervalms: 1000
 
 # ============================================================================
 # Resource Alarms (RabbitMQ-style memory/disk pressure)
@@ -485,25 +383,25 @@ management:
     maxcount: 100
 
 # ============================================================================
-# Cluster (Raft journal engine)
+# Cluster (Unified Raft Journal Engine)
 # ============================================================================
-# Leave this section out for the standalone engine. Setting any cluster key
-# switches the broker to the Raft journal, which needs a fresh data directory.
-# See docs/CLUSTERING.md for the walkthroughs. The examples below are commented
-# out; use one of them, not both.
+# StrangeQ always runs the unified Raft journal engine. By default (with
+# cluster.id unset), the broker starts as a single-node local Raft instance
+# (32 shards, 8 GiB journal quota) that can later promote to a multi-node
+# cluster without replacing the running broker.
+# See docs/CLUSTERING.md for walkthroughs.
 #
-# Option 1: a single node that can take peers later.
+# Single-node local defaults (active automatically when cluster.id is omitted):
 #
 # cluster:
-#   local: true
 #   # Number of shards (1 to 1024, default 32). Fixed for the life of the
 #   # cluster and identical on every broker.
 #   shards: 32
-#   # Disk the journal may keep on this node, in bytes. 0 = 8 GiB. Allowed
-#   # range is 1 GiB to 8 GiB.
-#   journal_quota_bytes: 0
+#   # Disk the journal may keep on this node, in bytes. Default 8 GiB
+#   # (8589934592); allowed range is 1 GiB to 8 GiB (0 also selects 8 GiB).
+#   journal_quota_bytes: 8589934592
 #
-# Option 2: a cluster with fixed seed voters. Use the same shards, seeds and
+# Multi-node cluster with fixed seed voters. Use the same shards, seeds and
 # token on every broker, and a different node_id and peer_address on each.
 # Run `amqp-server --initialize-cluster` once per original voter first.
 #

@@ -42,6 +42,7 @@ func isolatedTestConfig(t *testing.T, addr string) *config.AMQPConfig {
 	cfg := config.DefaultConfig()
 	cfg.Network.Address = addr
 	cfg.Storage.Path = t.TempDir()
+	cfg.Cluster.Shards = 1
 	return cfg
 }
 

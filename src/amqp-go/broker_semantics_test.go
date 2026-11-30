@@ -455,9 +455,7 @@ func TestPurge_PreservesUnacked(t *testing.T) {
 // queue resurrects exactly as much as a normally no-ack-drained queue does.
 // With durable acknowledgement, both legs would become Messages==0 together.
 func TestPurge_SpilledReadyRemovedAndNotResurrected(t *testing.T) {
-	b := newRestartableBroker(t, func(cfg *config.AMQPConfig) {
-		cfg.Engine.MaxQueueBacklog = 100000
-	})
+	b := newRestartableBroker(t, nil)
 
 	conn, err := amqp.Dial(b.uri)
 	require.NoError(t, err)
@@ -525,9 +523,7 @@ func TestPurge_SpilledReadyRemovedAndNotResurrected(t *testing.T) {
 // returned only the ring-cas result, GetMessageForGet's no-ack branch would
 // never decrement and the queue's message count would stay inflated forever.
 func TestGetNoAck_SpilledDepth_NoLeak(t *testing.T) {
-	b := newRestartableBroker(t, func(cfg *config.AMQPConfig) {
-		cfg.Engine.MaxQueueBacklog = 100000
-	})
+	b := newRestartableBroker(t, nil)
 
 	conn, err := amqp.Dial(b.uri)
 	require.NoError(t, err)

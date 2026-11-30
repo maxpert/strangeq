@@ -1,7 +1,9 @@
 package broker
 
 import (
+	"fmt"
 	"reflect"
+	"strings"
 	"time"
 )
 
@@ -168,4 +170,49 @@ func asBytes(v interface{}) string {
 	default:
 		return ""
 	}
+}
+
+// MatchHeaders applies AMQP headers binding semantics.
+func MatchHeaders(bindingArgs map[string]interface{}, messageHeaders map[string]interface{}) bool {
+	mode, _ := bindingArgs["x-match"].(string) // validated at bind time
+	withX := mode == "all-with-x" || mode == "any-with-x"
+	any := mode == "any" || mode == "any-with-x"
+	for k, bv := range bindingArgs {
+		if k == "x-match" || (!withX && strings.HasPrefix(k, "x-")) {
+			continue
+		}
+		hv, present := messageHeaders[k] // nil map read is safe
+		var ok bool
+		if bv == nil {
+			ok = present // void binding value = presence check
+		} else {
+			ok = present && headerValueMatches(bv, hv)
+		}
+		if any && ok {
+			return true
+		}
+		if !any && !ok {
+			return false
+		}
+	}
+	return !any // match_all([]) = true, match_any([]) = false
+}
+
+// ValidateHeadersBinding implements RabbitMQ's validate_binding for a headers
+// exchange: x-match must be absent or a longstr naming one of the four
+// modes; anything else is binding_invalid (406).
+func ValidateHeadersBinding(args map[string]interface{}) error {
+	v, present := args["x-match"]
+	if !present {
+		return nil
+	}
+	s, ok := v.(string)
+	if !ok {
+		return semErr(fmt.Sprintf("Invalid x-match field type %T (value %v); expected longstr", v, v), ErrInvalidBindingArgument)
+	}
+	switch s {
+	case "all", "any", "all-with-x", "any-with-x":
+		return nil
+	}
+	return semErr(fmt.Sprintf("Invalid x-match field value %s; expected all, any, all-with-x, or any-with-x", s), ErrInvalidBindingArgument)
 }

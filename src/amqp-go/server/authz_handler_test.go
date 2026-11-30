@@ -1,20 +1,19 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/maxpert/amqp-go/auth"
-	"github.com/maxpert/amqp-go/broker"
 	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/interfaces"
 	"github.com/maxpert/amqp-go/protocol"
-	"github.com/maxpert/amqp-go/storage"
-	"go.uber.org/zap"
 )
 
 // serializer is an interface for methods that can serialize themselves.
@@ -47,18 +46,10 @@ type serializer interface {
 
 func newB4Server(t *testing.T, authEnabled bool, users []auth.UserEntry) *Server {
 	t.Helper()
-	logger := zap.NewNop()
 	cfg := config.DefaultConfig()
 	cfg.Storage.Path = t.TempDir()
 	cfg.Security.AuthenticationEnabled = authEnabled
 	cfg.Security.AuthorizationEnabled = authEnabled
-
-	storageImpl, err := storage.NewStorageEngineWithDataDir(cfg.Storage.Path)
-	if err != nil {
-		t.Fatalf("failed to create storage: %v", err)
-	}
-	storageBroker := broker.NewStorageBroker(storageImpl, cfg.GetEngine())
-	unifiedBroker := NewStorageBrokerAdapter(storageBroker)
 
 	dir := t.TempDir()
 	authPath := dir + "/auth.json"
@@ -72,22 +63,21 @@ func newB4Server(t *testing.T, authEnabled bool, users []auth.UserEntry) *Server
 		t.Fatalf("failed to create authenticator: %v", err)
 	}
 
-	srv := &Server{
-		Addr:             ":0",
-		Connections:      make(map[string]*protocol.Connection),
-		Log:              logger,
-		Broker:           unifiedBroker,
-		Config:           cfg,
-		MetricsCollector: &NoOpMetricsCollector{},
-		Authenticator:    authenticator,
+	b := NewServerBuilder().WithConfig(cfg).WithZapLogger("silent")
+	if authEnabled {
+		b = b.WithAuthenticator(authenticator)
 	}
-	// Bare &Server{} ⇒ Shutdown closes neither broker nor storage. Close
-	// explicitly, broker FIRST then storage.
+	srv, err := b.Build()
+	if err != nil {
+		t.Fatalf("failed to build server: %v", err)
+	}
+	if !authEnabled {
+		srv.Authenticator = authenticator
+	}
 	t.Cleanup(func() {
-		storageBroker.Close() // does NOT close storage
-		if err := storageImpl.Close(); err != nil {
-			t.Logf("test storage close: %v", err)
-		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
 	})
 	return srv
 }

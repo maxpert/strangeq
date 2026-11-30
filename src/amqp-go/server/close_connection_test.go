@@ -97,7 +97,7 @@ func TestCloseConnection_StuckForcesBounded(t *testing.T) {
 // TestCloseConnection_NotFound proves an unknown id yields the exported
 // sentinel.
 func TestCloseConnection_NotFound(t *testing.T) {
-	srv, _ := newEntityTestServer(t)
+	srv := newTransactionTestServer(t)
 	err := srv.CloseConnection("no-such-connection", "x")
 	require.ErrorIs(t, err, ErrConnectionNotFound)
 }

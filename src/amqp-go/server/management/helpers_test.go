@@ -14,11 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maxpert/amqp-go/broker"
 	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/protocol"
 	"github.com/maxpert/amqp-go/server"
-	"github.com/maxpert/amqp-go/storage"
 	"go.uber.org/zap"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -84,6 +82,7 @@ func baseEnvConfig(t *testing.T, mutate func(*config.AMQPConfig)) *config.AMQPCo
 	t.Helper()
 	cfg := config.DefaultConfig()
 	cfg.Storage.Path = t.TempDir()
+	cfg.Cluster.Shards = 1
 	cfg.Server.LogLevel = "silent"
 	cfg.Management.Enabled = true
 	cfg.Management.Authentication = config.ManagementAuthenticationNone
@@ -325,20 +324,23 @@ func observerlessEnv(t *testing.T, admin bool, mutate func(*config.AMQPConfig)) 
 		}
 	})
 
-	store, err := storage.NewStorageEngineWithDataDir(cfg.Storage.Path)
+	baseSrv, err := server.NewServerBuilder().
+		WithConfig(cfg).
+		WithZapLogger("silent").
+		Build()
 	if err != nil {
-		t.Fatalf("storage engine: %v", err)
+		t.Fatalf("build base server: %v", err)
 	}
-	t.Cleanup(func() { _ = store.Close() })
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = baseSrv.Shutdown(ctx)
+	})
 
-	sb := broker.NewStorageBroker(store, cfg.GetEngine())
-	t.Cleanup(sb.Close)
-
-	fake := observerlessBroker{UnifiedBroker: server.NewStorageBrokerAdapter(sb)}
+	fake := observerlessBroker{UnifiedBroker: baseSrv.Broker}
 	srv, err := server.NewServerBuilder().
 		WithConfig(cfg).
 		WithZapLogger("silent").
-		WithStorage(store).
 		WithUnifiedBroker(fake).
 		Build()
 	if err != nil {

@@ -81,10 +81,10 @@ func TestTx_Commit_AckAppliedOnce(t *testing.T) {
 	assert.Empty(t, ops, "a duplicate ack of a consumed wire tag buffers nothing (RabbitMQ parity)")
 
 	// Exactly once: inflight is 0 (not negative / not re-settled).
-	sb := srv.Broker.(*StorageBrokerAdapter)
-	ready, inflight, _ := sb.broker.QueueCounters("tx-ack-once")
-	assert.Equal(t, int64(0), ready)
-	assert.Equal(t, int64(0), inflight, "the delivery settled exactly once")
+	cb := srv.Broker.(*ClusterBroker)
+	counts := cb.QueueMessageCounts("tx-ack-once")
+	assert.Equal(t, uint64(0), counts.Ready)
+	assert.Equal(t, uint64(0), counts.Unacked, "the delivery settled exactly once")
 }
 
 // TestTx_DuplicateAckInSameTx_SecondUnknown checks that, of two acks of the same tag in ONE tx, the
@@ -328,13 +328,13 @@ func TestTx_CumulativeNack_Rollback_RestoresAllTags(t *testing.T) {
 		assert.True(t, ok, "wire tag %d restored after rollback", wt)
 	}
 
-	// Nothing was requeued: each queue still holds its message READY (the
+	// Nothing was requeued: each queue still holds its message unacked (the
 	// delivery tracking was restored, not settled; requeue happens at commit).
-	sb := srv.Broker.(*StorageBrokerAdapter)
+	cb := srv.Broker.(*ClusterBroker)
 	for _, q := range []string{"cnA", "cnB", "cnC"} {
-		ready, inflight, _ := sb.broker.QueueCounters(q)
-		assert.Equal(t, int64(0), ready, "%s: requeue never ran", q)
-		assert.Equal(t, int64(1), inflight, "%s: deliveries still tracked", q)
+		counts := cb.QueueMessageCounts(q)
+		assert.Equal(t, uint64(0), counts.Ready, "%s: requeue never ran", q)
+		assert.Equal(t, uint64(1), counts.Unacked, "%s: deliveries still tracked", q)
 	}
 }
 

@@ -45,8 +45,8 @@ type ClusterBroker struct {
 	gets                map[clusterGetKey]*clusterSession
 	deliveries          map[uint64]clusterDelivery
 	exclusiveQueues     map[string]map[string]clusterqueue.QueueID // connID -> exclusive queue name -> incarnation declared on this gateway
-	ended               map[uint64]endedDelivery                  // broker tag to its record, for deliveries whose consumer session has ended; mu protects it and endedByChannel
-	endedByChannel      map[*protocol.Channel]map[uint64]struct{} // the same tags by owning channel, so teardown forgets only that channel's
+	ended               map[uint64]endedDelivery                   // broker tag to its record, for deliveries whose consumer session has ended; mu protects it and endedByChannel
+	endedByChannel      map[*protocol.Channel]map[uint64]struct{}  // the same tags by owning channel, so teardown forgets only that channel's
 	nextTag             atomic.Uint64
 	opens               queueLocks
 	cancelConsumers     func([]string)
@@ -672,7 +672,7 @@ func (b *ClusterBroker) GetQueues() map[string]*protocol.Queue {
 
 // QueueReadyCount reports a queue's READY depth (messages available for
 // delivery, excluding delivered-but-unacked). Unknown queues or RPC failures
-// report 0, matching StorageBrokerAdapter.
+// report 0.
 func (b *ClusterBroker) QueueReadyCount(name string) uint32 {
 	if b == nil || b.cluster == nil || name == "" {
 		return 0
@@ -758,7 +758,7 @@ func (b *ClusterBroker) ConsumerViews() []broker.ConsumerView {
 			v.AckKnown = true
 		default:
 			// Manual-ack, prefetch-count 0 ("unlimited"): keep Unacked unknown
-			// (rendered as null) to match StorageBroker.ConsumerViews.
+			// (rendered as null) when prefetch is unlimited.
 			v.Unacked = 0
 			v.AckKnown = false
 		}

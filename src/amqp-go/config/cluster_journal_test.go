@@ -8,11 +8,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestExperimentalRangeSyncRequiresClusterMode(t *testing.T) {
+func TestExperimentalRangeSyncAllowedInDefaultUnifiedMode(t *testing.T) {
 	cfg := DefaultConfig()
 	require.False(t, cfg.Cluster.ExperimentalRaftRangeSync)
 	cfg.Cluster.ExperimentalRaftRangeSync = true
-	require.ErrorContains(t, cfg.Validate(), "cluster.id")
+	require.NoError(t, cfg.Validate())
 }
 
 func TestClusterRangeSyncDecodesFromYAML(t *testing.T) {
@@ -39,7 +39,7 @@ func TestExperimentalReplicaBodiesRequireAssignments(t *testing.T) {
 	defaults := DefaultConfig()
 	require.False(t, defaults.Cluster.ExperimentalReplicaBodies)
 	defaults.Cluster.ExperimentalReplicaBodies = true
-	require.ErrorContains(t, defaults.Validate(), "cluster.id")
+	require.ErrorContains(t, defaults.Validate(), "experimental_replica_bodies requires experimental_assignments")
 
 	path := filepath.Join(t.TempDir(), "broker.yml")
 	require.NoError(t, os.WriteFile(path, []byte(`

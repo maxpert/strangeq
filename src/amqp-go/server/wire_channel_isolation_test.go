@@ -1,35 +1,36 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
 
 	"github.com/maxpert/amqp-go/auth"
-	"github.com/maxpert/amqp-go/broker"
 	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/protocol"
-	"github.com/maxpert/amqp-go/storage"
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 // startWirePanicBrokerServer builds a real server whose UnifiedBroker is pb
-// wrapping a real storage broker, so tests can inject panics/errors.
+// wrapping a real cluster broker, so tests can inject panics/errors.
 func startWirePanicBrokerServer(t *testing.T, pb *panicBroker, tweak func(*Server)) (*Server, string) {
 	t.Helper()
 	cfg := config.DefaultConfig()
 	cfg.Network.Address = "127.0.0.1:0"
 	cfg.Storage.Path = t.TempDir()
 	cfg.Server.LogLevel = "silent"
-	storageImpl, err := storage.NewStorageEngineWithDataDir(cfg.Storage.Path)
+	baseSrv, err := NewServerBuilder().WithConfig(cfg).Build()
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = storageImpl.Close() })
-	storageBroker := broker.NewStorageBroker(storageImpl, cfg.GetEngine())
-	t.Cleanup(storageBroker.Close)
-	pb.UnifiedBroker = NewStorageBrokerAdapter(storageBroker)
-	srv, err := NewServerBuilder().WithConfig(cfg).WithUnifiedBroker(pb).WithStorage(storageImpl).Build()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = baseSrv.Shutdown(ctx)
+	})
+	pb.UnifiedBroker = baseSrv.Broker
+	srv, err := NewServerBuilder().WithConfig(cfg).WithUnifiedBroker(pb).Build()
 	require.NoError(t, err)
 	if tweak != nil {
 		tweak(srv)

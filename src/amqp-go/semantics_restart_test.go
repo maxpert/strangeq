@@ -4,29 +4,13 @@ package main
 // and headers numeric-binding survival.
 
 import (
-	"strings"
 	"testing"
 	"time"
 
-	"github.com/maxpert/amqp-go/interfaces"
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-// recoveryFaultsFor returns the unsafe-recovery faults whose artifact names
-// the given entity.
-func recoveryFaultsFor(s interface {
-	UnsafeRecoveryFaults() []*interfaces.RecoveryFault
-}, name string) []*interfaces.RecoveryFault {
-	var out []*interfaces.RecoveryFault
-	for _, f := range s.UnsafeRecoveryFaults() {
-		if strings.Contains(f.Artifact, name) {
-			out = append(out, f)
-		}
-	}
-	return out
-}
 
 // TestRecovery_RedeclareWithArgs_NoDegradedFault: a durable queue with
 // typed x-args ({x-message-ttl:int32, x-dead-letter-exchange:string,
@@ -61,11 +45,6 @@ func TestRecovery_RedeclareWithArgs_NoDegradedFault(t *testing.T) {
 	require.NoError(t, conn.Close())
 
 	b.restart()
-
-	// No recovery fault names either entity (recovery's self-redeclare was
-	// reflexive through the CBOR-decoded argument widths).
-	require.Empty(t, recoveryFaultsFor(b.srv, "dq"), "no degraded fault for the queue")
-	require.Empty(t, recoveryFaultsFor(b.srv, "dx"), "no degraded fault for the exchange")
 
 	conn2, err := amqp.Dial(b.uri)
 	require.NoError(t, err)
@@ -178,8 +157,6 @@ func TestHeaders_BindingSurvivesRestart(t *testing.T) {
 	// (Consume+ack now; the point of the test is the post-restart publish.)
 
 	b.restart()
-	require.Empty(t, recoveryFaultsFor(b.srv, "hq"), "no degraded fault for hq")
-	require.Empty(t, recoveryFaultsFor(b.srv, "hx"), "no degraded fault for hx")
 
 	conn2, err := amqp.Dial(b.uri)
 	require.NoError(t, err)

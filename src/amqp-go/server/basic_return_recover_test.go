@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"io"
 	"net"
@@ -9,32 +10,27 @@ import (
 	"time"
 
 	"github.com/maxpert/amqp-go/broker"
-	"github.com/maxpert/amqp-go/interfaces"
+	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/protocol"
-	"github.com/maxpert/amqp-go/storage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// createTestStorageBroker creates a StorageBroker with a temp-dir storage for
-// broker-level unit tests that need direct access to *broker.StorageBroker
-// (bypassing the UnifiedBroker adapter).
-func createTestStorageBroker(t testing.TB) (*broker.StorageBroker, func()) {
+// createTestStorageBroker builds a unified server with a temp-dir Raft cluster
+// and returns its UnifiedBroker plus a cleanup function.
+func createTestStorageBroker(t testing.TB) (UnifiedBroker, func()) {
 	t.Helper()
-	tmpDir := t.TempDir()
-	store, err := storage.NewStorageEngineWithDataDir(tmpDir)
+	cfg := config.DefaultConfig()
+	cfg.Storage.Path = t.TempDir()
+	srv, err := NewServerBuilder().WithConfig(cfg).WithZapLogger("silent").Build()
 	if err != nil {
-		t.Fatalf("failed to create storage: %v", err)
+		t.Fatalf("failed to build server: %v", err)
 	}
-	engineConfig := interfaces.EngineConfig{
-		MaxQueueBacklog:         52428,
-		WALBatchSize:            1000,
-		WALBatchTimeoutMS:       10,
-		ConsumerSelectTimeoutMS: 1,
-		ConsumerMaxBatchSize:    100,
+	return srv.Broker, func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
 	}
-	br := broker.NewStorageBroker(store, engineConfig)
-	return br, func() {}
 }
 
 // parseMethodFrame extracts classID, methodID, and method payload from a

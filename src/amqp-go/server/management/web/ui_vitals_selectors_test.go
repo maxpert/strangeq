@@ -11,7 +11,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/maxpert/amqp-go/storage"
 	"github.com/stretchr/testify/require"
 )
 
@@ -76,13 +75,20 @@ var labelDomains = map[string]map[string]bool{
 	},
 }
 
+// walFullFlushSites is the static list of amqp_wal_full_flush_total site labels.
+var walFullFlushSites = []string{
+	"group_commit", "tx_confirm", "tx_dir", "roll_dir", "preopen_flush",
+	"reclaim_dir", "compaction_file", "compaction_dir", "segment_seal",
+	"segment_temp", "segment_dir", "segment_close", "segment_mkdir",
+	"metadata_file", "metadata_dir", "repair", "boot_tail", "boot_mkdir",
+	"close", "dir_full", "fence_fallback",
+}
+
 // walFullFlushSiteDomain builds the site-label domain for
-// amqp_wal_full_flush_total from the producer's own list, so a new site label
-// cannot silently fall outside the gate.
+// amqp_wal_full_flush_total from walFullFlushSites.
 func walFullFlushSiteDomain() map[string]bool {
-	sites := storage.WALFullFlushSites()
-	dom := make(map[string]bool, len(sites))
-	for _, s := range sites {
+	dom := make(map[string]bool, len(walFullFlushSites))
+	for _, s := range walFullFlushSites {
 		dom[s] = true
 	}
 	return dom
@@ -560,7 +566,7 @@ func TestUI_VitalsSelectorWalFullFlushExclusion(t *testing.T) {
 
 	dom := labelDomains["amqp_wal_full_flush_total"]
 	require.NotEmpty(t, dom, "amqp_wal_full_flush_total has no pinned site domain")
-	for _, site := range storage.WALFullFlushSites() {
+	for _, site := range walFullFlushSites {
 		if !dom[site] {
 			t.Errorf("producer site %q is not in the pinned domain", site)
 		}

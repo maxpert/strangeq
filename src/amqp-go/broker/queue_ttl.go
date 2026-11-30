@@ -4,19 +4,12 @@ package broker
 //
 // Effective TTL for a message is min(per-message x-expiration, queue
 // x-message-ttl). At publish we stamp the enqueue instant into the durable
-// protocol.Message.EnqueueUnixMilli field (durable); the effective
-// deadline is (EnqueueUnixMilli + effectiveTTL) recomputed at every check
-// against the (test-overridable) wall clock. Storing the enqueue instant rather
-// than a pre-computed deadline keeps the anchor honest, lets a fanned-out
-// message share one anchor across queues with different queue-level TTLs, and
-// makes recovery replay a plain wall-clock re-evaluation.
-//
-// Expired messages are dead-lettered (reason=expired) through the frozen dead-letter seam
-// when a DLX is configured, else dropped, at the delivery-time head-check
-// (deliverMessage + GetMessageForGet) and by a bounded per-queue background
-// reaper (see queue_reaper.go). The single QueueState.Policy() load in
-// deliverMessage plus the EnqueueUnixMilli==0 gate keep the no-TTL delivery path
-// free of any wall-clock read (BenchmarkDeliver_NoTTL_ZeroCost).
+// protocol.Message.EnqueueUnixMilli field; the effective deadline is
+// (EnqueueUnixMilli + effectiveTTL) recomputed at every check against the
+// wall clock. Storing the enqueue instant rather than a pre-computed deadline
+// keeps the anchor honest, lets a fanned-out message share one anchor across
+// queues with different queue-level TTLs, and makes recovery replay a plain
+// wall-clock re-evaluation.
 
 import (
 	"strconv"

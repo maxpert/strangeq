@@ -101,39 +101,6 @@ BENCH_SERVER_REGEX := ^BenchmarkProcessCompleteMessage$$
 # ~300ms. The root and broker packages keep BENCH_TIME.
 BENCH_TIME_SERVER ?= 1500000x
 
-# ---- storage ---------------------------------------------------------------
-#
-# Four of the storage benchmarks are gated. Their noise was measured on the
-# gating machine at -count=10 and is small enough to resolve a 2% change:
-#
-#   GetConsumerPendingAcks_Indexed  sec/op +-2%   B/op +-0%   allocs/op +-0%
-#   SegmentWriteReadWithMetadata    sec/op +-1%   B/op +-0%   allocs/op +-0%
-#   WALReadWithCache                sec/op +-3%   B/op +-0%   allocs/op +-0%
-#   SharedWAL_Acknowledge           sec/op +-3%   B/op +-0%   allocs/op +-0%
-#
-# The other storage benchmarks are excluded:
-#   * the fsync-bound write path (SharedWAL_SingleQueueWrites,
-#     _MultiQueueWrites, _MessageSizes/*, _QueueScaling/*, WALWrite_Sequential,
-#     PublishDurable1P1C, AppendMessageRecord_NoProps) sits at ~2.7 ms/op on
-#     macOS (one F_FULLFSYNC per operation). A 2% sec/op gate over those
-#     measures the disk, not the diff, and their fsync'd setup makes a
-#     -count=10 capture cost minutes per benchmark.
-#   * the concurrency-bound set (SharedWAL_ConcurrentWrites, WALWrite_Parallel
-#     at SetParallelism(16), Single/MultiQueueConcurrentPublish,
-#     ConcurrentGetAndDelete) is goroutine-scheduling bound.
-#   * DeleteMessage and GetMessageRingBuffer index a fixed 1000/10000-message
-#     fixture with `i % numMessages`, so once b.N exceeds the fixture the
-#     operation being measured changes character.
-#   * GetConsumerPendingAcks_FullScanBaseline is an intentional O(n) control
-#     that exists only to be compared against the Indexed variant.
-#   * SharedWAL_Read pre-populates 10000 fsync'd messages per sample; its CV
-#     could not be resolved within the measurement budget.
-#
-# No storage benchmark exercises WAL recovery, so a passing bench-gate says
-# nothing about the performance of recovery changes.
-BENCH_STORAGE_REGEX := ^Benchmark(GetConsumerPendingAcks_Indexed|SegmentWriteReadWithMetadata|WALReadWithCache|SharedWAL_Acknowledge)$$
-BENCH_TIME_STORAGE  ?= 200000x
-
 # BENCH_SUITE is the single definition of what the gate measures and how.
 # bench-gate and bench-baseline-refresh both expand it, so the gated run and
 # the baseline run always use the same packages, -bench regex, -benchtime and
@@ -144,7 +111,6 @@ define BENCH_SUITE
 go test . -run='^$$' -bench='$(BENCH_ROOT_REGEX)' -benchmem -benchtime=$(BENCH_TIME) -count=$(BENCH_COUNT) >> $(1)
 go test ./broker -run='^$$' -bench='$(BENCH_BROKER_REGEX)' -benchmem -benchtime=$(BENCH_TIME) -count=$(BENCH_COUNT) >> $(1)
 go test ./server -run='^$$' -bench='$(BENCH_SERVER_REGEX)' -benchmem -benchtime=$(BENCH_TIME_SERVER) -count=$(BENCH_COUNT) >> $(1)
-go test ./storage -run='^$$' -bench='$(BENCH_STORAGE_REGEX)' -benchmem -benchtime=$(BENCH_TIME_STORAGE) -count=$(BENCH_COUNT) >> $(1)
 endef
 
 # Runs the in-scope benchmarks against the current worktree and gates the

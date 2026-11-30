@@ -14,11 +14,9 @@ import (
 	"time"
 
 	"github.com/maxpert/amqp-go/auth"
-	"github.com/maxpert/amqp-go/broker"
 	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/protocol"
 	"github.com/maxpert/amqp-go/server"
-	"github.com/maxpert/amqp-go/storage"
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -416,12 +414,12 @@ func (p *rootPanicBroker) PublishMessageAdmitted(exchangeName, routingKey string
 func TestPanicRecovery(t *testing.T) {
 	cfg := isolatedTestConfig(t, "127.0.0.1:0")
 	cfg.Server.LogLevel = "silent"
-	st, err := storage.NewStorageEngineWithDataDir(cfg.Storage.Path)
+	baseSrv, err := server.NewServerBuilder().WithConfig(cfg).Build()
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = st.Close() })
+	t.Cleanup(func() { testShutdownServer(t, baseSrv) })
 	pb := &rootPanicBroker{declarePanic: "boom-q"}
-	pb.UnifiedBroker = server.NewStorageBrokerAdapter(broker.NewStorageBroker(st, cfg.GetEngine()))
-	srv, err := server.NewServerBuilder().WithConfig(cfg).WithUnifiedBroker(pb).WithStorage(st).Build()
+	pb.UnifiedBroker = baseSrv.Broker
+	srv, err := server.NewServerBuilder().WithConfig(cfg).WithUnifiedBroker(pb).Build()
 	require.NoError(t, err)
 	waitForListening(t, srv)
 	t.Cleanup(func() {

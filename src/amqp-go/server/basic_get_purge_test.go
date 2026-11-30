@@ -1,18 +1,16 @@
 package server
 
 import (
+	"context"
 	"encoding/binary"
 	"net"
 	"testing"
 	"time"
 
-	"github.com/maxpert/amqp-go/broker"
 	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/protocol"
-	"github.com/maxpert/amqp-go/storage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/zap"
 )
 
 // ---------------------------------------------------------------------------
@@ -21,25 +19,19 @@ import (
 
 func newGetPurgeTestServer(t *testing.T) *Server {
 	t.Helper()
-	logger := zap.NewNop()
 	cfg := config.DefaultConfig()
 	cfg.Storage.Path = t.TempDir()
 
-	storageImpl, err := storage.NewStorageEngineWithDataDir(cfg.Storage.Path)
+	srv, err := NewServerBuilder().WithConfig(cfg).WithZapLogger("silent").Build()
 	if err != nil {
-		t.Fatalf("failed to create storage: %v", err)
+		t.Fatalf("failed to build server: %v", err)
 	}
-	storageBroker := broker.NewStorageBroker(storageImpl, cfg.GetEngine())
-	unifiedBroker := NewStorageBrokerAdapter(storageBroker)
-
-	return &Server{
-		Addr:             ":0",
-		Connections:      make(map[string]*protocol.Connection),
-		Log:              logger,
-		Broker:           unifiedBroker,
-		Config:           cfg,
-		MetricsCollector: &NoOpMetricsCollector{},
-	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	})
+	return srv
 }
 
 // newPipeConnWithFrames creates a protocol.Connection backed by a net.Pipe.

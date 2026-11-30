@@ -34,13 +34,7 @@ func aggressiveServer(t *testing.T, fsync bool, ringSize int, walChanBuf int) (s
 	if fsync {
 		cfg.Storage.Durability = interfaces.DurabilityBarrier
 	} else {
-		cfg.Storage.Durability = interfaces.DurabilityNone
-	}
-	if ringSize > 0 {
-		cfg.Engine.MaxQueueBacklog = uint64(ringSize) * 80 / 100
-	}
-	if walChanBuf > 0 {
-		cfg.Engine.WALChannelBuffer = walChanBuf
+		cfg.Storage.Durability = interfaces.DurabilityProcess
 	}
 
 	srv, err := server.NewServerBuilder().WithConfig(cfg).Build()

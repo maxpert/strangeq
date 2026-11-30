@@ -74,11 +74,5 @@ func topicMatch(pattern, key string) bool {
 	return true
 }
 
-// matchTopicPattern is kept as the single call-site seam (collectTargetQueues
-// uses it per binding); it now delegates to the iterative matcher.
-func (b *StorageBroker) matchTopicPattern(pattern, routingKey string) bool {
-	return topicMatch(pattern, routingKey)
-}
-
 // MatchTopicPattern reports whether a routing key matches an AMQP topic binding.
 func MatchTopicPattern(pattern, routingKey string) bool { return topicMatch(pattern, routingKey) }

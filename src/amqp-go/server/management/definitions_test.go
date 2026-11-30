@@ -518,7 +518,7 @@ func TestDefinitionsImport_CapCountsExistingQueue(t *testing.T) {
 // TestDefinitionsImport_BindingDedupRealBroker pins the REAL binding seam:
 // definitions.go's currentTopology consumes the same
 // broker.BindingView seam handlers_bindings.go names, so against the real
-// StorageBrokerAdapter the planner sees the live topology. Importing one
+// ClusterBroker the planner sees the live topology. Importing one
 // binding TWICE must report it `skipped`/"equivalent" the second time and
 // create nothing.
 func TestDefinitionsImport_BindingDedupRealBroker(t *testing.T) {

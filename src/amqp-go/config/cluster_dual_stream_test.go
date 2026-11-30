@@ -12,7 +12,7 @@ func TestClusterDualStreamOptInRequiresJournalAndRangeSync(t *testing.T) {
 	defaults := DefaultConfig()
 	require.False(t, defaults.Cluster.ExperimentalRaftJournalDualStream)
 	defaults.Cluster.ExperimentalRaftJournalDualStream = true
-	require.ErrorContains(t, defaults.Validate(), "cluster.id")
+	require.ErrorContains(t, defaults.Validate(), "experimental_raft_journal_dual_stream requires experimental_raft_range_sync")
 
 	path := filepath.Join(t.TempDir(), "broker.yml")
 	require.NoError(t, os.WriteFile(path, []byte(`

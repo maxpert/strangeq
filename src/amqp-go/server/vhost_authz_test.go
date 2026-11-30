@@ -1,19 +1,18 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/maxpert/amqp-go/auth"
-	"github.com/maxpert/amqp-go/broker"
 	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/interfaces"
 	"github.com/maxpert/amqp-go/protocol"
-	"github.com/maxpert/amqp-go/storage"
-	"go.uber.org/zap"
 )
 
 // ============================================================================
@@ -81,41 +80,31 @@ func encodeConnectionOpen(t *testing.T, vhost string) []byte {
 
 func newAuthzTestServer(t *testing.T, authEnabled bool, authenticator interfaces.Authenticator) *Server {
 	t.Helper()
-	logger := zap.NewNop()
 	cfg := config.DefaultConfig()
 	cfg.Storage.Path = t.TempDir()
 	cfg.Security.AuthenticationEnabled = authEnabled
 	cfg.Security.AuthorizationEnabled = authEnabled
 
-	storageImpl, err := storage.NewStorageEngineWithDataDir(cfg.Storage.Path)
+	b := NewServerBuilder().WithConfig(cfg).WithZapLogger("silent")
+	if authEnabled && authenticator != nil {
+		b = b.WithAuthenticator(authenticator)
+	}
+	srv, err := b.Build()
 	if err != nil {
-		t.Fatalf("failed to create storage: %v", err)
+		t.Fatalf("failed to build server: %v", err)
 	}
-	storageBroker := broker.NewStorageBroker(storageImpl, cfg.GetEngine())
-	unifiedBroker := NewStorageBrokerAdapter(storageBroker)
-
-	srv := &Server{
-		Addr:             ":0",
-		Connections:      make(map[string]*protocol.Connection),
-		Log:              logger,
-		Broker:           unifiedBroker,
-		Config:           cfg,
-		MetricsCollector: &NoOpMetricsCollector{},
-		Authenticator:    authenticator,
-	}
-	if authenticator != nil {
-		registry := auth.NewRegistry()
-		registry.Register(&auth.PlainMechanism{})
-		srv.MechanismRegistry = NewMechanismRegistryAdapter(registry)
-	}
-	// A bare &Server{} has ownsBroker=false, ownsStorage=false and
-	// storage==nil, so Shutdown closes neither. Close explicitly, broker FIRST
-	// (it stops the per-queue reapers), storage second.
-	t.Cleanup(func() {
-		storageBroker.Close() // does NOT close storage
-		if err := storageImpl.Close(); err != nil {
-			t.Logf("test storage close: %v", err)
+	if !authEnabled {
+		srv.Authenticator = authenticator
+		if authenticator != nil {
+			registry := auth.NewRegistry()
+			registry.Register(&auth.PlainMechanism{})
+			srv.MechanismRegistry = NewMechanismRegistryAdapter(registry)
 		}
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
 	})
 	return srv
 }

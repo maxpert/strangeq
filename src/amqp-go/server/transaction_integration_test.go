@@ -1,18 +1,16 @@
 package server
 
 import (
+	"context"
 	"encoding/binary"
 	"testing"
+	"time"
 
-	"github.com/maxpert/amqp-go/broker"
 	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/interfaces"
 	"github.com/maxpert/amqp-go/protocol"
-	"github.com/maxpert/amqp-go/storage"
-	"github.com/maxpert/amqp-go/transaction"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/zap"
 )
 
 // ---------------------------------------------------------------------------
@@ -21,39 +19,19 @@ import (
 
 func newTransactionTestServer(t *testing.T) *Server {
 	t.Helper()
-	logger := zap.NewNop()
 	cfg := config.DefaultConfig()
 	cfg.Storage.Path = t.TempDir()
 
-	storageImpl, err := storage.NewStorageEngineWithDataDir(cfg.Storage.Path)
+	srv, err := NewServerBuilder().WithConfig(cfg).WithZapLogger("silent").Build()
 	if err != nil {
-		t.Fatalf("failed to create storage: %v", err)
+		t.Fatalf("failed to build server: %v", err)
 	}
-	storageBroker := broker.NewStorageBroker(storageImpl, cfg.GetEngine())
-	unifiedBroker := NewStorageBrokerAdapter(storageBroker)
-
-	tm := transaction.NewTransactionManager()
-	executor := transaction.NewUnifiedBrokerExecutor(unifiedBroker)
-	tm.SetExecutor(executor)
-
-	// Bare &Server{} ⇒ Shutdown closes neither broker nor storage. Close
-	// explicitly, broker FIRST then storage.
 	t.Cleanup(func() {
-		storageBroker.Close() // does NOT close storage
-		if err := storageImpl.Close(); err != nil {
-			t.Logf("test storage close: %v", err)
-		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
 	})
-
-	return &Server{
-		Addr:               ":0",
-		Connections:        make(map[string]*protocol.Connection),
-		Log:                logger,
-		Broker:             unifiedBroker,
-		Config:             cfg,
-		MetricsCollector:   &NoOpMetricsCollector{},
-		TransactionManager: tm,
-	}
+	return srv
 }
 
 func makePendingMessage(exchange, routingKey, body string) *protocol.PendingMessage {
@@ -68,6 +46,12 @@ func makePendingMessage(exchange, routingKey, body string) *protocol.PendingMess
 		Body:     []byte(body),
 		Received: uint64(len(body)),
 	}
+}
+
+func makeDurablePendingMessage(exchange, routingKey, body string) *protocol.PendingMessage {
+	pm := makePendingMessage(exchange, routingKey, body)
+	pm.Header.DeliveryMode = 2
+	return pm
 }
 
 // The ack/reject/nack payload builders emit the AMQP 0.9.1 wire format:

@@ -104,12 +104,6 @@ func newFlagSet() (*flag.FlagSet, *cliOptions) {
 	fs.String("tls-key", "", "Path to TLS private key file (PEM)")
 	fs.String("tls-ca", "", "Path to TLS CA file for mutual TLS client verification (PEM)")
 
-	fs.Bool("unsafe-recovery", false,
-		"DATA-LOSS SWITCH. Start even when recovery cannot be completed safely, DISCARDING every artifact the broker could not recover. "+
-			"Each discarded artifact is logged by path at ERROR level, the amqp_unsafe_recovery_discarded_artifacts gauge is pinned above zero "+
-			"for the lifetime of the process, and the broker re-warns every 5 minutes. Confirmed durable messages in the discarded artifacts are "+
-			"NOT recovered. Prefer restoring from a backup, or moving the named files aside so you still have them, before using this.")
-
 	return fs, o
 }
 
@@ -127,8 +121,6 @@ func applyFlagOverrides(cfg *config.AMQPConfig, fs *flag.FlagSet) error {
 			cfg.Security.TLSKeyFile = value
 		case "tls-ca":
 			cfg.Security.TLSCAFile = value
-		case "unsafe-recovery":
-			cfg.Storage.UnsafeRecovery = value == "true"
 		case "enable-telemetry":
 			cfg.Telemetry.Enabled = value == "true"
 		case "telemetry-port":
@@ -243,9 +235,6 @@ func main() {
 	if cfg.Telemetry.PprofEnabled && !cfg.Telemetry.Enabled {
 		fmt.Fprintln(os.Stderr, "warning: --enable-pprof has no effect without --enable-telemetry")
 	}
-	if cfg.Storage.UnsafeRecovery {
-		fmt.Println("*** --unsafe-recovery IS SET: this broker may have discarded unrecoverable data at boot. See the log lines above. ***")
-	}
 
 	if *opts.initializeCluster {
 		if _, err := openCluster(cfg, true); err != nil {
@@ -253,10 +242,6 @@ func main() {
 		}
 		fmt.Println("Cluster voter storage initialized")
 		return
-	}
-
-	if _, err := applyUnifiedEngineDefault(cfg, *opts.initializeCluster); err != nil {
-		log.Fatalf("Invalid storage engine configuration: %v", err)
 	}
 
 	// Daemon stages. Stage 0 waits for READY; stage 1 detaches and forks; the
@@ -283,7 +268,7 @@ func main() {
 
 	// Collector must exist before Build (the server binds it for hot-path
 	// counters). The HTTP server is constructed only after Build returns, so
-	// /health cannot report ready while recovery is still replaying the WAL.
+	// /health cannot report ready while recovery is still replaying the journal.
 	var collector *metrics.Collector
 	if cfg.Telemetry.Enabled || demoControl != nil {
 		collector = metrics.NewCollector("amqp")

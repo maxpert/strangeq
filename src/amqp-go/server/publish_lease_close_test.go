@@ -7,54 +7,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maxpert/amqp-go/broker"
 	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/protocol"
-	"github.com/maxpert/amqp-go/storage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-// A connection whose reader is parked in a lease wait when the
-// server closes it must have the wait cancelled (failConnection → leaseCancel)
-// and keep reading so the close handshake completes.
-func TestLease_GatedWaitCancelledForCloseHandshake(t *testing.T) {
-	release := gateWALWrite(t)
-	srv, addr, _, _, _ := leaseServer(t, 1<<20, nil, nil)
-
-	// A: one durable publish holds the whole budget behind the gated fsync.
-	a := dialRaw(t, addr)
-	a.handshake("guest", "guest", 4, 0)
-	a.openChannel(1)
-	a.declareQueue(1, "sl4c-q")
-	leaseConfirmSelect(t, a, 1)
-	leaseSendPublish(t, a, 1, "", "sl4c-q", leaseBody(700<<10), true)
-	require.Eventually(t, func() bool { return leaseUsed(srv) >= 717744 }, 30*time.Second, time.Millisecond)
-
-	// A's second header parks in the lease wait.
-	leaseSendMethod(t, a, 1, "", "sl4c-q", false)
-	leaseSendHeader(t, a, 1, 700<<10, true, "")
-	require.Eventually(t, func() bool { return leaseWaiters(srv) == 1 }, 30*time.Second, time.Millisecond)
-
-	// The server closes A (any failConnection trigger) while A is parked.
-	srv.Mutex.RLock()
-	var aConn *protocol.Connection
-	for _, c := range srv.Connections {
-		aConn = c
-	}
-	srv.Mutex.RUnlock()
-	require.NotNil(t, aConn)
-	rt := srv.runtimeFor(aConn)
-	go srv.failConnection(rt, 320, "CONNECTION_FORCED - test", 0, 0)
-
-	// A reads connection.close, replies close-ok; the cancelled wait must let
-	// the reader keep reading it, and the close handshake completes (EOF).
-	a.expectConnectionClose(320)
-	a.send(0, 10, 51, []byte{}) // connection.close-ok
-	a.expectEOF()
-	require.Eventually(t, func() bool { return leaseWaiters(srv) == 0 }, 30*time.Second, time.Millisecond)
-	release()
-}
 
 // An invalid frame on a healthy connection closes it with a clean
 // close handshake (close → close-ok → EOF), no lease interference.
@@ -100,19 +57,23 @@ func (w *wedgingBroker) PublishMessageAsyncConfirm(exchangeName, routingKey stri
 // queued, a header's lease wait is cancelled by the stall guard (no processor progress for
 // writeTimeout) and the connection closes with 506.
 func TestLease_ProcessorStallCloses506(t *testing.T) {
-	tmpDir := t.TempDir()
-	store, err := storage.NewStorageEngineWithDataDir(tmpDir)
+	cfg := config.DefaultConfig()
+	cfg.Network.Address = "127.0.0.1:0"
+	cfg.Storage.Path = t.TempDir()
+	cfg.Server.LogLevel = "silent"
+	cfg.Network.PublishInflightBudgetBytes = 1 << 20
+	baseSrv, err := NewServerBuilder().WithConfig(cfg).Build()
 	require.NoError(t, err)
-	wedge := &wedgingBroker{UnifiedBroker: NewStorageBrokerAdapter(broker.NewStorageBroker(store, config.DefaultConfig().GetEngine())), gate: make(chan struct{})}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = baseSrv.Shutdown(ctx)
+	})
+	wedge := &wedgingBroker{UnifiedBroker: baseSrv.Broker, gate: make(chan struct{})}
 	var unwedge sync.Once
 	t.Cleanup(func() { unwedge.Do(func() { close(wedge.gate) }) }) // unwedge so shutdown can finish
 
-	cfg := config.DefaultConfig()
-	cfg.Network.Address = "127.0.0.1:0"
-	cfg.Storage.Path = tmpDir
-	cfg.Server.LogLevel = "silent"
-	cfg.Network.PublishInflightBudgetBytes = 1 << 20
-	srv, err := NewServerBuilder().WithConfig(cfg).WithStorage(store).WithUnifiedBroker(wedge).Build()
+	srv, err := NewServerBuilder().WithConfig(cfg).WithUnifiedBroker(wedge).Build()
 	require.NoError(t, err)
 	srv.writeTimeoutOverride = 200 * time.Millisecond
 	probe := &leaseMetricProbe{}
@@ -191,15 +152,19 @@ func (p *panicUnregisterBroker) PublishMessageAdmitted(exchangeName, routingKey 
 }
 
 func TestLease_CleanupPanicCannotLeakLeases(t *testing.T) {
-	tmpDir := t.TempDir()
-	store, err := storage.NewStorageEngineWithDataDir(tmpDir)
-	require.NoError(t, err)
 	cfg := config.DefaultConfig()
 	cfg.Network.Address = "127.0.0.1:0"
-	cfg.Storage.Path = tmpDir
+	cfg.Storage.Path = t.TempDir()
 	cfg.Server.LogLevel = "silent"
-	pb := &panicUnregisterBroker{UnifiedBroker: NewStorageBrokerAdapter(broker.NewStorageBroker(store, cfg.GetEngine()))}
-	srv, err := NewServerBuilder().WithConfig(cfg).WithStorage(store).WithUnifiedBroker(pb).Build()
+	baseSrv, err := NewServerBuilder().WithConfig(cfg).Build()
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = baseSrv.Shutdown(ctx)
+	})
+	pb := &panicUnregisterBroker{UnifiedBroker: baseSrv.Broker}
+	srv, err := NewServerBuilder().WithConfig(cfg).WithUnifiedBroker(pb).Build()
 	require.NoError(t, err)
 	created := &atomic.Int64{}
 	released := &atomic.Int64{}

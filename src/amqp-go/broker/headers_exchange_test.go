@@ -15,9 +15,6 @@ import (
 // A plain reflect.DeepEqual would never match an int8 binding against an int32
 // header, nor a CBOR-recovered uint64/int64 binding after restart.
 func TestHeaders_NumericWidth_Parity(t *testing.T) {
-	b, cleanup := createTestBroker(t)
-	defer cleanup()
-
 	cases := []struct {
 		name    string
 		binding interface{}
@@ -43,7 +40,7 @@ func TestHeaders_NumericWidth_Parity(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			bind := map[string]interface{}{"k": tc.binding}
 			hdr := map[string]interface{}{"k": tc.header}
-			assert.Equal(t, tc.want, b.matchHeaders(bind, hdr),
+			assert.Equal(t, tc.want, MatchHeaders(bind, hdr),
 				"binding %v (%T) vs header %v (%T)", tc.binding, tc.binding, tc.header, tc.header)
 		})
 	}
@@ -53,118 +50,71 @@ func TestHeaders_NumericWidth_Parity(t *testing.T) {
 // check: it matches a header present with any value (including a void value),
 // and does not match when the key is absent.
 func TestHeaders_VoidAbsent(t *testing.T) {
-	b, cleanup := createTestBroker(t)
-	defer cleanup()
-
 	bind := map[string]interface{}{"k": nil}
-	assert.True(t, b.matchHeaders(bind, map[string]interface{}{"k": "anything"}), "void binding matches any value")
-	assert.True(t, b.matchHeaders(bind, map[string]interface{}{"k": int32(42)}), "void binding matches typed value")
-	assert.True(t, b.matchHeaders(bind, map[string]interface{}{"k": nil}), "void binding matches void header")
-	assert.False(t, b.matchHeaders(bind, map[string]interface{}{"other": 1}), "void binding requires presence")
-	assert.False(t, b.matchHeaders(bind, nil), "void binding requires presence (nil headers)")
+	assert.True(t, MatchHeaders(bind, map[string]interface{}{"k": "anything"}), "void binding matches any value")
+	assert.True(t, MatchHeaders(bind, map[string]interface{}{"k": int32(42)}), "void binding matches typed value")
+	assert.True(t, MatchHeaders(bind, map[string]interface{}{"k": nil}), "void binding matches void header")
+	assert.False(t, MatchHeaders(bind, map[string]interface{}{"other": 1}), "void binding requires presence")
+	assert.False(t, MatchHeaders(bind, nil), "void binding requires presence (nil headers)")
 
 	// Inverted: a typed binding never matches a void/absent header.
 	typed := map[string]interface{}{"k": "v"}
-	assert.False(t, b.matchHeaders(typed, map[string]interface{}{"k": nil}), "typed binding vs void header")
-	assert.False(t, b.matchHeaders(typed, nil), "typed binding vs nil headers")
+	assert.False(t, MatchHeaders(typed, map[string]interface{}{"k": nil}), "typed binding vs void header")
+	assert.False(t, MatchHeaders(typed, nil), "typed binding vs nil headers")
 }
 
 // TestHeaders_XMatchOnly_AllAny checks that match_all([]) = true and
 // match_any([]) = false. A nil or empty binding is mode "all" with zero keys, so
 // it matches every message.
 func TestHeaders_XMatchOnly_AllAny(t *testing.T) {
-	b, cleanup := createTestBroker(t)
-	defer cleanup()
-
 	hdr := map[string]interface{}{"h1": "v1"}
-	assert.True(t, b.matchHeaders(map[string]interface{}{"x-match": "all"}, hdr), "{x-match:all} matches anything")
-	assert.False(t, b.matchHeaders(map[string]interface{}{"x-match": "any"}, hdr), "{x-match:any} matches nothing")
-	assert.True(t, b.matchHeaders(map[string]interface{}{}, hdr), "empty binding matches everything")
-	assert.True(t, b.matchHeaders(nil, hdr), "nil binding matches everything")
-	assert.True(t, b.matchHeaders(nil, nil), "nil binding matches nil headers")
-	assert.False(t, b.matchHeaders(map[string]interface{}{"x-match": "any"}, nil), "{x-match:any} matches nothing, nil headers")
-	assert.True(t, b.matchHeaders(map[string]interface{}{"x-match": "all-with-x"}, hdr), "{x-match:all-with-x} zero keys matches")
-	assert.False(t, b.matchHeaders(map[string]interface{}{"x-match": "any-with-x"}, hdr), "{x-match:any-with-x} zero keys never matches")
+	assert.True(t, MatchHeaders(map[string]interface{}{"x-match": "all"}, hdr), "{x-match:all} matches anything")
+	assert.False(t, MatchHeaders(map[string]interface{}{"x-match": "any"}, hdr), "{x-match:any} matches nothing")
+	assert.True(t, MatchHeaders(map[string]interface{}{}, hdr), "empty binding matches everything")
+	assert.True(t, MatchHeaders(nil, hdr), "nil binding matches everything")
+	assert.True(t, MatchHeaders(nil, nil), "nil binding matches nil headers")
+	assert.False(t, MatchHeaders(map[string]interface{}{"x-match": "any"}, nil), "{x-match:any} matches nothing, nil headers")
+	assert.True(t, MatchHeaders(map[string]interface{}{"x-match": "all-with-x"}, hdr), "{x-match:all-with-x} zero keys matches")
+	assert.False(t, MatchHeaders(map[string]interface{}{"x-match": "any-with-x"}, hdr), "{x-match:any-with-x} zero keys never matches")
 }
 
 // TestHeaders_XPrefixedBindingKeysIgnored_AndWithX checks that x-* binding
 // keys are skipped except under *-with-x modes.
 func TestHeaders_XPrefixedBindingKeysIgnored_AndWithX(t *testing.T) {
-	b, cleanup := createTestBroker(t)
-	defer cleanup()
-
 	hdr := map[string]interface{}{"h1": "v1"}
 	// x-foo skipped under all/any: matches a message without x-foo.
-	assert.True(t, b.matchHeaders(map[string]interface{}{"x-match": "all", "x-foo": 1, "h1": "v1"}, hdr))
-	assert.True(t, b.matchHeaders(map[string]interface{}{"x-match": "any", "x-foo": 1, "h1": "v1"}, hdr))
+	assert.True(t, MatchHeaders(map[string]interface{}{"x-match": "all", "x-foo": 1, "h1": "v1"}, hdr))
+	assert.True(t, MatchHeaders(map[string]interface{}{"x-match": "any", "x-foo": 1, "h1": "v1"}, hdr))
 	// Under all-with-x, x-foo is a real requirement.
-	assert.False(t, b.matchHeaders(map[string]interface{}{"x-match": "all-with-x", "x-foo": 1, "h1": "v1"}, hdr))
-	assert.True(t, b.matchHeaders(map[string]interface{}{"x-match": "all-with-x", "x-foo": 1, "h1": "v1"},
+	assert.False(t, MatchHeaders(map[string]interface{}{"x-match": "all-with-x", "x-foo": 1, "h1": "v1"}, hdr))
+	assert.True(t, MatchHeaders(map[string]interface{}{"x-match": "all-with-x", "x-foo": 1, "h1": "v1"},
 		map[string]interface{}{"h1": "v1", "x-foo": 1}))
 	// Under any-with-x, x-foo alone can satisfy.
-	assert.True(t, b.matchHeaders(map[string]interface{}{"x-match": "any-with-x", "x-foo": 1, "h1": "nope"},
+	assert.True(t, MatchHeaders(map[string]interface{}{"x-match": "any-with-x", "x-foo": 1, "h1": "nope"},
 		map[string]interface{}{"h1": "v1", "x-foo": 1}))
-	assert.False(t, b.matchHeaders(map[string]interface{}{"x-match": "any-with-x", "x-foo": 1, "h1": "nope"}, hdr))
+	assert.False(t, MatchHeaders(map[string]interface{}{"x-match": "any-with-x", "x-foo": 1, "h1": "nope"}, hdr))
 }
 
-// TestBindQueue_HeadersInvalidXMatch_Rejected (broker twin): bind-time
-// validation rejects an unknown or non-longstr x-match with
-// ErrInvalidBindingArgument, and no binding is stored (validate_binding).
-func TestBindQueue_HeadersInvalidXMatch_Rejected(t *testing.T) {
-	b, cleanup := createTestBroker(t)
-	defer cleanup()
-
-	require.NoError(t, b.DeclareExchange("hx", "headers", false, false, false, nil))
-	mustDeclareQueue(t, b, "hq")
-
+// TestValidateHeadersBinding checks that unknown or non-longstr x-match values
+// are rejected with ErrInvalidBindingArgument, while the four valid modes and
+// absent x-match are accepted.
+func TestValidateHeadersBinding(t *testing.T) {
 	for _, args := range []map[string]interface{}{
 		{"x-match": "both"},        // unknown value
 		{"x-match": int32(1)},      // non-longstr
 		{"x-match": ""},            // empty string is not a valid mode
 		{"x-match": []byte("all")}, // binary, not longstr
 	} {
-		err := b.BindQueue("hq", "hx", "", args)
+		err := ValidateHeadersBinding(args)
 		require.Error(t, err, "args %v", args)
 		assert.True(t, errors.Is(err, ErrInvalidBindingArgument), "args %v: %v", args, err)
 	}
 
-	// Valid modes bind cleanly.
 	for _, m := range []string{"all", "any", "all-with-x", "any-with-x"} {
-		assert.NoError(t, b.BindQueue("hq", "hx", "rk-"+m, map[string]interface{}{"x-match": m}))
+		assert.NoError(t, ValidateHeadersBinding(map[string]interface{}{"x-match": m}))
 	}
-	// Absent x-match is fine too.
-	assert.NoError(t, b.BindQueue("hq", "hx", "rk-none", map[string]interface{}{"h": "v"}))
-
-	// Validation ran before StoreBinding: only the valid bindings above exist.
-	bindings, err := b.storage.GetExchangeBindings("hx")
-	require.NoError(t, err)
-	assert.Len(t, bindings, 5)
-
-	// A non-headers exchange never validates x-match.
-	require.NoError(t, b.DeclareExchange("dx", "direct", false, false, false, nil))
-	mustDeclareQueue(t, b, "dq")
-	assert.NoError(t, b.BindQueue("dq", "dx", "k", map[string]interface{}{"x-match": "bogus"}))
-}
-
-// TestBindExchange_HeadersInvalidXMatch_Rejected checks that an invalid
-// x-match is rejected when the source of an e2e binding is a headers exchange,
-// as it is for queue bindings.
-func TestBindExchange_HeadersInvalidXMatch_Rejected(t *testing.T) {
-	b, cleanup := createTestBroker(t)
-	defer cleanup()
-
-	require.NoError(t, b.DeclareExchange("hx-src", "headers", false, false, false, nil))
-	require.NoError(t, b.DeclareExchange("dx-dst", "direct", false, false, false, nil))
-
-	err := b.BindExchange("dx-dst", "hx-src", "", map[string]interface{}{"x-match": "bogus"})
-	require.Error(t, err)
-	assert.True(t, errors.Is(err, ErrInvalidBindingArgument), "%v", err)
-
-	bindings, berr := b.storage.GetExchangeBindingsFrom("hx-src")
-	require.NoError(t, berr)
-	assert.Empty(t, bindings, "no binding may be stored for an invalid x-match")
-
-	assert.NoError(t, b.BindExchange("dx-dst", "hx-src", "", map[string]interface{}{"x-match": "any"}))
+	assert.NoError(t, ValidateHeadersBinding(map[string]interface{}{"h": "v"}))
+	assert.NoError(t, ValidateHeadersBinding(nil))
 }
 
 // TestFieldEquiv_ArgEquivalent exercises the shared classifier directly

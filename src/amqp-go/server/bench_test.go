@@ -1,54 +1,29 @@
 package server
 
 import (
+	"context"
 	"testing"
+	"time"
 
-	"github.com/maxpert/amqp-go/broker"
 	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/protocol"
-	"github.com/maxpert/amqp-go/storage"
-	"go.uber.org/zap"
 )
 
-// newProcessCompleteMessageBenchServer builds a Server backed by real
-// in-memory storage with a Nop logger (see basic_get_purge_test.go's
-// newGetPurgeTestServer for the *testing.T equivalent; this one takes
-// testing.TB's *testing.B specifically and skips the network listener,
-// TransactionManager, etc. that processCompleteMessage's plain-publish path
-// never touches). A large depth high-water mark keeps the publisher unparked
-// for the whole benchmark: this bench never drains its queue, and the broker's
-// per-queue depth gate parks a publisher once the in-flight depth reaches
-// EngineConfig.MaxQueueBacklog. The shipped default (52,428) sits well within
-// reach of the large -benchtime this benchmark needs (see
-// BenchmarkProcessCompleteMessage's doc comment), crossing it mid-run would
-// silently switch the back half of the run onto the synchronous WAL
-// group-commit path instead of the pure in-memory path, which is both a
-// correctness-of-measurement problem (only LATER iterations pay a completely
-// different cost) and, under real disk contention, was observed to make the
-// whole run stall for minutes waiting on WAL batch commits.
 func newProcessCompleteMessageBenchServer(b *testing.B) *Server {
 	b.Helper()
 	cfg := config.DefaultConfig()
 	cfg.Storage.Path = b.TempDir()
-	cfg.Engine.MaxQueueBacklog = 1 << 21 * 80 / 100 // ~1.67M, above any reachable depth
 
-	storageImpl, err := storage.NewStorageEngineWithConfig(cfg.Storage.Path, cfg.GetEngine())
+	srv, err := NewServerBuilder().WithConfig(cfg).WithZapLogger("silent").Build()
 	if err != nil {
-		b.Fatalf("failed to create storage: %v", err)
+		b.Fatalf("failed to build server: %v", err)
 	}
-	b.Cleanup(func() { _ = storageImpl.Close() })
-
-	storageBroker := broker.NewStorageBroker(storageImpl, cfg.GetEngine())
-	unifiedBroker := NewStorageBrokerAdapter(storageBroker)
-
-	return &Server{
-		Addr:             ":0",
-		Connections:      make(map[string]*protocol.Connection),
-		Log:              zap.NewNop(),
-		Broker:           unifiedBroker,
-		Config:           cfg,
-		MetricsCollector: &NoOpMetricsCollector{},
-	}
+	b.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	})
+	return srv
 }
 
 // BenchmarkProcessCompleteMessage drives server.processCompleteMessage

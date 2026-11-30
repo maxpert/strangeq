@@ -7,8 +7,6 @@ import (
 	"runtime"
 	"syscall"
 	"time"
-
-	"github.com/maxpert/amqp-go/storage"
 )
 
 // startSystemMetricsCollection starts a background goroutine to collect system metrics
@@ -75,12 +73,6 @@ func (s *Server) collectSystemMetrics() {
 
 	// Update disk metrics (if storage path is configured)
 	s.updateDiskMetrics()
-
-	// Update WAL metrics
-	s.updateWALMetrics()
-
-	// Update segment metrics
-	s.updateSegmentMetrics()
 }
 
 // updateFileDescriptors updates file descriptor metrics (Unix systems only)
@@ -138,111 +130,4 @@ func (s *Server) calculateDataDirSize(dataDir string) int64 {
 	})
 
 	return totalSize
-}
-
-// updateWALMetrics collects metrics about WAL files
-func (s *Server) updateWALMetrics() {
-	if s.Config == nil {
-		return
-	}
-
-	dataDir := s.Config.Storage.Path
-	if dataDir == "" {
-		dataDir = "./data"
-	}
-
-	walDir := filepath.Join(dataDir, "wal", "shared")
-
-	entries, err := os.ReadDir(walDir)
-	if err != nil {
-		// Silently fail - WAL directory might not exist yet
-		return
-	}
-
-	var totalSize int64
-	fileCount := 0
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		if filepath.Ext(entry.Name()) == ".wal" {
-			// Counted in the same walk that sums bytes: an
-			// unreclaimed-file leak shows up as amqp_wal_files climbing. Zero
-			// new locking.
-			fileCount++
-			info, err := entry.Info()
-			if err == nil {
-				// ALLOCATED bytes: a sparse WAL file's apparent size is larger
-				// than what it stores, so info.Size() would over-report wal_size
-				// (see allocatedFileSize).
-				totalSize += allocatedFileSize(info)
-			}
-		}
-	}
-
-	s.MetricsCollector.UpdateWALSize(float64(totalSize))
-	s.MetricsCollector.UpdateWALFileCount(fileCount)
-}
-
-// updateSegmentMetrics collects metrics about segment files per queue
-func (s *Server) updateSegmentMetrics() {
-	if s.Config == nil {
-		return
-	}
-
-	dataDir := s.Config.Storage.Path
-	if dataDir == "" {
-		dataDir = "./data"
-	}
-
-	segmentDir := filepath.Join(dataDir, "segments")
-
-	entries, err := os.ReadDir(segmentDir)
-	if err != nil {
-		// Silently fail - segment directory might not exist yet
-		return
-	}
-
-	// Map of queue name to segment count and size
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-
-		// The directory entry's name is NOT necessarily the queue name; a name
-		// that cannot be a path element gets a generated directory whose owner
-		// is recorded inside it. Labelling the metric with the
-		// entry name would show an operator a hex string.
-		//
-		// A directory that cannot be attributed is SKIPPED rather than labelled
-		// with a guess: a wrong label silently folds one queue's segment counts
-		// into another queue's series, which is worse than a missing series.
-		queueName, attributed := storage.QueueNameForSegmentDir(segmentDir, entry.Name())
-		if !attributed {
-			continue
-		}
-		queueDir := filepath.Join(segmentDir, entry.Name())
-
-		segmentFiles, err := os.ReadDir(queueDir)
-		if err != nil {
-			continue
-		}
-
-		var count int
-		var size int64
-
-		for _, segFile := range segmentFiles {
-			if filepath.Ext(segFile.Name()) == ".seg" {
-				count++
-				info, err := segFile.Info()
-				if err == nil {
-					size += info.Size()
-				}
-			}
-		}
-
-		if count > 0 {
-			s.MetricsCollector.UpdateSegmentMetrics(queueName, float64(count), float64(size))
-		}
-	}
 }

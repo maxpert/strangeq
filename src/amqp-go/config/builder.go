@@ -48,10 +48,9 @@ func (b *ConfigBuilder) WithStoragePath(path string) *ConfigBuilder {
 	return b
 }
 
-// WithDurability sets the single durability option: interfaces.DurabilityNone,
-// interfaces.DurabilityProcess (cluster.local only), interfaces.DurabilityBarrier
-// (the default), or interfaces.DurabilityFlush.
-// Any other value is rejected by Validate/Build.
+// WithDurability sets the single durability option: interfaces.DurabilityProcess
+// (single-node local mode only), interfaces.DurabilityBarrier (the default), or
+// interfaces.DurabilityFlush. Any other value is rejected by Validate/Build.
 func (b *ConfigBuilder) WithDurability(durability string) *ConfigBuilder {
 	b.config.Storage.Durability = durability
 	return b

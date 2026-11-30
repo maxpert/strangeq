@@ -15,6 +15,7 @@ import (
 	"github.com/maxpert/amqp-go/config"
 	amqperrors "github.com/maxpert/amqp-go/errors"
 	"github.com/maxpert/amqp-go/interfaces"
+	"github.com/maxpert/amqp-go/internal/cluster"
 	"github.com/maxpert/amqp-go/protocol"
 	"go.uber.org/zap"
 )
@@ -104,17 +105,6 @@ type Server struct {
 	// monitor was never started.
 	alarmCancel context.CancelFunc
 
-	// unsafeRecovery holds the boot-gating recovery faults that
-	// --unsafe-recovery overrode, or nil on a clean boot. It is a pure append
-	// at the end of the struct so every field above, in particular the
-	// _alarmPad / alarmState cache-line isolation, keeps its byte offset.
-	// Written once during Build, read-only thereafter.
-	unsafeRecovery []*interfaces.RecoveryFault
-
-	// unsafeRecoveryCancel stops the degraded-boot nag goroutine; nil unless
-	// the broker actually booted degraded, so a clean boot spawns nothing.
-	unsafeRecoveryCancel context.CancelFunc
-
 	// generateConsumerTag overrides the source of server-generated consumer
 	// tags for THIS server. Nil in production, which is the whole contract:
 	// consumerTagGenerator() falls back to protocol.GenerateConsumerTag, so no
@@ -149,16 +139,14 @@ type Server struct {
 	limiterOnce     sync.Once         // lazily builds limiter (Build or first publish)
 	limiter         *PublishLimiter   // the global publish-inflight lease (G)
 
-	runtimes       sync.Map           // *protocol.Connection → *connRuntime
-	panics         atomic.Int64       // exposed via PanicCount()
-	storage        interfaces.Storage // retained from Build
-	ownsStorage    bool               // builder created it (not WithStorage)
-	ownsBroker     bool               // builder created the StorageBroker (not WithUnifiedBroker)
-	connWG         sync.WaitGroup     // one per handleConnection (dispatchAccepted Adds)
-	shutdownOnce   sync.Once
-	shutdownErr    error
-	storageClosed  atomic.Bool           // set after storage.Close returns (tests/health)
-	onConnTornDown func(rt *connRuntime) // tests only; nil in production (cold path)
+	runtimes         sync.Map       // *protocol.Connection → *connRuntime
+	panics           atomic.Int64   // exposed via PanicCount()
+	ownedClusterNode *cluster.Node  // retained from Build when builder opened a local Raft cluster
+	connWG           sync.WaitGroup // one per handleConnection (dispatchAccepted Adds)
+	shutdownOnce     sync.Once
+	shutdownErr      error
+	storageClosed    atomic.Bool           // set after ownedClusterNode.Close returns (tests/health)
+	onConnTornDown   func(rt *connRuntime) // tests only; nil in production (cold path)
 
 	// --- publisher-park instrumentation ---
 	//
@@ -237,62 +225,6 @@ func (s *Server) DepthGatedCurrent() int64 { return s.depthGatedNow.Load() }
 // ReaderPausedCurrent is the number of readers currently parked on the
 // frame-budget hand-off. Read at scrape time.
 func (s *Server) ReaderPausedCurrent() int64 { return s.readerPausedNow.Load() }
-
-// markUnsafeRecovery records that this process booted with --unsafe-recovery
-// after discarding artifacts it could not recover. Called once from Build.
-func (s *Server) markUnsafeRecovery(faults []*interfaces.RecoveryFault) {
-	s.unsafeRecovery = faults
-}
-
-// UnsafeRecoveryFaults reports the artifacts this process discarded at boot.
-// Empty on a clean boot. This is the in-process form of the pinned metric.
-func (s *Server) UnsafeRecoveryFaults() []*interfaces.RecoveryFault { return s.unsafeRecovery }
-
-// unsafeRecoveryNagInterval is how often a degraded broker re-announces that it
-// is degraded.
-//
-// One startup line is precisely what let two contaminated data directories sit
-// unnoticed in this repository for three weeks: nobody reads a log line from
-// three weeks ago, and nothing on a dashboard changed. A degraded boot has to
-// stay loud for as long as the process runs.
-const unsafeRecoveryNagInterval = 5 * time.Minute
-
-// nagUnsafeRecovery re-announces the degraded boot for the lifetime of the
-// process. Spawned only when the broker actually booted degraded.
-func (s *Server) nagUnsafeRecovery(ctx context.Context) {
-	ticker := time.NewTicker(unsafeRecoveryNagInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			for _, f := range s.unsafeRecovery {
-				s.Log.Error("THIS BROKER IS RUNNING DEGRADED: it started with "+interfaces.UnsafeRecoveryFlag+
-					" after discarding data it could not recover",
-					zap.String("outcome", f.Outcome.String()),
-					zap.String("stage", f.Stage),
-					zap.String("path", f.Artifact),
-					zap.String("cost", f.Cost),
-					zap.Duration("degraded_for", time.Since(s.StartTime)))
-			}
-		}
-	}
-}
-
-// startUnsafeRecoveryNag spawns the degraded-boot nag if and only if this
-// process booted degraded. Returns whether it started one.
-func (s *Server) startUnsafeRecoveryNag() bool {
-	if len(s.unsafeRecovery) == 0 {
-		return false
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	s.Mutex.Lock()
-	s.unsafeRecoveryCancel = cancel
-	s.Mutex.Unlock()
-	go s.nagUnsafeRecovery(ctx)
-	return true
-}
 
 // consumerTagGenerator returns the generator this server draws server-side
 // consumer tags from: the substituted one if a test installed it, otherwise the
@@ -377,14 +309,6 @@ func (s *Server) Start() error {
 	if s.startAlarmMonitor() {
 		s.Log.Info("Started resource-alarm monitor",
 			zap.Duration("interval", s.alarm.interval))
-	}
-
-	// A broker that booted with --unsafe-recovery stays loud for its whole
-	// lifetime. Not spawned on a clean boot.
-	if s.startUnsafeRecoveryNag() {
-		s.Log.Error("THIS BROKER IS RUNNING DEGRADED: it started with "+interfaces.UnsafeRecoveryFlag+
-			" after discarding data it could not recover",
-			zap.Int("discarded_artifacts", len(s.unsafeRecovery)))
 	}
 
 	return s.acceptLoop()
@@ -650,39 +574,21 @@ func (s *Server) cleanupConnection(connection *protocol.Connection) {
 		s.Broker.RequeueGetDeliveries(connection.ID)
 	}
 
-	if s.Broker != nil {
-		if sb, ok := s.Broker.(*StorageBrokerAdapter); ok {
-			for _, qName := range sb.broker.GetQueuesOwnedByConnection(connection.ID) {
-				if _, err := s.Broker.DeleteQueue(qName, false, false); err != nil {
-					s.Log.Warn("Failed to delete exclusive queue on connection close",
-						zap.String("queue", qName),
-						zap.String("connection_id", connection.ID),
-						zap.Error(err))
-				} else {
-					if s.MetricsCollector != nil {
-						s.MetricsCollector.RecordQueueDeleted()
-					}
-					s.Log.Debug("Deleted exclusive queue on connection close",
-						zap.String("queue", qName),
-						zap.String("connection_id", connection.ID))
+	if clustered {
+		for qName, inc := range distributed.TakeExclusiveQueuesOwnedByConnection(connection.ID) {
+			deleted, err := distributed.DeleteExclusiveQueueByIncarnation(qName, inc, connection.ID)
+			if err != nil {
+				s.Log.Warn("Failed to delete exclusive queue on connection close",
+					zap.String("queue", qName),
+					zap.String("connection_id", connection.ID),
+					zap.Error(err))
+			} else if deleted {
+				if s.MetricsCollector != nil {
+					s.MetricsCollector.RecordQueueDeleted()
 				}
-			}
-		} else if clustered {
-			for qName, inc := range distributed.TakeExclusiveQueuesOwnedByConnection(connection.ID) {
-				deleted, err := distributed.DeleteExclusiveQueueByIncarnation(qName, inc, connection.ID)
-				if err != nil {
-					s.Log.Warn("Failed to delete exclusive queue on connection close",
-						zap.String("queue", qName),
-						zap.String("connection_id", connection.ID),
-						zap.Error(err))
-				} else if deleted {
-					if s.MetricsCollector != nil {
-						s.MetricsCollector.RecordQueueDeleted()
-					}
-					s.Log.Debug("Deleted exclusive queue on connection close",
-						zap.String("queue", qName),
-						zap.String("connection_id", connection.ID))
-				}
+				s.Log.Debug("Deleted exclusive queue on connection close",
+					zap.String("queue", qName),
+					zap.String("connection_id", connection.ID))
 			}
 		}
 	}
@@ -2053,7 +1959,6 @@ func (s *Server) Stop() error {
 	ln := s.Listener
 	cancel := s.metricsCancel
 	alarmCancel := s.alarmCancel
-	nagCancel := s.unsafeRecoveryCancel
 	deadLetterCancel, deadLetterDone, borrowDone := s.clusterDeadLetterCancel, s.clusterDeadLetterDone, s.clusterBorrowDone
 	s.Mutex.Unlock()
 
@@ -2062,9 +1967,6 @@ func (s *Server) Stop() error {
 	}
 	if alarmCancel != nil {
 		alarmCancel()
-	}
-	if nagCancel != nil {
-		nagCancel()
 	}
 	if deadLetterCancel != nil {
 		deadLetterCancel()

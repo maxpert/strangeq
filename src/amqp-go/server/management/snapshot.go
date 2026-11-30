@@ -42,7 +42,7 @@ type consumerViews interface {
 }
 
 // bindingLister is the optional aggregate-binding seam. Production's
-// *server.StorageBrokerAdapter always implements it; a custom UnifiedBroker may
+// *server.ClusterBroker always implements it; a custom UnifiedBroker may
 // not, in which case every binding endpoint returns 501 (the earlier
 // contract).
 type bindingLister interface {
@@ -68,11 +68,8 @@ func (s *Server) entityTotals() (server.EntityTotals, bool) {
 			if w, ok := any(s.opts.Server).(entityObserverWired); ok && w.EntityObserverWired() {
 				return t, true
 			}
-			if s.opts.Cluster == nil {
-				return t, false
-			}
-			// Cluster brokers do not wire the standalone entity observer.
-			// Use their live UnifiedBroker reads below instead of its counters.
+			// Unified Raft brokers do not wire the legacy standalone entity observer.
+			// Fall through to live UnifiedBroker reads below.
 			t = server.EntityTotals{}
 		}
 	}
@@ -223,10 +220,8 @@ func (s *Server) hOverview(w http.ResponseWriter, r *http.Request) {
 	s.sink.ManagementSnapshotDuration("/api/overview", time.Since(snapshotStart).Seconds())
 
 	alarmState := uint32(0)
-	degraded := 0
 	if s.opts.Server != nil {
 		alarmState = s.opts.Server.AlarmState()
-		degraded = len(s.opts.Server.UnsafeRecoveryFaults())
 	}
 	mem := alarmState&server.AlarmMemory != 0
 	disk := alarmState&server.AlarmDisk != 0
@@ -266,7 +261,7 @@ func (s *Server) hOverview(w http.ResponseWriter, r *http.Request) {
 			QueuesWithMessages: qt.queuesWithMsgs,
 		},
 		Alarms:         alarmsJSON{Memory: mem, Disk: disk, Reason: reason},
-		UnsafeRecovery: unsafeRecoveryJSON{Degraded: degraded > 0, DiscardedArtifacts: degraded},
+		UnsafeRecovery: unsafeRecoveryJSON{},
 	}
 	s.writeJSON(w, r, http.StatusOK, resp)
 }

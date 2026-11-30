@@ -6,14 +6,16 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/maxpert/amqp-go/auth"
-	"github.com/maxpert/amqp-go/broker"
 	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/interfaces"
+	"github.com/maxpert/amqp-go/internal/cluster"
+	"github.com/maxpert/amqp-go/internal/clusterqueue"
+	"github.com/maxpert/amqp-go/internal/clusterraft"
 	"github.com/maxpert/amqp-go/protocol"
-	"github.com/maxpert/amqp-go/storage"
 	"github.com/maxpert/amqp-go/transaction"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -24,7 +26,6 @@ type ServerBuilder struct {
 	config        *config.AMQPConfig
 	logger        interfaces.Logger
 	broker        UnifiedBroker
-	storage       interfaces.Storage
 	authenticator interfaces.Authenticator
 	metrics       MetricsCollector
 	management    ManagementSurface
@@ -65,7 +66,6 @@ func NewServerBuilder() *ServerBuilder {
 		config:        config.DefaultConfig(),
 		logger:        nil,
 		broker:        nil,
-		storage:       nil,
 		authenticator: nil,
 	}
 }
@@ -76,7 +76,6 @@ func NewServerBuilderWithConfig(cfg *config.AMQPConfig) *ServerBuilder {
 		config:        cfg,
 		logger:        nil,
 		broker:        nil,
-		storage:       nil,
 		authenticator: nil,
 	}
 }
@@ -135,12 +134,6 @@ func (b *ServerBuilder) WithUnifiedBroker(unifiedBroker UnifiedBroker) *ServerBu
 	return b
 }
 
-// WithStorage sets a custom storage implementation
-func (b *ServerBuilder) WithStorage(storage interfaces.Storage) *ServerBuilder {
-	b.storage = storage
-	return b
-}
-
 // WithAuthenticator sets a custom authenticator implementation
 func (b *ServerBuilder) WithAuthenticator(auth interfaces.Authenticator) *ServerBuilder {
 	b.authenticator = auth
@@ -189,12 +182,6 @@ func (b *ServerBuilder) Build() (*Server, error) {
 	if err := b.config.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid configuration: %w", err)
 	}
-	clusterBroker, clusterMode := b.broker.(*ClusterBroker)
-	if (b.config.Cluster.Enabled() || clusterMode) && clusterBroker == nil {
-		return nil, errors.New("cluster configuration requires a distributed broker")
-	}
-
-	// Memory limits are handled at the storage engine/queue level via HWM and capacity settings
 
 	// Create logger if not provided
 	logger := b.logger
@@ -206,120 +193,74 @@ func (b *ServerBuilder) Build() (*Server, error) {
 		logger = &ZapLoggerAdapter{logger: zapLogger}
 	}
 
-	// Pick the storage engine: none in cluster mode (the distributed broker owns its
-	// storage), an injected one, or a new durable engine at the configured path.
-	var storageImpl interfaces.Storage
-	if clusterMode {
-		if b.storage != nil {
-			return nil, errors.New("local storage cannot be attached to a distributed broker")
-		}
-	} else if b.storage != nil {
-		storageImpl = b.storage
-	} else {
-		// Create a new storage engine with the engine config
-		var err error
-		storageImpl, err = storage.NewStorageEngineWithConfig(
-			b.config.Storage.Path,
-			b.config.GetEngine(),
-		)
-		if err != nil {
-			return nil, fmt.Errorf("failed to initialize durable storage at %q: %w", b.config.Storage.Path, err)
-		}
-		logger.Info("Using storage engine")
-	}
-
-	// The storage tiers have cold-path durability failures the call stack cannot
-	// return: a checkpoint that cannot run leaves a WAL file unreclaimed
-	// forever, and a segment withdrawn from compaction is invisible without a
-	// line naming the file. Wired HERE, next to the
-	// storage, rather than inside the broker branch below; an injected broker
-	// must not decide whether the storage tier can report.
-	if ls, ok := storageImpl.(interface {
-		SetLogger(interfaces.Logger)
-	}); ok {
-		ls.SetLogger(logger)
-	}
-
-	// Resolve the metrics collector ONCE, before the broker is constructed.
-	// Resolving it only AFTER the broker is wrapped would leave the concrete
-	// StorageBroker without it: amqp_messages_redelivered_total and the
-	// management "Redelivered" health tile would stay permanently zero in the
-	// standard build. It is handed to StorageBroker.SetMetricsCollector in the
-	// broker branch below, before NewStorageBrokerAdapter hides the concrete type.
 	metricsCollector := b.metrics
 	if metricsCollector == nil {
 		metricsCollector = &NoOpMetricsCollector{}
 	}
 
-	// Create broker if not provided.
-	//
-	// ordinalGating carries any boot-gating fault raised HERE forward to the
-	// degraded-boot bookkeeping below. The Server object does not exist yet at
-	// this point, so a broker gated ONLY by this branch would log once at
-	// startup and then be silent forever: no pinned gauge, no 5-minute nag,
-	// UnsafeRecoveryFaults() empty. Nothing guaranteed the recovery branch
-	// would cover for it.
-	var ordinalGating []*interfaces.RecoveryFault
-	var unifiedBroker UnifiedBroker
+	var (
+		unifiedBroker    UnifiedBroker
+		clusterBroker    *ClusterBroker
+		clusterMode      bool
+		ownedClusterNode *cluster.Node
+	)
+	cleanupOwned := true
+	defer func() {
+		if cleanupOwned && ownedClusterNode != nil {
+			_ = ownedClusterNode.Close()
+		}
+	}()
+
 	if b.broker != nil {
 		unifiedBroker = b.broker
-	} else {
-		// Create storage-backed broker using the storage we just created
-		// Pass engine config for tunable parameters
-		storageBroker := broker.NewStorageBroker(storageImpl, b.config.GetEngine())
-		storageBroker.SetLogger(logger)
-		// The concrete StorageBroker is the only holder of the redelivery
-		// counter's sink, and the adapter below hides it. Wire the collector
-		// HERE, before NewStorageBrokerAdapter, or RecordMessageRedelivered is
-		// never called in production.
-		storageBroker.SetMetricsCollector(metricsCollector)
-		// Wire the MaxQueues/MaxExchanges topology limits.
-		storageBroker.SetTopologyLimits(b.config.GetServer().MaxQueues, b.config.GetServer().MaxExchanges)
-		// initOrdinalAllocator establishes the delivery-tag ordinal high-water
-		// mark. It cannot report through the constructor's signature, and a
-		// zero mark hands a brand-new queue an ordinal whose records are still
-		// physically on disk; a cross-queue tag collision in a WAL keyed by a
-		// bare uint64. Checked HERE rather than relying on PerformRecovery to
-		// hit the same underlying error a few lines below, because "the other
-		// check will catch it" is exactly the unwritten load-bearing premise
-		// this step exists to remove.
-		//
-		// The gate is `len(gating) > 0`, NOT `ierr != nil`: InitError can carry
-		// a benign-only error (it folds in GetRecoverableMessages' fault, and
-		// a segment tier may land a new producer there), and a refusal
-		// whose artifact list is empty tells an operator nothing. The
-		// unreachability of that today rests on storage.joinFaults filtering
-		// benign faults out, an unwritten load-bearing premise in a different
-		// package, so it is checked here rather than inherited.
-		if ierr := storageBroker.InitError(); ierr != nil {
-			ordinalFaults := interfaces.ExplainedFaults(RecoveryStageOrdinalAllocator, ierr)
-			ordinalGating = gatingFaultList(ordinalFaults)
-			// The ordinal-allocator faults are created HERE, never by the
-			// RecoveryManager, so counting them here cannot double-count with
-			// the manager's own reporting.
-			if sink, ok := b.metrics.(RecoveryFaultSink); ok && sink != nil {
-				for _, f := range ordinalFaults {
-					sink.RecordRecoveryFault(f.Stage, f.Outcome.String())
-				}
-			}
-			if len(ordinalGating) > 0 {
-				if !b.config.Storage.UnsafeRecovery {
-					return nil, errors.New(interfaces.RecoveryRefusalMessage(
-						"delivery-tag ordinal recovery", ordinalGating))
-				}
-				logUnsafeRecovery(logger, RecoveryStageOrdinalAllocator, ordinalGating)
-			}
+		clusterBroker, clusterMode = unifiedBroker.(*ClusterBroker)
+		if b.config.Cluster.Enabled() && !clusterMode {
+			return nil, errors.New("cluster configuration requires a distributed broker")
 		}
-		unifiedBroker = NewStorageBrokerAdapter(storageBroker)
+	} else {
+		clusterraft.SetFullFlushSync(b.config.Durability() == interfaces.DurabilityFlush)
+		shards := b.config.Cluster.Shards
+		if shards == 0 {
+			shards = 32
+		}
+		hotPayloads := clusterqueue.NewShardedHotPayloadCache()
+		node, err := cluster.OpenLocal(cluster.Config{
+			Directory:         filepath.Join(b.config.Storage.Path, "cluster"),
+			Shards:            shards,
+			JournalQuotaBytes: b.config.Cluster.JournalQuota(),
+			ProcessDurability: b.config.Durability() == interfaces.DurabilityProcess,
+			EnableAuthGroup:   b.config.MQTT.Enabled || b.config.Management.Enabled || b.config.Security.AuthenticationEnabled,
+			NewMachine: func(shard uint64) clusterraft.Machine {
+				return NewClusterHotPayloadMachine(hotPayloads.ForShard(shard))
+			},
+			ExpiryCommand: func(now time.Time) []byte {
+				request, _ := clusterqueue.EncodeCommand(clusterqueue.QueueCommand{Kind: clusterqueue.ExpireSessions, Deadline: now.UnixNano()})
+				return request
+			},
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to initialize local Raft cluster at %q: %w", b.config.Storage.Path, err)
+		}
+		ownedClusterNode = node
+		deadline := time.Now().Add(15 * time.Second)
+		var readyErr error
+		for {
+			readyErr = ownedClusterNode.Ready()
+			if readyErr == nil {
+				break
+			}
+			if !time.Now().Before(deadline) {
+				return nil, fmt.Errorf("local Raft cluster at %q not ready within 15s: %w", b.config.Storage.Path, readyErr)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		clusterBroker = NewClusterBroker(ownedClusterNode)
+		unifiedBroker = clusterBroker
+		clusterMode = true
 	}
 
-	// Create transaction manager with atomic storage support if available
-	var transactionManager interfaces.TransactionManager
-	if atomicStorage, ok := storageImpl.(interfaces.AtomicStorage); ok {
-		transactionManager = transaction.NewTransactionManagerWithStorage(atomicStorage)
-	} else {
-		transactionManager = transaction.NewTransactionManager()
-	}
+	// Create transaction manager
+	transactionManager := transaction.NewTransactionManager()
 
 	// Set the broker as the transaction executor
 	executor := transaction.NewUnifiedBrokerExecutor(unifiedBroker)
@@ -381,11 +322,9 @@ func (b *ServerBuilder) Build() (*Server, error) {
 		MechanismRegistry:  mechanismRegistry,
 		MetricsCollector:   metricsCollector,
 		StartTime:          time.Now(),
-		// Retain the storage/broker handles so Shutdown can close
-		// exactly what the builder created (and nothing injected by the caller).
-		storage:     storageImpl,
-		ownsStorage: b.storage == nil && !clusterMode,
-		ownsBroker:  b.broker == nil,
+		// Retain the owned local cluster node so Shutdown closes exactly what
+		// the builder created (and nothing injected by the caller).
+		ownedClusterNode: ownedClusterNode,
 		// Resolve resource-alarm thresholds + samplers. nil when alarms
 		// are disabled, in which case the monitor is never spawned (zero-cost).
 		alarm: alarm,
@@ -394,38 +333,12 @@ func (b *ServerBuilder) Build() (*Server, error) {
 		management: b.management,
 	}
 
-	// Propagate metrics collector to storage if it supports SetMetrics.
-	if sm, ok := storageImpl.(interface{ SetMetrics(storage.StorageMetrics) }); ok {
-		sm.SetMetrics(metricsCollector)
-	}
-
-	// Bind the WAL tier's in-memory bookkeeping diagnostics
-	// when both the storage tier and the collector support them. The gauges
-	// are read at scrape time and are diagnostic only (never gated); the bind
-	// is a no-op for any custom collector that does not implement the binder.
-	if binder, ok := metricsCollector.(WALBookkeepingStatsBinder); ok {
-		if wb, ok := storageImpl.(interface {
-			WALBookkeepingStats() (inventoryRecords, indexCopies int, drained uint64)
-		}); ok {
-			binder.BindWALBookkeepingStats(wb.WALBookkeepingStats)
-		}
-	}
-
 	// Bind the publisher-park diagnostics when the collector supports
 	// them. The gauges are read at scrape time and are diagnostic only; the
 	// bind is a no-op for any custom collector that does not implement the
 	// binder.
 	if binder, ok := metricsCollector.(PublisherParkStatsBinder); ok {
 		binder.BindPublisherParkStats(server.PublisherParkStats)
-	}
-
-	// Barrier-mode gate: wire the storage tier's F_FULLFSYNC counter into the
-	// amqp_wal_full_flush_total{site} metric. Pre-initialize every known site
-	// so the family is present (readable as 0) on a pristine barrier boot. The
-	// bind is a no-op for any custom collector that lacks the sink.
-	if binder, ok := metricsCollector.(WALFullFlushSinkBinder); ok {
-		binder.InitWALFullFlushSites(storage.WALFullFlushSites())
-		storage.SetWALFullFlushSink(binder.RecordWALFullFlush)
 	}
 
 	// Bind the live gauges the collector reads AT SCRAPE
@@ -464,146 +377,12 @@ func (b *ServerBuilder) Build() (*Server, error) {
 
 	if clusterMode {
 		clusterBroker.cancelConsumers = server.notifyConsumersCancelled
-		// InitEntityCounters and SetEntityObserver are intentionally skipped in
-		// cluster mode: Build() runs before Raft shards are ready, and queue/
-		// exchange/binding mutations occur across peers via Raft so a local
-		// observer cannot stay authoritative. Reporting snapshot_coherent: true
-		// in cluster mode would require a replicated cross-shard entity counter
-		// snapshot coordinated with per-node connection/channel counters.
-		return server, nil
+	} else {
+		server.InitEntityCounters()
 	}
 
-	// Always perform recovery (storage is always persistent)
-	recoveryManager := NewRecoveryManager(storageImpl, unifiedBroker, logger.(*ZapLoggerAdapter).logger)
-	// Every classified recovery fault and discarded-record count
-	// is reported to the collector as the boot runs, so an outage is COUNTED
-	// rather than only logged.
-	if sink, ok := metricsCollector.(RecoveryFaultSink); ok && sink != nil {
-		recoveryManager.SetRecoveryFaultSink(sink)
-	}
-
-	recoveryStats, err := recoveryManager.PerformRecovery()
-
-	// Recovery duration + messages recovered. Recorded where
-	// the stats are produced so a degraded boot is visible without log parsing.
-	if recoveryStats != nil {
-		metricsCollector.RecordRecoveryDuration(recoveryStats.RecoveryDuration.Seconds())
-		metricsCollector.SetRecoveryMessagesRecovered(recoveryStats.PersistentMessagesRecovered)
-	}
-
-	// The inversion. An ALLOW-LIST of fatal sentinels would let anything else
-	// log "Recovery failed" and fall through to `return server, nil`, so the
-	// DEFAULT for every recovery error nobody had thought of yet would be
-	// "boot with an empty broker and start accepting and confirming durable
-	// publishes". End to end, that is: recovery aborts with
-	// `unsupported WAL file format version: got 1, want 4`, a durable
-	// StoreMessage then returns OK, which is where the publisher confirm is
-	// sent, the bytes land on disk, and the next boot recovers zero.
-	//
-	// The severity comes from the site that produced the error
-	// (interfaces.RecoveryOutcome), an unclassified error is FATAL by the
-	// type's zero value, and only --unsafe-recovery proceeds.
-	// This classifier context is NOT a metric label: every fault reaching here
-	// was already counted by the RecoveryManager at the site that created it
-	// (addFault/absorb), so re-recording it would double-count. The former
-	// "recovery" stage const was dropped from the metric enum because no
-	// classified fault ever carried it; a permanently-zero series.
-	faults := interfaces.ExplainedFaults("recovery", err)
-	gating := gatingFaultList(faults)
-	if len(gating) > 0 && !b.config.Storage.UnsafeRecovery {
-		return nil, errors.New(interfaces.RecoveryRefusalMessage("recovery", gating))
-	}
-	if len(gating) > 0 {
-		logUnsafeRecovery(logger, "recovery", gating)
-	}
-	// EVERY gating fault this boot overrode is marked and measured, wherever it
-	// was raised, the ordinal-allocator branch above included, and each
-	// ARTIFACT is counted once. initOrdinalAllocator and PerformRecovery both
-	// read GetRecoverableMessages, so the same damaged file legitimately
-	// surfaces twice; a gauge that said "2 artifacts discarded" for one
-	// discarded file would be a cost statement that overstates, which is
-	// exactly as wrong as one that understates.
-	if degraded := dedupeFaultsByArtifact(ordinalGating, gating); len(degraded) > 0 {
-		server.markUnsafeRecovery(degraded)
-		metricsCollector.SetUnsafeRecoveryArtifacts(len(degraded))
-	}
-	for _, f := range faults {
-		if !f.Outcome.GatesBoot() {
-			logger.Warn("recovery discarded records it was allowed to discard",
-				interfaces.LogField{Key: "stage", Value: f.Stage},
-				interfaces.LogField{Key: "artifact", Value: f.Artifact},
-				interfaces.LogField{Key: "detail", Value: f.Detail})
-		}
-	}
-	if recoveryStats != nil {
-		logger.Info("Recovery completed",
-			interfaces.LogField{Key: "exchanges_recovered", Value: recoveryStats.DurableExchangesRecovered},
-			interfaces.LogField{Key: "queues_recovered", Value: recoveryStats.DurableQueuesRecovered},
-			interfaces.LogField{Key: "messages_recovered", Value: recoveryStats.PersistentMessagesRecovered},
-			interfaces.LogField{Key: "faults", Value: len(faults)})
-	}
-
-	// Seed the five entity counters from the post-recovery registries
-	// and wire the broker observer. MUST run AFTER PerformRecovery so recovered
-	// entities are seeded rather than double-counted by later observer events,
-	// and BEFORE the management listener starts.
-	server.InitEntityCounters()
-	if adapter, ok := unifiedBroker.(*StorageBrokerAdapter); ok {
-		adapter.broker.StartDeadLetterWorker()
-	}
-
+	cleanupOwned = false
 	return server, nil
-}
-
-// dedupeFaultsByArtifact concatenates fault lists, keeping the first fault for
-// each (outcome, artifact) pair. Order is preserved so an operator reads them
-// in the order recovery hit them.
-func dedupeFaultsByArtifact(lists ...[]*interfaces.RecoveryFault) []*interfaces.RecoveryFault {
-	type key struct {
-		outcome  interfaces.RecoveryOutcome
-		artifact string
-	}
-	seen := make(map[key]struct{})
-	var out []*interfaces.RecoveryFault
-	for _, l := range lists {
-		for _, f := range l {
-			k := key{f.Outcome, f.Artifact}
-			if _, dup := seen[k]; dup {
-				continue
-			}
-			seen[k] = struct{}{}
-			out = append(out, f)
-		}
-	}
-	return out
-}
-
-func gatingFaultList(faults []*interfaces.RecoveryFault) []*interfaces.RecoveryFault {
-	out := make([]*interfaces.RecoveryFault, 0, len(faults))
-	for _, f := range faults {
-		if f.Outcome.GatesBoot() {
-			out = append(out, f)
-		}
-	}
-	return out
-}
-
-// logUnsafeRecovery names EVERY discarded artifact by path, one line each, at
-// ERROR level. A single startup line is precisely what let two contaminated
-// data directories sit unnoticed in this repository for three weeks.
-func logUnsafeRecovery(logger interfaces.Logger, context string, faults []*interfaces.RecoveryFault) {
-	for _, f := range faults {
-		if !f.Outcome.GatesBoot() {
-			continue
-		}
-		logger.Error("unsafe-recovery: DISCARDING an artifact this broker could not recover",
-			interfaces.LogField{Key: "context", Value: context},
-			interfaces.LogField{Key: "outcome", Value: f.Outcome.String()},
-			interfaces.LogField{Key: "stage", Value: f.Stage},
-			interfaces.LogField{Key: "path", Value: f.Artifact},
-			interfaces.LogField{Key: "cause", Value: f.Detail},
-			interfaces.LogField{Key: "cost", Value: f.Cost})
-	}
 }
 
 // constructAuthenticator builds an authenticator from the security config.

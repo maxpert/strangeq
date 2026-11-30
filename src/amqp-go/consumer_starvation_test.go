@@ -42,12 +42,10 @@ func starvationServer(t *testing.T, fsync bool) (string, func()) {
 	cfg.Network.Address = addr
 	cfg.Storage.Path = t.TempDir()
 	cfg.Server.LogLevel = "silent"
-	// fsync=false is the "none" durability level: it disables the WAL
-	// group-commit barrier and leaves no fence at the confirm site.
 	if fsync {
 		cfg.Storage.Durability = interfaces.DurabilityBarrier
 	} else {
-		cfg.Storage.Durability = interfaces.DurabilityNone
+		cfg.Storage.Durability = interfaces.DurabilityProcess
 	}
 
 	srv, err := server.NewServerBuilder().WithConfig(cfg).Build()

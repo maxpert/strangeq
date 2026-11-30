@@ -65,8 +65,8 @@ var ErrShutdownIncomplete = errors.New("shutdown: connections did not terminate;
 //     skip step 5 (closing storage under live goroutines is a
 //     use-after-close), and return fmt.Errorf("%w: %w", ErrShutdownIncomplete,
 //     ctx.Err()).
-//  5. Close the broker (StorageBroker.Close) if ownsBroker, then
-//     storage.Close() if ownsStorage; set storageClosed.
+//  5. Close the owned local cluster node (if builder opened it); set
+//     storageClosed.
 //  6. Return nil if step 3 finished before ctx.Done; otherwise ctx.Err()
 //     (forced but clean).
 func (s *Server) Shutdown(ctx context.Context) error {
@@ -214,25 +214,18 @@ func (s *Server) shutdown(ctx context.Context) (err error) {
 		}
 	}
 
-	// 5. Close owned broker + storage. RequeueGetDeliveries and exclusive-queue
-	//    deletion already ran per connection inside cleanupConnection, because
-	//    step 3 joined all handleConnections first.
-	if s.ownsBroker {
-		if sb, ok := s.Broker.(*StorageBrokerAdapter); ok {
-			sb.broker.Close()
-		}
-	}
-	if s.ownsStorage && s.storage != nil {
-		// interfaces.Storage has no Close method; the concrete stores do.
-		if closer, ok := s.storage.(interface{ Close() error }); ok {
-			if err := closer.Close(); err != nil {
-				if s.MetricsCollector != nil {
-					s.MetricsCollector.RecordStorageCloseError()
-				}
-				s.Log.Error("shutdown: storage close failed", zap.Error(err))
-			} else {
-				s.storageClosed.Store(true)
+	// 5. Close owned local cluster node (if builder opened it).
+	//    RequeueGetDeliveries and exclusive-queue deletion already ran per
+	//    connection inside cleanupConnection, because step 3 joined all
+	//    handleConnections first.
+	if s.ownedClusterNode != nil {
+		if err := s.ownedClusterNode.Close(); err != nil {
+			if s.MetricsCollector != nil {
+				s.MetricsCollector.RecordStorageCloseError()
 			}
+			s.Log.Error("shutdown: cluster node close failed", zap.Error(err))
+		} else {
+			s.storageClosed.Store(true)
 		}
 	}
 
@@ -253,7 +246,7 @@ func (s *Server) Ready() bool {
 }
 
 // Health returns LifecycleManager.Health() with Status forced to "healthy"
-// iff Ready(), and a warning when the broker booted with --unsafe-recovery.
+// iff Ready().
 func (s *Server) Health() interfaces.HealthStatus {
 	var st interfaces.HealthStatus
 	if s.Lifecycle != nil {
@@ -263,11 +256,6 @@ func (s *Server) Health() interfaces.HealthStatus {
 	}
 	if s.Ready() {
 		st.Status = "healthy"
-	}
-	if faults := s.UnsafeRecoveryFaults(); len(faults) > 0 {
-		st.Warnings = append(st.Warnings,
-			fmt.Sprintf("broker booted degraded with %s after discarding %d artifact(s)",
-				interfaces.UnsafeRecoveryFlag, len(faults)))
 	}
 	return st
 }

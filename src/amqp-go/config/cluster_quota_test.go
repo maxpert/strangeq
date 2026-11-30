@@ -100,16 +100,21 @@ func TestJournalQuotaBoundsRejectedAtLoad(t *testing.T) {
 func TestJournalQuotaZeroMeansEightGiB(t *testing.T) {
 	cfg, err := loadQuotaYAML(t, quotaClusterYAML)
 	require.NoError(t, err)
-	require.Zero(t, cfg.Cluster.JournalQuotaBytes)
+	require.Equal(t, DefaultJournalQuotaBytes, cfg.Cluster.JournalQuotaBytes)
+	require.Equal(t, int64(8<<30), cfg.Cluster.JournalQuota())
+	cfg.Cluster.JournalQuotaBytes = 0
 	require.Equal(t, int64(8<<30), cfg.Cluster.JournalQuota())
 	cfg.Cluster.JournalQuotaBytes = 2 << 30
 	require.Equal(t, int64(2<<30), cfg.Cluster.JournalQuota())
 }
 
-func TestJournalQuotaRequiresClusterMode(t *testing.T) {
+func TestJournalQuotaValidatedInDefaultUnifiedMode(t *testing.T) {
 	cfg := DefaultConfig()
+	require.Equal(t, DefaultJournalQuotaBytes, cfg.Cluster.JournalQuotaBytes)
 	cfg.Cluster.JournalQuotaBytes = 2 << 30
-	require.ErrorContains(t, cfg.Validate(), "cluster.id")
+	require.NoError(t, cfg.Validate())
+	cfg.Cluster.JournalQuotaBytes = 4096
+	require.ErrorContains(t, cfg.Validate(), "cluster.journal_quota_bytes")
 }
 
 func TestJournalQuotaEnvKey(t *testing.T) {

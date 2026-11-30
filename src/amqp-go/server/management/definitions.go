@@ -203,7 +203,7 @@ const exportTimeFormat = "2006-01-02T15:04:05.000Z"
 // The aggregate binding seam is broker.BindingView / ListBindings, declared in
 // broker/management_bindings.go and discovered here through the same
 // optional `bindingLister` interface handlers_bindings.go uses (snapshot.go).
-// Production's *server.StorageBrokerAdapter always implements it, so bindings
+// Production's *server.ClusterBroker always implements it, so bindings
 // are exported; a custom UnifiedBroker without it degrades to `bindings: []`
 // plus an `excluded_sections` entry.
 

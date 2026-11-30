@@ -5,11 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maxpert/amqp-go/broker"
 	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/protocol"
-	"github.com/maxpert/amqp-go/storage"
-	"github.com/maxpert/amqp-go/transaction"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 )
@@ -222,96 +219,4 @@ func TestDepthPark_LivenessBurstDrainsBufferedWindow(t *testing.T) {
 	close(conn.Done)
 	clientConn.Close()
 	<-readerDone
-}
-
-// newTinyRingServer builds a server whose broker high-water mark is tiny (ring 8
-// * spill 50% = 4), so a handful of publishes drives a queue over HWM. Storage
-// keeps its own (large) ring; the broker's depth counter is what gates.
-func newTinyRingServer(t *testing.T) *Server {
-	t.Helper()
-	cfg := config.DefaultConfig()
-	cfg.Storage.Path = t.TempDir()
-	cfg.Engine.MaxQueueBacklog = 4 // the retired RingBufferSize 8 x 50% = 4
-
-	storageImpl, err := storage.NewStorageEngineWithDataDir(cfg.Storage.Path)
-	require.NoError(t, err)
-	storageBroker := broker.NewStorageBroker(storageImpl, cfg.GetEngine())
-	unifiedBroker := NewStorageBrokerAdapter(storageBroker)
-	tm := transaction.NewTransactionManager()
-	tm.SetExecutor(transaction.NewUnifiedBrokerExecutor(unifiedBroker))
-
-	return &Server{
-		Addr:               ":0",
-		Connections:        make(map[string]*protocol.Connection),
-		Log:                zap.NewNop(),
-		Broker:             unifiedBroker,
-		Config:             cfg,
-		MetricsCollector:   &NoOpMetricsCollector{},
-		TransactionManager: tm,
-	}
-}
-
-// TestDepthWiring_ArmsGateForProducerOnlyConnAtHWM checks that publishing durable+confirm past the
-// (tiny) HWM on a producer-only connection must arm the connection's depth-backpressure flag, and
-// every one of those publishes must still confirm (no strand), the whole point of moving the
-// backpressure to the reader.
-func TestDepthWiring_ArmsGateForProducerOnlyConnAtHWM(t *testing.T) {
-	srv := newTinyRingServer(t)
-	conn, frameCh := newPipeConnWithFrames(t)
-	confirmSetup(t, srv, conn, frameCh, "bp-wire-q")
-
-	done := make(chan struct{})
-	go srv.confirmFlusher(conn, done)
-	defer func() { <-done }()
-	defer close(conn.Done)
-
-	// Depth is incremented asynchronously by each durable copy's fsync completion,
-	// so keep publishing until the gate arms; no consumer drains, so depth only
-	// climbs and the arm is inevitable.
-	published := 0
-	deadline := time.After(5 * time.Second)
-	for !conn.DepthBackpressure.Load() {
-		select {
-		case <-deadline:
-			t.Fatalf("gate never armed after %d producer-only publishes past HWM", published)
-		default:
-		}
-		require.NoError(t, srv.processCompleteMessage(conn, 1, makeDurablePendingMessage("", "bp-wire-q", "m")))
-		published++
-		time.Sleep(time.Millisecond)
-	}
-
-	require.True(t, conn.DepthBackpressure.Load(),
-		"a producer-only connection publishing past HWM must arm reader depth backpressure")
-
-	got := highestConfirmAck(t, frameCh, uint64(published), 5*time.Second)
-	require.Equal(t, uint64(published), got, "all admitted publishes must confirm; got %d of %d", got, published)
-}
-
-// TestDepthWiring_DoesNotArmForConnectionWithConsumer checks that a connection with an active
-// consumer must NEVER be depth-gated (it must keep reading its own acks).
-func TestDepthWiring_DoesNotArmForConnectionWithConsumer(t *testing.T) {
-	srv := newTinyRingServer(t)
-	conn, frameCh := newPipeConnWithFrames(t)
-	ch := confirmSetup(t, srv, conn, frameCh, "bp-consumer-q")
-
-	ch.Mutex.Lock()
-	ch.Consumers["cons-1"] = &protocol.Consumer{ID: "cons-1", Tag: "cons-1"}
-	ch.Mutex.Unlock()
-	conn.Channels.Store(uint16(1), ch)
-
-	deadline := time.After(1 * time.Second)
-	for {
-		select {
-		case <-deadline:
-			require.False(t, conn.DepthBackpressure.Load(),
-				"a connection with a consumer must never be depth-gated (deadlock safety)")
-			return
-		default:
-		}
-		require.NoError(t, srv.processCompleteMessage(conn, 1, makeDurablePendingMessage("", "bp-consumer-q", "m")))
-		require.False(t, conn.DepthBackpressure.Load(),
-			"a connection with a consumer must never be depth-gated (deadlock safety)")
-		time.Sleep(time.Millisecond)
-	}
 }

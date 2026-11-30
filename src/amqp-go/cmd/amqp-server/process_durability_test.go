@@ -9,7 +9,7 @@ import (
 )
 
 func TestClusterOptionsPreserveExplicitProcessDurabilityAndJournalProfile(t *testing.T) {
-	for _, mode := range []string{"", interfaces.DurabilityBarrier, interfaces.DurabilityFlush, interfaces.DurabilityNone, interfaces.DurabilityProcess} {
+	for _, mode := range []string{"", interfaces.DurabilityBarrier, interfaces.DurabilityFlush, interfaces.DurabilityProcess} {
 		t.Run(mode, func(t *testing.T) {
 			cfg := config.DefaultConfig()
 			cfg.Storage.Durability = mode

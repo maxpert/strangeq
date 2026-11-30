@@ -13,12 +13,10 @@ func TestLocalClusterProfileUsesUnifiedEngineWithoutPeerSettings(t *testing.T) {
 	require.NoError(t, cfg.Validate())
 }
 
-func TestLocalClusterManagementAllowedButUnsafeRecoveryRefused(t *testing.T) {
+func TestLocalClusterManagementAllowed(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Cluster.Local = true
 	cfg.Management.Enabled = true
 	cfg.Management.Authentication = ManagementAuthenticationNone
 	require.NoError(t, cfg.Validate())
-	cfg.Storage.UnsafeRecovery = true
-	require.ErrorContains(t, cfg.Validate(), "unsafe storage recovery")
 }

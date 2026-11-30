@@ -63,109 +63,55 @@ type NetworkConfig struct {
 	// bytes (plus fixed framing) in flight between the content-header read
 	// and durability/return/teardown, the header-time fair publish lease G.
 	// It covers exactly that one quantity; the per-connection frame budget,
-	// reader overflow cap, queue-resident messages, WAL staged buffers and tx
-	// staging are bounded (or, for tx, unbounded) separately. 0 → the default
-	// 4 × WAL batch seal (256 MiB); −1 → disabled; any other value must be
-	// ≥ 1 MiB. Tied to the WAL byte target, never re-tuned after the fact.
+	// reader overflow cap, queue-resident messages, and tx staging are bounded
+	// separately. 0 → the default (256 MiB); −1 → disabled; any other value
+	// must be ≥ 1 MiB.
 	PublishInflightBudgetBytes int64
 }
-
-// Accepted values of StorageConfig.CrashModel. The empty string is also
-// accepted and means CrashModelBarrier (the shipped default).
-const (
-	// CrashModelBarrier is the default confirm primitive: fcntl(F_BARRIERFSYNC)
-	// on macOS. A confirmed message survives a process kill and an OS crash; a
-	// sudden power loss can still lose the most recent confirmed messages that
-	// the drive had accepted but not yet written from its volatile cache.
-	CrashModelBarrier = "barrier"
-
-	// CrashModelForceFlush is the opt-in full drive-cache flush:
-	// fcntl(F_FULLFSYNC) on macOS. Confirmed messages then also survive power
-	// loss, restoring the pre-barrier behaviour exactly.
-	CrashModelForceFlush = "force_flush"
-)
 
 // Accepted values of StorageConfig.Durability; the single user-facing
 // durability option. Each names the crash class a confirmed message is
 // guaranteed to survive on darwin; on Linux and every non-darwin platform
 // barrier and flush both fdatasync per confirmed message (which already flushes
-// the drive cache), so barrier vs flush is inert there, but none issues no
-// group-commit barrier at all and is NOT power-loss safe.
+// the drive cache), so barrier vs flush is inert there.
 const (
 	// DurabilityProcess confirms after journal writes reach the kernel. Only
-	// cluster.local permits it: process kills are recoverable while the kernel
-	// stays alive; OS crashes and power loss are outside its guarantee. Peer
-	// activation permanently upgrades the journal to full durability.
+	// single-node local mode (without cluster.id) permits it: process kills are
+	// recoverable while the kernel stays alive; OS crashes and power loss are
+	// outside its guarantee. Peer activation permanently upgrades the journal
+	// to full durability.
 	DurabilityProcess = "process"
-
-	// DurabilityNone issues no WAL group-commit barrier (the retired
-	// fsync: false): a confirmed message survives the broker staying up but
-	// not a process kill. Transactions (WriteTxAtomic) always fsync.
-	DurabilityNone = "none"
 
 	// DurabilityBarrier is the default: fcntl(F_BARRIERFSYNC) on macOS. A
 	// confirmed message survives a process kill and an OS crash; a sudden
 	// power loss can still lose the most recent confirmed messages the drive
-	// accepted but had not written from its volatile cache (the retired
-	// fsync: true + crash_model: barrier).
+	// accepted but had not written from its volatile cache.
 	DurabilityBarrier = "barrier"
 
 	// DurabilityFlush is the full drive-cache flush: fcntl(F_FULLFSYNC) on
-	// macOS, so confirmed messages also survive power loss (the retired
-	// fsync: true + crash_model: force_flush).
+	// macOS, so confirmed messages also survive power loss.
 	DurabilityFlush = "flush"
 )
 
-// StorageConfig holds storage-related configuration
+// StorageConfig holds storage-related configuration.
 type StorageConfig struct {
-	// Path is the directory where all persistent data is stored
+	// Path is the directory where all persistent data is stored.
 	Path string
 
 	// Durability is the single user-facing durability option. It is one of
-	// DurabilityNone, DurabilityProcess (cluster.local only), DurabilityBarrier
+	// DurabilityProcess (single-node local mode only), DurabilityBarrier
 	// (the default when the key is absent or ""), or DurabilityFlush:
 	//
-	//   none    - no WAL group-commit barrier (the retired fsync: false).
 	//   process - local journal writes survive a process kill while the kernel
 	//             remains alive; no OS-crash or power-loss guarantee.
 	//   barrier - fcntl(F_BARRIERFSYNC) on macOS: a confirmed message survives
 	//             a process kill and an OS crash; a power loss may still lose
-	//             the drive-cache tail (the retired fsync: true + barrier).
+	//             the drive-cache tail.
 	//   flush   - fcntl(F_FULLFSYNC) on macOS: confirmed messages also survive
-	//             power loss (the retired fsync: true + force_flush).
+	//             power loss.
 	//
-	// GetEngine maps this onto the internal EngineConfig transport
-	// (WALSyncDisabled / CrashModel); nothing under the storage engine reads
-	// this field directly. Any value other than those above is rejected by
-	// Validate. Transactions (WriteTxAtomic) always fdatasync regardless.
+	// Any value other than those above is rejected by Validate.
 	Durability string
-
-	// CRCCheck controls whether WAL/segment records carry a CRC32 integrity
-	// checksum. It is a TRI-STATE pointer mirroring Fsync:
-	//   nil   = default (CRC ON, safe), the safe default
-	//   true  = compute and verify CRC32 per record (safe but costs ~8% CPU)
-	//   false = skip CRC computation (write zero, skip verification on read;
-	//           faster, no integrity check). Only an EXPLICIT false disables it.
-	// The record format is unchanged: the CRC field is always present, just zero
-	// when disabled. The read path skips verification when the stored CRC is
-	// zero, so mixed files (some with CRC, some without) are handled gracefully.
-	CRCCheck *bool
-
-	// Message settings
-	MessageTTL int64 // Message TTL in seconds (0 = no TTL)
-
-	// UnsafeRecovery (--unsafe-recovery) lets the broker START on a data
-	// directory whose recovery could not be completed safely, DISCARDING
-	// whatever could not be interpreted. Zero value (false) is the safe
-	// default: any recovery outcome worse than RecoveryBenign refuses the boot
-	// with a message naming the artifact, the cause, and this flag.
-	//
-	// This is a data-loss switch, not a tuning knob. With it set the broker
-	// boots, logs one ERROR line per discarded artifact naming it BY PATH,
-	// pins a process-lifetime metric, and keeps re-warning for as long as it
-	// runs. Never set it in a config file "just in case"; a directory that
-	// needs it is a directory whose durable contents are already forfeit.
-	UnsafeRecovery bool
 }
 
 // SecurityConfig holds security-related configuration
@@ -406,176 +352,8 @@ type ServerConfig struct {
 	CleanupIntervalMS int64 // Background cleanup interval
 }
 
-// DefaultMaxQueueBacklog is the shipped per-queue publisher backpressure depth
-// high-water mark, in MESSAGES. It is the value the retired pre-segstore knobs
-// implied: RingBufferSize (65536) x SpillThresholdPercent (80) / 100 = 52428.
-// An EngineConfig.MaxQueueBacklog of 0 means "use this default".
-const DefaultMaxQueueBacklog uint64 = 52428
-
-// EngineConfig holds internal engine tuning parameters
-// The hot-path parameters are configurable for performance tuning.
+// EngineConfig holds consumer delivery tuning parameters.
 type EngineConfig struct {
-	// ========================================
-	// Publisher Backpressure Depth
-	// ========================================
-
-	// MaxQueueBacklog is the per-queue publisher backpressure depth high-water
-	// mark in MESSAGES: at this many messages in flight (head - minAckCursor)
-	// the publisher blocks or spills. It replaces the retired
-	// RingBufferSize x SpillThresholdPercent derivation and the separate legacy
-	// depth-override key (both rejected at boot now).
-	//
-	// It is a SECONDARY gate: the hot-cache BYTE budget (HotCacheQueueBytes)
-	// usually binds first (see broker.publisherGate).
-	//
-	// 0 means the default (DefaultMaxQueueBacklog = 52428).
-	MaxQueueBacklog uint64 `json:"max_queue_backlog"`
-
-	// ========================================
-	// Hot Cache (Segstore v1)
-	// ========================================
-
-	// HotCacheQueueBytes is the per-queue byte budget for the in-memory hot
-	// cache that serves recent messages without disk reads. 0 (default) maps to
-	// 64 MiB. Range: [1, 64] MiB.
-	//
-	// The default is sized so the ready set is not SMALLER than the 64K-message
-	// ring the hot cache replaces (80% spill threshold = 52,428 messages): a
-	// smaller budget makes the LRU evict the FIFO consumer's next target, which
-	// turns every read into a cold read.
-	HotCacheQueueBytes int64 `json:"hot_cache_queue_bytes"`
-
-	// HotCacheGlobalBytes is the global byte budget shared across all queues
-	// for the hot cache. Must be >= HotCacheQueueBytes and <= 256 MiB.
-	// 0 (default) maps to 256 MiB.
-	HotCacheGlobalBytes int64 `json:"hot_cache_global_bytes"`
-	// ========================================
-	// Write-Ahead Log (WAL)
-	// ========================================
-
-	// WALBatchSize is how many messages to batch before flushing WAL
-	// Larger = better throughput, higher latency, more data loss risk on crash
-	// Smaller = lower latency, more fsync calls, lower throughput
-	// Default: 1,000 messages
-	WALBatchSize int `json:"wal_batch_size"`
-
-	// WALBatchTimeoutMS is retained for configuration compatibility but no
-	// longer gates WAL batch flushing: the batch writer flushes as soon as its
-	// request channel is drained (drain-then-flush group commit), so a lone
-	// synchronous writer is never stalled waiting for a batch timer.
-	// Default: 5 (5ms)
-	WALBatchTimeoutMS int64 `json:"wal_batch_timeout_ms"`
-
-	// WALFileSize is the max size of each WAL file before rotation
-	// Larger = fewer files, longer replay on restart
-	// Smaller = more files, faster replay, more file handles
-	// Default: 536,870,912 (512 MB)
-	WALFileSize int64 `json:"wal_file_size"`
-
-	// WALChannelBuffer is the size of write/ack request channels to WAL
-	// Larger = more buffering for bursts, more memory
-	// Smaller = less memory, potential blocking under load
-	// Default: 10,000
-	WALChannelBuffer int `json:"wal_channel_buffer"`
-
-	// WALCRCDisabled is the internal (inverted-sense) transport for the user
-	// Storage.CRCCheck flag. Zero value (false) = CRC ON (the safe default),
-	// so every zero-value EngineConfig{}, used by many constructors and tests,
-	// keeps CRC verification. Only the config layer sets it, from GetEngine():
-	// WALCRCDisabled = !CRCEnabled(). When true, the WAL and segment write
-	// paths skip CRC32 computation (write zero in the CRC field) and the read
-	// path skips verification for zero-CRC records.
-	WALCRCDisabled bool `json:"wal_crc_disabled"`
-
-	// WALSyncDisabled is the internal (inverted-sense) transport for the
-	// StorageConfig.Durability "none" level. Zero value (false) = fsync ON
-	// (the durable default), so every zero-value EngineConfig{}, used by many
-	// constructors and tests, stays durable. Only the config layer sets it,
-	// from GetEngine(): a durability of none sets it true. When true, the WAL
-	// group-commit fdatasync is skipped. It never disables the transaction
-	// fsync (WriteTxAtomic is always durable).
-	WALSyncDisabled bool `json:"wal_sync_disabled"`
-
-	// CrashModel is the internal transport for the StorageConfig.Durability
-	// "flush" level. Zero value ("") and "barrier" both request the
-	// group-commit and transaction confirm barriers issue
-	// fcntl(F_BARRIERFSYNC) on darwin; "force_flush" requests
-	// fcntl(F_FULLFSYNC), the pre-barrier full drive-cache flush. On Linux and
-	// every non-darwin platform both behave identically (fdatasync), so the
-	// value is inert there. Only the config layer sets it, from GetEngine();
-	// storage maps anything other than "force_flush" to the barrier default,
-	// so a zero-value EngineConfig{} stays on the safe-by-default barrier.
-	CrashModel string `json:"wal_crash_model"`
-
-	// Durability is the internal MIRROR of the user-facing
-	// StorageConfig.Durability choice. It is written only by the config
-	// layer's GetEngine mapping and is NOT read by the storage engine, which
-	// consumes WALSyncDisabled and CrashModel above. It exists so an operator
-	// or tool reading EngineConfig can see the selected mode without
-	// re-deriving it from the two transport fields.
-	Durability string `json:"wal_durability"`
-
-	// UnsafeRecovery is the internal transport for the user-facing
-	// StorageConfig.UnsafeRecovery flag (--unsafe-recovery). Zero value
-	// (false) = refuse to start on an unrecoverable data directory, which is
-	// the safe default for every zero-value EngineConfig{} used by
-	// constructors and tests. Only the config layer sets it, from GetEngine().
-	// It reaches storage construction because the first thing that can prove a
-	// directory unrecoverable, a WAL file whose framing version this build
-	// cannot parse, is detected in createSharedWAL, before any server object
-	// exists.
-	UnsafeRecovery bool `json:"unsafe_recovery"`
-
-	// SharedBodyThreshold is the minimum body size, in bytes, at which a
-	// DURABLE fan-out to >=2 queues writes the body ONCE as a shared WAL BodyBlock
-	// plus one tiny reference record per target, instead of one full-body copy per
-	// target. Below it (and for single-queue or transient publishes) every copy is
-	// inline, byte-for-byte as before. 0 => the default (4096). Set very large to
-	// effectively disable the feature.
-	// Default: 4096
-	SharedBodyThreshold int `json:"shared_body_threshold"`
-
-	// SharedBodyMaxPinAgeMS bounds, in milliseconds,
-	// how long a rolled WAL file carrying a shared BodyBlock may be kept out of
-	// checkpoint before it is force-re-inlined (N copies) and deleted. 0 disables
-	// the age backstop and relies on WALCleanupCheckIntervalMS/retention: a
-	// permanently-unacked reference then pins its file holding exactly ONE body
-	// copy (never the N-copy blowup).
-	// Default: 0 (disabled)
-	SharedBodyMaxPinAgeMS int64 `json:"shared_body_max_pin_age_ms"`
-
-	// ========================================
-	// Segment Storage (Cold Path)
-	// ========================================
-
-	// SegmentSize is the max size of each segment file before creating new one
-	// Larger = fewer files, longer compaction time
-	// Smaller = more files, faster compaction, more file handles
-	// Default: 67,108,864 (64 MiB)
-	SegmentSize int64 `json:"segment_size"`
-
-	// SegmentCheckpointIntervalMS is how often to checkpoint segment metadata (milliseconds)
-	// Longer = less I/O overhead, more replay on restart
-	// Shorter = more I/O overhead, faster restart
-	// Default: 300000 (5 minutes)
-	SegmentCheckpointIntervalMS int64 `json:"segment_checkpoint_interval_ms"`
-
-	// CompactionThreshold is the fraction of deleted messages to trigger compaction (0.0-1.0)
-	// Higher = less frequent compaction, more wasted space
-	// Lower = more frequent compaction, less wasted space, more I/O
-	// Default: 0.5 (50% deleted)
-	CompactionThreshold float64 `json:"compaction_threshold"`
-
-	// CompactionIntervalMS is how often to check for segments needing compaction (milliseconds)
-	// Longer = less overhead checking, slower space reclamation
-	// Shorter = more frequent checks, faster space reclamation
-	// Default: 1800000 (30 minutes)
-	CompactionIntervalMS int64 `json:"compaction_interval_ms"`
-
-	// ========================================
-	// Consumer Delivery
-	// ========================================
-
 	// ConsumerSelectTimeoutMS is how long to wait when no messages available (milliseconds)
 	// Longer = less CPU spinning, higher latency when messages arrive
 	// Shorter = lower latency, more CPU usage
@@ -587,25 +365,4 @@ type EngineConfig struct {
 	// Smaller = better fairness, lower throughput
 	// Default: 100
 	ConsumerMaxBatchSize int `json:"consumer_max_batch_size"`
-
-	// UnlimitedPrefetchCap is the finite prefetch-gate cap applied to a
-	// manual-ack consumer that requests prefetch-count 0 ("unlimited" per AMQP
-	// 0.9.1). A true unbounded unacked set makes the ack cursor's lowest-unacked
-	// rescan O(n) per ack; a finite cap keeps it small. The cap MUST exceed the
-	// coarsest client ack cadence you intend to support: a consumer that
-	// multi-acks every N messages needs a window > N to ever emit the ack that
-	// reopens the gate (e.g. multi-ack-every-1000 requires a cap of at least
-	// ~1024). No-ack consumers ignore this entirely (they bypass the gate).
-	// Default: 2000
-	UnlimitedPrefetchCap int `json:"unlimited_prefetch_cap"`
-
-	// ========================================
-	// Background Maintenance
-	// ========================================
-
-	// WALCleanupCheckIntervalMS is how often to check for old WAL files to delete (milliseconds)
-	// Longer = slower cleanup, more disk usage
-	// Shorter = faster cleanup, more overhead
-	// Default: 1000 (1 second)
-	WALCleanupCheckIntervalMS int64 `json:"wal_cleanup_check_interval_ms"`
 }

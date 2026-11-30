@@ -97,26 +97,21 @@ var topicSemanticsRows = []struct {
 }
 
 // TestTopic_Matching_SemanticsTable drives the full table through
-// the broker's matchTopicPattern. A naive recursive matcher that represents
-// "remaining key" as a string conflates "" ("no words left") with "one empty
-// word" (rows 51-58), and #/#-heavy patterns go exponential (row 75, covered by
+// MatchTopicPattern. A naive recursive matcher that represents "remaining key"
+// as a string conflates "" ("no words left") with "one empty word" (rows 51-58),
+// and #/#-heavy patterns go exponential (row 75, covered by
 // TestTopic_Pathological_Bounded).
 func TestTopic_Matching_SemanticsTable(t *testing.T) {
-	b, cleanup := createTestBroker(t)
-	defer cleanup()
 	for i, row := range topicSemanticsRows {
-		got := b.matchTopicPattern(row.pattern, row.key)
-		assert.Equal(t, row.want, got, "row %d: matchTopicPattern(%q, %q)", i+1, row.pattern, row.key)
+		got := MatchTopicPattern(row.pattern, row.key)
+		assert.Equal(t, row.want, got, "row %d: MatchTopicPattern(%q, %q)", i+1, row.pattern, row.key)
 	}
 }
 
 // TestTopic_TrailingDot_NoMatch isolates the trailing-dot defect class:
-// the current matcher reports "a.b"=="a.b.", "a."=="a",
-// "a"=="a.", "a.b."=="a.b", "*"=="." and ""=="." (all wrong), and misses
-// "a.*"=="a." and "*.*"=="." (both should match).
+// "a.b"=="a.b.", "a."=="a", "a"=="a.", "a.b."=="a.b", "*"=="." and ""=="."
+// must not match, while "a.*"=="a." and "*.*"=="." must match.
 func TestTopic_TrailingDot_NoMatch(t *testing.T) {
-	b, cleanup := createTestBroker(t)
-	defer cleanup()
 	mismatches := []struct {
 		pattern, key string
 		want         bool
@@ -131,8 +126,8 @@ func TestTopic_TrailingDot_NoMatch(t *testing.T) {
 		{"*.*", ".", true},
 	}
 	for _, tc := range mismatches {
-		assert.Equal(t, tc.want, b.matchTopicPattern(tc.pattern, tc.key),
-			"matchTopicPattern(%q, %q)", tc.pattern, tc.key)
+		assert.Equal(t, tc.want, MatchTopicPattern(tc.pattern, tc.key),
+			"MatchTopicPattern(%q, %q)", tc.pattern, tc.key)
 	}
 }
 
@@ -142,13 +137,11 @@ func TestTopic_TrailingDot_NoMatch(t *testing.T) {
 // takes 22.9s; 127 effectively never finishes). The iterative matcher is O(P·K)
 // with P,K <= 128.
 func TestTopic_Pathological_Bounded(t *testing.T) {
-	b, cleanup := createTestBroker(t)
-	defer cleanup()
 	pattern := strings.Repeat("#.", 127) + "x" // 255 bytes
 	key := strings.Repeat("a.", 127) + "b"     // 255 bytes
 
 	done := make(chan bool, 1)
-	go func() { done <- b.matchTopicPattern(pattern, key) }()
+	go func() { done <- MatchTopicPattern(pattern, key) }()
 	select {
 	case got := <-done:
 		assert.False(t, got)

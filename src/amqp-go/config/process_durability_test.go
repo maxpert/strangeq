@@ -8,26 +8,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestProcessDurabilityRequiresLocalCluster(t *testing.T) {
+func TestProcessDurabilityAllowedInSingleNodeAndRefusedInMultiNode(t *testing.T) {
 	for _, local := range []bool{false, true} {
-		t.Run(map[bool]string{false: "standalone", true: "local"}[local], func(t *testing.T) {
+		t.Run(map[bool]string{false: "default-local", true: "explicit-local"}[local], func(t *testing.T) {
 			cfg := DefaultConfig()
 			cfg.Cluster.Local = local
 			cfg.Storage.Durability = "process"
-			if local {
-				require.NoError(t, cfg.Validate())
-				require.Equal(t, "process", cfg.Durability())
-				require.Equal(t, "process", cfg.GetEngine().Durability)
-				require.False(t, cfg.GetEngine().WALSyncDisabled, "process must never become the legacy none policy")
-			} else {
-				require.ErrorContains(t, cfg.Validate(), "storage.durability process requires cluster.local")
-			}
+			require.NoError(t, cfg.Validate())
+			require.Equal(t, "process", cfg.Durability())
 		})
 	}
 	cfg := DefaultConfig()
 	cfg.Cluster = ClusterConfig{ID: "addressed", NodeID: 1, PeerAddress: "127.0.0.1:24401", Seeds: []string{"1@127.0.0.1:24401"}, TokenFile: "peer.token", AllowLoopbackPlaintext: true}
 	cfg.Storage.Durability = "process"
-	require.ErrorContains(t, cfg.Validate(), "requires cluster.local")
+	require.ErrorContains(t, cfg.Validate(), "single-node local mode")
 }
 
 func TestProcessDurabilityLoadsAndRoundTripsExplicitLocalProfile(t *testing.T) {
@@ -53,12 +47,13 @@ func TestProcessDurabilityLoadsAndRoundTripsExplicitLocalProfile(t *testing.T) {
 	}
 }
 
-func TestProcessDurabilityBuilderKeepsLocalRequirement(t *testing.T) {
-	_, err := NewConfigBuilder().WithDurability("process").Build()
-	require.ErrorContains(t, err, "requires cluster.local")
-	cfg := DefaultConfig()
-	cfg.Cluster.Local = true
-	built, err := FromConfig(cfg).WithDurability("process").Build()
+func TestProcessDurabilityBuilderAllowsSingleNodeAndRefusesMultiNode(t *testing.T) {
+	built, err := NewConfigBuilder().WithDurability("process").Build()
 	require.NoError(t, err)
 	require.Equal(t, "process", built.Durability())
+
+	cfg := DefaultConfig()
+	cfg.Cluster = ClusterConfig{ID: "addressed", NodeID: 1, PeerAddress: "127.0.0.1:24401", Seeds: []string{"1@127.0.0.1:24401"}, TokenFile: "peer.token", AllowLoopbackPlaintext: true}
+	_, err = FromConfig(cfg).WithDurability("process").Build()
+	require.ErrorContains(t, err, "single-node local mode")
 }

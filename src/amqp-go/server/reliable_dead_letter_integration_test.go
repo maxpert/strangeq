@@ -54,7 +54,7 @@ func TestReliableDeadLetter_AMQPRestartBeforeBinding(t *testing.T) {
 	message, ok, err := ch.Get(source, false)
 	require.NoError(t, err)
 	require.True(t, ok)
-	counts := srv.Broker.(*StorageBrokerAdapter)
+	counts := srv.Broker.(*ClusterBroker)
 	require.EqualValues(t, 1, counts.QueueMessageCounts(source).Unacked)
 	require.NoError(t, message.Reject(false))
 	require.Eventually(t, func() bool {

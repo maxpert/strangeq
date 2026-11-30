@@ -11,15 +11,10 @@ import (
 	"github.com/knadh/koanf/providers/file"
 	"github.com/knadh/koanf/v2"
 	"github.com/maxpert/amqp-go/interfaces"
-	"github.com/maxpert/amqp-go/storage"
 	yamlv3 "gopkg.in/yaml.v3"
 )
 
-// boolPtr returns a pointer to b. Used for tri-state config flags (see
-// StorageConfig.Fsync) where a non-nil pointer expresses an explicit choice.
-func boolPtr(b bool) *bool { return &b }
-
-// DefaultConfig creates a configuration with sensible defaults
+// DefaultConfig creates a configuration with sensible unified defaults.
 func DefaultConfig() *AMQPConfig {
 	return &AMQPConfig{
 		Network: interfaces.NetworkConfig{
@@ -37,17 +32,16 @@ func DefaultConfig() *AMQPConfig {
 			ReaderOverflowHardCapBytes: 64 << 20, // 64 MiB: close the connection
 			ReaderBackpressureProbeMS:  5,        // 5 ms reader-backpressure probe
 			// 0 = default publish-inflight lease budget
-			// (4 × storage.WALBatchSealBytesDefault = 256 MiB).
+			// (DefaultPublishInflightBudgetBytes = 256 MiB).
 			PublishInflightBudgetBytes: 0,
 		},
 		Storage: interfaces.StorageConfig{
 			Path: "./data",
-			// Durable by default: the barrier. Set durability: none to opt out
-			// of the group-commit fence, or durability: flush for the full
-			// F_FULLFSYNC drive-cache flush (power-loss safe). Emitted by
+			// Durable by default: the barrier. Set durability: process (single-node
+			// local mode only) for kernel-buffered writes, or durability: flush for
+			// the full F_FULLFSYNC drive-cache flush (power-loss safe). Emitted by
 			// --generate-config so the no-config path is unambiguous.
 			Durability: interfaces.DurabilityBarrier,
-			CRCCheck:   boolPtr(true),
 		},
 		Security: interfaces.SecurityConfig{
 			TLSEnabled:             false,
@@ -151,73 +145,13 @@ func DefaultConfig() *AMQPConfig {
 			CleanupIntervalMS:        300000,   // 5 minutes
 		},
 		Engine: interfaces.EngineConfig{
-			// Publisher Backpressure Depth: per-queue message-count depth HWM.
-			// 52428 = the retired RingBufferSize (65536) x SpillThresholdPercent
-			// (80) / 100. 0 would also mean the default.
-			MaxQueueBacklog: interfaces.DefaultMaxQueueBacklog,
-
-			// Write-Ahead Log (WAL)
-			WALBatchSize:      1000,              // 1,000 messages per batch
-			WALBatchTimeoutMS: 5,                 // retained for compatibility; flushing is drain-then-flush, not timer-gated
-			WALFileSize:       512 * 1024 * 1024, // 512 MB per WAL file (segstore v1)
-			WALChannelBuffer:  10000,             // 10K buffered requests
-
-			// Segment Storage (Cold Path)
-			SegmentSize:                 64 * 1024 * 1024, // 64 MB per segment (segstore v1)
-			SegmentCheckpointIntervalMS: 300000,           // 5 minutes
-			CompactionThreshold:         0.5,              // Compact at 50% deleted
-			CompactionIntervalMS:        1800000,          // 30 minutes
-
-			// Hot Cache (Segstore v1)
-			//
-			// The per-queue budget is a BYTE budget, and it is deliberately
-			// byte-bounded rather than entry-bounded.
-			//
-			// The hot cache replaces the 64K-slot ring, whose 80% spill
-			// threshold was 52,428 ENTRIES, an entry count with no byte
-			// bound at all, so its capacity in bytes grew with the body size.
-			// An entry-count budget of 52,428 would therefore hold 3.3 GiB of
-			// 64 KiB bodies for ONE queue, which is exactly the memory the
-			// byte bound exists to prevent.
-			//
-			// 16 MiB is too small: at the charge formula
-			// (512 + queue + body + ...) it holds only ~25.4k messages, and
-			// the LRU evicts the OLDEST entry, which is precisely a FIFO
-			// consumer's next target, so nearly every read becomes a cold
-			// read and the durable queue's delivery rate was pinned to the
-			// fsync cadence. 64 MiB roughly doubles the resident set.
-			//
-			// The byte budget holds the ring's 52,428 entries only for small
-			// bodies: 129,553 at an empty body, 65,154 at 512 B, 52,184 at
-			// 768 B, 43,520 at 1 KiB and 14,544 at 4 KiB. At 1 KiB and above
-			// the resident set is smaller than the ring's, by design: that
-			// is where the large-body memory savings come from.
-			//
-			// The global budget stays at 256 MiB.
-			HotCacheQueueBytes:  storage.DefaultHotCacheQueueBytes,  // 64 MiB per queue
-			HotCacheGlobalBytes: storage.DefaultHotCacheGlobalBytes, // 256 MiB global
-
 			// Consumer Delivery
-			ConsumerSelectTimeoutMS: 1,    // 1 millisecond (500µs rounded up)
-			ConsumerMaxBatchSize:    100,  // Max 100 messages per consumer per poll
-			UnlimitedPrefetchCap:    2000, // Finite gate cap for prefetch-0 manual-ack consumers
-
-			// Background Maintenance
-			//
-			// The WAL reclaim (unlink a file whose records are all
-			// acknowledged) runs every second. Its latency is a memory bound:
-			// a file that is not reclaimed keeps its per-file inventory alive,
-			// and at 64 KiB bodies the WAL rolls ~28 times a second, so a
-			// slow reclaim retains thousands of files' worth of inventory.
-			// The sweep itself is cheap: it walks the old files and unlinks
-			// the fully acknowledged ones; it does not touch the acknowledged
-			// records themselves.
-			//
-			// MEASURED at 1 KiB bodies with 10 producers and 10 consumers:
-			// a 5-second interval leaves 460 MB resident, a 1-second
-			// interval 340 MB, and the throughput is the same (124,030 vs
-			// 124,526 msg/s).
-			WALCleanupCheckIntervalMS: 1000, // 1 second
+			ConsumerSelectTimeoutMS: 1,   // 1 millisecond (500µs rounded up)
+			ConsumerMaxBatchSize:    100, // Max 100 messages per consumer per poll
+		},
+		Cluster: ClusterConfig{
+			Shards:            32,
+			JournalQuotaBytes: DefaultJournalQuotaBytes,
 		},
 	}
 }
@@ -268,51 +202,11 @@ func (c *AMQPConfig) GetServer() interfaces.ServerConfig {
 // default, so every zero-value path stays on the ordered barrier.
 func (c *AMQPConfig) Durability() string {
 	switch c.Storage.Durability {
-	case interfaces.DurabilityNone, interfaces.DurabilityProcess, interfaces.DurabilityBarrier, interfaces.DurabilityFlush:
+	case interfaces.DurabilityProcess, interfaces.DurabilityBarrier, interfaces.DurabilityFlush:
 		return c.Storage.Durability
 	default:
 		return interfaces.DurabilityBarrier
 	}
-}
-
-// CRCEnabled reports whether WAL/segment record CRC32 integrity checks are
-// active. The tri-state Storage.CRCCheck defaults to ON: nil (omitted) or an
-// explicit true both enable it; only an explicit false disables it.
-func (c *AMQPConfig) CRCEnabled() bool {
-	return c.Storage.CRCCheck == nil || *c.Storage.CRCCheck
-}
-
-// GetEngine returns engine tuning configuration. It maps the single
-// StorageConfig.Durability option onto the internal (WALSyncDisabled,
-// CrashModel) transport and the CRC knob onto WALCRCDisabled so the storage
-// layer honors both while every zero-value path stays durable and
-// integrity-checked:
-//
-//	none    -> WALSyncDisabled=true,  CrashModel=""  (skip the group-commit fence)
-//	process -> local Raft journal policy; legacy engine stays fenced
-//	barrier -> WALSyncDisabled=false, CrashModel=""  (empty == fence; the default)
-//	flush   -> WALSyncDisabled=false, CrashModel="force_flush"
-//
-// Storage.UnsafeRecovery rides the same overlay (false = refuse to start on an
-// unrecoverable directory) because storage CONSTRUCTION is where an unparseable
-// WAL framing version is first detected.
-func (c *AMQPConfig) GetEngine() interfaces.EngineConfig {
-	e := c.Engine
-	e.WALCRCDisabled = !c.CRCEnabled()
-	switch c.Durability() {
-	case interfaces.DurabilityNone:
-		e.WALSyncDisabled = true
-		e.CrashModel = ""
-	case interfaces.DurabilityFlush:
-		e.WALSyncDisabled = false
-		e.CrashModel = interfaces.CrashModelForceFlush
-	default: // DurabilityBarrier
-		e.WALSyncDisabled = false
-		e.CrashModel = ""
-	}
-	e.Durability = c.Durability()
-	e.UnsafeRecovery = c.Storage.UnsafeRecovery
-	return e
 }
 
 // Validate validates the configuration
@@ -345,18 +239,21 @@ func (c *AMQPConfig) Validate() error {
 	}
 
 	// The single durability option. "" is accepted for zero-value Load callers
-	// and normalizes to the barrier default; anything else outside the four
+	// and normalizes to the barrier default; anything else outside the three
 	// documented values FAILS at boot rather than silently selecting a
 	// durability level nobody asked for.
 	switch c.Storage.Durability {
-	case "", interfaces.DurabilityNone, interfaces.DurabilityBarrier, interfaces.DurabilityFlush:
+	case "", interfaces.DurabilityBarrier, interfaces.DurabilityFlush:
 	case interfaces.DurabilityProcess:
-		if !c.Cluster.Local {
-			return fmt.Errorf("storage.durability process requires cluster.local: true")
+		if c.Cluster.MultiNode() {
+			return fmt.Errorf("storage.durability %q is only allowed in single-node local mode (without cluster.id)", interfaces.DurabilityProcess)
 		}
+	case "none":
+		return fmt.Errorf("storage.durability \"none\" is no longer supported; use %q (single-node local mode), %q (default), or %q",
+			interfaces.DurabilityProcess, interfaces.DurabilityBarrier, interfaces.DurabilityFlush)
 	default:
-		return fmt.Errorf("invalid storage.durability %q: allowed values are %q, %q, %q, and %q (omit for the default %q)",
-			c.Storage.Durability, interfaces.DurabilityNone, interfaces.DurabilityProcess, interfaces.DurabilityBarrier, interfaces.DurabilityFlush, interfaces.DurabilityBarrier)
+		return fmt.Errorf("invalid storage.durability %q: allowed values are %q, %q, and %q (omit for the default %q)",
+			c.Storage.Durability, interfaces.DurabilityProcess, interfaces.DurabilityBarrier, interfaces.DurabilityFlush, interfaces.DurabilityBarrier)
 	}
 
 	// Validate security configuration
@@ -401,92 +298,12 @@ func (c *AMQPConfig) Validate() error {
 		return fmt.Errorf("max exchanges must be >= 0 (0 = unlimited): %d", c.Server.MaxExchanges)
 	}
 
-	// Hot cache validation (segstore v1)
-	//
-	// The comparison is between the effective budgets.
-	//
-	// The storage layer SUBSTITUTES a default when the engine configuration
-	// leaves a budget unset (storage.DefaultHotCacheQueueBytes /
-	// storage.DefaultHotCacheGlobalBytes), so the RAW engine value is 0 in
-	// exactly the case where a default is what the broker will actually run
-	// with. Comparing the RAW values therefore let a configuration through
-	// whose GLOBAL budget is smaller than the PER-QUEUE budget the storage
-	// layer will apply, e.g. `hot_cache_queue_bytes: 0` (unset, so 64 MiB)
-	// with `hot_cache_global_bytes: 33554432` (32 MiB). That configuration
-	// produces newHotCache(64 MiB, 32 MiB): the per-queue budget can never
-	// bind, the GLOBAL eviction is always the one that fires, and the
-	// queue-local eviction, which prevents multi-queue starvation, is
-	// dead in that configuration.
-	//
-	// So the defaults are resolved FIRST and the EFFECTIVE budgets are the
-	// ones compared.
-	effectiveQueueBytes := c.Engine.HotCacheQueueBytes
-	if effectiveQueueBytes <= 0 {
-		effectiveQueueBytes = storage.DefaultHotCacheQueueBytes
-	}
-	effectiveGlobalBytes := c.Engine.HotCacheGlobalBytes
-	if effectiveGlobalBytes <= 0 {
-		effectiveGlobalBytes = storage.DefaultHotCacheGlobalBytes
-	}
-	if c.Engine.HotCacheQueueBytes != 0 {
-		qb := c.Engine.HotCacheQueueBytes
-		if qb < 1*1024*1024 || qb > 64*1024*1024 {
-			return fmt.Errorf("hot cache queue bytes must be between 1 and 64 MiB: %d", qb)
-		}
-	}
-	if c.Engine.HotCacheGlobalBytes != 0 {
-		gb := c.Engine.HotCacheGlobalBytes
-		if gb > 256*1024*1024 {
-			return fmt.Errorf("hot cache global bytes must be between queue bytes and 256 MiB: %d", gb)
-		}
-	}
-	if effectiveGlobalBytes < effectiveQueueBytes {
-		return fmt.Errorf("hot cache global bytes must be at least the effective per-queue budget: global %d, per-queue %d",
-			effectiveGlobalBytes, effectiveQueueBytes)
-	}
-
-	if c.Engine.WALBatchSize <= 0 {
-		return fmt.Errorf("WAL batch size must be positive: %d", c.Engine.WALBatchSize)
-	}
-
-	if c.Engine.WALBatchTimeoutMS <= 0 {
-		return fmt.Errorf("WAL batch timeout must be positive: %d ms", c.Engine.WALBatchTimeoutMS)
-	}
-
-	if c.Engine.WALFileSize <= 0 {
-		return fmt.Errorf("WAL file size must be positive: %d", c.Engine.WALFileSize)
-	}
-
-	if c.Engine.WALChannelBuffer <= 0 {
-		return fmt.Errorf("WAL channel buffer must be positive: %d", c.Engine.WALChannelBuffer)
-	}
-
-	if c.Engine.SegmentSize <= 0 {
-		return fmt.Errorf("segment size must be positive: %d", c.Engine.SegmentSize)
-	}
-
-	if c.Engine.SegmentCheckpointIntervalMS <= 0 {
-		return fmt.Errorf("segment checkpoint interval must be positive: %d ms", c.Engine.SegmentCheckpointIntervalMS)
-	}
-
-	if c.Engine.CompactionThreshold < 0 || c.Engine.CompactionThreshold > 1 {
-		return fmt.Errorf("compaction threshold must be between 0.0-1.0: %f", c.Engine.CompactionThreshold)
-	}
-
-	if c.Engine.CompactionIntervalMS <= 0 {
-		return fmt.Errorf("compaction interval must be positive: %d ms", c.Engine.CompactionIntervalMS)
-	}
-
 	if c.Engine.ConsumerSelectTimeoutMS < 0 {
 		return fmt.Errorf("consumer select timeout must be non-negative: %d ms", c.Engine.ConsumerSelectTimeoutMS)
 	}
 
 	if c.Engine.ConsumerMaxBatchSize <= 0 {
 		return fmt.Errorf("consumer max batch size must be positive: %d", c.Engine.ConsumerMaxBatchSize)
-	}
-
-	if c.Engine.WALCleanupCheckIntervalMS <= 0 {
-		return fmt.Errorf("WAL cleanup check interval must be positive: %d ms", c.Engine.WALCleanupCheckIntervalMS)
 	}
 
 	// Telemetry. The port is checked unconditionally because the default is
@@ -607,13 +424,6 @@ func (c *AMQPConfig) Load(source string) error {
 	// telemetry.port: 0 stays 0 and is rejected.
 	if c.Telemetry.Port == 0 && !k.Exists("telemetry.port") {
 		c.Telemetry.Port = DefaultConfig().Telemetry.Port
-	}
-	// Segstore v1: seed hot-cache defaults when absent
-	if c.Engine.HotCacheQueueBytes == 0 && !k.Exists("engine.hotcachequeuebytes") {
-		c.Engine.HotCacheQueueBytes = DefaultConfig().Engine.HotCacheQueueBytes
-	}
-	if c.Engine.HotCacheGlobalBytes == 0 && !k.Exists("engine.hotcacheglobalbytes") {
-		c.Engine.HotCacheGlobalBytes = DefaultConfig().Engine.HotCacheGlobalBytes
 	}
 	// Management (control plane): a zero-value Load caller omits the whole
 	// section. Seed the documented defaults per sub-section so an operator who

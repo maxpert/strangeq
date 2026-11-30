@@ -16,16 +16,12 @@ import (
 func TestUnifiedDefault_FreshNonExistentDirOpensLocalRaftAndReopens(t *testing.T) {
 	dataDir := filepath.Join(t.TempDir(), "fresh-data")
 
-	// Boot 1: default config on a non-existent directory selects unified Raft.
+	// Boot 1: default config on a non-existent directory opens unified local Raft.
 	cfg1 := config.DefaultConfig()
 	cfg1.Server.LogLevel = "silent"
 	cfg1.Network.Address = "127.0.0.1:0"
 	cfg1.Storage.Path = dataDir
-
-	enabled, err := applyUnifiedEngineDefault(cfg1, false)
-	require.NoError(t, err)
-	require.True(t, enabled, "fresh data dir must default to unified Raft engine")
-	require.True(t, cfg1.Cluster.Local)
+	require.NoError(t, cfg1.Validate())
 
 	node1, err := openCluster(cfg1, false)
 	require.NoError(t, err)
@@ -81,11 +77,7 @@ func TestUnifiedDefault_FreshNonExistentDirOpensLocalRaftAndReopens(t *testing.T
 	cfg2.Server.LogLevel = "silent"
 	cfg2.Network.Address = "127.0.0.1:0"
 	cfg2.Storage.Path = dataDir
-
-	enabled, err = applyUnifiedEngineDefault(cfg2, false)
-	require.NoError(t, err)
-	require.True(t, enabled, "existing unified-local dir must stay on unified Raft engine")
-	require.True(t, cfg2.Cluster.Local)
+	require.NoError(t, cfg2.Validate())
 
 	node2, err := openCluster(cfg2, false)
 	require.NoError(t, err)
@@ -129,14 +121,10 @@ func TestUnifiedDefault_FreshNonExistentDirOpensLocalRaftAndReopens(t *testing.T
 	require.NoError(t, delivered.Ack(false))
 }
 
-func TestUnifiedDefault_EmptyExistingDirSelectsUnifiedEngine(t *testing.T) {
+func TestUnifiedDefault_EmptyExistingDirOpensLocalRaft(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Storage.Path = t.TempDir()
-
-	enabled, err := applyUnifiedEngineDefault(cfg, false)
-	require.NoError(t, err)
-	require.True(t, enabled)
-	require.True(t, cfg.Cluster.Local)
+	require.NoError(t, cfg.Validate())
 
 	node, err := openCluster(cfg, false)
 	require.NoError(t, err)
@@ -144,7 +132,7 @@ func TestUnifiedDefault_EmptyExistingDirSelectsUnifiedEngine(t *testing.T) {
 	require.NoError(t, node.Close())
 }
 
-func TestUnifiedDefault_PreservesLegacyStandaloneDir(t *testing.T) {
+func TestUnifiedDefault_RejectsLegacyStandaloneDir(t *testing.T) {
 	for _, legacySubdir := range []string{"wal", "metadata", "segments"} {
 		t.Run(legacySubdir, func(t *testing.T) {
 			dir := t.TempDir()
@@ -153,61 +141,30 @@ func TestUnifiedDefault_PreservesLegacyStandaloneDir(t *testing.T) {
 			cfg := config.DefaultConfig()
 			cfg.Storage.Path = dir
 
-			enabled, err := applyUnifiedEngineDefault(cfg, false)
-			require.NoError(t, err)
-			require.False(t, enabled, "legacy dir containing %s/ must stay on legacy engine", legacySubdir)
-			require.False(t, cfg.Cluster.Local)
-
-			node, err := openCluster(cfg, false)
-			require.NoError(t, err)
-			require.Nil(t, node, "legacy standalone directory must not open a cluster node")
-
-			// Explicitly forcing cluster.local on a legacy directory must still be rejected.
-			cfg.Cluster.Local = true
-			_, err = openCluster(cfg, false)
-			require.ErrorContains(t, err, "local storage root contains unknown or legacy data")
+			_, err := openCluster(cfg, false)
+			require.ErrorContains(t, err, "legacy WAL storage has been retired")
 		})
 	}
+
+	t.Run("mixed cluster and legacy wal", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "cluster"), 0o755))
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "wal"), 0o755))
+
+		cfg := config.DefaultConfig()
+		cfg.Storage.Path = dir
+
+		_, err := openCluster(cfg, false)
+		require.ErrorContains(t, err, "legacy WAL storage has been retired")
+	})
 }
 
-func TestUnifiedDefault_RejectsMixedClusterAndLegacyDir(t *testing.T) {
-	dir := t.TempDir()
-	require.NoError(t, os.MkdirAll(filepath.Join(dir, "cluster"), 0o755))
-	require.NoError(t, os.MkdirAll(filepath.Join(dir, "wal"), 0o755))
-
+func TestUnifiedDefault_InitializeClusterRequiresMultiNode(t *testing.T) {
 	cfg := config.DefaultConfig()
-	cfg.Storage.Path = dir
+	cfg.Storage.Path = filepath.Join(t.TempDir(), "fresh")
 
-	enabled, err := applyUnifiedEngineDefault(cfg, false)
-	require.ErrorContains(t, err, "both cluster and legacy data")
-	require.False(t, enabled)
-	require.False(t, cfg.Cluster.Local)
-}
-
-func TestUnifiedDefault_RespectsInitializeClusterAndUnsafeRecovery(t *testing.T) {
-	t.Run("initialize-cluster", func(t *testing.T) {
-		cfg := config.DefaultConfig()
-		cfg.Storage.Path = filepath.Join(t.TempDir(), "fresh")
-
-		enabled, err := applyUnifiedEngineDefault(cfg, true)
-		require.NoError(t, err)
-		require.False(t, enabled)
-		require.False(t, cfg.Cluster.Local)
-
-		_, err = openCluster(cfg, true)
-		require.ErrorContains(t, err, "--initialize-cluster requires cluster configuration")
-	})
-
-	t.Run("unsafe-recovery", func(t *testing.T) {
-		cfg := config.DefaultConfig()
-		cfg.Storage.Path = filepath.Join(t.TempDir(), "fresh")
-		cfg.Storage.UnsafeRecovery = true
-
-		enabled, err := applyUnifiedEngineDefault(cfg, false)
-		require.NoError(t, err)
-		require.False(t, enabled)
-		require.False(t, cfg.Cluster.Local)
-	})
+	_, err := openCluster(cfg, true)
+	require.ErrorContains(t, err, "--initialize-cluster requires multi-node cluster configuration")
 }
 
 func TestUnifiedDefault_RejectsOversizeMaxMessageSize(t *testing.T) {
@@ -215,8 +172,5 @@ func TestUnifiedDefault_RejectsOversizeMaxMessageSize(t *testing.T) {
 	cfg.Storage.Path = filepath.Join(t.TempDir(), "fresh")
 	cfg.Server.MaxMessageSize = 1 << 30
 
-	enabled, err := applyUnifiedEngineDefault(cfg, false)
-	require.ErrorContains(t, err, "server.max_message_size")
-	require.False(t, enabled)
-	require.False(t, cfg.Cluster.Local)
+	require.ErrorContains(t, cfg.Validate(), "server.max_message_size")
 }

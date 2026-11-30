@@ -134,16 +134,6 @@ func (s *Server) handleQueueDeclare(conn *protocol.Connection, channelID uint16,
 		return err
 	}
 
-	if declareMethod.Exclusive {
-		if sb, ok := s.Broker.(*StorageBrokerAdapter); ok {
-			if !sb.broker.SetQueueOwnerIfFree(queue.Name, conn.ID) {
-				replyText := fmt.Sprintf("QUEUE_LOCKED - queue '%s' is exclusive to another connection", queue.Name)
-				return s.closeChannelWith(conn, channelID, uint16(amqperrors.ResourceLocked), replyText, 50, 10)
-			}
-			queue.OwnerConnID = conn.ID
-		}
-	}
-
 	if val, exists := conn.Channels.Load(channelID); exists {
 		ch := val.(*protocol.Channel)
 		ch.Mutex.Lock()
@@ -159,15 +149,6 @@ func (s *Server) handleQueueDeclare(conn *protocol.Connection, channelID uint16,
 		return nil
 	}
 
-	// message-count must reflect the real READY depth; RabbitMQ returns the
-	// count of messages available for delivery (excluding delivered-but-unacked)
-	// on every declare, passive or not. The protocol.Queue.MessageCount runtime
-	// counter is never maintained, so query the broker's ready count; fall back
-	// to 0 for a non-storage broker.
-	if sb, ok := s.Broker.(*StorageBrokerAdapter); ok {
-		msgCount = sb.broker.GetQueueReadyCount(queue.Name)
-		consumerCount = uint32(sb.broker.GetQueueConsumerCount(queue.Name))
-	}
 	return s.sendQueueDeclareOK(conn, channelID, queue.Name, msgCount, consumerCount)
 }
 
@@ -193,15 +174,12 @@ func (s *Server) handleQueueDeclarePassive(conn *protocol.Connection, channelID 
 		return s.authzChannelError(conn, channelID, err, 50, 10)
 	}
 
-	// 3. Read-only lookup through the storage broker; a non-storage broker
-	// falls back to the management view.
+	// 3. Read-only lookup through the cluster broker; a custom broker
+	// falls back to GetQueues().
 	var queue *protocol.Queue
 	var err error
 	var msgCount, consumerCount uint32
-	sb, ok := s.Broker.(*StorageBrokerAdapter)
-	if ok {
-		queue, err = sb.broker.QueueDeclarePassive(name)
-	} else if distributed, ok := s.Broker.(*ClusterBroker); ok {
+	if distributed, ok := s.Broker.(*ClusterBroker); ok {
 		queue, msgCount, consumerCount, err = distributed.QueueDeclarePassiveWithOwner(name, conn.ID)
 	} else {
 		queue = s.Broker.GetQueues()[name]
@@ -213,18 +191,7 @@ func (s *Server) handleQueueDeclarePassive(conn *protocol.Connection, channelID 
 		return s.closeChannelWithBrokerError(conn, channelID, err, 50, 10)
 	}
 
-	// 4. Exclusive access (lax, check_exclusive_access): 405 when the queue
-	// is exclusively owned by ANOTHER connection.
-	if ok {
-		if owner, exists := sb.broker.GetQueueOwner(queue.Name); exists && owner != conn.ID {
-			return s.closeChannelWith(conn, channelID, uint16(amqperrors.ResourceLocked),
-				"RESOURCE_LOCKED - cannot obtain exclusive access to locked queue '"+queue.Name+
-					"' in vhost '/'. It could be originally declared on another connection or the exclusive property value does not match that of the original declaration.",
-				50, 10)
-		}
-	}
-
-	// 5. Track the channel's current queue exactly as the active path does.
+	// 4. Track the channel's current queue exactly as the active path does.
 	if val, exists := conn.Channels.Load(channelID); exists {
 		ch := val.(*protocol.Channel)
 		ch.Mutex.Lock()
@@ -232,16 +199,12 @@ func (s *Server) handleQueueDeclarePassive(conn *protocol.Connection, channelID 
 		ch.Mutex.Unlock()
 	}
 
-	// 6. Nothing was declared: no RecordQueueDeclared metric.
+	// 5. Nothing was declared: no RecordQueueDeclared metric.
 	if declareMethod.NoWait {
 		return nil
 	}
 
-	// 7. Declare-ok carries the REAL ready/consumer counts (read-only getters).
-	if ok {
-		msgCount = sb.broker.GetQueueReadyCount(queue.Name)
-		consumerCount = uint32(sb.broker.GetQueueConsumerCount(queue.Name))
-	}
+	// 6. Declare-ok carries the real ready/consumer counts.
 	return s.sendQueueDeclareOK(conn, channelID, queue.Name, msgCount, consumerCount)
 }
 
@@ -403,17 +366,6 @@ func (s *Server) handleQueuePurge(conn *protocol.Connection, channelID uint16, p
 		return s.authzChannelError(conn, channelID, err, 50, 30)
 	}
 
-	// RabbitMQ with_exclusive_access_or_die: purging an exclusive
-	// queue owned by another connection is 405.
-	if sb, ok := s.Broker.(*StorageBrokerAdapter); ok {
-		if ownerID, exists := sb.broker.GetQueueOwner(queueName); exists && ownerID != conn.ID {
-			return s.closeChannelWith(conn, channelID, uint16(amqperrors.ResourceLocked),
-				"RESOURCE_LOCKED - cannot obtain exclusive access to locked queue '"+queueName+
-					"' in vhost '/'. It could be originally declared on another connection or the exclusive property value does not match that of the original declaration.",
-				50, 30)
-		}
-	}
-
 	var count int
 	if distributed, ok := s.Broker.(*ClusterBroker); ok {
 		count, err = distributed.PurgeQueueWithOwner(queueName, conn.ID)
@@ -474,18 +426,6 @@ func (s *Server) handleQueueDelete(conn *protocol.Connection, channelID uint16, 
 		return s.authzChannelError(conn, channelID, err, 50, 40)
 	}
 
-	if sb, ok := s.Broker.(*StorageBrokerAdapter); ok {
-		if ownerID, exists := sb.broker.GetQueueOwner(queueName); exists && ownerID != conn.ID {
-			replyText := fmt.Sprintf("QUEUE_LOCKED - queue '%s' is exclusive to another connection", queueName)
-			return s.closeChannelWith(conn, channelID, uint16(amqperrors.ResourceLocked), replyText, 50, 40)
-		}
-	}
-
-	var consumerIDs []string
-	if sb, ok := s.Broker.(*StorageBrokerAdapter); ok {
-		consumerIDs = sb.broker.GetQueueConsumerIDs(queueName)
-	}
-
 	var count int
 	if distributed, ok := s.Broker.(*ClusterBroker); ok {
 		count, err = distributed.DeleteQueueWithOwner(queueName, deleteMethod.IfUnused, deleteMethod.IfEmpty, conn.ID)
@@ -502,10 +442,6 @@ func (s *Server) handleQueueDelete(conn *protocol.Connection, channelID uint16, 
 			zap.Error(err),
 			zap.String("queue", queueName))
 		return err
-	}
-
-	if len(consumerIDs) > 0 {
-		s.notifyConsumersCancelled(consumerIDs)
 	}
 
 	if val, exists := conn.Channels.Load(channelID); exists {

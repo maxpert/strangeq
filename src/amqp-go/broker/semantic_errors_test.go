@@ -5,9 +5,7 @@ import (
 	"testing"
 
 	"github.com/maxpert/amqp-go/interfaces"
-	"github.com/maxpert/amqp-go/protocol"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 // TestSemanticError_Classification verifies the shared sentinels
@@ -39,62 +37,7 @@ func TestSemanticError_QueueRS(t *testing.T) {
 	assert.True(t, errors.Is(xerr, interfaces.ErrExchangeNotFound))
 	assert.Equal(t, "no exchange 'ex' in vhost '/'", xerr.Error())
 
-	// Exported constructors for the server's non-storage-broker fallback.
+	// Exported constructors for not-found errors.
 	assert.True(t, errors.Is(QueueNotFoundError("q"), interfaces.ErrQueueNotFound))
 	assert.True(t, errors.Is(ExchangeNotFoundError("x"), interfaces.ErrExchangeNotFound))
-}
-
-// TestSentinelHygiene_BindQueue checks that BindQueue returns typed not-found
-// errors rather than bare fmt.Errorf values, so the mapping can classify them
-// as 404s.
-func TestSentinelHygiene_BindQueue(t *testing.T) {
-	b, cleanup := createTestBroker(t)
-	defer cleanup()
-
-	// Missing exchange.
-	err := b.BindQueue("q", "missing-exchange", "k", nil)
-	require.Error(t, err)
-	assert.True(t, errors.Is(err, interfaces.ErrExchangeNotFound), "BindQueue missing exchange must classify as ErrExchangeNotFound: %v", err)
-
-	// Existing exchange, missing queue.
-	require.NoError(t, b.DeclareExchange("ex", "direct", false, false, false, nil))
-	err = b.BindQueue("missing-queue", "ex", "k", nil)
-	require.Error(t, err)
-	assert.True(t, errors.Is(err, interfaces.ErrQueueNotFound), "BindQueue missing queue must classify as ErrQueueNotFound: %v", err)
-}
-
-// TestSentinelHygiene_BindExchange verifies source/destination not-found typing.
-func TestSentinelHygiene_BindExchange(t *testing.T) {
-	b, cleanup := createTestBroker(t)
-	defer cleanup()
-
-	err := b.BindExchange("dst", "missing-src", "k", nil)
-	require.Error(t, err)
-	assert.True(t, errors.Is(err, interfaces.ErrExchangeNotFound), "source: %v", err)
-
-	require.NoError(t, b.DeclareExchange("src", "direct", false, false, false, nil))
-	err = b.BindExchange("missing-dst", "src", "k", nil)
-	require.Error(t, err)
-	assert.True(t, errors.Is(err, interfaces.ErrExchangeNotFound), "destination: %v", err)
-}
-
-// TestSentinelHygiene_PublishAndGet verifies the publish/get not-found typing.
-func TestSentinelHygiene_PublishAndGet(t *testing.T) {
-	b, cleanup := createTestBroker(t)
-	defer cleanup()
-
-	msg := &protocol.Message{Exchange: "missing-exchange", RoutingKey: "k", Body: []byte("x")}
-	err := b.PublishMessage("missing-exchange", "k", msg)
-	require.Error(t, err)
-	assert.True(t, errors.Is(err, interfaces.ErrExchangeNotFound), "PublishMessage: %v", err)
-
-	_, _, _, gerr := b.GetMessageForGet("missing-queue", true)
-	require.Error(t, gerr)
-	assert.True(t, errors.Is(gerr, interfaces.ErrQueueNotFound), "GetMessageForGet: %v", gerr)
-
-	// RegisterConsumer on a missing queue.
-	consumer := &protocol.Consumer{ID: "cid"}
-	cerr := b.RegisterConsumer("missing-queue", "cid", consumer)
-	require.Error(t, cerr)
-	assert.True(t, errors.Is(cerr, interfaces.ErrQueueNotFound), "RegisterConsumer: %v", cerr)
 }

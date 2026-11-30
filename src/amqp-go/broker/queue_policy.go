@@ -6,10 +6,7 @@ package broker
 // table (map[string]interface{}). Features such as per-message TTL, dead
 // lettering and max-length limiting must not pay for map lookups and type
 // assertions per message on the hot path, so the arguments are parsed and
-// validated once here, at declare time, into a typed QueuePolicy that is
-// attached to the queue's runtime state (QueueState) behind an
-// atomic.Pointer. The hot-path cost is a single atomic load plus a
-// nil check.
+// validated once here, at declare time, into a typed QueuePolicy.
 //
 // This file implements resolution and validation only. Enforcement lives with
 // the code that applies each policy (TTL, dead-lettering, max-length).
@@ -99,10 +96,6 @@ type QueuePolicy struct {
 // Unknown arguments are ignored: RabbitMQ tolerates unknown x-args (plugins
 // define their own), and rejecting them would break clients that set, e.g.,
 // x-queue-type.
-//
-// This is the single resolution point: both the client declare path and the
-// durable-queue recovery path route through StorageBroker.DeclareQueue, which
-// calls this function.
 func ResolveQueuePolicy(arguments map[string]interface{}) (*QueuePolicy, error) {
 	if len(arguments) == 0 {
 		return nil, nil

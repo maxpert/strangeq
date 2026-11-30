@@ -1,43 +1,48 @@
 package server
 
 import (
+	"context"
 	"testing"
+	"time"
 
-	"github.com/maxpert/amqp-go/broker"
 	"github.com/maxpert/amqp-go/config"
-	"github.com/maxpert/amqp-go/interfaces"
 	"github.com/maxpert/amqp-go/protocol"
-	"github.com/maxpert/amqp-go/storage"
-	"go.uber.org/zap"
 )
 
 // HandleQueueUnbind decodes a real queue.unbind (50.50), which
 // has NO no-wait octet, and removes only the binding whose arguments table
 // matches the client's, per the AMQP 0-9-1 binding identity.
 
-// newUnbindTestServer copies newTestServer but also returns the storage, so
-// the test can inspect bindings directly.
-func newUnbindTestServer(t *testing.T) (*Server, interfaces.Storage) {
+// newUnbindTestServer builds a unified test server and returns it along with
+// a helper that checks whether a binding (queue, exchange, key) exists.
+func newUnbindTestServer(t *testing.T) (*Server, func(queue, exchange, key string) bool) {
 	t.Helper()
-	logger := zap.NewNop()
 	cfg := config.DefaultConfig()
 	cfg.Storage.Path = t.TempDir()
 
-	storageImpl, err := storage.NewStorageEngineWithDataDir(cfg.Storage.Path)
+	srv, err := NewServerBuilder().WithConfig(cfg).WithZapLogger("silent").Build()
 	if err != nil {
-		t.Fatalf("failed to create storage: %v", err)
+		t.Fatalf("failed to build server: %v", err)
 	}
-	storageBroker := broker.NewStorageBroker(storageImpl, cfg.GetEngine())
-	unifiedBroker := NewStorageBrokerAdapter(storageBroker)
-
-	return &Server{
-		Addr:             ":0",
-		Connections:      make(map[string]*protocol.Connection),
-		Log:              logger,
-		Broker:           unifiedBroker,
-		Config:           cfg,
-		MetricsCollector: &NoOpMetricsCollector{},
-	}, storageImpl
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	})
+	cb := srv.Broker.(*ClusterBroker)
+	hasBinding := func(queue, exchange, key string) bool {
+		bindings, err := cb.ListBindings()
+		if err != nil {
+			t.Fatalf("ListBindings: %v", err)
+		}
+		for _, b := range bindings {
+			if b.Destination == queue && b.Source == exchange && b.RoutingKey == key {
+				return true
+			}
+		}
+		return false
+	}
+	return srv, hasBinding
 }
 
 // queueUnbindPayload builds the spec wire bytes for queue.unbind (50.50):
@@ -65,7 +70,7 @@ func xMatchKVTable(v byte) []byte {
 }
 
 func TestHandleQueueUnbind_SpecWireWithArguments(t *testing.T) {
-	srv, st := newUnbindTestServer(t)
+	srv, hasBinding := newUnbindTestServer(t)
 
 	if err := srv.Broker.DeclareExchange("hx", "headers", false, false, false, nil); err != nil {
 		t.Fatalf("DeclareExchange: %v", err)
@@ -86,8 +91,8 @@ func TestHandleQueueUnbind_SpecWireWithArguments(t *testing.T) {
 	if err := srv.handleQueueUnbind(conn, 1, payload); err != nil {
 		t.Fatalf("handleQueueUnbind(mismatched args): %v", err)
 	}
-	if _, err := st.GetBinding("q", "hx", ""); err != nil {
-		t.Fatalf("binding with different arguments must survive, got: %v", err)
+	if !hasBinding("q", "hx", "") {
+		t.Fatal("binding with different arguments must survive")
 	}
 
 	// 2. Matching table (k=v): the binding is removed.
@@ -95,12 +100,12 @@ func TestHandleQueueUnbind_SpecWireWithArguments(t *testing.T) {
 	if err := srv.handleQueueUnbind(conn, 1, payload); err != nil {
 		t.Fatalf("handleQueueUnbind(matching args): %v", err)
 	}
-	if _, err := st.GetBinding("q", "hx", ""); err == nil {
+	if hasBinding("q", "hx", "") {
 		t.Fatal("binding with matching arguments must be removed")
 	}
 }
 
-// customUnbindBroker is NOT a *StorageBrokerAdapter: it proves the
+// customUnbindBroker is NOT a *ClusterBroker: it proves the
 // optional-interface assertion gives ANY broker argument-aware unbind.
 type customUnbindBroker struct {
 	UnifiedBroker
@@ -120,7 +125,7 @@ func (c *customUnbindBroker) UnbindQueueWithArguments(queue, exchange, key strin
 type plainBroker struct{ UnifiedBroker }
 
 func TestHandleQueueUnbind_CustomBrokerGetsArgumentAwarePath(t *testing.T) {
-	srv, st := newUnbindTestServer(t)
+	srv, hasBinding := newUnbindTestServer(t)
 	cb := &customUnbindBroker{UnifiedBroker: srv.Broker}
 	srv.Broker = cb
 
@@ -148,13 +153,13 @@ func TestHandleQueueUnbind_CustomBrokerGetsArgumentAwarePath(t *testing.T) {
 	if cb.lastArgs["k"] != "v" {
 		t.Fatalf("arguments must reach the custom broker verbatim, got %v", cb.lastArgs)
 	}
-	if _, err := st.GetBinding("q", "hx", ""); err == nil {
+	if hasBinding("q", "hx", "") {
 		t.Fatal("matching-arguments binding must be removed")
 	}
 }
 
 func TestHandleQueueUnbind_BrokerWithoutArgumentsAPIFallsBack(t *testing.T) {
-	srv, st := newUnbindTestServer(t)
+	srv, hasBinding := newUnbindTestServer(t)
 	srv.Broker = plainBroker{UnifiedBroker: srv.Broker}
 
 	if err := srv.Broker.DeclareExchange("hx", "headers", false, false, false, nil); err != nil {
@@ -175,13 +180,13 @@ func TestHandleQueueUnbind_BrokerWithoutArgumentsAPIFallsBack(t *testing.T) {
 	if err := srv.handleQueueUnbind(conn, 1, payload); err != nil {
 		t.Fatalf("handleQueueUnbind: %v", err)
 	}
-	if _, err := st.GetBinding("q", "hx", ""); err == nil {
+	if hasBinding("q", "hx", "") {
 		t.Fatal("triple-only fallback must remove the binding")
 	}
 }
 
 func TestHandleQueueUnbind_EmptyTableStillWorks(t *testing.T) {
-	srv, st := newUnbindTestServer(t)
+	srv, hasBinding := newUnbindTestServer(t)
 
 	if err := srv.Broker.DeclareExchange("hx", "headers", false, false, false, nil); err != nil {
 		t.Fatalf("DeclareExchange: %v", err)
@@ -201,7 +206,7 @@ func TestHandleQueueUnbind_EmptyTableStillWorks(t *testing.T) {
 	if err := srv.handleQueueUnbind(conn, 1, payload); err != nil {
 		t.Fatalf("handleQueueUnbind: %v", err)
 	}
-	if _, err := st.GetBinding("q", "hx", ""); err == nil {
+	if hasBinding("q", "hx", "") {
 		t.Fatal("empty-table unbind must remove the nil-arguments binding")
 	}
 }

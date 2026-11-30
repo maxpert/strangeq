@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/maxpert/amqp-go/storage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
@@ -15,11 +14,11 @@ import (
 // TestPublishLeaseConfig checks the publish in-flight budget configuration: the default,
 // the disabled value and the rejected values.
 func TestPublishLeaseConfig(t *testing.T) {
-	// 0 → the default G = 4 × WALBatchSealBytesDefault = 256 MiB.
+	// 0 → the default G = DefaultPublishInflightBudgetBytes = 256 MiB.
 	cfg := DefaultConfig()
 	assert.Equal(t, int64(0), cfg.Network.PublishInflightBudgetBytes,
 		"the default-config diff is exactly PublishInflightBudgetBytes: 0")
-	assert.Equal(t, int64(4*storage.WALBatchSealBytesDefault), cfg.PublishInflightBudget())
+	assert.Equal(t, DefaultPublishInflightBudgetBytes, cfg.PublishInflightBudget())
 	assert.Equal(t, int64(256<<20), cfg.PublishInflightBudget())
 
 	// −1 → disabled (the limiter grants everything).

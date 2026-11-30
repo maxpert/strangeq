@@ -69,7 +69,7 @@ func TestOverview_FieldsAndCoherence(t *testing.T) {
 // when the entity observer seam is absent: a broker built without
 // SetEntityObserver leaves EntityObserverWired false, so the overview must
 // report snapshot_coherent:false rather than claim a coherent read it did not
-// perform. The server-package TestBuild_ObserverWiredOnlyForStorageBroker covers the same
+// perform.
 // no-seam case at the server layer; this covers the management-layer mapping.
 func TestOverview_IncoherentWithoutObserverSeam(t *testing.T) {
 	e := observerlessEnv(t, true, nil)

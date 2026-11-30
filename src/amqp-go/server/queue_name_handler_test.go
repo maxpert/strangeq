@@ -1,17 +1,16 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
 	"strings"
 	"testing"
+	"time"
 
-	"github.com/maxpert/amqp-go/broker"
 	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/protocol"
-	"github.com/maxpert/amqp-go/storage"
-	"go.uber.org/zap"
 )
 
 // ============================================================================
@@ -34,37 +33,20 @@ import (
 
 func newTestServer(t *testing.T) *Server {
 	t.Helper()
-	logger := zap.NewNop()
 	cfg := config.DefaultConfig()
 	cfg.Storage.Path = t.TempDir()
 
-	storageImpl, err := storage.NewStorageEngineWithDataDir(cfg.Storage.Path)
+	srv, err := NewServerBuilder().WithConfig(cfg).WithZapLogger("silent").Build()
 	if err != nil {
-		t.Fatalf("failed to create storage: %v", err)
+		t.Fatalf("failed to build server: %v", err)
 	}
-	storageBroker := broker.NewStorageBroker(storageImpl, cfg.GetEngine())
-	unifiedBroker := NewStorageBrokerAdapter(storageBroker)
-
-	// Bare &Server{} ⇒ Shutdown closes neither broker nor storage. Close
-	// explicitly, broker FIRST then storage.
 	t.Cleanup(func() {
-		storageBroker.Close() // does NOT close storage
-		if err := storageImpl.Close(); err != nil {
-			t.Logf("test storage close: %v", err)
-		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
 	})
-
-	return &Server{
-		Addr:             ":0",
-		Connections:      make(map[string]*protocol.Connection),
-		Log:              logger,
-		Broker:           unifiedBroker,
-		Config:           cfg,
-		MetricsCollector: &NoOpMetricsCollector{},
-	}
+	return srv
 }
-
-// newTestServer and createTestStorage removed, using storage.NewStorageEngineWithDataDir directly.
 
 // newPipeConn creates a protocol.Connection backed by a net.Pipe so that
 // response frames can be written without a real TCP connection. A background

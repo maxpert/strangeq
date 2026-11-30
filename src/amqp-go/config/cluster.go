@@ -45,6 +45,11 @@ type ClusterConfig struct {
 	ExperimentalJournalSmallBodyCompression bool     `json:"experimental_journal_small_body_compression"`
 }
 
+// MultiNode reports whether this configuration joins a multi-node cluster
+// with explicit cluster.id, seeds, and peer transport. When false, the
+// broker runs the unified Raft journal in single-node local mode.
+func (c ClusterConfig) MultiNode() bool { return c.ID != "" }
+
 func (c ClusterConfig) Enabled() bool { return c.Local || c.ID != "" }
 
 // JournalQuota resolves JournalQuotaBytes, mapping 0 to the default.
@@ -66,12 +71,9 @@ func (c ClusterConfig) validateJournalQuota() error {
 // validateClusterMessageSize keeps server.max_message_size below what a queue can admit once the
 // cluster header (bounded by the AMQP frame max) is added, so oversize publishes get the 406 before routing.
 func (c *AMQPConfig) validateClusterMessageSize() error {
-	if !c.Cluster.Enabled() {
-		return nil
-	}
 	limit := int64(clusterqueue.MaxPublishEnvelopeBytes) - int64(c.Server.MaxFrameSize) - clusterEnvelopeOverheadBytes
 	if c.Server.MaxMessageSize > limit {
-		return fmt.Errorf("server.max_message_size must be at most %d in cluster mode (queue envelope limit %d minus server.max_frame_size %d minus envelope overhead %d), got %d",
+		return fmt.Errorf("server.max_message_size must be at most %d in unified Raft mode (queue envelope limit %d minus server.max_frame_size %d minus envelope overhead %d), got %d",
 			limit, clusterqueue.MaxPublishEnvelopeBytes, c.Server.MaxFrameSize, clusterEnvelopeOverheadBytes, c.Server.MaxMessageSize)
 	}
 	return nil
@@ -79,22 +81,14 @@ func (c *AMQPConfig) validateClusterMessageSize() error {
 
 func (c *AMQPConfig) validateCluster() error {
 	cfg := c.Cluster
-	if !cfg.Enabled() {
-		if cfg.NodeID != 0 || cfg.PeerAddress != "" || cfg.PeerListen != "" || len(cfg.Seeds) != 0 ||
-			len(cfg.Discovery) != 0 ||
-			cfg.Shards != 0 || cfg.JournalQuotaBytes != 0 || cfg.TokenFile != "" || cfg.PeerCertFile != "" || cfg.PeerKeyFile != "" ||
-			cfg.PeerCAFile != "" || cfg.AllowLoopbackPlaintext ||
-			cfg.ExperimentalRaftRangeSync || cfg.ExperimentalRaftJournalDualStream || cfg.ExperimentalAckAndClaim || cfg.ExperimentalAssignments ||
-			cfg.ExperimentalReplicaBodies || cfg.ExperimentalJournalBodyCompression || cfg.ExperimentalJournalSmallBodyCompression {
-			return errors.New("cluster.id is required with cluster options")
-		}
-		return nil
-	}
 	if err := cfg.validateJournalQuota(); err != nil {
 		return err
 	}
 	if err := c.validateClusterMessageSize(); err != nil {
 		return err
+	}
+	if cfg.Shards > 1024 {
+		return errors.New("cluster permits at most 1024 shards")
 	}
 	if cfg.ExperimentalRaftJournalDualStream && !cfg.ExperimentalRaftRangeSync {
 		return errors.New("experimental_raft_journal_dual_stream requires experimental_raft_range_sync")
@@ -111,31 +105,25 @@ func (c *AMQPConfig) validateCluster() error {
 	if cfg.ExperimentalJournalSmallBodyCompression && !cfg.ExperimentalJournalBodyCompression {
 		return errors.New("experimental_journal_small_body_compression requires experimental_journal_body_compression")
 	}
-	if cfg.Local {
+	if !cfg.MultiNode() {
 		if len(cfg.Seeds) != 0 || len(cfg.Discovery) != 0 {
 			return errors.New("local cluster cannot configure seeds or discovery")
 		}
-		if cfg.Shards > 1024 {
-			return errors.New("local cluster permits at most 1024 shards")
-		}
-		if c.Storage.UnsafeRecovery {
-			return errors.New("unsafe storage recovery is unavailable in cluster mode")
-		}
 		if cfg.PeerAddress == "" {
+			if cfg.NodeID != 0 {
+				return errors.New("cluster.id is required with cluster.node_id")
+			}
 			if cfg.PeerListen != "" || cfg.TokenFile != "" || cfg.PeerCertFile != "" || cfg.PeerKeyFile != "" || cfg.PeerCAFile != "" || cfg.AllowLoopbackPlaintext {
 				return errors.New("local peer activation requires peer_address with transport settings")
 			}
 			return nil
 		}
 	}
-	if (!cfg.Local && cfg.NodeID == 0) || cfg.PeerAddress == "" || cfg.TokenFile == "" || cfg.Shards > 1024 {
+	if (cfg.MultiNode() && cfg.NodeID == 0) || cfg.PeerAddress == "" || cfg.TokenFile == "" {
 		return errors.New("cluster requires node_id, peer_address, token_file, and at most 1024 shards")
 	}
-	if !cfg.Local && (len(cfg.Seeds) < 1 || len(cfg.Seeds) > 3) {
+	if cfg.MultiNode() && (len(cfg.Seeds) < 1 || len(cfg.Seeds) > 3) {
 		return errors.New("cluster requires one to three original voters in seeds")
-	}
-	if c.Storage.UnsafeRecovery {
-		return errors.New("unsafe storage recovery is unavailable in cluster mode")
 	}
 	if !validAdvertisedAddress(cfg.PeerAddress) {
 		return errors.New("cluster peer_address must be host:port")

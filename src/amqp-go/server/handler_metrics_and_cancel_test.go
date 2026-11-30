@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maxpert/amqp-go/broker"
 	"github.com/maxpert/amqp-go/protocol"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -88,9 +87,6 @@ func newServerWithSpy(t *testing.T, spy *spyMetricsCollector) *Server {
 	t.Helper()
 	srv := newTransactionTestServer(t)
 	srv.MetricsCollector = spy
-	if adapter, ok := srv.Broker.(*StorageBrokerAdapter); ok {
-		adapter.broker.SetMetricsCollector(broker.MetricsCollector(spy))
-	}
 	return srv
 }
 

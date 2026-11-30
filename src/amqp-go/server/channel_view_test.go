@@ -19,15 +19,29 @@ func viewByNumber(srv *Server, num uint16) (ChannelView, bool) {
 	return ChannelView{}, false
 }
 
+// attachTestConnection registers a bare connection with the given channels on srv.
+func attachTestConnection(srv *Server, id, user, vhost string, channels ...*protocol.Channel) {
+	conn := protocol.NewConnection(nil)
+	conn.ID = id
+	conn.Username = user
+	conn.Vhost = vhost
+	for _, ch := range channels {
+		conn.Channels.Store(ch.ID, ch)
+	}
+	srv.Mutex.Lock()
+	srv.Connections[id] = conn
+	srv.Mutex.Unlock()
+}
+
 // TestChannelView_PrefetchAtomic proves ChannelView reports the atomic
 // basic.qos prefetch count.
 func TestChannelView_PrefetchAtomic(t *testing.T) {
-	srv, _ := newEntityTestServer(t)
+	srv := newTransactionTestServer(t)
 	conn := protocol.NewConnection(nil)
 	conn.ID = "pf-conn"
 	ch := protocol.NewChannel(1, conn)
 	ch.PrefetchCount.Store(7)
-	attachConnection(srv, "pf-conn", "u", "/", ch)
+	attachTestConnection(srv, "pf-conn", "u", "/", ch)
 	srv.InitEntityCounters()
 
 	v, ok := viewByNumber(srv, 1)
@@ -128,11 +142,11 @@ func TestChannelView_ClosingAfterServerChannelError(t *testing.T) {
 // TestChannelView_ClosingFalseForOpenChannel proves a healthy channel is not
 // closing.
 func TestChannelView_ClosingFalseForOpenChannel(t *testing.T) {
-	srv, _ := newEntityTestServer(t)
+	srv := newTransactionTestServer(t)
 	conn := protocol.NewConnection(nil)
 	conn.ID = "healthy-conn"
 	ch := protocol.NewChannel(1, conn)
-	attachConnection(srv, "healthy-conn", "u", "/", ch)
+	attachTestConnection(srv, "healthy-conn", "u", "/", ch)
 	srv.InitEntityCounters()
 
 	v, ok := viewByNumber(srv, 1)
@@ -144,11 +158,11 @@ func TestChannelView_ClosingFalseForOpenChannel(t *testing.T) {
 // TestChannelViews_ClosingFromRuntimeOnlyWithoutRegistration proves Closing
 // stays false when no connRuntime is registered (a bare/test connection).
 func TestChannelViews_ClosingFromRuntimeOnlyWithoutRegistration(t *testing.T) {
-	srv, _ := newEntityTestServer(t)
+	srv := newTransactionTestServer(t)
 	conn := protocol.NewConnection(nil)
 	conn.ID = "bare-conn"
 	ch := protocol.NewChannel(1, conn)
-	attachConnection(srv, "bare-conn", "u", "/", ch)
+	attachTestConnection(srv, "bare-conn", "u", "/", ch)
 	srv.InitEntityCounters()
 
 	v, ok := viewByNumber(srv, 1)

@@ -1,10 +1,8 @@
 package broker
 
 import (
-	"errors"
 	"time"
 
-	"github.com/maxpert/amqp-go/interfaces"
 	"github.com/maxpert/amqp-go/protocol"
 )
 
@@ -17,7 +15,7 @@ type DeadLetterReason string
 
 const (
 	// DeadLetterRejected: a consumer rejected/nacked the message with
-	// requeue=false. Cycle detection is skipped for this reason (see deadLetter).
+	// requeue=false. Cycle detection is skipped for this reason.
 	DeadLetterRejected DeadLetterReason = "rejected"
 	// DeadLetterExpired: the message's per-message or queue TTL elapsed. The
 	// clone's Expiration is stripped and recorded as original-expiration.
@@ -26,13 +24,6 @@ const (
 	// x-max-length-bytes limit (drop-head overflow).
 	DeadLetterMaxLen DeadLetterReason = "maxlen"
 )
-
-// deadLetterFanoutLimit bounds how many dead-letter republishes run concurrently
-// on the batched multi-nack/reject cold path (discardNackedBatch). It caps the
-// goroutine + storage-I/O fan-out for a large unacked set (e.g. a prefetch-0
-// consumer's window) while still letting enough durable writes overlap to
-// coalesce into shared WAL group commits.
-const deadLetterFanoutLimit = 64
 
 // x-death / x-first-death-* header keys (RabbitMQ dead-letter extension).
 const (
@@ -102,7 +93,7 @@ type xDeathEvent struct {
 // it).
 //
 // Contract: annotateXDeath must be called on a message clone's Headers, never on
-// the live message pointer (see deadLetter).
+// the live message pointer (see MakeDeadLetter).
 func annotateXDeath(headers map[string]interface{}, ev xDeathEvent) map[string]interface{} {
 	if headers == nil {
 		headers = make(map[string]interface{})
@@ -207,92 +198,6 @@ func asInt64(v interface{}) int64 {
 	}
 }
 
-// deadLetter republishes msg to its source queue's configured dead-letter
-// exchange. This is the single frozen DLX seam every consumer (TTL,
-// reject/nack, max-length) routes through; the signature must not
-// change once parallel work starts.
-//
-// Frozen contract:
-//   - policy is passed in and never re-loaded inside. The caller does the single
-//     qs.Policy() load and the `if p != nil && p.HasDeadLetterExchange` guard
-//     before fetching the message body, so paths where dead-lettering does not
-//     apply (ack, requeue=true redelivery, publish) pay zero.
-//   - Returns nil on drop (no DLX / absent or misconfigured DLX / cycle / zero
-//     routed queues). Dropping is normal, not an error; the caller still
-//     deletes the source message.
-//   - Re-enters only through routeMessage via a non-blocking republish. It must
-//     not call queueState.WaitForCapacity: a DLX target at its high-water mark
-//     (dead-letter queues typically have no consumers) must never block
-//     basic.reject/nack on the connection's frame goroutine. Drop-on-full (or
-//     the target's own max-length overflow policy) is applied at this seam so all
-//     three consumers inherit it.
-//   - Cycle detection is reason-conditional: skipped entirely when
-//     reason==rejected (an A<->B reject loop cycles forever and does not drop,
-//     matching rabbit_dead_letter.erl); for expired/maxlen it matches on queue
-//     name only, applied as post-routeMessage per-target filtering so a fanout
-//     DLX with one cyclic + one non-cyclic bound queue delivers to the
-//     non-cyclic and drops only the cyclic.
-//   - Clones the message (deep-copying Headers, resetting DeliveryTag to 0) and
-//     annotates x-death on the clone, never the live pointer. Strips Expiration
-//     from the clone only when reason==expired (recording original-expiration);
-//     preserves it for rejected/maxlen.
-//
-// It is best-effort: every path that cannot deliver
-// (no/absent DLX, zero routed queues, all targets cyclic, a target at capacity,
-// a storage error on republish) returns nil and lets the caller delete the
-// source. The only durable state it mutates is the DLX target queues.
-func (b *StorageBroker) deadLetter(policy *QueuePolicy, srcQueueName string, msg *protocol.Message, reason DeadLetterReason) error {
-	// Defensive no-op: the caller guards with (p != nil && p.HasDeadLetterExchange),
-	// but the seam must never deref a nil policy or route without a DLX.
-	if policy == nil || !policy.HasDeadLetterExchange {
-		return nil
-	}
-	if policy.ReliableDeadLetter {
-		return b.stageDeadLetter(srcQueueName, MakeDeadLetter(policy, srcQueueName, msg, reason, time.Now()))
-	}
-
-	// Resolve the DLX. An absent or otherwise unreadable DLX is a silent drop
-	// (RabbitMQ drops the message; the caller still deletes the source).
-	exchange, err := b.storage.GetExchange(policy.DeadLetterExchange)
-	if err != nil || exchange == nil {
-		return nil
-	}
-
-	clone := MakeDeadLetter(policy, srcQueueName, msg, reason, time.Now())
-
-	// Re-enter routing only through routeMessage (never a second router). The
-	// scratch is pooled and owned by this goroutine until releaseRouteScratch;
-	// republish happens before that release, so iterating rs.queues is safe.
-	// Note: DLX republish intentionally bypasses ErrExchangeInternal:
-	// RabbitMQ allows a DLX to be an internal exchange (rabbit_channel's
-	// check_internal_exchange guards only the basic.publish entry points,
-	// which this path never calls).
-	rs := acquireRouteScratch()
-	defer releaseRouteScratch(rs)
-	if err := b.routeMessage(exchange, clone.RoutingKey, clone, rs); err != nil {
-		return nil
-	}
-	if len(rs.queues) == 0 {
-		return nil
-	}
-
-	// Reason-conditional cycle detection, applied as
-	// post-routeMessage per-target filtering:
-	//   - rejected: skip entirely. RabbitMQ's detect_cycles returns all targets
-	//     for a reject, so an A<->B reject loop cycles forever and must not drop.
-	//   - expired/maxlen: drop any target whose queue name already appears in the
-	//     message's x-death (which now includes srcQueueName). A fanout DLX with
-	//     one cyclic and one non-cyclic bound queue delivers to the non-cyclic and
-	//     drops only the cyclic one.
-	var cyclic map[string]struct{}
-	if reason != DeadLetterRejected {
-		cyclic = xDeathQueueSet(clone.Headers)
-	}
-
-	b.republishToTargets(srcQueueName, rs.queues, clone, cyclic)
-	return nil
-}
-
 // MakeDeadLetter rewrites the routing fields and records the given death event.
 func MakeDeadLetter(policy *QueuePolicy, source string, msg *protocol.Message, reason DeadLetterReason, deathTime time.Time) *protocol.Message {
 	clone := cloneForDeadLetter(msg)
@@ -314,142 +219,6 @@ func MakeDeadLetter(policy *QueuePolicy, source string, msg *protocol.Message, r
 		clone.RoutingKey = policy.DeadLetterRoutingKey
 	}
 	return clone
-}
-
-var (
-	errDeadLetterTargetGone = errors.New("dead-letter target is gone")
-	errDeadLetterTargetFull = errors.New("dead-letter target is at its depth limit")
-	errDeadLetterOverflow   = errors.New("dead-letter target rejected the transfer under its overflow policy")
-)
-
-// republishToTargets is the best-effort path. Target capacity and persistence
-// failures are terminal for this path.
-func (b *StorageBroker) republishToTargets(source string, targets []string, clone *protocol.Message, cyclic map[string]struct{}) {
-	first := true
-	for _, target := range targets {
-		if _, skip := cyclic[target]; skip {
-			continue
-		}
-		qs := b.getOrCreateQueueState(target)
-		p := qs.Policy()
-		copy := clone
-		if !first {
-			copy = cloneForDeadLetter(clone)
-		}
-		switch err := b.republishToTarget(qs, p, target, copy); err {
-		case nil:
-			first = false
-			b.trimDeadLetterTarget(qs, p, target)
-		case errDeadLetterTargetGone:
-			b.recordDeadLetterTargetGone(source, target)
-		case errDeadLetterTargetFull:
-			// The physical-ring backstop has always dropped silently.
-		case errDeadLetterOverflow:
-			b.recordDeadLetterOverflow(source, target)
-		default:
-			b.recordDeadLetterDrop(source, target, err)
-		}
-	}
-}
-
-// republishToTarget shares the nonblocking capacity, admission and visibility
-// rules between best-effort and reliable dead-lettering. It returns success for
-// a persistent message only after StoreMessage's WAL completion.
-func (b *StorageBroker) republishToTarget(qs *QueueState, p *QueuePolicy, target string, storeMsg *protocol.Message) error {
-	select {
-	case <-qs.StopCh():
-		return errDeadLetterTargetGone
-	default:
-	}
-	if qs.AtHighWaterMark() {
-		return errDeadLetterTargetFull
-	}
-
-	rejectPublish := p != nil && p.Overflow == OverflowRejectPublish && (p.HasMaxLength || p.HasMaxLengthBytes)
-	if rejectPublish {
-		tag, ok := admitRejectPublish(qs, p, len(storeMsg.Body))
-		if !ok {
-			return errDeadLetterOverflow
-		}
-		storeMsg.DeliveryTag = tag
-	} else {
-		storeMsg.DeliveryTag = qs.FrontierReserve()
-	}
-	if err := b.storage.StoreMessage(target, storeMsg); err != nil {
-		qs.FrontierComplete(storeMsg.DeliveryTag, false)
-		return err
-	}
-	if !rejectPublish {
-		addReadyBytesOnEnqueue(qs, p, len(storeMsg.Body))
-	}
-	qs.FrontierComplete(storeMsg.DeliveryTag, true)
-	return nil
-}
-
-func (b *StorageBroker) trimDeadLetterTarget(qs *QueueState, p *QueuePolicy, target string) {
-	if p != nil && p.Overflow == OverflowDropHead && (p.HasMaxLength || p.HasMaxLengthBytes) {
-		b.dropHeadTrim(qs, target, p)
-	}
-}
-
-// deadLetterDropRecorder is an optional metrics hook. A MetricsCollector may
-// additionally implement it to count dead-letter republishes dropped, whether
-// because the target store failed (a genuine message loss) or because the target
-// refused the dead-letter under its x-overflow=reject-publish policy. It
-// is discovered via a type assertion, so existing collectors need not implement
-// it.
-type deadLetterDropRecorder interface {
-	RecordDeadLetterDropped()
-}
-
-// recordDeadLetterDrop surfaces a store-failure drop: a warning log (this cold
-// path is the only logging in the otherwise silent broker package, and a lost
-// message warrants it) plus the optional metrics counter when the configured
-// collector supports it.
-func (b *StorageBroker) recordDeadLetterDrop(srcQueueName, target string, cause error) {
-	if b.logger != nil {
-		b.logger.Warn("dead-letter republish dropped a message: store failed",
-			interfaces.LogField{Key: "source_queue", Value: srcQueueName},
-			interfaces.LogField{Key: "target_exchange", Value: target},
-			interfaces.LogField{Key: "error", Value: cause})
-	}
-	if rec, ok := b.metricsCollector.(deadLetterDropRecorder); ok {
-		rec.RecordDeadLetterDropped()
-	}
-}
-
-// recordDeadLetterOverflow surfaces a policy-driven overflow drop: a dead-
-// letter refused because the target queue is at its x-max-length with
-// x-overflow=reject-publish. A system-generated dead-letter cannot be nacked back
-// to a publisher, so RabbitMQ-equivalent behavior is to drop it. This is a
-// deliberate policy outcome (unlike a store-failure loss), but a silently
-// vanishing dead-letter is still worth surfacing: a WARN plus the shared optional
-// metrics counter.
-func (b *StorageBroker) recordDeadLetterOverflow(srcQueueName, target string) {
-	if b.logger != nil {
-		b.logger.Warn("dead-letter dropped: target is at x-max-length with x-overflow=reject-publish",
-			interfaces.LogField{Key: "source_queue", Value: srcQueueName},
-			interfaces.LogField{Key: "target_exchange", Value: target})
-	}
-	if rec, ok := b.metricsCollector.(deadLetterDropRecorder); ok {
-		rec.RecordDeadLetterDropped()
-	}
-}
-
-// recordDeadLetterTargetGone surfaces a dead-letter dropped because the target
-// queue was deleted concurrently with the republish (getOrCreateQueueState
-// returns a closed, record-less QueueState in that case; see
-// createQueueStateLocked). Same convention as recordDeadLetterOverflow: a WARN
-// plus the shared optional metrics counter.
-func (b *StorageBroker) recordDeadLetterTargetGone(srcQueueName, target string) {
-	if b.logger != nil {
-		b.logger.Warn("dead-letter dropped: target queue was deleted",
-			interfaces.LogField{Key: "source_queue", Value: srcQueueName},
-			interfaces.LogField{Key: "target_exchange", Value: target})
-	}
-	if rec, ok := b.metricsCollector.(deadLetterDropRecorder); ok {
-		rec.RecordDeadLetterDropped()
-	}
 }
 
 // cloneForDeadLetter produces a dead-letter copy of msg: a shallow struct copy

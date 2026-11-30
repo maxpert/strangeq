@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/maxpert/amqp-go/broker"
-	"github.com/maxpert/amqp-go/interfaces"
 	"github.com/maxpert/amqp-go/metrics"
 	"github.com/maxpert/amqp-go/protocol"
 	"github.com/prometheus/client_golang/prometheus"
@@ -108,36 +107,6 @@ func (s *wireSpy) RecordStorageCloseError()       { s.storageCloseErrs.Add(1) }
 func (s *wireSpy) RecordResourceAlarmTrip(string) { s.alarmTrips.Add(1) }
 func (s *wireSpy) RecordPanic(string)             { s.panics.Add(1) }
 
-// TestRecoveryFaultSink_Forwards pins the recovery sink wiring:
-// a fault and a discarded-record count pass through to the sink by value.
-func TestRecoveryFaultSink_Forwards(t *testing.T) {
-	var gotFaults []string
-	var gotDiscarded int
-	sink := &recordingRecoverySink{
-		fault: func(stage, outcome string) { gotFaults = append(gotFaults, stage+"/"+outcome) },
-		disc:  func(stage string, n int) { gotDiscarded += n },
-	}
-	rm := &RecoveryManager{}
-	rm.SetRecoveryFaultSink(sink)
-
-	rm.addFault(interfaces.DegradedFault(RecoveryStageQueue, "queue q", "detail", "cost", nil))
-	rm.addFault(interfaces.FatalFault(RecoveryStageQueue, "queue q", "detail", "cost", nil))
-	rm.recordDiscarded(RecoveryStageQueue, 3)
-
-	assert.Equal(t, []string{"queue-recovery/degraded", "queue-recovery/fatal"}, gotFaults)
-	assert.Equal(t, 3, gotDiscarded)
-}
-
-type recordingRecoverySink struct {
-	fault func(stage, outcome string)
-	disc  func(stage string, n int)
-}
-
-func (r *recordingRecoverySink) RecordRecoveryFault(stage, outcome string) { r.fault(stage, outcome) }
-func (r *recordingRecoverySink) RecordRecoveryDiscardedRecords(stage string, n int) {
-	r.disc(stage, n)
-}
-
 // TestApplyAlarmBits_TripCounter checks that the 0->nonzero edge counts one trip per active
 // resource; a repeat inside the alarmed state and a clear do not.
 func TestApplyAlarmBits_TripCounter(t *testing.T) {
@@ -178,7 +147,7 @@ func TestPanicsCounter_Component(t *testing.T) {
 // TestPublishRefused_MaxLength checks that publishing past x-max-length:1 with reject-publish counts
 // a bounded refusal, once.
 func TestPublishRefused_MaxLength(t *testing.T) {
-	srv := newTinyRingServer(t)
+	srv := newTransactionTestServer(t)
 	spy := &wireSpy{}
 	srv.MetricsCollector = spy
 	conn, frameCh := newPipeConnWithFrames(t)
@@ -205,7 +174,7 @@ func TestPublishRefused_MaxLength(t *testing.T) {
 // counts the bounded queue_closed reason.
 func TestPublishRefused_QueueClosed(t *testing.T) {
 	spy := &wireSpy{}
-	srv := newTinyRingServer(t)
+	srv := newTransactionTestServer(t)
 	srv.Broker = &publishErrBroker{UnifiedBroker: srv.Broker, err: broker.ErrQueueClosed}
 	srv.MetricsCollector = spy
 	conn, _ := newPipeConnWithFrames(t)
@@ -281,7 +250,7 @@ func TestConnectionsClosedByCause_ForcedShutdown(t *testing.T) {
 // TestDepthGateArmed_CounterAndGauge checks that arming the queue-depth reader gate on a
 // producer-only connection increments the counter and the live gauge reads the gated-connection count.
 func TestDepthGateArmed_CounterAndGauge(t *testing.T) {
-	srv := newTinyRingServer(t)
+	srv := newTransactionTestServer(t)
 	spy := &wireSpy{}
 	srv.MetricsCollector = spy
 	conn, frameCh := newPipeConnWithFrames(t)
@@ -305,30 +274,6 @@ func TestDepthGateArmed_CounterAndGauge(t *testing.T) {
 
 	assert.GreaterOrEqual(t, spy.depthGateArmed.Load(), int64(1))
 	assert.Equal(t, int64(1), srv.DepthGatedCurrent(), "exactly one connection is gated")
-}
-
-// errCloser is a storage whose Close fails.
-type errCloser struct {
-	interfaces.Storage
-	err error
-}
-
-func (e errCloser) Close() error { return e.err }
-
-// TestStorageCloseError_Counter checks that a storage Close failure during shutdown increments the
-// storage-close-error counter.
-func TestStorageCloseError_Counter(t *testing.T) {
-	srv := newTransactionTestServer(t)
-	spy := &wireSpy{}
-	srv.MetricsCollector = spy
-	srv.storage = errCloser{err: assert.AnError}
-	srv.ownsStorage = true
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = srv.shutdown(ctx)
-
-	assert.Equal(t, int64(1), spy.storageCloseErrs.Load())
 }
 
 // TestShutdownMetrics_Recorded pins the shutdown telemetry site: a Shutdown records exactly one result.
