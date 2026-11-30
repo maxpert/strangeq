@@ -379,6 +379,119 @@ func TestWSConnRejectsUnmaskedAndOversizedFrames(t *testing.T) {
 			t.Fatalf("err = %v, want ErrWSFrameTooLarge", err)
 		}
 	})
+
+	t.Run("text frame rejected per MQTT spec", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		srvConn := newWSConn(c1, nil, 128)
+		closeCodeCh := make(chan uint16, 1)
+		go func() {
+			_ = writeMaskedClientFrame(c2, true, wsOpText, [4]byte{1, 2, 3, 4}, []byte("hello"))
+		}()
+		go func() {
+			_, op, payload, err := readServerFrame(c2)
+			if err == nil && op == wsOpClose && len(payload) >= 2 {
+				closeCodeCh <- binary.BigEndian.Uint16(payload[:2])
+			}
+		}()
+
+		var buf [16]byte
+		_, err := srvConn.Read(buf[:])
+		if !errors.Is(err, ErrWSProtocol) {
+			t.Fatalf("err = %v, want ErrWSProtocol", err)
+		}
+		select {
+		case code := <-closeCodeCh:
+			if code != wsCloseProtocolErr {
+				t.Fatalf("close code = %d, want %d", code, wsCloseProtocolErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for close frame after text opcode")
+		}
+	})
+}
+
+func TestWSConnCloseDoesNotDeadlockWhenWriteBlocked(t *testing.T) {
+	t.Run("blocked data write", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c2.Close()
+
+		srvConn := newWSConn(c1, nil, 4096)
+
+		writeErrCh := make(chan error, 1)
+		go func() {
+			// Unreading peer on net.Pipe blocks Write inside c.conn.Write while holding writeMu.
+			_, err := srvConn.Write([]byte("blocked-write-payload"))
+			writeErrCh <- err
+		}()
+
+		// Give the writer goroutine a moment to enter c.conn.Write holding writeMu.
+		time.Sleep(25 * time.Millisecond)
+
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- srvConn.Close()
+		}()
+
+		select {
+		case <-closeDone:
+		case <-time.After(1 * time.Second):
+			t.Fatal("wsConn.Close() deadlocked while Write was blocked")
+		}
+
+		select {
+		case err := <-writeErrCh:
+			if err == nil {
+				t.Fatal("expected blocked Write to fail after Close")
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("blocked Write did not unblock after wsConn.Close()")
+		}
+	})
+
+	t.Run("blocked ping pong write", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c2.Close()
+
+		srvConn := newWSConn(c1, nil, 4096)
+
+		// Send a Ping frame without reading the server's Pong response.
+		go func() {
+			_ = writeMaskedClientFrame(c2, true, wsOpPing, [4]byte{9, 8, 7, 6}, []byte("ping"))
+		}()
+
+		readErrCh := make(chan error, 1)
+		go func() {
+			var buf [16]byte
+			_, err := srvConn.Read(buf[:])
+			readErrCh <- err
+		}()
+
+		// Wait for Read to consume the Ping and block writing the Pong frame.
+		time.Sleep(25 * time.Millisecond)
+
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- srvConn.Close()
+		}()
+
+		select {
+		case <-closeDone:
+		case <-time.After(1 * time.Second):
+			t.Fatal("wsConn.Close() deadlocked while Pong write was blocked")
+		}
+
+		select {
+		case err := <-readErrCh:
+			if err == nil {
+				t.Fatal("expected blocked Read/Pong to fail after Close")
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("blocked Read/Pong did not unblock after wsConn.Close()")
+		}
+	})
 }
 
 func TestWebSocketMQTT311EndToEnd(t *testing.T) {

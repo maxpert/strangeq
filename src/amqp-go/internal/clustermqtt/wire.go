@@ -124,17 +124,20 @@ type commandWire struct {
 }
 
 type replyWire struct {
-	Epoch           uint64 `msg:"e"`
-	Error           string `msg:"err,omitempty"`
-	SessionEpoch    uint64 `msg:"se,omitempty"`
-	PrevOwnerNodeID uint64 `msg:"po,omitempty"`
-	PrevEpoch       uint64 `msg:"pe,omitempty"`
-	PrevConnected   bool   `msg:"pc,omitempty"`
-	SessionPresent  bool   `msg:"sp,omitempty"`
-	Fenced          bool   `msg:"f,omitempty"`
-	Duplicate       bool   `msg:"d,omitempty"`
-	ExpiredSessions uint32 `msg:"es,omitempty"`
-	ExpiredRetained uint32 `msg:"er,omitempty"`
+	Epoch           uint64           `msg:"e"`
+	Error           string           `msg:"err,omitempty"`
+	SessionEpoch    uint64           `msg:"se,omitempty"`
+	PrevOwnerNodeID uint64           `msg:"po,omitempty"`
+	PrevEpoch       uint64           `msg:"pe,omitempty"`
+	PrevConnected   bool             `msg:"pc,omitempty"`
+	SessionPresent  bool             `msg:"sp,omitempty"`
+	SessionDeleted  bool             `msg:"sd,omitempty"`
+	Fenced          bool             `msg:"f,omitempty"`
+	Duplicate       bool             `msg:"d,omitempty"`
+	ExpiredSessions uint32           `msg:"es,omitempty"`
+	ExpiredRetained uint32           `msg:"er,omitempty"`
+	Subscriptions   subscriptionList `msg:"subs,omitempty"`
+	QoS2InboundPIDs uint16List       `msg:"pids,omitempty"`
 }
 
 type snapshotWire struct {

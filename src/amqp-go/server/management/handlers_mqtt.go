@@ -3,6 +3,7 @@ package management
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"time"
@@ -155,6 +156,12 @@ func (s *Server) hMQTTPublish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if p.Unauthenticated && !s.mcfg.AllowUnauthenticatedMutations {
+		aerr := errRefused("unauthenticated management mutations are disabled (management.allow_unauthenticated_mutations)")
+		s.auditMutation(r, "mqtt_topic", req.Topic, "publish", aerr.status)
+		s.writeAPIError(w, r, aerr)
+		return
+	}
 	if ma := s.mqttAuthz(); ma != nil {
 		if !ma.AuthorizeMQTT(p.Name, "", "publish", req.Topic, req.QoS, req.Retain) {
 			s.auditMutation(r, "mqtt_topic", req.Topic, "publish", http.StatusForbidden)
@@ -237,6 +244,12 @@ func (s *Server) hMQTTRetainedDelete(w http.ResponseWriter, r *http.Request) {
 	}
 
 	p := principalFrom(r)
+	if p.Unauthenticated && !s.mcfg.AllowUnauthenticatedMutations {
+		aerr := errRefused("unauthenticated management mutations are disabled (management.allow_unauthenticated_mutations)")
+		s.auditMutation(r, "mqtt_retained", topic, "delete", aerr.status)
+		s.writeAPIError(w, r, aerr)
+		return
+	}
 	if ma := s.mqttAuthz(); ma != nil {
 		if !ma.AuthorizeMQTT(p.Name, "", "publish", topic, 0, true) {
 			s.auditMutation(r, "mqtt_retained", topic, "delete", http.StatusForbidden)
@@ -346,12 +359,28 @@ func (s *Server) hMQTTSubscribe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	select {
+	case s.sseSem <- struct{}{}:
+		defer func() { <-s.sseSem }()
+	default:
+		s.writeAPIError(w, r, apiErr(http.StatusServiceUnavailable, errUnavailable,
+			"too many concurrent MQTT SSE streams", withHeader("Retry-After", "1")))
+		return
+	}
+
 	ch, cancel, err := s.opts.MQTT.SubscribeEphemeral(filter, 64)
 	if err != nil {
 		s.writeAPIError(w, r, errBad(err.Error()))
 		return
 	}
 	defer cancel()
+
+	// Disable the listener's per-response WriteTimeout so long-lived SSE
+	// streams are not severed after 10s. httptest.ResponseRecorder returns
+	// http.ErrNotSupported, which we ignore.
+	if err := http.NewResponseController(w).SetWriteDeadline(time.Time{}); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		_ = err
+	}
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -361,10 +390,13 @@ func (s *Server) hMQTTSubscribe(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.WriteString(w, ": connected\n\n")
 	flushResponse(w)
 
+	shutdownCh := s.shutdownSignal()
 	ctx := r.Context()
 	for {
 		select {
 		case <-ctx.Done():
+			return
+		case <-shutdownCh:
 			return
 		case msg, ok := <-ch:
 			if !ok {

@@ -21,6 +21,12 @@ const (
 	OpExpire             Op = 8
 )
 
+// SessionNeverExpires indicates that a disconnected session never expires
+// (MQTT 3.1.1 CleanSession=false or MQTT 5.0 SessionExpiryInterval=0xFFFFFFFF).
+// A SessionExpiryNS of 0 means expire immediately upon disconnect; > 0 is a
+// nanosecond duration after disconnect.
+const SessionNeverExpires int64 = -1
+
 // Default hard memory caps enforced by Machine.Apply.
 const (
 	DefaultMaxSessions               = 100_000
@@ -56,18 +62,26 @@ func (l Limits) normalized() Limits {
 	def := DefaultLimits()
 	if l.MaxSessions <= 0 {
 		l.MaxSessions = def.MaxSessions
+	} else if l.MaxSessions > maxWireSessions {
+		l.MaxSessions = maxWireSessions
 	}
 	if l.MaxRetainedMessages <= 0 {
 		l.MaxRetainedMessages = def.MaxRetainedMessages
+	} else if l.MaxRetainedMessages > maxWireRetained {
+		l.MaxRetainedMessages = maxWireRetained
 	}
 	if l.MaxRetainedBytes <= 0 {
 		l.MaxRetainedBytes = def.MaxRetainedBytes
 	}
 	if l.MaxSubscriptionsPerSession <= 0 {
 		l.MaxSubscriptionsPerSession = def.MaxSubscriptionsPerSession
+	} else if l.MaxSubscriptionsPerSession > maxWireSubscriptions {
+		l.MaxSubscriptionsPerSession = maxWireSubscriptions
 	}
 	if l.MaxQoS2InflightPerSession <= 0 {
 		l.MaxQoS2InflightPerSession = def.MaxQoS2InflightPerSession
+	} else if l.MaxQoS2InflightPerSession > maxWireQoS2PIDs {
+		l.MaxQoS2InflightPerSession = maxWireQoS2PIDs
 	}
 	return l
 }
@@ -317,10 +331,13 @@ type Reply struct {
 	PrevEpoch       uint64
 	PrevConnected   bool
 	SessionPresent  bool
+	SessionDeleted  bool
 	Fenced          bool
 	Duplicate       bool
 	ExpiredSessions uint32
 	ExpiredRetained uint32
+	Subscriptions   []SubscriptionRecord
+	QoS2InboundPIDs []uint16
 }
 
 // ChangeKind classifies committed state changes delivered to Machine's onChange callback.
@@ -585,6 +602,17 @@ func DecodeCommand(raw []byte) (Command, error) {
 
 // EncodeReply serializes a Reply to bounded msgp wire format.
 func EncodeReply(r Reply) []byte {
+	var subs subscriptionList
+	if len(r.Subscriptions) > 0 {
+		subs = make(subscriptionList, len(r.Subscriptions))
+		for i, sub := range r.Subscriptions {
+			subs[i] = subToWire(sub)
+		}
+	}
+	var pids uint16List
+	if len(r.QoS2InboundPIDs) > 0 {
+		pids = append(uint16List(nil), r.QoS2InboundPIDs...)
+	}
 	w := replyWire{
 		Epoch:           r.Epoch,
 		Error:           r.Error,
@@ -593,24 +621,38 @@ func EncodeReply(r Reply) []byte {
 		PrevEpoch:       r.PrevEpoch,
 		PrevConnected:   r.PrevConnected,
 		SessionPresent:  r.SessionPresent,
+		SessionDeleted:  r.SessionDeleted,
 		Fenced:          r.Fenced,
 		Duplicate:       r.Duplicate,
 		ExpiredSessions: r.ExpiredSessions,
 		ExpiredRetained: r.ExpiredRetained,
+		Subscriptions:   subs,
+		QoS2InboundPIDs: pids,
 	}
 	raw, err := encodeWire(&w)
 	if err != nil {
-		// replyWire only holds primitives and a string; MarshalMsg cannot fail.
+		// replyWire only holds primitives, strings, and bounded slices; MarshalMsg cannot fail.
 		panic(fmt.Sprintf("clustermqtt: encode reply: %v", err))
 	}
 	return raw
 }
 
-// DecodeReply deserializes a Reply from msgp wire format.
+// DecodeReply deserializes a Reply from bounded msgp wire format.
 func DecodeReply(raw []byte) (Reply, error) {
 	var w replyWire
 	if err := decodeWire(raw, &w); err != nil {
 		return Reply{}, err
+	}
+	var subs []SubscriptionRecord
+	if len(w.Subscriptions) > 0 {
+		subs = make([]SubscriptionRecord, len(w.Subscriptions))
+		for i, subW := range w.Subscriptions {
+			subs[i] = subFromWire(subW)
+		}
+	}
+	var pids []uint16
+	if len(w.QoS2InboundPIDs) > 0 {
+		pids = append([]uint16(nil), w.QoS2InboundPIDs...)
 	}
 	return Reply{
 		Epoch:           w.Epoch,
@@ -620,9 +662,12 @@ func DecodeReply(raw []byte) (Reply, error) {
 		PrevEpoch:       w.PrevEpoch,
 		PrevConnected:   w.PrevConnected,
 		SessionPresent:  w.SessionPresent,
+		SessionDeleted:  w.SessionDeleted,
 		Fenced:          w.Fenced,
 		Duplicate:       w.Duplicate,
 		ExpiredSessions: w.ExpiredSessions,
 		ExpiredRetained: w.ExpiredRetained,
+		Subscriptions:   subs,
+		QoS2InboundPIDs: pids,
 	}, nil
 }

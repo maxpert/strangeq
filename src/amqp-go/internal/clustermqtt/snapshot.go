@@ -8,10 +8,8 @@ import (
 
 const snapshotVersion uint16 = 1
 
-// SnapshotView is an immutable point-in-time view of all replicated MQTT session
-// and retained-message state. Readers obtain a *SnapshotView via Machine.View()
-// with a single atomic load and MUST NEVER mutate any map, slice, or record
-// reachable from it.
+// SnapshotView is a point-in-time snapshot copy of all replicated MQTT session
+// and retained-message state returned by Machine.View().
 type SnapshotView struct {
 	Epoch         uint64
 	Sessions      map[string]*SessionRecord
@@ -28,17 +26,13 @@ func newEmptyView() *SnapshotView {
 	}
 }
 
-// encodeSnapshot deterministically serializes v into bounded msgp bytes.
-// Sessions are sorted by ClientID, subscriptions by Filter, QoS 2 packet IDs
-// ascending, and retained messages by Topic, so equal views produce byte-identical
-// snapshots on every replica.
-func encodeSnapshot(v *SnapshotView) ([]byte, error) {
-	if v == nil {
-		v = newEmptyView()
-	}
-
-	sessions := make(sessionList, 0, len(v.Sessions))
-	for _, s := range v.Sessions {
+// encodeSnapshotLocked deterministically serializes the state maps into bounded
+// msgp bytes. Sessions are sorted by ClientID, subscriptions by Filter, QoS 2
+// packet IDs ascending, and retained messages by Topic, so equal states produce
+// byte-identical snapshots on every replica. Caller must hold m.mu (at least RLock).
+func encodeSnapshotLocked(epoch uint64, sessionMap map[string]*SessionRecord, retainedMap map[string]*RetainedRecord) ([]byte, error) {
+	sessions := make(sessionList, 0, len(sessionMap))
+	for _, s := range sessionMap {
 		subs := make(subscriptionList, 0, len(s.Subscriptions))
 		for _, sub := range s.Subscriptions {
 			subs = append(subs, subToWire(sub))
@@ -71,8 +65,8 @@ func encodeSnapshot(v *SnapshotView) ([]byte, error) {
 		return cmp.Compare(a.ClientID, b.ClientID)
 	})
 
-	retained := make(retainedList, 0, len(v.Retained))
-	for _, r := range v.Retained {
+	retained := make(retainedList, 0, len(retainedMap))
+	for _, r := range retainedMap {
 		retained = append(retained, retainedWire{
 			Topic:            r.Topic,
 			Payload:          r.Payload,
@@ -92,7 +86,7 @@ func encodeSnapshot(v *SnapshotView) ([]byte, error) {
 
 	w := snapshotWire{
 		Version:  snapshotVersion,
-		Epoch:    v.Epoch,
+		Epoch:    epoch,
 		Sessions: sessions,
 		Retained: retained,
 	}
@@ -140,6 +134,9 @@ func decodeSnapshot(data []byte, limits Limits) (*SnapshotView, error) {
 		sw := &w.Sessions[i]
 		if sw.ClientID == "" {
 			return nil, fmt.Errorf("clustermqtt: snapshot session[%d]: empty client ID", i)
+		}
+		if sw.Will != nil && (sw.Will.Topic == "" || sw.Will.QoS > 2) {
+			return nil, fmt.Errorf("clustermqtt: snapshot session %q invalid will topic=%q qos=%d", sw.ClientID, sw.Will.Topic, sw.Will.QoS)
 		}
 		if len(sw.Subscriptions) > limits.MaxSubscriptionsPerSession {
 			return nil, fmt.Errorf("%w: session %q has %d subscriptions", ErrMaxSubscriptionsExceeded, sw.ClientID, len(sw.Subscriptions))

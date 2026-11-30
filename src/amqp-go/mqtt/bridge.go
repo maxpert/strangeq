@@ -94,8 +94,8 @@ func MQTTFilterToAMQPBindingKey(filter string) (string, error) {
 			}
 			b.WriteByte('*')
 		default:
-			if strings.ContainsAny(lvl, "+#") {
-				return "", fmt.Errorf("%w: wildcard must occupy an entire level in %q", ErrInvalidTopicFilter, filter)
+			if strings.ContainsAny(lvl, "+#*.") {
+				return "", fmt.Errorf("%w: invalid character in level %q of %q", ErrInvalidTopicFilter, lvl, filter)
 			}
 			if needsBuild {
 				b.WriteString(lvl)

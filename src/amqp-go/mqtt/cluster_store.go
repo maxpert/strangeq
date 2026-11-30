@@ -261,20 +261,6 @@ func (s *ClusterSessionStore) ClaimSession(ctx context.Context, req ClaimSession
 		return ClaimSessionResult{}, err
 	}
 
-	if s.offline != nil {
-		qName := OfflineSessionQueueName(req.ClientID)
-		if req.CleanSession {
-			if err := s.offline.DeleteQueue(ctx, qName); err != nil {
-				return ClaimSessionResult{}, fmt.Errorf("mqtt: delete clean-session offline queue: %w", err)
-			}
-		} else {
-			args := s.offlineQueueArgs(req.SessionExpiryNS)
-			if err := s.offline.EnsureQueue(ctx, qName, args); err != nil {
-				return ClaimSessionResult{}, fmt.Errorf("mqtt: ensure offline queue: %w", err)
-			}
-		}
-	}
-
 	res := ClaimSessionResult{
 		Epoch:           rep.SessionEpoch,
 		PrevOwnerNodeID: rep.PrevOwnerNodeID,
@@ -282,22 +268,50 @@ func (s *ClusterSessionStore) ClaimSession(ctx context.Context, req ClaimSession
 		PrevConnected:   rep.PrevConnected,
 		SessionPresent:  rep.SessionPresent,
 	}
-	if view := s.machine.View(); view != nil {
-		if sess := view.Sessions[req.ClientID]; sess != nil && sess.Epoch == rep.SessionEpoch {
-			if len(sess.Subscriptions) > 0 {
-				res.Subscriptions = make(map[string]clustermqtt.SubscriptionRecord, len(sess.Subscriptions))
-				for k, v := range sess.Subscriptions {
-					res.Subscriptions[k] = v
-				}
-			}
-			if len(sess.QoS2InboundPIDs) > 0 {
-				res.QoS2InboundPIDs = make(map[uint16]struct{}, len(sess.QoS2InboundPIDs))
-				for pid := range sess.QoS2InboundPIDs {
-					res.QoS2InboundPIDs[pid] = struct{}{}
-				}
-			}
+	if len(rep.Subscriptions) > 0 {
+		res.Subscriptions = make(map[string]clustermqtt.SubscriptionRecord, len(rep.Subscriptions))
+		for _, sub := range rep.Subscriptions {
+			res.Subscriptions[sub.Filter] = sub
 		}
 	}
+	if len(rep.QoS2InboundPIDs) > 0 {
+		res.QoS2InboundPIDs = make(map[uint16]struct{}, len(rep.QoS2InboundPIDs))
+		for _, pid := range rep.QoS2InboundPIDs {
+			res.QoS2InboundPIDs[pid] = struct{}{}
+		}
+	}
+
+	if s.offline != nil {
+		qName := OfflineSessionQueueName(req.ClientID)
+		var offlineErr error
+		if req.CleanSession {
+			if err := s.offline.DeleteQueue(ctx, qName); err != nil {
+				offlineErr = fmt.Errorf("mqtt: delete clean-session offline queue: %w", err)
+			}
+		} else {
+			args := s.offlineQueueArgs(req.SessionExpiryNS)
+			if err := s.offline.EnsureQueue(ctx, qName, args); err != nil {
+				offlineErr = fmt.Errorf("mqtt: ensure offline queue: %w", err)
+			}
+		}
+		if offlineErr != nil {
+			// Best-effort fenced rollback so the session is not stranded as Connected=true.
+			// Still return res (with res.Epoch = rep.SessionEpoch) so callers know the committed epoch.
+			rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			_, _ = s.submit(rollbackCtx, clustermqtt.Command{
+				Op: clustermqtt.OpDisconnectSession,
+				DisconnectSession: &clustermqtt.DisconnectSessionCmd{
+					ClientID:  req.ClientID,
+					Epoch:     rep.SessionEpoch,
+					NowUnixNS: nowNS,
+					ClearWill: true,
+				},
+			})
+			return res, offlineErr
+		}
+	}
+
 	return res, nil
 }
 
@@ -337,7 +351,7 @@ func (s *ClusterSessionStore) Disconnect(ctx context.Context, req DisconnectRequ
 	if rep.Fenced {
 		return true, nil
 	}
-	if s.offline != nil && req.CleanSession && (!req.HasSessionExpiryOverride || req.SessionExpiryNS <= 0) {
+	if s.offline != nil && rep.SessionDeleted {
 		_ = s.offline.DeleteQueue(ctx, OfflineSessionQueueName(req.ClientID))
 	}
 	return false, nil
@@ -524,12 +538,7 @@ func (s *ClusterSessionStore) Expire(ctx context.Context, nowUnixNS int64) (uint
 	return rep.ExpiredSessions, rep.ExpiredRetained, nil
 }
 
-// Session returns a lock-free snapshot lookup of the committed session record.
+// Session returns a defensive snapshot copy of the committed session record.
 func (s *ClusterSessionStore) Session(clientID string) (*clustermqtt.SessionRecord, bool) {
-	view := s.machine.View()
-	if view == nil {
-		return nil, false
-	}
-	sess, ok := view.Sessions[clientID]
-	return sess, ok
+	return s.machine.Session(clientID)
 }

@@ -43,11 +43,19 @@ func (w *responseRecorder) Write(b []byte) (int, error) {
 	return w.ResponseWriter.Write(b)
 }
 
+func (w *responseRecorder) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
 func (w *responseRecorder) statusCode() int {
 	if w.status == 0 {
 		return http.StatusOK
 	}
 	return w.status
+}
+
+func isLongLivedStreamPath(r *http.Request) bool {
+	return r.Method == http.MethodGet && r.URL.EscapedPath() == "/api/strangeq/mqtt/subscribe"
 }
 
 // serveHTTP is the single entry point: routing, authentication, the two gates,
@@ -60,10 +68,13 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	r = r.WithContext(withRequestID(r.Context(), reqID))
 
+	longLived := isLongLivedStreamPath(r)
+
 	// Per-request deadline (management.limits.request_timeout_seconds). A
 	// handler that respects the request context is bounded; zero means no
-	// deadline beyond the listener's own read/write timeouts.
-	if secs := s.mcfg.Limits.RequestTimeoutSeconds; secs > 0 {
+	// deadline beyond the listener's own read/write timeouts. Long-lived SSE
+	// streams are exempt so they are not severed by the request timeout.
+	if secs := s.mcfg.Limits.RequestTimeoutSeconds; secs > 0 && !longLived {
 		ctx, cancel := context.WithTimeout(r.Context(), time.Duration(secs)*time.Second)
 		defer cancel()
 		r = r.WithContext(ctx)
@@ -130,17 +141,20 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// In-flight cap.
-	if n := s.inflight.Add(1); int(n) > s.mcfg.Limits.MaxInFlight {
-		s.inflight.Add(-1)
-		s.rateLimitedTotal.Add(1)
-		s.sink.ManagementRateLimited()
-		s.writeAPIError(rw, r, apiErr(http.StatusServiceUnavailable, errUnavailable,
-			"too many concurrent management requests", withHeader("Retry-After", "1")))
-		return
+	// In-flight cap. Long-lived SSE streams use their own bounded semaphore so
+	// they cannot starve short-lived management endpoints such as /api/health.
+	if !longLived {
+		if n := s.inflight.Add(1); int(n) > s.mcfg.Limits.MaxInFlight {
+			s.inflight.Add(-1)
+			s.rateLimitedTotal.Add(1)
+			s.sink.ManagementRateLimited()
+			s.writeAPIError(rw, r, apiErr(http.StatusServiceUnavailable, errUnavailable,
+				"too many concurrent management requests", withHeader("Retry-After", "1")))
+			return
+		}
+		s.sink.ManagementInFlight(int(s.inflight.Load()))
+		defer func() { s.sink.ManagementInFlight(int(s.inflight.Add(-1))) }()
 	}
-	s.sink.ManagementInFlight(int(s.inflight.Load()))
-	defer func() { s.sink.ManagementInFlight(int(s.inflight.Add(-1))) }()
 
 	if ae := negotiationError(r, strings.HasPrefix(path, "/api/definitions")); ae != nil {
 		s.writeAPIError(rw, r, ae)

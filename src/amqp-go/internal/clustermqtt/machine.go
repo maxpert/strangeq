@@ -6,7 +6,7 @@ import (
 	"maps"
 	"math"
 	"slices"
-	"sync/atomic"
+	"sync"
 
 	"github.com/maxpert/amqp-go/internal/clusterraft"
 )
@@ -17,9 +17,14 @@ var _ clusterraft.Machine = (*Machine)(nil)
 // Machine is a deterministic Raft state machine for clustered MQTT sessions
 // and retained messages. Apply and Restore execute serially in Raft log order
 // with zero wall-clock or random calls; concurrent readers access committed
-// state lock-free via View().
+// state safely under RLock via Session, Retained, counts, or View.
 type Machine struct {
-	current  atomic.Pointer[SnapshotView]
+	mu            sync.RWMutex
+	epoch         uint64
+	sessions      map[string]*SessionRecord
+	retained      map[string]*RetainedRecord
+	retainedBytes int64
+
 	limits   Limits
 	onChange func(ChangeEvent)
 }
@@ -33,22 +38,85 @@ func NewMachine(onChange func(ChangeEvent)) *Machine {
 
 // NewMachineWithLimits initializes an empty MQTT state machine with custom hard caps.
 func NewMachineWithLimits(limits Limits, onChange func(ChangeEvent)) *Machine {
-	m := &Machine{
+	return &Machine{
+		sessions: make(map[string]*SessionRecord),
+		retained: make(map[string]*RetainedRecord),
 		limits:   limits.normalized(),
 		onChange: onChange,
 	}
-	m.current.Store(newEmptyView())
-	return m
 }
 
-// View returns the current immutable SnapshotView via a single atomic load.
+// View returns a defensive point-in-time snapshot copy of the full state.
 func (m *Machine) View() *SnapshotView {
-	return m.current.Load()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	sessions := make(map[string]*SessionRecord, len(m.sessions))
+	for k, v := range m.sessions {
+		sessions[k] = cloneSessionDeep(v)
+	}
+	retained := make(map[string]*RetainedRecord, len(m.retained))
+	for k, v := range m.retained {
+		retained[k] = cloneRetained(v)
+	}
+	return &SnapshotView{
+		Epoch:         m.epoch,
+		Sessions:      sessions,
+		Retained:      retained,
+		RetainedBytes: m.retainedBytes,
+	}
+}
+
+// Session returns a defensive copy of the session record for clientID, if present.
+func (m *Machine) Session(clientID string) (*SessionRecord, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	s, ok := m.sessions[clientID]
+	if !ok {
+		return nil, false
+	}
+	return cloneSessionDeep(s), true
+}
+
+// Retained returns a defensive copy of the retained record for topic, if present.
+func (m *Machine) Retained(topic string) (*RetainedRecord, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	r, ok := m.retained[topic]
+	if !ok {
+		return nil, false
+	}
+	return cloneRetained(r), true
+}
+
+// SessionCount returns the number of tracked MQTT sessions.
+func (m *Machine) SessionCount() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.sessions)
+}
+
+// RetainedCount returns the number of stored retained messages.
+func (m *Machine) RetainedCount() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.retained)
+}
+
+// RetainedBytes returns the total accounted byte footprint of stored retained messages.
+func (m *Machine) RetainedBytes() int64 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.retainedBytes
 }
 
 // Epoch returns the current monotonic state machine epoch.
 func (m *Machine) Epoch() uint64 {
-	return m.current.Load().Epoch
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.epoch
 }
 
 // Limits returns the active hard caps enforced by the state machine.
@@ -59,50 +127,58 @@ func (m *Machine) Limits() Limits {
 // Apply executes a single Raft-committed command deterministically and returns
 // an encoded Reply.
 func (m *Machine) Apply(raw []byte) []byte {
-	cur := m.current.Load()
 	cmd, err := DecodeCommand(raw)
 	if err != nil {
-		return EncodeReply(Reply{Epoch: cur.Epoch, Error: err.Error()})
+		m.mu.RLock()
+		ep := m.epoch
+		m.mu.RUnlock()
+		return EncodeReply(Reply{Epoch: ep, Error: err.Error()})
 	}
 
+	m.mu.Lock()
 	var (
-		next  *SnapshotView
-		reply Reply
-		event ChangeEvent
+		mutated bool
+		reply   Reply
+		event   ChangeEvent
 	)
 
 	switch cmd.Op {
 	case OpClaimSession:
-		next, reply, event, err = m.applyClaimSession(cur, cmd.ClaimSession)
+		mutated, reply, event, err = m.applyClaimSessionLocked(cmd.ClaimSession)
 	case OpDisconnectSession:
-		next, reply, event, err = m.applyDisconnectSession(cur, cmd.DisconnectSession)
+		mutated, reply, event, err = m.applyDisconnectSessionLocked(cmd.DisconnectSession)
 	case OpSetSubscription:
-		next, reply, event, err = m.applySetSubscription(cur, cmd.SetSubscription)
+		mutated, reply, event, err = m.applySetSubscriptionLocked(cmd.SetSubscription)
 	case OpRemoveSubscription:
-		next, reply, event, err = m.applyRemoveSubscription(cur, cmd.RemoveSubscription)
+		mutated, reply, event, err = m.applyRemoveSubscriptionLocked(cmd.RemoveSubscription)
 	case OpRecordQoS2Inbound:
-		next, reply, event, err = m.applyRecordQoS2Inbound(cur, cmd.RecordQoS2Inbound)
+		mutated, reply, event, err = m.applyRecordQoS2InboundLocked(cmd.RecordQoS2Inbound)
 	case OpReleaseQoS2Inbound:
-		next, reply, event, err = m.applyReleaseQoS2Inbound(cur, cmd.ReleaseQoS2Inbound)
+		mutated, reply, event, err = m.applyReleaseQoS2InboundLocked(cmd.ReleaseQoS2Inbound)
 	case OpSetRetained:
-		next, reply, event, err = m.applySetRetained(cur, cmd.SetRetained)
+		mutated, reply, event, err = m.applySetRetainedLocked(cmd.SetRetained)
 	case OpExpire:
-		next, reply, event, err = m.applyExpire(cur, cmd.Expire)
+		mutated, reply, event, err = m.applyExpireLocked(cmd.Expire)
 	default:
 		err = fmt.Errorf("%w: unknown op %d", ErrInvalidCommand, cmd.Op)
 	}
 
 	if err != nil {
-		return EncodeReply(Reply{Epoch: cur.Epoch, Error: err.Error()})
+		ep := m.epoch
+		m.mu.Unlock()
+		return EncodeReply(Reply{Epoch: ep, Error: err.Error()})
 	}
-	if next == nil {
-		reply.Epoch = cur.Epoch
+	if !mutated {
+		reply.Epoch = m.epoch
+		m.mu.Unlock()
 		return EncodeReply(reply)
 	}
 
-	m.current.Store(next)
-	reply.Epoch = next.Epoch
-	event.Epoch = next.Epoch
+	m.epoch++
+	reply.Epoch = m.epoch
+	event.Epoch = m.epoch
+	m.mu.Unlock()
+
 	if m.onChange != nil {
 		m.onChange(event)
 	}
@@ -111,7 +187,9 @@ func (m *Machine) Apply(raw []byte) []byte {
 
 // Snapshot serializes the current state deterministically for Raft compaction/transfer.
 func (m *Machine) Snapshot() ([]byte, error) {
-	return encodeSnapshot(m.current.Load())
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return encodeSnapshotLocked(m.epoch, m.sessions, m.retained)
 }
 
 // Restore replaces the state machine contents from a Raft snapshot.
@@ -120,7 +198,13 @@ func (m *Machine) Restore(data []byte) error {
 	if err != nil {
 		return err
 	}
-	m.current.Store(view)
+	m.mu.Lock()
+	m.epoch = view.Epoch
+	m.sessions = view.Sessions
+	m.retained = view.Retained
+	m.retainedBytes = view.RetainedBytes
+	m.mu.Unlock()
+
 	if m.onChange != nil {
 		m.onChange(ChangeEvent{Kind: ChangeRestore, Epoch: view.Epoch})
 	}
@@ -128,8 +212,11 @@ func (m *Machine) Restore(data []byte) error {
 }
 
 func isSessionExpired(s *SessionRecord, nowUnixNS int64) bool {
-	if s == nil || s.Connected || s.SessionExpiryNS <= 0 || s.DisconnectedAtNS <= 0 {
+	if s == nil || s.Connected || s.SessionExpiryNS < 0 || s.DisconnectedAtNS <= 0 {
 		return false
+	}
+	if s.SessionExpiryNS == 0 {
+		return true
 	}
 	if s.DisconnectedAtNS > math.MaxInt64-s.SessionExpiryNS {
 		return false
@@ -137,41 +224,28 @@ func isSessionExpired(s *SessionRecord, nowUnixNS int64) bool {
 	return nowUnixNS >= s.DisconnectedAtNS+s.SessionExpiryNS
 }
 
-func cloneViewSessions(cur *SnapshotView) *SnapshotView {
-	return &SnapshotView{
-		Epoch:         cur.Epoch + 1,
-		Sessions:      maps.Clone(cur.Sessions),
-		Retained:      cur.Retained,
-		RetainedBytes: cur.RetainedBytes,
+func cloneSessionDeep(s *SessionRecord) *SessionRecord {
+	if s == nil {
+		return nil
 	}
-}
-
-func cloneViewRetained(cur *SnapshotView) *SnapshotView {
-	return &SnapshotView{
-		Epoch:         cur.Epoch + 1,
-		Sessions:      cur.Sessions,
-		Retained:      maps.Clone(cur.Retained),
-		RetainedBytes: cur.RetainedBytes,
-	}
-}
-
-func cloneSessionShallow(s *SessionRecord) *SessionRecord {
 	cp := *s
 	cp.Will = cloneWill(s.Will)
+	cp.Subscriptions = maps.Clone(s.Subscriptions)
+	cp.QoS2InboundPIDs = maps.Clone(s.QoS2InboundPIDs)
 	return &cp
 }
 
-func (m *Machine) applyClaimSession(cur *SnapshotView, c *ClaimSessionCmd) (*SnapshotView, Reply, ChangeEvent, error) {
+func (m *Machine) applyClaimSessionLocked(c *ClaimSessionCmd) (bool, Reply, ChangeEvent, error) {
 	if c == nil || c.ClientID == "" || c.OwnerNodeID == 0 {
-		return nil, Reply{}, ChangeEvent{}, fmt.Errorf("%w: claim session requires client ID and owner node ID", ErrInvalidCommand)
+		return false, Reply{}, ChangeEvent{}, fmt.Errorf("%w: claim session requires client ID and owner node ID", ErrInvalidCommand)
 	}
 	if c.Will != nil && (c.Will.Topic == "" || c.Will.QoS > 2) {
-		return nil, Reply{}, ChangeEvent{}, fmt.Errorf("%w: invalid will record", ErrInvalidCommand)
+		return false, Reply{}, ChangeEvent{}, fmt.Errorf("%w: invalid will record", ErrInvalidCommand)
 	}
 
-	existing := cur.Sessions[c.ClientID]
-	if existing == nil && len(cur.Sessions) >= m.limits.MaxSessions {
-		return nil, Reply{}, ChangeEvent{}, ErrMaxSessionsExceeded
+	existing := m.sessions[c.ClientID]
+	if existing == nil && len(m.sessions) >= m.limits.MaxSessions {
+		return false, Reply{}, ChangeEvent{}, ErrMaxSessionsExceeded
 	}
 
 	var (
@@ -182,6 +256,8 @@ func (m *Machine) applyClaimSession(cur *SnapshotView, c *ClaimSessionCmd) (*Sna
 		sessionPresent bool
 		subs           map[string]SubscriptionRecord
 		pids           map[uint16]struct{}
+		replySubs      []SubscriptionRecord
+		replyPIDs      []uint16
 	)
 
 	if existing != nil {
@@ -195,6 +271,23 @@ func (m *Machine) applyClaimSession(cur *SnapshotView, c *ClaimSessionCmd) (*Sna
 			sessionPresent = true
 			subs = existing.Subscriptions
 			pids = existing.QoS2InboundPIDs
+
+			if len(subs) > 0 {
+				replySubs = make([]SubscriptionRecord, 0, len(subs))
+				for _, sub := range subs {
+					replySubs = append(replySubs, sub)
+				}
+				slices.SortFunc(replySubs, func(a, b SubscriptionRecord) int {
+					return cmp.Compare(a.Filter, b.Filter)
+				})
+			}
+			if len(pids) > 0 {
+				replyPIDs = make([]uint16, 0, len(pids))
+				for pid := range pids {
+					replyPIDs = append(replyPIDs, pid)
+				}
+				slices.Sort(replyPIDs)
+			}
 		}
 	}
 	if subs == nil {
@@ -204,7 +297,7 @@ func (m *Machine) applyClaimSession(cur *SnapshotView, c *ClaimSessionCmd) (*Sna
 		pids = make(map[uint16]struct{})
 	}
 
-	rec := &SessionRecord{
+	m.sessions[c.ClientID] = &SessionRecord{
 		ClientID:         c.ClientID,
 		OwnerNodeID:      c.OwnerNodeID,
 		Epoch:            newEpoch,
@@ -218,31 +311,30 @@ func (m *Machine) applyClaimSession(cur *SnapshotView, c *ClaimSessionCmd) (*Sna
 		UpdatedAtNS:      c.NowUnixNS,
 	}
 
-	next := cloneViewSessions(cur)
-	next.Sessions[c.ClientID] = rec
-
-	return next, Reply{
+	return true, Reply{
 		SessionEpoch:    newEpoch,
 		PrevOwnerNodeID: prevOwner,
 		PrevEpoch:       prevEpoch,
 		PrevConnected:   prevConnected,
 		SessionPresent:  sessionPresent,
+		Subscriptions:   replySubs,
+		QoS2InboundPIDs: replyPIDs,
 	}, ChangeEvent{
 		Kind:     ChangeSessionClaimed,
 		ClientID: c.ClientID,
 	}, nil
 }
 
-func (m *Machine) applyDisconnectSession(cur *SnapshotView, d *DisconnectSessionCmd) (*SnapshotView, Reply, ChangeEvent, error) {
+func (m *Machine) applyDisconnectSessionLocked(d *DisconnectSessionCmd) (bool, Reply, ChangeEvent, error) {
 	if d == nil || d.ClientID == "" {
-		return nil, Reply{}, ChangeEvent{}, fmt.Errorf("%w: disconnect requires client ID", ErrInvalidCommand)
+		return false, Reply{}, ChangeEvent{}, fmt.Errorf("%w: disconnect requires client ID", ErrInvalidCommand)
 	}
-	existing := cur.Sessions[d.ClientID]
+	existing := m.sessions[d.ClientID]
 	if existing == nil {
-		return nil, Reply{}, ChangeEvent{}, nil
+		return false, Reply{}, ChangeEvent{}, nil
 	}
 	if d.Epoch != existing.Epoch {
-		return nil, Reply{SessionEpoch: existing.Epoch, Fenced: true}, ChangeEvent{}, nil
+		return false, Reply{SessionEpoch: existing.Epoch, Fenced: true}, ChangeEvent{}, nil
 	}
 
 	expiryNS := existing.SessionExpiryNS
@@ -250,178 +342,159 @@ func (m *Machine) applyDisconnectSession(cur *SnapshotView, d *DisconnectSession
 		expiryNS = d.SessionExpiryNS
 	}
 
-	next := cloneViewSessions(cur)
-	if existing.CleanSession && expiryNS <= 0 {
-		delete(next.Sessions, d.ClientID)
+	var sessionDeleted bool
+	if expiryNS == 0 {
+		delete(m.sessions, d.ClientID)
+		sessionDeleted = true
 	} else {
-		cp := cloneSessionShallow(existing)
-		cp.Connected = false
-		cp.SessionExpiryNS = expiryNS
-		cp.DisconnectedAtNS = d.NowUnixNS
-		cp.UpdatedAtNS = d.NowUnixNS
+		existing.Connected = false
+		existing.SessionExpiryNS = expiryNS
+		existing.DisconnectedAtNS = d.NowUnixNS
+		existing.UpdatedAtNS = d.NowUnixNS
 		if d.ClearWill {
-			cp.Will = nil
+			existing.Will = nil
 		}
-		next.Sessions[d.ClientID] = cp
 	}
 
-	return next, Reply{SessionEpoch: existing.Epoch}, ChangeEvent{
+	return true, Reply{
+		SessionEpoch:   existing.Epoch,
+		SessionDeleted: sessionDeleted,
+	}, ChangeEvent{
 		Kind:     ChangeSessionDisconnected,
 		ClientID: d.ClientID,
 	}, nil
 }
 
-func (m *Machine) applySetSubscription(cur *SnapshotView, s *SetSubscriptionCmd) (*SnapshotView, Reply, ChangeEvent, error) {
+func (m *Machine) applySetSubscriptionLocked(s *SetSubscriptionCmd) (bool, Reply, ChangeEvent, error) {
 	if s == nil || s.ClientID == "" || s.Subscription.Filter == "" || s.Subscription.QoS > 2 {
-		return nil, Reply{}, ChangeEvent{}, fmt.Errorf("%w: invalid set subscription command", ErrInvalidCommand)
+		return false, Reply{}, ChangeEvent{}, fmt.Errorf("%w: invalid set subscription command", ErrInvalidCommand)
 	}
-	existing := cur.Sessions[s.ClientID]
+	existing := m.sessions[s.ClientID]
 	if existing == nil {
-		return nil, Reply{}, ChangeEvent{}, ErrSessionNotFound
+		return false, Reply{}, ChangeEvent{}, ErrSessionNotFound
 	}
-	if s.Epoch != 0 && s.Epoch != existing.Epoch {
-		return nil, Reply{SessionEpoch: existing.Epoch, Fenced: true}, ChangeEvent{}, nil
+	if s.Epoch != existing.Epoch {
+		return false, Reply{SessionEpoch: existing.Epoch, Fenced: true}, ChangeEvent{}, nil
 	}
 	if _, exists := existing.Subscriptions[s.Subscription.Filter]; !exists && len(existing.Subscriptions) >= m.limits.MaxSubscriptionsPerSession {
-		return nil, Reply{}, ChangeEvent{}, ErrMaxSubscriptionsExceeded
+		return false, Reply{}, ChangeEvent{}, ErrMaxSubscriptionsExceeded
 	}
 
-	cp := cloneSessionShallow(existing)
-	cp.Subscriptions = maps.Clone(existing.Subscriptions)
-	if cp.Subscriptions == nil {
-		cp.Subscriptions = make(map[string]SubscriptionRecord, 1)
+	if existing.Subscriptions == nil {
+		existing.Subscriptions = make(map[string]SubscriptionRecord, 1)
 	}
-	cp.Subscriptions[s.Subscription.Filter] = s.Subscription
-	cp.UpdatedAtNS = s.NowUnixNS
+	existing.Subscriptions[s.Subscription.Filter] = s.Subscription
+	existing.UpdatedAtNS = s.NowUnixNS
 
-	next := cloneViewSessions(cur)
-	next.Sessions[s.ClientID] = cp
-
-	return next, Reply{SessionEpoch: existing.Epoch}, ChangeEvent{
+	return true, Reply{SessionEpoch: existing.Epoch}, ChangeEvent{
 		Kind:     ChangeSubscriptionSet,
 		ClientID: s.ClientID,
 		Topic:    s.Subscription.Filter,
 	}, nil
 }
 
-func (m *Machine) applyRemoveSubscription(cur *SnapshotView, r *RemoveSubscriptionCmd) (*SnapshotView, Reply, ChangeEvent, error) {
+func (m *Machine) applyRemoveSubscriptionLocked(r *RemoveSubscriptionCmd) (bool, Reply, ChangeEvent, error) {
 	if r == nil || r.ClientID == "" || r.Filter == "" {
-		return nil, Reply{}, ChangeEvent{}, fmt.Errorf("%w: invalid remove subscription command", ErrInvalidCommand)
+		return false, Reply{}, ChangeEvent{}, fmt.Errorf("%w: invalid remove subscription command", ErrInvalidCommand)
 	}
-	existing := cur.Sessions[r.ClientID]
+	existing := m.sessions[r.ClientID]
 	if existing == nil {
-		return nil, Reply{}, ChangeEvent{}, ErrSessionNotFound
+		return false, Reply{}, ChangeEvent{}, ErrSessionNotFound
 	}
-	if r.Epoch != 0 && r.Epoch != existing.Epoch {
-		return nil, Reply{SessionEpoch: existing.Epoch, Fenced: true}, ChangeEvent{}, nil
+	if r.Epoch != existing.Epoch {
+		return false, Reply{SessionEpoch: existing.Epoch, Fenced: true}, ChangeEvent{}, nil
 	}
 	if _, exists := existing.Subscriptions[r.Filter]; !exists {
-		return nil, Reply{SessionEpoch: existing.Epoch}, ChangeEvent{}, nil
+		return false, Reply{SessionEpoch: existing.Epoch}, ChangeEvent{}, nil
 	}
 
-	cp := cloneSessionShallow(existing)
-	cp.Subscriptions = maps.Clone(existing.Subscriptions)
-	delete(cp.Subscriptions, r.Filter)
-	cp.UpdatedAtNS = r.NowUnixNS
+	delete(existing.Subscriptions, r.Filter)
+	existing.UpdatedAtNS = r.NowUnixNS
 
-	next := cloneViewSessions(cur)
-	next.Sessions[r.ClientID] = cp
-
-	return next, Reply{SessionEpoch: existing.Epoch}, ChangeEvent{
+	return true, Reply{SessionEpoch: existing.Epoch}, ChangeEvent{
 		Kind:     ChangeSubscriptionRemoved,
 		ClientID: r.ClientID,
 		Topic:    r.Filter,
 	}, nil
 }
 
-func (m *Machine) applyRecordQoS2Inbound(cur *SnapshotView, q *QoS2InboundCmd) (*SnapshotView, Reply, ChangeEvent, error) {
+func (m *Machine) applyRecordQoS2InboundLocked(q *QoS2InboundCmd) (bool, Reply, ChangeEvent, error) {
 	if q == nil || q.ClientID == "" || q.PacketID == 0 {
-		return nil, Reply{}, ChangeEvent{}, fmt.Errorf("%w: invalid record QoS 2 inbound command", ErrInvalidCommand)
+		return false, Reply{}, ChangeEvent{}, fmt.Errorf("%w: invalid record QoS 2 inbound command", ErrInvalidCommand)
 	}
-	existing := cur.Sessions[q.ClientID]
+	existing := m.sessions[q.ClientID]
 	if existing == nil {
-		return nil, Reply{}, ChangeEvent{}, ErrSessionNotFound
+		return false, Reply{}, ChangeEvent{}, ErrSessionNotFound
 	}
-	if q.Epoch != 0 && q.Epoch != existing.Epoch {
-		return nil, Reply{SessionEpoch: existing.Epoch, Fenced: true}, ChangeEvent{}, nil
+	if q.Epoch != existing.Epoch {
+		return false, Reply{SessionEpoch: existing.Epoch, Fenced: true}, ChangeEvent{}, nil
 	}
 	if _, dup := existing.QoS2InboundPIDs[q.PacketID]; dup {
-		return nil, Reply{SessionEpoch: existing.Epoch, Duplicate: true}, ChangeEvent{}, nil
+		return false, Reply{SessionEpoch: existing.Epoch, Duplicate: true}, ChangeEvent{}, nil
 	}
 	if len(existing.QoS2InboundPIDs) >= m.limits.MaxQoS2InflightPerSession {
-		return nil, Reply{}, ChangeEvent{}, ErrMaxQoS2InflightExceeded
+		return false, Reply{}, ChangeEvent{}, ErrMaxQoS2InflightExceeded
 	}
 
-	cp := cloneSessionShallow(existing)
-	cp.QoS2InboundPIDs = maps.Clone(existing.QoS2InboundPIDs)
-	if cp.QoS2InboundPIDs == nil {
-		cp.QoS2InboundPIDs = make(map[uint16]struct{}, 1)
+	if existing.QoS2InboundPIDs == nil {
+		existing.QoS2InboundPIDs = make(map[uint16]struct{}, 1)
 	}
-	cp.QoS2InboundPIDs[q.PacketID] = struct{}{}
-	cp.UpdatedAtNS = q.NowUnixNS
+	existing.QoS2InboundPIDs[q.PacketID] = struct{}{}
+	existing.UpdatedAtNS = q.NowUnixNS
 
-	next := cloneViewSessions(cur)
-	next.Sessions[q.ClientID] = cp
-
-	return next, Reply{SessionEpoch: existing.Epoch}, ChangeEvent{
+	return true, Reply{SessionEpoch: existing.Epoch}, ChangeEvent{
 		Kind:     ChangeQoS2Recorded,
 		ClientID: q.ClientID,
 	}, nil
 }
 
-func (m *Machine) applyReleaseQoS2Inbound(cur *SnapshotView, q *QoS2InboundCmd) (*SnapshotView, Reply, ChangeEvent, error) {
+func (m *Machine) applyReleaseQoS2InboundLocked(q *QoS2InboundCmd) (bool, Reply, ChangeEvent, error) {
 	if q == nil || q.ClientID == "" || q.PacketID == 0 {
-		return nil, Reply{}, ChangeEvent{}, fmt.Errorf("%w: invalid release QoS 2 inbound command", ErrInvalidCommand)
+		return false, Reply{}, ChangeEvent{}, fmt.Errorf("%w: invalid release QoS 2 inbound command", ErrInvalidCommand)
 	}
-	existing := cur.Sessions[q.ClientID]
+	existing := m.sessions[q.ClientID]
 	if existing == nil {
-		return nil, Reply{}, ChangeEvent{}, ErrSessionNotFound
+		return false, Reply{}, ChangeEvent{}, ErrSessionNotFound
 	}
-	if q.Epoch != 0 && q.Epoch != existing.Epoch {
-		return nil, Reply{SessionEpoch: existing.Epoch, Fenced: true}, ChangeEvent{}, nil
+	if q.Epoch != existing.Epoch {
+		return false, Reply{SessionEpoch: existing.Epoch, Fenced: true}, ChangeEvent{}, nil
 	}
 	if _, exists := existing.QoS2InboundPIDs[q.PacketID]; !exists {
-		return nil, Reply{SessionEpoch: existing.Epoch}, ChangeEvent{}, nil
+		return false, Reply{SessionEpoch: existing.Epoch}, ChangeEvent{}, nil
 	}
 
-	cp := cloneSessionShallow(existing)
-	cp.QoS2InboundPIDs = maps.Clone(existing.QoS2InboundPIDs)
-	delete(cp.QoS2InboundPIDs, q.PacketID)
-	cp.UpdatedAtNS = q.NowUnixNS
+	delete(existing.QoS2InboundPIDs, q.PacketID)
+	existing.UpdatedAtNS = q.NowUnixNS
 
-	next := cloneViewSessions(cur)
-	next.Sessions[q.ClientID] = cp
-
-	return next, Reply{SessionEpoch: existing.Epoch}, ChangeEvent{
+	return true, Reply{SessionEpoch: existing.Epoch}, ChangeEvent{
 		Kind:     ChangeQoS2Released,
 		ClientID: q.ClientID,
 	}, nil
 }
 
-func (m *Machine) applySetRetained(cur *SnapshotView, r *SetRetainedCmd) (*SnapshotView, Reply, ChangeEvent, error) {
+func (m *Machine) applySetRetainedLocked(r *SetRetainedCmd) (bool, Reply, ChangeEvent, error) {
 	if r == nil || r.Topic == "" || r.QoS > 2 {
-		return nil, Reply{}, ChangeEvent{}, fmt.Errorf("%w: invalid set retained command", ErrInvalidCommand)
+		return false, Reply{}, ChangeEvent{}, fmt.Errorf("%w: invalid set retained command", ErrInvalidCommand)
 	}
 
-	old := cur.Retained[r.Topic]
+	old := m.retained[r.Topic]
 	oldSize := retainedRecordBytes(old)
 
 	// Per MQTT §3.3.1.3, empty payload deletes the retained message for Topic.
 	if len(r.Payload) == 0 {
 		if old == nil {
-			return nil, Reply{}, ChangeEvent{}, nil
+			return false, Reply{}, ChangeEvent{}, nil
 		}
-		next := cloneViewRetained(cur)
-		delete(next.Retained, r.Topic)
-		next.RetainedBytes = cur.RetainedBytes - oldSize
-		return next, Reply{}, ChangeEvent{
+		delete(m.retained, r.Topic)
+		m.retainedBytes -= oldSize
+		return true, Reply{}, ChangeEvent{
 			Kind:  ChangeRetainedDeleted,
 			Topic: r.Topic,
 		}, nil
 	}
 
-	if old == nil && len(cur.Retained) >= m.limits.MaxRetainedMessages {
-		return nil, Reply{}, ChangeEvent{}, ErrMaxRetainedMessagesExceeded
+	if old == nil && len(m.retained) >= m.limits.MaxRetainedMessages {
+		return false, Reply{}, ChangeEvent{}, ErrMaxRetainedMessagesExceeded
 	}
 
 	rec := &RetainedRecord{
@@ -437,30 +510,29 @@ func (m *Machine) applySetRetained(cur *SnapshotView, r *SetRetainedCmd) (*Snaps
 		UpdatedAtNS:      r.NowUnixNS,
 	}
 	newSize := retainedRecordBytes(rec)
-	newTotal := cur.RetainedBytes - oldSize + newSize
+	newTotal := m.retainedBytes - oldSize + newSize
 	if newTotal > m.limits.MaxRetainedBytes {
-		return nil, Reply{}, ChangeEvent{}, ErrMaxRetainedBytesExceeded
+		return false, Reply{}, ChangeEvent{}, ErrMaxRetainedBytesExceeded
 	}
 
-	next := cloneViewRetained(cur)
-	next.Retained[r.Topic] = rec
-	next.RetainedBytes = newTotal
+	m.retained[r.Topic] = rec
+	m.retainedBytes = newTotal
 
-	return next, Reply{}, ChangeEvent{
+	return true, Reply{}, ChangeEvent{
 		Kind:     ChangeRetainedSet,
 		Topic:    r.Topic,
 		Retained: rec,
 	}, nil
 }
 
-func (m *Machine) applyExpire(cur *SnapshotView, e *ExpireCmd) (*SnapshotView, Reply, ChangeEvent, error) {
+func (m *Machine) applyExpireLocked(e *ExpireCmd) (bool, Reply, ChangeEvent, error) {
 	if e == nil {
-		return nil, Reply{}, ChangeEvent{}, fmt.Errorf("%w: missing expire payload", ErrInvalidCommand)
+		return false, Reply{}, ChangeEvent{}, fmt.Errorf("%w: missing expire payload", ErrInvalidCommand)
 	}
 
 	var expiredTopics []string
 	var freedBytes int64
-	for topic, r := range cur.Retained {
+	for topic, r := range m.retained {
 		if r.ExpiresAtNS > 0 && e.NowUnixNS >= r.ExpiresAtNS {
 			expiredTopics = append(expiredTopics, topic)
 			freedBytes += retainedRecordBytes(r)
@@ -468,39 +540,29 @@ func (m *Machine) applyExpire(cur *SnapshotView, e *ExpireCmd) (*SnapshotView, R
 	}
 
 	var expiredClients []string
-	for clientID, s := range cur.Sessions {
+	for clientID, s := range m.sessions {
 		if isSessionExpired(s, e.NowUnixNS) {
 			expiredClients = append(expiredClients, clientID)
 		}
 	}
 
 	if len(expiredTopics) == 0 && len(expiredClients) == 0 {
-		return nil, Reply{}, ChangeEvent{}, nil
+		return false, Reply{}, ChangeEvent{}, nil
 	}
 
 	slices.SortFunc(expiredTopics, cmp.Compare[string])
 	slices.SortFunc(expiredClients, cmp.Compare[string])
 
-	next := &SnapshotView{
-		Epoch:         cur.Epoch + 1,
-		Sessions:      cur.Sessions,
-		Retained:      cur.Retained,
-		RetainedBytes: cur.RetainedBytes - freedBytes,
+	for _, topic := range expiredTopics {
+		delete(m.retained, topic)
 	}
-	if len(expiredTopics) > 0 {
-		next.Retained = maps.Clone(cur.Retained)
-		for _, topic := range expiredTopics {
-			delete(next.Retained, topic)
-		}
-	}
-	if len(expiredClients) > 0 {
-		next.Sessions = maps.Clone(cur.Sessions)
-		for _, clientID := range expiredClients {
-			delete(next.Sessions, clientID)
-		}
+	m.retainedBytes -= freedBytes
+
+	for _, clientID := range expiredClients {
+		delete(m.sessions, clientID)
 	}
 
-	return next, Reply{
+	return true, Reply{
 		ExpiredSessions: uint32(len(expiredClients)),
 		ExpiredRetained: uint32(len(expiredTopics)),
 	}, ChangeEvent{

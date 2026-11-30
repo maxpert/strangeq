@@ -323,3 +323,317 @@ func TestMachineHardCapsEnforced(t *testing.T) {
 	})
 	require.Contains(t, r.Error, ErrMaxRetainedMessagesExceeded.Error())
 }
+
+func TestMachineClaimReplyCarriesSortedRestoredState(t *testing.T) {
+	m := NewMachine(nil)
+	r1 := mustApply(t, m, Command{
+		Op: OpClaimSession,
+		ClaimSession: &ClaimSessionCmd{
+			ClientID:        "dev-restore",
+			OwnerNodeID:     1,
+			CleanSession:    false,
+			SessionExpiryNS: SessionNeverExpires,
+			NowUnixNS:       1_000,
+		},
+	})
+	require.Empty(t, r1.Error)
+	require.Empty(t, r1.Subscriptions)
+	require.Empty(t, r1.QoS2InboundPIDs)
+
+	// Insert subscriptions and QoS 2 PIDs in reverse order.
+	mustApply(t, m, Command{
+		Op: OpSetSubscription,
+		SetSubscription: &SetSubscriptionCmd{
+			ClientID:     "dev-restore",
+			Epoch:        r1.SessionEpoch,
+			Subscription: SubscriptionRecord{Filter: "z/topic", QoS: 1},
+			NowUnixNS:    1_100,
+		},
+	})
+	mustApply(t, m, Command{
+		Op: OpSetSubscription,
+		SetSubscription: &SetSubscriptionCmd{
+			ClientID:     "dev-restore",
+			Epoch:        r1.SessionEpoch,
+			Subscription: SubscriptionRecord{Filter: "a/topic", QoS: 2, SubID: 9},
+			NowUnixNS:    1_200,
+		},
+	})
+	mustApply(t, m, Command{
+		Op:                OpRecordQoS2Inbound,
+		RecordQoS2Inbound: &QoS2InboundCmd{ClientID: "dev-restore", Epoch: r1.SessionEpoch, PacketID: 50, NowUnixNS: 1_300},
+	})
+	mustApply(t, m, Command{
+		Op:                OpRecordQoS2Inbound,
+		RecordQoS2Inbound: &QoS2InboundCmd{ClientID: "dev-restore", Epoch: r1.SessionEpoch, PacketID: 12, NowUnixNS: 1_400},
+	})
+
+	// Takeover returns deterministically sorted Subscriptions and QoS2InboundPIDs in Reply.
+	r2 := mustApply(t, m, Command{
+		Op: OpClaimSession,
+		ClaimSession: &ClaimSessionCmd{
+			ClientID:        "dev-restore",
+			OwnerNodeID:     2,
+			CleanSession:    false,
+			SessionExpiryNS: SessionNeverExpires,
+			NowUnixNS:       2_000,
+		},
+	})
+	require.Empty(t, r2.Error)
+	require.True(t, r2.SessionPresent)
+	require.Equal(t, []SubscriptionRecord{
+		{Filter: "a/topic", QoS: 2, SubID: 9},
+		{Filter: "z/topic", QoS: 1},
+	}, r2.Subscriptions)
+	require.Equal(t, []uint16{12, 50}, r2.QoS2InboundPIDs)
+}
+
+func TestMachineEpochZeroFenced(t *testing.T) {
+	m := NewMachine(nil)
+	r1 := mustApply(t, m, Command{
+		Op: OpClaimSession,
+		ClaimSession: &ClaimSessionCmd{
+			ClientID:        "fenced-client",
+			OwnerNodeID:     1,
+			CleanSession:    false,
+			SessionExpiryNS: SessionNeverExpires,
+			NowUnixNS:       1_000,
+		},
+	})
+	require.Empty(t, r1.Error)
+	require.Equal(t, uint64(1), r1.SessionEpoch)
+
+	// Populate one subscription and one QoS 2 PID with valid epoch 1.
+	rSub := mustApply(t, m, Command{
+		Op: OpSetSubscription,
+		SetSubscription: &SetSubscriptionCmd{
+			ClientID:     "fenced-client",
+			Epoch:        1,
+			Subscription: SubscriptionRecord{Filter: "keep/me", QoS: 1},
+			NowUnixNS:    1_100,
+		},
+	})
+	require.False(t, rSub.Fenced)
+	rQos := mustApply(t, m, Command{
+		Op:                OpRecordQoS2Inbound,
+		RecordQoS2Inbound: &QoS2InboundCmd{ClientID: "fenced-client", Epoch: 1, PacketID: 42, NowUnixNS: 1_200},
+	})
+	require.False(t, rQos.Fenced)
+
+	epBefore := m.Epoch()
+
+	// All session-mutating ops with Epoch: 0 MUST be fenced and leave state untouched.
+	rep := mustApply(t, m, Command{
+		Op: OpSetSubscription,
+		SetSubscription: &SetSubscriptionCmd{
+			ClientID:     "fenced-client",
+			Epoch:        0,
+			Subscription: SubscriptionRecord{Filter: "rogue/#", QoS: 1},
+			NowUnixNS:    1_300,
+		},
+	})
+	require.Empty(t, rep.Error)
+	require.True(t, rep.Fenced)
+	require.Equal(t, uint64(1), rep.SessionEpoch)
+
+	rep = mustApply(t, m, Command{
+		Op: OpRemoveSubscription,
+		RemoveSubscription: &RemoveSubscriptionCmd{
+			ClientID:  "fenced-client",
+			Epoch:     0,
+			Filter:    "keep/me",
+			NowUnixNS: 1_400,
+		},
+	})
+	require.Empty(t, rep.Error)
+	require.True(t, rep.Fenced)
+
+	rep = mustApply(t, m, Command{
+		Op:                OpRecordQoS2Inbound,
+		RecordQoS2Inbound: &QoS2InboundCmd{ClientID: "fenced-client", Epoch: 0, PacketID: 99, NowUnixNS: 1_500},
+	})
+	require.Empty(t, rep.Error)
+	require.True(t, rep.Fenced)
+
+	rep = mustApply(t, m, Command{
+		Op:                 OpReleaseQoS2Inbound,
+		ReleaseQoS2Inbound: &QoS2InboundCmd{ClientID: "fenced-client", Epoch: 0, PacketID: 42, NowUnixNS: 1_600},
+	})
+	require.Empty(t, rep.Error)
+	require.True(t, rep.Fenced)
+
+	rep = mustApply(t, m, Command{
+		Op:                OpDisconnectSession,
+		DisconnectSession: &DisconnectSessionCmd{ClientID: "fenced-client", Epoch: 0, NowUnixNS: 1_700},
+	})
+	require.Empty(t, rep.Error)
+	require.True(t, rep.Fenced)
+
+	require.Equal(t, epBefore, m.Epoch())
+	sess, ok := m.Session("fenced-client")
+	require.True(t, ok)
+	require.True(t, sess.Connected)
+	require.Contains(t, sess.Subscriptions, "keep/me")
+	require.NotContains(t, sess.Subscriptions, "rogue/#")
+	require.Contains(t, sess.QoS2InboundPIDs, uint16(42))
+	require.NotContains(t, sess.QoS2InboundPIDs, uint16(99))
+}
+
+func TestMachineSessionExpiryOverrideZeroAndNeverExpires(t *testing.T) {
+	m := NewMachine(nil)
+
+	// 1. MQTT 5.0 CleanStart=false with positive expiry, overridden to 0 on DISCONNECT -> deleted immediately.
+	r1 := mustApply(t, m, Command{
+		Op: OpClaimSession,
+		ClaimSession: &ClaimSessionCmd{
+			ClientID:        "mqtt5-override-zero",
+			OwnerNodeID:     1,
+			CleanSession:    false,
+			SessionExpiryNS: 60_000_000_000,
+			NowUnixNS:       1_000,
+		},
+	})
+	require.Empty(t, r1.Error)
+
+	rDisc := mustApply(t, m, Command{
+		Op: OpDisconnectSession,
+		DisconnectSession: &DisconnectSessionCmd{
+			ClientID:                 "mqtt5-override-zero",
+			Epoch:                    r1.SessionEpoch,
+			NowUnixNS:                2_000,
+			HasSessionExpiryOverride: true,
+			SessionExpiryNS:          0,
+		},
+	})
+	require.Empty(t, rDisc.Error)
+	require.False(t, rDisc.Fenced)
+	require.True(t, rDisc.SessionDeleted)
+	_, ok := m.Session("mqtt5-override-zero")
+	require.False(t, ok, "session with SessionExpiryInterval=0 disconnect override must be deleted immediately")
+
+	// 2. SessionNeverExpires (-1) survives disconnect and OpExpire far in the future.
+	r2 := mustApply(t, m, Command{
+		Op: OpClaimSession,
+		ClaimSession: &ClaimSessionCmd{
+			ClientID:        "immortal-client",
+			OwnerNodeID:     1,
+			CleanSession:    false,
+			SessionExpiryNS: SessionNeverExpires,
+			NowUnixNS:       1_000,
+		},
+	})
+	require.Empty(t, r2.Error)
+
+	rDisc2 := mustApply(t, m, Command{
+		Op: OpDisconnectSession,
+		DisconnectSession: &DisconnectSessionCmd{
+			ClientID:  "immortal-client",
+			Epoch:     r2.SessionEpoch,
+			NowUnixNS: 2_000,
+		},
+	})
+	require.Empty(t, rDisc2.Error)
+	require.False(t, rDisc2.SessionDeleted)
+
+	rExp := mustApply(t, m, Command{
+		Op:     OpExpire,
+		Expire: &ExpireCmd{NowUnixNS: 1_000_000_000_000},
+	})
+	require.Equal(t, uint32(0), rExp.ExpiredSessions)
+	sess, ok := m.Session("immortal-client")
+	require.True(t, ok)
+	require.False(t, sess.Connected)
+	require.Equal(t, SessionNeverExpires, sess.SessionExpiryNS)
+}
+
+func TestMachineReadHelpersDefensiveCopies(t *testing.T) {
+	m := NewMachine(nil)
+	r1 := mustApply(t, m, Command{
+		Op: OpClaimSession,
+		ClaimSession: &ClaimSessionCmd{
+			ClientID:        "c-copy",
+			OwnerNodeID:     1,
+			CleanSession:    false,
+			SessionExpiryNS: SessionNeverExpires,
+			NowUnixNS:       100,
+		},
+	})
+	mustApply(t, m, Command{
+		Op: OpSetSubscription,
+		SetSubscription: &SetSubscriptionCmd{
+			ClientID:     "c-copy",
+			Epoch:        r1.SessionEpoch,
+			Subscription: SubscriptionRecord{Filter: "a/b", QoS: 1},
+			NowUnixNS:    200,
+		},
+	})
+	mustApply(t, m, Command{
+		Op:          OpSetRetained,
+		SetRetained: &SetRetainedCmd{Topic: "t/1", Payload: []byte("abc"), QoS: 1, NowUnixNS: 300},
+	})
+
+	require.Equal(t, 1, m.SessionCount())
+	require.Equal(t, 1, m.RetainedCount())
+	require.Equal(t, int64(len("t/1")+len("abc")), m.RetainedBytes())
+
+	// Mutating returned Session / Retained copies must not affect Machine state.
+	s, ok := m.Session("c-copy")
+	require.True(t, ok)
+	s.Subscriptions["mutated"] = SubscriptionRecord{Filter: "mutated", QoS: 0}
+	s2, ok := m.Session("c-copy")
+	require.True(t, ok)
+	require.NotContains(t, s2.Subscriptions, "mutated")
+
+	ret, ok := m.Retained("t/1")
+	require.True(t, ok)
+	ret.Payload[0] = 'X'
+	ret2, ok := m.Retained("t/1")
+	require.True(t, ok)
+	require.Equal(t, []byte("abc"), ret2.Payload)
+}
+
+func TestMachineLimitsClampedToWireCaps(t *testing.T) {
+	m := NewMachineWithLimits(Limits{
+		MaxSessions:                maxWireSessions + 500,
+		MaxRetainedMessages:        maxWireRetained + 500,
+		MaxSubscriptionsPerSession: maxWireSubscriptions + 50,
+		MaxQoS2InflightPerSession:  maxWireQoS2PIDs + 50,
+	}, nil)
+	lim := m.Limits()
+	require.Equal(t, maxWireSessions, lim.MaxSessions)
+	require.Equal(t, maxWireRetained, lim.MaxRetainedMessages)
+	require.Equal(t, maxWireSubscriptions, lim.MaxSubscriptionsPerSession)
+	require.Equal(t, maxWireQoS2PIDs, lim.MaxQoS2InflightPerSession)
+}
+
+func TestMachineRestoreRejectsInvalidWill(t *testing.T) {
+	t.Run("empty will topic", func(t *testing.T) {
+		raw, err := encodeWire(&snapshotWire{
+			Version: snapshotVersion,
+			Epoch:   1,
+			Sessions: sessionList{{
+				ClientID:    "c1",
+				OwnerNodeID: 1,
+				Epoch:       1,
+				Will:        &willWire{Topic: "", QoS: 1},
+			}},
+		})
+		require.NoError(t, err)
+		require.Error(t, NewMachine(nil).Restore(raw))
+	})
+
+	t.Run("invalid will qos", func(t *testing.T) {
+		raw, err := encodeWire(&snapshotWire{
+			Version: snapshotVersion,
+			Epoch:   1,
+			Sessions: sessionList{{
+				ClientID:    "c1",
+				OwnerNodeID: 1,
+				Epoch:       1,
+				Will:        &willWire{Topic: "status/c1", QoS: 3},
+			}},
+		})
+		require.NoError(t, err)
+		require.Error(t, NewMachine(nil).Restore(raw))
+	})
+}

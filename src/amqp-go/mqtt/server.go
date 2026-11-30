@@ -389,7 +389,15 @@ func (s *Server) Stop() error {
 // ServeConn serves a single pre-accepted connection (e.g. an upgraded
 // WebSocket net.Conn) using the broker's MQTT protocol loop.
 func (s *Server) ServeConn(conn net.Conn) {
+	s.clientsMu.Lock()
+	if s.closed.Load() {
+		s.clientsMu.Unlock()
+		_ = conn.Close()
+		return
+	}
 	s.wg.Add(1)
+	s.clientsMu.Unlock()
+
 	defer s.wg.Done()
 	s.handleConn(conn)
 }

@@ -436,3 +436,166 @@ func TestMQTTSubscribeSSEAndACL(t *testing.T) {
 		t.Fatalf("second SSE event mismatch: %#v", received[1])
 	}
 }
+
+type deadlineTrackingResponseWriter struct {
+	*httptest.ResponseRecorder
+	writeDeadlineCalled bool
+	lastWriteDeadline   time.Time
+}
+
+func (d *deadlineTrackingResponseWriter) SetWriteDeadline(t time.Time) error {
+	d.writeDeadlineCalled = true
+	d.lastWriteDeadline = t
+	return nil
+}
+
+func TestResponseRecorderSupportsResponseController(t *testing.T) {
+	inner := &deadlineTrackingResponseWriter{ResponseRecorder: httptest.NewRecorder()}
+	rw := &responseRecorder{ResponseWriter: inner}
+
+	rc := http.NewResponseController(rw)
+	if err := rc.SetWriteDeadline(time.Time{}); err != nil {
+		t.Fatalf("ResponseController.SetWriteDeadline through responseRecorder failed: %v", err)
+	}
+	if !inner.writeDeadlineCalled || !inner.lastWriteDeadline.IsZero() {
+		t.Fatalf("expected inner SetWriteDeadline(zero) to be called, got called=%v deadline=%v",
+			inner.writeDeadlineCalled, inner.lastWriteDeadline)
+	}
+}
+
+func TestMQTTSubscribeSSEDoesNotExhaustMaxInFlight(t *testing.T) {
+	mqttSrv := mqtt.NewServer(mqtt.Config{})
+	defer mqttSrv.Stop()
+
+	m := newMQTTManagement(t, mqttSrv, nil, func(c *config.AMQPConfig) {
+		c.Management.Limits.MaxInFlight = 1
+		c.Management.Limits.RequestTimeoutSeconds = 1
+	})
+	// Shrink sseSem to 1 to also test dedicated SSE backpressure without starvation.
+	m.sseSem = make(chan struct{}, 1)
+
+	ts := httptest.NewServer(m.Handler())
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/strangeq/mqtt/subscribe?topic="+url.QueryEscape("sensors/#"), nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("Do SSE request: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("SSE status = %d, want 200", resp.StatusCode)
+	}
+	scanner := bufio.NewScanner(resp.Body)
+	if !scanner.Scan() || scanner.Text() != ": connected" {
+		t.Fatalf("expected ': connected', got %q (err=%v)", scanner.Text(), scanner.Err())
+	}
+
+	// While SSE is open (and MaxInFlight == 1), other management endpoints MUST NOT be starved.
+	healthResp, err := http.Get(ts.URL + "/api/health/checks/alarms")
+	if err != nil {
+		t.Fatalf("GET health while SSE open: %v", err)
+	}
+	healthResp.Body.Close()
+	if healthResp.StatusCode == http.StatusServiceUnavailable {
+		t.Fatalf("SSE stream starved MaxInFlight: health returned 503")
+	}
+
+	// A second concurrent SSE stream should be rejected by sseSem with 503.
+	rec2 := doMQTTReq(t, m, http.MethodGet, "/api/strangeq/mqtt/subscribe?topic="+url.QueryEscape("sensors/#"), "", "", nil)
+	if rec2.Code != http.StatusServiceUnavailable {
+		t.Fatalf("second SSE status = %d, want 503", rec2.Code)
+	}
+
+	cancel()
+}
+
+func TestMQTTSubscribeSSEShutdownTerminatesStream(t *testing.T) {
+	mqttSrv := mqtt.NewServer(mqtt.Config{})
+	defer mqttSrv.Stop()
+
+	m := newMQTTManagement(t, mqttSrv, nil, func(c *config.AMQPConfig) {
+		c.Management.Address = "127.0.0.1"
+		c.Management.Port = 0
+	})
+	if err := m.Start(); err != nil {
+		t.Fatalf("management.Start: %v", err)
+	}
+
+	baseURL := "http://" + m.Addr().String()
+	req, err := http.NewRequest(http.MethodGet, baseURL+"/api/strangeq/mqtt/subscribe?topic="+url.QueryEscape("sensors/#"), nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("Do SSE request: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("SSE status = %d, want 200", resp.StatusCode)
+	}
+	scanner := bufio.NewScanner(resp.Body)
+	if !scanner.Scan() || scanner.Text() != ": connected" {
+		t.Fatalf("expected ': connected', got %q (err=%v)", scanner.Text(), scanner.Err())
+	}
+
+	streamDone := make(chan struct{})
+	go func() {
+		defer close(streamDone)
+		for scanner.Scan() {
+		}
+	}()
+
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer shutCancel()
+	if err := m.Shutdown(shutCtx); err != nil {
+		t.Fatalf("Shutdown with open SSE stream failed: %v", err)
+	}
+
+	select {
+	case <-streamDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SSE client stream did not terminate after Shutdown()")
+	}
+}
+
+func TestMQTTUnauthenticatedMutationsRejectedWithMQTTAuth(t *testing.T) {
+	mqttSrv := mqtt.NewServer(mqtt.Config{})
+	defer mqttSrv.Stop()
+	mqttSrv.PublishInternal("sensors/room1/temp", []byte("21.0"), 0, true)
+
+	// Authenticator implements mqttAuthorizer and permits everything,
+	// but management is in unauthenticated mode with AllowUnauthenticatedMutations=false.
+	auth := &fakeMQTTAuth{
+		allowFn: func(username, action, topic string, qos uint8, retain bool) bool {
+			return true
+		},
+	}
+	m := newMQTTManagement(t, mqttSrv, auth, func(c *config.AMQPConfig) {
+		c.Security.AuthenticationEnabled = false
+		c.Management.Authentication = config.ManagementAuthenticationNone
+		c.Management.AllowUnauthenticatedMutations = false
+	})
+
+	rec := doMQTTReq(t, m, http.MethodPost, "/api/strangeq/mqtt/publish", "", "", map[string]any{
+		"topic":   "sensors/room1/temp",
+		"payload": "25.0",
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("unauthenticated publish status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	rec = doMQTTReq(t, m, http.MethodDelete, "/api/strangeq/mqtt/retained/"+url.PathEscape("sensors/room1/temp"), "", "", nil)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("unauthenticated retained delete status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+}

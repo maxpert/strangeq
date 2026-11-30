@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -28,6 +29,9 @@ const (
 	wsCloseNormal        uint16 = 1000
 	wsCloseProtocolErr   uint16 = 1002
 	wsCloseMessageTooBig uint16 = 1009
+
+	wsPongWriteTimeout  = 5 * time.Second
+	wsCloseWriteTimeout = 250 * time.Millisecond
 
 	// DefaultMaxWSFrameSize is the default maximum WebSocket frame/message size.
 	DefaultMaxWSFrameSize = DefaultMaxPacketSize
@@ -195,7 +199,7 @@ type wsConn struct {
 
 	writeMu   sync.Mutex
 	closeOnce sync.Once
-	closed    bool
+	closed    atomic.Bool
 }
 
 func newWSConn(conn net.Conn, br *bufio.Reader, maxFrameSize int) *wsConn {
@@ -301,7 +305,7 @@ func (c *wsConn) nextDataFrame() error {
 			}
 			switch opcode {
 			case wsOpPing:
-				if err := c.writeFrame(wsOpPong, payload); err != nil {
+				if err := c.writeFrameWithDeadline(wsOpPong, payload, wsPongWriteTimeout); err != nil {
 					return err
 				}
 			case wsOpPong:
@@ -330,7 +334,7 @@ func (c *wsConn) nextDataFrame() error {
 		}
 
 		switch opcode {
-		case wsOpBinary, wsOpText:
+		case wsOpBinary:
 			if c.inFragment {
 				c.sendClose(wsCloseProtocolErr)
 				_ = c.conn.Close()
@@ -380,6 +384,10 @@ func (c *wsConn) Write(p []byte) (int, error) {
 }
 
 func (c *wsConn) writeFrame(opcode byte, payload []byte) error {
+	return c.writeFrameWithDeadline(opcode, payload, 0)
+}
+
+func (c *wsConn) writeFrameWithDeadline(opcode byte, payload []byte, timeout time.Duration) error {
 	var hdr [10]byte
 	hdr[0] = 0x80 | (opcode & 0x0f) // FIN=1, RSV=0
 	n := len(payload)
@@ -400,8 +408,16 @@ func (c *wsConn) writeFrame(opcode byte, payload []byte) error {
 
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	if c.closed {
+	if c.closed.Load() {
 		return net.ErrClosed
+	}
+	if timeout > 0 {
+		_ = c.conn.SetWriteDeadline(time.Now().Add(timeout))
+		defer func() {
+			if !c.closed.Load() {
+				_ = c.conn.SetWriteDeadline(time.Time{})
+			}
+		}()
 	}
 	if _, err := c.conn.Write(hdr[:hdrLen]); err != nil {
 		return err
@@ -416,18 +432,22 @@ func (c *wsConn) writeFrame(opcode byte, payload []byte) error {
 
 func (c *wsConn) sendClose(code uint16) {
 	c.closeOnce.Do(func() {
+		c.closed.Store(true)
+		// Immediately unblock any goroutine stuck inside c.conn.Write holding c.writeMu.
+		_ = c.conn.SetWriteDeadline(time.Now())
+
+		if !c.writeMu.TryLock() {
+			return
+		}
+		defer c.writeMu.Unlock()
+
 		var frame [4]byte
 		frame[0] = 0x80 | wsOpClose
 		frame[1] = 2
 		binary.BigEndian.PutUint16(frame[2:4], code)
 
-		c.writeMu.Lock()
-		if !c.closed {
-			c.closed = true
-			_ = c.conn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
-			_, _ = c.conn.Write(frame[:])
-		}
-		c.writeMu.Unlock()
+		_ = c.conn.SetWriteDeadline(time.Now().Add(wsCloseWriteTimeout))
+		_, _ = c.conn.Write(frame[:])
 	})
 }
 

@@ -949,8 +949,8 @@ func (z *removeSubscriptionWire) Msgsize() (s int) {
 func (z *replyWire) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
 	// check for omitted fields
-	zb0001Len := uint32(11)
-	var zb0001Mask uint16 /* 11 bits */
+	zb0001Len := uint32(14)
+	var zb0001Mask uint16 /* 14 bits */
 	_ = zb0001Mask
 	if z.Error == "" {
 		zb0001Len--
@@ -976,21 +976,25 @@ func (z *replyWire) MarshalMsg(b []byte) (o []byte, err error) {
 		zb0001Len--
 		zb0001Mask |= 0x40
 	}
-	if z.Fenced == false {
+	if z.SessionDeleted == false {
 		zb0001Len--
 		zb0001Mask |= 0x80
 	}
-	if z.Duplicate == false {
+	if z.Fenced == false {
 		zb0001Len--
 		zb0001Mask |= 0x100
 	}
-	if z.ExpiredSessions == 0 {
+	if z.Duplicate == false {
 		zb0001Len--
 		zb0001Mask |= 0x200
 	}
-	if z.ExpiredRetained == 0 {
+	if z.ExpiredSessions == 0 {
 		zb0001Len--
 		zb0001Mask |= 0x400
+	}
+	if z.ExpiredRetained == 0 {
+		zb0001Len--
+		zb0001Mask |= 0x800
 	}
 	// variable map header, size zb0001Len
 	o = append(o, 0x80|uint8(zb0001Len))
@@ -1031,24 +1035,43 @@ func (z *replyWire) MarshalMsg(b []byte) (o []byte, err error) {
 			o = msgp.AppendBool(o, z.SessionPresent)
 		}
 		if (zb0001Mask & 0x80) == 0 { // if not omitted
+			// string "sd"
+			o = append(o, 0xa2, 0x73, 0x64)
+			o = msgp.AppendBool(o, z.SessionDeleted)
+		}
+		if (zb0001Mask & 0x100) == 0 { // if not omitted
 			// string "f"
 			o = append(o, 0xa1, 0x66)
 			o = msgp.AppendBool(o, z.Fenced)
 		}
-		if (zb0001Mask & 0x100) == 0 { // if not omitted
+		if (zb0001Mask & 0x200) == 0 { // if not omitted
 			// string "d"
 			o = append(o, 0xa1, 0x64)
 			o = msgp.AppendBool(o, z.Duplicate)
 		}
-		if (zb0001Mask & 0x200) == 0 { // if not omitted
+		if (zb0001Mask & 0x400) == 0 { // if not omitted
 			// string "es"
 			o = append(o, 0xa2, 0x65, 0x73)
 			o = msgp.AppendUint32(o, z.ExpiredSessions)
 		}
-		if (zb0001Mask & 0x400) == 0 { // if not omitted
+		if (zb0001Mask & 0x800) == 0 { // if not omitted
 			// string "er"
 			o = append(o, 0xa2, 0x65, 0x72)
 			o = msgp.AppendUint32(o, z.ExpiredRetained)
+		}
+		// string "subs"
+		o = append(o, 0xa4, 0x73, 0x75, 0x62, 0x73)
+		o, err = z.Subscriptions.MarshalMsg(o)
+		if err != nil {
+			err = msgp.WrapError(err, "Subscriptions")
+			return
+		}
+		// string "pids"
+		o = append(o, 0xa4, 0x70, 0x69, 0x64, 0x73)
+		o, err = z.QoS2InboundPIDs.MarshalMsg(o)
+		if err != nil {
+			err = msgp.WrapError(err, "QoS2InboundPIDs")
+			return
 		}
 	}
 	return
@@ -1114,6 +1137,12 @@ func (z *replyWire) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				err = msgp.WrapError(err, "SessionPresent")
 				return
 			}
+		case "sd":
+			z.SessionDeleted, bts, err = msgp.ReadBoolBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "SessionDeleted")
+				return
+			}
 		case "f":
 			z.Fenced, bts, err = msgp.ReadBoolBytes(bts)
 			if err != nil {
@@ -1138,6 +1167,18 @@ func (z *replyWire) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				err = msgp.WrapError(err, "ExpiredRetained")
 				return
 			}
+		case "subs":
+			bts, err = z.Subscriptions.UnmarshalMsg(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Subscriptions")
+				return
+			}
+		case "pids":
+			bts, err = z.QoS2InboundPIDs.UnmarshalMsg(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "QoS2InboundPIDs")
+				return
+			}
 		default:
 			bts, err = msgp.Skip(bts)
 			if err != nil {
@@ -1152,7 +1193,7 @@ func (z *replyWire) UnmarshalMsg(bts []byte) (o []byte, err error) {
 
 // Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
 func (z *replyWire) Msgsize() (s int) {
-	s = 1 + 2 + msgp.Uint64Size + 4 + msgp.StringPrefixSize + len(z.Error) + 3 + msgp.Uint64Size + 3 + msgp.Uint64Size + 3 + msgp.Uint64Size + 3 + msgp.BoolSize + 3 + msgp.BoolSize + 2 + msgp.BoolSize + 2 + msgp.BoolSize + 3 + msgp.Uint32Size + 3 + msgp.Uint32Size
+	s = 1 + 2 + msgp.Uint64Size + 4 + msgp.StringPrefixSize + len(z.Error) + 3 + msgp.Uint64Size + 3 + msgp.Uint64Size + 3 + msgp.Uint64Size + 3 + msgp.BoolSize + 3 + msgp.BoolSize + 3 + msgp.BoolSize + 2 + msgp.BoolSize + 2 + msgp.BoolSize + 3 + msgp.Uint32Size + 3 + msgp.Uint32Size + 5 + z.Subscriptions.Msgsize() + 5 + z.QoS2InboundPIDs.Msgsize()
 	return
 }
 

@@ -87,9 +87,12 @@ type Server struct {
 
 	endpoints []string
 
-	inflight    atomic.Int64
-	shuttingDwn atomic.Bool
-	started     atomic.Bool
+	inflight     atomic.Int64
+	shuttingDwn  atomic.Bool
+	started      atomic.Bool
+	sseSem       chan struct{}
+	shutdownCh   chan struct{}
+	shutdownOnce sync.Once
 
 	// bcryptMatch is a test seam: production compares with bcrypt.
 	bcryptMatch func(hash, password string) bool
@@ -131,14 +134,17 @@ func New(o Options) (*Server, error) {
 		log = zap.NewNop()
 	}
 
+	const defaultMaxSSEStreams = 64
 	s := &Server{
-		opts:      o,
-		cfg:       cfg,
-		mcfg:      mcfg,
-		log:       log,
-		sink:      sinkOrNoop(o.Metrics),
-		users:     loadUserSource(o.AuthFile),
-		startTime: time.Now(),
+		opts:       o,
+		cfg:        cfg,
+		mcfg:       mcfg,
+		log:        log,
+		sink:       sinkOrNoop(o.Metrics),
+		users:      loadUserSource(o.AuthFile),
+		startTime:  time.Now(),
+		sseSem:     make(chan struct{}, defaultMaxSSEStreams),
+		shutdownCh: make(chan struct{}),
 	}
 	s.bcryptMatch = func(hash, password string) bool {
 		return bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) == nil
@@ -328,6 +334,8 @@ func (s *Server) Start() error {
 		})
 	}
 	s.mu.Lock()
+	s.shutdownCh = make(chan struct{})
+	s.shutdownOnce = sync.Once{}
 	s.ln = ln
 	httpSrv := &http.Server{
 		Handler:           http.HandlerFunc(s.serveHTTP),
@@ -384,6 +392,13 @@ func managementWriteTimeout(mcfg interfaces.ManagementConfig) time.Duration {
 	return wt
 }
 
+func (s *Server) shutdownSignal() <-chan struct{} {
+	s.mu.Lock()
+	ch := s.shutdownCh
+	s.mu.Unlock()
+	return ch
+}
+
 // Shutdown stops the surface gracefully. It is idempotent, safe to call before
 // Start, and RESTARTABLE: a subsequent Start binds again.
 // The bounded job pool is intentionally left running; it holds no listener
@@ -391,6 +406,11 @@ func managementWriteTimeout(mcfg interfaces.ManagementConfig) time.Duration {
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.shuttingDwn.Store(true)
 	s.mu.Lock()
+	s.shutdownOnce.Do(func() {
+		if s.shutdownCh != nil {
+			close(s.shutdownCh)
+		}
+	})
 	srv := s.httpSrv
 	ln := s.ln
 	s.httpSrv = nil
