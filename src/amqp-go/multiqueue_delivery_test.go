@@ -698,9 +698,8 @@ func mqRunConcurrentMultiQueue(t *testing.T, shape string, durable []bool) {
 		select {
 		case <-publishersDone:
 		case <-time.After(mqPublisherStopGuard):
-			// PublishWithContext in amqp091-go v1.10.0 ignores its context. Force
-			// closing connections is therefore the only reliable way to release a
-			// Publish call wedged during fixture shutdown.
+			// PublishWithContext checks cancellation before publishing. Closing
+			// the connection releases a publish already blocked in a write.
 			closeAll()
 			select {
 			case <-publishersDone:

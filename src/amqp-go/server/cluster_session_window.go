@@ -13,6 +13,13 @@ import (
 // so a replay of any command in the window gets its recorded outcome.
 const clusterSessionWindow = 4
 
+// clusterLocalOrderedSubmitter makes one ordered admission attempt only when
+// this process leads the queue's shard. A nil wait and nil error means there is
+// no local leader and nothing was proposed.
+type clusterLocalOrderedSubmitter interface {
+	TrySubmitOrderedLocal(ctx context.Context, queue string, data []byte) (wait func(context.Context) ([]byte, error), err error)
+}
+
 // sessionWindowLimit is how many commands one consumer session may keep in
 // flight: 1 unless the cluster can submit in order and doesn't commit locally.
 func (b *ClusterBroker) sessionWindowLimit() int {
@@ -70,10 +77,11 @@ var flightDone = func() chan struct{} {
 	return c
 }()
 
-func (f *sessionFlight) await(wait func(context.Context) ([]byte, error)) {
+func (f *sessionFlight) await(ctx context.Context, wait func(context.Context) ([]byte, error)) {
 	// wait is bounded by the runtime's own request timeout, and it must be
-	// called once, so nothing here can cancel it.
-	f.data, f.err = wait(context.Background())
+	// called once. The detached request context preserves values without letting
+	// the caller cancel an accepted command whose outcome the session must learn.
+	f.data, f.err = wait(ctx)
 	if f.err == nil && f.prepare != nil {
 		if result, ok := f.prepare(f.data); ok {
 			f.result, f.direct = result, true
@@ -141,25 +149,10 @@ func (s *clusterSession) issueLocked(ctx context.Context, command clusterqueue.Q
 	}
 	if async && len(s.window) < s.windowLimit() {
 		if ordered, ok := s.broker.cluster.(clusterOrderedSubmitter); ok {
-			command.Sequence = s.issued + 1
-			encoded, err := clusterqueue.EncodeCommand(command)
-			if err != nil {
-				return nil, s.failUncertainLocked(err)
+			if flight, err := s.tryIssueOrderedLocked(ctx, ordered.SubmitOrdered, &command, queued); flight != nil || err != nil {
+				return flight, err
 			}
-			if wait, err := ordered.SubmitOrdered(ctx, s.queue, encoded); err == nil {
-				f := &sessionFlight{command: command, encoded: encoded, queued: queued, delta: commandDelta(command), done: make(chan struct{})}
-				if s.settles != nil && (command.Kind == clusterqueue.AckAndClaim || command.Kind == clusterqueue.ClaimBatch) {
-					// A manual consumer reads the bodies of claimed dead letters
-					// lent by other shards while the command is in flight, so
-					// those reads overlap the window instead of the dispatcher.
-					f.prepare = s.broker.prefetchBorrowed
-				}
-				go f.await(wait)
-				s.pushLocked(f)
-				return f, nil
-			}
-			// Nothing was proposed. Execute in place, after the earlier
-			// commands, which retries until ctx ends.
+			// Nothing was proposed. Execute in place after the earlier commands.
 		}
 	}
 	if err := s.drainWindowLocked(ctx); err != nil {
@@ -172,6 +165,35 @@ func (s *clusterSession) issueLocked(ctx context.Context, command clusterqueue.Q
 		return nil, s.failUncertainLocked(err)
 	}
 	f := &sessionFlight{command: command, queued: queued, delta: commandDelta(command), done: flightDone, result: result, direct: true}
+	s.pushLocked(f)
+	return f, nil
+}
+
+// tryIssueOrderedLocked returns nil on a refusal before the log. Callers can
+// choose whether to retry synchronously or leave an optional claim unissued.
+func (s *clusterSession) tryIssueOrderedLocked(
+	ctx context.Context,
+	submit func(context.Context, string, []byte) (func(context.Context) ([]byte, error), error),
+	command *clusterqueue.QueueCommand,
+	queued int,
+) (*sessionFlight, error) {
+	issued := *command
+	issued.Sequence = s.issued + 1
+	encoded, err := clusterqueue.EncodeCommand(issued)
+	if err != nil {
+		return nil, s.failUncertainLocked(err)
+	}
+	wait, err := submit(ctx, s.queue, encoded)
+	if err != nil || wait == nil {
+		return nil, nil
+	}
+	f := &sessionFlight{command: issued, encoded: encoded, queued: queued, delta: commandDelta(issued), done: make(chan struct{})}
+	if s.settles != nil && (issued.Kind == clusterqueue.AckAndClaim || issued.Kind == clusterqueue.ClaimBatch) {
+		// Prefetch borrowed bodies while the command is in flight instead of
+		// holding up the dispatcher when it next asks for a page.
+		f.prepare = s.broker.prefetchBorrowed
+	}
+	go f.await(context.WithoutCancel(ctx), wait)
 	s.pushLocked(f)
 	return f, nil
 }

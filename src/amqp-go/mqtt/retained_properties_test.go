@@ -39,8 +39,8 @@ func TestClusterRetainedReplayPreservesOrderedUserProperties(t *testing.T) {
 func TestImmediatelyExpiredRetainedPublicationRemovesPriorValue(t *testing.T) {
 	s := NewServer(Config{})
 	const topic = "status/expiring-will"
-	require.True(t, s.applyRetain(topic, []byte("previous"), 1, true, Properties{}))
+	require.True(t, s.applyRetain(topic, []byte("previous"), 1, true, &Properties{}))
 	zero := uint32(0)
-	require.True(t, s.applyRetain(topic, []byte("offline"), 1, true, Properties{MessageExpiryInterval: &zero}))
+	require.True(t, s.applyRetain(topic, []byte("offline"), 1, true, &Properties{MessageExpiryInterval: &zero}))
 	require.Empty(t, s.Retained().Match(topic, s.cfg.Now().UnixNano()))
 }

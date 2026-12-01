@@ -156,9 +156,9 @@ func TestClusterQueueStoreDrainCorruptMsgpRollsBackClaimedPage(t *testing.T) {
 	}
 	require.NoError(t, b.PublishMessage("", queue, &protocol.Message{Body: []byte{0x83}, ContentType: offlineMsgpContentType, DeliveryMode: 2}))
 
-	cancelled, cancel := context.WithCancel(t.Context())
+	canceled, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, err := store.Drain(cancelled, queue, 3)
+	_, err := store.Drain(canceled, queue, 3)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Zero(t, submitter.batches.Load())
 
@@ -184,8 +184,8 @@ func TestClusterQueueMQTTAckDoesNotWriteAnEmptyClaim(t *testing.T) {
 	store := newTestClusterStore(t, 7, clustermqtt.NewMachine(nil), queueStore)
 	claim := claimPersistentTestSession(t, store, "ready-depth")
 	srv := NewServer(Config{PersistentStore: store})
-	sess := readyPersistentTestSession("ready-depth", claim)
-	registerRegularTestSession(srv, sess, "jobs/#", 1)
+	sess := readyPersistentTestSession("ready-depth", &claim)
+	registerRegularTestSession(srv, sess, "jobs/#")
 
 	count, err := srv.route("jobs/one", []byte("one"), 1, Properties{})
 	require.NoError(t, err)

@@ -8,6 +8,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func (t *clusterDepthTracker) reserve(queue string, count, bytes int, force bool) bool {
+	ok, _, _ := t.reserveOrWait(queue, count, bytes, force, nil)
+	return ok
+}
+
 func TestClusterDepthReserveRefusesACrossingBatchWhileConsumersDrain(t *testing.T) {
 	cases := []struct {
 		name            string
@@ -92,21 +97,20 @@ func TestPublishBurstHeldBehindWindowOnlyWhileBatchesAreInFlight(t *testing.T) {
 func TestPublishWindowReserveDepthEndsWithTheConnection(t *testing.T) {
 	conn, _ := newPipeConnWithFrames(t)
 	b := NewClusterBroker(&localClusterMachine{})
+	b.depth.clock = (&depthClock{}).now
+	srv := &Server{Broker: b}
 	require.True(t, b.depth.observePublish("q", depthOf(clusterDepthHWMMessages*2, 1), 100, 1))
 	w := newClusterPublishWindow()
 	w.entries = []*clusterPublishBurst{windowEntry(&protocol.PublisherIdentity{}, "q", 1, 1, 10)}
-	p := &clusterPublishBurst{broker: b, conn: conn, items: make([]clusterPublishItem, 2), wireBytes: 20}
+	p := &clusterPublishBurst{server: srv, broker: b, conn: conn, items: make([]clusterPublishItem, 2), wireBytes: 20}
 	result := make(chan bool, 1)
 	go func() {
 		ok, err := w.reserveDepth(p, "q")
 		require.NoError(t, err)
 		result <- ok
 	}()
-	select {
-	case <-result:
-		t.Fatal("a batch over the mark was admitted while another was in flight")
-	case <-time.After(50 * time.Millisecond):
-	}
+	require.Eventually(t, conn.DepthBackpressure.Load, time.Second, time.Millisecond,
+		"a batch over the mark must wait for room while another is in flight")
 	close(conn.Done)
 	require.False(t, <-result)
 	require.True(t, b.depth.idle(), "a refused batch holds nothing")

@@ -1185,7 +1185,10 @@ func (s *Server) handleBasicGet(conn *protocol.Connection, channelID uint16, pay
 		}
 	}()
 
-	if err := s.serializeGetDeliveryInto(buf, channelID, wireTag, message.Redelivered, message.Exchange, message.RoutingKey, messageCount, message); err != nil {
+	if err := s.serializeGetDeliveryInto(
+		buf, channelID, wireTag, message.Redelivered, message.Exchange,
+		message.RoutingKey, messageCount, message, s.outboundFrameMax(conn),
+	); err != nil {
 		s.Log.Error("Failed to serialize basic.get-ok delivery",
 			zap.Error(err),
 			zap.Uint16("channel_id", channelID))
@@ -1218,7 +1221,16 @@ func (s *Server) handleBasicGet(conn *protocol.Connection, channelID uint16, pay
 // frame + body frames) directly into the provided buffer, avoiding all
 // intermediate *Frame, *BasicDeliverMethod, and *ContentHeader allocations.
 // This is the zero-alloc delivery serializer for hot paths.
-func (s *Server) serializeDeliveryInto(buf *[]byte, channelID uint16, consumerTag string, deliveryTag uint64, redelivered bool, exchange, routingKey string, message *protocol.Message) error {
+func (s *Server) serializeDeliveryInto(
+	buf *[]byte,
+	channelID uint16,
+	consumerTag string,
+	deliveryTag uint64,
+	redelivered bool,
+	exchange, routingKey string,
+	message *protocol.Message,
+	maxFrameSize uint32,
+) error {
 	// --- Method frame (basic.deliver) ---
 	// class(2) + method(2) + consumerTag(1+N) + deliveryTag(8) + redelivered(1) + exchange(1+N) + routingKey(1+N)
 	var payload []byte
@@ -1235,7 +1247,7 @@ func (s *Server) serializeDeliveryInto(buf *[]byte, channelID uint16, consumerTa
 	payload = protocol.AppendShortString(payload, routingKey)
 	*buf = protocol.AppendFrame(*buf, protocol.FrameMethod, channelID, payload)
 
-	return s.appendHeaderAndBodyFrames(buf, channelID, message)
+	return s.appendHeaderAndBodyFrames(buf, channelID, message, maxFrameSize)
 }
 
 // serializeGetDeliveryInto serializes a basic.get-ok (method frame + header
@@ -1243,7 +1255,16 @@ func (s *Server) serializeDeliveryInto(buf *[]byte, channelID uint16, consumerTa
 // intermediate allocations. This is the synchronous-response counterpart to
 // serializeDeliveryInto, using basic.get-ok (60.71) instead of basic.deliver
 // (60.60) and including the message-count field.
-func (s *Server) serializeGetDeliveryInto(buf *[]byte, channelID uint16, deliveryTag uint64, redelivered bool, exchange, routingKey string, messageCount uint32, message *protocol.Message) error {
+func (s *Server) serializeGetDeliveryInto(
+	buf *[]byte,
+	channelID uint16,
+	deliveryTag uint64,
+	redelivered bool,
+	exchange, routingKey string,
+	messageCount uint32,
+	message *protocol.Message,
+	maxFrameSize uint32,
+) error {
 	// --- Method frame (basic.get-ok) ---
 	var payload []byte
 	payload = binary.BigEndian.AppendUint16(payload, 60) // class ID
@@ -1259,7 +1280,7 @@ func (s *Server) serializeGetDeliveryInto(buf *[]byte, channelID uint16, deliver
 	payload = binary.BigEndian.AppendUint32(payload, messageCount)
 	*buf = protocol.AppendFrame(*buf, protocol.FrameMethod, channelID, payload)
 
-	return s.appendHeaderAndBodyFrames(buf, channelID, message)
+	return s.appendHeaderAndBodyFrames(buf, channelID, message, maxFrameSize)
 }
 
 // sendBasicDeliver sends a basic.deliver method frame to a consumer.
@@ -1282,7 +1303,10 @@ func (s *Server) sendBasicDeliver(conn *protocol.Connection, channelID uint16, c
 		scratch := protocol.GetFrameSerializationBuffer()
 		defer protocol.PutFrameSerializationBuffer(scratch)
 		vec := &deliveryVec{scratch: scratch}
-		if err := s.serializeDeliveryIntoVec(vec, channelID, consumerTag, deliveryTag, redelivered, exchange, routingKey, message); err != nil {
+		if err := s.serializeDeliveryIntoVec(
+			vec, channelID, consumerTag, deliveryTag, redelivered, exchange,
+			routingKey, message, s.outboundFrameMax(conn),
+		); err != nil {
 			s.Log.Error("Failed to serialize delivery",
 				zap.Error(err),
 				zap.String("consumer_tag", consumerTag),
@@ -1314,7 +1338,10 @@ func (s *Server) sendBasicDeliver(conn *protocol.Connection, channelID uint16, c
 		}
 	}()
 
-	if err := s.serializeDeliveryInto(buf, channelID, consumerTag, deliveryTag, redelivered, exchange, routingKey, message); err != nil {
+	if err := s.serializeDeliveryInto(
+		buf, channelID, consumerTag, deliveryTag, redelivered, exchange,
+		routingKey, message, s.outboundFrameMax(conn),
+	); err != nil {
 		s.Log.Error("Failed to serialize delivery",
 			zap.Error(err),
 			zap.String("consumer_tag", consumerTag),

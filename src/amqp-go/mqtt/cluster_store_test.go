@@ -1234,8 +1234,8 @@ func BenchmarkClusterStore_OfflineDrain(b *testing.B) {
 		if err != nil || len(msgs) != 16 {
 			b.Fatalf("drain failed: len=%d err=%v", len(msgs), err)
 		}
-		for _, drained := range msgs {
-			if err := store.AckOffline(ctx, "offline-client", 0, drained.DeliveryID); err != nil {
+		for i := range msgs {
+			if err := store.AckOffline(ctx, "offline-client", 0, msgs[i].DeliveryID); err != nil {
 				b.Fatal(err)
 			}
 		}

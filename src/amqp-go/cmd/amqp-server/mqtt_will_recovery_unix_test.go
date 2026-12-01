@@ -39,7 +39,8 @@ func TestMQTTWillProcessChild(t *testing.T) {
 	require.NoError(t, cfg.Validate())
 	node, err := openCluster(cfg, false)
 	require.NoError(t, err)
-	gateway, err := newMQTTGateway(mqtt.Config{Address: cfg.MQTT.Address}, node, server.NewClusterBroker(node))
+	mqttConfig := mqtt.Config{Address: cfg.MQTT.Address}
+	gateway, err := newMQTTGateway(&mqttConfig, node, server.NewClusterBroker(node))
 	require.NoError(t, err)
 	recoverCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	err = gateway.RecoverStoredWills(recoverCtx)
@@ -113,7 +114,7 @@ func TestMQTTWillRecoveredAfterBrokerSIGKILL(t *testing.T) {
 	executable, err := os.Executable()
 	require.NoError(t, err)
 
-	start := func() (*exec.Cmd, func()) {
+	start := func() func() {
 		t.Helper()
 		cmd := exec.Command(executable, "-test.run=^TestMQTTWillProcessChild$")
 		cmd.Env = append(os.Environ(), mqttWillProcessConfig+"="+settings)
@@ -145,15 +146,15 @@ func TestMQTTWillRecoveredAfterBrokerSIGKILL(t *testing.T) {
 			require.Equal(t, syscall.SIGKILL, status.Signal())
 		}
 		t.Cleanup(crash)
-		return cmd, crash
+		return crash
 	}
 
-	_, crash := start()
+	crash := start()
 	crashedClient := connectProcessMQTT(t, cfg.MQTT.Address, "process-crash-client", true)
 	crash() // No MQTT or broker cleanup hooks run.
 	_, _ = crashedClient.read(t, 100*time.Millisecond)
 
-	_, crash = start()
+	crash = start()
 	observer := connectProcessMQTT(t, cfg.MQTT.Address, "will-observer", false)
 	require.NoError(t, mqtt.WritePacket(observer.conn, &mqtt.SubscribePacket{
 		PacketID: 1, Subscriptions: []mqtt.Subscription{{TopicFilter: "status/process-crash", QoS: 1}},
@@ -181,7 +182,7 @@ func TestMQTTWillRecoveredAfterBrokerSIGKILL(t *testing.T) {
 	require.True(t, ok)
 	crash()
 
-	_, crash = start()
+	crash = start()
 	secondObserver := connectProcessMQTT(t, cfg.MQTT.Address, "second-observer", false)
 	require.NoError(t, mqtt.WritePacket(secondObserver.conn, &mqtt.SubscribePacket{
 		PacketID: 3, Subscriptions: []mqtt.Subscription{{TopicFilter: "status/process-crash", QoS: 1}},

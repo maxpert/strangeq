@@ -520,7 +520,7 @@ func (m *Machine) applyClaimSessionLocked(c *ClaimSessionCmd) (bool, Reply, Chan
 	}
 
 	var (
-		newEpoch            uint64 = 1
+		newEpoch            uint64
 		queueGeneration     uint64
 		prevQueueGeneration uint64
 		prevOwner           uint64
@@ -896,7 +896,8 @@ func (m *Machine) applyReleaseQoS2InboundLocked(q *QoS2InboundCmd) (bool, Reply,
 }
 
 func (m *Machine) applyRecordQoS2OutgoingLocked(q *QoS2OutgoingCmd) (bool, Reply, ChangeEvent, error) {
-	if q == nil || q.ClientID == "" || q.Record.PacketID == 0 || q.Record.Sequence == 0 || q.Record.Stage != QoS2OutgoingUnsent || q.Record.SharedFilter == "" || len(q.Record.Publish) == 0 {
+	if q == nil || q.ClientID == "" || q.Record.PacketID == 0 || q.Record.Sequence == 0 ||
+		q.Record.Stage != QoS2OutgoingUnsent || q.Record.SharedFilter == "" || len(q.Record.Publish) == 0 {
 		return false, Reply{}, ChangeEvent{}, fmt.Errorf("%w: invalid record QoS 2 outgoing command", ErrInvalidCommand)
 	}
 	existing := m.sessions[q.ClientID]
@@ -927,7 +928,8 @@ func (m *Machine) applyRecordQoS2OutgoingLocked(q *QoS2OutgoingCmd) (bool, Reply
 }
 
 func (m *Machine) applyAdvanceQoS2OutgoingLocked(q *QoS2OutgoingCmd) (bool, Reply, ChangeEvent, error) {
-	if q == nil || q.ClientID == "" || q.PacketID == 0 || (q.Stage != QoS2OutgoingPublish && q.Stage != QoS2OutgoingPubRel) {
+	if q == nil || q.ClientID == "" || q.PacketID == 0 ||
+		(q.Stage != QoS2OutgoingPublish && q.Stage != QoS2OutgoingPubRel) {
 		return false, Reply{}, ChangeEvent{}, fmt.Errorf("%w: invalid advance QoS 2 outgoing command", ErrInvalidCommand)
 	}
 	existing := m.sessions[q.ClientID]
@@ -941,7 +943,9 @@ func (m *Machine) applyAdvanceQoS2OutgoingLocked(q *QoS2OutgoingCmd) (bool, Repl
 	if !ok || record.Stage == q.Stage {
 		return false, Reply{SessionEpoch: existing.Epoch}, ChangeEvent{}, nil
 	}
-	if (record.Stage == QoS2OutgoingUnsent && q.Stage != QoS2OutgoingPublish) || (record.Stage == QoS2OutgoingPublish && q.Stage != QoS2OutgoingPubRel) || record.Stage == QoS2OutgoingPubRel {
+	if (record.Stage == QoS2OutgoingUnsent && q.Stage != QoS2OutgoingPublish) ||
+		(record.Stage == QoS2OutgoingPublish && q.Stage != QoS2OutgoingPubRel) ||
+		record.Stage == QoS2OutgoingPubRel {
 		return false, Reply{}, ChangeEvent{}, fmt.Errorf("%w: invalid outgoing QoS 2 stage transition", ErrInvalidCommand)
 	}
 	record.Stage = q.Stage

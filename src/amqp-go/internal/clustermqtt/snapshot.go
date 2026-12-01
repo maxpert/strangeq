@@ -94,7 +94,8 @@ func captureSnapshotLocked(epoch uint64, sessionMap map[string]*SessionRecord, r
 // encodeSnapshot orders the captured state and serializes it outside the
 // machine lock. Equal states produce byte-identical snapshots on every replica.
 func encodeSnapshot(w *snapshotWire) ([]byte, error) {
-	for _, session := range w.Sessions {
+	for i := range w.Sessions {
+		session := &w.Sessions[i]
 		slices.SortFunc(session.Subscriptions, func(a, b subscriptionWire) int { return cmp.Compare(a.Filter, b.Filter) })
 		slices.Sort(session.QoS2InboundPIDs)
 		slices.SortFunc(session.QoS2Outgoing, func(a, b qos2OutgoingWire) int { return cmp.Compare(a.PacketID, b.PacketID) })
@@ -178,13 +179,21 @@ func decodeSnapshot(data []byte, limits Limits) (*SnapshotView, error) {
 		outgoing := make(map[uint16]QoS2OutgoingRecord, len(sw.QoS2Outgoing))
 		for _, recordWire := range sw.QoS2Outgoing {
 			record := qos2OutgoingFromWire(recordWire)
-			if record.PacketID == 0 || record.Sequence == 0 || (record.Stage != QoS2OutgoingUnsent && record.Stage != QoS2OutgoingPublish && record.Stage != QoS2OutgoingPubRel) || record.SharedFilter == "" || len(record.Publish) == 0 {
+			if record.PacketID == 0 || record.Sequence == 0 ||
+				(record.Stage != QoS2OutgoingUnsent && record.Stage != QoS2OutgoingPublish &&
+					record.Stage != QoS2OutgoingPubRel) ||
+				record.SharedFilter == "" || len(record.Publish) == 0 {
 				return nil, fmt.Errorf("clustermqtt: snapshot session %q has invalid outgoing QoS 2 record", sw.ClientID)
 			}
 			outgoing[record.PacketID] = record
 			outgoingBytes += qos2OutgoingRecordBytes(record)
 			if outgoingBytes > limits.MaxQoS2OutgoingBytes {
-				return nil, fmt.Errorf("%w: snapshot outgoing QoS 2 bytes %d exceeds limit %d", ErrMaxQoS2OutgoingBytesExceeded, outgoingBytes, limits.MaxQoS2OutgoingBytes)
+				return nil, fmt.Errorf(
+					"%w: snapshot outgoing QoS 2 bytes %d exceeds limit %d",
+					ErrMaxQoS2OutgoingBytesExceeded,
+					outgoingBytes,
+					limits.MaxQoS2OutgoingBytes,
+				)
 			}
 		}
 

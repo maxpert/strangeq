@@ -56,6 +56,14 @@ type clusterDepthEntry struct {
 	failedAt             time.Time
 	refreshing           bool
 	failed               bool
+	changed              chan struct{}
+}
+
+func (e *clusterDepthEntry) notify() {
+	if e.changed != nil {
+		close(e.changed)
+		e.changed = nil
+	}
 }
 
 // setDeadLettering records an observed pending count. The count falling since
@@ -147,6 +155,7 @@ func (t *clusterDepthTracker) observePublish(queue string, depth clusterqueue.Qu
 		if e != nil {
 			e.ready, e.deadLettering, e.deadLetterCheck, e.deadLetterCheckAt = 0, 0, 0, now
 			e.updated, e.progressAt, e.deadLetterProgressAt, e.failed = now, now, now, false
+			e.notify()
 		}
 		return false
 	}
@@ -172,6 +181,7 @@ func (t *clusterDepthTracker) observePublish(queue string, depth clusterqueue.Qu
 	if !e.deadLetterOver() {
 		e.deadLetterProgressAt = now
 	}
+	e.notify()
 	return e.consumers > 0 && e.refusing(now) && now.Sub(e.failedAt) >= clusterDepthStall
 }
 
@@ -184,6 +194,7 @@ func (t *clusterDepthTracker) observeAssignmentDrain(queue string, depth cluster
 	if e := t.queues[queue]; e != nil {
 		e.setDeadLettering(depth.DeadLettering, now)
 		e.ready, e.updated, e.progressAt = depth.Ready, now, now
+		e.notify()
 	}
 	t.mu.Unlock()
 }
@@ -200,43 +211,42 @@ func (t *clusterDepthTracker) observeDrain(queue string, ready uint64) {
 		if e.deadLettering == 0 {
 			e.updated = now
 		}
+		e.notify()
 	}
 	t.mu.Unlock()
 }
 
-// reserve adds a batch of count messages totalling bytes to queue's in-flight
-// total and reports whether it fits. A batch that would carry the estimate plus
-// everything in flight to a mark is refused while consumers drain the queue, so
-// a window never pushes the depth over the mark. A forced batch is always taken:
-// a connection with nothing in flight must be able to publish, and one with a
-// consumer is never held. The queue's stall and failure rules open it as they
-// open the reader gate.
-func (t *clusterDepthTracker) reserve(queue string, count, bytes int, force bool) bool {
+// reserveOrWait reserves a batch against the queue depth estimate and
+// outstanding reservations. A forced batch lets a consuming connection keep
+// reading its acknowledgments. On refusal, it subscribes under the same lock
+// unless describe is nil. The retry deadline covers stale estimates and
+// stalled consumers. Local drain and reservation releases wake it directly.
+func (t *clusterDepthTracker) reserveOrWait(queue string, count, bytes int, force bool,
+	describe func(context.Context, string) (clusterqueue.QueueInfo, error),
+) (reserved bool, changed <-chan struct{}, retryAfter time.Duration) {
 	now := t.now()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	f := t.inflight[queue]
 	if e := t.queues[queue]; !force && e != nil && !e.failed && e.consumers > 0 {
-		readyLive, deadLetterLive := e.readyLive(now), e.deadLetterLive(now)
-		if readyLive {
-			ready := e.ready + uint64(count)
-			size := float64(e.ready)*e.bodyBytes + float64(bytes)
-			if f != nil {
-				ready += uint64(f.messages)
-				size += float64(f.bytes)
+		if retry := e.reservationDeadline(now, count, bytes, f); !retry.IsZero() {
+			if describe == nil {
+				return false, nil, 0
 			}
-			if ready >= clusterDepthHWMMessages || size >= clusterDepthHWMBytes {
-				return false
+			if !e.refreshing {
+				refresh := e.updated.Add(e.staleInterval())
+				switch {
+				case !now.Before(refresh):
+					e.refreshing = true
+					go t.describe(queue, e, describe)
+				case refresh.Before(retry):
+					retry = refresh
+				}
 			}
-		}
-		if deadLetterLive && e.deadLetterOver() {
-			return false
-		}
-		if readyLive {
-			e.progressAt = now
-		}
-		if deadLetterLive {
-			e.deadLetterProgressAt = now
+			if e.changed == nil {
+				e.changed = make(chan struct{})
+			}
+			return false, e.changed, retry.Sub(now)
 		}
 	}
 	if f == nil {
@@ -248,7 +258,38 @@ func (t *clusterDepthTracker) reserve(queue string, count, bytes int, force bool
 	}
 	f.messages += count
 	f.bytes += bytes
-	return true
+	return true, nil, 0
+}
+
+// reservationDeadline is the earliest time a blocked depth estimate may
+// become stale without further consumer progress. Zero means the burst fits.
+func (e *clusterDepthEntry) reservationDeadline(now time.Time, count, bytes int, flight *clusterDepthFlight) time.Time {
+	var retry time.Time
+	if e.readyLive(now) {
+		ready := e.ready + nonNegativeUint64(count)
+		size := float64(e.ready)*e.bodyBytes + float64(bytes)
+		if flight != nil {
+			ready += nonNegativeUint64(flight.messages)
+			size += float64(flight.bytes)
+		}
+		if ready >= clusterDepthHWMMessages || size >= clusterDepthHWMBytes {
+			retry = e.progressAt.Add(clusterDepthStall)
+		}
+	}
+	if e.deadLetterLive(now) && e.deadLetterOver() {
+		deadline := e.deadLetterProgressAt.Add(clusterDepthStall)
+		if retry.IsZero() || deadline.Before(retry) {
+			retry = deadline
+		}
+	}
+	return retry
+}
+
+func nonNegativeUint64(value int) uint64 {
+	if value <= 0 {
+		return 0
+	}
+	return uint64(value)
 }
 
 // unreserve takes a settled or abandoned batch out of queue's in-flight total.
@@ -260,12 +301,18 @@ func (t *clusterDepthTracker) unreserve(queue string, count, bytes int) {
 		if f.messages <= 0 {
 			delete(t.inflight, queue)
 		}
+		if e := t.queues[queue]; e != nil {
+			e.notify()
+		}
 	}
 	t.mu.Unlock()
 }
 
 func (t *clusterDepthTracker) forget(queue string) {
 	t.mu.Lock()
+	if e := t.queues[queue]; e != nil {
+		e.notify()
+	}
 	delete(t.queues, queue)
 	t.mu.Unlock()
 }
@@ -279,20 +326,25 @@ func (t *clusterDepthTracker) hold(queue string, describe func(context.Context, 
 	if e == nil || e.failed || e.consumers == 0 || !e.holding(now) {
 		return false
 	}
-	stale := clusterDepthStale
-	if e.deadLettering != 0 {
-		stale = clusterDepthDeadLetterStale
-	}
-	if now.Sub(e.updated) >= stale && !e.refreshing {
+	if now.Sub(e.updated) >= e.staleInterval() && !e.refreshing {
 		e.refreshing = true
-		go t.describe(queue, describe)
+		go t.describe(queue, e, describe)
 	}
 	return true
 }
 
+func (e *clusterDepthEntry) staleInterval() time.Duration {
+	if e.deadLettering != 0 {
+		return clusterDepthDeadLetterStale
+	}
+	return clusterDepthStale
+}
+
 // describe is the single flight that refreshes a stale estimate. Its failure
 // opens every gate on the queue.
-func (t *clusterDepthTracker) describe(queue string, describe func(context.Context, string) (clusterqueue.QueueInfo, error)) {
+func (t *clusterDepthTracker) describe(queue string, entry *clusterDepthEntry,
+	describe func(context.Context, string) (clusterqueue.QueueInfo, error),
+) {
 	ctx, cancel := clusterContext()
 	info, err := describe(ctx, queue)
 	cancel()
@@ -300,9 +352,10 @@ func (t *clusterDepthTracker) describe(queue string, describe func(context.Conte
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	e := t.queues[queue]
-	if e == nil {
+	if e != entry {
 		return
 	}
+	defer e.notify()
 	e.refreshing = false
 	if err != nil {
 		e.failed, e.failedAt = true, now

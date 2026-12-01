@@ -16,7 +16,7 @@ func TestMQTTGatewayResumeOnAnotherPeerCancelsDelayedWill(t *testing.T) {
 	const willTopic = "status/delayed-will-cross-peer"
 	watcher, watcherReader, ack := mqttDialAndConnect(t, gateways[1].Addr().String(), "delayed-will-watch", "", "")
 	t.Cleanup(func() { _ = watcher.Close() })
-	require.Equal(t, byte(mqtt.ConnAckAccepted), ack.ReasonCode)
+	require.Equal(t, mqtt.ConnAckAccepted, ack.ReasonCode)
 	require.NoError(t, mqtt.WritePacket(watcher, &mqtt.SubscribePacket{
 		PacketID: 1, Subscriptions: []mqtt.Subscription{{TopicFilter: willTopic, QoS: 1}},
 	}, mqtt.ProtocolMQTT50))
@@ -47,7 +47,7 @@ func TestMQTTGatewayResumeOnAnotherPeerCancelsDelayedWill(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, conn.SetReadDeadline(time.Time{}))
 		ack := reply.(*mqtt.ConnAckPacket)
-		require.Equal(t, byte(mqtt.ConnAckAccepted), ack.ReasonCode)
+		require.Equal(t, mqtt.ConnAckAccepted, ack.ReasonCode)
 		return conn, ack
 	}
 

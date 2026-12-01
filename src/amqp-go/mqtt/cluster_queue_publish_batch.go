@@ -83,7 +83,13 @@ func (q *clusterQueuePublishQueue) stage(req *clusterQueuePublishRequest) {
 
 // submitPublish admits the request in queue order. Its result becomes
 // available only after the worker learns the durable outcome.
-func (s *ClusterQueueStore) submitPublish(ctx context.Context, queue string, message *protocol.Message, onCommit func(), pipeline bool) (<-chan error, error) {
+func (s *ClusterQueueStore) submitPublish(
+	ctx context.Context,
+	queue string,
+	message *protocol.Message,
+	onCommit func(),
+	pipeline bool,
+) (<-chan error, error) {
 	req := &clusterQueuePublishRequest{
 		message:  message,
 		bytes:    len(message.Body),

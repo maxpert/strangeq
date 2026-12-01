@@ -32,7 +32,11 @@ import (
 	"go.uber.org/zap"
 )
 
-const banner = `
+const (
+	httpScheme  = "http://"
+	httpsScheme = "https://"
+
+	banner = `
     ___   __  ______  ____        ______      
    /   | /  |/  / __ \/ __ \      / ____/___   
   / /| |/ /|_/ / / / / /_/ /_____/ / __/ __ \  
@@ -42,6 +46,7 @@ const banner = `
 AMQP 0.9.1 Server - High Performance Message Broker
 Version: %s
 `
+)
 
 // Build identity. These are variables, not constants, so -X can stamp them:
 //
@@ -369,7 +374,7 @@ func main() {
 			}
 		}()
 
-		base := "http://" + telemetryServer.Addr().String()
+		base := httpScheme + telemetryServer.Addr().String()
 		fmt.Printf("Telemetry server listening on %s\n", base)
 		fmt.Printf("  Prometheus metrics: %s/metrics\n", base)
 		fmt.Printf("  Health check: %s/health\n", base)
@@ -410,12 +415,13 @@ func main() {
 		if raftAuth != nil {
 			mqttAuth = raftAuth
 		}
-		mqttServer, err = newMQTTGateway(mqtt.Config{
+		mqttConfig := mqtt.Config{
 			Address:       cfg.MQTT.Address,
 			TLSConfig:     mqttTLS,
 			MaxPacketSize: cfg.MQTT.MaxPacketSize,
 			Authenticator: mqttAuth,
-		}, clusterNode, clusterBroker)
+		}
+		mqttServer, err = newMQTTGateway(&mqttConfig, clusterNode, clusterBroker)
 		if err != nil {
 			log.Fatalf("mqtt: initialize persistent gateway: %v", err)
 		}
@@ -460,11 +466,11 @@ func main() {
 				if mqttHTTPServer == nil {
 					return
 				}
-				httpScheme := "http://"
+				wsScheme := httpScheme
 				if cfg.MQTT.TLSEnabled {
-					httpScheme = "https://"
+					wsScheme = httpsScheme
 				}
-				wsBase := httpScheme + mqttHTTPServer.Addr().String()
+				wsBase := wsScheme + mqttHTTPServer.Addr().String()
 				fmt.Printf("MQTT WS/HTTP data plane listening on %s\n", wsBase)
 				fmt.Printf("  WebSocket: %s/mqtt (alias: /ws)\n", wsBase)
 				fmt.Printf("  Publish:   %s/publish\n", wsBase)
@@ -536,9 +542,9 @@ func main() {
 		// Attach it so Server.Shutdown stops the control plane before storage
 		// closes.
 		amqpServer.SetManagement(mgmtServer)
-		scheme := "http://"
+		scheme := httpScheme
 		if cfg.Management.TLS.Enabled {
-			scheme = "https://"
+			scheme = httpsScheme
 		}
 		base := scheme + mgmtServer.Addr().String()
 		fmt.Printf("Management API listening on %s\n", base)

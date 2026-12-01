@@ -649,7 +649,7 @@ func pushWireExclusive(t *testing.T, env *pushEnv) {
 	require.NoError(t, err, "the first exclusive consumer acquires the queue lock")
 
 	// Resource-locked closes only the contender's channel. The owner keeps its
-	// delivery and cancelling it releases the replicated session lock.
+	// delivery and canceling it releases the replicated session lock.
 	contender, err := conn.Channel()
 	require.NoError(t, err)
 	_, err = contender.Consume(queue, "contender", false, false, false, false, nil)
@@ -669,5 +669,5 @@ func pushWireExclusive(t *testing.T, env *pushEnv) {
 	after, err := conn.Channel()
 	require.NoError(t, err)
 	_, err = after.Consume(queue, "after-exclusive", false, false, false, false, nil)
-	require.NoError(t, err, "cancelling the exclusive consumer releases the queue lock")
+	require.NoError(t, err, "canceling the exclusive consumer releases the queue lock")
 }

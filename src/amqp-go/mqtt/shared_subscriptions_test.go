@@ -68,7 +68,7 @@ func TestServer_SharedAndRegularCopiesShareReceiveMaximum(t *testing.T) {
 		ClientID: "one-slot-overlap", CleanStart: true,
 		Properties: mqtt.Properties{ReceiveMaximum: &receiveMaximum},
 	})
-	require.Equal(t, byte(mqtt.ConnAckAccepted), sub.mustRecv(time.Second).(*mqtt.ConnAckPacket).ReasonCode)
+	require.Equal(t, mqtt.ConnAckAccepted, sub.mustRecv(time.Second).(*mqtt.ConnAckPacket).ReasonCode)
 	sub.send(&mqtt.SubscribePacket{
 		PacketID: 1,
 		Subscriptions: []mqtt.Subscription{
@@ -122,7 +122,7 @@ func TestServer_ReceiveWindowDiscardsExpiredOrdinaryDelivery(t *testing.T) {
 		ClientID: "expiring-window", CleanStart: true,
 		Properties: mqtt.Properties{ReceiveMaximum: &maximum},
 	})
-	require.Equal(t, byte(mqtt.ConnAckAccepted), sub.mustRecv(time.Second).(*mqtt.ConnAckPacket).ReasonCode)
+	require.Equal(t, mqtt.ConnAckAccepted, sub.mustRecv(time.Second).(*mqtt.ConnAckPacket).ReasonCode)
 	sub.send(&mqtt.SubscribePacket{PacketID: 1, Subscriptions: []mqtt.Subscription{{TopicFilter: "jobs/#", QoS: 1}}})
 	require.Equal(t, []byte{1}, sub.mustRecv(time.Second).(*mqtt.SubAckPacket).ReasonCodes)
 

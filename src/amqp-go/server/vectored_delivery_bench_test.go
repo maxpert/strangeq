@@ -45,7 +45,7 @@ func BenchmarkDelivery64KB_Contiguous(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		buf := protocol.GetBufferForSize(deliveryOverheadEstimate + len(d.Message.Body))
-		_ = srv.serializeDeliveryInto(buf, 1, "c", d.DeliveryTag, false, d.Exchange, d.RoutingKey, d.Message)
+		_ = srv.serializeDeliveryInto(buf, 1, "c", d.DeliveryTag, false, d.Exchange, d.RoutingKey, d.Message, uint32(srv.Config.Server.MaxFrameSize))
 		conn.WriteMutex.Lock()
 		_, _ = conn.Conn.Write(*buf)
 		conn.WriteMutex.Unlock()
@@ -70,7 +70,7 @@ func BenchmarkDelivery64KB_ContiguousBatch3(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		buf := make([]byte, 0, est) // the unpooled make() the diagnosis flagged
 		for _, d := range deliveries {
-			_ = srv.serializeDeliveryInto(&buf, 1, "c", d.DeliveryTag, false, d.Exchange, d.RoutingKey, d.Message)
+			_ = srv.serializeDeliveryInto(&buf, 1, "c", d.DeliveryTag, false, d.Exchange, d.RoutingKey, d.Message, uint32(srv.Config.Server.MaxFrameSize))
 		}
 		conn.WriteMutex.Lock()
 		_, _ = conn.Conn.Write(buf)

@@ -156,7 +156,7 @@ func ValidateRaftProtocolBounds(current, minimum, maximum uint8) error {
 // bounds and verifies that the running protocol is inside them. Zero on both
 // bounds keeps the historical strict-current behavior; a single zero makes
 // that side default to the current version.
-func NormalizeProtocolVersionBounds(current, minimum, maximum uint8) (uint8, uint8, error) {
+func NormalizeProtocolVersionBounds(current, minimum, maximum uint8) (minVersion, maxVersion uint8, err error) {
 	if minimum == 0 && maximum == 0 {
 		minimum, maximum = current, current
 	} else {

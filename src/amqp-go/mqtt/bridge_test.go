@@ -85,7 +85,7 @@ func (b *bridgeTestBroker) BindQueue(string, string, string, map[string]interfac
 	return nil
 }
 func (b *bridgeTestBroker) PublishMessage(string, string, *protocol.Message) error { return nil }
-func (b *bridgeTestBroker) RegisterConsumer(_ string, id string, consumer *protocol.Consumer) error {
+func (b *bridgeTestBroker) RegisterConsumer(_, id string, consumer *protocol.Consumer) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.consumers == nil {

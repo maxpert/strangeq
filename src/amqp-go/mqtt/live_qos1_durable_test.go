@@ -12,7 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func readyPersistentTestSession(clientID string, claim ClaimSessionResult) *clientSession {
+func readyPersistentTestSession(clientID string, claim *ClaimSessionResult) *clientSession {
 	ready := make(chan struct{})
 	close(ready)
 	return &clientSession{
@@ -44,10 +44,10 @@ func claimPersistentTestSession(t *testing.T, store *ClusterSessionStore, client
 	return claim
 }
 
-func registerRegularTestSession(server *Server, sess *clientSession, filter string, qos byte) {
+func registerRegularTestSession(server *Server, sess *clientSession, filter string) {
 	server.clients[sess.clientID] = sess
-	sess.subscriptions[filter] = qos
-	server.trie.Subscribe(sess.clientID, filter, qos)
+	sess.subscriptions[filter] = 1
+	server.trie.Subscribe(sess.clientID, filter, 1)
 }
 
 func TestLivePersistentRegularQoS1SurvivesUnacknowledgedRestart(t *testing.T) {
@@ -57,8 +57,8 @@ func TestLivePersistentRegularQoS1SurvivesUnacknowledgedRestart(t *testing.T) {
 	claim := claimPersistentTestSession(t, store, "durable-live")
 
 	server := NewServer(Config{PersistentStore: store})
-	sess := readyPersistentTestSession("durable-live", claim)
-	registerRegularTestSession(server, sess, "jobs/#", 1)
+	sess := readyPersistentTestSession("durable-live", &claim)
+	registerRegularTestSession(server, sess, "jobs/#")
 
 	const count = 8
 	reservations := make([]offlineDelivery, 0, count)
@@ -88,7 +88,7 @@ func TestLivePersistentRegularQoS1SurvivesUnacknowledgedRestart(t *testing.T) {
 
 	resumedClaim := claimPersistentTestSession(t, store, "durable-live")
 	resumedServer := NewServer(Config{PersistentStore: store})
-	resumed := readyPersistentTestSession("durable-live", resumedClaim)
+	resumed := readyPersistentTestSession("durable-live", &resumedClaim)
 	require.True(t, resumedServer.refillOffline(resumed))
 	for i := 0; i < count; i++ {
 		replayed := <-resumed.outbox
@@ -111,8 +111,8 @@ func TestLiveQoS1RegistersDurableReservationBeforeFastPubAck(t *testing.T) {
 	store := newTestClusterStore(t, 7, machine, offline)
 	claim := claimPersistentTestSession(t, store, "fast-ack")
 	server := NewServer(Config{PersistentStore: store})
-	sess := readyPersistentTestSession("fast-ack", claim)
-	registerRegularTestSession(server, sess, "jobs/#", 1)
+	sess := readyPersistentTestSession("fast-ack", &claim)
+	registerRegularTestSession(server, sess, "jobs/#")
 
 	result := make(chan error, 1)
 	go func() {
@@ -128,15 +128,34 @@ func TestLiveQoS1RegistersDurableReservationBeforeFastPubAck(t *testing.T) {
 	offline.mu.Unlock()
 }
 
+func TestOfflineAckWakeWithoutSettlementsDoesNotRefill(t *testing.T) {
+	offline := newMemOfflineStore()
+	store := newTestClusterStore(t, 7, clustermqtt.NewMachine(nil), offline)
+	claim := claimPersistentTestSession(t, store, "redundant-ack-wake")
+	server := NewServer(Config{PersistentStore: store})
+	sess := readyPersistentTestSession("redundant-ack-wake", &claim)
+	sess.offlineMore = true
+	require.NoError(t, store.EnqueueOffline(t.Context(), sess.clientID, sess.queueGeneration, OfflineMessage{
+		Topic: "jobs/one", Payload: []byte("new"), QoS: 1,
+	}))
+
+	require.True(t, server.advanceOffline(sess, false))
+	require.Empty(t, sess.outbox)
+
+	require.True(t, server.advanceOffline(sess, true))
+	require.Len(t, sess.outbox, 1)
+	require.Equal(t, []byte("new"), (<-sess.outbox).Payload)
+}
+
 func TestLivePersistentQoS1HonorsBoundedReceiveWindow(t *testing.T) {
 	machine := clustermqtt.NewMachine(nil)
 	offline := newMemOfflineStore()
 	store := newTestClusterStore(t, 7, machine, offline)
 	claim := claimPersistentTestSession(t, store, "bounded-window")
 	server := NewServer(Config{PersistentStore: store})
-	sess := readyPersistentTestSession("bounded-window", claim)
+	sess := readyPersistentTestSession("bounded-window", &claim)
 	sess.receiveMaximum = 3
-	registerRegularTestSession(server, sess, "jobs/#", 1)
+	registerRegularTestSession(server, sess, "jobs/#")
 
 	for i := 0; i < 8; i++ {
 		delivered, err := server.route("jobs/one", []byte(fmt.Sprintf("message-%d", i)), 1, Properties{})
@@ -159,7 +178,7 @@ func TestDurableQoS1WrapCollisionWaitsForPacketIDSettlement(t *testing.T) {
 	store := newTestClusterStore(t, 7, clustermqtt.NewMachine(nil), offline)
 	claim := claimPersistentTestSession(t, store, "wrapped-packet-id")
 	server := NewServer(Config{PersistentStore: store})
-	sess := readyPersistentTestSession("wrapped-packet-id", claim)
+	sess := readyPersistentTestSession("wrapped-packet-id", &claim)
 	sess.receiveMaximum = 2
 
 	for _, msg := range []OfflineMessage{
@@ -194,7 +213,7 @@ func TestDurableQoS1IdentityWaitsForRestoredQoS2PacketID(t *testing.T) {
 	store := newTestClusterStore(t, 7, clustermqtt.NewMachine(nil), offline)
 	claim := claimPersistentTestSession(t, store, "qos2-packet-id")
 	server := NewServer(Config{PersistentStore: store})
-	sess := readyPersistentTestSession("qos2-packet-id", claim)
+	sess := readyPersistentTestSession("qos2-packet-id", &claim)
 	sess.inflightQoS2[7] = struct{}{}
 	require.NoError(t, store.EnqueueOffline(t.Context(), sess.clientID, sess.queueGeneration, OfflineMessage{
 		QueueMessageID: 7, Topic: "jobs/one", Payload: []byte("blocked"), QoS: 1,
@@ -217,7 +236,7 @@ func TestOfflineRefillWaitsForOlderDeliveriesToReleaseCredit(t *testing.T) {
 	store := newTestClusterStore(t, 7, clustermqtt.NewMachine(nil), offline)
 	claim := claimPersistentTestSession(t, store, "occupied-receive-credit")
 	server := NewServer(Config{PersistentStore: store, MaxPacketSize: 64 << 10})
-	sess := readyPersistentTestSession("occupied-receive-credit", claim)
+	sess := readyPersistentTestSession("occupied-receive-credit", &claim)
 	sess.receiveMaximum = 4
 	for id := uint16(100); id < 104; id++ {
 		sess.qos2Sent[id] = struct{}{}
@@ -244,7 +263,7 @@ func TestDurableQoS1CollisionRefillsAfterDirectQoS1Ack(t *testing.T) {
 	store := newTestClusterStore(t, 7, clustermqtt.NewMachine(nil), offline)
 	claim := claimPersistentTestSession(t, store, "direct-packet-id")
 	server := NewServer(Config{PersistentStore: store})
-	sess := readyPersistentTestSession("direct-packet-id", claim)
+	sess := readyPersistentTestSession("direct-packet-id", &claim)
 	// Retained and other non-queue QoS 1 deliveries share the packet ID space.
 	sess.inflightQoS1[11] = struct{}{}
 	require.NoError(t, store.EnqueueOffline(t.Context(), sess.clientID, sess.queueGeneration, OfflineMessage{
@@ -267,6 +286,7 @@ type gatedEnqueueStore struct {
 	release chan struct{}
 }
 
+//nolint:gocritic // Test double must implement the value-based OfflineQueueStore contract.
 func (g *gatedEnqueueStore) Enqueue(ctx context.Context, queue string, msg OfflineMessage, ttl time.Duration) error {
 	g.entered <- struct{}{}
 	select {
@@ -285,8 +305,8 @@ func TestConcurrentLiveQoS1EnqueuesAreNotSerializedByDeliveryLock(t *testing.T) 
 	store := newTestClusterStore(t, 7, machine, offline)
 	claim := claimPersistentTestSession(t, store, "concurrent-enqueue")
 	server := NewServer(Config{PersistentStore: store})
-	sess := readyPersistentTestSession("concurrent-enqueue", claim)
-	registerRegularTestSession(server, sess, "jobs/#", 1)
+	sess := readyPersistentTestSession("concurrent-enqueue", &claim)
+	registerRegularTestSession(server, sess, "jobs/#")
 
 	results := make(chan error, 2)
 	for i := 0; i < 2; i++ {
@@ -323,8 +343,8 @@ func TestPeerLiveQoS1ReturnsDurableFailureButSharedDeliveryStaysDirect(t *testin
 	t.Run("regular", func(t *testing.T) {
 		claim := claimPersistentTestSession(t, store, "regular")
 		server := NewServer(Config{PersistentStore: store})
-		sess := readyPersistentTestSession("regular", claim)
-		registerRegularTestSession(server, sess, "jobs/#", 1)
+		sess := readyPersistentTestSession("regular", &claim)
+		registerRegularTestSession(server, sess, "jobs/#")
 		wire, _, err := EncodePeerPublish("jobs/one", []byte("payload"), 1, Properties{}, nil)
 		require.NoError(t, err)
 		_, err = server.ReceivePeerPublish(t.Context(), wire)
@@ -335,8 +355,8 @@ func TestPeerLiveQoS1ReturnsDurableFailureButSharedDeliveryStaysDirect(t *testin
 	t.Run("shared", func(t *testing.T) {
 		claim := claimPersistentTestSession(t, store, "shared")
 		server := NewServer(Config{PersistentStore: store})
-		sess := readyPersistentTestSession("shared", claim)
-		registerRegularTestSession(server, sess, "$share/workers/jobs/#", 1)
+		sess := readyPersistentTestSession("shared", &claim)
+		registerRegularTestSession(server, sess, "$share/workers/jobs/#")
 		target := SharedTarget{ClientID: "shared", Filter: "$share/workers/jobs/#", QoS: 1}
 		wire, _, err := EncodePeerPublish("jobs/one", []byte("payload"), 1, Properties{}, []SharedTarget{target})
 		require.NoError(t, err)
@@ -388,8 +408,8 @@ func TestDurableQoS1AcksBatchWhileSettlementIsInFlight(t *testing.T) {
 	store := newTestClusterStore(t, 7, clustermqtt.NewMachine(nil), offline)
 	claim := claimPersistentTestSession(t, store, "batched-ack")
 	srv := NewServer(Config{PersistentStore: store})
-	sess := readyPersistentTestSession("batched-ack", claim)
-	registerRegularTestSession(srv, sess, "jobs/#", 1)
+	sess := readyPersistentTestSession("batched-ack", &claim)
+	registerRegularTestSession(srv, sess, "jobs/#")
 	var ids []uint16
 	for range 3 {
 		_, err := srv.route("jobs/batched", []byte("ack"), 1, Properties{})
@@ -454,8 +474,8 @@ func TestLiveQoS1RefillDeliversEnqueueDuringClaim(t *testing.T) {
 	store := newTestClusterStore(t, 7, clustermqtt.NewMachine(nil), offline)
 	claim := claimPersistentTestSession(t, store, "refill-during-claim")
 	srv := NewServer(Config{PersistentStore: store})
-	sess := readyPersistentTestSession("refill-during-claim", claim)
-	registerRegularTestSession(srv, sess, "jobs/#", 1)
+	sess := readyPersistentTestSession("refill-during-claim", &claim)
+	registerRegularTestSession(srv, sess, "jobs/#")
 
 	for _, payload := range []string{"first", "second"} {
 		result := make(chan error, 1)

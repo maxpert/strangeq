@@ -298,10 +298,13 @@ func (p *clusterPublishBurst) flushSingles(start int) error {
 }
 
 // finishCommitted confirms items[start:start+count]. A reply that carries the
-// queue's depth (queue non-empty) may gate the connection's reader.
+// queue's depth (queue non-empty) may gate a synchronous publisher's reader.
+// An ordered publisher reserves its next burst against that depth instead.
 func (p *clusterPublishBurst) finishCommitted(start, count int, queue string, depth clusterqueue.QueueInfo) error {
 	if queue != "" && p.broker.depth.observePublish(queue, depth, p.wireBytes*count/len(p.items), count) {
-		p.server.armClusterDepthGate(p.conn, p.broker, queue)
+		if p.reservedMessages == 0 {
+			p.server.armClusterDepthGate(p.conn, p.broker, queue)
+		}
 	}
 	var channel *protocol.Channel
 	var frontier uint64

@@ -66,7 +66,8 @@ func (n *observedAssignmentNode) count(kind clusterqueue.QueueCommandKind) int {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	count := 0
-	for _, got := range n.commands {
+	for i := range n.commands {
+		got := &n.commands[i]
 		if got.Kind == kind {
 			count++
 		}
@@ -78,7 +79,8 @@ func (n *observedAssignmentNode) settlementAssignmentRequests() int {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	count := 0
-	for _, command := range n.commands {
+	for i := range n.commands {
+		command := &n.commands[i]
 		if command.AssignmentAfter != nil {
 			count++
 		}

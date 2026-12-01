@@ -42,19 +42,27 @@ func (s *ClusterQueueStore) DeleteQueue(ctx context.Context, queueName string) e
 	return err
 }
 
+//nolint:gocritic // OfflineQueueStore owns a value snapshot of each queued message.
 func (s *ClusterQueueStore) Enqueue(ctx context.Context, queueName string, msg OfflineMessage, ttl time.Duration) error {
-	result, err := s.submitOffline(ctx, queueName, msg, ttl, nil, false)
+	result, err := s.submitOffline(ctx, queueName, &msg, ttl, nil, false)
 	if err != nil {
 		return err
 	}
 	return <-result
 }
 
-func (s *ClusterQueueStore) submitOffline(ctx context.Context, queueName string, msg OfflineMessage, ttl time.Duration, onCommit func(), pipeline bool) (<-chan error, error) {
+func (s *ClusterQueueStore) submitOffline(
+	ctx context.Context,
+	queueName string,
+	msg *OfflineMessage,
+	ttl time.Duration,
+	onCommit func(),
+	pipeline bool,
+) (<-chan error, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	body, err := marshalOfflineMessage(&msg)
+	body, err := marshalOfflineMessage(msg)
 	if err != nil {
 		return nil, err
 	}
@@ -74,6 +82,7 @@ func (s *ClusterQueueStore) Drain(ctx context.Context, queueName string, maxCoun
 	return messages, err
 }
 
+//nolint:gocyclo // Claim rollback and body release must remain adjacent to each ordered drain branch.
 func (s *ClusterQueueStore) drainWithReady(ctx context.Context, queueName string, maxCount int) ([]OfflineMessage, bool, error) {
 	if maxCount <= 0 {
 		maxCount = defaultOutboxSize
@@ -176,6 +185,6 @@ func (s *ClusterQueueStore) RequeueRecoveryWindow() time.Duration {
 	return 2 * s.broker.QueueSessionLease()
 }
 
-func (s *ClusterQueueStore) QueueDepth(ctx context.Context, queueName string) (uint64, uint64, error) {
+func (s *ClusterQueueStore) QueueDepth(ctx context.Context, queueName string) (ready, unacknowledged uint64, err error) {
 	return s.broker.NamedQueueDepth(ctx, queueName)
 }

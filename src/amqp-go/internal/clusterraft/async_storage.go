@@ -68,10 +68,18 @@ func (g *Group) flush(syncWrites bool) error {
 				// Replacements and snapshot installs change previously visible
 				// keys. Keep those writes exclusive with all Raft storage reads.
 				if !syncWrites && !write.replacesLog && needsDurableWrite(write.ready) {
+					jobs := g.appendJobs
+					if g.overlapsLocalApply() {
+						if err := g.prepareOverlappingAppend(job); err != nil {
+							g.releaseCharges(charge, inbound)
+							return err
+						}
+						jobs = g.overlapJobs
+					}
 					job.done = make(chan struct{})
 					job.bounded, job.inbound = charge, inbound
 					g.appending = job
-					g.appendJobs <- job
+					jobs <- job
 					return g.applyAtTake(job)
 				}
 				delta, err = g.store.persistReady(write)
@@ -88,6 +96,51 @@ func (g *Group) flush(syncWrites bool) error {
 	return nil
 }
 
+func (g *Group) overlapsLocalApply() bool {
+	conf := g.conf
+	voters := conf.GetVoters()
+	return g.cfg.DeferJournalCommit && !g.store.node.writer.durability.processAllowed() &&
+		len(voters) == 1 && voters[0] == g.cfg.ID &&
+		len(conf.GetVotersOutgoing()) == 0 && len(conf.GetLearners()) == 0 &&
+		len(conf.GetLearnersNext()) == 0 && !conf.GetAutoLeave()
+}
+
+func (g *Group) earlyApplyMessage(job *appendJob) *pb.Message {
+	if !g.cfg.DeferJournalCommit {
+		return nil
+	}
+	for _, entry := range job.apply.GetEntries() {
+		if entry.GetType() != pb.EntryNormal {
+			return nil
+		}
+	}
+	return job.apply
+}
+
+func (g *Group) prepareOverlappingAppend(job *appendJob) error {
+	entries := g.earlyApplyMessage(job).GetEntries()
+	for i, entry := range entries {
+		if entry.GetIndex() != g.applied+uint64(i)+1 ||
+			(len(entry.GetData()) != 0 && len(entry.GetData()) < len(key{})) {
+			// Apply the valid prefix and surface the structural error without
+			// starting a successor write behind it.
+			return g.applyAtTake(job)
+		}
+	}
+	if len(entries) == 0 || len(job.write.ready.Entries) == 0 {
+		return nil
+	}
+	// A machine error must leave a restartable prefix even if the
+	// successor has already synced. Apply raises the rest of the commit
+	// floor as it succeeds.
+	floor := max(g.applied, g.store.state.hard.GetCommit())
+	if previous := job.write.hard; previous.GetCommit() > floor {
+		hard := &pb.HardState{Term: previous.Term, Vote: previous.Vote, Commit: new(floor)}
+		job.write.hard, job.write.ready.HardState = hard, hard
+	}
+	return nil
+}
+
 // applyAtTake applies the committed entries of a Ready right after its append
 // went to the writer, and answers their proposers. Raft hands out only entries
 // that are already published, and the commit covering them is in this job's
@@ -97,17 +150,12 @@ func (g *Group) flush(syncWrites bool) error {
 // where applying journals the commit first at a point with no job in flight.
 // The caller holds g.mu.
 func (g *Group) applyAtTake(job *appendJob) error {
-	if !g.cfg.DeferJournalCommit || job.apply == nil {
+	apply := g.earlyApplyMessage(job)
+	if apply == nil {
 		return nil
 	}
-	entries := job.apply.GetEntries()
-	for _, entry := range entries {
-		if entry.GetType() != pb.EntryNormal {
-			return nil
-		}
-	}
 	var err error
-	for _, entry := range entries {
+	for _, entry := range apply.GetEntries() {
 		if err = g.apply(entry); err != nil {
 			break
 		}
@@ -118,13 +166,16 @@ func (g *Group) applyAtTake(job *appendJob) error {
 	if err != nil {
 		return err
 	}
-	apply := job.apply
 	job.apply = nil
 	return g.releaseResponses(apply)
 }
 
-func (g *Group) runWriter() {
+// Two workers can take eligible appends. When one completes an append and
+// applies earlier entries inline, the other can take its successor. The
+// appending slot and group lock still admit only one physical write at a time.
+func (g *Group) runWriter(ordinary, overlap <-chan *appendJob) {
 	for {
+		var job *appendJob
 		select {
 		case <-g.done:
 			return
@@ -133,11 +184,12 @@ func (g *Group) runWriter() {
 			g.stopped()
 			g.mu.Unlock()
 			return
-		case job := <-g.appendJobs:
-			delta, err := g.store.persistReady(job.write)
-			if err := g.finishAppend(job, delta, err); err != nil {
-				return
-			}
+		case job = <-ordinary:
+		case job = <-overlap:
+		}
+		delta, err := g.store.persistReady(job.write)
+		if err := g.finishAppend(job, delta, err); err != nil {
+			return
 		}
 	}
 }

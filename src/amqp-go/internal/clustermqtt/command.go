@@ -312,12 +312,12 @@ func qos2OutgoingSessionBytes(records map[uint16]QoS2OutgoingRecord) int64 {
 }
 
 func qos2OutgoingToWire(r QoS2OutgoingRecord) qos2OutgoingWire {
-	return qos2OutgoingWire{PacketID: r.PacketID, Sequence: r.Sequence, Stage: r.Stage, SharedFilter: r.SharedFilter, ExpiresAtNS: r.ExpiresAtNS, Publish: r.Publish}
+	return qos2OutgoingWire(r)
 }
 
 func qos2OutgoingFromWire(r qos2OutgoingWire) QoS2OutgoingRecord {
 	// The wire decoder already copied Publish out of the encoded input.
-	return QoS2OutgoingRecord{PacketID: r.PacketID, Sequence: r.Sequence, Stage: r.Stage, SharedFilter: r.SharedFilter, ExpiresAtNS: r.ExpiresAtNS, Publish: r.Publish}
+	return QoS2OutgoingRecord(r)
 }
 
 // RetainedRecord is the immutable replicated state of one retained MQTT message.
@@ -630,7 +630,13 @@ func EncodeCommand(cmd Command) ([]byte, error) {
 			return nil, fmt.Errorf("%w: missing AdvanceQoS2Outgoing payload", ErrInvalidCommand)
 		}
 		q := cmd.AdvanceQoS2Outgoing
-		w.AdvanceQoS2Outgoing = &qos2OutgoingCmdWire{ClientID: q.ClientID, Epoch: q.Epoch, PacketID: q.PacketID, Stage: q.Stage, NowUnixNS: q.NowUnixNS}
+		w.AdvanceQoS2Outgoing = &qos2OutgoingCmdWire{
+			ClientID:  q.ClientID,
+			Epoch:     q.Epoch,
+			PacketID:  q.PacketID,
+			Stage:     q.Stage,
+			NowUnixNS: q.NowUnixNS,
+		}
 	case OpReleaseQoS2Outgoing:
 		if cmd.ReleaseQoS2Outgoing == nil {
 			return nil, fmt.Errorf("%w: missing ReleaseQoS2Outgoing payload", ErrInvalidCommand)
@@ -766,13 +772,24 @@ func DecodeCommand(raw []byte) (Command, error) {
 			return Command{}, fmt.Errorf("%w: missing RecordQoS2Outgoing payload", ErrInvalidCommand)
 		}
 		q := w.RecordQoS2Outgoing
-		cmd.RecordQoS2Outgoing = &QoS2OutgoingCmd{ClientID: q.ClientID, Epoch: q.Epoch, Record: qos2OutgoingFromWire(*q.Record), NowUnixNS: q.NowUnixNS}
+		cmd.RecordQoS2Outgoing = &QoS2OutgoingCmd{
+			ClientID:  q.ClientID,
+			Epoch:     q.Epoch,
+			Record:    qos2OutgoingFromWire(*q.Record),
+			NowUnixNS: q.NowUnixNS,
+		}
 	case OpAdvanceQoS2Outgoing:
 		if w.AdvanceQoS2Outgoing == nil {
 			return Command{}, fmt.Errorf("%w: missing AdvanceQoS2Outgoing payload", ErrInvalidCommand)
 		}
 		q := w.AdvanceQoS2Outgoing
-		cmd.AdvanceQoS2Outgoing = &QoS2OutgoingCmd{ClientID: q.ClientID, Epoch: q.Epoch, PacketID: q.PacketID, Stage: q.Stage, NowUnixNS: q.NowUnixNS}
+		cmd.AdvanceQoS2Outgoing = &QoS2OutgoingCmd{
+			ClientID:  q.ClientID,
+			Epoch:     q.Epoch,
+			PacketID:  q.PacketID,
+			Stage:     q.Stage,
+			NowUnixNS: q.NowUnixNS,
+		}
 	case OpReleaseQoS2Outgoing:
 		if w.ReleaseQoS2Outgoing == nil {
 			return Command{}, fmt.Errorf("%w: missing ReleaseQoS2Outgoing payload", ErrInvalidCommand)
@@ -834,7 +851,7 @@ func EncodeReply(r Reply) []byte {
 	if len(r.ExpiredQueues) > 0 {
 		expiredQueues = make(queueIdentityList, len(r.ExpiredQueues))
 		for i, q := range r.ExpiredQueues {
-			expiredQueues[i] = queueIdentityWire{ClientID: q.ClientID, Generation: q.Generation}
+			expiredQueues[i] = queueIdentityWire(q)
 		}
 	}
 	w := replyWire{
@@ -897,7 +914,7 @@ func DecodeReply(raw []byte) (Reply, error) {
 	if len(w.ExpiredQueues) > 0 {
 		expiredQueues = make([]QueueIdentity, len(w.ExpiredQueues))
 		for i, q := range w.ExpiredQueues {
-			expiredQueues[i] = QueueIdentity{ClientID: q.ClientID, Generation: q.Generation}
+			expiredQueues[i] = QueueIdentity(q)
 		}
 	}
 	return Reply{

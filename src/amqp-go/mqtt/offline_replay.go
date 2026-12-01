@@ -57,6 +57,8 @@ func (s *Server) refillOffline(sess *clientSession) bool {
 
 // refillOfflineLocked fills available receive credit. deliveryMu prevents a
 // fast PUBACK from racing ahead of delivery registration.
+//
+//nolint:gocyclo // Replay claim, authorization, expiry, and rollback share one FIFO-critical loop.
 func (s *Server) refillOfflineLocked(sess *clientSession) bool {
 	select {
 	case <-sess.done:
@@ -92,7 +94,8 @@ func (s *Server) refillOfflineLocked(sess *clientSession) bool {
 		}
 
 		sent := false
-		for i, msg := range queued {
+		for i := range queued {
+			msg := &queued[i]
 			now := s.cfg.Now().UnixNano()
 			expired := msg.ExpiresAtUnixNS > 0 && msg.ExpiresAtUnixNS <= now
 			auth := s.cfg.Authenticator
@@ -103,7 +106,7 @@ func (s *Server) refillOfflineLocked(sess *clientSession) bool {
 				cancel()
 			} else {
 				if msg.ExpiresAtUnixNS > 0 {
-					remaining := uint32(max(1, time.Duration(msg.ExpiresAtUnixNS-now)/time.Second))
+					remaining := messageExpirySeconds(msg.ExpiresAtUnixNS, now)
 					msg.Properties.MessageExpiryInterval = &remaining
 				}
 				delivery := offlineDelivery{
@@ -114,7 +117,10 @@ func (s *Server) refillOfflineLocked(sess *clientSession) bool {
 					delivery.packetID = durableQoS1PacketID(msg.QueueMessageID)
 					delivery.dup = msg.Redelivered
 				}
-				_, err = s.deliverWindowedToSession(sess, msg.Topic, msg.Payload, msg.QoS, msg.Retain, msg.Properties, msg.ExpiresAtUnixNS, delivery)
+				_, err = s.deliverWindowedToSession(
+					sess, msg.Topic, msg.Payload, msg.QoS, msg.Retain,
+					&msg.Properties, msg.ExpiresAtUnixNS, delivery,
+				)
 				sent = sent || err == nil
 			}
 			if err != nil {
@@ -215,7 +221,7 @@ func (s *Server) releaseOfflineReservations(sess *clientSession) {
 
 func (s *Server) settleOffline(sess *clientSession, packetID uint16) bool {
 	sess.deliveryMu.Lock()
-	_, drained, err := s.ackOfflineDelivery(sess, packetID)
+	drained, err := s.ackOfflineDelivery(sess, packetID)
 	sess.deliveryMu.Unlock()
 	if err != nil {
 		return false
@@ -223,7 +229,7 @@ func (s *Server) settleOffline(sess *clientSession, packetID uint16) bool {
 	return !drained || s.refillOffline(sess)
 }
 
-func (s *Server) ackOfflineDelivery(sess *clientSession, packetID uint16) (settled, drained bool, err error) {
+func (s *Server) ackOfflineDelivery(sess *clientSession, packetID uint16) (drained bool, err error) {
 	sess.inflightMu.Lock()
 	delivery, ok := sess.offlineDeliveries[packetID]
 	if ok {
@@ -232,7 +238,7 @@ func (s *Server) ackOfflineDelivery(sess *clientSession, packetID uint16) (settl
 	empty := len(sess.offlineDeliveries) == 0
 	sess.inflightMu.Unlock()
 	if !ok {
-		return false, false, nil
+		return false, nil
 	}
 
 	ctx, cancel := s.storeContext()
@@ -242,9 +248,9 @@ func (s *Server) ackOfflineDelivery(sess *clientSession, packetID uint16) (settl
 		sess.inflightMu.Lock()
 		sess.offlineDeliveries[packetID] = delivery
 		sess.inflightMu.Unlock()
-		return false, false, err
+		return false, err
 	}
-	return true, empty, nil
+	return empty, nil
 }
 
 func queueOfflineAck(sess *clientSession, id uint16) bool {
@@ -294,7 +300,7 @@ func (s *Server) handlePubAck(sess *clientSession, id uint16) bool {
 	delete(sess.qos2Sent, id)
 	sess.inflightMu.Unlock()
 	refilled, offlineDrained := s.refillQoS2Window(sess, false)
-	return refilled && (!(offlineDrained || sess.offlineMore) || s.refillOfflineLocked(sess))
+	return refilled && ((!offlineDrained && !sess.offlineMore) || s.refillOfflineLocked(sess))
 }
 
 func (s *Server) advanceOffline(sess *clientSession, claimRequested bool) bool {
@@ -332,15 +338,31 @@ func (s *Server) advanceOffline(sess *clientSession, claimRequested bool) bool {
 			return false
 		}
 	}
-	return !(claimRequested || sess.offlineMore) || s.refillOfflineLocked(sess)
+	// An ACK can set the work bit after the worker takes it but before the
+	// worker includes that ACK in its batch. The extra wake has no credit to
+	// release, so only an explicit claim request needs a page read then.
+	return (!claimRequested && (!settled || !sess.offlineMore)) || s.refillOfflineLocked(sess)
 }
 
 func (s *Server) requeueOfflineClaims(sess *clientSession, claimed []OfflineMessage) {
-	for _, remaining := range claimed {
+	for i := range claimed {
 		ctx, cancel := s.storeContext()
-		_ = s.cfg.PersistentStore.RequeueOffline(ctx, sess.clientID, sess.queueGeneration, remaining.DeliveryID)
+		_ = s.cfg.PersistentStore.RequeueOffline(ctx, sess.clientID, sess.queueGeneration, claimed[i].DeliveryID)
 		cancel()
 	}
+}
+
+func messageExpirySeconds(expiresAtUnixNS, nowUnixNS int64) uint32 {
+	seconds := max(int64(1), (expiresAtUnixNS-nowUnixNS)/int64(time.Second))
+	return clampMessageExpirySeconds(seconds)
+}
+
+func clampMessageExpirySeconds(seconds int64) uint32 {
+	const maxUint32 = int64(^uint32(0))
+	if seconds > maxUint32 {
+		return ^uint32(0)
+	}
+	return uint32(seconds) // #nosec G115 -- seconds is clamped to the uint32 wire range above.
 }
 
 // Retain packet IDs and reservations until database acknowledgment, so

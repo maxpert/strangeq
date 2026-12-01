@@ -16,7 +16,7 @@
 ## Development Setup
 
 ### Prerequisites
-- Go 1.27.3 or later
+- Go 1.27.4 or later
 - Git
 
 ### Build
@@ -31,8 +31,8 @@ go build ./cmd/amqp-server
 
 ### Run Tests
 
-Test the packages you change, not the whole module. The full suite takes a long
-time and CI runs it on every push and pull request anyway.
+Start with the packages you change. CI runs the full suite on pushes and pull
+requests targeting `main` or `develop`.
 
 ```bash
 # The packages your change touches, with the race detector
@@ -49,9 +49,10 @@ go tool cover -html=coverage.out
 go test -run '^$' -bench=. -benchmem ./internal/clusterqueue/
 ```
 
-CI (`.github/workflows/build.yml`) runs `go test -race ./...` with a 25-minute
-timeout, `gofmt`, `go vet`, a version-stamp check, the systemd smoke test and a
-shell syntax check.
+[Build and Test](.github/workflows/build.yml) runs `go test -race ./...` with a
+25-minute timeout, embedded AMQP conformance and Python tests. It also checks
+formatting, vet, new lint findings, generated MessagePack code, version stamps,
+systemd startup, shell syntax and the Docker build.
 
 From the Go module directory, run `make bench-baseline-refresh` at the comparison
 revision, then run `make bench-gate` at the candidate revision on the same machine.

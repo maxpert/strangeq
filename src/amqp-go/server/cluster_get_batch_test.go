@@ -36,17 +36,21 @@ func TestExpiredManualGetLeaseRemovesCachedSessionAndTags(t *testing.T) {
 	}, time.Second, time.Millisecond)
 }
 
-func newClusterGetBatchBroker(t *testing.T, queue string, bodies ...string) (*ClusterBroker, *atomic.Int32, *atomic.Int32) {
+func newClusterGetBatchBroker(
+	t *testing.T,
+	queue string,
+	bodies ...string,
+) (clusterBroker *ClusterBroker, batches, singles *atomic.Int32) {
 	t.Helper()
 	state := &localClusterMachine{}
-	var batches, singles atomic.Int32
+	var batchCount, singleCount atomic.Int32
 	b := NewClusterBroker(clusterSubmitFunc(func(ctx context.Context, key string, request []byte) ([]byte, error) {
 		if command, err := clusterqueue.DecodeCommand(request); err == nil {
 			switch command.Kind {
 			case clusterqueue.ClaimBatch:
-				batches.Add(1)
+				batchCount.Add(1)
 			case clusterqueue.ClaimMessage:
-				singles.Add(1)
+				singleCount.Add(1)
 			}
 		}
 		return state.Submit(ctx, key, request)
@@ -56,7 +60,7 @@ func newClusterGetBatchBroker(t *testing.T, queue string, bodies ...string) (*Cl
 	for _, body := range bodies {
 		require.NoError(t, b.PublishMessage("", queue, &protocol.Message{Body: []byte(body)}))
 	}
-	return b, &batches, &singles
+	return b, &batchCount, &singleCount
 }
 
 func messageBodies(messages []*protocol.Message) []string {
@@ -156,14 +160,14 @@ func TestClusterGetBatchCorruptPayloadRollsBackWholePage(t *testing.T) {
 	_, err := b.queue(ctx, clusterqueue.QueueCommand{Kind: clusterqueue.PublishMessage, Queue: queue, Body: []byte{0xff}})
 	require.NoError(t, err)
 
-	cancelled, cancel := context.WithCancel(ctx)
+	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	_, _, err = b.GetMessagesForGet(cancelled, queue, 2, clusterqueue.MaxClaimBatchBytes)
+	_, _, err = b.GetMessagesForGet(canceled, queue, 2, clusterqueue.MaxClaimBatchBytes)
 	require.ErrorIs(t, err, context.Canceled)
 	info, err := b.describe(ctx, queue)
 	require.NoError(t, err)
 	require.EqualValues(t, 2, info.Ready)
-	require.Zero(t, info.Unacknowledged, "a cancelled call claims nothing")
+	require.Zero(t, info.Unacknowledged, "a canceled call claims nothing")
 
 	messages, _, err := b.GetMessagesForGet(ctx, queue, 2, clusterqueue.MaxClaimBatchBytes)
 	require.Error(t, err, "the second stored envelope is corrupt")

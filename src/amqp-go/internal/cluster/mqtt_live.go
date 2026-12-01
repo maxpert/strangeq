@@ -3,6 +3,8 @@ package cluster
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
+	"math"
 	"sync"
 	"time"
 )
@@ -30,17 +32,22 @@ func (n *Node) ReceiveMQTTLive(ctx context.Context, body []byte) ([]byte, error)
 	if err != nil {
 		return nil, err
 	}
-	return binary.BigEndian.AppendUint32(nil, uint32(count)), nil
+	count64 := int64(count)
+	if count64 < 0 || count64 > math.MaxUint32 {
+		return nil, fmt.Errorf("MQTT live delivery count out of range: %d", count)
+	}
+	return binary.BigEndian.AppendUint32(nil, uint32(count64)), nil
 }
 
 // ForwardMQTTLive fans a live notification out to enrolled brokers. The
 // encoder runs only when there are peers and admission succeeds. A non-nil
 // fallback packet selects the shared-subscription endpoint and allows a plain
 // retry if the peer definitively lacks it.
-func (n *Node) ForwardMQTTLive(encode func() (wire, fallback []byte, err error), reportOwners bool) (int, map[uint64]bool) {
+func (n *Node) ForwardMQTTLive(encode func() (wire, fallback []byte, err error), reportOwners bool) (
+	deliveryCount int, online map[uint64]bool,
+) {
 	client := n.peerClient()
 	peers := n.view().Nodes
-	var online map[uint64]bool
 	if reportOwners {
 		online = map[uint64]bool{n.cfg.Peer.ID: true}
 	}

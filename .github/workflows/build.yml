@@ -13,7 +13,7 @@ jobs:
     timeout-minutes: 60
     strategy:
       matrix:
-        go-version: ['1.27.3']
+        go-version: ['1.27.4']
     
     steps:
       - name: Checkout code
@@ -59,7 +59,9 @@ jobs:
           go test -tags=conformance -run 'TestConformance' -count=1 -timeout 5m . ./server
 
       - name: Run Python script unit tests
-        run: python3 -m unittest discover -s src/amqp-go/scripts -p 'test_*.py'
+        run: |
+          python3 -m unittest discover -s src/amqp-go/scripts -p 'test_*.py'
+          python3 -m unittest discover -s src/amqp-go/benchmark -p 'test_*.py'
 
   lint:
     name: Lint
@@ -74,7 +76,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.27.3'
+          go-version: '1.27.4'
           # The module lives in src/amqp-go; without this setup-go looks for a
           # go.sum at the repo root, finds none, and silently disables its Go
           # build/module cache ("Dependencies file is not found ... go.sum").
@@ -131,7 +133,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.27.3'
+          go-version: '1.27.4'
           # The module lives in src/amqp-go; without this setup-go looks for a
           # go.sum at the repo root, finds none, and silently disables its Go
           # build/module cache ("Dependencies file is not found ... go.sum").
@@ -154,13 +156,15 @@ jobs:
 
       - name: Shell script syntax
         run: |
-          bash -n \
+          for script in \
             build.sh \
             scripts/*.sh \
             src/amqp-go/scripts/*.sh \
             src/amqp-go/scripts/lib/*.sh \
             src/amqp-go/examples/cluster-demo/run.sh \
-            src/amqp-go/protocol/run-rabbitmq-tests.sh
+            src/amqp-go/protocol/run-rabbitmq-tests.sh; do
+            bash -n "$script"
+          done
 
   docker:
     name: Docker Build

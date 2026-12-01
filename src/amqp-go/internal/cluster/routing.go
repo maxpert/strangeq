@@ -366,6 +366,25 @@ func (n *Node) SubmitOrdered(ctx context.Context, queue string, data []byte) (wa
 	return n.submitOrderedRoute(ctx, id, data, n.startAsync)
 }
 
+// TrySubmitOrderedLocal proposes a command only when this node currently leads
+// queue's shard. It makes one local admission attempt and returns nil, nil when
+// there is no local leader, without routing the command to another node.
+func (n *Node) TrySubmitOrderedLocal(ctx context.Context, queue string, data []byte) (
+	wait func(context.Context) ([]byte, error), err error,
+) {
+	if err := n.Ready(); err != nil {
+		return nil, err
+	}
+	if len(data) > maxEntryBytes-128 {
+		return nil, clusterraft.ErrTooLarge
+	}
+	wait, local, err := n.submitOrderedLocal(ctx, groupFor(queue, n.cfg.Shards), data)
+	if !local {
+		return nil, nil
+	}
+	return wait, err
+}
+
 // submitOrderedLocal handles a shard this node leads. local is false when the
 // shard has no local leader or lost leadership before the log, and nothing was
 // proposed.

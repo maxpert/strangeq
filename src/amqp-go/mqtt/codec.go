@@ -201,7 +201,11 @@ func EncodePacket(pkt Packet, protocolLevel byte) ([]byte, error) {
 		}
 		var header [maxHeaderSize]byte
 		header[0] = (pkt.Type() << 4) | flags
-		rawHeader, err := EncodeVarint(header[:1], uint32(len(body)-maxHeaderSize))
+		remainingLength := len(body) - maxHeaderSize
+		rawHeader, err := EncodeVarint(
+			header[:1],
+			uint32(remainingLength), // #nosec G115 -- remainingLength is checked against MaxRemainingLength above.
+		)
 		if err != nil {
 			return nil, err
 		}
@@ -253,6 +257,7 @@ func EncodePacket(pkt Packet, protocolLevel byte) ([]byte, error) {
 	return out, nil
 }
 
+//nolint:gocyclo // Packet-type dispatch mirrors the MQTT wire grammar and keeps flag validation local.
 func decodeBody(header byte, body []byte, protocolLevel byte, ownsBody bool) (Packet, error) {
 	pktType := header >> 4
 	flags := header & 0x0F

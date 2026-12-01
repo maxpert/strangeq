@@ -269,14 +269,13 @@ func buildContentHeaderPayload(message *protocol.Message) ([]byte, error) {
 	return hdrPayload, nil
 }
 
-func (s *Server) appendHeaderAndBodyFrames(buf *[]byte, channelID uint16, message *protocol.Message) error {
+func (s *Server) appendHeaderAndBodyFrames(buf *[]byte, channelID uint16, message *protocol.Message, maxFrameSize uint32) error {
 	hdrPayload, err := buildContentHeaderPayload(message)
 	if err != nil {
 		return err
 	}
 	*buf = protocol.AppendFrame(*buf, protocol.FrameHeader, channelID, hdrPayload)
 
-	maxFrameSize := uint32(s.Config.Server.MaxFrameSize)
 	maxBodyPerFrame := int(maxFrameSize) - 8
 	if maxBodyPerFrame <= 0 {
 		maxBodyPerFrame = 4096
@@ -325,7 +324,7 @@ func (s *Server) sendBasicReturn(conn *protocol.Connection, channelID uint16, re
 	methodPayload = append(methodPayload, methodData...)
 	*buf = protocol.AppendFrame(*buf, protocol.FrameMethod, channelID, methodPayload)
 
-	if err := s.appendHeaderAndBodyFrames(buf, channelID, message); err != nil {
+	if err := s.appendHeaderAndBodyFrames(buf, channelID, message, s.outboundFrameMax(conn)); err != nil {
 		return err
 	}
 

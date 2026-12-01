@@ -320,7 +320,7 @@ What works on the unified Raft journal, single node or cluster:
   (`tx.*`) with bounded staging.
 - Message TTL (`x-message-ttl`, per-message `expiration`), queue expiry (`x-expires`),
   and queue length limits (`x-max-length`, `x-max-length-bytes`, with `x-overflow`
-  `drop-head`, `reject-publish`, or `reject-publish-dlx`).
+  `drop-head` or `reject-publish`).
 - [Dead-lettering](DEAD_LETTERING.md) (`at-least-once` and `at-most-once`) on
   rejection, TTL expiry, and length limits.
 - Memory and disk alarms with `connection.blocked`, plus an always-on alarm when the

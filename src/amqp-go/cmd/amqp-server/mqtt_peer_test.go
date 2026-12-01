@@ -43,7 +43,8 @@ func startMQTTPeerFixtureWithAuth(t *testing.T, auth mqtt.Authenticator) ([]*clu
 	gateways := make([]*mqtt.Server, 2)
 	for i := range gateways {
 		node := nodes[i]
-		gateway, err := newMQTTGateway(mqtt.Config{Address: "127.0.0.1:0", Authenticator: auth}, node, server.NewClusterBroker(node))
+		cfg := mqtt.Config{Address: "127.0.0.1:0", Authenticator: auth}
+		gateway, err := newMQTTGateway(&cfg, node, server.NewClusterBroker(node))
 		require.NoError(t, err)
 		require.NoError(t, gateway.Start())
 		gateways[i] = gateway
@@ -65,7 +66,7 @@ func (a *sharedPeerACL) Authenticate(username, _ string) (*interfaces.User, erro
 	return &interfaces.User{Username: username}, nil
 }
 
-func (a *sharedPeerACL) AuthorizeMQTT(_ string, clientID, action, topic string, _ uint8, _ bool) bool {
+func (a *sharedPeerACL) AuthorizeMQTT(_, clientID, action, topic string, _ uint8, _ bool) bool {
 	if action == "subscribe" && topic == "jobs/one" {
 		a.mu.Lock()
 		a.deliveries[clientID]++
@@ -93,7 +94,7 @@ func TestMQTTGatewayRoutesOneSharedMemberPerGroupAcrossPeers(t *testing.T) {
 		t.Helper()
 		conn, reader, ack := mqttDialAndConnect(t, gateways[gateway].Addr().String(), id, "user", "secret")
 		t.Cleanup(func() { _ = conn.Close() })
-		require.Equal(t, byte(mqtt.ConnAckAccepted), ack.ReasonCode)
+		require.Equal(t, mqtt.ConnAckAccepted, ack.ReasonCode)
 		require.NoError(t, mqtt.WritePacket(conn, &mqtt.SubscribePacket{
 			PacketID: 1, Subscriptions: []mqtt.Subscription{{TopicFilter: filter, QoS: qos}},
 		}, mqtt.ProtocolMQTT50))
@@ -124,7 +125,7 @@ func TestMQTTGatewayRoutesOneSharedMemberPerGroupAcrossPeers(t *testing.T) {
 
 	publisher, publisherReader, ack := mqttDialAndConnect(t, gateways[0].Addr().String(), "shared-publisher", "user", "secret")
 	t.Cleanup(func() { _ = publisher.Close() })
-	require.Equal(t, byte(mqtt.ConnAckAccepted), ack.ReasonCode)
+	require.Equal(t, mqtt.ConnAckAccepted, ack.ReasonCode)
 
 	type readResult struct {
 		packet *mqtt.PublishPacket
@@ -218,7 +219,7 @@ func TestMQTTGatewayRoutesLivePublicationAcrossPeers(t *testing.T) {
 
 	sub, sr, subAck := mqttDialAndConnect(t, gateways[1].Addr().String(), "remote-subscriber", "user", "secret")
 	t.Cleanup(func() { _ = sub.Close() })
-	require.Equal(t, byte(mqtt.ConnAckAccepted), subAck.ReasonCode)
+	require.Equal(t, mqtt.ConnAckAccepted, subAck.ReasonCode)
 	require.NoError(t, mqtt.WritePacket(sub, &mqtt.SubscribePacket{
 		PacketID:      1,
 		Subscriptions: []mqtt.Subscription{{TopicFilter: "plant/+/temp", QoS: 1}},
@@ -229,7 +230,7 @@ func TestMQTTGatewayRoutesLivePublicationAcrossPeers(t *testing.T) {
 
 	pub, pr, pubAck := mqttDialAndConnect(t, gateways[0].Addr().String(), "publisher", "user", "secret")
 	t.Cleanup(func() { _ = pub.Close() })
-	require.Equal(t, byte(mqtt.ConnAckAccepted), pubAck.ReasonCode)
+	require.Equal(t, mqtt.ConnAckAccepted, pubAck.ReasonCode)
 
 	const topic = "plant/one/temp"
 	for i, body := range []string{"19.8", "20.0"} {
@@ -263,7 +264,7 @@ func TestMQTTGatewayRoutesLivePublicationAcrossPeers(t *testing.T) {
 	// when the Raft change applies, without waiting for it to send a packet.
 	replacement, _, replacementAck := mqttDialAndConnect(t, gateways[0].Addr().String(), "remote-subscriber", "user", "secret")
 	t.Cleanup(func() { _ = replacement.Close() })
-	require.Equal(t, byte(mqtt.ConnAckAccepted), replacementAck.ReasonCode)
+	require.Equal(t, mqtt.ConnAckAccepted, replacementAck.ReasonCode)
 	require.NoError(t, sub.SetReadDeadline(time.Now().Add(5*time.Second)))
 	packet, err = mqtt.ReadPacket(sr, mqtt.ProtocolMQTT50, mqtt.DefaultMaxPacketSize)
 	if err == nil {
@@ -294,7 +295,7 @@ func TestMQTTGatewayQueuesPersistentDeliveryDuringPeerOutage(t *testing.T) {
 		require.NoError(t, err)
 		ack, ok := packet.(*mqtt.ConnAckPacket)
 		require.True(t, ok, "got %T", packet)
-		require.Equal(t, byte(mqtt.ConnAckAccepted), ack.ReasonCode)
+		require.Equal(t, mqtt.ConnAckAccepted, ack.ReasonCode)
 		return conn, reader, ack
 	}
 	sub, reader, connAck := connect(gateways[1], true)
@@ -319,13 +320,13 @@ func TestMQTTGatewayQueuesPersistentDeliveryDuringPeerOutage(t *testing.T) {
 
 	pub, pr, pubAck := mqttDialAndConnect(t, gateways[0].Addr().String(), "outage-publisher", "user", "secret")
 	t.Cleanup(func() { _ = pub.Close() })
-	require.Equal(t, byte(mqtt.ConnAckAccepted), pubAck.ReasonCode)
+	require.Equal(t, mqtt.ConnAckAccepted, pubAck.ReasonCode)
 	require.NoError(t, mqtt.WritePacket(pub, &mqtt.PublishPacket{
 		Topic: topic, Payload: []byte("queued during outage"), QoS: 1, PacketID: 1,
 	}, mqtt.ProtocolMQTT50))
 	packet, err = mqtt.ReadPacket(pr, mqtt.ProtocolMQTT50, mqtt.DefaultMaxPacketSize)
 	require.NoError(t, err)
-	require.Equal(t, byte(mqtt.ReasonSuccess), packet.(*mqtt.PubAckPacket).ReasonCode)
+	require.Equal(t, mqtt.ReasonSuccess, packet.(*mqtt.PubAckPacket).ReasonCode)
 
 	resumed, rr, resumedAck := connect(gateways[0], false)
 	require.True(t, resumedAck.SessionPresent)
@@ -343,7 +344,7 @@ func TestMQTTGatewayDeliversOverlappingSharedGroupsIndependently(t *testing.T) {
 	const subscriberID = "overlapping-peer-subscriptions"
 	sub, subReader, ack := mqttDialAndConnect(t, gateways[1].Addr().String(), subscriberID, "", "")
 	t.Cleanup(func() { _ = sub.Close() })
-	require.Equal(t, byte(mqtt.ConnAckAccepted), ack.ReasonCode)
+	require.Equal(t, mqtt.ConnAckAccepted, ack.ReasonCode)
 	subscriptions := []mqtt.Subscription{
 		{TopicFilter: "jobs/#", QoS: 0},
 		{TopicFilter: "jobs/+", QoS: 1},
@@ -361,13 +362,13 @@ func TestMQTTGatewayDeliversOverlappingSharedGroupsIndependently(t *testing.T) {
 
 	pub, pubReader, ack := mqttDialAndConnect(t, gateways[0].Addr().String(), "publisher-overlap-peer", "", "")
 	t.Cleanup(func() { _ = pub.Close() })
-	require.Equal(t, byte(mqtt.ConnAckAccepted), ack.ReasonCode)
+	require.Equal(t, mqtt.ConnAckAccepted, ack.ReasonCode)
 	require.NoError(t, mqtt.WritePacket(pub, &mqtt.PublishPacket{
 		PacketID: 1, Topic: "jobs/one", QoS: 1, Payload: []byte("peer task"),
 	}, mqtt.ProtocolMQTT50))
 	packet, err = mqtt.ReadPacket(pubReader, mqtt.ProtocolMQTT50, mqtt.DefaultMaxPacketSize)
 	require.NoError(t, err)
-	require.Equal(t, byte(mqtt.ReasonSuccess), packet.(*mqtt.PubAckPacket).ReasonCode)
+	require.Equal(t, mqtt.ReasonSuccess, packet.(*mqtt.PubAckPacket).ReasonCode)
 
 	require.NoError(t, sub.SetReadDeadline(time.Now().Add(2*time.Second)))
 	var received []byte

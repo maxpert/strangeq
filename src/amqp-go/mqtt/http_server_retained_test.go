@@ -35,7 +35,7 @@ func TestHTTPRetainedListPrefixOrderingACLAndDollarIsolation(t *testing.T) {
 
 	request := func(target string) []httpRetainedView {
 		t.Helper()
-		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req := httptest.NewRequest(http.MethodGet, target, http.NoBody)
 		req.SetBasicAuth("reader", "password")
 		recorder := httptest.NewRecorder()
 		server.Handler().ServeHTTP(recorder, req)

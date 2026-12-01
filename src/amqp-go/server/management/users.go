@@ -64,8 +64,9 @@ func (u *userSource) reload() []string {
 
 	next := make(map[string]auth.UserEntry, len(raw.Users))
 	var file userProjection
-	for _, entry := range raw.Users {
-		next[entry.Username] = entry
+	for i := range raw.Users {
+		entry := &raw.Users[i]
+		next[entry.Username] = *entry
 		file.users = append(file.users, userRecord{Name: entry.Username, Tags: entry.Tags})
 		for _, vp := range entry.VHostPermissions {
 			file.perms = append(file.perms, permissionRecord{
@@ -78,7 +79,8 @@ func (u *userSource) reload() []string {
 		}
 	}
 	var changed []string
-	for name, prev := range u.previous {
+	for name := range u.previous {
+		prev := u.previous[name]
 		if entry, exists := next[name]; !exists || !reflect.DeepEqual(prev, entry) {
 			changed = append(changed, name)
 		}

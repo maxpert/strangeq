@@ -251,7 +251,7 @@ func TestConnectionsClosedByCause_ForcedShutdown(t *testing.T) {
 // producer-only connection increments the counter and the live gauge reads the gated-connection count.
 func TestDepthGateArmed_CounterAndGauge(t *testing.T) {
 	const queue = "tele-depth-q"
-	broker, srv := depthFixture(t, queue, true)
+	clusterBroker, srv := depthFixture(t, queue, true)
 	spy := &wireSpy{}
 	srv.MetricsCollector = spy
 	conn, _ := newPipeConnWithFrames(t)
@@ -260,7 +260,7 @@ func TestDepthGateArmed_CounterAndGauge(t *testing.T) {
 	publisher.ConfirmMode.Store(true)
 
 	for range clusterDepthHWMMessages / clusterqueue.MaxPublishBatchMessages {
-		publishBurst(t, srv, broker, conn, publisher.ID, queue, clusterqueue.MaxPublishBatchMessages, "m")
+		publishBurst(t, srv, clusterBroker, conn, publisher.ID, queue, clusterqueue.MaxPublishBatchMessages, "m")
 	}
 	require.True(t, conn.DepthBackpressure.Load())
 

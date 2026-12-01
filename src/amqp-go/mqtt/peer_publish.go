@@ -16,7 +16,15 @@ const maxPeerSharedTargets = 1 << 20
 // targets fit in the private envelope, fallback is the plain packet for peers
 // without the shared endpoint. An oversized envelope keeps regular fanout
 // working by using the plain packet directly.
-func EncodePeerPublish(topic string, payload []byte, qos byte, props Properties, targets []SharedTarget) (wire, fallback []byte, err error) {
+//
+//nolint:gocritic // Exported API takes a property snapshot consistent with the other publish entry points.
+func EncodePeerPublish(
+	topic string,
+	payload []byte,
+	qos byte,
+	props Properties,
+	targets []SharedTarget,
+) (wire, fallback []byte, err error) {
 	packet := &PublishPacket{Topic: topic, Payload: payload, QoS: qos, Properties: props}
 	if qos > 0 {
 		packet.PacketID = 1
@@ -42,14 +50,15 @@ func encodePeerSharedTargets(plain []byte, targets []SharedTarget) ([]byte, erro
 	var wire bytes.Buffer
 	wire.Grow(len(peerPublishMagic) + 4 + len(plain))
 	wire.Write(peerPublishMagic[:])
-	_ = binary.Write(&wire, binary.BigEndian, uint32(len(targets)))
+	// len(targets) is bounded by maxPeerSharedTargets above.
+	_ = binary.Write(&wire, binary.BigEndian, uint32(len(targets))) // #nosec G115
 	for _, target := range targets {
 		if target.ClientID == "" || len(target.ClientID) > 0xffff || len(target.Filter) > 0xffff || target.QoS > 2 {
 			return nil, errors.New("mqtt: invalid peer shared target")
 		}
-		_ = binary.Write(&wire, binary.BigEndian, uint16(len(target.ClientID)))
+		_ = binary.Write(&wire, binary.BigEndian, uint16(len(target.ClientID))) // #nosec G115 -- bounded above.
 		wire.WriteString(target.ClientID)
-		_ = binary.Write(&wire, binary.BigEndian, uint16(len(target.Filter)))
+		_ = binary.Write(&wire, binary.BigEndian, uint16(len(target.Filter))) // #nosec G115 -- bounded above.
 		wire.WriteString(target.Filter)
 		wire.WriteByte(target.QoS)
 		if wire.Len() > DefaultMaxPacketSize {
@@ -95,7 +104,9 @@ func decodePeerSharedTargets(wire []byte) ([]SharedTarget, []byte, error) {
 	}
 	reader := bytes.NewReader(wire[len(peerPublishMagic):])
 	var count uint32
-	if err := binary.Read(reader, binary.BigEndian, &count); err != nil || count > maxPeerSharedTargets || uint64(count) > uint64(reader.Len()/6) {
+	if err := binary.Read(reader, binary.BigEndian, &count); err != nil ||
+		count > maxPeerSharedTargets ||
+		int(count) > reader.Len()/6 { // #nosec G115 -- count is bounded to 1<<20 by the preceding condition.
 		return nil, nil, errors.New("mqtt: invalid peer shared target count")
 	}
 	targets := make([]SharedTarget, 0, count)

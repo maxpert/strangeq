@@ -25,6 +25,14 @@ var packingScratch = sync.Pool{New: func() any {
 	return &scratch
 }}
 
+// Small envelopes need less than 32 KiB of decode space, including when the
+// pool is cold. Sized separately, they never allocate a large encoder buffer
+// just to validate their compressed tokens.
+var smallValidationScratch = sync.Pool{New: func() any {
+	scratch := make([]byte, minPackedBody)
+	return &scratch
+}}
+
 var errPackedBody = errors.New("invalid compressed cluster message body")
 
 // Pack returns an owned block only when the size reduction warrants the codec.
@@ -138,9 +146,13 @@ func ValidateEnvelope(envelope []byte) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	scratch := packingScratch.Get().(*[]byte)
+	pool := &packingScratch
+	if body < minPackedBody {
+		pool = &smallValidationScratch
+	}
+	scratch := pool.Get().(*[]byte)
 	_, err = s2.Decode(*scratch, envelope[header:])
-	packingScratch.Put(scratch)
+	pool.Put(scratch)
 	return header + body, err
 }
 

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
 	"net"
@@ -280,13 +281,21 @@ func publishClusterConfirm(t *testing.T, c *amqp.Channel, queue, body string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
 	confirm, err := c.PublishWithDeferredConfirmWithContext(ctx, "", queue, true, false, amqp.Publishing{
-		DeliveryMode: amqp.Persistent, ContentType: "text/plain", MessageId: "message-" + body, Body: []byte(body),
+		DeliveryMode: amqp.Persistent, ContentType: "text/plain", MessageId: clusterMessageID(body), Body: []byte(body),
 	})
 	require.NoError(t, err)
 	require.NotNil(t, confirm)
 	ok, err := confirm.WaitContext(ctx)
 	require.NoError(t, err)
 	require.True(t, ok)
+}
+
+func clusterMessageID(body string) string {
+	id := "message-" + body
+	if len(id) <= 255 {
+		return id
+	}
+	return fmt.Sprintf("message-sha256-%x", sha256.Sum256([]byte(body)))
 }
 
 func assertClusterPublishRejected(t *testing.T, conn *amqp.Connection, ch *amqp.Channel, queue string) {

@@ -281,7 +281,7 @@ func TestSerializeDelivery_ProducesValidFrames(t *testing.T) {
 	}
 
 	var data []byte
-	err := srv.serializeDeliveryInto(&data, 1, "ct", 42, false, "ex", "rk", msg)
+	err := srv.serializeDeliveryInto(&data, 1, "ct", 42, false, "ex", "rk", msg, uint32(srv.Config.Server.MaxFrameSize))
 	require.NoError(t, err)
 	assert.NotEmpty(t, data)
 
@@ -303,7 +303,7 @@ func TestSerializeDelivery_EmptyBody(t *testing.T) {
 	}
 
 	var data []byte
-	err := srv.serializeDeliveryInto(&data, 1, "ct", 1, false, "ex", "rk", msg)
+	err := srv.serializeDeliveryInto(&data, 1, "ct", 1, false, "ex", "rk", msg, uint32(srv.Config.Server.MaxFrameSize))
 	require.NoError(t, err)
 
 	frames := parseFrames(t, data)
@@ -339,7 +339,7 @@ func TestSerializeDelivery_RoundTripProperties(t *testing.T) {
 	}
 
 	var data []byte
-	err := srv.serializeDeliveryInto(&data, 1, "ct", 42, false, "ex", "rk", msg)
+	err := srv.serializeDeliveryInto(&data, 1, "ct", 42, false, "ex", "rk", msg, uint32(srv.Config.Server.MaxFrameSize))
 	require.NoError(t, err)
 
 	frames := parseFrames(t, data)

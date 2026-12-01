@@ -164,6 +164,7 @@ type Group struct {
 	inboundQueued                                 int64 // peer appends' charges, held like boundedQueued; under mu
 	staleSnapDrops                                atomic.Int64
 	appendJobs                                    chan *appendJob
+	overlapJobs                                   chan *appendJob
 	appending                                     *appendJob
 	proposalGather                                *time.Timer
 	gatheredProposal                              []byte
@@ -279,7 +280,11 @@ func (n *journalGroupNode) openValidatedGroup(config Config) (_ *Group, err erro
 		return nil, err
 	}
 	g.appendJobs = make(chan *appendJob, 1)
-	g.writer.Go(g.runWriter)
+	if config.DeferJournalCommit {
+		g.overlapJobs = make(chan *appendJob, 1)
+		g.writer.Go(func() { g.runWriter(nil, g.overlapJobs) })
+	}
+	g.writer.Go(func() { g.runWriter(g.appendJobs, g.overlapJobs) })
 	if config.TickInterval > 0 {
 		g.ticks.Go(g.runTicks)
 	}
@@ -1122,7 +1127,7 @@ func (g *Group) Close() error {
 		if machine, ok := g.cfg.Machine.(interface{ ReleaseJournalSources() }); ok {
 			machine.ReleaseJournalSources()
 		}
-		g.appending, g.appendJobs = nil, nil
+		g.appending, g.appendJobs, g.overlapJobs = nil, nil, nil
 		if g.routineCheckpoint != nil {
 			g.releaseRoutineCheckpoint(true)
 		}

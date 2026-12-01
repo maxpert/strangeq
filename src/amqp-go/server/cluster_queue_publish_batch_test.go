@@ -61,7 +61,8 @@ func TestClusterQueuePublishResultsReleasePrefixBeforeCapacityRetry(t *testing.T
 		state: &localClusterMachine{}, singleStarted: make(chan struct{}, 1), releaseSingle: make(chan struct{}),
 	}
 	defer close(submitter.releaseSingle)
-	submitter.reply = queuePublishResponseFrame(t, clusterqueue.QueueResponse{Count: 1, Code: "capacity"})
+	response := clusterqueue.QueueResponse{Count: 1, Code: "capacity"}
+	submitter.reply = queuePublishResponseFrame(t, &response)
 	b := NewClusterBroker(submitter)
 	_, err := b.DeclareQueue("jobs", true, false, false, nil)
 	require.NoError(t, err)
@@ -90,7 +91,7 @@ func TestClusterQueuePublishResultsReleasePrefixBeforeCapacityRetry(t *testing.T
 	}
 }
 
-func queuePublishResponseFrame(t *testing.T, response clusterqueue.QueueResponse) []byte {
+func queuePublishResponseFrame(t *testing.T, response *clusterqueue.QueueResponse) []byte {
 	t.Helper()
 	metadata, err := response.MarshalMsg(nil)
 	require.NoError(t, err)
@@ -167,7 +168,7 @@ func TestClusterQueuePublishBatchRejectsImpossiblePartialError(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			submitter := &queuePublishBatchSubmitter{state: &localClusterMachine{}}
 			b := NewClusterBroker(submitter)
-			submitter.reply = queuePublishResponseFrame(t, tc.reply)
+			submitter.reply = queuePublishResponseFrame(t, &tc.reply)
 			errs := b.PublishMessageBatch("jobs", []*protocol.Message{
 				{Body: []byte("first"), Mandatory: true},
 				{Body: []byte("second"), Mandatory: true},

@@ -19,6 +19,24 @@ func (s *Server) writeTimeout() time.Duration {
 	return defaultWriteTimeout
 }
 
+// outboundFrameMax returns the frame limit negotiated for conn. Connections
+// created directly by tests do not run the handshake, so retain the configured
+// server limit as their fallback.
+func (s *Server) outboundFrameMax(conn *protocol.Connection) uint32 {
+	if conn.MaxFrameSize != 0 {
+		return conn.MaxFrameSize
+	}
+	configured := s.Config.Server.MaxFrameSize
+	if configured <= 0 {
+		return 0
+	}
+	const maxFrameSize = ^uint32(0)
+	if uint64(configured) > uint64(maxFrameSize) {
+		return maxFrameSize
+	}
+	return uint32(configured)
+}
+
 // writeLocked is the ONLY way server code writes to a client socket (except
 // alarm_*.go and sendChannelFlow, which use
 // protocol.WriteFrameToConnectionWithDeadline, compatible: both set and clear

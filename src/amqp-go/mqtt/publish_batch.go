@@ -155,7 +155,13 @@ func (s *Server) readIngressPacket(sess *clientSession) (Packet, error) {
 	return result.packet, result.err
 }
 
-func (s *Server) enqueueDurablePublish(clientID string, generation uint64, msg OfflineMessage, target *clientSession, batch *mqttPublishBatch) error {
+func (s *Server) enqueueDurablePublish(
+	clientID string,
+	generation uint64,
+	msg *OfflineMessage,
+	target *clientSession,
+	batch *mqttPublishBatch,
+) error {
 	ctx, cancel := s.storeContext()
 	defer cancel()
 	if batch != nil && batch.count < len(batch.results) {
@@ -164,7 +170,9 @@ func (s *Server) enqueueDurablePublish(clientID string, generation uint64, msg O
 		if target != nil {
 			onCommit = func() { s.scheduleCommittedOfflineRefill(target) }
 		}
-		result, err := batch.queue.submitOffline(ctx, queue, msg, batch.store.messageTTL(msg.ExpiresAtUnixNS), onCommit, batch.pipeline)
+		result, err := batch.queue.submitOffline(
+			ctx, queue, msg, batch.store.messageTTL(msg.ExpiresAtUnixNS), onCommit, batch.pipeline,
+		)
 		if err == nil {
 			batch.results[batch.count] = result
 			batch.count++
@@ -175,7 +183,7 @@ func (s *Server) enqueueDurablePublish(clientID string, generation uint64, msg O
 	// already own the encoded body created synchronously by submitOffline.
 	msg.Payload = append([]byte(nil), msg.Payload...)
 	msg.Properties = msg.Properties.Clone()
-	err := s.cfg.PersistentStore.EnqueueOffline(ctx, clientID, generation, msg)
+	err := s.cfg.PersistentStore.EnqueueOffline(ctx, clientID, generation, *msg)
 	if err == nil && target != nil {
 		s.scheduleCommittedOfflineRefill(target)
 	}
@@ -250,7 +258,13 @@ func (s *Server) handlePublishPacket(sess *clientSession, first *PublishPacket) 
 	return s.handleBufferedPublishBatch(sess, first, store, queue)
 }
 
-func (s *Server) handleBufferedPublishBatch(sess *clientSession, p *PublishPacket, store *ClusterSessionStore, queue *ClusterQueueStore) bool {
+//nolint:gocyclo // The batch state machine keeps admission, commit, and MQTT acknowledgments in wire order.
+func (s *Server) handleBufferedPublishBatch(
+	sess *clientSession,
+	p *PublishPacket,
+	store *ClusterSessionStore,
+	queue *ClusterQueueStore,
+) bool {
 	batch := mqttPublishBatch{store: store, queue: queue}
 	type pubAck struct {
 		packetID uint16
@@ -275,7 +289,7 @@ func (s *Server) handleBufferedPublishBatch(sess *clientSession, p *PublishPacke
 		code := ReasonSuccess
 		if auth := s.cfg.Authenticator; auth != nil && !auth.AuthorizeMQTT(sess.username, sess.clientID, "publish", p.Topic, 1, false) {
 			code = ReasonNotAuthorized
-		} else if _, err := s.publishOriginWithBatch(p.Topic, p.Payload, 1, false, p.Properties, true, &batch); err != nil {
+		} else if _, err := s.publishOriginWithBatch(p.Topic, p.Payload, 1, false, &p.Properties, true, &batch); err != nil {
 			code = ReasonUnspecifiedError
 		}
 		replies[count] = pubAck{packetID: p.PacketID, code: code, through: batch.count}

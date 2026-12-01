@@ -50,14 +50,16 @@ func TestPublishWindowKeepsBatchesInFlight(t *testing.T) {
 func TestPublishWindowFillsOneSyncWithSixteenFullBatches(t *testing.T) {
 	w := newWindowRig(t, nil)
 	w.wf.holdCommits()
-	w.start()
 
-	var all []string
-	for i := range 16 {
-		bodies := numbered("m", 64*i, 64*i+64)
-		all = append(all, bodies...)
-		w.sendBatch(i+1, bodies...)
+	// Queue a full window before starting the processor. An empty frame queue
+	// between sends can legitimately flush the leading batch early.
+	all := numbered("m", 0, 1024)
+	require.GreaterOrEqual(t, cap(w.conn.FrameQueue), 3*len(all))
+	for _, body := range all {
+		w.send("", w.queue, body, false)
 	}
+	w.start()
+	require.Eventually(t, func() bool { return w.wf.inFlight() == 16 }, 5*time.Second, time.Millisecond)
 	w.wf.release()
 	w.requireAcked(len(all))
 

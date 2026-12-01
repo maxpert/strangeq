@@ -304,18 +304,24 @@ func collectIndexedShared(node *subscriptionIndexNode, groups *[]*sharedSubscrip
 	}
 }
 
-func (idx *subscriptionIndex) matchNode(node *subscriptionIndexNode, levels []string, depth int, dollarTopic bool, matched map[string]byte) {
+func (idx *subscriptionIndex) matchNode(
+	node *subscriptionIndexNode,
+	levels []string,
+	depth int,
+	dollarTopic bool,
+	matched map[string]byte,
+) {
 	if node == nil {
 		return
 	}
 	if depth == len(levels) {
 		collectIndexedClients(node, matched)
-		if !(depth == 0 && dollarTopic) {
+		if depth != 0 || !dollarTopic {
 			collectIndexedClients(node.children["#"], matched)
 		}
 		return
 	}
-	if !(depth == 0 && dollarTopic) {
+	if depth != 0 || !dollarTopic {
 		collectIndexedClients(node.children["#"], matched)
 		idx.matchNode(node.children["+"], levels, depth+1, dollarTopic, matched)
 	}
@@ -348,18 +354,24 @@ func (idx *subscriptionIndex) matchShared(topic string, nextSequence func() uint
 	return out
 }
 
-func (idx *subscriptionIndex) matchSharedNode(node *subscriptionIndexNode, levels []string, depth int, dollarTopic bool, groups *[]*sharedSubscriptionGroup) {
+func (idx *subscriptionIndex) matchSharedNode(
+	node *subscriptionIndexNode,
+	levels []string,
+	depth int,
+	dollarTopic bool,
+	groups *[]*sharedSubscriptionGroup,
+) {
 	if node == nil {
 		return
 	}
 	if depth == len(levels) {
 		collectIndexedShared(node, groups)
-		if !(depth == 0 && dollarTopic) {
+		if depth != 0 || !dollarTopic {
 			collectIndexedShared(node.children["#"], groups)
 		}
 		return
 	}
-	if !(depth == 0 && dollarTopic) {
+	if depth != 0 || !dollarTopic {
 		collectIndexedShared(node.children["#"], groups)
 		idx.matchSharedNode(node.children["+"], levels, depth+1, dollarTopic, groups)
 	}

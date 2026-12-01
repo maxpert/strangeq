@@ -80,14 +80,16 @@ func (s *peerTakeoverRequeueGate) WaitReady(ctx context.Context, queue string) e
 
 func (s *peerTakeoverRequeueGate) RequeueRecoveryWindow() time.Duration { return 2 * time.Second }
 
-func (s *peerTakeoverRequeueGate) QueueDepth(_ context.Context, queue string) (uint64, uint64, error) {
+func (s *peerTakeoverRequeueGate) QueueDepth(
+	_ context.Context,
+	queue string,
+) (ready, unacknowledged uint64, err error) {
 	s.unackChecks.Add(1)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	ready := uint64(len(s.queues[queue]))
-	var unacknowledged uint64
-	for _, delivery := range s.inflight {
-		if delivery.queue == queue {
+	ready = uint64(len(s.queues[queue]))
+	for id := range s.inflight {
+		if s.inflight[id].queue == queue {
 			unacknowledged++
 		}
 	}
@@ -122,7 +124,7 @@ func connectTakeoverTestClient(t *testing.T, srv *Server) *takeoverTestClient {
 	})
 	ack, ok := client.recv(t).(*ConnAckPacket)
 	require.True(t, ok)
-	require.Equal(t, byte(ConnAckAccepted), ack.ReasonCode)
+	require.Equal(t, ConnAckAccepted, ack.ReasonCode)
 	return client
 }
 
@@ -347,13 +349,13 @@ func TestGracefulPersistentResumeSkipsPeerWatcherWithoutOldReservations(t *testi
 	require.True(t, replacementClaim.SessionPresent)
 	require.False(t, replacementClaim.PrevConnected)
 	srv := NewServer(Config{PersistentStore: replacementStore})
-	replacement := readyPersistentTestSession("graceful-resume", replacementClaim)
+	replacement := readyPersistentTestSession("graceful-resume", &replacementClaim)
 	srv.clients[replacement.clientID] = replacement
 	require.NoError(t, replacementStore.EnqueueOffline(t.Context(), replacement.clientID, replacement.queueGeneration, OfflineMessage{
 		Topic: "jobs/ready-race", Payload: []byte("ready-race"), QoS: 1,
 	}))
 
-	srv.watchPeerRequeues(replacement, replacementClaim)
+	srv.watchPeerRequeues(replacement, &replacementClaim)
 	require.Eventually(t, func() bool { return offline.unackChecks.Load() != 0 }, time.Second, time.Millisecond)
 	select {
 	case packet := <-replacement.outbox:
@@ -371,11 +373,11 @@ func TestCommittedPublishRefillsReadyReplacementWithSameQueueGeneration(t *testi
 			store := newTestClusterStore(t, 7, clustermqtt.NewMachine(nil), offline)
 			claim := claimPersistentTestSession(t, store, "replacement")
 			srv := NewServer(Config{PersistentStore: store})
-			previous := readyPersistentTestSession("replacement", claim)
+			previous := readyPersistentTestSession("replacement", &claim)
 			if !sameGeneration {
 				claim.QueueGeneration++
 			}
-			replacement := readyPersistentTestSession("replacement", claim)
+			replacement := readyPersistentTestSession("replacement", &claim)
 			replacement.ready = make(chan struct{})
 			t.Cleanup(replacement.markReady)
 			srv.clients[replacement.clientID] = replacement

@@ -109,8 +109,8 @@ setup and port selection, see [TLS configuration](docs/TLS.md).
 3. **Audit logging**: management API mutations write structured audit records
    to the broker log. That's not a durable audit trail, and AMQP operations
    aren't audited.
-4. **Virtual hosts**: a vhost is a permission key only. Queues and exchanges
-   aren't separated by vhost. Raft and cluster modes accept only `/`.
+4. **Virtual hosts**: the broker accepts only `/`. Queues and exchanges share
+   that namespace.
 
 ## Security Checklist
 

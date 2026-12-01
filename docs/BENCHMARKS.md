@@ -16,6 +16,9 @@ below.
 
 ## Setup
 
+This setup applies to the original macOS AMQP comparison. Later sections give
+the configuration and measurement method for each follow-up.
+
 - **Machine:** Apple M4 Max, 16 cores, 64 GB RAM, macOS 27.2.1, local SSD.
 - **StrangeQ:** built from the commit that added this page, Go 1.27.3.
 - **RabbitMQ:** 4.4.0 from Homebrew on Erlang/OTP 29 (Homebrew), no plugins.
@@ -23,15 +26,17 @@ below.
   amqp091-go), for both brokers.
 - **One broker at a time.** Each run started a fresh broker with an empty data directory.
 
-### Durability is matched
+### Publisher confirmation durability
 
-Each StrangeQ mode was paired with the RabbitMQ mode that makes the same promise before
-it confirms a publish.
+The comparisons pair brokers by whether a publisher confirm waits for a
+filesystem sync.
 
 | Topology | StrangeQ | RabbitMQ | Before the confirm |
 |---|---|---|---|
-| Single node | Raft journal, `storage.durability: process` | Classic queues | Neither syncs to disk. Both survive a broker process crash while the OS stays up. |
+| Single node | Raft journal, `storage.durability: process` | Classic queues | Publisher confirms can arrive before a filesystem sync. Classic can also confirm after a consumer acknowledges a message that has yet to be written. |
 | 3-node cluster | Raft journal, `storage.durability: barrier` | Quorum queues | Both write to a majority of nodes and issue `F_BARRIERFSYNC` there. |
+
+[RabbitMQ publisher confirmation behavior](https://www.rabbitmq.com/blog/2025/01/17/how-are-the-messages-stored#what-about-fsync).
 
 RabbitMQ syncs its quorum queue log with Erlang's `file:datasync`. On macOS, Erlang/OTP
 implements that call with `F_BARRIERFSYNC` (we checked the Erlang/OTP source), which is
@@ -288,6 +293,41 @@ The historical v0.15.0 single-broker barrier build reached 82,266 deliveries/s
 when rerun on the same host with the same client settings. It used the storage
 engine from that release.
 
+
+#### Local append overlap and publish admission
+
+A follow-up used the same durable 1 KiB AMQP workload with 20-second windows
+and four pinned CPUs per broker. The StrangeQ data shard had one voter.
+The local journal can start the next write while Raft applies the preceding
+durable batch. Tests hold each write's barrier independently and verify that
+a failed application leaves a restartable commit prefix.
+
+A labeled two-second trace attributed 1,920 of 2,397 hot-shard append jobs to
+settlement or claims without publishes. Of those jobs, 1,468 occurred while
+the producer reader was parked. The ordered publisher now waits only when
+its complete batch cannot reserve room against the queue depth estimate. A
+consumer drain or reservation release wakes that wait directly.
+
+| Broker or mode | Deliveries/s by run | Peak RSS MiB | Published messages per sync | Producer parked seconds |
+|---|---:|---:|---:|---:|
+| Local append overlap with half-depth reader gate | 28,339 / 23,421 | 69–70 | 32.39 / 32.93 | 11.62 / 11.71 |
+| Local append overlap with event-driven admission | 25,351 / 29,841 | 73–75 | 31.68 / 31.48 | 10.77 / 9.86 |
+| RabbitMQ Classic | 48,610 | 258 | | |
+
+All runs confirmed and drained without loss. Physical sync times varied
+between runs. The shorter producer parks did not yield a repeatable
+throughput gain or increase the number of publishes per sync. A second
+two-second trace with event-driven admission counted 1,356 settlement or
+claim jobs without publishes among 2,012 hot-shard append jobs.
+At the start of 647 of those writes, the producer's frame processor was
+waiting for input and its reader was blocked on the socket. The trace
+recorded 23.8 ms of cumulative blocking in ordered proposal routing and
+admission, including 2.9 ms in Raft proposal admission. The sample gives
+little evidence that a different admission lock would fill the
+settlement-only writes.
+
+[Local append overlap samples](benchmarks/amqp-local-append-2026-11-30.jsonl) ·
+[Event-driven admission samples](benchmarks/amqp-depth-admission-2026-11-30.jsonl).
 
 ## MQTT 5 head-to-head
 
@@ -551,6 +591,15 @@ eight unacknowledged online messages. The eight online replays retained their
 original packet IDs and had `DUP=1`.
 [Upgrade sample](benchmarks/mqtt-2026-11-30/persistent-msgp-upgrade.jsonl) ·
 [Process-kill samples](benchmarks/mqtt-2026-11-30/persistent-msgp-recovery.jsonl).
+
+With local append overlap enabled, the unrestricted one-publisher follow-up
+reached 19,375 end-to-end msg/s at 38 MiB peak RSS. RabbitMQ Classic reached
+22,168 msg/s at 289 MiB. Both drained without missing, duplicate, or
+reordered messages. The new StrangeQ build recovered all 100 offline
+messages and replayed all eight unacknowledged messages with their original
+packet IDs and `DUP=1` after a process kill.
+[Head-to-head sample](benchmarks/mqtt-2026-11-30/persistent-local-append-classic.jsonl) ·
+[Process-kill samples](benchmarks/mqtt-2026-11-30/persistent-local-append-recovery.jsonl).
 
 #### Three-voter StrangeQ check
 

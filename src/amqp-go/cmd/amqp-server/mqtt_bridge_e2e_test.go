@@ -29,7 +29,8 @@ func TestAMQPMQTTBridgeBothDirectionsWithoutLoop(t *testing.T) {
 	go func() { _ = amqpServer.Start() }()
 	require.Eventually(t, amqpServer.IsListening, 5*time.Second, 10*time.Millisecond)
 
-	mqttServer, err := newMQTTGateway(mqtt.Config{Address: "127.0.0.1:0"}, node, clusterBroker)
+	mqttConfig := mqtt.Config{Address: "127.0.0.1:0"}
+	mqttServer, err := newMQTTGateway(&mqttConfig, node, clusterBroker)
 	require.NoError(t, err)
 	disabledBridge, err := configureMQTTBridge(false, clusterBroker, mqttServer, nil)
 	require.NoError(t, err)

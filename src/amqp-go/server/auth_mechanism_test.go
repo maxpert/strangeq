@@ -1,7 +1,10 @@
 package server
 
 import (
+	"context"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 // These tests pin item ②'s honest half: protocol.Connection.AuthMechanism is
@@ -20,6 +23,7 @@ func newAuthServerWithFile(t *testing.T) *Server {
 	if err != nil {
 		t.Fatalf("build auth server: %v", err)
 	}
+	t.Cleanup(func() { require.NoError(t, srv.Shutdown(context.Background())) })
 	return srv
 }
 
@@ -77,6 +81,7 @@ func TestHandleConnectionStartOK_MechanismEmptyWhenAuthDisabled(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build unauthenticated server: %v", err)
 	}
+	t.Cleanup(func() { require.NoError(t, srv.Shutdown(context.Background())) })
 	conn := newLoopbackPipeConn(t)
 
 	if err := srv.handleConnectionStartOK(conn, startOKPayload(t, "PLAIN", []byte("\x00guest\x00guest"))); err != nil {

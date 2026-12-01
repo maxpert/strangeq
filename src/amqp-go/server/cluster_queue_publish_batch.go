@@ -79,7 +79,7 @@ func (b *ClusterBroker) PublishMessageBatchResults(queue string, messages []*pro
 			end++
 		}
 		if end-start < 2 {
-			complete(start, b.publishDirectItem(newCapacityWaiter(nil), queue, items[start]))
+			complete(start, b.publishDirectItem(newCapacityWaiter(nil), queue, &items[start]))
 			start++
 			continue
 		}
@@ -108,22 +108,10 @@ func (b *ClusterBroker) publishDirectBatch(queue string, items []clusterQueuePub
 	for offset < len(items) {
 		remaining := items[offset:]
 		if len(remaining) == 1 {
-			complete(offset, b.publishDirectItem(wait, queue, remaining[0]))
+			complete(offset, b.publishDirectItem(wait, queue, &remaining[0]))
 			break
 		}
-		probe, err := b.capacity.admit(wait, key)
-		if err != nil {
-			failRemaining(err)
-			break
-		}
-		records := make([]clusterqueue.PublishRecord, len(remaining))
-		for i := range remaining {
-			records[i] = remaining[i].record
-		}
-		ctx, cancel := clusterContext()
-		wire, err := b.submitPublishBatch(ctx, target, records, clusterqueue.PublishTag{})
-		cancel()
-		wait.reachedShard(err)
+		result, probe, err := b.submitDirectBatchAttempt(wait, key, target, remaining)
 		if err != nil {
 			if isBusy(err) {
 				b.capacity.refused(key, probe)
@@ -137,57 +125,90 @@ func (b *ClusterBroker) publishDirectBatch(queue string, items []clusterQueuePub
 			failRemaining(err)
 			break
 		}
-		result, err := clusterqueue.DecodeResponse(wire)
-		if err != nil {
-			b.capacity.released(key, probe)
-			failRemaining(err)
-			break
-		}
-		outcome := result.Err()
-		want := uint64(len(remaining))
-		valid := outcome == nil && result.Count == want ||
-			(errors.Is(outcome, clusterqueue.ErrCapacity) || errors.Is(outcome, clusterqueue.ErrMaxLength) ||
-				errors.Is(outcome, clusterqueue.ErrIDsExhausted)) && result.Count < want ||
-			outcome != nil && result.Count == 0
-		if !valid {
-			b.capacity.released(key, probe)
-			failRemaining(fmt.Errorf("invalid cluster queue publish batch outcome (count %d)", result.Count))
-			break
-		}
-		committed := int(result.Count)
-		if committed > 0 {
-			logical := 0
-			for _, item := range remaining[:committed] {
-				logical += item.logical
-			}
-			b.depth.observePublish(queue, result.Queue, logical, committed)
-		}
-		capacityRefused := errors.Is(outcome, clusterqueue.ErrCapacity)
-		if capacityRefused {
-			b.capacity.refused(key, probe)
-		} else {
-			b.capacity.accepted(key)
-		}
-		for index := offset; index < offset+committed; index++ {
-			complete(index, nil)
-		}
+		committed, err := b.applyDirectBatchResult(queue, key, remaining, offset, &result, probe, complete)
 		offset += committed
-		switch {
-		case outcome == nil, capacityRefused:
-		case errors.Is(outcome, clusterqueue.ErrQueueNotFound), errors.Is(outcome, clusterqueue.ErrQueueIncarnation):
-			failRemaining(broker.ErrNoRoute)
-			return
-		case errors.Is(outcome, clusterqueue.ErrMaxLength):
-			failRemaining(broker.ErrMaxLengthExceeded)
-			return
-		default:
-			failRemaining(outcome)
+		if err != nil {
+			failRemaining(err)
 			return
 		}
 	}
 }
 
-func (b *ClusterBroker) publishDirectItem(wait *capacityWaiter, queue string, item clusterQueuePublishItem) error {
+func (b *ClusterBroker) submitDirectBatchAttempt(
+	wait *capacityWaiter,
+	key string,
+	target clusterTarget,
+	items []clusterQueuePublishItem,
+) (result clusterqueue.QueueResponse, probe bool, err error) {
+	probe, err = b.capacity.admit(wait, key)
+	if err != nil {
+		return result, probe, err
+	}
+	records := make([]clusterqueue.PublishRecord, len(items))
+	for i := range items {
+		records[i] = items[i].record
+	}
+	ctx, cancel := clusterContext()
+	wire, err := b.submitPublishBatch(ctx, target, records, clusterqueue.PublishTag{})
+	cancel()
+	wait.reachedShard(err)
+	if err != nil {
+		return result, probe, err
+	}
+	result, err = clusterqueue.DecodeResponse(wire)
+	return result, probe, err
+}
+
+func (b *ClusterBroker) applyDirectBatchResult(
+	queue, key string,
+	items []clusterQueuePublishItem,
+	offset int,
+	result *clusterqueue.QueueResponse,
+	probe bool,
+	complete func(int, error),
+) (int, error) {
+	outcome := result.Err()
+	if !validDirectBatchResult(result.Count, uint64(len(items)), outcome) {
+		b.capacity.released(key, probe)
+		return 0, fmt.Errorf("invalid cluster queue publish batch outcome (count %d)", result.Count)
+	}
+	committed := boundedClusterCount(result.Count, len(items))
+	if committed > 0 {
+		logical := 0
+		for i := range items[:committed] {
+			logical += items[i].logical
+		}
+		b.depth.observePublish(queue, result.Queue, logical, committed)
+	}
+	capacityRefused := errors.Is(outcome, clusterqueue.ErrCapacity)
+	if capacityRefused {
+		b.capacity.refused(key, probe)
+	} else {
+		b.capacity.accepted(key)
+	}
+	for index := offset; index < offset+committed; index++ {
+		complete(index, nil)
+	}
+	switch {
+	case outcome == nil, capacityRefused:
+		return committed, nil
+	case errors.Is(outcome, clusterqueue.ErrQueueNotFound), errors.Is(outcome, clusterqueue.ErrQueueIncarnation):
+		return committed, broker.ErrNoRoute
+	case errors.Is(outcome, clusterqueue.ErrMaxLength):
+		return committed, broker.ErrMaxLengthExceeded
+	default:
+		return committed, outcome
+	}
+}
+
+func validDirectBatchResult(count, want uint64, outcome error) bool {
+	return outcome == nil && count == want ||
+		(errors.Is(outcome, clusterqueue.ErrCapacity) || errors.Is(outcome, clusterqueue.ErrMaxLength) ||
+			errors.Is(outcome, clusterqueue.ErrIDsExhausted)) && count < want ||
+		outcome != nil && count == 0
+}
+
+func (b *ClusterBroker) publishDirectItem(wait *capacityWaiter, queue string, item *clusterQueuePublishItem) error {
 	result, err := b.publishRecordWaiting(wait, clusterTarget{Queue: queue}, item.record, item.logical, nil)
 	if err == nil {
 		err = result.Err()

@@ -77,7 +77,8 @@ func TestRandomBodyVerificationRejectsCorruption(t *testing.T) {
 		}, protocol)
 	}()
 	sub := &client{Conn: conn, reader: bufio.NewReader(conn)}
-	err := receiveLoop(sub, cfg, time.Now(), time.Now(), newDeliveryTracker(1))
+	numbers := benchmarkNumbers{publishers: 1}
+	err := receiveLoop(sub, &cfg, numbers, time.Now(), time.Now(), newDeliveryTracker(1))
 	if err == nil || !strings.Contains(err.Error(), "invalid message body publisher=0 sequence=1") {
 		t.Fatalf("receiveLoop returned %v, want corrupt body error", err)
 	}

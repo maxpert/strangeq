@@ -149,6 +149,7 @@ func (b *Bridge) PublishMQTT(topic string, payload []byte, qos uint8, retain boo
 	})
 }
 
+//nolint:gocyclo // Consumer repair, decoding, and settlement remain together to preserve delivery ordering.
 func (b *Bridge) consumeIngress(ingressReady <-chan struct{}) {
 	defer b.wg.Done()
 	if ingressReady != nil {
@@ -221,9 +222,7 @@ func (b *Bridge) ensureConsumer() {
 	b.consumerMu.Unlock()
 }
 
-func bridgeMetadata(headers map[string]interface{}) (uint8, bool, error) {
-	var qos uint8
-	var retain bool
+func bridgeMetadata(headers map[string]interface{}) (qos uint8, retain bool, err error) {
 	if raw, ok := headers[headerQoS]; ok {
 		var numeric int64
 		switch value := raw.(type) {

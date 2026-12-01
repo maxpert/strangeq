@@ -57,28 +57,30 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.27.3'
+          go-version: '1.27.4'
           # Module root is src/amqp-go (see the matching note in build.yml).
           cache-dependency-path: src/amqp-go/go.sum
 
       - name: Get version
         id: version
+        env:
+          TAG: ${{ inputs.version || github.ref_name }}
         run: |
-          if [ "${{ github.event_name }}" = "push" ]; then
-            echo "version=${{ github.ref_name }}" >> $GITHUB_OUTPUT
-          else
-            echo "version=${{ github.event.inputs.version }}" >> $GITHUB_OUTPUT
+          if [[ ! "$TAG" =~ ^v[[:alnum:]][[:alnum:].+_-]*$ ]]; then
+            echo "Use a release version such as v1.0.0 or v1.0.0-rc.1" >&2
+            exit 1
           fi
+          printf 'version=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
         shell: bash
 
       - name: Build binary and create package
         env:
+          TAG: ${{ steps.version.outputs.version }}
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: 0
         run: |
           cd src/amqp-go
-          TAG="${{ steps.version.outputs.version }}"
           VERSION="${TAG#v}"
           BINARY_NAME="amqp-server"
           PACKAGE_NAME="amqp-server-${VERSION}-${{ matrix.os }}-${{ matrix.arch }}"
@@ -142,11 +144,6 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Get version tag
-        id: version
-        run: echo "tag=${{ github.ref_name }}" >> $GITHUB_OUTPUT
-        shell: bash
-
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
@@ -158,8 +155,8 @@ jobs:
       - name: Create release if needed
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
         run: |
-          TAG="${{ steps.version.outputs.tag }}"
           # Check if release exists, create if it doesn't
           if ! gh release view "$TAG" &>/dev/null; then
             echo "Creating release for tag $TAG"
@@ -175,8 +172,8 @@ jobs:
       - name: Upload release assets
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
         run: |
-          TAG="${{ steps.version.outputs.tag }}"
           for dir in artifacts/*/; do
             for file in "${dir}"*; do
               if [ -f "$file" ]; then

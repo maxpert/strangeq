@@ -171,8 +171,12 @@ type PersistentSessionStore interface {
 	RemoveSubscription(ctx context.Context, clientID string, epoch uint64, filter string, nowUnixNS int64) (fenced bool, err error)
 	RecordQoS2Inbound(ctx context.Context, clientID string, epoch uint64, packetID uint16, nowUnixNS int64) (duplicate, fenced bool, err error)
 	ReleaseQoS2Inbound(ctx context.Context, clientID string, epoch uint64, packetID uint16, nowUnixNS int64) (fenced bool, err error)
-	RecordQoS2Outgoing(ctx context.Context, clientID string, epoch uint64, record clustermqtt.QoS2OutgoingRecord, nowUnixNS int64) (fenced bool, err error)
-	AdvanceQoS2Outgoing(ctx context.Context, clientID string, epoch uint64, packetID uint16, stage byte, nowUnixNS int64) (fenced bool, err error)
+	RecordQoS2Outgoing(
+		ctx context.Context, clientID string, epoch uint64, record clustermqtt.QoS2OutgoingRecord, nowUnixNS int64,
+	) (fenced bool, err error)
+	AdvanceQoS2Outgoing(
+		ctx context.Context, clientID string, epoch uint64, packetID uint16, stage byte, nowUnixNS int64,
+	) (fenced bool, err error)
 	ReleaseQoS2Outgoing(ctx context.Context, clientID string, epoch uint64, packetID uint16, nowUnixNS int64) (fenced bool, err error)
 	EnqueueOffline(ctx context.Context, clientID string, queueGeneration uint64, msg OfflineMessage) error
 	DrainOffline(ctx context.Context, clientID string, queueGeneration uint64, maxCount int) ([]OfflineMessage, error)
@@ -303,6 +307,8 @@ func (s *ClusterSessionStore) RecoverOwnedSessions(ctx context.Context, nowUnixN
 // page. A normal cursor sequence consumes one sorted candidate snapshot, so
 // later pages do not rescan the session table. Every saved candidate is still
 // revalidated by its epoch-fenced command before recovery mutates it.
+//
+//nolint:gocyclo // Candidate paging and epoch-fenced recovery are one ordered replicated operation.
 func (s *ClusterSessionStore) RecoverOwnedSessionsAfter(ctx context.Context, nowUnixNS int64, afterClientID string) (RecoveryBatch, error) {
 	s.recoveryMu.Lock()
 	defer s.recoveryMu.Unlock()
@@ -603,9 +609,13 @@ func (s *ClusterSessionStore) CompleteRecoveredWill(ctx context.Context, clientI
 
 // BeginWillPublish performs an authoritative epoch/deadline check at the send
 // boundary. The replicated publishing bit grants one healthy publisher.
-func (s *ClusterSessionStore) BeginWillPublish(ctx context.Context, pending RecoveredWill, nowUnixNS int64) (uint64, bool, bool, error) {
+func (s *ClusterSessionStore) BeginWillPublish(
+	ctx context.Context,
+	pending RecoveredWill,
+	nowUnixNS int64,
+) (attemptID uint64, ready, fenced bool, err error) {
 	nowNS := s.nowNS(nowUnixNS)
-	attemptID := pending.AttemptID
+	attemptID = pending.AttemptID
 	if attemptID == 0 {
 		attemptID = s.willAttempt.Add(1)
 	}
@@ -625,7 +635,7 @@ func (s *ClusterSessionStore) BeginWillPublish(ctx context.Context, pending Reco
 	if rep.Duplicate {
 		return rep.WillAttemptID, false, false, ErrWillPublishBusy
 	}
-	ready := !rep.Duplicate && (rep.WillPublishAtNS == 0 || nowNS >= rep.WillPublishAtNS)
+	ready = !rep.Duplicate && (rep.WillPublishAtNS == 0 || nowNS >= rep.WillPublishAtNS)
 	return rep.WillAttemptID, ready, false, nil
 }
 
@@ -721,7 +731,13 @@ func (s *ClusterSessionStore) ReleaseQoS2Inbound(ctx context.Context, clientID s
 	return rep.Fenced, nil
 }
 
-func (s *ClusterSessionStore) RecordQoS2Outgoing(ctx context.Context, clientID string, epoch uint64, record clustermqtt.QoS2OutgoingRecord, nowUnixNS int64) (bool, error) {
+func (s *ClusterSessionStore) RecordQoS2Outgoing(
+	ctx context.Context,
+	clientID string,
+	epoch uint64,
+	record clustermqtt.QoS2OutgoingRecord,
+	nowUnixNS int64,
+) (bool, error) {
 	rep, err := s.submit(ctx, clustermqtt.Command{Op: clustermqtt.OpRecordQoS2Outgoing, RecordQoS2Outgoing: &clustermqtt.QoS2OutgoingCmd{
 		ClientID: clientID, Epoch: epoch, Record: record, NowUnixNS: s.nowNS(nowUnixNS),
 	}})
@@ -731,7 +747,14 @@ func (s *ClusterSessionStore) RecordQoS2Outgoing(ctx context.Context, clientID s
 	return rep.Fenced, nil
 }
 
-func (s *ClusterSessionStore) AdvanceQoS2Outgoing(ctx context.Context, clientID string, epoch uint64, packetID uint16, stage byte, nowUnixNS int64) (bool, error) {
+func (s *ClusterSessionStore) AdvanceQoS2Outgoing(
+	ctx context.Context,
+	clientID string,
+	epoch uint64,
+	packetID uint16,
+	stage byte,
+	nowUnixNS int64,
+) (bool, error) {
 	rep, err := s.submit(ctx, clustermqtt.Command{Op: clustermqtt.OpAdvanceQoS2Outgoing, AdvanceQoS2Outgoing: &clustermqtt.QoS2OutgoingCmd{
 		ClientID: clientID, Epoch: epoch, PacketID: packetID, Stage: stage, NowUnixNS: s.nowNS(nowUnixNS),
 	}})
@@ -741,7 +764,13 @@ func (s *ClusterSessionStore) AdvanceQoS2Outgoing(ctx context.Context, clientID 
 	return rep.Fenced, nil
 }
 
-func (s *ClusterSessionStore) ReleaseQoS2Outgoing(ctx context.Context, clientID string, epoch uint64, packetID uint16, nowUnixNS int64) (bool, error) {
+func (s *ClusterSessionStore) ReleaseQoS2Outgoing(
+	ctx context.Context,
+	clientID string,
+	epoch uint64,
+	packetID uint16,
+	nowUnixNS int64,
+) (bool, error) {
 	rep, err := s.submit(ctx, clustermqtt.Command{Op: clustermqtt.OpReleaseQoS2Outgoing, ReleaseQoS2Outgoing: &clustermqtt.QoS2OutgoingCmd{
 		ClientID: clientID, Epoch: epoch, PacketID: packetID, NowUnixNS: s.nowNS(nowUnixNS),
 	}})
@@ -753,6 +782,8 @@ func (s *ClusterSessionStore) ReleaseQoS2Outgoing(ctx context.Context, clientID 
 
 // EnqueueOffline appends a QoS 1/2 message to the client's durable offline queue.
 // QoS 0 messages are ignored per MQTT specification.
+//
+//nolint:gocritic // PersistentSessionStore accepts a value snapshot that implementations own.
 func (s *ClusterSessionStore) EnqueueOffline(ctx context.Context, clientID string, queueGeneration uint64, msg OfflineMessage) error {
 	if msg.QoS == 0 {
 		return nil
@@ -765,7 +796,12 @@ func (s *ClusterSessionStore) EnqueueOffline(ctx context.Context, clientID strin
 }
 
 // DrainOffline pops up to maxCount queued offline messages for clientID in FIFO order.
-func (s *ClusterSessionStore) DrainOffline(ctx context.Context, clientID string, queueGeneration uint64, maxCount int) ([]OfflineMessage, error) {
+func (s *ClusterSessionStore) DrainOffline(
+	ctx context.Context,
+	clientID string,
+	queueGeneration uint64,
+	maxCount int,
+) ([]OfflineMessage, error) {
 	if s.offline == nil {
 		return nil, ErrOfflineStoreNil
 	}
@@ -869,7 +905,10 @@ func (s *ClusterSessionStore) Expire(ctx context.Context, nowUnixNS int64) (uint
 // ExpireDue proposes an expiry sweep only when the committed local state has a
 // configured deadline at or before nowUnixNS. It is intended for periodic
 // gateway maintenance; Expire remains the unconditional/manual operation.
-func (s *ClusterSessionStore) ExpireDue(ctx context.Context, nowUnixNS int64) (uint32, uint32, error) {
+func (s *ClusterSessionStore) ExpireDue(
+	ctx context.Context,
+	nowUnixNS int64,
+) (expiredSessions, expiredRetained uint32, err error) {
 	nowUnixNS = s.nowNS(nowUnixNS)
 	deadline, ok := s.machine.NextExpiryDeadline()
 	if !ok || nowUnixNS < deadline {
@@ -878,7 +917,10 @@ func (s *ClusterSessionStore) ExpireDue(ctx context.Context, nowUnixNS int64) (u
 	return s.expireAt(ctx, nowUnixNS)
 }
 
-func (s *ClusterSessionStore) expireAt(ctx context.Context, nowUnixNS int64) (uint32, uint32, error) {
+func (s *ClusterSessionStore) expireAt(
+	ctx context.Context,
+	nowUnixNS int64,
+) (expiredSessions, expiredRetained uint32, err error) {
 	rep, err := s.submit(ctx, clustermqtt.Command{
 		Op:     clustermqtt.OpExpire,
 		Expire: &clustermqtt.ExpireCmd{NowUnixNS: nowUnixNS},

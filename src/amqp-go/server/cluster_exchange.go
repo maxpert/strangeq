@@ -545,12 +545,17 @@ func (b *ClusterBroker) DeclareExchange(name, kind string, durable, autoDelete, 
 			name          string
 			want, current bool
 		}{
-			{"durable", durable, current.Durable},
-			{"auto_delete", autoDelete, current.AutoDelete},
+			{clusterFieldDurable, durable, current.Durable},
+			{clusterFieldAutoDelete, autoDelete, current.AutoDelete},
 			{"internal", internal, current.Internal},
 		} {
 			if field.want != field.current {
-				return broker.ExchangeDeclarationMismatch(name, field.name, "'"+strconv.FormatBool(field.want)+"'", "'"+strconv.FormatBool(field.current)+"'")
+				return broker.ExchangeDeclarationMismatch(
+					name,
+					field.name,
+					"'"+strconv.FormatBool(field.want)+"'",
+					"'"+strconv.FormatBool(field.current)+"'",
+				)
 			}
 		}
 	}

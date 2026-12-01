@@ -14,16 +14,13 @@ before its queue is bound has nowhere to go.
 Basic publishers wait for a publisher confirm. A confirm means the broker stored
 the message, not that a consumer handled it. Whether it survives a restart
 depends on persistent delivery mode, a durable queue and
-[`storage.durability`](QUICKSTART.md#pick-a-storage-engine). These examples skip
+[`storage.durability`](QUICKSTART.md#storage-and-durability). These examples skip
 reconnect handling and most error handling, which real applications need. The
 RPC clients allow one call in flight at a time.
 
-**On the Raft journal engine** (`cluster.local: true` or a cluster), exclusive
-queues are refused with `406 PRECONDITION_FAILED`. The fanout, topic and RPC
-examples below declare exclusive server-named queues, so they only run as
-written on the default standalone engine. On the Raft engine, declare a named,
-non-exclusive queue instead (for example `logs-worker-1`) and delete it when the
-consumer exits. See [Protocol limits](#protocol-limits).
+The fanout, topic and RPC examples declare exclusive server-named queues.
+Both single-node and clustered brokers support them. See
+[Protocol limits](#protocol-limits).
 
 ## Table of Contents
 
@@ -1016,8 +1013,6 @@ func consumeFromTopic(bindingKeys []string) {
 
 ## Protocol limits
 
-These apply to both engines:
-
 - SASL `PLAIN` and `ANONYMOUS` are the only mechanisms. `AMQPLAIN`, `EXTERNAL`
   and multi-step challenge-response aren't supported.
 - Priority queues, consumer priorities, single-active-consumer and lazy queues
@@ -1025,16 +1020,9 @@ These apply to both engines:
   `x-single-active-consumer`, `x-queue-mode`) are accepted and have no effect.
   `x-queue-type` is accepted too, so a client that declares `quorum` queues
   still works.
-- Alternate exchanges aren't implemented. The standalone engine stores the
-  `alternate-exchange` argument but doesn't route to it. The Raft engine
-  refuses it.
-- Virtual hosts don't isolate anything. The standalone engine checks
-  permissions per vhost name, but every vhost sees the same queues and
-  exchanges. The Raft engine only accepts `/`.
+- The broker accepts the default virtual host `/`.
 - `basic.qos` with `global=true` is accepted but applied per consumer. A nonzero
   prefetch size closes the connection with `540 NOT_IMPLEMENTED`.
-
-On the default standalone engine:
 
 - When a queue with `x-overflow=reject-publish` is full, a confirm-mode publish
   gets a `basic.nack`. Without confirms, a mandatory publish comes back as
@@ -1045,21 +1033,8 @@ On the default standalone engine:
   malformed per-message `expiration` counts as no per-message TTL, and any queue
   TTL still applies.
 
-On the Raft journal engine, these are refused:
-
-- transactions (`tx.select` closes the connection with `540 NOT_IMPLEMENTED`)
-- exclusive or auto-delete queues, and exclusive consumers
-- per-message `expiration`
-- `x-message-ttl`, `x-expires`, `x-max-length` and `x-max-length-bytes`
-- any dead-letter or overflow setup other than `x-dead-letter-exchange` with
-  `x-dead-letter-strategy=at-least-once` and `x-overflow=reject-publish` on a
-  durable queue
-- auto-delete exchanges, `alternate-exchange` and exchange-to-exchange bindings
-- virtual hosts other than `/`
-
-Refused queue and binding arguments close the channel with
-`406 PRECONDITION_FAILED`. See [the clustering guide](docs/CLUSTERING.md) for
-how replicated queues behave.
+See [Behavior and limits](docs/CLUSTERING.md#behavior-and-limits) for
+supported queue and exchange features.
 
 ## Next Steps
 

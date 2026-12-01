@@ -21,34 +21,38 @@ func (m *enumerableClusterMachine) SubmitEachShard(ctx context.Context, command 
 
 func TestClusterQueueDeclareSemanticEquivalenceAndErrors(t *testing.T) {
 	b := NewClusterBroker(&localClusterMachine{})
-	_, _, _, err := b.DeclareQueueWithOwner("q", true, false, false, map[string]interface{}{
+	declare := func(name string, durable, autoDelete, exclusive bool, args map[string]interface{}) error {
+		_, _, _, err := b.DeclareQueueWithOwner(name, durable, autoDelete, exclusive, args, "conn")
+		return err
+	}
+	err := declare("q", true, false, false, map[string]interface{}{
 		"x-message-ttl": int32(1000),
-	}, "conn")
+	})
 	require.NoError(t, err)
 
 	// Integer widths are one AMQP argument class, while the state machine still
 	// authoritatively checks the exact committed declaration on the retry.
-	_, _, _, err = b.DeclareQueueWithOwner("q", true, false, false, map[string]interface{}{
+	err = declare("q", true, false, false, map[string]interface{}{
 		"x-message-ttl": int64(1000),
-	}, "conn")
+	})
 	require.NoError(t, err)
 
-	_, _, _, err = b.DeclareQueueWithOwner("q", true, false, false, map[string]interface{}{
+	err = declare("q", true, false, false, map[string]interface{}{
 		"x-message-ttl": int32(2000),
-	}, "conn")
+	})
 	require.ErrorIs(t, err, broker.ErrInequivalentArgs)
 	require.Contains(t, err.Error(), "inequivalent arg 'x-message-ttl' for queue 'q' in vhost '/'")
 	require.Contains(t, err.Error(), "the value '2000' of type 'signedint'")
 
-	_, _, _, err = b.DeclareQueueWithOwner("q", false, false, false, map[string]interface{}{
+	err = declare("q", false, false, false, map[string]interface{}{
 		"x-message-ttl": int32(1000),
-	}, "conn")
+	})
 	require.ErrorIs(t, err, broker.ErrInequivalentArgs)
 	require.Contains(t, err.Error(), "inequivalent arg 'durable' for queue 'q' in vhost '/'")
 
-	_, _, _, err = b.DeclareQueueWithOwner("exclusive", false, false, true, nil, "conn")
+	err = declare("exclusive", false, false, true, nil)
 	require.NoError(t, err)
-	_, _, _, err = b.DeclareQueueWithOwner("exclusive", false, false, false, nil, "conn")
+	err = declare("exclusive", false, false, false, nil)
 	require.ErrorIs(t, err, broker.ErrQueueLocked)
 	require.Contains(t, err.Error(), "exclusive access")
 }

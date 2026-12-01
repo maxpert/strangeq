@@ -187,8 +187,9 @@ func TestRunExitCodes(t *testing.T) {
 func TestSetupFailuresCounted(t *testing.T) {
 	st := newStats()
 	cfg := benchConfig{url: deadURL, queue: "q", size: 8, prefetch: 1, multiAck: 1, confirmGrace: time.Second}
-	runProducer(context.Background(), cfg, cfg.plan(), 0, nil, st, nil)
-	runConsumer(context.Background(), cfg, cfg.plan(), 0, consSource, nil, st, nil)
+	pl := cfg.plan()
+	runProducer(context.Background(), &cfg, &pl, 0, nil, st, nil)
+	runConsumer(context.Background(), &cfg, &pl, 0, consSource, nil, st, nil)
 	if got := st.setupFailures.Load(); got != 2 {
 		t.Fatalf("setupFailures=%d, want 2", got)
 	}

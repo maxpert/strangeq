@@ -1,23 +1,23 @@
 # StrangeQ
 
-StrangeQ is an AMQP 0.9.1 message broker written in Go, built as a drop-in
-replacement for RabbitMQ, with an opt-in embedded MQTT 3.1.1 / 5.0 broker. It's
-one binary. RabbitMQ client libraries connect to it unchanged. Run it as a single
-node, or as a Raft cluster where each queue has up to three replicas. With three,
-a queue keeps working when one node goes down.
+StrangeQ is an AMQP 0.9.1 message broker written in Go, with an opt-in
+embedded MQTT 3.1.1 and 5.0 broker. Standard RabbitMQ client libraries can connect
+to it. Run one binary as a single node or as a Raft cluster with up to three
+replicas per queue. A queue with three replicas can keep committing when one
+node goes down. See [RabbitMQ compatibility](#rabbitmq-compatibility) for
+supported extensions and known differences.
 
 [![Build Status](https://github.com/maxpert/strangeq/actions/workflows/build.yml/badge.svg)](https://github.com/maxpert/strangeq/actions/workflows/build.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 ## Why StrangeQ
 
-In the AMQP workloads below, StrangeQ moved more messages than RabbitMQ 4.4
-on the same hardware with less memory at matched durability. The runs used
-the same laptop (Apple M4 Max, 16 cores, macOS 27.2.1), Go client, and settings,
-with one broker running at a time. Single node is StrangeQ `process` durability vs RabbitMQ
-classic queues: neither syncs to disk before confirming. The 3-node cluster is StrangeQ
-`barrier` durability vs RabbitMQ quorum queues: both sync on a majority before
-confirming. Publisher confirms and manual acks everywhere, unique random bodies.
+In these earlier AMQP runs, StrangeQ delivered more messages at lower peak RSS
+in the reported profiles. The runs used an Apple M4 Max laptop, the same Go
+client, publisher confirms, manual acknowledgments and unique random bodies.
+The single-node comparison used StrangeQ `process` durability and RabbitMQ 4.4
+Classic. The three-node comparison used StrangeQ `barrier` durability and
+RabbitMQ quorum queues, which both sync on a majority before confirming.
 
 | Workload | StrangeQ msgs/s | RabbitMQ msgs/s | Ratio | Peak RSS StrangeQ / RabbitMQ (MiB) |
 |---|---:|---:|---:|---:|
@@ -41,8 +41,11 @@ the versions, run counts, the method, and the commands to rerun them yourself.
 In a separate Linux ARM64 barrier run at 18,000 offered AMQP messages/s,
 three StrangeQ voters delivered 17,993 msg/s at 173–216 MiB peak RSS. RabbitMQ
 quorum delivered 16,909 msg/s at 1,079 MiB. Both drained about 540,000 confirmed
-messages. RabbitMQ Classic leads the single-broker barrier comparison on
-throughput. [Linux ARM64 results](docs/BENCHMARKS.md#amqp-barrier-follow-up-on-linux-arm64).
+messages. In the latest single-voter barrier follow-up, StrangeQ delivered
+25,351–29,841 msg/s at 73–75 MiB peak RSS and RabbitMQ Classic delivered
+48,610 msg/s at 258 MiB. Both confirmed and drained every message.
+[Linux ARM64 results](docs/BENCHMARKS.md#amqp-barrier-follow-up-on-linux-arm64) ·
+[Single-voter follow-up](docs/BENCHMARKS.md#local-append-overlap-and-publish-admission).
 
 ### MQTT performance
 
@@ -58,10 +61,12 @@ unacknowledged online deliveries with their original packet IDs and `DUP=1`.
 [MQTT results and methodology](docs/BENCHMARKS.md#mqtt-5-head-to-head).
 
 With four pipelined publishers offering 28,000 msg/s over TCP and one
-persistent subscriber, StrangeQ with barrier durability delivered 28,016
-msg/s at 83 MiB peak RSS. RabbitMQ Classic delivered 24,833 msg/s at
-277 MiB. Both brokers drained and verified every 1 KiB random payload.
-[Pipelined MQTT results](docs/BENCHMARKS.md#verified-random-payloads).
+persistent subscriber, the MessagePack build with barrier durability delivered
+28,004 msg/s at 45 MiB peak RSS. RabbitMQ Classic delivered 25,041 msg/s at
+289 MiB. In the latest one-publisher follow-up, StrangeQ reached 19,375
+end-to-end msg/s at 38 MiB and RabbitMQ Classic reached 22,168 msg/s at
+289 MiB. Both profiles drained with zero missing, duplicate or reordered
+messages. [Persistent MQTT results](docs/BENCHMARKS.md#messagepack-queue-records).
 
 ## Quick start
 
@@ -249,8 +254,9 @@ Known differences:
 - The shard count is fixed for the life of a cluster.
 - Retired node IDs receive a permanent tombstone and cannot rejoin. Downgrading a
   cluster's on-disk data to an older incompatible format isn't supported.
-- Several `cluster.experimental_*` options exist. They're off by default and change the
-  on-disk format. See [Experimental options](docs/CLUSTERING.md#experimental-options).
+- Experimental cluster options are off by default. Keep format-affecting
+  settings consistent across brokers and restarts. Configure them when creating
+  the cluster. See [Experimental options](docs/CLUSTERING.md#experimental-options).
 
 The published numbers come from one laptop. They haven't been confirmed on separate
 server hosts yet.

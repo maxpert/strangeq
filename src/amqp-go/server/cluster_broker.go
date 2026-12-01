@@ -22,6 +22,12 @@ import (
 )
 
 const (
+	clusterFieldDurable    = "durable"
+	clusterFieldAutoDelete = "auto_delete"
+	clusterFieldExclusive  = "exclusive"
+)
+
+const (
 	clusterRPCDeadline    = 4 * time.Second
 	clusterLease          = 30 * time.Second
 	clusterDeliveryCredit = 2000
@@ -334,6 +340,17 @@ func (b *ClusterBroker) describeAs(ctx context.Context, name, owner string) (clu
 
 func clusterCount(n uint64) uint32 { return uint32(min(n, math.MaxUint32)) }
 
+func boundedClusterCount(n uint64, limit int) int {
+	if limit <= 0 {
+		return 0
+	}
+	maxCount := uint64(limit) //nolint:gosec // limit is positive and cannot exceed uint64.
+	if n >= maxCount {
+		return limit
+	}
+	return int(n) //nolint:gosec // n is bounded by the positive int limit above.
+}
+
 func queueFromClusterInfo(info clusterqueue.QueueInfo) (*protocol.Queue, error) {
 	spec := info.QueueSpec
 	args, err := decodeClusterArguments(spec.Arguments)
@@ -358,12 +375,12 @@ func clusterQueueDeclarationMismatch(name string, requested, current clusterqueu
 		name               string
 		requested, current bool
 	}{
-		{"durable", requested.Durable, current.Durable},
-		{"auto_delete", requested.AutoDelete, current.AutoDelete},
-		{"exclusive", requested.Exclusive, current.Exclusive},
+		{clusterFieldDurable, requested.Durable, current.Durable},
+		{clusterFieldAutoDelete, requested.AutoDelete, current.AutoDelete},
+		{clusterFieldExclusive, requested.Exclusive, current.Exclusive},
 	} {
 		if property.requested != property.current {
-			if property.name == "exclusive" {
+			if property.name == clusterFieldExclusive {
 				return clusterQueueLocked(name)
 			}
 			return &broker.SemanticError{

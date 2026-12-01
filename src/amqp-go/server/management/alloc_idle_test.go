@@ -12,7 +12,7 @@ import (
 	"github.com/maxpert/amqp-go/server"
 )
 
-func idleManagementFixture(tb testing.TB, enableManagement bool) (*server.Server, *Server) {
+func idleManagementFixture(tb testing.TB, enableManagement bool) (brokerServer *server.Server, managementServer *Server) {
 	tb.Helper()
 	cfg := config.DefaultConfig()
 	cfg.Storage.Path = tb.TempDir()

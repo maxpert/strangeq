@@ -296,7 +296,7 @@ func (s *clusterSession) claimRidesDropsLocked() bool {
 // issueRefillClaimLocked issues a claim into the window, sized as if every
 // command in flight settles in full. Whoever completes it moves its deliveries
 // to the refill mailbox. The caller holds s.mu.
-func (entry *clusterConsumer) issueRefillClaimLocked(ctx context.Context) error {
+func (entry *clusterConsumer) issueRefillClaimLocked(ctx context.Context, opportunistic bool) error {
 	s := entry.session
 	available := int32(entry.credit.Load()) - s.holds.Load() - s.projected
 	if available <= 0 {
@@ -305,12 +305,27 @@ func (entry *clusterConsumer) issueRefillClaimLocked(ctx context.Context) error 
 	command := s.command(clusterqueue.ClaimBatch)
 	command.ClaimLimit = uint32(min(available, clusterqueue.MaxClaimBatchMessages))
 	command.ClaimBytes = clusterqueue.MaxClaimBatchBytes
-	f, err := s.issueLocked(ctx, command, 0, true)
-	if err != nil {
-		return err
+	var f *sessionFlight
+	var err error
+	if opportunistic {
+		if ctx.Err() != nil || s.ctx.Err() != nil {
+			return nil
+		}
+		ordered, ok := s.broker.cluster.(clusterLocalOrderedSubmitter)
+		if !ok {
+			return nil
+		}
+		f, err = s.tryIssueOrderedLocked(ctx, ordered.TrySubmitOrderedLocal, &command, 0)
+		if f != nil {
+			s.broker.consumerClaims.Add(1)
+		}
+	} else {
+		f, err = s.issueLocked(ctx, command, 0, true)
 	}
-	f.refill = true
-	return nil
+	if f != nil {
+		f.refill = true
+	}
+	return err
 }
 
 func (entry *clusterConsumer) nextManualClaims(ctx context.Context) (clusterqueue.QueueResponse, error) {
@@ -349,7 +364,7 @@ func (entry *clusterConsumer) nextManualClaims(ctx context.Context) (clusterqueu
 		}
 		for !claimed && s.claimRidesDropsLocked() {
 			before := len(s.window)
-			if err := entry.issueRefillClaimLocked(ctx); err != nil {
+			if err := entry.issueRefillClaimLocked(ctx, false); err != nil {
 				return clusterqueue.QueueResponse{}, err
 			}
 			if len(s.window) == before {
@@ -382,5 +397,17 @@ func (entry *clusterConsumer) nextManualClaims(ctx context.Context) (clusterqueu
 	command := s.command(clusterqueue.ClaimBatch)
 	command.ClaimLimit = uint32(min(available, clusterqueue.MaxClaimBatchMessages))
 	command.ClaimBytes = clusterqueue.MaxClaimBatchBytes
-	return s.runCommandLocked(ctx, command)
+	result, err := s.runCommandLocked(ctx, command)
+	if err != nil || s.windowLimit() <= 1 || result.Queue.Ready == 0 ||
+		int64(entry.credit.Load())-int64(s.holds.Load()) <= 0 {
+		return result, err
+	}
+	// The first page is durable and leaves credit for another page. Start
+	// that claim while the dispatcher is handing off the first page. Its
+	// result stays in the ordered window until the dispatcher asks again.
+	if err := entry.issueRefillClaimLocked(ctx, true); err != nil {
+		clusterqueue.ReleaseDeliveryBodies(result.Deliveries)
+		return clusterqueue.QueueResponse{}, err
+	}
+	return result, nil
 }

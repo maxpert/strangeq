@@ -48,7 +48,7 @@ type ClusterConfig struct {
 	ExperimentalJournalSmallBodyCompression bool     `json:"experimental_journal_small_body_compression"`
 }
 
-func (c ClusterConfig) peerProtocolVersion() uint8 {
+func (c *ClusterConfig) peerProtocolVersion() uint8 {
 	version := uint8(clusterwire.ProtocolVersionBase)
 	if c.ExperimentalAckAndClaim {
 		version = clusterwire.ProtocolVersionAckAndClaim
@@ -101,7 +101,8 @@ func (c *AMQPConfig) validateClusterMessageSize() error {
 
 func (c *AMQPConfig) validateCluster() error {
 	cfg := c.Cluster
-	if err := clusterwire.ValidateRaftProtocolBounds(cfg.peerProtocolVersion(), cfg.MinPeerProtocolVersion, cfg.MaxPeerProtocolVersion); err != nil {
+	protocol := cfg.peerProtocolVersion()
+	if err := clusterwire.ValidateRaftProtocolBounds(protocol, cfg.MinPeerProtocolVersion, cfg.MaxPeerProtocolVersion); err != nil {
 		return fmt.Errorf("cluster peer protocol bounds: %w", err)
 	}
 	if err := cfg.validateJournalQuota(); err != nil {

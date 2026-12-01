@@ -12,6 +12,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
+	"math/bits"
 	"math/rand/v2"
 	"net"
 	"os"
@@ -249,22 +251,51 @@ func fillPayloadBody(body []byte, publisher, sequence uint64) {
 	_, _ = rand.NewChaCha8(seed).Read(body)
 }
 
-func receiveLoop(sub *client, cfg config, measureStart, measureEnd time.Time, tracker *deliveryTracker) error {
+type benchmarkNumbers struct {
+	publishers uint64
+	rate       uint64
+}
+
+func validateConfig(cfg *config) (benchmarkNumbers, error) {
+	if cfg.publishers < 1 || cfg.publishers > 64 || cfg.window < 1 || cfg.window > 256 || cfg.rate < 0 {
+		return benchmarkNumbers{}, errors.New("publishers must be 1..64, window 1..256, and rate >= 0")
+	}
+	if cfg.duration <= 0 || cfg.warmup < 0 || cfg.drainTimeout <= 0 {
+		return benchmarkNumbers{}, errors.New("duration and drain-timeout must be positive; warmup cannot be negative")
+	}
+	return benchmarkNumbers{publishers: uint64(cfg.publishers), rate: uint64(cfg.rate)}, nil
+}
+
+func checkedInt64(value uint64, field string) (int64, error) {
+	if value > math.MaxInt64 {
+		return 0, fmt.Errorf("%s exceeds signed 64-bit range: %d", field, value)
+	}
+	return int64(value), nil
+}
+
+func checkedInt(value uint64, field string) (int, error) {
+	if value > math.MaxInt {
+		return 0, fmt.Errorf("%s exceeds int range: %d", field, value)
+	}
+	return int(value), nil
+}
+
+func receiveLoop(
+	sub *client,
+	cfg *config,
+	numbers benchmarkNumbers,
+	measureStart, measureEnd time.Time,
+	tracker *deliveryTracker,
+) error {
 	var expectedBody [payloadBytes - payloadHeader]byte
 	for {
 		packet, err := sub.read()
 		if err != nil {
 			return err
 		}
-		publish, ok := packet.(*mqtt.PublishPacket)
-		if !ok || publish.Topic != cfg.topic || publish.QoS != 1 || len(publish.Payload) != payloadBytes {
-			return fmt.Errorf("unexpected subscriber packet %T", packet)
-		}
-		publisher := binary.BigEndian.Uint64(publish.Payload[:8])
-		sequence := binary.BigEndian.Uint64(publish.Payload[8:16])
-		sent := int64(binary.BigEndian.Uint64(publish.Payload[16:24]))
-		if publisher >= uint64(cfg.publishers) || sequence == 0 {
-			return fmt.Errorf("invalid message identity publisher=%d sequence=%d", publisher, sequence)
+		publish, publisher, sequence, sent, err := decodeDelivery(packet, cfg, numbers)
+		if err != nil {
+			return err
 		}
 		if cfg.randomBody {
 			fillPayloadBody(expectedBody[:], publisher, sequence)
@@ -276,10 +307,34 @@ func receiveLoop(sub *client, cfg config, measureStart, measureEnd time.Time, tr
 		if err := mqtt.WritePacket(sub, &mqtt.PubAckPacket{PacketID: publish.PacketID}, protocol); err != nil {
 			return err
 		}
-		if tracker.observe(int(publisher), sequence, now.Sub(time.Unix(0, sent)), !now.Before(measureStart) && now.Before(measureEnd)) {
+		publisherIndex, err := checkedInt(publisher, "publisher")
+		if err != nil {
+			return err
+		}
+		inWindow := !now.Before(measureStart) && now.Before(measureEnd)
+		if tracker.observe(publisherIndex, sequence, now.Sub(time.Unix(0, sent)), inWindow) {
 			return nil
 		}
 	}
+}
+
+func decodeDelivery(
+	packet mqtt.Packet,
+	cfg *config,
+	numbers benchmarkNumbers,
+) (publish *mqtt.PublishPacket, publisher, sequence uint64, sent int64, err error) {
+	publish, ok := packet.(*mqtt.PublishPacket)
+	if !ok || publish.Topic != cfg.topic || publish.QoS != 1 || len(publish.Payload) != payloadBytes {
+		return nil, 0, 0, 0, fmt.Errorf("unexpected subscriber packet %T", packet)
+	}
+	publisher = binary.BigEndian.Uint64(publish.Payload[:8])
+	sequence = binary.BigEndian.Uint64(publish.Payload[8:16])
+	if publisher >= numbers.publishers || sequence == 0 {
+		return nil, 0, 0, 0, fmt.Errorf(
+			"invalid message identity publisher=%d sequence=%d", publisher, sequence)
+	}
+	sent, err = checkedInt64(binary.BigEndian.Uint64(publish.Payload[16:24]), "publish timestamp")
+	return publish, publisher, sequence, sent, err
 }
 
 type publisherResult struct {
@@ -287,46 +342,35 @@ type publisherResult struct {
 	err              error
 }
 
-func publishLoop(c *client, cfg config, publisher int, topic string, begin, measureStart, end time.Time) publisherResult {
+func publishLoop(
+	c *client,
+	cfg *config,
+	numbers benchmarkNumbers,
+	publisher uint64,
+	topic string,
+	begin, measureStart, end time.Time,
+) publisherResult {
 	var out publisherResult
 	payload := make([]byte, payloadBytes)
-	binary.BigEndian.PutUint64(payload[:8], uint64(publisher))
+	binary.BigEndian.PutUint64(payload[:8], publisher)
 	wire := make([]byte, 0, cfg.window*(payloadBytes+64))
-	dueAt := func(sequence uint64) time.Time {
-		ordinal := (sequence-1)*uint64(cfg.publishers) + uint64(publisher)
-		return begin.Add(time.Duration(ordinal * uint64(time.Second) / uint64(cfg.rate)))
-	}
 	for time.Now().Before(end) {
-		if cfg.rate > 0 {
-			due := dueAt(out.acked + 1)
-			if !due.Before(end) {
-				break
-			}
-			if delay := time.Until(due); delay > 0 {
-				time.Sleep(delay)
-			}
-		}
-		wire = wire[:0]
-		batch := 0
-		for batch < cfg.window {
-			sequence := out.acked + uint64(batch) + 1
-			if cfg.rate > 0 && !dueAt(sequence).Before(end) {
-				break
-			}
-			binary.BigEndian.PutUint64(payload[8:16], sequence)
-			if cfg.randomBody {
-				fillPayloadBody(payload[payloadHeader:], uint64(publisher), sequence)
-			}
-			binary.BigEndian.PutUint64(payload[16:24], uint64(time.Now().UnixNano()))
-			frame, err := mqtt.EncodePacket(&mqtt.PublishPacket{
-				Topic: topic, QoS: 1, PacketID: uint16(batch + 1), Payload: payload,
-			}, protocol)
+		if numbers.rate > 0 {
+			due, err := waitUntilPublishDue(begin, end, numbers, publisher, out.acked+1)
 			if err != nil {
 				out.err = err
 				return out
 			}
-			wire = append(wire, frame...)
-			batch++
+			if !due {
+				break
+			}
+		}
+		var batch int
+		var err error
+		wire, batch, err = appendPublishBatch(wire[:0], payload, cfg, numbers, publisher, topic, begin, end, out.acked)
+		if err != nil {
+			out.err = err
+			return out
 		}
 		if batch == 0 {
 			break
@@ -335,89 +379,214 @@ func publishLoop(c *client, cfg config, publisher int, topic string, begin, meas
 			out.err = err
 			return out
 		}
-		for slot := 1; slot <= batch; slot++ {
-			packet, err := c.read()
-			if err != nil {
-				out.err = err
-				return out
-			}
-			ack, ok := packet.(*mqtt.PubAckPacket)
-			if !ok || ack.PacketID != uint16(slot) || ack.ReasonCode >= 0x80 {
-				out.err = fmt.Errorf("PUBACK %d: got %T id=%d reason=%#x", slot, packet, packetID(packet), reasonCode(packet))
-				return out
-			}
-			out.acked++
-			now := time.Now()
-			if !now.Before(measureStart) && now.Before(end) {
-				out.confirmed++
-			}
+		acked, confirmed, err := readPublishAcks(c, batch, measureStart, end)
+		out.acked += acked
+		out.confirmed += confirmed
+		if err != nil {
+			out.err = err
+			return out
 		}
 	}
 	return out
 }
 
-func packetID(p mqtt.Packet) uint16 {
+func publishDueAt(
+	begin time.Time,
+	numbers benchmarkNumbers,
+	publisher, sequence uint64,
+) (time.Time, error) {
+	base := sequence - 1
+	if base > (math.MaxUint64-publisher)/numbers.publishers {
+		return time.Time{}, errors.New("publish schedule exceeds uint64 range")
+	}
+	ordinal := base*numbers.publishers + publisher
+	hi, lo := bits.Mul64(ordinal, uint64(time.Second))
+	if hi >= numbers.rate {
+		return time.Time{}, errors.New("publish schedule exceeds duration range")
+	}
+	nanoseconds, _ := bits.Div64(hi, lo, numbers.rate)
+	if nanoseconds > math.MaxInt64 {
+		return time.Time{}, errors.New("publish schedule exceeds duration range")
+	}
+	return begin.Add(time.Duration(nanoseconds)), nil
+}
+
+func waitUntilPublishDue(
+	begin, end time.Time,
+	numbers benchmarkNumbers,
+	publisher, sequence uint64,
+) (bool, error) {
+	due, err := publishDueAt(begin, numbers, publisher, sequence)
+	if err != nil {
+		return false, err
+	}
+	if !due.Before(end) {
+		return false, nil
+	}
+	if delay := time.Until(due); delay > 0 {
+		time.Sleep(delay)
+	}
+	return true, nil
+}
+
+func appendPublishBatch(
+	wire, payload []byte,
+	cfg *config,
+	numbers benchmarkNumbers,
+	publisher uint64,
+	topic string,
+	begin, end time.Time,
+	acked uint64,
+) (out []byte, count int, err error) {
+	batch := 0
+	sequence := acked + 1
+	packetID := uint16(1)
+	for batch < cfg.window {
+		if numbers.rate > 0 {
+			due, dueErr := publishDueAt(begin, numbers, publisher, sequence)
+			if dueErr != nil {
+				return wire, 0, dueErr
+			}
+			if !due.Before(end) {
+				break
+			}
+		}
+		binary.BigEndian.PutUint64(payload[8:16], sequence)
+		if cfg.randomBody {
+			fillPayloadBody(payload[payloadHeader:], publisher, sequence)
+		}
+		binary.BigEndian.PutUint64(payload[16:24], uint64(time.Now().UnixNano()))
+		frame, err := mqtt.EncodePacket(&mqtt.PublishPacket{
+			Topic: topic, QoS: 1, PacketID: packetID, Payload: payload,
+		}, protocol)
+		if err != nil {
+			return wire, 0, err
+		}
+		wire = append(wire, frame...)
+		batch++
+		sequence++
+		packetID++
+	}
+	return wire, batch, nil
+}
+
+func readPublishAcks(
+	c *client,
+	batch int,
+	measureStart, end time.Time,
+) (acked, confirmed uint64, err error) {
+	packetID := uint16(1)
+	for remaining := batch; remaining > 0; remaining-- {
+		packet, err := c.read()
+		if err != nil {
+			return acked, confirmed, err
+		}
+		ack, ok := packet.(*mqtt.PubAckPacket)
+		if !ok || ack.PacketID != packetID || ack.ReasonCode >= 0x80 {
+			return acked, confirmed, fmt.Errorf(
+				"PUBACK %d: got %T id=%d reason=%#x", packetID, packet, packetIDFromPacket(packet), reasonCode(packet))
+		}
+		acked++
+		packetID++
+		now := time.Now()
+		if !now.Before(measureStart) && now.Before(end) {
+			confirmed++
+		}
+	}
+	return acked, confirmed, nil
+}
+
+func packetIDFromPacket(p mqtt.Packet) uint16 {
 	if ack, ok := p.(*mqtt.PubAckPacket); ok {
 		return ack.PacketID
 	}
 	return 0
 }
 
-func run(cfg config) (result, error) {
-	if cfg.publishers < 1 || cfg.publishers > 64 || cfg.window < 1 || cfg.window > 256 || cfg.rate < 0 {
-		return result{}, errors.New("publishers must be 1..64, window 1..256, and rate >= 0")
-	}
-	if cfg.duration <= 0 || cfg.warmup < 0 || cfg.drainTimeout <= 0 {
-		return result{}, errors.New("duration and drain-timeout must be positive; warmup cannot be negative")
+func run(input *config) (result, error) {
+	cfg := *input
+	numbers, err := validateConfig(&cfg)
+	if err != nil {
+		return result{}, err
 	}
 	suffix := fmt.Sprint(time.Now().UnixNano())
 	if cfg.topic == "" {
 		cfg.topic = "strangeq-bench/window/" + suffix
 	}
 
-	sub, err := dialClient(cfg.endpoint, "mqtt-window-sub-"+suffix, 60)
+	sub, err := openSubscriber(&cfg, suffix)
 	if err != nil {
-		return result{}, fmt.Errorf("connect subscriber: %w", err)
+		return result{}, err
 	}
 	defer sub.Close()
-	if err := sub.SetDeadline(time.Now().Add(8 * time.Second)); err != nil {
+	publishers, err := openPublishers(&cfg, suffix)
+	if err != nil {
 		return result{}, err
+	}
+	defer closeClients(publishers)
+	return runWindow(&cfg, numbers, sub, publishers)
+}
+
+func openSubscriber(cfg *config, suffix string) (*client, error) {
+	sub, err := dialClient(cfg.endpoint, "mqtt-window-sub-"+suffix, 60)
+	if err != nil {
+		return nil, fmt.Errorf("connect subscriber: %w", err)
+	}
+	if err := sub.SetDeadline(time.Now().Add(8 * time.Second)); err != nil {
+		_ = sub.Close()
+		return nil, err
 	}
 	if err := mqtt.WritePacket(sub, &mqtt.SubscribePacket{
 		PacketID: 1, Subscriptions: []mqtt.Subscription{{TopicFilter: cfg.topic, QoS: 1}},
 	}, protocol); err != nil {
-		return result{}, err
+		_ = sub.Close()
+		return nil, err
 	}
 	packet, err := sub.read()
 	if err != nil {
-		return result{}, err
+		_ = sub.Close()
+		return nil, err
 	}
 	subAck, ok := packet.(*mqtt.SubAckPacket)
 	if !ok || len(subAck.ReasonCodes) != 1 || subAck.ReasonCodes[0] != mqtt.ReasonGrantedQoS1 {
-		return result{}, fmt.Errorf("SUBACK: %T %+v", packet, packet)
+		_ = sub.Close()
+		return nil, fmt.Errorf("SUBACK: %T %+v", packet, packet)
 	}
 	if err := sub.SetDeadline(time.Time{}); err != nil {
-		return result{}, err
+		_ = sub.Close()
+		return nil, err
 	}
+	return sub, nil
+}
 
+func openPublishers(cfg *config, suffix string) ([]*client, error) {
 	publishers := make([]*client, cfg.publishers)
-	defer func() {
-		for _, c := range publishers {
-			if c != nil {
-				_ = c.Close()
-			}
-		}
-	}()
 	for i := range publishers {
+		var err error
 		publishers[i], err = dialClient(cfg.endpoint, fmt.Sprintf("mqtt-window-pub-%d-%s", i, suffix), 0)
 		if err != nil {
-			return result{}, fmt.Errorf("connect publisher %d: %w", i, err)
+			closeClients(publishers)
+			return nil, fmt.Errorf("connect publisher %d: %w", i, err)
 		}
 		if cfg.window > int(publishers[i].receiveMaximum) {
-			return result{}, fmt.Errorf("publisher %d: broker Receive Maximum %d is below requested window %d", i, publishers[i].receiveMaximum, cfg.window)
+			closeClients(publishers)
+			return nil, fmt.Errorf(
+				"publisher %d: broker Receive Maximum %d is below requested window %d",
+				i, publishers[i].receiveMaximum, cfg.window)
 		}
 	}
+	return publishers, nil
+}
 
+func closeClients(clients []*client) {
+	for _, c := range clients {
+		if c != nil {
+			_ = c.Close()
+		}
+	}
+}
+
+func runWindow(cfg *config, numbers benchmarkNumbers, sub *client, publishers []*client) (result, error) {
 	begin := time.Now()
 	measureStart, end := begin.Add(cfg.warmup), begin.Add(cfg.warmup+cfg.duration)
 	ioDeadline := end.Add(cfg.drainTimeout + 10*time.Second)
@@ -428,56 +597,30 @@ func run(cfg config) (result, error) {
 	}
 	tracker := newDeliveryTracker(cfg.publishers)
 	receiverDone := make(chan error, 1)
-	go func() { receiverDone <- receiveLoop(sub, cfg, measureStart, end, tracker) }()
+	go func() { receiverDone <- receiveLoop(sub, cfg, numbers, measureStart, end, tracker) }()
 
 	pubResults := make([]publisherResult, cfg.publishers)
 	var wg sync.WaitGroup
+	publisherID := uint64(0)
 	for i, c := range publishers {
 		wg.Add(1)
+		id := publisherID
 		go func() {
 			defer wg.Done()
-			pubResults[i] = publishLoop(c, cfg, i, cfg.topic, begin, measureStart, end)
+			pubResults[i] = publishLoop(c, cfg, numbers, id, cfg.topic, begin, measureStart, end)
 		}()
+		publisherID++
 	}
 	wg.Wait()
 	workEnd := time.Now()
-	expected := make([]uint64, cfg.publishers)
-	var acknowledged, confirmed uint64
-	for i, p := range pubResults {
-		if p.err != nil {
-			_ = sub.Close()
-			return result{}, fmt.Errorf("publisher %d: %w", i, p.err)
-		}
-		expected[i] = p.acked
-		acknowledged += p.acked
-		confirmed += p.confirmed
+	expected, acknowledged, confirmed, err := collectPublisherResults(pubResults)
+	if err != nil {
+		_ = sub.Close()
+		return result{}, err
 	}
 	tracker.setExpected(expected)
 
-	drained := false
-	var receiverErr error
-	receiverJoined := false
-	timer := time.NewTimer(cfg.drainTimeout)
-	select {
-	case <-tracker.done:
-		drained = true
-	case receiverErr = <-receiverDone:
-		receiverJoined = true
-		if receiverErr == nil {
-			drained = true
-		}
-	case <-timer.C:
-	}
-	if !timer.Stop() {
-		select {
-		case <-timer.C:
-		default:
-		}
-	}
-	_ = sub.Close()
-	if !receiverJoined {
-		receiverErr = <-receiverDone
-	}
+	drained, receiverErr := awaitSubscriberDrain(sub, tracker, receiverDone, cfg.drainTimeout)
 	finished := time.Now()
 	if receiverErr != nil && !drained && !errors.Is(receiverErr, net.ErrClosed) && !errors.Is(receiverErr, io.EOF) {
 		return result{}, fmt.Errorf("subscriber: %w", receiverErr)
@@ -502,6 +645,52 @@ func run(cfg config) (result, error) {
 	return out, nil
 }
 
+func collectPublisherResults(
+	results []publisherResult,
+) (expected []uint64, acknowledged, confirmed uint64, err error) {
+	expected = make([]uint64, len(results))
+	for i, publisher := range results {
+		if publisher.err != nil {
+			return nil, 0, 0, fmt.Errorf("publisher %d: %w", i, publisher.err)
+		}
+		expected[i] = publisher.acked
+		acknowledged += publisher.acked
+		confirmed += publisher.confirmed
+	}
+	return expected, acknowledged, confirmed, nil
+}
+
+func awaitSubscriberDrain(
+	sub *client,
+	tracker *deliveryTracker,
+	receiverDone <-chan error,
+	timeout time.Duration,
+) (bool, error) {
+	drained := false
+	receiverJoined := false
+	var receiverErr error
+	timer := time.NewTimer(timeout)
+	select {
+	case <-tracker.done:
+		drained = true
+	case receiverErr = <-receiverDone:
+		receiverJoined = true
+		drained = receiverErr == nil
+	case <-timer.C:
+	}
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	_ = sub.Close()
+	if !receiverJoined {
+		receiverErr = <-receiverDone
+	}
+	return drained, receiverErr
+}
+
 func main() {
 	cfg := config{}
 	flag.Usage = func() {
@@ -521,7 +710,7 @@ func main() {
 	flag.BoolVar(&cfg.randomBody, "random-body", false, "generate and verify a reproducible pseudorandom body for each message")
 	flag.Parse()
 
-	out, err := run(cfg)
+	out, err := run(&cfg)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "mqtt-window-bench:", err)
 		os.Exit(1)

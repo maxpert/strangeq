@@ -174,43 +174,26 @@ const (
 // queueSettle validates the leading tag, then queues as many consecutive tags
 // for that same asynchronous consumer session as possible before waking it.
 // syncPending means earlier tags must settle synchronously first.
-func (b *ClusterBroker) queueSettle(channel *protocol.Channel, tags []uint64, ref protocol.WireDeliveryRef, kind clusterqueue.QueueCommandKind, syncPending bool) (settleOutcome, int) {
+func (b *ClusterBroker) queueSettle(
+	channel *protocol.Channel,
+	tags []uint64,
+	ref protocol.WireDeliveryRef,
+	kind clusterqueue.QueueCommandKind,
+	syncPending bool,
+) (outcome settleOutcome, count int) {
 	b.mu.Lock()
-	delivery, ok := b.deliveries[ref.MsgID]
-	if !ok || delivery.Consumer != ref.ConsumerID {
-		record, ended := b.ended[ref.MsgID]
-		if !ok && ended && record.consumer == ref.ConsumerID {
-			if syncPending {
-				b.mu.Unlock()
-				return settleFlushFirst, 0
-			}
-			b.forgetEndedLocked(ref.MsgID)
-			b.mu.Unlock()
+	session, attempt, outcome := b.queueSettleTargetLocked(ref, syncPending)
+	if outcome != settleQueued {
+		b.mu.Unlock()
+		if outcome == settleIgnored {
 			channel.TakeWireTag(tags[0])
 			b.lateSettlesIgnored.Add(1)
 			return settleIgnored, 1
 		}
-		b.mu.Unlock()
-		return settleMissing, 0
+		return outcome, 0
 	}
-	session := delivery.Session
-	if ref.IsGet || session.settles == nil {
-		b.mu.Unlock()
-		return settleSync, 0
-	}
-	if syncPending {
-		b.mu.Unlock()
-		return settleFlushFirst, 0
-	}
-	delete(b.deliveries, ref.MsgID)
-	if session.ctx.Err() != nil {
-		b.mu.Unlock()
-		channel.TakeWireTag(tags[0])
-		b.lateSettlesIgnored.Add(1)
-		return settleIgnored, 1
-	}
-	attempts := [clusterqueue.MaxSettlementBatch]clusterqueue.AttemptID{delivery.Attempt}
-	count := 1
+	attempts := [clusterqueue.MaxSettlementBatch]clusterqueue.AttemptID{attempt}
+	count = 1
 	for _, tag := range tags[1:min(len(tags), len(attempts))] {
 		next, known := channel.ResolveWireTag(tag)
 		if !known || next.IsGet {
@@ -235,6 +218,38 @@ func (b *ClusterBroker) queueSettle(channel *protocol.Channel, tags []uint64, re
 	}
 	session.kickSettlePump()
 	return settleQueued, count
+}
+
+// queueSettleTargetLocked validates and takes the leading delivery. The caller
+// holds b.mu; follow-on compatible tags are collected by queueSettle.
+func (b *ClusterBroker) queueSettleTargetLocked(
+	ref protocol.WireDeliveryRef,
+	syncPending bool,
+) (*clusterSession, clusterqueue.AttemptID, settleOutcome) {
+	delivery, ok := b.deliveries[ref.MsgID]
+	if !ok || delivery.Consumer != ref.ConsumerID {
+		record, ended := b.ended[ref.MsgID]
+		if !ok && ended && record.consumer == ref.ConsumerID {
+			if syncPending {
+				return nil, 0, settleFlushFirst
+			}
+			b.forgetEndedLocked(ref.MsgID)
+			return nil, 0, settleIgnored
+		}
+		return nil, 0, settleMissing
+	}
+	session := delivery.Session
+	if ref.IsGet || session.settles == nil {
+		return nil, 0, settleSync
+	}
+	if syncPending {
+		return nil, 0, settleFlushFirst
+	}
+	delete(b.deliveries, ref.MsgID)
+	if session.ctx.Err() != nil {
+		return nil, 0, settleIgnored
+	}
+	return session, delivery.Attempt, settleQueued
 }
 
 // settleClusterSingleFrames settles single acks, rejects or nacks in frame

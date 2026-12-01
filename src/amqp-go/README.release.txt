@@ -1,4 +1,4 @@
-StrangeQ AMQP 0.9.1 Server - Quick Start Guide
+StrangeQ AMQP and MQTT Broker - Quick Start Guide
 ==============================================
 
 Thank you for downloading StrangeQ (module: github.com/maxpert/amqp-go).
@@ -22,10 +22,11 @@ Thank you for downloading StrangeQ (module: github.com/maxpert/amqp-go).
 ## Defaults
 
 - Address: 127.0.0.1:5672 (loopback only)
-- Storage: persistent, ./data (durability: barrier; journal integrity checks are always on)
+- Storage: Raft journal under ./data/cluster (durability: barrier)
 - Authentication: disabled
 - TLS: disabled
 - Telemetry: disabled
+- MQTT: disabled. Set mqtt.enabled in the configuration to enable it.
 
 Binding to a non-loopback address with authentication disabled logs a loud
 SECURITY WARNING at startup. Set security.authenticationenabled: true before
@@ -94,6 +95,8 @@ SIGTERM triggers a graceful shutdown with a 30 s budget.
 ## Documentation
 
 Full documentation: https://github.com/maxpert/strangeq
+MQTT setup and support: https://github.com/maxpert/strangeq/blob/main/docs/MQTT.md
+Storage and cluster upgrades: https://github.com/maxpert/strangeq/blob/main/docs/CLUSTERING.md#upgrades-and-cluster-administration
 Report issues: https://github.com/maxpert/strangeq/issues
 
 ## License

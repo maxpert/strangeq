@@ -53,7 +53,9 @@ func (m *Machine) discardTransientMessages() QueueResponse {
 		for i, message := range q.Ready {
 			if discard[i] {
 				discarded++
-				q.readyBytes -= uint64(message.logicalBodySize())
+				if size := message.logicalBodySize(); size > 0 {
+					q.readyBytes -= uint64(size)
+				}
 				q.deleteExpiration(message.ID)
 				m.removeBody(message)
 			} else {
@@ -99,10 +101,13 @@ func (m messageState) transientOnRestart() (bool, error) {
 	if binary.BigEndian.Uint32(fixed[:4]) != 60<<16 || flags&1 != 0 {
 		return false, nil
 	}
+	return m.transientDeliveryMode(flags, offset+int64(len(fixed)), end)
+}
+
+func (m messageState) transientDeliveryMode(flags uint16, offset, end int64) (bool, error) {
 	if flags&protocol.FlagDeliveryMode == 0 {
 		return true, nil
 	}
-	offset += int64(len(fixed))
 	var mode [1]byte
 	for _, flag := range []uint16{protocol.FlagContentType, protocol.FlagContentEncoding} {
 		if flags&flag != 0 {

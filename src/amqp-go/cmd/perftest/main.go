@@ -475,7 +475,7 @@ func runBenchmark(runCtx context.Context, cfg benchConfig, st *stats) benchResul
 			producerWg.Add(1)
 			go func() {
 				defer producerWg.Done()
-				runProducer(pubCtx, cfg, pl, i, recon, st, start)
+				runProducer(pubCtx, &cfg, &pl, i, recon, st, start)
 			}()
 		}
 	}
@@ -489,7 +489,7 @@ func runBenchmark(runCtx context.Context, cfg benchConfig, st *stats) benchResul
 			consumerWg.Add(1)
 			go func() {
 				defer consumerWg.Done()
-				runConsumer(consumeCtx, cfg, pl, i, kind, recon, st, start)
+				runConsumer(consumeCtx, &cfg, &pl, i, kind, recon, st, start)
 			}()
 		}
 		if cfg.dlx {
@@ -497,7 +497,7 @@ func runBenchmark(runCtx context.Context, cfg benchConfig, st *stats) benchResul
 				consumerWg.Add(1)
 				go func() {
 					defer consumerWg.Done()
-					runConsumer(consumeCtx, cfg, pl, i, consDLQ, recon, st, start)
+					runConsumer(consumeCtx, &cfg, &pl, i, consDLQ, recon, st, start)
 				}()
 			}
 		}
@@ -511,7 +511,7 @@ func runBenchmark(runCtx context.Context, cfg benchConfig, st *stats) benchResul
 	start.release()
 
 	// Per-second printer runs across the measured window and the drain phase,
-	// stopping when consumeCtx is cancelled below.
+	// stopping when consumeCtx is canceled below.
 	go printPerSecondStats(consumeCtx, st, nil, 0)
 
 	// 1. Producers finish the throughput window. In confirm mode drainConfirms
@@ -771,7 +771,7 @@ func formatDuration(d time.Duration) string {
 
 // runProducer is producer idx: it publishes to queue idx % N (or to the fanout
 // exchange). recon, when non-nil, records every confirmed message id.
-func runProducer(ctx context.Context, cfg benchConfig, pl plan, idx int, recon *reconciler, st *stats, start *benchmarkStart) {
+func runProducer(ctx context.Context, cfg *benchConfig, pl *plan, idx int, recon *reconciler, st *stats, start *benchmarkStart) {
 	setupReported := start == nil
 	defer func() {
 		if !setupReported {
@@ -838,176 +838,202 @@ func runProducer(ctx context.Context, cfg benchConfig, pl plan, idx int, recon *
 	}
 
 	if useConfirm {
-		if err := ch.Confirm(false); err != nil {
-			st.setupFailures.Add(1)
-			log.Printf("producer: confirm mode failed: %v", err)
-			return
-		}
-
-		confirmCh := ch.NotifyPublish(make(chan amqp.Confirmation, 1024))
-		// Map seqNo -> publish timestamp for confirm latency
-		var pendingMu sync.Mutex
-		pending := make(map[uint64]time.Time)
-
-		// inFlight caps unconfirmed publishes so the benchmark measures confirm
-		// throughput rather than how far a flood can outrun broker backpressure.
-		var inFlight chan struct{}
-		if outstanding > 0 {
-			inFlight = make(chan struct{}, outstanding)
-		}
-		releaseInFlight := func() {
-			if inFlight != nil {
-				select {
-				case <-inFlight:
-				default:
-				}
-			}
-		}
-
-		go func() {
-			for c := range confirmCh {
-				now := time.Now()
-				pendingMu.Lock()
-				ts, ok := pending[c.DeliveryTag]
-				delete(pending, c.DeliveryTag)
-				pendingMu.Unlock()
-				releaseInFlight()
-				if !c.Ack {
-					// A nack is a (negative) response, but it still fails the run.
-					st.nacked.Add(1)
-					continue
-				}
-				st.confirmed.Add(1)
-				if recon != nil {
-					recon.confirm(idx, c.DeliveryTag)
-				}
-				if ok {
-					st.confirmLatency.record(now.Sub(ts))
-				}
-			}
-		}()
-
-		// drainConfirms waits (bounded by confirmGrace) for every outstanding
-		// publish to be confirmed; whatever remains counts as never-confirmed
-		// and fails the run.
-		drainConfirms := func() {
-			deadline := time.Now().Add(confirmGrace)
-			for {
-				pendingMu.Lock()
-				remaining := len(pending)
-				pendingMu.Unlock()
-				if remaining == 0 {
-					return
-				}
-				if time.Now().After(deadline) {
-					log.Printf("producer: %d publish(es) never confirmed after %s grace", remaining, confirmGrace)
-					st.unconfirmed.Add(int64(remaining))
-					return
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
-		}
-
-		if !awaitStart() {
-			drainConfirms()
-			return
-		}
-		pace := newPacer(rate)
-		for {
-			select {
-			case <-ctx.Done():
-				drainConfirms()
-				return
-			default:
-				if !pace.wait(ctx) {
-					drainConfirms()
-					return
-				}
-				if inFlight != nil {
-					select {
-					case inFlight <- struct{}{}:
-					case <-ctx.Done():
-						drainConfirms()
-						return
-					}
-				}
-				if maxMessages > 0 && st.slots.Add(1) > int64(maxMessages) {
-					releaseInFlight()
-					drainConfirms()
-					return
-				}
-				// Record publish time under lock before publishing so the
-				// confirm goroutine never misses an entry.
-				seqNo := ch.GetNextPublishSeqNo()
-				publishTime := time.Now()
-				pendingMu.Lock()
-				pending[seqNo] = publishTime
-				pendingMu.Unlock()
-
-				if err := ch.PublishWithContext(ctx, exchange, routingKey, false, false, publishing(seqNo, publishTime)); err != nil {
-					// Remove the entry we pre-recorded since the publish failed.
-					pendingMu.Lock()
-					delete(pending, seqNo)
-					pendingMu.Unlock()
-					releaseInFlight()
-					if maxMessages > 0 {
-						st.slots.Add(-1)
-					}
-					if ctx.Err() != nil {
-						drainConfirms()
-						return
-					}
-					log.Printf("producer: publish error: %v", err)
-					time.Sleep(10 * time.Millisecond)
-					continue
-				}
-				st.published.Add(1)
-				pace.sent()
-				// Cap (tests, -prefill): once the aggregate published count
-				// reaches the bound, stop publishing but still drain confirms
-				// exactly like a ctx-cancel, so confirmed/unconfirmed/nacked
-				// stay correct.
-				if maxMessages > 0 && st.published.Load() >= int64(maxMessages) {
-					drainConfirms()
-					return
-				}
-			}
-		}
+		runConfirmedProducer(
+			ctx, ch, exchange, routingKey, idx, recon, st, awaitStart, publishing,
+			confirmGrace, outstanding, maxMessages, rate,
+		)
+		return
 	}
 
-	// No-confirm path (simpler, higher throughput)
+	runUnconfirmedProducer(ctx, ch, exchange, routingKey, st, awaitStart, publishing, maxMessages, rate)
+}
+
+type producerConfirmState struct {
+	mu       sync.Mutex
+	pending  map[uint64]time.Time
+	inFlight chan struct{}
+	idx      int
+	recon    *reconciler
+	st       *stats
+}
+
+func newProducerConfirmState(idx, outstanding int, recon *reconciler, st *stats) *producerConfirmState {
+	c := &producerConfirmState{pending: make(map[uint64]time.Time), idx: idx, recon: recon, st: st}
+	if outstanding > 0 {
+		c.inFlight = make(chan struct{}, outstanding)
+	}
+	return c
+}
+
+func (c *producerConfirmState) watch(confirmations <-chan amqp.Confirmation) {
+	for confirmation := range confirmations {
+		now := time.Now()
+		c.mu.Lock()
+		sentAt, ok := c.pending[confirmation.DeliveryTag]
+		delete(c.pending, confirmation.DeliveryTag)
+		c.mu.Unlock()
+		c.release()
+		if !confirmation.Ack {
+			c.st.nacked.Add(1)
+			continue
+		}
+		c.st.confirmed.Add(1)
+		if c.recon != nil {
+			c.recon.confirm(c.idx, confirmation.DeliveryTag)
+		}
+		if ok {
+			c.st.confirmLatency.record(now.Sub(sentAt))
+		}
+	}
+}
+
+func (c *producerConfirmState) acquire(ctx context.Context) bool {
+	if c.inFlight == nil {
+		return true
+	}
+	select {
+	case c.inFlight <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (c *producerConfirmState) release() {
+	if c.inFlight == nil {
+		return
+	}
+	select {
+	case <-c.inFlight:
+	default:
+	}
+}
+
+func (c *producerConfirmState) record(sequence uint64, sentAt time.Time) {
+	c.mu.Lock()
+	c.pending[sequence] = sentAt
+	c.mu.Unlock()
+}
+
+func (c *producerConfirmState) forget(sequence uint64) {
+	c.mu.Lock()
+	delete(c.pending, sequence)
+	c.mu.Unlock()
+}
+
+func (c *producerConfirmState) drain(grace time.Duration) {
+	deadline := time.Now().Add(grace)
+	for {
+		c.mu.Lock()
+		remaining := len(c.pending)
+		c.mu.Unlock()
+		if remaining == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			log.Printf("producer: %d publish(es) never confirmed after %s grace", remaining, grace)
+			c.st.unconfirmed.Add(int64(remaining))
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func runConfirmedProducer(
+	ctx context.Context,
+	ch *amqp.Channel,
+	exchange, routingKey string,
+	idx int,
+	recon *reconciler,
+	st *stats,
+	awaitStart func() bool,
+	publishing func(uint64, time.Time) amqp.Publishing,
+	confirmGrace time.Duration,
+	outstanding, maxMessages int,
+	rate float64,
+) {
+	if err := ch.Confirm(false); err != nil {
+		st.setupFailures.Add(1)
+		log.Printf("producer: confirm mode failed: %v", err)
+		return
+	}
+	confirms := newProducerConfirmState(idx, outstanding, recon, st)
+	go confirms.watch(ch.NotifyPublish(make(chan amqp.Confirmation, 1024)))
+	if !awaitStart() {
+		confirms.drain(confirmGrace)
+		return
+	}
+	pace := newPacer(rate)
+	for ctx.Err() == nil {
+		if !pace.wait(ctx) || !confirms.acquire(ctx) {
+			break
+		}
+		if maxMessages > 0 && st.slots.Add(1) > int64(maxMessages) {
+			confirms.release()
+			break
+		}
+		sequence := ch.GetNextPublishSeqNo()
+		publishTime := time.Now()
+		confirms.record(sequence, publishTime)
+		err := ch.PublishWithContext(ctx, exchange, routingKey, false, false, publishing(sequence, publishTime))
+		if err != nil {
+			confirms.forget(sequence)
+			confirms.release()
+			if maxMessages > 0 {
+				st.slots.Add(-1)
+			}
+			if ctx.Err() != nil {
+				break
+			}
+			log.Printf("producer: publish error: %v", err)
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		st.published.Add(1)
+		pace.sent()
+		if maxMessages > 0 && st.published.Load() >= int64(maxMessages) {
+			break
+		}
+	}
+	confirms.drain(confirmGrace)
+}
+
+func runUnconfirmedProducer(
+	ctx context.Context,
+	ch *amqp.Channel,
+	exchange, routingKey string,
+	st *stats,
+	awaitStart func() bool,
+	publishing func(uint64, time.Time) amqp.Publishing,
+	maxMessages int,
+	rate float64,
+) {
 	if !awaitStart() {
 		return
 	}
 	pace := newPacer(rate)
-	for {
-		select {
-		case <-ctx.Done():
+	for ctx.Err() == nil {
+		if !pace.wait(ctx) {
 			return
-		default:
-			if !pace.wait(ctx) {
+		}
+		if maxMessages > 0 && st.slots.Add(1) > int64(maxMessages) {
+			return
+		}
+		if err := ch.PublishWithContext(ctx, exchange, routingKey, false, false, publishing(0, time.Now())); err != nil {
+			if maxMessages > 0 {
+				st.slots.Add(-1)
+			}
+			if ctx.Err() != nil {
 				return
 			}
-			if maxMessages > 0 && st.slots.Add(1) > int64(maxMessages) {
-				return
-			}
-			if err := ch.PublishWithContext(ctx, exchange, routingKey, false, false, publishing(0, time.Now())); err != nil {
-				if maxMessages > 0 {
-					st.slots.Add(-1)
-				}
-				if ctx.Err() != nil {
-					return
-				}
-				log.Printf("producer: publish error: %v", err)
-				time.Sleep(10 * time.Millisecond)
-				continue
-			}
-			st.published.Add(1)
-			pace.sent()
-			// Test-only cap (see confirm path); no-confirm has nothing to drain.
-			if maxMessages > 0 && st.published.Load() >= int64(maxMessages) {
-				return
-			}
+			log.Printf("producer: publish error: %v", err)
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		st.published.Add(1)
+		pace.sent()
+		if maxMessages > 0 && st.published.Load() >= int64(maxMessages) {
+			return
 		}
 	}
 }
@@ -1021,7 +1047,16 @@ const (
 )
 
 // runConsumer is consumer idx of its kind: it reads queue (or DLQ) idx % N.
-func runConsumer(ctx context.Context, cfg benchConfig, pl plan, idx int, kind consumerKind, recon *reconciler, st *stats, start *benchmarkStart) {
+func runConsumer(
+	ctx context.Context,
+	cfg *benchConfig,
+	pl *plan,
+	idx int,
+	kind consumerKind,
+	recon *reconciler,
+	st *stats,
+	start *benchmarkStart,
+) {
 	setupReported := start == nil
 	defer func() {
 		if !setupReported {
@@ -1229,7 +1264,7 @@ func runPrefillMode(runCtx context.Context, cfg benchConfig, st *stats) int {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			runProducer(runCtx, pcfg, pl, i, nil, st, nil)
+			runProducer(runCtx, &pcfg, &pl, i, nil, st, nil)
 		}()
 	}
 	wg.Wait()
@@ -1249,7 +1284,7 @@ func runPrefillMode(runCtx context.Context, cfg benchConfig, st *stats) int {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			runConsumer(consumeCtx, cfg, pl, i, consSource, nil, st, nil)
+			runConsumer(consumeCtx, &cfg, &pl, i, consSource, nil, st, nil)
 		}()
 	}
 	consumeTarget := cfg.prefill * pl.fanoutFactor()

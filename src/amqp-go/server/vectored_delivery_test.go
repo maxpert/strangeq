@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"crypto/tls"
+	"fmt"
 	"io"
 	"net"
 	"runtime"
@@ -46,7 +47,8 @@ func referenceDeliveryStream(t *testing.T, srv *Server, channelID uint16, consum
 	var ref []byte
 	for _, d := range deliveries {
 		require.NoError(t, srv.serializeDeliveryInto(&ref, channelID, consumerTag,
-			d.DeliveryTag, d.Redelivered, d.Exchange, d.RoutingKey, d.Message))
+			d.DeliveryTag, d.Redelivered, d.Exchange, d.RoutingKey, d.Message,
+			uint32(srv.Config.Server.MaxFrameSize)))
 	}
 	return ref
 }
@@ -55,12 +57,17 @@ func referenceDeliveryStream(t *testing.T, srv *Server, channelID uint16, consum
 // so net.Buffers.WriteTo takes its sequential fallback) and returns the exact
 // bytes the client side received.
 func driveBatched(t *testing.T, srv *Server, channelID uint16, consumerTag string, deliveries []*protocol.Delivery) []byte {
+	return driveBatchedWithFrameMax(t, srv, channelID, consumerTag, deliveries, 0)
+}
+
+func driveBatchedWithFrameMax(t *testing.T, srv *Server, channelID uint16, consumerTag string, deliveries []*protocol.Delivery, frameMax uint32) []byte {
 	t.Helper()
 	clientConn, serverConn := net.Pipe()
 	defer clientConn.Close()
 	defer serverConn.Close()
 
 	conn := protocol.NewConnection(serverConn)
+	conn.MaxFrameSize = frameMax
 
 	var received bytes.Buffer
 	drainDone := make(chan struct{})
@@ -131,6 +138,30 @@ func TestWritev_ByteIdentical_MultiFrame(t *testing.T) {
 		}
 	}
 	assert.Equal(t, body, reassembled, "reassembled multi-frame body must be bit-identical")
+}
+
+// The client may negotiate a lower frame-max than the server advertises. Both
+// delivery encoders must fragment against that per-connection limit, including
+// the zero-copy path used by large bodies.
+func TestDelivery_NegotiatedFrameMaxOverridesServerConfig(t *testing.T) {
+	const frameMax = uint32(4096)
+	for _, size := range []int{16 * 1024, 64 * 1024} {
+		t.Run(fmt.Sprintf("body=%d", size), func(t *testing.T) {
+			srv := makeTestServer()
+			require.Greater(t, uint32(srv.Config.Server.MaxFrameSize), frameMax)
+			body := seededBody(size)
+			got := driveBatchedWithFrameMax(t, srv, 1, "test-consumer", []*protocol.Delivery{makeDelivery(1, body)}, frameMax)
+
+			var reassembled []byte
+			for _, f := range parseFrames(t, got) {
+				require.LessOrEqual(t, int(f.Size)+8, int(frameMax), "every emitted frame must honor negotiated frame-max")
+				if f.Type == protocol.FrameBody {
+					reassembled = append(reassembled, f.Payload...)
+				}
+			}
+			require.Equal(t, body, reassembled)
+		})
+	}
 }
 
 // TestWritev_ByteIdentical_BatchLargeBodies verifies order and per-message byte identity for a batch
@@ -375,7 +406,7 @@ func TestWritev_SingleDeliver_ByteIdentical(t *testing.T) {
 	}
 
 	var ref []byte
-	require.NoError(t, srv.serializeDeliveryInto(&ref, 1, "ct", 7, false, "test-exchange", "test.key", msg))
+	require.NoError(t, srv.serializeDeliveryInto(&ref, 1, "ct", 7, false, "test-exchange", "test.key", msg, uint32(srv.Config.Server.MaxFrameSize)))
 
 	clientConn, serverConn := net.Pipe()
 	defer clientConn.Close()

@@ -127,6 +127,10 @@ func (r *windowRuntime) SubmitOrdered(ctx context.Context, queue string, request
 	}, nil
 }
 
+func (r *windowRuntime) TrySubmitOrderedLocal(ctx context.Context, queue string, request []byte) (func(context.Context) ([]byte, error), error) {
+	return r.SubmitOrdered(ctx, queue, request)
+}
+
 func (r *windowRuntime) log() []clusterqueue.QueueCommand {
 	r.mu.Lock()
 	defer r.mu.Unlock()

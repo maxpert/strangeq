@@ -2,6 +2,7 @@ package clusterraft
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -253,6 +254,111 @@ func (m *earlyApplySlowMachine) Apply(entry []byte) []byte {
 		<-m.unblock
 	}
 	return m.testMachine.Apply(entry)
+}
+
+func TestEarlyApplyOverlapsTheNextLocalAppend(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	machine := &earlyApplySlowMachine{started: make(chan struct{}), unblock: make(chan struct{})}
+	group, file, gate, _ := earlyApplyOpen(t, func(config *Config) {
+		config.Machine = machine
+	})
+	defer earlyApplyFree(gate)
+	release := sync.OnceFunc(func() { close(machine.unblock) })
+	defer release()
+	require.NoError(t, group.Campaign(ctx))
+	require.NoError(t, waitTestLocalWrites(ctx, group))
+
+	gate.enabled.Store(true)
+	first := proposeJournalGroup(ctx, group, "slow")
+	earlyApplyAwaitFence(t, ctx, gate, "the first append")
+	second := proposeJournalGroup(ctx, group, "next")
+	earlyApplyWaitBuffered(t, group, 1)
+	gate.release <- struct{}{}
+
+	select {
+	case <-machine.started:
+	case <-ctx.Done():
+		t.Fatal("the first entry did not enter Apply")
+	}
+	earlyApplyAwaitFence(t, ctx, gate, "the second append while the first apply is held")
+	earlyApplyRequireNoReply(t, first, "the blocked apply")
+	earlyApplyRequireNoReply(t, second, "the second append")
+
+	release()
+	got, ok := earlyApplyReply(first, time.Second)
+	require.True(t, ok)
+	require.NoError(t, got.err)
+	require.Equal(t, []byte("applied slow"), got.body)
+	earlyApplyRequireNoReply(t, second, "the second append")
+
+	image := openJournalCommitCrashImage(t, group, file)
+	require.NoError(t, image.Campaign(ctx))
+	snapshot, err := image.MachineSnapshot(ctx)
+	require.NoError(t, err)
+	require.JSONEq(t, `["slow"]`, string(snapshot))
+
+	gate.enabled.Store(false)
+	gate.release <- struct{}{}
+	got, ok = earlyApplyReply(second, time.Second)
+	require.True(t, ok)
+	require.NoError(t, got.err)
+	require.Equal(t, []byte("applied next"), got.body)
+}
+
+type earlyApplyFailingMachine struct{ earlyApplySlowMachine }
+
+func (m *earlyApplyFailingMachine) ApplyCommitted(entry []byte, _ bool) ([]byte, error) {
+	if string(entry) != "slow" {
+		return m.Apply(entry), nil
+	}
+	close(m.started)
+	<-m.unblock
+	return nil, errors.New("injected apply failure")
+}
+
+func TestEarlyApplyParallelAppendDoesNotPersistFailedCommit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	machine := &earlyApplyFailingMachine{earlyApplySlowMachine{
+		started: make(chan struct{}), unblock: make(chan struct{}),
+	}}
+	group, file, gate, _ := earlyApplyOpen(t, func(config *Config) {
+		config.Machine = machine
+	})
+	defer earlyApplyFree(gate)
+	release := sync.OnceFunc(func() { close(machine.unblock) })
+	defer release()
+	require.NoError(t, group.Campaign(ctx))
+	require.NoError(t, waitTestLocalWrites(ctx, group))
+	appliedBefore := group.Status().Applied
+	syncsBefore := file.syncs.Load()
+
+	gate.enabled.Store(true)
+	first := proposeJournalGroup(ctx, group, "slow")
+	earlyApplyAwaitFence(t, ctx, gate, "the first append")
+	second := proposeJournalGroup(ctx, group, "next")
+	earlyApplyWaitBuffered(t, group, 1)
+	gate.release <- struct{}{}
+	earlyApplyAwaitFence(t, ctx, gate, "the successor append")
+	gate.release <- struct{}{}
+	require.Eventually(t, func() bool { return file.syncs.Load() == syncsBefore+2 }, time.Second, time.Millisecond)
+	earlyApplyRequireNoReply(t, first, "the blocked apply")
+	earlyApplyRequireNoReply(t, second, "the successor while apply is held")
+
+	image := openJournalCommitCrashImage(t, group, file)
+	require.Equal(t, appliedBefore, image.Status().Commit, "the successor must not persist the failed entry as committed")
+	last, err := image.store.LastIndex()
+	require.NoError(t, err)
+	require.Equal(t, appliedBefore+2, last, "both entries are physically durable")
+
+	release()
+	for _, pending := range []<-chan response{first, second} {
+		got, ok := earlyApplyReply(pending, time.Second)
+		require.True(t, ok)
+		require.ErrorIs(t, got.err, ErrLeadershipLost)
+	}
+	require.ErrorContains(t, group.Close(), "injected apply failure")
 }
 
 func TestEarlyApplyOverlapsTheIdleWriter(t *testing.T) {

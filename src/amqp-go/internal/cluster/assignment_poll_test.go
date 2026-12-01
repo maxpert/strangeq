@@ -380,47 +380,52 @@ func TestPollAssignmentPageGroupWaiterCapReachesTheGatewayAsBusy(t *testing.T) {
 	c := pushCluster(t, 3)
 	request, _ := openPushSession(t, c.nodes[c.leader()], "poll-busy", 4)
 	require.Eventually(t, func() bool {
-		const waiterCount = 256
 		for leader, node := range c.nodes {
 			group := node.group(1)
-			if group == nil || group.Leader() != node.cfg.Peer.ID {
-				continue
+			if group != nil && group.Leader() == node.cfg.Peer.ID {
+				return pollSeesWaiterCap(t.Context(), group, node, c.nodes[(leader+1)%3], request)
 			}
-			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-			entered := make(chan struct{}, waiterCount)
-			finished := make(chan struct{}, waiterCount)
-			defer func() {
-				cancel()
-				for range waiterCount {
-					<-finished
-				}
-			}()
-			for range waiterCount {
-				go func() {
-					registered := false
-					_ = group.WaitApplied(ctx, func(clusterraft.Machine) (bool, error) {
-						if !registered {
-							registered = true
-							entered <- struct{}{}
-						}
-						return false, nil
-					})
-					finished <- struct{}{}
-				}()
-			}
-			for range waiterCount {
-				select {
-				case <-entered:
-				case <-ctx.Done():
-					return false
-				}
-			}
-			_, _, _, localErr := node.PollAssignmentPage(ctx, request)
-			_, _, _, remoteErr := c.nodes[(leader+1)%3].PollAssignmentPage(ctx, request)
-			return errors.Is(localErr, clusterraft.ErrBusy) && errors.Is(remoteErr, clusterraft.ErrBusy)
 		}
 		return false
 	}, 15*time.Second, 50*time.Millisecond, "both gateways must observe the current leader's waiter cap")
+}
+
+func pollSeesWaiterCap(ctx context.Context, group *clusterraft.Group, local, remote *Node, request clusterqueue.AssignmentRequest) bool {
+	const waiterCount = 256
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	entered := make(chan struct{}, waiterCount)
+	finished := make(chan struct{}, waiterCount)
+	defer func() {
+		cancel()
+		for range waiterCount {
+			<-finished
+		}
+	}()
+	for range waiterCount {
+		go func() {
+			registered := false
+			_ = group.WaitApplied(ctx, func(clusterraft.Machine) (bool, error) {
+				if !registered {
+					registered = true
+					entered <- struct{}{}
+				}
+				return false, nil
+			})
+			finished <- struct{}{}
+		}()
+	}
+	for range waiterCount {
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			return false
+		}
+	}
+	localItems, _, _, localErr := local.PollAssignmentPage(ctx, request)
+	remoteItems, _, _, remoteErr := remote.PollAssignmentPage(ctx, request)
+	clusterqueue.ReleaseDeliveryBodies(localItems)
+	clusterqueue.ReleaseDeliveryBodies(remoteItems)
+	return errors.Is(localErr, clusterraft.ErrBusy) && errors.Is(remoteErr, clusterraft.ErrBusy)
 }
 
 func TestPollAssignmentPageCanceledPollReturnsTheContextError(t *testing.T) {
@@ -435,10 +440,10 @@ func TestPollAssignmentPageCanceledPollReturnsTheContextError(t *testing.T) {
 						continue
 					}
 					ctx, cancel := context.WithCancel(t.Context())
-					defer cancel()
 					done := startPoll(ctx, c.nodes[(leader+offset)%3], request)
 					select {
 					case got = <-done:
+						cancel()
 						// Startup may transfer leadership between the call
 						// and admission. Exercise a poll that actually parks.
 						return !errors.Is(got.err, ErrUnavailable)

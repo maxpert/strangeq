@@ -64,7 +64,10 @@ func refuseOlderFormat(dir string) error {
 func olderDataDir(dir, evidence string) error {
 	return fmt.Errorf("%w: %s holds %s; this build accepts storage formats %q, %q, and %q. "+
 		"Move the directory aside and start with an empty one, or run the build that wrote it",
-		ErrOlderDataDir, dir, evidence, strings.TrimPrefix(formatEpochSuffix, "-format-"), strings.TrimPrefix(priorFormatEpochSuffix, "-format-"), strings.TrimPrefix(olderFormatEpochSuffix, "-format-"))
+		ErrOlderDataDir, dir, evidence,
+		strings.TrimPrefix(formatEpochSuffix, "-format-"),
+		strings.TrimPrefix(priorFormatEpochSuffix, "-format-"),
+		strings.TrimPrefix(olderFormatEpochSuffix, "-format-"))
 }
 
 func storageModePrefix(mode string) (string, bool) {

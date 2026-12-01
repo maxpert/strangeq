@@ -98,7 +98,6 @@ func testLivePersistentQoS1ReplaysAfterBrokerRestart(t *testing.T, assigned bool
 	require.IsType(t, &mqtt.PubAckPacket{}, publisher.mustRecv(5*time.Second))
 	next := resumed.mustRecv(5 * time.Second).(*mqtt.PublishPacket)
 	require.Equal(t, []byte("after-settlement"), next.Payload)
-
 }
 
 func TestLiveRegisteredQoS1RefillsOnSettlementAtReceiveMaximum(t *testing.T) {

@@ -16,7 +16,7 @@ type offlineQueueReadiness interface {
 // peerRequeueStore is optional so non-clustered persistent stores keep their
 // existing behavior.
 type peerRequeueStore interface {
-	PeerRequeuePolicy(ClaimSessionResult) (window time.Duration, proactive bool)
+	PeerRequeuePolicy(*ClaimSessionResult) (window time.Duration, proactive bool)
 	WaitOfflineReady(context.Context, string, uint64) error
 	OfflineQueueDepth(context.Context, string, uint64) (ready, unacknowledged uint64, err error)
 }
@@ -26,7 +26,7 @@ type peerRequeueStore interface {
 // resumes first compare authoritative queue unacked depth with this gateway's
 // reservations, which distinguishes healthy graceful resumes from recovery
 // metadata that was disconnected before the old queue lease expired.
-func (s *ClusterSessionStore) PeerRequeuePolicy(claim ClaimSessionResult) (time.Duration, bool) {
+func (s *ClusterSessionStore) PeerRequeuePolicy(claim *ClaimSessionResult) (time.Duration, bool) {
 	if !claim.SessionPresent || claim.PrevEpoch == 0 || claim.PrevOwnerNodeID == 0 {
 		return 0, false
 	}
@@ -45,7 +45,11 @@ func (s *ClusterSessionStore) WaitOfflineReady(ctx context.Context, clientID str
 	return waiter.WaitReady(ctx, OfflineSessionQueueNameForGeneration(clientID, generation))
 }
 
-func (s *ClusterSessionStore) OfflineQueueDepth(ctx context.Context, clientID string, generation uint64) (uint64, uint64, error) {
+func (s *ClusterSessionStore) OfflineQueueDepth(
+	ctx context.Context,
+	clientID string,
+	generation uint64,
+) (ready, unacknowledged uint64, err error) {
 	waiter, ok := s.offline.(offlineQueueReadiness)
 	if !ok {
 		return 0, 0, ErrOfflineStoreNil
@@ -56,7 +60,7 @@ func (s *ClusterSessionStore) OfflineQueueDepth(ctx context.Context, clientID st
 // watchPeerRequeues observes one cross-gateway takeover for a bounded time. It
 // deliberately rearms after every wake: unrelated new work or the first item
 // released by the old gateway must not hide reservations released afterward.
-func (s *Server) watchPeerRequeues(sess *clientSession, claim ClaimSessionResult) {
+func (s *Server) watchPeerRequeues(sess *clientSession, claim *ClaimSessionResult) {
 	store, ok := s.cfg.PersistentStore.(peerRequeueStore)
 	if !ok {
 		return

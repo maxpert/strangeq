@@ -181,23 +181,62 @@ func (w *clusterPublishWindow) room(p *clusterPublishBurst) (bool, error) {
 
 // reserveDepth waits, settling batches as they finish, until the burst fits
 // the window and the queue's depth, and then holds the burst's share of that
-// depth until its batch settles. A burst that finds the window empty always
-// fits, as does one from a connection that consumes, since it must read its
-// acks. It reports false when the connection closed first.
+// depth until its batch settles. A consuming connection bypasses the
+// depth wait so its own acknowledgments can release credit. A pure publisher
+// waits for the current burst's room even when its window is empty.
 func (w *clusterPublishWindow) reserveDepth(p *clusterPublishBurst, queue string) (bool, error) {
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+		p.releaseReaderGate()
+	}()
+	var closing, channelAbort <-chan struct{}
 	for {
+		if timer != nil {
+			select {
+			case <-p.conn.Done:
+				return false, nil
+			case <-closing:
+				return false, nil
+			case <-channelAbort:
+				return false, nil
+			default:
+			}
+		}
 		if ok, err := w.room(p); !ok || err != nil {
 			return false, err
 		}
-		if p.broker.depth.reserve(queue, len(p.items), p.wireBytes, len(w.entries) == 0 || p.conn.HasActiveConsumer()) {
+		force := p.conn.HasActiveConsumer()
+		reserved, changed, retry := p.broker.depth.reserveOrWait(queue, len(p.items), p.wireBytes, force, p.broker.describe)
+		if reserved {
 			p.reservedQueue, p.reservedMessages, p.reservedBytes = queue, len(p.items), p.wireBytes
 			return true, nil
 		}
-		if !w.awaitHead(p.conn) {
-			return false, nil
+		// A complete burst is ready. Pause further socket reads only while
+		// its reservation is blocked; the reader's teardown probe remains.
+		if timer == nil {
+			p.armReaderGate()
+			closing = p.server.closeSignal(p.conn)
+			channelAbort = p.server.channelAbortSignal(p.conn, p.channelID)
+			timer = time.NewTimer(retry)
+		} else {
+			timer.Reset(retry)
 		}
-		if err := w.settleHead(); err != nil {
+		if err := w.settleReady(); err != nil {
 			return false, err
+		}
+		select {
+		case <-changed:
+		case <-w.wake:
+		case <-timer.C:
+		case <-p.conn.Done:
+			return false, nil
+		case <-closing:
+			return false, nil
+		case <-channelAbort:
+			return false, nil
 		}
 	}
 }

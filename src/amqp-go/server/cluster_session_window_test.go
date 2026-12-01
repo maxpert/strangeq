@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -417,6 +418,88 @@ func TestSessionWindowFlushIssuesQueuedRunsInOrder(t *testing.T) {
 	require.Zero(t, ready+unacked, "all eight were acked or dropped")
 	require.Empty(t, s.window)
 	require.Zero(t, s.projected)
+}
+
+func TestSessionWindowPreparesNextClaimBeforeDispatchingFirstPage(t *testing.T) {
+	runtime := newWindowRuntime()
+	const credit = clusterqueue.MaxClaimBatchMessages + 2
+	h := newFrameHarness(t, runtime, credit)
+	h.declare(windowQueue, nil)
+	var bodies [credit]string
+	for i := range bodies {
+		bodies[i] = fmt.Sprintf("page-%d", i)
+	}
+	h.publish(windowQueue, bodies[:]...)
+	c := &protocol.Consumer{
+		ID: "prefetch-observer", Tag: "prefetch-observer", PrefetchCount: credit,
+		Messages: make(chan *protocol.Delivery, credit), Cancel: make(chan struct{}),
+	}
+	require.NoError(t, h.b.registerConsumer(windowQueue, c.ID, c))
+	t.Cleanup(func() { _ = h.b.UnregisterConsumer(c.ID) })
+	h.b.mu.Lock()
+	entry := h.b.consumers[c.ID]
+	h.b.mu.Unlock()
+
+	first, err := entry.nextManualClaims(t.Context())
+	require.NoError(t, err)
+	require.Len(t, first.Deliveries, clusterqueue.MaxClaimBatchMessages)
+	ordered := runtime.inOrder()
+	require.Len(t, ordered, 1, "the next claim is admitted before handing off the first page")
+	require.Equal(t, clusterqueue.ClaimBatch, ordered[0].Kind)
+	require.EqualValues(t, 2, ordered[0].ClaimLimit)
+	require.EqualValues(t, clusterqueue.MaxClaimBatchMessages, entry.session.holds.Load())
+
+	second, err := entry.nextManualClaims(t.Context())
+	require.NoError(t, err)
+	require.Len(t, second.Deliveries, 2)
+	for i, delivery := range append(first.Deliveries, second.Deliveries...) {
+		message, err := decodeStoredClusterMessage(delivery.Body, delivery.Packed)
+		require.NoError(t, err)
+		require.Equal(t, bodies[i], string(message.Body))
+	}
+	require.EqualValues(t, credit, entry.session.holds.Load())
+}
+
+type remoteOnlyWindowRuntime struct {
+	*windowRuntime
+	generalCalls atomic.Int32
+	localCalls   atomic.Int32
+}
+
+func (r *remoteOnlyWindowRuntime) SubmitOrdered(ctx context.Context, queue string, request []byte) (func(context.Context) ([]byte, error), error) {
+	r.generalCalls.Add(1)
+	return r.windowRuntime.SubmitOrdered(ctx, queue, request)
+}
+
+func (r *remoteOnlyWindowRuntime) TrySubmitOrderedLocal(context.Context, string, []byte) (func(context.Context) ([]byte, error), error) {
+	r.localCalls.Add(1)
+	return nil, nil
+}
+
+func TestSessionWindowReturnsFirstPageWithoutRoutingSpeculativeClaim(t *testing.T) {
+	runtime := &remoteOnlyWindowRuntime{windowRuntime: newWindowRuntime()}
+	const credit = clusterqueue.MaxClaimBatchMessages + 1
+	h := newFrameHarness(t, runtime, credit)
+	h.declare(windowQueue, nil)
+	for i := range credit {
+		h.publish(windowQueue, fmt.Sprintf("remote-page-%d", i))
+	}
+	c := &protocol.Consumer{
+		ID: "remote-prefetch-observer", Tag: "remote-prefetch-observer", PrefetchCount: credit,
+		Messages: make(chan *protocol.Delivery, credit), Cancel: make(chan struct{}),
+	}
+	require.NoError(t, h.b.registerConsumer(windowQueue, c.ID, c))
+	t.Cleanup(func() { _ = h.b.UnregisterConsumer(c.ID) })
+	h.b.mu.Lock()
+	entry := h.b.consumers[c.ID]
+	h.b.mu.Unlock()
+
+	first, err := entry.nextManualClaims(t.Context())
+	require.NoError(t, err)
+	require.Len(t, first.Deliveries, clusterqueue.MaxClaimBatchMessages)
+	require.EqualValues(t, 1, runtime.localCalls.Load(), "the optional claim gets one local admission attempt")
+	require.Zero(t, runtime.generalCalls.Load(), "the optional claim is not routed through general ordered submission")
+	require.Empty(t, entry.session.window)
 }
 
 // A window that cannot learn a command's outcome ends the session and counts

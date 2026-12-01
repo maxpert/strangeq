@@ -73,7 +73,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	for _, pkg := range newOrder {
 		baselineBody, ok := baselineByPkg[pkg]
 		if !ok {
-			fmt.Fprintf(stdout, "benchgate: %s: no baseline section found; new benchmark(s) not yet in the baseline; skipping (run make bench-baseline-refresh once these are reviewed)\n", pkg)
+			fmt.Fprintf(stdout,
+				"benchgate: %s: no baseline section found; new benchmark(s) not yet in the baseline; "+
+					"skipping (run make bench-baseline-refresh once these are reviewed)\n", pkg)
 			continue
 		}
 

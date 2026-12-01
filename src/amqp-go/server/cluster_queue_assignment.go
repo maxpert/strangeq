@@ -106,13 +106,13 @@ func (a *ClusterQueueAssignment) Read(ctx context.Context, maxCount, maxBytes in
 }
 
 func (a *ClusterQueueAssignment) materialize(ctx context.Context, deliveries []clusterqueue.Delivery) ([]ClaimedGetMessage, error) {
-	a.session.holds.Add(int32(len(deliveries)))
+	a.session.holds.Add(int32(min(len(deliveries), clusterqueue.MaxClaimBatchMessages)))
 	result := clusterqueue.QueueResponse{
 		Count:         uint64(len(deliveries)),
 		DeliveryBatch: true,
 		Deliveries:    deliveries,
 	}
-	messages, _, err := a.broker.materializeClaimedGetBatch(ctx, a.session, result)
+	messages, _, err := a.broker.materializeClaimedGetBatch(ctx, a.session, &result)
 	return messages, err
 }
 

@@ -226,7 +226,8 @@ func publishMemoryBytes(pkt *PublishPacket) int {
 	if pkt == nil {
 		return 0
 	}
-	n := len(pkt.Topic) + len(pkt.Payload) + len(pkt.Properties.ContentType) + len(pkt.Properties.ResponseTopic) + len(pkt.Properties.CorrelationData)
+	n := len(pkt.Topic) + len(pkt.Payload) + len(pkt.Properties.ContentType) +
+		len(pkt.Properties.ResponseTopic) + len(pkt.Properties.CorrelationData)
 	for _, property := range pkt.Properties.UserProperties {
 		n += len(property.Key) + len(property.Value)
 	}
@@ -798,7 +799,7 @@ func (s *Server) PublishInternalResult(topic string, payload []byte, qos uint8, 
 		return 0, errors.New("mqtt: invalid internal publish")
 	}
 	cp := append([]byte(nil), payload...)
-	if !s.applyRetain(topic, cp, qos, retain, Properties{}) {
+	if !s.applyRetain(topic, cp, qos, retain, &Properties{}) {
 		return 0, errors.New("mqtt: failed to update retained message")
 	}
 	return s.publishOrigin(topic, cp, qos, retain, Properties{}, true)
@@ -811,17 +812,33 @@ func (s *Server) PublishBridgeIngress(topic string, payload []byte, qos uint8, r
 		return 0, errors.New("mqtt: invalid bridge ingress publish")
 	}
 	cp := append([]byte(nil), payload...)
-	if !s.applyRetain(topic, cp, qos, retain, Properties{}) {
+	if !s.applyRetain(topic, cp, qos, retain, &Properties{}) {
 		return 0, errors.New("mqtt: failed to update retained message")
 	}
 	return s.publishOrigin(topic, cp, qos, retain, Properties{}, false)
 }
 
-func (s *Server) publishOrigin(topic string, payload []byte, qos uint8, retain bool, props Properties, mqttOrigin bool) (int, error) {
-	return s.publishOriginWithBatch(topic, payload, qos, retain, props, mqttOrigin, nil)
+//nolint:gocritic // Properties are a publish snapshot and must not change during routing.
+func (s *Server) publishOrigin(
+	topic string,
+	payload []byte,
+	qos uint8,
+	retain bool,
+	props Properties,
+	mqttOrigin bool,
+) (int, error) {
+	return s.publishOriginWithBatch(topic, payload, qos, retain, &props, mqttOrigin, nil)
 }
 
-func (s *Server) publishOriginWithBatch(topic string, payload []byte, qos uint8, retain bool, props Properties, mqttOrigin bool, batch *mqttPublishBatch) (int, error) {
+func (s *Server) publishOriginWithBatch(
+	topic string,
+	payload []byte,
+	qos uint8,
+	retain bool,
+	props *Properties,
+	mqttOrigin bool,
+	batch *mqttPublishBatch,
+) (int, error) {
 	s.bridgeMu.RLock()
 	bridgePublisher := s.bridgePublisher
 	s.bridgeMu.RUnlock()
@@ -831,7 +848,7 @@ func (s *Server) publishOriginWithBatch(topic string, payload []byte, qos uint8,
 		}
 	}
 	if batch == nil {
-		return s.route(topic, payload, qos, props)
+		return s.route(topic, payload, qos, *props)
 	}
 	return s.routeWithPublishBatch(topic, payload, qos, props, batch)
 }
@@ -1036,7 +1053,7 @@ func (s *Server) handleConn(conn net.Conn) {
 			}
 			s.closeClientForWill(clientID)
 			if claim.WillReady {
-				err = s.publishClaimedWill(ctx, *claim.RequiredWill)
+				err = s.publishClaimedWill(*claim.RequiredWill)
 				if err != nil {
 					s.abortWillPublish(*claim.RequiredWill)
 					s.dispatchRecoveredWill(*claim.RequiredWill)
@@ -1182,7 +1199,7 @@ func (s *Server) handleConn(conn net.Conn) {
 		return
 	}
 	sess.markReady()
-	s.watchPeerRequeues(sess, claim)
+	s.watchPeerRequeues(sess, &claim)
 
 	// Main packet read loop.
 	for {
@@ -1264,7 +1281,10 @@ func (s *Server) handleConn(conn net.Conn) {
 			}
 			if durable {
 				ctx, cancel := s.storeContext()
-				fenced, err := s.cfg.PersistentStore.AdvanceQoS2Outgoing(ctx, sess.clientID, sess.epoch, p.PacketID, clustermqtt.QoS2OutgoingPubRel, s.cfg.Now().UnixNano())
+				fenced, err := s.cfg.PersistentStore.AdvanceQoS2Outgoing(
+					ctx, sess.clientID, sess.epoch, p.PacketID,
+					clustermqtt.QoS2OutgoingPubRel, s.cfg.Now().UnixNano(),
+				)
 				cancel()
 				if err != nil || fenced {
 					return
@@ -1384,14 +1404,14 @@ func (s *Server) handlePublish(sess *clientSession, p *PublishPacket) bool {
 	switch p.QoS {
 	case 0:
 		// QoS 0 fast path: zero disk I/O, immediate in-memory route.
-		if !s.applyRetain(p.Topic, p.Payload, p.QoS, p.Retain, p.Properties) {
+		if !s.applyRetain(p.Topic, p.Payload, p.QoS, p.Retain, &p.Properties) {
 			return false
 		}
 		_, err := s.publishOrigin(p.Topic, p.Payload, p.QoS, p.Retain, p.Properties, true)
 		return err == nil
 
 	case 1:
-		if !s.applyRetain(p.Topic, p.Payload, p.QoS, p.Retain, p.Properties) {
+		if !s.applyRetain(p.Topic, p.Payload, p.QoS, p.Retain, &p.Properties) {
 			return false
 		}
 		if _, err := s.publishOrigin(p.Topic, p.Payload, p.QoS, p.Retain, p.Properties, true); err != nil {
@@ -1417,7 +1437,7 @@ func (s *Server) handlePublish(sess *clientSession, p *PublishPacket) bool {
 		}
 		if !dup {
 			sess.qos2Inbound[p.PacketID] = struct{}{}
-			if !s.applyRetain(p.Topic, p.Payload, p.QoS, p.Retain, p.Properties) {
+			if !s.applyRetain(p.Topic, p.Payload, p.QoS, p.Retain, &p.Properties) {
 				s.releaseFailedQoS2(sess, p.PacketID)
 				return false
 			}
@@ -1512,12 +1532,14 @@ func (s *Server) handleSubscribe(sess *clientSession, p *SubscribePacket) bool {
 			if s.cfg.PersistentStore != nil {
 				retained = s.cfg.PersistentStore.MatchRetained(filter, nowNS)
 			}
-			for _, msg := range retained {
+			for i := range retained {
+				msg := &retained[i]
 				qos := min(msg.QoS, grantedQoS)
-				if s.cfg.Authenticator != nil && !s.cfg.Authenticator.AuthorizeMQTT(sess.username, sess.clientID, "subscribe", msg.Topic, qos, false) {
+				if s.cfg.Authenticator != nil &&
+					!s.cfg.Authenticator.AuthorizeMQTT(sess.username, sess.clientID, "subscribe", msg.Topic, qos, false) {
 					continue
 				}
-				replays = append(replays, replayItem{msg: msg, qos: qos})
+				replays = append(replays, replayItem{msg: *msg, qos: qos})
 			}
 		}
 	}
@@ -1537,7 +1559,10 @@ func (s *Server) handleSubscribe(sess *clientSession, p *SubscribePacket) bool {
 			props.MessageExpiryInterval = &v
 		}
 		sess.deliveryMu.Lock()
-		_, err := s.deliverWindowedToSession(sess, item.msg.Topic, item.msg.Payload, item.qos, true, props, item.msg.ExpiresAtUnixNS, offlineDelivery{})
+		_, err := s.deliverWindowedToSession(
+			sess, item.msg.Topic, item.msg.Payload, item.qos, true,
+			&props, item.msg.ExpiresAtUnixNS, offlineDelivery{},
+		)
 		sess.deliveryMu.Unlock()
 		if err != nil {
 			return false
@@ -1575,7 +1600,7 @@ func (s *Server) handleUnsubscribe(sess *clientSession, p *UnsubscribePacket) bo
 	return sess.writePacket(&UnsubAckPacket{PacketID: p.PacketID, ReasonCodes: reasonCodes}) == nil
 }
 
-func (s *Server) applyRetain(topic string, payload []byte, qos byte, retain bool, props Properties) bool {
+func (s *Server) applyRetain(topic string, payload []byte, qos byte, retain bool, props *Properties) bool {
 	if !retain {
 		return true
 	}
@@ -1594,7 +1619,7 @@ func (s *Server) applyRetain(topic string, payload []byte, qos byte, retain bool
 		Topic:           topic,
 		Payload:         payload,
 		QoS:             qos,
-		Properties:      props,
+		Properties:      *props,
 		TimestampUnixNS: nowNS,
 		ExpiresAtUnixNS: expiresAt,
 	}
@@ -1628,7 +1653,7 @@ func (s *Server) publishWillMessage(username, clientID string, w *willMessage) e
 	// untouched for audit/retry purposes.
 	publishProps := w.Properties.Clone()
 	publishProps.WillDelayInterval = nil
-	if !s.applyRetain(w.Topic, w.Payload, w.QoS, w.Retain, publishProps) {
+	if !s.applyRetain(w.Topic, w.Payload, w.QoS, w.Retain, &publishProps) {
 		return errors.New("mqtt: failed to persist Will retain state")
 	}
 	_, err := s.publishOrigin(w.Topic, w.Payload, w.QoS, w.Retain, publishProps, true)
@@ -1670,7 +1695,7 @@ func (s *Server) closeClientForWill(clientID string) {
 	}
 }
 
-func (s *Server) publishClaimedWill(ctx context.Context, pending RecoveredWill) error {
+func (s *Server) publishClaimedWill(pending RecoveredWill) error {
 	if pending.Will == nil {
 		return nil
 	}
@@ -1780,7 +1805,7 @@ func (s *Server) publishRecoveredWill(ctx context.Context, pending RecoveredWill
 		return err
 	}
 	pending.AttemptID = attemptID
-	if err := s.publishClaimedWill(ctx, pending); err != nil {
+	if err := s.publishClaimedWill(pending); err != nil {
 		s.abortWillPublish(pending)
 		return err
 	}
@@ -1853,11 +1878,18 @@ type sharedSubscriptionMatcher interface {
 	MatchShared(topic string) []SharedTarget
 }
 
+//nolint:gocritic // Routing owns a property snapshot across local and peer delivery.
 func (s *Server) route(topic string, payload []byte, pubQoS byte, props Properties) (int, error) {
-	return s.routeWithPublishBatch(topic, payload, pubQoS, props, nil)
+	return s.routeWithPublishBatch(topic, payload, pubQoS, &props, nil)
 }
 
-func (s *Server) routeWithPublishBatch(topic string, payload []byte, pubQoS byte, props Properties, batch *mqttPublishBatch) (int, error) {
+func (s *Server) routeWithPublishBatch(
+	topic string,
+	payload []byte,
+	pubQoS byte,
+	props *Properties,
+	batch *mqttPublishBatch,
+) (int, error) {
 	delivered := 0
 	var onlineOwners map[uint64]bool
 	var sharedTargets []SharedTarget
@@ -1874,7 +1906,7 @@ func (s *Server) routeWithPublishBatch(topic string, payload []byte, pubQoS byte
 	localDelivered, localErr := s.routeLocalWithPublishBatch(topic, payload, pubQoS, props, includeLocalShared, sharedTargets, batch)
 	delivered = localDelivered
 	if s.cfg.ForwardLive != nil {
-		forwarded, owners := s.cfg.ForwardLive(topic, payload, pubQoS, props, sharedTargets)
+		forwarded, owners := s.cfg.ForwardLive(topic, payload, pubQoS, *props, sharedTargets)
 		delivered += forwarded
 		onlineOwners = owners
 	}
@@ -1889,9 +1921,9 @@ func (s *Server) routeWithPublishBatch(topic string, payload []byte, pubQoS byte
 			if qos == 0 {
 				continue
 			}
-			err := s.enqueueDurablePublish(target.ClientID, target.QueueGeneration, OfflineMessage{
+			err := s.enqueueDurablePublish(target.ClientID, target.QueueGeneration, &OfflineMessage{
 				Topic: topic, Payload: payload, QoS: qos,
-				Properties: props, ExpiresAtUnixNS: expiresAt,
+				Properties: *props, ExpiresAtUnixNS: expiresAt,
 			}, nil, batch)
 			if err != nil {
 				return delivered, err
@@ -1903,11 +1935,28 @@ func (s *Server) routeWithPublishBatch(topic string, payload []byte, pubQoS byte
 	return delivered, localErr
 }
 
-func (s *Server) routeLocal(topic string, payload []byte, pubQoS byte, props Properties, includeShared bool, sharedTargets []SharedTarget) (int, error) {
-	return s.routeLocalWithPublishBatch(topic, payload, pubQoS, props, includeShared, sharedTargets, nil)
+//nolint:gocritic // Local routing owns the same immutable property snapshot as the origin route.
+func (s *Server) routeLocal(
+	topic string,
+	payload []byte,
+	pubQoS byte,
+	props Properties,
+	includeShared bool,
+	sharedTargets []SharedTarget,
+) (int, error) {
+	return s.routeLocalWithPublishBatch(topic, payload, pubQoS, &props, includeShared, sharedTargets, nil)
 }
 
-func (s *Server) routeLocalWithPublishBatch(topic string, payload []byte, pubQoS byte, props Properties, includeShared bool, sharedTargets []SharedTarget, batch *mqttPublishBatch) (int, error) {
+//nolint:gocyclo // Recipient selection and ready-order delivery share mutable delivery counts and first-error state.
+func (s *Server) routeLocalWithPublishBatch(
+	topic string,
+	payload []byte,
+	pubQoS byte,
+	props *Properties,
+	includeShared bool,
+	sharedTargets []SharedTarget,
+	batch *mqttPublishBatch,
+) (int, error) {
 	delivered := s.routeEphemeral(topic, payload, pubQoS)
 	var durableErr error
 	matches := s.trie.match(topic, includeShared)
@@ -2033,12 +2082,19 @@ func matchTopicFilter(filter, topic string) bool {
 	}
 }
 
-func (s *Server) deliverToSession(sess *clientSession, topic string, payload []byte, qos byte, retain bool, props Properties) (uint16, error) {
+func (s *Server) deliverToSession(
+	sess *clientSession,
+	topic string,
+	payload []byte,
+	qos byte,
+	retain bool,
+	props *Properties,
+) (uint16, error) {
 	pkt := &PublishPacket{
 		QoS:        qos,
 		Retain:     retain,
 		Topic:      topic,
-		Properties: props,
+		Properties: *props,
 		Payload:    payload,
 	}
 	switch qos {
@@ -2069,7 +2125,18 @@ func (s *Server) deliverToSession(sess *clientSession, topic string, payload []b
 // PUBLISH can reach the socket. Once committed, a local enqueue failure closes
 // the target session but still counts as accepted: reconnect replay, not source
 // retry or shared-member reselection, is the recovery path.
-func (s *Server) deliverMatchedToSessionWithBatch(sess *clientSession, topic string, payload []byte, qos byte, retain bool, props Properties, sharedFilter string, batch *mqttPublishBatch) (uint16, error) {
+//
+//nolint:gocyclo // Durable admission and packet-ID rollback form one ordered delivery transaction.
+func (s *Server) deliverMatchedToSessionWithBatch(
+	sess *clientSession,
+	topic string,
+	payload []byte,
+	qos byte,
+	retain bool,
+	props *Properties,
+	sharedFilter string,
+	batch *mqttPublishBatch,
+) (uint16, error) {
 	if err := sess.awaitReady(); err != nil {
 		return 0, err
 	}
@@ -2087,9 +2154,9 @@ func (s *Server) deliverMatchedToSessionWithBatch(sess *clientSession, topic str
 		if props.MessageExpiryInterval != nil {
 			expiresAt = s.cfg.Now().UnixNano() + int64(*props.MessageExpiryInterval)*int64(time.Second)
 		}
-		err := s.enqueueDurablePublish(sess.clientID, sess.queueGeneration, OfflineMessage{
+		err := s.enqueueDurablePublish(sess.clientID, sess.queueGeneration, &OfflineMessage{
 			Topic: topic, Payload: payload, QoS: qos, Retain: retain,
-			Properties: props, ExpiresAtUnixNS: expiresAt,
+			Properties: *props, ExpiresAtUnixNS: expiresAt,
 		}, sess, batch)
 		if err != nil {
 			return 0, fmt.Errorf("mqtt: persist live QoS 1 delivery: %w", err)
@@ -2121,7 +2188,7 @@ func (s *Server) deliverMatchedToSessionWithBatch(sess *clientSession, topic str
 	}
 	persisted, err := EncodePacket(&PublishPacket{
 		QoS: 2, Retain: retain, Topic: topic, PacketID: packetID,
-		Properties: props, Payload: payload,
+		Properties: *props, Payload: payload,
 	}, ProtocolMQTT50)
 	if err != nil {
 		sess.inflightMu.Lock()
@@ -2162,7 +2229,7 @@ func (s *Server) deliverMatchedToSessionWithBatch(sess *clientSession, topic str
 	sess.inflightMu.Lock()
 	sess.qos2Sent[packetID] = struct{}{}
 	sess.inflightMu.Unlock()
-	pkt := &PublishPacket{QoS: 2, Retain: retain, Topic: topic, PacketID: packetID, Properties: props, Payload: payload}
+	pkt := &PublishPacket{QoS: 2, Retain: retain, Topic: topic, PacketID: packetID, Properties: *props, Payload: payload}
 	if err := sess.enqueuePublish(pkt); err != nil {
 		sess.close()
 		return packetID, nil
@@ -2172,7 +2239,16 @@ func (s *Server) deliverMatchedToSessionWithBatch(sess *clientSession, topic str
 
 // deliverWindowedToSession applies the connection's Receive Maximum to live,
 // offline, and retained copies.
-func (s *Server) deliverWindowedToSession(sess *clientSession, topic string, payload []byte, qos byte, retain bool, props Properties, expiresAt int64, offline offlineDelivery) (uint16, error) {
+func (s *Server) deliverWindowedToSession(
+	sess *clientSession,
+	topic string,
+	payload []byte,
+	qos byte,
+	retain bool,
+	props *Properties,
+	expiresAt int64,
+	offline offlineDelivery,
+) (uint16, error) {
 	if qos == 0 {
 		return s.deliverToSession(sess, topic, payload, qos, retain, props)
 	}
@@ -2187,7 +2263,7 @@ func (s *Server) deliverWindowedToSession(sess *clientSession, topic string, pay
 	if packetID == 0 {
 		return 0, errors.New("mqtt: no packet ID available")
 	}
-	pkt := &PublishPacket{Dup: offline.dup, QoS: qos, Retain: retain, Topic: topic, PacketID: packetID, Properties: props, Payload: payload}
+	pkt := &PublishPacket{Dup: offline.dup, QoS: qos, Retain: retain, Topic: topic, PacketID: packetID, Properties: *props, Payload: payload}
 	sess.inflightMu.Lock()
 	if len(sess.pendingQoS2) > 0 || len(sess.qos2Sent) >= int(sess.receiveMaximum) {
 		bytes := publishMemoryBytes(pkt)
@@ -2273,7 +2349,11 @@ func (s *Server) decodeQoS2Replay(record clustermqtt.QoS2OutgoingRecord, dup boo
 		remainingNS := record.ExpiresAtNS - s.cfg.Now().UnixNano()
 		remaining := uint32(0)
 		if remainingNS > 0 {
-			remaining = uint32((remainingNS + int64(time.Second) - 1) / int64(time.Second))
+			seconds := remainingNS / int64(time.Second)
+			if remainingNS%int64(time.Second) != 0 {
+				seconds++
+			}
+			remaining = clampMessageExpirySeconds(seconds)
 		}
 		msg.Properties.MessageExpiryInterval = &remaining
 	}
@@ -2281,6 +2361,7 @@ func (s *Server) decodeQoS2Replay(record clustermqtt.QoS2OutgoingRecord, dup boo
 	return msg
 }
 
+//nolint:gocyclo // The send window advances a FIFO state machine with durable rollback at every failure point.
 func (s *Server) refillQoS2Window(sess *clientSession, duringResume bool) (ok, offlineDrained bool) {
 	for {
 		sess.inflightMu.Lock()
@@ -2303,7 +2384,7 @@ func (s *Server) refillQoS2Window(sess *clientSession, duringResume bool) (ok, o
 		if pending.packet != nil && pending.expiresAt > 0 {
 			now := s.cfg.Now().UnixNano()
 			if pending.expiresAt <= now {
-				_, drained, err := s.ackOfflineDelivery(sess, packetID)
+				drained, err := s.ackOfflineDelivery(sess, packetID)
 				offlineDrained = offlineDrained || drained
 				if err != nil {
 					return false, offlineDrained
@@ -2314,7 +2395,7 @@ func (s *Server) refillQoS2Window(sess *clientSession, duringResume bool) (ok, o
 				sess.inflightMu.Unlock()
 				continue
 			}
-			remaining := uint32(max(1, (pending.expiresAt-now)/int64(time.Second)))
+			remaining := clampMessageExpirySeconds(max(1, (pending.expiresAt-now)/int64(time.Second)))
 			pending.packet.Properties.MessageExpiryInterval = &remaining
 		}
 		if pending.packet == nil && pending.record.Stage == clustermqtt.QoS2OutgoingUnsent {

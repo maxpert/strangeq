@@ -500,9 +500,9 @@ func TestUI_BrowserTabSetupIsBounded(t *testing.T) {
 	// A parent that is already done: setup must return promptly rather than
 	// wait on the browser, and the failure must name the bound so a hang is
 	// diagnosable.
-	t.Run("cancelled parent returns within the bound", func(t *testing.T) {
+	t.Run("canceled parent returns within the bound", func(t *testing.T) {
 		t.Setenv("SQ_BROWSER_DEADLINE", "")
-		cancelled, cancelParent := context.WithCancel(context.Background())
+		canceled, cancelParent := context.WithCancel(context.Background())
 		cancelParent()
 
 		bound := browserDeadline(t)
@@ -510,12 +510,12 @@ func TestUI_BrowserTabSetupIsBounded(t *testing.T) {
 		// Pass the computed bound through directly. Calling boundedTab here would
 		// resolve the shrinking go-test budget a second time, producing a
 		// nanosecond-different diagnostic under load.
-		ctx, cancel, err := boundedTabWithin(t, cancelled, bound)
+		ctx, cancel, err := boundedTabWithin(t, canceled, bound)
 		elapsed := time.Since(start)
 		defer cancel()
 
 		if err == nil {
-			t.Fatal("tab setup on a cancelled parent must fail")
+			t.Fatal("tab setup on a canceled parent must fail")
 		}
 		if elapsed >= bound {
 			t.Fatalf("tab setup ran %s, past the %s per-tab bound", elapsed, bound)

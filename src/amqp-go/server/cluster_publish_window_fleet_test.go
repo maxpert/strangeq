@@ -199,6 +199,7 @@ func newFleet(t *testing.T, n int, windowed, consumers bool) *fleet {
 func (c *fleetConn) close() {
 	if !c.closed {
 		c.closed = true
+		close(c.conn.Done)
 		close(c.conn.FrameQueue)
 	}
 }

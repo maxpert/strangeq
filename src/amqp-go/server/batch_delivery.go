@@ -29,6 +29,7 @@ func (s *Server) sendBatchedDeliveries(conn *protocol.Connection, channelID uint
 	if len(deliveries) == 0 {
 		return nil
 	}
+	maxFrameSize := s.outboundFrameMax(conn)
 
 	s.Log.Debug("Sending batched deliveries",
 		zap.String("consumer_tag", consumerTag),
@@ -100,6 +101,7 @@ func (s *Server) sendBatchedDeliveries(conn *protocol.Connection, channelID uint
 			delivery.Exchange,
 			delivery.RoutingKey,
 			delivery.Message,
+			maxFrameSize,
 		)
 		if err != nil {
 			s.Log.Error("Failed to serialize delivery in batch",
@@ -242,7 +244,16 @@ func (v *deliveryVec) build() net.Buffers {
 // serializeDeliveryIntoVec mirrors serializeDeliveryInto but emits the delivery
 // into a deliveryVec (zero-copy body) rather than a contiguous buffer. The
 // basic.deliver method-frame payload is byte-identical to serializeDeliveryInto.
-func (s *Server) serializeDeliveryIntoVec(vec *deliveryVec, channelID uint16, consumerTag string, deliveryTag uint64, redelivered bool, exchange, routingKey string, message *protocol.Message) error {
+func (s *Server) serializeDeliveryIntoVec(
+	vec *deliveryVec,
+	channelID uint16,
+	consumerTag string,
+	deliveryTag uint64,
+	redelivered bool,
+	exchange, routingKey string,
+	message *protocol.Message,
+	maxFrameSize uint32,
+) error {
 	// --- Method frame (basic.deliver) --- identical to serializeDeliveryInto ---
 	var payload []byte
 	payload = binary.BigEndian.AppendUint16(payload, 60) // class ID
@@ -258,7 +269,7 @@ func (s *Server) serializeDeliveryIntoVec(vec *deliveryVec, channelID uint16, co
 	payload = protocol.AppendShortString(payload, routingKey)
 	vec.appendSmallFrame(protocol.FrameMethod, channelID, payload)
 
-	return s.appendHeaderAndBodyFramesVec(vec, channelID, message)
+	return s.appendHeaderAndBodyFramesVec(vec, channelID, message, maxFrameSize)
 }
 
 // appendHeaderAndBodyFramesVec mirrors appendHeaderAndBodyFrames: it appends the
@@ -266,14 +277,13 @@ func (s *Server) serializeDeliveryIntoVec(vec *deliveryVec, channelID uint16, co
 // zero-copy iovec. It uses the SAME buildContentHeaderPayload and the SAME
 // maxBodyPerFrame chunking as the contiguous encoder, so the framing is
 // byte-identical; only the body bytes move from a copy into an iovec.
-func (s *Server) appendHeaderAndBodyFramesVec(vec *deliveryVec, channelID uint16, message *protocol.Message) error {
+func (s *Server) appendHeaderAndBodyFramesVec(vec *deliveryVec, channelID uint16, message *protocol.Message, maxFrameSize uint32) error {
 	hdrPayload, err := buildContentHeaderPayload(message)
 	if err != nil {
 		return err
 	}
 	vec.appendSmallFrame(protocol.FrameHeader, channelID, hdrPayload)
 
-	maxFrameSize := uint32(s.Config.Server.MaxFrameSize)
 	maxBodyPerFrame := int(maxFrameSize) - 8
 	if maxBodyPerFrame <= 0 {
 		maxBodyPerFrame = 4096
@@ -344,6 +354,7 @@ func (s *Server) writeVectored(conn *protocol.Connection, bufs *net.Buffers, bod
 // verbatim from sendBatchedDeliveries.
 func (s *Server) sendBatchedDeliveriesVectored(conn *protocol.Connection, channelID uint16, consumerTag string, channel *protocol.Channel, deliveries []*protocol.Delivery) error {
 	defer protocol.ReleaseDeliveryBodies(deliveries)
+	maxFrameSize := s.outboundFrameMax(conn)
 	scratch := protocol.GetFrameSerializationBuffer()
 	defer protocol.PutFrameSerializationBuffer(scratch)
 	vec := &deliveryVec{scratch: scratch}
@@ -366,6 +377,7 @@ func (s *Server) sendBatchedDeliveriesVectored(conn *protocol.Connection, channe
 			delivery.Exchange,
 			delivery.RoutingKey,
 			delivery.Message,
+			maxFrameSize,
 		); err != nil {
 			s.Log.Error("Failed to serialize delivery in vectored batch",
 				zap.Error(err),

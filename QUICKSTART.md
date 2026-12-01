@@ -62,13 +62,13 @@ Run `amqp-server -h` for every flag.
 
 StrangeQ uses one unified Raft journal engine for both single-node and
 multi-node deployments. A plain `amqp-server` start opens a single-node local
-Raft instance (32 shards, 8 GiB journal quota) under `./data/cluster` with the
-full AMQP 0.9.1 feature set. You can promote that running node to a multi-node
-cluster later via `SIGHUP` without AMQP downtime (see
+Raft instance (32 shards, 8 GiB journal quota) under `./data/cluster`. You can
+promote that running node to a multi-node cluster via `SIGHUP` without AMQP downtime (see
 [the clustering guide](docs/CLUSTERING.md)).
 
-Legacy standalone WAL directories (`wal/`, `metadata/`, `segments/`) are
-rejected at startup — start with a fresh `storage.path`.
+When moving from legacy standalone WAL storage, start with a fresh
+`storage.path`. See [Upgrade requirements](docs/CLUSTERING.md#upgrades-and-cluster-administration)
+for existing Raft journals and multi-node upgrades.
 
 `storage.durability` sets what a publisher confirm survives:
 

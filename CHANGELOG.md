@@ -63,8 +63,7 @@
 
 - A standalone restart discards transient AMQP deliveries and requeues unsettled
   persistent deliveries. Peer-enabled deployments keep their replicated queues
-  across broker restarts. The Raft replay epoch requires peer protocol 172 or
-  later and opens journals from the previous source-build epoch in place.
+  across broker restarts.
 
 - Removed retired WAL storage options, recovery APIs, metrics, and management
   tiles. The Grafana dashboard uses Raft journal metrics.
@@ -76,23 +75,23 @@
   the 1 KiB cells the journal writes about 70 B less per message (-6%), settle entries are about
   half the size, and the 3-node 64 KiB dead-letter cell confirms 7% faster. The queue machine has
   one format, and the upgrade command and old snapshot paths are gone.
-  **Breaking:** the broker refuses a data dir written by an older build, with an error that names
-  the file it found, and leaves the dir unchanged. Peers on older builds can't join (peer protocol
-  166). Files: `internal/clusterqueue/` (`wire.go`, `frame.go`, `publish_batch.go`,
+  Files: `internal/clusterqueue/` (`wire.go`, `frame.go`, `publish_batch.go`,
   `snapshot_header*.go`), `internal/cluster/wire.go`, `internal/cluster/journal_node.go`,
   `server/cluster_exchange_wire.go`, `internal/clusterraft/journal_process_root_wire.go`,
   `internal/wirebound/`, `Makefile` (`gen-check`).
 
 - The Raft journal syncs the way RabbitMQ quorum queues do: `F_BARRIERFSYNC` on macOS
   and `fdatasync` on Linux under `barrier`. `flush` issues `F_FULLFSYNC` on macOS.
-- Raft journal throughput is much higher. Publishes are pipelined per connection,
-  acks are batched, deliveries are pushed to consumers on clusters of 3 or more nodes,
-  fanout publishes are batched per queue, and committed entries are applied sooner. See
-  [Benchmarks](docs/BENCHMARKS.md) for current numbers.
-- On the Raft journal, a producer-only connection pauses while its queue holds 16,384
-  messages or 8 MiB and consumers are draining it, and resumes at half that, like
-  RabbitMQ's credit flow. Dead letters waiting to move count too, so publishers slow
-  down when dead-lettering falls behind. This keeps memory bounded under saturation.
+- The broker pipelines publishes per connection, batches consumer acknowledgments,
+  and applies committed entries sooner. A single-voter shard can start the next
+  barrier write while applying the previous durable batch. See the measured
+  [AMQP results](docs/BENCHMARKS.md#local-append-overlap-and-publish-admission).
+- When active consumers are draining a queue near 16,384 ready messages or 8 MiB
+  of estimated ready data, an ordered publisher waits for room for its next
+  batch. Synchronous publishers use the reader's half-depth resume threshold.
+  Pending dead letters contribute to backpressure.
+- Durable MQTT queue records use MessagePack with binary payloads. Existing
+  queued JSON records remain readable. See the [MQTT benchmark results](docs/BENCHMARKS.md#messagepack-queue-records).
 - Dead-lettering into a queue that has consumers no longer copies the message body.
   A dead-letter queue with no consumers, or deeper than 4,096 messages, still gets
   copies.
@@ -110,6 +109,10 @@
 
 ### Fixed
 
+- Build with Go 1.27.4 and use `amqp091-go` 1.14.0 to pick up upstream
+  maintenance and security fixes.
+- AMQP delivery, get and return paths split message bodies using the receiving
+  connection's negotiated frame limit.
 - Management login lockout now works as documented. The failed-login limit is checked
   before the password. After `security.authfailurelimit` failures from a client, every
   login from that client gets 429, with the right password or not, until its window
@@ -139,11 +142,18 @@
 - Acks sent just before an unclean disconnect are committed instead of requeued.
 - Deleting a queue while a consumer read one of its messages after a restart could stop
   that queue's shard.
+- A redundant MQTT acknowledgment wake no longer requests another offline queue
+  page when it releases no receive credit.
 
 ### Upgrade notes
 
 - The unified journal needs a fresh directory when migrating from legacy
   standalone WAL storage. Startup refuses that older storage format.
+- The current Raft command epoch requires peer protocol 177 or later. Existing
+  io8b and io8c journals open in place and advance their storage marker to io8d
+  before Raft groups open. Earlier journal markers and unsupported storage modes
+  are refused. Once upgraded, the directory requires a build that understands
+  io8d.
 - Peer protocol negotiation supports rolling upgrades between compatible builds.
   On-disk format changes can still require a separate migration and prevent
   downgrade. See [Upgrades](docs/CLUSTERING.md#upgrades-and-cluster-administration).
