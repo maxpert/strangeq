@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 )
@@ -23,7 +24,12 @@ type plan struct {
 	fanout   bool
 	durable  bool
 	dlx      bool
-	qtype    string // "", classic or quorum: sent as x-queue-type when set
+	qtype    string // "", classic, quorum or stream: sent as x-queue-type when set
+	// readers is the number of consumers of each stream (1 for other types):
+	// every one of them reads every message.
+	readers int64
+	// offset is the consumers' x-stream-offset, or "" for none.
+	offset string
 }
 
 // queueNames returns base for n==1 and base-1..base-n otherwise.
@@ -79,6 +85,11 @@ func (c benchConfig) plan() plan {
 		durable:  c.durable,
 		dlx:      c.dlx,
 		qtype:    c.queueType,
+		readers:  1,
+	}
+	if c.queueType == "stream" {
+		p.readers = int64(c.consumers / c.nQueues())
+		p.offset = c.streamOffset
 	}
 	if c.fanout && p.exchange == "" {
 		p.exchange = c.queue + "-fanout"
@@ -92,12 +103,30 @@ func (c benchConfig) plan() plan {
 	return p
 }
 
-// fanoutFactor is how many copies of each accepted message the consumers see.
-func (p plan) fanoutFactor() int64 {
-	if p.fanout {
-		return int64(len(p.queues))
+// copies is how many copies of each accepted message the consumers see: one
+// per fanout queue, times the readers of each stream.
+func (p plan) copies() int64 {
+	n := p.readers
+	if n < 1 {
+		n = 1
 	}
-	return 1
+	if p.fanout {
+		n *= int64(len(p.queues))
+	}
+	return n
+}
+
+// consumeArgs are the source consumers' basic.consume arguments: an absolute
+// offset travels as a long, every other spec as a string, as RabbitMQ parses
+// them (rabbit_stream_queue:parse_offset_arg/1).
+func (p plan) consumeArgs() amqp.Table {
+	if p.offset == "" {
+		return nil
+	}
+	if n, err := strconv.ParseInt(p.offset, 10, 64); err == nil {
+		return amqp.Table{"x-stream-offset": n}
+	}
+	return amqp.Table{"x-stream-offset": p.offset}
 }
 
 func (p plan) routingKey(qi int) string {
@@ -151,8 +180,8 @@ func (p plan) declare(ch *amqp.Channel, qi int) error {
 	return nil
 }
 
-// bodySource yields message bodies. The default is the zero-filled body the
-// tool has always sent. random refills one buffer per call from a per-producer
+// bodySource yields message bodies of at least latencyStampBytes. The default
+// is the zero-filled body the tool has always sent. random refills one buffer per call from a per-producer
 // ChaCha8 stream seeded once from crypto/rand, so there is no syscall per
 // message. Reusing the buffer is safe: amqp091 copies the body into its frame
 // writer before PublishWithContext returns.
@@ -162,7 +191,7 @@ type bodySource struct {
 }
 
 func newBodySource(random bool, size int) *bodySource {
-	b := &bodySource{buf: make([]byte, size)}
+	b := &bodySource{buf: make([]byte, max(size, latencyStampBytes))}
 	if random {
 		var seed [32]byte
 		if _, err := rand.Read(seed[:]); err != nil {
@@ -178,6 +207,13 @@ func (b *bodySource) next() []byte {
 		_, _ = b.rnd.Read(b.buf)
 	}
 	return b.buf
+}
+
+// stamped is the next body with sent as its latency stamp.
+func (b *bodySource) stamped(sent time.Time) []byte {
+	body := b.next()
+	stampBody(body, sent)
+	return body
 }
 
 // seqSet is a growable bitset of per-producer message sequence numbers.
@@ -271,4 +307,55 @@ func (r *reconciler) result() reconcileResult {
 	out.duplicates = r.dups.Load()
 	out.foreign = r.foreign.Load()
 	return out
+}
+
+// validateStream checks the stream-only settings. RabbitMQ refuses a stream
+// consumer with auto-ack or without a prefetch, and a non-durable stream; a
+// stream never dead-letters. A prefill run replays the stream, so it reads from
+// first. Consumers split evenly over the streams so each target is exact.
+func (c benchConfig) validateStream() error {
+	if c.queueType != "stream" {
+		if c.streamOffset != "" {
+			return fmt.Errorf("-stream-offset needs -queue-type stream")
+		}
+		return nil
+	}
+	switch {
+	case !validStreamOffset(c.streamOffset):
+		return fmt.Errorf("-stream-offset must be first, last, next, an offset >= 0 or an interval like 1h, got %q", c.streamOffset)
+	case c.autoAck:
+		return fmt.Errorf("-queue-type stream needs manual acks: RabbitMQ refuses auto-ack on a stream")
+	case c.prefetch < 1:
+		return fmt.Errorf("-queue-type stream needs -prefetch > 0: RabbitMQ refuses a stream consumer without one")
+	case c.dlx:
+		return fmt.Errorf("-queue-type stream does not dead-letter: not with -dlx")
+	case !c.durable:
+		return fmt.Errorf("-queue-type stream needs -durable: streams are always durable")
+	case c.prefill > 0 && c.streamOffset != "first":
+		return fmt.Errorf("-prefill on a stream replays it: use -stream-offset first")
+	case c.runsConsumers() && c.consumers%c.nQueues() != 0:
+		return fmt.Errorf("-consumers %d must be a multiple of -queues %d on streams: every consumer reads its whole stream", c.consumers, c.nQueues())
+	}
+	return nil
+}
+
+// validStreamOffset accepts what RabbitMQ 4.4 parses as an x-stream-offset
+// (rabbit_stream_queue:parse_offset_arg/1, rabbit_amqqueue:check_max_age/1).
+func validStreamOffset(s string) bool {
+	switch s {
+	case "", "first", "last", "next":
+		return true
+	}
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return n >= 0
+	}
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	if i == 0 || i != len(s)-1 || !strings.ContainsRune("YMDhms", rune(s[i])) {
+		return false
+	}
+	n, err := strconv.ParseInt(s[:i], 10, 64)
+	return err == nil && n > 0
 }

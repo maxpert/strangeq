@@ -51,8 +51,9 @@ The [AMQP perf harness](README.md) remains the reference for AMQP-specific workl
 ## Pipelined persistent QoS 1
 
 `mqtt-window-bench` sends a fixed window of MQTT 5 QoS 1 messages per publisher
-over TCP. It uses one persistent subscriber and 1 KiB payloads. Use the same
-publisher count, window, and offered rate on both brokers.
+over TCP. It uses one persistent subscriber and `-size` byte payloads (1 KiB by
+default; `-size 65536` for 64 KiB). Use the same publisher count, window, size
+and offered rate on both brokers.
 
 ```sh
 MQTT_BENCH_USERNAME=bench MQTT_BENCH_PASSWORD=example \
@@ -67,7 +68,8 @@ delivery verification fails. Use `-random-body` for a reproducible
 pseudorandom body that the subscriber verifies byte for byte. Use the same
 body option on both brokers. Use the steady-window delivery rate for
 sustainable throughput and the work-plus-drain rate for runs that build a
-backlog. Use `-rate 0` to explore saturation. Sample broker RSS separately at the
+backlog. `p50_ms` and `p99_ms` are nearest-rank publish-to-delivery
+latencies of the steady-window deliveries. Use `-rate 0` to explore saturation. Sample broker RSS separately at the
 same cadence for each broker.
 
 ## RabbitMQ head-to-head

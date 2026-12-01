@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"flag"
 	"fmt"
@@ -50,24 +51,51 @@ func nextConsumerTag() string {
 	return fmt.Sprintf("perftest-%s-%d", perftestRunID, perftestConsumers.Add(1))
 }
 
+// latencyStampBytes is the publish time every body starts with: big-endian
+// Unix nanoseconds. The AMQP timestamp property is whole seconds, too coarse
+// for publish-to-consume latency, so like RabbitMQ PerfTest the time travels in
+// the body and works against any broker.
+const latencyStampBytes = 8
+
+func stampBody(body []byte, sent time.Time) {
+	binary.BigEndian.PutUint64(body, uint64(sent.UnixNano()))
+}
+
+// bodyLatency is now minus the body's publish stamp; false when the body is
+// too short to carry one or carries none.
+func bodyLatency(body []byte, now time.Time) (time.Duration, bool) {
+	if len(body) < latencyStampBytes {
+		return 0, false
+	}
+	sent := int64(binary.BigEndian.Uint64(body))
+	if sent == 0 {
+		return 0, false
+	}
+	return time.Duration(now.UnixNano() - sent), true
+}
+
 // latencyHistogram wraps HDR histogram with a mutex for concurrent access.
 type latencyHistogram struct {
 	mu   sync.Mutex
 	hist *hdrhistogram.Histogram
 }
 
+const (
+	latencyMinMicros = 1
+	latencyMaxMicros = 30_000_000
+)
+
 func newLatencyHistogram() *latencyHistogram {
 	// Range: 1µs to 30s, 3 significant figures
 	return &latencyHistogram{
-		hist: hdrhistogram.New(1, 30_000_000, 3),
+		hist: hdrhistogram.New(latencyMinMicros, latencyMaxMicros, 3),
 	}
 }
 
+// record clamps to the trackable range so an outlier (or clock skew between
+// separate producer and consumer hosts) still counts instead of being dropped.
 func (h *latencyHistogram) record(d time.Duration) {
-	us := d.Microseconds()
-	if us < 1 {
-		us = 1
-	}
+	us := min(max(d.Microseconds(), latencyMinMicros), latencyMaxMicros)
 	h.mu.Lock()
 	_ = h.hist.RecordValue(us)
 	h.mu.Unlock()
@@ -76,6 +104,13 @@ func (h *latencyHistogram) record(d time.Duration) {
 func (h *latencyHistogram) percentile(p float64) time.Duration {
 	h.mu.Lock()
 	v := h.hist.ValueAtQuantile(p)
+	h.mu.Unlock()
+	return time.Duration(v) * time.Microsecond
+}
+
+func (h *latencyHistogram) max() time.Duration {
+	h.mu.Lock()
+	v := h.hist.Max()
 	h.mu.Unlock()
 	return time.Duration(v) * time.Microsecond
 }
@@ -167,7 +202,13 @@ type benchConfig struct {
 	persistent   *bool
 	fanout       bool
 	role         string
-	queueType    string // "", classic or quorum
+	queueType    string // "", classic, quorum or stream
+	// streamOffset is the consumers' x-stream-offset on a stream: first, last,
+	// next, a non-negative absolute offset or an interval such as 1h. Empty
+	// sends none, which RabbitMQ treats as next.
+	streamOffset string
+	// rssPid is the broker process whose RSS is sampled each second (0: none).
+	rssPid int
 }
 
 const (
@@ -247,9 +288,15 @@ func (c benchConfig) validate() error {
 		return fmt.Errorf("-consumers %d is below -queues %d: some queues would never be consumed", c.consumers, c.queues)
 	}
 	switch c.queueType {
-	case "", "classic", "quorum":
+	case "", "classic", "quorum", "stream":
 	default:
-		return fmt.Errorf("-queue-type must be classic, quorum or empty, got %q", c.queueType)
+		return fmt.Errorf("-queue-type must be classic, quorum, stream or empty, got %q", c.queueType)
+	}
+	if err := c.validateStream(); err != nil {
+		return err
+	}
+	if c.rssPid < 0 {
+		return fmt.Errorf("-rss-pid must be a process id, got %d", c.rssPid)
 	}
 	if c.dlqConsumers < 0 {
 		return fmt.Errorf("-dlq-consumers must be >= 0, got %d", c.dlqConsumers)
@@ -284,7 +331,7 @@ func run(args []string) int {
 		consumers    = fs.Int("consumers", 1, "Number of consumer goroutines")
 		duration     = fs.Duration("duration", 30*time.Second, "Test run duration")
 		drainTimeout = fs.Duration("drain-timeout", 30*time.Second, "Max time to drain the consumer backlog after the publish window before counting the remainder as lost")
-		size         = fs.Int("size", 1024, "Message body size in bytes")
+		size         = fs.Int("size", 1024, "Message body size in bytes; a body starts with its 8-byte publish time, so smaller sizes are sent as 8 bytes (as RabbitMQ PerfTest pads below its header)")
 		confirm      = fs.Bool("confirm", false, "Enable publisher confirms and track confirmed msgs/s; the run FAILS if any publish is never confirmed")
 		confirmGrace = fs.Duration("confirm-grace", 15*time.Second, "How long to wait after the run for outstanding confirms to drain (confirm mode)")
 		outstanding  = fs.Int("outstanding", 1000, "Max unconfirmed publishes in flight per producer (confirm mode; mirrors RabbitMQ PerfTest --confirm). 0 = unbounded")
@@ -302,7 +349,9 @@ func run(args []string) int {
 		body         = fs.String("body", "default", "Message body: default (zero-filled) or random (high-entropy, unique per message)")
 		persistent   = fs.Bool("persistent", false, "Publish persistent messages, independent of -durable (default follows -durable; -persistent=false on a durable queue sends transient)")
 		fanout       = fs.Bool("fanout", false, "Bind all -queues to one fanout exchange (-exchange, default <queue>-fanout) and publish to it")
-		queueType    = fs.String("queue-type", "", "x-queue-type on every declared queue (classic or quorum); empty sends none. With -dlx, quorum also sets x-dead-letter-strategy=at-least-once and x-overflow=reject-publish")
+		queueType    = fs.String("queue-type", "", "x-queue-type on every declared queue (classic, quorum or stream); empty sends none. With -dlx, quorum also sets x-dead-letter-strategy=at-least-once and x-overflow=reject-publish. With stream, every consumer reads every message of its stream, so the drain target is one copy per consumer")
+		streamOffset = fs.String("stream-offset", "", "x-stream-offset for stream consumers: first, last, next, an absolute offset, or an interval such as 1h (empty sends none: next). -prefill needs first")
+		rssPid       = fs.Int("rss-pid", 0, "Broker process id whose RSS is sampled every second and reported in the summary (0 = none); a failed sample fails the run")
 		role         = fs.String("role", roleAll, "all, producer or consumer: run only that side, so the two can be separate processes on the same queues")
 	)
 	if err := fs.Parse(args); err != nil {
@@ -340,6 +389,8 @@ func run(args []string) int {
 		fanout:       *fanout,
 		role:         *role,
 		queueType:    *queueType,
+		streamOffset: *streamOffset,
+		rssPid:       *rssPid,
 	}
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "persistent" {
@@ -370,16 +421,30 @@ func run(args []string) int {
 		}
 	}()
 
-	if cfg.prefill > 0 {
-		return runPrefillMode(runCtx, cfg, st)
+	var stopRSS func() int
+	if cfg.rssPid > 0 {
+		stopRSS = newRSSSampler(cfg.rssPid).start(runCtx, time.Second)
 	}
+	var code int
+	if cfg.prefill > 0 {
+		code = runPrefillMode(runCtx, cfg, st)
+	} else {
+		code = runTimed(runCtx, cfg, st)
+	}
+	if stopRSS != nil {
+		code = max(code, stopRSS())
+	}
+	return code
+}
 
+// runTimed is the publish-window run; it returns the process exit code.
+func runTimed(runCtx context.Context, cfg benchConfig, st *stats) int {
 	result := runBenchmark(runCtx, cfg, st)
-	printSummary(result, *confirm, st)
+	printSummary(result, cfg.confirm, st)
 
 	// Confirm mode is a correctness gate, not just a benchmark: a publish that
 	// is never confirmed (or is nacked) fails the whole run.
-	if *confirm {
+	if cfg.confirm {
 		if result.unconfirmed > 0 || result.nacked > 0 {
 			fmt.Printf("\nFAIL: %d publish(es) never confirmed, %d nacked\n", result.unconfirmed, result.nacked)
 			return 1
@@ -545,7 +610,7 @@ func runBenchmark(runCtx context.Context, cfg benchConfig, st *stats) benchResul
 	if cfg.confirm {
 		target = confirmed
 	}
-	target *= pl.fanoutFactor()
+	target *= pl.copies()
 
 	// 4. Drain the in-flight backlog, bounded by drainTimeout. Without local
 	//    consumers there is nothing to wait for.
@@ -739,22 +804,24 @@ func printSummary(r benchResult, withConfirm bool, st *stats) {
 	}
 
 	if consumerSide && st.consumerLatency.totalCount() > 0 {
-		fmt.Printf("Consumer latency  p50=%s  p75=%s  p95=%s  p99=%s  p99.9=%s\n",
+		fmt.Printf("Consumer latency  p50=%s  p75=%s  p95=%s  p99=%s  p99.9=%s  max=%s\n",
 			formatDuration(st.consumerLatency.percentile(50)),
 			formatDuration(st.consumerLatency.percentile(75)),
 			formatDuration(st.consumerLatency.percentile(95)),
 			formatDuration(st.consumerLatency.percentile(99)),
 			formatDuration(st.consumerLatency.percentile(99.9)),
+			formatDuration(st.consumerLatency.max()),
 		)
 	}
 
 	if withConfirm && st.confirmLatency.totalCount() > 0 {
-		fmt.Printf("Confirm latency   p50=%s  p75=%s  p95=%s  p99=%s  p99.9=%s\n",
+		fmt.Printf("Confirm latency   p50=%s  p75=%s  p95=%s  p99=%s  p99.9=%s  max=%s\n",
 			formatDuration(st.confirmLatency.percentile(50)),
 			formatDuration(st.confirmLatency.percentile(75)),
 			formatDuration(st.confirmLatency.percentile(95)),
 			formatDuration(st.confirmLatency.percentile(99)),
 			formatDuration(st.confirmLatency.percentile(99.9)),
+			formatDuration(st.confirmLatency.max()),
 		)
 	}
 }
@@ -797,8 +864,7 @@ func runProducer(ctx context.Context, cfg *benchConfig, pl *plan, idx int, recon
 		p := amqp.Publishing{
 			DeliveryMode: deliveryMode,
 			ContentType:  "application/octet-stream",
-			Body:         bodies.next(),
-			Timestamp:    ts,
+			Body:         bodies.stamped(ts),
 		}
 		if recon != nil {
 			p.MessageId = messageID(idx, seqNo)
@@ -1105,7 +1171,11 @@ func runConsumer(
 	}
 
 	autoAck := kind == consSource && cfg.autoAck
-	msgs, err := ch.Consume(queueName, nextConsumerTag(), autoAck, false, false, false, nil)
+	var consumeArgs amqp.Table
+	if kind == consSource {
+		consumeArgs = pl.consumeArgs()
+	}
+	msgs, err := ch.Consume(queueName, nextConsumerTag(), autoAck, false, false, false, consumeArgs)
 	if err != nil {
 		st.setupFailures.Add(1)
 		log.Printf("consumer: consume failed: %v", err)
@@ -1158,8 +1228,8 @@ func dlqLoop(ctx context.Context, msgs <-chan amqp.Delivery, recon *reconciler, 
 			if !ok {
 				return
 			}
-			if !msg.Timestamp.IsZero() {
-				st.consumerLatency.record(time.Since(msg.Timestamp))
+			if d, ok := bodyLatency(msg.Body, time.Now()); ok {
+				st.consumerLatency.record(d)
 			}
 			if recon != nil {
 				recon.deliver(msg.MessageId)
@@ -1191,8 +1261,8 @@ func consumeLoop(ctx context.Context, msgs <-chan amqp.Delivery, autoAck bool, m
 			if !ok {
 				return
 			}
-			if !msg.Timestamp.IsZero() {
-				st.consumerLatency.record(time.Since(msg.Timestamp))
+			if d, ok := bodyLatency(msg.Body, time.Now()); ok {
+				st.consumerLatency.record(d)
 			}
 			st.consumed.Add(1)
 			switch {
@@ -1287,7 +1357,7 @@ func runPrefillMode(runCtx context.Context, cfg benchConfig, st *stats) int {
 			runConsumer(consumeCtx, &cfg, &pl, i, consSource, nil, st, nil)
 		}()
 	}
-	consumeTarget := cfg.prefill * pl.fanoutFactor()
+	consumeTarget := cfg.prefill * pl.copies()
 	for st.consumed.Load() < consumeTarget && consumeCtx.Err() == nil {
 		time.Sleep(time.Millisecond)
 	}

@@ -26,15 +26,16 @@ import (
 
 const (
 	protocol       = mqtt.ProtocolMQTT50
-	payloadBytes   = 1024
 	payloadHeader  = 24
 	maxPacketBytes = 16 << 20
+	// maxPayloadBytes keeps a PUBLISH well inside the subscriber's packet limit.
+	maxPayloadBytes = 1 << 20
 )
 
 type config struct {
 	endpoint, topic                string
 	duration, warmup, drainTimeout time.Duration
-	publishers, window, rate       int
+	publishers, window, rate, size int
 	randomBody                     bool
 }
 
@@ -60,6 +61,7 @@ type result struct {
 	DrainSeconds       float64 `json:"drain_seconds"`
 	ElapsedSeconds     float64 `json:"work_and_drain_seconds"`
 	EndToEndRate       float64 `json:"end_to_end_rate"`
+	P50Milliseconds    float64 `json:"p50_ms"`
 	P99Milliseconds    float64 `json:"p99_ms"`
 }
 
@@ -213,7 +215,7 @@ func (t *deliveryTracker) completeLocked() bool {
 
 type deliveryStats struct {
 	received, unique, missing, duplicates, reordered, inWindow uint64
-	p99                                                        time.Duration
+	p50, p99                                                   time.Duration
 }
 
 func (t *deliveryTracker) snapshot() deliveryStats {
@@ -238,10 +240,16 @@ func (t *deliveryTracker) snapshot() deliveryStats {
 	if len(t.latencies) > 0 {
 		latencies := append([]time.Duration(nil), t.latencies...)
 		sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
-		index := (len(latencies)*99+99)/100 - 1 // nearest-rank percentile
-		s.p99 = latencies[index]
+		s.p50 = nearestRank(latencies, 50)
+		s.p99 = nearestRank(latencies, 99)
 	}
 	return s
+}
+
+// nearestRank is the pct-th percentile of a non-empty ascending slice: the
+// smallest sample with at least pct% of the samples at or below it.
+func nearestRank(sorted []time.Duration, pct int) time.Duration {
+	return sorted[(len(sorted)*pct+99)/100-1]
 }
 
 func fillPayloadBody(body []byte, publisher, sequence uint64) {
@@ -262,6 +270,9 @@ func validateConfig(cfg *config) (benchmarkNumbers, error) {
 	}
 	if cfg.duration <= 0 || cfg.warmup < 0 || cfg.drainTimeout <= 0 {
 		return benchmarkNumbers{}, errors.New("duration and drain-timeout must be positive; warmup cannot be negative")
+	}
+	if cfg.size < payloadHeader || cfg.size > maxPayloadBytes {
+		return benchmarkNumbers{}, fmt.Errorf("size must be %d..%d bytes", payloadHeader, maxPayloadBytes)
 	}
 	return benchmarkNumbers{publishers: uint64(cfg.publishers), rate: uint64(cfg.rate)}, nil
 }
@@ -287,7 +298,7 @@ func receiveLoop(
 	measureStart, measureEnd time.Time,
 	tracker *deliveryTracker,
 ) error {
-	var expectedBody [payloadBytes - payloadHeader]byte
+	expectedBody := make([]byte, cfg.size-payloadHeader)
 	for {
 		packet, err := sub.read()
 		if err != nil {
@@ -298,8 +309,8 @@ func receiveLoop(
 			return err
 		}
 		if cfg.randomBody {
-			fillPayloadBody(expectedBody[:], publisher, sequence)
-			if !bytes.Equal(publish.Payload[payloadHeader:], expectedBody[:]) {
+			fillPayloadBody(expectedBody, publisher, sequence)
+			if !bytes.Equal(publish.Payload[payloadHeader:], expectedBody) {
 				return fmt.Errorf("invalid message body publisher=%d sequence=%d", publisher, sequence)
 			}
 		}
@@ -324,7 +335,7 @@ func decodeDelivery(
 	numbers benchmarkNumbers,
 ) (publish *mqtt.PublishPacket, publisher, sequence uint64, sent int64, err error) {
 	publish, ok := packet.(*mqtt.PublishPacket)
-	if !ok || publish.Topic != cfg.topic || publish.QoS != 1 || len(publish.Payload) != payloadBytes {
+	if !ok || publish.Topic != cfg.topic || publish.QoS != 1 || len(publish.Payload) != cfg.size {
 		return nil, 0, 0, 0, fmt.Errorf("unexpected subscriber packet %T", packet)
 	}
 	publisher = binary.BigEndian.Uint64(publish.Payload[:8])
@@ -351,9 +362,9 @@ func publishLoop(
 	begin, measureStart, end time.Time,
 ) publisherResult {
 	var out publisherResult
-	payload := make([]byte, payloadBytes)
+	payload := make([]byte, cfg.size)
 	binary.BigEndian.PutUint64(payload[:8], publisher)
-	wire := make([]byte, 0, cfg.window*(payloadBytes+64))
+	wire := make([]byte, 0, cfg.window*(cfg.size+64))
 	for time.Now().Before(end) {
 		if numbers.rate > 0 {
 			due, err := waitUntilPublishDue(begin, end, numbers, publisher, out.acked+1)
@@ -626,23 +637,33 @@ func runWindow(cfg *config, numbers benchmarkNumbers, sub *client, publishers []
 		return result{}, fmt.Errorf("subscriber: %w", receiverErr)
 	}
 
-	stats := tracker.snapshot()
+	return resultFrom(cfg, tracker.snapshot(), begin, workEnd, finished, acknowledged, confirmed, drained), nil
+}
+
+func resultFrom(
+	cfg *config,
+	stats deliveryStats,
+	begin, workEnd, finished time.Time,
+	acknowledged, confirmed uint64,
+	drained bool,
+) result {
 	elapsed := finished.Sub(begin).Seconds()
 	out := result{
 		Publishers: cfg.publishers, Window: cfg.window, OfferedRate: cfg.rate,
-		MessageBytes: payloadBytes, RandomBody: cfg.randomBody, MeasurementSeconds: cfg.duration.Seconds(),
+		MessageBytes: cfg.size, RandomBody: cfg.randomBody, MeasurementSeconds: cfg.duration.Seconds(),
 		ConfirmedInWindow: confirmed, ConfirmedRate: float64(confirmed) / cfg.duration.Seconds(),
 		DeliveredInWindow: stats.inWindow, DeliveredRate: float64(stats.inWindow) / cfg.duration.Seconds(),
 		Acknowledged: acknowledged, Received: stats.received, ReceivedUnique: stats.unique,
 		Missing: stats.missing, Duplicates: stats.duplicates, Reordered: stats.reordered,
 		Drained: drained, WorkSeconds: workEnd.Sub(begin).Seconds(),
 		DrainSeconds: finished.Sub(workEnd).Seconds(), ElapsedSeconds: elapsed,
+		P50Milliseconds: float64(stats.p50) / float64(time.Millisecond),
 		P99Milliseconds: float64(stats.p99) / float64(time.Millisecond),
 	}
 	if elapsed > 0 {
 		out.EndToEndRate = float64(stats.unique) / elapsed
 	}
-	return out, nil
+	return out
 }
 
 func collectPublisherResults(
@@ -695,7 +716,7 @@ func main() {
 	cfg := config{}
 	flag.Usage = func() {
 		fmt.Fprintf(flag.CommandLine.Output(), "Usage: %s [flags]\n", os.Args[0])
-		fmt.Fprintln(flag.CommandLine.Output(), "MQTT 5 QoS 1, one persistent subscriber, ordered publisher windows, 1 KiB messages.")
+		fmt.Fprintln(flag.CommandLine.Output(), "MQTT 5 QoS 1, one persistent subscriber, ordered publisher windows.")
 		fmt.Fprintln(flag.CommandLine.Output(), "Credentials: MQTT_BENCH_USERNAME and MQTT_BENCH_PASSWORD.")
 		flag.PrintDefaults()
 	}
@@ -706,6 +727,7 @@ func main() {
 	flag.DurationVar(&cfg.drainTimeout, "drain-timeout", 25*time.Second, "maximum subscriber drain time")
 	flag.IntVar(&cfg.publishers, "publishers", 1, "publisher connections")
 	flag.IntVar(&cfg.window, "window", 16, "ordered PUBACK pipeline per publisher")
+	flag.IntVar(&cfg.size, "size", 1024, "message bytes, including the 24-byte publisher/sequence/timestamp header")
 	flag.IntVar(&cfg.rate, "rate", 0, "maximum aggregate offered messages/second (0 is unlimited)")
 	flag.BoolVar(&cfg.randomBody, "random-body", false, "generate and verify a reproducible pseudorandom body for each message")
 	flag.Parse()

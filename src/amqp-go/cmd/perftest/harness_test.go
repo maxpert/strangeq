@@ -28,14 +28,14 @@ func TestPlanLayout(t *testing.T) {
 		t.Fatalf("dlx plan: %+v", p)
 	}
 	f := benchConfig{queue: "q", queues: 3, fanout: true}.plan()
-	if f.exchange != "q-fanout" || f.routingKey(2) != "" || f.fanoutFactor() != 3 {
+	if f.exchange != "q-fanout" || f.routingKey(2) != "" || f.copies() != 3 {
 		t.Fatalf("fanout plan: %+v", f)
 	}
 	f = benchConfig{queue: "q", queues: 3, fanout: true, exchange: "x"}.plan()
 	if f.exchange != "x" {
 		t.Fatalf("explicit -exchange must win: %+v", f)
 	}
-	if d := (benchConfig{queue: "q"}).plan(); d.fanoutFactor() != 1 || d.exchange != "" || d.dlqs != nil {
+	if d := (benchConfig{queue: "q"}).plan(); d.copies() != 1 || d.exchange != "" || d.dlqs != nil {
 		t.Fatalf("default plan changed: %+v", d)
 	}
 }
@@ -334,8 +334,8 @@ func TestDeadLetterRunReconciles(t *testing.T) {
 }
 
 func TestQueueTypeValidation(t *testing.T) {
-	for qt, bad := range map[string]bool{"": false, "classic": false, "quorum": false, "stream": true} {
-		c := benchConfig{producers: 1, consumers: 1, prefetch: 100, multiAck: 1, queues: 1, queueType: qt}
+	for qt, bad := range map[string]bool{"": false, "classic": false, "quorum": false, "stream": false, "lazy": true} {
+		c := benchConfig{producers: 1, consumers: 1, prefetch: 100, multiAck: 1, queues: 1, durable: true, queueType: qt}
 		if err := c.validate(); (err != nil) != bad {
 			t.Errorf("queue-type %q: %v, want error=%v", qt, err, bad)
 		}
@@ -346,7 +346,9 @@ func TestQueueTypeArgs(t *testing.T) {
 	if (benchConfig{queue: "q"}).plan().typeArgs() != nil {
 		t.Fatal("default must send no x-queue-type")
 	}
-	if a := (benchConfig{queue: "q", queueType: "quorum"}).plan().typeArgs(); a["x-queue-type"] != "quorum" || len(a) != 1 {
-		t.Fatalf("quorum args %v", a)
+	for _, qt := range []string{"quorum", "stream"} {
+		if a := (benchConfig{queue: "q", queueType: qt}).plan().typeArgs(); a["x-queue-type"] != qt || len(a) != 1 {
+			t.Fatalf("%s args %v", qt, a)
+		}
 	}
 }

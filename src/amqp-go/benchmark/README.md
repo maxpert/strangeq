@@ -89,7 +89,7 @@ go run ./cmd/perftest -url amqp://guest:guest@localhost:5672/ \
 | `-consumers` | 1 | Consumer goroutines |
 | `-duration` | 30s | Publish window |
 | `-drain-timeout` | 30s | How long to drain the backlog after the publish window before counting the rest as lost |
-| `-size` | 1024 | Message body size in bytes |
+| `-size` | 1024 | Message body size in bytes. The body starts with its publish time in Unix nanoseconds, so sizes below 8 are sent as 8 bytes |
 | `-body` | `default` | `default` (zero-filled) or `random` (unique high-entropy body per message) |
 | `-durable` | true | Durable queues and persistent messages. `-durable=false` declares non-durable, non-exclusive queues, which RabbitMQ 4.3+ and StrangeQ refuse unless `deprecated_features.permit.transient_nonexcl_queues` is set |
 | `-persistent` | follows `-durable` | Persistent messages, set on its own. `-durable -persistent=false` sends transient messages to a durable queue |
@@ -107,7 +107,9 @@ go run ./cmd/perftest -url amqp://guest:guest@localhost:5672/ \
 | `-fanout` | false | Bind all queues to one fanout exchange (`-exchange`, default `<queue>-fanout`) and publish to it |
 | `-dlx` | false | Dead-lettering run: each source queue dead-letters to `<queue>-dlq-i`, source consumers reject without requeue, DLQ consumers ack, and the run reconciles confirmed messages against DLQ deliveries. Needs `-durable` and `-confirm` |
 | `-dlq-consumers` | 0 | DLQ consumers with `-dlx` (0 = same as `-consumers`) |
-| `-queue-type` | (empty) | `x-queue-type` on every queue (`classic` or `quorum`). With `-dlx`, `quorum` also sets `x-dead-letter-strategy=at-least-once` and `x-overflow=reject-publish` |
+| `-queue-type` | (empty) | `x-queue-type` on every queue (`classic`, `quorum` or `stream`). With `-dlx`, `quorum` also sets `x-dead-letter-strategy=at-least-once` and `x-overflow=reject-publish`. A stream needs `-durable`, manual acks and `-prefetch` > 0, takes no `-dlx`, and every consumer reads its whole stream, so `-consumers` must be a multiple of `-queues` |
+| `-stream-offset` | (empty) | `x-stream-offset` for stream consumers: `first`, `last`, `next`, an absolute offset, or an interval such as `1h` (empty sends none, which RabbitMQ reads as `next`). `-prefill` on a stream needs `first` |
+| `-rss-pid` | 0 | Broker process id whose RSS is sampled every second; the summary adds `Broker RSS : peak … last …`, and a failed sample fails the run |
 | `-role` | `all` | `all`, `producer` or `consumer`, so the two sides can run as separate processes on the same queues |
 
 ## Output
@@ -122,9 +124,14 @@ Consumed  : N in window  |  N avg/s
 Delivered : N total  (after drain)
 Lost      : N (N.NN%)
 Confirmed : N total  |  N avg/s  (unconfirmed: N, nacked: N)
-Consumer latency  p50=…  p75=…  p95=…  p99=…  p99.9=…
-Confirm latency   p50=…  p75=…  p95=…  p99=…  p99.9=…
+Consumer latency  p50=…  p75=…  p95=…  p99=…  p99.9=…  max=…
+Confirm latency   p50=…  p75=…  p95=…  p99=…  p99.9=…  max=…
 ```
+
+Consumer latency is publish to consume, from the nanosecond publish time the
+producer writes into the first 8 bytes of every body, as RabbitMQ PerfTest does;
+the AMQP `timestamp` property only carries whole seconds. It works against any
+broker. With `-role` split across hosts it also includes their clock offset.
 
 `Consumed` is the receive rate inside the publish window. `Delivered` counts every
 delivery, including the drain after the window. `Lost` is published minus delivered at
