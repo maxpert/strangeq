@@ -69,7 +69,9 @@ Every run used these perftest flags:
 
 That means publisher confirms with up to 1,000 unconfirmed messages per producer,
 manual acks with prefetch 100, and a unique random body for every message. Runs last
-30 s unless noted. Durable runs add `-durable` (durable queues, persistent messages).
+30 s unless noted. Durable runs add `-durable` (durable queues, persistent messages;
+perftest's default since RabbitMQ 4.3+ and StrangeQ refuse non-durable, non-exclusive
+queues unless permitted).
 StrangeQ used 32 shards and the default 8 GiB journal quota.
 
 **What's measured.** Throughput is the delivered rate: the median of perftest's
@@ -203,8 +205,10 @@ scripts/local_rabbitmq.sh stop ./rmq-data
 
 Two RabbitMQ details matter:
 
-- RabbitMQ 4.4 refuses non-durable, non-exclusive queues by default. For the
-  non-durable queue workload, put `deprecated_features.permit.transient_nonexcl_queues = true`
+- RabbitMQ 4.4 refuses non-durable, non-exclusive queues by default, and so does
+  StrangeQ. For the non-durable queue workload, give StrangeQ
+  `deprecated_features: {permit: {transient_nonexcl_queues: true}}` in its config, and put
+  `deprecated_features.permit.transient_nonexcl_queues = true`
   in a `.conf` file under `./rmq-data/node-1/conf.d/` before you start it. RabbitMQ
   only reads files there that end in `.conf`.
 - On a fresh cluster, run a short warm-up with the same flags before the measured run.
@@ -213,7 +217,9 @@ Two RabbitMQ details matter:
 ### Workloads
 
 Start from the common flags and add the workload's flags. For RabbitMQ 3-node runs add
-`-queue-type quorum`. StrangeQ accepts the argument but doesn't need it.
+`-queue-type quorum`. StrangeQ stores every queue type the same way, but `-dlx`
+sets `x-dead-letter-strategy=at-least-once` only with `-queue-type quorum`, on both
+brokers.
 
 ```sh
 COMMON="-confirm -outstanding 1000 -prefetch 100 -body random -drain-timeout 180s"
@@ -224,7 +230,7 @@ COMMON="-confirm -outstanding 1000 -prefetch 100 -body random -drain-timeout 180
 | 1 KiB, 1 producer / 1 consumer | `-durable` |
 | 64 KiB, 10 producers / 10 consumers, 10 queues | `-durable -size 65536 -producers 10 -consumers 10 -queues 10` |
 | Transient messages, durable queue | `-durable -persistent=false` |
-| Transient messages, non-durable queue | (none) |
+| Transient messages, non-durable queue | `-durable=false` (needs the permit on both brokers) |
 | Fanout, 4 producers / 4 consumers, 4 queues | `-durable -fanout -producers 4 -consumers 4 -queues 4` |
 | 100 queues at 50 msgs/s per producer | `-durable -size 256 -producers 100 -consumers 100 -queues 100 -rate 50` |
 | 60 s saturation | `-durable -producers 4 -consumers 4 -queues 4 -duration 60s` |

@@ -192,12 +192,11 @@ func (b *ackTestBroker) AcknowledgeGetDelivery(deliveryTag uint64) error { retur
 func (b *ackTestBroker) RejectGetDelivery(deliveryTag uint64, requeue bool) error {
 	return nil
 }
-func (b *ackTestBroker) NackGetDelivery(deliveryTag uint64, requeue bool) error          { return nil }
-func (b *ackTestBroker) RequeueGetDeliveries(connID string)                              {}
-func (b *ackTestBroker) GetQueues() map[string]*protocol.Queue                           { return nil }
-func (b *ackTestBroker) GetExchanges() map[string]*protocol.Exchange                     { return nil }
-func (b *ackTestBroker) GetConsumers() map[string]*protocol.Consumer                     { return nil }
-func (b *ackTestBroker) UpdateConsumerPrefetch(consumerTag string, prefetchCount uint16) {}
+func (b *ackTestBroker) NackGetDelivery(deliveryTag uint64, requeue bool) error { return nil }
+func (b *ackTestBroker) RequeueGetDeliveries(connID string)                     {}
+func (b *ackTestBroker) GetQueues() map[string]*protocol.Queue                  { return nil }
+func (b *ackTestBroker) GetExchanges() map[string]*protocol.Exchange            { return nil }
+func (b *ackTestBroker) GetConsumers() map[string]*protocol.Consumer            { return nil }
 
 func newAckTestServer(broker *ackTestBroker) *Server {
 	return &Server{

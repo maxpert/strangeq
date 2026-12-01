@@ -58,7 +58,7 @@ func TestWire_DoubleAck_Gets406(t *testing.T) {
 
 	setup, err := conn.Channel()
 	require.NoError(t, err)
-	_, err = setup.QueueDeclare("da-q", false, true, false, false, nil)
+	_, err = setup.QueueDeclare("da-q", true, true, false, false, nil)
 	require.NoError(t, err)
 	require.NoError(t, setup.Publish("", "da-q", false, false, amqp.Publishing{Body: []byte("m")}))
 
@@ -87,7 +87,7 @@ func TestWire_AckMultipleUnknown_Gets406_SettlesNothing(t *testing.T) {
 	defer setup.Close()
 	sch, err := setup.Channel()
 	require.NoError(t, err)
-	_, err = sch.QueueDeclare("ma-q", false, true, false, false, nil)
+	_, err = sch.QueueDeclare("ma-q", true, true, false, false, nil)
 	require.NoError(t, err)
 	for _, b := range []string{"m1", "m2"} {
 		require.NoError(t, sch.Publish("", "ma-q", false, false, amqp.Publishing{Body: []byte(b)}))
@@ -141,7 +141,7 @@ func TestWire_AckMultipleZero_SettlesAll(t *testing.T) {
 
 	ch, err := conn.Channel()
 	require.NoError(t, err)
-	_, err = ch.QueueDeclare("mz-q", false, true, false, false, nil)
+	_, err = ch.QueueDeclare("mz-q", true, true, false, false, nil)
 	require.NoError(t, err)
 	for i := 0; i < 3; i++ {
 		require.NoError(t, ch.Publish("", "mz-q", false, false, amqp.Publishing{Body: []byte("m")}))

@@ -140,7 +140,7 @@ func TestWire_GetRequeueScopedToClosingConnection(t *testing.T) {
 	defer setup.Close()
 	sch, err := setup.Channel()
 	require.NoError(t, err)
-	_, err = sch.QueueDeclare("gq", false, false, false, false, nil)
+	_, err = sch.QueueDeclare("gq", true, false, false, false, nil)
 	require.NoError(t, err)
 	require.NoError(t, sch.Publish("", "gq", false, false, amqp.Publishing{Body: []byte("A")}))
 	require.NoError(t, sch.Publish("", "gq", false, false, amqp.Publishing{Body: []byte("B")}))
@@ -208,7 +208,7 @@ func TestWire_GetRequeueOwnDeliveriesOnClose(t *testing.T) {
 	defer setup.Close()
 	sch, err := setup.Channel()
 	require.NoError(t, err)
-	_, err = sch.QueueDeclare("gq2", false, false, false, false, nil)
+	_, err = sch.QueueDeclare("gq2", true, false, false, false, nil)
 	require.NoError(t, err)
 	require.NoError(t, sch.Publish("", "gq2", false, false, amqp.Publishing{Body: []byte("A")}))
 

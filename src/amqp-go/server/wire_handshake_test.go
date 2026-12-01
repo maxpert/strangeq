@@ -204,7 +204,7 @@ func TestWire_Handshake_ValidClientStillConnects(t *testing.T) {
 
 	ch, err := conn.Channel()
 	require.NoError(t, err)
-	_, err = ch.QueueDeclare("hs-q", false, true, false, false, nil)
+	_, err = ch.QueueDeclare("hs-q", true, true, false, false, nil)
 	require.NoError(t, err)
 	require.NoError(t, ch.Publish("", "hs-q", false, false, amqp.Publishing{Body: []byte("m")}))
 	msg, ok, err := ch.Get("hs-q", true)

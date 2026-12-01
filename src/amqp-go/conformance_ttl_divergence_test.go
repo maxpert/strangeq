@@ -12,8 +12,8 @@ import (
 )
 
 // ----------------------------------------------------------------------------
-// TTL divergences locked against RabbitMQ: ttl=0 with a ready consumer, and malformed /
-// non-numeric per-message expiration.
+// TTL behaviour locked against RabbitMQ: ttl=0 with a ready consumer (a divergence)
+// and malformed per-message expiration (parity).
 // ----------------------------------------------------------------------------
 
 // ttl=0 with a ready consumer.
@@ -51,45 +51,32 @@ func TestConformance_TTLZero_ReadyConsumer(t *testing.T) {
 	}
 }
 
-// Malformed / non-numeric per-message expiration.
-// StrangeQ: treats a malformed Expiration as no per-message TTL (delivered
-// normally; queue TTL still applies). Lock what RabbitMQ does (it may reject
-// the publish with a channel exception, or ignore the field).
+// Malformed per-message expiration: parity. Both brokers close the channel with
+// 406 PRECONDITION_FAILED "invalid expiration".
+// RabbitMQ: rabbit_channel.erl check_expiration_header/1 raises precondition_failed
+// when rabbit_basic:parse_expiration/1 fails.
 func TestConformance_MalformedExpiration(t *testing.T) {
 	b := newConfBroker(t)
 	defer b.cleanup()
-	_, ch := b.dial(t)
+	conn, setup := b.dial(t)
 
-	// Use a fresh channel: a malformed expiration may close the channel on RabbitMQ.
 	q := uniqueName("malexp")
-	declareDurable(t, ch, q, nil)
+	declareDurable(t, setup, q, nil)
 
-	pubErr := ch.PublishWithContext(t.Context(), "", q, false, false,
-		amqp.Publishing{Body: []byte("bad-exp"), Expiration: "not-a-number"})
+	ch, err := conn.Channel()
+	require.NoError(t, err)
+	closed := ch.NotifyClose(make(chan *amqp.Error, 1))
+	require.NoError(t, ch.PublishWithContext(t.Context(), "", q, false, false,
+		amqp.Publishing{Body: []byte("bad-exp"), Expiration: "not-a-number"}))
 
-	// PublishWithContext returns synchronously; a channel exception surfaces on
-	// the next channel op or via NotifyClose. Probe the channel liveness.
-	time.Sleep(300 * time.Millisecond)
-	_, liveErr := ch.QueueDeclarePassive(q, true, false, false, false, nil)
-
-	channelSurvived := pubErr == nil && liveErr == nil
-	lockLog(t, "malformed-expiration channel-survived", channelSurvived)
-	if liveErr != nil {
-		lockLog(t, "malformed-expiration error", liveErr.Error())
+	select {
+	case aerr := <-closed:
+		require.NotNil(t, aerr)
+		lockLog(t, "malformed-expiration close", aerr.Error())
+		assert.Equal(t, amqp.PreconditionFailed, aerr.Code)
+		assert.Contains(t, aerr.Reason, "invalid expiration")
+	case <-time.After(5 * time.Second):
+		t.Fatalf("target=%s: channel not closed for a malformed expiration", confTarget())
 	}
-
-	wantSurvived := expectByTarget(t, "malformed-expiration-channel-survives",
-		targetIsRabbit() && channelSurvived, // rabbit: captured live (see report)
-		true,                                // strangeq: treats as no-ttl, channel survives
-	)
-	if !targetIsRabbit() {
-		assert.True(t, wantSurvived, "StrangeQ must treat a malformed expiration as no-TTL and keep the channel usable")
-		// Message should be deliverable (no TTL applied).
-		msg, ok, getErr := ch.Get(q, true)
-		require.NoError(t, getErr)
-		assert.True(t, ok, "StrangeQ must deliver a message with a malformed (ignored) expiration")
-		if ok {
-			assert.Equal(t, []byte("bad-exp"), msg.Body)
-		}
-	}
+	assert.Zero(t, readyCount(t, setup, q), "the refused message is not stored")
 }

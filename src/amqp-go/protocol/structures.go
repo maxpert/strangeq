@@ -244,11 +244,24 @@ func NewConnectionScaled(conn net.Conn, bufSize, live int) *Connection {
 // true. Safe on a nil ClientProperties map and tolerant of malformed
 // property types: anything other than an explicit true reads as unsupported.
 func (c *Connection) ClientSupportsBlocked() bool {
+	return c.clientCapability("connection.blocked")
+}
+
+// ClientSupportsConsumerCancelNotify reports whether the client advertised
+// the consumer_cancel_notify capability. RabbitMQ sends a server basic.cancel
+// only to such a client (rabbit_channel.erl cancel_consumer/3,
+// client_supports_consumer_cancel_notify/1).
+func (c *Connection) ClientSupportsConsumerCancelNotify() bool {
+	return c.clientCapability("consumer_cancel_notify")
+}
+
+// clientCapability reports whether capabilities.<name> is an explicit true.
+func (c *Connection) clientCapability(name string) bool {
 	caps, ok := c.ClientProperties["capabilities"].(map[string]interface{})
 	if !ok {
 		return false
 	}
-	v, ok := caps["connection.blocked"].(bool)
+	v, ok := caps[name].(bool)
 	return ok && v
 }
 
@@ -363,14 +376,12 @@ type Channel struct {
 	// map is the authority on tag uniqueness: a duplicate key here is the
 	// 530 not-allowed case, while the same key on another channel is legal.
 	// Guarded by Mutex.
-	Consumers      map[string]*Consumer
-	DeliveryTag    uint64        // Used for delivery tags in acknowledgements
-	PrefetchSize   uint32        // Channel-level prefetch size (0 = unlimited)
-	GlobalPrefetch bool          // Apply prefetch settings globally
-	CurrentQueue   string        // Last declared queue name (for empty-name resolution per AMQP spec)
-	FlowActive     atomic.Bool   // channel.flow state: true = content frames may be sent
-	FlowWake       chan struct{} // signaled to wake parked forwarders when flow resumes/closes
-	ConfirmMode    atomic.Bool   // confirm.select state: true = server sends basic.ack for each publish
+	Consumers    map[string]*Consumer
+	DeliveryTag  uint64        // Used for delivery tags in acknowledgements
+	CurrentQueue string        // Last declared queue name (for empty-name resolution per AMQP spec)
+	FlowActive   atomic.Bool   // channel.flow state: true = content frames may be sent
+	FlowWake     chan struct{} // signaled to wake parked forwarders when flow resumes/closes
+	ConfirmMode  atomic.Bool   // confirm.select state: true = server sends basic.ack for each publish
 	// PrefetchCount is the channel-level basic.qos prefetch (0 = unlimited). It
 	// is written by basic.qos and read by the management surface. It is
 	// an atomic so both paths are race-free without taking Channel.Mutex, which
@@ -457,14 +468,12 @@ type WireDeliveryRef struct {
 // NewChannel creates a new AMQP channel
 func NewChannel(id uint16, conn *Connection) *Channel {
 	ch := &Channel{
-		ID:             id,
-		Connection:     conn,
-		Consumers:      make(map[string]*Consumer),
-		DeliveryTag:    0,     // Will be incremented for each delivery
-		PrefetchSize:   0,     // No limit by default
-		GlobalPrefetch: false, // Per-consumer by default
-		FlowWake:       make(chan struct{}, 1),
-		wireTagTable:   make(map[uint64]WireDeliveryRef),
+		ID:           id,
+		Connection:   conn,
+		Consumers:    make(map[string]*Consumer),
+		DeliveryTag:  0, // Will be incremented for each delivery
+		FlowWake:     make(chan struct{}, 1),
+		wireTagTable: make(map[uint64]WireDeliveryRef),
 	}
 	ch.FlowActive.Store(true) // Flow is active by default per AMQP spec
 	return ch
@@ -845,15 +854,6 @@ type Message struct {
 	UserID          string
 	AppID           string
 	ClusterID       string
-	// EnqueueUnixMilli is the absolute publish/enqueue instant in Unix
-	// milliseconds, used by the TTL logic as the anchor for per-message and
-	// per-queue TTL deadline evaluation across a restart. This field is
-	// durable (persisted in the WAL/segment message record and
-	// reconstructed on recovery); the publish path stamps it and derives the
-	// effective TTL. A zero value means "unset" (no TTL
-	// anchor recorded), so the field costs nothing on the non-durable/no-TTL
-	// hot path where it is never written.
-	EnqueueUnixMilli int64
 	// BodyRef is the durable-record body-union seam (see the v4 WAL/segment
 	// record format). It is an opaque body-reference locator: when set (non-nil),
 	// the durable record encodes the body as a reference (bodyKind 0x01) carrying
@@ -866,6 +866,9 @@ type Message struct {
 	// Its one-word optional callback stays within Message's 288-byte class;
 	// stored/published messages always leave it nil and are safe to copy.
 	releaseBody func()
+	// expirationMS is Expiration as the publish handler parsed it, valid when
+	// expirationParsed is set (SetExpirationMillis, ExpirationMillis).
+	expirationMS int64
 	// The one-byte fields are packed together, last. Interleaved with the
 	// pointer-aligned fields above, each of them would pad out to a full word
 	// and the struct would fall into Go's 320 B size class; packed they share
@@ -875,6 +878,8 @@ type Message struct {
 	Mandatory    bool
 	DeliveryMode uint8 // 1 = non-persistent, 2 = persistent
 	Priority     uint8
+
+	expirationParsed bool
 }
 
 // Delivery represents a message delivery to a consumer

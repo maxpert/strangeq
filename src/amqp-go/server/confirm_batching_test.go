@@ -27,7 +27,7 @@ func confirmSetup(t *testing.T, srv *Server, conn *protocol.Connection, frameCh 
 	ch := protocol.NewChannel(1, conn)
 	conn.Channels.Store(uint16(1), ch)
 
-	declPayload, err := (&protocol.QueueDeclareMethod{Queue: queue}).Serialize()
+	declPayload, err := (&protocol.QueueDeclareMethod{Queue: queue, Durable: true}).Serialize()
 	require.NoError(t, err)
 	require.NoError(t, srv.handleQueueDeclare(conn, 1, declPayload))
 	drainFrame(t, frameCh) // queue.declare-ok

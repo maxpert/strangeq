@@ -350,6 +350,8 @@ func TestServerInitiatedBasicCancelOnQueueDelete(t *testing.T) {
 
 	connA, frameChA := newPipeConnWithFrames(t)
 	connA.ID = "conn-a"
+	// A server basic.cancel goes only to a client that advertises it.
+	connA.ClientProperties = map[string]interface{}{"capabilities": map[string]interface{}{"consumer_cancel_notify": true}}
 	connB, frameChB := newPipeConnWithFrames(t)
 	connB.ID = "conn-b"
 

@@ -30,7 +30,7 @@ func TestQueuePolicyIntegration(t *testing.T) {
 
 		queue, err := channel.QueueDeclare(
 			"policy-valid-q", // name
-			false,            // durable
+			true,             // durable
 			false,            // auto-delete
 			false,            // exclusive
 			false,            // no-wait
@@ -60,7 +60,7 @@ func TestQueuePolicyIntegration(t *testing.T) {
 		defer channel.Close()
 
 		_, err = channel.QueueDeclare(
-			"policy-unknown-q", false, false, false, false,
+			"policy-unknown-q", true, false, false, false,
 			amqp.Table{
 				"x-queue-type":    "classic",
 				"x-custom-plugin": int32(42),
@@ -74,7 +74,7 @@ func TestQueuePolicyIntegration(t *testing.T) {
 		require.NoError(t, err)
 
 		_, err = channel.QueueDeclare(
-			"policy-invalid-q", false, false, false, false,
+			"policy-invalid-q", true, false, false, false,
 			amqp.Table{
 				"x-message-ttl": "sixty-thousand", // wrong type: must be an integer
 			},
@@ -91,7 +91,7 @@ func TestQueuePolicyIntegration(t *testing.T) {
 		channel2, err := conn.Channel()
 		require.NoError(t, err, "Connection must survive a channel-level 406")
 		defer channel2.Close()
-		_, err = channel2.QueueDeclare("policy-after-error-q", false, false, false, false, nil)
+		_, err = channel2.QueueDeclare("policy-after-error-q", true, false, false, false, nil)
 		assert.NoError(t, err, "Subsequent declares on a fresh channel must work")
 	})
 
@@ -100,7 +100,7 @@ func TestQueuePolicyIntegration(t *testing.T) {
 		require.NoError(t, err)
 
 		_, err = channel.QueueDeclare(
-			"policy-negative-q", false, false, false, false,
+			"policy-negative-q", true, false, false, false,
 			amqp.Table{"x-message-ttl": int32(-1)},
 		)
 		require.Error(t, err, "Negative TTL must fail the declare")

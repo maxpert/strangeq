@@ -943,6 +943,34 @@ func decodeFieldTable(data []byte, offset int) (map[string]interface{}, int, err
 	return table, offset, nil
 }
 
+// fieldTableKeys returns the keys of the field table at offset in table
+// order, or nil when the table does not decode (decodeFieldTable reports why).
+func fieldTableKeys(data []byte, offset int) []string {
+	if offset+4 > len(data) {
+		return nil
+	}
+	end := offset + 4 + int(binary.BigEndian.Uint32(data[offset:offset+4]))
+	if end > len(data) {
+		return nil
+	}
+	var keys []string
+	for offset += 4; offset < end; {
+		keyLen := int(data[offset])
+		offset++
+		if offset+keyLen > end {
+			return nil
+		}
+		key := string(data[offset : offset+keyLen])
+		_, next, err := decodeFieldValue(data, offset+keyLen, end)
+		if err != nil {
+			return nil
+		}
+		keys = append(keys, key)
+		offset = next
+	}
+	return keys
+}
+
 func decodeFieldValue(data []byte, offset, end int) (interface{}, int, error) {
 	if offset >= end {
 		return nil, offset, fmt.Errorf("field value type missing")
@@ -1347,6 +1375,10 @@ type QueueDeclareMethod struct {
 	AutoDelete bool
 	NoWait     bool
 	Arguments  map[string]interface{}
+	// ArgumentOrder is the Arguments keys in table order. RabbitMQ refuses the
+	// first argument of another queue type in that order
+	// (rabbit_amqqueue.erl check_arguments_key/4). Only Deserialize sets it.
+	ArgumentOrder []string
 }
 
 // Serialize encodes the QueueDeclareMethod into a byte slice
@@ -1433,6 +1465,7 @@ func (m *QueueDeclareMethod) Deserialize(data []byte) error {
 	// Arguments (field table)
 	if offset+4 <= len(data) {
 		var err error
+		m.ArgumentOrder = fieldTableKeys(data, offset)
 		m.Arguments, offset, err = decodeFieldTable(data, offset)
 		if err != nil {
 			return err

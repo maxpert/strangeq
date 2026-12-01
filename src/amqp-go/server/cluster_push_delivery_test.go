@@ -565,7 +565,8 @@ func TestPushPollEndedByTheQueueEndsTheConsumer(t *testing.T) {
 		"an ended assignment cancels the consumer")
 }
 
-// Cancel and exit commit the queued settlements before the session releases.
+// Cancel and exit commit the queued settlements before the session stops
+// (cancel) or releases (channel close).
 func TestPushCancelAndCloseDrainSettlesBeforeRelease(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -601,19 +602,31 @@ func TestPushCancelAndCloseDrainSettlesBeforeRelease(t *testing.T) {
 				} else {
 					h.expectMethod(20, 41)
 				}
+				end := clusterqueue.ReleaseQueueSession
+				if how == "cancel" {
+					end = clusterqueue.StopConsuming
+				}
 				kinds := rt.kinds()
-				lastSettle, release2 := -1, -1
+				lastSettle, ended := -1, -1
 				for i, k := range kinds {
 					if isSettleKind(k) {
 						lastSettle = i
 					}
-					if k == clusterqueue.ReleaseQueueSession && release2 < 0 {
-						release2 = i
+					if k == end && ended < 0 {
+						ended = i
 					}
 				}
 				require.GreaterOrEqual(t, lastSettle, 0)
-				require.Greater(t, release2, lastSettle, "every queued settle precedes the release: %v", kinds)
+				require.Greater(t, ended, lastSettle, "every queued settle precedes the %v: %v", end, kinds)
 				require.Zero(t, h.b.QueuedSettlementsDropped())
+				if how == "cancel" {
+					// The unacked message stays with the channel until it closes.
+					ready, unacked := h.counts("jobs")
+					require.Zero(t, ready)
+					require.EqualValues(t, 1, unacked)
+					h.closeChannel()
+					h.expectMethod(20, 41)
+				}
 				ready, unacked := h.counts("jobs")
 				require.EqualValues(t, 1, ready, "only the unacked message returns")
 				require.Zero(t, unacked)
@@ -761,12 +774,12 @@ func TestPushHandoverWaitsForTheDispatcher(t *testing.T) {
 	b := NewClusterBroker(newPushRuntime(t, true))
 	s := &clusterSession{broker: b, ctx: ctx, cancel: cancel, creditWake: make(chan struct{}, 1), push: newPushSession(false)}
 
-	require.True(t, b.handoverPushPage(s, pushTestPage(0, 20)))
-	require.True(t, b.handoverPushPage(s, pushTestPage(20, 32)), "a page that fits joins the buffered one")
+	require.True(t, b.handoverPushPage(s.ctx, s, pushTestPage(0, 20)))
+	require.True(t, b.handoverPushPage(s.ctx, s, pushTestPage(20, 32)), "a page that fits joins the buffered one")
 	require.Len(t, s.assignmentPage.deliveries, 32)
 
 	placed := make(chan bool, 1)
-	go func() { placed <- b.handoverPushPage(s, pushTestPage(32, 64)) }()
+	go func() { placed <- b.handoverPushPage(s.ctx, s, pushTestPage(32, 64)) }()
 	select {
 	case <-placed:
 		t.Fatal("a full buffer took another page")
@@ -783,7 +796,7 @@ func TestPushHandoverWaitsForTheDispatcher(t *testing.T) {
 	require.EqualValues(t, 64, s.assignmentPage.through)
 	require.EqualValues(t, 32, s.assignmentPage.after)
 
-	go func() { placed <- b.handoverPushPage(s, pushTestPage(64, 96)) }()
+	go func() { placed <- b.handoverPushPage(s.ctx, s, pushTestPage(64, 96)) }()
 	select {
 	case <-placed:
 		t.Fatal("a full buffer took another page")
@@ -791,11 +804,17 @@ func TestPushHandoverWaitsForTheDispatcher(t *testing.T) {
 	}
 	cancel()
 	require.False(t, <-placed, "an ended session takes no page")
-	require.False(t, b.handoverPushPage(s, pushTestPage(96, 100)))
+	require.False(t, b.handoverPushPage(s.ctx, s, pushTestPage(96, 100)))
 }
 
-// basic.qos changes the machine's credit for a registered session.
-func TestPushQosChangesTheMachineCredit(t *testing.T) {
+// basic.qos sets the prefetch of consumers created after it and leaves every
+// existing consumer's prefetch unchanged.
+// RabbitMQ: rabbit_channel.erl handle_method(#'basic.qos'{global = false}) only
+// stores conf.consumer_prefetch, which basic.consume reads; global = true is the
+// deprecated global_qos feature, disabled by default from 4.3, and then takes the
+// global = false clause. https://www.rabbitmq.com/docs/consumer-prefetch, Overview:
+// prefetch_count is "applied separately to each new consumer on the channel".
+func TestPushQosAppliesToNewConsumersOnly(t *testing.T) {
 	rt := newPushRuntime(t, true)
 	h := newFrameHarness(t, rt, 1)
 	h.declare("jobs", nil)
@@ -803,12 +822,12 @@ func TestPushQosChangesTheMachineCredit(t *testing.T) {
 	h.start()
 	h.consume("jobs", "reader")
 	h.delivery()
-	h.expectQuiet(30*time.Millisecond, "prefetch 1")
 	h.qos(4)
 	h.expectQosOK(time.Second)
-	h.deliveries(3)
-	h.expectQuiet(30*time.Millisecond, "prefetch 4")
-	require.Equal(t, 1, rt.countAll(clusterqueue.SetAssignmentCredit))
+	h.expectQuiet(30*time.Millisecond, "the existing consumer keeps prefetch 1")
+	h.consume("jobs", "later")
+	h.deliveries(4)
+	h.expectQuiet(30*time.Millisecond, "the new consumer has prefetch 4")
 	require.Zero(t, h.b.ConsumerClaimCommands())
 }
 

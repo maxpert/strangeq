@@ -43,7 +43,7 @@ func TestBorrowedBodyForwarderStopReleasesHeldAndBufferedItems(t *testing.T) {
 			stop, done := make(chan struct{}), make(chan struct{})
 			first, second := &countedBorrowedLease{}, &countedBorrowedLease{}
 			messages <- borrowedFixtureDelivery([]byte("first"), first)
-			go func() { forwardConsumerMessages(channel, messages, fanIn, stop); close(done) }()
+			go func() { forwardConsumerMessages(channel, messages, nil, fanIn, stop); close(done) }()
 			require.Eventually(t, func() bool { return len(messages) == 0 }, time.Second, time.Millisecond)
 			messages <- borrowedFixtureDelivery([]byte("buffered"), second)
 			close(stop)
@@ -94,7 +94,7 @@ func TestBorrowedBodySynchronousWriterAndUnsentExtraRelease(t *testing.T) {
 	lease := &countedBorrowedLease{}
 	extra := &protocol.Delivery{Message: &protocol.Message{Body: []byte("removed")}, ConsumerID: "removed"}
 	extra.Message.SetBodyRelease(lease.Release)
-	require.True(t, srv.sendExtraDeliveries(nil, map[string]*consumerInfo{}, []*protocol.Delivery{extra}))
+	require.True(t, srv.sendExtraDeliveries(&connRuntime{}, map[string]*consumerInfo{}, []*protocol.Delivery{extra}))
 	require.EqualValues(t, 1, lease.calls.Load())
 }
 

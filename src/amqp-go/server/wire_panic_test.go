@@ -21,7 +21,7 @@ func TestWire_PanicInProcessor_ConnectionClosedProcessAlive(t *testing.T) {
 
 	ch, err := conn.Channel()
 	require.NoError(t, err)
-	_, _ = ch.QueueDeclare("boom-q", false, true, false, false, nil)
+	_, _ = ch.QueueDeclare("boom-q", true, true, false, false, nil)
 
 	require.Eventually(t, func() bool {
 		return srv.PanicCount() == 1
@@ -36,7 +36,7 @@ func TestWire_PanicInProcessor_ConnectionClosedProcessAlive(t *testing.T) {
 	defer conn2.Close()
 	ch2, err := conn2.Channel()
 	require.NoError(t, err)
-	_, err = ch2.QueueDeclare("alive-q", false, true, false, false, nil)
+	_, err = ch2.QueueDeclare("alive-q", true, true, false, false, nil)
 	require.NoError(t, err)
 	require.NoError(t, ch2.Publish("", "alive-q", false, false, amqp.Publishing{Body: []byte("m")}))
 	msg, ok, err := ch2.Get("alive-q", true)
@@ -57,7 +57,7 @@ func TestWire_PanicInAckProcessor(t *testing.T) {
 
 	ch, err := conn.Channel()
 	require.NoError(t, err)
-	_, err = ch.QueueDeclare("ack-q", false, false, false, false, nil)
+	_, err = ch.QueueDeclare("ack-q", true, false, false, false, nil)
 	require.NoError(t, err)
 	require.NoError(t, ch.Publish("", "ack-q", false, false, amqp.Publishing{Body: []byte("m")}))
 
@@ -99,7 +99,7 @@ func TestWire_PanicInDeliveryLoop(t *testing.T) {
 
 	ch, err := conn.Channel()
 	require.NoError(t, err)
-	_, err = ch.QueueDeclare("dl-q", false, true, false, false, nil)
+	_, err = ch.QueueDeclare("dl-q", true, true, false, false, nil)
 	require.NoError(t, err)
 	require.NoError(t, ch.Publish("", "dl-q", false, false, amqp.Publishing{Body: []byte("m")}))
 

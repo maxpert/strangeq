@@ -12,7 +12,7 @@ package metrics
 // --- Publish / back-pressure / delivery ---
 
 // RecordPublishRefused counts one publish refused after routing by bounded
-// reason (x_max_length|queue_closed|unresolved). Unroutable is deliberately NOT re-counted
+// reason (x_max_length|unresolved). Unroutable is deliberately NOT re-counted
 // here; amqp_messages_unroutable_total carries that signal.
 func (c *Collector) RecordPublishRefused(reason string) {
 	c.PublishRefusedTotal.WithLabelValues(reason).Inc()

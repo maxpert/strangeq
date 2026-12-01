@@ -290,7 +290,7 @@ func run(args []string) int {
 		outstanding  = fs.Int("outstanding", 1000, "Max unconfirmed publishes in flight per producer (confirm mode; mirrors RabbitMQ PerfTest --confirm). 0 = unbounded")
 		prefetch     = fs.Int("prefetch", 100, "Consumer QoS prefetch count")
 		queue        = fs.String("queue", "perf-test", "Queue name")
-		durable      = fs.Bool("durable", false, "Declare durable queue and use persistent messages")
+		durable      = fs.Bool("durable", true, "Declare durable queues and use persistent messages. -durable=false declares non-durable, non-exclusive queues, which RabbitMQ 4.3+ and StrangeQ refuse unless deprecated_features.permit.transient_nonexcl_queues is set")
 		exchange     = fs.String("exchange", "", "Exchange name (default = default exchange)")
 		autoAck      = fs.Bool("autoack", false, "Consume with auto-ack (no consumer acks)")
 		multiAck     = fs.Int("multiack", 1, "Ack multiple=true on every N-th delivery (N <= prefetch); the remainder is acked at consumer stop")
@@ -302,7 +302,7 @@ func run(args []string) int {
 		body         = fs.String("body", "default", "Message body: default (zero-filled) or random (high-entropy, unique per message)")
 		persistent   = fs.Bool("persistent", false, "Publish persistent messages, independent of -durable (default follows -durable; -persistent=false on a durable queue sends transient)")
 		fanout       = fs.Bool("fanout", false, "Bind all -queues to one fanout exchange (-exchange, default <queue>-fanout) and publish to it")
-		queueType    = fs.String("queue-type", "", "x-queue-type on every declared queue (classic or quorum); empty sends none. With -dlx, quorum or empty also set x-dead-letter-strategy=at-least-once and x-overflow=reject-publish")
+		queueType    = fs.String("queue-type", "", "x-queue-type on every declared queue (classic or quorum); empty sends none. With -dlx, quorum also sets x-dead-letter-strategy=at-least-once and x-overflow=reject-publish")
 		role         = fs.String("role", roleAll, "all, producer or consumer: run only that side, so the two can be separate processes on the same queues")
 	)
 	if err := fs.Parse(args); err != nil {

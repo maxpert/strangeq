@@ -564,7 +564,7 @@ func (s *Server) cleanupConnection(connection *protocol.Connection) {
 				zap.String("connection_id", connection.ID), zap.Error(err))
 		}
 		for _, channel := range distributedChannels {
-			distributed.forgetEndedTags(channel)
+			distributed.releaseChannelSessions(channel)
 		}
 	}
 

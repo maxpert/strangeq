@@ -39,7 +39,6 @@ func TestBrokerErrorReply_MappingTable(t *testing.T) {
 		// Non-semantic broker errors must NOT classify (nack/return/drop paths).
 		{"max-length", broker.ErrMaxLengthExceeded, 0, false},
 		{"no-route", broker.ErrNoRoute, 0, false},
-		{"queue-closed", broker.ErrQueueClosed, 0, false},
 		{"unknown", errors.New("something else"), 0, false},
 	}
 	for _, tc := range cases {

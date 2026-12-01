@@ -35,7 +35,7 @@ func TestBasicPublishConsume(t *testing.T) {
 	// Declare a queue
 	queue, err := channel.QueueDeclare(
 		"test-publish-consume-queue", // name
-		false,                        // durable
+		true,                         // durable
 		true,                         // delete when unused
 		false,                        // exclusive
 		false,                        // no-wait
@@ -98,7 +98,7 @@ func TestManualAcknowledgment(t *testing.T) {
 	// Declare a queue
 	queue, err := channel.QueueDeclare(
 		"test-manual-ack-queue", // name
-		false,                   // durable
+		true,                    // durable
 		true,                    // delete when unused
 		false,                   // exclusive
 		false,                   // no-wait
@@ -165,7 +165,7 @@ func TestMessageRejection(t *testing.T) {
 	// Declare a queue
 	queue, err := channel.QueueDeclare(
 		"test-reject-queue", // name
-		false,               // durable
+		true,                // durable
 		true,                // delete when unused
 		false,               // exclusive
 		false,               // no-wait
@@ -237,7 +237,7 @@ func TestMultipleConsumers(t *testing.T) {
 	// Declare a queue
 	queue, err := channel1.QueueDeclare(
 		"test-multi-consumer-queue", // name
-		false,                       // durable
+		true,                        // durable
 		true,                        // delete when unused
 		false,                       // exclusive
 		false,                       // no-wait
@@ -341,7 +341,7 @@ func TestNegativeAcknowledgment(t *testing.T) {
 	// Declare a queue
 	queue, err := channel.QueueDeclare(
 		"test-nack-queue", // name
-		false,             // durable
+		true,              // durable
 		true,              // delete when unused
 		false,             // exclusive
 		false,             // no-wait
@@ -458,7 +458,7 @@ func TestBodyDonation_FrameBoundaries(t *testing.T) {
 				defer ch.Close()
 
 				qName := fmt.Sprintf("stageb-fb-%v-%d", durable, size)
-				_, err = ch.QueueDeclare(qName, durable, !durable, false, false, nil)
+				_, err = ch.QueueDeclare(qName, durable, !durable, !durable, false, nil)
 				require.NoError(t, err)
 
 				msgs, err := ch.Consume(qName, "", true, false, false, false, nil)
@@ -503,7 +503,7 @@ func TestBodyDonation_MultiFrameSmallFrameMax(t *testing.T) {
 			defer ch.Close()
 
 			qName := fmt.Sprintf("stageb-mf-%v", durable)
-			_, err = ch.QueueDeclare(qName, durable, !durable, false, false, nil)
+			_, err = ch.QueueDeclare(qName, durable, !durable, !durable, false, nil)
 			require.NoError(t, err)
 
 			msgs, err := ch.Consume(qName, "", true, false, false, false, nil)
@@ -661,7 +661,7 @@ func TestBodyDonation_ConcurrentNoCorruption(t *testing.T) {
 				t.Errorf("producer %d consumer channel: %v", pid, err)
 				return
 			}
-			if _, err := cch.QueueDeclare(qName, false, false, false, false, nil); err != nil {
+			if _, err := cch.QueueDeclare(qName, true, false, false, false, nil); err != nil {
 				t.Errorf("producer %d queue declare: %v", pid, err)
 				return
 			}
@@ -759,7 +759,7 @@ func TestBodyDonation_NoRecycleAfterDonation(t *testing.T) {
 	require.NoError(t, err)
 
 	const qName = "stageb-norecycle-q"
-	_, err = ch.QueueDeclare(qName, false, false, false, false, nil)
+	_, err = ch.QueueDeclare(qName, true, false, false, false, nil)
 	require.NoError(t, err)
 
 	// The first (single-frame, donated) message. Distinct content.

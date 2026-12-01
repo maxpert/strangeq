@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/maxpert/amqp-go/broker"
@@ -32,6 +33,21 @@ func resolveQueueName(conn *protocol.Connection, channelID uint16, queueName str
 		}
 	}
 	return "", fmt.Errorf("%w: channel %d", errNoCurrentQueue, channelID)
+}
+
+// resolveBinding applies RabbitMQ's expand_shortcuts to queue.bind and
+// queue.unbind: an empty queue is the channel's current queue, and when the
+// queue was empty an empty routing key is that queue's name as well
+// (rabbit_channel expand_routing_key_shortcut).
+func resolveBinding(conn *protocol.Connection, channelID uint16, queueName, routingKey string) (string, string, error) {
+	resolved, err := resolveQueueName(conn, channelID, queueName)
+	if err != nil {
+		return "", "", err
+	}
+	if queueName == "" && routingKey == "" {
+		routingKey = resolved
+	}
+	return resolved, routingKey, nil
 }
 
 // processQueueMethod handles queue-related methods
@@ -92,6 +108,9 @@ func (s *Server) handleQueueDeclare(conn *protocol.Connection, channelID uint16,
 	// MUST create a new queue with a unique generated name.
 	queueName := declareMethod.Queue
 	if queueName == "" {
+		if err := serverNamedQueueTypeError(declareMethod.Arguments); err != nil {
+			return s.closeChannelWithBrokerError(conn, channelID, err, 50, 10)
+		}
 		queueName = protocol.GenerateQueueName()
 	}
 
@@ -115,11 +134,16 @@ func (s *Server) handleQueueDeclare(conn *protocol.Connection, channelID uint16,
 	var queue *protocol.Queue
 	var msgCount, consumerCount uint32
 	if distributed, ok := s.Broker.(*ClusterBroker); ok {
-		queue, msgCount, consumerCount, err = distributed.DeclareQueueWithOwner(queueName, declareMethod.Durable, declareMethod.AutoDelete, declareMethod.Exclusive, declareMethod.Arguments, conn.ID)
+		queue, msgCount, consumerCount, err = distributed.declareQueue(queueName, declareMethod.Durable, declareMethod.AutoDelete, declareMethod.Exclusive, declareMethod.Arguments, declareMethod.ArgumentOrder, conn.ID)
 	} else {
 		queue, err = s.Broker.DeclareQueue(queueName, declareMethod.Durable, declareMethod.AutoDelete, declareMethod.Exclusive, declareMethod.Arguments)
 	}
 
+	if errors.Is(err, broker.ErrTransientNonexclQueuesDenied) {
+		// RabbitMQ: {protocol_error, internal_error, ...} from
+		// rabbit_amqqueue:declare/7 closes the connection with 541.
+		return s.connectionError(conn, amqperrors.InternalError, RMQReplyText("INTERNAL_ERROR", err.Error()), 50, 10)
+	}
 	if err != nil {
 		// Every known broker semantic error (invalid-argument 406,
 		// inequivalent-args 406, queue-locked 405, queue-limit 406, ...) is a
@@ -221,9 +245,7 @@ func (s *Server) handleQueueBind(conn *protocol.Connection, channelID uint16, pa
 		return s.malformed(conn, err, 50, 20)
 	}
 
-	// AMQP 0.9.1 spec "queue-known" rule: resolve empty queue name to the
-	// channel's current queue (last declared queue).
-	queueName, err := resolveQueueName(conn, channelID, bindMethod.Queue)
+	queueName, routingKey, err := resolveBinding(conn, channelID, bindMethod.Queue, bindMethod.RoutingKey)
 	if err != nil {
 		return err
 	}
@@ -231,7 +253,7 @@ func (s *Server) handleQueueBind(conn *protocol.Connection, channelID uint16, pa
 	s.Log.Debug("Queue bound",
 		zap.String("queue", queueName),
 		zap.String("exchange", bindMethod.Exchange),
-		zap.String("routing_key", bindMethod.RoutingKey))
+		zap.String("routing_key", routingKey))
 
 	// Authorization check: queue.bind requires write on queue AND read on exchange
 	if err := s.authorize(conn, channelID, interfaces.Operation{
@@ -255,7 +277,7 @@ func (s *Server) handleQueueBind(conn *protocol.Connection, channelID uint16, pa
 	err = s.Broker.BindQueue(
 		queueName,
 		bindMethod.Exchange,
-		bindMethod.RoutingKey,
+		routingKey,
 		bindMethod.Arguments,
 	)
 
@@ -267,7 +289,9 @@ func (s *Server) handleQueueBind(conn *protocol.Connection, channelID uint16, pa
 		return err
 	}
 
-	// Send queue.bind-ok response
+	if bindMethod.NoWait {
+		return nil
+	}
 	return s.sendQueueBindOK(conn, channelID)
 }
 
@@ -283,9 +307,7 @@ func (s *Server) handleQueueUnbind(conn *protocol.Connection, channelID uint16, 
 		return s.malformed(conn, err, 50, 50)
 	}
 
-	// AMQP 0.9.1 spec "queue-known" rule: resolve empty queue name to the
-	// channel's current queue (last declared queue).
-	queueName, err := resolveQueueName(conn, channelID, unbindMethod.Queue)
+	queueName, routingKey, err := resolveBinding(conn, channelID, unbindMethod.Queue, unbindMethod.RoutingKey)
 	if err != nil {
 		return err
 	}
@@ -293,7 +315,7 @@ func (s *Server) handleQueueUnbind(conn *protocol.Connection, channelID uint16, 
 	s.Log.Debug("Queue unbound",
 		zap.String("queue", queueName),
 		zap.String("exchange", unbindMethod.Exchange),
-		zap.String("routing_key", unbindMethod.RoutingKey))
+		zap.String("routing_key", routingKey))
 
 	// Authorization check: queue.unbind requires write on queue AND read on exchange
 	if err := s.authorize(conn, channelID, interfaces.Operation{
@@ -320,9 +342,9 @@ func (s *Server) handleQueueUnbind(conn *protocol.Connection, channelID uint16, 
 	if ub, ok := s.Broker.(interface {
 		UnbindQueueWithArguments(queue, exchange, key string, args map[string]interface{}) error
 	}); ok {
-		err = ub.UnbindQueueWithArguments(queueName, unbindMethod.Exchange, unbindMethod.RoutingKey, unbindMethod.Arguments)
+		err = ub.UnbindQueueWithArguments(queueName, unbindMethod.Exchange, routingKey, unbindMethod.Arguments)
 	} else {
-		err = s.Broker.UnbindQueue(queueName, unbindMethod.Exchange, unbindMethod.RoutingKey)
+		err = s.Broker.UnbindQueue(queueName, unbindMethod.Exchange, routingKey)
 	}
 
 	if err != nil {
@@ -464,8 +486,9 @@ func (s *Server) handleQueueDelete(conn *protocol.Connection, channelID uint16, 
 	return s.sendQueueDeleteOK(conn, channelID, uint32(count))
 }
 
-// notifyConsumersCancelled sends a server-initiated basic.cancel to every
-// consumer that was attached to a just-deleted queue.
+// notifyConsumersCancelled removes every consumer that was attached to a
+// just-deleted queue and sends a server-initiated basic.cancel to each whose
+// client advertised consumer_cancel_notify.
 //
 // The consumers are addressed by broker-internal identity, and the scan
 // compares Consumer.ID, NOT the map key. A bare wire tag does not identify a
@@ -506,13 +529,17 @@ func (s *Server) notifyConsumersCancelled(consumerIDs []string) {
 				return foundChannel == nil
 			})
 			if foundChannel != nil {
-				conn.ConsumersDirty.Store(true)
-				if err := s.sendBasicCancel(conn, foundChannel.ID, foundTag); err != nil {
-					s.Log.Warn("Failed to send basic.cancel to consumer",
-						zap.String("consumer_tag", foundTag),
-						zap.String("consumer_id", consumerID),
-						zap.String("connection_id", conn.ID),
-						zap.Error(err))
+				s.fenceDeliveries(conn)
+				// RabbitMQ tells only a client that advertised
+				// consumer_cancel_notify (rabbit_channel.erl cancel_consumer/3).
+				if conn.ClientSupportsConsumerCancelNotify() {
+					if err := s.sendBasicCancel(conn, foundChannel.ID, foundTag); err != nil {
+						s.Log.Warn("Failed to send basic.cancel to consumer",
+							zap.String("consumer_tag", foundTag),
+							zap.String("consumer_id", consumerID),
+							zap.String("connection_id", conn.ID),
+							zap.Error(err))
+					}
 				}
 				break
 			}

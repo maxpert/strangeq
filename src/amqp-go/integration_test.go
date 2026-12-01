@@ -90,7 +90,7 @@ func TestQueueOperations(t *testing.T) {
 	// Test queue declare
 	queue, err := channel.QueueDeclare(
 		"test-queue", // name
-		false,        // durable
+		true,         // durable
 		true,         // delete when unused
 		false,        // exclusive
 		false,        // no-wait
@@ -139,7 +139,7 @@ func TestQueueBinding(t *testing.T) {
 	// Declare a queue
 	queue, err := channel.QueueDeclare(
 		"test-bind-queue", // name
-		false,             // durable
+		true,              // durable
 		true,              // delete when unused
 		false,             // exclusive
 		false,             // no-wait

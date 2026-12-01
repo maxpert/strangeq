@@ -120,6 +120,10 @@ func TestExperimentalAckAndClaimPersistsSettlementAndRequeuesRefill(t *testing.T
 		}
 	}
 	require.NoError(t, reader.Cancel(consumer, false))
+	// The cancel leaves the second delivery unacked on the channel (RabbitMQ
+	// 4.4); the channel's close requeues it.
+	waitClusterQueueDepth(t, &nodes[2], queue, 0, 1)
+	require.NoError(t, reader.Close())
 	waitClusterQueueDepth(t, &nodes[2], queue, 1, 0)
 
 	for i := range nodes {

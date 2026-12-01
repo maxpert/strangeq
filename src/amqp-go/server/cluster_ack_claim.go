@@ -39,6 +39,8 @@ func (b *ClusterBroker) ackClaimLimitLocked(delivery clusterDelivery, settled in
 		return 0
 	default:
 	}
+	// Holds never exceed credit, so available >= settled here. The guard keeps
+	// the uint32 conversion from wrapping if that ever stops holding.
 	available := int32(entry.credit.Load()) - entry.session.holds.Load() + int32(settled)
 	if available <= 0 {
 		return 0

@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maxpert/amqp-go/broker"
 	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/internal/cluster"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
@@ -323,6 +322,8 @@ type fanoutScenario struct {
 	setup     func(t *testing.T, r *fanoutRig)
 	// stale lists queues the scenario deletes, leaving their bindings behind.
 	stale []string
+	// nacked: every publish is nacked, and every target but the last stores it.
+	nacked bool
 }
 
 // fullShardReply is the answer of a full shard.
@@ -373,9 +374,12 @@ func TestClusterFanoutMatchesThePerMessagePath(t *testing.T) {
 		{name: "one target is stale and the publish is mandatory", messages: 10, queues: four, mandatory: true, stale: []string{"d-b"}},
 		{name: "every target is stale", messages: 10, queues: four, stale: four},
 		{name: "every target is stale and the publish is mandatory", messages: 10, queues: four, mandatory: true, stale: four},
-		{name: "last target fails", messages: 10, queues: four, setup: func(t *testing.T, r *fanoutRig) {
+		// RabbitMQ nacks a publish a target queue rejects and keeps the
+		// channel open (rabbit_channel.erl handle_queue_actions/2); the other
+		// targets keep their copy.
+		{name: "last target fails", messages: 10, queues: four, nacked: true, setup: func(t *testing.T, r *fanoutRig) {
 			hookOnly(r, "d-d", func(int, []byte) ([]byte, error, bool) {
-				return nil, fmt.Errorf("%w: closing", broker.ErrQueueClosed), true
+				return nil, errFanoutTargetFailed, true
 			})
 		}},
 	}
@@ -413,6 +417,13 @@ func TestClusterFanoutMatchesThePerMessagePath(t *testing.T) {
 			}
 			want, got := run(true), run(false)
 			require.Equal(t, want, got)
+			if sc.nacked {
+				require.Len(t, got.Nacked, sc.messages, "every publish a target failed to store is nacked")
+				require.Empty(t, got.Acked)
+				for _, q := range sc.queues[:len(sc.queues)-1] {
+					require.Len(t, got.Queues[q], sc.messages, "the targets that stored it keep it")
+				}
+			}
 			if sc.mandatory && len(sc.stale) == len(sc.queues) {
 				require.Len(t, got.Returns, sc.messages, "a mandatory publish no target stored is returned")
 			}
@@ -575,3 +586,6 @@ func TestClusterFanoutFence(t *testing.T) {
 		require.EqualValues(t, total, info.Ready, queue)
 	}
 }
+
+// errFanoutTargetFailed is a target's publish failure the fanout rig injects.
+var errFanoutTargetFailed = errors.New("fanout target failed")

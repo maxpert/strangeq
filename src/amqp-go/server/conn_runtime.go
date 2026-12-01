@@ -71,6 +71,18 @@ type connRuntime struct {
 
 	liveGoroutines atomic.Int32 // test observability
 
+	// The delivery fence (fenceDeliveries): fenceFanIn is the running delivery
+	// loop's fan-in (nil when none runs) and fenceWaiters the cancel paths
+	// and close paths waiting for the loop to pass a deliveryFenceMark.
+	// drainWaiters are the basic.cancels waiting for the loop to pass their
+	// own mark, sent through the consumer's forwarder (drainConsumerDeliveries).
+	// The loop touches them only at its start and exit, in its miss branch and
+	// in its idle drain; a delivery never does.
+	fenceMu      sync.Mutex
+	fenceFanIn   chan<- *protocol.Delivery
+	fenceWaiters []chan struct{}
+	drainWaiters map[*protocol.Delivery]chan struct{}
+
 	// leaseCtx bounds a reader's blocking publish-lease Reserve:
 	// leaseCancel is called by writeLocked's error path, by connection
 	// teardown step 3, and by finishConnection, so a dead connection never

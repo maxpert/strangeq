@@ -247,7 +247,7 @@ func TestForwardConsumerMessages_BlocksWhenFlowInactive(t *testing.T) {
 	stop := make(chan struct{})
 
 	msgChan <- &protocol.Delivery{DeliveryTag: 1, ConsumerID: "c1"}
-	go forwardConsumerMessages(ch, msgChan, fanIn, stop)
+	go forwardConsumerMessages(ch, msgChan, nil, fanIn, stop)
 
 	select {
 	case <-fanIn:
@@ -267,7 +267,7 @@ func TestForwardConsumerMessages_ResumesOnFlowWake(t *testing.T) {
 	stop := make(chan struct{})
 
 	msgChan <- &protocol.Delivery{DeliveryTag: 1, ConsumerID: "c1"}
-	go forwardConsumerMessages(ch, msgChan, fanIn, stop)
+	go forwardConsumerMessages(ch, msgChan, nil, fanIn, stop)
 
 	select {
 	case <-fanIn:
@@ -304,7 +304,7 @@ func TestForwardConsumerMessages_UnblocksOnStop(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		forwardConsumerMessages(ch, msgChan, fanIn, stop)
+		forwardConsumerMessages(ch, msgChan, nil, fanIn, stop)
 	}()
 
 	select {

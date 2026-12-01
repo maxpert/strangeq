@@ -296,6 +296,12 @@ func validateOutcome(q *queueState, sess *sessionState, messageCap uint64) error
 			return errors.New("invalid registered consumer credit result in snapshot")
 		}
 		return nil
+	case StopConsuming:
+		if last != (outcome{}) && (errorCodes[last.Code] == nil || last.Attempt != 0 || last.Message != 0 || last.Settled != 0) ||
+			sess.LastKey.Attempt != 0 || last.Code == "" && (sess.Consumer || sess.AutoAssign) {
+			return errors.New("invalid consumer stop result in snapshot")
+		}
+		return nil
 	case PublishMessage, ClaimMessage, AckMessage, RequeueMessage, DropMessage:
 		if last.Settled != 0 {
 			return errors.New("unexpected batch settlement result in snapshot")

@@ -1,7 +1,6 @@
 package server
 
 import (
-	"encoding/binary"
 	"testing"
 	"time"
 
@@ -38,7 +37,7 @@ func assertNoFrame(t *testing.T, frameCh chan *protocol.Frame) {
 // the publish path under test is unchanged.
 func declareRejectPublishQueue(t *testing.T, srv *Server, name string, maxLen int64) {
 	t.Helper()
-	_, err := srv.Broker.DeclareQueue(name, false, false, false, map[string]interface{}{
+	_, err := srv.Broker.DeclareQueue(name, true, false, false, map[string]interface{}{
 		"x-max-length": maxLen,
 		"x-overflow":   "reject-publish",
 	})
@@ -115,7 +114,7 @@ func TestRejectPublishConfirmInterlockNoAckCoversNackedTag(t *testing.T) {
 	ch := protocol.NewChannel(1, conn)
 	conn.Channels.Store(uint16(1), ch)
 	declareRejectPublishQueue(t, srv, "rp-full-q", 1)
-	_, err := srv.Broker.DeclareQueue("rp-open-q", false, false, false, nil)
+	_, err := srv.Broker.DeclareQueue("rp-open-q", true, false, false, nil)
 	require.NoError(t, err)
 	confirmSelectOnChannel(t, srv, conn, frameCh)
 
@@ -153,11 +152,14 @@ func TestRejectPublishConfirmInterlockNoAckCoversNackedTag(t *testing.T) {
 	require.Contains(t, ackTags, uint64(4), "the post-nack accepted publish must be acked at its own tag")
 }
 
-// TestRejectPublishMandatoryNonConfirmSendsReturn checks that on a
-// non-confirm channel a mandatory publish refused by reject-publish is returned
-// to the publisher via basic.return (StrangeQ extension for publisher feedback
-// without confirms).
-func TestRejectPublishMandatoryNonConfirmSendsReturn(t *testing.T) {
+// TestRejectPublishMandatoryNonConfirmSilentlyDrops checks that on a
+// non-confirm channel a mandatory publish refused by reject-publish is dropped
+// with no frame: mandatory covers only messages that route to no queue.
+// RabbitMQ: rabbit_amqqueue_process.erl send_reject_publish(#delivery{confirm =
+// false}, State) -> State; rabbit_channel.erl process_routing_mandatory/5 sends
+// basic.return only for RoutedToQs = []. https://www.rabbitmq.com/docs/maxlength,
+// "Queue Overflow Behaviour": the publisher is informed by basic.nack when confirms are enabled.
+func TestRejectPublishMandatoryNonConfirmSilentlyDrops(t *testing.T) {
 	srv := newTransactionTestServer(t)
 	conn, frameCh := newPipeConnWithFrames(t)
 
@@ -169,19 +171,11 @@ func TestRejectPublishMandatoryNonConfirmSendsReturn(t *testing.T) {
 	require.NoError(t, srv.processCompleteMessage(conn, 1, makePendingMessage("", "rp-mand-q", "keep")))
 	assertNoFrame(t, frameCh)
 
-	// Mandatory publish over the limit -> basic.return (60,50) + header + body.
-	require.NoError(t, srv.processCompleteMessage(conn, 1, mandatoryPending("rp-mand-q", "returned")))
-
-	frame := nextFrame(t, frameCh)
-	require.Equal(t, byte(protocol.FrameMethod), frame.Type)
-	assert.Equal(t, uint16(60), binary.BigEndian.Uint16(frame.Payload[0:2]))
-	assert.Equal(t, uint16(50), binary.BigEndian.Uint16(frame.Payload[2:4]), "reject-publish + mandatory must basic.return")
-
-	frame = nextFrame(t, frameCh)
-	assert.Equal(t, byte(protocol.FrameHeader), frame.Type)
-	frame = nextFrame(t, frameCh)
-	assert.Equal(t, byte(protocol.FrameBody), frame.Type)
-	assert.Equal(t, []byte("returned"), frame.Payload)
+	require.NoError(t, srv.processCompleteMessage(conn, 1, mandatoryPending("rp-mand-q", "refused")))
+	assertNoFrame(t, frameCh)
+	q := srv.Broker.GetQueues()["rp-mand-q"]
+	require.NotNil(t, q)
+	require.EqualValues(t, 1, q.MessageCount.Load(), "the refused message was not stored")
 }
 
 // TestRejectPublishNonConfirmNonMandatorySilentlyDrops verifies the RabbitMQ

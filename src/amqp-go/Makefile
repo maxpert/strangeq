@@ -22,11 +22,11 @@ test:
 
 # 1P-1C, 1KB messages, 30s: baseline latency and throughput
 bench-baseline: build-perftest
-	./perftest -url $(AMQP_URL) -producers 1 -consumers 1 -duration 30s -size 1024
+	./perftest -url $(AMQP_URL) -producers 1 -consumers 1 -duration 30s -size 1024 -persistent=false
 
 # 50P-50C saturation test: peak throughput under load
 bench-throughput: build-perftest
-	./perftest -url $(AMQP_URL) -producers 50 -consumers 50 -duration 60s -size 1024
+	./perftest -url $(AMQP_URL) -producers 50 -consumers 50 -duration 60s -size 1024 -persistent=false
 
 # Durable queue + persistent messages + publisher confirms: durability overhead
 bench-durable: build-perftest
@@ -34,7 +34,7 @@ bench-durable: build-perftest
 
 # 64KB messages: fragmentation and large-message handling overhead
 bench-large: build-perftest
-	./perftest -url $(AMQP_URL) -producers 1 -consumers 1 -duration 30s -size 65536
+	./perftest -url $(AMQP_URL) -producers 1 -consumers 1 -duration 30s -size 65536 -persistent=false
 
 clean:
 	rm -f amqp-server perftest crash_test_tool

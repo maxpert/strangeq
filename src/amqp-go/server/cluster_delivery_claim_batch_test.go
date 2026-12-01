@@ -48,7 +48,7 @@ func TestClusterAutoAckConsumerExitPreservesBufferedDelivery(t *testing.T) {
 		fanIn := make(chan *protocol.Delivery, 2)
 		stop := make(chan struct{})
 		defer close(stop)
-		go forwardConsumerMessages(channel, consumer.Messages, fanIn, stop)
+		go forwardConsumerMessages(channel, consumer.Messages, nil, fanIn, stop)
 		b.startConsumer(consumer.ID)
 		synctest.Wait()
 		require.Len(t, consumer.Messages, 1, "flow control must leave the second delivery buffered")
@@ -117,7 +117,7 @@ func TestRemovedConsumerCountsDiscardedAutoAckDeliveries(t *testing.T) {
 	})
 }
 
-func TestClusterManualConsumerBatchesClaimsAndFencesDeliveryByCredit(t *testing.T) {
+func TestClusterManualConsumerBatchesClaimsUpToPrefetch(t *testing.T) {
 	const queue = "jobs"
 	type claimObservation struct {
 		kind  clusterqueue.QueueCommandKind
@@ -209,40 +209,42 @@ func TestClusterManualConsumerBatchesClaimsAndFencesDeliveryByCredit(t *testing.
 	require.Equal(t, firstClaim.count, info.Unacknowledged)
 	expectNoFrame(t, output, "a claim reply is still needed before delivering")
 
-	qos, err := (&protocol.BasicQosMethod{PrefetchCount: 1}).Serialize()
-	require.NoError(t, err)
-	require.NoError(t, srv.handleBasicQos(conn, ch.ID, qos))
-	class, method, _ = nextMethodFrame(t, output)
-	require.EqualValues(t, 60, class)
-	require.EqualValues(t, 11, method, "basic.qos-ok")
 	allowReply()
 
-	class, method, payload := nextMethodFrame(t, output)
-	require.EqualValues(t, 60, class)
-	require.EqualValues(t, 60, method, "basic.deliver")
-	delivery := &protocol.BasicDeliverMethod{}
-	require.NoError(t, delivery.Deserialize(payload))
-	require.Equal(t, "reader", delivery.ConsumerTag)
-	require.EqualValues(t, protocol.FrameHeader, nextFrame(t, output).Type)
-	body := nextFrame(t, output)
-	require.EqualValues(t, protocol.FrameBody, body.Type)
-	require.Equal(t, "first", string(body.Payload))
-	_, tracked := ch.ResolveWireTag(delivery.DeliveryTag)
-	require.True(t, tracked)
+	for _, want := range bodies[:3] {
+		class, method, payload := nextMethodFrame(t, output)
+		require.EqualValues(t, 60, class)
+		require.EqualValues(t, 60, method, "basic.deliver")
+		delivery := &protocol.BasicDeliverMethod{}
+		require.NoError(t, delivery.Deserialize(payload))
+		require.Equal(t, "reader", delivery.ConsumerTag)
+		require.EqualValues(t, protocol.FrameHeader, nextFrame(t, output).Type)
+		body := nextFrame(t, output)
+		require.EqualValues(t, protocol.FrameBody, body.Type)
+		require.Equal(t, want, string(body.Payload))
+		_, tracked := ch.ResolveWireTag(delivery.DeliveryTag)
+		require.True(t, tracked)
+	}
 
 	cancel, err := (&protocol.BasicCancelMethod{ConsumerTag: "reader"}).Serialize()
 	require.NoError(t, err)
 	require.NoError(t, srv.handleBasicCancel(conn, ch.ID, cancel))
 	class, method, _ = nextMethodFrame(t, output)
 	require.EqualValues(t, 60, class)
-	require.EqualValues(t, protocol.BasicCancelOK, method, "lowered credit permits only one delivery before cancel")
+	require.EqualValues(t, protocol.BasicCancelOK, method, "a prefetch of three permits three deliveries before cancel")
+	// The three deliveries stay unacknowledged on the channel after the cancel
+	// (RabbitMQ 4.4); the channel's teardown requeues them.
+	info, err = b.describe(context.Background(), queue)
+	require.NoError(t, err)
+	require.EqualValues(t, len(bodies)-3, info.Ready)
+	require.EqualValues(t, 3, info.Unacknowledged)
+	b.releaseChannelSessions(ch)
 	info, err = b.describe(context.Background(), queue)
 	require.NoError(t, err)
 	require.EqualValues(t, len(bodies), info.Ready)
 	require.Zero(t, info.Unacknowledged)
 
-	// Cancellation appends the claimed prefix behind ready messages. The
-	// observed prefix is one on the baseline, and three with claim batching.
+	// The release appends the claimed prefix behind ready messages.
 	count := int(firstClaim.count)
 	expected := append(append([]string(nil), bodies[count:]...), bodies[:count]...)
 	t.Cleanup(func() { b.RequeueGetDeliveries("verification") })

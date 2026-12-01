@@ -210,3 +210,25 @@ func TestQueueMachineRevocationRequeuesOnlyLiveAttemptsInOrder(t *testing.T) {
 	require.EqualValues(t, 5, q.Queue.Unacknowledged)
 	require.Zero(t, q.Queue.Ready)
 }
+
+// A declare carrying an incarnation redeclares exactly that queue. If the queue
+// is gone it creates nothing, and if another queue now holds the name it
+// leaves that queue alone; a declare without one creates as before.
+func TestDeclareWithIncarnationOnlyRedeclaresThatQueue(t *testing.T) {
+	m := &Machine{}
+	first := apply(t, m, QueueCommand{Kind: DeclareQueue, Queue: queueName})
+	require.NoError(t, first.Err())
+	old := first.Queue.Incarnation
+	require.NoError(t, apply(t, m, QueueCommand{Kind: DeclareQueue, Queue: queueName, Incarnation: old}).Err(),
+		"the same incarnation redeclares")
+
+	require.NoError(t, apply(t, m, QueueCommand{Kind: DeleteQueue, Queue: queueName, Incarnation: old}).Err())
+	require.ErrorIs(t, apply(t, m, QueueCommand{Kind: DeclareQueue, Queue: queueName, Incarnation: old}).Err(), ErrQueueNotFound)
+	require.ErrorIs(t, apply(t, m, QueueCommand{Kind: DescribeQueue, Queue: queueName}).Err(), ErrQueueNotFound,
+		"a fenced declare of a deleted queue creates nothing")
+
+	second := apply(t, m, QueueCommand{Kind: DeclareQueue, Queue: queueName})
+	require.NoError(t, second.Err())
+	require.NotEqual(t, old, second.Queue.Incarnation)
+	require.ErrorIs(t, apply(t, m, QueueCommand{Kind: DeclareQueue, Queue: queueName, Incarnation: old}).Err(), ErrQueueIncarnation)
+}

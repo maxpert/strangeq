@@ -92,8 +92,6 @@ type UnifiedBroker interface {
 	GetQueues() map[string]*protocol.Queue
 	GetExchanges() map[string]*protocol.Exchange
 	GetConsumers() map[string]*protocol.Consumer
-
-	UpdateConsumerPrefetch(consumerID string, prefetchCount uint16)
 }
 
 // NonBlockingPublisher is an OPTIONAL UnifiedBroker extension:

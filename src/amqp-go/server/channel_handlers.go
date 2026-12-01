@@ -261,11 +261,17 @@ func (s *Server) releaseChannelResources(conn *protocol.Connection, channelID ui
 	// gauge would keep counting a consumer that no longer exists.
 	if len(consumerIDs) > 0 {
 		s.updateConsumersTotal()
+		// A delivery the loop took for these consumers reaches the wire
+		// before the processor reads on: before the client close's close-ok,
+		// and before the peer's close-ok to a server close, after which it
+		// may reopen the channel number (rabbit_channel.erl sends close_ok
+		// after the channel's earlier frames).
+		s.fenceDeliveries(conn)
 	}
 
 	if clustered {
 		distributed.requeueGetChannelDeliveries(conn.ID, channelID)
-		distributed.forgetEndedTags(channel)
+		distributed.releaseChannelSessions(channel)
 	}
 
 	// Clean up transaction state for this channel (conn-scoped:

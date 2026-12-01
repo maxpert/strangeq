@@ -83,7 +83,11 @@ func TestClusterBroker_ExclusiveQueueAnd405Mapping(t *testing.T) {
 	require.Empty(t, b.GetQueuesOwnedByConnection("conn-1"))
 }
 
-func TestClusterBroker_ExclusiveConsumer405Mapping(t *testing.T) {
+// A consume that conflicts with an exclusive consumer is 403 ACCESS_REFUSED
+// "in exclusive use", not 405: rabbit_classic_queue.erl consume/3 maps
+// exclusive_consume_unavailable to access_refused. 405 belongs to exclusive
+// queues (TestClusterBroker_ExclusiveQueueAnd405Mapping).
+func TestClusterBroker_ExclusiveConsumer403Mapping(t *testing.T) {
 	state := &localClusterMachine{}
 	b := NewClusterBroker(state)
 
@@ -93,17 +97,17 @@ func TestClusterBroker_ExclusiveConsumer405Mapping(t *testing.T) {
 	c1 := testConsumerForConn("conn-1", "shared-q", true)
 	require.NoError(t, b.registerConsumer("shared-q", c1.ID, c1))
 
-	// Both non-exclusive and exclusive second consumers fail with 405 RESOURCE_LOCKED.
+	// Both non-exclusive and exclusive second consumers fail with 403 ACCESS_REFUSED.
 	c2 := testConsumerForConn("conn-2", "shared-q", false)
 	err = b.registerConsumer("shared-q", c2.ID, c2)
-	require.ErrorIs(t, err, broker.ErrQueueLocked)
-	code, _, ok := brokerErrorReply(err)
+	code, text, ok := brokerErrorReply(err)
 	require.True(t, ok)
-	require.Equal(t, uint16(amqperrors.ResourceLocked), code)
+	require.Equal(t, uint16(amqperrors.AccessRefused), code)
+	require.Equal(t, "ACCESS_REFUSED - queue 'shared-q' in vhost '/' in exclusive use", text)
 
 	c3 := testConsumerForConn("conn-3", "shared-q", true)
 	err = b.registerConsumer("shared-q", c3.ID, c3)
-	require.ErrorIs(t, err, broker.ErrQueueLocked)
+	require.ErrorContains(t, err, "queue 'shared-q' in vhost '/' in exclusive use")
 
 	// Releasing c1 unlocks the queue for c2.
 	require.NoError(t, b.UnregisterConsumer(c1.ID))
@@ -115,7 +119,7 @@ func TestClusterBroker_AutoDeleteQueueLifecycle(t *testing.T) {
 	state := &localClusterMachine{}
 	b := NewClusterBroker(state)
 
-	q, _, _, err := b.DeclareQueueWithCounts("ad-q", false, true, false, nil)
+	q, _, _, err := b.DeclareQueueWithCounts("ad-q", true, true, false, nil)
 	require.NoError(t, err)
 	require.True(t, q.AutoDelete)
 

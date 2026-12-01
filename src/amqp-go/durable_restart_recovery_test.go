@@ -391,67 +391,22 @@ func TestDurableRestart_FullScaleAtShippedDefaults(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 // TestDurableRestart_AcknowledgedMessagesAreNotRedelivered pins that a durable
-// queue which was fully consumed and acknowledged before a restart is empty
-// after it.
+// queue which was fully consumed and acknowledged before a clean restart is
+// empty after it.
 //
-// A durable queue that comes back holding messages removed from it before the
-// restart is a correctness problem, not a throughput one. AMQP 0-9-1 is
-// at-least-once, and redelivery after a crash is explicitly modelled (the
-// redelivered flag exists for it). What at-least-once covers is the window
-// between a delivery and the durable recording of its acknowledgement. This
-// broker has no such window: the WAL ackBitmap and the segment ackBitmap are
-// not persisted and not rebuilt at boot, so acknowledgement does not survive
-// a restart, and "at least once" degenerates into "again in full after every
-// restart" for as long as the records are still on disk. A durable queue is required to survive a restart
-// (queue.declare durable=true), and a queue that comes back with removed
-// messages has been reverted, not preserved: basic.get answers get-ok where the
-// same call answered get-empty one restart earlier. That is protocol-observable
-// state moving backwards, which no consumer can dedupe against because
-// nothing about the replay is bounded.
+// AMQP 0-9-1 is at-least-once: redelivery covers the window between a delivery
+// and the durable recording of its acknowledgement, and nothing more. A durable
+// queue that comes back holding messages acknowledged before the restart has
+// been reverted, not preserved: basic.get answers get-ok where the same call
+// answered get-empty one restart earlier. RabbitMQ classic queues record each
+// acknowledgement in the queue index, so an acknowledged message does not come
+// back (https://www.rabbitmq.com/docs/persistence-conf, "Queue Index").
 //
-// The assertion is written at the AMQP level (the queue is empty) rather than
-// at the storage level (RecoverFromWAL returns nothing) deliberately: it is
-// the contract, and it leaves the implementation free to satisfy it by
-// persisting ack state, by applying already-persisted consumer offset
-// checkpoints at boot, or by compaction.
-//
-// storage/wal_recovery_test.go's TestWALRecovery_BasicRecovery currently
-// asserts the opposite at the storage layer ("Should recover all messages (ACKs
-// not persisted)"). The two are compatible only if ack durability is recorded
-// above RecoverFromWAL.
-//
-// The test is skipped: acknowledgements are not persisted yet, so it fails by
-// design. Its assertion states the intended contract and must not be weakened.
-// Delete the t.Skip, and nothing else, to reproduce.
-//
-// Current behavior: acknowledgement state is held in memory only. The WAL's
-// ackBitmap and the segment ackBitmap are not written to disk, so after a
-// restart an acknowledged record is delivered again if it is still physically
-// present. Only records whose WAL file was already reclaimed or compacted away
-// (storage/wal_compaction.go) stay gone. A durable queue that was fully
-// consumed and acknowledged, with its records still on disk, comes back full.
-//
-// Today the run reports (go test -race -count=1):
-//
-//	RESULT: 200 acked-before-restart messages redelivered after restart
-//	        (sentinel delivered=true)
-//	--- FAIL: TestDurableRestart_AcknowledgedMessagesAreNotRedelivered
-//
-// The sentinel arriving is what distinguishes this from a dead fixture: the
-// consume path is live and all 200 settled messages really did come back.
-//
-// A fix has to attribute each ack to the record it cancels rather than to a
-// delivery-tag value, because tags are re-minted by design. A tag-keyed durable
-// ack snapshot is unsafe: it can destroy confirmed durable messages.
+// The assertion is at the AMQP level (the queue is empty), which leaves the
+// storage free to meet it however it records acknowledgements. A message
+// published after the restart is the liveness sentinel: its delivery proves the
+// consume path works, so the absence of the acknowledged ones means something.
 func TestDurableRestart_AcknowledgedMessagesAreNotRedelivered(t *testing.T) {
-	t.Skip("not supported yet: acknowledgements are not persisted, so a drained durable " +
-		"queue whose records are still on disk comes back full after a restart. This test is the " +
-		"reproduction and fails until that is implemented (200/200 settled messages were " +
-		"redelivered, with the sentinel delivered, so the fixture itself is live). Delete this " +
-		"t.Skip (and nothing else) to reproduce. Do not soften the assertion below: it is the " +
-		"contract. Persisting a set of acked delivery tags is not enough, because tags are " +
-		"re-minted; an ack has to be attributed to the record it cancels.")
-
 	b := newRestartableBroker(t, nil) // shipped defaults; no knob is involved
 	const (
 		queue = "restart.acked.redelivery"
@@ -499,4 +454,116 @@ func TestDurableRestart_AcknowledgedMessagesAreNotRedelivered(t *testing.T) {
 		"DUPLICATE DELIVERY: %d messages that were delivered AND acknowledged before the "+
 			"restart were delivered again after it; the queue was empty before the restart and "+
 			"is not empty after it", len(replayed))
+}
+
+// ---------------------------------------------------------------------------
+// transient queues do not survive a restart
+// ---------------------------------------------------------------------------
+
+// TestRestart_TransientQueuesAreDeleted pins that a non-durable queue, its
+// messages and its bindings are gone after a restart, while a durable queue
+// keeps its persistent message. RabbitMQ deletes a node's transient classic
+// queues, with their bindings, when its metadata store starts
+// (rabbit_khepri.erl init/1 -> rabbit_amqqueue:delete_transient_queues_on_node/1,
+// whose filter keeps only durable classic queues; notify_queue_binding_deletions/1).
+// https://www.rabbitmq.com/docs/queues#durability: "Transient queues will be
+// deleted on node boot."
+func TestRestart_TransientQueuesAreDeleted(t *testing.T) {
+	b := newRestartableBroker(t, func(c *config.AMQPConfig) {
+		c.DeprecatedFeatures.Permit.TransientNonexclQueues = true
+	})
+	conn, err := amqp.Dial(b.uri)
+	require.NoError(t, err)
+	ch, err := conn.Channel()
+	require.NoError(t, err)
+	require.NoError(t, ch.ExchangeDeclare("restart.ex", "direct", true, false, false, false, nil))
+	_, err = ch.QueueDeclare("restart.transient", false, false, false, false, nil)
+	require.NoError(t, err)
+	require.NoError(t, ch.QueueBind("restart.transient", "k", "restart.ex", false, nil))
+	_, err = ch.QueueDeclare("restart.durable", true, false, false, false, nil)
+	require.NoError(t, err)
+	for _, q := range []string{"restart.transient", "restart.durable"} {
+		require.NoError(t, ch.Publish("", q, false, false, amqp.Publishing{DeliveryMode: amqp.Persistent, Body: []byte(q)}))
+	}
+	require.Eventually(t, func() bool {
+		q, err := ch.QueueDeclarePassive("restart.transient", false, false, false, false, nil)
+		return err == nil && q.Messages == 1
+	}, 5*time.Second, 10*time.Millisecond, "the transient queue holds its message before the restart")
+	// An exclusive queue whose connection is still open when the broker stops.
+	owner, err := amqp.Dial(b.uri)
+	require.NoError(t, err)
+	ownerCh, err := owner.Channel()
+	require.NoError(t, err)
+	_, err = ownerCh.QueueDeclare("restart.exclusive", true, false, true, false, nil)
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
+
+	b.restart()
+
+	conn, err = amqp.Dial(b.uri)
+	require.NoError(t, err)
+	defer conn.Close()
+	ch, err = conn.Channel()
+	require.NoError(t, err)
+	_, err = ch.QueueDeclarePassive("restart.exclusive", true, false, false, false, nil)
+	var exclusiveErr *amqp.Error
+	require.ErrorAs(t, err, &exclusiveErr, "the exclusive queue is gone after the restart")
+	require.Equal(t, 404, exclusiveErr.Code, "passive declare of the exclusive queue: %v", err)
+	ch, err = conn.Channel()
+	require.NoError(t, err)
+	q, err := ch.QueueDeclarePassive("restart.durable", true, false, false, false, nil)
+	require.NoError(t, err, "the durable queue survives")
+	require.Equal(t, 1, q.Messages, "the durable queue keeps its persistent message")
+
+	_, err = ch.QueueDeclarePassive("restart.transient", false, false, false, false, nil)
+	var amqpErr *amqp.Error
+	require.ErrorAs(t, err, &amqpErr, "the transient queue is gone after the restart")
+	require.Equal(t, 404, amqpErr.Code, "passive declare of the transient queue: %v", err)
+
+	// Declaring it again makes a new, empty queue with no bindings.
+	ch, err = conn.Channel()
+	require.NoError(t, err)
+	q, err = ch.QueueDeclare("restart.transient", false, false, false, false, nil)
+	require.NoError(t, err)
+	require.Zero(t, q.Messages, "the persistent message went with the transient queue")
+	returns := ch.NotifyReturn(make(chan amqp.Return, 1))
+	require.NoError(t, ch.Publish("restart.ex", "k", true, false, amqp.Publishing{Body: []byte("after")}))
+	select {
+	case r := <-returns:
+		require.Equal(t, "after", string(r.Body))
+	case <-time.After(5 * time.Second):
+		t.Fatal("a mandatory publish to the old binding key routed: the binding outlived the transient queue")
+	}
+}
+
+// RabbitMQ 4.4 keeps a non-durable exchange, and its bindings to durable
+// queues, across a node restart: the metadata store holds every exchange, and
+// only transient queues are deleted at boot. Live pf3 on rabbitmq:4.4.0: an
+// exchange declared with durable=false answers 200 after `docker restart`.
+func TestRestart_TransientExchangesAreKept(t *testing.T) {
+	b := newRestartableBroker(t, nil)
+	conn, err := amqp.Dial(b.uri)
+	require.NoError(t, err)
+	ch, err := conn.Channel()
+	require.NoError(t, err)
+	require.NoError(t, ch.ExchangeDeclare("restart.transient.ex", "direct", false, false, false, false, nil))
+	_, err = ch.QueueDeclare("restart.bound", true, false, false, false, nil)
+	require.NoError(t, err)
+	require.NoError(t, ch.QueueBind("restart.bound", "k", "restart.transient.ex", false, nil))
+	require.NoError(t, conn.Close())
+
+	b.restart()
+
+	conn, err = amqp.Dial(b.uri)
+	require.NoError(t, err)
+	defer conn.Close()
+	ch, err = conn.Channel()
+	require.NoError(t, err)
+	require.NoError(t, ch.ExchangeDeclarePassive("restart.transient.ex", "direct", false, false, false, false, nil),
+		"the non-durable exchange survives the restart")
+	require.NoError(t, ch.Publish("restart.transient.ex", "k", false, false, amqp.Publishing{Body: []byte("after")}))
+	require.Eventually(t, func() bool {
+		q, err := ch.QueueDeclarePassive("restart.bound", true, false, false, false, nil)
+		return err == nil && q.Messages == 1
+	}, 5*time.Second, 10*time.Millisecond, "its binding to the durable queue routes")
 }

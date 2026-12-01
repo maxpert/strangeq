@@ -53,6 +53,9 @@ type apiError struct {
 	allow string
 	// headers are extra response headers to set before the body.
 	headers map[string]string
+	// term, when set, is the reason as RabbitMQ prints an Erlang tuple
+	// {A, B}: a JSON array of its elements, e.g. ["not_string","expiration"].
+	term []string
 }
 
 func (e *apiError) Error() string { return e.token + ": " + e.reason }
@@ -96,6 +99,11 @@ func errNotFoundMsg(reason string) *apiError {
 }
 func errBad(reason string) *apiError {
 	return newAPIError(http.StatusBadRequest, errBadRequest, reason)
+}
+
+// errBadTerm is a 400 whose reason is an Erlang tuple, rendered as an array.
+func errBadTerm(term ...string) *apiError {
+	return &apiError{status: http.StatusBadRequest, token: errBadRequest, reason: strings.Join(term, " "), term: term}
 }
 func errNotImpl(reason string) *apiError {
 	return newAPIError(http.StatusNotImplemented, errNotImplemented, reason)

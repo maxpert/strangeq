@@ -9,6 +9,7 @@ import (
 	"math"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -55,12 +56,15 @@ type ClusterBroker struct {
 	exclusiveQueues     map[string]map[string]clusterqueue.QueueID // connID -> exclusive queue name -> incarnation declared on this gateway
 	ended               map[uint64]endedDelivery                   // broker tag to its record, for deliveries whose consumer session has ended; mu protects it and endedByChannel
 	endedByChannel      map[*protocol.Channel]map[uint64]struct{}  // the same tags by owning channel, so teardown forgets only that channel's
+	stopped             map[*protocol.Channel][]*clusterSession    // sessions of cancelled manual-ack consumers, by the channel that still holds their deliveries
 	nextTag             atomic.Uint64
 	opens               queueLocks
 	cancelConsumers     func([]string)
 	capacity            clusterCapacityGate
 	depth               clusterDepthTracker
 	deadLetterRefMoves  atomic.Uint64
+	// permitTransientNonexclQueues is deprecated_features.permit.transient_nonexcl_queues.
+	permitTransientNonexclQueues bool
 	// windowBytes is the wire bytes of every connection's issued, unsettled
 	// publish window batches.
 	windowBytes atomic.Int64
@@ -154,6 +158,10 @@ func NewClusterBroker(cluster ClusterSubmitter) *ClusterBroker {
 
 func (b *ClusterBroker) setMaxQueues(maxQueues int) { b.maxQueues = maxQueues }
 
+func (b *ClusterBroker) setPermitTransientNonexclQueues(permit bool) {
+	b.permitTransientNonexclQueues = permit
+}
+
 func (b *ClusterBroker) publishRecord(header, body []byte) clusterqueue.PublishRecord {
 	if b.compressBodies {
 		var packed []byte
@@ -172,17 +180,15 @@ func (b *ClusterBroker) publishRecord(header, body []byte) clusterqueue.PublishR
 	return clusterqueue.PublishRecord{Prefix: header, Body: body}
 }
 
-func (b *ClusterBroker) publishRecordWithTTL(header, body []byte, expiration string, now time.Time) clusterqueue.PublishRecord {
+func (b *ClusterBroker) publishRecordWithTTL(header, body []byte, message *protocol.Message, now time.Time) clusterqueue.PublishRecord {
 	record := b.publishRecord(header, body)
 	record.NowUnixNS = now.UnixNano()
-	if expiration != "" {
-		if expMS, err := strconv.ParseInt(expiration, 10, 64); err == nil && expMS >= 0 {
-			nowMS := now.UnixMilli()
-			if expMS > math.MaxInt64-nowMS {
-				record.ExpiresAtUnixMS = math.MaxInt64
-			} else {
-				record.ExpiresAtUnixMS = nowMS + expMS
-			}
+	if expMS, ok := message.ExpirationMillis(); ok {
+		nowMS := now.UnixMilli()
+		if expMS > math.MaxInt64-nowMS {
+			record.ExpiresAtUnixMS = math.MaxInt64
+		} else {
+			record.ExpiresAtUnixMS = nowMS + expMS
 		}
 	}
 	return record
@@ -317,6 +323,18 @@ func clusterQueueLocked(name string) error {
 	}
 }
 
+// errQueueInExclusiveUse marks a consume refused because it conflicts with an
+// exclusive consumer: RabbitMQ's 403 (rabbit_classic_queue consume/3 maps
+// exclusive_consume_unavailable to access_refused "~ts in exclusive use").
+var errQueueInExclusiveUse = errors.New("queue in exclusive use")
+
+func clusterQueueInExclusiveUse(name string) error {
+	return &broker.SemanticError{
+		Msg:       fmt.Sprintf("queue '%s' in vhost '/' in exclusive use", name),
+		Sentinels: []error{errQueueInExclusiveUse},
+	}
+}
+
 func clusterQueueLimitReached(limit int) error {
 	return &broker.SemanticError{
 		Msg:       fmt.Sprintf("queue limit in cluster (%d) is reached", limit),
@@ -392,28 +410,19 @@ func clusterQueueDeclarationMismatch(name string, requested, current clusterqueu
 	}
 	currentArgs, err := decodeClusterArguments(current.Arguments)
 	if err == nil {
-		keys := make([]string, 0, len(requestedArgs)+len(currentArgs))
-		seen := make(map[string]struct{}, len(requestedArgs)+len(currentArgs))
-		for key := range requestedArgs {
-			seen[key] = struct{}{}
-			keys = append(keys, key)
-		}
-		for key := range currentArgs {
-			if _, ok := seen[key]; !ok {
-				keys = append(keys, key)
-			}
-		}
-		slices.Sort(keys)
-		for _, key := range keys {
+		currentArgs = withDefaultQueueType(currentArgs)
+		if key, differs := inequivalentQueueArgument(requestedArgs, currentArgs); differs {
 			received, receivedOK := requestedArgs[key]
 			stored, storedOK := currentArgs[key]
-			if receivedOK == storedOK && protocol.FieldTablesEqual(
-				map[string]interface{}{key: received}, map[string]interface{}{key: stored}) {
-				continue
+			// rabbit_misc.erl assert_args_equivalence1/4 prints a value present on
+			// both sides bare, and a one-sided one with its type (val/1).
+			describe := clusterArgumentDescription
+			if receivedOK && storedOK {
+				describe = func(value interface{}, _ bool) string { return "'" + erlangValue(value) + "'" }
 			}
 			return &broker.SemanticError{
 				Msg: fmt.Sprintf("inequivalent arg '%s' for queue '%s' in vhost '/': received %s but current is %s",
-					key, name, clusterArgumentDescription(received, receivedOK), clusterArgumentDescription(stored, storedOK)),
+					key, name, describe(received, receivedOK), describe(stored, storedOK)),
 				Sentinels: []error{broker.ErrInequivalentArgs},
 			}
 		}
@@ -428,7 +437,52 @@ func clusterArgumentDescription(value interface{}, present bool) string {
 	if !present {
 		return "none"
 	}
-	return fmt.Sprintf("the value '%v' of type '%s'", value, clusterArgumentType(value))
+	return fmt.Sprintf("the value '%s' of type '%s'", erlangValue(value), clusterArgumentType(value))
+}
+
+// erlangValue prints an argument value as RabbitMQ does: a binary as text,
+// anything else as ~tp prints the decoded AMQP value.
+func erlangValue(value interface{}) string {
+	switch v := value.(type) {
+	case string:
+		return v
+	case []byte:
+		return string(v)
+	case float32:
+		return erlangFloat(float64(v))
+	case float64:
+		return erlangFloat(v)
+	case time.Time:
+		return strconv.FormatInt(v.Unix(), 10)
+	case protocol.Decimal:
+		return fmt.Sprintf("{%d,%d}", v.Scale, v.Value)
+	case nil:
+		return "undefined"
+	default:
+		return fmt.Sprint(v)
+	}
+}
+
+// erlangFloat prints f as Erlang's ~p does (io_lib_format fwrite_g/1): the
+// shortest round-trip digits, in plain or exponent form, whichever is shorter,
+// with plain on a tie; both forms keep a digit after the point ("100.0",
+// "1.0e3").
+func erlangFloat(f float64) string {
+	plain := strconv.FormatFloat(f, 'f', -1, 64)
+	if !strings.Contains(plain, ".") {
+		plain += ".0"
+	}
+	exp := strconv.FormatFloat(f, 'e', -1, 64) // e.g. 1e+03, 1.5e-04
+	mantissa, power, _ := strings.Cut(exp, "e")
+	if !strings.Contains(mantissa, ".") {
+		mantissa += ".0"
+	}
+	n, _ := strconv.Atoi(power)
+	exp = mantissa + "e" + strconv.Itoa(n)
+	if len(exp) < len(plain) {
+		return exp
+	}
+	return plain
 }
 
 func clusterArgumentType(value interface{}) string {
@@ -462,7 +516,202 @@ func clusterArgumentType(value interface{}) string {
 
 func clusterQueueArgumentsEquivalent(requested map[string]interface{}, current clusterqueue.QueueSpec) bool {
 	currentArgs, err := decodeClusterArguments(current.Arguments)
-	return err == nil && protocol.FieldTablesEqual(requested, currentArgs)
+	if err != nil {
+		return false
+	}
+	_, differs := inequivalentQueueArgument(requested, withDefaultQueueType(currentArgs))
+	return !differs
+}
+
+// queueTypeArguments are each queue type's queue_arguments in RabbitMQ 4.4,
+// in RabbitMQ's order (capabilities/0 of rabbit_classic_queue,
+// rabbit_quorum_queue and rabbit_stream_queue). They are the arguments that
+// take part in redeclare equivalence (rabbit_amqqueue.erl
+// assert_args_equivalence/2), and a new queue of one type is refused an
+// argument only another type defines (check_declare_arguments/3).
+var queueTypeArguments = map[string][]string{
+	"classic": {
+		"x-expires", "x-message-ttl", "x-dead-letter-exchange", "x-dead-letter-routing-key",
+		"x-max-length", "x-max-length-bytes", "x-max-priority", "x-overflow", "x-queue-mode",
+		"x-queue-version", "x-single-active-consumer", "x-queue-type", "x-queue-master-locator",
+		"x-queue-leader-locator",
+	},
+	"quorum": {
+		"x-dead-letter-exchange", "x-dead-letter-routing-key", "x-dead-letter-strategy", "x-expires",
+		"x-max-length", "x-max-length-bytes", "x-max-in-memory-length", "x-max-in-memory-bytes",
+		"x-overflow", "x-single-active-consumer", "x-queue-type", "x-quorum-initial-group-size",
+		"x-member-placement-tag", "x-delivery-limit", "x-message-ttl", "x-queue-leader-locator",
+		"x-consumer-disconnected-timeout", "x-consumer-timeout", "x-delayed-retry-type",
+		"x-delayed-retry-min", "x-delayed-retry-max",
+	},
+	"stream": {
+		"x-max-length-bytes", "x-queue-type", "x-max-age", "x-stream-max-segment-size-bytes",
+		"x-stream-filter-size-bytes", "x-stream-initial-offset", "x-initial-cluster-size",
+		"x-queue-leader-locator",
+	},
+}
+
+// queueTypeOf is the queue type an argument table names: an absent or empty
+// x-queue-type is the default, classic (rabbit_amqqueue.erl
+// maybe_inject_default_queue_type_shortcut_into_args/2). A type RabbitMQ does
+// not register is "" (queueTypeError refuses it on a new queue) and keeps the
+// classic equivalence list.
+func queueTypeOf(args map[string]interface{}) string {
+	value, ok := args["x-queue-type"]
+	if !ok {
+		return "classic"
+	}
+	switch name, _ := value.(string); name {
+	case "", "undefined", "classic":
+		return "classic"
+	case "quorum", "stream":
+		return name
+	}
+	return ""
+}
+
+// withDefaultQueueType returns args with x-queue-type set to the default,
+// classic, when absent: RabbitMQ adds it to every declare before the
+// equivalence check and stores it with the queue (rabbit_amqqueue.erl
+// augment_declare_args/5). A present value, even "", is kept.
+func withDefaultQueueType(args map[string]interface{}) map[string]interface{} {
+	if _, ok := args["x-queue-type"]; ok {
+		return args
+	}
+	augmented := make(map[string]interface{}, len(args)+1)
+	maps.Copy(augmented, args)
+	augmented["x-queue-type"] = "classic"
+	return augmented
+}
+
+// queueTypeError refuses an x-queue-type RabbitMQ does not register, as
+// rabbit_amqqueue.erl check_queue_type/2 does for a new queue: 406 "invalid
+// arg 'x-queue-type' for queue ...: " with the reason printed by ~p.
+func queueTypeError(name string, args map[string]interface{}) error {
+	value, ok := args["x-queue-type"]
+	if !ok {
+		return nil
+	}
+	var reason string
+	if typeName, isString := value.(string); isString {
+		if queueTypeOf(args) != "" {
+			return nil
+		}
+		reason = strconv.Quote("unsupported queue type '" + typeName + "'")
+	} else {
+		reason = "{unacceptable_type," + clusterArgumentType(value) + "}"
+	}
+	return &broker.SemanticError{
+		Msg:       fmt.Sprintf("invalid arg 'x-queue-type' for queue '%s' in vhost '%s': %s", name, broker.DefaultVHost, reason),
+		Sentinels: []error{broker.ErrInvalidQueueArgument},
+	}
+}
+
+// quorumQueuePropertyError refuses the flags a quorum queue does not take, in
+// the order rabbit_quorum_queue.erl declare/2 checks them: auto-delete,
+// exclusive, then non-durable (rabbit_queue_type_util.erl).
+func quorumQueuePropertyError(name string, spec clusterqueue.QueueSpec) error {
+	var property string
+	switch {
+	case spec.AutoDelete:
+		property = "auto-delete"
+	case spec.Exclusive:
+		property = "exclusive-owner"
+	case !spec.Durable:
+		property = "non-durable"
+	default:
+		return nil
+	}
+	return &broker.SemanticError{
+		Msg:       fmt.Sprintf("invalid property '%s' for queue '%s' in vhost '%s'", property, name, broker.DefaultVHost),
+		Sentinels: []error{broker.ErrInvalidQueueProperty},
+	}
+}
+
+// serverNamedQueueTypeError refuses a server-named declare whose x-queue-type
+// cannot be server-named: RabbitMQ looks the type up first, so an unknown one
+// is "unknown queue type", and a quorum queue is never server-named
+// (rabbit_channel.erl queue.declare, rabbit_amqqueue.erl
+// is_server_named_allowed/1, rabbit_queue_type.erl discover/1).
+func serverNamedQueueTypeError(args map[string]interface{}) error {
+	typeName, ok := args["x-queue-type"].(string)
+	if !ok {
+		return nil
+	}
+	var msg string
+	switch queueTypeOf(args) {
+	case "quorum":
+		msg = "Cannot declare a server-named queue for type rabbit_quorum_queue"
+	case "":
+		msg = "unknown queue type '" + typeName + "'"
+	default:
+		return nil
+	}
+	return &broker.SemanticError{Msg: msg, Sentinels: []error{broker.ErrInvalidQueueArgument}}
+}
+
+// newQueueArgumentsError checks the arguments of a queue a declare creates, in
+// the order rabbit_amqqueue.erl check_declare_arguments/3 does: x-queue-type,
+// then the values of the queue type's own arguments, then, in order (sorted
+// when order is nil), the first argument only another queue type defines
+// (check_arguments_key/4). It returns the policy the type's own
+// arguments resolve to.
+func newQueueArgumentsError(name string, args map[string]interface{}, order []string) (*broker.QueuePolicy, error) {
+	if err := queueTypeError(name, args); err != nil {
+		return nil, err
+	}
+	queueType := queueTypeOf(args)
+	own := maps.Clone(args)
+	maps.DeleteFunc(own, func(k string, _ interface{}) bool { return !slices.Contains(queueTypeArguments[queueType], k) })
+	policy, err := broker.ResolveQueuePolicy(own)
+	if err != nil {
+		return nil, err
+	}
+	if order == nil {
+		order = slices.Sorted(maps.Keys(args))
+	}
+	for _, key := range order {
+		if _, present := args[key]; !present || slices.Contains(queueTypeArguments[queueType], key) {
+			continue
+		}
+		for _, other := range []string{"classic", "quorum", "stream"} {
+			if slices.Contains(queueTypeArguments[other], key) {
+				return nil, &broker.SemanticError{
+					Msg: fmt.Sprintf("invalid arg '%s' for queue '%s' in vhost '%s' of queue type rabbit_%s_queue",
+						key, name, broker.DefaultVHost, queueType),
+					Sentinels: []error{broker.ErrInvalidQueueArgument},
+				}
+			}
+		}
+	}
+	return policy, nil
+}
+
+// inequivalentQueueArgument returns the first argument of the stored queue's
+// type whose requested and stored values differ. Values compare as Erlang
+// terms do (rabbit_misc assert_args_equivalence1/4): integer widths, binary
+// and long strings, and timestamps and integers are equal when their values
+// are; a float never equals an integer. Both tables carry x-queue-type
+// (withDefaultQueueType), so a queue stored without one compares as classic.
+func inequivalentQueueArgument(requested, stored map[string]interface{}) (string, bool) {
+	keys := queueTypeArguments[queueTypeOf(stored)]
+	if keys == nil {
+		keys = queueTypeArguments["classic"]
+	}
+	for _, key := range keys {
+		received, receivedOK := requested[key]
+		current, currentOK := stored[key]
+		if receivedOK && currentOK {
+			if protocol.FieldTablesEqual(map[string]interface{}{key: received}, map[string]interface{}{key: current}) {
+				continue
+			}
+			return key, true
+		}
+		if receivedOK != currentOK {
+			return key, true
+		}
+	}
+	return "", false
 }
 
 func (b *ClusterBroker) DeclareQueue(name string, durable, autoDelete, exclusive bool, args map[string]interface{}) (*protocol.Queue, error) {
@@ -475,28 +724,108 @@ func (b *ClusterBroker) DeclareQueueWithCounts(name string, durable, autoDelete,
 }
 
 func (b *ClusterBroker) DeclareQueueWithOwner(name string, durable, autoDelete, exclusive bool, args map[string]interface{}, owner string) (*protocol.Queue, uint32, uint32, error) {
+	return b.declareQueue(name, durable, autoDelete, exclusive, args, nil, owner)
+}
+
+// declareQueue declares a queue as RabbitMQ's queue.declare does
+// (rabbit_channel.erl): the arguments get the default x-queue-type
+// (augment_declare_args/5); an existing queue is checked for equivalence only;
+// a queue the declare creates has its arguments checked
+// (check_declare_arguments/3), then the transient_nonexcl_queues refusal and
+// the queue limit apply. argOrder is the arguments' wire order, nil when the
+// caller has none.
+//
+// The redeclare of an existing queue is fenced to the incarnation it was
+// checked against, so a queue deleted or replaced in between is looked up
+// again rather than created without the creation checks.
+func (b *ClusterBroker) declareQueue(name string, durable, autoDelete, exclusive bool, args map[string]interface{}, argOrder []string, owner string) (*protocol.Queue, uint32, uint32, error) {
 	if b.maxQueues > 0 {
 		b.declareMu.Lock()
 		defer b.declareMu.Unlock()
 	}
-	policy, err := broker.ResolveQueuePolicy(args)
-	if err != nil {
-		return nil, 0, 0, err
+	// Injecting the default type leaves RabbitMQ's argument table sorted, so a
+	// request without x-queue-type has its other-type argument refused in
+	// sorted order, and one with it in wire order (live pf3 A20/A21, B02-B07).
+	if _, typed := args["x-queue-type"]; !typed {
+		argOrder = nil
 	}
-	deadLetter, err := b.clusterDeadLetterPolicy(policy, durable)
-	if err != nil {
-		return nil, 0, 0, err
+	args = withDefaultQueueType(args)
+	requested := clusterqueue.QueueSpec{Durable: durable, AutoDelete: autoDelete, Exclusive: exclusive}
+	const lookups = 3
+	for range lookups {
+		ctx, cancel := clusterContext()
+		current, err := b.describeAs(ctx, name, owner)
+		cancel()
+		var reply clusterqueue.QueueResponse
+		switch {
+		case err == nil:
+			if !sameQueueFlags(requested, current.QueueSpec) || !clusterQueueArgumentsEquivalent(args, current.QueueSpec) {
+				return nil, 0, 0, clusterQueueDeclarationMismatch(name, requested, current.QueueSpec, args)
+			}
+			reply, err = b.submitDeclare(name, owner, current.Incarnation, current.QueueSpec)
+		case errors.Is(err, clusterqueue.ErrQueueNotFound):
+			var spec clusterqueue.QueueSpec
+			if spec, err = b.newQueueSpec(name, requested, args, argOrder); err != nil {
+				return nil, 0, 0, err
+			}
+			reply, err = b.submitDeclare(name, owner, 0, spec)
+		default:
+			return nil, 0, 0, clusterQueueError(name, err)
+		}
+		switch {
+		case err == nil:
+			queue, err := queueFromClusterInfo(reply.Queue)
+			if err == nil && exclusive && owner != "" {
+				queue.OwnerConnID = owner
+				b.recordExclusiveQueue(owner, name, reply.Queue.Incarnation)
+			}
+			return queue, clusterCount(reply.Queue.Ready), clusterCount(reply.Queue.Consumers), err
+		case errors.Is(err, clusterqueue.ErrQueueNotFound), errors.Is(err, clusterqueue.ErrQueueIncarnation),
+			errors.Is(err, clusterqueue.ErrQueueMismatch):
+			// Deleted, replaced or created concurrently: look again.
+		default:
+			return nil, 0, 0, clusterQueueError(name, err)
+		}
 	}
-	encoded, err := protocol.EncodeCanonicalFieldTable(args)
+	return nil, 0, 0, clusterQueueError(name, fmt.Errorf("queue changed during %d declare attempts", lookups))
+}
+
+// sameQueueFlags reports whether a redeclare's durable, auto-delete and
+// exclusive flags match the stored queue's.
+func sameQueueFlags(requested, current clusterqueue.QueueSpec) bool {
+	return requested.Durable == current.Durable && requested.AutoDelete == current.AutoDelete &&
+		requested.Exclusive == current.Exclusive
+}
+
+// newQueueSpec runs the checks RabbitMQ applies only when a declare creates a
+// queue, in its order, and builds the queue's spec.
+func (b *ClusterBroker) newQueueSpec(name string, spec clusterqueue.QueueSpec, args map[string]interface{}, argOrder []string) (clusterqueue.QueueSpec, error) {
+	policy, err := newQueueArgumentsError(name, args, argOrder)
 	if err != nil {
-		return nil, 0, 0, fmt.Errorf("%w: %w", broker.ErrInvalidQueueArgument, err)
+		return spec, err
 	}
-	spec := clusterqueue.QueueSpec{
-		Durable:    durable,
-		AutoDelete: autoDelete,
-		Exclusive:  exclusive,
-		Arguments:  encoded,
-		DeadLetter: deadLetter,
+	if !spec.Durable && !spec.Exclusive && !b.permitTransientNonexclQueues {
+		return spec, broker.ErrTransientNonexclQueuesDenied
+	}
+	if b.maxQueues > 0 {
+		count, err := b.clusterQueueCount()
+		if err != nil {
+			return spec, err
+		}
+		if count >= b.maxQueues {
+			return spec, clusterQueueLimitReached(b.maxQueues)
+		}
+	}
+	if queueTypeOf(args) == "quorum" {
+		if err := quorumQueuePropertyError(name, spec); err != nil {
+			return spec, err
+		}
+	}
+	if spec.DeadLetter, err = b.clusterDeadLetterPolicy(policy, spec.Durable); err != nil {
+		return spec, err
+	}
+	if spec.Arguments, err = protocol.EncodeCanonicalFieldTable(args); err != nil {
+		return spec, fmt.Errorf("%w: %w", broker.ErrInvalidQueueArgument, err)
 	}
 	if policy != nil {
 		ps := &clusterqueue.QueuePolicySpec{}
@@ -525,63 +854,18 @@ func (b *ClusterBroker) DeclareQueueWithOwner(name string, durable, autoDelete, 
 			spec.Policy = ps
 		}
 	}
-	if b.maxQueues > 0 {
-		ctx, cancel := clusterContext()
-		_, describeErr := b.describeAs(ctx, name, owner)
-		cancel()
-		switch {
-		case describeErr == nil:
-			// Existing queues may always be equivalently redeclared at the limit.
-		case errors.Is(describeErr, clusterqueue.ErrQueueNotFound):
-			count, countErr := b.clusterQueueCount()
-			if countErr != nil {
-				return nil, 0, 0, countErr
-			}
-			if count >= b.maxQueues {
-				return nil, 0, 0, clusterQueueLimitReached(b.maxQueues)
-			}
-		default:
-			return nil, 0, 0, clusterQueueError(name, describeErr)
-		}
-	}
+	return spec, nil
+}
+
+// submitDeclare commits a DeclareQueue. A non-zero incarnation redeclares
+// exactly that queue: the machine refuses it if the queue is gone or replaced.
+func (b *ClusterBroker) submitDeclare(name, owner string, incarnation clusterqueue.QueueID, spec clusterqueue.QueueSpec) (clusterqueue.QueueResponse, error) {
 	ctx, cancel := clusterContext()
 	defer cancel()
-	command := clusterqueue.QueueCommand{
-		Kind: clusterqueue.DeclareQueue, Queue: name, Owner: owner, QueueSpec: spec, NowUnixNS: time.Now().UnixNano(),
-	}
-	reply, err := b.queue(ctx, command)
-	if err != nil {
-		if errors.Is(err, clusterqueue.ErrQueueMismatch) && reply.Queue.Incarnation != 0 {
-			// AMQP integer widths form one equivalence class. If only the wire
-			// representation differs, retry against the exact committed argument
-			// bytes so the state machine still performs the authoritative check.
-			if spec.Durable == reply.Queue.QueueSpec.Durable &&
-				spec.AutoDelete == reply.Queue.QueueSpec.AutoDelete &&
-				spec.Exclusive == reply.Queue.QueueSpec.Exclusive &&
-				clusterQueueArgumentsEquivalent(args, reply.Queue.QueueSpec) {
-				command.QueueSpec.Arguments = reply.Queue.QueueSpec.Arguments
-				command.QueueSpec.DeadLetter = reply.Queue.QueueSpec.DeadLetter
-				command.QueueSpec.Policy = reply.Queue.QueueSpec.Policy
-				reply, err = b.queue(ctx, command)
-				if err == nil {
-					goto declared
-				}
-			}
-			if errors.Is(err, clusterqueue.ErrQueueMismatch) && reply.Queue.Incarnation != 0 {
-				return nil, 0, 0, clusterQueueDeclarationMismatch(name, spec, reply.Queue.QueueSpec, args)
-			}
-			return nil, 0, 0, clusterQueueError(name, err)
-		}
-		return nil, 0, 0, clusterQueueError(name, err)
-	}
-
-declared:
-	queue, err := queueFromClusterInfo(reply.Queue)
-	if err == nil && exclusive && owner != "" {
-		queue.OwnerConnID = owner
-		b.recordExclusiveQueue(owner, name, reply.Queue.Incarnation)
-	}
-	return queue, clusterCount(reply.Queue.Ready), clusterCount(reply.Queue.Consumers), err
+	return b.queue(ctx, clusterqueue.QueueCommand{
+		Kind: clusterqueue.DeclareQueue, Queue: name, Owner: owner, Incarnation: incarnation,
+		QueueSpec: spec, NowUnixNS: time.Now().UnixNano(),
+	})
 }
 
 func (b *ClusterBroker) clusterQueueCount() (int, error) {
@@ -790,11 +1074,13 @@ func (b *ClusterBroker) publishMessageDepth(exchange, key string, message *proto
 			return "", err
 		}
 	}
-	record := b.publishRecordWithTTL(header, message.Body, message.Expiration, time.Now())
+	record := b.publishRecordWithTTL(header, message.Body, message, time.Now())
 	var stale []clusterTarget
 	var gated string
 	published := 0
-	maxLenExceeded := false
+	// failure is the first target's failure, in route order. The other
+	// targets still store the message, as the fanout path does.
+	var failure error
 	for _, target := range targets {
 		result, err := b.publishRecordWaiting(wait, target, record, len(header)+len(message.Body), pub)
 		if err == nil {
@@ -803,10 +1089,16 @@ func (b *ClusterBroker) publishMessageDepth(exchange, key string, message *proto
 		switch {
 		case errors.Is(err, clusterqueue.ErrQueueNotFound), errors.Is(err, clusterqueue.ErrQueueIncarnation):
 			stale = append(stale, target)
-		case errors.Is(err, clusterqueue.ErrMaxLength):
-			maxLenExceeded = true
-		case err != nil:
+		case errors.Is(err, errCapacityWaitAborted):
 			return "", err
+		case errors.Is(err, clusterqueue.ErrMaxLength):
+			if failure == nil {
+				failure = broker.ErrMaxLengthExceeded
+			}
+		case err != nil:
+			if failure == nil {
+				failure = targetFailure(target.Queue, err)
+			}
 		default:
 			published++
 			if gated == "" && b.depth.observePublish(target.Queue, result.Queue, len(header)+len(message.Body), 1) {
@@ -820,8 +1112,8 @@ func (b *ClusterBroker) publishMessageDepth(exchange, key string, message *proto
 		defer pruneCancel()
 		_, _ = b.exchange(pruneCtx, exchange, clusterExchangeCommand{Kind: exchangePrune, Prune: stale})
 	}
-	if maxLenExceeded {
-		return gated, broker.ErrMaxLengthExceeded
+	if failure != nil {
+		return gated, failure
 	}
 	if published == 0 && message.Mandatory {
 		return "", broker.ErrNoRoute

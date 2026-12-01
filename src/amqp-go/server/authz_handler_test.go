@@ -204,7 +204,7 @@ func TestAuthzQueueDeclareAllowed(t *testing.T) {
 	ch := protocol.NewChannel(1, conn)
 	conn.Channels.Store(uint16(1), ch)
 
-	method := &protocol.QueueDeclareMethod{Queue: "test-queue"}
+	method := &protocol.QueueDeclareMethod{Queue: "test-queue", Durable: true}
 	err := srv.handleQueueDeclare(conn, 1, encodeMethod(t, 50, 10, method))
 	if err != nil {
 		t.Errorf("admin should be allowed to declare queue: %v", err)
@@ -218,7 +218,7 @@ func TestAuthzQueueDeclareRefused(t *testing.T) {
 	ch := protocol.NewChannel(1, conn)
 	conn.Channels.Store(uint16(1), ch)
 
-	method := &protocol.QueueDeclareMethod{Queue: "test-queue"}
+	method := &protocol.QueueDeclareMethod{Queue: "test-queue", Durable: true}
 	err := srv.handleQueueDeclare(conn, 1, encodeMethod(t, 50, 10, method))
 	if err == nil {
 		t.Error("reader with configure=^$ should be refused from declaring queue")
@@ -233,7 +233,7 @@ func TestAuthzQueueDeleteAllowed(t *testing.T) {
 	conn.Channels.Store(uint16(1), ch)
 
 	// First declare
-	declMethod := &protocol.QueueDeclareMethod{Queue: "to-delete"}
+	declMethod := &protocol.QueueDeclareMethod{Queue: "to-delete", Durable: true}
 	srv.handleQueueDeclare(conn, 1, encodeMethod(t, 50, 10, declMethod))
 
 	// Now delete
@@ -269,7 +269,7 @@ func TestAuthzQueueBindAllowed(t *testing.T) {
 
 	// Declare exchange and queue first
 	srv.handleExchangeDeclare(conn, 1, encodeMethod(t, 40, 10, &protocol.ExchangeDeclareMethod{Exchange: "test-ex", Type: "direct"}))
-	srv.handleQueueDeclare(conn, 1, encodeMethod(t, 50, 10, &protocol.QueueDeclareMethod{Queue: "test-q"}))
+	srv.handleQueueDeclare(conn, 1, encodeMethod(t, 50, 10, &protocol.QueueDeclareMethod{Queue: "test-q", Durable: true}))
 
 	method := &protocol.QueueBindMethod{Queue: "test-q", Exchange: "test-ex", RoutingKey: "rk", Arguments: map[string]interface{}{}}
 	err := srv.handleQueueBind(conn, 1, encodeMethod(t, 50, 20, method))
@@ -353,7 +353,7 @@ func TestAuthzBasicConsumeAllowed(t *testing.T) {
 
 	// Declare queue first (auth disabled for setup)
 	srv.Config.Security.AuthorizationEnabled = false
-	srv.handleQueueDeclare(conn, 1, encodeMethod(t, 50, 10, &protocol.QueueDeclareMethod{Queue: "test-q"}))
+	srv.handleQueueDeclare(conn, 1, encodeMethod(t, 50, 10, &protocol.QueueDeclareMethod{Queue: "test-q", Durable: true}))
 	srv.Config.Security.AuthorizationEnabled = true
 
 	method := &protocol.BasicConsumeMethod{Queue: "test-q", ConsumerTag: "ctag-test"}
@@ -387,7 +387,7 @@ func TestAuthzBasicGetAllowed(t *testing.T) {
 	conn.Channels.Store(uint16(1), ch)
 
 	srv.Config.Security.AuthorizationEnabled = false
-	srv.handleQueueDeclare(conn, 1, encodeMethod(t, 50, 10, &protocol.QueueDeclareMethod{Queue: "test-q"}))
+	srv.handleQueueDeclare(conn, 1, encodeMethod(t, 50, 10, &protocol.QueueDeclareMethod{Queue: "test-q", Durable: true}))
 	srv.Config.Security.AuthorizationEnabled = true
 
 	method := &protocol.BasicGetMethod{Queue: "test-q"}
@@ -445,7 +445,7 @@ func TestAuthzReservedQueueNameRefused(t *testing.T) {
 	conn.Channels.Store(uint16(1), ch)
 
 	// Non-passive declare of amq.custom → access-refused
-	method := &protocol.QueueDeclareMethod{Queue: "amq.custom", Passive: false}
+	method := &protocol.QueueDeclareMethod{Queue: "amq.custom", Durable: true, Passive: false}
 	err := srv.handleQueueDeclare(conn, 1, encodeMethod(t, 50, 10, method))
 	if err == nil {
 		t.Error("non-passive declare of amq.custom should be refused (spec: reserved rule)")

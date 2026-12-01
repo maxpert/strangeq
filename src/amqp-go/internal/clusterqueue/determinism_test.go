@@ -137,6 +137,16 @@ func (p *replicaPair) step(i int, names []string) {
 		p.apply("release", i, next)
 	case op == 18:
 		p.apply("expire", i, QueueCommand{Kind: ExpireSessions, Deadline: 100 + int64(p.rng.IntN(60))})
+	case op == 19 && sess.Consumer && p.rng.IntN(2) == 0:
+		// basic.cancel: the channel keeps a random subset of the flights.
+		var kept []AttemptID
+		for _, attempt := range attempts {
+			if p.rng.IntN(2) == 0 {
+				kept = append(kept, attempt)
+			}
+		}
+		next.Kind, next.Attempts = StopConsuming, kept
+		p.apply("stop", i, next)
 	default:
 		if p.rng.IntN(8) == 0 {
 			p.apply("purge", i, QueueCommand{Kind: PurgeQueue, Queue: name, Incarnation: q.ID})

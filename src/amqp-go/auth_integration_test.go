@@ -246,7 +246,7 @@ func TestAuthenticationWithMessaging(t *testing.T) {
 	queueName := "test_auth_queue"
 	_, err = ch.QueueDeclare(
 		queueName,
-		false, // durable
+		true,  // durable
 		false, // auto-delete
 		false, // exclusive
 		false, // no-wait

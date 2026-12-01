@@ -138,7 +138,7 @@ func TestConformance_QueueDeleteIfEmptyRefusesNonEmpty(t *testing.T) {
 	if targetIsRabbit() {
 		var ae *amqp.Error
 		require.True(t, errors.As(err, &ae), "want *amqp.Error, got %T (%v)", err, err)
-		require.Equal(t, uint16(amqp.PreconditionFailed), ae.Code)
+		require.Equal(t, amqp.PreconditionFailed, ae.Code)
 	} else {
 		t.Logf("DIVERGENCE[if-empty-refusal-code]: strangeq reports the refusal with a connection error until typed channel errors land: %v", err)
 	}
@@ -169,7 +169,7 @@ func TestConformance_ExchangeDeleteIfUnusedRefusesBound(t *testing.T) {
 	if targetIsRabbit() {
 		var ae *amqp.Error
 		require.True(t, errors.As(err, &ae), "want *amqp.Error, got %T (%v)", err, err)
-		require.Equal(t, uint16(amqp.PreconditionFailed), ae.Code)
+		require.Equal(t, amqp.PreconditionFailed, ae.Code)
 	} else {
 		t.Logf("DIVERGENCE[if-unused-refusal-code]: strangeq reports the refusal with a connection error until typed channel errors land: %v", err)
 	}
@@ -206,14 +206,25 @@ func TestConformance_NoWaitMethodsSendNoReply(t *testing.T) {
 	require.NoError(t, err)
 	probe("queue.purge no-wait")
 
+	// rabbit_channel.erl: basic.consume replies via ok_msg(NoWait, ...) and
+	// queue.bind via return_ok(State, NoWait, ...), so neither replies under no-wait.
+	_, err = ch.Consume(q, "nowait-consume", true, false, false, true, nil) // no-wait
+	require.NoError(t, err)
+	probe("basic.consume no-wait")
+	require.NoError(t, ch.Cancel("nowait-consume", false))
+	require.NoError(t, ch.QueueBind(q, q, "amq.direct", true, nil)) // no-wait
+	probe("queue.bind no-wait")
+
 	deliveries, err := ch.Consume(q, "nowait-consumer", true, false, false, false, nil)
 	require.NoError(t, err)
 	require.NotNil(t, deliveries)
 	require.NoError(t, ch.Cancel("nowait-consumer", true)) // no-wait
 	probe("basic.cancel no-wait")
 
+	// Durable: RabbitMQ 4.3+ refuses a transient non-exclusive declare with 541
+	// (transient_nonexcl_queues is denied_by_default; rabbit_amqqueue.erl declare/7).
 	q2 := uniqueName("codec.nowait.del")
-	_, err = ch.QueueDeclare(q2, false, false, false, false, nil)
+	_, err = ch.QueueDeclare(q2, true, false, false, false, nil)
 	require.NoError(t, err)
 	_, err = ch.QueueDelete(q2, false, false, true) // no-wait
 	require.NoError(t, err)

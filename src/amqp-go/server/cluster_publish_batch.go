@@ -451,7 +451,7 @@ func (p *clusterPublishBurst) routeBurst(start int) burstRoute {
 		return burstRoute{kind: routeFailed, err: err}
 	}
 	if reply.Exchange.Internal {
-		return burstRoute{kind: routeFailed, err: broker.ErrExchangeInternal}
+		return burstRoute{kind: routeFailed, err: broker.ExchangeInternalError(first.Exchange)}
 	}
 	if reply.Exchange.Type == "headers" {
 		return burstRoute{kind: routeSingles}
@@ -617,7 +617,7 @@ func (p *clusterPublishBurst) submitRemaining(start int, wait *capacityWaiter) (
 	case res.abort:
 		return res.published, retryNone, nil
 	case res.fail != nil:
-		return res.published, retryNone, p.finishRemaining(start+res.published, res.fail)
+		return res.published, retryNone, p.finishRemaining(start+res.published, targetFailure(route.target.Queue, res.fail))
 	case res.stale:
 		p.pruneStale(first.Exchange, target)
 		return res.published, retryNone, p.finishUnroutable(start + res.published)
@@ -639,6 +639,25 @@ type targetResult struct {
 	fail      error
 	stale     bool
 	abort     bool
+}
+
+// errPublishTargetFailed marks a publish a target queue failed to store for a
+// reason finishPublish has no outcome of its own for (a length limit, an
+// unavailable or unresolved shard, a closing connection have theirs).
+// RabbitMQ answers a queue's rejection of a publish with basic.nack to a
+// confirm-mode publisher and keeps the channel open (rabbit_channel.erl
+// handle_queue_actions/2: {rejected, ...} goes to record_rejects, then
+// send_nacks); the queues that stored the message keep it.
+var errPublishTargetFailed = errors.New("target queue failed to store the message")
+
+// targetFailure is err, queue's failure to store a publish, as the publish's
+// outcome.
+func targetFailure(queue string, err error) error {
+	if err == nil || errors.Is(err, errPublishTargetFailed) || errors.Is(err, broker.ErrMaxLengthExceeded) ||
+		errors.Is(err, cluster.ErrUnavailable) || errors.Is(err, cluster.ErrUncertain) || errors.Is(err, errCapacityWaitAborted) {
+		return err
+	}
+	return fmt.Errorf("%w: queue '%s': %w", errPublishTargetFailed, queue, err)
 }
 
 func abortOr(err error) targetResult {

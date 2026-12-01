@@ -127,9 +127,9 @@ func (p plan) declare(ch *amqp.Channel, qi int) error {
 			"x-dead-letter-exchange":    "",
 			"x-dead-letter-routing-key": p.dlqs[qi],
 		}
-		// at-least-once is quorum-only on RabbitMQ; StrangeQ needs it for its
-		// replicated dead-lettering, so only an explicit classic drops it.
-		if p.qtype != "classic" {
+		// at-least-once is a quorum queue argument: a classic queue refuses
+		// x-dead-letter-strategy on RabbitMQ and StrangeQ alike.
+		if p.qtype == "quorum" {
 			args["x-dead-letter-strategy"] = "at-least-once"
 			args["x-overflow"] = "reject-publish"
 		}

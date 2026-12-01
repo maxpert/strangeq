@@ -14,7 +14,7 @@ func TestOverview_FieldsAndIndependentCounts(t *testing.T) {
 	// Keep the topology fixed while reading overview and the queue list.
 	const declared = 3
 	for i := 0; i < declared; i++ {
-		rec := e.do(http.MethodPut, "/api/queues/%2F/"+fmt.Sprintf("coh-q%d", i), e.jsonBody(t, queueDeclareRequest{Exclusive: true, AutoDelete: true}), basicAuthHeader())
+		rec := e.do(http.MethodPut, "/api/queues/%2F/"+fmt.Sprintf("coh-q%d", i), e.jsonBody(t, queueDeclareRequest{Durable: true, AutoDelete: true}), basicAuthHeader())
 		wantStatus(t, rec, http.StatusCreated)
 	}
 

@@ -149,11 +149,16 @@ func TestClusterDepthGateReleasesAStalledConsumerAndStaysReleased(t *testing.T) 
 	describe := &depthDescribe{}
 	require.True(t, tracker.observePublish("q", depthOf(clusterDepthHWMMessages*2, 1), 100, 1))
 	gate := tracker.newGate("q", describe.describe)
+	// The probe before the stall mark starts a refresh of the stale estimate
+	// on its own goroutine. It never returns, so the release cannot be
+	// waiting for it.
+	describe.block = make(chan struct{})
+	t.Cleanup(func() { close(describe.block) })
 	clock.advance(clusterDepthStall - time.Millisecond)
 	require.True(t, gate.AtHighWaterMark())
 	clock.advance(time.Millisecond)
 	require.False(t, gate.AtHighWaterMark(), "no drain progress for the stall window releases the gate")
-	require.EqualValues(t, 0, describe.calls.Load(), "the release needs no refresh")
+	require.LessOrEqual(t, describe.calls.Load(), int64(1), "the release starts no refresh of its own")
 	require.False(t, tracker.observePublish("q", depthOf(clusterDepthHWMMessages*2, 1), 100, 1),
 		"a stalled queue is not gated again until it drains")
 }

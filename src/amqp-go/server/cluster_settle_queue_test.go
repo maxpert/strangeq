@@ -130,7 +130,8 @@ func (r *settleRuntime) Submit(ctx context.Context, queue string, request []byte
 	}
 	switch command.Kind {
 	case clusterqueue.ClaimMessage, clusterqueue.ClaimBatch, clusterqueue.AckMessage, clusterqueue.DropMessage,
-		clusterqueue.RequeueMessage, clusterqueue.SettleBatch, clusterqueue.AckAndClaim, clusterqueue.ReleaseQueueSession:
+		clusterqueue.RequeueMessage, clusterqueue.SettleBatch, clusterqueue.AckAndClaim, clusterqueue.ReleaseQueueSession,
+		clusterqueue.StopConsuming:
 		if r.gate != nil {
 			r.gate(command)
 		}
@@ -212,6 +213,9 @@ type frameHarness struct {
 	tags      []uint64 // wire tags of the manual harness's deliveries, in order
 	entry     *clusterConsumer
 	started   bool
+	// manualPrefetch is the prefetch registerManualConsumer registers with
+	// (100 when zero).
+	manualPrefetch uint16
 }
 
 func newFrameHarness(t *testing.T, submitter ClusterSubmitter, prefetch uint16) *frameHarness {
@@ -220,6 +224,8 @@ func newFrameHarness(t *testing.T, submitter ClusterSubmitter, prefetch uint16) 
 	srv := &Server{Broker: b, Log: zap.NewNop(), Config: config.DefaultConfig()}
 	b.cancelConsumers = srv.notifyConsumersCancelled
 	conn, out := newPipeConnWithFrames(t)
+	// As amqp091-go and the other RabbitMQ clients advertise.
+	conn.ClientProperties = map[string]interface{}{"capabilities": map[string]interface{}{"consumer_cancel_notify": true}}
 	ch := protocol.NewChannel(1, conn)
 	ch.PrefetchCount.Store(uint32(prefetch))
 	conn.Channels.Store(ch.ID, ch)
@@ -362,7 +368,11 @@ func (h *frameHarness) startManualConsumer(queue string, n int) {
 // registerManualConsumer is startManualConsumer without the frame processor.
 func (h *frameHarness) registerManualConsumer(queue string, n int) {
 	h.t.Helper()
-	consumer := &protocol.Consumer{ID: "manual", Tag: "manual", Channel: h.ch, Queue: queue, PrefetchCount: 100,
+	prefetch := h.manualPrefetch
+	if prefetch == 0 {
+		prefetch = 100
+	}
+	consumer := &protocol.Consumer{ID: "manual", Tag: "manual", Channel: h.ch, Queue: queue, PrefetchCount: prefetch,
 		Messages: make(chan *protocol.Delivery, 100), Cancel: make(chan struct{}, 1)}
 	require.NoError(h.t, h.b.registerConsumer(queue, consumer.ID, consumer))
 	h.ch.Mutex.Lock()

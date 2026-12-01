@@ -2,6 +2,7 @@ package server
 
 import (
 	"net"
+	"runtime"
 	"testing"
 	"time"
 
@@ -81,4 +82,39 @@ func BenchmarkAMQPPublisherConfirmFold(b *testing.B) {
 			next += 2
 		}
 	})
+}
+
+// BenchmarkConsumerDeliveryLoop1KiB drives the whole per-connection delivery
+// loop (forwarder, fan-in, batching, write) for one auto-ack consumer, so a
+// change to the loop's per-delivery or per-batch work shows up here. One
+// operation is one 1 KiB delivery handed to the consumer and written.
+func BenchmarkConsumerDeliveryLoop1KiB(b *testing.B) {
+	srv := makeTestServer()
+	conn := protocol.NewConnection(amqpHotPathDiscardConn{})
+	ch := protocol.NewChannel(1, conn)
+	consumer := &protocol.Consumer{ID: "bench", Tag: "bench", Queue: "q", NoAck: true,
+		Messages: make(chan *protocol.Delivery, 1024), Cancel: make(chan struct{}, 1)}
+	ch.Consumers[consumer.Tag] = consumer
+	conn.Channels.Store(uint16(1), ch)
+	conn.ConsumersDirty.Store(true)
+	rt := srv.runtimeFor(conn)
+	done := make(chan struct{})
+	go func() {
+		srv.consumerDeliveryLoop(rt)
+		close(done)
+	}()
+	body := make([]byte, 1024)
+
+	b.ReportAllocs()
+	b.SetBytes(int64(len(body)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		consumer.Messages <- &protocol.Delivery{Message: &protocol.Message{Body: body}, ConsumerID: consumer.ID, NoAck: true}
+	}
+	for srv.messagesDelivered.Load() < int64(b.N) {
+		runtime.Gosched()
+	}
+	b.StopTimer()
+	close(conn.Done)
+	<-done
 }

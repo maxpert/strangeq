@@ -171,6 +171,22 @@ type AMQPConfig struct {
 	MQTT           interfaces.MQTTConfig          `json:"mqtt"`
 	Management     interfaces.ManagementConfig    `json:"management"`
 	Cluster        ClusterConfig                  `json:"cluster,omitzero"`
+	// DeprecatedFeatures is RabbitMQ's deprecated_features.* configuration.
+	DeprecatedFeatures DeprecatedFeaturesConfig `json:"deprecated_features"`
+}
+
+// DeprecatedFeaturesConfig mirrors RabbitMQ's deprecated_features.permit.<name>
+// keys: a denied_by_default feature is refused unless its permit is true.
+type DeprecatedFeaturesConfig struct {
+	Permit DeprecatedFeaturesPermit `json:"permit"`
+}
+
+// DeprecatedFeaturesPermit lists the deprecated features StrangeQ implements.
+type DeprecatedFeaturesPermit struct {
+	// TransientNonexclQueues permits declaring non-durable, non-exclusive
+	// queues (deprecated_features.permit.transient_nonexcl_queues). Default
+	// false, as in RabbitMQ 4.3 and later.
+	TransientNonexclQueues bool `json:"transient_nonexcl_queues"`
 }
 
 // Management authentication modes.

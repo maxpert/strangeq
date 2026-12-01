@@ -47,7 +47,7 @@ func BenchmarkProcessCompleteMessage(b *testing.B) {
 	srv := newProcessCompleteMessageBenchServer(b)
 
 	const queueName = "bench-process-complete"
-	if _, err := srv.Broker.DeclareQueue(queueName, false, false, false, nil); err != nil {
+	if _, err := srv.Broker.DeclareQueue(queueName, true, false, false, nil); err != nil {
 		b.Fatalf("DeclareQueue: %v", err)
 	}
 

@@ -1,6 +1,7 @@
 package management
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -217,6 +218,31 @@ func (s *Server) hPublish(w http.ResponseWriter, r *http.Request) {
 	}
 	setRateLimitHeaders(w, s.publishLimit, p.Name)
 
+	// RabbitMQ answers a missing exchange before it reads the body
+	// (rabbit_mgmt_wm_exchange_publish.erl resource_exists/2). An internal
+	// exchange is refused later, by the channel, after the properties and the
+	// payload are decoded. The path names the default exchange "amq.default"
+	// (rabbit_web_dispatch_access_control.erl id/2 maps it to <<"">>).
+	exchange := name
+	if exchange == "amq.default" {
+		exchange = ""
+	}
+	b := s.broker()
+	if b == nil {
+		s.writeAPIError(w, r, errUnavailableMsg("broker unavailable"))
+		return
+	}
+	exchangeErr := server.CheckPublishExchange(b, exchange)
+	switch {
+	case errors.Is(exchangeErr, interfaces.ErrExchangeNotFound):
+		s.auditMutation(r, "exchange", name, "publish", http.StatusNotFound)
+		s.writeAPIError(w, r, errNotFoundMsg("exchange_not_found"))
+		return
+	case exchangeErr != nil && !errors.Is(exchangeErr, broker.ErrExchangeInternal):
+		s.writePublishError(w, r, name, exchangeErr)
+		return
+	}
+
 	body, aerr := s.readBodyLimited(r, s.mcfg.Limits.MaxBodyBytes)
 	if aerr != nil {
 		s.writeAPIError(w, r, aerr)
@@ -225,6 +251,11 @@ func (s *Server) hPublish(w http.ResponseWriter, r *http.Request) {
 	var req publishRequest
 	if err := json.Unmarshal(body, &req); err != nil {
 		s.writeAPIError(w, r, errBad("invalid JSON body"))
+		return
+	}
+	if term := basicPropertiesError(body); term != nil {
+		s.auditMutation(r, "exchange", name, "publish", http.StatusBadRequest)
+		s.writeAPIError(w, r, errBadTerm(term...))
 		return
 	}
 	var payload []byte
@@ -251,9 +282,18 @@ func (s *Server) hPublish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// RabbitMQ publishes through a channel, which refuses an internal exchange
+	// (403) and then a malformed expiration (406); the API answers 400
+	// "<code> <reply text>" (rabbit_mgmt_wm_exchange_publish.erl bad/3,
+	// rabbit_mgmt_util.erl bad_request_exception/4).
+	if exchangeErr != nil {
+		s.auditMutation(r, "exchange", name, "publish", http.StatusBadRequest)
+		s.writeAPIError(w, r, errBad("403 "+server.RMQReplyText("ACCESS_REFUSED", exchangeErr.Error())))
+		return
+	}
 	msg := &protocol.Message{
 		Body:       payload,
-		Exchange:   name,
+		Exchange:   exchange,
 		RoutingKey: req.RoutingKey,
 		// Mandatory makes a no-route publish observable: the broker returns
 		// ErrNoRoute instead of silently dropping, which is what lets the API
@@ -261,15 +301,25 @@ func (s *Server) hPublish(w http.ResponseWriter, r *http.Request) {
 		Mandatory: true,
 	}
 	applyProperties(msg, req.Properties)
-
-	b := s.broker()
-	if b == nil {
-		s.writeAPIError(w, r, errUnavailableMsg("broker unavailable"))
+	if _, present := req.Properties["expiration"]; present { // "" is no_integer
+		expirationMS, err := protocol.ParseExpiration(msg.Expiration)
+		if err != nil {
+			s.auditMutation(r, "exchange", name, "publish", http.StatusBadRequest)
+			s.writeAPIError(w, r, errBad("406 "+server.RMQReplyText("PRECONDITION_FAILED", err.Error())))
+			return
+		}
+		msg.SetExpirationMillis(expirationMS)
+	}
+	// Then the user_id header, as rabbit_channel.erl check_user_id_header/2
+	// does after the expiration check.
+	if msg.UserID != "" && msg.UserID != p.Name {
+		s.auditMutation(r, "exchange", name, "publish", http.StatusBadRequest)
+		s.writeAPIError(w, r, errBad("406 PRECONDITION_FAILED - user_id property set to '"+msg.UserID+"' but authenticated user was '"+p.Name+"'"))
 		return
 	}
 
 	if pb, ok := b.(server.NonBlockingPublisher); ok {
-		gate, err := pb.PublishMessageAdmitted(name, req.RoutingKey, msg)
+		gate, err := pb.PublishMessageAdmitted(exchange, req.RoutingKey, msg)
 		if gate != nil {
 			s.sink.ManagementPublishBackpressure()
 			s.auditMutation(r, "exchange", name, "publish", http.StatusServiceUnavailable)
@@ -293,7 +343,7 @@ func (s *Server) hPublish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err := b.PublishMessage(name, req.RoutingKey, msg)
+	err := b.PublishMessage(exchange, req.RoutingKey, msg)
 	if errors.Is(err, broker.ErrNoRoute) {
 		s.sink.ManagementMessageUnroutable()
 		s.auditMutation(r, "exchange", name, "publish", http.StatusOK)
@@ -317,6 +367,44 @@ func (s *Server) writePublishError(w http.ResponseWriter, r *http.Request, name 
 	}
 	s.auditMutation(r, "exchange", name, "publish", http.StatusBadRequest)
 	s.writeAPIError(w, r, errBad("publish failed: "+err.Error()))
+}
+
+// basicPropertyOrder is the field order of RabbitMQ's #'P_basic'{} record,
+// the order rabbit_mgmt_format:to_basic_properties/1 checks the properties in.
+var basicPropertyOrder = []string{"content_type", "content_encoding", "headers", "delivery_mode", "priority",
+	"correlation_id", "reply_to", "expiration", "message_id", "timestamp", "type", "user_id", "app_id", "cluster_id"}
+
+// basicPropertiesError checks the request's properties as
+// rabbit_mgmt_format:to_basic_properties/1 does and returns the first refusal,
+// {not_int, Key} for delivery_mode, priority and timestamp, {not_string, Key}
+// for the other fields, or nil. A present null is refused too. It reads the
+// raw JSON because 5.0 is a float to RabbitMQ, so not an integer. headers is
+// converted, not checked, there.
+func basicPropertiesError(body []byte) []string {
+	var raw struct {
+		Properties map[string]json.RawMessage `json:"properties"`
+	}
+	if json.Unmarshal(body, &raw) != nil {
+		return nil
+	}
+	for _, key := range basicPropertyOrder {
+		v, ok := raw.Properties[key]
+		if !ok || key == "headers" {
+			continue
+		}
+		v = bytes.TrimSpace(v)
+		switch key {
+		case "delivery_mode", "priority", "timestamp":
+			if len(v) == 0 || !(v[0] == '-' || v[0] >= '0' && v[0] <= '9') || bytes.ContainsAny(v, ".eE") {
+				return []string{"not_int", key}
+			}
+		default:
+			if len(v) == 0 || v[0] != '"' {
+				return []string{"not_string", key}
+			}
+		}
+	}
+	return nil
 }
 
 // applyProperties copies the AMQP basic.properties fields from the request map
@@ -477,7 +565,6 @@ type queueDeclareRequest struct {
 	Exclusive  bool                   `json:"exclusive"`
 	Arguments  map[string]interface{} `json:"arguments"`
 	Node       string                 `json:"node"`
-	Type       string                 `json:"type"`
 }
 
 func (s *Server) hQueueDeclare(w http.ResponseWriter, r *http.Request) {
@@ -511,10 +598,6 @@ func (s *Server) hQueueDeclare(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if req.Type != "" && req.Type != "classic" {
-		s.writeAPIError(w, r, errBad("queue type "+strconv.Quote(req.Type)+" is not supported; only classic is implemented"))
-		return
-	}
 	b := s.broker()
 	if b == nil {
 		s.writeAPIError(w, r, errUnavailableMsg("broker unavailable"))
@@ -535,19 +618,15 @@ func (s *Server) hQueueDeclare(w http.ResponseWriter, r *http.Request) {
 		s.writeAPIError(w, r, aerr)
 		return
 	}
-	if existing != nil {
-		if conflict := queueConflict(existing, req); conflict != "" {
-			s.auditMutation(r, "queue", name, "declare", http.StatusBadRequest)
-			s.writeAPIError(w, r, newAPIError(http.StatusBadRequest, errInequivalent,
-				"queue "+strconv.Quote(name)+" already exists with a different "+conflict))
-			return
-		}
-	} else {
-		if _, err := b.DeclareQueue(name, req.Durable, req.AutoDelete, req.Exclusive, req.Arguments); err != nil {
-			s.auditMutation(r, "queue", name, "declare", http.StatusBadRequest)
-			s.writeAPIError(w, r, errBad("could not declare queue: "+err.Error()))
-			return
-		}
+	// RabbitMQ declares through a channel with no connection, so the declare
+	// has no owner: Durable = DurableDeclare andalso not ExclusiveDeclare, and
+	// the queue is never exclusive. An existing queue gets the equivalence
+	// check, and any refusal is 400 with the bare explanation
+	// (rabbit_channel.erl queue.declare, rabbit_mgmt_util.erl direct_request).
+	if _, err := b.DeclareQueue(name, req.Durable && !req.Exclusive, req.AutoDelete, false, req.Arguments); err != nil {
+		s.auditMutation(r, "queue", name, "declare", http.StatusBadRequest)
+		s.writeAPIError(w, r, errBad(err.Error()))
+		return
 	}
 	status := http.StatusNoContent
 	if newEntity {
@@ -556,18 +635,6 @@ func (s *Server) hQueueDeclare(w http.ResponseWriter, r *http.Request) {
 	}
 	s.auditMutation(r, "queue", name, "declare", status)
 	w.WriteHeader(status)
-}
-
-func queueConflict(q *protocol.Queue, req queueDeclareRequest) string {
-	switch {
-	case q.Durable != req.Durable:
-		return "durable"
-	case q.AutoDelete != req.AutoDelete:
-		return "auto_delete"
-	case q.Exclusive != req.Exclusive:
-		return "exclusive"
-	}
-	return ""
 }
 
 // hQueueCreate is the StrangeQ extension POST /api/queues/{vhost}: an empty
@@ -596,10 +663,6 @@ func (s *Server) hQueueCreate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if req.Type != "" && req.Type != "classic" {
-		s.writeAPIError(w, r, errBad("only classic queues are supported"))
-		return
-	}
 	// An empty name is SERVER-NAMED: the management layer mints the amq.gen.*
 	// name and reports it in Location.
 	name := strings.TrimSpace(req.Name)
@@ -611,10 +674,11 @@ func (s *Server) hQueueCreate(w http.ResponseWriter, r *http.Request) {
 		s.writeAPIError(w, r, errEmpty())
 		return
 	}
-	q, err := b.DeclareQueue(name, req.Durable, req.AutoDelete, req.Exclusive, req.Arguments)
+	// No connection owns the queue, as for PUT.
+	q, err := b.DeclareQueue(name, req.Durable && !req.Exclusive, req.AutoDelete, false, req.Arguments)
 	if err != nil {
 		s.auditMutation(r, "queue", name, "declare", http.StatusBadRequest)
-		s.writeAPIError(w, r, errBad("could not declare queue: "+err.Error()))
+		s.writeAPIError(w, r, errBad(err.Error()))
 		return
 	}
 	if q == nil || q.Name == "" {

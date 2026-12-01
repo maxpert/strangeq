@@ -20,6 +20,126 @@ type consumerInfo struct {
 	tag string
 }
 
+// deliveryFenceMark is the fan-in marker fenceDeliveries sends. The delivery
+// loop is single-threaded and reaches the mark only after it has written
+// every delivery it took from the fan-in before it.
+var deliveryFenceMark = &protocol.Delivery{}
+
+// drainMarkMessage is the message of every drain mark drainConsumerDeliveries
+// sends; no delivery carries it.
+var drainMarkMessage = &protocol.Message{}
+
+// isDeliveryMark reports whether d is a fence or drain mark, not a delivery.
+func isDeliveryMark(d *protocol.Delivery) bool {
+	return d == deliveryFenceMark || d.Message == drainMarkMessage
+}
+
+// fenceDeliveries returns once no delivery the delivery loop took before the
+// call can still reach the wire. A cancel or close path removes the consumer
+// from its channel, then calls this before it writes its reply: every delivery
+// for that consumer is then either on the wire before the reply or dropped,
+// because ConsumersDirty is set before the mark, so the loop rediscovers
+// consumers before it reads the fan-in again. RabbitMQ gives the same
+// guarantee by having the queue send cancel-ok on the channel's behalf
+// (rabbit_channel.erl cancel_consumer/4). The loop pays nothing for this
+// outside its miss branch.
+func (s *Server) fenceDeliveries(conn *protocol.Connection) {
+	conn.ConsumersDirty.Store(true)
+	v, ok := s.runtimes.Load(conn)
+	if !ok {
+		return
+	}
+	rt := v.(*connRuntime)
+	done := make(chan struct{})
+	rt.fenceMu.Lock()
+	fanIn := rt.fenceFanIn
+	if fanIn == nil {
+		rt.fenceMu.Unlock()
+		return
+	}
+	rt.fenceWaiters = append(rt.fenceWaiters, done)
+	rt.fenceMu.Unlock()
+	select {
+	case fanIn <- deliveryFenceMark:
+	case <-done: // an earlier mark, or the loop's exit, passed this fence
+		return
+	}
+	<-done
+}
+
+// passDeliveryFence releases every fence registered so far. The loop calls it
+// only with nothing in flight and before its next ConsumersDirty check.
+func (rt *connRuntime) passDeliveryFence() {
+	rt.fenceMu.Lock()
+	waiters := rt.fenceWaiters
+	rt.fenceWaiters = nil
+	rt.fenceMu.Unlock()
+	for _, done := range waiters {
+		close(done)
+	}
+}
+
+// drainConsumerDeliveries returns once every delivery a cancelled consumer's
+// dispatcher handed over is on the wire. The dispatcher has exited and the
+// consumer is still on its channel, so its forwarder carries a mark behind its
+// last delivery and the loop writes each of them before it reaches the mark.
+// RabbitMQ delivers what the queue sent before the cancel ahead of cancel-ok
+// (rabbit_channel.erl cancel_consumer/4); an auto-ack delivery is already
+// settled, so dropping it would lose the message, and a manual-ack one stays
+// the channel's to settle.
+func (s *Server) drainConsumerDeliveries(conn *protocol.Connection, consumer *protocol.Consumer) {
+	v, ok := s.runtimes.Load(conn)
+	if !ok {
+		return
+	}
+	rt := v.(*connRuntime)
+	mark := &protocol.Delivery{Message: drainMarkMessage}
+	done := make(chan struct{})
+	rt.fenceMu.Lock()
+	if rt.fenceFanIn == nil {
+		rt.fenceMu.Unlock()
+		return
+	}
+	if rt.drainWaiters == nil {
+		rt.drainWaiters = make(map[*protocol.Delivery]chan struct{})
+	}
+	rt.drainWaiters[mark] = done
+	rt.fenceMu.Unlock()
+	// A consumer the loop has not discovered yet gets its forwarder now.
+	conn.ConsumersDirty.Store(true)
+	select {
+	case consumer.Messages <- mark:
+	case <-done: // the loop exited
+		return
+	}
+	<-done
+}
+
+// passDrainMark releases the cancel that sent mark.
+func (rt *connRuntime) passDrainMark(mark *protocol.Delivery) {
+	rt.fenceMu.Lock()
+	done := rt.drainWaiters[mark]
+	delete(rt.drainWaiters, mark)
+	rt.fenceMu.Unlock()
+	if done != nil {
+		close(done)
+	}
+}
+
+// passDeliveryMark passes a fence or drain mark the loop took from the
+// fan-in. It reports false for a delivery.
+func (rt *connRuntime) passDeliveryMark(delivery *protocol.Delivery) bool {
+	switch {
+	case delivery == deliveryFenceMark:
+		rt.passDeliveryFence()
+	case delivery.Message == drainMarkMessage:
+		rt.passDrainMark(delivery)
+	default:
+		return false
+	}
+	return true
+}
+
 // forwardConsumerMessages runs in a per-consumer goroutine, forwarding
 // deliveries from the consumer's Messages channel to the shared fan-in
 // channel. Exits when the Messages channel is closed or stop is signaled,
@@ -30,17 +150,22 @@ type consumerInfo struct {
 //
 // Flow control: before forwarding, a single atomic load of channel.FlowActive
 // gates the send. When flow is inactive the goroutine parks on FlowWake until
-// flow resumes or stop closes (zero overhead in the common active case).
-func forwardConsumerMessages(channel *protocol.Channel, msgChan chan *protocol.Delivery, fanIn chan<- *protocol.Delivery, stop <-chan struct{}) int {
+// flow resumes, the consumer is cancelled, or stop closes (zero overhead in the
+// common active case).
+func forwardConsumerMessages(channel *protocol.Channel, msgChan chan *protocol.Delivery, cancelled <-chan struct{}, fanIn chan<- *protocol.Delivery, stop <-chan struct{}) int {
 	for {
 		select {
 		case delivery, ok := <-msgChan:
 			if !ok {
 				return 0
 			}
+		flow:
 			for !channel.FlowActive.Load() {
 				select {
 				case <-channel.FlowWake:
+				case <-cancelled:
+					// A cancelled consumer's deliveries drain before cancel-ok.
+					break flow
 				case <-stop:
 					return releaseDiscardedDelivery(delivery)
 				}
@@ -122,7 +247,7 @@ func (s *Server) discoverConsumers(
 				rt.deliveryForwarders.Add(1)
 				s.goConn(rt, "forwarder", func() {
 					defer rt.deliveryForwarders.Done()
-					dropped := forwardConsumerMessages(channel, consumer.Messages, fanIn, stop)
+					dropped := forwardConsumerMessages(channel, consumer.Messages, consumer.Cancel, fanIn, stop)
 					if consumer.NoAck {
 						dropped += drainConsumerBodyLeases(consumer.Messages)
 					}
@@ -181,6 +306,23 @@ func (s *Server) consumerDeliveryLoop(rt *connRuntime) {
 	timeout := time.NewTimer(selectTimeout)
 	defer timeout.Stop()
 
+	rt.fenceMu.Lock()
+	rt.fenceFanIn = fanIn
+	rt.fenceMu.Unlock()
+	// Runs first among the deferred calls: once the loop returns, nothing it
+	// took can reach the wire, so every fence is passed.
+	defer func() {
+		rt.fenceMu.Lock()
+		rt.fenceFanIn = nil
+		drains := rt.drainWaiters
+		rt.drainWaiters = nil
+		rt.fenceMu.Unlock()
+		rt.passDeliveryFence()
+		for _, done := range drains {
+			close(done)
+		}
+	}()
+
 	stopAllForwarders := func() {
 		for id, stop := range forwarders {
 			close(stop)
@@ -217,6 +359,8 @@ func (s *Server) consumerDeliveryLoop(rt *connRuntime) {
 
 		if len(consumerInfos) == 0 {
 			s.recordDiscardedAutoAckDeliveries(drainConsumerBodyLeases(fanIn))
+			// The drain may have taken a fence mark; nothing is in flight.
+			rt.passDeliveryFence()
 			time.Sleep(10 * time.Millisecond)
 			continue
 		}
@@ -242,6 +386,9 @@ func (s *Server) consumerDeliveryLoop(rt *connRuntime) {
 
 			info, exists := consumerInfos[delivery.ConsumerID]
 			if !exists {
+				if rt.passDeliveryMark(delivery) {
+					continue
+				}
 				delivery.ReleaseBody()
 				// Consumer was removed after forwarding; the delivery is
 				// dropped without requeue. This is a SILENT message-loss path:
@@ -292,7 +439,7 @@ func (s *Server) consumerDeliveryLoop(rt *connRuntime) {
 			}
 
 			// Process any extras from other consumers
-			if !s.sendExtraDeliveries(conn, consumerInfos, extras) {
+			if !s.sendExtraDeliveries(rt, consumerInfos, extras) {
 				return
 			}
 
@@ -312,12 +459,19 @@ func (s *Server) consumerDeliveryLoop(rt *connRuntime) {
 // when a TCP write error closed the connection (the caller must return).
 //
 // The per-consumer send and the error cleanup deliberately mirror the main
-// batch path above so the two cannot drift.
-func (s *Server) sendExtraDeliveries(conn *protocol.Connection, consumerInfos map[string]*consumerInfo, extras []*protocol.Delivery) bool {
+// batch path above so the two cannot drift. A fence or drain mark among the
+// extras is passed after the last extra is written, when nothing is in flight.
+func (s *Server) sendExtraDeliveries(rt *connRuntime, consumerInfos map[string]*consumerInfo, extras []*protocol.Delivery) bool {
+	conn := rt.conn
+	var marks []*protocol.Delivery
 	for i := 0; i < len(extras); i++ {
 		extra := extras[i]
 		extraInfo, exists := consumerInfos[extra.ConsumerID]
 		if !exists {
+			if isDeliveryMark(extra) {
+				marks = append(marks, extra)
+				continue
+			}
 			extra.ReleaseBody()
 			// The consumer was removed after its delivery was forwarded. The
 			// delivery is dropped without requeue; for a NoAck consumer the
@@ -343,6 +497,9 @@ func (s *Server) sendExtraDeliveries(conn *protocol.Connection, consumerInfos ma
 			return false
 		}
 	}
+	for _, mark := range marks {
+		rt.passDeliveryMark(mark)
+	}
 	return true
 }
 
@@ -354,6 +511,9 @@ func (s *Server) sendExtraDeliveries(conn *protocol.Connection, consumerInfos ma
 func (s *Server) requeueFailedDeliveries(batch []*protocol.Delivery, extras []*protocol.Delivery) {
 	var requeued, dropped int
 	count := func(d *protocol.Delivery) {
+		if isDeliveryMark(d) {
+			return // a fence or drain mark: the loop's exit passes it
+		}
 		defer d.ReleaseBody()
 		if s.requeueSingleDelivery(d) {
 			requeued++

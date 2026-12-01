@@ -131,7 +131,7 @@ func runConsume(srv *Server, p *ctagPipe, channelID uint16, payload []byte) <-ch
 // handler's queue-existence path is satisfied.
 func declareCtagQueue(t *testing.T, srv *Server, name string) {
 	t.Helper()
-	if _, err := srv.Broker.DeclareQueue(name, false, false, false, nil); err != nil {
+	if _, err := srv.Broker.DeclareQueue(name, true, false, false, nil); err != nil {
 		t.Fatalf("declare queue %q: %v", name, err)
 	}
 }
@@ -523,6 +523,8 @@ func TestQueueDelete_NotifyConsumersCancelledIsIdentityScoped(t *testing.T) {
 
 		p := newCtagPipe(t)
 		p.conn.ID = fmt.Sprintf("notify-conn-%d", round)
+		// A server basic.cancel goes only to a client that advertises it.
+		p.conn.ClientProperties = map[string]interface{}{"capabilities": map[string]interface{}{"consumer_cancel_notify": true}}
 		ch1 := p.channel(1)
 		ch2 := p.channel(2)
 

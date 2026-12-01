@@ -29,7 +29,7 @@ func TestWire_HeartbeatZero_ConnectionSurvives(t *testing.T) {
 
 	ch, err := conn.Channel()
 	require.NoError(t, err)
-	_, err = ch.QueueDeclare("hb-q", false, true, false, false, nil)
+	_, err = ch.QueueDeclare("hb-q", true, true, false, false, nil)
 	require.NoError(t, err)
 
 	for i := 0; i < 11; i++ {

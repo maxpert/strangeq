@@ -39,7 +39,8 @@ func checkAssignmentCreditAndPendingDelivery(t *testing.T, replicaBodies, compre
 	require.NoError(t, writer.Confirm(false))
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
-	bodies := [][]byte{bytes.Repeat([]byte{1}, 64<<10), bytes.Repeat([]byte{2}, 64<<10), bytes.Repeat([]byte{3}, 64<<10)}
+	bodies := [][]byte{bytes.Repeat([]byte{1}, 64<<10), bytes.Repeat([]byte{2}, 64<<10), bytes.Repeat([]byte{3}, 64<<10),
+		bytes.Repeat([]byte{4}, 64<<10)}
 	for _, body := range bodies {
 		confirm, err := writer.PublishWithDeferredConfirmWithContext(ctx, "", queue, true, false,
 			amqp.Publishing{Body: body, DeliveryMode: amqp.Persistent})
@@ -74,19 +75,34 @@ func checkAssignmentCreditAndPendingDelivery(t *testing.T, replicaBodies, compre
 			return amqp.Delivery{}
 		}
 	}
+	expectNone := func(what string) {
+		t.Helper()
+		select {
+		case <-deliveries:
+			t.Fatal(what)
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
 	first, second := next(bodies[0]), next(bodies[1])
-	waitClusterQueueDepth(t, &nodes[2], queue, 1, 2)
+	waitClusterQueueDepth(t, &nodes[2], queue, 2, 2)
+	expectNone("a third delivery while the prefetch of two is taken")
+	// basic.qos with global=false sets the prefetch of the channel's next
+	// consumers only (RabbitMQ 4.4 rabbit_channel.erl handle_method basic.qos
+	// global=false sets conf.consumer_prefetch, read by basic.consume); the
+	// running consumer keeps its credit of two.
 	require.NoError(t, reader.Qos(1, 0, false))
 	require.NoError(t, first.Ack(false))
-	waitClusterQueueDepth(t, &nodes[2], queue, 1, 1)
-	select {
-	case <-deliveries:
-		t.Fatal("credit reduction allowed a third delivery while one flight remained")
-	default:
-	}
+	third := next(bodies[2])
+	waitClusterQueueDepth(t, &nodes[2], queue, 1, 2)
+	expectNone("a fourth delivery while the credit of two is taken")
 	require.NoError(t, second.Ack(false))
-	_ = next(bodies[2])
+	_ = next(bodies[3])
+	require.NoError(t, third.Ack(false))
+	// The cancel leaves the fourth unacknowledged on the channel (RabbitMQ
+	// 4.4); the channel's close requeues it.
 	require.NoError(t, reader.Cancel(consumer, false))
+	waitClusterQueueDepth(t, &nodes[2], queue, 0, 1)
+	require.NoError(t, reader.Close())
 	waitClusterQueueDepth(t, &nodes[2], queue, 1, 0)
 
 	for i := range nodes {
@@ -103,7 +119,7 @@ func checkAssignmentCreditAndPendingDelivery(t *testing.T, replicaBodies, compre
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.True(t, delivery.Redelivered)
-	require.True(t, bytes.Equal(bodies[2], delivery.Body), "the outstanding assignment must requeue exact bytes")
+	require.True(t, bytes.Equal(bodies[3], delivery.Body), "the outstanding assignment must requeue exact bytes")
 	require.NoError(t, delivery.Ack(false))
 	waitClusterQueueDepth(t, &nodes[2], queue, 0, 0)
 }

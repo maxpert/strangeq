@@ -91,7 +91,7 @@ go run ./cmd/perftest -url amqp://guest:guest@localhost:5672/ \
 | `-drain-timeout` | 30s | How long to drain the backlog after the publish window before counting the rest as lost |
 | `-size` | 1024 | Message body size in bytes |
 | `-body` | `default` | `default` (zero-filled) or `random` (unique high-entropy body per message) |
-| `-durable` | false | Durable queues and persistent messages |
+| `-durable` | true | Durable queues and persistent messages. `-durable=false` declares non-durable, non-exclusive queues, which RabbitMQ 4.3+ and StrangeQ refuse unless `deprecated_features.permit.transient_nonexcl_queues` is set |
 | `-persistent` | follows `-durable` | Persistent messages, set on its own. `-durable -persistent=false` sends transient messages to a durable queue |
 | `-confirm` | false | Publisher confirms. The run fails if any publish is never confirmed |
 | `-confirm-grace` | 15s | How long to wait for outstanding confirms after the run |
@@ -107,7 +107,7 @@ go run ./cmd/perftest -url amqp://guest:guest@localhost:5672/ \
 | `-fanout` | false | Bind all queues to one fanout exchange (`-exchange`, default `<queue>-fanout`) and publish to it |
 | `-dlx` | false | Dead-lettering run: each source queue dead-letters to `<queue>-dlq-i`, source consumers reject without requeue, DLQ consumers ack, and the run reconciles confirmed messages against DLQ deliveries. Needs `-durable` and `-confirm` |
 | `-dlq-consumers` | 0 | DLQ consumers with `-dlx` (0 = same as `-consumers`) |
-| `-queue-type` | (empty) | `x-queue-type` on every queue (`classic` or `quorum`). With `-dlx`, `quorum` or empty also sets `x-dead-letter-strategy=at-least-once` and `x-overflow=reject-publish` |
+| `-queue-type` | (empty) | `x-queue-type` on every queue (`classic` or `quorum`). With `-dlx`, `quorum` also sets `x-dead-letter-strategy=at-least-once` and `x-overflow=reject-publish` |
 | `-role` | `all` | `all`, `producer` or `consumer`, so the two sides can run as separate processes on the same queues |
 
 ## Output

@@ -20,8 +20,8 @@ func newTestCollector(t *testing.T) *Collector {
 func TestPublishDeliveryCounters(t *testing.T) {
 	c := newTestCollector(t)
 	c.RecordPublishRefused("x_max_length")
-	c.RecordPublishRefused("queue_closed")
-	c.RecordPublishRefused("queue_closed")
+	c.RecordPublishRefused("unresolved")
+	c.RecordPublishRefused("unresolved")
 	c.RecordConsumerRegisterError()
 	c.RecordDepthGateArmed()
 	c.RecordReaderPaused()
@@ -30,7 +30,7 @@ func TestPublishDeliveryCounters(t *testing.T) {
 	c.RecordDeliveriesDropped("consumer_removed", 1)
 
 	assert.Equal(t, 1.0, testutil.ToFloat64(c.PublishRefusedTotal.WithLabelValues("x_max_length")))
-	assert.Equal(t, 2.0, testutil.ToFloat64(c.PublishRefusedTotal.WithLabelValues("queue_closed")))
+	assert.Equal(t, 2.0, testutil.ToFloat64(c.PublishRefusedTotal.WithLabelValues("unresolved")))
 	assert.Equal(t, 1.0, testutil.ToFloat64(c.ConsumerRegisterErrorsTotal))
 	assert.Equal(t, 1.0, testutil.ToFloat64(c.DepthGateArmedTotal))
 	assert.Equal(t, 1.0, testutil.ToFloat64(c.ReaderPausedTotal))

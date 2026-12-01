@@ -71,7 +71,7 @@ func TestWire_ChannelError404_OtherChannelSurvives(t *testing.T) {
 
 	ch2, err := conn.Channel()
 	require.NoError(t, err)
-	_, err = ch2.QueueDeclare("iso-q", false, true, false, false, nil)
+	_, err = ch2.QueueDeclare("iso-q", true, true, false, false, nil)
 	require.NoError(t, err)
 	require.NoError(t, ch2.Confirm(false))
 
@@ -126,7 +126,7 @@ func TestWire_ChannelError406_TypeMismatch_OtherChannelSurvives(t *testing.T) {
 
 	ch2, err := conn.Channel()
 	require.NoError(t, err)
-	_, err = ch2.QueueDeclare("iso-q2", false, true, false, false, nil)
+	_, err = ch2.QueueDeclare("iso-q2", true, true, false, false, nil)
 	require.NoError(t, err)
 
 	ch1, err := conn.Channel()
@@ -174,7 +174,7 @@ func TestWire_ChannelError403_Authz_OtherChannelSurvives(t *testing.T) {
 	require.NoError(t, err)
 	ach, err := admin.Channel()
 	require.NoError(t, err)
-	_, err = ach.QueueDeclare("authz-q", false, true, false, false, nil)
+	_, err = ach.QueueDeclare("authz-q", true, true, false, false, nil)
 	require.NoError(t, err)
 	require.NoError(t, ach.Close())
 	require.NoError(t, admin.Close())
@@ -187,7 +187,7 @@ func TestWire_ChannelError403_Authz_OtherChannelSurvives(t *testing.T) {
 	require.NoError(t, err)
 	closeCh := ch1.NotifyClose(make(chan *amqp.Error, 1))
 
-	_, err = ch1.QueueDeclare("forbidden-q", false, true, false, false, nil)
+	_, err = ch1.QueueDeclare("forbidden-q", true, true, false, false, nil)
 	require.Error(t, err)
 	var amqpErr *amqp.Error
 	require.True(t, errors.As(err, &amqpErr))
@@ -229,7 +229,7 @@ func TestWire_DeniedPublish_ContentFramesDiscarded(t *testing.T) {
 	require.NoError(t, err)
 	ach, err := admin.Channel()
 	require.NoError(t, err)
-	_, err = ach.QueueDeclare("w-q", false, true, false, false, nil)
+	_, err = ach.QueueDeclare("w-q", true, true, false, false, nil)
 	require.NoError(t, err)
 	require.NoError(t, ach.Close())
 	require.NoError(t, admin.Close())
@@ -281,7 +281,7 @@ func TestWire_ChannelError_UnackedRequeued(t *testing.T) {
 	require.NoError(t, err)
 	// NOT auto-delete: the queue must survive its last consumer going away
 	// (that is exactly what the test exercises).
-	_, err = setup.QueueDeclare("rq-q", false, false, false, false, nil)
+	_, err = setup.QueueDeclare("rq-q", true, false, false, false, nil)
 	require.NoError(t, err)
 	require.NoError(t, setup.Publish("", "rq-q", false, false, amqp.Publishing{Body: []byte("rq-1")}))
 
@@ -335,7 +335,7 @@ func TestWire_ChannelError_FramesDiscardedUntilCloseOK(t *testing.T) {
 	r.expectChannelClose(1, 404)
 
 	// A queue.declare on the closing channel must be discarded silently.
-	decl := &protocol.QueueDeclareMethod{Queue: "late-q"}
+	decl := &protocol.QueueDeclareMethod{Queue: "late-q", Durable: true}
 	data, err = decl.Serialize()
 	require.NoError(t, err)
 	r.send(1, 50, 10, data)
@@ -459,7 +459,7 @@ func TestWire_UnclassifiedBrokerError_Gets541NotEOF(t *testing.T) {
 	closeCh := conn.NotifyClose(make(chan *amqp.Error, 1))
 	ch, err := conn.Channel()
 	require.NoError(t, err)
-	_, err = ch.QueueDeclare("purge-q", false, true, false, false, nil)
+	_, err = ch.QueueDeclare("purge-q", true, true, false, false, nil)
 	require.NoError(t, err)
 	_, _ = ch.QueuePurge("purge-q", false)
 

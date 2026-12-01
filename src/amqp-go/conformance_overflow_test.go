@@ -70,10 +70,12 @@ func TestConformance_OverflowRejectPublish(t *testing.T) {
 		assert.Equal(t, 1, readyCount(t, ch, q), "refused publish on a plain channel is silently dropped")
 	})
 
-	// Mandatory + reject-publish (non-confirm).
-	// RabbitMQ: mandatory covers only unroutable messages; a routable-but-full
-	// message is not returned (silently dropped). StrangeQ extension: returns it
-	// via basic.return with reply-code 312/NO_ROUTE. Documented divergence.
+	// Mandatory + reject-publish (non-confirm): parity.
+	// mandatory covers only messages that route to no queue, so a routable-but-full
+	// message is dropped without a basic.return on both brokers.
+	// RabbitMQ: rabbit_amqqueue_process.erl send_reject_publish(#delivery{confirm =
+	// false}) is a no-op; rabbit_channel.erl process_routing_mandatory/5 returns only
+	// for RoutedToQs = [].
 	t.Run("D1_MandatoryRejectPublish_ReturnBehaviour", func(t *testing.T) {
 		_, ch := b.dial(t)
 		returns := ch.NotifyReturn(make(chan amqp.Return, 4))
@@ -83,18 +85,12 @@ func TestConformance_OverflowRejectPublish(t *testing.T) {
 		require.NoError(t, ch.PublishWithContext(t.Context(), "", q, true /*mandatory*/, false, amqp.Publishing{Body: []byte("a")}))
 		require.NoError(t, ch.PublishWithContext(t.Context(), "", q, true /*mandatory*/, false, amqp.Publishing{Body: []byte("b")}))
 
-		expectReturn := expectByTarget(t, "mandatory+reject-publish-return", false /*rabbit: no return*/, true /*strangeq: returns*/)
 		select {
 		case r := <-returns:
-			lockLog(t, "mandatory reject-publish basic.return", map[string]any{"reply-code": r.ReplyCode, "reply-text": r.ReplyText})
-			assert.True(t, expectReturn, "target=%s: received a basic.return for a routable-but-full mandatory publish", confTarget())
-			if !targetIsRabbit() {
-				// StrangeQ reuses 312/NO_ROUTE for this extension path.
-				assert.Equal(t, uint16(312), r.ReplyCode, "StrangeQ reject-publish+mandatory return reuses 312/NO_ROUTE")
-			}
+			assert.Failf(t, "unexpected basic.return", "target=%s: routable-but-full mandatory publish returned %d %s", confTarget(), r.ReplyCode, r.ReplyText)
 		case <-time.After(2 * time.Second):
-			assert.False(t, expectReturn, "target=%s: no basic.return arrived", confTarget())
 		}
+		assert.Equal(t, 1, readyCount(t, ch, q), "the refused publish is dropped")
 	})
 
 	// Fan-out where any reject-publish target is full.

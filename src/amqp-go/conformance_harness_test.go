@@ -7,7 +7,7 @@
 //
 //	# embedded StrangeQ unified Raft engine (default):
 //	go test -tags=conformance -run TestConformance . -v
-//	# real RabbitMQ 4.x in docker on localhost:5672:
+//	# real RabbitMQ 4.x in docker on localhost:5672 (AMQP_RABBIT_URI overrides it):
 //	AMQP_TARGET=rabbitmq go test -tags=conformance -run TestConformance . -v
 //
 // Method: every expected wire value is captured against real RabbitMQ 4.3.2
@@ -78,6 +78,15 @@ func confTarget() string {
 
 func targetIsRabbit() bool { return confTarget() == "rabbitmq" }
 
+// rabbitURI is the RabbitMQ target's address: AMQP_RABBIT_URI, or the local
+// default broker.
+func rabbitURI() string {
+	if uri := os.Getenv("AMQP_RABBIT_URI"); uri != "" {
+		return uri
+	}
+	return "amqp://guest:guest@localhost:5672/"
+}
+
 // expectByTarget returns the value the active target must produce. When the two
 // operands differ, the case is a documented divergence (both values live here in
 // source, so the divergence is legible and passes on both brokers); when equal
@@ -141,7 +150,7 @@ func newConfBrokerCfg(t *testing.T, mutate func(*config.AMQPConfig)) *confBroker
 	t.Helper()
 	b := &confBroker{t: t, target: confTarget()}
 	if b.target == "rabbitmq" {
-		b.uri = "amqp://guest:guest@localhost:5672/"
+		b.uri = rabbitURI()
 		return b
 	}
 	b.storeDir = t.TempDir()

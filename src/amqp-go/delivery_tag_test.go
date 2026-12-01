@@ -117,7 +117,7 @@ func deliveryTagWarmGlobalTag(t *testing.T, uri string, n int) {
 		t.Fatalf("warmup channel: %v", err)
 	}
 	q := "dtag-warmup"
-	if _, err := ch.QueueDeclare(q, false, false, false, false, nil); err != nil {
+	if _, err := ch.QueueDeclare(q, true, false, false, false, nil); err != nil {
 		t.Fatalf("warmup declare: %v", err)
 	}
 	for i := 0; i < n; i++ {
@@ -171,7 +171,7 @@ func TestDeliveryTag_PerChannelDeliveryTagSequence(t *testing.T) {
 	qA := "dtag-seq-A"
 	qB := "dtag-seq-B"
 	for _, q := range []string{qA, qB} {
-		if _, err := ch.QueueDeclare(q, false, false, false, false, nil); err != nil {
+		if _, err := ch.QueueDeclare(q, true, false, false, false, nil); err != nil {
 			t.Fatalf("declare %s: %v", q, err)
 		}
 	}
@@ -249,7 +249,7 @@ func TestDeliveryTag_InterleavedSingleAckExactSettle(t *testing.T) {
 		t.Fatalf("qos: %v", err)
 	}
 	for _, q := range []string{qA, qB} {
-		if _, err := ch.QueueDeclare(q, false, false, false, false, nil); err != nil {
+		if _, err := ch.QueueDeclare(q, true, false, false, false, nil); err != nil {
 			t.Fatalf("declare %s: %v", q, err)
 		}
 	}
@@ -390,7 +390,7 @@ func TestDeliveryTag_CumulativeMultiAckAcrossQueues(t *testing.T) {
 		t.Fatalf("qos: %v", err)
 	}
 	for _, q := range []string{qA, qB} {
-		if _, err := ch.QueueDeclare(q, false, false, false, false, nil); err != nil {
+		if _, err := ch.QueueDeclare(q, true, false, false, false, nil); err != nil {
 			t.Fatalf("declare %s: %v", q, err)
 		}
 	}
@@ -509,7 +509,7 @@ func TestDeliveryTag_AckAllWithDeliveryTagZero(t *testing.T) {
 		t.Fatalf("qos: %v", err)
 	}
 	for _, q := range []string{qA, qB} {
-		if _, err := ch.QueueDeclare(q, false, false, false, false, nil); err != nil {
+		if _, err := ch.QueueDeclare(q, true, false, false, false, nil); err != nil {
 			t.Fatalf("declare %s: %v", q, err)
 		}
 	}

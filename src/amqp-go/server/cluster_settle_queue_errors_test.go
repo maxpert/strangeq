@@ -16,7 +16,15 @@ import (
 // them.
 func queueErrorsHarness(t *testing.T, submitter ClusterSubmitter) *frameHarness {
 	t.Helper()
+	return queueErrorsHarnessWithPrefetch(t, submitter, 100)
+}
+
+// queueErrorsHarnessWithPrefetch registers the manual consumer with prefetch,
+// which stays its credit for life (basic.qos never changes a live consumer's).
+func queueErrorsHarnessWithPrefetch(t *testing.T, submitter ClusterSubmitter, prefetch uint16) *frameHarness {
+	t.Helper()
 	h := newFrameHarness(t, submitter, 10)
+	h.manualPrefetch = prefetch
 	h.declare("jobs", nil)
 	h.publish("jobs", "m0", "m1", "m2", "m3")
 	h.registerManualConsumer("jobs", 4)
@@ -33,18 +41,17 @@ func queueErrorsHarness(t *testing.T, submitter ClusterSubmitter) *frameHarness 
 // arithmetic must hand back exactly the room that the acks open.
 func TestAckClaimRunLimitGuards(t *testing.T) {
 	t.Run("room_is_credit_minus_holds_plus_acks", func(t *testing.T) {
-		h := queueErrorsHarness(t, &settleRuntime{applies: true})
-		h.b.updateConsumerPrefetch("manual", 5) // credit 5, holds 4
+		h := queueErrorsHarnessWithPrefetch(t, &settleRuntime{applies: true}, 5) // credit 5, holds 4
 		require.EqualValues(t, 2, h.entry.ackClaimRunLimit(1))
 		require.EqualValues(t, 3, h.entry.ackClaimRunLimit(2))
-		h.b.updateConsumerPrefetch("manual", 100)
-		require.EqualValues(t, clusterqueue.MaxClaimBatchMessages, h.entry.ackClaimRunLimit(64), "a claim never exceeds one batch")
+		wide := queueErrorsHarness(t, &settleRuntime{applies: true}) // credit 100, holds 4
+		require.EqualValues(t, clusterqueue.MaxClaimBatchMessages, wide.entry.ackClaimRunLimit(64), "a claim never exceeds one batch")
 	})
 
-	t.Run("no_room_after_prefetch_is_lowered", func(t *testing.T) {
-		h := queueErrorsHarness(t, &settleRuntime{applies: true})
-		h.b.updateConsumerPrefetch("manual", 1) // holds 4 now exceed credit 1
-		require.Zero(t, h.entry.ackClaimRunLimit(3), "credit 1 - holds 4 + 3 acks leaves nothing to claim")
+	t.Run("no_room_while_the_window_projects_claims", func(t *testing.T) {
+		h := queueErrorsHarnessWithPrefetch(t, &settleRuntime{applies: true}, 4) // credit 4, holds 4
+		h.entry.session.projected = 3                                            // in-flight window commands that settle and claim in full
+		require.Zero(t, h.entry.ackClaimRunLimit(3), "credit 4 - holds 4 - projected 3 + 3 acks leaves nothing to claim")
 		require.EqualValues(t, 1, h.entry.ackClaimRunLimit(4))
 	})
 
@@ -68,8 +75,7 @@ func TestAckClaimRunLimitGuards(t *testing.T) {
 	}
 	for _, g := range guards {
 		t.Run(g.name, func(t *testing.T) {
-			h := queueErrorsHarness(t, &settleRuntime{applies: true})
-			h.b.updateConsumerPrefetch("manual", 5)
+			h := queueErrorsHarnessWithPrefetch(t, &settleRuntime{applies: true}, 5)
 			require.EqualValues(t, 2, h.entry.ackClaimRunLimit(1), "without the guard there is room")
 			g.apply(t, h)
 			require.Zero(t, h.entry.ackClaimRunLimit(1))
@@ -77,8 +83,7 @@ func TestAckClaimRunLimitGuards(t *testing.T) {
 	}
 
 	t.Run("replaced_consumer_entry", func(t *testing.T) {
-		h := queueErrorsHarness(t, &settleRuntime{applies: true})
-		h.b.updateConsumerPrefetch("manual", 5)
+		h := queueErrorsHarnessWithPrefetch(t, &settleRuntime{applies: true}, 5)
 		h.b.mu.Lock()
 		delete(h.b.consumers, "manual")
 		h.b.mu.Unlock()
@@ -116,6 +121,29 @@ func TestAckClaimRunLimitGuards(t *testing.T) {
 		require.True(t, b.appliesAckAndClaim(), "only the session kind keeps it from piggybacking")
 		require.Zero(t, entry.ackClaimRunLimit(1))
 	})
+}
+
+// ackClaimLimitLocked sizes the claim a cumulative ack carries on the frame
+// path. Holds never exceed credit today, but the limit must stay 0 rather than
+// wrap to ~4.29e9 if they ever do: a ClaimLimit above MaxClaimBatchMessages
+// makes the AckAndClaim invalid, so the ack itself would fail.
+func TestAckClaimLimitLockedNeverWraps(t *testing.T) {
+	limit := func(h *frameHarness, settled int) uint32 {
+		h.b.mu.Lock()
+		defer h.b.mu.Unlock()
+		return h.b.ackClaimLimitLocked(clusterDelivery{Session: h.entry.session, Consumer: h.entry.id}, settled)
+	}
+	settle := &settleRuntime{applies: true}
+	frame := struct {
+		ClusterSubmitter
+		clusterAckClaimCommand
+		clusterAckClaimSupport
+	}{clusterSubmitFunc(settle.Submit), settle, frameAckClaim{}}
+	h := queueErrorsHarnessWithPrefetch(t, frame, 6) // credit 6, holds 4
+	require.EqualValues(t, 3, limit(h, 1), "credit 6 - holds 4 + 1 settled")
+	h.entry.session.holds.Store(8) // an over-claim of credit + 2
+	defer h.entry.session.holds.Store(4)
+	require.Zero(t, limit(h, 1), "credit 6 - holds 8 + 1 settled is negative, so nothing is claimed")
 }
 
 // assignmentApplyingPeer is an assignments runtime that also applies AckAndClaim.

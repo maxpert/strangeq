@@ -104,7 +104,7 @@ func probeQueueBindArgsDecode(t *testing.T, uri string) bool {
 	if err := ch.ExchangeDeclare("probe-hx", "headers", false, false, false, false, nil); err != nil {
 		return false
 	}
-	q, err := ch.QueueDeclare("probe-hq", false, false, false, false, nil)
+	q, err := ch.QueueDeclare("probe-hq", true, false, false, false, nil)
 	if err != nil {
 		return false
 	}

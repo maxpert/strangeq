@@ -209,15 +209,9 @@ func TestClusterManualAckFrameRefillsInOneCommandWhenRuntimeSupportsIt(t *testin
 				case <-time.After(2 * time.Second):
 					t.Fatal("consumer did not park in the actual readiness entry point")
 				}
-				// The consumer already exhausted the ready queue. Reduce its
-				// credit while parked, then publish without releasing the wait:
-				// only installed refill may interrupt this request.
-				qos, err := (&protocol.BasicQosMethod{PrefetchCount: 1}).Serialize()
-				require.NoError(t, err)
-				push(protocol.EncodeMethodFrameForChannel(ch.ID, 60, protocol.BasicQos, qos))
-				class, method, _ = nextMethodFrame(t, output)
-				require.EqualValues(t, 60, class)
-				require.EqualValues(t, 11, method, "basic.qos-ok")
+				// The consumer already exhausted the ready queue and parked with
+				// credit to spare. Publish without releasing the wait: only
+				// installed refill may interrupt this request.
 				require.NoError(t, b.PublishMessage("", queue, &protocol.Message{Body: []byte("second")}))
 			}
 
@@ -283,12 +277,27 @@ func TestClusterManualAckFrameRefillsInOneCommandWhenRuntimeSupportsIt(t *testin
 					want = []clusterqueue.QueueCommandKind{clusterqueue.ClaimBatch, clusterqueue.ClaimBatch, clusterqueue.AckAndClaim}
 				}
 			}
+			if tc.parked {
+				// The parked consumer keeps one credit after the refill, so its
+				// dispatcher may claim again (and find the queue empty) before the
+				// barrier; anything after the refill can only be that one claim.
+				require.GreaterOrEqual(t, len(kinds), len(want))
+				require.LessOrEqual(t, len(kinds), len(want)+1, "at most one dispatcher claim follows the refill: %v", kinds)
+				for _, kind := range kinds[len(want):] {
+					require.Equal(t, clusterqueue.ClaimBatch, kind, "only a dispatcher claim may follow the refill")
+				}
+				kinds = kinds[:len(want)]
+			}
 			require.Equal(t, want, kinds, "an opted-in runtime must settle and refill in one replicated command; older runtimes retain the split path")
 			if tc.supported {
+				wantLimit := uint32(1)
+				if tc.parked {
+					wantLimit = 2 // prefetch 2, one held, one settled by this ack
+				}
 				require.Equal(t, []clusterqueue.AttemptID{entry.Attempt}, committed.command.Attempts)
-				require.EqualValues(t, 1, committed.command.ClaimLimit)
+				require.EqualValues(t, wantLimit, committed.command.ClaimLimit)
 				require.EqualValues(t, clusterqueue.MaxClaimBatchBytes, committed.command.ClaimBytes)
-				require.Equal(t, commands[len(commands)-2].Sequence+1, committed.command.Sequence)
+				require.Equal(t, commands[len(want)-2].Sequence+1, committed.command.Sequence)
 				require.EqualValues(t, 1, committed.result.Settled)
 				require.EqualValues(t, 1, committed.result.Count)
 				require.NoError(t, committed.result.ClaimErr())

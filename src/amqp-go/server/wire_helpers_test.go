@@ -359,7 +359,7 @@ func (r *rawAMQP) openChannel(ch uint16) {
 
 func (r *rawAMQP) declareQueue(ch uint16, name string) {
 	r.t.Helper()
-	m := &protocol.QueueDeclareMethod{Queue: name}
+	m := &protocol.QueueDeclareMethod{Queue: name, Durable: true}
 	data, err := m.Serialize()
 	require.NoError(r.t, err)
 	r.send(ch, 50, 10, data)

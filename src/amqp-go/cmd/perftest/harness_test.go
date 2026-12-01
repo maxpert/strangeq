@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/flate"
 	"context"
+	"github.com/maxpert/amqp-go/config"
 	"strings"
 	"testing"
 	"time"
@@ -206,7 +207,7 @@ func harnessCfg(url, queue string) benchConfig {
 	return benchConfig{
 		url: url, queue: queue, size: 64, prefetch: 100, outstanding: 100, queues: 1,
 		duration: 2 * time.Second, confirmGrace: 10 * time.Second, drainTimeout: 20 * time.Second, multiAck: 1,
-		producers: 1, consumers: 1,
+		producers: 1, consumers: 1, durable: true,
 	}
 }
 
@@ -262,7 +263,9 @@ func TestRoleProducerThenConsumer(t *testing.T) {
 }
 
 func TestPersistentIndependentOfDurable(t *testing.T) {
-	url, stop := startEmbeddedServer(t)
+	// The -durable=false cases declare non-durable, non-exclusive queues, which
+	// need deprecated_features.permit.transient_nonexcl_queues, as on RabbitMQ.
+	url, stop := startEmbeddedServer(t, func(c *config.AMQPConfig) { c.DeprecatedFeatures.Permit.TransientNonexclQueues = true })
 	defer stop()
 	yes, no := true, false
 	for _, tc := range []struct {

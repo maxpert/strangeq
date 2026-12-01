@@ -473,8 +473,17 @@ func (s *Server) writeAPIError(w http.ResponseWriter, r *http.Request, e *apiErr
 		// are actionable and reveal nothing the handler did not already state.
 		reason = "internal error"
 	}
-	env := errorEnvelope{Error: e.token, Reason: reason, RequestID: requestID(r)}
-	body, err := marshalCompact(env)
+	var body []byte
+	var err error
+	if e.term != nil {
+		body, err = marshalCompact(struct {
+			Error     string   `json:"error"`
+			Reason    []string `json:"reason"`
+			RequestID string   `json:"request_id"`
+		}{e.token, e.term, requestID(r)})
+	} else {
+		body, err = marshalCompact(errorEnvelope{Error: e.token, Reason: reason, RequestID: requestID(r)})
+	}
 	if err != nil {
 		body = []byte(`{"error":"internal_error","reason":"internal error"}`)
 	}

@@ -114,7 +114,7 @@ func TestPublish_PropertiesMappedOntoMessage(t *testing.T) {
 		"expiration":       "60000",
 		"message_id":       "msg-1",
 		"type":             "event",
-		"user_id":          "guest",
+		"user_id":          "admin", // must name the authenticated user (rabbit_channel.erl check_user_id_header)
 		"app_id":           "app-1",
 		"cluster_id":       "cluster-1",
 		"headers":          map[string]interface{}{"x-trace": "abc"},
@@ -160,8 +160,8 @@ func TestPublish_PropertiesMappedOntoMessage(t *testing.T) {
 	if msg.Type != "event" {
 		t.Errorf("Type = %q, want event", msg.Type)
 	}
-	if msg.UserID != "guest" {
-		t.Errorf("UserID = %q, want guest", msg.UserID)
+	if msg.UserID != "admin" {
+		t.Errorf("UserID = %q, want admin", msg.UserID)
 	}
 	if msg.AppID != "app-1" {
 		t.Errorf("AppID = %q, want app-1", msg.AppID)

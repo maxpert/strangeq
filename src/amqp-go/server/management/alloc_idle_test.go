@@ -35,7 +35,7 @@ func idleManagementFixture(tb testing.TB, enableManagement bool) (brokerServer *
 			tb.Error(err)
 		}
 	})
-	if _, err := srv.Broker.DeclareQueue("idle-management", false, false, false, nil); err != nil {
+	if _, err := srv.Broker.DeclareQueue("idle-management", true, false, false, nil); err != nil {
 		tb.Fatal(err)
 	}
 

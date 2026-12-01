@@ -29,8 +29,8 @@ func TestReliableDeadLetter_AMQPRestartBeforeBinding(t *testing.T) {
 	require.NoError(t, ch.ExchangeDeclare(exchange, "direct", true, false, false, false, nil))
 	_, err = ch.QueueDeclare(source, true, false, false, false, amqp.Table{
 		"x-dead-letter-exchange": exchange,
-		"x-dead-letter-strategy": "at-least-once",
-		"x-overflow":             "reject-publish",
+		"x-queue-type":           "quorum", "x-dead-letter-strategy": "at-least-once",
+		"x-overflow": "reject-publish",
 	})
 	require.NoError(t, err)
 	require.NoError(t, ch.Confirm(false))

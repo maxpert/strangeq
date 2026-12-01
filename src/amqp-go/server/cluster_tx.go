@@ -131,7 +131,7 @@ func (e *ClusterTransactionExecutor) ExecuteBatch(operations []*interfaces.Trans
 			if logical > clusterqueue.MaxPublishEnvelopeBytes {
 				return broker.ErrMaxLengthExceeded
 			}
-			record := e.broker.publishRecordWithTTL(header, op.Message.Body, op.Message.Expiration, time.Now())
+			record := e.broker.publishRecordWithTTL(header, op.Message.Body, op.Message, time.Now())
 			wireSize := len(record.Prefix) + len(record.Body)
 			item := clusterTxItem{
 				record:   record,

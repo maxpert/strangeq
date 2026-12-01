@@ -155,7 +155,9 @@ func (entry *clusterConsumer) noAckCommand(page []noAckItem) (settled int, claim
 
 // handOff sends acked messages to the consumer's channel. The room was
 // reserved before the ack, so the send waits only for an unbuffered channel.
-// It reports false when the consumer was stopped first.
+// A cancel does not stop it: an acked message exists only here, and the
+// cancel delivers it before cancel-ok. It reports false when the session ended
+// first.
 func (entry *clusterConsumer) handOff(id string, items []noAckItem) bool {
 	s := entry.session
 	for i := range items {
@@ -169,8 +171,6 @@ func (entry *clusterConsumer) handOff(id string, items []noAckItem) bool {
 			select {
 			case entry.protocol.Messages <- delivery:
 			case <-s.ctx.Done():
-				return false
-			case <-entry.protocol.Cancel:
 				return false
 			}
 		}

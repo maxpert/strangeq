@@ -180,23 +180,30 @@ func (entry *clusterConsumer) waitForPushPage(timer *time.Timer, cursor clusterq
 // the pages it returns to the dispatcher, in order. At most
 // clusterPushPagesInFlight pages are between the poll and the dispatcher, so a
 // slow consumer holds the next poll back.
-func (b *ClusterBroker) runPushPoller(entry *clusterConsumer, runtime clusterPushRuntime) {
+func (b *ClusterBroker) runPushPoller(ctx context.Context, entry *clusterConsumer, runtime clusterPushRuntime) {
 	s := entry.session
 	slots := make(chan struct{}, clusterPushPagesInFlight)
+	defer func() {
+		// Every page in flight has been handed over or released once its
+		// slot is back.
+		for range cap(slots) {
+			slots <- struct{}{}
+		}
+	}()
 	var polled clusterqueue.AttemptID
 	var prev chan struct{} // closed once the newest page has been handed over
 	var delay time.Duration
 	for {
 		select {
 		case slots <- struct{}{}:
-		case <-s.ctx.Done():
+		case <-ctx.Done():
 			return
 		}
 		b.mu.Lock()
 		after := max(polled, s.assignmentCursor, s.assignmentPage.through)
 		b.mu.Unlock()
-		ctx, cancel := context.WithTimeout(s.ctx, clusterRPCDeadline)
-		deliveries, next, depth, err := runtime.PollAssignmentPage(ctx, s.assignmentRequest(after))
+		poll, cancel := context.WithTimeout(ctx, clusterRPCDeadline)
+		deliveries, next, depth, err := runtime.PollAssignmentPage(poll, s.assignmentRequest(after))
 		cancel()
 		if err == nil && len(deliveries) == 0 {
 			err = clusterqueue.ErrEmpty
@@ -204,7 +211,9 @@ func (b *ClusterBroker) runPushPoller(entry *clusterConsumer, runtime clusterPus
 		if err != nil {
 			<-slots
 			clusterqueue.ReleaseDeliveryBodies(deliveries)
-			if s.ctx.Err() != nil {
+			if ctx.Err() != nil {
+				// The session ended, or its consumer was cancelled and the
+				// session lives on to settle what the channel holds.
 				return
 			}
 			switch {
@@ -215,7 +224,7 @@ func (b *ClusterBroker) runPushPoller(entry *clusterConsumer, runtime clusterPus
 				return
 			default:
 				delay = min(max(2*delay, clusterPushBackoffMin), clusterPushBackoffMax)
-				if !sleepContext(s.ctx, delay) {
+				if !sleepContext(ctx, delay) {
 					return
 				}
 			}
@@ -231,7 +240,7 @@ func (b *ClusterBroker) runPushPoller(entry *clusterConsumer, runtime clusterPus
 		before := prev
 		prev = done
 		if !hasBorrowed(deliveries) && (before == nil || closedChan(before)) {
-			ok := b.handoverPushPage(s, page)
+			ok := b.handoverPushPage(ctx, s, page)
 			close(done)
 			<-slots
 			if !ok {
@@ -239,7 +248,7 @@ func (b *ClusterBroker) runPushPoller(entry *clusterConsumer, runtime clusterPus
 			}
 			continue
 		}
-		go b.runPushResolve(s, page, before, done, slots)
+		go b.runPushResolve(ctx, s, page, before, done, slots)
 	}
 }
 
@@ -247,34 +256,34 @@ func (b *ClusterBroker) runPushPoller(entry *clusterConsumer, runtime clusterPus
 // per custodian chunk and without retrying, then hands the page over after its
 // predecessor. A body it doesn't resolve is read again by the dispatcher when
 // its delivery is next.
-func (b *ClusterBroker) runPushResolve(s *clusterSession, page bufferedAssignmentPage, before, done chan struct{}, slots chan struct{}) {
+func (b *ClusterBroker) runPushResolve(ctx context.Context, s *clusterSession, page bufferedAssignmentPage, before, done chan struct{}, slots chan struct{}) {
 	defer func() {
 		close(done)
 		<-slots
 	}()
 	if hasBorrowed(page.deliveries) {
-		ctx, cancel := context.WithTimeout(s.ctx, clusterBorrowedPassMax)
-		b.prefetchBorrowedDeliveries(ctx, page.deliveries)
+		pass, cancel := context.WithTimeout(ctx, clusterBorrowedPassMax)
+		b.prefetchBorrowedDeliveries(pass, page.deliveries)
 		cancel()
 	}
 	if before != nil {
 		select {
 		case <-before:
-		case <-s.ctx.Done():
+		case <-ctx.Done():
 			clusterqueue.ReleaseDeliveryBodies(page.deliveries)
 			return
 		}
 	}
-	b.handoverPushPage(s, page)
+	b.handoverPushPage(ctx, s, page)
 }
 
 // handoverPushPage buffers page for the dispatcher and wakes it, waiting for
 // the dispatcher to take the page already there when the two can't be joined.
-// It reports false, with the page released, once the session has ended.
-func (b *ClusterBroker) handoverPushPage(s *clusterSession, page bufferedAssignmentPage) bool {
+// It reports false, with the page released, once ctx, the poller's, has ended.
+func (b *ClusterBroker) handoverPushPage(ctx context.Context, s *clusterSession, page bufferedAssignmentPage) bool {
 	for {
 		b.mu.Lock()
-		if s.ctx.Err() != nil {
+		if ctx.Err() != nil {
 			b.mu.Unlock()
 			clusterqueue.ReleaseDeliveryBodies(page.deliveries)
 			return false
@@ -292,7 +301,7 @@ func (b *ClusterBroker) handoverPushPage(s *clusterSession, page bufferedAssignm
 		}
 		select {
 		case <-s.push.pageTaken:
-		case <-s.ctx.Done():
+		case <-ctx.Done():
 		}
 	}
 }

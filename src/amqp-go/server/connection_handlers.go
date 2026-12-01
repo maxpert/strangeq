@@ -415,10 +415,14 @@ func (s *Server) processConnectionMethod(conn *protocol.Connection, methodID uin
 		}
 		rt.closeHandshakeStarted.Store(true)
 		s.Log.Info("Received connection.close", zap.String("connection_id", conn.ID))
+		// Stop the delivery loop and wait for what it already took: nothing
+		// is written after close-ok (rabbit_reader.erl stops every channel
+		// before it sends connection.close_ok).
+		conn.Closed.Store(true)
+		s.fenceDeliveries(conn)
 		if err := s.sendConnectionCloseOK(conn); err != nil {
 			s.Log.Error("Failed to send connection.close-ok", zap.Error(err))
 		}
-		conn.Closed.Store(true)
 		return errClientRequestedClose
 	case protocol.ConnectionCloseOK: // Method ID 51: client answers our close
 		rt := s.runtimeFor(conn)

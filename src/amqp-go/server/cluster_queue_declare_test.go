@@ -42,7 +42,9 @@ func TestClusterQueueDeclareSemanticEquivalenceAndErrors(t *testing.T) {
 	})
 	require.ErrorIs(t, err, broker.ErrInequivalentArgs)
 	require.Contains(t, err.Error(), "inequivalent arg 'x-message-ttl' for queue 'q' in vhost '/'")
-	require.Contains(t, err.Error(), "the value '2000' of type 'signedint'")
+	// RabbitMQ 4.4 prints a value present on both sides bare (rabbit_misc.erl
+	// val/1; live: "received '1.0e3' but current is '1000'").
+	require.Contains(t, err.Error(), "received '2000' but current is '1000'")
 
 	err = declare("q", false, false, false, map[string]interface{}{
 		"x-message-ttl": int32(1000),
@@ -61,11 +63,11 @@ func TestClusterQueueDeclareMaxQueuesProtectsNewDeclarations(t *testing.T) {
 	b := NewClusterBroker(&enumerableClusterMachine{})
 	b.setMaxQueues(1)
 
-	_, err := b.DeclareQueue("q1", false, false, false, nil)
+	_, err := b.DeclareQueue("q1", true, false, false, nil)
 	require.NoError(t, err)
-	_, err = b.DeclareQueue("q1", false, false, false, nil)
+	_, err = b.DeclareQueue("q1", true, false, false, nil)
 	require.NoError(t, err, "an equivalent redeclare is allowed at the limit")
-	_, err = b.DeclareQueue("q2", false, false, false, nil)
+	_, err = b.DeclareQueue("q2", true, false, false, nil)
 	require.True(t, errors.Is(err, broker.ErrQueueLimitReached))
 	require.Contains(t, err.Error(), "queue limit in cluster (1) is reached")
 }

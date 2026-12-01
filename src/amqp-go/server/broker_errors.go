@@ -17,7 +17,7 @@ func brokerErrorReply(err error) (code uint16, text string, ok bool) {
 	switch {
 	case errors.Is(err, broker.ErrQueueLocked):
 		return amqperrors.ResourceLocked, "RESOURCE_LOCKED - " + err.Error(), true
-	case errors.Is(err, broker.ErrExchangeInternal):
+	case errors.Is(err, broker.ErrExchangeInternal), errors.Is(err, errQueueInExclusiveUse):
 		return amqperrors.AccessRefused, "ACCESS_REFUSED - " + err.Error(), true
 	case errors.Is(err, interfaces.ErrQueueNotFound), errors.Is(err, interfaces.ErrExchangeNotFound):
 		return amqperrors.NotFound, "NOT_FOUND - " + err.Error(), true
@@ -25,7 +25,7 @@ func brokerErrorReply(err error) (code uint16, text string, ok bool) {
 		errors.Is(err, broker.ErrInvalidQueueArgument), errors.Is(err, broker.ErrQueueInUse),
 		errors.Is(err, broker.ErrQueueNotEmpty), errors.Is(err, broker.ErrExchangeInUse),
 		errors.Is(err, broker.ErrInvalidBindingArgument), errors.Is(err, broker.ErrQueueLimitReached),
-		errors.Is(err, broker.ErrExchangeLimitReached):
+		errors.Is(err, broker.ErrExchangeLimitReached), errors.Is(err, broker.ErrInvalidQueueProperty):
 		return amqperrors.PreconditionFailed, "PRECONDITION_FAILED - " + err.Error(), true
 	}
 	return 0, "", false

@@ -166,7 +166,7 @@ func TestAuthzIntegrationAdminCanDeclare(t *testing.T) {
 		t.Errorf("admin should be able to declare exchange: %v", err)
 	}
 
-	_, err = ch.QueueDeclare("admin-queue", false, false, false, false, nil)
+	_, err = ch.QueueDeclare("admin-queue", true, false, false, false, nil)
 	if err != nil {
 		t.Errorf("admin should be able to declare queue: %v", err)
 	}
@@ -192,7 +192,7 @@ func TestAuthzIntegrationProducerCannotDeclare(t *testing.T) {
 	}
 
 	// Producer should not be able to declare queue
-	_, err = ch.QueueDeclare("producer-queue", false, false, false, false, nil)
+	_, err = ch.QueueDeclare("producer-queue", true, false, false, false, nil)
 	if err == nil {
 		t.Error("producer with configure=^$ should NOT be able to declare queue")
 	}
@@ -211,7 +211,7 @@ func TestAuthzIntegrationProducerCanPublish(t *testing.T) {
 	}
 	defer adminCh.Close()
 	adminCh.ExchangeDeclare("test-pub-exchange", "direct", false, false, false, false, nil)
-	_, err = adminCh.QueueDeclare("test-pub-queue", false, false, false, false, nil)
+	_, err = adminCh.QueueDeclare("test-pub-queue", true, false, false, false, nil)
 	if err != nil {
 		t.Fatalf("Failed to declare queue: %v", err)
 	}
@@ -292,7 +292,7 @@ func TestAuthzIntegrationConsumerCanConsume(t *testing.T) {
 	adminCh, _ := adminConn.Channel()
 	defer adminCh.Close()
 	adminCh.ExchangeDeclare("test-cons2-exchange", "direct", false, false, false, false, nil)
-	adminCh.QueueDeclare("test-cons2-queue", false, false, false, false, nil)
+	adminCh.QueueDeclare("test-cons2-queue", true, false, false, false, nil)
 	adminCh.QueueBind("test-cons2-queue", "rk", "test-cons2-exchange", false, nil)
 	adminCh.Publish("test-cons2-exchange", "rk", false, false, amqp.Publishing{Body: []byte("hello")})
 
@@ -335,7 +335,7 @@ func TestAuthzIntegrationRestrictedUserCanAccessOwnResources(t *testing.T) {
 	defer ch.Close()
 
 	// Restricted user should be able to declare app1-* resources
-	_, err = ch.QueueDeclare("app1-my-queue", false, false, false, false, nil)
+	_, err = ch.QueueDeclare("app1-my-queue", true, false, false, false, nil)
 	if err != nil {
 		t.Errorf("restricted user should be able to declare app1-my-queue: %v", err)
 	}
@@ -355,7 +355,7 @@ func TestAuthzIntegrationRestrictedUserCannotAccessOthersResources(t *testing.T)
 	defer ch.Close()
 
 	// Restricted user should not be able to declare app2-* resources
-	_, err = ch.QueueDeclare("app2-other-queue", false, false, false, false, nil)
+	_, err = ch.QueueDeclare("app2-other-queue", true, false, false, false, nil)
 	if err == nil {
 		t.Error("restricted user should NOT be able to declare app2-other-queue")
 	}

@@ -51,7 +51,7 @@ func (b *ClusterBroker) PublishMessageBatchResults(queue string, messages []*pro
 		}
 		logical := len(header) + len(message.Body)
 		items[i] = clusterQueuePublishItem{
-			record:  b.publishRecordWithTTL(header, message.Body, message.Expiration, now),
+			record:  b.publishRecordWithTTL(header, message.Body, message, now),
 			logical: logical,
 			wire:    4 + logical,
 		}

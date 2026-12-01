@@ -7,6 +7,15 @@ import (
 	"github.com/maxpert/amqp-go/interfaces"
 )
 
+// TransientNonexclQueuesDeniedWarning is RabbitMQ's when_denied warning for the
+// denied_by_default deprecated feature transient_nonexcl_queues
+// (rabbit_deprecated_features.erl generate_warnings1/3).
+const TransientNonexclQueuesDeniedWarning = "Feature `transient_nonexcl_queues` is deprecated.\n" +
+	"By default, this feature is not permitted anymore.\n" +
+	"The feature will be removed from a future major RabbitMQ version, regardless of the configuration; actual version to be determined.\n" +
+	"To continue using this feature when it is not permitted by default, set the following parameter in your configuration:\n" +
+	"    \"deprecated_features.permit.transient_nonexcl_queues = true\""
+
 // DefaultVHost is used in RabbitMQ-shaped error texts. Vhost scoping is out of
 // scope for now; when it lands, callers pass the real vhost.
 const DefaultVHost = "/"
@@ -28,13 +37,20 @@ var (
 	ErrQueueLimitReached      = errors.New("queue limit reached")      // 406
 	ErrExchangeLimitReached   = errors.New("exchange limit reached")   // 406
 
+	// ErrTransientNonexclQueuesDenied refuses creating a non-durable,
+	// non-exclusive queue while the deprecated feature transient_nonexcl_queues
+	// is not permitted. It is a 541 connection error, not a channel error
+	// (RabbitMQ rabbit_amqqueue.erl declare/7: protocol_error internal_error).
+	ErrTransientNonexclQueuesDenied = errors.New(TransientNonexclQueuesDeniedWarning)
+
+	// ErrInvalidQueueProperty refuses a queue flag the queue type does not
+	// support, such as an auto-delete quorum queue (406;
+	// rabbit_queue_type_util.erl check_auto_delete/1).
+	ErrInvalidQueueProperty = errors.New("invalid queue property")
+
 	// ErrNoRoute is returned when a message published with mandatory=true
 	// cannot be routed to any queue.
 	ErrNoRoute = errors.New("no route to destination queue")
-
-	// ErrQueueClosed is returned when a publish is routed to a queue whose
-	// runtime state was closed underneath it (e.g. concurrent queue.delete).
-	ErrQueueClosed = errors.New("queue closed during publish")
 
 	// ErrMaxLengthExceeded is returned when a target queue's
 	// x-overflow=reject-publish policy refuses an incoming message because the
@@ -73,6 +89,12 @@ func errNoExchange(name string) error {
 // (passive declare on a non-storage broker).
 func QueueNotFoundError(name string) error    { return errNoQueue(name) }
 func ExchangeNotFoundError(name string) error { return errNoExchange(name) }
+
+// ExchangeInternalError refuses a publish to an internal exchange
+// (rabbit_channel.erl check_internal_exchange/1).
+func ExchangeInternalError(name string) error {
+	return semErr("cannot publish to internal "+exchangeRS(name), ErrExchangeInternal)
+}
 
 // ExchangeDeclarationMismatch describes a rejected redeclaration.
 func ExchangeDeclarationMismatch(name, field, received, current string) error {

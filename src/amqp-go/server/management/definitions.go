@@ -2,6 +2,7 @@ package management
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -72,6 +73,18 @@ type defsQueue struct {
 	Exclusive  bool                   `json:"exclusive"`
 	Arguments  map[string]interface{} `json:"arguments"`
 	Node       string                 `json:"node"`
+}
+
+// UnmarshalJSON defaults an absent "durable" to true, as RabbitMQ's import does
+// (rabbit_definitions.erl add_queue_int/3: maps:get(durable, Queue, true)).
+func (q *defsQueue) UnmarshalJSON(b []byte) error {
+	type plain defsQueue
+	v := plain{Durable: true}
+	if err := json.Unmarshal(b, &v); err != nil {
+		return err
+	}
+	*q = defsQueue(v)
+	return nil
 }
 
 type defsBinding struct {
@@ -387,37 +400,36 @@ func (s *Server) planDefinitions(p *definitionsPayload, cur defsTopology, caps d
 			actions = append(actions, defsNote(defQueue, "", "/", "failed", "missing name"))
 			continue
 		}
-		if q.Type != "" && q.Type != "classic" {
-			actions = append(actions, defsNote(defQueue, name, "/", "failed", "unsupported queue type"))
+		// RabbitMQ leaves an existing queue as it is, whatever the document says,
+		// and declares a new one with no owner, so `exclusive` is ignored
+		// (rabbit_definitions.erl add_queue_int/3).
+		if _, existed := cur.queues[name]; existed {
+			actions = append(actions, defsNote(defQueue, name, "/", "skipped", "already exists"))
 			continue
 		}
-		_, existed := cur.queues[name]
-		if !existed {
-			if caps.MaxQueues > 0 && len(cur.queues)+createdQueues >= caps.MaxQueues {
-				actions = append(actions, defsNote(defQueue, name, "/", "failed", "queue limit exceeded"))
-				continue
-			}
-			createdQueues++
+		if !q.Durable && !s.cfg.DeprecatedFeatures.Permit.TransientNonexclQueues {
+			// RabbitMQ refuses the transient non-exclusive queue and ignores the
+			// refusal: the import still succeeds and the queue isn't created
+			// (rabbit_definitions.erl add_queue_int/3 drops rabbit_amqqueue:declare/6's
+			// protocol_error result).
+			actions = append(actions, defsNote(defQueue, name, "/", "skipped", broker.TransientNonexclQueuesDeniedWarning))
+			continue
 		}
-		// AMQP redeclare-equivalence contract: an existing queue whose durable/
-		// auto_delete/exclusive/arguments differ is REFUSED by the broker (it is
-		// never overwritten) and is reported here as `failed` with the broker's
-		// equivalence reason. A "mutable conflict overwrite" primitive is out of
-		// scope for the definitions import.
-		result := "created"
-		if existed {
-			result = "updated"
+		if caps.MaxQueues > 0 && len(cur.queues)+createdQueues >= caps.MaxQueues {
+			actions = append(actions, defsNote(defQueue, name, "/", "failed", "queue limit exceeded"))
+			continue
 		}
+		createdQueues++
 		qq := q
 		qq.Name = name
 		actions = append(actions, defsAction{
 			Kind:   defQueue,
 			Name:   name,
 			Vhost:  "/",
-			Result: result,
+			Result: "created",
 			rtype:  interfaces.ResourceQueue,
 			Apply: func() error {
-				_, err := s.broker().DeclareQueue(qq.Name, qq.Durable, qq.AutoDelete, qq.Exclusive, qq.Arguments)
+				_, err := s.broker().DeclareQueue(qq.Name, qq.Durable, qq.AutoDelete, false, qq.Arguments)
 				return err
 			},
 		})
@@ -562,6 +574,13 @@ func (s *Server) runDefinitions(actions []defsAction, p *Principal, dryRun bool)
 			continue
 		}
 		if err := a.Apply(); err != nil {
+			if errors.Is(err, broker.ErrInvalidQueueProperty) {
+				// RabbitMQ drops the declare's protocol_error result
+				// (rabbit_definitions.erl add_queue_int/3).
+				a.Reason = err.Error()
+				skipped = append(skipped, noteResult(a))
+				continue
+			}
 			failed = append(failed, failedResult(a, err.Error()))
 			continue
 		}

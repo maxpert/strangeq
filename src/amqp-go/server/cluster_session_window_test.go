@@ -230,7 +230,9 @@ func awaitMethod(t *testing.T, h *frameHarness, class, method uint16, within tim
 }
 
 // Cancel and close both commit the commands in flight, in order, before the
-// consumer's session is released, so an acked message is never requeued.
+// consumer's session is stopped or released, so an acked message is never
+// requeued. After a cancel the channel keeps its unacked deliveries until it
+// closes.
 func TestSessionWindowDrainsOnCancelAndClose(t *testing.T) {
 	for name, tc := range map[string]struct {
 		end        func(*sessionRig)
@@ -252,6 +254,16 @@ func TestSessionWindowDrainsOnCancelAndClose(t *testing.T) {
 				"the reply waits for the commands in flight")
 			release()
 			require.True(t, awaitMethod(t, r.h, tc.class, tc.ack, 2*time.Second), "the reply follows once they commit")
+			if name == "cancel" {
+				require.Eventually(t, func() bool {
+					ready, unacked := r.state()
+					// 5 of the first 8 are unacked; the 3 refills stay too if
+					// they reached the wire before cancel-ok.
+					return ready+unacked == 40-3 && unacked >= 5
+				}, 2*time.Second, time.Millisecond, "the cancel leaves the held deliveries with the channel")
+				r.h.closeChannel()
+				require.True(t, awaitMethod(t, r.h, 20, protocol.ChannelCloseOK, 2*time.Second))
+			}
 
 			// 8 delivered and 3 more claimed by the acks; the 3 acked are gone and
 			// the 8 held ones are back in the queue.

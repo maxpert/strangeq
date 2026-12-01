@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	amqperrors "github.com/maxpert/amqp-go/errors"
 	"github.com/maxpert/amqp-go/interfaces"
@@ -82,6 +83,14 @@ func (s *Server) channelError(conn *protocol.Connection, channelID, code uint16,
 		s.connectionError(conn, code, text, classID, methodID)
 		return &ChannelError{Code: code, Text: text, ClassID: classID, MethodID: methodID, sent: true}
 	}
+	// RabbitMQ formats every reply text with chars_limit 255. A text that is
+	// still over 255 bytes (multibyte characters) does not fit the shortstr:
+	// the close cannot be encoded and the connection fails with a bare 541
+	// INTERNAL_ERROR and class/method 0 (live pf3 A53, A56).
+	if text = rmqCharsLimit(text); len(text) > 255 {
+		s.connectionError(conn, amqperrors.InternalError, "INTERNAL_ERROR", 0, 0)
+		return &ChannelError{Code: amqperrors.InternalError, Text: "INTERNAL_ERROR", sent: true}
+	}
 	rt := s.runtimeFor(conn)
 	if rt.markChannelClosing(channelID) {
 		s.sendChannelClose(conn, channelID, code, text, classID, methodID)
@@ -92,6 +101,23 @@ func (s *Server) channelError(conn *protocol.Connection, channelID, code uint16,
 		zap.Uint16("code", code),
 		zap.String("text", text))
 	return &ChannelError{Code: code, Text: text, ClassID: classID, MethodID: methodID, sent: true}
+}
+
+// RMQReplyText builds a reply text the way RabbitMQ does
+// (rabbit_binary_generator.erl amqp_exception_explanation/2):
+// io_lib:format("~ts - ~ts", ..., [{chars_limit, 255}]), which keeps 252
+// characters and appends "..." when the text is longer than 255.
+func RMQReplyText(name, explanation string) string {
+	return rmqCharsLimit(name + " - " + explanation)
+}
+
+// rmqCharsLimit applies io_lib:format's chars_limit 255 to a reply text.
+func rmqCharsLimit(text string) string {
+	if utf8.RuneCountInString(text) <= 255 {
+		return text
+	}
+	runes := []rune(text)
+	return string(runes[:252]) + "..."
 }
 
 // connectionError starts the connection close handshake (idempotently) and

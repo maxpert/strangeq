@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -276,7 +277,8 @@ func TestKnownTagMissingDeliveryKeepsTodayError(t *testing.T) {
 }
 
 // With the commit held, a channel close, basic.cancel or connection teardown
-// waits for the queued acks, and only then releases the session.
+// waits for the queued acks, and only then releases (or, for a cancel, stops)
+// the session.
 func TestChannelCloseCommitsQueuedAcksBeforeCloseOk(t *testing.T) {
 	h, rt, hold := newHeldCommitHarness(t)
 	h.push(encodeAckFrame(t, h.ch.ID, h.tags[0], false))
@@ -293,9 +295,18 @@ func TestBasicCancelCommitsQueuedAcks(t *testing.T) {
 	h.push(encodeAckFrame(t, h.ch.ID, h.tags[0], false))
 	h.cancelConsumer("manual")
 	h.expectQuiet(150*time.Millisecond, "cancel-ok waits for the held commit")
-	require.Zero(t, rt.count(clusterqueue.ReleaseQueueSession))
+	require.Zero(t, rt.count(clusterqueue.StopConsuming, clusterqueue.ReleaseQueueSession))
 	hold.release()
 	h.expectMethod(60, protocol.BasicCancelOK)
+	kinds := rt.kinds()
+	ack, stop := slices.IndexFunc(kinds, isSettleKind), slices.Index(kinds, clusterqueue.StopConsuming)
+	require.GreaterOrEqual(t, ack, 0)
+	require.Greater(t, stop, ack, "the acked message commits before the stop: %v", kinds)
+	ready, unacked := h.counts("jobs")
+	require.Zero(t, ready, "the cancel requeues nothing the channel holds")
+	require.EqualValues(t, 1, unacked)
+	h.closeChannel()
+	h.expectMethod(20, 41)
 	requireAckedThenReleased(t, h, rt)
 }
 
@@ -442,31 +453,6 @@ func TestQueuedSettleFailureEndsConsumerNotConnection(t *testing.T) {
 		require.EqualValues(t, 1, h.b.LateSettlesIgnored())
 		require.False(t, h.conn.Closed.Load())
 	})
-
-	t.Run("ack_after_client_cancel", func(t *testing.T) {
-		rt := &settleRuntime{}
-		h := newFrameHarness(t, rt.noCapabilities(), 10)
-		h.declare("jobs", nil)
-		h.publish("jobs", "m0", "m1")
-		h.start()
-		h.consume("jobs", "reader")
-		tags := h.deliveries(2)
-		h.cancelConsumer("reader")
-		h.expectMethod(60, protocol.BasicCancelOK)
-		h.push(encodeAckFrame(t, h.ch.ID, tags[1], false))
-		h.qos(1)
-		h.expectQosOK(time.Second)
-		require.EqualValues(t, 1, h.b.LateSettlesIgnored(), "the ack is ignored, not a connection error")
-		require.False(t, h.conn.Closed.Load())
-		_, open := h.conn.Channels.Load(h.ch.ID)
-		require.True(t, open)
-		// The ended-tag record goes with the channel.
-		h.closeChannel()
-		h.expectMethod(20, 41)
-		h.b.mu.Lock()
-		require.Empty(t, h.b.ended)
-		h.b.mu.Unlock()
-	})
 }
 
 // Dead-lettering through the queue records each reject once, and a run of two
@@ -484,7 +470,7 @@ func TestQueuedDropDeadLettersOnce(t *testing.T) {
 	h := newFrameHarness(t, rt, 10)
 	h.declare("source", map[string]interface{}{
 		"x-dead-letter-exchange": "", "x-dead-letter-routing-key": "target",
-		"x-dead-letter-strategy": "at-least-once", "x-overflow": "reject-publish",
+		"x-queue-type": "quorum", "x-dead-letter-strategy": "at-least-once", "x-overflow": "reject-publish",
 	})
 	h.declare("target", nil)
 	h.publish("source", "m0", "m1", "m2", "m3", "m4")
@@ -567,7 +553,7 @@ func TestSyncSettlementFlushesQueuedOnesFirst(t *testing.T) {
 	h := newFrameHarness(t, rt, 10)
 	h.declare("source", map[string]interface{}{
 		"x-dead-letter-exchange": "", "x-dead-letter-routing-key": "target",
-		"x-dead-letter-strategy": "at-least-once", "x-overflow": "reject-publish",
+		"x-queue-type": "quorum", "x-dead-letter-strategy": "at-least-once", "x-overflow": "reject-publish",
 	})
 	h.declare("target", nil)
 	h.publish("source", "m0", "m1", "m2", "m3", "m4")

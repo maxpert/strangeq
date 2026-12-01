@@ -481,3 +481,21 @@ func TestLoadReport_Helpers(t *testing.T) {
 		assert.Contains(t, sb.String(), "Config sources: defaults")
 	})
 }
+
+// RabbitMQ's key deprecated_features.permit.transient_nonexcl_queues loads
+// verbatim and defaults to false (denied_by_default since RabbitMQ 4.3).
+func TestConfig_DeprecatedFeaturesPermitTransientNonexclQueues(t *testing.T) {
+	cfg, report, err := LoadConfig("")
+	require.NoError(t, err)
+	assert.False(t, cfg.DeprecatedFeatures.Permit.TransientNonexclQueues, "denied by default")
+	assert.Empty(t, report.UnknownKeys)
+
+	path := writeConfigFile(t, `deprecated_features:
+  permit:
+    transient_nonexcl_queues: true
+`)
+	cfg, report, err = LoadConfig(path)
+	require.NoError(t, err)
+	assert.True(t, cfg.DeprecatedFeatures.Permit.TransientNonexclQueues, "permit from the RabbitMQ key spelling")
+	assert.Empty(t, report.UnknownKeys)
+}

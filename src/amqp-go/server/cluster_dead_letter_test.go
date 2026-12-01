@@ -112,7 +112,7 @@ func TestClusterDeadLetterCancellationStopsWideFanout(t *testing.T) {
 	b := NewClusterBroker(f)
 	ctx := context.Background()
 	_, err := b.DeclareQueue(source, true, false, false, map[string]interface{}{
-		"x-dead-letter-exchange": dlx, "x-dead-letter-strategy": "at-least-once", "x-overflow": "reject-publish",
+		"x-dead-letter-exchange": dlx, "x-queue-type": "quorum", "x-dead-letter-strategy": "at-least-once", "x-overflow": "reject-publish",
 	})
 	require.NoError(t, err)
 	require.NoError(t, b.DeclareExchange(dlx, "fanout", true, false, false, nil))
@@ -148,7 +148,7 @@ func stageDeadLetterPage(t *testing.T, count int) (*ClusterBroker, *deadLetterWo
 	b := NewClusterBroker(f)
 	_, err := b.DeclareQueue(source, true, false, false, map[string]interface{}{
 		"x-dead-letter-exchange": "", "x-dead-letter-routing-key": target,
-		"x-dead-letter-strategy": "at-least-once", "x-overflow": "reject-publish",
+		"x-queue-type": "quorum", "x-dead-letter-strategy": "at-least-once", "x-overflow": "reject-publish",
 	})
 	require.NoError(t, err)
 	_, err = b.DeclareQueue(target, true, false, false, nil)
@@ -281,7 +281,7 @@ func TestClusterDeadLetterBlockedExchangeDoesNotStallPage(t *testing.T) {
 				queue := fmt.Sprintf("source-%d", i)
 				_, err := b.DeclareQueue(queue, true, false, false, map[string]interface{}{
 					"x-dead-letter-exchange": exchange, "x-dead-letter-routing-key": target,
-					"x-dead-letter-strategy": "at-least-once", "x-overflow": "reject-publish",
+					"x-queue-type": "quorum", "x-dead-letter-strategy": "at-least-once", "x-overflow": "reject-publish",
 				})
 				require.NoError(t, err)
 				require.NoError(t, b.PublishMessage("", queue, &protocol.Message{Body: []byte(queue)}))

@@ -102,13 +102,77 @@
 - A publish without confirms whose outcome can't be settled no longer closes the
   connection with 541. It's logged and counted in
   `amqp_publish_refused_total{reason="unresolved"}`. Confirm publishers still get a nack.
-- Acks or rejects for a cancelled consumer's deliveries are ignored instead of closing
-  the connection with 541.
+- Acks or rejects for the deliveries of a consumer the server ended (its queue was
+  deleted, or its session failed) are ignored instead of closing the connection
+  with 541.
 - Connections opened while 32 or more are already open use smaller buffers, which
   lowers memory with many connections.
 
 ### Fixed
 
+- AMQP behaviour now matches RabbitMQ 4.x in these cases:
+  - `basic.consume` and `queue.bind` with `no-wait` send no reply.
+  - `basic.consume` with an empty queue name uses the channel's last declared queue.
+  - `queue.bind`/`queue.unbind` with an empty queue and routing key bind on that
+    queue's name.
+  - `basic.qos` applies only to consumers created after it.
+  - A routable mandatory publish refused by `reject-publish` without confirms is
+    dropped instead of returned.
+  - A malformed `expiration` closes the channel with 406 and RabbitMQ's reply text,
+    after the exchange checks (404, 403) and before the `user_id` check. The
+    management API publish answers 400 for it, and publishes to `amq.default`
+    reach the default exchange. Publishing to an internal exchange
+    says `cannot publish to internal exchange`. The management API publish
+    checks in RabbitMQ's order: a missing exchange is 404 before the body is
+    read, then a property of the wrong type is 400 `["not_string","expiration"]`
+    (or `not_int`), then an internal exchange, then the expiration.
+  - A reply text that is still over 255 bytes after RabbitMQ's 255-character
+    limit (multibyte characters) closes the connection with `541 INTERNAL_ERROR`,
+    as RabbitMQ does when it cannot encode the close.
+  - A queue redeclare compares the arguments of the queue's type (`x-queue-type`),
+    and reports a value present on both sides as RabbitMQ prints it. It checks
+    equivalence only: argument values are validated when a queue is created,
+    not on the redeclare of an existing one. A queue declared without
+    `x-queue-type` stores `x-queue-type: classic`, as RabbitMQ does.
+  - A new queue refuses arguments that only another queue type defines, with
+    406: classic, quorum and stream alike. An unknown or non-string
+    `x-queue-type` is 406, also on a transient declare.
+    **At-least-once dead-lettering now needs `x-queue-type: quorum`**:
+    a classic queue refuses `x-dead-letter-strategy`.
+  - Non-durable and exclusive queues, with their messages and bindings, are
+    deleted when a single-node broker restarts.
+  - A definitions import skips a queue that would be refused as transient and
+    non-exclusive, instead of failing it, and leaves an existing queue as it is.
+    The import and the management queue PUT ignore `exclusive`: no connection
+    owns such a queue, so an exclusive one is declared as non-durable.
+  - No `basic.deliver` follows `basic.cancel-ok`, or the server's
+    `basic.cancel`, for that consumer tag.
+  - Cancelling an auto-ack consumer no longer loses messages. Every message the
+    queue already handed to the consumer is delivered before `basic.cancel-ok`.
+    Before, messages already settled for it could be dropped, and some of those
+    drops weren't counted in `amqp_deliveries_dropped_total`.
+  - A quorum queue that is exclusive, auto-delete or non-durable is refused with
+    406 `invalid property '...'`, and a server-named quorum queue with 406, as in
+    RabbitMQ. A server-named queue of an unknown type gets 406 `unknown queue type`.
+    The management queue PUT ignores the body's `type` field, and a definitions
+    import ignores it too and skips a queue that's refused this way.
+  - A consume that conflicts with an exclusive consumer gets 403 instead of 405.
+  - Cancelling a manual-ack consumer leaves its unacked messages on the channel,
+    as in RabbitMQ. Acks, nacks, rejects and `basic.recover` after
+    `basic.cancel-ok` settle them; before, they were requeued at the cancel and
+    later acks were ignored. The channel's close, or its connection's, requeues
+    what is left. The cancel still frees an exclusive consumer's lock and deletes
+    an auto-delete queue whose last consumer it was; a settlement of a deleted
+    queue's delivery is ignored.
+  - A publish that a target queue fails to store gets `basic.nack` in confirm mode,
+    and the channel stays open. The other queues the publish routes to keep their
+    copy, on both the per-message and the batched fanout path. Before, the failure
+    closed the connection. Counted in `amqp_publish_refused_total{reason="target_failed"}`.
+  - Declaring a new queue that is neither durable nor exclusive closes the
+    connection with 541, as RabbitMQ 4.3+ does for the deprecated feature
+    `transient_nonexcl_queues`. Set `deprecated_features.permit.transient_nonexcl_queues: true`
+    to allow it. The management API answers 400 for such a queue, and a definitions
+    queue without `durable` is durable. `perftest` declares durable queues by default.
 - Build with Go 1.27.4 and use `amqp091-go` 1.14.0 to pick up upstream
   maintenance and security fixes.
 - AMQP delivery, get and return paths split message bodies using the receiving

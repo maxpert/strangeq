@@ -90,7 +90,7 @@ func (s *machineState) validateRing(q *queueState, sess *sessionState) error {
 func validRingOutcome(q *queueState, sess *sessionState, e ringEntry, messageCap uint64) bool {
 	kind, last := e.Key.Kind, e.Last
 	switch kind {
-	case PublishMessage, ClaimMessage, AckMessage, RequeueMessage, DropMessage, SettleBatch, ClaimBatch, AckAndClaim, SetAssignmentCredit:
+	case PublishMessage, ClaimMessage, AckMessage, RequeueMessage, DropMessage, SettleBatch, ClaimBatch, AckAndClaim, SetAssignmentCredit, StopConsuming:
 	default:
 		return false
 	}

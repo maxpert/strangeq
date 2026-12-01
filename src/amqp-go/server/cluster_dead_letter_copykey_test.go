@@ -224,6 +224,8 @@ func TestDeadLetterCopyKeyHoldIsPerDestinationQueue(t *testing.T) {
 	const exchange = "fanout-x"
 	b, r := newCopyKeyRig(t, lendOptions{exchange: exchange}, refBodies(1, 4<<10))
 	const volatile = "dlqn"
+	// This test exercises a transient non-exclusive queue, permitted as in RabbitMQ via deprecated_features.permit.transient_nonexcl_queues.
+	b.setPermitTransientNonexclQueues(true)
 	_, err := b.DeclareQueue(volatile, false, false, false, nil)
 	require.NoError(t, err)
 	require.NoError(t, b.BindQueue(volatile, exchange, "k", nil))

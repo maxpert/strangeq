@@ -23,7 +23,7 @@ func TestBindings_DefaultSortStable(t *testing.T) {
 	e.declareExchange(t, "sort-ex", "topic")
 	// Four queues, bound in a deliberately unsorted order.
 	for _, q := range []string{"sort-q-d", "sort-q-a", "sort-q-c", "sort-q-b"} {
-		e.declareQueue(t, q, queueDeclareRequest{})
+		e.declareQueue(t, q, queueDeclareRequest{Durable: true})
 	}
 	for _, rk := range []string{"rk-d", "rk-a", "rk-c", "rk-b"} {
 		wantStatus(t, e.bindQueue(t, "sort-ex", "sort-q-"+rk[len(rk)-1:], rk, nil), http.StatusCreated)

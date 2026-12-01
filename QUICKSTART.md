@@ -119,7 +119,7 @@ import pika
 
 connection = pika.BlockingConnection(pika.ConnectionParameters('localhost'))
 channel = connection.channel()
-channel.queue_declare(queue='hello', durable=False)
+channel.queue_declare(queue='hello', durable=True)
 channel.basic_publish(exchange='', routing_key='hello', body='Hello World!')
 print(" [x] Sent 'Hello World!'")
 connection.close()
@@ -138,7 +138,7 @@ async function main() {
     const connection = await amqp.connect('amqp://localhost');
     const channel = await connection.createConfirmChannel();
 
-    await channel.assertQueue('hello', { durable: false });
+    await channel.assertQueue('hello', { durable: true });
     channel.sendToQueue('hello', Buffer.from('Hello World!'));
     await channel.waitForConfirms();
     console.log(" [x] Sent 'Hello World!'");
@@ -181,7 +181,7 @@ func main() {
     }
     defer ch.Close()
 
-    q, err := ch.QueueDeclare("hello", false, false, false, false, nil)
+    q, err := ch.QueueDeclare("hello", true, false, false, false, nil)
     if err != nil {
         log.Fatal(err)
     }

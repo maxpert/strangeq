@@ -10,11 +10,13 @@ package server
 // Publish-refusal reasons. Unroutable is deliberately absent:
 // amqp_messages_unroutable_total carries that signal.
 const (
-	PublishRefusedMaxLength   = "x_max_length"
-	PublishRefusedQueueClosed = "queue_closed"
+	PublishRefusedMaxLength = "x_max_length"
 	// PublishRefusedUnresolved counts a publish without confirms whose outcome
 	// was unavailable or unknown, so its message may or may not be stored.
 	PublishRefusedUnresolved = "unresolved"
+	// PublishRefusedTargetFailed counts a publish a target queue failed to
+	// store for any other reason.
+	PublishRefusedTargetFailed = "target_failed"
 )
 
 // Delivery requeue / drop reasons.

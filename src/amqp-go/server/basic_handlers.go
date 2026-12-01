@@ -79,30 +79,12 @@ func (s *Server) handleBasicQos(conn *protocol.Connection, channelID uint16, pay
 	}
 	channel := value.(*protocol.Channel)
 
-	// Update channel prefetch settings
-	channel.Mutex.Lock()
+	// RabbitMQ 4.x: the prefetch applies to each consumer created on this
+	// channel from now on, and existing consumers keep theirs
+	// (rabbit_channel basic.qos global=false sets only consumer_prefetch;
+	// global=true is the deprecated global_qos feature, disabled from 4.3, and
+	// then takes the same path).
 	channel.PrefetchCount.Store(uint32(qosMethod.PrefetchCount))
-	channel.PrefetchSize = qosMethod.PrefetchSize
-	channel.GlobalPrefetch = qosMethod.Global
-	// Collect the broker-internal identities, not the wire tags: the broker's
-	// consumer map is keyed by identity, and a wire tag is only unique within
-	// this channel, re-gating by tag would re-gate whichever same-tagged
-	// consumer registered last, on any connection.
-	consumerIDs := make([]string, 0, len(channel.Consumers))
-	for _, consumer := range channel.Consumers {
-		consumerIDs = append(consumerIDs, consumer.ID)
-	}
-	channel.Mutex.Unlock()
-
-	for _, id := range consumerIDs {
-		if clustered, ok := s.Broker.(*ClusterBroker); ok {
-			if err := clustered.updateConsumerPrefetch(id, qosMethod.PrefetchCount); err != nil {
-				return err
-			}
-		} else {
-			s.Broker.UpdateConsumerPrefetch(id, qosMethod.PrefetchCount)
-		}
-	}
 
 	return s.sendBasicQosOK(conn, channelID)
 }
@@ -495,9 +477,29 @@ func (s *Server) processCompleteMessageWithBurst(conn *protocol.Connection, chan
 		Mandatory:       pendingMsg.Method.Mandatory,
 	}
 
-	if message.UserID != "" && message.UserID != conn.Username {
+	// RabbitMQ checks a publish in this order (rabbit_channel.erl handle_method
+	// basic.publish): the exchange exists (404) and is not internal (403), the
+	// expiration parses (406, check_expiration_header/1), then user_id (406,
+	// check_user_id_header/2). The exchange is looked up here only when a later
+	// check fails; otherwise routing looks it up.
+	var expirationErr error
+	if pendingMsg.Header.PropertyFlags&protocol.FlagExpiration != 0 {
+		var expirationMS int64
+		if expirationMS, expirationErr = protocol.ParseExpiration(message.Expiration); expirationErr == nil {
+			message.SetExpirationMillis(expirationMS)
+		}
+	}
+	userIDErr := message.UserID != "" && message.UserID != conn.Username
+	if expirationErr != nil || userIDErr {
 		if err := publishes.flush(); err != nil {
 			return err
+		}
+		if err := CheckPublishExchange(s.Broker, message.Exchange); err != nil {
+			return s.closeChannelWithBrokerError(conn, channelID, err, 60, 40)
+		}
+		if expirationErr != nil {
+			return s.channelError(conn, channelID, amqperrors.PreconditionFailed,
+				RMQReplyText("PRECONDITION_FAILED", expirationErr.Error()), 60, 40)
 		}
 		return s.channelError(conn, channelID, amqperrors.PreconditionFailed,
 			fmt.Sprintf("PRECONDITION_FAILED - user_id property set to '%s' but authenticated user was '%s'", message.UserID, conn.Username), 60, 40)
@@ -529,7 +531,7 @@ func (s *Server) processCompleteMessageWithBurst(conn *protocol.Connection, chan
 		// basic.publish validates its exchange when the publish is received,
 		// even though a transaction defers routing and storage until tx.commit.
 		// Commit still validates again, covering exchange deletion after staging.
-		if err := s.validateTransactionalPublishExchange(message.Exchange); err != nil {
+		if err := CheckPublishExchange(s.Broker, message.Exchange); err != nil {
 			if flushErr := publishes.flush(); flushErr != nil {
 				return flushErr
 			}
@@ -654,15 +656,17 @@ func (s *Server) processCompleteMessageWithBurst(conn *protocol.Connection, chan
 	return s.finishPublish(conn, channelID, message, confirmCh, confirmTag, publishStart, durableInflight, err)
 }
 
-// validateTransactionalPublishExchange performs the immediate semantic check
-// that the normal publish path gets while routing. It deliberately does not
-// cache the result: tx.commit must route against current state and can still
-// fail if the exchange is deleted after this check.
-func (s *Server) validateTransactionalPublishExchange(name string) error {
+// CheckPublishExchange performs the immediate semantic check that the normal
+// publish path gets while routing: the exchange exists and is not internal.
+// The AMQP publish handler and the management publish both use it, ahead of
+// the message checks, as RabbitMQ does. It deliberately does not cache the
+// result: tx.commit must route against current state and can still fail if
+// the exchange is deleted after this check.
+func CheckPublishExchange(b UnifiedBroker, name string) error {
 	if name == "" {
 		return nil // the default exchange always exists and is publishable
 	}
-	if distributed, ok := s.Broker.(*ClusterBroker); ok {
+	if distributed, ok := b.(*ClusterBroker); ok {
 		ctx, cancel := clusterContext()
 		defer cancel()
 		reply, err := distributed.exchange(ctx, name, clusterExchangeCommand{Kind: exchangeDescribe})
@@ -670,16 +674,16 @@ func (s *Server) validateTransactionalPublishExchange(name string) error {
 			return err
 		}
 		if reply.Exchange.Internal {
-			return broker.ErrExchangeInternal
+			return broker.ExchangeInternalError(name)
 		}
 		return nil
 	}
-	exchange := s.Broker.GetExchanges()[name]
+	exchange := b.GetExchanges()[name]
 	if exchange == nil {
 		return broker.ExchangeNotFoundError(name)
 	}
 	if exchange.Internal {
-		return broker.ErrExchangeInternal
+		return broker.ExchangeInternalError(name)
 	}
 	return nil
 }
@@ -713,42 +717,15 @@ func (s *Server) finishPublish(conn *protocol.Connection, channelID uint16, mess
 			}
 			// x-overflow=reject-publish: a target queue refused the
 			// message because it is at/over its x-max-length / x-max-length-bytes
-			// limit. The broker neither stored nor dead-lettered it. Signal the
-			// publisher, in priority order:
-			//   - confirm mode: settle the confirm tag as a basic.nack the
-			//     contiguous ack watermark can never re-confirm (deferred behind
-			//     any still-pipelined durable predecessor; see settleRejectConfirm),
-			//   - else mandatory: return the refused message so a non-confirm
-			//     publisher gets feedback (StrangeQ extension; RabbitMQ does not
-			//     return a routable-but-full message; see the documented RabbitMQ divergences),
-			//   - else: silently drop (RabbitMQ parity).
+			// limit. The broker neither stored nor dead-lettered it. In confirm
+			// mode the confirm tag settles as a basic.nack the contiguous ack
+			// watermark can never re-confirm (deferred behind any still-pipelined
+			// durable predecessor; see settleRejectConfirm). Otherwise the message
+			// is dropped silently, mandatory or not: the message routed, and
+			// RabbitMQ returns only messages that route to no queue
+			// (rabbit_amqqueue_process send_reject_publish, confirm = false).
 			if confirmTag > 0 {
 				return s.settleRejectConfirm(conn, confirmCh, confirmTag)
-			}
-			if message.Mandatory {
-				return s.sendBasicReturn(conn, channelID, 312, "NO_ROUTE", message.Exchange, message.RoutingKey, message)
-			}
-			return nil
-		}
-		if errors.Is(err, broker.ErrQueueClosed) {
-			// Counted, not silent.
-			if s.MetricsCollector != nil {
-				s.MetricsCollector.RecordPublishRefused(PublishRefusedQueueClosed)
-			}
-			// A concurrent queue.delete tore the target queue down after routing
-			// resolved its binding. The broker neither stored nor dead-lettered
-			// the message, so it must never be confirmed, but the connection is
-			// healthy and must not be torn down. Same priority order as the
-			// max-length rejection above:
-			//   - confirm mode: settle the tag as a basic.nack the contiguous ack
-			//     watermark can never re-confirm,
-			//   - else mandatory: return the message to the publisher,
-			//   - else: silently drop.
-			if confirmTag > 0 {
-				return s.settleRejectConfirm(conn, confirmCh, confirmTag)
-			}
-			if message.Mandatory {
-				return s.sendBasicReturn(conn, channelID, 312, "NO_ROUTE", message.Exchange, message.RoutingKey, message)
 			}
 			return nil
 		}
@@ -769,6 +746,22 @@ func (s *Server) finishPublish(conn *protocol.Connection, channelID uint16, mess
 				zap.Error(err),
 				zap.String("exchange", message.Exchange),
 				zap.String("routing_key", message.RoutingKey))
+			return nil
+		}
+		if errors.Is(err, errPublishTargetFailed) {
+			if s.MetricsCollector != nil {
+				s.MetricsCollector.RecordPublishRefused(PublishRefusedTargetFailed)
+			}
+			s.Log.Warn("Publish refused by a target queue",
+				zap.Error(err),
+				zap.String("exchange", message.Exchange),
+				zap.String("routing_key", message.RoutingKey))
+			// The other targets keep their copy, so the message is never
+			// returned. Without confirms it is dropped for this queue, as
+			// RabbitMQ does.
+			if confirmTag > 0 {
+				return s.settleRejectConfirm(conn, confirmCh, confirmTag)
+			}
 			return nil
 		}
 		s.Log.Error("Failed to route message",
@@ -885,8 +878,13 @@ func (s *Server) handleBasicConsume(conn *protocol.Connection, channelID uint16,
 	}
 	channel := value.(*protocol.Channel)
 
+	queueName, err := resolveQueueName(conn, channelID, consumeMethod.Queue)
+	if err != nil {
+		return err
+	}
+
 	s.Log.Debug("Basic consume requested",
-		zap.String("queue", consumeMethod.Queue),
+		zap.String("queue", queueName),
 		zap.String("consumer_tag", consumeMethod.ConsumerTag),
 		zap.Bool("no_ack", consumeMethod.NoAck),
 		zap.Bool("exclusive", consumeMethod.Exclusive),
@@ -896,7 +894,7 @@ func (s *Server) handleBasicConsume(conn *protocol.Connection, channelID uint16,
 	if err := s.authorize(conn, channelID, interfaces.Operation{
 		Action:       interfaces.ActionRead,
 		ResourceType: interfaces.ResourceQueue,
-		Resource:     consumeMethod.Queue,
+		Resource:     queueName,
 		VHost:        conn.Vhost,
 	}); err != nil {
 		return s.authzChannelError(conn, channelID, err, 60, 20)
@@ -925,7 +923,7 @@ func (s *Server) handleBasicConsume(conn *protocol.Connection, channelID uint16,
 		Tag:           consumeMethod.ConsumerTag,
 		ID:            protocol.NewConsumerID(),
 		Channel:       channel,
-		Queue:         consumeMethod.Queue,
+		Queue:         queueName,
 		NoAck:         consumeMethod.NoAck,
 		Exclusive:     consumeMethod.Exclusive,
 		Args:          consumeMethod.Arguments,
@@ -967,9 +965,9 @@ func (s *Server) handleBasicConsume(conn *protocol.Connection, channelID uint16,
 	// Register the consumer with the broker under its internal identity.
 	distributed, clustered := s.Broker.(*ClusterBroker)
 	if clustered {
-		err = distributed.registerConsumer(consumeMethod.Queue, consumer.ID, consumer)
+		err = distributed.registerConsumer(queueName, consumer.ID, consumer)
 	} else {
-		err = s.Broker.RegisterConsumer(consumeMethod.Queue, consumer.ID, consumer)
+		err = s.Broker.RegisterConsumer(queueName, consumer.ID, consumer)
 	}
 	if err != nil {
 		// Registration failed: release the tag so the channel does not hold a
@@ -994,7 +992,7 @@ func (s *Server) handleBasicConsume(conn *protocol.Connection, channelID uint16,
 		s.Log.Error("Failed to register consumer with broker",
 			zap.Error(err),
 			zap.String("consumer_tag", consumer.Tag),
-			zap.String("queue", consumeMethod.Queue))
+			zap.String("queue", queueName))
 		if clustered {
 			if _, _, ok := brokerErrorReply(err); ok {
 				return s.closeChannelWithBrokerError(conn, channelID, err, 60, 20)
@@ -1003,14 +1001,14 @@ func (s *Server) handleBasicConsume(conn *protocol.Connection, channelID uint16,
 		return err
 	}
 
-	// Send basic.consume-ok response
-	err = s.sendBasicConsumeOK(conn, channelID, consumer.Tag)
-	if err != nil {
-		s.Log.Error("Failed to send basic.consume-ok",
-			zap.Error(err),
-			zap.String("connection_id", conn.ID),
-			zap.Uint16("channel_id", channelID))
-		return err
+	if !consumeMethod.NoWait {
+		if err := s.sendBasicConsumeOK(conn, channelID, consumer.Tag); err != nil {
+			s.Log.Error("Failed to send basic.consume-ok",
+				zap.Error(err),
+				zap.String("connection_id", conn.ID),
+				zap.Uint16("channel_id", channelID))
+			return err
+		}
 	}
 
 	if clustered {
@@ -1064,18 +1062,36 @@ func (s *Server) handleBasicCancel(conn *protocol.Connection, channelID uint16, 
 		return nil
 	}
 
-	// Close the consumer's message channel and signal cancellation
+	// Signal cancellation: the dispatcher stops taking messages.
 	close(consumer.Cancel)
+	channel.Mutex.Unlock()
+	// Every delivery the dispatcher handed over reaches the wire before
+	// cancel-ok, as RabbitMQ's queue sends its earlier deliveries first. The
+	// consumer stays on its channel until then, so the delivery loop keeps
+	// routing them.
+	cluster, clustered := s.Broker.(*ClusterBroker)
+	if clustered {
+		cluster.awaitDispatcherExit(consumer.ID)
+	}
+	s.drainConsumerDeliveries(conn, consumer)
+	channel.Mutex.Lock()
 	delete(channel.Consumers, cancelMethod.ConsumerTag)
 	channel.Mutex.Unlock()
-	conn.ConsumersDirty.Store(true)
+	// A batch the delivery loop already took for this consumer reaches the
+	// wire before cancel-ok, or not at all.
+	s.fenceDeliveries(conn)
 
-	// Unregister the consumer with the broker by its internal identity. Using
-	// the wire tag here would cancel whichever same-tagged consumer registered
-	// last, anywhere on the broker; one connection's basic.cancel tearing down
+	// The broker knows the consumer by its internal identity. Using the wire
+	// tag here would cancel whichever same-tagged consumer registered last,
+	// anywhere on the broker; one connection's basic.cancel tearing down
 	// another connection's consumer. The tag resolves to a consumer only within
 	// this channel, which is the resolution the lookup above just performed.
-	err = s.Broker.UnregisterConsumer(consumer.ID)
+	if clustered && !consumer.NoAck {
+		// The unacked deliveries stay on the channel and still settle.
+		err = cluster.StopConsumer(consumer.ID)
+	} else {
+		err = s.Broker.UnregisterConsumer(consumer.ID)
+	}
 	if err != nil {
 		s.Log.Error("Failed to unregister consumer with broker",
 			zap.Error(err),

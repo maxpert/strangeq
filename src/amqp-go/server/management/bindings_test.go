@@ -72,7 +72,7 @@ func (e *env) bindExchange(t *testing.T, src, dst, rk string, args map[string]an
 func TestBindings_List_ShapeAndEnvelope(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	e.declareExchange(t, "x", "direct")
-	e.declareQueue(t, "q", queueDeclareRequest{})
+	e.declareQueue(t, "q", queueDeclareRequest{Durable: true})
 	wantStatus(t, e.bindQueue(t, "x", "q", "rk", map[string]any{"k": "v"}), http.StatusCreated)
 
 	bare := e.do(http.MethodGet, "/api/bindings", nil, basicAuthHeader())
@@ -133,7 +133,7 @@ func TestBindings_QueueAndExchangeListings(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	e.declareExchange(t, "x", "direct")
 	e.declareExchange(t, "y", "direct")
-	e.declareQueue(t, "q", queueDeclareRequest{})
+	e.declareQueue(t, "q", queueDeclareRequest{Durable: true})
 	wantStatus(t, e.bindQueue(t, "x", "q", "rk", nil), http.StatusCreated)
 	wantStatus(t, e.bindExchange(t, "x", "y", "erk", nil), http.StatusCreated)
 
@@ -176,7 +176,7 @@ func TestBindings_QueueAndExchangeListings(t *testing.T) {
 func TestBindings_PostQueue_201Location(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	e.declareExchange(t, "x", "direct")
-	e.declareQueue(t, "q", queueDeclareRequest{})
+	e.declareQueue(t, "q", queueDeclareRequest{Durable: true})
 
 	rec := e.bindQueue(t, "x", "q", "rk", map[string]any{"a": 1})
 	wantStatus(t, rec, http.StatusCreated)
@@ -231,7 +231,7 @@ func TestBindings_PostExchange_Cycle400(t *testing.T) {
 func TestBindings_DeleteByKey_RoundTrip(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	e.declareExchange(t, "x", "direct")
-	e.declareQueue(t, "q", queueDeclareRequest{})
+	e.declareQueue(t, "q", queueDeclareRequest{Durable: true})
 	wantStatus(t, e.bindQueue(t, "x", "q", "rk", map[string]any{"a": 1}), http.StatusCreated)
 	// A second binding on a different routing key with no arguments: a different
 	// properties_key that must survive the delete untouched.
@@ -262,7 +262,7 @@ func TestBindings_DeleteByKey_RoundTrip(t *testing.T) {
 func TestBindings_DeleteByKey_Absent404(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	e.declareExchange(t, "x", "direct")
-	e.declareQueue(t, "q", queueDeclareRequest{})
+	e.declareQueue(t, "q", queueDeclareRequest{Durable: true})
 	wantStatus(t, e.bindQueue(t, "x", "q", "rk", nil), http.StatusCreated)
 
 	got := e.do(http.MethodDelete, "/api/bindings/%2F/e/x/q/q/nope-key", nil, basicAuthHeader())
@@ -298,7 +298,7 @@ func TestBindings_Authz_QueueWriteExchangeRead(t *testing.T) {
 		"tags":["administrator"],"vhost_permissions":[{"vhost":"/","permission":{"configure":".*","write":"^$","read":".*"}}]}]}`, nil)
 	hdr := map[string]string{"Authorization": "Basic " + basicToken("adm", "secret")}
 	wantStatus(t, e1.do(http.MethodPut, "/api/exchanges/%2F/x", e1.jsonBody(t, exchangeDeclareRequest{Type: "direct"}), hdr), http.StatusCreated)
-	wantStatus(t, e1.do(http.MethodPut, "/api/queues/%2F/q", e1.jsonBody(t, queueDeclareRequest{}), hdr), http.StatusCreated)
+	wantStatus(t, e1.do(http.MethodPut, "/api/queues/%2F/q", e1.jsonBody(t, queueDeclareRequest{Durable: true}), hdr), http.StatusCreated)
 	rec := e1.do(http.MethodPost, "/api/bindings/%2F/e/x/q/q", e1.jsonBody(t, bindingCreateRequest{RoutingKey: "rk"}), hdr)
 	wantStatus(t, rec, http.StatusForbidden)
 
@@ -306,7 +306,7 @@ func TestBindings_Authz_QueueWriteExchangeRead(t *testing.T) {
 	e2 := inheritEnv(t, `{"users":[{"username":"adm","password_hash":"`+secretHash(t)+`",
 		"tags":["administrator"],"vhost_permissions":[{"vhost":"/","permission":{"configure":".*","write":".*","read":"^$"}}]}]}`, nil)
 	wantStatus(t, e2.do(http.MethodPut, "/api/exchanges/%2F/x", e2.jsonBody(t, exchangeDeclareRequest{Type: "direct"}), hdr), http.StatusCreated)
-	wantStatus(t, e2.do(http.MethodPut, "/api/queues/%2F/q", e2.jsonBody(t, queueDeclareRequest{}), hdr), http.StatusCreated)
+	wantStatus(t, e2.do(http.MethodPut, "/api/queues/%2F/q", e2.jsonBody(t, queueDeclareRequest{Durable: true}), hdr), http.StatusCreated)
 	rec = e2.do(http.MethodPost, "/api/bindings/%2F/e/x/q/q", e2.jsonBody(t, bindingCreateRequest{RoutingKey: "rk"}), hdr)
 	wantStatus(t, rec, http.StatusForbidden)
 }
@@ -316,7 +316,7 @@ func TestBindings_Authz_QueueWriteExchangeRead(t *testing.T) {
 func TestBindings_CapabilityFlips(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	e.declareExchange(t, "x", "direct")
-	e.declareQueue(t, "q", queueDeclareRequest{})
+	e.declareQueue(t, "q", queueDeclareRequest{Durable: true})
 	wantStatus(t, e.bindQueue(t, "x", "q", "rk", nil), http.StatusCreated)
 
 	caps := decode[versionResponse](t, e.do(http.MethodGet, "/api/strangeq/version", nil, basicAuthHeader()))
@@ -345,7 +345,7 @@ func TestBindings_CapabilityFlips(t *testing.T) {
 func TestOverview_BindingsCountCoherent(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	e.declareExchange(t, "x", "direct")
-	e.declareQueue(t, "q", queueDeclareRequest{})
+	e.declareQueue(t, "q", queueDeclareRequest{Durable: true})
 	wantStatus(t, e.bindQueue(t, "x", "q", "a", nil), http.StatusCreated)
 	wantStatus(t, e.bindQueue(t, "x", "q", "b", nil), http.StatusCreated)
 

@@ -35,7 +35,7 @@ import (
 
 // startEmbeddedServer boots an in-process StrangeQ server on a free loopback
 // port with storage in a temp dir, and returns its AMQP URL plus a shutdown func.
-func startEmbeddedServer(t *testing.T) (string, func()) {
+func startEmbeddedServer(t *testing.T, mutate ...func(*config.AMQPConfig)) (string, func()) {
 	t.Helper()
 
 	addr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
@@ -46,6 +46,9 @@ func startEmbeddedServer(t *testing.T) (string, func()) {
 	// stdout and stderr into one stream, and the unconditional connection-close
 	// log during server shutdown would otherwise interleave with test output.
 	cfg.Server.LogLevel = "silent"
+	for _, m := range mutate {
+		m(cfg)
+	}
 
 	srv, err := server.NewServerBuilder().WithConfig(cfg).Build()
 	if err != nil {

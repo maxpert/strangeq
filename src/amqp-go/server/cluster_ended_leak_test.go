@@ -55,9 +55,9 @@ func TestEndedRecordsOfUnsentDeliveriesGoWithTheChannel(t *testing.T) {
 	require.NoError(t, h.b.UnregisterConsumer("c2"))
 	require.Equal(t, 8, endedRecords(h.b))
 
-	h.b.forgetEndedTags(h.ch)
+	h.b.releaseChannelSessions(h.ch)
 	require.Equal(t, 3, endedRecords(h.b), "only the other channel's records stay")
-	h.b.forgetEndedTags(other)
+	h.b.releaseChannelSessions(other)
 	require.Zero(t, endedRecords(h.b))
 }
 
@@ -73,7 +73,7 @@ func TestEndedRecordClearedBySettleStaysClearedAtTeardown(t *testing.T) {
 	require.Equal(t, 2, endedRecords(h.b))
 	require.True(t, h.b.ignoreEnded(h.entryTag(0)))
 	require.Equal(t, 1, endedRecords(h.b))
-	h.b.forgetEndedTags(h.ch)
+	h.b.releaseChannelSessions(h.ch)
 	require.Zero(t, endedRecords(h.b))
 	h.b.mu.Lock()
 	require.Empty(t, h.b.endedByChannel, "the per-channel index goes with the records")

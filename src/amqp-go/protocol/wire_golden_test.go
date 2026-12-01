@@ -216,7 +216,7 @@ func TestGolden_QueueDeclare(t *testing.T) {
 			&QueueDeclareMethod{Queue: "q", Durable: true, Arguments: emptyArgs()},
 			func() wireMethod { return &QueueDeclareMethod{} }},
 		{"args", cat([]byte{0x00, 0x00, 0x01, 'q', 0x00}, xMatchAllTable),
-			&QueueDeclareMethod{Queue: "q", Arguments: xMatchAll},
+			&QueueDeclareMethod{Queue: "q", Arguments: xMatchAll, ArgumentOrder: []string{"x-match"}},
 			func() wireMethod { return &QueueDeclareMethod{} }},
 	})
 }

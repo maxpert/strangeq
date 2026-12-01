@@ -313,7 +313,7 @@ def start_rpc_server():
         pika.ConnectionParameters('localhost')
     )
     channel = connection.channel()
-    channel.queue_declare(queue='rpc_queue')
+    channel.queue_declare(queue='rpc_queue', durable=True)
     channel.basic_qos(prefetch_count=1)
     channel.basic_consume(queue='rpc_queue', on_message_callback=on_request)
 
@@ -588,7 +588,7 @@ async function startRpcServer() {
     const channel = await connection.createChannel();
 
     await channel.assertQueue('rpc_queue', {
-        durable: false
+        durable: true
     });
 
     await channel.prefetch(1);
@@ -1018,20 +1018,23 @@ func consumeFromTopic(bindingKeys []string) {
 - Priority queues, consumer priorities, single-active-consumer and lazy queues
   aren't implemented. Their arguments (`x-max-priority`, `x-priority`,
   `x-single-active-consumer`, `x-queue-mode`) are accepted and have no effect.
-  `x-queue-type` is accepted too, so a client that declares `quorum` queues
-  still works.
+- `x-queue-type` selects which arguments a queue accepts and compares on
+  redeclare, as in RabbitMQ: a new queue refuses another type's arguments
+  with `406` (a classic queue `x-dead-letter-strategy`, a quorum queue
+  `x-max-priority`), an unknown type is `406`, and redeclaring a queue with a
+  different type is `406`. Every type is stored the same way.
 - The broker accepts the default virtual host `/`.
-- `basic.qos` with `global=true` is accepted but applied per consumer. A nonzero
-  prefetch size closes the connection with `540 NOT_IMPLEMENTED`.
+- `basic.qos` sets the prefetch of consumers created after it, whatever
+  `global` says, as in RabbitMQ 4.3 and later. A nonzero prefetch size closes
+  the connection with `540 NOT_IMPLEMENTED`.
 
 - When a queue with `x-overflow=reject-publish` is full, a confirm-mode publish
-  gets a `basic.nack`. Without confirms, a mandatory publish comes back as
-  `basic.return` (RabbitMQ drops it silently) and a non-mandatory publish is
-  dropped. Inside a transaction, the refused copy is dropped and the rest of the
-  commit goes through.
+  gets a `basic.nack`. Without confirms the publish is dropped, mandatory or not,
+  as in RabbitMQ. Inside a transaction, the refused copy is dropped and the rest
+  of the commit goes through.
 - A message with a TTL of 0 expires at once, even when a consumer is waiting. A
-  malformed per-message `expiration` counts as no per-message TTL, and any queue
-  TTL still applies.
+  malformed per-message `expiration` closes the channel with `406
+  PRECONDITION_FAILED`, as in RabbitMQ.
 
 See [Behavior and limits](docs/CLUSTERING.md#behavior-and-limits) for
 supported queue and exchange features.

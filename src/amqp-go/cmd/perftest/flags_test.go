@@ -223,7 +223,7 @@ func TestRatePacesProducer(t *testing.T) {
 	defer stop()
 	for _, confirm := range []bool{false, true} {
 		cfg := benchConfig{
-			url: url, queue: "flags-rate", producers: 1, consumers: 0, size: 64, prefetch: 100, outstanding: 100,
+			url: url, queue: "flags-rate", durable: true, producers: 1, consumers: 0, size: 64, prefetch: 100, outstanding: 100,
 			duration: 2 * time.Second, confirmGrace: 5 * time.Second, drainTimeout: 100 * time.Millisecond,
 			confirm: confirm, multiAck: 1, rate: 500,
 		}
@@ -241,7 +241,7 @@ func TestMaxMessagesIsExactWithManyProducers(t *testing.T) {
 	defer stop()
 	for _, confirm := range []bool{false, true} {
 		cfg := benchConfig{
-			url: url, queue: "flags-exact", producers: 4, consumers: 0, size: 64, prefetch: 100, outstanding: 100,
+			url: url, queue: "flags-exact", durable: true, producers: 4, consumers: 0, size: 64, prefetch: 100, outstanding: 100,
 			duration: 10 * time.Second, confirmGrace: 5 * time.Second, drainTimeout: 100 * time.Millisecond,
 			confirm: confirm, multiAck: 1, maxMessages: 1000,
 		}
@@ -357,7 +357,7 @@ func TestPrefillFailsWhenNotAllConsumed(t *testing.T) {
 	url, stop := startEmbeddedServer(t)
 	defer stop()
 	cfg := benchConfig{
-		url: url, queue: "flags-short", producers: 1, consumers: 1, size: 64, prefetch: 100, outstanding: 1000,
+		url: url, queue: "flags-short", durable: true, producers: 1, consumers: 1, size: 64, prefetch: 100, outstanding: 1000,
 		duration: 300 * time.Millisecond, confirmGrace: 5 * time.Second, multiAck: 1, prefill: 2000,
 		consumerDelay: 20 * time.Millisecond,
 	}

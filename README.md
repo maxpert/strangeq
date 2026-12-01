@@ -112,8 +112,9 @@ clustered deployments:
 
 - Direct, fanout, topic and headers exchanges, exchange-to-exchange (E2E) bindings,
   auto-delete exchanges, and `alternate-exchange` routing.
-- Durable and non-durable queues. Exclusive, auto-delete and server-named queues, and
-  exclusive consumers.
+- Durable and exclusive queues, auto-delete and server-named queues, and exclusive
+  consumers. As in RabbitMQ 4.3+, a queue that is neither durable nor exclusive needs
+  `deprecated_features.permit.transient_nonexcl_queues: true`.
 - Publisher confirms, `mandatory` returns, consumer acks, nacks and rejects with
   requeue, `basic.get`, `basic.recover`, `basic.qos` prefetch, consumer cancel
   notifications, heartbeats.
@@ -238,19 +239,21 @@ RabbitMQ.
 Known differences:
 
 - Only the default virtual host `/` is accepted.
-- `x-max-priority`, `x-priority`, `x-single-active-consumer`, `x-queue-mode` and
-  `x-queue-type` are accepted and ignored.
-- Prefetch by size isn't supported, and global prefetch applies per consumer.
+- `x-max-priority`, `x-priority`, `x-single-active-consumer` and `x-queue-mode`
+  are accepted and ignored where the queue type accepts them. `x-queue-type` decides which arguments a queue
+  accepts and compares on redeclare, as in RabbitMQ, but every type is stored
+  the same way.
+- Prefetch by size isn't supported.
+- A consumer holds at most 2000 unacked deliveries: prefetch 0 means 2000, not
+  unlimited, and a larger prefetch is capped at 2000.
 - No policies, streams, federation or shovel.
-- A cancelled consumer's unacked messages go back to the queue right away instead of
-  at channel close. More in [Behavior and limits](docs/CLUSTERING.md#behavior-and-limits).
 
 ## Limitations
 
 - At-least-once dead letters with no route wait on the source and keep their journal
   space. With nothing bound to the dead-letter exchange they can fill the quota.
 - A publish to several queues commits per queue, so a failure can leave a partial
-  fanout.
+  fanout. The publisher gets `basic.nack` in confirm mode, as from RabbitMQ.
 - The shard count is fixed for the life of a cluster.
 - Retired node IDs receive a permanent tombstone and cannot rejoin. Downgrading a
   cluster's on-disk data to an older incompatible format isn't supported.

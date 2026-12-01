@@ -66,7 +66,7 @@ func BenchmarkE2E_PublishTransient(b *testing.B) {
 	}
 	defer ch.Close()
 
-	_, err = ch.QueueDeclare("bench_transient", false, false, false, false, nil)
+	_, err = ch.QueueDeclare("bench_transient", true, false, false, false, nil)
 	if err != nil {
 		b.Fatalf("QueueDeclare failed: %v", err)
 	}
@@ -105,7 +105,7 @@ func BenchmarkE2E_PublishConsumeRoundtrip(b *testing.B) {
 	}
 	defer ch.Close()
 
-	q, err := ch.QueueDeclare("bench_roundtrip", false, false, false, false, nil)
+	q, err := ch.QueueDeclare("bench_roundtrip", true, false, false, false, nil)
 	if err != nil {
 		b.Fatalf("QueueDeclare failed: %v", err)
 	}
@@ -167,7 +167,7 @@ func BenchmarkE2E_MultiQueuePublish(b *testing.B) {
 	queues := make([]string, 10)
 	for i := 0; i < 10; i++ {
 		queues[i] = fmt.Sprintf("bench_multi_%d", i)
-		_, err = ch.QueueDeclare(queues[i], false, false, false, false, nil)
+		_, err = ch.QueueDeclare(queues[i], true, false, false, false, nil)
 		if err != nil {
 			b.Fatalf("QueueDeclare %d failed: %v", i, err)
 		}
@@ -213,7 +213,7 @@ func BenchmarkE2E_MultiConnectionPublish(b *testing.B) {
 			b.Fatalf("Channel %d failed: %v", i, err)
 		}
 		qName := fmt.Sprintf("bench_mc_%d", i)
-		q, err := ch.QueueDeclare(qName, false, false, false, false, nil)
+		q, err := ch.QueueDeclare(qName, true, false, false, false, nil)
 		if err != nil {
 			b.Fatalf("QueueDeclare %d failed: %v", i, err)
 		}
@@ -285,7 +285,7 @@ func BenchmarkRabbitMQMatch_AutoAck(b *testing.B) {
 	}
 	defer ch.Close()
 
-	q, err := ch.QueueDeclare("match_autoack", false, false, false, false, nil)
+	q, err := ch.QueueDeclare("match_autoack", false, false, true, false, nil)
 	if err != nil {
 		b.Fatalf("QueueDeclare failed: %v", err)
 	}
@@ -340,7 +340,7 @@ func BenchmarkRabbitMQMatch_ManualAck(b *testing.B) {
 	}
 	defer ch.Close()
 
-	q, err := ch.QueueDeclare("match_manualack", false, false, false, false, nil)
+	q, err := ch.QueueDeclare("match_manualack", false, false, true, false, nil)
 	if err != nil {
 		b.Fatalf("QueueDeclare failed: %v", err)
 	}
@@ -396,7 +396,7 @@ func BenchmarkRabbitMQMatch_MultiAck1000(b *testing.B) {
 	}
 	defer ch.Close()
 
-	q, err := ch.QueueDeclare("match_multiack", false, false, false, false, nil)
+	q, err := ch.QueueDeclare("match_multiack", false, false, true, false, nil)
 	if err != nil {
 		b.Fatalf("QueueDeclare failed: %v", err)
 	}
@@ -456,7 +456,7 @@ func BenchmarkRabbitMQMatch_PublishOnly(b *testing.B) {
 	}
 	defer ch.Close()
 
-	_, err = ch.QueueDeclare("match_pubonly", false, false, false, false, nil)
+	_, err = ch.QueueDeclare("match_pubonly", false, false, true, false, nil)
 	if err != nil {
 		b.Fatalf("QueueDeclare failed: %v", err)
 	}
@@ -504,7 +504,7 @@ func BenchmarkE2E_LargeMessage(b *testing.B) {
 	}
 	defer ch.Close()
 
-	_, err = ch.QueueDeclare("bench_large", false, false, false, false, nil)
+	_, err = ch.QueueDeclare("bench_large", true, false, false, false, nil)
 	if err != nil {
 		b.Fatalf("QueueDeclare failed: %v", err)
 	}

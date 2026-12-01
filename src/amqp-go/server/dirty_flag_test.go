@@ -176,7 +176,7 @@ func TestRegisterConsumerSetsDirtyFlag(t *testing.T) {
 	ch := protocol.NewChannel(1, conn)
 	conn.Channels.Store(uint16(1), ch)
 
-	srv.handleQueueDeclare(conn, 1, encodeMethod(t, 50, 10, &protocol.QueueDeclareMethod{Queue: "test-q"}))
+	srv.handleQueueDeclare(conn, 1, encodeMethod(t, 50, 10, &protocol.QueueDeclareMethod{Queue: "test-q", Durable: true}))
 
 	if conn.ConsumersDirty.Load() {
 		t.Fatal("dirty flag should be false before consume")
@@ -202,7 +202,7 @@ func TestCancelConsumerSetsDirtyFlag(t *testing.T) {
 	ch := protocol.NewChannel(1, conn)
 	conn.Channels.Store(uint16(1), ch)
 
-	srv.handleQueueDeclare(conn, 1, encodeMethod(t, 50, 10, &protocol.QueueDeclareMethod{Queue: "test-q"}))
+	srv.handleQueueDeclare(conn, 1, encodeMethod(t, 50, 10, &protocol.QueueDeclareMethod{Queue: "test-q", Durable: true}))
 	srv.handleBasicConsume(conn, 1, encodeMethod(t, 60, 20, &protocol.BasicConsumeMethod{Queue: "test-q", ConsumerTag: "ctag-test"}))
 
 	conn.ConsumersDirty.Store(false)

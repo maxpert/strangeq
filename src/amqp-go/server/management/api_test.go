@@ -134,7 +134,7 @@ func TestEnvelope_PageVsBare(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	for i := 0; i < 3; i++ {
 		rec := e.do(http.MethodPut, "/api/queues/%2F/env-"+string(rune('a'+i)),
-			e.jsonBody(t, queueDeclareRequest{Durable: true, AutoDelete: true, Exclusive: true}), basicAuthHeader())
+			e.jsonBody(t, queueDeclareRequest{Durable: true, AutoDelete: true}), basicAuthHeader())
 		wantStatus(t, rec, http.StatusCreated)
 	}
 	bare := e.do(http.MethodGet, "/api/queues", nil, basicAuthHeader())
@@ -156,7 +156,7 @@ func TestEnvelope_LinkHeaders(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	for i := 0; i < 3; i++ {
 		rec := e.do(http.MethodPut, "/api/queues/%2F/link-"+string(rune('a'+i)),
-			e.jsonBody(t, queueDeclareRequest{Exclusive: true, AutoDelete: true}), basicAuthHeader())
+			e.jsonBody(t, queueDeclareRequest{Durable: true, AutoDelete: true}), basicAuthHeader())
 		wantStatus(t, rec, http.StatusCreated)
 	}
 	rec := e.do(http.MethodGet, "/api/queues?page=1&page_size=1", nil, basicAuthHeader())
@@ -359,7 +359,7 @@ func TestETag_DeterministicAnd304(t *testing.T) {
 func TestETag_ListChangesWithPageContent(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	before := e.do(http.MethodGet, "/api/queues", nil, basicAuthHeader()).Header().Get("ETag")
-	rec := e.do(http.MethodPut, "/api/queues/%2F/etag-q", e.jsonBody(t, queueDeclareRequest{Exclusive: true, AutoDelete: true}), basicAuthHeader())
+	rec := e.do(http.MethodPut, "/api/queues/%2F/etag-q", e.jsonBody(t, queueDeclareRequest{Durable: true, AutoDelete: true}), basicAuthHeader())
 	wantStatus(t, rec, http.StatusCreated)
 	after := e.do(http.MethodGet, "/api/queues", nil, basicAuthHeader()).Header().Get("ETag")
 	if before == after {
@@ -381,7 +381,7 @@ type noTotalsBroker struct {
 // reported as null (with stats_partial true), never as a fake 0.
 func TestNullDiscipline_NeverZero(t *testing.T) {
 	e := basicEnv(t, true, nil)
-	rec := e.do(http.MethodPut, "/api/queues/%2F/null-q", e.jsonBody(t, queueDeclareRequest{Exclusive: true, AutoDelete: true}), basicAuthHeader())
+	rec := e.do(http.MethodPut, "/api/queues/%2F/null-q", e.jsonBody(t, queueDeclareRequest{Durable: true, AutoDelete: true}), basicAuthHeader())
 	wantStatus(t, rec, http.StatusCreated)
 
 	// Known path: the totals seam is built, so a queue with a live QueueState reports a
@@ -412,7 +412,7 @@ func TestNullDiscipline_NeverZero(t *testing.T) {
 // message counts and consumers but drops the rate fields.
 func TestDisableStats_RetainsReadyDropsRates(t *testing.T) {
 	e := basicEnv(t, true, nil)
-	rec := e.do(http.MethodPut, "/api/queues/%2F/ds-q", e.jsonBody(t, queueDeclareRequest{Exclusive: true, AutoDelete: true}), basicAuthHeader())
+	rec := e.do(http.MethodPut, "/api/queues/%2F/ds-q", e.jsonBody(t, queueDeclareRequest{Durable: true, AutoDelete: true}), basicAuthHeader())
 	wantStatus(t, rec, http.StatusCreated)
 	body := e.do(http.MethodGet, "/api/queues?page=1&disable_stats=true", nil, basicAuthHeader()).Body.String()
 	for _, must := range []string{`"messages_ready"`, `"messages_unacknowledged"`, `"messages"`, `"consumers"`} {
@@ -431,7 +431,7 @@ func TestDisableStats_RetainsReadyDropsRates(t *testing.T) {
 // name never reach the Location header.
 func TestLocation_ControlCharRejected(t *testing.T) {
 	e := basicEnv(t, true, nil)
-	rec := e.do(http.MethodPut, "/api/queues/%2F/cr%0Alf", e.jsonBody(t, queueDeclareRequest{Exclusive: true, AutoDelete: true}), basicAuthHeader())
+	rec := e.do(http.MethodPut, "/api/queues/%2F/cr%0Alf", e.jsonBody(t, queueDeclareRequest{Durable: true, AutoDelete: true}), basicAuthHeader())
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("declare with a control-char name: got %d (%s)", rec.Code, rec.Body.String())
 	}

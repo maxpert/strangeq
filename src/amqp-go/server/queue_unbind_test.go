@@ -75,7 +75,7 @@ func TestHandleQueueUnbind_SpecWireWithArguments(t *testing.T) {
 	if err := srv.Broker.DeclareExchange("hx", "headers", false, false, false, nil); err != nil {
 		t.Fatalf("DeclareExchange: %v", err)
 	}
-	if _, err := srv.Broker.DeclareQueue("q", false, false, false, nil); err != nil {
+	if _, err := srv.Broker.DeclareQueue("q", true, false, false, nil); err != nil {
 		t.Fatalf("DeclareQueue: %v", err)
 	}
 	if err := srv.Broker.BindQueue("q", "hx", "", map[string]interface{}{"x-match": "all", "k": "v"}); err != nil {
@@ -132,7 +132,7 @@ func TestHandleQueueUnbind_CustomBrokerGetsArgumentAwarePath(t *testing.T) {
 	if err := srv.Broker.DeclareExchange("hx", "headers", false, false, false, nil); err != nil {
 		t.Fatalf("DeclareExchange: %v", err)
 	}
-	if _, err := srv.Broker.DeclareQueue("q", false, false, false, nil); err != nil {
+	if _, err := srv.Broker.DeclareQueue("q", true, false, false, nil); err != nil {
 		t.Fatalf("DeclareQueue: %v", err)
 	}
 	if err := srv.Broker.BindQueue("q", "hx", "", map[string]interface{}{"x-match": "all", "k": "v"}); err != nil {
@@ -165,7 +165,7 @@ func TestHandleQueueUnbind_BrokerWithoutArgumentsAPIFallsBack(t *testing.T) {
 	if err := srv.Broker.DeclareExchange("hx", "headers", false, false, false, nil); err != nil {
 		t.Fatalf("DeclareExchange: %v", err)
 	}
-	if _, err := srv.Broker.DeclareQueue("q", false, false, false, nil); err != nil {
+	if _, err := srv.Broker.DeclareQueue("q", true, false, false, nil); err != nil {
 		t.Fatalf("DeclareQueue: %v", err)
 	}
 	if err := srv.Broker.BindQueue("q", "hx", "", nil); err != nil {
@@ -191,7 +191,7 @@ func TestHandleQueueUnbind_EmptyTableStillWorks(t *testing.T) {
 	if err := srv.Broker.DeclareExchange("hx", "headers", false, false, false, nil); err != nil {
 		t.Fatalf("DeclareExchange: %v", err)
 	}
-	if _, err := srv.Broker.DeclareQueue("q", false, false, false, nil); err != nil {
+	if _, err := srv.Broker.DeclareQueue("q", true, false, false, nil); err != nil {
 		t.Fatalf("DeclareQueue: %v", err)
 	}
 	if err := srv.Broker.BindQueue("q", "hx", "", nil); err != nil {

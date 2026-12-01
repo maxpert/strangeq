@@ -30,6 +30,11 @@ const (
 	// AckAndClaim acknowledges an ordered prefix, then claims only after all
 	// requested ACKs succeed. Both outcomes share one session sequence.
 	AckAndClaim
+	// SetAssignmentCredit is retired: a live consumer's credit is fixed at
+	// registration (basic.qos applies to new consumers only), so nothing
+	// proposes it any more. The machine still applies it for log replay of
+	// entries written before the upgrade and for older peers during a rolling
+	// upgrade; keep its number and every arm that handles it.
 	SetAssignmentCredit
 	UpdateDeadLetter
 	PublishDeadLetter
@@ -49,6 +54,10 @@ const (
 	FencePublishes
 	// DiscardTransientMessages is committed before a standalone broker reopens.
 	DiscardTransientMessages
+	// StopConsuming is basic.cancel of a manual-ack consumer: the session
+	// stops consuming but keeps the deliveries its channel holds, which still
+	// settle. The channel releases the session when it closes.
+	StopConsuming
 )
 
 const MaxSettlementBatch = 64
@@ -391,10 +400,6 @@ func isCommandFrame(data []byte) bool {
 	return len(data) >= framePrefix && data[0] == frameTag
 }
 
-func IsAssignmentCommand(data []byte) bool {
-	return isCommandFrame(data) && (data[1] == byte(SetAssignmentCredit) || data[2]&flagAutoAssign != 0)
-}
-
 // IsPackedPublish is true for both packed encodings; IsSmallPackedPublish only for the small one.
 func IsPackedPublish(data []byte) bool {
 	return isCommandFrame(data) && data[2]&(flagPacked|flagSmallPacked) != 0
@@ -444,6 +449,9 @@ func validCommandPayload(c QueueCommand) bool {
 	}
 	if c.Kind == DiscardTransientMessages {
 		return len(c.Body) == 0 && c.Queue == ""
+	}
+	if c.Kind == StopConsuming {
+		return validStopConsuming(c)
 	}
 	if c.Kind < DeclareQueue || c.Kind > UpdateDeadLetterBatch {
 		return false
@@ -524,6 +532,28 @@ func validCommandPayload(c QueueCommand) bool {
 		if attempt == 0 {
 			return false
 		}
+	}
+	return true
+}
+
+// validStopConsuming checks a stop: a sequenced command of one session that
+// carries the attempts its channel keeps, in strictly ascending order, and
+// nothing else.
+func validStopConsuming(c QueueCommand) bool {
+	if !validQueueName(c.Queue) || c.Incarnation == 0 || c.Session == 0 || c.Owner == "" ||
+		c.Sequence == 0 || c.Attempt != 0 || c.Settlement != 0 || c.Prefetch != 0 || c.Consumer ||
+		c.Deadline != 0 || c.IfEmpty || c.IfUnused || !c.QueueSpec.IsZero() || len(c.Body) != 0 ||
+		c.NowUnixNS < 0 || c.RejectedAt != 0 || c.ClaimLimit != 0 || c.ClaimBytes != 0 ||
+		c.AssignmentAfter != nil || c.DeadLetter != nil || c.DeadLetterUpdates != nil || c.DeadLetterMove != 0 ||
+		len(c.Attempts) > maxRegisteredConsumerCredit {
+		return false
+	}
+	var previous AttemptID
+	for _, attempt := range c.Attempts {
+		if attempt <= previous {
+			return false
+		}
+		previous = attempt
 	}
 	return true
 }

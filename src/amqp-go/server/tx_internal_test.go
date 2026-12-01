@@ -52,7 +52,9 @@ func TestInternal_TxPublishRejectedAtPublishTime(t *testing.T) {
 	closeClassID := uint16(closePayload[3+textLen])<<8 | uint16(closePayload[3+textLen+1])
 	closeMethodID := uint16(closePayload[3+textLen+2])<<8 | uint16(closePayload[3+textLen+3])
 	assert.Equal(t, uint16(403), replyCode)
-	assert.Contains(t, replyText, "exchange is internal")
+	// RabbitMQ 4.4 (live): "ACCESS_REFUSED - cannot publish to internal exchange 'x' in vhost '/'"
+	// (rabbit_channel.erl check_internal_exchange/1).
+	assert.Contains(t, replyText, "ACCESS_REFUSED - cannot publish to internal exchange '")
 	assert.Equal(t, uint16(60), closeClassID)
 	assert.Equal(t, uint16(40), closeMethodID)
 

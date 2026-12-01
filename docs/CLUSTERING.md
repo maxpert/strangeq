@@ -313,8 +313,9 @@ What works on the unified Raft journal, single node or cluster:
 
 - Direct, fanout, topic and headers exchanges, exchange-to-exchange (E2E) bindings,
   auto-delete exchanges, and `alternate-exchange` routing.
-- Durable, non-durable, exclusive, auto-delete and server-named queues, exclusive
-  consumers, publish, `basic.get`, consume, ack, nack, reject and requeue, in the
+- Durable, exclusive, auto-delete and server-named queues (non-durable,
+  non-exclusive queues need `deprecated_features.permit.transient_nonexcl_queues`,
+  as in RabbitMQ 4.3+), exclusive consumers, publish, `basic.get`, consume, ack, nack, reject and requeue, in the
   default virtual host `/`.
 - Publisher confirms, `mandatory` returns, `basic.qos` prefetch, and AMQP transactions
   (`tx.*`) with bounded staging.
@@ -395,10 +396,8 @@ Refused:
 Behavior that differs from RabbitMQ:
 
 - A publish routed to several queues commits separately on each queue's shard, so a
-  failure can leave it on some queues and not others.
-- When a client cancels a consumer, its unacked messages go back to the queue right
-  away. RabbitMQ keeps them unacked until the channel closes. Later acks or rejects of
-  those messages are ignored without an error.
+  failure can leave it on some queues and not others. As in RabbitMQ, a confirm-mode
+  publisher gets `basic.nack` for it and the channel stays open.
 - Single acks and rejects are committed after the broker reads them, in order, without
   waiting for each commit. If a commit fails, the broker cancels that consumer with
   `basic.cancel` and the message is redelivered. Clients should handle consumer cancel

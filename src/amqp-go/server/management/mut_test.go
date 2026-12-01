@@ -114,8 +114,9 @@ func TestExchangeDelete_IfUnusedRefused400(t *testing.T) {
 // --- queues ---
 
 // TestQueueDeclare_InequivalentArgs checks that an identical redeclare returns 204,
-// a redeclare with different properties returns 400 with the inequivalent error, and an
-// unsupported queue type is 400.
+// a redeclare with different properties returns 400 with the inequivalent error, and
+// the body's "type" is ignored, as RabbitMQ's PUT ignores it: the queue type comes
+// from x-queue-type only (live pf4 t1/t4, pf5 m2/m6 on rabbitmq:4.4.0).
 func TestQueueDeclare_InequivalentArgs(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	e.declareQueue(t, "q60", queueDeclareRequest{Durable: true})
@@ -123,12 +124,22 @@ func TestQueueDeclare_InequivalentArgs(t *testing.T) {
 	wantStatus(t, again, http.StatusNoContent)
 	conflict := e.do(http.MethodPut, "/api/queues/%2F/q60", e.jsonBody(t, queueDeclareRequest{Durable: false}), basicAuthHeader())
 	wantStatus(t, conflict, http.StatusBadRequest)
+	// RabbitMQ answers 400 bad_request with the bare explanation (live pf3 Q3c).
 	env := decode[errorEnvelope](t, conflict)
-	if env.Error != errInequivalent || !strings.Contains(env.Reason, "durable") {
+	if env.Error != errBadRequest || env.Reason != "inequivalent arg 'durable' for queue 'q60' in vhost '/': received 'false' but current is 'true'" {
 		t.Fatalf("conflict envelope = %+v", env)
 	}
-	badType := e.do(http.MethodPut, "/api/queues/%2F/q60b", e.jsonBody(t, queueDeclareRequest{Type: "quorum"}), basicAuthHeader())
-	wantStatus(t, badType, http.StatusBadRequest)
+	for _, queueType := range []string{"quorum", "stream", "bogus"} {
+		name := "q60" + queueType
+		typed := e.do(http.MethodPut, "/api/queues/%2F/"+name, []byte(`{"durable":true,"type":"`+queueType+`"}`), basicAuthHeader())
+		wantStatus(t, typed, http.StatusCreated)
+		q := e.srv.Broker.GetQueues()[name]
+		if q == nil || q.Arguments["x-queue-type"] != "classic" {
+			t.Fatalf("PUT with type %q declared %+v, want a classic queue", queueType, q)
+		}
+	}
+	posted := e.do(http.MethodPost, "/api/queues/%2F", []byte(`{"durable":true,"type":"quorum"}`), basicAuthHeader())
+	wantStatus(t, posted, http.StatusCreated)
 }
 
 // TestQueueServerNamed_PostReturnsLocation checks that POST to /api/queues/{vhost}
@@ -136,7 +147,7 @@ func TestQueueDeclare_InequivalentArgs(t *testing.T) {
 func TestQueueServerNamed_PostReturnsLocation(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	rec := e.do(http.MethodPost, "/api/queues/%2F",
-		e.jsonBody(t, queueDeclareRequest{Exclusive: true, AutoDelete: true}), basicAuthHeader())
+		e.jsonBody(t, queueDeclareRequest{Durable: true, AutoDelete: true}), basicAuthHeader())
 	wantStatus(t, rec, http.StatusCreated)
 	loc := rec.Header().Get("Location")
 	if !strings.Contains(loc, "amq.gen.") {
@@ -611,7 +622,7 @@ func TestAuditRedaction(t *testing.T) {
 	// A control character in an entity name must be sanitised before it reaches
 	// the audit record.
 	rec := e.do(http.MethodPut, "/api/queues/%2F/cr%0Alf%09tab",
-		e.jsonBody(t, queueDeclareRequest{Exclusive: true, AutoDelete: true}), basicAuthHeader())
+		e.jsonBody(t, queueDeclareRequest{Durable: true, AutoDelete: true}), basicAuthHeader())
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("declare: got %d (%s)", rec.Code, rec.Body.String())
 	}

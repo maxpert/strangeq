@@ -101,6 +101,9 @@ func TestClusterNamedExchangeFromAnyBroker(t *testing.T) {
 	require.NoError(t, delivery.Ack(false))
 	read("second")
 	require.NoError(t, reader.Cancel(consumer, false))
+	// The cancel leaves "second" unacked on the reader's channel (RabbitMQ
+	// 4.4); the channel's close requeues it.
+	require.NoError(t, reader.Close())
 	redelivery := getClusterMessage(t, first, queue, "second", true)
 	require.NoError(t, redelivery.Ack(false))
 	waitClusterQueueDepth(t, &nodes[0], queue, 0, 0)

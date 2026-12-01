@@ -13,7 +13,7 @@ import (
 	"go.uber.org/zap"
 )
 
-func TestClusterAckAndClaimHeldReplyHonorsReducedCreditAndCancel(t *testing.T) {
+func TestClusterAckAndClaimHeldReplyDeliversRefillsAndCancel(t *testing.T) {
 	const queue = "held-ack-refill"
 	fixture := &ackClaimFrameRuntime{supported: true,
 		committed: make(chan ackClaimFrameObservation, 1), reply: make(chan struct{})}
@@ -111,10 +111,6 @@ func TestClusterAckAndClaimHeldReplyHonorsReducedCreditAndCancel(t *testing.T) {
 	require.EqualValues(t, 2, info.Unacknowledged)
 	require.EqualValues(t, 1, entry.session.holds.Load(), "local bookkeeping still awaits the held reply")
 
-	// A QoS frame on this connection cannot overtake its ACK in the frame processor.
-	// Exercise the same broker credit-update API while that reply is held.
-	b.UpdateConsumerPrefetch(ref.ConsumerID, 1)
-	require.EqualValues(t, 1, entry.credit.Load())
 	b.mu.Lock()
 	retainedWhileHeld := len(b.deliveries)
 	b.mu.Unlock()
@@ -128,39 +124,42 @@ func TestClusterAckAndClaimHeldReplyHonorsReducedCreditAndCancel(t *testing.T) {
 	}
 	second := nextAckClaimDelivery(t, output, ch.ID, "second")
 	require.Greater(t, second.DeliveryTag, first.DeliveryTag)
-
-	// Probe the production handoff gate with the actual remaining committed
-	// attempt. This establishes refusal at credit one without a timed absence
-	// assertion or depending on when the dispatch goroutine next runs.
-	remaining := committed.result.Deliveries[1]
-	message, err := decodeClusterMessage(remaining.Body)
-	require.NoError(t, err)
-	require.Equal(t, "third", string(message.Body))
-	issued, delay := b.offerBatchDelivery(ref.ConsumerID, entry, remaining.Attempt, message, 1)
-	require.False(t, issued, "the second committed refill must remain pending at credit one")
-	require.Zero(t, delay, "credit exhaustion waits for a credit change")
-	secondRef, secondTracked := ch.ResolveWireTag(second.DeliveryTag)
-	b.mu.Lock()
-	retainedAfterRefill := len(b.deliveries)
-	secondRetained := b.deliveries[secondRef.MsgID]
-	b.mu.Unlock()
-	require.Equal(t, 1, retainedAfterRefill, "only one refill reached a consumer handoff")
-	require.True(t, secondTracked)
-	require.Equal(t, committed.result.Deliveries[0].Attempt, secondRetained.Attempt)
-	require.EqualValues(t, 2, entry.session.holds.Load(), "sent and pending refill both remain unsettled")
+	third := nextAckClaimDelivery(t, output, ch.ID, "third")
+	require.Greater(t, third.DeliveryTag, second.DeliveryTag)
+	for i, tag := range []uint64{second.DeliveryTag, third.DeliveryTag} {
+		ref, tracked := ch.ResolveWireTag(tag)
+		require.True(t, tracked)
+		b.mu.Lock()
+		retained := b.deliveries[ref.MsgID]
+		b.mu.Unlock()
+		require.Equal(t, committed.result.Deliveries[i].Attempt, retained.Attempt, "refills arrive in committed attempt order")
+	}
+	require.EqualValues(t, 2, entry.session.holds.Load(), "both refills fill the prefetch of two")
 
 	cancel, err := (&protocol.BasicCancelMethod{ConsumerTag: "reader"}).Serialize()
 	require.NoError(t, err)
 	push(protocol.EncodeMethodFrameForChannel(ch.ID, 60, protocol.BasicCancel, cancel))
 	class, method, _ = nextMethodFrame(t, output)
 	require.EqualValues(t, 60, class)
-	require.EqualValues(t, protocol.BasicCancelOK, method, "no second refill delivery precedes cancel-ok")
-	require.ErrorIs(t, entry.session.ctx.Err(), context.Canceled)
+	require.EqualValues(t, protocol.BasicCancelOK, method, "cancel-ok follows the two refills")
 	_, firstTracked := ch.ResolveWireTag(first.DeliveryTag)
 	require.False(t, firstTracked, "the preceding ACK completed before cancellation")
+	// The two refills reached the client before cancel-ok, so they stay
+	// unacknowledged on the channel (RabbitMQ 4.4: a cancel requeues nothing
+	// the channel holds); its close requeues them.
+	require.NoError(t, entry.session.ctx.Err(), "the channel still holds the session's deliveries")
 	info, err = b.describe(context.Background(), queue)
 	require.NoError(t, err)
-	require.EqualValues(t, 2, info.Ready, "cancel recovers the sent and pending refill")
+	require.Zero(t, info.Ready)
+	require.EqualValues(t, 2, info.Unacknowledged, "the cancel leaves both refills with the channel")
+	push(protocol.EncodeMethodFrameForChannel(ch.ID, 20, protocol.ChannelClose, nil))
+	class, method, _ = nextMethodFrame(t, output)
+	require.EqualValues(t, 20, class)
+	require.EqualValues(t, protocol.ChannelCloseOK, method)
+	require.ErrorIs(t, entry.session.ctx.Err(), context.Canceled)
+	info, err = b.describe(context.Background(), queue)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, info.Ready, "the channel close requeues both refills")
 	require.Zero(t, info.Unacknowledged)
 
 	verifier := NewClusterBroker(&fixture.state)

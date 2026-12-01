@@ -176,7 +176,7 @@ func TestTLSIntegration_PublishConsumeRoundtrip(t *testing.T) {
 	defer ch.Close()
 
 	// Declare a queue
-	q, err := ch.QueueDeclare("tls-test-queue", false, false, false, false, nil)
+	q, err := ch.QueueDeclare("tls-test-queue", true, false, false, false, nil)
 	if err != nil {
 		t.Fatalf("Failed to declare queue: %v", err)
 	}
@@ -232,7 +232,7 @@ func TestTLSIntegration_MultipleConnections(t *testing.T) {
 	defer ch2.Close()
 
 	// conn1 publishes, conn2 consumes
-	_, err = ch1.QueueDeclare("tls-multi-queue", false, false, false, false, nil)
+	_, err = ch1.QueueDeclare("tls-multi-queue", true, false, false, false, nil)
 	if err != nil {
 		t.Fatalf("Failed to declare queue: %v", err)
 	}
@@ -275,7 +275,7 @@ func TestTLSIntegration_MutualAuthWithCert(t *testing.T) {
 	defer ch.Close()
 
 	// Verify we can do AMQP operations
-	_, err = ch.QueueDeclare("mutual-tls-queue", false, false, false, false, nil)
+	_, err = ch.QueueDeclare("mutual-tls-queue", true, false, false, false, nil)
 	if err != nil {
 		t.Errorf("Failed to declare queue with mutual TLS: %v", err)
 	}
@@ -316,7 +316,7 @@ func TestTLSIntegration_LargeMessageOverTLS(t *testing.T) {
 	}
 	defer ch.Close()
 
-	q, err := ch.QueueDeclare("tls-large-queue", false, false, false, false, nil)
+	q, err := ch.QueueDeclare("tls-large-queue", true, false, false, false, nil)
 	if err != nil {
 		t.Fatalf("Failed to declare queue: %v", err)
 	}

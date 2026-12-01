@@ -260,8 +260,8 @@ func TestDefinitions_BindingSeamErrorRefuses503(t *testing.T) {
 
 func TestDefinitionsExport_DeterministicOrdering(t *testing.T) {
 	e := basicEnv(t, true, nil)
-	e.declareQueue(t, "zeta", queueDeclareRequest{})
-	e.declareQueue(t, "alpha", queueDeclareRequest{})
+	e.declareQueue(t, "zeta", queueDeclareRequest{Durable: true})
+	e.declareQueue(t, "alpha", queueDeclareRequest{Durable: true})
 	wantStatus(t, e.do(http.MethodPut, "/api/exchanges/%2F/zex", e.jsonBody(t, exchangeDeclareRequest{Type: "direct"}), basicAuthHeader()), http.StatusCreated)
 	wantStatus(t, e.do(http.MethodPut, "/api/exchanges/%2F/aex", e.jsonBody(t, exchangeDeclareRequest{Type: "direct"}), basicAuthHeader()), http.StatusCreated)
 
@@ -296,7 +296,7 @@ func TestDefinitionsExport_VhostOnlyRoot(t *testing.T) {
 
 func TestDefinitionsImport_CreateApplySkipFail(t *testing.T) {
 	e := basicEnv(t, true, nil)
-	e.declareQueue(t, "equiv-q", queueDeclareRequest{})
+	e.declareQueue(t, "equiv-q", queueDeclareRequest{Durable: true})
 
 	doc := definitionsImportRequest{
 		VHosts: []map[string]any{{"name": "/"}},
@@ -313,8 +313,8 @@ func TestDefinitionsImport_CreateApplySkipFail(t *testing.T) {
 	if !containsName(res, res.Applied, "exchange", "new-ex") {
 		t.Fatalf("new exchange must be applied: %+v", res.Applied)
 	}
-	if !containsName(res, res.Applied, "queue", "equiv-q") {
-		t.Fatalf("an existing queue re-declared is an updated apply: %+v", res.Applied)
+	if !containsName(res, res.Skipped, "queue", "equiv-q") {
+		t.Fatalf("an existing queue is left as it is (rabbit_definitions.erl add_queue_int/3): %+v", res.Skipped)
 	}
 	if !containsName(res, res.Skipped, "vhost", "/") {
 		t.Fatalf("the synthetic vhost must be skipped: %+v", res.Skipped)
@@ -419,17 +419,17 @@ func TestDefinitionsImport_FailedBindingCarriesIdentity(t *testing.T) {
 // TestDefinitionsImport_MutableConflictFails pins that a conflicting mutable
 // property (durable) is REFUSED, never overwritten, and is reported failed with
 // the broker's equivalence reason while the original queue is unchanged.
-func TestDefinitionsImport_MutableConflictFails(t *testing.T) {
+// TestDefinitionsImport_ExistingQueueIsLeftAsItIs: RabbitMQ answers ok for an
+// existing queue whatever the document says, and changes nothing
+// (rabbit_definitions.erl add_queue_int/3; live pf3 D3 on rabbitmq:4.4.0).
+func TestDefinitionsImport_ExistingQueueIsLeftAsItIs(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	e.declareQueue(t, "mut-q", queueDeclareRequest{Durable: true})
 
-	doc := definitionsImportRequest{Queues: []map[string]any{{"name": "mut-q", "durable": false}}}
+	doc := definitionsImportRequest{Queues: []map[string]any{{"name": "mut-q", "durable": false, "arguments": map[string]any{"x-max-length": 5}}}}
 	res := decode[defsImportResponse](t, importDefs(t, e, "", e.jsonBody(t, doc), nil))
-	if len(res.Failed) != 1 || res.Failed[0].Type != "queue" || res.Failed[0].Name != "mut-q" {
-		t.Fatalf("a mutable conflict must be failed: %+v", res.Failed)
-	}
-	if !strings.Contains(res.Failed[0].Reason, "durable") {
-		t.Fatalf("the failure must name the conflicting property: %+v", res.Failed[0])
+	if len(res.Failed) != 0 || !containsName(res, res.Skipped, "queue", "mut-q") {
+		t.Fatalf("an existing queue is skipped, not failed: failed %+v skipped %+v", res.Failed, res.Skipped)
 	}
 	var q struct {
 		Durable bool `json:"durable"`
@@ -473,8 +473,8 @@ func TestDefinitionsImport_OverCapFailsEntity(t *testing.T) {
 	e2 := basicEnv(t, true, func(cfg *config.AMQPConfig) {
 		cfg.Management.Definitions.MaxBindings = 1
 	})
-	e2.declareQueue(t, "capb-q2", queueDeclareRequest{})
-	e2.declareQueue(t, "capb-q3", queueDeclareRequest{})
+	e2.declareQueue(t, "capb-q2", queueDeclareRequest{Durable: true})
+	e2.declareQueue(t, "capb-q3", queueDeclareRequest{Durable: true})
 	fake := installFakeBindings(t, e2)
 	fake.seed(broker.BindingView{Source: "amq.topic", Destination: "capb-q1", DestinationType: "queue", RoutingKey: "a"})
 	bdoc := definitionsImportRequest{Bindings: []map[string]any{
@@ -499,7 +499,7 @@ func TestDefinitionsImport_CapCountsExistingQueue(t *testing.T) {
 		cfg.Management.Definitions.MaxQueues = 1
 		cfg.Management.Definitions.MaxExchanges = 1
 	})
-	e.declareQueue(t, "existing-q", queueDeclareRequest{})
+	e.declareQueue(t, "existing-q", queueDeclareRequest{Durable: true})
 	wantStatus(t, e.do(http.MethodPut, "/api/exchanges/%2F/existing-ex", e.jsonBody(t, exchangeDeclareRequest{Type: "direct"}), basicAuthHeader()), http.StatusCreated)
 
 	doc := definitionsImportRequest{
@@ -525,7 +525,7 @@ func TestDefinitionsImport_BindingDedupRealBroker(t *testing.T) {
 	e := basicEnv(t, true, func(cfg *config.AMQPConfig) {
 		cfg.Management.RateLimits.DefinitionsImportSeconds = 0
 	})
-	e.declareQueue(t, "seam-q", queueDeclareRequest{})
+	e.declareQueue(t, "seam-q", queueDeclareRequest{Durable: true})
 	doc := definitionsImportRequest{Bindings: []map[string]any{
 		{"source": "amq.topic", "destination": "seam-q", "destination_type": "queue", "routing_key": "k"},
 	}}
@@ -553,7 +553,7 @@ func TestDefinitionsImport_BindingDedupRealBroker(t *testing.T) {
 func TestDefinitionsExport_BindingsOnRealBroker(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	e.declareExchange(t, "real-ex", "topic")
-	e.declareQueue(t, "real-q", queueDeclareRequest{})
+	e.declareQueue(t, "real-q", queueDeclareRequest{Durable: true})
 	wantStatus(t, e.bindQueue(t, "real-ex", "real-q", "rk", nil), http.StatusCreated)
 
 	doc := exportDoc(t, e)
@@ -877,7 +877,7 @@ func TestDefinitions_NoForbiddenLock(t *testing.T) {
 		cfg.Management.RateLimits.DefinitionsImportSeconds = 0
 		cfg.Management.Async.EntityThreshold = 1
 	})
-	e.declareQueue(t, "lock-q", queueDeclareRequest{})
+	e.declareQueue(t, "lock-q", queueDeclareRequest{Durable: true})
 
 	peer := e.injectConnection(t, "defs-locked-conn", "u")
 	defer peer.Close()

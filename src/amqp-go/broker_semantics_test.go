@@ -54,7 +54,7 @@ func TestPassiveDeclare_MissingQueue_404ChannelClose(t *testing.T) {
 	// And the connection is still usable.
 	ch3, err := conn.Channel()
 	require.NoError(t, err)
-	_, err = ch3.QueueDeclare("survives", false, false, false, false, nil)
+	_, err = ch3.QueueDeclare("survives", true, false, false, false, nil)
 	require.NoError(t, err)
 }
 
@@ -95,7 +95,7 @@ func TestPassiveDeclare_EmptyName_404_NoGeneratedQueue(t *testing.T) {
 	require.NoError(t, err)
 	// Declare a real queue first, so a "last-declared" resolution would have
 	// something to resolve to if the bug were present.
-	_, err = ch.QueueDeclare("real-q", false, false, false, false, nil)
+	_, err = ch.QueueDeclare("real-q", true, false, false, false, nil)
 	require.NoError(t, err)
 
 	before := b.srv.Broker.GetQueues()
@@ -204,7 +204,7 @@ func TestExchangeDelete_AmqPrefix_403(t *testing.T) {
 	// amq.direct still routes afterwards.
 	ch2, err := conn.Channel()
 	require.NoError(t, err)
-	q, err := ch2.QueueDeclare("route-check", false, false, false, false, nil)
+	q, err := ch2.QueueDeclare("route-check", true, false, false, false, nil)
 	require.NoError(t, err)
 	require.NoError(t, ch2.QueueBind(q.Name, "rk", "amq.direct", false, nil))
 	require.NoError(t, ch2.Publish("amq.direct", "rk", false, false, amqp.Publishing{Body: []byte("x")}))
@@ -246,7 +246,7 @@ func TestRedeclare_InequivalentArgs_406(t *testing.T) {
 		{"ttl diff", func(ch *amqp.Channel) error {
 			_, err := ch.QueueDeclare("q", true, false, false, false, amqp.Table{"x-message-ttl": int32(2000)})
 			return err
-		}, "inequivalent arg 'x-message-ttl' for queue 'q' in vhost '/': received the value '2000' of type 'signedint'"},
+		}, "inequivalent arg 'x-message-ttl' for queue 'q' in vhost '/': received '2000' but current is '1000'"}, // rabbitmq:4.4.0 live
 		{"ttl removed", func(ch *amqp.Channel) error {
 			_, err := ch.QueueDeclare("q", true, false, false, false, nil)
 			return err
@@ -344,7 +344,7 @@ func TestMaxQueues_Enforced(t *testing.T) {
 	ch, err := conn.Channel()
 	require.NoError(t, err)
 
-	_, err = ch.QueueDeclare("q1", false, false, false, false, nil)
+	_, err = ch.QueueDeclare("q1", true, false, false, false, nil)
 	require.NoError(t, err)
 	// A server-named ("") queue counts against the budget.
 	_, err = ch.QueueDeclare("", false, false, true, false, nil)
@@ -353,7 +353,7 @@ func TestMaxQueues_Enforced(t *testing.T) {
 	// Third declare: 406 channel error, connection survives.
 	ch2, err := conn.Channel()
 	require.NoError(t, err)
-	_, err = ch2.QueueDeclare("q3", false, false, false, false, nil)
+	_, err = ch2.QueueDeclare("q3", true, false, false, false, nil)
 	aerr := amqpError(t, err)
 	assert.Equal(t, 406, aerr.Code)
 	assert.Contains(t, aerr.Reason, "queue limit in cluster (2) is reached")
@@ -362,7 +362,7 @@ func TestMaxQueues_Enforced(t *testing.T) {
 	// Redeclaring an existing queue at the limit is fine.
 	ch3, err := conn.Channel()
 	require.NoError(t, err)
-	_, err = ch3.QueueDeclare("q1", false, false, false, false, nil)
+	_, err = ch3.QueueDeclare("q1", true, false, false, false, nil)
 	require.NoError(t, err, "redeclare of an existing queue never hits the limit")
 
 	// Delete one → declare succeeds.
@@ -372,7 +372,7 @@ func TestMaxQueues_Enforced(t *testing.T) {
 	require.NoError(t, err)
 	ch5, err := conn.Channel()
 	require.NoError(t, err)
-	_, err = ch5.QueueDeclare("q3", false, false, false, false, nil)
+	_, err = ch5.QueueDeclare("q3", true, false, false, false, nil)
 	require.NoError(t, err, "a delete frees a slot")
 }
 
@@ -389,7 +389,7 @@ func TestPurge_PreservesUnacked(t *testing.T) {
 
 	ch, err := conn.Channel()
 	require.NoError(t, err)
-	q, err := ch.QueueDeclare("pq", false, false, false, false, nil)
+	q, err := ch.QueueDeclare("pq", true, false, false, false, nil)
 	require.NoError(t, err)
 	for i := 0; i < 5; i++ {
 		require.NoError(t, ch.Publish("", q.Name, false, false, amqp.Publishing{Body: []byte{byte('0' + i)}}))
@@ -531,7 +531,7 @@ func TestGetNoAck_SpilledDepth_NoLeak(t *testing.T) {
 
 	ch, err := conn.Channel()
 	require.NoError(t, err)
-	q, err := ch.QueueDeclare("sq", false, false, false, false, nil)
+	q, err := ch.QueueDeclare("sq", true, false, false, false, nil)
 	require.NoError(t, err)
 	require.NoError(t, ch.Confirm(false))
 
@@ -583,7 +583,7 @@ func TestHeaders_XMatchInvalid_406(t *testing.T) {
 	ch, err := conn.Channel()
 	require.NoError(t, err)
 	require.NoError(t, ch.ExchangeDeclare("hx", "headers", false, false, false, false, nil))
-	q, err := ch.QueueDeclare("hq", false, false, false, false, nil)
+	q, err := ch.QueueDeclare("hq", true, false, false, false, nil)
 	require.NoError(t, err)
 
 	err = ch.QueueBind(q.Name, "", "hx", false, amqp.Table{"x-match": "both"})
@@ -604,7 +604,7 @@ func probeQueueDeleteFlagsDecode(t *testing.T, uri string) (decoded bool) {
 	defer conn.Close()
 	ch, err := conn.Channel()
 	require.NoError(t, err)
-	q, err := ch.QueueDeclare("probe-del", false, false, false, false, nil)
+	q, err := ch.QueueDeclare("probe-del", true, false, false, false, nil)
 	require.NoError(t, err)
 	_, err = ch.Consume(q.Name, "probe-c", false, false, false, false, nil)
 	require.NoError(t, err)
@@ -637,7 +637,7 @@ func TestQueueDelete_IfUnused_WithConsumer_406(t *testing.T) {
 
 	ch, err := conn.Channel()
 	require.NoError(t, err)
-	q, err := ch.QueueDeclare("q", false, false, false, false, nil)
+	q, err := ch.QueueDeclare("q", true, false, false, false, nil)
 	require.NoError(t, err)
 	deliveries, err := ch.Consume(q.Name, "c1", false, false, false, false, nil)
 	require.NoError(t, err)
@@ -680,7 +680,7 @@ func TestQueueDelete_IfEmpty_WithUnacked(t *testing.T) {
 
 	ch, err := conn.Channel()
 	require.NoError(t, err)
-	q, err := ch.QueueDeclare("q", false, false, false, false, nil)
+	q, err := ch.QueueDeclare("q", true, false, false, false, nil)
 	require.NoError(t, err)
 	require.NoError(t, ch.Publish("", q.Name, false, false, amqp.Publishing{Body: []byte("m1")}))
 
@@ -696,7 +696,7 @@ func TestQueueDelete_IfEmpty_WithUnacked(t *testing.T) {
 	require.NoError(t, err, "if-empty with only unacked messages must succeed")
 
 	// Ready message present: 406 not empty.
-	q2, err := ch.QueueDeclare("q2", false, false, false, false, nil)
+	q2, err := ch.QueueDeclare("q2", true, false, false, false, nil)
 	require.NoError(t, err)
 	require.NoError(t, ch.Publish("", q2.Name, false, false, amqp.Publishing{Body: []byte("m2")}))
 	delCh2, err := conn.Channel()
@@ -758,7 +758,7 @@ func TestInternal_PublishRejected_E2EBindingAllowed(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, ch.ExchangeDeclare("ix", "direct", false, false, true, false, nil))
 	require.NoError(t, ch.ExchangeDeclare("src", "direct", false, false, false, false, nil))
-	q, err := ch.QueueDeclare("iq", false, false, false, false, nil)
+	q, err := ch.QueueDeclare("iq", true, false, false, false, nil)
 	require.NoError(t, err)
 	require.NoError(t, ch.ExchangeBind("ix", "k", "src", false, nil), "e2e INTO an internal exchange is allowed")
 	require.NoError(t, ch.QueueBind(q.Name, "k", "ix", false, nil))

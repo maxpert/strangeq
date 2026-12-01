@@ -449,7 +449,10 @@ func TestDeathHintIsAppendedNotSubstituted(t *testing.T) {
 // repro and the durable/transient variants.
 func mqRunConcurrentMultiQueue(t *testing.T, shape string, durable []bool) {
 	require.Len(t, durable, mqQueues)
-	_, uri := mqServer(t, t.TempDir())
+	// The transient shapes share a transient non-exclusive queue across connections, permitted as in RabbitMQ via deprecated_features.permit.transient_nonexcl_queues.
+	_, uri := mqServerWithConfig(t, t.TempDir(), func(cfg *config.AMQPConfig) {
+		cfg.DeprecatedFeatures.Permit.TransientNonexclQueues = true
+	})
 
 	drainChanged := make(chan struct{}, 1)
 	results := make([]*mqLoadResult, mqQueues)
@@ -1407,7 +1410,7 @@ func TestFreshQueueFirstDeliveryIsImmediate(t *testing.T) {
 
 		ch, err := conn.Channel()
 		require.NoError(t, err)
-		_, err = ch.QueueDeclare(qName, durable, false, false, false, nil)
+		_, err = ch.QueueDeclare(qName, durable, false, !durable, false, nil)
 		require.NoError(t, err)
 		deliveries, err := ch.Consume(qName, "", true, false, false, false, nil)
 		require.NoError(t, err)

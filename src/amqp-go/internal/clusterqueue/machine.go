@@ -325,7 +325,7 @@ func (m *Machine) apply(c QueueCommand, wantReply bool, origin journalBodyOrigin
 	case MoveDeadLetterRefs, PublishBorrowedDeadLetters, PublishDeadLetter, PublishDeadLetterBatch,
 		DeclareQueue, DescribeQueue, DeleteQueue, PurgeQueue, OpenQueueSession, RenewQueueSession,
 		ReleaseQueueSession, PublishMessage, ClaimMessage, AckMessage, RequeueMessage, DropMessage, SettleBatch,
-		PublishBatch, ClaimBatch, AckAndClaim, SetAssignmentCredit:
+		PublishBatch, ClaimBatch, AckAndClaim, SetAssignmentCredit, StopConsuming:
 	default:
 		return failure(ErrInvalidCommand)
 	}
@@ -370,6 +370,14 @@ func (m *Machine) apply(c QueueCommand, wantReply bool, origin journalBodyOrigin
 		return m.open(c, q)
 	case ReleaseQueueSession, RenewQueueSession:
 		return m.updateLease(c, q)
+	case StopConsuming:
+		// The last consumer's cancel deletes an auto-delete queue
+		// (rabbit_amqqueue:basic_cancel/5), whatever its channel still holds.
+		reply := m.operate(c, q, wantReply, origin)
+		if q.Spec.AutoDelete && q.hadConsumer && q.consumers == 0 {
+			m.removeQueue(c.Queue, q)
+		}
+		return reply
 	case PublishBatch:
 		return m.withDepth(q, m.publishBatch(q, c.Body, origin, c.packedFlags() != 0, c.isHeaderDict(), c.PublisherTag(), c.NowUnixNS, c.batchExpiresAtUnixMS()))
 	case PublishDeadLetter:
@@ -415,6 +423,16 @@ func (m *Machine) declare(c QueueCommand, q *queueState) QueueResponse {
 	}
 	if spec.Policy != nil && spec.Policy.IsZero() {
 		spec.Policy = nil
+	}
+	// An incarnation makes the declare a redeclare of exactly that queue: the
+	// gateway checked its equivalence, and creating a queue in its place would
+	// skip the checks a new queue gets.
+	switch {
+	case c.Incarnation == 0:
+	case q == nil:
+		return failure(ErrQueueNotFound)
+	case q.ID != c.Incarnation:
+		return failure(ErrQueueIncarnation)
 	}
 	if q != nil {
 		if q.lockedFor(c.Owner) {
@@ -619,6 +637,47 @@ func (m *Machine) updateLease(c QueueCommand, q *queueState) QueueResponse {
 	}
 	sess.Deadline = max(sess.Deadline, c.Deadline)
 	return QueueResponse{}
+}
+
+// stopConsuming ends a consumer the way RabbitMQ's basic.cancel does
+// (rabbit_queue_consumers:remove/3 drops only the consumer; the channel keeps
+// its unacked messages and settles them later). The session keeps the
+// flights c.Attempts names, the deliveries its channel holds. Every other
+// flight was claimed or assigned but never reached the channel, so it goes
+// back to the queue, in attempt order. What is left is a plain settlement
+// session, released when its channel closes. It is a sequenced session
+// command, so it applies after every command the session sent before it.
+func (m *Machine) stopConsuming(c QueueCommand, q *queueState, sess *sessionState) outcome {
+	if !sess.Consumer {
+		return outcome{Code: errorsToCode[ErrInvalidCommand]}
+	}
+	if sess.AutoAssign {
+		q.removeEligibleConsumer(c.Session)
+	}
+	var returned []AttemptID
+	for attempt := range sess.Flights {
+		if _, kept := slices.BinarySearch(c.Attempts, attempt); !kept {
+			returned = append(returned, attempt)
+		}
+	}
+	slices.Sort(returned)
+	for _, attempt := range returned {
+		q.requeue(sess.Flights[attempt])
+		delete(sess.Flights, attempt)
+	}
+	q.unacked -= uint64(len(returned))
+	q.consumers--
+	if sess.Exclusive {
+		q.exclusiveConsumer = false
+	}
+	sess.Consumer, sess.Exclusive, sess.AutoAssign = false, false, false
+	sess.RegisteredCredit, sess.AssignedThrough = 0, 0
+	if c.NowUnixNS > 0 {
+		q.touch(c.NowUnixNS)
+		m.expireHeadReady(q, c.NowUnixNS)
+	}
+	q.assignReady()
+	return outcome{}
 }
 
 func (m *Machine) release(q *queueState, id SessionID, sess *sessionState) {
@@ -1058,6 +1117,12 @@ func operateKey(c QueueCommand) commandKey {
 		key.Attempt = c.Attempt
 	case SetAssignmentCredit:
 		key.Hash = assignmentCreditKey(c.Prefetch)
+	case StopConsuming:
+		kept := make([]byte, 8*len(c.Attempts))
+		for i, attempt := range c.Attempts {
+			binary.BigEndian.PutUint64(kept[8*i:], uint64(attempt))
+		}
+		key.Hash = sha256.Sum256(kept)
 	case SettleBatch:
 		var ordered [1 + 8*MaxSettlementBatch]byte
 		ordered[0] = byte(c.Settlement)
@@ -1105,6 +1170,8 @@ func (m *Machine) applyOperation(c QueueCommand, q *queueState, sess *sessionSta
 	case SetAssignmentCredit:
 		sess.RegisteredCredit = c.Prefetch
 		return outcome{}
+	case StopConsuming:
+		return m.stopConsuming(c, q, sess)
 	case ClaimMessage:
 		if c.NowUnixNS > 0 {
 			q.touch(c.NowUnixNS)

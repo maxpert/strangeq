@@ -166,7 +166,7 @@ shard leadership, recent-entry cache, and queue-machine apply/delivery activity
 
 | Metric | Type | Labels | Meaning |
 |--------|------|--------|---------|
-| `amqp_publish_refused_total` | counter | `reason` | Publishes refused by the broker after routing. `reason` is one of `x_max_length`, `queue_closed`, `unresolved` (a publish without confirms whose outcome was unavailable or unknown). Unroutable messages are counted in `amqp_messages_unroutable_total`. |
+| `amqp_publish_refused_total` | counter | `reason` | Publishes refused by the broker after routing. `reason` is one of `x_max_length`, `unresolved` (a publish without confirms whose outcome was unavailable or unknown), `target_failed` (a target queue failed to store the publish for any other reason; in confirm mode it is nacked). Unroutable messages are counted in `amqp_messages_unroutable_total`. |
 | `amqp_publish_lease_used_bytes` | gauge (func) | none | Bytes of publish bodies in flight, counted against `network.publishinflightbudgetbytes` (default 256 MiB). |
 | `amqp_publish_lease_budget_bytes` | gauge (func) | none | The publish in-flight budget in bytes. |
 | `amqp_publish_lease_waiters` | gauge (func) | none | Connections waiting for room in the publish budget. |
@@ -296,7 +296,7 @@ amqp_resource_alarm_active{resource="disk"} == 1
 
 ```promql
 increase(amqp_deliveries_dropped_total[5m]) > 0      # silent message loss
-increase(amqp_publish_refused_total[5m]) > 0         # x_max_length / queue_closed / unresolved
+increase(amqp_publish_refused_total[5m]) > 0         # x_max_length / unresolved / target_failed
 increase(amqp_messages_unroutable_total[5m]) > 0     # mandatory publish, no matching route
 increase(amqp_delivery_send_errors_total[5m]) > 0
 increase(amqp_deliveries_requeued_total[5m]) > 0

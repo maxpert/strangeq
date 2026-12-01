@@ -112,7 +112,7 @@ func setupQueueAndChannel(t *testing.T, srv *Server, conn *protocol.Connection, 
 	ch := protocol.NewChannel(1, conn)
 	conn.Channels.Store(uint16(1), ch)
 
-	declareMethod := &protocol.QueueDeclareMethod{Queue: queueName}
+	declareMethod := &protocol.QueueDeclareMethod{Queue: queueName, Durable: true}
 	payload, err := declareMethod.Serialize()
 	require.NoError(t, err)
 	err = srv.handleQueueDeclare(conn, 1, payload)
@@ -549,7 +549,7 @@ func TestBasicGetMessageCount(t *testing.T) {
 // the resulting queue.declare-ok frame.
 func declareOKMessageCount(t *testing.T, srv *Server, conn *protocol.Connection, frameCh chan *protocol.Frame, queueName string) uint32 {
 	t.Helper()
-	payload, err := (&protocol.QueueDeclareMethod{Queue: queueName}).Serialize()
+	payload, err := (&protocol.QueueDeclareMethod{Queue: queueName, Durable: true}).Serialize()
 	require.NoError(t, err)
 	require.NoError(t, srv.handleQueueDeclare(conn, 1, payload))
 
@@ -727,7 +727,7 @@ func TestQueuePurgeEmptyNameResolvesCurrentQueue(t *testing.T) {
 	conn.Channels.Store(uint16(1), ch)
 
 	// Declare a queue to set CurrentQueue
-	declareMethod := &protocol.QueueDeclareMethod{Queue: "purge-current"}
+	declareMethod := &protocol.QueueDeclareMethod{Queue: "purge-current", Durable: true}
 	payload, err := declareMethod.Serialize()
 	require.NoError(t, err)
 	err = srv.handleQueueDeclare(conn, 1, payload)
@@ -831,7 +831,7 @@ func TestBasicGetViaProcessBasicMethod(t *testing.T) {
 func TestGetMessageForGetReturnsNilOnEmptyQueue(t *testing.T) {
 	srv := newGetPurgeTestServer(t)
 
-	_, err := srv.Broker.DeclareQueue("test-getfor-empty", false, false, false, nil)
+	_, err := srv.Broker.DeclareQueue("test-getfor-empty", true, false, false, nil)
 	require.NoError(t, err)
 
 	msg, tag, count, err := srv.Broker.GetMessageForGet("test-getfor-empty", false)
@@ -844,7 +844,7 @@ func TestGetMessageForGetReturnsNilOnEmptyQueue(t *testing.T) {
 func TestGetMessageForGetReturnsMessage(t *testing.T) {
 	srv := newGetPurgeTestServer(t)
 
-	_, err := srv.Broker.DeclareQueue("test-getfor-msg", false, false, false, nil)
+	_, err := srv.Broker.DeclareQueue("test-getfor-msg", true, false, false, nil)
 	require.NoError(t, err)
 
 	publishMessageToQueue(t, srv, "test-getfor-msg", "broker-get")
@@ -860,7 +860,7 @@ func TestGetMessageForGetReturnsMessage(t *testing.T) {
 func TestGetMessageForGetNoAckDoesNotTrack(t *testing.T) {
 	srv := newGetPurgeTestServer(t)
 
-	_, err := srv.Broker.DeclareQueue("test-getfor-noack", false, false, false, nil)
+	_, err := srv.Broker.DeclareQueue("test-getfor-noack", true, false, false, nil)
 	require.NoError(t, err)
 
 	publishMessageToQueue(t, srv, "test-getfor-noack", "no-track")
@@ -876,7 +876,7 @@ func TestGetMessageForGetNoAckDoesNotTrack(t *testing.T) {
 func TestGetMessageForGetWithAckTracksDelivery(t *testing.T) {
 	srv := newGetPurgeTestServer(t)
 
-	_, err := srv.Broker.DeclareQueue("test-getfor-track", false, false, false, nil)
+	_, err := srv.Broker.DeclareQueue("test-getfor-track", true, false, false, nil)
 	require.NoError(t, err)
 
 	publishMessageToQueue(t, srv, "test-getfor-track", "track")
@@ -897,7 +897,7 @@ func TestGetMessageForGetWithAckTracksDelivery(t *testing.T) {
 func TestBrokerPurgeQueueRemovesMessages(t *testing.T) {
 	srv := newGetPurgeTestServer(t)
 
-	_, err := srv.Broker.DeclareQueue("test-broker-purge", false, false, false, nil)
+	_, err := srv.Broker.DeclareQueue("test-broker-purge", true, false, false, nil)
 	require.NoError(t, err)
 
 	publishMessageToQueue(t, srv, "test-broker-purge", "msg1")
@@ -916,7 +916,7 @@ func TestBrokerPurgeQueueRemovesMessages(t *testing.T) {
 func TestBrokerPurgeQueueEmptyReturnsZero(t *testing.T) {
 	srv := newGetPurgeTestServer(t)
 
-	_, err := srv.Broker.DeclareQueue("test-broker-purge-empty", false, false, false, nil)
+	_, err := srv.Broker.DeclareQueue("test-broker-purge-empty", true, false, false, nil)
 	require.NoError(t, err)
 
 	count, err := srv.Broker.PurgeQueue("test-broker-purge-empty")
@@ -927,7 +927,7 @@ func TestBrokerPurgeQueueEmptyReturnsZero(t *testing.T) {
 func TestBrokerPurgeQueueAllowsNewPublish(t *testing.T) {
 	srv := newGetPurgeTestServer(t)
 
-	_, err := srv.Broker.DeclareQueue("test-broker-purge-repub", false, false, false, nil)
+	_, err := srv.Broker.DeclareQueue("test-broker-purge-repub", true, false, false, nil)
 	require.NoError(t, err)
 
 	publishMessageToQueue(t, srv, "test-broker-purge-repub", "old")

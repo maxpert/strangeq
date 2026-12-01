@@ -289,7 +289,7 @@ func TestWire_Stop_RemainsListenerOnly(t *testing.T) {
 	defer conn.Close()
 	ch, err := conn.Channel()
 	require.NoError(t, err)
-	_, err = ch.QueueDeclare("stop-q", false, true, false, false, nil)
+	_, err = ch.QueueDeclare("stop-q", true, true, false, false, nil)
 	require.NoError(t, err)
 
 	require.NoError(t, srv.Stop())

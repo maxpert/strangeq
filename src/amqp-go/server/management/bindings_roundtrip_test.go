@@ -14,7 +14,7 @@ import (
 func TestBindingsPropertiesKey_DefinitionsRoundTrip(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	e.declareExchange(t, "rt-x", "topic")
-	e.declareQueue(t, "rt-q", queueDeclareRequest{})
+	e.declareQueue(t, "rt-q", queueDeclareRequest{Durable: true})
 	args := map[string]any{"x-match": "all", "h": "v"}
 	wantStatus(t, e.bindQueue(t, "rt-x", "rt-q", "rt.rk", args), http.StatusCreated)
 
@@ -62,7 +62,7 @@ func TestBindingsPropertiesKey_DefinitionsRoundTrip(t *testing.T) {
 func TestBindingsPropertiesKey_BytesArgumentBase64RoundTrip(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	e.declareExchange(t, "hdr-x", "headers")
-	e.declareQueue(t, "hdr-q", queueDeclareRequest{})
+	e.declareQueue(t, "hdr-q", queueDeclareRequest{Durable: true})
 
 	args := map[string]any{"x-match": "all", "h": []byte("bar")}
 	if err := e.srv.Broker.BindQueue("hdr-q", "hdr-x", "hdr.rk", args); err != nil {

@@ -87,7 +87,7 @@ func TestClusterReliableDeadLetterRecovery(t *testing.T) {
 func clusterDeadLetterArguments(exchange, key string) amqp.Table {
 	return amqp.Table{
 		"x-dead-letter-exchange": exchange, "x-dead-letter-routing-key": key,
-		"x-dead-letter-strategy": "at-least-once", "x-overflow": "reject-publish",
+		"x-queue-type": "quorum", "x-dead-letter-strategy": "at-least-once", "x-overflow": "reject-publish",
 	}
 }
 
@@ -108,7 +108,7 @@ func TestClusterReliableDeadLetterFanoutAndMultipleNack(t *testing.T) {
 	require.NoError(t, err)
 	_, err = channel.QueueDeclare(first, true, false, false, false, nil)
 	require.NoError(t, err)
-	_, err = channel.QueueDeclare(second, false, false, false, false, nil)
+	_, err = channel.QueueDeclare(second, false, false, true, false, nil)
 	require.NoError(t, err)
 	for _, name := range []string{first, second} {
 		require.NoError(t, channel.QueueBind(name, "", exchange, false, nil))

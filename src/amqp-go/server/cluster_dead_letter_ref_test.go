@@ -152,7 +152,7 @@ func (f *refMoveFixture) replayInto(t *testing.T, other *refMoveFixture) {
 var refPolicy = func(target string) map[string]interface{} {
 	return map[string]interface{}{
 		"x-dead-letter-exchange": "", "x-dead-letter-routing-key": target,
-		"x-dead-letter-strategy": "at-least-once", "x-overflow": "reject-publish",
+		"x-queue-type": "quorum", "x-dead-letter-strategy": "at-least-once", "x-overflow": "reject-publish",
 	}
 }
 

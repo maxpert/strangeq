@@ -15,16 +15,19 @@ Set `x-dead-letter-strategy=at-least-once` to require a durable source
 queue. StrangeQ stores the dead letter with the source settlement, then retries
 pending deliveries to the destinations.
 
-Declare a durable source queue with these arguments:
+As in RabbitMQ, `x-dead-letter-strategy` is a quorum queue argument. Declare a
+durable source queue with these arguments:
 
 | Queue argument | Value |
 | --- | --- |
+| `x-queue-type` | `quorum` |
 | `x-dead-letter-exchange` | The dead-letter exchange |
 | `x-dead-letter-strategy` | `at-least-once` |
 | `x-overflow` | `reject-publish` |
 
-All three arguments are required, and the source queue must be durable. A declare
-that's missing any of them is refused. Declare the exchange and the durable destination
+All four arguments are required, and the source queue must be durable. A declare
+that's missing any of them is refused. A classic queue (no `x-queue-type`, or
+`classic`) refuses `x-dead-letter-strategy` with `406 PRECONDITION_FAILED`. Declare the exchange and the durable destination
 queues and bind them first, then the source. To skip the exchange, use the default exchange (`""`) and set
 `x-dead-letter-routing-key` to the destination queue's name.
 

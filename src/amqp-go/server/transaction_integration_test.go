@@ -92,7 +92,7 @@ func setupTxChannelAndQueue(t *testing.T, srv *Server, conn *protocol.Connection
 	ch := protocol.NewChannel(1, conn)
 	conn.Channels.Store(uint16(1), ch)
 
-	declareMethod := &protocol.QueueDeclareMethod{Queue: queueName}
+	declareMethod := &protocol.QueueDeclareMethod{Queue: queueName, Durable: true}
 	payload, err := declareMethod.Serialize()
 	require.NoError(t, err)
 	err = srv.handleQueueDeclare(conn, 1, payload)

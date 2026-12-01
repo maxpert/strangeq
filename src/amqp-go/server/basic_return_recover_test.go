@@ -214,7 +214,7 @@ func TestPublishMessageMandatoryRouted(t *testing.T) {
 	br, cleanup := createTestStorageBroker(t)
 	defer cleanup()
 
-	_, err := br.DeclareQueue("routed-queue", false, false, false, nil)
+	_, err := br.DeclareQueue("routed-queue", true, false, false, nil)
 	require.NoError(t, err)
 
 	msg := &protocol.Message{
@@ -252,7 +252,7 @@ func TestRequeueAllForConsumer(t *testing.T) {
 	br, cleanup := createTestStorageBroker(t)
 	defer cleanup()
 
-	_, err := br.DeclareQueue("test-requeue-q", false, false, false, nil)
+	_, err := br.DeclareQueue("test-requeue-q", true, false, false, nil)
 	require.NoError(t, err)
 
 	consumer := &protocol.Consumer{
@@ -307,7 +307,7 @@ func TestRequeueAllForConsumerMultipleMessages(t *testing.T) {
 	br, cleanup := createTestStorageBroker(t)
 	defer cleanup()
 
-	_, err := br.DeclareQueue("test-multi-requeue-q", false, false, false, nil)
+	_, err := br.DeclareQueue("test-multi-requeue-q", true, false, false, nil)
 	require.NoError(t, err)
 
 	consumer := &protocol.Consumer{
@@ -637,7 +637,7 @@ func TestHandleBasicRecoverRequeuesMessages(t *testing.T) {
 	ch := protocol.NewChannel(1, conn)
 	conn.Channels.Store(uint16(1), ch)
 
-	_, err := srv.Broker.DeclareQueue("recover-test-q", false, false, false, nil)
+	_, err := srv.Broker.DeclareQueue("recover-test-q", true, false, false, nil)
 	require.NoError(t, err)
 
 	consumer := &protocol.Consumer{

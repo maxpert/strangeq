@@ -97,7 +97,7 @@ func TestWire_MethodOnUnopenedChannel_Gets504(t *testing.T) {
 	r := dialRaw(t, addr)
 	r.handshake("guest", "guest", 0, 0)
 
-	decl := &protocol.QueueDeclareMethod{Queue: "q7"}
+	decl := &protocol.QueueDeclareMethod{Queue: "q7", Durable: true}
 	data, err := decl.Serialize()
 	require.NoError(t, err)
 	r.send(7, 50, 10, data)

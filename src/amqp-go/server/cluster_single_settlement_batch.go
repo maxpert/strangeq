@@ -239,7 +239,8 @@ func (b *ClusterBroker) queueSettleTargetLocked(
 		return nil, 0, settleMissing
 	}
 	session := delivery.Session
-	if ref.IsGet || session.settles == nil {
+	if ref.IsGet || session.settles == nil || session.stopped != nil {
+		// A cancelled consumer has no dispatcher to commit a queue.
 		return nil, 0, settleSync
 	}
 	if syncPending {
@@ -354,16 +355,4 @@ func (s *Server) settleClusterSingleFrames(conn *protocol.Connection, broker *Cl
 		}
 	}
 	return flushRun(len(tags))
-}
-
-// forgetEndedTags drops the late-settlement records of a channel that is going
-// away, so they don't outlive the client's chance to acknowledge them. Records
-// of other channels are not visited.
-func (b *ClusterBroker) forgetEndedTags(channel *protocol.Channel) {
-	b.mu.Lock()
-	for tag := range b.endedByChannel[channel] {
-		delete(b.ended, tag)
-	}
-	delete(b.endedByChannel, channel)
-	b.mu.Unlock()
 }

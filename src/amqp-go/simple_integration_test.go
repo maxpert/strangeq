@@ -27,7 +27,7 @@ func TestSimpleQueueOperations(t *testing.T) {
 	// Declare a queue
 	queue, err := channel.QueueDeclare(
 		"test-simple-queue", // name
-		false,               // durable
+		true,                // durable
 		true,                // delete when unused
 		false,               // exclusive
 		false,               // no-wait

@@ -51,8 +51,11 @@ import (
 // outstanding tag (multiple=true with tag 0, basic.recover) first fill the
 // consumer's window: at that point the server can hold no tag the client has
 // not seen. Every settlement may also cover ghosts, the deliveries of a
-// consumer that has ended: the server already requeued them, so it ignores and
-// counts their settlement. SETTLE_PROPERTY_SEED shifts the seeds.
+// consumer the server ended (its session failed): the server already requeued
+// them, so it ignores and counts their settlement. A client basic.cancel ends
+// no delivery: as in RabbitMQ 4.4, the channel keeps the cancelled consumer's
+// unacked deliveries, they settle as usual, and the channel's close or
+// basic.recover requeues them. SETTLE_PROPERTY_SEED shifts the seeds.
 
 const propQueue = "jobs"
 
@@ -441,10 +444,16 @@ type pchan struct {
 }
 
 type pepoch struct {
-	tag         string
-	ch          *pchan
-	ended       bool
-	maxPrefetch uint16 // I4 bound: a lowered prefetch only stops new deliveries
+	tag   string
+	ch    *pchan
+	ended bool
+	// cancelled: the client's basic.cancel was answered. The epoch takes no
+	// more deliveries, and its unacked ones stay live on the channel.
+	cancelled bool
+	// prefetch is the channel prefetch when the consumer was created. basic.qos
+	// never changes it afterwards (RabbitMQ rabbit_channel basic.qos sets only
+	// consumer_prefetch, read by the next basic.consume).
+	prefetch uint16
 	// swept: a settlement of every outstanding tag was sent after the epoch
 	// ended. A delivery of it read later may or may not have been covered.
 	swept bool
@@ -677,7 +686,7 @@ func (m *pmodel) apply(ev pev) {
 	case evConsumeOK:
 	case evCancelOK:
 		m.cancelOK[ev.consumer] = true
-		m.endEpoch(ev.consumer)
+		m.cancelEpoch(ev.consumer)
 	case evServerCancel:
 		m.endEpoch(ev.consumer)
 	case evQosOK:
@@ -720,6 +729,9 @@ func (m *pmodel) onDeliver(ev pev) {
 		m.fail("I1", "delivery of unknown message %q", ev.body)
 	}
 	msg := m.msgs[id]
+	if ep.cancelled {
+		m.fail("I1", "message %d delivered on tag %d to consumer %s after its basic.cancel-ok", id, ev.tag, ep.tag)
+	}
 	if ep.ended {
 		// Written just before the server ended the consumer; it requeued this one.
 		if !ep.swept {
@@ -739,14 +751,14 @@ func (m *pmodel) onDeliver(ev pev) {
 	msg.state = mOut
 	msg.attempt, msg.session, msg.resolved = ev.attempt, ev.session, ev.resolved
 	c.entries[ev.tag] = &pentry{msg: msg, ep: ep}
-	if n := m.liveCount(ep); n > int(ep.maxPrefetch) {
-		m.fail("I4", "%d unacked deliveries on consumer %s with prefetch bound %d", n, ep.tag, ep.maxPrefetch)
+	if n := m.liveCount(ep); n > int(ep.prefetch) {
+		m.fail("I4", "%d unacked deliveries on consumer %s with prefetch %d", n, ep.tag, ep.prefetch)
 	}
 }
 
-// endEpoch is the consumer going away on the server (cancel-ok, or a failed
-// session's basic.cancel): its unacked deliveries were requeued, but the
-// client still holds their tags.
+// endEpoch is the consumer going away on the server (a failed session's
+// basic.cancel): its unacked deliveries were requeued, but the client still
+// holds their tags.
 func (m *pmodel) endEpoch(consumer string) {
 	ep := m.epochs[consumer]
 	if ep == nil {
@@ -766,6 +778,22 @@ func (m *pmodel) endEpoch(consumer string) {
 				e.msg.state = mReady
 			}
 		}
+	}
+}
+
+// cancelEpoch is the client's basic.cancel answered: the consumer takes no
+// more deliveries, and the channel keeps its unacked ones (RabbitMQ 4.4).
+func (m *pmodel) cancelEpoch(consumer string) {
+	ep := m.epochs[consumer]
+	if ep == nil {
+		m.fail("I6", "cancel-ok for unknown consumer %q", consumer)
+	}
+	if ep.ended {
+		return
+	}
+	ep.ended, ep.cancelled = true, true
+	if m.live == ep {
+		m.live = nil
 	}
 }
 
@@ -811,36 +839,32 @@ func (m *pmodel) onChannelClose(ev pev) {
 func (m *pmodel) published() int { return len(m.msgs) }
 
 // expected is what the model predicts once everything in flight has landed:
-// the messages left (ready + unacked), and how many of those the client holds.
-// The server may claim more than it has delivered only while a lowered prefetch
-// keeps it from handing them over, so the two agree exactly otherwise.
-func (m *pmodel) expected() (total, out uint64, exact bool) {
+// the messages left (ready + unacked), and how many of those the client holds
+// (the live consumer's and the cancelled ones' on the open channel).
+func (m *pmodel) expected() (total, out uint64) {
 	removed := 0
 	for _, msg := range m.msgs {
 		if (msg.state == mAcked || msg.state == mDropped) && !m.rt.lost(msg) {
 			removed++
 		}
 	}
-	exact = true
-	if m.live != nil && !m.live.ch.dead {
-		out = uint64(m.liveCount(m.live))
-		exact = m.live.maxPrefetch == m.live.ch.prefetch
+	if m.alive() {
+		out = uint64(len(m.liveTags()))
 	}
-	return uint64(m.published() - removed), out, exact
+	return uint64(m.published() - removed), out
 }
 
 func (m *pmodel) quiesce() {
 	var info clusterqueue.QueueInfo
 	var total, out uint64
-	var exact bool
 	ok := m.until(5*time.Second, func() bool {
-		total, out, exact = m.expected()
+		total, out = m.expected()
 		var err error
 		info, err = m.h.b.describe(context.Background(), propQueue)
 		if err != nil || info.Ready+info.Unacknowledged != total {
 			return false
 		}
-		return info.Unacknowledged == out || !exact && info.Unacknowledged > out
+		return info.Unacknowledged == out
 	})
 	if !ok {
 		b := m.h.b
@@ -850,8 +874,8 @@ func (m *pmodel) quiesce() {
 			detail += fmt.Sprintf(", consumer %s holds %d credit %d queued %d", id, entry.session.holds.Load(), entry.credit.Load(), entry.session.settles.size())
 		}
 		b.mu.Unlock()
-		m.fail("I3", "ready %d unacked %d; the model expects %d left, %d of them held by the client (exact %v); published %d; %s",
-			info.Ready, info.Unacknowledged, total, out, exact, m.published(), detail)
+		m.fail("I3", "ready %d unacked %d; the model expects %d left, %d of them held by the client; published %d; %s",
+			info.Ready, info.Unacknowledged, total, out, m.published(), detail)
 	}
 }
 
@@ -861,9 +885,10 @@ func (m *pmodel) letDeliver() {
 	if !m.alive() || m.live == nil {
 		return
 	}
+	ep := m.live
 	m.until(2*time.Millisecond, func() bool {
-		total, out, _ := m.expected()
-		return int(m.cur.prefetch) <= int(out) || total <= out
+		total, out := m.expected()
+		return int(ep.prefetch) <= m.liveCount(ep) || total <= out
 	})
 }
 
@@ -887,13 +912,6 @@ func (m *pmodel) sendQos(c *pchan, p uint16) {
 func (m *pmodel) setQos(p uint16) {
 	c := m.cur
 	before := m.qosOK
-	// The server can apply an increased window and emit newly admitted
-	// deliveries before the client reader observes the following qos-ok. Widen
-	// the model's safety bound before sending, but do not commit the client's
-	// requested prefetch until that reply is observed below.
-	if m.live != nil && p > m.live.maxPrefetch {
-		m.live.maxPrefetch = p
-	}
 	m.sendQos(c, p)
 	m.mustUntil(5*time.Second, "I6", "basic.qos-ok", func() bool { return m.qosOK > before })
 	c.prefetch = p
@@ -920,7 +938,7 @@ func (m *pmodel) publish(n int) {
 func (m *pmodel) consume() {
 	m.nextTag++
 	tag := "c" + strconv.Itoa(m.nextTag)
-	ep := &pepoch{tag: tag, ch: m.cur, maxPrefetch: m.cur.prefetch}
+	ep := &pepoch{tag: tag, ch: m.cur, prefetch: m.cur.prefetch}
 	m.epochs[tag] = ep
 	m.live = ep
 	m.consumes++
@@ -932,6 +950,18 @@ func (m *pmodel) liveTags() []uint64 {
 	var tags []uint64
 	for tag, e := range m.cur.entries {
 		if !e.ghost {
+			tags = append(tags, tag)
+		}
+	}
+	slices.Sort(tags)
+	return tags
+}
+
+// cancelledTags are the live tags of consumers the client cancelled.
+func (m *pmodel) cancelledTags() []uint64 {
+	var tags []uint64
+	for tag, e := range m.cur.entries {
+		if !e.ghost && e.ep.cancelled {
 			tags = append(tags, tag)
 		}
 	}
@@ -1072,14 +1102,34 @@ func (m *pmodel) pickLive(n int) []uint64 {
 	return tags[:min(n, len(tags))]
 }
 
-// windowReady is true when the live consumer's window is the largest it has
-// had, so filling it leaves the server no live tag the client hasn't seen.
+// pickRunning picks up to n live tags of the running consumer. Only its
+// settlements are queued: a cancelled consumer has no dispatcher to commit a
+// queue, so its settlements commit synchronously, as basic.get's do, and the
+// held-commit and injected-failure operations do not apply to them.
+func (m *pmodel) pickRunning(n int) []uint64 {
+	var tags []uint64
+	for tag, e := range m.cur.entries {
+		if !e.ghost && e.ep == m.live {
+			tags = append(tags, tag)
+		}
+	}
+	slices.Sort(tags)
+	m.rng.Shuffle(len(tags), func(i, j int) { tags[i], tags[j] = tags[j], tags[i] })
+	return tags[:min(n, len(tags))]
+}
+
+func (m *pmodel) running(n int) bool {
+	return m.alive() && m.live != nil && len(m.pickRunning(n)) >= n
+}
+
+// windowReady is true when a live consumer exists whose window can be filled,
+// leaving the server no live tag the client hasn't seen.
 func (m *pmodel) windowReady() bool {
-	return m.alive() && m.live != nil && m.live.maxPrefetch == m.cur.prefetch
+	return m.alive() && m.live != nil
 }
 
 func (m *pmodel) fillWindow() {
-	need := int(m.cur.prefetch)
+	need := int(m.live.prefetch)
 	m.publish(need)
 	ep := m.live
 	m.mustUntil(5*time.Second, "I3", fmt.Sprintf("the consumer to fill its window of %d", need),
@@ -1172,8 +1222,13 @@ func (m *pmodel) ops() []pop {
 			how := []string{"ack", "nack_drop", "nack_requeue"}[m.rng.Intn(3)]
 			m.settleMultiple(tops[m.rng.Intn(len(tops))], how)
 		}},
+		{"cancelled_settle", 6, func() bool { return m.alive() && len(m.cancelledTags()) > 0 }, func() {
+			tags := m.cancelledTags()
+			how := []string{"ack", "nack_drop", "reject_drop", "nack_requeue", "reject_requeue"}[m.rng.Intn(5)]
+			m.settle(tags[m.rng.Intn(len(tags))], how)
+		}},
 		{"recover", 2, m.windowReady, m.recover},
-		{"ghost_recover", 2, func() bool { return m.windowReady() && ghosts() }, m.recover},
+		{"ghost_recover", 6, func() bool { return m.windowReady() && ghosts() }, m.recover},
 		{"qos", 4, m.alive, func() {
 			choices := []uint16{1, 2, 3, 4, 6, 8}
 			p := choices[m.rng.Intn(len(choices))]
@@ -1237,7 +1292,7 @@ func (m *pmodel) ops() []pop {
 			m.consume()
 			m.stats["reconsume"]++
 		}},
-		{"held", 3, live(1), func() {
+		{"held", 3, func() bool { return m.running(1) }, func() {
 			m.barrier()
 			g := newHoldGate()
 			m.rt.setGate(g)
@@ -1245,7 +1300,7 @@ func (m *pmodel) ops() []pop {
 				g.release()
 				m.rt.setGate(nil)
 			}()
-			for _, tag := range m.pickLive(1 + m.rng.Intn(3)) {
+			for _, tag := range m.pickRunning(1 + m.rng.Intn(3)) {
 				m.settle(tag, "ack")
 			}
 			before := m.qosOK
@@ -1254,13 +1309,13 @@ func (m *pmodel) ops() []pop {
 				m.fail("I7", "the frame processor did not answer basic.qos while a settlement commit was held")
 			}
 		}},
-		{"failure", 2, func() bool { return live(2)() && m.live != nil }, func() {
+		{"failure", 3, func() bool { return m.running(2) }, func() {
 			ep := m.live
 			m.barrier()
 			before := m.rt.firedCount()
 			m.rt.arm()
 			defer m.rt.disarm()
-			for _, tag := range m.pickLive(1 + m.rng.Intn(3)) {
+			for _, tag := range m.pickRunning(1 + m.rng.Intn(3)) {
 				m.settle(tag, "ack")
 			}
 			m.mustUntil(5*time.Second, "I3", "the injected failure to fire on a queued settlement",
@@ -1388,7 +1443,7 @@ func sortedKeys[V any](in map[uint64]V) []uint64 {
 }
 
 var propRequiredOps = []string{"publish", "ack", "ack_burst", "dup_ack", "unknown_ack", "multiple_unknown", "multiple_ack",
-	"multiple_zero", "nack_multiple", "nack_drop", "reject_drop", "nack_requeue", "reject_requeue", "ghost_ack", "ghost_multiple", "recover", "ghost_recover",
+	"multiple_zero", "nack_multiple", "nack_drop", "reject_drop", "nack_requeue", "reject_requeue", "ghost_ack", "ghost_multiple", "cancelled_settle", "recover", "ghost_recover",
 	"qos", "cancel", "consume", "chan_close", "reopen", "held", "failure", "quiesce"}
 
 func runSettleProperty(t *testing.T, seed int64, applies, window bool, steps int) map[string]int {

@@ -264,6 +264,7 @@ func (b *ServerBuilder) Build() (*Server, error) {
 	}
 	if clusterBroker != nil {
 		clusterBroker.setMaxQueues(b.config.Server.MaxQueues)
+		clusterBroker.setPermitTransientNonexclQueues(b.config.DeprecatedFeatures.Permit.TransientNonexclQueues)
 	}
 
 	// Create transaction manager

@@ -117,6 +117,10 @@ func OpenLocal(cfg Config) (*Node, error) {
 			_ = n.Close()
 			return nil, fmt.Errorf("recover standalone AMQP messages: %w", err)
 		}
+		if err := n.deleteStandaloneTransientQueues(); err != nil {
+			_ = n.Close()
+			return nil, fmt.Errorf("delete standalone transient AMQP queues: %w", err)
+		}
 	}
 	if cfg.localPeerEndpointConfigured {
 		if err := n.ActivatePeers(activation); err != nil {
@@ -157,6 +161,61 @@ func (n *Node) discardStandaloneTransientMessages() error {
 			return nil, err
 		}
 		return nil, result.Err()
+	})
+	return err
+}
+
+// deleteStandaloneTransientQueues deletes the queues a restart does not keep:
+// non-durable queues and exclusive ones, whose owning connections ended with
+// the previous process. RabbitMQ deletes a node's transient classic queues
+// when its metadata store starts (rabbit_khepri.erl init/1 calls
+// rabbit_amqqueue:delete_transient_queues_on_node/1).
+func (n *Node) deleteStandaloneTransientQueues() error {
+	list, err := clusterqueue.EncodeCommand(clusterqueue.QueueCommand{Kind: clusterqueue.ListQueues})
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(n.ctx, time.Minute)
+	defer cancel()
+	_, err = submitEachShard(ctx, n.cfg.Shards, func(ctx context.Context, shard uint64) ([]byte, error) {
+		group := n.group(shard)
+		if group == nil {
+			return nil, fmt.Errorf("shard %d is unavailable", shard)
+		}
+		reply, err := group.Propose(ctx, list)
+		if err != nil {
+			return nil, err
+		}
+		listed, err := clusterqueue.DecodeResponse(reply)
+		if err != nil {
+			return nil, err
+		}
+		if err := listed.Err(); err != nil {
+			return nil, err
+		}
+		for _, queue := range listed.Queues {
+			if queue.QueueSpec.Durable && !queue.QueueSpec.Exclusive {
+				continue
+			}
+			command, err := clusterqueue.EncodeCommand(clusterqueue.QueueCommand{
+				Kind: clusterqueue.DeleteQueue, Queue: queue.Name, Incarnation: queue.Incarnation,
+			})
+			if err != nil {
+				return nil, err
+			}
+			reply, err := group.Propose(ctx, command)
+			if err != nil {
+				return nil, err
+			}
+			deleted, err := clusterqueue.DecodeResponse(reply)
+			if err != nil {
+				return nil, err
+			}
+			if err := deleted.Err(); err != nil {
+				return nil, err
+			}
+		}
+		return nil, nil
 	})
 	return err
 }

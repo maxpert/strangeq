@@ -70,7 +70,7 @@ func TestQueueDeclareEmptyNameGeneratesServerName(t *testing.T) {
 	// Serialize a queue.declare with empty queue name
 	declareMethod := &protocol.QueueDeclareMethod{
 		Queue:      "",
-		Durable:    false,
+		Durable:    true,
 		AutoDelete: false,
 		Exclusive:  false,
 	}
@@ -112,7 +112,7 @@ func TestQueueDeclareEmptyNameSetsCurrentQueue(t *testing.T) {
 	// Serialize a queue.declare with empty queue name
 	declareMethod := &protocol.QueueDeclareMethod{
 		Queue:      "",
-		Durable:    false,
+		Durable:    true,
 		AutoDelete: false,
 		Exclusive:  false,
 	}
@@ -149,7 +149,7 @@ func TestQueueDeclareNamedSetsCurrentQueue(t *testing.T) {
 
 	declareMethod := &protocol.QueueDeclareMethod{
 		Queue:      "my-named-queue",
-		Durable:    false,
+		Durable:    true,
 		AutoDelete: false,
 		Exclusive:  false,
 	}
@@ -183,7 +183,7 @@ func TestQueueBindEmptyNameResolvesCurrentQueue(t *testing.T) {
 	// First declare a queue to set CurrentQueue
 	declareMethod := &protocol.QueueDeclareMethod{
 		Queue:      "my-queue",
-		Durable:    false,
+		Durable:    true,
 		AutoDelete: false,
 		Exclusive:  false,
 	}
@@ -263,7 +263,7 @@ func TestQueueDeleteEmptyNameResolvesCurrentQueue(t *testing.T) {
 	// First declare a queue
 	declareMethod := &protocol.QueueDeclareMethod{
 		Queue:      "delete-me-queue",
-		Durable:    false,
+		Durable:    true,
 		AutoDelete: false,
 		Exclusive:  false,
 	}

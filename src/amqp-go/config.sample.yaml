@@ -445,3 +445,13 @@ management:
 #   experimental_replica_bodies: false               # needs experimental_assignments
 #   experimental_journal_body_compression: false     # needs experimental_assignments
 #   experimental_journal_small_body_compression: false  # needs experimental_journal_body_compression
+
+# ============================================================================
+# Deprecated Features (RabbitMQ deprecated_features.permit.*)
+# ============================================================================
+deprecated_features:
+  permit:
+    # Non-durable, non-exclusive queues. Denied by default, as in RabbitMQ 4.3
+    # and later: declaring one closes the connection with 541 INTERNAL_ERROR.
+    # Use durable queues, exclusive queues, or durable queues with a queue TTL.
+    transient_nonexcl_queues: false

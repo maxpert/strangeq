@@ -90,7 +90,7 @@ func e2eRoundTrip(t *testing.T, conn *amqp.Connection, queue, body string) {
 	ch, err := conn.Channel()
 	require.NoError(t, err)
 	defer ch.Close()
-	_, err = ch.QueueDeclare(queue, false, true, false, false, nil)
+	_, err = ch.QueueDeclare(queue, true, true, false, false, nil)
 	require.NoError(t, err)
 	require.NoError(t, ch.Publish("", queue, false, false, amqp.Publishing{Body: []byte(body)}))
 	msg, ok, err := ch.Get(queue, true)
@@ -152,7 +152,7 @@ func TestChannelIsolation(t *testing.T) {
 
 	ch2, err := conn.Channel()
 	require.NoError(t, err)
-	_, err = ch2.QueueDeclare("e2e-iso-q", false, true, false, false, nil)
+	_, err = ch2.QueueDeclare("e2e-iso-q", true, true, false, false, nil)
 	require.NoError(t, err)
 
 	ch1, err := conn.Channel()
@@ -310,7 +310,7 @@ func TestHeartbeat(t *testing.T) {
 	closeCh := conn.NotifyClose(make(chan *amqp.Error, 1))
 	ch, err := conn.Channel()
 	require.NoError(t, err)
-	_, err = ch.QueueDeclare("e2e-hb-q", false, true, false, false, nil)
+	_, err = ch.QueueDeclare("e2e-hb-q", true, true, false, false, nil)
 	require.NoError(t, err)
 
 	for i := 0; i < 5; i++ {
@@ -343,7 +343,7 @@ func TestGetRequeue(t *testing.T) {
 	defer setup.Close()
 	sch, err := setup.Channel()
 	require.NoError(t, err)
-	_, err = sch.QueueDeclare("e2e-gq", false, false, false, false, nil)
+	_, err = sch.QueueDeclare("e2e-gq", true, false, false, false, nil)
 	require.NoError(t, err)
 	for _, b := range []string{"A", "B"} {
 		require.NoError(t, sch.Publish("", "e2e-gq", false, false, amqp.Publishing{Body: []byte(b)}))
@@ -436,7 +436,7 @@ func TestPanicRecovery(t *testing.T) {
 	defer conn.Close()
 	ch, err := conn.Channel()
 	require.NoError(t, err)
-	_, _ = ch.QueueDeclare("boom-q", false, true, false, false, nil)
+	_, _ = ch.QueueDeclare("boom-q", true, true, false, false, nil)
 
 	require.Eventually(t, func() bool {
 		return srv.PanicCount() >= 1

@@ -152,6 +152,7 @@ func (f *fanoutRun) runTarget(t *fanoutTarget) {
 			res.fail = errors.New("cluster fanout target ended before storing every item")
 		}
 		terminal := complete || res.abort || res.fail != nil || res.stale
+		res.fail = targetFailure(t.target.Queue, res.fail)
 		f.report(t, res, gated, terminal)
 		if terminal {
 			return

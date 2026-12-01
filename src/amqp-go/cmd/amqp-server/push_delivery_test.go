@@ -364,7 +364,7 @@ func TestWireSemantics(t *testing.T) {
 				{"multiple ack", pushWireMultipleAck},
 				{"nack requeue", pushWireNackRequeue},
 				{"recover", pushWireRecover},
-				{"cancel requeues", pushWireCancel},
+				{"cancel keeps unacked until close", pushWireCancel},
 				{"connection loss", pushWireConnectionLoss},
 				{"get mixed with push", pushWireGetMixed},
 				{"noAck", pushWireNoAck},
@@ -428,6 +428,10 @@ func pushWirePrefetch(t *testing.T, env *pushEnv) {
 	consRecv(t, deliveries, 4, func(i int, d amqp.Delivery) { require.Equal(t, 6+i, consSeq(d)) })
 }
 
+// basic.qos with global=false sets the prefetch of the channel's next
+// consumers only: RabbitMQ 4.4 rabbit_channel.erl handle_method basic.qos
+// (global=false) stores conf.consumer_prefetch, which basic.consume reads; a
+// running consumer keeps the credit it started with, raised or lowered.
 func pushWireQosChange(t *testing.T, env *pushEnv) {
 	const queue = "push-wire-qos"
 	defer pushNoClaims(t, env)()
@@ -444,18 +448,19 @@ func pushWireQosChange(t *testing.T, env *pushEnv) {
 	take(2)
 	consExpectNone(t, deliveries, 300*time.Millisecond, "prefetch 2")
 	require.NoError(t, ch.Qos(6, 0, false))
-	take(4)
-	consExpectNone(t, deliveries, 300*time.Millisecond, "prefetch raised to 6")
-	// Lowering keeps what was delivered and stops new deliveries until the
-	// unacked count drops below the new limit.
-	require.NoError(t, ch.Qos(3, 0, false))
-	for _, d := range held[:3] {
-		require.NoError(t, d.Ack(false))
-	}
-	consExpectNone(t, deliveries, 500*time.Millisecond, "3 unacked at prefetch 3")
-	require.NoError(t, held[3].Ack(false))
+	consExpectNone(t, deliveries, 300*time.Millisecond, "a raised prefetch leaves the running consumer at 2")
+	require.NoError(t, held[0].Ack(false))
 	take(1)
-	consExpectNone(t, deliveries, 300*time.Millisecond, "prefetch 3 refilled")
+	consExpectNone(t, deliveries, 300*time.Millisecond, "prefetch 2 refilled")
+	require.NoError(t, ch.Qos(1, 0, false))
+	require.NoError(t, held[1].Ack(false))
+	take(1)
+	consExpectNone(t, deliveries, 300*time.Millisecond, "a lowered prefetch leaves the running consumer at 2")
+	// The channel's next consumer starts at the prefetch set last.
+	next, err := ch.Consume(queue, "", false, false, false, false, nil)
+	require.NoError(t, err)
+	consRecv(t, next, 1, func(_ int, d amqp.Delivery) { require.Equal(t, len(held), consSeq(d)) })
+	consExpectNone(t, next, 300*time.Millisecond, "the new consumer's prefetch of 1")
 }
 
 func pushWireMultipleAck(t *testing.T, env *pushEnv) {
@@ -535,6 +540,9 @@ func pushWireRecover(t *testing.T, env *pushEnv) {
 	waitClusterQueueDepth(t, gw, queue, 0, 0)
 }
 
+// A cancel stops deliveries and leaves the unacknowledged ones on the channel,
+// where they still settle; the channel's close requeues the rest (RabbitMQ 4.4
+// rabbit_channel.erl handle_method basic.cancel leaves the unacked map alone).
 func pushWireCancel(t *testing.T, env *pushEnv) {
 	const queue = "push-wire-cancel"
 	defer pushNoClaims(t, env)()
@@ -544,24 +552,34 @@ func pushWireCancel(t *testing.T, env *pushEnv) {
 	deliveries, err := ch.Consume(queue, "push-cancelled", false, false, false, false, nil)
 	require.NoError(t, err)
 	var held []amqp.Delivery
-	consRecv(t, deliveries, 3, func(_ int, d amqp.Delivery) { held = append(held, d) })
+	consRecv(t, deliveries, 3, func(i int, d amqp.Delivery) {
+		require.Equal(t, i, consSeq(d))
+		held = append(held, d)
+	})
 	require.NoError(t, ch.Cancel("push-cancelled", false))
-	waitClusterQueueDepth(t, gw, queue, 5, 0)
+	waitClusterQueueDepth(t, gw, queue, 2, 3)
+	require.NoError(t, held[0].Ack(false))
+	waitClusterQueueDepth(t, gw, queue, 2, 2)
 
-	// The unacknowledged three are requeued behind the two that were waiting.
+	// Another consumer gets only the two that were waiting.
 	other := openClusterChannel(t, conn)
 	again := consConsume(t, other, queue, 10, false)
-	wantSeq, wantFlag := []int{3, 4, 0, 1, 2}, []bool{false, false, true, true, true}
-	consRecv(t, again, 5, func(i int, d amqp.Delivery) {
-		require.Equal(t, wantSeq[i], consSeq(d))
-		require.Equal(t, wantFlag[i], d.Redelivered, "seq %d", wantSeq[i])
+	consRecv(t, again, 2, func(i int, d amqp.Delivery) {
+		require.Equal(t, 3+i, consSeq(d))
+		require.False(t, d.Redelivered)
 		require.NoError(t, d.Ack(false))
 	})
-	// A late acknowledgment of a delivery the cancel requeued changes nothing
-	// and does not close the channel.
-	require.NoError(t, held[0].Ack(false))
-	waitClusterQueueDepth(t, gw, queue, 0, 0)
+	consExpectNone(t, again, 300*time.Millisecond, "the cancelled consumer's unacked deliveries stay with its channel")
+	waitClusterQueueDepth(t, gw, queue, 0, 2)
 	require.False(t, ch.IsClosed())
+
+	require.NoError(t, ch.Close())
+	consRecv(t, again, 2, func(i int, d amqp.Delivery) {
+		require.Equal(t, 1+i, consSeq(d))
+		require.True(t, d.Redelivered)
+		require.NoError(t, d.Ack(false))
+	})
+	waitClusterQueueDepth(t, gw, queue, 0, 0)
 }
 
 func pushWireConnectionLoss(t *testing.T, env *pushEnv) {
@@ -648,15 +666,19 @@ func pushWireExclusive(t *testing.T, env *pushEnv) {
 	deliveries, err := owner.Consume(queue, "exclusive-owner", false, true, false, false, nil)
 	require.NoError(t, err, "the first exclusive consumer acquires the queue lock")
 
-	// Resource-locked closes only the contender's channel. The owner keeps its
-	// delivery and canceling it releases the replicated session lock.
+	// Access-refused closes only the contender's channel. The owner keeps its
+	// delivery and canceling it releases the replicated session lock. Live,
+	// RabbitMQ 4.4 (pf4-rmq-1) with these operations: 403 "ACCESS_REFUSED -
+	// queue 'q' in vhost '/' in exclusive use" (rabbit_classic_queue.erl
+	// consume/3), the channel closed, the connection open.
 	contender, err := conn.Channel()
 	require.NoError(t, err)
 	_, err = contender.Consume(queue, "contender", false, false, false, false, nil)
 	require.Error(t, err)
 	var amqpErr *amqp.Error
 	require.ErrorAs(t, err, &amqpErr)
-	require.Equal(t, 405, amqpErr.Code)
+	require.Equal(t, 403, amqpErr.Code)
+	require.Equal(t, "ACCESS_REFUSED - queue '"+queue+"' in vhost '/' in exclusive use", amqpErr.Reason)
 	require.True(t, contender.IsClosed())
 	require.False(t, conn.IsClosed())
 

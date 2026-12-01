@@ -85,7 +85,7 @@ func TestAuth_ResourcePermissionGate(t *testing.T) {
 // TestAuth_BasicMutationAccepted checks that a Basic-authenticated PUT succeeds.
 func TestAuth_BasicMutationAccepted(t *testing.T) {
 	e := basicEnv(t, true, nil)
-	rec := e.do(http.MethodPut, "/api/queues/%2F/basic-q", e.jsonBody(t, queueDeclareRequest{Durable: true, Exclusive: true, AutoDelete: true}), basicAuthHeader())
+	rec := e.do(http.MethodPut, "/api/queues/%2F/basic-q", e.jsonBody(t, queueDeclareRequest{Durable: true, AutoDelete: true}), basicAuthHeader())
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("basic-admin PUT must create: got %d (%s)", rec.Code, rec.Body.String())
 	}
@@ -98,7 +98,7 @@ func TestAuth_BasicMutationAccepted(t *testing.T) {
 // non-administrator gets 403 on a PUT.
 func TestAuth_BasicNonAdminCannotMutate(t *testing.T) {
 	e := basicEnv(t, false, nil)
-	rec := e.do(http.MethodPut, "/api/queues/%2F/x", e.jsonBody(t, queueDeclareRequest{}), basicAuthHeader())
+	rec := e.do(http.MethodPut, "/api/queues/%2F/x", e.jsonBody(t, queueDeclareRequest{Durable: true}), basicAuthHeader())
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("non-admin basic PUT must be 403, got %d (%s)", rec.Code, rec.Body.String())
 	}

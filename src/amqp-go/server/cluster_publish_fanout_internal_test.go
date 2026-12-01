@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maxpert/amqp-go/broker"
 	"github.com/maxpert/amqp-go/internal/cluster"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/stretchr/testify/require"
@@ -132,11 +131,11 @@ func TestClusterFanoutLastItemOfATargetGoesAsASingleRecord(t *testing.T) {
 	t.Run("failed", func(t *testing.T) {
 		r, f, target := setup(t)
 		r.fake.hook = func(string, int, []byte) ([]byte, error, bool) {
-			return nil, fmt.Errorf("%w: closing", broker.ErrQueueClosed), true
+			return nil, errFanoutTargetFailed, true
 		}
 		f.runTarget(target)
 		require.True(t, target.done)
-		require.ErrorIs(t, target.err, broker.ErrQueueClosed)
+		require.ErrorIs(t, target.err, errFanoutTargetFailed)
 		require.Equal(t, 1, target.stored)
 	})
 }

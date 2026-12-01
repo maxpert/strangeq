@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maxpert/amqp-go/broker"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/metrics"
 	"github.com/maxpert/amqp-go/protocol"
@@ -44,7 +43,6 @@ func (noConsumerBroker) GetConsumerForDelivery(uint64) (string, bool) { return "
 type wireSpy struct {
 	NoOpMetricsCollector
 	pubRefusedMaxLen  atomic.Int64
-	pubRefusedClosed  atomic.Int64
 	pubRefusedUnres   atomic.Int64
 	depthGateArmed    atomic.Int64
 	consumerRegErrors atomic.Int64
@@ -84,8 +82,6 @@ func (s *wireSpy) RecordPublishRefused(reason string) {
 	switch reason {
 	case PublishRefusedMaxLength:
 		s.pubRefusedMaxLen.Add(1)
-	case PublishRefusedQueueClosed:
-		s.pubRefusedClosed.Add(1)
 	case PublishRefusedUnresolved:
 		s.pubRefusedUnres.Add(1)
 	}
@@ -156,6 +152,7 @@ func TestPublishRefused_MaxLength(t *testing.T) {
 	conn.Channels.Store(uint16(1), ch)
 	decl := &protocol.QueueDeclareMethod{
 		Queue:     "maxlen-q",
+		Durable:   true,
 		Arguments: map[string]interface{}{"x-max-length": int64(1), "x-overflow": "reject-publish"},
 	}
 	payload, err := decl.Serialize()
@@ -168,22 +165,6 @@ func TestPublishRefused_MaxLength(t *testing.T) {
 
 	require.Eventually(t, func() bool { return spy.pubRefusedMaxLen.Load() == 1 }, 3*time.Second, 5*time.Millisecond,
 		"the second publish must be counted as an x_max_length refusal")
-}
-
-// TestPublishRefused_QueueClosed checks that a publish refused with ErrQueueClosed after routing
-// counts the bounded queue_closed reason.
-func TestPublishRefused_QueueClosed(t *testing.T) {
-	spy := &wireSpy{}
-	srv := newTransactionTestServer(t)
-	srv.Broker = &publishErrBroker{UnifiedBroker: srv.Broker, err: broker.ErrQueueClosed}
-	srv.MetricsCollector = spy
-	conn, _ := newPipeConnWithFrames(t)
-	ch := protocol.NewChannel(1, conn)
-	conn.Channels.Store(uint16(1), ch)
-
-	_ = srv.processCompleteMessage(conn, 1, makeDurablePendingMessage("", "q", "m"))
-	assert.Equal(t, int64(1), spy.pubRefusedClosed.Load())
-	assert.Equal(t, int64(0), spy.pubRefusedMaxLen.Load())
 }
 
 // TestDeliveriesRequeued_Counter (counter half): a
@@ -333,7 +314,7 @@ func TestFanInExtras_ConsumerRemovedDropCounted(t *testing.T) {
 		fanInDelivery("gone-1", "m1", 1),
 		fanInDelivery("gone-2", "m2", 2),
 	}
-	require.True(t, s.sendExtraDeliveries(conn, consumerInfos, extras),
+	require.True(t, s.sendExtraDeliveries(rt, consumerInfos, extras),
 		"no write is attempted for a vanished consumer")
 
 	assert.Equal(t, int64(2), spy.droppedCount(DeliveryDropConsumerRemoved),

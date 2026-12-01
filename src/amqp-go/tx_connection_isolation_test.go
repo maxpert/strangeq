@@ -33,9 +33,9 @@ func TestTxPerConnectionIsolation_RollbackDoesNotTouchOtherConnection(t *testing
 	chB, err := connB.Channel()
 	require.NoError(t, err)
 
-	_, err = chA.QueueDeclare("txiso-a", false, false, false, false, nil)
+	_, err = chA.QueueDeclare("txiso-a", true, false, false, false, nil)
 	require.NoError(t, err)
-	_, err = chB.QueueDeclare("txiso-b", false, false, false, false, nil)
+	_, err = chB.QueueDeclare("txiso-b", true, false, false, false, nil)
 	require.NoError(t, err)
 
 	// Both connections enter tx mode on their channel 1.

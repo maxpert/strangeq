@@ -189,7 +189,7 @@ func TestPublishInConfirmModeSendsBasicAck(t *testing.T) {
 	ch := protocol.NewChannel(1, conn)
 	conn.Channels.Store(uint16(1), ch)
 
-	declareMethod := &protocol.QueueDeclareMethod{Queue: "confirm-pub-q"}
+	declareMethod := &protocol.QueueDeclareMethod{Queue: "confirm-pub-q", Durable: true}
 	declPayload, err := declareMethod.Serialize()
 	require.NoError(t, err)
 	err = srv.handleQueueDeclare(conn, 1, declPayload)
@@ -223,7 +223,7 @@ func TestPublishNotInConfirmModeDoesNotSendBasicAck(t *testing.T) {
 	ch := protocol.NewChannel(1, conn)
 	conn.Channels.Store(uint16(1), ch)
 
-	declareMethod := &protocol.QueueDeclareMethod{Queue: "no-confirm-q"}
+	declareMethod := &protocol.QueueDeclareMethod{Queue: "no-confirm-q", Durable: true}
 	declPayload, err := declareMethod.Serialize()
 	require.NoError(t, err)
 	err = srv.handleQueueDeclare(conn, 1, declPayload)
@@ -247,7 +247,7 @@ func TestPublishInConfirmModeMultipleAcksIncrementDeliveryTag(t *testing.T) {
 	ch := protocol.NewChannel(1, conn)
 	conn.Channels.Store(uint16(1), ch)
 
-	declareMethod := &protocol.QueueDeclareMethod{Queue: "confirm-multi-q"}
+	declareMethod := &protocol.QueueDeclareMethod{Queue: "confirm-multi-q", Durable: true}
 	declPayload, err := declareMethod.Serialize()
 	require.NoError(t, err)
 	err = srv.handleQueueDeclare(conn, 1, declPayload)
@@ -386,7 +386,7 @@ func TestTxPublishCommitInConfirmModeSendsAckAfterCommit(t *testing.T) {
 	ch := protocol.NewChannel(1, conn)
 	conn.Channels.Store(uint16(1), ch)
 
-	declareMethod := &protocol.QueueDeclareMethod{Queue: "confirm-tx-q"}
+	declareMethod := &protocol.QueueDeclareMethod{Queue: "confirm-tx-q", Durable: true}
 	declPayload, err := declareMethod.Serialize()
 	require.NoError(t, err)
 	err = srv.handleQueueDeclare(conn, 1, declPayload)
@@ -435,7 +435,7 @@ func TestTxPublishCommitMultipleInConfirmModeSendsAcksInOrder(t *testing.T) {
 	ch := protocol.NewChannel(1, conn)
 	conn.Channels.Store(uint16(1), ch)
 
-	declareMethod := &protocol.QueueDeclareMethod{Queue: "confirm-tx-multi-q"}
+	declareMethod := &protocol.QueueDeclareMethod{Queue: "confirm-tx-multi-q", Durable: true}
 	declPayload, err := declareMethod.Serialize()
 	require.NoError(t, err)
 	err = srv.handleQueueDeclare(conn, 1, declPayload)
@@ -481,7 +481,7 @@ func TestTxPublishRollbackInConfirmModeDoesNotSendAck(t *testing.T) {
 	ch := protocol.NewChannel(1, conn)
 	conn.Channels.Store(uint16(1), ch)
 
-	declareMethod := &protocol.QueueDeclareMethod{Queue: "confirm-tx-rb-q"}
+	declareMethod := &protocol.QueueDeclareMethod{Queue: "confirm-tx-rb-q", Durable: true}
 	declPayload, err := declareMethod.Serialize()
 	require.NoError(t, err)
 	err = srv.handleQueueDeclare(conn, 1, declPayload)
@@ -554,7 +554,7 @@ func TestNonConfirmNonTxPublishHasNoExtraFrames(t *testing.T) {
 	ch := protocol.NewChannel(1, conn)
 	conn.Channels.Store(uint16(1), ch)
 
-	declareMethod := &protocol.QueueDeclareMethod{Queue: "plain-pub-q"}
+	declareMethod := &protocol.QueueDeclareMethod{Queue: "plain-pub-q", Durable: true}
 	declPayload, err := declareMethod.Serialize()
 	require.NoError(t, err)
 	err = srv.handleQueueDeclare(conn, 1, declPayload)
@@ -582,7 +582,7 @@ func TestConfirmSequenceContinuesAcrossTransactions(t *testing.T) {
 	ch := protocol.NewChannel(1, conn)
 	conn.Channels.Store(uint16(1), ch)
 
-	declareMethod := &protocol.QueueDeclareMethod{Queue: "confirm-seq-q"}
+	declareMethod := &protocol.QueueDeclareMethod{Queue: "confirm-seq-q", Durable: true}
 	declPayload, err := declareMethod.Serialize()
 	require.NoError(t, err)
 	err = srv.handleQueueDeclare(conn, 1, declPayload)
@@ -633,7 +633,7 @@ func TestConfirmTagStoredInTxOperation(t *testing.T) {
 	ch := protocol.NewChannel(1, conn)
 	conn.Channels.Store(uint16(1), ch)
 
-	declareMethod := &protocol.QueueDeclareMethod{Queue: "confirm-op-q"}
+	declareMethod := &protocol.QueueDeclareMethod{Queue: "confirm-op-q", Durable: true}
 	declPayload, err := declareMethod.Serialize()
 	require.NoError(t, err)
 	err = srv.handleQueueDeclare(conn, 1, declPayload)

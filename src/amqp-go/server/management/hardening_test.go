@@ -133,6 +133,10 @@ func TestErrorReason_ScrubsOnlyInternalServerError(t *testing.T) {
 	}
 
 	e2 := basicEnv(t, true, nil)
+	// A missing exchange is 404 before the depth gate, as in RabbitMQ.
+	if err := e2.srv.Broker.DeclareExchange("rl-hdr-ex", "direct", true, false, false, nil); err != nil {
+		t.Fatal(err)
+	}
 	installDepthGate(t, e2)
 	pub := e2.do(http.MethodPost, "/api/exchanges/%2F/rl-hdr-ex/publish",
 		e2.jsonBody(t, publishRequest{RoutingKey: "k", Payload: "x"}), basicAuthHeader())
@@ -257,7 +261,7 @@ func TestIfMatch_PreconditionFailed412(t *testing.T) {
 	wantStatus(t, okEx, http.StatusNoContent)
 
 	// If-Match on a resource that does not exist is 412 even with "*".
-	missing := e.do(http.MethodPut, "/api/queues/%2F/absent-q", e.jsonBody(t, queueDeclareRequest{}), withReqHeader(basicAuthHeader(), "If-Match", "*"))
+	missing := e.do(http.MethodPut, "/api/queues/%2F/absent-q", e.jsonBody(t, queueDeclareRequest{Durable: true}), withReqHeader(basicAuthHeader(), "If-Match", "*"))
 	wantStatus(t, missing, http.StatusPreconditionFailed)
 }
 
@@ -429,6 +433,10 @@ func installDepthGate(t *testing.T, e *env) {
 // immediately (no parking), bounded here by a 1 s deadline.
 func TestPublish_DepthGate503RetryAfterNoPark(t *testing.T) {
 	e := basicEnv(t, true, nil)
+	// A missing exchange is 404 before anything else, as in RabbitMQ.
+	if err := e.srv.Broker.DeclareExchange("rl-hdr-ex", "direct", true, false, false, nil); err != nil {
+		t.Fatal(err)
+	}
 	installDepthGate(t, e)
 	body := e.jsonBody(t, publishRequest{RoutingKey: "nowhere", Payload: "x"})
 

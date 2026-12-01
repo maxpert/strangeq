@@ -415,12 +415,6 @@ func TestIO8SniffersUseKindByte(t *testing.T) {
 	require.False(t, IsSettlementCommand(io8Frame(byte(AckMessage), 0, 0)[:io8Prefix-1]))
 	require.False(t, IsSettlementCommand(nil))
 
-	require.True(t, IsAssignmentCommand(io8Frame(byte(SetAssignmentCredit), 0, 0)))
-	require.True(t, IsAssignmentCommand(io8Frame(byte(OpenQueueSession), io8FlagAuto, 0)))
-	require.False(t, IsAssignmentCommand(io8Frame(byte(OpenQueueSession), 0, 0)))
-	require.False(t, IsAssignmentCommand(io8Frame(byte(PublishMessage), io8FlagPacked, 0)))
-	require.False(t, IsAssignmentCommand(nil))
-
 	require.True(t, IsPackedPublish(io8Frame(byte(PublishMessage), io8FlagPacked, 0)))
 	require.True(t, IsPackedPublish(io8Frame(byte(PublishBatch), io8FlagSmall, 0)), "both packed encodings are packed")
 	require.False(t, IsPackedPublish(io8Frame(byte(PublishMessage), 0, 0)))

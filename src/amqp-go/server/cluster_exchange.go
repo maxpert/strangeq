@@ -865,7 +865,7 @@ func (b *ClusterBroker) route(ctx context.Context, name, key string, headers map
 		return nil, err
 	}
 	if reply.Exchange.Internal {
-		return nil, broker.ErrExchangeInternal
+		return nil, broker.ExchangeInternalError(name)
 	}
 	if len(reply.Exchange.ExchangeBindings) == 0 && len(reply.Exchange.Arguments) == 0 {
 		return routeClusterExchange(reply.Exchange, key, headers)
@@ -989,7 +989,7 @@ func matchClusterBinding(exType, bindKey string, bindArgs []byte, routingKey str
 
 func routeClusterExchange(ex clusterExchange, key string, headers map[string]interface{}) ([]clusterTarget, error) {
 	if ex.Internal {
-		return nil, broker.ErrExchangeInternal
+		return nil, broker.ExchangeInternalError(ex.Name)
 	}
 	targets := make([]clusterTarget, 0)
 	seen := make(map[clusterTarget]struct{})

@@ -598,7 +598,7 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 		PublishRefusedTotal: factory.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace,
 			Name:      "publish_refused_total",
-			Help:      "Publishes refused by the broker after routing, by bounded reason (x_max_length|queue_closed|unresolved)",
+			Help:      "Publishes refused by the broker after routing, by bounded reason (x_max_length|unresolved)",
 		}, []string{"reason"}),
 		ConsumerRegisterErrorsTotal: factory.NewCounter(prometheus.CounterOpts{
 			Namespace: namespace,

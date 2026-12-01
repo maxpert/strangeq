@@ -105,7 +105,7 @@ func TestWire_PreAuth_SilentSocketsDoNotBlockRealClient(t *testing.T) {
 
 	ch, err := conn.Channel()
 	require.NoError(t, err)
-	_, err = ch.QueueDeclare("pa-q", false, true, false, false, nil)
+	_, err = ch.QueueDeclare("pa-q", true, true, false, false, nil)
 	require.NoError(t, err)
 	require.NoError(t, ch.Publish("", "pa-q", false, false, amqp.Publishing{Body: []byte("m")}))
 	msg, ok, err := ch.Get("pa-q", true)

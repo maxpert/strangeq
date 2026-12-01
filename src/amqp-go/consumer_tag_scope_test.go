@@ -89,7 +89,7 @@ func TestConsumerTagScope_DuplicateOnSameChannelIsConnectionException530(t *test
 	chClosed := make(chan *amqp.Error, 1)
 	ch.NotifyClose(chClosed)
 
-	q, err := ch.QueueDeclare("ctag-dup-q", false, false, false, false, nil)
+	q, err := ch.QueueDeclare("ctag-dup-q", true, false, false, false, nil)
 	if err != nil {
 		t.Fatalf("declare: %v", err)
 	}
@@ -176,7 +176,7 @@ func TestConsumerTagScope_SameTagOnDifferentChannelsBothConsume(t *testing.T) {
 			t.Fatalf("qos %d: %v", i, err)
 		}
 		qName := fmt.Sprintf("ctag-crosschan-q%d", i)
-		if _, err := ch.QueueDeclare(qName, false, false, false, false, nil); err != nil {
+		if _, err := ch.QueueDeclare(qName, true, false, false, false, nil); err != nil {
 			t.Fatalf("declare %d: %v", i, err)
 		}
 		arms[i] = &arm{ch: ch, queue: qName}
@@ -292,7 +292,7 @@ func TestConsumerTagScope_SameTagOnDifferentConnectionsBothConsume(t *testing.T)
 			t.Fatalf("qos %d: %v", i, err)
 		}
 		qName := fmt.Sprintf("ctag-crossconn-q%d", i)
-		if _, err := ch.QueueDeclare(qName, false, false, false, false, nil); err != nil {
+		if _, err := ch.QueueDeclare(qName, true, false, false, false, nil); err != nil {
 			t.Fatalf("declare %d: %v", i, err)
 		}
 		arms[i] = &arm{conn: conn, ch: ch, queue: qName}
