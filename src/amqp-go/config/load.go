@@ -354,12 +354,6 @@ func LoadConfig(path string) (*AMQPConfig, *LoadReport, error) {
 	if err := cfg.validateClusterMessageSize(); err != nil {
 		return nil, nil, err
 	}
-	if cfg.Cluster.Enabled() {
-		// Explicit cluster configuration turns resource alarms on unless the operator set the key.
-		if !k.Exists("resourcealarms.enabled") {
-			cfg.ResourceAlarms.Enabled = true
-		}
-	}
 	// Reconciliation runs after decode (it needs the decoded port), but before
 	// return so the listener sees an address consistent with the configured port.
 	if err := applyAddressPortReconciliation(cfg, k); err != nil {

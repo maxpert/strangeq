@@ -230,8 +230,8 @@ When the journal nears its quota, the broker raises the disk alarm and sends
 journal alarm is always on and doesn't force-pause connections. If the quota does fill,
 publishes wait for space instead of failing. The alarm clears as space comes back.
 
-Memory and disk resource alarms are configured under `resourcealarms` and pause
-publishing connections when enabled. See [Metrics](METRICS.md) for the alarm gauges.
+Memory and disk resource alarms are configured under `resourcealarms`. They always run
+and pause publishing connections while raised. See [Metrics](METRICS.md) for the alarm gauges.
 
 A long backlog, slow consumers, or dead letters that can't be delivered (see
 [Behavior and limits](#behavior-and-limits)) all hold journal space.

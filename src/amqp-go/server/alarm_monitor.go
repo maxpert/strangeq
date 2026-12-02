@@ -2,10 +2,13 @@ package server
 
 import (
 	"context"
+	"os"
+	"runtime/debug"
 	"syscall"
 	"time"
 
 	"github.com/maxpert/amqp-go/config"
+	"github.com/maxpert/amqp-go/interfaces"
 	"github.com/maxpert/amqp-go/protocol"
 	"go.uber.org/zap"
 )
@@ -22,6 +25,29 @@ const (
 	// never stall the monitor while it broadcasts.
 	alarmControlWriteTimeout = 5 * time.Second
 
+	// defaultAlarmCheckInterval is RabbitMQ's memory check interval
+	// (rabbit_memory.hrl, 1000 ms).
+	defaultAlarmCheckInterval = time.Second
+
+	// memoryShedInterval spaces the memory sheds while the memory alarm stays
+	// set. A publisher parked by the alarm allocates nothing, so without a
+	// forced collection the garbage of the last cycle would stay resident and
+	// hold the alarm up.
+	memoryShedInterval = 5 * time.Second
+
+	// runtimeMemoryLimitFraction places Go's soft memory limit below the alarm
+	// threshold, so the GC collects harder as the heap nears the alarm and the
+	// alarm measures live memory rather than uncollected garbage.
+	runtimeMemoryLimitFraction = 0.9
+
+	// assumedTotalMemoryBytes is the total memory RabbitMQ assumes when it cannot
+	// read it (rabbit_memory.hrl MEMORY_SIZE_FOR_UNKNOWN_OS, 1 GiB).
+	assumedTotalMemoryBytes = uint64(1) << 30
+
+	// maxMemoryHighWatermark caps the relative watermark, as RabbitMQ's
+	// parse_mem_limit does (rabbit_memory.hrl MAX_VM_MEMORY_HIGH_WATERMARK).
+	maxMemoryHighWatermark = 1.0
+
 	// cgroupNoLimitSentinel: cgroup memory limits at/above this are treated as
 	// "no limit" (kernels report a huge page-aligned sentinel for unlimited).
 	cgroupNoLimitSentinel = uint64(1) << 62
@@ -35,10 +61,29 @@ const (
 type alarmThresholds struct {
 	interval time.Duration
 
-	// Memory arm: process RSS >= memSetBytes trips the alarm; RSS <= memClearBytes
-	// clears it (hysteresis). memSetBytes == 0 disables the memory arm.
+	// Memory arm: process RSS > memSetBytes trips the alarm; RSS <= memClearBytes
+	// clears it. RabbitMQ uses one threshold for both (memClearBytes ==
+	// memSetBytes, the default); a configured hysteresis lowers the clear
+	// point. A threshold of 0 holds the alarm set, as RabbitMQ's ProcMem > 0
+	// always does: it is how an operator stops all publishing.
+	// buildAlarmThresholds always arms it; memArmed false exists for tests
+	// that drive other arms in isolation.
+	memArmed      bool
 	memSetBytes   uint64
 	memClearBytes uint64
+	// memLimitBytes is the Go soft memory limit to apply, 0 for none.
+	memLimitBytes int64
+
+	// shedMemory forces a collection and returns freed memory to the OS. It
+	// runs on the memory alarm's set edge, before the alarm is raised, as
+	// RabbitMQ's rabbit_alarm runs background_gc:run() before set_alarm, and
+	// then every shedEveryTicks samples while the alarm stays set.
+	shedMemory     func()
+	shedEveryTicks int
+	ticksSinceShed int
+
+	// setMemoryLimit is debug.SetMemoryLimit, injectable for tests.
+	setMemoryLimit func(int64) int64
 
 	// Disk arm: free < diskFloorBytes trips the alarm; free >= diskClearBytes
 	// clears it (hysteresis). diskFloorBytes == 0 disables the disk arm.
@@ -57,39 +102,34 @@ type alarmThresholds struct {
 }
 
 // buildAlarmThresholds resolves the resource-alarm configuration into absolute
-// thresholds plus the production samplers, or returns nil when alarms are
-// disabled OR both arms resolve to a zero threshold. A nil result means the
-// monitor is never spawned and the broker does zero RSS/Statfs sampling, the
-// unset zero-cost contract.
+// thresholds plus the production samplers. The alarms always run, as
+// RabbitMQ's do: the memory arm is always armed, and the disk arm trips when
+// free space is below the floor, so a floor of 0 never trips
+// (rabbit_disk_monitor internal_update: CurrentFree < Limit).
 func buildAlarmThresholds(cfg *config.AMQPConfig) *alarmThresholds {
-	ra := cfg.ResourceAlarms
-	if !ra.Enabled {
-		return nil
-	}
+	total, totalOK := readTotalMemoryBytes()
+	return alarmThresholdsForTotal(cfg, total, totalOK)
+}
 
+// alarmThresholdsForTotal is buildAlarmThresholds with the detected total
+// memory passed in.
+func alarmThresholdsForTotal(cfg *config.AMQPConfig, total uint64, totalOK bool) *alarmThresholds {
+	ra := cfg.ResourceAlarms
 	hysteresis := ra.Hysteresis
 	if hysteresis < 0 || hysteresis >= 1 {
 		hysteresis = 0
 	}
-	interval := time.Duration(ra.CheckIntervalMS) * time.Millisecond
-	if interval <= 0 {
-		interval = 2 * time.Second
-	}
+	t := newAlarmThresholds(cfg)
 
-	t := &alarmThresholds{
-		interval:       interval,
-		sampleMemory:   readProcessRSSBytes,
-		sampleDiskFree: func() (uint64, bool) { return 0, false },
+	if ra.TotalMemoryAvailableOverride > 0 {
+		total, totalOK = uint64(ra.TotalMemoryAvailableOverride), true
 	}
-
-	// Memory arm: set at watermark*total, clear at watermark*(1-hysteresis)*total.
-	// The ceiling is the cgroup limit (container) or machine RAM. If neither can
-	// be detected (e.g. non-Linux hosts), the memory arm stays disabled.
-	if ra.MemoryHighWatermark > 0 {
-		if total, ok := readTotalMemoryBytes(); ok && total > 0 {
-			t.memSetBytes = uint64(ra.MemoryHighWatermark * float64(total))
-			t.memClearBytes = uint64(ra.MemoryHighWatermark * (1 - hysteresis) * float64(total))
-		}
+	var measured bool
+	t.memArmed = true
+	t.memSetBytes, measured = resolveMemoryHighWatermark(ra, total, totalOK)
+	t.memClearBytes = uint64((1 - hysteresis) * float64(t.memSetBytes))
+	if measured {
+		t.memLimitBytes, _ = runtimeMemoryLimit(t.memSetBytes)
 	}
 
 	// Disk arm: trip below the floor, clear once free rises to floor*(1+hysteresis).
@@ -102,11 +142,62 @@ func buildAlarmThresholds(cfg *config.AMQPConfig) *alarmThresholds {
 		t.diskClearBytes = uint64(float64(ra.DiskFreeLimitBytes) * (1 + hysteresis))
 		t.sampleDiskFree = func() (uint64, bool) { return readDiskFreeBytes(dataDir) }
 	}
-
-	if t.memSetBytes == 0 && t.diskFloorBytes == 0 {
-		return nil // nothing armed: stay dormant
-	}
 	return t
+}
+
+// newAlarmThresholds returns a monitor with every arm off and the production
+// samplers and memory hooks installed.
+func newAlarmThresholds(cfg *config.AMQPConfig) *alarmThresholds {
+	interval := time.Duration(cfg.ResourceAlarms.CheckIntervalMS) * time.Millisecond
+	if interval <= 0 {
+		interval = defaultAlarmCheckInterval
+	}
+	return &alarmThresholds{
+		interval:       interval,
+		sampleMemory:   readProcessRSSBytes,
+		sampleDiskFree: func() (uint64, bool) { return 0, false },
+		shedMemory:     debug.FreeOSMemory,
+		shedEveryTicks: max(1, int(memoryShedInterval/interval)),
+		setMemoryLimit: debug.SetMemoryLimit,
+	}
+}
+
+// resolveMemoryHighWatermark returns the memory alarm threshold in bytes,
+// following RabbitMQ's set_mem_limits and interpret_limit
+// (vm_memory_monitor.erl): an absolute threshold is capped at total memory, a
+// relative one is capped at 1.0 and truncated from fraction × total, and
+// without a known total RabbitMQ assumes 1 GiB. A threshold of 0 (or a
+// fraction <= 0) is valid and holds the alarm set. measured is false when the
+// threshold rests on the assumed total, which is no basis for a runtime
+// memory limit.
+func resolveMemoryHighWatermark(ra interfaces.ResourceAlarmConfig, total uint64, totalOK bool) (threshold uint64, measured bool) {
+	if !totalOK || total == 0 {
+		total, totalOK = assumedTotalMemoryBytes, false
+	}
+	if abs := ra.MemoryHighWatermarkAbsolute; abs != nil {
+		if totalOK {
+			return min(uint64(*abs), total), true
+		}
+		return uint64(*abs), true
+	}
+	fraction := min(ra.MemoryHighWatermark, maxMemoryHighWatermark)
+	if fraction <= 0 {
+		return 0, totalOK
+	}
+	return uint64(fraction * float64(total)), totalOK
+}
+
+// runtimeMemoryLimit returns the Go soft memory limit for a memory alarm at
+// memSetBytes, or false when there is none to apply: no memory arm, or the
+// operator set GOMEMLIMIT, which takes precedence.
+func runtimeMemoryLimit(memSetBytes uint64) (int64, bool) {
+	if memSetBytes == 0 {
+		return 0, false
+	}
+	if _, set := os.LookupEnv("GOMEMLIMIT"); set {
+		return 0, false
+	}
+	return int64(runtimeMemoryLimitFraction * float64(memSetBytes)), true
 }
 
 // evaluate computes the next alarm bitmask from one sample, applying per-arm
@@ -115,12 +206,16 @@ func buildAlarmThresholds(cfg *config.AMQPConfig) *alarmThresholds {
 func (t *alarmThresholds) evaluate(cur uint32, rss uint64, rssOK bool, free uint64, freeOK bool) uint32 {
 	next := cur
 
-	if t.memSetBytes > 0 && rssOK {
-		if cur&AlarmMemory != 0 {
+	if t.memArmed {
+		switch {
+		case t.memSetBytes == 0:
+			next |= AlarmMemory // a live process always uses more than 0 bytes
+		case !rssOK:
+		case cur&AlarmMemory != 0:
 			if rss <= t.memClearBytes {
 				next &^= AlarmMemory
 			}
-		} else if rss >= t.memSetBytes {
+		case rss > t.memSetBytes:
 			next |= AlarmMemory
 		}
 	}
@@ -138,17 +233,25 @@ func (t *alarmThresholds) evaluate(cur uint32, rss uint64, rssOK bool, free uint
 	return next
 }
 
-// startAlarmMonitor spawns the resource-alarm monitor goroutine iff alarms are
-// enabled (s.alarm != nil). Returns true when it started one. When disabled it
-// is a pure no-op: no goroutine, no memory/disk sampling (the unset zero-cost
-// contract).
+// startAlarmMonitor spawns the resource-alarm monitor goroutine iff an arm is
+// armed (s.alarm != nil). Returns true when it started one.
 func (s *Server) startAlarmMonitor() bool {
 	if s.alarm == nil {
 		return false
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	stop := cancel
+	if limit := s.alarm.memLimitBytes; limit > 0 {
+		previous := s.alarm.setMemoryLimit(limit)
+		s.Log.Info("runtime memory limit tied to the memory alarm",
+			zap.Int64("limit_bytes", limit), zap.Uint64("alarm_bytes", s.alarm.memSetBytes))
+		stop = func() {
+			cancel()
+			s.alarm.setMemoryLimit(previous)
+		}
+	}
 	s.Mutex.Lock()
-	s.alarmCancel = cancel
+	s.alarmCancel = stop
 	s.Mutex.Unlock()
 	go s.runAlarmMonitor(ctx)
 	return true
@@ -183,7 +286,7 @@ func (s *Server) sampleAlarmsOnce() {
 		rss, free     uint64
 		rssOK, freeOK bool
 	)
-	if t.memSetBytes > 0 {
+	if t.memArmed && t.memSetBytes > 0 {
 		rss, rssOK = t.sampleMemory()
 	}
 	if t.diskFloorBytes > 0 {
@@ -192,7 +295,9 @@ func (s *Server) sampleAlarmsOnce() {
 
 	cur := s.alarmState.Load()
 	if t.sampleJournal == nil {
-		s.applyAlarmBits(t.evaluate(cur, rss, rssOK, free, freeOK))
+		next := t.evaluate(cur, rss, rssOK, free, freeOK)
+		t.shedUnderMemoryAlarm(cur, next)
+		s.applyAlarmBits(next)
 		return
 	}
 
@@ -209,6 +314,7 @@ func (s *Server) sampleAlarmsOnce() {
 	if t.statfsDiskActive || t.journalActive {
 		next |= AlarmDisk
 	}
+	t.shedUnderMemoryAlarm(cur, next)
 	var notifyOnly uint32
 	if t.journalActive && !t.statfsDiskActive {
 		notifyOnly = AlarmDisk
@@ -218,6 +324,20 @@ func (s *Server) sampleAlarmsOnce() {
 	s.applyAlarmBits(next)
 	if pausedBefore && !s.alarmPausesReaders() {
 		s.wakeParkedReaders() // memory or statfs cleared while the journal arm still holds AlarmDisk
+	}
+}
+
+// shedUnderMemoryAlarm sheds memory on the memory alarm's set edge, before the
+// caller raises it, and every shedEveryTicks samples while it stays set.
+func (t *alarmThresholds) shedUnderMemoryAlarm(cur, next uint32) {
+	if next&AlarmMemory == 0 {
+		t.ticksSinceShed = 0
+		return
+	}
+	t.ticksSinceShed++
+	if cur&AlarmMemory == 0 || t.ticksSinceShed >= t.shedEveryTicks {
+		t.ticksSinceShed = 0
+		t.shedMemory()
 	}
 }
 
@@ -237,20 +357,8 @@ func evaluateJournalArm(active bool, used, set, clear int64) bool {
 	return used >= set
 }
 
-// withJournalArm adds the always-on journal arm to t, creating a monitor that
-// samples nothing else when the memory and disk arms are off.
-func withJournalArm(t *alarmThresholds, cfg *config.AMQPConfig, sample func() (used, set, clear int64, ok bool)) *alarmThresholds {
-	if t == nil {
-		interval := time.Duration(cfg.ResourceAlarms.CheckIntervalMS) * time.Millisecond
-		if interval <= 0 {
-			interval = 2 * time.Second
-		}
-		t = &alarmThresholds{
-			interval:       interval,
-			sampleMemory:   readProcessRSSBytes,
-			sampleDiskFree: func() (uint64, bool) { return 0, false },
-		}
-	}
+// withJournalArm adds the always-on journal arm to t.
+func withJournalArm(t *alarmThresholds, sample func() (used, set, clear int64, ok bool)) *alarmThresholds {
 	t.sampleJournal = sample
 	return t
 }

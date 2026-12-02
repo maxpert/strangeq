@@ -31,9 +31,10 @@ func readProcessRSSBytes() (uint64, bool) {
 }
 
 // readTotalMemoryBytes returns the memory ceiling the watermark is a fraction
-// of: the cgroup memory limit when it is set below machine RAM (the container
-// case, matching RabbitMQ's cgroup awareness), otherwise machine RAM from
-// /proc/meminfo.
+// of: the cgroup memory limit when it is set below machine RAM, otherwise
+// machine RAM from /proc/meminfo. RabbitMQ reads only MemTotal; honouring the
+// cgroup limit is a deliberate divergence so a container's broker alarms
+// before the kernel OOM-kills it (see ResourceAlarmConfig.MemoryHighWatermark).
 func readTotalMemoryBytes() (uint64, bool) {
 	machine, machineOK := readMachineMemTotalBytes()
 	limit, limitOK := readCgroupMemoryLimitBytes()

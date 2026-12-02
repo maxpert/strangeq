@@ -63,15 +63,10 @@ func DefaultConfig() *AMQPConfig {
 			AuthFailureWindowMS:    60000,
 		},
 		ResourceAlarms: interfaces.ResourceAlarmConfig{
-			// Dormant by default so the unset zero-cost contract holds under
-			// sustained-throughput benches (no monitor goroutine, no RSS/Statfs
-			// sampling). Thresholds match RabbitMQ's defaults so an operator who
-			// flips Enabled=true gets RabbitMQ-equivalent behavior.
-			Enabled:             false,
-			MemoryHighWatermark: 0.4,              // 40% of total RAM (vm_memory_high_watermark)
-			DiskFreeLimitBytes:  50 * 1024 * 1024, // 50 MB free-space floor (disk_free_limit)
-			Hysteresis:          0.05,             // 5% set/clear margin to avoid flapping
-			CheckIntervalMS:     2000,             // 2s monitor cadence (faster than the 60s metrics ticker)
+			// Always on, with RabbitMQ's defaults.
+			MemoryHighWatermark: 0.6,        // vm_memory_high_watermark.relative default
+			DiskFreeLimitBytes:  50_000_000, // disk_free_limit default (deps/rabbit/Makefile)
+			CheckIntervalMS:     1000,       // RabbitMQ's 1 s memory check interval
 		},
 		Telemetry: interfaces.TelemetryConfig{
 			Enabled:      false,

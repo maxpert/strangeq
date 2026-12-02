@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/maxpert/amqp-go/protocol"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 )
 
@@ -33,6 +34,7 @@ func newAlarmServer() *Server {
 
 func TestAlarmEvaluate_MemoryHysteresis(t *testing.T) {
 	th := &alarmThresholds{
+		memArmed:      true,
 		memSetBytes:   1000,
 		memClearBytes: 900, // 10% hysteresis band
 	}
@@ -44,7 +46,10 @@ func TestAlarmEvaluate_MemoryHysteresis(t *testing.T) {
 		want uint32
 	}{
 		{"below set stays clear", 0, 999, 0},
-		{"at set trips", 0, 1000, AlarmMemory},
+		// RabbitMQ sets on ProcMem > MemLimit, strictly greater
+		// (vm_memory_monitor.erl internal_update, v4.4.0 :412).
+		{"at set stays clear", 0, 1000, 0},
+		{"just above set trips", 0, 1001, AlarmMemory},
 		{"above set trips", 0, 5000, AlarmMemory},
 		{"in band stays set", AlarmMemory, 950, AlarmMemory},
 		{"just above clear stays set", AlarmMemory, 901, AlarmMemory},
@@ -94,7 +99,7 @@ func TestAlarmEvaluate_DiskHysteresis(t *testing.T) {
 // TestAlarmEvaluate_SampleFailurePreservesState verifies a failed sample (ok=false)
 // never flaps the current bit, critical on hosts where a reader is unavailable.
 func TestAlarmEvaluate_SampleFailurePreservesState(t *testing.T) {
-	th := &alarmThresholds{memSetBytes: 1000, memClearBytes: 900, diskFloorBytes: 1000, diskClearBytes: 1100}
+	th := &alarmThresholds{memArmed: true, memSetBytes: 1000, memClearBytes: 900, diskFloorBytes: 1000, diskClearBytes: 1100}
 
 	if got := th.evaluate(AlarmMemory, 0, false, 0, false); got != AlarmMemory {
 		t.Errorf("memory bit must persist across a failed sample: got %d", got)
@@ -108,7 +113,7 @@ func TestAlarmEvaluate_SampleFailurePreservesState(t *testing.T) {
 }
 
 func TestAlarmEvaluate_BothArmsIndependent(t *testing.T) {
-	th := &alarmThresholds{memSetBytes: 1000, memClearBytes: 900, diskFloorBytes: 500, diskClearBytes: 550}
+	th := &alarmThresholds{memArmed: true, memSetBytes: 1000, memClearBytes: 900, diskFloorBytes: 500, diskClearBytes: 550}
 	// memory over, disk fine -> memory only
 	if got := th.evaluate(0, 2000, true, 999, true); got != AlarmMemory {
 		t.Errorf("want memory-only, got %d", got)
@@ -144,30 +149,26 @@ func TestAlarmReason(t *testing.T) {
 	}
 }
 
-// --- buildAlarmThresholds dormancy ---
+// --- buildAlarmThresholds ---
 
-func TestBuildAlarmThresholds_DisabledReturnsNil(t *testing.T) {
+// vm_memory_high_watermark 0 keeps the memory alarm set (ProcMem > 0 always
+// holds in vm_memory_monitor internal_update), and disk_free_limit 0 never
+// trips (CurrentFree < 0 never holds in rabbit_disk_monitor internal_update).
+func TestBuildAlarmThresholds_ZeroWatermarkAndZeroFloor(t *testing.T) {
 	cfg := testConfig()
-	cfg.ResourceAlarms.Enabled = false
-	if got := buildAlarmThresholds(cfg); got != nil {
-		t.Errorf("buildAlarmThresholds must return nil when disabled, got %+v", got)
-	}
-}
-
-func TestBuildAlarmThresholds_ZeroThresholdsReturnsNil(t *testing.T) {
-	cfg := testConfig()
-	cfg.ResourceAlarms.Enabled = true
-	cfg.ResourceAlarms.MemoryHighWatermark = 0 // memory arm off
-	cfg.ResourceAlarms.DiskFreeLimitBytes = 0  // disk arm off
-	if got := buildAlarmThresholds(cfg); got != nil {
-		t.Errorf("buildAlarmThresholds must return nil when both arms are zero, got %+v", got)
-	}
+	cfg.ResourceAlarms.MemoryHighWatermark = 0
+	cfg.ResourceAlarms.DiskFreeLimitBytes = 0
+	th := buildAlarmThresholds(cfg)
+	require.True(t, th.memArmed)
+	require.Zero(t, th.memSetBytes)
+	require.Zero(t, th.memLimitBytes, "no runtime limit at a zero watermark")
+	require.Equal(t, AlarmMemory, th.evaluate(0, 0, false, 0, true), "set without a readable RSS")
+	require.Equal(t, AlarmMemory, th.evaluate(AlarmMemory, 1, true, 0, true), "never clears")
 }
 
 func TestBuildAlarmThresholds_DiskArmResolves(t *testing.T) {
 	cfg := testConfig()
-	cfg.ResourceAlarms.Enabled = true
-	cfg.ResourceAlarms.MemoryHighWatermark = 0 // isolate the disk arm (works on all platforms)
+	cfg.ResourceAlarms.MemoryHighWatermark = 1.0 // isolate the disk arm (works on all platforms)
 	cfg.ResourceAlarms.DiskFreeLimitBytes = 50 * 1024 * 1024
 	cfg.ResourceAlarms.Hysteresis = 0.1
 	th := buildAlarmThresholds(cfg)
@@ -183,9 +184,8 @@ func TestBuildAlarmThresholds_DiskArmResolves(t *testing.T) {
 	}
 }
 
-// TestSampleAlarmsOnce_DisarmedResourcesNeverSampled proves the dormant/zero-cost
-// contract at the sampling level: when a resource is disarmed, its sampler is
-// never invoked.
+// TestSampleAlarmsOnce_DisarmedResourcesNeverSampled: when a resource's arm is
+// zeroed, its sampler is never invoked.
 func TestSampleAlarmsOnce_DisarmedResourcesNeverSampled(t *testing.T) {
 	var memCalls, diskCalls atomic.Int64
 	s := newAlarmServer()
@@ -193,7 +193,7 @@ func TestSampleAlarmsOnce_DisarmedResourcesNeverSampled(t *testing.T) {
 		interval:       time.Second,
 		diskFloorBytes: 1000,
 		diskClearBytes: 1100,
-		// memory arm disarmed (memSetBytes == 0)
+		// memory arm disarmed (memArmed false)
 		sampleMemory:   func() (uint64, bool) { memCalls.Add(1); return 0, true },
 		sampleDiskFree: func() (uint64, bool) { diskCalls.Add(1); return 5000, true },
 	}

@@ -20,6 +20,8 @@ func journalAlarmServer(usage *journalUsage, statfsFree *uint64) *Server {
 		sampleMemory:   func() (uint64, bool) { return 0, false },
 		sampleDiskFree: func() (uint64, bool) { return 0, false },
 		sampleJournal:  usage.sample,
+		shedMemory:     func() {},
+		shedEveryTicks: 5,
 	}
 	if statfsFree != nil {
 		s.alarm.diskFloorBytes, s.alarm.diskClearBytes = 1000, 1100
@@ -102,38 +104,43 @@ type journalSubmitter struct {
 
 func (j *journalSubmitter) JournalAlarmBand() (int64, int64, int64, bool) { return j.usage.sample() }
 
-func buildClusterJournalServer(t *testing.T, enabled bool, submitter ClusterSubmitter) *Server {
+// buildClusterJournalServer builds a cluster-mode server. With quiet true the
+// memory watermark is at its maximum and the disk floor is 0, so neither of
+// those arms can trip and only the journal arm can raise an alarm.
+func buildClusterJournalServer(t *testing.T, quiet bool, submitter ClusterSubmitter) *Server {
 	t.Helper()
 	cfg := testConfig()
 	cfg.Network.Address = "127.0.0.1:0"
 	cfg.Storage.Path = t.TempDir()
-	cfg.ResourceAlarms.Enabled = enabled
+	if quiet {
+		cfg.ResourceAlarms.MemoryHighWatermark = 1.0
+		cfg.ResourceAlarms.DiskFreeLimitBytes = 0
+	}
 	s, err := NewServerBuilder().WithConfig(cfg).WithUnifiedBroker(NewClusterBroker(submitter)).Build()
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
 	return s
 }
 
-func TestJournalArmWiredInClusterModeWithAlarmsOff(t *testing.T) {
+func TestJournalArmWiredInClusterMode(t *testing.T) {
 	usage := &journalUsage{used: 950, set: 900, clear: 850}
-	s := buildClusterJournalServer(t, false, &journalSubmitter{usage: usage})
-	require.NotNil(t, s.alarm, "the journal arm is on even with resource_alarms.enabled=false")
-	require.Zero(t, s.alarm.memSetBytes)
+	s := buildClusterJournalServer(t, true, &journalSubmitter{usage: usage})
+	require.NotNil(t, s.alarm.sampleJournal)
 	require.Zero(t, s.alarm.diskFloorBytes)
 	s.sampleAlarmsOnce()
 	require.Equal(t, AlarmDisk, s.AlarmState())
 }
 
-func TestJournalArmAddsToEnabledAlarms(t *testing.T) {
+func TestJournalArmAddsToArmedAlarms(t *testing.T) {
 	usage := &journalUsage{set: 900, clear: 850}
-	s := buildClusterJournalServer(t, true, &journalSubmitter{usage: usage})
+	s := buildClusterJournalServer(t, false, &journalSubmitter{usage: usage})
 	require.NotNil(t, s.alarm.sampleJournal)
 	require.NotZero(t, s.alarm.diskFloorBytes, "statfs disk arm stays configured")
 }
 
 func TestJournalArmAbsentWithoutJournal(t *testing.T) {
-	s := buildClusterJournalServer(t, false, &localClusterMachine{})
-	require.Nil(t, s.alarm)
+	s := buildClusterJournalServer(t, true, &localClusterMachine{})
+	require.Nil(t, s.alarm.sampleJournal)
 	used, set, clear, ok := NewClusterBroker(&localClusterMachine{}).JournalAlarmBand()
 	require.False(t, ok)
 	require.Zero(t, used+set+clear)
@@ -177,7 +184,7 @@ func TestMemoryClearUnderJournalAlarmWakesParkedReader(t *testing.T) {
 	usage := &journalUsage{used: 950, set: 900, clear: 850}
 	rss := uint64(2000)
 	s := journalAlarmServer(usage, nil)
-	s.alarm.memSetBytes, s.alarm.memClearBytes = 1000, 900
+	s.alarm.memArmed, s.alarm.memSetBytes, s.alarm.memClearBytes = true, 1000, 900
 	s.alarm.sampleMemory = func() (uint64, bool) { return rss, true }
 	s.alarmParkProbe = 5 * time.Second
 	conn := &protocol.Connection{ID: "c1", AlarmWake: make(chan struct{}, 1), Done: make(chan struct{})}

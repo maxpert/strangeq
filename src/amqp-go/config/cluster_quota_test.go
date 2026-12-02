@@ -27,41 +27,31 @@ func loadQuotaYAML(t *testing.T, body string) (*AMQPConfig, error) {
 	return cfg, err
 }
 
-func TestClusterModeAlarmsDefaultOn(t *testing.T) {
-	cfg, err := loadQuotaYAML(t, quotaClusterYAML)
-	require.NoError(t, err)
-	require.True(t, cfg.ResourceAlarms.Enabled)
-	require.NoError(t, cfg.Validate())
+// RabbitMQ's resource alarms always run: rabbit_alarm starts with the node and
+// has no off switch, and its defaults are vm_memory_high_watermark 0.6 and
+// disk_free_limit 50000000 (deps/rabbit/Makefile). StrangeQ's are the same in
+// every mode, and the old resourcealarms.enabled key is an unknown key.
+func TestResourceAlarmsAlwaysOnWithRabbitMQDefaults(t *testing.T) {
+	for name, body := range map[string]string{
+		"standalone":    "server:\n  log_level: info\n",
+		"cluster":       quotaClusterYAML,
+		"cluster local": "cluster:\n  local: true\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := loadQuotaYAML(t, body)
+			require.NoError(t, err)
+			require.Equal(t, 0.6, cfg.ResourceAlarms.MemoryHighWatermark)
+			require.Equal(t, int64(50_000_000), cfg.ResourceAlarms.DiskFreeLimitBytes)
+		})
+	}
+	require.Equal(t, int64(50_000_000), DefaultConfig().ResourceAlarms.DiskFreeLimitBytes)
 
-	local, err := loadQuotaYAML(t, "cluster:\n  local: true\n")
+	path := filepath.Join(t.TempDir(), "broker.yml")
+	require.NoError(t, os.WriteFile(path, []byte("resource_alarms:\n  enabled: false\n"), 0600))
+	cfg, report, err := LoadConfig(path)
 	require.NoError(t, err)
-	require.True(t, local.ResourceAlarms.Enabled)
-}
-
-func TestClusterModeAlarmsExplicitOff(t *testing.T) {
-	cfg, err := loadQuotaYAML(t, quotaClusterYAML+"resource_alarms:\n  enabled: false\n")
-	require.NoError(t, err)
-	require.False(t, cfg.ResourceAlarms.Enabled)
-
-	cfg, err = loadQuotaYAML(t, quotaClusterYAML+"resourcealarms:\n  enabled: true\n")
-	require.NoError(t, err)
-	require.True(t, cfg.ResourceAlarms.Enabled)
-
-	t.Setenv("AMQP_RESOURCE_ALARMS_ENABLED", "false")
-	cfg, err = loadQuotaYAML(t, quotaClusterYAML)
-	require.NoError(t, err)
-	require.False(t, cfg.ResourceAlarms.Enabled, "an explicit env value also counts as set")
-}
-
-func TestStandaloneAlarmsDefaultOff(t *testing.T) {
-	cfg, err := loadQuotaYAML(t, "server:\n  log_level: info\n")
-	require.NoError(t, err)
-	require.False(t, cfg.ResourceAlarms.Enabled)
-	require.False(t, DefaultConfig().ResourceAlarms.Enabled)
-
-	cfg, err = loadQuotaYAML(t, "resource_alarms:\n  enabled: true\n")
-	require.NoError(t, err)
-	require.True(t, cfg.ResourceAlarms.Enabled)
+	require.Contains(t, report.UnknownKeys, "resourcealarms.enabled")
+	require.Equal(t, 0.6, cfg.ResourceAlarms.MemoryHighWatermark)
 }
 
 func TestJournalQuotaBoundsRejectedAtLoad(t *testing.T) {

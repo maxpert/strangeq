@@ -313,7 +313,7 @@ func (b *ServerBuilder) Build() (*Server, error) {
 	alarm := buildAlarmThresholds(b.config)
 	if clusterMode {
 		if _, _, _, ok := clusterBroker.JournalAlarmBand(); ok {
-			alarm = withJournalArm(alarm, b.config, clusterBroker.JournalAlarmBand)
+			alarm = withJournalArm(alarm, clusterBroker.JournalAlarmBand)
 		}
 	}
 

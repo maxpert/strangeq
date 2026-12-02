@@ -34,8 +34,7 @@ import (
 // the caller forces the alarm via rabbitmqctl.
 func armDiskAlarmBroker(t *testing.T) *confBroker {
 	return newConfBrokerCfg(t, func(cfg *config.AMQPConfig) {
-		cfg.ResourceAlarms.Enabled = true
-		cfg.ResourceAlarms.MemoryHighWatermark = 0 // disarm the (platform-specific) memory arm
+		cfg.ResourceAlarms.MemoryHighWatermark = 1.0 // the memory arm cannot trip
 		cfg.ResourceAlarms.DiskFreeLimitBytes = 1 << 62
 		cfg.ResourceAlarms.Hysteresis = 0.05
 		cfg.ResourceAlarms.CheckIntervalMS = 150

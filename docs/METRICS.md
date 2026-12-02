@@ -200,8 +200,8 @@ shard leadership, recent-entry cache, and queue-machine apply/delivery activity
 | `amqp_resource_alarm_trips_total` | counter | `resource` | Alarms raised (counted when the broker goes from no alarm to an alarm). `resource` is `memory` or `disk`. |
 | `amqp_auth_failures_total` | counter | `reason` | Refused authentication attempts. `reason` is one of `host_blocked`, `host_not_allowed`, `user_blocked`, `user_not_allowed`, `rate_limited`, `bad_credentials`, `unsupported_mechanism`. |
 
-The optional memory and free-disk alarms (`resourcealarms.*`) are off by default unless
-you set `resourcealarms.enabled`. The Raft journal alarm is always on. It raises as the
+The memory and free-disk alarms (`resourcealarms.*`) always run, as RabbitMQ's do, with
+RabbitMQ's defaults: 0.6 of total memory and 50,000,000 bytes of free disk. The Raft journal alarm is always on. It raises as the
 node's journal nears `cluster.journal_quota_bytes` and shows up in
 both alarm metrics as `resource="disk"`. Unlike a real disk alarm, the journal alarm
 sends `connection.blocked` to clients that support it but doesn't pause publishers.

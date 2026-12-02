@@ -118,7 +118,6 @@ engine:
   consumermaxbatchsize: 200
 
 resourcealarms:
-  enabled: true
   memoryhighwatermark: 0.4
 
 telemetry:
@@ -229,12 +228,12 @@ func TestConfig_EnvWithoutConfigFile(t *testing.T) {
 	t.Run("resource alarms section aliases", func(t *testing.T) {
 		// Both RESOURCE_ALARMS and the concatenated
 		// RESOURCEALARMS alias map onto the resourcealarms section.
-		for _, name := range []string{"AMQP_RESOURCE_ALARMS_ENABLED", "AMQP_RESOURCEALARMS_ENABLED"} {
+		for _, name := range []string{"AMQP_RESOURCE_ALARMS_CHECK_INTERVAL_MS", "AMQP_RESOURCEALARMS_CHECKINTERVALMS"} {
 			t.Run(name, func(t *testing.T) {
-				t.Setenv(name, "true")
+				t.Setenv(name, "250")
 				cfg, report, err := LoadConfig("")
 				require.NoError(t, err)
-				assert.True(t, cfg.ResourceAlarms.Enabled)
+				assert.Equal(t, int64(250), cfg.ResourceAlarms.CheckIntervalMS)
 				assert.Contains(t, report.EnvKeys, name)
 				assert.NotContains(t, report.IgnoredEnv, name)
 			})
@@ -498,4 +497,35 @@ func TestConfig_DeprecatedFeaturesPermitTransientNonexclQueues(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, cfg.DeprecatedFeatures.Permit.TransientNonexclQueues, "permit from the RabbitMQ key spelling")
 	assert.Empty(t, report.UnknownKeys)
+}
+
+// vm_memory_high_watermark.absolute and total_memory_available_override_value
+// take RabbitMQ information units (rabbit_resource_monitor_misc).
+func TestConfig_MemoryWatermarkAbsoluteAcceptsInformationUnits(t *testing.T) {
+	path := writeConfigFile(t, `resourcealarms:
+  memoryhighwatermarkabsolute: 1228MiB
+  totalmemoryavailableoverride: 2147483648
+`)
+	cfg, report, err := LoadConfig(path)
+	require.NoError(t, err)
+	require.Empty(t, report.UnknownKeys)
+	require.Equal(t, uint64(1228<<20), uint64(*cfg.ResourceAlarms.MemoryHighWatermarkAbsolute))
+	require.Equal(t, uint64(2<<30), uint64(cfg.ResourceAlarms.TotalMemoryAvailableOverride))
+
+	_, _, err = LoadConfig(writeConfigFile(t, "resourcealarms:\n  memoryhighwatermarkabsolute: 1.5G\n"))
+	require.Error(t, err, "RabbitMQ rejects a fractional size")
+
+	t.Setenv("AMQP_RESOURCE_ALARMS_MEMORY_HIGH_WATERMARK_ABSOLUTE", "2GB")
+	cfg, _, err = LoadConfig(path)
+	require.NoError(t, err)
+	require.Equal(t, uint64(2_000_000_000), uint64(*cfg.ResourceAlarms.MemoryHighWatermarkAbsolute))
+
+	// Unset and 0 differ: RabbitMQ's absolute 0 holds the memory alarm set.
+	require.Nil(t, DefaultConfig().ResourceAlarms.MemoryHighWatermarkAbsolute)
+	t.Setenv("AMQP_RESOURCE_ALARMS_MEMORY_HIGH_WATERMARK_ABSOLUTE", "0")
+	cfg, _, err = LoadConfig(path)
+	require.NoError(t, err)
+	require.NotNil(t, cfg.ResourceAlarms.MemoryHighWatermarkAbsolute)
+	require.Zero(t, *cfg.ResourceAlarms.MemoryHighWatermarkAbsolute)
+
 }

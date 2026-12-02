@@ -293,35 +293,55 @@ type ManagementAuditConfig struct {
 // clears. These fields are named distinctly from the Security.Blocked* auth
 // allow/deny lists, which are unrelated.
 //
-// When Enabled is false, or both arms resolve to a zero threshold, the alarm
-// monitor goroutine is never spawned and the broker does zero RSS/Statfs
-// sampling (the unset zero-cost contract). Thresholds default to RabbitMQ's own
-// defaults so flipping Enabled behaves like RabbitMQ out of the box.
+// The alarms always run, as RabbitMQ's do: there is no switch to turn them
+// off. Thresholds default to RabbitMQ's own defaults.
 type ResourceAlarmConfig struct {
-	// Enabled turns the resource-alarm monitor on. Default false (dormant):
-	// no monitor goroutine, no memory/disk sampling.
-	Enabled bool `json:"enabled"`
-
-	// MemoryHighWatermark is the fraction of detected total memory (cgroup limit
-	// or machine RAM) at or above which process RSS trips the memory alarm,
-	// the vm_memory_high_watermark equivalent. Default 0.4. A value <= 0
-	// disables the memory arm.
+	// MemoryHighWatermark is the fraction of total memory above which process
+	// RSS trips the memory alarm, RabbitMQ's vm_memory_high_watermark.relative.
+	// Default 0.6, RabbitMQ's default. Values above 1.0 are capped at 1.0. A
+	// value <= 0 raises the memory alarm at the first check and holds it, which
+	// blocks all publishing, as RabbitMQ documents for a watermark of 0.
+	//
+	// Total memory is TotalMemoryAvailableOverride when set, otherwise the
+	// smaller of the cgroup memory limit and machine RAM. RabbitMQ reads only
+	// machine RAM (MemTotal); StrangeQ also honours the cgroup limit so a
+	// container's broker alarms before the kernel OOM-kills it. This is a
+	// deliberate divergence and a strict superset: with no cgroup limit, or
+	// with the absolute form set, the threshold is RabbitMQ's. When total
+	// memory cannot be read, RabbitMQ assumes 1 GiB and so does StrangeQ; the
+	// Go runtime memory limit is then not tied to the alarm.
 	MemoryHighWatermark float64 `json:"memory_high_watermark"`
+
+	// MemoryHighWatermarkAbsolute is the alarm threshold as a size, RabbitMQ's
+	// vm_memory_high_watermark.absolute: a byte count or a string such as
+	// "1228MiB" or "2GB" (see InformationUnit). When set it replaces the
+	// relative form, capped at total memory when total memory is known, as
+	// RabbitMQ's interpret_limit does. Default unset; 0 raises the memory alarm
+	// at the first check and holds it, as RabbitMQ does.
+	MemoryHighWatermarkAbsolute *InformationUnit `json:"memory_high_watermark_absolute"`
+
+	// TotalMemoryAvailableOverride replaces detected total memory, RabbitMQ's
+	// total_memory_available_override_value. Default 0 (detect).
+	TotalMemoryAvailableOverride InformationUnit `json:"total_memory_available_override"`
 
 	// DiskFreeLimitBytes is the free-space floor (in bytes) on the storage disk
 	// below which the disk alarm trips, the disk_free_limit equivalent.
-	// Default 52428800 (50 MB). A value <= 0 disables the disk arm.
+	// Default 50000000, RabbitMQ's disk_free_limit default (deps/rabbit/Makefile,
+	// {disk_free_limit, 50000000}). The alarm trips when free space is below the
+	// floor (rabbit_disk_monitor: CurrentFree < Limit), so 0 never trips.
 	DiskFreeLimitBytes int64 `json:"disk_free_limit_bytes"`
 
-	// Hysteresis is the fractional margin between the set and clear thresholds
-	// used to prevent alarm flapping. The memory alarm clears when RSS falls to
-	// MemoryHighWatermark*(1-Hysteresis) of total; the disk alarm clears when
-	// free space rises to DiskFreeLimitBytes*(1+Hysteresis). Default 0.05 (5%).
+	// Hysteresis is an optional fractional margin between the set and clear
+	// thresholds. The memory alarm clears when RSS falls to
+	// threshold*(1-Hysteresis); the disk alarm clears when free space rises to
+	// DiskFreeLimitBytes*(1+Hysteresis). Default 0: RabbitMQ has no hysteresis
+	// and sets and clears on the same threshold (vm_memory_monitor
+	// internal_update).
 	Hysteresis float64 `json:"hysteresis"`
 
-	// CheckIntervalMS is the alarm monitor's sampling cadence in milliseconds,
-	// deliberately faster than the 60s system-metrics ticker so alarms react
-	// promptly. Default 2000 (2s). A value <= 0 falls back to the default.
+	// CheckIntervalMS is the alarm monitor's sampling cadence in milliseconds.
+	// Default 1000, RabbitMQ's memory check interval. A value <= 0 falls back
+	// to the default.
 	CheckIntervalMS int64 `json:"check_interval_ms"`
 }
 

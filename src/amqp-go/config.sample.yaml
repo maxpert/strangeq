@@ -213,16 +213,24 @@ engine:
 # Resource Alarms (RabbitMQ-style memory/disk pressure)
 # ============================================================================
 resourcealarms:
-  # Dormant by default: no monitor goroutine and no sampling.
-  enabled: false
-  # Fraction of total RAM that trips the memory alarm (0 disables the arm)
-  memoryhighwatermark: 0.4
-  # Free disk floor in bytes (0 disables the arm)
-  diskfreelimitbytes: 52428800
-  # Fractional margin between set and clear thresholds
-  hysteresis: 0.05
-  # Sampling cadence (milliseconds)
-  checkintervalms: 2000
+  # Always on, as in RabbitMQ; there is no enabled switch.
+  # Fraction of total memory above which RSS trips the memory alarm
+  # (RabbitMQ vm_memory_high_watermark.relative; capped at 1.0). 0 raises the
+  # alarm at once and blocks all publishing, as in RabbitMQ.
+  # Total memory is the smaller of the cgroup limit and machine RAM; RabbitMQ
+  # reads machine RAM only.
+  memoryhighwatermark: 0.6
+  # Absolute threshold, e.g. 1228MiB or 2GB (RabbitMQ
+  # vm_memory_high_watermark.absolute); replaces the fraction when set.
+  # memoryhighwatermarkabsolute: 1228MiB
+  # Replace detected total memory (RabbitMQ total_memory_available_override_value).
+  # totalmemoryavailableoverride: 4GiB
+  # Free disk floor in bytes (RabbitMQ disk_free_limit; trips below it, so 0 never trips)
+  diskfreelimitbytes: 50000000
+  # Fractional margin between set and clear thresholds (RabbitMQ has none)
+  hysteresis: 0
+  # Sampling cadence (milliseconds; RabbitMQ checks memory every 1000)
+  checkintervalms: 1000
 
 # ============================================================================
 # Telemetry (Prometheus /metrics and /health readiness)

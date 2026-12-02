@@ -30,8 +30,7 @@ func TestHealthCheck_DiskSpaceOkWithoutAlarm(t *testing.T) {
 func TestHealthCheck_DiskSpaceFailsDuringDiskAlarm(t *testing.T) {
 	e := basicEnv(t, true, func(cfg *config.AMQPConfig) {
 		cfg.Network.Address = "127.0.0.1:0"
-		cfg.ResourceAlarms.Enabled = true
-		cfg.ResourceAlarms.MemoryHighWatermark = 0
+		cfg.ResourceAlarms.MemoryHighWatermark = 1.0 // the memory arm cannot trip
 		cfg.ResourceAlarms.DiskFreeLimitBytes = 1 << 60
 	})
 	go func() { _ = e.srv.Start() }()
