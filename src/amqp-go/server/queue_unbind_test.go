@@ -5,7 +5,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/protocol"
 )
 
@@ -17,7 +16,7 @@ import (
 // a helper that checks whether a binding (queue, exchange, key) exists.
 func newUnbindTestServer(t *testing.T) (*Server, func(queue, exchange, key string) bool) {
 	t.Helper()
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Storage.Path = t.TempDir()
 
 	srv, err := NewServerBuilder().WithConfig(cfg).WithZapLogger("silent").Build()

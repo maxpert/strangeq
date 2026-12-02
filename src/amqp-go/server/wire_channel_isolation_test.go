@@ -18,7 +18,7 @@ import (
 // wrapping a real cluster broker, so tests can inject panics/errors.
 func startWirePanicBrokerServer(t *testing.T, pb *panicBroker, tweak func(*Server)) (*Server, string) {
 	t.Helper()
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Network.Address = "127.0.0.1:0"
 	cfg.Storage.Path = t.TempDir()
 	cfg.Server.LogLevel = "silent"

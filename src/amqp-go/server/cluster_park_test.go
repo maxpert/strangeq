@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/maxpert/amqp-go/broker"
-	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/protocol"
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/stretchr/testify/require"
@@ -22,7 +21,7 @@ func TestClusterPublishOnConsumingConnectionNacksInsteadOfParking(t *testing.T) 
 	_, err := b.DeclareQueue(queue, true, false, false, nil)
 	require.NoError(t, err)
 	fillShard(t, b, queue)
-	srv := &Server{Broker: b, Log: zap.NewNop(), Config: config.DefaultConfig()}
+	srv := &Server{Broker: b, Log: zap.NewNop(), Config: testConfig()}
 	conn, output := newPipeConnWithFrames(t)
 	publisher := protocol.NewChannel(1, conn)
 	conn.Channels.Store(publisher.ID, publisher)
@@ -76,7 +75,7 @@ func TestClusterParkedProducerStaysConnectedUntilShardDrains(t *testing.T) {
 		}
 	}
 
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Network.Address = "127.0.0.1:0"
 	cfg.Storage.Path = t.TempDir()
 	srv, err := NewServerBuilder().WithConfig(cfg).WithUnifiedBroker(b).Build()

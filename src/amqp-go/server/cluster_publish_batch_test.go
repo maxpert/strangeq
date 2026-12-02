@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/internal/cluster"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/protocol"
@@ -40,7 +39,7 @@ func TestClusterPublishAmbiguousBurstNacksEveryTagAndContinues(t *testing.T) {
 	}))
 	_, err := b.DeclareQueue(queue, true, false, false, nil)
 	require.NoError(t, err)
-	srv := &Server{Broker: b, Log: zap.NewNop(), Config: config.DefaultConfig()}
+	srv := &Server{Broker: b, Log: zap.NewNop(), Config: testConfig()}
 	conn, output := newPipeConnWithFrames(t)
 	ch := protocol.NewChannel(1, conn)
 	conn.Channels.Store(ch.ID, ch)
@@ -138,7 +137,7 @@ func TestClusterPublishBurstsRespectTopologyAndConfirmOrder(t *testing.T) {
 	require.NoError(t, b.DeclareExchange(exchange, "direct", true, false, false, nil))
 	require.NoError(t, b.BindQueue(queue, exchange, key, nil))
 
-	srv := &Server{Broker: b, Log: zap.NewNop(), Config: config.DefaultConfig()}
+	srv := &Server{Broker: b, Log: zap.NewNop(), Config: testConfig()}
 	conn, output := newPipeConnWithFrames(t)
 	ch := protocol.NewChannel(1, conn)
 	conn.Channels.Store(ch.ID, ch)
@@ -249,7 +248,7 @@ func TestClusterPublishBurstsRespectTopologyAndConfirmOrder(t *testing.T) {
 // park gate must re-park that same gate, or the reader keeps reading.
 func TestClusterBurstReparkKeepsReaderGated(t *testing.T) {
 	conn, _ := newPipeConnWithFrames(t)
-	srv := &Server{Log: zap.NewNop(), Config: config.DefaultConfig()}
+	srv := &Server{Log: zap.NewNop(), Config: testConfig()}
 	p := &clusterPublishBurst{server: srv, conn: conn}
 
 	p.armReaderGate()

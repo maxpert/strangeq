@@ -5,13 +5,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/protocol"
 )
 
 func newProcessCompleteMessageBenchServer(b *testing.B) *Server {
 	b.Helper()
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Storage.Path = b.TempDir()
 
 	srv, err := NewServerBuilder().WithConfig(cfg).WithZapLogger("silent").Build()

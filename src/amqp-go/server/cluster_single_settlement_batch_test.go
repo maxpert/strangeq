@@ -5,7 +5,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maxpert/amqp-go/config"
 	amqperrors "github.com/maxpert/amqp-go/errors"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/protocol"
@@ -82,7 +81,7 @@ func checkClusterSingleSettlementFrames(t *testing.T, methodID uint16, settlemen
 			}))
 			_, err := b.DeclareQueue(queue, true, false, false, nil)
 			require.NoError(t, err)
-			srv := &Server{Broker: b, Log: zap.NewNop(), Config: config.DefaultConfig()}
+			srv := &Server{Broker: b, Log: zap.NewNop(), Config: testConfig()}
 			conn, output := newPipeConnWithFrames(t)
 			ch := protocol.NewChannel(1, conn)
 			conn.Channels.Store(ch.ID, ch)

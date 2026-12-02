@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/maxpert/amqp-go/auth"
-	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/interfaces"
 	"github.com/maxpert/amqp-go/protocol"
 	"github.com/stretchr/testify/require"
@@ -81,7 +80,7 @@ func encodeConnectionOpen(t *testing.T, vhost string) []byte {
 
 func newAuthzTestServer(t *testing.T, authEnabled bool, authenticator interfaces.Authenticator) *Server {
 	t.Helper()
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Storage.Path = t.TempDir()
 	cfg.Security.AuthenticationEnabled = authEnabled
 	cfg.Security.AuthorizationEnabled = authEnabled

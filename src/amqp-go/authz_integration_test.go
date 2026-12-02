@@ -148,7 +148,7 @@ func dialAMQP(t *testing.T, url string) *amqp.Connection {
 }
 
 func TestAuthzIntegrationAdminCanDeclare(t *testing.T) {
-	port := "15680"
+	port := freePort(t)
 	startAuthzTestServer(t, port)
 
 	conn := dialAMQP(t, "amqp://admin:adminpass@localhost:"+port+"/")
@@ -173,7 +173,7 @@ func TestAuthzIntegrationAdminCanDeclare(t *testing.T) {
 }
 
 func TestAuthzIntegrationProducerCannotDeclare(t *testing.T) {
-	port := "15681"
+	port := freePort(t)
 	startAuthzTestServer(t, port)
 
 	conn := dialAMQP(t, "amqp://producer:producerpass@localhost:"+port+"/")
@@ -199,7 +199,7 @@ func TestAuthzIntegrationProducerCannotDeclare(t *testing.T) {
 }
 
 func TestAuthzIntegrationProducerCanPublish(t *testing.T) {
-	port := "15682"
+	port := freePort(t)
 	srv := startAuthzTestServer(t, port)
 
 	// First, admin declares an exchange (authz allows it)
@@ -237,7 +237,7 @@ func TestAuthzIntegrationProducerCanPublish(t *testing.T) {
 }
 
 func TestAuthzIntegrationConsumerCannotPublish(t *testing.T) {
-	port := "15683"
+	port := freePort(t)
 	startAuthzTestServer(t, port)
 
 	// Admin sets up exchange
@@ -283,7 +283,7 @@ func TestAuthzIntegrationConsumerCannotPublish(t *testing.T) {
 }
 
 func TestAuthzIntegrationConsumerCanConsume(t *testing.T) {
-	port := "15684"
+	port := freePort(t)
 	startAuthzTestServer(t, port)
 
 	// Admin sets up queue
@@ -322,7 +322,7 @@ func TestAuthzIntegrationConsumerCanConsume(t *testing.T) {
 }
 
 func TestAuthzIntegrationRestrictedUserCanAccessOwnResources(t *testing.T) {
-	port := "15685"
+	port := freePort(t)
 	startAuthzTestServer(t, port)
 
 	conn := dialAMQP(t, "amqp://restricted:restrictedpass@localhost:"+port+"/")
@@ -342,7 +342,7 @@ func TestAuthzIntegrationRestrictedUserCanAccessOwnResources(t *testing.T) {
 }
 
 func TestAuthzIntegrationRestrictedUserCannotAccessOthersResources(t *testing.T) {
-	port := "15686"
+	port := freePort(t)
 	startAuthzTestServer(t, port)
 
 	conn := dialAMQP(t, "amqp://restricted:restrictedpass@localhost:"+port+"/")
@@ -362,7 +362,7 @@ func TestAuthzIntegrationRestrictedUserCannotAccessOthersResources(t *testing.T)
 }
 
 func TestAuthzIntegrationGuestLoopbackAllowed(t *testing.T) {
-	port := "15687"
+	port := freePort(t)
 	startAuthzTestServer(t, port)
 
 	// Guest from localhost should be allowed
@@ -374,7 +374,7 @@ func TestAuthzIntegrationGuestLoopbackAllowed(t *testing.T) {
 }
 
 func TestAuthzIntegrationGuestLoopbackRefused(t *testing.T) {
-	port := "15688"
+	port := freePort(t)
 	startAuthzTestServer(t, port)
 
 	// Try to connect using a non-loopback address
@@ -412,7 +412,7 @@ func TestAuthzIntegrationGuestLoopbackRefused(t *testing.T) {
 }
 
 func TestAuthzIntegrationReservedExchangeName(t *testing.T) {
-	port := "15689"
+	port := freePort(t)
 	startAuthzTestServer(t, port)
 
 	conn := dialAMQP(t, "amqp://admin:adminpass@localhost:"+port+"/")

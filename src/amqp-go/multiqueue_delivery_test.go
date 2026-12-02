@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,7 +23,7 @@ import (
 // Multi-queue delivery liveness and the invariants that per-queue dense
 // sequencing must keep.
 //
-// The failure mode (reproduced by TestConcurrentMultiQueueDelivery): internal
+// The failure mode (reproduced by TestConcurrentMultiQueueDelivery*): internal
 // delivery tags are minted from one broker-global counter, but every queue's
 // dispatch plane assumes its own tag space is dense. Claim walks tail one
 // integer at a time up to head. With two or more queues publishing concurrently
@@ -53,37 +51,6 @@ import (
 // identities continue to make progress, and fails only after inactivity.
 // ============================================================================
 
-var mqPortCounter atomic.Int64
-
-// mqPortBase is the first port this file's embedded brokers bind. It is
-// overridable because mqPortCounter is per-process: two concurrent copies of
-// this test binary (for example a flake-soak runner) both start at the same
-// base and bind the same ports, so the second copy fails on bind and the harness
-// manufactures failures that look like the flake it was launched to measure.
-// Each concurrent worker must therefore set STRANGEQ_MULTIQUEUE_PORT_BASE to a block
-// of its own, wide enough for every server the run creates.
-//
-// Read once at init rather than per call, so a soak cannot change ports
-// mid-process. Mirrors STRANGEQ_FLIP_QUEUES in
-// broker/frontier_flip_strand_test.go, same shape, same reason: a stress knob
-// the committed default does not pay for.
-var mqPortBase = func() int {
-	if s := os.Getenv("STRANGEQ_MULTIQUEUE_PORT_BASE"); s != "" {
-		if n, err := strconv.Atoi(s); err == nil && n > 1024 && n < 60000 {
-			return n
-		}
-	}
-	return 19200
-}()
-
-// mqNextPort hands out a listen port distinct from every other embedded
-// broker this process has created. It is the single place the base appears,
-// there were six copies of the literal, which is the sibling-constant shape that
-// makes a knob like the one above look applied when it is not.
-func mqNextPort() int {
-	return mqPortBase + int(mqPortCounter.Add(1))
-}
-
 // brokerStartupPolls, together with brokerStartupPollInterval, bounds how
 // long every embedded-broker helper in this package waits for the listener
 // to come up (6000 polls x 10ms, 60s). This is a listener-readiness poll
@@ -109,8 +76,7 @@ const (
 // dir is persistent across a Stop/restart so durable recovery can be exercised.
 func mqServer(t *testing.T, dir string) (*server.Server, string) {
 	t.Helper()
-	port := mqNextPort()
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	addr := freeAddr(t)
 	cfg := config.DefaultConfig()
 	cfg.Network.Address = addr
 	cfg.Storage.Path = dir
@@ -159,7 +125,7 @@ type mqLoadResult struct {
 	publishedAtWindow int64
 }
 
-// TestConcurrentMultiQueueDelivery is the original repro.
+// TestConcurrentMultiQueueDelivery* is the original repro.
 //
 // Spec basis: AMQP 0-9-1 §1.1 (a queue delivers to its consumers) and §2.1.1 (the
 // broker is a shared service across queues). A queue's delivery liveness must not
@@ -197,20 +163,18 @@ type mqLoadResult struct {
 // shape (one durable queue populating the WAL, one transient queue beside it) is
 // the realistic transient failure and is deployed everywhere; all-transient is
 // carried as a guard that must stay healthy.
-func TestConcurrentMultiQueueDelivery(t *testing.T) {
-	shapes := []struct {
-		name    string
-		durable []bool // per queue
-	}{
-		{"durable", []bool{true, true}},
-		{"mixed", []bool{true, false}},
-		{"transient", []bool{false, false}},
-	}
-	for _, sh := range shapes {
-		t.Run(sh.name, func(t *testing.T) {
-			mqRunConcurrentMultiQueue(t, sh.name, sh.durable)
-		})
-	}
+//
+// Each shape is its own top-level test so sqtest's shards run them in parallel.
+func TestConcurrentMultiQueueDeliveryDurable(t *testing.T) {
+	mqRunConcurrentMultiQueue(t, "durable", []bool{true, true})
+}
+
+func TestConcurrentMultiQueueDeliveryMixed(t *testing.T) {
+	mqRunConcurrentMultiQueue(t, "mixed", []bool{true, false})
+}
+
+func TestConcurrentMultiQueueDeliveryTransient(t *testing.T) {
+	mqRunConcurrentMultiQueue(t, "transient", []bool{false, false})
 }
 
 // Load shape. The liveness assertion thresholds live in
@@ -827,6 +791,11 @@ func max64(a, b int64) int64 {
 // in the protocol makes one queue's first delivery a function of unrelated
 // traffic the broker handled earlier.
 func TestLateDeclaredQueueDeliversPromptly(t *testing.T) {
+	if testing.Short() {
+		// The absent-tag crawl it guards costs time per warm-up tag, so the
+		// warm-up cannot shrink without losing the regime.
+		t.Skip("soak: mints 400,000 warm-up tags before the late declare")
+	}
 	const (
 		warmupTags   = 400000 // global tags minted on an unrelated queue first
 		firstMsgWait = 10 * time.Second
@@ -1358,8 +1327,7 @@ func TestSparseMultiQueueRecovery(t *testing.T) {
 // server is built (used to force fast checkpoint/compaction cycles).
 func mqServerWithConfig(t *testing.T, dir string, tweak func(*config.AMQPConfig)) (*server.Server, string) {
 	t.Helper()
-	port := mqNextPort()
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	addr := freeAddr(t)
 	cfg := config.DefaultConfig()
 	cfg.Network.Address = addr
 	cfg.Storage.Path = dir
@@ -2365,7 +2333,7 @@ func TestOrdinalAllocatorHighWaterSurvivesRestart(t *testing.T) {
 }
 
 // TestMultiQueueWithConfirmsDelivers covers the blind spot of
-// TestConcurrentMultiQueueDelivery, which publishes without publisher confirms.
+// TestConcurrentMultiQueueDelivery*, which publishes without publisher confirms.
 // The real benchmark workload is durable publishes with confirms and a bounded
 // outstanding window, and under that shape a starving broker leaves one queue
 // receiving essentially nothing while its neighbour runs at full speed.

@@ -267,6 +267,13 @@ func TestMQTTWebSocketAndHTTPDataPlaneEndToEnd(t *testing.T) {
 	mqttHTTPAddr := mqttHTTPSrv.Addr().String()
 	mqttHTTPBase := "http://" + mqttHTTPAddr
 	httpClient := &http.Client{Timeout: 5 * time.Second}
+	// Step 9 asserts that Shutdown ends an open SSE stream promptly. net/http's
+	// Server.Shutdown counts a connection that has not sent a request as active
+	// until it is 5 s old, and a pooled client can leave one behind (it dials
+	// while the previous connection is still on its way back to the pool). So
+	// the data-plane port is reached without keep-alive: every connection
+	// carries exactly one request, and Shutdown waits only on the SSE stream.
+	dataPlaneClient := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
 
 	doAdminReq := func(method, path string, body any) *http.Response {
 		t.Helper()
@@ -312,7 +319,7 @@ func TestMQTTWebSocketAndHTTPDataPlaneEndToEnd(t *testing.T) {
 
 	// 2. Assert control-plane isolation on the MQTT WS/HTTP data-plane port.
 	for _, adminPath := range []string{"/api/overview", "/api/strangeq/auth/users"} {
-		resp, err := httpClient.Get(mqttHTTPBase + adminPath)
+		resp, err := dataPlaneClient.Get(mqttHTTPBase + adminPath)
 		if err != nil {
 			t.Fatalf("GET %s on MQTT HTTP port: %v", adminPath, err)
 		}
@@ -377,7 +384,7 @@ func TestMQTTWebSocketAndHTTPDataPlaneEndToEnd(t *testing.T) {
 		t.Fatalf("NewRequest SSE: %v", err)
 	}
 	sseReq.SetBasicAuth("iot-sensor", "iot-sensor-secret")
-	sseClient := &http.Client{}
+	sseClient := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
 	sseResp, err := sseClient.Do(sseReq)
 	if err != nil {
 		t.Fatalf("SSE GET /subscribe: %v", err)
@@ -486,7 +493,7 @@ func TestMQTTWebSocketAndHTTPDataPlaneEndToEnd(t *testing.T) {
 		if body != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
-		resp, err := httpClient.Do(req)
+		resp, err := dataPlaneClient.Do(req)
 		if err != nil {
 			t.Fatalf("data-plane HTTP %s %s: %v", method, path, err)
 		}

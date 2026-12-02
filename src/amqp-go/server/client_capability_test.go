@@ -4,7 +4,6 @@ import (
 	"net"
 	"testing"
 
-	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/protocol"
 	"go.uber.org/zap"
 )
@@ -14,7 +13,7 @@ import (
 // connection.start-ok land on protocol.Connection so emission can later be
 // gated on the client's connection.blocked opt-in.
 func TestHandleConnectionStartOK_StoresClientCapabilities(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Security.AuthenticationEnabled = false
 
 	_, serverConn := net.Pipe()
@@ -62,7 +61,7 @@ func TestHandleConnectionStartOK_StoresClientCapabilities(t *testing.T) {
 // the connection.blocked capability is not treated as opted-in; the resource alarm must
 // never emit blocked frames to it.
 func TestHandleConnectionStartOK_NoBlockedCapability(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Security.AuthenticationEnabled = false
 
 	_, serverConn := net.Pipe()
@@ -100,7 +99,7 @@ func TestHandleConnectionStartOK_NoBlockedCapability(t *testing.T) {
 // TestServerAdvertisesConnectionBlocked verifies the broker now advertises the
 // connection.blocked capability in connection.start (flipped false -> true).
 func TestServerAdvertisesConnectionBlocked(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 
 	clientConn, serverConn := net.Pipe()
 	defer clientConn.Close()

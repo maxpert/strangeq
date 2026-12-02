@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/internal/cluster"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/protocol"
@@ -96,7 +95,7 @@ func newDedupRig(t *testing.T, confirm bool) *dedupRig {
 func (r *dedupRig) attach(sub ClusterSubmitter, confirm bool) {
 	r.sub = sub
 	r.b = NewClusterBroker(sub)
-	r.srv = &Server{Broker: r.b, Log: zap.NewNop(), Config: config.DefaultConfig()}
+	r.srv = &Server{Broker: r.b, Log: zap.NewNop(), Config: testConfig()}
 	r.conn, r.output = newPipeConnWithFrames(r.t)
 	r.ch = protocol.NewChannel(1, r.conn)
 	r.conn.Channels.Store(r.ch.ID, r.ch)

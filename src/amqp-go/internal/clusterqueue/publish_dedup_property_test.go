@@ -1122,12 +1122,22 @@ func runPublishDedupProperty(t *testing.T, seed uint64, steps int, floodLevel in
 }
 
 func TestPublishDedupProperty(t *testing.T) {
-	seeds, steps := 96, 500
-	if testing.Short() {
-		seeds, steps = 32, 500
+	seeds := make([]uint64, 96)
+	for i := range seeds {
+		seeds[i] = uint64(i + 1)
 	}
+	if testing.Short() {
+		// A run is a function of its seed. These three reach every stat that
+		// requireAllNonzero checks, and are the cheapest such cover under -race:
+		// 53 is one of the five of 96 seeds whose cap probe finds an open
+		// sequence (probeOpen), 45 reaches the enqueuer cap with a fence
+		// unresolved, 25 leaves a fence unresolved, and 25, 53 and 45 flood
+		// at levels 0, 1 and 2.
+		seeds = []uint64{25, 45, 53}
+	}
+	const steps = 500
 	var st dedupPropStats
-	for seed := uint64(1); seed <= uint64(seeds); seed++ {
+	for _, seed := range seeds {
 		t.Run(fmt.Sprintf("seed%d", seed), func(t *testing.T) {
 			floodLevel := -1
 			if seed%4 == 1 {

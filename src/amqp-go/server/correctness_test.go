@@ -5,7 +5,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/protocol"
 	"go.uber.org/zap"
 )
@@ -36,7 +35,7 @@ func TestSendBasicDeliverHoldsWriteMutex(t *testing.T) {
 
 	srv := &Server{
 		Log:              logger,
-		Config:           config.DefaultConfig(),
+		Config:           testConfig(),
 		MetricsCollector: &NoOpMetricsCollector{},
 	}
 
@@ -78,7 +77,7 @@ func TestConsumerDeliveryLoopDoneChannel(t *testing.T) {
 
 	srv := &Server{
 		Log:              logger,
-		Config:           config.DefaultConfig(),
+		Config:           testConfig(),
 		MetricsCollector: &NoOpMetricsCollector{},
 	}
 

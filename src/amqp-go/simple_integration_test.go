@@ -12,11 +12,12 @@ import (
 // TestSimpleQueueOperations tests basic queue operations with different payload sizes and content types
 func TestSimpleQueueOperations(t *testing.T) {
 	// Start a server in a goroutine
-	srv := newIsolatedTestServer(t, isolatedTestConfig(t, ":5673"))
+	addr := freeAddr(t)
+	srv := newIsolatedTestServer(t, isolatedTestConfig(t, addr))
 	waitForListening(t, srv)
 
 	// Connect using the standard AMQP client
-	conn, err := amqp.Dial("amqp://guest:guest@localhost:5673//")
+	conn, err := amqp.Dial("amqp://guest:guest@" + addr + "//")
 	require.NoError(t, err, "Should connect to server")
 	defer conn.Close()
 

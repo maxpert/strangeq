@@ -16,7 +16,6 @@ func TestReliableDeadLetter_AMQPRestartBeforeBinding(t *testing.T) {
 	start := func() (*Server, *amqp.Connection) {
 		srv, addr := startWireServer(t, func(cfg *config.AMQPConfig) {
 			cfg.Storage.Path = dataDir
-			cfg.Cluster.Shards = 1
 		}, nil)
 		conn, err := amqp.Dial("amqp://guest:guest@" + addr + "/")
 		require.NoError(t, err)

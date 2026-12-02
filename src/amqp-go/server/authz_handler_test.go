@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/maxpert/amqp-go/auth"
-	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/interfaces"
 	"github.com/maxpert/amqp-go/protocol"
 )
@@ -46,7 +45,7 @@ type serializer interface {
 
 func newB4Server(t *testing.T, authEnabled bool, users []auth.UserEntry) *Server {
 	t.Helper()
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Storage.Path = t.TempDir()
 	cfg.Security.AuthenticationEnabled = authEnabled
 	cfg.Security.AuthorizationEnabled = authEnabled

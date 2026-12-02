@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -40,8 +39,6 @@ import (
 // global-msgID scheme violates once the global counter is advanced.
 // ============================================================================
 
-var deliveryTagPortCounter atomic.Int64
-
 // ackDrain is the settle time allowed for the asynchronous ack processor
 // (conn.AckQueue / ackProcessor) to drain a just-sent ack before the client
 // closes the channel. Without it, channel teardown (UnregisterConsumer ->
@@ -51,8 +48,7 @@ const ackDrain = 750 * time.Millisecond
 
 func deliveryTagServer(t *testing.T) (string, func()) {
 	t.Helper()
-	port := 18500 + int(deliveryTagPortCounter.Add(1))
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	addr := freeAddr(t)
 	cfg := config.DefaultConfig()
 	cfg.Network.Address = addr
 	cfg.Storage.Path = t.TempDir()

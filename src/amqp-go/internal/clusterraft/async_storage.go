@@ -97,10 +97,15 @@ func (g *Group) flush(syncWrites bool) error {
 }
 
 func (g *Group) overlapsLocalApply() bool {
+	return g.cfg.DeferJournalCommit && !g.store.node.writer.durability.processAllowed() && g.soleVoter()
+}
+
+// soleVoter reports whether this replica is the whole applied configuration:
+// the only voter, with no joint half, learner or pending learner.
+func (g *Group) soleVoter() bool {
 	conf := g.conf
 	voters := conf.GetVoters()
-	return g.cfg.DeferJournalCommit && !g.store.node.writer.durability.processAllowed() &&
-		len(voters) == 1 && voters[0] == g.cfg.ID &&
+	return len(voters) == 1 && voters[0] == g.cfg.ID &&
 		len(conf.GetVotersOutgoing()) == 0 && len(conf.GetLearners()) == 0 &&
 		len(conf.GetLearnersNext()) == 0 && !conf.GetAutoLeave()
 }

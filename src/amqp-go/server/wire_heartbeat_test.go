@@ -54,7 +54,7 @@ func TestWire_HeartbeatZero_ConnectionSurvives(t *testing.T) {
 // TestWire_HeartbeatSubSecond_RoundsUp checks that HeartbeatIntervalMS converts to whole seconds,
 // rounding UP so a positive sub-second setting never becomes 0 (disabled).
 func TestWire_HeartbeatSubSecond_RoundsUp(t *testing.T) {
-	srv := &Server{Log: zap.NewNop(), Config: config.DefaultConfig()}
+	srv := &Server{Log: zap.NewNop(), Config: testConfig()}
 	cases := []struct {
 		ms   int64
 		want uint16

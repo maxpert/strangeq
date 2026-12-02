@@ -193,17 +193,25 @@ func TestObserveLivePeersDrainStateAndUnreachableTimeout(t *testing.T) {
 
 	node1 := openSingle(1, addr1)
 	node2 := openSingle(2, addr2)
+	// Drain node2 as ActionDrainForUpgrade does: commit DrainNode, then set the
+	// local state. A view install that does not mark the node draining resets
+	// the local state, so the committed mark is what keeps it.
+	_, err = node2.catalogWriteChecked(t.Context(), catalogCommand{DrainNode: 2})
+	require.NoError(t, err)
 	node2.SetDrainState(DrainStateDraining)
 
-	// Install a 3-peer view on node1 containing itself, live peer 2 (draining),
-	// and blackholed peer 3.
-	v := node1.view()
-	v.Nodes = []Peer{
-		{ID: 1, Address: addr1},
-		{ID: 2, Address: addr2},
-		{ID: 3, Address: addr3},
+	// Enroll live peer 2 (draining) and blackholed peer 3 in node1's catalog
+	// the way a joining node does: a committed Join. node1's view is then its
+	// committed catalog, which a leader's later catalog writes (reconcile
+	// reports) only extend. Peer 2 stays its own cluster: it has no route to
+	// node1 and refuses node1's Raft traffic, so only its live status is seen.
+	for i, peer := range []Peer{{ID: 2, Address: addr2}, {ID: 3, Address: addr3}} {
+		nonce := fmt.Sprintf("%032x", i+1)
+		_, err := node1.catalogWriteChecked(t.Context(), catalogCommand{Join: &peer, Nonce: nonce})
+		require.NoError(t, err)
 	}
-	node1.current.Store(&v)
+	require.Equal(t, []Peer{{ID: 1, Address: addr1}, {ID: 2, Address: addr2}, {ID: 3, Address: addr3}},
+		node1.catalog.view().Nodes, "the observed membership must be node1's committed catalog")
 
 	start := time.Now()
 	status, err := node1.Observe(t.Context())

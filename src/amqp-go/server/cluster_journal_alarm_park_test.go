@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/maxpert/amqp-go/broker"
-	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/protocol"
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/stretchr/testify/require"
@@ -41,7 +40,7 @@ func TestClusterJournalAlarmKeepsParkedProducerConnected(t *testing.T) {
 		}
 	}
 
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Network.Address = "127.0.0.1:0"
 	cfg.Storage.Path = t.TempDir()
 	cfg.ResourceAlarms.CheckIntervalMS = 50

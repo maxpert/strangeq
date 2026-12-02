@@ -51,11 +51,11 @@ build-all: ## Build for all platforms
 
 test: ## Run tests
 	@echo "Running tests..."
-	cd $(SRC_DIR) && $(GOTEST) -v -race -coverprofile=coverage.out ./...
+	cd $(SRC_DIR) && $(GOTEST) -v -race -short -count=1 -timeout 10m -coverprofile=coverage.out ./...
 
 test-coverage: ## Run tests with coverage report
 	@echo "Running tests with coverage..."
-	cd $(SRC_DIR) && $(GOTEST) -v -race -coverprofile=coverage.out -covermode=atomic ./...
+	cd $(SRC_DIR) && $(GOTEST) -v -race -short -count=1 -timeout 10m -coverprofile=coverage.out -covermode=atomic ./...
 	cd $(SRC_DIR) && $(GOCMD) tool cover -html=coverage.out -o coverage.html
 	@echo "Coverage report: $(SRC_DIR)/coverage.html"
 

@@ -201,7 +201,7 @@ func TestClusterGetChannelCloseRequeuesOnlyItsOwnDelivery(t *testing.T) {
 }
 
 func TestClusterConnectionRefusesUnsupportedVHost(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Network.Address = "127.0.0.1:0"
 	cfg.Storage.Path = t.TempDir()
 	server, err := NewServerBuilder().WithConfig(cfg).WithUnifiedBroker(NewClusterBroker(&localClusterMachine{})).Build()
@@ -293,7 +293,7 @@ func TestClusterSessionRetriesCommittedOpenAndClaim(t *testing.T) {
 }
 
 func TestClusterBuilderRejectsStandaloneFallback(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Storage.Path = t.TempDir()
 	cfg.Cluster = config.ClusterConfig{
 		ID: "embedded-guard", NodeID: 1, PeerAddress: "127.0.0.1:7662",
@@ -455,7 +455,7 @@ func TestClusterSettlementStaysInFrameOrder(t *testing.T) {
 	ch.TrackDelivery(1, tag, "", true)
 	t.Cleanup(func() { b.RequeueGetDeliveries(conn.ID) })
 
-	srv := &Server{Broker: b, Log: zap.NewNop(), Config: config.DefaultConfig()}
+	srv := &Server{Broker: b, Log: zap.NewNop(), Config: testConfig()}
 	readerDone := make(chan struct{})
 	go srv.readFrames(srv.runtimeFor(conn), readerDone)
 	t.Cleanup(func() {

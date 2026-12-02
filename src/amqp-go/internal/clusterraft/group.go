@@ -276,6 +276,18 @@ func (n *journalGroupNode) openValidatedGroup(config Config) (_ *Group, err erro
 	if err := g.flush(true); err != nil {
 		return nil, err
 	}
+	// No peer can outvote a sole voter, so a group that runs its own election
+	// clock leads now instead of waiting out a randomized election timeout of
+	// one to two seconds. Without a clock (TickInterval < 0) its driver
+	// decides when to campaign.
+	if config.TickInterval > 0 && g.soleVoter() {
+		if err := g.node.Campaign(); err != nil {
+			return nil, err
+		}
+		if err := g.flush(true); err != nil {
+			return nil, err
+		}
+	}
 	if err := g.stopped(); err != nil {
 		return nil, err
 	}

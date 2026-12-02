@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/protocol"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -51,7 +50,7 @@ func (rr *recordingReader) received(sub string) bool {
 // TestDirtyFlagGatesRediscovery checks that the delivery loop skips
 // consumer discovery when ConsumersDirty is false, and re-scans when true.
 func TestDirtyFlagGatesRediscovery(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Engine.ConsumerSelectTimeoutMS = 10000
 
 	clientConn, serverConn := net.Pipe()
@@ -220,7 +219,7 @@ func TestCancelConsumerSetsDirtyFlag(t *testing.T) {
 // TestTimeoutFallbackSelfHeals checks that the periodic timeout fallback
 // re-discovers consumers even when the dirty flag was never set.
 func TestTimeoutFallbackSelfHeals(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Engine.ConsumerSelectTimeoutMS = 5
 
 	clientConn, serverConn := net.Pipe()
@@ -311,7 +310,7 @@ func TestNoAllocationsInSteadyState(t *testing.T) {
 	conn := protocol.NewConnection(serverConn)
 	srv := &Server{
 		Log:              zap.NewNop(),
-		Config:           config.DefaultConfig(),
+		Config:           testConfig(),
 		MetricsCollector: &NoOpMetricsCollector{},
 	}
 

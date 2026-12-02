@@ -10,7 +10,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/internal/cluster"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/internal/clusterraft"
@@ -70,7 +69,7 @@ func TestBorrowedBodySynchronousWriterAndUnsentExtraRelease(t *testing.T) {
 			defer client.Close()
 			defer socket.Close()
 			conn := protocol.NewConnection(socket)
-			srv := &Server{Log: zap.NewNop(), Config: config.DefaultConfig()}
+			srv := &Server{Log: zap.NewNop(), Config: testConfig()}
 			lease := &countedBorrowedLease{}
 			body := bytes.Repeat([]byte("borrowed-write-body"), 4096)
 			delivery := &protocol.Delivery{Message: &protocol.Message{Body: body}, DeliveryTag: 1, ConsumerID: "reader"}
@@ -231,7 +230,7 @@ func TestBorrowedAssignmentNormalLocalDeliveryAndConnectionClose(t *testing.T) {
 			consumer := &protocol.Consumer{ID: "borrowed-consumer", Tag: "borrowed", Queue: queue, Channel: channel, PrefetchCount: uint16(count), Messages: make(chan *protocol.Delivery, 100), Cancel: make(chan struct{})}
 			channel.Consumers[consumer.Tag] = consumer
 			conn.Channels.Store(uint16(1), channel)
-			srv := &Server{Broker: b, Log: zap.NewNop(), Config: config.DefaultConfig()}
+			srv := &Server{Broker: b, Log: zap.NewNop(), Config: testConfig()}
 			if !fail {
 				_, _ = newRecordingReader(client)
 			}

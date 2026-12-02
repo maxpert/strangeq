@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/protocol"
 	"github.com/stretchr/testify/require"
@@ -233,7 +232,7 @@ func TestClusterDepthGateForgottenQueueOpens(t *testing.T) {
 
 func TestArmClusterDepthGateSkipsConsumingAndGatedConnections(t *testing.T) {
 	b := NewClusterBroker(&localClusterMachine{})
-	srv := &Server{Broker: b, Log: zap.NewNop(), Config: config.DefaultConfig()}
+	srv := &Server{Broker: b, Log: zap.NewNop(), Config: testConfig()}
 
 	producer, _ := newPipeConnWithFrames(t)
 	srv.armClusterDepthGate(producer, b, "q")
@@ -275,7 +274,7 @@ func depthFixture(t *testing.T, queue string, consumers bool) (*ClusterBroker, *
 		require.NoError(t, err)
 		require.NoError(t, response.Err())
 	}
-	return b, &Server{Broker: b, Log: zap.NewNop(), Config: config.DefaultConfig()}
+	return b, &Server{Broker: b, Log: zap.NewNop(), Config: testConfig()}
 }
 
 func publishBurst(t *testing.T, srv *Server, b *ClusterBroker, conn *protocol.Connection, channel uint16, queue string, count int, body string) {

@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,12 +25,9 @@ import (
 // with confirms in flight.
 // ============================================================================
 
-var confirmPortCounter atomic.Int64
-
 func confirmServer(t *testing.T) string {
 	t.Helper()
-	port := 18700 + int(confirmPortCounter.Add(1))
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	addr := freeAddr(t)
 	cfg := config.DefaultConfig()
 	cfg.Network.Address = addr
 	cfg.Storage.Path = t.TempDir()

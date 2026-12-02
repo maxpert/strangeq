@@ -4,7 +4,6 @@ import (
 	"context"
 	"testing"
 
-	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/protocol"
 	"github.com/stretchr/testify/require"
@@ -34,7 +33,7 @@ func TestClusterBurstRoutesThroughExchangeToExchangeBinding(t *testing.T) {
 	require.NoError(t, b.BindExchange(dst, src, key, nil))
 	require.NoError(t, b.BindQueue(q, dst, key, nil))
 
-	srv := &Server{Broker: b, Log: zap.NewNop(), Config: config.DefaultConfig()}
+	srv := &Server{Broker: b, Log: zap.NewNop(), Config: testConfig()}
 	conn, output := newPipeConnWithFrames(t)
 	ch := protocol.NewChannel(1, conn)
 	conn.Channels.Store(ch.ID, ch)
@@ -92,7 +91,7 @@ func TestClusterBurstFallsBackToAlternateExchange(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, b.BindQueue(q, ae, "", nil))
 
-	srv := &Server{Broker: b, Log: zap.NewNop(), Config: config.DefaultConfig()}
+	srv := &Server{Broker: b, Log: zap.NewNop(), Config: testConfig()}
 	conn, output := newPipeConnWithFrames(t)
 	ch := protocol.NewChannel(1, conn)
 	conn.Channels.Store(ch.ID, ch)
@@ -147,7 +146,7 @@ func TestClusterBurstE2EToHeadersExchangeFallsBackToPerMessageRouting(t *testing
 	require.NoError(t, b.BindQueue(qRed, hdr, "", map[string]interface{}{"x-match": "all", "color": "red"}))
 	require.NoError(t, b.BindQueue(qBlue, hdr, "", map[string]interface{}{"x-match": "all", "color": "blue"}))
 
-	srv := &Server{Broker: b, Log: zap.NewNop(), Config: config.DefaultConfig()}
+	srv := &Server{Broker: b, Log: zap.NewNop(), Config: testConfig()}
 	conn, output := newPipeConnWithFrames(t)
 	ch := protocol.NewChannel(1, conn)
 	conn.Channels.Store(ch.ID, ch)
@@ -215,7 +214,7 @@ func TestClusterBurstRejectPublishMaxLengthCommitsPrefixAndNacksOverflow(t *test
 	require.NoError(t, err)
 
 	spy := &wireSpy{}
-	srv := &Server{Broker: b, Log: zap.NewNop(), Config: config.DefaultConfig(), MetricsCollector: spy}
+	srv := &Server{Broker: b, Log: zap.NewNop(), Config: testConfig(), MetricsCollector: spy}
 	conn, output := newPipeConnWithFrames(t)
 	ch := protocol.NewChannel(1, conn)
 	conn.Channels.Store(ch.ID, ch)
@@ -287,7 +286,7 @@ func TestClusterBurstRejectPublishZeroPrefixNacksAllWithoutClosing(t *testing.T)
 	require.NoError(t, err)
 	require.NoError(t, b.PublishMessage("", bounded, &protocol.Message{Body: []byte("occupy"), DeliveryMode: 2}))
 
-	srv := &Server{Broker: b, Log: zap.NewNop(), Config: config.DefaultConfig()}
+	srv := &Server{Broker: b, Log: zap.NewNop(), Config: testConfig()}
 	conn, output := newPipeConnWithFrames(t)
 	ch := protocol.NewChannel(1, conn)
 	conn.Channels.Store(ch.ID, ch)

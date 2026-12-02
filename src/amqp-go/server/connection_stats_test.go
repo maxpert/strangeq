@@ -5,7 +5,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/protocol"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -78,7 +77,7 @@ func TestGetStats_ReportsCounters(t *testing.T) {
 }
 
 func TestLifecycleManager_NoDoubleMetricsCollection(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Storage.Path = t.TempDir()
 	cfg.Network.Address = "127.0.0.1:0"
 

@@ -10,7 +10,7 @@ import (
 // The multi-queue liveness predicate: this is the liveness gate.
 // ----------------------------------------------------------------------------
 //
-// TestConcurrentMultiQueueDelivery and TestMultiQueueWithConfirmsDelivers
+// TestConcurrentMultiQueueDelivery* and TestMultiQueueWithConfirmsDelivers
 // both assert through mqCheckLiveness. It is the assertion that proves
 // multi-queue delivery starvation is dead.
 //

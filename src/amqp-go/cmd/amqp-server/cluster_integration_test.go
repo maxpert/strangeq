@@ -22,6 +22,9 @@ import (
 )
 
 func TestClusterAMQPScaleOneToSevenAndRestart(t *testing.T) {
+	if testing.Short() {
+		t.Skip("soak: grows one broker to seven and restarts them all")
+	}
 	const brokers = 7
 	nodes := newTestCluster(t, brokers, 1, 3)
 	_, err := openCluster(nodes[0].config, true)

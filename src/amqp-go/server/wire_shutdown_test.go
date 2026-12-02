@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/protocol"
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/stretchr/testify/assert"
@@ -57,7 +56,7 @@ func TestWire_Shutdown_ClientSees320(t *testing.T) {
 // storage, and a server rebuilt on the same path recovers the durable message.
 func TestWire_Shutdown_ClosesOwnedStorageAndRecovers(t *testing.T) {
 	dir := t.TempDir()
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Network.Address = "127.0.0.1:0"
 	cfg.Storage.Path = dir
 	cfg.Server.LogLevel = "silent"
@@ -96,7 +95,7 @@ func TestWire_Shutdown_ClosesOwnedStorageAndRecovers(t *testing.T) {
 	}
 
 	// Rebuild on the same path: recovery returns the durable message.
-	cfg2 := config.DefaultConfig()
+	cfg2 := testConfig()
 	cfg2.Network.Address = "127.0.0.1:0"
 	cfg2.Storage.Path = dir
 	cfg2.Server.LogLevel = "silent"
@@ -305,7 +304,7 @@ func TestWire_Stop_RemainsListenerOnly(t *testing.T) {
 
 // TestWire_Health_Lifecycle checks that Ready()/Health() track the lifecycle.
 func TestWire_Health_Lifecycle(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Network.Address = "127.0.0.1:0"
 	cfg.Storage.Path = t.TempDir()
 	cfg.Server.LogLevel = "silent"

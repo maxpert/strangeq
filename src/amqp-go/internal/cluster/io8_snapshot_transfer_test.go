@@ -16,6 +16,9 @@ import (
 // restarted follower replays its own log, so they are checked on the leader; the split count is
 // what shows the install restored headed messages.
 func TestIO8DictSnapshotTransfer(t *testing.T) {
+	if testing.Short() {
+		t.Skip("soak: transfers a 9 MiB snapshot between three nodes")
+	}
 	const perBatch, acked = 64, 100
 	// 64 KiB per batch: 140 batches are 8.75 MiB, past the 8 MiB that makes three 4 MiB packs.
 	const batches = 140

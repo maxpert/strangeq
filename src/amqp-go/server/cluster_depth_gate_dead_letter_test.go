@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/protocol"
 	"github.com/stretchr/testify/require"
@@ -174,7 +173,7 @@ func newDepthDeadLetterFixture(t *testing.T, queue string) *depthDeadLetterFixtu
 	state := &localClusterMachine{}
 	b := NewClusterBroker(state)
 	f := &depthDeadLetterFixture{t: t, b: b, state: state, queue: queue,
-		srv: &Server{Broker: b, Log: zap.NewNop(), Config: config.DefaultConfig()}}
+		srv: &Server{Broker: b, Log: zap.NewNop(), Config: testConfig()}}
 	declared := f.submit(clusterqueue.QueueCommand{Kind: clusterqueue.DeclareQueue, Queue: queue,
 		QueueSpec: clusterqueue.QueueSpec{Durable: true, DeadLetter: &clusterqueue.DeadLetterPolicy{Exchange: "dlx"}}})
 	f.incarnation = declared.Queue.Incarnation

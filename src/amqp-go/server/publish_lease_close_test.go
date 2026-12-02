@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/protocol"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -57,7 +56,7 @@ func (w *wedgingBroker) PublishMessageAsyncConfirm(exchangeName, routingKey stri
 // queued, a header's lease wait is cancelled by the stall guard (no processor progress for
 // writeTimeout) and the connection closes with 506.
 func TestLease_ProcessorStallCloses506(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Network.Address = "127.0.0.1:0"
 	cfg.Storage.Path = t.TempDir()
 	cfg.Server.LogLevel = "silent"
@@ -152,7 +151,7 @@ func (p *panicUnregisterBroker) PublishMessageAdmitted(exchangeName, routingKey 
 }
 
 func TestLease_CleanupPanicCannotLeakLeases(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Network.Address = "127.0.0.1:0"
 	cfg.Storage.Path = t.TempDir()
 	cfg.Server.LogLevel = "silent"

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"runtime"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,24 +17,17 @@ import (
 
 // ============================================================================
 // Aggressive: harder-to-pass variants of the starvation test with
-// smaller ring buffers, more messages, multiple producers, and tight prefetch.
+// larger floods, multiple producers, and tight prefetch.
 // ============================================================================
 
-var aggressivePortCounter atomic.Int64
-
-func aggressiveServer(t *testing.T, fsync bool, ringSize int, walChanBuf int) (string, func()) {
+func aggressiveServer(t *testing.T) (string, func()) {
 	t.Helper()
-	port := 19300 + int(aggressivePortCounter.Add(1))
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	addr := freeAddr(t)
 	cfg := config.DefaultConfig()
 	cfg.Network.Address = addr
 	cfg.Storage.Path = t.TempDir()
 	cfg.Server.LogLevel = "silent"
-	if fsync {
-		cfg.Storage.Durability = interfaces.DurabilityBarrier
-	} else {
-		cfg.Storage.Durability = interfaces.DurabilityProcess
-	}
+	cfg.Storage.Durability = interfaces.DurabilityProcess
 
 	srv, err := server.NewServerBuilder().WithConfig(cfg).Build()
 	if err != nil {
@@ -52,14 +44,14 @@ func aggressiveDump(t *testing.T, label string) {
 	t.Logf("=== GOROUTINE DUMP (%s) ===\n%s", label, string(buf[:n]))
 }
 
-// TestConsumerAggressive_SmallRing_100K tests with a tiny ring buffer (512 messages, spill
-// at 80% = 410) and 100K messages. This forces most messages to spill to WAL,
-// making GetMessage fall through to wal.Read (which takes fileMutex).
-func TestConsumerAggressive_SmallRing_100K(t *testing.T) {
-	uri, cleanup := aggressiveServer(t, false, 512, 1000)
+// TestConsumerAggressive_Flood100K floods one queue with 100K persistent 1 KiB
+// messages (100 MiB, far past the depth gate's 8 MiB mark) while an auto-ack
+// consumer waits on it: the consumer must still be served.
+func TestConsumerAggressive_Flood100K(t *testing.T) {
+	uri, cleanup := aggressiveServer(t)
 	defer cleanup()
 
-	qName := fmt.Sprintf("agg-smallring-%d", aggressivePortCounter.Load())
+	qName := "agg-flood100k"
 
 	cconn, err := amqp.Dial(uri)
 	if err != nil {
@@ -118,10 +110,10 @@ func TestConsumerAggressive_SmallRing_100K(t *testing.T) {
 			recv++
 		case <-deadline:
 			aggressiveDump(t, fmt.Sprintf("starved recv=%d", recv))
-			t.Fatalf("CONSUMER STARVED: received %d messages within 30s (smallRing, 100K)", recv)
+			t.Fatalf("CONSUMER STARVED: received %d messages within 30s (flood, 100K)", recv)
 		}
 	}
-	t.Logf("PASS (smallRing, 100K): consumer received %d messages within 30s", recv)
+	t.Logf("PASS (flood, 100K): consumer received %d messages within 30s", recv)
 
 	go func() {
 		for i := 0; i < n; i++ {
@@ -134,14 +126,14 @@ func TestConsumerAggressive_SmallRing_100K(t *testing.T) {
 	}()
 }
 
-// TestConsumerAggressive_TinyWALChan tests with a tiny WAL channel buffer (10) and 50K
-// messages. A tiny WAL channel could cause StoreMessageAsync to block, which
-// would block the frame processor, potentially interacting with backpressure.
-func TestConsumerAggressive_TinyWALChan(t *testing.T) {
-	uri, cleanup := aggressiveServer(t, false, 0, 10)
+// TestConsumerAggressive_ConfirmFlood50K floods 50K persistent 1 KiB messages
+// on a confirm-mode channel that registers no confirm listener, while an
+// auto-ack consumer waits on the queue: the consumer must still be served.
+func TestConsumerAggressive_ConfirmFlood50K(t *testing.T) {
+	uri, cleanup := aggressiveServer(t)
 	defer cleanup()
 
-	qName := fmt.Sprintf("agg-tinywal-%d", aggressivePortCounter.Load())
+	qName := "agg-confirmflood50k"
 
 	cconn, err := amqp.Dial(uri)
 	if err != nil {
@@ -199,20 +191,20 @@ func TestConsumerAggressive_TinyWALChan(t *testing.T) {
 			recv++
 		case <-deadline:
 			aggressiveDump(t, fmt.Sprintf("starved recv=%d", recv))
-			t.Fatalf("CONSUMER STARVED: received %d messages within 30s (tinyWALChan, 50K)", recv)
+			t.Fatalf("CONSUMER STARVED: received %d messages within 30s (confirm flood, 50K)", recv)
 		}
 	}
-	t.Logf("PASS (tinyWALChan, 50K): consumer received %d messages within 30s", recv)
+	t.Logf("PASS (confirm flood, 50K): consumer received %d messages within 30s", recv)
 }
 
 // TestConsumerAggressive_MultiProducer tests 4 producers blasting 25K messages each at one
 // queue with one auto-ack consumer. This stresses the shared queue's frontier
 // and depth backpressure under concurrent flood.
 func TestConsumerAggressive_MultiProducer(t *testing.T) {
-	uri, cleanup := aggressiveServer(t, false, 0, 0)
+	uri, cleanup := aggressiveServer(t)
 	defer cleanup()
 
-	qName := fmt.Sprintf("agg-multi-%d", aggressivePortCounter.Load())
+	qName := "agg-multi"
 
 	cconn, err := amqp.Dial(uri)
 	if err != nil {
@@ -356,10 +348,10 @@ func TestConsumerAggressive_MultiProducer(t *testing.T) {
 // poll loop blocks on gate.acquire after each delivery until the ack arrives.
 // A fast producer could flood the queue while the consumer is gated.
 func TestConsumerAggressive_Prefetch1_ManualAck(t *testing.T) {
-	uri, cleanup := aggressiveServer(t, false, 0, 0)
+	uri, cleanup := aggressiveServer(t)
 	defer cleanup()
 
-	qName := fmt.Sprintf("agg-prefetch1-%d", aggressivePortCounter.Load())
+	qName := "agg-prefetch1"
 
 	cconn, err := amqp.Dial(uri)
 	if err != nil {

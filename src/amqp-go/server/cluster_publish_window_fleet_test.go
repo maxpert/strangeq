@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/protocol"
 	"github.com/stretchr/testify/require"
@@ -142,7 +141,7 @@ func newFleet(t *testing.T, n int, windowed, consumers bool) *fleet {
 		submitter = struct{ ClusterSubmitter }{ff}
 	}
 	b := NewClusterBroker(submitter)
-	f := &fleet{t: t, ff: ff, b: b, srv: &Server{Broker: b, Log: zap.NewNop(), Config: config.DefaultConfig()}}
+	f := &fleet{t: t, ff: ff, b: b, srv: &Server{Broker: b, Log: zap.NewNop(), Config: testConfig()}}
 	for i := range n {
 		queue := "fleet-q" + string(rune('a'+i))
 		declared, err := b.DeclareQueue(queue, true, false, false, nil)

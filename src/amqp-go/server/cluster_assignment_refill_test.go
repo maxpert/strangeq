@@ -6,7 +6,6 @@ import (
 	"testing"
 	"testing/synctest"
 
-	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/protocol"
 	"github.com/stretchr/testify/require"
@@ -99,7 +98,7 @@ func TestClusterSettlementCanDeliverWhileOrdinaryPageReadIsHeld(t *testing.T) {
 			require.NoError(t, b.PublishMessage("", queue, &protocol.Message{Body: []byte(body)}))
 		}
 
-		srv := &Server{Broker: b, Log: zap.NewNop(), Config: config.DefaultConfig()}
+		srv := &Server{Broker: b, Log: zap.NewNop(), Config: testConfig()}
 		conn, output := newPipeConnWithFrames(t)
 		ch := protocol.NewChannel(1, conn)
 		ch.PrefetchCount.Store(1)

@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/maxpert/amqp-go/broker"
-	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/protocol"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -20,7 +19,7 @@ import (
 // and returns its UnifiedBroker plus a cleanup function.
 func createTestStorageBroker(t testing.TB) (UnifiedBroker, func()) {
 	t.Helper()
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Storage.Path = t.TempDir()
 	srv, err := NewServerBuilder().WithConfig(cfg).WithZapLogger("silent").Build()
 	if err != nil {

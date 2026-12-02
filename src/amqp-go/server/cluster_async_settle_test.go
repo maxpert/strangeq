@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/protocol"
 	amqp "github.com/rabbitmq/amqp091-go"
@@ -581,7 +580,7 @@ func TestSyncSettlementFlushesQueuedOnesFirst(t *testing.T) {
 // startSettleServer serves the broker on a real socket.
 func startSettleServer(t *testing.T, b *ClusterBroker) string {
 	t.Helper()
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Network.Address = "127.0.0.1:0"
 	cfg.Storage.Path = t.TempDir()
 	srv, err := NewServerBuilder().WithConfig(cfg).WithUnifiedBroker(b).Build()

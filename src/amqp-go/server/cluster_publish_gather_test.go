@@ -9,7 +9,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/protocol"
 	"github.com/stretchr/testify/require"
@@ -55,7 +54,7 @@ func TestClusterPublishGatherCombinesCompatibleWaves(t *testing.T) {
 		require.NoError(t, broker.DeclareExchange(exchange, "direct", true, false, false, nil))
 		require.NoError(t, broker.BindQueue(queue, exchange, key, nil))
 
-		srv := &Server{Broker: broker, Log: zap.NewNop(), Config: config.DefaultConfig()}
+		srv := &Server{Broker: broker, Log: zap.NewNop(), Config: testConfig()}
 		conn, output := newPipeConnWithFrames(t)
 		ch := protocol.NewChannel(1, conn)
 		conn.Channels.Store(ch.ID, ch)

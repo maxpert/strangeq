@@ -17,7 +17,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/interfaces"
 )
 
@@ -526,7 +525,7 @@ func TestCreateTLSListener_MutualTLSWithClientCert(t *testing.T) {
 func TestServerStart_WithTLS(t *testing.T) {
 	certs := generateTestTLSCerts(t)
 
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Network.Address = "127.0.0.1:0"
 	cfg.Storage.Path = t.TempDir()
 	cfg.Security.TLSEnabled = true
@@ -601,7 +600,7 @@ func TestServerStart_WithTLS(t *testing.T) {
 // TestServerStart_PlainTCPWhenTLSDisabled exercises the full Start() path
 // with TLS disabled, verifying createListener() routes to plain TCP.
 func TestServerStart_PlainTCPWhenTLSDisabled(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Network.Address = "127.0.0.1:0"
 	cfg.Storage.Path = t.TempDir()
 	cfg.Security.TLSEnabled = false

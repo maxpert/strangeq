@@ -5,7 +5,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/protocol"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -20,7 +19,7 @@ func (f *fakeDepthGate) AtHighWaterMark() bool { return f.hwm.Load() }
 func newDepthParkServer() *Server {
 	return &Server{
 		Log:                     zap.NewNop(),
-		Config:                  config.DefaultConfig(),
+		Config:                  testConfig(),
 		MetricsCollector:        &NoOpMetricsCollector{},
 		readerBackpressureProbe: time.Millisecond,      // fast depth re-check
 		depthLivenessProbe:      50 * time.Millisecond, // fast liveness probe

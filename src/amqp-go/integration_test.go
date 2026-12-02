@@ -10,11 +10,12 @@ import (
 // TestConnectionAndChannel tests basic connection and channel functionality
 func TestConnectionAndChannel(t *testing.T) {
 	// Start a server in a goroutine
-	srv := newIsolatedTestServer(t, isolatedTestConfig(t, ":5680")) // Use a different port to avoid conflicts
+	addr := freeAddr(t)
+	srv := newIsolatedTestServer(t, isolatedTestConfig(t, addr))
 	waitForListening(t, srv)
 
 	// Connect using the standard AMQP client
-	conn, err := amqp.Dial("amqp://guest:guest@localhost:5680//") // Note: vhost is specified as "/" after the double slash
+	conn, err := amqp.Dial("amqp://guest:guest@" + addr + "//") // Note: vhost is specified as "/" after the double slash
 	if err != nil {
 		t.Fatalf("Failed to connect to server: %v", err)
 	}
@@ -35,11 +36,12 @@ func TestConnectionAndChannel(t *testing.T) {
 // TestExchangeOperations tests exchange operations using the standard AMQP client
 func TestExchangeOperations(t *testing.T) {
 	// Start a server in a goroutine
-	srv := newIsolatedTestServer(t, isolatedTestConfig(t, ":5681")) // Use a different port
+	addr := freeAddr(t)
+	srv := newIsolatedTestServer(t, isolatedTestConfig(t, addr))
 	waitForListening(t, srv)
 
 	// Connect using the standard AMQP client
-	conn, err := amqp.Dial("amqp://guest:guest@localhost:5681//")
+	conn, err := amqp.Dial("amqp://guest:guest@" + addr + "//")
 	if err != nil {
 		t.Fatalf("Failed to connect to server: %v", err)
 	}
@@ -71,11 +73,12 @@ func TestExchangeOperations(t *testing.T) {
 // TestQueueOperations tests queue operations using the standard AMQP client
 func TestQueueOperations(t *testing.T) {
 	// Start a server in a goroutine
-	srv := newIsolatedTestServer(t, isolatedTestConfig(t, ":5682")) // Use a different port
+	addr := freeAddr(t)
+	srv := newIsolatedTestServer(t, isolatedTestConfig(t, addr))
 	waitForListening(t, srv)
 
 	// Connect using the standard AMQP client
-	conn, err := amqp.Dial("amqp://guest:guest@localhost:5682//")
+	conn, err := amqp.Dial("amqp://guest:guest@" + addr + "//")
 	if err != nil {
 		t.Fatalf("Failed to connect to server: %v", err)
 	}
@@ -108,11 +111,12 @@ func TestQueueOperations(t *testing.T) {
 // TestQueueBinding tests queue binding operations
 func TestQueueBinding(t *testing.T) {
 	// Start a server in a goroutine
-	srv := newIsolatedTestServer(t, isolatedTestConfig(t, ":5683")) // Use a different port
+	addr := freeAddr(t)
+	srv := newIsolatedTestServer(t, isolatedTestConfig(t, addr))
 	waitForListening(t, srv)
 
 	// Connect using the standard AMQP client
-	conn, err := amqp.Dial("amqp://guest:guest@localhost:5683//")
+	conn, err := amqp.Dial("amqp://guest:guest@" + addr + "//")
 	if err != nil {
 		t.Fatalf("Failed to connect to server: %v", err)
 	}

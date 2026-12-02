@@ -13,8 +13,6 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
-
-	"github.com/maxpert/amqp-go/config"
 )
 
 // ============================================================================
@@ -79,7 +77,7 @@ func generateBuilderTestCerts(t *testing.T) (certFile, keyFile, caFile string) {
 func TestBuilderWithTLS(t *testing.T) {
 	certFile, keyFile, _ := generateBuilderTestCerts(t)
 
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Storage.Path = t.TempDir()
 
 	srv, err := NewServerBuilder().
@@ -108,7 +106,7 @@ func TestBuilderWithTLS(t *testing.T) {
 func TestBuilderWithTLSMutualAuth(t *testing.T) {
 	certFile, keyFile, caFile := generateBuilderTestCerts(t)
 
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Storage.Path = t.TempDir()
 
 	srv, err := NewServerBuilder().
@@ -130,7 +128,7 @@ func TestBuilderWithTLSMutualAuth(t *testing.T) {
 }
 
 func TestBuilderWithoutTLS(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Storage.Path = t.TempDir()
 
 	srv, err := NewServerBuilder().
@@ -147,7 +145,7 @@ func TestBuilderWithoutTLS(t *testing.T) {
 }
 
 func TestBuilderTLSValidationFailsWithoutCert(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Storage.Path = t.TempDir()
 	cfg.Security.TLSEnabled = true
 	cfg.Security.TLSCertFile = ""
@@ -164,7 +162,7 @@ func TestBuilderTLSValidationFailsWithoutCert(t *testing.T) {
 func TestBuilderTLSValidationFailsWithNonExistentCA(t *testing.T) {
 	certFile, keyFile, _ := generateBuilderTestCerts(t)
 
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Storage.Path = t.TempDir()
 	cfg.Security.TLSEnabled = true
 	cfg.Security.TLSCertFile = certFile
@@ -182,7 +180,7 @@ func TestBuilderTLSValidationFailsWithNonExistentCA(t *testing.T) {
 func TestConfigValidateTLSWithCAFile(t *testing.T) {
 	certFile, keyFile, caFile := generateBuilderTestCerts(t)
 
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Security.TLSEnabled = true
 	cfg.Security.TLSCertFile = certFile
 	cfg.Security.TLSKeyFile = keyFile
@@ -196,7 +194,7 @@ func TestConfigValidateTLSWithCAFile(t *testing.T) {
 func TestConfigValidateTLSNonExistentCAFile(t *testing.T) {
 	certFile, keyFile, _ := generateBuilderTestCerts(t)
 
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Security.TLSEnabled = true
 	cfg.Security.TLSCertFile = certFile
 	cfg.Security.TLSKeyFile = keyFile

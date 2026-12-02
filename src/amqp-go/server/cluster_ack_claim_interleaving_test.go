@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/protocol"
 	"github.com/stretchr/testify/require"
@@ -27,7 +26,7 @@ func TestClusterAckAndClaimHeldReplyDeliversRefillsAndCancel(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, b.PublishMessage("", queue, &protocol.Message{Body: []byte("first")}))
 
-	srv := &Server{Broker: b, Log: zap.NewNop(), Config: config.DefaultConfig()}
+	srv := &Server{Broker: b, Log: zap.NewNop(), Config: testConfig()}
 	conn, output := newPipeConnWithFrames(t)
 	ch := protocol.NewChannel(1, conn)
 	ch.PrefetchCount.Store(2)

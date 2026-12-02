@@ -5,7 +5,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/protocol"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -41,7 +40,7 @@ func TestFanInMultipleConsumers(t *testing.T) {
 
 	srv := &Server{
 		Log:              logger,
-		Config:           config.DefaultConfig(),
+		Config:           testConfig(),
 		MetricsCollector: &NoOpMetricsCollector{},
 	}
 
@@ -108,7 +107,7 @@ func TestFanInNoGoroutineLeak(t *testing.T) {
 
 	srv := &Server{
 		Log:              logger,
-		Config:           config.DefaultConfig(),
+		Config:           testConfig(),
 		MetricsCollector: &NoOpMetricsCollector{},
 	}
 
@@ -171,7 +170,7 @@ func TestFanInConsumerRemoval(t *testing.T) {
 
 	srv := &Server{
 		Log:              logger,
-		Config:           config.DefaultConfig(),
+		Config:           testConfig(),
 		MetricsCollector: &NoOpMetricsCollector{},
 	}
 

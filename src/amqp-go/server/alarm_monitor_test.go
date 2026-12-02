@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/protocol"
 	"go.uber.org/zap"
 )
@@ -24,7 +23,7 @@ import (
 func newAlarmServer() *Server {
 	return &Server{
 		Log:              zap.NewNop(),
-		Config:           config.DefaultConfig(),
+		Config:           testConfig(),
 		MetricsCollector: &NoOpMetricsCollector{},
 		Connections:      make(map[string]*protocol.Connection),
 	}
@@ -148,7 +147,7 @@ func TestAlarmReason(t *testing.T) {
 // --- buildAlarmThresholds dormancy ---
 
 func TestBuildAlarmThresholds_DisabledReturnsNil(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.ResourceAlarms.Enabled = false
 	if got := buildAlarmThresholds(cfg); got != nil {
 		t.Errorf("buildAlarmThresholds must return nil when disabled, got %+v", got)
@@ -156,7 +155,7 @@ func TestBuildAlarmThresholds_DisabledReturnsNil(t *testing.T) {
 }
 
 func TestBuildAlarmThresholds_ZeroThresholdsReturnsNil(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.ResourceAlarms.Enabled = true
 	cfg.ResourceAlarms.MemoryHighWatermark = 0 // memory arm off
 	cfg.ResourceAlarms.DiskFreeLimitBytes = 0  // disk arm off
@@ -166,7 +165,7 @@ func TestBuildAlarmThresholds_ZeroThresholdsReturnsNil(t *testing.T) {
 }
 
 func TestBuildAlarmThresholds_DiskArmResolves(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.ResourceAlarms.Enabled = true
 	cfg.ResourceAlarms.MemoryHighWatermark = 0 // isolate the disk arm (works on all platforms)
 	cfg.ResourceAlarms.DiskFreeLimitBytes = 50 * 1024 * 1024

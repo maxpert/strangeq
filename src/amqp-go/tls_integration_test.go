@@ -162,7 +162,7 @@ func dialTLSAMQP(t *testing.T, url string, caFile string, clientCertFile, client
 // --- Integration Tests ---
 
 func TestTLSIntegration_PublishConsumeRoundtrip(t *testing.T) {
-	port := "15690"
+	port := freePort(t)
 	certFile, keyFile, caFile := generateIntegrationTLSCerts(t)
 	startTLSTestServer(t, port, certFile, keyFile, "")
 
@@ -208,7 +208,7 @@ func TestTLSIntegration_PublishConsumeRoundtrip(t *testing.T) {
 }
 
 func TestTLSIntegration_MultipleConnections(t *testing.T) {
-	port := "15691"
+	port := freePort(t)
 	certFile, keyFile, caFile := generateIntegrationTLSCerts(t)
 	startTLSTestServer(t, port, certFile, keyFile, "")
 
@@ -260,7 +260,7 @@ func TestTLSIntegration_MultipleConnections(t *testing.T) {
 }
 
 func TestTLSIntegration_MutualAuthWithCert(t *testing.T) {
-	port := "15692"
+	port := freePort(t)
 	certFile, keyFile, caFile := generateIntegrationTLSCerts(t)
 	startTLSTestServer(t, port, certFile, keyFile, caFile)
 
@@ -282,7 +282,7 @@ func TestTLSIntegration_MutualAuthWithCert(t *testing.T) {
 }
 
 func TestTLSIntegration_MutualAuthWithoutCertRejected(t *testing.T) {
-	port := "15693"
+	port := freePort(t)
 	certFile, keyFile, caFile := generateIntegrationTLSCerts(t)
 	startTLSTestServer(t, port, certFile, keyFile, caFile)
 
@@ -303,7 +303,7 @@ func TestTLSIntegration_MutualAuthWithoutCertRejected(t *testing.T) {
 }
 
 func TestTLSIntegration_LargeMessageOverTLS(t *testing.T) {
-	port := "15694"
+	port := freePort(t)
 	certFile, keyFile, caFile := generateIntegrationTLSCerts(t)
 	startTLSTestServer(t, port, certFile, keyFile, "")
 

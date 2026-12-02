@@ -5,7 +5,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/protocol"
 	"github.com/stretchr/testify/require"
 )
@@ -105,7 +104,7 @@ func (j *journalSubmitter) JournalAlarmBand() (int64, int64, int64, bool) { retu
 
 func buildClusterJournalServer(t *testing.T, enabled bool, submitter ClusterSubmitter) *Server {
 	t.Helper()
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Network.Address = "127.0.0.1:0"
 	cfg.Storage.Path = t.TempDir()
 	cfg.ResourceAlarms.Enabled = enabled

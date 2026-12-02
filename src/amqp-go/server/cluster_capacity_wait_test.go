@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/maxpert/amqp-go/broker"
-	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/internal/cluster"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/internal/clusterraft"
@@ -41,7 +40,7 @@ func TestClusterPublishWaitsForShardCapacityInsteadOfNack(t *testing.T) {
 	}))
 	_, err := b.DeclareQueue(queue, true, false, false, nil)
 	require.NoError(t, err)
-	srv := &Server{Broker: b, Log: zap.NewNop(), Config: config.DefaultConfig()}
+	srv := &Server{Broker: b, Log: zap.NewNop(), Config: testConfig()}
 	conn, output := newPipeConnWithFrames(t)
 	ch := protocol.NewChannel(1, conn)
 	conn.Channels.Store(ch.ID, ch)
@@ -230,7 +229,7 @@ func TestClusterCapacityBurstClosedConnectionAbortsAndBusyResubmits(t *testing.T
 	}))
 	_, err := b.DeclareQueue(queue, true, false, false, nil)
 	require.NoError(t, err)
-	srv := &Server{Broker: b, Log: zap.NewNop(), Config: config.DefaultConfig()}
+	srv := &Server{Broker: b, Log: zap.NewNop(), Config: testConfig()}
 	conn, _ := newPipeConnWithFrames(t)
 	ch := protocol.NewChannel(1, conn)
 	conn.Channels.Store(ch.ID, ch)
@@ -404,7 +403,7 @@ func TestClusterPublishRecordEncodeCapacityMapsToMaxLength(t *testing.T) {
 
 func TestClusterPublishBurstToMissingQueueSettlesAllItems(t *testing.T) {
 	b := NewClusterBroker(&localClusterMachine{capMessages: shardTestMessages})
-	srv := &Server{Broker: b, Log: zap.NewNop(), Config: config.DefaultConfig()}
+	srv := &Server{Broker: b, Log: zap.NewNop(), Config: testConfig()}
 	conn, _ := newPipeConnWithFrames(t)
 	ch := protocol.NewChannel(1, conn)
 	conn.Channels.Store(ch.ID, ch)
@@ -487,7 +486,7 @@ func TestClusterBurstBusyFeedsGate(t *testing.T) {
 	}))
 	_, err := b.DeclareQueue(queue, true, false, false, nil)
 	require.NoError(t, err)
-	srv := &Server{Broker: b, Log: zap.NewNop(), Config: config.DefaultConfig()}
+	srv := &Server{Broker: b, Log: zap.NewNop(), Config: testConfig()}
 	conn, _ := newPipeConnWithFrames(t)
 	ch := protocol.NewChannel(1, conn)
 	conn.Channels.Store(ch.ID, ch)

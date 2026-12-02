@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/internal/cluster"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/internal/clusterraft"
@@ -228,7 +227,7 @@ func newFanoutRig(t *testing.T) *fanoutRig {
 	t.Helper()
 	fake := &fanoutFake{t: t}
 	b := NewClusterBroker(fake)
-	srv := &Server{Broker: b, Log: zap.NewNop(), Config: config.DefaultConfig()}
+	srv := &Server{Broker: b, Log: zap.NewNop(), Config: testConfig()}
 	conn, frames := newPipeConnWithFrames(t)
 	ch := protocol.NewChannel(1, conn)
 	conn.Channels.Store(ch.ID, ch)

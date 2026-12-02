@@ -27,6 +27,9 @@ type testCluster struct {
 	dir    string
 	groups map[uint64]*Group
 	out    chan *raftpb.Message
+	// tick is each group's TickInterval: -1, no election clock, unless a test
+	// sets one.
+	tick time.Duration
 }
 
 func TestDurableQuorumAndRestart(t *testing.T) {
@@ -436,7 +439,7 @@ func TestStableReadFailureStopsRaftGroupWithoutConfirming(t *testing.T) {
 }
 
 func newTestCluster(t *testing.T) *testCluster {
-	c := &testCluster{t: t, dir: t.TempDir(), groups: make(map[uint64]*Group), out: make(chan *raftpb.Message, 4096)}
+	c := &testCluster{t: t, dir: t.TempDir(), groups: make(map[uint64]*Group), out: make(chan *raftpb.Message, 4096), tick: -1}
 	t.Cleanup(func() {
 		for _, group := range c.groups {
 			_ = group.Close()
@@ -451,7 +454,7 @@ func (c *testCluster) open(id uint64, peers []uint64) *Group {
 	require.NoError(c.t, err)
 	group, err := node.openGroup(Config{
 		ID: id, GroupID: 1, Dir: filepath.Join(c.dir, string(rune('a'+id))), Peers: peers, Machine: &testMachine{},
-		TickInterval: -1, Send: func(msg *raftpb.Message) error { c.out <- msg; return nil },
+		TickInterval: c.tick, Send: func(msg *raftpb.Message) error { c.out <- msg; return nil },
 	})
 	require.NoError(c.t, err)
 	group.store.closeOwner = true

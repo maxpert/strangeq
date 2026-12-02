@@ -154,6 +154,9 @@ func (m *testMachine) Snapshot() ([]byte, error) { return json.Marshal(m.values)
 func (m *testMachine) Restore(data []byte) error { return json.Unmarshal(data, &m.values) }
 
 func TestOneVoterGrowsToSevenViaSurvivingPeer(t *testing.T) {
+	if testing.Short() {
+		t.Skip("soak: grows one voter to seven over TCP")
+	}
 	addrs := make([]string, 7)
 	listeners := make([]net.Listener, len(addrs))
 	for i := range addrs {

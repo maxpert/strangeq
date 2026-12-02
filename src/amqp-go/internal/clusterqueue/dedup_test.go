@@ -318,9 +318,16 @@ func TestEnqueuerWindowMatchesModel(t *testing.T) {
 	type mark struct{ seen, stored bool }
 	// A window of two words covers the bitmap shifts at another word count than production.
 	const narrowWindow = 128
+	runs := 300
+	if testing.Short() {
+		runs = 60
+	}
 	for _, window := range []uint64{narrowWindow, dedupWindow} {
 		rng := rand.New(rand.NewPCG(7, 11+window))
-		for run := range 300 {
+		// hits counts each way the model classifies, so that a shorter run
+		// still has to reach all of them.
+		var hits [6]int
+		for run := range runs {
 			floor := 1 + rng.Uint64N(2000)
 			e := enqueuerState{Floor: floor, High: floor - 1}
 			model := map[uint64]mark{}
@@ -337,16 +344,24 @@ func TestEnqueuerWindowMatchesModel(t *testing.T) {
 				class := e.classify(s, window)
 				var want seqClass
 				switch {
-				case s < e.Floor || s <= e.High && e.High-s >= window:
+				case s < e.Floor:
 					want = seqStale
+					hits[0]++
+				case s <= e.High && e.High-s >= window:
+					want = seqStale
+					hits[1]++
 				case s > e.High:
 					want = seqNew
+					hits[2]++
 				case model[s].stored:
 					want = seqStored
+					hits[3]++
 				case model[s].seen:
 					want = seqFenced
+					hits[4]++
 				default:
 					want = seqOpen
+					hits[5]++
 				}
 				require.Equal(t, want, class, "window %d run %d sequence %d high %d", window, run, s, e.High)
 				if class == seqNew || class == seqOpen {
@@ -360,6 +375,9 @@ func TestEnqueuerWindowMatchesModel(t *testing.T) {
 					require.Zero(t, e.Seen[w]&^allowed[w], "no bit below the floor or past the window")
 				}
 			}
+		}
+		for i, what := range []string{"below the floor", "behind the window", "new", "stored", "fenced", "open"} {
+			require.NotZero(t, hits[i], "window %d: no sequence classified %s", window, what)
 		}
 		for _, k := range []uint64{1, 63, 64, 65, 127, 128, 129, 1023, 1024, 1025, 1 << 40} {
 			w := [dedupWords]uint64{}

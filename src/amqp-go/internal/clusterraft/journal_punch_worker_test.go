@@ -245,10 +245,12 @@ func TestPunchErrorDisablesWorker(t *testing.T) {
 	before := f.used()
 	f.store.startPunchWorker()
 	f.release(punchTestGroupA)
-	require.Eventually(t, f.store.punchOff.Load, time.Second, 2*time.Millisecond)
+	// The worker turns itself off mid-pass and drops the pass's fences at its
+	// end, so the pass is over only once both hold.
+	require.Eventually(t, func() bool { return f.store.punchOff.Load() && f.punchingRanges() == 0 },
+		time.Second, 2*time.Millisecond, "the worker turned off and released its fences")
 	require.Equal(t, uint64(1), f.store.punch.failures.Load())
 	require.NoError(t, f.failure(), "only dead bytes were involved")
-	require.Zero(t, f.punchingRanges())
 	require.Equal(t, before, f.used())
 }
 

@@ -6,7 +6,6 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/protocol"
 	"github.com/maxpert/amqp-go/transaction"
@@ -53,7 +52,7 @@ func newClusterTxTestServer(t *testing.T, state ClusterSubmitter) *Server {
 	t.Helper()
 	cb := NewClusterBroker(state)
 	srv, err := NewServerBuilder().
-		WithConfig(config.DefaultConfig()).
+		WithConfig(testConfig()).
 		WithUnifiedBroker(cb).
 		Build()
 	require.NoError(t, err)
@@ -241,7 +240,7 @@ func TestClusterTx_StagingLimitEnforced(t *testing.T) {
 		Connections:        make(map[string]*protocol.Connection),
 		Log:                zap.NewNop(),
 		Broker:             cb,
-		Config:             config.DefaultConfig(),
+		Config:             testConfig(),
 		MetricsCollector:   &NoOpMetricsCollector{},
 		TransactionManager: tm,
 	}

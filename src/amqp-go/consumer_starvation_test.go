@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"runtime"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,13 +30,10 @@ import (
 // parked.
 // ============================================================================
 
-var starvationPortCounter atomic.Int64
-
 // starvationServer builds and starts an embedded server with the given fsync setting.
 func starvationServer(t *testing.T, fsync bool) (string, func()) {
 	t.Helper()
-	port := 19100 + int(starvationPortCounter.Add(1))
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	addr := freeAddr(t)
 	cfg := config.DefaultConfig()
 	cfg.Network.Address = addr
 	cfg.Storage.Path = t.TempDir()
@@ -74,7 +70,7 @@ func starvationTest(t *testing.T, fsync bool, msgCount, msgSize int, autoAck boo
 	uri, cleanup := starvationServer(t, fsync)
 	defer cleanup()
 
-	queueName := fmt.Sprintf("starve-%d", starvationPortCounter.Load())
+	queueName := "starve"
 
 	// --- Consumer connection (separate from producer) ---
 	cconn, err := amqp.Dial(uri)
@@ -192,7 +188,7 @@ func TestConsumerStarvation_fsyncOff_AutoAck_AllReceived(t *testing.T) {
 	uri, cleanup := starvationServer(t, false)
 	defer cleanup()
 
-	queueName := fmt.Sprintf("starve-all-%d", starvationPortCounter.Load())
+	queueName := "starve-all"
 
 	cconn, err := amqp.Dial(uri)
 	if err != nil {
@@ -269,7 +265,7 @@ func TestConsumerStarvation_fsyncOff_AutoAck_SameConnection(t *testing.T) {
 	uri, cleanup := starvationServer(t, false)
 	defer cleanup()
 
-	queueName := fmt.Sprintf("starve-same-%d", starvationPortCounter.Load())
+	queueName := "starve-same"
 
 	conn, err := amqp.Dial(uri)
 	if err != nil {
@@ -348,7 +344,7 @@ func TestConsumerTeardownHang_CancelWhileBusy(t *testing.T) {
 	uri, cleanup := starvationServer(t, false)
 	defer cleanup()
 
-	queueName := fmt.Sprintf("starve-teardown-%d", starvationPortCounter.Load())
+	queueName := "starve-teardown"
 
 	conn, err := amqp.Dial(uri)
 	if err != nil {

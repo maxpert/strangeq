@@ -43,6 +43,21 @@ var wireFrameDeadline = func() time.Duration {
 	return 10 * time.Second
 }()
 
+// testConfig is config.DefaultConfig with one shard group, like the root
+// package's isolatedTestConfig. Build opens a local node with
+// cfg.Cluster.Shards raft groups and fsyncs each group's first snapshot: at
+// the default 32 that is ~0.5 s per server, 2-3 s when parallel test binaries
+// share one disk. No test in this package that builds its node from config
+// depends on a second group; the multi-shard tests route over fake submitters
+// (trackedClusterSubmitter, shardRouter, fanoutFake) whose shard count is
+// their own. A test whose subject is placement across groups sets
+// cfg.Cluster.Shards itself and asserts that its queues landed apart.
+func testConfig() *config.AMQPConfig {
+	cfg := config.DefaultConfig()
+	cfg.Cluster.Shards = 1
+	return cfg
+}
+
 // startWireServer builds a real Server with storage in t.TempDir(), Address
 // 127.0.0.1:0, LogLevel "silent". It applies mutate(cfg) before Build and
 // tweak(srv) after, starts it (go srv.Start(); poll srv.IsListening() ≤2s,
@@ -50,7 +65,7 @@ var wireFrameDeadline = func() time.Duration {
 // that stops the server.
 func startWireServer(t *testing.T, mutate func(*config.AMQPConfig), tweak func(*Server)) (*Server, string) {
 	t.Helper()
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Network.Address = "127.0.0.1:0"
 	cfg.Storage.Path = t.TempDir()
 	cfg.Server.LogLevel = "silent"

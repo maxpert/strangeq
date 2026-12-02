@@ -9,7 +9,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/protocol"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -54,7 +53,7 @@ func (c *errorConn) Write(p []byte) (int, error) {
 func makeTestServer() *Server {
 	return &Server{
 		Log:              zap.NewNop(),
-		Config:           config.DefaultConfig(),
+		Config:           testConfig(),
 		MetricsCollector: &NoOpMetricsCollector{},
 	}
 }

@@ -5,7 +5,6 @@ import (
 	"net"
 	"testing"
 
-	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/protocol"
 	"github.com/maxpert/amqp-go/transaction"
 	"github.com/stretchr/testify/assert"
@@ -103,7 +102,7 @@ func TestHandleTxCommitFailureClosesChannelNotConnection(t *testing.T) {
 }
 
 func TestCleanupConnectionNilTransactionManager(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Storage.Path = t.TempDir()
 	srv := &Server{
 		Addr:             ":0",

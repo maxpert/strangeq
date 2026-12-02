@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/protocol"
 	"github.com/stretchr/testify/require"
@@ -221,7 +220,7 @@ type frameHarness struct {
 func newFrameHarness(t *testing.T, submitter ClusterSubmitter, prefetch uint16) *frameHarness {
 	t.Helper()
 	b := NewClusterBroker(submitter)
-	srv := &Server{Broker: b, Log: zap.NewNop(), Config: config.DefaultConfig()}
+	srv := &Server{Broker: b, Log: zap.NewNop(), Config: testConfig()}
 	b.cancelConsumers = srv.notifyConsumersCancelled
 	conn, out := newPipeConnWithFrames(t)
 	// As amqp091-go and the other RabbitMQ clients advertise.

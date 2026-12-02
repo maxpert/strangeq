@@ -6,8 +6,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/maxpert/amqp-go/config"
 )
 
 // fakeManagementSurface records the builder/shutdown lifecycle of the
@@ -41,7 +39,7 @@ func (f *fakeManagementSurface) Shutdown(ctx context.Context) error {
 // TestManagementSurface_BuilderSeam checks that the builder STORES the surface but does not Start
 // it; Server.Shutdown stops it exactly once.
 func TestManagementSurface_BuilderSeam(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Storage.Path = t.TempDir()
 	cfg.Server.LogLevel = "silent"
 
@@ -77,7 +75,7 @@ func TestManagementSurface_BuilderSeam(t *testing.T) {
 // TestManagementSurface_DefaultIsAbsent checks that without WithManagement the Server has no
 // surface, so the disabled control plane costs nothing.
 func TestManagementSurface_DefaultIsAbsent(t *testing.T) {
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Storage.Path = t.TempDir()
 	cfg.Server.LogLevel = "silent"
 

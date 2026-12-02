@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maxpert/amqp-go/config"
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/stretchr/testify/require"
 )
@@ -22,7 +21,7 @@ func startParkedClusterPublisher(t *testing.T) (*Server, *amqp.Connection, <-cha
 	require.NoError(t, err)
 	fillShard(t, b, queue)
 
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Network.Address = "127.0.0.1:0"
 	cfg.Storage.Path = t.TempDir()
 	srv, err := NewServerBuilder().WithConfig(cfg).WithUnifiedBroker(b).Build()

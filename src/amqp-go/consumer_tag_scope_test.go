@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -43,14 +42,11 @@ import (
 // window.
 // ============================================================================
 
-var ctagPortCounter atomic.Int64
-
 // ctagServer starts an embedded broker on a private port with a per-test data
 // directory and returns its AMQP URL plus a stop func.
 func ctagServer(t *testing.T) (string, func()) {
 	t.Helper()
-	port := 19400 + int(ctagPortCounter.Add(1))
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	addr := freeAddr(t)
 	cfg := config.DefaultConfig()
 	cfg.Network.Address = addr
 	cfg.Storage.Path = t.TempDir()

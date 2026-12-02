@@ -384,6 +384,7 @@ type differentialPair struct {
 	counters     spanCounters
 	auto, manual QueueCommand
 	held         []AttemptID
+	hits         map[string]int // each regime the run reached, see TestRefsLocalOnly
 }
 
 func (p *differentialPair) same(what string, i int, want, got []byte) {
@@ -393,6 +394,7 @@ func (p *differentialPair) same(what string, i int, want, got []byte) {
 		// replica holds them by ref or on the heap. The page is not
 		// replicated state, so only the rest of the reply must match.
 		a, b := mustDecode(p.t, want), mustDecode(p.t, got)
+		p.hits["ref-held page skipped"]++
 		require.Nil(p.t, b.AssignmentAfter, "%s %d: a ref-held large body skips the page", what, i)
 		require.Empty(p.t, b.AssignmentPage)
 		a.AssignmentAfter, a.AssignmentPage, a.assignmentPageEncode, a.assignmentPageBytes = nil, nil, nil, 0
@@ -450,9 +452,20 @@ func (p *differentialPair) committed(what string, i int, wire []byte) []byte {
 	return want
 }
 
+func settleName(kind QueueCommandKind) string {
+	if kind == RequeueMessage {
+		return "requeue"
+	}
+	return "ack"
+}
+
 func TestRefsLocalOnly(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1, 2))
-	p := &differentialPair{t: t, refs: new(Machine), plain: new(Machine)}
+	steps := 5000
+	if testing.Short() {
+		steps = 600
+	}
+	p := &differentialPair{t: t, refs: new(Machine), plain: new(Machine), hits: map[string]int{}}
 	both := func(c QueueCommand) QueueResponse {
 		data, err := EncodeCommand(c)
 		require.NoError(t, err)
@@ -482,6 +495,7 @@ func TestRefsLocalOnly(t *testing.T) {
 		size := 900 + rng.IntN(300)
 		if rng.IntN(4) == 0 {
 			size = 32<<10 + rng.IntN(8<<10)
+			p.hits["large body"]++
 		}
 		b := make([]byte, size)
 		for j := range b {
@@ -489,12 +503,13 @@ func TestRefsLocalOnly(t *testing.T) {
 		}
 		return b
 	}
-	for i := range 5000 {
+	for i := range steps {
 		switch rng.IntN(8) {
 		case 0, 1:
 			wire, err := EncodeCommand(QueueCommand{Kind: PublishMessage, Queue: queueName, Incarnation: p.auto.Incarnation, Body: body()})
 			require.NoError(t, err)
 			p.publish(i, wire)
+			p.hits["publish"]++
 		case 2:
 			bodies := make([][]byte, 2+rng.IntN(6))
 			for j := range bodies {
@@ -503,11 +518,13 @@ func TestRefsLocalOnly(t *testing.T) {
 			wire, err := EncodePublishBatch(queueName, p.auto.Incarnation, bodies)
 			require.NoError(t, err)
 			p.publish(i, wire)
+			p.hits["publish batch"]++
 		case 3:
 			p.manual.Sequence++
 			wire := claimBatchRequest(t, p.manual, uint32(1+rng.IntN(8)), MaxClaimBatchBytes)
 			for _, d := range mustDecode(t, p.committed("claim batch", i, wire)).Deliveries {
 				p.held = append(p.held, d.Attempt)
+				p.hits["claim batch delivery"]++
 			}
 		case 4:
 			p.manual.Sequence++
@@ -517,6 +534,7 @@ func TestRefsLocalOnly(t *testing.T) {
 			require.NoError(t, err)
 			if attempt := mustDecode(t, p.committed("claim", i, wire)).Result.Delivery.Attempt; attempt != 0 {
 				p.held = append(p.held, attempt)
+				p.hits["claim delivery"]++
 			}
 		case 5, 6:
 			if len(p.held) == 0 {
@@ -534,6 +552,7 @@ func TestRefsLocalOnly(t *testing.T) {
 			wire, err := EncodeCommand(c)
 			require.NoError(t, err)
 			p.committed("settle", i, wire)
+			p.hits["manual "+settleName(c.Kind)]++
 		case 7:
 			first, after := readRegisteredAssignments(t, p.plain, p.auto, 0)
 			if len(first) == 0 {
@@ -547,11 +566,20 @@ func TestRefsLocalOnly(t *testing.T) {
 			}
 			if c.Kind == AckMessage && rng.IntN(5) != 0 {
 				c.AssignmentAfter = &after
+				p.hits["auto ack with assignment page"]++
 			}
 			wire, err := EncodeCommand(c)
 			require.NoError(t, err)
 			p.committed("auto settle", i, wire)
+			p.hits["auto "+settleName(c.Kind)]++
 		}
 	}
 	require.NotEmpty(t, p.refs.state.Queues[queueName].Sessions)
+	if p.counters.retained > 0 {
+		p.hits["body ref retained"]++
+	}
+	for _, regime := range []string{"publish", "publish batch", "large body", "claim batch delivery", "claim delivery",
+		"manual ack", "manual requeue", "auto ack", "auto requeue", "auto ack with assignment page", "ref-held page skipped", "body ref retained"} {
+		require.NotZero(t, p.hits[regime], "the run never reached %q: %v", regime, p.hits)
+	}
 }

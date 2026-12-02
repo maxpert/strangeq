@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/internal/cluster"
 	"github.com/maxpert/amqp-go/internal/clusterproposal"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
@@ -49,7 +48,7 @@ func TestOwnedPublishNormalBurstAndSinglePreserveConfirmsAndAmbiguity(t *testing
 	b := NewClusterBroker(peer)
 	_, err := b.DeclareQueue(queue, true, false, false, nil)
 	require.NoError(t, err)
-	srv := &Server{Broker: b, Log: zap.NewNop(), Config: config.DefaultConfig()}
+	srv := &Server{Broker: b, Log: zap.NewNop(), Config: testConfig()}
 	conn, output := newPipeConnWithFrames(t)
 	ch := protocol.NewChannel(1, conn)
 	conn.Channels.Store(ch.ID, ch)

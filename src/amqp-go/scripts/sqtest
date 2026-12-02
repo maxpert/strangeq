@@ -1,0 +1,105 @@
+#!/bin/zsh
+# sqtest [-full] [-j N] [-budget SEC] PKG...
+#
+# Runs every PKG whole under -race, split into N parallel shards of one test
+# binary. Fast tier by default (-short); -full is the soak tier. One run per
+# machine: it takes /tmp/strangeq-test.lock itself.
+#
+# Exit 0 only if every listed top-level test reported a result, with zero FAIL,
+# zero DATA RACE and every shard inside its timeout. Per package it prints
+#   PKG  listed=N ran=N skip=K fail=F race=R rc=CODES wall=Ws shards=S1,S2,...
+# then failures, hung tests, tests missing a result, and OVER-BUDGET tests
+# (top-level tests over 10 s, fast tier only). Last line: SQTEST_EXIT=0|1.
+#
+# Shards are balanced by each test's last measured time (longest first onto
+# the least-loaded shard), cached in ${XDG_CACHE_HOME:-~/.cache}/sqtest.
+# Every t.TempDir lands in a private TMPDIR that is deleted on exit; logs are
+# kept only when the run fails.
+[[ -z $SQTEST_LOCKED ]] && SQTEST_LOCKED=1 exec lockf -k -t 1800 /tmp/strangeq-test.lock ${0:A} "$@"
+emulate -L zsh; setopt pipefail nonomatch
+SHORT=-test.short; MODE=short; J=6; BUDGET=120
+while [[ $1 == -* ]]; do
+  case $1 in
+    -full) SHORT=; MODE=full; BUDGET=1500;;
+    -j) J=$2; shift;;
+    -budget) BUDGET=$2; shift;;
+    *) print -u2 "sqtest: unknown flag $1"; exit 2;;
+  esac
+  shift
+done
+(( $# )) || { print -u2 "usage: sqtest [-full] [-j N] [-budget SEC] PKG..."; exit 2 }
+SRC=${0:A:h:h}
+CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/sqtest/$MODE; mkdir -p $CACHE
+OUT=$(mktemp -d ${${TMPDIR:-/tmp}%/}/sqtest.XXXXXX) # no "//": a t.TempDir path must equal its filepath.Clean
+export TMPDIR=$OUT/tmp; mkdir -p $TMPDIR            # every t.TempDir lands here and dies with it
+FR=$'\x16'                                          # test2json frame byte: marks real result lines
+G() { LC_ALL=C command grep -a "$@" }
+U() { LC_ALL=C sort -u "$@" }
+builder=
+trap '[[ -n $builder ]] && kill $builder 2>/dev/null; pkill -f "$OUT/" 2>/dev/null; rm -rf $OUT/tmp $OUT/*.test(N)' EXIT
+trap 'exit 130' INT TERM
+
+pkgs=(); names=()
+for p in "$@"; do
+  p=${${p#./}%/}
+  if [[ -z $p || $p == . ]]; then pkgs+=(.); names+=(root)
+  else pkgs+=(./$p); names+=(${p//\//_}); fi
+done
+
+# Build binary i+1 while binary i runs.
+( for i in {1..$#pkgs}; do
+    ( cd $SRC && go test -c -race -o $OUT/$names[i].test $pkgs[i] ) > $OUT/$names[i].build 2>&1
+    print $? > $OUT/$names[i].built
+  done ) &
+builder=$!
+
+bad=0; T0=$SECONDS
+for i in {1..$#pkgs}; do
+  pkg=$pkgs[i]; name=$names[i]
+  while [[ ! -e $OUT/$name.built ]]; do sleep 0.2; done
+  if [[ $(<$OUT/$name.built) != 0 ]]; then
+    print "BUILD-FAIL $pkg"; cat $OUT/$name.build; bad=1; continue
+  fi
+  [[ -x $OUT/$name.test ]] || { print "$pkg\tno tests"; continue }
+  ( cd $SRC/$pkg && $OUT/$name.test -test.list '.*' ) | G -E '^(Test|Fuzz|Example)' > $OUT/$name.list
+  listed=$(wc -l < $OUT/$name.list | tr -d ' ')
+  (( listed )) || { print "$pkg\tno tests"; continue }
+  # Longest-processing-time-first split; a test never measured weighs 1 s.
+  touch $CACHE/$name.tsv
+  awk 'FILENAME == ARGV[1] { t[$1]=$2; next } { print (($1 in t) ? t[$1] : 1) "\t" $1 }' \
+      $CACHE/$name.tsv $OUT/$name.list | sort -t$'\t' -k1,1gr |
+    awk -v j=$J -F'\t' '{ m=0; for (s=1; s<j; s++) if (load[s] < load[m]) m=s; load[m]+=$1; print m "\t" $2 }' \
+    > $OUT/$name.shards
+  t0=$SECONDS; pids=()
+  for s in {0..$((J-1))}; do
+    run=$(awk -F'\t' -v s=$s '$1==s { print $2 }' $OUT/$name.shards | paste -sd'|' -)
+    [[ -z $run ]] && continue
+    ( cd $SRC/$pkg
+      st=$SECONDS
+      timeout -k 10 $((BUDGET+30)) $OUT/$name.test -test.run "^($run)\$" $SHORT \
+        -test.count=1 -test.v=test2json -test.timeout=${BUDGET}s > $OUT/$name.$s.log 2>&1
+      print "$? $((SECONDS-st))" > $OUT/$name.$s.rc ) &
+    pids+=($!)
+  done
+  wait $pids
+  wall=$((SECONDS-t0))
+  cat $OUT/$name.*.log(N) | G -oE "$FR--- (PASS|FAIL|SKIP): [^ /]+ \([0-9.]+s\)" | LC_ALL=C tr -d $FR > $OUT/$name.results
+  G -oE '[^ ]+ \([0-9.]+s\)$' $OUT/$name.results | awk '{ gsub(/[()s]/, "", $2); print $1 "\t" $2 }' \
+    > $CACHE/$name.tsv.new && mv $CACHE/$name.tsv.new $CACHE/$name.tsv
+  ran=$(awk '{ print $3 }' $OUT/$name.results | U | LC_ALL=C comm -12 - <(U $OUT/$name.list) | wc -l | tr -d ' ')
+  skip=$(G -c '^--- SKIP: ' $OUT/$name.results)
+  fail=$(G -c '^--- FAIL: ' $OUT/$name.results)
+  race=$(cat $OUT/$name.*.log(N) | G -c 'WARNING: DATA RACE')
+  rcs=$(cat $OUT/$name.*.rc(N) | awk '{ print $1 }' | sort -u | paste -sd, -)
+  shards=$(for f in $OUT/$name.*.rc(N); do awk '{ print $2 }' $f; done | sort -rn | paste -sd, -)
+  print "$pkg\tlisted=$listed ran=$ran skip=$skip fail=$fail race=$race rc=$rcs wall=${wall}s shards=$shards"
+  G '^--- FAIL: ' $OUT/$name.results | sed 's/^/  /'
+  cat $OUT/$name.*.log(N) | LC_ALL=C tr -d $FR | G -E -A3 'panic: test timed out' | sed 's/^/  /'
+  (( ran == listed )) || awk '{ print $3 }' $OUT/$name.results | U | LC_ALL=C comm -13 - <(U $OUT/$name.list) |
+    head -20 | sed 's/^/  NO-RESULT /'
+  [[ -n $SHORT ]] && awk '{ t=$NF; gsub(/[()s]/, "", t); if (t+0 > 10) print "  OVER-BUDGET " $3 " " $NF }' $OUT/$name.results
+  [[ $ran == $listed && $fail == 0 && $race == 0 && $rcs == 0 ]] || bad=1
+done
+print "SQTEST_EXIT=$bad total=$((SECONDS-T0))s logs=$OUT"
+(( bad )) || rm -rf $OUT
+exit $bad

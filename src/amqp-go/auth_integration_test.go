@@ -56,7 +56,8 @@ func TestAuthenticationPLAIN(t *testing.T) {
 	writeRootTestAuthFile(t, authFile)
 
 	cfg := config.DefaultConfig()
-	cfg.Network.Address = ":15672"
+	addr := freeAddr(t)
+	cfg.Network.Address = addr
 	cfg.Storage.Path = t.TempDir()
 	cfg.Security.AuthenticationEnabled = true
 	cfg.Security.AuthenticationFilePath = authFile
@@ -79,7 +80,7 @@ func TestAuthenticationPLAIN(t *testing.T) {
 
 	// Test successful authentication with guest/guest
 	t.Run("SuccessfulAuthentication", func(t *testing.T) {
-		conn, err := amqp.Dial("amqp://guest:guest@localhost:15672/")
+		conn, err := amqp.Dial("amqp://guest:guest@" + addr + "/")
 		if err != nil {
 			t.Fatalf("Failed to connect with valid credentials: %v", err)
 		}
@@ -97,7 +98,7 @@ func TestAuthenticationPLAIN(t *testing.T) {
 
 	// Test failed authentication with wrong password
 	t.Run("FailedAuthentication", func(t *testing.T) {
-		conn, err := amqp.Dial("amqp://guest:wrongpass@localhost:15672/")
+		conn, err := amqp.Dial("amqp://guest:wrongpass@" + addr + "/")
 		if err == nil {
 			conn.Close()
 			t.Fatal("Expected authentication to fail with wrong password")
@@ -107,7 +108,7 @@ func TestAuthenticationPLAIN(t *testing.T) {
 
 	// Test failed authentication with unknown user
 	t.Run("UnknownUser", func(t *testing.T) {
-		conn, err := amqp.Dial("amqp://unknown:password@localhost:15672/")
+		conn, err := amqp.Dial("amqp://unknown:password@" + addr + "/")
 		if err == nil {
 			conn.Close()
 			t.Fatal("Expected authentication to fail with unknown user")
@@ -121,7 +122,8 @@ func TestAuthenticationANONYMOUS(t *testing.T) {
 	writeRootTestAuthFile(t, authFile)
 
 	cfg := config.DefaultConfig()
-	cfg.Network.Address = ":15673"
+	addr := freeAddr(t)
+	cfg.Network.Address = addr
 	cfg.Storage.Path = t.TempDir()
 	cfg.Security.AuthenticationEnabled = true
 	// Name the auth file the test wrote. Without it the path stays at the
@@ -148,7 +150,7 @@ func TestAuthenticationANONYMOUS(t *testing.T) {
 
 	// Test anonymous authentication (any credentials should work)
 	t.Run("AnonymousAccess", func(t *testing.T) {
-		conn, err := amqp.DialConfig("amqp://localhost:15673/", amqp.Config{
+		conn, err := amqp.DialConfig("amqp://"+addr+"/", amqp.Config{
 			SASL: []amqp.Authentication{
 				&anonymousAuth{},
 			},
@@ -172,7 +174,8 @@ func TestAuthenticationANONYMOUS(t *testing.T) {
 func TestAuthenticationDisabled(t *testing.T) {
 	// Start server with authentication disabled
 	cfg := config.DefaultConfig()
-	cfg.Network.Address = ":15674"
+	addr := freeAddr(t)
+	cfg.Network.Address = addr
 	cfg.Storage.Path = t.TempDir()
 	cfg.Security.AuthenticationEnabled = false
 
@@ -184,7 +187,7 @@ func TestAuthenticationDisabled(t *testing.T) {
 
 	// Test connection without authentication
 	t.Run("NoAuthentication", func(t *testing.T) {
-		conn, err := amqp.Dial("amqp://anything:anything@localhost:15674/")
+		conn, err := amqp.Dial("amqp://anything:anything@" + addr + "/")
 		if err != nil {
 			t.Fatalf("Failed to connect with disabled authentication: %v", err)
 		}
@@ -207,7 +210,8 @@ func TestAuthenticationWithMessaging(t *testing.T) {
 	writeRootTestAuthFile(t, authFile)
 
 	cfg := config.DefaultConfig()
-	cfg.Network.Address = ":15675"
+	addr := freeAddr(t)
+	cfg.Network.Address = addr
 	cfg.Storage.Path = t.TempDir()
 	cfg.Security.AuthenticationEnabled = true
 	cfg.Security.AuthenticationFilePath = authFile
@@ -229,7 +233,7 @@ func TestAuthenticationWithMessaging(t *testing.T) {
 	waitForListening(t, srv)
 
 	// Connect with valid credentials
-	conn, err := amqp.Dial("amqp://guest:guest@localhost:15675/")
+	conn, err := amqp.Dial("amqp://guest:guest@" + addr + "/")
 	if err != nil {
 		t.Fatalf("Failed to connect: %v", err)
 	}

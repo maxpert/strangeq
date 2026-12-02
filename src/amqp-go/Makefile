@@ -1,8 +1,6 @@
-.PHONY: build build-server build-perftest test bench-baseline bench-throughput bench-durable bench-large clean bench-gate bench-baseline-refresh conformance conformance-strangeq conformance-rabbitmq
+.PHONY: build build-server build-perftest test test-soak bench-baseline bench-throughput bench-durable bench-large clean bench-gate bench-baseline-refresh conformance conformance-strangeq conformance-rabbitmq
 
 AMQP_URL ?= amqp://guest:guest@localhost:5672/
-# The non-short broker suite includes multi-minute journal proof workloads.
-TEST_TIMEOUT ?= 60m
 
 VERSION ?= 0.1.0-dev
 COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
@@ -17,8 +15,12 @@ build-server:
 build-perftest:
 	go build -o perftest ./cmd/perftest
 
+# The CI tiers: test is the required fast tier, test-soak the nightly full suite.
 test:
-	go test -timeout $(TEST_TIMEOUT) ./...
+	go test -race -short -count=1 -timeout 10m ./...
+
+test-soak:
+	go test -race -count=1 -timeout 45m ./...
 
 # 1P-1C, 1KB messages, 30s: baseline latency and throughput
 bench-baseline: build-perftest

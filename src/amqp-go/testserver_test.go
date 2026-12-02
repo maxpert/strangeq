@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -110,6 +111,25 @@ func waitForListening(t testing.TB, srv *server.Server) {
 		time.Sleep(brokerStartupPollInterval)
 	}
 	require.FailNow(t, "server listener not ready")
+}
+
+// freePort returns a loopback port no listener holds. Every embedded broker in
+// this package binds one: sqtest runs a package as several shard processes,
+// and a per-process counter over a fixed base hands two shards the same port.
+func freePort(t testing.TB) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err, "reserve a loopback port")
+	_, port, err := net.SplitHostPort(l.Addr().String())
+	require.NoError(t, err)
+	require.NoError(t, l.Close(), "release the reserved port")
+	return port
+}
+
+// freeAddr is freePort as a loopback listen address.
+func freeAddr(t testing.TB) string {
+	t.Helper()
+	return "127.0.0.1:" + freePort(t)
 }
 
 // repoRelativeDataDir is the directory config.DefaultConfig() resolves

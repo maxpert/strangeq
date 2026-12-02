@@ -1361,6 +1361,9 @@ func (m *pmodel) pick(all []pop) *pop {
 		return op
 	}
 	if len(m.mustRun) > 0 && (m.rng.Intn(8) == 0 || m.step >= m.lateFrom) {
+		if op := m.towardLeftover(byName); op != nil {
+			return op
+		}
 		for _, name := range m.mustRun {
 			if op := byName(name); op.ok() {
 				return op
@@ -1384,6 +1387,64 @@ func (m *pmodel) pick(all []pop) *pop {
 		n -= all[i].weight
 	}
 	return &all[0]
+}
+
+// propLeftoverOps act on the deliveries an ended consumer left on the channel,
+// so they can run only after the op that ends it: a session failure leaves
+// ghosts, a basic.cancel leaves cancelled deliveries, and only if the consumer
+// still held some; an ending op that settled them all is steered again. Left
+// to the weights, whether any are there when such an op is drawn is luck, and
+// short runs missed them.
+var propLeftoverOps = map[string]string{
+	"ghost_ack": "failure", "ghost_multiple": "failure", "ghost_recover": "failure",
+	"cancelled_settle": "cancel",
+}
+
+// towardLeftover runs pending leftover ops before any other required op (the
+// others may sweep the leftovers away) and, when none can run, returns the
+// next op on the way: with leftovers, the consumer ghost_recover needs;
+// without, the ending op, or the live consumer, prefetch and deliveries it
+// needs. reopen comes first in pick, so the channel is alive here.
+func (m *pmodel) towardLeftover(byName func(string) *pop) *pop {
+	ender := ""
+	for _, name := range m.mustRun {
+		e, ok := propLeftoverOps[name]
+		if !ok {
+			continue
+		}
+		if op := byName(name); op.ok() {
+			return op
+		}
+		if ender == "" {
+			ender = e
+		}
+	}
+	if ender == "" {
+		return nil
+	}
+	leftovers := len(m.cancelledTags())
+	if ender == "failure" {
+		leftovers = len(m.ghostTags())
+	}
+	var next string
+	switch {
+	case leftovers > 0:
+		next = "consume"
+	case m.running(2):
+		next = ender
+	case m.cur.prefetch < 2:
+		next = "qos"
+	case m.live == nil:
+		next = "consume"
+	case m.live.prefetch < 2:
+		next = "cancel" // basic.qos changes the prefetch of later consumers only
+	default:
+		next = "publish"
+	}
+	if op := byName(next); op.ok() {
+		return op
+	}
+	return nil
 }
 
 func (m *pmodel) exec(op *pop) {

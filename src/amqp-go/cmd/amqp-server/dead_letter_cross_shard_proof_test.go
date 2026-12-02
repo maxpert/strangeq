@@ -20,7 +20,9 @@ type dlCrossShape int
 const (
 	// The DLQ consumer starts after the publishers stop.
 	dlCrossBacklog dlCrossShape = iota
-	// The DLQ consumer runs during the fill, so only pending dead letters hold bodies at pressure.
+	// The DLQ consumer runs during the fill, paced slower than the fill so its backlog
+	// grows in the DLQ, where the source's depth gate can't see it, and the journal
+	// reaches the alarm. It runs at full speed once publishers stop.
 	dlCrossFromStart
 	// No DLQ consumer until the whole backlog sits in the DLQ and the source is deleted.
 	dlCrossDeleteSource
@@ -100,8 +102,11 @@ func dlCrossRun(t *testing.T, shape dlCrossShape) {
 	const (
 		source, dlq, dlx = "dl-source", "dl-dlq", "dl-dlx"
 		fillSize         = 65536
-		parityBound      = 60 * time.Second
-		moveBound        = 120 * time.Second
+		// The alarm fires 5-7 s into the fill under -race (measured); the stall
+		// then takes at most the 30 s trickle cap below.
+		fillBound   = 90 * time.Second
+		parityBound = 60 * time.Second
+		moveBound   = 120 * time.Second
 		// 1 GiB quota: reserve 64 MiB, frame headroom 64 MiB. F is the followers'
 		// append refusal line (limit - 96 MiB), C the bounded ceiling (limit - 112 MiB).
 		quota        = int64(1 << 30)
@@ -277,9 +282,13 @@ func dlCrossRun(t *testing.T, shape dlCrossShape) {
 	}()
 	if shape == dlCrossFromStart {
 		startDLQConsumer()
+		currentDLQConsumer().pace.Store(int64(2 * time.Millisecond))
 	}
 
 	// Step 1: publishers fill until the journal alarm raises and the confirms stall.
+	// The alarm is the cluster's: a disk alarm on any node blocks publishers on every
+	// node, as in RabbitMQ, and the followers usually cross the line first, so the
+	// fill watches every node, the same as the drain below.
 	stop := make(chan struct{})
 	pubConn, err := amqp.Dial(nodes[0].amqpURL())
 	require.NoError(t, err)
@@ -290,7 +299,8 @@ func dlCrossRun(t *testing.T, shape dlCrossShape) {
 	started := time.Now()
 	lastAcked, lastChange, lastLog := int64(-1), time.Now(), time.Now()
 	var firstAlarm time.Time
-	proofWaitFor(t, 4*time.Minute, "publishers to stall at the alarm band", func() bool {
+	var alarmedNodes []int
+	proofWaitFor(t, fillBound, "publishers to stall at the alarm band", func() bool {
 		if time.Since(lastLog) > 5*time.Second {
 			lastLog = time.Now()
 			logState("fill", started)
@@ -298,22 +308,30 @@ func dlCrossRun(t *testing.T, shape dlCrossShape) {
 		if a := pub.acked.Load(); a != lastAcked {
 			lastAcked, lastChange = a, time.Now()
 		}
-		if nodes[0].broker.AlarmState()&server.AlarmDisk == 0 {
+		if !alarmedAny() {
 			return false
 		}
 		if firstAlarm.IsZero() {
 			firstAlarm = time.Now()
+			for i := range nodes {
+				if nodes[i].broker.AlarmState()&server.AlarmDisk != 0 {
+					alarmedNodes = append(alarmedNodes, i+1)
+				}
+			}
 		}
 		// Moves can keep a trickle of confirms flowing, so a stall is not required forever.
 		return time.Since(lastChange) > 4*time.Second || time.Since(firstAlarm) > 30*time.Second
 	})
 	require.Zero(t, pub.nacked.Load(), "publishers were nacked instead of held by the alarm")
 	logState("fill-done", started)
-	t.Logf("publishers stalled with %d confirmed, %d nacked", pub.acked.Load(), pub.nacked.Load())
+	t.Logf("publishers stalled with %d confirmed, %d nacked; the alarm fired %v into the fill on nodes %v", pub.acked.Load(), pub.nacked.Load(), firstAlarm.Sub(started).Round(100*time.Millisecond), alarmedNodes)
 
 	// Step 2: stop publishers. A parked publish holds its connection, so drop it without waiting.
 	close(stop)
 	go func() { _ = pubConn.Close() }()
+	if shape == dlCrossFromStart {
+		currentDLQConsumer().pace.Store(0)
+	}
 	stopped := time.Now()
 	_, _, clearLine, ok := nodes[0].node.JournalAlarmBand()
 	require.True(t, ok)

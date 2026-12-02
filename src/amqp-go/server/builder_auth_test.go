@@ -41,7 +41,7 @@ func writeTestAuthFile(t *testing.T, path string) {
 
 func newAuthTestConfig(t *testing.T) *config.AMQPConfig {
 	t.Helper()
-	cfg := config.DefaultConfig()
+	cfg := testConfig()
 	cfg.Storage.Path = t.TempDir()
 	cfg.Network.Address = "127.0.0.1:0"
 	cfg.Network.MaxConnections = 100

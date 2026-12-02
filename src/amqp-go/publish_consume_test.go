@@ -20,11 +20,12 @@ import (
 // TestBasicPublishConsume tests basic message publishing and consumption
 func TestBasicPublishConsume(t *testing.T) {
 	// Start a server in a goroutine
-	srv := newIsolatedTestServer(t, isolatedTestConfig(t, ":5690")) // Use a different port to avoid conflicts
+	addr := freeAddr(t)
+	srv := newIsolatedTestServer(t, isolatedTestConfig(t, addr))
 	waitForListening(t, srv)
 
 	// Connect using the standard AMQP client
-	conn, err := amqp.Dial("amqp://guest:guest@localhost:5690//")
+	conn, err := amqp.Dial("amqp://guest:guest@" + addr + "//")
 	require.NoError(t, err, "Should connect to server")
 	defer conn.Close()
 
@@ -83,11 +84,12 @@ func TestBasicPublishConsume(t *testing.T) {
 // TestManualAcknowledgment tests manual message acknowledgment
 func TestManualAcknowledgment(t *testing.T) {
 	// Start a server in a goroutine
-	srv := newIsolatedTestServer(t, isolatedTestConfig(t, ":5691")) // Use a different port to avoid conflicts
+	addr := freeAddr(t)
+	srv := newIsolatedTestServer(t, isolatedTestConfig(t, addr))
 	waitForListening(t, srv)
 
 	// Connect using the standard AMQP client
-	conn, err := amqp.Dial("amqp://guest:guest@localhost:5691//")
+	conn, err := amqp.Dial("amqp://guest:guest@" + addr + "//")
 	require.NoError(t, err, "Should connect to server")
 	defer conn.Close()
 
@@ -150,11 +152,12 @@ func TestManualAcknowledgment(t *testing.T) {
 // TestMessageRejection tests message rejection with requeuing
 func TestMessageRejection(t *testing.T) {
 	// Start a server in a goroutine
-	srv := newIsolatedTestServer(t, isolatedTestConfig(t, ":5692")) // Use a different port to avoid conflicts
+	addr := freeAddr(t)
+	srv := newIsolatedTestServer(t, isolatedTestConfig(t, addr))
 	waitForListening(t, srv)
 
 	// Connect using the standard AMQP client
-	conn, err := amqp.Dial("amqp://guest:guest@localhost:5692//")
+	conn, err := amqp.Dial("amqp://guest:guest@" + addr + "//")
 	require.NoError(t, err, "Should connect to server")
 	defer conn.Close()
 
@@ -217,11 +220,12 @@ func TestMessageRejection(t *testing.T) {
 // TestMultipleConsumers tests multiple consumers on the same queue
 func TestMultipleConsumers(t *testing.T) {
 	// Start a server in a goroutine
-	srv := newIsolatedTestServer(t, isolatedTestConfig(t, ":5694")) // Use a different port to avoid conflicts
+	addr := freeAddr(t)
+	srv := newIsolatedTestServer(t, isolatedTestConfig(t, addr))
 	waitForListening(t, srv)
 
 	// Connect using the standard AMQP client
-	conn, err := amqp.Dial("amqp://guest:guest@localhost:5694//")
+	conn, err := amqp.Dial("amqp://guest:guest@" + addr + "//")
 	require.NoError(t, err, "Should connect to server")
 	defer conn.Close()
 
@@ -326,11 +330,12 @@ func TestMultipleConsumers(t *testing.T) {
 // TestNegativeAcknowledgment tests message negative acknowledgment (nack)
 func TestNegativeAcknowledgment(t *testing.T) {
 	// Start a server in a goroutine
-	srv := newIsolatedTestServer(t, isolatedTestConfig(t, ":5695")) // Use a different port to avoid conflicts
+	addr := freeAddr(t)
+	srv := newIsolatedTestServer(t, isolatedTestConfig(t, addr))
 	waitForListening(t, srv)
 
 	// Connect using the standard AMQP client
-	conn, err := amqp.Dial("amqp://guest:guest@localhost:5695//")
+	conn, err := amqp.Dial("amqp://guest:guest@" + addr + "//")
 	require.NoError(t, err, "Should connect to server")
 	defer conn.Close()
 
@@ -404,8 +409,6 @@ func TestNegativeAcknowledgment(t *testing.T) {
 // contract).
 // ============================================================================
 
-var stageBPortCounter atomic.Int64
-
 // stageBBody builds a deterministic, seed-distinct body of length n so a swapped
 // or overwritten buffer is detectable.
 func stageBBody(seed byte, n int) []byte {
@@ -420,8 +423,7 @@ func stageBBody(seed byte, n int) []byte {
 // messages survive a restart onto the same dir) and returns it with its URI.
 func stageBServer(t *testing.T, dir string) (*server.Server, string) {
 	t.Helper()
-	port := 18900 + int(stageBPortCounter.Add(1))
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	addr := freeAddr(t)
 	cfg := config.DefaultConfig()
 	cfg.Network.Address = addr
 	cfg.Storage.Path = dir
