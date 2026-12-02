@@ -39,7 +39,8 @@ StrangeQ is a single binary that serves AMQP 0-9-1 and MQTT 3.1.1 and 5.0, with 
 
 - A subset of the RabbitMQ 4.4 management HTTP API, including definitions import and export (with a dry-run mode).
 - Users carry RabbitMQ-style `password_hash` and `hashing_algorithm`, and `POST /api/auth/hash_password` produces the default salted SHA-256 form.
-- Configure, write and read permissions per user, and topic permissions.
+- Configure, write and read permissions per user.
+- Users, permissions and MQTT topic ACLs can be provisioned at runtime over the HTTP API. Changes are replicated to every cluster node and enforced on MQTT publish and subscribe.
 - Tested with pika, amqplib and amqp091-go. An opt-in [interop suite](src/amqp-go/docs/rabbitmq-tests.md) runs the same checks against a real RabbitMQ.
 
 ## How clustering works
@@ -151,7 +152,7 @@ StrangeQ is under active development. The Raft journal, clustering and MQTT are 
 - `x-max-priority`, `x-priority`, `x-single-active-consumer` and `x-queue-mode` are accepted and ignored. `x-queue-type: stream` is refused. There are no policies, streams, federation or shovel.
 - Prefetch by size is not supported, and a consumer holds at most 2000 unacknowledged deliveries.
 - A publish routed to several queues commits per queue, so a failure can leave a partial fanout. A confirm-mode publisher receives `basic.nack`, as with RabbitMQ.
-- The shard count is fixed for the life of a cluster. Downgrading a cluster's on-disk data to an older incompatible format is not supported.
+- Queues are placed on a fixed set of Raft shards (32 by default) chosen when the cluster is created, rather than one Raft group per quorum queue as in RabbitMQ. The shard count cannot be changed later.
 - At-least-once dead letters with no route keep their journal space, and can fill the quota if nothing is bound to the dead-letter exchange.
 
 ## Contributing
