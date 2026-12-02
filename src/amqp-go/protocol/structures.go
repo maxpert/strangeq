@@ -924,6 +924,9 @@ type PendingMessage struct {
 	// at teardown. PutPendingMessage asserts it is invalid (zeroed): the lease
 	// must already be aborted or transferred by then.
 	LeaseToken PublishLeaseToken
+	// PooledBody is set when Body is a donated pooled frame payload (see
+	// Frame.PooledPayload): the message is its only holder.
+	PooledBody bool
 }
 
 // Consumer represents a message consumer

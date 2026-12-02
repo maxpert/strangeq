@@ -31,7 +31,7 @@ func EncodeAssignmentRequest(request AssignmentRequest) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return appendFrame(assignmentRequestTag, kindAssignmentRequest, 0, meta, 0, 0)
+	return appendFrame(assignmentRequestTag, kindAssignmentRequest, 0, meta, 0, nil)
 }
 
 func DecodeAssignmentRequest(data []byte) (AssignmentRequest, error) {
@@ -161,7 +161,7 @@ func assignmentPageFrame(tag byte, header assignmentPageHeader, bodySize int) ([
 	if err != nil {
 		return nil, err
 	}
-	return appendFrame(tag, kindAssignmentPage, 0, meta, bodySize, 0)
+	return appendFrame(tag, kindAssignmentPage, 0, meta, bodySize, nil)
 }
 
 func decodeAssignmentPageHeader(data []byte, tag byte) (assignmentPageHeader, []byte, error) {

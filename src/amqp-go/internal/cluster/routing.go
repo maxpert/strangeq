@@ -265,6 +265,10 @@ func (n *Node) tryRouteWithAssignment(ctx context.Context, id uint64, data []byt
 			case routeWait:
 				wire, wireErr = client.Wait(attempt, addr, frame)
 			default:
+				if owned != nil {
+					// net/http can read a request body after RoundTrip returns.
+					owned.Escape()
+				}
 				wire, wireErr = client.CommandForGroup(attempt, addr, id, data)
 			}
 		}
@@ -390,7 +394,7 @@ func (n *Node) TrySubmitOrderedLocal(ctx context.Context, queue string, data []b
 // proposed.
 func (n *Node) submitOrderedLocal(ctx context.Context, id uint64, data []byte) (wait func(context.Context) ([]byte, error), local bool, err error) {
 	deadline := time.Now().Add(requestTimeout)
-	proposed, early := n.executeProposalAsync(ctx, id, data, nil)
+	proposed, early := n.executeProposalAsync(ctx, id, data)
 	if proposed == nil {
 		switch early.code {
 		case redirect, unavailable:
@@ -448,10 +452,11 @@ func (n *Node) executeProposal(ctx context.Context, id uint64, data []byte, owne
 	if owned != nil && owned.Available() {
 		result, err = g.ProposeOwned(ctx, owned)
 	} else {
-		// A gathered proposal can later be safely rejected. Only the
-		// existing unavailable/redirect route permits reaching this retry;
-		// uncertain results leave retryRoute immediately. Preserve its
-		// old semantics with an ordinary copy after ownership was consumed.
+		// An earlier attempt took ownership and was safely rejected. Only
+		// the unavailable/redirect route permits reaching this retry;
+		// uncertain results leave retryRoute immediately. Retry with an
+		// ordinary copy: the submission keeps the bytes until SubmitOwned
+		// returns.
 		result, err = g.Propose(ctx, data)
 	}
 	if err == nil {
@@ -484,18 +489,12 @@ func (n *Node) proposalTarget(id uint64, data []byte) (g *clusterraft.Group, ear
 // executeProposalAsync is executeProposal split at the point the entry is in
 // RawNode. A nil wait means the request ended before the log and early is its
 // reply; otherwise wait blocks for the commit and returns the final reply.
-func (n *Node) executeProposalAsync(ctx context.Context, id uint64, data []byte, owned *clusterproposal.Submission) (wait func(context.Context) reply, early reply) {
+func (n *Node) executeProposalAsync(ctx context.Context, id uint64, data []byte) (wait func(context.Context) reply, early reply) {
 	g, early := n.proposalTarget(id, data)
 	if g == nil {
 		return nil, early
 	}
-	var raftWait func(context.Context) ([]byte, error)
-	var err error
-	if owned != nil && owned.Available() {
-		raftWait, err = g.ProposeOwnedAsync(ctx, owned)
-	} else {
-		raftWait, err = g.ProposeAsync(ctx, data)
-	}
+	raftWait, err := g.ProposeAsync(ctx, data)
 	if err != nil {
 		return nil, n.proposalReply(err, g.Status)
 	}

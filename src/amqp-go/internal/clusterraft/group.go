@@ -265,6 +265,10 @@ func (n *journalGroupNode) openValidatedGroup(config Config) (_ *Group, err erro
 			return nil, err
 		}
 	}
+	// DisableProposalForwarding: RawNode clones a proposal only when a leader
+	// appends it; a follower would forward the caller's bytes uncloned in
+	// r.msgs past Propose's return, and ProposeOwned's caller recycles them
+	// then (TestFollowerDropsProposalsInsteadOfForwarding).
 	g.node, err = raft.NewRawNode(&raft.Config{
 		ID: config.ID, Storage: g.store, Applied: g.applied, ElectionTick: 10, HeartbeatTick: 2,
 		PreVote: true, CheckQuorum: true, DisableProposalForwarding: true, AsyncStorageWrites: true,
@@ -807,54 +811,51 @@ func newProposalCommand(id key, data []byte) []byte {
 
 // ProposeOwned consumes the final encoder allocation only after the same
 // leader/pending/storage admission as Propose. It saves its full command copy;
-// Raft still makes its existing immutable entry clone.
+// the leader's RawNode append makes the entry's immutable clone. It never
+// gathers and a follower never forwards, so the taken command is in RawNode
+// (cloned) before it returns and the caller may recycle the allocation once
+// its routing operation ends.
 func (g *Group) ProposeOwned(ctx context.Context, owned *clusterproposal.Submission) ([]byte, error) {
-	w, _, err := g.acceptOwned(ctx, owned, true)
+	w, err := g.acceptOwned(ctx, owned)
 	if err != nil {
 		return nil, err
 	}
 	return w.wait(ctx)
 }
 
-// ProposeOwnedAsync is ProposeAsync for an owned submission.
-func (g *Group) ProposeOwnedAsync(ctx context.Context, owned *clusterproposal.Submission) (wait func(context.Context) ([]byte, error), err error) {
-	w, accepted, err := g.acceptOwned(ctx, owned, false)
-	return w.asyncWait(accepted, err)
-}
-
-func (g *Group) acceptOwned(ctx context.Context, owned *clusterproposal.Submission, useGather bool) (proposalWaiter, bool, error) {
+func (g *Group) acceptOwned(ctx context.Context, owned *clusterproposal.Submission) (proposalWaiter, error) {
 	data := owned.Command()
 	if data == nil {
-		return proposalWaiter{}, false, clusterproposal.ErrConsumed
+		return proposalWaiter{}, clusterproposal.ErrConsumed
 	}
 	var charge int64
 	if g.addsNoBody != nil {
 		var err error
 		if charge, err = g.admitUnderPressure(data, nil, nil); err != nil {
-			return proposalWaiter{}, false, err
+			return proposalWaiter{}, err
 		}
 	}
 	inputBytes, err := g.proposalInputBytes(len(data))
 	if err != nil {
 		g.releaseBounded(charge)
-		return proposalWaiter{}, false, err
-	}
-	var gather time.Duration
-	if useGather && g.cfg.GatherProposal != nil {
-		gather = g.cfg.GatherProposal(data)
+		return proposalWaiter{}, err
 	}
 	var handedOver bool
-	w, accepted, err := g.accept(ctx, inputBytes, false, func(id key) error {
+	// gather is 0: a gathered taken command would wait outside RawNode,
+	// uncloned, after this returns, and the caller recycles its pooled storage
+	// then (TestOwnedProposalIsInRawNodeWhenAccepted). accept's leader check
+	// and DisableProposalForwarding keep it off the uncloned follower path.
+	w, _, err := g.accept(ctx, inputBytes, false, func(id key) error {
 		var err error
 		if !g.cfg.ProcessDurability || !g.store.node.writer.durability.processAllowed() {
 			// Activation can fence the process owner after the routing check.
 			command := newProposalCommand(id, data)
 			owned.Discard()
-			err = g.proposeOrdinary(command, gather)
+			err = g.proposeOrdinary(command, 0)
 		} else {
 			var command []byte
 			if command, err = owned.Take(id[:]); err == nil {
-				err = g.proposeOrdinary(command, gather)
+				err = g.proposeOrdinary(command, 0)
 			}
 		}
 		if err == nil && charge != 0 {
@@ -866,7 +867,7 @@ func (g *Group) acceptOwned(ctx context.Context, owned *clusterproposal.Submissi
 	if !handedOver {
 		g.releaseBounded(charge)
 	}
-	return w, accepted, err
+	return w, err
 }
 
 func (g *Group) propose(ctx context.Context, inputBytes uint64, configuration bool, submit func(key) error) ([]byte, error) {

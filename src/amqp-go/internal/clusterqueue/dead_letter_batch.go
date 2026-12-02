@@ -49,7 +49,7 @@ func encodeDeadLetterPublishBatch(queue string, incarnation QueueID, records []D
 		flags = max(flags, record.Record.packedVersion())
 	}
 	command := QueueCommand{Kind: PublishDeadLetterBatch, Queue: queue, Incarnation: incarnation, CommandDedup: dedup}
-	frame, err := commandFrame(&command, flags, size, 0)
+	frame, err := commandFrame(&command, flags, size, nil)
 	if err != nil {
 		return nil, err
 	}

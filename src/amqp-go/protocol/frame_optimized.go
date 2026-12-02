@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+
+	"github.com/maxpert/amqp-go/internal/bufpool"
 )
 
 // Optimized frame operations for high-performance use cases.
@@ -23,6 +25,16 @@ import (
 // For typical use cases, the standard frame operations are sufficient.
 
 const MaxInboundFrameSize = 128 * 1024 * 1024
+
+// bodyPayloads holds retired payloads of large body frames: 32 KiB up to the
+// default 128 KiB frame-max, in 8 KiB granules (the page size the Go heap
+// already rounds such allocations to, so a body that is never released costs
+// what a plain allocation would), at most 8 MiB retired.
+var bodyPayloads = bufpool.New(32<<10, 8<<10, 16, 8<<20)
+
+// ReleaseBody retires a pooled frame payload (Frame.PooledPayload) once its
+// last reader has finished. The caller must hold the only reference to it.
+func ReleaseBody(body []byte) { bodyPayloads.Put(body) }
 
 // checkFrameSize rejects a frame whose total wire size exceeds maxSize.
 // maxSize == 0 means "no negotiated limit" and applies MaxInboundFrameSize:
@@ -81,7 +93,19 @@ func ReadFrameOptimizedWithLimit(reader io.Reader, maxSize uint32) (*Frame, erro
 	// 64 KiB shape, 64 frames cost 65 underlying reads either way (1
 	// fill/frame, because the frame is larger than the 64 KiB buffer, so a refill
 	// is owed regardless).
-	payload := make([]byte, size)
+	//
+	// A large body frame takes its payload from bodyPayloads (see ReleaseBody);
+	// ReadFull writes every byte of it.
+	var payload []byte
+	if frameType == FrameBody {
+		payload = bodyPayloads.Get(int(size))
+	}
+	pooled := payload != nil
+	if pooled {
+		payload = payload[:size]
+	} else {
+		payload = make([]byte, size)
+	}
 	if size > 0 {
 		if _, err = io.ReadFull(reader, payload); err != nil {
 			return nil, err
@@ -100,6 +124,7 @@ func ReadFrameOptimizedWithLimit(reader io.Reader, maxSize uint32) (*Frame, erro
 	frame.Channel = channel
 	frame.Size = size
 	frame.Payload = payload
+	frame.PooledPayload = pooled
 	return frame, nil
 }
 

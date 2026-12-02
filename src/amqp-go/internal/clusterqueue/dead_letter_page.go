@@ -65,7 +65,7 @@ func (m *Machine) CaptureDeadLetterLanePage(after, through, lane, lanes uint64, 
 		if err != nil {
 			return nil, err
 		}
-		frame, err := appendFrame(frameTag, kindDeadLetterPage, 0, meta, wireBytes, 0)
+		frame, err := appendFrame(frameTag, kindDeadLetterPage, 0, meta, wireBytes, nil)
 		if err != nil {
 			return nil, err
 		}

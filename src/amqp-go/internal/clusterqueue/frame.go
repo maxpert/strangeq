@@ -3,6 +3,7 @@ package clusterqueue
 import (
 	"encoding/binary"
 
+	"github.com/maxpert/amqp-go/internal/clusterproposal"
 	"github.com/tinylib/msgp/msgp"
 )
 
@@ -65,14 +66,45 @@ func metaCap(kind byte) int {
 	return metaCapSmall
 }
 
-// appendFrame allocates the whole frame once: reserved bytes, the prefix, meta and room for
-// bodySize more. It returns len = reserved+framePrefix+len(meta), and the caller appends exactly
-// bodySize bytes, so len == cap at the end.
-func appendFrame(tag, kind, flags byte, meta []byte, bodySize, reserved int) ([]byte, error) {
+// ownedFrame asks appendFrame for the proposal-key room an owned command
+// reserves before its frame, and records the pooled storage the frame went
+// into, if any.
+type ownedFrame struct{ backing []byte }
+
+// adopt hands the finished frame (len == cap) to a proposal owner.
+func (f *ownedFrame) adopt(frame []byte) (*clusterproposal.Owned, error) {
+	if f.backing == nil {
+		return clusterproposal.Adopt(frame)
+	}
+	if len(frame) != cap(frame) || &frame[:1][0] != &f.backing[:1][0] {
+		// An overfilled encoder reallocated away from the pooled storage.
+		return nil, ErrInvalidCommand
+	}
+	return clusterproposal.AdoptPooled(f.backing, len(frame))
+}
+
+// appendFrame allocates the whole frame once: the owned key room (when owned is non-nil), the
+// prefix, meta and room for bodySize more. It returns len = reserved+framePrefix+len(meta), and
+// the caller appends exactly bodySize bytes, so len == cap at the end.
+func appendFrame(tag, kind, flags byte, meta []byte, bodySize int, owned *ownedFrame) ([]byte, error) {
 	if len(meta) > metaCap(kind) || bodySize > maxFrame-framePrefix-len(meta) {
 		return nil, ErrCapacity
 	}
-	out := make([]byte, reserved+framePrefix+len(meta), reserved+framePrefix+len(meta)+bodySize)
+	reserved := 0
+	var backing []byte
+	if owned != nil {
+		reserved = clusterproposal.PrefixBytes
+		backing = clusterproposal.Storage(reserved + framePrefix + len(meta) + bodySize)
+		owned.backing = backing
+	}
+	size := reserved + framePrefix + len(meta)
+	var out []byte
+	if backing != nil {
+		// Pooled storage is not zeroed; every byte past the key is written below or appended.
+		out = backing[: size : size+bodySize]
+	} else {
+		out = make([]byte, size, size+bodySize)
+	}
 	frame := out[reserved:]
 	frame[0], frame[1], frame[2] = tag, kind, flags
 	binary.BigEndian.PutUint32(frame[3:7], uint32(len(meta)))
@@ -116,7 +148,7 @@ func replyFrame(r *QueueResponse, bodySize int) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return appendFrame(frameTag, kindReply, 0, meta, bodySize, 0)
+	return appendFrame(frameTag, kindReply, 0, meta, bodySize, nil)
 }
 
 // decodeReply fills r, which it zeroes first, and returns the reply body.

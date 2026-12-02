@@ -48,7 +48,7 @@ func EncodeDeadLetterRefMoves(queue string, incarnation QueueID, records []DeadL
 		return nil, ErrCapacity
 	}
 	command := QueueCommand{Kind: MoveDeadLetterRefs, Queue: queue, Incarnation: incarnation}
-	frame, err := commandFrame(&command, 0, size, 0)
+	frame, err := commandFrame(&command, 0, size, nil)
 	if err != nil {
 		return nil, err
 	}

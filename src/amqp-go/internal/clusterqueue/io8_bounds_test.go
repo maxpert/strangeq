@@ -35,7 +35,7 @@ func io8bFrame(t testing.TB, tag, kind byte, meta msgp.Marshaler, body []byte) [
 	t.Helper()
 	encoded, err := meta.MarshalMsg(nil)
 	require.NoError(t, err)
-	frame, err := appendFrame(tag, kind, 0, encoded, len(body), 0)
+	frame, err := appendFrame(tag, kind, 0, encoded, len(body), nil)
 	require.NoError(t, err)
 	return append(frame, body...)
 }
@@ -221,7 +221,7 @@ func io8MetaOf(t testing.TB, frame []byte) (tag, kind, flags byte, meta []byte) 
 
 // io8Rebuilt is a frame of the same tag, kind and flags as seed around other metadata and no body.
 func io8Rebuilt(seed, meta []byte) []byte {
-	frame, err := appendFrame(seed[0], seed[1], seed[2], meta, 0, 0)
+	frame, err := appendFrame(seed[0], seed[1], seed[2], meta, 0, nil)
 	if err != nil {
 		panic(err)
 	}

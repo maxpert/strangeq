@@ -17,8 +17,12 @@ import (
 
 func TestIO8AppendFrameIsOneExactAllocation(t *testing.T) {
 	meta := []byte{0x81, 0xa1, 'q', 0xa1, 'x'}
-	for _, reserved := range []int{0, 16} {
-		frame, err := appendFrame(frameTag, byte(PublishMessage), flagPacked, meta, 6, reserved)
+	for _, owned := range []*ownedFrame{nil, {}} {
+		reserved := 0
+		if owned != nil {
+			reserved = 16
+		}
+		frame, err := appendFrame(frameTag, byte(PublishMessage), flagPacked, meta, 6, owned)
 		require.NoError(t, err)
 		require.Equal(t, reserved+framePrefix+len(meta), len(frame))
 		require.Equal(t, len(frame)+6, cap(frame), "room for the body and nothing more")
@@ -32,18 +36,18 @@ func TestIO8AppendFrameIsOneExactAllocation(t *testing.T) {
 		require.Equal(t, meta, gotMeta)
 		require.Equal(t, []byte("abcdef"), gotBody)
 	}
-	frame, err := appendFrame(frameTag, byte(ListQueues), 0, meta, 0, 0)
+	frame, err := appendFrame(frameTag, byte(ListQueues), 0, meta, 0, nil)
 	require.NoError(t, err)
 	_, _, _, body, err := parseFrame(frame, frameTag)
 	require.NoError(t, err)
 	require.Nil(t, body, "a zero bodyLen has a nil body")
 
-	_, err = appendFrame(frameTag, byte(ListQueues), 0, meta, maxFrame, 0)
+	_, err = appendFrame(frameTag, byte(ListQueues), 0, meta, maxFrame, nil)
 	require.ErrorIs(t, err, ErrCapacity)
 }
 
 func TestIO8ParseFrameRefusesMalformedFrames(t *testing.T) {
-	good, err := appendFrame(frameTag, byte(ExpireSessions), 0, []byte{0x80}, 0, 0)
+	good, err := appendFrame(frameTag, byte(ExpireSessions), 0, []byte{0x80}, 0, nil)
 	require.NoError(t, err)
 	_, _, _, _, err = parseFrame(good, frameTag)
 	require.NoError(t, err)
@@ -202,7 +206,7 @@ func TestIO8MetaCapFitsMaximalValid(t *testing.T) {
 
 // metaFrame wraps hand-built msgp metadata in a command-tag frame, with no validation.
 func metaFrame(kind, flags byte, meta, body []byte) []byte {
-	frame, err := appendFrame(frameTag, kind, flags, meta, len(body), 0)
+	frame, err := appendFrame(frameTag, kind, flags, meta, len(body), nil)
 	if err != nil {
 		panic(err)
 	}
@@ -239,7 +243,7 @@ func encodeCommandFrame(c QueueCommand, body []byte) ([]byte, error) {
 	if c.AutoAssign {
 		flags |= flagAutoAssign
 	}
-	frame, err := commandFrame(&c, flags, len(body), 0)
+	frame, err := commandFrame(&c, flags, len(body), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -252,7 +256,7 @@ func encodeCommandFrameHeader(c QueueCommand, bodySize int) ([]byte, error) {
 	if c.AutoAssign {
 		flags |= flagAutoAssign
 	}
-	return commandFrame(&c, flags, bodySize, 0)
+	return commandFrame(&c, flags, bodySize, nil)
 }
 
 // encodeReplyFrame is the reply frame of r around body, built the way the machine builds it.

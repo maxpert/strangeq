@@ -82,27 +82,16 @@ func TestProposalChargesReleasedAfterAppend(t *testing.T) {
 	require.Zero(t, q.boundedBytes(), "a refusal before the log gives its charge back")
 }
 
-// The async paths hand the charge to the group like the synchronous ones, so
+// The async path hands the charge to the group like the synchronous one, so
 // windowed publishes don't leave bounded charged and the node pressured.
 func TestAsyncProposalChargesReleasedAfterAppend(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	group, q, _ := openBoundedGroup(t, 128*mib, 4<<20, 0, true)
-	ownedSubmission := func() *clusterproposal.Submission {
-		owned, err := clusterproposal.Adopt(make([]byte, clusterproposal.PrefixBytes+4<<10))
-		require.NoError(t, err)
-		submission, err := owned.Begin()
-		require.NoError(t, err)
-		return submission
-	}
 	for range 64 {
 		wait, err := group.ProposeAsync(ctx, boundedCommand('p', 4<<10))
 		require.NoError(t, err)
-		ownedWait, err := group.ProposeOwnedAsync(ctx, ownedSubmission())
-		require.NoError(t, err)
 		_, err = wait(ctx)
-		require.NoError(t, err)
-		_, err = ownedWait(ctx)
 		require.NoError(t, err)
 	}
 	require.Eventually(t, func() bool { return q.boundedBytes() == 0 }, 5*time.Second, time.Millisecond,
@@ -114,8 +103,6 @@ func TestAsyncProposalChargesReleasedAfterAppend(t *testing.T) {
 
 	group.cfg.MaxEntryBytes = uint64(len(key{})) + 1
 	_, err := group.ProposeAsync(ctx, boundedCommand('p', 4<<10))
-	require.ErrorIs(t, err, ErrTooLarge)
-	_, err = group.ProposeOwnedAsync(ctx, ownedSubmission())
 	require.ErrorIs(t, err, ErrTooLarge)
 	require.Zero(t, q.boundedBytes(), "a refusal before the log gives its charge back")
 }

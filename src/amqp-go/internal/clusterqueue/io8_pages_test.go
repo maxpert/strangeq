@@ -30,7 +30,7 @@ func pageFrame(t *testing.T, tag, kind byte, meta msgp.Marshaler, body []byte) [
 	t.Helper()
 	encoded, err := meta.MarshalMsg(nil)
 	require.NoError(t, err)
-	frame, err := appendFrame(tag, kind, 0, encoded, len(body), 0)
+	frame, err := appendFrame(tag, kind, 0, encoded, len(body), nil)
 	require.NoError(t, err)
 	return append(frame, body...)
 }

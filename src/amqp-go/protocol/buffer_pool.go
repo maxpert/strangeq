@@ -209,6 +209,7 @@ func GetFrame() *Frame {
 	f.Channel = 0
 	f.Size = 0
 	f.Payload = nil
+	f.PooledPayload = false
 	return f
 }
 
@@ -217,6 +218,7 @@ func PutFrame(f *Frame) {
 	f.Channel = 0
 	f.Size = 0
 	f.Payload = nil
+	f.PooledPayload = false
 	framePool.Put(f)
 }
 
@@ -252,6 +254,7 @@ func GetPendingMessage() *PendingMessage {
 	m.Method = nil
 	m.Header = nil
 	m.Body = nil
+	m.PooledBody = false
 	m.BodySize = 0
 	m.Received = 0
 	m.Channel = nil
@@ -284,6 +287,7 @@ func PutPendingMessage(m *PendingMessage) {
 	m.Method = nil
 	m.Header = nil
 	m.Body = nil
+	m.PooledBody = false
 	m.BodySize = 0
 	m.Received = 0
 	m.Channel = nil

@@ -200,11 +200,12 @@ func EncodeOwnedTaggedPublishCommand(queue string, incarnation QueueID, record P
 	command := QueueCommand{Kind: PublishMessage, Queue: queue, Incarnation: incarnation, Body: record.Body,
 		wireFlags: record.packedVersion(), CommandDedup: dedupFor(tag),
 		NowUnixNS: record.NowUnixNS, PublishTTL: publishTTLFor(record.ExpiresAtUnixMS, nil)}
-	frame, err := encodeCommandReserved(command, record.Prefix, clusterproposal.PrefixBytes)
+	var owned ownedFrame
+	frame, err := encodeCommandReserved(command, record.Prefix, &owned)
 	if err != nil {
 		return nil, err
 	}
-	return clusterproposal.Adopt(frame)
+	return owned.adopt(frame)
 }
 
 // EncodeDeadLetterPublish requires a durable destination. A nonzero move ID
@@ -238,7 +239,7 @@ func EncodePublishBatchRecords(queue string, incarnation QueueID, records []Publ
 // EncodeTaggedPublishBatchRecords is EncodePublishBatchRecords for a channel's
 // enqueuer: record i carries sequence tag.Seq+i.
 func EncodeTaggedPublishBatchRecords(queue string, incarnation QueueID, records []PublishRecord, tag PublishTag) ([]byte, error) {
-	return encodePublishBatchRecordsReserved(queue, incarnation, records, tag, 0)
+	return encodePublishBatchRecordsReserved(queue, incarnation, records, tag, nil)
 }
 
 func EncodeOwnedPublishBatchRecords(queue string, incarnation QueueID, records []PublishRecord) (*clusterproposal.Owned, error) {
@@ -246,14 +247,15 @@ func EncodeOwnedPublishBatchRecords(queue string, incarnation QueueID, records [
 }
 
 func EncodeOwnedTaggedPublishBatchRecords(queue string, incarnation QueueID, records []PublishRecord, tag PublishTag) (*clusterproposal.Owned, error) {
-	frame, err := encodePublishBatchRecordsReserved(queue, incarnation, records, tag, clusterproposal.PrefixBytes)
+	var owned ownedFrame
+	frame, err := encodePublishBatchRecordsReserved(queue, incarnation, records, tag, &owned)
 	if err != nil {
 		return nil, err
 	}
-	return clusterproposal.Adopt(frame)
+	return owned.adopt(frame)
 }
 
-func encodePublishBatchRecordsReserved(queue string, incarnation QueueID, records []PublishRecord, tag PublishTag, reserved int) ([]byte, error) {
+func encodePublishBatchRecordsReserved(queue string, incarnation QueueID, records []PublishRecord, tag PublishTag, owned *ownedFrame) ([]byte, error) {
 	if !validQueueName(queue) || len(records) == 0 || len(records) > MaxPublishBatchMessages {
 		return nil, ErrInvalidCommand
 	}
@@ -301,7 +303,7 @@ func encodePublishBatchRecordsReserved(queue string, incarnation QueueID, record
 		Kind: PublishBatch, Queue: queue, Incarnation: incarnation, CommandDedup: dedupFor(tag),
 		NowUnixNS: nowUnixNS, PublishTTL: publishTTLFor(0, batchExpires),
 	}
-	frame, err := commandFrame(&command, flags, size, reserved)
+	frame, err := commandFrame(&command, flags, size, owned)
 	if err != nil {
 		return nil, err
 	}

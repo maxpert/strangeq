@@ -268,7 +268,7 @@ func EncodeCommand(c QueueCommand) ([]byte, error) {
 }
 
 func encodeCommand(c QueueCommand, prefix []byte) ([]byte, error) {
-	return encodeCommandReserved(c, prefix, 0)
+	return encodeCommandReserved(c, prefix, nil)
 }
 
 func (c QueueCommand) packedFlags() byte {
@@ -279,7 +279,7 @@ func (c QueueCommand) isHeaderDict() bool {
 	return c.wireFlags&flagHeaderDict != 0
 }
 
-func encodeCommandReserved(c QueueCommand, prefix []byte, reserved int) ([]byte, error) {
+func encodeCommandReserved(c QueueCommand, prefix []byte, owned *ownedFrame) ([]byte, error) {
 	if len(prefix) > maxMessageBytes-len(c.Body) || !validCommandPayload(c) {
 		return nil, ErrInvalidCommand
 	}
@@ -287,7 +287,7 @@ func encodeCommandReserved(c QueueCommand, prefix []byte, reserved int) ([]byte,
 	if c.AutoAssign {
 		flags |= flagAutoAssign
 	}
-	frame, err := commandFrame(&c, flags, len(prefix)+len(c.Body), reserved)
+	frame, err := commandFrame(&c, flags, len(prefix)+len(c.Body), owned)
 	if err != nil {
 		return nil, err
 	}
@@ -297,7 +297,7 @@ func encodeCommandReserved(c QueueCommand, prefix []byte, reserved int) ([]byte,
 
 // commandFrame marshals c's metadata on the stack and allocates the whole frame once, with len
 // up to the end of the metadata. The caller appends exactly bodySize bytes.
-func commandFrame(c *QueueCommand, flags byte, bodySize, reserved int) ([]byte, error) {
+func commandFrame(c *QueueCommand, flags byte, bodySize int, owned *ownedFrame) ([]byte, error) {
 	if c.CommandDedup != nil && *c.CommandDedup == (CommandDedup{}) {
 		c.CommandDedup = nil
 	}
@@ -309,7 +309,7 @@ func commandFrame(c *QueueCommand, flags byte, bodySize, reserved int) ([]byte, 
 	if err != nil {
 		return nil, err
 	}
-	return appendFrame(frameTag, byte(c.Kind), flags, meta, bodySize, reserved)
+	return appendFrame(frameTag, byte(c.Kind), flags, meta, bodySize, owned)
 }
 
 // decodeCommand is DecodeCommand into the machine's own target.

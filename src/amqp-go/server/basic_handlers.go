@@ -327,19 +327,22 @@ func (s *Server) processBodyFrameWithBurst(conn *protocol.Connection, frame *pro
 	//
 	// Ownership contract for the donated buffer: after donation, message.Body is
 	// the SOLE owner of the (former) frame.Payload backing array. This is safe
-	// because (a) the frame reader make()s a FRESH payload per frame
-	// (protocol.ReadFrameOptimizedWithLimit) and never reuses that array for a
-	// later read, and (b) PutFrame / PutPendingMessage only NIL their references
-	// to it; they never recycle the backing []byte (see the aliasing invariant
-	// in processCompleteMessage and PutPendingMessage). So when the frame is
-	// pooled right after processFrame returns, it nils a reference the message no
-	// longer needs; the array lives, owned solely by the *Message, through the
-	// async WAL read, ring residency, and delivery, and is freed by GC only after
-	// the message is fully done. The donated payload is therefore NEVER returned
-	// to any pool.
+	// because (a) the frame reader hands each frame a payload no one else holds
+	// (protocol.ReadFrameOptimizedWithLimit) and never reuses it for a later
+	// read, and (b) PutFrame / PutPendingMessage only NIL their references to
+	// it; they never recycle the backing []byte (see the aliasing invariant in
+	// processCompleteMessage and PutPendingMessage). So when the frame is pooled
+	// right after processFrame returns, it nils a reference the message no
+	// longer needs; the array lives, owned solely by the *Message. A pooled
+	// payload (PooledBody) is retired to the reader's pool at exactly one point,
+	// clusterPublishBurst.discard, after the burst's last read; every other path
+	// (transactions, the non-cluster broker, unstaged cluster publishes) leaves
+	// it to the GC.
 	if pendingMsg.Body == nil {
 		if uint64(len(frame.Payload)) == pendingMsg.Header.BodySize {
 			pendingMsg.Body = frame.Payload // DONATE: single-frame body, zero copy
+			pendingMsg.PooledBody = frame.PooledPayload
+			frame.PooledPayload = false
 		} else {
 			pendingMsg.Body = make([]byte, 0, pendingMsg.Header.BodySize)
 			pendingMsg.Body = append(pendingMsg.Body, frame.Payload...) // multi-frame: assemble
@@ -348,6 +351,11 @@ func (s *Server) processBodyFrameWithBurst(conn *protocol.Connection, frame *pro
 		pendingMsg.Body = append(pendingMsg.Body, frame.Payload...) // subsequent frames
 	}
 	pendingMsg.Received += uint64(len(frame.Payload))
+	if frame.PooledPayload {
+		// Copied into the assembled body: this was the payload's last read.
+		protocol.ReleaseBody(frame.Payload)
+		frame.Payload, frame.PooledPayload = nil, false
+	}
 
 	if ce := s.Log.Check(zapcore.DebugLevel, "Body frame received for pending message"); ce != nil {
 		ce.Write(zap.Uint16("channel", frame.Channel),
@@ -555,6 +563,7 @@ func (s *Server) processCompleteMessageWithBurst(conn *protocol.Connection, chan
 	if clusterHeader != nil {
 		publishes.add(channelID, clusterPublishItem{
 			message: message, header: clusterHeader, lease: token, channel: confirmCh, tag: confirmTag, started: publishStart,
+			pooledBody: pendingMsg.PooledBody,
 		})
 		token = protocol.PublishLeaseToken{}
 		return nil

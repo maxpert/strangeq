@@ -22,6 +22,8 @@ type clusterPublishItem struct {
 	channel *protocol.Channel
 	tag     uint64
 	started time.Time
+	// pooledBody: message.Body is a pooled frame payload the burst alone holds.
+	pooledBody bool
 }
 
 // The connection's frame processor owns the burst through synchronous apply
@@ -189,12 +191,19 @@ func (p *clusterPublishBurst) releaseDepth() {
 	}
 }
 
+// discard ends every staged item. It is each item's last-read point: the
+// burst encoded, routed and answered it (retries and fanout re-encode from the
+// body before this), so a pooled body is retired.
 func (p *clusterPublishBurst) discard() {
 	p.releaseDepth()
 	p.resetGather()
 	p.pre = nil
 	for _, item := range p.items {
 		item.lease.ServerFinish()
+		if item.pooledBody {
+			protocol.ReleaseBody(item.message.Body)
+			item.message.Body = nil
+		}
 	}
 	clear(p.items)
 	p.items = p.items[:0]

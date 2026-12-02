@@ -91,7 +91,7 @@ func EncodeBorrowedDeadLetters(queue string, incarnation QueueID, envelopes [][]
 		return nil, ErrCapacity
 	}
 	command := QueueCommand{Kind: PublishBorrowedDeadLetters, Queue: queue, Incarnation: incarnation}
-	frame, err := commandFrame(&command, 0, size, 0)
+	frame, err := commandFrame(&command, 0, size, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -148,7 +148,7 @@ func EncodeClearBorrowReleases(releases []BorrowRelease) ([]byte, error) {
 		body = append(append(body, byte(len(r.Queue))), r.Queue...)
 	}
 	command := QueueCommand{Kind: ClearBorrowReleases}
-	frame, err := commandFrame(&command, 0, len(body), 0)
+	frame, err := commandFrame(&command, 0, len(body), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -311,7 +311,7 @@ func (m *Machine) CaptureBorrowReleasePage(after int) (func() ([]byte, error), i
 		if err != nil {
 			return nil, err
 		}
-		return appendFrame(frameTag, kindBorrowReleasePage, 0, meta, 0, 0)
+		return appendFrame(frameTag, kindBorrowReleasePage, 0, meta, 0, nil)
 	}, next
 }
 

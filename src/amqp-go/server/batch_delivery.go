@@ -306,10 +306,14 @@ func (s *Server) appendHeaderAndBodyFramesVec(vec *deliveryVec, channelID uint16
 // here so the duplicated write-tail logic lives in one place.
 //
 // BUFFER-lifetime safety (invariant BL): the body iovecs in bufs alias each
-// message.Body DIRECTLY (zero-copy). This is safe only because a published
-// body's backing array is immutable and is NEVER returned to any pool; it is
+// message.Body DIRECTLY (zero-copy). This is safe only because a delivered
+// body's backing array is immutable and is never returned to any pool; it is
 // GC-managed and kept alive for the entire WriteTo by the caller's live
-// delivery / Message references on the goroutine stack. Ring Delete/wrap,
+// delivery / Message references on the goroutine stack. The frame reader's
+// pooled publish payloads are retired only by the cluster publish burst,
+// after its last read; cluster deliveries never alias them (they read the
+// Raft-applied record or the hot payload cache, both copies), and any other
+// broker leaves a payload it was handed to the GC. Ring Delete/wrap,
 // consumer ack, requeue, channel close, and shared-body all only move
 // pointers; none mutate or recycle body bytes. This is exactly the lifetime
 // the contiguous path already relied on when AppendFrame memmoved the body

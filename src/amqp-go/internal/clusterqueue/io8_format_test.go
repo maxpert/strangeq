@@ -82,7 +82,7 @@ func TestIO8OneMachineFormat(t *testing.T) {
 
 func TestIO8NoUpgradeKind(t *testing.T) {
 	// What the removed upgrade command put on the wire: kind 24 and the meta map {"v": 1}.
-	upgrade, err := appendFrame(frameTag, io8UpgradeKind, 0, []byte{0x81, 0xa1, 'v', 0x01}, 0, 0)
+	upgrade, err := appendFrame(frameTag, io8UpgradeKind, 0, []byte{0x81, 0xa1, 'v', 0x01}, 0, nil)
 	require.NoError(t, err)
 	wires := [][]byte{upgrade}
 	list, err := EncodeCommand(QueueCommand{Kind: ListQueues})

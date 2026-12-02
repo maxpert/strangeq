@@ -7,20 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maxpert/amqp-go/internal/clusterproposal"
 	"github.com/stretchr/testify/require"
 )
-
-func asyncSubmission(t *testing.T, body string) *clusterproposal.Submission {
-	t.Helper()
-	allocation := make([]byte, clusterproposal.PrefixBytes+len(body))
-	copy(allocation[clusterproposal.PrefixBytes:], body)
-	owned, err := clusterproposal.Adopt(allocation)
-	require.NoError(t, err)
-	submission, err := owned.Begin()
-	require.NoError(t, err)
-	return submission
-}
 
 type asyncWait = func(context.Context) ([]byte, error)
 
@@ -41,7 +29,7 @@ func TestProposeAsyncCallsFromOneGoroutineShareOneRecordInOrder(t *testing.T) {
 			issued <- err
 			return
 		}
-		if waits[1], err = group.ProposeOwnedAsync(f.ctx, asyncSubmission(t, "owned")); err != nil {
+		if waits[1], err = group.ProposeAsync(f.ctx, []byte("b")); err != nil {
 			issued <- err
 			return
 		}
@@ -59,7 +47,7 @@ func TestProposeAsyncCallsFromOneGoroutineShareOneRecordInOrder(t *testing.T) {
 	group.mu.Unlock()
 
 	f.release()
-	for i, want := range []string{"applied a", "applied owned", "applied c"} {
+	for i, want := range []string{"applied a", "applied b", "applied c"} {
 		body, err := waits[i](f.ctx)
 		require.NoError(t, err)
 		require.Equal(t, want, string(body))
@@ -73,7 +61,7 @@ func TestProposeAsyncCallsFromOneGoroutineShareOneRecordInOrder(t *testing.T) {
 	require.NoError(t, waitTestLocalWrites(f.ctx, group))
 	state, err := group.MachineSnapshot(f.ctx)
 	require.NoError(t, err)
-	require.JSONEq(t, `["blocker","a","owned","c"]`, string(state))
+	require.JSONEq(t, `["blocker","a","b","c"]`, string(state))
 	got := f.delta(before)
 	require.GreaterOrEqual(t, got.Entries, uint64(4))
 	requireWithinBudget(t, "concurrent proposers", got)
@@ -98,11 +86,6 @@ func TestProposeAsyncBusyBeforeLogReturnsNoWait(t *testing.T) {
 	wait, err := group.ProposeAsync(f.ctx, []byte("over"))
 	require.ErrorIs(t, err, ErrBusy)
 	require.Nil(t, wait, "a refusal before the log must not hand back a wait")
-	submission := asyncSubmission(t, "over-owned")
-	wait, err = group.ProposeOwnedAsync(f.ctx, submission)
-	require.ErrorIs(t, err, ErrBusy)
-	require.Nil(t, wait)
-	require.True(t, submission.Available(), "a refusal before the log leaves the submission to the caller")
 	group.mu.Lock()
 	require.Equal(t, pending, len(group.pending), "a refusal must not register a pending reply")
 	group.mu.Unlock()
@@ -126,16 +109,6 @@ func TestProposeAsyncNotLeaderReturnsNoWait(t *testing.T) {
 	})
 	wait, err := group.ProposeAsync(f.ctx, []byte("x"))
 	require.ErrorIs(t, err, ErrNotLeader)
-	require.Nil(t, wait)
-	submission := asyncSubmission(t, "x")
-	wait, err = group.ProposeOwnedAsync(f.ctx, submission)
-	require.ErrorIs(t, err, ErrNotLeader)
-	require.Nil(t, wait)
-	require.True(t, submission.Available())
-	consumed := asyncSubmission(t, "gone")
-	consumed.Discard()
-	wait, err = group.ProposeOwnedAsync(f.ctx, consumed)
-	require.ErrorIs(t, err, clusterproposal.ErrConsumed)
 	require.Nil(t, wait)
 }
 

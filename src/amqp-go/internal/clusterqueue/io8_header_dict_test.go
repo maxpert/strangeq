@@ -213,7 +213,7 @@ func (f *dictForge) body(countByte int) []byte {
 func forgedDictFrame(t *testing.T, body []byte, flags byte) []byte {
 	t.Helper()
 	command := QueueCommand{Kind: PublishBatch, Queue: "jobs", Incarnation: 7}
-	frame, err := commandFrame(&command, flags, len(body), 0)
+	frame, err := commandFrame(&command, flags, len(body), nil)
 	require.NoError(t, err)
 	return append(frame, body...)
 }
@@ -324,7 +324,7 @@ func TestIO8DictValidationRefuses(t *testing.T) {
 		refuse(t, forgedDictFrame(t, body, flagHeaderDict|flagPacked))
 		refuse(t, forgedDictFrame(t, body, flagHeaderDict|flagSmallPacked))
 		command := QueueCommand{Kind: PublishMessage, Queue: "jobs"}
-		frame, err := commandFrame(&command, flagHeaderDict, len(body), 0)
+		frame, err := commandFrame(&command, flagHeaderDict, len(body), nil)
 		require.NoError(t, err)
 		refuse(t, append(frame, body...))
 		// Without the flag the same bytes are a plain batch whose first record is garbage.

@@ -112,7 +112,7 @@ func EncodeBorrowedBodyRequest(items []BorrowedBodyItem) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return appendFrame(borrowedBodyRequestTag, kindBorrowedBodyRequest, 0, meta, 0, 0)
+	return appendFrame(borrowedBodyRequestTag, kindBorrowedBodyRequest, 0, meta, 0, nil)
 }
 
 // IsBorrowedBodyRequest is the cheap tag check that routes a read.
@@ -178,7 +178,7 @@ func (m *Machine) CaptureBorrowedBodies(data []byte) (func() ([]byte, error), in
 		if err != nil {
 			return nil, err
 		}
-		frame, err := appendFrame(frameTag, kindBorrowedBodyReply, 0, meta, wire, 0)
+		frame, err := appendFrame(frameTag, kindBorrowedBodyReply, 0, meta, wire, nil)
 		if err != nil {
 			return nil, err
 		}

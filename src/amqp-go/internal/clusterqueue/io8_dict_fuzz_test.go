@@ -124,7 +124,7 @@ func dictFuzzForged(t *testing.T, data []byte) {
 		return
 	}
 	command := QueueCommand{Kind: PublishBatch, Queue: queueName}
-	frame, err := commandFrame(&command, flagHeaderDict, len(data), 0)
+	frame, err := commandFrame(&command, flagHeaderDict, len(data), nil)
 	require.NoError(t, err)
 	frame = append(frame, data...)
 

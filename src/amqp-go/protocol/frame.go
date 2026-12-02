@@ -27,6 +27,10 @@ type Frame struct {
 	Channel uint16
 	Size    uint32
 	Payload []byte
+	// PooledPayload is set by the frame reader when Payload came from the
+	// body pool and no one else holds it. Whoever ends up owning Payload
+	// alone may hand it to ReleaseBody after its last read.
+	PooledPayload bool
 }
 
 // MarshalBinary encodes a frame into binary format following AMQP 0.9.1 spec
