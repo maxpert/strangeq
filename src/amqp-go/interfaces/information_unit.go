@@ -39,6 +39,12 @@ var informationUnitMultipliers = map[string]uint64{
 	"p": 1e15, "P": 1e15, "PB": 1e15, "pb": 1e15, "Pb": 1e15,
 }
 
+// MarshalText writes the byte count as a plain integer, which UnmarshalText
+// accepts, so a configuration survives a JSON or YAML round trip.
+func (u InformationUnit) MarshalText() ([]byte, error) {
+	return strconv.AppendUint(nil, uint64(u), 10), nil
+}
+
 // UnmarshalText parses a byte count with an optional RabbitMQ unit suffix.
 func (u *InformationUnit) UnmarshalText(text []byte) error {
 	m := informationUnitPattern.FindSubmatch(text)

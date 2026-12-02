@@ -1,6 +1,7 @@
 package interfaces
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -61,5 +62,25 @@ func TestInformationUnitEveryPatternUnitHasAMultiplier(t *testing.T) {
 		if informationUnitMultipliers[unit] == 0 {
 			t.Fatalf("unit %q has no multiplier", unit)
 		}
+	}
+}
+
+func TestInformationUnitSurvivesJSONRoundTrip(t *testing.T) {
+	type holder struct {
+		Value  InformationUnit
+		Absent *InformationUnit
+	}
+	v := InformationUnit(1228 << 20)
+	in := holder{Value: 3 << 30, Absent: &v}
+	data, err := json.Marshal(in)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var out holder
+	if err := json.Unmarshal(data, &out); err != nil {
+		t.Fatalf("unmarshal %s: %v", data, err)
+	}
+	if out.Value != in.Value || out.Absent == nil || *out.Absent != v {
+		t.Fatalf("round trip changed the values: %s -> %+v", data, out)
 	}
 }
