@@ -102,6 +102,21 @@
   Pending dead letters contribute to backpressure.
 - Durable MQTT queue records use MessagePack with binary payloads. Existing
   queued JSON records remain readable. See the [MQTT benchmark results](docs/BENCHMARKS.md#messagepack-queue-records).
+- On a single `process` node, a persistent MQTT session gets its delivery credit
+  back when the client's PUBACK arrives, as a RabbitMQ classic queue consumer does.
+  The next message is sent while the acknowledgment is still being stored. Clustered
+  and `barrier` nodes still return credit once the acknowledgment commits.
+- An MQTT publish to an idle queue is stored at once instead of waiting up to 250 µs
+  for more publishes. A connection can stage up to 4 MiB of QoS 1 publishes while the
+  previous batch commits (was 1 MiB).
+- MQTT PUBLISH bodies up to 128 KiB are read into one buffer of their exact size, and
+  over TCP a payload of 32 KiB or more is sent without copying it into the frame.
+- SSE subscribers follow RabbitMQ's MQTT QoS 0 rule: a message is dropped only while
+  the subscriber's socket is busy and more than 200 messages are already queued for
+  it. Publishers never wait for SSE subscribers. Drops are counted in
+  `amqp_mqtt_live_dropped_total{reason="qos0_backlog"}`. Each published message is
+  encoded once for all matching SSE subscribers, and the HTTP bridge's SSE JSON no
+  longer escapes `<`, `>`, and `&` (the same JSON values).
 - Dead-lettering into a queue that has consumers no longer copies the message body.
   A dead-letter queue with no consumers, or deeper than 4,096 messages, still gets
   copies.

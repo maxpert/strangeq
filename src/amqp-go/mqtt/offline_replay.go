@@ -81,9 +81,15 @@ func (s *Server) refillOfflineLocked(sess *clientSession) bool {
 	default:
 	}
 	window := s.outboundWindow(sess)
+	classic := s.creditAtPubAck()
 	for batches := 0; batches < maxOfflineReplayBatches; batches++ {
 		sess.inflightMu.Lock()
-		room := min(window-len(sess.offlineDeliveries), int(sess.receiveMaximum)-len(sess.qos2Sent))
+		unacked := len(sess.offlineDeliveries)
+		if classic {
+			// PUBACKed deliveries wait only for their settlement to commit.
+			unacked -= len(sess.offlineAcks)
+		}
+		room := min(window-unacked, int(sess.receiveMaximum)-len(sess.qos2Sent))
 		pendingLive := len(sess.pendingQoS2) != 0
 		sess.inflightMu.Unlock()
 		if room <= 0 || pendingLive {
@@ -167,6 +173,15 @@ func (s *Server) drainOfflineWithReady(ctx context.Context, sess *clientSession,
 	// do not return the remaining ready depth with their claim.
 	messages, err := s.cfg.PersistentStore.DrainOffline(ctx, sess.clientID, sess.queueGeneration, room)
 	return messages, len(messages) != 0, err
+}
+
+// creditAtPubAck reports whether a PUBACK returns its delivery's credit on
+// receipt, as RabbitMQ classic queues do, rather than when the settlement
+// commits. A message whose settlement did not commit is redelivered after a
+// crash either way.
+func (s *Server) creditAtPubAck() bool {
+	queue := s.clusterOfflineQueue()
+	return queue != nil && queue.broker.SettlesLikeClassicQueue()
 }
 
 func (s *Server) clusterOfflineQueue() *ClusterQueueStore {
@@ -264,7 +279,10 @@ func (s *Server) ackOfflineDelivery(sess *clientSession, packetID uint16) (drain
 	return empty, nil
 }
 
-func queueOfflineAck(sess *clientSession, id uint16) bool {
+// queueOfflineAck records a PUBACK for the settlement worker. With classic
+// credit the Receive Maximum slot is free at once; the packet ID stays
+// reserved until the settlement commits.
+func queueOfflineAck(sess *clientSession, id uint16, classic bool) bool {
 	sess.inflightMu.Lock()
 	defer sess.inflightMu.Unlock()
 	delivery, offline := sess.offlineDeliveries[id]
@@ -272,6 +290,9 @@ func queueOfflineAck(sess *clientSession, id uint16) bool {
 		delivery.ackQueued = true
 		sess.offlineDeliveries[id] = delivery
 		sess.offlineAcks = append(sess.offlineAcks, id)
+		if classic {
+			delete(sess.qos2Sent, id)
+		}
 	}
 	return offline
 }
@@ -279,7 +300,8 @@ func queueOfflineAck(sess *clientSession, id uint16) bool {
 // PUBACK has no reply. Collect adjacent ACKs already in the reader before
 // waking the durable settlement worker.
 func (s *Server) handlePubAckPacket(sess *clientSession, first *PubAckPacket) bool {
-	if !bufferedPacket(sess.reader, PacketPUBACK<<4, 0) || !queueOfflineAck(sess, first.PacketID) {
+	classic := s.creditAtPubAck()
+	if !bufferedPacket(sess.reader, PacketPUBACK<<4, 0) || !queueOfflineAck(sess, first.PacketID, classic) {
 		return s.handlePubAck(sess, first.PacketID)
 	}
 	for n := 1; n < clusterqueue.MaxSettlementBatch && bufferedPacket(sess.reader, PacketPUBACK<<4, 0); n++ {
@@ -289,7 +311,7 @@ func (s *Server) handlePubAckPacket(sess *clientSession, first *PubAckPacket) bo
 			return false
 		}
 		id := packet.(*PubAckPacket).PacketID
-		if !queueOfflineAck(sess, id) {
+		if !queueOfflineAck(sess, id, classic) {
 			s.scheduleOfflineWork(sess, offlineAckRequested)
 			return s.handlePubAck(sess, id)
 		}
@@ -299,7 +321,7 @@ func (s *Server) handlePubAckPacket(sess *clientSession, first *PubAckPacket) bo
 }
 
 func (s *Server) handlePubAck(sess *clientSession, id uint16) bool {
-	if queueOfflineAck(sess, id) {
+	if queueOfflineAck(sess, id, s.creditAtPubAck()) {
 		s.scheduleOfflineWork(sess, offlineAckRequested)
 		return true
 	}
@@ -317,6 +339,19 @@ func (s *Server) handlePubAck(sess *clientSession, id uint16) bool {
 func (s *Server) advanceOffline(sess *clientSession, claimRequested bool) bool {
 	sess.deliveryMu.Lock()
 	defer sess.deliveryMu.Unlock()
+	if s.creditAtPubAck() {
+		sess.inflightMu.Lock()
+		acked := len(sess.offlineAcks) != 0
+		sess.inflightMu.Unlock()
+		// The PUBACKs already returned their credit: deliver replacements
+		// before their settlement commits.
+		if acked && (claimRequested || sess.offlineMore) {
+			if refilled, _ := s.refillQoS2Window(sess, false); !refilled || !s.refillOfflineLocked(sess) {
+				return false
+			}
+			claimRequested = false
+		}
+	}
 	settled := false
 	for {
 		flushed, err := s.flushOfflineAcksLocked(sess)

@@ -434,6 +434,9 @@ func main() {
 		if err != nil {
 			log.Fatalf("mqtt: initialize persistent gateway: %v", err)
 		}
+		if collector != nil {
+			collector.BindMQTTLiveDropStats(mqttServer.LiveDropped)
+		}
 		if cfg.MQTT.WSEnabled {
 			mqttHTTPServer = mqtt.NewHTTPServer(mqtt.HTTPConfig{
 				Address:       cfg.MQTT.WSAddress,

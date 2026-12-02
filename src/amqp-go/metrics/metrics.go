@@ -149,6 +149,12 @@ type Collector struct {
 	PublisherParkDuration     prometheus.Histogram
 	PublisherParkedCurrent    prometheus.GaugeFunc
 
+	// MQTTLiveDroppedTotal counts QoS 0 messages live (SSE) subscribers
+	// dropped under RabbitMQ's mailbox_soft_limit rule, read at scrape time
+	// via BindMQTTLiveDropStats.
+	MQTTLiveDroppedTotal prometheus.CounterFunc
+	mqttLiveDropStats    *atomic.Value
+
 	publisherParkStats *atomic.Value
 
 	// --- Broker outage telemetry (the broker families) ---
@@ -224,6 +230,7 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 	// time; publisherParkStats is the shared cell the closures and
 	// BindPublisherParkStats both use.
 	publisherParkStats := &atomic.Value{}
+	mqttLiveDropStats := &atomic.Value{}
 
 	// The live gauges read their bound accessor at scrape
 	// time, so the hot path pays nothing.
@@ -594,6 +601,17 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 			}
 			return 0
 		}),
+		MQTTLiveDroppedTotal: factory.NewCounterFunc(prometheus.CounterOpts{
+			Namespace:   namespace,
+			Name:        "mqtt_live_dropped_total",
+			Help:        "QoS 0 messages dropped for live MQTT (SSE) subscribers whose socket was busy with a full backlog",
+			ConstLabels: prometheus.Labels{"reason": "qos0_backlog"},
+		}, func() float64 {
+			if fn, ok := mqttLiveDropStats.Load().(func() uint64); ok && fn != nil {
+				return float64(fn())
+			}
+			return 0
+		}),
 		// --- Publish refusal / backpressure / delivery ---
 		PublishRefusedTotal: factory.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace,
@@ -701,6 +719,7 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 	}
 	c.publishLeaseStats = leaseStats
 	c.publisherParkStats = publisherParkStats
+	c.mqttLiveDropStats = mqttLiveDropStats
 	c.depthGateStats = depthGateStats
 	c.readerPausedStats = readerPausedStats
 	c.inflightStats = inflightStats
@@ -718,6 +737,12 @@ func (c *Collector) RecordPublisherPark(seconds float64) {
 // amqp_publisher_parked_* gauge reads at scrape time. Diagnostic only.
 func (c *Collector) BindPublisherParkStats(stats func() (count uint64, seconds float64, current int64)) {
 	c.publisherParkStats.Store(stats)
+}
+
+// BindMQTTLiveDropStats binds the MQTT server's live-drop counter that
+// amqp_mqtt_live_dropped_total reads at scrape time.
+func (c *Collector) BindMQTTLiveDropStats(dropped func() uint64) {
+	c.mqttLiveDropStats.Store(dropped)
 }
 
 // RecordPublishLeaseWait observes one completed blocking lease wait.

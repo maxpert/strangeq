@@ -121,6 +121,7 @@ var amqpFamilyGolden = []string{
 	"amqp_messages_redelivered_total",
 	"amqp_messages_rejected_total",
 	"amqp_messages_unroutable_total",
+	"amqp_mqtt_live_dropped_total",
 	"amqp_publish_lease_body_stall_closes_total",
 	"amqp_publish_lease_budget_bytes",
 	"amqp_publish_lease_leaked_total",

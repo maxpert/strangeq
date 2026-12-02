@@ -97,14 +97,6 @@ type httpRetainedView struct {
 	ExpiresAtUnixNS int64  `json:"expires_at_unix_ns,omitempty"`
 }
 
-type httpSSEMessage struct {
-	Topic           string `json:"topic"`
-	Payload         string `json:"payload"`
-	PayloadEncoding string `json:"payload_encoding"`
-	QoS             uint8  `json:"qos"`
-	TimestampUnixNS int64  `json:"timestamp_unix_ns"`
-}
-
 type httpErrorResponse struct {
 	Error string `json:"error"`
 }
@@ -418,7 +410,7 @@ func (s *HTTPServer) handleSubscribe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ch, cancel, err := s.cfg.Server.SubscribeEphemeral(filter, 64)
+	sub, cancel, err := s.cfg.Server.SubscribeEphemeral(filter)
 	if err != nil {
 		writeHTTPJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -442,39 +434,17 @@ func (s *HTTPServer) handleSubscribe(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 	}
 
-	ctx := r.Context()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-s.shutdownCh:
-			return
-		case msg, ok := <-ch:
-			if !ok {
-				return
-			}
-			if s.cfg.Authenticator != nil && !s.cfg.Authenticator.AuthorizeMQTT(username, "", "subscribe", msg.Topic, msg.QoS, false) {
-				continue
-			}
-			pl, enc := encodeHTTPPayload(msg.Payload)
-			raw, err := json.Marshal(httpSSEMessage{
-				Topic:           msg.Topic,
-				Payload:         pl,
-				PayloadEncoding: enc,
-				QoS:             msg.QoS,
-				TimestampUnixNS: msg.TimestampUnixNS,
-			})
-			if err != nil {
-				continue
-			}
-			if _, err := io.WriteString(w, "event: message\ndata: "+string(raw)+"\n\n"); err != nil {
-				return
-			}
-			if flusher, ok := w.(http.Flusher); ok {
-				flusher.Flush()
-			}
+	flush := func() {}
+	if flusher, ok := w.(http.Flusher); ok {
+		flush = flusher.Flush
+	}
+	var allow func(*LiveMessage) bool
+	if auth := s.cfg.Authenticator; auth != nil {
+		allow = func(m *LiveMessage) bool {
+			return auth.AuthorizeMQTT(username, "", "subscribe", m.Topic, m.QoS, false)
 		}
 	}
+	StreamSSE(r.Context(), s.shutdownCh, w, flush, sub, allow)
 }
 
 func encodeHTTPPayload(raw []byte) (payload, encoding string) {

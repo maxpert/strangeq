@@ -84,6 +84,18 @@ func TestLiveGauges_ReadAtScrape(t *testing.T) {
 	assert.Equal(t, 0.0, testutil.ToFloat64(bare.DepthGatedCurrent))
 }
 
+// TestMQTTLiveDroppedReadAtScrape checks the live-subscriber drop counter
+// reads the MQTT server's count at scrape time under reason qos0_backlog.
+func TestMQTTLiveDroppedReadAtScrape(t *testing.T) {
+	c := newTestCollector(t)
+	assert.Equal(t, 0.0, testutil.ToFloat64(c.MQTTLiveDroppedTotal), "an unbound collector reads 0")
+	var dropped uint64
+	c.BindMQTTLiveDropStats(func() uint64 { return dropped })
+	dropped = 7
+	assert.Equal(t, 7.0, testutil.ToFloat64(c.MQTTLiveDroppedTotal))
+	assert.Contains(t, c.MQTTLiveDroppedTotal.Desc().String(), `reason="qos0_backlog"`)
+}
+
 // TestQueueUnackedWiredFromPoller checks that a known unacked depth
 // is published and an unknown one creates no series.
 func TestQueueUnackedWiredFromPoller(t *testing.T) {

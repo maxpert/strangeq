@@ -411,11 +411,11 @@ func TestMQTTSubscribeSSEAndACL(t *testing.T) {
 	mqttSrv.PublishInternal("sensors/secret/key", []byte("top-secret"), 0, false)
 	mqttSrv.PublishInternal("sensors/public/hum", []byte("55"), 1, false)
 
-	var received []mqttSSEMessage
+	var received []mqtt.SSEMessage
 	for len(received) < 2 && scanner.Scan() {
 		line := scanner.Text()
 		if strings.HasPrefix(line, "data: ") {
-			var msg mqttSSEMessage
+			var msg mqtt.SSEMessage
 			if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &msg); err != nil {
 				t.Fatalf("unmarshal SSE event: %v", err)
 			}

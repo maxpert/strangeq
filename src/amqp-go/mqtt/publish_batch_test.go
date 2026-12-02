@@ -58,17 +58,22 @@ func TestReadBufferedQoS1PreservesPacketBoundaries(t *testing.T) {
 	require.IsType(t, &PingReqPacket{}, next)
 }
 
-func TestBufferedQoS1PublishesWaitForDurabilityAndKeepPacketOrder(t *testing.T) {
-	node, err := cluster.OpenLocal(cluster.Config{
-		Directory: t.TempDir(), Shards: 1, EnableMQTTGroup: true,
-		NewMachine: func(uint64) clusterraft.Machine { return server.NewClusterHotPayloadMachine(nil) },
-	})
+type clusterMQTTHarness struct {
+	srv   *Server
+	node  *cluster.Node
+	queue *ClusterQueueStore
+}
+
+// startClusterMQTT serves MQTT over a local cluster node. The offline queues
+// submit through wrap's submitter, so a test can hold chosen commands.
+func startClusterMQTT(t *testing.T, cfg cluster.Config, wrap func(*cluster.Node) server.ClusterSubmitter) *clusterMQTTHarness {
+	t.Helper()
+	cfg.Directory, cfg.Shards, cfg.EnableMQTTGroup = t.TempDir(), 1, true
+	cfg.NewMachine = func(uint64) clusterraft.Machine { return server.NewClusterHotPayloadMachine(nil) }
+	node, err := cluster.OpenLocal(cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, node.Close()) })
-	gated := &gatedQueuePublishSubmitter{
-		node: node, holdSingles: true, started: make(chan struct{}, 1), release: make(chan struct{}),
-	}
-	queue := NewClusterQueueStore(server.NewClusterBroker(gated))
+	queue := NewClusterQueueStore(server.NewClusterBroker(wrap(node)))
 	_, nodeID := node.Identity()
 	store, err := NewClusterSessionStore(ClusterStoreConfig{
 		NodeID: nodeID, Machine: node.MQTTMachine(), Submitter: node, OfflineQueues: queue,
@@ -78,39 +83,74 @@ func TestBufferedQoS1PublishesWaitForDurabilityAndKeepPacketOrder(t *testing.T) 
 	srv := NewServer(Config{Address: "127.0.0.1:0", PersistentStore: store})
 	require.NoError(t, srv.Start())
 	t.Cleanup(func() { require.NoError(t, srv.Stop()) })
+	return &clusterMQTTHarness{srv: srv, node: node, queue: queue}
+}
+
+func (h *clusterMQTTHarness) dial(t *testing.T, clientID string, expiry uint32) (net.Conn, *bufio.Reader) {
+	t.Helper()
+	return h.connect(t, clientID, Properties{SessionExpiryInterval: &expiry})
+}
+
+// connect opens an MQTT 5 session with the given CONNECT properties.
+func (h *clusterMQTTHarness) connect(t *testing.T, clientID string, props Properties) (net.Conn, *bufio.Reader) {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", h.srv.Addr().String(), 5*time.Second)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	require.NoError(t, conn.SetDeadline(time.Now().Add(10*time.Second)))
+	reader := bufio.NewReader(conn)
+	require.NoError(t, WritePacket(conn, &ConnectPacket{
+		ProtocolName: "MQTT", ProtocolLevel: ProtocolMQTT50, ClientID: clientID, CleanStart: true,
+		Properties: props,
+	}, ProtocolMQTT50))
+	reply, err := ReadPacket(reader, ProtocolMQTT50, DefaultMaxPacketSize)
+	require.NoError(t, err)
+	require.Equal(t, ConnAckAccepted, reply.(*ConnAckPacket).ReasonCode)
+	return conn, reader
+}
+
+// subscribe returns the name of the durable session queue behind clientID.
+func (h *clusterMQTTHarness) subscribe(t *testing.T, conn net.Conn, reader *bufio.Reader, clientID, topic string) string {
+	t.Helper()
+	require.NoError(t, WritePacket(conn, &SubscribePacket{
+		PacketID: 1, Subscriptions: []Subscription{{TopicFilter: topic, QoS: 1}},
+	}, ProtocolMQTT50))
+	reply, err := ReadPacket(reader, ProtocolMQTT50, DefaultMaxPacketSize)
+	require.NoError(t, err)
+	require.IsType(t, &SubAckPacket{}, reply)
+	record, ok := h.node.MQTTMachine().Session(clientID)
+	require.True(t, ok)
+	return OfflineSessionQueueNameForGeneration(clientID, record.QueueGeneration)
+}
+
+func (h *clusterMQTTHarness) session(t *testing.T, clientID string) *clientSession {
+	t.Helper()
+	h.srv.clientsMu.RLock()
+	defer h.srv.clientsMu.RUnlock()
+	sess := h.srv.clients[clientID]
+	require.NotNil(t, sess)
+	return sess
+}
+
+func TestBufferedQoS1PublishesWaitForDurabilityAndKeepPacketOrder(t *testing.T) {
+	var gated *gatedQueuePublishSubmitter
+	h := startClusterMQTT(t, cluster.Config{}, func(node *cluster.Node) server.ClusterSubmitter {
+		gated = &gatedQueuePublishSubmitter{
+			node: node, holdSingles: true, started: make(chan struct{}, 1), release: make(chan struct{}),
+		}
+		return gated
+	})
+	queue := h.queue
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(gated.release) }) }
 	t.Cleanup(release)
 
-	dial := func(clientID string, expiry uint32) (net.Conn, *bufio.Reader) {
-		conn, err := net.DialTimeout("tcp", srv.Addr().String(), 5*time.Second)
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = conn.Close() })
-		require.NoError(t, conn.SetDeadline(time.Now().Add(10*time.Second)))
-		reader := bufio.NewReader(conn)
-		require.NoError(t, WritePacket(conn, &ConnectPacket{
-			ProtocolName: "MQTT", ProtocolLevel: ProtocolMQTT50, ClientID: clientID, CleanStart: true,
-			Properties: Properties{SessionExpiryInterval: &expiry},
-		}, ProtocolMQTT50))
-		reply, err := ReadPacket(reader, ProtocolMQTT50, DefaultMaxPacketSize)
-		require.NoError(t, err)
-		require.Equal(t, ConnAckAccepted, reply.(*ConnAckPacket).ReasonCode)
-		return conn, reader
-	}
 	const clientID = "batch-subscriber"
 	const topic = "batched/publish"
-	sub, subReader := dial(clientID, 60)
-	require.NoError(t, WritePacket(sub, &SubscribePacket{
-		PacketID: 1, Subscriptions: []Subscription{{TopicFilter: topic, QoS: 1}},
-	}, ProtocolMQTT50))
-	reply, err := ReadPacket(subReader, ProtocolMQTT50, DefaultMaxPacketSize)
-	require.NoError(t, err)
-	require.IsType(t, &SubAckPacket{}, reply)
-	record, ok := node.MQTTMachine().Session(clientID)
-	require.True(t, ok)
-	queueName := OfflineSessionQueueNameForGeneration(clientID, record.QueueGeneration)
+	sub, subReader := h.dial(t, clientID, 60)
+	queueName := h.subscribe(t, sub, subReader, clientID, topic)
 
-	pub, pubReader := dial("batch-publisher", 0)
+	pub, pubReader := h.dial(t, "batch-publisher", 0)
 	var wire [][]byte
 	ids := []uint16{8, 3, 17}
 	for i, id := range ids {
@@ -165,10 +205,7 @@ func TestBufferedQoS1PublishesWaitForDurabilityAndKeepPacketOrder(t *testing.T) 
 		require.NoError(t, err)
 		subscriberAcks = append(subscriberAcks, ackWire...)
 	}
-	srv.clientsMu.RLock()
-	subscriberSession := srv.clients[clientID]
-	srv.clientsMu.RUnlock()
-	require.NotNil(t, subscriberSession)
+	subscriberSession := h.session(t, clientID)
 	require.Eventually(t, func() bool { return subscriberSession.offlineWork.Load() == 0 }, time.Second, time.Millisecond)
 	_, err = sub.Write(subscriberAcks)
 	require.NoError(t, err)
@@ -178,7 +215,53 @@ func TestBufferedQoS1PublishesWaitForDurabilityAndKeepPacketOrder(t *testing.T) 
 		return len(subscriberSession.offlineDeliveries) == 0
 	}, time.Second, time.Millisecond)
 	require.EqualValues(t, 1, gated.settlements.Load(), "the buffered subscriber ACKs settle together")
-	reply, err = ReadPacket(pubReader, ProtocolMQTT50, DefaultMaxPacketSize)
+	reply, err := ReadPacket(pubReader, ProtocolMQTT50, DefaultMaxPacketSize)
 	require.NoError(t, err)
 	require.IsType(t, &PingRespPacket{}, reply)
+}
+
+// A 64 KiB client window of 32 publishes is 2 MiB. The reader must stage all
+// of it while the first commit is in flight; a 1 MiB reader limit stopped at
+// 15 packets and waited for their outcomes (rca-large M-1).
+func TestBufferedQoS1ReaderStagesLargeWindowDuringFirstCommit(t *testing.T) {
+	var gated *gatedQueuePublishSubmitter
+	h := startClusterMQTT(t, cluster.Config{}, func(node *cluster.Node) server.ClusterSubmitter {
+		gated = &gatedQueuePublishSubmitter{
+			node: node, holdSingles: true, started: make(chan struct{}, 1), release: make(chan struct{}),
+		}
+		return gated
+	})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(gated.release) }) }
+	t.Cleanup(release)
+
+	const clientID, topic = "large-window-subscriber", "large/window"
+	sub, subReader := h.dial(t, clientID, 60)
+	queueName := h.subscribe(t, sub, subReader, clientID, topic)
+	pub, pubReader := h.dial(t, "large-window-publisher", 0)
+	payload := bytes.Repeat([]byte{'x'}, 64<<10)
+	var window []byte
+	for id := uint16(1); id <= mqttPublishBatchLimit; id++ {
+		packet, err := EncodePacket(&PublishPacket{Topic: topic, QoS: 1, PacketID: id, Payload: payload}, ProtocolMQTT50)
+		require.NoError(t, err)
+		window = append(window, packet...)
+	}
+	go func() { _, _ = pub.Write(window) }()
+	select {
+	case <-gated.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("durable publish did not reach the barrier")
+	}
+	require.Eventually(t, func() bool {
+		h.queue.publishMu.Lock()
+		defer h.queue.publishMu.Unlock()
+		q := h.queue.publish[queueName]
+		return q != nil && q.pendingCount == mqttPublishBatchLimit
+	}, 5*time.Second, time.Millisecond, "the whole 2 MiB window must be admitted while the first commit is held")
+	release()
+	for id := uint16(1); id <= mqttPublishBatchLimit; id++ {
+		reply, err := ReadPacket(pubReader, ProtocolMQTT50, DefaultMaxPacketSize)
+		require.NoError(t, err)
+		require.Equal(t, id, reply.(*PubAckPacket).PacketID)
+	}
 }

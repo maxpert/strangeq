@@ -19,7 +19,7 @@ type MQTTBridge interface {
 	RetainedStore() *mqtt.RetainedStore
 	ClientViews() []mqtt.ClientView
 	KickClient(clientID string) bool
-	SubscribeEphemeral(filter string, bufSize int) (<-chan mqtt.LiveMessage, func(), error)
+	SubscribeEphemeral(filter string) (*mqtt.LiveSubscription, func(), error)
 }
 
 type mqttResultPublisher interface {
@@ -65,14 +65,6 @@ type mqttClientView struct {
 	RemoteAddr    string   `json:"remote_addr"`
 	ConnectedAt   string   `json:"connected_at"`
 	Subscriptions []string `json:"subscriptions"`
-}
-
-type mqttSSEMessage struct {
-	Topic           string `json:"topic"`
-	Payload         string `json:"payload"`
-	PayloadEncoding string `json:"payload_encoding"`
-	QoS             uint8  `json:"qos"`
-	TimestampUnixNS int64  `json:"timestamp_unix_ns"`
 }
 
 func (s *Server) mqttAuthz() mqttAuthorizer {
@@ -382,7 +374,7 @@ func (s *Server) hMQTTSubscribe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ch, cancel, err := s.opts.MQTT.SubscribeEphemeral(filter, 64)
+	sub, cancel, err := s.opts.MQTT.SubscribeEphemeral(filter)
 	if err != nil {
 		s.writeAPIError(w, r, errBad(err.Error()))
 		return
@@ -404,36 +396,11 @@ func (s *Server) hMQTTSubscribe(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.WriteString(w, ": connected\n\n")
 	flushResponse(w)
 
-	shutdownCh := s.shutdownSignal()
-	ctx := r.Context()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-shutdownCh:
-			return
-		case msg, ok := <-ch:
-			if !ok {
-				return
-			}
-			if ma != nil && !ma.AuthorizeMQTT(p.Name, "", "subscribe", msg.Topic, msg.QoS, false) {
-				continue
-			}
-			pl, enc := encodeMQTTPayload(msg.Payload)
-			raw, err := marshalCompact(mqttSSEMessage{
-				Topic:           msg.Topic,
-				Payload:         pl,
-				PayloadEncoding: enc,
-				QoS:             msg.QoS,
-				TimestampUnixNS: msg.TimestampUnixNS,
-			})
-			if err != nil {
-				continue
-			}
-			if _, err := io.WriteString(w, "event: message\ndata: "+string(raw)+"\n\n"); err != nil {
-				return
-			}
-			flushResponse(w)
+	var allow func(*mqtt.LiveMessage) bool
+	if ma != nil {
+		allow = func(m *mqtt.LiveMessage) bool {
+			return ma.AuthorizeMQTT(p.Name, "", "subscribe", m.Topic, m.QoS, false)
 		}
 	}
+	mqtt.StreamSSE(r.Context(), s.shutdownSignal(), w, func() { flushResponse(w) }, sub, allow)
 }

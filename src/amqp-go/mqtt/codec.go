@@ -72,6 +72,12 @@ func ReadVarint(r io.Reader) (uint32, int, error) {
 	return 0, 4, ErrMalformedRemainingLength
 }
 
+// exactReadBytes is the largest packet body allocated at its advertised
+// size before the bytes arrive, as AMQP allocates a frame up to frame_max.
+// A larger body grows with the received bytes, so a peer cannot make the
+// broker commit memory it never sends.
+const exactReadBytes = 128 << 10
+
 // ReadPacket reads and decodes a single MQTT control packet from r.
 // For CONNECT packets, protocolLevel is read from the packet itself.
 // If maxPacketSize <= 0, DefaultMaxPacketSize (16 MiB) is used.
@@ -99,7 +105,7 @@ func ReadPacket(r io.Reader, protocolLevel byte, maxPacketSize int) (Packet, err
 	}
 
 	var body []byte
-	if remLen > 0 && remLen <= 4096 {
+	if remLen > 0 && remLen <= exactReadBytes {
 		body = make([]byte, remLen)
 		if _, err := io.ReadFull(r, body); err != nil {
 			if err == io.EOF {
@@ -169,7 +175,6 @@ func EncodePacket(pkt Packet, protocolLevel byte) ([]byte, error) {
 	var flags byte
 	var body []byte
 	var err error
-	const maxHeaderSize = 5
 
 	switch p := pkt.(type) {
 	case *ConnectPacket:
@@ -177,41 +182,7 @@ func EncodePacket(pkt Packet, protocolLevel byte) ([]byte, error) {
 	case *ConnAckPacket:
 		body, err = encodeConnAck(p, protocolLevel)
 	case *PublishPacket:
-		if p.QoS > 2 {
-			return nil, ErrInvalidQoS
-		}
-		if p.Dup {
-			flags |= 0x08
-		}
-		flags |= (p.QoS & 0x03) << 1
-		if p.Retain {
-			flags |= 0x01
-		}
-		// Reserve the largest fixed header so the PUBLISH payload is appended
-		// once and can be returned without copying the complete body again.
-		if len(p.Payload) > MaxRemainingLength {
-			return nil, ErrPacketTooLarge
-		}
-		body, err = encodePublish(make([]byte, maxHeaderSize, maxHeaderSize+len(p.Topic)+len(p.Payload)+5), p, protocolLevel)
-		if err != nil {
-			return nil, err
-		}
-		if len(body)-maxHeaderSize > MaxRemainingLength {
-			return nil, ErrPacketTooLarge
-		}
-		var header [maxHeaderSize]byte
-		header[0] = (pkt.Type() << 4) | flags
-		remainingLength := len(body) - maxHeaderSize
-		rawHeader, err := EncodeVarint(
-			header[:1],
-			uint32(remainingLength), // #nosec G115 -- remainingLength is checked against MaxRemainingLength above.
-		)
-		if err != nil {
-			return nil, err
-		}
-		start := maxHeaderSize - len(rawHeader)
-		copy(body[start:], rawHeader)
-		return body[start:], nil
+		return encodePublishPacket(p, protocolLevel, true)
 	case *PubAckPacket:
 		body, err = encodePubAckLike(p.PacketID, p.ReasonCode, p.Properties, protocolLevel)
 	case *PubRecPacket:
@@ -952,8 +923,60 @@ func encodePublish(buf []byte, p *PublishPacket, protocolLevel byte) ([]byte, er
 			return nil, err
 		}
 	}
-	buf = append(buf, p.Payload...)
 	return buf, nil
+}
+
+const publishHeaderReserve = 5
+
+// encodePublishPacket encodes a PUBLISH. With withPayload false it returns
+// only the fixed and variable header, whose remaining length still counts the
+// payload, so the caller can write the payload from its own buffer.
+func encodePublishPacket(p *PublishPacket, protocolLevel byte, withPayload bool) ([]byte, error) {
+	if p.QoS > 2 {
+		return nil, ErrInvalidQoS
+	}
+	flags := (p.QoS & 0x03) << 1
+	if p.Dup {
+		flags |= 0x08
+	}
+	if p.Retain {
+		flags |= 0x01
+	}
+	if len(p.Payload) > MaxRemainingLength {
+		return nil, ErrPacketTooLarge
+	}
+	// Reserve the largest fixed header so the variable header and payload are
+	// appended once and returned without copying them again.
+	capacity := publishHeaderReserve + len(p.Topic) + 5
+	if withPayload {
+		capacity += len(p.Payload)
+	}
+	body, err := encodePublish(make([]byte, publishHeaderReserve, capacity), p, protocolLevel)
+	if err != nil {
+		return nil, err
+	}
+	if withPayload {
+		body = append(body, p.Payload...)
+	}
+	remainingLength := len(body) - publishHeaderReserve
+	if !withPayload {
+		remainingLength += len(p.Payload)
+	}
+	if remainingLength > MaxRemainingLength {
+		return nil, ErrPacketTooLarge
+	}
+	var header [publishHeaderReserve]byte
+	header[0] = PacketPUBLISH<<4 | flags
+	rawHeader, err := EncodeVarint(
+		header[:1],
+		uint32(remainingLength), // #nosec G115 -- remainingLength is checked against MaxRemainingLength above.
+	)
+	if err != nil {
+		return nil, err
+	}
+	start := publishHeaderReserve - len(rawHeader)
+	copy(body[start:], rawHeader)
+	return body[start:], nil
 }
 
 func decodePublish(flags byte, body []byte, protocolLevel byte, ownsBody bool) (*PublishPacket, error) {

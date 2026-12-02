@@ -30,6 +30,12 @@ func (b *ClusterBroker) SupportsQueueAssignments() bool {
 	return ok && runtime.SupportsAssignments()
 }
 
+// SettlesLikeClassicQueue reports a lone process-durability node, where
+// queues follow RabbitMQ classic semantics: a consumer's credit returns when
+// its acknowledgement arrives, and the settlement commits behind it.
+// Clustered and quorum queues keep credit until the settlement commits.
+func (b *ClusterBroker) SettlesLikeClassicQueue() bool { return b.commitsLocally() }
+
 // OpenQueueAssignment opens a dedicated registered consumer session. The
 // session is not shared with basic.get or an AMQP consumer.
 func (b *ClusterBroker) OpenQueueAssignment(ctx context.Context, queue string, credit uint32) (*ClusterQueueAssignment, error) {

@@ -182,6 +182,7 @@ type clientSession struct {
 	subscriptions map[string]byte
 
 	outbox            *publishOutbox
+	vectored          bool // TCP: a large payload is written with writev
 	done              chan struct{}
 	ready             chan struct{}
 	readyOnce         sync.Once
@@ -337,6 +338,14 @@ func (c *clientSession) awaitReady() error {
 	}
 }
 
+// writevPayloadBytes is the PUBLISH payload size from which the writer sends
+// the payload from the message's own buffer instead of copying it into the
+// encoded packet, as AMQP's writer does from 32 KiB.
+const writevPayloadBytes = 32 << 10
+
+// coalesceBytes bounds the packets the writer merges into one write.
+const coalesceBytes = 32 << 10
+
 func (c *clientSession) startWriter() {
 	c.writerWg.Add(1)
 	go func() {
@@ -362,24 +371,36 @@ func (c *clientSession) startWriter() {
 	}()
 }
 
-// writeQueued writes packets in order, coalescing them into writes of up to
-// 32 KiB in batch, which it returns for reuse. A packet written alone is
-// written without a copy, so the common single-packet path keeps its latency
-// and never grows the batch buffer.
+// writeQueued writes packets in order and returns batch for reuse. Small
+// packets are coalesced into writes of up to coalesceBytes; a packet written
+// alone is written without a batch copy, so the common single-packet path
+// keeps its latency. On TCP a large payload is written with writev behind its
+// header and any coalesced packets, so its bytes are never copied in user
+// space.
 func (c *clientSession) writeQueued(packets []*PublishPacket, batch []byte) ([]byte, error) {
-	const batchBytes = 32 << 10
 	for i, pkt := range packets {
+		if c.vectored && len(pkt.Payload) >= writevPayloadBytes {
+			head, err := encodePublishPacket(pkt, c.protocolLevel, false)
+			if err == nil {
+				err = c.writeBuffers(net.Buffers{batch, head, pkt.Payload})
+			}
+			batch = batch[:0]
+			if err != nil {
+				return batch, err
+			}
+			continue
+		}
 		raw, err := EncodePacket(pkt, c.protocolLevel)
 		if err != nil {
 			return batch, err
 		}
-		if len(batch) > 0 && len(raw) > batchBytes-len(batch) {
+		if len(batch) > 0 && len(batch)+len(raw) > coalesceBytes {
 			if err := c.writePackets(batch); err != nil {
 				return batch, err
 			}
 			batch = batch[:0]
 		}
-		if len(batch) == 0 && (i == len(packets)-1 || len(raw) >= batchBytes) {
+		if len(batch) == 0 && (i == len(packets)-1 || len(raw) >= coalesceBytes) {
 			if err := c.writePackets(raw); err != nil {
 				return batch, err
 			}
@@ -391,6 +412,16 @@ func (c *clientSession) writeQueued(packets []*PublishPacket, batch []byte) ([]b
 		return batch, c.writePackets(batch)
 	}
 	return batch, nil
+}
+
+func (c *clientSession) writeBuffers(buffers net.Buffers) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.writeTimeout > 0 {
+		_ = c.conn.SetWriteDeadline(time.Now().Add(c.writeTimeout))
+	}
+	_, err := buffers.WriteTo(c.conn)
+	return err
 }
 
 func (c *clientSession) close() {
@@ -470,22 +501,6 @@ type ClientView struct {
 	Subscriptions []string
 }
 
-// LiveMessage represents a live MQTT publish delivered to an ephemeral
-// in-process subscriber (e.g. HTTP SSE).
-type LiveMessage struct {
-	Topic           string
-	Payload         []byte
-	QoS             uint8
-	Retain          bool
-	TimestampUnixNS int64
-}
-
-type ephemeralSub struct {
-	id     uint64
-	filter string
-	ch     chan LiveMessage
-}
-
 type scheduledWill struct {
 	epoch  uint64
 	cancel chan struct{}
@@ -508,8 +523,11 @@ type Server struct {
 	conns     map[net.Conn]struct{}
 
 	ephMu   sync.RWMutex
-	ephSubs map[uint64]*ephemeralSub
+	ephSubs map[uint64]*LiveSubscription
 	ephSeq  atomic.Uint64
+	// liveDropped counts QoS 0 messages live subscribers dropped under
+	// RabbitMQ's mailbox_soft_limit rule.
+	liveDropped atomic.Uint64
 
 	clientSeq atomic.Uint64
 	wg        sync.WaitGroup
@@ -533,7 +551,7 @@ func NewServer(cfg Config) *Server {
 		retained:        NewRetainedStore(),
 		clients:         make(map[string]*clientSession),
 		conns:           make(map[net.Conn]struct{}),
-		ephSubs:         make(map[uint64]*ephemeralSub),
+		ephSubs:         make(map[uint64]*LiveSubscription),
 		willTimers:      make(map[string]scheduledWill),
 		stopCh:          make(chan struct{}),
 		bridgePublisher: cfg.BridgePublisher,
@@ -680,7 +698,7 @@ func (s *Server) Stop() error {
 	s.ephMu.Lock()
 	for id, sub := range s.ephSubs {
 		delete(s.ephSubs, id)
-		close(sub.ch)
+		sub.close()
 	}
 	s.ephMu.Unlock()
 
@@ -869,28 +887,20 @@ func (s *Server) publishOriginWithBatch(
 }
 
 // SubscribeEphemeral registers an in-process subscriber for live publishes
-// matching filter (e.g. for HTTP SSE streaming). It returns a receive-only
-// channel and an idempotent unsubscribe function that unregisters the
-// subscriber and closes the channel.
-func (s *Server) SubscribeEphemeral(filter string, bufSize int) (<-chan LiveMessage, func(), error) {
+// matching filter (e.g. for HTTP SSE streaming). It returns the subscriber's
+// queue and an idempotent unsubscribe function that unregisters and closes it.
+func (s *Server) SubscribeEphemeral(filter string) (*LiveSubscription, func(), error) {
 	if !IsValidTopicFilter(filter) {
 		return nil, nil, fmt.Errorf("mqtt: invalid topic filter %q", filter)
 	}
-	if bufSize <= 0 {
-		bufSize = 64
-	}
 	id := s.ephSeq.Add(1)
-	sub := &ephemeralSub{
-		id:     id,
-		filter: filter,
-		ch:     make(chan LiveMessage, bufSize),
-	}
+	sub := newLiveSubscription(filter, &s.liveDropped)
 
 	s.ephMu.Lock()
 	if s.closed.Load() {
 		s.ephMu.Unlock()
-		close(sub.ch)
-		return sub.ch, func() {}, nil
+		sub.close()
+		return sub, func() {}, nil
 	}
 	s.ephSubs[id] = sub
 	s.ephMu.Unlock()
@@ -899,14 +909,12 @@ func (s *Server) SubscribeEphemeral(filter string, bufSize int) (<-chan LiveMess
 	cancel := func() {
 		once.Do(func() {
 			s.ephMu.Lock()
-			if cur, ok := s.ephSubs[id]; ok && cur == sub {
-				delete(s.ephSubs, id)
-				close(sub.ch)
-			}
+			delete(s.ephSubs, id)
 			s.ephMu.Unlock()
+			sub.close()
 		})
 	}
-	return sub.ch, cancel, nil
+	return sub, cancel, nil
 }
 
 // Trie returns the broker's subscription topic trie.
@@ -1012,6 +1020,7 @@ func (s *Server) handleConn(conn net.Conn) {
 		receiveMaximum:    ^uint16(0),
 		connectedAt:       s.cfg.Now(),
 		subscriptions:     make(map[string]byte),
+		vectored:          isTCP(conn),
 		done:              make(chan struct{}),
 		ready:             make(chan struct{}),
 		qos2Inbound:       make(map[uint16]struct{}),
@@ -2040,31 +2049,32 @@ func (s *Server) routeLocalWithPublishBatch(
 	return delivered, durableErr
 }
 
+// LiveDropped returns how many QoS 0 messages live (SSE) subscribers have
+// dropped because their socket was busy with more than RabbitMQ's
+// mailbox_soft_limit queued.
+func (s *Server) LiveDropped() uint64 { return s.liveDropped.Load() }
+
 func (s *Server) routeEphemeral(topic string, payload []byte, pubQoS byte) int {
 	delivered := 0
 	s.ephMu.RLock()
-	if len(s.ephSubs) > 0 {
-		nowNS := s.cfg.Now().UnixNano()
-		for _, sub := range s.ephSubs {
-			if len(sub.ch) == cap(sub.ch) || !matchTopicFilter(sub.filter, topic) {
-				continue
-			}
-			msg := LiveMessage{
+	var msg *LiveMessage
+	for _, sub := range s.ephSubs {
+		if !matchTopicFilter(sub.filter, topic) {
+			continue
+		}
+		if msg == nil {
+			msg = &LiveMessage{
 				Topic:           topic,
 				Payload:         append([]byte(nil), payload...),
 				QoS:             pubQoS,
-				TimestampUnixNS: nowNS,
+				TimestampUnixNS: s.cfg.Now().UnixNano(),
 			}
-			select {
-			case sub.ch <- msg:
-				delivered++
-			default:
-				// Drop on slow ephemeral subscriber so broker routing never blocks.
-			}
+		}
+		if sub.offer(msg) {
+			delivered++
 		}
 	}
 	s.ephMu.RUnlock()
-
 	return delivered
 }
 
@@ -2455,4 +2465,9 @@ func (s *Server) refillQoS2Window(sess *clientSession, duringResume bool) (ok, o
 			return false, offlineDrained
 		}
 	}
+}
+
+func isTCP(conn net.Conn) bool {
+	_, ok := conn.(*net.TCPConn)
+	return ok
 }

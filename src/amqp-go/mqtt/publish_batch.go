@@ -8,16 +8,18 @@ import (
 )
 
 const (
-	mqttPublishBatchLimit      = 32
-	mqttPublishBatchBytesLimit = 1 << 20
+	mqttPublishBatchLimit = 32
+	// The reader stages up to the store queue's admission bound before it
+	// waits for outcomes, so a 64 KiB client window is read while the first
+	// commit is in flight instead of in 1 MiB stop-and-wait steps.
+	mqttPublishBatchBytesLimit = clusterQueuePublishPendingBytes
 )
 
 type mqttPublishBatch struct {
-	store    *ClusterSessionStore
-	queue    *ClusterQueueStore
-	results  [mqttPublishBatchLimit]<-chan error
-	count    int
-	pipeline bool
+	store   *ClusterSessionStore
+	queue   *ClusterQueueStore
+	results [mqttPublishBatchLimit]<-chan error
+	count   int
 }
 
 type mqttIngressRequest struct {
@@ -171,7 +173,7 @@ func (s *Server) enqueueDurablePublish(
 			onCommit = func() { s.scheduleCommittedOfflineRefill(target) }
 		}
 		result, err := batch.queue.submitOffline(
-			ctx, queue, msg, batch.store.messageTTL(msg.ExpiresAtUnixNS), onCommit, batch.pipeline,
+			ctx, queue, msg, batch.store.messageTTL(msg.ExpiresAtUnixNS), onCommit,
 		)
 		if err == nil {
 			batch.results[batch.count] = result
@@ -285,7 +287,6 @@ func (s *Server) handleBufferedPublishBatch(
 			valid = false
 			break
 		}
-		batch.pipeline = count != 0
 		code := ReasonSuccess
 		if auth := s.cfg.Authenticator; auth != nil && !auth.AuthorizeMQTT(sess.username, sess.clientID, "publish", p.Topic, 1, false) {
 			code = ReasonNotAuthorized

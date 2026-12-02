@@ -180,6 +180,7 @@ shard leadership, recent-entry cache, and queue-machine apply/delivery activity
 | `amqp_publisher_park_seconds_total` | counter | none | Total seconds publishing connections spent paused on queue depth. |
 | `amqp_publisher_park_duration_seconds` | histogram | none | Length of one queue-depth pause. |
 | `amqp_publisher_parked_current` | gauge (func) | none | Queue-depth pauses in progress now. |
+| `amqp_mqtt_live_dropped_total` | counter (func) | `reason` (`qos0_backlog`) | QoS 0 messages dropped for a live MQTT subscriber (SSE) because its socket was still busy with more than 200 queued, RabbitMQ's MQTT `mailbox_soft_limit` rule. Publishers never wait for live subscribers. |
 | `amqp_depth_gate_armed_total` | counter | none | Times a producer-only connection was held back because a queue it publishes to was too deep. |
 | `amqp_depth_gated_current` | gauge (func) | none | Connections held back by queue depth right now. |
 | `amqp_reader_paused_total` | counter | none | Times a connection stopped reading because it already had 32 MiB of frames waiting to be processed. |

@@ -76,7 +76,11 @@ The optional data-plane listener provides HTTP publishing at
 and Server-Sent Events at `GET /subscribe?filter=...`. The listener accepts HTTP
 Basic credentials or a Bearer API key when authentication is configured.
 Defaults are a 2 MiB request-body limit and 64 concurrent SSE clients. SSE
-uses a live, best-effort stream. Slow clients can miss messages.
+uses a live, best-effort stream, like a RabbitMQ MQTT QoS 0 subscriber. A message
+is dropped for one SSE client only while that client's socket is still busy and
+more than 200 messages are already waiting for it (RabbitMQ's
+`mailbox_soft_limit`). Publishers never wait for SSE clients. Drops are counted
+in `amqp_mqtt_live_dropped_total`.
 
 Enable `mqtt.bridge_enabled` to use the `mqtt.ingress` and `mqtt.egress`
 AMQP topic exchanges. See the [bridge quick start](../QUICKSTART.md#amqpmqtt-bridge)

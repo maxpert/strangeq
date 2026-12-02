@@ -63,9 +63,7 @@ func TestClusterQueuePublishBatchDoesNotReturnBeforeDurableSubmit(t *testing.T) 
 		{message: &protocol.Message{Body: []byte("first"), Mandatory: true}, bytes: 5, result: make(chan error, 1)},
 		{message: &protocol.Message{Body: []byte("second"), Mandatory: true}, bytes: 6, result: make(chan error, 1)},
 	}
-	q := &clusterQueuePublishQueue{
-		wake: make(chan struct{}, 1),
-	}
+	q := &clusterQueuePublishQueue{}
 	for _, req := range requests {
 		q.stage(req)
 	}
@@ -106,7 +104,7 @@ func TestClusterQueuePublishAdmissionCancellationWinsSpaceWake(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
-		_, err := store.submitPublish(ctx, queue, &protocol.Message{Body: []byte("waiting")}, nil, false)
+		_, err := store.submitPublish(ctx, queue, &protocol.Message{Body: []byte("waiting")}, nil)
 		done <- err
 	}()
 
@@ -143,7 +141,7 @@ func TestClusterQueueStagesNextBatchDuringCommit(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	submit := func(body string) <-chan error {
-		result, err := store.submitPublish(ctx, queue, &protocol.Message{Body: []byte(body), Mandatory: true}, nil, true)
+		result, err := store.submitPublish(ctx, queue, &protocol.Message{Body: []byte(body), Mandatory: true}, nil)
 		require.NoError(t, err)
 		return result
 	}
@@ -209,4 +207,45 @@ func TestClusterQueueStagesNextBatchDuringCommit(t *testing.T) {
 	await(second)
 	await(third)
 	require.EqualValues(t, 1, submitter.batches.Load())
+}
+
+// publishEntrySubmitter records when each single publish reaches the broker.
+type publishEntrySubmitter struct {
+	node    *cluster.Node
+	entered chan time.Time
+}
+
+func (s *publishEntrySubmitter) Submit(ctx context.Context, key string, wire []byte) ([]byte, error) {
+	if command, err := clusterqueue.DecodeCommand(wire); err == nil && command.Kind == clusterqueue.PublishMessage {
+		s.entered <- time.Now()
+	}
+	return s.node.Submit(ctx, key, wire)
+}
+
+// Messages gather only while a commit is in flight: an idle queue issues an
+// isolated publish at once. The replaced 150 us gather timer put a floor
+// under admission-to-submit for every isolated publish, so a single trial
+// under it disproves a timer, and the best of several absorbs scheduler noise.
+func TestClusterQueueIdlePublishIssuesWithoutGatherDelay(t *testing.T) {
+	const queue = "\x00mqtt.publish-idle"
+	const formerGatherWindow = 150 * time.Microsecond
+	node, err := cluster.OpenLocal(cluster.Config{
+		Directory: t.TempDir(), Shards: 1,
+		NewMachine: func(uint64) clusterraft.Machine { return server.NewClusterHotPayloadMachine(nil) },
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, node.Close()) })
+	submitter := &publishEntrySubmitter{node: node, entered: make(chan time.Time, 1)}
+	store := NewClusterQueueStore(server.NewClusterBroker(submitter))
+	require.NoError(t, store.EnsureQueue(t.Context(), queue, nil))
+
+	best := time.Hour
+	for trial := 0; trial < 50 && best >= formerGatherWindow; trial++ {
+		start := time.Now()
+		result, err := store.submitPublish(t.Context(), queue, &protocol.Message{Body: []byte("idle"), Mandatory: true}, nil)
+		require.NoError(t, err)
+		best = min(best, (<-submitter.entered).Sub(start))
+		require.NoError(t, <-result)
+	}
+	require.Less(t, best, formerGatherWindow, "an idle queue must not hold an isolated publish for a gather window")
 }

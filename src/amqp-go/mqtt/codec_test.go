@@ -1,10 +1,12 @@
 package mqtt
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
 	"io"
 	"reflect"
+	"runtime"
 	"testing"
 )
 
@@ -353,4 +355,36 @@ func FuzzDecodePacket(f *testing.F) {
 			}
 		}
 	})
+}
+
+// A 64 KiB PUBLISH body is allocated once at its advertised size and read in
+// place. The growing read it replaced allocated about twice the body and
+// copied it once more.
+func TestReadPacketAllocatesLargePublishBodyOnce(t *testing.T) {
+	const payload = 64 << 10
+	wire, err := EncodePacket(&PublishPacket{Topic: "t/large", QoS: 1, PacketID: 1, Payload: make([]byte, payload)}, ProtocolMQTT50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := bytes.NewReader(nil)
+	reader := bufio.NewReaderSize(src, 8<<10)
+	read := func() {
+		src.Reset(wire)
+		reader.Reset(src)
+		if _, err := ReadPacket(reader, ProtocolMQTT50, DefaultMaxPacketSize); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read()
+	const reads = 64
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for i := 0; i < reads; i++ {
+		read()
+	}
+	runtime.ReadMemStats(&after)
+	perRead := (after.TotalAlloc - before.TotalAlloc) / reads
+	if perRead > payload+payload/2 {
+		t.Fatalf("one 64 KiB PUBLISH read allocated %d bytes; want the body once (at most %d)", perRead, payload+payload/2)
+	}
 }
