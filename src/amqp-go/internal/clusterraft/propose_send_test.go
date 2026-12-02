@@ -40,12 +40,16 @@ func TestProposeSendCountsEachLeaderProposalOnce(t *testing.T) {
 	c.files[1].hold()
 	replies := []<-chan response{startJournalGatherProposal(ctx, leader, "e2")}
 	c.files[1].waitBlocked(t)
-	replies = append(replies, startJournalGatherProposal(ctx, leader, "e3"), startJournalGatherProposal(ctx, leader, "e4"))
-	require.Eventually(t, func() bool {
-		leader.mu.Lock()
-		defer leader.mu.Unlock()
-		return len(leader.pending) == 3
-	}, 5*time.Second, time.Millisecond, "e3 and e4 never reached RawNode behind the held append")
+	// Propose e3 and e4 one after the other so their log order is fixed;
+	// started together, either could reach RawNode first.
+	for i, name := range []string{"e3", "e4"} {
+		replies = append(replies, startJournalGatherProposal(ctx, leader, name))
+		require.Eventually(t, func() bool {
+			leader.mu.Lock()
+			defer leader.mu.Unlock()
+			return len(leader.pending) == 2+i
+		}, 5*time.Second, time.Millisecond, "%s never reached RawNode behind the held append", name)
+	}
 	c.files[1].release()
 	c.settle(ctx)
 	for _, reply := range replies {
