@@ -174,6 +174,13 @@ func (p *pinnedSurvivors) publishSurvivor(g *survivorGroup, unfenced bool) {
 // roll publishes, consumes and acks one disposable message on g, then compacts.
 func (p *pinnedSurvivors) roll(g *survivorGroup) {
 	p.t.Helper()
+	p.churn(g)
+	p.snapshot(g, false)
+}
+
+// churn publishes, consumes and acks one disposable message on g.
+func (p *pinnedSurvivors) churn(g *survivorGroup) {
+	p.t.Helper()
 	body := bytes.Repeat([]byte{byte(g.round + 1)}, 24<<10)
 	p.apply(g, clusterqueue.QueueCommand{Kind: clusterqueue.PublishMessage, Queue: "work", Incarnation: g.work.Incarnation, Body: body})
 	op := clusterqueue.QueueCommand{Kind: clusterqueue.ClaimMessage, Queue: "work", Incarnation: g.work.Incarnation, Session: 1, Owner: "reader", Sequence: uint64(2*g.round + 1)}
@@ -181,7 +188,6 @@ func (p *pinnedSurvivors) roll(g *survivorGroup) {
 	require.Equal(p.t, body, delivery.Body)
 	op.Kind, op.Sequence, op.Attempt = clusterqueue.AckMessage, op.Sequence+1, delivery.Attempt
 	p.apply(g, op)
-	p.snapshot(g, false)
 	g.round++
 }
 
@@ -801,12 +807,14 @@ func TestProcessRootSyncsEachCertifiedExtentOnce(t *testing.T) {
 			require.GreaterOrEqual(t, len(pinned), max(1, tc.backlog))
 			// The first root after coverage names the pinned extents as bodies.
 			p.rollUntilCovered(func() { p.certify() }, pinned...)
-			total := 0
+			total, misses := 0, []int64{}
 			for range tc.certifies {
 				sealed := p.activeExtentID()
 				before := syncs.snapshot()
+				missed := p.storage.processRoots.closureMisses.Load()
 				p.roll(g)
 				root := p.certify()
+				misses = append(misses, p.storage.processRoots.closureMisses.Load()-missed) // P-CL2
 				require.Subset(t, rootExtentIDs(t, root), pinned, "every root names the pinned extents")
 				for id, n := range syncs.snapshot() {
 					if id < sealed {
@@ -815,52 +823,61 @@ func TestProcessRootSyncsEachCertifiedExtentOnce(t *testing.T) {
 					total += n - before[id]
 				}
 			}
-			t.Logf("pinned=%d extent syncs over %d roots=%d", len(pinned), tc.certifies, total)
+			t.Logf("pinned=%d extent syncs over %d roots=%d closure misses per root=%v", len(pinned), tc.certifies, total, misses)
 		})
 	}
 }
 
-// P-HP1 (hp-arch section 3): the closure's cost for many named blobs that each
-// pin many covered extents. 512 covered extents, none an index owner, and an
-// active suffix extent; blob b pins one span in each of `extents` consecutive
-// extents from b*extents.
+// P-CL1 (closure-arch section 5): one capture through selectPhysicalClosure
+// for many named blobs that each pin many covered extents. 512 covered extents,
+// none an index owner, and an active suffix extent; blob b pins one span in each
+// of `extents` consecutive extents from b*extents. hit is served by the memo;
+// miss clears the memo first and computes the closure in full.
 func BenchmarkSelectPhysicalClosure(b *testing.B) {
 	for _, shape := range []struct{ blobs, extents int }{{33, 256}, {1025, 4}} {
-		b.Run(fmt.Sprintf("blobs=%d/extents=%d", shape.blobs, shape.extents), func(b *testing.B) {
-			const covered, size = 512, 1 << 20
-			extents := make([]journalSegmentExtent, covered+1)
-			for i := range extents {
-				extents[i] = journalSegmentExtent{id: uint64(1 + i), firstSequence: uint64(1 + 10*i), base: int64(i) * size, sealedBytes: size}
-			}
-			extents[covered].sealedBytes = 0
-			store := &journalSegmentStorage{
-				pinsLoaded:       true,
-				pins:             make(map[journalPinOwner]journalPinSet),
-				checkpointOwners: map[uint64]bool{},
-				manifest: journalSegmentManifest{extentBytes: size, extents: extents,
-					checkpoint: closureTestCheckpoint(extents[covered].firstSequence-1, extents[covered].base)},
-				completedEnd: extents[covered].base + 4096,
-			}
-			roots := &journalProcessRoots{}
-			store.processRoots = roots
-			named := make(map[string]uint64, shape.blobs)
-			for blob := range shape.blobs {
-				var pins journalPinSet
-				for k := range shape.extents {
-					at := int64((blob*shape.extents + k) % covered)
-					pins.spans = append(pins.spans, journalRetirementRange{start: at*size + 64, end: at*size + 128})
+		for _, mode := range []string{"hit", "miss"} {
+			b.Run(fmt.Sprintf("blobs=%d/extents=%d/%s", shape.blobs, shape.extents, mode), func(b *testing.B) {
+				const covered, size = 512, 1 << 20
+				extents := make([]journalSegmentExtent, covered+1)
+				for i := range extents {
+					extents[i] = journalSegmentExtent{id: uint64(1 + i), firstSequence: uint64(1 + 10*i), base: int64(i) * size, sealedBytes: size}
 				}
-				slices.SortFunc(pins.spans, func(x, y journalRetirementRange) int { return cmpInt64(x.start, y.start) })
-				name := fmt.Sprint(journalSnapshotPrefix, blob)
-				require.NoError(b, store.registerPins(journalPinOwner{group: uint64(blob), name: name}, pins))
-				named[name] = uint64(blob)
-			}
-			b.ReportAllocs()
-			for b.Loop() {
-				if _, _, err := roots.minimalPhysicalManifest(store, named); err != nil {
-					b.Fatal(err)
+				extents[covered].sealedBytes = 0
+				store := &journalSegmentStorage{
+					pinsLoaded:       true,
+					pins:             make(map[journalPinOwner]journalPinSet),
+					checkpointOwners: map[uint64]bool{},
+					manifest: journalSegmentManifest{extentBytes: size, extents: extents,
+						checkpoint: closureTestCheckpoint(extents[covered].firstSequence-1, extents[covered].base)},
+					completedEnd: extents[covered].base + 4096,
 				}
-			}
-		})
+				roots := &journalProcessRoots{}
+				store.processRoots = roots
+				index := &journalAppendIndex{shadow: journalGroupNode{groups: make(map[uint64]*journalGroupState, shape.blobs)}}
+				for blob := range shape.blobs {
+					var pins journalPinSet
+					for k := range shape.extents {
+						at := int64((blob*shape.extents + k) % covered)
+						pins.spans = append(pins.spans, journalRetirementRange{start: at*size + 64, end: at*size + 128})
+					}
+					slices.SortFunc(pins.spans, func(x, y journalRetirementRange) int { return cmpInt64(x.start, y.start) })
+					name := fmt.Sprint(journalSnapshotPrefix, blob)
+					require.NoError(b, store.registerPins(journalPinOwner{group: uint64(blob), name: name}, pins))
+					index.shadow.groups[uint64(blob)] = &journalGroupState{snapshot: journalSnapshotRef{name: name}}
+				}
+				w := &journalSegmentOutput{store: store, index: index, nextSequence: 1}
+				_, _, _, err := roots.selectPhysicalClosure(w)
+				require.NoError(b, err)
+				b.ReportAllocs()
+				for b.Loop() {
+					if mode == "miss" {
+						roots.closure = journalClosureMemo{}
+					}
+					if _, _, _, err := roots.selectPhysicalClosure(w); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
 	}
 }

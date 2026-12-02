@@ -78,6 +78,7 @@ func (s *journalSegmentStorage) registerPins(owner journalPinOwner, pins journal
 		pins = journalPinSet{spans: slices.Clone(pins.spans), bases: bases}
 	}
 	s.pins[owner] = pins
+	s.pinEpoch++
 	return nil
 }
 
@@ -88,6 +89,7 @@ func (s *journalSegmentStorage) releasePins(owner journalPinOwner) {
 			s.markSpanDirtyLocked(span.start, span.end)
 		}
 		delete(s.pins, owner)
+		s.pinEpoch++
 		s.releaseEpoch++
 	}
 	s.mu.Unlock()

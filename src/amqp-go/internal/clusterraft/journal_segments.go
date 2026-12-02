@@ -77,6 +77,7 @@ type journalSegmentStorage struct {
 	readRanges           map[*journalReadRange]struct{}
 	retiring             []journalSegmentExtent
 	pins                 map[journalPinOwner]journalPinSet
+	pinEpoch             uint64 // Moves under mu with every change of pins; versions the closure memo.
 	releaseEpoch         uint64
 	groupReleases        map[uint64]uint64
 	pinsLoaded           bool

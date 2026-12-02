@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -44,6 +45,22 @@ type journalProcessRoots struct {
 	unlinkSnapshot       func(group uint64, name string) error
 	liveSealedEnd        int64 // Owner only; explicitly not a physical certificate.
 	recoverEnd           int64 // -1 scans the selected same-kernel live suffix.
+	closure              journalClosureMemo
+	closureMisses        atomic.Int64 // Test-visible: captures computed in full.
+}
+
+// journalClosureMemo is the last closure selectPhysicalClosure computed and the
+// versions of everything it read: the live manifest by value, the shadow's
+// snapshot-name version and the pin epoch. Only the writer touches it, and
+// nothing mutates its outputs after construction, so roots may share them.
+type journalClosureMemo struct {
+	live        journalSegmentManifest // own copy of the extents
+	index       *journalAppendIndex
+	names, pins uint64
+	manifest    journalSegmentManifest
+	snapshots   []string
+	groups      map[string]uint64
+	replay      map[uint64]struct{}
 }
 
 func readProcessRecoveryRoot(path string) (processRecoveryRoot, error) {
@@ -247,21 +264,71 @@ func (r *journalProcessRoots) preserveArtifacts(artifacts map[string]int64) {
 	delete(artifacts, r.physicalManifest.checkpoint.name)
 }
 
+// selectPhysicalClosure captures a root at the writer's cut. The closure is
+// served from the memo while its key stands: the live manifest by value, the
+// shadow's snapshot names (compactions moves with every name change) and the
+// pin epoch, all read before the pins-loaded guard is trusted.
 func (r *journalProcessRoots) selectPhysicalClosure(w *journalSegmentOutput) (journalSegmentManifest, processRecoveryRoot, map[uint64]struct{}, error) {
-	root := processRecoveryRoot{Version: processRecoveryRootVersion, Boot: r.boot, Epoch: r.epoch, End: w.store.end, Next: w.nextSequence, SnapshotGroups: make(map[string]uint64)}
+	s, m := w.store, &r.closure
+	root := processRecoveryRoot{Version: processRecoveryRootVersion, Boot: r.boot, Epoch: r.epoch, End: s.end, Next: w.nextSequence}
+	var names uint64
 	if w.index != nil {
-		for id, group := range w.index.shadow.groups {
-			if name := group.snapshot.name; name != "" {
-				root.Snapshots = append(root.Snapshots, name)
-				root.SnapshotGroups[name] = id
-			}
-		}
+		names = w.index.compactions
 	}
-	manifest, replay, err := r.minimalPhysicalManifest(w.store, root.SnapshotGroups)
+	s.mu.RLock()
+	pins, loaded := s.pinEpoch, s.pinsLoaded
+	s.mu.RUnlock()
+	if loaded && m.replay != nil && m.index == w.index && m.names == names && m.pins == pins &&
+		m.live.extentBytes == s.manifest.extentBytes && m.live.checkpoint == s.manifest.checkpoint &&
+		slices.Equal(m.live.extents, s.manifest.extents) {
+		if journalClosureVerify {
+			r.verifyClosureMemo(w)
+		}
+		root.Snapshots, root.SnapshotGroups = m.snapshots, m.groups
+		return m.manifest, root, m.replay, nil
+	}
+	manifest, snapshots, groups, replay, err := r.computeClosure(w)
 	if err != nil {
 		return manifest, processRecoveryRoot{}, nil, err
 	}
+	if loaded {
+		live := s.manifest
+		live.extents = slices.Clone(live.extents)
+		*m = journalClosureMemo{live: live, index: w.index, names: names, pins: pins,
+			manifest: manifest, snapshots: snapshots, groups: groups, replay: replay}
+		r.closureMisses.Add(1)
+	}
+	root.Snapshots, root.SnapshotGroups = snapshots, groups
 	return manifest, root, replay, nil
+}
+
+// computeClosure is the closure in full: the shadow's named blobs and their
+// minimal physical manifest.
+func (r *journalProcessRoots) computeClosure(w *journalSegmentOutput) (journalSegmentManifest, []string, map[string]uint64, map[uint64]struct{}, error) {
+	var snapshots []string
+	groups := make(map[string]uint64)
+	if w.index != nil {
+		for id, group := range w.index.shadow.groups {
+			if name := group.snapshot.name; name != "" {
+				snapshots = append(snapshots, name)
+				groups[name] = id
+			}
+		}
+	}
+	manifest, replay, err := r.minimalPhysicalManifest(w.store, groups)
+	return manifest, snapshots, groups, replay, err
+}
+
+// verifyClosureMemo recomputes a memo hit in full and panics when they differ.
+// Race builds call it on every hit (journalClosureVerify).
+func (r *journalProcessRoots) verifyClosureMemo(w *journalSegmentOutput) {
+	m := &r.closure
+	manifest, snapshots, groups, replay, err := r.computeClosure(w)
+	if err != nil || manifest.extentBytes != m.manifest.extentBytes || manifest.checkpoint != m.manifest.checkpoint ||
+		!slices.Equal(manifest.extents, m.manifest.extents) || len(snapshots) != len(m.snapshots) ||
+		!maps.Equal(groups, m.groups) || !maps.Equal(replay, m.replay) {
+		panic(fmt.Sprintf("clusterraft: closure memo is stale (recompute error %v)", err))
+	}
 }
 
 func (r *journalProcessRoots) syncClosure(w *journalSegmentOutput, manifest journalSegmentManifest, snapshots []string) error {

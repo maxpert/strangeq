@@ -11,7 +11,9 @@ type journalAppendIndex struct {
 	shadow journalGroupNode
 	bytes  int64
 	// compactions counts applied snapshot records and installs; the forced-seal
-	// trigger watches it for owner changes the shadow groups already hold.
+	// trigger watches it for owner changes the shadow groups already hold. It is
+	// also the version of the snapshot names a process root captures (the
+	// closure memo), so every delta that assigns a group's snapshot moves it.
 	compactions uint64
 }
 
