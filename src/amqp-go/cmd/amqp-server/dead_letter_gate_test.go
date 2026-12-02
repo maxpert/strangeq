@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -87,16 +88,25 @@ func TestDeadLetterBacklogIsPacedByTheDepthGate(t *testing.T) {
 
 	consumers := make([]*retentionConsumer, pairs)
 	var rejected atomic.Int64
+	rejectedBy := make([]atomic.Int64, pairs)
+	cancelledBy := make([]atomic.Value, pairs) // the broker's basic.cancel of a source consumer
 	for i := range pairs {
 		ch := openClusterChannel(t, nodes[(i+1)%len(nodes)].dial(t))
 		require.NoError(t, ch.Qos(256, 0, false))
+		cancels := ch.NotifyCancel(make(chan string, 1))
 		deliveries, err := ch.Consume(source(i), "", false, false, false, false, nil)
 		require.NoError(t, err)
 		go func() {
 			for d := range deliveries {
 				if d.Reject(false) == nil {
 					rejected.Add(1)
+					rejectedBy[i].Add(1)
 				}
+			}
+		}()
+		go func() {
+			for tag := range cancels {
+				cancelledBy[i].Store(fmt.Sprintf("%s after %d rejects", tag, rejectedBy[i].Load()))
 			}
 		}()
 		consumers[i] = &retentionConsumer{seen: map[uint64]int{}}
@@ -208,16 +218,30 @@ func TestDeadLetterBacklogIsPacedByTheDepthGate(t *testing.T) {
 		}
 		return true
 	}
+	depths := func() string {
+		var b strings.Builder
+		for i := range pairs {
+			for _, q := range []string{source(i), dlq(i)} {
+				r, u, ok := dlDepth(t, &nodes[0], q)
+				fmt.Fprintf(&b, " %s ready=%d unacked=%d ok=%v;", q, r, u, ok)
+			}
+			fmt.Fprintf(&b, " pair %d rejected=%d dlq-delivered=%d missing=%d broker-cancel=%v;", i, rejectedBy[i].Load(), consumers[i].total.Load(), consumers[i].missing(confirmed[i]), cancelledBy[i].Load())
+		}
+		return b.String()
+	}
 	for !drained() {
 		if time.Since(drainStart) > drainFor {
-			t.Errorf("within %s the dead-letter backlog did not drain: confirmed %v, rejected %d, dlq-delivered %d, pending %d",
-				drainFor, confirmed, rejected.Load(), delivered(), pending())
+			t.Errorf("within %s the dead-letter backlog did not drain: confirmed %v, rejected %d, dlq-delivered %d, pending %d;%s",
+				drainFor, confirmed, rejected.Load(), delivered(), pending(), depths())
 			break
 		}
 		time.Sleep(500 * time.Millisecond)
 		pending()
 	}
 
+	for i := range pairs {
+		assert.Nil(t, cancelledBy[i].Load(), "pair %d: the broker cancelled the source consumer", i)
+	}
 	for i, c := range consumers {
 		assert.Zero(t, c.corrupt.Load(), "pair %d: corrupted dead-letter bodies", i)
 		first, _ := c.firstBad.Load().(string)
