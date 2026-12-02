@@ -379,6 +379,19 @@ type putTopicPermissionRequest struct {
 	TopicACLs []clusterauth.TopicACL `json:"topic_acls"`
 }
 
+// topicACLsFromWriteRead is RabbitMQ's write/read topic permission as ordered
+// allow ACLs: write is publish, read is subscribe. An empty filter adds none.
+func topicACLsFromWriteRead(write, read string) []clusterauth.TopicACL {
+	var acls []clusterauth.TopicACL
+	if write != "" {
+		acls = append(acls, clusterauth.TopicACL{Action: clusterauth.ActionPublish, Permission: clusterauth.PermAllow, Topic: write})
+	}
+	if read != "" {
+		acls = append(acls, clusterauth.TopicACL{Action: clusterauth.ActionSubscribe, Permission: clusterauth.PermAllow, Topic: read})
+	}
+	return acls
+}
+
 // hPutTopicPermission implements PUT /api/topic-permissions/{vhost}/{user}.
 // Accepts either StrangeQ ordered topic_acls or RabbitMQ-style write/read topic
 // filters and commits them to the user's Raft-replicated topic ACLs.
@@ -407,20 +420,7 @@ func (s *Server) hPutTopicPermission(w http.ResponseWriter, r *http.Request) {
 
 	acls := req.TopicACLs
 	if acls == nil {
-		if req.Write != "" {
-			acls = append(acls, clusterauth.TopicACL{
-				Action:     clusterauth.ActionPublish,
-				Permission: clusterauth.PermAllow,
-				Topic:      req.Write,
-			})
-		}
-		if req.Read != "" {
-			acls = append(acls, clusterauth.TopicACL{
-				Action:     clusterauth.ActionSubscribe,
-				Permission: clusterauth.PermAllow,
-				Topic:      req.Read,
-			})
-		}
+		acls = topicACLsFromWriteRead(req.Write, req.Read)
 		if len(acls) == 0 {
 			aerr := errBad("topic_acls or write/read topic filter is required")
 			s.auditMutation(r, "topic_permission", target, "set", aerr.status)

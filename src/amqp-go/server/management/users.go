@@ -45,6 +45,14 @@ type permissionRecord struct {
 type userProjection struct {
 	users []userRecord
 	perms []permissionRecord
+	// topicACLs is each user's ordered MQTT topic ACLs, users with none
+	// omitted. Only the Raft store carries topic ACLs.
+	topicACLs []userTopicACLs
+}
+
+type userTopicACLs struct {
+	User string
+	ACLs []clusterauth.TopicACL
 }
 
 // userSource uses the live Raft view when configured, or a reloadable auth
@@ -121,6 +129,9 @@ func (u *userSource) snapshot() userProjection {
 	for _, name := range names {
 		record := view.Users[name]
 		out.users = append(out.users, newUserRecord(name, record.Tags, record.HashingAlgorithm, record.PasswordHash))
+		if len(record.TopicACLs) > 0 {
+			out.topicACLs = append(out.topicACLs, userTopicACLs{User: name, ACLs: record.TopicACLs})
+		}
 		for vhost, p := range record.Permissions {
 			out.perms = append(out.perms, permissionRecord{
 				User: name, VHost: vhost, Configure: p.Configure, Write: p.Write, Read: p.Read,

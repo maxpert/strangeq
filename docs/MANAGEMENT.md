@@ -400,7 +400,7 @@ and is empty when authentication is off. SASL `EXTERNAL` isn't supported.
 | PUT | `/api/vhosts/{name}` | `501`: only one vhost exists. |
 | DELETE | `/api/vhosts/{name}` | `409` for `/` (it's the only one); `501` otherwise. |
 | GET | `/api/vhosts/{vhost}/permissions` | Permissions in the vhost. `200`. |
-| GET | `/api/vhosts/{vhost}/topic-permissions` | `200 []`. |
+| GET | `/api/vhosts/{vhost}/topic-permissions` | Topic permissions in the vhost. Needs `manage_users`. `200`. |
 | GET | `/api/vhosts/{vhost}/connections` | Connections in the vhost. `200`. |
 
 ### Users and permissions
@@ -416,18 +416,28 @@ when available. A file-backed embedded listener supports reads and returns
 | GET | `/api/users/{user}/permissions` | A user's vhost permissions. Needs `manage_users`. `200`. |
 | GET | `/api/permissions` | All permission records. Needs `manage_users`. `200`. |
 | GET | `/api/permissions/{vhost}/{user}` | One permission record. Needs `manage_users`. `200`, `404`. |
+| GET | `/api/topic-permissions` | All topic permissions, one `{user, vhost, exchange, write, read, topic_acls}` per user holding MQTT topic ACLs. Needs `manage_users`. `200`. |
+| GET | `/api/topic-permissions/{vhost}/{user}` | One user's topic permission. `200`, `404` when the user has none. |
+| GET | `/api/users/{user}/topic-permissions` | A user's topic permissions (a list of zero or one). `200`. |
+| PUT / DELETE | `/api/topic-permissions/{vhost}/{user}` | Set or delete the user's MQTT topic ACLs from `write`/`read` topic filters or an ordered `topic_acls` list. Needs `manage_users`. |
 | PUT / DELETE | `/api/users/{name}` | Create, update, or delete a Raft user. The body takes `password`, or `password_hash` with an optional `hashing_algorithm` (RabbitMQ module name; default SHA-256). As in RabbitMQ, a PUT with neither leaves the user with no password. Needs `manage_users`. |
 | PUT / DELETE | `/api/permissions/{vhost}/{user}` | Set or delete the user's AMQP permission triple. Needs `manage_users`. |
 | POST | `/api/auth/hash_password` | Hash a password in RabbitMQ's default form (salted SHA-256), for use as `password_hash`. Needs `manage_users`. |
 | PUT / DELETE | `/api/strangeq/auth/users/{name}` | Provision a user with inline AMQP permissions and MQTT topic ACLs, or delete a user. Needs `manage_users`. |
 
+Topic permissions are StrangeQ's MQTT topic ACLs, which belong to the user, not
+to a vhost. Reads report the vhost `/` and the exchange `amq.topic`, the
+exchange MQTT publishes through. `write` is the first allowing publish (or all)
+filter and `read` the first allowing subscribe (or all) filter, empty when there
+is none; `topic_acls` always carries the full ordered allow/deny set.
+
 ### Definitions
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| GET | `/api/definitions` | Export the topology: vhosts, exchanges, queues and bindings, plus users and permissions if the caller holds `manage_users`. As in RabbitMQ, each user carries `password_hash`, `hashing_algorithm`, `tags` and `limits`. `200`, `503`. |
+| GET | `/api/definitions` | Export the topology: vhosts, exchanges, queues and bindings, plus users, permissions and `topic_permissions` if the caller holds `manage_users`. As in RabbitMQ, each user carries `password_hash`, `hashing_algorithm`, `tags` and `limits`. `200`, `503`. |
 | GET | `/api/definitions/{vhost}` | Same, for one vhost. `404` for an unknown vhost. |
-| POST | `/api/definitions` | Import; `?dry_run=true` shows the plan without changing anything. `200` with the result and any skipped or failed items; `202` and a job above `async.entity_threshold`; `400` bad JSON; `403` without `mutate_topology`; `429`; `503`. Imports aren't atomic. Users are created or overwritten from `password_hash` and `hashing_algorithm` and can log in; permissions are set for the `/` vhost. Without a Raft auth store, users and permissions are skipped. |
+| POST | `/api/definitions` | Import; `?dry_run=true` shows the plan without changing anything. `200` with the result and any skipped or failed items; `202` and a job above `async.entity_threshold`; `400` bad JSON; `403` without `mutate_topology`; `429`; `503`. Imports aren't atomic. Users are created or overwritten from `password_hash` and `hashing_algorithm` and can log in; permissions and `topic_permissions` are set for the `/` vhost. Without a Raft auth store, users, permissions and topic permissions are skipped. |
 | POST | `/api/definitions/{vhost}` | Same, for one vhost. `404` for an unknown vhost. |
 
 ### Jobs
@@ -465,8 +475,7 @@ Reads return **`200 []`** and writes return **`501`**.
 
 `/api/policies`, `/api/operator-policies`, `/api/parameters`, `/api/global-parameters`,
 `/api/feature-flags`, `/api/deprecated-features`, `/api/deprecated-features/used`,
-`/api/vhost-limits`, `/api/user-limits`, `/api/federation-links`,
-`/api/topic-permissions` and `/api/shovels`. Writes to
+`/api/vhost-limits`, `/api/user-limits`, `/api/federation-links` and `/api/shovels`. Writes to
 `/api/vhost-limits/{vhost}/{name}` and `/api/user-limits/{user}/{name}` also
 return `501`.
 

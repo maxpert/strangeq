@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/maxpert/amqp-go/internal/clusterauth"
 	"github.com/maxpert/amqp-go/protocol"
 	"github.com/maxpert/amqp-go/server"
 )
@@ -989,6 +990,108 @@ func permissionInfos(recs []permissionRecord) []permissionInfo {
 		out = append(out, permissionInfo{User: p.User, VHost: p.VHost, Configure: p.Configure, Write: p.Write, Read: p.Read})
 	}
 	return out
+}
+
+// topicPermissionExchange is the exchange every topic permission reports: MQTT
+// publishes and subscribes through amq.topic, and topic ACLs are per user, not
+// per exchange.
+const topicPermissionExchange = "amq.topic"
+
+// topicPermissionInfo is RabbitMQ's {user, vhost, exchange, write, read} topic
+// permission plus StrangeQ's full ordered topic_acls, which write and read
+// cannot express (deny rules, QoS, retain).
+type topicPermissionInfo struct {
+	User      string                 `json:"user"`
+	VHost     string                 `json:"vhost"`
+	Exchange  string                 `json:"exchange"`
+	Write     string                 `json:"write"`
+	Read      string                 `json:"read"`
+	TopicACLs []clusterauth.TopicACL `json:"topic_acls"`
+}
+
+// newTopicPermissionInfo maps an ordered ACL set to write/read: write is the
+// first allowing publish (or all) filter, read the first allowing subscribe
+// (or all) filter, "" when there is none.
+func newTopicPermissionInfo(t userTopicACLs) topicPermissionInfo {
+	info := topicPermissionInfo{User: t.User, VHost: "/", Exchange: topicPermissionExchange, TopicACLs: t.ACLs}
+	for _, a := range t.ACLs {
+		if a.Permission != clusterauth.PermAllow {
+			continue
+		}
+		if info.Write == "" && (a.Action == clusterauth.ActionPublish || a.Action == clusterauth.ActionAll) {
+			info.Write = a.Topic
+		}
+		if info.Read == "" && (a.Action == clusterauth.ActionSubscribe || a.Action == clusterauth.ActionAll) {
+			info.Read = a.Topic
+		}
+	}
+	return info
+}
+
+func topicPermissionInfos(recs []userTopicACLs) []topicPermissionInfo {
+	out := make([]topicPermissionInfo, 0, len(recs))
+	for _, t := range recs {
+		out = append(out, newTopicPermissionInfo(t))
+	}
+	return out
+}
+
+// hTopicPermissions implements GET /api/topic-permissions.
+func (s *Server) hTopicPermissions(w http.ResponseWriter, r *http.Request) {
+	if aerr := s.requireCapability(principalFrom(r), capManageUsers); aerr != nil {
+		s.writeAPIError(w, r, aerr)
+		return
+	}
+	s.writeJSON(w, r, http.StatusOK, topicPermissionInfos(s.users.snapshot().topicACLs))
+}
+
+// hVHostTopicPermissions implements GET /api/vhosts/{vhost}/topic-permissions.
+func (s *Server) hVHostTopicPermissions(w http.ResponseWriter, r *http.Request) {
+	if aerr := s.requireCapability(principalFrom(r), capManageUsers); aerr != nil {
+		s.writeAPIError(w, r, aerr)
+		return
+	}
+	if _, aerr := vhostParam(r); aerr != nil {
+		s.writeAPIError(w, r, aerr)
+		return
+	}
+	s.writeJSON(w, r, http.StatusOK, topicPermissionInfos(s.users.snapshot().topicACLs))
+}
+
+// hTopicPermission implements GET /api/topic-permissions/{vhost}/{user}.
+func (s *Server) hTopicPermission(w http.ResponseWriter, r *http.Request) {
+	if aerr := s.requireCapability(principalFrom(r), capManageUsers); aerr != nil {
+		s.writeAPIError(w, r, aerr)
+		return
+	}
+	if _, aerr := vhostParam(r); aerr != nil {
+		s.writeAPIError(w, r, aerr)
+		return
+	}
+	user := pathValue(endpointLabel(r), r.URL.EscapedPath(), "user")
+	for _, t := range s.users.snapshot().topicACLs {
+		if t.User == user {
+			s.writeJSON(w, r, http.StatusOK, newTopicPermissionInfo(t))
+			return
+		}
+	}
+	s.writeAPIError(w, r, errNotFoundMsg("unknown topic permission"))
+}
+
+// hUserTopicPermissions implements GET /api/users/{user}/topic-permissions.
+func (s *Server) hUserTopicPermissions(w http.ResponseWriter, r *http.Request) {
+	if aerr := s.requireCapability(principalFrom(r), capManageUsers); aerr != nil {
+		s.writeAPIError(w, r, aerr)
+		return
+	}
+	user := pathValue(endpointLabel(r), r.URL.EscapedPath(), "user")
+	var mine []userTopicACLs
+	for _, t := range s.users.snapshot().topicACLs {
+		if t.User == user {
+			mine = append(mine, t)
+		}
+	}
+	s.writeJSON(w, r, http.StatusOK, topicPermissionInfos(mine))
 }
 
 func (s *Server) hPermissions(w http.ResponseWriter, r *http.Request) {

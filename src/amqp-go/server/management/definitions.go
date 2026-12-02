@@ -34,9 +34,12 @@ type definitionsPayload struct {
 	Vhosts      []defsVhost      `json:"vhosts"`
 	Users       []defsUser       `json:"users"`
 	Permissions []defsPermission `json:"permissions"`
-	Exchanges   []defsExchange   `json:"exchanges"`
-	Queues      []defsQueue      `json:"queues"`
-	Bindings    []defsBinding    `json:"bindings"`
+	// TopicPermissions is RabbitMQ's topic_permissions; a StrangeQ export also
+	// carries topic_acls, which wins over write/read on import.
+	TopicPermissions []topicPermissionInfo `json:"topic_permissions"`
+	Exchanges        []defsExchange        `json:"exchanges"`
+	Queues           []defsQueue           `json:"queues"`
+	Bindings         []defsBinding         `json:"bindings"`
 }
 
 type defsVhost struct {
@@ -194,9 +197,12 @@ type definitionsExport struct {
 	Vhosts      []defsVhostOut       `json:"vhosts"`
 	Users       *[]defsUserOut       `json:"users,omitempty"`
 	Permissions *[]defsPermissionOut `json:"permissions,omitempty"`
-	Exchanges   []defsExchangeOut    `json:"exchanges"`
-	Queues      []defsQueueOut       `json:"queues"`
-	Bindings    []defsBindingOut     `json:"bindings"`
+	// TopicPermissions follows Permissions: present, possibly empty, when the
+	// caller holds manage_users.
+	TopicPermissions *[]topicPermissionInfo `json:"topic_permissions,omitempty"`
+	Exchanges        []defsExchangeOut      `json:"exchanges"`
+	Queues           []defsQueueOut         `json:"queues"`
+	Bindings         []defsBindingOut       `json:"bindings"`
 }
 
 // defsExcludes is the fixed list of things a StrangeQ export never carries.
@@ -306,6 +312,7 @@ const (
 	defVhost    defsActionKind = "vhost"
 	defUser     defsActionKind = "user"
 	defPerm     defsActionKind = "permission"
+	defTopic    defsActionKind = "topic_permission"
 )
 
 // defsCaps is the management.definitions.* cap set. Zero means unlimited.
@@ -522,7 +529,7 @@ func (s *Server) planUsers(p *definitionsPayload, manageUsers bool) []defsAction
 		actions = append(actions, defsNote(kind, name, vhost, result, reason))
 	}
 	switch {
-	case len(p.Users) == 0 && len(p.Permissions) == 0:
+	case len(p.Users) == 0 && len(p.Permissions) == 0 && len(p.TopicPermissions) == 0:
 		return nil
 	case !manageUsers:
 		for _, u := range p.Users {
@@ -531,6 +538,9 @@ func (s *Server) planUsers(p *definitionsPayload, manageUsers bool) []defsAction
 		for _, pm := range p.Permissions {
 			note(defPerm, pm.User, pm.Vhost, "failed", "access refused")
 		}
+		for _, tp := range p.TopicPermissions {
+			note(defTopic, tp.User, tp.VHost, "failed", "access refused")
+		}
 		return actions
 	case store == nil:
 		for _, u := range p.Users {
@@ -538,6 +548,9 @@ func (s *Server) planUsers(p *definitionsPayload, manageUsers bool) []defsAction
 		}
 		for _, pm := range p.Permissions {
 			note(defPerm, pm.User, pm.Vhost, "skipped", defsNoAuthStoreReason)
+		}
+		for _, tp := range p.TopicPermissions {
+			note(defTopic, tp.User, tp.VHost, "skipped", defsNoAuthStoreReason)
 		}
 		return actions
 	}
@@ -598,6 +611,34 @@ func (s *Server) planUsers(p *definitionsPayload, manageUsers bool) []defsAction
 				return err
 			}
 			s.InvalidateUserSessions(perm.User)
+			return nil
+		}})
+	}
+	for _, tp := range p.TopicPermissions {
+		if tp.VHost != "/" {
+			note(defTopic, tp.User, tp.VHost, "failed", "only the default vhost is supported")
+			continue
+		}
+		acls := tp.TopicACLs
+		if len(acls) == 0 {
+			acls = topicACLsFromWriteRead(tp.Write, tp.Read)
+		}
+		if len(acls) == 0 {
+			note(defTopic, tp.User, tp.VHost, "failed", "topic_acls or write/read topic filter is required")
+			continue
+		}
+		result := "created"
+		if rec, ok := view.Users[tp.User]; ok && len(rec.TopicACLs) > 0 {
+			result = "updated"
+		}
+		user := tp.User
+		actions = append(actions, defsAction{Kind: defTopic, Name: user, Vhost: tp.VHost, Result: result, Apply: func() error {
+			ctx, cancel := context.WithTimeout(context.Background(), defsAuthApplyTimeout)
+			defer cancel()
+			if err := store.SetTopicACLs(ctx, user, acls); err != nil {
+				return err
+			}
+			s.InvalidateUserSessions(user)
 			return nil
 		}})
 	}
@@ -679,7 +720,7 @@ func (s *Server) runDefinitions(actions []defsAction, p *Principal, dryRun bool)
 		// declared. The rest of the import still applies. Users and
 		// permissions are not vhost resources: the planner already gated
 		// them on manage_users.
-		if a.Kind != defUser && a.Kind != defPerm && !s.definitionsConfigureAllowed(p, a.rtype, a.Name) {
+		if a.Kind != defUser && a.Kind != defPerm && a.Kind != defTopic && !s.definitionsConfigureAllowed(p, a.rtype, a.Name) {
 			failed = append(failed, failedResult(a, "access refused"))
 			continue
 		}
@@ -929,6 +970,8 @@ func (s *Server) buildDefinitionsExport(cur defsTopology, manageUsers bool) defi
 		sortPermissionOuts(permOut)
 		out.Users = &userOut
 		out.Permissions = &permOut
+		topicOut := topicPermissionInfos(authView.topicACLs)
+		out.TopicPermissions = &topicOut
 	}
 	return out
 }

@@ -205,13 +205,14 @@ func buildRouter(s *Server) *router {
 	put("/api/vhosts/{name}", s.hNotImplemented("virtual-host creation"))
 	del("/api/vhosts/{name}", s.hVHostDelete)
 	get("/api/vhosts/{vhost}/permissions", s.hVHostPermissions)
-	get("/api/vhosts/{vhost}/topic-permissions", s.hEmptyList)
+	get("/api/vhosts/{vhost}/topic-permissions", s.hVHostTopicPermissions)
 	get("/api/vhosts/{vhost}/connections", s.hVHostConnections)
 	get("/api/vhosts/{name}", s.hVHost)
 
 	// --- users / permissions (dynamic via Raft AuthStore when wired, 501 fallback otherwise) ---
 	get("/api/users", s.hUsers)
 	get("/api/users/{user}/permissions", s.hUserPermissions)
+	get("/api/users/{user}/topic-permissions", s.hUserTopicPermissions)
 	get("/api/users/{name}", s.hUser)
 	put("/api/users/{name}", s.hPutUser)
 	del("/api/users/{name}", s.hDeleteUser)
@@ -220,6 +221,8 @@ func buildRouter(s *Server) *router {
 	get("/api/permissions/{vhost}/{user}", s.hPermission)
 	put("/api/permissions/{vhost}/{user}", s.hPutPermission)
 	del("/api/permissions/{vhost}/{user}", s.hDeletePermission)
+	get("/api/topic-permissions", s.hTopicPermissions)
+	get("/api/topic-permissions/{vhost}/{user}", s.hTopicPermission)
 	put("/api/topic-permissions/{vhost}/{user}", s.hPutTopicPermission)
 	del("/api/topic-permissions/{vhost}/{user}", s.hDeleteTopicPermission)
 	post("/api/auth/hash_password", s.hHashPassword)
@@ -262,7 +265,7 @@ func buildRouter(s *Server) *router {
 		"/api/global-parameters", "/api/feature-flags",
 		"/api/deprecated-features", "/api/deprecated-features/used",
 		"/api/vhost-limits", "/api/user-limits", "/api/federation-links",
-		"/api/topic-permissions", "/api/shovels",
+		"/api/shovels",
 	} {
 		get(p, s.hEmptyList)
 		rt.add(http.MethodPut, p, s.hNotImplementedAbsent())

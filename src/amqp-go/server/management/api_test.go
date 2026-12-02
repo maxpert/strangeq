@@ -608,7 +608,7 @@ func TestHonestEmpties_200Empty(t *testing.T) {
 		"/api/policies", "/api/operator-policies", "/api/parameters",
 		"/api/global-parameters", "/api/feature-flags", "/api/deprecated-features",
 		"/api/deprecated-features/used", "/api/vhost-limits", "/api/user-limits",
-		"/api/federation-links", "/api/topic-permissions", "/api/shovels",
+		"/api/federation-links", "/api/shovels",
 	} {
 		rec := e.do(http.MethodGet, p, nil, basicAuthHeader())
 		if rec.Code != http.StatusOK {
