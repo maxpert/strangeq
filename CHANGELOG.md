@@ -150,6 +150,15 @@
   commit. A single message is issued into the publish window at once, and a partial burst
   waits behind batches in flight only once they carry 64 KiB. At 1,000 msg/s on a 3-node
   cluster, confirm latency falls by about 30% at the median and 60% at p99.
+- Clustered MQTT follows RabbitMQ's session model. A client's QoS 0 filters bind one queue
+  and its QoS 1 and 2 filters another, so overlapping filters deliver once per queue at
+  the highest QoS granted. MQTT 5.0 No Local, Retain As Published, Retain Handling and
+  Subscription Identifiers work across peers. A new subscription replays the retained
+  messages for that exact filter. A disconnected persistent session keeps its QoS 0
+  messages, and each one is settled once it is written. A publisher whose subscriber's
+  queue is over its mark is paced and shown in state `flow`, unless the publisher
+  subscribes too. Cluster MQTT session queues are consumed through push sessions, and
+  a gateway that leaves the cluster is marked down so other nodes stop forwarding to it.
 ### Fixed
 
 - A single node in `storage.durability: process` could refuse to open its journal after
@@ -270,6 +279,9 @@
   that queue's shard.
 - A redundant MQTT acknowledgment wake no longer requests another offline queue
   page when it releases no receive credit.
+- An MQTT client that publishes and subscribes with large payloads could be disconnected
+  with a broken pipe: the reader's PUBACK waited for a writer blocked on that same client.
+  Replies now go out behind the current write without blocking the reader.
 
 ### Upgrade notes
 

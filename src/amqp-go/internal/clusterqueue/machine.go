@@ -2,6 +2,7 @@ package clusterqueue
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
 	"io"
@@ -38,7 +39,7 @@ const (
 
 // machineFormat is the one replicated state format. The queue snapshot header carries it and
 // restore refuses any other.
-const machineFormat uint8 = 8
+const machineFormat uint8 = 9
 
 type Machine struct {
 	state                   machineState
@@ -93,6 +94,10 @@ type machineState struct {
 	packingSavings      uint64
 	messages            uint64
 	sessions            uint64
+	// gateways counts the sessions of each gateway process. It is derived
+	// from the sessions (rebuilt on restore, never encoded), so GatewayDown
+	// of a gateway with no session here is one lookup.
+	gateways map[Gateway]uint32
 
 	// DedupTick counts applied ExpireSessions commands. DedupHorizon
 	// is the largest gateway attempt time (ms) of a publish whose dedupe record
@@ -133,7 +138,10 @@ type queueState struct {
 }
 
 type sessionState struct {
-	Owner            string
+	Owner string
+	// Gateway is the process that opened the session (zero: none named; only
+	// the lease ends it).
+	Gateway          Gateway
 	Prefetch         uint32
 	Consumer         bool
 	AutoAssign       bool
@@ -323,6 +331,11 @@ func (m *Machine) apply(c QueueCommand, wantReply bool, origin journalBodyOrigin
 		m.state.sweepEnqueuers()
 		m.state.sweepCopyKeys()
 		return QueueResponse{Count: m.expire(c.Deadline)}
+	case GatewayDown:
+		// It ends sessions like an expiry, but is no dedupe tick: extra
+		// node-down commands must not shorten dedupe retention.
+		gateway, _ := parseGatewayBody(c.Body)
+		return QueueResponse{Count: m.gatewayDown(gateway, c.NowUnixNS)}
 	case ListQueues:
 		if !wantReply {
 			return QueueResponse{}
@@ -528,6 +541,9 @@ func (m *Machine) removeQueue(name string, q *queueState) uint64 {
 	}
 	m.dropDeadLetters(name)
 	m.state.sessions -= uint64(len(q.Sessions))
+	for _, sess := range q.Sessions {
+		m.state.forgetGateway(sess.Gateway)
+	}
 	delete(m.state.Queues, name)
 	return count
 }
@@ -554,12 +570,13 @@ func (m *Machine) open(c QueueCommand, q *queueState) QueueResponse {
 	if c.Session == 0 {
 		return failure(ErrSessionOrder)
 	}
+	gateway, _ := parseGatewayBody(c.Body)
 	if c.Session <= q.LastSession {
 		prior := q.Sessions[c.Session]
 		if prior == nil {
 			return failure(ErrSessionClosed)
 		}
-		if prior.Owner != c.Owner || prior.Prefetch != c.Prefetch || prior.Consumer != c.Consumer ||
+		if prior.Owner != c.Owner || prior.Gateway != gateway || prior.Prefetch != c.Prefetch || prior.Consumer != c.Consumer ||
 			prior.AutoAssign != c.AutoAssign || prior.Exclusive != c.Exclusive {
 			return failure(ErrSessionConflict)
 		}
@@ -580,12 +597,13 @@ func (m *Machine) open(c QueueCommand, q *queueState) QueueResponse {
 		q.Sessions = make(map[SessionID]*sessionState)
 	}
 	session := &sessionState{
-		Owner: c.Owner, Deadline: c.Deadline, Prefetch: c.Prefetch, Consumer: c.Consumer,
+		Owner: c.Owner, Gateway: gateway, Deadline: c.Deadline, Prefetch: c.Prefetch, Consumer: c.Consumer,
 		AutoAssign: c.AutoAssign, Exclusive: c.Exclusive,
 	}
 	q.Sessions[c.Session] = session
 	q.LastSession = c.Session
 	m.state.sessions++
+	m.state.noteGateway(gateway)
 	if c.Consumer {
 		q.consumers++
 		q.hadConsumer = true
@@ -627,7 +645,7 @@ func (m *Machine) updateLease(c QueueCommand, q *queueState) QueueResponse {
 		return failure(err)
 	}
 	if c.Kind == ReleaseQueueSession {
-		m.release(q, c.Session, sess)
+		m.release(q, c.Session, sess, c.Attempt)
 		if q.Spec.AutoDelete && q.hadConsumer && q.consumers == 0 {
 			m.removeQueue(c.Queue, q)
 			return QueueResponse{}
@@ -667,7 +685,10 @@ func (m *Machine) stopConsuming(c QueueCommand, q *queueState, sess *sessionStat
 	var into *sessionState
 	if target != 0 {
 		var err error
-		if into, err = q.session(target, owner); err != nil || target == c.Session || into.Consumer || into.AutoAssign {
+		// A target is a session of the same channel, so of the same gateway:
+		// a fold never moves flights out of reach of that gateway's GatewayDown.
+		if into, err = q.session(target, owner); err != nil || target == c.Session || into.Consumer || into.AutoAssign ||
+			into.Gateway != sess.Gateway {
 			return outcome{Code: errorsToCode[ErrInvalidCommand]}
 		}
 	}
@@ -711,7 +732,19 @@ func (m *Machine) stopConsuming(c QueueCommand, q *queueState, sess *sessionStat
 	return outcome{}
 }
 
-func (m *Machine) release(q *queueState, id SessionID, sess *sessionState) {
+// releaseFlagsAll is the delivered cursor of a release whose gateway is gone
+// (a lease expiry, a standalone restart): every flight may have reached its
+// client, so every one comes back redelivered.
+const releaseFlagsAll = AttemptID(math.MaxUint64)
+
+// release ends a session and puts its flights back in place. delivered is
+// the newest attempt its gateway handed to the client (the release's Attempt,
+// 0 for none): a gateway hands a session's flights in attempt order, so a
+// flight past it never reached the client and returns without the
+// redelivered flag, as stopConsuming returns the flights its channel never
+// received. RabbitMQ marks only delivered messages redelivered
+// (rabbit_amqqueue requeue of a channel's unacked map).
+func (m *Machine) release(q *queueState, id SessionID, sess *sessionState, delivered AttemptID) {
 	if sess.AutoAssign {
 		q.removeEligibleConsumer(id)
 	}
@@ -721,7 +754,11 @@ func (m *Machine) release(q *queueState, id SessionID, sess *sessionState) {
 	}
 	slices.Sort(attempts)
 	for _, attempt := range attempts {
-		q.requeue(sess.Flights[attempt])
+		if attempt > delivered {
+			q.insertReady(sess.Flights[attempt])
+		} else {
+			q.requeue(sess.Flights[attempt])
+		}
 	}
 	q.unacked -= uint64(len(sess.Flights))
 	if sess.Consumer {
@@ -735,6 +772,39 @@ func (m *Machine) release(q *queueState, id SessionID, sess *sessionState) {
 		q.Sessions = nil
 	}
 	m.state.sessions--
+	m.state.forgetGateway(sess.Gateway)
+}
+
+func (s *machineState) noteGateway(g Gateway) {
+	if g == (Gateway{}) {
+		return
+	}
+	if s.gateways == nil {
+		s.gateways = make(map[Gateway]uint32)
+	}
+	s.gateways[g]++
+}
+
+func (s *machineState) forgetGateway(g Gateway) {
+	if g == (Gateway{}) {
+		return
+	}
+	if s.gateways[g]--; s.gateways[g] == 0 {
+		delete(s.gateways, g)
+	}
+}
+
+// Gateways appends the gateway processes that hold a session here, sorted,
+// for the group leader's sweep (it proposes GatewayDown for the dead ones).
+func (m *Machine) Gateways(dst []Gateway) []Gateway {
+	start := len(dst)
+	for g := range m.state.gateways {
+		dst = append(dst, g)
+	}
+	slices.SortFunc(dst[start:], func(a, b Gateway) int {
+		return cmp.Or(cmp.Compare(a.Node, b.Node), cmp.Compare(a.Boot, b.Boot))
+	})
+	return dst
 }
 
 func (m *Machine) queueNames() []string {
@@ -756,19 +826,36 @@ func (m *Machine) list() QueueResponse {
 }
 
 func (m *Machine) expire(cutoff int64) uint64 {
+	return m.endSessions(cutoff, func(sess *sessionState) bool { return sess.Deadline <= cutoff })
+}
+
+// gatewayDown ends every session of one gateway process, the lease expiring
+// early for exactly them: flights back in order, all flagged, as RabbitMQ
+// classic requeues a dead channel's unacked messages (handle_ch_down).
+func (m *Machine) gatewayDown(g Gateway, now int64) uint64 {
+	if m.state.gateways[g] == 0 {
+		return 0
+	}
+	return m.endSessions(now, func(sess *sessionState) bool { return sess.Gateway == g })
+}
+
+// endSessions releases the sessions ended, at most maxExpiryBatch, queue by
+// queue in name order and by ID within a queue, with every flight flagged,
+// then runs each queue's expiry tail at cutoff.
+func (m *Machine) endSessions(cutoff int64, ended func(*sessionState) bool) uint64 {
 	var count uint64
 	for _, name := range m.queueNames() {
 		q := m.state.Queues[name]
 		if len(q.Sessions) != 0 && count < maxExpiryBatch {
 			ids := make([]SessionID, 0)
 			for id, sess := range q.Sessions {
-				if sess.Deadline <= cutoff {
+				if ended(sess) {
 					ids = append(ids, id)
 				}
 			}
 			slices.Sort(ids)
 			for _, id := range ids {
-				m.release(q, id, q.Sessions[id])
+				m.release(q, id, q.Sessions[id], releaseFlagsAll)
 				q.touch(cutoff)
 				count++
 				if count == maxExpiryBatch {

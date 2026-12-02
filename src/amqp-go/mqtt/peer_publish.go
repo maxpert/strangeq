@@ -12,35 +12,36 @@ var peerPublishMagic = [5]byte{'S', 'Q', 'M', 'P', 1}
 
 const maxPeerSharedTargets = 1 << 20
 
-// EncodePeerPublish prepares the existing MQTT 5 packet for peers. When shared
-// targets fit in the private envelope, fallback is the plain packet for peers
-// without the shared endpoint. An oversized envelope keeps regular fanout
-// working by using the plain packet directly.
+// EncodePeerPublish prepares the MQTT 5 packet for peers, with the RETAIN
+// flag it was published with (Retain As Published at the receiver), inside the
+// shared-target envelope when the origin selected shared members. An
+// oversized envelope keeps regular fanout working by sending the plain packet.
 //
 //nolint:gocritic // Exported API takes a property snapshot consistent with the other publish entry points.
 func EncodePeerPublish(
 	topic string,
 	payload []byte,
 	qos byte,
+	retain bool,
 	props Properties,
 	targets []SharedTarget,
-) (wire, fallback []byte, err error) {
-	packet := &PublishPacket{Topic: topic, Payload: payload, QoS: qos, Properties: props}
+) ([]byte, error) {
+	packet := &PublishPacket{Topic: topic, Payload: payload, QoS: qos, Retain: retain, Properties: props}
 	if qos > 0 {
 		packet.PacketID = 1
 	}
 	plain, err := EncodePacket(packet, ProtocolMQTT50)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if len(targets) == 0 {
-		return plain, nil, nil
+		return plain, nil
 	}
 	envelope, err := encodePeerSharedTargets(plain, targets)
 	if err != nil {
-		return plain, nil, nil
+		return plain, nil
 	}
-	return envelope, plain, nil
+	return envelope, nil
 }
 
 func encodePeerSharedTargets(plain []byte, targets []SharedTarget) ([]byte, error) {
@@ -72,10 +73,11 @@ func encodePeerSharedTargets(plain []byte, targets []SharedTarget) ([]byte, erro
 	return wire.Bytes(), nil
 }
 
-// ReceivePeerPublish fans an authenticated cluster publication out to local
-// regular subscribers plus only the shared members selected by the origin.
-// Retained and offline routing remain origin-owned, and the publication must
-// not be forwarded again.
+// ReceivePeerPublish fans an authenticated cluster publication out to the
+// local live deliveries: regular subscribers whose delivery is not queued by
+// the origin, the shared members the origin selected, and ephemeral
+// subscribers. Retained and queued routing remain origin-owned, and the
+// publication must not be forwarded again.
 func (s *Server) ReceivePeerPublish(ctx context.Context, wire []byte) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
@@ -95,7 +97,7 @@ func (s *Server) ReceivePeerPublish(ctx context.Context, wire []byte) (int, erro
 	if !ok || consumed != len(mqttWire) || !IsValidTopicName(packet.Topic) {
 		return 0, errors.New("invalid MQTT peer publication")
 	}
-	return s.routeLocal(packet.Topic, packet.Payload, packet.QoS, packet.Properties, false, targets)
+	return s.routeLocalWithPublishBatch(packet.Topic, packet.Payload, packet.QoS, &packet.Properties, origin{retain: packet.Retain}, false, targets, true, nil)
 }
 
 func decodePeerSharedTargets(wire []byte) ([]SharedTarget, []byte, error) {

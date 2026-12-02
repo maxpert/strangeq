@@ -16,7 +16,7 @@ func TestOfflineMessageMsgpRoundTrip(t *testing.T) {
 		Topic: "plant/ø/<sensor>/\"\\", Payload: payload, QoS: 2, Retain: true, ExpiresAtUnixNS: 42,
 		Properties: Properties{
 			PayloadFormatIndicator: &indicator, MessageExpiryInterval: &zero32, ContentType: "application/octet-stream",
-			ResponseTopic: "reply", CorrelationData: []byte{0, 128, 255}, SubscriptionIdentifier: &zero32,
+			ResponseTopic: "reply", CorrelationData: []byte{0, 128, 255}, SubscriptionIdentifiers: []uint32{0, 7},
 			SessionExpiryInterval: &zero32, AssignedClientID: "client", ServerKeepAlive: &zero16, WillDelayInterval: &zero32,
 			ReasonString: "reason", ReceiveMaximum: &zero16, TopicAliasMaximum: &zero16, TopicAlias: &zero16,
 			MaximumQoS: &indicator, RetainAvailable: &indicator, MaximumPacketSize: &zero32,

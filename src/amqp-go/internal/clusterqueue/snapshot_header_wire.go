@@ -55,6 +55,8 @@ type sessionHeader struct {
 	LastKey          wireKey         `msg:"k,omitzero"`
 	Last             wireOutcome     `msg:"l,omitzero"`
 	Ring             []wireRingEntry `msg:"r,omitempty,limit=7"`
+	Node             uint64          `msg:"N,omitempty"`
+	Boot             uint64          `msg:"B,omitempty"`
 }
 
 type flightCount struct {

@@ -125,22 +125,24 @@ type Properties struct {
 	ContentType            string
 	ResponseTopic          string
 	CorrelationData        []byte
-	SubscriptionIdentifier *uint32
-	SessionExpiryInterval  *uint32
-	AssignedClientID       string
-	ServerKeepAlive        *uint16
-	WillDelayInterval      *uint32
-	ReasonString           string
-	ReceiveMaximum         *uint16
-	TopicAliasMaximum      *uint16
-	TopicAlias             *uint16
-	MaximumQoS             *byte
-	RetainAvailable        *byte
-	UserProperties         []UserProperty
-	MaximumPacketSize      *uint32
-	WildcardSubAvailable   *byte
-	SubIDAvailable         *byte
-	SharedSubAvailable     *byte
+	// SubscriptionIdentifiers holds one value on SUBSCRIBE and, on an
+	// outbound PUBLISH, one per matching subscription that has one.
+	SubscriptionIdentifiers []uint32
+	SessionExpiryInterval   *uint32
+	AssignedClientID        string
+	ServerKeepAlive         *uint16
+	WillDelayInterval       *uint32
+	ReasonString            string
+	ReceiveMaximum          *uint16
+	TopicAliasMaximum       *uint16
+	TopicAlias              *uint16
+	MaximumQoS              *byte
+	RetainAvailable         *byte
+	UserProperties          []UserProperty
+	MaximumPacketSize       *uint32
+	WildcardSubAvailable    *byte
+	SubIDAvailable          *byte
+	SharedSubAvailable      *byte
 }
 
 // Clone returns a deep copy of Properties.
@@ -157,9 +159,8 @@ func (p Properties) Clone() Properties {
 	if p.CorrelationData != nil {
 		cp.CorrelationData = append([]byte(nil), p.CorrelationData...)
 	}
-	if p.SubscriptionIdentifier != nil {
-		v := *p.SubscriptionIdentifier
-		cp.SubscriptionIdentifier = &v
+	if p.SubscriptionIdentifiers != nil {
+		cp.SubscriptionIdentifiers = append([]uint32(nil), p.SubscriptionIdentifiers...)
 	}
 	if p.SessionExpiryInterval != nil {
 		v := *p.SessionExpiryInterval
@@ -260,6 +261,10 @@ type PublishPacket struct {
 	PacketID   uint16
 	Properties Properties
 	Payload    []byte
+
+	// offlineQoS0 is the session-queue delivery of a QoS 0 PUBLISH, settled
+	// once the packet is written; 0 for any other PUBLISH.
+	offlineQoS0 uint64
 }
 
 func (*PublishPacket) Type() byte { return PacketPUBLISH }

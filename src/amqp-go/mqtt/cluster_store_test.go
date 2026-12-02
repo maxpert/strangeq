@@ -236,6 +236,19 @@ func newTestClusterStore(t testing.TB, nodeID uint64, machine *clustermqtt.Machi
 	return store
 }
 
+// subscribeOnPeer connects a clean session to node nodeID with a QoS 0
+// subscription to filter: a live interest that makes publishes elsewhere
+// forward to that node.
+func subscribeOnPeer(t testing.TB, machine *clustermqtt.Machine, nodeID uint64, clientID, filter string) {
+	t.Helper()
+	peer := newTestClusterStore(t, nodeID, machine, nil)
+	claim, err := peer.ClaimSession(context.Background(), ClaimSessionRequest{ClientID: clientID, CleanSession: true, NowUnixNS: 1})
+	require.NoError(t, err)
+	fenced, err := peer.SaveSubscription(context.Background(), clientID, claim.Epoch, clustermqtt.SubscriptionRecord{Filter: filter}, 1)
+	require.NoError(t, err)
+	require.False(t, fenced)
+}
+
 func TestClusterStoreSessionTakeoverAndOfflineQueue(t *testing.T) {
 	var store1 *ClusterSessionStore
 	machine := clustermqtt.NewMachine(func(ev clustermqtt.ChangeEvent) {
@@ -281,7 +294,8 @@ func TestClusterStoreSessionTakeoverAndOfflineQueue(t *testing.T) {
 	require.False(t, dup)
 	require.False(t, fenced)
 
-	// Enqueue offline messages: QoS 0 ignored, QoS 1 & 2 persisted.
+	// Enqueue offline messages: a persistent session's queue keeps every QoS
+	// (RabbitMQ: a classic queue when the session expiry is not 0).
 	require.NoError(t, store1.EnqueueOffline(ctx, "sensor-42", res1.QueueGeneration, OfflineMessage{Topic: "t", Payload: []byte("q0"), QoS: 0}))
 	require.NoError(t, store1.EnqueueOffline(ctx, "sensor-42", res1.QueueGeneration, OfflineMessage{Topic: "t", Payload: []byte("q1"), QoS: 1}))
 	require.NoError(t, store1.EnqueueOffline(ctx, "sensor-42", res1.QueueGeneration, OfflineMessage{Topic: "t", Payload: []byte("q2"), QoS: 2}))
@@ -312,12 +326,14 @@ func TestClusterStoreSessionTakeoverAndOfflineQueue(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, fenced)
 
-	// Node 2 drains the 2 durable offline messages in FIFO order.
+	// Node 2 drains the 3 durable offline messages in FIFO order.
 	drained, err := store2.DrainOffline(ctx, "sensor-42", res2.QueueGeneration, 10)
 	require.NoError(t, err)
-	require.Len(t, drained, 2)
-	require.Equal(t, []byte("q1"), drained[0].Payload)
-	require.Equal(t, []byte("q2"), drained[1].Payload)
+	require.Len(t, drained, 3)
+	require.Equal(t, []byte("q0"), drained[0].Payload)
+	require.Equal(t, byte(0), drained[0].QoS)
+	require.Equal(t, []byte("q1"), drained[1].Payload)
+	require.Equal(t, []byte("q2"), drained[2].Payload)
 
 	// CleanSession=true deletes the offline queue.
 	res3, err := store2.ClaimSession(ctx, ClaimSessionRequest{
@@ -359,11 +375,11 @@ func TestClusterStoreRetainedTrieSyncAndRestore(t *testing.T) {
 		TimestampUnixNS: 1_000,
 	}))
 
-	// 0-RTT wildcard match via local trie.
-	matched := store.MatchRetained("sensors/+/temp", 2_000)
-	require.Len(t, matched, 2)
-	require.Equal(t, "sensors/floor1/temp", matched[0].Topic)
-	require.Equal(t, "sensors/floor2/temp", matched[1].Topic)
+	// 0-RTT lookup in the local copy.
+	_, ok := store.GetRetained("sensors/floor1/temp", 2_000)
+	require.True(t, ok)
+	_, ok = store.GetRetained("sensors/floor2/temp", 2_000)
+	require.True(t, ok)
 
 	// Expire removes expired retained message from both Raft machine and local trie.
 	expSess, expRet, err := store.Expire(ctx, 50_000)
@@ -371,9 +387,10 @@ func TestClusterStoreRetainedTrieSyncAndRestore(t *testing.T) {
 	require.Equal(t, uint32(0), expSess)
 	require.Equal(t, uint32(1), expRet)
 
-	matched = store.MatchRetained("sensors/+/temp", 50_000)
-	require.Len(t, matched, 1)
-	require.Equal(t, "sensors/floor2/temp", matched[0].Topic)
+	_, ok = store.GetRetained("sensors/floor1/temp", 50_000)
+	require.False(t, ok)
+	_, ok = store.GetRetained("sensors/floor2/temp", 50_000)
+	require.True(t, ok)
 
 	// Snapshot + Restore onto a fresh replica rebuilds local trie automatically.
 	snap, err := machine.Snapshot()
@@ -533,9 +550,9 @@ func TestClusterStoreRecoverOwnedSessionsAfterProcessRestart(t *testing.T) {
 	}, 110)
 	require.NoError(t, err)
 	require.False(t, fenced)
-	require.Empty(t, before.MatchOffline("jobs/one", 120, nil))
-	require.Empty(t, before.MatchOffline("jobs/one", 120, map[uint64]bool{7: true}))
-	require.Equal(t, []OfflineTarget{{ClientID: "crashed", QueueGeneration: claim.QueueGeneration, QoS: 1}}, before.MatchOffline("jobs/one", 120, map[uint64]bool{}))
+	require.Equal(t, RemoteRoute{}, before.MatchRemote("jobs/one", 1, 120, nil, ""), "connected here: the local trie routes it")
+	require.Equal(t, []OfflineTarget{{ClientID: "crashed", QueueGeneration: claim.QueueGeneration, QoS: 1, Filters: []string{"jobs/#"}}},
+		newTestClusterStore(t, 8, machine, offline).MatchRemote("jobs/one", 1, 120, nil, "").Durable, "connected elsewhere: the origin enqueues")
 
 	after := newTestClusterStore(t, 7, machine, offline)
 	recovered, err := after.RecoverOwnedSessions(ctx, 200)
@@ -544,7 +561,7 @@ func TestClusterStoreRecoverOwnedSessionsAfterProcessRestart(t *testing.T) {
 	session, ok := machine.Session("crashed")
 	require.True(t, ok)
 	require.False(t, session.Connected)
-	require.Equal(t, []OfflineTarget{{ClientID: "crashed", QueueGeneration: claim.QueueGeneration, QoS: 1}}, after.MatchOffline("jobs/one", 201, nil))
+	require.Equal(t, []OfflineTarget{{ClientID: "crashed", QueueGeneration: claim.QueueGeneration, QoS: 1, Filters: []string{"jobs/#"}}}, after.MatchRemote("jobs/one", 1, 201, nil, "").Durable)
 }
 
 func TestRecoverOwnedSessionsWaitsForLocalCommittedCatchUp(t *testing.T) {
@@ -639,11 +656,12 @@ func TestRecoveredWillIsDurableUntilPublishedAndUsesOriginalACLIdentity(t *testi
 
 	auth := &recordingWillAuthenticator{allow: true}
 	var forwarded Properties
+	subscribeOnPeer(t, machine, 8, "peer-watcher", "#")
 	server := NewServer(Config{
 		PersistentStore: store, Authenticator: auth,
-		ForwardLive: func(_ string, _ []byte, _ byte, properties Properties, _ []SharedTarget) (int, map[uint64]bool) {
+		ForwardLive: func(_ []uint64, _ string, _ []byte, _ byte, _ bool, properties Properties, _ []SharedTarget) int {
 			forwarded = properties.Clone()
-			return 0, nil
+			return 0
 		},
 	})
 	require.NoError(t, server.PublishRecoveredWills(ctx, retried.Wills))
@@ -715,11 +733,12 @@ func TestRecoveredWillWaitsForEarlierSessionExpiryThenPublishesProperties(t *tes
 	require.NoError(t, err)
 
 	published := make(chan Properties, 1)
+	subscribeOnPeer(t, machine, 8, "peer-watcher", "#")
 	server := NewServer(Config{
 		PersistentStore: store,
-		ForwardLive: func(_ string, _ []byte, _ byte, properties Properties, _ []SharedTarget) (int, map[uint64]bool) {
+		ForwardLive: func(_ []uint64, _ string, _ []byte, _ byte, _ bool, properties Properties, _ []SharedTarget) int {
 			published <- properties.Clone()
-			return 0, nil
+			return 0
 		},
 	})
 	require.NoError(t, server.RecoverStoredWills(t.Context()))
@@ -787,11 +806,12 @@ func TestScheduledWillRetriesTransientRouteFailure(t *testing.T) {
 
 	bridge := &failOnceWillBridge{}
 	published := make(chan struct{}, 1)
+	subscribeOnPeer(t, machine, 8, "peer-watcher", "#")
 	server := NewServer(Config{
 		PersistentStore: store, BridgePublisher: bridge,
-		ForwardLive: func(string, []byte, byte, Properties, []SharedTarget) (int, map[uint64]bool) {
+		ForwardLive: func([]uint64, string, []byte, byte, bool, Properties, []SharedTarget) int {
 			published <- struct{}{}
-			return 0, nil
+			return 0
 		},
 	})
 	t.Cleanup(func() { require.NoError(t, server.Close()) })
@@ -1180,37 +1200,6 @@ func BenchmarkClusterStore_SetRetained(b *testing.B) {
 	}
 }
 
-func BenchmarkClusterStore_MatchRetained(b *testing.B) {
-	var store *ClusterSessionStore
-	machine := clustermqtt.NewMachine(func(ev clustermqtt.ChangeEvent) {
-		if store != nil {
-			store.OnChange(ev)
-		}
-	})
-	store = newTestClusterStore(b, 1, machine, nil)
-	ctx := context.Background()
-	payload := []byte("42.0")
-	for i := 0; i < 500; i++ {
-		if err := store.SetRetained(ctx, RetainedMessage{
-			Topic:           fmt.Sprintf("sensors/floor-%d/room-%d/temp", i%10, i),
-			Payload:         payload,
-			QoS:             1,
-			TimestampUnixNS: 1_000,
-		}); err != nil {
-			b.Fatal(err)
-		}
-	}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		res := store.MatchRetained("sensors/floor-3/+/temp", 2_000)
-		if len(res) == 0 {
-			b.Fatal("expected matches")
-		}
-	}
-}
-
 func BenchmarkClusterStore_OfflineDrain(b *testing.B) {
 	machine := clustermqtt.NewMachine(nil)
 	offline := newMemOfflineStore()
@@ -1240,4 +1229,30 @@ func BenchmarkClusterStore_OfflineDrain(b *testing.B) {
 			}
 		}
 	}
+}
+
+// The ephemeral flag follows the node's first and last ephemeral subscriber,
+// and a flag left by a crashed run is cleared at the next start, beside Will
+// recovery (cluster-arch.md 4.3).
+func TestEphemeralFlagFollowsSubscribersAndClearsAtBoot(t *testing.T) {
+	machine := clustermqtt.NewMachine(nil)
+	store := newTestClusterStore(t, 7, machine, nil)
+	server := NewServer(Config{PersistentStore: store})
+	t.Cleanup(func() { require.NoError(t, server.Close()) })
+
+	_, cancelFirst, err := server.SubscribeEphemeral("a/#")
+	require.NoError(t, err)
+	require.Equal(t, []uint64{7}, machine.EphemeralNodes(nil))
+	_, cancelSecond, err := server.SubscribeEphemeral("b/#")
+	require.NoError(t, err)
+	cancelFirst()
+	require.Equal(t, []uint64{7}, machine.EphemeralNodes(nil), "one subscriber remains")
+	cancelSecond()
+	require.Empty(t, machine.EphemeralNodes(nil))
+
+	require.NoError(t, store.SetEphemeral(t.Context(), true), "the flag of a run that crashed")
+	restarted := NewServer(Config{PersistentStore: newTestClusterStore(t, 7, machine, nil)})
+	t.Cleanup(func() { require.NoError(t, restarted.Close()) })
+	require.NoError(t, restarted.RecoverStoredWills(t.Context()))
+	require.Empty(t, machine.EphemeralNodes(nil))
 }

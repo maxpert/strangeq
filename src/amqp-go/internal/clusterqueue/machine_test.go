@@ -179,20 +179,23 @@ func TestQueueMachineRevocationRequeuesOnlyLiveAttemptsInOrder(t *testing.T) {
 	}
 	c := open
 	c.Kind = ClaimMessage
-	var settled AttemptID
+	var settled, handed AttemptID
 	for i := 1; i <= 5; i++ {
 		c.Sequence = uint64(i)
 		delivery := apply(t, m, c)
 		require.NoError(t, delivery.Err())
+		handed = delivery.Result.Delivery.Attempt
 		if i == 2 {
-			settled = delivery.Result.Delivery.Attempt
+			settled = handed
 		}
 	}
 	settle := c
 	settle.Kind, settle.Sequence, settle.Attempt = AckMessage, 6, settled
 	require.NoError(t, apply(t, m, settle).Err())
+	// Every claim was handed to the client, so the release names the newest
+	// one: a flight is flagged redelivered iff its client received it.
 	release := open
-	release.Kind = ReleaseQueueSession
+	release.Kind, release.Attempt = ReleaseQueueSession, handed
 	require.NoError(t, apply(t, m, release).Err())
 	require.NoError(t, apply(t, m, release).Err())
 

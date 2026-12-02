@@ -65,6 +65,7 @@ type mqttClientView struct {
 	RemoteAddr    string   `json:"remote_addr"`
 	ConnectedAt   string   `json:"connected_at"`
 	Subscriptions []string `json:"subscriptions"`
+	State         string   `json:"state"` // running, or flow while credit flow holds its reader
 }
 
 func (s *Server) mqttAuthz() mqttAuthorizer {
@@ -308,9 +309,17 @@ func (s *Server) hMQTTClientsList(w http.ResponseWriter, r *http.Request) {
 			RemoteAddr:    v.RemoteAddr,
 			ConnectedAt:   connectedAt,
 			Subscriptions: subs,
+			State:         mqttClientState(v.Flow),
 		})
 	}
 	s.writeJSON(w, r, http.StatusOK, out)
+}
+
+func mqttClientState(flow bool) string {
+	if flow {
+		return "flow"
+	}
+	return "running"
 }
 
 // DELETE /api/strangeq/mqtt/clients/{clientid}

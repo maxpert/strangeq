@@ -212,7 +212,10 @@ func TestNoAckFailureBeforeAckLosesNothing(t *testing.T) {
 		}
 	}
 	require.Len(t, seen, total, "every message is still in the queue")
-	require.Equal(t, 32, redelivered, "the claimed page requeues as redelivered")
+	// A flight is flagged redelivered iff its client received it, as a
+	// RabbitMQ queue only flags a message it delivered before. The claimed
+	// page was never sent, so it comes back unflagged.
+	require.Zero(t, redelivered, "the claimed page was never handed to the client")
 }
 
 func TestNoAckEmptyQueueUsesReadinessWait(t *testing.T) {

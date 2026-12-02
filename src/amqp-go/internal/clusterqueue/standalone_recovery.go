@@ -21,7 +21,7 @@ func (m *Machine) discardTransientMessages() QueueResponse {
 	for _, name := range m.queueNames() {
 		q := m.state.Queues[name]
 		for _, id := range slices.Sorted(maps.Keys(q.Sessions)) {
-			m.release(q, id, q.Sessions[id])
+			m.release(q, id, q.Sessions[id], releaseFlagsAll)
 		}
 
 		var discard []bool

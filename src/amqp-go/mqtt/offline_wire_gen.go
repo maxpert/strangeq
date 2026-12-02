@@ -71,8 +71,8 @@ func (z UserProperty) Msgsize() (s int) {
 func (z *offlineMessageWire) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
 	// check for omitted fields
-	zb0001Len := uint32(7)
-	var zb0001Mask uint8 /* 7 bits */
+	zb0001Len := uint32(8)
+	var zb0001Mask uint8 /* 8 bits */
 	_ = zb0001Mask
 	if z.Retain == false {
 		zb0001Len--
@@ -89,6 +89,10 @@ func (z *offlineMessageWire) MarshalMsg(b []byte) (o []byte, err error) {
 	if z.ExpiresAtUnixNS == 0 {
 		zb0001Len--
 		zb0001Mask |= 0x40
+	}
+	if z.Filters == nil {
+		zb0001Len--
+		zb0001Mask |= 0x80
 	}
 	// variable map header, size zb0001Len
 	o = append(o, 0x80|uint8(zb0001Len))
@@ -139,6 +143,19 @@ func (z *offlineMessageWire) MarshalMsg(b []byte) (o []byte, err error) {
 			// string "e"
 			o = append(o, 0xa1, 0x65)
 			o = msgp.AppendInt64(o, z.ExpiresAtUnixNS)
+		}
+		if (zb0001Mask & 0x80) == 0 { // if not omitted
+			// string "b"
+			o = append(o, 0xa1, 0x62)
+			if z.Filters == nil {
+				o = msgp.AppendNil(o)
+			} else {
+				o, err = z.Filters.MarshalMsg(o)
+				if err != nil {
+					err = msgp.WrapError(err, "Filters")
+					return
+				}
+			}
 		}
 	}
 	return
@@ -226,6 +243,23 @@ func (z *offlineMessageWire) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				err = msgp.WrapError(err, "ExpiresAtUnixNS")
 				return
 			}
+		case "b":
+			if msgp.IsNil(bts) {
+				bts, err = msgp.ReadNilBytes(bts)
+				if err != nil {
+					return
+				}
+				z.Filters = nil
+			} else {
+				if z.Filters == nil {
+					z.Filters = new(offlineFilters)
+				}
+				bts, err = z.Filters.UnmarshalMsg(bts)
+				if err != nil {
+					err = msgp.WrapError(err, "Filters")
+					return
+				}
+			}
 		default:
 			bts, err = msgp.Skip(bts)
 			if err != nil {
@@ -252,7 +286,12 @@ func (z *offlineMessageWire) Msgsize() (s int) {
 	} else {
 		s += z.UserProperties.Msgsize()
 	}
-	s += 2 + msgp.Int64Size
+	s += 2 + msgp.Int64Size + 2
+	if z.Filters == nil {
+		s += msgp.NilSize
+	} else {
+		s += z.Filters.Msgsize()
+	}
 	return
 }
 
@@ -283,7 +322,7 @@ func (z *offlineProperties) MarshalMsg(b []byte) (o []byte, err error) {
 		zb0001Len--
 		zb0001Mask |= 0x10
 	}
-	if z.SubscriptionIdentifier == nil {
+	if z.SubscriptionIdentifiers == nil {
 		zb0001Len--
 		zb0001Mask |= 0x20
 	}
@@ -384,10 +423,9 @@ func (z *offlineProperties) MarshalMsg(b []byte) (o []byte, err error) {
 		if (zb0001Mask & 0x20) == 0 { // if not omitted
 			// string "s"
 			o = append(o, 0xa1, 0x73)
-			if z.SubscriptionIdentifier == nil {
-				o = msgp.AppendNil(o)
-			} else {
-				o = msgp.AppendUint32(o, *z.SubscriptionIdentifier)
+			o = msgp.AppendArrayHeader(o, uint32(len(z.SubscriptionIdentifiers)))
+			for za0001 := range z.SubscriptionIdentifiers {
+				o = msgp.AppendUint32(o, z.SubscriptionIdentifiers[za0001])
 			}
 		}
 		if (zb0001Mask & 0x40) == 0 { // if not omitted
@@ -583,19 +621,21 @@ func (z *offlineProperties) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				return
 			}
 		case "s":
-			if msgp.IsNil(bts) {
-				bts, err = msgp.ReadNilBytes(bts)
-				if err != nil {
-					return
-				}
-				z.SubscriptionIdentifier = nil
+			var zb0002 uint32
+			zb0002, bts, err = msgp.ReadArrayHeaderBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "SubscriptionIdentifiers")
+				return
+			}
+			if cap(z.SubscriptionIdentifiers) >= int(zb0002) {
+				z.SubscriptionIdentifiers = (z.SubscriptionIdentifiers)[:zb0002]
 			} else {
-				if z.SubscriptionIdentifier == nil {
-					z.SubscriptionIdentifier = new(uint32)
-				}
-				*z.SubscriptionIdentifier, bts, err = msgp.ReadUint32Bytes(bts)
+				z.SubscriptionIdentifiers = make([]uint32, zb0002)
+			}
+			for za0001 := range z.SubscriptionIdentifiers {
+				z.SubscriptionIdentifiers[za0001], bts, err = msgp.ReadUint32Bytes(bts)
 				if err != nil {
-					err = msgp.WrapError(err, "SubscriptionIdentifier")
+					err = msgp.WrapError(err, "SubscriptionIdentifiers", za0001)
 					return
 				}
 			}
@@ -841,13 +881,7 @@ func (z *offlineProperties) Msgsize() (s int) {
 	} else {
 		s += msgp.Uint32Size
 	}
-	s += 2 + msgp.StringPrefixSize + len(z.ContentType) + 2 + msgp.StringPrefixSize + len(z.ResponseTopic) + 2 + msgp.BytesPrefixSize + len(z.CorrelationData) + 2
-	if z.SubscriptionIdentifier == nil {
-		s += msgp.NilSize
-	} else {
-		s += msgp.Uint32Size
-	}
-	s += 2
+	s += 2 + msgp.StringPrefixSize + len(z.ContentType) + 2 + msgp.StringPrefixSize + len(z.ResponseTopic) + 2 + msgp.BytesPrefixSize + len(z.CorrelationData) + 2 + msgp.ArrayHeaderSize + (len(z.SubscriptionIdentifiers) * (msgp.Uint32Size)) + 2
 	if z.SessionExpiryInterval == nil {
 		s += msgp.NilSize
 	} else {

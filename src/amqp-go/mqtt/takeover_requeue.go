@@ -34,6 +34,11 @@ func (s *ClusterSessionStore) PeerRequeuePolicy(claim *ClaimSessionResult) (time
 	if !ok {
 		return 0, false
 	}
+	if queue, ok := s.offline.(*ClusterQueueStore); ok && queue.broker.SupportsQueuePush() {
+		// The release of the prior session returns its deliveries and the
+		// machine assigns them to this session's push stream as it applies.
+		return 0, false
+	}
 	return waiter.RequeueRecoveryWindow(), claim.PrevConnected && claim.PrevOwnerNodeID != s.nodeID
 }
 
@@ -89,19 +94,8 @@ func (s *Server) watchPeerRequeues(sess *clientSession, claim *ClaimSessionResul
 			}
 		}
 
-		sess.deliveryMu.Lock()
-		assignment := sess.offlineAssignment
-		sess.deliveryMu.Unlock()
-		waitReady := func(ctx context.Context) error {
-			return store.WaitOfflineReady(ctx, sess.clientID, sess.queueGeneration)
-		}
-		if assignment != nil {
-			// Requeued flights can be assigned in the same command that releases
-			// the old lease, so the ready queue may never become nonempty.
-			waitReady = assignment.WaitReady
-		}
 		for s.currentPeerRequeueSession(sess) {
-			err := waitReady(ctx)
+			err := store.WaitOfflineReady(ctx, sess.clientID, sess.queueGeneration)
 			if ctx.Err() != nil || !s.currentPeerRequeueSession(sess) {
 				return
 			}

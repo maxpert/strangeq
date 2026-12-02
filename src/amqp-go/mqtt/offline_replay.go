@@ -84,7 +84,8 @@ func (s *Server) refillOfflineLocked(sess *clientSession) bool {
 	classic := s.creditAtPubAck()
 	for batches := 0; batches < maxOfflineReplayBatches; batches++ {
 		sess.inflightMu.Lock()
-		unacked := len(sess.offlineDeliveries)
+		// Session-queue QoS 0 deliveries hold credit until they are written.
+		unacked := len(sess.offlineDeliveries) + len(sess.offlineQoS0)
 		if classic {
 			// PUBACKed deliveries wait only for their settlement to commit.
 			unacked -= len(sess.offlineAcks)
@@ -118,9 +119,7 @@ func (s *Server) refillOfflineLocked(sess *clientSession) bool {
 			auth := s.cfg.Authenticator
 			allowed := auth == nil || auth.AuthorizeMQTT(sess.username, sess.clientID, "subscribe", msg.Topic, msg.QoS, false)
 			if expired || !allowed {
-				ctx, cancel := s.storeContext()
-				err = s.cfg.PersistentStore.AckOffline(ctx, sess.clientID, sess.queueGeneration, msg.DeliveryID)
-				cancel()
+				err = s.settleOfflineDeliveries(sess, false, []uint64{msg.DeliveryID})
 			} else {
 				if msg.ExpiresAtUnixNS > 0 {
 					remaining := messageExpirySeconds(msg.ExpiresAtUnixNS, now)
@@ -135,7 +134,7 @@ func (s *Server) refillOfflineLocked(sess *clientSession) bool {
 					delivery.dup = msg.Redelivered
 				}
 				_, err = s.deliverWindowedToSession(
-					sess, msg.Topic, msg.Payload, msg.QoS, msg.Retain,
+					sess, msg.Topic, msg.Payload, msg.QoS, routed{retain: msg.Retain, filters: msg.Filters},
 					&msg.Properties, msg.ExpiresAtUnixNS, delivery,
 				)
 				sent = sent || err == nil
@@ -149,9 +148,7 @@ func (s *Server) refillOfflineLocked(sess *clientSession) bool {
 				return sess.offlineMore
 			}
 		}
-		// A full registered page can leave room for more bounded reads.
-		fullPageWithRoom := sess.offlineAssignment != nil && len(queued) == clusterqueue.MaxClaimBatchMessages && len(queued) < room
-		if sent && !fullPageWithRoom {
+		if sent {
 			return true
 		}
 		// A batch may consist entirely of expired or forbidden messages.
@@ -164,8 +161,8 @@ func (s *Server) refillOfflineLocked(sess *clientSession) bool {
 func (s *Server) drainOfflineWithReady(ctx context.Context, sess *clientSession, room int) ([]OfflineMessage, bool, error) {
 	if queue := s.clusterOfflineQueue(); queue != nil {
 		name := OfflineSessionQueueNameForGeneration(sess.clientID, sess.queueGeneration)
-		if queue.broker.SupportsQueueAssignments() {
-			return queue.drainSessionAssignments(ctx, sess, name, room, s.outboundWindow(sess))
+		if queue.broker.SupportsQueuePush() {
+			return s.drainSessionPush(ctx, queue, sess, name, room)
 		}
 		return queue.drainWithReady(ctx, name, room)
 	}
@@ -201,10 +198,10 @@ func (s *Server) releaseOfflineReservations(sess *clientSession) {
 			break
 		}
 	}
-	assignment := sess.offlineAssignment
+	push := sess.offlinePush
 	sess.inflightMu.Lock()
 	var pending []offlineDelivery
-	if assignment == nil {
+	if push == nil {
 		pending = make([]offlineDelivery, 0, len(sess.offlineDeliveries))
 		for _, delivery := range sess.offlineDeliveries {
 			pending = append(pending, delivery)
@@ -214,9 +211,9 @@ func (s *Server) releaseOfflineReservations(sess *clientSession) {
 	sess.inflightMu.Unlock()
 	sess.deliveryMu.Unlock()
 
-	if assignment != nil {
+	if push != nil {
 		ctx, cancel := s.storeContext()
-		err := assignment.Close(ctx)
+		err := push.Close(ctx)
 		cancel()
 		if err == nil {
 			s.refillReplacementSession(sess)
@@ -226,7 +223,7 @@ func (s *Server) releaseOfflineReservations(sess *clientSession) {
 			go func() {
 				ctx, cancel := s.storeContext()
 				defer cancel()
-				if assignment.Close(ctx) == nil {
+				if push.Close(ctx) == nil {
 					s.refillReplacementSession(sess)
 				}
 			}()
@@ -267,9 +264,7 @@ func (s *Server) ackOfflineDelivery(sess *clientSession, packetID uint16) (drain
 		return false, nil
 	}
 
-	ctx, cancel := s.storeContext()
-	err = s.cfg.PersistentStore.AckOffline(ctx, sess.clientID, delivery.queueGeneration, delivery.deliveryID)
-	cancel()
+	err = s.settleOfflineDeliveries(sess, false, []uint64{delivery.deliveryID})
 	if err != nil {
 		sess.inflightMu.Lock()
 		sess.offlineDeliveries[packetID] = delivery
@@ -362,17 +357,6 @@ func (s *Server) advanceOffline(sess *clientSession, claimRequested bool) bool {
 			break
 		}
 		settled = true
-		if sess.offlineAssignment != nil {
-			// Deliver replacements from this committed settlement before
-			// another batch of acknowledgments waits on the journal.
-			sess.inflightMu.Lock()
-			pending := len(sess.offlineAcks) != 0
-			sess.inflightMu.Unlock()
-			if pending {
-				sess.offlineWork.Or(offlineAckRequested)
-			}
-			break
-		}
 	}
 	select {
 	case <-sess.done:
@@ -391,11 +375,11 @@ func (s *Server) advanceOffline(sess *clientSession, claimRequested bool) bool {
 }
 
 func (s *Server) requeueOfflineClaims(sess *clientSession, claimed []OfflineMessage) {
+	ids := make([]uint64, len(claimed))
 	for i := range claimed {
-		ctx, cancel := s.storeContext()
-		_ = s.cfg.PersistentStore.RequeueOffline(ctx, sess.clientID, sess.queueGeneration, claimed[i].DeliveryID)
-		cancel()
+		ids[i] = claimed[i].DeliveryID
 	}
+	_ = s.settleOfflineDeliveries(sess, true, ids)
 }
 
 func messageExpirySeconds(expiresAtUnixNS, nowUnixNS int64) uint32 {
@@ -412,7 +396,8 @@ func clampMessageExpirySeconds(seconds int64) uint32 {
 }
 
 // Retain packet IDs and reservations until database acknowledgment, so
-// graceful shutdown can settle earlier PUBACKs before requeueing the rest.
+// graceful shutdown can settle earlier PUBACKs and written QoS 0 deliveries
+// before requeueing the rest.
 func (s *Server) flushOfflineAcksLocked(sess *clientSession) (bool, error) {
 	var deliveries [clusterqueue.MaxSettlementBatch]uint64
 	sess.inflightMu.Lock()
@@ -420,27 +405,13 @@ func (s *Server) flushOfflineAcksLocked(sess *clientSession) (bool, error) {
 	for i, id := range sess.offlineAcks[:count] {
 		deliveries[i] = sess.offlineDeliveries[id].deliveryID
 	}
+	written := copy(deliveries[count:], sess.offlineQoS0Sent)
+	settle := count + written
 	sess.inflightMu.Unlock()
-	if count == 0 {
+	if settle == 0 {
 		return false, nil
 	}
-
-	ctx, cancel := s.storeContext()
-	defer cancel()
-	var err error
-	batch, canBatch := s.cfg.PersistentStore.(interface {
-		AckOfflineBatch(context.Context, string, uint64, []uint64) error
-	})
-	if canBatch && count > 1 {
-		err = batch.AckOfflineBatch(ctx, sess.clientID, sess.queueGeneration, deliveries[:count])
-	} else {
-		for _, id := range deliveries[:count] {
-			if err = s.cfg.PersistentStore.AckOffline(ctx, sess.clientID, sess.queueGeneration, id); err != nil {
-				break
-			}
-		}
-	}
-	if err != nil {
+	if err := s.settleOfflineDeliveries(sess, false, deliveries[:settle]); err != nil {
 		return false, err
 	}
 	sess.inflightMu.Lock()
@@ -450,6 +421,10 @@ func (s *Server) flushOfflineAcksLocked(sess *clientSession) (bool, error) {
 		delete(sess.qos2Sent, id)
 	}
 	sess.offlineAcks = sess.offlineAcks[:copy(sess.offlineAcks, sess.offlineAcks[count:])]
+	for _, id := range deliveries[count:settle] {
+		delete(sess.offlineQoS0, id)
+	}
+	sess.offlineQoS0Sent = sess.offlineQoS0Sent[:copy(sess.offlineQoS0Sent, sess.offlineQoS0Sent[written:])]
 	sess.inflightMu.Unlock()
 	return true, nil
 }

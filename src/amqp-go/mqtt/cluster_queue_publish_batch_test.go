@@ -104,7 +104,7 @@ func TestClusterQueuePublishAdmissionCancellationWinsSpaceWake(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
-		_, err := store.submitPublish(ctx, queue, &protocol.Message{Body: []byte("waiting")}, nil)
+		_, err := store.submitPublish(ctx, queue, &protocol.Message{Body: []byte("waiting")}, nil, nil)
 		done <- err
 	}()
 
@@ -141,7 +141,7 @@ func TestClusterQueueStagesNextBatchDuringCommit(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	submit := func(body string) <-chan error {
-		result, err := store.submitPublish(ctx, queue, &protocol.Message{Body: []byte(body), Mandatory: true}, nil)
+		result, err := store.submitPublish(ctx, queue, &protocol.Message{Body: []byte(body), Mandatory: true}, nil, nil)
 		require.NoError(t, err)
 		return result
 	}
@@ -242,7 +242,7 @@ func TestClusterQueueIdlePublishIssuesWithoutGatherDelay(t *testing.T) {
 	best := time.Hour
 	for trial := 0; trial < 50 && best >= formerGatherWindow; trial++ {
 		start := time.Now()
-		result, err := store.submitPublish(t.Context(), queue, &protocol.Message{Body: []byte("idle"), Mandatory: true}, nil)
+		result, err := store.submitPublish(t.Context(), queue, &protocol.Message{Body: []byte("idle"), Mandatory: true}, nil, nil)
 		require.NoError(t, err)
 		best = min(best, (<-submitter.entered).Sub(start))
 		require.NoError(t, <-result)

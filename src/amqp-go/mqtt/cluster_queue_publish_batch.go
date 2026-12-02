@@ -23,6 +23,7 @@ type clusterQueuePublishRequest struct {
 	wire     int
 	result   chan error
 	onCommit func()
+	pacer    *publishPacer // nil when the publisher is not paced
 }
 
 type clusterQueuePublishBatch struct {
@@ -70,6 +71,7 @@ func (s *ClusterQueueStore) submitPublish(
 	queue string,
 	message *protocol.Message,
 	onCommit func(),
+	pacer *publishPacer,
 ) (<-chan error, error) {
 	req := &clusterQueuePublishRequest{
 		message:  message,
@@ -77,6 +79,7 @@ func (s *ClusterQueueStore) submitPublish(
 		wire:     4 + clusterQueuePublishHeaderReserve + len(message.Body),
 		result:   make(chan error, 1),
 		onCommit: onCommit,
+		pacer:    pacer,
 	}
 	for {
 		if err := ctx.Err(); err != nil {
@@ -135,6 +138,12 @@ func (s *ClusterQueueStore) runPublishQueue(queue string, q *clusterQueuePublish
 				req.onCommit()
 			}
 			req.result <- err
+		}, func(gate protocol.DepthGate) {
+			for _, req := range batch.requests[:batch.count] {
+				if req.pacer != nil {
+					req.pacer.arm(gate)
+				}
+			}
 		})
 
 		s.publishMu.Lock()

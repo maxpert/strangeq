@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"net"
 	"path/filepath"
 	"testing"
 	"time"
@@ -343,4 +344,144 @@ func TestRegisteredOfflineQueueSettlesMixedQoS(t *testing.T) {
 	require.True(t, connectPersistent(t, again, clientID, "", "").SessionPresent)
 	again.send(&mqtt.PingReqPacket{})
 	require.IsType(t, &mqtt.PingRespPacket{}, again.mustRecv(5*time.Second))
+}
+
+// A persistent session keeps QoS 0 while disconnected and delivers it on
+// reconnect, at most once: RabbitMQ stores it in the session's classic queue
+// (rabbit_mqtt_processor queue_type/3) and consumes QoS 0 without
+// acknowledgement, so a second resume finds nothing.
+func TestPersistentSessionKeepsQoS0WhileDisconnected(t *testing.T) {
+	node, gateway := newRegisteredMQTTTestGateway(t, 0)
+	const clientID = "registered-qos0-kept"
+	subscriber := dialMQTT(t, gateway.Addr().String(), mqtt.ProtocolMQTT311)
+	require.False(t, connectPersistent(t, subscriber, clientID, "", "").SessionPresent)
+	subscriber.send(&mqtt.SubscribePacket{
+		PacketID: 1, Subscriptions: []mqtt.Subscription{{TopicFilter: "kept/#", QoS: 0}},
+	})
+	require.IsType(t, &mqtt.SubAckPacket{}, subscriber.mustRecv(5*time.Second))
+	waitDisconnected := func() {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			session, ok := node.MQTTMachine().Session(clientID)
+			return ok && !session.Connected
+		}, 5*time.Second, 20*time.Millisecond)
+	}
+	subscriber.send(&mqtt.DisconnectPacket{})
+	waitDisconnected()
+
+	// More than one window, so replay that never settles QoS 0 stalls.
+	const count = 2*mqtt.DefaultPrefetch + 1
+	publisher := dialMQTT(t, gateway.Addr().String(), mqtt.ProtocolMQTT311)
+	publisher.connect("qos0-kept-publisher", "", "", nil)
+	for i := range count {
+		// QoS 1 publishes confirm the enqueue before the subscriber resumes;
+		// the subscription downgrades them to QoS 0.
+		publisher.send(&mqtt.PublishPacket{Topic: "kept/a", Payload: fmt.Appendf(nil, "%d", i), QoS: 1, PacketID: uint16(i + 1)})
+		require.IsType(t, &mqtt.PubAckPacket{}, publisher.mustRecv(5*time.Second))
+	}
+
+	resumed := dialMQTT(t, gateway.Addr().String(), mqtt.ProtocolMQTT311)
+	require.True(t, connectPersistent(t, resumed, clientID, "", "").SessionPresent)
+	for i := range count {
+		delivery, ok := resumed.mustRecv(5 * time.Second).(*mqtt.PublishPacket)
+		require.True(t, ok)
+		require.Equal(t, fmt.Sprintf("%d", i), string(delivery.Payload))
+		require.Equal(t, byte(0), delivery.QoS)
+	}
+	resumed.send(&mqtt.DisconnectPacket{})
+	waitDisconnected()
+
+	again := dialMQTT(t, gateway.Addr().String(), mqtt.ProtocolMQTT311)
+	require.True(t, connectPersistent(t, again, clientID, "", "").SessionPresent)
+	// Replay is asynchronous: wait out a window in which a copy would arrive.
+	packet, err := again.recv(500 * time.Millisecond)
+	var netErr net.Error
+	require.ErrorAs(t, err, &netErr, "got %T", packet)
+	require.True(t, netErr.Timeout())
+}
+
+// A QoS 0 backlog larger than the session's outbox, read by a client that
+// stalls first while QoS 1 publishes keep arriving for it, arrives whole and
+// in order: the queue releases QoS 0 to the connection a window at a time, as
+// it is written, and never drops it. A connection lost mid-backlog leaves the
+// unwritten rest in the queue for the next one.
+func TestPersistentSessionQoS0BacklogSurvivesSlowReader(t *testing.T) {
+	node, gateway := newRegisteredMQTTTestGateway(t, 0)
+	const clientID = "registered-qos0-slow"
+	waitDisconnected := func() {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			session, ok := node.MQTTMachine().Session(clientID)
+			return ok && !session.Connected
+		}, 5*time.Second, 20*time.Millisecond)
+	}
+	subscriber := dialMQTT(t, gateway.Addr().String(), mqtt.ProtocolMQTT311)
+	require.False(t, connectPersistent(t, subscriber, clientID, "", "").SessionPresent)
+	subscriber.send(&mqtt.SubscribePacket{PacketID: 1, Subscriptions: []mqtt.Subscription{
+		{TopicFilter: "slow/q0", QoS: 0}, {TopicFilter: "slow/q1", QoS: 1},
+	}})
+	require.IsType(t, &mqtt.SubAckPacket{}, subscriber.mustRecv(5*time.Second))
+	subscriber.send(&mqtt.DisconnectPacket{})
+	waitDisconnected()
+
+	// Large enough to fill the socket buffers and then the outbox.
+	const backlog, reliable, size = 400, 40, 64 << 10
+	payload := make([]byte, size)
+	publisher := dialMQTT(t, gateway.Addr().String(), mqtt.ProtocolMQTT311)
+	publisher.connect("qos0-slow-publisher", "", "", nil)
+	packetID := uint16(0)
+	publish := func(topic string, seq int) {
+		t.Helper()
+		packetID++
+		payload[0], payload[1] = byte(seq>>8), byte(seq)
+		publisher.send(&mqtt.PublishPacket{Topic: topic, Payload: payload, QoS: 1, PacketID: packetID})
+		require.IsType(t, &mqtt.PubAckPacket{}, publisher.mustRecv(5*time.Second))
+	}
+	for i := range backlog {
+		publish("slow/q0", i)
+	}
+
+	resumed := dialMQTT(t, gateway.Addr().String(), mqtt.ProtocolMQTT311)
+	require.True(t, connectPersistent(t, resumed, clientID, "", "").SessionPresent)
+	// Each committed enqueue wakes the stalled session's queue consumer.
+	for i := range reliable {
+		publish("slow/q1", i)
+	}
+	next := map[string]int{}
+	read := func(c *testClient) {
+		t.Helper()
+		delivery, ok := c.mustRecv(5 * time.Second).(*mqtt.PublishPacket)
+		require.True(t, ok)
+		seq := int(delivery.Payload[0])<<8 | int(delivery.Payload[1])
+		if delivery.QoS == 1 {
+			c.send(&mqtt.PubAckPacket{PacketID: delivery.PacketID})
+			if delivery.Dup && seq < next[delivery.Topic] {
+				return
+			}
+		}
+		require.Equal(t, next[delivery.Topic], seq, "%s", delivery.Topic)
+		next[delivery.Topic]++
+	}
+	for range backlog / 4 {
+		read(resumed)
+	}
+	// Gone with QoS 0 written to its socket and more queued behind it.
+	resumed.send(&mqtt.DisconnectPacket{})
+	require.NoError(t, resumed.conn.Close())
+	waitDisconnected()
+	written := next["slow/q0"]
+
+	again := dialMQTT(t, gateway.Addr().String(), mqtt.ProtocolMQTT311)
+	require.True(t, connectPersistent(t, again, clientID, "", "").SessionPresent)
+	first, ok := again.mustRecv(5 * time.Second).(*mqtt.PublishPacket)
+	require.True(t, ok)
+	require.Equal(t, "slow/q0", first.Topic)
+	// QoS 0 written to the lost socket is gone, as in RabbitMQ; the rest follows
+	// without a gap.
+	resumedAt := int(first.Payload[0])<<8 | int(first.Payload[1])
+	require.GreaterOrEqual(t, resumedAt, written)
+	next["slow/q0"] = resumedAt + 1
+	for next["slow/q0"] < backlog || next["slow/q1"] < reliable {
+		read(again)
+	}
 }

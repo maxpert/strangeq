@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -344,22 +343,10 @@ func (c *Client) Status(ctx context.Context, address string) ([]byte, error) {
 	return c.request(ctx, c.rpc, address, statusPath, nil)
 }
 
-// MQTTLive forwards one live MQTT publication to a peer.
-func (c *Client) MQTTLive(ctx context.Context, address string, body []byte) ([]byte, error) {
-	return c.request(ctx, c.rpc, address, mqttLivePath, body)
-}
-
-// MQTTLiveShared sends an origin-selected shared-subscription envelope to the
-// capability-specific route. A definitive 404 means the old peer rejected the
-// route before dispatch, so one plain live publication is safe. No other error
-// is retried because the first delivery outcome may be uncertain.
-func (c *Client) MQTTLiveShared(ctx context.Context, address string, sharedBody, plainBody []byte) ([]byte, error) {
-	reply, err := c.request(ctx, c.rpc, address, mqttLiveSharedPath, sharedBody)
-	var statusErr *HTTPStatusError
-	if !errors.As(err, &statusErr) || statusErr.StatusCode != http.StatusNotFound {
-		return reply, err
-	}
-	return c.request(ctx, c.rpc, address, mqttLivePath, plainBody)
+// MQTTForward sends a batch of MQTT publications for a peer's live
+// deliveries. The reply holds one big-endian uint32 delivery count per entry.
+func (c *Client) MQTTForward(ctx context.Context, address string, batch []byte) ([]byte, error) {
+	return c.request(ctx, c.rpc, address, mqttForwardPath, batch)
 }
 
 func (c *Client) Close() {

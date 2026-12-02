@@ -29,7 +29,7 @@ func (s *Server) FenceSupersededSession(clientID string, sessionEpoch uint64) {
 
 func (c *clientSession) disconnectTakenOver() {
 	if c.protocolLevel == ProtocolMQTT50 {
-		_ = c.writePacket(&DisconnectPacket{ReasonCode: ReasonSessionTakenOver})
+		_ = c.writeFinal(&DisconnectPacket{ReasonCode: ReasonSessionTakenOver})
 	}
 	c.close()
 }

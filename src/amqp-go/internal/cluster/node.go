@@ -33,6 +33,10 @@ const (
 )
 
 var ErrUnavailable = errors.New("shard leader unavailable")
+
+// ErrClosed is ErrUnavailable from a node that was closed: it is permanent, so
+// a caller stops retrying at once instead of at its deadline.
+var ErrClosed = fmt.Errorf("%w: node closed", ErrUnavailable)
 var ErrUncertain = errors.New("shard command outcome uncertain")
 
 type Config struct {
@@ -59,11 +63,14 @@ type Config struct {
 	TLS                                     *tls.Config
 	NewMachine                              func(uint64) clusterraft.Machine
 	ExpiryCommand                           func(time.Time) []byte
-	RecoverStandaloneMessages               bool
-	EnableAuthGroup                         bool
-	AuthOnChange                            func(clusterauth.ChangeEvent)
-	EnableMQTTGroup                         bool
-	MQTTOnChange                            func(clustermqtt.ChangeEvent)
+	// GatewayDownCommand encodes the queue command that releases every
+	// session of one dead gateway process. Nil: only the lease ends them.
+	GatewayDownCommand        func(node, boot uint64, now time.Time) []byte
+	RecoverStandaloneMessages bool
+	EnableAuthGroup           bool
+	AuthOnChange              func(clusterauth.ChangeEvent)
+	EnableMQTTGroup           bool
+	MQTTOnChange              func(clustermqtt.ChangeEvent)
 }
 
 type Node struct {
@@ -77,7 +84,8 @@ type Node struct {
 	mqttMachine            *clustermqtt.Machine
 	mqttOnChange           atomic.Pointer[func(clustermqtt.ChangeEvent)]
 	mqttLive               atomic.Pointer[func(context.Context, []byte) (int, error)]
-	mqttLiveSlots          chan struct{}
+	mqttLanesMu            sync.Mutex
+	mqttLanes              map[uint64]*mqttLane
 	current                atomic.Pointer[view]
 	viewMu                 sync.Mutex
 	client                 *clusterwire.Client
@@ -110,6 +118,19 @@ type Node struct {
 	observeSend  func(group, peer uint64, snapshot, ok bool)
 	// asyncPropose replaces the group's asynchronous propose (proposeAsync).
 	asyncPropose func(ctx context.Context, g *clusterraft.Group, data []byte) (func(context.Context) ([]byte, error), error)
+	// observeGatewayRound sees each round of the gateway loop.
+	observeGatewayRound func(swept bool)
+	// boot identifies this process among the node's lives: its start time in
+	// nanoseconds, never persisted, so a later process has a larger one. It is
+	// ordered rather than random on purpose: a node restarted within one probe
+	// interval may open sessions before any probe reaches the new process, and
+	// with a random boot E1 would judge those sessions dead against the stale
+	// verified boot. Ordered boots let the verdict say: an older boot than the
+	// last verified one is dead (E1); a newer unknown boot is never judged; two
+	// refusals prove death only for boots no newer than the last verified one
+	// (E2). A clock stepped back across a restart can at worst cause a flagged
+	// redelivery, never a loss.
+	boot uint64
 	// dropAppends drops inbound appends that carry entries while it is set,
 	// so a test can make this node a follower that lags but still answers.
 	dropAppends atomic.Bool
@@ -179,10 +200,7 @@ func open(cfg Config, initialize bool) (*Node, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	n := &Node{cfg: cfg, catalog: c, client: client, ctx: ctx, cancel: cancel, groups: map[uint64]*clusterraft.Group{},
-		routes: map[uint64]uint64{}, lanes: map[uint64][raftDataLanes + 1]chan packet{}}
-	if cfg.EnableMQTTGroup {
-		n.mqttLiveSlots = make(chan struct{}, 16)
-	}
+		routes: map[uint64]uint64{}, lanes: map[uint64][raftDataLanes + 1]chan packet{}, boot: uint64(time.Now().UnixNano())}
 	if cfg.ExperimentalReplicaBodies && !initialize {
 		n.assignmentReplicaSlots = make(chan struct{}, maxAssignmentReplicaRequests)
 	}
@@ -242,9 +260,16 @@ func open(cfg Config, initialize bool) (*Node, error) {
 		n.wg.Add(1)
 		go n.pressureLoop()
 	}
+	if !cfg.local && cfg.GatewayDownCommand != nil {
+		n.wg.Add(1)
+		go n.gatewayLoop()
+	}
 	success = true
 	return n, nil
 }
+
+// Gateway names this process for the sessions it opens: its node and boot.
+func (n *Node) Gateway() (node, boot uint64) { return n.cfg.Peer.ID, n.boot }
 
 func (n *Node) path(name string) string  { return filepath.Join(n.cfg.Directory, name) }
 func (n *Node) store(id uint64) string   { return n.path(strconv.FormatUint(id, 10)) }
@@ -514,9 +539,7 @@ func (n *Node) openGroup(id uint64, peers []uint64) error {
 	}
 	var gatherProposal func([]byte) time.Duration
 	if n.cfg.ExperimentalAssignments && !isControl {
-		gatherProposal = func(data []byte) time.Duration {
-			return gatherSettlement(data, n.cfg.EnableMQTTGroup)
-		}
+		gatherProposal = gatherSettlement
 	}
 	peerPressure, peerDebit := n.peerPressure(id)
 	g, err := n.journal.OpenGroup(clusterraft.Config{
@@ -546,17 +569,9 @@ func (n *Node) openGroup(id uint64, peers []uint64) error {
 	return nil
 }
 
-func gatherSettlement(data []byte, mqttEnabled bool) time.Duration {
+func gatherSettlement(data []byte) time.Duration {
 	if len(data) > 4096 || !clusterqueue.IsSettlementCommand(data) {
 		return 0
-	}
-	if mqttEnabled {
-		command, err := clusterqueue.DecodeCommand(data)
-		if err == nil && len(command.Attempts) <= 4 && strings.HasPrefix(command.Queue, clustermqtt.OfflineSessionQueuePrefix) {
-			// A sparse MQTT settlement can share a journal sync with the next
-			// publication. Busy subscribers already amortize the sync.
-			return 450 * time.Microsecond
-		}
 	}
 	return 125 * time.Microsecond
 }
@@ -638,7 +653,10 @@ func (n *Node) SupportsJournalSmallBodyCompression() bool {
 }
 
 func (n *Node) Ready() error {
-	if n.ctx.Err() != nil || !n.enrolled(n.view()) {
+	if n.ctx.Err() != nil {
+		return ErrClosed
+	}
+	if !n.enrolled(n.view()) {
 		return ErrUnavailable
 	}
 	if n.journal != nil {

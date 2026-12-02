@@ -18,19 +18,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestSettlementGatherKeepsLongerWindowForSparseMQTT(t *testing.T) {
+// An MQTT session queue settles through the same push settle pump as an AMQP
+// consumer, so its settlements gather like any other (cluster-arch 3.2).
+func TestSettlementGatherIsQueueBlind(t *testing.T) {
 	mqttQueue := clustermqtt.OfflineSessionQueuePrefix + "subscriber"
 	for _, tc := range []struct {
 		name, queue string
-		mqttEnabled bool
 		attempts    []clusterqueue.AttemptID
-		want        time.Duration
 	}{
-		{"single MQTT ACK", mqttQueue, true, nil, 450 * time.Microsecond},
-		{"sparse MQTT batch", mqttQueue, true, []clusterqueue.AttemptID{1, 2, 3, 4}, 450 * time.Microsecond},
-		{"busy MQTT batch", mqttQueue, true, []clusterqueue.AttemptID{1, 2, 3, 4, 5}, 125 * time.Microsecond},
-		{"AMQP on MQTT-enabled broker", "jobs", true, nil, 125 * time.Microsecond},
-		{"MQTT disabled", mqttQueue, false, nil, 125 * time.Microsecond},
+		{"single MQTT ACK", mqttQueue, nil},
+		{"sparse MQTT batch", mqttQueue, []clusterqueue.AttemptID{1, 2, 3, 4}},
+		{"busy MQTT batch", mqttQueue, []clusterqueue.AttemptID{1, 2, 3, 4, 5}},
+		{"single AMQP ACK", "jobs", nil},
+		{"AMQP batch", "jobs", []clusterqueue.AttemptID{1, 2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			command := clusterqueue.QueueCommand{
@@ -43,9 +43,14 @@ func TestSettlementGatherKeepsLongerWindowForSparseMQTT(t *testing.T) {
 			}
 			wire, err := clusterqueue.EncodeCommand(command)
 			require.NoError(t, err)
-			require.Equal(t, tc.want, gatherSettlement(wire, tc.mqttEnabled))
+			require.Equal(t, 125*time.Microsecond, gatherSettlement(wire))
 		})
 	}
+	publish, err := clusterqueue.EncodeCommand(clusterqueue.QueueCommand{
+		Kind: clusterqueue.PublishMessage, Queue: mqttQueue, Incarnation: 1, Body: []byte("x"),
+	})
+	require.NoError(t, err)
+	require.Zero(t, gatherSettlement(publish), "only settlements gather")
 }
 
 func journalTestPeerAddress(t *testing.T) string {

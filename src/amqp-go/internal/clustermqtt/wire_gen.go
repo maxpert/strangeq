@@ -180,8 +180,8 @@ func (z *claimSessionWire) Msgsize() (s int) {
 func (z *commandWire) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
 	// check for omitted fields
-	zb0001Len := uint32(12)
-	var zb0001Mask uint16 /* 12 bits */
+	zb0001Len := uint32(13)
+	var zb0001Mask uint16 /* 13 bits */
 	_ = zb0001Mask
 	if z.ClaimSession == nil {
 		zb0001Len--
@@ -226,6 +226,10 @@ func (z *commandWire) MarshalMsg(b []byte) (o []byte, err error) {
 	if z.Expire == nil {
 		zb0001Len--
 		zb0001Mask |= 0x800
+	}
+	if z.SetEphemeral == nil {
+		zb0001Len--
+		zb0001Mask |= 0x1000
 	}
 	// variable map header, size zb0001Len
 	o = append(o, 0x80|uint8(zb0001Len))
@@ -375,6 +379,36 @@ func (z *commandWire) MarshalMsg(b []byte) (o []byte, err error) {
 				// string "n"
 				o = append(o, 0x81, 0xa1, 0x6e)
 				o = msgp.AppendInt64(o, z.Expire.NowUnixNS)
+			}
+		}
+		if (zb0001Mask & 0x1000) == 0 { // if not omitted
+			// string "ep"
+			o = append(o, 0xa2, 0x65, 0x70)
+			if z.SetEphemeral == nil {
+				o = msgp.AppendNil(o)
+			} else {
+				// check for omitted fields
+				zb0003Len := uint32(2)
+				var zb0003Mask uint8 /* 2 bits */
+				_ = zb0003Mask
+				if z.SetEphemeral.Active == false {
+					zb0003Len--
+					zb0003Mask |= 0x2
+				}
+				// variable map header, size zb0003Len
+				o = append(o, 0x80|uint8(zb0003Len))
+
+				// skip if no fields are to be emitted
+				if zb0003Len != 0 {
+					// string "n"
+					o = append(o, 0xa1, 0x6e)
+					o = msgp.AppendUint64(o, z.SetEphemeral.NodeID)
+					if (zb0003Mask & 0x2) == 0 { // if not omitted
+						// string "a"
+						o = append(o, 0xa1, 0x61)
+						o = msgp.AppendBool(o, z.SetEphemeral.Active)
+					}
+				}
 			}
 		}
 	}
@@ -615,6 +649,52 @@ func (z *commandWire) UnmarshalMsg(bts []byte) (o []byte, err error) {
 					}
 				}
 			}
+		case "ep":
+			if msgp.IsNil(bts) {
+				bts, err = msgp.ReadNilBytes(bts)
+				if err != nil {
+					return
+				}
+				z.SetEphemeral = nil
+			} else {
+				if z.SetEphemeral == nil {
+					z.SetEphemeral = new(setEphemeralWire)
+				}
+				var zb0003 uint32
+				zb0003, bts, err = msgp.ReadMapHeaderBytes(bts)
+				if err != nil {
+					err = msgp.WrapError(err, "SetEphemeral")
+					return
+				}
+				for zb0003 > 0 {
+					zb0003--
+					field, bts, err = msgp.ReadMapKeyZC(bts)
+					if err != nil {
+						err = msgp.WrapError(err, "SetEphemeral")
+						return
+					}
+					switch msgp.UnsafeString(field) {
+					case "n":
+						z.SetEphemeral.NodeID, bts, err = msgp.ReadUint64Bytes(bts)
+						if err != nil {
+							err = msgp.WrapError(err, "SetEphemeral", "NodeID")
+							return
+						}
+					case "a":
+						z.SetEphemeral.Active, bts, err = msgp.ReadBoolBytes(bts)
+						if err != nil {
+							err = msgp.WrapError(err, "SetEphemeral", "Active")
+							return
+						}
+					default:
+						bts, err = msgp.Skip(bts)
+						if err != nil {
+							err = msgp.WrapError(err, "SetEphemeral")
+							return
+						}
+					}
+				}
+			}
 		default:
 			bts, err = msgp.Skip(bts)
 			if err != nil {
@@ -694,6 +774,12 @@ func (z *commandWire) Msgsize() (s int) {
 		s += msgp.NilSize
 	} else {
 		s += 1 + 2 + msgp.Int64Size
+	}
+	s += 3
+	if z.SetEphemeral == nil {
+		s += msgp.NilSize
+	} else {
+		s += 1 + 2 + msgp.Uint64Size + 2 + msgp.BoolSize
 	}
 	return
 }
@@ -2394,6 +2480,82 @@ func (z *sessionWire) Msgsize() (s int) {
 }
 
 // MarshalMsg implements msgp.Marshaler
+func (z setEphemeralWire) MarshalMsg(b []byte) (o []byte, err error) {
+	o = msgp.Require(b, z.Msgsize())
+	// check for omitted fields
+	zb0001Len := uint32(2)
+	var zb0001Mask uint8 /* 2 bits */
+	_ = zb0001Mask
+	if z.Active == false {
+		zb0001Len--
+		zb0001Mask |= 0x2
+	}
+	// variable map header, size zb0001Len
+	o = append(o, 0x80|uint8(zb0001Len))
+
+	// skip if no fields are to be emitted
+	if zb0001Len != 0 {
+		// string "n"
+		o = append(o, 0xa1, 0x6e)
+		o = msgp.AppendUint64(o, z.NodeID)
+		if (zb0001Mask & 0x2) == 0 { // if not omitted
+			// string "a"
+			o = append(o, 0xa1, 0x61)
+			o = msgp.AppendBool(o, z.Active)
+		}
+	}
+	return
+}
+
+// UnmarshalMsg implements msgp.Unmarshaler
+func (z *setEphemeralWire) UnmarshalMsg(bts []byte) (o []byte, err error) {
+	var field []byte
+	_ = field
+	var zb0001 uint32
+	zb0001, bts, err = msgp.ReadMapHeaderBytes(bts)
+	if err != nil {
+		err = msgp.WrapError(err)
+		return
+	}
+	for zb0001 > 0 {
+		zb0001--
+		field, bts, err = msgp.ReadMapKeyZC(bts)
+		if err != nil {
+			err = msgp.WrapError(err)
+			return
+		}
+		switch msgp.UnsafeString(field) {
+		case "n":
+			z.NodeID, bts, err = msgp.ReadUint64Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "NodeID")
+				return
+			}
+		case "a":
+			z.Active, bts, err = msgp.ReadBoolBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Active")
+				return
+			}
+		default:
+			bts, err = msgp.Skip(bts)
+			if err != nil {
+				err = msgp.WrapError(err)
+				return
+			}
+		}
+	}
+	o = bts
+	return
+}
+
+// Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
+func (z setEphemeralWire) Msgsize() (s int) {
+	s = 1 + 2 + msgp.Uint64Size + 2 + msgp.BoolSize
+	return
+}
+
+// MarshalMsg implements msgp.Marshaler
 func (z *setRetainedWire) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
 	// check for omitted fields
@@ -2710,8 +2872,8 @@ func (z *setSubscriptionWire) Msgsize() (s int) {
 func (z *snapshotWire) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
 	// check for omitted fields
-	zb0001Len := uint32(4)
-	var zb0001Mask uint8 /* 4 bits */
+	zb0001Len := uint32(5)
+	var zb0001Mask uint8 /* 5 bits */
 	_ = zb0001Mask
 	// variable map header, size zb0001Len
 	o = append(o, 0x80|uint8(zb0001Len))
@@ -2736,6 +2898,13 @@ func (z *snapshotWire) MarshalMsg(b []byte) (o []byte, err error) {
 		o, err = z.Retained.MarshalMsg(o)
 		if err != nil {
 			err = msgp.WrapError(err, "Retained")
+			return
+		}
+		// string "en"
+		o = append(o, 0xa2, 0x65, 0x6e)
+		o, err = z.Ephemeral.MarshalMsg(o)
+		if err != nil {
+			err = msgp.WrapError(err, "Ephemeral")
 			return
 		}
 	}
@@ -2784,6 +2953,12 @@ func (z *snapshotWire) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				err = msgp.WrapError(err, "Retained")
 				return
 			}
+		case "en":
+			bts, err = z.Ephemeral.UnmarshalMsg(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Ephemeral")
+				return
+			}
 		default:
 			bts, err = msgp.Skip(bts)
 			if err != nil {
@@ -2798,7 +2973,7 @@ func (z *snapshotWire) UnmarshalMsg(bts []byte) (o []byte, err error) {
 
 // Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
 func (z *snapshotWire) Msgsize() (s int) {
-	s = 1 + 2 + msgp.Uint16Size + 2 + msgp.Uint64Size + 2 + z.Sessions.Msgsize() + 2 + z.Retained.Msgsize()
+	s = 1 + 2 + msgp.Uint16Size + 2 + msgp.Uint64Size + 2 + z.Sessions.Msgsize() + 2 + z.Retained.Msgsize() + 3 + z.Ephemeral.Msgsize()
 	return
 }
 

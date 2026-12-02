@@ -137,7 +137,7 @@ func TestClusteredMQTTPersistenceSurvivesBrokerRestart(t *testing.T) {
 
 	retainedSub := dialMQTT(t, srv.Addr().String(), mqtt.ProtocolMQTT311)
 	retainedSub.connect("retained-reader", "", "", nil)
-	retainedSub.send(&mqtt.SubscribePacket{PacketID: 2, Subscriptions: []mqtt.Subscription{{TopicFilter: "config/#", QoS: 1}}})
+	retainedSub.send(&mqtt.SubscribePacket{PacketID: 2, Subscriptions: []mqtt.Subscription{{TopicFilter: "config/current", QoS: 1}}})
 	_ = retainedSub.mustRecv(5 * time.Second).(*mqtt.SubAckPacket)
 	retained := retainedSub.mustRecv(5 * time.Second).(*mqtt.PublishPacket)
 	require.Equal(t, "config/current", retained.Topic)

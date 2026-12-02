@@ -153,15 +153,19 @@ func newMQTTGateway(cfg *mqtt.Config, node *cluster.Node, broker *server.Cluster
 	}
 	serverConfig.PersistentStore = store
 	serverConfig.ForwardLive = func(
+		nodes []uint64,
 		topic string,
 		payload []byte,
 		qos byte,
+		retain bool,
 		properties mqtt.Properties,
 		shared []mqtt.SharedTarget,
-	) (int, map[uint64]bool) {
-		return node.ForwardMQTTLive(func() ([]byte, []byte, error) {
-			return mqtt.EncodePeerPublish(topic, payload, qos, properties, shared)
-		}, qos > 0)
+	) int {
+		body, err := mqtt.EncodePeerPublish(topic, payload, qos, retain, properties, shared)
+		if err != nil {
+			return 0
+		}
+		return node.ForwardMQTT(nodes, body)
 	}
 	gateway := mqtt.NewServer(serverConfig)
 	node.SetMQTTOnChange(func(event clustermqtt.ChangeEvent) {

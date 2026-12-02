@@ -17,6 +17,9 @@ const (
 	PurgeQueue
 	OpenQueueSession
 	RenewQueueSession
+	// ReleaseQueueSession ends a session. Its Attempt is the gateway's
+	// delivered cursor, the newest attempt handed to the client (0: none):
+	// flights past it return unflagged, the rest redelivered.
 	ReleaseQueueSession
 	ExpireSessions
 	PublishMessage
@@ -58,6 +61,10 @@ const (
 	// such as one whose body could not be read: it goes back to its place
 	// without the redelivered flag a requeue sets.
 	ReturnMessage
+	// GatewayDown releases every session one gateway process opened, as their
+	// lease expiry would, once the group's leader has proof the process is
+	// gone. It names no queue; its body is the gateway (GatewayBody).
+	GatewayDown
 )
 
 // retiredSetAssignmentCredit was kind 19, which changed a live consumer's
@@ -461,6 +468,21 @@ func validCommandPayload(c QueueCommand) bool {
 	if c.Kind == retiredSetAssignmentCredit {
 		return false
 	}
+	if c.Kind == GatewayDown {
+		_, ok := parseGatewayBody(c.Body)
+		return ok && c.NowUnixNS > 0 && c.Queue == "" && c.Incarnation == 0 && c.Session == 0 && c.Owner == "" &&
+			c.Sequence == 0 && c.Prefetch == 0 && c.Settlement == 0 && !c.Consumer && !c.IfEmpty && !c.IfUnused &&
+			c.Attempt == 0 && len(c.Attempts) == 0 && c.ClaimLimit == 0 && c.ClaimBytes == 0 && c.Deadline == 0 &&
+			c.QueueSpec.IsZero() && c.AssignmentAfter == nil && c.RejectedAt == 0 && c.DeadLetter == nil &&
+			c.DeadLetterUpdates == nil && c.DeadLetterMove == 0 && c.PublishTTL == nil && c.CommandDedup == nil &&
+			!c.AutoAssign && !c.Exclusive
+	}
+	if c.Kind == OpenQueueSession && len(c.Body) != 0 {
+		if _, ok := parseGatewayBody(c.Body); !ok {
+			return false
+		}
+		c.Body = nil
+	}
 	if c.Kind == ReturnMessage {
 		return validQueueName(c.Queue) && c.Incarnation != 0 && c.Session != 0 && c.Owner != "" && c.Sequence != 0 &&
 			c.Attempt != 0 && c.NowUnixNS >= 0 && len(c.Body) == 0 && len(c.Attempts) == 0 && c.Settlement == 0 &&
@@ -608,6 +630,27 @@ func stopKeeps(kept []byte, attempt AttemptID) bool {
 	n := len(kept) / 8
 	i := sort.Search(n, func(i int) bool { return AttemptID(binary.BigEndian.Uint64(kept[8*i:])) >= attempt })
 	return i < n && AttemptID(binary.BigEndian.Uint64(kept[8*i:])) == attempt
+}
+
+// Gateway names one gateway process: its node and the boot ID the process
+// drew when it started. The zero Gateway is no gateway.
+type Gateway struct{ Node, Boot uint64 }
+
+const gatewayBodyBytes = 16
+
+// GatewayBody encodes a gateway as the body of an OpenQueueSession or a
+// GatewayDown: node, then boot, 8 bytes each, big endian.
+func GatewayBody(g Gateway) []byte {
+	return binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(make([]byte, 0, gatewayBodyBytes), g.Node), g.Boot)
+}
+
+// parseGatewayBody refuses any body but a gateway with both parts set.
+func parseGatewayBody(body []byte) (Gateway, bool) {
+	if len(body) != gatewayBodyBytes {
+		return Gateway{}, false
+	}
+	g := Gateway{Node: binary.BigEndian.Uint64(body), Boot: binary.BigEndian.Uint64(body[8:])}
+	return g, g.Node != 0 && g.Boot != 0
 }
 
 // DecodeResponse returns a zero response if decoding or validation fails.

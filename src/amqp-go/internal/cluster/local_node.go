@@ -465,11 +465,11 @@ func (h *activationHandler) PeerStatus(ctx context.Context) ([]byte, error) {
 	}
 	return h.node.PeerStatus(ctx)
 }
-func (h *activationHandler) ReceiveMQTTLive(ctx context.Context, b []byte) ([]byte, error) {
+func (h *activationHandler) ReceiveMQTTForward(ctx context.Context, b []byte) ([]byte, error) {
 	if !h.transport.ready.Load() {
 		return nil, ErrUnavailable
 	}
-	return h.node.ReceiveMQTTLive(ctx, b)
+	return h.node.ReceiveMQTTForward(ctx, b)
 }
 
 // LocalGroupStatuses reports actual applied Raft membership, including the

@@ -32,14 +32,14 @@ func io8ForgedRefSnapshot(t *testing.T, first byte, format *uint8) []byte {
 func ptrTo[T any](v T) *T { return &v }
 
 func TestIO8RefSnapshotFormatFive(t *testing.T) {
-	eight := uint8(8)
-	require.NoError(t, (&Machine{}).RestoreRefs(io8ForgedRefSnapshot(t, 5, &eight), nil, nil), "byte 5 is the ref snapshot")
+	nine := uint8(9)
+	require.NoError(t, (&Machine{}).RestoreRefs(io8ForgedRefSnapshot(t, 5, &nine), nil, nil), "byte 5 is the ref snapshot")
 
 	for name, blob := range map[string][]byte{
-		"byte 4 (the CBOR header)":      io8ForgedRefSnapshot(t, 4, &eight),
-		"byte 3 (the old ref snapshot)": io8ForgedRefSnapshot(t, 3, &eight),
-		"byte 2 (the old CBOR state)":   io8ForgedRefSnapshot(t, 2, &eight),
-		"byte 6":                        io8ForgedRefSnapshot(t, 6, &eight),
+		"byte 4 (the CBOR header)":      io8ForgedRefSnapshot(t, 4, &nine),
+		"byte 3 (the old ref snapshot)": io8ForgedRefSnapshot(t, 3, &nine),
+		"byte 2 (the old CBOR state)":   io8ForgedRefSnapshot(t, 2, &nine),
+		"byte 6":                        io8ForgedRefSnapshot(t, 6, &nine),
 		"the JSON snapshot":             []byte(`{"Version":1,"State":{}}`),
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -53,15 +53,15 @@ func TestIO8RefSnapshotFormatFive(t *testing.T) {
 }
 
 func TestIO8OneMachineFormat(t *testing.T) {
-	for _, format := range []*uint8{ptrTo(uint8(0)), ptrTo(uint8(1)), ptrTo(uint8(5)), ptrTo(uint8(6)), ptrTo(uint8(7)), ptrTo(uint8(9)), nil} {
+	for _, format := range []*uint8{ptrTo(uint8(0)), ptrTo(uint8(1)), ptrTo(uint8(5)), ptrTo(uint8(6)), ptrTo(uint8(7)), ptrTo(uint8(8)), ptrTo(uint8(10)), nil} {
 		m := &Machine{}
 		before := mustSnapshot(t, m)
 		require.Error(t, m.RestoreRefs(io8ForgedRefSnapshot(t, 5, format), nil, nil), "format %v", format)
 		require.Equal(t, before, mustSnapshot(t, m))
 	}
-	eight := uint8(8)
-	require.NoError(t, (&Machine{}).RestoreRefs(io8ForgedRefSnapshot(t, 5, &eight), nil, nil))
-	require.NoError(t, (&Machine{}).Restore(io8ForgedRefSnapshot(t, 5, &eight)), "Restore is RestoreRefs without refs")
+	nine := uint8(9)
+	require.NoError(t, (&Machine{}).RestoreRefs(io8ForgedRefSnapshot(t, 5, &nine), nil, nil))
+	require.NoError(t, (&Machine{}).Restore(io8ForgedRefSnapshot(t, 5, &nine)), "Restore is RestoreRefs without refs")
 
 	_, err := (&Machine{}).Snapshot()
 	require.ErrorIs(t, err, errIndexedStateNeedsRefSnapshot, "a fresh machine holds indexed state")
@@ -103,8 +103,8 @@ func TestIO8NoUpgradeKind(t *testing.T) {
 	require.Equal(t, QueueCommandKind(25), MoveDeadLetterRefs, "later kinds keep their numbers")
 }
 
-func TestIO8CapturedSnapshotCarriesFormatEight(t *testing.T) {
-	require.EqualValues(t, 8, machineFormat)
+func TestIO8CapturedSnapshotCarriesFormatNine(t *testing.T) {
+	require.EqualValues(t, 9, machineFormat)
 	require.EqualValues(t, 5, refSnapshotFormat)
 	state, _ := capture(t, goldenMachine(t, nil))
 	require.Equal(t, refSnapshotFormat, state[0])

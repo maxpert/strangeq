@@ -204,6 +204,7 @@ func (r *wideRun) compare(step int) {
 		r.cmd("describe "+info.Name, step, QueueCommand{Kind: DescribeQueue, Queue: info.Name})
 	}
 	require.Equal(r.t, wideCountersOf(r.ref), wideCountersOf(r.cycled), "counters differ at step %d", step)
+	require.True(r.t, maps.Equal(r.ref.state.gateways, r.cycled.state.gateways), "gateway index differs at step %d", step)
 	requireBorrowState(r.t, r.ref)
 	requireBorrowState(r.t, r.cycled)
 	want, wantRefs, err := r.ref.CaptureRefSnapshotWithPrefix()()
@@ -273,7 +274,8 @@ func (r *wideRun) step(i int, names []string) {
 	if (len(sessions) == 0 || r.rng.IntN(12) == 0) && len(sessions) < 4 {
 		r.cmd("open", i, QueueCommand{Kind: OpenQueueSession, Queue: name, Incarnation: q.ID, Session: q.LastSession + 1,
 			Owner: fmt.Sprintf("c%d", q.LastSession+1), Prefetch: uint32(1 + r.rng.IntN(6)), Consumer: true,
-			AutoAssign: r.rng.IntN(3) == 0, Deadline: 100 + int64(r.rng.IntN(50))})
+			AutoAssign: r.rng.IntN(3) == 0, Deadline: 100 + int64(r.rng.IntN(50)),
+			Body: openBody(detGateways[r.rng.IntN(len(detGateways))])})
 		return
 	}
 	id := sessions[r.rng.IntN(len(sessions))]
@@ -332,10 +334,16 @@ func (r *wideRun) step(i int, names []string) {
 		r.stats.settleBatches++
 	case op == 22:
 		next.Kind = ReleaseQueueSession
+		if len(attempts) > 0 {
+			next.Attempt = attempts[r.rng.IntN(len(attempts))]
+		}
 		r.cmd("release", i, next)
-	case op == 23:
+	case op == 23 && r.rng.IntN(2) == 0:
 		r.cmd("expire", i, QueueCommand{Kind: ExpireSessions, Deadline: 100 + int64(r.rng.IntN(60))})
 		r.stats.expiries++
+	case op == 23:
+		r.cmd("gateway down", i, QueueCommand{Kind: GatewayDown, NowUnixNS: 100 + int64(r.rng.IntN(60)),
+			Body: GatewayBody(detGateways[1+r.rng.IntN(len(detGateways)-1)])})
 	case op == 24 && r.rng.IntN(3) == 0:
 		r.cmd("purge", i, QueueCommand{Kind: PurgeQueue, Queue: name, Incarnation: q.ID})
 		r.stats.purges++

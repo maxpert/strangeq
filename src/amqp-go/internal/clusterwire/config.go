@@ -19,15 +19,20 @@ import (
 )
 
 const (
-	raftPath           = "/strangeq/peer/v1/raft"
-	commandPath        = "/strangeq/peer/v1/command"
-	readPath           = "/strangeq/peer/v1/read"
-	waitPath           = "/strangeq/peer/v1/wait"
-	membershipPath     = "/strangeq/peer/v1/membership"
-	snapshotPath       = "/strangeq/peer/v1/snapshot"
-	statusPath         = "/strangeq/peer/v1/status"
-	mqttLivePath       = "/strangeq/peer/v1/mqtt-live"
-	mqttLiveSharedPath = "/strangeq/peer/v1/mqtt-live-shared"
+	raftPath       = "/strangeq/peer/v1/raft"
+	commandPath    = "/strangeq/peer/v1/command"
+	readPath       = "/strangeq/peer/v1/read"
+	waitPath       = "/strangeq/peer/v1/wait"
+	membershipPath = "/strangeq/peer/v1/membership"
+	snapshotPath   = "/strangeq/peer/v1/snapshot"
+	statusPath     = "/strangeq/peer/v1/status"
+	// mqttForwardPath carries a batch of MQTT publications for the receiver's
+	// live deliveries only. It replaced the broadcast endpoints mqtt-live and
+	// mqtt-live-shared, whose receivers also enqueued for persistent sessions:
+	// old and new nodes reach no MQTT endpoint of each other.
+	mqttForwardPath = "/strangeq/peer/v1/mqtt-forward"
+	// MaxMQTTForwardBatch bounds the publications in one forward request.
+	MaxMQTTForwardBatch = 256
 
 	defaultTimeout      = 5 * time.Second
 	defaultMaxBodyBytes = 32 << 20
@@ -113,8 +118,8 @@ type statusHandler interface {
 	PeerStatus(context.Context) ([]byte, error)
 }
 
-type mqttLiveHandler interface {
-	ReceiveMQTTLive(context.Context, []byte) ([]byte, error)
+type mqttForwardHandler interface {
+	ReceiveMQTTForward(context.Context, []byte) ([]byte, error)
 }
 
 type Config struct {

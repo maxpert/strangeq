@@ -24,7 +24,7 @@ func TestQoS2OutgoingContinuesOnlyOnSamePersistentSession(t *testing.T) {
 	require.Empty(t, reply.Error)
 	clear(command)
 	m.mu.RLock()
-	captured := captureSnapshotLocked(m.epoch, m.sessions, m.retained)
+	captured := captureSnapshotLocked(m.epoch, m.sessions, m.retained, m.ephemeral)
 	m.mu.RUnlock()
 	mustApply(t, m, Command{Op: OpAdvanceQoS2Outgoing, AdvanceQoS2Outgoing: &QoS2OutgoingCmd{
 		ClientID: "shared-worker", Epoch: claim.SessionEpoch, PacketID: record.PacketID, Stage: QoS2OutgoingPublish, NowUnixNS: 3,

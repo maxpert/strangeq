@@ -22,6 +22,16 @@ func startMQTTPeerFixture(t *testing.T) ([]*cluster.Node, []*mqtt.Server) {
 }
 
 func startMQTTPeerFixtureWithAuth(t *testing.T, auth mqtt.Authenticator) ([]*cluster.Node, []*mqtt.Server) {
+	return startMQTTPeerFixtureWithSubmitter(t, auth, func(node *cluster.Node) server.ClusterSubmitter { return node })
+}
+
+// startMQTTPeerFixtureWithSubmitter gives each gateway's broker the submitter
+// submit makes of its node.
+func startMQTTPeerFixtureWithSubmitter(
+	t *testing.T,
+	auth mqtt.Authenticator,
+	submit func(*cluster.Node) server.ClusterSubmitter,
+) ([]*cluster.Node, []*mqtt.Server) {
 	t.Helper()
 	fixtures := newTestCluster(t, 3, 3, 1)
 	for _, fixture := range fixtures {
@@ -44,7 +54,7 @@ func startMQTTPeerFixtureWithAuth(t *testing.T, auth mqtt.Authenticator) ([]*clu
 	for i := range gateways {
 		node := nodes[i]
 		cfg := mqtt.Config{Address: "127.0.0.1:0", Authenticator: auth}
-		gateway, err := newMQTTGateway(&cfg, node, server.NewClusterBroker(node))
+		gateway, err := newMQTTGateway(&cfg, node, server.NewClusterBroker(submit(node)))
 		require.NoError(t, err)
 		require.NoError(t, gateway.Start())
 		gateways[i] = gateway
@@ -202,11 +212,10 @@ func TestMQTTGatewayRoutesOneSharedMemberPerGroupAcrossPeers(t *testing.T) {
 }
 
 func TestMQTTLiveSharedEnvelopeOverflowPreservesRegularPacket(t *testing.T) {
-	wire, fallback, err := mqtt.EncodePeerPublish("jobs/one", []byte("regular-still-fans-out"), 1, mqtt.Properties{}, []mqtt.SharedTarget{{
+	wire, err := mqtt.EncodePeerPublish("jobs/one", []byte("regular-still-fans-out"), 1, false, mqtt.Properties{}, []mqtt.SharedTarget{{
 		ClientID: "worker", Filter: "$share/workers/" + strings.Repeat("x", 0x10000), QoS: 1,
 	}})
 	require.NoError(t, err)
-	require.Nil(t, fallback)
 	packet, err := mqtt.ReadPacket(bytes.NewReader(wire), mqtt.ProtocolMQTT50, mqtt.DefaultMaxPacketSize)
 	require.NoError(t, err)
 	publish := packet.(*mqtt.PublishPacket)
@@ -371,8 +380,10 @@ func TestMQTTGatewayDeliversOverlappingSharedGroupsIndependently(t *testing.T) {
 	require.Equal(t, mqtt.ReasonSuccess, packet.(*mqtt.PubAckPacket).ReasonCode)
 
 	require.NoError(t, sub.SetReadDeadline(time.Now().Add(2*time.Second)))
+	// Regular filters give one delivery per QoS queue, as in RabbitMQ; each
+	// shared group gives one more.
 	var received []byte
-	for range 3 {
+	for range 4 {
 		packet, err := mqtt.ReadPacket(subReader, mqtt.ProtocolMQTT50, mqtt.DefaultMaxPacketSize)
 		require.NoError(t, err)
 		publish := packet.(*mqtt.PublishPacket)
@@ -382,7 +393,7 @@ func TestMQTTGatewayDeliversOverlappingSharedGroupsIndependently(t *testing.T) {
 			require.NoError(t, mqtt.WritePacket(sub, &mqtt.PubAckPacket{PacketID: publish.PacketID}, mqtt.ProtocolMQTT50))
 		}
 	}
-	require.ElementsMatch(t, []byte{0, 1, 1}, received)
+	require.ElementsMatch(t, []byte{0, 0, 1, 1}, received)
 	require.NoError(t, sub.SetReadDeadline(time.Now().Add(100*time.Millisecond)))
 	_, err = mqtt.ReadPacket(subReader, mqtt.ProtocolMQTT50, mqtt.DefaultMaxPacketSize)
 	var timeout net.Error

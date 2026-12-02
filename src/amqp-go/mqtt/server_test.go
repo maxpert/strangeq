@@ -313,12 +313,13 @@ func TestServer_RetainedReplayAndClear(t *testing.T) {
 	pub.send(&mqtt.PublishPacket{QoS: 1, Retain: true, PacketID: 1, Topic: "cfg/app/v1", Payload: []byte("enabled")})
 	_ = pub.mustRecv(2 * time.Second).(*mqtt.PubAckPacket)
 
-	// New subscriber gets retained replay immediately after SUBACK.
+	// New subscriber gets retained replay immediately after SUBACK. RabbitMQ
+	// replays to the exact filter only (send_retained_message/3).
 	sub1 := dialMQTT(t, addr, mqtt.ProtocolMQTT311)
 	sub1.connect("ret-sub1", "", "", nil)
 	sub1.send(&mqtt.SubscribePacket{
 		PacketID:      2,
-		Subscriptions: []mqtt.Subscription{{TopicFilter: "cfg/+/v1", QoS: 1}},
+		Subscriptions: []mqtt.Subscription{{TopicFilter: "cfg/app/v1", QoS: 1}},
 	})
 	_ = sub1.mustRecv(2 * time.Second).(*mqtt.SubAckPacket)
 	replayed := sub1.mustRecv(2 * time.Second).(*mqtt.PublishPacket)
@@ -334,7 +335,7 @@ func TestServer_RetainedReplayAndClear(t *testing.T) {
 	sub2.connect("ret-sub2", "", "", nil)
 	sub2.send(&mqtt.SubscribePacket{
 		PacketID:      3,
-		Subscriptions: []mqtt.Subscription{{TopicFilter: "cfg/+/v1", QoS: 1}},
+		Subscriptions: []mqtt.Subscription{{TopicFilter: "cfg/app/v1", QoS: 1}},
 	})
 	_ = sub2.mustRecv(2 * time.Second).(*mqtt.SubAckPacket)
 	if pkt, err := sub2.recv(150 * time.Millisecond); err == nil {
@@ -526,16 +527,21 @@ func TestServer_WildcardSubscribeEnforcesNarrowerDenyACL(t *testing.T) {
 		t.Fatalf("viewer SUBACK = %v, want [1]", subAck.ReasonCodes)
 	}
 
-	// Only the allowed retained message must be replayed.
+	// A wildcard filter gets no retained replay, as in RabbitMQ
+	// (send_retained_message/3); the exact denied topic gets none either.
+	if extra, err := viewer.recv(150 * time.Millisecond); err == nil {
+		t.Fatalf("wildcard filter received a retained message: %+v", extra)
+	}
+	viewer.send(&mqtt.SubscribePacket{
+		PacketID:      2,
+		Subscriptions: []mqtt.Subscription{{TopicFilter: "devices/s1/telemetry", QoS: 1}},
+	})
+	_ = viewer.mustRecv(2 * time.Second).(*mqtt.SubAckPacket)
 	retPkt := viewer.mustRecv(2 * time.Second).(*mqtt.PublishPacket)
 	if !retPkt.Retain || retPkt.Topic != "devices/s1/telemetry" || string(retPkt.Payload) != "ret-ok" {
 		t.Fatalf("unexpected retained replay: topic=%q payload=%q retain=%v", retPkt.Topic, retPkt.Payload, retPkt.Retain)
 	}
 	viewer.send(&mqtt.PubAckPacket{PacketID: retPkt.PacketID})
-
-	if extra, err := viewer.recv(150 * time.Millisecond); err == nil {
-		t.Fatalf("viewer unexpectedly received denied retained message: %+v", extra)
-	}
 
 	// Publish live denied message followed by live allowed message.
 	admin.send(&mqtt.PublishPacket{QoS: 1, PacketID: 3, Topic: "devices/s1/admin/secret", Payload: []byte("live-secret")})

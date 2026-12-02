@@ -229,9 +229,7 @@ func (b *ClusterBroker) publishClaimedGetMessages(
 		if _, missing := orphan[i]; missing {
 			continue
 		}
-		tag := b.nextTag.Add(1)
-		b.deliveries[tag] = clusterDelivery{Session: session, Attempt: claimed[i].Attempt}
-		messages[messageIndex].Message.DeliveryTag = tag
+		messages[messageIndex].Message.DeliveryTag = b.retainLocked(session, claimed[i].Attempt, "")
 		messageIndex++
 	}
 	return nil

@@ -454,9 +454,9 @@ func encodeProperties(dst []byte, p Properties) ([]byte, error) {
 			return nil, err
 		}
 	}
-	if p.SubscriptionIdentifier != nil {
+	for _, id := range p.SubscriptionIdentifiers {
 		buf = append(buf, PropSubscriptionIdentifier)
-		if buf, err = EncodeVarint(buf, *p.SubscriptionIdentifier); err != nil {
+		if buf, err = EncodeVarint(buf, id); err != nil {
 			return nil, err
 		}
 	}
@@ -590,7 +590,7 @@ func (r *reader) readProperties() (Properties, error) {
 			if v == 0 {
 				return props, fmt.Errorf("%w: subscription identifier must not be 0", ErrMalformedPacket)
 			}
-			props.SubscriptionIdentifier = &v
+			props.SubscriptionIdentifiers = append(props.SubscriptionIdentifiers, v)
 		case PropSessionExpiryInterval:
 			v, err := sub.readUint32()
 			if err != nil {
@@ -1142,6 +1142,11 @@ func decodeSubscribe(body []byte, protocolLevel byte) (*SubscribePacket, error) 
 		p.Properties, err = r.readProperties()
 		if err != nil {
 			return nil, err
+		}
+		// MQTT 5 §3.8.2.1.2: more than one Subscription Identifier is a
+		// protocol error.
+		if len(p.Properties.SubscriptionIdentifiers) > 1 {
+			return nil, fmt.Errorf("%w: SUBSCRIBE carries %d subscription identifiers", ErrMalformedPacket, len(p.Properties.SubscriptionIdentifiers))
 		}
 	}
 	for r.remaining() > 0 {

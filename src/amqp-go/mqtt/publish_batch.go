@@ -20,6 +20,7 @@ type mqttPublishBatch struct {
 	queue   *ClusterQueueStore
 	results [mqttPublishBatchLimit]<-chan error
 	count   int
+	pacer   *publishPacer
 }
 
 type mqttIngressRequest struct {
@@ -173,7 +174,7 @@ func (s *Server) enqueueDurablePublish(
 			onCommit = func() { s.scheduleCommittedOfflineRefill(target) }
 		}
 		result, err := batch.queue.submitOffline(
-			ctx, queue, msg, batch.store.messageTTL(msg.ExpiresAtUnixNS), onCommit,
+			ctx, queue, msg, batch.store.messageTTL(msg.ExpiresAtUnixNS), onCommit, batch.pacer,
 		)
 		if err == nil {
 			batch.results[batch.count] = result
@@ -267,7 +268,7 @@ func (s *Server) handleBufferedPublishBatch(
 	store *ClusterSessionStore,
 	queue *ClusterQueueStore,
 ) bool {
-	batch := mqttPublishBatch{store: store, queue: queue}
+	batch := mqttPublishBatch{store: store, queue: queue, pacer: &sess.pacer}
 	type pubAck struct {
 		packetID uint16
 		code     byte
@@ -290,7 +291,7 @@ func (s *Server) handleBufferedPublishBatch(
 		code := ReasonSuccess
 		if auth := s.cfg.Authenticator; auth != nil && !auth.AuthorizeMQTT(sess.username, sess.clientID, "publish", p.Topic, 1, false) {
 			code = ReasonNotAuthorized
-		} else if _, err := s.publishOriginWithBatch(p.Topic, p.Payload, 1, false, &p.Properties, true, &batch); err != nil {
+		} else if _, err := s.publishOriginWithBatch(p.Topic, p.Payload, 1, false, &p.Properties, true, sess.clientID, &batch); err != nil {
 			code = ReasonUnspecifiedError
 		}
 		replies[count] = pubAck{packetID: p.PacketID, code: code, through: batch.count}

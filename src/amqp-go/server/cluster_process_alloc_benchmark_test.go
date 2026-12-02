@@ -67,7 +67,7 @@ func benchmarkClusterProcessPublishClaim(b *testing.B, bodyBytes, batch int) {
 		for i := range messages {
 			messages[i] = &protocol.Message{Body: make([]byte, bodyBytes), DeliveryMode: 2}
 		}
-		runLifecycleBenchmarkIteration(b, broker, nil, ctx, queue, messages, tags)
+		runLifecycleBenchmarkIteration(b, broker, ctx, queue, messages, tags)
 	}
 	runtime.ReadMemStats(&after)
 	count := float64(b.N) * float64(batch)

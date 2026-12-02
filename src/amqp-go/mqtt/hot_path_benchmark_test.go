@@ -3,7 +3,9 @@ package mqtt
 import (
 	"bytes"
 	"fmt"
+	"net"
 	"testing"
+	"time"
 )
 
 func benchmarkPublish1KiB() *PublishPacket {
@@ -52,14 +54,14 @@ func BenchmarkTopicMatch(b *testing.B) {
 	for i := range 1000 {
 		clientID := fmt.Sprintf("device-%04d", i)
 		filter := fmt.Sprintf("tenants/acme/devices/%s/telemetry", clientID)
-		if !trie.Subscribe(clientID, filter, 1) {
+		if !trie.Subscribe(clientID, filter, SubscriptionOptions{QoS: 1}) {
 			b.Fatalf("subscribe %q failed", filter)
 		}
 	}
-	if !trie.Subscribe("fleet-monitor", "tenants/acme/devices/+/telemetry", 1) {
+	if !trie.Subscribe("fleet-monitor", "tenants/acme/devices/+/telemetry", SubscriptionOptions{QoS: 1}) {
 		b.Fatal("wildcard subscribe failed")
 	}
-	if !trie.Subscribe("audit", "tenants/acme/#", 0) {
+	if !trie.Subscribe("audit", "tenants/acme/#", SubscriptionOptions{QoS: 0}) {
 		b.Fatal("multi-level wildcard subscribe failed")
 	}
 
@@ -76,4 +78,40 @@ func BenchmarkTopicMatch(b *testing.B) {
 		}
 	}
 	b.ReportMetric(float64(wantMatches), "matches/op")
+}
+
+// discardConn accepts every write, so a write benchmark measures the session.
+type discardConn struct{ net.Conn }
+
+func (discardConn) Write(b []byte) (int, error)      { return len(b), nil }
+func (discardConn) SetWriteDeadline(time.Time) error { return nil }
+
+// BenchmarkReplyPubAck is the reader's PUBACK write.
+func BenchmarkReplyPubAck(b *testing.B) {
+	session := &clientSession{conn: discardConn{}, outbox: newPublishOutbox(1), protocolLevel: ProtocolMQTT50}
+	ack := &PubAckPacket{PacketID: 1}
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := session.writePacket(ack); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkWriteQueued16 is one writer round of 16 small PUBLISH packets.
+func BenchmarkWriteQueued16(b *testing.B) {
+	session := &clientSession{conn: discardConn{}, outbox: newPublishOutbox(1), protocolLevel: ProtocolMQTT50}
+	packets := make([]*PublishPacket, 16)
+	for i := range packets {
+		packets[i] = &PublishPacket{Topic: "sensors/a/temp", Payload: make([]byte, 64)}
+	}
+	var batch []byte
+	b.ReportAllocs()
+	for b.Loop() {
+		var err error
+		batch, _, err = session.writeQueued(packets, batch[:0])
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
 }

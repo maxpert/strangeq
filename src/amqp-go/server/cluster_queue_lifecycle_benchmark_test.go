@@ -13,10 +13,9 @@ import (
 
 // BenchmarkClusterQueueBatchLifecycle measures the broker's queue command
 // encoding, apply, and delivery bookkeeping. The memory case runs the real
-// queue state machine directly. Both barrier cases use Raft and disk sync.
-// The assignment case reads flights created by publish and settlement.
+// queue state machine directly. The barrier case uses Raft and disk sync.
 func BenchmarkClusterQueueBatchLifecycle(b *testing.B) {
-	for _, mode := range []string{"memory", "barrier", "assignment-barrier"} {
+	for _, mode := range []string{"memory", "barrier"} {
 		for _, size := range []int{1, 4, 16} {
 			b.Run(fmt.Sprintf("%s/%dmsg", mode, size), func(b *testing.B) {
 				benchmarkClusterQueueBatchLifecycle(b, mode, size)
@@ -33,7 +32,10 @@ func benchmarkClusterQueueBatchLifecycle(b *testing.B, mode string, size int) {
 		b.Fatal(err)
 	}
 	ctx := b.Context()
-	assignment := openLifecycleBenchmarkAssignment(b, broker, ctx, mode, queue, size)
+	// Establish the delivery lease outside the timer.
+	if _, _, err := broker.GetMessagesForGetWithIdentity(ctx, queue, size, clusterqueue.MaxClaimBatchBytes); err != nil {
+		b.Fatal(err)
+	}
 	messages := make([]*protocol.Message, size)
 	for i := range messages {
 		messages[i] = &protocol.Message{Body: make([]byte, payloadBytes), DeliveryMode: 2, Mandatory: true}
@@ -51,7 +53,7 @@ func benchmarkClusterQueueBatchLifecycle(b *testing.B, mode string, size int) {
 	b.SetBytes(int64(size * payloadBytes))
 	b.ReportAllocs()
 	for b.Loop() {
-		runLifecycleBenchmarkIteration(b, broker, assignment, ctx, queue, messages, tags)
+		runLifecycleBenchmarkIteration(b, broker, ctx, queue, messages, tags)
 	}
 	count := float64(b.N) * float64(size)
 	b.ReportMetric(count/b.Elapsed().Seconds(), "msg/s")
@@ -72,7 +74,6 @@ func newLifecycleBenchmarkBroker(b *testing.B, mode string) (*ClusterBroker, *cl
 		var err error
 		node, err = cluster.OpenLocal(cluster.Config{
 			Directory: b.TempDir(), Shards: 1, ProcessDurability: false,
-			ExperimentalAssignments: mode == "assignment-barrier",
 			NewMachine: func(uint64) clusterraft.Machine {
 				return NewClusterHotPayloadMachine(nil)
 			},
@@ -90,38 +91,9 @@ func newLifecycleBenchmarkBroker(b *testing.B, mode string) (*ClusterBroker, *cl
 	return broker, node
 }
 
-func openLifecycleBenchmarkAssignment(
-	b *testing.B,
-	broker *ClusterBroker,
-	ctx context.Context,
-	mode, queue string,
-	size int,
-) *ClusterQueueAssignment {
-	// Establish the delivery lease outside the timer.
-	if mode == "assignment-barrier" {
-		assignment, err := broker.OpenQueueAssignment(ctx, queue, uint32(size))
-		if err != nil {
-			b.Fatal(err)
-		}
-		b.Cleanup(func() {
-			cleanup, cancel := clusterContext()
-			defer cancel()
-			if err := assignment.Close(cleanup); err != nil {
-				b.Error(err)
-			}
-		})
-		return assignment
-	}
-	if _, _, err := broker.GetMessagesForGetWithIdentity(ctx, queue, size, clusterqueue.MaxClaimBatchBytes); err != nil {
-		b.Fatal(err)
-	}
-	return nil
-}
-
 func runLifecycleBenchmarkIteration(
 	b *testing.B,
 	broker *ClusterBroker,
-	assignment *ClusterQueueAssignment,
 	ctx context.Context,
 	queue string,
 	messages []*protocol.Message,
@@ -132,14 +104,7 @@ func runLifecycleBenchmarkIteration(
 			b.Fatal(err)
 		}
 	}
-	var claimed []ClaimedGetMessage
-	var ready uint32
-	var err error
-	if assignment != nil {
-		claimed, err = assignment.Read(ctx, len(messages), clusterqueue.MaxClaimBatchBytes)
-	} else {
-		claimed, ready, err = broker.GetMessagesForGetWithIdentity(ctx, queue, len(messages), clusterqueue.MaxClaimBatchBytes)
-	}
+	claimed, ready, err := broker.GetMessagesForGetWithIdentity(ctx, queue, len(messages), clusterqueue.MaxClaimBatchBytes)
 	if err != nil {
 		b.Fatal(err)
 	}

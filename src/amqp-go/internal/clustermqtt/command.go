@@ -28,6 +28,9 @@ const (
 	OpRecordQoS2Outgoing  Op = 10
 	OpAdvanceQoS2Outgoing Op = 11
 	OpReleaseQoS2Outgoing Op = 12
+	// OpSetEphemeral records whether a node has ephemeral (SSE) subscribers.
+	// A flagged node is sent every publish and matches it locally.
+	OpSetEphemeral Op = 13
 )
 
 // SessionNeverExpires indicates that a disconnected session never expires
@@ -446,6 +449,12 @@ type ExpireCmd struct {
 	NowUnixNS int64
 }
 
+// SetEphemeralCmd sets or clears NodeID's "has ephemeral subscribers" flag.
+type SetEphemeralCmd struct {
+	NodeID uint64
+	Active bool
+}
+
 // Command is a single Raft-replicated MQTT state machine mutation.
 type Command struct {
 	Op                  Op
@@ -460,6 +469,7 @@ type Command struct {
 	ReleaseQoS2Outgoing *QoS2OutgoingCmd
 	SetRetained         *SetRetainedCmd
 	Expire              *ExpireCmd
+	SetEphemeral        *SetEphemeralCmd
 }
 
 // Reply is the encoded result returned by Machine.Apply.
@@ -510,6 +520,7 @@ const (
 	ChangeRetainedDeleted
 	ChangeExpired
 	ChangeRestore
+	ChangeEphemeral
 )
 
 // ChangeEvent describes a committed mutation or snapshot restore on Machine.
@@ -666,6 +677,11 @@ func EncodeCommand(cmd Command) ([]byte, error) {
 			return nil, fmt.Errorf("%w: missing Expire payload", ErrInvalidCommand)
 		}
 		w.Expire = &expireWire{NowUnixNS: cmd.Expire.NowUnixNS}
+	case OpSetEphemeral:
+		if cmd.SetEphemeral == nil || cmd.SetEphemeral.NodeID == 0 {
+			return nil, fmt.Errorf("%w: missing SetEphemeral payload", ErrInvalidCommand)
+		}
+		w.SetEphemeral = &setEphemeralWire{NodeID: cmd.SetEphemeral.NodeID, Active: cmd.SetEphemeral.Active}
 	case OpRecoveryFence:
 		// No payload.
 	default:
@@ -819,6 +835,11 @@ func DecodeCommand(raw []byte) (Command, error) {
 			return Command{}, fmt.Errorf("%w: missing Expire payload", ErrInvalidCommand)
 		}
 		cmd.Expire = &ExpireCmd{NowUnixNS: w.Expire.NowUnixNS}
+	case OpSetEphemeral:
+		if w.SetEphemeral == nil || w.SetEphemeral.NodeID == 0 {
+			return Command{}, fmt.Errorf("%w: missing SetEphemeral payload", ErrInvalidCommand)
+		}
+		cmd.SetEphemeral = &SetEphemeralCmd{NodeID: w.SetEphemeral.NodeID, Active: w.SetEphemeral.Active}
 	case OpRecoveryFence:
 		// No payload.
 	default:

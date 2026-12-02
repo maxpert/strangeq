@@ -9,19 +9,19 @@ import (
 
 func TestTopicTrie_ExactAndWildcards(t *testing.T) {
 	tr := NewTopicTrie()
-	tr.Subscribe("c1", "sensors/room1/temp", 0)
-	tr.Subscribe("c2", "sensors/+/temp", 1)
-	tr.Subscribe("c3", "sensors/#", 2)
-	tr.Subscribe("c4", "sensors/room1/#", 1)
-	tr.Subscribe("c5", "#", 0)
+	tr.Subscribe("c1", "sensors/room1/temp", SubscriptionOptions{QoS: 0})
+	tr.Subscribe("c2", "sensors/+/temp", SubscriptionOptions{QoS: 1})
+	tr.Subscribe("c3", "sensors/#", SubscriptionOptions{QoS: 2})
+	tr.Subscribe("c4", "sensors/room1/#", SubscriptionOptions{QoS: 1})
+	tr.Subscribe("c5", "#", SubscriptionOptions{QoS: 0})
 
 	got := tr.Match("sensors/room1/temp")
 	want := []MatchedSubscription{
-		{ClientID: "c1", QoS: 0},
-		{ClientID: "c2", QoS: 1},
-		{ClientID: "c3", QoS: 2},
-		{ClientID: "c4", QoS: 1},
-		{ClientID: "c5", QoS: 0},
+		{ClientID: "c1", QoS: 0, Filters: []string{"sensors/room1/temp"}},
+		{ClientID: "c2", QoS: 1, Filters: []string{"sensors/+/temp"}},
+		{ClientID: "c3", QoS: 2, Filters: []string{"sensors/#"}},
+		{ClientID: "c4", QoS: 1, Filters: []string{"sensors/room1/#"}},
+		{ClientID: "c5", QoS: 0, Filters: []string{"#"}},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("Match(sensors/room1/temp) = %+v, want %+v", got, want)
@@ -30,9 +30,9 @@ func TestTopicTrie_ExactAndWildcards(t *testing.T) {
 	// Trailing '#' must match its parent topic ("sensors/room1/#" matches "sensors/room1").
 	gotParent := tr.Match("sensors/room1")
 	wantParent := []MatchedSubscription{
-		{ClientID: "c3", QoS: 2},
-		{ClientID: "c4", QoS: 1},
-		{ClientID: "c5", QoS: 0},
+		{ClientID: "c3", QoS: 2, Filters: []string{"sensors/#"}},
+		{ClientID: "c4", QoS: 1, Filters: []string{"sensors/room1/#"}},
+		{ClientID: "c5", QoS: 0, Filters: []string{"#"}},
 	}
 	if !reflect.DeepEqual(gotParent, wantParent) {
 		t.Fatalf("Match(sensors/room1) = %+v, want %+v", gotParent, wantParent)
@@ -41,12 +41,12 @@ func TestTopicTrie_ExactAndWildcards(t *testing.T) {
 
 func TestTopicTrie_EmptyLevelPreservation(t *testing.T) {
 	tr := NewTopicTrie()
-	tr.Subscribe("lead", "/a", 0)
-	tr.Subscribe("bare", "a", 0)
-	tr.Subscribe("trail", "a/", 0)
-	tr.Subscribe("plus", "+", 0)
-	tr.Subscribe("leadPlus", "/+", 0)
-	tr.Subscribe("twoPlus", "+/+", 0)
+	tr.Subscribe("lead", "/a", SubscriptionOptions{QoS: 0})
+	tr.Subscribe("bare", "a", SubscriptionOptions{QoS: 0})
+	tr.Subscribe("trail", "a/", SubscriptionOptions{QoS: 0})
+	tr.Subscribe("plus", "+", SubscriptionOptions{QoS: 0})
+	tr.Subscribe("leadPlus", "/+", SubscriptionOptions{QoS: 0})
+	tr.Subscribe("twoPlus", "+/+", SubscriptionOptions{QoS: 0})
 
 	check := func(topic string, wantClients ...string) {
 		t.Helper()
@@ -68,15 +68,15 @@ func TestTopicTrie_EmptyLevelPreservation(t *testing.T) {
 
 func TestTopicTrie_DollarPrefixIsolation(t *testing.T) {
 	tr := NewTopicTrie()
-	tr.Subscribe("all", "#", 1)
-	tr.Subscribe("plusRoot", "+/broker/clients", 1)
-	tr.Subscribe("sysHash", "$SYS/#", 1)
-	tr.Subscribe("sysPlus", "$SYS/+/clients", 2)
+	tr.Subscribe("all", "#", SubscriptionOptions{QoS: 1})
+	tr.Subscribe("plusRoot", "+/broker/clients", SubscriptionOptions{QoS: 1})
+	tr.Subscribe("sysHash", "$SYS/#", SubscriptionOptions{QoS: 1})
+	tr.Subscribe("sysPlus", "$SYS/+/clients", SubscriptionOptions{QoS: 2})
 
 	got := tr.Match("$SYS/broker/clients")
 	want := []MatchedSubscription{
-		{ClientID: "sysHash", QoS: 1},
-		{ClientID: "sysPlus", QoS: 2},
+		{ClientID: "sysHash", QoS: 1, Filters: []string{"$SYS/#"}},
+		{ClientID: "sysPlus", QoS: 2, Filters: []string{"$SYS/+/clients"}},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("Match($SYS/broker/clients) = %+v, want %+v", got, want)
@@ -84,20 +84,26 @@ func TestTopicTrie_DollarPrefixIsolation(t *testing.T) {
 
 	// "$SYS/#" also matches "$SYS" directly.
 	gotRoot := tr.Match("$SYS")
-	wantRoot := []MatchedSubscription{{ClientID: "sysHash", QoS: 1}}
+	wantRoot := []MatchedSubscription{{ClientID: "sysHash", QoS: 1, Filters: []string{"$SYS/#"}}}
 	if !reflect.DeepEqual(gotRoot, wantRoot) {
 		t.Fatalf("Match($SYS) = %+v, want %+v", gotRoot, wantRoot)
 	}
 }
 
-func TestTopicTrie_DeduplicationHighestQoS(t *testing.T) {
+// A client's QoS 0 filters and its other filters bind different RabbitMQ
+// queues (rabbit_mqtt_processor queue_name/2): one match per queue, at the
+// highest QoS among that queue's filters.
+func TestTopicTrie_OneMatchPerQoSQueue(t *testing.T) {
 	tr := NewTopicTrie()
-	tr.Subscribe("c1", "devices/+/temp", 0)
-	tr.Subscribe("c1", "devices/#", 2)
-	tr.Subscribe("c1", "devices/d1/temp", 1)
+	tr.Subscribe("c1", "devices/+/temp", SubscriptionOptions{QoS: 0})
+	tr.Subscribe("c1", "devices/#", SubscriptionOptions{QoS: 2})
+	tr.Subscribe("c1", "devices/d1/temp", SubscriptionOptions{QoS: 1})
 
 	got := tr.Match("devices/d1/temp")
-	want := []MatchedSubscription{{ClientID: "c1", QoS: 2}}
+	want := []MatchedSubscription{
+		{ClientID: "c1", QoS: 0, Filters: []string{"devices/+/temp"}},
+		{ClientID: "c1", QoS: 2, Filters: []string{"devices/#", "devices/d1/temp"}},
+	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("Match dedup = %+v, want %+v", got, want)
 	}
@@ -105,21 +111,21 @@ func TestTopicTrie_DeduplicationHighestQoS(t *testing.T) {
 
 func TestTopicTrie_SharedSubscriptionsRoundRobin(t *testing.T) {
 	tr := NewTopicTrie()
-	if !tr.Subscribe("w1", "$share/workers/sensors/+", 1) {
+	if !tr.Subscribe("w1", "$share/workers/sensors/+", SubscriptionOptions{QoS: 1}) {
 		t.Fatal("Subscribe w1 failed")
 	}
-	if !tr.Subscribe("w2", "$share/workers/sensors/+", 1) {
+	if !tr.Subscribe("w2", "$share/workers/sensors/+", SubscriptionOptions{QoS: 1}) {
 		t.Fatal("Subscribe w2 failed")
 	}
-	if !tr.Subscribe("w3", "$share/workers/sensors/+", 2) {
+	if !tr.Subscribe("w3", "$share/workers/sensors/+", SubscriptionOptions{QoS: 2}) {
 		t.Fatal("Subscribe w3 failed")
 	}
 	// Separate share group receives independently.
-	if !tr.Subscribe("audit1", "$share/auditors/sensors/+", 0) {
+	if !tr.Subscribe("audit1", "$share/auditors/sensors/+", SubscriptionOptions{QoS: 0}) {
 		t.Fatal("Subscribe audit1 failed")
 	}
 	// Direct subscriber also receives every message.
-	if !tr.Subscribe("monitor", "sensors/+", 0) {
+	if !tr.Subscribe("monitor", "sensors/+", SubscriptionOptions{QoS: 0}) {
 		t.Fatal("Subscribe monitor failed")
 	}
 
@@ -174,12 +180,12 @@ func TestTopicTrie_InvalidFiltersAndUnsubscribePruning(t *testing.T) {
 		"$share/g/a/#/b",
 	}
 	for _, f := range invalid {
-		if tr.Subscribe("c1", f, 0) {
+		if tr.Subscribe("c1", f, SubscriptionOptions{QoS: 0}) {
 			t.Fatalf("expected invalid filter %q to be rejected", f)
 		}
 	}
 
-	if !tr.Subscribe("c1", "a/b/c", 1) {
+	if !tr.Subscribe("c1", "a/b/c", SubscriptionOptions{QoS: 1}) {
 		t.Fatal("Subscribe a/b/c failed")
 	}
 	if !tr.Unsubscribe("c1", "a/b/c") {
@@ -210,8 +216,8 @@ func TestTopicTrie_ConcurrentAccess(t *testing.T) {
 			cid := fmt.Sprintf("c-%d", id)
 			for i := 0; i < 200; i++ {
 				f := fmt.Sprintf("ns/%d/+/events", i%10)
-				tr.Subscribe(cid, f, byte(i%3))
-				tr.Subscribe(cid, fmt.Sprintf("$share/g%d/ns/%d/#", id%2, i%10), 1)
+				tr.Subscribe(cid, f, SubscriptionOptions{QoS: byte(i % 3)})
+				tr.Subscribe(cid, fmt.Sprintf("$share/g%d/ns/%d/#", id%2, i%10), SubscriptionOptions{QoS: 1})
 				_ = tr.Match(fmt.Sprintf("ns/%d/x/events", i%10))
 				tr.Unsubscribe(cid, f)
 			}
@@ -242,9 +248,9 @@ func TestTopicTrie_ConcurrentSubscribeUnsubscribePruningRace(t *testing.T) {
 				cid := fmt.Sprintf("churn-%d", id)
 				<-start
 				for i := 0; i < 20; i++ {
-					tr.Subscribe(cid, directFilter, 1)
+					tr.Subscribe(cid, directFilter, SubscriptionOptions{QoS: 1})
 					tr.Unsubscribe(cid, directFilter)
-					tr.Subscribe(cid, sharedFilter, 1)
+					tr.Subscribe(cid, sharedFilter, SubscriptionOptions{QoS: 1})
 					tr.Unsubscribe(cid, sharedFilter)
 				}
 			}(g)
@@ -256,12 +262,12 @@ func TestTopicTrie_ConcurrentSubscribeUnsubscribePruningRace(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			tr.Subscribe("keep-direct", directFilter, 2)
+			tr.Subscribe("keep-direct", directFilter, SubscriptionOptions{QoS: 2})
 		}()
 		go func() {
 			defer wg.Done()
 			<-start
-			tr.Subscribe("keep-shared", sharedFilter, 1)
+			tr.Subscribe("keep-shared", sharedFilter, SubscriptionOptions{QoS: 1})
 		}()
 
 		close(start)
@@ -269,8 +275,8 @@ func TestTopicTrie_ConcurrentSubscribeUnsubscribePruningRace(t *testing.T) {
 
 		matches := tr.Match(topic)
 		want := []MatchedSubscription{
-			{ClientID: "keep-direct", QoS: 2},
-			{ClientID: "keep-shared", QoS: 1, SharedFilter: sharedFilter},
+			{ClientID: "keep-direct", QoS: 2, Filters: []string{directFilter}},
+			{ClientID: "keep-shared", QoS: 1, SharedFilter: sharedFilter, Filters: []string{sharedFilter}},
 		}
 		if !reflect.DeepEqual(matches, want) {
 			t.Fatalf("round %d: Match(%q) = %+v, want %+v (subscription lost to pruning race)", round, topic, matches, want)

@@ -330,6 +330,9 @@ func TestMQTTClientsListAndKick(t *testing.T) {
 	if len(clients) != 1 || clients[0].ClientID != "device-99" {
 		t.Fatalf("unexpected clients: %#v", clients)
 	}
+	if clients[0].State != "running" {
+		t.Fatalf("an idle client's state = %q, want running", clients[0].State)
+	}
 
 	// Non-admin cannot kick (capManageUsers enforced).
 	rec = doMQTTReq(t, m, http.MethodDelete, "/api/strangeq/mqtt/clients/device-99", "viewer", "secret", nil)

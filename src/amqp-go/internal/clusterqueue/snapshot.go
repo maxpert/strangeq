@@ -145,9 +145,10 @@ func (s *machineState) validateQueue(q *queueState) error {
 	}
 	for id, sess := range q.Sessions {
 		if id == 0 || id > q.LastSession || sess == nil || sess.Owner == "" || len(sess.Owner) > 128 ||
-			sess.Deadline <= 0 {
+			sess.Deadline <= 0 || (sess.Gateway.Node == 0) != (sess.Gateway.Boot == 0) {
 			return errors.New("invalid session in snapshot")
 		}
+		s.noteGateway(sess.Gateway)
 		if sess.Consumer {
 			if sess.Prefetch == 0 {
 				return errors.New("snapshot consumer has no delivery credit")

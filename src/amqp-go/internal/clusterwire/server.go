@@ -197,9 +197,9 @@ func (s *Server) handle(w http.ResponseWriter, req *http.Request) {
 		quota = s.statusAdmission
 		maxBody = min(maxBody, maxStatusBodyBytes)
 		maxReply = maxBody
-	case mqttLivePath, mqttLiveSharedPath:
+	case mqttForwardPath:
 		quota = s.mqttAdmission
-		maxReply = 4
+		maxReply = 4 * MaxMQTTForwardBatch
 		replay = &s.mqttReplay
 	case snapshotPath:
 		quota = s.snapshotAdmission
@@ -290,13 +290,13 @@ func (s *Server) handle(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 		output, err = statuser.PeerStatus(ctx)
-	case mqttLivePath, mqttLiveSharedPath:
-		receiver, ok := s.handler.(mqttLiveHandler)
+	case mqttForwardPath:
+		receiver, ok := s.handler.(mqttForwardHandler)
 		if !ok {
 			http.NotFound(w, req)
 			return
 		}
-		output, err = receiver.ReceiveMQTTLive(ctx, body)
+		output, err = receiver.ReceiveMQTTForward(ctx, body)
 	case snapshotPath:
 		receiver, ok := s.handler.(snapshotChunkHandler)
 		if !ok {

@@ -33,8 +33,8 @@ func releaseNoAckPage(page []noAckItem) {
 // at-most-once, and the channel is reserved room for the whole page before the
 // ack, so the handoff never blocks.
 //
-// A page that is claimed but not acked, on any exit, is requeued by the session
-// release, as redelivered, though no client saw it.
+// A page that is claimed but not acked, on any exit, goes back in place by the
+// session release, without the redelivered flag: no client saw it.
 func (b *ClusterBroker) consumeNoAckBatch(id string, entry *clusterConsumer) {
 	s := entry.session
 	messages := entry.protocol.Messages

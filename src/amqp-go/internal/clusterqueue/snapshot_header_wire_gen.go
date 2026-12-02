@@ -318,8 +318,8 @@ func (z *queueHeader) Msgsize() (s int) {
 func (z *sessionHeader) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
 	// check for omitted fields
-	zb0001Len := uint32(13)
-	var zb0001Mask uint16 /* 13 bits */
+	zb0001Len := uint32(15)
+	var zb0001Mask uint16 /* 15 bits */
 	_ = zb0001Mask
 	if z.Prefetch == 0 {
 		zb0001Len--
@@ -360,6 +360,14 @@ func (z *sessionHeader) MarshalMsg(b []byte) (o []byte, err error) {
 	if z.Ring == nil {
 		zb0001Len--
 		zb0001Mask |= 0x1000
+	}
+	if z.Node == 0 {
+		zb0001Len--
+		zb0001Mask |= 0x2000
+	}
+	if z.Boot == 0 {
+		zb0001Len--
+		zb0001Mask |= 0x4000
 	}
 	// variable map header, size zb0001Len
 	o = append(o, 0x80|uint8(zb0001Len))
@@ -487,6 +495,16 @@ func (z *sessionHeader) MarshalMsg(b []byte) (o []byte, err error) {
 					}
 				}
 			}
+		}
+		if (zb0001Mask & 0x2000) == 0 { // if not omitted
+			// string "N"
+			o = append(o, 0xa1, 0x4e)
+			o = msgp.AppendUint64(o, z.Node)
+		}
+		if (zb0001Mask & 0x4000) == 0 { // if not omitted
+			// string "B"
+			o = append(o, 0xa1, 0x42)
+			o = msgp.AppendUint64(o, z.Boot)
 		}
 	}
 	return
@@ -644,6 +662,18 @@ func (z *sessionHeader) UnmarshalMsg(bts []byte) (o []byte, err error) {
 					}
 				}
 			}
+		case "N":
+			z.Node, bts, err = msgp.ReadUint64Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Node")
+				return
+			}
+		case "B":
+			z.Boot, bts, err = msgp.ReadUint64Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Boot")
+				return
+			}
 		default:
 			bts, err = msgp.Skip(bts)
 			if err != nil {
@@ -662,6 +692,7 @@ func (z *sessionHeader) Msgsize() (s int) {
 	for za0001 := range z.Ring {
 		s += 1 + 2 + msgp.Uint64Size + 2 + z.Ring[za0001].Key.Msgsize() + 2 + z.Ring[za0001].Last.Msgsize()
 	}
+	s += 2 + msgp.Uint64Size + 2 + msgp.Uint64Size
 	return
 }
 

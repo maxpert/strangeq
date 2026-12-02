@@ -22,7 +22,7 @@ func readyPersistentTestSession(clientID string, claim *ClaimSessionResult) *cli
 		queueGeneration:   claim.QueueGeneration,
 		sessionExpiryNS:   int64(time.Hour),
 		receiveMaximum:    16,
-		subscriptions:     make(map[string]byte),
+		subscriptions:     make(map[string]SubscriptionOptions),
 		outbox:            newPublishOutbox(defaultOutboxSize),
 		done:              make(chan struct{}),
 		ready:             ready,
@@ -46,8 +46,8 @@ func claimPersistentTestSession(t *testing.T, store *ClusterSessionStore, client
 
 func registerRegularTestSession(server *Server, sess *clientSession, filter string) {
 	server.clients[sess.clientID] = sess
-	sess.subscriptions[filter] = 1
-	server.trie.Subscribe(sess.clientID, filter, 1)
+	sess.subscriptions[filter] = SubscriptionOptions{QoS: 1}
+	server.trie.Subscribe(sess.clientID, filter, SubscriptionOptions{QoS: 1})
 }
 
 func TestLivePersistentRegularQoS1SurvivesUnacknowledgedRestart(t *testing.T) {
@@ -333,7 +333,11 @@ func (f *failingEnqueueStore) Enqueue(context.Context, string, OfflineMessage, t
 	return errors.New("injected durable enqueue failure")
 }
 
-func TestPeerLiveQoS1ReturnsDurableFailureButSharedDeliveryStaysDirect(t *testing.T) {
+// A peer's receiver delivers live only: a persistent session's regular QoS 1
+// delivery was enqueued by the origin (cluster-arch.md 4.3), so the receiver
+// neither enqueues it again (the failing store would report it) nor sends it.
+// A shared delivery stays direct.
+func TestPeerReceiverLeavesQueuedDeliveriesToTheOriginButSharedDeliveryStaysDirect(t *testing.T) {
 	machine := clustermqtt.NewMachine(nil)
 	offline := &failingEnqueueStore{memOfflineStore: newMemOfflineStore()}
 	store := newTestClusterStore(t, 7, machine, offline)
@@ -343,10 +347,11 @@ func TestPeerLiveQoS1ReturnsDurableFailureButSharedDeliveryStaysDirect(t *testin
 		server := NewServer(Config{PersistentStore: store})
 		sess := readyPersistentTestSession("regular", &claim)
 		registerRegularTestSession(server, sess, "jobs/#")
-		wire, _, err := EncodePeerPublish("jobs/one", []byte("payload"), 1, Properties{}, nil)
+		wire, err := EncodePeerPublish("jobs/one", []byte("payload"), 1, false, Properties{}, nil)
 		require.NoError(t, err)
-		_, err = server.ReceivePeerPublish(t.Context(), wire)
-		require.ErrorContains(t, err, "injected durable enqueue failure")
+		delivered, err := server.ReceivePeerPublish(t.Context(), wire)
+		require.NoError(t, err)
+		require.Zero(t, delivered)
 		require.Zero(t, sess.outbox.len())
 	})
 
@@ -356,7 +361,7 @@ func TestPeerLiveQoS1ReturnsDurableFailureButSharedDeliveryStaysDirect(t *testin
 		sess := readyPersistentTestSession("shared", &claim)
 		registerRegularTestSession(server, sess, "$share/workers/jobs/#")
 		target := SharedTarget{ClientID: "shared", Filter: "$share/workers/jobs/#", QoS: 1}
-		wire, _, err := EncodePeerPublish("jobs/one", []byte("payload"), 1, Properties{}, []SharedTarget{target})
+		wire, err := EncodePeerPublish("jobs/one", []byte("payload"), 1, false, Properties{}, []SharedTarget{target})
 		require.NoError(t, err)
 		delivered, err := server.ReceivePeerPublish(t.Context(), wire)
 		require.NoError(t, err)

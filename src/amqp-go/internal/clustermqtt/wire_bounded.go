@@ -14,6 +14,7 @@ const (
 	maxWireSubscriptions      = 1_024
 	maxWireQoS2PIDs           = 4_096
 	maxWireWillUserProperties = 1_024
+	maxWireNodeIDs            = 4_096
 )
 
 var (
@@ -130,6 +131,56 @@ func (l uint16List) MarshalMsg(b []byte) ([]byte, error) {
 
 func (l uint16List) Msgsize() int {
 	return msgp.ArrayHeaderSize + len(l)*msgp.Uint16Size
+}
+
+// nodeIDList is a strictly increasing list of node IDs.
+type nodeIDList []uint64
+
+var errUnsortedNodeIDs = errors.New("clustermqtt: snapshot node IDs must be strictly increasing")
+
+func (l *nodeIDList) UnmarshalMsg(b []byte) ([]byte, error) {
+	n, rest, err := msgp.ReadArrayHeaderBytes(b)
+	if err != nil {
+		return b, msgp.WrapError(err)
+	}
+	if n > maxWireNodeIDs {
+		return b, msgp.ErrLimitExceeded
+	}
+	if uint64(n) > uint64(len(rest)) {
+		return b, msgp.ErrShortBytes
+	}
+	if n == 0 {
+		*l = nil
+		return rest, nil
+	}
+	s := make([]uint64, n)
+	for i := range s {
+		var v uint64
+		v, rest, err = msgp.ReadUint64Bytes(rest)
+		if err != nil {
+			*l = nil
+			return rest, msgp.WrapError(err, i)
+		}
+		if v == 0 || i > 0 && v <= s[i-1] {
+			*l = nil
+			return rest, msgp.WrapError(errUnsortedNodeIDs, i)
+		}
+		s[i] = v
+	}
+	*l = s
+	return rest, nil
+}
+
+func (l nodeIDList) MarshalMsg(b []byte) ([]byte, error) {
+	b = msgp.AppendArrayHeader(b, uint32(len(l))) // #nosec G115 -- bounded by maxWireNodeIDs on decode; one entry per cluster node.
+	for _, v := range l {
+		b = msgp.AppendUint64(b, v)
+	}
+	return b, nil
+}
+
+func (l nodeIDList) Msgsize() int {
+	return msgp.ArrayHeaderSize + len(l)*msgp.Uint64Size
 }
 
 type sessionList []sessionWire

@@ -23,17 +23,17 @@ func TestClusterRetainedReplayPreservesOrderedUserProperties(t *testing.T) {
 	}))
 	properties[0].Value = "modified caller slice"
 	store.Refresh()
-	replay := store.MatchRetained("status/#", 11)
-	require.Len(t, replay, 1)
-	require.Equal(t, want, replay[0].Properties.UserProperties)
+	replay, ok := store.GetRetained(topic, 11)
+	require.True(t, ok)
+	require.Equal(t, want, replay.Properties.UserProperties)
 
 	snapshot, err := machine.Snapshot()
 	require.NoError(t, err)
 	replica := clustermqtt.NewMachine(nil)
 	require.NoError(t, replica.Restore(snapshot))
-	replay = newTestClusterStore(t, 2, replica, nil).MatchRetained("status/#", 11)
-	require.Len(t, replay, 1)
-	require.Equal(t, want, replay[0].Properties.UserProperties)
+	replay, ok = newTestClusterStore(t, 2, replica, nil).GetRetained(topic, 11)
+	require.True(t, ok)
+	require.Equal(t, want, replay.Properties.UserProperties)
 }
 
 func TestImmediatelyExpiredRetainedPublicationRemovesPriorValue(t *testing.T) {

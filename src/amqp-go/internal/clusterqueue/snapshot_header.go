@@ -26,7 +26,7 @@ func (h *refSnapshotHeader) wire() snapshotHeaderWire {
 			sw := sessionHeader{ID: id, Owner: sess.Owner, Prefetch: sess.Prefetch, Consumer: sess.Consumer,
 				AutoAssign: sess.AutoAssign, Exclusive: sess.Exclusive, AssignedThrough: sess.AssignedThrough,
 				RegisteredCredit: sess.RegisteredCredit, Deadline: sess.Deadline, Sequence: sess.Sequence,
-				LastKey: wireKey(sess.LastKey), Last: wireOutcome(sess.Last)}
+				LastKey: wireKey(sess.LastKey), Last: wireOutcome(sess.Last), Node: sess.Gateway.Node, Boot: sess.Gateway.Boot}
 			for _, e := range sess.Ring {
 				sw.Ring = append(sw.Ring, wireRingEntry{Seq: e.Seq, Key: wireKey(e.Key), Last: wireOutcome(e.Last)})
 			}
@@ -77,7 +77,8 @@ func (w *snapshotHeaderWire) header() (refSnapshotHeader, error) {
 			}
 			sess := &sessionState{Owner: sw.Owner, Prefetch: sw.Prefetch, Consumer: sw.Consumer, AutoAssign: sw.AutoAssign,
 				Exclusive: sw.Exclusive, AssignedThrough: sw.AssignedThrough, RegisteredCredit: sw.RegisteredCredit,
-				Deadline: sw.Deadline, Sequence: sw.Sequence, LastKey: commandKey(sw.LastKey), Last: outcome(sw.Last)}
+				Deadline: sw.Deadline, Sequence: sw.Sequence, LastKey: commandKey(sw.LastKey), Last: outcome(sw.Last),
+				Gateway: Gateway{Node: sw.Node, Boot: sw.Boot}}
 			for _, e := range sw.Ring {
 				sess.Ring = append(sess.Ring, ringEntry{Seq: e.Seq, Key: commandKey(e.Key), Last: outcome(e.Last)})
 			}

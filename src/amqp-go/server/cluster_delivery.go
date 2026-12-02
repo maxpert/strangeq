@@ -70,7 +70,10 @@ type clusterSession struct {
 	// while the consumer runs. broker.mu protects both.
 	stopped *protocol.Channel
 	kept    int
-	flushes atomic.Uint64 // flushQueuedLocked calls, so tests can see a dispatcher spin
+	// delivered is the newest attempt handed to the client, the release's
+	// cursor: flights past it go back unflagged. broker.mu protects it.
+	delivered clusterqueue.AttemptID
+	flushes   atomic.Uint64 // flushQueuedLocked calls, so tests can see a dispatcher spin
 
 	// broker.mu serializes the dispatcher and settlement reply.
 	assignmentCursor clusterqueue.AttemptID
@@ -109,6 +112,10 @@ func (b *ClusterBroker) openSessionWithOptions(ctx context.Context, queue string
 			Kind: clusterqueue.OpenQueueSession, Queue: queue, Incarnation: info.Incarnation, Session: info.NextSession, Owner: sessionOwner,
 			Prefetch: credit, Consumer: consumer, AutoAssign: autoAssign, Exclusive: exclusive, Deadline: now.Add(clusterLease).UnixNano(),
 			NowUnixNS: now.UnixNano(),
+		}
+		if gateway, ok := b.cluster.(clusterGateway); ok {
+			node, boot := gateway.Gateway()
+			command.Body = clusterqueue.GatewayBody(clusterqueue.Gateway{Node: node, Boot: boot})
 		}
 		_, err = b.repeatableQueue(ctx, command)
 		// Another gateway took the ID first, and may have closed it already.
@@ -366,7 +373,11 @@ func (s *clusterSession) release() error {
 
 func (s *clusterSession) releaseContext(ctx context.Context) error {
 	s.cancel()
-	_, err := s.broker.repeatableQueue(ctx, s.command(clusterqueue.ReleaseQueueSession))
+	command := s.command(clusterqueue.ReleaseQueueSession)
+	s.broker.mu.Lock()
+	command.Attempt = s.delivered
+	s.broker.mu.Unlock()
+	_, err := s.broker.repeatableQueue(ctx, command)
 	if errors.Is(err, clusterqueue.ErrQueueIncarnation) || errors.Is(err, clusterqueue.ErrQueueNotFound) ||
 		errors.Is(err, clusterqueue.ErrSessionClosed) {
 		return nil
@@ -430,6 +441,7 @@ func (b *ClusterBroker) forgetStoppedLocked(s *clusterSession) bool {
 func (b *ClusterBroker) retainLocked(s *clusterSession, attempt clusterqueue.AttemptID, consumer string) uint64 {
 	tag := b.nextTag.Add(1)
 	b.deliveries[tag] = clusterDelivery{s, attempt, consumer}
+	s.delivered = max(s.delivered, attempt)
 	return tag
 }
 
@@ -952,7 +964,7 @@ func (b *ClusterBroker) consumeManualBatch(id string, entry *clusterConsumer) {
 		polled := make(chan struct{})
 		go func() {
 			defer close(polled)
-			b.runPushPoller(ctx, entry, b.cluster.(clusterPushRuntime))
+			b.runPushPoller(ctx, s, b.cluster.(clusterPushRuntime))
 		}()
 		defer func() {
 			stop()
@@ -1155,6 +1167,7 @@ func (b *ClusterBroker) offerBatchDelivery(id string, entry *clusterConsumer, at
 	if cap(messages) != 0 && len(messages) == cap(messages) {
 		return false, time.Millisecond
 	}
+	delivered := s.delivered
 	tag := b.retainLocked(s, attempt, id)
 	message.DeliveryTag = tag
 	delivery := &protocol.Delivery{Message: message, DeliveryTag: tag, ConsumerID: id,
@@ -1164,6 +1177,7 @@ func (b *ClusterBroker) offerBatchDelivery(id string, entry *clusterConsumer, at
 		return true, 0
 	default:
 		delete(b.deliveries, tag)
+		s.delivered = delivered
 		return false, time.Millisecond
 	}
 }
@@ -1310,6 +1324,7 @@ func (b *ClusterBroker) StopConsumer(id string) error {
 			}
 		}
 		target.kept += s.kept
+		target.delivered = max(target.delivered, s.delivered)
 		target.holds.Add(int32(s.kept))
 		s.kept = 0
 		s.holds.Store(0)

@@ -6,7 +6,12 @@ import (
 	"slices"
 )
 
-const snapshotVersion uint16 = 1
+// snapshotVersion 2 adds the ephemeral node flags. Version 1 (no flags) is
+// still read: a node upgraded in place restores its own older snapshot.
+const (
+	snapshotVersion   uint16 = 2
+	snapshotVersionV1 uint16 = 1
+)
 
 // SnapshotView is a point-in-time snapshot copy of all replicated MQTT session
 // and retained-message state returned by Machine.View().
@@ -16,6 +21,7 @@ type SnapshotView struct {
 	Retained          map[string]*RetainedRecord
 	RetainedBytes     int64
 	QoS2OutgoingBytes int64
+	Ephemeral         map[uint64]struct{}
 }
 
 func newEmptyView() *SnapshotView {
@@ -25,13 +31,19 @@ func newEmptyView() *SnapshotView {
 		Retained:          make(map[string]*RetainedRecord),
 		RetainedBytes:     0,
 		QoS2OutgoingBytes: 0,
+		Ephemeral:         make(map[uint64]struct{}),
 	}
 }
 
 // captureSnapshotLocked copies the mutable state into the snapshot representation.
 // Payload slices can be shared because the machine replaces records and never
 // changes their payload bytes. Caller must hold m.mu (at least RLock).
-func captureSnapshotLocked(epoch uint64, sessionMap map[string]*SessionRecord, retainedMap map[string]*RetainedRecord) snapshotWire {
+func captureSnapshotLocked(
+	epoch uint64,
+	sessionMap map[string]*SessionRecord,
+	retainedMap map[string]*RetainedRecord,
+	ephemeral map[uint64]struct{},
+) snapshotWire {
 	sessions := make(sessionList, 0, len(sessionMap))
 	for _, s := range sessionMap {
 		subs := make(subscriptionList, 0, len(s.Subscriptions))
@@ -83,11 +95,16 @@ func captureSnapshotLocked(epoch uint64, sessionMap map[string]*SessionRecord, r
 			UpdatedAtNS:      r.UpdatedAtNS,
 		})
 	}
+	var nodes nodeIDList
+	for id := range ephemeral {
+		nodes = append(nodes, id)
+	}
 	return snapshotWire{
-		Version:  snapshotVersion,
-		Epoch:    epoch,
-		Sessions: sessions,
-		Retained: retained,
+		Version:   snapshotVersion,
+		Epoch:     epoch,
+		Sessions:  sessions,
+		Retained:  retained,
+		Ephemeral: nodes,
 	}
 }
 
@@ -102,6 +119,7 @@ func encodeSnapshot(w *snapshotWire) ([]byte, error) {
 	}
 	slices.SortFunc(w.Sessions, func(a, b sessionWire) int { return cmp.Compare(a.ClientID, b.ClientID) })
 	slices.SortFunc(w.Retained, func(a, b retainedWire) int { return cmp.Compare(a.Topic, b.Topic) })
+	slices.Sort(w.Ephemeral)
 	raw, err := encodeWire(w)
 	if err != nil {
 		return nil, fmt.Errorf("clustermqtt: encode snapshot: %w", err)
@@ -126,7 +144,7 @@ func decodeSnapshot(data []byte, limits Limits) (*SnapshotView, error) {
 	if err := decodeWire(data, &w); err != nil {
 		return nil, fmt.Errorf("clustermqtt: decode snapshot: %w", err)
 	}
-	if w.Version != snapshotVersion {
+	if w.Version != snapshotVersion && (w.Version != snapshotVersionV1 || len(w.Ephemeral) != 0) {
 		return nil, fmt.Errorf("%w: %d", ErrUnsupportedSnapshotVersion, w.Version)
 	}
 	if len(w.Sessions) > limits.MaxSessions {
@@ -245,6 +263,10 @@ func decodeSnapshot(data []byte, limits Limits) (*SnapshotView, error) {
 	}
 	view.RetainedBytes = totalBytes
 	view.QoS2OutgoingBytes = outgoingBytes
+	view.Ephemeral = make(map[uint64]struct{}, len(w.Ephemeral))
+	for _, id := range w.Ephemeral {
+		view.Ephemeral[id] = struct{}{}
+	}
 
 	return view, nil
 }

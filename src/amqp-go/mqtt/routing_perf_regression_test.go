@@ -83,11 +83,11 @@ func TestRouteLocalDeliversReadyRecipientsDuringSessionReplay(t *testing.T) {
 	defer waiting.markReady()
 	broker.clients["a-waiting"] = waiting
 	broker.clients["z-ready"] = ready
-	broker.trie.Subscribe("a-waiting", "bench/topic", 0)
-	broker.trie.Subscribe("z-ready", "bench/topic", 0)
+	broker.trie.Subscribe("a-waiting", "bench/topic", SubscriptionOptions{QoS: 0})
+	broker.trie.Subscribe("z-ready", "bench/topic", SubscriptionOptions{QoS: 0})
 	result := make(chan int, 1)
 	go func() {
-		delivered, err := broker.routeLocal("bench/topic", []byte("message"), 0, Properties{}, true, nil)
+		delivered, err := broker.routeLocalWithPublishBatch("bench/topic", []byte("message"), 0, &Properties{}, origin{}, true, nil, false, nil)
 		if err != nil {
 			t.Error(err)
 		}

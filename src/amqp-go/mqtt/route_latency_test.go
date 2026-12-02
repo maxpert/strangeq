@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maxpert/amqp-go/internal/clustermqtt"
 	"github.com/stretchr/testify/require"
 )
 
@@ -14,24 +15,32 @@ func TestRouteDeliversLocallyBeforePeerFanoutCompletes(t *testing.T) {
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(releasePeer) }) }
 	t.Cleanup(release)
+	machine := clustermqtt.NewMachine(nil)
+	store := newTestClusterStore(t, 7, machine, nil)
+	subscribeOnPeer(t, machine, 8, "peer-subscriber", "jobs/#")
+	claim, err := store.ClaimSession(t.Context(), ClaimSessionRequest{ClientID: "local-client", CleanSession: true, NowUnixNS: 1})
+	require.NoError(t, err)
 	server := NewServer(Config{
-		ForwardLive: func(string, []byte, byte, Properties, []SharedTarget) (int, map[uint64]bool) {
+		PersistentStore: store,
+		ForwardLive: func(nodes []uint64, _ string, _ []byte, _ byte, _ bool, _ Properties, _ []SharedTarget) int {
+			require.Equal(t, []uint64{8}, nodes, "forwarded to the node with interest only")
 			close(peerStarted)
 			<-releasePeer
-			return 3, map[uint64]bool{1: true, 2: true}
+			return 3
 		},
 	})
 	ready := make(chan struct{})
 	close(ready)
 	local := &clientSession{
+		epoch:         claim.Epoch,
 		clientID:      "local-client",
 		ready:         ready,
 		done:          make(chan struct{}),
 		outbox:        newPublishOutbox(1),
-		subscriptions: map[string]byte{"jobs/#": 0},
+		subscriptions: map[string]SubscriptionOptions{"jobs/#": {}},
 	}
 	server.clients[local.clientID] = local
-	require.True(t, server.trie.Subscribe(local.clientID, "jobs/#", 0))
+	require.True(t, server.trie.Subscribe(local.clientID, "jobs/#", SubscriptionOptions{QoS: 0}))
 
 	type result struct {
 		delivered int

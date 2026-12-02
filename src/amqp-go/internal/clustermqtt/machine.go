@@ -31,6 +31,8 @@ type Machine struct {
 	expiries          expiryHeap
 	retainedExpiries  map[string]*expiryItem
 	sessionExpiries   map[string]*expiryItem
+	// ephemeral holds the nodes with ephemeral (SSE) subscribers.
+	ephemeral map[uint64]struct{}
 
 	limits   Limits
 	onChange func(ChangeEvent)
@@ -51,6 +53,7 @@ func NewMachineWithLimits(limits Limits, onChange func(ChangeEvent)) *Machine {
 		retained:         make(map[string]*RetainedRecord),
 		retainedExpiries: make(map[string]*expiryItem),
 		sessionExpiries:  make(map[string]*expiryItem),
+		ephemeral:        make(map[uint64]struct{}),
 		limits:           limits.normalized(),
 		onChange:         onChange,
 	}
@@ -121,7 +124,20 @@ func (m *Machine) View() *SnapshotView {
 		Retained:          retained,
 		RetainedBytes:     m.retainedBytes,
 		QoS2OutgoingBytes: m.qos2OutgoingBytes,
+		Ephemeral:         maps.Clone(m.ephemeral),
 	}
+}
+
+// EphemeralNodes appends to dst the nodes flagged as having ephemeral
+// subscribers, in ascending order.
+func (m *Machine) EphemeralNodes(dst []uint64) []uint64 {
+	m.mu.RLock()
+	for id := range m.ephemeral {
+		dst = append(dst, id)
+	}
+	m.mu.RUnlock()
+	slices.Sort(dst)
+	return dst
 }
 
 // VisitRetained visits retained records under a read lock. The callback must
@@ -179,19 +195,31 @@ func (m *Machine) VisitSessions(visit func(*SessionRecord)) {
 }
 
 // VisitMatchingSessions visits sessions with a matching regular subscription,
-// at the highest matching QoS per client. The derived topic index avoids a full
+// persistent or connected, once per session queue the topic reaches. The derived topic index avoids a full
 // session-table scan. The callback must neither mutate records nor retain them.
-func (m *Machine) VisitMatchingSessions(topic string, visit func(*SessionRecord, byte)) {
+func (m *Machine) VisitMatchingSessions(topic string, visit func(*SessionRecord, SubscriptionMatch)) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if m.subscriptions == nil {
 		return
 	}
-	for _, match := range m.subscriptions.match(topic) {
+	var scratch [16]subscriptionMatch
+	for _, match := range m.subscriptions.match(topic, scratch[:0]) {
 		if session := m.sessions[match.clientID]; session != nil {
-			visit(session, match.qos)
+			visit(session, match.SubscriptionMatch)
 		}
 	}
+}
+
+// SessionOwner reports the node a session is connected to; connected is false
+// when the session is unknown or disconnected.
+func (m *Machine) SessionOwner(clientID string) (owner uint64, connected bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if session := m.sessions[clientID]; session != nil && session.Connected {
+		return session.OwnerNodeID, true
+	}
+	return 0, false
 }
 
 // MatchSharedSubscriptions selects one connected member from every matching
@@ -304,6 +332,8 @@ func (m *Machine) Apply(raw []byte) []byte {
 		mutated, reply, event, err = m.applySetRetainedLocked(cmd.SetRetained)
 	case OpExpire:
 		mutated, reply, event, err = m.applyExpireLocked(cmd.Expire)
+	case OpSetEphemeral:
+		mutated, event, err = m.applySetEphemeralLocked(cmd.SetEphemeral)
 	case OpRecoveryFence:
 		// The reply epoch lets a submitting follower wait until its local
 		// machine has applied every mutation visible to the leader.
@@ -347,7 +377,7 @@ func (m *Machine) Apply(raw []byte) []byte {
 // Snapshot serializes the current state deterministically for Raft compaction/transfer.
 func (m *Machine) Snapshot() ([]byte, error) {
 	m.mu.RLock()
-	state := captureSnapshotLocked(m.epoch, m.sessions, m.retained)
+	state := captureSnapshotLocked(m.epoch, m.sessions, m.retained, m.ephemeral)
 	m.mu.RUnlock()
 	return encodeSnapshot(&state)
 }
@@ -366,6 +396,7 @@ func (m *Machine) Restore(data []byte) error {
 		m.subscriptions.replaceSession(clientID, session)
 	}
 	m.retained = view.Retained
+	m.ephemeral = view.Ephemeral
 	m.retainedBytes = view.RetainedBytes
 	m.qos2OutgoingBytes = view.QoS2OutgoingBytes
 	m.rebuildExpiriesLocked()
@@ -1086,4 +1117,25 @@ func (m *Machine) applyExpireLocked(e *ExpireCmd) (bool, Reply, ChangeEvent, err
 		ExpiredTopics:  expiredTopics,
 		ExpiredClients: expiredClients,
 	}, nil
+}
+
+// applySetEphemeralLocked sets or clears a node's ephemeral flag. Setting a set
+// flag or clearing a clear one changes nothing.
+func (m *Machine) applySetEphemeralLocked(c *SetEphemeralCmd) (bool, ChangeEvent, error) {
+	if c == nil || c.NodeID == 0 {
+		return false, ChangeEvent{}, fmt.Errorf("%w: missing SetEphemeral payload", ErrInvalidCommand)
+	}
+	_, set := m.ephemeral[c.NodeID]
+	if set == c.Active {
+		return false, ChangeEvent{}, nil
+	}
+	if c.Active {
+		if len(m.ephemeral) >= maxWireNodeIDs {
+			return false, ChangeEvent{}, fmt.Errorf("%w: too many ephemeral nodes", ErrInvalidCommand)
+		}
+		m.ephemeral[c.NodeID] = struct{}{}
+	} else {
+		delete(m.ephemeral, c.NodeID)
+	}
+	return true, ChangeEvent{Kind: ChangeEphemeral}, nil
 }

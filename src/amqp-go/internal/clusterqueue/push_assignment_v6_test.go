@@ -182,13 +182,16 @@ func pushScript(t *testing.T, m *Machine, dead bool) {
 	require.Equal(t, map[AttemptID]MessageID{7: 4, 8: 7, 9: 8}, flights())
 	require.False(t, sess.Flights[8].Redelivered)
 
+	// The gateway handed attempts up to 8 to its client and not attempt 9: a
+	// flight is flagged redelivered iff its client received it. Message 4
+	// keeps the flag its earlier requeue set.
 	seq++
 	released := apply(t, m, QueueCommand{Kind: ReleaseQueueSession, Queue: queueName, Incarnation: open.Incarnation,
-		Session: 1, Owner: "push", Sequence: seq})
+		Session: 1, Owner: "push", Sequence: seq, Attempt: 8})
 	require.NoError(t, released.Err())
 	ids, redelivered = ready()
 	require.Equal(t, []MessageID{4, 7, 8}, ids, "release requeues the flights to their places")
-	require.Equal(t, []bool{true, true, true}, redelivered)
+	require.Equal(t, []bool{true, true, false}, redelivered)
 	require.Zero(t, q.unacked)
 	require.Empty(t, q.pushEligible)
 }

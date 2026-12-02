@@ -195,7 +195,9 @@ func TestCodecRoundTrip_MQTT50(t *testing.T) {
 				ContentType:            "application/json",
 				ResponseTopic:          "reply/gpu",
 				CorrelationData:        []byte("req-77"),
-				UserProperties:         []UserProperty{{Key: "trace", Value: "abc"}},
+				// One per matching subscription that has an identifier (§3.3.2.3.8).
+				SubscriptionIdentifiers: []uint32{3, 268435455},
+				UserProperties:          []UserProperty{{Key: "trace", Value: "abc"}},
 			},
 			Payload: []byte(`{"temp":65}`),
 		},
@@ -210,8 +212,8 @@ func TestCodecRoundTrip_MQTT50(t *testing.T) {
 		&SubscribePacket{
 			PacketID: 201,
 			Properties: Properties{
-				SubscriptionIdentifier: u32Ptr(17),
-				UserProperties:         []UserProperty{{Key: "sub", Value: "v5"}},
+				SubscriptionIdentifiers: []uint32{17},
+				UserProperties:          []UserProperty{{Key: "sub", Value: "v5"}},
 			},
 			Subscriptions: []Subscription{
 				{TopicFilter: "$share/workers/jobs/+", QoS: 1, NoLocal: false, RetainAsPublished: true, RetainHandling: 2},
@@ -294,6 +296,7 @@ func TestCodecMalformedAndOversizedFrames(t *testing.T) {
 		{"MQTT 5.0 SubscriptionIdentifier=0", ProtocolMQTT50, []byte{0x82, 0x09, 0x00, 0x01, 0x02, PropSubscriptionIdentifier, 0x00, 0x00, 0x01, 'a', 0x00}},
 		{"MQTT 5.0 ReceiveMaximum=0", ProtocolMQTT50, []byte{0x20, 0x06, 0x00, 0x00, 0x03, PropReceiveMaximum, 0x00, 0x00}},
 		{"SUBSCRIBE empty filters", ProtocolMQTT311, []byte{0x82, 0x02, 0x00, 0x01}},
+		{"MQTT 5.0 SUBSCRIBE two SubscriptionIdentifiers", ProtocolMQTT50, []byte{0x82, 0x0B, 0x00, 0x01, 0x04, PropSubscriptionIdentifier, 0x01, PropSubscriptionIdentifier, 0x02, 0x00, 0x01, 'a', 0x00}},
 	}
 	for _, tc := range badFrames {
 		if _, _, err := DecodePacket(tc.raw, tc.level, DefaultMaxPacketSize); err == nil {

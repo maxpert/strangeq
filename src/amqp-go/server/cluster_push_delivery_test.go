@@ -635,6 +635,78 @@ func TestPushCancelAndCloseDrainSettlesBeforeRelease(t *testing.T) {
 	}
 }
 
+// RabbitMQ sets redelivered only on what reached a client. A flight the
+// machine assigned that the channel never received (its poll is held here)
+// goes back unflagged when the channel closes or the consumer is cancelled,
+// and what the channel did receive comes back flagged.
+func TestPushReturnFlagsOnlyWhatTheChannelReceived(t *testing.T) {
+	for _, how := range []string{"channel_close", "cancel"} {
+		t.Run(how, func(t *testing.T) {
+			rt := newPushRuntime(t, true)
+			h := newFrameHarness(t, rt, 2)
+			h.declare("jobs", nil)
+			h.publish("jobs", "m0", "m1", "m2", "m3")
+			held := func(n int) error {
+				if n > 1 {
+					return errors.New("poll held")
+				}
+				return nil
+			}
+			rt.pollErr.Store(&held)
+			h.start()
+			h.consume("jobs", "reader")
+			tags := h.deliveries(2)
+			h.push(encodeAckFrame(t, h.ch.ID, tags[0], false))
+			require.Eventually(t, func() bool {
+				ready, unacked := h.counts("jobs")
+				return ready == 1 && unacked == 2
+			}, 2*time.Second, time.Millisecond, "the ack's freed credit assigned m2, which no poll hands over")
+			if how == "cancel" {
+				h.cancelConsumer("reader")
+				h.expectMethod(60, protocol.BasicCancelOK)
+			}
+			h.closeChannel()
+			h.expectMethod(20, 41)
+
+			rt.pollErr.Store(nil)
+			r := &queuePushRig{t: t, b: h.b, rt: rt, queue: "jobs"}
+			next, ready := r.open(4)
+			got := r.read(next, ready, 3)
+			require.Equal(t, []string{"m1", "m2", "m3"}, bodiesOf(got), "in place, in order")
+			for i, d := range got {
+				require.Equal(t, i == 0, d.redelivered, "only what the channel received is redelivered: %s", d.body)
+			}
+		})
+	}
+}
+
+// A second cancel folds what its channel holds into the first cancel's
+// settlement session: those deliveries reached the channel, so they come
+// back redelivered when it closes.
+func TestPushFoldedDeliveriesComeBackRedelivered(t *testing.T) {
+	rt := newPushRuntime(t, true)
+	h := newFrameHarness(t, rt, 1)
+	h.declare("jobs", nil)
+	h.publish("jobs", "m0", "m1", "m2")
+	h.start()
+	for _, consumer := range []string{"first", "second"} {
+		h.consume("jobs", consumer)
+		h.deliveries(1)
+		h.cancelConsumer(consumer)
+		h.expectMethod(60, protocol.BasicCancelOK)
+	}
+	h.closeChannel()
+	h.expectMethod(20, 41)
+
+	r := &queuePushRig{t: t, b: h.b, rt: rt, queue: "jobs"}
+	next, ready := r.open(4)
+	got := r.read(next, ready, 3)
+	require.Equal(t, []string{"m0", "m1", "m2"}, bodiesOf(got))
+	for i, d := range got {
+		require.Equal(t, i < 2, d.redelivered, "only what the channel received is redelivered: %s", d.body)
+	}
+}
+
 // Only a poller and a settle pump are goroutines of a push session, and an
 // inline session has neither.
 func TestPushInlineModeStartsNoGoroutines(t *testing.T) {

@@ -48,6 +48,8 @@ type PeerVersion struct {
 	Ready       bool          `json:"ready"`
 	DrainState  DrainState    `json:"drain_state"`
 	StorageMode string        `json:"storage_mode,omitempty"`
+	// Boot identifies the answering process (Node.Gateway).
+	Boot uint64 `json:"boot,omitempty"`
 }
 
 // PeerObservation is the structured per-peer result of a cluster-wide
@@ -127,6 +129,7 @@ func (n *Node) PeerVersion() PeerVersion {
 		Ready:       n.Ready() == nil,
 		DrainState:  n.DrainState(),
 		StorageMode: mode,
+		Boot:        n.boot,
 	}
 }
 

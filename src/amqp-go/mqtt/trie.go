@@ -60,21 +60,61 @@ func ParseSharedSubscription(rawFilter string) (shareName, filter string, isShar
 	return shareName, filter, true, true
 }
 
+// SubscriptionOptions are one filter's granted QoS and MQTT 5 options. ID 0
+// is no Subscription Identifier.
+type SubscriptionOptions struct {
+	QoS               byte
+	NoLocal           bool
+	RetainAsPublished bool
+	RetainHandling    byte
+	ID                uint32
+}
+
 // MatchedSubscription identifies a regular delivery or a delivery for one
-// exact shared filter. A regular match has an empty SharedFilter.
+// exact shared filter. A regular match has an empty SharedFilter. As in
+// RabbitMQ, a client's QoS 0 filters bind its QoS 0 queue and its other
+// filters its QoS 1 queue (rabbit_mqtt_processor queue_name/2), so a client
+// gets one regular match per queue the topic reaches. The filters of one queue
+// merge into one match: the highest QoS, and NoLocal only when every matching
+// filter has it (drop_local/2).
+// Filters are the client's filters that matched, as RabbitMQ's binding_keys
+// annotation records them; the session resolves Retain As Published and the
+// Subscription Identifiers from them at delivery. Filters is shared with the
+// trie and must not be written.
 type MatchedSubscription struct {
 	ClientID     string
-	QoS          byte
 	SharedFilter string
+	Filters      []string
+	QoS          byte
+	NoLocal      bool
+}
+
+// merge adds one more matching filter of the same client. filters has
+// capacity one, so the append copies it.
+func (m *MatchedSubscription) merge(o MatchedSubscription) {
+	m.QoS = max(m.QoS, o.QoS)
+	m.NoLocal = m.NoLocal && o.NoLocal
+	m.Filters = append(m.Filters, o.Filters...)
+}
+
+func newMatch(clientID string, o SubscriptionOptions, filters []string) MatchedSubscription {
+	return MatchedSubscription{ClientID: clientID, QoS: o.QoS, NoLocal: o.NoLocal, Filters: filters}
+}
+
+// oneFilter is filter as a slice of capacity one, shared by every match of
+// it without an allocation per publish.
+func oneFilter(filter string) []string {
+	return []string{filter}[:1:1]
 }
 
 type shareMember struct {
 	clientID string
-	qos      byte
+	opts     SubscriptionOptions
 }
 
 type shareGroup struct {
 	filter  string
+	filters []string
 	mu      sync.RWMutex
 	removed bool
 	members []shareMember
@@ -84,23 +124,24 @@ type shareGroup struct {
 
 func newShareGroup(filter string) *shareGroup {
 	return &shareGroup{
-		filter: filter,
-		index:  make(map[string]int),
+		filter:  filter,
+		filters: oneFilter(filter),
+		index:   make(map[string]int),
 	}
 }
 
-func (g *shareGroup) upsert(clientID string, qos byte) bool {
+func (g *shareGroup) upsert(clientID string, opts SubscriptionOptions) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.removed {
 		return false
 	}
 	if idx, ok := g.index[clientID]; ok {
-		g.members[idx].qos = qos
+		g.members[idx].opts = opts
 		return true
 	}
 	g.index[clientID] = len(g.members)
-	g.members = append(g.members, shareMember{clientID: clientID, qos: qos})
+	g.members = append(g.members, shareMember{clientID: clientID, opts: opts})
 	return true
 }
 
@@ -144,8 +185,10 @@ type trieNode struct {
 	mu       sync.RWMutex
 	removed  bool
 	children map[string]*trieNode
-	direct   map[string]byte
-	shared   map[string]*shareGroup
+	direct   map[string]SubscriptionOptions
+	// filter is this node's regular filter, set with its first direct entry.
+	filter []string
+	shared map[string]*shareGroup
 }
 
 func newTrieNode() *trieNode {
@@ -171,8 +214,8 @@ func NewTopicTrie() *TopicTrie {
 
 // Subscribe registers clientID for rawFilter (which may be a regular or $share/ filter)
 // at the granted QoS. Returns false if rawFilter is syntactically invalid or qos > 2.
-func (t *TopicTrie) Subscribe(clientID, rawFilter string, qos byte) bool {
-	if clientID == "" || qos > 2 {
+func (t *TopicTrie) Subscribe(clientID, rawFilter string, opts SubscriptionOptions) bool {
+	if clientID == "" || opts.QoS > 2 {
 		return false
 	}
 	shareName, filter, isShared, valid := ParseSharedSubscription(rawFilter)
@@ -225,7 +268,7 @@ retry:
 				sg = newShareGroup(rawFilter)
 				curr.shared[shareName] = sg
 			}
-			if !sg.upsert(clientID, qos) {
+			if !sg.upsert(clientID, opts) {
 				curr.mu.Unlock()
 				continue retry
 			}
@@ -233,9 +276,12 @@ retry:
 			return true
 		}
 		if curr.direct == nil {
-			curr.direct = make(map[string]byte)
+			curr.direct = make(map[string]SubscriptionOptions)
 		}
-		curr.direct[clientID] = qos
+		if curr.filter == nil {
+			curr.filter = oneFilter(filter)
+		}
+		curr.direct[clientID] = opts
 		curr.mu.Unlock()
 		return true
 	}
@@ -312,8 +358,9 @@ func (t *TopicTrie) Unsubscribe(clientID, rawFilter string) bool {
 	return true
 }
 
-// Match returns one regular delivery at the highest granted QoS per client
-// and one independent delivery per matching shared group.
+// Match returns one regular delivery per client queue the topic reaches, at
+// the highest QoS granted among that queue's filters, and one independent
+// delivery per matching shared group.
 func (t *TopicTrie) Match(topic string) []MatchedSubscription {
 	return t.match(topic, true)
 }
@@ -322,41 +369,59 @@ func (t *TopicTrie) match(topic string, includeShared bool) []MatchedSubscriptio
 	if !IsValidTopicName(topic) {
 		return nil
 	}
-	levels := strings.Split(topic, "/")
+	// Stack scratch for a typical topic and fan-out; larger ones grow.
+	var levelBuf [16]string
+	levels := levelBuf[:0]
+	for level := range strings.SplitSeq(topic, "/") {
+		levels = append(levels, level)
+	}
 	isDollar := topic[0] == '$'
 
-	matched := make(map[string]byte)
+	var matchBuf [16]MatchedSubscription
+	matched := matchBuf[:0]
 	var groups []*shareGroup
 	var collectShared *[]*shareGroup
 	if includeShared {
 		collectShared = &groups
 	}
-	t.matchNode(t.root, levels, 0, isDollar, matched, collectShared)
-
+	matched = t.matchNode(t.root, levels, 0, isDollar, matched, collectShared)
 	if len(matched)+len(groups) == 0 {
 		return nil
 	}
+
+	// One match per client queue: a client's QoS 0 filters and its QoS 1 or
+	// 2 filters are two queues in RabbitMQ (rabbit_mqtt_processor
+	// queue_type/3), each matching once.
+	slices.SortFunc(matched, func(a, b MatchedSubscription) int {
+		return cmp.Or(cmp.Compare(a.ClientID, b.ClientID), cmp.Compare(min(a.QoS, 1), min(b.QoS, 1)))
+	})
 	out := make([]MatchedSubscription, 0, len(matched)+len(groups))
-	for cid, qos := range matched {
-		out = append(out, MatchedSubscription{ClientID: cid, QoS: qos})
+	for _, m := range matched {
+		if n := len(out) - 1; n >= 0 && out[n].ClientID == m.ClientID && min(out[n].QoS, 1) == min(m.QoS, 1) {
+			out[n].merge(m)
+			continue
+		}
+		out = append(out, m)
 	}
 	for _, group := range groups {
 		if member, ok := group.pick(); ok {
-			out = append(out, MatchedSubscription{ClientID: member.clientID, QoS: member.qos, SharedFilter: group.filter})
+			m := newMatch(member.clientID, member.opts, group.filters)
+			m.SharedFilter = group.filter
+			out = append(out, m)
 		}
 	}
-	slices.SortFunc(out, func(a, b MatchedSubscription) int {
-		return cmp.Or(cmp.Compare(a.ClientID, b.ClientID), cmp.Compare(a.SharedFilter, b.SharedFilter))
-	})
+	if len(groups) != 0 {
+		slices.SortFunc(out, func(a, b MatchedSubscription) int {
+			return cmp.Or(cmp.Compare(a.ClientID, b.ClientID), cmp.Compare(a.SharedFilter, b.SharedFilter), cmp.Compare(a.QoS, b.QoS))
+		})
+	}
 	return out
 }
 
-func (t *TopicTrie) collectTerminal(node *trieNode, matched map[string]byte, groups *[]*shareGroup) {
+func (t *TopicTrie) collectTerminal(node *trieNode, matched []MatchedSubscription, groups *[]*shareGroup) []MatchedSubscription {
 	node.mu.RLock()
-	for cid, qos := range node.direct {
-		if existing, exists := matched[cid]; !exists || qos > existing {
-			matched[cid] = qos
-		}
+	for cid, opts := range node.direct {
+		matched = append(matched, newMatch(cid, opts, node.filter))
 	}
 	if groups != nil {
 		for _, sg := range node.shared {
@@ -364,17 +429,18 @@ func (t *TopicTrie) collectTerminal(node *trieNode, matched map[string]byte, gro
 		}
 	}
 	node.mu.RUnlock()
+	return matched
 }
 
-func (t *TopicTrie) matchNode(node *trieNode, levels []string, depth int, isDollar bool, matched map[string]byte, groups *[]*shareGroup) {
+// matchNode appends the matches under node to matched and returns it; the
+// slice is passed by value so match's stack scratch does not escape.
+func (t *TopicTrie) matchNode(node *trieNode, levels []string, depth int, isDollar bool, matched []MatchedSubscription, groups *[]*shareGroup) []MatchedSubscription {
 	node.mu.RLock()
 	var hashChild, plusChild, literalChild *trieNode
 	if depth == len(levels) {
 		// Exact leaf match, plus trailing '#' matches parent level (e.g. "a/b/#" matches "a/b").
-		for cid, qos := range node.direct {
-			if existing, exists := matched[cid]; !exists || qos > existing {
-				matched[cid] = qos
-			}
+		for cid, opts := range node.direct {
+			matched = append(matched, newMatch(cid, opts, node.filter))
 		}
 		if groups != nil {
 			for _, sg := range node.shared {
@@ -386,9 +452,9 @@ func (t *TopicTrie) matchNode(node *trieNode, levels []string, depth int, isDoll
 		}
 		node.mu.RUnlock()
 		if hashChild != nil {
-			t.collectTerminal(hashChild, matched, groups)
+			matched = t.collectTerminal(hashChild, matched, groups)
 		}
-		return
+		return matched
 	}
 
 	// MQTT §4.7.2: filters starting with '+' or '#' never match topics starting with '$'.
@@ -400,12 +466,13 @@ func (t *TopicTrie) matchNode(node *trieNode, levels []string, depth int, isDoll
 	node.mu.RUnlock()
 
 	if hashChild != nil {
-		t.collectTerminal(hashChild, matched, groups)
+		matched = t.collectTerminal(hashChild, matched, groups)
 	}
 	if plusChild != nil {
-		t.matchNode(plusChild, levels, depth+1, isDollar, matched, groups)
+		matched = t.matchNode(plusChild, levels, depth+1, isDollar, matched, groups)
 	}
 	if literalChild != nil {
-		t.matchNode(literalChild, levels, depth+1, isDollar, matched, groups)
+		matched = t.matchNode(literalChild, levels, depth+1, isDollar, matched, groups)
 	}
+	return matched
 }

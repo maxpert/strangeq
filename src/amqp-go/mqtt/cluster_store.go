@@ -65,6 +65,9 @@ type OfflineMessage struct {
 	Retain          bool       `json:",omitempty"`
 	Properties      Properties `json:",omitzero"`
 	ExpiresAtUnixNS int64      `json:",omitempty"`
+	// Filters are the subscriber's filters that matched a routed message;
+	// delivery resolves RETAIN and Subscription Identifiers from them.
+	Filters []string `json:",omitempty"`
 }
 
 // OfflineQueueStore abstracts the durable clusterqueue / ClusterBroker backend
@@ -154,6 +157,8 @@ type OfflineTarget struct {
 	ClientID        string
 	QueueGeneration uint64
 	QoS             byte
+	// Filters are the session's filters of that queue that matched.
+	Filters []string
 }
 
 // PersistentSessionStore is the clean persistence boundary for clustered MQTT
@@ -183,12 +188,12 @@ type PersistentSessionStore interface {
 	AckOffline(ctx context.Context, clientID string, queueGeneration, deliveryID uint64) error
 	RequeueOffline(ctx context.Context, clientID string, queueGeneration, deliveryID uint64) error
 	SetRetained(ctx context.Context, msg RetainedMessage) error
-	MatchRetained(filter string, nowUnixNS int64) []RetainedMessage
 	GetRetained(topic string, nowUnixNS int64) (RetainedMessage, bool)
 	Expire(ctx context.Context, nowUnixNS int64) (expiredSessions, expiredRetained uint32, err error)
 	LocalSessionEpoch(clientID string) uint64
 	SessionSuperseded(clientID string, sessionEpoch, claimEpoch uint64) bool
-	MatchOffline(topic string, nowUnixNS int64, onlineOwners map[uint64]bool) []OfflineTarget
+	MatchRemote(topic string, pubQoS byte, nowUnixNS int64, shared []SharedTarget, publisher string) RemoteRoute
+	SetEphemeral(ctx context.Context, active bool) error
 }
 
 // Compile-time check that ClusterSessionStore satisfies PersistentSessionStore.
@@ -780,14 +785,12 @@ func (s *ClusterSessionStore) ReleaseQoS2Outgoing(
 	return rep.Fenced, nil
 }
 
-// EnqueueOffline appends a QoS 1/2 message to the client's durable offline queue.
-// QoS 0 messages are ignored per MQTT specification.
+// EnqueueOffline appends a message of any QoS to the client's durable offline
+// queue: RabbitMQ keeps QoS 0 for a session whose expiry is not 0 in a classic
+// queue (rabbit_mqtt_processor queue_type/3).
 //
 //nolint:gocritic // PersistentSessionStore accepts a value snapshot that implementations own.
 func (s *ClusterSessionStore) EnqueueOffline(ctx context.Context, clientID string, queueGeneration uint64, msg OfflineMessage) error {
-	if msg.QoS == 0 {
-		return nil
-	}
 	if s.offline == nil {
 		return ErrOfflineStoreNil
 	}
@@ -886,12 +889,6 @@ func (s *ClusterSessionStore) SetRetained(ctx context.Context, msg RetainedMessa
 	return err
 }
 
-// MatchRetained performs a 0-RTT local trie wildcard match against committed
-// retained messages.
-func (s *ClusterSessionStore) MatchRetained(filter string, nowUnixNS int64) []RetainedMessage {
-	return s.retained.Load().Match(filter, nowUnixNS)
-}
-
 // GetRetained performs a 0-RTT exact-topic lookup against committed retained messages.
 func (s *ClusterSessionStore) GetRetained(topic string, nowUnixNS int64) (RetainedMessage, bool) {
 	return s.retained.Load().Get(topic, nowUnixNS)
@@ -951,27 +948,82 @@ func (s *ClusterSessionStore) SessionSuperseded(clientID string, sessionEpoch, c
 	return s.machine.SessionSuperseded(clientID, sessionEpoch, claimEpoch)
 }
 
-// MatchOffline returns non-expired persistent sessions with at least one
-// matching non-shared subscription. Disconnected sessions always qualify;
-// connected sessions qualify only when onlineOwners is non-nil and does not
-// contain their recorded owner. A client appears once at its highest matching QoS.
-func (s *ClusterSessionStore) MatchOffline(topic string, nowUnixNS int64, onlineOwners map[uint64]bool) []OfflineTarget {
-	var out []OfflineTarget
-	s.machine.VisitMatchingSessions(topic, func(session *clustermqtt.SessionRecord, qos byte) {
-		if session.SessionExpiryNS == 0 {
-			return
+// RemoteRoute is what a publish needs beyond this node's own sessions.
+type RemoteRoute struct {
+	// Durable are the session queues the origin enqueues to.
+	Durable []OfflineTarget
+	// Nodes are the other nodes the publish is forwarded to, ascending.
+	Nodes []uint64
+}
+
+// MatchRemote routes a publish on topic at pubQoS to the sessions that are not
+// connected to this node; this node's own sessions are matched by its local
+// trie, which keeps read-your-writes for them (cluster-arch.md 4.3).
+//   - A persistent session, disconnected and unexpired (at any QoS, as
+//     RabbitMQ's classic session queue keeps QoS 0), or connected elsewhere
+//     at effective QoS 1, is enqueued to by the origin: its one producer. The
+//     receiver's live path excludes exactly these (persistentQueued).
+//   - Any other connected session (clean, or at effective QoS 0 or 2) is
+//     reached by a forward to its owner node, as are the selected shared
+//     members owned elsewhere and every other node flagged ephemeral.
+//
+// A client appears once per session queue the topic reaches, at the highest
+// QoS of that queue's matching filters. publisher is the publishing MQTT
+// client ("" for none): a queue whose matching filters all have No Local is
+// skipped for it (rabbit_mqtt_processor drop_local/2), which a persistent
+// session's own Will reaches after its connection is gone.
+func (s *ClusterSessionStore) MatchRemote(topic string, pubQoS byte, nowUnixNS int64, shared []SharedTarget, publisher string) RemoteRoute {
+	var route RemoteRoute
+	nodes := make(map[uint64]struct{})
+	s.machine.VisitMatchingSessions(topic, func(session *clustermqtt.SessionRecord, match clustermqtt.SubscriptionMatch) {
+		qos := min(pubQoS, match.QoS)
+		switch {
+		case match.NoLocal && session.ClientID == publisher:
+		case session.Connected && session.OwnerNodeID == s.nodeID:
+		case session.Connected && !persistentQueued(session.SessionExpiryNS, qos, ""):
+			nodes[session.OwnerNodeID] = struct{}{}
+		case session.SessionExpiryNS == 0:
+		case !session.Connected && session.SessionExpiryNS > 0 && session.DisconnectedAtNS > 0 &&
+			nowUnixNS-session.DisconnectedAtNS >= session.SessionExpiryNS:
+		default:
+			route.Durable = append(route.Durable, OfflineTarget{
+				ClientID: session.ClientID, QueueGeneration: session.QueueGeneration, QoS: qos, Filters: match.Filters,
+			})
 		}
-		if session.Connected {
-			if onlineOwners == nil || onlineOwners[session.OwnerNodeID] {
-				return
-			}
-		} else if session.SessionExpiryNS > 0 && session.DisconnectedAtNS > 0 &&
-			nowUnixNS-session.DisconnectedAtNS >= session.SessionExpiryNS {
-			return
-		}
-		out = append(out, OfflineTarget{ClientID: session.ClientID, QueueGeneration: session.QueueGeneration, QoS: qos})
 	})
-	return out
+	for _, target := range shared {
+		if owner, connected := s.machine.SessionOwner(target.ClientID); connected && owner != s.nodeID {
+			nodes[owner] = struct{}{}
+		}
+	}
+	for _, id := range s.machine.EphemeralNodes(nil) {
+		if id != s.nodeID {
+			nodes[id] = struct{}{}
+		}
+	}
+	for id := range nodes {
+		route.Nodes = append(route.Nodes, id)
+	}
+	slices.Sort(route.Nodes)
+	return route
+}
+
+// persistentQueued reports whether a delivery at effective qos to a session
+// with sessionExpiryNS, through sharedFilter ("" for a regular subscription),
+// goes through the session's queue. The origin enqueues those for sessions
+// connected elsewhere, and a peer's receiver must not deliver them again.
+func persistentQueued(sessionExpiryNS int64, qos byte, sharedFilter string) bool {
+	return sharedFilter == "" && qos == 1 && sessionExpiryNS != 0
+}
+
+// SetEphemeral records whether this node has ephemeral (SSE) subscribers, so
+// that publishes on other nodes are forwarded here.
+func (s *ClusterSessionStore) SetEphemeral(ctx context.Context, active bool) error {
+	_, err := s.submit(ctx, clustermqtt.Command{
+		Op:           clustermqtt.OpSetEphemeral,
+		SetEphemeral: &clustermqtt.SetEphemeralCmd{NodeID: s.nodeID, Active: active},
+	})
+	return err
 }
 
 // MatchShared selects one connected member of every matching exact shared

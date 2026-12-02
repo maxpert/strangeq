@@ -44,6 +44,10 @@ type pushSession struct {
 
 	pumpMu      sync.Mutex // a leaf under the session lock
 	pumpRunning bool
+
+	// ready, when set, is told that a page was buffered: the session's owner
+	// reads pages itself instead of a dispatcher waiting for credit.
+	ready func()
 }
 
 func newPushSession(inline bool) *pushSession {
@@ -180,8 +184,7 @@ func (entry *clusterConsumer) waitForPushPage(timer *time.Timer, cursor clusterq
 // the pages it returns to the dispatcher, in order. At most
 // clusterPushPagesInFlight pages are between the poll and the dispatcher, so a
 // slow consumer holds the next poll back.
-func (b *ClusterBroker) runPushPoller(ctx context.Context, entry *clusterConsumer, runtime clusterPushRuntime) {
-	s := entry.session
+func (b *ClusterBroker) runPushPoller(ctx context.Context, s *clusterSession, runtime clusterPushRuntime) {
 	slots := make(chan struct{}, clusterPushPagesInFlight)
 	defer func() {
 		// Every page in flight has been handed over or released once its
@@ -297,6 +300,9 @@ func (b *ClusterBroker) handoverPushPage(ctx context.Context, s *clusterSession,
 		b.mu.Unlock()
 		if placed {
 			s.wakeCredit()
+			if s.push.ready != nil {
+				s.push.ready()
+			}
 			return true
 		}
 		select {

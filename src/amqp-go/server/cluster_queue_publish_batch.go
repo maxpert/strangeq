@@ -27,16 +27,30 @@ func (b *ClusterBroker) PublishMessageBatch(queue string, messages []*protocol.M
 	errs := make([]error, len(messages))
 	b.PublishMessageBatchResults(queue, messages, func(index int, err error) {
 		errs[index] = err
-	})
+	}, nil)
 	return errs
 }
 
 // PublishMessageBatchResults streams outcomes by index. A committed prefix is
 // reported before waiting for capacity for the suffix, so the receiver can
 // deliver and settle the prefix while the submission is still in progress.
-func (b *ClusterBroker) PublishMessageBatchResults(queue string, messages []*protocol.Message, complete func(int, error)) {
+//
+// When a commit's reply puts the queue over its depth mark while its consumers
+// drain, gate (if not nil) receives the queue's depth gate before that commit's
+// outcomes are reported: a producer-only publisher should stop reading until
+// the gate opens, as armClusterDepthGate does for AMQP.
+func (b *ClusterBroker) PublishMessageBatchResults(queue string, messages []*protocol.Message, complete func(int, error), gate func(protocol.DepthGate)) {
+	gated := func() {
+		if gate != nil {
+			gate(b.depth.newGate(queue, b.describe))
+		}
+	}
 	if len(messages) == 1 {
-		complete(0, b.PublishMessage("", queue, messages[0]))
+		over, err := b.publishMessageDepth("", queue, messages[0], nil, newCapacityWaiter(nil), nil)
+		if over != "" {
+			gated()
+		}
+		complete(0, err)
 		return
 	}
 
@@ -79,21 +93,25 @@ func (b *ClusterBroker) PublishMessageBatchResults(queue string, messages []*pro
 			end++
 		}
 		if end-start < 2 {
-			complete(start, b.publishDirectItem(newCapacityWaiter(nil), queue, &items[start]))
+			over, err := b.publishDirectItem(newCapacityWaiter(nil), queue, &items[start])
+			if over {
+				gated()
+			}
+			complete(start, err)
 			start++
 			continue
 		}
 
 		b.publishDirectBatch(queue, items[start:end], func(index int, err error) {
 			complete(start+index, err)
-		})
+		}, gated)
 		start = end
 	}
 }
 
 // publishDirectBatch submits a protocol-sized run. A partial response commits
 // its Count-prefix; only a capacity-refused suffix is retried.
-func (b *ClusterBroker) publishDirectBatch(queue string, items []clusterQueuePublishItem, complete func(int, error)) {
+func (b *ClusterBroker) publishDirectBatch(queue string, items []clusterQueuePublishItem, complete func(int, error), gated func()) {
 	wait := newCapacityWaiter(nil)
 	target := clusterTarget{Queue: queue}
 	key := b.capacityKey(queue)
@@ -108,7 +126,11 @@ func (b *ClusterBroker) publishDirectBatch(queue string, items []clusterQueuePub
 	for offset < len(items) {
 		remaining := items[offset:]
 		if len(remaining) == 1 {
-			complete(offset, b.publishDirectItem(wait, queue, &remaining[0]))
+			over, err := b.publishDirectItem(wait, queue, &remaining[0])
+			if over {
+				gated()
+			}
+			complete(offset, err)
 			break
 		}
 		result, probe, err := b.submitDirectBatchAttempt(wait, key, target, remaining)
@@ -125,7 +147,7 @@ func (b *ClusterBroker) publishDirectBatch(queue string, items []clusterQueuePub
 			failRemaining(err)
 			break
 		}
-		committed, err := b.applyDirectBatchResult(queue, key, remaining, offset, &result, probe, complete)
+		committed, err := b.applyDirectBatchResult(queue, key, remaining, offset, &result, probe, complete, gated)
 		offset += committed
 		if err != nil {
 			failRemaining(err)
@@ -166,6 +188,7 @@ func (b *ClusterBroker) applyDirectBatchResult(
 	result *clusterqueue.QueueResponse,
 	probe bool,
 	complete func(int, error),
+	gated func(),
 ) (int, error) {
 	outcome := result.Err()
 	if !validDirectBatchResult(result.Count, uint64(len(items)), outcome) {
@@ -178,7 +201,9 @@ func (b *ClusterBroker) applyDirectBatchResult(
 		for i := range items[:committed] {
 			logical += items[i].logical
 		}
-		b.depth.observePublish(queue, result.Queue, logical, committed)
+		if b.depth.observePublish(queue, result.Queue, logical, committed) {
+			gated()
+		}
 	}
 	capacityRefused := errors.Is(outcome, clusterqueue.ErrCapacity)
 	if capacityRefused {
@@ -208,20 +233,21 @@ func validDirectBatchResult(count, want uint64, outcome error) bool {
 		outcome != nil && count == 0
 }
 
-func (b *ClusterBroker) publishDirectItem(wait *capacityWaiter, queue string, item *clusterQueuePublishItem) error {
+// publishDirectItem publishes one message. over reports the depth verdict of
+// its reply.
+func (b *ClusterBroker) publishDirectItem(wait *capacityWaiter, queue string, item *clusterQueuePublishItem) (over bool, err error) {
 	result, err := b.publishRecordWaiting(wait, clusterTarget{Queue: queue}, item.record, item.logical, nil)
 	if err == nil {
 		err = result.Err()
 	}
 	switch {
 	case errors.Is(err, clusterqueue.ErrQueueNotFound), errors.Is(err, clusterqueue.ErrQueueIncarnation):
-		return broker.ErrNoRoute
+		return false, broker.ErrNoRoute
 	case errors.Is(err, clusterqueue.ErrMaxLength):
-		return broker.ErrMaxLengthExceeded
+		return false, broker.ErrMaxLengthExceeded
 	case err != nil:
-		return err
+		return false, err
 	default:
-		b.depth.observePublish(queue, result.Queue, item.logical, 1)
-		return nil
+		return b.depth.observePublish(queue, result.Queue, item.logical, 1), nil
 	}
 }

@@ -2,6 +2,12 @@ package server
 
 import "github.com/maxpert/amqp-go/internal/clusterqueue"
 
+// Gateways lists the gateway processes holding a session, for the group
+// leader's node-down sweep.
+func (m *ClusterMachine) Gateways(dst []clusterqueue.Gateway) []clusterqueue.Gateway {
+	return m.queues.Gateways(dst)
+}
+
 // QueueReady exposes an advisory read for the applied-state wait.
 func (m *ClusterMachine) QueueReady(queue string, incarnation clusterqueue.QueueID) (bool, error) {
 	return m.queues.QueueReady(queue, incarnation)

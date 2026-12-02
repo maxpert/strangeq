@@ -1,6 +1,9 @@
 package mqtt
 
-import "sync"
+import (
+	"sync"
+	"sync/atomic"
+)
 
 // publishOutbox is a session's FIFO of outbound PUBLISH packets, read only by
 // the session's writer. It holds at most limit packets: defaultOutboxSize of
@@ -11,6 +14,11 @@ type publishOutbox struct {
 	queue  []*PublishPacket
 	limit  int
 	signal chan struct{} // capacity 1: work may be queued
+	// control holds encoded replies (PUBACK, SUBACK, ...) that arrived while
+	// the socket was held, in order; whoever holds the socket next writes
+	// them before its own bytes. hasControl lets that holder skip mu.
+	control    []byte
+	hasControl atomic.Bool
 }
 
 func newPublishOutbox(limit int) *publishOutbox {
@@ -39,6 +47,33 @@ func (o *publishOutbox) takeAll(spare []*PublishPacket) []*PublishPacket {
 	o.mu.Lock()
 	queued := o.queue
 	o.queue = spare[:0]
+	o.mu.Unlock()
+	return queued
+}
+
+// pushControl queues an encoded reply behind those already queued and wakes
+// the writer.
+func (o *publishOutbox) pushControl(raw []byte) {
+	o.mu.Lock()
+	o.control = append(o.control, raw...)
+	o.hasControl.Store(true)
+	o.mu.Unlock()
+	select {
+	case o.signal <- struct{}{}:
+	default:
+	}
+}
+
+// takeControl returns the queued replies and keeps spare, emptied, as the next
+// lane. The caller holds the socket, so nothing queued later is written first.
+func (o *publishOutbox) takeControl(spare []byte) []byte {
+	if !o.hasControl.Load() {
+		return spare
+	}
+	o.mu.Lock()
+	queued := o.control
+	o.control = spare[:0]
+	o.hasControl.Store(false)
 	o.mu.Unlock()
 	return queued
 }

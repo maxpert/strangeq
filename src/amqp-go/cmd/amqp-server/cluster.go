@@ -133,6 +133,11 @@ func clusterOptions(cfg *config.AMQPConfig) (cluster.Config, error) {
 			request, _ := clusterqueue.EncodeCommand(clusterqueue.QueueCommand{Kind: clusterqueue.ExpireSessions, Deadline: now.UnixNano()})
 			return request
 		},
+		GatewayDownCommand: func(node, boot uint64, now time.Time) []byte {
+			request, _ := clusterqueue.EncodeCommand(clusterqueue.QueueCommand{Kind: clusterqueue.GatewayDown,
+				Body: clusterqueue.GatewayBody(clusterqueue.Gateway{Node: node, Boot: boot}), NowUnixNS: now.UnixNano()})
+			return request
+		},
 	}
 	return options, nil
 }

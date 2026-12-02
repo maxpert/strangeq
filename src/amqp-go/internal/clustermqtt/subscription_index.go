@@ -1,13 +1,14 @@
 package clustermqtt
 
 import (
+	"cmp"
 	"slices"
 	"sort"
 	"strings"
 )
 
-// subscriptionIndex tracks persistent regular subscriptions and connected
-// shared groups. The derived index is protected by the Machine lock.
+// subscriptionIndex tracks the regular subscriptions of persistent and of
+// connected sessions, and connected shared groups. The derived index is protected by the Machine lock.
 type subscriptionIndex struct {
 	root            subscriptionIndexNode
 	bySession       map[string]map[string]struct{}
@@ -16,13 +17,31 @@ type subscriptionIndex struct {
 
 type subscriptionIndexNode struct {
 	children map[string]*subscriptionIndexNode
-	clients  map[string]byte
+	clients  map[string]indexedSubscription
 	shared   map[string]*sharedSubscriptionGroup
+	filter   []string // the node's filter, capacity one, set with clients
+}
+
+type indexedSubscription struct {
+	qos     byte
+	noLocal bool
+}
+
+// SubscriptionMatch is one of a session's queues that a topic reaches. As in
+// RabbitMQ, QoS 0 filters bind the session's QoS 0 queue and the others its
+// QoS 1 queue (rabbit_mqtt_processor queue_name/2). QoS is the highest granted
+// among the queue's matching filters, NoLocal holds when every one of them has
+// No Local (drop_local/2), and Filters lists them (the binding_keys
+// annotation). Filters is shared with the index and must not be written.
+type SubscriptionMatch struct {
+	QoS     byte
+	NoLocal bool
+	Filters []string
 }
 
 type subscriptionMatch struct {
 	clientID string
-	qos      byte
+	SubscriptionMatch
 }
 
 type sharedSubscriptionMember struct {
@@ -134,12 +153,12 @@ func (idx *subscriptionIndex) updateFilter(clientID string, session *SessionReco
 		}
 		return
 	}
-	if session.SessionExpiryNS != 0 && validRegularTopicFilter(rawFilter) {
+	if (session.SessionExpiryNS != 0 || session.Connected) && validRegularTopicFilter(rawFilter) {
 		if idx.bySession[clientID] == nil {
 			idx.bySession[clientID] = make(map[string]struct{})
 		}
 		idx.bySession[clientID][rawFilter] = struct{}{}
-		idx.subscribe(clientID, rawFilter, sub.QoS)
+		idx.subscribe(clientID, rawFilter, indexedSubscription{qos: sub.QoS, noLocal: sub.NoLocal})
 	}
 	if filter, valid := parseSharedTopicFilter(rawFilter); valid && session.Connected {
 		if idx.sharedBySession[clientID] == nil {
@@ -150,7 +169,7 @@ func (idx *subscriptionIndex) updateFilter(clientID string, session *SessionReco
 	}
 }
 
-func (idx *subscriptionIndex) subscribe(clientID, filter string, qos byte) {
+func (idx *subscriptionIndex) subscribe(clientID, filter string, sub indexedSubscription) {
 	node := &idx.root
 	for _, level := range strings.Split(filter, "/") {
 		if node.children == nil {
@@ -164,9 +183,10 @@ func (idx *subscriptionIndex) subscribe(clientID, filter string, qos byte) {
 		node = next
 	}
 	if node.clients == nil {
-		node.clients = make(map[string]byte)
+		node.clients = make(map[string]indexedSubscription)
+		node.filter = []string{filter}[:1:1]
 	}
-	node.clients[clientID] = qos
+	node.clients[clientID] = sub
 }
 
 func (idx *subscriptionIndex) unsubscribe(clientID, filter string) {
@@ -262,37 +282,50 @@ func (idx *subscriptionIndex) unsubscribeShared(clientID, rawFilter, filter stri
 	}
 }
 
-func (idx *subscriptionIndex) match(topic string) []subscriptionMatch {
+// match appends to matches, which the caller passes empty, one entry per
+// session queue the topic reaches, ordered by client and then QoS 0 queue
+// first, and returns it. The caller's scratch keeps a match off the heap.
+func (idx *subscriptionIndex) match(topic string, matches []subscriptionMatch) []subscriptionMatch {
 	if len(idx.bySession) == 0 || !validTopicName(topic) {
-		return nil
+		return matches
 	}
-	levels := strings.Split(topic, "/")
-	matched := make(map[string]byte)
-	idx.matchNode(&idx.root, levels, 0, topic[0] == '$', matched)
-	if len(matched) == 0 {
-		return nil
+	var levelBuf [16]string
+	levels := levelBuf[:0]
+	for level := range strings.SplitSeq(topic, "/") {
+		levels = append(levels, level)
 	}
-	clientIDs := make([]string, 0, len(matched))
-	for clientID := range matched {
-		clientIDs = append(clientIDs, clientID)
-	}
-	slices.Sort(clientIDs)
-	out := make([]subscriptionMatch, 0, len(clientIDs))
-	for _, clientID := range clientIDs {
-		out = append(out, subscriptionMatch{clientID: clientID, qos: matched[clientID]})
+	matches = idx.matchNode(&idx.root, levels, 0, topic[0] == '$', matches)
+	// One entry per session queue: a client's QoS 0 filters and its QoS 1 or
+	// 2 filters are two queues (rabbit_mqtt_processor queue_type/3).
+	slices.SortFunc(matches, func(a, b subscriptionMatch) int {
+		return cmp.Or(cmp.Compare(a.clientID, b.clientID), cmp.Compare(min(a.QoS, 1), min(b.QoS, 1)))
+	})
+	out := matches[:0]
+	for _, m := range matches {
+		if n := len(out) - 1; n >= 0 && out[n].clientID == m.clientID && min(out[n].QoS, 1) == min(m.QoS, 1) {
+			prev := &out[n]
+			prev.QoS = max(prev.QoS, m.QoS)
+			prev.NoLocal = prev.NoLocal && m.NoLocal
+			// node.filter has capacity one, so the append copies it.
+			prev.Filters = append(prev.Filters, m.Filters...)
+			continue
+		}
+		out = append(out, m)
 	}
 	return out
 }
 
-func collectIndexedClients(node *subscriptionIndexNode, matched map[string]byte) {
+func collectIndexedClients(node *subscriptionIndexNode, matches []subscriptionMatch) []subscriptionMatch {
 	if node == nil {
-		return
+		return matches
 	}
-	for clientID, qos := range node.clients {
-		if previous, ok := matched[clientID]; !ok || qos > previous {
-			matched[clientID] = qos
-		}
+	for clientID, sub := range node.clients {
+		matches = append(matches, subscriptionMatch{
+			clientID:          clientID,
+			SubscriptionMatch: SubscriptionMatch{QoS: sub.qos, NoLocal: sub.noLocal, Filters: node.filter},
+		})
 	}
+	return matches
 }
 
 func collectIndexedShared(node *subscriptionIndexNode, groups *[]*sharedSubscriptionGroup) {
@@ -309,23 +342,23 @@ func (idx *subscriptionIndex) matchNode(
 	levels []string,
 	depth int,
 	dollarTopic bool,
-	matched map[string]byte,
-) {
+	matches []subscriptionMatch,
+) []subscriptionMatch {
 	if node == nil {
-		return
+		return matches
 	}
 	if depth == len(levels) {
-		collectIndexedClients(node, matched)
+		matches = collectIndexedClients(node, matches)
 		if depth != 0 || !dollarTopic {
-			collectIndexedClients(node.children["#"], matched)
+			matches = collectIndexedClients(node.children["#"], matches)
 		}
-		return
+		return matches
 	}
 	if depth != 0 || !dollarTopic {
-		collectIndexedClients(node.children["#"], matched)
-		idx.matchNode(node.children["+"], levels, depth+1, dollarTopic, matched)
+		matches = collectIndexedClients(node.children["#"], matches)
+		matches = idx.matchNode(node.children["+"], levels, depth+1, dollarTopic, matches)
 	}
-	idx.matchNode(node.children[levels[depth]], levels, depth+1, dollarTopic, matched)
+	return idx.matchNode(node.children[levels[depth]], levels, depth+1, dollarTopic, matches)
 }
 
 func (idx *subscriptionIndex) matchShared(topic string, nextSequence func() uint64) []SharedSubscriptionMatch {

@@ -99,6 +99,7 @@ func io8Fixtures(t *testing.T) []io8Fixture {
 		with(QueueCommand{Kind: OpenQueueSession}, func(c *QueueCommand) { c.Prefetch, c.Consumer, c.AutoAssign = 10, true, true }),
 		with(QueueCommand{Kind: RenewQueueSession}, func(c *QueueCommand) { c.Deadline = 1_764_000_000_000_000_000 }),
 		with(QueueCommand{Kind: ReleaseQueueSession}, func(*QueueCommand) {}),
+		with(QueueCommand{Kind: ReleaseQueueSession}, func(c *QueueCommand) { c.Attempt, c.NowUnixNS = 9, 99 }),
 		{Kind: ExpireSessions, Deadline: 1_764_000_000_000_000_000},
 		{Kind: PublishMessage, Queue: queueName, Incarnation: 3, Body: []byte("hello")},
 		{Kind: PublishMessage, Queue: queueName, Body: []byte("hello"), CommandDedup: &CommandDedup{Publisher: tag}},

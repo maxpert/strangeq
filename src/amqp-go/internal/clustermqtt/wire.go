@@ -156,6 +156,11 @@ type expireWire struct {
 	NowUnixNS int64 `msg:"n"`
 }
 
+type setEphemeralWire struct {
+	NodeID uint64 `msg:"n"`
+	Active bool   `msg:"a,omitempty"`
+}
+
 type commandWire struct {
 	Op                  uint8                   `msg:"op"`
 	ClaimSession        *claimSessionWire       `msg:"cs,omitempty"`
@@ -169,6 +174,7 @@ type commandWire struct {
 	ReleaseQoS2Outgoing *qos2OutgoingCmdWire    `msg:"lo,omitempty"`
 	SetRetained         *setRetainedWire        `msg:"sr,omitempty"`
 	Expire              *expireWire             `msg:"ex,omitempty"`
+	SetEphemeral        *setEphemeralWire       `msg:"ep,omitempty"`
 }
 
 type replyWire struct {
@@ -201,4 +207,6 @@ type snapshotWire struct {
 	Epoch    uint64       `msg:"e"`
 	Sessions sessionList  `msg:"s,omitempty"`
 	Retained retainedList `msg:"r,omitempty"`
+	// Ephemeral lists the nodes flagged by OpSetEphemeral (snapshot version 2).
+	Ephemeral nodeIDList `msg:"en,omitempty"`
 }

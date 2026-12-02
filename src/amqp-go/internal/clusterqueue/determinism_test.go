@@ -3,6 +3,7 @@ package clusterqueue
 import (
 	"fmt"
 	"io"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"testing"
@@ -21,6 +22,17 @@ type replicaPair struct {
 	cycles  int
 	// fresh builds the machine a cycle sometimes restores into.
 	fresh func() Machine
+}
+
+// detGateways are the gateway processes the determinism generators open
+// sessions from; the zero one sends no body and names none.
+var detGateways = []Gateway{{}, {Node: 1, Boot: 11}, {Node: 1, Boot: 12}, {Node: 2, Boot: 11}}
+
+func openBody(g Gateway) []byte {
+	if g == (Gateway{}) {
+		return nil
+	}
+	return GatewayBody(g)
 }
 
 func newReplicaPair(t *testing.T, seed uint64) *replicaPair {
@@ -68,6 +80,7 @@ func (p *replicaPair) compare(step int, compareState bool) {
 	require.Equal(p.t, a.messages, b.messages, "step %d", step)
 	require.Equal(p.t, a.bodies, b.bodies, "step %d", step)
 	require.Equal(p.t, a.sessions, b.sessions, "step %d", step)
+	require.True(p.t, maps.Equal(a.gateways, b.gateways), "gateway index differs at step %d", step)
 	if !compareState {
 		return
 	}
@@ -107,7 +120,8 @@ func (p *replicaPair) step(i int, names []string) {
 		if len(sessions) < 4 {
 			p.apply("open", i, QueueCommand{Kind: OpenQueueSession, Queue: name, Incarnation: q.ID, Session: q.LastSession + 1,
 				Owner: fmt.Sprintf("c%d", q.LastSession+1), Prefetch: uint32(1 + p.rng.IntN(6)), Consumer: true,
-				AutoAssign: p.rng.IntN(3) == 0, Deadline: 100 + int64(p.rng.IntN(50))})
+				AutoAssign: p.rng.IntN(3) == 0, Deadline: 100 + int64(p.rng.IntN(50)),
+				Body: openBody(detGateways[p.rng.IntN(len(detGateways))])})
 			return
 		}
 	}
@@ -134,9 +148,16 @@ func (p *replicaPair) step(i int, names []string) {
 		p.apply("settle", i, next)
 	case op == 17:
 		next.Kind = ReleaseQueueSession
+		if len(attempts) > 0 {
+			// A delivered cursor among the flights: some return flagged, some not.
+			next.Attempt = attempts[p.rng.IntN(len(attempts))]
+		}
 		p.apply("release", i, next)
-	case op == 18:
+	case op == 18 && p.rng.IntN(2) == 0:
 		p.apply("expire", i, QueueCommand{Kind: ExpireSessions, Deadline: 100 + int64(p.rng.IntN(60))})
+	case op == 18:
+		p.apply("gateway down", i, QueueCommand{Kind: GatewayDown, NowUnixNS: 100 + int64(p.rng.IntN(60)),
+			Body: GatewayBody(detGateways[1+p.rng.IntN(len(detGateways)-1)])})
 	case op == 19 && sess.Consumer && p.rng.IntN(2) == 0:
 		// basic.cancel: the channel keeps a random subset of the flights.
 		var kept []AttemptID
@@ -150,7 +171,7 @@ func (p *replicaPair) step(i int, names []string) {
 		var target SessionID
 		var targetOwner string
 		for _, other := range sessions {
-			if t := q.Sessions[other]; other != id && !t.Consumer {
+			if t := q.Sessions[other]; other != id && !t.Consumer && t.Gateway == sess.Gateway {
 				target, targetOwner = other, t.Owner
 				break
 			}

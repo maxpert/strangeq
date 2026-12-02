@@ -9,7 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func BenchmarkMatchOfflineWithUnrelatedSessions(b *testing.B) {
+func BenchmarkMatchRemoteWithUnrelatedSessions(b *testing.B) {
 	for _, count := range []int{100, 10_000} {
 		b.Run(fmt.Sprintf("sessions=%d", count), func(b *testing.B) {
 			ctx := context.Background()
@@ -31,16 +31,16 @@ func BenchmarkMatchOfflineWithUnrelatedSessions(b *testing.B) {
 				_, err = store.Disconnect(ctx, DisconnectRequest{ClientID: clientID, Epoch: claim.Epoch, NowUnixNS: 3})
 				require.NoError(b, err)
 			}
-			require.Len(b, store.MatchOffline("devices/client-0/data", 4, nil), 1)
+			require.Len(b, store.MatchRemote("devices/client-0/data", 1, 4, nil, "").Durable, 1)
 			b.ReportAllocs()
 			for b.Loop() {
-				store.MatchOffline("devices/client-0/data", 4, nil)
+				store.MatchRemote("devices/client-0/data", 1, 4, nil, "")
 			}
 		})
 	}
 }
 
-func TestMatchOfflineIndexedLifecycleAndTopicSemantics(t *testing.T) {
+func TestMatchRemoteIndexedLifecycleAndTopicSemantics(t *testing.T) {
 	ctx := context.Background()
 	machine := clustermqtt.NewMachine(nil)
 	store := newTestClusterStore(t, 7, machine, nil)
@@ -74,35 +74,51 @@ func TestMatchOfflineIndexedLifecycleAndTopicSemantics(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, fenced)
 
-	// A connected session is offline only when its recorded owner is known to
-	// be unavailable. Overlapping regular subscriptions collapse to max QoS.
-	require.Empty(t, store.MatchOffline("sensors/one/temp", 3, nil))
-	require.Empty(t, store.MatchOffline("sensors/one/temp", 3, map[uint64]bool{7: true}))
-	require.Equal(t, []OfflineTarget{{
-		ClientID: "indexed", QueueGeneration: claim.QueueGeneration, QoS: 2,
-	}}, store.MatchOffline("sensors/one/temp", 3, map[uint64]bool{}))
+	// A session connected to this node is routed by the local trie. Connected
+	// elsewhere, its effective QoS 1 delivery is enqueued by the origin and any
+	// other is forwarded to its node.
+	require.Equal(t, RemoteRoute{}, store.MatchRemote("sensors/one/temp", 2, 3, nil, ""))
+	elsewhere := newTestClusterStore(t, 8, machine, nil)
+	require.Equal(t, RemoteRoute{Nodes: []uint64{7}}, elsewhere.MatchRemote("sensors/one/temp", 2, 3, nil, ""))
+	require.Equal(t, RemoteRoute{Nodes: []uint64{7}}, elsewhere.MatchRemote("sensors/one/temp", 0, 3, nil, ""))
+	require.Equal(t, RemoteRoute{Durable: []OfflineTarget{{
+		ClientID: "indexed", QueueGeneration: claim.QueueGeneration, QoS: 1,
+		Filters: []string{"#", "sensors/#", "sensors/+/temp"},
+	}}}, elsewhere.MatchRemote("sensors/one/temp", 1, 3, nil, ""))
 
 	// A root wildcard cannot match a $ topic; the explicit $SYS filter can.
-	require.Equal(t, []OfflineTarget{{
-		ClientID: "indexed", QueueGeneration: claim.QueueGeneration, QoS: 1,
-	}}, store.MatchOffline("$SYS/status", 3, map[uint64]bool{}))
+	require.Equal(t, RemoteRoute{Durable: []OfflineTarget{{
+		ClientID: "indexed", QueueGeneration: claim.QueueGeneration, QoS: 1, Filters: []string{"$SYS/#"},
+	}}}, elsewhere.MatchRemote("$SYS/status", 2, 3, nil, ""))
 
 	fenced, err = store.Disconnect(ctx, DisconnectRequest{
 		ClientID: "indexed", Epoch: claim.Epoch, NowUnixNS: 100,
 	})
 	require.NoError(t, err)
 	require.False(t, fenced)
-	require.Len(t, store.MatchOffline("sensors/one/temp", 105, nil), 1)
+	// Disconnected, overlapping regular subscriptions collapse to max QoS.
+	require.Equal(t, []OfflineTarget{{
+		ClientID: "indexed", QueueGeneration: claim.QueueGeneration, QoS: 2,
+		Filters: []string{"#", "sensors/#", "sensors/+/temp"},
+	}}, store.MatchRemote("sensors/one/temp", 2, 105, nil, "").Durable)
+	// A persistent session's queue keeps QoS 0 too: RabbitMQ binds it to a
+	// classic queue when the session expiry is not 0 (rabbit_mqtt_processor
+	// queue_type/3, https://www.rabbitmq.com/docs/mqtt) and
+	// delivers it on reconnect.
+	require.Equal(t, []OfflineTarget{{
+		ClientID: "indexed", QueueGeneration: claim.QueueGeneration, QoS: 0,
+		Filters: []string{"#", "sensors/#", "sensors/+/temp"},
+	}}, store.MatchRemote("sensors/one/temp", 0, 105, nil, "").Durable)
 
 	// Subscription mutations update the derived index immediately.
 	fenced, err = store.RemoveSubscription(ctx, "indexed", claim.Epoch, "sensors/+/temp", 106)
 	require.NoError(t, err)
 	require.False(t, fenced)
-	require.Equal(t, byte(2), store.MatchOffline("sensors/one/temp", 106, nil)[0].QoS, "root # still grants QoS 2")
+	require.Equal(t, byte(2), store.MatchRemote("sensors/one/temp", 2, 106, nil, "").Durable[0].QoS, "root # still grants QoS 2")
 	fenced, err = store.RemoveSubscription(ctx, "indexed", claim.Epoch, "#", 107)
 	require.NoError(t, err)
 	require.False(t, fenced)
-	require.Equal(t, byte(1), store.MatchOffline("sensors/one/temp", 107, nil)[0].QoS)
+	require.Equal(t, byte(1), store.MatchRemote("sensors/one/temp", 2, 107, nil, "").Durable[0].QoS)
 
 	// The index is derived from restored session state, not serialized state.
 	snapshot, err := machine.Snapshot()
@@ -111,11 +127,11 @@ func TestMatchOfflineIndexedLifecycleAndTopicSemantics(t *testing.T) {
 	require.NoError(t, replica.Restore(snapshot))
 	replicaStore := newTestClusterStore(t, 9, replica, nil)
 	require.Equal(t, []OfflineTarget{{
-		ClientID: "indexed", QueueGeneration: claim.QueueGeneration, QoS: 1,
-	}}, replicaStore.MatchOffline("sensors/one/temp", 107, nil))
+		ClientID: "indexed", QueueGeneration: claim.QueueGeneration, QoS: 1, Filters: []string{"sensors/#"},
+	}}, replicaStore.MatchRemote("sensors/one/temp", 2, 107, nil, "").Durable)
 
 	// Expired sessions do not qualify even before a replicated expiry sweep.
-	require.Empty(t, replicaStore.MatchOffline("sensors/one/temp", 110, nil))
+	require.Equal(t, RemoteRoute{}, replicaStore.MatchRemote("sensors/one/temp", 2, 110, nil, ""))
 
 	// A clean claim replaces the old subscription set and removes its entries.
 	replacement, err := replicaStore.ClaimSession(ctx, ClaimSessionRequest{
@@ -123,5 +139,6 @@ func TestMatchOfflineIndexedLifecycleAndTopicSemantics(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NotEqual(t, claim.QueueGeneration, replacement.QueueGeneration)
-	require.Empty(t, replicaStore.MatchOffline("sensors/one/temp", 112, map[uint64]bool{}))
+	require.Equal(t, RemoteRoute{}, replicaStore.MatchRemote("sensors/one/temp", 2, 112, nil, ""))
+	require.Equal(t, RemoteRoute{}, store.MatchRemote("sensors/one/temp", 2, 112, nil, ""))
 }

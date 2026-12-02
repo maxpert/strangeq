@@ -117,6 +117,12 @@ func (b *ClusterBroker) ConsumerClaimCommands() uint64 { return b.consumerClaims
 // PushPages counts the assignment pages the gateway took from the leader.
 func (b *ClusterBroker) PushPages() uint64 { return b.pushPages.Load() }
 
+// clusterGateway names the gateway process a session belongs to, so the
+// queue can release it when that process is proven dead.
+type clusterGateway interface {
+	Gateway() (node, boot uint64)
+}
+
 // A runtime that applies the AckAndClaim command in every storage mode lets a
 // session's dispatcher piggyback its queued acknowledgements on the next claim.
 type clusterAckClaimCommand interface {
@@ -251,6 +257,9 @@ func (b *ClusterBroker) submitReplayTracked(ctx context.Context, key string, dat
 			return reply, uncertain, nil
 		}
 		uncertain = uncertain || errors.Is(err, cluster.ErrUncertain)
+		if errors.Is(err, cluster.ErrClosed) {
+			return nil, uncertain, err
+		}
 		timer := time.NewTimer(delay)
 		select {
 		case <-timer.C:

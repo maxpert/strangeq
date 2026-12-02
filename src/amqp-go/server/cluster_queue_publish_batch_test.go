@@ -75,7 +75,7 @@ func TestClusterQueuePublishResultsReleasePrefixBeforeCapacityRetry(t *testing.T
 	go b.PublishMessageBatchResults("jobs", []*protocol.Message{
 		{Body: []byte("first"), Mandatory: true},
 		{Body: []byte("second"), Mandatory: true},
-	}, func(index int, err error) { done <- result{index, err, b.capacity.hinted.Load() != 0} })
+	}, func(index int, err error) { done <- result{index, err, b.capacity.hinted.Load() != 0} }, nil)
 	select {
 	case <-submitter.singleStarted:
 	case <-time.After(5 * time.Second):

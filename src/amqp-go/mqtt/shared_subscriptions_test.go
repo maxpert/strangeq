@@ -30,8 +30,10 @@ func TestServer_SharedAndRegularSubscriptionsDeliverIndependently(t *testing.T) 
 	pub.send(&mqtt.PublishPacket{Topic: "jobs/one", Payload: []byte("task"), QoS: 1, PacketID: 1})
 	require.IsType(t, &mqtt.PubAckPacket{}, pub.mustRecv(time.Second))
 
+	// The regular filters give one delivery per QoS queue, as in RabbitMQ
+	// (queue_name/2); each shared group gives one more.
 	var receivedQoS []byte
-	for range 3 {
+	for range 4 {
 		publish := sub.mustRecv(time.Second).(*mqtt.PublishPacket)
 		require.Equal(t, []byte("task"), publish.Payload)
 		receivedQoS = append(receivedQoS, publish.QoS)
@@ -39,9 +41,9 @@ func TestServer_SharedAndRegularSubscriptionsDeliverIndependently(t *testing.T) 
 			sub.send(&mqtt.PubAckPacket{PacketID: publish.PacketID})
 		}
 	}
-	require.ElementsMatch(t, []byte{0, 1, 1}, receivedQoS)
+	require.ElementsMatch(t, []byte{0, 0, 1, 1}, receivedQoS)
 	_, err := sub.recv(100 * time.Millisecond)
-	require.Error(t, err, "only the overlapping regular filters should be merged")
+	require.Error(t, err, "regular filters of one QoS queue merge")
 }
 
 func TestServer_SharedSubscriptionRejectsNoLocal(t *testing.T) {

@@ -24,26 +24,27 @@ type offlineMessageWire struct {
 	Properties      *offlineProperties     `msg:"m,omitempty"`
 	UserProperties  *offlineUserProperties `msg:"u,omitempty"`
 	ExpiresAtUnixNS int64                  `msg:"e,omitempty"`
+	Filters         *offlineFilters        `msg:"b,omitempty"`
 }
 
 // Keep the layout convertible to Properties so additions are checked at compile time.
 type offlineProperties struct {
-	PayloadFormatIndicator *byte   `msg:"f,omitempty"`
-	MessageExpiryInterval  *uint32 `msg:"e,omitempty"`
-	ContentType            string  `msg:"c,omitempty"`
-	ResponseTopic          string  `msg:"r,omitempty"`
-	CorrelationData        []byte  `msg:"d,omitempty"`
-	SubscriptionIdentifier *uint32 `msg:"s,omitempty"`
-	SessionExpiryInterval  *uint32 `msg:"x,omitempty"`
-	AssignedClientID       string  `msg:"a,omitempty"`
-	ServerKeepAlive        *uint16 `msg:"k,omitempty"`
-	WillDelayInterval      *uint32 `msg:"w,omitempty"`
-	ReasonString           string  `msg:"q,omitempty"`
-	ReceiveMaximum         *uint16 `msg:"m,omitempty"`
-	TopicAliasMaximum      *uint16 `msg:"h,omitempty"`
-	TopicAlias             *uint16 `msg:"t,omitempty"`
-	MaximumQoS             *byte   `msg:"o,omitempty"`
-	RetainAvailable        *byte   `msg:"v,omitempty"`
+	PayloadFormatIndicator  *byte    `msg:"f,omitempty"`
+	MessageExpiryInterval   *uint32  `msg:"e,omitempty"`
+	ContentType             string   `msg:"c,omitempty"`
+	ResponseTopic           string   `msg:"r,omitempty"`
+	CorrelationData         []byte   `msg:"d,omitempty"`
+	SubscriptionIdentifiers []uint32 `msg:"s,omitempty"`
+	SessionExpiryInterval   *uint32  `msg:"x,omitempty"`
+	AssignedClientID        string   `msg:"a,omitempty"`
+	ServerKeepAlive         *uint16  `msg:"k,omitempty"`
+	WillDelayInterval       *uint32  `msg:"w,omitempty"`
+	ReasonString            string   `msg:"q,omitempty"`
+	ReceiveMaximum          *uint16  `msg:"m,omitempty"`
+	TopicAliasMaximum       *uint16  `msg:"h,omitempty"`
+	TopicAlias              *uint16  `msg:"t,omitempty"`
+	MaximumQoS              *byte    `msg:"o,omitempty"`
+	RetainAvailable         *byte    `msg:"v,omitempty"`
 	// The outer record decodes this list with an allocation bound.
 	UserProperties       []UserProperty `msg:"-"`
 	MaximumPacketSize    *uint32        `msg:"p,omitempty"`
@@ -64,7 +65,24 @@ type UserProperty struct {
 	Value string `msg:"v"`
 }
 
-//msgp:ignore offlineUserProperties
+//msgp:ignore offlineUserProperties offlineFilters
+
+// offlineFilters are the subscriber's filters that matched a routed message.
+type offlineFilters []string
+
+func (f *offlineFilters) UnmarshalMsg(b []byte) ([]byte, error) {
+	items, rest, err := wirebound.ReadStrings(b, MaxRemainingLength)
+	*f = items
+	return rest, err
+}
+
+func (f offlineFilters) MarshalMsg(b []byte) ([]byte, error) {
+	return wirebound.AppendStrings(b, f), nil
+}
+
+func (f offlineFilters) Msgsize() int {
+	return wirebound.StringsSize(f)
+}
 
 func (p *offlineUserProperties) UnmarshalMsg(b []byte) ([]byte, error) {
 	items, rest, err := wirebound.ReadSlice[UserProperty](b, maxOfflineUserProperties)
@@ -91,6 +109,10 @@ func marshalOfflineMessage(msg *OfflineMessage) ([]byte, error) {
 	if len(msg.Properties.UserProperties) != 0 {
 		items := offlineUserProperties(msg.Properties.UserProperties)
 		wire.UserProperties = &items
+	}
+	if len(msg.Filters) != 0 {
+		filters := offlineFilters(msg.Filters)
+		wire.Filters = &filters
 	}
 	return wire.MarshalMsg(nil)
 }
@@ -123,6 +145,9 @@ func unmarshalOfflineMessage(contentType string, body []byte) (OfflineMessage, e
 	}
 	if wire.UserProperties != nil {
 		msg.Properties.UserProperties = *wire.UserProperties
+	}
+	if wire.Filters != nil {
+		msg.Filters = *wire.Filters
 	}
 	return msg, nil
 }

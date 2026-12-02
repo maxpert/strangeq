@@ -1,6 +1,7 @@
 package clusterqueue
 
 import (
+	"encoding/hex"
 	"fmt"
 	"math/rand/v2"
 	"slices"
@@ -183,7 +184,77 @@ func TestReturnedMessagesAreNotRedelivered(t *testing.T) {
 	for _, message := range m.state.Queues[queueName].Ready {
 		require.False(t, message.Redelivered, "message %d never reached the channel", message.ID)
 	}
-	require.NoError(t, apply(t, m, QueueCommand{Kind: ReleaseQueueSession, Queue: queueName, Incarnation: id, Session: 1, Owner: "c1"}).Err())
+	require.NoError(t, apply(t, m, QueueCommand{Kind: ReleaseQueueSession, Queue: queueName, Incarnation: id, Session: 1, Owner: "c1",
+		Attempt: 4}).Err())
 	require.Equal(t, idRange(1, 6), readyIDs(m))
 	require.True(t, m.state.Queues[queueName].Ready[0].Redelivered, "the kept delivery reached the channel")
 }
+
+// A release names the newest attempt its gateway handed to the client. The
+// flights past it never reached the client: they go back in place without
+// the redelivered flag, exactly as a cancel returns the flights its channel
+// never received. The flights at or before it come back redelivered, and a
+// release whose gateway is gone (a lease expiry) flags every flight.
+func TestReleaseFlagsOnlyWhatTheClientReceived(t *testing.T) {
+	setup := func(t *testing.T) (*Machine, QueueID) {
+		m, id := stopFixture(t, QueueSpec{}, QueueCommand{Prefetch: 4})
+		for range 6 {
+			require.NoError(t, apply(t, m, QueueCommand{Kind: PublishMessage, Queue: queueName, Body: []byte("m")}).Err())
+		}
+		for seq := uint64(1); seq <= 4; seq++ {
+			require.NoError(t, apply(t, m, QueueCommand{Kind: ClaimMessage, Queue: queueName, Incarnation: id, Session: 1, Owner: "c1", Sequence: seq}).Err())
+		}
+		return m, id
+	}
+	flags := func(m *Machine) []bool {
+		var out []bool
+		for _, message := range m.state.Queues[queueName].Ready {
+			out = append(out, message.Redelivered)
+		}
+		return out
+	}
+	release := func(id QueueID, delivered AttemptID) QueueCommand {
+		return QueueCommand{Kind: ReleaseQueueSession, Queue: queueName, Incarnation: id, Session: 1, Owner: "c1", Attempt: delivered}
+	}
+
+	m, id := setup(t)
+	restored := &Machine{}
+	require.NoError(t, restored.Restore(mustSnapshot(t, m)))
+	require.NoError(t, apply(t, m, release(id, 2)).Err())
+	require.Equal(t, idRange(1, 6), readyIDs(m), "in place, in order")
+	require.Equal(t, []bool{true, true, false, false, false, false}, flags(m), "attempts 3 and 4 never reached the client")
+	after := mustSnapshot(t, m)
+	require.NoError(t, apply(t, m, release(id, 2)).Err())
+	require.Equal(t, after, mustSnapshot(t, m), "a retried release changes nothing")
+	require.NoError(t, apply(t, restored, release(id, 2)).Err())
+	require.Equal(t, after, mustSnapshot(t, restored), "a restored replica applies the release the same way")
+
+	stopped, id := setup(t)
+	require.NoError(t, apply(t, stopped, stopCommand(id, 1, "c1", 5, 1, 2)).Err())
+	require.NoError(t, apply(t, stopped, release(id, 2)).Err())
+	require.Equal(t, flags(m), flags(stopped), "a release returns what a cancel then close returns")
+
+	none, id := setup(t)
+	require.NoError(t, apply(t, none, release(id, 0)).Err())
+	require.Equal(t, []bool{false, false, false, false, false, false}, flags(none), "nothing was handed over")
+
+	expired, _ := setup(t)
+	require.EqualValues(t, 1, apply(t, expired, QueueCommand{Kind: ExpireSessions, Deadline: 1 << 62}).Count)
+	require.Equal(t, []bool{true, true, true, true, false, false}, flags(expired), "an expired session's flights may all have been seen")
+}
+
+// The release's delivered cursor rides in Attempt.
+func TestReleaseQueueSessionCodec(t *testing.T) {
+	command := QueueCommand{Kind: ReleaseQueueSession, Queue: queueName, Incarnation: 7, Session: 2, Owner: "o", Attempt: 9, NowUnixNS: 5}
+	wire, err := EncodeCommand(command)
+	require.NoError(t, err)
+	require.Equal(t, byte(7), wire[1], "kind 7")
+	require.Equal(t, releaseCursorGolden, hex.EncodeToString(wire), "the encoding is stable")
+	decoded, err := DecodeCommand(wire)
+	require.NoError(t, err)
+	require.Equal(t, AttemptID(9), decoded.Attempt)
+}
+
+// releaseCursorGolden is kind 7 for queue "/integration", incarnation 7,
+// session 2, owner "o", delivered cursor 9, now 5.
+const releaseCursorGolden = "050700000000200000000086a171ac2f696e746567726174696f6ea16907a17302a16fa16fa16109a15705"
