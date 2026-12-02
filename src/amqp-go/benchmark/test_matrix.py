@@ -584,3 +584,99 @@ class MultiProcessTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def dseg(side, seq, disk, rate, valid=True):
+    r = seg(side, 1, seq, {"e2e_rate": rate}, valid=valid)
+    r["disk_mbps"] = disk
+    return r
+
+
+IOSTAT = """              disk0 
+    KB/t  tps  MB/s 
+   15.99 1516 23.68 
+  175.58 7327 1256.34 
+  173.18 2900 490.52 
+"""
+
+
+class DiskTest(unittest.TestCase):
+    def test_parse_iostat_drops_the_since_boot_line(self):
+        self.assertEqual(mx.parse_iostat(IOSTAT), [1256.34, 490.52])
+        self.assertEqual(mx.parse_iostat("garbage"), [])
+
+    def test_segment_bytes(self):
+        c64, c1k = cell("single-amqp-1p1c-64k"), cell("single-amqp-1p1c-1k")
+        self.assertEqual(mx.segment_bytes(c64, js(confirmed=100)), 100 * 65536)
+        self.assertEqual(mx.segment_bytes(c64, {"total": {"confirmed": 7}, "window": {"confirmed": 1}}), 7 * 65536)
+        self.assertEqual(mx.segment_bytes(c1k, None), 0)
+        bl = next(c for c in mx.build_cells() if c.kind == "backlog")
+        self.assertEqual(mx.segment_bytes(bl, {"backlog": {"n": 10}}), 10 * bl.size)
+
+    def test_cooldown_scales_with_bytes(self):
+        gib = 2 ** 30
+        self.assertAlmostEqual(mx.cooldown_s(4 * gib), 6.0)  # the evidenced safe gap for ~4 GB
+        self.assertAlmostEqual(mx.cooldown_s(8 * gib), 12.0)
+        self.assertEqual(mx.cooldown_s(gib // 4), 0.0)  # small segments need none
+        self.assertEqual(mx.cooldown_s(4 * gib, 0), 0.0)  # override: 0 disables
+        self.assertAlmostEqual(mx.cooldown_s(4 * gib, 3.0), 12.0)
+        self.assertEqual(mx.cooldown_s(1000 * gib), mx.COOL_CAP_S)
+
+    def test_cooldown_flag(self):
+        p = mx.argparse.ArgumentParser()
+        with self.assertRaises(SystemExit):
+            mx.main(["screen"])  # --out is required: parser built
+        src = Path(mx.__file__).read_text()
+        self.assertIn('"--cooldown-s-per-gib", type=float, default=COOL_S_PER_GIB', src)
+
+    def test_disk_throttle_flag(self):
+        c = cell("single-amqp-1p1c-64k")
+        rows = [dseg("a", 1, 1200, 20000), dseg("b", 2, 1150, 19500), dseg("b", 3, 700, 13000), dseg("a", 4, 1100, 19000)]
+        self.assertEqual(mx.disk_throttled(c, rows), {3})
+        # a side compares with its own first segment: a broker the host's iostat barely sees is not flagged
+        quiet = [dseg("a", 1, 800, 12500), dseg("b", 2, 0.5, 13000), dseg("b", 3, 0.4, 9000), dseg("a", 4, 840, 12800)]
+        self.assertEqual(mx.disk_throttled(c, quiet), set())
+
+    def test_disk_throttle_needs_both_drops(self):
+        c = cell("single-amqp-1p1c-64k")
+        self.assertEqual(mx.disk_throttled(c, [dseg("a", 1, 1200, 20000), dseg("a", 2, 700, 19500)]), set())
+        self.assertEqual(mx.disk_throttled(c, [dseg("a", 1, 1200, 20000), dseg("a", 2, 1150, 13000)]), set())
+
+    def test_disk_throttle_ignores_light_cells_and_missing_samples(self):
+        c = cell("single-amqp-1p1c-1k")
+        self.assertEqual(mx.disk_throttled(c, [dseg("a", 1, 40, 20000), dseg("b", 2, 10, 5000)]), set())
+        self.assertEqual(mx.disk_throttled(c, [dseg("a", 1, None, 20000), dseg("b", 2, None, 5000)]), set())
+        self.assertEqual(mx.disk_throttled(c, [dseg("a", 1, 1200, 20000)]), set())
+        self.assertEqual(mx.disk_throttled(c, [dseg("a", 1, 1200, 20000), dseg("a", 2, 100, 5000, valid=False)]), set())
+
+    def blocks(self, a, b, disks):
+        rows = []
+        for blk in range(1, 5):
+            for side, v, d, i in (("a", a, disks[0], 0), ("b", b, disks[1], 1)):
+                r = seg(side, blk, blk * 2 + i, {"e2e_rate": v + blk})
+                r["disk_mbps"] = d
+                rows.append(r)
+            rows.append({"row": "block", "cell": "c", "block": blk, "attempt": 1, "ok": True})
+        return rows
+
+    def test_flagged_loss_is_unresolved_unflagged_stays_loss(self):
+        c = cell("single-amqp-1p1c-64k")
+        rows = self.blocks(10000, 20000, (1100, 1100))
+        self.assertEqual(mx.cell_verdicts(c, rows, "98.33", None, True, "paired")["e2e_rate"]["verdict"], "LOSS")
+        rows = self.blocks(10000, 20000, (400, 1100))  # side a: disk and rate fell after its first segment
+        rows[0]["disk_mbps"], rows[0]["metrics"]["e2e_rate"] = 1100, 12000
+        v = mx.cell_verdicts(c, rows, "98.33", None, True, "paired")["e2e_rate"]
+        self.assertEqual(v["verdict"], "UNRESOLVED")
+        self.assertIn("disk-throttle?", v["why"])
+        self.assertIn("disk-throttle?", mx.cell_notes(c, rows)["cell"])
+
+    def test_summary_has_disk_column(self):
+        c = cell("single-amqp-1p1c-64k")
+        with tempfile.TemporaryDirectory() as d:
+            rows = self.blocks(10000, 20000, (1100, 900))
+            for r in rows:
+                r["tier"], r["cell"] = "screen", c.name
+            Path(d, "results.jsonl").write_text("\n".join(json.dumps(r) for r in rows))
+            text = mx.summarize(d)[0]
+        self.assertIn("| disk MB/s |", text)
+        self.assertIn("| 1,100/900 |", text)

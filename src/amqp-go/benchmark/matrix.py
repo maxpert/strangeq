@@ -52,6 +52,15 @@ STALL_S = 10  # client -stall-timeout: no published, confirmed or consumed progr
 DRIVER_STALL_S = STALL_S + 5  # driver watchdog (sent and recv both zero): after the client's own, so the
 # client reports the stall in BENCH_JSON first; the watchdog is the backstop for a client that cannot
 DRAIN_CAP_S = 15
+# Sustained-write throttle of the bench host (alloc-pool.md, alloc-pool-3): after ~45 s of back-to-back
+# ~4 GB runs, 64 KiB throughput fell ~35% for whichever binary ran late; a 6 s gap after every ~4 GB run
+# removed it (ab-abba-2-iostat.txt). So a segment that wrote B bytes is followed by 1.5 s per GiB.
+COOL_S_PER_GIB = 1.5
+COOL_MIN_GIB = 0.5  # smaller segments (1 KiB cells) never throttle the host: no gap
+COOL_CAP_S = 30
+DISK_FRAC, RATE_FRAC = 0.8, 0.9  # disk-throttle?: disk MB/s and msg/s both below these of the cell's first segment
+DISK_MIN_MBPS = 100  # a first segment that wrote less than this has no throttle to lose
+RATE_METRICS = ("e2e_rate", "publish_rate", "consume_rate")
 PREFILL_PAUSE_S = 4  # full-backlog pause in which the driver scrapes broker memory
 AMQP_BASE = ["-confirm", "-outstanding", "1000", "-prefetch", "100", "-body", "random", "-durable",
              "-multiack", "1", "-queues", "1"]
@@ -395,6 +404,74 @@ def gate(cell, exit_code, js, killed=None):
         if not bs.keeps_up(js["window"]["confirmed"], js["measured_ns"], cell.rate):
             decisive.append(f"below 99% of offered {cell.rate}/s")
     return reasons, decisive
+
+
+def segment_bytes(cell, js):
+    """Bytes the segment wrote to the broker: confirmed messages (backlog: N) times the body size."""
+    if not js:
+        return 0
+    if cell.kind == "backlog":
+        n = (js.get("backlog") or {}).get("n")
+    else:
+        n = (js.get("total") or js.get("window") or {}).get("confirmed")
+    return (n or 0) * cell.size
+
+
+def cooldown_s(nbytes, per_gib=COOL_S_PER_GIB):
+    """Idle gap after a segment that wrote nbytes, so the host's write throttle recovers."""
+    gib = nbytes / 2 ** 30
+    return 0.0 if gib < COOL_MIN_GIB else min(COOL_CAP_S, gib * per_gib)
+
+
+def parse_iostat(text):
+    """MB/s samples of `iostat -d -w 1` output, without the first line (an average since boot)."""
+    rows = re.findall(r"^\s*[\d.]+\s+\d+\s+([\d.]+)\s*$", text, re.M)
+    return [float(x) for x in rows[1:]]
+
+
+class DiskSampler:
+    """Host disk write MB/s while a segment runs: one `iostat -d -w 1` child, stopped by its own handle."""
+
+    def __init__(self):
+        self.out = []
+        try:
+            self.proc = subprocess.Popen(["iostat", "-d", "-w", "1"], stdout=subprocess.PIPE, text=True)
+        except OSError:
+            self.proc = None
+            return
+        self.thread = threading.Thread(target=lambda: self.out.extend(self.proc.stdout), daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        """Mean MB/s over the samples, None when iostat is missing or gave none."""
+        if self.proc is None:
+            return None
+        self.proc.terminate()
+        self.proc.wait()
+        self.thread.join(2)
+        samples = parse_iostat("".join(self.out))
+        return round(sum(samples) / len(samples), 1) if samples else None
+
+
+def disk_throttled(cell, rows):
+    """Seqs of valid segments whose disk MB/s and msg/s both fell below a fraction of the first segment of
+    the same side: the host's write throttle landing on one broker (disk-throttle?, like client-bound?).
+    Per side because a broker's writes can be invisible to the host's iostat (live: RabbitMQ in a Docker
+    volume showed 0.5-3 MB/s while StrangeQ showed ~800); a side whose first segment wrote less than
+    DISK_MIN_MBPS is never flagged."""
+    out = set()
+    for side in ("a", "b"):
+        segs = sorted((r for r in rows if r.get("row") == "segment" and r["valid"] and r["side"] == side
+                       and r.get("disk_mbps") is not None), key=lambda r: r["seq"])
+        if not segs:
+            continue
+        first = segs[0]
+        metric = next((m for m in RATE_METRICS if first["metrics"].get(m)), None)
+        if metric is None or first["disk_mbps"] < DISK_MIN_MBPS:
+            continue
+        out |= {r["seq"] for r in segs if r["disk_mbps"] < DISK_FRAC * first["disk_mbps"]
+                and (r["metrics"].get(metric) or 0) < RATE_FRAC * first["metrics"][metric]}
+    return out
 
 
 def segment_flags(cell, js, warmup=WARMUP_S, window=WINDOW_S):
@@ -1073,6 +1150,7 @@ class Runner:
         neighbour = next((x for x in (self.pair or ()) if x is not inst), None)
         cpu0, ncpu0 = inst.cpu_usec(), neighbour.cpu_usec() if neighbour else None
         pause_scrape = {}
+        disk = DiskSampler()
 
         def on_line(line, progress):
             if line.startswith("Prefilled"):
@@ -1081,11 +1159,16 @@ class Runner:
                 progress["t"] = time.monotonic()
         queues = client_queues(cell, queue)
         cmds = [self.client_cmd(cell, inst, q, n, warmup, window, lag, client) for q in queues]
-        code, stdouts, stderrs, killed, wall = run_clients([c for c, _ in cmds], cmds[0][1],
-                                                            hard_timeout_s(cell, n, warmup, window), on_line=on_line)
+        try:
+            code, stdouts, stderrs, killed, wall = run_clients([c for c, _ in cmds], cmds[0][1],
+                                                                hard_timeout_s(cell, n, warmup, window), on_line=on_line)
+        except BaseException:
+            disk.stop()
+            raise
         if client == "container":  # a killed `docker run` leaves its container behind
             for q in queues:
                 sh("docker", "rm", "-f", f"{PREFIX}client-{q}")
+        disk_mbps = disk.stop()
         cpu1, ncpu1 = inst.cpu_usec(), neighbour.cpu_usec() if neighbour else None
         (self.raw / f"{tag}.txt").write_text("\n".join(
             f"=== {q} ===\n{o}\n--- stderr ---\n{e}" for q, o, e in zip(queues, stdouts, stderrs)))
@@ -1104,7 +1187,8 @@ class Runner:
             except (KeyError, TypeError, ZeroDivisionError) as e:
                 reasons.append(f"unusable BENCH_JSON: {e}")
         heavy = cell.kind in ("backlog", "accumulate")
-        row.update(exit=code, killed=killed, wall_s=round(wall, 2), reasons=reasons, decisive=decisive,
+        cool = cooldown_s(segment_bytes(cell, js), self.args.cooldown_s_per_gib)
+        row.update(exit=code, killed=killed, wall_s=round(wall, 2), disk_mbps=disk_mbps, cooldown_s=round(cool, 1), reasons=reasons, decisive=decisive,
                    valid=not reasons, metrics=metrics, flags=segment_flags(cell, js, warmup, window),
                    client_json={k: v for k, v in (js or {}).items()},
                    broker_cpu_s=(cpu1 - cpu0) / 1e6 if cpu0 is not None and cpu1 is not None else None,
@@ -1115,6 +1199,7 @@ class Runner:
         if heavy:
             row["proc_end"] = inst.proc_mem()
         self.emit(row)
+        time.sleep(cool)
         brief = {k: round(v, 2) for k, v in metrics.items() if isinstance(v, (int, float))}
         print(f"  {tag} {inst.kind}: {'ok' if row['valid'] and not decisive else 'FAIL ' + '; '.join(reasons + decisive)}"
               f" {brief} wall={wall:.1f}s", flush=True)
@@ -1409,6 +1494,7 @@ def cell_verdicts(cell, rows, level, target, final, mode, noise=None, class_nois
             out[m] = {"verdict": word, "ratio": None, "ci": None, "n": 0,
                       "why": "; ".join(sorted({*map(str, fails)} | {x for v in forf.values() for x in v}))}
         return out
+    throttled = disk_throttled(cell, rows)
     for m in paired + pooled + reported:
         scored = cell.scored and m not in reported
         if mode == "screen":
@@ -1430,6 +1516,8 @@ def cell_verdicts(cell, rows, level, target, final, mode, noise=None, class_nois
         if v is None:
             continue
         v["scored"] = scored
+        if throttled and v["verdict"] in ("WIN", "LOSS", "BELOW-TARGET"):
+            v["verdict"], v["why"] = "UNRESOLVED", f"disk-throttle? at segments {sorted(throttled)}"
         if not scored and v["verdict"]:
             v["verdict"] = f"({v['verdict']})"
         out[m] = v
@@ -1563,7 +1651,7 @@ def summarize(out, level="98.33", target=None, noise=None):
         cn = screen_class_noise(cells, by_cell, noise) if mode == "screen" else None
         t_tally = {"rows": {}, "cells_won": 0, "cells": 0}
         lines += ["", f"## {tier.upper()}" + (f" (target {target})" if target else ""), "",
-                  "| cell | metric | SQ | RMQ | SQ/RMQ | CI | verdict | notes |", "|---|---|---:|---:|---:|---|---|---|"]
+                  "| cell | metric | SQ | RMQ | SQ/RMQ | CI | verdict | disk MB/s | notes |", "|---|---|---:|---:|---:|---|---|---:|---|"]
         for cell in cells:
             crows = by_cell[cell.name]
             v = cell_verdicts(cell, crows, level, target, final=True, mode=mode, noise=noise,
@@ -1574,19 +1662,20 @@ def summarize(out, level="98.33", target=None, noise=None):
                 notes["cell"] = notes.get("cell", "") + " PENDING: StrangeQ bench user is bcrypt (per-request cost), " \
                     "not comparable until the RabbitMQ SHA-256 form lands; excluded from the tally."
             scored_words = []
+            dsq, drmq = side_disk(crows)
             for m, x in v.items():
                 sq, rmq = side_means(cell, crows, m)
                 ci = f"{x['ci'][0]:.2f}-{x['ci'][1]:.2f}" if x.get("ci") else "-"
                 ratio = f"{x['ratio']:.2f}" if x.get("ratio") else "-"
                 word = x["verdict"] or "UNRESOLVED"
-                lines.append(f"| {cell.name} | {m} | {fmt(sq)} | {fmt(rmq)} | {ratio} | {ci} | {word} | "
+                lines.append(f"| {cell.name} | {m} | {fmt(sq)} | {fmt(rmq)} | {ratio} | {ci} | {word} | {fmt(dsq)}/{fmt(drmq)} | "
                              f"{x.get('why', '') or notes.get(m, '')} |")
                 if x.get("scored", True) and cell.scored and not word.startswith("(") and not pending:
                     key = word.split()[0]
                     t_tally["rows"][key] = t_tally["rows"].get(key, 0) + 1
                     scored_words.append(key)
             if cell.label or notes.get("cell"):
-                lines.append(f"| {cell.name} | note | | | | | | {cell.label} {notes.get('cell', '')} |")
+                lines.append(f"| {cell.name} | note | | | | | | | {cell.label} {notes.get('cell', '')} |")
             if cell.scored and scored_words and not pending:
                 t_tally["cells"] += 1
                 t_tally["cells_won"] += all(w == "WIN" for w in scored_words)
@@ -1630,6 +1719,16 @@ def side_means(cell, rows, metric):
     return tuple(out)
 
 
+def side_disk(rows):
+    """Mean host disk write MB/s of each side's valid segments."""
+    out = []
+    for side in ("a", "b"):
+        v = [r["disk_mbps"] for r in rows if r.get("row") == "segment" and r["valid"] and r["side"] == side
+             and r.get("disk_mbps") is not None]
+        out.append(sum(v) / len(v) if v else None)
+    return tuple(out)
+
+
 def bound_by(broker_cores, client_cores, cpuset_cores):
     """What limits a segment, from CPU accounting (bench-method item 19). broker-bound: the broker
     uses at least 80% of its cpuset. client-bound?: the broker uses under half of its cpuset while
@@ -1652,6 +1751,10 @@ def cell_notes(cell, rows):
     gaps = [r["flags"].get("warmup_gap") for r in segs if r.get("flags") and r["flags"].get("warmup_gap") is not None]
     if len(gaps) >= 2 and abs(sum(gaps) / len(gaps)) > 0.03:
         notes["cell"] = notes.get("cell", "") + f" warm-up gap {sum(gaps) / len(gaps):+.0%}."
+    throttled = disk_throttled(cell, rows)
+    if throttled:
+        notes["cell"] = notes.get("cell", "") + f" disk-throttle? segments {sorted(throttled)}: disk MB/s and msg/s " \
+            f"both fell below {DISK_FRAC:.0%} / {RATE_FRAC:.0%} of the cell's first segment; verdicts UNRESOLVED."
     cores = {}
     for r in segs:
         client = (r.get("client_json") or {}).get("client_cpu_s")
@@ -1849,6 +1952,9 @@ def main(argv=None):
             continue
         s.add_argument("--port-base", type=int, default=47672)
         s.add_argument("--cluster-cpusets", nargs=3, default=["0-3", "4-7", "8-11"])
+        s.add_argument("--cooldown-s-per-gib", type=float, default=COOL_S_PER_GIB,
+                       help=f"idle seconds after a segment per GiB it wrote (default {COOL_S_PER_GIB}: ~6 s after "
+                            f"4 GiB, the host's write-throttle recovery; 0 disables, cap {COOL_CAP_S} s)")
         if name != "calibrate":
             s.add_argument("--cells", default="." if name != "confirm" else None, required=name == "confirm")
         if name in ("confirm", "certify"):
