@@ -23,6 +23,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // declareExclusiveQueue issues queue.declare with exclusive=true and awaits
@@ -83,4 +86,43 @@ func TestConnectionTeardown_CountsExclusiveQueueDelete(t *testing.T) {
 		return testutil.ToFloat64(c.QueuesDeleted) == 1
 	}, 5*time.Second, 10*time.Millisecond,
 		"tearing down an exclusive queue at connection close must count one queue deletion")
+}
+
+// A clean connection.close/close-ok ends with the server closing its own
+// socket under the reader's blocked read ("use of closed network connection").
+// That is a normal disconnect: it must not log at error level (zap attaches a
+// stack trace there) nor count a connection read error. The client keeps its
+// socket open until the server has closed, so the reader sees net.ErrClosed,
+// not EOF.
+func TestCleanCloseIsNotAReadError(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	c := metrics.NewCollectorWithRegistry(reg, "amqp")
+	core, logs := observer.New(zapcore.DebugLevel)
+
+	srv, addr := startWireServer(t, nil, func(s *Server) {
+		s.MetricsCollector = c
+		s.Log = zap.New(core)
+	})
+
+	cli := dialRaw(t, addr)
+	cli.handshake("guest", "guest", 2047, 0)
+	cli.openChannel(1)
+	closeMethod, err := (&protocol.ConnectionCloseMethod{ReplyCode: 200, ReplyText: "bye"}).Serialize()
+	require.NoError(t, err)
+	cli.send(0, 10, 50, closeMethod)
+	cli.expectMethod(10, 51) // connection.close-ok
+	cli.expectEOF()          // the server closed first
+	require.Eventually(t, func() bool { return wireConnCount(srv) == 0 },
+		5*time.Second, 10*time.Millisecond, "connection torn down")
+
+	require.Eventually(t, func() bool {
+		return logs.FilterMessage("Connection socket closed locally").Len() == 1
+	}, 5*time.Second, 10*time.Millisecond, "the reader logs the local close at debug level")
+	require.Equal(t, zapcore.DebugLevel, logs.FilterMessage("Connection socket closed locally").All()[0].Level)
+	for _, e := range logs.All() {
+		require.Less(t, e.Level, zapcore.WarnLevel, "a clean close logged %q at %s", e.Message, e.Level)
+	}
+	require.Equal(t, 0.0, testutil.ToFloat64(c.ConnectionErrorsTotal.WithLabelValues("read")),
+		"a clean close is not a connection read error")
+	_ = cli.c.Close()
 }

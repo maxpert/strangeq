@@ -136,7 +136,8 @@ broker. With `-role` split across hosts it also includes their clock offset.
 `Consumed` is the receive rate inside the publish window. `Delivered` counts every
 delivery, including the drain after the window. `Lost` is published minus delivered at
 the drain deadline. A backlog still queued at that deadline shows up as lost, so give
-saturating runs a long `-drain-timeout` (the published numbers use 180 s). `Published
+saturating runs a long `-drain-timeout` (the published numbers use 180 s). Any loss
+fails the run with exit code 1. `Published
 avg/s` can include messages the broker buffered rather than delivered, so read the
 per-second `recv` series for steady throughput. With `-dlx` the summary adds rejected,
 DLQ and reconcile lines.
@@ -165,3 +166,35 @@ skews the numbers.
 
 The [cluster comparison runner](CLUSTER_COMPARISON.md) is a separate harness that drives
 RabbitMQ's Java PerfTest against both brokers.
+
+## Benchmark matrix
+
+`benchmark/matrix.py` runs StrangeQ and RabbitMQ 4.4 head to head with the same Go
+clients (`cmd/perftest`, `cmd/mqtt-window-bench`) on the host. It needs Docker
+(linux/arm64), Go and `htpasswd`. It builds the broker and the clients from this tree.
+
+```sh
+python3 benchmark/matrix.py list                      # the cells
+python3 benchmark/matrix.py run --out /path/results   # 6 runs per cell
+python3 benchmark/matrix.py run --out /path/smoke --runs 1 --duration 5 \
+  --mqtt-duration 4 --prefill-scale 0.05 --cells 'single-amqp-1p1c-1k$|single-mqtt-1pub-1k$'
+python3 benchmark/matrix.py summarize --out /path/results
+```
+
+Every run starts fresh containers from `rabbitmq:4.4.0` (StrangeQ runs its static
+binary as the entrypoint) on fresh named volumes, with `--cpuset-cpus 0-3 --memory 2g`,
+and removes them afterwards. Single node compares StrangeQ `storage.durability: process`
+with RabbitMQ classic queues. The cluster compares three StrangeQ `barrier` voters with a
+three-node RabbitMQ cluster and quorum queues. The three containers of a cluster share
+one network namespace, so peers talk over loopback, and each node gets its own cpuset
+(`--cluster-cpusets`, default 0-3, 4-7 and 8-11). Passes alternate which broker goes
+first. A run that loses, duplicates, reorders, leaves unconfirmed messages or exits
+non-zero is recorded as failed, excluded from the statistics, and fails its cell.
+
+Output: `results.jsonl` (one row per run, with load and disk free at both ends),
+`raw/` (client output), `meta.json` (git SHA, image digest, binary hashes, configs)
+and `summary.md` (median, range and CV per broker, SQ/RMQ ratio, WIN above 1.05,
+LOSS below 0.95, and whether the run ranges overlap). RSS is the peak VmRSS of the
+broker process on both sides (`amqp-server`, `beam.smp`), summed over the cluster nodes.
+Latency is scored only on rate-capped cells. The unit tests run with
+`python3 -B -m unittest discover -s benchmark -p test_matrix.py`.

@@ -174,6 +174,22 @@ func TestRunExitCodes(t *testing.T) {
 			t.Fatalf("exit code %d, want 2", code)
 		}
 	})
+	t.Run("lost messages fail the run", func(t *testing.T) {
+		url, stop := startEmbeddedServer(t)
+		defer stop()
+		var code int
+		out := captureStdout(t, func() {
+			// No consumer: every confirmed publish is still queued at the drain deadline.
+			code = run([]string{"-url", url, "-queue", "flags-lost", "-consumers", "0", "-confirm",
+				"-duration", "200ms", "-drain-timeout", "200ms", "-size", "64"})
+		})
+		if code != 1 {
+			t.Fatalf("exit code %d, want 1 when messages are lost:\n%s", code, out)
+		}
+		if !strings.Contains(out, "FAIL: ") || !strings.Contains(out, "lost") || strings.Contains(out, "Lost      : 0 ") {
+			t.Fatalf("no loss failure reported:\n%s", out)
+		}
+	})
 	t.Run("healthy run", func(t *testing.T) {
 		url, stop := startEmbeddedServer(t)
 		defer stop()

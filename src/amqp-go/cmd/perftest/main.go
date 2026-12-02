@@ -454,6 +454,10 @@ func runTimed(runCtx context.Context, cfg benchConfig, st *stats) int {
 		fmt.Printf("\nFAIL: %d confirmed message(s) never reached a DLQ\n", result.recon.missing)
 		return 1
 	}
+	if result.lost > 0 {
+		fmt.Printf("\nFAIL: %d of %d accepted message(s) lost (not delivered by the drain deadline)\n", result.lost, result.target)
+		return 1
+	}
 	if n := st.setupFailures.Load(); n > 0 {
 		fmt.Printf("\nFAIL: %d producer/consumer setup failure(s) (connect, channel or declare)\n", n)
 		return 1

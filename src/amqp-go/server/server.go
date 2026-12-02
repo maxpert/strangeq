@@ -1371,6 +1371,11 @@ func (s *Server) readFrames(rt *connRuntime, done chan struct{}) {
 			} else if err.Error() == "EOF" {
 				closeCause = ConnectionCloseClientEOF
 				s.Log.Info("Connection closed by client", zap.String("connection_id", conn.ID))
+			} else if errors.Is(err, net.ErrClosed) {
+				// This side closed the socket under a blocked read: after a
+				// clean connection.close/close-ok, or a close whose site
+				// already logged and counted its cause. Not a read error.
+				s.Log.Debug("Connection socket closed locally", zap.String("connection_id", conn.ID))
 			} else {
 				s.Log.Error("Error reading frame from connection",
 					zap.String("connection_id", conn.ID),
