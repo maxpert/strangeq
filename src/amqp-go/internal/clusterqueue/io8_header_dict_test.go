@@ -298,8 +298,10 @@ func TestIO8DictValidationRefuses(t *testing.T) {
 		refuse(t, forgedDictFrame(t, nil, flagHeaderDict))
 	})
 	t.Run("record counts and sizes", func(t *testing.T) {
+		none := &dictForge{headers: [][]byte{h}}
+		refuse(t, forgedDictFrame(t, none.body(1), flagHeaderDict))
 		one := &dictForge{headers: [][]byte{h}}
-		refuse(t, forgedDictFrame(t, one.record(1, []byte{1}).body(1), flagHeaderDict))
+		accept(t, forgedDictFrame(t, one.record(1, []byte{1}).body(1), flagHeaderDict))
 		many := &dictForge{headers: [][]byte{h}}
 		for range MaxPublishBatchMessages + 1 {
 			many.record(1, []byte{1})

@@ -27,7 +27,7 @@ func TestRouteDeliversLocallyBeforePeerFanoutCompletes(t *testing.T) {
 		clientID:      "local-client",
 		ready:         ready,
 		done:          make(chan struct{}),
-		outbox:        make(chan *PublishPacket, 1),
+		outbox:        newPublishOutbox(1),
 		subscriptions: map[string]byte{"jobs/#": 0},
 	}
 	server.clients[local.clientID] = local
@@ -48,13 +48,10 @@ func TestRouteDeliversLocallyBeforePeerFanoutCompletes(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("peer fanout did not start")
 	}
-	select {
-	case message := <-local.outbox:
-		require.Equal(t, "jobs/one", message.Topic)
-		require.Equal(t, []byte("payload"), message.Payload)
-	case <-time.After(time.Second):
-		t.Fatal("local delivery waited for peer fanout")
-	}
+	message := local.outbox.pop(time.Second)
+	require.NotNil(t, message, "local delivery waited for peer fanout")
+	require.Equal(t, "jobs/one", message.Topic)
+	require.Equal(t, []byte("payload"), message.Payload)
 	select {
 	case got := <-resultCh:
 		t.Fatalf("publish completed before peer outcome accounting: %+v", got)

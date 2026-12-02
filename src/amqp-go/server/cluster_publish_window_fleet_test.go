@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/binary"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,8 +16,7 @@ import (
 )
 
 // fleetFake is a windowFake that also knows what each queue has in flight, and
-// that can model a journal sync: a synchronous publish takes syncDelay, and a
-// ticker commits every accepted entry together once per syncDelay.
+// that models a journal sync: a synchronous publish takes syncDelay.
 type fleetFake struct {
 	*windowFake
 	syncDelay time.Duration
@@ -24,21 +24,12 @@ type fleetFake struct {
 	fmu          sync.Mutex
 	pendingBytes map[string]int
 	peakBytes    map[string]int
-	syncBatches  atomic.Int64
-	stop         chan struct{}
-	kick         chan struct{}
 }
 
 func (f *fleetFake) SubmitOrdered(ctx context.Context, queue string, data []byte) (func(context.Context) ([]byte, error), error) {
 	wait, err := f.windowFake.SubmitOrdered(ctx, queue, data)
 	if err != nil {
 		return nil, err
-	}
-	if f.kick != nil {
-		select {
-		case f.kick <- struct{}{}:
-		default:
-		}
 	}
 	f.fmu.Lock()
 	f.pendingBytes[queue] += len(data)
@@ -55,7 +46,6 @@ func (f *fleetFake) SubmitOrdered(ctx context.Context, queue string, data []byte
 
 func (f *fleetFake) Submit(ctx context.Context, key string, data []byte) ([]byte, error) {
 	if command, err := clusterqueue.DecodeCommand(data); err == nil && (command.Kind == clusterqueue.PublishBatch || command.Kind == clusterqueue.PublishMessage) {
-		f.syncBatches.Add(1)
 		time.Sleep(f.syncDelay)
 	}
 	return f.windowFake.Submit(ctx, key, data)
@@ -66,42 +56,6 @@ func (f *fleetFake) peak(queue string) int {
 	f.fmu.Lock()
 	defer f.fmu.Unlock()
 	return f.peakBytes[queue]
-}
-
-// groupCommits models a journal writer: it takes every entry accepted so far,
-// syncs for syncDelay, and commits them together. Entries accepted during a sync
-// wait for the next one.
-func (f *fleetFake) groupCommits(t *testing.T) {
-	f.holdCommits()
-	f.stop = make(chan struct{})
-	f.kick = make(chan struct{}, 1)
-	finished := make(chan struct{})
-	go func() {
-		defer close(finished)
-		for {
-			select {
-			case <-f.stop:
-				return
-			case <-f.kick:
-			}
-			for {
-				f.wmu.Lock()
-				n := len(f.pending)
-				f.wmu.Unlock()
-				if n == 0 {
-					break
-				}
-				time.Sleep(f.syncDelay)
-				f.wmu.Lock()
-				f.commitLocked(n)
-				f.wmu.Unlock()
-			}
-		}
-	}()
-	t.Cleanup(func() {
-		close(f.stop)
-		<-finished
-	})
 }
 
 type fleetConn struct {
@@ -115,8 +69,7 @@ type fleetConn struct {
 }
 
 // fleet is several connections, one queue each, on one gateway whose frame
-// processors run for real over a shard. Without windowed the cluster can't submit
-// in order, so each connection keeps one batch in flight.
+// processors run for real over a shard.
 type fleet struct {
 	t     *testing.T
 	ff    *fleetFake
@@ -127,7 +80,7 @@ type fleet struct {
 
 // newFleet opens n publisher connections. With consumers every queue has one
 // consumer session, so publish replies carry a nonzero consumer count.
-func newFleet(t *testing.T, n int, windowed, consumers bool) *fleet {
+func newFleet(t *testing.T, n int, consumers bool) *fleet {
 	t.Helper()
 	fake := &uncertainSubmitter{}
 	ff := &fleetFake{
@@ -136,11 +89,7 @@ func newFleet(t *testing.T, n int, windowed, consumers bool) *fleet {
 		pendingBytes: map[string]int{},
 		peakBytes:    map[string]int{},
 	}
-	var submitter ClusterSubmitter = ff
-	if !windowed {
-		submitter = struct{ ClusterSubmitter }{ff}
-	}
-	b := NewClusterBroker(submitter)
+	b := NewClusterBroker(ff)
 	f := &fleet{t: t, ff: ff, b: b, srv: &Server{Broker: b, Log: zap.NewNop(), Config: testConfig()}}
 	for i := range n {
 		queue := "fleet-q" + string(rune('a'+i))
@@ -260,17 +209,19 @@ func (f *fleet) stable() {
 	}, 20*time.Second, 5*time.Millisecond, "in-flight bytes never settled")
 }
 
-// publishPaced sends count messages in clumps, one clump every gap per message
-// it holds, as a producer slower than the gateway is: the frames of a clump
-// arrive together, and then the gateway is idle until the next.
-func (c *fleetConn) publishPaced(count, clump int, body []byte, gap time.Duration) {
-	next := time.Now()
-	for sent := 0; sent < count; sent += clump {
-		for range min(clump, count-sent) {
-			c.publish(body)
+// waitProcessed returns once the frame processor has handled every frame sent
+// so far, and then gives it a moment to take its idle decision, which follows
+// the last frame's release.
+func (c *fleetConn) waitProcessed(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for c.conn.FrameQueueBytes.Load() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("frames were never processed")
 		}
-		next = next.Add(gap * time.Duration(clump))
-		for time.Now().Before(next) {
-		}
+		runtime.Gosched()
+	}
+	for settle := time.Now().Add(100 * time.Microsecond); time.Now().Before(settle); {
+		runtime.Gosched()
 	}
 }

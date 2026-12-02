@@ -151,7 +151,7 @@ func TestPublishBatchWireBoundsAndSingleMessageFallback(t *testing.T) {
 		command QueueCommand
 		body    []byte
 	}{
-		{"single_record", command, publishBatchWireBody([]byte("one"))},
+		{"no_records", command, publishBatchWireBody()},
 		{"too_many_records", command, publishBatchWireBody(make([][]byte, 65)...)},
 		{"body_over_limit", command, publishBatchWireBody(nil, oversizedSingle)},
 		{"incomplete_length", command, append(publishBatchWireBody(nil, nil), 1)},
@@ -168,9 +168,14 @@ func TestPublishBatchWireBoundsAndSingleMessageFallback(t *testing.T) {
 	reply := applyPublishBatchWire(t, m, command, valid)
 	require.NoError(t, reply.Err())
 	require.EqualValues(t, 64, reply.Count)
+	// A one-record batch is valid: a slow publisher's lone message rides the
+	// publish window like any batch.
+	reply = applyPublishBatchWire(t, m, command, publishBatchWireBody([]byte("one")))
+	require.NoError(t, reply.Err())
+	require.EqualValues(t, 1, reply.Count)
 	legacy := apply(t, m, QueueCommand{Kind: PublishMessage, Queue: queueName, Body: oversizedSingle})
 	require.NoError(t, legacy.Err())
-	require.EqualValues(t, 65, legacy.Result.MessageID)
+	require.EqualValues(t, 66, legacy.Result.MessageID)
 }
 
 func TestPublishBatchEncoderMatchesWire(t *testing.T) {
@@ -190,8 +195,13 @@ func TestPublishBatchEncoderMatchesWire(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, wire, encodedAgain)
 
-	_, err = EncodePublishBatch(queueName, 0, [][]byte{nil})
+	_, err = EncodePublishBatch(queueName, 0, nil)
 	require.ErrorIs(t, err, ErrInvalidCommand)
+	one, err := EncodePublishBatch(queueName, 0, [][]byte{{0x80}})
+	require.NoError(t, err)
+	command, err = DecodeCommand(one)
+	require.NoError(t, err)
+	require.Equal(t, PublishBatch, command.Kind)
 	_, err = EncodePublishBatch(queueName, 0, make([][]byte, 65))
 	require.ErrorIs(t, err, ErrInvalidCommand)
 	_, err = EncodePublishBatch(queueName, 0, [][]byte{nil, make([]byte, (1<<20)-7)})

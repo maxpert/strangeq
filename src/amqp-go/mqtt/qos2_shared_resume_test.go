@@ -19,7 +19,7 @@ func TestSharedQoS2ResumesOriginalPacketAndStage(t *testing.T) {
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, node.Close()) })
-	srv := newDurableMQTTServer(t, node, nil)
+	srv := newDurableMQTTServer(t, node, nil, 0)
 	t.Cleanup(func() { require.NoError(t, srv.Stop()) })
 
 	const clientID = "durable-shared-worker"

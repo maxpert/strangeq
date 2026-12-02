@@ -94,6 +94,15 @@ func (p *clusterPublishBurst) waitAtIdle() bool {
 	return true
 }
 
+// clusterPublishHoldBytes is how many wire bytes a connection's window holds
+// before a partial burst waits behind it. Under it a burst goes out at once, so
+// a publisher slower than one commit per message is pipelined: each message
+// rides the leader's next journal frame instead of waiting for the reply of the
+// batch ahead of it, which made the path stop-and-wait at about 1.5 commit
+// times per message. 64 KiB is one large message, or a commit's worth of small
+// ones at a few thousand a second.
+const clusterPublishHoldBytes = 64 << 10
+
 // heldBehindWindow reports that a partial burst should wait for the batches
 // already in flight instead of going out at once: a small batch costs a journal
 // record of its own, and the synchronous path never sent one while it waited
@@ -102,10 +111,10 @@ func (p *clusterPublishBurst) waitAtIdle() bool {
 // purpose: a producer slower than 350 us per message (a 64 KiB, 10-producer workload sends one
 // per 370 us per connection) would send one-message batches under that delay,
 // where the synchronous path batched everything that arrived during the sync.
-// A burst that finds the window empty is never held.
+// A burst is held only while the window carries clusterPublishHoldBytes.
 func (p *clusterPublishBurst) heldBehindWindow() bool {
 	n := len(p.items)
-	return n > 0 && p.window.pending() > 0 && n < clusterqueue.MaxPublishBatchMessages &&
+	return n > 0 && p.window.inFlightBytes() >= clusterPublishHoldBytes && n < clusterqueue.MaxPublishBatchMessages &&
 		p.wireBytes+p.wireBytes/n <= clusterqueue.MaxPublishBatchBytes
 }
 

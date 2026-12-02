@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"net"
 	"os"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/metrics"
+	"github.com/maxpert/amqp-go/mqtt"
 	"github.com/maxpert/amqp-go/protocol"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -264,4 +266,19 @@ func TestMetricsURLFor(t *testing.T) {
 	assert.Equal(t, "", metricsURLFor(tcp("0.0.0.0:9419"), false), "wildcard IPv4 bind must not be advertised")
 	assert.Equal(t, "", metricsURLFor(tcp("[::]:9419"), true), "wildcard IPv6 bind must not be advertised")
 	assert.Equal(t, "", metricsURLFor(nil, false), "no listener means no link")
+}
+
+// The mqtt settings reach the gateway: mqtt.prefetch, in particular, is the
+// session queue window (RabbitMQ's mqtt.prefetch).
+func TestMQTTServerConfigCarriesTheMQTTSettings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "broker.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(
+		"mqtt:\n  enabled: true\n  address: 127.0.0.1:18883\n  maxpacketsize: 4096\n  prefetch: 7\n"), 0o600))
+	cfg, _, err := config.LoadConfig(path)
+	require.NoError(t, err)
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS13}
+	var auth mqtt.Authenticator = &sharedPeerACL{}
+	require.Equal(t, mqtt.Config{
+		Address: "127.0.0.1:18883", TLSConfig: tlsConfig, MaxPacketSize: 4096, Prefetch: 7, Authenticator: auth,
+	}, mqttServerConfig(&cfg.MQTT, tlsConfig, auth))
 }

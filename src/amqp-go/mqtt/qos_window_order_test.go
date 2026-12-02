@@ -11,7 +11,7 @@ func TestQoSWindowRefillKeepsExistingWriterOrder(t *testing.T) {
 	s := NewServer(Config{})
 	sess := &clientSession{
 		done:           make(chan struct{}),
-		outbox:         make(chan *PublishPacket, 2),
+		outbox:         newPublishOutbox(2),
 		receiveMaximum: 2,
 		qos2Sent:       map[uint16]struct{}{2: {}},
 	}
@@ -26,9 +26,9 @@ func TestQoSWindowRefillKeepsExistingWriterOrder(t *testing.T) {
 
 	ok, _ := s.refillQoS2Window(sess, false)
 	require.True(t, ok)
-	require.Len(t, sess.outbox, 2)
-	require.Equal(t, uint16(2), (<-sess.outbox).PacketID)
-	replay := <-sess.outbox
+	require.Equal(t, 2, sess.outbox.len())
+	require.Equal(t, uint16(2), outboxNext(t, sess).PacketID)
+	replay := outboxNext(t, sess)
 	require.Equal(t, uint16(3), replay.PacketID)
 	require.True(t, replay.Dup)
 }

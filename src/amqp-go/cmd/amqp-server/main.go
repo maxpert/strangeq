@@ -20,6 +20,7 @@ import (
 
 	"github.com/maxpert/amqp-go/auth"
 	"github.com/maxpert/amqp-go/config"
+	"github.com/maxpert/amqp-go/interfaces"
 	"github.com/maxpert/amqp-go/internal/cluster"
 	"github.com/maxpert/amqp-go/internal/clusteradmin"
 	"github.com/maxpert/amqp-go/internal/clusterauth"
@@ -161,6 +162,17 @@ func applyFlagOverrides(cfg *config.AMQPConfig, fs *flag.FlagSet) error {
 
 func printLoadReport(w io.Writer, report *config.LoadReport) {
 	config.PrintLoadReport(w, report)
+}
+
+// mqttServerConfig maps the mqtt settings onto the gateway's configuration.
+func mqttServerConfig(settings *interfaces.MQTTConfig, tlsConfig *tls.Config, auth mqtt.Authenticator) mqtt.Config {
+	return mqtt.Config{
+		Address:       settings.Address,
+		TLSConfig:     tlsConfig,
+		MaxPacketSize: settings.MaxPacketSize,
+		Prefetch:      settings.Prefetch,
+		Authenticator: auth,
+	}
 }
 
 func main() {
@@ -414,12 +426,7 @@ func main() {
 		if raftAuth != nil {
 			mqttAuth = raftAuth
 		}
-		mqttConfig := mqtt.Config{
-			Address:       cfg.MQTT.Address,
-			TLSConfig:     mqttTLS,
-			MaxPacketSize: cfg.MQTT.MaxPacketSize,
-			Authenticator: mqttAuth,
-		}
+		mqttConfig := mqttServerConfig(&cfg.MQTT, mqttTLS, mqttAuth)
 		mqttServer, err = newMQTTGateway(&mqttConfig, clusterNode, clusterBroker)
 		if err != nil {
 			log.Fatalf("mqtt: initialize persistent gateway: %v", err)

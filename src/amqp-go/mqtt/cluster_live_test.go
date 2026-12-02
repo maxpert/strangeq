@@ -31,7 +31,8 @@ func connectPersistent(t *testing.T, c *testClient, clientID, username, password
 	return ack
 }
 
-func newDurableMQTTServer(t *testing.T, node *cluster.Node, authenticator mqtt.Authenticator) *mqtt.Server {
+// newDurableMQTTServer starts a gateway over node; prefetch 0 is the default mqtt.prefetch.
+func newDurableMQTTServer(t *testing.T, node *cluster.Node, authenticator mqtt.Authenticator, prefetch int) *mqtt.Server {
 	t.Helper()
 	_, nodeID := node.Identity()
 	queueStore := mqtt.NewClusterQueueStore(server.NewClusterBroker(node))
@@ -45,7 +46,7 @@ func newDurableMQTTServer(t *testing.T, node *cluster.Node, authenticator mqtt.A
 	_, err = store.RecoverOwnedSessions(context.Background(), time.Now().UnixNano())
 	require.NoError(t, err)
 	srv := mqtt.NewServer(mqtt.Config{
-		Address: "127.0.0.1:0", PersistentStore: store, Authenticator: authenticator,
+		Address: "127.0.0.1:0", PersistentStore: store, Authenticator: authenticator, Prefetch: prefetch,
 	})
 	require.NoError(t, srv.Start())
 	return srv
@@ -64,7 +65,7 @@ func TestClusteredMQTTPersistenceSurvivesBrokerRestart(t *testing.T) {
 	node, err := cluster.OpenLocal(cfg)
 	require.NoError(t, err)
 
-	srv := newDurableMQTTServer(t, node, nil)
+	srv := newDurableMQTTServer(t, node, nil, 0)
 	sub := dialMQTT(t, srv.Addr().String(), mqtt.ProtocolMQTT311)
 	ack := connectPersistent(t, sub, "durable-client", "", "")
 	require.Equal(t, mqtt.ConnAckAccepted, ack.ReasonCode)
@@ -95,7 +96,7 @@ func TestClusteredMQTTPersistenceSurvivesBrokerRestart(t *testing.T) {
 	node, err = cluster.OpenLocal(cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = node.Close() })
-	srv = newDurableMQTTServer(t, node, nil)
+	srv = newDurableMQTTServer(t, node, nil, 0)
 	t.Cleanup(func() { _ = srv.Stop() })
 
 	reconnected := dialMQTT(t, srv.Addr().String(), mqtt.ProtocolMQTT311)
@@ -159,7 +160,7 @@ func TestClusteredMQTTOfflineReplayRefillsAndChecksCurrentACL(t *testing.T) {
 	upsertTestUser(t, ra, "writer", "secret", []clusterauth.TopicACL{
 		{Action: "publish", Permission: "allow", Topic: "jobs/#"},
 	})
-	srv := newDurableMQTTServer(t, node, ra)
+	srv := newDurableMQTTServer(t, node, ra, 0)
 	t.Cleanup(func() { require.NoError(t, srv.Stop()) })
 
 	sub := dialMQTT(t, srv.Addr().String(), mqtt.ProtocolMQTT311)

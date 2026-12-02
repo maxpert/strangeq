@@ -254,7 +254,7 @@ func EncodeOwnedTaggedPublishBatchRecords(queue string, incarnation QueueID, rec
 }
 
 func encodePublishBatchRecordsReserved(queue string, incarnation QueueID, records []PublishRecord, tag PublishTag, reserved int) ([]byte, error) {
-	if !validQueueName(queue) || len(records) < 2 || len(records) > MaxPublishBatchMessages {
+	if !validQueueName(queue) || len(records) == 0 || len(records) > MaxPublishBatchMessages {
 		return nil, ErrInvalidCommand
 	}
 	if command := (QueueCommand{Kind: PublishBatch, CommandDedup: dedupFor(tag)}); !validPublisherFields(&command) || !validBatchTag(tag, len(records)) {
@@ -387,7 +387,7 @@ func validPublishBatchCommand(c QueueCommand) bool {
 			}
 		}
 	}
-	return count >= 2 && validBatchTag(c.PublisherTag(), count)
+	return count >= 1 && validBatchTag(c.PublisherTag(), count)
 }
 
 // depthReplyFloor is the fewest ready messages a publish reply reports. A queue

@@ -11,6 +11,12 @@ const (
 // DefaultMaxPacketSize is the default maximum MQTT packet size (16 MiB).
 const DefaultMaxPacketSize = 16 * 1024 * 1024
 
+// DefaultPrefetch is the mqtt.prefetch default. RabbitMQ's is 10; StrangeQ
+// moves to it together with freeing a session queue's credit at PUBACK
+// receipt, as RabbitMQ does, since at 10 a credit freed only at ack commit
+// costs the large-message cells.
+const DefaultPrefetch = 16
+
 // MaxRemainingLength is the maximum MQTT remaining length (256 MiB - 1).
 const MaxRemainingLength = 268435455
 

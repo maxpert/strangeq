@@ -72,7 +72,7 @@ func TestClusterDepthUnreserveGivesTheShareBack(t *testing.T) {
 	require.Empty(t, tracker.inflight)
 }
 
-func TestPublishBurstHeldBehindWindowOnlyWhileBatchesAreInFlight(t *testing.T) {
+func TestPublishBurstHeldBehindWindowOnlyWhileItCarriesHoldBytes(t *testing.T) {
 	p := &clusterPublishBurst{window: newClusterPublishWindow()}
 	require.False(t, p.heldBehindWindow(), "an empty burst waits for nothing")
 	p.items = make([]clusterPublishItem, 3)
@@ -80,7 +80,14 @@ func TestPublishBurstHeldBehindWindowOnlyWhileBatchesAreInFlight(t *testing.T) {
 	require.False(t, p.heldBehindWindow(), "an empty window never delays a burst")
 	require.False(t, p.waitAtIdle())
 
-	p.window.entries = []*clusterPublishBurst{windowEntry(nil, "q", 1, 2, 10)}
+	small := clusterPublishHoldBytes - 1
+	p.window.entries = []*clusterPublishBurst{windowEntry(nil, "q", 1, 2, small)}
+	p.window.bytes = small
+	require.False(t, p.heldBehindWindow(), "a slow publisher's batches in flight do not delay the next: it is pipelined")
+	require.False(t, p.waitAtIdle())
+
+	p.window.entries = append(p.window.entries, windowEntry(nil, "q", 3, 1, 1))
+	p.window.bytes = clusterPublishHoldBytes
 	require.True(t, p.heldBehindWindow())
 	require.True(t, p.waitAtIdle(), "arms the hold")
 	require.NotNil(t, p.gatherSignal())

@@ -357,12 +357,9 @@ func TestGracefulPersistentResumeSkipsPeerWatcherWithoutOldReservations(t *testi
 
 	srv.watchPeerRequeues(replacement, &replacementClaim)
 	require.Eventually(t, func() bool { return offline.unackChecks.Load() != 0 }, time.Second, time.Millisecond)
-	select {
-	case packet := <-replacement.outbox:
-		require.Equal(t, "ready-race", string(packet.Payload))
-	case <-time.After(time.Second):
-		t.Fatal("ready work appearing between replay and the depth check was not refilled")
-	}
+	packet := replacement.outbox.pop(time.Second)
+	require.NotNil(t, packet, "ready work appearing between replay and the depth check was not refilled")
+	require.Equal(t, "ready-race", string(packet.Payload))
 	require.Zero(t, offline.waitCalls.Load(), "an authoritative zero excess-unacked count avoids a takeover watch")
 }
 
@@ -386,25 +383,14 @@ func TestCommittedPublishRefillsReadyReplacementWithSameQueueGeneration(t *testi
 			}))
 			close(previous.done)
 			srv.scheduleCommittedOfflineRefill(previous)
-			select {
-			case <-replacement.outbox:
-				t.Fatal("cleanup started replay before the replacement became ready")
-			case <-time.After(25 * time.Millisecond):
-			}
+			require.Nil(t, replacement.outbox.pop(25*time.Millisecond), "cleanup started replay before the replacement became ready")
 			replacement.markReady()
 			if sameGeneration {
-				select {
-				case packet := <-replacement.outbox:
-					require.Equal(t, "ready", string(packet.Payload))
-				case <-time.After(time.Second):
-					t.Fatal("cleanup did not wake the ready replacement")
-				}
+				packet := replacement.outbox.pop(time.Second)
+				require.NotNil(t, packet, "cleanup did not wake the ready replacement")
+				require.Equal(t, "ready", string(packet.Payload))
 			} else {
-				select {
-				case <-replacement.outbox:
-					t.Fatal("old-generation cleanup woke a clean-start session")
-				case <-time.After(25 * time.Millisecond):
-				}
+				require.Nil(t, replacement.outbox.pop(25*time.Millisecond), "old-generation cleanup woke a clean-start session")
 			}
 		})
 	}

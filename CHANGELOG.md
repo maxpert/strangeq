@@ -59,6 +59,12 @@
   `internal/clusterraft/journal_read_stats.go`, `internal/cluster/telemetry.go`,
   `metrics/cluster_telemetry.go`, `server/system_metrics.go`, `server/cluster_exchange.go`.
 
+- `mqtt.prefetch`, RabbitMQ's key for the most unacknowledged QoS 1 PUBLISH packets
+  delivered to a subscriber from its queue (default 16). An MQTT 5.0 client's Receive
+  Maximum lowers it per session. Values from 1 to 2000 are accepted; higher values are
+  refused at startup, matching the 2000 cap on AMQP consumer prefetch. A session's
+  outgoing queue grows to its window instead of being allocated up front.
+
 ### Changed
 
 - A standalone restart discards transient AMQP deliveries and requeues unsettled
@@ -108,6 +114,10 @@
 - Connections opened while 32 or more are already open use smaller buffers, which
   lowers memory with many connections.
 
+- Cluster publishes at low and moderate rates no longer wait for the previous batch to
+  commit. A single message is issued into the publish window at once, and a partial burst
+  waits behind batches in flight only once they carry 64 KiB. At 1,000 msg/s on a 3-node
+  cluster, confirm latency falls by about 30% at the median and 60% at p99.
 ### Fixed
 
 - AMQP behaviour now matches RabbitMQ 4.x in these cases:
@@ -226,6 +236,8 @@
 
 ### Upgrade notes
 
+- A replicated publish batch may now hold a single record. Older builds refuse such
+  batches, so upgrade every broker in a cluster before relying on mixed versions.
 - The unified journal needs a fresh directory when migrating from legacy
   standalone WAL storage. Startup refuses that older storage format.
 - The current Raft command epoch requires peer protocol 177 or later. Existing

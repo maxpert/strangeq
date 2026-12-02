@@ -35,9 +35,12 @@ type BridgePublisher interface {
 
 // Config configures an MQTT Server.
 type Config struct {
-	Address         string
-	TLSConfig       *tls.Config
-	MaxPacketSize   int
+	Address       string
+	TLSConfig     *tls.Config
+	MaxPacketSize int
+	// Prefetch bounds a session queue's unacknowledged QoS 1 deliveries
+	// (RabbitMQ's mqtt.prefetch); the client's Receive Maximum lowers it.
+	Prefetch        int
 	KeepAliveGrace  float64
 	ConnectTimeout  time.Duration
 	WriteTimeout    time.Duration
@@ -55,6 +58,9 @@ func (c *Config) withDefaults() Config {
 	}
 	if out.MaxPacketSize <= 0 {
 		out.MaxPacketSize = DefaultMaxPacketSize
+	}
+	if out.Prefetch <= 0 {
+		out.Prefetch = DefaultPrefetch
 	}
 	if out.KeepAliveGrace <= 0 {
 		out.KeepAliveGrace = 1.5
@@ -77,7 +83,8 @@ const (
 	preAuthMaxPacketSize = 64 << 10
 
 	// defaultOutboxSize bounds per-session queued outbound PUBLISH packets so slow
-	// consumers cannot block route() or cause cross-client deadlocks.
+	// consumers cannot block route() or cause cross-client deadlocks. A
+	// session's outbox holds this many plus its queue window.
 	defaultOutboxSize = 256
 )
 
@@ -174,7 +181,7 @@ type clientSession struct {
 	closed        bool
 	subscriptions map[string]byte
 
-	outbox            chan *PublishPacket
+	outbox            *publishOutbox
 	done              chan struct{}
 	ready             chan struct{}
 	readyOnce         sync.Once
@@ -334,44 +341,56 @@ func (c *clientSession) startWriter() {
 	c.writerWg.Add(1)
 	go func() {
 		defer c.writerWg.Done()
-		// Coalesce only packets already queued. The common single-packet path
-		// keeps its existing latency and avoids allocating a batch buffer.
-		const batchBytes = 32 << 10
+		var pending []*PublishPacket
 		var batch []byte
 		for {
 			select {
 			case <-c.done:
 				return
-			case pkt := <-c.outbox:
-				raw, err := EncodePacket(pkt, c.protocolLevel)
-				if err == nil && len(raw) < batchBytes && len(c.outbox) > 0 {
-					batch = append(batch[:0], raw...)
-					for len(batch) < batchBytes && len(c.outbox) > 0 {
-						next := <-c.outbox // this goroutine is the only outbox reader
-						encoded, encodeErr := EncodePacket(next, c.protocolLevel)
-						if encodeErr != nil {
-							err = encodeErr
-							break
-						}
-						if len(encoded) > batchBytes-len(batch) {
-							err = c.writePackets(batch)
-							raw = encoded
-							batch = batch[:0]
-							break
-						}
-						batch = append(batch, encoded...)
-					}
-					if len(batch) > 0 {
-						raw = batch
-					}
-				}
-				if err != nil || c.writePackets(raw) != nil {
-					c.close()
-					return
-				}
+			case <-c.outbox.signal:
+			}
+			pending = c.outbox.takeAll(pending)
+			var err error
+			batch, err = c.writeQueued(pending, batch[:0])
+			clear(pending)
+			pending = pending[:0]
+			if err != nil {
+				c.close()
+				return
 			}
 		}
 	}()
+}
+
+// writeQueued writes packets in order, coalescing them into writes of up to
+// 32 KiB in batch, which it returns for reuse. A packet written alone is
+// written without a copy, so the common single-packet path keeps its latency
+// and never grows the batch buffer.
+func (c *clientSession) writeQueued(packets []*PublishPacket, batch []byte) ([]byte, error) {
+	const batchBytes = 32 << 10
+	for i, pkt := range packets {
+		raw, err := EncodePacket(pkt, c.protocolLevel)
+		if err != nil {
+			return batch, err
+		}
+		if len(batch) > 0 && len(raw) > batchBytes-len(batch) {
+			if err := c.writePackets(batch); err != nil {
+				return batch, err
+			}
+			batch = batch[:0]
+		}
+		if len(batch) == 0 && (i == len(packets)-1 || len(raw) >= batchBytes) {
+			if err := c.writePackets(raw); err != nil {
+				return batch, err
+			}
+			continue
+		}
+		batch = append(batch, raw...)
+	}
+	if len(batch) > 0 {
+		return batch, c.writePackets(batch)
+	}
+	return batch, nil
 }
 
 func (c *clientSession) close() {
@@ -388,19 +407,15 @@ func (c *clientSession) enqueuePublish(pkt *PublishPacket) error {
 	default:
 	}
 
-	select {
-	case <-c.done:
-		return net.ErrClosed
-	case c.outbox <- pkt:
+	if c.outbox.push(pkt) {
 		return nil
-	default:
-		// Outbox full: drop QoS 0 messages, or disconnect slow consumer for QoS 1/2.
-		if pkt.QoS == 0 {
-			return nil
-		}
-		c.close()
-		return errors.New("mqtt: client outbox full")
 	}
+	// Outbox full: drop QoS 0 messages, or disconnect slow consumer for QoS 1/2.
+	if pkt.QoS == 0 {
+		return nil
+	}
+	c.close()
+	return errors.New("mqtt: client outbox full")
 }
 
 func (c *clientSession) subscribe(trie *TopicTrie, filter string, qos byte) bool {
@@ -997,7 +1012,6 @@ func (s *Server) handleConn(conn net.Conn) {
 		receiveMaximum:    ^uint16(0),
 		connectedAt:       s.cfg.Now(),
 		subscriptions:     make(map[string]byte),
-		outbox:            make(chan *PublishPacket, defaultOutboxSize),
 		done:              make(chan struct{}),
 		ready:             make(chan struct{}),
 		qos2Inbound:       make(map[uint16]struct{}),
@@ -1011,6 +1025,7 @@ func (s *Server) handleConn(conn net.Conn) {
 	if connectPkt.Properties.ReceiveMaximum != nil && *connectPkt.Properties.ReceiveMaximum != 0 {
 		sess.receiveMaximum = *connectPkt.Properties.ReceiveMaximum
 	}
+	sess.outbox = s.newSessionOutbox(sess)
 	if connectPkt.WillFlag {
 		sess.will = &willMessage{
 			Topic:      connectPkt.WillTopic,

@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -188,14 +189,6 @@ func TestPublishWindowIssueIgnoresEmptyAndClosedBursts(t *testing.T) {
 }
 
 func TestPublishWindowIssueFallsBackToTheSynchronousPath(t *testing.T) {
-	t.Run("one message", func(t *testing.T) {
-		w := newWindowRig(t, nil)
-		w.add("", w.queue, "a")
-		require.NoError(t, w.burst.issue())
-		w.requireAcked(1)
-		_, _, _, submits := w.wf.stats()
-		require.Zero(t, submits, "a lone message is not a batch")
-	})
 	t.Run("capacity hint", func(t *testing.T) {
 		w := newWindowRig(t, nil)
 		w.b.capacity.refused(w.b.capacityKey(w.queue), false)
@@ -230,6 +223,27 @@ func TestPublishWindowIssueFallsBackToTheSynchronousPath(t *testing.T) {
 		require.Zero(t, submits)
 		require.EqualValues(t, 2, w.describe(), "the fanout stores its message in the one queue it reaches; the other has no copy yet")
 	})
+}
+
+// A publisher slower than one commit per message is pipelined: each message
+// goes out as a batch of its own while the ones before it are uncommitted, as
+// RabbitMQ pipelines each publish to a quorum queue's leader. Waiting for each
+// reply made the path stop-and-wait at about 1.5 commit times per message.
+func TestPublishWindowPipelinesASlowPublisher(t *testing.T) {
+	const messages = 3
+	w := newWindowRig(t, nil)
+	w.wf.holdCommits()
+	w.start()
+	for i := 1; i <= messages; i++ {
+		w.sendBatch(i, fmt.Sprintf("m%d", i))
+	}
+	w.wf.release()
+	w.requireAcked(messages)
+	frames, entries, peak, submits := w.wf.stats()
+	require.Equal(t, messages, submits, "one batch per message")
+	require.Equal(t, messages, peak, "all of them in flight together")
+	require.Equal(t, messages, entries, "each one-message batch stores its message")
+	require.Equal(t, 1, frames)
 }
 
 // A synchronous publish settles every batch issued before it.

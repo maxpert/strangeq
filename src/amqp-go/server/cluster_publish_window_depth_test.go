@@ -17,7 +17,7 @@ import (
 func TestPublishWindowHoldsQueueDepthUntilTheConsumerStalls(t *testing.T) {
 	const producers, prime, burst = 10, 16, 200
 	body := make([]byte, 64<<10)
-	f := newFleet(t, producers, true, true)
+	f := newFleet(t, producers, true)
 	frozen := time.Unix(1_000_000, 0)
 	var resumed atomic.Pointer[time.Time]
 	f.b.depth.clock = func() time.Time {
@@ -60,32 +60,51 @@ func TestPublishWindowHoldsQueueDepthUntilTheConsumerStalls(t *testing.T) {
 	f.requireAcked(20 * time.Second)
 }
 
-// recordsPerMessage sends clumps of 64 KiB messages over one connection and
-// reports the number of journal batches per message.
-func recordsPerMessage(t *testing.T, windowed bool, messages, clump int, gap time.Duration) float64 {
-	t.Helper()
-	f := newFleet(t, 1, windowed, false)
-	f.ff.groupCommits(t)
-	f.conns[0].publishPaced(messages, clump, make([]byte, 64<<10), gap)
-	f.requireAcked(30 * time.Second)
-	f.ff.wmu.Lock()
-	submits := f.ff.submits
-	f.ff.wmu.Unlock()
-	records := float64(submits) + float64(f.ff.syncBatches.Load())
-	return records / float64(messages)
-}
-
-// A producer that is slower than the gateway sends its messages in bursts of a
-// few. The window must collect them behind the batch in flight, as the
-// synchronous path did while it waited for the reply, and not send each burst
-// as a batch of its own.
+// A producer slower than the gateway sends its messages in clumps of a few, so
+// the gateway idles between them. Clumps that arrive while a batch is in flight
+// must wait behind it and go out together on its completion: one batch per
+// commit, as the synchronous path sent everything that arrived during a sync,
+// and not a batch per clump. The test makes the commits, so the count does not
+// depend on how fast anything runs. A round is judged only if it ended before
+// clusterPublishHoldMax, after which a held clump goes out by design.
 func TestPublishWindowCoalescesSlowBurstsBehindBatchesInFlight(t *testing.T) {
-	const messages, clump = 400, 4
-	const gap = 250 * time.Microsecond
-	synchronous := recordsPerMessage(t, false, messages, clump, gap)
-	windowed := recordsPerMessage(t, true, messages, clump, gap)
-	t.Logf("batches per message: synchronous %.4f, windowed %.4f", synchronous, windowed)
-	require.LessOrEqual(t, windowed, synchronous*1.25, "the window may not cut bursts smaller than the synchronous path did")
+	const rounds, clumps, clump = 8, 3, 4 // 12 bodies of 64 KiB fill most of one 1 MiB batch
+	body := make([]byte, 64<<10)
+	f := newFleet(t, 1, false)
+	c := f.conns[0]
+	// The hold must outlast a journal sync, or the clumps that arrive during
+	// one are cut into batches of their own.
+	require.Greater(t, clusterPublishHoldMax, 2*f.ff.syncDelay)
+	f.ff.holdCommits()
+	c.publishAll(clump, body)
+	require.Eventually(t, func() bool { return f.ff.inFlight() == 1 }, 5*time.Second, time.Millisecond,
+		"a clump that finds the window empty goes out at once")
+	judged := 0
+	for round := range rounds {
+		start := time.Now()
+		for range clumps {
+			c.publishAll(clump, body)
+			c.waitProcessed(t)
+		}
+		held := f.ff.inFlight()
+		f.ff.wmu.Lock()
+		f.ff.commitLocked(len(f.ff.pending))
+		f.ff.wmu.Unlock()
+		if time.Since(start) >= clusterPublishHoldMax {
+			t.Logf("round %d outlasted the hold, not judged", round)
+			break
+		}
+		require.Equal(t, 1, held, "round %d: clumps that arrive behind a batch in flight wait for it", round)
+		require.Eventually(t, func() bool { return f.ff.inFlight() == 1 }, 5*time.Second, time.Millisecond,
+			"round %d: the held clumps go out on the completion", round)
+		_, _, _, submits := f.ff.stats()
+		require.Equal(t, 2+round, submits, "round %d: all %d held messages go out as one batch", round, clumps*clump)
+		judged++
+	}
+	t.Logf("judged %d of %d rounds", judged, rounds)
+	require.NotZero(t, judged, "no round ended inside the hold")
+	f.ff.release()
+	f.requireAcked(10 * time.Second)
 }
 
 // Queue two windows of large publishes and hold the journal until each window
@@ -119,7 +138,7 @@ func TestPublishWindowRefillsBatchesAcrossBarriersForAFastProducer(t *testing.T)
 // With consumers draining and the queue shallow, the depth hold does not cut
 // the window: it still keeps a full window of batches in flight.
 func TestPublishWindowStillFillsWhenDepthIsLow(t *testing.T) {
-	f := newFleet(t, 1, true, true)
+	f := newFleet(t, 1, true)
 	c := f.conns[0]
 	small := make([]byte, 128)
 	c.publishAll(8, small)
@@ -138,7 +157,7 @@ func TestPublishWindowStillFillsWhenDepthIsLow(t *testing.T) {
 
 // A batch the connection abandons gives its depth share back too.
 func TestPublishWindowAbandonReleasesDepth(t *testing.T) {
-	f := newFleet(t, 1, true, true)
+	f := newFleet(t, 1, true)
 	c := f.conns[0]
 	f.ff.holdCommits()
 	c.publishAll(2, []byte("a"))

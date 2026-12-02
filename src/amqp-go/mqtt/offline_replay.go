@@ -10,16 +10,31 @@ import (
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 )
 
-const offlineReplayBatch = 16
-const registeredOfflineWindow = 2 * clusterqueue.MaxSettlementBatch
-
-const maxOfflineReplayBatches = defaultOutboxSize / offlineReplayBatch
-
 const (
 	offlineWorkerRunning uint32 = 1 << iota
 	offlineClaimRequested
 	offlineAckRequested
 )
+
+// maxOfflineReplayBatches bounds one refill: the full claim pages that fill the
+// largest window (mqtt.prefetch is at most MaxConsumerCredit), and as many
+// again for pages that hold only expired or forbidden messages.
+const maxOfflineReplayBatches = 2 * clusterqueue.MaxConsumerCredit / clusterqueue.MaxClaimBatchMessages
+
+// outboundWindow is the most QoS 1 deliveries a session's queue keeps
+// unacknowledged: RabbitMQ's mqtt.prefetch, lowered by the client's Receive
+// Maximum ("An MQTT 5.0 client can define a lower number by setting Receive
+// Maximum in the CONNECT packet", https://www.rabbitmq.com/docs/mqtt).
+func (s *Server) outboundWindow(sess *clientSession) int {
+	return min(s.cfg.Prefetch, int(sess.receiveMaximum))
+}
+
+// newSessionOutbox holds defaultOutboxSize of live traffic plus the session
+// queue's window, so a full window never overflows it. It needs sess's
+// Receive Maximum.
+func (s *Server) newSessionOutbox(sess *clientSession) *publishOutbox {
+	return newPublishOutbox(defaultOutboxSize + s.outboundWindow(sess))
+}
 
 // An enqueue or follower requeue requires a claim. A subscriber ACK needs a
 // settlement and only triggers a claim if the last page showed more work.
@@ -65,11 +80,7 @@ func (s *Server) refillOfflineLocked(sess *clientSession) bool {
 		return true
 	default:
 	}
-	window := offlineReplayBatch
-	if queue := s.clusterOfflineQueue(); queue != nil && queue.broker.SupportsQueueAssignments() {
-		window = registeredOfflineWindow
-	}
-	window = min(window, int(sess.receiveMaximum))
+	window := s.outboundWindow(sess)
 	for batches := 0; batches < maxOfflineReplayBatches; batches++ {
 		sess.inflightMu.Lock()
 		room := min(window-len(sess.offlineDeliveries), int(sess.receiveMaximum)-len(sess.qos2Sent))
@@ -148,7 +159,7 @@ func (s *Server) drainOfflineWithReady(ctx context.Context, sess *clientSession,
 	if queue := s.clusterOfflineQueue(); queue != nil {
 		name := OfflineSessionQueueNameForGeneration(sess.clientID, sess.queueGeneration)
 		if queue.broker.SupportsQueueAssignments() {
-			return queue.drainSessionAssignments(ctx, sess, name, room)
+			return queue.drainSessionAssignments(ctx, sess, name, room, s.outboundWindow(sess))
 		}
 		return queue.drainWithReady(ctx, name, room)
 	}

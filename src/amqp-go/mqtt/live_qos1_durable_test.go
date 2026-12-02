@@ -23,7 +23,7 @@ func readyPersistentTestSession(clientID string, claim *ClaimSessionResult) *cli
 		sessionExpiryNS:   int64(time.Hour),
 		receiveMaximum:    16,
 		subscriptions:     make(map[string]byte),
-		outbox:            make(chan *PublishPacket, defaultOutboxSize),
+		outbox:            newPublishOutbox(defaultOutboxSize),
 		done:              make(chan struct{}),
 		ready:             ready,
 		inflightQoS1:      make(map[uint16]struct{}),
@@ -68,7 +68,7 @@ func TestLivePersistentRegularQoS1SurvivesUnacknowledgedRestart(t *testing.T) {
 		delivered, err := server.route("jobs/one", payload, 1, Properties{})
 		require.NoError(t, err)
 		require.Equal(t, 1, delivered)
-		publish := <-sess.outbox
+		publish := outboxNext(t, sess)
 		require.Equal(t, byte(1), publish.QoS)
 		require.Equal(t, payload, publish.Payload)
 		require.False(t, publish.Dup)
@@ -91,7 +91,7 @@ func TestLivePersistentRegularQoS1SurvivesUnacknowledgedRestart(t *testing.T) {
 	resumed := readyPersistentTestSession("durable-live", &resumedClaim)
 	require.True(t, resumedServer.refillOffline(resumed))
 	for i := 0; i < count; i++ {
-		replayed := <-resumed.outbox
+		replayed := outboxNext(t, resumed)
 		require.Equal(t, "jobs/one", replayed.Topic)
 		require.Equal(t, []byte(fmt.Sprintf("unsettled-%d", i)), replayed.Payload)
 		require.Equal(t, packetIDs[i], replayed.PacketID)
@@ -119,7 +119,7 @@ func TestLiveQoS1RegistersDurableReservationBeforeFastPubAck(t *testing.T) {
 		_, err := server.route("jobs/fast", []byte("ack"), 1, Properties{})
 		result <- err
 	}()
-	publish := <-sess.outbox
+	publish := outboxNext(t, sess)
 	require.True(t, server.settleOffline(sess, publish.PacketID))
 	require.NoError(t, <-result)
 
@@ -140,11 +140,11 @@ func TestOfflineAckWakeWithoutSettlementsDoesNotRefill(t *testing.T) {
 	}))
 
 	require.True(t, server.advanceOffline(sess, false))
-	require.Empty(t, sess.outbox)
+	require.Zero(t, sess.outbox.len())
 
 	require.True(t, server.advanceOffline(sess, true))
-	require.Len(t, sess.outbox, 1)
-	require.Equal(t, []byte("new"), (<-sess.outbox).Payload)
+	require.Equal(t, 1, sess.outbox.len())
+	require.Equal(t, []byte("new"), outboxNext(t, sess).Payload)
 }
 
 func TestLivePersistentQoS1HonorsBoundedReceiveWindow(t *testing.T) {
@@ -162,7 +162,7 @@ func TestLivePersistentQoS1HonorsBoundedReceiveWindow(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, 1, delivered)
 	}
-	require.Eventually(t, func() bool { return len(sess.outbox) == 3 }, time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return sess.outbox.len() == 3 }, time.Second, time.Millisecond)
 	require.Eventually(t, func() bool {
 		sess.inflightMu.Lock()
 		defer sess.inflightMu.Unlock()
@@ -188,21 +188,19 @@ func TestDurableQoS1WrapCollisionWaitsForPacketIDSettlement(t *testing.T) {
 		require.NoError(t, store.EnqueueOffline(t.Context(), sess.clientID, sess.queueGeneration, msg))
 	}
 	require.True(t, server.refillOffline(sess))
-	first := <-sess.outbox
+	first := outboxNext(t, sess)
 	require.Equal(t, []byte("first"), first.Payload)
 	require.Equal(t, uint16(1), first.PacketID)
 	require.False(t, first.Dup)
-	select {
-	case packet := <-sess.outbox:
+	if packet := sess.outbox.pop(0); packet != nil {
 		t.Fatalf("wrapped identity was sent concurrently as packet %d", packet.PacketID)
-	default:
 	}
 
 	// Settling the current owner wakes refill. The wrapped queue identity can
 	// now safely reuse packet 1, and its prior claim makes the retry DUP.
 	require.True(t, server.handlePubAck(sess, first.PacketID))
-	require.Eventually(t, func() bool { return len(sess.outbox) == 1 }, time.Second, time.Millisecond)
-	wrapped := <-sess.outbox
+	require.Eventually(t, func() bool { return sess.outbox.len() == 1 }, time.Second, time.Millisecond)
+	wrapped := outboxNext(t, sess)
 	require.Equal(t, []byte("wrapped"), wrapped.Payload)
 	require.Equal(t, first.PacketID, wrapped.PacketID)
 	require.True(t, wrapped.Dup)
@@ -220,12 +218,12 @@ func TestDurableQoS1IdentityWaitsForRestoredQoS2PacketID(t *testing.T) {
 	}))
 
 	require.True(t, server.refillOffline(sess))
-	require.Empty(t, sess.outbox)
+	require.Zero(t, sess.outbox.len())
 	sess.inflightMu.Lock()
 	delete(sess.inflightQoS2, 7)
 	sess.inflightMu.Unlock()
 	require.True(t, server.refillOffline(sess))
-	publish := <-sess.outbox
+	publish := outboxNext(t, sess)
 	require.Equal(t, uint16(7), publish.PacketID)
 	require.Equal(t, []byte("blocked"), publish.Payload)
 	require.True(t, publish.Dup)
@@ -254,7 +252,7 @@ func TestOfflineRefillWaitsForOlderDeliveriesToReleaseCredit(t *testing.T) {
 	delete(sess.qos2Sent, 100)
 	require.True(t, server.refillOffline(sess))
 	require.Len(t, sess.offlineDeliveries, 1)
-	require.Len(t, sess.outbox, 1)
+	require.Equal(t, 1, sess.outbox.len())
 	require.Empty(t, sess.pendingQoS2)
 }
 
@@ -271,10 +269,10 @@ func TestDurableQoS1CollisionRefillsAfterDirectQoS1Ack(t *testing.T) {
 	}))
 
 	require.True(t, server.refillOffline(sess))
-	require.Empty(t, sess.outbox)
+	require.Zero(t, sess.outbox.len())
 	require.True(t, sess.offlineMore)
 	require.True(t, server.handlePubAck(sess, 11))
-	publish := <-sess.outbox
+	publish := outboxNext(t, sess)
 	require.Equal(t, uint16(11), publish.PacketID)
 	require.Equal(t, []byte("waiting"), publish.Payload)
 	require.True(t, publish.Dup)
@@ -349,7 +347,7 @@ func TestPeerLiveQoS1ReturnsDurableFailureButSharedDeliveryStaysDirect(t *testin
 		require.NoError(t, err)
 		_, err = server.ReceivePeerPublish(t.Context(), wire)
 		require.ErrorContains(t, err, "injected durable enqueue failure")
-		require.Empty(t, sess.outbox)
+		require.Zero(t, sess.outbox.len())
 	})
 
 	t.Run("shared", func(t *testing.T) {
@@ -363,7 +361,7 @@ func TestPeerLiveQoS1ReturnsDurableFailureButSharedDeliveryStaysDirect(t *testin
 		delivered, err := server.ReceivePeerPublish(t.Context(), wire)
 		require.NoError(t, err)
 		require.Equal(t, 1, delivered)
-		require.Equal(t, []byte("payload"), (<-sess.outbox).Payload)
+		require.Equal(t, []byte("payload"), outboxNext(t, sess).Payload)
 	})
 }
 
@@ -414,12 +412,9 @@ func TestDurableQoS1AcksBatchWhileSettlementIsInFlight(t *testing.T) {
 	for range 3 {
 		_, err := srv.route("jobs/batched", []byte("ack"), 1, Properties{})
 		require.NoError(t, err)
-		select {
-		case packet := <-sess.outbox:
-			ids = append(ids, packet.PacketID)
-		case <-time.After(time.Second):
-			t.Fatal("timed out waiting for a durable publish")
-		}
+		packet := sess.outbox.pop(time.Second)
+		require.NotNil(t, packet, "timed out waiting for a durable publish")
+		ids = append(ids, packet.PacketID)
 	}
 	require.True(t, srv.handlePubAck(sess, ids[0]))
 	select {
@@ -497,11 +492,40 @@ func TestLiveQoS1RefillDeliversEnqueueDuringClaim(t *testing.T) {
 	}
 	release()
 	for _, payload := range []string{"first", "second"} {
-		select {
-		case packet := <-sess.outbox:
-			require.Equal(t, payload, string(packet.Payload))
-		case <-time.After(time.Second):
-			t.Fatalf("subscriber did not receive %q", payload)
-		}
+		packet := sess.outbox.pop(time.Second)
+		require.NotNil(t, packet, "subscriber did not receive %q", payload)
+		require.Equal(t, payload, string(packet.Payload))
+	}
+}
+
+// A session queue keeps at most mqtt.prefetch QoS 1 deliveries unacknowledged
+// under a larger Receive Maximum, as RabbitMQ's mqtt.prefetch does
+// (https://www.rabbitmq.com/docs/mqtt, Flow Control); the setting raises or
+// lowers it.
+func TestPersistentQoS1WindowIsMQTTPrefetch(t *testing.T) {
+	for _, tc := range []struct {
+		prefetch, want int
+	}{{0, DefaultPrefetch}, {4, 4}, {10, 10}, {defaultOutboxSize + 1, defaultOutboxSize + 1}, {2000, 2000}} {
+		t.Run(fmt.Sprint(tc.prefetch), func(t *testing.T) {
+			require.Equal(t, 16, DefaultPrefetch)
+			store := newTestClusterStore(t, 7, clustermqtt.NewMachine(nil), newMemOfflineStore())
+			claim := claimPersistentTestSession(t, store, "prefetch-window")
+			server := NewServer(Config{PersistentStore: store, Prefetch: tc.prefetch})
+			sess := readyPersistentTestSession("prefetch-window", &claim)
+			sess.receiveMaximum = uint16(max(2*DefaultPrefetch, tc.want+1))
+			require.Greater(t, int(sess.receiveMaximum), tc.want, "the client's Receive Maximum does not bind")
+			// No writer runs, so the whole window waits in the outbox the
+			// gateway sizes for this session: above defaultOutboxSize too.
+			sess.outbox = server.newSessionOutbox(sess)
+			for i := range max(20, tc.want+1) {
+				require.NoError(t, store.EnqueueOffline(t.Context(), sess.clientID, sess.queueGeneration,
+					OfflineMessage{QueueMessageID: uint64(i + 1), Topic: "jobs/one", Payload: []byte{byte(i)}, QoS: 1}))
+			}
+			require.True(t, server.refillOffline(sess))
+			require.Equal(t, tc.want, sess.outbox.len())
+			sess.inflightMu.Lock()
+			defer sess.inflightMu.Unlock()
+			require.Len(t, sess.offlineDeliveries, tc.want)
+		})
 	}
 }

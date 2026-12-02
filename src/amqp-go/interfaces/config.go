@@ -174,6 +174,11 @@ type MQTTConfig struct {
 	TLSKeyFile    string `json:"tls_key_file"`
 	WSEnabled     bool   `json:"ws_enabled"` // default false
 	WSAddress     string `json:"ws_address"` // default "127.0.0.1:8083"
+	// Prefetch is RabbitMQ's mqtt.prefetch: the most QoS 1 PUBLISH packets a
+	// session's queue has delivered and not yet had acknowledged. A client's
+	// MQTT 5 Receive Maximum lowers it. Default 16 (RabbitMQ: 10); at most
+	// 2000, the consumer credit cap AMQP prefetch is clamped to.
+	Prefetch int `json:"prefetch"`
 }
 
 // ManagementConfig configures the management (control-plane) HTTP surface.

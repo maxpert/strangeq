@@ -22,8 +22,11 @@ import (
 // behind its predecessor, which settles first.
 //
 // Everything that is not the plain case goes through the synchronous path: a
-// full shard, a refusal before the log, a single message, a fanout. That path
-// first settles the whole window, so it never overtakes an issued batch.
+// full shard, a refusal before the log, a fanout. That path first settles the
+// whole window, so it never overtakes an issued batch. A single message is the
+// plain case: a slow publisher's messages are pipelined, as a RabbitMQ quorum
+// queue pipelines each publish to its leader, instead of waiting one commit
+// each.
 
 const (
 	// clusterWindowBatches is the most batches one connection keeps in flight.
@@ -114,6 +117,14 @@ func (w *clusterPublishWindow) pending() int {
 		return 0
 	}
 	return len(w.entries)
+}
+
+// inFlightBytes is the wire bytes of the issued, unsettled batches.
+func (w *clusterPublishWindow) inFlightBytes() int {
+	if w == nil {
+		return 0
+	}
+	return w.bytes
 }
 
 // predecessor is the last sequence of the newest unsettled batch of this
@@ -359,7 +370,7 @@ func (p *clusterPublishBurst) issue() error {
 		p.window = w
 	}
 	p.publisher = clusterPublisherFor(p.conn, p.channelID)
-	if p.publisher == nil || len(p.items) < 2 || p.broker.capacity.hinted.Load() != 0 {
+	if p.publisher == nil || p.broker.capacity.hinted.Load() != 0 {
 		return p.flush()
 	}
 	route := p.routeBurst(0)

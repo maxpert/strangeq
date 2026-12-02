@@ -17,12 +17,15 @@ func TestSessionWriterBatchesQueuedWebSocketPublishesInOrder(t *testing.T) {
 	if err := reader.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
+	const queued = 8
 	session := &clientSession{
 		conn: newWSConn(server, nil, DefaultMaxWSFrameSize), protocolLevel: ProtocolMQTT50,
-		outbox: make(chan *PublishPacket, 8), done: make(chan struct{}),
+		outbox: newPublishOutbox(queued), done: make(chan struct{}),
 	}
-	for i := range cap(session.outbox) {
-		session.outbox <- &PublishPacket{Topic: "bench/topic", Payload: fmt.Appendf(nil, "%d", i)}
+	for i := range queued {
+		if !session.outbox.push(&PublishPacket{Topic: "bench/topic", Payload: fmt.Appendf(nil, "%d", i)}) {
+			t.Fatalf("packet %d did not fit", i)
+		}
 	}
 	session.startWriter()
 	defer func() {
@@ -34,7 +37,7 @@ func TestSessionWriterBatchesQueuedWebSocketPublishesInOrder(t *testing.T) {
 		t.Fatalf("WebSocket frame opcode=%d: %v", opcode, err)
 	}
 	stream := bytes.NewReader(data)
-	for i := range cap(session.outbox) {
+	for i := range queued {
 		decoded, err := ReadPacket(stream, ProtocolMQTT50, DefaultMaxPacketSize)
 		if err != nil || string(decoded.(*PublishPacket).Payload) != fmt.Sprint(i) {
 			t.Fatalf("packet %d: %v (%v)", i, decoded, err)
@@ -74,8 +77,8 @@ func TestPublishCodecStreamAndSliceOwnership(t *testing.T) {
 
 func TestRouteLocalDeliversReadyRecipientsDuringSessionReplay(t *testing.T) {
 	broker := NewServer(Config{})
-	waiting := &clientSession{outbox: make(chan *PublishPacket, 1), ready: make(chan struct{}), done: make(chan struct{})}
-	ready := &clientSession{outbox: make(chan *PublishPacket, 1), ready: make(chan struct{}), done: make(chan struct{})}
+	waiting := &clientSession{outbox: newPublishOutbox(1), ready: make(chan struct{}), done: make(chan struct{})}
+	ready := &clientSession{outbox: newPublishOutbox(1), ready: make(chan struct{}), done: make(chan struct{})}
 	ready.markReady()
 	defer waiting.markReady()
 	broker.clients["a-waiting"] = waiting
@@ -90,15 +93,11 @@ func TestRouteLocalDeliversReadyRecipientsDuringSessionReplay(t *testing.T) {
 		}
 		result <- delivered
 	}()
-	select {
-	case <-ready.outbox:
-	case <-time.After(time.Second):
+	if ready.outbox.pop(time.Second) == nil {
 		t.Fatal("ready subscriber was blocked behind session replay")
 	}
-	select {
-	case <-waiting.outbox:
+	if waiting.outbox.pop(0) != nil {
 		t.Fatal("live traffic arrived before replay completed")
-	default:
 	}
 	waiting.markReady()
 	select {

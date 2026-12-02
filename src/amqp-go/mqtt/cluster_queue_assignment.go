@@ -14,9 +14,10 @@ func (s *ClusterQueueStore) drainSessionAssignments(
 	sess *clientSession,
 	queue string,
 	room int,
+	window int,
 ) ([]OfflineMessage, bool, error) {
 	if sess.offlineAssignment == nil {
-		credit := min(uint32(registeredOfflineWindow), uint32(sess.receiveMaximum))
+		credit := uint32(window)
 		assignment, err := s.broker.OpenQueueAssignment(ctx, queue, credit)
 		if errors.Is(err, interfaces.ErrQueueNotFound) {
 			return nil, false, nil

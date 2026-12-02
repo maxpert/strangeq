@@ -527,5 +527,30 @@ func TestConfig_MemoryWatermarkAbsoluteAcceptsInformationUnits(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, cfg.ResourceAlarms.MemoryHighWatermarkAbsolute)
 	require.Zero(t, *cfg.ResourceAlarms.MemoryHighWatermarkAbsolute)
+}
 
+// mqtt.prefetch is RabbitMQ's key (https://www.rabbitmq.com/docs/mqtt, Flow
+// Control); it must be positive.
+func TestConfig_MQTTPrefetch(t *testing.T) {
+	cfg, _, err := LoadConfig(writeConfigFile(t, "mqtt:\n  enabled: true\n"))
+	require.NoError(t, err)
+	require.Equal(t, 16, cfg.MQTT.Prefetch)
+	require.NoError(t, cfg.Validate())
+	cfg, _, err = LoadConfig(writeConfigFile(t, "mqtt:\n  enabled: true\n  prefetch: 10\n"))
+	require.NoError(t, err)
+	require.Equal(t, 10, cfg.MQTT.Prefetch)
+	require.NoError(t, cfg.Validate())
+	cfg, _, err = LoadConfig(writeConfigFile(t, "mqtt:\n  enabled: true\n  prefetch: 0\n"))
+	require.NoError(t, err)
+	require.ErrorContains(t, cfg.Validate(), "mqtt.prefetch")
+	cfg, _, err = LoadConfig(writeConfigFile(t, "mqtt:\n  enabled: true\n  prefetch: 2000\n"))
+	require.NoError(t, err)
+	require.NoError(t, cfg.Validate(), "the consumer credit cap, the largest window")
+	cfg, _, err = LoadConfig(writeConfigFile(t, "mqtt:\n  enabled: true\n  prefetch: 2001\n"))
+	require.NoError(t, err)
+	require.ErrorContains(t, cfg.Validate(), "mqtt.prefetch", "a window above the consumer credit cap")
+	zero := &AMQPConfig{}
+	require.NoError(t, zero.Load(writeConfigFile(t, validYAMLWithStorageExtra("mqtt:\n  enabled: true\n"))),
+		"a zero-value Load seeds the default")
+	require.Equal(t, 16, zero.MQTT.Prefetch)
 }

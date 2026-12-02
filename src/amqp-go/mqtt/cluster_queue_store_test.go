@@ -101,13 +101,13 @@ func TestClusterQueueStoreDrainUsesOneClaimBatchWithoutEmptyTail(t *testing.T) {
 	const queue = "\x00mqtt.batch-test"
 	store, _, submitter := newClusterQueueStoreTestRig(t)
 	require.NoError(t, store.EnsureQueue(t.Context(), queue, nil))
-	for i := range offlineReplayBatch {
+	for i := range DefaultPrefetch {
 		require.NoError(t, store.Enqueue(t.Context(), queue, OfflineMessage{Topic: "jobs", Payload: []byte{byte(i)}, QoS: 1}, 0))
 	}
 
-	messages, err := store.Drain(t.Context(), queue, offlineReplayBatch)
+	messages, err := store.Drain(t.Context(), queue, DefaultPrefetch)
 	require.NoError(t, err)
-	require.Len(t, messages, offlineReplayBatch)
+	require.Len(t, messages, DefaultPrefetch)
 	for i := range messages {
 		require.Equal(t, []byte{byte(i)}, messages[i].Payload)
 		require.NotZero(t, messages[i].DeliveryID)
@@ -190,12 +190,9 @@ func TestClusterQueueMQTTAckDoesNotWriteAnEmptyClaim(t *testing.T) {
 	count, err := srv.route("jobs/one", []byte("one"), 1, Properties{})
 	require.NoError(t, err)
 	require.Equal(t, 1, count)
-	select {
-	case publication := <-sess.outbox:
-		require.True(t, srv.handlePubAck(sess, publication.PacketID))
-	case <-time.After(3 * time.Second):
-		t.Fatal("MQTT subscriber did not receive the queued payload")
-	}
+	publication := sess.outbox.pop(3 * time.Second)
+	require.NotNil(t, publication, "MQTT subscriber did not receive the queued payload")
+	require.True(t, srv.handlePubAck(sess, publication.PacketID))
 
 	require.Eventually(t, func() bool { return sess.offlineWork.Load() == 0 }, 3*time.Second, time.Millisecond)
 	queue := OfflineSessionQueueNameForGeneration(sess.clientID, sess.queueGeneration)

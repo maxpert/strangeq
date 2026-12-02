@@ -265,6 +265,10 @@ mqtt:
   address: "127.0.0.1:1883"
   # Maximum MQTT packet size in bytes (default 16 MiB)
   maxpacketsize: 16777216
+  # Most unacknowledged QoS 1 deliveries per session queue (RabbitMQ's mqtt.prefetch;
+  # default 16; RabbitMQ's is 10). At most 2000: higher values are refused, as AMQP consumer
+  # prefetch above 2000 is clamped to 2000. A client's MQTT 5 Receive Maximum lowers it.
+  prefetch: 16
   # Enable TLS for MQTT connections (MQTTS, standard port 8883)
   tlsenabled: false
   # Path to TLS certificate file (required if mqtt.tlsenabled is true, PEM)
