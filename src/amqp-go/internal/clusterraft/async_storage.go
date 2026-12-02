@@ -46,6 +46,7 @@ func (g *Group) flush(syncWrites bool) error {
 				g.send(message)
 			}
 		}
+		g.noteProposalsSent(job.append)
 		if job.append == nil {
 			g.releaseCharges(charge, inbound)
 		} else {

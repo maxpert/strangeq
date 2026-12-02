@@ -18,7 +18,7 @@ func (g *Group) proposeOrdinary(command []byte, gather time.Duration) error {
 			g.scheduleProposalGather(gather)
 			return nil
 		}
-		return g.node.Propose(command)
+		return g.proposeCommand(command)
 	}
 	// Submit both entries before Raft emits the first replication message.
 	// Leave room for both entries' protobuf fields.
@@ -27,6 +27,9 @@ func (g *Group) proposeOrdinary(command []byte, gather time.Duration) error {
 			Type: pb.MsgProp.Enum(), From: new(g.cfg.ID),
 			Entries: []*pb.Entry{{Data: previous}, {Data: command}},
 		})
+		if err == nil {
+			g.noteProposed(2)
+		}
 		if !errors.Is(err, raft.ErrProposalDropped) {
 			g.finishRejectedGatheredProposal(previous, err)
 			return err
@@ -34,8 +37,8 @@ func (g *Group) proposeOrdinary(command []byte, gather time.Duration) error {
 	}
 	// A rejected vector appended neither entry. Preserve per-command
 	// admission when only one fits in the remaining Raft allowance.
-	g.finishRejectedGatheredProposal(previous, g.node.Propose(previous))
-	err := g.node.Propose(command)
+	g.finishRejectedGatheredProposal(previous, g.proposeCommand(previous))
+	err := g.proposeCommand(command)
 	if err != nil {
 		// The prior proposal might still have been accepted and needs a drive.
 		if driveErr := g.drive(false); driveErr != nil {
@@ -47,8 +50,43 @@ func (g *Group) proposeOrdinary(command []byte, gather time.Duration) error {
 
 func (g *Group) flushGatheredProposal() {
 	if command := g.takeGatheredProposal(); command != nil {
-		g.finishRejectedGatheredProposal(command, g.node.Propose(command))
+		g.finishRejectedGatheredProposal(command, g.proposeCommand(command))
 	}
+}
+
+func (g *Group) proposeCommand(command []byte) error {
+	err := g.node.Propose(command)
+	if err == nil {
+		g.noteProposed(1)
+	}
+	return err
+}
+
+// noteProposed stamps n commands RawNode just accepted. Proposals are not
+// forwarded, so only a leader stamps.
+func (g *Group) noteProposed(n int) {
+	now := time.Now()
+	for range n {
+		g.proposedAt = append(g.proposedAt, now)
+	}
+}
+
+// noteProposalsSent records the wait of every stamped command once a Ready
+// takes their entries: an append holds every unstable entry, and the leader's
+// MsgApp for an entry is emitted in the Ready that holds it. A replica that
+// lost leadership drops its stamps unrecorded, since a new leader can replace
+// those entries.
+func (g *Group) noteProposalsSent(storage *pb.Message) {
+	if len(g.proposedAt) == 0 || len(storage.GetEntries()) == 0 {
+		return
+	}
+	if g.node.BasicStatus().RaftState == raft.StateLeader {
+		now := time.Now()
+		for _, at := range g.proposedAt {
+			g.store.node.writer.stats.proposeSend.observe(now.Sub(at))
+		}
+	}
+	g.proposedAt = g.proposedAt[:0]
 }
 
 func (g *Group) finishRejectedGatheredProposal(command []byte, err error) {

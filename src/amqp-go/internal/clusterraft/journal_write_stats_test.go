@@ -82,9 +82,17 @@ func TestJournalWriteStatsTimesBusyAndIdle(t *testing.T) {
 }
 
 func TestJournalWriteStatsAddSumsEveryField(t *testing.T) {
-	a := JournalWriteStats{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
-	b := JournalWriteStats{10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110}
-	require.Equal(t, JournalWriteStats{11, 22, 33, 44, 55, 66, 77, 88, 99, 110, 121}, a.Add(b))
+	histogram := func(scale uint64) LatencyHistogram {
+		var h LatencyHistogram
+		for i := range h.Counts {
+			h.Counts[i] = scale * uint64(i+1)
+		}
+		h.SumNanos = scale * 1000
+		return h
+	}
+	a := JournalWriteStats{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, histogram(1)}
+	b := JournalWriteStats{10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, histogram(10)}
+	require.Equal(t, JournalWriteStats{11, 22, 33, 44, 55, 66, 77, 88, 99, 110, 121, histogram(11)}, a.Add(b))
 }
 
 func TestNodeJournalWriteStatsCountsWritesAndBusyRefusals(t *testing.T) {

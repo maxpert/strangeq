@@ -168,6 +168,7 @@ type Group struct {
 	appending                                     *appendJob
 	proposalGather                                *time.Timer
 	gatheredProposal                              []byte
+	proposedAt                                    []time.Time // commands RawNode accepted, not yet in a taken Ready; under mu
 	bufferedOps                                   int
 	bufferedBytes                                 uint64
 	maxReadyInputBytes                            uint64

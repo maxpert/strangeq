@@ -121,3 +121,25 @@ func TestIO0ClusterTelemetryReadsTheSourceOnEveryScrape(t *testing.T) {
 		}
 	}
 }
+
+func TestClusterTelemetryProposeSendIsCumulative(t *testing.T) {
+	var tel cluster.Telemetry
+	last := len(clusterraft.LatencyBounds)
+	tel.Write.ProposeSend.Counts[0], tel.Write.ProposeSend.Counts[4], tel.Write.ProposeSend.Counts[last] = 1, 2, 3
+	tel.Write.ProposeSend.SumNanos = 2e9
+	f := gatherClusterTelemetry(t, func() (cluster.Telemetry, bool) { return tel, true })
+	family := f["amqp_cluster_raft_propose_send_seconds"]
+	require.NotNil(t, family)
+	h := family.GetMetric()[0].GetHistogram()
+	require.EqualValues(t, 6, h.GetSampleCount(), "the overflow slot counts toward the total")
+	require.Equal(t, 2.0, h.GetSampleSum())
+	cumulative := make(map[float64]uint64)
+	for _, b := range h.GetBucket() {
+		cumulative[b.GetUpperBound()] = b.GetCumulativeCount()
+	}
+	require.Len(t, cumulative, last)
+	require.EqualValues(t, 1, cumulative[clusterraft.LatencyBounds[0].Seconds()])
+	require.EqualValues(t, 1, cumulative[clusterraft.LatencyBounds[3].Seconds()])
+	require.EqualValues(t, 3, cumulative[clusterraft.LatencyBounds[4].Seconds()])
+	require.EqualValues(t, 3, cumulative[clusterraft.LatencyBounds[last-1].Seconds()])
+}

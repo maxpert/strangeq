@@ -5,6 +5,7 @@ import (
 
 	"github.com/maxpert/amqp-go/internal/cluster"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
+	"github.com/maxpert/amqp-go/internal/clusterraft"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -23,7 +24,7 @@ type clusterTelemetry struct {
 	dirSyncs, dirSyncSeconds                             *prometheus.Desc
 	retention, extents, punchSyncs, punchFailures        *prometheus.Desc
 	recentHits, recentMisses, recentMissBytes            *prometheus.Desc
-	groupsLed                                            *prometheus.Desc
+	groupsLed, proposeSend                               *prometheus.Desc
 	appliedEntries, appliedBytes                         *prometheus.Desc
 	deliveries, deliveryBytes                            *prometheus.Desc
 	deadLetterReadBytes, borrowedReadBytes               *prometheus.Desc
@@ -61,7 +62,8 @@ func RegisterClusterTelemetry(reg prometheus.Registerer, source func() (cluster.
 		recentMisses:    desc("cluster_journal_recent_entry_misses_total", "Raft entry reads that went to disk"),
 		recentMissBytes: desc("cluster_journal_recent_entry_miss_bytes_total", "Bytes the missed entry reads took from disk"),
 
-		groupsLed: desc("cluster_raft_groups_led", "Data shards this node currently leads"),
+		groupsLed:   desc("cluster_raft_groups_led", "Data shards this node currently leads"),
+		proposeSend: desc("cluster_raft_propose_send_seconds", "Leader wait from Raft accepting a proposal to the Ready that sends its entry to the followers"),
 
 		appliedEntries: desc("cluster_applied_entries_total", "Entries the queue machines applied, by command kind (exchange for exchange entries)", "kind"),
 		appliedBytes:   desc("cluster_applied_bytes_total", "Bytes of the entries the queue machines applied, by command kind", "kind"),
@@ -81,7 +83,7 @@ func (c *clusterTelemetry) Describe(ch chan<- *prometheus.Desc) {
 	for _, d := range []*prometheus.Desc{
 		c.frames, c.syncs, c.records, c.entries, c.bytes, c.busyRefusals, c.busySeconds, c.idleSeconds, c.syncSeconds,
 		c.dirSyncs, c.dirSyncSeconds, c.retention, c.extents, c.punchSyncs, c.punchFailures,
-		c.recentHits, c.recentMisses, c.recentMissBytes, c.groupsLed, c.appliedEntries, c.appliedBytes,
+		c.recentHits, c.recentMisses, c.recentMissBytes, c.groupsLed, c.proposeSend, c.appliedEntries, c.appliedBytes,
 		c.deliveries, c.deliveryBytes, c.deadLetterReadBytes, c.borrowedReadBytes,
 		c.dictBatches, c.dictHeadedRecords,
 	} {
@@ -132,6 +134,7 @@ func (c *clusterTelemetry) Collect(ch chan<- prometheus.Metric) {
 	counter(c.recentMisses, float64(r.RecentMisses))
 	counter(c.recentMissBytes, float64(r.MissBytes))
 	gauge(c.groupsLed, float64(t.GroupsLed))
+	ch <- latencyHistogram(c.proposeSend, w.ProposeSend)
 
 	q := t.Queue
 	for kind := range q.AppliedEntries {
@@ -156,4 +159,15 @@ func (c *clusterTelemetry) Collect(ch chan<- prometheus.Metric) {
 	counter(c.borrowedReadBytes, float64(q.BorrowedReadBytes))
 	counter(c.dictBatches, float64(q.DictBatches))
 	counter(c.dictHeadedRecords, float64(q.DictHeadedRecords))
+}
+
+// latencyHistogram turns per-bucket counts into Prometheus's cumulative form.
+func latencyHistogram(d *prometheus.Desc, h clusterraft.LatencyHistogram) prometheus.Metric {
+	buckets := make(map[float64]uint64, len(clusterraft.LatencyBounds))
+	var cumulative uint64
+	for i, bound := range clusterraft.LatencyBounds {
+		cumulative += h.Counts[i]
+		buckets[bound.Seconds()] = cumulative
+	}
+	return prometheus.MustNewConstHistogram(d, h.Count(), float64(h.SumNanos)*1e-9, buckets)
 }
