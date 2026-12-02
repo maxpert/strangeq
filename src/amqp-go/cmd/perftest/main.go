@@ -8,9 +8,9 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"os/signal"
-	"sort"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -51,27 +51,51 @@ func nextConsumerTag() string {
 	return fmt.Sprintf("perftest-%s-%d", perftestRunID, perftestConsumers.Add(1))
 }
 
-// latencyStampBytes is the publish time every body starts with: big-endian
-// Unix nanoseconds. The AMQP timestamp property is whole seconds, too coarse
-// for publish-to-consume latency, so like RabbitMQ PerfTest the time travels in
-// the body and works against any broker.
-const latencyStampBytes = 8
+// A body starts with its send stamps, big-endian Unix nanoseconds: bytes
+// [0:8] the scheduled send time and, from 16 bytes, [8:16] the actual send
+// time. With -rate the scheduled time is the pacer's due time, so a publisher
+// that falls behind still charges the delay to the messages it held back
+// (coordinated omission); without -rate both are the send time. The AMQP
+// timestamp property is whole seconds, too coarse for latency, so like
+// RabbitMQ PerfTest the times travel in the body and work against any broker.
+const (
+	latencyStampBytes = 8
+	actualStampBytes  = 16
+)
 
-func stampBody(body []byte, sent time.Time) {
-	binary.BigEndian.PutUint64(body, uint64(sent.UnixNano()))
+func stampBody(body []byte, sched, sent time.Time) {
+	binary.BigEndian.PutUint64(body, uint64(sched.UnixNano()))
+	if len(body) >= actualStampBytes {
+		binary.BigEndian.PutUint64(body[latencyStampBytes:], uint64(sent.UnixNano()))
+	}
 }
 
-// bodyLatency is now minus the body's publish stamp; false when the body is
-// too short to carry one or carries none.
-func bodyLatency(body []byte, now time.Time) (time.Duration, bool) {
+// bodyStamps reads the scheduled and actual send times; actual falls back to
+// scheduled in a body too short to carry it. false when the body carries none.
+func bodyStamps(body []byte) (sched, actual int64, ok bool) {
 	if len(body) < latencyStampBytes {
-		return 0, false
+		return 0, 0, false
 	}
-	sent := int64(binary.BigEndian.Uint64(body))
-	if sent == 0 {
-		return 0, false
+	sched = int64(binary.BigEndian.Uint64(body))
+	if sched == 0 {
+		return 0, 0, false
 	}
-	return time.Duration(now.UnixNano() - sent), true
+	actual = sched
+	if len(body) >= actualStampBytes {
+		if a := int64(binary.BigEndian.Uint64(body[latencyStampBytes:])); a != 0 {
+			actual = a
+		}
+	}
+	return sched, actual, true
+}
+
+// sendStamps is a message's (scheduled, actual) send time: due is the pacer's
+// due time (zero without -rate), sent the moment the publish is written.
+func sendStamps(due, sent time.Time) (time.Time, time.Time) {
+	if due.IsZero() {
+		return sent, sent
+	}
+	return due, sent
 }
 
 // latencyHistogram wraps HDR histogram with a mutex for concurrent access.
@@ -122,6 +146,20 @@ func (h *latencyHistogram) totalCount() int64 {
 	return v
 }
 
+// bars is the histogram as [upper bound µs, count] for every non-empty bar.
+func (h *latencyHistogram) bars() [][2]int64 {
+	h.mu.Lock()
+	d := h.hist.Distribution()
+	h.mu.Unlock()
+	out := [][2]int64{}
+	for _, b := range d {
+		if b.Count > 0 {
+			out = append(out, [2]int64{b.To, b.Count})
+		}
+	}
+	return out
+}
+
 // stats holds all counters shared across goroutines.
 type stats struct {
 	published atomic.Int64
@@ -147,15 +185,74 @@ type stats struct {
 	dlqDelivered atomic.Int64
 	dlx          bool
 
-	consumerLatency *latencyHistogram
-	confirmLatency  *latencyHistogram
+	// copies is how many deliveries each confirmed message makes (fanout,
+	// streams); lagBound is -max-lag (0 = off).
+	copies   int64
+	lagBound int64
+
+	// latSched and latActual are publish-to-consume latency from the scheduled
+	// and the actual send time, for messages scheduled in [latFrom, latTo)
+	// (Unix ns): the measured window.
+	latSched, latActual *latencyHistogram
+	latFrom, latTo      atomic.Int64
+	confirmLatency      *latencyHistogram
+
+	// Backlog mode: confirmed reaching 10% and 100% of N, consumed reaching 5%,
+	// 95% and 100% of the target. nil otherwise.
+	confMarks, consMarks *countMarks
 }
 
 func newStats() *stats {
-	return &stats{
-		consumerLatency: newLatencyHistogram(),
-		confirmLatency:  newLatencyHistogram(),
+	st := &stats{
+		copies:         1,
+		latSched:       newLatencyHistogram(),
+		latActual:      newLatencyHistogram(),
+		confirmLatency: newLatencyHistogram(),
 	}
+	st.setLatencyWindow(math.MinInt64, math.MaxInt64)
+	return st
+}
+
+func (st *stats) setLatencyWindow(from, to int64) {
+	st.latFrom.Store(from)
+	st.latTo.Store(to)
+}
+
+// inLatencyWindow: only messages scheduled inside the measured window count.
+func (st *stats) inLatencyWindow(sched int64) bool {
+	return sched >= st.latFrom.Load() && sched < st.latTo.Load()
+}
+
+// recordLatency records both latencies of a delivery whose scheduled send is
+// in the window, whenever it arrives (the drain included).
+func (st *stats) recordLatency(body []byte, now time.Time) {
+	sched, actual, ok := bodyStamps(body)
+	if !ok || !st.inLatencyWindow(sched) {
+		return
+	}
+	n := now.UnixNano()
+	st.latSched.record(time.Duration(n - sched))
+	st.latActual.record(time.Duration(n - actual))
+}
+
+// received is the consumed count: DLQ deliveries in a -dlx run.
+func (st *stats) received() int64 {
+	if st.dlx {
+		return st.dlqDelivered.Load()
+	}
+	return st.consumed.Load()
+}
+
+func (st *stats) counts() counts {
+	return counts{st.published.Load(), st.confirmed.Load(), st.received()}
+}
+
+// lag is the end-to-end backlog: confirmed copies not yet consumed.
+func (st *stats) lag() int64 { return st.confirmed.Load()*st.copies - st.received() }
+
+// progress moves while anything moves: the stall watchdog's input.
+func (st *stats) progress() int64 {
+	return st.published.Load() + st.confirmed.Load() + st.consumed.Load() + st.rejected.Load() + st.dlqDelivered.Load()
 }
 
 // benchConfig is the fully-resolved configuration for one benchmark run. main()
@@ -166,6 +263,15 @@ type benchConfig struct {
 	producers, consumers, size, prefetch, outstanding int
 	duration, confirmGrace, drainTimeout              time.Duration
 	durable, confirm                                  bool
+
+	// warmup precedes the measured window of length duration. maxLag pauses
+	// publishers while confirmed - consumed exceeds it (0 = off). stallTimeout
+	// exits 3 on no progress (0 = off). deleteQueues deletes the run's queues
+	// at exit. prefillPause holds the full backlog between the two phases of
+	// -prefill.
+	warmup, stallTimeout, prefillPause time.Duration
+	maxLag                             int64
+	deleteQueues                       bool
 
 	// consumerDelay throttles each consumer by sleeping after every ack. It is
 	// a test-only pacing knob (0 in production, no CLI flag) used to force a
@@ -217,16 +323,19 @@ const (
 	roleConsumer = "consumer"
 )
 
-// benchResult is the outcome of a run. Throughput fields are measured over the
-// timed publish window only; completeness fields (target/delivered/lost) are
-// measured after the drain phase. It carries everything printSummary needs, so
-// printSummary stays a pure formatter.
+// benchResult is the outcome of a run. Rates come from the window snapshots
+// (start, end); completeness fields (target/delivered/lost) are measured after
+// the drain phase. It carries everything printSummary needs, so printSummary
+// stays a pure formatter.
 type benchResult struct {
-	windowElapsed time.Duration
+	// start and end are the measured window's edges: the end of the warm-up
+	// and the end of publishing (in backlog mode, the consume phase).
+	start, end snap
+	// pubStart is the backlog publish phase's start barrier.
+	pubStart time.Time
 
-	published        int64 // socket writes (PublishWithContext returned nil)
-	confirmed        int64 // broker-acknowledged (confirm mode)
-	consumedInWindow int64 // consumed at window close, for consumer throughput
+	published int64 // socket writes (PublishWithContext returned nil)
+	confirmed int64 // broker-acknowledged (confirm mode)
 
 	// Completeness, computed after the drain:
 	//   target    = broker-accepted count (confirmed in confirm mode, else published)
@@ -245,6 +354,22 @@ type benchResult struct {
 	dlqDelivered int64 // -dlx: DLQ deliveries
 	reconciled   bool  // -dlx with role all: recon is valid
 	recon        reconcileResult
+
+	drained      bool // every accepted message was consumed
+	drainElapsed time.Duration
+
+	extraFail []string // prefill, consume, delete-queues and RSS failures
+}
+
+func (r benchResult) measured() time.Duration { return r.end.t.Sub(r.start.t) }
+func (r benchResult) window() counts          { return r.end.c.sub(r.start.c) }
+
+// perSec is n over the measured window, 0 when the window is empty.
+func (r benchResult) perSec(n int64) float64 {
+	if secs := r.measured().Seconds(); secs > 0 {
+		return float64(n) / secs
+	}
+	return 0
 }
 
 func main() {
@@ -318,6 +443,18 @@ func (c benchConfig) validate() error {
 	if c.prefill > 0 && (c.dlx || c.roleName() != roleAll) {
 		return fmt.Errorf("-prefill runs both sides in one process: not with -dlx or -role")
 	}
+	if c.warmup < 0 || c.stallTimeout < 0 || c.prefillPause < 0 || c.maxLag < 0 {
+		return fmt.Errorf("-warmup, -stall-timeout, -prefill-pause and -max-lag must be >= 0")
+	}
+	if c.prefill > 0 && (c.warmup > 0 || c.maxLag > 0) {
+		return fmt.Errorf("-prefill times both phases by count: not with -warmup or -max-lag")
+	}
+	if c.prefillPause > 0 && c.prefill == 0 {
+		return fmt.Errorf("-prefill-pause needs -prefill")
+	}
+	if c.maxLag > 0 && (!c.confirm || c.dlx || c.roleName() != roleAll) {
+		return fmt.Errorf("-max-lag bounds confirmed minus consumed: it needs -confirm and both sides in one process, not -dlx or -role")
+	}
 	return nil
 }
 
@@ -329,9 +466,14 @@ func run(args []string) int {
 		url          = fs.String("url", "amqp://guest:guest@localhost:5672/", "AMQP server URL")
 		producers    = fs.Int("producers", 1, "Number of producer goroutines")
 		consumers    = fs.Int("consumers", 1, "Number of consumer goroutines")
-		duration     = fs.Duration("duration", 30*time.Second, "Test run duration")
+		duration     = fs.Duration("duration", 30*time.Second, "Measured window, after -warmup; with -prefill, the cap on the consume phase")
+		warmup       = fs.Duration("warmup", 0, "Warm-up before the measured window: producers run -warmup plus -duration, and window counts, rates and latency cover only the -duration after it")
+		maxLag       = fs.Int64("max-lag", 0, "Pause publishers while confirmed minus consumed exceeds N messages (0 = off); needs -confirm")
+		stallTimeout = fs.Duration("stall-timeout", 0, "Exit 3 with stalled=true in the BENCH_JSON line when published+confirmed+consumed makes no progress for this long after the start barrier (0 = off)")
+		deleteQs     = fs.Bool("delete-queues", false, "At exit, delete every queue this run declared (DLQs included) over a fresh connection; a failed delete fails the run")
+		prefillPause = fs.Duration("prefill-pause", 0, "With -prefill: hold the full backlog this long after the Prefilled line, before the consumers start (excluded from every phase timing)")
 		drainTimeout = fs.Duration("drain-timeout", 30*time.Second, "Max time to drain the consumer backlog after the publish window before counting the remainder as lost")
-		size         = fs.Int("size", 1024, "Message body size in bytes; a body starts with its 8-byte publish time, so smaller sizes are sent as 8 bytes (as RabbitMQ PerfTest pads below its header)")
+		size         = fs.Int("size", 1024, "Message body size in bytes; a body starts with its 8-byte scheduled send time and, from 16 bytes, its 8-byte actual send time, so smaller sizes are sent as 8 bytes (as RabbitMQ PerfTest pads below its header)")
 		confirm      = fs.Bool("confirm", false, "Enable publisher confirms and track confirmed msgs/s; the run FAILS if any publish is never confirmed")
 		confirmGrace = fs.Duration("confirm-grace", 15*time.Second, "How long to wait after the run for outstanding confirms to drain (confirm mode)")
 		outstanding  = fs.Int("outstanding", 1000, "Max unconfirmed publishes in flight per producer (confirm mode; mirrors RabbitMQ PerfTest --confirm). 0 = unbounded")
@@ -371,6 +513,11 @@ func run(args []string) int {
 		prefetch:     *prefetch,
 		outstanding:  *outstanding,
 		duration:     *duration,
+		warmup:       *warmup,
+		maxLag:       *maxLag,
+		stallTimeout: *stallTimeout,
+		deleteQueues: *deleteQs,
+		prefillPause: *prefillPause,
 		confirmGrace: *confirmGrace,
 		drainTimeout: *drainTimeout,
 		durable:      *durable,
@@ -402,7 +549,7 @@ func run(args []string) int {
 		return 2
 	}
 
-	st := newStats()
+	b := newBench(cfg, newStats())
 
 	// runCtx spans the whole run. A signal cancels it so a manual Ctrl-C aborts
 	// the publish window and any in-progress drain (drainToTarget bails on it),
@@ -421,59 +568,21 @@ func run(args []string) int {
 		}
 	}()
 
-	var stopRSS func() int
+	var stopRSS func() string
 	if cfg.rssPid > 0 {
 		stopRSS = newRSSSampler(cfg.rssPid).start(runCtx, time.Second)
 	}
-	var code int
-	if cfg.prefill > 0 {
-		code = runPrefillMode(runCtx, cfg, st)
-	} else {
-		code = runTimed(runCtx, cfg, st)
-	}
-	if stopRSS != nil {
-		code = max(code, stopRSS())
-	}
-	return code
-}
-
-// runTimed is the publish-window run; it returns the process exit code.
-func runTimed(runCtx context.Context, cfg benchConfig, st *stats) int {
-	result := runBenchmark(runCtx, cfg, st)
-	printSummary(result, cfg.confirm, st)
-
 	// Confirm mode is a correctness gate, not just a benchmark: a publish that
-	// is never confirmed (or is nacked) fails the whole run.
-	if cfg.confirm {
-		if result.unconfirmed > 0 || result.nacked > 0 {
-			fmt.Printf("\nFAIL: %d publish(es) never confirmed, %d nacked\n", result.unconfirmed, result.nacked)
-			return 1
-		}
+	// is never confirmed (or is nacked) fails the run; finish lists every reason.
+	if cfg.prefill > 0 {
+		b.runBacklog(runCtx)
+	} else {
+		printSummary(b.runTimed(runCtx), cfg.confirm, b.st)
 	}
-	if result.reconciled && result.recon.missing > 0 {
-		fmt.Printf("\nFAIL: %d confirmed message(s) never reached a DLQ\n", result.recon.missing)
-		return 1
-	}
-	if result.lost > 0 {
-		fmt.Printf("\nFAIL: %d of %d accepted message(s) lost (not delivered by the drain deadline)\n", result.lost, result.target)
-		return 1
-	}
-	if n := st.setupFailures.Load(); n > 0 {
-		fmt.Printf("\nFAIL: %d producer/consumer setup failure(s) (connect, channel or declare)\n", n)
-		return 1
-	}
-	return 0
+	return b.finish(stopRSS)
 }
 
-// runBenchmark spawns producers and consumers, runs the timed publish window,
-// drains the in-flight backlog, and returns the measured result. It never
-// prints or exits, so tests can drive it directly.
-//
-// Producers and consumers have separate lifecycles. Producers stop at
-// cfg.duration (the throughput window). Consumers keep running through a
-// bounded drain phase so the backlog that was in flight at the cutoff (broker
-// queue + amqp091-go client prefetch buffers) is consumed and counted, instead
-// of being frozen and miscounted as loss.
+// benchmarkStart is the start barrier: workers finish setup, then start together.
 type benchmarkStart struct {
 	ready sync.WaitGroup
 	start chan struct{}
@@ -507,7 +616,17 @@ func (b *benchmarkStart) release() {
 	}
 }
 
-func runBenchmark(runCtx context.Context, cfg benchConfig, st *stats) benchResult {
+// runTimed spawns producers and consumers, runs the warm-up and the measured
+// window, drains the in-flight backlog, and returns the result. It prints only
+// progress lines and never exits, so tests can drive it directly.
+//
+// Producers and consumers have separate lifecycles. Producers stop at
+// warmup + duration. Consumers keep running through a
+// bounded drain phase so the backlog that was in flight at the cutoff (broker
+// queue + amqp091-go client prefetch buffers) is consumed and counted, instead
+// of being frozen and miscounted as loss.
+func (b *bench) runTimed(runCtx context.Context) benchResult {
+	cfg, st, pl := b.cfg, b.st, b.pl
 	// The producer timer starts only after connection/channel/topology setup.
 	// Charging setup against short windows made benchmark results depend on
 	// embedded-broker Raft startup rather than publish throughput.
@@ -517,8 +636,6 @@ func runBenchmark(runCtx context.Context, cfg benchConfig, st *stats) benchResul
 	consumeCtx, consumeCancel := context.WithCancel(runCtx)
 	defer consumeCancel()
 
-	st.dlx = cfg.dlx
-	pl := cfg.plan()
 	var recon *reconciler
 	if cfg.dlx && cfg.runsProducers() && cfg.runsConsumers() {
 		recon = newReconciler(cfg.producers)
@@ -572,37 +689,50 @@ func runBenchmark(runCtx context.Context, cfg benchConfig, st *stats) benchResul
 		}
 	}
 
-	// Every worker has now either completed setup or reported failure. Start the
-	// measurement and timeout before releasing successful workers together.
+	// Every worker has now either completed setup or reported failure. Fix the
+	// window and start the timer before releasing successful workers together.
 	start.ready.Wait()
-	startTime := time.Now()
-	windowTimer := time.AfterFunc(cfg.duration, pubCancel)
+	winStart := time.Now().Add(cfg.warmup)
+	st.setLatencyWindow(winStart.UnixNano(), winStart.Add(cfg.duration).UnixNano())
+	windowTimer := time.AfterFunc(cfg.warmup+cfg.duration, pubCancel)
+	// The per-second series runs across warm-up, window and drain, stopping
+	// when consumeCtx is canceled below.
+	b.begin(consumeCtx)
 	start.release()
 
-	// Per-second printer runs across the measured window and the drain phase,
-	// stopping when consumeCtx is canceled below.
-	go printPerSecondStats(consumeCtx, st, nil, 0)
-
-	// 1. Producers finish the throughput window. In confirm mode drainConfirms
-	//    has run inside runProducer, so confirmed/unconfirmed/nacked are final.
-	//    A consumer-only process just runs for the window.
+	// producersDone closes when every producer has returned, confirms drained;
+	// a consumer-only process just runs for the window.
+	producersDone := pubCtx.Done()
 	if cfg.runsProducers() {
-		producerWg.Wait()
-	} else {
-		<-pubCtx.Done()
+		done := make(chan struct{})
+		go func() { producerWg.Wait(); close(done) }()
+		producersDone = done
 	}
+
+	// 1. The window opens at the end of the warm-up (sooner if publishing
+	//    already ended) and closes when publishing ends.
+	warm := time.NewTimer(time.Until(winStart))
+	select {
+	case <-warm.C:
+	case <-pubCtx.Done():
+	case <-producersDone:
+	}
+	warm.Stop()
+	s0 := b.snap()
+	b.update(func(r *benchResult) { r.start = s0 })
+	select {
+	case <-pubCtx.Done():
+	case <-producersDone:
+	}
+	s1 := b.snap()
+	b.update(func(r *benchResult) { r.end = s1 })
 	windowTimer.Stop()
 	pubCancel()
-	windowElapsed := time.Since(startTime)
+	// In confirm mode drainConfirms runs inside runProducer, so once the
+	// producers return confirmed/unconfirmed/nacked are final.
+	<-producersDone
 
-	// 2. Snapshot consumer throughput before the (idle) drain phase, so the
-	//    round-trip rate is measured over the window only and not diluted.
-	consumedInWindow := st.consumed.Load()
-	if cfg.dlx {
-		consumedInWindow = st.dlqDelivered.Load()
-	}
-
-	// 3. Completeness target = what the broker accepted. In confirm mode that is
+	// 2. Completeness target = what the broker accepted. In confirm mode that is
 	//    the confirmed count (broker-acknowledged), not published: published
 	//    counts socket writes, which can include not-yet-confirmed or nacked
 	//    publishes in flight, so subtracting from it would report those as loss
@@ -616,8 +746,9 @@ func runBenchmark(runCtx context.Context, cfg benchConfig, st *stats) benchResul
 	}
 	target *= pl.copies()
 
-	// 4. Drain the in-flight backlog, bounded by drainTimeout. Without local
+	// 3. Drain the in-flight backlog, bounded by drainTimeout. Without local
 	//    consumers there is nothing to wait for.
+	drainStart := time.Now()
 	var delivered int64
 	switch {
 	case !cfg.runsConsumers():
@@ -629,8 +760,9 @@ func runBenchmark(runCtx context.Context, cfg benchConfig, st *stats) benchResul
 	default:
 		delivered = drainToTarget(runCtx, target, cfg.drainTimeout, st)
 	}
+	drainElapsed := time.Since(drainStart)
 
-	// 5. Drain is done (or timed out); stop the consumers.
+	// 4. Drain is done (or timed out); stop the consumers.
 	consumeCancel()
 	consumerWg.Wait()
 
@@ -648,23 +780,30 @@ func runBenchmark(runCtx context.Context, cfg benchConfig, st *stats) benchResul
 		target = rr.confirmed
 	}
 
-	return benchResult{
-		windowElapsed:    windowElapsed,
-		published:        published,
-		confirmed:        confirmed,
-		consumedInWindow: consumedInWindow,
-		target:           target,
-		delivered:        delivered,
-		lost:             lost,
-		unconfirmed:      st.unconfirmed.Load(),
-		nacked:           st.nacked.Load(),
-		role:             cfg.roleName(),
-		dlx:              cfg.dlx,
-		rejected:         st.rejected.Load(),
-		dlqDelivered:     st.dlqDelivered.Load(),
-		reconciled:       recon != nil,
-		recon:            rr,
+	res := benchResult{
+		start:        s0,
+		end:          s1,
+		published:    published,
+		confirmed:    confirmed,
+		target:       target,
+		delivered:    delivered,
+		lost:         lost,
+		unconfirmed:  st.unconfirmed.Load(),
+		nacked:       st.nacked.Load(),
+		role:         cfg.roleName(),
+		dlx:          cfg.dlx,
+		rejected:     st.rejected.Load(),
+		dlqDelivered: st.dlqDelivered.Load(),
+		reconciled:   recon != nil,
+		recon:        rr,
+		drained:      cfg.runsConsumers() && lost == 0,
+		drainElapsed: drainElapsed,
 	}
+	b.update(func(r *benchResult) {
+		res.extraFail = r.extraFail
+		*r = res
+	})
+	return res
 }
 
 // drainDLQ waits until every confirmed message has been seen in a DLQ, the
@@ -695,139 +834,70 @@ func drainToTarget(runCtx context.Context, target int64, timeout time.Duration, 
 	return st.consumed.Load()
 }
 
-// recvSeries collects the per-second recv counts printPerSecondStats observes.
-type recvSeries struct {
-	mu   sync.Mutex
-	recv []int64
-}
-
-func (r *recvSeries) add(v int64) {
-	r.mu.Lock()
-	r.recv = append(r.recv, v)
-	r.mu.Unlock()
-}
-
-func (r *recvSeries) snapshot() []int64 {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return append([]int64(nil), r.recv...)
-}
-
-func printPerSecondStats(ctx context.Context, st *stats, series *recvSeries, publishedAtStart int64) {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-
-	var (
-		lastPub = publishedAtStart
-		lastCon int64
-		sec     int
-
-		lastConf, lastRej, lastDLQ int64
-	)
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			sec++
-			pub := st.published.Load()
-			con := st.consumed.Load()
-			sentRate := pub - lastPub
-			recvRate := con - lastCon
-			lastPub = pub
-			lastCon = con
-			if series != nil {
-				series.add(recvRate)
-			}
-			if st.dlx {
-				cf, rj, dl := st.confirmed.Load(), st.rejected.Load(), st.dlqDelivered.Load()
-				fmt.Printf("[%ds]  sent: %d/s  confirmed: %d/s  rejected: %d/s  dlq: %d/s\n",
-					sec, sentRate, cf-lastConf, rj-lastRej, dl-lastDLQ)
-				lastConf, lastRej, lastDLQ = cf, rj, dl
-				continue
-			}
-
-			if st.consumerLatency.totalCount() > 0 {
-				p50 := st.consumerLatency.percentile(50)
-				p95 := st.consumerLatency.percentile(95)
-				p99 := st.consumerLatency.percentile(99)
-				fmt.Printf("[%ds]  sent: %d/s  recv: %d/s  lat p50=%s p95=%s p99=%s\n",
-					sec, sentRate, recvRate,
-					formatDuration(p50), formatDuration(p95), formatDuration(p99))
-			} else {
-				fmt.Printf("[%ds]  sent: %d/s  recv: %d/s\n", sec, sentRate, recvRate)
-			}
-		}
-	}
-}
-
 // printSummary is a pure formatter fed from benchResult (counts) plus st (the
-// latency histograms). Throughput is reported over the timed publish window;
+// latency histograms). Rates are window counts over the measured window;
 // completeness (delivered/lost) is reported after the bounded drain.
 func printSummary(r benchResult, withConfirm bool, st *stats) {
-	secs := r.windowElapsed.Seconds()
 	lostPct := 0.0
 	if r.target > 0 {
 		lostPct = float64(r.lost) / float64(r.target) * 100
 	}
+	w := r.window()
 
-	fmt.Printf("\n=== SUMMARY (%.0fs) ===\n", secs)
+	outf("\n=== SUMMARY (%.0fs) ===\n", r.measured().Seconds())
 	producerSide := r.role != roleConsumer
 	consumerSide := r.role != roleProducer
 	switch {
 	case r.dlx:
 		if producerSide {
-			fmt.Printf("Published : %d total  |  %.0f avg/s\n", r.published, float64(r.published)/secs)
+			outf("Published : %d total  |  %.0f avg/s\n", r.published, r.perSec(w.published))
 		}
 		if consumerSide {
-			fmt.Printf("Rejected  : %d source deliveries  |  %.0f avg/s\n", r.rejected, float64(r.rejected)/secs)
-			fmt.Printf("DLQ recv  : %d in window  |  %.0f avg/s\n", r.consumedInWindow, float64(r.consumedInWindow)/secs)
-			fmt.Printf("DLQ total : %d deliveries (after drain)\n", r.dlqDelivered)
+			outf("Rejected  : %d source deliveries\n", r.rejected)
+			outf("DLQ recv  : %d in window  |  %.0f avg/s\n", w.consumed, r.perSec(w.consumed))
+			outf("DLQ total : %d deliveries (after drain)\n", r.dlqDelivered)
 		}
 		if r.reconciled {
-			fmt.Printf("Reconcile : confirmed %d, reached DLQ %d, missing %d, duplicates %d, unconfirmed-but-delivered %d, foreign %d\n",
+			outf("Reconcile : confirmed %d, reached DLQ %d, missing %d, duplicates %d, unconfirmed-but-delivered %d, foreign %d\n",
 				r.recon.confirmed, r.recon.reached, r.recon.missing, r.recon.duplicates, r.recon.unexpected, r.recon.foreign)
 		}
-		fmt.Printf("Lost      : %d (%.2f%%)\n", r.lost, lostPct)
+		outf("Lost      : %d (%.2f%%)\n", r.lost, lostPct)
 	default:
 		if producerSide {
-			fmt.Printf("Published : %d total  |  %.0f avg/s\n", r.published, float64(r.published)/secs)
+			outf("Published : %d total  |  %.0f avg/s\n", r.published, r.perSec(w.published))
 		}
 		if consumerSide {
-			fmt.Printf("Consumed  : %d in window  |  %.0f avg/s\n", r.consumedInWindow, float64(r.consumedInWindow)/secs)
-			fmt.Printf("Delivered : %d total  (after drain)\n", r.delivered)
+			outf("Consumed  : %d in window  |  %.0f avg/s\n", w.consumed, r.perSec(w.consumed))
+			outf("Delivered : %d total  (after drain)\n", r.delivered)
 		}
 		if producerSide && consumerSide {
-			fmt.Printf("Lost      : %d (%.2f%%)\n", r.lost, lostPct)
+			outf("Lost      : %d (%.2f%%)\n", r.lost, lostPct)
 		}
 	}
 	if withConfirm && producerSide {
-		fmt.Printf("Confirmed : %d total  |  %.0f avg/s  (unconfirmed: %d, nacked: %d)\n",
-			r.confirmed, float64(r.confirmed)/secs, r.unconfirmed, r.nacked)
+		outf("Confirmed : %d total  |  %.0f avg/s  (unconfirmed: %d, nacked: %d)\n",
+			r.confirmed, r.perSec(w.confirmed), r.unconfirmed, r.nacked)
 	}
+	if consumerSide {
+		printLatency("Consumer latency ", st.latSched)
+	}
+	if withConfirm {
+		printLatency("Confirm latency  ", st.confirmLatency)
+	}
+}
 
-	if consumerSide && st.consumerLatency.totalCount() > 0 {
-		fmt.Printf("Consumer latency  p50=%s  p75=%s  p95=%s  p99=%s  p99.9=%s  max=%s\n",
-			formatDuration(st.consumerLatency.percentile(50)),
-			formatDuration(st.consumerLatency.percentile(75)),
-			formatDuration(st.consumerLatency.percentile(95)),
-			formatDuration(st.consumerLatency.percentile(99)),
-			formatDuration(st.consumerLatency.percentile(99.9)),
-			formatDuration(st.consumerLatency.max()),
-		)
+func printLatency(label string, h *latencyHistogram) {
+	if h.totalCount() == 0 {
+		return
 	}
-
-	if withConfirm && st.confirmLatency.totalCount() > 0 {
-		fmt.Printf("Confirm latency   p50=%s  p75=%s  p95=%s  p99=%s  p99.9=%s  max=%s\n",
-			formatDuration(st.confirmLatency.percentile(50)),
-			formatDuration(st.confirmLatency.percentile(75)),
-			formatDuration(st.confirmLatency.percentile(95)),
-			formatDuration(st.confirmLatency.percentile(99)),
-			formatDuration(st.confirmLatency.percentile(99.9)),
-			formatDuration(st.confirmLatency.max()),
-		)
-	}
+	outf("%s p50=%s  p75=%s  p95=%s  p99=%s  p99.9=%s  max=%s\n", label,
+		formatDuration(h.percentile(50)),
+		formatDuration(h.percentile(75)),
+		formatDuration(h.percentile(95)),
+		formatDuration(h.percentile(99)),
+		formatDuration(h.percentile(99.9)),
+		formatDuration(h.max()),
+	)
 }
 
 func formatDuration(d time.Duration) string {
@@ -864,11 +934,11 @@ func runProducer(ctx context.Context, cfg *benchConfig, pl *plan, idx int, recon
 		deliveryMode = amqp.Persistent
 	}
 	bodies := newBodySource(cfg.body == "random", size)
-	publishing := func(seqNo uint64, ts time.Time) amqp.Publishing {
+	publishing := func(seqNo uint64, sched, sent time.Time) amqp.Publishing {
 		p := amqp.Publishing{
 			DeliveryMode: deliveryMode,
 			ContentType:  "application/octet-stream",
-			Body:         bodies.stamped(ts),
+			Body:         bodies.stamped(sched, sent),
 		}
 		if recon != nil {
 			p.MessageId = messageID(idx, seqNo)
@@ -947,7 +1017,7 @@ func (c *producerConfirmState) watch(confirmations <-chan amqp.Confirmation) {
 			c.st.nacked.Add(1)
 			continue
 		}
-		c.st.confirmed.Add(1)
+		c.st.confMarks.hit(c.st.confirmed.Add(1))
 		if c.recon != nil {
 			c.recon.confirm(c.idx, confirmation.DeliveryTag)
 		}
@@ -1017,7 +1087,7 @@ func runConfirmedProducer(
 	recon *reconciler,
 	st *stats,
 	awaitStart func() bool,
-	publishing func(uint64, time.Time) amqp.Publishing,
+	publishing func(uint64, time.Time, time.Time) amqp.Publishing,
 	confirmGrace time.Duration,
 	outstanding, maxMessages int,
 	rate float64,
@@ -1035,7 +1105,8 @@ func runConfirmedProducer(
 	}
 	pace := newPacer(rate)
 	for ctx.Err() == nil {
-		if !pace.wait(ctx) || !confirms.acquire(ctx) {
+		due, ok := pace.next(ctx)
+		if !ok || !st.waitLag(ctx) || !confirms.acquire(ctx) {
 			break
 		}
 		if maxMessages > 0 && st.slots.Add(1) > int64(maxMessages) {
@@ -1045,7 +1116,8 @@ func runConfirmedProducer(
 		sequence := ch.GetNextPublishSeqNo()
 		publishTime := time.Now()
 		confirms.record(sequence, publishTime)
-		err := ch.PublishWithContext(ctx, exchange, routingKey, false, false, publishing(sequence, publishTime))
+		sched, sent := sendStamps(due, publishTime)
+		err := ch.PublishWithContext(ctx, exchange, routingKey, false, false, publishing(sequence, sched, sent))
 		if err != nil {
 			confirms.forget(sequence)
 			confirms.release()
@@ -1074,7 +1146,7 @@ func runUnconfirmedProducer(
 	exchange, routingKey string,
 	st *stats,
 	awaitStart func() bool,
-	publishing func(uint64, time.Time) amqp.Publishing,
+	publishing func(uint64, time.Time, time.Time) amqp.Publishing,
 	maxMessages int,
 	rate float64,
 ) {
@@ -1083,13 +1155,15 @@ func runUnconfirmedProducer(
 	}
 	pace := newPacer(rate)
 	for ctx.Err() == nil {
-		if !pace.wait(ctx) {
+		due, ok := pace.next(ctx)
+		if !ok {
 			return
 		}
 		if maxMessages > 0 && st.slots.Add(1) > int64(maxMessages) {
 			return
 		}
-		if err := ch.PublishWithContext(ctx, exchange, routingKey, false, false, publishing(0, time.Now())); err != nil {
+		sched, sent := sendStamps(due, time.Now())
+		if err := ch.PublishWithContext(ctx, exchange, routingKey, false, false, publishing(0, sched, sent)); err != nil {
 			if maxMessages > 0 {
 				st.slots.Add(-1)
 			}
@@ -1232,9 +1306,7 @@ func dlqLoop(ctx context.Context, msgs <-chan amqp.Delivery, recon *reconciler, 
 			if !ok {
 				return
 			}
-			if d, ok := bodyLatency(msg.Body, time.Now()); ok {
-				st.consumerLatency.record(d)
-			}
+			st.recordLatency(msg.Body, time.Now())
 			if recon != nil {
 				recon.deliver(msg.MessageId)
 			}
@@ -1265,10 +1337,8 @@ func consumeLoop(ctx context.Context, msgs <-chan amqp.Delivery, autoAck bool, m
 			if !ok {
 				return
 			}
-			if d, ok := bodyLatency(msg.Body, time.Now()); ok {
-				st.consumerLatency.record(d)
-			}
-			st.consumed.Add(1)
+			st.recordLatency(msg.Body, time.Now())
+			st.consMarks.hit(st.consumed.Add(1))
 			switch {
 			case autoAck:
 			case multiAck > 1:
@@ -1294,7 +1364,7 @@ func consumeLoop(ctx context.Context, msgs <-chan amqp.Delivery, autoAck bool, m
 	}
 }
 
-// pacer spaces publishes so the k-th one is no earlier than start + k/rate.
+// pacer spaces publishes so the k-th one is due at start + k/rate.
 // A zero rate never waits.
 type pacer struct {
 	rate  float64
@@ -1304,95 +1374,124 @@ type pacer struct {
 
 func newPacer(rate float64) *pacer { return &pacer{rate: rate, start: time.Now()} }
 
-// wait blocks until the next publish is due; false means ctx ended first.
-func (p *pacer) wait(ctx context.Context) bool {
+// next blocks until the next publish is due and returns its due time, the
+// message's scheduled send time; without a rate it returns the zero time at
+// once. false means ctx ended first.
+func (p *pacer) next(ctx context.Context) (time.Time, bool) {
 	if p.rate <= 0 {
-		return true
+		return time.Time{}, true
 	}
 	due := p.start.Add(time.Duration(float64(p.k) / p.rate * float64(time.Second)))
 	d := time.Until(due)
 	if d <= 0 {
-		return true
+		return due, true
 	}
 	t := time.NewTimer(d)
 	defer t.Stop()
 	select {
 	case <-t.C:
-		return true
+		return due, true
 	case <-ctx.Done():
-		return false
+		return time.Time{}, false
 	}
 }
 
 func (p *pacer) sent() { p.k++ }
 
-// runPrefillMode is -prefill: publish exactly cfg.prefill confirmed messages,
-// then consume them with no producers and report the consume rate. Returns the
-// process exit code.
-func runPrefillMode(runCtx context.Context, cfg benchConfig, st *stats) int {
+// runBacklog is -prefill, the backlog cell: phase P publishes exactly
+// cfg.prefill confirmed messages with no consumer, phase C consumes them with
+// no publisher. Each phase is timed between count thresholds (10%->100%
+// confirmed, 5%->95% consumed) taken exactly as the counters pass them. The
+// latency window stays open: every scheduled send falls in phase P.
+func (b *bench) runBacklog(runCtx context.Context) {
+	cfg, st, pl := b.cfg, b.st, b.pl
+	n := cfg.prefill
+	target := n * pl.copies()
+	st.confMarks = newCountMarks(threshold(n, 10), n)
+	st.consMarks = newCountMarks(threshold(target, 5), threshold(target, 95), target)
+
+	// The series, lag sampler and watchdog span both phases.
+	progCtx, progCancel := context.WithCancel(runCtx)
+	defer progCancel()
+
 	var wg sync.WaitGroup
-	pl := cfg.plan()
 	pcfg := cfg
-	pcfg.confirm, pcfg.maxMessages = true, int(cfg.prefill)
+	pcfg.confirm, pcfg.maxMessages = true, int(n)
+	pstart := newBenchmarkStart(cfg.producers)
 	for i := 0; i < cfg.producers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			runProducer(runCtx, &pcfg, &pl, i, nil, st, nil)
+			runProducer(runCtx, &pcfg, &pl, i, nil, st, pstart)
 		}()
 	}
+	pstart.ready.Wait()
+	pubStart := time.Now()
+	b.update(func(r *benchResult) { r.pubStart = pubStart })
+	b.begin(progCtx)
+	pstart.release()
 	wg.Wait()
-	if st.published.Load() != cfg.prefill || st.confirmed.Load() != cfg.prefill || st.nacked.Load() != 0 || st.unconfirmed.Load() != 0 || st.setupFailures.Load() != 0 {
-		fmt.Printf("FAIL: prefill of %d: published %d, confirmed %d, nacked %d, unconfirmed %d, setup failures %d\n",
-			cfg.prefill, st.published.Load(), st.confirmed.Load(), st.nacked.Load(), st.unconfirmed.Load(), st.setupFailures.Load())
-		return 1
+	if p, c := st.published.Load(), st.confirmed.Load(); p != n || c != n {
+		b.addFail(fmt.Sprintf("prefill of %d: published %d, confirmed %d", n, p, c))
+		return
 	}
-	fmt.Printf("Prefilled : %d messages\n", cfg.prefill)
+	pubNs := span(st.confMarks.when(0), st.confMarks.when(1))
+	outf("Prefilled : %d messages\n", n)
+	outf("Publish-only : %d in %.3fs (10%%->100%% confirmed) | %.0f/s\n",
+		n, float64(pubNs)/1e9, perSecond(n-threshold(n, 10), pubNs))
+
+	// The full backlog sits for -prefill-pause: the stall watchdog is held and
+	// no phase timing includes it.
+	if cfg.prefillPause > 0 {
+		b.paused.Store(true)
+		pause := time.NewTimer(cfg.prefillPause)
+		select {
+		case <-pause.C:
+		case <-runCtx.Done():
+		}
+		pause.Stop()
+		b.paused.Store(false)
+	}
 
 	consumeCtx, cancel := context.WithTimeout(runCtx, cfg.duration)
 	defer cancel()
-	var series recvSeries
-	go printPerSecondStats(consumeCtx, st, &series, cfg.prefill)
-	start := time.Now()
+	cstart := newBenchmarkStart(cfg.consumers)
 	for i := 0; i < cfg.consumers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			runConsumer(consumeCtx, &cfg, &pl, i, consSource, nil, st, nil)
+			runConsumer(consumeCtx, &cfg, &pl, i, consSource, nil, st, cstart)
 		}()
 	}
-	consumeTarget := cfg.prefill * pl.copies()
-	for st.consumed.Load() < consumeTarget && consumeCtx.Err() == nil {
+	cstart.ready.Wait()
+	s0 := b.snap()
+	b.update(func(r *benchResult) { r.start = s0 })
+	cstart.release()
+	for st.consumed.Load() < target && consumeCtx.Err() == nil {
 		time.Sleep(time.Millisecond)
 	}
-	elapsed := time.Since(start)
-	consumed := st.consumed.Load()
+	s1 := b.snap()
 	cancel()
 	wg.Wait()
 
-	fmt.Printf("\nConsume-only : %d in %.2fs | %.0f/s\n", consumed, elapsed.Seconds(), float64(consumed)/elapsed.Seconds())
-	fmt.Printf("Median recv  : %d/s (per-second, excluding first and last second)\n", medianExcludingEnds(series.snapshot()))
-	if n := st.setupFailures.Load(); n > 0 {
-		fmt.Printf("FAIL: %d producer/consumer setup failure(s) (connect, channel or declare)\n", n)
-		return 1
+	consumed := s1.c.consumed
+	lost := max(0, target-consumed)
+	b.update(func(r *benchResult) {
+		r.end, r.target, r.delivered, r.lost, r.drained = s1, target, consumed, lost, lost == 0
+	})
+	elapsed := s1.t.Sub(s0.t)
+	consNs := span(st.consMarks.when(0), st.consMarks.when(1))
+	outf("\nConsume-only : %d in %.2fs | %.0f/s  (5%%->95%%: %.0f/s)\n", consumed, elapsed.Seconds(),
+		perSecond(consumed, elapsed.Nanoseconds()), perSecond(threshold(target, 95)-threshold(target, 5), consNs))
+	if lost > 0 {
+		b.addFail(fmt.Sprintf("consumed %d of %d prefilled", consumed, target))
 	}
-	if consumed < consumeTarget {
-		fmt.Printf("FAIL: consumed %d of %d prefilled\n", consumed, consumeTarget)
-		return 1
-	}
-	return 0
 }
 
-// medianExcludingEnds is the median of v without its first and last element
-// (all of v when it has fewer than 3).
-func medianExcludingEnds(v []int64) int64 {
-	if len(v) > 2 {
-		v = v[1 : len(v)-1]
-	}
-	if len(v) == 0 {
+// perSecond is n per ns nanoseconds, 0 for an empty span.
+func perSecond(n, ns int64) float64 {
+	if ns <= 0 {
 		return 0
 	}
-	c := append([]int64(nil), v...)
-	sort.Slice(c, func(i, j int) bool { return c[i] < c[j] })
-	return c[len(c)/2]
+	return float64(n) * 1e9 / float64(ns)
 }

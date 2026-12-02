@@ -209,10 +209,10 @@ func (b *bodySource) next() []byte {
 	return b.buf
 }
 
-// stamped is the next body with sent as its latency stamp.
-func (b *bodySource) stamped(sent time.Time) []byte {
+// stamped is the next body carrying its scheduled and actual send times.
+func (b *bodySource) stamped(sched, sent time.Time) []byte {
 	body := b.next()
-	stampBody(body, sent)
+	stampBody(body, sched, sent)
 	return body
 }
 

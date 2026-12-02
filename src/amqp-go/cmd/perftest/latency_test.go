@@ -8,43 +8,47 @@ import (
 	amqp "github.com/rabbitmq/amqp091-go"
 )
 
-// The stamp keeps nanoseconds: an AMQP timestamp property is whole seconds,
+// The stamps keep nanoseconds: an AMQP timestamp property is whole seconds,
 // which made every sub-second latency an artefact of where in the second the
 // message was published.
 func TestLatencyStampNanosecondRoundTrip(t *testing.T) {
-	sent := time.Unix(1_700_000_000, 123_456_789)
+	sched := time.Unix(1_700_000_000, 123_456_789)
+	sent := sched.Add(3*time.Millisecond + 7)
 	body := make([]byte, 64)
-	stampBody(body, sent)
-	for _, d := range []time.Duration{0, 1, 1500 * time.Microsecond, 876 * time.Millisecond} {
-		got, ok := bodyLatency(body, sent.Add(d))
-		if !ok || got != d {
-			t.Errorf("latency at +%s = %s, %v; want %s, true", d, got, ok, d)
-		}
+	stampBody(body, sched, sent)
+	s, a, ok := bodyStamps(body)
+	if !ok || s != sched.UnixNano() || a != sent.UnixNano() {
+		t.Fatalf("stamps %d %d %v, want %d %d true", s, a, ok, sched.UnixNano(), sent.UnixNano())
 	}
 }
 
 func TestLatencyStampAbsent(t *testing.T) {
-	now := time.Unix(1_700_000_000, 0)
-	if _, ok := bodyLatency(make([]byte, latencyStampBytes-1), now); ok {
+	if _, _, ok := bodyStamps(make([]byte, latencyStampBytes-1)); ok {
 		t.Error("a body shorter than the stamp carries no latency")
 	}
-	if _, ok := bodyLatency(make([]byte, 64), now); ok {
-		t.Error("a zero stamp is not a publish time")
+	if _, _, ok := bodyStamps(make([]byte, 64)); ok {
+		t.Error("a zero stamp is not a send time")
 	}
 }
 
-// Every body is at least the stamp, as RabbitMQ PerfTest grows -s below its
-// own header, and a random body still carries the publish time.
+// Every body is at least the scheduled stamp, as RabbitMQ PerfTest grows -s
+// below its own header; from 16 bytes it also carries the actual send time,
+// below that actual reads as scheduled. A random body keeps both stamps.
 func TestBodySourceStamps(t *testing.T) {
-	sent := time.Unix(1_700_000_000, 42)
+	sched := time.Unix(1_700_000_000, 42)
+	sent := sched.Add(time.Millisecond)
 	for _, random := range []bool{false, true} {
-		for _, size := range []int{0, 4, latencyStampBytes, 1024} {
-			body := newBodySource(random, size).stamped(sent)
+		for _, size := range []int{0, 4, latencyStampBytes, actualStampBytes - 1, actualStampBytes, 1024} {
+			body := newBodySource(random, size).stamped(sched, sent)
 			if want := max(size, latencyStampBytes); len(body) != want {
 				t.Errorf("random=%v size=%d: len %d, want %d", random, size, len(body), want)
 			}
-			if d, ok := bodyLatency(body, sent.Add(time.Millisecond)); !ok || d != time.Millisecond {
-				t.Errorf("random=%v size=%d: latency %s %v, want 1ms", random, size, d, ok)
+			wantActual := sent
+			if size < actualStampBytes {
+				wantActual = sched
+			}
+			if s, a, ok := bodyStamps(body); !ok || s != sched.UnixNano() || a != wantActual.UnixNano() {
+				t.Errorf("random=%v size=%d: stamps %d %d %v, want %d %d", random, size, s, a, ok, sched.UnixNano(), wantActual.UnixNano())
 			}
 		}
 	}
@@ -56,7 +60,8 @@ func TestConsumeLoopRecordsBodyLatency(t *testing.T) {
 	st := newStats()
 	msgs := make(chan amqp.Delivery, 2)
 	body := make([]byte, 16)
-	stampBody(body, time.Now().Add(-250*time.Millisecond))
+	at := time.Now().Add(-250 * time.Millisecond)
+	stampBody(body, at, at)
 	msgs <- amqp.Delivery{Acknowledger: &ackRecorder{}, DeliveryTag: 1, Body: body,
 		Timestamp: time.Now().Add(-time.Hour)}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -67,10 +72,10 @@ func TestConsumeLoopRecordsBodyLatency(t *testing.T) {
 	}
 	cancel()
 	<-done
-	if n := st.consumerLatency.totalCount(); n != 1 {
-		t.Fatalf("recorded %d latencies, want 1", n)
+	if n, m := st.latSched.totalCount(), st.latActual.totalCount(); n != 1 || m != 1 {
+		t.Fatalf("recorded %d scheduled and %d actual latencies, want 1 each", n, m)
 	}
-	if p := st.consumerLatency.percentile(50); p < 250*time.Millisecond || p > 5*time.Second {
+	if p := st.latSched.percentile(50); p < 250*time.Millisecond || p > 5*time.Second {
 		t.Fatalf("p50 %s, want the ~250ms since the body stamp", p)
 	}
 }
@@ -133,14 +138,14 @@ func TestRunMeasuresEveryDelivery(t *testing.T) {
 		confirmGrace: 5 * time.Second, drainTimeout: 10 * time.Second,
 		durable: true, confirm: true, maxMessages: 500,
 	}
-	r := runBenchmark(context.Background(), cfg, st)
+	r := newBench(cfg, st).runTimed(context.Background())
 	if r.delivered != 500 {
 		t.Fatalf("delivered %d of 500", r.delivered)
 	}
-	if n := st.consumerLatency.totalCount(); n != r.delivered {
+	if n := st.latSched.totalCount(); n != r.delivered || st.latActual.totalCount() != n {
 		t.Fatalf("latency samples %d, want one per delivery (%d)", n, r.delivered)
 	}
-	if worst := st.consumerLatency.max(); worst >= 10*time.Second {
+	if worst := st.latSched.max(); worst >= 10*time.Second {
 		t.Fatalf("max latency %s exceeds the run itself", worst)
 	}
 }

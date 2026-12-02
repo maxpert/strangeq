@@ -218,7 +218,7 @@ func TestQueuesSpreadAcrossQueues(t *testing.T) {
 	cfg.queues, cfg.producers, cfg.consumers, cfg.rate, cfg.confirm = 3, 3, 0, 200, true
 	cfg.duration, cfg.drainTimeout = time.Second, 100*time.Millisecond
 	st := newStats()
-	runBenchmark(context.Background(), cfg, st)
+	newBench(cfg, st).runTimed(context.Background())
 	total := 0
 	for _, q := range []string{"h-spread-1", "h-spread-2", "h-spread-3"} {
 		d := queueDepth(t, url, q)
@@ -240,7 +240,7 @@ func TestRoleProducerThenConsumer(t *testing.T) {
 	cfg.drainTimeout = 100 * time.Millisecond // consumers must be ignored
 	st := newStats()
 	var res benchResult
-	out := captureStdout(t, func() { res = runBenchmark(context.Background(), cfg, st); printSummary(res, false, st) })
+	out := captureStdout(t, func() { res = newBench(cfg, st).runTimed(context.Background()); printSummary(res, false, st) })
 	if st.consumed.Load() != 0 || st.published.Load() != 500 || res.lost != 0 {
 		t.Fatalf("producer role: consumed %d published %d lost %d", st.consumed.Load(), st.published.Load(), res.lost)
 	}
@@ -253,7 +253,7 @@ func TestRoleProducerThenConsumer(t *testing.T) {
 
 	cfg.role, cfg.producers, cfg.maxMessages, cfg.duration = roleConsumer, 5, 0, 2*time.Second // producers must be ignored
 	st = newStats()
-	out = captureStdout(t, func() { res = runBenchmark(context.Background(), cfg, st); printSummary(res, false, st) })
+	out = captureStdout(t, func() { res = newBench(cfg, st).runTimed(context.Background()); printSummary(res, false, st) })
 	if st.published.Load() != 0 || st.consumed.Load() != 500 {
 		t.Fatalf("consumer role: published %d consumed %d, want 0/500", st.published.Load(), st.consumed.Load())
 	}
@@ -281,7 +281,7 @@ func TestPersistentIndependentOfDurable(t *testing.T) {
 	} {
 		cfg := harnessCfg(url, tc.queue)
 		cfg.role, cfg.maxMessages, cfg.durable, cfg.persistent = roleProducer, 1, tc.durable, tc.persistent
-		runBenchmark(context.Background(), cfg, newStats())
+		newBench(cfg, newStats()).runTimed(context.Background())
 		conn, err := amqp.Dial(url)
 		if err != nil {
 			t.Fatal(err)
@@ -304,7 +304,7 @@ func TestFanoutDeliversToEveryQueue(t *testing.T) {
 	cfg := harnessCfg(url, "h-fan")
 	cfg.fanout, cfg.queues, cfg.producers, cfg.consumers, cfg.maxMessages, cfg.confirm = true, 3, 3, 3, 200, true
 	st := newStats()
-	res := runBenchmark(context.Background(), cfg, st)
+	res := newBench(cfg, st).runTimed(context.Background())
 	if res.published != 200 || res.target != 600 || res.delivered != 600 || res.lost != 0 {
 		t.Fatalf("fanout result %+v, want published 200, target/delivered 600, lost 0", res)
 	}
@@ -322,7 +322,7 @@ func TestDeadLetterRunReconciles(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit %d:\n%s", code, out)
 	}
-	if !strings.Contains(out, "confirmed: ") || !strings.Contains(out, "rejected: ") || !strings.Contains(out, "dlq: ") {
+	if !strings.Contains(out, "confirmed: ") || !strings.Contains(out, "rejected: ") || !strings.Contains(out, "recv: ") {
 		t.Fatalf("no dlx per-second series:\n%s", out)
 	}
 	if !strings.Contains(out, "missing 0,") || !strings.Contains(out, "Rejected  :") {

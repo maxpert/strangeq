@@ -15,7 +15,7 @@ import (
 // ============================================================================
 // Drain / loss-metric regression tests.
 //
-// These exercise runBenchmark against a real embedded StrangeQ server (the
+// These exercise bench.runTimed against a real embedded StrangeQ server (the
 // same client library and code path the CLI uses), not a mock. They pin the
 // two invariants of the loss metric:
 //
@@ -118,7 +118,7 @@ func freePort(t *testing.T) int {
 // target is bounded the drain (~maxMessages*consumerDelay ≈ a few seconds)
 // always finishes with a large fixed margin under drainTimeout on any hardware.
 //
-// The consumedInWindow < target assertion is the anti-vacuity guard: it proves
+// The consumed-at-window-close < target assertion is the anti-vacuity guard: it proves
 // a real backlog existed at cutoff, so the test genuinely distinguishes the
 // drained path from the broken one rather than passing trivially.
 func TestDrainRecoversBacklog(t *testing.T) {
@@ -144,23 +144,22 @@ func TestDrainRecoversBacklog(t *testing.T) {
 		maxMessages:   maxMessages,      // fixed target => hardware-independent
 	}
 
-	start := time.Now()
-	result := runBenchmark(context.Background(), cfg, newStats())
-	drainElapsed := time.Since(start) - result.windowElapsed
+	result := newBench(cfg, newStats()).runTimed(context.Background())
+	consumedInWindow := result.end.c.consumed
 
 	t.Logf("consumedInWindow=%d target=%d delivered=%d lost=%d | window=%s drain=%s (drainTimeout=%s)",
-		result.consumedInWindow, result.target, result.delivered, result.lost,
-		result.windowElapsed.Round(time.Millisecond), drainElapsed.Round(time.Millisecond), cfg.drainTimeout)
+		consumedInWindow, result.target, result.delivered, result.lost,
+		result.measured().Round(time.Millisecond), result.drainElapsed.Round(time.Millisecond), cfg.drainTimeout)
 
 	if result.target == 0 {
 		t.Fatalf("no messages broker-accepted (target=0); publish/confirm setup is broken")
 	}
 	// Anti-vacuity guard: without a backlog at cutoff this test cannot tell the
 	// fixed path from the broken one.
-	if result.consumedInWindow >= result.target {
+	if consumedInWindow >= result.target {
 		t.Fatalf("no backlog at window close (consumedInWindow=%d >= target=%d): "+
 			"scenario did not reproduce, test would be vacuous",
-			result.consumedInWindow, result.target)
+			consumedInWindow, result.target)
 	}
 	if result.unconfirmed != 0 || result.nacked != 0 {
 		t.Errorf("confirm accounting: unconfirmed=%d nacked=%d, want 0/0",
@@ -171,7 +170,7 @@ func TestDrainRecoversBacklog(t *testing.T) {
 	}
 	if result.lost != 0 {
 		t.Errorf("backlog miscounted as loss: lost=%d (target=%d delivered=%d consumedInWindow=%d)",
-			result.lost, result.target, result.delivered, result.consumedInWindow)
+			result.lost, result.target, result.delivered, consumedInWindow)
 	}
 }
 
@@ -199,7 +198,7 @@ func TestDrainTimeoutSurfacesRealLoss(t *testing.T) {
 		confirm:      true,
 	}
 
-	result := runBenchmark(context.Background(), cfg, newStats())
+	result := newBench(cfg, newStats()).runTimed(context.Background())
 
 	if result.target == 0 {
 		t.Fatalf("no messages broker-accepted (target=0); publish/confirm setup is broken")

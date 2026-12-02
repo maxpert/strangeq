@@ -88,6 +88,7 @@ go run ./cmd/perftest -url amqp://guest:guest@localhost:5672/ \
 | `-producers` | 1 | Producer goroutines |
 | `-consumers` | 1 | Consumer goroutines |
 | `-duration` | 30s | Publish window |
+| `-warmup` | 0 | Warm-up before the measured window: producers run `-warmup` plus `-duration`; window counts, rates and latency cover only the `-duration` after it |
 | `-drain-timeout` | 30s | How long to drain the backlog after the publish window before counting the rest as lost |
 | `-size` | 1024 | Message body size in bytes. The body starts with its publish time in Unix nanoseconds, so sizes below 8 are sent as 8 bytes |
 | `-body` | `default` | `default` (zero-filled) or `random` (unique high-entropy body per message) |
@@ -100,7 +101,9 @@ go run ./cmd/perftest -url amqp://guest:guest@localhost:5672/ \
 | `-autoack` | false | Consume with auto-ack |
 | `-multiack` | 1 | Ack with `multiple=true` every N deliveries (N <= prefetch) |
 | `-rate` | 0 | Per-producer publish rate in msgs/s (0 = unlimited) |
+| `-max-lag` | 0 | Pause publishers while confirmed minus consumed exceeds N messages (0 = off); needs `-confirm` |
 | `-prefill` | 0 | Consume-only run: publish exactly N confirmed messages first, then consume them with no producers |
+| `-prefill-pause` | 0 | With `-prefill`: hold the full backlog this long before the consumers start (excluded from every phase timing) |
 | `-queue` | `perf-test` | Queue name |
 | `-queues` | 1 | Number of queues (`<queue>-1` to `<queue>-N`). Producers and consumers are spread round-robin |
 | `-exchange` | (empty) | Exchange name (empty = default exchange) |
@@ -110,6 +113,8 @@ go run ./cmd/perftest -url amqp://guest:guest@localhost:5672/ \
 | `-queue-type` | (empty) | `x-queue-type` on every queue (`classic`, `quorum` or `stream`). With `-dlx`, `quorum` also sets `x-dead-letter-strategy=at-least-once` and `x-overflow=reject-publish`. A stream needs `-durable`, manual acks and `-prefetch` > 0, takes no `-dlx`, and every consumer reads its whole stream, so `-consumers` must be a multiple of `-queues` |
 | `-stream-offset` | (empty) | `x-stream-offset` for stream consumers: `first`, `last`, `next`, an absolute offset, or an interval such as `1h` (empty sends none, which RabbitMQ reads as `next`). `-prefill` on a stream needs `first` |
 | `-rss-pid` | 0 | Broker process id whose RSS is sampled every second; the summary adds `Broker RSS : peak … last …`, and a failed sample fails the run |
+| `-delete-queues` | false | At exit, delete every queue the run declared (DLQs included) over a fresh connection; a failed delete fails the run |
+| `-stall-timeout` | 0 | Exit 3 with `stalled: true` when published+confirmed+consumed make no progress for this long (0 = off) |
 | `-role` | `all` | `all`, `producer` or `consumer`, so the two sides can run as separate processes on the same queues |
 
 ## Output
@@ -141,6 +146,13 @@ fails the run with exit code 1. `Published
 avg/s` can include messages the broker buffered rather than delivered, so read the
 per-second `recv` series for steady throughput. With `-dlx` the summary adds rejected,
 DLQ and reconcile lines.
+
+The last stdout line is always `BENCH_JSON {...}` (schema 2, also on failure and on a stall):
+window and total counts, per-second series, lag, scheduled-send and actual-send latency
+histograms, drain, client CPU and the failed gates. `benchmark/matrix.py` parses only that
+line and the `[Ns]` progress lines; `mqtt-window-bench` prints the same schema. With `-rate`,
+latency is measured from each message's scheduled send time, so a stalled sender is not hidden
+(coordinated omission).
 
 A clean run doesn't prove restart or failover safety. It shows the broker confirmed and
 delivered everything in that run.
@@ -174,27 +186,63 @@ clients (`cmd/perftest`, `cmd/mqtt-window-bench`) on the host. It needs Docker
 (linux/arm64), Go and `htpasswd`. It builds the broker and the clients from this tree.
 
 ```sh
-python3 benchmark/matrix.py list                      # the cells
-python3 benchmark/matrix.py run --out /path/results   # 6 runs per cell
-python3 benchmark/matrix.py run --out /path/smoke --runs 1 --duration 5 \
-  --mqtt-duration 4 --prefill-scale 0.05 --cells 'single-amqp-1p1c-1k$|single-mqtt-1pub-1k$'
-python3 benchmark/matrix.py summarize --out /path/results
+python3 benchmark/matrix.py list                                  # the cells
+python3 benchmark/matrix.py screen  --out DIR                     # every cell, one block: ranks, 15 to 20 min
+python3 benchmark/matrix.py screen  --out DIR --cells 'single-amqp-1p1c-1k$'   # one cell after a fix
+python3 benchmark/matrix.py confirm --out DIR --cells REGEX       # looks at 2/4/8 blocks until decided
+python3 benchmark/matrix.py certify --out DIR --target 1.10 --budget 45m       # every cell + A/A control
+python3 benchmark/matrix.py calibrate --out DIR --exp E1,E3       # bench-method section 8 experiments
+python3 benchmark/matrix.py summarize --out DIR
 ```
 
-Every run starts fresh containers from `rabbitmq:4.4.0` (StrangeQ runs its static
-binary as the entrypoint) on fresh named volumes, with `--cpuset-cpus 0-3 --memory 2g`,
-and removes them afterwards. Single node compares StrangeQ `storage.durability: process`
-with RabbitMQ classic queues. The cluster compares three StrangeQ `barrier` voters with a
-three-node RabbitMQ cluster and quorum queues. The three containers of a cluster share
-one network namespace, so peers talk over loopback, and each node gets its own cpuset
-(`--cluster-cpusets`, default 0-3, 4-7 and 8-11). Passes alternate which broker goes
-first. A run that loses, duplicates, reorders, leaves unconfirmed messages or exits
-non-zero is recorded as failed, excluded from the statistics, and fails its cell.
+Scoreboard: single node compares StrangeQ `storage.durability: process` with RabbitMQ
+classic queues; the 3-node cluster compares StrangeQ `barrier` with RabbitMQ quorum queues
+(MQTT: `mqtt.durable_queue_type = quorum`). Both brokers run from `rabbitmq:4.4.0`
+(StrangeQ as a static binary entrypoint) with `--cpuset-cpus 0-3 --memory 2g` (cluster
+nodes 0-3, 4-7, 8-11 sharing one network namespace) and the same memory alarm: 0.6 of the
+container limit (StrangeQ `resourcealarms.memoryhighwatermark: 0.6`, RabbitMQ
+`vm_memory_high_watermark.absolute = 1228MiB`).
 
-Output: `results.jsonl` (one row per run, with load and disk free at both ends),
-`raw/` (client output), `meta.json` (git SHA, image digest, binary hashes, configs)
-and `summary.md` (median, range and CV per broker, SQ/RMQ ratio, WIN above 1.05,
-LOSS below 0.95, and whether the run ranges overlap). RSS is the peak VmRSS of the
-broker process on both sides (`amqp-server`, `beam.smp`), summed over the cluster nodes.
-Latency is scored only on rate-capped cells. The unit tests run with
-`python3 -B -m unittest discover -s benchmark -p test_matrix.py`.
+Cells come in four kinds. *Sustained*: uncapped publishers with a client-side lag bound
+(`-max-lag`, 20,000 messages at 1 KiB, 2,000 at 64 KiB; cluster AMQP 5,000 and cluster MQTT 2,000,
+about half a second of throughput), scored on end-to-end rate and
+RSS. *Latency*: a fixed offered rate, p50 and p99 measured from the scheduled send time,
+and the broker must deliver 99% of the offered rate or it forfeits the cell. *Backlog*:
+publish N confirmed messages, pause, then consume them; scored on publish and consume rate
+from count thresholds and RSS at full backlog. *Accumulate*: publish-only at a fixed rate
+with no consumer, scored on RSS at the end. HTTP publish (RabbitMQ: management API) and
+SSE (RabbitMQ reference: Web-MQTT QoS0 subscribe; any loss fails the cell) are labelled rows.
+
+Cluster AMQP cells put the queue leader on the client's node 1 on both brokers: RabbitMQ's
+client-local default (the client connects to node 1) and, for StrangeQ, the queue name
+`perf-test-l1`, which hashes to a node-1-led shard. `cluster-amqp-1p1c-1k-leader-remote`
+declares through node 3 and uses `perf-test` (StrangeQ leader on node 3), so both brokers
+have a remote leader there.
+
+One perftest process tops out near 2 cores, so the single-node `4x1p1c` cells run four
+perftest processes at once, each 1 producer and 1 consumer on its own queue with its own lag
+bound, against both brokers alike. The driver merges their BENCH_JSON into one: counts,
+per-second series, latency histograms and client CPU are summed, the window is the shortest
+measured one, `lag.max` is the worst process, and the segment fails if any process fails,
+stalls or prints no BENCH_JSON. The watchdog kills all four when any one goes silent. Every
+cell's notes say what bounds each side from CPU accounting: `broker-bound` (at least 80% of
+the broker's cpuset), `client-bound?` (broker under half its cpuset while one client process
+burns a full core) or neither.
+
+A segment is one client run (1 s warm-up, 4 s window) on a fresh queue; a block is SQ RMQ
+RMQ SQ (BAAB on even blocks), or SQ SQ | RMQ RMQ on fresh clusters for cluster cells.
+SCREEN runs one block per cell on brokers reused for a group and calls WIN, LOSS or UNCLEAR
+from noise pooled over the cells of a class. CONFIRM and CERTIFY start a fresh pair per
+cell and compute a paired t interval on ln(SQ/RMQ) after 2, 4 and 8 blocks (98.33% per
+look, 95% for `confirm` by default); p99 uses pooled histograms with a segment bootstrap and
+never holds a cell past 4 blocks. `--target R` asks for a wide win: WIN only if the whole
+interval is above R, BELOW-TARGET if it is wholly below. `--budget` spends extra blocks on
+the undecided cells closest to a decision. CERTIFY and a full SCREEN add an A/A control
+(StrangeQ vs StrangeQ; a WIN or LOSS there voids the run) and writes `noise.json` for the next SCREEN.
+A failed block is rerun once on fresh brokers; a client with no progress for 10 s stops itself
+(`-stall-timeout`, `stalled` in BENCH_JSON), the driver kills one silent for 15 s, and the broker's
+alarm state is recorded. A stall on a backlog or accumulate cell is a wedge: that broker forfeits, no rerun.
+
+Output: `results.jsonl` (one row per segment, block, instance and RSS reading), `raw/`
+(client output), `meta.json` (git SHA, image, binary hashes, configs, wall clock per tier)
+and `summary.md`. Unit tests: `python3 -B -m unittest discover -s benchmark -p 'test_*.py'`.

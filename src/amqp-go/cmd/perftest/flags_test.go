@@ -132,24 +132,6 @@ func TestValidate(t *testing.T) {
 	}
 }
 
-func TestMedianExcludingEnds(t *testing.T) {
-	cases := []struct {
-		in   []int64
-		want int64
-	}{
-		{nil, 0},
-		{[]int64{7}, 7},
-		{[]int64{1, 9}, 9},
-		{[]int64{1000, 5, 6, 7, 1}, 6}, // 1000 and 1 are the ends
-		{[]int64{0, 30, 10, 20, 0}, 20},
-	}
-	for _, tc := range cases {
-		if got := medianExcludingEnds(tc.in); got != tc.want {
-			t.Errorf("median(%v) = %d, want %d", tc.in, got, tc.want)
-		}
-	}
-}
-
 const deadURL = "amqp://guest:guest@127.0.0.1:1/"
 
 func TestRunExitCodes(t *testing.T) {
@@ -244,7 +226,7 @@ func TestRatePacesProducer(t *testing.T) {
 			confirm: confirm, multiAck: 1, rate: 500,
 		}
 		st := newStats()
-		runBenchmark(context.Background(), cfg, st)
+		newBench(cfg, st).runTimed(context.Background())
 		got := st.published.Load()
 		if got < 900 || got > 1100 { // 500/s for 2 s, +-10%
 			t.Errorf("confirm=%v: published %d in 2s at -rate 500, want 900..1100", confirm, got)
@@ -262,7 +244,7 @@ func TestMaxMessagesIsExactWithManyProducers(t *testing.T) {
 			confirm: confirm, multiAck: 1, maxMessages: 1000,
 		}
 		st := newStats()
-		runBenchmark(context.Background(), cfg, st)
+		newBench(cfg, st).runTimed(context.Background())
 		if got := st.published.Load(); got != 1000 {
 			t.Errorf("confirm=%v: published %d, want exactly 1000", confirm, got)
 		}
@@ -307,31 +289,6 @@ func queueDepth(t *testing.T, url, queue string) int {
 	return q.Messages
 }
 
-func TestPrefillStatsExcludePublicationsBeforeConsumption(t *testing.T) {
-	const prefilled = 3000
-	st := newStats()
-	st.published.Store(prefilled)
-	st.consumed.Store(10)
-	var series recvSeries
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	output := captureStdout(t, func() {
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			printPerSecondStats(ctx, st, &series, prefilled)
-		}()
-		for len(series.snapshot()) == 0 && ctx.Err() == nil {
-			time.Sleep(10 * time.Millisecond)
-		}
-		cancel()
-		<-done
-	})
-	if !strings.Contains(output, "sent: 0/s  recv: 10/s") {
-		t.Fatalf("want consume rates that exclude prefill publications, got:\n%s", output)
-	}
-}
-
 func TestPrefillConsumeOnly(t *testing.T) {
 	url, stop := startEmbeddedServer(t)
 	defer stop()
@@ -349,11 +306,12 @@ func TestPrefillConsumeOnly(t *testing.T) {
 		if pi < 0 || ci < 0 || pi > ci {
 			t.Fatalf("%v: want 'Prefilled' before 'Consume-only : 3000 in', got:\n%s", extra, out)
 		}
-		if !strings.Contains(out, "Median recv  :") {
-			t.Fatalf("%v: no median line:\n%s", extra, out)
+		j := lastBenchJSON(t, out)
+		if j.Mode != modeBacklog || j.Backlog == nil || j.Backlog.N != 3000 || j.Total.Consumed != 3000 || !j.Drained || len(j.Fail) != 0 {
+			t.Fatalf("%v: backlog result %+v", extra, j)
 		}
-		if strings.Contains(out, "sent: ") && !strings.Contains(out, "sent: 0/s") {
-			t.Fatalf("%v: producers still sending during the consume phase:\n%s", extra, out)
+		if bl := j.Backlog; bl.PublishNs <= 0 || bl.PublishTotalNs < bl.PublishNs || bl.ConsumeNs <= 0 || bl.ConsumeTotalNs < bl.ConsumeNs {
+			t.Fatalf("%v: phase timings %+v", extra, *bl)
 		}
 		time.Sleep(200 * time.Millisecond) // let the broker see the consumer close
 		// Every message was consumed, so anything still in the queue was requeued
@@ -378,7 +336,7 @@ func TestPrefillFailsWhenNotAllConsumed(t *testing.T) {
 		consumerDelay: 20 * time.Millisecond,
 	}
 	var code int
-	out := captureStdout(t, func() { code = runPrefillMode(context.Background(), cfg, newStats()) })
+	out := captureStdout(t, func() { b := newBench(cfg, newStats()); b.runBacklog(context.Background()); code = b.finish(nil) })
 	if code != 1 || !strings.Contains(out, "FAIL: consumed") {
 		t.Fatalf("exit %d, want 1 with a consumed-short FAIL line:\n%s", code, out)
 	}
@@ -390,7 +348,7 @@ func TestPrefillFailsOnPrefillError(t *testing.T) {
 		duration: time.Second, confirmGrace: time.Second, multiAck: 1, prefill: 10,
 	}
 	var code int
-	out := captureStdout(t, func() { code = runPrefillMode(context.Background(), cfg, newStats()) })
+	out := captureStdout(t, func() { b := newBench(cfg, newStats()); b.runBacklog(context.Background()); code = b.finish(nil) })
 	if code != 1 || !strings.Contains(out, "FAIL: prefill") {
 		t.Fatalf("exit %d, want 1 with a prefill FAIL line:\n%s", code, out)
 	}

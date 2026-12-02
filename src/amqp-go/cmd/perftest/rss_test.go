@@ -80,7 +80,10 @@ func TestRSSPidFlag(t *testing.T) {
 func TestRunReportsRSS(t *testing.T) {
 	url, stop := startEmbeddedServer(t)
 	defer stop()
-	args := []string{"-url", url, "-queue", "rss-run", "-duration", "300ms", "-drain-timeout", "5s", "-size", "64"}
+	// -rate keeps the run small enough to drain on a loaded host (uncapped, 18k
+	// messages missed the 5 s drain under a shared test lock).
+	args := []string{"-url", url, "-queue", "rss-run", "-duration", "300ms", "-drain-timeout", "5s", "-size", "64",
+		"-rate", "2000"}
 	var code int
 	out := captureStdout(t, func() { code = run(append(args, "-rss-pid", strconv.Itoa(os.Getpid()))) })
 	if code != 0 || !strings.Contains(out, "Broker RSS : peak ") || strings.Contains(out, "peak 0.0 MiB") {
@@ -106,9 +109,9 @@ func TestRSSStopFailsOnPartialSamples(t *testing.T) {
 	for calls.Load() < 3 {
 		time.Sleep(time.Millisecond)
 	}
-	var code int
-	out := captureStdout(t, func() { code = stop() })
-	if code != 1 || !strings.Contains(out, "FAIL:") {
-		t.Fatalf("stop() = %d, output %q; want 1 and a FAIL line", code, out)
+	var reason string
+	out := captureStdout(t, func() { reason = stop() })
+	if !strings.Contains(reason, "RSS sample(s) of pid 7 failed") || !strings.Contains(out, "Broker RSS :") {
+		t.Fatalf("stop() = %q, output %q; want a failure reason and the RSS line", reason, out)
 	}
 }

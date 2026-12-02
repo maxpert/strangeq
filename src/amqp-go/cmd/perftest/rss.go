@@ -80,22 +80,21 @@ func (s *rssSampler) result() rssResult {
 }
 
 // start samples every interval until the returned stop is called. stop prints
-// the summary line and returns 1 when any sample failed, since a run missing
-// part of its memory evidence is not a valid comparison.
-func (s *rssSampler) start(ctx context.Context, interval time.Duration) (stop func() int) {
+// the summary line and returns a failure reason when any sample failed, since
+// a run missing part of its memory evidence is not a valid comparison.
+func (s *rssSampler) start(ctx context.Context, interval time.Duration) (stop func() string) {
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() { s.run(ctx, interval); close(done) }()
-	return func() int {
+	return func() string {
 		cancel()
 		<-done
 		r := s.result()
-		fmt.Printf("Broker RSS : peak %.1f MiB  last %.1f MiB  (%d samples, pid %d)\n",
+		outf("Broker RSS : peak %.1f MiB  last %.1f MiB  (%d samples, pid %d)\n",
 			float64(r.peak)/(1<<20), float64(r.last)/(1<<20), r.samples, s.pid)
 		if r.failures > 0 || r.samples == 0 {
-			fmt.Printf("FAIL: %d of %d RSS sample(s) of pid %d failed\n", r.failures, r.failures+r.samples, s.pid)
-			return 1
+			return fmt.Sprintf("rss: %d of %d RSS sample(s) of pid %d failed", r.failures, r.failures+r.samples, s.pid)
 		}
-		return 0
+		return ""
 	}
 }

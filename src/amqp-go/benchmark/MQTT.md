@@ -50,27 +50,28 @@ The [AMQP perf harness](README.md) remains the reference for AMQP-specific workl
 
 ## Pipelined persistent QoS 1
 
-`mqtt-window-bench` sends a fixed window of MQTT 5 QoS 1 messages per publisher
-over TCP. It uses one persistent subscriber and `-size` byte payloads (1 KiB by
-default; `-size 65536` for 64 KiB). Use the same publisher count, window, size
-and offered rate on both brokers.
+`mqtt-window-bench` keeps a fixed window of MQTT 5 QoS 1 messages in flight per
+publisher and fans them out to `-subscribers` subscribers, each of which must receive
+every message. Publishers use TCP, WebSocket (`-transport ws`) or HTTP publish
+(`-pub-transport http`, StrangeQ `POST /publish` or the RabbitMQ management API with
+`-http-api rabbitmq-mgmt`); subscribers use TCP, WebSocket or SSE (`-sub-transport`).
+Payloads are `-size` bytes (1 KiB by default). Use the same publisher count, window,
+size and offered rate on both brokers.
 
 ```sh
 MQTT_BENCH_USERNAME=bench MQTT_BENCH_PASSWORD=example \
   go run ./cmd/mqtt-window-bench -endpoint 127.0.0.1:1883 \
-  -publishers 4 -window 32 -rate 18000 -warmup 2s -duration 30s
+  -publishers 4 -window 32 -rate 18000 -warmup 1s -duration 4s -max-lag 20000
 ```
 
-The JSON result reports successful PUBACKs and unique deliveries separately.
-It checks each publisher's sequence through the drain deadline, records
-missing, duplicate, and out-of-order deliveries, and exits with an error if
-delivery verification fails. Use `-random-body` for a reproducible
-pseudorandom body that the subscriber verifies byte for byte. Use the same
-body option on both brokers. Use the steady-window delivery rate for
-sustainable throughput and the work-plus-drain rate for runs that build a
-backlog. `p50_ms` and `p99_ms` are nearest-rank publish-to-delivery
-latencies of the steady-window deliveries. Use `-rate 0` to explore saturation. Sample broker RSS separately at the
-same cadence for each broker.
+It prints `[Ns]` progress lines and ends with one `BENCH_JSON {...}` line, in the same
+schema as `perftest` (see README.md, "Output"): PUBACKs and deliveries inside the window,
+missing, duplicate and out-of-order deliveries through the drain deadline, and latency
+histograms from the scheduled send time. It exits 1 if delivery verification fails and 3
+on a stall (`-stall-timeout`). `-max-lag` pauses publishers while PUBACKed minus received
+exceeds N. `-sub-qos 0` (and SSE) is at-most-once: loss is reported, not failed.
+`-random-body` sends a reproducible pseudorandom body that the subscriber verifies byte
+for byte.
 
 ## RabbitMQ head-to-head
 
