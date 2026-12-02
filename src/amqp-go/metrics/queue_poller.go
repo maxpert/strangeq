@@ -12,6 +12,10 @@ import (
 // otherwise blow up the scrape payload and Prometheus memory.
 const maxQueueSeries = 2000
 
+// DefaultPollInterval is RabbitMQ's collect_statistics_interval default
+// (5000 ms): queue depth gauges are at most this stale.
+const DefaultPollInterval = 5 * time.Second
+
 // Resource-alarm bits, mirroring server.AlarmMemory/AlarmDisk. They are
 // duplicated here because the metrics package cannot import server (server
 // imports metrics).
@@ -40,7 +44,7 @@ type QueueStat struct {
 }
 
 // QueueStatsProvider supplies a point-in-time queue snapshot. Implementations
-// must be cheap: the poller calls this once per interval (15s in main).
+// must be cheap: the poller calls this once per interval (DefaultPollInterval).
 type QueueStatsProvider interface {
 	QueueStats() []QueueStat
 }
@@ -50,7 +54,7 @@ type AlarmStateProvider func() uint32
 
 // PollerOptions configures RunPoller.
 type PollerOptions struct {
-	Interval time.Duration      // default 15s
+	Interval time.Duration      // default DefaultPollInterval
 	Queues   QueueStatsProvider // required
 	Alarms   AlarmStateProvider // optional
 	Log      *zap.Logger        // optional
@@ -73,7 +77,7 @@ type queuePoller struct {
 func (c *Collector) RunPoller(ctx context.Context, opts PollerOptions) {
 	interval := opts.Interval
 	if interval <= 0 {
-		interval = 15 * time.Second
+		interval = DefaultPollInterval
 	}
 	p := &queuePoller{
 		collector: c,

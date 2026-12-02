@@ -11,10 +11,25 @@ import (
 	"github.com/maxpert/amqp-go/internal/clusterauth"
 )
 
-// userRecord is the public projection of an authentication record.
+// userRecord is the management projection of an authentication record.
+// PasswordHash is read only by the definitions export, as in RabbitMQ;
+// user reads (userInfo) never carry it.
 type userRecord struct {
-	Name string
-	Tags []string
+	Name             string
+	Tags             []string
+	HashingAlgorithm string
+	HasPassword      bool
+	PasswordHash     string
+}
+
+func newUserRecord(name string, tags []string, algorithm, hash string) userRecord {
+	return userRecord{
+		Name:             name,
+		Tags:             tags,
+		HashingAlgorithm: auth.ReportedHashingAlgorithm(algorithm, hash),
+		HasPassword:      hash != "",
+		PasswordHash:     hash,
+	}
 }
 
 // permissionRecord is one {user,vhost,configure,write,read} triple.
@@ -26,7 +41,7 @@ type permissionRecord struct {
 	Read      string
 }
 
-// userProjection contains only fields safe to expose on management reads.
+// userProjection is the user store as the management API sees it.
 type userProjection struct {
 	users []userRecord
 	perms []permissionRecord
@@ -67,7 +82,7 @@ func (u *userSource) reload() []string {
 	for i := range raw.Users {
 		entry := &raw.Users[i]
 		next[entry.Username] = *entry
-		file.users = append(file.users, userRecord{Name: entry.Username, Tags: entry.Tags})
+		file.users = append(file.users, newUserRecord(entry.Username, entry.Tags, entry.HashingAlgorithm, entry.PasswordHash))
 		for _, vp := range entry.VHostPermissions {
 			file.perms = append(file.perms, permissionRecord{
 				User:      entry.Username,
@@ -105,7 +120,7 @@ func (u *userSource) snapshot() userProjection {
 	out := userProjection{users: make([]userRecord, 0, len(names))}
 	for _, name := range names {
 		record := view.Users[name]
-		out.users = append(out.users, userRecord{Name: name, Tags: record.Tags})
+		out.users = append(out.users, newUserRecord(name, record.Tags, record.HashingAlgorithm, record.PasswordHash))
 		for vhost, p := range record.Permissions {
 			out.perms = append(out.perms, permissionRecord{
 				User: name, VHost: vhost, Configure: p.Configure, Write: p.Write, Read: p.Read,

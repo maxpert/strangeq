@@ -654,9 +654,13 @@ func TestHonestWrites_501(t *testing.T) {
 	wantStatus(t, del, http.StatusConflict)
 }
 
-// TestDefinitionsExport_NoHashesAndSubset and the
-// manage_users gate on the user section.
-func TestDefinitionsExport_NoHashesAndSubset(t *testing.T) {
+// TestDefinitionsExport_HashesGatedAndSubset: the subset marker and the
+// manage_users gate on the user section. The export carries user hashes, as
+// RabbitMQ 4.4's does (the earlier "never carry a hash" assertion was proven
+// wrong by the rabbitmq:4.4.0 probe; see
+// TestDefinitionsExport_UserHashesMatchRabbitMQ), so the gate is what keeps
+// them from a principal without manage_users.
+func TestDefinitionsExport_HashesGatedAndSubset(t *testing.T) {
 	e := inheritEnv(t, `{"users":[{"username":"adm","password_hash":"`+secretHash(t)+`",
 		"tags":["administrator"],"vhost_permissions":[{"vhost":"/","permission":{"configure":".*","write":".*","read":".*"}}]},
 		{"username":"mon","password_hash":"`+secretHash(t)+`","tags":["monitoring"],
@@ -665,11 +669,8 @@ func TestDefinitionsExport_NoHashesAndSubset(t *testing.T) {
 	adm := e.do(http.MethodGet, "/api/definitions", nil, map[string]string{"Authorization": "Basic " + basicToken("adm", "secret")})
 	wantStatus(t, adm, http.StatusOK)
 	body := adm.Body.String()
-	// The excludes list names "user_password_hashes" (the fact that hashes are
-	// omitted), so the check must be for the credential KEY, never the bare
-	// substring.
-	if strings.Contains(body, `"password_hash":`) || strings.Contains(body, "$2") {
-		t.Fatalf("definitions export must never carry a hash: %s", truncate(body))
+	if !strings.Contains(body, `"password_hash":"`+secretHash(t)+`"`) {
+		t.Fatalf("administrator export must carry each user's password_hash: %s", truncate(body))
 	}
 	if !strings.Contains(body, `"subset":true`) || !strings.Contains(body, `"atomic":false`) {
 		t.Fatalf("export must declare subset:true and atomic:false: %s", truncate(body))
@@ -684,6 +685,9 @@ func TestDefinitionsExport_NoHashesAndSubset(t *testing.T) {
 
 	mon := e.do(http.MethodGet, "/api/definitions", nil, map[string]string{"Authorization": "Basic " + basicToken("mon", "secret")})
 	wantStatus(t, mon, http.StatusOK)
+	if strings.Contains(mon.Body.String(), "password_hash") || strings.Contains(mon.Body.String(), secretHash(t)) {
+		t.Fatalf("a principal without manage_users must never receive a hash: %s", truncate(mon.Body.String()))
+	}
 	var monDoc map[string]json.RawMessage
 	if err := jsonUnmarshalStrict(mon.Body.Bytes(), &monDoc); err != nil {
 		t.Fatalf("decode: %v", err)

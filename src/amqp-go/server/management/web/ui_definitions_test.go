@@ -87,8 +87,8 @@ func TestUI_DefinitionsDryRunThenConfirm(t *testing.T) {
 	if txt := evalStr(t, ctx, `document.getElementById('definitions-atomic-note').textContent`); !strings.Contains(txt, "not atomic") {
 		t.Fatalf("the non-atomic disclosure is missing: %q", txt)
 	}
-	if txt := evalStr(t, ctx, `document.getElementById('definitions-skipped').textContent`); !strings.Contains(txt, "not implemented") {
-		t.Fatalf("the skipped section must name the unsupported feature: %q", txt)
+	if txt := evalStr(t, ctx, `document.getElementById('definitions-skipped').textContent`); !strings.Contains(txt, "no dynamic runtime auth store is configured") {
+		t.Fatalf("the skipped section must render the server's skip reason: %q", txt)
 	}
 	if stub.csrfSeen() != "csrf-token-abc" {
 		t.Fatalf("the dry-run POST must carry the CSRF token, got %q", stub.csrfSeen())

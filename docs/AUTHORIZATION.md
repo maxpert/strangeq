@@ -5,8 +5,18 @@ It works the same in standalone mode, on the single-node Raft journal and in a
 cluster.
 
 The `amqp-server` executable uses Raft for runtime credentials and permissions.
-On startup with an empty auth store, it can import a JSON auth file with bcrypt
-password hashes. An embedded server can also use a file authenticator directly.
+On startup with an empty auth store, it can import a JSON auth file of password
+hashes. An embedded server can also use a file authenticator directly.
+
+Passwords are stored the way RabbitMQ stores them: `base64(salt ++
+H(salt ++ password))` with a 4-byte random salt. `hashing_algorithm` names the
+hash function with RabbitMQ's module names: `rabbit_password_hashing_sha256`
+(the default, and what an absent `hashing_algorithm` means),
+`rabbit_password_hashing_sha512` or `rabbit_password_hashing_md5`. A new user
+created with a plain password gets the SHA-256 form, so hashes move between
+StrangeQ and RabbitMQ in either direction. Existing bcrypt hashes (`$2a$`,
+`$2b$`) are still accepted and verified as bcrypt, but each login then costs a
+bcrypt comparison. Reset those passwords to move the users to the default form.
 The SASL mechanisms are `PLAIN` and `ANONYMOUS`.
 
 ## Permission Model
@@ -52,8 +62,10 @@ Server-generated queue names use the `amq.gen.` prefix and are exempt from this 
 
 The bootstrap auth file is JSON. Each user has
 `vhost_permissions` with a permission triple per vhost. Replace every
-`password_hash` placeholder below with a real bcrypt hash before use. The
-placeholders cannot authenticate. The [systemd guide](../deployment/systemd/README.md#4-install-configuration-and-auth-file)
+`password_hash` placeholder below with a real hash before use: a RabbitMQ hash
+(from `POST /api/auth/hash_password`, `rabbitmqctl hash_password`, or a RabbitMQ
+definitions export), with `"hashing_algorithm"` set if it isn't SHA-256, or a
+bcrypt hash. The placeholders cannot authenticate. The [systemd guide](../deployment/systemd/README.md#4-install-configuration-and-auth-file)
 shows an interactive hash-generation command. Administrator tags grant management
 capabilities. AMQP resource access still uses the permission triple.
 

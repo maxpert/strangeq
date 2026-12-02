@@ -3,6 +3,7 @@ package auth
 import (
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -11,26 +12,24 @@ import (
 
 	amqperrors "github.com/maxpert/amqp-go/errors"
 	"github.com/maxpert/amqp-go/interfaces"
-	"golang.org/x/crypto/bcrypt"
 )
 
-// dummyHash is a bcrypt hash of a random, never-revealed string. It exists so
-// that an authentication attempt for an unknown username pays the same bcrypt
-// cost as one for a known username; without it, response latency reveals which
-// usernames exist. Computed once at first use, not at package init, so
-// importers do not pay ~60ms of bcrypt work at startup.
+// dummyHash is a hash, in the default algorithm, of a random never-revealed
+// string. An authentication attempt for an unknown username verifies against
+// it so that it does the same work as one for a known username; without it,
+// response latency reveals which usernames exist.
 var dummyHash = sync.OnceValue(func() []byte {
 	buf := make([]byte, 32)
 	if _, err := rand.Read(buf); err != nil {
 		// A broken CSPRNG is a process-level problem; fall back to a fixed
-		// value so the dummy comparison still costs bcrypt time.
+		// value so the dummy comparison still does the hashing work.
 		buf = []byte("strangeq-dummy-credential-placeholder")
 	}
-	hash, err := bcrypt.GenerateFromPassword(buf, bcrypt.DefaultCost)
+	_, hash, err := HashPassword(string(buf))
 	if err != nil {
-		panic(fmt.Sprintf("auth: cannot generate dummy bcrypt hash: %v", err))
+		panic(fmt.Sprintf("auth: cannot generate dummy password hash: %v", err))
 	}
-	return hash
+	return []byte(hash)
 })
 
 // FileAuthenticator implements file-based authentication
@@ -40,15 +39,16 @@ type FileAuthenticator struct {
 	mutex    sync.RWMutex
 
 	// compare hashes a password against a stored hash. nil means
-	// bcrypt.CompareHashAndPassword; tests replace it to assert mechanism
-	// (which hash was compared) instead of measuring wall-clock time.
+	// VerifyPassword; tests replace it to assert mechanism (which hash was
+	// compared) instead of measuring wall-clock time.
 	compare func(hash, password []byte) error
 }
 
 // UserEntry represents a user entry in the auth file
 type UserEntry struct {
 	Username         string                       `json:"username"`
-	PasswordHash     string                       `json:"password_hash"` // bcrypt hash
+	PasswordHash     string                       `json:"password_hash"`
+	HashingAlgorithm string                       `json:"hashing_algorithm,omitempty"` // RabbitMQ module name; "" = default
 	VHostPermissions []interfaces.VHostPermission `json:"vhost_permissions"`
 	Tags             []string                     `json:"tags"`
 	Groups           []string                     `json:"groups"`
@@ -139,18 +139,18 @@ func (f *FileAuthenticator) load() error {
 // Authenticate validates user credentials.
 //
 // The error text is deliberately identical for an unknown username and a wrong
-// password ("invalid credentials"), and both paths perform exactly one bcrypt
+// password ("invalid credentials"), and both paths perform exactly one hash
 // comparison, so callers and timing cannot distinguish the two cases.
 func (f *FileAuthenticator) Authenticate(username, password string) (*interfaces.User, error) {
 	f.mutex.RLock()
 	defer f.mutex.RUnlock()
 
 	entry, exists := f.users[username]
-	hash := dummyHash()
+	algorithm, hash := DefaultHashingAlgorithm, dummyHash()
 	if exists {
-		hash = []byte(entry.PasswordHash)
+		algorithm, hash = entry.HashingAlgorithm, []byte(entry.PasswordHash)
 	}
-	if err := f.compareHash(hash, []byte(password)); err != nil || !exists {
+	if err := f.compareHash(algorithm, hash, []byte(password)); err != nil || !exists {
 		return nil, fmt.Errorf("invalid credentials")
 	}
 
@@ -167,12 +167,21 @@ func (f *FileAuthenticator) Authenticate(username, password string) (*interfaces
 	return user, nil
 }
 
-// compareHash runs the configured comparison hook, defaulting to bcrypt.
-func (f *FileAuthenticator) compareHash(hash, password []byte) error {
+// compareHash runs the configured comparison hook, defaulting to VerifyPassword.
+func (f *FileAuthenticator) compareHash(algorithm string, hash, password []byte) error {
 	if f.compare != nil {
 		return f.compare(hash, password)
 	}
-	return bcrypt.CompareHashAndPassword(hash, password)
+	return verify(algorithm, hash, password)
+}
+
+var errInvalidCredentials = errors.New("invalid credentials")
+
+func verify(algorithm string, hash, password []byte) error {
+	if !VerifyPassword(algorithm, string(hash), string(password)) {
+		return errInvalidCredentials
+	}
+	return nil
 }
 
 // Authorize checks if a user has permission for an operation per the

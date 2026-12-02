@@ -59,14 +59,17 @@ type TopicACL struct {
 
 // UserRecord represents a replicated user with both AMQP permissions and MQTT topic ACLs.
 type UserRecord struct {
-	Username     string               `json:"username"`
-	PasswordHash string               `json:"password_hash"`
-	Tags         []string             `json:"tags,omitempty"`
-	Groups       []string             `json:"groups,omitempty"`
-	LoopbackOnly bool                 `json:"loopback_only,omitempty"`
-	Permissions  map[string]VHostPerm `json:"permissions,omitempty"`
-	TopicACLs    []TopicACL           `json:"topic_acls,omitempty"`
-	Disabled     bool                 `json:"disabled,omitempty"`
+	Username     string `json:"username"`
+	PasswordHash string `json:"password_hash"`
+	// HashingAlgorithm is the RabbitMQ hashing module of PasswordHash; ""
+	// means the default (SHA-256). A bcrypt hash carries no algorithm.
+	HashingAlgorithm string               `json:"hashing_algorithm,omitempty"`
+	Tags             []string             `json:"tags,omitempty"`
+	Groups           []string             `json:"groups,omitempty"`
+	LoopbackOnly     bool                 `json:"loopback_only,omitempty"`
+	Permissions      map[string]VHostPerm `json:"permissions,omitempty"`
+	TopicACLs        []TopicACL           `json:"topic_acls,omitempty"`
+	Disabled         bool                 `json:"disabled,omitempty"`
 }
 
 // APIKeyRecord represents a replicated API key identified by ID and indexed by SHA-256 KeyHash.
@@ -271,13 +274,14 @@ func cloneUserRecord(u *UserRecord) *UserRecord {
 		return nil
 	}
 	cp := &UserRecord{
-		Username:     u.Username,
-		PasswordHash: u.PasswordHash,
-		Tags:         slices.Clone(u.Tags),
-		Groups:       slices.Clone(u.Groups),
-		LoopbackOnly: u.LoopbackOnly,
-		TopicACLs:    cloneTopicACLs(u.TopicACLs),
-		Disabled:     u.Disabled,
+		Username:         u.Username,
+		PasswordHash:     u.PasswordHash,
+		HashingAlgorithm: u.HashingAlgorithm,
+		Tags:             slices.Clone(u.Tags),
+		Groups:           slices.Clone(u.Groups),
+		LoopbackOnly:     u.LoopbackOnly,
+		TopicACLs:        cloneTopicACLs(u.TopicACLs),
+		Disabled:         u.Disabled,
 	}
 	if len(u.Permissions) > 0 {
 		cp.Permissions = maps.Clone(u.Permissions)
@@ -354,7 +358,7 @@ func validateUserRecord(u UserRecord) error {
 	if u.Username == "" || len(u.Username) > MaxStringLen {
 		return errors.New("username must be non-empty and within length limit")
 	}
-	if len(u.PasswordHash) > MaxStringLen {
+	if len(u.PasswordHash) > MaxStringLen || len(u.HashingAlgorithm) > MaxStringLen {
 		return errors.New("password hash exceeds length limit")
 	}
 	if len(u.Tags) > MaxTagsPerEntity {

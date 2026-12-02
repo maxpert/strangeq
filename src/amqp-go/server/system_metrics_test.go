@@ -68,3 +68,18 @@ func TestIO0DiskUsageRefreshesInClusterMode(t *testing.T) {
 	require.Eventually(t, func() bool { return spy.usedBytes() >= float64(len(payload)) },
 		9*time.Second, 100*time.Millisecond, "a cluster broker re-walks the data dir every 5 s")
 }
+
+// TestRuntimeStatsRefreshAtRabbitMQInterval: memory and goroutine gauges are
+// refreshed at RabbitMQ's collect_statistics_interval (5 s) on every node,
+// independent of the data-dir walk interval.
+func TestRuntimeStatsRefreshAtRabbitMQInterval(t *testing.T) {
+	require.Equal(t, 5*time.Second, statsInterval)
+}
+
+// BenchmarkCollectRuntimeMetrics is the cost paid every statsInterval.
+func BenchmarkCollectRuntimeMetrics(b *testing.B) {
+	srv := &Server{MetricsCollector: &NoOpMetricsCollector{}, StartTime: time.Now()}
+	for i := 0; i < b.N; i++ {
+		srv.collectRuntimeMetrics()
+	}
+}

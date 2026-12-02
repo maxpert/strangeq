@@ -932,9 +932,20 @@ func (s *Server) hVHostConnections(w http.ResponseWriter, r *http.Request) {
 
 // --- users / permissions ---
 
+// userInfo is RabbitMQ's user object: no password_hash on reads.
 type userInfo struct {
-	Name string   `json:"name"`
-	Tags []string `json:"tags"`
+	Name             string   `json:"name"`
+	HashingAlgorithm string   `json:"hashing_algorithm"`
+	HasPassword      bool     `json:"has_password"`
+	Tags             []string `json:"tags"`
+}
+
+func newUserInfo(u userRecord) userInfo {
+	tags := u.Tags
+	if tags == nil {
+		tags = []string{}
+	}
+	return userInfo{Name: u.Name, HashingAlgorithm: u.HashingAlgorithm, HasPassword: u.HasPassword, Tags: tags}
 }
 
 func (s *Server) hUsers(w http.ResponseWriter, r *http.Request) {
@@ -945,11 +956,7 @@ func (s *Server) hUsers(w http.ResponseWriter, r *http.Request) {
 	users := s.users.snapshot().users
 	out := make([]userInfo, 0, len(users))
 	for _, u := range users {
-		tags := u.Tags
-		if tags == nil {
-			tags = []string{}
-		}
-		out = append(out, userInfo{Name: u.Name, Tags: tags})
+		out = append(out, newUserInfo(u))
 	}
 	s.writeJSON(w, r, http.StatusOK, out)
 }
@@ -965,11 +972,7 @@ func (s *Server) hUser(w http.ResponseWriter, r *http.Request) {
 		s.writeAPIError(w, r, errNotFoundMsg("unknown user"))
 		return
 	}
-	tags := u.Tags
-	if tags == nil {
-		tags = []string{}
-	}
-	s.writeJSON(w, r, http.StatusOK, userInfo{Name: u.Name, Tags: tags})
+	s.writeJSON(w, r, http.StatusOK, newUserInfo(u))
 }
 
 type permissionInfo struct {

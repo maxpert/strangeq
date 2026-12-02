@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
@@ -114,4 +115,12 @@ func TestQueuePoller_VHostLabel(t *testing.T) {
 	// the rest of the queue gauges.
 	assert.Equal(t, 1.0, testutil.ToFloat64(c.QueueMessagesReady.WithLabelValues("q", "/")))
 	require.Equal(t, 1, testutil.CollectAndCount(c.QueueMessagesReady))
+}
+
+// TestDefaultPollIntervalIsRabbitMQCollectInterval: queue depth gauges are at
+// most RabbitMQ's collect_statistics_interval (5000 ms) stale.
+func TestDefaultPollIntervalIsRabbitMQCollectInterval(t *testing.T) {
+	if DefaultPollInterval != 5*time.Second {
+		t.Fatalf("DefaultPollInterval = %v, want 5s", DefaultPollInterval)
+	}
 }

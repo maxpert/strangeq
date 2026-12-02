@@ -1,6 +1,7 @@
 package management
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,8 +9,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/maxpert/amqp-go/auth"
 	"github.com/maxpert/amqp-go/broker"
 	"github.com/maxpert/amqp-go/interfaces"
+	"github.com/maxpert/amqp-go/internal/clusterauth"
 )
 
 // This file implements the definitions surface: the exact
@@ -41,9 +44,14 @@ type defsVhost struct {
 	Synthetic bool   `json:"synthetic"`
 }
 
+// defsUser is RabbitMQ's definitions user. tags is a list or, in older
+// exports, a comma-separated string. limits is not read: StrangeQ has no
+// per-user limits.
 type defsUser struct {
-	Name string   `json:"name"`
-	Tags []string `json:"tags"`
+	Name             string       `json:"name"`
+	PasswordHash     string       `json:"password_hash"`
+	HashingAlgorithm string       `json:"hashing_algorithm"`
+	Tags             flexibleTags `json:"tags"`
 }
 
 type defsPermission struct {
@@ -127,9 +135,15 @@ type defsVhostOut struct {
 	Synthetic bool   `json:"synthetic"`
 }
 
+// defsUserOut is RabbitMQ 4.4's exported user, in its key order. Like
+// RabbitMQ, the export carries the stored hash so an import recreates a user
+// who can log in; GET /api/users never does.
 type defsUserOut struct {
-	Name string   `json:"name"`
-	Tags []string `json:"tags"`
+	Name             string   `json:"name"`
+	PasswordHash     string   `json:"password_hash"`
+	HashingAlgorithm string   `json:"hashing_algorithm"`
+	Tags             []string `json:"tags"`
+	Limits           struct{} `json:"limits"`
 }
 
 type defsPermissionOut struct {
@@ -198,7 +212,6 @@ type definitionsExport struct {
 // JSON, so a key exported from GET /api/bindings still matches the DELETE
 // endpoint. See TestFieldTableJSON_ValueMappingDivergence.
 var defsExcludes = []string{
-	"user_password_hashes",
 	"policies",
 	"parameters",
 	"vhosts_other_than_root",
@@ -323,7 +336,7 @@ func defsNote(kind defsActionKind, name, vhost, result, reason string) defsActio
 
 // planDefinitions is the single pure merge decision procedure. It reads
 // the topology once (in cur) and returns the ordered actions in apply order:
-// vhosts -> exchanges -> queues -> bindings -> users/permissions. It performs
+// vhosts -> exchanges -> queues -> bindings -> users -> permissions. It performs
 // no broker mutation; the Apply closures it returns are invoked only by the
 // apply phase, never by dry-run.
 //
@@ -338,7 +351,10 @@ func defsNote(kind defsActionKind, name, vhost, result, reason string) defsActio
 // cap excludes the default exchange ("") and every amq.* built-in, so a finite
 // definitions cap that counted them could never be reached. See
 // countUserExchanges.
-func (s *Server) planDefinitions(p *definitionsPayload, cur defsTopology, caps defsCaps) []defsAction {
+//
+// manageUsers is whether the principal holds manage_users; without it every
+// user and permission entry fails, as a standalone PUT /api/users would.
+func (s *Server) planDefinitions(p *definitionsPayload, cur defsTopology, caps defsCaps, manageUsers bool) []defsAction {
 	var actions []defsAction
 
 	// 1. vhosts: only the synthetic "/" exists.
@@ -479,18 +495,114 @@ func (s *Server) planDefinitions(p *definitionsPayload, cur defsTopology, caps d
 		actions = append(actions, action)
 	}
 
-	// 5. users / permissions: always skipped with a reason. Standalone user/permission writes remain 501.
-	for _, u := range p.Users {
-		actions = append(actions, defsNote(defUser, u.Name, "", "skipped", defsUsersSkippedReason))
-	}
-	for _, pm := range p.Permissions {
-		actions = append(actions, defsNote(defPerm, pm.User, pm.Vhost, "skipped", defsUsersSkippedReason))
-	}
-
-	return actions
+	// 5. users, then 6. permissions, so a permission can name a user created
+	// by the same document.
+	return append(actions, s.planUsers(p, manageUsers)...)
 }
 
-const defsUsersSkippedReason = "user/permission management is not implemented"
+// defsNoAuthStoreReason is why users and permissions are skipped when the
+// broker has no dynamic auth store (static file or no authentication), the
+// same condition under which PUT /api/users answers 501.
+const defsNoAuthStoreReason = "no dynamic runtime auth store is configured"
+
+// defsAuthApplyTimeout bounds one user or permission commit. The apply may
+// run on the async job pool, after the request context has ended.
+const defsAuthApplyTimeout = 30 * time.Second
+
+// planUsers plans the user and permission entries as RabbitMQ's import does
+// (rabbit_definitions.erl add_user/add_permission): a user is created or
+// overwritten with the document's password_hash, hashing_algorithm (absent =
+// the default module) and tags; an empty password_hash is a user with no
+// password. A user who already exists keeps his permissions, topic ACLs and
+// StrangeQ flags. A rejected hash is never echoed: it is credential material.
+func (s *Server) planUsers(p *definitionsPayload, manageUsers bool) []defsAction {
+	var actions []defsAction
+	store := s.authStore()
+	note := func(kind defsActionKind, name, vhost, result, reason string) {
+		actions = append(actions, defsNote(kind, name, vhost, result, reason))
+	}
+	switch {
+	case len(p.Users) == 0 && len(p.Permissions) == 0:
+		return nil
+	case !manageUsers:
+		for _, u := range p.Users {
+			note(defUser, u.Name, "", "failed", "access refused")
+		}
+		for _, pm := range p.Permissions {
+			note(defPerm, pm.User, pm.Vhost, "failed", "access refused")
+		}
+		return actions
+	case store == nil:
+		for _, u := range p.Users {
+			note(defUser, u.Name, "", "skipped", defsNoAuthStoreReason)
+		}
+		for _, pm := range p.Permissions {
+			note(defPerm, pm.User, pm.Vhost, "skipped", defsNoAuthStoreReason)
+		}
+		return actions
+	}
+
+	view := store.Machine().View()
+	for _, u := range p.Users {
+		if u.Name == "" {
+			note(defUser, "", "", "failed", "missing name")
+			continue
+		}
+		if err := auth.ValidatePasswordHash(u.HashingAlgorithm, u.PasswordHash); err != nil {
+			note(defUser, u.Name, "", "failed", err.Error())
+			continue
+		}
+		result := "created"
+		if _, existed := view.Users[u.Name]; existed {
+			result = "updated"
+		}
+		user := u
+		actions = append(actions, defsAction{Kind: defUser, Name: user.Name, Result: result, Apply: func() error {
+			rec := clusterauth.UserRecord{
+				Username:         user.Name,
+				PasswordHash:     user.PasswordHash,
+				HashingAlgorithm: user.HashingAlgorithm,
+				Tags:             user.Tags,
+			}
+			if prev, ok := store.Machine().View().Users[user.Name]; ok {
+				rec.Groups, rec.LoopbackOnly, rec.Disabled = prev.Groups, prev.LoopbackOnly, prev.Disabled
+				rec.Permissions, rec.TopicACLs = prev.Permissions, prev.TopicACLs
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), defsAuthApplyTimeout)
+			defer cancel()
+			if err := store.UpsertUserPrehashed(ctx, rec); err != nil {
+				return err
+			}
+			s.InvalidateUserSessions(user.Name)
+			return nil
+		}})
+	}
+	for _, pm := range p.Permissions {
+		if pm.Vhost != "/" {
+			note(defPerm, pm.User, pm.Vhost, "failed", "only the default vhost is supported")
+			continue
+		}
+		result := "created"
+		if rec, ok := view.Users[pm.User]; ok {
+			if _, existed := rec.Permissions[pm.Vhost]; existed {
+				result = "updated"
+			}
+		}
+		perm := pm
+		actions = append(actions, defsAction{Kind: defPerm, Name: perm.User, Vhost: perm.Vhost, Result: result, Apply: func() error {
+			ctx, cancel := context.WithTimeout(context.Background(), defsAuthApplyTimeout)
+			defer cancel()
+			if err := store.SetPermissions(ctx, perm.User, perm.Vhost, clusterauth.VHostPerm{
+				Configure: perm.Configure, Write: perm.Write, Read: perm.Read,
+			}); err != nil {
+				return err
+			}
+			s.InvalidateUserSessions(perm.User)
+			return nil
+		}})
+	}
+	return actions
+}
 
 // countUserExchanges counts the NON-SYSTEM exchanges of a topology: the default
 // exchange ("") and every amq.* built-in are excluded, exactly as the broker's
@@ -564,8 +676,10 @@ func (s *Server) runDefinitions(actions []defsAction, p *Principal, dryRun bool)
 		}
 		// Per-target configure authorization: a denied
 		// target is reported failed with a non-disclosing reason and never
-		// declared. The rest of the import still applies.
-		if !s.definitionsConfigureAllowed(p, a.rtype, a.Name) {
+		// declared. The rest of the import still applies. Users and
+		// permissions are not vhost resources: the planner already gated
+		// them on manage_users.
+		if a.Kind != defUser && a.Kind != defPerm && !s.definitionsConfigureAllowed(p, a.rtype, a.Name) {
 			failed = append(failed, failedResult(a, "access refused"))
 			continue
 		}
@@ -798,7 +912,12 @@ func (s *Server) buildDefinitionsExport(cur defsTopology, manageUsers bool) defi
 			if tags == nil {
 				tags = []string{}
 			}
-			userOut = append(userOut, defsUserOut{Name: u.Name, Tags: tags})
+			userOut = append(userOut, defsUserOut{
+				Name:             u.Name,
+				PasswordHash:     u.PasswordHash,
+				HashingAlgorithm: u.HashingAlgorithm,
+				Tags:             tags,
+			})
 		}
 		sortUserOuts(userOut)
 		permOut := make([]defsPermissionOut, 0, len(authView.perms))

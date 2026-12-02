@@ -561,8 +561,8 @@ func (s *stubAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if skipped == nil {
 				skipped = []map[string]any{
 					{"type": "vhost", "name": "/", "reason": "already exists"},
-					{"type": "user", "name": "guest", "reason": "user/permission management is not implemented"},
-					{"type": "permission", "name": "guest", "vhost": "/", "reason": "user/permission management is not implemented"},
+					{"type": "user", "name": "guest", "reason": "no dynamic runtime auth store is configured"},
+					{"type": "permission", "name": "guest", "vhost": "/", "reason": "no dynamic runtime auth store is configured"},
 				}
 			}
 			if failed == nil {
@@ -577,7 +577,7 @@ func (s *stubAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeRead(w, r, map[string]any{
 			"strangeq": map[string]any{
 				"product": "StrangeQ", "version": "0.4.0", "subset": true, "atomic": false,
-				"excludes":          []string{"user_password_hashes", "policies", "parameters", "vhosts_other_than_root", "implicit_default_bindings"},
+				"excludes":          []string{"policies", "parameters", "vhosts_other_than_root", "implicit_default_bindings"},
 				"excluded_sections": []string{"users", "permissions", "bindings"},
 			},
 			"vhosts":    []map[string]any{{"name": "/", "synthetic": true}},

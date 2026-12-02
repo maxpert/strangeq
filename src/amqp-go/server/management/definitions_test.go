@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -103,26 +104,59 @@ func TestDefinitionsExport_ShapeAndSubset(t *testing.T) {
 	if doc.Strangeq.Product != "StrangeQ" || doc.Strangeq.Version == "" {
 		t.Fatalf("strangeq identity = %+v", doc.Strangeq)
 	}
-	for _, want := range []string{"user_password_hashes", "policies", "parameters", "vhosts_other_than_root", "implicit_default_bindings"} {
+	for _, want := range []string{"policies", "parameters", "vhosts_other_than_root", "implicit_default_bindings"} {
 		if !containsStr(doc.Strangeq.Excludes, want) {
 			t.Fatalf("excludes must state %q, got %v", want, doc.Strangeq.Excludes)
 		}
+	}
+	// The export carries user hashes as RabbitMQ 4.4 does, so it must not
+	// claim to omit them (see TestDefinitionsExport_UserHashesMatchRabbitMQ).
+	if containsStr(doc.Strangeq.Excludes, "user_password_hashes") {
+		t.Fatalf("excludes must not claim user hashes are omitted: %v", doc.Strangeq.Excludes)
 	}
 	if len(doc.Vhosts) != 1 || doc.Vhosts[0].Name != "/" || !doc.Vhosts[0].Synthetic {
 		t.Fatalf("vhosts must be exactly the synthetic root, got %+v", doc.Vhosts)
 	}
 }
 
-func TestDefinitionsExport_NoHashes(t *testing.T) {
-	e := inheritEnv(t, `{"users":[{"username":"adm","password_hash":"`+secretHash(t)+`",
+// TestDefinitionsExport_UserHashesMatchRabbitMQ pins the exported user to
+// RabbitMQ 4.4's: {name, password_hash, hashing_algorithm, tags, limits}.
+//
+// This replaces TestDefinitionsExport_NoHashes, which banned password_hash
+// from the export. That spec was wrong: GET /api/definitions on
+// rabbitmq:4.4.0 returns each user's stored password_hash and
+// hashing_algorithm, and POST /api/definitions of that document recreates
+// users who log in (probe in .notes/perf-rmq-2026-11-30/http-auth.md). An
+// export without hashes cannot round-trip a user. What RabbitMQ withholds is
+// the hash on GET /api/users, which TestUsers_NoHashes still pins. StrangeQ
+// fields RabbitMQ does not export (metadata, groups) stay banned.
+func TestDefinitionsExport_UserHashesMatchRabbitMQ(t *testing.T) {
+	hash := secretHash(t)
+	e := inheritEnv(t, `{"users":[{"username":"adm","password_hash":"`+hash+`",
 		"tags":["administrator"],"vhost_permissions":[{"vhost":"/","permission":{"configure":".*","write":".*","read":".*"}}]}]}`, nil)
 	rec := e.do(http.MethodGet, "/api/definitions", nil, map[string]string{"Authorization": "Basic " + basicToken("adm", "secret")})
 	wantStatus(t, rec, http.StatusOK)
 	body := rec.Body.String()
-	for _, banned := range []string{`"password_hash"`, `"metadata"`, `"groups"`, "$2a$", "$2b$"} {
+	for _, banned := range []string{`"metadata"`, `"groups"`} {
 		if strings.Contains(body, banned) {
-			t.Fatalf("export carries forbidden credential material %q: %s", banned, truncate(body))
+			t.Fatalf("export carries non-RabbitMQ field %q: %s", banned, truncate(body))
 		}
+	}
+	var doc struct {
+		Users []map[string]any `json:"users"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	want := []map[string]any{{
+		"name":              "adm",
+		"password_hash":     hash,
+		"hashing_algorithm": "bcrypt",
+		"tags":              []any{"administrator"},
+		"limits":            map[string]any{},
+	}}
+	if !reflect.DeepEqual(doc.Users, want) {
+		t.Fatalf("exported users = %#v, want %#v", doc.Users, want)
 	}
 }
 
@@ -348,7 +382,12 @@ func TestDefinitionsImport_MergeSemantics(t *testing.T) {
 	wantStatus(t, e.do(http.MethodGet, "/api/queues/%2F/untouched", nil, basicAuthHeader()), http.StatusOK)
 }
 
-func TestDefinitionsImport_UsersSkipped200(t *testing.T) {
+// TestDefinitionsImport_UsersSkippedWithoutAuthStore: with no dynamic auth
+// store (here: management basic mode, no Raft store) there is nowhere to write
+// a user, so users and permissions are skipped with that reason and the import
+// still succeeds; PUT /api/users answers 501 for the same reason. With a store
+// they are created (TestDefinitionsImport_CreatesWorkingUsers).
+func TestDefinitionsImport_UsersSkippedWithoutAuthStore(t *testing.T) {
 	e := basicEnv(t, true, nil)
 	doc := definitionsImportRequest{
 		Users:       []map[string]any{{"name": "bob", "tags": []string{"monitoring"}}},
@@ -362,6 +401,11 @@ func TestDefinitionsImport_UsersSkipped200(t *testing.T) {
 	}
 	if !containsName(res, res.Skipped, "permission", "bob") {
 		t.Fatalf("permissions import must be skipped with a reason: %+v", res.Skipped)
+	}
+	for _, it := range res.Skipped {
+		if it.Reason != defsNoAuthStoreReason {
+			t.Fatalf("skip reason = %q, want %q", it.Reason, defsNoAuthStoreReason)
+		}
 	}
 	// The standalone user write stays 501.
 	standalone := e.do(http.MethodPut, "/api/users/bob", e.jsonBody(t, map[string]any{"password": "x"}), basicAuthHeader())
@@ -1109,7 +1153,7 @@ func BenchmarkPlanDefinitions_1000Entities(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if got := s.planDefinitions(payload, cur, caps); len(got) != 1000 {
+		if got := s.planDefinitions(payload, cur, caps, false); len(got) != 1000 {
 			b.Fatalf("planned %d actions, want 1000", len(got))
 		}
 	}

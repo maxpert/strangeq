@@ -171,7 +171,7 @@ security:
   authmechanisms: [PLAIN]
 ```
 
-Keep the `network` section selecting port 5671. Create `auth.json` with bcrypt
+Keep the `network` section selecting port 5671. Create `auth.json` with password
 hashes and vhost permissions as described in [Authorization](AUTHORIZATION.md).
 Start the broker with `amqp-server --config config.yaml`. A client can then use
 `amqps://user:password@localhost:5671/` with the same verified TLS configuration.

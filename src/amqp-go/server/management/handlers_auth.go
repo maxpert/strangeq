@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/maxpert/amqp-go/auth"
 	"github.com/maxpert/amqp-go/internal/clusterauth"
-	"golang.org/x/crypto/bcrypt"
 )
 
 // AuthStore is the dynamic, Raft-backed authentication and authorization store
@@ -160,6 +160,7 @@ func (t *flexibleTags) UnmarshalJSON(data []byte) error {
 type putUserRequest struct {
 	Password     string                           `json:"password"`
 	PasswordHash string                           `json:"password_hash"`
+	HashingAlg   string                           `json:"hashing_algorithm"`
 	Tags         flexibleTags                     `json:"tags"`
 	Groups       []string                         `json:"groups"`
 	LoopbackOnly *bool                            `json:"loopback_only"`
@@ -226,19 +227,24 @@ func (s *Server) hPutUser(w http.ResponseWriter, r *http.Request) {
 	if req.Password != "" {
 		err = store.UpsertUser(r.Context(), name, req.Password, req.Tags, groups, loopbackOnly, perms, acls, disabled)
 	} else {
-		hash := req.PasswordHash
-		if hash == "" && existed {
-			hash = existing.PasswordHash
+		// RabbitMQ: neither password nor password_hash leaves the user with
+		// no password, even when he had one (rabbit_mgmt_wm_user put_user).
+		algorithm, hash, aerr := prehashedPassword(req.HashingAlg, req.PasswordHash, nil)
+		if aerr != nil {
+			s.auditMutation(r, "user", name, "upsert", aerr.status)
+			s.writeAPIError(w, r, aerr)
+			return
 		}
 		err = store.UpsertUserPrehashed(r.Context(), clusterauth.UserRecord{
-			Username:     name,
-			PasswordHash: hash,
-			Tags:         req.Tags,
-			Groups:       groups,
-			LoopbackOnly: loopbackOnly,
-			Permissions:  perms,
-			TopicACLs:    acls,
-			Disabled:     disabled,
+			Username:         name,
+			PasswordHash:     hash,
+			HashingAlgorithm: algorithm,
+			Tags:             req.Tags,
+			Groups:           groups,
+			LoopbackOnly:     loopbackOnly,
+			Permissions:      perms,
+			TopicACLs:        acls,
+			Disabled:         disabled,
 		})
 	}
 	if err != nil {
@@ -473,7 +479,8 @@ type hashPasswordResponse struct {
 }
 
 // hHashPassword implements POST /api/auth/hash_password.
-// Returns a bcrypt password hash suitable for pre-hashed user provisioning.
+// Returns a salted hash in the default algorithm, in RabbitMQ's stored form,
+// suitable for pre-hashed user provisioning.
 func (s *Server) hHashPassword(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAuthStore(w, r, "password hashing", "auth", "hash_password", "hash_password"); !ok {
 		return
@@ -487,15 +494,15 @@ func (s *Server) hHashPassword(w http.ResponseWriter, r *http.Request) {
 		s.writeAPIError(w, r, errBad("password is required"))
 		return
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+	algorithm, hash, err := auth.HashPassword(req.Password)
 	if err != nil {
 		s.writeAPIError(w, r, errBad("could not hash password: "+err.Error()))
 		return
 	}
 	s.auditMutation(r, "auth", "hash_password", "hash_password", http.StatusOK)
 	s.writeJSON(w, r, http.StatusOK, hashPasswordResponse{
-		PasswordHash: string(hash),
-		Algorithm:    "bcrypt",
+		PasswordHash: hash,
+		Algorithm:    algorithm,
 	})
 }
 
@@ -607,19 +614,22 @@ func (s *Server) hStrangeQPutUser(w http.ResponseWriter, r *http.Request) {
 	if req.Password != "" {
 		err = store.UpsertUser(r.Context(), name, req.Password, req.Tags, req.Groups, loopbackOnly, req.Permissions, req.TopicACLs, disabled)
 	} else {
-		hash := req.PasswordHash
-		if hash == "" && existed {
-			hash = existing.PasswordHash
+		algorithm, hash, aerr := prehashedPassword(req.HashingAlg, req.PasswordHash, existing)
+		if aerr != nil {
+			s.auditMutation(r, "user", name, "upsert", aerr.status)
+			s.writeAPIError(w, r, aerr)
+			return
 		}
 		err = store.UpsertUserPrehashed(r.Context(), clusterauth.UserRecord{
-			Username:     name,
-			PasswordHash: hash,
-			Tags:         req.Tags,
-			Groups:       req.Groups,
-			LoopbackOnly: loopbackOnly,
-			Permissions:  req.Permissions,
-			TopicACLs:    req.TopicACLs,
-			Disabled:     disabled,
+			Username:         name,
+			PasswordHash:     hash,
+			HashingAlgorithm: algorithm,
+			Tags:             req.Tags,
+			Groups:           req.Groups,
+			LoopbackOnly:     loopbackOnly,
+			Permissions:      req.Permissions,
+			TopicACLs:        req.TopicACLs,
+			Disabled:         disabled,
 		})
 	}
 	if err != nil {
@@ -788,6 +798,7 @@ type strangeQBatchUserItem struct {
 	Username     string                           `json:"username"`
 	Password     string                           `json:"password"`
 	PasswordHash string                           `json:"password_hash"`
+	HashingAlg   string                           `json:"hashing_algorithm"`
 	Tags         flexibleTags                     `json:"tags"`
 	Groups       []string                         `json:"groups"`
 	LoopbackOnly bool                             `json:"loopback_only"`
@@ -862,30 +873,31 @@ func (s *Server) hStrangeQBatchAuth(w http.ResponseWriter, r *http.Request) {
 			s.writeAPIError(w, r, aerr)
 			return
 		}
-		hash := item.PasswordHash
+		var algorithm, hash string
+		var aerr *apiError
 		if item.Password != "" {
-			h, err := bcrypt.GenerateFromPassword([]byte(item.Password), bcrypt.DefaultCost)
-			if err != nil {
-				aerr := errBad("could not hash password: " + err.Error())
-				s.auditMutation(r, "auth_batch", "batch", "batch", aerr.status)
-				s.writeAPIError(w, r, aerr)
-				return
+			var err error
+			if algorithm, hash, err = auth.HashPassword(item.Password); err != nil {
+				aerr = errBad("could not hash password: " + err.Error())
 			}
-			hash = string(h)
-		} else if hash == "" {
-			if existing, existed := view.Users[item.Username]; existed {
-				hash = existing.PasswordHash
-			}
+		} else {
+			algorithm, hash, aerr = prehashedPassword(item.HashingAlg, item.PasswordHash, view.Users[item.Username])
+		}
+		if aerr != nil {
+			s.auditMutation(r, "auth_batch", "batch", "batch", aerr.status)
+			s.writeAPIError(w, r, aerr)
+			return
 		}
 		records = append(records, clusterauth.UserRecord{
-			Username:     item.Username,
-			PasswordHash: hash,
-			Tags:         item.Tags,
-			Groups:       item.Groups,
-			LoopbackOnly: item.LoopbackOnly,
-			Permissions:  item.Permissions,
-			TopicACLs:    item.TopicACLs,
-			Disabled:     item.Disabled,
+			Username:         item.Username,
+			PasswordHash:     hash,
+			HashingAlgorithm: algorithm,
+			Tags:             item.Tags,
+			Groups:           item.Groups,
+			LoopbackOnly:     item.LoopbackOnly,
+			Permissions:      item.Permissions,
+			TopicACLs:        item.TopicACLs,
+			Disabled:         item.Disabled,
 		})
 	}
 
@@ -1114,4 +1126,22 @@ func nonNilStrings(in []string) []string {
 		return []string{}
 	}
 	return slices.Clone(in)
+}
+
+// prehashedPassword validates a pre-hashed password as RabbitMQ does (a known
+// hashing_algorithm, a base64 hash) and returns the algorithm and hash to
+// store. With no hash given, an existing user keeps its own; PUT /api/users
+// passes nil there because RabbitMQ clears the password instead.
+func prehashedPassword(algorithm, hash string, existing *clusterauth.UserRecord) (string, string, *apiError) {
+	switch err := auth.ValidatePasswordHash(algorithm, hash); {
+	case errors.Is(err, auth.ErrUnsupportedHashingAlgorithm):
+		return "", "", errBadTerm(err.Error(), algorithm)
+	case err != nil:
+		// RabbitMQ echoes the rejected hash; it is credential material, so not here.
+		return "", "", errBadTerm(err.Error())
+	}
+	if hash == "" && existing != nil {
+		return existing.HashingAlgorithm, existing.PasswordHash, nil
+	}
+	return algorithm, hash, nil
 }

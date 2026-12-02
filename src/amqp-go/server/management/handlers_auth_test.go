@@ -15,7 +15,6 @@ import (
 	"github.com/maxpert/amqp-go/interfaces"
 	"github.com/maxpert/amqp-go/internal/clusterauth"
 	"go.uber.org/zap"
-	"golang.org/x/crypto/bcrypt"
 )
 
 // Compile-time assertions that *auth.RaftAuthenticator satisfies both
@@ -330,8 +329,9 @@ func TestRabbitMQCompat_UsersPermissionsTopicPermissionsAndHashPassword(t *testi
 	}), hdr)
 	wantStatus(t, hashRec, http.StatusOK)
 	hashed := decode[hashPasswordResponse](t, hashRec)
-	if hashed.Algorithm != "bcrypt" || bcrypt.CompareHashAndPassword([]byte(hashed.PasswordHash), []byte("rabbit-password")) != nil {
-		t.Fatalf("invalid bcrypt hash returned: %+v", hashed)
+	// RabbitMQ's default password_hashing_module is salted SHA-256.
+	if hashed.Algorithm != auth.HashingSHA256 || !auth.VerifyPassword(hashed.Algorithm, hashed.PasswordHash, "rabbit-password") {
+		t.Fatalf("invalid sha256 hash returned: %+v", hashed)
 	}
 
 	// 2. PUT /api/users/{name} with RabbitMQ CSV tags + pre-hashed password
@@ -368,13 +368,17 @@ func TestRabbitMQCompat_UsersPermissionsTopicPermissionsAndHashPassword(t *testi
 		t.Fatalf("expected alice to be authorized on orders.new: %v", err)
 	}
 
-	// Re-PUT /api/users/alice updating tags preserves existing password & permissions.
+	// Re-PUT /api/users/alice with tags only keeps her permissions and, as on
+	// rabbitmq:4.4.0, clears her password. This assertion used to require the
+	// password be kept; the probe (.notes/perf-rmq-2026-11-30/http-auth.md:
+	// tags-only PUT -> has_password false, login 401) proved that spec wrong.
+	// TestRabbitMQCompat_PutUserWithoutPasswordClearsIt pins it in full.
 	updateUser := re.do(http.MethodPut, "/api/users/alice", re.jsonBody(t, map[string]any{
 		"tags": []string{"policymaker"},
 	}), hdr)
 	wantStatus(t, updateUser, http.StatusNoContent)
-	if _, err := re.ra.Authenticate("alice", "rabbit-password"); err != nil {
-		t.Fatalf("password should be preserved on tag update: %v", err)
+	if _, err := re.ra.Authenticate("alice", "rabbit-password"); err == nil {
+		t.Fatal("a tags-only PUT must clear the password, as RabbitMQ does")
 	}
 	u, _ = re.ra.GetUser("alice")
 	if len(u.VHostPermissions) != 1 {
@@ -698,5 +702,246 @@ func TestStrangeQBatchAuth_CanceledContextAbortsLoop(t *testing.T) {
 	wantStatus(t, rec, http.StatusServiceUnavailable)
 	if got := re.submitter.commits.Load(); got != 0 {
 		t.Fatalf("raft commits = %d, want 0 after canceled context", got)
+	}
+}
+
+// TestRabbitMQCompat_PutUserHashingAlgorithm pins RabbitMQ 4.4's handling of
+// pre-hashed passwords on PUT /api/users (probed against rabbitmq:4.4.0): the
+// stored form is base64(salt ++ H(salt ++ password)), hashing_algorithm picks
+// the module (absent = sha256), an unknown module and a non-base64 hash are
+// 400, and reads report hashing_algorithm and has_password, never the hash.
+func TestRabbitMQCompat_PutUserHashingAlgorithm(t *testing.T) {
+	re := newRaftAuthEnv(t)
+	hdr := basicAuthHeader()
+	const (
+		sha512pw5 = "AQIDBIhFvXlQbG+sPpWyw9/h0b71exKoSIb+73U+PsEeSif2X6WEzS9AxlS2NIJ72XZoEATBrTnSD89EJqeN2qmElxs="
+		sha256pw  = "JaomrmBikZVcpIt6Oy82ao4HGL30uurnE099mcqm0TSl4qNG"
+	)
+	put := func(name string, body map[string]any) *httptest.ResponseRecorder {
+		return re.do(http.MethodPut, "/api/users/"+name, re.jsonBody(t, body), hdr)
+	}
+
+	wantStatus(t, put("s512", map[string]any{"password_hash": sha512pw5, "hashing_algorithm": auth.HashingSHA512, "tags": ""}), http.StatusCreated)
+	wantStatus(t, put("sdef", map[string]any{"password_hash": sha256pw, "tags": ""}), http.StatusCreated)
+	if _, err := re.ra.Authenticate("s512", "pw5"); err != nil {
+		t.Fatalf("sha512 user: %v", err)
+	}
+	if _, err := re.ra.Authenticate("sdef", "pw"); err != nil {
+		t.Fatalf("user with no hashing_algorithm: %v", err)
+	}
+
+	bogus := put("bx", map[string]any{"password_hash": sha256pw, "hashing_algorithm": "bogus", "tags": ""})
+	wantStatus(t, bogus, http.StatusBadRequest)
+	if !strings.Contains(bogus.Body.String(), `["unsupported_hashing_algorithm","bogus"]`) {
+		t.Fatalf("bogus algorithm body = %s", bogus.Body.String())
+	}
+	notB64 := put("by", map[string]any{"password_hash": "not base64!!", "tags": ""})
+	wantStatus(t, notB64, http.StatusBadRequest)
+	if !strings.Contains(notB64.Body.String(), "not_base64") || strings.Contains(notB64.Body.String(), "not base64!!") {
+		t.Fatalf("non-base64 hash body = %s", notB64.Body.String())
+	}
+	if _, ok := re.ra.Machine().View().Users["bx"]; ok {
+		t.Fatal("rejected user was stored")
+	}
+
+	get := re.do(http.MethodGet, "/api/users/s512", nil, hdr)
+	wantStatus(t, get, http.StatusOK)
+	if body := get.Body.String(); !strings.Contains(body, `"hashing_algorithm":"rabbit_password_hashing_sha512"`) ||
+		!strings.Contains(body, `"has_password":true`) || strings.Contains(body, `"password_hash"`) {
+		t.Fatalf("GET /api/users/s512 = %s", body)
+	}
+}
+
+// TestRabbitMQCompat_PutUserWithoutPasswordClearsIt: on rabbitmq:4.4.0 a PUT
+// /api/users/{name} with neither password nor password_hash on a user who
+// has a password leaves him with none (has_password false, login 401), and
+// a later password restores it.
+func TestRabbitMQCompat_PutUserWithoutPasswordClearsIt(t *testing.T) {
+	re := newRaftAuthEnv(t)
+	hdr := basicAuthHeader()
+	put := func(body map[string]any) *httptest.ResponseRecorder {
+		return re.do(http.MethodPut, "/api/users/carol", re.jsonBody(t, body), hdr)
+	}
+	wantStatus(t, put(map[string]any{"password": "pw1", "tags": "management"}), http.StatusCreated)
+	if _, err := re.ra.Authenticate("carol", "pw1"); err != nil {
+		t.Fatalf("login before tags-only PUT: %v", err)
+	}
+
+	wantStatus(t, put(map[string]any{"tags": "monitoring"}), http.StatusNoContent)
+	if _, err := re.ra.Authenticate("carol", "pw1"); err == nil {
+		t.Fatal("a PUT with neither password nor password_hash must clear the password")
+	}
+	get := re.do(http.MethodGet, "/api/users/carol", nil, hdr)
+	wantStatus(t, get, http.StatusOK)
+	if u := decode[userInfo](t, get); u.HasPassword || len(u.Tags) != 1 || u.Tags[0] != "monitoring" {
+		t.Fatalf("after tags-only PUT user = %+v, want has_password false and tags [monitoring]", u)
+	}
+}
+
+// newRaftAuthBrokerEnv is newRaftAuthEnv with an in-process broker, which
+// the definitions endpoints need.
+func newRaftAuthBrokerEnv(t *testing.T) *raftAuthEnv {
+	t.Helper()
+	re := newRaftAuthEnv(t)
+	broker := newEnv(t, true, nil)
+	mgmt, err := New(Options{Server: broker.srv, Config: re.cfg, Authenticator: re.ra, Logger: zap.NewNop()})
+	if err != nil {
+		t.Fatalf("management.New: %v", err)
+	}
+	re.env = &env{t: t, cfg: re.cfg, srv: broker.srv, mgmt: mgmt}
+	return re
+}
+
+// TestDefinitionsImport_CreatesWorkingUsers pins RabbitMQ 4.4's import of
+// users and permissions (probed against rabbitmq:4.4.0): a user is created
+// from password_hash and hashing_algorithm (absent = sha256) and logs in;
+// permissions are set; an existing user is overwritten but keeps what the
+// document cannot express. A rejected hash fails that user without echoing it.
+func TestDefinitionsImport_CreatesWorkingUsers(t *testing.T) {
+	re := newRaftAuthBrokerEnv(t)
+	const (
+		sha512pw5 = "AQIDBIhFvXlQbG+sPpWyw9/h0b71exKoSIb+73U+PsEeSif2X6WEzS9AxlS2NIJ72XZoEATBrTnSD89EJqeN2qmElxs="
+		sha256pw  = "JaomrmBikZVcpIt6Oy82ao4HGL30uurnE099mcqm0TSl4qNG"
+	)
+	acls := []clusterauth.TopicACL{{Action: "all", Permission: "allow", Topic: "keep/#"}}
+	if err := re.ra.UpsertUser(context.Background(), "old", "oldpw", []string{"management"}, nil, false, nil, acls, false); err != nil {
+		t.Fatal(err)
+	}
+
+	doc := definitionsImportRequest{
+		Users: []map[string]any{
+			{"name": "s512", "password_hash": sha512pw5, "hashing_algorithm": auth.HashingSHA512, "tags": []string{"monitoring"}, "limits": map[string]any{}},
+			{"name": "sdef", "password_hash": sha256pw, "tags": "management,policymaker"},
+			{"name": "old", "password_hash": sha256pw, "tags": []string{}},
+			{"name": "bogus", "password_hash": sha256pw, "hashing_algorithm": "bogus"},
+			{"name": "nob64", "password_hash": "not base64!!"},
+		},
+		Permissions: []map[string]any{
+			{"user": "s512", "vhost": "/", "configure": "^$", "write": "w.*", "read": ".*"},
+			{"user": "sdef", "vhost": "other", "configure": ".*", "write": ".*", "read": ".*"},
+		},
+	}
+	rec := importDefs(t, re.env, "", re.jsonBody(t, doc), nil)
+	wantStatus(t, rec, http.StatusOK)
+	if strings.Contains(rec.Body.String(), "not base64!!") {
+		t.Fatalf("import response echoes a rejected hash: %s", rec.Body.String())
+	}
+	res := decode[defsImportResponse](t, rec)
+	for _, name := range []string{"s512", "sdef", "old"} {
+		if !containsName(res, res.Applied, "user", name) {
+			t.Fatalf("user %q not applied: %+v", name, res)
+		}
+	}
+	if !containsName(res, res.Applied, "permission", "s512") {
+		t.Fatalf("permission not applied: %+v", res)
+	}
+	wantFailed := map[string]string{"bogus": "unsupported_hashing_algorithm", "nob64": "not_base64"}
+	for _, it := range res.Failed {
+		if it.Type == "user" && wantFailed[it.Name] == it.Reason {
+			delete(wantFailed, it.Name)
+		}
+	}
+	if len(wantFailed) != 0 || !containsName(res, res.Failed, "permission", "sdef") {
+		t.Fatalf("failed = %+v, missing %v or the non-root permission", res.Failed, wantFailed)
+	}
+
+	for user, pw := range map[string]string{"s512": "pw5", "sdef": "pw", "old": "pw"} {
+		if _, err := re.ra.Authenticate(user, pw); err != nil {
+			t.Fatalf("imported user %q cannot log in: %v", user, err)
+		}
+	}
+	view := re.ra.Machine().View()
+	if got := view.Users["s512"].Permissions["/"]; got != (clusterauth.VHostPerm{Configure: "^$", Write: "w.*", Read: ".*"}) {
+		t.Fatalf("s512 permissions = %+v", got)
+	}
+	if got := view.Users["sdef"].Tags; len(got) != 2 || got[0] != "management" || got[1] != "policymaker" {
+		t.Fatalf("sdef tags = %v", got)
+	}
+	if got := view.Users["old"]; len(got.Tags) != 0 || len(got.TopicACLs) != 1 || got.TopicACLs[0].Topic != "keep/#" {
+		t.Fatalf("existing user = %+v, want tags overwritten and topic ACLs kept", got)
+	}
+	for _, name := range []string{"bogus", "nob64"} {
+		if _, ok := view.Users[name]; ok {
+			t.Fatalf("rejected user %q was stored", name)
+		}
+	}
+}
+
+// TestDefinitionsImport_RoundTripsUsers: the users and permissions an export
+// carries recreate, in an empty store, users who log in with the same
+// passwords and hold the same permissions, bcrypt-hashed users included.
+func TestDefinitionsImport_RoundTripsUsers(t *testing.T) {
+	src := newRaftAuthBrokerEnv(t)
+	hdr := basicAuthHeader()
+	wantStatus(t, src.do(http.MethodPut, "/api/users/dave", src.jsonBody(t, map[string]any{"password": "davepw", "tags": "management"}), hdr), http.StatusCreated)
+	wantStatus(t, src.do(http.MethodPut, "/api/permissions/%2F/dave", src.jsonBody(t, map[string]any{"configure": "", "write": "d.*", "read": ".*"}), hdr), http.StatusCreated)
+	export := src.do(http.MethodGet, "/api/definitions", nil, hdr)
+	wantStatus(t, export, http.StatusOK)
+
+	// The destination keeps its admin (the importing principal) and loses
+	// reader, so reader (bcrypt) and dave (sha256) are created by the import.
+	dst := newRaftAuthBrokerEnv(t)
+	wantStatus(t, dst.do(http.MethodDelete, "/api/users/reader", nil, hdr), http.StatusNoContent)
+	rec := importDefs(t, dst.env, "", export.Body.Bytes(), nil)
+	wantStatus(t, rec, http.StatusOK)
+	res := decode[defsImportResponse](t, rec)
+	if len(res.Failed) != 0 || !containsName(res, res.Applied, "user", "reader") || !containsName(res, res.Applied, "user", "dave") {
+		t.Fatalf("round-trip import = %+v", res)
+	}
+	for user, pw := range map[string]string{"admin": "secret", "reader": "secret", "dave": "davepw"} {
+		if _, err := dst.ra.Authenticate(user, pw); err != nil {
+			t.Fatalf("round-tripped user %q cannot log in: %v", user, err)
+		}
+	}
+	if got := dst.ra.Machine().View().Users["dave"].Permissions["/"]; got != (clusterauth.VHostPerm{Write: "d.*", Read: ".*"}) {
+		t.Fatalf("round-tripped permissions = %+v", got)
+	}
+}
+
+// TestPlanUsers_RequiresManageUsers: the planner never writes a user or a
+// permission for a principal without manage_users.
+func TestPlanUsers_RequiresManageUsers(t *testing.T) {
+	re := newRaftAuthEnv(t)
+	p := &definitionsPayload{
+		Users:       []defsUser{{Name: "eve", PasswordHash: "JaomrmBikZVcpIt6Oy82ao4HGL30uurnE099mcqm0TSl4qNG"}},
+		Permissions: []defsPermission{{User: "eve", Vhost: "/", Configure: ".*", Write: ".*", Read: ".*"}},
+	}
+	actions := re.mgmt.planUsers(p, false)
+	if len(actions) != 2 {
+		t.Fatalf("actions = %+v, want one per entry", actions)
+	}
+	for _, a := range actions {
+		if a.Apply != nil || a.Result != "failed" || a.Reason != "access refused" {
+			t.Fatalf("action %+v, want failed with access refused and no apply", a)
+		}
+	}
+}
+
+// TestDefinitionsImport_UsersNeedNoVhostConfigure: users and permissions are
+// not vhost resources, so importing them needs manage_users only. An
+// administrator whose AMQP configure pattern matches nothing still creates
+// them, as in RabbitMQ.
+func TestDefinitionsImport_UsersNeedNoVhostConfigure(t *testing.T) {
+	re := newRaftAuthBrokerEnv(t)
+	if err := re.ra.UpsertUserPrehashed(context.Background(), clusterauth.UserRecord{
+		Username:     "ops",
+		PasswordHash: secretHash(t),
+		Tags:         []string{"administrator"},
+		Permissions:  map[string]clusterauth.VHostPerm{"/": {Configure: "^$", Write: "^$", Read: "^$"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	doc := definitionsImportRequest{
+		Users:       []map[string]any{{"name": "frank", "password_hash": "JaomrmBikZVcpIt6Oy82ao4HGL30uurnE099mcqm0TSl4qNG"}},
+		Permissions: []map[string]any{{"user": "frank", "vhost": "/", "configure": "", "write": "", "read": ".*"}},
+	}
+	rec := importDefs(t, re.env, "", re.jsonBody(t, doc), map[string]string{"Authorization": "Basic " + basicToken("ops", "secret")})
+	wantStatus(t, rec, http.StatusOK)
+	res := decode[defsImportResponse](t, rec)
+	if len(res.Failed) != 0 || !containsName(res, res.Applied, "user", "frank") || !containsName(res, res.Applied, "permission", "frank") {
+		t.Fatalf("import by an administrator without configure = %+v", res)
+	}
+	if _, err := re.ra.Authenticate("frank", "pw"); err != nil {
+		t.Fatalf("imported user cannot log in: %v", err)
 	}
 }

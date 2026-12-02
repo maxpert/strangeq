@@ -15,7 +15,6 @@ import (
 	amqperrors "github.com/maxpert/amqp-go/errors"
 	"github.com/maxpert/amqp-go/interfaces"
 	"github.com/maxpert/amqp-go/internal/clusterauth"
-	"golang.org/x/crypto/bcrypt"
 )
 
 // Compile-time assertion that RaftAuthenticator implements interfaces.Authenticator.
@@ -32,12 +31,11 @@ type Submitter interface {
 // clusterauth.Machine. All read/auth hot paths load from the lock-free
 // atomic.Pointer[clusterauth.SnapshotView] with zero RPCs and zero mutexes.
 type RaftAuthenticator struct {
-	machine    *clusterauth.Machine
-	submitter  Submitter
-	bcryptCost int
+	machine   *clusterauth.Machine
+	submitter Submitter
 
 	// compare hashes a password against a stored hash. nil defaults to
-	// bcrypt.CompareHashAndPassword; tests override it to assert mechanism
+	// VerifyPassword; tests override it to assert mechanism
 	// (which hash was compared) instead of measuring wall-clock latency.
 	compare func(hash, password []byte) error
 }
@@ -49,9 +47,8 @@ func NewRaftAuthenticator(machine *clusterauth.Machine, submitter Submitter) *Ra
 		machine = clusterauth.NewMachine(nil)
 	}
 	return &RaftAuthenticator{
-		machine:    machine,
-		submitter:  submitter,
-		bcryptCost: bcrypt.DefaultCost,
+		machine:   machine,
+		submitter: submitter,
 	}
 }
 
@@ -65,36 +62,29 @@ func (r *RaftAuthenticator) Epoch() uint64 {
 	return r.machine.Epoch()
 }
 
-func (r *RaftAuthenticator) cost() int {
-	if r.bcryptCost < bcrypt.MinCost || r.bcryptCost > bcrypt.MaxCost {
-		return bcrypt.DefaultCost
-	}
-	return r.bcryptCost
-}
-
-func (r *RaftAuthenticator) compareHash(hash, password []byte) error {
+func (r *RaftAuthenticator) compareHash(algorithm string, hash, password []byte) error {
 	if r.compare != nil {
 		return r.compare(hash, password)
 	}
-	return bcrypt.CompareHashAndPassword(hash, password)
+	return verify(algorithm, hash, password)
 }
 
 // Authenticate validates user credentials against the lock-free local Raft view.
 //
 // The error text is deliberately identical for an unknown username, a disabled
 // user, and a wrong password ("invalid credentials"), and all paths perform
-// exactly one bcrypt comparison so callers and timing cannot enumerate users.
+// exactly one hash comparison so callers and timing cannot enumerate users.
 func (r *RaftAuthenticator) Authenticate(username, password string) (*interfaces.User, error) {
 	view := r.machine.View()
 	rec, exists := view.Users[username]
 
-	hash := dummyHash()
+	algorithm, hash := DefaultHashingAlgorithm, dummyHash()
 	validCandidate := exists && !rec.Disabled && rec.PasswordHash != ""
 	if validCandidate {
-		hash = []byte(rec.PasswordHash)
+		algorithm, hash = rec.HashingAlgorithm, []byte(rec.PasswordHash)
 	}
 
-	if err := r.compareHash(hash, []byte(password)); err != nil || !validCandidate {
+	if err := r.compareHash(algorithm, hash, []byte(password)); err != nil || !validCandidate {
 		return nil, fmt.Errorf("invalid credentials")
 	}
 
@@ -242,7 +232,7 @@ func (r *RaftAuthenticator) submit(ctx context.Context, cmd clusterauth.Command)
 	return nil
 }
 
-// UpsertUser hashes password with bcrypt locally BEFORE proposing to Raft,
+// UpsertUser hashes password with the default algorithm locally BEFORE proposing to Raft,
 // then commits the user, AMQP vhost permissions, and inline MQTT topic ACLs
 // atomically in a single Raft entry.
 func (r *RaftAuthenticator) UpsertUser(
@@ -257,23 +247,23 @@ func (r *RaftAuthenticator) UpsertUser(
 	if username == "" {
 		return errors.New("auth: username must be non-empty")
 	}
-	var passwordHash string
+	var algorithm, passwordHash string
 	if password != "" {
-		hash, err := bcrypt.GenerateFromPassword([]byte(password), r.cost())
-		if err != nil {
+		var err error
+		if algorithm, passwordHash, err = HashPassword(password); err != nil {
 			return fmt.Errorf("auth: hash password: %w", err)
 		}
-		passwordHash = string(hash)
 	}
 	return r.UpsertUserPrehashed(ctx, clusterauth.UserRecord{
-		Username:     username,
-		PasswordHash: passwordHash,
-		Tags:         tags,
-		Groups:       groups,
-		LoopbackOnly: loopbackOnly,
-		Permissions:  perms,
-		TopicACLs:    acls,
-		Disabled:     disabled,
+		Username:         username,
+		PasswordHash:     passwordHash,
+		HashingAlgorithm: algorithm,
+		Tags:             tags,
+		Groups:           groups,
+		LoopbackOnly:     loopbackOnly,
+		Permissions:      perms,
+		TopicACLs:        acls,
+		Disabled:         disabled,
 	})
 }
 
@@ -374,7 +364,7 @@ func (r *RaftAuthenticator) RevokeAPIKey(ctx context.Context, id string) error {
 }
 
 // ImportFromFileAuth reads a legacy auth.json file and migrates all users
-// (preserving bcrypt password hashes and converting legacy permissions) into
+// (preserving password hashes and converting legacy permissions) into
 // the Raft auth state machine in chunks of clusterauth.MaxBatchUpsert.
 func (r *RaftAuthenticator) ImportFromFileAuth(ctx context.Context, fileAuthPath string) (int, error) {
 	data, err := os.ReadFile(fileAuthPath)
@@ -421,12 +411,13 @@ func (r *RaftAuthenticator) ImportFromFileAuth(ctx context.Context, fileAuthPath
 		}
 
 		records = append(records, clusterauth.UserRecord{
-			Username:     entry.Username,
-			PasswordHash: entry.PasswordHash,
-			Tags:         slices.Clone(entry.Tags),
-			Groups:       slices.Clone(entry.Groups),
-			LoopbackOnly: entry.LoopbackOnly,
-			Permissions:  perms,
+			Username:         entry.Username,
+			PasswordHash:     entry.PasswordHash,
+			HashingAlgorithm: entry.HashingAlgorithm,
+			Tags:             slices.Clone(entry.Tags),
+			Groups:           slices.Clone(entry.Groups),
+			LoopbackOnly:     entry.LoopbackOnly,
+			Permissions:      perms,
 		})
 	}
 

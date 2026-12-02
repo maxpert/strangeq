@@ -387,10 +387,9 @@ func main() {
 		pollerCtx, cancel := context.WithCancel(context.Background())
 		stopPoller = cancel
 		go collector.RunPoller(pollerCtx, metrics.PollerOptions{
-			Interval: 15 * time.Second,
-			Queues:   brokerQueueStats{b: amqpServer.Broker},
-			Alarms:   amqpServer.AlarmState,
-			Log:      amqpServer.Log,
+			Queues: brokerQueueStats{b: amqpServer.Broker},
+			Alarms: amqpServer.AlarmState,
+			Log:    amqpServer.Log,
 		})
 	}
 

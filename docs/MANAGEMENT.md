@@ -411,23 +411,23 @@ when available. A file-backed embedded listener supports reads and returns
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| GET | `/api/users` | List users (name, tags). Needs `manage_users`. `200`, `403`. |
+| GET | `/api/users` | List users (name, hashing_algorithm, has_password, tags; never the hash). Needs `manage_users`. `200`, `403`. |
 | GET | `/api/users/{name}` | One user. Needs `manage_users`. `200`, `404`. |
 | GET | `/api/users/{user}/permissions` | A user's vhost permissions. Needs `manage_users`. `200`. |
 | GET | `/api/permissions` | All permission records. Needs `manage_users`. `200`. |
 | GET | `/api/permissions/{vhost}/{user}` | One permission record. Needs `manage_users`. `200`, `404`. |
-| PUT / DELETE | `/api/users/{name}` | Create, update, or delete a Raft user. Needs `manage_users`. |
+| PUT / DELETE | `/api/users/{name}` | Create, update, or delete a Raft user. The body takes `password`, or `password_hash` with an optional `hashing_algorithm` (RabbitMQ module name; default SHA-256). As in RabbitMQ, a PUT with neither leaves the user with no password. Needs `manage_users`. |
 | PUT / DELETE | `/api/permissions/{vhost}/{user}` | Set or delete the user's AMQP permission triple. Needs `manage_users`. |
-| POST | `/api/auth/hash_password` | Generate a bcrypt hash. Needs `manage_users`. |
+| POST | `/api/auth/hash_password` | Hash a password in RabbitMQ's default form (salted SHA-256), for use as `password_hash`. Needs `manage_users`. |
 | PUT / DELETE | `/api/strangeq/auth/users/{name}` | Provision a user with inline AMQP permissions and MQTT topic ACLs, or delete a user. Needs `manage_users`. |
 
 ### Definitions
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| GET | `/api/definitions` | Export the topology: vhosts, exchanges, queues and bindings, plus users and permissions if the caller holds `manage_users`. `200`, `503`. |
+| GET | `/api/definitions` | Export the topology: vhosts, exchanges, queues and bindings, plus users and permissions if the caller holds `manage_users`. As in RabbitMQ, each user carries `password_hash`, `hashing_algorithm`, `tags` and `limits`. `200`, `503`. |
 | GET | `/api/definitions/{vhost}` | Same, for one vhost. `404` for an unknown vhost. |
-| POST | `/api/definitions` | Import; `?dry_run=true` shows the plan without changing anything. `200` with the result and any skipped or failed items; `202` and a job above `async.entity_threshold`; `400` bad JSON; `403` without `mutate_topology`; `429`; `503`. Imports aren't atomic. |
+| POST | `/api/definitions` | Import; `?dry_run=true` shows the plan without changing anything. `200` with the result and any skipped or failed items; `202` and a job above `async.entity_threshold`; `400` bad JSON; `403` without `mutate_topology`; `429`; `503`. Imports aren't atomic. Users are created or overwritten from `password_hash` and `hashing_algorithm` and can log in; permissions are set for the `/` vhost. Without a Raft auth store, users and permissions are skipped. |
 | POST | `/api/definitions/{vhost}` | Same, for one vhost. `404` for an unknown vhost. |
 
 ### Jobs

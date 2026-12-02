@@ -9,22 +9,31 @@ import (
 	"time"
 )
 
-// startSystemMetricsCollection starts a background goroutine to collect system metrics
+// statsInterval is how often runtime gauges (memory, goroutines, fds) are
+// refreshed: RabbitMQ's collect_statistics_interval default of 5000 ms.
+const statsInterval = 5 * time.Second
+
+// startSystemMetricsCollection refreshes runtime gauges every statsInterval
+// and walks the data dir every systemMetricsInterval.
 func (s *Server) startSystemMetricsCollection(ctx context.Context) {
 	if s.MetricsCollector == nil {
 		return
 	}
 
-	ticker := time.NewTicker(s.systemMetricsInterval())
-	defer ticker.Stop()
+	stats := time.NewTicker(statsInterval)
+	defer stats.Stop()
+	disk := time.NewTicker(s.systemMetricsInterval())
+	defer disk.Stop()
 
-	// Collect once immediately
-	s.collectSystemMetrics()
+	s.collectRuntimeMetrics()
+	s.updateDiskMetrics()
 
 	for {
 		select {
-		case <-ticker.C:
-			s.collectSystemMetrics()
+		case <-stats.C:
+			s.collectRuntimeMetrics()
+		case <-disk.C:
+			s.updateDiskMetrics()
 		case <-ctx.Done():
 			return
 		}
@@ -41,38 +50,19 @@ func (s *Server) systemMetricsInterval() time.Duration {
 	return 60 * time.Second
 }
 
-// collectSystemMetrics collects various system-level metrics
-func (s *Server) collectSystemMetrics() {
-	if s.MetricsCollector == nil {
-		return
-	}
+// collectRuntimeMetrics refreshes uptime, memory, GC, goroutine and fd gauges.
+func (s *Server) collectRuntimeMetrics() {
+	s.MetricsCollector.UpdateServerUptime(time.Since(s.StartTime).Seconds())
 
-	// Update uptime
-	uptime := time.Since(s.StartTime).Seconds()
-	s.MetricsCollector.UpdateServerUptime(uptime)
-
-	// Collect memory stats
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
-
-	// Total memory used (heap + stack + other)
 	s.MetricsCollector.UpdateMemoryMetrics(float64(m.Sys), float64(m.HeapInuse))
-
-	// Record recent GC pauses
 	if m.NumGC > 0 {
-		// Get the most recent GC pause
 		lastPause := m.PauseNs[(m.NumGC+255)%256]
-		s.MetricsCollector.RecordGCPause(float64(lastPause) / 1e9) // Convert to seconds
+		s.MetricsCollector.RecordGCPause(float64(lastPause) / 1e9)
 	}
-
-	// Update goroutine count
 	s.MetricsCollector.UpdateGoroutines(float64(runtime.NumGoroutine()))
-
-	// Update file descriptor count (Unix only)
 	s.updateFileDescriptors()
-
-	// Update disk metrics (if storage path is configured)
-	s.updateDiskMetrics()
 }
 
 // updateFileDescriptors updates file descriptor metrics (Unix systems only)

@@ -27,7 +27,6 @@ func newTestRaftAuth() (*RaftAuthenticator, *directSubmitter) {
 	m := clusterauth.NewMachine(nil)
 	sub := &directSubmitter{machine: m}
 	ra := NewRaftAuthenticator(m, sub)
-	ra.bcryptCost = bcrypt.MinCost
 	return ra, sub
 }
 

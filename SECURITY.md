@@ -34,8 +34,11 @@ non-loopback address with authentication off, TLS off, or `ANONYMOUS` in
 Turn on authentication for anything beyond a local test. The broker supports
 SASL `PLAIN` and `ANONYMOUS`, with users in a JSON auth file (the only backend).
 Use `PLAIN` over TLS, and never enable `ANONYMOUS` on a reachable listener.
-Passwords are stored as bcrypt hashes. The cost factor comes from the stored
-hash, and the systemd example generates cost-10 hashes. Rotate passwords on a
+Passwords are stored as salted SHA-256 hashes in RabbitMQ's format (SHA-512
+and MD5 hashes imported from RabbitMQ are also accepted). Existing bcrypt hashes
+still work, at bcrypt's per-login cost. Definitions exports carry each user's
+password hash, as RabbitMQ's do, so only principals with `manage_users` receive
+the user section; protect exported files like credentials. Rotate passwords on a
 schedule. See [Authorization](docs/AUTHORIZATION.md).
 
 ### Network Security
@@ -92,7 +95,7 @@ server:
   loglevel: warn
 ```
 
-Create `/etc/amqp/auth.json` with bcrypt hashes and per-vhost permissions before
+Create `/etc/amqp/auth.json` with password hashes and per-vhost permissions before
 starting the broker. See [Authorization](docs/AUTHORIZATION.md). The example
 keeps TLS on port 5672, so clients use `amqps://HOST:5672/`. For certificate
 setup and port selection, see [TLS configuration](docs/TLS.md).

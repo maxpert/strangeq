@@ -8,8 +8,7 @@ manage.
 
 These instructions target a Linux host with systemd. Run the file-copy commands
 from this repository's `deployment/systemd` directory. Hash generation requires
-`htpasswd` (usually `apache2-utils` on Debian/Ubuntu or `httpd-tools` on
-RHEL-family systems).
+`python3`.
 
 The shipped config listens on all interfaces with password authentication, but
 without TLS or resource authorization. It uses the default standalone storage
@@ -58,9 +57,10 @@ sudo install -o root -g amqp -m 0640 config.yaml /etc/amqp/config.yaml
 # Optional environment overrides (the unit loads this file only if present).
 sudo install -o root -g amqp -m 0640 amqp-server.env.example /etc/amqp/amqp-server.env
 
-# Create the auth file referenced by the config. Generate a bcrypt hash:
+# Create the auth file referenced by the config. Generate a password hash in
+# RabbitMQ's default form, base64(salt ++ SHA-256(salt ++ password)).
 # This prompts for the password instead of putting it in shell history.
-HASH=$(htpasswd -nBC 10 admin | cut -d: -f2)
+HASH=$(python3 -c 'import base64,getpass,hashlib,os; s=os.urandom(4); print(base64.b64encode(s+hashlib.sha256(s+getpass.getpass().encode()).digest()).decode())')
 sudo install -o root -g amqp -m 0640 /dev/null /etc/amqp/auth.json
 sudo tee /etc/amqp/auth.json >/dev/null <<EOF
 {
@@ -79,8 +79,9 @@ EOF
 ```
 
 Choose a strong password at the prompt and verify that `HASH` is nonempty before
-creating the auth file. The hash is inserted as a JSON string. Bcrypt hashes
-contain no characters that need JSON escaping. Do not use the placeholder
+creating the auth file. The hash is inserted as a JSON string. Base64 contains
+no characters that need JSON escaping. A bcrypt hash (`htpasswd -nBC 10`) also
+works, but every login then pays bcrypt's cost. Do not use the placeholder
 credentials from client examples for this account.
 
 The example grants full access to `/`. For application accounts, use only the

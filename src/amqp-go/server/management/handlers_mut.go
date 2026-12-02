@@ -1242,7 +1242,7 @@ func (s *Server) hDefinitionsImport(w http.ResponseWriter, r *http.Request) {
 		MaxExchanges: s.mcfg.Definitions.MaxExchanges,
 		MaxBindings:  s.mcfg.Definitions.MaxBindings,
 	}
-	actions := s.planDefinitions(payload, cur, caps)
+	actions := s.planDefinitions(payload, cur, caps, p.Has(capManageUsers))
 
 	// Dry-run: plan only, no mutation, no audit (reads are not
 	// audited). The plan preview equals the apply outcome on the same topology
