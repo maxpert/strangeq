@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"sort"
 
 	"github.com/maxpert/amqp-go/internal/clusterpayload"
 )
@@ -30,12 +31,7 @@ const (
 	// AckAndClaim acknowledges an ordered prefix, then claims only after all
 	// requested ACKs succeed. Both outcomes share one session sequence.
 	AckAndClaim
-	// SetAssignmentCredit is retired: a live consumer's credit is fixed at
-	// registration (basic.qos applies to new consumers only), so nothing
-	// proposes it any more. The machine still applies it for log replay of
-	// entries written before the upgrade and for older peers during a rolling
-	// upgrade; keep its number and every arm that handles it.
-	SetAssignmentCredit
+	_ // 19: retiredSetAssignmentCredit
 	UpdateDeadLetter
 	PublishDeadLetter
 	PublishDeadLetterBatch
@@ -58,7 +54,16 @@ const (
 	// stops consuming but keeps the deliveries its channel holds, which still
 	// settle. The channel releases the session when it closes.
 	StopConsuming
+	// ReturnMessage puts back a claimed message the client never received,
+	// such as one whose body could not be read: it goes back to its place
+	// without the redelivered flag a requeue sets.
+	ReturnMessage
 )
+
+// retiredSetAssignmentCredit was kind 19, which changed a live consumer's
+// credit. basic.qos applies to new consumers only, so nothing proposes it, and
+// a log or peer that carries one is refused.
+const retiredSetAssignmentCredit QueueCommandKind = 19
 
 const MaxSettlementBatch = 64
 
@@ -453,6 +458,16 @@ func validCommandPayload(c QueueCommand) bool {
 	if c.Kind == StopConsuming {
 		return validStopConsuming(c)
 	}
+	if c.Kind == retiredSetAssignmentCredit {
+		return false
+	}
+	if c.Kind == ReturnMessage {
+		return validQueueName(c.Queue) && c.Incarnation != 0 && c.Session != 0 && c.Owner != "" && c.Sequence != 0 &&
+			c.Attempt != 0 && c.NowUnixNS >= 0 && len(c.Body) == 0 && len(c.Attempts) == 0 && c.Settlement == 0 &&
+			c.Prefetch == 0 && !c.Consumer && c.Deadline == 0 && !c.IfEmpty && !c.IfUnused && c.QueueSpec.IsZero() &&
+			c.RejectedAt == 0 && c.ClaimLimit == 0 && c.ClaimBytes == 0 && c.AssignmentAfter == nil &&
+			c.DeadLetter == nil && c.DeadLetterUpdates == nil && c.DeadLetterMove == 0
+	}
 	if c.Kind < DeclareQueue || c.Kind > UpdateDeadLetterBatch {
 		return false
 	}
@@ -490,7 +505,7 @@ func validCommandPayload(c QueueCommand) bool {
 		return false
 	}
 	if c.AutoAssign && (c.Kind != OpenQueueSession || !c.Consumer || c.Prefetch == 0 ||
-		c.Prefetch > maxRegisteredConsumerCredit) {
+		c.Prefetch > MaxConsumerCredit) {
 		return false
 	}
 	if c.AssignmentAfter != nil && (c.Kind != AckMessage &&
@@ -506,12 +521,6 @@ func validCommandPayload(c QueueCommand) bool {
 	if c.ClaimLimit != 0 || c.ClaimBytes != 0 {
 		return false
 	}
-	if c.Kind == SetAssignmentCredit {
-		return validQueueName(c.Queue) && c.Incarnation != 0 && c.Session != 0 && c.Sequence != 0 &&
-			c.Owner != "" && len(c.Owner) <= 128 && c.Prefetch > 0 && c.Prefetch <= maxRegisteredConsumerCredit &&
-			len(c.Body) == 0 && c.Attempt == 0 && c.Settlement == 0 && len(c.Attempts) == 0 &&
-			!c.Consumer && c.Deadline == 0 && !c.IfEmpty && !c.IfUnused && c.QueueSpec.IsZero()
-	}
 	if c.Kind == PublishBatch {
 		return validPublishBatchCommand(c)
 	}
@@ -524,7 +533,7 @@ func validCommandPayload(c QueueCommand) bool {
 		return false
 	}
 	switch c.Settlement {
-	case AckMessage, DropMessage, RequeueMessage:
+	case AckMessage, DropMessage, RequeueMessage, ReturnMessage:
 	default:
 		return false
 	}
@@ -536,26 +545,69 @@ func validCommandPayload(c QueueCommand) bool {
 	return true
 }
 
-// validStopConsuming checks a stop: a sequenced command of one session that
-// carries the attempts its channel keeps, in strictly ascending order, and
-// nothing else.
+// validStopConsuming checks a stop: a sequenced command of one session whose
+// body says what its channel keeps and where, and nothing else.
 func validStopConsuming(c QueueCommand) bool {
 	if !validQueueName(c.Queue) || c.Incarnation == 0 || c.Session == 0 || c.Owner == "" ||
 		c.Sequence == 0 || c.Attempt != 0 || c.Settlement != 0 || c.Prefetch != 0 || c.Consumer ||
-		c.Deadline != 0 || c.IfEmpty || c.IfUnused || !c.QueueSpec.IsZero() || len(c.Body) != 0 ||
+		c.Deadline != 0 || c.IfEmpty || c.IfUnused || !c.QueueSpec.IsZero() || len(c.Attempts) != 0 ||
 		c.NowUnixNS < 0 || c.RejectedAt != 0 || c.ClaimLimit != 0 || c.ClaimBytes != 0 ||
-		c.AssignmentAfter != nil || c.DeadLetter != nil || c.DeadLetterUpdates != nil || c.DeadLetterMove != 0 ||
-		len(c.Attempts) > maxRegisteredConsumerCredit {
+		c.AssignmentAfter != nil || c.DeadLetter != nil || c.DeadLetterUpdates != nil || c.DeadLetterMove != 0 {
 		return false
 	}
-	var previous AttemptID
-	for _, attempt := range c.Attempts {
+	target, _, _, ok := parseStopConsumingBody(c.Body)
+	return ok && target != c.Session
+}
+
+// A StopConsuming body names the session the stop folds its kept flights
+// into (8 bytes, big endian; 0 for none: the stopping session keeps them),
+// that session's owner (a length byte, then the bytes; empty exactly when
+// there is no target), then the kept attempts, 8 bytes each, strictly
+// ascending, at most MaxConsumerCredit of them. The kept list rides in the
+// body because a consumer's whole credit is more than Attempts decodes.
+const stopHeaderBytes = 9
+
+// StopConsumingBody encodes a stop's body.
+func StopConsumingBody(target SessionID, targetOwner string, kept []AttemptID) []byte {
+	body := make([]byte, 0, stopHeaderBytes+len(targetOwner)+8*len(kept))
+	body = binary.BigEndian.AppendUint64(body, uint64(target))
+	body = append(append(body, byte(len(targetOwner))), targetOwner...)
+	for _, attempt := range kept {
+		body = binary.BigEndian.AppendUint64(body, uint64(attempt))
+	}
+	return body
+}
+
+// parseStopConsumingBody splits a stop's body; kept is its attempts section.
+func parseStopConsumingBody(body []byte) (target SessionID, owner string, kept []byte, ok bool) {
+	if len(body) < stopHeaderBytes {
+		return 0, "", nil, false
+	}
+	target = SessionID(binary.BigEndian.Uint64(body))
+	n, rest := int(body[8]), body[stopHeaderBytes:]
+	if n > 128 || len(rest) < n {
+		return 0, "", nil, false
+	}
+	owner, kept = string(rest[:n]), rest[n:]
+	if (target == 0) != (owner == "") || len(kept)%8 != 0 || len(kept)/8 > MaxConsumerCredit {
+		return 0, "", nil, false
+	}
+	var previous uint64
+	for i := 0; i < len(kept); i += 8 {
+		attempt := binary.BigEndian.Uint64(kept[i:])
 		if attempt <= previous {
-			return false
+			return 0, "", nil, false
 		}
 		previous = attempt
 	}
-	return true
+	return target, owner, kept, true
+}
+
+// stopKeeps reports whether a parsed stop body's kept section names attempt.
+func stopKeeps(kept []byte, attempt AttemptID) bool {
+	n := len(kept) / 8
+	i := sort.Search(n, func(i int) bool { return AttemptID(binary.BigEndian.Uint64(kept[8*i:])) >= attempt })
+	return i < n && AttemptID(binary.BigEndian.Uint64(kept[8*i:])) == attempt
 }
 
 // DecodeResponse returns a zero response if decoding or validation fails.

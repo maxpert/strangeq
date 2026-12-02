@@ -99,8 +99,8 @@ func TestCodecIsStatelessAcrossGoroutines(t *testing.T) {
 	require.NoError(t, err)
 	fence, err := EncodeFencePublishes(queueName, PublishTag{ID: EnqueuerID{3, 4}, Seq: 5, T: 6, N: 2})
 	require.NoError(t, err)
-	assign, err := EncodeCommand(QueueCommand{Kind: SetAssignmentCredit, Queue: queueName, Incarnation: 1, Session: 1,
-		Sequence: 1, Owner: "o", Prefetch: 5})
+	ack, err := EncodeCommand(QueueCommand{Kind: AckMessage, Queue: queueName, Incarnation: 1, Session: 1,
+		Sequence: 1, Owner: "o", Attempt: 5})
 	require.NoError(t, err)
 	invalid := mustCommandFrameBody(t, QueueCommand{Kind: PublishMessage, Queue: queueName,
 		CommandDedup: &CommandDedup{Publisher: PublishTag{ID: EnqueuerID{1, 2}, Seq: 0, T: 1}}}, []byte("x"))
@@ -120,10 +120,10 @@ func TestCodecIsStatelessAcrossGoroutines(t *testing.T) {
 				require.NoError(t, err)
 				require.True(t, c.PublisherTag().IsZero())
 				require.Zero(t, c.copySource())
-				c, err = DecodeCommand(assign)
+				c, err = DecodeCommand(ack)
 				require.NoError(t, err)
 				require.True(t, c.PublisherTag().IsZero())
-				require.Equal(t, SetAssignmentCredit, c.Kind)
+				require.Equal(t, AckMessage, c.Kind)
 				c, err = DecodeCommand(fence)
 				require.NoError(t, err)
 				require.EqualValues(t, 2, c.PublisherTag().N)
@@ -135,10 +135,10 @@ func TestCodecIsStatelessAcrossGoroutines(t *testing.T) {
 				again, err = EncodePublishCommand(queueName, 7, record)
 				require.NoError(t, err)
 				require.Equal(t, untagged, again)
-				again, err = EncodeCommand(QueueCommand{Kind: SetAssignmentCredit, Queue: queueName, Incarnation: 1,
-					Session: 1, Sequence: 1, Owner: "o", Prefetch: 5})
+				again, err = EncodeCommand(QueueCommand{Kind: AckMessage, Queue: queueName, Incarnation: 1,
+					Session: 1, Sequence: 1, Owner: "o", Attempt: 5})
 				require.NoError(t, err)
-				require.Equal(t, assign, again)
+				require.Equal(t, ack, again)
 			}
 		}()
 	}

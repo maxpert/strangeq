@@ -8,6 +8,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"sort"
 	"unicode/utf8"
 	"unsafe"
 )
@@ -124,6 +125,11 @@ type queueState struct {
 	exclusiveConsumer   bool
 	exclusiveOwner      string
 	pushEligible        []SessionID
+	// readyBuf is the array Ready lies in from index readyFront on, so a
+	// requeue near the head can use the free slots popReadyHead leaves in
+	// front of it. It is only a hint: readyGap checks it still holds.
+	readyBuf   []messageState
+	readyFront int
 }
 
 type sessionState struct {
@@ -325,7 +331,7 @@ func (m *Machine) apply(c QueueCommand, wantReply bool, origin journalBodyOrigin
 	case MoveDeadLetterRefs, PublishBorrowedDeadLetters, PublishDeadLetter, PublishDeadLetterBatch,
 		DeclareQueue, DescribeQueue, DeleteQueue, PurgeQueue, OpenQueueSession, RenewQueueSession,
 		ReleaseQueueSession, PublishMessage, ClaimMessage, AckMessage, RequeueMessage, DropMessage, SettleBatch,
-		PublishBatch, ClaimBatch, AckAndClaim, SetAssignmentCredit, StopConsuming:
+		PublishBatch, ClaimBatch, AckAndClaim, StopConsuming, ReturnMessage:
 	default:
 		return failure(ErrInvalidCommand)
 	}
@@ -533,6 +539,7 @@ func (m *Machine) purge(q *queueState) uint64 {
 		m.removeBody(message)
 	}
 	q.Ready = nil
+	q.readyBuf, q.readyFront = nil, 0
 	q.readyBytes = 0
 	return count
 }
@@ -641,31 +648,55 @@ func (m *Machine) updateLease(c QueueCommand, q *queueState) QueueResponse {
 
 // stopConsuming ends a consumer the way RabbitMQ's basic.cancel does
 // (rabbit_queue_consumers:remove/3 drops only the consumer; the channel keeps
-// its unacked messages and settles them later). The session keeps the
-// flights c.Attempts names, the deliveries its channel holds. Every other
-// flight was claimed or assigned but never reached the channel, so it goes
-// back to the queue, in attempt order. What is left is a plain settlement
-// session, released when its channel closes. It is a sequenced session
-// command, so it applies after every command the session sent before it.
+// its unacked messages and settles them later). The stop keeps the flights
+// its body names, the deliveries its channel holds. Every other flight was
+// claimed or assigned but never reached the channel, so it goes back to the
+// queue. What is left is a plain settlement session, released when its
+// channel closes. When the body names a target, another plain session of
+// this queue with its owner, the kept flights move there instead, and this
+// session is left empty for its gateway to release: a channel that consumes
+// and cancels in a loop holds one settlement session per queue, not one per
+// cancel. The target's prefetch grows to cover what it holds. It is a
+// sequenced session command, so it applies after every command the session
+// sent before it.
 func (m *Machine) stopConsuming(c QueueCommand, q *queueState, sess *sessionState) outcome {
-	if !sess.Consumer {
+	target, owner, kept, ok := parseStopConsumingBody(c.Body)
+	if !ok || !sess.Consumer {
 		return outcome{Code: errorsToCode[ErrInvalidCommand]}
+	}
+	var into *sessionState
+	if target != 0 {
+		var err error
+		if into, err = q.session(target, owner); err != nil || target == c.Session || into.Consumer || into.AutoAssign {
+			return outcome{Code: errorsToCode[ErrInvalidCommand]}
+		}
 	}
 	if sess.AutoAssign {
 		q.removeEligibleConsumer(c.Session)
 	}
 	var returned []AttemptID
 	for attempt := range sess.Flights {
-		if _, kept := slices.BinarySearch(c.Attempts, attempt); !kept {
+		if !stopKeeps(kept, attempt) {
 			returned = append(returned, attempt)
 		}
 	}
 	slices.Sort(returned)
 	for _, attempt := range returned {
-		q.requeue(sess.Flights[attempt])
+		// Never handed to the channel, so not redelivered.
+		q.insertReady(sess.Flights[attempt])
 		delete(sess.Flights, attempt)
 	}
 	q.unacked -= uint64(len(returned))
+	if into != nil && len(sess.Flights) != 0 {
+		if into.Flights == nil {
+			into.Flights = make(map[AttemptID]messageState, len(sess.Flights))
+		}
+		maps.Copy(into.Flights, sess.Flights)
+		into.Prefetch = max(into.Prefetch, uint32(len(into.Flights)))
+	}
+	if into != nil || len(sess.Flights) == 0 {
+		sess.Flights = nil
+	}
 	q.consumers--
 	if sess.Exclusive {
 		q.exclusiveConsumer = false
@@ -794,7 +825,12 @@ func (q *queueState) touch(nowUnixNS int64) {
 }
 
 func (q *queueState) pushReady(message messageState) {
+	grown := len(q.Ready) == cap(q.Ready)
 	q.Ready = append(q.Ready, message)
+	if grown {
+		// The old array is garbage now; the hint must not keep it alive.
+		q.readyBuf, q.readyFront = nil, 0
+	}
 	q.readyBytes += uint64(message.logicalBodySize())
 }
 
@@ -802,11 +838,57 @@ func (q *queueState) popReadyHead() messageState {
 	head := q.Ready[0]
 	q.Ready[0] = messageState{}
 	q.Ready = q.Ready[1:]
+	q.readyFront++
 	if len(q.Ready) == 0 {
 		q.Ready = nil
+		q.readyBuf, q.readyFront = nil, 0
 	}
 	q.readyBytes -= uint64(head.logicalBodySize())
 	return head
+}
+
+// readyGap is how many free slots lie in front of Ready in readyBuf, or 0
+// when the hint no longer describes Ready's array.
+func (q *queueState) readyGap() int {
+	f := q.readyFront
+	if f <= 0 || f >= len(q.readyBuf) || len(q.Ready) == 0 || &q.readyBuf[f] != &q.Ready[0] {
+		return 0
+	}
+	return f
+}
+
+// insertReady puts message at its place in Ready, which is in message ID
+// (publish) order. Near the head
+// it moves the shorter head side into the free slots in front of Ready, and
+// when there are none it moves Ready into a new array with room in front, so
+// requeues to the head cost amortized O(1) however deep the queue is.
+func (q *queueState) insertReady(message messageState) {
+	n := len(q.Ready)
+	i := sort.Search(n, func(i int) bool { return q.Ready[i].ID > message.ID })
+	if i == n {
+		q.pushReady(message)
+		return
+	}
+	q.readyBytes += uint64(message.logicalBodySize())
+	if i > n/2 {
+		grown := n == cap(q.Ready)
+		q.Ready = slices.Insert(q.Ready, i, message)
+		if grown {
+			q.readyBuf, q.readyFront = nil, 0
+		}
+		return
+	}
+	f := q.readyGap()
+	if f == 0 {
+		f = n/2 + 8
+		buf := make([]messageState, f+n+n/4+8)
+		copy(buf[f:], q.Ready)
+		q.readyBuf, q.Ready = buf, buf[f:f+n]
+	}
+	buf := q.readyBuf
+	copy(buf[f-1:f-1+i], buf[f:f+i])
+	buf[f-1+i] = message
+	q.Ready, q.readyFront = buf[f-1:f+n], f-1
 }
 
 func (q *queueState) exceedsRejectLimit() bool {
@@ -1046,7 +1128,7 @@ func (m *Machine) operate(c QueueCommand, q *queueState, wantReply bool, origin 
 	if err != nil {
 		return failure(err)
 	}
-	if sess.AutoAssign && isPullCommand(c.Kind) || !sess.AutoAssign && c.Kind == SetAssignmentCredit {
+	if sess.AutoAssign && isPullCommand(c.Kind) {
 		return failure(ErrInvalidCommand)
 	}
 	switch {
@@ -1079,7 +1161,7 @@ func (m *Machine) operate(c QueueCommand, q *queueState, wantReply bool, origin 
 		sess.LastKey = key
 		sess.Last = result
 		switch c.Kind {
-		case AckMessage, RequeueMessage, DropMessage, SettleBatch, SetAssignmentCredit:
+		case AckMessage, RequeueMessage, DropMessage, ReturnMessage, SettleBatch:
 			if sess.AutoAssign {
 				if len(sess.Flights) < int(sess.RegisteredCredit) {
 					q.addEligibleConsumer(c.Session)
@@ -1113,16 +1195,10 @@ func operateKey(c QueueCommand) commandKey {
 	switch c.Kind {
 	case PublishMessage:
 		key.Hash = sha256.Sum256(c.Body)
-	case AckMessage, RequeueMessage, DropMessage:
+	case AckMessage, RequeueMessage, DropMessage, ReturnMessage:
 		key.Attempt = c.Attempt
-	case SetAssignmentCredit:
-		key.Hash = assignmentCreditKey(c.Prefetch)
 	case StopConsuming:
-		kept := make([]byte, 8*len(c.Attempts))
-		for i, attempt := range c.Attempts {
-			binary.BigEndian.PutUint64(kept[8*i:], uint64(attempt))
-		}
-		key.Hash = sha256.Sum256(kept)
+		key.Hash = sha256.Sum256(c.Body)
 	case SettleBatch:
 		var ordered [1 + 8*MaxSettlementBatch]byte
 		ordered[0] = byte(c.Settlement)
@@ -1167,9 +1243,6 @@ func (sess *sessionState) outcomeOf(key commandKey, last outcome) QueueResponse 
 
 func (m *Machine) applyOperation(c QueueCommand, q *queueState, sess *sessionState) outcome {
 	switch c.Kind {
-	case SetAssignmentCredit:
-		sess.RegisteredCredit = c.Prefetch
-		return outcome{}
 	case StopConsuming:
 		return m.stopConsuming(c, q, sess)
 	case ClaimMessage:
@@ -1191,7 +1264,7 @@ func (m *Machine) applyOperation(c QueueCommand, q *queueState, sess *sessionSta
 			q.touch(c.NowUnixNS)
 		}
 		return m.ackAndClaim(c, q, sess)
-	case AckMessage, RequeueMessage, DropMessage:
+	case AckMessage, RequeueMessage, DropMessage, ReturnMessage:
 		if err := m.settle(q, sess, c.Kind, c.Attempt, c.RejectedAt); err != nil {
 			return outcome{Code: errorsToCode[err]}
 		}
@@ -1229,6 +1302,8 @@ func (m *Machine) settle(q *queueState, sess *sessionState, kind QueueCommandKin
 	q.unacked--
 	if kind == RequeueMessage {
 		q.requeue(old)
+	} else if kind == ReturnMessage {
+		q.insertReady(old)
 	} else if deadLetter {
 		q.deleteExpiration(old.ID)
 		m.stageDeadLetterWithReason(q, old, rejectedAt, "")
@@ -1262,9 +1337,13 @@ func (q *queueState) claim(sess *sessionState) outcome {
 	return outcome{Attempt: q.LastAttempt}
 }
 
+// requeue puts a message back where it was, before every ready message
+// published after it, as a RabbitMQ classic queue does
+// (rabbit_variable_queue.erl requeue/2: "inserting sequence ids to maintain
+// ordering").
 func (q *queueState) requeue(old messageState) {
 	old.Redelivered = true
-	q.pushReady(old)
+	q.insertReady(old)
 }
 
 // failureFrame is the reply frame for err, with no body.

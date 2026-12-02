@@ -111,8 +111,8 @@ func (s *Server) flushClusterSingleSettlements(rt *connRuntime, batch *clusterSi
 	if rt.connClosing.Load() || rt.isChannelClosing(batch.channelID) {
 		return false
 	}
-	// A closed socket still lets validated settlements queue, because the
-	// teardown commits the session's queue before it releases the session.
+	// A closed socket still lets validated settlements settle: the teardown
+	// commits a session's queue before it releases the session.
 	closed := rt.conn.Closed.Load()
 	if err := s.settleClusterSingleFrames(rt.conn, batch.broker, batch.channelID, batch.methodID, tags, closed); err != nil {
 		return s.handleFrameError(rt, frameCtx{channel: batch.channelID, classID: 60, methodID: batch.methodID}, err, true)
@@ -121,8 +121,8 @@ func (s *Server) flushClusterSingleSettlements(rt *connRuntime, batch *clusterSi
 }
 
 // settleBufferedOnDone runs when the connection ends: the settlements the
-// client already sent still reach their sessions' queues. Every other buffered
-// frame is dropped, as before.
+// client already sent still settle, queued or synchronously. Every other
+// buffered frame is dropped.
 func (s *Server) settleBufferedOnDone(rt *connRuntime, batch *clusterSingleSettlementBatch) {
 	if batch == nil {
 		return
@@ -212,11 +212,7 @@ func (b *ClusterBroker) queueSettle(
 	for _, tag := range tags[:count] {
 		channel.TakeWireTag(tag)
 	}
-	session.wakeCredit()
-	if wake != nil {
-		wake()
-	}
-	session.kickSettlePump()
+	session.wakeSettles(wake)
 	return settleQueued, count
 }
 
@@ -258,7 +254,8 @@ func (b *ClusterBroker) queueSettleTargetLocked(
 // for its session's dispatcher; the frame processor never waits for that
 // commit. Anything else settles synchronously, as a run, before a later queued
 // tag. An unknown tag is a channel error once the earlier tags are handled.
-// closed means the socket is gone: tags still queue, but nothing else runs.
+// closed means the socket is gone: tags still queue or settle, and a failure
+// or an unknown tag ends the work without an error.
 func (s *Server) settleClusterSingleFrames(conn *protocol.Connection, broker *ClusterBroker, channelID, methodID uint16, tags []uint64, closed bool) error {
 	channel := s.wireChannel(conn, channelID)
 	if channel == nil {
@@ -284,10 +281,6 @@ func (s *Server) settleClusterSingleFrames(conn *protocol.Connection, broker *Cl
 	var refs [clusterqueue.MaxSettlementBatch]protocol.WireDeliveryRef
 	start := 0
 	flushRun := func(end int) error {
-		if closed {
-			start = end
-			return nil
-		}
 		settled := 0
 		for start+settled < end {
 			ctx, cancel := clusterContext()
@@ -308,6 +301,11 @@ func (s *Server) settleClusterSingleFrames(conn *protocol.Connection, broker *Cl
 				// The ordinary individual settlement path consumes the failed known tag
 				// before calling the broker. Later tags remain outstanding.
 				channel.TakeWireTag(tags[start+settled])
+				if closed {
+					// No one is left to tell; the teardown requeues the rest.
+					start = end
+					return nil
+				}
 				return err
 			}
 		}

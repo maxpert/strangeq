@@ -158,3 +158,29 @@ func TestQuorumQueueProperties_PutRefusesAndImportSkips(t *testing.T) {
 	require.Contains(t, e.srv.Broker.GetQueues(), "d3")
 	require.Equal(t, "classic", e.srv.Broker.GetQueues()["d4"].Arguments["x-queue-type"], "the import ignores \"type\", as RabbitMQ's does")
 }
+
+// A stream queue is refused through PUT and skipped by an import exactly as an
+// unknown queue type is: StrangeQ has no streams yet.
+func TestStreamQueueType_PutRefusesAndImportTreatsAsUnknown(t *testing.T) {
+	e := basicEnv(t, true, nil)
+	rec := e.do(http.MethodPut, "/api/queues/%2F/s1", []byte(`{"durable":true,"arguments":{"x-queue-type":"stream"}}`), basicAuthHeader())
+	wantStatus(t, rec, http.StatusBadRequest)
+	var got struct{ Error, Reason string }
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+	require.Equal(t, "bad_request", got.Error)
+	require.Equal(t, "invalid arg 'x-queue-type' for queue 's1' in vhost '/': \"unsupported queue type 'stream'\"", got.Reason)
+	require.NotContains(t, e.srv.Broker.GetQueues(), "s1")
+
+	rec = importDefs(t, e, "", []byte(`{"queues":[`+
+		`{"name":"s2","vhost":"/","durable":true,"arguments":{"x-queue-type":"stream"}},`+
+		`{"name":"s3","vhost":"/","durable":true,"arguments":{"x-queue-type":"bogus"}}]}`), nil)
+	res := decode[defsImportResponse](t, rec)
+	require.NotContains(t, e.srv.Broker.GetQueues(), "s2")
+	require.NotContains(t, e.srv.Broker.GetQueues(), "s3")
+	require.Equal(t, len(res.Failed)+len(res.Skipped), 2, "both are refused: %s", rec.Body.String())
+	for _, list := range [][]defsResult{res.Failed, res.Skipped} {
+		if len(list) != 0 {
+			require.Len(t, list, 2, "stream is refused as the unknown type is: %s", rec.Body.String())
+		}
+	}
+}

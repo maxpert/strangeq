@@ -171,15 +171,15 @@ func pushScript(t *testing.T, m *Machine, dead bool) {
 	}
 
 	settle(RequeueMessage, 4)
-	require.Equal(t, map[AttemptID]MessageID{5: 5, 6: 6, 7: 7}, flights(), "a requeue goes to the tail")
+	require.Equal(t, map[AttemptID]MessageID{5: 5, 6: 6, 7: 4}, flights(), "a requeue goes back to its place at the head")
+	require.True(t, sess.Flights[7].Redelivered, "the requeued message is reassigned as redelivered")
 	ids, redelivered := ready()
-	require.Equal(t, []MessageID{8, 4}, ids)
-	require.Equal(t, []bool{false, true}, redelivered)
+	require.Equal(t, []MessageID{7, 8}, ids)
+	require.Equal(t, []bool{false, false}, redelivered)
 
 	settle(AckMessage, 5)
 	settle(AckMessage, 6)
-	require.Equal(t, map[AttemptID]MessageID{7: 7, 8: 8, 9: 4}, flights())
-	require.True(t, sess.Flights[9].Redelivered, "the requeued message is reassigned as redelivered")
+	require.Equal(t, map[AttemptID]MessageID{7: 4, 8: 7, 9: 8}, flights())
 	require.False(t, sess.Flights[8].Redelivered)
 
 	seq++
@@ -187,7 +187,7 @@ func pushScript(t *testing.T, m *Machine, dead bool) {
 		Session: 1, Owner: "push", Sequence: seq})
 	require.NoError(t, released.Err())
 	ids, redelivered = ready()
-	require.Equal(t, []MessageID{7, 8, 4}, ids, "release requeues the flights in attempt order")
+	require.Equal(t, []MessageID{4, 7, 8}, ids, "release requeues the flights to their places")
 	require.Equal(t, []bool{true, true, true}, redelivered)
 	require.Zero(t, q.unacked)
 	require.Empty(t, q.pushEligible)
@@ -230,7 +230,7 @@ func TestV6SnapshotRoundTripDefaultMachine(t *testing.T) {
 	for step, c := range []QueueCommand{
 		{Kind: PublishMessage, Queue: queueName, Incarnation: inc, Body: []byte("next")},
 		{Kind: AckMessage, Queue: queueName, Incarnation: inc, Session: 1, Owner: "c1", Sequence: 1, Attempt: 1},
-		{Kind: SetAssignmentCredit, Queue: queueName, Incarnation: inc, Session: 2, Owner: "c2", Sequence: 1, Prefetch: 9},
+		{Kind: StopConsuming, Queue: queueName, Incarnation: inc, Session: 2, Owner: "c2", Sequence: 1, Body: StopConsumingBody(0, "", nil)},
 		{Kind: PublishMessage, Queue: queueName, Incarnation: inc, Body: []byte("last")},
 	} {
 		require.Equal(t, apply(t, m, c), apply(t, restored, c), "step %d", step)

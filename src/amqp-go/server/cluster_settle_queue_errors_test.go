@@ -159,7 +159,7 @@ func TestFlushQueuedStopsAtFirstUnsettledRun(t *testing.T) {
 	t.Run("partial_batch", func(t *testing.T) {
 		h := queueErrorsHarness(t, &settleRuntime{applies: true})
 		s := h.entry.session
-		s.enqueueSettles(clusterqueue.AckMessage, []clusterqueue.AttemptID{h.attempt(h.tags[0]), missing, h.attempt(h.tags[1])})
+		s.wakeSettles(s.settles.push(clusterqueue.AckMessage, []clusterqueue.AttemptID{h.attempt(h.tags[0]), missing, h.attempt(h.tags[1])}))
 		committed, err := h.entry.flushQueued()
 		require.ErrorIs(t, err, clusterqueue.ErrUnknownAttempt)
 		require.Equal(t, 1, committed, "the prefix before the unknown attempt commits")
@@ -175,8 +175,8 @@ func TestFlushQueuedStopsAtFirstUnsettledRun(t *testing.T) {
 		rt := &settleRuntime{applies: true}
 		h := queueErrorsHarness(t, rt)
 		s := h.entry.session
-		s.enqueueSettles(clusterqueue.AckMessage, []clusterqueue.AttemptID{missing})
-		s.enqueueSettles(clusterqueue.DropMessage, []clusterqueue.AttemptID{h.attempt(h.tags[2])})
+		s.wakeSettles(s.settles.push(clusterqueue.AckMessage, []clusterqueue.AttemptID{missing}))
+		s.wakeSettles(s.settles.push(clusterqueue.DropMessage, []clusterqueue.AttemptID{h.attempt(h.tags[2])}))
 		committed, err := h.entry.flushQueued()
 		require.ErrorIs(t, err, clusterqueue.ErrUnknownAttempt)
 		require.Zero(t, committed)
@@ -197,11 +197,11 @@ func TestEnqueueSettlesWakesParkedReadinessWait(t *testing.T) {
 	s := h.entry.session
 	woken := 0
 	require.True(t, s.settles.park(func() { woken++ }))
-	s.enqueueSettles(clusterqueue.AckMessage, []clusterqueue.AttemptID{h.attempt(h.tags[0])})
+	s.wakeSettles(s.settles.push(clusterqueue.AckMessage, []clusterqueue.AttemptID{h.attempt(h.tags[0])}))
 	require.Equal(t, 1, woken, "the parked wait is cancelled by the push")
 	require.Len(t, s.creditWake, 1, "and the credit wait is nudged")
 
-	s.enqueueSettles(clusterqueue.AckMessage, []clusterqueue.AttemptID{h.attempt(h.tags[1])})
+	s.wakeSettles(s.settles.push(clusterqueue.AckMessage, []clusterqueue.AttemptID{h.attempt(h.tags[1])}))
 	require.Equal(t, 1, woken, "the wake is one-shot")
 	require.Equal(t, 2, s.settles.size())
 }

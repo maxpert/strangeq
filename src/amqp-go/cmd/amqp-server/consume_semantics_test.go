@@ -247,8 +247,8 @@ func TestUnknownTagKeepsPriorAcks(t *testing.T) {
 	consRequireSettled(t, n, queue)
 }
 
-// TestCancelReleasesOnlyUnacked covers case 3: ack 100 of 200, then basic.cancel; a second consumer gets exactly the
-// 100 unacked ones.
+// TestCancelReleasesOnlyUnacked covers case 3: ack 100 of 200, then basic.cancel. As in RabbitMQ, the cancel leaves
+// the 100 unacked on the first channel; its close releases them, and a second consumer gets exactly those 100.
 func TestCancelReleasesOnlyUnacked(t *testing.T) {
 	const total, acked, queue = 200, 100, "consume-3"
 	n := startConsLocal(t)
@@ -273,6 +273,8 @@ func TestCancelReleasesOnlyUnacked(t *testing.T) {
 	second := openClusterChannel(t, conn)
 	counts := map[int]int{}
 	got := consConsume(t, second, queue, 0, false)
+	consExpectNone(t, got, 500*time.Millisecond, "the cancelled consumer's channel still holds the 100")
+	require.NoError(t, first.Close())
 	consRecv(t, got, total-acked, func(_ int, d amqp.Delivery) {
 		counts[consSeq(d)]++
 		require.False(t, ackedSeqs[consSeq(d)], "acked seq %d redelivered", consSeq(d))

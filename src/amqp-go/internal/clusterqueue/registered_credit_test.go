@@ -334,7 +334,8 @@ func TestReadAssignmentsDenseWindowSparseFallbackLookaheadAndByteLimit(t *testin
 		}).Err())
 
 		// Have a legacy pull session claim 150 attempts to advance LastAttempt far ahead,
-		// then ack attempt 1, raise registered credit to 4, and publish 3.
+		// then ack attempt 1, give the registered session credit 4 (as the sibling
+		// subtests shape state directly), and publish 3.
 		pull := QueueCommand{
 			Kind: OpenQueueSession, Queue: queueName, Incarnation: reg.Incarnation,
 			Session: 2, Owner: "pull", Prefetch: 200, Consumer: true, Deadline: 100,
@@ -352,10 +353,7 @@ func TestReadAssignmentsDenseWindowSparseFallbackLookaheadAndByteLimit(t *testin
 			Kind: AckMessage, Queue: queueName, Incarnation: reg.Incarnation,
 			Session: reg.Session, Owner: reg.Owner, Sequence: 1, Attempt: 1,
 		}).Err())
-		require.NoError(t, apply(t, m, QueueCommand{
-			Kind: SetAssignmentCredit, Queue: queueName, Incarnation: reg.Incarnation,
-			Session: reg.Session, Owner: reg.Owner, Sequence: 2, Prefetch: 4,
-		}).Err())
+		m.state.Queues[queueName].Sessions[reg.Session].RegisteredCredit = 4
 		for _, n := range []int{60, 60, 10} {
 			require.NoError(t, apply(t, m, QueueCommand{
 				Kind: PublishMessage, Queue: queueName, Incarnation: reg.Incarnation, Body: bytes.Repeat([]byte{'s'}, n),

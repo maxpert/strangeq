@@ -1,7 +1,9 @@
 package server
 
 import (
+	"encoding/binary"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -289,5 +291,307 @@ func TestCancelledSessionReleasedWhenItsLastDeliverySettles(t *testing.T) {
 			require.Empty(t, h.b.stopped)
 			require.Empty(t, h.b.deliveries)
 		})
+	}
+}
+
+// A cancelled consumer's session lives on, renewing its lease, until its
+// channel settles or drops what it holds. Once its queue is deleted, the
+// renew finds the queue gone and ends the session; a settlement after that
+// is still ignored, as RabbitMQ ignores a settlement for a deleted queue.
+func TestSettleAfterCancelAndQueueDeleteIsIgnoredAfterRenew(t *testing.T) {
+	recoverFrame := func(t *testing.T, _ []uint64) *protocol.Frame {
+		payload, err := (&protocol.BasicRecoverMethod{Requeue: true}).Serialize()
+		require.NoError(t, err)
+		return protocol.EncodeMethodFrameForChannel(1, 60, protocol.BasicRecover, payload)
+	}
+	for _, tc := range []struct {
+		name  string
+		tx    bool
+		reply uint16 // the settlement's own reply method, 0 for none
+		frame func(t *testing.T, tags []uint64) *protocol.Frame
+	}{
+		{name: "ack", frame: func(t *testing.T, tags []uint64) *protocol.Frame { return encodeAckFrame(t, 1, tags[0], false) }},
+		{name: "nack_requeue", frame: func(t *testing.T, tags []uint64) *protocol.Frame {
+			return encodeNackFrame(t, 1, tags[1], true, true)
+		}},
+		{name: "reject", frame: func(t *testing.T, tags []uint64) *protocol.Frame { return encodeRejectFrame(t, 1, tags[0], false) }},
+		{name: "recover", reply: 111, frame: recoverFrame},
+		{name: "tx_commit", tx: true, frame: func(t *testing.T, tags []uint64) *protocol.Frame { return encodeAckFrame(t, 1, tags[1], true) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newFrameHarness(t, (&settleRuntime{}).noCapabilities(), 10)
+			h.srv.TransactionManager = NewClusterTransactionManager(h.b)
+			h.declare("q", nil)
+			h.publish("q", "m0", "m1")
+			h.start()
+			if tc.tx {
+				h.push(protocol.EncodeMethodFrameForChannel(h.ch.ID, 90, protocol.TxSelect, nil))
+				h.expectMethod(90, protocol.TxSelectOK)
+			}
+			h.consume("q", "c1")
+			tags := h.deliveries(2)
+			h.cancelConsumer("c1")
+			h.expectMethod(60, protocol.BasicCancelOK)
+			_, err := h.b.DeleteQueue("q", false, false)
+			require.NoError(t, err)
+			h.b.mu.Lock()
+			stopped := slices.Clone(h.b.stopped[h.ch])
+			h.b.mu.Unlock()
+			require.Len(t, stopped, 1, "the cancelled consumer's session holds the channel's deliveries")
+			require.True(t, stopped[0].renewOnce(time.Now()), "the renew finds the queue gone")
+
+			h.push(tc.frame(t, tags))
+			if tc.reply != 0 {
+				h.expectMethod(60, tc.reply)
+			}
+			if tc.tx {
+				h.push(protocol.EncodeMethodFrameForChannel(h.ch.ID, 90, protocol.TxCommit, nil))
+				h.expectMethod(90, protocol.TxCommitOK)
+			}
+			h.qos(10)
+			h.expectMethod(60, 11)
+			require.False(t, h.conn.Closed.Load(), "a settlement of the deleted queue's delivery is no error")
+			require.NotZero(t, h.b.LateSettlesIgnored(), "the settlement is ignored")
+		})
+	}
+}
+
+// The stop returns flights to the queue and may assign them to another
+// consumer, so like every other command that assigns it carries the
+// gateway's clock: the machine expires the queue's head before it assigns.
+func TestStopConsumingCarriesTheClock(t *testing.T) {
+	rt := &settleRuntime{}
+	h := newFrameHarness(t, rt.noCapabilities(), 10)
+	h.declare("q", nil)
+	h.publish("q", "m0")
+	h.start()
+	h.consume("q", "c1")
+	h.deliveries(1)
+	before := time.Now().UnixNano()
+	h.cancelConsumer("c1")
+	h.expectMethod(60, protocol.BasicCancelOK)
+	stops := 0
+	for _, c := range rt.log() {
+		if c.Kind == clusterqueue.StopConsuming {
+			stops++
+			require.GreaterOrEqual(t, c.NowUnixNS, before, "the stop is stamped with the gateway's clock")
+		}
+	}
+	require.Equal(t, 1, stops)
+}
+
+// A stopped session's holds count exactly the deliveries its channel kept.
+func TestStopConsumingLeavesHoldsAtTheKeptDeliveries(t *testing.T) {
+	h := newFrameHarness(t, (&settleRuntime{}).noCapabilities(), 10)
+	h.declare("q", nil)
+	h.publish("q", "m0", "m1", "m2")
+	h.start()
+	h.consume("q", "c1")
+	h.deliveries(3)
+	h.b.mu.Lock()
+	for _, entry := range h.b.consumers {
+		// Two claimed deliveries the channel never received, which the stop
+		// returns to the queue.
+		entry.session.holds.Add(2)
+	}
+	h.b.mu.Unlock()
+	h.cancelConsumer("c1")
+	h.expectMethod(60, protocol.BasicCancelOK)
+	h.b.mu.Lock()
+	stopped := slices.Clone(h.b.stopped[h.ch])
+	h.b.mu.Unlock()
+	require.Len(t, stopped, 1)
+	require.EqualValues(t, 3, stopped[0].holds.Load(), "the stop keeps the channel's three deliveries")
+}
+
+// Acks the client sent before its socket closed still commit for a cancelled
+// consumer's deliveries, which settle synchronously, as they do for a running
+// consumer's queued ones: the teardown requeues only what was not acked.
+func TestAcksSentBeforeDisconnectSettleCancelledDeliveries(t *testing.T) {
+	h := newFrameHarness(t, (&settleRuntime{}).noCapabilities(), 10)
+	h.declare("q", nil)
+	h.publish("q", "m0", "m1", "m2")
+	h.start()
+	h.consume("q", "c1")
+	tags := h.deliveries(3)
+	h.cancelConsumer("c1")
+	h.expectMethod(60, protocol.BasicCancelOK)
+	h.qos(10)
+	h.expectMethod(60, 11)
+
+	require.NoError(t, h.srv.settleClusterSingleFrames(h.conn, h.b, h.ch.ID, protocol.BasicAck, tags[:2], true))
+	ready, unacked := h.counts("q")
+	require.Zero(t, ready)
+	require.EqualValues(t, 1, unacked, "the two acks sent before the disconnect commit")
+}
+
+// A cancel keeps every delivery the channel holds, however many: here more
+// than a settlement batch. Live, pf8-rmq (rabbitmq:4.4.0): prefetch 100, 300
+// messages, cancel, ack the 100 after cancel-ok: ready 200 after the cancel,
+// after the acks and after the channel's close.
+func TestCancelKeepsMoreThanASettlementBatch(t *testing.T) {
+	const prefetch = 100
+	h := newFrameHarness(t, (&settleRuntime{}).noCapabilities(), prefetch)
+	h.declare("q", nil)
+	for i := range 3 * prefetch {
+		h.publish("q", fmt.Sprintf("m%03d", i))
+	}
+	h.start()
+	h.consume("q", "c1")
+	tags := h.deliveries(prefetch)
+	h.cancelConsumer("c1")
+	h.expectMethod(60, protocol.BasicCancelOK)
+	ready, unacked := h.counts("q")
+	require.EqualValues(t, 2*prefetch, ready, "the cancel requeues nothing the channel holds")
+	require.EqualValues(t, prefetch, unacked)
+
+	h.push(encodeAckFrame(t, h.ch.ID, tags[len(tags)-1], true))
+	h.qos(10)
+	h.expectMethod(60, 11)
+	ready, unacked = h.counts("q")
+	require.EqualValues(t, 2*prefetch, ready)
+	require.Zero(t, unacked, "the acks after cancel-ok settle")
+	require.Zero(t, h.b.LateSettlesIgnored())
+}
+
+// A channel that consumes, receives and cancels without acking, in a loop,
+// holds one settlement session per queue, not one per cancel: each cancel's
+// kept deliveries fold into the channel's first stopped session. The loop
+// runs past the machine's session cap, which a session per cancel would hit.
+// Every delivery still settles, and the channel's close requeues the rest.
+func TestConsumeCancelLoopHoldsOneSessionPerQueue(t *testing.T) {
+	const loops = 10_000
+	rt := &settleRuntime{}
+	h := newFrameHarness(t, rt.noCapabilities(), 1)
+	h.declare("q", nil)
+	h.declare("idle", nil)
+	for i := range loops {
+		h.publish("q", fmt.Sprintf("m%05d", i))
+	}
+	h.start()
+	// A consumer that stays keeps the connection's delivery loop awake, so a
+	// new consumer's first delivery does not wait for its idle poll.
+	h.consume("idle", "idle")
+	tags := make([]uint64, 0, loops)
+	for i := range loops {
+		tag := fmt.Sprintf("c%d", i)
+		h.consume("q", tag)
+		delivered, _, _ := h.delivery()
+		tags = append(tags, delivered)
+		h.cancelConsumer(tag)
+		h.expectMethod(60, protocol.BasicCancelOK)
+	}
+	h.b.mu.Lock()
+	stopped := slices.Clone(h.b.stopped[h.ch])
+	h.b.mu.Unlock()
+	require.Len(t, stopped, 1, "one settlement session for the queue")
+	require.Equal(t, loops-1, rt.count(clusterqueue.ReleaseQueueSession), "every later cancel's session is released at once")
+	ready, unacked := h.counts("q")
+	require.Zero(t, ready)
+	require.EqualValues(t, loops, unacked, "every delivery stays unacked on the channel")
+
+	h.push(encodeAckFrame(t, h.ch.ID, tags[loops/2-1], true))
+	h.qos(1)
+	h.expectMethod(60, 11)
+	ready, unacked = h.counts("q")
+	require.Zero(t, ready)
+	require.EqualValues(t, loops/2, unacked, "the first half settles after the cancels")
+	require.Zero(t, h.b.LateSettlesIgnored())
+
+	h.closeChannel()
+	h.expectMethod(20, protocol.ChannelCloseOK)
+	require.Eventually(t, func() bool {
+		ready, unacked := h.counts("q")
+		return ready == loops/2 && unacked == 0
+	}, 5*time.Second, time.Millisecond, "the channel's close requeues the other half")
+}
+
+// A fold whose target session the machine no longer has (its lease expired)
+// is refused, and the cancel falls back to ending the consumer as a close
+// would: its delivery is requeued and a later ack of it is ignored.
+func TestCancelFoldIntoExpiredSessionFallsBack(t *testing.T) {
+	rt := &settleRuntime{}
+	h := newFrameHarness(t, rt.noCapabilities(), 1)
+	h.declare("q", nil)
+	h.publish("q", "m0", "m1", "m2")
+	h.start()
+	h.consume("q", "c1")
+	first, _, _ := h.delivery()
+	h.cancelConsumer("c1")
+	h.expectMethod(60, protocol.BasicCancelOK)
+	h.b.mu.Lock()
+	stopped := slices.Clone(h.b.stopped[h.ch])
+	h.b.mu.Unlock()
+	require.Len(t, stopped, 1)
+	target := stopped[0]
+	ctx, cancel := clusterContext()
+	_, err := h.b.repeatableQueue(ctx, target.command(clusterqueue.ReleaseQueueSession))
+	cancel()
+	require.NoError(t, err, "the target's lease ends on the machine")
+
+	h.consume("q", "c2")
+	second, _, _ := h.delivery()
+	h.cancelConsumer("c2")
+	h.expectMethod(60, protocol.BasicCancelOK)
+	folds := 0
+	for _, c := range rt.log() {
+		if c.Kind == clusterqueue.StopConsuming && c.Session != target.id {
+			folds++
+			require.Equal(t, uint64(target.id), binary.BigEndian.Uint64(c.Body), "the second cancel folds into the first's session")
+		}
+	}
+	require.Equal(t, 1, folds)
+	ref, known := h.ch.ResolveWireTag(second)
+	require.True(t, known, "the channel still has the delivery's tag")
+	h.b.mu.Lock()
+	require.Equal(t, []*clusterSession{target}, h.b.stopped[h.ch], "the refused fold leaves no second stopped session")
+	_, held := h.b.deliveries[ref.MsgID]
+	_, ended := h.b.ended[ref.MsgID]
+	h.b.mu.Unlock()
+	require.False(t, held, "the consumer ended as a close would: its delivery is no session's")
+	require.True(t, ended, "a later ack of it is ignored")
+	ready, unacked := h.counts("q")
+	require.EqualValues(t, 3, ready, "the expired target's delivery and the refused fold's are both back in the queue")
+	require.Zero(t, unacked)
+
+	h.push(encodeAckFrame(t, h.ch.ID, second, false))
+	h.push(encodeAckFrame(t, h.ch.ID, first, false))
+	h.qos(1)
+	h.expectMethod(60, 11)
+	require.False(t, h.conn.Closed.Load())
+	require.EqualValues(t, 2, h.b.LateSettlesIgnored(), "both acks are of deliveries the queue already took back")
+}
+
+// The cancel's returned flights and the close's requeued deliveries go back
+// to their places in publish order, as in a RabbitMQ classic queue. Live,
+// pf8-rmq (rabbitmq:4.4.0): prefetch 50, 200 messages, receive 10, cancel,
+// close: a new consumer gets 0..199 in order, 0..49 redelivered.
+func TestCancelThenCloseRequeuesInPublishOrder(t *testing.T) {
+	h := newFrameHarness(t, (&settleRuntime{}).noCapabilities(), 50)
+	h.declare("q", nil)
+	for i := range 200 {
+		h.publish("q", fmt.Sprintf("m%03d", i))
+	}
+	h.start()
+	h.consume("q", "c1")
+	h.deliveries(10)
+	h.cancelConsumer("c1")
+	for {
+		class, method, _ := nextMethodFrame(t, h.out)
+		if class == 60 && method == protocol.BasicCancelOK {
+			break
+		}
+		require.Equal(t, [2]uint16{60, 60}, [2]uint16{class, method}, "deliveries, then cancel-ok")
+		nextFrame(t, h.out)
+		nextFrame(t, h.out)
+	}
+	h.closeChannel()
+	h.expectMethod(20, protocol.ChannelCloseOK)
+	require.Eventually(t, func() bool { ready, unacked := h.counts("q"); return ready == 200 && unacked == 0 },
+		5*time.Second, time.Millisecond)
+	for i := range 200 {
+		message, _, _, err := h.b.GetMessageForGet("q", true)
+		require.NoError(t, err)
+		require.Equal(t, fmt.Sprintf("m%03d", i), string(message.Body), "message %d is back in its place", i)
 	}
 }

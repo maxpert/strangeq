@@ -854,7 +854,7 @@ func TestQueuedAckDoesNotClobberFrameRefill(t *testing.T) {
 	_, err = s.runCommand(ctx, command)
 	require.NoError(t, err)
 	require.True(t, s.hasRefill())
-	s.enqueueSettles(clusterqueue.AckMessage, []clusterqueue.AttemptID{a(1)})
+	s.wakeSettles(s.settles.push(clusterqueue.AckMessage, []clusterqueue.AttemptID{a(1)}))
 	before := len(rt.log())
 
 	first, err := entry.nextManualClaims(ctx)
@@ -1230,7 +1230,7 @@ func TestConsumerExitCountsAcksQueuedAfterDrain(t *testing.T) {
 				t.Fatal("the drain never committed")
 			}
 			time.Sleep(100 * time.Millisecond) // the drain is over and the exit waits for the lock
-			h.entry.session.enqueueSettles(clusterqueue.AckMessage, late)
+			h.entry.session.wakeSettles(h.entry.session.settles.push(clusterqueue.AckMessage, late))
 			h.b.mu.Unlock()
 			select {
 			case <-exited:

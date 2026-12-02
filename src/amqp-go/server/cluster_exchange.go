@@ -55,7 +55,7 @@ func (r clusterExchangeReply) err(name string) error {
 	case "binding":
 		return fmt.Errorf("%w: exchange %q", broker.ErrInvalidBindingArgument, name)
 	case "in-use":
-		return fmt.Errorf("%w: exchange %q", broker.ErrExchangeInUse, name)
+		return broker.ExchangeInUseError(name)
 	case "limit":
 		return broker.ErrExchangeLimitReached
 	default:
@@ -647,7 +647,7 @@ func (b *ClusterBroker) pruneObsoleteBindings(ctx context.Context, name string) 
 		}
 	}
 	if hasLive {
-		return fmt.Errorf("%w: exchange %q", broker.ErrExchangeInUse, name)
+		return broker.ExchangeInUseError(name)
 	}
 	return nil
 }

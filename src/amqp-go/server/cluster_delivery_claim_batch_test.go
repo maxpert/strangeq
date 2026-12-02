@@ -244,16 +244,15 @@ func TestClusterManualConsumerBatchesClaimsUpToPrefetch(t *testing.T) {
 	require.EqualValues(t, len(bodies), info.Ready)
 	require.Zero(t, info.Unacknowledged)
 
-	// The release appends the claimed prefix behind ready messages.
+	// The release puts the claimed prefix back in its place at the head.
 	count := int(firstClaim.count)
-	expected := append(append([]string(nil), bodies[count:]...), bodies[:count]...)
 	t.Cleanup(func() { b.RequeueGetDeliveries("verification") })
-	for i, want := range expected {
+	for i, want := range bodies {
 		message, _, _, err := b.GetMessageForGetOwned(queue, true, "verification")
 		require.NoError(t, err)
 		require.NotNil(t, message)
 		require.Equal(t, want, string(message.Body))
-		require.Equal(t, i >= len(bodies)-count, message.Redelivered)
+		require.Equal(t, i < count, message.Redelivered)
 	}
 	require.Equal(t, claimObservation{kind: clusterqueue.ClaimBatch, count: 3}, firstClaim,
 		"one replicated claim must reserve the initial credit for preloaded messages")

@@ -235,9 +235,9 @@ func (s *clusterSession) drainSettles(ctx context.Context) {
 	}
 }
 
-// enqueueSettles queues validated settlements and wakes the dispatcher.
-func (s *clusterSession) enqueueSettles(kind clusterqueue.QueueCommandKind, attempts []clusterqueue.AttemptID) {
-	wake := s.settles.push(kind, attempts)
+// wakeSettles wakes the dispatcher for settlements just queued; wake is what
+// the queue's push returned.
+func (s *clusterSession) wakeSettles(wake func()) {
 	s.wakeCredit()
 	if wake != nil {
 		wake()

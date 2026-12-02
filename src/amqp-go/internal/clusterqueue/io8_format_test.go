@@ -78,8 +78,6 @@ func TestIO8OneMachineFormat(t *testing.T) {
 		Session: 1, Owner: "push", Prefetch: 2, Consumer: true, AutoAssign: true, Deadline: 100}
 	require.NoError(t, apply(t, m, push).Err(), "AutoAssign needs no assignments machine")
 	require.True(t, m.state.Queues[queueName].Sessions[1].AutoAssign)
-	require.NoError(t, apply(t, m, QueueCommand{Kind: SetAssignmentCredit, Queue: queueName, Incarnation: incarnation,
-		Session: 1, Owner: "push", Sequence: 1, Prefetch: 5}).Err())
 }
 
 func TestIO8NoUpgradeKind(t *testing.T) {

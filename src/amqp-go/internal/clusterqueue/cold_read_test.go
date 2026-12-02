@@ -271,7 +271,17 @@ func TestColdClaimBatchOutOfOrderBreaksRuns(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, f.twin.Apply(cmd), reply)
 	}
-	// Ready is now 5..8, then the redelivered 1 and 3: offsets go backwards once.
+	// Requeues go back to their places, so Ready is 1, 3, 5..8 and its
+	// offsets ascend. Offsets still go backwards when a queue holds records
+	// shared from older journal positions (dead-letter refs), so put the
+	// redelivered pair behind the rest, on both replicas: offsets go
+	// backwards once.
+	for _, m := range []*Machine{f.m, f.twin} {
+		for _, q := range m.state.Queues {
+			q.Ready = append(q.Ready[2:], q.Ready[:2]...)
+			q.readyBuf, q.readyFront = nil, 0
+		}
+	}
 	r := f.mustRun(f.claim(6))
 	require.EqualValues(t, 2, r.encodeReads)
 }

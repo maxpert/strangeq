@@ -31,7 +31,7 @@ const (
 const (
 	clusterRPCDeadline    = 4 * time.Second
 	clusterLease          = 30 * time.Second
-	clusterDeliveryCredit = 2000
+	clusterDeliveryCredit = clusterqueue.MaxConsumerCredit
 )
 
 type ClusterSubmitter interface {
@@ -304,9 +304,9 @@ func clusterQueueError(name string, err error) error {
 	case errors.Is(err, clusterqueue.ErrQueueMismatch):
 		return fmt.Errorf("%w: %q", broker.ErrInequivalentArgs, name)
 	case errors.Is(err, clusterqueue.ErrQueueInUse):
-		return fmt.Errorf("%w: %q", broker.ErrQueueInUse, name)
+		return broker.QueueInUseError(name)
 	case errors.Is(err, clusterqueue.ErrQueueNotEmpty):
-		return fmt.Errorf("%w: %q", broker.ErrQueueNotEmpty, name)
+		return broker.QueueNotEmptyError(name)
 	case errors.Is(err, clusterqueue.ErrResourceLocked):
 		return clusterQueueLocked(name)
 	case errors.Is(err, clusterqueue.ErrInvalidQueueName):
@@ -553,9 +553,10 @@ var queueTypeArguments = map[string][]string{
 
 // queueTypeOf is the queue type an argument table names: an absent or empty
 // x-queue-type is the default, classic (rabbit_amqqueue.erl
-// maybe_inject_default_queue_type_shortcut_into_args/2). A type RabbitMQ does
-// not register is "" (queueTypeError refuses it on a new queue) and keeps the
-// classic equivalence list.
+// maybe_inject_default_queue_type_shortcut_into_args/2). A type StrangeQ does
+// not implement is "" (queueTypeError refuses it on a new queue) and keeps the
+// classic equivalence list. That includes stream: until streams exist, a
+// stream declare is refused rather than served as a classic work queue.
 func queueTypeOf(args map[string]interface{}) string {
 	value, ok := args["x-queue-type"]
 	if !ok {
@@ -564,7 +565,7 @@ func queueTypeOf(args map[string]interface{}) string {
 	switch name, _ := value.(string); name {
 	case "", "undefined", "classic":
 		return "classic"
-	case "quorum", "stream":
+	case "quorum":
 		return name
 	}
 	return ""

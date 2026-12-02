@@ -44,6 +44,7 @@ func (m *Machine) CloneForSnapshot() Machine {
 	for name, original := range captured.state.Queues {
 		queue := *original
 		queue.Ready = slices.Clone(original.Ready)
+		queue.readyBuf, queue.readyFront = nil, 0
 		queue.expirations = maps.Clone(original.expirations)
 		queue.Sessions = maps.Clone(original.Sessions)
 		for id, originalSession := range queue.Sessions {
@@ -163,9 +164,9 @@ func (s *machineState) validateQueue(q *queueState) error {
 			return errors.New("snapshot non-consumer session is exclusive")
 		}
 		if sess.AutoAssign {
-			if !sess.Consumer || sess.Prefetch > maxRegisteredConsumerCredit ||
-				sess.RegisteredCredit == 0 || sess.RegisteredCredit > maxRegisteredConsumerCredit ||
-				len(sess.Flights) > maxRegisteredConsumerCredit ||
+			if !sess.Consumer || sess.Prefetch > MaxConsumerCredit ||
+				sess.RegisteredCredit == 0 || sess.RegisteredCredit > MaxConsumerCredit ||
+				len(sess.Flights) > MaxConsumerCredit ||
 				sess.AssignedThrough > q.LastAttempt || isPullCommand(sess.LastKey.Kind) {
 				return errors.New("invalid registered consumer in snapshot")
 			}
@@ -290,19 +291,13 @@ func validateOutcome(q *queueState, sess *sessionState, messageCap uint64) error
 		return nil
 	}
 	switch sess.LastKey.Kind {
-	case SetAssignmentCredit:
-		if !sess.AutoAssign || last != (outcome{}) || sess.LastKey.Attempt != 0 ||
-			sess.LastKey.Hash != assignmentCreditKey(sess.RegisteredCredit) {
-			return errors.New("invalid registered consumer credit result in snapshot")
-		}
-		return nil
 	case StopConsuming:
 		if last != (outcome{}) && (errorCodes[last.Code] == nil || last.Attempt != 0 || last.Message != 0 || last.Settled != 0) ||
 			sess.LastKey.Attempt != 0 || last.Code == "" && (sess.Consumer || sess.AutoAssign) {
 			return errors.New("invalid consumer stop result in snapshot")
 		}
 		return nil
-	case PublishMessage, ClaimMessage, AckMessage, RequeueMessage, DropMessage:
+	case PublishMessage, ClaimMessage, AckMessage, RequeueMessage, DropMessage, ReturnMessage:
 		if last.Settled != 0 {
 			return errors.New("unexpected batch settlement result in snapshot")
 		}

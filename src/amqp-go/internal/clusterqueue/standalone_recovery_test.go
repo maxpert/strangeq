@@ -48,9 +48,10 @@ func TestStandaloneRecoveryKeepsPersistentFlightsAndOrder(t *testing.T) {
 	require.Empty(t, q.Sessions)
 	require.Zero(t, q.unacked)
 	require.Len(t, q.Ready, 2)
-	require.EqualValues(t, 4, q.Ready[0].ID)
-	require.EqualValues(t, 2, q.Ready[1].ID)
-	require.True(t, q.Ready[1].Redelivered)
+	require.EqualValues(t, 2, q.Ready[0].ID, "the released flight is back in its place")
+	require.True(t, q.Ready[0].Redelivered)
+	require.EqualValues(t, 4, q.Ready[1].ID)
+	require.False(t, q.Ready[1].Redelivered)
 	require.EqualValues(t, 2, m.state.messages)
 	require.Zero(t, apply(t, m, recovery).Count)
 }

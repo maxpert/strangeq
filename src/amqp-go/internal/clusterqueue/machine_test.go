@@ -39,18 +39,20 @@ func TestQueueMachineFencesAttemptsAcrossReplayAndRestore(t *testing.T) {
 	require.ErrorIs(t, apply(t, restored, b).Err(), ErrUnknownAttempt)
 	a.Kind, a.Sequence, a.Attempt = RequeueMessage, 2, first.Result.Delivery.Attempt
 	require.NoError(t, apply(t, restored, a).Err())
+	// The requeued message is back at the head, where it was.
 	b.Kind, b.Sequence = ClaimMessage, 2
-	second := apply(t, restored, b)
-	require.NoError(t, second.Err())
-	require.Equal(t, "second", string(second.Result.Delivery.Body))
-	b.Kind, b.Sequence, b.Attempt = AckMessage, 3, second.Result.Delivery.Attempt
-	require.NoError(t, apply(t, restored, b).Err())
-	b.Kind, b.Sequence = ClaimMessage, 4
 	redelivery := apply(t, restored, b)
 	require.NoError(t, redelivery.Err())
 	require.Equal(t, first.Result.Delivery.MessageID, redelivery.Result.Delivery.MessageID)
 	require.NotEqual(t, first.Result.Delivery.Attempt, redelivery.Result.Delivery.Attempt)
 	require.True(t, redelivery.Result.Delivery.Redelivered)
+	b.Kind, b.Sequence, b.Attempt = AckMessage, 3, redelivery.Result.Delivery.Attempt
+	require.NoError(t, apply(t, restored, b).Err())
+	b.Kind, b.Sequence = ClaimMessage, 4
+	second := apply(t, restored, b)
+	require.NoError(t, second.Err())
+	require.Equal(t, "second", string(second.Result.Delivery.Body))
+	require.False(t, second.Result.Delivery.Redelivered)
 }
 
 func TestQueueMachineExpiryAndRecreation(t *testing.T) {
@@ -198,12 +200,13 @@ func TestQueueMachineRevocationRequeuesOnlyLiveAttemptsInOrder(t *testing.T) {
 	c.Session, c.Owner = 2, "new-reader"
 	require.NoError(t, apply(t, m, c).Err())
 	c.Kind = ClaimMessage
-	for i, want := range []string{"f", "a", "c", "d", "e"} {
+	// The released deliveries go back to their places, ahead of f.
+	for i, want := range []string{"a", "c", "d", "e", "f"} {
 		c.Sequence = uint64(i + 1)
 		delivery := apply(t, m, c)
 		require.NoError(t, delivery.Err())
 		require.Equal(t, want, string(delivery.Result.Delivery.Body))
-		require.Equal(t, i != 0, delivery.Result.Delivery.Redelivered)
+		require.Equal(t, want != "f", delivery.Result.Delivery.Redelivered)
 	}
 	q = apply(t, m, QueueCommand{Kind: DescribeQueue, Queue: queueName})
 	require.EqualValues(t, 1, q.Queue.Consumers)

@@ -117,7 +117,9 @@ func io8Fixtures(t *testing.T) []io8Fixture {
 		with(QueueCommand{Kind: AckAndClaim}, func(c *QueueCommand) {
 			c.Attempts, c.ClaimLimit, c.ClaimBytes = io8Attempts(32), MaxClaimBatchMessages, MaxClaimBatchBytes
 		}),
-		with(QueueCommand{Kind: SetAssignmentCredit}, func(c *QueueCommand) { c.Prefetch = 5 }),
+		with(QueueCommand{Kind: StopConsuming}, func(c *QueueCommand) { c.Body = StopConsumingBody(2, "t", io8Attempts(MaxConsumerCredit)) }),
+		{Kind: DiscardTransientMessages},
+		with(QueueCommand{Kind: ReturnMessage}, func(c *QueueCommand) { c.Attempt, c.NowUnixNS = 7, 99 }),
 		{Kind: UpdateDeadLetter, DeadLetter: &updates[0]},
 		{Kind: UpdateDeadLetterBatch, DeadLetterUpdates: &updates},
 		{Kind: PublishDeadLetter, Queue: queueName, Incarnation: 3, DeadLetterMove: 4, Body: []byte("dead")},
@@ -243,8 +245,8 @@ func TestIO8RoundTripEveryCommandKind(t *testing.T) {
 			require.Equal(t, f.wire, again, "encode(decode(B)) is B")
 		})
 	}
-	for kind := DeclareQueue; kind <= FencePublishes; kind++ {
-		if kind == io8UpgradeKind {
+	for kind := DeclareQueue; kind <= ReturnMessage; kind++ {
+		if kind == io8UpgradeKind || kind == retiredSetAssignmentCredit {
 			continue
 		}
 		require.True(t, seen[kind], "no fixture for kind %d", kind)
@@ -364,7 +366,11 @@ func TestIO8FlagRules(t *testing.T) {
 		Settlement: AckMessage, Attempts: io8Attempts(3)})
 	open := mustEncode(t, QueueCommand{Kind: OpenQueueSession, Queue: queueName, Incarnation: 3, Session: 7, Owner: "o", Sequence: 1,
 		Prefetch: 2, Consumer: true})
-	credit := mustEncode(t, QueueCommand{Kind: SetAssignmentCredit, Queue: queueName, Incarnation: 3, Session: 7, Owner: "o", Sequence: 9, Prefetch: 2})
+	stop := mustEncode(t, QueueCommand{Kind: StopConsuming, Queue: queueName, Incarnation: 3, Session: 7, Owner: "o", Sequence: 9,
+		Body: StopConsumingBody(0, "", io8Attempts(3))})
+	// A frame that decodes as a plain session command under any other kind.
+	retired := mustEncode(t, QueueCommand{Kind: ClaimMessage, Queue: queueName, Incarnation: 3, Session: 7, Owner: "o", Sequence: 9})
+	retired[1] = byte(retiredSetAssignmentCredit)
 
 	decodes := func(wire []byte) error { _, err := DecodeCommand(wire); return err }
 	require.NoError(t, decodes(io8WithFlags(t, single, io8FlagPacked)))
@@ -373,7 +379,8 @@ func TestIO8FlagRules(t *testing.T) {
 	c, err := DecodeCommand(io8WithFlags(t, open, io8FlagAuto))
 	require.NoError(t, err)
 	require.True(t, c.AutoAssign)
-	require.NoError(t, decodes(credit), "kind 19 needs no flag")
+	require.NoError(t, decodes(stop), "kind 30 needs no flag")
+	require.ErrorIs(t, decodes(retired), ErrInvalidCommand, "kind 19 is retired")
 
 	for name, wire := range map[string][]byte{
 		"packed and small":                 io8WithFlags(t, single, io8FlagPacked|io8FlagSmall),
@@ -382,7 +389,7 @@ func TestIO8FlagRules(t *testing.T) {
 		"packed bit on a settle":           io8WithFlags(t, settle, io8FlagPacked),
 		"auto-assign on a settle":          io8WithFlags(t, settle, io8FlagAuto),
 		"auto-assign on a publish":         io8WithFlags(t, rawSingle, io8FlagAuto),
-		"auto-assign on kind 19":           io8WithFlags(t, credit, io8FlagAuto),
+		"auto-assign on kind 30":           io8WithFlags(t, stop, io8FlagAuto),
 		"dictionary bit on a settle":       io8WithFlags(t, settle, io8HeaderDict),
 		"dictionary and packed":            io8WithFlags(t, single, io8HeaderDict|io8FlagPacked),
 		"bit 4":                            io8WithFlags(t, settle, 1<<4),

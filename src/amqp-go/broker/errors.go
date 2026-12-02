@@ -90,6 +90,18 @@ func errNoExchange(name string) error {
 func QueueNotFoundError(name string) error    { return errNoQueue(name) }
 func ExchangeNotFoundError(name string) error { return errNoExchange(name) }
 
+// QueueInUseError, QueueNotEmptyError and ExchangeInUseError refuse an
+// if-unused or if-empty delete (rabbit_channel.erl handle_method
+// queue.delete / exchange.delete: precondition_failed "~ts in use",
+// "~ts not empty").
+func QueueInUseError(name string) error { return semErr(queueRS(name)+" in use", ErrQueueInUse) }
+func QueueNotEmptyError(name string) error {
+	return semErr(queueRS(name)+" not empty", ErrQueueNotEmpty)
+}
+func ExchangeInUseError(name string) error {
+	return semErr(exchangeRS(name)+" in use", ErrExchangeInUse)
+}
+
 // ExchangeInternalError refuses a publish to an internal exchange
 // (rabbit_channel.erl check_internal_exchange/1).
 func ExchangeInternalError(name string) error {

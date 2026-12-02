@@ -154,12 +154,13 @@ func TestClaimBatchExpiresUndeliveredFlightsInOrder(t *testing.T) {
 	open.Kind, open.Session, open.Owner, open.Sequence, open.Prefetch, open.Deadline = OpenQueueSession, 2, "replacement", 0, 4, 20
 	require.NoError(t, apply(t, m, open).Err())
 	single := QueueCommand{Kind: ClaimMessage, Queue: queueName, Incarnation: session.Incarnation, Session: 2, Owner: open.Owner}
-	for i, want := range []string{"c", "d", "a", "b"} {
+	// The expired flights go back to their places at the head, in publish order.
+	for i, want := range []string{"a", "b", "c", "d"} {
 		single.Sequence++
 		result := apply(t, m, single)
 		require.NoError(t, result.Err())
 		require.Equal(t, want, string(result.Result.Delivery.Body))
-		require.Equal(t, i >= 2, result.Result.Delivery.Redelivered)
+		require.Equal(t, i < 2, result.Result.Delivery.Redelivered)
 		require.Greater(t, result.Result.Delivery.Attempt, batch.deliveries[1].Attempt)
 	}
 }

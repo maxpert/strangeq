@@ -242,7 +242,7 @@ Known differences:
 - `x-max-priority`, `x-priority`, `x-single-active-consumer` and `x-queue-mode`
   are accepted and ignored where the queue type accepts them. `x-queue-type` decides which arguments a queue
   accepts and compares on redeclare, as in RabbitMQ, but every type is stored
-  the same way.
+  the same way. `x-queue-type: stream` is refused (406) until streams exist.
 - Prefetch by size isn't supported.
 - A consumer holds at most 2000 unacked deliveries: prefetch 0 means 2000, not
   unlimited, and a larger prefetch is capped at 2000.

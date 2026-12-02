@@ -117,13 +117,12 @@ func TestConformance_ExchangeBindUnbindRouting(t *testing.T) {
 }
 
 // queue.delete if-empty must decode as true (decoding it as false would delete
-// a non-empty queue and lose data), so the refusal fires. Until typed channel
-// errors land, StrangeQ reports the refusal by tearing down the connection;
-// RabbitMQ replies 406.
+// a non-empty queue and lose data), so the refusal fires: a 406 channel error
+// in RabbitMQ's words, with the connection kept.
 func TestConformance_QueueDeleteIfEmptyRefusesNonEmpty(t *testing.T) {
 	b := newConfBroker(t)
 	defer b.cleanup()
-	_, ch := b.dial(t)
+	conn, ch := b.dial(t)
 
 	q := uniqueName("codec.ifempty")
 	_, err := ch.QueueDeclare(q, true, false, false, false, nil)
@@ -134,19 +133,12 @@ func TestConformance_QueueDeleteIfEmptyRefusesNonEmpty(t *testing.T) {
 	require.Eventually(t, func() bool { return queueDepth(t, ch, q) == 1 }, 5*time.Second, 100*time.Millisecond)
 
 	_, err = ch.QueueDelete(q, false, true, false)
-	require.Error(t, err, "queue.delete if-empty on a non-empty queue must be refused")
-	if targetIsRabbit() {
-		var ae *amqp.Error
-		require.True(t, errors.As(err, &ae), "want *amqp.Error, got %T (%v)", err, err)
-		require.Equal(t, amqp.PreconditionFailed, ae.Code)
-	} else {
-		t.Logf("DIVERGENCE[if-empty-refusal-code]: strangeq reports the refusal with a connection error until typed channel errors land: %v", err)
-	}
+	requirePreconditionFailed(t, err, "queue '"+q+"' in vhost '/' not empty")
 
-	// The refusal tore down the old connection (see above); prove on a fresh
-	// connection that the queue and its message survived (a recreated queue
-	// would report depth 0).
-	_, ch2 := b.dial(t)
+	// The refusal closed only the channel: a new channel on the same
+	// connection sees the queue and its message intact.
+	ch2, err := conn.Channel()
+	require.NoError(t, err, "the connection survives the refusal")
 	t.Cleanup(func() { _, _ = ch2.QueueDelete(q, false, false, false) })
 	require.Equal(t, 1, queueDepth(t, ch2, q), "refused if-empty delete must leave the queue and its message intact")
 }
@@ -156,7 +148,7 @@ func TestConformance_QueueDeleteIfEmptyRefusesNonEmpty(t *testing.T) {
 func TestConformance_ExchangeDeleteIfUnusedRefusesBound(t *testing.T) {
 	b := newConfBroker(t)
 	defer b.cleanup()
-	_, ch := b.dial(t)
+	conn, ch := b.dial(t)
 
 	ex := uniqueName("codec.ifunused")
 	require.NoError(t, ch.ExchangeDeclare(ex, "direct", true, false, false, false, nil))
@@ -165,17 +157,11 @@ func TestConformance_ExchangeDeleteIfUnusedRefusesBound(t *testing.T) {
 	require.NoError(t, ch.QueueBind(q, "r", ex, false, nil))
 
 	err := ch.ExchangeDelete(ex, true, false)
-	require.Error(t, err, "exchange.delete if-unused on a bound exchange must be refused")
-	if targetIsRabbit() {
-		var ae *amqp.Error
-		require.True(t, errors.As(err, &ae), "want *amqp.Error, got %T (%v)", err, err)
-		require.Equal(t, amqp.PreconditionFailed, ae.Code)
-	} else {
-		t.Logf("DIVERGENCE[if-unused-refusal-code]: strangeq reports the refusal with a connection error until typed channel errors land: %v", err)
-	}
+	requirePreconditionFailed(t, err, "exchange '"+ex+"' in vhost '/' in use")
 
-	// Fresh connection: the exchange and its binding must still route.
-	_, ch2 := b.dial(t)
+	// Same connection, new channel: the exchange and its binding still route.
+	ch2, err := conn.Channel()
+	require.NoError(t, err, "the connection survives the refusal")
 	t.Cleanup(func() { _ = ch2.ExchangeDelete(ex, false, false) })
 	t.Cleanup(func() { _, _ = ch2.QueueDelete(q, false, false, false) })
 	require.NoError(t, ch2.PublishWithContext(t.Context(), ex, "r", false, false,
@@ -183,6 +169,15 @@ func TestConformance_ExchangeDeleteIfUnusedRefusesBound(t *testing.T) {
 	d := consumeOne(t, ch2, q, 5*time.Second)
 	require.Equal(t, []byte("survived"), d.Body, "refused if-unused delete must leave exchange and binding intact")
 	require.NoError(t, d.Ack(false))
+}
+
+// requirePreconditionFailed checks a 406 channel error with RabbitMQ's text.
+func requirePreconditionFailed(t *testing.T, err error, what string) {
+	t.Helper()
+	var ae *amqp.Error
+	require.True(t, errors.As(err, &ae), "want *amqp.Error, got %T (%v)", err, err)
+	require.Equal(t, amqp.PreconditionFailed, ae.Code)
+	require.Equal(t, "PRECONDITION_FAILED - "+what, ae.Reason)
 }
 
 // With no-wait decoded, the server must not answer no-wait methods. A stray

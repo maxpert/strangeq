@@ -102,7 +102,7 @@ func commandDelta(c clusterqueue.QueueCommand) int32 {
 		return 1
 	case clusterqueue.SettleBatch:
 		return -int32(len(c.Attempts))
-	case clusterqueue.AckMessage, clusterqueue.DropMessage, clusterqueue.RequeueMessage:
+	case clusterqueue.AckMessage, clusterqueue.DropMessage, clusterqueue.RequeueMessage, clusterqueue.ReturnMessage:
 		return -1
 	}
 	return 0
@@ -255,7 +255,7 @@ func settledBy(command clusterqueue.QueueCommand, result clusterqueue.QueueRespo
 		return int(result.Settled)
 	case clusterqueue.SettleBatch:
 		return int(result.Count)
-	case clusterqueue.AckMessage, clusterqueue.DropMessage, clusterqueue.RequeueMessage:
+	case clusterqueue.AckMessage, clusterqueue.DropMessage, clusterqueue.RequeueMessage, clusterqueue.ReturnMessage:
 		if err == nil {
 			return 1
 		}

@@ -163,7 +163,21 @@
     later acks were ignored. The channel's close, or its connection's, requeues
     what is left. The cancel still frees an exclusive consumer's lock and deletes
     an auto-delete queue whose last consumer it was; a settlement of a deleted
-    queue's delivery is ignored.
+    queue's delivery is ignored, also after the cancelled consumer's lease
+    renewal has noticed the delete. This holds for any number of unacked
+    messages (up to the 2000 delivery credit), and a channel that consumes and
+    cancels in a loop holds one broker session per queue, not one per cancel.
+  - A requeued message goes back to its original place in the queue, as in a
+    RabbitMQ classic queue: nack and reject with requeue, `basic.recover`, a
+    consumer cancel and a channel or connection close all requeue in publish
+    order. Before, requeued messages went to the back of the queue. A message
+    no client received (claimed for a consumer the client cancelled, or whose
+    dead-lettered body couldn't be read) goes back without `redelivered`.
+  - `queue.delete` with `if-empty` or `if-unused` and `exchange.delete` with
+    `if-unused` are refused with RabbitMQ's text, for example
+    `PRECONDITION_FAILED - queue 'q' in vhost '/' not empty`.
+  - `x-queue-type: stream` is refused with 406, as an unknown type is, until
+    streams are implemented. Before, the declare made a classic queue.
   - A publish that a target queue fails to store gets `basic.nack` in confirm mode,
     and the channel stays open. The other queues the publish routes to keep their
     copy, on both the per-message and the batched fanout path. Before, the failure
@@ -203,7 +217,8 @@
   snapshot, and a node near its quota hands shard leadership to a node with room.
 - Dead-lettering could deadlock near the journal quota and stay stuck after a restart.
 - Dead-lettering on 3 nodes fell behind publishers and tripped the journal alarm.
-- Acks sent just before an unclean disconnect are committed instead of requeued.
+- Acks sent just before an unclean disconnect are committed instead of requeued,
+  including acks of a cancelled consumer's messages and of `basic.get` messages.
 - Deleting a queue while a consumer read one of its messages after a restart could stop
   that queue's shard.
 - A redundant MQTT acknowledgment wake no longer requests another offline queue

@@ -391,11 +391,11 @@ func TestSessionWindowFlushIssuesQueuedRunsInOrder(t *testing.T) {
 	s := entry.session
 	release := rt.holdReplies()
 	t.Cleanup(release)
-	s.enqueueSettles(clusterqueue.AckMessage, a[0:2])
-	s.enqueueSettles(clusterqueue.DropMessage, a[2:3])
-	s.enqueueSettles(clusterqueue.AckMessage, a[3:5])
-	s.enqueueSettles(clusterqueue.DropMessage, a[5:6])
-	s.enqueueSettles(clusterqueue.AckMessage, a[6:8])
+	s.wakeSettles(s.settles.push(clusterqueue.AckMessage, a[0:2]))
+	s.wakeSettles(s.settles.push(clusterqueue.DropMessage, a[2:3]))
+	s.wakeSettles(s.settles.push(clusterqueue.AckMessage, a[3:5]))
+	s.wakeSettles(s.settles.push(clusterqueue.DropMessage, a[5:6]))
+	s.wakeSettles(s.settles.push(clusterqueue.AckMessage, a[6:8]))
 
 	type flushed struct {
 		n   int
@@ -522,7 +522,7 @@ func TestSessionWindowFailsTheSessionWhenAnOutcomeStaysUnknown(t *testing.T) {
 	s := entry.session
 	release := rt.holdReplies()
 	t.Cleanup(release)
-	s.enqueueSettles(clusterqueue.AckMessage, a[0:2])
+	s.wakeSettles(s.settles.push(clusterqueue.AckMessage, a[0:2]))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
@@ -542,7 +542,7 @@ func TestSessionWindowFailsTheSessionWhenAReplayFails(t *testing.T) {
 	rt.setFate(func(int, clusterqueue.QueueCommand) orderedFate { return fateLoseReply })
 	broken := fmt.Errorf("unreachable")
 	rt.submitErr.Store(&broken)
-	s.enqueueSettles(clusterqueue.AckMessage, a[0:2])
+	s.wakeSettles(s.settles.push(clusterqueue.AckMessage, a[0:2]))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()

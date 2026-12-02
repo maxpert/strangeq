@@ -320,12 +320,10 @@ func (b *ClusterBroker) prefetchBorrowedDeliveries(ctx context.Context, ds []clu
 // that runs out, or the queue is empty, empty is true.
 //
 // A failed read (custodian outage, or an integrity failure, until ctx ends)
-// requeues the claim and reports empty, so the message is never lost and the
-// consumer never dies. The requeue is an AMQP-visible deviation: the message
-// returns to the tail of the queue with redelivered=true even though no
-// consumer saw it (machine.go requeue). That's allowed, because redelivered only
-// means "may have been delivered before". The consumer of this queue is
-// head-of-line blocked while a custodian has no leader.
+// returns the claim and reports empty, so the message is never lost and the
+// consumer never dies. No client saw it, so it goes back to its place at the
+// head without the redelivered flag (ReturnMessage), and the consumer of this
+// queue is head-of-line blocked while its custodian has no leader.
 func (b *ClusterBroker) resolveClaimed(ctx context.Context, s *clusterSession, res clusterqueue.QueueResponse) (next clusterqueue.QueueResponse, delivery clusterqueue.Delivery, empty bool, err error) {
 	for orphans := 0; ; orphans++ {
 		delivery = res.Result.Delivery
@@ -340,7 +338,7 @@ func (b *ClusterBroker) resolveClaimed(ctx context.Context, s *clusterSession, r
 		case rerr != nil:
 			// ctx has ended, so the requeue gets its own.
 			requeue, cancel := context.WithTimeout(context.WithoutCancel(ctx), clusterRPCDeadline)
-			_, err = s.run(requeue, clusterqueue.RequeueMessage, delivery.Attempt)
+			_, err = s.run(requeue, clusterqueue.ReturnMessage, delivery.Attempt)
 			cancel()
 			return res, delivery, true, err
 		case len(found) == 0:

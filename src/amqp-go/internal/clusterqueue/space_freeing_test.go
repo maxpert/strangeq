@@ -30,7 +30,7 @@ func TestSpaceFreeingClassifier(t *testing.T) {
 		SettleBatch:           {Kind: SettleBatch, Queue: queueName, Incarnation: 1, Session: 1, Sequence: 1, Owner: "o", Settlement: AckMessage, Attempts: []AttemptID{1, 2}},
 		ClaimBatch:            {Kind: ClaimBatch, Queue: queueName, Incarnation: 1, Session: 1, Sequence: 1, Owner: "o", ClaimLimit: 1, ClaimBytes: 1},
 		AckAndClaim:           {Kind: AckAndClaim, Queue: queueName, Incarnation: 1, Session: 1, Sequence: 1, Owner: "o", Attempts: []AttemptID{1}, ClaimLimit: 1, ClaimBytes: 1},
-		SetAssignmentCredit:   {Kind: SetAssignmentCredit, Queue: queueName, Incarnation: 1, Session: 1, Sequence: 1, Owner: "o", Prefetch: 1},
+		StopConsuming:         {Kind: StopConsuming, Queue: queueName, Incarnation: 1, Session: 1, Sequence: 1, Owner: "o", Body: StopConsumingBody(0, "", []AttemptID{1})},
 		UpdateDeadLetter:      {Kind: UpdateDeadLetter, DeadLetter: &plan[0]},
 		UpdateDeadLetterBatch: {Kind: UpdateDeadLetterBatch, DeadLetterUpdates: &plan},
 	}
@@ -87,7 +87,7 @@ func TestSpaceFreeingClassifier(t *testing.T) {
 		require.False(t, IsBoundedUnderPressure(data), "a tagged publish is refused under pressure, not bounded")
 	}
 	for kind := DeclareQueue; kind <= FencePublishes; kind++ {
-		if kind == 24 {
+		if kind == retiredSetAssignmentCredit || kind == io8UpgradeKind {
 			continue
 		}
 		_, covered := freeing[kind]

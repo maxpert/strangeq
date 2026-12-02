@@ -117,7 +117,7 @@ func TestSubmitOrderedAnswersRefusedCommandWithoutProposing(t *testing.T) {
 		c.start(i)
 	}
 	leader := c.nodes[c.leader()]
-	wait, err := leader.SubmitOrdered(context.Background(), "q", []byte{5, byte(clusterqueue.SetAssignmentCredit), 0, 0, 0, 0, 0, 0, 0, 0, 0})
+	wait, err := leader.SubmitOrdered(context.Background(), "q", []byte{5, 19 /* retired kind */, 0, 0, 0, 0, 0, 0, 0, 0, 0})
 	require.NoError(t, err)
 	body, err := wait(context.Background())
 	require.NoError(t, err)

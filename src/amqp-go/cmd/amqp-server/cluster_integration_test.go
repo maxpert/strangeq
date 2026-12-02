@@ -54,12 +54,16 @@ func TestClusterAMQPScaleOneToSevenAndRestart(t *testing.T) {
 	require.NoError(t, delivery.Nack(false, true))
 	waitClusterQueueDepth(t, &nodes[brokers-1], queue, brokers+2, 0)
 
+	// The requeued message is back at the head, on any broker: hold it to
+	// reach the next ones, then requeue both held messages.
 	other := openClusterChannel(t, publisher)
+	one := getClusterMessage(t, other, queue, "one", true)
 	delivery = getClusterMessage(t, other, queue, "two", false)
 	require.NoError(t, delivery.Ack(false))
-	waitClusterQueueDepth(t, &nodes[0], queue, brokers+1, 0)
+	waitClusterQueueDepth(t, &nodes[0], queue, brokers, 1)
 	delivery = getClusterMessage(t, other, queue, "restart", false)
 	require.NoError(t, delivery.Nack(false, true))
+	require.NoError(t, one.Nack(false, true))
 	waitClusterQueueDepth(t, &nodes[0], queue, brokers+1, 0)
 
 	for i := range nodes {
@@ -68,17 +72,19 @@ func TestClusterAMQPScaleOneToSevenAndRestart(t *testing.T) {
 	for i := range nodes {
 		nodes[i].start(t, false)
 	}
+	waitClusterBroker(t, &nodes[1])
+	read = openClusterChannel(t, waitQueue(t, &nodes[1], queue, true))
+	for _, body := range []string{"one", "restart"} {
+		msg := getClusterMessage(t, read, queue, body, true)
+		require.NoError(t, msg.Ack(false))
+	}
 	for i := 1; i < brokers; i++ {
 		waitClusterBroker(t, &nodes[i])
 		recovered := waitQueue(t, &nodes[i], queue, true)
 		read = openClusterChannel(t, recovered)
 		msg := getClusterMessage(t, read, queue, fmt.Sprintf("node-%d", i+1), false)
 		require.NoError(t, msg.Ack(false))
-		waitClusterQueueDepth(t, &nodes[i], queue, uint64(brokers+1-i), 0)
-	}
-	for _, body := range []string{"one", "restart"} {
-		msg := getClusterMessage(t, read, queue, body, true)
-		require.NoError(t, msg.Ack(false))
+		waitClusterQueueDepth(t, &nodes[i], queue, uint64(brokers-1-i), 0)
 	}
 	waitClusterQueueDepth(t, &nodes[brokers-1], queue, 0, 0)
 	_, ok, err := read.Get(queue, false)

@@ -364,7 +364,6 @@ func TestRMQParity_ClassicQueueRefusesOtherTypeArguments(t *testing.T) {
 
 	for _, args := range []map[string]interface{}{
 		{"x-queue-type": "quorum", "x-dead-letter-strategy": "at-most-once", "x-delivery-limit": int32(5)},
-		{"x-queue-type": "stream", "x-max-age": "1D"},
 	} {
 		_, err := b.DeclareQueue("typed", true, false, false, args)
 		require.NoError(t, err, "%v", args)
@@ -447,7 +446,7 @@ func TestRMQParity_RedeclareComparesValuesAsErlangTerms(t *testing.T) {
 // type's own argument values; then the first argument only another type
 // defines: in sorted order when the request has no x-queue-type (injecting the
 // default leaves RabbitMQ's table sorted), in wire order when it has one. Every
-// queue type refuses the others' arguments, quorum and stream included.
+// queue type refuses the others' arguments, quorum included.
 func TestRMQParity_NewQueueArgumentChecks(t *testing.T) {
 	b := NewClusterBroker(&deadLetterWorkerFixture{})
 	refused := func(name string, durable bool, args map[string]interface{}, order []string, text string) {
@@ -485,15 +484,17 @@ func TestRMQParity_NewQueueArgumentChecks(t *testing.T) {
 	refused("b05", true, map[string]interface{}{"x-queue-type": "quorum", "x-queue-mode": "lazy", "x-max-priority": int32(1)},
 		[]string{"x-queue-type", "x-max-priority", "x-queue-mode"},
 		"invalid arg 'x-max-priority' for queue 'b05' in vhost '/' of queue type rabbit_quorum_queue")
+	// Streams are refused by type before their arguments are looked at
+	// (TestStreamQueueTypeIsRefusedUntilStreamsLand).
+	stream := func(name string) string {
+		return "invalid arg 'x-queue-type' for queue '" + name + "' in vhost '/': \"unsupported queue type 'stream'\""
+	}
 	refused("a34", true, map[string]interface{}{"x-queue-type": "stream", "x-overflow": "drop-head", "x-max-priority": int32(1)},
-		[]string{"x-queue-type", "x-overflow", "x-max-priority"},
-		"invalid arg 'x-overflow' for queue 'a34' in vhost '/' of queue type rabbit_stream_queue")
+		[]string{"x-queue-type", "x-overflow", "x-max-priority"}, stream("a34"))
 	refused("a31", true, map[string]interface{}{"x-queue-type": "quorum", "x-max-priority": "abc"}, nil,
 		"invalid arg 'x-max-priority' for queue 'a31' in vhost '/' of queue type rabbit_quorum_queue")
-	refused("a32", true, map[string]interface{}{"x-queue-type": "stream", "x-message-ttl": int32(5)}, nil,
-		"invalid arg 'x-message-ttl' for queue 'a32' in vhost '/' of queue type rabbit_stream_queue")
-	refused("a32b", true, map[string]interface{}{"x-queue-type": "stream", "x-message-ttl": "abc"}, nil,
-		"invalid arg 'x-message-ttl' for queue 'a32b' in vhost '/' of queue type rabbit_stream_queue")
+	refused("a32", true, map[string]interface{}{"x-queue-type": "stream", "x-message-ttl": int32(5)}, nil, stream("a32"))
+	refused("a32b", true, map[string]interface{}{"x-queue-type": "stream", "x-message-ttl": "abc"}, nil, stream("a32b"))
 }
 
 // An unknown x-queue-type on a transient declare closes the channel with 406,
@@ -606,4 +607,29 @@ func TestRMQParity_DeclareRefusesInWireOrder(t *testing.T) {
 			h.expectChannelClose(406, "PRECONDITION_FAILED - invalid arg '"+tc.refused+"' for queue 'wo' in vhost '/' of queue type rabbit_quorum_queue", 50, 10)
 		})
 	}
+}
+
+// StrangeQ has no streams yet, so a stream declare is refused as an unknown
+// type is, rather than declaring a queue that silently behaves as a classic
+// work queue (each message to one consumer, x-stream-offset ignored).
+func TestStreamQueueTypeIsRefusedUntilStreamsLand(t *testing.T) {
+	b := NewClusterBroker(&deadLetterWorkerFixture{})
+	unsupported := func(name string) string {
+		return "invalid arg 'x-queue-type' for queue '" + name + "' in vhost '/': \"unsupported queue type 'stream'\""
+	}
+	for name, args := range map[string]map[string]interface{}{
+		"s01": {"x-queue-type": "stream"},
+		"s02": {"x-queue-type": "stream", "x-max-age": "1D"},
+	} {
+		_, err := b.DeclareQueue(name, true, false, false, args)
+		require.ErrorIs(t, err, broker.ErrInvalidQueueArgument, name)
+		require.EqualError(t, err, unsupported(name), name)
+		_, err = b.describe(context.Background(), name)
+		require.ErrorIs(t, err, clusterqueue.ErrQueueNotFound, "%s was not created", name)
+	}
+
+	h := newFrameHarness(t, newPushRuntime(t, true), 10)
+	h.start()
+	h.sendMethod(50, 10, &protocol.QueueDeclareMethod{Queue: "s03", Durable: true, Arguments: map[string]interface{}{"x-queue-type": "stream"}})
+	h.expectChannelClose(406, "PRECONDITION_FAILED - "+unsupported("s03"), 50, 10)
 }

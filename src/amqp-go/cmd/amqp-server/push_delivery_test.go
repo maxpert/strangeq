@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -313,8 +314,9 @@ func TestLeaderFailoverRedeliversUnackedOnce(t *testing.T) {
 		again := consConsume(t, ch, queue, 200, false)
 
 		// Everything not acknowledged comes back: the 8 held, the 8 assigned
-		// but not yet read, and the 32 never assigned. The first 16 are
-		// requeued behind the rest, flagged.
+		// but not yet read, and the 32 never assigned, in publish order. The
+		// 16 the lost gateway's session held are requeued to their places at
+		// the head, flagged.
 		unacked := total - (first - len(held))
 		got := pushRecord{}
 		var order []int
@@ -323,6 +325,7 @@ func TestLeaderFailoverRedeliversUnackedOnce(t *testing.T) {
 			require.NoError(t, d.Ack(false))
 		})
 		consExpectNone(t, again, time.Second, "no further redelivery")
+		require.True(t, slices.IsSorted(order), "redelivered in publish order: %v", order)
 		flagged := 0
 		for _, seq := range order {
 			require.Len(t, got[seq], 1)
@@ -330,8 +333,6 @@ func TestLeaderFailoverRedeliversUnackedOnce(t *testing.T) {
 			require.Equal(t, outstanding, got[seq][0], "seq %d redelivered flag", seq)
 			if outstanding {
 				flagged++
-			} else {
-				require.Zero(t, flagged, "seq %d: a never-delivered message came after a requeued one", seq)
 			}
 			require.False(t, seq < first && !hold(seq), "seq %d was acknowledged yet came again", seq)
 		}
@@ -494,11 +495,12 @@ func pushWireNackRequeue(t *testing.T, env *pushEnv) {
 		consRecv(t, deliveries, 1, func(_ int, d amqp.Delivery) { first = d })
 		require.Equal(t, 0, consSeq(first))
 		require.NoError(t, first.Nack(false, true))
-		// Requeue goes to the tail, flagged; the rest keep their order.
+		// Requeue goes back to its place at the head, flagged, as in a
+		// RabbitMQ classic queue (rabbit_variable_queue.erl requeue/2).
 		want := []struct {
 			seq      int
 			requeued bool
-		}{{1, false}, {2, false}, {0, true}}
+		}{{0, true}, {1, false}, {2, false}}
 		consRecv(t, deliveries, 3, func(i int, d amqp.Delivery) {
 			require.Equal(t, want[i].seq, consSeq(d))
 			require.Equal(t, want[i].requeued, d.Redelivered, "seq %d", want[i].seq)
@@ -602,7 +604,8 @@ func pushWireConnectionLoss(t *testing.T, env *pushEnv) {
 
 	other := openClusterChannel(t, admin)
 	again := consConsume(t, other, queue, 10, false)
-	wantSeq, wantFlag := []int{3, 4, 0, 1, 2}, []bool{false, false, true, true, true}
+	// The dropped connection's deliveries go back to their places at the head.
+	wantSeq, wantFlag := []int{0, 1, 2, 3, 4}, []bool{true, true, true, false, false}
 	consRecv(t, again, 5, func(i int, d amqp.Delivery) {
 		require.Equal(t, wantSeq[i], consSeq(d))
 		require.Equal(t, wantFlag[i], d.Redelivered, "seq %d", wantSeq[i])

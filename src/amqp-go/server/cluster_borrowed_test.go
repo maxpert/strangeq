@@ -524,17 +524,26 @@ func TestBorrowedClaimRequeuesWhenResolveFails(t *testing.T) {
 			tc.fix(r.df)
 			message, _, _, err = r.db.claim(t.Context(), session, true, "")
 			require.NoError(t, err)
-			require.True(t, message.Redelivered, "the requeue marks it redelivered")
+			require.False(t, message.Redelivered, "no client saw it, so it is not marked redelivered (parity-register #32)")
 			requireSameMessage(t, r.want[0], message)
 		})
 	}
 }
 
-func TestBorrowedRequeueMovesToTail(t *testing.T) {
+// A message whose body can't be read goes back to its place, the head,
+// unflagged since no client saw it, so the queue waits for the custodian
+// instead of reordering around it, as a RabbitMQ queue without a leader
+// does. Only that queue waits: another queue of the same broker keeps
+// delivering, and the queue recovers once the custodian is back.
+func TestBorrowedRequeueKeepsItsPlace(t *testing.T) {
 	r := newBorrowRig(t, 1, 1<<10, packRaw, false)
 	r.publish(r.envs[0])
 	require.NoError(t, r.db.PublishMessage("", borrowedDLQ, &protocol.Message{Body: []byte("later")}))
+	_, err := r.db.DeclareQueue("bystander", true, false, false, nil)
+	require.NoError(t, err)
+	require.NoError(t, r.db.PublishMessage("", "bystander", &protocol.Message{Body: []byte("plain")}))
 	r.df.setFail(func(int) error { return errors.New("down") })
+	t.Cleanup(func() { r.db.RequeueGetDeliveries("bystander") })
 	session, err := r.db.openSession(t.Context(), borrowedDLQ, false, 10, false)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = session.release() })
@@ -544,9 +553,23 @@ func TestBorrowedRequeueMovesToTail(t *testing.T) {
 	cancel()
 	require.NoError(t, err)
 	require.Nil(t, message)
+	ctx, cancel = context.WithTimeout(t.Context(), 60*time.Millisecond)
+	message, _, _, err = r.db.claim(ctx, session, true, "")
+	cancel()
+	require.NoError(t, err)
+	require.Nil(t, message, "the unreadable message is still at the head")
+	plain, _, _, err := r.db.GetMessageForGetOwned("bystander", true, "bystander")
+	require.NoError(t, err)
+	require.Equal(t, "plain", string(plain.Body), "another queue delivers during the outage")
+
+	r.df.setFail(nil)
 	message, _, _, err = r.db.claim(t.Context(), session, true, "")
 	require.NoError(t, err)
-	require.Equal(t, "later", string(message.Body), "the failed message went behind the other one")
+	requireSameMessage(t, r.want[0], message)
+	require.False(t, message.Redelivered, "no client saw it before")
+	message, _, _, err = r.db.claim(t.Context(), session, true, "")
+	require.NoError(t, err)
+	require.Equal(t, "later", string(message.Body))
 	require.False(t, message.Redelivered)
 }
 

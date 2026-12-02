@@ -90,14 +90,14 @@ func (s *machineState) validateRing(q *queueState, sess *sessionState) error {
 func validRingOutcome(q *queueState, sess *sessionState, e ringEntry, messageCap uint64) bool {
 	kind, last := e.Key.Kind, e.Last
 	switch kind {
-	case PublishMessage, ClaimMessage, AckMessage, RequeueMessage, DropMessage, SettleBatch, ClaimBatch, AckAndClaim, SetAssignmentCredit, StopConsuming:
+	case PublishMessage, ClaimMessage, AckMessage, RequeueMessage, DropMessage, ReturnMessage, SettleBatch, ClaimBatch, AckAndClaim, StopConsuming:
 	default:
 		return false
 	}
 	claims := kind == ClaimMessage || kind == ClaimBatch || kind == AckAndClaim
 	switch {
-	case sess.AutoAssign && isPullCommand(kind), kind == SetAssignmentCredit && (!sess.AutoAssign || last != (outcome{})),
-		e.Key.Attempt != 0 && kind != AckMessage && kind != RequeueMessage && kind != DropMessage,
+	case sess.AutoAssign && isPullCommand(kind),
+		e.Key.Attempt != 0 && kind != AckMessage && kind != RequeueMessage && kind != DropMessage && kind != ReturnMessage,
 		last.Ready > messageCap || last.Ready != 0 && !claims,
 		last.Settled > MaxSettlementBatch || last.Settled != 0 && kind != SettleBatch && kind != AckAndClaim,
 		last.Message != 0 && (kind != PublishMessage || last.Message > q.LastMessage),

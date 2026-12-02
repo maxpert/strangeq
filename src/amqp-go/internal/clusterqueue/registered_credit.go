@@ -1,19 +1,14 @@
 package clusterqueue
 
 import (
-	"crypto/sha256"
-	"encoding/binary"
 	"math"
 	"slices"
 )
 
-const maxRegisteredConsumerCredit = 2000
-
-func assignmentCreditKey(credit uint32) [sha256.Size]byte {
-	var data [4]byte
-	binary.BigEndian.PutUint32(data[:], credit)
-	return sha256.Sum256(data[:])
-}
+// MaxConsumerCredit is the most deliveries one consumer session holds: a
+// registered consumer's credit, the gateway's delivery credit, and so the
+// most a consumer's stop can keep.
+const MaxConsumerCredit = 2000
 
 func isPullCommand(kind QueueCommandKind) bool {
 	return kind == ClaimMessage || kind == ClaimBatch || kind == AckAndClaim

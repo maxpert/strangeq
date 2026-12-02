@@ -195,8 +195,8 @@ func (s *clusterSession) command(kind clusterqueue.QueueCommandKind) clusterqueu
 		command.RejectedAt = now
 		command.NowUnixNS = now
 	case clusterqueue.ReleaseQueueSession, clusterqueue.ClaimMessage, clusterqueue.ClaimBatch,
-		clusterqueue.AckAndClaim, clusterqueue.AckMessage, clusterqueue.RequeueMessage,
-		clusterqueue.SettleBatch:
+		clusterqueue.AckAndClaim, clusterqueue.AckMessage, clusterqueue.RequeueMessage, clusterqueue.ReturnMessage,
+		clusterqueue.SettleBatch, clusterqueue.StopConsuming:
 		command.NowUnixNS = time.Now().UnixNano()
 	}
 	return command
@@ -321,17 +321,34 @@ func (s *clusterSession) renew() {
 		case <-s.ctx.Done():
 			return
 		case now := <-timer.C:
-			command := s.command(clusterqueue.RenewQueueSession)
-			command.Deadline = now.Add(clusterLease).UnixNano()
-			ctx, cancel := context.WithTimeout(s.ctx, clusterRPCDeadline)
-			_, err := s.broker.repeatableQueue(ctx, command)
-			cancel()
-			if sessionGone(err) {
-				s.cancel()
+			if s.renewOnce(now) {
 				return
 			}
 		}
 	}
+}
+
+// renewOnce extends the session's lease from now. It reports true when the
+// session or its queue is gone: the session then fails with that error and
+// is cancelled.
+func (s *clusterSession) renewOnce(now time.Time) bool {
+	command := s.command(clusterqueue.RenewQueueSession)
+	command.Deadline = now.Add(clusterLease).UnixNano()
+	ctx, cancel := context.WithTimeout(s.ctx, clusterRPCDeadline)
+	_, err := s.broker.repeatableQueue(ctx, command)
+	cancel()
+	if !sessionGone(err) {
+		return false
+	}
+	// A later command of the session fails with this error, not the
+	// cancellation's, so a cancelled consumer's settlement is ignored.
+	s.mu.Lock()
+	if s.failed == nil {
+		s.failed = err
+	}
+	s.mu.Unlock()
+	s.cancel()
+	return true
 }
 
 // sessionGone reports whether err says the session, or its queue, no longer
@@ -1252,17 +1269,29 @@ func (b *ClusterBroker) StopConsumer(id string) error {
 	s.assignmentPage = bufferedAssignmentPage{}
 	channel := entry.protocol.Channel
 	s.stopped, s.kept = channel, len(kept)
+	// The channel's settlement session for this queue, if an earlier cancel
+	// left one, takes the kept deliveries, so the channel holds one session
+	// per queue however often it consumes and cancels.
+	var target *clusterSession
+	if len(kept) != 0 {
+		target = b.stoppedSessionLocked(channel, s)
+	}
 	b.mu.Unlock()
 	if err == nil {
 		slices.Sort(kept)
 		command := s.command(clusterqueue.StopConsuming)
-		command.Attempts = kept
+		if target != nil {
+			command.Body = clusterqueue.StopConsumingBody(target.id, target.owner, kept)
+		} else {
+			command.Body = clusterqueue.StopConsumingBody(0, "", kept)
+		}
 		_, err = s.runCommandLocked(ctx, command)
 	}
 	s.mu.Unlock()
 	b.mu.Lock()
 	if err != nil {
-		// The session failed, or the queue is gone: end it as a close would.
+		// The session failed, the queue is gone, or the target expired: end
+		// it as a close would.
 		s.cancel()
 		b.purgeDeliveryLocked(s, channel)
 		b.dropLateSettlesLocked(s)
@@ -1270,8 +1299,24 @@ func (b *ClusterBroker) StopConsumer(id string) error {
 		drainConsumerBodyLeases(entry.protocol.Messages)
 		return s.releaseContext(ctx)
 	}
+	// The stop returned every flight but the kept ones (applyLocked's
+	// generic arm took one off holds; this is the exact count).
+	s.holds.Store(int32(s.kept))
+	if target != nil {
+		for tag, delivery := range b.deliveries {
+			if delivery.Session == s {
+				delivery.Session = target
+				b.deliveries[tag] = delivery
+			}
+		}
+		target.kept += s.kept
+		target.holds.Add(int32(s.kept))
+		s.kept = 0
+		s.holds.Store(0)
+	}
 	if s.kept <= 0 {
-		// The channel holds nothing of this consumer (any more).
+		// The channel holds nothing of this consumer (any more), or its
+		// settlement session took it.
 		b.mu.Unlock()
 		return s.releaseContext(ctx)
 	}
@@ -1280,6 +1325,17 @@ func (b *ClusterBroker) StopConsumer(id string) error {
 	}
 	b.stopped[channel] = append(b.stopped[channel], s)
 	b.mu.Unlock()
+	return nil
+}
+
+// stoppedSessionLocked returns channel's live settlement session for s's
+// queue incarnation, or nil. The caller holds b.mu.
+func (b *ClusterBroker) stoppedSessionLocked(channel *protocol.Channel, s *clusterSession) *clusterSession {
+	for _, t := range b.stopped[channel] {
+		if t.queue == s.queue && t.incarnation == s.incarnation && t.ctx.Err() == nil {
+			return t
+		}
+	}
 	return nil
 }
 

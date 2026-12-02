@@ -104,7 +104,7 @@ func (b *ClusterBroker) materializeClaimedGetBatch(
 	rollback := func(cause error) ([]ClaimedGetMessage, bool, error) {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), clusterRPCDeadline)
 		defer cancel()
-		if rollbackErr := settleClaimedGetBatch(cleanup, session, clusterqueue.RequeueMessage, rollbackAttempts); rollbackErr != nil {
+		if rollbackErr := settleClaimedGetBatch(cleanup, session, clusterqueue.ReturnMessage, rollbackAttempts); rollbackErr != nil {
 			cause = errors.Join(cause, fmt.Errorf("requeue claimed get batch: %w", rollbackErr))
 		}
 		return nil, false, cause

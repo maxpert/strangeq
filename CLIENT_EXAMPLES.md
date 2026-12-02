@@ -1021,8 +1021,9 @@ func consumeFromTopic(bindingKeys []string) {
 - `x-queue-type` selects which arguments a queue accepts and compares on
   redeclare, as in RabbitMQ: a new queue refuses another type's arguments
   with `406` (a classic queue `x-dead-letter-strategy`, a quorum queue
-  `x-max-priority`), an unknown type is `406`, and redeclaring a queue with a
-  different type is `406`. Every type is stored the same way.
+  `x-max-priority`), an unknown type is `406`, `stream` is `406` too until
+  streams are implemented, and redeclaring a queue with a different type is
+  `406`. Every type is stored the same way.
 - The broker accepts the default virtual host `/`.
 - `basic.qos` sets the prefetch of consumers created after it, whatever
   `global` says, as in RabbitMQ 4.3 and later. A nonzero prefetch size closes

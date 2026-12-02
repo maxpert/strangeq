@@ -126,7 +126,7 @@ func (p *replicaPair) step(i int, names []string) {
 		next.Kind = ClaimMessage
 		p.apply("claim", i, next)
 	case op < 17 && len(attempts) > 0:
-		next.Kind = []QueueCommandKind{AckMessage, RequeueMessage, DropMessage}[p.rng.IntN(3)]
+		next.Kind = []QueueCommandKind{AckMessage, RequeueMessage, DropMessage, ReturnMessage}[p.rng.IntN(4)]
 		next.Attempt = attempts[p.rng.IntN(len(attempts))]
 		if next.Kind == DropMessage {
 			next.RejectedAt = 50
@@ -145,7 +145,17 @@ func (p *replicaPair) step(i int, names []string) {
 				kept = append(kept, attempt)
 			}
 		}
-		next.Kind, next.Attempts = StopConsuming, kept
+		// The kept flights fold into a stopped session of the queue when
+		// there is one, as a second cancel on the same channel does.
+		var target SessionID
+		var targetOwner string
+		for _, other := range sessions {
+			if t := q.Sessions[other]; other != id && !t.Consumer {
+				target, targetOwner = other, t.Owner
+				break
+			}
+		}
+		next.Kind, next.Body = StopConsuming, StopConsumingBody(target, targetOwner, kept)
 		p.apply("stop", i, next)
 	default:
 		if p.rng.IntN(8) == 0 {
