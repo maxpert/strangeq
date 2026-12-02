@@ -20,8 +20,9 @@ import (
 // TestLaggingFollowerBacklogCannotWedgeItsJournal covers a follower that lags behind its
 // leaders. It owes them every entry they committed without it. Its journal
 // looked roomy when they admitted those entries, so the backlog lands past its
-// peer-append refusal line in one burst. Past that line it refuses every later
-// append, including the commands that would free its space, and while no leader compacts past it nothing
+// addsBody line in one burst. Past that line it refuses every later append
+// that adds a body, and past its free line every append, including the commands that would free its
+// space, and while no leader compacts past it nothing
 // ever frees it: its alarm never clears. The leaders must compact past a
 // follower that answers but stops appending, so it catches up by snapshot and
 // frees its space once the queues are gone, with every committed message held
@@ -33,9 +34,10 @@ func TestLaggingFollowerBacklogCannotWedgeItsJournal(t *testing.T) {
 	const (
 		shards        = 16
 		followerQuota = int64(1 << 30)
-		// F for a 1 GiB single-stream journal: the quota less the 64 MiB frame
-		// headroom and half the 64 MiB reserve.
-		refusalLine = followerQuota - 64<<20 - 32<<20
+		// The addsBody line for a 1 GiB single-stream journal: the quota less
+		// the 64 MiB frame headroom, the 32 MiB catch-up budget and half the
+		// 64 MiB reserve.
+		refusalLine = followerQuota - 64<<20 - 32<<20 - 32<<20
 		prefill     = int64(450 << 20)
 		backlogGoal = int64(520 << 20)
 		bodySize    = 64 << 10

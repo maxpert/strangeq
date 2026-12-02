@@ -99,7 +99,7 @@ func TestPressureCheckpointCatalogEntriesInSealedExtentSmall(t *testing.T) {
 	env := newPCEnv(t, pcSmallExtent, pcSmallQuota)
 	catalog, _ := env.catalogLike(3)
 	require.NotZero(t, groupEntries(catalog))
-	require.True(t, catalog.QuotaUnderPressure())
+	require.True(t, catalog.groupQuota().underPressure())
 	for range 3 {
 		livenessTick(t, catalog)
 	}
@@ -177,7 +177,7 @@ func TestNoPressureCheckpointWithoutPressure(t *testing.T) {
 	setPressureIntervals(t, 0)
 	env := newPCEnv(t, pcSmallExtent, pcBigQuota)
 	catalog, _ := env.catalogLike(3) // within the 4-extent floor lag, so the floor does not fire
-	require.False(t, catalog.QuotaUnderPressure())
+	require.False(t, catalog.groupQuota().underPressure())
 	base := groupSnapshotIndex(catalog)
 	for range 10 {
 		livenessTick(t, catalog)
@@ -298,7 +298,7 @@ func TestCatalogCheckpointsBelowFloor(t *testing.T) {
 	setPressureIntervals(t, 0)
 	env := newPCEnv(t, pcSmallExtent, pcBigQuota)
 	catalog, _ := env.catalogLike(8) // more than the 4-extent lag past the catalog's entries
-	require.False(t, catalog.QuotaUnderPressure())
+	require.False(t, catalog.groupQuota().underPressure())
 	require.NotZero(t, groupEntries(catalog))
 	livenessTick(t, catalog)
 	require.Zero(t, groupEntries(catalog), "an entry below the floor is checkpointed even when idle")

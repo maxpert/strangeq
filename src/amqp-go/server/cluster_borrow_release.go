@@ -92,7 +92,7 @@ func releaseKey(r clusterqueue.BorrowRelease) borrowReleaseKey {
 // but cursor is guarded by mu.
 //
 // released holds the keys whose Release bit applied: while a key is there only
-// its Clear is retried, because a Release is a space-freeing entry at the
+// its Clear is retried, because a Release is a Free-class entry at the
 // custodian that a stuck Clear would otherwise repeat on every backoff round.
 // Losing leadership drops it, at the cost of one redundant Release per key.
 // inflight holds the keys a running page owns, so a page read after a

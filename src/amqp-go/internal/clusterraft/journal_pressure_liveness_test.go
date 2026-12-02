@@ -73,8 +73,8 @@ func (e *livenessEnv) diagnostics() string {
 		extents = append(extents, fmt.Sprintf("[id %d base %d sealed %d]", extent.id, extent.base, extent.sealedBytes))
 	}
 	owners := make(map[uint64]bool, len(e.store.checkpointOwners))
-	for id, held := range e.store.checkpointOwners {
-		owners[id] = held
+	for id, spans := range e.store.checkpointOwners {
+		owners[id] = len(spans) != 0
 	}
 	pins := make([]string, 0, len(e.store.pins))
 	for owner, set := range e.store.pins {

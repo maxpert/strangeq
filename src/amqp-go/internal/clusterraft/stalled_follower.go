@@ -9,8 +9,8 @@ import (
 
 // stalledFollowerAfter is how long a follower may keep answering heartbeats
 // without appending anything the leader holds for it before the leader
-// compacts past it. A follower past its peer-append refusal line drops every
-// append that carries entries but still answers heartbeats, and the entries
+// compacts past it. A follower past its free line drops every append that
+// carries entries but still answers heartbeats, and the entries
 // that would free its space are among those it drops. A snapshot
 // replaces its state instead. Heartbeats go out every 200 ms, so this is 15
 // unanswered rounds of appends, far past any slow-disk append.

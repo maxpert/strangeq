@@ -523,8 +523,8 @@ func TestSpaceFreeingClassifierRefMoves(t *testing.T) {
 	prefix := refPrefix(1, 60, 3, 1)
 	move, err := EncodeDeadLetterRefMoves(queueName, 1, []DeadLetterRefRecord{{Move: 1, Skip: 21, Prefix: prefix}})
 	require.NoError(t, err)
-	require.False(t, IsSpaceFreeingCommand(move), "kind 25 adds journal bytes, so it is not space freeing")
-	require.True(t, IsBoundedUnderPressure(move))
+	require.False(t, isFree(move), "kind 25 adds journal bytes, so it is not space freeing")
+	require.True(t, isBounded(move))
 	for name, data := range map[string][]byte{
 		"nil":         nil,
 		"garbage":     []byte("not a command at all"),
@@ -535,7 +535,7 @@ func TestSpaceFreeingClassifierRefMoves(t *testing.T) {
 		"bad record":  refFrame(t, queueName, 1, refRecordBytes(0, 21, prefix), nil),
 		"other kind":  mustFrame(t, MoveDeadLetterRefs+1),
 	} {
-		require.False(t, IsBoundedUnderPressure(data), name)
+		require.False(t, isBounded(data), name)
 	}
 	record := PublishRecord{Body: []byte("payload")}
 	publish, err := EncodePublishCommand(queueName, 1, record)
@@ -547,16 +547,16 @@ func TestSpaceFreeingClassifierRefMoves(t *testing.T) {
 	update, err := EncodeDeadLetterUpdates([]DeadLetterUpdate{{ID: 1, Completed: "x"}})
 	require.NoError(t, err)
 	for name, data := range map[string][]byte{"publish": publish, "ack": ack, "copy": copyMove, "update": update} {
-		require.False(t, IsBoundedUnderPressure(data), name)
+		require.False(t, isBounded(data), name)
 	}
 	// The prefix test must stop before any decode.
 	require.Zero(t, testing.AllocsPerRun(100, func() {
-		_ = IsBoundedUnderPressure(copyMove)
-		_ = IsBoundedUnderPressure(publish)
+		_ = isBounded(copyMove)
+		_ = isBounded(publish)
 	}))
 }
 
-func BenchmarkIsBoundedUnderPressureOtherKind(b *testing.B) {
+func BenchmarkJournalClassOtherKind(b *testing.B) {
 	for name, data := range map[string][]byte{
 		"packed publish": func() []byte {
 			text := make([]byte, 100<<10)
@@ -584,7 +584,7 @@ func BenchmarkIsBoundedUnderPressureOtherKind(b *testing.B) {
 		b.Run(name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				if IsBoundedUnderPressure(data) {
+				if isBounded(data) {
 					b.Fatal("not a move")
 				}
 			}
@@ -592,14 +592,14 @@ func BenchmarkIsBoundedUnderPressureOtherKind(b *testing.B) {
 	}
 }
 
-func BenchmarkIsBoundedUnderPressureRefMove(b *testing.B) {
+func BenchmarkJournalClassRefMove(b *testing.B) {
 	wire, err := EncodeDeadLetterRefMoves(queueName, 1, []DeadLetterRefRecord{{Move: 1, Skip: 21, Prefix: refPrefix(1, 500, 3, 1)}})
 	if err != nil {
 		b.Fatal(err)
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		if !IsBoundedUnderPressure(wire) {
+		if !isBounded(wire) {
 			b.Fatal("a move")
 		}
 	}

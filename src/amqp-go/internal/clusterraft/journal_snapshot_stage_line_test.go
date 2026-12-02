@@ -6,26 +6,27 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// A follower past its peer-append refusal line catches up only by snapshot,
-// so it still stages a stream that fits a quarter reserve past that line, and
-// refuses one that doesn't before staging anything.
-func TestSnapshotStagesPastThePeerAppendRefusalLine(t *testing.T) {
+// Staged packs carry message bodies, so a snapshot stream stops at the
+// addsBody line like a publish-bearing append: it stages a stream that fits
+// below that line, and refuses one that doesn't before staging anything, so
+// the band above it stays for dead-letter moves and acks.
+func TestSnapshotStagesUpToTheAddsBodyLine(t *testing.T) {
 	const quota = 128 << 20
 	e := newQuotaXferEnv(t, 4<<20, quota)
 	q := e.node.pinStore().quota
 	filler := journalPinOwner{group: xferGroup + 1, name: journalPinTransferPrefix + "filler"}
-	for !q.peerAppendRefused() {
+	for addsBodyLine(q)-q.usedBytes() > 12<<20 {
 		span, err := e.node.appendBodyRecord(xferGroup+1, make([]byte, 1<<20))
 		require.NoError(t, err)
 		require.NoError(t, e.node.pinStore().registerPins(filler, journalPinSet{spans: []journalRetirementRange{span}}))
 	}
-	stageLine := quota - journalFrameHeadroom(q) - journalQuotaReserve(quota)/4
-	require.Greater(t, stageLine-q.usedBytes(), int64(8<<20), "the quarter reserve past the refusal line is still free")
+	stageLine := quota - journalFrameHeadroom(q) - journalQuotaReserve(quota)/2 - journalQuotaReserve(quota)/2
+	require.Greater(t, stageLine-q.usedBytes(), int64(8<<20), "8 MiB below the addsBody line is still free")
 
 	small := quotaXferStream(4, 512<<10)
 	for offset := 0; offset < len(small); offset += 1 << 20 {
 		next, err := e.chunk(small, offset, 1<<20)
-		require.NoError(t, err, "a stream that fits past the refusal line is staged")
+		require.NoError(t, err, "a stream that fits below the addsBody line is staged")
 		require.EqualValues(t, min(len(small), offset+1<<20), next)
 	}
 	e.follower.store.xfer.mu.Lock()

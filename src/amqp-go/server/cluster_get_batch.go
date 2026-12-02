@@ -63,7 +63,7 @@ func (b *ClusterBroker) getMessagesForGetPageWithIdentity(
 	limit := uint32(min(maxCount, clusterqueue.MaxClaimBatchMessages))
 	bytes := uint32(min(maxBytes, clusterqueue.MaxClaimBatchBytes))
 	key := clusterGetKey{Queue: queue}
-	session, err := b.getSession(ctx, key)
+	session, err := b.getSession(ctx, nil, key)
 	if err != nil {
 		return nil, 0, false, clusterQueueError(queue, err)
 	}
@@ -71,7 +71,7 @@ func (b *ClusterBroker) getMessagesForGetPageWithIdentity(
 	if errors.Is(err, clusterqueue.ErrQueueIncarnation) {
 		// As with basic.get, a delete/redeclare invalidates the cached session.
 		// The failed claim changed nothing, so reopen once on the new queue.
-		session, err = b.getSession(ctx, key)
+		session, err = b.getSession(ctx, nil, key)
 		if err == nil {
 			result, err = b.claimGetBatch(ctx, session, limit, bytes)
 		}

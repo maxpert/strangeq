@@ -56,19 +56,19 @@ func TestPeerPastItsRefusalLineStopsCounting(t *testing.T) {
 func TestExcludedStatusRaisesNoPressure(t *testing.T) {
 	now := time.Now()
 	var table peerPressureTable
-	table.peer(2).record(pressuredStatus(-17*miB, 1), 0, now)
-	require.Zero(t, table.pressuredPeers.Load(), "-17 MiB is past the -16 MiB line of a 64 MiB reserve")
-	table.peer(3).record(pressuredStatus(-15*miB, 1), 0, now)
+	table.peer(2).record(pressuredStatus(-9*miB, 1), 0, now)
+	require.Zero(t, table.pressuredPeers.Load(), "-9 MiB is past the -8 MiB line of a 64 MiB reserve")
+	table.peer(3).record(pressuredStatus(-7*miB, 1), 0, now)
 	require.EqualValues(t, 1, table.pressuredPeers.Load())
 }
 
-// Open takes the refusal line from the node's own quota: a quarter of its
-// reserve below zero room.
+// Open takes the refusal line from the node's own quota: an eighth of its
+// reserve below zero room, where it is past its free line.
 func TestOpenSetsTheRefusalLineFromTheQuota(t *testing.T) {
 	for _, tc := range []struct {
 		quota int64
 		line  int64
-	}{{0, -64 * miB}, {2 << 30, -16 * miB}} {
+	}{{0, -32 * miB}, {2 << 30, -8 * miB}} {
 		c := newQueueCluster(t, 1, 1, tc.quota)
 		node := c.start(0)
 		require.EqualValues(t, tc.line, node.pressure.refusalLine(), "quota %d", tc.quota)

@@ -56,7 +56,10 @@ func TestJournalAlarmBandPlumbed(t *testing.T) {
 	used, set, clear, ok := node.JournalAlarmBand()
 	require.True(t, ok)
 	require.GreaterOrEqual(t, used, int64(0))
-	require.Equal(t, [2]int64{848 << 20, 816 << 20}, [2]int64{set, clear})
+	// Pressure is L - H - 5R/4 - C (1024 - 64 - 80 - 32 MiB); the alarm sets
+	// R/2 below it and clears R below it.
+	pressure := int64(1024-64-80-32) << 20
+	require.Equal(t, [2]int64{pressure - 32<<20, pressure - 64<<20}, [2]int64{set, clear})
 }
 
 func TestJournalAlarmBandUnavailableWithoutJournal(t *testing.T) {

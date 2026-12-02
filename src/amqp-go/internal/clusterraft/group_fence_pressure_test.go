@@ -20,7 +20,7 @@ func TestPublishFenceBoundedUnderPressure(t *testing.T) {
 	group := env.open(31, refPressureMachine{&clusterqueue.Machine{}}, true)
 	q := env.store.quota
 	ceiling := int64(refPressureCeiling1GiB)
-	require.Equal(t, ceiling, boundedCeiling(q))
+	require.Equal(t, ceiling, boundedLine(q))
 
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Minute)
 	defer cancel()

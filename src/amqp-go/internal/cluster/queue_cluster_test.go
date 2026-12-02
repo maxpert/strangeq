@@ -13,16 +13,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maxpert/amqp-go/internal/clusterproposal"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/internal/clusterraft"
 	"github.com/stretchr/testify/require"
 )
 
-// queueMachine is the real queue machine plus the AddsNoBody hook the server's
-// ClusterMachine provides, so quota pressure admission applies.
+// queueMachine is the real queue machine plus the JournalClass hook the
+// server's ClusterMachine provides, so quota pressure admission applies.
 type queueMachine struct{ *clusterqueue.Machine }
 
-func (queueMachine) AddsNoBody(data []byte) bool { return clusterqueue.IsSpaceFreeingCommand(data) }
+func (queueMachine) JournalClass(data []byte) clusterproposal.Class {
+	return clusterqueue.JournalClass(data)
+}
 
 type queueCluster struct {
 	t        *testing.T
@@ -257,6 +260,35 @@ func TestTokenMsgSnapInstalledEndToEnd(t *testing.T) {
 	s.publish(leader, queueBodies(100, 5, 1024))
 	c.waitCaughtUp(1, 0)
 	require.Len(t, captureImage(t, c.machine(1)).crcs, 75)
+}
+
+// A leader whose journal is under quota pressure still serves a lagging voter:
+// the alarm blocks publishers, never replication, as a RabbitMQ quorum
+// follower behind a disk alarm still catches up. A refusal here deadlocks a
+// cluster whose replicas each hold space until another catches them up.
+func TestLeaderUnderQuotaPressureStreamsSnapshotToJoiner(t *testing.T) {
+	c := newQueueCluster(t, 2, 1, 256<<20)
+	c.cfgs[1].JournalQuotaBytes = 0 // the receiver's own room is not under test
+	leader := c.start(0)
+	require.Equal(t, 0, c.leader())
+	s := openQueueSession(t, leader, "full")
+	fillToPressure(t, leader, s.queue)
+	require.NoError(t, leader.group(1).Snapshot(t.Context()))
+
+	follower := c.start(1)
+	require.Eventually(t, func() bool {
+		return follower.Ready() == nil && follower.group(1) != nil && len(groupPlacement(follower.view(), 1).Voters) == 2
+	}, 20*time.Second, 50*time.Millisecond)
+	require.Eventually(t, func() bool {
+		fg, lg := follower.group(1), leader.group(1)
+		return fg.Status().Applied != 0 && fg.Status().Applied == lg.Status().Applied
+	}, 20*time.Second, 50*time.Millisecond, "the joiner never caught up from the pressured leader")
+	require.Positive(t, leader.snapshotsStreamed.Load(), "the joiner must have been served by a streamed snapshot")
+
+	command, err := clusterqueue.EncodePublishCommand(s.queue, 0, clusterqueue.PublishRecord{Body: []byte("still busy")})
+	require.NoError(t, err)
+	_, err = leader.Submit(t.Context(), s.queue, command)
+	require.ErrorIs(t, err, clusterraft.ErrBusy, "the regime under test: publishes stay refused throughout")
 }
 
 // The central property: a backlog past the old caps (128 MiB of bodies

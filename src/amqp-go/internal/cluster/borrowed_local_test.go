@@ -44,7 +44,7 @@ func TestReadBorrowedBodiesLocalServesFollowerWithoutFence(t *testing.T) {
 // The real machine: an item the replica doesn't hold is not found, which a
 // caller must treat as lag, not loss.
 func TestReadBorrowedBodiesLocalServesRealMachine(t *testing.T) {
-	c := newQueueCluster(t, 2, 2, 128<<20)
+	c := newQueueCluster(t, 2, 2, 256<<20)
 	for i := range c.nodes {
 		c.start(i)
 	}
@@ -93,7 +93,7 @@ func TestReadBorrowedBodiesLocalRefusals(t *testing.T) {
 
 // A machine without the capture refuses the read instead of misreading it.
 func TestReadBorrowedBodiesLocalNeverFallsBackToQuery(t *testing.T) {
-	c := newQueueCluster(t, 2, 2, 128<<20)
+	c := newQueueCluster(t, 2, 2, 256<<20)
 	var queries atomic.Int32
 	for i := range c.cfgs {
 		c.cfgs[i].NewMachine = func(uint64) clusterraft.Machine {

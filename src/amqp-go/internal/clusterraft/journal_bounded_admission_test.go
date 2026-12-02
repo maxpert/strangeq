@@ -10,24 +10,42 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maxpert/amqp-go/internal/clusterproposal"
 	"github.com/stretchr/testify/require"
 )
 
 // boundedMachine keeps no state, so a command costs journal bytes only. Data
-// starting with 'a' frees space, data starting with 'r' is bounded, anything
-// else is a body-adding command.
-type boundedMachine struct{ freeCalls, boundedCalls atomic.Int64 }
+// starting with 'a' is Free, data starting with 'r' is Bounded, anything else
+// adds a body.
+type boundedMachine struct{ classCalls atomic.Int64 }
 
 func (*boundedMachine) Apply([]byte) []byte       { return nil }
 func (*boundedMachine) Snapshot() ([]byte, error) { return []byte("s"), nil }
 func (*boundedMachine) Restore([]byte) error      { return nil }
-func (m *boundedMachine) AddsNoBody(data []byte) bool {
-	m.freeCalls.Add(1)
-	return len(data) > 0 && data[0] == 'a'
+func (m *boundedMachine) JournalClass(data []byte) clusterproposal.Class {
+	m.classCalls.Add(1)
+	return letterClass(data)
 }
-func (m *boundedMachine) BoundedUnderPressure(data []byte) bool {
-	m.boundedCalls.Add(1)
-	return len(data) > 0 && data[0] == 'r'
+
+// letterClass classifies the test commands by their first byte.
+func letterClass(data []byte) clusterproposal.Class {
+	switch {
+	case len(data) > 0 && data[0] == 'a':
+		return clusterproposal.Free
+	case len(data) > 0 && data[0] == 'r':
+		return clusterproposal.Bounded
+	}
+	return clusterproposal.AddsBody
+}
+
+// followerAdmits reports whether the follower gate would admit an n-byte
+// append of the given kind now, and gives the charge back if it did.
+func followerAdmits(q *journalSegmentQuota, n int64, addsBody bool) bool {
+	if !q.reservePeerAppend(n, func() bool { return addsBody }) {
+		return false
+	}
+	q.releaseInbound(n)
+	return true
 }
 
 func boundedCommand(kind byte, size int) []byte {
@@ -89,54 +107,70 @@ func reachPressure(t *testing.T, q *journalSegmentQuota) {
 	require.True(t, q.underPressure())
 }
 
-// reachCeilingRoom raises used to room bytes below the bounded ceiling, so a
-// fill reaches C before pressure maintenance can reclaim what it wrote.
+// reachCeilingRoom raises used to room bytes below the bounded line, so a
+// fill reaches it before pressure maintenance can reclaim what it wrote.
 func reachCeilingRoom(t *testing.T, q *journalSegmentQuota, room int64) {
 	t.Helper()
 	reachPressure(t, q)
-	require.NoError(t, q.reserve(boundedCeiling(q)-room-q.usedBytes()))
+	require.NoError(t, q.reserve(boundedLine(q)-room-q.usedBytes()))
 }
 
 func TestBoundedCeilingThresholds(t *testing.T) {
 	const mib = int64(1 << 20)
+	// p pressure, a addsBody, b bounded, f free.
 	table := []struct {
-		limit, streams, h, r, p, c, f int64
+		limit, streams, h, r, p, a, b, f int64
 	}{
-		{1024 * mib, 1, 64 * mib, 64 * mib, 880 * mib, 912 * mib, 928 * mib},
-		{1024 * mib, 2, 128 * mib, 64 * mib, 816 * mib, 848 * mib, 864 * mib},
-		{8192 * mib, 1, 64 * mib, 256 * mib, 7808 * mib, 7936 * mib, 8000 * mib},
-		{8192 * mib, 2, 128 * mib, 256 * mib, 7744 * mib, 7872 * mib, 7936 * mib},
-		{128 * mib, 1, 16 * mib, 64 * mib, 32 * mib, 64 * mib, 80 * mib},
+		// Every line sits the catch-up budget C = R/2 below L - H - its fraction of R.
+		{1024 * mib, 1, 64 * mib, 64 * mib, 848 * mib, 896 * mib, 912 * mib, 920 * mib},
+		{1024 * mib, 2, 128 * mib, 64 * mib, 784 * mib, 832 * mib, 848 * mib, 856 * mib},
+		{8192 * mib, 1, 64 * mib, 256 * mib, 7680 * mib, 7872 * mib, 7936 * mib, 7968 * mib},
+		{8192 * mib, 2, 128 * mib, 256 * mib, 7616 * mib, 7808 * mib, 7872 * mib, 7904 * mib},
+		{256 * mib, 1, 32 * mib, 64 * mib, 112 * mib, 160 * mib, 176 * mib, 184 * mib},
+		{128 * mib, 1, 16 * mib, 64 * mib, 0, 48 * mib, 64 * mib, 72 * mib},
 	}
 	for _, row := range table {
 		q := &journalSegmentQuota{limit: row.limit, streams: row.streams}
 		require.Equal(t, row.h, journalFrameHeadroom(q))
 		require.Equal(t, row.r, journalQuotaReserve(row.limit))
-		require.Equal(t, row.c, boundedCeiling(q), "limit %d streams %d", row.limit, row.streams)
+		require.Equal(t, row.a, addsBodyLine(q), "limit %d streams %d", row.limit, row.streams)
+		require.Equal(t, row.b, boundedLine(q), "limit %d streams %d", row.limit, row.streams)
+		require.Equal(t, row.f, freeLine(q), "limit %d streams %d", row.limit, row.streams)
 		q.used = row.p - 1
 		require.False(t, q.underPressure())
 		q.used = row.p
 		require.True(t, q.underPressure(), "pressure starts at P")
+		q.used = row.a - 1
+		require.True(t, followerAdmits(q, 1, true))
+		q.used = row.a
+		require.False(t, followerAdmits(q, 1, true), "followers refuse body-adding appends past the addsBody line")
+		require.True(t, followerAdmits(q, 1, false), "and admit the rest")
 		q.used = row.f - 1
-		require.False(t, q.peerAppendRefused())
+		require.True(t, followerAdmits(q, 1, false))
 		q.used = row.f
-		require.True(t, q.peerAppendRefused(), "followers refuse at F")
+		require.False(t, followerAdmits(q, 1, false), "followers refuse every append past the free line")
 	}
 	for limit := int64(128 * mib); limit <= 8192*mib; limit *= 2 {
 		for streams := int64(1); streams <= 2; streams++ {
 			q := &journalSegmentQuota{limit: limit, streams: streams}
 			p := limit - journalFrameHeadroom(q) - journalPressureReserve(limit)
-			f := limit - journalFrameHeadroom(q) - journalQuotaReserve(limit)/2
-			c := boundedCeiling(q)
-			require.Less(t, p, c, "limit %d streams %d", limit, streams)
-			require.Less(t, c, f, "limit %d streams %d", limit, streams)
+			require.Less(t, p, addsBodyLine(q), "limit %d streams %d", limit, streams)
+			require.Less(t, addsBodyLine(q), boundedLine(q), "limit %d streams %d", limit, streams)
+			require.Less(t, boundedLine(q), freeLine(q), "limit %d streams %d", limit, streams)
+			require.Less(t, freeLine(q), limit-journalFrameHeadroom(q), "limit %d streams %d", limit, streams)
 		}
+	}
+	// An aborted catch-up stream's debt is paid back by a forced seal, which
+	// frees at least extentBytes/16: C must stay above it at every quota a
+	// node can be configured with (1 GiB to 8 GiB).
+	for limit := int64(1 << 30); limit <= 8<<30; limit *= 2 {
+		require.Greater(t, journalCatchupBudget(limit), int64(journalServingExtentBytes/16), "limit %d", limit)
 	}
 }
 
 func TestReserveBoundedArithmetic(t *testing.T) {
 	q := &journalSegmentQuota{limit: 128 << 20, streams: 1}
-	c := boundedCeiling(q)
+	c := boundedLine(q)
 	q.used = c - 100
 	require.True(t, q.reserveBounded(60))
 	require.Equal(t, int64(60), q.boundedBytes())
@@ -159,7 +193,7 @@ func journalEnd(group *Group) int64 {
 }
 
 func TestBoundedCommandsStopAtCeiling(t *testing.T) {
-	t.Run("128MiB", func(t *testing.T) { testBoundedCommandsStopAtCeiling(t, 128*mib, 4<<20) })
+	t.Run("256MiB", func(t *testing.T) { testBoundedCommandsStopAtCeiling(t, 256*mib, 4<<20) })
 	t.Run("1GiB serving extents", func(t *testing.T) {
 		if testing.Short() {
 			t.Skip("fills 16 MiB of a 1 GiB journal")
@@ -175,7 +209,7 @@ func testBoundedCommandsStopAtCeiling(t *testing.T, limit, extent int64) {
 	reachCeilingRoom(t, q, 16*mib)
 	var rec boundedRecorder
 	q.boundedTrace = rec.record
-	ceiling := boundedCeiling(q)
+	ceiling := boundedLine(q)
 	startUsed, startEnd := q.usedBytes(), journalEnd(group)
 
 	const size = 64 << 10
@@ -237,7 +271,7 @@ func TestBoundedChargesReleasedExactlyOnce(t *testing.T) {
 	defer cancel()
 
 	t.Run("async writer", func(t *testing.T) {
-		group, q, _ := openBoundedGroup(t, 128*mib, 4<<20, 0, true)
+		group, q, _ := openBoundedGroup(t, 256*mib, 4<<20, 0, true)
 		reachPressure(t, q)
 		for range 20 {
 			_, err := group.Propose(ctx, boundedCommand('r', 8<<10))
@@ -247,7 +281,7 @@ func TestBoundedChargesReleasedExactlyOnce(t *testing.T) {
 	})
 
 	t.Run("inline persist", func(t *testing.T) {
-		group, q, _ := openBoundedGroup(t, 128*mib, 4<<20, 0, true)
+		group, q, _ := openBoundedGroup(t, 256*mib, 4<<20, 0, true)
 		reachPressure(t, q)
 		for range 5 {
 			command := boundedCommand('r', 8<<10)
@@ -266,7 +300,7 @@ func TestBoundedChargesReleasedExactlyOnce(t *testing.T) {
 	})
 
 	t.Run("submit refused", func(t *testing.T) {
-		group, q, _ := openBoundedGroup(t, 128*mib, 4<<20, 0, false)
+		group, q, _ := openBoundedGroup(t, 256*mib, 4<<20, 0, false)
 		reachPressure(t, q)
 		_, err := group.Propose(ctx, boundedCommand('r', 8<<10))
 		require.ErrorIs(t, err, ErrNotLeader)
@@ -275,7 +309,7 @@ func TestBoundedChargesReleasedExactlyOnce(t *testing.T) {
 	})
 
 	t.Run("too large", func(t *testing.T) {
-		group, q, _ := openBoundedGroup(t, 128*mib, 4<<20, raftAppendMessageBytes/4, true)
+		group, q, _ := openBoundedGroup(t, 256*mib, 4<<20, raftAppendMessageBytes/4, true)
 		reachPressure(t, q)
 		_, err := group.Propose(ctx, boundedCommand('r', raftAppendMessageBytes/4+1))
 		require.ErrorIs(t, err, ErrTooLarge)
@@ -283,7 +317,7 @@ func TestBoundedChargesReleasedExactlyOnce(t *testing.T) {
 	})
 
 	t.Run("stop with queued and in-flight charges", func(t *testing.T) {
-		group, q, _ := openBoundedGroup(t, 128*mib, 4<<20, 0, true)
+		group, q, _ := openBoundedGroup(t, 256*mib, 4<<20, 0, true)
 		reachPressure(t, q)
 		require.True(t, q.reserveBounded(1000))
 		require.True(t, q.reserveBounded(2000))
@@ -307,11 +341,11 @@ func TestBoundedChargesReleasedExactlyOnce(t *testing.T) {
 func TestBoundedConcurrentProposersRespectCeiling(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
 	defer cancel()
-	group, q, _ := openBoundedGroup(t, 128*mib, 4<<20, 0, true)
+	group, q, _ := openBoundedGroup(t, 256*mib, 4<<20, 0, true)
 	reachCeilingRoom(t, q, 16*mib)
 	var rec boundedRecorder
 	q.boundedTrace = rec.record
-	ceiling := boundedCeiling(q)
+	ceiling := boundedLine(q)
 	startUsed, startEnd := q.usedBytes(), journalEnd(group)
 
 	var wg sync.WaitGroup
@@ -354,7 +388,7 @@ func TestBoundedConcurrentProposersRespectCeiling(t *testing.T) {
 func TestBoundedNotChargedWithoutPressure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
-	group, q, machine := openBoundedGroup(t, 128*mib, 4<<20, 0, true)
+	group, q, machine := openBoundedGroup(t, 256*mib, 4<<20, 0, true)
 	var rec boundedRecorder
 	q.boundedTrace = rec.record
 	for _, kind := range []byte{'r', 'p', 'a'} {
@@ -362,8 +396,7 @@ func TestBoundedNotChargedWithoutPressure(t *testing.T) {
 		require.NoError(t, err)
 	}
 	require.False(t, q.underPressure())
-	require.Zero(t, machine.freeCalls.Load(), "the classifier runs only under pressure")
-	require.Zero(t, machine.boundedCalls.Load())
+	require.Zero(t, machine.classCalls.Load(), "the classifier runs only under pressure")
 	require.Zero(t, q.boundedBytes())
 	for _, e := range rec.snapshot() {
 		require.Equal(t, byte('f'), e.kind, "only in-flight charges are released")
@@ -372,22 +405,21 @@ func TestBoundedNotChargedWithoutPressure(t *testing.T) {
 }
 
 func TestAdmitUnderPressureBoundedPaths(t *testing.T) {
-	group, q, _ := openBoundedGroup(t, 128*mib, 4<<20, 0, true)
+	group, q, _ := openBoundedGroup(t, 256*mib, 4<<20, 0, true)
 	reachPressure(t, q)
-	free := func(data []byte) bool { return data[0] == 'a' }
-	bounded := func(data []byte) bool { return data[0] == 'r' }
-
-	charge, err := group.admitUnderPressure(boundedCommand('a', 100), free, bounded)
+	charge, err := group.admitUnderPressure(boundedCommand('a', 100), letterClass)
 	require.NoError(t, err)
-	require.Zero(t, charge, "space-freeing commands are never charged")
-	charge, err = group.admitUnderPressure(boundedCommand('r', 100), free, bounded)
+	require.EqualValues(t, 100+16+boundedEntryOverhead, charge, "Free commands are charged against the free line")
+	require.Equal(t, charge, q.boundedBytes())
+	q.releaseBounded(charge)
+	charge, err = group.admitUnderPressure(boundedCommand('r', 100), letterClass)
 	require.NoError(t, err)
 	require.EqualValues(t, 100+16+boundedEntryOverhead, charge)
 	require.Equal(t, charge, q.boundedBytes())
 	q.releaseBounded(charge)
-	_, err = group.admitUnderPressure(boundedCommand('r', 100), free, nil)
-	require.ErrorIs(t, err, ErrQuotaPressure, "no bounded classifier means refused")
-	_, err = group.admitUnderPressure(boundedCommand('p', 100), free, bounded)
+	_, err = group.admitUnderPressure(boundedCommand('r', 100), nil)
+	require.ErrorIs(t, err, ErrQuotaPressure, "no classifier means AddsBody, refused")
+	_, err = group.admitUnderPressure(boundedCommand('p', 100), letterClass)
 	require.ErrorIs(t, err, ErrQuotaPressure)
 	require.Zero(t, q.boundedBytes())
 }

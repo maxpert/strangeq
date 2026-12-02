@@ -9,6 +9,7 @@ import (
 	"github.com/maxpert/amqp-go/internal/cluster"
 	"github.com/maxpert/amqp-go/internal/clusterproposal"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
+	"github.com/maxpert/amqp-go/internal/clusterraft"
 )
 
 // orderedFate is what a leader does to one command proposed in order.
@@ -19,6 +20,7 @@ const (
 	fateLoseReply                    // commits, the reply is lost
 	fateDrop                         // never commits, the reply is lost
 	fateHang                         // commits, the reply never comes
+	fateBusy                         // refused before the log: never commits, the reply is a quota refusal
 )
 
 // windowRuntime is a runtime over the real queue machine that accepts commands in order, applies them as it accepts them and
@@ -130,7 +132,7 @@ func (r *windowRuntime) SubmitOrdered(ctx context.Context, queue string, request
 	r.commands = append(r.commands, command)
 	r.proposed = append(r.proposed, command)
 	var data []byte
-	if fate != fateDrop {
+	if fate != fateDrop && fate != fateBusy {
 		data, err = r.state.Submit(ctx, queue, request)
 	}
 	r.mu.Unlock()
@@ -143,6 +145,9 @@ func (r *windowRuntime) SubmitOrdered(ctx context.Context, queue string, request
 		time.Sleep(r.latency)
 		if fate == fateHang {
 			<-ctx.Done()
+		}
+		if fate == fateBusy {
+			return nil, clusterraft.ErrQuotaPressure
 		}
 		if fate != fateApply {
 			return nil, cluster.ErrUncertain

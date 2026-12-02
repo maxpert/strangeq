@@ -64,7 +64,7 @@ type journalSegmentStorage struct {
 
 	mu                   sync.RWMutex
 	manifest             journalSegmentManifest
-	checkpointOwners     map[uint64]bool
+	checkpointOwners     journalCheckpointOwnerSpans
 	end                  int64
 	durableEnd           int64 // Physically fenced prefix; used for recovery authority.
 	completedEnd         int64 // Complete checked frames available for process reads.

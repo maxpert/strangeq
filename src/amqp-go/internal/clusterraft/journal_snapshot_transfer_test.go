@@ -1024,26 +1024,35 @@ func TestSnapshotInstallLargerThanQuotaRoomIsBusy(t *testing.T) {
 	e.requireClean(t)
 }
 
-func TestSnapshotInstallBusyWhenQuotaFillsMidStream(t *testing.T) {
-	const quota = 128 << 20
+// A stream is reserved whole when it starts, so what other groups are
+// admitted while it stages can't take its room: they are refused first, and
+// the stream completes without passing the line it was admitted under.
+func TestSnapshotStreamKeepsItsRoomWhileOthersFill(t *testing.T) {
+	const quota = 256 << 20
 	e := newQuotaXferEnv(t, 4<<20, quota)
 	stream := quotaXferStream(40, 512<<10)
 	next, err := e.chunk(stream, 0, 1<<20)
 	require.NoError(t, err)
 	require.EqualValues(t, 1<<20, next)
 
-	// Fill to just below the peer-append margin so the next staged pack
-	// would be refused by the segment quota itself.
+	// Another group's Free commands are admitted and written until their
+	// line refuses them.
 	q := e.node.pinStore().quota
-	for q.usedBytes() < quota-journalFrameHeadroom(q)-3<<20 {
-		span, err := e.node.appendBodyRecord(xferGroup+1, make([]byte, 3<<20))
+	filler := journalPinOwner{group: xferGroup + 1, name: journalPinTransferPrefix + "filler"}
+	for q.reserveClass(clusterproposal.Free, 1<<20) {
+		span, err := e.node.appendBodyRecord(xferGroup+1, make([]byte, 1<<20-boundedEntryOverhead))
 		require.NoError(t, err)
-		require.NoError(t, e.node.pinStore().registerPins(journalPinOwner{group: xferGroup + 1, name: journalPinTransferPrefix + "filler"},
-			journalPinSet{spans: []journalRetirementRange{span}}))
+		require.NoError(t, e.node.pinStore().registerPins(filler, journalPinSet{spans: []journalRetirementRange{span}}))
+		q.releaseBounded(1 << 20)
 	}
-	for offset := int(next); offset < len(stream) && err == nil; offset += 1 << 20 {
+	for offset := int(next); offset < len(stream); offset += 1 << 20 {
 		_, err = e.chunk(stream, offset, 1<<20)
+		require.NoError(t, err, "the stream's room was reserved when it started")
 	}
-	require.ErrorIs(t, err, ErrBusy)
-	e.requireClean(t)
+	e.follower.store.xfer.mu.Lock()
+	require.True(t, e.follower.store.xfer.staging.complete, "the whole stream is staged")
+	e.follower.store.dropStaging(e.follower.store.xfer.staging)
+	e.follower.store.xfer.mu.Unlock()
+	require.LessOrEqual(t, q.usedBytes(), freeLine(q), "nothing passed the free line")
+	require.Zero(t, q.boundedBytes(), "the stream's reservation is spent or given back")
 }

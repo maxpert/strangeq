@@ -30,6 +30,10 @@ type journalSegmentQuota struct {
 	// released the same way. It counts against local admissions. Leaders
 	// already debited their appends from this node's reported room.
 	inbound int64
+	// catchupReserved is what admitted catch-up snapshot streams may still
+	// stage, and catchupDebt what they staged and reclaim has not yet given
+	// back. Together they stay within journalCatchupBudget.
+	catchupReserved, catchupDebt int64
 	// boundedTrace is a test seam. It sees each decision with the state it
 	// was made on: 'g' grant, 'x' refusal, 'f' release.
 	boundedTrace func(kind byte, used, bounded, n int64)
@@ -181,6 +185,7 @@ func (q *journalSegmentQuota) reserveWithHeadroom(size, headroom int64) error {
 }
 
 // Release only when no file was created, or deletion or truncation is durable.
+// What reclaim gives back repays the catch-up debt first.
 func (q *journalSegmentQuota) release(size int64) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -188,4 +193,5 @@ func (q *journalSegmentQuota) release(size int64) {
 		panic("invalid retained journal byte release")
 	}
 	q.used -= size
+	q.catchupDebt -= min(q.catchupDebt, size)
 }

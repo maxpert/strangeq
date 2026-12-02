@@ -61,17 +61,28 @@ type stagedJournalSegmentCheckpoint struct {
 	store    *journalSegmentStorage
 	previous journalSegmentCheckpointRef
 	ref      journalSegmentCheckpointRef
-	owners   map[uint64]bool
+	owners   journalCheckpointOwnerSpans
 }
+
+// journalCheckpointOwnerSpans maps each extent holding a retained entry of a
+// checkpoint, its owner, to the journal ranges of those entries. Replay
+// reads only them, so the rest of an owner extent can be punched.
+type journalCheckpointOwnerSpans map[uint64][]journalReadRange
 
 // The checkpoint decoder and encoder validate each reference against its
 // covering extent. The replay tail only introduces offsets from newer frames.
-func journalCheckpointOwners(covered []journalSegmentExtent, groups map[uint64]*journalGroupState) map[uint64]bool {
-	owners := make(map[uint64]bool)
+func journalCheckpointOwners(covered []journalSegmentExtent, groups map[uint64]*journalGroupState) journalCheckpointOwnerSpans {
+	owners := make(journalCheckpointOwnerSpans)
 	for _, group := range groups {
 		for _, entry := range group.entries {
 			at := sort.Search(len(covered), func(i int) bool { return covered[i].base > entry.offset }) - 1
-			owners[covered[at].id] = true
+			id, end := covered[at].id, entry.offset+int64(entry.size)
+			spans := owners[id]
+			if last := len(spans) - 1; last >= 0 && spans[last].end == entry.offset {
+				spans[last].end = end
+				continue
+			}
+			owners[id] = append(spans, journalReadRange{start: entry.offset, end: end})
 		}
 	}
 	return owners

@@ -16,11 +16,37 @@ import (
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
+// fillToPressure publishes 512 KiB bodies through n until the journal quota
+// refuses one. Other busy refusals (a stalled writer, queue depth) end
+// nothing: they are transient, and the caller needs the quota's pressure.
+func fillToPressure(t *testing.T, n *Node, queue string) {
+	t.Helper()
+	command, err := clusterqueue.EncodePublishCommand(queue, 0, clusterqueue.PublishRecord{Body: bytes.Repeat([]byte{0xAB}, 512<<10)})
+	require.NoError(t, err)
+	for published, busy := 0, 0; ; {
+		require.Less(t, published, 400, "the quota never reached pressure")
+		require.Less(t, busy, 1000, "publishes stayed busy without quota pressure")
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		_, err := n.Submit(ctx, queue, command)
+		cancel()
+		switch {
+		case errors.Is(err, clusterraft.ErrQuotaPressure):
+			return
+		case errors.Is(err, clusterraft.ErrBusy):
+			busy++
+			time.Sleep(10 * time.Millisecond)
+		default:
+			require.NoError(t, err)
+			published++
+		}
+	}
+}
+
 // A refused publish must reach the caller as clusterraft.ErrBusy, wrapped in
 // ErrUnavailable so retryRoute keeps probing, because the server parks a busy
 // publish and nacks an unavailable one.
 func TestQuotaPressureParksPublishesAndStillCommitsAcks(t *testing.T) {
-	c := newQueueCluster(t, 2, 2, 128<<20)
+	c := newQueueCluster(t, 2, 2, 256<<20)
 	for i := range c.nodes {
 		c.start(i)
 	}
@@ -32,12 +58,7 @@ func TestQuotaPressureParksPublishesAndStillCommitsAcks(t *testing.T) {
 	claimed := submitCommand(t, leader, claim)
 	require.Equal(t, []byte("stuck"), claimed.Result.Delivery.Body)
 
-	filler := bytes.Repeat([]byte{0xAB}, 512<<10)
-	group := leader.group(1)
-	for published := 0; !group.QuotaUnderPressure(); published++ {
-		require.Less(t, published, 400, "the quota never reached pressure")
-		s.publishOne(leader, filler)
-	}
+	fillToPressure(t, leader, s.queue)
 
 	publish, err := clusterqueue.EncodePublishCommand(s.queue, 0, clusterqueue.PublishRecord{Body: []byte("blocked")})
 	require.NoError(t, err)
@@ -113,7 +134,7 @@ func TestPrepareSnapshotTokensLeavesOtherMessagesAlone(t *testing.T) {
 }
 
 func TestExecuteProposalClassifiesRefusalsBeforeTheLog(t *testing.T) {
-	c := newQueueCluster(t, 2, 2, 128<<20)
+	c := newQueueCluster(t, 2, 2, 256<<20)
 	for i := range c.nodes {
 		c.start(i)
 	}

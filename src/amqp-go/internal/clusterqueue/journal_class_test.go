@@ -6,10 +6,11 @@ import (
 	"testing"
 
 	"github.com/maxpert/amqp-go/internal/clusterpayload"
+	"github.com/maxpert/amqp-go/internal/clusterproposal"
 	"github.com/stretchr/testify/require"
 )
 
-func TestSpaceFreeingClassifier(t *testing.T) {
+func TestJournalClassifier(t *testing.T) {
 	body := []byte("payload")
 	record := PublishRecord{Body: body}
 	plan := []DeadLetterUpdate{{ID: 1, Completed: "dlx"}}
@@ -40,12 +41,12 @@ func TestSpaceFreeingClassifier(t *testing.T) {
 	for kind, command := range kinds {
 		data, err := EncodeCommand(command)
 		require.NoError(t, err, "kind %d", kind)
-		require.True(t, IsSpaceFreeingCommand(data), "kind %d frees space", kind)
-		require.False(t, IsBoundedUnderPressure(data), "kind %d is not bounded by prefix", kind)
+		require.True(t, isFree(data), "kind %d frees space", kind)
+		require.False(t, isBounded(data), "kind %d is not bounded by prefix", kind)
 		freeing[kind] = true
 	}
-	require.True(t, IsSpaceFreeingCommand(clearRelease), "kind 27 only shrinks the outbox")
-	require.False(t, IsBoundedUnderPressure(clearRelease))
+	require.True(t, isFree(clearRelease), "kind 27 only shrinks the outbox")
+	require.False(t, isBounded(clearRelease))
 	freeing[ClearBorrowReleases] = true
 
 	publish, err := EncodePublishCommand(queueName, 1, record)
@@ -77,14 +78,14 @@ func TestSpaceFreeingClassifier(t *testing.T) {
 		decoded, err := DecodeCommand(data)
 		require.NoError(t, err)
 		require.Equal(t, kind, decoded.Kind)
-		require.False(t, IsSpaceFreeingCommand(data), "kind %d adds a body or frees nothing", kind)
-		require.Equal(t, kind == MoveDeadLetterRefs || kind == PublishBorrowedDeadLetters || kind == FencePublishes, IsBoundedUnderPressure(data),
+		require.False(t, isFree(data), "kind %d adds a body or frees nothing", kind)
+		require.Equal(t, kind == MoveDeadLetterRefs || kind == PublishBorrowedDeadLetters || kind == FencePublishes, isBounded(data),
 			"only kinds 25, 26 and 28 are admitted by bound")
 		freeing[kind] = false
 	}
 	for _, data := range [][]byte{taggedPublish, taggedBatch} {
-		require.False(t, IsSpaceFreeingCommand(data), "a tagged publish still adds a body")
-		require.False(t, IsBoundedUnderPressure(data), "a tagged publish is refused under pressure, not bounded")
+		require.False(t, isFree(data), "a tagged publish still adds a body")
+		require.False(t, isBounded(data), "a tagged publish is refused under pressure, not bounded")
 	}
 	for kind := DeclareQueue; kind <= FencePublishes; kind++ {
 		if kind == retiredSetAssignmentCredit || kind == io8UpgradeKind {
@@ -97,13 +98,13 @@ func TestSpaceFreeingClassifier(t *testing.T) {
 
 	owned, err := EncodeOwnedPublishCommand(queueName, 1, record)
 	require.NoError(t, err)
-	require.False(t, IsSpaceFreeingCommand(owned.Command()))
+	require.False(t, isFree(owned.Command()))
 	ownedBatch, err := EncodeOwnedPublishBatchRecords(queueName, 1, []PublishRecord{record, record})
 	require.NoError(t, err)
-	require.False(t, IsSpaceFreeingCommand(ownedBatch.Command()))
+	require.False(t, isFree(ownedBatch.Command()))
 }
 
-func TestSpaceFreeingClassifierRefusesPackedPublishes(t *testing.T) {
+func TestJournalClassifierRefusesPackedPublishes(t *testing.T) {
 	text := bytes.Repeat([]byte("ABCD"), 16<<10)
 	header := make([]byte, 21)
 	header[0] = clusterpayload.PackedEnvelope
@@ -119,28 +120,28 @@ func TestSpaceFreeingClassifierRefusesPackedPublishes(t *testing.T) {
 	command, err := DecodeCommand(single)
 	require.NoError(t, err)
 	require.Equal(t, PublishMessage, command.Kind)
-	require.False(t, IsSpaceFreeingCommand(single))
+	require.False(t, isFree(single))
 
 	batch, err := EncodePublishBatchRecords(queueName, 1, []PublishRecord{packed, raw})
 	require.NoError(t, err)
 	require.True(t, IsPackedPublish(batch))
-	require.False(t, IsSpaceFreeingCommand(batch))
+	require.False(t, isFree(batch))
 
 	ownedPacked, err := EncodeOwnedPublishCommand(queueName, 1, packed)
 	require.NoError(t, err)
-	require.False(t, IsSpaceFreeingCommand(ownedPacked.Command()))
+	require.False(t, isFree(ownedPacked.Command()))
 
 	deadLetter, err := EncodeDeadLetterPublish(queueName, 1, 0, packed)
 	require.NoError(t, err)
 	require.True(t, IsPackedPublish(deadLetter))
-	require.False(t, IsSpaceFreeingCommand(deadLetter))
+	require.False(t, isFree(deadLetter))
 	deadLetterBatch, err := EncodeDeadLetterPublishBatch(queueName, 1, []DeadLetterPublishRecord{{Move: 1, Record: packed}, {Move: 2, Record: raw}})
 	require.NoError(t, err)
 	require.True(t, IsPackedPublish(deadLetterBatch))
-	require.False(t, IsSpaceFreeingCommand(deadLetterBatch))
+	require.False(t, isFree(deadLetterBatch))
 }
 
-func TestSpaceFreeingClassifierUndecodableInput(t *testing.T) {
+func TestJournalClassifierUndecodableInput(t *testing.T) {
 	ack, err := EncodeCommand(QueueCommand{Kind: AckMessage, Queue: queueName, Incarnation: 1, Session: 1, Sequence: 1, Owner: "o", Attempt: 1})
 	require.NoError(t, err)
 	for name, data := range map[string][]byte{
@@ -152,7 +153,7 @@ func TestSpaceFreeingClassifierUndecodableInput(t *testing.T) {
 		"kind zero": mustFrame(t, 0),
 		"too large": make([]byte, maxCommandBytes+1),
 	} {
-		require.False(t, IsSpaceFreeingCommand(data), name)
+		require.False(t, isFree(data), name)
 	}
 }
 
@@ -162,7 +163,7 @@ func mustFrame(t *testing.T, kind QueueCommandKind) []byte {
 	return metaFrame(byte(kind), 0, []byte{0x80}, nil)
 }
 
-func TestSpaceFreeingClassifierAuthorizeOnlyRounds(t *testing.T) {
+func TestJournalClassifierAuthorizeOnlyRounds(t *testing.T) {
 	encode := func(updates ...DeadLetterUpdate) []byte {
 		data, err := EncodeDeadLetterUpdates(updates)
 		require.NoError(t, err)
@@ -198,8 +199,8 @@ func TestSpaceFreeingClassifierAuthorizeOnlyRounds(t *testing.T) {
 		"lend+plan":            {encode(lend, plan), false},
 		"authorize+release":    {encode(auth, release), false},
 	} {
-		require.Equal(t, tc.bounded, IsBoundedUnderPressure(tc.data), name)
-		require.Equal(t, !tc.bounded, IsSpaceFreeingCommand(tc.data), name)
+		require.Equal(t, tc.bounded, isBounded(tc.data), name)
+		require.Equal(t, !tc.bounded, isFree(tc.data), name)
 	}
 
 	good := encode(auth)
@@ -208,8 +209,8 @@ func TestSpaceFreeingClassifierAuthorizeOnlyRounds(t *testing.T) {
 		"garbage":    []byte("not a command at all"),
 		"no updates": mustFrame(t, UpdateDeadLetterBatch),
 	} {
-		require.False(t, IsBoundedUnderPressure(data), name)
-		require.False(t, IsSpaceFreeingCommand(data), name)
+		require.False(t, isBounded(data), name)
+		require.False(t, isFree(data), name)
 	}
 }
 
@@ -233,12 +234,12 @@ func TestFenceOnlyRejectsMixedUpdatesEvenWhenUndecodable(t *testing.T) {
 	}
 }
 
-func TestSpaceFreeingClassifierBorrowedPublish(t *testing.T) {
+func TestJournalClassifierBorrowedPublish(t *testing.T) {
 	env := borrowedEnvelope(t, queueName, 1, 100, 20)
 	good, err := EncodeBorrowedDeadLetters(queueName, 1, [][]byte{env})
 	require.NoError(t, err)
-	require.True(t, IsBoundedUnderPressure(good), "kind 26 adds journal bytes and frees none")
-	require.False(t, IsSpaceFreeingCommand(good))
+	require.True(t, isBounded(good), "kind 26 adds journal bytes and frees none")
+	require.False(t, isFree(good))
 
 	record := append(binary.BigEndian.AppendUint32(nil, uint32(len(env))), env...)
 	frame := func(command QueueCommand, body []byte) []byte {
@@ -261,17 +262,17 @@ func TestSpaceFreeingClassifierBorrowedPublish(t *testing.T) {
 		"wrong tag":        append([]byte{assignmentRequestTag}, good[1:]...),
 		"garbage meta":     metaFrame(byte(PublishBorrowedDeadLetters), 0, []byte{0xc1}, record),
 	} {
-		require.False(t, IsBoundedUnderPressure(data), name)
-		require.False(t, IsSpaceFreeingCommand(data), "%s: a body-adding kind must never look space freeing", name)
+		require.False(t, isBounded(data), name)
+		require.False(t, isFree(data), "%s: a body-adding kind must never look space freeing", name)
 	}
 }
 
-func TestSpaceFreeingClassifierFencePublishes(t *testing.T) {
+func TestJournalClassifierFencePublishes(t *testing.T) {
 	tag := PublishTag{ID: EnqueuerID{1, 2}, Seq: 1, T: 5, N: 1}
 	good, err := EncodeFencePublishes(queueName, tag)
 	require.NoError(t, err)
-	require.True(t, IsBoundedUnderPressure(good), "kind 28 adds journal bytes and frees none")
-	require.False(t, IsSpaceFreeingCommand(good))
+	require.True(t, isBounded(good), "kind 28 adds journal bytes and frees none")
+	require.False(t, isFree(good))
 	for name, data := range map[string][]byte{
 		"nil":          nil,
 		"truncated":    good[:len(good)-2],
@@ -281,7 +282,56 @@ func TestSpaceFreeingClassifierFencePublishes(t *testing.T) {
 		"with a body":  mustCommandFrameBody(t, QueueCommand{Kind: FencePublishes, Queue: queueName, CommandDedup: &CommandDedup{Publisher: tag}}, []byte("x")),
 		"kind 9 tag":   mustCommandFrameBody(t, QueueCommand{Kind: PublishMessage, Queue: queueName, CommandDedup: &CommandDedup{Publisher: tag}}, []byte("x")),
 	} {
-		require.False(t, IsBoundedUnderPressure(data), name)
-		require.False(t, IsSpaceFreeingCommand(data), name)
+		require.False(t, isBounded(data), name)
+		require.False(t, isFree(data), name)
 	}
+}
+
+func isFree(data []byte) bool    { return JournalClass(data) == clusterproposal.Free }
+func isBounded(data []byte) bool { return JournalClass(data) == clusterproposal.Bounded }
+
+// journalClassRows is the class of every command kind. UpdateDeadLetterBatch
+// is Free unless every update only fences, which
+// TestJournalClassifierAuthorizeOnlyRounds covers.
+var journalClassRows = map[QueueCommandKind]clusterproposal.Class{
+	DeclareQueue: clusterproposal.Free, DescribeQueue: clusterproposal.Free, DeleteQueue: clusterproposal.Free,
+	PurgeQueue: clusterproposal.Free, OpenQueueSession: clusterproposal.Free, RenewQueueSession: clusterproposal.Free,
+	ReleaseQueueSession: clusterproposal.Free, ExpireSessions: clusterproposal.Free,
+	PublishMessage: clusterproposal.AddsBody, ClaimMessage: clusterproposal.Free, AckMessage: clusterproposal.Free,
+	RequeueMessage: clusterproposal.Free, DropMessage: clusterproposal.Free, ListQueues: clusterproposal.Free,
+	SettleBatch: clusterproposal.Free, PublishBatch: clusterproposal.AddsBody, ClaimBatch: clusterproposal.Free,
+	AckAndClaim: clusterproposal.Free, retiredSetAssignmentCredit: clusterproposal.AddsBody,
+	UpdateDeadLetter: clusterproposal.Free, PublishDeadLetter: clusterproposal.AddsBody,
+	PublishDeadLetterBatch: clusterproposal.AddsBody, UpdateDeadLetterBatch: clusterproposal.Free,
+	io8UpgradeKind: clusterproposal.AddsBody, MoveDeadLetterRefs: clusterproposal.Bounded,
+	PublishBorrowedDeadLetters: clusterproposal.Bounded, ClearBorrowReleases: clusterproposal.Free,
+	FencePublishes: clusterproposal.Bounded, DiscardTransientMessages: clusterproposal.Free,
+	StopConsuming: clusterproposal.Free, ReturnMessage: clusterproposal.Free,
+}
+
+// TestJournalClassTable checks the classifier against a row for every command
+// kind, and fails on a kind that has no row.
+func TestJournalClassTable(t *testing.T) {
+	for kind := QueueCommandKind(1); kind <= ReturnMessage; kind++ {
+		_, ok := journalClassRows[kind]
+		require.True(t, ok, "kind %d has no journal class row", kind)
+	}
+	seen := map[QueueCommandKind]bool{}
+	for _, f := range io8Fixtures(t) {
+		want, ok := journalClassRows[f.kind]
+		require.True(t, ok, "kind %d (%s) has no journal class row", f.kind, f.name)
+		seen[f.kind] = true
+		if f.kind == UpdateDeadLetterBatch {
+			continue
+		}
+		require.Equal(t, want, JournalClass(f.wire), "%s (kind %d)", f.name, f.kind)
+	}
+	for kind, want := range journalClassRows {
+		if kind == retiredSetAssignmentCredit || kind == io8UpgradeKind {
+			require.Equal(t, want, JournalClass(mustFrame(t, kind)), "retired kind %d", kind)
+			continue
+		}
+		require.True(t, seen[kind], "kind %d has a row but no fixture", kind)
+	}
+	require.Equal(t, clusterproposal.AddsBody, JournalClass(mustFrame(t, ReturnMessage+1)), "an unknown kind is refused first")
 }

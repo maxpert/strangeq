@@ -13,9 +13,10 @@ func TestJournalAlarmThresholds(t *testing.T) {
 		limit, streams int64
 		set, clear     int64
 	}{
-		{"single stream 1 GiB", 1024 * mib, 1, 848 * mib, 816 * mib},
-		{"dual stream 1 GiB", 1024 * mib, 2, 784 * mib, 752 * mib},
-		{"single stream 8 GiB", 8192 * mib, 1, 7680 * mib, 7552 * mib},
+		// pressure is L - H - 5R/4 - C; set is R/2 below it, clear R below it.
+		{"single stream 1 GiB", 1024 * mib, 1, 1024*mib - 64*mib - 80*mib - 32*mib - 32*mib, 1024*mib - 64*mib - 80*mib - 32*mib - 64*mib},
+		{"dual stream 1 GiB", 1024 * mib, 2, 1024*mib - 128*mib - 80*mib - 32*mib - 32*mib, 1024*mib - 128*mib - 80*mib - 32*mib - 64*mib},
+		{"single stream 8 GiB", 8192 * mib, 1, 8192*mib - 64*mib - 320*mib - 128*mib - 128*mib, 8192*mib - 64*mib - 320*mib - 128*mib - 256*mib},
 		{"128 MiB clamps clear to zero", 128 * mib, 1, 1, 0},
 		{"1 MiB quota", mib, 1, 1, 0},
 		{"1000 byte quota", 1000, 1, 1, 0},
@@ -58,7 +59,8 @@ func TestAlarmBandMatchesQuota(t *testing.T) {
 	require.NoError(t, err)
 	used, set, clear := single.AlarmBand()
 	require.Zero(t, used)
-	require.Equal(t, [2]int64{848 * mib, 816 * mib}, [2]int64{set, clear})
+	singlePressure := 1024*mib - 64*mib - 80*mib - 32*mib // L - H - 5R/4 - C
+	require.Equal(t, [2]int64{singlePressure - 32*mib, singlePressure - 64*mib}, [2]int64{set, clear})
 	writeOneEntry(t, single)
 	used, _, _ = single.AlarmBand()
 	require.Positive(t, used)
@@ -67,6 +69,7 @@ func TestAlarmBandMatchesQuota(t *testing.T) {
 	pair, err := OpenNodeJournalPairWithOptions(t.TempDir(), true, 1, JournalOptions{RetainedBytes: 1024 * mib})
 	require.NoError(t, err)
 	_, set, clear = pair.AlarmBand()
-	require.Equal(t, [2]int64{784 * mib, 752 * mib}, [2]int64{set, clear})
+	pairPressure := 1024*mib - 128*mib - 80*mib - 32*mib
+	require.Equal(t, [2]int64{pairPressure - 32*mib, pairPressure - 64*mib}, [2]int64{set, clear})
 	require.NoError(t, pair.Close())
 }

@@ -552,7 +552,7 @@ func requireInstalledBodiesAcrossHostReset(t *testing.T, powerLoss bool) {
 		cutoff, err := manifest.cutoff(manifest.checkpoint.sequence, manifest.checkpoint.end)
 		require.NoError(t, err)
 		for _, extent := range manifest.extents[:cutoff] {
-			if storage.checkpointOwners[extent.id] {
+			if len(storage.checkpointOwners[extent.id]) != 0 {
 				continue
 			}
 			for _, ref := range refs {

@@ -525,7 +525,7 @@ func TestCancelFoldIntoExpiredSessionFallsBack(t *testing.T) {
 	require.Len(t, stopped, 1)
 	target := stopped[0]
 	ctx, cancel := clusterContext()
-	_, err := h.b.repeatableQueue(ctx, target.command(clusterqueue.ReleaseQueueSession))
+	_, err := h.b.repeatableQueue(ctx, nil, target.command(clusterqueue.ReleaseQueueSession))
 	cancel()
 	require.NoError(t, err, "the target's lease ends on the machine")
 

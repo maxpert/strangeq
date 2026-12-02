@@ -570,7 +570,7 @@ func (r *journalProcessRoots) minimalPhysicalManifest(s *journalSegmentStorage, 
 	for i, extent := range manifest.extents {
 		if i >= cutoff {
 			replay[extent.id] = struct{}{}
-		} else if s.checkpointOwners[extent.id] {
+		} else if len(s.checkpointOwners[extent.id]) != 0 {
 			replay[extent.id] = struct{}{}
 			keep[i] = true
 		}

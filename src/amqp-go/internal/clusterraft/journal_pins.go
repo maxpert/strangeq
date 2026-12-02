@@ -122,3 +122,28 @@ func (s *journalSegmentStorage) durableThrough(end int64) bool {
 	defer s.mu.RUnlock()
 	return s.durableEnd >= end
 }
+
+// heldByGroup is what the group's state holds on this node: the spans its
+// messages lease and the spans its owners pin. A snapshot that replaces the
+// state lets reclaim free them.
+func (s *journalSegmentStorage) heldByGroup(group uint64) int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var held int64
+	for _, spans := range s.retainedByExtent {
+		for span := range spans {
+			if span.group == group {
+				held += span.end - span.start
+			}
+		}
+	}
+	for owner, pins := range s.pins {
+		if owner.group != group {
+			continue
+		}
+		for _, span := range pins.spans {
+			held += span.end - span.start
+		}
+	}
+	return held
+}

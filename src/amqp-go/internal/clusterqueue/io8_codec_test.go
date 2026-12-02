@@ -435,26 +435,26 @@ func TestIO8SniffersUseKindByte(t *testing.T) {
 	// the same answer a decode would give.
 	for _, kind := range []QueueCommandKind{PublishMessage, PublishBatch, PublishDeadLetter, PublishDeadLetterBatch,
 		MoveDeadLetterRefs, PublishBorrowedDeadLetters, FencePublishes} {
-		require.False(t, IsSpaceFreeingCommand(io8Frame(byte(kind), 0, 0)), "kind %d", kind)
+		require.False(t, isFree(io8Frame(byte(kind), 0, 0)), "kind %d", kind)
 	}
 	for _, kind := range []QueueCommandKind{MoveDeadLetterRefs, PublishBorrowedDeadLetters, FencePublishes, UpdateDeadLetterBatch} {
-		require.False(t, IsBoundedUnderPressure(io8Frame(byte(kind), 0, 0)), "kind %d with garbage metadata does not decode", kind)
+		require.False(t, isBounded(io8Frame(byte(kind), 0, 0)), "kind %d with garbage metadata does not decode", kind)
 	}
 	for _, f := range io8Fixtures(t) {
 		bounded := f.kind == MoveDeadLetterRefs || f.kind == PublishBorrowedDeadLetters || f.kind == FencePublishes
 		if f.kind == UpdateDeadLetterBatch {
 			continue
 		}
-		require.Equal(t, bounded, IsBoundedUnderPressure(f.wire), f.name)
+		require.Equal(t, bounded, isBounded(f.wire), f.name)
 		adds := bounded || f.kind == PublishMessage || f.kind == PublishBatch || f.kind == PublishDeadLetter || f.kind == PublishDeadLetterBatch
-		require.Equal(t, !adds, IsSpaceFreeingCommand(f.wire), f.name)
+		require.Equal(t, !adds, isFree(f.wire), f.name)
 	}
 	fenceOnly := mustEncode(t, QueueCommand{Kind: UpdateDeadLetterBatch, DeadLetterUpdates: &[]DeadLetterUpdate{{ID: 1, Authorize: "a"}}})
-	require.True(t, IsBoundedUnderPressure(fenceOnly))
-	require.False(t, IsSpaceFreeingCommand(fenceOnly))
+	require.True(t, isBounded(fenceOnly))
+	require.False(t, isFree(fenceOnly))
 	freeing := mustEncode(t, QueueCommand{Kind: UpdateDeadLetterBatch, DeadLetterUpdates: &[]DeadLetterUpdate{{ID: 1, Completed: "a"}}})
-	require.False(t, IsBoundedUnderPressure(freeing))
-	require.True(t, IsSpaceFreeingCommand(freeing))
+	require.False(t, isBounded(freeing))
+	require.True(t, isFree(freeing))
 }
 
 // The hot kinds build their frame with one allocation: metadata is marshalled on the stack.

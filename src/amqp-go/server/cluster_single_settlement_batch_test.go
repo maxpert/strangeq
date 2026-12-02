@@ -89,7 +89,7 @@ func checkClusterSingleSettlementFrames(t *testing.T, methodID uint16, settlemen
 
 			for i, body := range []string{"first", "second", "third", "fourth"} {
 				require.NoError(t, b.PublishMessage("", queue, &protocol.Message{Body: []byte(body)}))
-				delivered, brokerTag, _, err := b.getMessageForChannel(queue, false, conn.ID, ch.ID)
+				delivered, brokerTag, _, err := b.getMessageForChannel(queue, false, conn.ID, ch.ID, nil)
 				require.NoError(t, err)
 				require.NotNil(t, delivered)
 				require.Equal(t, body, string(delivered.Body))

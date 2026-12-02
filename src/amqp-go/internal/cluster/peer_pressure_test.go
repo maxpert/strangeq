@@ -98,7 +98,7 @@ func TestAdmitBoundedSlackIsSplitOnce(t *testing.T) {
 	tight.peer(2).record(pressuredStatus(2*miB, 3), 0, now)
 	tight.refresh(now)
 	require.False(t, tight.debit([]uint64{1, 2}, 1, 1, 4*miB, now), "room below the slack admits nothing, not even 1 byte")
-	tight.peer(2).record(pressuredStatus(-9*miB, 3), 0, now)
+	tight.peer(2).record(pressuredStatus(-7*miB, 3), 0, now)
 	require.False(t, tight.debit([]uint64{1, 2}, 1, 1, 4*miB, now), "a negative room admits nothing")
 	_, room = tight.pressure([]uint64{1, 2}, 1, 4*miB, now)
 	require.Zero(t, room, "a negative room has a zero share, never a positive or a deeper negative one")

@@ -88,7 +88,7 @@ func (s *journalSegmentStorage) retentionStats(punch *journalPunchCounters) Jour
 	owner := make([]bool, len(extents))
 	root := make([]bool, len(extents))
 	for i, extent := range extents {
-		owner[i] = s.checkpointOwners[extent.id]
+		owner[i] = len(s.checkpointOwners[extent.id]) != 0
 		root[i] = s.processRoots != nil && s.processRoots.pinsReplay(extent.id)
 	}
 	end := s.end

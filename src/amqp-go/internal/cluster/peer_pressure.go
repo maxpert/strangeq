@@ -55,7 +55,7 @@ type peerPressureTable struct {
 	// Refreshed by the same ticker.
 	voters atomic.Int32
 	// refusalRoom is the reported room at or below which a peer is past its
-	// peer-append refusal line, taken from this node's quota since the nodes
+	// free line and drops every append, taken from this node's quota since the nodes
 	// of a cluster share the quota setting. Zero means the line for the
 	// smallest reserve.
 	refusalRoom atomic.Int64
@@ -124,11 +124,12 @@ func (t *peerPressureTable) refusalLine() int64 {
 // tick to see it. Whether the peer counts for a group is still decided by that
 // group's voters. The tick owns the count from there.
 //
-// A peer whose room is at or below the refusal line drops every append that
-// carries entries, so its room no longer limits anything sent to it: it is
-// excluded from admission and catches up by snapshot. It counts again
-// once its room is back to zero or more, a quarter reserve below the line, so
-// usage moving with each apply can't flip it on every status.
+// A peer whose room is at or below the refusal line is past its free line and
+// drops every append that carries entries, so its room no longer limits
+// anything sent to it: it is excluded from admission and catches up by
+// snapshot. It counts again once its room is back to zero or more, an eighth
+// of the reserve below the line, so usage moving with each apply can't flip it
+// on every status.
 func (p *peerPressureState) record(s peerStatus, base int64, now time.Time) {
 	s.base, s.at = base, now
 	p.mu.Lock()
@@ -282,7 +283,7 @@ func (n *Node) peerPressure(id uint64) (func() (bool, int64), func(size, slack i
 }
 
 // pressureLoop recounts pressured peers and this node's leader nodes, and
-// hands off this node's shards while it is past its refusal line, off the
+// hands off this node's shards while it has no bounded room, off the
 // loop so a slow transfer doesn't hold up the recount.
 func (n *Node) pressureLoop() {
 	defer n.wg.Done()

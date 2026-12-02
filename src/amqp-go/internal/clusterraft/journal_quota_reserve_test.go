@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maxpert/amqp-go/internal/clusterproposal"
 	"github.com/stretchr/testify/require"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
@@ -18,18 +19,21 @@ func TestQuotaPressureThresholds(t *testing.T) {
 		name                      string
 		limit, streams            int64
 		headroom, reserve         int64
+		catchup                   int64
 		pressureAt, peerRefusedAt int64
 	}{
-		{"single stream 1 GiB", 1024 * mib, 1, 64 * mib, 64 * mib, 1024*mib - 144*mib, 1024*mib - 64*mib - 32*mib},
-		{"dual stream 1 GiB", 1024 * mib, 2, 128 * mib, 64 * mib, 1024*mib - 208*mib, 1024*mib - 128*mib - 32*mib},
-		{"limit/8 headroom, 128 MiB", 128 * mib, 1, 16 * mib, 64 * mib, 128*mib - 96*mib, 128*mib - 16*mib - 32*mib},
-		{"limit/32 reserve, 8 GiB", 8192 * mib, 1, 64 * mib, 256 * mib, 8192*mib - 384*mib, 8192*mib - 64*mib - 128*mib},
-		{"zero streams count as one", 1024 * mib, 0, 64 * mib, 64 * mib, 1024*mib - 144*mib, 1024*mib - 64*mib - 32*mib},
+		// pressure is L - H - 5R/4 - C, the addsBody line L - H - C - R/2.
+		{"single stream 1 GiB", 1024 * mib, 1, 64 * mib, 64 * mib, 32 * mib, 1024*mib - 64*mib - 80*mib - 32*mib, 1024*mib - 64*mib - 32*mib - 32*mib},
+		{"dual stream 1 GiB", 1024 * mib, 2, 128 * mib, 64 * mib, 32 * mib, 1024*mib - 128*mib - 80*mib - 32*mib, 1024*mib - 128*mib - 32*mib - 32*mib},
+		{"limit/8 headroom, 256 MiB", 256 * mib, 1, 32 * mib, 64 * mib, 32 * mib, 256*mib - 32*mib - 80*mib - 32*mib, 256*mib - 32*mib - 32*mib - 32*mib},
+		{"limit/32 reserve, 8 GiB", 8192 * mib, 1, 64 * mib, 256 * mib, 128 * mib, 8192*mib - 64*mib - 320*mib - 128*mib, 8192*mib - 64*mib - 128*mib - 128*mib},
+		{"zero streams count as one", 1024 * mib, 0, 64 * mib, 64 * mib, 32 * mib, 1024*mib - 64*mib - 80*mib - 32*mib, 1024*mib - 64*mib - 32*mib - 32*mib},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			q := &journalSegmentQuota{limit: tc.limit, streams: tc.streams}
 			require.Equal(t, tc.headroom, journalFrameHeadroom(q))
 			require.Equal(t, tc.reserve, journalQuotaReserve(tc.limit))
+			require.Equal(t, tc.catchup, journalCatchupBudget(tc.limit))
 			for _, probe := range []struct {
 				used              int64
 				pressure, refused bool
@@ -43,7 +47,7 @@ func TestQuotaPressureThresholds(t *testing.T) {
 			} {
 				q.used = probe.used
 				require.Equal(t, probe.pressure, q.underPressure(), "underPressure at used=%d", probe.used)
-				require.Equal(t, probe.refused, q.peerAppendRefused(), "peerAppendRefused at used=%d", probe.used)
+				require.Equal(t, probe.refused, !followerAdmits(q, 1, true), "body-adding append refused at used=%d", probe.used)
 			}
 			require.Less(t, tc.pressureAt, tc.peerRefusedAt, "publishes back off before peer appends are refused")
 		})
@@ -52,7 +56,7 @@ func TestQuotaPressureThresholds(t *testing.T) {
 
 func TestQuotaPublishRoomEndsAtThePressureLine(t *testing.T) {
 	q := &journalSegmentQuota{limit: 1024 * mib, streams: 1}
-	pressureAt := 1024*mib - 144*mib
+	pressureAt := 1024*mib - 64*mib - 80*mib - 32*mib // L - H - 5R/4 - C
 	q.used = pressureAt - 10
 	require.EqualValues(t, 10, q.publishRoom())
 	require.True(t, q.chargeBelowPressure(4))
@@ -87,15 +91,18 @@ func TestQuotaReserveFrameKeepsOldBoundaries(t *testing.T) {
 }
 
 func TestAdmitUnderPressureUsesClassifier(t *testing.T) {
-	_, group, q := openQuotaGroup(t, 128*mib)
+	_, group, q := openQuotaGroup(t, 256*mib)
 	var calls int
-	classify := func(command []byte) bool {
+	classify := func(command []byte) clusterproposal.Class {
 		calls++
-		return bytes.Equal(command, []byte("frees"))
+		if bytes.Equal(command, []byte("frees")) {
+			return clusterproposal.Free
+		}
+		return clusterproposal.AddsBody
 	}
 
-	admit := func(command []byte, classify func([]byte) bool) error {
-		charge, err := group.admitUnderPressure(command, classify, nil)
+	admit := func(command []byte, classify func([]byte) clusterproposal.Class) error {
+		charge, err := group.admitUnderPressure(command, classify)
 		group.releaseBounded(charge)
 		return err
 	}
@@ -103,7 +110,8 @@ func TestAdmitUnderPressureUsesClassifier(t *testing.T) {
 	require.NoError(t, admit([]byte("body"), classify))
 	require.Zero(t, calls, "the classifier runs only under pressure")
 
-	require.NoError(t, q.reserve(128*mib-96*mib-q.usedBytes()-1))
+	pressureAt := 256*mib - 32*mib - 80*mib - 32*mib // L - H - 5R/4 - C
+	require.NoError(t, q.reserve(pressureAt-q.usedBytes()-1))
 	require.NoError(t, admit([]byte("body"), classify), "one byte below the boundary")
 	require.Zero(t, calls)
 	require.NoError(t, q.reserve(1))
@@ -118,7 +126,7 @@ func TestAdmitUnderPressureUsesClassifier(t *testing.T) {
 	q.release(1)
 	require.NoError(t, admit([]byte("body"), classify), "pressure lifts when space is released")
 
-	_, err := new(Group).admitUnderPressure([]byte("body"), classify, nil)
+	_, err := new(Group).admitUnderPressure([]byte("body"), classify)
 	require.NoError(t, err, "a group without a segment quota is never under pressure")
 	require.True(t, admitsPeerAppend(new(Group), appendWithEntries()))
 }
@@ -130,7 +138,7 @@ func TestAdmitUnderPressureDoesNotTakeGroupMutex(t *testing.T) {
 	defer group.mu.Unlock()
 	done := make(chan error, 3)
 	go func() {
-		_, err := group.admitUnderPressure([]byte("body"), func([]byte) bool { return false }, nil)
+		_, err := group.admitUnderPressure([]byte("body"), nil)
 		done <- err
 		if !admitsPeerAppend(group, appendWithEntries()) {
 			done <- ErrBusy
@@ -173,12 +181,14 @@ func admitsPeerAppend(g *Group, m *pb.Message) bool {
 // run the shared writer into its hard limit.
 func TestPeerAppendsInFlightShareTheRefusalLine(t *testing.T) {
 	_, group, q := openQuotaGroupMode(t, 1024*mib, false)
-	refusedAt := 1024*mib - journalFrameHeadroom(q) - journalQuotaReserve(1024*mib)/2
+	group.class = letterClass
+	refusedAt := addsBodyLine(q)
 	m := &pb.Message{Type: pb.MsgApp.Enum(), Entries: []*pb.Entry{{Data: bytes.Repeat([]byte{1}, 1<<20)}}}
 	n := peerAppendCharge(m)
 	require.NoError(t, q.reserve(refusedAt-n-n/2-q.usedBytes()))
 	pressured, room := q.pressureRoom()
-	stageRoom := q.snapshotStageRoom()
+	stageRoom := addsBodyLine(q) - q.usedBytes()
+	holdsNothing := func() int64 { return 0 }
 
 	first, ok := group.admitPeerAppend(m, uint64(proto.Size(m)))
 	require.True(t, ok, "one append fits below the line")
@@ -186,7 +196,9 @@ func TestPeerAppendsInFlightShareTheRefusalLine(t *testing.T) {
 	require.Equal(t, n, q.inboundBytes(), "an admitted append holds its charge")
 	_, ok = group.admitPeerAppend(m, uint64(proto.Size(m)))
 	require.False(t, ok, "a second append in flight would pass the line")
-	require.Equal(t, stageRoom-n, q.snapshotStageRoom(), "staging counts appends in flight")
+	require.Equal(t, stageRefused, q.admitStream(stageRoom-n+1, holdsNothing), "staging counts appends in flight")
+	require.Equal(t, stageBelowLine, q.admitStream(stageRoom-n, holdsNothing))
+	q.releaseStage(stageBelowLine, stageRoom-n)
 	gotPressured, gotRoom := q.pressureRoom()
 	require.Equal(t, pressured, gotPressured)
 	require.Equal(t, room, gotRoom,
@@ -203,16 +215,19 @@ func TestPeerAppendRefusedAtHardMargin(t *testing.T) {
 	for _, pair := range []bool{false, true} {
 		t.Run(map[bool]string{false: "single", true: "pair"}[pair], func(t *testing.T) {
 			_, group, q := openQuotaGroupMode(t, 1024*mib, pair)
+			group.class = letterClass
 			streams := int64(1)
 			if pair {
 				streams = 2
 			}
-			refusedAt := 1024*mib - min(64*mib*streams, 128*mib) - 32*mib
+			refusedAt := 1024*mib - min(64*mib*streams, 128*mib) - 32*mib - 32*mib // L - H - C - R/2
 			require.NoError(t, q.reserve(refusedAt-peerAppendCharge(appendWithEntries())-q.usedBytes()))
 			require.True(t, admitsPeerAppend(group, appendWithEntries()), "the append fits exactly below the margin")
 			require.NoError(t, q.reserve(1))
 
 			require.False(t, admitsPeerAppend(group, appendWithEntries()), "entries are refused past the margin")
+			free := &pb.Message{Type: pb.MsgApp.Enum(), Entries: []*pb.Entry{{Data: append(make([]byte, len(key{})), 'a')}}}
+			require.True(t, admitsPeerAppend(group, free), "an append that adds no body passes the margin")
 			for name, message := range map[string]*pb.Message{
 				"heartbeat":          {Type: pb.MsgHeartbeat.Enum()},
 				"heartbeat response": {Type: pb.MsgHeartbeatResp.Enum()},

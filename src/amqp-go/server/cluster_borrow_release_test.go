@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/maxpert/amqp-go/internal/clusterpayload"
+	"github.com/maxpert/amqp-go/internal/clusterproposal"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/internal/clusterraft"
 	"github.com/stretchr/testify/require"
@@ -405,12 +406,10 @@ func TestBorrowReleaseSameShardCustodianUsesLocalWork(t *testing.T) {
 func TestBorrowReleaseCommandsAreSpaceFreeing(t *testing.T) {
 	update, err := clusterqueue.EncodeDeadLetterUpdates([]clusterqueue.DeadLetterUpdate{{ID: 1, Release: borrowTestQueue}})
 	require.NoError(t, err)
-	require.True(t, clusterqueue.IsSpaceFreeingCommand(update))
-	require.False(t, clusterqueue.IsBoundedUnderPressure(update))
+	require.Equal(t, clusterproposal.Free, clusterqueue.JournalClass(update))
 	clearCommand, err := clusterqueue.EncodeClearBorrowReleases([]clusterqueue.BorrowRelease{{Custodian: 2, DeadLetter: 1, Queue: borrowTestQueue}})
 	require.NoError(t, err)
-	require.True(t, clusterqueue.IsSpaceFreeingCommand(clearCommand))
-	require.False(t, clusterqueue.IsBoundedUnderPressure(clearCommand))
+	require.Equal(t, clusterproposal.Free, clusterqueue.JournalClass(clearCommand))
 }
 
 func TestBorrowReleaseSchedulerDrainsLocalShards(t *testing.T) {

@@ -161,8 +161,7 @@ type Group struct {
 	holdMu                                        sync.Mutex
 	holds                                         map[*checkpointHold]struct{}
 	skipConfigCheckpoint                          func() bool // Test seam.
-	addsNoBody                                    func([]byte) bool
-	bounded                                       func([]byte) bool
+	class                                         func([]byte) clusterproposal.Class
 	boundedQueued                                 int64 // charged, submitted, not yet in a taken Ready; under mu
 	inboundQueued                                 int64 // peer appends' charges, held like boundedQueued; under mu
 	staleSnapDrops                                atomic.Int64
@@ -257,11 +256,10 @@ func (n *journalGroupNode) openValidatedGroup(config Config) (_ *Group, err erro
 		maxReadyInputBytes: maxReadyInputBytes, maxBufferedBytes: min(maxUncommittedBytes, maxReadyInputBytes),
 	}
 	defer g.stopOnStoreReadError(&err)
-	if machine, ok := config.Machine.(interface{ AddsNoBody([]byte) bool }); ok {
-		g.addsNoBody = machine.AddsNoBody
-	}
-	if machine, ok := config.Machine.(interface{ BoundedUnderPressure([]byte) bool }); ok {
-		g.bounded = machine.BoundedUnderPressure
+	if machine, ok := config.Machine.(interface {
+		JournalClass([]byte) clusterproposal.Class
+	}); ok {
+		g.class = machine.JournalClass
 	}
 	store.configIndex = func() uint64 { return g.configIndex }
 	if !raft.IsEmptySnap(snapshot) {
@@ -722,7 +720,7 @@ func (g *Group) Step(ctx context.Context, message *pb.Message) error {
 	}
 	encodedSize := uint64(proto.Size(message))
 	var charge int64
-	if g.addsNoBody != nil {
+	if g.class != nil {
 		var admitted bool
 		if charge, admitted = g.admitPeerAppend(message, encodedSize); !admitted {
 			return nil
@@ -781,9 +779,9 @@ func (g *Group) ProposeAsync(ctx context.Context, data []byte) (wait func(contex
 // when err is a later drive failure.
 func (g *Group) acceptData(ctx context.Context, data []byte, useGather bool) (proposalWaiter, bool, error) {
 	var charge int64
-	if g.addsNoBody != nil {
+	if g.class != nil {
 		var err error
-		if charge, err = g.admitUnderPressure(data, g.addsNoBody, g.bounded); err != nil {
+		if charge, err = g.admitUnderPressure(data, g.class); err != nil {
 			return proposalWaiter{}, false, err
 		}
 	}
@@ -813,13 +811,6 @@ func (g *Group) acceptData(ctx context.Context, data []byte, useGather bool) (pr
 	return w, accepted, err
 }
 
-// QuotaUnderPressure reports whether the journal quota is close enough to
-// full that publishes are being refused.
-func (g *Group) QuotaUnderPressure() bool {
-	q := g.groupQuota()
-	return q != nil && q.underPressure()
-}
-
 func newProposalCommand(id key, data []byte) []byte {
 	command := make([]byte, 0, len(id)+len(data))
 	command = append(command, id[:]...)
@@ -846,9 +837,10 @@ func (g *Group) acceptOwned(ctx context.Context, owned *clusterproposal.Submissi
 		return proposalWaiter{}, clusterproposal.ErrConsumed
 	}
 	var charge int64
-	if g.addsNoBody != nil {
+	if g.class != nil {
 		var err error
-		if charge, err = g.admitUnderPressure(data, nil, nil); err != nil {
+		// An owned submission is always a publish.
+		if charge, err = g.admitUnderPressure(data, nil); err != nil {
 			return proposalWaiter{}, err
 		}
 	}

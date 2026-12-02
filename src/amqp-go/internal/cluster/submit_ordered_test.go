@@ -41,7 +41,7 @@ func submitOrderedPublishes(t *testing.T, n *Node, queue, prefix string, count i
 // SubmitOrdered returns once the leader has the entry in its log, on the leader
 // or through a follower. Either way the queue holds the messages in call order.
 func TestSubmitOrderedKeepsCallOrderOnLeaderAndFollower(t *testing.T) {
-	c := newQueueCluster(t, 2, 2, 128<<20)
+	c := newQueueCluster(t, 2, 2, 256<<20)
 	for i := range c.nodes {
 		c.start(i)
 	}
@@ -68,7 +68,7 @@ func TestSubmitOrderedKeepsCallOrderOnLeaderAndFollower(t *testing.T) {
 // A follower's wait honours its context: with a dead context the wait returns
 // ErrUncertain at once, and the entry the leader already accepted still commits.
 func TestSubmitOrderedFollowerWaitHonoursContext(t *testing.T) {
-	c := newQueueCluster(t, 2, 2, 128<<20)
+	c := newQueueCluster(t, 2, 2, 256<<20)
 	for i := range c.nodes {
 		c.start(i)
 	}
@@ -89,7 +89,7 @@ func TestSubmitOrderedFollowerWaitHonoursContext(t *testing.T) {
 }
 
 func TestSubmitOrderedRefusesBeforeTheLog(t *testing.T) {
-	c := newQueueCluster(t, 2, 2, 128<<20)
+	c := newQueueCluster(t, 2, 2, 256<<20)
 	for i := range c.nodes {
 		c.start(i)
 	}
@@ -112,7 +112,7 @@ func TestOrderedReplyError(t *testing.T) {
 // A command the node answers without proposing (assignments are disabled) comes
 // back as an already-resolved wait, as the synchronous route returns it.
 func TestSubmitOrderedAnswersRefusedCommandWithoutProposing(t *testing.T) {
-	c := newQueueCluster(t, 2, 2, 128<<20)
+	c := newQueueCluster(t, 2, 2, 256<<20)
 	for i := range c.nodes {
 		c.start(i)
 	}
@@ -128,7 +128,7 @@ func TestSubmitOrderedAnswersRefusedCommandWithoutProposing(t *testing.T) {
 // SubmitOrdered succeeds, but the commit never arrives: wait reports
 // ErrUncertain, not a refusal that would let the caller resend.
 func TestSubmitOrderedWaitIsUncertainWithoutQuorum(t *testing.T) {
-	c := newQueueCluster(t, 2, 2, 128<<20)
+	c := newQueueCluster(t, 2, 2, 256<<20)
 	for i := range c.nodes {
 		c.start(i)
 	}
@@ -189,7 +189,7 @@ func (m gatedQueueMachine) ApplyJournaledReply(data []byte, wantReply bool, sour
 // is held, so neither wait has answered, and the queue then holds them in
 // submit order.
 func TestSubmitOrderedFollowerStreamsThroughLeaderBeforeCommit(t *testing.T) {
-	c := newQueueCluster(t, 3, 3, 128<<20)
+	c := newQueueCluster(t, 3, 3, 256<<20)
 	gate := &applyGate{release: make(chan struct{})}
 	for i := range c.cfgs {
 		inner := c.cfgs[i].NewMachine

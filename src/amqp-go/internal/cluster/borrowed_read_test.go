@@ -77,7 +77,7 @@ func borrowedRequest(t *testing.T) []byte {
 
 func probeCluster(t *testing.T) (*queueCluster, []*borrowedProbe) {
 	t.Helper()
-	c := newQueueCluster(t, 2, 2, 128<<20)
+	c := newQueueCluster(t, 2, 2, 256<<20)
 	probes := make([]*borrowedProbe, len(c.cfgs))
 	for i := range c.cfgs {
 		probe := &borrowedProbe{}
@@ -130,7 +130,7 @@ func TestBorrowedReadIsFencedAndOffLock(t *testing.T) {
 // the Query fallback, so a machine that cannot serve the read refuses it instead
 // of misreading the request as a query.
 func TestBorrowedReadNeverFallsBackToQuery(t *testing.T) {
-	c := newQueueCluster(t, 2, 2, 128<<20)
+	c := newQueueCluster(t, 2, 2, 256<<20)
 	var queries atomic.Int32
 	for i := range c.cfgs {
 		c.cfgs[i].NewMachine = func(uint64) clusterraft.Machine {
@@ -158,7 +158,7 @@ func TestBorrowedReadNeverFallsBackToQuery(t *testing.T) {
 
 // A malformed borrowed request is a caller bug: refuse it, never retry it.
 func TestBorrowedReadRefusesMalformedRequest(t *testing.T) {
-	c := newQueueCluster(t, 2, 2, 128<<20)
+	c := newQueueCluster(t, 2, 2, 256<<20)
 	for i := range c.nodes {
 		c.start(i)
 	}
@@ -173,7 +173,7 @@ func TestBorrowedReadRefusesMalformedRequest(t *testing.T) {
 // The real machine, reached through the shard route: an item nobody lent
 // comes back as not found, never as an error.
 func TestBorrowedReadServesRealMachine(t *testing.T) {
-	c := newQueueCluster(t, 2, 2, 128<<20)
+	c := newQueueCluster(t, 2, 2, 256<<20)
 	for i := range c.nodes {
 		c.start(i)
 	}

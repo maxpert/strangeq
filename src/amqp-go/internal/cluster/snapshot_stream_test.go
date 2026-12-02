@@ -251,7 +251,7 @@ func TestStreamResumeAfterChunkLoss(t *testing.T) {
 	node := newStreamNode(t, cfg, addr)
 	client := node.peerClient()
 	msg := tokenMessage(9, 6)
-	require.NoError(t, streamSnapshot(t.Context(), src, client, addr, 3, msg, nil))
+	require.NoError(t, streamSnapshot(t.Context(), src, client, addr, 3, msg))
 	require.True(t, bytes.Equal(src.data, recv.data), "the receiver reassembled the whole stream despite the loss")
 	require.EqualValues(t, 1, finals.Load(), "the token is delivered once, after the last chunk")
 	require.Greater(t, recv.calls, 5, "the loss forced extra chunk requests")
@@ -271,7 +271,7 @@ func TestStreamRestartsWhenReceiverAsksForZero(t *testing.T) {
 	}
 	cfg, addr := startStreamPeer(t, streamPeer{chunk: recv.handle, raft: func([]*pb.Message) error { return nil }})
 	node := newStreamNode(t, cfg, addr)
-	require.NoError(t, streamSnapshot(t.Context(), src, node.peerClient(), addr, 3, tokenMessage(9, 6), nil))
+	require.NoError(t, streamSnapshot(t.Context(), src, node.peerClient(), addr, 3, tokenMessage(9, 6)))
 	require.True(t, bytes.Equal(src.data, recv.data))
 }
 
@@ -283,21 +283,19 @@ func TestStreamGivesUpAfterThreeRetries(t *testing.T) {
 		raft:  func([]*pb.Message) error { t.Error("token must not be sent after a failed stream"); return nil },
 	})
 	node := newStreamNode(t, cfg, addr)
-	err := streamSnapshot(t.Context(), src, node.peerClient(), addr, 3, tokenMessage(9, 6), nil)
+	err := streamSnapshot(t.Context(), src, node.peerClient(), addr, 3, tokenMessage(9, 6))
 	require.ErrorIs(t, err, errSnapshotStalled)
 	require.EqualValues(t, 1+snapshotChunkRetries, calls.Load(), "the first attempt plus three retries")
 }
 
-func TestStreamAbortsUnderQuotaPressureAndOnTermChange(t *testing.T) {
+func TestStreamAbortsOnTermChange(t *testing.T) {
 	cfg, addr := startStreamPeer(t, streamPeer{
 		chunk: func(clusterwire.SnapshotChunk) (uint64, error) { t.Error("no chunk may be sent"); return 0, nil },
 		raft:  func([]*pb.Message) error { t.Error("no token may be sent"); return nil },
 	})
 	node := newStreamNode(t, cfg, addr)
 	src := &fakeSnapshot{data: randomBytes(1 << 20), index: 9, term: 6}
-	err := streamSnapshot(t.Context(), src, node.peerClient(), addr, 3, tokenMessage(9, 6), func() bool { return true })
-	require.ErrorIs(t, err, errSnapshotPressure)
-	err = streamSnapshot(t.Context(), src, node.peerClient(), addr, 3, tokenMessage(9, 7), nil)
+	err := streamSnapshot(t.Context(), src, node.peerClient(), addr, 3, tokenMessage(9, 7))
 	require.ErrorIs(t, err, errSnapshotTerm)
 }
 
@@ -320,7 +318,7 @@ func TestStreamBacksOffBetweenFailedChunks(t *testing.T) {
 		raft: func([]*pb.Message) error { return nil },
 	})
 	node := newStreamNode(t, cfg, addr)
-	require.NoError(t, streamSnapshot(t.Context(), src, node.peerClient(), addr, 3, tokenMessage(9, 6), nil))
+	require.NoError(t, streamSnapshot(t.Context(), src, node.peerClient(), addr, 3, tokenMessage(9, 6)))
 	mu.Lock()
 	defer mu.Unlock()
 	require.GreaterOrEqual(t, len(times), 3)
@@ -338,7 +336,7 @@ func TestStreamBackoffEndsWithContext(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	err := streamSnapshot(ctx, src, node.peerClient(), addr, 3, tokenMessage(9, 6), nil)
+	err := streamSnapshot(ctx, src, node.peerClient(), addr, 3, tokenMessage(9, 6))
 	require.Error(t, err)
 	require.Less(t, time.Since(start), 300*time.Millisecond)
 }

@@ -62,11 +62,12 @@ func journalRangeOverlaps(ranges []journalReadRange, start, end int64) bool {
 // uncovered, or the active one) keeps its dirty mark. The caller holds s.mu for
 // writing and must register the returned ranges in s.punching before unlocking.
 //
-// Dead is the extent's bytes minus every lease, pin, issued read, and range
-// being punched or already punched. Whole extents are skipped when they are not
-// covered by the installed node checkpoint, are checkpoint owners, are replayed
-// whole by the process root, or are retiring. A root extent that only holds
-// pinned bodies is punched outside the held spans like any other.
+// Dead is the extent's bytes minus every lease, pin, issued read, retained
+// entry of the installed node checkpoint, and range being punched or already
+// punched. Whole extents are skipped when they are not covered by that
+// checkpoint, are replayed whole by the process root, or are retiring. A root
+// extent that only holds pinned bodies is punched outside the held spans like
+// any other.
 func (s *journalSegmentStorage) planPunchLocked(full bool) []journalPunchRange {
 	if s.closed || s.writerClosed || s.recoveryErr != nil || !s.pinsLoaded || (!full && len(s.dirtyExtents) == 0) {
 		return nil
@@ -88,7 +89,7 @@ func (s *journalSegmentStorage) planPunchLocked(full bool) []journalPunchRange {
 			continue
 		}
 		end := extent.base + extent.sealedBytes
-		if extent.sealedBytes <= 0 || s.checkpointOwners[extent.id] || journalExtentOverlaps(s.retiring, extent.base, end) ||
+		if extent.sealedBytes <= 0 || journalExtentOverlaps(s.retiring, extent.base, end) ||
 			(s.processRoots != nil && s.processRoots.pinsReplay(extent.id)) {
 			continue
 		}
@@ -119,6 +120,9 @@ func (s *journalSegmentStorage) planPunchLocked(full bool) []journalPunchRange {
 	for _, b := range buckets {
 		for span := range s.retainedByExtent[b.extent.base] {
 			b.hold(span.start, span.end)
+		}
+		for _, r := range s.checkpointOwners[b.extent.id] {
+			b.hold(r.start, r.end)
 		}
 		for _, r := range s.punched[b.extent.id] {
 			b.hold(r.start, r.end)

@@ -104,7 +104,7 @@ func (r *journalSegmentReader) reserveReclaim() (
 // message or a snapshot pin. A transient pass also honors root pins and issued
 // reads, which clear by themselves; the forced-seal dry run ignores them.
 func (s *journalSegmentStorage) protectedExtentsLocked(candidates []journalSegmentExtent,
-	owners map[uint64]bool, transient bool,
+	owners journalCheckpointOwnerSpans, transient bool,
 ) []bool {
 	protected := make([]bool, len(candidates))
 	protect := func(start, end int64) {
@@ -113,7 +113,7 @@ func (s *journalSegmentStorage) protectedExtentsLocked(candidates []journalSegme
 		}
 	}
 	for i, extent := range candidates {
-		protected[i] = owners[extent.id] || len(s.retainedByExtent[extent.base]) != 0 ||
+		protected[i] = len(owners[extent.id]) != 0 || len(s.retainedByExtent[extent.base]) != 0 ||
 			(transient && s.processRoots != nil && s.processRoots.pinsExtent(extent.id))
 	}
 	if transient {
@@ -146,7 +146,7 @@ func (s *journalSegmentStorage) retentionSummary() string {
 	defer s.mu.RUnlock()
 	var recovery, live, reads, pinned, roots int
 	for _, extent := range s.manifest.extents {
-		if s.checkpointOwners[extent.id] {
+		if len(s.checkpointOwners[extent.id]) != 0 {
 			recovery++
 		}
 		end := extent.base + extent.sealedBytes

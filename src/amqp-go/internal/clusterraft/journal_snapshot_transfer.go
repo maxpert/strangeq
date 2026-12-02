@@ -384,6 +384,29 @@ type snapshotStaging struct {
 	refs        []clusterproposal.BodyRef
 	complete    bool
 	install     *snapshotInstall
+	// quota is what the stream's staging is charged to, nil when the journal
+	// has none; stage is how, and stageLeft what it reserved and has not
+	// written yet.
+	quota     *journalSegmentQuota
+	stage     stageKind
+	stageLeft int64
+}
+
+// stageCharge is what a stream of total bytes may add to the journal when
+// staged in packs of at most packLimit: its bodies, which are fewer bytes
+// than the stream, and each pack's record overhead. Every pack but the last
+// and the body after it pass packLimit together, so there are fewer than
+// 2*total/packLimit + 1 packs.
+func stageCharge(total uint64, packLimit int) int64 {
+	return int64(total) + boundedEntryOverhead*(2*int64(total)/int64(packLimit)+1)
+}
+
+// releaseStage gives back what the stream reserved and did not write.
+func (st *snapshotStaging) releaseStage() {
+	if st.quota != nil {
+		st.quota.releaseStage(st.stage, st.stageLeft)
+	}
+	st.stageLeft = 0
 }
 
 func (st *snapshotStaging) touch() {
@@ -421,17 +444,21 @@ func (s *journalGroupStore) receiveChunk(key snapshotKey, offset, total uint64, 
 		if offset != 0 {
 			return 0, nil
 		}
-		// Refuse here: a body record that doesn't fit would fail the shared
-		// journal writer, and every group on the node with it.
-		if q := s.snapshotQuota(); q != nil {
-			if room := q.snapshotStageRoom(); room <= 0 || total > uint64(room) {
-				return 0, ErrBusy
-			}
-		}
 		st = &snapshotStaging{
 			key: key, total: total, last: time.Now(),
 			owner:     journalPinOwner{group: s.group, name: journalPinTransferPrefix + "recv:" + key.String()},
 			packLimit: max(1, min(transferPackBytes, s.node.writer.limits.pendingBytes-journalRecordHeaderSize-journalBodyHeader)),
+		}
+		// Reserve the whole stream here: a body record that doesn't fit
+		// would fail the shared journal writer, and every group on the node
+		// with it.
+		if store := s.node.pinStore(); store != nil {
+			n := stageCharge(total, st.packLimit)
+			stage := store.quota.admitStream(n, func() int64 { return store.heldByGroup(s.group) })
+			if stage == stageRefused {
+				return 0, ErrBusy
+			}
+			st.quota, st.stage, st.stageLeft = store.quota, stage, n
 		}
 		st.timer = time.AfterFunc(snapshotStagingIdleTTL, func() { s.expireStaging(st) })
 		x.staging = st
@@ -454,6 +481,7 @@ func (s *journalGroupStore) receiveChunk(key snapshotKey, offset, total uint64, 
 			return 0, fmt.Errorf("%w: stream ended inside its content", errInvalidChunk)
 		}
 		st.complete = true
+		st.releaseStage()
 	}
 	return st.next, nil
 }
@@ -462,6 +490,7 @@ func (s *journalGroupStore) receiveChunk(key snapshotKey, offset, total uint64, 
 // records stay in the journal until reclaim removes them.
 func (s *journalGroupStore) dropStaging(st *snapshotStaging) {
 	st.timer.Stop()
+	st.releaseStage()
 	if store := s.node.pinStore(); store != nil {
 		store.releasePins(st.owner)
 	}
@@ -603,16 +632,14 @@ func (s *journalGroupStore) flushPack(st *snapshotStaging) error {
 	if len(st.packed) == 0 {
 		return nil
 	}
-	if q := s.snapshotQuota(); q != nil {
-		charge := int64(len(st.pack)) + boundedEntryOverhead
-		if !q.reserveStage(charge) {
-			return ErrBusy
-		}
-		defer q.releaseBounded(charge)
-	}
 	span, err := s.node.appendBodyRecord(s.group, st.pack)
 	if err != nil {
 		return err
+	}
+	if st.quota != nil {
+		charge := int64(len(st.pack)) + boundedEntryOverhead
+		st.quota.landStage(st.stage, charge)
+		st.stageLeft -= charge
 	}
 	if err := s.node.pinStore().registerPins(st.owner, journalPinSet{spans: []journalRetirementRange{{start: span.start, end: span.end}}}); err != nil {
 		return err
@@ -626,11 +653,3 @@ func (s *journalGroupStore) flushPack(st *snapshotStaging) error {
 	return nil
 }
 
-// snapshotQuota is the segment quota that a staged body record is charged to,
-// or nil when the journal has none.
-func (s *journalGroupStore) snapshotQuota() *journalSegmentQuota {
-	if store := s.node.pinStore(); store != nil {
-		return store.quota
-	}
-	return nil
-}

@@ -350,7 +350,7 @@ func startOrderedPeer(t *testing.T, handler orderedPeer) string {
 // A two-node cluster with a fake asynchronous propose on the leader exercises the
 // real routing, the real peer handler and the authenticated wire.
 func TestOrderedSubmitThroughRealClusterNodes(t *testing.T) {
-	c := newQueueCluster(t, 2, 2, 128<<20)
+	c := newQueueCluster(t, 2, 2, 256<<20)
 	for i := range c.nodes {
 		c.start(i)
 	}
@@ -498,7 +498,7 @@ func TestFinalResultMapsEveryReplyCode(t *testing.T) {
 // Cancelling a follower's wait tears the stream down, which cancels the context
 // the leader's wait runs under, so the leader abandons the pending entry.
 func TestOrderedSubmitWaitCancelReachesTheLeadersWait(t *testing.T) {
-	c := newQueueCluster(t, 2, 2, 128<<20)
+	c := newQueueCluster(t, 2, 2, 256<<20)
 	for i := range c.nodes {
 		c.start(i)
 	}

@@ -1102,7 +1102,7 @@ func (b *ClusterBroker) publishClusterDeadLetterBatch(ctx context.Context, worke
 	defer cancel()
 	var result clusterqueue.QueueResponse
 	if !sameShard {
-		result, err = b.executeEncoded(attempt, batch.target.Queue, command, false)
+		result, err = b.executeEncoded(attempt, batch.target.Queue, command)
 	} else {
 		var data []byte
 		data, err = worker.SubmitLocalWork(attempt, shard, command)
@@ -1238,7 +1238,7 @@ func (b *ClusterBroker) sendClusterDeadLetterLend(ctx context.Context, batch dea
 	}
 	attempt, cancel := context.WithTimeout(ctx, clusterDeadLetterTargetDeadline)
 	defer cancel()
-	result, err := b.executeEncoded(attempt, batch.target.Queue, command, false)
+	result, err := b.executeEncoded(attempt, batch.target.Queue, command)
 	return deadLetterLendSend{sent: true, result: result, err: err}
 }
 

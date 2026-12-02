@@ -1164,7 +1164,7 @@ func (s *Server) handleBasicGet(conn *protocol.Connection, channelID uint16, pay
 	var deliveryTag uint64
 	var messageCount uint32
 	if distributed, ok := s.Broker.(*ClusterBroker); ok {
-		message, deliveryTag, messageCount, err = distributed.getMessageForChannel(queueName, getMethod.NoAck, conn.ID, channelID)
+		message, deliveryTag, messageCount, err = distributed.getMessageForChannel(queueName, getMethod.NoAck, conn.ID, channelID, conn.Done)
 	} else {
 		message, deliveryTag, messageCount, err = s.Broker.GetMessageForGetOwned(queueName, getMethod.NoAck, conn.ID)
 	}

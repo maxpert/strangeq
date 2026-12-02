@@ -310,6 +310,20 @@
   snapshot, and a node near its quota hands shard leadership to a node with room.
 - Dead-lettering could deadlock near the journal quota and stay stuck after a restart.
 - Dead-lettering on 3 nodes fell behind publishers and tripped the journal alarm.
+- A 3-node cluster could stay in the journal alarm after its dead-letter backlog
+  drained. A replica that fell behind while the journals filled could catch up only from
+  a snapshot. Leaders under pressure refused to send it, and followers past their
+  refusal line refused to stage it, so each node held space that only another node's
+  snapshot could free. As in RabbitMQ, the alarm now blocks only publishers:
+  - Under pressure, the quota admits commands by what they do to journal space, so
+    dead-letter moves and acks keep their room after publishes stop.
+  - A pressured leader still streams snapshots.
+  - A follower stages a snapshot that replaces at least as many bytes of its stale
+    copy from a catch-up budget above the quota's lines.
+  - Reclaim frees the dead bytes of journal extents that still hold checkpointed
+    entries.
+  - basic.consume, basic.get and consumer lease renewals that a leader refuses as busy
+    wait for space while the connection is open instead of failing after 4 s.
 - Acks sent just before an unclean disconnect are committed instead of requeued,
   including acks of a cancelled consumer's messages and of `basic.get` messages.
 - Deleting a queue while a consumer read one of its messages after a restart could stop

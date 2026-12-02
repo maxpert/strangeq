@@ -36,7 +36,7 @@ func (b *ClusterBroker) submitPublishRecord(ctx context.Context, target clusterT
 	if err != nil {
 		return clusterqueue.QueueResponse{}, err
 	}
-	return b.executeEncoded(ctx, target.Queue, command, false)
+	return b.executeEncoded(ctx, target.Queue, command)
 }
 
 func (b *ClusterBroker) submitPublishBatch(ctx context.Context, target clusterTarget, records []clusterqueue.PublishRecord, tag clusterqueue.PublishTag) ([]byte, error) {

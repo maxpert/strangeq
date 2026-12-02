@@ -22,9 +22,8 @@ const (
 )
 
 var (
-	errSnapshotPressure = errors.New("snapshot stream aborted: journal quota is under pressure")
-	errSnapshotTerm     = errors.New("snapshot message term differs from its transfer")
-	errSnapshotStalled  = errors.New("snapshot stream made no progress")
+	errSnapshotTerm    = errors.New("snapshot message term differs from its transfer")
+	errSnapshotStalled = errors.New("snapshot stream made no progress")
 )
 
 // snapshotSource is the sender's view of one stored checkpoint's stream.
@@ -47,7 +46,7 @@ type snapshotPeer interface {
 // receiver's next offset, and then delivers the token itself. The caller's
 // send budget is never charged for the stream.
 func streamSnapshot(ctx context.Context, src snapshotSource, peer snapshotPeer, address string,
-	group uint64, msg *pb.Message, underPressure func() bool) error {
+	group uint64, msg *pb.Message) error {
 	if msg.GetTerm() != src.Term() {
 		return errSnapshotTerm
 	}
@@ -59,9 +58,6 @@ func streamSnapshot(ctx context.Context, src snapshotSource, peer snapshotPeer, 
 	for failures := 0; offset < total; {
 		if err := ctx.Err(); err != nil {
 			return err
-		}
-		if underPressure != nil && underPressure() {
-			return errSnapshotPressure
 		}
 		n := min(total-offset, uint64(len(buf)))
 		if read, err := src.ReadAt(buf[:n], int64(offset)); err != nil && (read != int(n) || !errors.Is(err, io.EOF)) {
@@ -105,7 +101,6 @@ func (n *Node) sendSnapshot(peer uint64, p packet) error {
 		return ErrUnavailable
 	}
 	var src snapshotSource
-	var pressure func() bool
 	if n.openTransfer != nil {
 		var err error
 		if src, err = n.openTransfer(p.group, p.msg.GetSnapshot().GetData()); err != nil {
@@ -116,10 +111,6 @@ func (n *Node) sendSnapshot(peer uint64, p packet) error {
 		if g == nil {
 			return ErrUnavailable
 		}
-		pressure = g.QuotaUnderPressure
-		if pressure() {
-			return errSnapshotPressure
-		}
 		tr, err := g.OpenSnapshotTransfer(p.msg.GetSnapshot().GetData())
 		if err != nil {
 			return err
@@ -127,7 +118,7 @@ func (n *Node) sendSnapshot(peer uint64, p packet) error {
 		src = tr
 	}
 	defer src.Close()
-	err := streamSnapshot(n.ctx, src, client, addr, p.group, p.msg, pressure)
+	err := streamSnapshot(n.ctx, src, client, addr, p.group, p.msg)
 	if err == nil {
 		n.snapshotsStreamed.Add(1)
 	}

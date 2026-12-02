@@ -42,7 +42,7 @@ func (m *punchModel) randomRange(i int, limit int64) (int64, int64) {
 	return extent.base + start, extent.base + min(size, start+length)
 }
 
-func newPunchModel(seed int64) (*punchModel, int, map[uint64]bool, map[uint64]bool, map[uint64]bool) {
+func newPunchModel(seed int64) (*punchModel, int, map[uint64]bool, map[uint64]bool) {
 	rng := rand.New(rand.NewSource(seed))
 	n := 3 + rng.Intn(4)
 	extents := make([]journalSegmentExtent, n)
@@ -57,7 +57,7 @@ func newPunchModel(seed int64) (*punchModel, int, map[uint64]bool, map[uint64]bo
 	covered := 1 + rng.Intn(n-1)
 	store := &journalSegmentStorage{
 		pinsLoaded:       true,
-		checkpointOwners: map[uint64]bool{},
+		checkpointOwners: journalCheckpointOwnerSpans{},
 		manifest: journalSegmentManifest{
 			extentBytes: 1 << 20, extents: extents,
 			checkpoint: journalSegmentCheckpointRef{
@@ -70,11 +70,15 @@ func newPunchModel(seed int64) (*punchModel, int, map[uint64]bool, map[uint64]bo
 	for i, extent := range extents {
 		m.held[i] = make([]bool, extent.sealedBytes)
 	}
-	owners, roots, retiring := map[uint64]bool{}, map[uint64]bool{}, map[uint64]bool{}
+	roots, retiring := map[uint64]bool{}, map[uint64]bool{}
 	for i := range extents {
 		if rng.Intn(5) == 0 {
-			owners[extents[i].id] = true
-			store.checkpointOwners[extents[i].id] = true
+			// Replay reads an owner's retained entries, so they are held.
+			for range 1 + rng.Intn(3) {
+				start, end := m.randomRange(i, 100<<10)
+				store.checkpointOwners[extents[i].id] = append(store.checkpointOwners[extents[i].id], journalReadRange{start: start, end: end})
+				m.mark(start, end)
+			}
 		}
 		if rng.Intn(7) == 0 {
 			roots[extents[i].id] = true
@@ -93,13 +97,13 @@ func newPunchModel(seed int64) (*punchModel, int, map[uint64]bool, map[uint64]bo
 		}
 		store.processRoots = &journalProcessRoots{physicalManifest: journalSegmentManifest{extents: rooted}}
 	}
-	return m, covered, owners, roots, retiring
+	return m, covered, roots, retiring
 }
 
 func TestPunchPlanNeverCoversProtectedBytes(t *testing.T) {
 	planned := 0
 	for seed := int64(0); seed < 500; seed++ {
-		m, covered, owners, roots, retiring := newPunchModel(seed)
+		m, covered, roots, retiring := newPunchModel(seed)
 		store, rng := m.store, m.rng
 		extents := store.manifest.extents
 		n := len(extents)
@@ -163,7 +167,7 @@ func TestPunchPlanNeverCoversProtectedBytes(t *testing.T) {
 			wantDirty[base] = struct{}{}
 		}
 		for i, extent := range extents[:covered] {
-			if owners[extent.id] || roots[extent.id] || retiring[extent.id] {
+			if roots[extent.id] || retiring[extent.id] {
 				continue
 			}
 			if _, dirty := dirtyBefore[extent.base]; !full && !dirty {
@@ -215,7 +219,7 @@ func TestPunchPlanNeverCoversProtectedBytes(t *testing.T) {
 				}
 			}
 			require.True(t, index >= 0 && index < covered, "seed %d: plan %+v is outside the covered extents", seed, r)
-			require.False(t, owners[r.extent] || roots[r.extent] || retiring[r.extent], "seed %d: plan %+v is in a whole-extent hold", seed, r)
+			require.False(t, roots[r.extent] || retiring[r.extent], "seed %d: plan %+v is in a whole-extent hold", seed, r)
 			require.True(t, r.start >= extents[index].base && r.end <= extents[index].base+extents[index].sealedBytes)
 		}
 	}
@@ -224,26 +228,26 @@ func TestPunchPlanNeverCoversProtectedBytes(t *testing.T) {
 
 // eligiblePunchModel returns a model, with no holders, whose covered extents
 // include at least one that no whole-extent hold protects.
-func eligiblePunchModel(t *testing.T) (*punchModel, int, map[uint64]bool, map[uint64]bool, map[uint64]bool) {
+func eligiblePunchModel(t *testing.T) (*punchModel, int, map[uint64]bool, map[uint64]bool) {
 	t.Helper()
 	for seed := int64(1); seed < 100; seed++ {
-		m, covered, owners, roots, retiring := newPunchModel(seed)
+		m, covered, roots, retiring := newPunchModel(seed)
 		for _, extent := range m.store.manifest.extents[:covered] {
-			if !owners[extent.id] && !roots[extent.id] && !retiring[extent.id] {
-				return m, covered, owners, roots, retiring
+			if !roots[extent.id] && !retiring[extent.id] {
+				return m, covered, roots, retiring
 			}
 		}
 	}
 	t.Fatal("no seed has an eligible extent")
-	return nil, 0, nil, nil, nil
+	return nil, 0, nil, nil
 }
 
 func TestPunchPlanRefusesWhenStoreCannotPunch(t *testing.T) {
-	m, covered, owners, roots, retiring := eligiblePunchModel(t)
+	m, covered, roots, retiring := eligiblePunchModel(t)
 	store := m.store
 	var target int64 = -1
 	for _, extent := range store.manifest.extents[:covered] {
-		if !owners[extent.id] && !roots[extent.id] && !retiring[extent.id] {
+		if !roots[extent.id] && !retiring[extent.id] {
 			target = extent.base
 			break
 		}
@@ -268,7 +272,7 @@ func TestPunchPlanRefusesWhenStoreCannotPunch(t *testing.T) {
 }
 
 func TestPunchPlanKeepsDirtyOfExtentsItCannotExamine(t *testing.T) {
-	m, covered, owners, roots, retiring := eligiblePunchModel(t)
+	m, covered, roots, retiring := eligiblePunchModel(t)
 	store := m.store
 	extents := store.manifest.extents
 	store.dirtyExtents = map[int64]struct{}{-12345: {}}
@@ -278,14 +282,14 @@ func TestPunchPlanKeepsDirtyOfExtentsItCannotExamine(t *testing.T) {
 	require.NotEmpty(t, store.planPunchLocked(false), "an unprotected covered extent is planned")
 	for i, extent := range extents {
 		_, dirty := store.dirtyExtents[extent.base]
-		held := i >= covered || owners[extent.id] || roots[extent.id] || retiring[extent.id]
+		held := i >= covered || roots[extent.id] || retiring[extent.id]
 		require.Equal(t, held, dirty, "extent %d: dirty stays only while it cannot be examined", i)
 	}
 	require.NotContains(t, store.dirtyExtents, int64(-12345), "a dirty mark for an extent that no longer exists is dropped")
 }
 
 func TestPunchPlanWithNothingDirtyDoesNoWork(t *testing.T) {
-	m, _, _, _, _ := eligiblePunchModel(t)
+	m, _, _, _ := eligiblePunchModel(t)
 	require.Empty(t, m.store.planPunchLocked(false))
 	require.NotEmpty(t, m.store.planPunchLocked(true), "a full pass ignores the dirty set")
 }

@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/maxpert/amqp-go/internal/clusterproposal"
 )
 
 // proposeBenchMachine has a body classifier, so every Propose takes the
@@ -13,7 +15,9 @@ type proposeBenchMachine struct{}
 func (proposeBenchMachine) Apply([]byte) []byte       { return nil }
 func (proposeBenchMachine) Snapshot() ([]byte, error) { return []byte("s"), nil }
 func (proposeBenchMachine) Restore([]byte) error      { return nil }
-func (proposeBenchMachine) AddsNoBody([]byte) bool    { return false }
+func (proposeBenchMachine) JournalClass([]byte) clusterproposal.Class {
+	return clusterproposal.AddsBody
+}
 
 // BenchmarkProposeNoPressure uses only the basic proposal APIs, with no
 // bounded-admission calls. Syncs are off to measure the

@@ -10,17 +10,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maxpert/amqp-go/internal/clusterproposal"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/stretchr/testify/require"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
-// addsNoBodyMachine is the queue machine with the hook the server's
+// classMachine is the queue machine with the journal classifier the server's
 // ClusterMachine provides.
-type addsNoBodyMachine struct{ *clusterqueue.Machine }
+type classMachine struct{ *clusterqueue.Machine }
 
-func (addsNoBodyMachine) AddsNoBody(data []byte) bool {
-	return clusterqueue.IsSpaceFreeingCommand(data)
+func (classMachine) JournalClass(data []byte) clusterproposal.Class {
+	return clusterqueue.JournalClass(data)
 }
 
 // openPressureGroup opens a single-voter group over small extents, so sealed
@@ -46,7 +47,7 @@ func openPressureGroup(t *testing.T, limit int64, machine Machine) (*Group, *jou
 func TestQuotaReserveAdmitsAcksUnderPressure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
 	defer cancel()
-	group, q := openPressureGroup(t, 128*mib, addsNoBodyMachine{&clusterqueue.Machine{}})
+	group, q := openPressureGroup(t, 256*mib, classMachine{&clusterqueue.Machine{}})
 	propose := func(command clusterqueue.QueueCommand) (clusterqueue.QueueResponse, error) {
 		data, err := clusterqueue.EncodeCommand(command)
 		require.NoError(t, err)
@@ -116,7 +117,7 @@ func TestQuotaReserveAdmitsAcksUnderPressure(t *testing.T) {
 	}
 	pad, err := clusterqueue.EncodeDeadLetterUpdates(updates)
 	require.NoError(t, err)
-	require.True(t, clusterqueue.IsSpaceFreeingCommand(pad))
+	require.Equal(t, clusterproposal.Free, clusterqueue.JournalClass(pad))
 	for appended := 0; q.underPressure(); appended += len(pad) {
 		require.Less(t, appended, 2*(4<<20), "the journal never freed space after two extents of padding: used=%d", q.usedBytes())
 		_, err := group.Propose(ctx, pad)
@@ -140,7 +141,7 @@ func TestQuotaPressureReclaimsWithServingExtents(t *testing.T) {
 	t.Cleanup(func() { _ = node.close() })
 	config := Config{
 		ID: 1, GroupID: 11, Dir: filepath.Join(dir, "group"), Peers: []uint64{1},
-		Machine: addsNoBodyMachine{&clusterqueue.Machine{}}, TickInterval: -1, SnapshotEntries: 8,
+		Machine: classMachine{&clusterqueue.Machine{}}, TickInterval: -1, SnapshotEntries: 8,
 	}
 	group := openTestJournalGroup(t, node, config)
 	require.NoError(t, group.Campaign(ctx))
@@ -194,7 +195,7 @@ func TestQuotaPressureReclaimsWithServingExtents(t *testing.T) {
 }
 
 func TestStepDropsPeerAppendsAtHardMargin(t *testing.T) {
-	group, q := openPressureGroup(t, 128*mib, addsNoBodyMachine{&clusterqueue.Machine{}})
+	group, q := openPressureGroup(t, 256*mib, classMachine{&clusterqueue.Machine{}})
 	term := group.Status().Term
 	newer := func() *pb.Message {
 		return &pb.Message{
@@ -202,16 +203,16 @@ func TestStepDropsPeerAppendsAtHardMargin(t *testing.T) {
 			Entries: []*pb.Entry{{Index: new(uint64(100)), Term: new(term + 5), Data: []byte("x")}},
 		}
 	}
-	require.False(t, group.QuotaUnderPressure())
-	margin := 128*mib - journalFrameHeadroom(q) - journalQuotaReserve(128*mib)/2
+	require.False(t, group.groupQuota().underPressure())
+	margin := 256*mib - journalFrameHeadroom(q) - journalCatchupBudget(256*mib) - journalQuotaReserve(256*mib)/2
 	require.NoError(t, q.reserve(margin-q.usedBytes()))
-	require.True(t, q.peerAppendRefused())
-	require.True(t, group.QuotaUnderPressure())
+	require.False(t, followerAdmits(q, 1, true))
+	require.True(t, group.groupQuota().underPressure())
 	require.NoError(t, group.Step(t.Context(), newer()), "a refused append is dropped, never an error to the transport")
 	require.Equal(t, term, group.Status().Term, "the dropped append never reached Raft")
 
 	q.release(1 << 20)
-	require.False(t, q.peerAppendRefused())
+	require.True(t, followerAdmits(q, 1, true))
 	require.NoError(t, group.Step(t.Context(), newer()))
 	require.Equal(t, term+5, group.Status().Term, "below the margin the same append is stepped")
 }
@@ -238,7 +239,7 @@ func TestStepHoldsThePeerAppendChargeUntilWritten(t *testing.T) {
 	t.Cleanup(func() { _ = node.close() })
 	group := openTestJournalGroup(t, node, Config{
 		ID: 1, GroupID: 11, Dir: filepath.Join(dir, "group"), Peers: []uint64{1},
-		Machine: addsNoBodyMachine{&clusterqueue.Machine{}}, TickInterval: -1, SnapshotEntries: 8,
+		Machine: classMachine{&clusterqueue.Machine{}}, TickInterval: -1, SnapshotEntries: 8,
 	})
 	require.NoError(t, group.Campaign(t.Context()))
 	q := group.groupQuota()

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maxpert/amqp-go/internal/clusterproposal"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/stretchr/testify/require"
 )
@@ -20,23 +21,22 @@ const (
 	// The pressure thresholds for the two quotas below, from
 	// TestBoundedCeilingThresholds, so no assertion reads them from the code
 	// under test.
-	refPressureCeiling1GiB, refPressureRefusal1GiB     = 912 << 20, 928 << 20
-	refPressureCeiling128MiB, refPressureRefusal128MiB = 64 << 20, 80 << 20
-	refPressureBatch                                   = 15 // 16 x 64 KiB would exceed MaxPublishBatchBytes with the length words
-	refPressureMaxFills                                = 1300
+	// C is the bounded line, F the free line, where followers refuse every
+	// append.
+	// L - H - C - R/4 and L - H - C - R/8: H 64 MiB, R 64 MiB, C 32 MiB at
+	// 1 GiB; H 32 MiB, R 64 MiB, C 32 MiB at 256 MiB.
+	refPressureCeiling1GiB, refPressureFree1GiB     = (1024 - 64 - 32 - 16) << 20, (1024 - 64 - 32 - 8) << 20
+	refPressureCeiling256MiB, refPressureFree256MiB = (256 - 32 - 32 - 16) << 20, (256 - 32 - 32 - 8) << 20
+	refPressureBatch                                = 15 // 16 x 64 KiB would exceed MaxPublishBatchBytes with the length words
+	refPressureMaxFills                             = 1300
 )
 
-// refPressureMachine is the queue machine with the two hooks the server's
-// ClusterMachine provides: the space-freeing deny-list and the bounded
-// classifier.
+// refPressureMachine is the queue machine with the journal classifier the
+// server's ClusterMachine provides.
 type refPressureMachine struct{ *clusterqueue.Machine }
 
-func (refPressureMachine) AddsNoBody(data []byte) bool {
-	return clusterqueue.IsSpaceFreeingCommand(data)
-}
-
-func (refPressureMachine) BoundedUnderPressure(data []byte) bool {
-	return clusterqueue.IsBoundedUnderPressure(data)
+func (refPressureMachine) JournalClass(data []byte) clusterproposal.Class {
+	return clusterqueue.JournalClass(data)
 }
 
 // refPressureEnvelopeFor is message i as the broker stores it: a raw cluster
@@ -202,15 +202,15 @@ func (r *refPressureRig) moveWire(lo, hi uint64) ([]byte, int64) {
 
 // At the serving extent size and a 1 GiB quota, by-reference moves are the
 // only way pending dead letters can leave a journal under pressure. They are
-// admitted against the bounded ceiling C, never take the journal to the
-// follower refusal line F, and once the DLQ is acked the extents come back.
+// admitted against the bounded line C, never take the journal to the
+// free line F, and once the DLQ is acked the extents come back.
 func TestDeadLetterRefMovesReclaimUnderPressure(t *testing.T) {
 	env := newLivenessEnv(t, false)
 	group := env.open(31, refPressureMachine{&clusterqueue.Machine{}}, true)
 	q := env.store.quota
-	ceiling, f := int64(refPressureCeiling1GiB), int64(refPressureRefusal1GiB)
-	require.Equal(t, ceiling, boundedCeiling(q))
-	require.Equal(t, f, q.limit-journalFrameHeadroom(q)-journalQuotaReserve(q.limit)/2)
+	ceiling, f := int64(refPressureCeiling1GiB), int64(refPressureFree1GiB)
+	require.Equal(t, ceiling, boundedLine(q))
+	require.Equal(t, f, freeLine(q))
 	_, clear := journalAlarmThresholds(q.limit, q.streams)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Minute)
@@ -260,7 +260,7 @@ func TestDeadLetterRefMovesReclaimUnderPressure(t *testing.T) {
 		used := env.used()
 		maxUsed = max(maxUsed, used)
 		require.LessOrEqual(t, used, ceiling+4*mib, "used after move %d", moves)
-		require.Less(t, used, f, "the journal reached the follower refusal line")
+		require.Less(t, used, f, "the journal reached the free line")
 	}
 	q.boundedTrace = nil
 	require.Equal(t, moves, rec.countGrants(), "every move was charged against C")
@@ -315,7 +315,7 @@ func TestDeadLetterRefMovesStopAtCeiling(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
 	defer cancel()
 	dir := t.TempDir()
-	node, err := openSegmentedGroupNode(dir, true, false, 4<<20, 128*mib, nil, journalSegmentHooks{})
+	node, err := openSegmentedGroupNode(dir, true, false, 4<<20, 256*mib, nil, journalSegmentHooks{})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = node.close() })
 	group := openRefGroup(t, node, Config{
@@ -323,9 +323,9 @@ func TestDeadLetterRefMovesStopAtCeiling(t *testing.T) {
 		TickInterval: -1, SnapshotEntries: 1 << 40, SnapshotBytes: 1 << 40,
 	})
 	q := group.groupQuota()
-	ceiling, f := int64(refPressureCeiling128MiB), int64(refPressureRefusal128MiB)
-	require.Equal(t, ceiling, boundedCeiling(q))
-	require.Equal(t, f, q.limit-journalFrameHeadroom(q)-journalQuotaReserve(q.limit)/2)
+	ceiling, f := int64(refPressureCeiling256MiB), int64(refPressureFree256MiB)
+	require.Equal(t, ceiling, boundedLine(q))
+	require.Equal(t, f, freeLine(q))
 
 	rig := newRefPressureRig(t, ctx, group, 4<<10)
 	for range 30 {

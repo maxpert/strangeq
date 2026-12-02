@@ -41,7 +41,7 @@ func newClosureMemoModel(t *testing.T, seed int64) *closureMemoModel {
 	cutoff := 1 + rng.Intn(n-1)
 	store := &journalSegmentStorage{
 		pinsLoaded:       true,
-		checkpointOwners: map[uint64]bool{},
+		checkpointOwners: journalCheckpointOwnerSpans{},
 		manifest: journalSegmentManifest{extentBytes: 1 << 21, extents: extents,
 			checkpoint: closureTestCheckpoint(extents[cutoff].firstSequence-1, extents[cutoff].base)},
 		end: base + 4096, completedEnd: base + 4096,
@@ -141,10 +141,11 @@ func (m *closureMemoModel) install() {
 		extents = m.store.manifest.extents
 	}
 	cutoff += 1 + m.rng.Intn(len(extents)-1-cutoff)
-	owners := map[uint64]bool{}
+	// An owner holds a retained entry of the checkpoint.
+	owners := journalCheckpointOwnerSpans{}
 	for _, e := range extents[:cutoff] {
 		if m.rng.Intn(3) == 0 {
-			owners[e.id] = true
+			owners[e.id] = []journalReadRange{{start: e.base, end: e.base + 1}}
 		}
 	}
 	m.store.manifest.checkpoint = closureTestCheckpoint(extents[cutoff].firstSequence-1, extents[cutoff].base)
@@ -156,7 +157,7 @@ func (m *closureMemoModel) install() {
 func (m *closureMemoModel) reclaim() {
 	extents := m.store.manifest.extents
 	first := extents[0]
-	if len(extents) < 2 || m.store.checkpointOwners[first.id] || extents[1].base > m.store.manifest.checkpoint.end {
+	if len(extents) < 2 || len(m.store.checkpointOwners[first.id]) != 0 || extents[1].base > m.store.manifest.checkpoint.end {
 		return
 	}
 	for owner := range m.blobs {

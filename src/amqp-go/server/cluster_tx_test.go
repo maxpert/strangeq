@@ -198,7 +198,7 @@ func TestClusterTx_AckAndRollbackRestoreWireTags(t *testing.T) {
 	require.NoError(t, cb.PublishMessage("", "q-settle", &protocol.Message{Body: []byte("consume-me")}))
 
 	// Deliver via get with manual ack so wire tag 1 is tracked on channel 1.
-	_, msgID, _, err := cb.getMessageForChannel("q-settle", false, conn.ID, ch.ID)
+	_, msgID, _, err := cb.getMessageForChannel("q-settle", false, conn.ID, ch.ID, nil)
 	require.NoError(t, err)
 	ch.TrackDelivery(1, msgID, "", true)
 

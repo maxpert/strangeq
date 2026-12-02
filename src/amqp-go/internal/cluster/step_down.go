@@ -9,21 +9,20 @@ import (
 	"github.com/maxpert/amqp-go/internal/clusterraft"
 )
 
-// stepDownInterval is how often a node past its refusal line hands off the
+// stepDownInterval is how often a node with no bounded room hands off the
 // shards it still leads. Raft finishes a transfer within an election timeout
 // (1 s), so a shard is asked again only once the last try had time to land.
 const stepDownInterval = time.Second
 
 // stepDownPastRefusal hands off every data shard this node leads once its own
-// journal is past its peer-append refusal line. As leader it refuses the
-// shards' publishes and the bounded dead-letter moves out of them, which need
-// room on the leader, so nothing it holds could move while it catches up by
-// snapshot. A leader with room admits both.
+// journal has no bounded room left. As leader it refuses the bounded
+// dead-letter moves out of its shards, which need room on the leader, so
+// nothing it holds could move. A voter with room admits them.
 func (n *Node) stepDownPastRefusal(now time.Time) {
 	if n.journal == nil {
 		return
 	}
-	if _, room := n.journal.PressureRoom(); room > n.pressure.refusalLine() {
+	if _, room := n.journal.PressureRoom(); room > 0 {
 		return
 	}
 	n.handOffLeadership(now)
@@ -81,7 +80,7 @@ func (n *Node) handOffTargets(voters []uint64, now time.Time) []uint64 {
 }
 
 // excludedPeer reports whether a peer is fresh and excluded for being past
-// its refusal line, so no shard is handed to it.
+// its free line, so no shard is handed to it.
 func (n *Node) excludedPeer(id uint64) bool {
 	_, excluded, ok := n.pressure.standing(id, time.Now())
 	return ok && excluded

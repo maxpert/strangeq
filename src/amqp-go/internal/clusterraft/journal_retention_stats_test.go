@@ -28,7 +28,7 @@ func retentionStatsFixture() *journalSegmentStorage {
 			},
 			checkpoint: journalSegmentCheckpointRef{sequence: 30, end: 3000, name: journalCheckpointPrefix + "1", size: 1 << 20},
 		},
-		checkpointOwners: map[uint64]bool{3: true},
+		checkpointOwners: journalCheckpointOwnerSpans{3: {{start: 2100, end: 2200}}},
 		end:              4300,
 		retainedByExtent: map[int64]map[journalRetirementRange]uint64{
 			0:    {span(1, 100, 200): 1, span(1, 400, 450): 2},

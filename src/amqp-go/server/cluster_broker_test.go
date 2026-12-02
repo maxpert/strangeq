@@ -178,9 +178,9 @@ func TestClusterGetChannelCloseRequeuesOnlyItsOwnDelivery(t *testing.T) {
 	for _, value := range []string{"one", "two"} {
 		require.NoError(t, ingress.PublishMessage("", "jobs", &protocol.Message{Body: []byte(value)}))
 	}
-	_, first, _, err := ingress.getMessageForChannel("jobs", false, "conn", 1)
+	_, first, _, err := ingress.getMessageForChannel("jobs", false, "conn", 1, nil)
 	require.NoError(t, err)
-	_, second, _, err := ingress.getMessageForChannel("jobs", false, "conn", 2)
+	_, second, _, err := ingress.getMessageForChannel("jobs", false, "conn", 2, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		ingress.RequeueGetDeliveries("conn")
@@ -333,7 +333,7 @@ func TestClusterCumulativeSettlementReportsPartialFailure(t *testing.T) {
 			t.Cleanup(func() { b.RequeueGetDeliveries(conn.ID) })
 			for i, body := range []string{"first", "second", "third"} {
 				require.NoError(t, b.PublishMessage("", "jobs", &protocol.Message{Body: []byte(body)}))
-				_, tag, _, err := b.getMessageForChannel("jobs", false, conn.ID, ch.ID)
+				_, tag, _, err := b.getMessageForChannel("jobs", false, conn.ID, ch.ID, nil)
 				require.NoError(t, err)
 				ch.TrackDelivery(uint64(i+1), tag, "", true)
 				if i == 1 {
@@ -385,7 +385,7 @@ func TestClusterBasicRecoverRequeuesGetsOnItsChannel(t *testing.T) {
 		ch := protocol.NewChannel(uint16(i+1), conn)
 		conn.Channels.Store(ch.ID, ch)
 		require.NoError(t, b.PublishMessage("", "jobs", &protocol.Message{Body: []byte(body)}))
-		_, tag, _, err := b.getMessageForChannel("jobs", false, conn.ID, ch.ID)
+		_, tag, _, err := b.getMessageForChannel("jobs", false, conn.ID, ch.ID, nil)
 		require.NoError(t, err)
 		ch.TrackDelivery(1, tag, "", true)
 	}
@@ -404,7 +404,7 @@ func TestClusterBasicRecoverRequeuesGetsOnItsChannel(t *testing.T) {
 	secondChannel := srv.wireChannel(conn, 2)
 	_, tracked = secondChannel.ResolveWireTag(1)
 	require.True(t, tracked)
-	message, _, _, err := b.getMessageForChannel("jobs", true, conn.ID, firstChannel.ID)
+	message, _, _, err := b.getMessageForChannel("jobs", true, conn.ID, firstChannel.ID, nil)
 	require.NoError(t, err)
 	require.NotNil(t, message)
 	require.Equal(t, "first", string(message.Body))
@@ -419,7 +419,7 @@ func TestClusterGetRefreshesSessionAfterQueueRecreation(t *testing.T) {
 	_, err := writer.DeclareQueue(queue, true, false, false, nil)
 	require.NoError(t, err)
 	require.NoError(t, writer.PublishMessage("", queue, &protocol.Message{Body: []byte("old")}))
-	oldMessage, oldTag, _, err := getter.getMessageForChannel(queue, false, "reader", 1)
+	oldMessage, oldTag, _, err := getter.getMessageForChannel(queue, false, "reader", 1, nil)
 	require.NoError(t, err)
 	require.NotNil(t, oldMessage)
 	require.Equal(t, "old", string(oldMessage.Body))
@@ -429,7 +429,7 @@ func TestClusterGetRefreshesSessionAfterQueueRecreation(t *testing.T) {
 	_, err = writer.DeclareQueue(queue, true, false, false, nil)
 	require.NoError(t, err)
 	require.NoError(t, writer.PublishMessage("", queue, &protocol.Message{Body: []byte("new")}))
-	newMessage, newTag, _, err := getter.getMessageForChannel(queue, false, "reader", 1)
+	newMessage, newTag, _, err := getter.getMessageForChannel(queue, false, "reader", 1, nil)
 	require.NoError(t, err)
 	require.NotNil(t, newMessage)
 	require.Equal(t, "new", string(newMessage.Body))
@@ -450,7 +450,7 @@ func TestClusterSettlementStaysInFrameOrder(t *testing.T) {
 	conn := protocol.NewConnection(transport)
 	ch := protocol.NewChannel(1, conn)
 	conn.Channels.Store(ch.ID, ch)
-	_, tag, _, err := b.getMessageForChannel("jobs", false, conn.ID, ch.ID)
+	_, tag, _, err := b.getMessageForChannel("jobs", false, conn.ID, ch.ID, nil)
 	require.NoError(t, err)
 	ch.TrackDelivery(1, tag, "", true)
 	t.Cleanup(func() { b.RequeueGetDeliveries(conn.ID) })

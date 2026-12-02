@@ -92,10 +92,12 @@ type clusterSession struct {
 }
 
 func (b *ClusterBroker) openSession(ctx context.Context, queue string, consumer bool, credit uint32, autoAssign bool) (*clusterSession, error) {
-	return b.openSessionWithOptions(ctx, queue, consumer, credit, autoAssign, false, "")
+	return b.openSessionWithOptions(ctx, nil, queue, consumer, credit, autoAssign, false, "")
 }
 
-func (b *ClusterBroker) openSessionWithOptions(ctx context.Context, queue string, consumer bool, credit uint32, autoAssign, exclusive bool, connID string) (*clusterSession, error) {
+// openSessionWithOptions opens a queue session. A non-nil life keeps a busy
+// refusal of the open queued past ctx until life ends (submitReplayTracked).
+func (b *ClusterBroker) openSessionWithOptions(ctx, life context.Context, queue string, consumer bool, credit uint32, autoAssign, exclusive bool, connID string) (*clusterSession, error) {
 	var token [16]byte
 	if _, err := rand.Read(token[:]); err != nil {
 		return nil, err
@@ -127,7 +129,7 @@ func (b *ClusterBroker) openSessionWithOptions(ctx context.Context, queue string
 			node, boot := gateway.Gateway()
 			command.Body = clusterqueue.GatewayBody(clusterqueue.Gateway{Node: node, Boot: boot})
 		}
-		_, err = b.repeatableQueue(ctx, command)
+		_, err = b.repeatableQueue(ctx, life, command)
 		// Another gateway took the ID first, and may have closed it already.
 		// It made progress, so read the next ID and retry until ctx ends.
 		if errors.Is(err, clusterqueue.ErrSessionConflict) || errors.Is(err, clusterqueue.ErrSessionOrder) ||
@@ -347,12 +349,12 @@ func (s *clusterSession) renew() {
 
 // renewOnce extends the session's lease from now. It reports true when the
 // session or its queue is gone: the session then fails with that error and
-// is cancelled.
+// is cancelled. A busy refusal is retried for as long as the session lives.
 func (s *clusterSession) renewOnce(now time.Time) bool {
 	command := s.command(clusterqueue.RenewQueueSession)
 	command.Deadline = now.Add(clusterLease).UnixNano()
 	ctx, cancel := context.WithTimeout(s.ctx, clusterRPCDeadline)
-	_, err := s.broker.repeatableQueue(ctx, command)
+	_, err := s.broker.repeatableQueue(ctx, s.ctx, command)
 	cancel()
 	if !sessionGone(err) {
 		return false
@@ -387,7 +389,7 @@ func (s *clusterSession) releaseContext(ctx context.Context) error {
 	s.broker.mu.Lock()
 	command.Attempt = s.delivered
 	s.broker.mu.Unlock()
-	_, err := s.broker.repeatableQueue(ctx, command)
+	_, err := s.broker.repeatableQueue(ctx, nil, command)
 	if errors.Is(err, clusterqueue.ErrQueueIncarnation) || errors.Is(err, clusterqueue.ErrQueueNotFound) ||
 		errors.Is(err, clusterqueue.ErrSessionClosed) {
 		return nil
@@ -494,7 +496,9 @@ func (b *ClusterBroker) claim(ctx context.Context, s *clusterSession, noAck bool
 	return message, tag, clusterCount(res.Queue.Ready), nil
 }
 
-func (b *ClusterBroker) getSession(ctx context.Context, key clusterGetKey) (*clusterSession, error) {
+// getSession returns the get session of key, opening one if needed. A non-nil
+// life keeps a busy refusal of the open queued past ctx until life ends.
+func (b *ClusterBroker) getSession(ctx, life context.Context, key clusterGetKey) (*clusterSession, error) {
 	b.mu.Lock()
 	old := b.gets[key]
 	if old != nil && old.ctx.Err() == nil {
@@ -502,7 +506,7 @@ func (b *ClusterBroker) getSession(ctx context.Context, key clusterGetKey) (*clu
 		return old, nil
 	}
 	b.mu.Unlock()
-	session, err := b.openSessionWithOptions(ctx, key.Queue, false, clusterDeliveryCredit, false, false, key.Connection)
+	session, err := b.openSessionWithOptions(ctx, life, key.Queue, false, clusterDeliveryCredit, false, false, key.Connection)
 	if err != nil {
 		return nil, err
 	}
@@ -539,14 +543,32 @@ func (b *ClusterBroker) GetMessageForGet(queue string, noAck bool) (*protocol.Me
 	return b.GetMessageForGetOwned(queue, noAck, "")
 }
 func (b *ClusterBroker) GetMessageForGetOwned(queue string, noAck bool, connection string) (*protocol.Message, uint64, uint32, error) {
-	return b.getMessageForChannel(queue, noAck, connection, 0)
+	return b.getMessageForChannel(queue, noAck, connection, 0, nil)
 }
 
-func (b *ClusterBroker) getMessageForChannel(queue string, noAck bool, connection string, channel uint16) (*protocol.Message, uint64, uint32, error) {
+// getMessageForChannel is one basic.get. A non-nil done, the connection's
+// teardown channel, keeps a busy refusal of the get's session open queued
+// past the get's deadline while the connection is up: RabbitMQ never fails a
+// basic.get because of a disk alarm.
+func (b *ClusterBroker) getMessageForChannel(queue string, noAck bool, connection string, channel uint16, done <-chan struct{}) (*protocol.Message, uint64, uint32, error) {
 	ctx, cancel := clusterContext()
-	defer cancel()
+	defer func() { cancel() }()
+	var life context.Context
+	if done != nil {
+		life = connLife{done: done}
+	}
 	key := clusterGetKey{Connection: connection, Queue: queue, Channel: channel}
-	session, err := b.getSession(ctx, key)
+	// An open that waited out a busy leader past the get's deadline leaves
+	// the claim a deadline of its own.
+	open := func() (*clusterSession, error) {
+		session, err := b.getSession(ctx, life, key)
+		if err == nil && ctx.Err() != nil {
+			cancel()
+			ctx, cancel = clusterContext()
+		}
+		return session, err
+	}
+	session, err := open()
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -554,7 +576,7 @@ func (b *ClusterBroker) getMessageForChannel(queue string, noAck bool, connectio
 	if errors.Is(err, clusterqueue.ErrQueueIncarnation) {
 		// The failed claim made no change, and run canceled the old session.
 		// Reopen once against the current queue to handle delete/redeclare.
-		session, err = b.getSession(ctx, key)
+		session, err = open()
 		if err != nil {
 			return nil, 0, 0, err
 		}
@@ -875,8 +897,13 @@ func (b *ClusterBroker) registerConsumer(queue, id string, consumer *protocol.Co
 	ctx, cancel := clusterContext()
 	defer cancel()
 	var connID string
+	// The open waits out busy refusals while the connection is up.
+	var life context.Context
 	if consumer != nil && consumer.Channel != nil && consumer.Channel.Connection != nil {
 		connID = consumer.Channel.Connection.ID
+		if done := consumer.Channel.Connection.Done; done != nil {
+			life = connLife{done: done}
+		}
 	}
 	credit := clusterCredit(consumer.PrefetchCount)
 	reservation := uint32(clusterDeliveryCredit)
@@ -890,11 +917,11 @@ func (b *ClusterBroker) registerConsumer(queue, id string, consumer *protocol.Co
 	if autoAssign {
 		reservation = credit
 	}
-	session, err := b.openSessionWithOptions(ctx, queue, true, reservation, autoAssign, consumer.Exclusive, connID)
+	session, err := b.openSessionWithOptions(ctx, life, queue, true, reservation, autoAssign, consumer.Exclusive, connID)
 	if push && pushRefused(err) {
 		// A certain refusal changed nothing, so the shard can still serve claims.
 		push, autoAssign, reservation = false, false, clusterDeliveryCredit
-		session, err = b.openSessionWithOptions(ctx, queue, true, reservation, false, consumer.Exclusive, connID)
+		session, err = b.openSessionWithOptions(ctx, life, queue, true, reservation, false, consumer.Exclusive, connID)
 	}
 	if err != nil {
 		return err

@@ -219,22 +219,37 @@ func clusterContext() (context.Context, context.CancelFunc) {
 }
 
 func (b *ClusterBroker) execute(ctx context.Context, command clusterqueue.QueueCommand, repeatable bool) (clusterqueue.QueueResponse, error) {
+	if repeatable {
+		return b.executeReplay(ctx, nil, command)
+	}
 	encoded, err := clusterqueue.EncodeCommand(command)
 	if err != nil {
 		return clusterqueue.QueueResponse{}, err
 	}
-	return b.executeEncoded(ctx, command.Queue, encoded, repeatable)
+	return b.executeEncoded(ctx, command.Queue, encoded)
 }
 
-func (b *ClusterBroker) executeEncoded(ctx context.Context, queue string, encoded []byte, repeatable bool) (clusterqueue.QueueResponse, error) {
-	var data []byte
-	var err error
-	uncertain := false
-	if repeatable {
-		data, uncertain, err = b.submitReplayTracked(ctx, queue, encoded)
-	} else {
-		data, err = b.cluster.Submit(ctx, queue, encoded)
+// executeReplay runs a command that is safe to replay, retrying until it is
+// answered, ctx ends, or, for a busy refusal, life ends (see
+// submitReplayTracked).
+func (b *ClusterBroker) executeReplay(ctx, life context.Context, command clusterqueue.QueueCommand) (clusterqueue.QueueResponse, error) {
+	encoded, err := clusterqueue.EncodeCommand(command)
+	if err != nil {
+		return clusterqueue.QueueResponse{}, err
 	}
+	data, uncertain, err := b.submitReplayTracked(ctx, life, command.Queue, encoded)
+	return decodeReplay(data, uncertain, err)
+}
+
+func (b *ClusterBroker) executeEncoded(ctx context.Context, queue string, encoded []byte) (clusterqueue.QueueResponse, error) {
+	data, err := b.cluster.Submit(ctx, queue, encoded)
+	if err != nil {
+		return clusterqueue.QueueResponse{}, err
+	}
+	return clusterqueue.DecodeResponse(data)
+}
+
+func decodeReplay(data []byte, uncertain bool, err error) (clusterqueue.QueueResponse, error) {
 	if err != nil {
 		return clusterqueue.QueueResponse{}, err
 	}
@@ -248,21 +263,50 @@ func (b *ClusterBroker) executeEncoded(ctx context.Context, queue string, encode
 }
 
 func (b *ClusterBroker) submitReplay(ctx context.Context, key string, data []byte) ([]byte, error) {
-	reply, _, err := b.submitReplayTracked(ctx, key, data)
+	reply, _, err := b.submitReplayTracked(ctx, nil, key, data)
 	return reply, err
 }
 
-// submitReplayTracked is submitReplay that also reports whether an attempt
-// before the one that answered failed with an uncertain outcome.
-func (b *ClusterBroker) submitReplayTracked(ctx context.Context, key string, data []byte) (reply []byte, uncertain bool, err error) {
+// submitReplayTracked submits data until it is answered, retrying any
+// failure until ctx ends, and reports whether an attempt before the one that
+// answered failed with an uncertain outcome.
+//
+// A busy refusal (journal quota pressure, a full queue, a stalled writer)
+// came before the log, so nothing was committed. With a non-nil life the
+// command stays queued past ctx's deadline while its last refusal is busy, and
+// gives up only when life ends: a session's open and its lease renewals must
+// not fail because the leader is under pressure, as RabbitMQ keeps consumers
+// moving under a disk alarm. Any other failure still ends the retries when ctx
+// does. Commands inside a session are replayed by its pursuer instead
+// (clusterSession.replay).
+func (b *ClusterBroker) submitReplayTracked(ctx, life context.Context, key string, data []byte) (reply []byte, uncertain bool, err error) {
+	reply, uncertain, err = b.replayWithin(ctx, key, data, false, nil)
+	for err != nil && life != nil && life.Err() == nil && refusedBeforeLog(err) && errors.Is(err, context.DeadlineExceeded) {
+		// The deadline bounds an unanswered command, not a refused one.
+		reply, uncertain, err = b.replayFor(life, key, data, uncertain, err)
+	}
+	return reply, uncertain, err
+}
+
+func (b *ClusterBroker) replayFor(life context.Context, key string, data []byte, uncertain bool, last error) ([]byte, bool, error) {
+	ctx, cancel := context.WithTimeout(life, clusterRPCDeadline)
+	defer cancel()
+	return b.replayWithin(ctx, key, data, uncertain, last)
+}
+
+// replayWithin submits data until it is answered or ctx ends. The error after
+// ctx ends carries the last attempt's, or last, the refusal an earlier round
+// met, when ctx ended before any attempt (a close cutting retries short).
+func (b *ClusterBroker) replayWithin(ctx context.Context, key string, data []byte, uncertain bool, last error) ([]byte, bool, error) {
 	for delay := 15 * time.Millisecond; ; delay = min(2*delay, 250*time.Millisecond) {
 		if err := ctx.Err(); err != nil {
-			return nil, uncertain, err
+			return nil, uncertain, errors.Join(last, err)
 		}
 		reply, err := b.cluster.Submit(ctx, key, data)
 		if err == nil {
 			return reply, uncertain, nil
 		}
+		last = err
 		uncertain = uncertain || errors.Is(err, cluster.ErrUncertain)
 		if errors.Is(err, cluster.ErrClosed) {
 			return nil, uncertain, err
@@ -275,6 +319,12 @@ func (b *ClusterBroker) submitReplayTracked(ctx context.Context, key string, dat
 			return nil, uncertain, errors.Join(err, ctx.Err())
 		}
 	}
+}
+
+// refusedBeforeLog reports whether err is a busy refusal that proves the
+// command never entered the log.
+func refusedBeforeLog(err error) bool {
+	return isBusy(err) && !errors.Is(err, cluster.ErrUncertain)
 }
 
 // retryMetadataBusy re-runs a metadata proposal the group refused before it entered
@@ -309,8 +359,10 @@ func (b *ClusterBroker) queue(ctx context.Context, command clusterqueue.QueueCom
 	return result, result.Err()
 }
 
-func (b *ClusterBroker) repeatableQueue(ctx context.Context, command clusterqueue.QueueCommand) (clusterqueue.QueueResponse, error) {
-	result, err := b.execute(ctx, command, true)
+// repeatableQueue runs a replayable command and returns its outcome's error.
+// A non-nil life keeps busy refusals queued past ctx (submitReplayTracked).
+func (b *ClusterBroker) repeatableQueue(ctx, life context.Context, command clusterqueue.QueueCommand) (clusterqueue.QueueResponse, error) {
+	result, err := b.executeReplay(ctx, life, command)
 	if err != nil {
 		return result, err
 	}
@@ -367,7 +419,7 @@ func (b *ClusterBroker) describe(ctx context.Context, name string) (clusterqueue
 }
 
 func (b *ClusterBroker) describeAs(ctx context.Context, name, owner string) (clusterqueue.QueueInfo, error) {
-	result, err := b.repeatableQueue(ctx, clusterqueue.QueueCommand{
+	result, err := b.repeatableQueue(ctx, nil, clusterqueue.QueueCommand{
 		Kind:      clusterqueue.DescribeQueue,
 		Queue:     name,
 		Owner:     owner,

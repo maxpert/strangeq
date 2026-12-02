@@ -197,7 +197,7 @@ func (p *pinnedSurvivors) covered(ids ...uint64) bool {
 	cutoff, err := manifest.cutoff(manifest.checkpoint.sequence, manifest.checkpoint.end)
 	require.NoError(p.t, err)
 	for _, id := range ids {
-		if p.storage.checkpointOwners[id] || !slices.ContainsFunc(manifest.extents[:cutoff], func(e journalSegmentExtent) bool { return e.id == id }) {
+		if len(p.storage.checkpointOwners[id]) != 0 || !slices.ContainsFunc(manifest.extents[:cutoff], func(e journalSegmentExtent) bool { return e.id == id }) {
 			return false
 		}
 	}
@@ -458,7 +458,7 @@ func TestProcessRootClosureIsReplayPlusNamedBodies(t *testing.T) {
 		cutoff := 1 + rng.Intn(n-1)
 		store := &journalSegmentStorage{
 			pinsLoaded:       true,
-			checkpointOwners: map[uint64]bool{},
+			checkpointOwners: journalCheckpointOwnerSpans{},
 			manifest: journalSegmentManifest{extentBytes: 1 << 21, extents: extents,
 				checkpoint: closureTestCheckpoint(extents[cutoff].firstSequence-1, extents[cutoff].base)},
 			completedEnd: base + 4096,
@@ -468,12 +468,12 @@ func TestProcessRootClosureIsReplayPlusNamedBodies(t *testing.T) {
 		store.processRoots = roots
 		for _, e := range extents[:cutoff] {
 			if rng.Intn(3) == 0 {
-				store.checkpointOwners[e.id] = true
+				store.checkpointOwners[e.id] = []journalReadRange{{start: e.base, end: e.base + 1}}
 			}
 		}
 		want := map[uint64]bool{}
 		for i, e := range extents {
-			want[e.id] = i >= cutoff || store.checkpointOwners[e.id]
+			want[e.id] = i >= cutoff || len(store.checkpointOwners[e.id]) != 0
 		}
 		named := map[string]uint64{}
 		for o := range 1 + rng.Intn(4) {
@@ -693,7 +693,7 @@ func TestProcessRootReplayExtentStaysWholeAfterLiveOwnershipMoves(t *testing.T) 
 		p.storage.mu.RLock()
 		defer p.storage.mu.RUnlock()
 		manifest := p.storage.manifest
-		if !manifest.checkpoint.valid() || !p.storage.checkpointOwners[x] {
+		if !manifest.checkpoint.valid() || len(p.storage.checkpointOwners[x]) == 0 {
 			return false
 		}
 		cutoff, err := manifest.cutoff(manifest.checkpoint.sequence, manifest.checkpoint.end)
@@ -841,7 +841,7 @@ func BenchmarkSelectPhysicalClosure(b *testing.B) {
 				store := &journalSegmentStorage{
 					pinsLoaded:       true,
 					pins:             make(map[journalPinOwner]journalPinSet),
-					checkpointOwners: map[uint64]bool{},
+					checkpointOwners: journalCheckpointOwnerSpans{},
 					manifest: journalSegmentManifest{extentBytes: size, extents: extents,
 						checkpoint: closureTestCheckpoint(extents[covered].firstSequence-1, extents[covered].base)},
 					completedEnd: extents[covered].base + 4096,

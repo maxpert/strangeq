@@ -76,7 +76,7 @@ func TestClusterCumulativeSettlementBatchesOneSession(t *testing.T) {
 			}
 			for i, body := range bodies {
 				require.NoError(t, b.PublishMessage("", "jobs", &protocol.Message{Body: []byte(body)}))
-				message, tag, _, err := b.getMessageForChannel("jobs", false, conn.ID, ch.ID)
+				message, tag, _, err := b.getMessageForChannel("jobs", false, conn.ID, ch.ID, nil)
 				require.NoError(t, err)
 				require.Equal(t, body, string(message.Body))
 				ch.TrackDelivery(uint64(i+1), tag, "", true)
@@ -104,7 +104,7 @@ func TestClusterCumulativeSettlementBatchesOneSession(t *testing.T) {
 			if tc.requeue {
 				require.Equal(t, uint64(len(bodies)), info.Ready)
 				for _, body := range bodies {
-					message, _, _, err := b.getMessageForChannel("jobs", true, conn.ID, ch.ID)
+					message, _, _, err := b.getMessageForChannel("jobs", true, conn.ID, ch.ID, nil)
 					require.NoError(t, err)
 					require.Equal(t, body, string(message.Body))
 					require.True(t, message.Redelivered)
@@ -145,7 +145,7 @@ func TestClusterCumulativeSettlementPreservesPrefixAcrossSessions(t *testing.T) 
 	queues := []string{"alpha", "alpha", "beta", "alpha", "beta"}
 	for i, queue := range queues {
 		require.NoError(t, b.PublishMessage("", queue, &protocol.Message{Body: []byte(queue)}))
-		message, tag, _, err := b.getMessageForChannel(queue, false, conn.ID, ch.ID)
+		message, tag, _, err := b.getMessageForChannel(queue, false, conn.ID, ch.ID, nil)
 		require.NoError(t, err)
 		require.Equal(t, queue, string(message.Body))
 		ch.TrackDelivery(uint64(i+1), tag, "", true)
