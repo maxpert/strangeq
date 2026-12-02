@@ -30,7 +30,7 @@ func (m *Machine) claimBatch(c QueueCommand, q *queueState, sess *sessionState) 
 	}
 	first := q.claim(sess)
 	if first.Code != "" {
-		return outcome{Code: first.Code, Ready: uint64(len(q.Ready))}
+		return outcome{Code: first.Code, Ready: uint64(q.readyLen())}
 	}
 
 	// Allow one oversized first message to use the ordinary single-message
@@ -51,7 +51,7 @@ func (m *Machine) claimBatch(c QueueCommand, q *queueState, sess *sessionState) 
 		batch.BatchCount++
 		remainingBytes -= size
 	}
-	batch.Ready = uint64(len(q.Ready))
+	batch.Ready = uint64(q.readyLen())
 	return batch
 }
 

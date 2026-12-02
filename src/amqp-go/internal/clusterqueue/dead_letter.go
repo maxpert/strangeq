@@ -72,7 +72,8 @@ func (m *Machine) stageDeadLetterWithReason(q *queueState, message messageState,
 	id := s.LastDeadLetter
 	s.putDeadLetter(id, pendingDeadLetter{
 		DeadLetterTransfer: DeadLetterTransfer{ID: id, Source: q.name, Policy: *q.Spec.DeadLetter, Rejected: rejectedAt, Reason: reason},
-		Message:            message,
+		// Its own cold body: one from a refill slab would keep the whole slab while it waits.
+		Message: message.ownCold(),
 	})
 	s.deadLetterIDs = append(s.deadLetterIDs, id)
 }

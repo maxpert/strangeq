@@ -17,6 +17,10 @@ func (m *Machine) HeadLeaseSplits() int {
 		for _, message := range queue.Ready {
 			count(message)
 		}
+		_ = queue.tail.each(func(message messageState) error {
+			count(message)
+			return nil
+		})
 		for _, session := range queue.Sessions {
 			for _, message := range session.Flights {
 				count(message)

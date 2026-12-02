@@ -124,6 +124,13 @@
 - Dead-lettering into a queue that has consumers no longer copies the message body.
   A dead-letter queue with no consumers, or deeper than 4,096 messages, still gets
   copies.
+- A deep queue keeps its backlog in a compact form. Past 16,384 ready messages, new
+  journal-backed messages are stored as 16-byte records in chunks of 4,096. Each
+  chunk moves back to the head of the queue as consumers reach it. Ready-message
+  bookkeeping falls from 221 to about 20 bytes per message, so a shard now holds up to
+  8,000,000 messages (was 2,000,000). An unacked message keeps at most 128 refilled
+  bodies alive, and a pending dead letter keeps none. Delivery order, TTL, requeue
+  position, max-length, purge, snapshots and restart recovery stay as before.
 - Several consumers calling `basic.consume` on a new queue at the same time all attach.
   Before, some got `541 INTERNAL_ERROR`.
 - Queue and exchange declare, delete, purge and bind retry during a leader change

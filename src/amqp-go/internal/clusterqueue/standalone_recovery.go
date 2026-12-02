@@ -25,10 +25,11 @@ func (m *Machine) discardTransientMessages() QueueResponse {
 		}
 
 		var discard []bool
-		for i, message := range q.Ready {
+		i := 0
+		check := func(message messageState) error {
 			transient, err := message.transientOnRestart()
 			if err != nil {
-				return QueueResponse{storageErr: err}
+				return err
 			}
 			if transient {
 				if message.Body == nil {
@@ -36,35 +37,54 @@ func (m *Machine) discardTransientMessages() QueueResponse {
 						checksumScratch = new([64 << 10]byte)
 					}
 					if err := message.cold.verifyRestartHeader(checksumScratch[:]); err != nil {
-						return QueueResponse{storageErr: err}
+						return err
 					}
 				}
 				if discard == nil {
-					discard = make([]bool, len(q.Ready))
+					discard = make([]bool, q.readyLen())
 				}
 				discard[i] = true
 			}
+			i++
+			return nil
+		}
+		for _, message := range q.Ready {
+			if err := check(message); err != nil {
+				return QueueResponse{storageErr: err}
+			}
+		}
+		if err := q.tail.each(check); err != nil {
+			return QueueResponse{storageErr: err}
 		}
 		if discard == nil {
 			continue
 		}
-
+		drop := func(message messageState) {
+			discarded++
+			if size := message.logicalBodySize(); size > 0 {
+				q.readyBytes -= uint64(size)
+			}
+			q.deleteExpiration(message.ID)
+			m.removeBody(message)
+		}
+		// Head then tail: drops reach the outbox in ID order, whatever the split.
 		kept := q.Ready[:0]
 		for i, message := range q.Ready {
 			if discard[i] {
-				discarded++
-				if size := message.logicalBodySize(); size > 0 {
-					q.readyBytes -= uint64(size)
-				}
-				q.deleteExpiration(message.ID)
-				m.removeBody(message)
+				drop(message)
 			} else {
 				kept = append(kept, message)
 			}
 		}
+		if q.tail.n != 0 {
+			q.tail.filter(discard[len(q.Ready):], drop)
+		}
 		clear(q.Ready[len(kept):])
 		if len(kept) == 0 {
 			kept = nil
+			if q.tail.n != 0 {
+				kept = q.refillHead(make([]messageState, 0, q.tail.pending()))
+			}
 		}
 		q.Ready = kept
 	}

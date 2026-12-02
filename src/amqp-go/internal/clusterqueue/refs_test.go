@@ -346,11 +346,18 @@ func TestSmallBodiesGetRefsAndBoundedHeapCopy(t *testing.T) {
 		require.NoError(t, publishJournaled(t, refs, wire, counters.source(wire, 0, int64(len(wire)), 0)).Err())
 		require.NoError(t, publishJournaled(t, plain, wire, nil).Err())
 	}
-	ready := refs.state.Queues[queueName].Ready
-	require.Len(t, ready, count)
-	for i, message := range ready {
+	q := refs.state.Queues[queueName]
+	require.Equal(t, count, q.readyLen())
+	i := 0
+	hasRef := func(message messageState) error {
 		require.NotNil(t, message.cold, "message %d", i)
+		i++
+		return nil
 	}
+	for _, message := range q.Ready {
+		require.NoError(t, hasRef(message))
+	}
+	require.NoError(t, q.tail.each(hasRef))
 	require.LessOrEqual(t, refs.state.inlineBytes, uint64(maxInlineBodyBytes))
 
 	claimed := 0

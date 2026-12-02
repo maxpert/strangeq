@@ -4,6 +4,7 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"sync"
 	"sync/atomic"
 )
 
@@ -52,6 +53,14 @@ type journalPunchCounters struct{ passes, bytes, syncs, failures atomic.Uint64 }
 
 type journalByteRange struct{ start, end int64 }
 
+// retentionScratch holds retentionStats' range lists between calls. A deep
+// backlog leases hundreds of thousands of spans, and a metrics scrape every few
+// seconds must not allocate per span each time.
+type retentionScratch struct {
+	mu                       sync.Mutex
+	leased, pinned, deferred []journalByteRange
+}
+
 // retentionStats measures the holders of the journal's bytes. It copies the
 // retention maps under the read lock, then does the sorting without it. punch
 // may be nil.
@@ -65,6 +74,9 @@ func (s *journalSegmentStorage) retentionStats(punch *journalPunchCounters) Jour
 		stats.PunchSyncs, stats.PunchFailures = punch.syncs.Load(), punch.failures.Load()
 	}
 
+	scratch := &s.retentionScratch
+	scratch.mu.Lock()
+	defer scratch.mu.Unlock()
 	s.mu.RLock()
 	extents := slices.Clone(s.manifest.extents)
 	covered := 0
@@ -80,7 +92,7 @@ func (s *journalSegmentStorage) retentionStats(punch *journalPunchCounters) Jour
 		root[i] = s.processRoots != nil && s.processRoots.pinsReplay(extent.id)
 	}
 	end := s.end
-	var leased, pinned, deferred []journalByteRange
+	leased, pinned, deferred := scratch.leased[:0], scratch.pinned[:0], scratch.deferred[:0]
 	oldest := int64(math.MaxInt64)
 	for _, spans := range s.retainedByExtent {
 		for span := range spans {
@@ -111,9 +123,12 @@ func (s *journalSegmentStorage) retentionStats(punch *journalPunchCounters) Jour
 	if oldest != math.MaxInt64 && end > oldest {
 		stats.OldestLeaseLagBytes = uint64(end - oldest)
 	}
+	used := [3]int{len(leased), len(pinned) + len(leased), len(deferred)}
 	leased = mergeJournalByteRanges(leased)
-	held := mergeJournalByteRanges(slices.Concat(leased, pinned))
-	stats.DeferredRetiringBytes = uint64(journalByteRangeBytes(mergeJournalByteRanges(deferred), math.MinInt64, math.MaxInt64))
+	held := mergeJournalByteRanges(append(pinned, leased...))
+	deferred = mergeJournalByteRanges(deferred)
+	scratch.leased, scratch.pinned, scratch.deferred = keepScratch(leased, used[0]), keepScratch(held, used[1]), keepScratch(deferred, used[2])
+	stats.DeferredRetiringBytes = uint64(journalByteRangeBytes(deferred, math.MinInt64, math.MaxInt64))
 	for i, extent := range extents {
 		if i == len(extents)-1 {
 			stats.ActiveBytes = uint64(max(end-extent.base, 0))
@@ -136,6 +151,15 @@ func (s *journalSegmentStorage) retentionStats(punch *journalPunchCounters) Jour
 		}
 	}
 	return stats
+}
+
+// keepScratch is the list to keep for the next call: s, or nil once s is four
+// times larger than this call needed, so a drained backlog gives its peak back.
+func keepScratch(s []journalByteRange, used int) []journalByteRange {
+	if cap(s) > 4*used+64 {
+		return nil
+	}
+	return s
 }
 
 // mergeJournalByteRanges sorts the ranges and joins those that touch or overlap.

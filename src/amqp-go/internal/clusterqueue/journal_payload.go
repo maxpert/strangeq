@@ -76,11 +76,47 @@ func (origin journalBodyOrigin) build(id MessageID, body []byte, dict *batchDict
 	if origin.source == nil || len(body) == 0 {
 		return messageState{ID: id, Body: joinEnvelope(header, body), Head: uint16(len(header))}, nil
 	}
+	cold := new(journalBody)
+	if err := origin.coldBody(cold, body, header, dict, entry); err != nil {
+		return messageState{}, err
+	}
+	message := messageState{ID: id, cold: cold, Head: uint16(len(header))}
+	if len(body) >= minJournalBodyBytes {
+		// Retain only after checksum provenance and source ownership exist.
+		// Certified commands share one charged backing; other callers get a copy.
+		origin.hotPayloads.admit(cold, body, origin.hotCommand)
+	} else if origin.state != nil && origin.state.inlineBytes+uint64(cold.size) <= maxInlineBodyBytes {
+		// A cache only. The cold body stays authoritative and nothing replicated reads this copy.
+		message.Body, message.inline = joinEnvelope(header, body), true
+		origin.state.inlineBytes += uint64(cold.size)
+	}
+	return message, nil
+}
+
+// compactable reports whether a record of body can live in a ready tail as a packed record: its
+// source owns a span and can be retained, and it needs no assignment digest.
+func (origin journalBodyOrigin) compactable(body []byte) bool {
+	if origin.source == nil || len(body) == 0 {
+		return false
+	}
+	if _, ok := origin.source.(interface {
+		Retain() (io.ReaderAt, func(), error)
+	}); !ok {
+		return false
+	}
+	_, assignment := origin.source.(assignmentJournalEntry)
+	return !assignment || len(body) < minJournalBodyBytes || len(body) > maxAssignmentReferenceBody
+}
+
+// coldBody fills cold with the journal body of one record whose source is not nil and whose body
+// is not empty: its span ref, checksum, span lease, dictionary head and assignment digest. It
+// caches nothing. It fills in place so the 144-byte body is never copied.
+func (origin journalBodyOrigin) coldBody(cold *journalBody, body, header []byte, dict *batchDict, entry int) error {
 	// applyCommand refuses a source without a span before any record is built.
 	span, _ := hasJournalSpan(origin.source)
 	ref, err := origin.bodyRef(span, len(body))
 	if err != nil {
-		return messageState{}, err
+		return err
 	}
 	large := len(body) >= minJournalBodyBytes
 	// Apply's candidate command may borrow its whole input allocation. Never
@@ -102,7 +138,7 @@ func (origin journalBodyOrigin) build(id MessageID, body []byte, dict *batchDict
 		checksum = crc32.Checksum(body, journalBodyChecksum)
 	}
 	ref.CRC = checksum
-	cold := &journalBody{
+	*cold = journalBody{
 		journalBodyOrigin: coldOrigin,
 		size:              len(header) + len(body),
 		checksum:          checksum,
@@ -114,13 +150,13 @@ func (origin journalBodyOrigin) build(id MessageID, body []byte, dict *batchDict
 		if origin.state != nil {
 			lease, err := acquireSpanLease(origin.state, source, ref.SpanStart, ref.SpanEnd)
 			if err != nil {
-				return messageState{}, err
+				return err
 			}
 			cold.lease = lease
 		} else {
 			_, release, err := source.Retain()
 			if err != nil {
-				return messageState{}, err
+				return err
 			}
 			// Encoders use the immutable reader. Their separate Group pin
 			// lasts through encoding even if an ACK releases this owner. The
@@ -130,24 +166,14 @@ func (origin journalBodyOrigin) build(id MessageID, body []byte, dict *batchDict
 	}
 	if header != nil {
 		if cold.head, err = dict.acquireHead(origin, coldOrigin.source, span, entry); err != nil {
-			return messageState{}, err
+			return err
 		}
 	}
 	if _, ok := origin.source.(assignmentJournalEntry); ok && large && len(body) <= maxAssignmentReferenceBody {
 		digest := sha256.Sum256(body)
 		cold.assignmentDigest = &digest
 	}
-	message := messageState{ID: id, cold: cold, Head: uint16(len(header))}
-	if large {
-		// Retain only after checksum provenance and source ownership exist.
-		// Certified commands share one charged backing; other callers get a copy.
-		origin.hotPayloads.admit(cold, body, origin.hotCommand)
-	} else if origin.state != nil && origin.state.inlineBytes+uint64(cold.size) <= maxInlineBodyBytes {
-		// A cache only. The cold body stays authoritative and nothing replicated reads this copy.
-		message.Body, message.inline = joinEnvelope(header, body), true
-		origin.state.inlineBytes += uint64(cold.size)
-	}
-	return message, nil
+	return nil
 }
 
 // joinEnvelope returns header followed by body in one new allocation. A nil header is a plain copy of body.
@@ -263,6 +289,10 @@ func (m *Machine) ReleaseJournalSources() {
 		for _, message := range queue.Ready {
 			message.releaseJournalSource()
 		}
+		_ = queue.tail.each(func(message messageState) error {
+			message.releaseJournalSource()
+			return nil
+		})
 		for _, session := range queue.Sessions {
 			for _, message := range session.Flights {
 				message.releaseJournalSource()

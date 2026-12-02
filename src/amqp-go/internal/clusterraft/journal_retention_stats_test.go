@@ -2,6 +2,7 @@ package clusterraft
 
 import (
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -158,4 +159,50 @@ func TestNodeJournalPairRetentionStatsSumsStreamsOverTheSharedQuota(t *testing.T
 	require.Equal(t, uint64(limit), got.Limit)
 	require.Equal(t, zero.Extents+one.Extents, got.Extents)
 	require.Equal(t, zero.ActiveBytes+one.ActiveBytes, got.ActiveBytes)
+}
+
+// A metrics scrape reads the retention stats every few seconds. With a deep backlog the journal
+// holds a lease on hundreds of thousands of spans, and a scrape that allocates per span turns a
+// stalled broker into a 10 MiB/s allocator (f6g: 54 MB per scrape at 2M ready). After the first
+// call the stats must reuse their scratch, so a call allocates nothing per span.
+func TestJournalRetentionStatsReusesScratchPerScrape(t *testing.T) {
+	s := retentionStatsFixture()
+	const spans = 50_000
+	leased := make(map[journalRetirementRange]uint64, spans)
+	for i := range int64(spans) {
+		leased[journalRetirementRange{group: 9, start: i * 20, end: i*20 + 10}] = 1
+	}
+	s.retainedByExtent = map[int64]map[journalRetirementRange]uint64{0: leased}
+	s.manifest.extents[0].sealedBytes = spans * 20
+	for i := 1; i < len(s.manifest.extents); i++ {
+		s.manifest.extents[i].base += spans * 20
+	}
+	s.end += spans * 20
+	s.manifest.checkpoint.end += spans * 20
+	want := s.retentionStats(nil)
+	require.Equal(t, uint64(spans*10), want.LeasedBytes)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	got := s.retentionStats(nil)
+	runtime.ReadMemStats(&after)
+	require.Equal(t, want, got)
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(64<<10),
+		"a repeated stats call allocated per span (%d spans)", spans)
+}
+
+// The scratch is kept for the next scrape, not forever: once the backlog drains, the next call
+// gives the peak back.
+func TestJournalRetentionStatsScratchShrinksAfterDrain(t *testing.T) {
+	s := retentionStatsFixture()
+	leased := make(map[journalRetirementRange]uint64, 10_000)
+	for i := range int64(10_000) {
+		leased[journalRetirementRange{group: 9, start: i * 20, end: i*20 + 10}] = 1
+	}
+	base := s.retainedByExtent
+	s.retainedByExtent = map[int64]map[journalRetirementRange]uint64{0: leased}
+	s.retentionStats(nil)
+	require.GreaterOrEqual(t, cap(s.retentionScratch.leased), 10_000)
+	s.retainedByExtent = base
+	s.retentionStats(nil)
+	require.Less(t, cap(s.retentionScratch.leased)+cap(s.retentionScratch.pinned), 1000, "the drained peak is still held")
 }

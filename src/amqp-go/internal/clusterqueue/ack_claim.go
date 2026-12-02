@@ -20,7 +20,7 @@ func validAckAndClaimCommand(c QueueCommand) bool {
 func (m *Machine) ackAndClaim(c QueueCommand, q *queueState, sess *sessionState) outcome {
 	for i, attempt := range c.Attempts {
 		if err := m.settle(q, sess, AckMessage, attempt, 0); err != nil {
-			return outcome{Settled: uint64(i), Code: errorsToCode[err], Ready: uint64(len(q.Ready))}
+			return outcome{Settled: uint64(i), Code: errorsToCode[err], Ready: uint64(q.readyLen())}
 		}
 	}
 	last := m.claimBatch(c, q, sess)

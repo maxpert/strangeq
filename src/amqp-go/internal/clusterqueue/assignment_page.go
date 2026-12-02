@@ -112,7 +112,7 @@ func (m *Machine) captureAssignmentDeliveries(request AssignmentRequest) ([]Deli
 // readyCount is the depth of a queue that a read has just resolved.
 func (m *Machine) readyCount(queue string) uint64 {
 	if q := m.state.Queues[queue]; q != nil {
-		return uint64(len(q.Ready))
+		return uint64(q.readyLen())
 	}
 	return 0
 }

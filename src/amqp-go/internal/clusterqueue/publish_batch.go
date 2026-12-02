@@ -404,8 +404,8 @@ const depthReplyFloor = 2
 // reports while it has dead letters that no destination holds yet.
 func (m *Machine) withDepth(q *queueState, reply QueueResponse) QueueResponse {
 	deadLettering := m.DeadLettering(q.name)
-	if len(q.Ready) >= depthReplyFloor || deadLettering != 0 {
-		reply.Queue = QueueInfo{Ready: uint64(len(q.Ready)), Consumers: q.consumers, DeadLettering: deadLettering}
+	if q.readyLen() >= depthReplyFloor || deadLettering != 0 {
+		reply.Queue = QueueInfo{Ready: uint64(q.readyLen()), Consumers: q.consumers, DeadLettering: deadLettering}
 	}
 	return reply
 }
@@ -416,7 +416,7 @@ func (m *Machine) withDepth(q *queueState, reply QueueResponse) QueueResponse {
 // their source bodies only until those consumers settle them.
 func (q *queueState) withConsumers(reply QueueResponse) QueueResponse {
 	if q.consumers != 0 {
-		reply.Queue = QueueInfo{Ready: uint64(len(q.Ready)), Unacknowledged: q.unacked, Consumers: q.consumers}
+		reply.Queue = QueueInfo{Ready: uint64(q.readyLen()), Unacknowledged: q.unacked, Consumers: q.consumers}
 	}
 	return reply
 }

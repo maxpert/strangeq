@@ -31,7 +31,7 @@ const (
 // maxIndexedMessages and maxIndexedBodyBytes cap a shard by reference, so they do not
 // reflect heap use. maxSplicedBytes caps the replicated sum of messageState.Spliced per shard.
 const (
-	maxIndexedMessages  = 2_000_000
+	maxIndexedMessages  = 8_000_000
 	maxIndexedBodyBytes = 1 << 40
 	maxInlineBodyBytes  = 8 << 20
 	maxSplicedBytes     = 8 << 20
@@ -135,6 +135,8 @@ type queueState struct {
 	// front of it. It is only a hint: readyGap checks it still holds.
 	readyBuf   []messageState
 	readyFront int
+	// tail holds the ready messages after Ready once the head is deep (see tail.go).
+	tail readyTail
 }
 
 type sessionState struct {
@@ -510,7 +512,7 @@ func (q *queueState) info(name string) QueueInfo {
 	}
 	return QueueInfo{
 		Name: name, Incarnation: q.ID, NextSession: next, QueueSpec: q.Spec,
-		Ready: uint64(len(q.Ready)), Consumers: q.consumers, Unacknowledged: q.unacked,
+		Ready: uint64(q.readyLen()), Consumers: q.consumers, Unacknowledged: q.unacked,
 	}
 }
 
@@ -549,11 +551,17 @@ func (m *Machine) removeQueue(name string, q *queueState) uint64 {
 }
 
 func (m *Machine) purge(q *queueState) uint64 {
-	count := uint64(len(q.Ready))
-	for _, message := range q.Ready {
+	count := uint64(q.readyLen())
+	drop := func(message messageState) error {
 		q.deleteExpiration(message.ID)
 		m.removeBody(message)
+		return nil
 	}
+	for _, message := range q.Ready {
+		_ = drop(message)
+	}
+	_ = q.tail.each(drop)
+	q.tail = readyTail{}
 	q.Ready = nil
 	q.readyBuf, q.readyFront = nil, 0
 	q.readyBytes = 0
@@ -911,14 +919,33 @@ func (q *queueState) touch(nowUnixNS int64) {
 	}
 }
 
+// readyHas reports whether a ready message has ID id.
+func (q *queueState) readyHas(id MessageID) bool {
+	i := sort.Search(len(q.Ready), func(i int) bool { return q.Ready[i].ID >= id })
+	return i < len(q.Ready) && q.Ready[i].ID == id || q.tail.has(id)
+}
+
+// readyLen is the queue's ready depth: the head and the tail.
+func (q *queueState) readyLen() int { return len(q.Ready) + q.tail.n }
+
+// pushReady appends message, which is newer than every ready message.
 func (q *queueState) pushReady(message messageState) {
+	q.readyBytes += uint64(message.logicalBodySize())
+	if q.tail.n != 0 {
+		q.tail.pushGeneral(message)
+		return
+	}
+	q.appendHead(message)
+}
+
+// appendHead appends message to Ready without counting its bytes.
+func (q *queueState) appendHead(message messageState) {
 	grown := len(q.Ready) == cap(q.Ready)
 	q.Ready = append(q.Ready, message)
 	if grown {
 		// The old array is garbage now; the hint must not keep it alive.
 		q.readyBuf, q.readyFront = nil, 0
 	}
-	q.readyBytes += uint64(message.logicalBodySize())
 }
 
 func (q *queueState) popReadyHead() messageState {
@@ -927,11 +954,40 @@ func (q *queueState) popReadyHead() messageState {
 	q.Ready = q.Ready[1:]
 	q.readyFront++
 	if len(q.Ready) == 0 {
-		q.Ready = nil
-		q.readyBuf, q.readyFront = nil, 0
+		// readyBuf, when set, is the emptied head's array or garbage: a capture clones Ready.
+		buf := q.readyBuf
+		q.Ready, q.readyBuf, q.readyFront = nil, nil, 0
+		if q.tail.n != 0 {
+			// An array grown for a deep head (a requeue's gap) is not kept for chunk-sized refills.
+			if cap(buf) < q.tail.pending() || cap(buf) > 2*tailChunkRecords {
+				buf = make([]messageState, 0, tailChunkRecords)
+			} else {
+				// Cleared, so no stale message keeps a refill slab alive.
+				buf = buf[:cap(buf)]
+				clear(buf)
+				buf = buf[:0]
+			}
+			q.Ready = q.refillHead(buf)
+			// The refilled head keeps its array as the hint, so the next refill reuses it.
+			q.readyBuf = q.Ready[:cap(q.Ready)]
+		}
 	}
 	q.readyBytes -= uint64(head.logicalBodySize())
 	return head
+}
+
+// refillHead appends the tail's first chunk to dst and returns it. A packed record's expiry base
+// goes into the expirations map, which holds every head message's expiry.
+func (q *queueState) refillHead(dst []messageState) []messageState {
+	c := q.tail.chunks[0]
+	for i := range c.n {
+		if base := c.base(i); base != 0 {
+			if id := c.id(i); q.expirations[id] == 0 {
+				q.setExpiration(id, base)
+			}
+		}
+	}
+	return q.tail.refill(dst)
 }
 
 // readyGap is how many free slots lie in front of Ready in readyBuf, or 0
@@ -949,14 +1005,24 @@ func (q *queueState) readyGap() int {
 // it moves the shorter head side into the free slots in front of Ready, and
 // when there are none it moves Ready into a new array with room in front, so
 // requeues to the head cost amortized O(1) however deep the queue is.
+//
+// I1 holds for any head and tail split: where the tail starts below message,
+// as on a replica that restored a snapshot (restore splits by count, the log
+// by history), whole tail chunks move into the head until message is older
+// than the tail. The bytes stay counted; only their place changes.
 func (q *queueState) insertReady(message messageState) {
+	for q.tail.n != 0 && message.ID > q.tail.firstID() {
+		q.Ready = q.refillHead(q.Ready)
+		// The append may have moved Ready; the hint must not keep an old array alive.
+		q.readyBuf, q.readyFront = nil, 0
+	}
 	n := len(q.Ready)
 	i := sort.Search(n, func(i int) bool { return q.Ready[i].ID > message.ID })
+	q.readyBytes += uint64(message.logicalBodySize())
 	if i == n {
-		q.pushReady(message)
+		q.appendHead(message)
 		return
 	}
-	q.readyBytes += uint64(message.logicalBodySize())
 	if i > n/2 {
 		grown := n == cap(q.Ready)
 		q.Ready = slices.Insert(q.Ready, i, message)
@@ -979,7 +1045,7 @@ func (q *queueState) insertReady(message messageState) {
 }
 
 func (q *queueState) exceedsRejectLimit() bool {
-	if q.Spec.hasMaxLength() && int64(len(q.Ready)) >= q.Spec.maxLength() {
+	if q.Spec.hasMaxLength() && int64(q.readyLen()) >= q.Spec.maxLength() {
 		return true
 	}
 	if q.Spec.hasMaxLengthBytes() && int64(q.readyBytes) >= q.Spec.maxLengthBytes() {
@@ -1042,8 +1108,8 @@ func (m *Machine) evictHeadMaxLen(q *queueState, nowUnixNS int64) {
 		return
 	}
 	for len(q.Ready) > 0 {
-		overCount := q.Spec.hasMaxLength() && int64(len(q.Ready)) > q.Spec.maxLength()
-		overBytes := q.Spec.hasMaxLengthBytes() && int64(q.readyBytes) > q.Spec.maxLengthBytes() && len(q.Ready) > 1
+		overCount := q.Spec.hasMaxLength() && int64(q.readyLen()) > q.Spec.maxLength()
+		overBytes := q.Spec.hasMaxLengthBytes() && int64(q.readyBytes) > q.Spec.maxLengthBytes() && q.readyLen() > 1
 		if !overCount && !overBytes {
 			return
 		}
@@ -1089,6 +1155,9 @@ func (m *Machine) publishBuild(q *queueState, body []byte, origin journalBodyOri
 	admission, err := m.publishAdmission(q, envelopeSize, credit)
 	if err != nil {
 		return failure(err)
+	}
+	if (q.tail.n != 0 || len(q.Ready) >= tailRouteDepth) && origin.compactable(body) {
+		return m.publishTail(q, body, origin, dict, entry, admission, logical, stored, nowUnixNS, effectiveExpiresAtMS(q, nowUnixNS, msgExpiresAtMS))
 	}
 	message, err := origin.build(q.LastMessage+1, body, dict, entry)
 	if err != nil {
@@ -1162,26 +1231,57 @@ func (m *Machine) appendReadyWithExpiry(q *queueState, message messageState, a p
 	q.assignReady()
 }
 
+// publishTail publishes a compactable record straight into the tail as a packed record: it builds
+// no message and caches no copy, and counts exactly what appendReadyWithExpiry counts for it.
+func (m *Machine) publishTail(q *queueState, body []byte, origin journalBodyOrigin, dict *batchDict, entry int, a publishAdmission, logical, stored int, nowUnixNS, expiresAtMS int64) QueueResponse {
+	var header []byte
+	if dict != nil {
+		header = dict.header(entry)
+	}
+	var cold journalBody
+	if err := origin.coldBody(&cold, body, header, dict, entry); err != nil {
+		return QueueResponse{storageErr: err}
+	}
+	q.LastMessage++
+	packed := m.accountStored(a, logical, stored, true, false, len(header) != 0, 0)
+	q.readyBytes += uint64(max(packed, cold.size))
+	if base := q.tail.pushCold(q.LastMessage, &cold, a.reserve, packed, expiresAtMS, true); base != expiresAtMS {
+		q.setExpiration(q.LastMessage, expiresAtMS)
+	}
+	m.evictHeadMaxLen(q, nowUnixNS)
+	q.assignReady()
+	return QueueResponse{Result: Result{MessageID: q.LastMessage}}
+}
+
 func (m *Machine) accountMessage(message *messageState, a publishAdmission, logical, stored int) {
 	message.DeadLetterReserve = a.reserve
-	if logical > stored {
-		message.LogicalSize = logical
+	if packed := m.accountStored(a, logical, stored, message.cold != nil, message.inline, message.Head != 0, message.Spliced); packed != 0 {
+		message.LogicalSize = packed
+	}
+}
+
+// accountStored counts one new message and returns its LogicalSize.
+func (m *Machine) accountStored(a publishAdmission, logical, stored int, cold, inline, headed bool, spliced uint32) int {
+	if logical <= stored {
+		logical = 0
+	} else {
 		m.state.packingSavings += uint64(logical - stored)
 	}
-	if message.cold != nil && !message.inline {
+	if cold && !inline {
 		m.state.coldBytes += uint64(stored)
 	}
-	if message.cold == nil {
+	if !cold {
 		m.state.unrefBytes += uint64(stored)
 	}
-	if message.Head != 0 {
+	if headed {
 		m.state.headed++
 	}
-	m.state.splicedBytes += uint64(message.Spliced)
+	m.state.splicedBytes += uint64(spliced)
 	m.state.bodies += a.size
 	m.state.deadLetterCopyBytes += a.copyBytes
 	m.state.deadLetterCopySlots += a.copySlots
 	m.state.messages++
+	return logical
 }
 
 func (m *Machine) removeBody(message messageState) {
@@ -1338,7 +1438,7 @@ func (m *Machine) applyOperation(c QueueCommand, q *queueState, sess *sessionSta
 			m.expireHeadReady(q, c.NowUnixNS)
 		}
 		result := q.claim(sess)
-		result.Ready = uint64(len(q.Ready))
+		result.Ready = uint64(q.readyLen())
 		return result
 	case ClaimBatch:
 		if c.NowUnixNS > 0 {

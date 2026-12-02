@@ -47,6 +47,8 @@ type journalSegmentStorage struct {
 	processRoots    *journalProcessRoots
 	quota           *journalSegmentQuota
 	checkpointFloor atomic.Int64
+	// retentionScratch is retentionStats' own; its mutex serializes the stats.
+	retentionScratch retentionScratch
 
 	// The punch worker's state. punchUnsynced is the worker's own: the bytes it
 	// punched per extent that no sync has covered yet.

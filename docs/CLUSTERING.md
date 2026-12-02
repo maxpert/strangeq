@@ -412,7 +412,7 @@ Behavior that differs from RabbitMQ:
 Operational limits:
 
 - The shard count is fixed for the life of the cluster. One queue lives on one shard.
-- Each shard holds up to 4,096 queues, 2,000,000 messages and 8,192 consumer sessions.
+- Each shard holds up to 4,096 queues, 8,000,000 messages and 8,192 consumer sessions.
 - Removing a broker via `remove_node` writes a permanent retirement tombstone; retired
   node IDs cannot rejoin, and a lost original voter's disk shouldn't be rebuilt with
   `--initialize-cluster`.

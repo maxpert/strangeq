@@ -198,7 +198,7 @@ func (e *refEncoder) compose(m messageState, attempt uint64, expiresAtMS int64, 
 
 func (m *Machine) hasMessageExpirations() bool {
 	for _, q := range m.state.Queues {
-		if len(q.expirations) != 0 {
+		if len(q.expirations) != 0 || q.tail.expiring() {
 			return true
 		}
 	}
@@ -207,15 +207,27 @@ func (m *Machine) hasMessageExpirations() bool {
 
 func (m *Machine) encodeRefSnapshot(prefixes [][]byte) ([]byte, []clusterproposal.BodyRef, error) {
 	s := &m.state
-	e := refEncoder{hasExpirations: m.hasMessageExpirations()}
+	// Every message has at most one body ref and one head ref; sizing refs once spares the
+	// copies of a growing slice, which at the message cap are several times the state.
+	e := refEncoder{hasExpirations: m.hasMessageExpirations(), refs: make([]clusterproposal.BodyRef, 0, s.messages+s.headed)}
 	header := refSnapshotHeader{Format: machineFormat, Queues: make(map[string]refQueueCounts, len(s.Queues))}
 	for _, name := range m.queueNames() {
 		q := s.Queues[name]
-		counts := refQueueCounts{Ready: uint64(len(q.Ready))}
+		counts := refQueueCounts{Ready: uint64(q.readyLen())}
+		ready := func(message messageState, base int64) error {
+			exp := q.expiration(message.ID)
+			if exp == 0 {
+				exp = base
+			}
+			return e.recordWithExpiry(message, 0, exp)
+		}
 		for _, message := range q.Ready {
-			if err := e.recordWithExpiry(message, 0, q.expiration(message.ID)); err != nil {
+			if err := ready(message, 0); err != nil {
 				return nil, nil, err
 			}
+		}
+		if err := q.tail.eachBase(ready); err != nil {
+			return nil, nil, err
 		}
 		for _, id := range slices.Sorted(maps.Keys(q.Sessions)) {
 			sess := q.Sessions[id]
@@ -238,6 +250,7 @@ func (m *Machine) encodeRefSnapshot(prefixes [][]byte) ([]byte, []clusterproposa
 			sess.Flights = nil
 		}
 		q.Ready = nil
+		q.tail = readyTail{}
 		q.expirations = nil
 		header.Queues[name] = counts
 	}
@@ -317,6 +330,8 @@ type refDecoder struct {
 	lastExpiresAt  int64
 	// prevHead is the dictionary header of the record before on this page, or nil.
 	prevHead *journalHead
+	// into, when set, receives the next cold body instead of a new allocation.
+	into *journalBody
 }
 
 func (d *refDecoder) nextPage() error {
@@ -466,7 +481,11 @@ func (d *refDecoder) message(reserve uint16, flight bool, prevAttempt AttemptID)
 	if err != nil {
 		return m, 0, err
 	}
-	m.cold = &journalBody{
+	m.cold = d.into
+	if m.cold == nil {
+		m.cold = new(journalBody)
+	}
+	*m.cold = journalBody{
 		journalBodyOrigin: journalBodyOrigin{source: lease.reader, offset: int64(ref.Offset)},
 		size:              size, checksum: ref.CRC, ref: ref, lease: lease, splice: splice,
 	}
@@ -553,17 +572,32 @@ func (m *Machine) buildRefState(next *machineState, data []byte, refs []clusterp
 			return err
 		}
 		reserve := q.Spec.DeadLetter.reserve(name)
-		q.Ready = make([]messageState, 0, counts.Ready)
+		q.Ready = make([]messageState, 0, min(counts.Ready, tailRouteDepth))
+		// A packed record copies what it keeps from its cold body, so the body is decoded into
+		// scratch and moved to the heap only for a message that stays one.
+		var scratch journalBody
+		d.into = &scratch
 		for range counts.Ready {
 			message, _, err := d.message(reserve, false, 0)
 			if err != nil {
 				return err
 			}
-			q.Ready = append(q.Ready, message)
-			if d.lastExpiresAt > 0 {
-				q.setExpiration(message.ID, d.lastExpiresAt)
+			// Restore splits by count; a log replica's split follows its history. Nothing reads
+			// the split: insertReady keeps ID order for any split.
+			exp := d.lastExpiresAt
+			switch {
+			case q.tail.n == 0 && len(q.Ready) < tailRouteDepth:
+				q.Ready = append(q.Ready, message.ownCold())
+			case message.packable():
+				if q.tail.pushCold(message.ID, message.cold, message.DeadLetterReserve, message.LogicalSize, exp, true) == exp {
+					exp = 0 // the record's run holds it
+				}
+			default:
+				q.tail.pushGeneral(message.ownCold())
 			}
+			q.setExpiration(message.ID, exp)
 		}
+		d.into = nil
 		if len(q.Ready) == 0 {
 			q.Ready = nil
 		}

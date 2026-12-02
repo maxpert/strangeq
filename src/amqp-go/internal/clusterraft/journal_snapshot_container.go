@@ -34,7 +34,12 @@ func isJournalSnapshotContainer(data []byte) bool {
 func (c journalSnapshotContainer) derivePins() journalPinSet {
 	var pins journalPinSet
 	for _, ref := range c.refs {
-		pins.spans = append(pins.spans, journalRetirementRange{start: ref.SpanStart, end: ref.SpanEnd})
+		// Refs of one span are mostly adjacent; skipping a repeat of the last span keeps the list
+		// near the span count rather than the ref count before the sort and compaction.
+		span := journalRetirementRange{start: ref.SpanStart, end: ref.SpanEnd}
+		if n := len(pins.spans); n == 0 || pins.spans[n-1] != span {
+			pins.spans = append(pins.spans, span)
+		}
 	}
 	slices.SortFunc(pins.spans, func(a, b journalRetirementRange) int {
 		if a.start != b.start {

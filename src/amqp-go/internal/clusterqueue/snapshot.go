@@ -44,6 +44,7 @@ func (m *Machine) CloneForSnapshot() Machine {
 	for name, original := range captured.state.Queues {
 		queue := *original
 		queue.Ready = slices.Clone(original.Ready)
+		queue.tail = original.tail.capture()
 		queue.readyBuf, queue.readyFront = nil, 0
 		queue.expirations = maps.Clone(original.expirations)
 		queue.Sessions = maps.Clone(original.Sessions)
@@ -135,14 +136,29 @@ func (s *machineState) validateQueue(q *queueState) error {
 	if len(q.exclusiveOwner) > 128 || (q.exclusiveOwner != "" && !q.Spec.Exclusive) {
 		return errors.New("invalid exclusive owner in snapshot")
 	}
-	messages := make(map[MessageID]bool, min(len(q.Ready), maxIndexedMessages))
-	attempts := make(map[AttemptID]bool)
-	for _, message := range q.Ready {
-		if err := s.validateMessage(q, messages, message); err != nil {
+	// Ready is in strictly increasing ID order, so only flights need a set to find a repeated ID.
+	var prev MessageID
+	ready := func(message messageState) error {
+		if message.ID <= prev {
+			return errors.New("invalid message in snapshot")
+		}
+		prev = message.ID
+		if err := s.validateMessage(q, nil, message); err != nil {
 			return err
 		}
 		q.readyBytes += uint64(message.logicalBodySize())
+		return nil
 	}
+	for _, message := range q.Ready {
+		if err := ready(message); err != nil {
+			return err
+		}
+	}
+	if err := q.tail.each(ready); err != nil {
+		return err
+	}
+	messages := make(map[MessageID]bool)
+	attempts := make(map[AttemptID]bool)
 	for id, sess := range q.Sessions {
 		if id == 0 || id > q.LastSession || sess == nil || sess.Owner == "" || len(sess.Owner) > 128 ||
 			sess.Deadline <= 0 || (sess.Gateway.Node == 0) != (sess.Gateway.Boot == 0) {
@@ -200,7 +216,7 @@ func (s *machineState) validateQueue(q *queueState) error {
 	}
 	slices.Sort(q.pushEligible)
 	for id, exp := range q.expirations {
-		if exp <= 0 || !messages[id] {
+		if exp <= 0 || !messages[id] && !q.readyHas(id) {
 			return errors.New("invalid message expiration in snapshot")
 		}
 	}
@@ -208,10 +224,12 @@ func (s *machineState) validateQueue(q *queueState) error {
 }
 
 func (s *machineState) validateMessage(q *queueState, seen map[MessageID]bool, message messageState) error {
-	if message.ID == 0 || message.ID > q.LastMessage || seen[message.ID] || message.DeadLetterReserve != q.Spec.DeadLetter.reserve(q.name) || message.DeadLetterCopyUsed {
+	if message.ID == 0 || message.ID > q.LastMessage || seen[message.ID] || seen != nil && q.readyHas(message.ID) || message.DeadLetterReserve != q.Spec.DeadLetter.reserve(q.name) || message.DeadLetterCopyUsed {
 		return errors.New("invalid message in snapshot")
 	}
-	seen[message.ID] = true
+	if seen != nil {
+		seen[message.ID] = true
+	}
 	return s.accountSnapshotMessage(message, q.name)
 }
 
