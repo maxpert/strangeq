@@ -94,6 +94,13 @@ func (a *clusterSingleSettlementBatch) waitAtIdle() bool {
 	return true
 }
 
+// settlesEveryOutstanding reports whether the batch holds every delivery its
+// channel still awaits a settlement for. A gather could then only wait for
+// deliveries that do not exist yet, and they need the credit this batch frees.
+func (a *clusterSingleSettlementBatch) settlesEveryOutstanding(channel *protocol.Channel) bool {
+	return channel != nil && channel.OutstandingWireTags() <= a.count
+}
+
 func (a *clusterSingleSettlementBatch) stopGather() {
 	if a.gatherReady != nil {
 		a.gatherTimer.Stop()

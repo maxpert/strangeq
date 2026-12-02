@@ -713,6 +713,15 @@ func (c *Channel) ResolveWireTag(wireTag uint64) (WireDeliveryRef, bool) {
 	return ref, ok
 }
 
+// OutstandingWireTags counts the deliveries on the channel that still await
+// a settlement from the client.
+func (c *Channel) OutstandingWireTags() int {
+	c.wireTagMu.Lock()
+	n := len(c.wireTagTable)
+	c.wireTagMu.Unlock()
+	return n
+}
+
 // TakeWireTag atomically resolves and removes the entry for a single wire tag.
 // A miss means the tag was already settled (duplicate ack, or a no-ack / stale
 // tag) and the caller must treat it as a no-op.

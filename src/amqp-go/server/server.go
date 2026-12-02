@@ -1695,7 +1695,8 @@ func (s *Server) processFrames(rt *connRuntime, done chan struct{}) {
 				s.releaseFrameBudget(conn, cost)
 				protocol.PutFrame(frame)
 				if (settlements.count == len(settlements.tags) ||
-					(len(conn.FrameQueue) == 0 && !settlements.waitAtIdle())) &&
+					(len(conn.FrameQueue) == 0 && (settlements.settlesEveryOutstanding(s.wireChannel(conn, settlements.channelID)) ||
+						!settlements.waitAtIdle()))) &&
 					s.flushClusterSingleSettlements(rt, settlements) {
 					return
 				}

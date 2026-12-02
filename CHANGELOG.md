@@ -92,6 +92,10 @@
   and applies committed entries sooner. A single-voter shard can start the next
   barrier write while applying the previous durable batch. See the measured
   [AMQP results](docs/BENCHMARKS.md#local-append-overlap-and-publish-admission).
+- On a cluster, a batch of single acks that covers every delivery still unacked on
+  its channel goes to the queue at once instead of waiting 250 µs for more acks,
+  since none can arrive until it frees credit. A 3-node prefetch-10 consumer on the
+  leader node moves 1.36× as many messages (5,144 to 6,986/s).
 - When active consumers are draining a queue near 16,384 ready messages or 8 MiB
   of estimated ready data, an ordered publisher waits for room for its next
   batch. Synchronous publishers use the reader's half-depth resume threshold.

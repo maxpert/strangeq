@@ -92,14 +92,14 @@ func testClusterAckGatherCombinesSparseWaves(t *testing.T, assignments bool, max
 		b := NewClusterBroker(submitter)
 		_, err := b.DeclareQueue(queue, true, false, false, nil)
 		require.NoError(t, err)
-		for _, body := range []string{"first", "skipped", "last"} {
+		for _, body := range []string{"first", "skipped", "last", "tail"} {
 			require.NoError(t, b.PublishMessage("", queue, &protocol.Message{Body: []byte(body)}))
 		}
 
 		srv := &Server{Broker: b, Log: zap.NewNop(), Config: testConfig()}
 		conn, output := newPipeConnWithFrames(t)
 		ch := protocol.NewChannel(1, conn)
-		ch.PrefetchCount.Store(3)
+		ch.PrefetchCount.Store(4)
 		conn.Channels.Store(ch.ID, ch)
 		rt := srv.runtimeFor(conn)
 		processed, delivered := make(chan struct{}), make(chan struct{})
@@ -134,7 +134,7 @@ func testClusterAckGatherCombinesSparseWaves(t *testing.T, assignments bool, max
 		var tags []uint64
 		var attempts []clusterqueue.AttemptID
 		var session *clusterSession
-		for _, body := range []string{"first", "skipped", "last"} {
+		for _, body := range []string{"first", "skipped", "last", "tail"} {
 			delivery := nextAckClaimDelivery(t, output, ch.ID, body)
 			tags = append(tags, delivery.DeliveryTag)
 			ref, ok := ch.ResolveWireTag(delivery.DeliveryTag)
@@ -147,7 +147,7 @@ func testClusterAckGatherCombinesSparseWaves(t *testing.T, assignments bool, max
 			attempts = append(attempts, entry.Attempt)
 		}
 		require.Equal(t, assignments, session.autoAssign)
-		require.EqualValues(t, 3, session.holds.Load())
+		require.EqualValues(t, 4, session.holds.Load())
 
 		push(encodeAckFrame(t, ch.ID, tags[0], false))
 		synctest.Wait()
@@ -163,23 +163,23 @@ func testClusterAckGatherCombinesSparseWaves(t *testing.T, assignments bool, max
 		if assignments {
 			require.Empty(t, output, "the control reply cannot overtake the blocked settlement")
 		}
-		require.EqualValues(t, 3, session.holds.Load(), "holds still include all uncommitted ACKs")
+		require.EqualValues(t, 4, session.holds.Load(), "holds still include all uncommitted ACKs")
 		info, err := b.describe(context.Background(), queue)
 		require.NoError(t, err)
-		require.EqualValues(t, 3, info.Unacknowledged, "holds still exist on the shard before apply")
+		require.EqualValues(t, 4, info.Unacknowledged, "holds still exist on the shard before apply")
 
 		releaseCommit()
 		class, method, _ = nextMethodFrame(t, output)
 		require.EqualValues(t, 50, class)
 		require.EqualValues(t, 11, method, "queue.declare-ok follows settlement")
 		synctest.Wait()
-		require.EqualValues(t, 1, session.holds.Load())
+		require.EqualValues(t, 2, session.holds.Load())
 		info, err = b.describe(context.Background(), queue)
 		require.NoError(t, err)
-		require.EqualValues(t, 1, info.Unacknowledged)
+		require.EqualValues(t, 2, info.Unacknowledged)
 		for i, tag := range tags {
 			_, tracked := ch.ResolveWireTag(tag)
-			require.Equal(t, i == 1, tracked, "the skipped wire tag stays outstanding")
+			require.Equal(t, i == 1 || i == 3, tracked, "the skipped and unacked wire tags stay outstanding")
 		}
 		require.Len(t, peer.acks, 1, "compatible sparse ACK waves must use one durable mutation")
 		ack := <-peer.acks
@@ -189,13 +189,22 @@ func testClusterAckGatherCombinesSparseWaves(t *testing.T, assignments bool, max
 
 		push(encodeAckFrame(t, ch.ID, tags[1], false))
 		synctest.Wait()
-		require.Empty(t, peer.acks, "the lone ACK starts a bounded gather")
+		require.Empty(t, peer.acks, "a lone ACK with another delivery outstanding starts a bounded gather")
 		time.Sleep(maxGather)
 		synctest.Wait()
 		require.Len(t, peer.acks, 1, "the lone ACK progresses at the deadline without a new frame")
 		ack = <-peer.acks
 		require.Equal(t, clusterqueue.AckMessage, ack.Kind)
 		require.Equal(t, attempts[1], ack.Attempt)
+
+		start := time.Now()
+		push(encodeAckFrame(t, ch.ID, tags[3], false))
+		synctest.Wait()
+		require.Len(t, peer.acks, 1, "an ACK that settles every outstanding delivery on its channel does not wait for a gather")
+		require.Zero(t, time.Since(start), "no gather deadline elapsed")
+		ack = <-peer.acks
+		require.Equal(t, clusterqueue.AckMessage, ack.Kind)
+		require.Equal(t, attempts[3], ack.Attempt)
 		require.Zero(t, session.holds.Load())
 	})
 }
