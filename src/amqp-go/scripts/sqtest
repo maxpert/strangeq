@@ -1,9 +1,14 @@
 #!/bin/zsh
-# sqtest [-full] [-j N] [-budget SEC] PKG...
+# sqtest [-x] [-full] [-j N] [-budget SEC] PKG...
 #
 # Runs every PKG whole under -race, split into N parallel shards of one test
-# binary. Fast tier by default (-short); -full is the soak tier. One run per
-# machine: it takes /tmp/strangeq-test.lock itself.
+# binary. Fast tier by default (-short); -full is the soak tier.
+#
+# Locking (sqlock, one copy per machine): each package's shards run under their
+# own shared hold, keyed by the package, so two runs never execute one package
+# at the same time and a waiting benchmark gets the machine at the next package
+# boundary. Builds take a light hold. -x runs the whole command alone on the
+# machine in one exclusive hold; -full requires it. Never wrap sqtest in sqlock.
 #
 # Exit 0 only if every listed top-level test reported a result, with zero FAIL,
 # zero DATA RACE and every shard inside its timeout. Per package it prints
@@ -15,20 +20,45 @@
 # the least-loaded shard), cached in ${XDG_CACHE_HOME:-~/.cache}/sqtest.
 # Every t.TempDir lands in a private TMPDIR that is deleted on exit; logs are
 # kept only when the run fails.
-[[ -z $SQTEST_LOCKED ]] && SQTEST_LOCKED=1 exec lockf -k -t 1800 /tmp/strangeq-test.lock ${0:A} "$@"
 emulate -L zsh; setopt pipefail nonomatch
-SHORT=-test.short; MODE=short; J=6; BUDGET=120
+SQLOCK=${SQLOCK:-$HOME/.local/bin/sqlock}
+if [[ $1 == --shards ]]; then                       # inner call: one package's shards, inside one hold
+  OUT=$2 name=$3 pkg=$4 J=$5 BUDGET=$6 SHORT=$7 SRC=${SQTEST_SRC:-${0:A:h:h}}; pids=()
+  for s in {0..$((J-1))}; do
+    run=$(awk -F'\t' -v s=$s '$1==s { print $2 }' $OUT/$name.shards | paste -sd'|' -)
+    [[ -z $run ]] && continue
+    ( cd $SRC/$pkg
+      st=$SECONDS
+      timeout -k 10 $((BUDGET+30)) $OUT/$name.test -test.run "^($run)\$" $SHORT \
+        -test.count=1 -test.v=test2json -test.timeout=${BUDGET}s > $OUT/$name.$s.log 2>&1
+      print "$? $((SECONDS-st))" > $OUT/$name.$s.rc ) &
+    pids+=($!)
+  done
+  wait $pids
+  exit 0
+fi
+orig=("$@"); SHORT=-test.short; MODE=short; J=6; BUDGET=120; ALONE=; HOLD=300
 while [[ $1 == -* ]]; do
   case $1 in
-    -full) SHORT=; MODE=full; BUDGET=1500;;
+    -x) ALONE=1;;
+    -full) SHORT=; MODE=full; BUDGET=810; HOLD=900;;
     -j) J=$2; shift;;
     -budget) BUDGET=$2; shift;;
     *) print -u2 "sqtest: unknown flag $1"; exit 2;;
   esac
   shift
 done
-(( $# )) || { print -u2 "usage: sqtest [-full] [-j N] [-budget SEC] PKG..."; exit 2 }
-SRC=${0:A:h:h}
+(( $# )) || { print -u2 "usage: sqtest [-x] [-full] [-j N] [-budget SEC] PKG..."; exit 2 }
+[[ -x $SQLOCK ]] || { print -u2 "sqtest: $SQLOCK is missing; it is installed once per machine"; exit 2 }
+[[ $MODE == full && -z $ALONE ]] && { print -u2 "sqtest: -full runs alone on the machine: sqtest -x -full PKG"; exit 2 }
+[[ -n $ALONE && -z $SQLOCK_HELD ]] && exec $SQLOCK ex -hold $HOLD -- ${0:A} $orig
+# Test the tree you run from (a worktree), not the tree the script lives in. SQTEST_SRC overrides.
+SRC=${SQTEST_SRC:-}
+if [[ -z $SRC ]]; then
+  top=$(git rev-parse --show-toplevel 2>/dev/null)
+  if [[ -n $top && -d $top/src/amqp-go ]]; then SRC=$top/src/amqp-go; else SRC=${0:A:h:h}; fi
+fi
+export SQTEST_SRC=$SRC
 CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/sqtest/$MODE; mkdir -p $CACHE
 OUT=$(mktemp -d ${${TMPDIR:-/tmp}%/}/sqtest.XXXXXX) # no "//": a t.TempDir path must equal its filepath.Clean
 export TMPDIR=$OUT/tmp; mkdir -p $TMPDIR            # every t.TempDir lands here and dies with it
@@ -48,7 +78,7 @@ done
 
 # Build binary i+1 while binary i runs.
 ( for i in {1..$#pkgs}; do
-    ( cd $SRC && go test -c -race -o $OUT/$names[i].test $pkgs[i] ) > $OUT/$names[i].build 2>&1
+    ( cd $SRC && $SQLOCK lt -- go test -c -race -o $OUT/$names[i].test $pkgs[i] ) > $OUT/$names[i].build 2>&1
     print $? > $OUT/$names[i].built
   done ) &
 builder=$!
@@ -70,35 +100,27 @@ for i in {1..$#pkgs}; do
       $CACHE/$name.tsv $OUT/$name.list | sort -t$'\t' -k1,1gr |
     awk -v j=$J -F'\t' '{ m=0; for (s=1; s<j; s++) if (load[s] < load[m]) m=s; load[m]+=$1; print m "\t" $2 }' \
     > $OUT/$name.shards
-  t0=$SECONDS; pids=()
-  for s in {0..$((J-1))}; do
-    run=$(awk -F'\t' -v s=$s '$1==s { print $2 }' $OUT/$name.shards | paste -sd'|' -)
-    [[ -z $run ]] && continue
-    ( cd $SRC/$pkg
-      st=$SECONDS
-      timeout -k 10 $((BUDGET+30)) $OUT/$name.test -test.run "^($run)\$" $SHORT \
-        -test.count=1 -test.v=test2json -test.timeout=${BUDGET}s > $OUT/$name.$s.log 2>&1
-      print "$? $((SECONDS-st))" > $OUT/$name.$s.rc ) &
-    pids+=($!)
-  done
-  wait $pids
-  wall=$((SECONDS-t0))
+  t0=$SECONDS
+  $SQLOCK sh -key $pkg -- ${0:A} --shards $OUT $name $pkg $J $BUDGET "$SHORT" 2> $OUT/$name.lock
+  lockrc=$?; took=$((SECONDS-t0))
   cat $OUT/$name.*.log(N) | G -oE "$FR--- (PASS|FAIL|SKIP): [^ /]+ \([0-9.]+s\)" | LC_ALL=C tr -d $FR > $OUT/$name.results
   G -oE '[^ ]+ \([0-9.]+s\)$' $OUT/$name.results | awk '{ gsub(/[()s]/, "", $2); print $1 "\t" $2 }' \
-    > $CACHE/$name.tsv.new && mv $CACHE/$name.tsv.new $CACHE/$name.tsv
+    > $CACHE/$name.tsv.$$ && mv $CACHE/$name.tsv.$$ $CACHE/$name.tsv
   ran=$(awk '{ print $3 }' $OUT/$name.results | U | LC_ALL=C comm -12 - <(U $OUT/$name.list) | wc -l | tr -d ' ')
   skip=$(G -c '^--- SKIP: ' $OUT/$name.results)
   fail=$(G -c '^--- FAIL: ' $OUT/$name.results)
   race=$(cat $OUT/$name.*.log(N) | G -c 'WARNING: DATA RACE')
   rcs=$(cat $OUT/$name.*.rc(N) | awk '{ print $1 }' | sort -u | paste -sd, -)
   shards=$(for f in $OUT/$name.*.rc(N); do awk '{ print $2 }' $f; done | sort -rn | paste -sd, -)
-  print "$pkg\tlisted=$listed ran=$ran skip=$skip fail=$fail race=$race rc=$rcs wall=${wall}s shards=$shards"
+  wall=${${shards%%,*}:-0}
+  print "$pkg\tlisted=$listed ran=$ran skip=$skip fail=$fail race=$race rc=$rcs wall=${wall}s wait=$((took-wall))s shards=$shards"
+  (( lockrc )) && { print "  LOCK-FAIL rc=$lockrc (75 = no slot in time, 124 = hold exceeded)"; sed 's/^/  /' $OUT/$name.lock }
   G '^--- FAIL: ' $OUT/$name.results | sed 's/^/  /'
   cat $OUT/$name.*.log(N) | LC_ALL=C tr -d $FR | G -E -A3 'panic: test timed out' | sed 's/^/  /'
   (( ran == listed )) || awk '{ print $3 }' $OUT/$name.results | U | LC_ALL=C comm -13 - <(U $OUT/$name.list) |
     head -20 | sed 's/^/  NO-RESULT /'
   [[ -n $SHORT ]] && awk '{ t=$NF; gsub(/[()s]/, "", t); if (t+0 > 10) print "  OVER-BUDGET " $3 " " $NF }' $OUT/$name.results
-  [[ $ran == $listed && $fail == 0 && $race == 0 && $rcs == 0 ]] || bad=1
+  [[ $ran == $listed && $fail == 0 && $race == 0 && $rcs == 0 && $lockrc == 0 ]] || bad=1
 done
 print "SQTEST_EXIT=$bad total=$((SECONDS-T0))s logs=$OUT"
 (( bad )) || rm -rf $OUT
