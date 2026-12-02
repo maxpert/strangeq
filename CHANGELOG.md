@@ -173,6 +173,15 @@
   a gateway that leaves the cluster is marked down so other nodes stop forwarding to it.
 ### Fixed
 
+- A consumer on a Raft queue is no longer cancelled when committing its acks, nacks or
+  rejects takes longer than 4 s, for example while a shard has no quorum or its leader
+  changes. As RabbitMQ does, the broker resends the settlement until the shard answers,
+  so the consumer keeps its queued settlements and its connection, and a rejected message
+  is dead-lettered once. Only a certain answer, such as a deleted queue or an expired
+  session, ends the consumer. While a settlement waits, a warning names its queue once a
+  minute, and `amqp_cluster_sessions_in_pursuit` and
+  `amqp_cluster_session_pursuit_oldest_seconds` report it. basic.cancel, channel.close
+  and connection.close still complete within 4 s during an outage.
 - A single node in `storage.durability: process` could refuse to open its journal after
   a host reset, and a message kept only by a checkpoint could lose its body. The
   recovery point now keeps and syncs every journal file that holds a body a checkpoint

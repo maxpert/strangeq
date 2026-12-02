@@ -127,7 +127,7 @@ func TestBorrowedAssignmentPageSupersededAndCancelledBeforeHandoff(t *testing.T)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	session := &clusterSession{broker: b, ctx: ctx, autoAssign: true, queue: "q", id: 1, incarnation: 1, owner: "owner"}
-	entry := &clusterConsumer{session: session, protocol: &protocol.Consumer{Cancel: make(chan struct{})}}
+	entry := &clusterConsumer{session: session, protocol: &protocol.Consumer{Cancel: make(chan struct{})}, live: ctx}
 	done := make(chan error, 1)
 	go func() {
 		items, _, err := entry.nextManualPage(context.Background(), 0)
@@ -269,7 +269,7 @@ func TestBorrowedMessageOwnsCancelledPendingLeaseExactlyOnce(t *testing.T) {
 		session := &clusterSession{broker: b, ctx: ctx, cancel: cancel, queue: "q", incarnation: 1, id: 1, owner: "owner", autoAssign: true, creditWake: make(chan struct{}, 1)}
 		consumer := &protocol.Consumer{ID: "pending", Messages: make(chan *protocol.Delivery, 1), Cancel: make(chan struct{})}
 		consumer.Messages <- &protocol.Delivery{} // Force an unsent handoff retry.
-		entry := &clusterConsumer{session: session, protocol: consumer}
+		entry := &clusterConsumer{session: session, protocol: consumer, live: ctx}
 		entry.credit.Store(1)
 		b.consumers[consumer.ID] = entry
 		done := make(chan struct{})

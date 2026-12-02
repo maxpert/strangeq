@@ -160,7 +160,7 @@ func TestFlushQueuedStopsAtFirstUnsettledRun(t *testing.T) {
 		h := queueErrorsHarness(t, &settleRuntime{applies: true})
 		s := h.entry.session
 		s.wakeSettles(s.settles.push(clusterqueue.AckMessage, []clusterqueue.AttemptID{h.attempt(h.tags[0]), missing, h.attempt(h.tags[1])}))
-		committed, err := h.entry.flushQueued()
+		committed, err := h.entry.flushQueuedSettles(h.entry.live)
 		require.ErrorIs(t, err, clusterqueue.ErrUnknownAttempt)
 		require.Equal(t, 1, committed, "the prefix before the unknown attempt commits")
 		require.EqualValues(t, 2, h.b.QueuedSettlementsDropped(), "the two behind it are counted")
@@ -177,7 +177,7 @@ func TestFlushQueuedStopsAtFirstUnsettledRun(t *testing.T) {
 		s := h.entry.session
 		s.wakeSettles(s.settles.push(clusterqueue.AckMessage, []clusterqueue.AttemptID{missing}))
 		s.wakeSettles(s.settles.push(clusterqueue.DropMessage, []clusterqueue.AttemptID{h.attempt(h.tags[2])}))
-		committed, err := h.entry.flushQueued()
+		committed, err := h.entry.flushQueuedSettles(h.entry.live)
 		require.ErrorIs(t, err, clusterqueue.ErrUnknownAttempt)
 		require.Zero(t, committed)
 		require.Equal(t, 1, s.settles.size(), "the run behind the failed one is neither taken nor committed")

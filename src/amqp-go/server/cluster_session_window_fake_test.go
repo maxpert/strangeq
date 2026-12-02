@@ -18,6 +18,7 @@ const (
 	fateApply     orderedFate = iota // commits and replies
 	fateLoseReply                    // commits, the reply is lost
 	fateDrop                         // never commits, the reply is lost
+	fateHang                         // commits, the reply never comes
 )
 
 // windowRuntime is a runtime over the real queue machine that accepts commands in order, applies them as it accepts them and
@@ -27,8 +28,10 @@ type windowRuntime struct {
 	latency time.Duration // each session command takes this long to commit
 
 	hold atomic.Pointer[holdGate] // set while the test holds session replies
-	// refuse makes SubmitOrdered fail before the log, and submitErr makes Submit fail.
+	// refuse makes SubmitOrdered fail before the log, counting each refusal in
+	// refused, and submitErr makes Submit fail.
 	refuse    atomic.Bool
+	refused   atomic.Int32
 	submitErr atomic.Pointer[error]
 
 	mu       sync.Mutex
@@ -36,13 +39,18 @@ type windowRuntime struct {
 	ordered  int
 	commands []clusterqueue.QueueCommand // every session command, in the order the runtime saw it
 	proposed []clusterqueue.QueueCommand // the ones that came through SubmitOrdered
-	replays  []clusterqueue.QueueCommand // the ones that came through Submit
 
 	inflight    atomic.Int32
 	maxInflight atomic.Int32
 }
 
 func newWindowRuntime() *windowRuntime { return &windowRuntime{} }
+
+// isSessionCommand is a command the runtime orders, holds and fates: a
+// settlement, a requeue or a claim.
+func isSessionCommand(k clusterqueue.QueueCommandKind) bool {
+	return isSettleOrClaim(k) || k == clusterqueue.RequeueMessage
+}
 
 func (r *windowRuntime) AppliesAckAndClaim() bool { return true }
 
@@ -68,24 +76,34 @@ func (r *windowRuntime) setFate(fate func(n int, c clusterqueue.QueueCommand) or
 	r.mu.Unlock()
 }
 
-func (r *windowRuntime) wait() {
-	if g := r.hold.Load(); g != nil {
-		g.wait()
+// wait holds a reply while the test holds them. Like the real submitter, it
+// gives up with ErrUncertain when the caller's context ends first.
+func (r *windowRuntime) wait(ctx context.Context) error {
+	g := r.hold.Load()
+	if g == nil {
+		return nil
+	}
+	select {
+	case <-g.ch:
+		return nil
+	case <-ctx.Done():
+		return cluster.ErrUncertain
 	}
 }
 
 func (r *windowRuntime) Submit(ctx context.Context, queue string, request []byte) ([]byte, error) {
 	command, err := clusterqueue.DecodeCommand(request)
-	if err != nil || !isSettleOrClaim(command.Kind) {
+	if err != nil || !isSessionCommand(command.Kind) {
 		return r.state.Submit(ctx, queue, request)
 	}
 	r.enter()
 	defer r.inflight.Add(-1)
 	r.mu.Lock()
 	r.commands = append(r.commands, command)
-	r.replays = append(r.replays, command)
 	r.mu.Unlock()
-	r.wait()
+	if err := r.wait(ctx); err != nil {
+		return nil, err
+	}
 	if err := r.submitErr.Load(); err != nil {
 		return nil, *err
 	}
@@ -95,11 +113,12 @@ func (r *windowRuntime) Submit(ctx context.Context, queue string, request []byte
 
 func (r *windowRuntime) SubmitOrdered(ctx context.Context, queue string, request []byte) (func(context.Context) ([]byte, error), error) {
 	command, err := clusterqueue.DecodeCommand(request)
-	if err != nil || !isSettleOrClaim(command.Kind) {
+	if err != nil || !isSessionCommand(command.Kind) {
 		data, err := r.state.Submit(ctx, queue, request)
 		return func(context.Context) ([]byte, error) { return data, err }, nil
 	}
 	if r.refuse.Load() {
+		r.refused.Add(1)
 		return nil, cluster.ErrUnavailable
 	}
 	r.mu.Lock()
@@ -116,10 +135,15 @@ func (r *windowRuntime) SubmitOrdered(ctx context.Context, queue string, request
 	}
 	r.mu.Unlock()
 	r.enter()
-	return func(context.Context) ([]byte, error) {
+	return func(ctx context.Context) ([]byte, error) {
 		defer r.inflight.Add(-1)
-		r.wait()
+		if err := r.wait(ctx); err != nil {
+			return nil, err
+		}
 		time.Sleep(r.latency)
+		if fate == fateHang {
+			<-ctx.Done()
+		}
 		if fate != fateApply {
 			return nil, cluster.ErrUncertain
 		}
@@ -143,10 +167,24 @@ func (r *windowRuntime) inOrder() []clusterqueue.QueueCommand {
 	return append([]clusterqueue.QueueCommand(nil), r.proposed...)
 }
 
+// replayed is every session command sent again: one whose queue, session and
+// sequence the runtime had already seen, through either submit.
 func (r *windowRuntime) replayed() []clusterqueue.QueueCommand {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return append([]clusterqueue.QueueCommand(nil), r.replays...)
+	type key struct {
+		queue    string
+		session  clusterqueue.SessionID
+		sequence uint64
+	}
+	seen := make(map[key]bool)
+	var again []clusterqueue.QueueCommand
+	for _, c := range r.log() {
+		k := key{c.Queue, c.Session, c.Sequence}
+		if seen[k] {
+			again = append(again, c)
+		}
+		seen[k] = true
+	}
+	return again
 }
 
 func (r *windowRuntime) count(kinds ...clusterqueue.QueueCommandKind) int {

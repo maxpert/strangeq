@@ -139,8 +139,8 @@ func (s *clusterSession) settleCommand(kind clusterqueue.QueueCommandKind, run [
 
 // issueRunLocked takes the next queued run and issues it, as a claim too when
 // it is acks and the credit allows one. It reports false when nothing is
-// queued. A run that cannot be issued fails the session, as one that did not
-// commit does. The caller holds s.mu.
+// queued. A run that cannot be issued goes back to the head of the queue
+// while the session lives (unissuedLocked). The caller holds s.mu.
 func (entry *clusterConsumer) issueRunLocked(ctx context.Context, attempts []clusterqueue.AttemptID, window bool) (bool, error) {
 	s := entry.session
 	kind, n := s.settles.takeRun(attempts)
@@ -162,10 +162,22 @@ func (entry *clusterConsumer) issueRunLocked(ctx context.Context, attempts []clu
 		}
 	}
 	if _, err := s.issueLocked(ctx, command, n, window); err != nil {
-		s.failUnsettledLocked(n, err)
+		s.unissuedLocked(kind, run, err)
 		return true, err
 	}
 	return true, nil
+}
+
+// unissuedLocked handles a run issueLocked refused, which consumed no sequence.
+// While the session lives only the caller's context stopped it, so it goes back
+// to the head of the queue; otherwise it is dropped with the session. The
+// caller holds s.mu.
+func (s *clusterSession) unissuedLocked(kind clusterqueue.QueueCommandKind, run []clusterqueue.AttemptID, err error) {
+	if s.failed == nil && s.ctx.Err() == nil {
+		s.settles.putBack(kind, run)
+		return
+	}
+	s.failUnsettledLocked(len(run), err)
 }
 
 // flushQueuedLocked commits every queued settlement without a claim, keeping
@@ -188,7 +200,7 @@ func (s *clusterSession) flushQueuedLocked(ctx context.Context) (int, error) {
 				run = slices.Clone(run)
 			}
 			if _, err := s.issueLocked(ctx, s.settleCommand(kind, run), n, limit > 1); err != nil {
-				s.failUnsettledLocked(n, err)
+				s.unissuedLocked(kind, run, err)
 				return committed, err
 			}
 		}
@@ -196,6 +208,9 @@ func (s *clusterSession) flushQueuedLocked(ctx context.Context) (int, error) {
 			return committed, nil
 		}
 		f, _, settled, err := s.completeHeadLocked(ctx)
+		if f == nil {
+			return committed, err
+		}
 		committed += settled
 		if settled < f.queued {
 			if err == nil {
@@ -215,18 +230,14 @@ func (entry *clusterConsumer) flushQueuedSettles(ctx context.Context) (int, erro
 	return s.flushQueuedLocked(ctx)
 }
 
-func (entry *clusterConsumer) flushQueued() (int, error) {
-	ctx, cancel := context.WithTimeout(entry.session.ctx, clusterRPCDeadline)
-	defer cancel()
-	return entry.flushQueuedSettles(ctx)
-}
-
 // drainSettles commits what is queued before the session is released. On the
-// first failure the rest is dropped and counted.
+// first failure the rest is dropped and counted. It ends the session when ctx
+// does, so whoever holds s.mu waiting on a pursued command lets go by then.
 func (s *clusterSession) drainSettles(ctx context.Context) {
 	if s.settles == nil {
 		return
 	}
+	defer context.AfterFunc(ctx, s.cancel)()
 	s.mu.Lock()
 	_, err := s.flushQueuedLocked(ctx)
 	s.mu.Unlock()
@@ -375,6 +386,9 @@ func (entry *clusterConsumer) nextManualClaims(ctx context.Context) (clusterqueu
 		}
 		f, result, settled, completed, err := s.awaitHeadLocked(ctx)
 		if !completed {
+			if err != nil {
+				return clusterqueue.QueueResponse{}, err
+			}
 			continue
 		}
 		if settled < f.queued {

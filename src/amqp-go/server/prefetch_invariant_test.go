@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -80,7 +79,9 @@ func runPrefetchCap(t *testing.T, mode string, seed int64) {
 	var window *windowRuntime
 	var push *pushRuntime
 	var submitter ClusterSubmitter
-	var frameAckClaims atomic.Int32 // AckAndClaim commands issued by the frame path
+	// AckAndClaim commands issued by the frame path. A session command is sent by
+	// its pursuer goroutine while the frame path waits for it in settleWireRun.
+	var frameAckClaims atomic.Int32
 	switch mode {
 	case "push":
 		push = newPushRuntime(t, true)
@@ -102,7 +103,7 @@ func runPrefetchCap(t *testing.T, mode string, seed int64) {
 				clusterAckClaimSupport
 			}{clusterSubmitFunc(func(ctx context.Context, queue string, request []byte) ([]byte, error) {
 				if command, err := clusterqueue.DecodeCommand(request); err == nil &&
-					command.Kind == clusterqueue.AckAndClaim && onStack("(*ClusterBroker).settleWireRun") {
+					command.Kind == clusterqueue.AckAndClaim && strings.Contains(goroutineStacks(), "(*ClusterBroker).settleWireRun(") {
 					frameAckClaims.Add(1)
 				}
 				return settle.Submit(ctx, queue, request)
@@ -325,21 +326,5 @@ func requireHoldsWithinCredit(t *testing.T, b *ClusterBroker, mode string, seed 
 		holds, credit := entry.session.holds.Load(), entry.credit.Load()
 		require.LessOrEqual(t, int64(holds), int64(credit),
 			"consumer %s session holds %d deliveries with credit %d (mode %s seed %d)", id, holds, credit, mode, seed)
-	}
-}
-
-// onStack reports whether a function whose name ends in suffix is on the
-// calling goroutine's stack.
-func onStack(suffix string) bool {
-	pcs := make([]uintptr, 64)
-	frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs)])
-	for {
-		frame, more := frames.Next()
-		if strings.HasSuffix(frame.Function, suffix) {
-			return true
-		}
-		if !more {
-			return false
-		}
 	}
 }

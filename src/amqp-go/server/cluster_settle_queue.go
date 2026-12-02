@@ -61,6 +61,17 @@ func (q *settleQueue) takeRun(dst []clusterqueue.AttemptID) (clusterqueue.QueueC
 	return kind, n
 }
 
+// putBack returns a run takeRun removed, unsent, to the head of the queue.
+func (q *settleQueue) putBack(kind clusterqueue.QueueCommandKind, run []clusterqueue.AttemptID) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	items := make([]queuedSettle, 0, len(run)+len(q.items))
+	for _, attempt := range run {
+		items = append(items, queuedSettle{attempt: attempt, kind: kind})
+	}
+	q.items = append(items, q.items...)
+}
+
 func (q *settleQueue) size() int {
 	if q == nil {
 		return 0

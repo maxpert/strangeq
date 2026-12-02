@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -65,7 +66,12 @@ var errNoCurrentQueue = errors.New("no previously declared queue")
 
 // isConnIOError is the internal "the socket is dead" detector. It only works
 // if write errors are wrapped with %w at their raising sites.
+// A context error from a cluster call wraps context.DeadlineExceeded, which is a
+// net.Error too; it says nothing about the socket.
 func isConnIOError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return false
+	}
 	var ne net.Error
 	return errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe) ||
 		errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET) || errors.As(err, &ne)

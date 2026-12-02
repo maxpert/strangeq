@@ -830,6 +830,46 @@ func TestPushSettleThatDoesNotCommitEndsTheSession(t *testing.T) {
 	require.EqualValues(t, 1, ready+unacked, "the message is not lost")
 }
 
+// RabbitMQ never cancels a consumer because its settlement was slow to commit.
+// An ack whose reply outlasts several attempt bounds, and then lands, leaves the
+// consumer serving: no basic.cancel, nothing counted as dropped, the ack was
+// replayed with its sequence, the acked message is not delivered again and the
+// next one reaches the same consumer.
+func TestPushSettleSlowerThanTheRPCDeadlineKeepsTheConsumer(t *testing.T) {
+	const bound = 50 * time.Millisecond
+	rt := newPushRuntime(t, true)
+	h := newFrameHarness(t, rt, 4)
+	h.b.settleAttemptBound = bound
+	h.declare("jobs", nil)
+	h.publish("jobs", "a")
+	h.start()
+	h.consume("jobs", "reader")
+	tag, body, _ := h.delivery()
+	require.Equal(t, "a", body)
+
+	release := rt.holdReplies()
+	t.Cleanup(release)
+	h.push(encodeAckFrame(t, h.ch.ID, tag, false))
+	require.Eventually(t, func() bool { return rt.inflight.Load() == 1 }, 2*time.Second, time.Millisecond,
+		"the ack is committed and its reply held")
+	h.expectQuiet(6*bound, "a slow commit sends the client nothing, no basic.cancel")
+	release()
+	require.Eventually(t, func() bool { return len(rt.replayed()) >= 1 }, 2*time.Second, time.Millisecond,
+		"the ack whose reply was late was sent again with its sequence")
+
+	h.publish("jobs", "b")
+	tag, body, redelivered := h.delivery()
+	require.Equal(t, "b", body, "the acked message is not delivered again")
+	require.False(t, redelivered)
+	h.push(encodeAckFrame(t, h.ch.ID, tag, false))
+	require.Eventually(t, func() bool {
+		ready, unacked := h.counts("jobs")
+		return ready == 0 && unacked == 0
+	}, 2*time.Second, time.Millisecond)
+	require.Zero(t, h.b.QueuedSettlementsDropped())
+	require.Len(t, h.b.GetConsumers(), 1)
+}
+
 func pushTestPage(after, through clusterqueue.AttemptID) bufferedAssignmentPage {
 	page := bufferedAssignmentPage{after: after, through: through, wireBytes: 64}
 	for a := after + 1; a <= through; a++ {

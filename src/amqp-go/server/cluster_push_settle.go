@@ -1,7 +1,6 @@
 package server
 
 import (
-	"context"
 	"slices"
 
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
@@ -43,11 +42,10 @@ func (s *clusterSession) runSettlePump() {
 }
 
 // pumpOnceLocked issues what the window has room for and completes the oldest
-// command in flight. It reports false when the pump has stopped. The caller
-// holds s.mu.
+// command in flight. It reports false when the pump has stopped. Nothing but
+// the session's end bounds it: a slow commit is pursued, never given up on, as
+// RabbitMQ never cancels a consumer for one. The caller holds s.mu.
 func (s *clusterSession) pumpOnceLocked(attempts *[clusterqueue.MaxSettlementBatch]clusterqueue.AttemptID) bool {
-	ctx, cancel := context.WithTimeout(s.ctx, clusterRPCDeadline)
-	defer cancel()
 	limit := s.windowLimit()
 	for len(s.window) < limit {
 		kind, n := s.settles.takeRun(attempts[:])
@@ -58,8 +56,8 @@ func (s *clusterSession) pumpOnceLocked(attempts *[clusterqueue.MaxSettlementBat
 		if limit > 1 {
 			run = slices.Clone(run)
 		}
-		if _, err := s.issueLocked(ctx, s.settleCommand(kind, run), n, limit > 1); err != nil {
-			s.failUnsettledLocked(n, err)
+		if _, err := s.issueLocked(s.ctx, s.settleCommand(kind, run), n, limit > 1); err != nil {
+			s.unissuedLocked(kind, run, err)
 			s.stopPumpLocked()
 			return false
 		}
@@ -84,7 +82,6 @@ func (s *clusterSession) pumpOnceLocked(attempts *[clusterqueue.MaxSettlementBat
 		case <-head.done:
 		case <-s.push.pumpWake:
 		case <-s.ctx.Done():
-		case <-ctx.Done():
 		}
 		s.mu.Lock()
 		if len(s.window) == 0 || s.window[0] != head {
@@ -93,13 +90,13 @@ func (s *clusterSession) pumpOnceLocked(attempts *[clusterqueue.MaxSettlementBat
 		select {
 		case <-head.done:
 		default:
-			if ctx.Err() == nil {
+			if s.ctx.Err() == nil {
 				return true
 			}
 		}
 	}
 	// An incomplete run has already failed and cancelled the session.
-	if f, _, settled, _ := s.completeHeadLocked(ctx); settled < f.queued {
+	if f, _, settled, _ := s.completeHeadLocked(s.ctx); settled < f.queued {
 		s.stopPumpLocked()
 		return false
 	}

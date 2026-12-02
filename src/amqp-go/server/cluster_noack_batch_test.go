@@ -379,12 +379,10 @@ func TestNoAckCancelWhileWaitingForRoom(t *testing.T) {
 	}
 	startNoAckConsumer(t, b, c)
 	require.Eventually(t, func() bool { return rt.count(clusterqueue.ClaimBatch) == 1 }, 5*time.Second, time.Millisecond)
-	c.Cancel <- struct{}{}
-	require.Eventually(t, func() bool {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		return b.consumers[c.ID] == nil
-	}, 5*time.Second, 5*time.Millisecond)
+	// As basic.cancel does: close Cancel, wait for the dispatcher, then release.
+	close(c.Cancel)
+	b.awaitDispatcherExit(c.ID)
+	require.NoError(t, b.UnregisterConsumer(c.ID), "the cancel handler releases the session")
 	require.Zero(t, rt.count(clusterqueue.AckAndClaim, clusterqueue.AckMessage, clusterqueue.SettleBatch))
 	requireQueueCounts(t, b, 3, 0)
 }
@@ -451,21 +449,27 @@ func TestNoAckPartialAckHandsOffSettledPrefix(t *testing.T) {
 	requireQueueCounts(t, b, 2, 0)
 }
 
-// An orphan whose ack fails ends the consumer with the page unacked.
-func TestNoAckOrphanAckFailureEndsConsumer(t *testing.T) {
+// An orphan whose ack can't commit is pursued, as RabbitMQ resends a pending
+// settlement until it applies: the consumer is not ended and gets nothing
+// meanwhile. Once acks commit again, the orphan is acked once and the next
+// message is delivered.
+func TestNoAckOrphanAckIsPursuedUntilItCommits(t *testing.T) {
 	r := newBorrowRig(t, 1, 1<<10, packRaw, false)
+	r.db.settleAttemptBound = 20 * time.Millisecond
 	r.publish(r.orphan(), r.envs[0])
 	r.df.setFailAck(true)
 	c := r.consumer(10, true)
 	require.Nil(t, nextDelivery(t, c, 300*time.Millisecond))
-	require.Eventually(t, func() bool {
-		r.db.mu.Lock()
-		defer r.db.mu.Unlock()
-		return r.db.consumers[c.ID] == nil
-	}, 5*time.Second, 5*time.Millisecond)
-	require.Zero(t, r.db.BorrowedOrphans())
+	r.db.mu.Lock()
+	require.NotNil(t, r.db.consumers[c.ID], "a lost ack does not end the consumer")
+	r.db.mu.Unlock()
+	r.df.setFailAck(false)
+	got := nextDelivery(t, c, 5*time.Second)
+	require.NotNil(t, got)
+	requireSameMessage(t, r.want[0], got)
+	require.EqualValues(t, 1, r.db.BorrowedOrphans())
 	ready, unacked := r.counts()
-	require.EqualValues(t, 2, ready)
+	require.Zero(t, ready)
 	require.Zero(t, unacked)
 }
 

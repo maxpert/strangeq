@@ -290,9 +290,7 @@ func (s *Server) settleClusterSingleFrames(conn *protocol.Connection, broker *Cl
 	flushRun := func(end int) error {
 		settled := 0
 		for start+settled < end {
-			ctx, cancel := clusterContext()
-			count, err := broker.settleWireRun(ctx, kind, refs[settled:end-start])
-			cancel()
+			count, err := broker.settleWireRun(connContext(channel.Connection), kind, refs[settled:end-start])
 			for _, tag := range tags[start+settled : start+settled+count] {
 				channel.TakeWireTag(tag)
 			}

@@ -119,7 +119,7 @@ func (entry *clusterConsumer) pollPushPageInline(ctx context.Context, cursor clu
 			return nil, cursor, clusterqueue.ErrEmpty
 		}
 		if s.settles.pending() {
-			if _, err := entry.flushQueued(); err != nil {
+			if _, err := entry.flushQueuedSettles(ctx); err != nil {
 				return nil, cursor, err
 			}
 		}

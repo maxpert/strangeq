@@ -70,7 +70,7 @@ the fixed values listed, unless noted. Per-queue metrics carry `queue` (and some
 `vhost`) labels.
 
 A metric being registered doesn't mean every runtime path emits a series for it. All
-deployments export 27 `amqp_cluster_*` metrics covering the unified Raft node journal,
+deployments export 29 `amqp_cluster_*` metrics covering the unified Raft node journal,
 shard leadership, recent-entry cache, and queue-machine apply/delivery activity
 (see [Cluster / Raft journal](#cluster--raft-journal-amqp_cluster_)), along with
 `amqp_disk_usage_bytes` and the resource-alarm metrics
@@ -249,7 +249,7 @@ These metrics exist **only** when the management listener is enabled (and teleme
 
 ### Cluster / Raft journal (`amqp_cluster_*`)
 
-These 27 metrics are exported by both the unified single-node broker and multi-node
+These 29 metrics are exported by both the unified single-node broker and multi-node
 clusters (when telemetry is on). They are read from the cluster node at scrape time.
 
 | Metric | Type | Labels | Meaning |
@@ -281,6 +281,8 @@ clusters (when telemetry is on). They are read from the cluster node at scrape t
 | `amqp_cluster_borrowed_read_bytes_total` | counter | none | Body bytes read for lent-body replies. |
 | `amqp_cluster_dict_batches_total` | counter | none | Publish batches applied with a header dictionary. |
 | `amqp_cluster_dict_headed_records_total` | counter | none | Records stored without their own envelope header, by dictionary. |
+| `amqp_cluster_sessions_in_pursuit` | gauge (func) | none | Consumer sessions resending a settlement or claim whose outcome the queue's leader has not answered yet, as during a quorum loss. Their consumers get nothing until it is answered. |
+| `amqp_cluster_session_pursuit_oldest_seconds` | gauge (func) | none | How long the oldest of those sessions has been resending (seconds). |
 
 ## Alerting: "is something wrong?"
 

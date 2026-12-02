@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -79,9 +80,18 @@ func TestLiveGauges_ReadAtScrape(t *testing.T) {
 	assert.Equal(t, 1.0, testutil.ToFloat64(c.ReaderPausedCurrent))
 	assert.Equal(t, 42.0, testutil.ToFloat64(c.MessagesInflight))
 
+	var pursuing int
+	var oldest time.Duration
+	c.BindSessionPursuitStats(func() (int, time.Duration) { return pursuing, oldest })
+	assert.Equal(t, 0.0, testutil.ToFloat64(c.SessionsInPursuit))
+	pursuing, oldest = 3, 1500*time.Millisecond
+	assert.Equal(t, 3.0, testutil.ToFloat64(c.SessionsInPursuit))
+	assert.Equal(t, 1.5, testutil.ToFloat64(c.SessionPursuitOldestSecs))
+
 	// Unbound collectors read 0 rather than panicking.
 	bare := newTestCollector(t)
 	assert.Equal(t, 0.0, testutil.ToFloat64(bare.DepthGatedCurrent))
+	assert.Equal(t, 0.0, testutil.ToFloat64(bare.SessionsInPursuit))
 }
 
 // TestMQTTLiveDroppedReadAtScrape checks the live-subscriber drop counter

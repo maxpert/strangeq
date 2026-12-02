@@ -1,7 +1,6 @@
 package server
 
 import (
-	"context"
 	"errors"
 	"runtime"
 	"time"
@@ -75,7 +74,7 @@ func (b *ClusterBroker) consumeNoAckBatch(id string, entry *clusterConsumer) {
 			return
 		}
 		var ok bool
-		if page, ok = b.prepareNoAckPage(s, claimed); !ok {
+		if page, ok = b.prepareNoAckPage(entry, claimed); !ok {
 			return
 		}
 		if len(page) == 0 && claimErr != nil && !entry.waitForQueueReady(timer, claimErr) {
@@ -98,11 +97,13 @@ func (entry *clusterConsumer) noAckClaimLimit(acked int) uint32 {
 // noAckCommand acks page and claims the next one in a single session command,
 // or in two for a runtime that doesn't apply AckAndClaim. It returns how many
 // of page committed, the claimed deliveries, and the claim's own error
-// (ErrEmpty and ErrNoCredit are not failures).
+// (ErrEmpty and ErrNoCredit are not failures). It waits for the outcome as
+// long as the session lives, a basic.cancel included: the page is handed off
+// only once its ack is known to have committed, and the teardown ends the
+// session if that takes longer than its deadline.
 func (entry *clusterConsumer) noAckCommand(page []noAckItem) (settled int, claimed []clusterqueue.Delivery, claimErr, err error) {
 	s := entry.session
-	ctx, cancel := context.WithTimeout(s.ctx, clusterRPCDeadline)
-	defer cancel()
+	ctx := s.ctx
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	limit := entry.noAckClaimLimit(len(page))
@@ -183,7 +184,8 @@ func (entry *clusterConsumer) handOff(id string, items []noAckItem) bool {
 // every message, all before the page can be acked. An orphan is acked at once
 // and left out. It reports false when the consumer must stop; the page is
 // then unacked and its bodies are released.
-func (b *ClusterBroker) prepareNoAckPage(s *clusterSession, claimed []clusterqueue.Delivery) (page []noAckItem, ok bool) {
+func (b *ClusterBroker) prepareNoAckPage(entry *clusterConsumer, claimed []clusterqueue.Delivery) (page []noAckItem, ok bool) {
+	s := entry.session
 	defer func() {
 		if !ok {
 			releaseNoAckPage(page)
@@ -204,9 +206,7 @@ func (b *ClusterBroker) prepareNoAckPage(s *clusterSession, claimed []clusterque
 		d := &claimed[i]
 		if next < len(orphans) && orphans[next] == i {
 			next++
-			ctx, cancel := context.WithTimeout(s.ctx, clusterRPCDeadline)
-			_, err := s.run(ctx, clusterqueue.AckMessage, d.Attempt)
-			cancel()
+			_, err := s.run(entry.live, clusterqueue.AckMessage, d.Attempt)
 			d.ReleaseBody()
 			if err != nil && !errors.Is(err, clusterqueue.ErrUnknownAttempt) {
 				return page, false

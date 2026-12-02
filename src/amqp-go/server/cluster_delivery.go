@@ -33,6 +33,11 @@ type clusterConsumer struct {
 	credit   atomic.Uint32
 	start    sync.Once
 	exited   chan struct{} // closed when the dispatcher has returned, or will never start
+	// live is the dispatcher's context, set before it starts and used only by
+	// it: it ends with the session or at basic.cancel. Nothing else bounds the
+	// dispatcher's settlements and claims, since RabbitMQ never gives up on a
+	// slow commit.
+	live context.Context
 }
 
 // A readiness hint never reserves a message. The next replicated claim
@@ -65,6 +70,11 @@ type clusterSession struct {
 	refill    []clusterqueue.Delivery // broker.mu protects the mailbox and its contribution to holds
 	readyWait context.CancelFunc
 	settles   *settleQueue // nil: settlements commit synchronously
+	// attempt bounds the first attempt of a command issued in place until
+	// attemptEnd (firstAttemptContextLocked); attemptCancel releases it.
+	attempt       context.Context
+	attemptCancel context.CancelFunc
+	attemptEnd    time.Time
 	// stopped is the channel that still holds a cancelled consumer's
 	// deliveries, kept of them; its settlements commit synchronously. nil
 	// while the consumer runs. broker.mu protects both.
@@ -660,24 +670,26 @@ func (b *ClusterBroker) settle(consumer string, tag uint64, multiple bool, kind 
 		return clusterqueue.ErrUnknownAttempt
 	}
 	slices.Sort(tags)
-	ctx, cancel := clusterContext()
-	defer cancel()
 	for _, tag := range tags {
-		if err := b.settleAttempt(ctx, consumer, tag, kind); err != nil {
+		if err := b.settleAttempt(consumer, tag, kind); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (b *ClusterBroker) settleAttempt(ctx context.Context, consumer string, tag uint64, kind clusterqueue.QueueCommandKind) error {
+// settleAttempt commits one settlement read outside the frame path (tx.commit,
+// management). It waits as long as the delivery's session lives: RabbitMQ never
+// fails a settlement because its commit is slow, and the session ends with its
+// channel, its connection or the broker.
+func (b *ClusterBroker) settleAttempt(consumer string, tag uint64, kind clusterqueue.QueueCommandKind) error {
 	b.mu.Lock()
 	entry, ok := b.deliveries[tag]
 	b.mu.Unlock()
 	if !ok || entry.Consumer != consumer {
 		return clusterqueue.ErrUnknownAttempt
 	}
-	_, err := entry.Session.runAfterQueued(ctx, kind, entry.Attempt)
+	_, err := entry.Session.runAfterQueued(entry.Session.ctx, kind, entry.Attempt)
 	b.mu.Lock()
 	ignored, release := b.settleGoneLocked(entry.Session, 1, err)
 	if err != nil && !ignored {
@@ -690,6 +702,8 @@ func (b *ClusterBroker) settleAttempt(ctx context.Context, consumer string, tag 
 	}
 	b.mu.Unlock()
 	if release {
+		ctx, cancel := clusterContext()
+		defer cancel()
 		return entry.Session.releaseContext(ctx)
 	}
 	return nil
@@ -705,8 +719,7 @@ func (b *ClusterBroker) settleWireTags(channel *protocol.Channel, upto uint64, k
 	}
 
 	tags, refs := channel.TakeWireTagEntriesUpTo(upto)
-	ctx, cancel := clusterContext()
-	defer cancel()
+	ctx := connContext(channel.Connection)
 	settled := 0
 	for i := 0; i < len(refs); {
 		if b.ignoreEnded(refs[i].MsgID) {
@@ -926,7 +939,17 @@ func clusterCredit(prefetch uint16) uint32 {
 }
 
 func (b *ClusterBroker) consume(id string, entry *clusterConsumer) {
+	live, stop := context.WithCancel(entry.session.ctx)
+	go func() {
+		select {
+		case <-entry.protocol.Cancel:
+			stop()
+		case <-live.Done():
+		}
+	}()
+	entry.live = live
 	defer func() {
+		stop()
 		close(entry.exited)
 		select {
 		case <-entry.protocol.Cancel:
@@ -978,9 +1001,7 @@ func (b *ClusterBroker) consumeManualBatch(id string, entry *clusterConsumer) {
 				return // claim nothing more for a cancelled consumer
 			default:
 			}
-			ctx, cancel := context.WithTimeout(s.ctx, clusterRPCDeadline)
-			result, next, err := entry.nextManualPage(ctx, cursor)
-			cancel()
+			result, next, err := entry.nextManualPage(entry.live, cursor)
 			if errors.Is(err, clusterqueue.ErrNoCredit) {
 				if s.settles.pending() {
 					continue
@@ -1008,7 +1029,7 @@ func (b *ClusterBroker) consumeManualBatch(id string, entry *clusterConsumer) {
 		// A borrowed body is read only when its delivery is next, so a page
 		// never holds more than one read's worth of resolved bodies.
 		for len(pending) != 0 && isBorrowedEnvelope(pending[0].Body) {
-			if !b.resolveManualHead(s, &pending, entry.flushQueued) {
+			if !b.resolveManualHead(entry, &pending) {
 				return
 			}
 		}
@@ -1042,7 +1063,7 @@ func (b *ClusterBroker) consumeManualBatch(id string, entry *clusterConsumer) {
 			// before waiting, and retry at once only if that freed anything.
 			// A pumped push session has its settle pump do that.
 			if s.ctx.Err() == nil && !s.pumped() {
-				committed, err := entry.flushQueued()
+				committed, err := entry.flushQueuedSettles(entry.live)
 				if err != nil {
 					return
 				}
@@ -1191,7 +1212,7 @@ func (b *ClusterBroker) consumerExited(id string, entry *clusterConsumer) {
 	}
 	// A failed session discards and counts its queue; otherwise queued
 	// acknowledgements commit before the release requeues the rest.
-	ctx, cancel := clusterContext()
+	ctx, cancel := b.teardownContext()
 	entry.session.drainSettles(ctx)
 	cancel()
 
@@ -1219,7 +1240,9 @@ func (b *ClusterBroker) consumerExited(id string, entry *clusterConsumer) {
 
 // awaitDispatcherExit returns once the consumer's dispatcher can hand over no
 // more deliveries. The caller closed protocol.Cancel first; an idle wait for
-// the queue is cut short, and every other wait watches Cancel.
+// the queue is cut short, and every other wait watches Cancel. A settlement
+// from outside the frame path may hold the session's lock while it pursues its
+// outcome: past the teardown deadline the session ends, which lets go of it.
 func (b *ClusterBroker) awaitDispatcherExit(id string) {
 	b.mu.Lock()
 	entry := b.consumers[id]
@@ -1228,6 +1251,9 @@ func (b *ClusterBroker) awaitDispatcherExit(id string) {
 		return
 	}
 	entry.start.Do(func() { close(entry.exited) })
+	ctx, cancel := b.teardownContext()
+	defer cancel()
+	defer context.AfterFunc(ctx, entry.session.cancel)()
 	entry.session.mu.Lock()
 	if entry.session.readyWait != nil {
 		entry.session.readyWait()
@@ -1255,11 +1281,13 @@ func (b *ClusterBroker) StopConsumer(id string) error {
 		return nil
 	}
 	s := entry.session
-	ctx, cancel := clusterContext()
+	ctx, cancel := b.teardownContext()
 	defer cancel()
 	// Queued acknowledgements commit before the stop, which returns every
-	// flight the channel does not hold.
+	// flight the channel does not hold. Past the deadline the session ends, and
+	// the stop degrades to a close: the deliveries it kept are requeued.
 	s.drainSettles(ctx)
+	defer context.AfterFunc(ctx, s.cancel)()
 	s.mu.Lock()
 	err := s.drainWindowLocked(ctx)
 	b.mu.Lock()
@@ -1395,11 +1423,12 @@ func (b *ClusterBroker) unregisterConsumers(ids []string) error {
 		}
 	}
 	b.mu.Unlock()
+	// One deadline for the whole teardown, not one per session.
+	drain, cancelDrain := b.teardownContext()
 	for _, s := range queued {
-		ctx, cancel := clusterContext()
-		s.drainSettles(ctx)
-		cancel()
+		s.drainSettles(drain)
 	}
+	cancelDrain()
 
 	b.mu.Lock()
 	var sessions []*clusterSession

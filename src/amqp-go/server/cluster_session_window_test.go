@@ -348,8 +348,8 @@ func TestSessionWindowShutOnALocalProcessNode(t *testing.T) {
 	require.Eventually(t, func() bool { _, unacked := r.state(); return unacked == 8 }, 2*time.Second, time.Millisecond)
 }
 
-// A leader that refuses before the log took nothing, so the command runs in
-// place after the ones before it, with the next sequence.
+// A leader that refuses before the log took nothing, so the command is sent
+// again after the ones before it, with the next sequence, until it is taken.
 func TestSessionWindowRunsInPlaceWhenNothingWasProposed(t *testing.T) {
 	r := newSessionRig(t, plainSubmitter, 8, 40)
 	r.ack(0)
@@ -360,7 +360,7 @@ func TestSessionWindowRunsInPlaceWhenNothingWasProposed(t *testing.T) {
 	}
 	r.read(5)
 	require.Equal(t, []string{"m08", "m09", "m10", "m11", "m12"}, r.bodies[8:])
-	require.Positive(t, len(r.rt.replayed())-1, "the refused commands ran through Submit, after the first")
+	require.Positive(t, len(r.rt.log())-len(r.rt.inOrder())-1, "the refused commands ran through Submit, after the first")
 	require.Eventually(t, func() bool { _, unacked := r.state(); return unacked == 8 }, 2*time.Second, time.Millisecond)
 	require.NoError(t, r.session.failed)
 	for i, c := range r.rt.log()[1:] {
@@ -403,7 +403,7 @@ func TestSessionWindowFlushIssuesQueuedRunsInOrder(t *testing.T) {
 	}
 	done := make(chan flushed, 1)
 	go func() {
-		n, err := entry.flushQueued()
+		n, err := entry.flushQueuedSettles(entry.live)
 		done <- flushed{n, err}
 	}()
 	require.Eventually(t, func() bool { return rt.inflight.Load() == clusterSessionWindow }, 2*time.Second, time.Millisecond)
@@ -514,11 +514,13 @@ func TestSessionWindowReturnsFirstPageWithoutRoutingSpeculativeClaim(t *testing.
 	require.Empty(t, entry.session.window)
 }
 
-// A window that cannot learn a command's outcome ends the session and counts
-// what it carried, as a synchronous command does.
-func TestSessionWindowFailsTheSessionWhenAnOutcomeStaysUnknown(t *testing.T) {
+// A caller that stops waiting for a command's reply gets its own error back and
+// changes nothing: the session keeps the command in flight, drops nothing, and
+// commits it once the reply comes, as rabbit_fifo_client keeps a command
+// pending until it is applied.
+func TestSessionWindowKeepsTheSessionWhenACallerStopsWaiting(t *testing.T) {
 	rt := newWindowRuntime()
-	_, entry, a := windowConsumer(t, rt, 4)
+	h, entry, a := windowConsumer(t, rt, 4)
 	s := entry.session
 	release := rt.holdReplies()
 	t.Cleanup(release)
@@ -527,27 +529,142 @@ func TestSessionWindowFailsTheSessionWhenAnOutcomeStaysUnknown(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	_, err := entry.nextManualClaims(ctx)
-	require.Error(t, err)
-	require.Error(t, s.failed)
-	require.ErrorIs(t, s.ctx.Err(), context.Canceled, "the session was cancelled")
-	require.EqualValues(t, 2, entry.session.broker.QueuedSettlementsDropped())
-	require.Empty(t, s.window)
+	require.ErrorIs(t, err, context.DeadlineExceeded, "the caller's deadline is the caller's")
+	require.NoError(t, s.failed)
+	require.NoError(t, s.ctx.Err(), "the session lives")
+	require.Zero(t, h.b.QueuedSettlementsDropped())
+
+	release()
+	_, err = entry.flushQueuedSettles(entry.live)
+	require.NoError(t, err)
+	s.mu.Lock()
+	err = s.drainWindowLocked(entry.live)
+	s.mu.Unlock()
+	require.NoError(t, err)
+	ready, unacked := h.counts(windowQueue)
+	require.Zero(t, ready)
+	require.EqualValues(t, 2, unacked, "the two acks committed once")
+	require.Zero(t, h.b.QueuedSettlementsDropped())
+	require.NoError(t, s.failed)
 }
 
-// A command whose reply was lost and cannot be replayed ends the session too.
-func TestSessionWindowFailsTheSessionWhenAReplayFails(t *testing.T) {
+// A command whose reply is lost is replayed, with its sequence, for as long as
+// the replays go unanswered, and the session lives meanwhile. Once a replay is
+// answered the command has applied exactly once.
+func TestSessionWindowReplaysALostReplyUntilAnswered(t *testing.T) {
+	const bound = 20 * time.Millisecond
 	rt := newWindowRuntime()
-	_, entry, a := windowConsumer(t, rt, 4)
+	h, entry, a := windowConsumer(t, rt, 4)
+	h.b.settleAttemptBound = bound
 	s := entry.session
 	rt.setFate(func(int, clusterqueue.QueueCommand) orderedFate { return fateLoseReply })
-	broken := fmt.Errorf("unreachable")
-	rt.submitErr.Store(&broken)
 	s.wakeSettles(s.settles.push(clusterqueue.AckMessage, a[0:2]))
 
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*bound)
 	defer cancel()
 	_, err := entry.nextManualClaims(ctx)
-	require.Error(t, err)
-	require.ErrorContains(t, s.failed, "outcome uncertain")
-	require.EqualValues(t, 2, entry.session.broker.QueuedSettlementsDropped())
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.NoError(t, s.failed)
+	require.NoError(t, s.ctx.Err(), "the session lives")
+	require.Zero(t, h.b.QueuedSettlementsDropped())
+	require.GreaterOrEqual(t, len(rt.replayed()), 2, "the lost command is sent again, more than once")
+
+	rt.setFate(nil)
+	s.mu.Lock()
+	err = s.drainWindowLocked(entry.live)
+	s.mu.Unlock()
+	require.NoError(t, err)
+	ready, unacked := h.counts(windowQueue)
+	require.Zero(t, ready)
+	require.EqualValues(t, 2, unacked, "the two acks applied once")
+	require.Zero(t, h.b.QueuedSettlementsDropped())
+	replays := rt.replayed()
+	for i := 1; i < len(replays); i++ {
+		require.LessOrEqual(t, replays[i-1].Sequence, replays[i].Sequence, "replays go in sequence order")
+	}
+}
+
+// A session in pursuit never holds up its consumer's end: basic.cancel,
+// channel.close and connection.close each answer within one attempt bound of
+// teardown, and the pursuit stops with the session. That holds too when the
+// pursued settlement came from outside the frame path (tx.commit, management),
+// whose caller waits for it holding the session's lock.
+func TestSessionInPursuitEndsWithItsConsumer(t *testing.T) {
+	const bound = 50 * time.Millisecond
+	closeConn := func(r *sessionRig) {
+		payload, err := (&protocol.ConnectionCloseMethod{ReplyCode: 200, ReplyText: "bye"}).Serialize()
+		require.NoError(r.t, err)
+		r.h.push(protocol.EncodeMethodFrameForChannel(0, 10, protocol.ConnectionClose, payload))
+	}
+	for name, tc := range map[string]struct {
+		end           func(*sessionRig)
+		class, method uint16
+	}{
+		"basic.cancel":     {func(r *sessionRig) { r.h.cancelConsumer("reader") }, 60, protocol.BasicCancelOK},
+		"channel.close":    {func(r *sessionRig) { r.h.closeChannel() }, 20, protocol.ChannelCloseOK},
+		"connection.close": {closeConn, 10, protocol.ConnectionCloseOK},
+	} {
+		for how, settle := range map[string]func(*sessionRig){
+			"frame ack": func(r *sessionRig) { r.ack(0) },
+			"broker ack": func(r *sessionRig) {
+				msgID, consumer, _, known := r.h.srv.resolveDeliveryTag(r.h.ch, r.tags[0])
+				require.True(r.t, known)
+				go func() { _ = r.h.b.AcknowledgeMessage(consumer, msgID, false) }()
+			},
+		} {
+			t.Run(name+"/"+how, func(t *testing.T) {
+				r := newSessionRig(t, plainSubmitter, 8, 20)
+				r.h.b.settleAttemptBound = bound
+				release := r.rt.holdReplies()
+				t.Cleanup(release)
+				settle(r)
+				require.Eventually(t, func() bool { n, _ := r.h.b.SessionsInPursuit(); return n == 1 }, 2*time.Second,
+					time.Millisecond, "the ack's reply is late, so the session replays it")
+				start := time.Now()
+				tc.end(r)
+				require.True(t, awaitMethod(t, r.h, tc.class, tc.method, 2*time.Second), "the end is answered")
+				if tc.class == 10 {
+					// The frame loop has ended, so the server tears the connection down.
+					r.h.srv.cleanupConnection(r.h.conn)
+				}
+				require.Less(t, time.Since(start), 4*bound, "within one attempt bound of teardown, plus a margin")
+				require.Eventually(t, func() bool { n, _ := r.h.b.SessionsInPursuit(); return n == 0 }, 2*time.Second,
+					time.Millisecond, "the pursuit ends with its session")
+				require.Error(t, r.session.ctx.Err(), "the session ended")
+			})
+		}
+	}
+}
+
+// A command issued in place costs the session its flight record and the
+// flight's slot in the window over what the cluster's own round trip costs:
+// its first attempt runs on the caller's goroutine, and no context, channel or
+// goroutine is made per command. The publish -> basic.get -> ack path issues
+// every command this way, so each one made here is one more per message.
+func TestInPlaceCommandAllocatesOnlyItsFlight(t *testing.T) {
+	const queue = "in.place.allocs"
+	b := NewClusterBroker(&localClusterMachine{machine: *NewClusterMachine()})
+	_, err := b.DeclareQueue(queue, true, false, false, nil)
+	require.NoError(t, err)
+	s, err := b.openSession(t.Context(), queue, false, 1, false)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.release() })
+	ctx := context.Background()
+
+	_, err = s.run(ctx, clusterqueue.ClaimMessage, 0)
+	require.ErrorIs(t, err, clusterqueue.ErrEmpty)
+	direct := testing.AllocsPerRun(1000, func() {
+		command := clusterqueue.QueueCommand{Kind: clusterqueue.ClaimMessage, Queue: queue, Incarnation: s.incarnation, Session: s.id, Owner: s.owner, Sequence: s.issued}
+		encoded, err := clusterqueue.EncodeCommand(command)
+		require.NoError(t, err)
+		reply, err := b.cluster.Submit(ctx, queue, encoded)
+		require.NoError(t, err)
+		_, err = clusterqueue.DecodeResponse(reply)
+		require.NoError(t, err)
+	})
+	inPlace := testing.AllocsPerRun(1000, func() {
+		_, err := s.run(ctx, clusterqueue.ClaimMessage, 0)
+		require.ErrorIs(t, err, clusterqueue.ErrEmpty)
+	})
+	require.Equal(t, direct+2, inPlace, "allocations of a command issued in place, over the cluster's round trip (%v)", direct)
 }

@@ -364,7 +364,8 @@ func (b *ClusterBroker) resolveClaimed(ctx context.Context, s *clusterSession, r
 // resolveManualHead resolves the run of kind 4 deliveries at the head of
 // pending, acks the orphans and drops them from pending. It reports false when
 // the consumer must stop.
-func (b *ClusterBroker) resolveManualHead(s *clusterSession, pending *[]clusterqueue.Delivery, flushQueued func() (int, error)) bool {
+func (b *ClusterBroker) resolveManualHead(entry *clusterConsumer, pending *[]clusterqueue.Delivery) bool {
+	s := entry.session
 	ds := *pending
 	run := 1
 	for run < len(ds) && isBorrowedEnvelope(ds[run].Body) {
@@ -372,15 +373,14 @@ func (b *ClusterBroker) resolveManualHead(s *clusterSession, pending *[]clusterq
 	}
 	// Resolution retries through a custodian outage, so queued settlements
 	// commit before each backoff instead of waiting for it to end.
-	orphans, err := b.resolveBorrowedRun(s.ctx, ds[:run], true, func() { _, _ = flushQueued() })
+	orphans, err := b.resolveBorrowedRun(s.ctx, ds[:run], true, func() { _, _ = entry.flushQueuedSettles(entry.live) })
 	if err != nil {
 		return false
 	}
 	if len(orphans) == 0 {
 		return true
 	}
-	ctx, cancel := context.WithTimeout(s.ctx, clusterRPCDeadline)
-	defer cancel()
+	ctx := entry.live
 	kept, next := 0, 0
 	for i := range run {
 		if next < len(orphans) && orphans[next] == i {

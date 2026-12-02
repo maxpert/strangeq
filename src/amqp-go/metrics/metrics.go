@@ -3,6 +3,7 @@ package metrics
 import (
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
@@ -171,6 +172,10 @@ type Collector struct {
 	DepthGatedCurrent   prometheus.GaugeFunc
 	ReaderPausedCurrent prometheus.GaugeFunc
 	MessagesInflight    prometheus.GaugeFunc
+	// Cluster consumer sessions replaying a settlement their queue has not
+	// answered, and the age of the oldest such pursuit.
+	SessionsInPursuit        prometheus.GaugeFunc
+	SessionPursuitOldestSecs prometheus.GaugeFunc
 
 	// Reader-pause counter (frame-budget park).
 	ReaderPausedTotal prometheus.Counter
@@ -178,6 +183,7 @@ type Collector struct {
 	depthGateStats    *atomic.Value
 	readerPausedStats *atomic.Value
 	inflightStats     *atomic.Value
+	pursuitStats      *atomic.Value
 
 	// Connections, shutdown, alarms, panics.
 	ConnectionsClosedByCauseTotal  *prometheus.CounterVec
@@ -237,6 +243,18 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 	depthGateStats := &atomic.Value{}
 	readerPausedStats := &atomic.Value{}
 	inflightStats := &atomic.Value{}
+	pursuitStats := &atomic.Value{}
+	pursuit := func(oldest bool) float64 {
+		fn, ok := pursuitStats.Load().(func() (int, time.Duration))
+		if !ok || fn == nil {
+			return 0
+		}
+		n, age := fn()
+		if oldest {
+			return age.Seconds()
+		}
+		return float64(n)
+	}
 
 	c := &Collector{
 		namespace:    namespace,
@@ -678,6 +696,16 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 			}
 			return 0
 		}),
+		SessionsInPursuit: factory.NewGaugeFunc(prometheus.GaugeOpts{
+			Namespace: namespace,
+			Name:      "cluster_sessions_in_pursuit",
+			Help:      "Cluster consumer sessions replaying a settlement their queue's leader has not answered",
+		}, func() float64 { return pursuit(false) }),
+		SessionPursuitOldestSecs: factory.NewGaugeFunc(prometheus.GaugeOpts{
+			Namespace: namespace,
+			Name:      "cluster_session_pursuit_oldest_seconds",
+			Help:      "How long the oldest cluster consumer session in pursuit has been replaying its settlement",
+		}, func() float64 { return pursuit(true) }),
 
 		// --- Connections, shutdown, alarms, panics ---
 		ConnectionsClosedByCauseTotal: factory.NewCounterVec(prometheus.CounterOpts{
@@ -723,6 +751,7 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 	c.depthGateStats = depthGateStats
 	c.readerPausedStats = readerPausedStats
 	c.inflightStats = inflightStats
+	c.pursuitStats = pursuitStats
 	return c
 }
 

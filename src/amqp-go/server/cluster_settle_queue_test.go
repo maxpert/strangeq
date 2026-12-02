@@ -379,6 +379,8 @@ func (h *frameHarness) registerManualConsumer(queue string, n int) {
 	h.ch.Mutex.Unlock()
 	h.b.mu.Lock()
 	h.entry = h.b.consumers[consumer.ID]
+	// No dispatcher runs, so the session's life stands in for its context.
+	h.entry.live = h.entry.session.ctx
 	h.b.mu.Unlock()
 	result, err := h.entry.nextManualClaims(context.Background())
 	require.NoError(h.t, err)

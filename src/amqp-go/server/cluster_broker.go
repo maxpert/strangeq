@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.uber.org/zap"
+
 	"github.com/maxpert/amqp-go/broker"
 	"github.com/maxpert/amqp-go/internal/cluster"
 	"github.com/maxpert/amqp-go/internal/clusterpayload"
@@ -92,6 +94,11 @@ type ClusterBroker struct {
 
 	consumerClaims atomic.Uint64
 	pushPages      atomic.Uint64
+
+	// settleAttemptBound, when set, replaces clusterRPCDeadline as attemptBound.
+	settleAttemptBound time.Duration
+	pursuits           pursuits
+	log                *zap.Logger
 }
 
 // endedDelivery remembers a delivery of an ended consumer session until the

@@ -1,5 +1,7 @@
 package metrics
 
+import "time"
+
 // broker_telemetry.go; the broker outage families.
 //
 // Every label domain is a CLOSED enum (the caller passes one of the bounded
@@ -95,3 +97,10 @@ func (c *Collector) BindReaderPausedStats(stats func() int64) { c.readerPausedSt
 // BindMessagesInflightStats binds the accessor the amqp_messages_inflight gauge
 // reads at scrape time. Called once by the server builder.
 func (c *Collector) BindMessagesInflightStats(stats func() int64) { c.inflightStats.Store(stats) }
+
+// BindSessionPursuitStats binds the accessor the amqp_cluster_sessions_in_pursuit
+// and amqp_cluster_session_pursuit_oldest_seconds gauges read at scrape time.
+// Called once by the server builder for a cluster broker.
+func (c *Collector) BindSessionPursuitStats(stats func() (int, time.Duration)) {
+	c.pursuitStats.Store(stats)
+}

@@ -139,7 +139,7 @@ func TestSelectedAssignmentDispatcherRetriesBusyWithoutCursorAdvanceForBigFirst(
 	defer cancel()
 	session := &clusterSession{broker: b, ctx: ctx, cancel: cancel, queue: "q", incarnation: 1, id: 1, owner: "owner", autoAssign: true, creditWake: make(chan struct{}, 1)}
 	consumer := &protocol.Consumer{ID: "big-first", Messages: make(chan *protocol.Delivery, 1), Cancel: make(chan struct{})}
-	entry := &clusterConsumer{session: session, protocol: consumer}
+	entry := &clusterConsumer{session: session, protocol: consumer, live: ctx}
 	entry.credit.Store(1)
 	b.consumers[consumer.ID] = entry
 	done := make(chan struct{})

@@ -1,5 +1,7 @@
 package server
 
+import "time"
+
 // MetricsCollector defines the interface for metrics collection
 type MetricsCollector interface {
 	// Connection metrics
@@ -110,6 +112,12 @@ type ReaderPausedStatsBinder interface {
 // production collector for amqp_messages_inflight.
 type MessagesInflightStatsBinder interface {
 	BindMessagesInflightStats(stats func() int64)
+}
+
+// SessionPursuitStatsBinder is an OPTIONAL extension implemented by the
+// production collector for the cluster sessions-in-pursuit gauges.
+type SessionPursuitStatsBinder interface {
+	BindSessionPursuitStats(stats func() (int, time.Duration))
 }
 
 // LeaseMetrics is an OPTIONAL extension of MetricsCollector:

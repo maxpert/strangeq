@@ -420,7 +420,7 @@ Operational limits:
 The [management API](MANAGEMENT.md#cluster-administration) runs on every broker and
 provides live cluster observation, rolling-upgrade controls, and 14 `amqp_cluster_*`
 Metrics Vitals tiles in the web UI. When telemetry is enabled, Prometheus exports
-27 `amqp_cluster_*` metrics covering the node journal, Raft leadership, entry cache, and
+29 `amqp_cluster_*` metrics covering the node journal, Raft leadership, entry cache, and
 queue-machine deliveries (see [METRICS.md](METRICS.md#cluster--raft-journal-amqp_cluster_)),
 and `amqp_disk_usage_bytes` refreshes every 5s.
 The [three-node demo](../src/amqp-go/examples/cluster-demo/README.md) starts a local
