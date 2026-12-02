@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -158,10 +159,14 @@ func TestPrototypeDualRootsRecoverLiveSurvivorAndExactPhysicalState(t *testing.T
 		t.Helper()
 		restoredNode := openPrototypeProcessNode(t, image, boot, false, process, nil)
 		restored := openTestJournalGroup(t, restoredNode, Config{ID: 1, GroupID: 11, Dir: filepath.Join(image, "group"), Machine: &clusterqueue.Machine{}, TickInterval: -1, ProcessDurability: process})
+		// The journaled commit can trail its frame by one batch; the log cut is
+		// what a root certifies. A sole voter applies that whole log once it leads.
+		last, err := restored.store.LastIndex()
+		require.NoError(t, err)
 		if expectSurvivor {
-			require.Greater(t, restored.Status().Commit, physicalCommit)
+			require.Greater(t, last, physicalCommit)
 		} else {
-			require.Equal(t, physicalCommit, restored.Status().Commit, "host reset must select exact previous physical commit")
+			require.Equal(t, physicalCommit, last, "host reset must select the exact previous physical log")
 		}
 		require.NoError(t, restored.Campaign(ctx))
 		wire, err := clusterqueue.EncodeCommand(clusterqueue.QueueCommand{Kind: clusterqueue.DescribeQueue, Queue: "held"})
@@ -466,4 +471,121 @@ func TestPrototypeIdleGroupRetiredSnapshotReapedByPeerCertificate(t *testing.T) 
 	require.NoFileExists(t, filepath.Join(node.dir, old.name), "peer certificate must release a proven-retired idle owner's snapshot")
 	require.Equal(t, before-int64(old.size), node.snapshotBytes.Load())
 	require.Zero(t, roots.pendingSnapshotCount.Load(), "proven-retired names do not need an idle owner's publication retry")
+}
+
+// T-HP (certify-arch 1.4). A message that outlives every log entry near it is
+// held only by its Group snapshot's pins. Once a node index checkpoint covers
+// its extent, no entry owns that extent. Later certificates must still name it,
+// or a host reset deletes the body that the certified snapshot references.
+func TestProcessRootKeepsPinnedBodyExtentAcrossHostReset(t *testing.T) {
+	requirePinnedSurvivorAcrossHostReset(t, false)
+}
+
+// T-HP2 (certify-review CR-1), the C3 shape: the checkpoint does not wait for a
+// root, so the first root after the survivor is captured only after its Snap
+// record, a rotation and an index install that covers its extent.
+func TestProcessRootFirstAfterUnfencedCheckpointKeepsPinnedBody(t *testing.T) {
+	requirePinnedSurvivorAcrossHostReset(t, true)
+}
+
+// T-HP3 (spre-arch section 5): on a rooted strict follower (a process node after
+// peers are on), installed bodies own no log entry from the start. An index
+// installed mid-install covers their extents; the strict Snap record that
+// adopts the blob certifies a root. A host reset must keep every body.
+func TestProcessRootKeepsInstalledBodiesAcrossHostReset(t *testing.T) {
+	requireInstalledBodiesAcrossHostReset(t, false)
+}
+
+// T-HP3b (hp-arch section 3): T-HP3 on a power-loss disk. The image keeps only
+// what the follower fsynced, so the adopted bodies pass their CRC only if the
+// root's closure synced every body extent before it was published.
+func TestProcessRootSyncsInstalledBodiesBeforeHostReset(t *testing.T) {
+	requireInstalledBodiesAcrossHostReset(t, true)
+}
+
+func requireInstalledBodiesAcrossHostReset(t *testing.T, powerLoss bool) {
+	const quota = 1 << 30
+	e := &xferEnv{t: t, ldir: t.TempDir(), fdir: t.TempDir(), lext: journalServingExtentBytes, fext: pinTestExtentBytes,
+		lm: newRefTestMachine(), fm: newRefTestMachine()}
+	e.lnode = openXferNode(t, e.ldir, true, e.lext)
+	t.Cleanup(func() { _ = e.lnode.close() })
+	hooks := journalSegmentHooks{processRoots: true, processBootID: "kernel-A"}
+	var disk *powerLossDisk
+	if powerLoss {
+		disk = newPowerLossDisk(e.fdir)
+		hooks.syncFile, hooks.syncDir = disk.syncFile, disk.syncDir
+	}
+	fnode, err := openSegmentedGroupNode(e.fdir, true, false, e.fext, quota, nil, hooks)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = fnode.close() })
+	require.NoError(t, fnode.writer.requireFullDurability(), "peers on: the rooted node is strict")
+	e.fnode = fnode
+	config := refGroupConfig(e.lnode, xferGroup, e.lm)
+	config.RefSnapshotTransfer = true
+	e.leader = openRefGroup(t, e.lnode, config)
+	e.follower = openTestJournalGroup(t, e.fnode, xferFollowerConfig(e.fnode, e.fm))
+	// About four follower extents of bodies.
+	e.seedRecords(slices.Repeat([]int{20 << 10}, 4*int(e.fext)/(20<<10)))
+	msg := e.snapshotMessage()
+	tr := e.open(msg)
+	xferPump(t, tr, e.follower, 64<<10, nil)
+	e.follower.store.xfer.mu.Lock()
+	refs := slices.Clone(e.follower.store.xfer.staging.refs)
+	e.follower.store.xfer.mu.Unlock()
+	require.NotEmpty(t, refs)
+	storage := e.fnode.pinStore()
+	coveredBodyExtent := func() bool {
+		storage.mu.RLock()
+		defer storage.mu.RUnlock()
+		manifest := storage.manifest
+		if !manifest.checkpoint.valid() {
+			return false
+		}
+		cutoff, err := manifest.cutoff(manifest.checkpoint.sequence, manifest.checkpoint.end)
+		require.NoError(t, err)
+		for _, extent := range manifest.extents[:cutoff] {
+			if storage.checkpointOwners[extent.id] {
+				continue
+			}
+			for _, ref := range refs {
+				if ref.SpanStart >= extent.base && ref.SpanStart < extent.base+extent.sealedBytes {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	// Storm: unrelated strict traffic seals, indexes and installs past the
+	// first body extents until an index covers one. Pins keep them; no entry
+	// owns them.
+	other := openPinGroup(t, e.fnode, xferGroup+7, false)
+	churnBody := make([]byte, 24<<10)
+	for range 80 {
+		if coveredBodyExtent() {
+			break
+		}
+		_, err := other.Propose(t.Context(), churnBody)
+		require.NoError(t, err)
+		require.NoError(t, other.Snapshot(t.Context()))
+	}
+	require.True(t, coveredBodyExtent(), "the storm must cover an ownerless body extent with an installed index")
+	e.install(msg)
+	e.requireSameBodies(false)
+	root, err := readProcessRecoveryRoot(filepath.Join(e.fdir, processPhysicalRoot))
+	require.NoError(t, err)
+	t.Logf("root end=%d snapshots=%v", root.End, root.Snapshots)
+	image := ""
+	if powerLoss {
+		image = disk.powerCut(t)
+	} else {
+		image = copyPrototypeImage(t, e.fdir)
+	}
+	// Host reset: another kernel boot recovers from the last physical root.
+	restoredNode, err := openSegmentedGroupNode(image, false, false, e.fext, quota, nil, journalSegmentHooks{processBootID: "kernel-B"})
+	require.NoError(t, err, "a host reset must open the certified closure that adopted the install")
+	t.Cleanup(func() { _ = restoredNode.close() })
+	restoredMachine := newRefTestMachine()
+	_ = openTestJournalGroup(t, restoredNode, xferFollowerConfig(restoredNode, restoredMachine))
+	require.Equal(t, e.lm.ids(), restoredMachine.ids(), "the adopted snapshot survives a host reset")
+	restoredMachine.bodiesReadable(t, restoredNode)
 }

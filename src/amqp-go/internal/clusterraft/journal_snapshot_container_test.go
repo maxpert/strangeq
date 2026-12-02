@@ -22,22 +22,12 @@ func containerTestRefs() []clusterproposal.BodyRef {
 	}
 }
 
-func containerTestExtentBase(offset int64) int64 {
-	switch {
-	case offset >= 262144:
-		return 262144
-	default:
-		return 0
-	}
-}
-
 func TestJournalSnapshotContainerRoundTrip(t *testing.T) {
 	in := journalSnapshotContainer{configIndex: 42, state: []byte("machine state"), refs: containerTestRefs()}
-	data, pins, err := encodeJournalSnapshotContainer(in, containerTestExtentBase)
+	data, pins, err := encodeJournalSnapshotContainer(in)
 	require.NoError(t, err)
 	require.True(t, isJournalSnapshotContainer(data))
 	require.Equal(t, []journalRetirementRange{{start: 0, end: 100}, {start: 4096, end: 8192}, {start: 300000, end: 300500}}, pins.spans)
-	require.Equal(t, []journalPinExtent{{base: 0, liveBytes: 250}, {base: 262144, liveBytes: 20}}, pins.extents)
 
 	out, decodedPins, err := decodeJournalSnapshotContainer(data)
 	require.NoError(t, err)
@@ -46,7 +36,7 @@ func TestJournalSnapshotContainerRoundTrip(t *testing.T) {
 	require.Equal(t, in.refs, out.refs)
 	require.Equal(t, pins, decodedPins)
 
-	empty, emptyPins, err := encodeJournalSnapshotContainer(journalSnapshotContainer{configIndex: 1}, nil)
+	empty, emptyPins, err := encodeJournalSnapshotContainer(journalSnapshotContainer{configIndex: 1})
 	require.NoError(t, err)
 	require.Empty(t, emptyPins.spans)
 	out, _, err = decodeJournalSnapshotContainer(empty)
@@ -57,7 +47,7 @@ func TestJournalSnapshotContainerRoundTrip(t *testing.T) {
 
 func TestJournalSnapshotContainerRejectsDamage(t *testing.T) {
 	data, _, err := encodeJournalSnapshotContainer(
-		journalSnapshotContainer{configIndex: 7, state: []byte("state"), refs: containerTestRefs()}, containerTestExtentBase)
+		journalSnapshotContainer{configIndex: 7, state: []byte("state"), refs: containerTestRefs()})
 	require.NoError(t, err)
 
 	t.Run("every truncation", func(t *testing.T) {
@@ -88,10 +78,10 @@ func TestJournalSnapshotContainerRejectsDamage(t *testing.T) {
 	})
 	t.Run("pins that disagree with refs", func(t *testing.T) {
 		in := journalSnapshotContainer{configIndex: 7, refs: containerTestRefs()[:1]}
-		good, _, err := encodeJournalSnapshotContainer(in, nil)
+		good, _, err := encodeJournalSnapshotContainer(in)
 		require.NoError(t, err)
 		other, _, err := encodeJournalSnapshotContainer(journalSnapshotContainer{configIndex: 7,
-			refs: []clusterproposal.BodyRef{{SpanStart: 5000, SpanEnd: 9096, Offset: 10, Size: 100, CRC: 1}}}, nil)
+			refs: []clusterproposal.BodyRef{{SpanStart: 5000, SpanEnd: 9096, Offset: 10, Size: 100, CRC: 1}}})
 		require.NoError(t, err)
 		// Swap the pins section (same length for these two) and re-seal both checksums.
 		bad := bytes.Clone(good)
@@ -105,13 +95,13 @@ func TestJournalSnapshotContainerRejectsDamage(t *testing.T) {
 }
 
 func TestJournalSnapshotContainerRejectsOversize(t *testing.T) {
-	_, _, err := encodeJournalSnapshotContainer(journalSnapshotContainer{configIndex: 1, state: make([]byte, maxJournalFrameBytes)}, nil)
+	_, _, err := encodeJournalSnapshotContainer(journalSnapshotContainer{configIndex: 1, state: make([]byte, maxJournalFrameBytes)})
 	require.ErrorIs(t, err, errJournalTooLarge)
 }
 
 func TestReadJournalSnapshotPinsReadsHeaderAndPinsOnly(t *testing.T) {
 	in := journalSnapshotContainer{configIndex: 9, state: bytes.Repeat([]byte{0xab}, 1<<16), refs: containerTestRefs()}
-	data, pins, err := encodeJournalSnapshotContainer(in, containerTestExtentBase)
+	data, pins, err := encodeJournalSnapshotContainer(in)
 	require.NoError(t, err)
 	path := filepath.Join(t.TempDir(), "raft-snap-test")
 	require.NoError(t, os.WriteFile(path, data, 0600))

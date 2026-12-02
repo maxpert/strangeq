@@ -30,17 +30,11 @@ func isJournalSnapshotContainer(data []byte) bool {
 		string(data[:len(journalSnapshotContainerMagic)]) == journalSnapshotContainerMagic
 }
 
-// derivePins returns the sorted, deduplicated spans of the refs and, for each
-// extent that holds ref bytes, how many live bytes it holds. extentBase maps a
-// journal offset to the base of its extent; nil omits the extent summary.
-func (c journalSnapshotContainer) derivePins(extentBase func(int64) int64) journalPinSet {
+// derivePins returns the sorted, deduplicated spans of the refs.
+func (c journalSnapshotContainer) derivePins() journalPinSet {
 	var pins journalPinSet
-	live := make(map[int64]uint64)
 	for _, ref := range c.refs {
 		pins.spans = append(pins.spans, journalRetirementRange{start: ref.SpanStart, end: ref.SpanEnd})
-		if extentBase != nil {
-			live[extentBase(ref.SpanStart+int64(ref.Offset))] += uint64(ref.Size)
-		}
 	}
 	slices.SortFunc(pins.spans, func(a, b journalRetirementRange) int {
 		if a.start != b.start {
@@ -49,10 +43,6 @@ func (c journalSnapshotContainer) derivePins(extentBase func(int64) int64) journ
 		return cmpInt64(a.end, b.end)
 	})
 	pins.spans = slices.Compact(pins.spans)
-	for base, bytes := range live {
-		pins.extents = append(pins.extents, journalPinExtent{base: base, liveBytes: bytes})
-	}
-	slices.SortFunc(pins.extents, func(a, b journalPinExtent) int { return cmpInt64(a.base, b.base) })
 	return pins
 }
 
@@ -73,13 +63,6 @@ func appendJournalPins(dst []byte, pins journalPinSet) []byte {
 		dst = binary.AppendVarint(dst, span.start-prev)
 		dst = binary.AppendUvarint(dst, uint64(span.end-span.start))
 		prev = span.start
-	}
-	dst = binary.AppendUvarint(dst, uint64(len(pins.extents)))
-	prev = 0
-	for _, extent := range pins.extents {
-		dst = binary.AppendVarint(dst, extent.base-prev)
-		dst = binary.AppendUvarint(dst, extent.liveBytes)
-		prev = extent.base
 	}
 	return dst
 }
@@ -130,29 +113,14 @@ func decodeJournalPins(src []byte) (journalPinSet, error) {
 		pins.spans = append(pins.spans, span)
 		prev = start
 	}
-	count, ok = uvarint()
-	if !ok || count > uint64(len(src)) {
-		return journalPinSet{}, corruptContainer("pin extents truncated")
-	}
-	prev = 0
-	for range count {
-		delta, ok1 := varint()
-		live, ok2 := uvarint()
-		base := prev + delta
-		if !ok1 || !ok2 || base < 0 || base > maxOffset || (len(pins.extents) != 0 && delta <= 0) {
-			return journalPinSet{}, corruptContainer("invalid pin extent")
-		}
-		pins.extents = append(pins.extents, journalPinExtent{base: base, liveBytes: live})
-		prev = base
-	}
 	if at != len(src) {
 		return journalPinSet{}, corruptContainer("trailing pin bytes")
 	}
 	return pins, nil
 }
 
-func encodeJournalSnapshotContainer(c journalSnapshotContainer, extentBase func(int64) int64) ([]byte, journalPinSet, error) {
-	pins := c.derivePins(extentBase)
+func encodeJournalSnapshotContainer(c journalSnapshotContainer) ([]byte, journalPinSet, error) {
+	pins := c.derivePins()
 	pinBytes := appendJournalPins(nil, pins)
 	refBytes := clusterproposal.AppendBodyRefs(nil, c.refs)
 	total := int64(journalSnapshotHeaderSize) + int64(len(pinBytes)) + int64(len(c.state)) + int64(len(refBytes)) + journalSnapshotTrailerSize
@@ -236,7 +204,7 @@ func decodeJournalSnapshotContainer(data []byte) (journalSnapshotContainer, jour
 		return journalSnapshotContainer{}, journalPinSet{}, corruptContainer("invalid body refs")
 	}
 	c := journalSnapshotContainer{configIndex: h.configIndex, state: state, refs: refs}
-	if !slices.Equal(c.derivePins(nil).spans, pins.spans) {
+	if !slices.Equal(c.derivePins().spans, pins.spans) {
 		return journalSnapshotContainer{}, journalPinSet{}, corruptContainer("pins do not match refs")
 	}
 	return c, pins, nil

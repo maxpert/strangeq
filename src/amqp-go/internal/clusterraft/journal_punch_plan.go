@@ -64,8 +64,9 @@ func journalRangeOverlaps(ranges []journalReadRange, start, end int64) bool {
 //
 // Dead is the extent's bytes minus every lease, pin, issued read, and range
 // being punched or already punched. Whole extents are skipped when they are not
-// covered by the installed node checkpoint, are checkpoint owners, are pinned by
-// a process root, or are retiring.
+// covered by the installed node checkpoint, are checkpoint owners, are replayed
+// whole by the process root, or are retiring. A root extent that only holds
+// pinned bodies is punched outside the held spans like any other.
 func (s *journalSegmentStorage) planPunchLocked(full bool) []journalPunchRange {
 	if s.closed || s.writerClosed || s.recoveryErr != nil || !s.pinsLoaded || (!full && len(s.dirtyExtents) == 0) {
 		return nil
@@ -88,7 +89,7 @@ func (s *journalSegmentStorage) planPunchLocked(full bool) []journalPunchRange {
 		}
 		end := extent.base + extent.sealedBytes
 		if extent.sealedBytes <= 0 || s.checkpointOwners[extent.id] || journalExtentOverlaps(s.retiring, extent.base, end) ||
-			(s.processRoots != nil && s.processRoots.pinsExtent(extent.id)) {
+			(s.processRoots != nil && s.processRoots.pinsReplay(extent.id)) {
 			continue
 		}
 		delete(s.dirtyExtents, extent.base)

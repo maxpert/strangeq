@@ -45,7 +45,7 @@ func TestJournalProcessAppendNeedsOnlyKernelWrite(t *testing.T) {
 	require.Greater(t, completed, durable, "readable process frames must not advance physical durability")
 	group.mu.Lock()
 	node.recentEntries.clear()
-	last := group.store.state.hard.GetCommit()
+	last := group.applied
 	entries, err := group.store.Entries(last, last+1, ^uint64(0))
 	require.NoError(t, err)
 	require.Len(t, entries, 1)
@@ -80,10 +80,14 @@ func TestJournalProcessAppendNeedsOnlyKernelWrite(t *testing.T) {
 	recoveredStore.writer.durability = &journalDurability{}
 	recovered := &NodeJournal{store: recoveredStore}
 	t.Cleanup(func() { _ = recovered.Close() })
-	restored, err := recovered.OpenGroup(Config{ID: 1, GroupID: 11, Dir: crashDir, Machine: &testMachine{}, TickInterval: -1, ProcessDurability: true})
+	// The commit floor rides the next entry frame, so the image may journal a
+	// commit one batch behind. Production opens a sole voter with its election
+	// clock, which leads inside the open and applies its whole log.
+	restored, err := recovered.OpenGroup(Config{ID: 1, GroupID: 11, Dir: crashDir, Machine: &testMachine{}, TickInterval: 10 * time.Millisecond, ProcessDurability: true})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = restored.Close() })
-	require.Equal(t, last, restored.Status().Commit, "kernel image must include commit-only metadata")
+	require.Eventually(t, func() bool { return restored.Status().Applied >= last+1 }, 5*time.Second, time.Millisecond)
+	require.Equal(t, last+1, restored.Status().Applied, "after the open, applied is the pre-crash applied plus the new term's entry")
 	beforeSnapshot, err := group.MachineSnapshot(t.Context())
 	require.NoError(t, err)
 	afterSnapshot, err := restored.MachineSnapshot(t.Context())

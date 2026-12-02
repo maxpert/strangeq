@@ -2,12 +2,14 @@ package clusterraft
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"hash/crc32"
 	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/tinylib/msgp/msgp"
@@ -168,13 +170,13 @@ func TestProcessRootServingRestartTransitions(t *testing.T) {
 	fence, err := node.writer.enqueueEncoded(1, 0, true, nil, func([]byte) error { return nil })
 	require.NoError(t, err)
 	require.NoError(t, (<-fence).err)
-	physicalCommit := group.Status().Commit
+	physicalCommit, physicalState := group.Status().Commit, machineEntries(t, group)
 	physical, err := readProcessRecoveryRoot(filepath.Join(dir, processPhysicalRoot))
 	require.NoError(t, err)
 	_, err = group.Propose(t.Context(), []byte("kernel-only"))
 	require.NoError(t, err)
 	require.NoError(t, waitTestLocalWrites(t.Context(), group))
-	liveCommit := group.Status().Commit
+	liveCommit, liveState := group.Status().Commit, machineEntries(t, group)
 	require.Greater(t, liveCommit, physicalCommit)
 	for _, tc := range []struct {
 		name, boot    string
@@ -189,11 +191,11 @@ func TestProcessRootServingRestartTransitions(t *testing.T) {
 			image := copyPrototypeImage(t, dir)
 			recovered := openContractProcessNode(t, image, tc.boot, false, tc.process)
 			restored := openTestJournalGroup(t, recovered, Config{ID: 1, GroupID: 11, Dir: filepath.Join(image, "group"), Machine: &testMachine{}, TickInterval: -1, ProcessDurability: tc.process})
-			wantCommit := physicalCommit
+			wantCommit, wantState := physicalCommit, physicalState
 			if tc.live {
-				wantCommit = liveCommit
+				wantCommit, wantState = liveCommit, liveState
 			}
-			require.Equal(t, wantCommit, restored.Status().Commit)
+			requireReappliedOnce(t, restored, wantCommit, wantState)
 			roots := recovered.reader.(*journalSegmentReader).store.processRoots
 			require.Equal(t, tc.process, roots.process.Load())
 			certified, err := readProcessRecoveryRoot(filepath.Join(image, processPhysicalRoot))
@@ -233,4 +235,27 @@ func TestProcessRootNormalOptionsBootstrap(t *testing.T) {
 			require.NoError(t, reopened.Close())
 		}
 	}
+}
+
+func machineEntries(t *testing.T, group *Group) []string {
+	t.Helper()
+	data, err := group.MachineSnapshot(t.Context())
+	require.NoError(t, err)
+	var entries []string
+	require.NoError(t, json.Unmarshal(data, &entries))
+	return entries
+}
+
+// requireReappliedOnce checks the process contract on a recovered sole voter:
+// once it leads again, the recovered log through commit is applied exactly once
+// and the machine equals want. The recovered commit index itself may trail the
+// pre-crash one, because a sole voter's commit-only frame is deferred (lever 7);
+// the new term's entry commits the whole log.
+func requireReappliedOnce(t *testing.T, restored *Group, commit uint64, want []string) {
+	t.Helper()
+	require.NoError(t, restored.Campaign(t.Context()))
+	require.Eventually(t, func() bool { return restored.Status().Applied >= commit+1 }, 5*time.Second, time.Millisecond,
+		"the open must apply the recovered log")
+	require.Equal(t, commit+1, restored.Status().Applied, "the recovered log plus the new term's entry")
+	require.Equal(t, want, machineEntries(t, restored), "each recovered entry is applied exactly once")
 }

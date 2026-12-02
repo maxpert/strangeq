@@ -87,8 +87,12 @@ func inventoryJournalSegmentArtifacts(dir string, quota *journalSegmentQuota) (m
 }
 
 // Recovery calls this only after syncing the selected manifest's directory.
-// Files absent from that manifest cannot be needed by either future replay
-// or any live readers: the opener still holds exclusive ownership.
+// Files absent from that manifest cannot be needed by future replay or live
+// readers: the opener still holds exclusive ownership. An extent can still hold
+// a body that a snapshot pins when the root's closure is incomplete, so while
+// reclaim waits for the pins (holdReclaimForPins) its unlink waits for
+// removeUnselectedExtents. If the pins do not load, the open fails and the file
+// is still there. The quota stops charging it now either way.
 func (s *journalSegmentStorage) collectUnselected(manifest journalSegmentManifest, artifacts map[string]int64) error {
 	if s.processRoots != nil {
 		s.processRoots.preserveArtifacts(artifacts)
@@ -97,24 +101,44 @@ func (s *journalSegmentStorage) collectUnselected(manifest journalSegmentManifes
 	for _, extent := range manifest.extents {
 		delete(artifacts, filepath.Base(s.path(extent.id)))
 	}
-	if len(artifacts) == 0 {
-		return nil
-	}
 	var reclaimed int64
+	remove := make([]string, 0, len(artifacts))
 	for name, size := range artifacts {
-		if err := os.Remove(filepath.Join(s.dir, name)); err != nil {
-			return fmt.Errorf("remove unselected journal file %s: %w", name, err)
-		}
+		reclaimed += size
 		if id, ok := journalExtentID(name); ok {
 			delete(s.extentCharges, id)
+			if !s.pinsLoaded {
+				s.unselectedExtents = append(s.unselectedExtents, name)
+				continue
+			}
 		}
-		reclaimed += size
+		remove = append(remove, name)
 	}
-	if err := s.hooks.syncDir(s.dir); err != nil {
+	if err := s.removeJournalFiles(remove); err != nil {
 		return err
 	}
 	s.quota.release(reclaimed)
 	return nil
+}
+
+// removeUnselectedExtents unlinks the extents recovery left out, once every
+// snapshot's pins registered against the recovered manifest.
+func (s *journalSegmentStorage) removeUnselectedExtents() error {
+	names := s.unselectedExtents
+	s.unselectedExtents = nil
+	return s.removeJournalFiles(names)
+}
+
+func (s *journalSegmentStorage) removeJournalFiles(names []string) error {
+	if len(names) == 0 {
+		return nil
+	}
+	for _, name := range names {
+		if err := os.Remove(filepath.Join(s.dir, name)); err != nil {
+			return fmt.Errorf("remove unselected journal file %s: %w", name, err)
+		}
+	}
+	return s.hooks.syncDir(s.dir)
 }
 
 func journalSegmentArtifact(name string) (bool, error) {

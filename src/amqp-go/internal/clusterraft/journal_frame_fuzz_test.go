@@ -9,11 +9,10 @@ import (
 )
 
 func FuzzDecodeJournalSnapshotContainer(f *testing.F) {
-	empty, _, err := encodeJournalSnapshotContainer(journalSnapshotContainer{configIndex: 1}, nil)
+	empty, _, err := encodeJournalSnapshotContainer(journalSnapshotContainer{configIndex: 1})
 	require.NoError(f, err)
 	withRefs, _, err := encodeJournalSnapshotContainer(
 		journalSnapshotContainer{configIndex: 42, state: []byte("machine state"), refs: containerTestRefs()},
-		containerTestExtentBase,
 	)
 	require.NoError(f, err)
 	legacy := encodeSnapshot(1, []byte("raw"))
@@ -43,7 +42,7 @@ func FuzzDecodeJournalSnapshotContainer(f *testing.F) {
 		if err != nil {
 			return
 		}
-		reencoded, _, encErr := encodeJournalSnapshotContainer(c, nil)
+		reencoded, _, encErr := encodeJournalSnapshotContainer(c)
 		require.NoError(t, encErr)
 		c2, pins2, err2 := decodeJournalSnapshotContainer(reencoded)
 		require.NoError(t, err2)

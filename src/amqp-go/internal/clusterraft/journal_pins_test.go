@@ -93,11 +93,10 @@ func TestRegisterPinsValidatesAndMerges(t *testing.T) {
 	require.Equal(t, span(0, 10), pinsSnapshot(store)[blob])
 
 	xfer := journalPinOwner{1, "xfer:7"}
-	require.NoError(t, store.registerPins(xfer, journalPinSet{spans: []journalRetirementRange{{start: 10, end: 20}}, extents: []journalPinExtent{{base: 0, liveBytes: 5}}}))
-	require.NoError(t, store.registerPins(xfer, journalPinSet{spans: []journalRetirementRange{{start: 0, end: 5}, {start: 10, end: 20}}, extents: []journalPinExtent{{base: 0, liveBytes: 9}}}))
+	require.NoError(t, store.registerPins(xfer, journalPinSet{spans: []journalRetirementRange{{start: 10, end: 20}}}))
+	require.NoError(t, store.registerPins(xfer, journalPinSet{spans: []journalRetirementRange{{start: 0, end: 5}, {start: 10, end: 20}}}))
 	require.Equal(t, journalPinSet{
-		spans:   []journalRetirementRange{{start: 0, end: 5}, {start: 10, end: 20}},
-		extents: []journalPinExtent{{base: 0, liveBytes: 9}},
+		spans: []journalRetirementRange{{start: 0, end: 5}, {start: 10, end: 20}},
 	}, pinsSnapshot(store)[xfer])
 
 	store.releasePins(journalPinOwner{9, "raft-snap-unknown"})
@@ -729,8 +728,12 @@ func TestStageRefCheckpointFenceBehindUnpublishedAppend(t *testing.T) {
 	store.mu.RUnlock()
 	require.Less(t, durable, refs[0].SpanEnd, "the pinned span is only in the kernel, so staging must fence")
 
+	// A process-mode sole voter defers its commit-only frame (lever 7), so the
+	// published commit can trail the log: the next append follows LastIndex.
 	published := proto.CloneOf(s.state.hard)
-	next := published.GetCommit() + 1
+	last, err := s.LastIndex()
+	require.NoError(t, err)
+	next := last + 1
 	write, err := s.planReady(raft.Ready{
 		Entries:   []*pb.Entry{{Term: new(published.GetTerm()), Index: new(next), Type: pb.EntryNormal.Enum(), Data: make([]byte, 64)}},
 		HardState: &pb.HardState{Term: new(published.GetTerm()), Vote: new(published.GetVote()), Commit: new(next)},

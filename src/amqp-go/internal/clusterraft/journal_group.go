@@ -224,7 +224,7 @@ func bootstrapSnapshotData(machine Machine) ([]byte, error) {
 	if len(refs) != 0 {
 		return nil, errors.New("a new raft group's machine references journal bodies")
 	}
-	data, _, err := encodeJournalSnapshotContainer(journalSnapshotContainer{configIndex: 1, state: state}, nil)
+	data, _, err := encodeJournalSnapshotContainer(journalSnapshotContainer{configIndex: 1, state: state})
 	return data, err
 }
 
@@ -604,11 +604,6 @@ func (s *journalGroupStore) pendingHardState() *pb.HardState {
 }
 
 func (s *journalGroupStore) deferCommit(write readyWrite) bool {
-	// Process recovery needs explicit commit frames: unlike a device-loss model,
-	// an intact kernel-written log must recover the latest completed commit.
-	if s.node.writer.durability.processAllowed() {
-		return false
-	}
 	ready := write.ready
 	persisted := s.state.hard
 	if ready.MustSync || len(ready.Entries) != 0 || !raft.IsEmptySnap(ready.Snapshot) ||
@@ -625,7 +620,10 @@ func (s *journalGroupStore) syncCommit() error {
 		return nil
 	}
 	hard := s.pendingHardState()
-	if _, err := s.node.persist(s.group, journalGroupOp{kind: journalGroupReady, hard: hard}); err != nil {
+	// A commit-only write is as eligible for process completion as the group's
+	// own Readies: a sole voter re-applies its whole log after a crash.
+	eligible := s.processReadyEligible(readyWrite{ready: raft.Ready{HardState: hard}, hard: hard})
+	if _, err := s.node.persistMode(s.group, journalGroupOp{kind: journalGroupReady, hard: hard}, eligible); err != nil {
 		return fmt.Errorf("persist raft commit progress: %w", err)
 	}
 	s.state.hard = hard

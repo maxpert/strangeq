@@ -83,6 +83,10 @@ type journalSegmentStorage struct {
 	writerClosed         bool
 	closed               bool
 
+	// unselectedExtents are extent files recovery left out of its manifest,
+	// kept on disk until the snapshot pins load (open only, no lock).
+	unselectedExtents []string
+
 	readFiles journalExtentReadFiles
 	readSlots chan struct{}
 	reads     sync.WaitGroup
@@ -574,7 +578,7 @@ func (w *journalSegmentOutput) Sync() error {
 		if roots := w.store.processRoots; roots != nil {
 			var manifest journalSegmentManifest
 			var root processRecoveryRoot
-			manifest, root, err = roots.selectPhysicalClosure(w)
+			manifest, root, _, err = roots.selectPhysicalClosure(w)
 			if err == nil {
 				err = roots.syncClosure(w, manifest, root.Snapshots)
 			}

@@ -189,8 +189,8 @@ func testBoundedCommandsStopAtCeiling(t *testing.T, limit, extent int64) {
 			break
 		}
 		require.Zero(t, q.boundedBytes(), "the charge is gone before Propose returns")
-		// The entry's frame and the commit frame that follows it are both
-		// written before apply answers, so this is the command's whole footprint.
+		// The entry's frame, which also carries the previous command's commit
+		// floor, is written before apply answers: the command's whole footprint.
 		end := journalEnd(group)
 		maxGrowth = max(maxGrowth, end-before)
 		require.LessOrEqual(t, end-before, n, "a command never grows the journal by more than its charge")

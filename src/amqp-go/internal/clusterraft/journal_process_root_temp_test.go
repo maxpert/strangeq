@@ -63,11 +63,11 @@ func TestProcessRootTempsCollectedAfterColdRootedRecovery(t *testing.T) {
 	require.Equal(t, []byte("unrelated"), kept)
 	require.Equal(t, quota.used, recovered.reader.(*journalSegmentReader).store.quota.used)
 	restored := openTestJournalGroup(t, recovered, Config{ID: 1, GroupID: 11, Dir: filepath.Join(image, "group"), Machine: &testMachine{}, TickInterval: -1, ProcessDurability: true})
-	require.Equal(t, group.Status().Commit, restored.Status().Commit)
+	last := group.Status().Commit // the body's entry
+	requireReappliedOnce(t, restored, last, machineEntries(t, group))
 	// Remove any command cache before retaining a cold extent-backed reader.
 	restored.mu.Lock()
 	recovered.recentEntries.clear()
-	last := restored.store.state.hard.GetCommit()
 	entries, err := restored.store.Entries(last, last+1, ^uint64(0))
 	require.NoError(t, err)
 	require.Len(t, entries, 1)

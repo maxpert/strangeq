@@ -201,6 +201,11 @@ func (n *journalGroupNode) loadSnapshotPins() error {
 			return fmt.Errorf("register pins of snapshot %s: %w", name, err)
 		}
 	}
+	// Every pinned span lies in a recovered extent, so no unselected one holds
+	// a body.
+	if err := store.removeUnselectedExtents(); err != nil {
+		return err
+	}
 	store.mu.Lock()
 	store.pinsLoaded = true
 	store.mu.Unlock()
@@ -214,11 +219,7 @@ func (n *journalGroupNode) loadSnapshotPins() error {
 // after that may the caller journal a record that references the blob.
 func (s *journalGroupStore) stageRefCheckpoint(index, term uint64, conf *pb.ConfState, c journalSnapshotContainer) (journalSnapshotRef, error) {
 	store := s.node.pinStore()
-	var extentBase func(int64) int64
-	if store != nil {
-		extentBase = store.extentBase
-	}
-	data, pins, err := encodeJournalSnapshotContainer(c, extentBase)
+	data, pins, err := encodeJournalSnapshotContainer(c)
 	if err != nil {
 		return journalSnapshotRef{}, err
 	}

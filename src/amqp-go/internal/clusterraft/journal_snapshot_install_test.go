@@ -55,7 +55,7 @@ func TestReadPinsFromFileRefusals(t *testing.T) {
 	require.ErrorIs(t, err, errJournalCorrupt)
 	require.True(t, isContainer)
 
-	data, _, err := encodeJournalSnapshotContainer(journalSnapshotContainer{configIndex: 1, state: []byte("state")}, nil)
+	data, _, err := encodeJournalSnapshotContainer(journalSnapshotContainer{configIndex: 1, state: []byte("state")})
 	require.NoError(t, err)
 	pins, isContainer, err := readPinsFromFile(write("good", data), int64(len(data)))
 	require.NoError(t, err)

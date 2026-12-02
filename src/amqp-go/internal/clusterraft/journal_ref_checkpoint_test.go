@@ -760,7 +760,7 @@ func TestLoadSnapshotContainerRejectsBadInput(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, isContainer)
 
-	data, _, err := encodeJournalSnapshotContainer(journalSnapshotContainer{configIndex: 3, state: []byte("s")}, nil)
+	data, _, err := encodeJournalSnapshotContainer(journalSnapshotContainer{configIndex: 3, state: []byte("s")})
 	require.NoError(t, err)
 	container, isContainer, err := store.loadSnapshotContainer(&pb.Snapshot{Data: data, Metadata: meta})
 	require.NoError(t, err)
@@ -771,7 +771,7 @@ func TestLoadSnapshotContainerRejectsBadInput(t *testing.T) {
 	_, isContainer, err = store.loadSnapshotContainer(&pb.Snapshot{Data: corrupt, Metadata: meta})
 	require.ErrorIs(t, err, errJournalCorrupt)
 	require.True(t, isContainer)
-	high, _, err := encodeJournalSnapshotContainer(journalSnapshotContainer{configIndex: 11, state: []byte("s")}, nil)
+	high, _, err := encodeJournalSnapshotContainer(journalSnapshotContainer{configIndex: 11, state: []byte("s")})
 	require.NoError(t, err)
 	_, _, err = store.loadSnapshotContainer(&pb.Snapshot{Data: high, Metadata: meta})
 	require.ErrorIs(t, err, errJournalCorrupt)

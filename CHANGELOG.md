@@ -73,6 +73,10 @@
 
 - Removed retired WAL storage options, recovery APIs, metrics, and management
   tiles. The Grafana dashboard uses Raft journal metrics.
+- A single node in `storage.durability: process` writes one journal frame per
+  publish instead of two. The commit point is written with the next entry
+  instead of in a separate frame. After a crash the node re-applies its log
+  and recovers exactly the messages it had confirmed.
 - Internal storage and replication formats are now msgp keyed maps (2026-11-28). This covers queue
   commands, replies and pages, the cluster catalog, identity and activation files, the exchange
   machine, process recovery roots and the ref snapshot header. Each record frame carries its kind
@@ -148,6 +152,11 @@
   cluster, confirm latency falls by about 30% at the median and 60% at p99.
 ### Fixed
 
+- A single node in `storage.durability: process` could refuse to open its journal after
+  a host reset, and a message kept only by a checkpoint could lose its body. The
+  recovery point now keeps and syncs every journal file that holds a body a checkpoint
+  still references. Recovery also deletes no journal file until it has checked that no
+  checkpoint references it.
 - AMQP behaviour now matches RabbitMQ 4.x in these cases:
   - `basic.consume` and `queue.bind` with `no-wait` send no reply.
   - `basic.consume` with an empty queue name uses the channel's last declared queue.
@@ -276,6 +285,9 @@
 - Peer protocol negotiation supports rolling upgrades between compatible builds.
   On-disk format changes can still require a separate migration and prevent
   downgrade. See [Upgrades](docs/CLUSTERING.md#upgrades-and-cluster-administration).
+- Raft journal checkpoints written by earlier builds of this release are refused with
+  a corrupt-journal error ("trailing pin bytes"). Start such a node from a fresh
+  journal directory.
 - Keep broker clocks in sync with NTP. A broker whose clock runs far ahead can't settle
   unknown publish outcomes until real time catches up, so those publishes are nacked.
 

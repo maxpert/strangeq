@@ -892,7 +892,7 @@ func TestLocalDescriptorRejectedFromPeer(t *testing.T) {
 	require.ErrorIs(t, step(localSnapshotDescriptor(string(random)), nil), errUnknownLocalInstall, "a peer cannot guess a nonce")
 	require.ErrorIs(t, step([]byte(snapshotLocalMagic), nil), errUnknownLocalInstall, "an empty nonce")
 	require.ErrorIs(t, step(msg.GetSnapshot().GetData(), nil), errUnpreparedSnapshot, "a token must be prepared first")
-	container, _, err := encodeJournalSnapshotContainer(journalSnapshotContainer{configIndex: 1, state: []byte("s")}, nil)
+	container, _, err := encodeJournalSnapshotContainer(journalSnapshotContainer{configIndex: 1, state: []byte("s")})
 	require.NoError(t, err)
 	require.ErrorIs(t, step(container, nil), errUnpreparedSnapshot, "a peer's container names its own journal")
 	require.ErrorIs(t, step([]byte("whatever"), nil), errUnpreparedSnapshot)

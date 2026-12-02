@@ -15,14 +15,12 @@ type journalPinOwner struct {
 	name  string
 }
 
-type journalPinExtent struct {
-	base      int64
-	liveBytes uint64
-}
-
 type journalPinSet struct {
-	spans   []journalRetirementRange
-	extents []journalPinExtent
+	spans []journalRetirementRange
+	// bases are the distinct bases of the extents the spans lie in, derived at
+	// registration of a blob on a rooted store: a root that names the blob
+	// names those extents.
+	bases []int64
 }
 
 // registerPins holds every span against reclaim until releasePins. A blob
@@ -36,6 +34,8 @@ func (s *journalSegmentStorage) registerPins(owner journalPinOwner, pins journal
 	}
 	extents := s.manifest.extents
 	floor := extents[0].base
+	transfer := strings.HasPrefix(owner.name, journalPinTransferPrefix)
+	var bases []int64
 	for _, span := range pins.spans {
 		if span.start < floor || span.end <= span.start || span.end > s.completedEnd {
 			return fmt.Errorf("%w: pinned span [%d,%d) outside journal [%d,%d)", errJournalCorrupt,
@@ -57,10 +57,14 @@ func (s *journalSegmentStorage) registerPins(owner journalPinOwner, pins journal
 		if journalRangeOverlaps(s.punching, span.start, span.end) {
 			return fmt.Errorf("%w: pinned span [%d,%d) overlaps a range being punched", errJournalBusy, span.start, span.end)
 		}
+		// Spans are sorted, so equal bases are adjacent.
+		if s.processRoots != nil && !transfer && (len(bases) == 0 || bases[len(bases)-1] != extents[at].base) {
+			bases = append(bases, extents[at].base)
+		}
 	}
 	existing, held := s.pins[owner]
-	if held && !strings.HasPrefix(owner.name, journalPinTransferPrefix) {
-		if slices.Equal(existing.spans, pins.spans) && slices.Equal(existing.extents, pins.extents) {
+	if held && !transfer {
+		if slices.Equal(existing.spans, pins.spans) {
 			return nil
 		}
 		return fmt.Errorf("%w: pins of %s already registered with a different set", errJournalCorrupt, owner.name)
@@ -71,7 +75,7 @@ func (s *journalSegmentStorage) registerPins(owner journalPinOwner, pins journal
 	if held {
 		pins = unionJournalPins(existing, pins)
 	} else {
-		pins = journalPinSet{spans: slices.Clone(pins.spans), extents: slices.Clone(pins.extents)}
+		pins = journalPinSet{spans: slices.Clone(pins.spans), bases: bases}
 	}
 	s.pins[owner] = pins
 	return nil
@@ -97,17 +101,7 @@ func unionJournalPins(a, b journalPinSet) journalPinSet {
 		}
 		return cmpInt64(x.end, y.end)
 	})
-	merged := journalPinSet{spans: slices.Compact(spans)}
-	extents := slices.Concat(a.extents, b.extents)
-	slices.SortFunc(extents, func(x, y journalPinExtent) int { return cmpInt64(x.base, y.base) })
-	for _, extent := range extents {
-		if n := len(merged.extents); n != 0 && merged.extents[n-1].base == extent.base {
-			merged.extents[n-1].liveBytes = max(merged.extents[n-1].liveBytes, extent.liveBytes)
-			continue
-		}
-		merged.extents = append(merged.extents, extent)
-	}
-	return merged
+	return journalPinSet{spans: slices.Compact(spans)}
 }
 
 // protectPinsLocked marks every extent a registered span touches. The caller
@@ -118,20 +112,6 @@ func (s *journalSegmentStorage) protectPinsLocked(protect func(start, end int64)
 			protect(span.start, span.end)
 		}
 	}
-}
-
-// extentBase returns the base of the extent holding the journal offset.
-func (s *journalSegmentStorage) extentBase(offset int64) int64 {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	base := int64(0)
-	for _, extent := range s.manifest.extents {
-		if extent.base > offset {
-			break
-		}
-		base = extent.base
-	}
-	return base
 }
 
 // durableThrough reports whether the journal is physically fenced up to end.

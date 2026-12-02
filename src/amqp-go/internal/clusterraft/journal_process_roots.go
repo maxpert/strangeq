@@ -3,6 +3,7 @@ package clusterraft
 // Process recovery roots distinguish the live kernel image from the last
 // physically certified journal closure.
 import (
+	"cmp"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,12 +27,16 @@ const processRootTempPrefix = ".process-root-"
 const processRecoveryRootVersion = 2
 
 type journalProcessRoots struct {
-	dir, boot, epoch     string
-	strict               journalSegmentHooks
-	process              atomic.Bool
-	mu                   sync.RWMutex
-	physical             processRecoveryRoot
-	physicalManifest     journalSegmentManifest
+	dir, boot, epoch string
+	strict           journalSegmentHooks
+	process          atomic.Bool
+	mu               sync.RWMutex
+	physical         processRecoveryRoot
+	physicalManifest journalSegmentManifest
+	// physicalReplay holds the ids of the physical root's replay extents (index
+	// owners and the suffix); its other extents only hold pinned bodies. Nil
+	// means every extent is a replay extent: the state after an open.
+	physicalReplay       map[uint64]struct{}
 	pendingSnapshots     map[uint64][]string
 	pendingSnapshotCount atomic.Int64
 	retiredSnapshots     map[string]uint64
@@ -210,12 +216,21 @@ func prepareProcessRoots(dir string, create bool, hooks journalSegmentHooks) (*j
 func (r *journalProcessRoots) pinsExtent(id uint64) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	for _, e := range r.physicalManifest.extents {
-		if e.id == id {
-			return true
-		}
+	_, found := slices.BinarySearchFunc(r.physicalManifest.extents, id, func(e journalSegmentExtent, id uint64) int { return cmp.Compare(e.id, id) })
+	return found
+}
+
+// pinsReplay reports whether recovery at the physical root reads the extent
+// whole. Punch may take holes in the root's other extents outside held spans.
+func (r *journalProcessRoots) pinsReplay(id uint64) bool {
+	r.mu.RLock()
+	replay := r.physicalReplay
+	r.mu.RUnlock()
+	if replay == nil {
+		return r.pinsExtent(id)
 	}
-	return false
+	_, found := replay[id]
+	return found
 }
 func (r *journalProcessRoots) pinsName(name string) bool {
 	r.mu.RLock()
@@ -232,11 +247,7 @@ func (r *journalProcessRoots) preserveArtifacts(artifacts map[string]int64) {
 	delete(artifacts, r.physicalManifest.checkpoint.name)
 }
 
-func (r *journalProcessRoots) selectPhysicalClosure(w *journalSegmentOutput) (journalSegmentManifest, processRecoveryRoot, error) {
-	manifest, err := r.minimalPhysicalManifest(w.store)
-	if err != nil {
-		return manifest, processRecoveryRoot{}, err
-	}
+func (r *journalProcessRoots) selectPhysicalClosure(w *journalSegmentOutput) (journalSegmentManifest, processRecoveryRoot, map[uint64]struct{}, error) {
 	root := processRecoveryRoot{Version: processRecoveryRootVersion, Boot: r.boot, Epoch: r.epoch, End: w.store.end, Next: w.nextSequence, SnapshotGroups: make(map[string]uint64)}
 	if w.index != nil {
 		for id, group := range w.index.shadow.groups {
@@ -246,7 +257,11 @@ func (r *journalProcessRoots) selectPhysicalClosure(w *journalSegmentOutput) (jo
 			}
 		}
 	}
-	return manifest, root, nil
+	manifest, replay, err := r.minimalPhysicalManifest(w.store, root.SnapshotGroups)
+	if err != nil {
+		return manifest, processRecoveryRoot{}, nil, err
+	}
+	return manifest, root, replay, nil
 }
 
 func (r *journalProcessRoots) syncClosure(w *journalSegmentOutput, manifest journalSegmentManifest, snapshots []string) error {
@@ -305,12 +320,12 @@ func (r *journalProcessRoots) syncClosureFile(path string) error {
 func (r *journalProcessRoots) certifyWouldRelease(s *journalSegmentStorage) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return len(r.retiredSnapshots) != 0 || r.physicalManifest.checkpoint != s.manifest.checkpoint
+	return len(r.retiredSnapshots) != 0 || r.physicalManifest.checkpoint != s.manifest.checkpoint || r.physicalReplay == nil
 }
 
 func (r *journalProcessRoots) certify(w *journalSegmentOutput) error {
 	s := w.store
-	manifest, root, err := r.selectPhysicalClosure(w)
+	manifest, root, replay, err := r.selectPhysicalClosure(w)
 	if err != nil {
 		return err
 	}
@@ -346,6 +361,7 @@ func (r *journalProcessRoots) certify(w *journalSegmentOutput) error {
 	}
 	r.physical = root
 	r.physicalManifest = manifest
+	r.physicalReplay = replay
 	r.mu.Unlock()
 	r.reapRetiredSnapshots()
 	if previousManifest.checkpoint.name != "" && previousManifest.checkpoint.name != manifest.checkpoint.name && previousManifest.checkpoint.name != s.manifest.checkpoint.name {
@@ -441,23 +457,59 @@ func processRootServingOptionsForPlatform(dir string, create bool, options Journ
 	return hooks, extent, nil
 }
 
-func (r *journalProcessRoots) minimalPhysicalManifest(s *journalSegmentStorage) (journalSegmentManifest, error) {
+// minimalPhysicalManifest is the closure of a root that names the snapshots:
+// the extents recovery replays (index owners and the suffix), returned also as
+// a set of ids, and, below the cutoff, every extent that holds a span pinned by
+// one of those snapshots. Only the writer, which owns s.manifest and
+// s.checkpointOwners, calls it.
+func (r *journalProcessRoots) minimalPhysicalManifest(s *journalSegmentStorage, snapshots map[string]uint64) (journalSegmentManifest, map[uint64]struct{}, error) {
 	manifest := s.manifest
+	replay := make(map[uint64]struct{}, len(manifest.extents))
 	if !manifest.checkpoint.valid() {
-		return manifest, nil
+		for _, extent := range manifest.extents {
+			replay[extent.id] = struct{}{}
+		}
+		return manifest, replay, nil
 	}
 	cutoff, err := manifest.cutoff(manifest.checkpoint.sequence, manifest.checkpoint.end)
 	if err != nil {
-		return manifest, err
+		return manifest, nil, err
 	}
+	keep := make([]bool, cutoff)
+	for i, extent := range manifest.extents {
+		if i >= cutoff {
+			replay[extent.id] = struct{}{}
+		} else if s.checkpointOwners[extent.id] {
+			replay[extent.id] = struct{}{}
+			keep[i] = true
+		}
+	}
+	s.mu.RLock()
+	if !s.pinsLoaded {
+		s.mu.RUnlock()
+		return manifest, nil, fmt.Errorf("%w: process root captured before snapshot pins were loaded", errJournalCorrupt)
+	}
+	for name, group := range snapshots {
+		for _, base := range s.pins[journalPinOwner{group: group, name: name}].bases {
+			i, found := slices.BinarySearchFunc(manifest.extents, base, func(e journalSegmentExtent, base int64) int { return cmp.Compare(e.base, base) })
+			if !found {
+				s.mu.RUnlock()
+				return manifest, nil, fmt.Errorf("%w: snapshot %s pins an extent the journal no longer holds", errJournalCorrupt, name)
+			}
+			if i < cutoff {
+				keep[i] = true
+			}
+		}
+	}
+	s.mu.RUnlock()
 	extents := make([]journalSegmentExtent, 0, len(manifest.extents))
-	for _, extent := range manifest.extents[:cutoff] {
-		if s.checkpointOwners[extent.id] {
+	for i, extent := range manifest.extents[:cutoff] {
+		if keep[i] {
 			extents = append(extents, extent)
 		}
 	}
 	manifest.extents = append(extents, manifest.extents[cutoff:]...)
-	return manifest, manifest.validate()
+	return manifest, replay, manifest.validate()
 }
 
 // Only the owning Group drains its names after publication or while closing.
