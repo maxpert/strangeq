@@ -6,8 +6,10 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -177,6 +179,67 @@ func TestAsyncCommandWaitContextAbandonsTheStream(t *testing.T) {
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	_, again := wait(context.Background())
 	require.ErrorIs(t, again, context.DeadlineExceeded, "wait is single use and repeats its outcome")
+}
+
+// lateBodyConn holds the transport's write loop in the write that puts marker
+// on the wire, until resume closes. The peer has the bytes by then.
+type lateBodyConn struct {
+	net.Conn
+	marker []byte
+	resume <-chan struct{}
+	closed func()
+}
+
+func (c *lateBodyConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if bytes.HasSuffix(p, c.marker) {
+		<-c.resume
+	}
+	return n, err
+}
+
+func (c *lateBodyConn) Close() error {
+	c.closed()
+	return c.Conn.Close()
+}
+
+// net/http finishes a request's write only after reading the body once more
+// past its ContentLength, and the peer may answer before that: by then
+// CommandForGroupAsync has returned and closed the body. That late read must
+// not cost the accepted command its reply stream.
+func TestAsyncCommandStreamSurvivesTheTransportsLateBodyRead(t *testing.T) {
+	t.Parallel()
+	handler, held := heldCommit([]byte{0}, []byte("done"))
+	release := sync.OnceFunc(func() { close(held) })
+	defer release()
+	client, address := startPeer(t, asyncConfig(), handler)
+	marker := []byte("late-body-read")
+	resumeWrites := make(chan struct{})
+	resume := sync.OnceFunc(func() { close(resumeWrites) })
+	defer resume()
+	closed := make(chan struct{})
+	transport := client.ordered.Transport.(*http.Transport)
+	dial := transport.DialContext
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dial(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return &lateBodyConn{Conn: conn, marker: marker, resume: resumeWrites, closed: sync.OnceFunc(func() { close(closed) })}, nil
+	}
+
+	wait, _, err := client.CommandForGroupAsync(context.Background(), address, 1, marker)
+	require.NoError(t, err, "the peer accepts while the transport's write loop is held")
+	resume()
+	select {
+	case <-closed:
+		t.Fatal("the transport closed an accepted command's connection after its late body read")
+	case <-time.After(200 * time.Millisecond):
+	}
+	release()
+	frame, err := wait(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, append([]byte("\x00done"), marker...), frame)
 }
 
 func TestAsyncCommandCallerContextCancelBeforeAcceptIsUnsent(t *testing.T) {

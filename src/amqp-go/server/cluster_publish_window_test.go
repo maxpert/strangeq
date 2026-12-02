@@ -17,7 +17,6 @@ import (
 func TestPublishWindowKeepsBatchesInFlight(t *testing.T) {
 	w := newWindowRig(t, nil)
 	w.wf.holdCommits()
-	w.start()
 
 	const batches = 16
 	var all []string
@@ -78,7 +77,6 @@ func TestPublishWindowCapacityRefusalKeepsQueueOrder(t *testing.T) {
 	full := fullShardReply(t)
 	w.wf.reply = func(call int, _ []byte) ([]byte, bool) { return full, call == 1 }
 	w.wf.holdCommits()
-	w.start()
 
 	var all []string
 	for i := range 3 {
@@ -108,7 +106,6 @@ func TestPublishWindowCrashStoresEveryMessageOnce(t *testing.T) {
 		t.Run(string(rune('0'+applied))+" applied", func(t *testing.T) {
 			w := newWindowRig(t, nil)
 			w.wf.holdCommits()
-			w.start()
 
 			var all []string
 			for i := range 4 {
@@ -144,11 +141,8 @@ func TestPublishWindowReturnPrecedesConfirm(t *testing.T) {
 		return reply, true
 	}
 	w.wf.holdCommits()
-	w.start()
 
-	w.send("x", "k", "r1", true)
-	w.send("x", "k", "r2", true)
-	require.Eventually(t, func() bool { return w.wf.inFlight() == 1 }, 5*time.Second, time.Millisecond)
+	w.sendBatchVia(1, "x", "k", true, "r1", "r2")
 	w.sendBatch(2, "s1", "s2")
 	w.wf.release()
 
@@ -184,7 +178,6 @@ func TestPublishWindowReturnPrecedesConfirm(t *testing.T) {
 func TestPublishWindowCloseDrainsInFlightBatches(t *testing.T) {
 	w := newWindowRig(t, nil)
 	w.wf.holdCommits()
-	w.start()
 
 	var all []string
 	for i := range 3 {
@@ -212,7 +205,6 @@ func TestPublishWindowCloseDrainsInFlightBatches(t *testing.T) {
 func TestPublishWindowChannelCloseWaitsForInFlightBatches(t *testing.T) {
 	w := newWindowRig(t, nil)
 	w.wf.holdCommits()
-	w.start()
 	w.sendBatch(1, "a", "b")
 	w.sendBatch(2, "c", "d")
 	w.push(protocol.EncodeMethodFrameForChannel(w.ch.ID, 20, protocol.ChannelClose, nil))
@@ -229,7 +221,6 @@ func TestPublishWindowChannelCloseWaitsForInFlightBatches(t *testing.T) {
 func TestPublishWindowSingleMessageStaysBehindBatches(t *testing.T) {
 	w := newWindowRig(t, nil)
 	w.wf.holdCommits()
-	w.start()
 	w.sendBatch(1, "a", "b")
 	w.send("", w.queue, "c", false)
 	w.requireNoFrames(100 * time.Millisecond)
@@ -251,7 +242,6 @@ func TestPublishWindowAcceptRefusalIsSentBehindEarlierBatches(t *testing.T) {
 		return nil
 	}
 	w.wf.holdCommits()
-	w.start()
 	w.sendBatch(1, "a", "b")
 	w.send("", w.queue, "c", false)
 	w.send("", w.queue, "d", false)
@@ -270,10 +260,10 @@ func TestPublishWindowKeepsOneBatchWithoutJournalRoom(t *testing.T) {
 	var room atomic.Int64
 	w := newWindowRig(t, func(wf *windowFake) ClusterSubmitter { return roomWindowFake{windowFake: wf, room: &room} })
 	w.wf.holdCommits()
-	w.start()
 	first := numbered("a", 0, 2)
 	w.sendBatch(1, first...)
-	require.Positive(t, w.b.windowBytes.Load())
+	w.wf.resume()
+	require.Eventually(t, func() bool { return w.b.windowBytes.Load() > 0 }, 5*time.Second, time.Millisecond)
 	rest := numbered("b", 0, 6)
 	for _, body := range rest {
 		w.send("", w.queue, body, false)

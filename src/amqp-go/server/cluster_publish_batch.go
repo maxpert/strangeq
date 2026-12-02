@@ -76,7 +76,7 @@ func (p *clusterPublishBurst) gatherSignal() <-chan time.Time {
 func (p *clusterPublishBurst) waitAtIdle() bool {
 	delay := clusterPublishGatherDelay
 	if p.heldBehindWindow() {
-		delay = clusterPublishHoldMax
+		delay = p.broker.publishHoldMax
 	} else if !p.allowGather || len(p.items) < 16 || len(p.items) == clusterqueue.MaxPublishBatchMessages ||
 		p.wireBytes > 128<<10 {
 		return false

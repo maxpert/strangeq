@@ -601,6 +601,10 @@ func pushWireConnectionLoss(t *testing.T, env *pushEnv) {
 	deliveries := consConsume(t, ch, queue, 3, false)
 	consRecv(t, deliveries, 3, func(i int, d amqp.Delivery) { require.Equal(t, i, consSeq(d)) })
 	require.NoError(t, raw.Close()) // no connection.close: the broker sees the socket drop
+	// The broker learns of the drop asynchronously, as RabbitMQ does: a consumer
+	// that subscribes before the release is processed rightly gets 3 and 4 first.
+	// The release is complete once all five are ready again.
+	waitClusterQueueDepth(t, gw, queue, 5, 0)
 
 	other := openClusterChannel(t, admin)
 	again := consConsume(t, other, queue, 10, false)

@@ -34,6 +34,11 @@ type windowFake struct {
 	refuseAccept func(call int) error
 	// reply replaces a call's commit with a canned reply, applying nothing.
 	reply func(call int, data []byte) ([]byte, bool)
+	// parkNext holds the caller of the next SubmitOrdered, its batch accepted,
+	// until resume: a frame processor held there reads none of the frames the
+	// test queues meanwhile.
+	parkNext bool
+	parked   chan struct{}
 }
 
 type windowCall struct {
@@ -46,7 +51,51 @@ type windowCall struct {
 
 func (f *windowFake) SubmitOrdered(_ context.Context, _ string, data []byte) (func(context.Context) ([]byte, error), error) {
 	f.wmu.Lock()
+	wait, err := f.acceptLocked(data)
+	var park chan struct{}
+	if f.parkNext && err == nil {
+		f.parkNext = false
+		park = make(chan struct{})
+		f.parked = park
+	}
+	f.wmu.Unlock()
+	if park != nil {
+		<-park
+	}
+	return wait, err
+}
+
+// handOff lets go of a caller held in SubmitOrdered and holds the next one.
+func (f *windowFake) handOff() {
+	f.wmu.Lock()
 	defer f.wmu.Unlock()
+	f.resumeLocked()
+	f.parkNext = true
+}
+
+// resume lets go of a caller held in SubmitOrdered and holds no other.
+func (f *windowFake) resume() {
+	f.wmu.Lock()
+	defer f.wmu.Unlock()
+	f.resumeLocked()
+}
+
+func (f *windowFake) resumeLocked() {
+	f.parkNext = false
+	if f.parked != nil {
+		close(f.parked)
+		f.parked = nil
+	}
+}
+
+// holding reports a caller held in SubmitOrdered.
+func (f *windowFake) holding() bool {
+	f.wmu.Lock()
+	defer f.wmu.Unlock()
+	return f.parked != nil
+}
+
+func (f *windowFake) acceptLocked(data []byte) (func(context.Context) ([]byte, error), error) {
 	f.submits++
 	if f.refuseAccept != nil {
 		if err := f.refuseAccept(f.submits); err != nil {
@@ -104,6 +153,7 @@ func (f *windowFake) release() {
 	f.wmu.Lock()
 	f.hold = false
 	f.commitLocked(len(f.pending))
+	f.resumeLocked()
 	f.wmu.Unlock()
 }
 
@@ -125,6 +175,7 @@ func (f *windowFake) stats() (frames, entries, maxPending, submits int) {
 func (f *windowFake) crash(applied int, keepLate bool) {
 	f.wmu.Lock()
 	defer f.wmu.Unlock()
+	f.resumeLocked()
 	u := f.uncertainSubmitter
 	for i, c := range f.pending {
 		u.mu.Lock()
@@ -197,36 +248,64 @@ func (w *windowRig) start() {
 }
 
 func (w *windowRig) closeFrames() {
+	w.wf.resume()
 	if !w.closed {
 		w.closed = true
 		close(w.conn.FrameQueue)
 	}
 }
 
+// push queues a frame for a frame processor that runs: one held in
+// SubmitOrdered is let go first.
 func (w *windowRig) push(frame *protocol.Frame) {
+	w.wf.resume()
+	w.enqueue(frame)
+}
+
+func (w *windowRig) enqueue(frame *protocol.Frame) {
 	w.conn.FrameQueueBytes.Add(frameCost(frame))
 	w.conn.FrameQueue <- frame
 }
 
 func (w *windowRig) send(exchange, key, body string, mandatory bool) {
 	w.t.Helper()
+	w.wf.resume()
+	w.enqueueMessage(exchange, key, body, mandatory)
+}
+
+func (w *windowRig) enqueueMessage(exchange, key, body string, mandatory bool) {
+	w.t.Helper()
 	method := &protocol.BasicPublishMethod{Exchange: exchange, RoutingKey: key, Mandatory: mandatory}
 	payload, err := method.Serialize()
 	require.NoError(w.t, err)
-	w.push(protocol.EncodeMethodFrameForChannel(w.ch.ID, 60, protocol.BasicPublish, payload))
+	w.enqueue(protocol.EncodeMethodFrameForChannel(w.ch.ID, 60, protocol.BasicPublish, payload))
 	header := &protocol.ContentHeader{ClassID: 60, BodySize: uint64(len(body)), DeliveryMode: 2, PropertyFlags: protocol.FlagDeliveryMode}
 	payload, err = header.Serialize()
 	require.NoError(w.t, err)
-	w.push(&protocol.Frame{Type: protocol.FrameHeader, Channel: w.ch.ID, Size: uint32(len(payload)), Payload: payload})
-	w.push(&protocol.Frame{Type: protocol.FrameBody, Channel: w.ch.ID, Size: uint32(len(body)), Payload: []byte(body)})
+	w.enqueue(&protocol.Frame{Type: protocol.FrameHeader, Channel: w.ch.ID, Size: uint32(len(payload)), Payload: payload})
+	w.enqueue(&protocol.Frame{Type: protocol.FrameBody, Channel: w.ch.ID, Size: uint32(len(body)), Payload: []byte(body)})
 }
 
-// sendBatch publishes the bodies to the rig's queue, then waits until the
-// gateway has put them in flight as one more batch.
+// sendBatch publishes the bodies to the rig's queue as one more batch in flight.
 func (w *windowRig) sendBatch(inFlight int, bodies ...string) {
 	w.t.Helper()
+	w.sendBatchVia(inFlight, "", w.queue, false, bodies...)
+}
+
+// sendBatchVia queues the bodies while the frame processor reads nothing, not
+// started yet or held in the previous batch's SubmitOrdered, then lets it go
+// and waits until it has put them in flight as one more batch, where it is held
+// in turn. A processor that found its queue empty between two of the frames
+// would send the first part as a batch of its own.
+func (w *windowRig) sendBatchVia(inFlight int, exchange, key string, mandatory bool, bodies ...string) {
+	w.t.Helper()
+	require.True(w.t, !w.started || w.wf.holding(), "a batch is queued while the frame processor reads nothing")
 	for _, body := range bodies {
-		w.send("", w.queue, body, false)
+		w.enqueueMessage(exchange, key, body, mandatory)
+	}
+	w.wf.handOff()
+	if !w.started {
+		w.start()
 	}
 	require.Eventually(w.t, func() bool { return w.wf.inFlight() == inFlight }, 5*time.Second, time.Millisecond,
 		"the batch must be accepted while earlier ones are uncommitted")

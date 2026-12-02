@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"encoding/binary"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -59,6 +58,8 @@ func (f *fleetFake) peak(queue string) int {
 }
 
 type fleetConn struct {
+	ff     *fleetFake
+	srv    *Server
 	conn   *protocol.Connection
 	ch     *protocol.Channel
 	queue  string
@@ -66,6 +67,8 @@ type fleetConn struct {
 	sent   int
 	acked  atomic.Uint64
 	closed bool
+	// started is set once the frame processor runs.
+	started bool
 }
 
 // fleet is several connections, one queue each, on one gateway whose frame
@@ -111,7 +114,7 @@ func newFleet(t *testing.T, n int, consumers bool) *fleet {
 		ch := protocol.NewChannel(1, conn)
 		conn.Channels.Store(ch.ID, ch)
 		ch.ConfirmMode.Store(true)
-		c := &fleetConn{conn: conn, ch: ch, queue: queue, done: make(chan struct{})}
+		c := &fleetConn{ff: ff, srv: f.srv, conn: conn, ch: ch, queue: queue, done: make(chan struct{})}
 		f.conns = append(f.conns, c)
 		go func() {
 			for frame := range output {
@@ -126,7 +129,6 @@ func newFleet(t *testing.T, n int, consumers bool) *fleet {
 				}
 			}
 		}()
-		go f.srv.processFrames(f.srv.runtimeFor(conn), c.done)
 	}
 	t.Cleanup(func() {
 		ff.release()
@@ -134,6 +136,9 @@ func newFleet(t *testing.T, n int, consumers bool) *fleet {
 			c.close()
 		}
 		for _, c := range f.conns {
+			if !c.started {
+				continue
+			}
 			select {
 			case <-c.done:
 			case <-time.After(10 * time.Second):
@@ -144,7 +149,18 @@ func newFleet(t *testing.T, n int, consumers bool) *fleet {
 	return f
 }
 
+// start runs the connection's frame processor once.
+func (c *fleetConn) start() {
+	if !c.started {
+		c.started = true
+		go c.srv.processFrames(c.srv.runtimeFor(c.conn), c.done)
+	}
+}
+
+// close ends the connection. A frame processor held in SubmitOrdered is let go
+// first.
 func (c *fleetConn) close() {
+	c.ff.resume()
 	if !c.closed {
 		c.closed = true
 		close(c.conn.Done)
@@ -175,12 +191,37 @@ func (c *fleetConn) publish(body []byte) {
 	c.sent++
 }
 
-// publishAll sends count messages and returns once they are queued for the
-// frame processor.
+// publishAll queues count messages for the frame processor, then starts it if
+// it is not running yet, so that a first burst arrives whole.
 func (c *fleetConn) publishAll(count int, body []byte) {
 	for range count {
 		c.publish(body)
 	}
+	c.start()
+}
+
+// publishBatch queues count messages while the frame processor reads nothing,
+// not started yet or held in the previous batch's SubmitOrdered, then lets it
+// go and waits until they are in flight as one more batch, where it is held in
+// turn. A processor that found its queue empty between two of the frames would
+// send the first part as a batch of its own, so a processor that is running and
+// not held takes only a batch of one message, which cannot be cut. One
+// connection only: the hold is the fake's.
+func (f *fleet) publishBatch(c *fleetConn, inFlight, count int, body []byte) {
+	f.t.Helper()
+	if c.started && !f.ff.holding() {
+		require.Equal(f.t, 1, count, "a running frame processor takes only one message whole")
+		f.ff.handOff()
+		c.publish(body)
+	} else {
+		for range count {
+			c.publish(body)
+		}
+		f.ff.handOff()
+		c.start()
+	}
+	require.Eventually(f.t, func() bool { return f.ff.inFlight() == inFlight }, 5*time.Second, time.Millisecond,
+		"the batch must be accepted while earlier ones are uncommitted")
 }
 
 func (f *fleet) requireAcked(timeout time.Duration) {
@@ -207,21 +248,4 @@ func (f *fleet) stable() {
 		still++
 		return still >= 40
 	}, 20*time.Second, 5*time.Millisecond, "in-flight bytes never settled")
-}
-
-// waitProcessed returns once the frame processor has handled every frame sent
-// so far, and then gives it a moment to take its idle decision, which follows
-// the last frame's release.
-func (c *fleetConn) waitProcessed(t *testing.T) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for c.conn.FrameQueueBytes.Load() != 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("frames were never processed")
-		}
-		runtime.Gosched()
-	}
-	for settle := time.Now().Add(100 * time.Microsecond); time.Now().Before(settle); {
-		runtime.Gosched()
-	}
 }

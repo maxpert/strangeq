@@ -68,6 +68,9 @@ type ClusterBroker struct {
 	// windowBytes is the wire bytes of every connection's issued, unsettled
 	// publish window batches.
 	windowBytes atomic.Int64
+	// publishHoldMax bounds how long a partial burst waits behind its
+	// connection's batches in flight (clusterPublishHoldMax).
+	publishHoldMax time.Duration
 
 	deadLetterLive          deadLetterLiveness
 	deadLetterLends         atomic.Uint64
@@ -153,6 +156,7 @@ func NewClusterBroker(cluster ClusterSubmitter) *ClusterBroker {
 		compressSmallBodies: small != nil && small.SupportsJournalSmallBodyCompression(),
 		consumers:           make(map[string]*clusterConsumer),
 		gets:                make(map[clusterGetKey]*clusterSession), deliveries: make(map[uint64]clusterDelivery),
+		publishHoldMax: clusterPublishHoldMax,
 	}
 }
 

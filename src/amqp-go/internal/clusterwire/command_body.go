@@ -10,12 +10,15 @@ const maxCommandBodyRead = 32 << 10
 
 // commandBody lends memory to the HTTP transport until Close. Each read copies
 // into the transport's buffer while holding the lock, so Close can revoke the
-// loan even when the transport closes the request asynchronously.
+// loan even when the transport closes the request asynchronously. A body the
+// transport has read to its end keeps answering io.EOF after Close: net/http
+// reads once more past ContentLength, possibly after the peer has answered and
+// the caller has returned, and an error there closes the connection.
 type commandBody struct {
 	mu     sync.Mutex
 	prefix bytes.Reader
 	body   bytes.Reader
-	closed bool
+	closed bool // closed with bytes still unread
 }
 
 func newCommandBody(prefix, body []byte) *commandBody {
@@ -43,7 +46,7 @@ func (r *commandBody) Read(dst []byte) (int, error) {
 func (r *commandBody) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.closed = true
+	r.closed = r.prefix.Len()+r.body.Len() != 0
 	r.prefix.Reset(nil)
 	r.body.Reset(nil)
 	return nil

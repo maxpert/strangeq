@@ -92,3 +92,19 @@ func TestPeerGroupCommandReleasesCallerBodyWhenCanceled(t *testing.T) {
 	require.ErrorIs(t, err, io.ErrClosedPipe)
 	require.Zero(t, n, "a retained transport body may not read bytes after the method returns")
 }
+
+// net/http reads a request body once more after its ContentLength, to check
+// that nothing is left, and the request's caller may return and close the body
+// before the transport's write loop gets there. A body read to its end lends
+// nothing any more, so that late read must see io.EOF: an error there makes the
+// transport close the connection under the reply still streaming on it.
+func TestCommandBodyReadToItsEndStaysAtEOFAfterClose(t *testing.T) {
+	body := newCommandBody([]byte{1, 2, 3, 4, 5, 6, 7, 8}, []byte("x"))
+	got, err := io.ReadAll(io.LimitReader(body, 9))
+	require.NoError(t, err)
+	require.Equal(t, []byte{1, 2, 3, 4, 5, 6, 7, 8, 'x'}, got)
+	require.NoError(t, body.Close())
+	n, err := body.Read(make([]byte, 16))
+	require.Zero(t, n)
+	require.ErrorIs(t, err, io.EOF)
+}

@@ -73,7 +73,7 @@ func TestClusterDepthUnreserveGivesTheShareBack(t *testing.T) {
 }
 
 func TestPublishBurstHeldBehindWindowOnlyWhileItCarriesHoldBytes(t *testing.T) {
-	p := &clusterPublishBurst{window: newClusterPublishWindow()}
+	p := &clusterPublishBurst{broker: &ClusterBroker{publishHoldMax: clusterPublishHoldMax}, window: newClusterPublishWindow()}
 	require.False(t, p.heldBehindWindow(), "an empty burst waits for nothing")
 	p.items = make([]clusterPublishItem, 3)
 	p.wireBytes = 3 << 10

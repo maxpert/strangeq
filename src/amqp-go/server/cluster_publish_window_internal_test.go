@@ -233,7 +233,6 @@ func TestPublishWindowPipelinesASlowPublisher(t *testing.T) {
 	const messages = 3
 	w := newWindowRig(t, nil)
 	w.wf.holdCommits()
-	w.start()
 	for i := 1; i <= messages; i++ {
 		w.sendBatch(i, fmt.Sprintf("m%d", i))
 	}
