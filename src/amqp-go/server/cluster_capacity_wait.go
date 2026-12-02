@@ -51,8 +51,8 @@ type capacityWaiter struct {
 	// for a connection that consumes has no done, so capacity waits stay
 	// non-blocking, yet its resolution must still end on a close.
 	closed, closing <-chan struct{}
-	// resolveBudget bounds the publish resolution of one call or burst; zero
-	// means clusterResolveWindow.
+	// resolveBudget bounds the publish resolution of one call or burst of a
+	// waiter without done. A waiter with done resolves until it closes.
 	resolveBudget time.Duration
 	// resolve is shared by every waiter of one burst. A waiter used alone
 	// allocates its own.
@@ -63,6 +63,7 @@ func newCapacityWaiter(done <-chan struct{}) *capacityWaiter {
 	w := &capacityWaiter{done: done}
 	if done == nil {
 		w.deadline = time.Now().Add(connectionlessWaitMax)
+		w.resolveBudget = connectionlessWaitMax
 	}
 	return w
 }

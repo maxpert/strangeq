@@ -250,7 +250,6 @@ func (s *Server) connWaiter(conn *protocol.Connection) *capacityWaiter {
 	w := newCapacityWaiter(conn.Done)
 	w.abort = closing
 	w.closed, w.closing = conn.Done, closing
-	w.resolveBudget = clusterResolveWindow
 	return w
 }
 

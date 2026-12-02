@@ -52,10 +52,10 @@ const (
 	clusterWindowDepth = 16
 	pdShards           = 32
 
-	// server.clusterResolveWindow and server.clusterRPCDeadline are unexported,
-	// so the leader-shutdown bound mirrors their values.
-	pdResolveWindow = 20 * time.Second
-	pdRPCDeadline   = 4 * time.Second
+	// pdConfirmBound is how soon after its publish every confirm is due across
+	// a leader shutdown: an election, a fence and one resubmission fit inside it
+	// many times over. The gateway itself holds the publish until it resolves.
+	pdConfirmBound = 24 * time.Second
 )
 
 type pdCluster struct {
@@ -117,7 +117,7 @@ func (c *pdCluster) gateway() *server.ClusterBroker {
 
 // declare creates the queue through node 1 and returns the publisher's
 // connection and channel. The connection never consumes, so the gateway gets
-// the full clusterResolveWindow.
+// no resolve budget: it resolves until the connection closes.
 func (c *pdCluster) declare(t *testing.T, confirm bool) (*amqp.Connection, *amqp.Channel) {
 	t.Helper()
 	conn := c.nodes[pdGateway].dial(t)
@@ -506,10 +506,7 @@ func TestPublishDedupLeaderShutdown(t *testing.T) {
 	assert.EqualValues(t, pdMessages, published.acked, "acks")
 	assert.Zero(t, published.nacked, "nacks")
 
-	// The budget is one resolve window, and the resubmission after the
-	// last fence needs one more round trip, so a confirm is due within
-	// clusterResolveWindow + clusterRPCDeadline of its publish.
-	bound := pdResolveWindow + pdRPCDeadline
+	bound := pdConfirmBound
 	max, at := published.maxLatency()
 	t.Logf("slowest confirm: message %d, %v (bound %v)", at, max.Round(time.Millisecond), bound)
 	for i := range pdMessages {

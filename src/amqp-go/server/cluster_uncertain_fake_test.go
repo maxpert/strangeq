@@ -26,6 +26,8 @@ const (
 	faultLoseBeforeApply
 	// faultBusy refuses the command before it reaches the log.
 	faultBusy
+	// faultRefuse answers with a definite error nobody retries.
+	faultRefuse
 )
 
 // uncertainSubmitter is a ClusterSubmitter over one real queue machine whose
@@ -63,6 +65,8 @@ func (u *uncertainSubmitter) Submit(_ context.Context, _ string, data []byte) ([
 	switch mode {
 	case faultBusy:
 		return nil, clusterraft.ErrBusy
+	case faultRefuse:
+		return nil, clusterraft.ErrTooLarge
 	case faultLoseBeforeApply:
 		u.late = append(u.late, append([]byte(nil), data...))
 		return nil, fmt.Errorf("lost before apply: %w", cluster.ErrUncertain)

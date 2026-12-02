@@ -11,6 +11,7 @@ import (
 
 	"github.com/maxpert/amqp-go/internal/cluster"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
+	"github.com/maxpert/amqp-go/internal/clusterraft"
 	"github.com/maxpert/amqp-go/protocol"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -18,13 +19,12 @@ import (
 
 func TestClusterPublishAmbiguousBurstNacksEveryTagAndContinues(t *testing.T) {
 	const queue = "ambiguous-batch"
-	setResolveWindow(t, 100*time.Millisecond)
 	state := &localClusterMachine{}
 	var submits int
 	b := NewClusterBroker(clusterSubmitFunc(func(ctx context.Context, key string, wire []byte) ([]byte, error) {
 		command, err := clusterqueue.DecodeCommand(wire)
 		if err == nil && command.Kind == clusterqueue.FencePublishes {
-			return nil, fmt.Errorf("fence reply lost: %w", cluster.ErrUncertain)
+			return nil, fmt.Errorf("fence refused: %w", clusterraft.ErrTooLarge)
 		}
 		if err == nil && (command.Kind == clusterqueue.PublishBatch || command.Kind == clusterqueue.PublishMessage) {
 			submits++

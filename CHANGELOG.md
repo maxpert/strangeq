@@ -128,6 +128,11 @@
   Before, some got `541 INTERNAL_ERROR`.
 - Queue and exchange declare, delete, purge and bind retry during a leader change
   instead of closing the connection with 541.
+- On a cluster, a publish whose outcome is unknown, or whose shard has no leader, is
+  held until the shard answers, as RabbitMQ holds a quorum queue confirm, instead of
+  being nacked after 20 seconds (4 seconds without a leader). This includes publishes
+  held under the disk or journal alarm. Only a connection that also consumes still
+  gets a nack after 4 seconds, since its acks wait behind the held publish.
 - A publish without confirms whose outcome can't be settled no longer closes the
   connection with 541. It's logged and counted in
   `amqp_publish_refused_total{reason="unresolved"}`. Confirm publishers still get a nack.

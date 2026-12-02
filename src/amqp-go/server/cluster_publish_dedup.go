@@ -20,16 +20,15 @@ import (
 // answers which of them were stored and keeps a late copy from storing the
 // rest, then acks the stored prefix and resubmits the remainder.
 
-// clusterResolveWindow bounds how long a connection without consumers waits to
-// resolve one call or burst. A connection with consumers gets clusterRPCDeadline
-// so its frame processor can still serve acks.
-var clusterResolveWindow = 20 * time.Second
-
+// A publisher whose connection does not consume resolves for as long as the
+// connection lives, as RabbitMQ holds a quorum queue confirm and resends the
+// enqueue until the queue answers (rabbit_fifo_client.erl: only
+// reject_publish rejects). Every other waiter has a resolve budget: a
+// connection with consumers gets clusterRPCDeadline so its frame processor can
+// still serve acks, and a connection-less caller its own wait bound.
 const (
 	clusterResolveBackoffMin = 25 * time.Millisecond
 	clusterResolveBackoffMax = time.Second
-	// clusterMaxResolutions bounds the fences of one call or burst.
-	clusterMaxResolutions = 3
 	// clusterResolveMinTry is the least budget worth starting a fence try with.
 	clusterResolveMinTry = 250 * time.Millisecond
 )
@@ -78,9 +77,8 @@ func nextPublishTag(p *protocol.PublisherIdentity, n int) clusterqueue.PublishTa
 // resolveState is the budget one call or burst shares across its fences and its
 // retries after ErrUnavailable. The deadline starts at the first use.
 type resolveState struct {
-	until  time.Time
-	fences int
-	delay  time.Duration
+	until time.Time
+	delay time.Duration
 	// unavailableSince is when the first attempt refused with ErrUnavailable
 	// began; retries after a refusal stop clusterRPCDeadline after it.
 	unavailableSince time.Time
@@ -93,16 +91,18 @@ func (w *capacityWaiter) resolution() *resolveState {
 	return w.resolve
 }
 
-func (w *capacityWaiter) resolveDeadline() time.Time {
+// resolveDeadline is when the shared resolve budget ends. A waiter bound to a
+// publishing connection (done non-nil) has none: bounded is false and only a
+// close ends its resolution.
+func (w *capacityWaiter) resolveDeadline() (until time.Time, bounded bool) {
+	if w.done != nil {
+		return time.Time{}, false
+	}
 	r := w.resolution()
 	if r.until.IsZero() {
-		budget := w.resolveBudget
-		if budget <= 0 {
-			budget = clusterResolveWindow
-		}
-		r.until = time.Now().Add(budget)
+		r.until = time.Now().Add(w.resolveBudget)
 	}
-	return r.until
+	return r.until, true
 }
 
 // resolveSleep waits d for a fence retry or an unavailable retry. It never
@@ -132,20 +132,26 @@ func (w *capacityWaiter) resolveSleep(d time.Duration) error {
 // started is when the refused attempt began, before its context was made.
 // Routing already retries a refused route until that context ends, so a
 // refusal that took a whole RPC deadline means no leader was reachable for that
-// long. Retries therefore stop clusterRPCDeadline after the first refused
-// attempt began: an election fits inside that, and a shard without quorum
-// nacks instead of holding the publish for the resolve window. It returns
-// errResolveBudgetSpent once that window or the shared budget is gone.
+// long. A waiter bound to a publishing connection keeps retrying until the
+// connection closes, as RabbitMQ holds a quorum queue publish while the queue
+// has no leader. Any other waiter stops clusterRPCDeadline after the first
+// refused attempt began: an election fits inside that, and a shard without
+// quorum nacks instead of holding a frame processor that must serve acks. It
+// returns errResolveBudgetSpent once that window or the shared budget is gone.
 func (w *capacityWaiter) waitUnavailable(started time.Time) error {
 	r := w.resolution()
+	r.delay = min(max(2*r.delay, busyBackoffMin), busyBackoffMax)
+	until, bounded := w.resolveDeadline()
+	if !bounded {
+		return w.resolveSleep(r.delay)
+	}
 	if r.unavailableSince.IsZero() {
 		r.unavailableSince = started
 	}
-	remaining := min(time.Until(w.resolveDeadline()), time.Until(r.unavailableSince.Add(clusterRPCDeadline)))
+	remaining := min(time.Until(until), time.Until(r.unavailableSince.Add(clusterRPCDeadline)))
 	if remaining <= 0 {
 		return errResolveBudgetSpent
 	}
-	r.delay = min(max(2*r.delay, busyBackoffMin), busyBackoffMax)
 	return w.resolveSleep(min(r.delay, remaining))
 }
 
@@ -174,16 +180,11 @@ func retryableFence(err error) bool {
 
 // resolvePublishes fences the n sequences of an uncertain attempt, from tag.Seq
 // on and with the attempt's own time, and returns which were stored (bit i for
-// sequence tag.Seq+i). It retries until the shared resolve budget ends, then
-// returns errPublishUnresolved. A closing connection or channel returns
-// errCapacityWaitAborted.
+// sequence tag.Seq+i). It retries until the shared resolve budget ends, if the
+// waiter has one, then returns errPublishUnresolved. A closing connection or
+// channel returns errCapacityWaitAborted.
 func (b *ClusterBroker) resolvePublishes(w *capacityWaiter, target clusterTarget, tag clusterqueue.PublishTag, n int) (uint64, error) {
-	r := w.resolution()
-	if r.fences >= clusterMaxResolutions {
-		return 0, b.unresolved()
-	}
-	r.fences++
-	until := w.resolveDeadline()
+	until, bounded := w.resolveDeadline()
 	tag.N = uint8(n)
 	// A fence names no predecessor: it settles the attempt whatever came before.
 	tag.P = 0
@@ -193,11 +194,15 @@ func (b *ClusterBroker) resolvePublishes(w *capacityWaiter, target clusterTarget
 	}
 	var delay time.Duration
 	for {
-		remaining := time.Until(until)
-		if remaining < clusterResolveMinTry {
-			return 0, b.unresolved()
+		try := clusterRPCDeadline
+		if bounded {
+			remaining := time.Until(until)
+			if remaining < clusterResolveMinTry {
+				return 0, b.unresolved()
+			}
+			try = min(try, remaining)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), min(clusterRPCDeadline, remaining))
+		ctx, cancel := context.WithTimeout(context.Background(), try)
 		data, err := b.cluster.Submit(ctx, target.Queue, command)
 		cancel()
 		if err == nil {
@@ -215,7 +220,11 @@ func (b *ClusterBroker) resolvePublishes(w *capacityWaiter, target clusterTarget
 			return 0, b.unresolved()
 		}
 		delay = min(max(2*delay, clusterResolveBackoffMin), clusterResolveBackoffMax)
-		if err := w.resolveSleep(min(delay, max(time.Until(until), 0))); err != nil {
+		sleep := delay
+		if bounded {
+			sleep = min(sleep, max(time.Until(until), 0))
+		}
+		if err := w.resolveSleep(sleep); err != nil {
 			return 0, err
 		}
 	}
