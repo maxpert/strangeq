@@ -24,10 +24,10 @@ func DefaultConfig() *AMQPConfig {
 			MaxConnections:         1000,
 			HeartbeatIntervalMS:    60000, // 60 seconds
 			TCPKeepAlive:           true,
-			TCPKeepAliveIntervalMS: 30000,      // 30 seconds
-			ReadBufferSize:         256 * 1024, // 256 KiB SO_RCVBUF
-			WriteBufferSize:        256 * 1024, // 256 KiB SO_SNDBUF
-			ReadCoalesceBufferSize: 64 * 1024,  // 64 KiB bufio read-coalescing buffer
+			TCPKeepAliveIntervalMS: 30000,     // 30 seconds
+			ReadBufferSize:         0,         // OS-tuned SO_RCVBUF, as RabbitMQ (tcp_listen_options recbuf unset)
+			WriteBufferSize:        0,         // OS-tuned SO_SNDBUF, as RabbitMQ (tcp_listen_options sndbuf unset)
+			ReadCoalesceBufferSize: 64 * 1024, // 64 KiB bufio read-coalescing buffer
 
 			ReaderOverflowFlowBytes:    8 << 20,  // 8 MiB: assert channel.flow(false)
 			ReaderOverflowHardCapBytes: 64 << 20, // 64 MiB: close the connection

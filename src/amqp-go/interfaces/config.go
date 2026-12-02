@@ -19,9 +19,12 @@ type NetworkConfig struct {
 	TCPKeepAliveIntervalMS int64 // TCP keepalive interval in milliseconds
 
 	// Socket buffer sizes. Applied as SO_RCVBUF / SO_SNDBUF on accepted
-	// TCP connections (TLS is unwrapped to its underlying socket). Default 256
-	// KiB each; operators may raise up to ~1 MiB for high-bandwidth links. <=0
-	// leaves the OS default in place.
+	// TCP connections (TLS is unwrapped to its underlying socket). Default 0
+	// each, which leaves the OS default and its autotuning in place, as
+	// RabbitMQ's sndbuf/recbuf ("Default value is automatically tuned by the
+	// OS", https://www.rabbitmq.com/docs/networking). A positive value pins the
+	// buffer: on Linux that locks it and turns receive autotuning off for the
+	// socket.
 	ReadBufferSize  int
 	WriteBufferSize int
 

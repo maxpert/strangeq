@@ -373,8 +373,10 @@ func underlyingTCPConn(conn net.Conn) *net.TCPConn {
 //   - TCP_NODELAY (disable Nagle) so small confirm/RPC frames flush immediately
 //     instead of waiting to coalesce. Nagle interacting with the peer's delayed
 //     ACK can stall a publish-confirm round trip up to ~40ms.
-//   - SO_RCVBUF / SO_SNDBUF sized from Network.Read/WriteBufferSize so the
-//     kernel can hold larger in-flight windows under throughput bursts.
+//   - SO_RCVBUF / SO_SNDBUF only when Network.Read/WriteBufferSize is
+//     positive. The default 0 leaves the kernel's autotuning on, as RabbitMQ
+//     does; a pinned buffer cannot grow while the reader is held, and on
+//     Linux it drops in-window segments instead.
 //
 // It is a no-op for non-TCP connections. Failures are logged, not fatal; the
 // connection is still usable, just untuned.

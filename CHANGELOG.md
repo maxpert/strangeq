@@ -113,6 +113,15 @@
   with 541.
 - Connections opened while 32 or more are already open use smaller buffers, which
   lowers memory with many connections.
+- `network.readbuffersize` and `network.writebuffersize` default to 0, which leaves the
+  OS socket buffers and their autotuning in place, as RabbitMQ does when `recbuf` and
+  `sndbuf` are unset. Before, every connection was pinned to 256 KiB. A pinned receive
+  buffer can't grow while the broker holds a publisher back, so the kernel dropped
+  segments and the publisher waited out a 200 ms retransmit. A positive value still
+  pins the buffer.
+- The broker gives the Go garbage collector at least 64 MiB of headroom over a small live
+  heap, at most 8 times the live heap. With a live heap of a few MB it collected about
+  40 times a second. A `GOGC` set in the environment turns this off.
 
 - Cluster publishes at low and moderate rates no longer wait for the previous batch to
   commit. A single message is issued into the publish window at once, and a partial burst

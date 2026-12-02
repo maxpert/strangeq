@@ -24,6 +24,7 @@ import (
 	"github.com/maxpert/amqp-go/internal/cluster"
 	"github.com/maxpert/amqp-go/internal/clusteradmin"
 	"github.com/maxpert/amqp-go/internal/clusterauth"
+	"github.com/maxpert/amqp-go/internal/gcfloor"
 	"github.com/maxpert/amqp-go/metrics"
 	"github.com/maxpert/amqp-go/mqtt"
 	"github.com/maxpert/amqp-go/server"
@@ -231,6 +232,8 @@ func main() {
 	if err := cfg.Validate(); err != nil {
 		log.Fatalf("Invalid configuration: %v", err)
 	}
+	// Heap headroom for a small live heap; GOGC in the environment wins.
+	defer gcfloor.Start(gcfloor.DefaultFloor)()
 
 	var demoControl *clusteradmin.SupervisorClient
 	if *opts.demoSupervisor != "" {

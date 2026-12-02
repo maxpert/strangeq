@@ -3,6 +3,7 @@ package server
 import (
 	"crypto/tls"
 	"net"
+	"syscall"
 	"testing"
 
 	"github.com/maxpert/amqp-go/config"
@@ -123,4 +124,66 @@ func TestTuneSocketNonTCPIsNoOp(t *testing.T) {
 	defer p2.Close()
 	s := tuningTestServer(256*1024, 256*1024)
 	s.tuneSocket(p1) // must not panic
+}
+
+// sockBufs reads SO_RCVBUF and SO_SNDBUF straight from the kernel.
+func sockBufs(t *testing.T, c net.Conn) (rcv, snd int) {
+	t.Helper()
+	raw, err := c.(*net.TCPConn).SyscallConn()
+	if err != nil {
+		t.Fatalf("SyscallConn: %v", err)
+	}
+	var rerr, serr error
+	if err := raw.Control(func(fd uintptr) {
+		rcv, rerr = syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF)
+		snd, serr = syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF)
+	}); err != nil {
+		t.Fatalf("Control: %v", err)
+	}
+	if rerr != nil || serr != nil {
+		t.Fatalf("getsockopt: %v %v", rerr, serr)
+	}
+	return rcv, snd
+}
+
+// TestDefaultConfigLeavesSocketBuffersToTheKernel: RabbitMQ sets neither
+// sndbuf nor recbuf by default ("Default value is automatically tuned by the
+// OS", https://www.rabbitmq.com/docs/networking). A connection tuned with the
+// default config must keep exactly the buffers the kernel gave it, so Linux
+// receive autotuning stays on. A pinned 256 KiB SO_RCVBUF dropped in-window
+// segments while the reader was held, and the publisher recovered on the
+// 200 ms RTO.
+func TestDefaultConfigLeavesSocketBuffersToTheKernel(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	accept := func() net.Conn {
+		dialed := make(chan net.Conn, 1)
+		go func() {
+			c, _ := net.Dial("tcp", ln.Addr().String())
+			dialed <- c
+		}()
+		c, aerr := ln.Accept()
+		if aerr != nil {
+			t.Fatalf("accept: %v", aerr)
+		}
+		t.Cleanup(func() { c.Close() })
+		if d := <-dialed; d != nil {
+			t.Cleanup(func() { d.Close() })
+		}
+		return c
+	}
+	untouched, tuned := accept(), accept()
+	wantRcv, wantSnd := sockBufs(t, untouched)
+
+	s := &Server{Log: zap.NewNop(), Config: config.DefaultConfig()}
+	s.tuneSocket(tuned)
+
+	gotRcv, gotSnd := sockBufs(t, tuned)
+	if gotRcv != wantRcv || gotSnd != wantSnd {
+		t.Fatalf("default config pinned the socket buffers: SO_RCVBUF %d SO_SNDBUF %d, kernel default %d %d",
+			gotRcv, gotSnd, wantRcv, wantSnd)
+	}
 }

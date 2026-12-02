@@ -36,11 +36,14 @@ network:
   # TCP keep-alive probe interval (milliseconds)
   tcpkeepaliveintervalms: 30000  # 30 seconds
 
-  # TCP read buffer size (bytes), default 256 KiB
-  readbuffersize: 262144
+  # TCP read buffer size (bytes). 0 (the default) leaves the OS default and its
+  # autotuning in place, as RabbitMQ's recbuf. A positive value pins SO_RCVBUF,
+  # which on Linux turns receive autotuning off for the socket.
+  readbuffersize: 0
 
-  # TCP write buffer size (bytes), default 256 KiB
-  writebuffersize: 262144
+  # TCP write buffer size (bytes). 0 (the default) leaves the OS default and its
+  # autotuning in place, as RabbitMQ's sndbuf.
+  writebuffersize: 0
 
   # Per-connection read buffer that coalesces frame reads (bytes, default 64 KiB)
   readcoalescebuffersize: 65536
