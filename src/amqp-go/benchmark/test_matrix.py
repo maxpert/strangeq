@@ -188,7 +188,10 @@ class ParseTest(unittest.TestCase):
                                 'amqp_queue_messages_ready{queue="a"} 10\namqp_queue_messages_ready{queue="b"} 5\n'
                                 'amqp_resource_alarm_active{resource="memory"} 1\n'
                                 'amqp_resource_alarm_active{resource="disk"} 0\n')
-        self.assertEqual(s, {"groups_led": None, "heap_inuse_bytes": 8e8, "rss_bytes": 1e9, "ready": 15, "alarms": ["memory"]})
+        self.assertEqual(s, {"groups_led": None, "heap_inuse_bytes": 8e8, "rss_bytes": 1e9, "ready": 15, "alarms": ["memory"],
+                             "qos0_dropped": None})
+        d = mx.parse_sq_metrics('amqp_mqtt_live_dropped_total{reason="qos0_backlog"} 4097\n')
+        self.assertEqual(d["qos0_dropped"], 4097)
 
 
 class GateTest(unittest.TestCase):
@@ -228,9 +231,34 @@ class GateTest(unittest.TestCase):
         self.assertEqual(mx.gate(cell("single-amqp-1p1c-1k"), 0, js(confirmed=10))[1], [])  # uncapped: no gate
 
     def test_loss_is_decisive(self):
-        r, d = mx.gate(cell("single-sse-16sub-1k"), 0, js(loss={"fraction": 0.01}))
+        r, d = mx.gate(cell("single-sse-1sub-1k-at2000"), 0, js(loss={"fraction": 0.01}))
         self.assertEqual(d, ["loss 1.0000%"])
         self.assertEqual(mx.gate(cell("single-sse-16sub-1k"), 0, js(loss={"fraction": 0.0}))[1], [])
+
+    def test_drop_rule_loss_is_reported_not_forfeited(self):
+        """main ruling 2026-12-02: uncapped SSE 16sub loss the QoS 0 drop counter covers is spec."""
+        c, lossy = cell("single-sse-16sub-1k"), js(loss={"expected": 1000, "received_unique": 990, "fraction": 0.01})
+        self.assertTrue(c.drop_rule)
+        self.assertEqual(mx.gate(c, 0, lossy, dropped=10), ([], []))
+        self.assertEqual(mx.gate(c, 0, lossy, dropped=25), ([], []))  # drops of messages a duplicate path later re-sent
+        self.assertEqual(mx.drop_rule_loss(c, lossy, 10), {"lost": 10, "dropped": 10, "fraction": 0.01})
+        self.assertIsNone(mx.drop_rule_loss(c, js(loss={"expected": 9, "received_unique": 9, "fraction": 0}), 3))
+
+    def test_loss_the_drop_counter_does_not_cover_forfeits(self):
+        c, lossy = cell("single-sse-16sub-1k"), js(loss={"expected": 1000, "received_unique": 990, "fraction": 0.01})
+        self.assertEqual(mx.gate(c, 0, lossy, dropped=9)[1], ["loss 1.0000% (10 lost, QoS 0 drop counter +9)"])
+        self.assertEqual(mx.gate(c, 0, lossy, dropped=0)[1], ["loss 1.0000% (10 lost, QoS 0 drop counter +0)"])
+        self.assertEqual(mx.gate(c, 0, lossy)[1], ["loss 1.0000% (10 lost, QoS 0 drop counter +None)"])  # no counter
+        # only the uncapped cell carries the rule: the capped one and 1sub stay lossless-or-forfeit
+        for name in (f"single-sse-16sub-1k-at{mx.SSE_16SUB_LOSSLESS}", "single-sse-1sub-1k-at2000"):
+            self.assertFalse(cell(name).drop_rule)
+            self.assertEqual(mx.gate(cell(name), 0, lossy, dropped=10)[1][0], "loss 1.0000%")
+
+    def test_capped_16sub_cell(self):
+        c = cell(f"single-sse-16sub-1k-at{mx.SSE_16SUB_LOSSLESS}")
+        self.assertEqual((c.kind, c.subscribers, c.rate, c.proto, c.scored), ("latency", 16, mx.SSE_16SUB_LOSSLESS, "sse", True))
+        self.assertGreater(c.rate, 0)
+        self.assertEqual(c.metrics()[0], ["p50_ms"])  # scored on latency
 
     def test_flags(self):
         f = mx.segment_flags(cell("single-amqp-1p1c-1k"), js(confirmed=10000))
@@ -378,7 +406,13 @@ class BoundTest(unittest.TestCase):
         r = mx.parse_rmq_metrics("rabbitmq_process_resident_memory_bytes 2.5e8\nerlang_vm_memory_bytes_total{kind=\"processes\"} 9\n"
                                  "rabbitmq_queue_messages_ready 12\nrabbitmq_alarms_memory_used_watermark 1\n"
                                  "rabbitmq_alarms_free_disk_space_watermark 0\n")
-        self.assertEqual(r, {"rss_bytes": 2.5e8, "erlang_total_bytes": 9, "ready": 12, "alarms": ["memory_used_watermark"]})
+        self.assertEqual(r, {"rss_bytes": 2.5e8, "erlang_total_bytes": 9, "ready": 12, "alarms": ["memory_used_watermark"],
+                             "qos0_dropped": None})
+        d = mx.parse_rmq_metrics(
+            'rabbitmq_global_messages_dead_lettered_maxlen_total{queue_type="rabbit_quorum_queue",dead_letter_strategy="disabled"} 50\n'
+            'rabbitmq_global_messages_dead_lettered_maxlen_total{queue_type="rabbit_mqtt_qos0_queue",dead_letter_strategy="disabled"} 7\n'
+            'rabbitmq_global_messages_dead_lettered_maxlen_total{queue_type="rabbit_classic_queue",dead_letter_strategy="at_most_once"} 9\n')
+        self.assertEqual(d["qos0_dropped"], 7)  # only the MQTT QoS 0 pseudo-queue's drops
         self.assertIn("rabbitmq_prometheus", mx.rmq_plugins(()))
         self.assertIn("prometheus.tcp.port = 15693", mx.rmq_config(5673, node=2))
 
@@ -680,3 +714,28 @@ class DiskTest(unittest.TestCase):
             text = mx.summarize(d)[0]
         self.assertIn("| disk MB/s |", text)
         self.assertIn("| 1,100/900 |", text)
+
+
+class DropRuleTest(unittest.TestCase):
+    def test_notes_report_drop_rule_loss(self):
+        c = cell("single-sse-16sub-1k")
+        a = seg("a", 1, 1, {"e2e_rate": 500000})
+        a["drop_rule_loss"] = {"lost": 30, "dropped": 30, "fraction": 0.003}
+        b = seg("b", 1, 2, {"e2e_rate": 160000})
+        b["drop_rule_loss"] = None
+        note = mx.cell_notes(c, [a, b])["cell"]
+        self.assertIn("loss reported, not forfeited", note)
+        self.assertIn("a=0.30% in 1 segments", note)
+        self.assertNotIn("b=", note.split("not forfeited")[1].split(".")[0])
+        self.assertNotIn("not forfeited", mx.cell_notes(c, [b]).get("cell", ""))
+
+    def test_drop_delta(self):
+        self.assertEqual(mx.drop_delta(100.0, 4196.0), 4096)
+        self.assertEqual(mx.drop_delta(0, 0), 0)
+        self.assertIsNone(mx.drop_delta(None, 5))
+        self.assertIsNone(mx.drop_delta(5, None))
+
+    def test_sum_known(self):
+        self.assertEqual(mx.sum_known([None, 3, 4]), 7)
+        self.assertEqual(mx.sum_known([0]), 0)
+        self.assertIsNone(mx.sum_known([None, None]))

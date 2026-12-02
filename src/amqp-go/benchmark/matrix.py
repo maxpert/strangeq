@@ -61,6 +61,7 @@ COOL_CAP_S = 30
 DISK_FRAC, RATE_FRAC = 0.8, 0.9  # disk-throttle?: disk MB/s and msg/s both below these of the cell's first segment
 DISK_MIN_MBPS = 100  # a first segment that wrote less than this has no throttle to lose
 RATE_METRICS = ("e2e_rate", "publish_rate", "consume_rate")
+SSE_16SUB_LOSSLESS = 8000  # publish/s, 16 QoS 0 subscribers: RabbitMQ lossless and stationary (8,500 is its knee, p99 86 ms; 10,000 falls behind)
 PREFILL_PAUSE_S = 4  # full-backlog pause in which the driver scrapes broker memory
 AMQP_BASE = ["-confirm", "-outstanding", "1000", "-prefetch", "100", "-body", "random", "-durable",
              "-multiack", "1", "-queues", "1"]
@@ -116,6 +117,9 @@ class Cell:
     aa: str = ""  # A/A control: both sides run this broker kind
     producers: int = 1  # AMQP publishers (after the fields the catalogue passes positionally)
     procs: int = 1  # AMQP: K client processes, each on its own queue with its own lag bound (merge_bench_json)
+    # SSE uncapped (main ruling 2026-12-02): QoS 0 loss the broker's own drop counter accounts for is RabbitMQ's
+    # mailbox_soft_limit rule, which is spec: reported, not forfeited; any other loss still forfeits (gate)
+    drop_rule: bool = False
 
     @property
     def lag_bound(self):
@@ -199,7 +203,11 @@ def build_cells():
     cells.append(Cell("single-http-32conn-1k", "single", "http", "sustained", 1024, 1, label=http_label))
     cells.append(Cell("single-http-1k-at2000", "single", "http", "latency", 1024, 1, 2000, label=http_label))
     sse_label = "RabbitMQ reference: Web-MQTT QoS0 subscribe (closest browser push); loss fails the cell"
-    cells.append(Cell("single-sse-16sub-1k", "single", "sse", "sustained", 1024, 1, subscribers=16, label=sse_label))
+    cells.append(Cell("single-sse-16sub-1k", "single", "sse", "sustained", 1024, 1, subscribers=16, drop_rule=True,
+                      label="RabbitMQ reference: Web-MQTT QoS0 subscribe; scored on delivered goodput; loss the QoS 0 "
+                            "drop counter accounts for (RabbitMQ's mailbox_soft_limit rule) is reported, other loss fails"))
+    cells.append(Cell(f"single-sse-16sub-1k-at{SSE_16SUB_LOSSLESS}", "single", "sse", "latency", 1024, 1,
+                      SSE_16SUB_LOSSLESS, subscribers=16, label=sse_label + "; capped at RabbitMQ's lossless maximum"))
     cells.append(Cell("single-sse-1sub-1k-at2000", "single", "sse", "latency", 1024, 1, 2000, label=sse_label))
     return cells
 
@@ -380,10 +388,12 @@ def segment_metrics(cell, js):
     return out
 
 
-def gate(cell, exit_code, js, killed=None):
+def gate(cell, exit_code, js, killed=None, dropped=None):
     """(reasons, decisive). A reason fails the segment: its block is rerun once on fresh brokers.
     A decisive reason is a property of the broker on this workload (cannot keep up, lost
-    at-most-once messages, wedged on a backlog): no rerun, the broker forfeits the cell."""
+    at-most-once messages, wedged on a backlog): no rerun, the broker forfeits the cell.
+    dropped: on a drop_rule cell, the broker's QoS 0 drop counter over the segment; loss it
+    accounts for in full is the spec's drop rule and does not forfeit (drop_rule_loss)."""
     reasons, decisive = [], []
     if killed:
         (decisive if cell.kind in ("backlog", "accumulate") else reasons).append(f"driver killed client: {killed}")
@@ -398,12 +408,34 @@ def gate(cell, exit_code, js, killed=None):
     if exit_code not in (0, None) and not reasons and not decisive:
         reasons.append(f"exit {exit_code}")
     loss = (js.get("loss") or {}).get("fraction")
-    if loss:
-        decisive.append(f"loss {loss:.4%}")
+    if loss and drop_rule_loss(cell, js, dropped) is None:
+        decisive.append(f"loss {loss:.4%}" + (f" ({lost_count(js)} lost, QoS 0 drop counter +{dropped})"
+                                              if cell.drop_rule else ""))
     if cell.rate and cell.kind in ("latency", "accumulate") and not js.get("stalled"):
         if not bs.keeps_up(js["window"]["confirmed"], js["measured_ns"], cell.rate):
             decisive.append(f"below 99% of offered {cell.rate}/s")
     return reasons, decisive
+
+
+def lost_count(js):
+    loss = js.get("loss") or {}
+    return (loss.get("expected") or 0) - (loss.get("received_unique") or 0)
+
+
+def drop_delta(before, after):
+    """QoS 0 drops over a segment from the counter scraped before and after it; None if either is missing."""
+    return None if before is None or after is None else round(after - before)
+
+
+def drop_rule_loss(cell, js, dropped):
+    """{lost, dropped, fraction} when every lost message is one the broker counted as a QoS 0 drop
+    (RabbitMQ: messages_dead_lettered maxlen of rabbit_mqtt_qos0_queue; StrangeQ: mqtt_live_dropped):
+    the at-most-once drop rule both brokers implement. None otherwise: no loss, not a drop_rule cell,
+    no counter, or loss the counter does not explain (that loss forfeits)."""
+    lost = lost_count(js) if js else 0
+    if not cell.drop_rule or lost <= 0 or dropped is None or lost > dropped:
+        return None
+    return {"lost": lost, "dropped": dropped, "fraction": js["loss"]["fraction"]}
 
 
 def segment_bytes(cell, js):
@@ -548,7 +580,7 @@ def parse_sq_metrics(text):
     alarms = re.findall(r'^amqp_resource_alarm_active\{resource="(\w+)"\} 1', text, re.M)
     heap = one("go_memstats_heap_inuse_bytes")
     return {"groups_led": one("amqp_cluster_raft_groups_led"), "heap_inuse_bytes": heap if heap is not None else one("amqp_memory_heap_bytes"), "rss_bytes": one("process_resident_memory_bytes"),
-            "ready": sum(ready) if ready else 0, "alarms": alarms}
+            "ready": sum(ready) if ready else 0, "alarms": alarms, "qos0_dropped": one("amqp_mqtt_live_dropped_total")}
 
 
 def parse_rmq_metrics(text):
@@ -559,9 +591,18 @@ def parse_rmq_metrics(text):
     ready = [float(v) for v in re.findall(r"^rabbitmq_queue_messages_ready(?:\{[^}]*\})? (\S+)$", text, re.M)]
     alarms = [n for n in ("memory_used_watermark", "free_disk_space_watermark", "file_descriptor_limit")
               if one(f"rabbitmq_alarms_{n}") == 1]
+    # rabbit_mqtt_qos0_queue counts each message it drops as dead-lettered (maxlen, strategy disabled)
+    dropped = [float(v) for v in re.findall(r'^rabbitmq_global_messages_dead_lettered_maxlen_total\{[^}]*'
+                                            r'queue_type="rabbit_mqtt_qos0_queue"[^}]*\} (\S+)$', text, re.M)]
     return {"rss_bytes": one("rabbitmq_process_resident_memory_bytes"),
             "erlang_total_bytes": one("erlang_vm_memory_bytes_total"), "ready": sum(ready) if ready else 0,
-            "alarms": alarms}
+            "alarms": alarms, "qos0_dropped": sum(dropped) if dropped else None}
+
+
+def sum_known(values):
+    """Sum of the values that are not None; None when every one is (the broker does not export it)."""
+    known = [v for v in values if v is not None]
+    return sum(known) if known else None
 
 
 def rabbitmqctl(name, *args, tool="rabbitmqctl"):
@@ -913,7 +954,8 @@ class Instance:
                 views = [parse_rmq_metrics(http_get(p, "/metrics", timeout=5)[1]) for p in nodes]
                 out = {"rss_bytes": sum(v["rss_bytes"] or 0 for v in views),
                        "erlang_total_bytes": sum(v["erlang_total_bytes"] or 0 for v in views),
-                       "ready": max(v["ready"] for v in views), "alarms": sorted({a for v in views for a in v["alarms"]})}
+                       "ready": max(v["ready"] for v in views), "alarms": sorted({a for v in views for a in v["alarms"]}),
+                       "qos0_dropped": sum_known(v["qos0_dropped"] for v in views)}
             except OSError as e:
                 out = {"error": str(e)}
             if heavy:
@@ -929,7 +971,8 @@ class Instance:
             return {"groups_led_per_node": [v["groups_led"] for v in views],
                     "heap_inuse_bytes": sum(v["heap_inuse_bytes"] or 0 for v in views),
                     "rss_bytes": sum(v["rss_bytes"] or 0 for v in views),
-                    "ready": max(v["ready"] for v in views), "alarms": sorted({a for v in views for a in v["alarms"]})}
+                    "ready": max(v["ready"] for v in views), "alarms": sorted({a for v in views for a in v["alarms"]}),
+                    "qos0_dropped": sum_known(v["qos0_dropped"] for v in views)}
 
     def _rmq_heavy(self):
         name = self.containers[0]
@@ -1150,6 +1193,7 @@ class Runner:
         neighbour = next((x for x in (self.pair or ()) if x is not inst), None)
         cpu0, ncpu0 = inst.cpu_usec(), neighbour.cpu_usec() if neighbour else None
         pause_scrape = {}
+        dropped0 = inst.scrape().get("qos0_dropped") if cell.drop_rule else None
         disk = DiskSampler()
 
         def on_line(line, progress):
@@ -1176,7 +1220,8 @@ class Runner:
             js = merge_bench_json([parse_bench_json(o) for o in stdouts])
         except ValueError:
             js = None
-        reasons, decisive = gate(cell, code, js, killed)
+        dropped = drop_delta(dropped0, inst.scrape().get("qos0_dropped") if cell.drop_rule else None)
+        reasons, decisive = gate(cell, code, js, killed, dropped)
         if killed or (js and js.get("stalled")):
             reasons_state = inst.alarm_state()
             row["alarm_state"] = reasons_state
@@ -1190,6 +1235,7 @@ class Runner:
         cool = cooldown_s(segment_bytes(cell, js), self.args.cooldown_s_per_gib)
         row.update(exit=code, killed=killed, wall_s=round(wall, 2), disk_mbps=disk_mbps, cooldown_s=round(cool, 1), reasons=reasons, decisive=decisive,
                    valid=not reasons, metrics=metrics, flags=segment_flags(cell, js, warmup, window),
+                   qos0_dropped=dropped, drop_rule_loss=drop_rule_loss(cell, js, dropped),
                    client_json={k: v for k, v in (js or {}).items()},
                    broker_cpu_s=(cpu1 - cpu0) / 1e6 if cpu0 is not None and cpu1 is not None else None,
                    neighbour_cpu_s=(ncpu1 - ncpu0) / 1e6 if ncpu0 is not None and ncpu1 is not None else None,
@@ -1751,6 +1797,14 @@ def cell_notes(cell, rows):
     gaps = [r["flags"].get("warmup_gap") for r in segs if r.get("flags") and r["flags"].get("warmup_gap") is not None]
     if len(gaps) >= 2 and abs(sum(gaps) / len(gaps)) > 0.03:
         notes["cell"] = notes.get("cell", "") + f" warm-up gap {sum(gaps) / len(gaps):+.0%}."
+    dropped = {}
+    for r in segs:
+        if r.get("drop_rule_loss"):
+            dropped.setdefault(r["side"], []).append(r["drop_rule_loss"]["fraction"])
+    if dropped:
+        notes["cell"] = notes.get("cell", "") + " loss reported, not forfeited (QoS 0 drop rule, drop counter covers " \
+            "every lost message): " + " / ".join(f"{s}={sum(v) / len(v):.2%} in {len(v)} segments"
+                                                 for s, v in sorted(dropped.items())) + "."
     throttled = disk_throttled(cell, rows)
     if throttled:
         notes["cell"] = notes.get("cell", "") + f" disk-throttle? segments {sorted(throttled)}: disk MB/s and msg/s " \
