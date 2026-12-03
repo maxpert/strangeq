@@ -131,7 +131,7 @@ func (f *custodyFix) requireRestoreRebuilds() {
 	requireRestoreMatches(f.t, f.m, f.j)
 	state, refs := capture(f.t, f.m)
 	fresh := &Machine{}
-	require.NoError(f.t, fresh.RestoreRefs(state, refs, f.j.retain))
+	require.NoError(f.t, fresh.RestoreRefs(state, refs, f.j.spanHolds()))
 	require.True(f.t, slices.Equal(f.m.state.parkedIDs, fresh.state.parkedIDs), "%v vs %v", f.m.state.parkedIDs, fresh.state.parkedIDs)
 	require.True(f.t, slices.Equal(f.m.state.deadLetterIDs, fresh.state.deadLetterIDs), "%v vs %v", f.m.state.deadLetterIDs, fresh.state.deadLetterIDs)
 	require.Equal(f.t, f.m.HasDeadLetters(), fresh.HasDeadLetters())
@@ -191,7 +191,7 @@ func TestReleaseFreesOnlyWhenNoPendingAndNoLent(t *testing.T) {
 	require.Empty(t, f.entry(0).Remaining)
 	require.Equal(t, QueueNames{"a", "b"}, f.entry(0).Lent)
 	require.Equal(t, 1, f.j.live(), "completion alone must not free a lent body")
-	require.Len(t, f.m.state.spanLeases, 1)
+	require.Len(t, journalHolds(f.m), 1)
 
 	require.EqualValues(t, 1, f.update(DeadLetterUpdate{ID: id, Release: "a"}))
 	require.Equal(t, QueueNames{"b"}, f.entry(0).Lent)
@@ -200,7 +200,7 @@ func TestReleaseFreesOnlyWhenNoPendingAndNoLent(t *testing.T) {
 
 	require.EqualValues(t, 1, f.update(DeadLetterUpdate{ID: id, Release: "b"}))
 	require.Equal(t, 1, f.j.released, "exactly one lease release")
-	require.Empty(t, f.m.state.spanLeases)
+	require.Empty(t, journalHolds(f.m))
 	require.Empty(t, f.m.state.DeadLetters)
 	f.requireNoLeak()
 
@@ -469,12 +469,12 @@ func TestRestoreRejectsALentSnapshotOfAnotherFormat(t *testing.T) {
 	require.EqualValues(t, 1, f.update(DeadLetterUpdate{ID: f.ids[0], Lend: "a"}))
 	state, refs := capture(t, f.m)
 	target := &Machine{}
-	require.NoError(t, target.RestoreRefs(state, refs, f.j.retain), "the genuine blob restores")
+	require.NoError(t, target.RestoreRefs(state, refs, f.j.spanHolds()), "the genuine blob restores")
 	target.ReleaseJournalSources()
 
 	forged := forgeRefHeader(t, state, func(h *refSnapshotHeader) { h.Format = machineFormat - 1 })
 	before := f.j.live()
-	require.Error(t, (&Machine{}).RestoreRefs(forged, refs, f.j.retain))
+	require.Error(t, (&Machine{}).RestoreRefs(forged, refs, f.j.spanHolds()))
 	require.Equal(t, before, f.j.live(), "a failed restore holds no lease")
 }
 

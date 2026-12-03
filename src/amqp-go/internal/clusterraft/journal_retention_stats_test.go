@@ -12,9 +12,9 @@ func retentionStatsFixture() *journalSegmentStorage {
 	span := func(group uint64, start, end int64) journalRetirementRange {
 		return journalRetirementRange{group: group, start: start, end: end}
 	}
-	deferred := []*journalRetainedSource{
-		{span: span(1, 400, 450), retiring: true},
-		{span: span(2, 2100, 2200), retiring: true},
+	deferred := []journalDeferredRelease{
+		{span: span(1, 400, 450), n: 1},
+		{span: span(2, 2100, 2200), n: 1},
 	}
 	s := &journalSegmentStorage{
 		quota: &journalSegmentQuota{limit: 8000, used: 4350},
@@ -30,11 +30,6 @@ func retentionStatsFixture() *journalSegmentStorage {
 		},
 		checkpointOwners: journalCheckpointOwnerSpans{3: {{start: 2100, end: 2200}}},
 		end:              4300,
-		retainedByExtent: map[int64]map[journalRetirementRange]uint64{
-			0:    {span(1, 100, 200): 1, span(1, 400, 450): 2},
-			2000: {span(2, 2100, 2200): 1}, // inside an owner extent: counted there, not as leased
-			4000: {span(3, 4100, 4200): 1}, // inside the active extent
-		},
 		pins: map[journalPinOwner]journalPinSet{
 			{group: 1, name: "raft-snap-a"}: {spans: []journalRetirementRange{{start: 120, end: 180}, {start: 1100, end: 1300}}},
 			{group: 2, name: "xfer:7"}:      {spans: []journalRetirementRange{{start: 1250, end: 1400}}},
@@ -44,7 +39,31 @@ func retentionStatsFixture() *journalSegmentStorage {
 			2: {first: &journalCapture{retired: deferred[1:]}},
 		},
 	}
+	// Different groups, so each span is its own held range and the bytes are exact.
+	for _, held := range []struct {
+		base int64
+		span journalRetirementRange
+		n    int
+	}{
+		{0, span(1, 100, 200), 1}, {0, span(4, 400, 450), 2},
+		{2000, span(2, 2100, 2200), 1}, // inside an owner extent: counted there, not as leased
+		{4000, span(3, 4100, 4200), 1}, // inside the active extent
+	} {
+		for range held.n {
+			if err := s.holdSpanLocked(held.base, held.span, 1); err != nil {
+				panic(err)
+			}
+		}
+	}
 	return s
+}
+
+// Two spans of one group within journalHeldGap share one held range, and the
+// leased bytes include the gap between them (mems3 ruling (a)).
+func TestJournalRetentionStatsLeasedBytesIncludeAMergedGap(t *testing.T) {
+	s := retentionStatsFixture()
+	holdSpansForTest(t, s, 0, journalRetirementRange{group: 1, start: 300, end: 350}, 1)
+	require.Equal(t, uint64(250+50), s.retentionStats(nil).LeasedBytes, "[100,350) for group 1 and [400,450) for group 4")
 }
 
 func TestJournalRetentionStatsSplitsHolders(t *testing.T) {
@@ -168,17 +187,18 @@ func TestNodeJournalPairRetentionStatsSumsStreamsOverTheSharedQuota(t *testing.T
 func TestJournalRetentionStatsReusesScratchPerScrape(t *testing.T) {
 	s := retentionStatsFixture()
 	const spans = 50_000
-	leased := make(map[journalRetirementRange]uint64, spans)
-	for i := range int64(spans) {
-		leased[journalRetirementRange{group: 9, start: i * 20, end: i*20 + 10}] = 1
-	}
-	s.retainedByExtent = map[int64]map[journalRetirementRange]uint64{0: leased}
-	s.manifest.extents[0].sealedBytes = spans * 20
+	// Spans further apart than journalHeldGap, so each is its own held range.
+	const stride = journalHeldGap + 20
+	s.retainedByExtent, s.heldByGroupBytes, s.heldRanges = nil, nil, 0
+	s.manifest.extents[0].sealedBytes = spans * stride
 	for i := 1; i < len(s.manifest.extents); i++ {
-		s.manifest.extents[i].base += spans * 20
+		s.manifest.extents[i].base += spans * stride
 	}
-	s.end += spans * 20
-	s.manifest.checkpoint.end += spans * 20
+	s.end += spans * stride
+	s.manifest.checkpoint.end += spans * stride
+	for i := range int64(spans) {
+		holdSpansForTest(t, s, 0, journalRetirementRange{group: 9, start: i * stride, end: i*stride + 10}, 1)
+	}
 	want := s.retentionStats(nil)
 	require.Equal(t, uint64(spans*10), want.LeasedBytes)
 	var before, after runtime.MemStats
@@ -194,12 +214,11 @@ func TestJournalRetentionStatsReusesScratchPerScrape(t *testing.T) {
 // gives the peak back.
 func TestJournalRetentionStatsScratchShrinksAfterDrain(t *testing.T) {
 	s := retentionStatsFixture()
-	leased := make(map[journalRetirementRange]uint64, 10_000)
-	for i := range int64(10_000) {
-		leased[journalRetirementRange{group: 9, start: i * 20, end: i*20 + 10}] = 1
-	}
 	base := s.retainedByExtent
-	s.retainedByExtent = map[int64]map[journalRetirementRange]uint64{0: leased}
+	s.retainedByExtent = nil
+	for i := range int64(10_000) {
+		holdSpansForTest(t, s, 0, journalRetirementRange{group: 9, start: i * (journalHeldGap + 20), end: i*(journalHeldGap+20) + 10}, 1)
+	}
 	s.retentionStats(nil)
 	require.GreaterOrEqual(t, cap(s.retentionScratch.leased), 10_000)
 	s.retainedByExtent = base

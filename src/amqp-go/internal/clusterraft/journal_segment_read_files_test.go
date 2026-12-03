@@ -173,7 +173,7 @@ func TestJournalSegmentCachedDescriptorObeysRetainedSourceAndRetirement(t *testi
 	data := make([]byte, len(first))
 	_, err := reader.readAt(data, 0, func(file *os.File, dst []byte, at int64) (int, error) { cached = file; return file.ReadAt(dst, at) })
 	require.NoError(t, err)
-	lease, err := reader.store.retainSource(journalRetirementRange{group: 11, start: 0, end: extentBytes}, nil, false)
+	lease, err := retainForTest(reader.store, journalRetirementRange{group: 11, start: 0, end: extentBytes})
 	require.NoError(t, err)
 	defer lease.release()
 	_, err = installJournalSegmentCheckpointFixture(output, reader, 1, extentBytes)
@@ -181,11 +181,11 @@ func TestJournalSegmentCachedDescriptorObeysRetainedSourceAndRetirement(t *testi
 	before := reader.store.quota.used
 	require.NoError(t, output.reclaimSealedFiles())
 	require.FileExists(t, cached.Name(), "retained source protects its selected extent")
-	_, err = lease.ReadAt(data, 0)
+	_, err = reader.ReadAt(data, 0)
 	require.NoError(t, err)
 	require.Equal(t, first, data)
 	_, err = cached.Stat()
-	require.NoError(t, err, "retained source reads must share the reusable extent handle")
+	require.NoError(t, err, "held span reads must share the reusable extent handle")
 	lease.release()
 	require.NoError(t, output.reclaimSealedFiles())
 	require.NoFileExists(t, cached.Name(), "idle cached descriptor cannot retain a retired extent")
@@ -194,7 +194,7 @@ func TestJournalSegmentCachedDescriptorObeysRetainedSourceAndRetirement(t *testi
 	require.Equal(t, before-extentBytes, reader.store.quota.used)
 }
 
-func TestJournalSegmentCachedDescriptorAllowsExistingSourceDuringClose(t *testing.T) {
+func TestJournalSegmentSpanHoldKeepsCloseWaiting(t *testing.T) {
 	body := []byte("retained through close")
 	frame, locations, err := encodeJournalFrame(nil, 1, []journalRecord{{group: 11, body: body}})
 	require.NoError(t, err)
@@ -204,21 +204,22 @@ func TestJournalSegmentCachedDescriptorAllowsExistingSourceDuringClose(t *testin
 	data := make([]byte, len(body))
 	_, err = reader.readAt(data, locations[0].offset, func(file *os.File, dst []byte, at int64) (int, error) { cached = file; return file.ReadAt(dst, at) })
 	require.NoError(t, err)
-	lease, err := reader.store.retainSource(journalRetirementRange{group: 11, start: locations[0].offset, end: locations[0].offset + int64(len(body))}, nil, false)
+	lease, err := retainForTest(reader.store, journalRetirementRange{group: 11, start: locations[0].offset, end: locations[0].offset + int64(len(body))})
 	require.NoError(t, err)
 	defer lease.release()
 	require.NoError(t, output.Close())
 	closed := make(chan error, 1)
 	go func() { closed <- reader.Close() }()
 	require.Eventually(t, func() bool { reader.store.mu.RLock(); defer reader.store.mu.RUnlock(); return reader.store.closed }, time.Second, time.Millisecond)
-	_, err = lease.ReadAt(data, 0)
-	require.NoError(t, err)
-	require.Equal(t, body, data)
+	// fable-mems3 ruling (b): held spans read through the shared reader, which
+	// admits no read once Close starts; the hold still keeps Close waiting.
+	_, err = reader.ReadAt(data, locations[0].offset)
+	require.ErrorIs(t, err, errJournalClosed)
 	_, err = cached.Stat()
 	require.NoError(t, err)
 	select {
 	case <-closed:
-		t.Fatal("existing retained source must hold owner closure")
+		t.Fatal("a live span hold must keep Close waiting")
 	default:
 	}
 	lease.release()
@@ -226,7 +227,7 @@ func TestJournalSegmentCachedDescriptorAllowsExistingSourceDuringClose(t *testin
 	case err := <-closed:
 		require.NoError(t, err)
 	case <-time.After(3 * time.Second):
-		t.Fatal("reader did not close after source release")
+		t.Fatal("reader did not close after the hold was released")
 	}
 	_, err = cached.Stat()
 	require.ErrorIs(t, err, os.ErrClosed)

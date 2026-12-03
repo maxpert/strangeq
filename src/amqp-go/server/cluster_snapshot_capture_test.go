@@ -50,7 +50,7 @@ func TestClusterSnapshotCaptureOwnsMutableShardState(t *testing.T) {
 	require.True(t, bytes.Equal(want, got), "the frozen checkpoint must retain the original state and wire bytes")
 	require.Equal(t, wantRefs, gotRefs)
 	restored := &localClusterMachine{}
-	require.NoError(t, restored.machine.RestoreRefs(got, gotRefs, (&spanJournal{data: journal.data}).retain))
+	require.NoError(t, restored.machine.RestoreRefs(got, gotRefs, &spanJournal{data: journal.data}))
 	reader := NewClusterBroker(restored)
 	replayed, _, _, err := reader.GetMessageForGetOwned("captured", false, "restored")
 	require.NoError(t, err)

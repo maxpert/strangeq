@@ -3,11 +3,13 @@ package clusterqueue
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"sync"
 	"sync/atomic"
 	"testing"
 
+	"github.com/maxpert/amqp-go/internal/clusterproposal"
 	"github.com/stretchr/testify/require"
 )
 
@@ -15,14 +17,55 @@ const coldOwner = "cold-reader"
 
 // nodeJournal is one node's flat journal. Every ReadAt is counted, and reads
 // longer than failOver bytes fail when failOver is set.
+//
+// It is also the strict, counting journal of invariants I1 and I2: held counts
+// the live holds on every span, a retained reader or the range reader that reads
+// a range not inside a held span fails and records the read in unheld, and a
+// release of a span that is not held is recorded in overReleased.
 type nodeJournal struct {
 	data     []byte
 	calls    atomic.Int64
 	bytes    atomic.Int64
 	failOver int
+
+	mu           sync.Mutex
+	held         map[[2]int64]int
+	retains      int // retain calls so far
+	failRetainAt int // when nonzero, the retain call with this number fails
+	adapter      *retainHolds
+	unheld       []string
+	overReleased []string
 }
 
+// ReadAt is the node's range reader: both ends of every read must lie in held
+// spans. The bytes between two held spans of one coalesced read are other
+// commands' and may be gone, so they read as zeros, as a reclaimed range would.
 func (n *nodeJournal) ReadAt(p []byte, off int64) (int, error) {
+	if len(p) != 0 && (!n.isHeld(off) || !n.isHeld(off+int64(len(p))-1)) {
+		return 0, n.unheldRead("range", off, len(p))
+	}
+	read, err := n.read(p, off)
+	covered := make([]bool, read)
+	n.mu.Lock()
+	for span, count := range n.held {
+		if count > 0 {
+			for at := max(span[0], off); at < min(span[1], off+int64(read)); at++ {
+				covered[at-off] = true
+			}
+		}
+	}
+	n.mu.Unlock()
+	for i, held := range covered {
+		if !held {
+			p[i] = 0
+		}
+	}
+	return read, err
+}
+
+// read reads the journal with no ownership check, as a command source does
+// while its command is applied.
+func (n *nodeJournal) read(p []byte, off int64) (int, error) {
 	n.calls.Add(1)
 	n.bytes.Add(int64(len(p)))
 	if n.failOver > 0 && len(p) > n.failOver {
@@ -36,6 +79,116 @@ func (n *nodeJournal) ReadAt(p []byte, off int64) (int, error) {
 		return read, io.EOF
 	}
 	return read, nil
+}
+
+func (n *nodeJournal) isHeld(at int64) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.isHeldLocked(at)
+}
+
+func (n *nodeJournal) isHeldLocked(at int64) bool {
+	for span, count := range n.held {
+		if count > 0 && span[0] <= at && at < span[1] {
+			return true
+		}
+	}
+	return false
+}
+
+func (n *nodeJournal) unheldRead(what string, off int64, size int) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.unheld = append(n.unheld, fmt.Sprintf("%s read [%d,%d)", what, off, off+int64(size)))
+	return errors.New("read of an unheld journal range")
+}
+
+// retain takes one hold on span and returns its reader, whose offset 0 is the
+// span start, and the release of that hold.
+func (n *nodeJournal) retain(start, end int64) (io.ReaderAt, func(), error) {
+	span := [2]int64{start, end}
+	n.mu.Lock()
+	if n.retains++; n.retains == n.failRetainAt {
+		n.mu.Unlock()
+		return nil, nil, errors.New("retain refused")
+	}
+	if n.held == nil {
+		n.held = make(map[[2]int64]int)
+	}
+	n.held[span]++
+	n.mu.Unlock()
+	released := false
+	return &heldSpanReader{node: n, span: span}, func() {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		if released || n.held[span] == 0 {
+			n.overReleased = append(n.overReleased, fmt.Sprintf("span [%d,%d)", start, end))
+			return
+		}
+		released = true
+		if n.held[span]--; n.held[span] == 0 {
+			delete(n.held, span)
+		}
+	}, nil
+}
+
+// heldSpans is a copy of the live holds on each span.
+func (n *nodeJournal) heldSpans() map[[2]int64]int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	held := map[[2]int64]int{}
+	for span, count := range n.held {
+		if count != 0 {
+			held[span] = count
+		}
+	}
+	return held
+}
+
+// spanHolds is the node's one SpanHolds: every machine reading the node holds its spans through it.
+func (n *nodeJournal) spanHolds() *retainHolds {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.adapter == nil {
+		n.adapter = holdsFrom(n.retain)
+	}
+	return n.adapter
+}
+
+// holds is the number of live holds over every span.
+func (n *nodeJournal) holds() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	total := 0
+	for _, count := range n.held {
+		total += count
+	}
+	return total
+}
+
+// requireSound fails t if any read touched an unheld range or any release had no hold (I1).
+func (n *nodeJournal) requireSound(t testing.TB, what string) {
+	t.Helper()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	require.Empty(t, n.unheld, "I1: every journal read lies in a held span (%s)", what)
+	require.Empty(t, n.overReleased, "I1: every release ends a hold it took (%s)", what)
+}
+
+// heldSpanReader is a retained reader: ReadAt(p, x) is journal[start+x], and only while its span is held.
+type heldSpanReader struct {
+	node *nodeJournal
+	span [2]int64
+}
+
+func (r *heldSpanReader) ReadAt(p []byte, x int64) (int, error) {
+	r.node.mu.Lock()
+	held := r.node.held[r.span] > 0
+	r.node.mu.Unlock()
+	if !held {
+		return 0, r.node.unheldRead("retained", r.span[0]+x, len(p))
+	}
+	return r.node.read(p, r.span[0]+x)
 }
 
 // pad appends junk so the next command starts at least size bytes into the journal.
@@ -53,23 +206,41 @@ func (n *nodeJournal) append(wire []byte, gap int) *rangeSpanSource {
 	return &rangeSpanSource{node: n, start: start, end: int64(len(n.data))}
 }
 
-// rangeSpanSource is one command's journal source: ReadAt(p, x) is journal[start+x].
+// rangeSpanSource is one command's journal source: ReadAt(p, x) is journal[start+x]. Retain takes
+// a hold on the node. Once applied is set, the command is no longer borrowed and its reads must lie
+// in a held span.
 type rangeSpanSource struct {
 	node       *nodeJournal
 	start, end int64
+	applied    bool
 }
 
-func (s *rangeSpanSource) ReadAt(p []byte, x int64) (int, error) { return s.node.ReadAt(p, s.start+x) }
-func (s *rangeSpanSource) JournalSpan() (int64, int64, int64)    { return s.start, s.end, s.start }
-func (s *rangeSpanSource) Retain() (io.ReaderAt, func(), error)  { return s, func() {}, nil }
-func (s *rangeSpanSource) JournalRangeReader() io.ReaderAt       { return s.node }
+func (s *rangeSpanSource) ReadAt(p []byte, x int64) (int, error) {
+	if s.applied && len(p) != 0 && (!s.node.isHeld(s.start+x) || !s.node.isHeld(s.start+x+int64(len(p))-1)) {
+		return 0, s.node.unheldRead("command", s.start+x, len(p))
+	}
+	return s.node.read(p, s.start+x)
+}
+func (s *rangeSpanSource) JournalSpan() (int64, int64, int64)   { return s.start, s.end, s.start }
+func (s *rangeSpanSource) SpanHolds() clusterproposal.SpanHolds { return s.node.spanHolds() }
+func (s *rangeSpanSource) JournalRangeReader() io.ReaderAt      { return s.node }
+
+// appliedSource ends the borrow of a command source once its command is applied.
+func appliedSource(source io.ReaderAt) {
+	switch s := source.(type) {
+	case *rangeSpanSource:
+		s.applied = true
+	case noRangeSource:
+		s.inner.applied = true
+	}
+}
 
 // noRangeSource has a span but no range reader.
 type noRangeSource struct{ inner *rangeSpanSource }
 
 func (s noRangeSource) ReadAt(p []byte, x int64) (int, error) { return s.inner.ReadAt(p, x) }
 func (s noRangeSource) JournalSpan() (int64, int64, int64)    { return s.inner.JournalSpan() }
-func (s noRangeSource) Retain() (io.ReaderAt, func(), error)  { return s.inner.Retain() }
+func (s noRangeSource) SpanHolds() clusterproposal.SpanHolds  { return s.inner.SpanHolds() }
 
 // coldFix runs the same commands on a journaled machine, whose bodies are cold,
 // and on a plain twin that gives the expected reply bytes.
@@ -114,6 +285,7 @@ func (f *coldFix) publishWire(wire []byte, source io.ReaderAt) {
 	f.t.Helper()
 	_, err := f.m.ApplyJournaled(wire, false, source)
 	require.NoError(f.t, err)
+	appliedSource(source)
 	_, err = f.twin.ApplyCommitted(wire, false)
 	require.NoError(f.t, err)
 }

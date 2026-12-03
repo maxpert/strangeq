@@ -84,7 +84,8 @@ func NewHotPayloadCache() *HotPayloadCache {
 	return &HotPayloadCache{limit: maxHotPayloadBytes, pageSlots: make(chan struct{}, maxHotAssignmentPages)}
 }
 
-func (c *HotPayloadCache) admit(body *journalBody, borrowed []byte, command *hotCommand) {
+// admit caches borrowed, the body's bytes at offset at of its command.
+func (c *HotPayloadCache) admit(body *journalBody, at int64, borrowed []byte, command *hotCommand) {
 	if c == nil {
 		return
 	}
@@ -93,16 +94,16 @@ func (c *HotPayloadCache) admit(body *journalBody, borrowed []byte, command *hot
 	if command != nil {
 		if !command.attempted {
 			command.attempted = true
-			if command.charge <= c.limit && hotCommandSpan(command.data, body.offset, borrowed) {
+			if command.charge <= c.limit && hotCommandSpan(command.data, at, borrowed) {
 				command.entry = c.insertLocked(command.data, command.charge)
 			}
 			command.data = nil
 		}
 		entry := command.entry
-		if entry == nil || !hotCommandSpan(entry.data, body.offset, borrowed) {
+		if entry == nil || !hotCommandSpan(entry.data, at, borrowed) {
 			return
 		}
-		body.hotPayload, body.hotStart = entry, int(body.offset)
+		body.hotPayload, body.hotStart = entry, int(at)
 		entry.bodies++
 		return
 	}

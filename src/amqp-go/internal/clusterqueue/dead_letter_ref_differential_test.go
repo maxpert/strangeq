@@ -340,7 +340,7 @@ func restoreLike(t *testing.T, f *spliceFix) {
 		f.cache = NewHotPayloadCache()
 		m = NewHotPayloadMachine(f.cache)
 	}
-	require.NoError(t, m.RestoreRefs(state, refs, rj.retain))
+	require.NoError(t, m.RestoreRefs(state, refs, rj.spanHolds()))
 	require.Equal(t, f.m.state.splicedBytes, m.state.splicedBytes, "restore rebuilds splicedBytes")
 	again, _ := capture(t, &m)
 	require.Equal(t, state, again, "the v3 snapshot round-trips byte for byte")
@@ -617,9 +617,9 @@ func TestDeadLetterRefMoveRepresentationIndependent(t *testing.T) {
 				moved := f.ready(spliceDLQ2)[0]
 				require.EqualValues(t, len(prefix2)+max(0, firstPrefix-c.skip), moved.Spliced)
 				if kind == "span" {
-					require.Len(t, f.m.state.spanLeases, 1)
-					for _, l := range f.m.state.spanLeases {
-						require.Equal(t, 1, l.refs, "one live message: the second move gave back the first generation's share")
+					require.Len(t, journalHolds(f.m), 1)
+					for _, holds := range journalHolds(f.m) {
+						require.Equal(t, 1, holds, "one live message: the second move gave back the first generation's share")
 					}
 				}
 				restoreLike(t, f)

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -583,16 +584,16 @@ func TestIO8DictSnapshotRepeatFlag(t *testing.T) {
 		recordFlags(t, state, 5))
 
 	restored := &Machine{}
-	require.NoError(t, restored.RestoreRefs(state, refs, f.j.retain))
+	require.NoError(t, restored.RestoreRefs(state, refs, f.j.spanHolds()))
 	ready := restored.state.Queues[queueName].Ready
 	require.Len(t, ready, 5)
 	require.Same(t, ready[0].cold.head, ready[1].cold.head)
 	require.Same(t, ready[0].cold.head, ready[2].cold.head)
 	require.NotSame(t, ready[0].cold.head, ready[3].cold.head)
 	require.Same(t, ready[3].cold.head, ready[4].cold.head)
-	require.Len(t, restored.state.spanLeases, 1, "the whole batch is one span")
-	for _, lease := range restored.state.spanLeases {
-		require.Equal(t, 2*5, lease.refs, "each message holds a ref for its body and one for its head")
+	require.Len(t, journalHolds(restored), 1, "the whole batch is one span")
+	for _, holds := range journalHolds(restored) {
+		require.Equal(t, 5+2, holds, "one hold per body and one per live head")
 	}
 	require.EqualValues(t, 5, restored.state.headed)
 	require.Equal(t, envelopes(records), f.claimOn(restored, 32))
@@ -600,10 +601,9 @@ func TestIO8DictSnapshotRepeatFlag(t *testing.T) {
 }
 
 func TestIO8DictSnapshotRepeatNeverStartsAPage(t *testing.T) {
-	lease := &spanLease{key: [2]int64{1, 500}, refs: 2, release: func() {}}
-	head := &journalHead{lease: lease, rel: 10, crc: 5, size: 21}
+	head := &journalHead{start: 1, spanLen: 499, refs: 1, held: true, rel: 10, crc: 5, size: 21}
 	message := messageState{ID: 2, Head: 21, cold: &journalBody{
-		head: head, lease: lease, size: 30, ref: clusterproposal.BodyRef{SpanStart: 1, SpanEnd: 500, Offset: 40, Size: 9, CRC: 7},
+		head: head, held: true, size: 30, ref: clusterproposal.BodyRef{SpanStart: 1, SpanEnd: 500, Offset: 40, Size: 9, CRC: 7},
 	}}
 	t.Run("encoder", func(t *testing.T) {
 		mid := refEncoder{prevHead: head, page: make([]byte, 10), prevID: 1}
@@ -626,7 +626,7 @@ func TestIO8DictSnapshotRepeatNeverStartsAPage(t *testing.T) {
 		pages = binary.LittleEndian.AppendUint32(pages, crc32.Checksum(page, journalBodyChecksum))
 		pages = append(pages, page...)
 		j := &fakeJournal{data: make([]byte, 600)}
-		d := &refDecoder{pages: pages, retain: j.retain, state: &machineState{},
+		d := &refDecoder{pages: pages, state: &machineState{holds: j.spanHolds()},
 			refs: []clusterproposal.BodyRef{{SpanStart: 0, SpanEnd: 500, Offset: 40, Size: 9, CRC: 7}}}
 		_, _, err := d.message(0, false, 0)
 		require.ErrorIs(t, err, errInvalidRefSnapshot)
@@ -740,7 +740,7 @@ func TestIO8DictCRCCoversHeadAndBody(t *testing.T) {
 			// spanSource reads from its own copy of the wire, so damage that copy too.
 			state, refs := capture(t, f.m)
 			restored := &Machine{}
-			require.NoError(t, restored.RestoreRefs(state, refs, f.j.retain))
+			require.NoError(t, restored.RestoreRefs(state, refs, f.j.spanHolds()))
 			inline, encode, err := restored.ApplyJournaledReply(f.cmd(QueueCommand{Kind: ClaimBatch, ClaimLimit: 3, ClaimBytes: MaxClaimBatchBytes}), true, nil)
 			require.NoError(t, err)
 			require.Nil(t, inline)
@@ -805,7 +805,7 @@ func TestIO8DictColdReadCount(t *testing.T) {
 		state, refs := capture(t, f.m)
 		counting := &countingJournal{fakeJournal: f.j}
 		restored := &Machine{}
-		require.NoError(t, restored.RestoreRefs(state, refs, counting.retain))
+		require.NoError(t, restored.RestoreRefs(state, refs, holdsFrom(counting.retain)))
 		counting.reads.Store(0)
 		require.Equal(t, envelopes(records), f.claimOn(restored, 32))
 		require.EqualValues(t, 33, counting.reads.Load(), "one header read plus 32 bodies, not 64")
@@ -965,12 +965,16 @@ func TestIO8DictRestoreHeadAndBodyInDifferentSpans(t *testing.T) {
 	split, refs := resplit(f.j, refs)
 
 	restored := &Machine{}
-	require.NoError(t, restored.RestoreRefs(state, refs, split.retain))
+	require.NoError(t, restored.RestoreRefs(state, refs, split.spanHolds()))
 	require.Greater(t, restored.HeadLeaseSplits(), 0, "every head sits in a span of its own")
-	require.Len(t, restored.state.spanLeases, 7+2, "one span per ref")
+	require.Len(t, journalHolds(restored), 7+2, "one span per ref")
 	ready := restored.state.Queues[queueName].Ready
-	require.Equal(t, 4, ready[0].cold.head.lease.refs, "four messages share the first head and its lease")
-	require.Equal(t, 3, ready[4].cold.head.lease.refs)
+	require.EqualValues(t, 4, ready[0].cold.head.refs, "four messages share the first head")
+	require.EqualValues(t, 3, ready[4].cold.head.refs)
+	for _, head := range []*journalHead{ready[0].cold.head, ready[4].cold.head} {
+		ref := head.ref()
+		require.Equal(t, 1, journalHolds(restored)[[2]int64{ref.SpanStart, ref.SpanEnd}], "a live head holds its own span once")
+	}
 
 	response := f.claimResponse(restored, 32)
 	var got [][]byte
@@ -981,25 +985,26 @@ func TestIO8DictRestoreHeadAndBodyInDifferentSpans(t *testing.T) {
 	for _, d := range response.Deliveries {
 		f.settle(restored, AckMessage, d.Attempt)
 	}
-	require.Empty(t, restored.state.spanLeases, "every head and body lease is gone after the acks")
+	require.Empty(t, journalHolds(restored), "every head and body lease is gone after the acks")
 	require.Zero(t, split.live())
 }
 
 func TestIO8DictHeadLeaseReleased(t *testing.T) {
 	header := dictHeader("lease", 90)
 	records := dictRecords(header, 3, 90, 1)
-	leaseOf := func(m *Machine) *spanLease { return m.state.Queues[queueName].Ready[0].cold.head.lease }
+	headOf := func(m *Machine) *journalHead { return m.state.Queues[queueName].Ready[0].cold.head }
 
 	for _, kind := range []QueueCommandKind{AckMessage, DropMessage} {
 		t.Run(fmt.Sprint("settle ", kind), func(t *testing.T) {
 			f := newDictFix(t, true)
 			f.publish(records)
-			require.Equal(t, 1, f.j.live())
-			require.Equal(t, 6, leaseOf(f.m).refs, "a body and a head ref per message")
+			require.Equal(t, 4, f.j.live(), "a hold per body and one for the live head")
+			require.EqualValues(t, 3, headOf(f.m).refs, "the three messages share the head")
+			require.Equal(t, map[[2]int64]int{{headOf(f.m).start, headOf(f.m).end()}: 3 + 1}, journalHolds(f.m))
 			for _, d := range f.claimResponse(f.m, 3).Deliveries {
 				f.settle(f.m, kind, d.Attempt)
 			}
-			require.Empty(t, f.m.state.spanLeases)
+			require.Empty(t, journalHolds(f.m))
 			require.Zero(t, f.j.live())
 		})
 	}
@@ -1007,7 +1012,7 @@ func TestIO8DictHeadLeaseReleased(t *testing.T) {
 		f := newDictFix(t, true)
 		f.publish(records)
 		require.NoError(t, apply(t, f.m, QueueCommand{Kind: DeleteQueue, Queue: queueName, Incarnation: f.inc}).Err())
-		require.Empty(t, f.m.state.spanLeases)
+		require.Empty(t, journalHolds(f.m))
 		require.Zero(t, f.j.live())
 	})
 	t.Run("dead-letter ref move", func(t *testing.T) {
@@ -1020,18 +1025,21 @@ func TestIO8DictHeadLeaseReleased(t *testing.T) {
 		for _, id := range ids {
 			f.plan(id, spliceDLQ)
 		}
-		require.Len(t, f.m.state.spanLeases, 1)
-		lease := f.m.state.DeadLetters[ids[0]].Message.cold.head.lease
-		require.Equal(t, 8, lease.refs)
+		require.Len(t, journalHolds(f.m), 1)
+		head := f.m.state.DeadLetters[ids[0]].Message.cold.head
+		span := [2]int64{head.start, head.end()}
+		require.Equal(t, 4+1, journalHolds(f.m)[span], "four bodies and one live head")
+		require.EqualValues(t, 4, head.refs)
 		prefix := refPrefix(clusterpayload.RawEnvelope, 40, 120, 3)
 		for _, id := range ids[:3] {
 			require.NoError(t, f.moveRefs(spliceDLQ, DeadLetterRefRecord{Move: id, Skip: 21, Prefix: prefix}).Err())
 		}
-		require.Equal(t, 3+2, lease.refs, "three moved bodies hold the body lease only; the pending source keeps its two")
+		require.Equal(t, 3+2, journalHolds(f.m)[span], "three moved bodies hold their span only; the pending source keeps its body and head")
+		require.EqualValues(t, 1, head.refs)
 		f.purge(spliceDLQ)
-		require.Equal(t, 2, lease.refs)
+		require.Equal(t, 2, journalHolds(f.m)[span])
 		f.m.ReleaseJournalSources()
-		require.Empty(t, f.m.state.spanLeases)
+		require.Zero(t, f.j.live(), "the journal gets every hold back")
 		require.Zero(t, f.j.live())
 	})
 	t.Run("restored repeat run", func(t *testing.T) {
@@ -1040,19 +1048,22 @@ func TestIO8DictHeadLeaseReleased(t *testing.T) {
 		state, refs := capture(t, f.m)
 		split, refs := resplit(f.j, refs)
 		restored := &Machine{}
-		require.NoError(t, restored.RestoreRefs(state, refs, split.retain))
+		require.NoError(t, restored.RestoreRefs(state, refs, split.spanHolds()))
 		head := restored.state.Queues[queueName].Ready[0].cold.head
-		require.Equal(t, 3, head.lease.refs, "the repeat path takes a ref for each of the 3 messages")
+		require.EqualValues(t, 3, head.refs, "the repeat path takes a ref for each of the 3 messages")
+		span := [2]int64{head.start, head.end()}
+		require.Equal(t, 1, journalHolds(restored)[span], "the live head holds its own span once")
 		deliveries := f.claimResponse(restored, 3).Deliveries
 		f.settle(restored, AckMessage, deliveries[0].Attempt)
 		f.settle(restored, AckMessage, deliveries[1].Attempt)
-		require.Equal(t, 1, head.lease.refs)
+		require.EqualValues(t, 1, head.refs)
+		require.Equal(t, 1, journalHolds(restored)[span])
 		third := restored.state.Queues[queueName].Sessions[1].Flights[deliveries[2].Attempt]
 		got, err := deliveredBytes(third)
 		require.NoError(t, err, "the span is still retained for the third message")
 		require.Equal(t, concat(header, records[2].Body), got)
 		f.settle(restored, AckMessage, deliveries[2].Attempt)
-		require.Empty(t, restored.state.spanLeases)
+		require.Empty(t, journalHolds(restored))
 		require.Zero(t, split.live())
 	})
 }
@@ -1062,7 +1073,7 @@ type nullSource struct{ start, end int64 }
 
 func (s nullSource) ReadAt(p []byte, _ int64) (int, error) { return len(p), nil }
 func (s nullSource) JournalSpan() (int64, int64, int64)    { return s.start, s.end, s.start }
-func (s nullSource) Retain() (io.ReaderAt, func(), error)  { return s, func() {}, nil }
+func (s nullSource) SpanHolds() clusterproposal.SpanHolds  { return nopSpanHolds{} }
 func (s nullSource) ColdJournalSource() io.ReaderAt        { return s }
 
 func heapInUse() uint64 {
@@ -1120,12 +1131,33 @@ func TestIO8DictStructSizes(t *testing.T) {
 	require.LessOrEqual(t, unsafe.Sizeof(QueueCommand{}), uintptr(256))
 }
 
+// TestIO8DictHeadCountersAreBounded pins the bounds that keep journalHead at 48 bytes: a span longer
+// than a uint32 never becomes a head, and a restored head never shares more records than a batch has.
+func TestIO8DictHeadCountersAreBounded(t *testing.T) {
+	ref := clusterproposal.BodyRef{SpanStart: 1 << 40, SpanEnd: 1<<40 + math.MaxUint32, Offset: 7, Size: 9, CRC: 3}
+	head, err := newJournalHead(nil, 5, ref, 9, true)
+	require.NoError(t, err)
+	require.Equal(t, ref, clusterproposal.BodyRef{SpanStart: head.start, SpanEnd: head.end(), Offset: head.rel, Size: uint32(head.size), CRC: head.crc})
+	ref.SpanEnd++
+	_, err = newJournalHead(nil, 5, ref, 9, true)
+	require.Error(t, err, "a span past a uint32 is refused, not truncated")
+
+	var d refDecoder
+	prev := &journalHead{size: 9, refs: MaxPublishBatchMessages - 1}
+	_, err = d.head(true, prev, 1)
+	require.NoError(t, err)
+	require.EqualValues(t, MaxPublishBatchMessages, prev.refs)
+	_, err = d.head(true, prev, 1)
+	require.ErrorIs(t, err, errInvalidRefSnapshot, "no batch has more records to share one head")
+	require.EqualValues(t, MaxPublishBatchMessages, prev.refs)
+}
+
 // coldBenchUnranged is a coldBenchSource with no node-wide range reader, so every range is its own pread.
 type coldBenchUnranged struct{ s *coldBenchSource }
 
 func (u coldBenchUnranged) ReadAt(p []byte, x int64) (int, error) { return u.s.ReadAt(p, x) }
 func (u coldBenchUnranged) JournalSpan() (int64, int64, int64)    { return u.s.JournalSpan() }
-func (u coldBenchUnranged) Retain() (io.ReaderAt, func(), error)  { return u.s.Retain() }
+func (u coldBenchUnranged) SpanHolds() clusterproposal.SpanHolds  { return u.s.SpanHolds() }
 
 // BenchmarkIO8DictColdClaim32 is the cost of a headed cold claim against the same envelopes stored
 // whole: one batch of 32 envelopes of 1 KiB body and a 21 byte header, published, claimed with every
@@ -1233,12 +1265,13 @@ type failSecondRetain struct {
 	calls *int
 }
 
-func (s failSecondRetain) Retain() (io.ReaderAt, func(), error) {
-	*s.calls++
-	if *s.calls == 2 {
-		return nil, nil, fmt.Errorf("injected retain failure")
-	}
-	return s.ReaderAt, func() {}, nil
+func (s failSecondRetain) SpanHolds() clusterproposal.SpanHolds {
+	return failHolds(func() error {
+		if *s.calls++; *s.calls == 2 {
+			return fmt.Errorf("injected retain failure")
+		}
+		return nil
+	})
 }
 
 func TestIO8DictHeadLeaseSources(t *testing.T) {
@@ -1257,26 +1290,29 @@ func TestIO8DictHeadLeaseSources(t *testing.T) {
 		return origin.build(1, rest[publishBatchLengthBytes:publishBatchLengthBytes+size], &dict, 0)
 	}
 	reader := bytes.NewReader(wire)
-	t.Run("no state: the head gets an unmapped lease", func(t *testing.T) {
-		m, err := build(&hotPayloadSource{Reader: reader}, nil)
+	t.Run("span holds: the head holds the command span apart from its body", func(t *testing.T) {
+		m, err := build(&hotPayloadSource{Reader: reader}, &machineState{})
 		require.NoError(t, err)
-		require.Zero(t, m.cold.head.lease.owner)
-		require.Equal(t, [2]int64{0, int64(len(wire))}, m.cold.head.lease.key)
-		require.NotSame(t, m.cold.lease, m.cold.head.lease)
+		require.True(t, m.cold.head.held)
+		require.True(t, m.cold.held)
+		require.Equal(t, [2]int64{0, int64(len(wire))}, [2]int64{m.cold.head.start, m.cold.head.end()})
 	})
-	t.Run("no retain: the head still has a lease to release", func(t *testing.T) {
-		m, err := build(spanOnly{reader}, &machineState{})
+	t.Run("no span holds: the head is still released", func(t *testing.T) {
+		state := &machineState{}
+		m, err := build(spanOnly{reader}, state)
 		require.NoError(t, err)
-		require.Nil(t, m.cold.lease)
-		require.NotNil(t, m.cold.head.lease)
-		m.releaseJournalSource()
+		require.False(t, m.cold.held)
+		require.False(t, m.cold.head.held)
+		require.NotNil(t, m.cold.head)
+		state.releaseJournalSource(m)
+		require.Empty(t, state.pending, "an unheld body and head queue no release")
 		got, err := deliveredBytes(m)
 		require.NoError(t, err)
 		require.Equal(t, concat(header, records[0].Body), got)
 	})
 	t.Run("a failing retain is an error", func(t *testing.T) {
 		calls := 0
-		_, err := build(failSecondRetain{spanOnly{reader}, &calls}, nil)
+		_, err := build(failSecondRetain{spanOnly{reader}, &calls}, &machineState{})
 		require.ErrorContains(t, err, "injected retain failure")
 	})
 	t.Run("a span too small for the header is an error", func(t *testing.T) {
@@ -1306,7 +1342,7 @@ func TestIO8DictPublishHonoursCapacity(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, errorsToCode[ErrCapacity], mustDecode(t, reply).Code)
 	require.Empty(t, f.m.state.Queues[queueName].Ready)
-	require.Empty(t, f.m.state.spanLeases, "a refused batch holds no lease")
+	require.Empty(t, journalHolds(f.m), "a refused batch holds no lease")
 	require.Zero(t, f.m.state.headed)
 }
 
@@ -1318,7 +1354,7 @@ func headDecode(t *testing.T, rec []byte, refs []clusterproposal.BodyRef) error 
 	pages = binary.LittleEndian.AppendUint32(pages, crc32.Checksum(page, journalBodyChecksum))
 	pages = append(pages, page...)
 	j := &fakeJournal{data: make([]byte, 1000)}
-	d := &refDecoder{pages: pages, retain: j.retain, state: &machineState{}, refs: refs}
+	d := &refDecoder{pages: pages, state: &machineState{holds: j.spanHolds()}, refs: refs}
 	_, _, err := d.message(0, false, 0)
 	return err
 }

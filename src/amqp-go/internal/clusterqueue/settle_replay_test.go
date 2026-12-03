@@ -75,7 +75,7 @@ func TestSessionReplayOfARejectStagesOneDeadLetter(t *testing.T) {
 				t.Helper()
 				state, refs := capture(t, m)
 				restored := &Machine{}
-				require.NoError(t, restored.RestoreRefs(state, refs, (&fakeJournal{}).retain))
+				require.NoError(t, restored.RestoreRefs(state, refs, (&fakeJournal{}).spanHolds()))
 				return restored
 			}
 

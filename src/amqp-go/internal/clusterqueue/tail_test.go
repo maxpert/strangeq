@@ -1,6 +1,8 @@
 package clusterqueue
 
 import (
+	"bytes"
+	"fmt"
 	"io"
 	"math/rand/v2"
 	"runtime"
@@ -227,6 +229,8 @@ func TestReadyTailMatchesSliceReference(t *testing.T) {
 				}
 			}
 			prevTail = q.tail.n
+			f.node.requireSound(t, fmt.Sprintf("step %d", step))
+			require.Equal(t, journalHolds(f.m), f.node.heldSpans(), "I2: journal holds per span == bodies + live heads (step %d)", step)
 		}
 		require.True(t, sawTail, "the stream never reached the tail")
 		require.Positive(t, restores, "the stream never restored")
@@ -289,10 +293,86 @@ func TestReadyTailMatchesSliceReference(t *testing.T) {
 		require.Equal(t, expiries(tq), expiries(q), "expiries after the discard")
 		f.mustRun(f.cmd(QueueCommand{Kind: PurgeQueue}))
 		require.Zero(t, f.m.state.coldBytes)
-		require.Empty(t, f.m.state.spanLeases, "every span lease is released once the queue is empty")
+		require.Empty(t, journalHolds(f.m), "every span lease is released once the queue is empty")
+		f.node.requireSound(t, "after the purge")
+		require.Zero(t, f.node.holds(), "I2: the journal holds nothing once the queue is empty")
 	}
 	t.Logf("%d steps refilled the head", refillChecks)
 	require.Positive(t, refillChecks, "no step refilled the head")
+}
+
+// TestRestoreRefsFailureReleasesItsHolds is change 5: a RestoreRefs whose Nth retain fails
+// leaves the journal holding exactly what it held before, whichever ref fails.
+func TestRestoreRefsFailureReleasesItsHolds(t *testing.T) {
+	f := newColdFix(t)
+	body := bytes.Repeat([]byte{'r'}, 600)
+	for range 6 {
+		f.publishOne(body, 3)
+	}
+	f.publishBatch([][]byte{body, body, body}, 5)
+	state, refs, err := f.m.CaptureRefSnapshot()()
+	require.NoError(t, err)
+	before := f.node.heldSpans()
+	require.Equal(t, journalHolds(f.m), before, "I2 before the restore")
+	for fail := 1; fail <= 3; fail++ {
+		f.node.mu.Lock()
+		f.node.failRetainAt = f.node.retains + fail
+		f.node.mu.Unlock()
+		restored := &Machine{}
+		require.Error(t, restored.RestoreRefs(state, refs, f.node.spanHolds()), "retain %d fails", fail)
+		require.Equal(t, before, f.node.heldSpans(), "change 5: failed RestoreRefs releases what it took (retain %d fails)", fail)
+		f.node.requireSound(t, fmt.Sprintf("failed restore %d", fail))
+	}
+}
+
+// journalHolds is the journal holds m owns on each span: one per held cold body and one per live
+// dictionary head (invariant I2).
+func journalHolds(m *Machine) map[[2]int64]int {
+	holds := map[[2]int64]int{}
+	heads := map[*journalHead]bool{}
+	count := func(message messageState) {
+		cold := message.cold
+		if cold == nil {
+			return
+		}
+		if bodyHeld(cold) {
+			holds[[2]int64{cold.ref.SpanStart, cold.ref.SpanEnd}]++
+		}
+		if cold.head != nil && !heads[cold.head] {
+			heads[cold.head] = true
+			ref := cold.head.ref()
+			holds[[2]int64{ref.SpanStart, ref.SpanEnd}]++
+		}
+	}
+	for _, entry := range m.state.DeadLetters {
+		count(entry.Message)
+	}
+	for _, queue := range m.state.Queues {
+		for _, message := range queue.Ready {
+			count(message)
+		}
+		_ = queue.tail.each(func(message messageState) error {
+			count(message)
+			return nil
+		})
+		for _, session := range queue.Sessions {
+			for _, message := range session.Flights {
+				count(message)
+			}
+		}
+	}
+	return holds
+}
+
+// bodyHeld reports whether a cold body owns a journal hold of its own.
+func bodyHeld(cold *journalBody) bool { return cold.held }
+
+// journalHoldCount is the journal holds m owns over every span.
+func journalHoldCount(m *Machine) (n int) {
+	for _, holds := range journalHolds(m) {
+		n += holds
+	}
+	return n
 }
 
 // restoreTailFix snapshots the fixture's journaled machine and restores it into a new one that
@@ -302,9 +382,7 @@ func restoreTailFix(t *testing.T, f *coldFix) *Machine {
 	state, refs, err := f.m.CaptureRefSnapshot()()
 	require.NoError(t, err)
 	restored := &Machine{}
-	require.NoError(t, restored.RestoreRefs(state, refs, func(start, end int64) (io.ReaderAt, func(), error) {
-		return &rangeSpanSource{node: f.node, start: start, end: end}, func() {}, nil
-	}))
+	require.NoError(t, restored.RestoreRefs(state, refs, f.node.spanHolds()))
 	restored.state.inlineBytes = maxInlineBodyBytes
 	f.m.ReleaseJournalSources()
 	return restored
@@ -315,15 +393,32 @@ type virtualSpanSource struct{ start, end int64 }
 
 func (s *virtualSpanSource) ReadAt(p []byte, x int64) (int, error) { return 0, io.EOF }
 func (s *virtualSpanSource) JournalSpan() (int64, int64, int64)    { return s.start, s.end, s.start }
-func (s *virtualSpanSource) Retain() (io.ReaderAt, func(), error)  { return s, func() {}, nil }
+func (s *virtualSpanSource) SpanHolds() clusterproposal.SpanHolds  { return nopSpanHolds{} }
 
-// TestReadyBacklogBytesPerMessage is the S2 memory gate: a deep ready backlog published 64
-// messages per journal span costs at most 24 heap bytes per message, with and without a message TTL.
+// virtualRangeSource is a virtualSpanSource on a node whose one range reader every command
+// shares, the shape of a journal command source: what a retained body keeps is the node's reader.
+type virtualRangeSource struct {
+	virtualSpanSource
+	node *virtualSpanSource
+}
+
+func (s *virtualRangeSource) SpanHolds() clusterproposal.SpanHolds { return nopSpanHolds{} }
+func (s *virtualRangeSource) JournalRangeReader() io.ReaderAt      { return s.node }
+
+// TestReadyBacklogBytesPerMessage is the memory gate of a deep ready backlog: published 64
+// messages per journal span it costs at most 24 heap bytes per message, with and without a message
+// TTL, and published one message per span, the shape of a publisher at a moderate rate, at most 100.
+// The one-per-span gate is a ratchet (90.1 B today plus about 10%) that a regression still trips;
+// onePerSpanStepSixTarget is where the step-6 work must bring it down to.
 func TestReadyBacklogBytesPerMessage(t *testing.T) {
+	const onePerSpanStepSixTarget = 32
 	// lead-none: each batch's first record has no expiry and the rest share one, so the expiring
 	// records must not keep their expiry in the map just because the batch started without one.
-	for _, mode := range []string{"none", "queue-ttl", "lead-none"} {
-		const perSpan, gate = 64, 24
+	for _, row := range []struct {
+		mode          string
+		perSpan, gate int
+	}{{"none", 64, 24}, {"queue-ttl", 64, 24}, {"lead-none", 64, 24}, {"one-per-span", 1, 100}} {
+		mode, perSpan, gate := row.mode, row.perSpan, row.gate
 		m := &Machine{}
 		spec := QueueSpec{}
 		if mode == "queue-ttl" {
@@ -340,11 +435,19 @@ func TestReadyBacklogBytesPerMessage(t *testing.T) {
 			}
 		}
 		wire, err := EncodePublishBatchRecords(queueName, declared.Queue.Incarnation, records)
+		if perSpan == 1 {
+			wire, err = EncodePublishCommand(queueName, declared.Queue.Incarnation, records[0])
+		}
 		require.NoError(t, err)
 		var at int64
+		node := &virtualSpanSource{}
 		publish := func(spans int) {
 			for range spans {
-				_, err := m.ApplyJournaled(wire, false, &virtualSpanSource{start: at, end: at + int64(len(wire))})
+				var source io.ReaderAt = &virtualSpanSource{start: at, end: at + int64(len(wire))}
+				if perSpan == 1 {
+					source = &virtualRangeSource{virtualSpanSource: virtualSpanSource{start: at, end: at + int64(len(wire))}, node: node}
+				}
+				_, err := m.ApplyJournaled(wire, false, source)
 				require.NoError(t, err)
 				at += int64(len(wire))
 			}
@@ -371,18 +474,17 @@ func TestReadyBacklogBytesPerMessage(t *testing.T) {
 		}
 		t.Logf("%s: %.1f heap bytes per ready message at %d per span (expirations map entries %d, tail records %d)",
 			mode, perMessage, perSpan, len(q.expirations), q.tail.n)
-		require.LessOrEqual(t, perMessage, float64(gate), mode)
+		require.LessOrEqual(t, perMessage, float64(gate), "%s (one-per-span step-6 target %d)", mode, onePerSpanStepSixTarget)
 	}
 }
 
-// TestReadyTailRecordsKeepTheirIDs pushes packed records of one lease whose IDs skip, and general
+// TestReadyTailRecordsKeepTheirIDs pushes packed records of one span whose IDs skip, and general
 // records between them, and checks each record reads back with its own ID and fields.
 func TestReadyTailRecordsKeepTheirIDs(t *testing.T) {
-	lease := &spanLease{refs: 4, key: [2]int64{100, 200}}
 	src := &virtualSpanSource{start: 100, end: 200}
 	cold := func(off uint32) *journalBody {
 		return &journalBody{journalBodyOrigin: journalBodyOrigin{source: src, offset: int64(off)}, size: 4, checksum: off,
-			ref: clusterproposal.BodyRef{SpanStart: 100, SpanEnd: 200, Offset: off, Size: 4, CRC: off}, lease: lease}
+			ref: clusterproposal.BodyRef{SpanStart: 100, SpanEnd: 200, Offset: off, Size: 4, CRC: off}, held: true}
 	}
 	var tail readyTail
 	tail.pushCold(10, cold(0), 0, 0, 0, false)
@@ -417,7 +519,7 @@ func TestReadyTailRecordsKeepTheirIDs(t *testing.T) {
 // TestPackableRefusesWhatARecordCannotHold checks each field that keeps a message general.
 func TestPackableRefusesWhatARecordCannotHold(t *testing.T) {
 	plain := func() messageState {
-		return messageState{ID: 1, cold: &journalBody{lease: &spanLease{refs: 1}}}
+		return messageState{ID: 1, cold: &journalBody{held: true}}
 	}
 	require.True(t, plain().packable())
 	for name, mutate := range map[string]func(*messageState){
@@ -460,11 +562,10 @@ func TestReadyTailKeepsAssignmentDigestsInTheHead(t *testing.T) {
 
 // TestReadyTailSharesAHeadAcrossRecords checks that records with one dictionary head store it once.
 func TestReadyTailSharesAHeadAcrossRecords(t *testing.T) {
-	lease := &spanLease{refs: 2, key: [2]int64{0, 64}}
-	head := &journalHead{lease: lease, size: 3}
+	head := &journalHead{spanLen: 64, refs: 2, held: true, size: 3}
 	var tail readyTail
 	for id := range MessageID(2) {
-		tail.pushCold(id+1, &journalBody{size: 7, ref: clusterproposal.BodyRef{SpanEnd: 64, Size: 4}, lease: lease, head: head}, 0, 0, 0, false)
+		tail.pushCold(id+1, &journalBody{size: 7, ref: clusterproposal.BodyRef{SpanEnd: 64, Size: 4}, held: true, head: head}, 0, 0, 0, false)
 	}
 	require.Len(t, tail.chunks[0].heads, 1)
 	require.NoError(t, tail.each(func(m messageState) error {
@@ -584,13 +685,13 @@ func TestTailStandaloneRestartAfterRestoreSplit(t *testing.T) {
 	// A checkpoint taken right after the restart.
 	state, refs, err := p.b.CaptureRefSnapshot()()
 	require.NoError(t, err)
-	errRestore := (&Machine{}).RestoreRefs(state, refs, p.retain)
+	errRestore := (&Machine{}).RestoreRefs(state, refs, p.node.spanHolds())
 	t.Logf("checkpoint taken between the two commands: restore err=%v", errRestore)
 	require.NoError(t, errDiscard)
 	require.NoError(t, errDescribe, "a read-only describe after a standalone restart must not be a storage error")
 	require.NoError(t, errRestore, "a checkpoint taken after the restart must restore")
 	restored := &Machine{}
-	require.NoError(t, restored.RestoreRefs(state, refs, p.retain))
+	require.NoError(t, restored.RestoreRefs(state, refs, p.node.spanHolds()))
 	restored.state.inlineBytes = maxInlineBodyBytes
 	require.Equal(t, revDump(t, p.b, "restarted"), revDump(t, restored, "checkpoint"))
 }
@@ -633,9 +734,9 @@ func TestReadyTailRestoreKeepsTailOnlyExpiries(t *testing.T) {
 	state, refs, err := m.CaptureRefSnapshot()()
 	require.NoError(t, err)
 	restored := &Machine{}
-	require.NoError(t, restored.RestoreRefs(state, refs, func(start, end int64) (io.ReaderAt, func(), error) {
+	require.NoError(t, restored.RestoreRefs(state, refs, holdsFrom(func(start, end int64) (io.ReaderAt, func(), error) {
 		return &virtualSpanSource{start: start, end: end}, func() {}, nil
-	}))
+	})))
 	require.Equal(t, expiries(q), expiries(restored.state.Queues[queueName]))
 }
 

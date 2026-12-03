@@ -53,7 +53,7 @@ func TestRefSnapshotDedupRoundTrip(t *testing.T) {
 
 	jj := &fakeJournal{data: j.data}
 	restored := &Machine{}
-	require.NoError(t, restored.RestoreRefs(state, refs, jj.retain))
+	require.NoError(t, restored.RestoreRefs(state, refs, jj.spanHolds()))
 	require.Empty(t, restored.state.Enqueuers, "the header slice moves into the map")
 	require.Equal(t, m.state.enqueuers, restored.state.enqueuers)
 	require.Equal(t, m.state.DedupTick, restored.state.DedupTick)
@@ -130,7 +130,7 @@ func TestRefSnapshotRejectsBadDedup(t *testing.T) {
 		target := goldenMachine(t, nil)
 		before, _ := capture(t, target)
 		jj := &fakeJournal{data: j.data}
-		err := target.RestoreRefs(blob, refs, jj.retain)
+		err := target.RestoreRefs(blob, refs, jj.spanHolds())
 		if err != nil {
 			require.Zero(t, jj.live(), "a failed restore holds no lease")
 			after, _ := capture(t, target)
@@ -204,7 +204,7 @@ func TestRefSnapshotBoundsDedupLists(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			blob := forgeRefHeader(t, state, func(h *refSnapshotHeader) { mutate(&h.State) })
-			require.ErrorIs(t, (&Machine{}).RestoreRefs(blob, refs, (&fakeJournal{data: j.data}).retain), errInvalidRefSnapshot)
+			require.ErrorIs(t, (&Machine{}).RestoreRefs(blob, refs, (&fakeJournal{data: j.data}).spanHolds()), errInvalidRefSnapshot)
 		})
 	}
 }

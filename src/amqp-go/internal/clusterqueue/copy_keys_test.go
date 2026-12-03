@@ -248,7 +248,7 @@ func TestLendAfterCopyQueuesRelease(t *testing.T) {
 	require.EqualValues(t, 1, custodian.update(DeadLetterUpdate{ID: release.DeadLetter, Release: release.Queue}),
 		"the release the worker sends")
 	require.Equal(t, 1, custodian.j.released, "the body is freed")
-	require.Empty(t, custodian.m.state.spanLeases)
+	require.Empty(t, journalHolds(custodian.m))
 	require.Empty(t, custodian.m.state.DeadLetters)
 	custodian.requireNoLeak()
 

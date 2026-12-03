@@ -5,10 +5,11 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"github.com/maxpert/amqp-go/internal/clusterproposal"
 	"hash/crc32"
 	"io"
 	"math"
+
+	"github.com/maxpert/amqp-go/internal/clusterproposal"
 )
 
 const minJournalBodyBytes = clusterproposal.MinBodyChecksumBytes
@@ -36,7 +37,7 @@ type journalBody struct {
 	size             int
 	checksum         uint32
 	ref              clusterproposal.BodyRef
-	lease            *spanLease
+	held             bool // the body owns one journal hold on its ref's span
 	assignmentDigest *[sha256.Size]byte
 	// splice is nil unless a dead-letter move replaced this body's envelope header.
 	splice *journalSplice
@@ -84,7 +85,7 @@ func (origin journalBodyOrigin) build(id MessageID, body []byte, dict *batchDict
 	if len(body) >= minJournalBodyBytes {
 		// Retain only after checksum provenance and source ownership exist.
 		// Certified commands share one charged backing; other callers get a copy.
-		origin.hotPayloads.admit(cold, body, origin.hotCommand)
+		origin.hotPayloads.admit(cold, origin.offset, body, origin.hotCommand)
 	} else if origin.state != nil && origin.state.inlineBytes+uint64(cold.size) <= maxInlineBodyBytes {
 		// A cache only. The cold body stays authoritative and nothing replicated reads this copy.
 		message.Body, message.inline = joinEnvelope(header, body), true
@@ -99,9 +100,7 @@ func (origin journalBodyOrigin) compactable(body []byte) bool {
 	if origin.source == nil || len(body) == 0 {
 		return false
 	}
-	if _, ok := origin.source.(interface {
-		Retain() (io.ReaderAt, func(), error)
-	}); !ok {
+	if _, ok := origin.source.(spanHoldsSource); !ok {
 		return false
 	}
 	_, assignment := origin.source.(assignmentJournalEntry)
@@ -127,6 +126,12 @@ func (origin journalBodyOrigin) coldBody(cold *journalBody, body, header []byte,
 	if source, ok := origin.source.(interface{ ColdJournalSource() io.ReaderAt }); ok {
 		coldOrigin.source = source.ColdJournalSource()
 	}
+	// shift moves a command offset to where the cold body reads it.
+	var shift int64
+	if origin.state != nil {
+		coldOrigin.source, shift = origin.state.coldReader(coldOrigin.source)
+		coldOrigin.offset += shift
+	}
 	var checksum uint32
 	var reused bool
 	if source, ok := origin.source.(interface {
@@ -144,28 +149,11 @@ func (origin journalBodyOrigin) coldBody(cold *journalBody, body, header []byte,
 		checksum:          checksum,
 		ref:               ref,
 	}
-	if source, ok := origin.source.(interface {
-		Retain() (io.ReaderAt, func(), error)
-	}); ok {
-		if origin.state != nil {
-			lease, err := acquireSpanLease(origin.state, source, ref.SpanStart, ref.SpanEnd)
-			if err != nil {
-				return err
-			}
-			cold.lease = lease
-		} else {
-			_, release, err := source.Retain()
-			if err != nil {
-				return err
-			}
-			// Encoders use the immutable reader. Their separate Group pin
-			// lasts through encoding even if an ACK releases this owner. The
-			// lease is unmapped: no other body finds it by span.
-			cold.lease = &spanLease{release: release, refs: 1}
-		}
+	if cold.held, err = origin.state.retainSpan(origin.source, ref.SpanStart, ref.SpanEnd); err != nil {
+		return err
 	}
 	if header != nil {
-		if cold.head, err = dict.acquireHead(origin, coldOrigin.source, span, entry); err != nil {
+		if cold.head, err = dict.acquireHead(origin, coldOrigin.source, shift, span, entry); err != nil {
 			return err
 		}
 	}
@@ -174,6 +162,29 @@ func (origin journalBodyOrigin) coldBody(cold *journalBody, body, header []byte,
 		cold.assignmentDigest = &digest
 	}
 	return nil
+}
+
+// journalRangeReader is a node's range reader, through which cold bodies read the journal at
+// absolute offsets. A machine wraps each reader once, so its bodies hold no per-command source and
+// keep one reader to compare for coalescing.
+type journalRangeReader struct{ io.ReaderAt }
+
+// coldReader returns the reader a cold body of source reads through and the shift from a command
+// offset to its offset there: the node's range reader at the command's journal base when source has
+// one, else source itself. An assignment body keeps its command source, whose offsets its reference
+// names.
+func (s *machineState) coldReader(source io.ReaderAt) (io.ReaderAt, int64) {
+	if _, assignment := source.(assignmentJournalEntry); assignment {
+		return source, 0
+	}
+	reader, base, ok := journalRangeOf(source, 0)
+	if !ok {
+		return source, 0
+	}
+	if s.rangeReader == nil || s.rangeReader.ReaderAt != reader {
+		s.rangeReader = &journalRangeReader{reader}
+	}
+	return s.rangeReader, base
 }
 
 // joinEnvelope returns header followed by body in one new allocation. A nil header is a plain copy of body.
@@ -186,21 +197,52 @@ func joinEnvelope(header, body []byte) []byte {
 }
 
 // journalHead is a dictionary header that lives in the journal. reader and offset say where its bytes
-// are read from; lease only keeps the span readable, and every message that holds the head owns one
-// reference on it. rel is the header's offset inside its span, for snapshots.
+// are read from; [start, start+spanLen) is its span, which a held head keeps readable with one journal
+// hold of its own. refs counts the messages that hold the head. rel is the header's offset inside its
+// span, for snapshots.
+//
+// The head is 48 bytes, one per dictionary entry of a retained batch, so its counters are narrow and
+// each is bounded where the head is built: spanLen by newJournalHead, which refuses a span longer than
+// a uint32 (a live span is one journal entry or body record, both far below that), and refs by
+// MaxPublishBatchMessages, since only the records of one batch share its head (DecodeCommand refuses a
+// longer batch, and refDecoder.head a longer run of repeats).
 type journalHead struct {
-	reader io.ReaderAt
-	offset int64
-	lease  *spanLease
-	rel    uint32
-	crc    uint32
-	size   uint16
+	reader  io.ReaderAt
+	offset  int64
+	start   int64
+	spanLen uint32
+	rel     uint32
+	crc     uint32
+	size    uint16
+	refs    uint8
+	held    bool
+}
+
+// A head's refs never exceed one batch's records: this fails to compile if they would not fit.
+const _ = uint8(MaxPublishBatchMessages)
+
+// newJournalHead builds a head read from reader at offset, whose journal location is ref.
+func newJournalHead(reader io.ReaderAt, offset int64, ref clusterproposal.BodyRef, size uint16, held bool) (*journalHead, error) {
+	spanLen := ref.SpanEnd - ref.SpanStart
+	if spanLen <= 0 || spanLen > math.MaxUint32 {
+		return nil, fmt.Errorf("journal header span [%d,%d) does not fit a head", ref.SpanStart, ref.SpanEnd)
+	}
+	return &journalHead{reader: reader, offset: offset, start: ref.SpanStart, spanLen: uint32(spanLen),
+		rel: ref.Offset, crc: ref.CRC, size: size, refs: 1, held: held}, nil
+}
+
+// end is the end of the head's span.
+func (h *journalHead) end() int64 {
+	return h.start + int64(h.spanLen)
 }
 
 // acquireHead gives one more message a reference on entry's head, creating the head on its first use.
-func (d *batchDict) acquireHead(origin journalBodyOrigin, reader io.ReaderAt, span journalSpanSource, entry int) (*journalHead, error) {
-	if head := d.shared[entry]; head != nil {
-		head.lease.refs++
+// The head reads from reader at its command offset plus shift.
+func (d *batchDict) acquireHead(origin journalBodyOrigin, reader io.ReaderAt, shift int64, span journalSpanSource, entry int) (*journalHead, error) {
+	// A head whose last message already left in this apply (an overflow or expiry evicted it) gave
+	// its hold back: a later record of the batch builds a new head with a hold of its own.
+	if head := d.shared[entry]; head != nil && head.refs != 0 {
+		head.refs++
 		return head, nil
 	}
 	header := d.header(entry)
@@ -209,22 +251,13 @@ func (d *batchDict) acquireHead(origin journalBodyOrigin, reader io.ReaderAt, sp
 	if err != nil {
 		return nil, err
 	}
-	head := &journalHead{reader: reader, offset: origin.offset, rel: ref.Offset, size: uint16(len(header)),
-		crc: crc32.Checksum(header, journalBodyChecksum)}
-	if source, ok := origin.source.(interface {
-		Retain() (io.ReaderAt, func(), error)
-	}); !ok {
-		head.lease = &spanLease{release: func() {}, refs: 1, key: [2]int64{ref.SpanStart, ref.SpanEnd}}
-	} else if origin.state != nil {
-		if head.lease, err = acquireSpanLease(origin.state, source, ref.SpanStart, ref.SpanEnd); err != nil {
-			return nil, err
-		}
-	} else {
-		_, release, err := source.Retain()
-		if err != nil {
-			return nil, err
-		}
-		head.lease = &spanLease{release: release, refs: 1, key: [2]int64{ref.SpanStart, ref.SpanEnd}}
+	ref.CRC = crc32.Checksum(header, journalBodyChecksum)
+	head, err := newJournalHead(reader, origin.offset+shift, ref, uint16(len(header)), false)
+	if err != nil {
+		return nil, err
+	}
+	if head.held, err = origin.state.retainSpan(origin.source, ref.SpanStart, ref.SpanEnd); err != nil {
+		return nil, err
 	}
 	d.shared[entry] = head
 	return head, nil
@@ -232,7 +265,7 @@ func (d *batchDict) acquireHead(origin journalBodyOrigin, reader io.ReaderAt, sp
 
 // ref is the head's journal location, the BodyRef a snapshot carries for it.
 func (h *journalHead) ref() clusterproposal.BodyRef {
-	return clusterproposal.BodyRef{SpanStart: h.lease.key[0], SpanEnd: h.lease.key[1], Offset: h.rel, Size: uint32(h.size), CRC: h.crc}
+	return clusterproposal.BodyRef{SpanStart: h.start, SpanEnd: h.end(), Offset: h.rel, Size: uint32(h.size), CRC: h.crc}
 }
 
 func (h *journalHead) read(dst []byte) error {
@@ -268,37 +301,102 @@ func (origin journalBodyOrigin) bodyRef(source journalSpanSource, size int) (clu
 	return clusterproposal.BodyRef{SpanStart: start, SpanEnd: end, Offset: uint32(offset), Size: uint32(size)}, nil
 }
 
-func (m messageState) releaseJournalSource() {
-	if m.cold != nil {
-		m.cold.hotPayloads.remove(m.cold)
-		if m.cold.lease != nil {
-			m.cold.lease.unref()
+// spanHoldsSource is a command source whose bodies can outlive its borrow by holding their span.
+type spanHoldsSource interface {
+	SpanHolds() clusterproposal.SpanHolds
+}
+
+// retainSpan takes one journal hold on [start, end) when source has span holds, and reports whether
+// it did. The hold is the caller's to give back with releaseSpan.
+func (s *machineState) retainSpan(source io.ReaderAt, start, end int64) (bool, error) {
+	withHolds, ok := source.(spanHoldsSource)
+	if !ok {
+		return false, nil
+	}
+	holds := withHolds.SpanHolds()
+	if holds == nil {
+		return false, nil
+	}
+	if err := holds.RetainSpan(start, end, 1); err != nil {
+		return false, err
+	}
+	s.holds = holds
+	return true, nil
+}
+
+// shareHold takes one more hold on a span the machine already holds, for a body that shares
+// another's bytes. Nothing about the span can refuse it, so a failure is the journal's own: it is
+// kept in holdErr, and the command fails as a storage error, which ends the group.
+func (s *machineState) shareHold(start, end int64) bool {
+	if err := s.holds.RetainSpan(start, end, 1); err != nil {
+		if s.holdErr == nil {
+			s.holdErr = err
 		}
-		if m.cold.head != nil {
-			m.cold.head.lease.unref()
+		return false
+	}
+	return true
+}
+
+// releaseSpan queues one hold on [start, end) for flushHolds to give back.
+func (s *machineState) releaseSpan(start, end int64) {
+	if n := len(s.pending); n != 0 && s.pending[n-1].Start == start && s.pending[n-1].End == end {
+		s.pending[n-1].N++
+		return
+	}
+	s.pending = append(s.pending, clusterproposal.SpanHold{Start: start, End: end, N: 1})
+}
+
+// flushHolds gives back every queued hold in one call and returns the journal failure, if any,
+// that a shared hold met since the last flush.
+func (s *machineState) flushHolds() error {
+	if len(s.pending) != 0 {
+		s.holds.ReleaseSpans(s.pending)
+		s.pending = s.pending[:0]
+	}
+	err := s.holdErr
+	s.holdErr = nil
+	return err
+}
+
+// releaseJournalSource gives back the journal holds of m's cold body and of its head, if m was
+// the head's last message.
+func (s *machineState) releaseJournalSource(m messageState) {
+	cold := m.cold
+	if cold == nil {
+		return
+	}
+	cold.hotPayloads.remove(cold)
+	if cold.held {
+		s.releaseSpan(cold.ref.SpanStart, cold.ref.SpanEnd)
+	}
+	if head := cold.head; head != nil {
+		if head.refs--; head.refs == 0 && head.held {
+			s.releaseSpan(head.start, head.end())
 		}
 	}
 }
 
 // ReleaseJournalSources runs after captured readers have been joined.
 func (m *Machine) ReleaseJournalSources() {
-	for _, entry := range m.state.DeadLetters {
-		entry.Message.releaseJournalSource()
+	s := &m.state
+	for _, entry := range s.DeadLetters {
+		s.releaseJournalSource(entry.Message)
 	}
-	for _, queue := range m.state.Queues {
+	for _, queue := range s.Queues {
 		for _, message := range queue.Ready {
-			message.releaseJournalSource()
+			s.releaseJournalSource(message)
 		}
 		_ = queue.tail.each(func(message messageState) error {
-			message.releaseJournalSource()
+			s.releaseJournalSource(message)
 			return nil
 		})
 		for _, session := range queue.Sessions {
 			for _, message := range session.Flights {
-				message.releaseJournalSource()
+				s.releaseJournalSource(message)
 			}
 		}
 	}
+	_ = s.flushHolds() // No shared hold is taken outside an apply, which flushes its own.
 }
 
 func (b *journalBody) read(dst []byte) error {

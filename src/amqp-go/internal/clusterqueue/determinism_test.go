@@ -64,7 +64,7 @@ func (p *replicaPair) cycle(step int, compareState bool) {
 		fresh := p.fresh()
 		target = &fresh
 	}
-	require.NoError(p.t, target.RestoreRefs(state, refs, p.journal.retain), "cycle at step %d", step)
+	require.NoError(p.t, target.RestoreRefs(state, refs, p.journal.spanHolds()), "cycle at step %d", step)
 	p.cycled = target
 	p.cycles++
 	p.compare(step, compareState)
@@ -198,10 +198,10 @@ func runDeterminism(t *testing.T, p *replicaPair) {
 	p.cycle(500, true)
 	require.NotZero(t, p.cycles)
 	require.NotEmpty(t, p.ref.state.Queues)
-	// Leases never leak across cycles: the cycled replica holds one per distinct live span.
+	// Holds never leak across cycles: every span the cycled replica holds has a live hold.
 	live := 0
-	for _, lease := range p.cycled.state.spanLeases {
-		require.Positive(t, lease.refs)
+	for _, holds := range journalHolds(p.cycled) {
+		require.Positive(t, holds)
 		live++
 	}
 	require.LessOrEqual(t, live, p.journal.retained)

@@ -125,9 +125,9 @@ func TestDeadLetterKeepsJournalBodyAndFanoutProgressThroughSnapshot(t *testing.T
 	deadLetterUpdate(t, m, DeadLetterUpdate{ID: 1, Completed: "first"})
 	deadLetterUpdate(t, m, DeadLetterUpdate{ID: 1, Plan: []string{"first", "third"}})
 	state, refs := capture(t, m)
-	require.NoError(t, m.RestoreRefs(state, refs, func(start, end int64) (io.ReaderAt, func(), error) {
+	require.NoError(t, m.RestoreRefs(state, refs, holdsFrom(func(start, end int64) (io.ReaderAt, func(), error) {
 		return source, func() {}, nil
-	}))
+	})))
 	reply := deadLetterView(t, m)
 	require.Equal(t, body, reply.Body)
 	require.Equal(t, QueueNames{"second"}, reply.Remaining)

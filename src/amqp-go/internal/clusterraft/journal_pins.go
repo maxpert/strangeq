@@ -23,9 +23,10 @@ type journalPinSet struct {
 	bases []int64
 }
 
-// registerPins holds every span against reclaim until releasePins. A blob
-// owner registers once; repeating the identical set is a no-op. A transfer
-// owner accumulates the union of its chunks' spans.
+// registerPins holds every span against reclaim until releasePins, kept as
+// coalesced ranges, a superset of the spans. A blob owner registers once;
+// repeating the identical set is a no-op. A transfer owner accumulates the
+// union of its chunks' spans.
 func (s *journalSegmentStorage) registerPins(owner journalPinOwner, pins journalPinSet) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -64,7 +65,7 @@ func (s *journalSegmentStorage) registerPins(owner journalPinOwner, pins journal
 	}
 	existing, held := s.pins[owner]
 	if held && !transfer {
-		if slices.Equal(existing.spans, pins.spans) {
+		if slices.Equal(existing.spans, s.coalescePinsLocked(pins.spans)) {
 			return nil
 		}
 		return fmt.Errorf("%w: pins of %s already registered with a different set", errJournalCorrupt, owner.name)
@@ -73,13 +74,40 @@ func (s *journalSegmentStorage) registerPins(owner journalPinOwner, pins journal
 		s.pins = make(map[journalPinOwner]journalPinSet)
 	}
 	if held {
-		pins = unionJournalPins(existing, pins)
+		pins = journalPinSet{spans: s.coalescePinsLocked(sortedJournalPins(existing.spans, pins.spans))}
 	} else {
-		pins = journalPinSet{spans: slices.Clone(pins.spans), bases: bases}
+		pins = journalPinSet{spans: s.coalescePinsLocked(pins.spans), bases: bases}
 	}
 	s.pins[owner] = pins
 	s.pinEpoch++
 	return nil
+}
+
+// coalescePinsLocked returns sorted spans as ranges under the held-range rules:
+// a span at most journalHeldGap past the last range of its extent extends it up
+// to journalHeldRangeMax, and an overlapping span always merges. A range never
+// crosses an extent boundary, so each still lies inside one retained extent.
+// The caller holds s.mu.
+func (s *journalSegmentStorage) coalescePinsLocked(spans []journalRetirementRange) []journalRetirementRange {
+	extents := s.manifest.extents
+	var out []journalRetirementRange
+	at, lastAt := 0, -1
+	for _, span := range spans {
+		for at+1 < len(extents) && extents[at+1].base <= span.start {
+			at++
+		}
+		if n := len(out); n != 0 && at == lastAt {
+			last := &out[n-1]
+			if span.start < last.end ||
+				span.start-last.end <= journalHeldGap && span.end-last.start <= journalHeldRangeMax {
+				last.end = max(last.end, span.end)
+				continue
+			}
+		}
+		out = append(out, span)
+		lastAt = at
+	}
+	return out
 }
 
 func (s *journalSegmentStorage) releasePins(owner journalPinOwner) {
@@ -95,15 +123,17 @@ func (s *journalSegmentStorage) releasePins(owner journalPinOwner) {
 	s.mu.Unlock()
 }
 
-func unionJournalPins(a, b journalPinSet) journalPinSet {
-	spans := slices.Concat(a.spans, b.spans)
+// sortedJournalPins returns a and b's spans in one sorted slice, duplicates
+// kept: coalescing absorbs them.
+func sortedJournalPins(a, b []journalRetirementRange) []journalRetirementRange {
+	spans := slices.Concat(a, b)
 	slices.SortFunc(spans, func(x, y journalRetirementRange) int {
 		if x.start != y.start {
 			return cmpInt64(x.start, y.start)
 		}
 		return cmpInt64(x.end, y.end)
 	})
-	return journalPinSet{spans: slices.Compact(spans)}
+	return spans
 }
 
 // protectPinsLocked marks every extent a registered span touches. The caller
@@ -123,20 +153,13 @@ func (s *journalSegmentStorage) durableThrough(end int64) bool {
 	return s.durableEnd >= end
 }
 
-// heldByGroup is what the group's state holds on this node: the spans its
-// messages lease and the spans its owners pin. A snapshot that replaces the
-// state lets reclaim free them.
+// heldByGroup is what the group's state holds on this node: the ranges its
+// messages lease, gaps included, and the spans its owners pin. It is at least
+// the exact bytes held. A snapshot that replaces the state lets reclaim free them.
 func (s *journalSegmentStorage) heldByGroup(group uint64) int64 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	var held int64
-	for _, spans := range s.retainedByExtent {
-		for span := range spans {
-			if span.group == group {
-				held += span.end - span.start
-			}
-		}
-	}
+	held := s.heldByGroupBytes[group]
 	for owner, pins := range s.pins {
 		if owner.group != group {
 			continue

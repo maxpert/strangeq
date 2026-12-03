@@ -244,10 +244,12 @@ func TestPressureCheckpointKeepsReleaseRace(t *testing.T) {
 			machine.mu.Lock()
 			ref := machine.msgs[1].ref
 			machine.mu.Unlock()
-			lease, err := env.store.retainSource(
-				journalRetirementRange{group: groupID, start: ref.SpanStart, end: ref.SpanEnd - 1}, nil, false)
+			lease, err := retainForTest(env.store, journalRetirementRange{group: groupID, start: ref.SpanStart, end: ref.SpanEnd - 1})
 			require.NoError(t, err)
 			defer lease.release()
+			// Held ranges count a release only when it frees bytes, so the machine drops its own
+			// hold first: the test's lease is then the range's last.
+			proposeRef(t, group, refTestAck(1))
 			machine.encodeHook = lease.release // drops the last lease while the capture is encoded
 
 			before := env.store.groupSpanReleases(groupID)
@@ -270,12 +272,13 @@ func TestPressureCheckpointKeepsReleaseRace(t *testing.T) {
 			}
 			// Routine path: start the checkpoint through the pressure flag.
 			machine.encodeHook = nil
-			lease2, err := env.store.retainSource(
-				journalRetirementRange{group: groupID, start: ref.SpanStart, end: ref.SpanEnd - 2}, nil, false)
+			// The new body comes first, so it cannot extend the lease's range: the lease stays
+			// that range's only hold.
+			proposeRef(t, group, refTestBody(256, 'b'))
+			lease2, err := retainForTest(env.store, journalRetirementRange{group: groupID, start: ref.SpanStart, end: ref.SpanEnd - 2})
 			require.NoError(t, err)
 			defer lease2.release()
 			machine.encodeHook = lease2.release
-			proposeRef(t, group, refTestBody(256, 'b'))
 			base := env.store.groupSpanReleases(groupID)
 			group.mu.Lock()
 			require.NoError(t, group.startRoutineCheckpoint(group.store))

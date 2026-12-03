@@ -290,30 +290,25 @@ func (m *Machine) encodeRefSnapshot(prefixes [][]byte) ([]byte, []clusterproposa
 	return append(out, e.pages...), e.refs, nil
 }
 
-// refuseRetain is the retain of a restore that carries no refs.
-func refuseRetain(start, end int64) (io.ReaderAt, func(), error) {
-	return nil, nil, fmt.Errorf("%w: span %d-%d without refs", errInvalidRefSnapshot, start, end)
-}
-
-// RestoreRefs rebuilds the machine from state and its refs. retain re-pins one
-// span and its reader has offset 0 at the span start. Every lease is acquired
-// before the machine is touched, so a failure leaves it unchanged and releases
-// what it took.
-func (m *Machine) RestoreRefs(state []byte, refs []clusterproposal.BodyRef,
-	retain func(start, end int64) (io.ReaderAt, func(), error)) error {
+// RestoreRefs rebuilds the machine from state and its refs. Every restored body
+// and head takes one hold on its span through holds and reads through
+// holds.SpanReader. Every hold is taken before the machine is touched, so a
+// failure leaves it unchanged and releases what it took.
+func (m *Machine) RestoreRefs(state []byte, refs []clusterproposal.BodyRef, holds clusterproposal.SpanHolds) error {
 	if len(state) == 0 || state[0] != refSnapshotFormat {
 		return errors.New("unsupported queue snapshot")
 	}
 	if len(state) > maxSnapshotBytes {
 		return errors.New("queue snapshot exceeds peer size limit")
 	}
-	next := &machineState{}
-	if err := m.buildRefState(next, state, refs, retain); err != nil {
-		for _, lease := range next.spanLeases {
-			lease.release()
+	next := &machineState{holds: holds}
+	if err := m.buildRefState(next, state, refs); err != nil {
+		if len(next.pending) != 0 {
+			holds.ReleaseSpans(next.pending)
 		}
 		return err
 	}
+	next.pending = nil
 	m.swapState(next)
 	return nil
 }
@@ -323,7 +318,6 @@ type refDecoder struct {
 	page           []byte
 	refs           []clusterproposal.BodyRef
 	used           int
-	retain         func(start, end int64) (io.ReaderAt, func(), error)
 	state          *machineState
 	prevID         uint64
 	hasExpirations bool
@@ -477,7 +471,7 @@ func (d *refDecoder) message(reserve uint16, flight bool, prevAttempt AttemptID)
 		d.page = d.page[spliced:]
 		size = int(spliced) + size - int(rawSkip)
 	}
-	lease, err := d.state.retainSpan(ref.SpanStart, ref.SpanEnd, d.retain)
+	reader, err := d.hold(ref)
 	if err != nil {
 		return m, 0, err
 	}
@@ -486,8 +480,8 @@ func (d *refDecoder) message(reserve uint16, flight bool, prevAttempt AttemptID)
 		m.cold = new(journalBody)
 	}
 	*m.cold = journalBody{
-		journalBodyOrigin: journalBodyOrigin{source: lease.reader, offset: int64(ref.Offset)},
-		size:              size, checksum: ref.CRC, ref: ref, lease: lease, splice: splice,
+		journalBodyOrigin: journalBodyOrigin{source: reader, offset: ref.SpanStart + int64(ref.Offset)},
+		size:              size, checksum: ref.CRC, ref: ref, held: true, splice: splice,
 	}
 	if headed {
 		head, err := d.head(flags&recHeadRepeat != 0, prevHead, size)
@@ -501,13 +495,13 @@ func (d *refDecoder) message(reserve uint16, flight bool, prevAttempt AttemptID)
 }
 
 // head reads the dictionary header of a headed record whose stored bytes are size long. A repeat
-// shares prev, the header of the record before, and takes one more reference on its lease.
+// shares prev, the header of the record before, and takes one more reference on it.
 func (d *refDecoder) head(repeat bool, prev *journalHead, size int) (*journalHead, error) {
 	if repeat {
-		if prev == nil || size+int(prev.size) >= minJournalBodyBytes {
+		if prev == nil || size+int(prev.size) >= minJournalBodyBytes || prev.refs >= MaxPublishBatchMessages {
 			return nil, fmt.Errorf("%w: bad head repeat", errInvalidRefSnapshot)
 		}
-		prev.lease.refs++
+		prev.refs++
 		return prev, nil
 	}
 	length, err := d.uvarint()
@@ -519,20 +513,33 @@ func (d *refDecoder) head(repeat bool, prev *journalHead, size int) (*journalHea
 	}
 	ref := d.refs[d.used]
 	d.used++
-	if ref.SpanStart < 0 || ref.SpanEnd <= ref.SpanStart || uint64(ref.Size) != length ||
-		int64(ref.Offset)+int64(ref.Size) > ref.SpanEnd-ref.SpanStart {
+	if ref.SpanStart < 0 || ref.SpanEnd <= ref.SpanStart || ref.SpanEnd-ref.SpanStart > math.MaxUint32 ||
+		uint64(ref.Size) != length || int64(ref.Offset)+int64(ref.Size) > ref.SpanEnd-ref.SpanStart {
 		return nil, fmt.Errorf("%w: bad head ref", errInvalidRefSnapshot)
 	}
-	lease, err := d.state.retainSpan(ref.SpanStart, ref.SpanEnd, d.retain)
+	reader, err := d.hold(ref)
 	if err != nil {
 		return nil, err
 	}
-	return &journalHead{reader: lease.reader, offset: int64(ref.Offset), lease: lease, rel: ref.Offset,
-		crc: ref.CRC, size: uint16(length)}, nil
+	return newJournalHead(reader, ref.SpanStart+int64(ref.Offset), ref, uint16(length), true)
 }
 
-func (m *Machine) buildRefState(next *machineState, data []byte, refs []clusterproposal.BodyRef,
-	retain func(start, end int64) (io.ReaderAt, func(), error)) error {
+// hold takes the journal hold of one restored ref and returns the reader its bytes are read through,
+// at absolute offsets. The hold is queued in the next state's pending list, which a failed restore
+// gives back whole.
+func (d *refDecoder) hold(ref clusterproposal.BodyRef) (io.ReaderAt, error) {
+	s := d.state
+	if s.holds == nil {
+		return nil, fmt.Errorf("%w: span %d-%d without span holds", errInvalidRefSnapshot, ref.SpanStart, ref.SpanEnd)
+	}
+	if err := s.holds.RetainSpan(ref.SpanStart, ref.SpanEnd, 1); err != nil {
+		return nil, err
+	}
+	s.releaseSpan(ref.SpanStart, ref.SpanEnd)
+	return s.holds.SpanReader(), nil
+}
+
+func (m *Machine) buildRefState(next *machineState, data []byte, refs []clusterproposal.BodyRef) error {
 	hdrLen, n := binary.Uvarint(data[1:])
 	if n <= 0 || hdrLen > uint64(len(data)-1-n) {
 		return fmt.Errorf("%w: bad header length", errInvalidRefSnapshot)
@@ -545,6 +552,7 @@ func (m *Machine) buildRefState(next *machineState, data []byte, refs []clusterp
 	if err != nil {
 		return err
 	}
+	header.State.holds = next.holds // The decoded state takes its holds from the restore.
 	*next = header.State
 	if header.Format != machineFormat {
 		return fmt.Errorf("%w: format %d", errInvalidRefSnapshot, header.Format)
@@ -562,7 +570,7 @@ func (m *Machine) buildRefState(next *machineState, data []byte, refs []clusterp
 		budget -= count
 		return nil
 	}
-	d := &refDecoder{pages: pages, refs: refs, retain: retain, state: next, hasExpirations: wire.Expirations}
+	d := &refDecoder{pages: pages, refs: refs, state: next, hasExpirations: wire.Expirations}
 	for _, name := range slices.Sorted(maps.Keys(next.Queues)) {
 		q, counts := next.Queues[name], header.Queues[name]
 		if _, counted := header.Queues[name]; q == nil || !counted {

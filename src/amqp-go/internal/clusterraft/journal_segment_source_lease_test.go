@@ -4,22 +4,36 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"sync"
 	"testing"
 
+	"github.com/maxpert/amqp-go/internal/clusterproposal"
 	"github.com/stretchr/testify/require"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
-// Retain is the smallest cross-package contract needed by a cold message or
-// captured encoder. The returned reader must itself support Retain, and each
-// release must be independent and idempotent.
+// retainJournalSourceFixture takes one SpanHolds hold on a cold command
+// source's journal span and returns a reader at the source's own offsets.
+// Each release must run exactly once: releasing a hold never taken panics
+// (fable-mems3 ruling (c)). The fixture's release is once-only so a test may
+// both defer it and release early.
 func retainJournalSourceFixture(source io.ReaderAt) (io.ReaderAt, func(), error) {
-	if retained, ok := source.(interface {
-		Retain() (io.ReaderAt, func(), error)
-	}); ok {
-		return retained.Retain()
+	withHolds, ok := source.(interface {
+		SpanHolds() clusterproposal.SpanHolds
+		JournalSpan() (int64, int64, int64)
+	})
+	if !ok {
+		return nil, nil, errors.New("journal command source has no span holds")
 	}
-	return nil, nil, errors.New("journal command source has no retained ownership")
+	holds := withHolds.SpanHolds()
+	if holds == nil {
+		return nil, nil, errors.New("journal command source has no span holds")
+	}
+	start, end, base := withHolds.JournalSpan()
+	if err := holds.RetainSpan(start, end, 1); err != nil {
+		return nil, nil, err
+	}
+	return io.NewSectionReader(holds.SpanReader(), base, end-base), sync.OnceFunc(spanRelease(holds, start, end)), nil
 }
 
 func TestJournalSegmentRetainedSourceOutlivesMessageUntilCaptureRelease(t *testing.T) {
@@ -111,7 +125,6 @@ func TestJournalSegmentRetainedSourceOutlivesMessageUntilCaptureRelease(t *testi
 	require.FileExists(t, original)
 	require.FileExists(t, later)
 	releaseUnrelated()
-	releaseMessage()
 	releaseMessage()
 	secondCapture()
 	require.NoError(t, output.reclaimSealedFiles())

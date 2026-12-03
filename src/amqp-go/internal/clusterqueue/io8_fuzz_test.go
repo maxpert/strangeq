@@ -50,21 +50,21 @@ func FuzzIO8DecodeBorrowReleasePage(f *testing.F)     { io8FuzzDecoder(f, "Borro
 // FuzzIO8RestoreRefs mutates the v3 queue state; the refs and journal stay those of the seed. A
 // restore that succeeds must snapshot to state that restores to the same snapshot.
 func FuzzIO8RestoreRefs(f *testing.F) {
-	state, refs, retain := io8RestoreSeed(io8SeedT())
+	state, refs, holds := io8RestoreSeed(io8SeedT())
 	f.Add(state)
 	// The bound is the spec's 160 B/byte.
 	f.Fuzz(func(t *testing.T, data []byte) {
 		input := bytes.Clone(data)
 		var m *Machine
 		var err error
-		io8CheckAlloc(t, input, 160, func() { m = &Machine{}; err = m.RestoreRefs(input, refs, retain) })
+		io8CheckAlloc(t, input, 160, func() { m = &Machine{}; err = m.RestoreRefs(input, refs, holds) })
 		if err != nil {
 			return
 		}
 		first, firstRefs, err := m.CaptureRefSnapshot()()
 		require.NoError(t, err)
 		again := &Machine{}
-		require.NoError(t, again.RestoreRefs(first, firstRefs, retain))
+		require.NoError(t, again.RestoreRefs(first, firstRefs, holds))
 		second, _, err := again.CaptureRefSnapshot()()
 		require.NoError(t, err)
 		require.True(t, bytes.Equal(first, second), "a restored snapshot does not snapshot to itself")

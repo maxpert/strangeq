@@ -122,8 +122,8 @@ func (m *bodyChecksumQueueProbe) CaptureRefSnapshot() func() ([]byte, []clusterp
 	return m.inner.CaptureRefSnapshot()
 }
 func (m *bodyChecksumQueueProbe) RestoreRefs(state []byte, refs []clusterproposal.BodyRef,
-	retain func(start, end int64) (io.ReaderAt, func(), error)) error {
-	return m.inner.RestoreRefs(state, refs, retain)
+	holds clusterproposal.SpanHolds) error {
+	return m.inner.RestoreRefs(state, refs, holds)
 }
 func (m *bodyChecksumQueueProbe) ReleaseJournalSources()                { m.inner.ReleaseJournalSources() }
 func (m *bodyChecksumQueueProbe) AcceptsImmutableJournalCommands() bool { return true }

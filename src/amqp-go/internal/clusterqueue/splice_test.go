@@ -212,6 +212,8 @@ func moveForTest(t *testing.T, m *Machine, id uint64, target string, skip int, p
 		m.state.DeadLetters[id] = entry
 	}
 	m.updateDeadLetter(DeadLetterUpdate{ID: id, Completed: target})
+	// The move is one command: Apply would give its queued holds back here.
+	require.NoError(t, m.state.flushHolds())
 }
 
 func concat(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
@@ -349,8 +351,8 @@ func TestSplicedReadMatchesConcatenation(t *testing.T) {
 					require.ErrorContains(t, err, "checksum", "flip at %d", at)
 					f.wires[0][offset+at] ^= 1
 				}
-				require.EqualValues(t, 1, len(f.m.state.spanLeases))
-				require.Equal(t, 1, f.j.live(), "two generations share one lease")
+				require.Len(t, journalHolds(f.m), 1)
+				require.Equal(t, 1, f.j.live(), "the second generation holds the span once; the first gave its hold back")
 			})
 		}
 	}
@@ -403,12 +405,13 @@ func TestShareSplicedLeaseAndHotAccounting(t *testing.T) {
 			f.declare(spliceDLQ, false)
 			f.declare(spliceDLQ2, false)
 			f.publishBatch(bodies)
-			require.Equal(t, 1, f.j.retained, "one Retain for the whole span")
-			var lease *spanLease
-			for _, l := range f.m.state.spanLeases {
-				lease = l
+			require.Equal(t, 3, f.j.retained, "one hold per body")
+			holds := journalHolds(f.m)
+			require.Len(t, holds, 1, "the batch is one span")
+			var span [2]int64
+			for span = range holds {
 			}
-			require.EqualValues(t, 3, lease.refs)
+			require.Equal(t, 3, holds[span])
 			ids := f.reject(queueName, 3)
 			for _, id := range ids {
 				f.plan(id, spliceDLQ, spliceDLQ2)
@@ -426,26 +429,27 @@ func TestShareSplicedLeaseAndHotAccounting(t *testing.T) {
 			prefix := pattern(256, 13)
 			for i, id := range ids {
 				f.move(id, spliceDLQ, 20, prefix)
-				require.EqualValues(t, 3+i+1, lease.refs, "the first target adds a reference; sources stay pending")
+				require.Equal(t, 3+i+1, journalHolds(f.m)[span], "the first target adds a hold; sources stay pending")
 				require.EqualValues(t, (i+1)*len(prefix), f.m.state.splicedBytes)
 				require.Zero(t, f.j.released)
 			}
 			for _, id := range ids {
 				f.move(id, spliceDLQ2, 20, prefix)
 			}
-			require.EqualValues(t, 6, lease.refs, "the completed sources give their reference back")
-			require.Zero(t, f.j.released)
+			require.Equal(t, 6, journalHolds(f.m)[span], "the completed sources give their hold back")
+			require.Equal(t, 3, f.j.released)
 			require.EqualValues(t, 6*len(prefix), f.m.state.splicedBytes)
 			if hot {
 				require.Equal(t, 6, entry.bodies)
 				require.Equal(t, charge, f.cache.bytes)
 			}
 			f.purge(spliceDLQ)
-			require.EqualValues(t, 3, lease.refs)
-			require.Zero(t, f.j.released)
+			require.Equal(t, 3, journalHolds(f.m)[span])
+			require.Equal(t, 6, f.j.released)
 			f.purge(spliceDLQ2)
-			require.Equal(t, 1, f.j.released, "exactly one release after the last body")
-			require.Empty(t, f.m.state.spanLeases)
+			require.Equal(t, 9, f.j.released, "the last body gives the last hold back")
+			require.Zero(t, f.j.live())
+			require.Empty(t, journalHolds(f.m))
 			require.Zero(t, f.m.state.splicedBytes)
 			require.Zero(t, f.m.state.messages)
 			require.Zero(t, f.m.state.coldBytes)
@@ -504,7 +508,7 @@ func TestSplicedInlineSourceOverBudget(t *testing.T) {
 		f.purge(spliceDLQ)
 		require.Zero(t, f.m.state.inlineBytes)
 		require.Zero(t, f.m.state.coldBytes)
-		require.Empty(t, f.m.state.spanLeases)
+		require.Empty(t, journalHolds(f.m))
 	})
 }
 

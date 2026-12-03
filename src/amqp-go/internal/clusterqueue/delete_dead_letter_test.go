@@ -52,7 +52,7 @@ func pendingFrom(m *Machine, source string) int {
 
 type deleteCounters struct {
 	bodies, messages, planBytes, copyBytes, copySlots, coldBytes, inlineBytes, unrefBytes uint64
-	leases                                                                                int
+	heldSpans                                                                             int
 	pending                                                                               int
 }
 
@@ -60,7 +60,7 @@ func deleteCountersOf(m *Machine) deleteCounters {
 	s := &m.state
 	return deleteCounters{bodies: s.bodies, messages: s.messages, planBytes: s.deadLetterPlanBytes,
 		copyBytes: s.deadLetterCopyBytes, copySlots: s.deadLetterCopySlots, coldBytes: s.coldBytes,
-		inlineBytes: s.inlineBytes, unrefBytes: s.unrefBytes, leases: len(s.spanLeases), pending: len(s.DeadLetters)}
+		inlineBytes: s.inlineBytes, unrefBytes: s.unrefBytes, heldSpans: len(journalHolds(m)), pending: len(s.DeadLetters)}
 }
 
 func deleteQueue(t *testing.T, m *Machine, name string) {
@@ -76,7 +76,7 @@ func requireRestoreMatches(t *testing.T, m *Machine, j *fakeJournal) {
 	t.Helper()
 	state, refs := capture(t, m)
 	fresh := &Machine{}
-	require.NoError(t, fresh.RestoreRefs(state, refs, j.retain))
+	require.NoError(t, fresh.RestoreRefs(state, refs, j.spanHolds()))
 	freshState, freshRefs := capture(t, fresh)
 	require.Equal(t, state, freshState)
 	require.Equal(t, refs, freshRefs)
@@ -105,7 +105,7 @@ func TestDeleteQueueDropsItsPendingDeadLetters(t *testing.T) {
 		require.False(t, m.HasDeadLetters())
 		require.Empty(t, m.state.deadLetterIDs)
 		require.Equal(t, before, deleteCountersOf(m), "plan=%v", plan)
-		require.Zero(t, j.live(), "span leases must be released")
+		require.Zero(t, j.live(), "every journal hold must be given back")
 		requireRestoreMatches(t, m, &j)
 	}
 }
@@ -128,7 +128,7 @@ func TestDeleteQueueKeepsOtherSourcesDeadLetters(t *testing.T) {
 	require.Equal(t, afterB.planBytes-afterA.planBytes, got.planBytes)
 	require.Equal(t, afterB.copyBytes-afterA.copyBytes, got.copyBytes)
 	require.Equal(t, afterB.copySlots-afterA.copySlots, got.copySlots)
-	require.Equal(t, 4, got.leases)
+	require.Equal(t, 4, got.heldSpans)
 	require.Equal(t, 4, j.live())
 	require.Len(t, m.state.deadLetterIDs, 4)
 	requireRestoreMatches(t, m, &j)

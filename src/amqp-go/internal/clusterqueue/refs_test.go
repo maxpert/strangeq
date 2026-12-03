@@ -22,9 +22,8 @@ type spanSource struct {
 
 func (s *spanSource) JournalSpan() (int64, int64, int64) { return s.start, s.end, s.base }
 
-func (s *spanSource) Retain() (io.ReaderAt, func(), error) {
-	*s.retained++
-	return s.Reader, func() { *s.released++ }, nil
+func (s *spanSource) SpanHolds() clusterproposal.SpanHolds {
+	return counterHolds{retained: s.retained, released: s.released}
 }
 
 type spanCounters struct{ retained, released int }
@@ -90,14 +89,14 @@ func TestEveryBodyGetsARefWithInlineCacheForSmallBodies(t *testing.T) {
 			SpanStart: 100, SpanEnd: 100000, Offset: uint32(30 + offset), Size: uint32(len(body)),
 			CRC: crc32.Checksum(body, journalBodyChecksum),
 		}, message.cold.ref)
-		require.NotNil(t, message.cold.lease)
+		require.True(t, message.cold.held)
 	}
 	require.Equal(t, small, ready[0].Body, "a small body keeps an inline cache")
 	require.True(t, ready[0].inline)
 	require.Empty(t, ready[1].Body)
 	require.EqualValues(t, len(small), m.state.inlineBytes)
 	require.EqualValues(t, len(large), m.state.coldBytes)
-	require.Equal(t, 1, counters.retained, "both bodies share one lease on the span")
+	require.Equal(t, 2, counters.retained, "each body holds the span once (I2: refs equal bodies plus heads)")
 }
 
 func TestInlineCacheStopsAtThePerShardBudget(t *testing.T) {
@@ -169,25 +168,25 @@ func TestSpanLeasesReleaseWhenLastBodyLeaves(t *testing.T) {
 	for range 3 {
 		publishJournaled(t, m, wire, counters.source(wire, 0, int64(len(wire)), 0))
 	}
-	require.Equal(t, 1, counters.retained)
-	require.Len(t, m.state.spanLeases, 1)
+	require.Equal(t, 3, counters.retained, "one hold per body")
+	require.Len(t, journalHolds(m), 1)
 	require.Zero(t, counters.released)
 
 	purge := session
 	purge.Kind = PurgeQueue
 	require.NoError(t, apply(t, m, purge).Err())
-	require.Equal(t, 1, counters.released)
-	require.Empty(t, m.state.spanLeases)
+	require.Equal(t, 3, counters.released)
+	require.Empty(t, journalHolds(m))
 
 	other := counters.source(wire, 0, int64(len(wire)), 0)
 	other.start = 5
 	other.end = 5 + int64(len(wire))
 	publishJournaled(t, m, wire, other)
 	publishJournaled(t, m, wire, counters.source(wire, 0, int64(len(wire)), 0))
-	require.Len(t, m.state.spanLeases, 2)
+	require.Len(t, journalHolds(m), 2)
 	m.ReleaseJournalSources()
-	require.Empty(t, m.state.spanLeases)
-	require.Equal(t, counters.retained, counters.released)
+	require.Equal(t, 5, counters.retained)
+	require.Equal(t, counters.retained, counters.released, "the journal gets every hold back")
 }
 
 func TestMachineRejectsSourceWithoutJournalSpan(t *testing.T) {
@@ -228,25 +227,29 @@ func TestInvalidJournalSpanIsAStorageError(t *testing.T) {
 	require.Zero(t, counters.retained)
 }
 
-func TestRetainSpanSharesOneRetain(t *testing.T) {
+// TestRetainSpanTakesOneHoldPerCall: every retain takes its own journal hold, the releases of one
+// span merge into one queued hold, and a flush gives them back in one call. A source without span
+// holds is not held.
+func TestRetainSpanTakesOneHoldPerCall(t *testing.T) {
 	m := &Machine{}
-	calls := 0
-	retain := func(start, end int64) (io.ReaderAt, func(), error) {
-		calls++
-		return bytes.NewReader(nil), func() { calls-- }, nil
+	var counters spanCounters
+	source := &spanSource{start: 10, end: 20, retained: &counters.retained, released: &counters.released}
+	for range 2 {
+		held, err := m.state.retainSpan(source, 10, 20)
+		require.NoError(t, err)
+		require.True(t, held)
 	}
-	a, err := m.state.retainSpan(10, 20, retain)
+	require.Equal(t, 2, counters.retained)
+	m.state.releaseSpan(10, 20)
+	m.state.releaseSpan(10, 20)
+	require.Equal(t, []clusterproposal.SpanHold{{Start: 10, End: 20, N: 2}}, m.state.pending)
+	require.Zero(t, counters.released, "a release waits for the flush")
+	require.NoError(t, m.state.flushHolds())
+	require.Equal(t, 2, counters.released)
+	require.Empty(t, m.state.pending)
+	held, err := m.state.retainSpan(bytes.NewReader(nil), 10, 20)
 	require.NoError(t, err)
-	b, err := m.state.retainSpan(10, 20, retain)
-	require.NoError(t, err)
-	require.Same(t, a, b)
-	require.Equal(t, 1, calls)
-	a.unref()
-	b.unref()
-	require.Zero(t, calls)
-	require.Empty(t, m.state.spanLeases)
-	_, err = m.state.retainSpan(5, 5, retain)
-	require.Error(t, err)
+	require.False(t, held)
 }
 
 // buildSettlementPair returns a machine whose queue holds a filler backlog past
@@ -291,7 +294,7 @@ func TestSettlementPageIgnoresInlineBudget(t *testing.T) {
 	require.Equal(t, want, refs.Apply(data), "the page must not depend on the local inline budget")
 }
 
-func TestSpanLeaseSharedAcrossBatch(t *testing.T) {
+func TestSpanHeldOncePerBodyAcrossBatch(t *testing.T) {
 	m, session := claimBatchFixture(t, 4)
 	m.state.Queues[queueName].Sessions[1].Prefetch = 64
 	var counters spanCounters
@@ -305,7 +308,7 @@ func TestSpanLeaseSharedAcrossBatch(t *testing.T) {
 	batch, err := EncodePublishBatch(queueName, session.Incarnation, bodies)
 	require.NoError(t, err)
 	require.NoError(t, publishJournaled(t, m, batch, counters.source(batch, 0, int64(len(batch)), 0)).Err())
-	require.Equal(t, 1, counters.retained)
+	require.Equal(t, len(bodies), counters.retained, "one hold per body")
 	var attempts []AttemptID
 	for len(attempts) < len(bodies) {
 		session.Sequence++
@@ -319,14 +322,14 @@ func TestSpanLeaseSharedAcrossBatch(t *testing.T) {
 		}
 	}
 	for i, attempt := range attempts {
-		require.Zero(t, counters.released, "ack %d", i)
+		require.Equal(t, i, counters.released, "ack %d gives back its body's hold at once", i)
 		session.Sequence++
 		ack := session
 		ack.Kind, ack.Attempt = AckMessage, attempt
 		require.NoError(t, apply(t, m, ack).Err())
 	}
-	require.Equal(t, 1, counters.released)
-	require.Empty(t, m.state.spanLeases)
+	require.Equal(t, len(bodies), counters.released)
+	require.Empty(t, journalHolds(m))
 	require.Zero(t, m.state.inlineBytes)
 	require.Zero(t, m.state.coldBytes)
 }

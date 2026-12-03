@@ -966,7 +966,7 @@ func (r *xlRun) finish() {
 		require.Zero(r.t, m.state.bodies)
 		require.Zero(r.t, m.state.splicedBytes)
 		require.Zero(r.t, m.state.borrowedBytes)
-		require.Empty(r.t, m.state.spanLeases, "every span lease is released")
+		require.Empty(r.t, journalHolds(m), "every span lease is released")
 		require.Empty(r.t, m.state.DeadLetters)
 		require.Empty(r.t, m.state.parkedIDs)
 		require.Zero(r.t, f.j.live(), "every journal retain is released exactly once")

@@ -162,6 +162,6 @@ func TestIO8SnapshotHeaderIsCanonical(t *testing.T) {
 	require.Equal(t, wide, wideAgain)
 
 	padded := slices.Concat([]byte{refSnapshotFormat}, binary.AppendUvarint(nil, hdrLen+1), header, []byte{0xc0}, state[1+n+int(hdrLen):])
-	require.ErrorIs(t, (&Machine{}).RestoreRefs(padded, refs, (&fakeJournal{data: j.data}).retain), errInvalidRefSnapshot,
+	require.ErrorIs(t, (&Machine{}).RestoreRefs(padded, refs, (&fakeJournal{data: j.data}).spanHolds()), errInvalidRefSnapshot,
 		"bytes after the header")
 }

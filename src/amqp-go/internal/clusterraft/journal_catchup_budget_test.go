@@ -61,9 +61,11 @@ func requireSpansReleased(t *testing.T, store *journalSegmentStorage, refs map[u
 	store.mu.RLock()
 	defer store.mu.RUnlock()
 	for id, ref := range refs {
-		for _, spans := range store.retainedByExtent {
-			for span := range spans {
-				require.False(t, span.start == ref.SpanStart, "body %d is still leased", id)
+		for _, groups := range store.retainedByExtent {
+			for _, set := range groups {
+				for _, r := range set.ranges {
+					require.False(t, r.start <= ref.SpanStart && ref.SpanStart < r.end, "body %d is still leased", id)
+				}
 			}
 		}
 		for owner, pins := range store.pins {

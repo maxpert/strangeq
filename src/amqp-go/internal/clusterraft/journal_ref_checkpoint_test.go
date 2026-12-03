@@ -98,19 +98,19 @@ func (m *refTestMachine) ApplyJournaled(data []byte, wantReply bool, source io.R
 			m.spanErr = fmt.Errorf("ReadAt(p,0) differs from journal[%d]: %v", base, err)
 		}
 	}
-	retainer, ok := source.(interface {
-		Retain() (io.ReaderAt, func(), error)
+	withHolds, ok := source.(interface {
+		SpanHolds() clusterproposal.SpanHolds
 	})
 	if !ok {
-		return nil, errors.New("source cannot Retain")
+		return nil, errors.New("source has no span holds")
 	}
-	_, release, err := retainer.Retain()
-	if err != nil {
+	holds := withHolds.SpanHolds()
+	if err := holds.RetainSpan(start, end, 1); err != nil {
 		return nil, err
 	}
 	body := data[1:]
 	m.next++
-	m.msgs[m.next] = &refTestMsg{release: release, ref: clusterproposal.BodyRef{
+	m.msgs[m.next] = &refTestMsg{release: spanRelease(holds, start, end), ref: clusterproposal.BodyRef{
 		SpanStart: start, SpanEnd: end, Offset: uint32(base - start + 1), Size: uint32(len(body)),
 		CRC: crc32.Checksum(body, journalChecksum),
 	}}
@@ -167,8 +167,13 @@ func (m *refTestMachine) CaptureRefSnapshot() func() ([]byte, []clusterproposal.
 	}
 }
 
+// spanRelease gives back one hold on [start, end).
+func spanRelease(holds clusterproposal.SpanHolds, start, end int64) func() {
+	return func() { holds.ReleaseSpans([]clusterproposal.SpanHold{{Start: start, End: end, N: 1}}) }
+}
+
 func (m *refTestMachine) RestoreRefs(state []byte, refs []clusterproposal.BodyRef,
-	retain func(start, end int64) (io.ReaderAt, func(), error)) error {
+	holds clusterproposal.SpanHolds) error {
 	var parsed refTestState
 	if !m.rawState {
 		if err := json.Unmarshal(state, &parsed); err != nil {
@@ -185,13 +190,13 @@ func (m *refTestMachine) RestoreRefs(state []byte, refs []clusterproposal.BodyRe
 		return err
 	}
 	for i, ref := range refs {
-		reader, release, err := retain(ref.SpanStart, ref.SpanEnd)
-		if err != nil {
+		if err := holds.RetainSpan(ref.SpanStart, ref.SpanEnd, 1); err != nil {
 			return fail(err)
 		}
+		release := spanRelease(holds, ref.SpanStart, ref.SpanEnd)
 		releases = append(releases, release)
 		raw := make([]byte, ref.Size)
-		if n, err := reader.ReadAt(raw, int64(ref.Offset)); n != len(raw) && err != nil {
+		if n, err := holds.SpanReader().ReadAt(raw, ref.SpanStart+int64(ref.Offset)); n != len(raw) && err != nil {
 			return fail(err)
 		}
 		if crc32.Checksum(raw, journalChecksum) != ref.CRC {
@@ -296,19 +301,15 @@ func TestJournalSpanMatchesReadAt(t *testing.T) {
 	}
 	machine.bodiesReadable(t, node)
 
-	// A retained source reports the same span and the same base.
-	store := node.pinStore()
-	span := journalRetirementRange{group: 21, start: machine.msgs[1].ref.SpanStart, end: machine.msgs[1].ref.SpanEnd}
-	lease, err := store.retainSource(span, nil, false)
-	require.NoError(t, err)
-	defer lease.release()
-	start, end, base := lease.JournalSpan()
-	require.Equal(t, [3]int64{span.start, span.end, span.start}, [3]int64{start, end, base})
+	// A restored body's hold reads its span through the span reader, at absolute offsets.
+	ref := machine.msgs[1].ref
+	require.NoError(t, group.store.RetainSpan(ref.SpanStart, ref.SpanEnd, 1))
+	defer spanRelease(group.store, ref.SpanStart, ref.SpanEnd)()
 	got := make([]byte, 16)
 	want := make([]byte, 16)
-	_, err = lease.ReadAt(got, 0)
+	_, err := group.store.SpanReader().ReadAt(got, ref.SpanStart)
 	require.NoError(t, err)
-	require.NoError(t, readJournalAt(node.reader, want, base))
+	require.NoError(t, readJournalAt(node.reader, want, ref.SpanStart))
 	require.Equal(t, want, got)
 }
 
@@ -402,7 +403,7 @@ func TestEveryWrapperForwardsJournalSpan(t *testing.T) {
 	}
 	checked := 0
 	for typ, set := range methods {
-		if set["ImmutableJournalCommandBacking"] || set["AssignmentJournalEntry"] || set["Retain"] {
+		if set["ImmutableJournalCommandBacking"] || set["AssignmentJournalEntry"] || set["SpanHolds"] {
 			checked++
 			require.True(t, has(typ), "%s wraps a command source but does not forward JournalSpan", typ)
 		}
@@ -512,16 +513,6 @@ type rawOnlyMachine struct{ *refTestMachine }
 
 func (m *rawOnlyMachine) CaptureRefSnapshot() {}
 
-// retainedCountLocked reports the leases held on span. The caller holds store.mu.
-func retainedCountLocked(store *journalSegmentStorage, span journalRetirementRange) uint64 {
-	for _, spans := range store.retainedByExtent {
-		if n := spans[span]; n != 0 {
-			return n
-		}
-	}
-	return 0
-}
-
 func TestCaptureUnpinsAfterPinRegistration(t *testing.T) {
 	node := openPinNode(t, t.TempDir(), true, journalSegmentHooks{})
 	t.Cleanup(func() { _ = node.close() })
@@ -549,28 +540,34 @@ func TestCaptureUnpinsAfterPinRegistration(t *testing.T) {
 			}
 			stagedAfterAck = true
 			store.mu.RLock()
-			heldAtStage = retainedCountLocked(store, span) > 0
+			heldAtStage = heldRefsLocked(store, span) > 0
 			store.mu.RUnlock()
 		case 3:
 			store.mu.RLock()
 			for _, pins := range store.pins {
-				pinnedAtStage = pinnedAtStage || slices.Contains(pins.spans, journalRetirementRange{start: span.start, end: span.end})
+				// Pins are coalesced ranges (I6): a pin covers the span.
+				pinnedAtStage = pinnedAtStage || slices.ContainsFunc(pins.spans, func(r journalRetirementRange) bool {
+					return r.start <= span.start && span.end <= r.end
+				})
 			}
 			store.mu.RUnlock()
 		}
 	}
-	first := proposeRef(t, group, refTestBody(3000, 'k'))
+	// The acked body fills a whole held range, so no later body can extend that range: every
+	// hold on it is the acked body's own, and its release leaves the range with none.
+	first := proposeRef(t, group, refTestBody(journalHeldRangeMax, 'k'))
 	machine.mu.Lock()
 	ref := machine.msgs[first].ref
 	machine.mu.Unlock()
 	span = journalRetirementRange{group: 25, start: ref.SpanStart, end: ref.SpanEnd}
 	var once sync.Once
+	var ackErr error
 	machine.mu.Lock()
 	machine.encodeHook = func() {
 		once.Do(func() {
-			// The ack arrives while the encoder runs, after the state was captured.
-			_, err := group.Propose(t.Context(), refTestAck(first))
-			require.NoError(t, err)
+			// The ack arrives while the encoder runs, after the state was captured. The
+			// encoder goroutine only records the error: a failure there must not stop it.
+			_, ackErr = group.Propose(t.Context(), refTestAck(first))
 			close(acked)
 		})
 	}
@@ -583,17 +580,22 @@ func TestCaptureUnpinsAfterPinRegistration(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the routine checkpoint never encoded")
 	}
+	require.NoError(t, ackErr)
 	require.Eventually(t, func() bool {
 		group.mu.Lock()
 		defer group.mu.Unlock()
 		return group.routineCheckpoint == nil && group.snapshotIndex != 0 && group.store.state.snapshot.name != ""
 	}, 5*time.Second, 5*time.Millisecond)
+	// Every value is read under the lock and asserted after it is released: a failing
+	// assertion must not leave store.mu held for the cleanup's close.
+	store.mu.RLock()
+	refsAfter := heldRefsLocked(store, span)
+	_, pinOwned := store.pins[journalPinOwner{group: 25, name: group.store.state.snapshot.name}]
+	store.mu.RUnlock()
 	require.True(t, heldAtStage, "the acked span must stay leased until the blob's pins are registered")
 	require.True(t, pinnedAtStage, "pins are registered before the capture is released")
-	store.mu.RLock()
-	require.Zero(t, retainedCountLocked(store, span), "the capture releases the acked lease afterwards")
-	store.mu.RUnlock()
-	require.Contains(t, store.pins, journalPinOwner{group: 25, name: group.store.state.snapshot.name})
+	require.Zero(t, refsAfter, "the capture releases the acked lease afterwards")
+	require.True(t, pinOwned, "the checkpoint's owner pins the acked span")
 	body := make([]byte, ref.Size)
 	require.NoError(t, readJournalAt(node.reader, body, ref.SpanStart+int64(ref.Offset)))
 	require.Equal(t, ref.CRC, crc32.Checksum(body, journalChecksum), "the snapshot's span survives the ack")
@@ -812,7 +814,7 @@ func requireCheckpointClean(t *testing.T, node *journalGroupNode, group *Group, 
 		require.Equal(t, ref.name, owner.name, "no leaked pins")
 	}
 	require.Empty(t, store.captures, "no capture left pinned")
-	owners := store.retainedSourceOwners
+	owners := heldRefsTotalLocked(store)
 	store.mu.RUnlock()
 	require.Equal(t, len(machine.ids()), int(owners), "no leaked leases")
 
@@ -823,7 +825,7 @@ func requireCheckpointClean(t *testing.T, node *journalGroupNode, group *Group, 
 	container, isContainer, err := group.store.loadSnapshotContainer(snap)
 	require.NoError(t, err)
 	if isContainer && len(journalDead) == 0 { // A dead writer refuses new leases.
-		require.NoError(t, fresh.RestoreRefs(container.state, container.refs, group.store.retainBodySpan))
+		require.NoError(t, fresh.RestoreRefs(container.state, container.refs, group.store))
 		if wantIDs != nil {
 			require.Equal(t, wantIDs, fresh.ids())
 		}
@@ -1001,7 +1003,10 @@ func TestRoutineCheckpointDiscardedBranches(t *testing.T) {
 		waitRoutineIdle(t, group)
 		requireCheckpointClean(t, node, group, machine, nil)
 		require.ErrorContains(t, group.Close(), "encoder broke")
-		require.Zero(t, node.pinStore().retainedSourceOwners, "closing releases every lease")
+		store := node.pinStore()
+		store.mu.RLock()
+		defer store.mu.RUnlock()
+		require.Zero(t, heldRefsTotalLocked(store), "closing releases every lease")
 	})
 }
 

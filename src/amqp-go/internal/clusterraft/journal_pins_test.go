@@ -96,7 +96,7 @@ func TestRegisterPinsValidatesAndMerges(t *testing.T) {
 	require.NoError(t, store.registerPins(xfer, journalPinSet{spans: []journalRetirementRange{{start: 10, end: 20}}}))
 	require.NoError(t, store.registerPins(xfer, journalPinSet{spans: []journalRetirementRange{{start: 0, end: 5}, {start: 10, end: 20}}}))
 	require.Equal(t, journalPinSet{
-		spans: []journalRetirementRange{{start: 0, end: 5}, {start: 10, end: 20}},
+		spans: []journalRetirementRange{{start: 0, end: 20}}, // the union, coalesced (I6)
 	}, pinsSnapshot(store)[xfer])
 
 	store.releasePins(journalPinOwner{9, "raft-snap-unknown"})

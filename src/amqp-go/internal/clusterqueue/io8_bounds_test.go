@@ -7,7 +7,6 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"io"
 	"reflect"
 	"runtime"
 	"strconv"
@@ -307,9 +306,9 @@ func TestIO8AllocBombsCoverEveryRepeatedField(t *testing.T) {
 // length. The seed's own header has one queue and one session; io8WideHeader holds one entry of
 // every list, so every bounded list of the header meets a bomb.
 func TestIO8AllocBombRestoreRefs(t *testing.T) {
-	state, refs, retain := io8RestoreSeed(t)
+	state, refs, holds := io8RestoreSeed(t)
 	restore := func(state []byte) error {
-		return (&Machine{}).RestoreRefs(state, refs, retain)
+		return (&Machine{}).RestoreRefs(state, refs, holds)
 	}
 	require.NoError(t, restore(state))
 
@@ -371,7 +370,7 @@ func TestIO8AllocBombsCoverEveryHeaderList(t *testing.T) {
 
 // io8RestoreSeed is the v3 state of a machine with a few journaled messages, its refs, and a retain
 // func over the journal.
-func io8RestoreSeed(t *testing.T) ([]byte, []clusterproposal.BodyRef, func(start, end int64) (io.ReaderAt, func(), error)) {
+func io8RestoreSeed(t *testing.T) ([]byte, []clusterproposal.BodyRef, clusterproposal.SpanHolds) {
 	t.Helper()
 	j := &fakeJournal{}
 	m, session := claimBatchFixture(t, 4)
@@ -383,7 +382,7 @@ func io8RestoreSeed(t *testing.T) ([]byte, []clusterproposal.BodyRef, func(start
 	claim.Kind, claim.Sequence = ClaimMessage, 1
 	require.NoError(t, apply(t, m, claim).Err())
 	state, refs := capture(t, m)
-	return state, refs, j.retain
+	return state, refs, j.spanHolds()
 }
 
 // io8Site is one length header in an encoded msgp value: a map, array, str or bin header.

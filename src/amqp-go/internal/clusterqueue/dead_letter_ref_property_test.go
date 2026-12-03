@@ -282,7 +282,7 @@ func (r *propRun) drain() {
 		require.Zero(t, m.state.messages)
 		require.Zero(t, m.state.bodies)
 		require.Zero(t, m.state.splicedBytes)
-		require.Empty(t, m.state.spanLeases)
+		require.Empty(t, journalHolds(m))
 		require.Empty(t, m.state.DeadLetters)
 		require.Zero(t, rep.f.j.live(), "every journal lease is released")
 		if rep.f.cache != nil {

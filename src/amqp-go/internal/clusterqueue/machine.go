@@ -12,6 +12,8 @@ import (
 	"sort"
 	"unicode/utf8"
 	"unsafe"
+
+	"github.com/maxpert/amqp-go/internal/clusterproposal"
 )
 
 const (
@@ -90,10 +92,17 @@ type machineState struct {
 	inlineBytes         uint64
 	unrefBytes          uint64
 	headed              uint64
-	spanLeases          map[[2]int64]*spanLease
-	packingSavings      uint64
-	messages            uint64
-	sessions            uint64
+	// holds keeps the spans of cold bodies readable: one hold per held body and per held head.
+	// pending queues released holds until the command's flushHolds, and holdErr is a journal
+	// failure a shared hold met. All three are local and never encoded.
+	holds   clusterproposal.SpanHolds
+	pending []clusterproposal.SpanHold
+	holdErr error
+	// rangeReader is the wrapped range reader cold bodies read through. It is local and never encoded.
+	rangeReader    *journalRangeReader
+	packingSavings uint64
+	messages       uint64
+	sessions       uint64
 	// gateways counts the sessions of each gateway process. It is derived
 	// from the sessions (rebuilt on restore, never encoded), so GatewayDown
 	// of a gateway with no session here is one lookup.
@@ -274,6 +283,9 @@ func (m *Machine) applyCommand(data []byte, wantReply bool, source io.ReaderAt) 
 		}
 	}
 	reply := m.apply(c, wantReply, origin)
+	if err := m.state.flushHolds(); err != nil && reply.storageErr == nil {
+		reply.storageErr = err
+	}
 	reply.stats = stats
 	return reply
 }
@@ -1302,7 +1314,7 @@ func (m *Machine) removeBody(message messageState) {
 		} else {
 			m.state.coldBytes -= uint64(message.bodySize())
 		}
-		message.releaseJournalSource()
+		m.state.releaseJournalSource(message)
 	}
 	m.state.messages--
 	if message.Borrowed {

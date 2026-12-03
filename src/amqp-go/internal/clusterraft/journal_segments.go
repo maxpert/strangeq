@@ -62,29 +62,30 @@ type journalSegmentStorage struct {
 	punchStopOnce sync.Once
 	punchLogOnce  sync.Once
 
-	mu                   sync.RWMutex
-	manifest             journalSegmentManifest
-	checkpointOwners     journalCheckpointOwnerSpans
-	end                  int64
-	durableEnd           int64 // Physically fenced prefix; used for recovery authority.
-	completedEnd         int64 // Complete checked frames available for process reads.
-	recoveryErr          error
-	retainedSourceOwners uint64
-	retainedByExtent     map[int64]map[journalRetirementRange]uint64 // extent base -> span -> leases
-	punching             []journalReadRange                          // ranges a punch pass is working on
-	punched              map[uint64][]journalReadRange               // extent id -> ranges already punched
-	dirtyExtents         map[int64]struct{}                          // extent bases whose held bytes shrank
-	extentCharges        map[uint64]int64                            // extent id -> bytes the quota charges for it
-	captures             map[uint64]*journalCaptureQueue
-	readRanges           map[*journalReadRange]struct{}
-	retiring             []journalSegmentExtent
-	pins                 map[journalPinOwner]journalPinSet
-	pinEpoch             uint64 // Moves under mu with every change of pins; versions the closure memo.
-	releaseEpoch         uint64
-	groupReleases        map[uint64]uint64
-	pinsLoaded           bool
-	writerClosed         bool
-	closed               bool
+	mu               sync.RWMutex
+	manifest         journalSegmentManifest
+	checkpointOwners journalCheckpointOwnerSpans
+	end              int64
+	durableEnd       int64 // Physically fenced prefix; used for recovery authority.
+	completedEnd     int64 // Complete checked frames available for process reads.
+	recoveryErr      error
+	retainedByExtent map[int64]map[uint64]*journalHeldSet // extent base -> group -> held ranges
+	heldByGroupBytes map[uint64]int64                     // group -> bytes of its held ranges, gaps included
+	heldRanges       uint64                               // live held ranges on the node
+	punching         []journalReadRange                   // ranges a punch pass is working on
+	punched          map[uint64][]journalReadRange        // extent id -> ranges already punched
+	dirtyExtents     map[int64]struct{}                   // extent bases whose held bytes shrank
+	extentCharges    map[uint64]int64                     // extent id -> bytes the quota charges for it
+	captures         map[uint64]*journalCaptureQueue
+	readRanges       map[*journalReadRange]struct{}
+	retiring         []journalSegmentExtent
+	pins             map[journalPinOwner]journalPinSet
+	pinEpoch         uint64 // Moves under mu with every change of pins; versions the closure memo.
+	releaseEpoch     uint64
+	groupReleases    map[uint64]uint64
+	pinsLoaded       bool
+	writerClosed     bool
+	closed           bool
 
 	// unselectedExtents are extent files recovery left out of its manifest,
 	// kept on disk until the snapshot pins load (open only, no lock).

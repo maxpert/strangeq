@@ -94,10 +94,12 @@ func (s *journalSegmentStorage) retentionStats(punch *journalPunchCounters) Jour
 	end := s.end
 	leased, pinned, deferred := scratch.leased[:0], scratch.pinned[:0], scratch.deferred[:0]
 	oldest := int64(math.MaxInt64)
-	for _, spans := range s.retainedByExtent {
-		for span := range spans {
-			leased = append(leased, journalByteRange{span.start, span.end})
-			oldest = min(oldest, span.start)
+	for _, groups := range s.retainedByExtent {
+		for _, set := range groups {
+			for _, r := range set.ranges {
+				leased = append(leased, journalByteRange{r.start, r.end})
+				oldest = min(oldest, r.start)
+			}
 		}
 	}
 	for span := range s.readRanges {
@@ -110,10 +112,8 @@ func (s *journalSegmentStorage) retentionStats(punch *journalPunchCounters) Jour
 	}
 	for _, queue := range s.captures {
 		for capture := queue.first; capture != nil; capture = capture.next {
-			for _, source := range capture.retired {
-				if source.retiring && !source.released {
-					deferred = append(deferred, journalByteRange{source.span.start, source.span.end})
-				}
+			for _, release := range capture.retired {
+				deferred = append(deferred, journalByteRange{release.span.start, release.span.end})
 			}
 		}
 	}

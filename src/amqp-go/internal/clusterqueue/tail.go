@@ -30,8 +30,8 @@ const (
 // readyTail holds the ready messages after the head (queueState.Ready), in ID order, as
 // pointer-free records. Invariants: every tail ID is greater than every head ID (I1), and the
 // head is empty only when the tail is (I3). Refill moves whole chunks, so chunks[0] starts at
-// the tail's first message. A packed record owns one reference on its run's
-// lease and, when headed, one on its head, exactly as the journalBody it was made from did.
+// the tail's first message. A packed record owns one journal hold on its run's
+// span when the run is held and, when headed, one reference on its head, exactly as the journalBody it was made from did.
 type readyTail struct {
 	chunks []*tailChunk
 	n      int
@@ -47,7 +47,6 @@ type tailRecord struct {
 
 // tailRun is what consecutive packed records with consecutive IDs share.
 type tailRun struct {
-	lease   *spanLease
 	key     [2]int64
 	reader  io.ReaderAt
 	adj     int64
@@ -58,6 +57,7 @@ type tailRun struct {
 	expires int64
 	first   uint16
 	reserve uint16
+	held    bool // every record of the run owns one journal hold on key
 }
 
 // tailChunk is append-only: a record, run, head or general message is never rewritten once
@@ -115,7 +115,7 @@ func (t *readyTail) pushCold(id MessageID, cold *journalBody, reserve uint16, lo
 	r := len(c.runs) - 1
 	if r < 0 || c.n == 0 || c.rec[c.n-1].flags&tailGeneral != 0 || int(c.rec[c.n-1].run) != r ||
 		!c.runs[r].holds(id, c.n, cold, key, adj, reserve) || c.runs[r].expires != expires && (!override || expires == 0 || c.runs[r].expires == 0) {
-		c.runs = append(c.runs, tailRun{lease: cold.lease, key: key, reader: cold.source, adj: adj,
+		c.runs = append(c.runs, tailRun{held: cold.held, key: key, reader: cold.source, adj: adj,
 			hot: cold.hotPayloads, firstID: id, expires: expires, first: uint16(c.n), reserve: reserve})
 		r++
 	}
@@ -136,7 +136,7 @@ func (t *readyTail) pushCold(id MessageID, cold *journalBody, reserve uint16, lo
 }
 
 func (run *tailRun) holds(id MessageID, next int, cold *journalBody, key [2]int64, adj int64, reserve uint16) bool {
-	return run.lease == cold.lease && run.key == key && run.reader == cold.source && run.adj == adj &&
+	return run.held == cold.held && run.key == key && run.reader == cold.source && run.adj == adj &&
 		run.hot == cold.hotPayloads && run.reserve == reserve && id == run.firstID+MessageID(next-int(run.first))
 }
 
@@ -164,7 +164,7 @@ func (c *tailChunk) message(i int, scratch *journalBody) messageState {
 		size:              int(rec.size),
 		checksum:          rec.crc,
 		ref:               clusterproposal.BodyRef{SpanStart: run.key[0], SpanEnd: run.key[1], Offset: rec.off, Size: rec.size, CRC: rec.crc},
-		lease:             run.lease,
+		held:              run.held,
 	}
 	message := messageState{ID: run.firstID + MessageID(i-int(run.first)), cold: scratch, DeadLetterReserve: run.reserve}
 	if rec.flags&tailHeaded != 0 {

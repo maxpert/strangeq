@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/maxpert/amqp-go/internal/clusterpayload"
+	"github.com/maxpert/amqp-go/internal/clusterproposal"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/stretchr/testify/require"
 )
@@ -134,7 +135,8 @@ func goldenClusterWires(t *testing.T) [][]byte {
 	return wires
 }
 
-// spanJournal serves every command as its own span. Span readers start at offset 0.
+// spanJournal serves every command as its own span, and counts the span holds a restore takes
+// and gives back. Its span reader reads at absolute journal offsets.
 type spanJournal struct {
 	data               []byte
 	retained, released int
@@ -153,10 +155,18 @@ func (j *spanJournal) source(wire []byte) io.ReaderAt {
 	return journalSpanCommand{Reader: bytes.NewReader(wire), start: start, end: start + int64(len(wire))}
 }
 
-func (j *spanJournal) retain(start, end int64) (io.ReaderAt, func(), error) {
-	j.retained++
-	return bytes.NewReader(j.data[start:end]), func() { j.released++ }, nil
+func (j *spanJournal) RetainSpan(_, _ int64, n uint32) error {
+	j.retained += int(n)
+	return nil
 }
+
+func (j *spanJournal) ReleaseSpans(holds []clusterproposal.SpanHold) {
+	for _, hold := range holds {
+		j.released += int(hold.N)
+	}
+}
+
+func (j *spanJournal) SpanReader() io.ReaderAt { return bytes.NewReader(j.data) }
 
 func applyGolden(t *testing.T, m *ClusterMachine, wires [][]byte, journal *spanJournal) {
 	t.Helper()
@@ -204,7 +214,7 @@ func TestClusterMachineRefSnapshotRoundTrip(t *testing.T) {
 
 	target := NewClusterMachine()
 	other := &spanJournal{data: journal.data}
-	require.NoError(t, target.RestoreRefs(state, refs, other.retain))
+	require.NoError(t, target.RestoreRefs(state, refs, other))
 	require.Equal(t, m.exchanges, target.exchanges)
 	require.Equal(t, m.exchangeBytes, target.exchangeBytes)
 	require.Equal(t, m.CheckpointCostBytes(), target.CheckpointCostBytes())
@@ -216,9 +226,9 @@ func TestClusterMachineRefSnapshotRoundTrip(t *testing.T) {
 	// A bad ref set leaves both the exchanges and the queues untouched.
 	failing := &spanJournal{data: journal.data}
 	broken := NewClusterMachine()
-	require.Error(t, broken.RestoreRefs(state, refs[:len(refs)-1], failing.retain))
+	require.Error(t, broken.RestoreRefs(state, refs[:len(refs)-1], failing))
 	require.Empty(t, broken.exchanges)
-	require.Equal(t, failing.retained, failing.released, "every lease from the failed restore is released")
+	require.Equal(t, failing.retained, failing.released, "every hold the failed restore took is given back")
 	require.Error(t, broken.RestoreRefs(state[:4], nil, nil))
-	require.Error(t, broken.RestoreRefs(append([]byte{1}, state[1:]...), refs, other.retain))
+	require.Error(t, broken.RestoreRefs(append([]byte{1}, state[1:]...), refs, other))
 }

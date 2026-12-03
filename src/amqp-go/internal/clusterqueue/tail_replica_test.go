@@ -44,10 +44,6 @@ func newRevPair(t *testing.T, spec QueueSpec, prefetch uint32, sessions int) *re
 	return p
 }
 
-func (p *revPair) retain(start, end int64) (io.ReaderAt, func(), error) {
-	return &rangeSpanSource{node: p.node, start: start, end: end}, func() {}, nil
-}
-
 func revSnapshot(t *testing.T, m *Machine) ([]byte, string) {
 	t.Helper()
 	state, refs, err := m.CaptureRefSnapshot()()
@@ -61,7 +57,7 @@ func (p *revPair) restore() {
 	state, refs, err := p.a.CaptureRefSnapshot()()
 	require.NoError(p.t, err)
 	b := &Machine{}
-	require.NoError(p.t, b.RestoreRefs(state, refs, p.retain))
+	require.NoError(p.t, b.RestoreRefs(state, refs, p.node.spanHolds()))
 	b.state.inlineBytes = maxInlineBodyBytes
 	if p.b != nil {
 		p.b.ReleaseJournalSources()
@@ -88,9 +84,11 @@ func (p *revPair) both(cmd []byte, span *rangeSpanSource, what string) QueueResp
 		sa, sb = span, &rangeSpanSource{node: span.node, start: span.start, end: span.end}
 	}
 	ra, err := revRun(p.a, cmd, sa)
+	appliedSource(sa)
 	require.NoError(p.t, err, "log replica: %s", what)
 	if p.b != nil {
 		rb, err := revRun(p.b, cmd, sb)
+		appliedSource(sb)
 		require.NoError(p.t, err, "restored replica: %s", what)
 		require.Equal(p.t, ra, rb, "reply bytes differ between log and restored replica: %s", what)
 	}
@@ -362,7 +360,7 @@ func TestTailRestoredReplicaTracksLogReplica(t *testing.T) {
 					break
 				}
 				if len(m.state.DeadLetters) == 0 {
-					require.Empty(t, m.state.spanLeases, "%s: every span lease is released", who)
+					require.Empty(t, journalHolds(m), "%s: every span lease is released", who)
 					require.Zero(t, m.state.messages, who)
 					require.Zero(t, m.state.bodies, who)
 					require.Zero(t, m.state.coldBytes, who)
@@ -482,7 +480,7 @@ func TestTailExpiryThroughTheTail(t *testing.T) {
 		require.Zero(t, mq.readyBytes, who)
 		require.Zero(t, m.state.messages, who)
 		require.Zero(t, m.state.bodies, who)
-		require.Empty(t, m.state.spanLeases, who)
+		require.Empty(t, journalHolds(m), who)
 	}
 }
 
@@ -551,7 +549,7 @@ func TestTailDiscardTransientWithTail(t *testing.T) {
 			require.NoError(t, err)
 			require.Zero(t, restored.state.messages)
 			require.Zero(t, restored.state.coldBytes)
-			require.Empty(t, restored.state.spanLeases)
+			require.Empty(t, journalHolds(restored))
 		})
 	}
 }

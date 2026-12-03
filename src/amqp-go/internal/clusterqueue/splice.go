@@ -29,11 +29,11 @@ func (b *journalBody) rawLen() int {
 
 // shareSpliced returns a new body that delivers prefix followed by b's
 // delivered bytes from skip on. b is never changed: captures and other
-// messages share it. The new body owns one reference on b's lease and hot entry.
+// messages share it. The new body owns a journal hold of its own on b's span and one reference on b's hot entry.
 //
 // A headed b has no header in its journal record: the caller checked that skip is exactly the
 // head, so the spliced body is prefix followed by the whole record, and it drops the head.
-func (b *journalBody) shareSpliced(skip int, prefix []byte) *journalBody {
+func (b *journalBody) shareSpliced(skip int, prefix []byte, s *machineState) *journalBody {
 	var oldPrefix []byte
 	var oldSkip int
 	if b.splice != nil {
@@ -58,8 +58,8 @@ func (b *journalBody) shareSpliced(skip int, prefix []byte) *journalBody {
 	}
 	next.splice = sp
 	next.size = len(sp.prefix) + sp.rawSize - sp.rawSkip
-	if b.lease != nil {
-		b.lease.refs++
+	if b.held {
+		next.held = s.shareHold(b.ref.SpanStart, b.ref.SpanEnd)
 	}
 	b.hotPayloads.share(b, &next)
 	return &next
@@ -80,7 +80,7 @@ func (m messageState) spliced(id MessageID, skip int, prefix []byte, s *machineS
 		moved.Body = splicedBody(prefix, m.Body, skip)
 		return moved
 	}
-	moved.cold = m.cold.shareSpliced(skip, prefix)
+	moved.cold = m.cold.shareSpliced(skip, prefix, s)
 	if m.inline && s != nil && s.inlineBytes+uint64(stored) <= maxInlineBodyBytes {
 		moved.Body, moved.inline = splicedBody(prefix, m.Body, skip), true
 		s.inlineBytes += uint64(stored)

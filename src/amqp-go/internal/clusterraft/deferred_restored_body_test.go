@@ -106,7 +106,7 @@ func (r *deferredBodyRig) requireReleased() {
 	store.mu.RLock()
 	defer store.mu.RUnlock()
 	require.Empty(r.t, store.captures, "the capture is released after the encode")
-	require.Zero(r.t, store.retainedSourceOwners, "every body lease is released after the encode")
+	require.Zero(r.t, heldRefsTotalLocked(store), "every body lease is released after the encode")
 }
 
 // A restored body is read through a retained source. A later command that

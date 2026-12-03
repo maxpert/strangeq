@@ -21,6 +21,7 @@ type fakeJournal struct {
 	failRetainAt       int // 1-based retain call that fails; 0 never fails
 	onRelease          func()
 	calls              int
+	holds              *retainHolds
 }
 
 // journalSource is a spanSource whose releases also reach the journal's hook.
@@ -29,14 +30,14 @@ type journalSource struct {
 	journal *fakeJournal
 }
 
-func (s journalSource) Retain() (io.ReaderAt, func(), error) {
-	reader, release, err := s.spanSource.Retain()
-	return reader, func() {
-		release()
-		if s.journal.onRelease != nil {
-			s.journal.onRelease()
-		}
-	}, err
+func (s journalSource) SpanHolds() clusterproposal.SpanHolds { return s.journal.spanHolds() }
+
+// spanHolds is the journal's one SpanHolds, which its sources and restores share.
+func (j *fakeJournal) spanHolds() *retainHolds {
+	if j.holds == nil {
+		j.holds = holdsFrom(j.retain)
+	}
+	return j.holds
 }
 
 func (j *fakeJournal) source(wire []byte) journalSource {
@@ -208,9 +209,9 @@ func TestRefSnapshotOmitsBodies(t *testing.T) {
 	require.Less(t, total, count*(1<<10)/50, "no body bytes may travel")
 
 	restored := &Machine{}
-	require.NoError(t, restored.RestoreRefs(state, refs, func(start, end int64) (io.ReaderAt, func(), error) {
+	require.NoError(t, restored.RestoreRefs(state, refs, holdsFrom(func(start, end int64) (io.ReaderAt, func(), error) {
 		return bytes.NewReader(nil), func() {}, nil
-	}))
+	})))
 	require.EqualValues(t, count, restored.state.messages)
 	require.Equal(t, m.state.bodies, restored.state.bodies)
 }
@@ -256,7 +257,7 @@ func TestRefSnapshotRoundTripCounters(t *testing.T) {
 	var j2 fakeJournal
 	j2.data = j.data
 	restored := &Machine{}
-	require.NoError(t, restored.RestoreRefs(state, refs, j2.retain))
+	require.NoError(t, restored.RestoreRefs(state, refs, j2.spanHolds()))
 	a, b := m.state, restored.state
 	require.Equal(t, a.messages, b.messages)
 	require.Equal(t, a.bodies, b.bodies)
@@ -277,7 +278,7 @@ func TestRefSnapshotRoundTripCounters(t *testing.T) {
 	again, againRefs := capture(t, restored)
 	require.Equal(t, state, again)
 	require.Equal(t, refs, againRefs)
-	require.Equal(t, j2.retained, len(m.state.spanLeases), "one retain per distinct span")
+	require.Equal(t, j2.retained, journalHoldCount(restored), "one hold per held body and per live head")
 
 	// The restored machine reads every body back through the retain reader.
 	for _, name := range []string{"jobs", "plain", "scratch"} {
@@ -311,7 +312,7 @@ func TestRefSnapshotRestoreFailsClosedOnRetainError(t *testing.T) {
 	var source fakeJournal
 	m := goldenMachine(t, &source)
 	state, refs := capture(t, m)
-	spans := len(m.state.spanLeases)
+	spans, holds := len(journalHolds(m)), journalHoldCount(m)
 	require.Greater(t, spans, 3)
 
 	var oldJ fakeJournal
@@ -325,7 +326,7 @@ func TestRefSnapshotRestoreFailsClosedOnRetainError(t *testing.T) {
 
 	for _, failAt := range []int{1, 3, spans} {
 		failing := fakeJournal{data: source.data, failRetainAt: failAt}
-		err := target.RestoreRefs(state, refs, failing.retain)
+		err := target.RestoreRefs(state, refs, failing.spanHolds())
 		require.ErrorContains(t, err, "injected retain failure", "fail at %d", failAt)
 		require.Zero(t, failing.live(), "every lease taken before the failure is released (fail at %d)", failAt)
 		after, _ := capture(t, target)
@@ -337,9 +338,9 @@ func TestRefSnapshotRestoreFailsClosedOnRetainError(t *testing.T) {
 	oldJ.onRelease = func() {
 		require.Equal(t, m.state.messages, target.state.messages, "old leases go after the new state is in place")
 	}
-	require.NoError(t, target.RestoreRefs(state, refs, good.retain))
+	require.NoError(t, target.RestoreRefs(state, refs, good.spanHolds()))
 	require.Zero(t, oldJ.live(), "the old leases go only after the swap")
-	require.Equal(t, spans, good.live())
+	require.Equal(t, holds, good.live())
 	after, _ := capture(t, target)
 	require.Equal(t, state, after)
 	target.ReleaseJournalSources()
@@ -354,7 +355,7 @@ func TestRefSnapshotRejectsCorruptInput(t *testing.T) {
 	restore := func(state []byte, refs []clusterproposal.BodyRef) (*Machine, *fakeJournal, error) {
 		target := &Machine{}
 		jj := &fakeJournal{data: j.data}
-		err := target.RestoreRefs(state, refs, jj.retain)
+		err := target.RestoreRefs(state, refs, jj.spanHolds())
 		if err != nil {
 			require.Zero(t, jj.live(), "a failed restore holds no lease")
 		}
@@ -416,7 +417,7 @@ func TestRestoredInlineBodiesStayInlineWhileNewBodiesGetRefs(t *testing.T) {
 
 	j2 := fakeJournal{data: j.data}
 	restored := &Machine{}
-	require.NoError(t, restored.RestoreRefs(state, refs, j2.retain))
+	require.NoError(t, restored.RestoreRefs(state, refs, j2.spanHolds()))
 	again, againRefs := capture(t, restored)
 	require.Equal(t, state, again)
 	require.Equal(t, refs, againRefs)
@@ -485,7 +486,7 @@ func TestRefSnapshotRejectsForgedHeaders(t *testing.T) {
 		target := goldenMachine(t, nil)
 		before, _ := capture(t, target)
 		jj := &fakeJournal{data: j.data}
-		err := target.RestoreRefs(blob, refs, jj.retain)
+		err := target.RestoreRefs(blob, refs, jj.spanHolds())
 		if err != nil {
 			require.Zero(t, jj.live(), "a failed restore holds no lease")
 			after, _ := capture(t, target)

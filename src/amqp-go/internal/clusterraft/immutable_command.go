@@ -1,6 +1,10 @@
 package clusterraft
 
-import "io"
+import (
+	"io"
+
+	"github.com/maxpert/amqp-go/internal/clusterproposal"
+)
 
 // immutableJournalCommandSource certifies allocation provenance only. It must
 // never retain entry.Data: cache eviction must be able to drop the entire array
@@ -29,13 +33,8 @@ func (s *immutableJournalCommandSource) JournalRangeReader() io.ReaderAt {
 	return forwardJournalRangeReader(s.journalCommandReader)
 }
 
-func (s *immutableJournalCommandSource) Retain() (io.ReaderAt, func(), error) {
-	if source, ok := s.journalCommandReader.(interface {
-		Retain() (io.ReaderAt, func(), error)
-	}); ok {
-		return source.Retain()
-	}
-	return s.journalCommandReader, func() {}, nil
+func (s *immutableJournalCommandSource) SpanHolds() clusterproposal.SpanHolds {
+	return forwardSpanHolds(s.journalCommandReader)
 }
 
 func (g *Group) immutableCommandSource(source journalCommandReader, backingCapacity int) journalCommandReader {

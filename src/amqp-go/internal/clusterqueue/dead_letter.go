@@ -62,10 +62,6 @@ func deadLetterNamesBytes(names []string) uint64 {
 	return size
 }
 
-func (m *Machine) stageDeadLetter(q *queueState, message messageState, rejectedAt int64) {
-	m.stageDeadLetterWithReason(q, message, rejectedAt, "")
-}
-
 func (m *Machine) stageDeadLetterWithReason(q *queueState, message messageState, rejectedAt int64, reason string) {
 	s := &m.state
 	s.LastDeadLetter++

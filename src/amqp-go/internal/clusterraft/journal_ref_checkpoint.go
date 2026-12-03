@@ -19,10 +19,9 @@ type RefSnapshotMachine interface {
 	// CaptureRefSnapshot runs under Group.mu. The encoder runs off-lock and
 	// reads no journal bodies.
 	CaptureRefSnapshot() func() (state []byte, refs []clusterproposal.BodyRef, err error)
-	// RestoreRefs re-pins one span per retain call. The reader it returns has
-	// offset 0 equal to the span start.
-	RestoreRefs(state []byte, refs []clusterproposal.BodyRef,
-		retain func(start, end int64) (io.ReaderAt, func(), error)) error
+	// RestoreRefs re-pins the spans of refs through holds and reads them
+	// through holds.SpanReader.
+	RestoreRefs(state []byte, refs []clusterproposal.BodyRef, holds clusterproposal.SpanHolds) error
 }
 
 // forwardJournalSpan lets a command-source wrapper expose the span of the
@@ -35,19 +34,25 @@ func forwardJournalSpan(inner any) (spanStart, spanEnd, base int64) {
 	return 0, 0, 0
 }
 
-// retainBodySpan takes a local lease on one span for a restored machine. Its
-// reader starts at the span start.
-func (s *journalGroupStore) retainBodySpan(start, end int64) (io.ReaderAt, func(), error) {
+// RetainSpan takes n local holds on one span of the group. The holds keep the
+// span readable through SpanReader.
+func (s *journalGroupStore) RetainSpan(start, end int64, n uint32) error {
 	store := s.node.pinStore()
 	if store == nil {
-		return nil, nil, errors.New("body references need a segmented journal")
+		return errors.New("body references need a segmented journal")
 	}
-	lease, err := store.retainSource(journalRetirementRange{group: s.group, start: start, end: end}, nil, false)
-	if err != nil {
-		return nil, nil, err
-	}
-	return lease, lease.retire, nil
+	return store.retainSpan(journalRetirementRange{group: s.group, start: start, end: end}, n)
 }
+
+// ReleaseSpans drops holds RetainSpan took, under one storage lock.
+func (s *journalGroupStore) ReleaseSpans(holds []clusterproposal.SpanHold) {
+	if len(holds) != 0 {
+		s.node.pinStore().releaseSpans(s.group, holds)
+	}
+}
+
+// SpanReader is the node's shared journal reader, at absolute offsets.
+func (s *journalGroupStore) SpanReader() io.ReaderAt { return s.node.reader }
 
 // stageCaptured runs a captured encoder off-lock and stages its result. The
 // caller keeps its capture pinned until this returns, which is after registerPins succeeded
@@ -132,7 +137,7 @@ func (g *Group) restoreSnapshot(snapshot *pb.Snapshot) (uint64, error) {
 		if !ok {
 			return 0, errors.New("raft snapshot holds body references but the machine cannot restore them")
 		}
-		return container.configIndex, machine.RestoreRefs(container.state, container.refs, g.store.retainBodySpan)
+		return container.configIndex, machine.RestoreRefs(container.state, container.refs, g.store)
 	}
 	confIndex, data, err := decodeSnapshot(snapshot)
 	if err != nil {

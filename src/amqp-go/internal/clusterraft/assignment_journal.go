@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/maxpert/amqp-go/internal/clusterproposal"
 	"go.etcd.io/raft/v3"
 )
 
@@ -39,13 +40,8 @@ func (s *assignmentJournalSource) JournalRangeReader() io.ReaderAt {
 	return forwardJournalRangeReader(s.journalCommandReader)
 }
 
-func (s *assignmentJournalSource) Retain() (io.ReaderAt, func(), error) {
-	if source, ok := s.journalCommandReader.(interface {
-		Retain() (io.ReaderAt, func(), error)
-	}); ok {
-		return source.Retain()
-	}
-	return s, func() {}, nil
+func (s *assignmentJournalSource) SpanHolds() clusterproposal.SpanHolds {
+	return forwardSpanHolds(s.journalCommandReader)
 }
 
 // Forward only the scalar provenance certificate, never the backing bytes.

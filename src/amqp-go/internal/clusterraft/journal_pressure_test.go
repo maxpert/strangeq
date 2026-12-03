@@ -17,13 +17,13 @@ func TestGroupSpanReleasesCountLastLeaseOnly(t *testing.T) {
 	other.group = env.groupID + 1
 
 	require.Zero(t, store.groupSpanReleases(env.groupID))
-	first, err := store.retainSource(span, nil, false)
+	first, err := retainForTest(store, span)
 	require.NoError(t, err)
 	defer first.release()
-	second, err := store.retainSource(span, nil, false)
+	second, err := retainForTest(store, span)
 	require.NoError(t, err)
 	defer second.release()
-	third, err := store.retainSource(other, nil, false)
+	third, err := retainForTest(store, other)
 	require.NoError(t, err)
 	defer third.release()
 	store.mu.RLock()
@@ -42,12 +42,14 @@ func TestGroupSpanReleasesCountLastLeaseOnly(t *testing.T) {
 	third.release()
 	require.Equal(t, uint64(1), store.groupSpanReleases(other.group))
 
-	// A read lease is one more owner of the span; it must not count while a
-	// real lease is still held, and counts only as the last release.
-	held, err := store.retainSource(span, nil, false)
+	// A read through the shared reader is not a release of the span: it must
+	// not count while a hold is still live, and the hold counts only when it
+	// is released (ruling (b): per-read ownership is gone, reads only pin an
+	// issued range).
+	held, err := retainForTest(store, span)
 	require.NoError(t, err)
 	defer held.release()
-	_, err = held.ReadAt(make([]byte, 8), 0)
+	_, err = env.node.reader.ReadAt(make([]byte, 8), span.start)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), store.groupSpanReleases(env.groupID), "a finished read leaves the counter alone")
 	held.release()

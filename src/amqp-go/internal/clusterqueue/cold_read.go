@@ -147,6 +147,9 @@ func (b *journalBody) journalRange() (io.ReaderAt, int64, bool) {
 
 // journalRangeOf is journalRange for a range that starts at offset of source.
 func journalRangeOf(source io.ReaderAt, offset int64) (io.ReaderAt, int64, bool) {
+	if ranged, ok := source.(*journalRangeReader); ok {
+		return ranged.ReaderAt, offset, true
+	}
 	span, ok := source.(journalSpanSource)
 	if !ok {
 		return nil, 0, false

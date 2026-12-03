@@ -97,7 +97,7 @@ func restoreFrom(t *testing.T, f *spliceFix) (*Machine, *fakeJournal) {
 	state, refs := capture(t, f.m)
 	rj := &fakeJournal{data: f.j.data}
 	restored := &Machine{}
-	require.NoError(t, restored.RestoreRefs(state, refs, rj.retain))
+	require.NoError(t, restored.RestoreRefs(state, refs, rj.spanHolds()))
 	return restored, rj
 }
 
@@ -132,8 +132,10 @@ func TestRefSnapshotSplicedRoundTrip(t *testing.T) {
 	for _, ref := range refs {
 		distinct[[2]int64{ref.SpanStart, ref.SpanEnd}] = true
 	}
-	require.Len(t, restored.state.spanLeases, len(distinct), "one lease per span")
-	require.Equal(t, len(distinct), rj.live())
+	require.Len(t, journalHolds(restored), len(distinct), "every ref's span is held")
+	// I2 (mems3-ruling.md:98): one journal hold per held body and per live head, not one per span.
+	require.Equal(t, journalHoldCount(restored), rj.live())
+	require.Greater(t, rj.live(), len(distinct), "spans shared by several bodies hold once per body")
 
 	// Draining the restored machine returns every counter and releases every lease.
 	for _, name := range slices.Sorted(maps.Keys(restored.state.Queues)) {
@@ -145,7 +147,7 @@ func TestRefSnapshotSplicedRoundTrip(t *testing.T) {
 	require.Zero(t, restored.state.bodies)
 	require.Zero(t, restored.state.unrefBytes)
 	require.Zero(t, restored.state.packingSavings)
-	require.Empty(t, restored.state.spanLeases)
+	require.Empty(t, journalHolds(restored))
 	require.Zero(t, rj.live())
 }
 
@@ -228,7 +230,7 @@ func TestRefSnapshotRejectsBadSplice(t *testing.T) {
 		target.publish(rawRecord(40<<10, 99))
 		before, _ := capture(t, target.m)
 		jj := &fakeJournal{data: journal}
-		err := target.m.RestoreRefs(blob, refs, jj.retain)
+		err := target.m.RestoreRefs(blob, refs, jj.spanHolds())
 		if err != nil {
 			require.Zero(t, jj.live(), "a failed restore holds no lease")
 			after, _ := capture(t, target.m)

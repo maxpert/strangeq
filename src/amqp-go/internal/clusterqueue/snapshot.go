@@ -79,7 +79,7 @@ func (m *Machine) EstimatedSnapshotBytes() uint64 {
 }
 
 // Restore is RestoreRefs for a state with no refs.
-func (m *Machine) Restore(data []byte) error { return m.RestoreRefs(data, nil, refuseRetain) }
+func (m *Machine) Restore(data []byte) error { return m.RestoreRefs(data, nil, nil) }
 
 // swapState installs a fully built state, then releases the old state's leases.
 func (m *Machine) swapState(state *machineState) {

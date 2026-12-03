@@ -4,10 +4,10 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
-	"io"
 	"testing"
 
 	"github.com/maxpert/amqp-go/internal/clusterpayload"
+	"github.com/maxpert/amqp-go/internal/clusterproposal"
 
 	"github.com/stretchr/testify/require"
 )
@@ -148,12 +148,13 @@ type deadLetterRetainFailure struct {
 
 func (r *deadLetterRetainFailure) JournalSpan() (int64, int64, int64) { return 0, r.Size(), 0 }
 
-func (r *deadLetterRetainFailure) Retain() (io.ReaderAt, func(), error) {
-	r.count++
-	if r.count == 1 {
-		return nil, nil, r.err
-	}
-	return r, func() {}, nil
+func (r *deadLetterRetainFailure) SpanHolds() clusterproposal.SpanHolds {
+	return failHolds(func() error {
+		if r.count++; r.count == 1 {
+			return r.err
+		}
+		return nil
+	})
 }
 
 func TestDeadLetterPublishBatchStorageFailureSuppressesReply(t *testing.T) {

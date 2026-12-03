@@ -188,7 +188,7 @@ func (r *wideRun) cycle(step int) {
 		target = newWideMachine(r.hotCycled)
 		r.stats.restoredFresh++
 	}
-	require.NoError(r.t, target.RestoreRefs(state, refs, r.journal.retain), "cycle at step %d", step)
+	require.NoError(r.t, target.RestoreRefs(state, refs, r.journal.spanHolds()), "cycle at step %d", step)
 	if target != r.cycled {
 		r.cycled.ReleaseJournalSources()
 	}
@@ -842,8 +842,8 @@ func runWideDeterminism(t *testing.T, seed uint64, steps int, stats *wideStats) 
 	}
 	r.cycle(steps)
 	require.NotEmpty(t, r.ref.state.Queues)
-	for _, lease := range r.cycled.state.spanLeases {
-		require.Positive(t, lease.refs)
+	for _, holds := range journalHolds(r.cycled) {
+		require.Positive(t, holds)
 	}
 	r.ref.ReleaseJournalSources()
 	r.cycled.ReleaseJournalSources()

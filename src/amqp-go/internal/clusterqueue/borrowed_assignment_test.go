@@ -82,7 +82,7 @@ func TestBorrowedAssignmentSaturatedPinsNeverWaitOrInflateBudget(t *testing.T) {
 	require.NoError(t, err)
 	entry := m.state.Queues[queueName].Sessions[1].Flights[1].cold.hotPayload
 	charge := cache.bytes
-	cold, err := (journalBodyOrigin{source: &hotPayloadSource{Reader: bytes.NewReader(body)}, hotPayloads: cache}).message(99, body)
+	cold, err := (journalBodyOrigin{source: &hotPayloadSource{Reader: bytes.NewReader(body)}, hotPayloads: cache, state: &machineState{}}).message(99, body)
 	require.NoError(t, err)
 	require.Nil(t, cold.cold.hotPayload, "no free bytes means cold admission, with no copy or wait")
 	require.False(t, entry.linked)

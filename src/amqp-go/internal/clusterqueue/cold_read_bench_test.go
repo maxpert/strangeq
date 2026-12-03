@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+
+	"github.com/maxpert/amqp-go/internal/clusterproposal"
 )
 
 // coldBenchJournal is a journal file that counts ReadAt calls, so every read
@@ -32,7 +34,7 @@ func (s *coldBenchSource) ReadAt(p []byte, x int64) (int, error) {
 	return s.journal.ReadAt(p, s.start+x)
 }
 func (s *coldBenchSource) JournalSpan() (int64, int64, int64)   { return s.start, s.end, s.start }
-func (s *coldBenchSource) Retain() (io.ReaderAt, func(), error) { return s, func() {}, nil }
+func (s *coldBenchSource) SpanHolds() clusterproposal.SpanHolds { return nopSpanHolds{} }
 func (s *coldBenchSource) JournalRangeReader() io.ReaderAt      { return s.journal }
 
 // BenchmarkColdClaimBatchEncode measures one publish batch, a claim whose

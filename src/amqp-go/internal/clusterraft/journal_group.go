@@ -518,10 +518,10 @@ func (s *journalGroupStore) commandSource(entry *pb.Entry) (journalCommandReader
 	offset := ref.offset + int64(ref.dataOffset) + int64(proposalSize)
 	size := int64(ref.dataSize - proposalSize)
 	section := io.NewSectionReader(s.node.reader, offset, size)
-	if reader, ok := s.node.reader.(*journalSegmentReader); ok {
+	if _, ok := s.node.reader.(*journalSegmentReader); ok {
 		return &journalSegmentCommandSource{
 			SectionReader: section,
-			owner:         reader.store,
+			holds:         s,
 			span:          journalRetirementRange{group: s.group, start: offset, end: offset + size},
 		}, nil
 	}

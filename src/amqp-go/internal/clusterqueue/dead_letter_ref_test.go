@@ -314,13 +314,7 @@ func TestDeadLetterRefMoveValidation(t *testing.T) {
 		move := func(i int) DeadLetterRefRecord {
 			return DeadLetterRefRecord{Move: ids[i], Skip: 21, Prefix: validPrefix(records[i], 80, 1)}
 		}
-		liveRefs := func() (n int) {
-			for _, l := range f.m.state.spanLeases {
-				n += l.refs
-			}
-			return n
-		}
-		before, refs := mustSnapshot(t, f.m), liveRefs()
+		before, refs := mustSnapshot(t, f.m), journalHoldCount(f.m)
 
 		f.m.state.splicedBytes = maxSplicedBytes - 79
 		reply := f.moveRefs(spliceDLQ, move(0))
@@ -328,7 +322,7 @@ func TestDeadLetterRefMoveValidation(t *testing.T) {
 		require.Zero(t, reply.Count)
 		f.m.state.splicedBytes = 0
 		require.Equal(t, before, mustSnapshot(t, f.m), "a refusal changes nothing")
-		require.Equal(t, refs, liveRefs(), "a refusal takes no lease reference")
+		require.Equal(t, refs, journalHoldCount(f.m), "a refusal takes no journal hold")
 
 		f.m.state.splicedBytes = maxSplicedBytes - 80
 		require.NoError(t, f.moveRefs(spliceDLQ, move(0)).Err(), "exactly at the cap is accepted")
@@ -384,7 +378,7 @@ func bigPrefixSized(n, size int) []byte {
 }
 
 // publishRefBatch publishes n raw 4 KiB messages as one batch and dead-letters them all.
-func publishRefBatch(f *spliceFix, n int) ([]PublishRecord, []uint64, *spanLease) {
+func publishRefBatch(f *spliceFix, n int) ([]PublishRecord, []uint64, [2]int64) {
 	records := make([]PublishRecord, n)
 	bodies := make([][]byte, n)
 	for i := range records {
@@ -392,14 +386,15 @@ func publishRefBatch(f *spliceFix, n int) ([]PublishRecord, []uint64, *spanLease
 		bodies[i] = records[i].stored()
 	}
 	f.publishBatch(bodies)
-	require.Equal(f.t, 1, f.j.retained, "one Retain for the batch")
+	require.Equal(f.t, n, f.j.retained, "one hold per body of the batch")
 	ids := f.reject(queueName, n)
-	var lease *spanLease
-	for _, l := range f.m.state.spanLeases {
-		lease = l
+	holds := journalHolds(f.m)
+	require.Len(f.t, holds, 1, "the batch is one span")
+	var span [2]int64
+	for span = range holds {
 	}
-	require.EqualValues(f.t, n, lease.refs, "the pending dead letters hold the span")
-	return records, ids, lease
+	require.Equal(f.t, n, holds[span], "the pending dead letters hold the span")
+	return records, ids, span
 }
 
 func (f *spliceFix) moveAllRefs(target string, records []PublishRecord, ids []uint64) {
@@ -421,19 +416,20 @@ func TestDeadLetterRefMoveLeaseAccounting(t *testing.T) {
 			t.Run(name+"/single", func(t *testing.T) {
 				f := newSpliceFix(t, spliceOpts{hot: hot})
 				f.declare(spliceDLQ, false)
-				records, ids, lease := publishRefBatch(f, n)
+				records, ids, span := publishRefBatch(f, n)
 				for _, id := range ids {
 					f.plan(id, spliceDLQ)
 				}
 				// Each move shares the span, then the completed source gives its share back.
 				f.moveAllRefs(spliceDLQ, records, ids)
-				require.EqualValues(t, n, lease.refs)
-				require.Zero(t, f.j.released)
+				require.Equal(t, n, journalHolds(f.m)[span])
+				require.Equal(t, n, f.j.released, "each completed source gives its hold back")
 				require.Empty(t, f.m.state.DeadLetters)
 				require.EqualValues(t, n*100, f.m.state.splicedBytes)
 				f.releaseAll(release, spliceDLQ, n)
-				require.Equal(t, 1, f.j.released, "exactly one release at the end")
-				require.Empty(t, f.m.state.spanLeases)
+				require.Equal(t, 2*n, f.j.released, "the last body gives the last hold back")
+				require.Zero(t, f.j.live())
+				require.Empty(t, journalHolds(f.m))
 				require.Zero(t, f.m.state.splicedBytes)
 				if hot {
 					require.Zero(t, f.cache.bytes)
@@ -443,23 +439,24 @@ func TestDeadLetterRefMoveLeaseAccounting(t *testing.T) {
 				f := newSpliceFix(t, spliceOpts{hot: hot})
 				f.declare(spliceDLQ, false)
 				f.declare(spliceDLQ2, false)
-				records, ids, lease := publishRefBatch(f, n)
+				records, ids, span := publishRefBatch(f, n)
 				for _, id := range ids {
 					f.plan(id, spliceDLQ, spliceDLQ2)
 				}
 				f.moveAllRefs(spliceDLQ, records, ids)
-				require.EqualValues(t, 2*n, lease.refs, "sources stay pending, each target holds its own share")
+				require.Equal(t, 2*n, journalHolds(f.m)[span], "sources stay pending, each target holds its own share")
 				require.Len(t, f.m.state.DeadLetters, n)
 				f.moveAllRefs(spliceDLQ2, records, ids)
-				require.EqualValues(t, 2*n, lease.refs, "each source gives its share back inside its last record")
+				require.Equal(t, 2*n, journalHolds(f.m)[span], "each source gives its share back inside its last record")
 				require.Empty(t, f.m.state.DeadLetters)
-				require.Zero(t, f.j.released)
+				require.Equal(t, n, f.j.released)
 				f.releaseAll(release, spliceDLQ, n)
-				require.EqualValues(t, n, lease.refs)
-				require.Zero(t, f.j.released)
+				require.Equal(t, n, journalHolds(f.m)[span])
+				require.Equal(t, 2*n, f.j.released)
 				f.releaseAll(release, spliceDLQ2, n)
-				require.Equal(t, 1, f.j.released, "exactly one release after the last body")
-				require.Empty(t, f.m.state.spanLeases)
+				require.Equal(t, 3*n, f.j.released, "the last body gives the last hold back")
+				require.Zero(t, f.j.live())
+				require.Empty(t, journalHolds(f.m))
 				require.Zero(t, f.m.state.splicedBytes)
 				require.Zero(t, f.m.state.messages)
 				require.Zero(t, f.m.state.coldBytes)

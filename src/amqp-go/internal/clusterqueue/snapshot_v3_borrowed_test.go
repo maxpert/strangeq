@@ -72,7 +72,7 @@ func (b *borrowSnapshotBase) restore(t *testing.T, blob []byte, refs []clusterpr
 	target.borrow(coldQueue, target.env(coldQueue, 77))
 	before, _ := capture(t, target.m)
 	jj := &fakeJournal{data: b.j.data}
-	err := target.m.RestoreRefs(blob, refs, jj.retain)
+	err := target.m.RestoreRefs(blob, refs, jj.spanHolds())
 	if err != nil {
 		require.Zero(t, jj.live(), "a failed restore holds no lease")
 		after, _ := capture(t, target.m)
@@ -126,7 +126,7 @@ func TestRefSnapshotBorrowedRoundTrip(t *testing.T) {
 	require.Len(t, refs, 1)
 	restored := &Machine{}
 	jj := &fakeJournal{data: j.data}
-	require.NoError(t, restored.RestoreRefs(state, refs, jj.retain))
+	require.NoError(t, restored.RestoreRefs(state, refs, jj.spanHolds()))
 	again, againRefs := capture(t, restored)
 	require.Equal(t, state, again, "the v3 snapshot round-trips byte for byte")
 	require.Equal(t, refs, againRefs)
@@ -180,7 +180,7 @@ func TestRefSnapshotBorrowedRoundTrip(t *testing.T) {
 		other.borrow(borrowQueue, other.env(borrowQueue, 500))
 		other.settle(borrowQueue, AckMessage, other.claim(borrowQueue))
 		other.borrow(borrowQueue, other.env(borrowQueue, 501))
-		require.NoError(t, other.m.RestoreRefs(state, refs, (&fakeJournal{data: j.data}).retain))
+		require.NoError(t, other.m.RestoreRefs(state, refs, (&fakeJournal{data: j.data}).spanHolds()))
 		requireBorrowState(t, other.m)
 		again, _ := capture(t, other.m)
 		require.Equal(t, state, again)

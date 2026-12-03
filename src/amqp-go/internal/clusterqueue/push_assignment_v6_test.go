@@ -224,7 +224,7 @@ func TestV6SnapshotRoundTripDefaultMachine(t *testing.T) {
 	state, refs, err := m.CaptureRefSnapshot()()
 	require.NoError(t, err)
 	restored := &Machine{}
-	require.NoError(t, restored.RestoreRefs(state, refs, (&fakeJournal{}).retain))
+	require.NoError(t, restored.RestoreRefs(state, refs, (&fakeJournal{}).spanHolds()))
 	rq := restored.state.Queues[queueName]
 	require.Equal(t, q.pushEligible, rq.pushEligible)
 	require.Equal(t, q.LastAssignedSession, rq.LastAssignedSession)

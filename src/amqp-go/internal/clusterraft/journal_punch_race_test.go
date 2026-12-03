@@ -74,7 +74,7 @@ func tolerable(err error) bool {
 
 // lease retains a random live body under the machine lock, so the machine's own
 // lease keeps the span alive until this one is taken.
-func (r *punchRace) lease(rng *rand.Rand) (*journalRetainedSource, clusterproposal.BodyRef, bool, error) {
+func (r *punchRace) lease(rng *rand.Rand) (*testSpanHold, clusterproposal.BodyRef, bool, error) {
 	m := r.machine
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -82,7 +82,7 @@ func (r *punchRace) lease(rng *rand.Rand) (*journalRetainedSource, clusterpropos
 		return nil, clusterproposal.BodyRef{}, false, nil
 	}
 	ref := m.msgs[m.order[rng.IntN(len(m.order))]].ref
-	lease, err := r.store.retainSource(journalRetirementRange{group: punchRaceGroup, start: ref.SpanStart, end: ref.SpanEnd}, nil, false)
+	lease, err := retainForTest(r.store, journalRetirementRange{group: punchRaceGroup, start: ref.SpanStart, end: ref.SpanEnd})
 	if err != nil {
 		return nil, ref, false, fmt.Errorf("a live body could not be leased: %w", err)
 	}
@@ -203,7 +203,7 @@ func (r *punchRace) start() {
 				}
 				return err
 			}
-			lease, err := r.store.retainSource(span, nil, false)
+			lease, err := retainForTest(r.store, span)
 			if err != nil {
 				r.lost.Add(1) // the extent was reclaimed or fenced before the lease landed
 				return nil

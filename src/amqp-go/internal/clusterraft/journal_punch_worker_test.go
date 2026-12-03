@@ -44,7 +44,7 @@ type punchFixture struct {
 	reader      *journalSegmentReader
 	store       *journalSegmentStorage
 	extentBytes int64
-	leases      map[uint64][]*journalRetainedSource
+	leases      map[uint64][]*testSpanHold
 	spans       map[uint64][]journalRetirementRange
 }
 
@@ -64,7 +64,7 @@ func newPunchFixture(t *testing.T, sealed int, limit int64, hooks journalSegment
 	output, reader, _ := openTestRetainedJournalSegments(t, t.TempDir(), true, extentBytes, limit, hooks, nil)
 	f := &punchFixture{
 		t: t, output: output, reader: reader, store: reader.store, extentBytes: extentBytes,
-		leases: map[uint64][]*journalRetainedSource{}, spans: map[uint64][]journalRetirementRange{},
+		leases: map[uint64][]*testSpanHold{}, spans: map[uint64][]journalRetirementRange{},
 	}
 	for i := 0; i <= sealed; i++ {
 		frame, locations, err := encodeJournalFrame(nil, uint64(i+1), records)
@@ -76,7 +76,7 @@ func newPunchFixture(t *testing.T, sealed int, limit int64, hooks journalSegment
 		}
 		for j, record := range records {
 			span := journalRetirementRange{group: record.group, start: base + locations[j].offset, end: base + locations[j].offset + int64(locations[j].size)}
-			lease, err := f.store.retainSource(span, nil, false)
+			lease, err := retainForTest(f.store, span)
 			require.NoError(t, err)
 			f.leases[record.group] = append(f.leases[record.group], lease)
 			f.spans[record.group] = append(f.spans[record.group], span)
@@ -268,7 +268,7 @@ func TestPunchSyncFailureFailsStorage(t *testing.T) {
 	require.Equal(t, before, f.used(), "an unsynced punch frees nothing")
 	require.Equal(t, charges, f.sealedCharges())
 	require.Zero(t, f.punchingRanges())
-	_, err := f.store.retainSource(f.spans[punchTestGroupB][0], nil, false)
+	_, err := retainForTest(f.store, f.spans[punchTestGroupB][0])
 	require.ErrorIs(t, err, syncErr, "a failed journal refuses new leases")
 }
 
@@ -399,7 +399,7 @@ func TestForcedSealFreedBytesUsesRemainingCharge(t *testing.T) {
 	w := &journalSegmentOutput{store: store, index: index}
 	require.Equal(t, int64(1000+150+1000), w.forcedSealFreedBytes(), "a punched extent frees only what it still charges")
 
-	store.retainedByExtent = map[int64]map[journalRetirementRange]uint64{0: {{group: 1, start: 10, end: 20}: 1}}
+	holdSpansForTest(t, store, 0, journalRetirementRange{group: 1, start: 10, end: 20}, 1)
 	require.Equal(t, int64(150+1000), w.forcedSealFreedBytes(), "a held extent frees nothing")
 }
 

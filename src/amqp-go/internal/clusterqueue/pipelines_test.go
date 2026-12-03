@@ -303,7 +303,7 @@ func TestSessionRingSnapshotRoundTrip(t *testing.T) {
 	require.Equal(t, state, again, "a snapshot has one encoding")
 
 	restored := &Machine{}
-	require.NoError(t, restored.RestoreRefs(state, refs, (&fakeJournal{}).retain))
+	require.NoError(t, restored.RestoreRefs(state, refs, (&fakeJournal{}).spanHolds()))
 	after, _ := capture(t, restored)
 	require.Equal(t, state, after, "restore then capture is byte-identical")
 	require.Equal(t, m.state.Queues[queueName].Sessions[1].Ring, restored.state.Queues[queueName].Sessions[1].Ring)
@@ -343,7 +343,7 @@ func TestSessionRingRejectsForgedSnapshots(t *testing.T) {
 	state, refs := capture(t, m)
 	ring := func(h *refSnapshotHeader) *[]ringEntry { return &h.State.Queues[queueName].Sessions[1].Ring }
 	restore := func(blob []byte) error {
-		return (&Machine{}).RestoreRefs(blob, refs, (&fakeJournal{}).retain)
+		return (&Machine{}).RestoreRefs(blob, refs, (&fakeJournal{}).spanHolds())
 	}
 	require.NoError(t, restore(forgeRefHeader(t, state, func(*refSnapshotHeader) {})))
 	for name, mutate := range map[string]func(*refSnapshotHeader){

@@ -62,13 +62,8 @@ type journalBodyChecksumSource struct {
 func (s *journalBodyChecksumSource) ReadAt(p []byte, offset int64) (int, error) {
 	return s.source.ReadAt(p, offset)
 }
-func (s *journalBodyChecksumSource) Retain() (io.ReaderAt, func(), error) {
-	if source, ok := s.source.(interface {
-		Retain() (io.ReaderAt, func(), error)
-	}); ok {
-		return source.Retain()
-	}
-	return s.source, func() {}, nil
+func (s *journalBodyChecksumSource) SpanHolds() clusterproposal.SpanHolds {
+	return forwardSpanHolds(s.source)
 }
 func (s *journalBodyChecksumSource) JournalSpan() (spanStart, spanEnd, base int64) {
 	return forwardJournalSpan(s.source)

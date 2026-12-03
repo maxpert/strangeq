@@ -1,6 +1,9 @@
 package clusterraft
 
-import "fmt"
+import (
+	"fmt"
+	"math"
+)
 
 // Bound metadata for issued reads, including callers waiting for a disk slot.
 // The existing owner pin still protects lifetime; this table protects ranges.
@@ -55,13 +58,29 @@ func (s *journalSegmentStorage) trackReadRangeLocked(start, end int64) (func(), 
 }
 
 // Captures are ordered by when they copy queue state under Group.mu. An
-// ACK hands the body's lease to the newest capture that could have seen it.
-// Completed captures release those leases in order, even if a later capture
+// ACK hands the body's holds to the newest capture that could have seen it.
+// Completed captures release those holds in order, even if a later capture
 // finishes first. Captures in other groups never retain the body's segment.
 type journalCapture struct {
 	prev, next *journalCapture
-	retired    []*journalRetainedSource
+	retired    []journalDeferredRelease
 	done       bool
+}
+
+// journalDeferredRelease is n holds on span whose release waits for a capture.
+type journalDeferredRelease struct {
+	span journalRetirementRange
+	n    uint32
+}
+
+// defer_ hands n holds on span to the capture. Consecutive releases of one
+// span share an entry. The caller holds s.mu.
+func (c *journalCapture) deferRelease(span journalRetirementRange, n uint32) {
+	if last := len(c.retired) - 1; last >= 0 && c.retired[last].span == span && c.retired[last].n <= math.MaxUint32-n {
+		c.retired[last].n += n
+		return
+	}
+	c.retired = append(c.retired, journalDeferredRelease{span: span, n: n})
 }
 
 type journalCaptureQueue struct {
@@ -105,9 +124,8 @@ func (s *journalSegmentStorage) pinCapture(group uint64) (func(), error) {
 		}
 		capture.done = true
 		if capture.prev == nil {
-			for _, source := range capture.retired {
-				source.released = true
-				s.releaseSourceLocked(source)
+			for _, release := range capture.retired {
+				s.releaseSpanLocked(s.heldExtentBaseLocked(release.span), release.span, release.n)
 			}
 			queue.first = capture.next
 		} else {

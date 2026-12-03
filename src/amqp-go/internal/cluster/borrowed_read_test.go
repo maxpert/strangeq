@@ -2,7 +2,6 @@ package cluster
 
 import (
 	"context"
-	"io"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -64,8 +63,8 @@ func (m queryOnlyMachine) CaptureRefSnapshot() func() ([]byte, []clusterproposal
 }
 
 func (m queryOnlyMachine) RestoreRefs(state []byte, refs []clusterproposal.BodyRef,
-	retain func(start, end int64) (io.ReaderAt, func(), error)) error {
-	return m.Machine.(queueMachine).RestoreRefs(state, refs, retain)
+	holds clusterproposal.SpanHolds) error {
+	return m.Machine.(queueMachine).RestoreRefs(state, refs, holds)
 }
 
 func borrowedRequest(t *testing.T) []byte {

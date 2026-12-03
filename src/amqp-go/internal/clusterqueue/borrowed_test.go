@@ -780,7 +780,7 @@ func TestBorrowOutboxCompactsOnlyInApply(t *testing.T) {
 
 	// The snapshot holds the live entries only, so a restore starts compact.
 	restored := &Machine{}
-	require.NoError(t, restored.RestoreRefs(state, nil, (&fakeJournal{}).retain))
+	require.NoError(t, restored.RestoreRefs(state, nil, (&fakeJournal{}).spanHolds()))
 	require.Len(t, restored.state.BorrowReleases, 136)
 	require.Zero(t, restored.state.releaseRemoved)
 	require.Equal(t, outbox(f.m), restored.state.BorrowReleases)

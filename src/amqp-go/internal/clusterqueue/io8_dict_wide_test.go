@@ -52,7 +52,7 @@ func TestIO8DictWideSectionNeverPanics(t *testing.T) {
 				f.publishWire(frame)
 				state, refs := capture(t, f.m)
 				restored := &Machine{}
-				require.NoError(t, restored.RestoreRefs(state, refs, f.j.retain))
+				require.NoError(t, restored.RestoreRefs(state, refs, f.j.spanHolds()))
 				require.Equal(t, want, drainOn(f, restored, len(want)))
 			})
 		})

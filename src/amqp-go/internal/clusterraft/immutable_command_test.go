@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/maxpert/amqp-go/internal/clusterproposal"
 	"github.com/stretchr/testify/require"
 )
 
@@ -69,15 +70,20 @@ func TestImmutableCommandCapabilityRequiresOptInAndIsolatedProcessOwner(t *testi
 				require.Equal(t, len(key{}), machine.prefix)
 				require.Equal(t, cap(command)+len(key{}), machine.capacity)
 				// Forwarding provenance through assignment sources must also
-				// preserve real segment ownership, not turn Retain into a no-op.
-				retainer := machine.sources[0].(interface {
-					Retain() (io.ReaderAt, func(), error)
-				})
-				retained, release, err := retainer.Retain()
-				require.NoError(t, err)
-				require.IsType(t, &journalRetainedSource{}, retained)
-				requireJournaledCommand(t, retained, command)
-				release()
+				// preserve real segment ownership, not turn SpanHolds into a no-op.
+				holds := machine.sources[0].(interface {
+					SpanHolds() clusterproposal.SpanHolds
+				}).SpanHolds()
+				require.NotNil(t, holds)
+				span := machine.sources[0].(interface{ JournalSpan() (int64, int64, int64) })
+				start, end, base := span.JournalSpan()
+				require.NoError(t, holds.RetainSpan(start, end, 1))
+				store := node.store.pinStore()
+				held := journalRetirementRange{group: 11, start: start, end: end}
+				require.NotZero(t, spanHoldRefs(store, held), "RetainSpan takes a real hold")
+				requireJournaledCommand(t, io.NewSectionReader(holds.SpanReader(), base, int64(len(command))), command)
+				holds.ReleaseSpans([]clusterproposal.SpanHold{{Start: start, End: end, N: 1}})
+				require.Zero(t, spanHoldRefs(store, held), "the release drops it")
 				require.NoError(t, node.RequireFullDurability())
 				_, err = group.Propose(t.Context(), []byte("after peer activation fence"))
 				require.NoError(t, err)

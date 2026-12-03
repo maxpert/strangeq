@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"testing"
 
+	"github.com/maxpert/amqp-go/internal/clusterproposal"
 	"github.com/stretchr/testify/require"
 )
 
@@ -26,7 +27,7 @@ func (s *countedCommandSource) ReadAt(data []byte, offset int64) (int, error) {
 // The command is the whole span, as in a journal-backed source.
 func (s *countedCommandSource) JournalSpan() (int64, int64, int64) { return 0, s.Size(), 0 }
 
-func (s *countedCommandSource) Retain() (io.ReaderAt, func(), error) { return s, func() {}, nil }
+func (s *countedCommandSource) SpanHolds() clusterproposal.SpanHolds { return nopSpanHolds{} }
 
 func TestJournaledBatchKeepsBodiesOffHeapAndReadsOnlyForReply(t *testing.T) {
 	cold, session := claimBatchFixture(t, 2)
@@ -71,9 +72,9 @@ func TestJournaledBatchKeepsBodiesOffHeapAndReadsOnlyForReply(t *testing.T) {
 	require.Len(t, refs, 2, "a snapshot names its bodies by ref")
 	require.Less(t, len(state), len(first), "a snapshot carries no body bytes")
 	restored := &Machine{}
-	require.NoError(t, restored.RestoreRefs(state, refs, func(start, end int64) (io.ReaderAt, func(), error) {
+	require.NoError(t, restored.RestoreRefs(state, refs, holdsFrom(func(start, end int64) (io.ReaderAt, func(), error) {
 		return source, func() {}, nil
-	}))
+	})))
 	require.Equal(t, want, restored.Apply(claim))
 	flights := cold.state.Queues[queueName].Sessions[session.Session].Flights
 	require.Empty(t, flights[1].Body, "checkpoint construction must not retain a temporary copy")
@@ -135,8 +136,8 @@ type failingJournalRetain struct {
 
 func (s failingJournalRetain) JournalSpan() (int64, int64, int64) { return 0, s.Size(), 0 }
 
-func (s failingJournalRetain) Retain() (io.ReaderAt, func(), error) {
-	return nil, nil, s.cause
+func (s failingJournalRetain) SpanHolds() clusterproposal.SpanHolds {
+	return failHolds(func() error { return s.cause })
 }
 
 func TestJournaledSessionPublishSurfacesStorageFailure(t *testing.T) {

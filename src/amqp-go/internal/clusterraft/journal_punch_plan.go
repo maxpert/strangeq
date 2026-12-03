@@ -118,9 +118,7 @@ func (s *journalSegmentStorage) planPunchLocked(full bool) []journalPunchRange {
 	}
 	var plan []journalPunchRange
 	for _, b := range buckets {
-		for span := range s.retainedByExtent[b.extent.base] {
-			b.hold(span.start, span.end)
-		}
+		s.eachHeldRangeLocked(b.extent.base, func(_ uint64, r journalHeldRange) { b.hold(r.start, r.end) })
 		for _, r := range s.checkpointOwners[b.extent.id] {
 			b.hold(r.start, r.end)
 		}

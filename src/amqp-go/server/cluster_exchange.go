@@ -434,12 +434,12 @@ func (m *ClusterMachine) CaptureRefSnapshot() func() ([]byte, []clusterproposal.
 	}
 }
 
-// RestoreRefs restores a snapshot from CaptureRefSnapshot. retain re-pins one
-// journal span; its reader has offset 0 at the span start.
+// RestoreRefs restores a snapshot from CaptureRefSnapshot. The queue machine
+// takes its journal span holds through holds.
 func (m *ClusterMachine) RestoreRefs(data []byte, refs []clusterproposal.BodyRef,
-	retain func(start, end int64) (io.ReaderAt, func(), error)) error {
+	holds clusterproposal.SpanHolds) error {
 	return m.restore(data, func(queues *clusterqueue.Machine, state []byte) error {
-		return queues.RestoreRefs(state, refs, retain)
+		return queues.RestoreRefs(state, refs, holds)
 	})
 }
 

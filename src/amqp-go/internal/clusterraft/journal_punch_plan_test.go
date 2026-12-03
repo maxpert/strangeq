@@ -108,16 +108,21 @@ func TestPunchPlanNeverCoversProtectedBytes(t *testing.T) {
 		extents := store.manifest.extents
 		n := len(extents)
 
-		store.retainedByExtent = map[int64]map[journalRetirementRange]uint64{}
+		store.retainedByExtent = nil
 		for range rng.Intn(9) {
 			i := rng.Intn(n)
 			start, end := m.randomRange(i, 150<<10)
 			span := journalRetirementRange{group: uint64(1 + rng.Intn(3)), start: start, end: end}
-			if store.retainedByExtent[extents[i].base] == nil {
-				store.retainedByExtent[extents[i].base] = map[journalRetirementRange]uint64{}
+			// Commands of one group never overlap; a random span that would is not drawn.
+			store.mu.Lock()
+			err := store.holdSpanLocked(extents[i].base, span, 1)
+			if err == nil && rng.Intn(2) == 1 {
+				err = store.holdSpanLocked(extents[i].base, span, 1)
 			}
-			store.retainedByExtent[extents[i].base][span] += 1 + uint64(rng.Intn(2))
-			m.mark(start, end)
+			store.mu.Unlock()
+			if err == nil {
+				m.mark(start, end)
+			}
 		}
 		store.pins = map[journalPinOwner]journalPinSet{}
 		for o := range rng.Intn(4) {
@@ -308,39 +313,41 @@ func TestRetainRefusesRangeBeingPunched(t *testing.T) {
 	_, reader, extentBytes := pinFixtureStore(t, false)
 	store := reader.store
 	require.GreaterOrEqual(t, extentBytes, int64(64))
-	held, err := store.retainSource(journalRetirementRange{group: 11, start: 12, end: 18}, nil, false)
+	held, err := retainForTest(store, journalRetirementRange{group: 11, start: 12, end: 18})
 	require.NoError(t, err)
 	defer held.release()
 
 	store.mu.Lock()
 	store.punching = []journalReadRange{{start: 10, end: 20}}
-	owners := store.retainedSourceOwners
+	owners := heldRefsTotalLocked(store)
 	store.mu.Unlock()
 	for _, span := range []journalRetirementRange{
 		{group: 11, start: 5, end: 11}, {group: 11, start: 19, end: 30},
 		{group: 11, start: 12, end: 18}, {group: 11, start: 0, end: 40},
 	} {
-		lease, err := store.retainSource(span, nil, false)
+		lease, err := retainForTest(store, span)
 		if err == nil {
 			lease.release() // keep a failing run from hanging reader Close
 		}
 		require.ErrorIs(t, err, errJournalBusy, "span %+v overlaps the punching range", span)
 	}
-	_, err = held.ReadAt(make([]byte, 4), 0)
-	require.ErrorIs(t, err, errJournalBusy, "a read lease on a punching range is refused too")
+	// Ruling (b): reads of a held span go through the shared reader, and the
+	// punch plan honours them too: a read over a range being punched is refused.
+	_, err = reader.ReadAt(make([]byte, 4), 12)
+	require.ErrorIs(t, err, errJournalBusy, "a shared read over a punching range is refused too")
 	store.mu.RLock()
-	require.Equal(t, owners, store.retainedSourceOwners, "a refusal leaves no lease behind")
+	require.Equal(t, owners, heldRefsTotalLocked(store), "a refusal leaves no lease behind")
 	store.mu.RUnlock()
 
 	for _, span := range []journalRetirementRange{{group: 11, start: 20, end: 30}, {group: 11, start: 0, end: 10}} {
-		lease, err := store.retainSource(span, nil, false)
+		lease, err := retainForTest(store, span)
 		require.NoError(t, err, "span %+v only touches the punching range", span)
 		lease.release()
 	}
 	store.mu.Lock()
 	store.punching = nil
 	store.mu.Unlock()
-	lease, err := store.retainSource(journalRetirementRange{group: 11, start: 5, end: 11}, nil, false)
+	lease, err := retainForTest(store, journalRetirementRange{group: 11, start: 5, end: 11})
 	require.NoError(t, err)
 	lease.release()
 }
@@ -420,13 +427,13 @@ func TestPunchLeaseReleaseMarksExtentDirtyWhenSpanDies(t *testing.T) {
 	store := reader.store
 	span := journalRetirementRange{group: 11, start: 10, end: 20}
 	other := journalRetirementRange{group: 12, start: 10, end: 20}
-	first, err := store.retainSource(span, nil, false)
+	first, err := retainForTest(store, span)
 	require.NoError(t, err)
-	second, err := store.retainSource(span, nil, false)
+	second, err := retainForTest(store, span)
 	require.NoError(t, err)
-	third, err := store.retainSource(other, nil, false)
+	third, err := retainForTest(store, other)
 	require.NoError(t, err)
-	for _, lease := range []*journalRetainedSource{first, second, third} {
+	for _, lease := range []*testSpanHold{first, second, third} {
 		defer lease.release() // keep a failing run from hanging reader Close
 	}
 	require.Empty(t, dirtySnapshot(store), "retaining dirties nothing")
@@ -450,13 +457,13 @@ func TestPunchCaptureReleaseMarksExtentDirty(t *testing.T) {
 	_, reader, _ := pinFixtureStore(t, false)
 	store := reader.store
 	span := journalRetirementRange{group: 11, start: 10, end: 20}
-	lease, err := store.retainSource(span, nil, false)
+	lease, err := retainForTest(store, span)
 	require.NoError(t, err)
 	done, err := store.pinCapture(11)
 	require.NoError(t, err)
 	defer done()
 	defer lease.release()
-	lease.retire()
+	lease.release()
 	require.Empty(t, dirtySnapshot(store), "a lease retired into a capture still holds its bytes")
 	done()
 	require.Contains(t, dirtySnapshot(store), int64(0), "the capture's completion frees the bytes")
@@ -478,7 +485,7 @@ func TestPunchReclaimProtectsExtentsByIndex(t *testing.T) {
 	_, reader, extentBytes := pinFixtureStore(t, false)
 	store := reader.store
 	extents := manifestExtents(store)
-	lease, err := store.retainSource(journalRetirementRange{group: 11, start: 10, end: 20}, nil, false)
+	lease, err := retainForTest(store, journalRetirementRange{group: 11, start: 10, end: 20})
 	require.NoError(t, err)
 	defer lease.release()
 	store.mu.RLock()
