@@ -104,7 +104,11 @@ func TestClusterAMQPScaleOneToSevenAndRestart(t *testing.T) {
 	for i := range brokers - 1 {
 		nodes[i].close(t)
 	}
-	assertClusterPublishRejected(t, survivor, minority, queue)
+	assertClusterPublishHeldUntilQuorum(t, survivor, minority, queue, &nodes[brokers-1], func() {
+		for i := range brokers - 1 {
+			nodes[i].start(t, false)
+		}
+	})
 }
 
 // testClusterOptions tweaks newTestClusterWith. advertise[i] replaces node i's
@@ -307,38 +311,64 @@ func clusterMessageID(body string) string {
 	return fmt.Sprintf("message-sha256-%x", sha256.Sum256([]byte(body)))
 }
 
-func assertClusterPublishRejected(t *testing.T, conn *amqp.Connection, ch *amqp.Channel, queue string) {
+// clusterMinorityHold is how long a publish on a broker without quorum must
+// stay unanswered: past clusterRPCDeadline (4 s), the budget after which a
+// leaderless shard nacked a publisher before bd9c6fb, with margin.
+const clusterMinorityHold = 10 * time.Second
+
+// assertClusterPublishHeldUntilQuorum publishes on a broker whose shard has
+// lost its majority. RabbitMQ rejects a quorum queue publish only for
+// reject_publish overflow; otherwise the confirm is held and the enqueue
+// resent until the queue answers (rabbit_fifo_client.erl). So the publish is
+// neither confirmed nor nacked, and the connection stays open, while the
+// majority is gone. Once restore brings the majority back, the publish is
+// confirmed exactly once and stored exactly once.
+func assertClusterPublishHeldUntilQuorum(t *testing.T, conn *amqp.Connection, ch *amqp.Channel, queue string, survivor *testClusterBroker, restore func()) {
 	t.Helper()
-	wireConfirms := ch.NotifyPublish(make(chan amqp.Confirmation, 1))
+	wireConfirms := ch.NotifyPublish(make(chan amqp.Confirmation, 4))
 	wireClose := conn.NotifyClose(make(chan *amqp.Error, 1))
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-	confirm, err := ch.PublishWithDeferredConfirmWithContext(ctx, "", queue, true, false, amqp.Publishing{
-		DeliveryMode: amqp.Persistent, Body: []byte("minority must never confirm"),
+	const body = "minority publish held until quorum returns"
+	confirm, err := ch.PublishWithDeferredConfirmWithContext(context.Background(), "", queue, true, false, amqp.Publishing{
+		DeliveryMode: amqp.Persistent, Body: []byte(body),
 	})
 	require.NoError(t, err)
 	require.NotNil(t, confirm)
-	acked, err := confirm.WaitContext(ctx)
-	require.NoError(t, err)
-	require.False(t, acked)
+	select {
+	case reply := <-wireConfirms:
+		t.Fatalf("minority publish answered (ack=%v) instead of held", reply.Ack)
+	case brokerErr := <-wireClose:
+		t.Fatalf("minority publisher closed instead of held: %v", brokerErr)
+	case <-time.After(clusterMinorityHold):
+	}
+
+	restore()
+	answered := time.After(60 * time.Second)
 	select {
 	case reply, open := <-wireConfirms:
-		if open {
-			require.Equal(t, confirm.DeliveryTag, reply.DeliveryTag)
-			require.False(t, reply.Ack)
-			return
-		}
-	case <-ctx.Done():
-		t.Fatal("no broker response to minority publish")
+		require.True(t, open, "confirms closed before the held publish was answered")
+		require.Equal(t, confirm.DeliveryTag, reply.DeliveryTag)
+		require.True(t, reply.Ack, "held publish nacked after quorum returned")
+	case brokerErr := <-wireClose:
+		t.Fatalf("publisher closed while quorum returned: %v", brokerErr)
+	case <-answered:
+		t.Fatal("held publish not confirmed after quorum returned")
 	}
 	select {
-	case brokerErr := <-wireClose:
-		require.NotNil(t, brokerErr)
-		require.True(t, brokerErr.Server)
-		require.Contains(t, brokerErr.Reason, "shard")
-	case <-ctx.Done():
-		t.Fatal("publisher closed without a broker rejection")
+	case reply := <-wireConfirms:
+		t.Fatalf("held publish answered twice: ack=%v tag=%d", reply.Ack, reply.DeliveryTag)
+	case <-time.After(time.Second):
 	}
+
+	waitClusterQueueDepth(t, survivor, queue, 1, 0)
+	read := openClusterChannel(t, conn)
+	msg, ok, err := read.Get(queue, false)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, body, string(msg.Body))
+	require.NoError(t, msg.Ack(false))
+	_, ok, err = read.Get(queue, false)
+	require.NoError(t, err)
+	require.False(t, ok, "held publish stored more than once")
 }
 
 func getClusterMessage(t *testing.T, c *amqp.Channel, queue, body string, redelivered bool) amqp.Delivery {
