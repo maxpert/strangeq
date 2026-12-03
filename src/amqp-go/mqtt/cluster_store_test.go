@@ -276,7 +276,7 @@ func TestClusterStoreSessionTakeoverAndOfflineQueue(t *testing.T) {
 
 	// The expiry sweep removes session queues relative to disconnect time;
 	// x-expires would incorrectly run while the client is connected.
-	qName := OfflineSessionQueueNameForGeneration("sensor-42", res1.QueueGeneration)
+	qName := clustermqtt.SessionQueueName("sensor-42", res1.QueueGeneration)
 	require.Contains(t, offline.args, qName)
 	require.NotContains(t, offline.args[qName], "x-expires")
 	require.Equal(t, int64(300_000), offline.args[qName]["x-message-ttl"])
@@ -419,7 +419,7 @@ func TestClusterStoreExpiryDeletesDurableOfflineQueue(t *testing.T) {
 		ClientID: "expires", SessionExpiryNS: 10, NowUnixNS: 100,
 	})
 	require.NoError(t, err)
-	qName := OfflineSessionQueueNameForGeneration("expires", claim.QueueGeneration)
+	qName := clustermqtt.SessionQueueName("expires", claim.QueueGeneration)
 	_, ok := offline.queues[qName]
 	require.True(t, ok)
 	_, err = store.Disconnect(ctx, DisconnectRequest{ClientID: "expires", Epoch: claim.Epoch, NowUnixNS: 200})
@@ -460,7 +460,7 @@ func TestClusterStoreExpireDueSkipsIdleConsensusAndKeepsManualSemantics(t *testi
 	require.NoError(t, err)
 	require.Equal(t, 2, submitter.Count())
 
-	queue := OfflineSessionQueueNameForGeneration("due", claim.QueueGeneration)
+	queue := clustermqtt.SessionQueueName("due", claim.QueueGeneration)
 	_, ok := offline.queues[queue]
 	require.True(t, ok)
 
@@ -499,7 +499,7 @@ func TestClusterStoreStaleExpiryDeletionCannotDeleteReplacementQueue(t *testing.
 	_, err = store.Disconnect(ctx, DisconnectRequest{ClientID: "replaced", Epoch: old.Epoch, NowUnixNS: 200})
 	require.NoError(t, err)
 
-	oldQueue := OfflineSessionQueueNameForGeneration("replaced", old.QueueGeneration)
+	oldQueue := clustermqtt.SessionQueueName("replaced", old.QueueGeneration)
 	deleteStarted := make(chan struct{})
 	allowDelete := make(chan struct{})
 	var started sync.Once
@@ -1055,7 +1055,7 @@ func TestClusterStoreMQTT5DisconnectExpiryZeroDeletesSessionAndOfflineQueue(t *t
 	})
 	require.NoError(t, err)
 
-	qName := OfflineSessionQueueNameForGeneration("mqtt5-client", res.QueueGeneration)
+	qName := clustermqtt.SessionQueueName("mqtt5-client", res.QueueGeneration)
 	require.Contains(t, offline.queues, qName)
 	require.NoError(t, store.EnqueueOffline(ctx, "mqtt5-client", res.QueueGeneration, OfflineMessage{
 		Topic:   "events/1",

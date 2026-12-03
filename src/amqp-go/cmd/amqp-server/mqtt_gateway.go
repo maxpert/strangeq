@@ -145,7 +145,7 @@ func newMQTTGateway(cfg *mqtt.Config, node *cluster.Node, broker *server.Cluster
 	serverConfig := *cfg
 	_, nodeID := node.Identity()
 	store, err := mqtt.NewClusterSessionStore(mqtt.ClusterStoreConfig{
-		NodeID: nodeID, Machine: node.MQTTMachine(), Submitter: node,
+		NodeID: nodeID, Machine: node.MQTTMachine(), Submitter: node, Placement: node,
 		OfflineQueues: mqtt.NewClusterQueueStore(broker),
 	})
 	if err != nil {

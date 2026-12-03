@@ -1,14 +1,28 @@
 package clustermqtt
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 
 	"github.com/tinylib/msgp/msgp"
 )
 
 // OfflineSessionQueuePrefix identifies the durable queue backing a session.
 const OfflineSessionQueuePrefix = "\x00mqtt.session."
+
+// SessionQueueName is the bounded internal name of the durable queue backing
+// generation of clientID's session. Generation zero names legacy queues
+// written before queue fencing was introduced.
+func SessionQueueName(clientID string, generation uint64) string {
+	if generation == 0 {
+		return OfflineSessionQueuePrefix + clientID
+	}
+	sum := sha256.Sum256([]byte(clientID))
+	return OfflineSessionQueuePrefix + "g." + hex.EncodeToString(sum[:]) + "." + strconv.FormatUint(generation, 10)
+}
 
 // Op identifies the mutation encoded in a Command.
 type Op uint8
@@ -377,6 +391,12 @@ type ClaimSessionCmd struct {
 	Will            *WillRecord
 	NowUnixNS       int64
 	WillAttemptID   uint64
+	// QueueShards and LocalQueueShards place a new session's queue on a
+	// shard OwnerNodeID leads, as RabbitMQ's default client-local
+	// queue_leader_locator places a queue's leader on the declaring node.
+	// LocalQueueShards is strictly increasing; both zero places by epoch alone.
+	QueueShards      uint64
+	LocalQueueShards []uint64
 }
 
 // DisconnectSessionCmd disconnects a session if its epoch matches Epoch.
@@ -560,13 +580,15 @@ func EncodeCommand(cmd Command) ([]byte, error) {
 		}
 		c := cmd.ClaimSession
 		w.ClaimSession = &claimSessionWire{
-			ClientID:        c.ClientID,
-			OwnerNodeID:     c.OwnerNodeID,
-			CleanSession:    c.CleanSession,
-			SessionExpiryNS: c.SessionExpiryNS,
-			Will:            willToWire(c.Will),
-			NowUnixNS:       c.NowUnixNS,
-			WillAttemptID:   c.WillAttemptID,
+			ClientID:         c.ClientID,
+			OwnerNodeID:      c.OwnerNodeID,
+			CleanSession:     c.CleanSession,
+			SessionExpiryNS:  c.SessionExpiryNS,
+			Will:             willToWire(c.Will),
+			NowUnixNS:        c.NowUnixNS,
+			WillAttemptID:    c.WillAttemptID,
+			QueueShards:      c.QueueShards,
+			LocalQueueShards: c.LocalQueueShards,
 		}
 	case OpDisconnectSession:
 		if cmd.DisconnectSession == nil {
@@ -714,13 +736,15 @@ func DecodeCommand(raw []byte) (Command, error) {
 		}
 		c := w.ClaimSession
 		cmd.ClaimSession = &ClaimSessionCmd{
-			ClientID:        c.ClientID,
-			OwnerNodeID:     c.OwnerNodeID,
-			CleanSession:    c.CleanSession,
-			SessionExpiryNS: c.SessionExpiryNS,
-			Will:            willFromWire(c.Will),
-			NowUnixNS:       c.NowUnixNS,
-			WillAttemptID:   c.WillAttemptID,
+			ClientID:         c.ClientID,
+			OwnerNodeID:      c.OwnerNodeID,
+			CleanSession:     c.CleanSession,
+			SessionExpiryNS:  c.SessionExpiryNS,
+			Will:             willFromWire(c.Will),
+			NowUnixNS:        c.NowUnixNS,
+			WillAttemptID:    c.WillAttemptID,
+			QueueShards:      c.QueueShards,
+			LocalQueueShards: c.LocalQueueShards,
 		}
 	case OpDisconnectSession:
 		if w.DisconnectSession == nil {

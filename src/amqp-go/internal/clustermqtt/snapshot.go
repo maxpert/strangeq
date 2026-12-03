@@ -95,7 +95,7 @@ func captureSnapshotLocked(
 			UpdatedAtNS:      r.UpdatedAtNS,
 		})
 	}
-	var nodes nodeIDList
+	var nodes idList
 	for id := range ephemeral {
 		nodes = append(nodes, id)
 	}

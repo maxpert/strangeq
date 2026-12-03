@@ -5,13 +5,15 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
-	"github.com/maxpert/amqp-go/internal/clusterraft"
 	"maps"
 	"net"
 	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
+
+	"github.com/maxpert/amqp-go/internal/clusterqueue"
+	"github.com/maxpert/amqp-go/internal/clusterraft"
 
 	"github.com/tinylib/msgp/msgp"
 )
@@ -178,10 +180,7 @@ func checkPeers(peers []Peer) error {
 	return nil
 }
 
-func groupFor(queue string, shards uint64) uint64 {
-	digest := sha256.Sum256([]byte(queue))
-	return binary.BigEndian.Uint64(digest[:8])%shards + 1
-}
+func groupFor(queue string, shards uint64) uint64 { return clusterqueue.ShardFor(queue, shards) }
 
 // rank returns the highest scoring peers first, with preferred leader first.
 func rank(v view, group uint64) []uint64 {

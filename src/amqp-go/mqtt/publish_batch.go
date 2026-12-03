@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"net"
+
+	"github.com/maxpert/amqp-go/internal/clustermqtt"
 )
 
 const (
@@ -168,7 +170,7 @@ func (s *Server) enqueueDurablePublish(
 	ctx, cancel := s.storeContext()
 	defer cancel()
 	if batch != nil && batch.count < len(batch.results) {
-		queue := OfflineSessionQueueNameForGeneration(clientID, generation)
+		queue := clustermqtt.SessionQueueName(clientID, generation)
 		var onCommit func()
 		if target != nil {
 			onCommit = func() { s.scheduleCommittedOfflineRefill(target) }

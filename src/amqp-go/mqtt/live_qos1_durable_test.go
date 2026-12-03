@@ -100,7 +100,7 @@ func TestLivePersistentRegularQoS1SurvivesUnacknowledgedRestart(t *testing.T) {
 	}
 
 	offline.mu.Lock()
-	require.Empty(t, offline.queues[OfflineSessionQueueNameForGeneration("durable-live", resumedClaim.QueueGeneration)])
+	require.Empty(t, offline.queues[clustermqtt.SessionQueueName("durable-live", resumedClaim.QueueGeneration)])
 	require.Empty(t, offline.inflight)
 	offline.mu.Unlock()
 }
@@ -169,7 +169,7 @@ func TestLivePersistentQoS1HonorsBoundedReceiveWindow(t *testing.T) {
 		return len(sess.offlineDeliveries) == 3
 	}, time.Second, time.Millisecond)
 	offline.mu.Lock()
-	require.Len(t, offline.queues[OfflineSessionQueueNameForGeneration("bounded-window", claim.QueueGeneration)], 5)
+	require.Len(t, offline.queues[clustermqtt.SessionQueueName("bounded-window", claim.QueueGeneration)], 5)
 	offline.mu.Unlock()
 }
 

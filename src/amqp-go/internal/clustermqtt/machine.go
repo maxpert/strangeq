@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/internal/clusterraft"
 )
 
@@ -638,9 +639,10 @@ func (m *Machine) applyClaimSessionLocked(c *ClaimSessionCmd) (bool, Reply, Chan
 		newEpoch = m.epoch + 1
 	}
 	if !sessionPresent {
-		// The state-machine epoch is persisted in snapshots and increases for
-		// every mutation, making it a deterministic monotonic queue generation.
-		queueGeneration = m.epoch + 1
+		queueGeneration = newQueueGeneration(m.epoch, c)
+		// Apply's increment raises the epoch to the generation, so every
+		// later generation is above it: none is ever issued twice.
+		m.epoch = queueGeneration - 1
 	}
 	if subs == nil {
 		subs = make(map[string]SubscriptionRecord)
@@ -691,6 +693,29 @@ func (m *Machine) applyClaimSessionLocked(c *ClaimSessionCmd) (bool, Reply, Chan
 		ClientID:     c.ClientID,
 		SessionEpoch: newEpoch,
 	}, nil
+}
+
+// queuePlacementCandidates bounds the generations a claim tries for a queue
+// on a shard the claiming node leads. With a third of the shards local, the
+// first candidate hits one in three and all of them miss about once in 10^11.
+const queuePlacementCandidates = 64
+
+// newQueueGeneration is a new session's queue generation: the first of the
+// generations after epoch whose queue lands on one of the claim's local
+// shards, or the next epoch if none in queuePlacementCandidates does. The
+// state-machine epoch is persisted in snapshots and increases for every
+// mutation, and every input is in the log, so all replicas pick the same one.
+func newQueueGeneration(epoch uint64, c *ClaimSessionCmd) uint64 {
+	if c.QueueShards == 0 || len(c.LocalQueueShards) == 0 {
+		return epoch + 1
+	}
+	for generation := epoch + 1; generation <= epoch+queuePlacementCandidates; generation++ {
+		shard := clusterqueue.ShardFor(SessionQueueName(c.ClientID, generation), c.QueueShards)
+		if _, local := slices.BinarySearch(c.LocalQueueShards, shard); local {
+			return generation
+		}
+	}
+	return epoch + 1
 }
 
 func (m *Machine) applyDisconnectSessionLocked(d *DisconnectSessionCmd) (bool, Reply, ChangeEvent, error) {
@@ -1130,7 +1155,7 @@ func (m *Machine) applySetEphemeralLocked(c *SetEphemeralCmd) (bool, ChangeEvent
 		return false, ChangeEvent{}, nil
 	}
 	if c.Active {
-		if len(m.ephemeral) >= maxWireNodeIDs {
+		if len(m.ephemeral) >= maxWireIDs {
 			return false, ChangeEvent{}, fmt.Errorf("%w: too many ephemeral nodes", ErrInvalidCommand)
 		}
 		m.ephemeral[c.NodeID] = struct{}{}

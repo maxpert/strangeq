@@ -195,7 +195,7 @@ func TestClusterQueueMQTTAckDoesNotWriteAnEmptyClaim(t *testing.T) {
 	require.True(t, srv.handlePubAck(sess, publication.PacketID))
 
 	require.Eventually(t, func() bool { return sess.offlineWork.Load() == 0 }, 3*time.Second, time.Millisecond)
-	queue := OfflineSessionQueueNameForGeneration(sess.clientID, sess.queueGeneration)
+	queue := clustermqtt.SessionQueueName(sess.clientID, sess.queueGeneration)
 	counts := broker.QueueMessageCounts(queue)
 	require.Zero(t, counts.Unacked)
 	require.Zero(t, counts.Ready)

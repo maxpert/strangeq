@@ -10,8 +10,8 @@ import (
 func (z *claimSessionWire) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
 	// check for omitted fields
-	zb0001Len := uint32(7)
-	var zb0001Mask uint8 /* 7 bits */
+	zb0001Len := uint32(9)
+	var zb0001Mask uint16 /* 9 bits */
 	_ = zb0001Mask
 	if z.CleanSession == false {
 		zb0001Len--
@@ -32,6 +32,10 @@ func (z *claimSessionWire) MarshalMsg(b []byte) (o []byte, err error) {
 	if z.WillAttemptID == 0 {
 		zb0001Len--
 		zb0001Mask |= 0x40
+	}
+	if z.QueueShards == 0 {
+		zb0001Len--
+		zb0001Mask |= 0x80
 	}
 	// variable map header, size zb0001Len
 	o = append(o, 0x80|uint8(zb0001Len))
@@ -76,6 +80,18 @@ func (z *claimSessionWire) MarshalMsg(b []byte) (o []byte, err error) {
 			// string "wa"
 			o = append(o, 0xa2, 0x77, 0x61)
 			o = msgp.AppendUint64(o, z.WillAttemptID)
+		}
+		if (zb0001Mask & 0x80) == 0 { // if not omitted
+			// string "qs"
+			o = append(o, 0xa2, 0x71, 0x73)
+			o = msgp.AppendUint64(o, z.QueueShards)
+		}
+		// string "ls"
+		o = append(o, 0xa2, 0x6c, 0x73)
+		o, err = z.LocalQueueShards.MarshalMsg(o)
+		if err != nil {
+			err = msgp.WrapError(err, "LocalQueueShards")
+			return
 		}
 	}
 	return
@@ -152,6 +168,18 @@ func (z *claimSessionWire) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				err = msgp.WrapError(err, "WillAttemptID")
 				return
 			}
+		case "qs":
+			z.QueueShards, bts, err = msgp.ReadUint64Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "QueueShards")
+				return
+			}
+		case "ls":
+			bts, err = z.LocalQueueShards.UnmarshalMsg(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "LocalQueueShards")
+				return
+			}
 		default:
 			bts, err = msgp.Skip(bts)
 			if err != nil {
@@ -172,7 +200,7 @@ func (z *claimSessionWire) Msgsize() (s int) {
 	} else {
 		s += z.Will.Msgsize()
 	}
-	s += 2 + msgp.Int64Size + 3 + msgp.Uint64Size
+	s += 2 + msgp.Int64Size + 3 + msgp.Uint64Size + 3 + msgp.Uint64Size + 3 + z.LocalQueueShards.Msgsize()
 	return
 }
 

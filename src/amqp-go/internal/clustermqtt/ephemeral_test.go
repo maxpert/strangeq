@@ -47,7 +47,7 @@ func TestSnapshotVersionOneRestoresWithoutEphemeralFlags(t *testing.T) {
 	require.NoError(t, m.Restore(v1))
 	require.Empty(t, m.EphemeralNodes(nil))
 
-	bad, err := encodeSnapshot(&snapshotWire{Version: snapshotVersionV1, Epoch: 4, Ephemeral: nodeIDList{2}})
+	bad, err := encodeSnapshot(&snapshotWire{Version: snapshotVersionV1, Epoch: 4, Ephemeral: idList{2}})
 	require.NoError(t, err)
 	require.ErrorIs(t, m.Restore(bad), ErrUnsupportedSnapshotVersion)
 }

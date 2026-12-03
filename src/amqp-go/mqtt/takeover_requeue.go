@@ -3,6 +3,8 @@ package mqtt
 import (
 	"context"
 	"time"
+
+	"github.com/maxpert/amqp-go/internal/clustermqtt"
 )
 
 // offlineQueueReadiness is implemented by replicated queue stores. The wait is
@@ -47,7 +49,7 @@ func (s *ClusterSessionStore) WaitOfflineReady(ctx context.Context, clientID str
 	if !ok {
 		return ErrOfflineStoreNil
 	}
-	return waiter.WaitReady(ctx, OfflineSessionQueueNameForGeneration(clientID, generation))
+	return waiter.WaitReady(ctx, clustermqtt.SessionQueueName(clientID, generation))
 }
 
 func (s *ClusterSessionStore) OfflineQueueDepth(
@@ -59,7 +61,7 @@ func (s *ClusterSessionStore) OfflineQueueDepth(
 	if !ok {
 		return 0, 0, ErrOfflineStoreNil
 	}
-	return waiter.QueueDepth(ctx, OfflineSessionQueueNameForGeneration(clientID, generation))
+	return waiter.QueueDepth(ctx, clustermqtt.SessionQueueName(clientID, generation))
 }
 
 // watchPeerRequeues observes one cross-gateway takeover for a bounded time. It

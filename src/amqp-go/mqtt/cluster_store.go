@@ -3,12 +3,9 @@ package mqtt
 import (
 	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,23 +22,6 @@ var (
 	ErrInvalidTopic       = errors.New("mqtt: invalid topic name")
 	ErrWillPublishBusy    = errors.New("mqtt: Will publication is owned by another live attempt")
 )
-
-// OfflineSessionQueueName returns the internal durable queue name backing a
-// persistent MQTT client session's offline QoS 1/2 messages.
-func OfflineSessionQueueName(clientID string) string {
-	return OfflineSessionQueuePrefix + clientID
-}
-
-// OfflineSessionQueueNameForGeneration returns the bounded internal name for a
-// logical session's durable queue. Generation zero names legacy queues written
-// before queue fencing was introduced.
-func OfflineSessionQueueNameForGeneration(clientID string, generation uint64) string {
-	if generation == 0 {
-		return OfflineSessionQueueName(clientID)
-	}
-	sum := sha256.Sum256([]byte(clientID))
-	return OfflineSessionQueuePrefix + "g." + hex.EncodeToString(sum[:]) + "." + strconv.FormatUint(generation, 10)
-}
 
 // MQTTSubmitter proposes encoded clustermqtt commands to the MQTT Raft group.
 // Satisfied directly by *cluster.Node.
@@ -200,10 +180,19 @@ type PersistentSessionStore interface {
 var _ PersistentSessionStore = (*ClusterSessionStore)(nil)
 
 // ClusterStoreConfig configures a ClusterSessionStore.
+// QueuePlacement reports the data shard count and the shards, in increasing
+// order, whose leadership the cluster keeps on this node.
+type QueuePlacement interface {
+	PreferredLocalShards() (uint64, []uint64)
+}
+
 type ClusterStoreConfig struct {
-	NodeID            uint64
-	Machine           *clustermqtt.Machine
-	Submitter         MQTTSubmitter
+	NodeID    uint64
+	Machine   *clustermqtt.Machine
+	Submitter MQTTSubmitter
+	// Placement, when set, puts a new session's queue on a shard this node
+	// leads: RabbitMQ's default client-local queue_leader_locator.
+	Placement         QueuePlacement
 	OfflineQueues     OfflineQueueStore
 	DefaultMessageTTL time.Duration
 	Now               func() time.Time
@@ -216,6 +205,7 @@ type ClusterSessionStore struct {
 	nodeID            uint64
 	machine           *clustermqtt.Machine
 	submitter         MQTTSubmitter
+	placement         QueuePlacement
 	offline           OfflineQueueStore
 	defaultMessageTTL time.Duration
 	now               func() time.Time
@@ -243,6 +233,7 @@ func NewClusterSessionStore(cfg ClusterStoreConfig) (*ClusterSessionStore, error
 		nodeID:            cfg.NodeID,
 		machine:           cfg.Machine,
 		submitter:         cfg.Submitter,
+		placement:         cfg.Placement,
 		offline:           cfg.OfflineQueues,
 		defaultMessageTTL: cfg.DefaultMessageTTL,
 		now:               cfg.Now,
@@ -472,18 +463,19 @@ func (s *ClusterSessionStore) syncCommitted(ctx context.Context) error {
 // and managing the durable offline session queue when OfflineQueues is configured.
 func (s *ClusterSessionStore) ClaimSession(ctx context.Context, req ClaimSessionRequest) (ClaimSessionResult, error) {
 	nowNS := s.nowNS(req.NowUnixNS)
-	rep, err := s.submit(ctx, clustermqtt.Command{
-		Op: clustermqtt.OpClaimSession,
-		ClaimSession: &clustermqtt.ClaimSessionCmd{
-			ClientID:        req.ClientID,
-			OwnerNodeID:     s.nodeID,
-			CleanSession:    req.CleanSession,
-			SessionExpiryNS: req.SessionExpiryNS,
-			Will:            req.Will,
-			NowUnixNS:       nowNS,
-			WillAttemptID:   s.willAttempt.Add(1),
-		},
-	})
+	claim := &clustermqtt.ClaimSessionCmd{
+		ClientID:        req.ClientID,
+		OwnerNodeID:     s.nodeID,
+		CleanSession:    req.CleanSession,
+		SessionExpiryNS: req.SessionExpiryNS,
+		Will:            req.Will,
+		NowUnixNS:       nowNS,
+		WillAttemptID:   s.willAttempt.Add(1),
+	}
+	if s.placement != nil {
+		claim.QueueShards, claim.LocalQueueShards = s.placement.PreferredLocalShards()
+	}
+	rep, err := s.submit(ctx, clustermqtt.Command{Op: clustermqtt.OpClaimSession, ClaimSession: claim})
 	if err != nil {
 		return ClaimSessionResult{}, err
 	}
@@ -521,7 +513,7 @@ func (s *ClusterSessionStore) ClaimSession(ctx context.Context, req ClaimSession
 	res.QoS2Outgoing = append([]clustermqtt.QoS2OutgoingRecord(nil), rep.QoS2Outgoing...)
 
 	if s.offline != nil {
-		qName := OfflineSessionQueueNameForGeneration(req.ClientID, rep.QueueGeneration)
+		qName := clustermqtt.SessionQueueName(req.ClientID, rep.QueueGeneration)
 		var offlineErr error
 		if !res.SessionPresent && (rep.PrevEpoch != 0 || req.CleanSession) {
 			previousGeneration := rep.PrevQueueGeneration
@@ -529,7 +521,7 @@ func (s *ClusterSessionStore) ClaimSession(ctx context.Context, req ClaimSession
 				// Preserve clean-start cleanup of pre-fencing orphan queues.
 				previousGeneration = 0
 			}
-			previousQueue := OfflineSessionQueueNameForGeneration(req.ClientID, previousGeneration)
+			previousQueue := clustermqtt.SessionQueueName(req.ClientID, previousGeneration)
 			if err := s.offline.DeleteQueue(ctx, previousQueue); err != nil {
 				offlineErr = fmt.Errorf("mqtt: clear previous offline queue: %w", err)
 			}
@@ -597,7 +589,7 @@ func (s *ClusterSessionStore) Disconnect(ctx context.Context, req DisconnectRequ
 		return true, nil
 	}
 	if s.offline != nil && rep.SessionDeleted {
-		_ = s.offline.DeleteQueue(ctx, OfflineSessionQueueNameForGeneration(req.ClientID, rep.QueueGeneration))
+		_ = s.offline.DeleteQueue(ctx, clustermqtt.SessionQueueName(req.ClientID, rep.QueueGeneration))
 	}
 	return false, nil
 }
@@ -795,7 +787,7 @@ func (s *ClusterSessionStore) EnqueueOffline(ctx context.Context, clientID strin
 		return ErrOfflineStoreNil
 	}
 	ttl := s.messageTTL(msg.ExpiresAtUnixNS)
-	return s.offline.Enqueue(ctx, OfflineSessionQueueNameForGeneration(clientID, queueGeneration), msg, ttl)
+	return s.offline.Enqueue(ctx, clustermqtt.SessionQueueName(clientID, queueGeneration), msg, ttl)
 }
 
 // DrainOffline pops up to maxCount queued offline messages for clientID in FIFO order.
@@ -808,21 +800,21 @@ func (s *ClusterSessionStore) DrainOffline(
 	if s.offline == nil {
 		return nil, ErrOfflineStoreNil
 	}
-	return s.offline.Drain(ctx, OfflineSessionQueueNameForGeneration(clientID, queueGeneration), maxCount)
+	return s.offline.Drain(ctx, clustermqtt.SessionQueueName(clientID, queueGeneration), maxCount)
 }
 
 func (s *ClusterSessionStore) AckOffline(ctx context.Context, clientID string, queueGeneration, deliveryID uint64) error {
 	if s.offline == nil {
 		return ErrOfflineStoreNil
 	}
-	return s.offline.Ack(ctx, OfflineSessionQueueNameForGeneration(clientID, queueGeneration), deliveryID)
+	return s.offline.Ack(ctx, clustermqtt.SessionQueueName(clientID, queueGeneration), deliveryID)
 }
 
 func (s *ClusterSessionStore) AckOfflineBatch(ctx context.Context, clientID string, queueGeneration uint64, deliveryIDs []uint64) error {
 	if s.offline == nil {
 		return ErrOfflineStoreNil
 	}
-	queue := OfflineSessionQueueNameForGeneration(clientID, queueGeneration)
+	queue := clustermqtt.SessionQueueName(clientID, queueGeneration)
 	if batch, ok := s.offline.(interface {
 		AckBatch(context.Context, string, []uint64) error
 	}); ok {
@@ -840,7 +832,7 @@ func (s *ClusterSessionStore) RequeueOffline(ctx context.Context, clientID strin
 	if s.offline == nil {
 		return ErrOfflineStoreNil
 	}
-	return s.offline.Requeue(ctx, OfflineSessionQueueNameForGeneration(clientID, queueGeneration), deliveryID)
+	return s.offline.Requeue(ctx, clustermqtt.SessionQueueName(clientID, queueGeneration), deliveryID)
 }
 
 func (s *ClusterSessionStore) messageTTL(expiresAtUnixNS int64) time.Duration {
@@ -927,7 +919,7 @@ func (s *ClusterSessionStore) expireAt(
 	}
 	if s.offline != nil {
 		for _, queue := range rep.ExpiredQueues {
-			if err := s.offline.DeleteQueue(ctx, OfflineSessionQueueNameForGeneration(queue.ClientID, queue.Generation)); err != nil {
+			if err := s.offline.DeleteQueue(ctx, clustermqtt.SessionQueueName(queue.ClientID, queue.Generation)); err != nil {
 				return rep.ExpiredSessions, rep.ExpiredRetained, err
 			}
 		}

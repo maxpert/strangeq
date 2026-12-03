@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/maxpert/amqp-go/internal/cluster"
+	"github.com/maxpert/amqp-go/internal/clustermqtt"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/mqtt"
 	"github.com/maxpert/amqp-go/server"
@@ -65,7 +66,7 @@ func TestMQTTTakeoverFromADeadGatewayRedeliversInFlightFirst(t *testing.T) {
 	require.NotZero(t, gatewayDowns(t, nodes[0]), "the old session went by GatewayDown")
 	rec, ok := nodes[0].MQTTMachine().Session(clientID)
 	require.True(t, ok)
-	queue := mqtt.OfflineSessionQueueNameForGeneration(clientID, rec.QueueGeneration)
+	queue := clustermqtt.SessionQueueName(clientID, rec.QueueGeneration)
 	store := mqtt.NewClusterQueueStore(server.NewClusterBroker(nodes[0]))
 	require.Eventually(t, func() bool {
 		ready, unacked, err := store.QueueDepth(t.Context(), queue)

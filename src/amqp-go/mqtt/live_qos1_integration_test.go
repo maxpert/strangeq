@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/maxpert/amqp-go/internal/cluster"
+	"github.com/maxpert/amqp-go/internal/clustermqtt"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/internal/clusterraft"
 	"github.com/maxpert/amqp-go/mqtt"
@@ -276,7 +277,7 @@ func TestLiveRegisteredQoS1WindowIsMQTTPrefetch(t *testing.T) {
 	require.Error(t, err, "mqtt.prefetch bounds the deliveries below the client's Receive Maximum")
 	record, ok := node.MQTTMachine().Session(clientID)
 	require.True(t, ok)
-	counts := server.NewClusterBroker(node).QueueMessageCounts(mqtt.OfflineSessionQueueNameForGeneration(clientID, record.QueueGeneration))
+	counts := server.NewClusterBroker(node).QueueMessageCounts(clustermqtt.SessionQueueName(clientID, record.QueueGeneration))
 	require.True(t, counts.Known)
 	require.EqualValues(t, messages-prefetch, counts.Ready, "the queue assigns the session no more than mqtt.prefetch")
 	resumed.send(&mqtt.PubAckPacket{PacketID: firstID})

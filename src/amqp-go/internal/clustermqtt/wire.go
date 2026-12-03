@@ -86,13 +86,15 @@ type retainedWire struct {
 }
 
 type claimSessionWire struct {
-	ClientID        string    `msg:"c"`
-	OwnerNodeID     uint64    `msg:"o"`
-	CleanSession    bool      `msg:"cs,omitempty"`
-	SessionExpiryNS int64     `msg:"se,omitempty"`
-	Will            *willWire `msg:"w,omitempty"`
-	NowUnixNS       int64     `msg:"n,omitempty"`
-	WillAttemptID   uint64    `msg:"wa,omitempty"`
+	ClientID         string    `msg:"c"`
+	OwnerNodeID      uint64    `msg:"o"`
+	CleanSession     bool      `msg:"cs,omitempty"`
+	SessionExpiryNS  int64     `msg:"se,omitempty"`
+	Will             *willWire `msg:"w,omitempty"`
+	NowUnixNS        int64     `msg:"n,omitempty"`
+	WillAttemptID    uint64    `msg:"wa,omitempty"`
+	QueueShards      uint64    `msg:"qs,omitempty"`
+	LocalQueueShards idList    `msg:"ls,omitempty"`
 }
 
 type disconnectSessionWire struct {
@@ -208,5 +210,5 @@ type snapshotWire struct {
 	Sessions sessionList  `msg:"s,omitempty"`
 	Retained retainedList `msg:"r,omitempty"`
 	// Ephemeral lists the nodes flagged by OpSetEphemeral (snapshot version 2).
-	Ephemeral nodeIDList `msg:"en,omitempty"`
+	Ephemeral idList `msg:"en,omitempty"`
 }

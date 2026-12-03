@@ -7,6 +7,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/maxpert/amqp-go/internal/clustermqtt"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 )
 
@@ -187,7 +188,7 @@ func (s *Server) drainOfflineWithReady(
 	acks []uint64,
 ) (queued []OfflineMessage, more bool, acked int, err error) {
 	if queue := s.clusterOfflineQueue(); queue != nil {
-		name := OfflineSessionQueueNameForGeneration(sess.clientID, sess.queueGeneration)
+		name := clustermqtt.SessionQueueName(sess.clientID, sess.queueGeneration)
 		if queue.broker.SupportsQueuePush() {
 			queued, more, err = s.drainSessionPush(ctx, queue, sess, name, room)
 			return queued, more, 0, err

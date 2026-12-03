@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/maxpert/amqp-go/internal/cluster"
+	"github.com/maxpert/amqp-go/internal/clustermqtt"
 	"github.com/maxpert/amqp-go/internal/clusterraft"
 	"github.com/maxpert/amqp-go/server"
 	"github.com/stretchr/testify/require"
@@ -120,7 +121,7 @@ func (h *clusterMQTTHarness) subscribe(t testing.TB, conn net.Conn, reader *bufi
 	require.IsType(t, &SubAckPacket{}, reply)
 	record, ok := h.node.MQTTMachine().Session(clientID)
 	require.True(t, ok)
-	return OfflineSessionQueueNameForGeneration(clientID, record.QueueGeneration)
+	return clustermqtt.SessionQueueName(clientID, record.QueueGeneration)
 }
 
 func (h *clusterMQTTHarness) session(t *testing.T, clientID string) *clientSession {

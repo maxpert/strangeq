@@ -14,7 +14,7 @@ const (
 	maxWireSubscriptions      = 1_024
 	maxWireQoS2PIDs           = 4_096
 	maxWireWillUserProperties = 1_024
-	maxWireNodeIDs            = 4_096
+	maxWireIDs                = 4_096
 )
 
 var (
@@ -133,17 +133,18 @@ func (l uint16List) Msgsize() int {
 	return msgp.ArrayHeaderSize + len(l)*msgp.Uint16Size
 }
 
-// nodeIDList is a strictly increasing list of node IDs.
-type nodeIDList []uint64
+// idList is a strictly increasing list of non-zero IDs: snapshot node IDs, or
+// the shards a claim may place its session queue on.
+type idList []uint64
 
-var errUnsortedNodeIDs = errors.New("clustermqtt: snapshot node IDs must be strictly increasing")
+var errUnsortedIDs = errors.New("clustermqtt: IDs must be strictly increasing and non-zero")
 
-func (l *nodeIDList) UnmarshalMsg(b []byte) ([]byte, error) {
+func (l *idList) UnmarshalMsg(b []byte) ([]byte, error) {
 	n, rest, err := msgp.ReadArrayHeaderBytes(b)
 	if err != nil {
 		return b, msgp.WrapError(err)
 	}
-	if n > maxWireNodeIDs {
+	if n > maxWireIDs {
 		return b, msgp.ErrLimitExceeded
 	}
 	if uint64(n) > uint64(len(rest)) {
@@ -163,7 +164,7 @@ func (l *nodeIDList) UnmarshalMsg(b []byte) ([]byte, error) {
 		}
 		if v == 0 || i > 0 && v <= s[i-1] {
 			*l = nil
-			return rest, msgp.WrapError(errUnsortedNodeIDs, i)
+			return rest, msgp.WrapError(errUnsortedIDs, i)
 		}
 		s[i] = v
 	}
@@ -171,15 +172,15 @@ func (l *nodeIDList) UnmarshalMsg(b []byte) ([]byte, error) {
 	return rest, nil
 }
 
-func (l nodeIDList) MarshalMsg(b []byte) ([]byte, error) {
-	b = msgp.AppendArrayHeader(b, uint32(len(l))) // #nosec G115 -- bounded by maxWireNodeIDs on decode; one entry per cluster node.
+func (l idList) MarshalMsg(b []byte) ([]byte, error) {
+	b = msgp.AppendArrayHeader(b, uint32(len(l))) // #nosec G115 -- bounded by maxWireIDs on decode; one entry per cluster node.
 	for _, v := range l {
 		b = msgp.AppendUint64(b, v)
 	}
 	return b, nil
 }
 
-func (l nodeIDList) Msgsize() int {
+func (l idList) Msgsize() int {
 	return msgp.ArrayHeaderSize + len(l)*msgp.Uint64Size
 }
 
