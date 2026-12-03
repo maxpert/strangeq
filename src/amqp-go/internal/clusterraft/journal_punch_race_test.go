@@ -333,23 +333,58 @@ func (r *punchRace) finish() {
 	require.Empty(r.t, r.failures)
 }
 
-// settle waits for the punch worker to run out of work after the actors stop.
-func (r *punchRace) settle() {
-	store := r.store
-	store.quota.mu.Lock()
-	store.quota.limit = store.quota.used * 3 // the worker idles below a quarter of the quota
-	store.quota.mu.Unlock()
-	store.requestFullPunch()
-	require.Eventually(r.t, func() bool {
-		store.mu.RLock()
-		defer store.mu.RUnlock()
-		return !store.punchFull.Load() && len(store.punching) == 0
-	}, 10*time.Second, 5*time.Millisecond, "%+v", store.retentionStats(&store.punch))
-	require.Eventually(r.t, func() bool {
+// settle brings the journal to rest after the actors stop: no admitted work,
+// no punch pass, no pressure episode, and no writer wake or index build in
+// flight. Then the quota must charge exactly what the extents and the
+// selected checkpoint hold. Every assertion runs with no lock held: a failure
+// runs the cleanups, and closing a group takes the store lock.
+func settleJournal(t *testing.T, node *journalGroupNode) {
+	t.Helper()
+	store := node.pinStore()
+	require.Eventually(t, func() bool {
 		store.quota.mu.Lock()
 		defer store.quota.mu.Unlock()
 		return store.quota.bounded == 0
 	}, 5*time.Second, 5*time.Millisecond, "admitted work never finished")
+	// A punch pass releases its bytes after it leaves the store lock, as a
+	// reclaim does once its delete is durable; stopping the worker waits for
+	// its pass to finish. The test then runs a full pass itself.
+	store.stopPunchWorker()
+	store.quota.mu.Lock()
+	store.quota.limit = store.quota.used * 2 // the worker idles below a quarter of the quota
+	store.quota.mu.Unlock()
+	store.punchFull.Store(true)
+	store.punchPass()
+	store.mu.RLock()
+	fenced := len(store.punching)
+	store.mu.RUnlock()
+	require.False(t, store.punchFull.Load(), "the pass covered every extent")
+	require.Zero(t, fenced, "a finished pass leaves no range fenced")
+	// Inside a pressure episode the group tick keeps kicking the writer. With
+	// the quota far from every line the episode ends and nothing kicks it.
+	store.quota.mu.Lock()
+	store.quota.limit = 1 << 40
+	store.quota.mu.Unlock()
+	require.Eventually(t, func() bool {
+		return !store.quota.maintenanceDue(time.Now())
+	}, 10*time.Second, 5*time.Millisecond, "the pressure episode never ended")
+	// A strict writer installs an index build that finished after its last
+	// append only when it wakes again, so wake it, as the group tick's
+	// pressure kick wakes an idle writer, until it waits with no wake, no
+	// request and no build pending. Then nothing else can move the quota.
+	w := node.writer
+	out := w.file.(*journalSegmentOutput)
+	require.Eventually(t, func() bool {
+		w.mu.Lock()
+		idle := w.parked && !w.maintenanceReady && len(w.queue) == 0 && out.checkpointBuild == nil
+		w.mu.Unlock()
+		if !idle {
+			out.checkpointReady()
+		}
+		return idle
+	}, 10*time.Second, 5*time.Millisecond, "the writer never came to rest")
+	used, charged := quotaAndCharges(store)
+	require.Equal(t, used, charged, "used never settled to the extent charges plus checkpoint files")
 }
 
 func TestPunchRaceKeepsEveryHeldSpanReadable(t *testing.T) {
@@ -365,7 +400,7 @@ func TestPunchRaceKeepsEveryHeldSpanReadable(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	r.finish()
-	r.settle()
+	settleJournal(t, r.node)
 
 	stats := r.store.retentionStats(&r.store.punch)
 	t.Logf("published %d acked %d busy %d reads %d pinned %d bodies %d (pinned %d) lost %d captures %d snapshots %d; punch passes %d bytes %d syncs %d; extents %d used %d/%d",
@@ -385,10 +420,10 @@ func TestPunchRaceKeepsEveryHeldSpanReadable(t *testing.T) {
 	require.Zero(t, stats.PunchFailures)
 
 	r.store.mu.RLock()
-	require.NoError(t, r.store.recoveryErr)
-	require.Empty(t, r.store.punching)
+	recoveryErr, fenced := r.store.recoveryErr, len(r.store.punching)
 	r.store.mu.RUnlock()
-	requireQuotaMatchesCharges(t, r.store)
+	require.NoError(t, recoveryErr)
+	require.Zero(t, fenced)
 	r.machine.bodiesReadable(t, r.node)
 
 	// The journal reopens with the same live set and the quota charges what is allocated.
@@ -403,7 +438,8 @@ func TestPunchRaceKeepsEveryHeldSpanReadable(t *testing.T) {
 	group := openTestJournalGroup(t, node, refGroupConfig(node, punchRaceGroup, restored))
 	require.Equal(t, want, orderedRefs(restored), "the restored backlog differs")
 	restored.bodiesReadable(t, node)
-	requireQuotaMatchesCharges(t, node.pinStore())
+	// The reopened store's worker runs the full pass that loading the pins asks for.
+	settleJournal(t, node)
 	require.NoError(t, group.Close())
 }
 

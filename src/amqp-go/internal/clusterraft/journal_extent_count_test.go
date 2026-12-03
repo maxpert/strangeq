@@ -26,8 +26,14 @@ func firstExtentID(store *journalSegmentStorage) uint64 {
 // extent's bytes + the selected checkpoint file, with no reservations outstanding.
 func requireQuotaMatchesCharges(t *testing.T, store *journalSegmentStorage) {
 	t.Helper()
+	used, charged := quotaAndCharges(store)
+	require.Equal(t, used, charged, "used must equal extent charges plus checkpoint files")
+}
+
+// quotaAndCharges reads the quota's used bytes and what the store's extents
+// and selected checkpoint charge.
+func quotaAndCharges(store *journalSegmentStorage) (used, charged int64) {
 	store.mu.RLock()
-	var charged int64
 	for i, extent := range store.manifest.extents {
 		if i == len(store.manifest.extents)-1 {
 			charged += store.end - extent.base // the active extent charges what it holds
@@ -40,9 +46,9 @@ func requireQuotaMatchesCharges(t *testing.T, store *journalSegmentStorage) {
 	}
 	store.mu.RUnlock()
 	store.quota.mu.Lock()
-	used := store.quota.used
+	used = store.quota.used
 	store.quota.mu.Unlock()
-	require.Equal(t, used, charged, "used must equal extent charges plus checkpoint files")
+	return used, charged
 }
 
 func TestReduceExtentChargeNeverRaisesTheCharge(t *testing.T) {

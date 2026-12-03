@@ -71,6 +71,7 @@ type journalWriter struct {
 	pendingRequests  int
 	admissionWaiters int
 	maintenanceReady bool
+	parked           bool // the writer waits for a request or a wake; a test's quiescence signal
 	closing          bool
 	err              error
 
@@ -240,7 +241,9 @@ func (w *journalWriter) takeBatch() (batch []journalRequest, running, waited boo
 	defer w.mu.Unlock()
 	for len(w.queue) == 0 && !w.maintenanceReady && !w.closing {
 		waited = true
+		w.parked = true
 		w.ready.Wait()
+		w.parked = false
 	}
 	if len(w.queue) == 0 {
 		w.maintenanceReady = false
