@@ -34,18 +34,21 @@ func newGetPurgeTestServer(t *testing.T) *Server {
 }
 
 // newPipeConnWithFrames creates a protocol.Connection backed by a net.Pipe.
-// A background goroutine reads frames from the client side into a channel so
-// that server-side writes never block (net.Pipe is synchronous).
-// Returns the connection and a frame channel. The frame channel is closed
-// when the client side is closed or a read error occurs.
+// A background goroutine reads frames from the client side and queues them
+// without bound, so server-side writes never block (net.Pipe is synchronous)
+// and no frame is ever dropped: a test that reads slowly still sees the exact
+// frame sequence the server wrote. Returns the connection and a frame channel,
+// closed once the client side is closed or a read fails and every frame read
+// before that has been taken.
 func newPipeConnWithFrames(t *testing.T) (*protocol.Connection, chan *protocol.Frame) {
 	t.Helper()
 	clientConn, serverConn := net.Pipe()
 	conn := protocol.NewConnection(serverConn)
 
-	frameCh := make(chan *protocol.Frame, 256)
+	read := make(chan *protocol.Frame)
+	done := make(chan struct{})
 	go func() {
-		defer close(frameCh)
+		defer close(read)
 		for {
 			if err := clientConn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
 				return
@@ -55,15 +58,42 @@ func newPipeConnWithFrames(t *testing.T) (*protocol.Connection, chan *protocol.F
 				return
 			}
 			select {
-			case frameCh <- frame:
-			default:
-				// Channel full, drop frame to avoid blocking the reader
+			case read <- frame:
+			case <-done:
+				return
+			}
+		}
+	}()
+	frameCh := make(chan *protocol.Frame, 256) // some tests count queued frames with len
+	go func() {
+		defer close(frameCh)
+		var queued []*protocol.Frame
+		in := read
+		for in != nil || len(queued) != 0 {
+			var out chan *protocol.Frame
+			var next *protocol.Frame
+			if len(queued) != 0 {
+				out, next = frameCh, queued[0]
+			}
+			select {
+			case frame, ok := <-in:
+				if !ok {
+					in = nil
+					continue
+				}
+				queued = append(queued, frame)
+			case out <- next:
+				queued[0] = nil
+				queued = queued[1:]
+			case <-done:
+				return
 			}
 		}
 	}()
 
 	t.Cleanup(func() { clientConn.Close() })
 	t.Cleanup(func() { serverConn.Close() })
+	t.Cleanup(func() { close(done) })
 
 	return conn, frameCh
 }
