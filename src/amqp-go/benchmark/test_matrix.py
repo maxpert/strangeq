@@ -626,6 +626,12 @@ def dseg(side, seq, disk, rate, valid=True):
     return r
 
 
+def fseg(side, seq, flush, rate):
+    r = seg(side, 1, seq, {"e2e_rate": rate})
+    r["vm"] = {"secs": 5, "disks": {"vdb": {"w_mbps": 600.0, "flush_await_ms": flush}}}
+    return r
+
+
 IOSTAT = """              disk0 
     KB/t  tps  MB/s 
    15.99 1516 23.68 
@@ -663,25 +669,25 @@ class DiskTest(unittest.TestCase):
         src = Path(mx.__file__).read_text()
         self.assertIn('"--cooldown-s-per-gib", type=float, default=COOL_S_PER_GIB', src)
 
-    def test_disk_throttle_flag(self):
-        c = cell("single-amqp-1p1c-64k")
-        rows = [dseg("a", 1, 1200, 20000), dseg("b", 2, 1150, 19500), dseg("b", 3, 700, 13000), dseg("a", 4, 1100, 19000)]
-        self.assertEqual(mx.disk_throttled(c, rows), {3})
-        # a side compares with its own first segment: a broker the host's iostat barely sees is not flagged
-        quiet = [dseg("a", 1, 800, 12500), dseg("b", 2, 0.5, 13000), dseg("b", 3, 0.4, 9000), dseg("a", 4, 840, 12800)]
-        self.assertEqual(mx.disk_throttled(c, quiet), set())
+    def test_sync_latency_flag_needs_latency_up_and_rate_down(self):
+        rows = [fseg("a", 1, 1.2, 4000), fseg("a", 2, 1.3, 3900), fseg("a", 3, 2.1, 3000), fseg("a", 4, 1.2, 3000),
+                fseg("a", 5, 2.0, 4100), fseg("b", 6, 1.2, 5000), fseg("b", 7, 3.0, 2000)]
+        self.assertEqual(list(mx.sync_slow(rows)), [3])  # 4: rate only; 5: latency only; b: under 3 segments
+        self.assertEqual(mx.sync_slow([dseg("a", i, 900, 4000 - 900 * i) for i in range(4)]), {})  # no probe rows
 
-    def test_disk_throttle_needs_both_drops(self):
-        c = cell("single-amqp-1p1c-64k")
-        self.assertEqual(mx.disk_throttled(c, [dseg("a", 1, 1200, 20000), dseg("a", 2, 700, 19500)]), set())
-        self.assertEqual(mx.disk_throttled(c, [dseg("a", 1, 1200, 20000), dseg("a", 2, 1150, 13000)]), set())
+    def test_host_noise_names_foreign_processes(self):
+        r = fseg("a", 1, 1.2, 4000)
+        r["host_cpu"] = {"top": {"OrbStack Helper": 2.0, "kernel_task": 0.6, "mds_stores": 0.68, "mdworker_shared": 0.9}}
+        q = fseg("a", 2, 1.2, 4000)
+        q["host_cpu"] = {"top": {"OrbStack Helper": 2.0, "WindowServer": 0.2}}
+        self.assertEqual(mx.host_noise([r, q]), {1: {"mds_stores": 0.68, "mdworker_shared": 0.9}})
+        self.assertIn("host-noise at segments 1 (mdworker_shared=0.9 mds_stores=0.68)", mx.cell_notes(cell("single-amqp-1p1c-64k"), [r, q])["cell"])
 
-    def test_disk_throttle_ignores_light_cells_and_missing_samples(self):
-        c = cell("single-amqp-1p1c-1k")
-        self.assertEqual(mx.disk_throttled(c, [dseg("a", 1, 40, 20000), dseg("b", 2, 10, 5000)]), set())
-        self.assertEqual(mx.disk_throttled(c, [dseg("a", 1, None, 20000), dseg("b", 2, None, 5000)]), set())
-        self.assertEqual(mx.disk_throttled(c, [dseg("a", 1, 1200, 20000)]), set())
-        self.assertEqual(mx.disk_throttled(c, [dseg("a", 1, 1200, 20000), dseg("a", 2, 100, 5000, valid=False)]), set())
+    def test_cooldown_uses_the_bytes_on_the_vm_disk(self):
+        r = fseg("a", 1, 1.2, 4000)
+        r["vm"] = {"secs": 5.0, "disks": {"vdb": {"w_mbps": 1024.0, "flush_await_ms": 1.2}, "vda": {"w_mbps": 0.0, "flush_await_ms": None}}}
+        self.assertEqual(mx.device_bytes(r), 5 * 2 ** 30)
+        self.assertIsNone(mx.device_bytes(dseg("a", 1, 900, 4000)))
 
     def blocks(self, a, b, disks):
         rows = []
@@ -693,16 +699,17 @@ class DiskTest(unittest.TestCase):
             rows.append({"row": "block", "cell": "c", "block": blk, "attempt": 1, "ok": True})
         return rows
 
-    def test_flagged_loss_is_unresolved_unflagged_stays_loss(self):
+    def test_a_flagged_segment_is_a_note_not_a_verdict(self):
         c = cell("single-amqp-1p1c-64k")
         rows = self.blocks(10000, 20000, (1100, 1100))
-        self.assertEqual(mx.cell_verdicts(c, rows, "98.33", None, True, "paired")["e2e_rate"]["verdict"], "LOSS")
-        rows = self.blocks(10000, 20000, (400, 1100))  # side a: disk and rate fell after its first segment
-        rows[0]["disk_mbps"], rows[0]["metrics"]["e2e_rate"] = 1100, 12000
-        v = mx.cell_verdicts(c, rows, "98.33", None, True, "paired")["e2e_rate"]
-        self.assertEqual(v["verdict"], "UNRESOLVED")
-        self.assertIn("disk-throttle?", v["why"])
-        self.assertIn("disk-throttle?", mx.cell_notes(c, rows)["cell"])
+        for r in rows:
+            if r.get("row") == "segment":
+                r["vm"] = {"secs": 5, "disks": {"vdb": {"w_mbps": 600, "flush_await_ms": 1.2}}}
+        rows[0]["vm"]["disks"]["vdb"]["flush_await_ms"], rows[0]["metrics"]["e2e_rate"] = 2.4, 5000
+        self.assertIn("sync-latency?", mx.cell_notes(c, rows)["cell"])
+        bare = [{k: v for k, v in r.items() if k != "vm"} for r in rows]
+        self.assertEqual(mx.cell_verdicts(c, rows, "98.33", None, True, "paired"),
+                         mx.cell_verdicts(c, bare, "98.33", None, True, "paired"))
 
     def test_summary_has_disk_column(self):
         c = cell("single-amqp-1p1c-64k")

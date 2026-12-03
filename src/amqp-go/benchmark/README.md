@@ -213,6 +213,26 @@ nodes 0-3, 4-7, 8-11 sharing one network namespace) and the same memory alarm: 0
 container limit (StrangeQ `resourcealarms.memoryhighwatermark: 0.6`, RabbitMQ
 `vm_memory_high_watermark.absolute = 1228MiB`).
 
+The client is a Linux binary in a container of the same image, inside the broker's network
+namespace (loopback, no port forward), on its own cpuset: `--client container`, the default.
+Single node: broker 0-3, client 4-7. Cluster: the 12-core VM holds three nodes and the client, so
+each node gets 3 cores (0-2, 3-5, 6-8) and the client 9-11, the same for both brokers (measured:
+no node of either broker uses more than 1.1 cores on the cluster cells, the client under 0.3).
+`--client host` runs the macOS client through the VM's port forward with 4-core nodes, as before;
+`--client-cpuset` and `--cluster-cpusets` override the placement.
+
+A probe sidecar (`--no-probe` to drop it) samples the VM twice a second: `/proc/diskstats`
+(write MB/s, flushes/s and flush latency, queue depth), Dirty/Writeback, per-vCPU time and every
+container's cgroup CPU and I/O. Each segment row carries that window (`vm`), the idle gap before it
+(`gap_vm`), the data directory sizes and ready count at its start, and the macOS host's CPU with its
+busiest processes (`host_cpu`). Two notes come from it: `sync-latency?` (the VM disk's flush latency
+up 25% on the side's median with msg/s down 10%) and `host-noise` (foreign host processes using half
+a core or more, named). Neither changes a verdict. The cluster 64 KiB cells run at the disk's flush
+rate on both brokers (msg/s follows flushes/s, correlation 0.9), so read their flush columns before
+their ratio. The cool-down after a segment is 1.5 s per GiB the probe saw written to the VM disk.
+`--per-side N`, `--only sq|rmq` and `screen --block K` run longer or one-sided cluster halves and
+further blocks into one `--out`.
+
 Cells come in four kinds. *Sustained*: uncapped publishers with a client-side lag bound
 (`-max-lag`, 20,000 messages at 1 KiB, 2,000 at 64 KiB; cluster AMQP 5,000 and cluster MQTT 2,000,
 about half a second of throughput), scored on end-to-end rate and

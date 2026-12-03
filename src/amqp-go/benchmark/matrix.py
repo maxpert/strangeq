@@ -52,17 +52,38 @@ STALL_S = 10  # client -stall-timeout: no published, confirmed or consumed progr
 DRIVER_STALL_S = STALL_S + 5  # driver watchdog (sent and recv both zero): after the client's own, so the
 # client reports the stall in BENCH_JSON first; the watchdog is the backstop for a client that cannot
 DRAIN_CAP_S = 15
-# Sustained-write throttle of the bench host (alloc-pool.md, alloc-pool-3): after ~45 s of back-to-back
-# ~4 GB runs, 64 KiB throughput fell ~35% for whichever binary ran late; a 6 s gap after every ~4 GB run
-# removed it (ab-abba-2-iostat.txt). So a segment that wrote B bytes is followed by 1.5 s per GiB.
+# Sustained synced writes slow the bench host's disk (fair-1, a write+fdatasync probe with no broker):
+# three writers of 1.3 MB per sync on the VM disk complete 540-600 syncs/s, then 460-480 after 7-12 GB
+# without a pause, and are back after 5 s idle; natively on macOS the same pattern falls from 3.2 GB/s
+# to 0.64 GB/s after 5 s. So a segment is followed by 1.5 s per GiB it put on the VM disk: the bytes
+# the probe measured (a 3-node cluster writes every message three times, RabbitMQ quorum twice per
+# node), or the confirmed payload when there is no probe.
 COOL_S_PER_GIB = 1.5
-COOL_MIN_GIB = 0.5  # smaller segments (1 KiB cells) never throttle the host: no gap
+COOL_MIN_GIB = 0.5  # smaller segments (1 KiB cells) never slow the disk: no gap
 COOL_CAP_S = 30
-DISK_FRAC, RATE_FRAC = 0.8, 0.9  # disk-throttle?: disk MB/s and msg/s both below these of the cell's first segment
-DISK_MIN_MBPS = 100  # a first segment that wrote less than this has no throttle to lose
+# sync-latency?: the VM disk's flush latency above FLUSH_FRAC of the side's median with msg/s below RATE_FRAC
+# of it. Cluster 64 KiB cells run at the disk's flush rate on both brokers (msg/s follows flushes/s), and
+# that latency moves 0.9-2.1 ms between segments in either direction: a note, never a verdict.
+FLUSH_FRAC, RATE_FRAC = 1.25, 0.9
+# host-noise: macOS processes other than the VM and the bench using at least this many cores in a segment
+HOST_NOISE_CORES = 0.5
+HOST_OWN = ("OrbStack", "kernel_task", "top", "perftest", "mqtt-window-benc", "docker", "com.docker", "python", "Python",
+            "iostat")
 RATE_METRICS = ("e2e_rate", "publish_rate", "consume_rate")
 SSE_16SUB_LOSSLESS = 8000  # publish/s, 16 QoS 0 subscribers: RabbitMQ lossless and stationary (8,500 is its knee, p99 86 ms; 10,000 falls behind)
 PREFILL_PAUSE_S = 4  # full-backlog pause in which the driver scrapes broker memory
+# Client placement. "container": the Linux client binary in a container of the broker's image, inside
+# the broker's network namespace (loopback, no port forward), on its own cpuset. "host": the macOS
+# binary through the VM's port forward (calibration E5: it caps both brokers at 64 KiB).
+# A cluster with a container client gives each node 3 cores and the client the other 3 of the 12-core
+# VM, the same for both brokers; with the host client the nodes keep 4 each (the client then runs on
+# host cores the VM's vCPUs also need, unaccounted).
+SINGLE_CPUSET = "0-3"
+CLIENT_CPUSET = {"single": "4-7", "cluster": "9-11"}
+CLUSTER_CPUSETS = {"container": ["0-2", "3-5", "6-8"], "host": ["0-3", "4-7", "8-11"]}
+# the ports a client inside the broker's network namespace dials (node 1)
+INNER_PORTS = {"sq": {"amqp": 5672, "mqtt": 1883, "ws": 8083, "mgmt": 15672},
+               "rmq": {"amqp": 5672, "mqtt": 1883, "ws": 15675, "mgmt": 15672}}
 AMQP_BASE = ["-confirm", "-outstanding", "1000", "-prefetch", "100", "-body", "random", "-durable",
              "-multiack", "1", "-queues", "1"]
 MQTT_BASE = ["-window", "32", "-random-body"]
@@ -261,8 +282,9 @@ def perftest_args(cell, url, queue, n=0, warmup=WARMUP_S, window=WINDOW_S, lag=N
 
 
 def mqtt_args(cell, kind, ports, warmup=WARMUP_S, window=WINDOW_S, lag=None):
-    """ports: the broker's host ports (mqtt, ws). Every flag is the same for both brokers except
-    where the protocol under test has no equivalent (HTTP API, SSE vs Web-MQTT QoS0)."""
+    """ports: the ports the client dials on 127.0.0.1 (mqtt, ws, mgmt): the broker's forwarded host
+    ports, or INNER_PORTS for a client in its network namespace. Every flag is the same for both brokers
+    except where the protocol under test has no equivalent (HTTP API, SSE vs Web-MQTT QoS0)."""
     host = "127.0.0.1"
     args = [*MQTT_BASE, "-warmup", f"{warmup}s", "-duration", f"{window}s", "-size", str(cell.size),
             "-publishers", str(cell.clients), "-rate", str(cell.rate), "-max-lag",
@@ -489,25 +511,250 @@ class DiskSampler:
         return round(sum(samples) / len(samples), 1) if samples else None
 
 
-def disk_throttled(cell, rows):
-    """Seqs of valid segments whose disk MB/s and msg/s both fell below a fraction of the first segment of
-    the same side: the host's write throttle landing on one broker (disk-throttle?, like client-bound?).
-    Per side because a broker's writes can be invisible to the host's iostat (live: RabbitMQ in a Docker
-    volume showed 0.5-3 MB/s while StrangeQ showed ~800); a side whose first segment wrote less than
-    DISK_MIN_MBPS is never flagged."""
-    out = set()
+def flush_ms(row):
+    """Flush latency (ms) of the VM disk that took the most writes in a segment; None without the probe."""
+    disks = ((row.get("vm") or {}).get("disks") or {}).values()
+    best = max(disks, key=lambda d: d["w_mbps"], default=None)
+    return best["flush_await_ms"] if best else None
+
+
+def device_bytes(row):
+    """Bytes a segment put on the VM's disks (probe), or None."""
+    vm = row.get("vm") or {}
+    if not vm.get("disks"):
+        return None
+    return sum(d["w_mbps"] for d in vm["disks"].values()) * MIB * vm["secs"]
+
+
+def sync_slow(rows):
+    """{seq: note} of valid segments whose VM-disk flush latency was above FLUSH_FRAC of the side's median
+    while their msg/s was below RATE_FRAC of the side's median: the disk's sync latency moved, measured."""
+    out = {}
     for side in ("a", "b"):
-        segs = sorted((r for r in rows if r.get("row") == "segment" and r["valid"] and r["side"] == side
-                       and r.get("disk_mbps") is not None), key=lambda r: r["seq"])
-        if not segs:
+        segs = [r for r in rows if r.get("row") == "segment" and r["valid"] and r["side"] == side and flush_ms(r)]
+        metric = next((m for m in RATE_METRICS if segs and segs[0]["metrics"].get(m)), None)
+        if len(segs) < 3 or metric is None:
             continue
-        first = segs[0]
-        metric = next((m for m in RATE_METRICS if first["metrics"].get(m)), None)
-        if metric is None or first["disk_mbps"] < DISK_MIN_MBPS:
-            continue
-        out |= {r["seq"] for r in segs if r["disk_mbps"] < DISK_FRAC * first["disk_mbps"]
-                and (r["metrics"].get(metric) or 0) < RATE_FRAC * first["metrics"][metric]}
+        med = lambda v: sorted(v)[len(v) // 2]
+        f0, r0 = med([flush_ms(r) for r in segs]), med([r["metrics"].get(metric) or 0 for r in segs])
+        for r in segs:
+            if flush_ms(r) > FLUSH_FRAC * f0 and (r["metrics"].get(metric) or 0) < RATE_FRAC * r0:
+                out[r["seq"]] = f"{flush_ms(r):.2f} ms vs median {f0:.2f}"
     return out
+
+
+def host_noise(rows):
+    """{seq: {command: cores}} of segments in which foreign macOS processes used HOST_NOISE_CORES or more."""
+    out = {}
+    for r in rows:
+        top = (r.get("host_cpu") or {}).get("top") or {}
+        foreign = {k: v for k, v in top.items() if not k.startswith(HOST_OWN)}
+        if r.get("row") == "segment" and sum(foreign.values()) >= HOST_NOISE_CORES:
+            out[r["seq"]] = {k: v for k, v in foreign.items() if v >= 0.1}
+    return out
+
+
+PROBE_SCRIPT = r"""while :; do
+echo "T $(date +%s.%N)"
+cat /proc/diskstats
+grep -E '^(Dirty|Writeback|MemFree|Cached):' /proc/meminfo
+grep -E '^cpu' /proc/stat
+for f in io cpu memory; do sed "s/^/P $f /" /proc/pressure/$f 2>/dev/null; done
+for d in /sys/fs/cgroup/docker/*/; do
+  echo "C $d"; grep -E '^(usage_usec|user_usec|system_usec|nr_throttled|throttled_usec) ' $d/cpu.stat; sed 's/^/IO /' $d/io.stat
+done
+sleep 0.5
+done"""
+DISK_FIELDS = ("r_ios", "r_merges", "r_sectors", "r_ms", "w_ios", "w_merges", "w_sectors", "w_ms", "in_flight",
+               "io_ms", "weighted_ms", "d_ios", "d_merges", "d_sectors", "d_ms", "f_ios", "f_ms")
+CPU_FIELDS = ("user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal")
+
+
+def parse_probe_sample(lines):
+    """One sample of PROBE_SCRIPT: {disks: {dev: {field: n}}, mem: {name: kB}, cpu: {cpuN|cpu: {field: ticks}},
+    psi: {resource: some total usec}, cg: {container id: {usage_usec.., wbytes, wios}}}."""
+    out = {"disks": {}, "mem": {}, "cpu": {}, "psi": {}, "cg": {}}
+    cg = None
+    for line in lines:
+        f = line.split()
+        if not f:
+            continue
+        if f[0] == "T":
+            out["t_vm"] = float(f[1])
+        elif f[0] == "C":
+            cg = out["cg"].setdefault(f[1].rstrip("/").rsplit("/", 1)[-1], {"wbytes": 0, "wios": 0})
+        elif f[0] == "IO" and cg is not None:
+            kv = dict(x.split("=", 1) for x in f[2:] if "=" in x)
+            cg["wbytes"] += int(kv.get("wbytes", 0))
+            cg["wios"] += int(kv.get("wios", 0))
+        elif f[0] == "P" and f[2] == "some":
+            out["psi"][f[1]] = int(f[-1].split("=")[1])
+        elif f[0].endswith(":") and len(f) >= 2 and f[1].isdigit():
+            out["mem"][f[0][:-1]] = int(f[1])
+        elif f[0].startswith("cpu") and len(f) > 8:
+            out["cpu"][f[0]] = dict(zip(CPU_FIELDS, map(int, f[1:9])))
+        elif f[0].endswith("_usec") or f[0] == "nr_throttled":
+            if cg is not None:
+                cg[f[0]] = int(f[1])
+        elif len(f) >= 14 and f[0].isdigit() and f[1].isdigit() and re.fullmatch(r"(vd|sd|nvme\dn\d|xvd)[a-z]*", f[2]):
+            vals = list(map(int, f[3:3 + len(DISK_FIELDS)]))
+            out["disks"][f[2]] = dict(zip(DISK_FIELDS, vals + [0] * (len(DISK_FIELDS) - len(vals))))
+    return out
+
+
+def probe_window(samples, names=None):
+    """What the VM did between the first and the last of `samples` ([(host time, parsed sample)]):
+    per whole-disk write MB/s (mean and the 0.5 s peak), write and flush counts and their mean
+    latency, queue depth (aveq) and utilisation; Dirty/Writeback pages; VM CPU split with steal and
+    the busiest and idlest vCPU; pressure stall time; per-container cores and written MB.
+    names: {container id: name}."""
+    if len(samples) < 2:
+        return None
+    (t0, a), (t1, b) = samples[0], samples[-1]
+    dt = t1 - t0
+    out = {"secs": round(dt, 2), "disks": {}}
+    for dev, y in b["disks"].items():
+        x = a["disks"].get(dev)
+        if not x:
+            continue
+        d = {k: y[k] - x[k] for k in DISK_FIELDS if k != "in_flight"}
+        if not d["w_sectors"] and not d["f_ios"]:
+            continue
+        peaks = [(s2["disks"][dev]["w_sectors"] - s1["disks"][dev]["w_sectors"]) * 512 / MIB / (u2 - u1)
+                 for (u1, s1), (u2, s2) in zip(samples, samples[1:]) if dev in s1["disks"] and dev in s2["disks"] and u2 > u1]
+        out["disks"][dev] = {
+            "w_mbps": round(d["w_sectors"] * 512 / MIB / dt, 1), "w_mbps_peak": round(max(peaks), 1) if peaks else None,
+            "w_iops": round(d["w_ios"] / dt), "w_kib_per_io": round(d["w_sectors"] / 2 / d["w_ios"], 1) if d["w_ios"] else None,
+            "w_await_ms": round(d["w_ms"] / d["w_ios"], 3) if d["w_ios"] else None,
+            "flush_per_s": round(d["f_ios"] / dt), "flush_await_ms": round(d["f_ms"] / d["f_ios"], 3) if d["f_ios"] else None,
+            "aveq": round(d["weighted_ms"] / (dt * 1000), 2), "util": round(d["io_ms"] / (dt * 1000), 3),
+            "r_mbps": round(d["r_sectors"] * 512 / MIB / dt, 1)}
+    for k in ("Dirty", "Writeback"):
+        v = [s["mem"].get(k, 0) / 1024 for _, s in samples]
+        out[f"{k.lower()}_mib"] = {"start": round(v[0], 1), "max": round(max(v), 1), "end": round(v[-1], 1)}
+    out["cached_mib"] = {"start": round(a["mem"].get("Cached", 0) / 1024), "end": round(b["mem"].get("Cached", 0) / 1024)}
+    out["memfree_mib"] = {"start": round(a["mem"].get("MemFree", 0) / 1024), "end": round(b["mem"].get("MemFree", 0) / 1024)}
+    per_cpu = {}
+    for name, y in b["cpu"].items():
+        x = a["cpu"].get(name)
+        if not x:
+            continue
+        d = {k: y[k] - x[k] for k in CPU_FIELDS}
+        total = sum(d.values()) or 1
+        share = {k: round(d[k] / total, 3) for k in ("user", "system", "iowait", "steal", "idle")}
+        if name == "cpu":
+            out["vm_cpu"] = dict(share, cores_busy=round((total - d["idle"] - d["iowait"]) / 100 / dt, 2))
+        else:
+            per_cpu[name] = share
+    if per_cpu:
+        out["vcpu_busy"] = [round(1 - per_cpu[f"cpu{i}"]["idle"] - per_cpu[f"cpu{i}"]["iowait"], 2)
+                            for i in range(len(per_cpu)) if f"cpu{i}" in per_cpu]
+        out["vcpu_steal_max"] = max(v["steal"] for v in per_cpu.values())
+    out["psi_some_ms_per_s"] = {k: round((b["psi"][k] - a["psi"].get(k, 0)) / 1000 / dt, 1) for k in b["psi"]}
+    out["containers"] = {}
+    for cid in {c for _, smp in samples for c in smp["cg"]}:
+        if names is not None and cid not in names:
+            continue
+        # a client container lives only inside the window: its own first and last sample
+        seen = [(u, smp["cg"][cid]) for u, smp in samples if "usage_usec" in smp["cg"].get(cid, {})]
+        if len(seen) < 2:
+            continue
+        (u0, x), (u1, y) = seen[0], seen[-1]
+        out["containers"][(names or {}).get(cid, cid[:12])] = {
+            "cores": round((y["usage_usec"] - x["usage_usec"]) / 1e6 / (u1 - u0), 2),
+            "sys_cores": round((y.get("system_usec", 0) - x.get("system_usec", 0)) / 1e6 / (u1 - u0), 2),
+            "throttled_ms": round((y.get("throttled_usec", 0) - x.get("throttled_usec", 0)) / 1000),
+            "w_mib": round((y["wbytes"] - x["wbytes"]) / MIB, 1), "w_ios": y["wios"] - x["wios"]}
+    return out
+
+
+class VmProbe:
+    """A sidecar container that prints the VM's /proc/diskstats, /proc/meminfo, /proc/stat, pressure
+    stall files and every Docker container's cgroup cpu.stat and io.stat twice a second. The brokers'
+    volumes live on a VM disk the macOS host's iostat does not attribute, and the VM's writeback, flush
+    latency and vCPU steal are invisible from the host: this is where a "slow disk" would show."""
+
+    def __init__(self, work):
+        self.name = f"{PREFIX}probe"
+        self.samples, self.lock = [], threading.Lock()
+        script = work / "probe.sh"
+        script.write_text(PROBE_SCRIPT)
+        self.proc = subprocess.Popen(
+            ["docker", "run", "--rm", "--name", self.name, "--platform", "linux/arm64", "--cgroupns", "host",
+             "--network", "none", "--memory", "64m", "--cpuset-cpus", "11", "-v", "/sys/fs/cgroup:/sys/fs/cgroup:ro",
+             "-v", f"{script}:/probe.sh:ro", "--entrypoint", "sh", IMAGE, "/probe.sh"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        self.thread = threading.Thread(target=self._read, daemon=True)
+        self.thread.start()
+
+    def _read(self):
+        cur = []
+        for line in self.proc.stdout:
+            if line.startswith("T ") and cur:
+                with self.lock:
+                    self.samples.append((time.time(), parse_probe_sample(cur)))
+                    del self.samples[:-2400]  # 20 min
+                cur = []
+            cur.append(line)
+
+    def window(self, t0, t1, names=None):
+        with self.lock:
+            picked = [x for x in self.samples if t0 - 0.3 <= x[0] <= t1 + 0.3]
+        return probe_window(picked, names)
+
+    def stop(self):
+        sh("docker", "rm", "-f", self.name)
+        self.proc.wait()
+
+
+def parse_top(text):
+    """Samples of macOS `top -l 0`: [{user, sys, idle (percent of all cores), procs: [(command, %cpu)]}]."""
+    out = []
+    for block in re.split(r"(?m)^Processes: ", text)[1:]:
+        m = re.search(r"CPU usage: ([\d.]+)% user, ([\d.]+)% sys, ([\d.]+)% idle", block)
+        if not m:
+            continue
+        procs = []
+        for line in block.split("COMMAND", 1)[-1].splitlines()[1:]:
+            pm = re.match(r"^(.*?)\s+([\d.]+)\s*$", line)
+            if pm:
+                procs.append((pm.group(1).strip(), float(pm.group(2))))
+        out.append({"user": float(m.group(1)), "sys": float(m.group(2)), "idle": float(m.group(3)), "procs": procs})
+    return out
+
+
+class HostSampler:
+    """macOS host CPU while a segment runs: `top -l 0 -s 1`. The VM's 12 vCPUs are host threads on 6
+    performance and 6 efficiency cores, shared with everything else the host runs."""
+
+    def __init__(self):
+        self.out = []
+        try:
+            self.proc = subprocess.Popen(["top", "-l", "0", "-s", "1", "-n", "6", "-o", "cpu", "-stats", "command,cpu"],
+                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        except OSError:
+            self.proc = None
+            return
+        self.thread = threading.Thread(target=lambda: self.out.extend(self.proc.stdout), daemon=True)
+        self.thread.start()
+
+    def stop(self, ncpu):
+        """{busy_cores, top: {command: cores}} over the samples after the first (top's first has no CPU deltas)."""
+        if self.proc is None:
+            return None
+        self.proc.terminate()
+        self.proc.wait()
+        self.thread.join(2)
+        samples = parse_top("".join(self.out))[1:]
+        if not samples:
+            return None
+        procs = {}
+        for s in samples:
+            for name, pct in s["procs"]:
+                procs[name] = procs.get(name, 0) + pct / 100 / len(samples)
+        top = dict(sorted(((k, round(v, 2)) for k, v in procs.items()), key=lambda kv: -kv[1])[:6])
+        return {"busy_cores": round(sum(100 - s["idle"] for s in samples) / len(samples) / 100 * ncpu, 2),
+                "sys_cores": round(sum(s["sys"] for s in samples) / len(samples) / 100 * ncpu, 2), "top": top}
 
 
 def segment_flags(cell, js, warmup=WARMUP_S, window=WINDOW_S):
@@ -537,6 +784,15 @@ def container_args(cpuset, volume, mount, ports=(), netns=None):
     for host, inner in ports:
         args += ["-p", f"127.0.0.1:{host}:{inner}"]
     return args
+
+
+def cpuset_cores(cpusets):
+    """Number of CPUs in a list of docker cpuset strings ("0-2", "4,6")."""
+    n = 0
+    for part in ",".join(cpusets).split(","):
+        lo, _, hi = part.partition("-")
+        n += int(hi or lo) - int(lo) + 1
+    return n
 
 
 def wait_for(predicate, timeout, what):
@@ -741,6 +997,7 @@ class Instance:
         self.id = f"{self.tag}-{int(time.time())}"
         self.ports = slot_ports(runner.args.port_base, slot)
         self.containers, self.volumes = [], []
+        self.ids = {}  # container id -> name, for the VM probe's cgroup rows
         self.idle = None
         self.placement_recorded = False
 
@@ -773,7 +1030,7 @@ class Instance:
 
     def _run(self, name, args):
         self.containers.append(name)
-        sh("docker", "run", "-d", "--name", name, *args, check=True)
+        self.ids[sh("docker", "run", "-d", "--name", name, *args, check=True).stdout.strip()] = name
 
     def _sq_single(self):
         mqtt = "mqtt" in self.features
@@ -784,7 +1041,7 @@ class Instance:
         ports = [(self.ports["amqp"], 5672), (self.ports["telemetry"][0], 9419)]
         if mqtt:
             ports += [(self.ports["mqtt"], 1883), (self.ports["ws"], 8083)]
-        args = container_args("0-3", vol, "/data", ports)
+        args = container_args(SINGLE_CPUSET, vol, "/data", ports)
         args += ["-v", f"{w / 'amqp-server-linux'}:/amqp-server:ro", "-v", f"{conf}:/sq.yaml:ro"]
         if mqtt:
             args += ["-v", f"{w / 'auth.json'}:/auth.json:ro", "-v", f"{w / 'acl.pl'}:/acl.pl:ro"]
@@ -827,7 +1084,7 @@ class Instance:
             ports += [(self.ports["mqtt"], 1883), (self.ports["ws"], 15675)]
         if "http" in self.features:
             ports += [(self.ports["mgmt"], 15672)]
-        args = container_args("0-3", vol, "/var/lib/rabbitmq", ports) + self._rmq_files(name, 1)
+        args = container_args(SINGLE_CPUSET, vol, "/var/lib/rabbitmq", ports) + self._rmq_files(name, 1)
         self._run(name, args + [IMAGE])
         self._rmq_ready(name)
         if "mqtt" in self.features:
@@ -916,6 +1173,15 @@ class Instance:
             out["rss_mib"] += p["rss_kib"] / 1024
             out["hwm_mib"] += p["hwm_kib"] / 1024
             out["usage_usec"] += p["usage_usec"] or 0
+        return out
+
+    def data_mib(self):
+        """Size of each node's data directory (MiB): what a segment leaves behind on the volume."""
+        path = "/data" if self.kind == "sq" else "/var/lib/rabbitmq"
+        out = []
+        for c in self.containers:
+            r = sh("docker", "exec", c, "du", "-sk", path, timeout=30)
+            out.append(round(int(r.stdout.split()[0]) / 1024, 1) if r.stdout.split() else None)
         return out
 
     def cpu_usec(self):
@@ -1071,6 +1337,7 @@ class Runner:
         self.instances = []
         self.pair_key, self.pair = None, None
         self.segment_seq = 0
+        self.last_end = None  # end of the previous segment on any instance: the idle gap the probe reports
 
     def write(self, name, text):
         path = self.work / name
@@ -1096,6 +1363,8 @@ class Runner:
            env=dict(env, GOOS="linux", GOARCH="arm64"), check=True, timeout=600)
         for tool in ("perftest", "mqtt-window-bench"):
             sh("go", "build", "-o", self.work / tool, f"./cmd/{tool}", cwd=self.tree, check=True, timeout=600)
+        sh("go", "build", "-o", self.work / "mqtt-window-bench-linux", "./cmd/mqtt-window-bench", cwd=self.tree,
+           env=dict(env, GOOS="linux", GOARCH="arm64"), check=True, timeout=600)
         hashed = password_hash(BENCH_PASS)
         self.sq_sha256 = sq_verifies_sha256(self.tree)
         bcrypt = None if self.sq_sha256 else \
@@ -1119,6 +1388,9 @@ class Runner:
                     "bench user: RabbitMQ SHA-256 on RabbitMQ; StrangeQ bcrypt cost 10 (tree cannot verify SHA-256 yet): "
                     "HTTP cells PENDING", "amqp_base": AMQP_BASE, "mqtt_base": MQTT_BASE,
             "warmup_s": WARMUP_S, "window_s": WINDOW_S, "cluster_cpusets": self.args.cluster_cpusets,
+            "client": self.args.client, "single_cpuset": SINGLE_CPUSET,
+            "client_cpuset": {t: self.client_cpuset(t) for t in ("single", "cluster")} if self.args.client == "container"
+            else "macOS host, through the VM's port forward",
             "alarm": {"sq": f"resourcealarms.memoryhighwatermark {WATERMARK} of the cgroup limit {MEM_LIMIT}, "
                             "hysteresis 0, checkintervalms 1000",
                       "rmq": f"vm_memory_high_watermark.absolute {RMQ_WATERMARK}"},
@@ -1132,6 +1404,11 @@ class Runner:
         prior.update({k: v for k, v in meta.items() if k not in prior})
         prior.setdefault("tiers", []).append({"tier": self.tier, "argv": sys.argv[1:], "t_start": time.time()})
         path.write_text(json.dumps(prior, indent=2))
+        self.host_ncpu = meta["host"]["hw_ncpu"]
+        self.probe = VmProbe(self.work) if self.args.probe else None
+
+    def client_cpuset(self, topology):
+        return self.args.client_cpuset or CLIENT_CPUSET[topology]
 
     def finish_meta(self):
         path = self.out / "meta.json"
@@ -1141,6 +1418,7 @@ class Runner:
 
     # -- instances
     def start(self, kind, topology, features, slot, cell):
+        self.last_end = None
         inst = Instance(self, kind, topology, features, slot, cell)
         self.instances.append(inst)
         inst.start()
@@ -1175,13 +1453,16 @@ class Runner:
         return self.pair
 
     def cleanup(self):
+        if getattr(self, "probe", None):
+            self.probe.stop()
         for inst in list(self.instances):
             self.stop(inst)
         shutil.rmtree(self.work, ignore_errors=True)
 
     # -- one segment
     def run_segment(self, cell, inst, side, block, pos, attempt, n=0, warmup=WARMUP_S, window=WINDOW_S, lag=None,
-                    client="host", exp=None):
+                    client=None, exp=None):
+        client = client or self.args.client
         self.segment_seq += 1
         seq = self.segment_seq
         tag = f"{cell.name}-b{block}-p{pos}-{side}-a{attempt}" + (f"-{exp}" if exp else "")
@@ -1192,13 +1473,27 @@ class Runner:
         row = {"row": "segment", "cell": cell.name, "block": block, "pos": pos, "side": side, "broker": inst.kind,
                "instance": inst.id, "attempt": attempt, "seq": seq, "queue": queue, "warmup_s": warmup,
                "window_s": window, "n": n, "client": client, "exp": exp, "quiesce_s": quiesce_s, "quiesce_cores": quiesce_cores,
+               "client_cpuset": self.client_cpuset(cell.topology) if client == "container" else None,
+               "broker_cpus": cpuset_cores(self.args.cluster_cpusets if cell.topology == "cluster" else [SINGLE_CPUSET]),
+               "gap_vm": self.probe.window(self.last_end, time.time(), inst.ids) if self.probe and self.last_end else None,
+               "scrape_start": inst.scrape(), "data_mib_start": inst.data_mib(),
                "load1_start": os.getloadavg()[0], "t_start": time.time()}
         # the idle half of a single-node pair: its CPU during this segment (bench-method 3.7.2; E6)
         neighbour = next((x for x in (self.pair or ()) if x is not inst), None)
         cpu0, ncpu0 = inst.cpu_usec(), neighbour.cpu_usec() if neighbour else None
         pause_scrape = {}
         dropped0 = inst.scrape().get("qos0_dropped") if cell.drop_rule else None
-        disk = DiskSampler()
+        disk, host = DiskSampler(), HostSampler()
+        names = dict(inst.ids)
+
+        def client_ids():  # the client containers exist only while the segment runs
+            for line in sh("docker", "ps", "--no-trunc", "--filter", f"name=^{PREFIX}client-", "--format",
+                           "{{.ID}} {{.Names}}").stdout.splitlines():
+                names[line.split()[0]] = "client"
+        if client == "container":
+            timer = threading.Timer(2.5, client_ids)
+            timer.daemon = True
+            timer.start()
 
         def on_line(line, progress):
             if line.startswith("Prefilled"):
@@ -1212,11 +1507,16 @@ class Runner:
                                                                 hard_timeout_s(cell, n, warmup, window), on_line=on_line)
         except BaseException:
             disk.stop()
+            host.stop(self.host_ncpu)
             raise
+        t_client_end = time.time()
         if client == "container":  # a killed `docker run` leaves its container behind
             for q in queues:
                 sh("docker", "rm", "-f", f"{PREFIX}client-{q}")
         disk_mbps = disk.stop()
+        row["host_cpu"] = host.stop(self.host_ncpu)
+        row["vm"] = self.probe.window(row["t_start"], t_client_end, names) if self.probe else None
+        row["data_mib_end"] = inst.data_mib()
         cpu1, ncpu1 = inst.cpu_usec(), neighbour.cpu_usec() if neighbour else None
         (self.raw / f"{tag}.txt").write_text("\n".join(
             f"=== {q} ===\n{o}\n--- stderr ---\n{e}" for q, o, e in zip(queues, stdouts, stderrs)))
@@ -1236,7 +1536,8 @@ class Runner:
             except (KeyError, TypeError, ZeroDivisionError) as e:
                 reasons.append(f"unusable BENCH_JSON: {e}")
         heavy = cell.kind in ("backlog", "accumulate")
-        cool = cooldown_s(segment_bytes(cell, js), self.args.cooldown_s_per_gib)
+        on_disk = device_bytes(row)
+        cool = cooldown_s(segment_bytes(cell, js) if on_disk is None else on_disk, self.args.cooldown_s_per_gib)
         row.update(exit=code, killed=killed, wall_s=round(wall, 2), disk_mbps=disk_mbps, cooldown_s=round(cool, 1), reasons=reasons, decisive=decisive,
                    valid=not reasons, metrics=metrics, flags=segment_flags(cell, js, warmup, window),
                    qos0_dropped=dropped, drop_rule_loss=drop_rule_loss(cell, js, dropped),
@@ -1249,6 +1550,7 @@ class Runner:
         if heavy:
             row["proc_end"] = inst.proc_mem()
         self.emit(row)
+        self.last_end = time.time()
         time.sleep(cool)
         brief = {k: round(v, 2) for k, v in metrics.items() if isinstance(v, (int, float))}
         print(f"  {tag} {inst.kind}: {'ok' if row['valid'] and not decisive else 'FAIL ' + '; '.join(reasons + decisive)}"
@@ -1281,20 +1583,24 @@ class Runner:
             self.emit({"row": "placement", "cell": cell.name, "instance": inst.id, "text": inst.placement()})
 
     def client_cmd(self, cell, inst, queue, n, warmup, window, lag, client):
+        """(argv, env) of one client process. container: the Linux binary in a container of the broker's
+        image, in node 1's network namespace, on the client cpuset; host: the macOS binary through the
+        forwarded ports."""
         w = self.work
-        if cell.proto == "amqp":
-            if client == "container":
-                url = "amqp://guest:guest@127.0.0.1:5672/"
-                cmd = ["docker", "run", "--rm", "--name", f"{PREFIX}client-{queue}", "--platform", "linux/arm64",
-                       "--cpuset-cpus", "4-7",
-                       "--network", f"container:{inst.containers[0]}", "-v", f"{w / 'perftest-linux'}:/perftest:ro",
-                       "--entrypoint", "/perftest", IMAGE]
-            else:
-                url = f"amqp://guest:guest@127.0.0.1:{inst.ports['amqp']}/"
-                cmd = [w / "perftest"]
-            return cmd + perftest_args(cell, url, queue, n, warmup, window, lag), os.environ
+        tool = "perftest" if cell.proto == "amqp" else "mqtt-window-bench"
         env = dict(os.environ, MQTT_BENCH_USERNAME=BENCH_USER, MQTT_BENCH_PASSWORD=BENCH_PASS)
-        return [w / "mqtt-window-bench", *mqtt_args(cell, inst.kind, inst.ports, warmup, window, lag)], env
+        if client == "container":
+            ports = INNER_PORTS[inst.kind]
+            cmd = ["docker", "run", "--rm", "--name", f"{PREFIX}client-{queue}", "--platform", "linux/arm64",
+                   "--cpuset-cpus", self.client_cpuset(cell.topology), "--network", f"container:{inst.containers[0]}",
+                   "-e", "MQTT_BENCH_USERNAME", "-e", "MQTT_BENCH_PASSWORD",
+                   "-v", f"{w / (tool + '-linux')}:/{tool}:ro", "--entrypoint", f"/{tool}", IMAGE]
+        else:
+            ports, cmd = inst.ports, [w / tool]
+        if cell.proto == "amqp":
+            url = f"amqp://guest:guest@127.0.0.1:{ports['amqp']}/"
+            return cmd + perftest_args(cell, url, queue, n, warmup, window, lag), env
+        return cmd + mqtt_args(cell, inst.kind, ports, warmup, window, lag), env
 
     def rss_row(self, cell, inst, side, block, note):
         mem = inst.proc_mem()
@@ -1321,8 +1627,10 @@ class Runner:
             if cell.topology == "cluster":
                 self.stop_pair()  # a cluster runs alone: it needs the memory and reuses slot 0's ports
                 ok = True
-                per = 1 if single_each else 2
+                per = 1 if single_each else self.args.per_side
                 for side in (first, second):
+                    if self.args.only and cell.kinds()[0 if side == "a" else 1] != self.args.only:
+                        continue
                     kind = cell.kinds()[0 if side == "a" else 1]
                     inst = self.start(kind, "cluster", cell.features, 0, cell)
                     try:
@@ -1361,7 +1669,7 @@ class Runner:
         for cell in cells:
             print(f"[screen] {cell.name}", flush=True)
             single = cell.kind in ("backlog", "accumulate")
-            self.run_block(cell, 1, cell.n_screen, fresh_pair=single, single_each=single)
+            self.run_block(cell, self.args.block, cell.n_screen, fresh_pair=single, single_each=single)
             if single:
                 self.stop_pair()
         self.stop_pair()
@@ -1544,7 +1852,6 @@ def cell_verdicts(cell, rows, level, target, final, mode, noise=None, class_nois
             out[m] = {"verdict": word, "ratio": None, "ci": None, "n": 0,
                       "why": "; ".join(sorted({*map(str, fails)} | {x for v in forf.values() for x in v}))}
         return out
-    throttled = disk_throttled(cell, rows)
     for m in paired + pooled + reported:
         scored = cell.scored and m not in reported
         if mode == "screen":
@@ -1566,8 +1873,6 @@ def cell_verdicts(cell, rows, level, target, final, mode, noise=None, class_nois
         if v is None:
             continue
         v["scored"] = scored
-        if throttled and v["verdict"] in ("WIN", "LOSS", "BELOW-TARGET"):
-            v["verdict"], v["why"] = "UNRESOLVED", f"disk-throttle? at segments {sorted(throttled)}"
         if not scored and v["verdict"]:
             v["verdict"] = f"({v['verdict']})"
         out[m] = v
@@ -1809,16 +2114,21 @@ def cell_notes(cell, rows):
         notes["cell"] = notes.get("cell", "") + " loss reported, not forfeited (QoS 0 drop rule, drop counter covers " \
             "every lost message): " + " / ".join(f"{s}={sum(v) / len(v):.2%} in {len(v)} segments"
                                                  for s, v in sorted(dropped.items())) + "."
-    throttled = disk_throttled(cell, rows)
-    if throttled:
-        notes["cell"] = notes.get("cell", "") + f" disk-throttle? segments {sorted(throttled)}: disk MB/s and msg/s " \
-            f"both fell below {DISK_FRAC:.0%} / {RATE_FRAC:.0%} of the cell's first segment; verdicts UNRESOLVED."
+    slow = sync_slow(rows)
+    if slow:
+        notes["cell"] = notes.get("cell", "") + " sync-latency? VM disk flush latency up and msg/s down at segments " + \
+            ", ".join(f"{q} ({t})" for q, t in sorted(slow.items())) + "."
+    noisy = host_noise(rows)
+    if noisy:
+        notes["cell"] = notes.get("cell", "") + " host-noise at segments " + ", ".join(
+            f"{q} ({' '.join(f'{k}={v}' for k, v in sorted(p.items(), key=lambda kv: -kv[1]))})"
+            for q, p in sorted(noisy.items())) + "."
     cores = {}
     for r in segs:
         client = (r.get("client_json") or {}).get("client_cpu_s")
         if r.get("broker_cpu_s") and r.get("wall_s") and client is not None:
             cores.setdefault(r["side"], []).append((r["broker_cpu_s"] / r["wall_s"], client / r["wall_s"]))
-    cpuset = 12 if cell.topology == "cluster" else 4
+    cpuset = next((r["broker_cpus"] for r in segs if r.get("broker_cpus")), 12 if cell.topology == "cluster" else 4)
     for side, v in sorted(cores.items()):
         b, c = sum(x for x, _ in v) / len(v), sum(y for _, y in v) / len(v)
         # a client process saturates at its own ceiling: the rule takes the cores of one process
@@ -2009,10 +2319,27 @@ def main(argv=None):
         if name == "summarize":
             continue
         s.add_argument("--port-base", type=int, default=47672)
-        s.add_argument("--cluster-cpusets", nargs=3, default=["0-3", "4-7", "8-11"])
+        s.add_argument("--client", choices=("container", "host"), default="container",
+                       help="container (default): the Linux client in a container inside the broker's network "
+                            "namespace on its own cpuset; host: the macOS client through the VM's port forward")
+        s.add_argument("--client-cpuset", default=None,
+                       help=f"cpuset of the client container (default {CLIENT_CPUSET['single']} single node, "
+                            f"{CLIENT_CPUSET['cluster']} cluster)")
+        s.add_argument("--cluster-cpusets", nargs=3, default=None,
+                       help=f"default {' '.join(CLUSTER_CPUSETS['container'])} with the container client (3 cores a "
+                            f"node, the client on the other 3), {' '.join(CLUSTER_CPUSETS['host'])} with the host client")
+        s.add_argument("--no-probe", dest="probe", action="store_false",
+                       help="do not run the VM probe sidecar (disk, writeback, vCPU and per-container rows per segment)")
+        s.add_argument("--per-side", type=int, default=2,
+                       help="cluster cells: consecutive segments on each fresh cluster (default 2)")
+        s.add_argument("--only", choices=("sq", "rmq"), default=None,
+                       help="cluster cells: run only this broker's half of a block (diagnosis; no verdict)")
+        if name == "screen":
+            s.add_argument("--block", type=int, default=1,
+                           help="block number to run (even blocks mirror the order); several runs into one --out add up")
         s.add_argument("--cooldown-s-per-gib", type=float, default=COOL_S_PER_GIB,
-                       help=f"idle seconds after a segment per GiB it wrote (default {COOL_S_PER_GIB}: ~6 s after "
-                            f"4 GiB, the host's write-throttle recovery; 0 disables, cap {COOL_CAP_S} s)")
+                       help=f"idle seconds after a segment per GiB it put on the VM disk (default {COOL_S_PER_GIB}; "
+                            f"0 disables, cap {COOL_CAP_S} s)")
         if name != "calibrate":
             s.add_argument("--cells", default="." if name != "confirm" else None, required=name == "confirm")
         if name in ("confirm", "certify"):
@@ -2022,6 +2349,8 @@ def main(argv=None):
         if name == "calibrate":
             s.add_argument("--exp", default="E1,E2,E3,E4,E5,E6")
     args = p.parse_args(argv)
+    if getattr(args, "cluster_cpusets", 0) is None:
+        args.cluster_cpusets = CLUSTER_CPUSETS[args.client]
 
     if args.cmd == "list":
         for c in select_cells(args.cells):
