@@ -8,7 +8,9 @@
 # own shared hold, keyed by the package, so two runs never execute one package
 # at the same time and a waiting benchmark gets the machine at the next package
 # boundary. Builds take a light hold. -x runs the whole command alone on the
-# machine in one exclusive hold; -full requires it. Never wrap sqtest in sqlock.
+# machine in one exclusive hold. -full may run shared (per-package hold) or with
+# -x; rerun a load-sensitive -full red under -x before trusting it. Never wrap
+# sqtest in sqlock.
 #
 # Exit 0 only if every listed top-level test reported a result, with zero FAIL,
 # zero DATA RACE and every shard inside its timeout. Per package it prints
@@ -50,7 +52,6 @@ while [[ $1 == -* ]]; do
 done
 (( $# )) || { print -u2 "usage: sqtest [-x] [-full] [-j N] [-budget SEC] PKG..."; exit 2 }
 [[ -x $SQLOCK ]] || { print -u2 "sqtest: $SQLOCK is missing; it is installed once per machine"; exit 2 }
-[[ $MODE == full && -z $ALONE ]] && { print -u2 "sqtest: -full runs alone on the machine: sqtest -x -full PKG"; exit 2 }
 [[ -n $ALONE && -z $SQLOCK_HELD ]] && exec $SQLOCK ex -hold $HOLD -- ${0:A} $orig
 # Test the tree you run from (a worktree), not the tree the script lives in. SQTEST_SRC overrides.
 SRC=${SQTEST_SRC:-}
