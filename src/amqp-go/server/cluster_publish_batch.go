@@ -454,8 +454,6 @@ func (p *clusterPublishBurst) routeBurst(start int) burstRoute {
 		p.pre = nil
 		return *r
 	}
-	routeCtx, cancelRoute := clusterContext()
-	defer cancelRoute()
 	first := p.items[start].message
 	if first.Exchange == "" {
 		if first.RoutingKey == "" {
@@ -463,6 +461,7 @@ func (p *clusterPublishBurst) routeBurst(start int) burstRoute {
 		}
 		return burstRoute{kind: routeOne, target: clusterTarget{Queue: first.RoutingKey}}
 	}
+	routeCtx := p.broker.rpc.context()
 	reply, err := p.broker.exchange(routeCtx, first.Exchange, clusterExchangeCommand{Kind: exchangeDescribe})
 	if err != nil {
 		return burstRoute{kind: routeFailed, err: err}
@@ -695,10 +694,8 @@ func (p *clusterPublishBurst) submitTarget(target clusterTarget, records []clust
 	}
 	n := len(records)
 	started := time.Now()
-	ctx, cancel := clusterContext()
-	defer cancel()
 	tag := nextPublishTag(p.publisher, n)
-	wire, err := p.broker.submitPublishBatch(ctx, target, records, tag)
+	wire, err := p.broker.submitPublishBatch(p.broker.rpc.context(), target, records, tag)
 	return p.targetOutcome(target, key, probe, tag, n, started, wire, err, wait)
 }
 

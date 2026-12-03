@@ -98,7 +98,9 @@ type ClusterBroker struct {
 	// settleAttemptBound, when set, replaces clusterRPCDeadline as attemptBound.
 	settleAttemptBound time.Duration
 	pursuits           pursuits
-	log                *zap.Logger
+	// rpc bounds the publish path's cluster calls without a context per call.
+	rpc rpcDeadline
+	log *zap.Logger
 }
 
 // endedDelivery remembers a delivery of an ended consumer session until the
@@ -1123,8 +1125,7 @@ func (b *ClusterBroker) publishMessage(exchange, key string, message *protocol.M
 // The queue it returns is one whose consumers fell behind: a producer-only
 // connection should be gated on it.
 func (b *ClusterBroker) publishMessageDepth(exchange, key string, message *protocol.Message, header []byte, wait *capacityWaiter, pub *protocol.PublisherIdentity) (string, error) {
-	ctx, cancel := clusterContext()
-	defer cancel()
+	ctx := b.rpc.context()
 	targets := []clusterTarget{{Queue: key}}
 	if exchange != "" {
 		var err error

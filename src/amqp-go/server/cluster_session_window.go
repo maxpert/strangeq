@@ -247,7 +247,8 @@ func (s *clusterSession) issueLocked(ctx context.Context, command clusterqueue.Q
 }
 
 // firstAttemptContextLocked bounds the first attempt of a command issued in
-// place, so s.mu is held on the network for one attempt bound at most. A
+// place, and the leader's acceptance of one issued in order, so s.mu is held on
+// the network for one attempt bound at most. A
 // caller's context that ends within the bound bounds it as it is. Otherwise
 // the attempt ends with the session or at the session's attempt deadline,
 // which is renewed whenever it is not between seven eighths of a bound and one
@@ -293,9 +294,7 @@ func (s *clusterSession) tryIssueOrderedLocked(
 	if err != nil {
 		return nil, s.failUncertainLocked(err)
 	}
-	admit, cancel := context.WithTimeout(ctx, s.broker.attemptBound())
-	wait, err := submit(admit, s.queue, encoded)
-	cancel()
+	wait, err := submit(s.firstAttemptContextLocked(ctx), s.queue, encoded)
 	if err != nil || wait == nil {
 		return nil, nil
 	}

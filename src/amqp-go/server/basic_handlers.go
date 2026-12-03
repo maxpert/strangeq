@@ -535,7 +535,7 @@ func (s *Server) processCompleteMessageWithBurst(conn *protocol.Connection, chan
 	}
 
 	// Buffer into transaction if channel is in transactional mode (conn-scoped)
-	if txm := s.txm(conn); txm != nil && txm.IsTransactional(channelID) {
+	if s.transactional(conn, channelID) {
 		// basic.publish validates its exchange when the publish is received,
 		// even though a transaction defers routing and storage until tx.commit.
 		// Commit still validates again, covering exchange deletion after staging.
@@ -551,7 +551,7 @@ func (s *Server) processCompleteMessageWithBurst(conn *protocol.Connection, chan
 		}
 		// Tx bytes leave the publish byte budget once the publish is buffered (tx
 		// staging has no byte bound today).
-		err := txm.AddOperation(channelID, op)
+		err := s.txm(conn).AddOperation(channelID, op)
 		token.Abort()
 		return err
 	}
@@ -1256,23 +1256,28 @@ func (s *Server) serializeDeliveryInto(
 	message *protocol.Message,
 	maxFrameSize uint32,
 ) error {
-	// --- Method frame (basic.deliver) ---
-	// class(2) + method(2) + consumerTag(1+N) + deliveryTag(8) + redelivered(1) + exchange(1+N) + routingKey(1+N)
-	var payload []byte
-	payload = binary.BigEndian.AppendUint16(payload, 60) // class ID
-	payload = binary.BigEndian.AppendUint16(payload, 60) // method ID
-	payload = protocol.AppendShortString(payload, consumerTag)
-	payload = binary.BigEndian.AppendUint64(payload, deliveryTag)
-	if redelivered {
-		payload = append(payload, 1)
-	} else {
-		payload = append(payload, 0)
-	}
-	payload = protocol.AppendShortString(payload, exchange)
-	payload = protocol.AppendShortString(payload, routingKey)
-	*buf = protocol.AppendFrame(*buf, protocol.FrameMethod, channelID, payload)
-
+	*buf = appendDeliverFrame(*buf, channelID, consumerTag, deliveryTag, redelivered, exchange, routingKey)
 	return s.appendHeaderAndBodyFrames(buf, channelID, message, maxFrameSize)
+}
+
+// appendDeliverFrame appends a basic.deliver method frame to buf: class(2) +
+// method(2) + consumerTag(1+N) + deliveryTag(8) + redelivered(1) +
+// exchange(1+N) + routingKey(1+N).
+func appendDeliverFrame(buf []byte, channelID uint16, consumerTag string, deliveryTag uint64, redelivered bool,
+	exchange, routingKey string) []byte {
+	buf, start := protocol.BeginFrame(buf, protocol.FrameMethod, channelID)
+	buf = binary.BigEndian.AppendUint16(buf, 60) // class ID
+	buf = binary.BigEndian.AppendUint16(buf, 60) // method ID
+	buf = protocol.AppendShortString(buf, consumerTag)
+	buf = binary.BigEndian.AppendUint64(buf, deliveryTag)
+	if redelivered {
+		buf = append(buf, 1)
+	} else {
+		buf = append(buf, 0)
+	}
+	buf = protocol.AppendShortString(buf, exchange)
+	buf = protocol.AppendShortString(buf, routingKey)
+	return protocol.EndFrame(buf, start)
 }
 
 // serializeGetDeliveryInto serializes a basic.get-ok (method frame + header
@@ -1291,19 +1296,19 @@ func (s *Server) serializeGetDeliveryInto(
 	maxFrameSize uint32,
 ) error {
 	// --- Method frame (basic.get-ok) ---
-	var payload []byte
-	payload = binary.BigEndian.AppendUint16(payload, 60) // class ID
-	payload = binary.BigEndian.AppendUint16(payload, 71) // method ID (basic.get-ok)
-	payload = binary.BigEndian.AppendUint64(payload, deliveryTag)
+	frame, start := protocol.BeginFrame(*buf, protocol.FrameMethod, channelID)
+	frame = binary.BigEndian.AppendUint16(frame, 60) // class ID
+	frame = binary.BigEndian.AppendUint16(frame, 71) // method ID (basic.get-ok)
+	frame = binary.BigEndian.AppendUint64(frame, deliveryTag)
 	if redelivered {
-		payload = append(payload, 1)
+		frame = append(frame, 1)
 	} else {
-		payload = append(payload, 0)
+		frame = append(frame, 0)
 	}
-	payload = protocol.AppendShortString(payload, exchange)
-	payload = protocol.AppendShortString(payload, routingKey)
-	payload = binary.BigEndian.AppendUint32(payload, messageCount)
-	*buf = protocol.AppendFrame(*buf, protocol.FrameMethod, channelID, payload)
+	frame = protocol.AppendShortString(frame, exchange)
+	frame = protocol.AppendShortString(frame, routingKey)
+	frame = binary.BigEndian.AppendUint32(frame, messageCount)
+	*buf = protocol.EndFrame(frame, start)
 
 	return s.appendHeaderAndBodyFrames(buf, channelID, message, maxFrameSize)
 }
@@ -1503,8 +1508,7 @@ func (s *Server) handleBasicAck(conn *protocol.Connection, channelID uint16, pay
 			zap.String("connection_id", conn.ID))
 		return nil
 	}
-	txm := s.txm(conn)
-	tx := txm != nil && txm.IsTransactional(channelID)
+	tx := s.transactional(conn, channelID)
 
 	// In tx mode the wire tag(s) are TAKEN now (RabbitMQ removes from
 	// the unacked map at ack time) and restored on rollback/failed commit;
@@ -1579,7 +1583,7 @@ func (s *Server) handleBasicReject(conn *protocol.Connection, channelID uint16, 
 	}
 
 	// Tx reject takes the wire tag now with rollback restore.
-	if txm := s.txm(conn); txm != nil && txm.IsTransactional(channelID) {
+	if s.transactional(conn, channelID) {
 		known, err := s.txBufferSettlement(conn, channel, channelID, interfaces.OpReject, wireTag, false, requeue)
 		if !known {
 			return s.unknownDeliveryTag(conn, channelID, wireTag, protocol.BasicReject)
@@ -1626,8 +1630,7 @@ func (s *Server) handleBasicNack(conn *protocol.Connection, channelID uint16, pa
 			zap.String("connection_id", conn.ID))
 		return nil
 	}
-	txm := s.txm(conn)
-	tx := txm != nil && txm.IsTransactional(channelID)
+	tx := s.transactional(conn, channelID)
 
 	// Tx nack takes the wire tag(s) now with rollback restore.
 	if tx {

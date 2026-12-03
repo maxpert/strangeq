@@ -15,19 +15,33 @@ func encodeClusterMessageHeader(message *protocol.Message) ([]byte, error) {
 	if len(message.Exchange) > 255 || len(message.RoutingKey) > 255 {
 		return nil, errors.New("exchange or routing key exceeds the AMQP short-string limit")
 	}
-	header, err := buildContentHeaderPayload(message)
+	data := make([]byte, 7, 7+len(message.Exchange)+len(message.RoutingKey)+contentHeaderSizeHint(message))
+	data[0], data[1], data[2] = clusterpayload.RawEnvelope, byte(len(message.Exchange)), byte(len(message.RoutingKey))
+	data = append(data, message.Exchange...)
+	data = append(data, message.RoutingKey...)
+	start := len(data)
+	data, err := appendContentHeaderPayload(data, message)
 	if err != nil {
 		return nil, err
 	}
-	if int64(len(header)) > math.MaxUint32 {
+	if int64(len(data)-start) > math.MaxUint32 {
 		return nil, errors.New("AMQP properties exceed the cluster envelope limit")
 	}
-	data := make([]byte, 0, 7+len(message.Exchange)+len(message.RoutingKey)+len(header))
-	data = append(data, clusterpayload.RawEnvelope, byte(len(message.Exchange)), byte(len(message.RoutingKey)))
-	data = binary.BigEndian.AppendUint32(data, uint32(len(header)))
-	data = append(data, message.Exchange...)
-	data = append(data, message.RoutingKey...)
-	return append(data, header...), nil
+	binary.BigEndian.PutUint32(data[3:7], uint32(len(data)-start))
+	return data, nil
+}
+
+// contentHeaderSizeHint is the size of message's content-header payload when
+// it has no headers table: the fixed fields, every short string with its
+// length octet, the timestamp and the two octet properties. A headers table
+// grows the envelope once more.
+func contentHeaderSizeHint(message *protocol.Message) int {
+	n := 14 + 8 + 2
+	for _, s := range [...]string{message.ContentType, message.ContentEncoding, message.CorrelationID, message.ReplyTo,
+		message.Expiration, message.MessageID, message.Type, message.UserID, message.AppID, message.ClusterID} {
+		n += 1 + len(s)
+	}
+	return n
 }
 
 func decodeClusterMessage(data []byte) (*protocol.Message, error) {

@@ -77,15 +77,52 @@ func (n *Node) waitReadiness(ctx context.Context, queue string, data []byte) err
 	if count > maxNodeWaitRequests {
 		return clusterraft.ErrBusy
 	}
+	id := groupFor(queue, n.cfg.Shards)
+	// A wait on a shard this node leads is served here, without the route's
+	// contexts: executeWait bounds it at requestTimeout/5, inside both
+	// requestTimeout and the route's per-peer attempt bound, and ends it with
+	// the node as the route's context would. A reply that asks the route to
+	// try another peer takes the route.
+	if n.group(id) != nil {
+		response := n.executeWait(ctx, id, data, nil, true)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if n.ctx.Err() != nil {
+			return context.Canceled
+		}
+		if err, ok := waitReplyEnd(response); ok {
+			return err
+		}
+	}
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	stop := context.AfterFunc(n.ctx, cancel)
 	defer stop()
-	_, err := n.tryRoute(ctx, groupFor(queue, n.cfg.Shards), data, routeWait)
+	_, err := n.tryRoute(ctx, id, data, routeWait)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	return err
+}
+
+// waitReplyEnd maps a wait reply that ends a route to the route's error, as
+// tryRouteWithAssignment does. It reports false for a reply that asks the route
+// to try another peer.
+func waitReplyEnd(response reply) (error, bool) {
+	switch response.code {
+	case committed:
+		return nil, true
+	case invalidRead:
+		return errInvalidRead, true
+	case waitIdle:
+		return clusterqueue.ErrEmpty, true
+	case waitQueueMissing:
+		return clusterqueue.ErrQueueNotFound, true
+	case waitQueueChanged:
+		return clusterqueue.ErrQueueIncarnation, true
+	}
+	return nil, false
 }
 
 func (n *Node) WaitCommand(ctx context.Context, data []byte) ([]byte, error) {
@@ -100,10 +137,12 @@ func (n *Node) WaitCommand(ctx context.Context, data []byte) ([]byte, error) {
 	if err := n.Ready(); err != nil {
 		return nil, err
 	}
-	return encodeReply(n.executeWait(ctx, id, data[8:], nil)), nil
+	return encodeReply(n.executeWait(ctx, id, data[8:], nil, false)), nil
 }
 
-func (n *Node) executeWait(ctx context.Context, id uint64, data []byte, local *localAssignmentResult) reply {
+// executeWait serves a readiness wait on a shard this node leads. withNode
+// also ends the wait when the node closes.
+func (n *Node) executeWait(ctx context.Context, id uint64, data []byte, local *localAssignmentResult, withNode bool) reply {
 	if len(data) < 8 {
 		return reply{code: invalidRead}
 	}
@@ -147,7 +186,14 @@ func (n *Node) executeWait(ctx context.Context, id uint64, data []byte, local *l
 	// Leave time to sign and return an idle response before the client's
 	// per-peer attempt deadline. Ending idle waits also releases admission
 	// so other queues can subscribe.
-	wait, cancel := context.WithTimeout(ctx, requestTimeout/5)
+	var wait context.Context
+	var cancel context.CancelFunc
+	if withNode {
+		wait, cancel = context.WithTimeout(ctx, requestTimeout/5)
+		defer context.AfterFunc(n.ctx, cancel)()
+	} else {
+		wait, cancel = withinBound(ctx, requestTimeout/5)
+	}
 	defer cancel()
 	err := group.WaitApplied(wait, observe)
 	switch {

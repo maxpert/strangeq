@@ -160,7 +160,7 @@ func (n *Node) retryRoute(ctx context.Context, id uint64, data []byte, try func(
 	if len(data) > maxEntryBytes-128 {
 		return nil, clusterraft.ErrTooLarge
 	}
-	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	ctx, cancel := withinBound(ctx, requestTimeout)
 	defer cancel()
 	for {
 		response, err := try(ctx, id, data)
@@ -182,6 +182,27 @@ func (n *Node) retryRoute(ctx context.Context, id uint64, data []byte, try func(
 		}
 	}
 }
+
+// withinBound is context.WithTimeout(ctx, bound), except that a ctx which
+// already ends within bound is returned as it is, with a cancel that does
+// nothing: the context WithTimeout would make ends when ctx does, and making it
+// costs a context, its registration with ctx and a done channel per call. A
+// caller with a deadline routes every message, so that is several per message.
+// The returned context is not cancelled when the caller returns, so a callee
+// must not leave work running on it.
+func withinBound(ctx context.Context, bound time.Duration) (context.Context, context.CancelFunc) {
+	return withinDeadline(ctx, time.Now().Add(bound))
+}
+
+// withinDeadline is withinBound for context.WithDeadline.
+func withinDeadline(ctx context.Context, deadline time.Time) (context.Context, context.CancelFunc) {
+	if end, ok := ctx.Deadline(); ok && !end.After(deadline) {
+		return ctx, noCancel
+	}
+	return context.WithDeadline(ctx, deadline)
+}
+
+func noCancel() {}
 
 func (n *Node) trySubmit(ctx context.Context, id uint64, data []byte) ([]byte, error) {
 	return n.tryRoute(ctx, id, data, routeCommand)
@@ -231,7 +252,7 @@ func (n *Node) tryRouteWithAssignment(ctx context.Context, id uint64, data []byt
 		if readOnly {
 			// A deposed leader can wait for a quorum for most of the caller's
 			// deadline. Give other candidates time to answer a retry.
-			attempt, cancel = context.WithTimeout(ctx, requestTimeout/4)
+			attempt, cancel = withinBound(ctx, requestTimeout/4)
 		}
 		var response reply
 		var wire []byte
@@ -245,7 +266,7 @@ func (n *Node) tryRouteWithAssignment(ctx context.Context, id uint64, data []byt
 				}
 				response = n.executeReadWithAssignment(attempt, id, localData, localAssignment)
 			case routeWait:
-				response = n.executeWait(attempt, id, data, localAssignment)
+				response = n.executeWait(attempt, id, data, localAssignment, false)
 			default:
 				if owned != nil && n.SupportsOwnedPublishes() {
 					response = n.executeProposal(attempt, id, data, owned)
@@ -405,7 +426,7 @@ func (n *Node) submitOrderedLocal(ctx context.Context, id uint64, data []byte) (
 		return nil, true, orderedReplyError(early)
 	}
 	return func(ctx context.Context) ([]byte, error) {
-		ctx, cancel := context.WithDeadline(ctx, deadline)
+		ctx, cancel := withinDeadline(ctx, deadline)
 		defer cancel()
 		r := proposed(ctx)
 		if r.code == committed {

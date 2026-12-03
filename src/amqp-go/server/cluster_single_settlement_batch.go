@@ -145,7 +145,7 @@ func (s *Server) settleBufferedOnDone(rt *connRuntime, batch *clusterSingleSettl
 			}
 			tag, method := singleSettlementFrame(frame)
 			if method != 0 {
-				if txm := s.txm(conn); txm != nil && txm.IsTransactional(frame.Channel) {
+				if s.transactional(conn, frame.Channel) {
 					method = 0
 				}
 			}

@@ -184,6 +184,23 @@ func AppendFrame(buf []byte, frameType byte, channel uint16, payload []byte) []b
 	return buf
 }
 
+// BeginFrame appends a frame's type, channel and a size to be filled in, so
+// its payload can be appended to buf in place rather than built separately
+// and copied. It returns where the payload starts; EndFrame closes the frame.
+func BeginFrame(buf []byte, frameType byte, channel uint16) ([]byte, int) {
+	buf = append(buf, frameType)
+	buf = binary.BigEndian.AppendUint16(buf, channel)
+	buf = append(buf, 0, 0, 0, 0)
+	return buf, len(buf)
+}
+
+// EndFrame fills in the size of the payload appended since BeginFrame
+// returned start and appends the frame end.
+func EndFrame(buf []byte, start int) []byte {
+	binary.BigEndian.PutUint32(buf[start-4:start], uint32(len(buf)-start))
+	return append(buf, FrameEnd)
+}
+
 // MarshalBinaryOptimized encodes a frame with pre-allocation.
 // Calculates the exact frame size upfront and allocates once, avoiding slice growth.
 // This is more efficient than the standard MarshalBinary for repeated operations.

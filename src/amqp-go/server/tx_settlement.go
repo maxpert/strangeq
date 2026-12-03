@@ -25,6 +25,21 @@ func (s *Server) txm(conn *protocol.Connection) interfaces.TransactionManager {
 	return s.TransactionManager
 }
 
+// transactional reports whether channelID on conn is in tx mode, as
+// s.txm(conn).IsTransactional(channelID) does. A manager that scopes by
+// connection is asked directly, so the publish and settlement paths, which
+// ask once per frame, make no connection view to ask it.
+func (s *Server) transactional(conn *protocol.Connection, channelID uint16) bool {
+	if scoped, ok := s.TransactionManager.(interface {
+		ForConnection(string) interfaces.TransactionManager
+		IsTransactionalForConnection(string, uint16) bool
+	}); ok {
+		return scoped.IsTransactionalForConnection(conn.ID, channelID)
+	}
+	txm := s.txm(conn)
+	return txm != nil && txm.IsTransactional(channelID)
+}
+
 // txBufferSettlement takes the wire tag(s) NOW (RabbitMQ removes from the
 // unacked map at ack time) and registers an undo that re-tracks them on
 // rollback/failed commit. Returns known=false if wireTag is not

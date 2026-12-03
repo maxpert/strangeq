@@ -108,7 +108,7 @@ func (n *Node) submitOrderedRoute(ctx context.Context, id uint64, data []byte, l
 	if len(data) > maxEntryBytes-128 {
 		return nil, clusterraft.ErrTooLarge
 	}
-	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	ctx, cancel := withinBound(ctx, requestTimeout)
 	defer cancel()
 	for {
 		wait, err := n.tryOrdered(ctx, id, data, local)

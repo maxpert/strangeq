@@ -234,20 +234,18 @@ func buildPropertyFlags(msg *protocol.Message) uint16 {
 	return flags
 }
 
-// buildContentHeaderPayload serializes the AMQP content-header payload (class
-// 60 basic properties) for message. It is shared by the contiguous delivery
-// encoder (appendHeaderAndBodyFrames) and the vectored delivery encoder
-// (appendHeaderAndBodyFramesVec) so the two paths can never diverge on which
-// message properties are emitted or in what order. The bytes returned are
-// exactly what the contiguous path appended inline before this extraction.
-func buildContentHeaderPayload(message *protocol.Message) ([]byte, error) {
-	propertyFlags := buildPropertyFlags(message)
-	var hdrPayload []byte
-	hdrPayload, err := (&protocol.ContentHeader{
+// appendContentHeaderPayload appends the AMQP content-header payload (class
+// 60 basic properties) for message to buf. It is shared by the contiguous
+// delivery encoder (appendHeaderAndBodyFrames), the vectored one
+// (appendHeaderAndBodyFramesVec) and the cluster envelope, so they can never
+// diverge on which message properties are emitted or in what order. On error
+// buf's contents past its length are undefined.
+func appendContentHeaderPayload(buf []byte, message *protocol.Message) ([]byte, error) {
+	buf, err := (&protocol.ContentHeader{
 		ClassID:         60,
 		Weight:          0,
 		BodySize:        uint64(len(message.Body)),
-		PropertyFlags:   propertyFlags,
+		PropertyFlags:   buildPropertyFlags(message),
 		Headers:         message.Headers,
 		ContentType:     message.ContentType,
 		ContentEncoding: message.ContentEncoding,
@@ -262,19 +260,29 @@ func buildContentHeaderPayload(message *protocol.Message) ([]byte, error) {
 		UserID:          message.UserID,
 		AppID:           message.AppID,
 		ClusterID:       message.ClusterID,
-	}).SerializeInto(hdrPayload)
+	}).SerializeInto(buf)
 	if err != nil {
 		return nil, fmt.Errorf("error serializing content header: %v", err)
 	}
-	return hdrPayload, nil
+	return buf, nil
+}
+
+// appendHeaderFrame appends message's content-header frame to buf.
+func appendHeaderFrame(buf []byte, channelID uint16, message *protocol.Message) ([]byte, error) {
+	buf, start := protocol.BeginFrame(buf, protocol.FrameHeader, channelID)
+	buf, err := appendContentHeaderPayload(buf, message)
+	if err != nil {
+		return nil, err
+	}
+	return protocol.EndFrame(buf, start), nil
 }
 
 func (s *Server) appendHeaderAndBodyFrames(buf *[]byte, channelID uint16, message *protocol.Message, maxFrameSize uint32) error {
-	hdrPayload, err := buildContentHeaderPayload(message)
+	framed, err := appendHeaderFrame(*buf, channelID, message)
 	if err != nil {
 		return err
 	}
-	*buf = protocol.AppendFrame(*buf, protocol.FrameHeader, channelID, hdrPayload)
+	*buf = framed
 
 	maxBodyPerFrame := int(maxFrameSize) - 8
 	if maxBodyPerFrame <= 0 {
@@ -318,11 +326,11 @@ func (s *Server) sendBasicReturn(conn *protocol.Connection, channelID uint16, re
 		}
 	}()
 
-	var methodPayload []byte
-	methodPayload = binary.BigEndian.AppendUint16(methodPayload, 60)
-	methodPayload = binary.BigEndian.AppendUint16(methodPayload, 50)
-	methodPayload = append(methodPayload, methodData...)
-	*buf = protocol.AppendFrame(*buf, protocol.FrameMethod, channelID, methodPayload)
+	frame, start := protocol.BeginFrame(*buf, protocol.FrameMethod, channelID)
+	frame = binary.BigEndian.AppendUint16(frame, 60)
+	frame = binary.BigEndian.AppendUint16(frame, 50)
+	frame = append(frame, methodData...)
+	*buf = protocol.EndFrame(frame, start)
 
 	if err := s.appendHeaderAndBodyFrames(buf, channelID, message, s.outboundFrameMax(conn)); err != nil {
 		return err

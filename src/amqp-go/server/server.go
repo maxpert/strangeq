@@ -1601,7 +1601,7 @@ func (s *Server) processFrames(rt *connRuntime, done chan struct{}) {
 			if settlements != nil {
 				settlementTag, settlementMethod = singleSettlementFrame(frame)
 				if settlementMethod != 0 {
-					if txm := s.txm(conn); txm != nil && txm.IsTransactional(frame.Channel) {
+					if s.transactional(conn, frame.Channel) {
 						settlementMethod = 0
 					}
 				}

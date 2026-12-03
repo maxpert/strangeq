@@ -222,9 +222,7 @@ func (b *ClusterBroker) publishRecordWaiting(w *capacityWaiter, target clusterTa
 		}
 		tag := nextPublishTag(pub, 1)
 		started := time.Now()
-		ctx, cancel := clusterContext()
-		result, err := b.submitPublishRecord(ctx, target, record, tag)
-		cancel()
+		result, err := b.submitPublishRecord(b.rpc.context(), target, record, tag)
 		w.reachedShard(err)
 		switch {
 		case err != nil && isBusy(err):

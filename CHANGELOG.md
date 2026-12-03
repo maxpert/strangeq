@@ -173,6 +173,11 @@
 - The broker gives the Go garbage collector at least 64 MiB of headroom over a small live
   heap, at most 8 times the live heap. With a live heap of a few MB it collected about
   40 times a second. A `GOGC` set in the environment turns this off.
+- The Raft publish and consume path no longer makes a deadline context and timer for each
+  routing step of each message, and a 1 KiB publish reuses its command storage. Delivery
+  frames, the content header and the journal envelope are written straight into their
+  buffers. At 20,000 msg/s of 1 KiB a single node allocates about 10% fewer bytes and
+  collects garbage about 12% less often, and p99 delivery latency falls by about 10%.
 
 - Cluster publishes at low and moderate rates no longer wait for the previous batch to
   commit. A single message is issued into the publish window at once, and a partial burst

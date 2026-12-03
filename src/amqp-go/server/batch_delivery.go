@@ -201,13 +201,6 @@ func (v *deliveryVec) flushScratchRun() {
 	}
 }
 
-// appendSmallFrame appends a complete small frame (type|chan|size|payload|0xCE)
-// into scratch. Used for the method and content-header frames, whose payloads
-// are small and bounded.
-func (v *deliveryVec) appendSmallFrame(frameType byte, channelID uint16, payload []byte) {
-	*v.scratch = protocol.AppendFrame(*v.scratch, frameType, channelID, payload)
-}
-
 // appendBodyFrame emits one AMQP body frame as three iovecs: the 7-byte prefix
 // (type|chan|size) in scratch, then the zero-copy body slice, then the shared
 // frame-end octet. It records the body as an alias of message.Body, never a
@@ -254,35 +247,22 @@ func (s *Server) serializeDeliveryIntoVec(
 	message *protocol.Message,
 	maxFrameSize uint32,
 ) error {
-	// --- Method frame (basic.deliver) --- identical to serializeDeliveryInto ---
-	var payload []byte
-	payload = binary.BigEndian.AppendUint16(payload, 60) // class ID
-	payload = binary.BigEndian.AppendUint16(payload, 60) // method ID
-	payload = protocol.AppendShortString(payload, consumerTag)
-	payload = binary.BigEndian.AppendUint64(payload, deliveryTag)
-	if redelivered {
-		payload = append(payload, 1)
-	} else {
-		payload = append(payload, 0)
-	}
-	payload = protocol.AppendShortString(payload, exchange)
-	payload = protocol.AppendShortString(payload, routingKey)
-	vec.appendSmallFrame(protocol.FrameMethod, channelID, payload)
-
+	// The method frame is serializeDeliveryInto's, appended to scratch.
+	*vec.scratch = appendDeliverFrame(*vec.scratch, channelID, consumerTag, deliveryTag, redelivered, exchange, routingKey)
 	return s.appendHeaderAndBodyFramesVec(vec, channelID, message, maxFrameSize)
 }
 
 // appendHeaderAndBodyFramesVec mirrors appendHeaderAndBodyFrames: it appends the
 // content-header frame into the vec's scratch and emits each body chunk as a
-// zero-copy iovec. It uses the SAME buildContentHeaderPayload and the SAME
+// zero-copy iovec. It uses the SAME appendHeaderFrame and the SAME
 // maxBodyPerFrame chunking as the contiguous encoder, so the framing is
 // byte-identical; only the body bytes move from a copy into an iovec.
 func (s *Server) appendHeaderAndBodyFramesVec(vec *deliveryVec, channelID uint16, message *protocol.Message, maxFrameSize uint32) error {
-	hdrPayload, err := buildContentHeaderPayload(message)
+	framed, err := appendHeaderFrame(*vec.scratch, channelID, message)
 	if err != nil {
 		return err
 	}
-	vec.appendSmallFrame(protocol.FrameHeader, channelID, hdrPayload)
+	*vec.scratch = framed
 
 	maxBodyPerFrame := int(maxFrameSize) - 8
 	if maxBodyPerFrame <= 0 {
