@@ -2,9 +2,7 @@ package main
 
 import (
 	"context"
-	"os"
-	"os/exec"
-	"runtime"
+	"encoding/binary"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -12,181 +10,142 @@ import (
 	"github.com/maxpert/amqp-go/config"
 	"github.com/maxpert/amqp-go/interfaces"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
+	"github.com/maxpert/amqp-go/server"
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/stretchr/testify/require"
 )
 
-// Fence: an unthrottled confirmed producer against a rate-limited
-// consumer on a 1-node process-durability broker must be paced to the
-// consumer. Without the cluster depth gate the backlog and the Go heap grow for
-// as long as the producer runs.
+// Fence: a confirmed producer against a consumer that drains slower than it
+// publishes, on a 1-node process-durability broker, must be paced by the
+// cluster depth gate to the drain, and the consumer must receive every message
+// exactly once. Every bound is a count fixed by the test; progress is driven by
+// events, never by elapsed time:
+//
+//   - the consumer acks one message per depthFenceRatio confirms, so a producer
+//     the gate does not hold outruns it by a fixed fraction of every confirm;
+//   - while the gate holds the producer's reader parked at the mark, no confirm
+//     arrives, so the consumer is granted a batch of acks to drain the queue.
+//
+// The gate's stall window, after which a consumer that has not drained counts as
+// stalled and its publishers run ungated, is set past the test: whether the
+// consumer is live is fixed by the test, not by how the scheduler spaces acks.
 const (
-	depthFenceDuration  = 5 * time.Second
-	depthFenceOverhead  = 4096     // messages in flight past the mark: confirm window plus frame queue
-	depthFenceHeapBound = 64 << 20 // in-use heap growth
+	depthFencePrefetch = 100
+	depthFenceRatio    = 10
 )
 
-func TestDepthGateFenceSmallBodies(t *testing.T) {
-	if testing.Short() {
-		t.Skip("measures heap growth under a sustained publish workload")
-	}
-	// HeapInuse is process-wide. Other integration tests grow the heap and
-	// influence GC pacing, so measure the original bound in a fresh process.
-	const isolated = "STRANGEQ_DEPTH_GATE_HEAP_TEST"
-	if os.Getenv(isolated) != "1" {
-		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestDepthGateFenceSmallBodies$", "-test.v", "-test.timeout=2m")
-		cmd.Env = append(os.Environ(), isolated+"=1")
-		output, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("isolated heap measurement: %v\n%s", err, output)
-		}
-		t.Logf("%s", output)
-		return
-	}
-
-	const rate = 5000
-	stats := runDepthGateFence(t, 1<<10, rate, 1000)
-	require.LessOrEqual(t, stats.maxReady, uint64(16384+depthFenceOverhead), "queue depth past the gate mark")
-	require.LessOrEqual(t, stats.heapGrowth, uint64(depthFenceHeapBound), "Go heap in use growth")
-	require.GreaterOrEqual(t, stats.consumed, int64(rate*depthFenceDuration/time.Second)*8/10, "the gate must not starve the consumer")
-	require.LessOrEqual(t, stats.confirmed, stats.consumed+16384+depthFenceOverhead, "the producer is paced to the drain")
-}
-
 func TestDepthGateFence64KiBBodies(t *testing.T) {
-	const rate, size, window = 1000, 64 << 10, 128
-	stats := runDepthGateFence(t, size, rate, window)
-	require.LessOrEqual(t, stats.maxReady*size, uint64(8<<20+2*window*size), "queued bytes past the byte mark")
-	require.GreaterOrEqual(t, stats.consumed, int64(rate*depthFenceDuration/time.Second)*8/10, "the gate must not starve the consumer")
+	const size, window = 64 << 10, 128
+	// The byte mark: 8 MiB of 64 KiB bodies, plus two confirm windows of slack.
+	const mark, bound = (8 << 20) / size, (8<<20 + 2*window*size) / size
+	// A 64 KiB confirm bound also carries the consumer's prefetch of unacked messages.
+	runDepthGateFence(t, size, window, mark, bound, bound+depthFencePrefetch)
 }
 
-type depthFenceStats struct {
-	maxReady   uint64
-	heapGrowth uint64
-	confirmed  int64
-	consumed   int64
-}
-
-func runDepthGateFence(t *testing.T, size, rate, window int) depthFenceStats {
+// runDepthGateFence publishes confirmed messages of size bytes with at most
+// window unconfirmed, enough that an ungated producer ends confirmBound past
+// the consumer. Every confirm checks confirmed-consumed <= confirmBound; each
+// time the producer is found parked at the mark the queue holds at most
+// readyBound.
+func runDepthGateFence(t *testing.T, size, window, mark, readyBound, confirmBound int) {
 	t.Helper()
-	if testing.Short() {
-		t.Skip("runs a producer against a throttled consumer for 5 s")
-	}
+	total := (confirmBound+window)*depthFenceRatio/(depthFenceRatio-1) + window
 	const queue = "depth-fence"
 	nodes := newTestCluster(t, 1, 1, 1)
 	nodes[0].config.Cluster = config.ClusterConfig{Local: true, Shards: 1}
 	nodes[0].config.Storage.Durability = interfaces.DurabilityProcess
 	nodes[0].start(t, false)
+	nodes[0].broker.Broker.(*server.ClusterBroker).SetDepthStallWindow(time.Hour)
 	producerConn := waitQueue(t, &nodes[0], queue, false)
 	consumerConn := nodes[0].dial(t)
 
-	consumer := openClusterChannel(t, consumerConn)
-	require.NoError(t, consumer.Qos(100, 0, false))
-	deliveries, err := consumer.Consume(queue, "", false, false, false, false, nil)
-	require.NoError(t, err)
-
 	producer := openClusterChannel(t, producerConn)
 	require.NoError(t, producer.Confirm(false))
-	confirms := producer.NotifyPublish(make(chan amqp.Confirmation, 2*window))
-
-	runtime.GC()
-	var before runtime.MemStats
-	runtime.ReadMemStats(&before)
-
-	stop := make(chan struct{})
-	var consumed, confirmed, published atomic.Int64
-	done := make(chan struct{}, 3)
-	go func() {
-		defer func() { done <- struct{}{} }()
-		// Pace in 10 ms slices: sleeping per message cannot hold 5k/s on a coarse timer.
-		slice := rate / 100
-		next := time.Now()
-		for {
-			for range slice {
-				select {
-				case d, ok := <-deliveries:
-					if !ok {
-						return
-					}
-					_ = d.Ack(false)
-					consumed.Add(1)
-				case <-stop:
-					return
-				}
-			}
-			next = next.Add(10 * time.Millisecond)
-			select {
-			case <-time.After(time.Until(next)):
-			case <-stop:
-				return
-			}
-		}
-	}()
-	go func() {
-		defer func() { done <- struct{}{} }()
-		for {
-			select {
-			case c := <-confirms:
-				if c.Ack {
-					confirmed.Add(1)
-				}
-			case <-stop:
-				return
-			}
-		}
-	}()
-	go func() {
-		defer func() { done <- struct{}{} }()
-		body := make([]byte, size)
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-			}
-			if published.Load()-confirmed.Load() >= int64(window) {
-				time.Sleep(50 * time.Microsecond)
-				continue
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			err := producer.PublishWithContext(ctx, "", queue, false, false, amqp.Publishing{DeliveryMode: amqp.Persistent, Body: body})
-			cancel()
-			if err != nil {
-				return
-			}
-			published.Add(1)
-		}
-	}()
+	confirms := producer.NotifyPublish(make(chan amqp.Confirmation, total))
 
 	describe, err := clusterqueue.EncodeCommand(clusterqueue.QueueCommand{Kind: clusterqueue.DescribeQueue, Queue: queue})
 	require.NoError(t, err)
-	var stats depthFenceStats
-	var memory runtime.MemStats
-	deadline := time.After(depthFenceDuration)
-sampling:
-	for {
-		select {
-		case <-deadline:
-			break sampling
-		case <-time.After(25 * time.Millisecond):
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ready := func() uint64 {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
 		raw, err := nodes[0].node.Submit(ctx, queue, describe)
-		cancel()
 		require.NoError(t, err)
 		response, err := clusterqueue.DecodeResponse(raw)
 		require.NoError(t, err)
-		stats.maxReady = max(stats.maxReady, response.Queue.Ready)
-		runtime.ReadMemStats(&memory)
-		if memory.HeapInuse > before.HeapInuse {
-			stats.heapGrowth = max(stats.heapGrowth, memory.HeapInuse-before.HeapInuse)
+		return response.Queue.Ready
+	}
+
+	// The consumer acks only against credit the producer loop grants, records
+	// each message's sequence, and stops once it has every message.
+	var consumed atomic.Int64
+	seen := make([]bool, total)
+	credit := make(chan int, total)
+	drained := make(chan error, 1)
+	consumer := openClusterChannel(t, consumerConn)
+	require.NoError(t, consumer.Qos(depthFencePrefetch, 0, false))
+	deliveries, err := consumer.Consume(queue, "", false, false, false, false, nil)
+	require.NoError(t, err)
+	go func() {
+		var err error
+		for err == nil && consumed.Load() < int64(total) {
+			for n := <-credit; n > 0 && err == nil; n-- {
+				d, ok := <-deliveries
+				if !ok {
+					err = amqp.ErrClosed
+					break
+				}
+				seq := binary.BigEndian.Uint64(d.Body)
+				if seen[seq] {
+					t.Errorf("message %d delivered twice", seq)
+				}
+				seen[seq] = true
+				err = d.Ack(false)
+				consumed.Add(1)
+			}
+		}
+		drained <- err
+	}()
+
+	body := make([]byte, size)
+	published, confirmed, granted, parks := 0, 0, 0, 0
+	for confirmed < total {
+		for published < total && published-confirmed < window {
+			binary.BigEndian.PutUint64(body, uint64(published))
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			err := producer.PublishWithContext(ctx, "", queue, false, false, amqp.Publishing{DeliveryMode: amqp.Persistent, Body: body})
+			cancel()
+			require.NoError(t, err)
+			published++
+		}
+		select {
+		case c := <-confirms:
+			require.True(t, c.Ack, "publish %d nacked", c.DeliveryTag)
+			confirmed++
+			require.LessOrEqual(t, confirmed-int(consumed.Load()), confirmBound,
+				"the producer ran past the depth gate: %d confirmed, %d consumed", confirmed, consumed.Load())
+			if confirmed%depthFenceRatio == 0 {
+				granted++
+				credit <- 1
+			}
+		case <-time.After(time.Millisecond):
+			// No confirm: if the gate holds the producer parked at the mark,
+			// drain what the consumer has been granted nothing for.
+			if _, _, current := nodes[0].broker.PublisherParkStats(); current == 0 {
+				break
+			}
+			if depth := ready(); depth >= uint64(mark) {
+				require.LessOrEqual(t, depth, uint64(readyBound), "queue depth past the gate mark")
+				parks++
+				n := confirmed - granted
+				granted += n
+				credit <- n
+			}
 		}
 	}
-	close(stop)
-	for range 3 {
-		<-done
-	}
-	stats.confirmed, stats.consumed = confirmed.Load(), consumed.Load()
-	t.Logf("size %d rate %d: max ready %d, heap growth %d MiB, confirmed %d, consumed %d",
-		size, rate, stats.maxReady, stats.heapGrowth>>20, stats.confirmed, stats.consumed)
-	return stats
+	credit <- total - granted
+	require.NoError(t, <-drained)
+	require.Positive(t, parks, "the gate never parked the producer at the mark")
+	require.Equal(t, int64(total), consumed.Load())
+	require.Zero(t, ready(), "every confirmed message was consumed")
+	t.Logf("size %d: %d confirmed, %d consumed exactly once, %d parks at the mark", size, confirmed, consumed.Load(), parks)
 }

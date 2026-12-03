@@ -53,6 +53,7 @@ type clusterDepthEntry struct {
 	deadLetterProgressAt time.Time
 	deadLetterCheckAt    time.Time
 	deadLetterCheck      uint64 // the count at deadLetterCheckAt
+	stall                time.Duration // the tracker's stall window when the entry was made
 	failedAt             time.Time
 	refreshing           bool
 	failed               bool
@@ -93,11 +94,11 @@ func (e *clusterDepthEntry) deadLetterLow() bool {
 // readyLive and deadLetterLive report whether an arm's backlog drained within the
 // stall window. An arm that did not holds nobody: its consumer is stalled.
 func (e *clusterDepthEntry) readyLive(now time.Time) bool {
-	return now.Sub(e.progressAt) < clusterDepthStall
+	return now.Sub(e.progressAt) < e.stall
 }
 
 func (e *clusterDepthEntry) deadLetterLive(now time.Time) bool {
-	return now.Sub(e.deadLetterProgressAt) < clusterDepthStall
+	return now.Sub(e.deadLetterProgressAt) < e.stall
 }
 
 // holding reports whether a live arm is not yet low, which keeps a gate closed.
@@ -127,10 +128,32 @@ type clusterDepthTracker struct {
 	// settled. The estimate learns of it only from the reply.
 	inflight map[string]*clusterDepthFlight
 	clock    func() time.Time
+	// stall overrides clusterDepthStall when set.
+	stall time.Duration
 }
 
 type clusterDepthFlight struct {
 	messages, bytes int
+}
+
+func (t *clusterDepthTracker) stallWindow() time.Duration {
+	if t.stall > 0 {
+		return t.stall
+	}
+	return clusterDepthStall
+}
+
+// SetDepthStallWindow replaces how long a queue over its mark may go without
+// draining before its consumers count as stalled and its publishers run
+// ungated. A test whose consumer is held on purpose sets it past its own run,
+// so the gate holds on depth alone.
+func (b *ClusterBroker) SetDepthStallWindow(window time.Duration) {
+	b.depth.mu.Lock()
+	b.depth.stall = window
+	for _, e := range b.depth.queues {
+		e.stall = window
+	}
+	b.depth.mu.Unlock()
 }
 
 func (t *clusterDepthTracker) now() time.Time {
@@ -166,7 +189,7 @@ func (t *clusterDepthTracker) observePublish(queue string, depth clusterqueue.Qu
 		}
 		e = &clusterDepthEntry{
 			bodyBytes: average, progressAt: now, deadLetterProgressAt: now,
-			deadLetterCheckAt: now, deadLetterCheck: depth.DeadLettering,
+			deadLetterCheckAt: now, deadLetterCheck: depth.DeadLettering, stall: t.stallWindow(),
 		}
 		t.queues[queue] = e
 	} else {
@@ -273,11 +296,11 @@ func (e *clusterDepthEntry) reservationDeadline(now time.Time, count, bytes int,
 			size += float64(flight.bytes)
 		}
 		if ready >= clusterDepthHWMMessages || size >= clusterDepthHWMBytes {
-			retry = e.progressAt.Add(clusterDepthStall)
+			retry = e.progressAt.Add(e.stall)
 		}
 	}
 	if e.deadLetterLive(now) && e.deadLetterOver() {
-		deadline := e.deadLetterProgressAt.Add(clusterDepthStall)
+		deadline := e.deadLetterProgressAt.Add(e.stall)
 		if retry.IsZero() || deadline.Before(retry) {
 			retry = deadline
 		}
