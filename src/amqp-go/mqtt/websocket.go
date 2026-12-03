@@ -473,11 +473,26 @@ func (c *wsConn) SetDeadline(t time.Time) error      { return c.conn.SetDeadline
 func (c *wsConn) SetReadDeadline(t time.Time) error  { return c.conn.SetReadDeadline(t) }
 func (c *wsConn) SetWriteDeadline(t time.Time) error { return c.conn.SetWriteDeadline(t) }
 
+// unmaskBytes XORs b with the masking key in place (RFC 6455 §5.3). *pos is
+// the key phase (payload offset mod 4) of b[0]; it is advanced past b so a
+// frame payload split across calls keeps its phase. The bulk runs 8 bytes at
+// a time against the key rotated to the phase; 8 is a multiple of 4, so the
+// phase is the same at every word and at the tail.
 func unmaskBytes(b []byte, key [4]byte, pos *int) {
-	p := *pos
-	for i := range b {
-		b[i] ^= key[p&3]
-		p++
+	p := *pos & 3
+	i := 0
+	if len(b) >= 8 {
+		var k [8]byte
+		for j := range k {
+			k[j] = key[(p+j)&3]
+		}
+		kw := binary.LittleEndian.Uint64(k[:])
+		for ; i+8 <= len(b); i += 8 {
+			binary.LittleEndian.PutUint64(b[i:], binary.LittleEndian.Uint64(b[i:])^kw)
+		}
 	}
-	*pos = p & 3
+	for ; i < len(b); i++ {
+		b[i] ^= key[(p+i)&3]
+	}
+	*pos = (p + len(b)) & 3
 }
