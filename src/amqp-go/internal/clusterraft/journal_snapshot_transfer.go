@@ -652,4 +652,3 @@ func (s *journalGroupStore) flushPack(st *snapshotStaging) error {
 	st.pack, st.packed = st.pack[:0], st.packed[:0]
 	return nil
 }
-
