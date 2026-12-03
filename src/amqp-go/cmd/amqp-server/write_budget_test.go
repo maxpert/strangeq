@@ -178,8 +178,8 @@ func publishAndConsume(t *testing.T, broker *testClusterBroker, producerConn *am
 
 func TestJournalWriteStatsLineNamesEveryCounter(t *testing.T) {
 	line := journalWriteStatsLine(clusterraft.JournalWriteStats{Frames: 1, Syncs: 2, Records: 3, Entries: 4, Bytes: 5, BusyNanos: 6, IdleWithQueueEmptyNanos: 7, BusyRefusals: 8,
-		SyncNanos: 9, DirSyncs: 10, DirSyncNanos: 11})
-	require.Equal(t, "journal write stats: frames=1 syncs=2 records=3 entries=4 bytes=5 busy_ns=6 idle_ns=7 busy_refusals=8 sync_ns=9 dir_syncs=10 dir_sync_ns=11", line)
+		SyncNanos: 9, DirSyncs: 10, DirSyncNanos: 11, Certifies: 12, CertifyNanos: 13, PresyncNanos: 14, UncertifiedBytes: 15})
+	require.Equal(t, "journal write stats: frames=1 syncs=2 records=3 entries=4 bytes=5 busy_ns=6 idle_ns=7 busy_refusals=8 sync_ns=9 dir_syncs=10 dir_sync_ns=11 certifies=12 certify_ns=13 presync_ns=14 uncertified_bytes=15", line)
 }
 
 // A local node with two shards publishes and consumes 100 messages, and the

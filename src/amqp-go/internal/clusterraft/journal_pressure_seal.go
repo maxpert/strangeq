@@ -16,9 +16,10 @@ func (w *journalSegmentOutput) pressurePassDue(now time.Time) bool {
 	return w.store.quota.maintenanceDue(now)
 }
 
-// pressureMaintenance certifies process roots and seals the active extent early
-// when a fresh index would free space. It runs on the writer goroutine only, at
-// most once per pressureSealInterval.
+// pressureMaintenance asks for a process root and seals the active extent
+// early when a fresh index would free space. It runs on the writer goroutine
+// only, at most once per pressureSealInterval. The root is unspaced; the
+// writer's root schedule publishes it.
 func (w *journalSegmentOutput) pressureMaintenance(now time.Time) error {
 	if now.Sub(w.lastSealCheck) < pressureSealInterval {
 		return nil
@@ -26,9 +27,7 @@ func (w *journalSegmentOutput) pressureMaintenance(now time.Time) error {
 	w.lastSealCheck = now
 	s := w.store
 	if roots := s.processRoots; roots != nil && roots.process.Load() && roots.certifyWouldRelease(s) {
-		if err := roots.certify(w); err != nil {
-			return err
-		}
+		roots.schedule.release = true
 	}
 	if w.sealedIndex != nil || w.checkpointBuild != nil {
 		return nil

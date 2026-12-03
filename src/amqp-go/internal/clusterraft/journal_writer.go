@@ -122,6 +122,9 @@ func newJournalWriterWithBudget(file journalFile, end int64, nextSequence uint64
 			w.mu.Unlock()
 		}
 		segmented.store.startPunchWorker()
+		if roots := segmented.store.processRoots; roots != nil {
+			roots.stats = &w.stats
+		}
 	}
 	go w.run()
 	return w, nil
@@ -260,6 +263,9 @@ func (w *journalWriter) takeBatch() (batch []journalRequest, running, waited boo
 
 func (w *journalWriter) run() {
 	defer func() {
+		if segment, ok := w.file.(*journalSegmentOutput); ok && segment.store.processRoots != nil {
+			segment.store.processRoots.schedule.stopWake()
+		}
 		w.frameBuffer = nil
 		closeErr := w.file.Close()
 		w.mu.Lock()
@@ -294,6 +300,10 @@ func (w *journalWriter) run() {
 				}
 			}
 			if err := segmented.maintainSealed(false, w.durability.processAllowed()); err != nil && !errors.Is(err, errJournalBusy) {
+				w.fail(nil, err)
+				return
+			}
+			if err := w.scheduleRoot(segmented); err != nil {
 				w.fail(nil, err)
 				return
 			}

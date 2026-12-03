@@ -60,6 +60,7 @@ func copyPrototypeImage(t *testing.T, source string) string {
 // compaction, real retained body references and one physical volume. Images are
 // captured before either owner close can accidentally certify the live suffix.
 func TestPrototypeDualRootsRecoverLiveSurvivorAndExactPhysicalState(t *testing.T) {
+	noRootSchedule(t) // roots only where this proof asks for them
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	dir := t.TempDir()
@@ -113,10 +114,16 @@ func TestPrototypeDualRootsRecoverLiveSurvivorAndExactPhysicalState(t *testing.T
 		require.Equal(t, body, delivery.Body)
 		op.Kind, op.Sequence, op.Attempt = clusterqueue.AckMessage, op.Sequence+1, delivery.Attempt
 		apply(op)
-		require.NoError(t, group.Snapshot(ctx))
 		if i == 0 {
+			// A process checkpoint's fence only asks for a root (C3). A strict
+			// owner request roots where the survivor's checkpoint fence did:
+			// through the survivor, before the checkpoint names a new blob.
+			fence, err := node.writer.enqueueEncoded(1, 0, true, nil, func([]byte) error { return nil })
+			require.NoError(t, err)
+			require.NoError(t, (<-fence).err)
 			fencedCommit = group.Status().Commit
 		}
+		require.NoError(t, group.Snapshot(ctx))
 		storage.mu.RLock()
 		for _, extent := range storage.manifest.extents {
 			seenExtents[extent.id] = true
@@ -125,8 +132,9 @@ func TestPrototypeDualRootsRecoverLiveSurvivorAndExactPhysicalState(t *testing.T
 	}
 	require.NoError(t, waitTestLocalWrites(ctx, group))
 	require.Zero(t, output.pressurePasses.Load(), "the proof needs an unpressured quota")
-	// The first checkpoint pins the survivor's span, which fences it: one journal
-	// sync and one root certification. The 16 disposable bodies add none.
+	// The strict request before the first checkpoint certifies the survivor:
+	// one journal sync and one root certification. The 16 disposable bodies and
+	// their checkpoints add none.
 	require.Equal(t, before+2, syncs.Load(), "normal process rolling and Group compaction fence only the survivor")
 	require.FileExists(t, filepath.Join(dir, oldSnapshot), "previous physical snapshot must survive live compaction")
 	for _, extent := range physicalManifest.extents {
@@ -140,7 +148,7 @@ func TestPrototypeDualRootsRecoverLiveSurvivorAndExactPhysicalState(t *testing.T
 		}
 		return false
 	}, time.Second, time.Millisecond, "normal compaction must dispose some process-only extent bytes")
-	// The survivor's fence moved the physical root to the checkpoint that pinned it.
+	// The survivor's strict request moved the physical root through it.
 	physical, err = readProcessRecoveryRoot(filepath.Join(dir, processPhysicalRoot))
 	require.NoError(t, err)
 	physicalManifest, err = decodeJournalSegmentManifest(physical.Manifest)
@@ -176,7 +184,7 @@ func TestPrototypeDualRootsRecoverLiveSurvivorAndExactPhysicalState(t *testing.T
 		state, err := clusterqueue.DecodeResponse(reply)
 		require.NoError(t, err)
 		require.NoError(t, state.Err())
-		// The checkpoint that pinned the survivor fenced it, so every image holds it.
+		// The strict request certified the survivor, so every image holds it.
 		require.EqualValues(t, 1, state.Queue.Ready)
 		request, err := clusterqueue.EncodeCommand(clusterqueue.QueueCommand{Kind: clusterqueue.OpenQueueSession, Queue: "held", Incarnation: held.Incarnation, Session: 1, Owner: "survivor-reader", Consumer: true, Prefetch: 1, Deadline: 100})
 		require.NoError(t, err)

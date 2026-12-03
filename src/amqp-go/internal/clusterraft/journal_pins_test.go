@@ -494,30 +494,46 @@ func TestRefCheckpointCrashOrdering(t *testing.T) {
 // powerLossDisk records, through the journal's sync hooks, what a power cut
 // would keep: each file's length at its last fsync and each directory's
 // entries at its last directory fsync. Files are tracked by inode so a
-// rename keeps its synced length.
+// rename keeps its synced length. A file's length is read before its fsync
+// starts, so bytes a concurrent writer appends during the fsync never count
+// as kept. A synced root file's bytes are kept too, so a root replaced by a
+// rename that no directory fsync has made durable is still the root a power
+// cut leaves.
 type powerLossDisk struct {
-	mu      sync.Mutex
-	dir     string
-	lengths map[uint64]int64
-	entries map[string]uint64
+	mu       sync.Mutex
+	dir      string
+	lengths  map[uint64]int64
+	entries  map[string]uint64
+	contents map[uint64][]byte // synced root files, by inode
 }
 
 func newPowerLossDisk(dir string) *powerLossDisk {
-	return &powerLossDisk{dir: dir, lengths: make(map[uint64]int64), entries: make(map[string]uint64)}
+	return &powerLossDisk{dir: dir, lengths: make(map[uint64]int64), entries: make(map[string]uint64), contents: make(map[uint64][]byte)}
 }
 
 func inodeOf(info os.FileInfo) uint64 { return info.Sys().(*syscall.Stat_t).Ino }
 
 func (d *powerLossDisk) syncFile(file *os.File) error {
-	if err := syncJournalFile(file); err != nil {
-		return err
-	}
 	info, err := file.Stat()
 	if err != nil {
 		return err
 	}
+	if err := syncJournalFile(file); err != nil {
+		return err
+	}
+	var content []byte
+	if strings.HasPrefix(filepath.Base(file.Name()), processRootTempPrefix) {
+		if content, err = os.ReadFile(file.Name()); err != nil {
+			return err
+		}
+		content = content[:min(int64(len(content)), info.Size())]
+	}
 	d.mu.Lock()
-	d.lengths[inodeOf(info)] = info.Size()
+	ino := inodeOf(info)
+	d.lengths[ino] = max(d.lengths[ino], info.Size())
+	if content != nil {
+		d.contents[ino] = content
+	}
 	d.mu.Unlock()
 	return nil
 }
@@ -547,7 +563,8 @@ func (d *powerLossDisk) syncDir(path string) error {
 
 // powerCut copies the directory as the platter would hold it: entries that
 // were never directory-synced vanish and every file keeps only the bytes it
-// had at its last fsync.
+// had at its last fsync. A root file replaced since the last directory fsync
+// keeps the bytes it had then.
 func (d *powerLossDisk) powerCut(t *testing.T) string {
 	t.Helper()
 	d.mu.Lock()
@@ -556,6 +573,9 @@ func (d *powerLossDisk) powerCut(t *testing.T) string {
 	for name, ino := range d.entries {
 		info, err := os.Stat(filepath.Join(d.dir, name))
 		if err != nil || inodeOf(info) != ino {
+			if kept, ok := d.contents[ino]; ok {
+				require.NoError(t, os.WriteFile(filepath.Join(image, name), kept, 0600))
+			}
 			continue // replaced or removed after the last directory fsync
 		}
 		data, err := os.ReadFile(filepath.Join(d.dir, name))
@@ -602,8 +622,11 @@ func TestProcessModePowerLossKeepsPinnedSpans(t *testing.T) {
 	ref, err := env.stageCheckpointLocked(1, refs)
 	require.NoError(t, err)
 	store.mu.RLock()
-	require.GreaterOrEqual(t, store.durableEnd, env.extents()[2].base, "staging fenced the journal through every pinned span")
+	staged := store.durableEnd
 	store.mu.RUnlock()
+	// C3: a process checkpoint's fence only asks for a root. Every image below
+	// must still open to the old snapshot or to the container with readable refs.
+	require.Less(t, staged, env.extents()[2].base, "staging asks for a root and does not fence")
 	afterStage := disk.powerCut(t)
 	require.NoError(t, env.group.store.persistCheckpoint(ref))
 	env.group.mu.Unlock()
@@ -717,6 +740,7 @@ func TestStageRefCheckpointFailureLeavesNoBlobOrPins(t *testing.T) {
 // pinned spans must not journal the published hard state behind that append:
 // the writer's index would see the commit move backwards and fail the journal.
 func TestStageRefCheckpointFenceBehindUnpublishedAppend(t *testing.T) {
+	noRootSchedule(t)
 	env := newPinEnv(t, journalSegmentHooks{processRoots: true, processBootID: "kernel-A"})
 	store := env.node.pinStore()
 	refs := pinTestRefsFor(t, env.node, journalRetirementRange{start: env.extents()[1].base, end: env.extents()[2].base}, 100)
@@ -743,6 +767,11 @@ func TestStageRefCheckpointFenceBehindUnpublishedAppend(t *testing.T) {
 	delta, err := s.persistReady(write)
 	require.NoError(t, err)
 	require.Equal(t, published.GetCommit(), s.state.hard.GetCommit(), "the append is in the writer but not published")
+	// A process checkpoint's fence only asks for a root (C3); the fence still
+	// runs once activation withdraws process durability, which can happen while
+	// the append is in the writer. requireFullDurability's first two steps:
+	env.node.writer.durability.strict.Store(true)
+	store.processRoots.process.Store(false)
 
 	_, err = env.stageCheckpointLocked(1, refs)
 	require.NoError(t, err, "fencing pinned spans must not regress the journaled hard state")

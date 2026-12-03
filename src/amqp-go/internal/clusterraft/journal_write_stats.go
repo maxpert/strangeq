@@ -16,6 +16,12 @@ import (
 // SyncNanos is the writer's time inside its syncs (a range write that syncs
 // counts its write too). DirSyncs and DirSyncNanos count directory syncs for
 // the whole process, not for one journal, so a journal pair reports them once.
+// On a process-rooted journal, Certifies counts published physical roots and
+// CertifyNanos the writer's time publishing them (the closure syncs it still
+// does, the root file and the directory fences); SyncNanos includes it.
+// PresyncNanos is the helper's time syncing a root's sealed closure before the
+// writer captures it. UncertifiedBytes is the journal written past the last
+// published root, a gauge: Add sums it across a pair's streams.
 // ProposeSend is the leader-side wait of each proposal, from RawNode accepting
 // it to the Ready that hands its entry to the followers; the node's groups
 // record it here because they share this writer.
@@ -24,6 +30,8 @@ type JournalWriteStats struct {
 	BusyNanos, IdleWithQueueEmptyNanos     uint64
 	BusyRefusals                           uint64
 	SyncNanos, DirSyncs, DirSyncNanos      uint64
+	Certifies, CertifyNanos, PresyncNanos  uint64
+	UncertifiedBytes                       uint64
 	ProposeSend                            LatencyHistogram
 }
 
@@ -35,7 +43,9 @@ func (s JournalWriteStats) Add(o JournalWriteStats) JournalWriteStats {
 		BusyNanos: s.BusyNanos + o.BusyNanos, IdleWithQueueEmptyNanos: s.IdleWithQueueEmptyNanos + o.IdleWithQueueEmptyNanos,
 		BusyRefusals: s.BusyRefusals + o.BusyRefusals,
 		SyncNanos:    s.SyncNanos + o.SyncNanos, DirSyncs: s.DirSyncs + o.DirSyncs, DirSyncNanos: s.DirSyncNanos + o.DirSyncNanos,
-		ProposeSend: s.ProposeSend.Add(o.ProposeSend),
+		Certifies: s.Certifies + o.Certifies, CertifyNanos: s.CertifyNanos + o.CertifyNanos, PresyncNanos: s.PresyncNanos + o.PresyncNanos,
+		UncertifiedBytes: s.UncertifiedBytes + o.UncertifiedBytes,
+		ProposeSend:      s.ProposeSend.Add(o.ProposeSend),
 	}
 }
 
@@ -105,13 +115,15 @@ func (c *latencyCounters) snapshot() LatencyHistogram {
 }
 
 // The writer goroutine is the only one that adds to every counter except
-// busyRefusals, which proposers add to, and proposeSend, which the groups add
-// to under their own locks. Atomics let any goroutine snapshot.
+// busyRefusals, which proposers add to, proposeSend, which the groups add to
+// under their own locks, and presyncNanos, which the presync helper adds to. Atomics let any goroutine snapshot.
 type journalWriteCounters struct {
 	frames, syncs, records, entries, bytes atomic.Uint64
 	busyNanos, idleNanos                   atomic.Uint64
 	busyRefusals                           atomic.Uint64
 	syncNanos                              atomic.Uint64
+	certifies, certifyNanos, presyncNanos  atomic.Uint64
+	uncertifiedBytes                       atomic.Uint64
 	proposeSend                            latencyCounters
 }
 
@@ -121,7 +133,9 @@ func (c *journalWriteCounters) snapshot() JournalWriteStats {
 		Bytes: c.bytes.Load(), BusyNanos: c.busyNanos.Load(), IdleWithQueueEmptyNanos: c.idleNanos.Load(),
 		BusyRefusals: c.busyRefusals.Load(), SyncNanos: c.syncNanos.Load(),
 		DirSyncs: dirSyncCount.Load(), DirSyncNanos: dirSyncNanos.Load(),
-		ProposeSend: c.proposeSend.snapshot(),
+		Certifies: c.certifies.Load(), CertifyNanos: c.certifyNanos.Load(), PresyncNanos: c.presyncNanos.Load(),
+		UncertifiedBytes: c.uncertifiedBytes.Load(),
+		ProposeSend:      c.proposeSend.snapshot(),
 	}
 }
 

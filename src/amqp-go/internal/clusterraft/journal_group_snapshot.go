@@ -260,6 +260,14 @@ func (s *journalGroupStore) syncPinnedSpans(store *journalSegmentStorage, pins j
 	if end == 0 || store.durableThrough(end) {
 		return nil
 	}
+	// A process root names this blob only together with the extents its pins
+	// hold, synced before the root is published, so a process checkpoint asks
+	// for a root and does not wait. Eligibility is read now, never cached: once
+	// activation withdraws process durability the fence waits again.
+	if s.processDurability && s.node.writer.preparedProcessAllowed() {
+		s.node.writer.demandCertify(end)
+		return nil
+	}
 	if err := s.fenceJournal(end); err != nil {
 		return fmt.Errorf("sync journal through pinned bodies: %w", err)
 	}

@@ -319,7 +319,7 @@ func TestProcessRootReplayFollowsRotationBetweenRoots(t *testing.T) {
 		require.Less(t, writer.round, 192, "churn must seal B")
 		p.churn(writer)
 	}
-	p.snapshot(writer, false)
+	p.snapshot(writer)
 	p.rollUntilCovered(nil, b)
 	require.Equal(t, second, p.readRoot(), "no root moved since the second root")
 	p.fullPunch()

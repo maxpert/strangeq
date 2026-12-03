@@ -111,17 +111,10 @@ func (p *pinnedSurvivors) certify() processRecoveryRoot {
 	return p.readRoot()
 }
 
-// snapshot compacts g. Unfenced emulates C3: the checkpoint only asks for a
-// root, and its fence is skipped exactly when the journal reads as durable
-// through the pinned spans (journal_pins.go syncPinnedSpans).
-func (p *pinnedSurvivors) snapshot(g *survivorGroup, unfenced bool) {
+// snapshot compacts g. A process checkpoint's fence only asks for a root
+// (C3), so no root follows unless the schedule or a strict fence publishes one.
+func (p *pinnedSurvivors) snapshot(g *survivorGroup) {
 	p.t.Helper()
-	if unfenced {
-		require.NoError(p.t, waitTestLocalWrites(p.ctx, g.group))
-		p.storage.mu.Lock()
-		p.storage.durableEnd = p.storage.completedEnd
-		p.storage.mu.Unlock()
-	}
 	require.NoError(p.t, g.group.Snapshot(p.ctx))
 	require.NoError(p.t, waitTestLocalWrites(p.ctx, g.group))
 }
@@ -154,17 +147,18 @@ func (p *pinnedSurvivors) pinnedExtents(g *survivorGroup) []uint64 {
 }
 
 // publishSurvivor publishes g's survivor and compacts g so that only its
-// snapshot's pins hold the body.
+// snapshot's pins hold the body. Fenced, a strict fence roots right after the
+// checkpoint; unfenced, the checkpoint's own un-waited fence is the only one.
 func (p *pinnedSurvivors) publishSurvivor(g *survivorGroup, unfenced bool) {
 	p.t.Helper()
 	g.survivor = bytes.Repeat([]byte{0xa0 + byte(g.id)}, 24<<10)
 	before := p.readRoot()
 	p.apply(g, clusterqueue.QueueCommand{Kind: clusterqueue.PublishMessage, Queue: "held", Incarnation: g.held.Incarnation, Body: g.survivor})
-	p.snapshot(g, unfenced)
+	p.snapshot(g)
 	if unfenced {
 		require.Equal(p.t, before, p.readRoot(), "an unfenced checkpoint publishes no root")
 	} else {
-		require.Greater(p.t, p.readRoot().End, before.End, "the survivor's checkpoint fence must certify")
+		require.Greater(p.t, p.certify().End, before.End, "the fence after the survivor's checkpoint must certify")
 	}
 	extents := p.pinnedExtents(g)
 	require.Len(p.t, extents, 1, "only the survivor's body is pinned")
@@ -175,7 +169,7 @@ func (p *pinnedSurvivors) publishSurvivor(g *survivorGroup, unfenced bool) {
 func (p *pinnedSurvivors) roll(g *survivorGroup) {
 	p.t.Helper()
 	p.churn(g)
-	p.snapshot(g, false)
+	p.snapshot(g)
 }
 
 // churn publishes, consumes and acks one disposable message on g.
@@ -279,6 +273,7 @@ func (p *pinnedSurvivors) requireHostReset(image string, present bool) {
 // checkpoint) and T-HP2 (unfenced: the first root after the survivor comes after
 // its Snap record, a rotation and an index install that covers its extent).
 func requirePinnedSurvivorAcrossHostReset(t *testing.T, unfenced bool) {
+	noRootSchedule(t) // the roots are the test's own strict fences
 	p := newPinnedSurvivors(t, t.TempDir(), journalSegmentHooks{}, 11)
 	g := p.groups[0]
 	p.publishSurvivor(g, unfenced)
@@ -401,7 +396,7 @@ func TestProcessRootReleasesBodyExtentsWithTheirBlob(t *testing.T) {
 		p.apply(g, clusterqueue.QueueCommand{Kind: clusterqueue.PublishMessage, Queue: "held", Incarnation: g.held.Incarnation, Body: bytes.Repeat([]byte{byte(backlog)}, 24<<10)})
 		backlog++
 	}
-	p.snapshot(g, false)
+	p.snapshot(g)
 	extents := p.pinnedExtents(g)
 	require.GreaterOrEqual(t, len(extents), 6, "the backlog blob pins six extents")
 	named := p.certify()
@@ -415,7 +410,7 @@ func TestProcessRootReleasesBodyExtentsWithTheirBlob(t *testing.T) {
 	}
 	// The drained checkpoint pins nothing, so neither it nor the rolling fences
 	// certify: the next root is the first after the drain.
-	p.snapshot(g, false)
+	p.snapshot(g)
 	p.rollUntilCovered(nil, extents...)
 	require.Equal(t, named, p.readRoot(), "no root moved since the backlog root")
 	p.storage.mu.RLock()
@@ -663,7 +658,7 @@ func TestProcessRootKeepsRetiredBlobBodiesUntilTheNextRoot(t *testing.T) {
 	require.Equal(t, g.survivor, delivery.Body)
 	op.Kind, op.Sequence, op.Attempt = clusterqueue.AckMessage, 2, delivery.Attempt
 	p.apply(g, op)
-	p.snapshot(g, false)
+	p.snapshot(g)
 	p.fullPunch()
 	require.NoError(t, p.output.reclaimSealedFiles())
 	require.Equal(t, root, p.readRoot(), "no new root: recovery still selects the root that names B_old")
@@ -711,7 +706,7 @@ func TestProcessRootReplayExtentStaysWholeAfterLiveOwnershipMoves(t *testing.T) 
 	}
 	root := p.certify()
 	require.Contains(t, rootExtentIDs(t, root), x)
-	p.snapshot(owner, false)
+	p.snapshot(owner)
 	p.rollUntilCovered(nil, x)
 	require.Equal(t, root, p.readRoot(), "no root moved since the root that replays X")
 	p.fullPunch()
@@ -801,7 +796,7 @@ func TestProcessRootSyncsEachCertifiedExtentOnce(t *testing.T) {
 					require.Less(t, i, 96)
 					p.apply(g, clusterqueue.QueueCommand{Kind: clusterqueue.PublishMessage, Queue: "held", Incarnation: g.held.Incarnation, Body: bytes.Repeat([]byte{byte(i)}, 24<<10)})
 				}
-				p.snapshot(g, false)
+				p.snapshot(g)
 			}
 			pinned := p.pinnedExtents(g)
 			require.GreaterOrEqual(t, len(pinned), max(1, tc.backlog))

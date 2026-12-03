@@ -84,6 +84,15 @@
   publish instead of two. The commit point is written with the next entry
   instead of in a separate frame. After a crash the node re-applies its log
   and recovers exactly the messages it had confirmed.
+- A single node in `storage.durability: process` no longer stops publishing while a
+  checkpoint waits for the journal to reach disk. The checkpoint asks for a recovery
+  root and returns. The writer publishes a root once at least 1 s and 64 MiB of new
+  journal have passed since the last one, within 5 s of unrooted writes, or at once
+  when space is short. A helper goroutine syncs the
+  root's sealed files first, so the writer only syncs the active extent, the root and
+  the directory. Full-durability nodes still wait. New metrics:
+  `amqp_cluster_journal_certifies_total`, `amqp_cluster_journal_certify_seconds_total`,
+  `amqp_cluster_journal_presync_seconds_total` and `amqp_cluster_journal_uncertified_bytes`.
 - Internal storage and replication formats are now msgp keyed maps (2026-11-28). This covers queue
   commands, replies and pages, the cluster catalog, identity and activation files, the exchange
   machine, process recovery roots and the ref snapshot header. Each record frame carries its kind

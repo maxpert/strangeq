@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 const processPhysicalRoot = "process-physical.root"
@@ -47,6 +48,8 @@ type journalProcessRoots struct {
 	recoverEnd           int64 // -1 scans the selected same-kernel live suffix.
 	closure              journalClosureMemo
 	closureMisses        atomic.Int64 // Test-visible: captures computed in full.
+	schedule             journalRootSchedule
+	stats                *journalWriteCounters // The writer's; nil before it starts.
 }
 
 // journalClosureMemo is the last closure selectPhysicalClosure computed and the
@@ -169,6 +172,7 @@ func prepareProcessRoots(dir string, create bool, hooks journalSegmentHooks) (*j
 		return nil, hooks, e
 	}
 	r := &journalProcessRoots{dir: dir, boot: hooks.processBootID, epoch: hex.EncodeToString(nonce[:]), strict: hooks, recoverEnd: -1}
+	r.schedule.lastRoot = time.Now()
 	r.process.Store(hooks.processRoots)
 	if err == nil {
 		// The snapshot list defines reachability. Group IDs are optional
@@ -345,21 +349,29 @@ func (r *journalProcessRoots) syncClosure(w *journalSegmentOutput, manifest jour
 		if len(previous) > 0 && previous[0] == extent {
 			continue
 		}
-		if err := r.syncClosureFile(w.store.path(extent.id)); err != nil {
-			return err
+		// A presynced extent was synced sealed, in this exact state. It is
+		// still new to the root, so the directory fence stays.
+		if !r.presyncedExtent(extent) {
+			if err := r.syncClosureFile(w.store.path(extent.id)); err != nil {
+				return err
+			}
 		}
 		needDirectoryFence = true
 	}
 	if ckpt := manifest.checkpoint; ckpt.name != "" && ckpt != r.physicalManifest.checkpoint {
-		if err := r.syncClosureFile(filepath.Join(r.dir, ckpt.name)); err != nil {
-			return err
+		if !r.presyncedName(ckpt.name) {
+			if err := r.syncClosureFile(filepath.Join(r.dir, ckpt.name)); err != nil {
+				return err
+			}
 		}
 		needDirectoryFence = true
 	}
 	for _, name := range snapshots {
 		if _, certified := r.physical.SnapshotGroups[name]; !certified {
-			if err := r.syncClosureFile(filepath.Join(r.dir, name)); err != nil {
-				return err
+			if !r.presyncedName(name) {
+				if err := r.syncClosureFile(filepath.Join(r.dir, name)); err != nil {
+					return err
+				}
 			}
 			needDirectoryFence = true
 		}
@@ -390,7 +402,14 @@ func (r *journalProcessRoots) certifyWouldRelease(s *journalSegmentStorage) bool
 	return len(r.retiredSnapshots) != 0 || r.physicalManifest.checkpoint != s.manifest.checkpoint || r.physicalReplay == nil
 }
 
+// certify publishes a physical root on the writer: capture, sync check and
+// publication in one step. A phase 1 still in flight is waited for first, so
+// its error fails the journal before any root could hide it.
 func (r *journalProcessRoots) certify(w *journalSegmentOutput) error {
+	start := time.Now()
+	if err := r.collectPresync(true); err != nil {
+		return err
+	}
 	s := w.store
 	manifest, root, replay, err := r.selectPhysicalClosure(w)
 	if err != nil {
@@ -454,6 +473,11 @@ func (r *journalProcessRoots) certify(w *journalSegmentOutput) error {
 	s.durableEnd = s.end
 	s.mu.Unlock()
 	w.dirty = false
+	r.schedule.rootPublished(time.Now())
+	if r.stats != nil {
+		r.stats.certifies.Add(1)
+		r.stats.certifyNanos.Add(uint64(time.Since(start)))
+	}
 	return nil
 }
 

@@ -53,7 +53,7 @@ func TestIO0ClusterTelemetryExposesEveryFamily(t *testing.T) {
 	var tel cluster.Telemetry
 	tel.Write = clusterraft.JournalWriteStats{
 		Frames: 1, Syncs: 2, Records: 3, Entries: 4, Bytes: 5, BusyNanos: 6e9, IdleWithQueueEmptyNanos: 7e9, BusyRefusals: 8,
-		SyncNanos: 9e9, DirSyncs: 10, DirSyncNanos: 11e9,
+		SyncNanos: 9e9, DirSyncs: 10, DirSyncNanos: 11e9, Certifies: 41, CertifyNanos: 42e9, PresyncNanos: 43e9, UncertifiedBytes: 44,
 	}
 	tel.Read = clusterraft.JournalReadStats{RecentHits: 12, RecentMisses: 13, MissBytes: 14}
 	tel.Retention = clusterraft.JournalRetentionStats{
@@ -76,6 +76,8 @@ func TestIO0ClusterTelemetryExposesEveryFamily(t *testing.T) {
 		"amqp_cluster_journal_busy_seconds_total": 6, "amqp_cluster_journal_idle_seconds_total": 7,
 		"amqp_cluster_journal_busy_refusals_total": 8, "amqp_cluster_journal_sync_seconds_total": 9,
 		"amqp_cluster_journal_dir_syncs_total": 10, "amqp_cluster_journal_dir_sync_seconds_total": 11,
+		"amqp_cluster_journal_certifies_total": 41, "amqp_cluster_journal_certify_seconds_total": 42,
+		"amqp_cluster_journal_presync_seconds_total": 43, "amqp_cluster_journal_uncertified_bytes": 44,
 		"amqp_cluster_journal_recent_entry_hits_total": 12, "amqp_cluster_journal_recent_entry_misses_total": 13,
 		"amqp_cluster_journal_recent_entry_miss_bytes_total": 14, "amqp_cluster_journal_extents": 15,
 		"amqp_cluster_journal_punch_syncs_total": 24, "amqp_cluster_journal_punch_failures_total": 25,

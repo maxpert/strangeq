@@ -22,6 +22,8 @@ type clusterTelemetry struct {
 	frames, syncs, records, entries, bytes, busyRefusals *prometheus.Desc
 	busySeconds, idleSeconds, syncSeconds                *prometheus.Desc
 	dirSyncs, dirSyncSeconds                             *prometheus.Desc
+	certifies, certifySeconds, presyncSeconds            *prometheus.Desc
+	uncertifiedBytes                                     *prometheus.Desc
 	retention, extents, punchSyncs, punchFailures        *prometheus.Desc
 	recentHits, recentMisses, recentMissBytes            *prometheus.Desc
 	groupsLed, proposeSend                               *prometheus.Desc
@@ -53,6 +55,11 @@ func RegisterClusterTelemetry(reg prometheus.Registerer, source func() (cluster.
 		dirSyncs:       desc("cluster_journal_dir_syncs_total", "Directory syncs by this process"),
 		dirSyncSeconds: desc("cluster_journal_dir_sync_seconds_total", "Time this process spent in directory syncs"),
 
+		certifies:        desc("cluster_journal_certifies_total", "Physical roots a process-durable journal published"),
+		certifySeconds:   desc("cluster_journal_certify_seconds_total", "Time the journal writer spent publishing physical roots"),
+		presyncSeconds:   desc("cluster_journal_presync_seconds_total", "Time the presync helper spent syncing a root's sealed closure"),
+		uncertifiedBytes: desc("cluster_journal_uncertified_bytes", "Journal bytes written past the last physical root"),
+
 		retention:     desc("cluster_journal_retention_bytes", "Journal bytes by what holds them", "holder"),
 		extents:       desc("cluster_journal_extents", "Journal extents on disk"),
 		punchSyncs:    desc("cluster_journal_punch_syncs_total", "Syncs the journal punch worker issued"),
@@ -82,7 +89,7 @@ func RegisterClusterTelemetry(reg prometheus.Registerer, source func() (cluster.
 func (c *clusterTelemetry) Describe(ch chan<- *prometheus.Desc) {
 	for _, d := range []*prometheus.Desc{
 		c.frames, c.syncs, c.records, c.entries, c.bytes, c.busyRefusals, c.busySeconds, c.idleSeconds, c.syncSeconds,
-		c.dirSyncs, c.dirSyncSeconds, c.retention, c.extents, c.punchSyncs, c.punchFailures,
+		c.dirSyncs, c.dirSyncSeconds, c.certifies, c.certifySeconds, c.presyncSeconds, c.uncertifiedBytes, c.retention, c.extents, c.punchSyncs, c.punchFailures,
 		c.recentHits, c.recentMisses, c.recentMissBytes, c.groupsLed, c.proposeSend, c.appliedEntries, c.appliedBytes,
 		c.deliveries, c.deliveryBytes, c.deadLetterReadBytes, c.borrowedReadBytes,
 		c.dictBatches, c.dictHeadedRecords,
@@ -115,6 +122,10 @@ func (c *clusterTelemetry) Collect(ch chan<- prometheus.Metric) {
 	counter(c.syncSeconds, float64(w.SyncNanos)*seconds)
 	counter(c.dirSyncs, float64(w.DirSyncs))
 	counter(c.dirSyncSeconds, float64(w.DirSyncNanos)*seconds)
+	counter(c.certifies, float64(w.Certifies))
+	counter(c.certifySeconds, float64(w.CertifyNanos)*seconds)
+	counter(c.presyncSeconds, float64(w.PresyncNanos)*seconds)
+	gauge(c.uncertifiedBytes, float64(w.UncertifiedBytes))
 
 	for _, holder := range []struct {
 		name  string

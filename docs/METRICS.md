@@ -265,6 +265,10 @@ clusters (when telemetry is on). They are read from the cluster node at scrape t
 | `amqp_cluster_journal_sync_seconds_total` | counter | none | Time the journal writer spent inside syncs (seconds). |
 | `amqp_cluster_journal_dir_syncs_total` | counter | none | Directory syncs by this process. |
 | `amqp_cluster_journal_dir_sync_seconds_total` | counter | none | Time this process spent in directory syncs (seconds). |
+| `amqp_cluster_journal_certifies_total` | counter | none | Physical roots a `process` journal published. |
+| `amqp_cluster_journal_certify_seconds_total` | counter | none | Time the journal writer spent publishing physical roots (seconds). |
+| `amqp_cluster_journal_presync_seconds_total` | counter | none | Time the presync helper spent syncing a root's sealed files before the writer publishes it (seconds). |
+| `amqp_cluster_journal_uncertified_bytes` | gauge | none | Journal bytes written past the last physical root. |
 | `amqp_cluster_journal_retention_bytes` | gauge | `holder` | Journal bytes by what holds them (`sealed`, `leased`, `pinned_only`, `owner`, `root`, `uncovered`, `active`, `deferred_retiring`). |
 | `amqp_cluster_journal_extents` | gauge | none | Journal extents on disk. |
 | `amqp_cluster_journal_punch_syncs_total` | counter | none | Syncs the journal punch worker issued. |
