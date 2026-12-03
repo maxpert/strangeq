@@ -48,7 +48,7 @@ jobs:
           go test -v -race -short -count=1 -coverprofile=coverage.out -covermode=atomic -timeout 10m ./...
 
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@v7
         with:
           files: ./src/amqp-go/coverage.out
           flags: unittests
