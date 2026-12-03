@@ -444,6 +444,10 @@ func (s *Server) snapshotConnections() []*protocol.Connection {
 // publishers, not consumer-only connections). A connection that publishes later,
 // while the alarm is active, is blocked at its publish site via
 // blockPublisherConnection.
+//
+// The HasPublished gate also orders the capability read: HasPublished is
+// stored by the basic.publish handler, after connection.start-ok stored
+// ClientProperties on the same goroutine, so its Load publishes them here.
 func (s *Server) broadcastConnectionBlocked(reason string) {
 	for _, conn := range s.snapshotConnections() {
 		if conn.HasPublished.Load() {
@@ -499,10 +503,11 @@ func (s *Server) notifyConnectionBlocked(conn *protocol.Connection, reason strin
 
 // notifyConnectionUnblocked sends connection.unblocked to an opted-in client
 // exactly once, and only if it had previously been told it was blocked.
+// AlarmNotified alone decides: it becomes true only in notifyConnectionBlocked,
+// after the capability check passed. The unblocked broadcast visits every
+// published connection, including ones still mid-handshake whose
+// ClientProperties handleConnectionStartOK is writing, so it must not read them.
 func (s *Server) notifyConnectionUnblocked(conn *protocol.Connection) {
-	if !conn.ClientSupportsBlocked() {
-		return
-	}
 	if !conn.AlarmNotified.Swap(false) {
 		return // was never blocked-notified
 	}

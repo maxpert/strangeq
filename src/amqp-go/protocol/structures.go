@@ -68,6 +68,9 @@ type Connection struct {
 	// thereafter. nil until start-ok is parsed. gates
 	// connection.blocked/unblocked emission on the client's advertised
 	// connection.blocked capability (see ClientSupportsBlocked).
+	// Unsynchronized: the connection is in Server.Connections before
+	// start-ok, so a reader on another goroutine needs a happens-before edge
+	// from the handshake (HasPublished, a registered consumer) before reading.
 	ClientProperties map[string]interface{}
 	PendingMessages  map[uint16]*PendingMessage // Track messages being published on each channel.
 	// Single writer: accessed only by the processFrames goroutine. No mutex needed.

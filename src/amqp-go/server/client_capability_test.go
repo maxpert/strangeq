@@ -147,3 +147,49 @@ func TestServerAdvertisesConnectionBlocked(t *testing.T) {
 		}
 	}
 }
+
+// TestAlarmBroadcastDuringStartOK_NoRace pins the publication order of the
+// client capabilities. The connection is published into Server.Connections
+// before connection.start-ok, so the alarm monitor's unblocked broadcast can
+// visit a connection whose handshake is still in flight. That broadcast must
+// not read ClientProperties, which handleConnectionStartOK writes without a
+// lock. Under -race this reports DATA RACE if the broadcast reads them.
+func TestAlarmBroadcastDuringStartOK_NoRace(t *testing.T) {
+	cfg := testConfig()
+	cfg.Security.AuthenticationEnabled = false
+
+	startOK := &protocol.ConnectionStartOKMethod{
+		ClientProperties: map[string]interface{}{
+			"capabilities": map[string]interface{}{"connection.blocked": true},
+		},
+		Mechanism: "PLAIN",
+		Response:  []byte("\x00guest\x00guest"),
+		Locale:    "en_US",
+	}
+	payload, err := startOK.Serialize()
+	if err != nil {
+		t.Fatalf("Serialize start-ok: %v", err)
+	}
+
+	for i := 0; i < 50; i++ {
+		_, serverConn := net.Pipe()
+		conn := protocol.NewConnection(serverConn)
+		srv := &Server{
+			Log:              zap.NewNop(),
+			Config:           cfg,
+			MetricsCollector: &NoOpMetricsCollector{},
+			Connections:      map[string]*protocol.Connection{conn.ID: conn},
+		}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			srv.broadcastConnectionUnblocked()
+		}()
+		if err := srv.handleConnectionStartOK(conn, payload); err != nil {
+			t.Fatalf("handleConnectionStartOK: %v", err)
+		}
+		<-done
+		serverConn.Close()
+	}
+}
