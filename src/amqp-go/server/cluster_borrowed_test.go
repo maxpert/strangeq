@@ -435,6 +435,9 @@ func TestBorrowedOrphanIsNotCountedWhenItsAckFails(t *testing.T) {
 		r := newBorrowRig(t, 1, 1<<10, packRaw, false)
 		r.publish(r.orphan())
 		r.df.setFailAck(true)
+		// The lost ack leaves the get session pursuing it until its connection
+		// closes, as a server's teardown closes it.
+		t.Cleanup(func() { r.db.RequeueGetDeliveries("reader") })
 		_, _, _, err := r.db.GetMessageForGetOwned(borrowedDLQ, true, "reader")
 		require.Error(t, err)
 		require.Zero(t, r.db.BorrowedOrphans(), "the ack never happened")

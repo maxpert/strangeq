@@ -9,6 +9,7 @@ import (
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/internal/clusterraft"
 	"github.com/maxpert/amqp-go/protocol"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -412,6 +413,7 @@ func TestPursuitOfASlowNoAckClaimKeepsTheConsumer(t *testing.T) {
 // attempt bound of teardown, and leaves no pursuer or dispatcher behind.
 func TestSessionInPursuitEndsWithTheBroker(t *testing.T) {
 	const bound = 50 * time.Millisecond
+	earlier := pursuersAndDispatchers()
 	r := newSessionRig(t, plainSubmitter, 8, 20)
 	r.h.b.settleAttemptBound = bound
 	release := r.rt.holdReplies()
@@ -428,13 +430,32 @@ func TestSessionInPursuitEndsWithTheBroker(t *testing.T) {
 	r.h.srv.cleanupConnection(r.h.conn)
 	require.Less(t, time.Since(start), shutdownHandshakeGrace+4*bound, "within one attempt bound of teardown, plus a margin")
 	require.Error(t, r.session.ctx.Err(), "the session ended")
-	require.Eventually(t, func() bool {
-		stacks := goroutineStacks()
-		return !strings.Contains(stacks, "(*clusterSession).pursue") &&
-			!strings.Contains(stacks, "(*ClusterBroker).consumeManualBatch")
+	// Goroutines left by an earlier test were running before this broker
+	// existed, so they are not its own; every one started since is.
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		var left []string
+		for id, stack := range pursuersAndDispatchers() {
+			if _, before := earlier[id]; !before {
+				left = append(left, stack)
+			}
+		}
+		assert.Empty(c, left)
 	}, 2*time.Second, time.Millisecond, "no pursuer or dispatcher outlives the broker")
 	n, _ := r.h.b.SessionsInPursuit()
 	require.Zero(t, n)
+}
+
+// pursuersAndDispatchers returns the stack of every running session pursuer
+// and consumer dispatcher, by goroutine header ("goroutine 42").
+func pursuersAndDispatchers() map[string]string {
+	found := make(map[string]string)
+	for _, stack := range strings.Split(goroutineStacks(), "\n\n") {
+		if strings.Contains(stack, "(*clusterSession).pursue") || strings.Contains(stack, "(*ClusterBroker).consumeManualBatch") {
+			id, _, _ := strings.Cut(stack, " [")
+			found[id] = stack
+		}
+	}
+	return found
 }
 
 // R7: a queue whose session pursues an unanswered settlement is named in one
