@@ -174,6 +174,8 @@ func TestPunchWorkerFreesDeadBytesOfInterleavedGroups(t *testing.T) {
 	bound := f.spanBytes(punchTestGroupB) + f.extentBytes + 6*5*2*journalPunchAlign
 	require.Eventually(t, func() bool { return f.used() <= bound }, time.Second, 2*time.Millisecond,
 		"used %d never fell to %d from %d", f.used(), bound, before)
+	// Later wakes can start another pass; stopping the worker waits for it.
+	f.store.stopPunchWorker()
 	requireQuotaMatchesCharges(t, f.store)
 	require.Zero(t, f.punchingRanges(), "a finished pass leaves no range fenced")
 	require.NoError(t, f.failure())
