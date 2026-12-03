@@ -41,6 +41,7 @@ func TestGatewayVerdicts(t *testing.T) {
 	const peer = 2
 	ok := func(boot uint64) probeOutcome { return classifyProbe(peer, answer(peer, boot, true), nil) }
 	refused := classifyProbe(peer, nil, refusedErr)
+	lost := probeOutcome{node: peer, refused: true, lost: true}
 	nothing := map[string]probeOutcome{
 		"timeout":      classifyProbe(peer, nil, context.DeadlineExceeded),
 		"eof":          classifyProbe(peer, nil, io.ErrUnexpectedEOF),
@@ -75,6 +76,8 @@ func TestGatewayVerdicts(t *testing.T) {
 		{"a boot newer than any answer is never judged", []probeOutcome{ok(100), refused, refused}, []uint64{100},
 			[]uint64{300}},
 		{"refusals before any answer prove nothing", []probeOutcome{refused, refused, refused}, nil, []uint64{100}},
+		{"a lost stream's refused endpoint is proof", []probeOutcome{ok(100), lost}, []uint64{100, 99}, []uint64{300}},
+		{"the same boot answering again withdraws it", []probeOutcome{ok(100), lost, ok(100)}, nil, []uint64{100}},
 		{"not ready, same boot", []probeOutcome{ok(100), classifyProbe(peer, answer(peer, 100, false), nil)}, nil,
 			[]uint64{100}},
 	}
@@ -123,6 +126,8 @@ type gatewayTestMachine struct {
 	mu    sync.Mutex
 	open  []string
 	downs map[string]int
+	// sticky keeps the opens a down releases: a gateway that reopens them.
+	sticky bool
 }
 
 func (m *gatewayTestMachine) Apply(data []byte) []byte {
@@ -134,6 +139,9 @@ func (m *gatewayTestMachine) Apply(data []byte) []byte {
 			m.downs = map[string]int{}
 		}
 		m.downs[g]++
+		if m.sticky {
+			return []byte("{}")
+		}
 		m.open = slices.DeleteFunc(m.open, func(o string) bool { return o == "open:"+g })
 	} else if !slices.Contains(m.open, s) {
 		m.open = append(m.open, s)
@@ -159,10 +167,32 @@ func (m *gatewayTestMachine) Gateways(dst []clusterqueue.Gateway) []clusterqueue
 	return dst
 }
 
-// When node 3's process dies, the leader of each group holding a session of
-// it proposes one GatewayDown within a few probe rounds; groups without one
-// get none, and node 2's sessions stay.
-func TestLeaderProposesGatewayDown(t *testing.T) {
+type gatewayCluster struct {
+	nodes      []*Node
+	machinesMu sync.Mutex
+	machines   map[[2]uint64]*gatewayTestMachine // node, group
+	rounds     atomic.Int64
+	// swept counts node 1's rounds whose tick swept.
+	swept atomic.Int64
+}
+
+func (c *gatewayCluster) machine(node, group uint64) *gatewayTestMachine {
+	c.machinesMu.Lock()
+	defer c.machinesMu.Unlock()
+	return c.machines[[2]uint64{node, group}]
+}
+
+func (c *gatewayCluster) downs(node, group uint64, gateway string) int {
+	m := c.machine(node, group)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.downs[gateway]
+}
+
+// startGatewayCluster opens three nodes whose queue machines are
+// gatewayTestMachines.
+func startGatewayCluster(t *testing.T, shards uint64) *gatewayCluster {
+	t.Helper()
 	token := make([]byte, 32)
 	_, err := rand.Read(token)
 	require.NoError(t, err)
@@ -173,12 +203,8 @@ func TestLeaderProposesGatewayDown(t *testing.T) {
 		peers[i] = Peer{uint64(i + 1), socket.Addr().String()}
 		require.NoError(t, socket.Close())
 	}
-	const shards = 4
 	dir := t.TempDir()
-	var machinesMu sync.Mutex
-	machines := map[[2]uint64]*gatewayTestMachine{} // node, group
-	var rounds atomic.Int64
-	nodes := make([]*Node, 3)
+	c := &gatewayCluster{machines: map[[2]uint64]*gatewayTestMachine{}, nodes: make([]*Node, 3)}
 	configs := make([]Config, 3)
 	for i, peer := range peers {
 		configs[i] = Config{
@@ -187,9 +213,9 @@ func TestLeaderProposesGatewayDown(t *testing.T) {
 			Token: base64.RawURLEncoding.EncodeToString(token), AllowInsecure: true,
 			NewMachine: func(group uint64) clusterraft.Machine {
 				m := &gatewayTestMachine{}
-				machinesMu.Lock()
-				machines[[2]uint64{peer.ID, group}] = m
-				machinesMu.Unlock()
+				c.machinesMu.Lock()
+				c.machines[[2]uint64{peer.ID, group}] = m
+				c.machinesMu.Unlock()
 				return m
 			},
 			GatewayDownCommand: func(node, boot uint64, _ time.Time) []byte {
@@ -201,62 +227,63 @@ func TestLeaderProposesGatewayDown(t *testing.T) {
 	for i := range configs {
 		n, err := Open(configs[i])
 		require.NoError(t, err)
-		n.observeGatewayRound = func(bool) { rounds.Add(1) }
-		nodes[i] = n
+		n.observeGatewayRound = func(swept bool) {
+			c.rounds.Add(1)
+			if swept && i == 0 {
+				c.swept.Add(1)
+			}
+		}
+		c.nodes[i] = n
 		t.Cleanup(func() { _ = n.Close() })
 	}
-	for _, n := range nodes {
+	for _, n := range c.nodes {
 		require.Eventually(t, func() bool { return n.Ready() == nil }, 8*time.Second, 20*time.Millisecond)
 	}
-	_, boot3 := nodes[2].Gateway()
-	_, boot2 := nodes[1].Gateway()
-	// One queue per group: groups 1 and 2 hold a session of node 3, every
-	// group one of node 2.
+	return c
+}
+
+// queuesByGroup names one queue per group.
+func queuesByGroup(shards uint64) map[uint64]string {
 	queues := map[uint64]string{}
-	for i := 0; len(queues) < shards; i++ {
+	for i := 0; uint64(len(queues)) < shards; i++ {
 		q := fmt.Sprintf("q%d", i)
 		if _, ok := queues[groupFor(q, shards)]; !ok {
 			queues[groupFor(q, shards)] = q
 		}
 	}
-	for group, q := range queues {
+	return queues
+}
+
+// When node 3's process dies, the leader of each group holding a session of
+// it proposes one GatewayDown; groups without one get none, and node 2's
+// sessions stay.
+func TestLeaderProposesGatewayDown(t *testing.T) {
+	const shards = 4
+	c := startGatewayCluster(t, shards)
+	nodes := c.nodes
+	_, boot3 := nodes[2].Gateway()
+	_, boot2 := nodes[1].Gateway()
+	// One queue per group: groups 1 and 2 hold a session of node 3, every
+	// group one of node 2.
+	for group, q := range queuesByGroup(shards) {
 		if group <= 2 {
 			submitGatewayOpen(t, nodes[0], q, fmt.Sprintf("open:3:%d", boot3))
 		}
 		submitGatewayOpen(t, nodes[0], q, fmt.Sprintf("open:2:%d", boot2))
 	}
-	// Every node has verified node 3's boot by now: a few probe rounds.
-	start := rounds.Load()
-	require.Eventually(t, func() bool { return rounds.Load()-start >= 3*3 }, 5*time.Second, 10*time.Millisecond)
+	// Every node has verified node 3's boot by now: a few rounds.
+	start := c.rounds.Load()
+	require.Eventually(t, func() bool { return c.rounds.Load()-start >= 3*3 }, 5*time.Second, 10*time.Millisecond)
 
 	require.NoError(t, nodes[2].Close())
-	closed := rounds.Load()
-	machine := func(node, group uint64) *gatewayTestMachine {
-		machinesMu.Lock()
-		defer machinesMu.Unlock()
-		return machines[[2]uint64{node, group}]
-	}
 	down := fmt.Sprintf("3:%d", boot3)
 	require.Eventually(t, func() bool {
-		for group := uint64(1); group <= 2; group++ {
-			m := machine(1, group)
-			m.mu.Lock()
-			n := m.downs[down]
-			m.mu.Unlock()
-			if n == 0 {
-				return false
-			}
-		}
-		return true
+		return c.downs(1, 1, down) > 0 && c.downs(1, 2, down) > 0
 	}, 8*time.Second, 10*time.Millisecond)
-	// Two live nodes count rounds: 2 a round. Two refusals, an election if
-	// node 3 led, and a commit fit in 16 rounds; a sweep only every 5 s does
-	// not.
-	require.LessOrEqual(t, (rounds.Load()-closed)/2, int64(16), "rounds from the close to the commit")
-	time.Sleep(4 * gatewayProbeInterval)
+	time.Sleep(4 * gatewayTick)
 	for group := uint64(1); group <= shards; group++ {
 		for _, node := range []uint64{1, 2} {
-			m := machine(node, group)
+			m := c.machine(node, group)
 			m.mu.Lock()
 			want := map[bool]int{true: 1, false: 0}[group <= 2]
 			require.Equal(t, want, m.downs[down], "node %d group %d: one proposal, by the leader only", node, group)
@@ -265,6 +292,124 @@ func TestLeaderProposesGatewayDown(t *testing.T) {
 			m.mu.Unlock()
 		}
 	}
+}
+
+// ledByNode1 is the data groups whose preferred leader is node 1, once every
+// group is led by its preferred leader (reconcile moves it there): with no
+// election or transfer left to fall in a test's window, every sweeping tick
+// node 1 makes after this is one a test can count. The ranks are fixed by
+// the cluster ID, so the set is too: with 8 shards it is not empty.
+func ledByNode1(t *testing.T, c *gatewayCluster, shards uint64) []uint64 {
+	t.Helper()
+	var led []uint64
+	require.Eventually(t, func() bool {
+		led = led[:0]
+		v := c.nodes[0].view()
+		for group := uint64(1); group <= shards; group++ {
+			preferred := desiredMembers(v, group)[0]
+			for _, n := range c.nodes {
+				if n.group(group).Status().Leader != preferred {
+					return false
+				}
+			}
+			if preferred == 1 {
+				led = append(led, group)
+			}
+		}
+		return true
+	}, 8*time.Second, 10*time.Millisecond, "every group led by its preferred leader")
+	require.NotEmpty(t, led, "node 1 is the preferred leader of a group")
+	return led
+}
+
+// A verdict sweeps at once: node 3's close reaches GatewayDown on the groups
+// node 1 leads before any of node 1's ticks sweeps.
+func TestGatewaySweepIsEventDriven(t *testing.T) {
+	const shards = 8
+	c := startGatewayCluster(t, shards)
+	_, boot3 := c.nodes[2].Gateway()
+	queues := queuesByGroup(shards)
+	led := ledByNode1(t, c, shards)
+	for _, group := range led {
+		submitGatewayOpen(t, c.nodes[0], queues[group], fmt.Sprintf("open:3:%d", boot3))
+	}
+	// Node 1 has verified node 3's boot, and swept the opens.
+	time.Sleep(gatewaySweepInterval + 4*gatewayTick)
+	swept := c.swept.Load()
+	require.NoError(t, c.nodes[2].Close())
+	down := fmt.Sprintf("3:%d", boot3)
+	require.Eventually(t, func() bool {
+		for _, group := range led {
+			if c.downs(1, group, down) == 0 {
+				return false
+			}
+		}
+		return true
+	}, 8*time.Second, time.Millisecond)
+	require.Equal(t, swept, c.swept.Load(), "released with no sweeping tick")
+}
+
+// More dead gateways than proposals in flight are all released without the
+// periodic rescan: a completion with work skipped sweeps at once.
+func TestGatewayDownFanOutIsNotTickBound(t *testing.T) {
+	const shards = 8
+	c := startGatewayCluster(t, shards)
+	_, boot3 := c.nodes[2].Gateway()
+	queues := queuesByGroup(shards)
+	led := ledByNode1(t, c, shards)
+	// Twice the cap of node 3's earlier lives (E1: older than its verified
+	// boot) on groups node 1 leads.
+	var dead []string
+	for i := range 2 * gatewayProposals {
+		group := led[i%len(led)]
+		gateway := fmt.Sprintf("3:%d", boot3-uint64(i+1))
+		dead = append(dead, fmt.Sprintf("%d/%s", group, gateway))
+		submitGatewayOpen(t, c.nodes[0], queues[group], "open:"+gateway)
+	}
+	released := func() int {
+		count := 0
+		for _, d := range dead {
+			var group uint64
+			var gateway string
+			_, _ = fmt.Sscanf(d, "%d/%s", &group, &gateway)
+			if c.downs(1, group, gateway) > 0 {
+				count++
+			}
+		}
+		return count
+	}
+	require.Eventually(t, func() bool { return released() > 0 }, 2*gatewaySweepInterval, time.Millisecond)
+	swept := c.swept.Load()
+	require.Eventually(t, func() bool { return released() == len(dead) }, 2*time.Second, time.Millisecond)
+	require.Equal(t, swept, c.swept.Load(), "no wait for the rescan")
+}
+
+// A proposal is one GatewayDown: it reports a gateway still listed and leaves
+// the next one to the loop's current verdict, so a gateway whose verdict was
+// withdrawn while it reopened sessions is released no more.
+func TestProposerStopsWhenVerdictIsWithdrawn(t *testing.T) {
+	const shards = 8
+	c := startGatewayCluster(t, shards)
+	led := ledByNode1(t, c, shards)
+	group := led[0]
+	m := c.machine(1, group)
+	m.mu.Lock()
+	m.sticky = true // the gateway reopens what each GatewayDown releases
+	m.mu.Unlock()
+	// Node 2 lives: the loop never judges it, so this proposal is the only one.
+	_, boot2 := c.nodes[1].Gateway()
+	submitGatewayOpen(t, c.nodes[0], queuesByGroup(shards)[group], fmt.Sprintf("open:2:%d", boot2))
+	p := gatewayProposal{group: group, gateway: clusterqueue.Gateway{Node: 2, Boot: boot2}}
+	done := make(chan proposalDone, 1)
+	c.nodes[0].wg.Add(1)
+	go c.nodes[0].proposeGatewayDown(c.nodes[0].group(group), p, time.Now(), done)
+	select {
+	case result := <-done:
+		require.Equal(t, proposalDone{gatewayProposal: p, more: true}, result)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the proposal did not complete")
+	}
+	require.Equal(t, 1, c.downs(1, group, fmt.Sprintf("2:%d", boot2)), "one GatewayDown per proposal")
 }
 
 func submitGatewayOpen(t *testing.T, n *Node, q, open string) {

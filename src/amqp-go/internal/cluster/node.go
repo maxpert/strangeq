@@ -131,6 +131,11 @@ type Node struct {
 	// (E2). A clock stepped back across a restart can at worst cause a flagged
 	// redelivery, never a loss.
 	boot uint64
+	// watchLostAlive counts peer streams that ended from the peer's side
+	// while its process lived (its endpoint accepted and the same boot
+	// answered again): how often stream loss alone would have been a false
+	// death verdict.
+	watchLostAlive atomic.Uint64
 	// dropAppends drops inbound appends that carry entries while it is set,
 	// so a test can make this node a follower that lags but still answers.
 	dropAppends atomic.Bool

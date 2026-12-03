@@ -74,6 +74,13 @@
   order. Sole voters and control groups are unchanged, and a leader whose disk stalls
   still goes silent after one heartbeat interval.
   Files: `internal/clusterraft/async_storage.go`, `group.go`, `apply_ahead.go`.
+- When a cluster broker dies, its consumers' unacked messages are requeued in about 4 ms
+  instead of about 600 ms. Each broker holds a watch stream open to every peer. When a
+  stream ends and the peer's port refuses a connection, that ends the dead process's
+  sessions with one `GatewayDown` commit, with no wait for a probe tick. A stream that
+  ends while its peer still accepts connections is no verdict. Those are counted in
+  `cluster_peer_watch_lost_alive_total`.
+
 - A standalone restart discards transient AMQP deliveries and requeues unsettled
   persistent deliveries. Peer-enabled deployments keep their replicated queues
   across broker restarts.

@@ -17,6 +17,8 @@ type Telemetry struct {
 	Retention clusterraft.JournalRetentionStats
 	Queue     clusterqueue.QueueStats
 	GroupsLed uint64
+	// WatchLostAlive counts peer watch streams lost while the peer lived.
+	WatchLostAlive uint64
 }
 
 // queueStatsMachine is a shard machine that reports its queue counters.
@@ -31,7 +33,8 @@ func (n *Node) Telemetry() (Telemetry, bool) {
 	if n.journal == nil {
 		return Telemetry{}, false
 	}
-	out := Telemetry{Write: n.journal.WriteStats(), Read: n.journal.ReadStats(), Retention: n.journal.RetentionStats()}
+	out := Telemetry{Write: n.journal.WriteStats(), Read: n.journal.ReadStats(), Retention: n.journal.RetentionStats(),
+		WatchLostAlive: n.watchLostAlive.Load()}
 	for id := uint64(1); id <= n.cfg.Shards; id++ {
 		group := n.group(id)
 		if group == nil {

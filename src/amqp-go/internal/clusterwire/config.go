@@ -26,6 +26,9 @@ const (
 	membershipPath = "/strangeq/peer/v1/membership"
 	snapshotPath   = "/strangeq/peer/v1/snapshot"
 	statusPath     = "/strangeq/peer/v1/status"
+	// watchPath streams the status payload, then heartbeats, until the
+	// serving process closes: see watch.go.
+	watchPath = "/strangeq/peer/v1/watch"
 	// mqttForwardPath carries a batch of MQTT publications for the receiver's
 	// live deliveries only. It replaced the broadcast endpoints mqtt-live and
 	// mqtt-live-shared, whose receivers also enqueued for persistent sessions:

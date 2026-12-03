@@ -56,7 +56,7 @@ type Server struct {
 	cancel     context.CancelFunc
 
 	raftAdmission, commandAdmission, waitAdmission, membershipAdmission, snapshotAdmission *admission
-	asyncAdmission, statusAdmission, mqttAdmission                                         *admission
+	asyncAdmission, statusAdmission, mqttAdmission, watchAdmission                         *admission
 	raftBodies                                                                             raftBodyPool
 
 	mu       sync.Mutex
@@ -91,6 +91,7 @@ func NewServer(cfg Config, handler Handler) (*Server, error) {
 		asyncAdmission:      newAdmission(asyncStreams, cfg.MaxBodyBytes),
 		statusAdmission:     newAdmission(16, maxStatusBodyBytes),
 		mqttAdmission:       newAdmission(16, cfg.MaxBodyBytes),
+		watchAdmission:      newAdmission(watchStreams, 0),
 		raftBodies:          raftBodyPool{free: raftBodySlots},
 	}
 	s.server = &http.Server{
@@ -140,15 +141,24 @@ func (s *Server) Addr() net.Addr {
 func (s *Server) Close(ctx context.Context) error {
 	s.mu.Lock()
 	s.closed = true
-	s.cancel()
 	listener := s.listener
+	if listener != nil {
+		// The port refuses before the handlers end: a watcher that sees its
+		// stream end then finds nothing listening, the proof of a closed
+		// process. Closing here also covers Serve racing Shutdown before it
+		// registers the listening socket.
+		_ = listener.Close()
+	}
+	s.cancel()
 	s.mu.Unlock()
 	if listener == nil {
 		return nil
 	}
 	err := s.server.Shutdown(ctx)
-	// Serve can race Shutdown before it registers the listening socket.
-	_ = listener.Close()
+	if errors.Is(err, net.ErrClosed) {
+		// Shutdown closes the listener again.
+		err = nil
+	}
 	if err != nil {
 		_ = s.server.Close()
 		return err
@@ -197,6 +207,9 @@ func (s *Server) handle(w http.ResponseWriter, req *http.Request) {
 		quota = s.statusAdmission
 		maxBody = min(maxBody, maxStatusBodyBytes)
 		maxReply = maxBody
+	case watchPath:
+		quota = s.watchAdmission
+		maxBody = 0
 	case mqttForwardPath:
 		quota = s.mqttAdmission
 		maxReply = 4 * MaxMQTTForwardBatch
@@ -244,6 +257,10 @@ func (s *Server) handle(w http.ResponseWriter, req *http.Request) {
 	}
 	if _, err := io.ReadFull(req.Body, body); err != nil || bodyDigest(body) != auth.digest {
 		http.Error(w, "peer payload rejected", http.StatusBadRequest)
+		return
+	}
+	if req.URL.Path == watchPath {
+		s.serveWatch(w, req, auth)
 		return
 	}
 	timeout := s.config.Timeout

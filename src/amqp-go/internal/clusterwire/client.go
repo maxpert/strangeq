@@ -23,7 +23,7 @@ type Client struct {
 	config                    Config
 	auth                      authenticator
 	rpc, raft, wait, snapshot *http.Client
-	ordered                   *http.Client
+	ordered, watch            *http.Client
 	peerProtoMu               sync.RWMutex
 	peerProto                 map[string]uint8
 }
@@ -33,7 +33,7 @@ func NewClient(cfg Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Client{config: cfg, auth: auth, rpc: newHTTPClient(cfg), raft: newRaftHTTPClient(cfg), wait: newHTTPClient(cfg), snapshot: newSnapshotHTTPClient(cfg), ordered: newOrderedHTTPClient(cfg)}, nil
+	return &Client{config: cfg, auth: auth, rpc: newHTTPClient(cfg), raft: newRaftHTTPClient(cfg), wait: newHTTPClient(cfg), snapshot: newSnapshotHTTPClient(cfg), ordered: newOrderedHTTPClient(cfg), watch: newWatchHTTPClient(cfg)}, nil
 }
 
 func (c *Client) protocolFor(address string) uint8 {
@@ -355,6 +355,7 @@ func (c *Client) Close() {
 	c.wait.CloseIdleConnections()
 	c.snapshot.CloseIdleConnections()
 	c.ordered.CloseIdleConnections()
+	c.watch.CloseIdleConnections()
 }
 
 func (c *Client) request(ctx context.Context, client *http.Client, address, path string, data []byte) ([]byte, error) {

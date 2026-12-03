@@ -26,7 +26,7 @@ type clusterTelemetry struct {
 	uncertifiedBytes                                     *prometheus.Desc
 	retention, extents, punchSyncs, punchFailures        *prometheus.Desc
 	recentHits, recentMisses, recentMissBytes            *prometheus.Desc
-	groupsLed, proposeSend                               *prometheus.Desc
+	groupsLed, watchLostAlive, proposeSend               *prometheus.Desc
 	appliedEntries, appliedBytes                         *prometheus.Desc
 	deliveries, deliveryBytes                            *prometheus.Desc
 	deadLetterReadBytes, borrowedReadBytes               *prometheus.Desc
@@ -69,8 +69,9 @@ func RegisterClusterTelemetry(reg prometheus.Registerer, source func() (cluster.
 		recentMisses:    desc("cluster_journal_recent_entry_misses_total", "Raft entry reads that went to disk"),
 		recentMissBytes: desc("cluster_journal_recent_entry_miss_bytes_total", "Bytes the missed entry reads took from disk"),
 
-		groupsLed:   desc("cluster_raft_groups_led", "Data shards this node currently leads"),
-		proposeSend: desc("cluster_raft_propose_send_seconds", "Leader wait from Raft accepting a proposal to the Ready that sends its entry to the followers"),
+		groupsLed:      desc("cluster_raft_groups_led", "Data shards this node currently leads"),
+		watchLostAlive: desc("cluster_peer_watch_lost_alive_total", "Peer watch streams that ended from the peer's side while its process lived"),
+		proposeSend:    desc("cluster_raft_propose_send_seconds", "Leader wait from Raft accepting a proposal to the Ready that sends its entry to the followers"),
 
 		appliedEntries: desc("cluster_applied_entries_total", "Entries the queue machines applied, by command kind (exchange for exchange entries)", "kind"),
 		appliedBytes:   desc("cluster_applied_bytes_total", "Bytes of the entries the queue machines applied, by command kind", "kind"),
@@ -90,7 +91,7 @@ func (c *clusterTelemetry) Describe(ch chan<- *prometheus.Desc) {
 	for _, d := range []*prometheus.Desc{
 		c.frames, c.syncs, c.records, c.entries, c.bytes, c.busyRefusals, c.busySeconds, c.idleSeconds, c.syncSeconds,
 		c.dirSyncs, c.dirSyncSeconds, c.certifies, c.certifySeconds, c.presyncSeconds, c.uncertifiedBytes, c.retention, c.extents, c.punchSyncs, c.punchFailures,
-		c.recentHits, c.recentMisses, c.recentMissBytes, c.groupsLed, c.proposeSend, c.appliedEntries, c.appliedBytes,
+		c.recentHits, c.recentMisses, c.recentMissBytes, c.groupsLed, c.watchLostAlive, c.proposeSend, c.appliedEntries, c.appliedBytes,
 		c.deliveries, c.deliveryBytes, c.deadLetterReadBytes, c.borrowedReadBytes,
 		c.dictBatches, c.dictHeadedRecords,
 	} {
@@ -145,6 +146,7 @@ func (c *clusterTelemetry) Collect(ch chan<- prometheus.Metric) {
 	counter(c.recentMisses, float64(r.RecentMisses))
 	counter(c.recentMissBytes, float64(r.MissBytes))
 	gauge(c.groupsLed, float64(t.GroupsLed))
+	counter(c.watchLostAlive, float64(t.WatchLostAlive))
 	ch <- latencyHistogram(c.proposeSend, w.ProposeSend)
 
 	q := t.Queue

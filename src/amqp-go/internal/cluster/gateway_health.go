@@ -4,24 +4,40 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"syscall"
 	"time"
 
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/internal/clusterraft"
+	"github.com/maxpert/amqp-go/internal/clusterwire"
 )
 
 // A queue releases the sessions of a dead gateway process at once, as a
 // RabbitMQ classic queue requeues a dead channel's unacked messages
 // (rabbit_amqqueue_process handle_ch_down). The group's leader proposes
 // GatewayDown when it has proof the process is gone; silence is left to the
-// session lease. Design: nodedown-arch.md sections 3.3 and 3.4.
+// session lease. Design: nodedown-arch.md sections 3.3 and 3.4,
+// nodedown-fast.md and its review (rule W).
 const (
-	gatewayProbeInterval = 250 * time.Millisecond
-	gatewayProbeTimeout  = 500 * time.Millisecond
+	// gatewayRedialInterval paces the dials of a peer with no stream after
+	// a refusal or an unverified answer, the samples E2 needs.
+	gatewayRedialInterval = 250 * time.Millisecond
+	// gatewayRedialBackoff paces them after a dial that timed out: a paused
+	// peer's kernel still accepts, and every dial would queue in its backlog.
+	gatewayRedialBackoff = 2 * time.Second
+	gatewayDialTimeout   = 500 * time.Millisecond
+	// gatewayTick is the leadership-gain check; verdicts and completions
+	// sweep at once.
+	gatewayTick          = 250 * time.Millisecond
 	gatewaySweepInterval = 5 * time.Second
 	gatewayProposals     = 16
 )
+
+// gatewayRefusalBurst is when a lost stream's endpoint is dialled: a first
+// dial can reach a listener that is about to close (a kill in progress, or a
+// Close between cancelling its handlers and releasing the port).
+var gatewayRefusalBurst = [...]time.Duration{0, 5 * time.Millisecond, 20 * time.Millisecond}
 
 // gatewayMachine is a queue machine that lists the gateway processes holding
 // a session in its applied state.
@@ -29,7 +45,7 @@ type gatewayMachine interface {
 	Gateways([]clusterqueue.Gateway) []clusterqueue.Gateway
 }
 
-// probeOutcome is what one status probe of a peer proved.
+// probeOutcome is what one dial or stream of a peer proved.
 type probeOutcome struct {
 	node uint64
 	// boot is the verified boot ID the peer answered with (0: no verified
@@ -38,14 +54,17 @@ type probeOutcome struct {
 	// refused is a connection refusal: the host answered and nothing
 	// listens on the peer port.
 	refused bool
+	// lost marks a refusal of the endpoint of a verified stream that the
+	// peer's side ended: rule W, two independent signals at once.
+	lost bool
 }
 
-// classifyProbe turns a status probe's result into evidence. Only a verified
-// answer as the probed node and a refusal count; a timeout, reset, EOF, HTTP
+// classifyProbe turns a watch dial's result into evidence. Only a verified
+// frame 0 as the dialled node and a refusal count; a timeout, reset, EOF, HTTP
 // error, failed HMAC, another node's answer or a boot of 0 prove nothing.
 func classifyProbe(node uint64, raw []byte, err error) probeOutcome {
 	if err != nil {
-		return probeOutcome{node: node, refused: errors.Is(err, syscall.ECONNREFUSED)}
+		return probeOutcome{node: node, refused: refused(err)}
 	}
 	var pv PeerVersion
 	if json.Unmarshal(raw, &pv) != nil || pv.NodeID != node {
@@ -53,6 +72,8 @@ func classifyProbe(node uint64, raw []byte, err error) probeOutcome {
 	}
 	return probeOutcome{node: node, boot: pv.Boot}
 }
+
+func refused(err error) bool { return errors.Is(err, syscall.ECONNREFUSED) }
 
 // peerHealth is one peer's evidence: the boot of its last verified answer and
 // the refusals since.
@@ -68,13 +89,18 @@ type gatewayHealth struct {
 	peers map[uint64]peerHealth
 }
 
-// record applies one probe and reports whether a verdict may have changed.
+// record applies one outcome and reports whether a verdict may have changed.
+// A verified answer resets the refusals, so a verdict on a boot that answers
+// again is withdrawn.
 func (h *gatewayHealth) record(o probeOutcome) bool {
 	before := h.peers[o.node]
 	after := before
 	switch {
 	case o.refused:
 		after.refusals++
+		if o.lost {
+			after.refusals = max(after.refusals, 2)
+		}
 	case o.boot != 0:
 		after = peerHealth{boot: o.boot}
 	default:
@@ -90,9 +116,10 @@ func (h *gatewayHealth) record(o probeOutcome) bool {
 
 // dead reports proof that gateway process g has exited. Boot IDs are the
 // process start time, so a boot older than the node's last verified answer
-// is a process that was replaced (E1); a newer one may be a process no probe
+// is a process that was replaced (E1); a newer one may be a process no dial
 // has reached yet, and is never judged. E0: this node with another boot. E2:
-// two consecutive refusals of the port the answering process held.
+// two consecutive refusals of the port the answering process held. W: its
+// verified stream failed from its side and its endpoint then refused.
 func (h *gatewayHealth) dead(g clusterqueue.Gateway) bool {
 	if g.Node == h.self.Node {
 		return g.Boot != h.self.Boot
@@ -104,9 +131,9 @@ func (h *gatewayHealth) dead(g clusterqueue.Gateway) bool {
 	return g.Boot < p.boot || g.Boot == p.boot && p.refusals >= 2
 }
 
-// sweepDue reports whether the leader must re-read its groups: a verdict
-// changed, it gained a group since the last sweep, or a sweep interval passed
-// (an open that committed after the last sweep).
+// sweepDue reports whether the leader must re-read its groups on a tick: it
+// gained a group since the last sweep, a failed proposal asked for one, or a
+// sweep interval passed (an open that committed after the last sweep).
 func sweepDue(changed bool, led, previous map[uint64]bool, last, now time.Time) bool {
 	if changed || now.Sub(last) >= gatewaySweepInterval {
 		return true
@@ -124,48 +151,59 @@ type gatewayProposal struct {
 	gateway clusterqueue.Gateway
 }
 
-// proposalDone ends a proposal; failed asks the next round to sweep again
-// (a leader that cannot accept a proposal yet, during a leadership change).
+// proposalDone ends a proposal. failed asks the next tick to sweep again (a
+// leader that cannot accept a proposal yet, during a leadership change); more
+// is a gateway the group still lists, which the next sweep judges again.
 type proposalDone struct {
 	gatewayProposal
-	failed bool
+	failed, more bool
 }
 
-// gatewayLoop probes every peer each interval and, on the groups this node
-// leads, proposes GatewayDown for each gateway process with proof of death.
-// It holds no history beyond the verdicts: the dead set is recomputed from
-// applied state, so a new leader derives it on gaining a group, as a
-// RabbitMQ quorum leader re-monitors at state_enter(leader).
+// gatewayLoop watches every peer and, on the groups this node leads, proposes
+// GatewayDown for each gateway process with proof of death. A verdict or a
+// completion with work left sweeps at once; the tick only notices a gained
+// group and runs the periodic rescan. It holds no history beyond the
+// verdicts: the dead set is recomputed from applied state, so a new leader
+// derives it on gaining a group, as a RabbitMQ quorum leader re-monitors at
+// state_enter(leader).
 func (n *Node) gatewayLoop() {
 	defer n.wg.Done()
-	tick := time.NewTicker(gatewayProbeInterval)
+	tick := time.NewTicker(gatewayTick)
 	defer tick.Stop()
 	health := gatewayHealth{self: clusterqueue.Gateway{Node: n.cfg.Peer.ID, Boot: n.boot}}
 	outcomes := make(chan probeOutcome, 16)
 	done := make(chan proposalDone, gatewayProposals)
-	probing := map[uint64]bool{}
+	watching := map[Peer]context.CancelFunc{}
 	proposing := map[gatewayProposal]bool{}
 	led := map[uint64]bool{}
-	changed := true
+	changed, skipped := true, false
 	var lastSweep time.Time
+	sweep := func(now time.Time) {
+		changed, lastSweep = false, now
+		skipped = n.sweepGateways(&health, led, proposing, done, now)
+	}
 	for {
 		select {
 		case <-n.ctx.Done():
 			return
 		case o := <-outcomes:
-			delete(probing, o.node)
-			changed = health.record(o) || changed
+			if health.record(o) {
+				led = n.ledDataGroups()
+				sweep(time.Now())
+			}
 		case p := <-done:
 			delete(proposing, p.gatewayProposal)
 			changed = p.failed || changed
+			if !p.failed && (p.more || skipped) {
+				sweep(time.Now())
+			}
 		case now := <-tick.C:
-			n.startProbes(probing, outcomes)
+			n.syncWatchers(watching, outcomes)
 			previous := led
 			led = n.ledDataGroups()
 			swept := sweepDue(changed, led, previous, lastSweep, now)
 			if swept {
-				changed, lastSweep = false, now
-				n.sweepGateways(&health, led, proposing, done, now)
+				sweep(now)
 			}
 			if n.observeGatewayRound != nil {
 				n.observeGatewayRound(swept)
@@ -174,30 +212,141 @@ func (n *Node) gatewayLoop() {
 	}
 }
 
-func (n *Node) startProbes(probing map[uint64]bool, outcomes chan<- probeOutcome) {
-	peers := n.view().Nodes
-	if len(peers) < 2 {
-		return
-	}
+// syncWatchers runs one watcher per peer in the view and stops the watchers
+// of peers that left it.
+func (n *Node) syncWatchers(watching map[Peer]context.CancelFunc, outcomes chan<- probeOutcome) {
 	client := n.peerClient()
-	if client == nil {
-		return
+	want := map[Peer]bool{}
+	if client != nil {
+		for _, peer := range n.view().Nodes {
+			if peer.ID != n.cfg.Peer.ID && peer.Address != "" {
+				want[peer] = true
+			}
+		}
 	}
-	for _, peer := range peers {
-		if peer.ID == n.cfg.Peer.ID || peer.Address == "" || probing[peer.ID] {
+	for peer, stop := range watching {
+		if !want[peer] {
+			stop()
+			delete(watching, peer)
+		}
+	}
+	for peer := range want {
+		if watching[peer] != nil {
 			continue
 		}
-		probing[peer.ID] = true
-		go func() {
-			ctx, cancel := context.WithTimeout(n.ctx, gatewayProbeTimeout)
-			raw, err := client.Status(ctx, peer.Address)
-			cancel()
-			select {
-			case outcomes <- classifyProbe(peer.ID, raw, err):
-			case <-n.ctx.Done():
-			}
-		}()
+		ctx, stop := context.WithCancel(n.ctx)
+		watching[peer] = stop
+		n.wg.Add(1)
+		go n.watchPeer(ctx, client, peer, outcomes)
 	}
+}
+
+// watchPeer holds one verified stream to peer at a time and reports what each
+// dial and each stream's end proved. A stream that this side ends (its
+// silence deadline) proves nothing: it redials at once. One the peer's side
+// ends is checked by dialling its endpoint (rule W): a refusal is the verdict
+// on the stream's boot; a connect means the process lives (a handler that
+// returned or panicked, a missed write deadline, a reset), and the redial
+// verifies the same boot again.
+func (n *Node) watchPeer(ctx context.Context, client *clusterwire.Client, peer Peer, outcomes chan<- probeOutcome) {
+	defer n.wg.Done()
+	report := func(o probeOutcome) bool {
+		select {
+		case outcomes <- o:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+	var pause time.Duration
+	var lostAlive uint64 // the boot of a stream lost while its endpoint accepted
+	for {
+		if pause > 0 {
+			select {
+			case <-time.After(pause):
+			case <-ctx.Done():
+				return
+			}
+		}
+		stream, err := client.Watch(ctx, peer.Address)
+		if ctx.Err() != nil {
+			if stream != nil {
+				stream.Close()
+			}
+			return
+		}
+		if err != nil {
+			o := classifyProbe(peer.ID, nil, err)
+			pause = gatewayRedialInterval
+			if timedOut(err) {
+				pause = gatewayRedialBackoff
+			}
+			if !report(o) {
+				return
+			}
+			continue
+		}
+		o := classifyProbe(peer.ID, stream.Status, nil)
+		if o.boot == 0 {
+			stream.Close()
+			pause = gatewayRedialInterval
+			if !report(o) {
+				return
+			}
+			continue
+		}
+		if lostAlive != 0 && lostAlive == o.boot {
+			n.watchLostAlive.Add(1)
+		}
+		lostAlive = 0
+		if !report(o) {
+			stream.Close()
+			return
+		}
+		pause = 0
+		if lost, _ := stream.Wait(); !lost || ctx.Err() != nil {
+			continue
+		}
+		if refusedBurst(ctx, stream.Remote) {
+			pause = gatewayRedialInterval
+			if !report(probeOutcome{node: peer.ID, refused: true, lost: true}) {
+				return
+			}
+			continue
+		}
+		lostAlive = o.boot
+	}
+}
+
+func timedOut(err error) bool {
+	var timeout interface{ Timeout() bool }
+	return errors.Is(err, context.DeadlineExceeded) || errors.As(err, &timeout) && timeout.Timeout()
+}
+
+// refusedBurst dials a lost stream's endpoint up to len(gatewayRefusalBurst)
+// times and reports whether one was refused.
+func refusedBurst(ctx context.Context, remote string) bool {
+	if remote == "" {
+		return false
+	}
+	dialer := net.Dialer{Timeout: gatewayDialTimeout}
+	start := time.Now()
+	for _, at := range gatewayRefusalBurst {
+		select {
+		case <-time.After(time.Until(start.Add(at))):
+		case <-ctx.Done():
+			return false
+		}
+		conn, err := dialer.DialContext(ctx, "tcp", remote)
+		if err == nil {
+			_ = conn.Close()
+			continue
+		}
+		if refused(err) {
+			return true
+		}
+	}
+	return false
 }
 
 // ledDataGroups is the queue groups this node leads; the control groups hold
@@ -216,9 +365,10 @@ func (n *Node) ledDataGroups() map[uint64]bool {
 
 // sweepGateways reads each led group's gateways from applied state, a
 // leader-local read: a stale one misses a proposal the next sweep makes, or
-// makes one that applies as a no-op.
+// makes one that applies as a no-op. It reports whether it skipped a dead
+// gateway because the proposals in flight were at their cap.
 func (n *Node) sweepGateways(health *gatewayHealth, led map[uint64]bool, proposing map[gatewayProposal]bool,
-	done chan<- proposalDone, now time.Time) {
+	done chan<- proposalDone, now time.Time) (skipped bool) {
 	var listed []clusterqueue.Gateway
 	for id := range led {
 		g := n.group(id)
@@ -233,7 +383,11 @@ func (n *Node) sweepGateways(health *gatewayHealth, led map[uint64]bool, proposi
 		})
 		for _, gateway := range listed {
 			p := gatewayProposal{group: id, gateway: gateway}
-			if !health.dead(gateway) || proposing[p] || len(proposing) >= gatewayProposals {
+			if !health.dead(gateway) || proposing[p] {
+				continue
+			}
+			if len(proposing) >= gatewayProposals {
+				skipped = true
 				continue
 			}
 			proposing[p] = true
@@ -241,33 +395,29 @@ func (n *Node) sweepGateways(health *gatewayHealth, led map[uint64]bool, proposi
 			go n.proposeGatewayDown(g, p, now, done)
 		}
 	}
+	return skipped
 }
 
-// proposeGatewayDown proposes until the group lists the gateway no more: one
-// command releases at most a batch of sessions.
+// proposeGatewayDown proposes one GatewayDown, which releases at most a batch
+// of sessions, and reports whether the group still lists the gateway. The
+// loop decides from the verdicts current then whether to propose again, so a
+// gateway whose verdict was withdrawn is released no more.
 func (n *Node) proposeGatewayDown(g *clusterraft.Group, p gatewayProposal, now time.Time, done chan<- proposalDone) {
 	defer n.wg.Done()
 	result := proposalDone{gatewayProposal: p}
 	defer func() { done <- result }()
-	command := n.cfg.GatewayDownCommand(p.gateway.Node, p.gateway.Boot, now)
-	for {
-		ctx, cancel := context.WithTimeout(n.ctx, time.Second)
-		_, err := g.Propose(ctx, command)
-		cancel()
-		if err != nil {
-			result.failed = true
-			return
-		}
-		listed := false
-		_ = g.ObserveMachine(func(m clusterraft.Machine) {
-			if gm, ok := m.(gatewayMachine); ok {
-				for _, gateway := range gm.Gateways(nil) {
-					listed = listed || gateway == p.gateway
-				}
-			}
-		})
-		if !listed {
-			return
-		}
+	ctx, cancel := context.WithTimeout(n.ctx, time.Second)
+	_, err := g.Propose(ctx, n.cfg.GatewayDownCommand(p.gateway.Node, p.gateway.Boot, now))
+	cancel()
+	if err != nil {
+		result.failed = true
+		return
 	}
+	_ = g.ObserveMachine(func(m clusterraft.Machine) {
+		if gm, ok := m.(gatewayMachine); ok {
+			for _, gateway := range gm.Gateways(nil) {
+				result.more = result.more || gateway == p.gateway
+			}
+		}
+	})
 }

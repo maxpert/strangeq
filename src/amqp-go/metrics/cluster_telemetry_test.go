@@ -60,7 +60,7 @@ func TestIO0ClusterTelemetryExposesEveryFamily(t *testing.T) {
 		Used: 100, Extents: 15, SealedBytes: 16, LeasedBytes: 17, PinnedOnlyBytes: 18, OwnerExtentBytes: 19,
 		RootExtentBytes: 20, UncoveredBytes: 21, ActiveBytes: 22, DeferredRetiringBytes: 23, PunchSyncs: 24, PunchFailures: 25,
 	}
-	tel.GroupsLed = 26
+	tel.GroupsLed, tel.WatchLostAlive = 26, 41
 	tel.Queue.AppliedEntries[clusterqueue.PublishBatch], tel.Queue.AppliedBytes[clusterqueue.PublishBatch] = 27, 28
 	tel.Queue.AppliedEntries[0], tel.Queue.AppliedBytes[0] = 29, 30
 	tel.Queue.DeliveryInline = clusterqueue.ReadCount{Bodies: 31, Bytes: 32}
@@ -83,7 +83,7 @@ func TestIO0ClusterTelemetryExposesEveryFamily(t *testing.T) {
 		"amqp_cluster_journal_punch_syncs_total": 24, "amqp_cluster_journal_punch_failures_total": 25,
 		"amqp_cluster_raft_groups_led": 26, "amqp_cluster_dead_letter_read_bytes_total": 37,
 		"amqp_cluster_borrowed_read_bytes_total": 38, "amqp_cluster_dict_batches_total": 39,
-		"amqp_cluster_dict_headed_records_total": 40,
+		"amqp_cluster_dict_headed_records_total": 40, "amqp_cluster_peer_watch_lost_alive_total": 41,
 	} {
 		require.Equal(t, want, sample(t, f, name, "", ""), name)
 	}
