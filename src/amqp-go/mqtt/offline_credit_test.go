@@ -2,6 +2,7 @@ package mqtt
 
 import (
 	"context"
+	"encoding/binary"
 	"sync"
 	"testing"
 	"time"
@@ -12,36 +13,77 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// settleGatedNode is a process-durability node whose acknowledgement
-// commands wait for release; every other command passes through.
-type settleGatedNode struct {
-	*cluster.Node
-	held    chan struct{}
-	release chan struct{}
+// sessionCommand is one claim or acknowledgement a queue session sent.
+type sessionCommand struct {
+	kind    clusterqueue.QueueCommandKind
+	settles int
+	// standing marks an acknowledgement that claims nothing.
+	standing bool
 }
 
-func (n *settleGatedNode) Submit(ctx context.Context, key string, wire []byte) ([]byte, error) {
-	command, err := clusterqueue.DecodeCommand(wire)
-	if err == nil && (command.Kind == clusterqueue.AckMessage ||
-		command.Kind == clusterqueue.SettleBatch && command.Settlement == clusterqueue.AckMessage) {
-		select {
-		case n.held <- struct{}{}:
-		default:
+// commandRecorder is a process-durability node that records, in order, the
+// claims and acknowledgements its queue sessions send.
+type commandRecorder struct {
+	*cluster.Node
+	mu       sync.Mutex
+	commands []sessionCommand
+}
+
+func (n *commandRecorder) Submit(ctx context.Context, key string, wire []byte) ([]byte, error) {
+	if command, err := clusterqueue.DecodeCommand(wire); err == nil {
+		var recorded *sessionCommand
+		switch command.Kind {
+		case clusterqueue.ClaimBatch:
+			recorded = &sessionCommand{kind: command.Kind}
+		case clusterqueue.AckAndClaim:
+			recorded = &sessionCommand{kind: command.Kind, settles: len(command.Attempts)}
+		case clusterqueue.AckMessage:
+			recorded = &sessionCommand{kind: command.Kind, settles: 1, standing: true}
+		case clusterqueue.SettleBatch:
+			if command.Settlement == clusterqueue.AckMessage {
+				recorded = &sessionCommand{kind: command.Kind, settles: len(command.Attempts), standing: true}
+			}
 		}
-		select {
-		case <-n.release:
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		if recorded != nil {
+			n.mu.Lock()
+			n.commands = append(n.commands, *recorded)
+			n.mu.Unlock()
 		}
 	}
 	return n.Node.Submit(ctx, key, wire)
 }
 
+func (n *commandRecorder) mark() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return len(n.commands)
+}
+
+// since returns the commands recorded after mark.
+func (n *commandRecorder) since(mark int) []sessionCommand {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return append([]sessionCommand(nil), n.commands[mark:]...)
+}
+
+func startRecordedClassicMQTT(t *testing.T) (*clusterMQTTHarness, *commandRecorder) {
+	var recorder *commandRecorder
+	h := startClusterMQTT(t, cluster.Config{ProcessDurability: true}, func(node *cluster.Node) server.ClusterSubmitter {
+		recorder = &commandRecorder{Node: node}
+		return recorder
+	})
+	require.True(t, h.queue.broker.SettlesLikeClassicQueue())
+	return h, recorder
+}
+
 // On a lone process-durability node a session queue settles like a RabbitMQ
-// classic queue: a PUBACK returns its credit on receipt, and the next message
-// is delivered while the settlement is still committing (rca-large M-5). The
-// credit is both the queue's window and, when the client's Receive Maximum is
-// the binding limit, its Receive Maximum slot (MQTT 5 section 4.9).
+// classic queue: a PUBACK returns its credit on receipt, so the replacement is
+// claimed without first committing the settlement on its own (rca-large M-5).
+// The settlement rides the replacement's claim, as a consumer's acks ride its
+// next claim (AckAndClaim), so the replacement waits for its own claim's commit
+// and nothing else. The credit is both the queue's window and, when the
+// client's Receive Maximum is the binding limit, its Receive Maximum slot
+// (MQTT 5 section 4.9).
 func TestClassicSessionQueueReturnsCreditAtPubAck(t *testing.T) {
 	t.Run("window", func(t *testing.T) { testClassicCreditAtPubAck(t, nil) })
 	receiveMaximum := uint16(DefaultPrefetch)
@@ -49,15 +91,7 @@ func TestClassicSessionQueueReturnsCreditAtPubAck(t *testing.T) {
 }
 
 func testClassicCreditAtPubAck(t *testing.T, receiveMaximum *uint16) {
-	var gate *settleGatedNode
-	h := startClusterMQTT(t, cluster.Config{ProcessDurability: true}, func(node *cluster.Node) server.ClusterSubmitter {
-		gate = &settleGatedNode{Node: node, held: make(chan struct{}, 1), release: make(chan struct{})}
-		return gate
-	})
-	require.True(t, h.queue.broker.SettlesLikeClassicQueue())
-	var releaseOnce sync.Once
-	release := func() { releaseOnce.Do(func() { close(gate.release) }) }
-	t.Cleanup(release)
+	h, recorder := startRecordedClassicMQTT(t)
 
 	const clientID, topic = "classic-credit", "classic/credit"
 	expiry := uint32(60)
@@ -87,20 +121,85 @@ func testClassicCreditAtPubAck(t *testing.T, receiveMaximum *uint16) {
 		return len(sess.offlineDeliveries) == DefaultPrefetch
 	}, time.Second, time.Millisecond, "the window is full before the PUBACK")
 
+	mark := recorder.mark()
 	require.NoError(t, WritePacket(sub, &PubAckPacket{PacketID: first.PacketID}, ProtocolMQTT50))
-	select {
-	case <-gate.held:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the PUBACK's settlement did not reach the journal")
-	}
 	require.NoError(t, sub.SetReadDeadline(time.Now().Add(3*time.Second)))
 	delivery, err := ReadPacket(subReader, ProtocolMQTT50, DefaultMaxPacketSize)
-	require.NoError(t, err, "the replacement must not wait for the settlement to commit")
+	require.NoError(t, err)
 	require.Equal(t, []byte{byte(DefaultPrefetch + 1)}, delivery.(*PublishPacket).Payload)
-	release()
+	after := recorder.since(mark)
+	require.NotEmpty(t, after)
+	require.Equal(t, sessionCommand{kind: clusterqueue.AckAndClaim, settles: 1}, after[0],
+		"the PUBACK's settlement must ride the replacement's claim: one commit, not a claim and a settlement")
 	require.Eventually(t, func() bool {
 		sess.inflightMu.Lock()
 		defer sess.inflightMu.Unlock()
 		return len(sess.offlineAcks) == 0 && len(sess.offlineDeliveries) == DefaultPrefetch
 	}, 5*time.Second, time.Millisecond)
+}
+
+// A subscriber draining a backlog costs its session queue one commit per
+// cycle: each claim carries the PUBACKs that arrived since the last one. Only
+// PUBACKs that arrive once nothing is left to claim settle on their own, at
+// most one window of them. Delivery stays FIFO and exactly once.
+func TestClassicSessionQueueSettlesOnTheNextClaim(t *testing.T) {
+	h, recorder := startRecordedClassicMQTT(t)
+
+	const clientID, topic, backlog = "classic-fold", "classic/fold", 640
+	expiry := uint32(60)
+	sub, subReader := h.connect(t, clientID, Properties{SessionExpiryInterval: &expiry})
+	h.subscribe(t, sub, subReader, clientID, topic)
+	pub, pubReader := h.dial(t, "classic-fold-publisher", 0)
+	// The subscriber reads nothing until the backlog is queued: the first
+	// window waits in its socket and the rest in the queue.
+	for id := uint16(1); id <= backlog; id++ {
+		payload := binary.BigEndian.AppendUint16(nil, id)
+		require.NoError(t, WritePacket(pub, &PublishPacket{Topic: topic, QoS: 1, PacketID: id, Payload: payload}, ProtocolMQTT50))
+		reply, err := ReadPacket(pubReader, ProtocolMQTT50, DefaultMaxPacketSize)
+		require.NoError(t, err)
+		require.Equal(t, ReasonSuccess, reply.(*PubAckPacket).ReasonCode)
+	}
+	mark := recorder.mark()
+	require.NoError(t, sub.SetDeadline(time.Now().Add(20*time.Second)))
+	for want := uint16(1); want <= backlog; want++ {
+		packet, err := ReadPacket(subReader, ProtocolMQTT50, DefaultMaxPacketSize)
+		require.NoError(t, err)
+		publish := packet.(*PublishPacket)
+		require.Equal(t, want, binary.BigEndian.Uint16(publish.Payload), "FIFO, once each")
+		require.False(t, publish.Dup)
+		require.NoError(t, WritePacket(sub, &PubAckPacket{PacketID: publish.PacketID}, ProtocolMQTT50))
+	}
+	sess := h.session(t, clientID)
+	require.Eventually(t, func() bool {
+		sess.inflightMu.Lock()
+		defer sess.inflightMu.Unlock()
+		return len(sess.offlineAcks) == 0 && len(sess.offlineDeliveries) == 0
+	}, 5*time.Second, time.Millisecond)
+
+	// Settlements before the last claim had a claim left to ride; those after
+	// it are the tail, the PUBACKs of the last page.
+	commands := recorder.since(mark)
+	last := -1
+	for i, command := range commands {
+		if !command.standing {
+			last = i
+		}
+	}
+	var folded, early, tail, settled int
+	for i, command := range commands {
+		settled += command.settles
+		switch {
+		case command.kind == clusterqueue.AckAndClaim:
+			folded++
+		case command.standing && i < last:
+			early++
+		case command.standing:
+			tail += command.settles
+		}
+	}
+	require.Equal(t, backlog, settled, "every PUBACK settles once")
+	require.Zero(t, early,
+		"a PUBACK settled on its own commit while the queue still had messages: claim and settlement cost two commits per cycle")
+	require.LessOrEqual(t, tail, DefaultPrefetch, "only the last page's PUBACKs settle on their own")
+	require.Positive(t, folded, "PUBACKs ride the next claim")
 }

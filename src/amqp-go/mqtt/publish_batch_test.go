@@ -66,7 +66,7 @@ type clusterMQTTHarness struct {
 
 // startClusterMQTT serves MQTT over a local cluster node. The offline queues
 // submit through wrap's submitter, so a test can hold chosen commands.
-func startClusterMQTT(t *testing.T, cfg cluster.Config, wrap func(*cluster.Node) server.ClusterSubmitter) *clusterMQTTHarness {
+func startClusterMQTT(t testing.TB, cfg cluster.Config, wrap func(*cluster.Node) server.ClusterSubmitter) *clusterMQTTHarness {
 	t.Helper()
 	cfg.Directory, cfg.Shards, cfg.EnableMQTTGroup = t.TempDir(), 1, true
 	cfg.NewMachine = func(uint64) clusterraft.Machine { return server.NewClusterHotPayloadMachine(nil) }
@@ -86,13 +86,13 @@ func startClusterMQTT(t *testing.T, cfg cluster.Config, wrap func(*cluster.Node)
 	return &clusterMQTTHarness{srv: srv, node: node, queue: queue}
 }
 
-func (h *clusterMQTTHarness) dial(t *testing.T, clientID string, expiry uint32) (net.Conn, *bufio.Reader) {
+func (h *clusterMQTTHarness) dial(t testing.TB, clientID string, expiry uint32) (net.Conn, *bufio.Reader) {
 	t.Helper()
 	return h.connect(t, clientID, Properties{SessionExpiryInterval: &expiry})
 }
 
 // connect opens an MQTT 5 session with the given CONNECT properties.
-func (h *clusterMQTTHarness) connect(t *testing.T, clientID string, props Properties) (net.Conn, *bufio.Reader) {
+func (h *clusterMQTTHarness) connect(t testing.TB, clientID string, props Properties) (net.Conn, *bufio.Reader) {
 	t.Helper()
 	conn, err := net.DialTimeout("tcp", h.srv.Addr().String(), 5*time.Second)
 	require.NoError(t, err)
@@ -110,7 +110,7 @@ func (h *clusterMQTTHarness) connect(t *testing.T, clientID string, props Proper
 }
 
 // subscribe returns the name of the durable session queue behind clientID.
-func (h *clusterMQTTHarness) subscribe(t *testing.T, conn net.Conn, reader *bufio.Reader, clientID, topic string) string {
+func (h *clusterMQTTHarness) subscribe(t testing.TB, conn net.Conn, reader *bufio.Reader, clientID, topic string) string {
 	t.Helper()
 	require.NoError(t, WritePacket(conn, &SubscribePacket{
 		PacketID: 1, Subscriptions: []Subscription{{TopicFilter: topic, QoS: 1}},

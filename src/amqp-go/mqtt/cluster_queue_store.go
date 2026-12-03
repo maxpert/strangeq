@@ -78,19 +78,28 @@ func (s *ClusterQueueStore) submitOffline(
 }
 
 func (s *ClusterQueueStore) Drain(ctx context.Context, queueName string, maxCount int) ([]OfflineMessage, error) {
-	messages, _, err := s.drainWithReady(ctx, queueName, maxCount)
+	messages, _, _, err := s.drainWithReady(ctx, queueName, maxCount, nil)
 	return messages, err
 }
 
+// drainWithReady claims up to maxCount messages in FIFO order and reports
+// whether more are ready. Its first claim carries acks, deliveries of the
+// queue it acknowledges in the same command; acked is how many of them
+// committed, which an error does not undo.
+//
 //nolint:gocyclo // Claim rollback and body release must remain adjacent to each ordered drain branch.
-func (s *ClusterQueueStore) drainWithReady(ctx context.Context, queueName string, maxCount int) ([]OfflineMessage, bool, error) {
+func (s *ClusterQueueStore) drainWithReady(
+	ctx context.Context,
+	queueName string,
+	maxCount int,
+	acks []uint64,
+) (out []OfflineMessage, more bool, acked int, err error) {
 	if maxCount <= 0 {
 		maxCount = defaultOutboxSize
 	}
-	out := make([]OfflineMessage, 0, min(maxCount, defaultOutboxSize))
+	out = make([]OfflineMessage, 0, min(maxCount, defaultOutboxSize))
 	claimed := make([]uint64, 0, min(maxCount, defaultOutboxSize))
 	claimedBytes := 0
-	var more bool
 	rollback := func() {
 		for _, deliveryID := range claimed {
 			_ = s.broker.RejectGetDelivery(deliveryID, true)
@@ -99,19 +108,26 @@ func (s *ClusterQueueStore) drainWithReady(ctx context.Context, queueName string
 	for len(out) < maxCount && claimedBytes < DefaultMaxPacketSize {
 		if err := ctx.Err(); err != nil {
 			rollback()
-			return nil, false, err
+			return nil, false, acked, err
 		}
-		page, ready, err := s.broker.GetMessagesForGetWithIdentity(ctx, queueName, maxCount-len(out), DefaultMaxPacketSize-claimedBytes)
+		var page []server.ClaimedGetMessage
+		var ready uint32
+		if len(acks) != 0 {
+			acked, page, ready, err = s.broker.AcknowledgeAndClaimGet(ctx, queueName, acks, maxCount-len(out), DefaultMaxPacketSize-claimedBytes)
+			acks = nil
+		} else {
+			page, ready, err = s.broker.GetMessagesForGetWithIdentity(ctx, queueName, maxCount-len(out), DefaultMaxPacketSize-claimedBytes)
+		}
 		if errors.Is(err, interfaces.ErrQueueNotFound) {
-			return out, false, nil
+			return out, false, acked, nil
 		}
 		if err != nil {
 			rollback()
-			return nil, false, err
+			return nil, false, acked, err
 		}
 		more = ready != 0
 		if len(page) == 0 {
-			return out, more, nil
+			return out, more, acked, nil
 		}
 		for _, claimedMessage := range page {
 			claimed = append(claimed, claimedMessage.Message.DeliveryTag)
@@ -123,7 +139,7 @@ func (s *ClusterQueueStore) drainWithReady(ctx context.Context, queueName string
 					pending.Message.ReleaseBody()
 				}
 				rollback()
-				return nil, false, err
+				return nil, false, acked, err
 			}
 			msg, err := decodeOfflineClaim(claimedMessage)
 			if err != nil {
@@ -131,7 +147,7 @@ func (s *ClusterQueueStore) drainWithReady(ctx context.Context, queueName string
 					pending.Message.ReleaseBody()
 				}
 				rollback()
-				return nil, false, err
+				return nil, false, acked, err
 			}
 			out = append(out, msg)
 			claimedBytes += len(p.Body)
@@ -141,7 +157,7 @@ func (s *ClusterQueueStore) drainWithReady(ctx context.Context, queueName string
 			break
 		}
 	}
-	return out, more, nil
+	return out, more, acked, nil
 }
 
 func decodeOfflineClaim(claim server.ClaimedGetMessage) (OfflineMessage, error) {

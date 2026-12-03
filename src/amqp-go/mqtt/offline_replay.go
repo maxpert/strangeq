@@ -72,16 +72,26 @@ func (s *Server) refillOffline(sess *clientSession) bool {
 
 // refillOfflineLocked fills available receive credit. deliveryMu prevents a
 // fast PUBACK from racing ahead of delivery registration.
+func (s *Server) refillOfflineLocked(sess *clientSession) bool {
+	ok, _ := s.refillOfflineAcking(sess)
+	return ok
+}
+
+// refillOfflineAcking is refillOfflineLocked. Where PUBACKs return credit on
+// receipt and the queue serves claims, its first claim carries the PUBACKs
+// received so far, as a consumer's acks ride its next claim: one commit in
+// place of a claim and a settlement. folded reports that it did.
 //
 //nolint:gocyclo // Replay claim, authorization, expiry, and rollback share one FIFO-critical loop.
-func (s *Server) refillOfflineLocked(sess *clientSession) bool {
+func (s *Server) refillOfflineAcking(sess *clientSession) (ok, folded bool) {
 	select {
 	case <-sess.done:
-		return true
+		return true, false
 	default:
 	}
 	window := s.outboundWindow(sess)
 	classic := s.creditAtPubAck()
+	fold := classic && !s.clusterOfflineQueue().broker.SupportsQueuePush()
 	for batches := 0; batches < maxOfflineReplayBatches; batches++ {
 		sess.inflightMu.Lock()
 		// Session-queue QoS 0 deliveries hold credit until they are written.
@@ -97,18 +107,27 @@ func (s *Server) refillOfflineLocked(sess *clientSession) bool {
 			// The ACK path refills after older deliveries release credit.
 			// Keep durable payloads in the queue until they can be sent.
 			sess.offlineMore = true
-			return true
+			return true, folded
 		}
 
+		var run offlineAckRun
+		var acks []uint64
+		if fold && !folded {
+			acks = run.take(sess)
+		}
 		ctx, cancel := s.storeContext()
-		queued, more, err := s.drainOfflineWithReady(ctx, sess, room)
+		queued, more, acked, err := s.drainOfflineWithReady(ctx, sess, room, acks)
 		cancel()
+		if acked != 0 && acked == len(acks) {
+			run.finish(sess)
+			folded = true
+		}
 		sess.offlineMore = more
 		if err != nil {
-			return errors.Is(err, ErrOfflineStoreNil)
+			return errors.Is(err, ErrOfflineStoreNil), folded
 		}
 		if len(queued) == 0 {
-			return true
+			return true, folded
 		}
 
 		sent := false
@@ -145,31 +164,40 @@ func (s *Server) refillOfflineLocked(sess *clientSession) bool {
 				// Keep the connection alive and retry after the current owner ACKs;
 				// substituting an ID would make a later replay ambiguous.
 				sess.offlineMore = errors.Is(err, errDurablePacketIDInUse)
-				return sess.offlineMore
+				return sess.offlineMore, folded
 			}
 		}
 		if sent {
-			return true
+			return true, folded
 		}
 		// A batch may consist entirely of expired or forbidden messages.
 	}
 	// Bound synchronous cleanup of an arbitrarily large stale backlog. The
 	// connection closes and a later persistent resume continues from the queue.
-	return false
+	return false, folded
 }
 
-func (s *Server) drainOfflineWithReady(ctx context.Context, sess *clientSession, room int) ([]OfflineMessage, bool, error) {
+// drainOfflineWithReady claims up to room messages of the session's queue.
+// acks, which only a cluster queue serving claims takes, ride the first claim;
+// acked is how many of them committed.
+func (s *Server) drainOfflineWithReady(
+	ctx context.Context,
+	sess *clientSession,
+	room int,
+	acks []uint64,
+) (queued []OfflineMessage, more bool, acked int, err error) {
 	if queue := s.clusterOfflineQueue(); queue != nil {
 		name := OfflineSessionQueueNameForGeneration(sess.clientID, sess.queueGeneration)
 		if queue.broker.SupportsQueuePush() {
-			return s.drainSessionPush(ctx, queue, sess, name, room)
+			queued, more, err = s.drainSessionPush(ctx, queue, sess, name, room)
+			return queued, more, 0, err
 		}
-		return queue.drainWithReady(ctx, name, room)
+		return queue.drainWithReady(ctx, name, room, acks)
 	}
 	// Keep the existing acknowledgement-driven refill for stores that
 	// do not return the remaining ready depth with their claim.
-	messages, err := s.cfg.PersistentStore.DrainOffline(ctx, sess.clientID, sess.queueGeneration, room)
-	return messages, len(messages) != 0, err
+	queued, err = s.cfg.PersistentStore.DrainOffline(ctx, sess.clientID, sess.queueGeneration, room)
+	return queued, len(queued) != 0, 0, err
 }
 
 // creditAtPubAck reports whether a PUBACK returns its delivery's credit on
@@ -338,13 +366,23 @@ func (s *Server) advanceOffline(sess *clientSession, claimRequested bool) bool {
 		sess.inflightMu.Lock()
 		acked := len(sess.offlineAcks) != 0
 		sess.inflightMu.Unlock()
-		// The PUBACKs already returned their credit: deliver replacements
-		// before their settlement commits.
+		// The PUBACKs already returned their credit: claim the replacements
+		// now, settling the PUBACKs in the same command.
 		if acked && (claimRequested || sess.offlineMore) {
-			if refilled, _ := s.refillQoS2Window(sess, false); !refilled || !s.refillOfflineLocked(sess) {
+			if refilled, _ := s.refillQoS2Window(sess, false); !refilled {
+				return false
+			}
+			ok, folded := s.refillOfflineAcking(sess)
+			if !ok {
 				return false
 			}
 			claimRequested = false
+			// PUBACKs that arrived during that claim ride the next one, so
+			// run this worker again rather than commit them on their own.
+			if folded && sess.offlineMore && pendingOfflineAcks(sess) {
+				sess.offlineWork.Or(offlineAckRequested)
+				return true
+			}
 		}
 	}
 	settled := false
@@ -399,32 +437,57 @@ func clampMessageExpirySeconds(seconds int64) uint32 {
 // graceful shutdown can settle earlier PUBACKs and written QoS 0 deliveries
 // before requeueing the rest.
 func (s *Server) flushOfflineAcksLocked(sess *clientSession) (bool, error) {
-	var deliveries [clusterqueue.MaxSettlementBatch]uint64
-	sess.inflightMu.Lock()
-	count := min(len(sess.offlineAcks), len(deliveries))
-	for i, id := range sess.offlineAcks[:count] {
-		deliveries[i] = sess.offlineDeliveries[id].deliveryID
-	}
-	written := copy(deliveries[count:], sess.offlineQoS0Sent)
-	settle := count + written
-	sess.inflightMu.Unlock()
-	if settle == 0 {
+	var run offlineAckRun
+	deliveries := run.take(sess)
+	if len(deliveries) == 0 {
 		return false, nil
 	}
-	if err := s.settleOfflineDeliveries(sess, false, deliveries[:settle]); err != nil {
+	if err := s.settleOfflineDeliveries(sess, false, deliveries); err != nil {
 		return false, err
 	}
+	run.finish(sess)
+	return true, nil
+}
+
+func pendingOfflineAcks(sess *clientSession) bool {
 	sess.inflightMu.Lock()
-	for _, id := range sess.offlineAcks[:count] {
+	defer sess.inflightMu.Unlock()
+	return len(sess.offlineAcks)+len(sess.offlineQoS0Sent) != 0
+}
+
+// offlineAckRun is the head of a session's PUBACKed deliveries followed by the
+// head of its written QoS 0 deliveries: one acknowledgement command.
+type offlineAckRun struct {
+	deliveries [clusterqueue.MaxSettlementBatch]uint64
+	acks       int
+	written    int
+}
+
+// take fills the run and returns its delivery IDs. Only the deliveryMu holder
+// removes from the session's lists, so the run stays their head until finish.
+func (r *offlineAckRun) take(sess *clientSession) []uint64 {
+	sess.inflightMu.Lock()
+	defer sess.inflightMu.Unlock()
+	r.acks = min(len(sess.offlineAcks), len(r.deliveries))
+	for i, id := range sess.offlineAcks[:r.acks] {
+		r.deliveries[i] = sess.offlineDeliveries[id].deliveryID
+	}
+	r.written = copy(r.deliveries[r.acks:], sess.offlineQoS0Sent)
+	return r.deliveries[:r.acks+r.written]
+}
+
+// finish releases the run's packet IDs and reservations once it committed.
+func (r *offlineAckRun) finish(sess *clientSession) {
+	sess.inflightMu.Lock()
+	defer sess.inflightMu.Unlock()
+	for _, id := range sess.offlineAcks[:r.acks] {
 		delete(sess.offlineDeliveries, id)
 		delete(sess.inflightQoS1, id)
 		delete(sess.qos2Sent, id)
 	}
-	sess.offlineAcks = sess.offlineAcks[:copy(sess.offlineAcks, sess.offlineAcks[count:])]
-	for _, id := range deliveries[count:settle] {
+	sess.offlineAcks = sess.offlineAcks[:copy(sess.offlineAcks, sess.offlineAcks[r.acks:])]
+	for _, id := range r.deliveries[r.acks : r.acks+r.written] {
 		delete(sess.offlineQoS0, id)
 	}
-	sess.offlineQoS0Sent = sess.offlineQoS0Sent[:copy(sess.offlineQoS0Sent, sess.offlineQoS0Sent[written:])]
-	sess.inflightMu.Unlock()
-	return true, nil
+	sess.offlineQoS0Sent = sess.offlineQoS0Sent[:copy(sess.offlineQoS0Sent, sess.offlineQoS0Sent[r.written:])]
 }

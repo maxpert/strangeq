@@ -133,6 +133,9 @@
   back when the client's PUBACK arrives, as a RabbitMQ classic queue consumer does.
   The next message is sent while the acknowledgment is still being stored. Clustered
   and `barrier` nodes still return credit once the acknowledgment commits.
+- On a single `process` node, a persistent MQTT session's PUBACKs are stored in the
+  same commit as the claim of its next messages instead of in a commit of their own.
+  PUBACKs that arrive once the queue is empty are stored on their own, as before.
 - An MQTT publish to an idle queue is stored at once instead of waiting up to 250 µs
   for more publishes. A connection can stage up to 4 MiB of QoS 1 publishes while the
   previous batch commits (was 1 MiB).

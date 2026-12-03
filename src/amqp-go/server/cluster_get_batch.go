@@ -281,6 +281,71 @@ func settleClaimedGetBatch(
 	return err
 }
 
+// AcknowledgeAndClaimGet acknowledges tags, deliveries of queue's manual-get
+// session, and claims the next page of at most maxCount messages and maxBytes
+// beyond the first in the same command, as a consumer's acknowledgements ride
+// its next claim (AckAndClaim). The acknowledgements apply first, so the page
+// is what a claim after them would return, and both commit together. It
+// returns how many tags it acknowledged; when that is fewer than all of them,
+// the error says why and nothing was claimed.
+func (b *ClusterBroker) AcknowledgeAndClaimGet(
+	ctx context.Context,
+	queue string,
+	tags []uint64,
+	maxCount, maxBytes int,
+) (acked int, messages []ClaimedGetMessage, ready uint32, err error) {
+	if len(tags) == 0 || len(tags) > clusterqueue.MaxSettlementBatch || maxCount <= 0 || maxBytes <= 0 {
+		return 0, nil, 0, clusterqueue.ErrInvalidCommand
+	}
+	session, err := b.getSession(ctx, nil, clusterGetKey{Queue: queue})
+	if err != nil {
+		return 0, nil, 0, clusterQueueError(queue, err)
+	}
+	command := session.command(clusterqueue.AckAndClaim)
+	command.ClaimLimit = uint32(min(maxCount, clusterqueue.MaxClaimBatchMessages))
+	command.ClaimBytes = uint32(min(maxBytes, clusterqueue.MaxClaimBatchBytes))
+	attempts := make([]clusterqueue.AttemptID, len(tags))
+	b.mu.Lock()
+	for i, tag := range tags {
+		delivery, ok := b.deliveries[tag]
+		if !ok || delivery.Session != session {
+			b.mu.Unlock()
+			return 0, nil, 0, clusterqueue.ErrUnknownAttempt
+		}
+		attempts[i] = delivery.Attempt
+	}
+	b.mu.Unlock()
+	command.Attempts = attempts
+
+	session.mu.Lock()
+	result, err := session.runCommandLocked(ctx, command)
+	// The outcome put the page in the refill mailbox, which only a consumer's
+	// dispatcher reads. This caller takes it.
+	result.Deliveries = session.takeDispatchRefillLocked()
+	session.mu.Unlock()
+	acked = int(result.Settled)
+	b.mu.Lock()
+	for _, tag := range tags[:acked] {
+		delete(b.deliveries, tag)
+	}
+	b.mu.Unlock()
+	if err == nil {
+		err = result.ClaimErr()
+	}
+	if errors.Is(err, clusterqueue.ErrEmpty) || errors.Is(err, clusterqueue.ErrNoCredit) {
+		return acked, nil, clusterCount(result.Queue.Ready), nil
+	}
+	if err != nil {
+		clusterqueue.ReleaseDeliveryBodies(result.Deliveries)
+		return acked, nil, 0, clusterQueueError(queue, err)
+	}
+	if len(result.Deliveries) == 0 {
+		return acked, nil, clusterCount(result.Queue.Ready), nil
+	}
+	messages, _, err = b.materializeClaimedGetBatch(ctx, session, &result)
+	return acked, messages, clusterCount(result.Queue.Ready), err
+}
+
 // AcknowledgeGetDeliveries settles an ordered prefix of outstanding queue
 // reservations, using a single queue command per compatible run of tags.
 func (b *ClusterBroker) AcknowledgeGetDeliveries(ctx context.Context, tags []uint64) error {
