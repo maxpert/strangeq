@@ -972,8 +972,19 @@ func TestRoutineCheckpointDiscardedBranches(t *testing.T) {
 			}
 		}
 		machine.mu.Unlock()
+		// AddLearner on the checkpoint goroutine is an exclusive waiter: it
+		// reserves the writer's next admission, so a proposal racing it is
+		// refused with ErrBusy before entering the log, and is retried.
 		for range 6 {
-			proposeRef(t, group, refTestBody(600, 'b'))
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			for {
+				_, err := group.Propose(ctx, refTestBody(600, 'b'))
+				if !errors.Is(err, ErrBusy) || ctx.Err() != nil {
+					require.NoError(t, err)
+					break
+				}
+			}
+			cancel()
 		}
 		<-fired
 		waitRoutineIdle(t, group)
