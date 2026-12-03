@@ -72,6 +72,9 @@ conformance-rabbitmq:
 BENCH_COUNT       ?= 10
 BENCH_TIME        ?= 50000x
 BENCH_TIME_SERVER ?= 1500000x
+# Each cmd/amqp-server iteration is a whole cluster workload (20-30 s), so it
+# runs once per sample, and fewer samples.
+BENCH_COUNT_CMD   ?= 3
 BENCH_OUT_DIR     := build/bench
 BENCH_NEW         := $(BENCH_OUT_DIR)/new.txt
 BENCH_BASELINE    ?= $(BENCH_OUT_DIR)/baseline.txt
@@ -79,6 +82,12 @@ BENCH_BASELINE    ?= $(BENCH_OUT_DIR)/baseline.txt
 BENCH_ROOT_REGEX   := ^BenchmarkVersus_(AutoAck|ManualAck|MultiAck1000)$$
 BENCH_QUEUE_REGEX  := ^Benchmark(PublishBatchApply|PublishClaimAckNoBorrow)$$
 BENCH_SERVER_REGEX := ^BenchmarkProcessCompleteMessage$$
+BENCH_CMD_REGEX    := ^Benchmark(DeadLetterCopyRatio|SessionWindowConsumeSyncs)$$
+
+# Absolute targets on the new run, whatever the baseline says: dead letters
+# copy under 1% of the journal bytes, and no node syncs more than once per 16
+# consumed messages.
+BENCH_CEILINGS := copy-%=1,syncs/msg=0.0625
 
 # Validate each section before appending it. go test exits successfully when
 # a benchmark filter matches nothing, which would otherwise leave a gap in
@@ -86,15 +95,16 @@ BENCH_SERVER_REGEX := ^BenchmarkProcessCompleteMessage$$
 define BENCH_SECTION
 	@set -e; section=$$(mktemp "$(BENCH_OUT_DIR)/section.XXXXXX"); \
 	trap 'rm -f "$$section"' EXIT; \
-	AMQP_TARGET=strangeq go test $(1) -run='^$$' -bench='$(2)' -benchmem -benchtime=$(3) -count=$(BENCH_COUNT) > "$$section" || { cat "$$section"; exit 1; }; \
+	AMQP_TARGET=strangeq go test $(1) -run='^$$' -bench='$(2)' -benchmem -benchtime=$(3) -count=$(5) > "$$section" || { cat "$$section"; exit 1; }; \
 	grep -q '^Benchmark' "$$section" || { echo "No benchmark results for $(1)" >&2; exit 1; }; \
 	cat "$$section" >> "$(4)"
 endef
 
 define BENCH_SUITE
-$(call BENCH_SECTION,.,$(BENCH_ROOT_REGEX),$(BENCH_TIME),$(1))
-$(call BENCH_SECTION,./internal/clusterqueue,$(BENCH_QUEUE_REGEX),$(BENCH_TIME),$(1))
-$(call BENCH_SECTION,./server,$(BENCH_SERVER_REGEX),$(BENCH_TIME_SERVER),$(1))
+$(call BENCH_SECTION,.,$(BENCH_ROOT_REGEX),$(BENCH_TIME),$(1),$(BENCH_COUNT))
+$(call BENCH_SECTION,./internal/clusterqueue,$(BENCH_QUEUE_REGEX),$(BENCH_TIME),$(1),$(BENCH_COUNT))
+$(call BENCH_SECTION,./server,$(BENCH_SERVER_REGEX),$(BENCH_TIME_SERVER),$(1),$(BENCH_COUNT))
+$(call BENCH_SECTION,./cmd/amqp-server,$(BENCH_CMD_REGEX),1x,$(1),$(BENCH_COUNT_CMD))
 endef
 
 bench-gate:
@@ -102,7 +112,7 @@ bench-gate:
 	@mkdir -p "$(BENCH_OUT_DIR)"
 	@rm -f "$(BENCH_NEW)"
 	$(call BENCH_SUITE,$(BENCH_NEW))
-	go run ./cmd/benchgate -baseline "$(BENCH_BASELINE)" -new "$(BENCH_NEW)"
+	go run ./cmd/benchgate -baseline "$(BENCH_BASELINE)" -new "$(BENCH_NEW)" -ceiling '$(BENCH_CEILINGS)'
 
 # Replace the previous baseline only after a complete capture.
 bench-baseline-refresh:

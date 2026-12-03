@@ -3,7 +3,8 @@
 // run against a local baseline (build/bench/baseline.txt) and
 // fails if any in-scope benchmark's mean regresses by more than
 // -max-delta-pct at p<0.05, or if any allocs/op (or other non-latency /op
-// metric) increases at all, benchstat-significantly.
+// metric) increases at all, benchstat-significantly. A -ceiling caps a
+// metric's mean in the new run absolutely, baseline or not (ceiling.go).
 //
 // Both inputs may contain benchmarks from several packages appended
 // together (see the Makefile's bench-gate/bench-baseline-refresh targets,
@@ -70,7 +71,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	var allRegressions []regression
 	anyCompared := false
+	ceilingMatched := map[string]bool{}
 	for _, pkg := range newOrder {
+		overCeiling := checkCeilings(pkg, newByPkg[pkg], cfg.ceilings, ceilingMatched)
+		allRegressions = append(allRegressions, overCeiling...)
 		baselineBody, ok := baselineByPkg[pkg]
 		if !ok {
 			fmt.Fprintf(stdout,
@@ -95,10 +99,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 		regressions := evaluate(pkg, results, cfg.maxDeltaPct)
 		allRegressions = append(allRegressions, regressions...)
 
-		if len(regressions) == 0 {
+		if len(regressions) == 0 && len(overCeiling) == 0 {
 			fmt.Fprintf(stdout, "benchgate: %s: PASS (%d benchmark result rows compared)\n", pkg, len(results))
 		}
 	}
+	allRegressions = append(allRegressions, unmatchedCeilings(cfg.ceilings, ceilingMatched)...)
 
 	// A package the baseline covers but this run has none of is the
 	// package-wide version of statusMissingFromNew (evaluate.go): every
