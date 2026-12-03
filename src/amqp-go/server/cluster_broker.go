@@ -274,17 +274,22 @@ func (b *ClusterBroker) submitReplay(ctx context.Context, key string, data []byt
 // answered failed with an uncertain outcome.
 //
 // A busy refusal (journal quota pressure, a full queue, a stalled writer)
-// came before the log, so nothing was committed. With a non-nil life the
-// command stays queued past ctx's deadline while its last refusal is busy, and
-// gives up only when life ends: a session's open and its lease renewals must
-// not fail because the leader is under pressure, as RabbitMQ keeps consumers
-// moving under a disk alarm. Any other failure still ends the retries when ctx
-// does. Commands inside a session are replayed by its pursuer instead
-// (clusterSession.replay).
+// came before the log, so nothing was committed. An attempt left unanswered
+// (ErrUncertain) is a commit still running behind the log's backlog, or one
+// that landed; the command is replay-safe, so a replay of one that landed is
+// answered without changing anything (Machine.open answers a session ID it
+// already holds for the same owner and settings). With a non-nil life the
+// command stays queued past ctx's deadline while its last attempt was refused
+// busy or left unanswered, and gives up only when life ends: a session's open
+// and its lease renewals must not fail because the leader is under pressure or
+// its commits are slow, as RabbitMQ keeps consumers moving under a disk alarm
+// and never fails basic.consume on a slow commit. Any other failure still ends
+// the retries when ctx does. Commands inside a session are replayed by its
+// pursuer instead (clusterSession.replay).
 func (b *ClusterBroker) submitReplayTracked(ctx, life context.Context, key string, data []byte) (reply []byte, uncertain bool, err error) {
 	reply, uncertain, err = b.replayWithin(ctx, key, data, false, nil)
-	for err != nil && life != nil && life.Err() == nil && refusedBeforeLog(err) && errors.Is(err, context.DeadlineExceeded) {
-		// The deadline bounds an unanswered command, not a refused one.
+	for err != nil && life != nil && life.Err() == nil && slowNotRefused(err) {
+		// The deadline bounds a refused command, not a slow one.
 		reply, uncertain, err = b.replayFor(life, key, data, uncertain, err)
 	}
 	return reply, uncertain, err
@@ -323,10 +328,11 @@ func (b *ClusterBroker) replayWithin(ctx context.Context, key string, data []byt
 	}
 }
 
-// refusedBeforeLog reports whether err is a busy refusal that proves the
-// command never entered the log.
-func refusedBeforeLog(err error) bool {
-	return isBusy(err) && !errors.Is(err, cluster.ErrUncertain)
+// slowNotRefused reports whether ctx's deadline ended the replays while the
+// last attempt was refused busy before the log or left unanswered: the leader
+// is slow or under pressure, and nothing refused the command.
+func slowNotRefused(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) && (isBusy(err) || errors.Is(err, cluster.ErrUncertain))
 }
 
 // retryMetadataBusy re-runs a metadata proposal the group refused before it entered
@@ -362,7 +368,7 @@ func (b *ClusterBroker) queue(ctx context.Context, command clusterqueue.QueueCom
 }
 
 // repeatableQueue runs a replayable command and returns its outcome's error.
-// A non-nil life keeps busy refusals queued past ctx (submitReplayTracked).
+// A non-nil life keeps busy or slow commands queued past ctx (submitReplayTracked).
 func (b *ClusterBroker) repeatableQueue(ctx, life context.Context, command clusterqueue.QueueCommand) (clusterqueue.QueueResponse, error) {
 	result, err := b.executeReplay(ctx, life, command)
 	if err != nil {

@@ -96,7 +96,7 @@ func (b *ClusterBroker) openSession(ctx context.Context, queue string, consumer 
 }
 
 // openSessionWithOptions opens a queue session. A non-nil life keeps a busy
-// refusal of the open queued past ctx until life ends (submitReplayTracked).
+// or slow open queued past ctx until life ends (submitReplayTracked).
 func (b *ClusterBroker) openSessionWithOptions(ctx, life context.Context, queue string, consumer bool, credit uint32, autoAssign, exclusive bool, connID string) (*clusterSession, error) {
 	var token [16]byte
 	if _, err := rand.Read(token[:]); err != nil {
@@ -897,7 +897,7 @@ func (b *ClusterBroker) registerConsumer(queue, id string, consumer *protocol.Co
 	ctx, cancel := clusterContext()
 	defer cancel()
 	var connID string
-	// The open waits out busy refusals while the connection is up.
+	// The open waits out busy refusals and slow commits while the connection is up.
 	var life context.Context
 	if consumer != nil && consumer.Channel != nil && consumer.Channel.Connection != nil {
 		connID = consumer.Channel.Connection.ID

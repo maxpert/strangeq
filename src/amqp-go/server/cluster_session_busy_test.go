@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maxpert/amqp-go/internal/cluster"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/internal/clusterraft"
 	"github.com/stretchr/testify/require"
@@ -278,6 +279,103 @@ func TestSessionGetOpenEndsWithItsConnection(t *testing.T) {
 	}
 	_, passed := w.counts(clusterqueue.OpenQueueSession)
 	require.Zero(t, passed)
+}
+
+// slowCommitSubmitter commits the next slow session opens, then holds each
+// reply until its caller's deadline cuts it, as a Post behind a long log
+// backlog does: the caller sees ErrUncertain (routing.go) for an open that
+// committed.
+type slowCommitSubmitter struct {
+	*uncertainSubmitter
+	mu    sync.Mutex
+	slow  int
+	opens int
+}
+
+func (s *slowCommitSubmitter) Submit(ctx context.Context, key string, data []byte) ([]byte, error) {
+	command, err := clusterqueue.DecodeCommand(data)
+	if err != nil || command.Kind != clusterqueue.OpenQueueSession {
+		return s.uncertainSubmitter.Submit(ctx, key, data)
+	}
+	s.mu.Lock()
+	s.opens++
+	slow := s.slow > 0
+	if slow {
+		s.slow--
+	}
+	s.mu.Unlock()
+	reply, err := s.uncertainSubmitter.Submit(ctx, key, data)
+	if err != nil || !slow {
+		return reply, err
+	}
+	<-ctx.Done()
+	return nil, fmt.Errorf("%w: %v", cluster.ErrUncertain, ctx.Err())
+}
+
+func (s *slowCommitSubmitter) setSlow(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.slow = n
+}
+
+func (s *slowCommitSubmitter) openCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.opens
+}
+
+// drain-1: a consume on a queue whose commits run behind a long backlog
+// outlasts the gateway's 4 s deadline. RabbitMQ never fails basic.consume
+// because a commit is slow, so the open is replayed while the connection is
+// up, and the replay of the open that did commit registers nothing twice.
+func TestSessionOpenOutlastsASlowCommit(t *testing.T) {
+	if testing.Short() {
+		t.Skip("outlasts the gateway's 4 s deadline; soak owner: drain-2")
+	}
+	t.Parallel()
+	s := &slowCommitSubmitter{uncertainSubmitter: &uncertainSubmitter{}}
+	h := newFrameHarness(t, s, 100)
+	h.declare(busyQueue, nil)
+	h.publish(busyQueue, "m00")
+	s.setSlow(1)
+	start := time.Now()
+	h.startManualConsumer(busyQueue, 1)
+	require.GreaterOrEqual(t, time.Since(start), clusterRPCDeadline, "the commit outlasted the deadline")
+	require.Equal(t, 2, s.openCount(), "the cut open was replayed once")
+	ctx, cancel := clusterContext()
+	defer cancel()
+	info, err := h.b.describe(ctx, busyQueue)
+	require.NoError(t, err)
+	require.Equal(t, 1, int(info.Consumers), "exactly one consumer registered")
+	require.Equal(t, clusterqueue.SessionID(2), info.NextSession, "exactly one session opened")
+}
+
+// The wait for a slow commit ends with the connection.
+func TestSessionGetOpenSlowCommitEndsWithItsConnection(t *testing.T) {
+	if testing.Short() {
+		t.Skip("outlasts the gateway's 4 s deadline; soak owner: drain-2")
+	}
+	t.Parallel()
+	s := &slowCommitSubmitter{uncertainSubmitter: &uncertainSubmitter{}}
+	h := newFrameHarness(t, s, 100)
+	h.declare(busyQueue, nil)
+	h.publish(busyQueue, "m00")
+	s.setSlow(1 << 20)
+	done := make(chan struct{})
+	time.AfterFunc(clusterRPCDeadline+500*time.Millisecond, func() { close(done) })
+	got := make(chan error, 1)
+	go func() {
+		_, _, _, err := h.b.getMessageForChannel(busyQueue, true, "getter", 1, done)
+		got <- err
+	}()
+	select {
+	case err := <-got:
+		require.Error(t, err)
+	case <-time.After(clusterRPCDeadline + 2*time.Second):
+		s.setSlow(0) // let the stuck get finish so the failure reports instead of hanging
+		t.Fatal("the get did not end with its connection")
+	}
+	require.GreaterOrEqual(t, s.openCount(), 2, "the cut open was replayed while the connection was up")
 }
 
 func TestSessionRenewWaitsOutBusyPastItsDeadline(t *testing.T) {
