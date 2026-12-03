@@ -229,13 +229,11 @@ func TestStrictCheckpointFencesStillWaitForARoot(t *testing.T) {
 		span := uncertified()
 		stage(process, span)
 		require.False(t, store.durableThrough(span.end), "a process group's fence only asks for a root")
-		// requireFullDurability's first two steps, before its own fence: a
-		// checkpoint in that window must not use the withdrawn relaxation.
-		node.writer.durability.strict.Store(true)
-		store.processRoots.process.Store(false)
-		// The writer, strict now, may sync the tail by itself; hold the
-		// journal's sync so only a fence that waits for it is seen waiting.
-		// (Strict, the fence is a journal fsync; the blob's own sync is not held.)
+		// Hold the journal's sync BEFORE the writer turns strict: strict, it may
+		// sync the tail by itself, and a sync that lands before the hold makes
+		// the span durable already, so the fence below would return at once and
+		// prove nothing. (Strict, the fence is a journal fsync; the blob's own
+		// sync is not held.)
 		held := make(chan struct{})
 		var once sync.Once
 		release := func() { once.Do(func() { close(held) }) }
@@ -246,6 +244,11 @@ func TestStrictCheckpointFencesStillWaitForARoot(t *testing.T) {
 			}
 			return nil
 		})
+		// requireFullDurability's first two steps, before its own fence: a
+		// checkpoint in that window must not use the withdrawn relaxation.
+		node.writer.durability.strict.Store(true)
+		store.processRoots.process.Store(false)
+		require.False(t, store.durableThrough(span.end), "the span is not durable before the fence runs")
 		staged := make(chan struct{})
 		go func() { defer close(staged); stage(process, span) }()
 		select {
