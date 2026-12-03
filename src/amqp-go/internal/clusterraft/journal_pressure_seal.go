@@ -27,7 +27,7 @@ func (w *journalSegmentOutput) pressureMaintenance(now time.Time) error {
 	w.lastSealCheck = now
 	s := w.store
 	if roots := s.processRoots; roots != nil && roots.process.Load() && roots.certifyWouldRelease(s) {
-		roots.schedule.release = true
+		roots.schedule.pressure++
 	}
 	if w.sealedIndex != nil || w.checkpointBuild != nil {
 		return nil

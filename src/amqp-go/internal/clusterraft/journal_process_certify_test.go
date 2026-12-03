@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -40,6 +41,7 @@ func noRootSchedule(t testing.TB) { setCertifyVars(t, time.Hour, 1<<50, time.Hou
 type syncEvent struct {
 	dir  bool
 	path string // base name
+	file string // the synced file's full name, for a hook to read
 }
 
 // syncRecorder is a powerLossDisk that also logs every sync in order, and
@@ -69,7 +71,7 @@ func newSyncRecorder(dir string) (*syncRecorder, journalSegmentHooks) {
 	}
 	return r, journalSegmentHooks{
 		syncFile: func(file *os.File) error {
-			return run(syncEvent{path: filepath.Base(file.Name())}, func() error { return r.disk.syncFile(file) })
+			return run(syncEvent{path: filepath.Base(file.Name()), file: file.Name()}, func() error { return r.disk.syncFile(file) })
 		},
 		syncDir: func(path string) error {
 			return run(syncEvent{dir: true, path: filepath.Base(path)}, func() error { return r.disk.syncDir(path) })
@@ -340,9 +342,9 @@ func TestPressureReleaseCertifiesUnspaced(t *testing.T) {
 	require.Contains(t, store.pins, journalPinOwner{group: env.groupID, name: second.name})
 }
 
-// T-PS1: after the presync, phase two syncs only the active extent, the
-// extents sealed since the capture, the root temp file and directories.
-func TestPresyncLeavesPhaseTwoOnlyTheTail(t *testing.T) {
+// T-PS1: a scheduled root syncs each new closure file once, flushes the
+// capture's active extent once, and writes one root temp file.
+func TestScheduledRootSyncsEachFileOnce(t *testing.T) {
 	setCertifyVars(t, 0, 0, time.Hour)
 	dir := t.TempDir()
 	rec, hooks := newSyncRecorder(dir)
@@ -378,7 +380,7 @@ func TestPresyncLeavesPhaseTwoOnlyTheTail(t *testing.T) {
 	if ckpt := manifest.checkpoint; ckpt.name != "" && ckpt != previous.checkpoint {
 		require.Equal(t, 1, rec.files(ckpt.name), "index %s is synced once, by the presync", ckpt.name)
 	}
-	require.Equal(t, 2, rec.files(p.extentName(active.id)), "the active extent: presync flush, then the writer's sync")
+	require.Equal(t, 1, rec.files(p.extentName(active.id)), "the active extent: the presync's flush only")
 	temps := 0
 	for _, e := range rec.log() {
 		if !e.dir && strings.HasPrefix(e.path, processRootTempPrefix) {
@@ -426,9 +428,11 @@ func TestPresyncErrorFailsTheJournal(t *testing.T) {
 	require.Equal(t, before.End, reopened.reader.(*journalSegmentReader).store.processRoots.physical.End)
 }
 
-// T-PS3: an extent active at the capture and sealed before phase two is
-// synced in phase two.
-func TestExtentSealedDuringPresyncIsSyncedByTheWriter(t *testing.T) {
+// T-K1 (C2b): a scheduled root publishes phase 1's capture, so the writer
+// syncs no data for it. Every sync of an extent the writer opened after the
+// capture is held for the rest of the test: the root still publishes, at the
+// capture's end, and appends keep completing.
+func TestScheduledRootSyncsNoDataOnTheWriter(t *testing.T) {
 	setCertifyVars(t, 0, 0, time.Hour)
 	dir := t.TempDir()
 	rec, hooks := newSyncRecorder(dir)
@@ -437,16 +441,22 @@ func TestExtentSealedDuringPresyncIsSyncedByTheWriter(t *testing.T) {
 	before := p.readRoot()
 	active := p.activeExtentID()
 	name := p.extentName(active)
-	entered, held := make(chan struct{}), make(chan struct{})
+	entered, held, after := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	var holding atomic.Bool
-	var once sync.Once
+	var once, afterOnce sync.Once
 	release := func() { once.Do(func() { close(held) }) }
-	t.Cleanup(release)
+	t.Cleanup(func() { release(); afterOnce.Do(func() { close(after) }) })
 	rec.reset() // the node's open and first root synced this extent too
 	rec.setBefore(func(e syncEvent) error {
-		if !e.dir && e.path == name && holding.CompareAndSwap(false, true) {
+		if e.dir {
+			return nil
+		}
+		if e.path == name && holding.CompareAndSwap(false, true) {
 			close(entered)
 			<-held
+		}
+		if id, ok := journalExtentID(e.path); ok && id > active {
+			<-after // a sync of data written after the capture
 		}
 		return nil
 	})
@@ -458,36 +468,52 @@ func TestExtentSealedDuringPresyncIsSyncedByTheWriter(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the presync never flushed the active extent")
 	}
+	p.storage.mu.RLock()
+	captured := p.storage.end
+	p.storage.mu.RUnlock()
 	for p.activeExtentID() == active {
 		require.Less(t, g.round, 32)
 		p.churn(g) // the writer keeps appending while the presync is held
 	}
 	require.Equal(t, before, p.readRoot())
 	release()
-	root := p.waitRootPast(before)
+	var root processRecoveryRoot
+	require.Eventually(t, func() bool { root = p.readRoot(); return root.End > before.End }, 10*time.Second, time.Millisecond,
+		"the scheduled root waits on a data sync of bytes written after its capture")
+	require.LessOrEqual(t, root.End, captured, "the root is the capture's")
 	require.Contains(t, rootExtentIDs(t, root), active)
-	require.Equal(t, 2, rec.files(name), "flushed by the presync while active, synced by the writer once sealed")
+	require.Equal(t, 1, rec.files(name), "flushed by the presync while active; the writer never syncs it")
+	var durable, end int64
+	require.Eventually(t, func() bool { // published() runs after the rename the test observed
+		p.storage.mu.RLock()
+		defer p.storage.mu.RUnlock()
+		durable, end = p.storage.durableEnd, p.storage.end
+		return durable >= root.End
+	}, 10*time.Second, time.Millisecond, "durableEnd reaches the published root")
+	require.Equal(t, root.End, durable, "durableEnd stops at the root")
+	require.Less(t, durable, end)
+	p.churn(g) // appends still complete
 }
 
-// T-PS4: a file reclaimed while the presync runs is skipped; any other error
-// fails the presync.
-func TestPresyncToleratesOnlyAMissingFile(t *testing.T) {
+// T-K6: the in-flight pins keep every file a ticket names, so a missing one
+// fails the helper as any other error does and no root temp is written.
+func TestPresyncFailsOnAMissingFile(t *testing.T) {
 	dir := t.TempDir()
 	r := &journalProcessRoots{dir: dir, strict: journalSegmentHooks{syncFile: syncJournalFile, syncDir: syncDirectory}}
-	kept := journalSegmentExtent{id: 1, firstSequence: 1, sealedBytes: 4}
-	gone := journalSegmentExtent{id: 2, firstSequence: 2, base: 4, sealedBytes: 4}
-	keptPath, gonePath := filepath.Join(dir, "kept"), filepath.Join(dir, "gone")
-	require.NoError(t, os.WriteFile(keptPath, []byte("kept"), 0600))
-	done, err := r.presync(journalPresyncJob{files: []journalPresyncFile{
-		{path: gonePath, extent: gone}, {path: keptPath, extent: kept}, {path: filepath.Join(dir, "gone-blob"), name: "gone-blob"},
-	}})
-	require.NoError(t, err, "a reclaimed file is not an error")
-	require.Equal(t, map[uint64]journalSegmentExtent{kept.id: kept}, done.extents, "only a synced extent is reported")
-	require.Empty(t, done.names)
-
-	require.NoError(t, os.Mkdir(filepath.Join(dir, "not-a-file"), 0700))
-	_, err = r.presync(journalPresyncJob{files: []journalPresyncFile{{path: filepath.Join(dir, "not-a-file"), name: "not-a-file"}}})
-	require.Error(t, err, "an error other than a missing file fails the presync")
+	kept := filepath.Join(dir, "kept")
+	require.NoError(t, os.WriteFile(kept, []byte("kept"), 0600))
+	_, err := r.presync(journalPresyncJob{files: []string{filepath.Join(dir, "gone")}, active: kept, root: []byte("root")})
+	require.ErrorIs(t, err, os.ErrNotExist, "a ticket file that vanished fails the journal")
+	_, err = r.presync(journalPresyncJob{files: []string{kept}, active: filepath.Join(dir, "gone-active"), root: []byte("root")})
+	require.ErrorIs(t, err, os.ErrNotExist, "so does a missing active extent")
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "no root temp is left behind")
+	temp, err := r.presync(journalPresyncJob{files: []string{kept}, active: kept, directory: true, root: []byte("root")})
+	require.NoError(t, err)
+	data, err := os.ReadFile(temp)
+	require.NoError(t, err)
+	require.Equal(t, "root", string(data), "the helper writes the root temp last")
 }
 
 // T-PS5: a presynced blob new to the root still gets the directory fence
@@ -525,6 +551,335 @@ func TestPresyncedNewBlobKeepsTheDirectoryFence(t *testing.T) {
 		"the presync syncs the blob before it flushes the active extent: %v", events)
 	require.True(t, slices.ContainsFunc(events[synced:temp], func(e syncEvent) bool { return e.dir && e.path == filepath.Base(dir) }),
 		"a directory fence between the blob's presync and the root file: %v", events)
+}
+
+// T-K8 (C2b proof, item 9): a Group retires a blob that a ticket names while
+// the ticket is in flight. Its deferRetiredSnapshot and the writer's in-flight
+// pins are serialized by r.mu, so the blob and the spans it pins survive until
+// adoption, and a power cut after adoption recovers at the ticket with the
+// survivor's body, which only the ticket's helper synced.
+func TestTicketPinsSurviveARetiringGroup(t *testing.T) {
+	setCertifyVars(t, 0, 0, time.Hour)
+	dir := t.TempDir()
+	rec, hooks := newSyncRecorder(dir)
+	p := newPinnedSurvivors(t, dir, hooks, 11)
+	g := p.groups[0]
+	before := p.readRoot()
+	entered, held, frozen := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var holding, adopted atomic.Bool
+	var once, frozenOnce sync.Once
+	release := func() { once.Do(func() { close(held) }) }
+	t.Cleanup(func() { release(); frozenOnce.Do(func() { close(frozen) }) })
+	var blob string
+	// newBlob is the snapshot the root being written names that before does
+	// not, read from its temp file, so the hold never depends on the pins. A
+	// root captured between the publish and the snapshot record names none; it
+	// is adopted unheld and the next one is held.
+	newBlob := func(e syncEvent) string {
+		root, err := readProcessRecoveryRoot(e.file)
+		if !assert.NoError(t, err, "the root temp file decodes at its sync") { // the writer's goroutine: no FailNow
+			return ""
+		}
+		for _, name := range root.Snapshots {
+			if !slices.Contains(before.Snapshots, name) {
+				return name
+			}
+		}
+		return ""
+	}
+	rec.setBefore(func(e syncEvent) error {
+		switch {
+		case e.dir:
+		case adopted.Load():
+			<-frozen // the next ticket waits, so the power cut sees the adopted root
+		case strings.HasPrefix(e.path, processRootTempPrefix) && !holding.Load():
+			if blob = newBlob(e); blob != "" {
+				holding.Store(true)
+				close(entered)
+				<-held
+				adopted.Store(true)
+			}
+		}
+		return nil
+	})
+	g.survivor = bytes.Repeat([]byte{0xa0 + byte(g.id)}, 24<<10)
+	p.apply(g, clusterqueue.QueueCommand{Kind: clusterqueue.PublishMessage, Queue: "held", Incarnation: g.held.Incarnation, Body: g.survivor})
+	p.snapshot(g)
+	p.demand()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no ticket reached its root temp file")
+	}
+	p.roll(g) // a replacement blob: the Group retires the ticket's blob now
+	require.FileExists(t, filepath.Join(dir, blob), "a blob the ticket names survives its retirement until adoption")
+	release()
+	require.Eventually(t, func() bool { return slices.Contains(p.readRoot().Snapshots, blob) }, 10*time.Second, time.Millisecond,
+		"the adopted root is the ticket's")
+	p.requireHostReset(rec.disk.powerCut(t), true)
+}
+
+// heldRoot is a root being written, decoded from its temp file.
+type heldRoot struct {
+	root     processRecoveryRoot
+	manifest journalSegmentManifest
+	replay   []uint64 // the extents recovery at the root reads whole: past the checkpoint's cutoff
+}
+
+// holdTicket holds the first root that match accepts at its temp file's sync,
+// until release. It reads the root from the file, not from the writer's
+// in-flight ticket, so the hold engages whether or not the ticket is pinned.
+// match runs under roots.mu with the root and the published root; roots it
+// rejects are adopted unheld.
+func holdTicket(t *testing.T, rec *syncRecorder, roots *journalProcessRoots, match func(held heldRoot) bool) (entered <-chan struct{}, release func()) {
+	in, held := make(chan struct{}), make(chan struct{})
+	var holding atomic.Bool
+	var once sync.Once
+	release = func() { once.Do(func() { close(held) }) }
+	t.Cleanup(release)
+	matches := func(e syncEvent) bool {
+		var h heldRoot
+		var err error
+		h.root, err = readProcessRecoveryRoot(e.file)
+		if err == nil {
+			h.manifest, err = decodeJournalSegmentManifest(h.root.Manifest)
+		}
+		cutoff := 0
+		if err == nil && h.manifest.checkpoint.valid() {
+			cutoff, err = h.manifest.cutoff(h.manifest.checkpoint.sequence, h.manifest.checkpoint.end)
+		}
+		if !assert.NoError(t, err, "the root temp file decodes at its sync") { // the writer's goroutine: no FailNow
+			return false
+		}
+		for _, extent := range h.manifest.extents[cutoff:] {
+			h.replay = append(h.replay, extent.id)
+		}
+		roots.mu.RLock()
+		defer roots.mu.RUnlock()
+		return match(h)
+	}
+	rec.setBefore(func(e syncEvent) error {
+		if !e.dir && strings.HasPrefix(e.path, processRootTempPrefix) && !holding.Load() && matches(e) {
+			holding.Store(true)
+			close(in)
+			<-held
+		}
+		return nil
+	})
+	return in, release
+}
+
+func waitEntered(t *testing.T, entered <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no ticket reached its root temp file")
+	}
+}
+
+// T-K2: between capture and adoption, every consumer of the root pins keeps
+// what the ticket names and the published root does not: an extent and its
+// replay (reclaim, punch), the index checkpoint (old-index removal) and the
+// snapshot blob (retirement; T-K8 runs it through a retiring Group), and all
+// of them in the artifact inventory (orphan sweep, quota). A power cut after
+// adoption opens on another boot.
+func TestInflightTicketPinsEveryConsumer(t *testing.T) {
+	setCertifyVars(t, 0, 0, time.Hour)
+	dir := t.TempDir()
+	rec, hooks := newSyncRecorder(dir)
+	p := newPinnedSurvivors(t, dir, hooks, 11)
+	g := p.groups[0]
+	p.publishSurvivor(g, false) // the power cut must read it back
+	roots := p.storage.processRoots
+	var extent uint64
+	var replayed []uint64
+	var index, blob string
+	entered, release := holdTicket(t, rec, roots, func(ticket heldRoot) bool {
+		published := func(id uint64) bool {
+			return slices.ContainsFunc(roots.physicalManifest.extents, func(e journalSegmentExtent) bool { return e.id == id })
+		}
+		var newExtent bool
+		for _, e := range ticket.manifest.extents {
+			if !published(e.id) {
+				extent, newExtent = e.id, true
+			}
+		}
+		replayed = ticket.replay
+		index, blob = "", ""
+		if ticket.manifest.checkpoint.name != roots.physicalManifest.checkpoint.name {
+			index = ticket.manifest.checkpoint.name
+		}
+		for name := range ticket.root.SnapshotGroups {
+			if _, found := roots.physical.SnapshotGroups[name]; !found {
+				blob = name
+			}
+		}
+		return newExtent && index != "" && blob != ""
+	})
+	for done := false; !done; {
+		require.Less(t, g.round, 96, "rolling must capture a ticket naming new files")
+		p.roll(g)
+		p.demand()
+		select {
+		case <-entered:
+			done = true
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	t.Run("reclaim and punch", func(t *testing.T) {
+		require.True(t, roots.pinsExtent(extent), "an extent only the ticket names")
+		for _, id := range replayed {
+			require.True(t, roots.pinsReplay(id), "an extent the ticket replays whole")
+		}
+	})
+	t.Run("old-index removal and snapshot retirement", func(t *testing.T) {
+		require.True(t, roots.pinsName(index), "an index checkpoint only the ticket names")
+		require.True(t, roots.pinsName(blob), "a snapshot only the ticket names")
+	})
+	t.Run("orphan sweep and quota inventory", func(t *testing.T) {
+		artifacts := map[string]int64{filepath.Base(p.storage.path(extent)): 1, index: 1, blob: 1}
+		roots.preserveArtifacts(artifacts)
+		require.NotContains(t, artifacts, filepath.Base(p.storage.path(extent)), "the ticket's extent is not an orphan")
+		require.NotContains(t, artifacts, index, "the ticket's index checkpoint is not an orphan")
+	})
+	release()
+	require.Eventually(t, func() bool { return slices.Contains(p.readRoot().Snapshots, blob) }, 10*time.Second, time.Millisecond,
+		"the ticket is adopted")
+	p.requireHostReset(rec.disk.powerCut(t), true)
+}
+
+// T-K3: a strict fence that arrives with a ticket in flight waits for the
+// helper, adopts the ticket, then roots; the published End never decreases.
+func TestStrictFenceWaitsForTheTicket(t *testing.T) {
+	setCertifyVars(t, 0, 0, time.Hour)
+	dir := t.TempDir()
+	rec, hooks := newSyncRecorder(dir)
+	p := newPinnedSurvivors(t, dir, hooks, 11)
+	g := p.groups[0]
+	before := p.readRoot()
+	entered, release := holdTicket(t, rec, p.storage.processRoots, func(heldRoot) bool { return true })
+	p.churn(g)
+	p.demand()
+	waitEntered(t, entered)
+	p.churn(g) // the fence's root is past the ticket's
+	fenced := make(chan processRecoveryRoot, 1)
+	go func() { fenced <- p.certify() }()
+	select {
+	case <-fenced:
+		t.Fatal("a strict fence published with a ticket in flight")
+	case <-time.After(300 * time.Millisecond):
+	}
+	require.Equal(t, before, p.readRoot(), "nothing is published while the helper is held")
+	release()
+	strict := <-fenced
+	require.Equal(t, p.storage.completedEndForTest(), strict.End, "the fence roots its own cut")
+	p.churn(g)
+	p.demand() // the next pass may collect anything left over
+	p.churn(g)
+	require.GreaterOrEqual(t, p.readRoot().End, strict.End, "no root after the fence is older than it")
+}
+
+// T-K5: a tail left past the adopted ticket, with no new frame, is certified
+// within the idle bound counted from the capture, not from the adoption.
+func TestTailAfterAdoptionIsCertifiedWithinTheBound(t *testing.T) {
+	const idle = 600 * time.Millisecond
+	setCertifyVars(t, 0, 0, idle)
+	dir := t.TempDir()
+	rec, hooks := newSyncRecorder(dir)
+	p := newPinnedSurvivors(t, dir, hooks, 11)
+	g := p.groups[0]
+	entered, release := holdTicket(t, rec, p.storage.processRoots, func(heldRoot) bool { return true })
+	p.churn(g)
+	p.demand()
+	waitEntered(t, entered)
+	p.churn(g) // the tail past the ticket
+	end := p.storage.completedEndForTest()
+	frames := p.node.writer.stats.frames.Load()
+	time.Sleep(idle + idle/2) // the tail is older than the bound when the ticket is adopted
+	released := time.Now()
+	release()
+	require.Eventually(t, func() bool { return p.readRoot().End >= end }, 5*time.Second, time.Millisecond, "the tail is certified")
+	require.Less(t, time.Since(released), idle/2, "the bound runs from the capture")
+	require.Equal(t, frames, p.node.writer.stats.frames.Load(), "no new frame")
+}
+
+// heldPressureRoot checkpoints a blob on a process pin env that roots only
+// under pressure, and holds pressure's root ticket for it at its temp file's
+// sync. It wakes the writer until the ticket is held.
+func heldPressureRoot(t *testing.T) (env *pinEnv, first journalSnapshotRef, release func()) {
+	noRootSchedule(t)
+	dir := t.TempDir()
+	rec, hooks := newSyncRecorder(dir)
+	hooks.processRoots, hooks.processBootID = true, "kernel-A"
+	env = newPinEnvAt(t, dir, hooks)
+	first = env.checkpoint(3, pinTestRefsFor(t, env.node, env.firstSpan(), 100))
+	entered, release := holdTicket(t, rec, env.node.pinStore().processRoots, func(ticket heldRoot) bool {
+		_, named := ticket.root.SnapshotGroups[first.name]
+		return named
+	})
+	for deadline := time.After(10 * time.Second); ; {
+		select {
+		case <-entered:
+			return env, first, release
+		case <-deadline:
+			t.Fatal("no pressure ticket reached its root temp file")
+		case <-time.After(5 * time.Millisecond):
+			sealOutput(env).checkpointReady() // an idle writer runs no pressure pass
+		}
+	}
+}
+
+// retireBlob checkpoints a replacement for the env's blob: the Group retires
+// the old one, which only a root reaps.
+func (e *pinEnv) retireBlob() journalSnapshotRef {
+	store := e.node.pinStore()
+	extents := e.extents()
+	return e.checkpoint(0, pinTestRefsFor(e.t, e.node, journalRetirementRange{
+		start: extents[len(extents)-1].base, end: store.completedEndForTest(),
+	}, 100))
+}
+
+// reapedWithin requires the retired blob first unpinned and unlinked within
+// bound of since, and the replacement pinned.
+func (e *pinEnv) reapedWithin(first, second journalSnapshotRef, since time.Time, bound time.Duration, message string) {
+	t, store := e.t, e.node.pinStore()
+	require.Eventually(t, func() bool {
+		store.mu.RLock()
+		defer store.mu.RUnlock()
+		_, held := store.pins[journalPinOwner{group: e.groupID, name: first.name}]
+		return !held
+	}, 10*time.Second, time.Millisecond, "the pressure root reaps the retired blob")
+	require.Less(t, time.Since(since), bound, message)
+	require.NoFileExists(t, filepath.Join(e.dir, first.name))
+	require.Contains(t, pinsSnapshot(store), journalPinOwner{group: e.groupID, name: second.name})
+}
+
+// T-K7: pressure raised while a ticket is in flight gets its own root within
+// one round of the adoption, unspaced.
+func TestPressureWithATicketInFlightIsUnspaced(t *testing.T) {
+	setPressureVars(t, 0, 0, maxJournalSegmentCount/2)
+	env, first, release := heldPressureRoot(t)
+	second := env.retireBlob() // pressure again, in flight
+	released := time.Now()
+	release()
+	env.reapedWithin(first, second, released, 2*time.Second, "pressure is never spaced")
+}
+
+// T-K9: pressure raised after a ticket's capture is still owed a root when the
+// ticket is adopted, with no further pressure pass. Seal checks are spaced by
+// seal, so the hold sees exactly one raise after the capture and the next
+// raise comes at least 0.7 seal after the release.
+func TestPressureAfterTheCaptureIsAnsweredOnAdoption(t *testing.T) {
+	const seal = 2 * time.Second
+	setPressureVars(t, 0, seal, maxJournalSegmentCount/2)
+	env, first, release := heldPressureRoot(t)
+	second := env.retireBlob()
+	time.Sleep(seal + seal*3/10)
+	waitPasses(t, sealOutput(env), 1) // one seal check after the capture raised pressure
+	released := time.Now()
+	release()
+	env.reapedWithin(first, second, released, seal/4, "pressure raised after the capture roots on adoption")
 }
 
 // -race stress: the presync helper against punch, reclaim and rotation, with a

@@ -38,7 +38,10 @@ type journalProcessRoots struct {
 	// physicalReplay holds the ids of the physical root's replay extents (index
 	// owners and the suffix); its other extents only hold pinned bodies. Nil
 	// means every extent is a replay extent: the state after an open.
-	physicalReplay       map[uint64]struct{}
+	physicalReplay map[uint64]struct{}
+	// inflight is the captured, unpublished root (C2b), nil for none. It pins
+	// what it names exactly as the physical root does until adoption.
+	inflight             *journalRootTicket
 	pendingSnapshots     map[uint64][]string
 	pendingSnapshotCount atomic.Int64
 	retiredSnapshots     map[string]uint64
@@ -100,24 +103,37 @@ func readProcessRecoveryRoot(path string) (processRecoveryRoot, error) {
 	return root, nil
 }
 
-func (r *journalProcessRoots) writeRoot(name string, root processRecoveryRoot, physical bool) error {
+func encodeProcessRoot(root processRecoveryRoot) ([]byte, error) {
 	root.Version = processRecoveryRootVersion
 	data, err := root.MarshalMsg(make([]byte, 0, root.Msgsize()+4))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	data = binary.BigEndian.AppendUint32(data, crc32.Checksum(data, journalChecksum))
 	if len(data) > processRootLimit {
-		return errJournalTooLarge
+		return nil, errJournalTooLarge
 	}
-	return r.writeBytes(name, data, physical)
+	return data, nil
 }
-func (r *journalProcessRoots) writeBytes(name string, data []byte, physical bool) error {
-	file, err := os.CreateTemp(r.dir, processRootTempPrefix)
+func (r *journalProcessRoots) writeRoot(name string, root processRecoveryRoot, physical bool) error {
+	data, err := encodeProcessRoot(root)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(file.Name())
+	temp, err := r.writeTemp(data, physical)
+	if err != nil {
+		return err
+	}
+	return r.installTemp(temp, name, physical)
+}
+
+// writeTemp writes data to a fresh root temp file, synced when physical. The
+// unique temp name lets a ticket's helper write beside publishLive.
+func (r *journalProcessRoots) writeTemp(data []byte, physical bool) (string, error) {
+	file, err := os.CreateTemp(r.dir, processRootTempPrefix)
+	if err != nil {
+		return "", err
+	}
 	n, err := file.Write(data)
 	if err == nil && n != len(data) {
 		err = io.ErrShortWrite
@@ -125,12 +141,16 @@ func (r *journalProcessRoots) writeBytes(name string, data []byte, physical bool
 	if err == nil && physical {
 		err = r.strict.syncFile(file)
 	}
-	err = errors.Join(err, file.Close())
-	if err != nil {
-		return err
+	if err = errors.Join(err, file.Close()); err != nil {
+		return "", errors.Join(err, os.Remove(file.Name()))
 	}
-	if err = os.Rename(file.Name(), filepath.Join(r.dir, name)); err != nil {
-		return err
+	return file.Name(), nil
+}
+
+// installTemp renames a temp file written by writeTemp into place.
+func (r *journalProcessRoots) installTemp(temp, name string, physical bool) error {
+	if err := os.Rename(temp, filepath.Join(r.dir, name)); err != nil {
+		return errors.Join(err, os.Remove(temp))
 	}
 	if physical {
 		return r.strict.syncDir(r.dir)
@@ -200,7 +220,11 @@ func prepareProcessRoots(dir string, create bool, hooks journalSegmentHooks) (*j
 		} else {
 			r.recoverEnd = physical.End
 		}
-		if err = r.writeBytes(journalSegmentManifestName, selected.Manifest, false); err != nil {
+		temp, err := r.writeTemp(selected.Manifest, false)
+		if err == nil {
+			err = r.installTemp(temp, journalSegmentManifestName, false)
+		}
+		if err != nil {
 			return nil, hooks, err
 		}
 
@@ -234,19 +258,29 @@ func prepareProcessRoots(dir string, create bool, hooks journalSegmentHooks) (*j
 	return r, working, nil
 }
 
+// Every pin below holds for the physical root and for a ticket in flight.
 func (r *journalProcessRoots) pinsExtent(id uint64) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	_, found := slices.BinarySearchFunc(r.physicalManifest.extents, id, func(e journalSegmentExtent, id uint64) int { return cmp.Compare(e.id, id) })
-	return found
+	names := func(m journalSegmentManifest) bool {
+		_, found := slices.BinarySearchFunc(m.extents, id, func(e journalSegmentExtent, id uint64) int { return cmp.Compare(e.id, id) })
+		return found
+	}
+	return names(r.physicalManifest) || r.inflight != nil && names(r.inflight.manifest)
 }
 
-// pinsReplay reports whether recovery at the physical root reads the extent
-// whole. Punch may take holes in the root's other extents outside held spans.
+// pinsReplay reports whether recovery at the physical root or the ticket reads
+// the extent whole. Punch may take holes in their other extents outside held
+// spans.
 func (r *journalProcessRoots) pinsReplay(id uint64) bool {
 	r.mu.RLock()
-	replay := r.physicalReplay
+	replay, ticket := r.physicalReplay, r.inflight
 	r.mu.RUnlock()
+	if ticket != nil {
+		if _, found := ticket.replay[id]; found {
+			return true
+		}
+	}
 	if replay == nil {
 		return r.pinsExtent(id)
 	}
@@ -256,16 +290,29 @@ func (r *journalProcessRoots) pinsReplay(id uint64) bool {
 func (r *journalProcessRoots) pinsName(name string) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	_, pinsSnapshot := r.physical.SnapshotGroups[name]
-	return name == r.physicalManifest.checkpoint.name || pinsSnapshot
+	return r.pinsSnapshotLocked(name) || name == r.physicalManifest.checkpoint.name ||
+		r.inflight != nil && name == r.inflight.manifest.checkpoint.name
+}
+func (r *journalProcessRoots) pinsSnapshotLocked(name string) bool {
+	_, pinned := r.physical.SnapshotGroups[name]
+	if r.inflight != nil && !pinned {
+		_, pinned = r.inflight.root.SnapshotGroups[name]
+	}
+	return pinned
 }
 func (r *journalProcessRoots) preserveArtifacts(artifacts map[string]int64) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	for _, e := range r.physicalManifest.extents {
-		delete(artifacts, fmt.Sprintf("extent-%016x.raft-journal", e.id))
+	manifests := []journalSegmentManifest{r.physicalManifest}
+	if r.inflight != nil {
+		manifests = append(manifests, r.inflight.manifest)
 	}
-	delete(artifacts, r.physicalManifest.checkpoint.name)
+	for _, m := range manifests {
+		for _, e := range m.extents {
+			delete(artifacts, fmt.Sprintf("extent-%016x.raft-journal", e.id))
+		}
+		delete(artifacts, m.checkpoint.name)
+	}
 }
 
 // selectPhysicalClosure captures a root at the writer's cut. The closure is
@@ -336,53 +383,48 @@ func (r *journalProcessRoots) verifyClosureMemo(w *journalSegmentOutput) {
 }
 
 func (r *journalProcessRoots) syncClosure(w *journalSegmentOutput, manifest journalSegmentManifest, snapshots []string) error {
-	// The writer owns both manifests. The previous physical root pins its
-	// immutable files until publication succeeds, so their fences carry over.
-	// Its active extent can have gained bytes before being sealed.
-	previous := r.physicalManifest.extents
-	active := manifest.extents[len(manifest.extents)-1]
-	needDirectoryFence := len(previous) == 0 || previous[len(previous)-1] != active
-	for _, extent := range manifest.extents[:len(manifest.extents)-1] {
-		for len(previous) > 0 && previous[0].id < extent.id {
-			previous = previous[1:]
-		}
-		if len(previous) > 0 && previous[0] == extent {
-			continue
-		}
-		// A presynced extent was synced sealed, in this exact state. It is
-		// still new to the root, so the directory fence stays.
-		if !r.presyncedExtent(extent) {
-			if err := r.syncClosureFile(w.store.path(extent.id)); err != nil {
-				return err
-			}
-		}
-		needDirectoryFence = true
-	}
-	if ckpt := manifest.checkpoint; ckpt.name != "" && ckpt != r.physicalManifest.checkpoint {
-		if !r.presyncedName(ckpt.name) {
-			if err := r.syncClosureFile(filepath.Join(r.dir, ckpt.name)); err != nil {
-				return err
-			}
-		}
-		needDirectoryFence = true
-	}
-	for _, name := range snapshots {
-		if _, certified := r.physical.SnapshotGroups[name]; !certified {
-			if !r.presyncedName(name) {
-				if err := r.syncClosureFile(filepath.Join(r.dir, name)); err != nil {
-					return err
-				}
-			}
-			needDirectoryFence = true
+	files, directory := r.closureFiles(w.store, manifest, snapshots)
+	for _, path := range files {
+		if err := r.syncClosureFile(path); err != nil {
+			return err
 		}
 	}
 	if err := r.strict.syncFile(w.file); err != nil {
 		return err
 	}
-	if needDirectoryFence {
+	if directory {
 		return r.strict.syncDir(r.dir)
 	}
 	return nil
+}
+
+// closureFiles lists the closure files the published root has not synced, the
+// active extent aside, and whether the directory needs a fence. The writer owns
+// both manifests. The previous physical root pins its immutable files until
+// publication succeeds, so their fences carry over. Its active extent can
+// have gained bytes before being sealed.
+func (r *journalProcessRoots) closureFiles(s *journalSegmentStorage, manifest journalSegmentManifest, snapshots []string) ([]string, bool) {
+	var files []string
+	previous := r.physicalManifest.extents
+	active := manifest.extents[len(manifest.extents)-1]
+	directory := len(previous) == 0 || previous[len(previous)-1] != active
+	for _, extent := range manifest.extents[:len(manifest.extents)-1] {
+		for len(previous) > 0 && previous[0].id < extent.id {
+			previous = previous[1:]
+		}
+		if len(previous) == 0 || previous[0] != extent {
+			files = append(files, s.path(extent.id))
+		}
+	}
+	if ckpt := manifest.checkpoint; ckpt.name != "" && ckpt != r.physicalManifest.checkpoint {
+		files = append(files, filepath.Join(r.dir, ckpt.name))
+	}
+	for _, name := range snapshots {
+		if _, certified := r.physical.SnapshotGroups[name]; !certified {
+			files = append(files, filepath.Join(r.dir, name))
+		}
+	}
+	return files, directory || len(files) != 0
 }
 
 func (r *journalProcessRoots) syncClosureFile(path string) error {
@@ -403,14 +445,13 @@ func (r *journalProcessRoots) certifyWouldRelease(s *journalSegmentStorage) bool
 }
 
 // certify publishes a physical root on the writer: capture, sync check and
-// publication in one step. A phase 1 still in flight is waited for first, so
-// its error fails the journal before any root could hide it.
+// publication in one step. A ticket in flight is adopted first, so its error
+// fails the journal before any root could hide it and roots stay monotone.
 func (r *journalProcessRoots) certify(w *journalSegmentOutput) error {
-	start := time.Now()
-	if err := r.collectPresync(true); err != nil {
+	if _, err := r.collectPresync(w, true); err != nil {
 		return err
 	}
-	s := w.store
+	start := time.Now()
 	manifest, root, replay, err := r.selectPhysicalClosure(w)
 	if err != nil {
 		return err
@@ -427,6 +468,15 @@ func (r *journalProcessRoots) certify(w *journalSegmentOutput) error {
 	if err = r.writeRoot(processPhysicalRoot, root, true); err != nil {
 		return err
 	}
+	return r.published(w, manifest, root, replay, start, r.schedule.pressure, start)
+}
+
+// published runs the steps after a physical root's rename: it swaps the pins
+// from the previous root (and the ticket, if this is its root) to root, frees
+// what only the previous root held, and advances durableEnd to root.End. Bytes
+// past root.End stay dirty; captured is when root's cut was taken.
+func (r *journalProcessRoots) published(w *journalSegmentOutput, manifest journalSegmentManifest, root processRecoveryRoot, replay map[uint64]struct{}, captured time.Time, pressure uint64, start time.Time) error {
+	s := w.store
 	r.mu.Lock()
 	previous, previousManifest := r.physical, r.physicalManifest
 	for _, name := range previous.Snapshots {
@@ -448,6 +498,7 @@ func (r *journalProcessRoots) certify(w *journalSegmentOutput) error {
 	r.physical = root
 	r.physicalManifest = manifest
 	r.physicalReplay = replay
+	r.inflight = nil
 	r.mu.Unlock()
 	r.reapRetiredSnapshots()
 	if previousManifest.checkpoint.name != "" && previousManifest.checkpoint.name != manifest.checkpoint.name && previousManifest.checkpoint.name != s.manifest.checkpoint.name {
@@ -465,15 +516,20 @@ func (r *journalProcessRoots) certify(w *journalSegmentOutput) error {
 		s.quota.release(info.Size())
 	}
 	if manifest.checkpoint.valid() {
-		if err = w.reclaimSealedFiles(); err != nil {
+		if err := w.reclaimSealedFiles(); err != nil {
 			return err
 		}
 	}
 	s.mu.Lock()
-	s.durableEnd = s.end
+	s.durableEnd = max(s.durableEnd, root.End)
+	tail := s.end > root.End
 	s.mu.Unlock()
-	w.dirty = false
-	r.schedule.rootPublished(time.Now())
+	if tail {
+		r.schedule.rootPublished(time.Now(), captured, pressure)
+	} else {
+		w.dirty = false
+		r.schedule.rootPublished(time.Now(), time.Time{}, pressure)
+	}
 	if r.stats != nil {
 		r.stats.certifies.Add(1)
 		r.stats.certifyNanos.Add(uint64(time.Since(start)))
@@ -644,7 +700,7 @@ func (s *journalGroupStore) sweepProcessSnapshots() {
 func (r *journalProcessRoots) deferRetiredSnapshot(group uint64, name string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, pinned := r.physical.SnapshotGroups[name]; !pinned {
+	if !r.pinsSnapshotLocked(name) {
 		// Certification may have inferred this retirement just before the
 		// owning Group arrived at its publication proof. Cancel that retry now.
 		queued := r.pendingSnapshots[group]
@@ -678,7 +734,7 @@ func (r *journalProcessRoots) reapRetiredSnapshots() {
 	r.mu.Lock()
 	groups := make(map[string]uint64)
 	for name, group := range r.retiredSnapshots {
-		if _, pinned := r.physical.SnapshotGroups[name]; !pinned {
+		if !r.pinsSnapshotLocked(name) {
 			groups[name] = group
 			delete(r.retiredSnapshots, name)
 		}

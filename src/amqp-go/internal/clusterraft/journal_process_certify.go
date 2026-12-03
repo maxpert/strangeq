@@ -1,9 +1,6 @@
 package clusterraft
 
 import (
-	"errors"
-	"os"
-	"path/filepath"
 	"sync/atomic"
 	"time"
 )
@@ -20,12 +17,12 @@ import (
 //
 // Strict fences, the quota emergency and close certify inline, unspaced.
 //
-// A due root is certified in two phases. A helper goroutine first syncs the
-// files the root's closure would sync and flushes the active extent (phase 1).
-// The writer then runs certify unchanged (phase 2): it captures the closure
-// again, skips every file the helper synced in the state the capture names, and
-// syncs, writes and publishes the root, so capture, sync check and publication
-// stay one step on the writer.
+// A due root is a ticket (C2b): the writer captures the closure at its cut and
+// pins everything the capture names (in-flight pins) in the same step. A
+// helper goroutine syncs the capture's new files and its active extent, fences
+// the directory and writes and syncs the root's temp file. The writer then
+// adopts the ticket: it renames the root into place and runs the publication
+// steps, with no data sync, so appends never wait on one.
 var (
 	processRootSpacing            = time.Second
 	processRootSpacingBytes int64 = 64 << 20
@@ -38,39 +35,36 @@ type journalRootSchedule struct {
 	demand    atomic.Int64 // the highest end a process checkpoint asked a root for
 	lastRoot  time.Time    // the last publication
 	tailSince time.Time    // the first step that saw bytes past the root; zero for none
-	release   bool         // pressure asked for a root that frees space
-	pinsReady bool         // snapshot pins are loaded, so a closure can be captured
+	// pressure counts the pressure asks for a root that frees space; answered
+	// is the latest ask a published root was captured after.
+	pressure, answered uint64
+	pinsReady          bool // snapshot pins are loaded, so a closure can be captured
 
 	wake   *time.Timer
 	wakeAt time.Time
 
-	presync   chan journalPresyncResult // phase 1 in flight; nil for none
-	ready     bool                      // phase 1 finished since the last root
-	presynced journalPresynced
+	presync chan journalPresyncResult // a ticket's helper in flight; nil for none
 }
 
-// journalPresyncFile is one file of a root's closure. An extent is sealed, so
-// it holds its bytes for good; a blob or index is named and never changes.
-type journalPresyncFile struct {
-	path   string
-	extent journalSegmentExtent // the sealed extent; zero for a named file
-	name   string               // the blob or index name; empty for an extent
+// journalRootTicket is a captured root waiting for adoption. While it is in
+// flight it pins what it names, as the published root does.
+type journalRootTicket struct {
+	manifest journalSegmentManifest
+	root     processRecoveryRoot
+	replay   map[uint64]struct{}
+	captured time.Time
+	pressure uint64 // the schedule's pressure at the capture
 }
 
 type journalPresyncJob struct {
-	files  []journalPresyncFile
-	active string // the active extent, flushed last and never reported
-}
-
-// journalPresynced is what phase 1 synced: sealed extents in the exact state
-// it synced them, and named files.
-type journalPresynced struct {
-	extents map[uint64]journalSegmentExtent
-	names   map[string]struct{}
+	files     []string // closure files no published root has synced
+	active    string   // the capture's active extent, flushed after them
+	directory bool     // a closure file is new to the root
+	root      []byte   // the encoded root, written to a synced temp file last
 }
 
 type journalPresyncResult struct {
-	done journalPresynced
+	temp string // the synced root temp file
 	err  error
 }
 
@@ -84,8 +78,8 @@ func (w *journalWriter) demandCertify(end int64) {
 }
 
 // scheduleRoot runs on the writer after every batch and maintenance pass of a
-// process-rooted journal: it collects a finished phase 1, starts one when a
-// root is due, or certifies once phase 1 has finished.
+// process-rooted journal: it adopts a ticket whose helper finished and starts
+// one when a root is due.
 func (w *journalWriter) scheduleRoot(out *journalSegmentOutput) error {
 	r := out.store.processRoots
 	if r == nil || !r.process.Load() {
@@ -100,8 +94,13 @@ func (w *journalWriter) scheduleRoot(out *journalSegmentOutput) error {
 			return nil
 		}
 	}
-	if err := r.collectPresync(false); err != nil {
+	start := time.Now()
+	if adopted, err := r.collectPresync(out, false); err != nil {
 		return err
+	} else if adopted {
+		w.stats.syncNanos.Add(uint64(time.Since(start)))
+		w.stats.syncs.Add(1)
+		w.dirty = w.dirty && out.dirty
 	}
 	now := time.Now()
 	written := s.end - r.physical.End
@@ -114,29 +113,17 @@ func (w *journalWriter) scheduleRoot(out *journalSegmentOutput) error {
 		// fire first and find the tail not yet due.
 		c.wakeBy(c.tailSince.Add(processRootIdleBound), out.checkpointReady)
 	}
-	if !r.rootDue(out, now) || c.presync != nil {
-		return nil // phase 1's end wakes the writer
+	if c.presync != nil || !r.rootDue(out, now) {
+		return nil // the helper's end wakes the writer
 	}
-	if !c.ready {
-		return r.startPresync(out)
-	}
-	start := time.Now()
-	err := r.certify(out)
-	w.stats.syncNanos.Add(uint64(time.Since(start)))
-	if err != nil {
-		return err
-	}
-	w.dirty = false
-	w.stats.syncs.Add(1)
-	w.stats.uncertifiedBytes.Store(0)
-	return nil
+	return r.startPresync(out)
 }
 
 // rootDue applies the schedule. Pressure is unspaced; process demand waits
 // for both the spacing time and bytes; an old tail needs no demand.
 func (r *journalProcessRoots) rootDue(out *journalSegmentOutput, now time.Time) bool {
 	c := &r.schedule
-	if c.release {
+	if c.pressure > c.answered {
 		return true
 	}
 	written := out.store.end - r.physical.End
@@ -171,85 +158,66 @@ func (c *journalRootSchedule) wakeBy(at time.Time, wake func()) {
 	c.wakeAt = at
 }
 
-// startPresync captures the closure as certify would and hands phase 1 the
-// files certify would sync that no earlier root or phase 1 has synced.
+// startPresync captures a root at the writer's cut as a ticket, pins it, and
+// hands the helper the files certify would sync. The pins are set in this
+// writer step, before the next batch or maintenance pass can retire, reclaim
+// or punch anything the capture names.
 func (r *journalProcessRoots) startPresync(out *journalSegmentOutput) error {
-	manifest, root, _, err := r.selectPhysicalClosure(out)
+	manifest, root, replay, err := r.selectPhysicalClosure(out)
 	if err != nil {
 		return err
 	}
-	c := &r.schedule
-	last := len(manifest.extents) - 1
-	job := journalPresyncJob{active: out.store.path(manifest.extents[last].id)}
-	previous := r.physicalManifest.extents
-	for _, extent := range manifest.extents[:last] {
-		for len(previous) > 0 && previous[0].id < extent.id {
-			previous = previous[1:]
-		}
-		if (len(previous) > 0 && previous[0] == extent) || c.presynced.extents[extent.id] == extent {
-			continue
-		}
-		job.files = append(job.files, journalPresyncFile{path: out.store.path(extent.id), extent: extent})
+	if root.Manifest, err = manifest.encode(); err != nil {
+		return err
 	}
-	named := func(name string) {
-		if _, done := c.presynced.names[name]; !done {
-			job.files = append(job.files, journalPresyncFile{path: filepath.Join(r.dir, name), name: name})
-		}
+	data, err := encodeProcessRoot(root)
+	if err != nil {
+		return err
 	}
-	if ckpt := manifest.checkpoint; ckpt.name != "" && ckpt != r.physicalManifest.checkpoint {
-		named(ckpt.name)
-	}
-	for _, name := range root.Snapshots {
-		if _, certified := r.physical.SnapshotGroups[name]; !certified {
-			named(name)
-		}
-	}
+	files, directory := r.closureFiles(out.store, manifest, root.Snapshots)
+	job := journalPresyncJob{files: files, active: out.store.path(manifest.extents[len(manifest.extents)-1].id), directory: directory, root: data}
+	r.mu.Lock()
+	r.inflight = &journalRootTicket{manifest: manifest, root: root, replay: replay, captured: time.Now(), pressure: r.schedule.pressure}
+	r.mu.Unlock()
 	result := make(chan journalPresyncResult, 1)
-	c.presync = result
+	r.schedule.presync = result
 	stats, wake := r.stats, out.checkpointReady
 	go func() {
 		start := time.Now()
-		done, err := r.presync(job)
+		temp, err := r.presync(job)
 		if stats != nil {
 			stats.presyncNanos.Add(uint64(time.Since(start)))
 		}
-		result <- journalPresyncResult{done: done, err: err}
+		result <- journalPresyncResult{temp: temp, err: err}
 		wake()
 	}()
 	return nil
 }
 
-// presync is phase 1. A file reclaimed since the capture is skipped: a later
-// capture no longer names it, and phase 2 syncs whatever it names that phase 1
-// did not report. Any other error fails the journal, since a later fsync of
+// presync is the ticket's helper. The in-flight pins keep every file it names,
+// so any error, a missing file included, fails the journal: a later fsync of
 // the file may report success for pages the failed one lost.
-func (r *journalProcessRoots) presync(job journalPresyncJob) (journalPresynced, error) {
-	done := journalPresynced{extents: make(map[uint64]journalSegmentExtent), names: make(map[string]struct{})}
-	for _, file := range job.files {
-		if err := r.syncClosureFile(file.path); errors.Is(err, os.ErrNotExist) {
-			continue
-		} else if err != nil {
-			return done, err
-		}
-		if file.name != "" {
-			done.names[file.name] = struct{}{}
-		} else {
-			done.extents[file.extent.id] = file.extent
+func (r *journalProcessRoots) presync(job journalPresyncJob) (string, error) {
+	for _, path := range append(job.files, job.active) {
+		if err := r.syncClosureFile(path); err != nil {
+			return "", err
 		}
 	}
-	if job.active != "" {
-		if err := r.syncClosureFile(job.active); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return done, err
+	if job.directory {
+		if err := r.strict.syncDir(r.dir); err != nil {
+			return "", err
 		}
 	}
-	return done, nil
+	return r.writeTemp(job.root, true)
 }
 
-// collectPresync takes phase 1's result, waiting for it when wait is set.
-func (r *journalProcessRoots) collectPresync(wait bool) error {
+// collectPresync adopts the ticket once its helper has finished, waiting for
+// it when wait is set. Adoption syncs no data: the helper synced everything
+// the ticket names.
+func (r *journalProcessRoots) collectPresync(w *journalSegmentOutput, wait bool) (bool, error) {
 	c := &r.schedule
 	if c.presync == nil {
-		return nil
+		return false, nil
 	}
 	var result journalPresyncResult
 	if wait {
@@ -258,42 +226,26 @@ func (r *journalProcessRoots) collectPresync(wait bool) error {
 		select {
 		case result = <-c.presync:
 		default:
-			return nil
+			return false, nil
 		}
 	}
 	c.presync = nil
 	if result.err != nil {
-		return result.err
+		return false, result.err
 	}
-	if c.presynced.extents == nil {
-		c.presynced = result.done
-	} else {
-		for id, extent := range result.done.extents {
-			c.presynced.extents[id] = extent
-		}
-		for name := range result.done.names {
-			c.presynced.names[name] = struct{}{}
-		}
+	start := time.Now()
+	if err := r.installTemp(result.temp, processPhysicalRoot, true); err != nil {
+		return false, err
 	}
-	c.ready = true
-	return nil
+	ticket := r.inflight
+	return true, r.published(w, ticket.manifest, ticket.root, ticket.replay, ticket.captured, ticket.pressure, start)
 }
 
-// presyncedExtent reports whether phase 1 synced extent in this exact state.
-func (r *journalProcessRoots) presyncedExtent(extent journalSegmentExtent) bool {
-	synced, ok := r.schedule.presynced.extents[extent.id]
-	return ok && synced == extent
-}
-
-func (r *journalProcessRoots) presyncedName(name string) bool {
-	_, ok := r.schedule.presynced.names[name]
-	return ok
-}
-
-// rootPublished resets the schedule after any root.
-func (c *journalRootSchedule) rootPublished(now time.Time) {
-	c.lastRoot, c.tailSince, c.release, c.ready = now, time.Time{}, false, false
-	c.presynced = journalPresynced{}
+// rootPublished resets the schedule after any root. tailSince is the first
+// moment bytes past the root existed, zero for none; pressure is the schedule's
+// at the root's capture, so pressure raised after it still asks for a root.
+func (c *journalRootSchedule) rootPublished(now, tailSince time.Time, pressure uint64) {
+	c.lastRoot, c.tailSince, c.answered = now, tailSince, max(c.answered, pressure)
 }
 
 // stopWake stops the schedule's timer when the writer exits.

@@ -215,7 +215,12 @@ func openPinGroup(t *testing.T, node *journalGroupNode, id uint64, process bool)
 
 func newPinEnv(t *testing.T, hooks journalSegmentHooks) *pinEnv {
 	t.Helper()
-	dir := t.TempDir()
+	return newPinEnvAt(t, t.TempDir(), hooks)
+}
+
+// newPinEnvAt is newPinEnv in dir, for hooks that record dir's files.
+func newPinEnvAt(t *testing.T, dir string, hooks journalSegmentHooks) *pinEnv {
+	t.Helper()
 	node := openPinNode(t, dir, true, hooks)
 	t.Cleanup(func() { _ = node.close() })
 	env := &pinEnv{t: t, dir: dir, node: node, groupID: 11, process: hooks.processRoots}
