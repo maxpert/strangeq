@@ -295,7 +295,7 @@ type retentionConsumer struct {
 	pace        atomic.Int64 // ns slept after each delivery
 }
 
-func (c *retentionConsumer) start(t *testing.T, ch *amqp.Channel, queue, source, dlx string, size, prefetch int) {
+func (c *retentionConsumer) start(t testing.TB, ch *amqp.Channel, queue, source, dlx string, size, prefetch int) {
 	t.Helper()
 	require.NoError(t, ch.Qos(prefetch, 0, false))
 	deliveries, err := ch.Consume(queue, "", false, false, false, false, nil)

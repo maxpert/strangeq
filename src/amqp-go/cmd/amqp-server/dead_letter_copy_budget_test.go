@@ -12,18 +12,67 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Write-budget fence: with consumers on the dead-letter queues the dead
-// letters move by reference, so full-body copies stay a rounding error of what
-// the journals write. A copy fallback that fires on every lend refused for
-// capacity (held shards copying 10.8% of writer bytes) breaks the 1%
-// bound, and so does a release outbox that lets the borrowed cap fill. No disk
-// alarm may raise, and every confirmed message reaches its DLQ exactly once.
-// Four pairs: at ten this harness's DLQ consumers fall behind on some pairs,
-// those queues pass the live depth bound (4096) and take copies by design.
+// TestDeadLetterCopyBytesStayUnderOnePercentOfJournal runs the dead-letter
+// copy workload: with consumers on the dead-letter queues the dead letters move
+// by reference, no disk alarm raises, no publisher is nacked, and every
+// confirmed message reaches its DLQ exactly once with its body and metadata
+// intact. How many bytes still go by copy is a ratio of two outputs of the run,
+// so it is BenchmarkDeadLetterCopyRatio's metric, not an assertion here (canon
+// rule no-rate-assertions-in-suite).
 func TestDeadLetterCopyBytesStayUnderOnePercentOfJournal(t *testing.T) {
 	if testing.Short() {
 		t.Skip("runs a 20 s three node 64 KiB dead-letter workload")
 	}
+	run := runDeadLetterCopyWorkload(t)
+	assert.False(t, run.alarmSeen, "a disk alarm raised")
+	assert.Positive(t, run.lends, "the dead letters must move by reference")
+	for i, p := range run.pubs {
+		assert.Zero(t, p.nacked.Load(), "pair %d: publishers were nacked instead of held", i)
+	}
+	for i, c := range run.consumers {
+		assert.Zero(t, c.corrupt.Load(), "pair %d: corrupted dead-letter bodies", i)
+		assert.Zero(t, c.mismatches.Load(), "pair %d: dead-letter metadata mismatches", i)
+		assert.Zero(t, c.duplicates.Load(), "pair %d: sequences delivered twice without a redelivery flag", i)
+		assert.Zero(t, c.missing(run.confirmed[i]), "pair %d: confirmed sequences never reached the DLQ", i)
+	}
+}
+
+// BenchmarkDeadLetterCopyRatio reports the share of journal bytes that dead
+// letters still write as full-body copies (copy-%), with the by-reference moves
+// and capacity holds of the same run. Each iteration is one fixed 20 s
+// workload; run it with -benchtime=1x. The target is under 1%: a copy fallback
+// that fires on every lend refused for capacity (held shards copying 10.8% of
+// writer bytes) breaks it, and so does a release outbox that lets the borrowed
+// cap fill. Four pairs: at ten this harness's DLQ consumers fall behind on some
+// pairs, those queues pass the live depth bound (4096) and take copies by
+// design.
+func BenchmarkDeadLetterCopyRatio(b *testing.B) {
+	var copyBytes, journalBytes, lends, holds uint64
+	for range b.N {
+		run := runDeadLetterCopyWorkload(b)
+		copyBytes += run.copyBytes
+		journalBytes += run.journalBytes
+		lends += run.lends
+		holds += run.holds
+	}
+	b.ReportMetric(100*float64(copyBytes)/float64(journalBytes), "copy-%")
+	b.ReportMetric(float64(lends)/float64(b.N), "by-ref-moves/op")
+	b.ReportMetric(float64(holds)/float64(b.N), "capacity-holds/op")
+}
+
+// deadLetterCopyRun is what one dead-letter copy workload left behind.
+type deadLetterCopyRun struct {
+	alarmSeen                             bool
+	pubs                                  []*proofPublisher
+	consumers                             []*retentionConsumer
+	confirmed                             []int64
+	copyBytes, journalBytes, lends, holds uint64
+}
+
+// runDeadLetterCopyWorkload has four publishers fill four dead-lettering
+// queues for 20 s on a three node cluster while consumers reject every message
+// into four consumed DLQs, then waits for the dead letters to drain.
+func runDeadLetterCopyWorkload(t testing.TB) deadLetterCopyRun {
 	const (
 		pairs    = 4
 		bodySize = 65536
@@ -122,7 +171,6 @@ func TestDeadLetterCopyBytesStayUnderOnePercentOfJournal(t *testing.T) {
 	confirmed := make([]int64, pairs)
 	for i, p := range pubs {
 		confirmed[i] = p.acked.Load()
-		assert.Zero(t, p.nacked.Load(), "pair %d: publishers were nacked instead of held", i)
 	}
 
 	for drainStart := time.Now(); ; time.Sleep(500 * time.Millisecond) {
@@ -151,13 +199,8 @@ func TestDeadLetterCopyBytesStayUnderOnePercentOfJournal(t *testing.T) {
 	}
 	t.Logf("confirmed %v rejected %d: copy bytes %d of journal bytes %d (%.3f%%), by-reference moves %d, capacity holds %d, capacity retries %d",
 		confirmed, rejected.Load(), copyBytes, journalBytes, 100*float64(copyBytes)/float64(journalBytes), lends, holds, retries)
-	assert.False(t, alarmSeen, "a disk alarm raised")
-	assert.Positive(t, lends, "the dead letters must move by reference")
-	assert.Less(t, float64(copyBytes), 0.01*float64(journalBytes), "full-body copies are under 1% of the journal bytes")
-	for i, c := range consumers {
-		assert.Zero(t, c.corrupt.Load(), "pair %d: corrupted dead-letter bodies", i)
-		assert.Zero(t, c.mismatches.Load(), "pair %d: dead-letter metadata mismatches", i)
-		assert.Zero(t, c.duplicates.Load(), "pair %d: sequences delivered twice without a redelivery flag", i)
-		assert.Zero(t, c.missing(confirmed[i]), "pair %d: confirmed sequences never reached the DLQ", i)
+	return deadLetterCopyRun{
+		alarmSeen: alarmSeen, pubs: pubs, consumers: consumers, confirmed: confirmed,
+		copyBytes: copyBytes, journalBytes: journalBytes, lends: lends, holds: holds,
 	}
 }

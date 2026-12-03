@@ -117,12 +117,12 @@ type testClusterOptions struct {
 	advertise map[int]string
 }
 
-func newTestCluster(t *testing.T, brokers, originalVoters int, shards uint64) []testClusterBroker {
+func newTestCluster(t testing.TB, brokers, originalVoters int, shards uint64) []testClusterBroker {
 	t.Helper()
 	return newTestClusterWith(t, brokers, originalVoters, shards, testClusterOptions{})
 }
 
-func newTestClusterWith(t *testing.T, brokers, originalVoters int, shards uint64, opts testClusterOptions) []testClusterBroker {
+func newTestClusterWith(t testing.TB, brokers, originalVoters int, shards uint64, opts testClusterOptions) []testClusterBroker {
 	t.Helper()
 	sockets := make([]net.Listener, 2*brokers)
 	addresses := make([]string, len(sockets))
@@ -174,7 +174,7 @@ func newTestClusterWith(t *testing.T, brokers, originalVoters int, shards uint64
 	return nodes
 }
 
-func waitClusterBroker(t *testing.T, broker *testClusterBroker) {
+func waitClusterBroker(t testing.TB, broker *testClusterBroker) {
 	t.Helper()
 	require.Eventually(t, func() bool { return broker.node.Ready() == nil }, 15*time.Second, 30*time.Millisecond)
 }
@@ -185,7 +185,7 @@ type testClusterBroker struct {
 	broker *server.Server
 }
 
-func (f *testClusterBroker) start(t *testing.T, initialize bool) {
+func (f *testClusterBroker) start(t testing.TB, initialize bool) {
 	t.Helper()
 	require.NoError(t, f.config.Validate())
 	n, err := openCluster(f.config, initialize)
@@ -206,7 +206,7 @@ func (f *testClusterBroker) start(t *testing.T, initialize bool) {
 	}, 4*time.Second, 10*time.Millisecond)
 }
 
-func (f *testClusterBroker) close(t *testing.T) {
+func (f *testClusterBroker) close(t testing.TB) {
 	t.Helper()
 	if f.broker != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
@@ -221,7 +221,7 @@ func (f *testClusterBroker) close(t *testing.T) {
 	}
 }
 
-func (f *testClusterBroker) dial(t *testing.T) *amqp.Connection {
+func (f *testClusterBroker) dial(t testing.TB) *amqp.Connection {
 	t.Helper()
 	c, err := amqp.Dial(f.amqpURL())
 	require.NoError(t, err)
@@ -233,7 +233,7 @@ func (f *testClusterBroker) amqpURL() string {
 	return "amqp://guest:guest@" + f.config.Network.Address + "/"
 }
 
-func openClusterChannel(t *testing.T, c *amqp.Connection) *amqp.Channel {
+func openClusterChannel(t testing.TB, c *amqp.Connection) *amqp.Channel {
 	t.Helper()
 	ch, err := c.Channel()
 	require.NoError(t, err)
@@ -241,7 +241,7 @@ func openClusterChannel(t *testing.T, c *amqp.Connection) *amqp.Channel {
 	return ch
 }
 
-func waitQueue(t *testing.T, broker *testClusterBroker, queue string, passive bool) *amqp.Connection {
+func waitQueue(t testing.TB, broker *testClusterBroker, queue string, passive bool) *amqp.Connection {
 	t.Helper()
 	var connection *amqp.Connection
 	require.Eventually(t, func() bool {
@@ -272,7 +272,7 @@ func waitQueue(t *testing.T, broker *testClusterBroker, queue string, passive bo
 }
 
 // Observe committed settlement directly before recording checkpoints or stopping a broker.
-func waitClusterQueueDepth(t *testing.T, broker *testClusterBroker, queue string, ready, unacked uint64) {
+func waitClusterQueueDepth(t testing.TB, broker *testClusterBroker, queue string, ready, unacked uint64) {
 	t.Helper()
 	request, err := clusterqueue.EncodeCommand(clusterqueue.QueueCommand{Kind: clusterqueue.DescribeQueue, Queue: queue})
 	require.NoError(t, err)

@@ -32,7 +32,7 @@ type proofPublisher struct {
 	done                chan struct{}
 }
 
-func proofStartPublisher(t *testing.T, ch *amqp.Channel, queue string, size, count, window int, pace time.Duration, stop <-chan struct{}) *proofPublisher {
+func proofStartPublisher(t testing.TB, ch *amqp.Channel, queue string, size, count, window int, pace time.Duration, stop <-chan struct{}) *proofPublisher {
 	t.Helper()
 	require.NoError(t, ch.Confirm(false))
 	confirms := ch.NotifyPublish(make(chan amqp.Confirmation, 4096))

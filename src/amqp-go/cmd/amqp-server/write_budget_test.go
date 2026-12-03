@@ -106,7 +106,7 @@ func runWriteBudget(t *testing.T, name string, brokers int, durability string) {
 	}
 }
 
-func journalStats(t *testing.T, broker *testClusterBroker) clusterraft.JournalWriteStats {
+func journalStats(t testing.TB, broker *testClusterBroker) clusterraft.JournalWriteStats {
 	t.Helper()
 	stats, ok := broker.node.JournalWriteStats()
 	require.True(t, ok)
