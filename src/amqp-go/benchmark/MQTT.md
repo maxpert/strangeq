@@ -70,8 +70,11 @@ missing, duplicate and out-of-order deliveries through the drain deadline, and l
 histograms from the scheduled send time. It exits 1 if delivery verification fails and 3
 on a stall (`-stall-timeout`). `-max-lag` pauses publishers while PUBACKed minus received
 exceeds N. `-sub-qos 0` (and SSE) is at-most-once: loss is reported, not failed.
-`-random-body` sends a reproducible pseudorandom body that the subscriber verifies byte
-for byte.
+`-random-body` sends pseudorandom bodies that the subscriber verifies byte for byte.
+The bodies come from a ring filled once per run (16 MiB, at most 256 bodies; 256 at
+64 KiB), so a message costs a copy and a compare, not a ChaCha8 fill (32 to 41 µs at
+64 KiB, on the subscriber's goroutine before its PUBACK). Each payload stays distinct
+because its header carries the stream and sequence. The same client drives both brokers.
 
 ## RabbitMQ head-to-head
 

@@ -102,7 +102,6 @@ type deliveryTracker struct {
 	consumedInWindow      uint64
 	position              uint64 // sum of per-stream highest sequence
 	sched, actual         *hdrhistogram.Histogram
-	expectedBody          []byte
 	// progress is what lag counts as consumed: unique deliveries, or for an
 	// at-most-once subscriber the position (so loss does not read as lag).
 	progress    atomic.Uint64
@@ -229,11 +228,7 @@ func (b *bench) deliver(t *deliveryTracker, topic string, payload []byte) error 
 		return err
 	}
 	if b.cfg.randomBody {
-		if t.expectedBody == nil {
-			t.expectedBody = make([]byte, b.cfg.size-payloadHeader)
-		}
-		fillPayloadBody(t.expectedBody, stream, seq)
-		if !bytes.Equal(payload[payloadHeader:], t.expectedBody) {
+		if !bytes.Equal(payload[payloadHeader:], b.payloadBody(stream, seq)) {
 			return fmt.Errorf("invalid message body stream=%d sequence=%d", stream, seq)
 		}
 	}

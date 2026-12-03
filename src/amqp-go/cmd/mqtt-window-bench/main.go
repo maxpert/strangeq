@@ -110,11 +110,40 @@ func validateConfig(cfg *config) error {
 	return nil
 }
 
-func fillPayloadBody(body []byte, stream, sequence uint64) {
-	var seed [32]byte
-	binary.LittleEndian.PutUint64(seed[:8], stream)
-	binary.LittleEndian.PutUint64(seed[8:16], sequence)
-	_, _ = rand.NewChaCha8(seed).Read(body)
+// bodyRingBytes bounds the random body ring: 256 bodies at 64 KiB.
+const (
+	bodyRingBytes = 16 << 20
+	bodyRingSlots = 256
+)
+
+// bodyRing holds pseudorandom bodies filled once per run. Filling a 64 KiB
+// body from ChaCha8 costs 32 to 41 us; per message, on the publisher and
+// again on the subscriber's goroutine before its PUBACK, that capped the
+// client near 12k msg/s. Every payload stays distinct: its header carries
+// the stream and sequence.
+type bodyRing [][]byte
+
+func newBodyRing(size int) bodyRing {
+	n := max(1, min(bodyRingSlots, bodyRingBytes/size))
+	ring := make(bodyRing, n)
+	for i := range ring {
+		var seed [32]byte
+		binary.LittleEndian.PutUint64(seed[:8], uint64(i))
+		ring[i] = make([]byte, size)
+		_, _ = rand.NewChaCha8(seed).Read(ring[i])
+	}
+	return ring
+}
+
+// body is a stream's sequence's slot, interleaving the streams as the pacer does.
+func (r bodyRing) body(streams, stream, sequence uint64) []byte {
+	return r[((sequence-1)*streams+stream)%uint64(len(r))]
+}
+
+// payloadBody returns the random body of a stream's sequence.
+func (b *bench) payloadBody(stream, sequence uint64) []byte {
+	b.ringOnce.Do(func() { b.ring = newBodyRing(b.cfg.size - payloadHeader) })
+	return b.ring.body(uint64(len(b.published)), stream, sequence)
 }
 
 func checkedInt64(value uint64, field string) (int64, error) {
@@ -135,6 +164,8 @@ type bench struct {
 	confirmed, confirmedInWindow atomic.Uint64
 	nacked                       atomic.Uint64
 	subs                         []*subscriber
+	ringOnce                     sync.Once
+	ring                         bodyRing
 }
 
 // lag is acked - received, where received is the least any subscriber has
@@ -610,7 +641,7 @@ func main() {
 	flag.IntVar(&cfg.size, "size", 1024, "message bytes, including the 32-byte stream/sequence/scheduled/sent header")
 	flag.IntVar(&cfg.rate, "rate", 0, "aggregate offered messages/second (0 is unlimited)")
 	flag.IntVar(&cfg.maxLag, "max-lag", 0, "publishers pause while acked - received exceeds this (0 is off)")
-	flag.BoolVar(&cfg.randomBody, "random-body", false, "generate and verify a reproducible pseudorandom body for each message")
+	flag.BoolVar(&cfg.randomBody, "random-body", false, "send and verify pseudorandom bodies, filled once per run (16 MiB ring, at most 256 bodies)")
 	flag.Parse()
 
 	rep := run(&cfg, os.Stdout)

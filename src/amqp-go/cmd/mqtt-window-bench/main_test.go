@@ -134,9 +134,7 @@ func TestStampCarriesScheduledAndActualTime(t *testing.T) {
 	if actual < b.begin.Add(time.Second).UnixNano() {
 		t.Fatalf("actual %d is not the send time", actual)
 	}
-	body := make([]byte, b.cfg.size-payloadHeader)
-	fillPayloadBody(body, 0, 3)
-	if !bytes.Equal(payload[payloadHeader:], body) || b.published[0].Load() != 3 {
+	if !bytes.Equal(payload[payloadHeader:], b.payloadBody(0, 3)) || b.published[0].Load() != 3 {
 		t.Fatal("body or published sequence not stamped")
 	}
 	unpaced := testBench(config{})
@@ -697,6 +695,28 @@ func TestRandomBodyVerification(t *testing.T) {
 	}
 }
 
+// A random body is a slot of a ring filled once, not a ChaCha8 fill per
+// message (32 to 41 us at 64 KiB, on the subscriber's goroutine before its
+// PUBACK): at 64 KiB the ring has 256 slots, so a stream's body recurs every
+// 256 messages and neighbouring messages differ.
+func TestRandomBodyComesFromARing(t *testing.T) {
+	b := testBench(config{randomBody: true, size: 65536})
+	body := func(stream, seq uint64) []byte {
+		payload := make([]byte, b.cfg.size)
+		if err := b.stamp(payload, stream, seq); err != nil {
+			t.Fatal(err)
+		}
+		return payload[payloadHeader:]
+	}
+	first := body(0, 1)
+	if !bytes.Equal(first, body(0, 257)) {
+		t.Fatal("sequence 257 does not reuse sequence 1's ring slot")
+	}
+	if bytes.Equal(first, body(0, 2)) {
+		t.Fatal("neighbouring sequences share a body")
+	}
+}
+
 func TestValidateConfig(t *testing.T) {
 	ok := config{
 		transport: "tcp", wsPath: "/mqtt", httpAPI: "strangeq", publishers: 1, window: 16,
@@ -791,5 +811,23 @@ func TestEndToEndTransports(t *testing.T) {
 				t.Fatalf("json %s", line)
 			}
 		})
+	}
+}
+
+// BenchmarkDeliverRandomBody64K is the subscriber's per-message cost before its
+// PUBACK at 64 KiB: identity, body check and tracking.
+func BenchmarkDeliverRandomBody64K(b *testing.B) {
+	bench := testBench(config{randomBody: true, size: 65536})
+	tr := addSubscriber(bench, false).tracker
+	payload := make([]byte, bench.cfg.size)
+	if err := bench.stamp(payload, 0, 1); err != nil {
+		b.Fatal(err)
+	}
+	b.SetBytes(int64(len(payload)))
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := bench.deliver(tr, bench.cfg.topic, payload); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

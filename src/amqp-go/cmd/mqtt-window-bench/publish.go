@@ -91,7 +91,7 @@ func (b *bench) stamp(payload []byte, stream, sequence uint64) error {
 	binary.BigEndian.PutUint64(payload[:8], stream)
 	binary.BigEndian.PutUint64(payload[8:16], sequence)
 	if b.cfg.randomBody {
-		fillPayloadBody(payload[payloadHeader:], stream, sequence)
+		copy(payload[payloadHeader:], b.payloadBody(stream, sequence))
 	}
 	binary.BigEndian.PutUint64(payload[16:24], uint64(scheduled.UnixNano()))
 	binary.BigEndian.PutUint64(payload[24:32], uint64(actual.UnixNano()))
