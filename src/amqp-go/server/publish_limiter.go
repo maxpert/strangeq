@@ -387,10 +387,20 @@ func (lw *LeaseWait) Cancel() {
 	for i := 0; i < l.count; i++ {
 		idx := (l.head + i) % len(l.ring)
 		if l.ring[idx] == w {
-			copy(l.ring[idx:], l.ring[idx+1:])
-			l.ring[(l.head+l.count-1)%len(l.ring)] = nil
+			// Shift the live range after w down one place, modulo the ring:
+			// from idx to tail it may wrap past the end of the backing array.
+			tail := (l.head + l.count - 1) % len(l.ring)
+			if idx <= tail {
+				copy(l.ring[idx:tail], l.ring[idx+1:tail+1])
+			} else {
+				last := len(l.ring) - 1
+				copy(l.ring[idx:last], l.ring[idx+1:])
+				l.ring[last] = l.ring[0]
+				copy(l.ring[:tail], l.ring[1:tail+1])
+			}
+			l.ring[tail] = nil
 			l.count--
-			if idx == l.head && l.count == 0 {
+			if l.count == 0 {
 				l.head = 0
 			}
 			break
