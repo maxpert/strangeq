@@ -6,4 +6,4 @@ const Poisoned = false
 
 func poison([]byte) {}
 
-func onFreeList([][]byte, []byte) bool { return false }
+func onFreeList([]retired, []byte) bool { return false }

@@ -204,6 +204,10 @@
   a gateway that leaves the cluster is marked down so other nodes stop forwarding to it.
 ### Fixed
 
+- With several publishers on one node, the buffers that carry publish batches to the
+  journal are reused again. A full buffer pool kept buffers of sizes that were never
+  asked for again and turned away the 1 MiB batch buffers in demand, so 69% of batches at four
+  publishers allocated a fresh 1 MiB buffer. A full pool now drops its oldest buffer.
 - A consumer on a Raft queue is no longer cancelled when committing its acks, nacks or
   rejects takes longer than 4 s, for example while a shard has no quorum or its leader
   changes. As RabbitMQ does, the broker resends the settlement until the shard answers,

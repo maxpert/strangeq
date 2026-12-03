@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"compress/flate"
 	"context"
+	"crypto/sha256"
 	"github.com/maxpert/amqp-go/config"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -112,45 +114,66 @@ func TestRunRejectsBadHarnessFlags(t *testing.T) {
 }
 
 func TestRandomBodyUniqueAndHighEntropy(t *testing.T) {
-	const n, size = 20000, 1024
-	b := newBodySource(true, size)
-	seen := map[string]struct{}{}
-	var all bytes.Buffer
-	for i := 0; i < n; i++ {
-		body := b.next()
-		if len(body) != size {
-			t.Fatalf("body length %d, want %d", len(body), size)
+	for _, tc := range []struct{ size, n int }{{1024, 20000}, {65536, 3*256 + 7}} {
+		b := newBodySource(true, tc.size)
+		seen := map[[sha256.Size]byte]struct{}{}
+		var all bytes.Buffer
+		for i := 0; i < tc.n; i++ {
+			body := b.next()
+			if len(body) != tc.size {
+				t.Fatalf("size %d: body length %d", tc.size, len(body))
+			}
+			seen[sha256.Sum256(body)] = struct{}{}
+			if all.Len() < 256<<10 {
+				all.Write(body)
+			}
 		}
-		seen[string(body)] = struct{}{}
-		if i < 200 {
-			all.Write(body)
+		if len(seen) != tc.n {
+			t.Fatalf("size %d: %d distinct bodies of %d", tc.size, len(seen), tc.n)
+		}
+		var fl bytes.Buffer
+		w, _ := flate.NewWriter(&fl, flate.BestCompression)
+		_, _ = w.Write(all.Bytes())
+		_ = w.Close()
+		if ratio := float64(fl.Len()) / float64(all.Len()); ratio < 0.99 {
+			t.Fatalf("size %d: deflate ratio %.3f: body is compressible, not high-entropy", tc.size, ratio)
+		}
+		var hist [256]int
+		for _, c := range all.Bytes()[:200<<10] {
+			hist[c]++
+		}
+		exp := float64(200<<10) / 256
+		var chi float64
+		for _, h := range hist {
+			d := float64(h) - exp
+			chi += d * d / exp
+		}
+		if chi < 150 || chi > 400 { // 255 dof; wide band, catches constant or skewed bytes
+			t.Fatalf("size %d: chi-square %.0f outside 150..400", tc.size, chi)
 		}
 	}
-	if len(seen) != n {
-		t.Fatalf("%d distinct bodies of %d", len(seen), n)
-	}
-	var fl bytes.Buffer
-	w, _ := flate.NewWriter(&fl, flate.BestCompression)
-	_, _ = w.Write(all.Bytes())
-	_ = w.Close()
-	if ratio := float64(fl.Len()) / float64(all.Len()); ratio < 0.99 {
-		t.Fatalf("deflate ratio %.3f: body is compressible, not high-entropy", ratio)
-	}
-	var hist [256]int
-	for _, c := range all.Bytes() {
-		hist[c]++
-	}
-	exp := float64(all.Len()) / 256
-	var chi float64
-	for _, h := range hist {
-		d := float64(h) - exp
-		chi += d * d / exp
-	}
-	if chi < 150 || chi > 400 { // 255 dof; wide band, catches constant or skewed bytes
-		t.Fatalf("chi-square %.0f outside 150..400", chi)
-	}
-	if other := newBodySource(true, size).next(); bytes.Equal(other, newBodySource(true, size).next()) {
+	if other := newBodySource(true, 1024).next(); bytes.Equal(other, newBodySource(true, 1024).next()) {
 		t.Fatal("two producers share a stream")
+	}
+}
+
+// A random body is filled once per producer and only stamped per message
+// (ChaCha8 fills 64 KiB in about 32 us, half a 14k msg/s publisher's time): a
+// body 256 messages later differs from it only in the message count it carries
+// after the two send times.
+func TestRandomBodyIsStampedNotRefilled(t *testing.T) {
+	const size, ring = 65536, 256
+	b := newBodySource(true, size)
+	first := bytes.Clone(b.next())
+	for i := 1; i < ring; i++ {
+		b.next()
+	}
+	again := b.next()
+	if !bytes.Equal(first[actualStampBytes+8:], again[actualStampBytes+8:]) {
+		t.Fatal("message 256 refilled its body: every message pays a ChaCha8 fill")
+	}
+	if bytes.Equal(first[actualStampBytes:actualStampBytes+8], again[actualStampBytes:actualStampBytes+8]) {
+		t.Fatal("message 256 carries the same count as message 0")
 	}
 }
 
@@ -350,5 +373,20 @@ func TestQueueTypeArgs(t *testing.T) {
 		if a := (benchConfig{queue: "q", queueType: qt}).plan().typeArgs(); a["x-queue-type"] != qt || len(a) != 1 {
 			t.Fatalf("%s args %v", qt, a)
 		}
+	}
+}
+
+// BenchmarkBodySource is the producer's per-message body cost: the stamp of a
+// ring body. A per-message ChaCha8 fill of 64 KiB cost about 32 us here.
+func BenchmarkBodySource(b *testing.B) {
+	for _, size := range []int{1024, 65536} {
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			src := newBodySource(true, size)
+			now := time.Now()
+			b.SetBytes(int64(size))
+			for b.Loop() {
+				src.stamped(now, now)
+			}
+		})
 	}
 }

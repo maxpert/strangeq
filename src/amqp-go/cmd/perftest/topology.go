@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/rand"
+	"encoding/binary"
 	"fmt"
 	"math/bits"
 	mrand "math/rand/v2"
@@ -180,33 +181,55 @@ func (p plan) declare(ch *amqp.Channel, qi int) error {
 	return nil
 }
 
+// bodyRing is how many random bodies a producer cycles through.
+const bodyRing = 256
+
 // bodySource yields message bodies of at least latencyStampBytes. The default
-// is the zero-filled body the tool has always sent. random refills one buffer per call from a per-producer
-// ChaCha8 stream seeded once from crypto/rand, so there is no syscall per
-// message. Reusing the buffer is safe: amqp091 copies the body into its frame
-// writer before PublishWithContext returns.
+// is the zero-filled body the tool has always sent. random fills bodyRing
+// bodies once per producer from a ChaCha8 stream seeded from crypto/rand and
+// cycles through them, writing the producer's message count XOR a random salt
+// of the body's slot after the two send times, so every body of a run is
+// distinct and its bytes stay uniform. Filling a 64 KiB
+// body per message cost 32 us, about half the time of a publisher at 14k msg/s;
+// the count costs a few ns. Reusing a body is safe: amqp091 copies it into its
+// frame writer before PublishWithContext returns.
 type bodySource struct {
-	buf []byte
-	rnd *mrand.ChaCha8
+	ring [][]byte
+	salt []uint64 // per ring slot; nil for the default body
+	n    uint64
 }
 
 func newBodySource(random bool, size int) *bodySource {
-	b := &bodySource{buf: make([]byte, max(size, latencyStampBytes))}
-	if random {
-		var seed [32]byte
-		if _, err := rand.Read(seed[:]); err != nil {
-			panic(fmt.Sprintf("perftest: crypto/rand: %v", err))
-		}
-		b.rnd = mrand.NewChaCha8(seed)
+	size = max(size, latencyStampBytes)
+	if !random {
+		return &bodySource{ring: [][]byte{make([]byte, size)}}
+	}
+	var seed [32]byte
+	if _, err := rand.Read(seed[:]); err != nil {
+		panic(fmt.Sprintf("perftest: crypto/rand: %v", err))
+	}
+	rnd := mrand.NewChaCha8(seed)
+	b := &bodySource{ring: make([][]byte, bodyRing), salt: make([]uint64, bodyRing)}
+	for i := range b.ring {
+		b.ring[i] = make([]byte, size)
+		_, _ = rnd.Read(b.ring[i])
+		b.salt[i] = rnd.Uint64()
 	}
 	return b
 }
 
+// next is the next body. A random body carries its salted message count,
+// little-endian so a body too short for all 8 bytes keeps the low ones.
 func (b *bodySource) next() []byte {
-	if b.rnd != nil {
-		_, _ = b.rnd.Read(b.buf)
+	slot := b.n % uint64(len(b.ring))
+	body := b.ring[slot]
+	if b.salt != nil && len(body) > actualStampBytes {
+		var count [8]byte
+		binary.LittleEndian.PutUint64(count[:], b.salt[slot]^b.n)
+		copy(body[actualStampBytes:], count[:])
 	}
-	return b.buf
+	b.n++
+	return body
 }
 
 // stamped is the next body carrying its scheduled and actual send times.

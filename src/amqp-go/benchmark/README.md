@@ -138,6 +138,16 @@ producer writes into the first 8 bytes of every body, as RabbitMQ PerfTest does;
 the AMQP `timestamp` property only carries whole seconds. It works against any
 broker. With `-role` split across hosts it also includes their clock offset.
 
+`-body random` fills 256 random bodies once per producer and cycles through
+them. Each message writes its count, XOR a random salt of its slot, into bytes
+16 to 23, after the two send times. So every body in a run is distinct (bodies of
+24 bytes or more) and its bytes stay uniform, and a message costs a stamp of a few
+nanoseconds. Refilling a 64 KiB body from ChaCha8 per message cost 32 µs, about
+half the time of a publisher at 14k msg/s. A body repeats
+its slot's random bytes every 256 messages, 16 MiB apart at 64 KiB and 256 KiB
+apart at 1 KiB. Neither broker compresses bodies, so this repetition does not
+help either one. The same client and bodies drive both brokers.
+
 `Consumed` is the receive rate inside the publish window. `Delivered` counts every
 delivery, including the drain after the window. `Lost` is published minus delivered at
 the drain deadline. A backlog still queued at that deadline shows up as lost, so give

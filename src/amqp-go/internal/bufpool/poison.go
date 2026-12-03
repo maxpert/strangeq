@@ -17,9 +17,9 @@ func poison(backing []byte) {
 // onFreeList reports that backing is already on its class's free list: a
 // second Put would hand one buffer to two owners. The list holds at most
 // capBytes/cap(backing) entries.
-func onFreeList(free [][]byte, backing []byte) bool {
-	for _, retired := range free {
-		if &retired[0] == &backing[0] {
+func onFreeList(free []retired, backing []byte) bool {
+	for _, r := range free {
+		if &r.backing[0] == &backing[0] {
 			return true
 		}
 	}
