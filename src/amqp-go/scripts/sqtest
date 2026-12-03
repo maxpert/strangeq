@@ -9,7 +9,8 @@
 # at the same time and a waiting benchmark gets the machine at the next package
 # boundary. Builds take a light hold. -x runs the whole command alone on the
 # machine in one exclusive hold. -full may run shared (per-package hold) or with
-# -x; rerun a load-sensitive -full red under -x before trusting it. Never wrap
+# -x; a -full package whose longest shard cannot fit a shared hold runs in an
+# exclusive one. Rerun a load-sensitive -full red under -x before trusting it. Never wrap
 # sqtest in sqlock.
 #
 # Exit 0 only if every listed top-level test reported a result, with zero FAIL,
@@ -99,10 +100,16 @@ for i in {1..$#pkgs}; do
   touch $CACHE/$name.tsv
   awk 'FILENAME == ARGV[1] { t[$1]=$2; next } { print (($1 in t) ? t[$1] : 1) "\t" $1 }' \
       $CACHE/$name.tsv $OUT/$name.list | sort -t$'\t' -k1,1gr |
-    awk -v j=$J -F'\t' '{ m=0; for (s=1; s<j; s++) if (load[s] < load[m]) m=s; load[m]+=$1; print m "\t" $2 }' \
+    awk -v j=$J -v est=$OUT/$name.est -F'\t' '{ m=0; for (s=1; s<j; s++) if (load[s] < load[m]) m=s; load[m]+=$1; print m "\t" $2 }
+      END { x=0; for (s in load) if (load[s] > x) x=load[s]; printf "%d\n", x > est }' \
     > $OUT/$name.shards
+  # A shared hold is killed at 300 s. A -full package whose longest shard was measured
+  # above 240 s cannot fit one, so that package alone runs in a long exclusive hold.
+  lock=(sh -key $pkg)
+  [[ $MODE == full && -z $SQLOCK_HELD ]] && (( $(cat $OUT/$name.est) > 240 )) && {
+    lock=(ex -hold $HOLD); print -u2 "sqtest: $pkg longest -full shard is $(cat $OUT/$name.est)s; running it in an exclusive hold" }
   t0=$SECONDS
-  $SQLOCK sh -key $pkg -- ${0:A} --shards $OUT $name $pkg $J $BUDGET "$SHORT" 2> $OUT/$name.lock
+  $SQLOCK $lock -- ${0:A} --shards $OUT $name $pkg $J $BUDGET "$SHORT" 2> $OUT/$name.lock
   lockrc=$?; took=$((SECONDS-t0))
   cat $OUT/$name.*.log(N) | G -oE "$FR--- (PASS|FAIL|SKIP): [^ /]+ \([0-9.]+s\)" | LC_ALL=C tr -d $FR > $OUT/$name.results
   G -oE '[^ ]+ \([0-9.]+s\)$' $OUT/$name.results | awk '{ gsub(/[()s]/, "", $2); print $1 "\t" $2 }' \
