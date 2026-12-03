@@ -3,6 +3,7 @@ package clusterraft
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"go.etcd.io/raft/v3"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -17,53 +18,61 @@ type appendJob struct {
 	done          chan struct{}
 	bounded       int64 // charge for bounded commands in this append, under g.mu
 	inbound       int64 // charge for peer appends in this append, under g.mu
+	mustSync      bool
+	// leaderTerm is the term this node led when it took every Ready of the
+	// job, else 0. ticks is the job's age in ticks while it is in flight.
+	leaderTerm uint64
+	ticks      int
+	// Inputs admitted behind a write in flight that this batch holds.
+	bufferedOps   int
+	bufferedBytes uint64
 }
+
+// earlyTakeTicks bounds the age of a write in flight that early takes may
+// pass: a leader whose disk stalls goes silent after one heartbeat interval,
+// as it does without them, so its followers can elect another.
+const earlyTakeTicks = heartbeatTick
 
 // flush owns the consensus and application state. It accepts only one append
 // job at a time. Ordinary outbound messages have no storage dependency and
-// may leave before the job. Responses inside storage messages stay ordered.
+// may leave before the job. Responses inside storage messages stay ordered:
+// work parked behind the job in flight is planned before any later Ready.
 func (g *Group) flush(syncWrites bool) error {
-	for g.appending == nil && g.node.HasReady() {
-		ready := g.node.Ready()
-		g.recordReadStates(ready.ReadStates)
-		// A Ready holds every unstable entry, so it holds the entries these
-		// charges were taken for.
-		charge, inbound := g.boundedQueued, g.inboundQueued
-		g.boundedQueued, g.inboundQueued = 0, 0
-		job := &appendJob{}
-		var delta journalGroupDelta
-		for _, message := range ready.Messages {
-			switch message.GetType() {
-			case pb.MsgStorageAppend:
-				job.append = message
-			case pb.MsgStorageApply:
-				job.apply = message
-			case pb.MsgSnap:
-				// An apply can advance the membership configuration. Check
-				// snapshot freshness after applying the preceding entries.
-				job.snapshots = append(job.snapshots, message)
-			default:
-				g.send(message)
-			}
+	if g.appending != nil {
+		return g.takeEarly(syncWrites)
+	}
+	for g.appending == nil {
+		job, batch := g.parked, g.parked != nil
+		g.parked = nil
+		if batch {
+			g.raiseParkedCommit(job)
+		} else if g.node.HasReady() {
+			job = g.takeReady()
+		} else {
+			return nil
 		}
-		g.noteProposalsSent(job.append)
+		var delta journalGroupDelta
 		if job.append == nil {
-			g.releaseCharges(charge, inbound)
+			g.releaseCharges(job.bounded, job.inbound)
 		} else {
 			write, err := g.store.planReady(raft.Ready{
 				Entries: job.append.GetEntries(), Snapshot: job.append.GetSnapshot(),
 				HardState: &pb.HardState{Term: job.append.Term, Vote: job.append.Vote, Commit: job.append.Commit},
-				MustSync:  ready.MustSync,
+				MustSync:  job.mustSync,
 			})
 			if err != nil {
-				g.releaseCharges(charge, inbound)
+				g.releaseCharges(job.bounded, job.inbound)
 				return fmt.Errorf("plan raft append: %w", err)
 			}
-			if g.cfg.DeferJournalCommit &&
-				!syncWrites && len(job.append.GetResponses()) == 0 && g.store.deferCommit(write) {
-				// The journal already holds the entries this update commits.
+			if g.cfg.DeferJournalCommit && !syncWrites && g.deferrableResponses(job.append, batch) && g.store.deferCommit(write) {
+				// The journal already holds the entries this update commits,
+				// and its responses attest entries already published.
+				responses := job.append
 				job.append = nil
-				g.releaseCharges(charge, inbound)
+				g.releaseCharges(job.bounded, job.inbound)
+				if err := g.releaseResponses(responses); err != nil {
+					return err
+				}
 			} else {
 				job.write = write
 				// Replacements and snapshot installs change previously visible
@@ -72,19 +81,24 @@ func (g *Group) flush(syncWrites bool) error {
 					jobs := g.appendJobs
 					if g.overlapsLocalApply() {
 						if err := g.prepareOverlappingAppend(job); err != nil {
-							g.releaseCharges(charge, inbound)
+							g.releaseCharges(job.bounded, job.inbound)
 							return err
 						}
 						jobs = g.overlapJobs
 					}
 					job.done = make(chan struct{})
-					job.bounded, job.inbound = charge, inbound
+					status := g.node.BasicStatus()
+					if status.RaftState != raft.StateLeader || (batch && job.leaderTerm != status.GetTerm()) {
+						job.leaderTerm = 0
+					} else {
+						job.leaderTerm = status.GetTerm()
+					}
 					g.appending = job
 					jobs <- job
 					return g.applyAtTake(job)
 				}
 				delta, err = g.store.persistReady(write)
-				g.releaseCharges(charge, inbound)
+				g.releaseCharges(job.bounded, job.inbound)
 				if err != nil {
 					return fmt.Errorf("persist raft entries: %w", err)
 				}
@@ -95,6 +109,134 @@ func (g *Group) flush(syncWrites bool) error {
 		}
 	}
 	return nil
+}
+
+// takeReady accepts the next Ready. Its ordinary messages leave now; its
+// storage messages and snapshots become a job, with the inputs it holds.
+func (g *Group) takeReady() *appendJob {
+	ready := g.node.Ready()
+	g.recordReadStates(ready.ReadStates)
+	// A Ready holds every unstable entry, so it holds the entries these
+	// charges were taken for.
+	job := &appendJob{
+		bounded: g.boundedQueued, inbound: g.inboundQueued, mustSync: ready.MustSync,
+		bufferedOps: g.bufferedOps, bufferedBytes: g.bufferedBytes,
+	}
+	g.boundedQueued, g.inboundQueued = 0, 0
+	g.bufferedOps, g.bufferedBytes = 0, 0
+	for _, message := range ready.Messages {
+		switch message.GetType() {
+		case pb.MsgStorageAppend:
+			job.append = message
+		case pb.MsgStorageApply:
+			job.apply = message
+		case pb.MsgSnap:
+			// An apply can advance the membership configuration. Check
+			// snapshot freshness after applying the preceding entries.
+			job.snapshots = append(job.snapshots, message)
+		default:
+			g.send(message)
+		}
+	}
+	g.noteProposalsSent(job.append)
+	return job
+}
+
+// takeEarly takes every Ready while the leader's own write is in flight, so
+// its appends reach the followers during that write. Each Ready's storage
+// work merges into one parked batch, planned as the next job. An early take
+// journals nothing: it sends, applies or holds, and merges.
+func (g *Group) takeEarly(syncWrites bool) error {
+	for g.earlyTakeAllowed(syncWrites) && g.node.HasReady() {
+		taken := g.takeReady()
+		// Raft hands out only stable entries, so these are published.
+		if err := g.applyAtTake(taken); err != nil {
+			g.releaseCharges(taken.bounded, taken.inbound)
+			return err
+		}
+		if taken.append == nil && taken.apply == nil && len(taken.snapshots) == 0 {
+			g.releaseCharges(taken.bounded, taken.inbound)
+			continue
+		}
+		if g.parked == nil {
+			g.parked = &appendJob{leaderTerm: g.appending.leaderTerm}
+		}
+		batch := g.parked
+		if err := mergeStorageAppend(batch, taken.append); err != nil {
+			g.releaseCharges(taken.bounded, taken.inbound)
+			return err
+		}
+		batch.apply = taken.apply
+		batch.snapshots = append(batch.snapshots, taken.snapshots...)
+		batch.mustSync = batch.mustSync || taken.mustSync
+		batch.bounded += taken.bounded
+		batch.inbound += taken.inbound
+		batch.bufferedOps += taken.bufferedOps
+		batch.bufferedBytes += taken.bufferedBytes
+	}
+	return nil
+}
+
+// earlyTakeAllowed decides from state known before Ready(): a taken Ready
+// cannot be handed back. A data-shard leader that has led one term since the
+// job in flight was taken changes only its commit in HardState, never
+// restores a snapshot and never truncates its log.
+func (g *Group) earlyTakeAllowed(syncWrites bool) bool {
+	job := g.appending
+	if !g.cfg.DeferJournalCommit || syncWrites || g.exclusiveWaiters != 0 || g.terminal != nil ||
+		g.soleVoter() || job.leaderTerm == 0 || job.apply != nil || job.ticks >= earlyTakeTicks ||
+		(g.parked != nil && g.parked.apply != nil) {
+		return false
+	}
+	status := g.node.BasicStatus()
+	return status.RaftState == raft.StateLeader && status.GetTerm() == job.leaderTerm
+}
+
+// mergeStorageAppend folds a later Ready's storage append into the batch, so
+// the journal sees the records one Ready taken now would hold.
+func mergeStorageAppend(batch *appendJob, next *pb.Message) error {
+	if next == nil {
+		return nil
+	}
+	if !raft.IsEmptySnap(next.GetSnapshot()) {
+		return errors.New("raft snapshot in an early ready")
+	}
+	if batch.append == nil {
+		batch.append = next
+		return nil
+	}
+	merged := batch.append
+	if entries := merged.GetEntries(); len(entries) != 0 && len(next.GetEntries()) != 0 &&
+		next.GetEntries()[0].GetIndex() != entries[len(entries)-1].GetIndex()+1 {
+		return errors.New("raft entries in an early ready do not extend the parked batch")
+	}
+	// Clipped: Raft owns the arrays behind a Ready's slices.
+	merged.Entries = append(slices.Clip(merged.Entries), next.GetEntries()...)
+	if next.Term != nil {
+		merged.Term, merged.Vote, merged.Commit = next.Term, next.Vote, next.Commit
+	}
+	merged.Responses = append(slices.Clip(merged.Responses), next.GetResponses()...)
+	return nil
+}
+
+// raiseParkedCommit lifts a parked HardState's commit to the floor and the
+// journaled commit, which can pass it between its take and its planning. The
+// floor covers only published entries, and commit is monotonic.
+func (g *Group) raiseParkedCommit(batch *appendJob) {
+	if hard := batch.append; hard != nil && hard.Term != nil {
+		hard.Commit = new(max(hard.GetCommit(), g.store.pendingCommit, g.store.state.hard.GetCommit()))
+	}
+}
+
+// deferrableResponses reports whether a commit-only update may skip its write.
+// A Ready taken now with responses waits for a write. A parked batch with no
+// entries holds only responses to entries its predecessor already published,
+// so those addressed to this node need no write of their own.
+func (g *Group) deferrableResponses(append *pb.Message, batch bool) bool {
+	if !batch {
+		return len(append.GetResponses()) == 0
+	}
+	return !slices.ContainsFunc(append.GetResponses(), func(response *pb.Message) bool { return response.GetTo() != g.cfg.ID })
 }
 
 func (g *Group) overlapsLocalApply() bool {
@@ -210,7 +352,6 @@ func (g *Group) finishAppend(job *appendJob, delta journalGroupDelta, persistErr
 	g.releaseCharges(job.bounded, job.inbound)
 	job.bounded, job.inbound = 0, 0
 	g.appending = nil
-	g.bufferedOps, g.bufferedBytes = 0, 0
 	if persistErr != nil {
 		failure := fmt.Errorf("persist raft entries: %w", persistErr)
 		if g.terminal != nil {

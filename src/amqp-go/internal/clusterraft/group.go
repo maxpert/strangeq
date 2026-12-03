@@ -110,6 +110,9 @@ type Status struct {
 	Progress                                                map[uint64]Progress
 }
 
+// heartbeatTick is the leader's heartbeat interval in ticks.
+const heartbeatTick = 2
+
 type key [clusterproposal.PrefixBytes]byte
 type response struct {
 	body []byte
@@ -166,6 +169,7 @@ type Group struct {
 	appendJobs                                    chan *appendJob
 	overlapJobs                                   chan *appendJob
 	appending                                     *appendJob
+	parked                                        *appendJob // accepted storage work behind appending, unplanned; under mu
 	proposalGather                                *time.Timer
 	gatheredProposal                              []byte
 	proposedAt                                    []time.Time // commands RawNode accepted, not yet in a taken Ready; under mu
@@ -270,7 +274,7 @@ func (n *journalGroupNode) openValidatedGroup(config Config) (_ *Group, err erro
 	// r.msgs past Propose's return, and ProposeOwned's caller recycles them
 	// then (TestFollowerDropsProposalsInsteadOfForwarding).
 	g.node, err = raft.NewRawNode(&raft.Config{
-		ID: config.ID, Storage: g.store, Applied: g.applied, ElectionTick: 10, HeartbeatTick: 2,
+		ID: config.ID, Storage: g.store, Applied: g.applied, ElectionTick: 10, HeartbeatTick: heartbeatTick,
 		PreVote: true, CheckQuorum: true, DisableProposalForwarding: true, AsyncStorageWrites: true,
 		MaxSizePerMsg: raftAppendMessageBytes, MaxInflightMsgs: 64, MaxInflightBytes: 4 * config.MaxEntryBytes,
 		MaxUncommittedEntriesSize: maxUncommittedBytes, Logger: config.Logger,
@@ -537,6 +541,11 @@ func (g *Group) stop(err error) {
 			g.releaseCharges(g.appending.bounded, g.appending.inbound)
 			g.appending.bounded, g.appending.inbound = 0, 0
 		}
+		if g.parked != nil {
+			// Nothing was acknowledged for a batch that was never written.
+			g.releaseCharges(g.parked.bounded, g.parked.inbound)
+			g.parked = nil
+		}
 		if work := g.routineCheckpoint; work != nil && work.ref.name != "" {
 			g.releaseRoutineCheckpoint(true)
 		}
@@ -631,8 +640,13 @@ func (g *Group) changeAndDrive(ctx context.Context, inputBytes uint64, syncWrite
 		return ErrBusy
 	}
 	if g.appending != nil {
-		// Bound inputs RawNode can retain while the current write is stalled.
-		if g.bufferedOps >= min(1024, g.cfg.MaxPending) || inputBytes > g.maxBufferedBytes-g.bufferedBytes {
+		// Bound inputs RawNode or the parked batch can hold while the current
+		// write is stalled, so the next job fits one journal record.
+		ops, bytes := g.bufferedOps, g.bufferedBytes
+		if g.parked != nil {
+			ops, bytes = ops+g.parked.bufferedOps, bytes+g.parked.bufferedBytes
+		}
+		if ops >= min(1024, g.cfg.MaxPending) || inputBytes > g.maxBufferedBytes-bytes {
 			return ErrBusy
 		}
 		g.bufferedOps++
@@ -673,6 +687,9 @@ func (g *Group) Campaign(ctx context.Context) error {
 }
 func (g *Group) Tick(ctx context.Context) error {
 	return g.change(ctx, func() error {
+		if g.appending != nil {
+			g.appending.ticks++
+		}
 		g.node.Tick()
 		g.watchStalledFollowers(time.Now())
 		if q := g.groupQuota(); q != nil && q.maintenanceDue(time.Now()) {

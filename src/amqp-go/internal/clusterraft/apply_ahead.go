@@ -15,6 +15,7 @@ import (
 // The caller holds g.mu.
 func (g *Group) applyAhead(status raft.BasicStatus) error {
 	if !g.cfg.DeferJournalCommit || g.appending == nil || g.appending.apply != nil ||
+		(g.parked != nil && g.parked.apply != nil) ||
 		g.exclusiveWaiters != 0 || g.terminal != nil || status.RaftState != raft.StateLeader {
 		return nil
 	}

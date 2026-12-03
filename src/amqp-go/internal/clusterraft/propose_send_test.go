@@ -20,8 +20,8 @@ func TestLatencyBucketBoundsAreInclusive(t *testing.T) {
 }
 
 // Each command the leader's RawNode accepts is recorded once, when a Ready
-// takes its entry, including commands that queued behind a held append and
-// left in one Ready. Followers propose nothing and record nothing.
+// takes its entry, including commands proposed while an append is held.
+// Followers propose nothing and record nothing.
 func TestProposeSendCountsEachLeaderProposalOnce(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -55,7 +55,7 @@ func TestProposeSendCountsEachLeaderProposalOnce(t *testing.T) {
 	for _, reply := range replies {
 		require.NoError(t, awaitTestReadResult(t, ctx, reply).err)
 	}
-	require.EqualValues(t, 4, sent(1), "e3 and e4 left in one Ready and are two proposals")
+	require.EqualValues(t, 4, sent(1), "e3 and e4 are two proposals")
 	require.Zero(t, sent(2), "a follower's appends are not its proposals")
 	require.Zero(t, sent(3), "a follower's appends are not its proposals")
 	require.Equal(t, []string{"e1", "e2", "e3", "e4"}, applyAheadMachine(t, ctx, leader))
@@ -75,6 +75,11 @@ func TestProposeSendDropsTheStampsOfADeposedLeader(t *testing.T) {
 	c.files[1].hold()
 	held := startJournalGatherProposal(ctx, leader, "held")
 	c.files[1].waitBlocked(t)
+	// Past the tick guard no early take sends the next command, so it waits
+	// in RawNode behind the held append.
+	for range earlyTakeTicks {
+		require.NoError(t, leader.Tick(ctx))
+	}
 	waiting := startJournalGatherProposal(ctx, leader, "waiting")
 	require.Eventually(t, func() bool {
 		leader.mu.Lock()

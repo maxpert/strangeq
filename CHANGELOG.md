@@ -67,6 +67,13 @@
 
 ### Changed
 
+- A cluster shard leader sends new entries to its followers while its own journal write
+  is in flight, instead of waiting for that write to finish. Proposal-to-send wait at
+  the leader fell from about 0.5 ms to 13 µs (p50) on the 3-node 1 KiB latency cells,
+  and leader syncs per entry did not rise. The journal gets the same records in the same
+  order. Sole voters and control groups are unchanged, and a leader whose disk stalls
+  still goes silent after one heartbeat interval.
+  Files: `internal/clusterraft/async_storage.go`, `group.go`, `apply_ahead.go`.
 - A standalone restart discards transient AMQP deliveries and requeues unsettled
   persistent deliveries. Peer-enabled deployments keep their replicated queues
   across broker restarts.

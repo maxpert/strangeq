@@ -27,15 +27,19 @@ type applyAheadFile struct {
 	mu      sync.Mutex
 	wake    *sync.Cond
 	held    bool
+	pass    int // syncs a hold still lets through, one each
 	blocked int
 }
 
 func (f *applyAheadFile) Sync() error {
 	f.mu.Lock()
-	for f.held {
+	for f.held && f.pass == 0 {
 		f.blocked++
 		f.wake.Wait()
 		f.blocked--
+	}
+	if f.held {
+		f.pass--
 	}
 	f.mu.Unlock()
 	return f.journalCommitFenceFile.Sync()
@@ -52,6 +56,22 @@ func (f *applyAheadFile) release() {
 	f.held = false
 	f.mu.Unlock()
 	f.wake.Broadcast()
+}
+
+// passOne lets exactly one held sync complete and waits until the next
+// sync is held, so a test advances a node's journal one write at a time.
+func (f *applyAheadFile) passOne(t *testing.T) {
+	t.Helper()
+	before := f.syncs.Load()
+	f.mu.Lock()
+	f.pass++
+	f.mu.Unlock()
+	f.wake.Broadcast()
+	require.Eventually(t, func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.syncs.Load() > before && f.blocked > 0
+	}, 5*time.Second, time.Millisecond, "the node never reached its next journal sync")
 }
 
 func (f *applyAheadFile) waitBlocked(t *testing.T) {
@@ -412,6 +432,11 @@ func TestApplyAheadSkipsPriorTermEntries(t *testing.T) {
 	}))
 	c.files[2].waitBlocked(t)
 	require.Equal(t, uint64(2), node.Leader())
+	// Past the tick guard no early take hands Raft's own apply of the prior
+	// entry out: only applyAhead could apply it.
+	for range earlyTakeTicks {
+		require.NoError(t, node.Tick(ctx))
+	}
 
 	// Both peers acknowledge the new term's empty entry, committing it and the
 	// prior-term entry beneath it while node 2's own append is still held.
