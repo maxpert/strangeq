@@ -5,44 +5,50 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maxpert/amqp-go/server"
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/stretchr/testify/require"
 )
 
 // A consumer rejecting into a dead-letter exchange keeps its rejects through a
-// quorum outage longer than the 4 s commit bound and through the death of the
+// quorum outage longer than the commit bound and through the death of the
 // queue's leader with rejects in flight. RabbitMQ never cancels a consumer for a
 // slow commit: its client resends pending settlements until they apply. So no
 // basic.cancel reaches the client, the channel stays open, and every confirmed
-// message is dead-lettered exactly once.
-func TestRejectsOutliveAQuorumOutageAndALeaderKill(t *testing.T) {
-	if testing.Short() {
-		t.Skip("holds a quorum outage past the 4 s commit bound; soak tier")
-	}
-	t.Run("quorum lost past the commit bound", func(t *testing.T) {
-		rejectThrough(t, func(nodes []testClusterBroker, leader, survivor int, resume func()) {
-			var stopped []int
-			for i := range nodes {
-				if i != survivor {
-					nodes[i].close(t)
-					stopped = append(stopped, i)
-				}
+// message is dead-lettered exactly once. The commit bound is shortened, and the
+// outage lasts until the survivor's rejects have been pursued past it twice.
+func TestRejectsOutliveAQuorumOutage(t *testing.T) {
+	rejectThrough(t, func(nodes []testClusterBroker, leader, survivor int, resume func()) {
+		var stopped []int
+		for i := range nodes {
+			if i != survivor {
+				nodes[i].close(t)
+				stopped = append(stopped, i)
 			}
-			resume()
-			// Longer than the commit bound (4 s), shorter than the session lease (30 s).
-			time.Sleep(8 * time.Second)
-			for _, i := range stopped {
-				nodes[i].start(t, false)
-			}
-		})
-	})
-	t.Run("leader killed with rejects in flight", func(t *testing.T) {
-		rejectThrough(t, func(nodes []testClusterBroker, leader, _ int, resume func()) {
-			resume()
-			nodes[leader].close(t)
-		})
+		}
+		resume()
+		// Past the commit bound, and far short of the 30 s session lease.
+		broker := nodes[survivor].broker.Broker.(*server.ClusterBroker)
+		require.Eventually(t, func() bool {
+			n, oldest := broker.SessionsInPursuit()
+			return n > 0 && oldest >= 2*settleBound
+		}, 30*time.Second, time.Millisecond, "a reject is pursued past the commit bound")
+		for _, i := range stopped {
+			nodes[i].start(t, false)
+		}
 	})
 }
+
+// The same, through the death of the queue's leader with rejects in flight.
+func TestRejectsOutliveALeaderKill(t *testing.T) {
+	rejectThrough(t, func(nodes []testClusterBroker, leader, _ int, resume func()) {
+		resume()
+		nodes[leader].close(t)
+	})
+}
+
+// settleBound replaces the 4 s commit bound one attempt of a settlement waits.
+const settleBound = 250 * time.Millisecond
 
 // rejectThrough consumes a dead-lettering quorum queue from a node that is not
 // its leader, rejecting every delivery. Once half the messages have been
@@ -59,6 +65,10 @@ func rejectThrough(t *testing.T, outage func(nodes []testClusterBroker, leader, 
 		nodes[i].start(t, false)
 	}
 	setup := openClusterChannel(t, waitQueue(t, &nodes[0], "pursuit-ready", false))
+	for i := range nodes {
+		waitClusterBroker(t, &nodes[i])
+		nodes[i].broker.Broker.(*server.ClusterBroker).SetSettleAttemptBound(settleBound)
+	}
 	_, err := setup.QueueDeclare(target, true, false, false, false, nil)
 	require.NoError(t, err)
 	_, err = setup.QueueDeclare(source, true, false, false, false, clusterDeadLetterArguments("", target))

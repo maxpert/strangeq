@@ -95,8 +95,8 @@ type ClusterBroker struct {
 	consumerClaims atomic.Uint64
 	pushPages      atomic.Uint64
 
-	// settleAttemptBound, when set, replaces clusterRPCDeadline as attemptBound.
-	settleAttemptBound time.Duration
+	// settleAttemptBound, when set, replaces clusterRPCDeadline as attemptBound (ns).
+	settleAttemptBound atomic.Int64
 	pursuits           pursuits
 	// rpc bounds the publish path's cluster calls without a context per call.
 	rpc rpcDeadline

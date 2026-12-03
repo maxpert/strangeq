@@ -134,8 +134,8 @@ func (h *gatewayHealth) dead(g clusterqueue.Gateway) bool {
 // sweepDue reports whether the leader must re-read its groups on a tick: it
 // gained a group since the last sweep, a failed proposal asked for one, or a
 // sweep interval passed (an open that committed after the last sweep).
-func sweepDue(changed bool, led, previous map[uint64]bool, last, now time.Time) bool {
-	if changed || now.Sub(last) >= gatewaySweepInterval {
+func sweepDue(changed bool, led, previous map[uint64]bool, last, now time.Time, interval time.Duration) bool {
+	if changed || now.Sub(last) >= interval {
 		return true
 	}
 	for id := range led {
@@ -201,7 +201,11 @@ func (n *Node) gatewayLoop() {
 			n.syncWatchers(watching, outcomes)
 			previous := led
 			led = n.ledDataGroups()
-			swept := sweepDue(changed, led, previous, lastSweep, now)
+			interval := gatewaySweepInterval
+			if every := n.gatewaySweepEvery.Load(); every != 0 {
+				interval = time.Duration(every)
+			}
+			swept := sweepDue(changed, led, previous, lastSweep, now, interval)
 			if swept {
 				sweep(now)
 			}

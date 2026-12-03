@@ -1,6 +1,7 @@
 package mqtt
 
 import (
+	"cmp"
 	"sync/atomic"
 	"time"
 
@@ -51,7 +52,7 @@ func (s *Server) parkPublisher(sess *clientSession) bool {
 	defer sess.pacer.flow.Store(false)
 	probe := time.NewTicker(publisherPaceProbe)
 	defer probe.Stop()
-	liveness := time.NewTimer(publisherPaceLiveness)
+	liveness := time.NewTimer(cmp.Or(s.paceLiveness, publisherPaceLiveness))
 	defer liveness.Stop()
 	for {
 		select {
@@ -67,6 +68,11 @@ func (s *Server) parkPublisher(sess *clientSession) bool {
 		}
 	}
 }
+
+// SetPublisherPaceLiveness replaces how long one park lasts before the reader
+// takes a packet anyway. A test whose subscriber is held on purpose sets it past
+// its own run, so a parked publisher stays parked. Call it before Start.
+func (s *Server) SetPublisherPaceLiveness(d time.Duration) { s.paceLiveness = d }
 
 func (c *clientSession) hasSubscriptions() bool {
 	c.subMu.Lock()

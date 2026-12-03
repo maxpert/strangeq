@@ -181,6 +181,14 @@ func (n *Node) removeLocal(group uint64, g *clusterraft.Group) error {
 	return g.Close()
 }
 
+// transferLeadership asks g to hand its leadership to target.
+func (n *Node) transferLeadership(ctx context.Context, id uint64, g *clusterraft.Group, target uint64) {
+	if observe := n.observeTransfer.Load(); observe != nil {
+		(*observe)(id, target)
+	}
+	_ = g.TransferLeadership(ctx, target)
+}
+
 func (n *Node) reconcile(id uint64, g *clusterraft.Group) {
 	st := g.Status()
 	if st.Leader != n.cfg.Peer.ID || len(st.Voters) < 1 {
@@ -216,7 +224,7 @@ func (n *Node) reconcile(id uint64, g *clusterraft.Group) {
 		}
 		for _, target := range wanted {
 			if target != st.Leader && !v.isDraining(target) && !n.excludedPeer(target) && g.CaughtUp(target) {
-				_ = g.TransferLeadership(ctx, target)
+				n.transferLeadership(ctx, id, g, target)
 				return
 			}
 		}
@@ -231,13 +239,13 @@ func (n *Node) reconcile(id uint64, g *clusterraft.Group) {
 	if v.isDraining(st.Leader) {
 		for _, target := range wanted {
 			if target != st.Leader && !v.isDraining(target) && !n.excludedPeer(target) && g.CaughtUp(target) {
-				_ = g.TransferLeadership(ctx, target)
+				n.transferLeadership(ctx, id, g, target)
 				return
 			}
 		}
 		return
 	}
 	if id != catalogID && len(wanted) > 0 && wanted[0] != st.Leader && !v.isDraining(wanted[0]) && !n.excludedPeer(wanted[0]) && g.CaughtUp(wanted[0]) {
-		_ = g.TransferLeadership(ctx, wanted[0])
+		n.transferLeadership(ctx, id, g, wanted[0])
 	}
 }

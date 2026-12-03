@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -28,20 +29,39 @@ type claimCountingNode struct {
 }
 
 // releaseGate holds every MQTT session-queue release a gateway submits, from
-// arm until open: a slow release, as when the queue's leader is far away.
+// arm until open: a slow release, as when the queue's leader is far away. While
+// a release is held it also records what the session's queue is asked: a
+// replacement that waits for the release polls the queue's depth; one that
+// does not opens a consumer.
 type releaseGate struct {
-	armed   atomic.Bool
-	reached chan struct{} // closed when the first release is held
-	once    sync.Once
-	opened  chan struct{}
+	armed    atomic.Bool
+	reached  chan struct{} // closed when the first release is held
+	once     sync.Once
+	opened   chan struct{}
+	polls    atomic.Int64
+	polled   chan struct{} // closed at the pollsWaiting-th describe after reached
+	consumed chan struct{} // closed when a consumer opens while armed
+	consume  sync.Once
 }
 
 func newReleaseGate() *releaseGate {
-	return &releaseGate{reached: make(chan struct{}), opened: make(chan struct{})}
+	return &releaseGate{
+		reached: make(chan struct{}), opened: make(chan struct{}),
+		polled: make(chan struct{}), consumed: make(chan struct{}),
+	}
 }
 
 func (g *releaseGate) arm()  { g.armed.Store(true) }
 func (g *releaseGate) open() { close(g.opened) }
+
+func closedChan(c chan struct{}) bool {
+	select {
+	case <-c:
+		return true
+	default:
+		return false
+	}
+}
 
 func (g *releaseGate) hold(ctx context.Context) {
 	if !g.armed.Load() {
@@ -54,11 +74,34 @@ func (g *releaseGate) hold(ctx context.Context) {
 	}
 }
 
+// pollsWaiting is how many describes of the session queue, after the release
+// is held, show a replacement polling for it. Opening a push session describes
+// the queue once per attempt and then opens; a replacement that waits for the
+// release describes it without end.
+const pollsWaiting = 5
+
+// observe records a command on a session queue while the gate is armed and
+// not yet open.
+func (g *releaseGate) observe(kind clusterqueue.QueueCommandKind) {
+	if !g.armed.Load() || closedChan(g.opened) {
+		return
+	}
+	switch kind {
+	case clusterqueue.DescribeQueue:
+		if closedChan(g.reached) && g.polls.Add(1) == pollsWaiting {
+			close(g.polled)
+		}
+	case clusterqueue.OpenQueueSession:
+		g.consume.Do(func() { close(g.consumed) })
+	}
+}
+
 func (n claimCountingNode) count(ctx context.Context, data []byte) {
 	command, err := clusterqueue.DecodeCommand(data)
 	if err != nil || !strings.HasPrefix(command.Queue, clustermqtt.OfflineSessionQueuePrefix) {
 		return
 	}
+	n.releases.observe(command.Kind)
 	switch command.Kind {
 	case clusterqueue.ClaimMessage, clusterqueue.ClaimBatch, clusterqueue.AckAndClaim:
 		n.claims.Add(1)
@@ -164,6 +207,19 @@ func (c *pushTestClient) publishes(quiet time.Duration) []*mqtt.PublishPacket {
 	}
 }
 
+// recvPublishes reads exactly n PUBLISH packets.
+func (c *pushTestClient) recvPublishes(n int) []*mqtt.PublishPacket {
+	c.t.Helper()
+	out := make([]*mqtt.PublishPacket, n)
+	for i := range out {
+		packet := c.recv(10 * time.Second)
+		p, ok := packet.(*mqtt.PublishPacket)
+		require.True(c.t, ok, "got %T", packet)
+		out[i] = p
+	}
+	return out
+}
+
 func (c *pushTestClient) subscribe(filter string) {
 	c.t.Helper()
 	c.send(&mqtt.SubscribePacket{PacketID: 1, Subscriptions: []mqtt.Subscription{{TopicFilter: filter, QoS: 1}}})
@@ -264,8 +320,9 @@ func TestMQTTClusterSessionQueuePushesWithinTheWindow(t *testing.T) {
 // A takeover with messages in flight, on the session's node and on another:
 // what the old connection held arrives exactly once more, with DUP and ahead of
 // the rest; nothing is lost; and the old connection gets nothing after the new
-// CONNACK. The old connection's release is held until the new session has had
-// time to consume: messages published before the takeover wait behind it.
+// CONNACK. The old connection's release is held until the new session is seen
+// waiting for it, polling the queue: it opens no consumer while the release is
+// held, so messages published before the takeover wait behind it.
 func TestMQTTClusterPushTakeoverRedeliversInFlightOnce(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -279,15 +336,18 @@ func TestMQTTClusterPushTakeoverRedeliversInFlightOnce(t *testing.T) {
 			old.subscribe(topic)
 			waitMQTTSubscription(t, nodes, clientID)
 			want := publishPushMessages(t, gateways[0], topic, 2*window+1)
-			held := old.publishes(150 * time.Millisecond)
-			require.Equal(t, want[:window], payloads(held))
+			require.Equal(t, want[:window], payloads(old.recvPublishes(window)))
 
 			releases.arm()
 			replacement, present := connectPushClient(t, gateways[tc.to], clientID, false, window)
 			require.True(t, present)
+			// The superseded connection gets DISCONNECT and is closed: nothing
+			// after the new CONNACK, the rest of the window included.
 			for {
-				p, err := old.tryRecv(time.Second)
+				p, err := old.tryRecv(10 * time.Second)
 				if err != nil {
+					var timeout net.Error
+					require.False(t, errors.As(err, &timeout) && timeout.Timeout(), "the superseded connection stays open")
 					break
 				}
 				disconnect, ok := p.(*mqtt.DisconnectPacket)
@@ -296,29 +356,38 @@ func TestMQTTClusterPushTakeoverRedeliversInFlightOnce(t *testing.T) {
 			}
 			select {
 			case <-releases.reached:
-			case <-time.After(5 * time.Second):
+			case <-time.After(10 * time.Second):
 				t.Fatal("the old connection never released its session")
 			}
-			// Whatever the new session receives while the release is held.
-			got := replacement.publishes(300 * time.Millisecond)
-			require.LessOrEqual(t, len(got), window)
-			replacement.ack(got)
+			select {
+			case <-releases.consumed:
+				t.Fatal("the new session opened a consumer while the old one's release was held")
+			case <-releases.polled:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the new session neither waited for the release nor consumed")
+			}
+			// Both may have happened; a consumer opened while held decides.
+			require.False(t, closedChan(releases.consumed), "the new session opened a consumer while the old one's release was held")
 			releases.open()
 
+			got := make([]*mqtt.PublishPacket, 0, len(want))
 			for len(got) < len(want) {
-				batch := replacement.publishes(300 * time.Millisecond)
-				require.NotEmpty(t, batch, "received %d of %d", len(got), len(want))
-				require.LessOrEqual(t, len(batch), window)
-				got = append(got, batch...)
-				replacement.ack(batch)
+				p := replacement.recvPublishes(1)
+				replacement.ack(p)
+				got = append(got, p...)
 			}
-			require.Empty(t, replacement.publishes(200*time.Millisecond), "nothing more")
 			// As in RabbitMQ, the old connection is gone before the new session
 			// consumes, so its flights are back in place first: same order.
 			require.Equal(t, want, payloads(got), "each message once, in queue order")
 			for i, p := range got {
 				require.Equal(t, i < window, p.Dup, "%s: DUP only on what the old connection held", p.Payload)
 			}
+			// Nothing more: a message published now is the next delivery.
+			marker := publishPushMessages(t, gateways[0], topic, 1)
+			next := replacement.recvPublishes(1)
+			require.Equal(t, marker, payloads(next), "no message arrives twice")
+			require.False(t, next[0].Dup)
+			replacement.ack(next)
 			require.Zero(t, claims.Load())
 		})
 	}

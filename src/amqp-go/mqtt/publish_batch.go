@@ -340,6 +340,7 @@ func (s *Server) handleBufferedPublishBatch(
 		windowBytes += result.packetBytes
 	}
 
+	sess.published.Add(uint64(count)) // #nosec G115 -- count is at most mqttPublishBatchLimit.
 	first := 0
 	var scratch [mqttPublishBatchLimit * 6]byte
 	wire := scratch[:0]

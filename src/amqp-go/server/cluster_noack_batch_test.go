@@ -455,7 +455,7 @@ func TestNoAckPartialAckHandsOffSettledPrefix(t *testing.T) {
 // message is delivered.
 func TestNoAckOrphanAckIsPursuedUntilItCommits(t *testing.T) {
 	r := newBorrowRig(t, 1, 1<<10, packRaw, false)
-	r.db.settleAttemptBound = 20 * time.Millisecond
+	r.db.settleAttemptBound.Store(int64(20 * time.Millisecond))
 	r.publish(r.orphan(), r.envs[0])
 	r.df.setFailAck(true)
 	c := r.consumer(10, true)

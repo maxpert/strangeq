@@ -555,7 +555,7 @@ func TestSessionWindowReplaysALostReplyUntilAnswered(t *testing.T) {
 	const bound = 20 * time.Millisecond
 	rt := newWindowRuntime()
 	h, entry, a := windowConsumer(t, rt, 4)
-	h.b.settleAttemptBound = bound
+	h.b.settleAttemptBound.Store(int64(bound))
 	s := entry.session
 	rt.setFate(func(int, clusterqueue.QueueCommand) orderedFate { return fateLoseReply })
 	s.wakeSettles(s.settles.push(clusterqueue.AckMessage, a[0:2]))
@@ -614,7 +614,7 @@ func TestSessionInPursuitEndsWithItsConsumer(t *testing.T) {
 		} {
 			t.Run(name+"/"+how, func(t *testing.T) {
 				r := newSessionRig(t, plainSubmitter, 8, 20)
-				r.h.b.settleAttemptBound = bound
+				r.h.b.settleAttemptBound.Store(int64(bound))
 				release := r.rt.holdReplies()
 				t.Cleanup(release)
 				settle(r)

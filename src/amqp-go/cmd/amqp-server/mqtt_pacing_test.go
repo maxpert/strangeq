@@ -7,27 +7,39 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maxpert/amqp-go/internal/cluster"
+	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/mqtt"
+	"github.com/maxpert/amqp-go/server"
 	"github.com/stretchr/testify/require"
 )
 
-// A publisher whose subscriber's queue is over its mark, with that subscriber
-// draining, is paced: the gateway stops reading it, as RabbitMQ's credit flow
-// blocks a publishing connection whose queue is behind, and as the AMQP
-// producer-only reader gate does. So the messages a publisher has had
-// acknowledged and the subscriber has not yet received stay near the queue's
-// 8 MiB mark (128 messages of 64 KiB), instead of the whole burst.
+// A publisher whose subscriber's queue is over its mark is paced: the gateway
+// stops reading it, as RabbitMQ's credit flow blocks a publishing connection
+// whose queue is behind, and as the AMQP producer-only reader gate does. The
+// subscriber is held, so nothing drains: the publisher parks, and what the
+// gateway has taken from it stays near the queue's 8 MiB mark (128 messages of
+// 64 KiB) instead of the whole burst. Released, the subscriber gets every
+// message once and in order, and the publisher every acknowledgment.
 func TestMQTTPublisherIsPacedToItsSubscribersQueue(t *testing.T) {
 	const (
-		total     = 600
-		payload   = 64 << 10
-		topic     = "paced/one"
-		drainStep = 4 * time.Millisecond
-		// The mark (128) plus what is admitted before a verdict arrives: one
-		// publish batch per read and the queue's pending batches.
-		bound = 320
+		total   = 400
+		payload = 64 << 10
+		topic   = "paced/one"
+		mark    = (8 << 20) / payload // the cluster depth gate's byte mark
+		// The mark, the subscriber's window that left Ready, and what is taken
+		// before a verdict arrives: the queue's pending batches and the
+		// reader's own window, each four publish batches of bytes.
+		bound = mark + mqtt.DefaultPrefetch + 2*4*clusterqueue.MaxPublishBatchBytes/payload
 	)
-	_, gateways := startMQTTPeerFixture(t)
+	// The held subscriber is not a stalled one, and a parked publisher stays
+	// parked: only the queue's depth decides.
+	_, gateways := startMQTTPeerFixtureWithSubmitter(t, nil,
+		func(node *cluster.Node) server.ClusterSubmitter { return node },
+		func(broker *server.ClusterBroker, gateway *mqtt.Server) {
+			broker.SetDepthStallWindow(time.Hour)
+			gateway.SetPublisherPaceLiveness(time.Hour)
+		})
 
 	sub, _ := connectPushClient(t, gateways[1], "paced-subscriber", true, 0)
 	sub.subscribe(topic)
@@ -61,21 +73,35 @@ func TestMQTTPublisherIsPacedToItsSubscribersQueue(t *testing.T) {
 		}
 	}()
 
-	flow := watchFlow(t, gateways[0], "paced-publisher")
-	maxAhead := int64(0)
+	view := func() mqtt.ClientView {
+		for _, v := range gateways[0].ClientViews() {
+			if v.ClientID == "paced-publisher" {
+				return v
+			}
+		}
+		return mqtt.ClientView{}
+	}
+	// Either the gateway parks the publisher, or it takes the whole burst.
+	require.Eventually(t, func() bool { return view().Flow || acked.Load() == total },
+		30*time.Second, time.Millisecond)
+	parked := view()
+	require.True(t, parked.Flow, "the publisher is parked while its subscriber's queue is over the mark (%d of %d acknowledged)", acked.Load(), total)
+	// Parked, the gateway takes nothing more, and it has acknowledged every
+	// publish it took before it parked.
+	require.LessOrEqual(t, parked.Published, uint64(bound), "the gateway took no more than the mark and its batches")
+	require.Eventually(t, func() bool { return uint64(acked.Load()) == parked.Published },
+		10*time.Second, time.Millisecond, "every publish taken before the park is acknowledged")
+	require.Equal(t, parked.Published, view().Published, "a parked publisher is not read")
+	require.True(t, view().Flow, "the publisher stays parked while its subscriber is held")
+
 	for i := range total {
 		p, ok := sub.recv(10 * time.Second).(*mqtt.PublishPacket)
 		require.True(t, ok)
 		require.Equal(t, uint32(i), binary.BigEndian.Uint32(p.Payload), "in order, exactly once")
-		maxAhead = max(maxAhead, acked.Load()-int64(i+1))
-		time.Sleep(drainStep)
 		sub.send(&mqtt.PubAckPacket{PacketID: p.PacketID})
 	}
 	require.NoError(t, <-written)
-	require.Eventually(t, func() bool { return acked.Load() == total }, 5*time.Second, 10*time.Millisecond)
-	require.LessOrEqual(t, maxAhead, int64(bound),
-		"acknowledged but undelivered messages stay near the queue's mark")
-	require.True(t, flow(), "the paced publisher is shown in state flow")
+	require.Eventually(t, func() bool { return acked.Load() == total }, 10*time.Second, time.Millisecond)
 }
 
 // A session with subscriptions is never parked, even when it publishes to its

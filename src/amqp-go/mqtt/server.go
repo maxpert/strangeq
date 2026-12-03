@@ -229,6 +229,7 @@ type clientSession struct {
 	offlineWritten func()
 	ingress        *mqttIngressReader // read-loop owned; started lazily for durable QoS 1 ingress
 	pacer          publishPacer
+	published      atomic.Uint64 // PUBLISH packets read and handled
 }
 
 type offlineDelivery struct {
@@ -625,6 +626,9 @@ type ClientView struct {
 	// Flow is set while credit flow holds the client's reader: RabbitMQ
 	// reports such a connection in state flow.
 	Flow bool
+	// Published counts the PUBLISH packets the session has read and handled,
+	// RabbitMQ's publish count for the connection.
+	Published uint64
 }
 
 type scheduledWill struct {
@@ -667,6 +671,9 @@ type Server struct {
 
 	bridgeMu        sync.RWMutex
 	bridgePublisher BridgePublisher
+
+	// paceLiveness overrides publisherPaceLiveness when set.
+	paceLiveness time.Duration
 }
 
 func (s *Server) storeContext() (context.Context, context.CancelFunc) {
@@ -937,6 +944,7 @@ func (s *Server) ClientViews() []ClientView {
 			ConnectedAt:   c.connectedAt,
 			Subscriptions: subs,
 			Flow:          c.pacer.flow.Load(),
+			Published:     c.published.Load(),
 		})
 	}
 	s.clientsMu.RUnlock()
@@ -1574,6 +1582,7 @@ func (s *Server) refillReplacementSession(previous *clientSession) {
 }
 
 func (s *Server) handlePublish(sess *clientSession, p *PublishPacket) bool {
+	sess.published.Add(1)
 	if !IsValidTopicName(p.Topic) {
 		return false
 	}

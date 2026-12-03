@@ -123,6 +123,10 @@ type Node struct {
 	asyncPropose func(ctx context.Context, g *clusterraft.Group, data []byte) (func(context.Context) ([]byte, error), error)
 	// observeGatewayRound sees each round of the gateway loop.
 	observeGatewayRound func(swept bool)
+	// gatewaySweepEvery replaces gatewaySweepInterval when nonzero (ns).
+	gatewaySweepEvery atomic.Int64
+	// observeTransfer sees each leadership transfer reconcile asks for.
+	observeTransfer atomic.Pointer[func(group, target uint64)]
 	// boot identifies this process among the node's lives: its start time in
 	// nanoseconds, never persisted, so a later process has a larger one. It is
 	// ordered rather than random on purpose: a node restarted within one probe

@@ -119,6 +119,9 @@ func (s *journalGroupStore) fenceJournal(end int64) error {
 	if err != nil {
 		return err
 	}
+	if s.node.fenceHook != nil {
+		s.node.fenceHook()
+	}
 	if completion := <-result; completion.err != nil {
 		return completion.err
 	}

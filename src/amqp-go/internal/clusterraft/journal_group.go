@@ -51,6 +51,7 @@ type journalGroupNode struct {
 	syncFile         func(*os.File) error
 	syncDir          func(string) error
 	stageHook        func(step int) // Test seam: observes stageRefCheckpoint crash points.
+	fenceHook        func()         // Test seam: a pinned-body fence has enqueued its sync and is about to wait.
 	lastPressureKick atomic.Int64   // Unix ns of the last writer wake by kickPressureMaintenance.
 }
 

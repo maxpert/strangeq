@@ -96,7 +96,7 @@ func TestPursuitOutlastsAnOutageAndDeadLettersOnce(t *testing.T) {
 	const bound = 50 * time.Millisecond
 	rt := newWindowRuntime()
 	h := newFrameHarness(t, windowDeadLetters{rt}, 1)
-	h.b.settleAttemptBound = bound
+	h.b.settleAttemptBound.Store(int64(bound))
 	deadLetterSource(h)
 	h.publish("source", "a", "b")
 	h.start()
@@ -141,7 +141,7 @@ func TestPursuitReplaysAHungReplyWithinOneBound(t *testing.T) {
 	const bound = 50 * time.Millisecond
 	rt := newWindowRuntime()
 	h := newFrameHarness(t, rt, 1)
-	h.b.settleAttemptBound = bound
+	h.b.settleAttemptBound.Store(int64(bound))
 	h.declare(windowQueue, nil)
 	h.publish(windowQueue, "a", "b")
 	h.start()
@@ -183,7 +183,7 @@ func TestPursuitOfASlowSettlementKeepsTheConnection(t *testing.T) {
 			rt := newWindowRuntime()
 			h := newFrameHarness(t, rt, 1)
 			h.srv.TransactionManager = NewClusterTransactionManager(h.b)
-			h.b.settleAttemptBound = bound
+			h.b.settleAttemptBound.Store(int64(bound))
 			h.declare(windowQueue, nil)
 			h.publish(windowQueue, "a")
 			h.start()
@@ -246,7 +246,7 @@ func TestPursuitEndsOnACertainAnswer(t *testing.T) {
 	const bound = 50 * time.Millisecond
 	t.Run("session released", func(t *testing.T) {
 		r := newSessionRig(t, plainSubmitter, 1, 1)
-		r.h.b.settleAttemptBound = bound
+		r.h.b.settleAttemptBound.Store(int64(bound))
 		release := r.rt.holdReplies()
 		t.Cleanup(release)
 		r.rt.setFate(func(n int, _ clusterqueue.QueueCommand) orderedFate { return pickFate([]orderedFate{fateDrop}, n) })
@@ -269,7 +269,7 @@ func TestPursuitEndsOnACertainAnswer(t *testing.T) {
 	})
 	t.Run("queue deleted", func(t *testing.T) {
 		r := newSessionRig(t, plainSubmitter, 1, 1)
-		r.h.b.settleAttemptBound = bound
+		r.h.b.settleAttemptBound.Store(int64(bound))
 		release := r.rt.holdReplies()
 		t.Cleanup(release)
 		r.ack(0)
@@ -293,7 +293,7 @@ func TestPursuitReplaysAWindowInOrder(t *testing.T) {
 	const bound = 50 * time.Millisecond
 	rt := newWindowRuntime()
 	h := newFrameHarness(t, windowDeadLetters{rt}, 8)
-	h.b.settleAttemptBound = bound
+	h.b.settleAttemptBound.Store(int64(bound))
 	deadLetterSource(h)
 	want := []string{"m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7"}
 	h.publish("source", want...)
@@ -352,7 +352,7 @@ func TestPursuitOfASlowLocalCommitKeepsTheConsumer(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			submitter, rt := tc.build(t)
 			h := newFrameHarness(t, submitter, 1)
-			h.b.settleAttemptBound = bound
+			h.b.settleAttemptBound.Store(int64(bound))
 			h.declare(windowQueue, nil)
 			h.publish(windowQueue, "a", "b")
 			h.start()
@@ -385,7 +385,7 @@ func TestPursuitOfASlowNoAckClaimKeepsTheConsumer(t *testing.T) {
 	const bound = 50 * time.Millisecond
 	rt := newWindowRuntime()
 	h := newFrameHarness(t, rt, 0)
-	h.b.settleAttemptBound = bound
+	h.b.settleAttemptBound.Store(int64(bound))
 	h.declare(windowQueue, nil)
 	h.start()
 	release := rt.holdReplies()
@@ -415,7 +415,7 @@ func TestSessionInPursuitEndsWithTheBroker(t *testing.T) {
 	const bound = 50 * time.Millisecond
 	earlier := pursuersAndDispatchers()
 	r := newSessionRig(t, plainSubmitter, 8, 20)
-	r.h.b.settleAttemptBound = bound
+	r.h.b.settleAttemptBound.Store(int64(bound))
 	release := r.rt.holdReplies()
 	t.Cleanup(release)
 	r.ack(0)
@@ -467,7 +467,7 @@ func TestPursuitWarnsOncePerQueueAndCountsOnlyPursuits(t *testing.T) {
 		r := newSessionRig(t, plainSubmitter, 8, 20)
 		core, logs := observer.New(zap.WarnLevel)
 		r.h.b.log = zap.New(core)
-		r.h.b.settleAttemptBound = bound
+		r.h.b.settleAttemptBound.Store(int64(bound))
 		release := r.rt.holdReplies()
 		t.Cleanup(release)
 		r.ack(0)
@@ -481,7 +481,7 @@ func TestPursuitWarnsOncePerQueueAndCountsOnlyPursuits(t *testing.T) {
 	})
 	t.Run("in place", func(t *testing.T) {
 		r := newSessionRig(t, func(rt *windowRuntime) ClusterSubmitter { return rt.withoutOrder() }, 8, 20)
-		r.h.b.settleAttemptBound = 10 * bound
+		r.h.b.settleAttemptBound.Store(int64(10 * bound))
 		r.rt.latency = 4 * bound
 		r.ack(0)
 		r.inflight(1)

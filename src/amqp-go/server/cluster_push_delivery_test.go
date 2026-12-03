@@ -839,7 +839,7 @@ func TestPushSettleSlowerThanTheRPCDeadlineKeepsTheConsumer(t *testing.T) {
 	const bound = 50 * time.Millisecond
 	rt := newPushRuntime(t, true)
 	h := newFrameHarness(t, rt, 4)
-	h.b.settleAttemptBound = bound
+	h.b.settleAttemptBound.Store(int64(bound))
 	h.declare("jobs", nil)
 	h.publish("jobs", "a")
 	h.start()

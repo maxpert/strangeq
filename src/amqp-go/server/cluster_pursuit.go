@@ -53,10 +53,18 @@ func (c connLife) Err() error {
 // attemptBound is how long one attempt waits for a command's reply before the
 // session replays it.
 func (b *ClusterBroker) attemptBound() time.Duration {
-	if b.settleAttemptBound > 0 {
-		return b.settleAttemptBound
+	if bound := b.settleAttemptBound.Load(); bound > 0 {
+		return time.Duration(bound)
 	}
 	return clusterRPCDeadline
+}
+
+// SetSettleAttemptBound replaces how long one attempt of a session command
+// waits for its commit before the session replays it, the 4 s commit bound. A
+// test that holds a quorum outage past the bound sets it short, so the outage
+// it needs is short too.
+func (b *ClusterBroker) SetSettleAttemptBound(bound time.Duration) {
+	b.settleAttemptBound.Store(int64(bound))
 }
 
 // teardownContext bounds a consumer's teardown (cancel, close, exit): the

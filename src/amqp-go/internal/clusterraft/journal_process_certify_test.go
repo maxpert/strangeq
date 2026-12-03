@@ -249,16 +249,28 @@ func TestStrictCheckpointFencesStillWaitForARoot(t *testing.T) {
 		node.writer.durability.strict.Store(true)
 		store.processRoots.process.Store(false)
 		require.False(t, store.durableThrough(span.end), "the span is not durable before the fence runs")
+		// The fence either reaches the journal and waits on the held sync, or
+		// returns without it. Nothing else releases the hold, so whichever
+		// happens first decides the test, not the machine's speed.
+		waiting := make(chan struct{})
+		var waitOnce sync.Once
+		node.fenceHook = func() { waitOnce.Do(func() { close(waiting) }) }
+		t.Cleanup(func() { node.fenceHook = nil })
 		staged := make(chan struct{})
-		go func() { defer close(staged); stage(process, span) }()
+		var durableAtReturn bool
+		go func() {
+			defer close(staged)
+			stage(process, span)
+			durableAtReturn = store.durableThrough(span.end)
+		}()
 		select {
 		case <-staged:
-			t.Fatal("after activation the fence waits for the journal")
-		case <-time.After(300 * time.Millisecond):
+			t.Fatal("after activation the fence returned without waiting for the held journal sync")
+		case <-waiting:
 		}
 		release()
 		<-staged
-		require.True(t, store.durableThrough(span.end), "after activation the fence waits for a root")
+		require.True(t, durableAtReturn, "after activation the fence returns only once its pinned bodies are durable")
 	})
 }
 

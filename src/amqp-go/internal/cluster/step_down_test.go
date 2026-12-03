@@ -1,8 +1,9 @@
 package cluster
 
 import (
-	"context"
+	"fmt"
 	"math"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -27,9 +28,12 @@ func TestNodePastItsRefusalLineHandsOffItsShards(t *testing.T) {
 		}
 		return 0
 	}
+	// Every shard is led by its preferred leader, the one reconcile would hand
+	// it back to.
 	require.Eventually(t, func() bool {
+		v := c.nodes[0].view()
 		for id := uint64(1); id <= shards; id++ {
-			if leaderOf(id) == 0 {
+			if leaderOf(id) == 0 || leaderOf(id) != desiredMembers(v, id)[0] {
 				return false
 			}
 		}
@@ -47,32 +51,15 @@ func TestNodePastItsRefusalLineHandsOffItsShards(t *testing.T) {
 
 	// The full node and the excluded one report rooms past their refusal
 	// lines, and the roomy one reports room. A base above any real send keeps
-	// these in place of the statuses real traffic records.
+	// these in place of the statuses real traffic records, and a report time an
+	// hour ahead keeps them fresh for the whole run, however slow it is.
 	line := full.pressure.refusalLine()
-	ctx, stop := context.WithCancel(t.Context())
-	var reporting sync.WaitGroup
-	t.Cleanup(func() { stop(); reporting.Wait() })
-	report := func() {
-		now := time.Now()
-		for _, n := range c.nodes {
-			n.pressure.peer(fullID).record(pressuredStatus(line, 1), math.MaxInt64, now)
-			n.pressure.peer(excluded).record(pressuredStatus(line-miB, 1), math.MaxInt64, now)
-			n.pressure.peer(roomy).record(peerStatus{room: 512 * miB, k: 1}, math.MaxInt64, now)
-		}
+	at := time.Now().Add(time.Hour)
+	for _, n := range c.nodes {
+		n.pressure.peer(fullID).record(pressuredStatus(line, 1), math.MaxInt64, at)
+		n.pressure.peer(excluded).record(pressuredStatus(line-miB, 1), math.MaxInt64, at)
+		n.pressure.peer(roomy).record(peerStatus{room: 512 * miB, k: 1}, math.MaxInt64, at)
 	}
-	report()
-	reporting.Go(func() {
-		tick := time.NewTicker(100 * time.Millisecond)
-		defer tick.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-tick.C:
-				report()
-			}
-		}
-	})
 
 	require.Eventually(t, func() bool {
 		full.handOffLeadership(time.Now())
@@ -83,14 +70,34 @@ func TestNodePastItsRefusalLineHandsOffItsShards(t *testing.T) {
 		}
 		return true
 	}, 20*time.Second, 100*time.Millisecond, "the full node never handed its shards to the voter with room")
-	// Reconcile runs every 250 ms on every leader and would hand a shard back
-	// to its preferred leader.
-	for range 12 {
-		time.Sleep(250 * time.Millisecond)
-		for _, id := range led {
-			require.Equal(t, roomy, leaderOf(id), "shard %d left the voter with room", id)
+	// Reconcile on every leader would hand a shard back to its preferred
+	// leader. Run it on every node for every shard handed off: no node asks
+	// for a transfer to a node that is excluded.
+	var mu sync.Mutex
+	var back []string
+	observe := func(group, target uint64) {
+		if slices.Contains(led, group) && (target == fullID || target == excluded) {
+			mu.Lock()
+			back = append(back, fmt.Sprintf("shard %d to node %d", group, target))
+			mu.Unlock()
 		}
 	}
+	for _, n := range c.nodes {
+		n.observeTransfer.Store(&observe)
+	}
+	for _, n := range c.nodes {
+		for _, id := range led {
+			if g := n.group(id); g != nil {
+				n.reconcile(id, g)
+			}
+		}
+	}
+	for _, n := range c.nodes {
+		n.observeTransfer.Store(nil)
+	}
+	mu.Lock()
+	require.Empty(t, back, "a leader handed a shard back to an excluded node")
+	mu.Unlock()
 }
 
 // Only voters with fresh, positive room that are not excluded are hand-off

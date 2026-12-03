@@ -26,11 +26,13 @@ func startMQTTPeerFixtureWithAuth(t *testing.T, auth mqtt.Authenticator) ([]*clu
 }
 
 // startMQTTPeerFixtureWithSubmitter gives each gateway's broker the submitter
-// submit makes of its node.
+// submit makes of its node. Each configure sees a gateway and its broker
+// before the gateway starts.
 func startMQTTPeerFixtureWithSubmitter(
 	t *testing.T,
 	auth mqtt.Authenticator,
 	submit func(*cluster.Node) server.ClusterSubmitter,
+	configure ...func(*server.ClusterBroker, *mqtt.Server),
 ) ([]*cluster.Node, []*mqtt.Server) {
 	t.Helper()
 	fixtures := newTestCluster(t, 3, 3, 1)
@@ -54,8 +56,12 @@ func startMQTTPeerFixtureWithSubmitter(
 	for i := range gateways {
 		node := nodes[i]
 		cfg := mqtt.Config{Address: "127.0.0.1:0", Authenticator: auth}
-		gateway, err := newMQTTGateway(&cfg, node, server.NewClusterBroker(submit(node)))
+		broker := server.NewClusterBroker(submit(node))
+		gateway, err := newMQTTGateway(&cfg, node, broker)
 		require.NoError(t, err)
+		for _, f := range configure {
+			f(broker, gateway)
+		}
 		require.NoError(t, gateway.Start())
 		gateways[i] = gateway
 		t.Cleanup(func() {

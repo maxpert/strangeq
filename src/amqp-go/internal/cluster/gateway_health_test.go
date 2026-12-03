@@ -113,11 +113,11 @@ func TestGatewayVerdicts(t *testing.T) {
 func TestGatewaySweepIsDue(t *testing.T) {
 	now := time.Unix(100, 0)
 	led := map[uint64]bool{4: true}
-	require.True(t, sweepDue(true, led, led, now, now), "a verdict changed")
-	require.True(t, sweepDue(false, led, map[uint64]bool{}, now, now), "a group was gained")
-	require.True(t, sweepDue(false, led, led, now.Add(-gatewaySweepInterval), now), "the interval passed")
-	require.False(t, sweepDue(false, led, led, now.Add(-time.Second), now))
-	require.False(t, sweepDue(false, map[uint64]bool{}, led, now, now), "losing a group is no reason")
+	require.True(t, sweepDue(true, led, led, now, now, gatewaySweepInterval), "a verdict changed")
+	require.True(t, sweepDue(false, led, map[uint64]bool{}, now, now, gatewaySweepInterval), "a group was gained")
+	require.True(t, sweepDue(false, led, led, now.Add(-gatewaySweepInterval), now, gatewaySweepInterval), "the interval passed")
+	require.False(t, sweepDue(false, led, led, now.Add(-time.Second), now, gatewaySweepInterval))
+	require.False(t, sweepDue(false, map[uint64]bool{}, led, now, now, gatewaySweepInterval), "losing a group is no reason")
 }
 
 // gatewayTestMachine applies "open:<node>:<boot>" and the test hook's
@@ -231,6 +231,8 @@ func startGatewayCluster(t *testing.T, shards uint64) *gatewayCluster {
 			c.rounds.Add(1)
 			if swept && i == 0 {
 				c.swept.Add(1)
+				// sweepOnce: the rescan it asked for has run; none follows.
+				n.gatewaySweepEvery.CompareAndSwap(sweepNow, int64(time.Hour))
 			}
 		}
 		c.nodes[i] = n
@@ -240,6 +242,20 @@ func startGatewayCluster(t *testing.T, shards uint64) *gatewayCluster {
 		require.Eventually(t, func() bool { return n.Ready() == nil }, 8*time.Second, 20*time.Millisecond)
 	}
 	return c
+}
+
+// sweepNow is the sweep interval that makes node 1's next tick rescan.
+const sweepNow = 1
+
+// sweepOnce has node 1's next tick rescan its groups, once, and returns the
+// count of tick sweeps after it. Until the next sweepOnce no rescan follows,
+// so whatever is released after it was released by a verdict or completion.
+func (c *gatewayCluster) sweepOnce(t *testing.T) int64 {
+	t.Helper()
+	before := c.swept.Load()
+	c.nodes[0].gatewaySweepEvery.Store(sweepNow)
+	require.Eventually(t, func() bool { return c.swept.Load() > before }, 10*time.Second, time.Millisecond)
+	return c.swept.Load()
 }
 
 // queuesByGroup names one queue per group.
@@ -350,13 +366,21 @@ func TestGatewaySweepIsEventDriven(t *testing.T) {
 }
 
 // More dead gateways than proposals in flight are all released without the
-// periodic rescan: a completion with work skipped sweeps at once.
+// periodic rescan: a completion with work skipped sweeps at once. One rescan
+// finds them all; no other follows.
 func TestGatewayDownFanOutIsNotTickBound(t *testing.T) {
 	const shards = 8
 	c := startGatewayCluster(t, shards)
+	c.nodes[0].gatewaySweepEvery.Store(int64(time.Hour))
 	_, boot3 := c.nodes[2].Gateway()
 	queues := queuesByGroup(shards)
 	led := ledByNode1(t, c, shards)
+	// A canary proves node 1 has verified node 3's boot, so no verdict sweeps
+	// the opens below before the rescan does.
+	canary := fmt.Sprintf("3:%d", boot3-1000)
+	submitGatewayOpen(t, c.nodes[0], queues[led[0]], "open:"+canary)
+	c.sweepOnce(t)
+	require.Eventually(t, func() bool { return c.downs(1, led[0], canary) > 0 }, 10*time.Second, time.Millisecond)
 	// Twice the cap of node 3's earlier lives (E1: older than its verified
 	// boot) on groups node 1 leads.
 	var dead []string
@@ -378,9 +402,10 @@ func TestGatewayDownFanOutIsNotTickBound(t *testing.T) {
 		}
 		return count
 	}
-	require.Eventually(t, func() bool { return released() > 0 }, 2*gatewaySweepInterval, time.Millisecond)
-	swept := c.swept.Load()
-	require.Eventually(t, func() bool { return released() == len(dead) }, 2*time.Second, time.Millisecond)
+	require.Zero(t, released(), "nothing is released before a rescan finds the opens")
+	swept := c.sweepOnce(t)
+	require.Eventually(t, func() bool { return released() == len(dead) }, 10*time.Second, time.Millisecond,
+		"every dead gateway is released without another rescan")
 	require.Equal(t, swept, c.swept.Load(), "no wait for the rescan")
 }
 

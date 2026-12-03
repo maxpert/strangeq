@@ -496,9 +496,6 @@ func TestDropBeforeTickerSparesTheResubmission(t *testing.T) {
 // while Raft traffic through the same proxies keeps the cluster healthy. Both
 // nodes advertise a proxy so the test does not depend on who wins the election.
 func TestReplyDropProxySurfacesErrUncertainFromNodeSubmit(t *testing.T) {
-	if testing.Short() {
-		t.Skip("starts a 2-node cluster")
-	}
 	const queue = "fault-proxy"
 	proxies := make([]*replyDropProxy, 2)
 	advertise := map[int]string{}
