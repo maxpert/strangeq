@@ -698,6 +698,13 @@ func (b *bench) runTimed(runCtx context.Context) benchResult {
 	// The per-second series runs across warm-up, window and drain, stopping
 	// when consumeCtx is canceled below.
 	b.begin(consumeCtx)
+	// With no warm-up the window opens at the release: snap before it, as the
+	// backlog consume phase does, or the first messages land before the window.
+	var s0 snap
+	if cfg.warmup == 0 {
+		s0 = b.snap()
+		b.update(func(r *benchResult) { r.start = s0 })
+	}
 	start.release()
 
 	// producersDone closes when every producer has returned, confirms drained;
@@ -711,15 +718,17 @@ func (b *bench) runTimed(runCtx context.Context) benchResult {
 
 	// 1. The window opens at the end of the warm-up (sooner if publishing
 	//    already ended) and closes when publishing ends.
-	warm := time.NewTimer(time.Until(winStart))
-	select {
-	case <-warm.C:
-	case <-pubCtx.Done():
-	case <-producersDone:
+	if cfg.warmup > 0 {
+		warm := time.NewTimer(time.Until(winStart))
+		select {
+		case <-warm.C:
+		case <-pubCtx.Done():
+		case <-producersDone:
+		}
+		warm.Stop()
+		s0 = b.snap()
+		b.update(func(r *benchResult) { r.start = s0 })
 	}
-	warm.Stop()
-	s0 := b.snap()
-	b.update(func(r *benchResult) { r.start = s0 })
 	select {
 	case <-pubCtx.Done():
 	case <-producersDone:
