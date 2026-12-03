@@ -77,6 +77,12 @@ type journalGroupStore struct {
 	// stopped Group can skip publication, but close runs after its worker
 	// exits and must then preserve the durable delta for the next owner.
 	staged *stagedJournalWrite
+	// Writes submitted and not yet published, under the Group mutex. While
+	// any is in flight the next write is planned against the tail they leave:
+	// plannedHard and plannedSuffix, the entry count after the snapshot.
+	inFlight      int
+	plannedHard   *pb.HardState
+	plannedSuffix int
 	// The Group sets configIndex and owns the rest under its mutex; Raft's
 	// Snapshot() call arrives with that mutex held.
 	configIndex      func() uint64
@@ -241,40 +247,36 @@ func (n *journalGroupNode) persistMode(group uint64, op journalGroupOp, processE
 }
 
 func (n *journalGroupNode) persistModePrepared(group uint64, op journalGroupOp, processEligible, immutableReady bool) (journalGroupDelta, error) {
-	size, err := op.size()
+	var delta journalGroupDelta
+	result, err := n.submitModePrepared(group, op, processEligible, immutableReady, &delta)
 	if err != nil {
 		return journalGroupDelta{}, err
 	}
-	var delta journalGroupDelta
+	if completion := <-result; completion.err != nil {
+		return journalGroupDelta{}, completion.err
+	}
+	return delta, nil
+}
+
+// submitModePrepared enqueues op; the writer fills delta before it completes.
+func (n *journalGroupNode) submitModePrepared(group uint64, op journalGroupOp, processEligible, immutableReady bool, delta *journalGroupDelta) (<-chan journalCompletion, error) {
+	size, err := op.size()
+	if err != nil {
+		return nil, err
+	}
 	preparedProcess := processEligible && n.writer.preparedProcessAllowed()
 	preparedStrict := !processEligible && size >= journalFrameCRCReuseMinBytes
 	if immutableReady && (preparedProcess || preparedStrict) && op.canPrepareJournalRecord() {
 		if !processEligible {
 			op.bodyCRCRanges = nil
 		}
-		result, err := n.writer.enqueuePreparedWithMode(group, size, processEligible, &delta, op)
-		if err != nil {
-			return journalGroupDelta{}, err
-		}
-		completion := <-result
-		if completion.err != nil {
-			return journalGroupDelta{}, completion.err
-		}
-		return delta, nil
+		return n.writer.enqueuePreparedWithMode(group, size, processEligible, delta, op)
 	}
-	result, err := n.writer.enqueueEncodedMode(group, size, !processEligible, processEligible, &delta, func(body []byte) error {
+	return n.writer.enqueueEncodedMode(group, size, !processEligible, processEligible, delta, func(body []byte) error {
 		var encodeErr error
-		delta, encodeErr = op.encode(body)
+		*delta, encodeErr = op.encode(body)
 		return encodeErr
 	})
-	if err != nil {
-		return journalGroupDelta{}, err
-	}
-	completion := <-result
-	if completion.err != nil {
-		return journalGroupDelta{}, completion.err
-	}
-	return delta, nil
 }
 
 func (n *journalGroupNode) inventorySnapshots() error {
@@ -587,16 +589,34 @@ func (s *journalGroupStore) Snapshot() (*pb.Snapshot, error) {
 }
 
 func (s *journalGroupStore) planReady(ready raft.Ready) (readyWrite, error) {
-	hard := s.state.hard
-	if s.pendingCommit != 0 {
-		hard = s.pendingHardState()
+	hard, suffix := s.state.hard, len(s.state.entries)
+	if s.inFlight != 0 {
+		hard, suffix = s.plannedHard, s.plannedSuffix
+	}
+	if s.pendingCommit > hard.GetCommit() {
+		hard = &pb.HardState{Term: hard.Term, Vote: hard.Vote, Commit: new(s.pendingCommit)}
 		if raft.IsEmptyHardState(ready.HardState) {
 			// Include the current commit floor even when Raft has no new
 			// HardState. This also fences response-only appends carrying debt.
 			ready.HardState = hard
 		}
 	}
-	return planGroupReady(ready, hard, s.state.snapshot.metadata, len(s.state.entries))
+	write, err := planGroupReady(ready, hard, s.state.snapshot.metadata, suffix)
+	write.processEligible = err == nil && s.processReadyEligible(write)
+	return write, err
+}
+
+// planSubmitted moves the planned tail past a write the Group hands to its
+// writer. Only writes that keep the log and its snapshot are submitted.
+func (s *journalGroupStore) planSubmitted(write readyWrite) {
+	if s.inFlight == 0 {
+		s.plannedSuffix = len(s.state.entries)
+	}
+	s.inFlight++
+	s.plannedHard = write.hard
+	if count := len(write.ready.Entries); count != 0 {
+		s.plannedSuffix = int(write.offset) + count
+	}
 }
 
 func (s *journalGroupStore) pendingHardState() *pb.HardState {
@@ -642,11 +662,31 @@ func (s *journalGroupStore) raiseCommitFloor(index uint64) {
 }
 
 func (s *journalGroupStore) persistReady(write readyWrite) (journalGroupDelta, error) {
+	var delta journalGroupDelta
+	submitted, err := s.submitReady(write, &delta)
+	if err != nil {
+		return journalGroupDelta{}, err
+	}
+	return delta, s.awaitReady(submitted)
+}
+
+// submittedReady is a write handed to the journal writer and not yet durable.
+type submittedReady struct {
+	write   readyWrite
+	result  <-chan journalCompletion
+	delta   *journalGroupDelta
+	adopted *snapshotInstall
+}
+
+// submitReady hands write to the journal writer, which fills delta once it is
+// durable. A group submits in log order, and awaits in the same order.
+func (s *journalGroupStore) submitReady(write readyWrite, delta *journalGroupDelta) (submittedReady, error) {
+	*delta = journalGroupDelta{}
 	ready := write.ready
 	if !needsDurableWrite(ready) {
-		// A group never submits its next operation before publication of its
-		// preceding synced operation, so a response-only Ready is fenced.
-		return journalGroupDelta{}, nil
+		// Nothing precedes a response-only Ready unpublished: the Group
+		// submits one only with no write in flight.
+		return submittedReady{}, nil
 	}
 	var snapshot journalSnapshotRef
 	var adopted *snapshotInstall
@@ -662,22 +702,43 @@ func (s *journalGroupStore) persistReady(write readyWrite) (journalGroupDelta, e
 			snapshot, err = s.node.stageSnapshot(ready.Snapshot)
 		}
 		if err != nil {
-			return journalGroupDelta{}, err
+			return submittedReady{}, err
 		}
 	}
-	delta, err := s.node.persistModePrepared(s.group, journalGroupOp{
+	result, err := s.node.submitModePrepared(s.group, journalGroupOp{
 		kind: journalGroupReady, hard: ready.HardState, snapshot: snapshot, entries: ready.Entries,
 		bodyCRCRanges: s.bodyCRCRanges,
-	}, s.processReadyEligible(write), true)
+	}, write.processEligible, true, delta)
 	if err != nil {
-		return journalGroupDelta{}, err
+		return submittedReady{}, err
 	}
-	if adopted != nil {
-		s.finishAdopt(adopted)
+	return submittedReady{write: write, result: result, delta: delta, adopted: adopted}, nil
+}
+
+// awaitReady waits until a submitted write is durable and stages it for
+// publication. Only one write is staged at a time: the Group publishes each
+// before it awaits the next.
+func (s *journalGroupStore) awaitReady(submitted submittedReady) error {
+	if submitted.result == nil {
+		return nil
 	}
+	if completion := <-submitted.result; completion.err != nil {
+		return completion.err
+	}
+	if submitted.adopted != nil {
+		s.finishAdopt(submitted.adopted)
+	}
+	write := submitted.write
 	write.ready = raft.Ready{}
-	s.staged = &stagedJournalWrite{write: write, delta: delta}
-	return delta, nil
+	s.staged = &stagedJournalWrite{write: write, delta: *submitted.delta}
+	return nil
+}
+
+// publishStaged publishes the durable write a stopped Group left unpublished.
+func (s *journalGroupStore) publishStaged() {
+	if s.staged != nil {
+		s.publishReady(s.staged.write, s.staged.delta)
+	}
 }
 
 func (s *journalGroupStore) publishReady(write readyWrite, delta journalGroupDelta) {
@@ -689,6 +750,9 @@ func (s *journalGroupStore) publishReady(write readyWrite, delta journalGroupDel
 		s.pendingCommit = 0
 	}
 	s.staged = nil
+	if s.inFlight != 0 {
+		s.inFlight--
+	}
 	s.sweepProcessSnapshots()
 	if delta.snapshot.metadata != nil {
 		s.reclaimSnapshot(previous)
@@ -763,9 +827,7 @@ func (s *journalGroupStore) persistCheckpoint(ref journalSnapshotRef) error {
 
 func (s *journalGroupStore) close() error {
 	s.once.Do(func() {
-		if s.staged != nil {
-			s.publishReady(s.staged.write, s.staged.delta)
-		}
+		s.publishStaged()
 		s.closeErr = s.syncCommit()
 		s.closeTransfers()
 		s.sweepProcessSnapshots()

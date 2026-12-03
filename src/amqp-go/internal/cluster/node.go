@@ -52,6 +52,7 @@ type Config struct {
 	ProcessDurability                       bool
 	JournalQuotaBytes                       int64
 	ExperimentalRaftRangeSync               bool
+	RaftJournalSyncDepth                    int
 	ExperimentalAckAndClaim                 bool
 	ExperimentalAssignments                 bool
 	ExperimentalReplicaBodies               bool

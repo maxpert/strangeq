@@ -26,6 +26,11 @@ type appendJob struct {
 	// Inputs admitted behind a write in flight that this batch holds.
 	bufferedOps   int
 	bufferedBytes uint64
+	// delta is filled by the journal writer once the write is durable.
+	delta journalGroupDelta
+	// The submitter's hand-off to the completer.
+	submitted submittedReady
+	submitErr error
 }
 
 // earlyTakeTicks bounds the age of a write in flight that early takes may
@@ -33,13 +38,16 @@ type appendJob struct {
 // as it does without them, so its followers can elect another.
 const earlyTakeTicks = heartbeatTick
 
-// flush owns the consensus and application state. It accepts only one append
-// job at a time. Ordinary outbound messages have no storage dependency and
-// may leave before the job. Responses inside storage messages stay ordered:
-// work parked behind the job in flight is planned before any later Ready.
+// flush owns the consensus and application state. Ordinary outbound messages
+// have no storage dependency and may leave before the job. Responses inside
+// storage messages stay ordered: work parked behind the jobs in flight is
+// planned before any later Ready, and jobs publish in the order planned.
 func (g *Group) flush(syncWrites bool) error {
 	if g.appending != nil {
-		return g.takeEarly(syncWrites)
+		if err := g.takeEarly(syncWrites); err != nil {
+			return err
+		}
+		return g.submitParked(syncWrites)
 	}
 	for g.appending == nil {
 		job, batch := g.parked, g.parked != nil
@@ -78,13 +86,11 @@ func (g *Group) flush(syncWrites bool) error {
 				// Replacements and snapshot installs change previously visible
 				// keys. Keep those writes exclusive with all Raft storage reads.
 				if !syncWrites && !write.replacesLog && needsDurableWrite(write.ready) {
-					jobs := g.appendJobs
 					if g.overlapsLocalApply() {
 						if err := g.prepareOverlappingAppend(job); err != nil {
 							g.releaseCharges(job.bounded, job.inbound)
 							return err
 						}
-						jobs = g.overlapJobs
 					}
 					job.done = make(chan struct{})
 					status := g.node.BasicStatus()
@@ -93,8 +99,9 @@ func (g *Group) flush(syncWrites bool) error {
 					} else {
 						job.leaderTerm = status.GetTerm()
 					}
+					g.store.planSubmitted(write)
 					g.appending = job
-					jobs <- job
+					g.appendJobs <- job
 					return g.applyAtTake(job)
 				}
 				delta, err = g.store.persistReady(write)
@@ -108,6 +115,44 @@ func (g *Group) flush(syncWrites bool) error {
 			return err
 		}
 	}
+	return nil
+}
+
+// submitParked hands the parked batch to the writer behind the writes in
+// flight, so its sync starts before theirs return; it publishes after them.
+// Only a batch that appends entries and keeps the log, with nothing to apply
+// or send after it, is submitted early; any other batch stays parked for
+// flush. Every job goes on the one channel, so the writer submits in order.
+func (g *Group) submitParked(syncWrites bool) error {
+	job := g.parked
+	if job == nil || job.append == nil || len(job.append.GetEntries()) == 0 || job.apply != nil ||
+		len(job.snapshots) != 0 || 1+len(g.trailing) >= cap(g.appendJobs) || syncWrites ||
+		g.exclusiveWaiters != 0 || g.terminal != nil || g.checkpointDrain || g.overlapsLocalApply() {
+		return nil
+	}
+	g.raiseParkedCommit(job)
+	write, err := g.store.planReady(raft.Ready{
+		Entries: job.append.GetEntries(), Snapshot: job.append.GetSnapshot(),
+		HardState: &pb.HardState{Term: job.append.Term, Vote: job.append.Vote, Commit: job.append.Commit},
+		MustSync:  job.mustSync,
+	})
+	if err != nil {
+		g.parked = nil
+		g.releaseCharges(job.bounded, job.inbound)
+		return fmt.Errorf("plan raft append: %w", err)
+	}
+	if write.replacesLog || !needsDurableWrite(write.ready) {
+		return nil
+	}
+	g.parked = nil
+	job.write = write
+	job.done = make(chan struct{})
+	if status := g.node.BasicStatus(); status.RaftState != raft.StateLeader || job.leaderTerm != status.GetTerm() {
+		job.leaderTerm = 0
+	}
+	g.store.planSubmitted(write)
+	g.trailing = append(g.trailing, job)
+	g.appendJobs <- job
 	return nil
 }
 
@@ -318,12 +363,12 @@ func (g *Group) applyAtTake(job *appendJob) error {
 	return g.releaseResponses(apply)
 }
 
-// Two workers can take eligible appends. When one completes an append and
-// applies earlier entries inline, the other can take its successor. The
-// appending slot and group lock still admit only one physical write at a time.
-func (g *Group) runWriter(ordinary, overlap <-chan *appendJob) {
+// runSubmitter hands each job to the journal in the order flush planned it.
+// It never waits for durability, so the next job's sync can start while the
+// one before it is in flight.
+func (g *Group) runSubmitter(jobs <-chan *appendJob, completions chan<- *appendJob) {
+	defer close(completions)
 	for {
-		var job *appendJob
 		select {
 		case <-g.done:
 			return
@@ -332,13 +377,26 @@ func (g *Group) runWriter(ordinary, overlap <-chan *appendJob) {
 			g.stopped()
 			g.mu.Unlock()
 			return
-		case job = <-ordinary:
-		case job = <-overlap:
+		case job := <-jobs:
+			job.submitted, job.submitErr = g.store.submitReady(job.write, &job.delta)
+			completions <- job
 		}
-		delta, err := g.store.persistReady(job.write)
-		if err := g.finishAppend(job, delta, err); err != nil {
-			return
+	}
+}
+
+// runCompleter awaits each submitted job in submit order and publishes it.
+// No later write publishes over a failed one: a failed sync or write fails the
+// writer and every write behind it, and a pipelined submit cannot fail alone.
+// Admission bounds each Ready below the writer's capacity, a snapshot replaces
+// the log and is never pipelined, and a closing writer refuses every later
+// submit too.
+func (g *Group) runCompleter(completions <-chan *appendJob) {
+	for job := range completions {
+		err := job.submitErr
+		if err == nil {
+			err = g.store.awaitReady(job.submitted)
 		}
+		_ = g.finishAppend(job, job.delta, err)
 	}
 }
 
@@ -351,7 +409,16 @@ func (g *Group) finishAppend(job *appendJob, delta journalGroupDelta, persistErr
 	// returned Propose must see its charge gone.
 	g.releaseCharges(job.bounded, job.inbound)
 	job.bounded, job.inbound = 0, 0
+	if job != g.appending {
+		failure := errors.New("journal appends completed out of submit order")
+		g.stop(failure)
+		return failure
+	}
 	g.appending = nil
+	if len(g.trailing) != 0 {
+		g.appending = g.trailing[0]
+		g.trailing = slices.Delete(g.trailing, 0, 1)
+	}
 	if persistErr != nil {
 		failure := fmt.Errorf("persist raft entries: %w", persistErr)
 		if g.terminal != nil {
@@ -362,6 +429,9 @@ func (g *Group) finishAppend(job *appendJob, delta journalGroupDelta, persistErr
 		return failure
 	}
 	if g.terminal != nil {
+		// A stopped group skips publication but keeps each durable write,
+		// in order, for the next owner of the journal.
+		g.store.publishStaged()
 		return g.terminal
 	}
 	if err := g.finishReady(job, delta, g.exclusiveWaiters > 0); err != nil {

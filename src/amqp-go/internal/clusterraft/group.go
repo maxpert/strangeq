@@ -165,10 +165,11 @@ type Group struct {
 	boundedQueued                                 int64 // charged, submitted, not yet in a taken Ready; under mu
 	inboundQueued                                 int64 // peer appends' charges, held like boundedQueued; under mu
 	staleSnapDrops                                atomic.Int64
-	appendJobs                                    chan *appendJob
-	overlapJobs                                   chan *appendJob
-	appending                                     *appendJob
-	parked                                        *appendJob // accepted storage work behind appending, unplanned; under mu
+	appendJobs                                    chan *appendJob // cap: the appends a group keeps in flight
+	appending                                     *appendJob      // the oldest job in flight
+	trailing                                      []*appendJob    // jobs in flight behind appending, in submit order; under mu
+	parked                                        *appendJob      // accepted storage work behind appending, unplanned; under mu
+	checkpointDrain                               bool            // a synchronous checkpoint waits for the jobs in flight; under mu
 	proposalGather                                *time.Timer
 	gatheredProposal                              []byte
 	proposedAt                                    []time.Time // commands RawNode accepted, not yet in a taken Ready; under mu
@@ -298,12 +299,11 @@ func (n *journalGroupNode) openValidatedGroup(config Config) (_ *Group, err erro
 	if err := g.stopped(); err != nil {
 		return nil, err
 	}
-	g.appendJobs = make(chan *appendJob, 1)
-	if config.DeferJournalCommit {
-		g.overlapJobs = make(chan *appendJob, 1)
-		g.writer.Go(func() { g.runWriter(nil, g.overlapJobs) })
-	}
-	g.writer.Go(func() { g.runWriter(g.appendJobs, g.overlapJobs) })
+	depth := g.store.node.writer.syncDepth()
+	g.appendJobs = make(chan *appendJob, depth)
+	completions := make(chan *appendJob, depth)
+	g.writer.Go(func() { g.runSubmitter(g.appendJobs, completions) })
+	g.writer.Go(func() { g.runCompleter(completions) })
 	if config.TickInterval > 0 {
 		g.ticks.Go(g.runTicks)
 	}
@@ -535,9 +535,11 @@ func (g *Group) stop(err error) {
 		g.takeGatheredProposal()
 		g.releaseCharges(g.boundedQueued, g.inboundQueued)
 		g.boundedQueued, g.inboundQueued = 0, 0
-		if g.appending != nil {
-			g.releaseCharges(g.appending.bounded, g.appending.inbound)
-			g.appending.bounded, g.appending.inbound = 0, 0
+		for _, job := range append([]*appendJob{g.appending}, g.trailing...) {
+			if job != nil {
+				g.releaseCharges(job.bounded, job.inbound)
+				job.bounded, job.inbound = 0, 0
+			}
 		}
 		if g.parked != nil {
 			// Nothing was acknowledged for a batch that was never written.
@@ -1150,7 +1152,7 @@ func (g *Group) Close() error {
 		if machine, ok := g.cfg.Machine.(interface{ ReleaseJournalSources() }); ok {
 			machine.ReleaseJournalSources()
 		}
-		g.appending, g.appendJobs, g.overlapJobs = nil, nil, nil
+		g.appending, g.trailing, g.appendJobs = nil, nil, nil
 		if g.routineCheckpoint != nil {
 			g.releaseRoutineCheckpoint(true)
 		}

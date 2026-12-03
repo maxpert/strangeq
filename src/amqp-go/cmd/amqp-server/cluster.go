@@ -115,6 +115,7 @@ func clusterOptions(cfg *config.AMQPConfig) (cluster.Config, error) {
 		ProcessDurability:                       cfg.Durability() == interfaces.DurabilityProcess,
 		JournalQuotaBytes:                       c.JournalQuota(),
 		ExperimentalRaftRangeSync:               c.ExperimentalRaftRangeSync,
+		RaftJournalSyncDepth:                    c.RaftJournalSyncDepth,
 		ExperimentalAckAndClaim:                 c.ExperimentalAckAndClaim,
 		ExperimentalAssignments:                 c.ExperimentalAssignments,
 		ExperimentalReplicaBodies:               c.ExperimentalReplicaBodies,

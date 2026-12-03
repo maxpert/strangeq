@@ -265,7 +265,7 @@ func (n *Node) prepareJournal() error {
 			}
 		}
 	}
-	opts := clusterraft.JournalOptions{RangeSync: n.cfg.ExperimentalRaftRangeSync, ProcessDurability: n.cfg.ProcessDurability, RetainedBytes: n.cfg.JournalQuotaBytes}
+	opts := clusterraft.JournalOptions{RangeSync: n.cfg.ExperimentalRaftRangeSync, ProcessDurability: n.cfg.ProcessDurability, RetainedBytes: n.cfg.JournalQuotaBytes, SyncDepth: n.cfg.RaftJournalSyncDepth}
 	if n.cfg.local && !n.cfg.localPeerEndpointConfigured {
 		// A previous owner may have activated after OpenLocal's preflight.
 		opts.ValidateBeforeRecovery = func() error {

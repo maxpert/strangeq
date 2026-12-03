@@ -62,6 +62,10 @@ type JournalOptions struct {
 	// RetainedBytes caps the bytes the journal may retain on disk. Zero means
 	// DefaultJournalRetainedBytes. A value below current usage fails the open.
 	RetainedBytes int64
+	// SyncDepth is the number of fdatasync calls a strict journal keeps in
+	// flight, each on its own file description. Zero means the default, 2;
+	// 1 keeps one sync at a time.
+	SyncDepth int
 	// ValidateBeforeRecovery runs after acquiring ownership and before
 	// modifying recovery state. A journal pair runs it under stream 0's lock.
 	ValidateBeforeRecovery func() error
@@ -81,6 +85,7 @@ func openNodeJournalOptions(dir string, create bool, options JournalOptions, dur
 		return nil, err
 	}
 	hooks.validateBeforeRecovery = options.ValidateBeforeRecovery
+	hooks.syncDepth = options.SyncDepth
 	retained := retainedBytesOrDefault(options.RetainedBytes)
 	store, err := openSegmentedGroupNode(dir, create, options.RangeSync, extent, retained, nil, hooks)
 	if err != nil {

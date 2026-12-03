@@ -65,7 +65,15 @@ func (g *Group) maintainCheckpoint(synchronous bool) error {
 	if configDue && !wanted && g.skipConfigCheckpoint != nil && g.skipConfigCheckpoint() {
 		configDue = false
 	}
+	// A checkpoint journals group state and trims entries that a job in
+	// flight was planned against. Drain the pipeline first: submitParked
+	// refuses while checkpointDrain is set, and the publish that leaves no
+	// job in flight runs this again.
+	g.checkpointDrain = g.appending != nil && (configDue || wanted)
 	if configDue || wanted {
+		if g.checkpointDrain {
+			return nil
+		}
 		store.checkpointWanted = false
 		g.obsoleteHoldsBelow(g.configIndex)
 		return g.checkpoint()
@@ -85,6 +93,10 @@ func (g *Group) maintainCheckpoint(synchronous bool) error {
 	due, force := g.checkpointPressure()
 	due = due || pressure
 	if force || (!background && due) {
+		if g.appending != nil {
+			g.checkpointDrain = true
+			return nil
+		}
 		err := g.checkpoint()
 		if err == nil && pressure {
 			g.pressureCheckpoint, g.lastPressureCheckpoint = false, time.Now()

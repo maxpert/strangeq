@@ -38,6 +38,7 @@ type journalSegmentHooks struct {
 	holdReclaimForPins        bool // Reclaim removes nothing until loadSnapshotPins ran.
 	punchFile                 func(*os.File, int64, int64) error
 	syncPunched               func(*os.File) error
+	syncDepth                 int // Zero means journalDefaultSyncDepth.
 }
 
 type journalSegmentStorage struct {
@@ -102,6 +103,7 @@ type journalSegmentStorage struct {
 // release node ownership or invalidate the reader.
 type journalSegmentOutput struct {
 	rangeSync       bool
+	syncDepth       int // fdatasync calls the writer may keep in flight.
 	lastMaintain    int64
 	checkpointBuild <-chan journalSegmentCheckpointResult
 	checkpointReady func() // Wakes the writer; never publishes metadata from the builder.
@@ -479,6 +481,12 @@ func (w *journalSegmentOutput) rotate(offset int64) error {
 		}
 	}
 	return old.Close()
+}
+
+// rotationDue reports whether appending size bytes seals the active extent.
+func (w *journalSegmentOutput) rotationDue(size int64) bool {
+	s := w.store
+	return size > s.manifest.extentBytes-(s.end-s.manifest.extents[len(s.manifest.extents)-1].base)
 }
 
 func (w *journalSegmentOutput) WriteAt(frame []byte, offset int64) (int, error) {

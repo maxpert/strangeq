@@ -41,6 +41,7 @@ func OpenNodeJournalPairWithOptions(root string, create bool, peer uint64, optio
 			return nil, err
 		}
 		hooks.sharedQuota = quota
+		hooks.syncDepth = options.SyncDepth
 		if index == 0 {
 			// Every pair owner holds stream 0 through recovery and activation.
 			hooks.validateBeforeRecovery = options.ValidateBeforeRecovery

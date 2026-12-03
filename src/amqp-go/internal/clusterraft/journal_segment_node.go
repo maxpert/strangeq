@@ -45,6 +45,10 @@ func openSegmentedGroupNode(dir string, create, rangeSync bool, extentBytes, ret
 		return nil, err
 	}
 	output.rangeSync = rangeSync
+	output.syncDepth = hooks.syncDepth
+	if output.syncDepth == 0 {
+		output.syncDepth = journalDefaultSyncDepth
+	}
 	output.index, err = newJournalAppendIndex(node.groups)
 	if err != nil {
 		return nil, err

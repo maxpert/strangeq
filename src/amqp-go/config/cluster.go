@@ -23,29 +23,32 @@ const (
 const clusterEnvelopeOverheadBytes = 7 + 255 + 255
 
 type ClusterConfig struct {
-	Local                                   bool     `json:"local"`
-	ID                                      string   `json:"id"`
-	NodeID                                  uint64   `json:"node_id"`
-	PeerAddress                             string   `json:"peer_address"`
-	PeerListen                              string   `json:"peer_listen"`
-	Seeds                                   []string `json:"seeds"`
-	Discovery                               []string `json:"discovery"`
-	Shards                                  uint64   `json:"shards"`
-	JournalQuotaBytes                       int64    `json:"journal_quota_bytes"`
-	TokenFile                               string   `json:"token_file"`
-	PeerCertFile                            string   `json:"peer_cert_file"`
-	PeerKeyFile                             string   `json:"peer_key_file"`
-	PeerCAFile                              string   `json:"peer_ca_file"`
-	AllowLoopbackPlaintext                  bool     `json:"allow_loopback_plaintext"`
-	MinPeerProtocolVersion                  uint8    `json:"min_peer_protocol_version"`
-	MaxPeerProtocolVersion                  uint8    `json:"max_peer_protocol_version"`
-	ExperimentalRaftRangeSync               bool     `json:"experimental_raft_range_sync"`
-	ExperimentalAckAndClaim                 bool     `json:"experimental_ack_and_claim"`
-	ExperimentalAssignments                 bool     `json:"experimental_assignments"`
-	ExperimentalReplicaBodies               bool     `json:"experimental_replica_bodies"`
-	ExperimentalRaftJournalDualStream       bool     `json:"experimental_raft_journal_dual_stream"`
-	ExperimentalJournalBodyCompression      bool     `json:"experimental_journal_body_compression"`
-	ExperimentalJournalSmallBodyCompression bool     `json:"experimental_journal_small_body_compression"`
+	Local                     bool     `json:"local"`
+	ID                        string   `json:"id"`
+	NodeID                    uint64   `json:"node_id"`
+	PeerAddress               string   `json:"peer_address"`
+	PeerListen                string   `json:"peer_listen"`
+	Seeds                     []string `json:"seeds"`
+	Discovery                 []string `json:"discovery"`
+	Shards                    uint64   `json:"shards"`
+	JournalQuotaBytes         int64    `json:"journal_quota_bytes"`
+	TokenFile                 string   `json:"token_file"`
+	PeerCertFile              string   `json:"peer_cert_file"`
+	PeerKeyFile               string   `json:"peer_key_file"`
+	PeerCAFile                string   `json:"peer_ca_file"`
+	AllowLoopbackPlaintext    bool     `json:"allow_loopback_plaintext"`
+	MinPeerProtocolVersion    uint8    `json:"min_peer_protocol_version"`
+	MaxPeerProtocolVersion    uint8    `json:"max_peer_protocol_version"`
+	ExperimentalRaftRangeSync bool     `json:"experimental_raft_range_sync"`
+	// RaftJournalSyncDepth is the number of fdatasync calls the strict raft
+	// journal keeps in flight. Zero means 2; 1 syncs one frame at a time.
+	RaftJournalSyncDepth                    int  `json:"raft_journal_sync_depth"`
+	ExperimentalAckAndClaim                 bool `json:"experimental_ack_and_claim"`
+	ExperimentalAssignments                 bool `json:"experimental_assignments"`
+	ExperimentalReplicaBodies               bool `json:"experimental_replica_bodies"`
+	ExperimentalRaftJournalDualStream       bool `json:"experimental_raft_journal_dual_stream"`
+	ExperimentalJournalBodyCompression      bool `json:"experimental_journal_body_compression"`
+	ExperimentalJournalSmallBodyCompression bool `json:"experimental_journal_small_body_compression"`
 }
 
 func (c *ClusterConfig) peerProtocolVersion() uint8 {
@@ -113,6 +116,9 @@ func (c *AMQPConfig) validateCluster() error {
 	}
 	if cfg.Shards > 1024 {
 		return errors.New("cluster permits at most 1024 shards")
+	}
+	if cfg.RaftJournalSyncDepth < 0 || cfg.RaftJournalSyncDepth > 8 {
+		return errors.New("raft_journal_sync_depth must be between 0 and 8")
 	}
 	if cfg.ExperimentalRaftJournalDualStream && !cfg.ExperimentalRaftRangeSync {
 		return errors.New("experimental_raft_journal_dual_stream requires experimental_raft_range_sync")

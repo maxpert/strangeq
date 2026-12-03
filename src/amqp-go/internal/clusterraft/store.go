@@ -100,6 +100,10 @@ type readyWrite struct {
 	hard        *pb.HardState
 	offset      uint64
 	replacesLog bool
+	// processEligible is decided when the write is planned, under the Group
+	// lock: the submitter must not read the published state a completing
+	// job writes.
+	processEligible bool
 }
 
 func needsDurableWrite(ready raft.Ready) bool {
