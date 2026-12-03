@@ -903,7 +903,8 @@ func (s *Server) readerBackpressureProbeInterval() time.Duration {
 // teardown case, or severe overload), so the reader can still detect a client
 // close (EOF) AND flush the producer's buffered-but-unread final window (which
 // would otherwise strand its confirms). During healthy operation the queue drains
-// within a poll interval and the reader resumes long before this fires.
+// within a poll interval and the reader resumes long before this fires. A cluster
+// depth gate is exempt: its own stall window opens it.
 const depthBackpressureLivenessInterval = 1 * time.Second
 
 // depthLivenessInterval is the effective queue-depth reader-park liveness
@@ -955,8 +956,17 @@ func (s *Server) parkReaderWhileDepthBackpressured(conn *protocol.Connection) (p
 	}()
 	recheck := time.NewTimer(s.readerBackpressureProbeInterval())
 	defer recheck.Stop()
-	liveness := time.NewTimer(s.depthLivenessInterval())
-	defer liveness.Stop()
+	// A cluster depth gate times its own consumers: it opens once they stop
+	// draining for the stall window, so it takes no liveness breakout. The
+	// breakout's burst-drain ends only when RX goes quiet, which a producer paced
+	// by its own confirms never lets happen: it would run the gate open for as
+	// long as the producer keeps publishing.
+	var livenessC <-chan time.Time
+	if _, timesItself := gate.(*clusterDepthGate); !timesItself {
+		liveness := time.NewTimer(s.depthLivenessInterval())
+		defer liveness.Stop()
+		livenessC = liveness.C
+	}
 	for {
 		if !gate.AtHighWaterMark() {
 			conn.SetDepthGate(nil)
@@ -968,7 +978,7 @@ func (s *Server) parkReaderWhileDepthBackpressured(conn *protocol.Connection) (p
 			return false
 		case <-recheck.C:
 			recheck.Reset(s.readerBackpressureProbeInterval())
-		case <-liveness.C:
+		case <-livenessC:
 			return true // break out to burst-drain available RX + probe socket liveness
 		}
 	}
