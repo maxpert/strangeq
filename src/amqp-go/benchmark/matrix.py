@@ -197,6 +197,10 @@ def build_cells():
                           placement=where, label=f"queue leader on the client's node {'1' if where == 'local' else '3 (client on node 1)'}"))
     cells.append(Cell("cluster-mqtt-1pub-1k", "cluster", "mqtt", "sustained", 1024, 1))
     cells.append(Cell("cluster-mqtt-4pub-1k", "cluster", "mqtt", "sustained", 1024, 4))
+    # 64 KiB twins of the single-node 64k shapes: barrier versus quorum at large payloads
+    for p in (1, 2, 4):
+        cells.append(Cell(f"cluster-amqp-{p}p{p}c-64k", "cluster", "amqp", "sustained", 65536, p, producers=p))
+    cells.append(Cell("cluster-mqtt-1pub-64k", "cluster", "mqtt", "sustained", 65536, 1))
     # cap = half the slower broker's capacity (bench-v2-screen1: StrangeQ 3.0k/s, RabbitMQ 4.8k/s)
     cells.append(Cell("cluster-mqtt-1pub-1k-at1500", "cluster", "mqtt", "latency", 1024, 1, 1500))
     http_label = "RabbitMQ comparator: management API POST /api/exchanges/%2F/amq.topic/publish"
