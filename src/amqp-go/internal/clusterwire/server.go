@@ -58,6 +58,7 @@ type Server struct {
 	raftAdmission, commandAdmission, waitAdmission, membershipAdmission, snapshotAdmission *admission
 	asyncAdmission, statusAdmission, mqttAdmission, watchAdmission                         *admission
 	raftBodies                                                                             raftBodyPool
+	raftOrder                                                                              raftOrder
 
 	mu       sync.Mutex
 	listener net.Listener
@@ -84,7 +85,7 @@ func NewServer(cfg Config, handler Handler) (*Server, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
 		config: cfg, handler: handler, auth: auth, cancel: cancel, done: make(chan struct{}),
-		raftAdmission: newAdmission(32, cfg.MaxBodyBytes), commandAdmission: newAdmission(32, cfg.MaxBodyBytes),
+		raftAdmission: newAdmission(raftRequests, cfg.MaxBodyBytes), commandAdmission: newAdmission(32, cfg.MaxBodyBytes),
 		waitAdmission:       newAdmission(256, maxWaitBodyBytes),
 		membershipAdmission: newAdmission(8, cfg.MaxBodyBytes),
 		snapshotAdmission:   newAdmission(4, maxSnapshotBodyBytes),
@@ -191,7 +192,7 @@ func (s *Server) handle(w http.ResponseWriter, req *http.Request) {
 	maxReply := maxBody // a wait reply is an assignment page, larger than its request
 	replay := &s.replay
 	switch req.URL.Path {
-	case raftPath:
+	case raftPath, raftOrderedPath:
 		quota = s.raftAdmission
 	case commandPath, readPath:
 		quota = s.commandAdmission
@@ -243,7 +244,7 @@ func (s *Server) handle(w http.ResponseWriter, req *http.Request) {
 	defer quota.release(size)
 	var body []byte
 	var borrowed bool
-	if req.URL.Path == raftPath {
+	if req.URL.Path == raftPath || req.URL.Path == raftOrderedPath {
 		body, borrowed = s.raftBodies.borrow(int(size))
 	} else {
 		body = make([]byte, size)
@@ -329,22 +330,44 @@ func (s *Server) handle(w http.ResponseWriter, req *http.Request) {
 		if next, err = receiver.SnapshotChunk(ctx, chunk); err == nil {
 			output = binary.BigEndian.AppendUint64(nil, next)
 		}
-	case raftPath:
-		group, messages, decodeErr := decodeBatch(body)
+	case raftPath, raftOrderedPath:
+		ordered, batch := req.URL.Path == raftOrderedPath, body
+		var at RaftSequence
+		if ordered {
+			if len(body) < raftOrderBytes {
+				http.Error(w, "invalid Raft batch", http.StatusBadRequest)
+				return
+			}
+			at, batch = decodeRaftSequence(body), body[raftOrderBytes:]
+		}
+		group, messages, decodeErr := decodeBatch(batch)
 		if borrowed {
 			s.raftBodies.release(body)
 			body = nil
 		}
-		if decodeErr != nil {
+		if decodeErr != nil || ordered && hasSnapshotMessage(messages) {
 			http.Error(w, "invalid Raft batch", http.StatusBadRequest)
 			return
+		}
+		// The requests of an ordered lane overlap up to here. From here its
+		// batches reach the handler one at a time, in sequence order.
+		var lane *raftLaneOrder
+		if ordered {
+			if lane = s.raftOrder.enter(ctx, at); lane == nil {
+				http.Error(w, "peer Raft batch out of order", http.StatusConflict)
+				return
+			}
 		}
 		if hasSnapshotMessage(messages) {
 			var longCancel context.CancelFunc
 			ctx, longCancel = context.WithTimeout(req.Context(), extendHandlerDeadline(w, s.config.Timeout))
 			defer longCancel()
 		}
-		if err = s.handler.Raft(ctx, group, messages); err == nil {
+		err = s.handler.Raft(ctx, group, messages)
+		if ordered {
+			s.raftOrder.leave(lane, at)
+		}
+		if err == nil {
 			if status, ok := s.handler.(pressureHandler); ok {
 				output = status.PressureStatus()
 			}
@@ -371,6 +394,11 @@ func (s *Server) handle(w http.ResponseWriter, req *http.Request) {
 	}
 	_, _ = w.Write(output)
 }
+
+// raftRequests caps the Raft batches a server reads and admits at once. Each
+// sender lane keeps a small window of them in flight, and their bytes stay
+// under the admission byte limit.
+const raftRequests = 128
 
 const (
 	// asyncStreams caps the two-phase commands in flight per server and per

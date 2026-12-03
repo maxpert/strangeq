@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	mathrand "math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
@@ -107,6 +108,7 @@ type Node struct {
 	receipts               raftReceipts
 	lanes                  map[uint64][raftDataLanes + 1]chan packet
 	sendBytes              atomic.Int64
+	sendFlights            atomic.Int64 // data-lane batches in flight; tests read it
 	wg                     sync.WaitGroup
 	closeOnce              sync.Once
 	closeErr               error
@@ -738,7 +740,11 @@ func (n *Node) send(group uint64, msg *pb.Message) error {
 		lanes[offset] = queue
 		n.lanes[id] = lanes
 		n.wg.Add(1)
-		go n.sendLoop(id, queue)
+		if offset == raftDataLanes {
+			go n.sendSnapshots(id, queue)
+		} else {
+			go n.sendLoop(id, queue)
+		}
 	}
 	size := int64(proto.Size(msg))
 	if n.sendBytes.Add(size) > 2*maxWireBytes {
@@ -754,63 +760,169 @@ func (n *Node) send(group uint64, msg *pb.Message) error {
 	}
 }
 
+// raftSendWindow is the number of batches a data lane keeps in flight to its
+// peer. The peer admits them in send order, so a new append no longer waits
+// for the round trips of the batches ahead of it.
+const raftSendWindow = 4
+
+// raftSendLane is the ordered stream of one data lane. A failed batch ends the
+// epoch: the batches behind it are cancelled, and the next epoch opens with
+// one batch that must be answered before the window opens again, so the peer
+// never sees a later batch of an epoch ahead of its first.
+type raftSendLane struct {
+	node *Node
+	peer uint64
+	id   uint64
+
+	mu         sync.Mutex
+	ctx        context.Context
+	cancel     context.CancelFunc
+	epoch, seq uint64
+	opening    bool
+}
+
+type raftSendBatch struct {
+	ctx      context.Context
+	at       clusterwire.RaftSequence
+	group    uint64
+	messages []*pb.Message
+	charged  int64
+}
+
 func (n *Node) sendLoop(peer uint64, queue <-chan packet) {
 	defer n.wg.Done()
+	lane := &raftSendLane{node: n, peer: peer, id: mathrand.Uint64(), opening: true}
+	lane.ctx, lane.cancel = context.WithCancel(n.ctx)
+	slots := make(chan *[16]*pb.Message, raftSendWindow)
+	for range raftSendWindow {
+		slots <- new([16]*pb.Message)
+	}
 	var ahead packet
-	defer func() { n.discardRaftSendQueue(queue, ahead) }()
-	var messages [16]*pb.Message
-	state := n.pressure.peer(peer)
-	for n.ctx.Err() == nil {
+	defer func() {
+		// Every batch in flight returns its own charge with its slot.
+		lane.close()
+		for range raftSendWindow {
+			<-slots
+		}
+		n.discardRaftSendQueue(queue, ahead)
+	}()
+	for {
+		// Take the slot first: while the window is full the burst behind it
+		// keeps gathering in the queue and leaves as one batch.
+		var slot *[16]*pb.Message
+		select {
+		case <-n.ctx.Done():
+			return
+		case slot = <-slots:
+		}
 		p := ahead
 		ahead = packet{}
 		if p.msg == nil {
 			select {
 			case <-n.ctx.Done():
+				slots <- slot
 				return
 			case p = <-queue:
 			}
 		}
-		messages[0] = p.msg
-		batch, charged := messages[:1], p.bytes
-		timeout := 1500 * time.Millisecond
-		snapshot := p.msg.GetType() == pb.MsgSnap
-		token := snapshot && clusterraft.IsSnapshotToken(p.msg.GetSnapshot().GetData())
-		if snapshot {
-			timeout = requestTimeout
-		} else {
-			batch, charged, ahead = gatherRaftSendBatch(queue, p.group, batch, charged)
+		slot[0] = p.msg
+		batch := raftSendBatch{group: p.group}
+		batch.messages, batch.charged, ahead = gatherRaftSendBatch(queue, p.group, slot[:1], p.bytes)
+		if lane.stamp(&batch) {
+			lane.roundTrip(batch)
+			slots <- slot
+			continue
 		}
-		if n.ctx.Err() != nil {
-			n.sendBytes.Add(-charged)
+		go func() {
+			lane.roundTrip(batch)
+			slots <- slot
+		}()
+	}
+}
+
+// stamp gives the batch its place in the stream and reports whether it opens
+// an epoch, in which case the caller must not send another before its answer.
+func (l *raftSendLane) stamp(batch *raftSendBatch) (opening bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	batch.ctx = l.ctx
+	batch.at = clusterwire.RaftSequence{Lane: l.id, Epoch: l.epoch, Seq: l.seq}
+	l.seq++
+	l.node.sendFlights.Add(1)
+	return l.opening
+}
+
+func (l *raftSendLane) roundTrip(batch raftSendBatch) {
+	n := l.node
+	err := error(ErrUnavailable)
+	if client := n.peerClient(); client != nil {
+		state := n.pressure.peer(l.peer)
+		ctx, cancel := context.WithTimeout(batch.ctx, 1500*time.Millisecond)
+		base := state.debited.Load()
+		var status []byte
+		if status, err = client.RaftOrdered(ctx, address(n.view(), l.peer), batch.group, batch.messages, batch.at); err == nil {
+			if s, ok := decodePressureStatus(status); ok {
+				state.record(s, base, time.Now())
+			}
+		}
+		cancel()
+	}
+	n.sendBytes.Add(-batch.charged)
+	n.sendFlights.Add(-1)
+	clear(batch.messages)
+	l.mu.Lock()
+	if batch.at.Epoch == l.epoch {
+		if l.opening = err != nil; l.opening {
+			l.cancel()
+			l.ctx, l.cancel = context.WithCancel(n.ctx)
+			l.epoch, l.seq = l.epoch+1, 0
+		}
+	}
+	l.mu.Unlock()
+	if err != nil {
+		n.reportSend(batch.group, l.peer, false, false)
+	}
+}
+
+func (l *raftSendLane) close() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.cancel()
+}
+
+// sendSnapshots is the snapshot lane of a peer: one transfer at a time.
+func (n *Node) sendSnapshots(peer uint64, queue <-chan packet) {
+	defer n.wg.Done()
+	defer func() { n.discardRaftSendQueue(queue, packet{}) }()
+	state := n.pressure.peer(peer)
+	for {
+		var p packet
+		select {
+		case <-n.ctx.Done():
 			return
+		case p = <-queue:
 		}
 		err := error(ErrUnavailable)
-		if token {
+		if clusterraft.IsSnapshotToken(p.msg.GetSnapshot().GetData()) {
 			// The token is tiny and the stream is paced by the receiver, so
 			// neither may hold the peer replication budget.
-			n.sendBytes.Add(-charged)
-			charged = 0
+			n.sendBytes.Add(-p.bytes)
 			err = n.sendSnapshot(peer, p)
 		} else {
-			ctx, cancel := context.WithTimeout(n.ctx, timeout)
+			ctx, cancel := context.WithTimeout(n.ctx, requestTimeout)
 			if client := n.peerClient(); client != nil {
 				base := state.debited.Load()
 				var status []byte
-				if status, err = client.RaftStatus(ctx, address(n.view(), peer), p.group, batch); err == nil {
+				if status, err = client.RaftStatus(ctx, address(n.view(), peer), p.group, []*pb.Message{p.msg}); err == nil {
 					if s, ok := decodePressureStatus(status); ok {
 						state.record(s, base, time.Now())
 					}
 				}
 			}
 			cancel()
+			n.sendBytes.Add(-p.bytes)
 		}
-		n.sendBytes.Add(-charged)
-		clear(batch)
-
-		if !snapshot && err == nil {
-			continue
-		}
-		n.reportSend(p.group, peer, snapshot, err == nil)
+		n.reportSend(p.group, peer, true, err == nil)
 	}
 }
 
@@ -842,7 +954,7 @@ func gatherRaftSendBatch(queue <-chan packet, group uint64, batch []*pb.Message,
 	for len(batch) < cap(batch) && size < target {
 		select {
 		case next := <-queue:
-			if next.group != group || next.msg.GetType() == pb.MsgSnap || size+4+next.bytes > target {
+			if next.group != group || size+4+next.bytes > target {
 				return batch, charged, next
 			}
 			batch = append(batch, next.msg)

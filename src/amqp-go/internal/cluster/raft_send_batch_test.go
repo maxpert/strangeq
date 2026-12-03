@@ -74,9 +74,13 @@ func TestRaftSendBatchesAdjacentQueuedPackets(t *testing.T) {
 		require.NoError(t, node.send(group, message))
 		charged += int64(proto.Size(message))
 	}
+	// An answer reaches the sender after the peer has moved on to the next
+	// batch, so the charge settles a moment later; an early release never
+	// comes back.
 	expectCharges := func() {
 		t.Helper()
-		require.Equal(t, charged, node.sendBytes.Load(), "only completed requests release their outgoing packet bytes")
+		require.Eventually(t, func() bool { return node.sendBytes.Load() == charged }, 5*time.Second, time.Millisecond,
+			"only completed requests release their outgoing packet bytes")
 	}
 	finish := func(request raftSendBatchRequest) {
 		for _, message := range request.messages {
@@ -85,9 +89,24 @@ func TestRaftSendBatchesAdjacentQueuedPackets(t *testing.T) {
 		close(request.release)
 	}
 
+	// The lane opens its stream with one batch and waits for the answer.
+	opening := raftSendTestAppend(30)
+	enqueue(first, opening)
+	finish(awaitRaftSendBatch(t, ctx, receiver.ordinary, first, opening))
+	expectCharges()
+
 	blocker := raftSendTestAppend(1)
 	enqueue(first, blocker)
 	blocked := awaitRaftSendBatch(t, ctx, receiver.ordinary, first, blocker)
+	// Fill the lane's window, one batch at a time: each leaves the queue and
+	// waits at the peer behind the blocker.
+	var window []*pb.Message
+	for i := 1; i < raftSendWindow; i++ {
+		filler := raftSendTestAppend(uint64(20 + i))
+		enqueue(first, filler)
+		awaitRaftFlights(t, node, i+1)
+		window = append(window, filler)
+	}
 	a, b, c, d, e := raftSendTestAppend(2), raftSendTestAppend(3), raftSendTestAppend(1),
 		raftSendTestAppend(4), raftSendTestAppend(5)
 	enqueue(first, a)
@@ -103,13 +122,17 @@ func TestRaftSendBatchesAdjacentQueuedPackets(t *testing.T) {
 	enqueue(first, snap3)
 
 	node.sendMu.Lock()
-	lanes := node.lanes[target]
-	ordinaryQueued, snapshotsQueued := len(lanes[first%raftDataLanes]), len(lanes[raftDataLanes])
+	snapshotsQueued := len(node.lanes[target][raftDataLanes])
 	node.sendMu.Unlock()
-	require.Equal(t, 5, ordinaryQueued, "the entire ordinary burst must be ready before releasing the sender")
+	require.Equal(t, 5, raftLaneQueued(node, target, first), "the entire ordinary burst must be ready before releasing the sender")
 	require.Equal(t, 2, snapshotsQueued, "snapshots must already be queued on their isolated lane")
 	expectCharges()
 
+	for _, filler := range window {
+		finish(blocked)
+		blocked = awaitRaftSendBatch(t, ctx, receiver.ordinary, first, filler)
+		expectCharges()
+	}
 	finish(blocked)
 	firstBatch := awaitRaftSendBatch(t, ctx, receiver.ordinary, first, a, b)
 	expectCharges()
@@ -134,6 +157,20 @@ func TestRaftSendBatchesAdjacentQueuedPackets(t *testing.T) {
 	require.NoError(t, node.Close())
 	require.Zero(t, charged)
 	expectCharges()
+}
+
+func raftLaneQueued(node *Node, peer, group uint64) int {
+	node.sendMu.Lock()
+	defer node.sendMu.Unlock()
+	return len(node.lanes[peer][group%raftDataLanes])
+}
+
+// awaitRaftFlights waits, for less than a request's timeout, until the node
+// has that many data batches in flight.
+func awaitRaftFlights(t *testing.T, node *Node, flights int) {
+	t.Helper()
+	require.Eventually(t, func() bool { return node.sendFlights.Load() == int64(flights) }, time.Second, time.Millisecond,
+		"the lane did not put the batch in flight behind the one the peer is holding")
 }
 
 func awaitRaftSendBatch(t *testing.T, ctx context.Context, requests <-chan raftSendBatchRequest, group uint64, messages ...*pb.Message) raftSendBatchRequest {

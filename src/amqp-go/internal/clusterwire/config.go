@@ -19,13 +19,15 @@ import (
 )
 
 const (
-	raftPath       = "/strangeq/peer/v1/raft"
-	commandPath    = "/strangeq/peer/v1/command"
-	readPath       = "/strangeq/peer/v1/read"
-	waitPath       = "/strangeq/peer/v1/wait"
-	membershipPath = "/strangeq/peer/v1/membership"
-	snapshotPath   = "/strangeq/peer/v1/snapshot"
-	statusPath     = "/strangeq/peer/v1/status"
+	raftPath = "/strangeq/peer/v1/raft"
+	// raftOrderedPath carries a RaftSequence before the batch.
+	raftOrderedPath = "/strangeq/peer/v1/raft-ordered"
+	commandPath     = "/strangeq/peer/v1/command"
+	readPath        = "/strangeq/peer/v1/read"
+	waitPath        = "/strangeq/peer/v1/wait"
+	membershipPath  = "/strangeq/peer/v1/membership"
+	snapshotPath    = "/strangeq/peer/v1/snapshot"
+	statusPath      = "/strangeq/peer/v1/status"
 	// watchPath streams the status payload, then heartbeats, until the
 	// serving process closes: see watch.go.
 	watchPath = "/strangeq/peer/v1/watch"

@@ -159,6 +159,17 @@ func (c *Client) RaftStatus(ctx context.Context, address string, group uint64, m
 	return c.request(ctx, client, address, raftPath, body)
 }
 
+// RaftOrdered is RaftStatus for a batch of an ordered lane: the peer hands the
+// lane's batches to its handler in sequence order, so several may be in
+// flight at once. Snapshots do not travel this way.
+func (c *Client) RaftOrdered(ctx context.Context, address string, group uint64, messages []*raftpb.Message, at RaftSequence) ([]byte, error) {
+	body, err := encodeBatch(group, messages, c.config.MaxBodyBytes-raftOrderBytes)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrUnsent, err)
+	}
+	return c.requestWithPrefix(ctx, c.raft, address, raftOrderedPath, at.encode(), body)
+}
+
 func (c *Client) Command(ctx context.Context, address string, body []byte) ([]byte, error) {
 	return c.request(ctx, c.rpc, address, commandPath, body)
 }
