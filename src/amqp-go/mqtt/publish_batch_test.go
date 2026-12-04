@@ -15,11 +15,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestAppendBareMQTT5PubAckMatchesCodec(t *testing.T) {
+func TestAppendBarePubAckMatchesCodec(t *testing.T) {
 	var wire, expected []byte
 	for i, reason := range []byte{ReasonSuccess, ReasonNotAuthorized, ReasonUnspecifiedError} {
 		id := uint16(257 + i)
-		wire = appendBareMQTT5PubAck(wire, id, reason)
+		wire = appendBarePubAck(wire, id, reason)
 		packet, err := EncodePacket(&PubAckPacket{PacketID: id, ReasonCode: reason}, ProtocolMQTT50)
 		require.NoError(t, err)
 		expected = append(expected, packet...)
@@ -67,7 +67,7 @@ type clusterMQTTHarness struct {
 
 // startClusterMQTT serves MQTT over a local cluster node. The offline queues
 // submit through wrap's submitter, so a test can hold chosen commands.
-func startClusterMQTT(t testing.TB, cfg cluster.Config, wrap func(*cluster.Node) server.ClusterSubmitter) *clusterMQTTHarness {
+func startClusterMQTT(t testing.TB, cfg cluster.Config, wrap func(*cluster.Node) server.ClusterSubmitter, opts ...func(*Config)) *clusterMQTTHarness {
 	t.Helper()
 	cfg.Directory, cfg.Shards, cfg.EnableMQTTGroup = t.TempDir(), 1, true
 	cfg.NewMachine = func(uint64) clusterraft.Machine { return server.NewClusterHotPayloadMachine(nil) }
@@ -81,7 +81,11 @@ func startClusterMQTT(t testing.TB, cfg cluster.Config, wrap func(*cluster.Node)
 	})
 	require.NoError(t, err)
 	node.SetMQTTOnChange(store.OnChange)
-	srv := NewServer(Config{Address: "127.0.0.1:0", PersistentStore: store})
+	config := Config{Address: "127.0.0.1:0", PersistentStore: store}
+	for _, opt := range opts {
+		opt(&config)
+	}
+	srv := NewServer(config)
 	require.NoError(t, srv.Start())
 	t.Cleanup(func() { require.NoError(t, srv.Stop()) })
 	return &clusterMQTTHarness{srv: srv, node: node, queue: queue}

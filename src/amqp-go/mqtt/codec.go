@@ -1029,9 +1029,9 @@ func decodePublish(flags byte, body []byte, protocolLevel byte, ownsBody bool) (
 	}, nil
 }
 
-// appendBareMQTT5PubAck encodes an acknowledgment for a decoded PUBLISH.
+// appendBarePubAck encodes an acknowledgment for a decoded PUBLISH.
 // Its packet ID has already been validated and the reply has no properties.
-func appendBareMQTT5PubAck(dst []byte, packetID uint16, reason byte) []byte {
+func appendBarePubAck(dst []byte, packetID uint16, reason byte) []byte {
 	if reason == ReasonSuccess {
 		return appendUint16(append(dst, PacketPUBACK<<4, 2), packetID)
 	}

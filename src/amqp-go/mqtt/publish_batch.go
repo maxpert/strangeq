@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 
+	"github.com/maxpert/amqp-go/broker"
 	"github.com/maxpert/amqp-go/internal/clustermqtt"
 )
 
@@ -249,7 +250,7 @@ func (s *Server) readBufferedQoS1(sess *clientSession, room int) (mqttIngressRes
 }
 
 func (s *Server) handlePublishPacket(sess *clientSession, first *PublishPacket) bool {
-	if sess.protocolLevel != ProtocolMQTT50 || first.QoS != 1 || first.Retain {
+	if first.QoS != 1 || first.Retain {
 		return s.handlePublish(sess, first)
 	}
 	store, ok := s.cfg.PersistentStore.(*ClusterSessionStore)
@@ -261,6 +262,14 @@ func (s *Server) handlePublishPacket(sess *clientSession, first *PublishPacket) 
 		return s.handlePublish(sess, first)
 	}
 	return s.handleBufferedPublishBatch(sess, first, store, queue)
+}
+
+// qos1Acked reports whether an MQTT 3.1.1 QoS 1 publish that ended with err
+// is acknowledged. 3.1.1 has no negative PUBACK, so RabbitMQ acknowledges a
+// publish whose target queue is gone and closes the connection on any other
+// failure (rabbit_mqtt_processor.erl handle_down eol, deliver_to_queues error).
+func qos1Acked(err error) bool {
+	return err == nil || errors.Is(err, broker.ErrNoRoute)
 }
 
 //nolint:gocyclo // The batch state machine keeps admission, commit, and MQTT acknowledgments in wire order.
@@ -275,29 +284,55 @@ func (s *Server) handleBufferedPublishBatch(
 		packetID uint16
 		code     byte
 		through  int
+		staged   bool
 	}
 	var replies [mqttPublishBatchLimit]pubAck
-	var count int
+	var count, taken int
 	var firstOutcome error
 	var haveFirstOutcome bool
 	// The first packet is already decoded before the durable path is known.
 	// Account its retained memory conservatively; every subsequent packet is
 	// checked by exact wire size before it is consumed.
 	windowBytes := publishMemoryBytes(p) + clusterQueuePublishHeaderReserve
+	v5 := sess.protocolLevel == ProtocolMQTT50
 	valid := true
 	for {
-		if !IsValidTopicName(p.Topic) {
-			valid = false
-			break
+		taken++
+		// RabbitMQ ignores a PUBLISH whose packet ID still awaits its queues'
+		// confirms, before any other check (rabbit_mqtt_processor.erl
+		// process_request PUBLISH). Its bytes still count toward the window.
+		resent := false
+		for _, reply := range replies[:count] {
+			if reply.staged && reply.packetID == p.PacketID {
+				resent = true
+				break
+			}
 		}
-		code := ReasonSuccess
-		if auth := s.cfg.Authenticator; auth != nil && !auth.AuthorizeMQTT(sess.username, sess.clientID, "publish", p.Topic, 1, false) {
-			code = ReasonNotAuthorized
-		} else if _, err := s.publishOriginWithBatch(p.Topic, p.Payload, 1, false, &p.Properties, true, sess.clientID, &batch); err != nil {
-			code = ReasonUnspecifiedError
+		if !resent {
+			if !IsValidTopicName(p.Topic) {
+				valid = false
+				break
+			}
+			code := ReasonSuccess
+			staged := batch.count
+			if auth := s.cfg.Authenticator; auth != nil && !auth.AuthorizeMQTT(sess.username, sess.clientID, "publish", p.Topic, 1, false) {
+				if !v5 {
+					valid = false
+					break
+				}
+				code = ReasonNotAuthorized
+			} else if _, err := s.publishOriginWithBatch(p.Topic, p.Payload, 1, false, &p.Properties, true, sess.clientID, &batch); err != nil {
+				if !v5 && !qos1Acked(err) {
+					valid = false
+					break
+				}
+				if v5 {
+					code = ReasonUnspecifiedError
+				}
+			}
+			replies[count] = pubAck{packetID: p.PacketID, code: code, through: batch.count, staged: batch.count > staged}
+			count++
 		}
-		replies[count] = pubAck{packetID: p.PacketID, code: code, through: batch.count}
-		count++
 		if count == len(replies) || batch.count == 0 || batch.count == len(batch.results) || windowBytes >= mqttPublishBatchBytesLimit {
 			break
 		}
@@ -340,7 +375,7 @@ func (s *Server) handleBufferedPublishBatch(
 		windowBytes += result.packetBytes
 	}
 
-	sess.published.Add(uint64(count)) // #nosec G115 -- count is at most mqttPublishBatchLimit.
+	sess.published.Add(uint64(taken)) // #nosec G115 -- taken is a positive packet count.
 	first := 0
 	var scratch [mqttPublishBatchLimit * 6]byte
 	wire := scratch[:0]
@@ -368,12 +403,21 @@ func (s *Server) handleBufferedPublishBatch(
 					}
 				}
 			}
-			if err != nil && reply.code == ReasonSuccess {
+			if !v5 && !qos1Acked(err) {
+				// The acknowledgments already earned go out; this publish
+				// and the ones behind it get none, and the client sends
+				// them again on its next connection.
+				if len(wire) != 0 {
+					_ = sess.writePackets(wire)
+				}
+				return false
+			}
+			if v5 && err != nil && reply.code == ReasonSuccess {
 				reply.code = ReasonUnspecifiedError
 			}
 		}
 		first = reply.through
-		wire = appendBareMQTT5PubAck(wire, reply.packetID, reply.code)
+		wire = appendBarePubAck(wire, reply.packetID, reply.code)
 	}
 	if len(wire) != 0 && sess.writePackets(wire) != nil {
 		return false

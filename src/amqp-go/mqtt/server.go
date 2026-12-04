@@ -1621,7 +1621,9 @@ func (s *Server) handlePublish(sess *clientSession, p *PublishPacket) bool {
 			if sess.protocolLevel == ProtocolMQTT50 {
 				return sess.writePacket(&PubAckPacket{PacketID: p.PacketID, ReasonCode: ReasonUnspecifiedError}) == nil
 			}
-			return false
+			if !qos1Acked(err) {
+				return false
+			}
 		}
 		return sess.writePacket(&PubAckPacket{PacketID: p.PacketID, ReasonCode: ReasonSuccess}) == nil
 
