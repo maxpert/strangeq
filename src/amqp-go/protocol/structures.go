@@ -37,8 +37,15 @@ func fallbackID(prefix string) string {
 // AtHighWaterMark to decide whether to keep the socket paused (pacing the
 // producer to the consumer's drain rate so the durable queue stays small and
 // ring-resident, which is what keeps consume throughput high).
+//
+// A parked reader never polls the gate: Wake names what ends the park.
 type DepthGate interface {
 	AtHighWaterMark() bool
+	// Wake subscribes to the gate's release. The channel fires once
+	// AtHighWaterMark may have turned false since Wake was called, at once
+	// when it already has. A positive recheck is how long until the passage
+	// of time alone may change the answer; the caller asks again then.
+	Wake() (wake <-chan struct{}, recheck time.Duration)
 }
 
 // Connection represents an AMQP connection

@@ -897,13 +897,13 @@ func (s *Server) readerBackpressureProbeInterval() time.Duration {
 }
 
 // depthBackpressureLivenessInterval bounds how long the queue-depth reader park
-// stays purely in the depth-poll (no socket read) before it breaks out to
+// stays parked on its gate (no socket read) before it breaks out to
 // burst-drain currently-available RX and probe socket liveness. It only elapses
 // when the queue stays pinned at/over HWM with no drain (all consumers gone; the
 // teardown case, or severe overload), so the reader can still detect a client
 // close (EOF) AND flush the producer's buffered-but-unread final window (which
 // would otherwise strand its confirms). During healthy operation the queue drains
-// within a poll interval and the reader resumes long before this fires. A cluster
+// and its gate's release wakes the reader long before this fires. A cluster
 // depth gate is exempt: its own stall window opens it.
 const depthBackpressureLivenessInterval = 1 * time.Second
 
@@ -924,10 +924,11 @@ func (s *Server) depthLivenessInterval() time.Duration {
 // throughput high) WITHOUT parking the frame processor mid-publish (which would
 // strand an already-minted confirm tag at teardown).
 //
-// It POLLS the depth on a bounded re-check interval rather than blocking in a
-// socket read, so it resumes the instant a consumer drains the queue below HWM
-// even while the (blocked) client is silent; a read-blocking park would miss
-// that drain and stall. It returns probing=true only when it broke out on the
+// It waits on the gate's wake rather than blocking in a socket read, so it
+// resumes when a consumer drains the queue below HWM even while the (blocked)
+// client is silent; a read-blocking park would miss that drain and stall. The
+// gate's release wakes it, and the gate names any time at which time alone may
+// release it; nothing polls. It returns probing=true only when it broke out on the
 // slow liveness timer (still pinned at HWM) so the caller burst-drains the
 // producer's buffered-but-unread final window (teardown strand fix) and probes
 // socket liveness; false when the queue drained (normal resume, gate cleared),
@@ -954,7 +955,10 @@ func (s *Server) parkReaderWhileDepthBackpressured(conn *protocol.Connection) (p
 			s.MetricsCollector.RecordPublisherPark(parked.Seconds())
 		}
 	}()
-	recheck := time.NewTimer(s.readerBackpressureProbeInterval())
+	// recheck runs only when the gate names a time at which it may open with
+	// no event.
+	recheck := time.NewTimer(time.Hour)
+	recheck.Stop()
 	defer recheck.Stop()
 	// A cluster depth gate times its own consumers: it opens once they stop
 	// draining for the stall window, so it takes no liveness breakout. The
@@ -968,16 +972,23 @@ func (s *Server) parkReaderWhileDepthBackpressured(conn *protocol.Connection) (p
 		livenessC = liveness.C
 	}
 	for {
+		// Subscribe before the check, so a release between the two still wakes.
+		wake, after := gate.Wake()
 		if !gate.AtHighWaterMark() {
 			conn.SetDepthGate(nil)
 			s.depthGatedNow.Add(-1) // drained: resume full-speed reads
 			return false
 		}
+		var recheckC <-chan time.Time
+		if after > 0 {
+			recheck.Reset(after)
+			recheckC = recheck.C
+		}
 		select {
 		case <-conn.Done:
 			return false
-		case <-recheck.C:
-			recheck.Reset(s.readerBackpressureProbeInterval())
+		case <-wake:
+		case <-recheckC:
 		case <-livenessC:
 			return true // break out to burst-drain available RX + probe socket liveness
 		}

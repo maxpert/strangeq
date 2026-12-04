@@ -1,6 +1,7 @@
 package server
 
 import (
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -12,17 +13,35 @@ import (
 
 // fakeDepthGate is a controllable protocol.DepthGate for unit-testing the
 // reader-level queue-depth backpressure park in isolation from the broker.
-type fakeDepthGate struct{ hwm atomic.Bool }
+// set wakes a parked reader, as a real gate's release does.
+type fakeDepthGate struct {
+	hwm  atomic.Bool
+	once sync.Once
+	wake chan struct{}
+}
 
 func (f *fakeDepthGate) AtHighWaterMark() bool { return f.hwm.Load() }
 
+func (f *fakeDepthGate) Wake() (<-chan struct{}, time.Duration) {
+	f.once.Do(func() { f.wake = make(chan struct{}, 1) })
+	return f.wake, 0
+}
+
+func (f *fakeDepthGate) set(hwm bool) {
+	f.hwm.Store(hwm)
+	f.once.Do(func() { f.wake = make(chan struct{}, 1) })
+	select {
+	case f.wake <- struct{}{}:
+	default:
+	}
+}
+
 func newDepthParkServer() *Server {
 	return &Server{
-		Log:                     zap.NewNop(),
-		Config:                  testConfig(),
-		MetricsCollector:        &NoOpMetricsCollector{},
-		readerBackpressureProbe: time.Millisecond,      // fast depth re-check
-		depthLivenessProbe:      50 * time.Millisecond, // fast liveness probe
+		Log:                zap.NewNop(),
+		Config:             testConfig(),
+		MetricsCollector:   &NoOpMetricsCollector{},
+		depthLivenessProbe: 50 * time.Millisecond, // fast liveness probe
 	}
 }
 
@@ -47,7 +66,7 @@ func TestDepthPark_ParksAtHWMResumesAndClearsOnDrain(t *testing.T) {
 	case <-time.After(30 * time.Millisecond):
 	}
 
-	g.hwm.Store(false)
+	g.set(false)
 	select {
 	case probing := <-done:
 		require.False(t, probing, "a drain resume is not a liveness probe")
@@ -76,7 +95,7 @@ func TestPublisherParkStats_CountDurationAndCurrent(t *testing.T) {
 		return current >= 1
 	}, 2*time.Second, time.Millisecond, "a live park must be visible in the current gauge")
 
-	g.hwm.Store(false)
+	g.set(false)
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):

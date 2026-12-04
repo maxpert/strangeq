@@ -271,3 +271,5 @@ func TestClusterBurstReparkKeepsReaderGated(t *testing.T) {
 type depthGateFunc func() bool
 
 func (f depthGateFunc) AtHighWaterMark() bool { return f() }
+
+func (depthGateFunc) Wake() (<-chan struct{}, time.Duration) { return nil, 0 }

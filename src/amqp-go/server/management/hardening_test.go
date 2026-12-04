@@ -407,6 +407,8 @@ type fixedDepthGate struct{}
 
 func (fixedDepthGate) AtHighWaterMark() bool { return true }
 
+func (fixedDepthGate) Wake() (<-chan struct{}, time.Duration) { return nil, 0 }
+
 // gatedBroker wraps the real broker, overriding only PublishMessageAdmitted so
 // the management publish path sees a non-nil gate. Embedding the real
 // UnifiedBroker keeps every other accessor working.

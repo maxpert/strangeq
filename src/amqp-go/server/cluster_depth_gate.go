@@ -52,19 +52,66 @@ type clusterDepthEntry struct {
 	progressAt           time.Time
 	deadLetterProgressAt time.Time
 	deadLetterCheckAt    time.Time
-	deadLetterCheck      uint64 // the count at deadLetterCheckAt
+	deadLetterCheck      uint64        // the count at deadLetterCheckAt
 	stall                time.Duration // the tracker's stall window when the entry was made
 	failedAt             time.Time
 	refreshing           bool
 	failed               bool
-	changed              chan struct{}
+	// changed wakes the bursts waiting to reserve on any change of the entry.
+	changed chan struct{}
+	// gateWake wakes the readers parked on the entry's gates once they would
+	// no longer park, or once a refresh lands.
+	gateWake chan struct{}
 }
 
-func (e *clusterDepthEntry) notify() {
+// openGate is the wake of a gate that is already open.
+var openGate = func() chan struct{} { c := make(chan struct{}); close(c); return c }()
+
+// notify wakes every reservation waiter, and the parked readers once their
+// gates would open.
+func (e *clusterDepthEntry) notify(now time.Time) {
 	if e.changed != nil {
 		close(e.changed)
 		e.changed = nil
 	}
+	if !e.holdsGate(now) {
+		e.wakeGates()
+	}
+}
+
+func (e *clusterDepthEntry) wakeGates() {
+	if e.gateWake != nil {
+		close(e.gateWake)
+		e.gateWake = nil
+	}
+}
+
+// holdsGate reports whether a gate on the entry keeps its reader parked.
+func (e *clusterDepthEntry) holdsGate(now time.Time) bool {
+	return !e.failed && e.consumers > 0 && e.holding(now)
+}
+
+// gateRecheck is how long until time alone may change holdsGate or make the
+// estimate stale: a live arm that is not low stalls at the end of its window,
+// and an estimate no refresh is running for goes stale. A running refresh
+// wakes the gates when it lands instead.
+func (e *clusterDepthEntry) gateRecheck(now time.Time) time.Duration {
+	var at time.Time
+	earliest := func(t time.Time) {
+		if at.IsZero() || t.Before(at) {
+			at = t
+		}
+	}
+	if !e.readyLow() && e.readyLive(now) {
+		earliest(e.progressAt.Add(e.stall))
+	}
+	if !e.deadLetterLow() && e.deadLetterLive(now) {
+		earliest(e.deadLetterProgressAt.Add(e.stall))
+	}
+	if !e.refreshing {
+		earliest(e.updated.Add(e.staleInterval()))
+	}
+	return max(at.Sub(now), time.Nanosecond)
 }
 
 // setDeadLettering records an observed pending count. The count falling since
@@ -178,7 +225,7 @@ func (t *clusterDepthTracker) observePublish(queue string, depth clusterqueue.Qu
 		if e != nil {
 			e.ready, e.deadLettering, e.deadLetterCheck, e.deadLetterCheckAt = 0, 0, 0, now
 			e.updated, e.progressAt, e.deadLetterProgressAt, e.failed = now, now, now, false
-			e.notify()
+			e.notify(now)
 		}
 		return false
 	}
@@ -204,7 +251,7 @@ func (t *clusterDepthTracker) observePublish(queue string, depth clusterqueue.Qu
 	if !e.deadLetterOver() {
 		e.deadLetterProgressAt = now
 	}
-	e.notify()
+	e.notify(now)
 	return e.consumers > 0 && e.refusing(now) && now.Sub(e.failedAt) >= clusterDepthStall
 }
 
@@ -217,7 +264,7 @@ func (t *clusterDepthTracker) observeAssignmentDrain(queue string, depth cluster
 	if e := t.queues[queue]; e != nil {
 		e.setDeadLettering(depth.DeadLettering, now)
 		e.ready, e.updated, e.progressAt = depth.Ready, now, now
-		e.notify()
+		e.notify(now)
 	}
 	t.mu.Unlock()
 }
@@ -234,7 +281,7 @@ func (t *clusterDepthTracker) observeDrain(queue string, ready uint64) {
 		if e.deadLettering == 0 {
 			e.updated = now
 		}
-		e.notify()
+		e.notify(now)
 	}
 	t.mu.Unlock()
 }
@@ -317,6 +364,7 @@ func nonNegativeUint64(value int) uint64 {
 
 // unreserve takes a settled or abandoned batch out of queue's in-flight total.
 func (t *clusterDepthTracker) unreserve(queue string, count, bytes int) {
+	now := t.now()
 	t.mu.Lock()
 	if f := t.inflight[queue]; f != nil {
 		f.messages -= count
@@ -325,16 +373,18 @@ func (t *clusterDepthTracker) unreserve(queue string, count, bytes int) {
 			delete(t.inflight, queue)
 		}
 		if e := t.queues[queue]; e != nil {
-			e.notify()
+			e.notify(now)
 		}
 	}
 	t.mu.Unlock()
 }
 
 func (t *clusterDepthTracker) forget(queue string) {
+	now := t.now()
 	t.mu.Lock()
 	if e := t.queues[queue]; e != nil {
-		e.notify()
+		e.notify(now)
+		e.wakeGates()
 	}
 	delete(t.queues, queue)
 	t.mu.Unlock()
@@ -346,14 +396,38 @@ func (t *clusterDepthTracker) hold(queue string, describe func(context.Context, 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	e := t.queues[queue]
-	if e == nil || e.failed || e.consumers == 0 || !e.holding(now) {
+	if e == nil || !e.holdsGate(now) {
 		return false
 	}
+	t.refreshStale(queue, e, now, describe)
+	return true
+}
+
+// wake subscribes a parked reader to queue's gate, as protocol.DepthGate.Wake.
+func (t *clusterDepthTracker) wake(queue string, describe func(context.Context, string) (clusterqueue.QueueInfo, error)) (<-chan struct{}, time.Duration) {
+	now := t.now()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	e := t.queues[queue]
+	if e == nil || !e.holdsGate(now) {
+		return openGate, 0
+	}
+	t.refreshStale(queue, e, now, describe)
+	if e.gateWake == nil {
+		e.gateWake = make(chan struct{})
+	}
+	return e.gateWake, e.gateRecheck(now)
+}
+
+// refreshStale starts the entry's refresh once its estimate is stale. The
+// caller holds t.mu.
+func (t *clusterDepthTracker) refreshStale(queue string, e *clusterDepthEntry, now time.Time,
+	describe func(context.Context, string) (clusterqueue.QueueInfo, error),
+) {
 	if now.Sub(e.updated) >= e.staleInterval() && !e.refreshing {
 		e.refreshing = true
 		go t.describe(queue, e, describe)
 	}
-	return true
 }
 
 func (e *clusterDepthEntry) staleInterval() time.Duration {
@@ -378,7 +452,12 @@ func (t *clusterDepthTracker) describe(queue string, entry *clusterDepthEntry,
 	if e != entry {
 		return
 	}
-	defer e.notify()
+	// A refresh that leaves the gate closed still wakes its readers: they
+	// name the estimate's next stale time from the fresh one.
+	defer func() {
+		e.notify(now)
+		e.wakeGates()
+	}()
 	e.refreshing = false
 	if err != nil {
 		e.failed, e.failedAt = true, now
@@ -413,6 +492,13 @@ func (g *clusterDepthGate) AtHighWaterMark() bool {
 	}
 	g.open.Store(true)
 	return false
+}
+
+func (g *clusterDepthGate) Wake() (<-chan struct{}, time.Duration) {
+	if g.open.Load() {
+		return openGate, 0
+	}
+	return g.tracker.wake(g.queue, g.describeQueue)
 }
 
 // armClusterDepthGate gates a producer-only connection's reader on queue. A

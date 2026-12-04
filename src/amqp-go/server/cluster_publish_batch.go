@@ -281,7 +281,7 @@ func (p *clusterPublishBurst) waiter() *capacityWaiter {
 
 // armReaderGate holds the reader while this burst waits for room, so the
 // socket backs up instead of filling the pending buffer and the global lease
-// budget. Once unparked, the reader clears the gate within one probe.
+// budget. The release wakes the parked reader, which clears the gate at once.
 func (p *clusterPublishBurst) armReaderGate() {
 	if p.parkGate != nil {
 		return
@@ -295,7 +295,7 @@ func (p *clusterPublishBurst) armReaderGate() {
 		}
 		return
 	}
-	gate := &clusterParkGate{}
+	gate := &clusterParkGate{released: make(chan struct{}, 1)}
 	gate.parked.Store(true)
 	p.parkGate = gate
 	p.conn.SetDepthGate(gate)
@@ -304,14 +304,33 @@ func (p *clusterPublishBurst) armReaderGate() {
 
 func (p *clusterPublishBurst) releaseReaderGate() {
 	if p.parkGate != nil {
-		p.parkGate.parked.Store(false)
+		p.parkGate.release()
 		p.parkGate = nil
 	}
 }
 
-type clusterParkGate struct{ parked atomic.Bool }
+// clusterParkGate is held by the burst that armed it, which alone releases it,
+// so the reader parked on it waits for the release instead of polling.
+type clusterParkGate struct {
+	parked atomic.Bool
+	// released holds one wake for the parked reader. A wake left over from an
+	// earlier release only makes the reader recheck parked.
+	released chan struct{}
+}
 
 func (g *clusterParkGate) AtHighWaterMark() bool { return g.parked.Load() }
+
+// Wake is the release's one-slot channel. A release after the reader checked
+// parked leaves its wake in the slot. Only the release opens the gate.
+func (g *clusterParkGate) Wake() (<-chan struct{}, time.Duration) { return g.released, 0 }
+
+func (g *clusterParkGate) release() {
+	g.parked.Store(false)
+	select {
+	case g.released <- struct{}{}:
+	default:
+	}
+}
 
 func (p *clusterPublishBurst) flushSingles(start int) error {
 	for i := start; i < len(p.items); i++ {

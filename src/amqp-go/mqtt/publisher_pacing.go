@@ -8,14 +8,9 @@ import (
 	"github.com/maxpert/amqp-go/protocol"
 )
 
-const (
-	// publisherPaceProbe is how often a parked publisher rechecks its gate,
-	// the AMQP reader park's default probe.
-	publisherPaceProbe = 5 * time.Millisecond
-	// publisherPaceLiveness bounds one park: the reader then takes one packet,
-	// so a client that closed is noticed while its queue stays over.
-	publisherPaceLiveness = time.Second
-)
+// publisherPaceLiveness bounds one park: the reader then takes one packet, so
+// a client that closed is noticed while its queue stays over.
+const publisherPaceLiveness = time.Second
 
 // publishPacer is a publisher's credit flow. When a queue it published to is
 // over its depth mark while that queue's consumers drain, the queue worker arms
@@ -50,21 +45,32 @@ func (s *Server) parkPublisher(sess *clientSession) bool {
 	}
 	sess.pacer.flow.Store(true)
 	defer sess.pacer.flow.Store(false)
-	probe := time.NewTicker(publisherPaceProbe)
-	defer probe.Stop()
 	liveness := time.NewTimer(cmp.Or(s.paceLiveness, publisherPaceLiveness))
 	defer liveness.Stop()
+	// The gate's release wakes the park, and recheck runs only when the gate
+	// names a time at which it may open with no event: nothing polls it.
+	recheck := time.NewTimer(time.Hour)
+	recheck.Stop()
+	defer recheck.Stop()
 	for {
+		// Subscribe before the check, so a release between the two still wakes.
+		wake, after := g.Wake()
+		if !g.AtHighWaterMark() {
+			sess.pacer.gate.Store(nil)
+			return true
+		}
+		var recheckC <-chan time.Time
+		if after > 0 {
+			recheck.Reset(after)
+			recheckC = recheck.C
+		}
 		select {
 		case <-sess.done:
 			return false
 		case <-liveness.C:
 			return true
-		case <-probe.C:
-			if !g.AtHighWaterMark() {
-				sess.pacer.gate.Store(nil)
-				return true
-			}
+		case <-wake:
+		case <-recheckC:
 		}
 	}
 }
