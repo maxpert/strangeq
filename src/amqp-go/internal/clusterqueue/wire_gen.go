@@ -596,8 +596,8 @@ func (z *DeadLetterPage) Msgsize() (s int) {
 func (z *DeadLetterPageEntry) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
 	// check for omitted fields
-	zb0001Len := uint32(9)
-	var zb0001Mask uint16 /* 9 bits */
+	zb0001Len := uint32(10)
+	var zb0001Mask uint16 /* 10 bits */
 	_ = zb0001Mask
 	if z.ID == 0 {
 		zb0001Len--
@@ -627,13 +627,17 @@ func (z *DeadLetterPageEntry) MarshalMsg(b []byte) (o []byte, err error) {
 		zb0001Len--
 		zb0001Mask |= 0x40
 	}
-	if z.Packed == false {
+	if z.AtLeastOnce == false {
 		zb0001Len--
 		zb0001Mask |= 0x80
 	}
-	if z.Size == 0 {
+	if z.Packed == false {
 		zb0001Len--
 		zb0001Mask |= 0x100
+	}
+	if z.Size == 0 {
+		zb0001Len--
+		zb0001Mask |= 0x200
 	}
 	// variable map header, size zb0001Len
 	o = append(o, 0x80|uint8(zb0001Len))
@@ -720,11 +724,16 @@ func (z *DeadLetterPageEntry) MarshalMsg(b []byte) (o []byte, err error) {
 			o = msgp.AppendString(o, z.Reason)
 		}
 		if (zb0001Mask & 0x80) == 0 { // if not omitted
+			// string "a"
+			o = append(o, 0xa1, 0x61)
+			o = msgp.AppendBool(o, z.AtLeastOnce)
+		}
+		if (zb0001Mask & 0x100) == 0 { // if not omitted
 			// string "p"
 			o = append(o, 0xa1, 0x70)
 			o = msgp.AppendBool(o, z.Packed)
 		}
-		if (zb0001Mask & 0x100) == 0 { // if not omitted
+		if (zb0001Mask & 0x200) == 0 { // if not omitted
 			// string "z"
 			o = append(o, 0xa1, 0x7a)
 			o = msgp.AppendInt(o, z.Size)
@@ -828,6 +837,12 @@ func (z *DeadLetterPageEntry) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				err = msgp.WrapError(err, "Reason")
 				return
 			}
+		case "a":
+			z.AtLeastOnce, bts, err = msgp.ReadBoolBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "AtLeastOnce")
+				return
+			}
 		case "p":
 			z.Packed, bts, err = msgp.ReadBoolBytes(bts)
 			if err != nil {
@@ -854,7 +869,7 @@ func (z *DeadLetterPageEntry) UnmarshalMsg(bts []byte) (o []byte, err error) {
 
 // Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
 func (z *DeadLetterPageEntry) Msgsize() (s int) {
-	s = 1 + 2 + msgp.Uint64Size + 2 + msgp.StringPrefixSize + len(z.Source) + 2 + 1 + 2 + msgp.StringPrefixSize + len(z.Policy.Exchange) + 2 + msgp.StringPrefixSize + len(z.Policy.RoutingKey) + 2 + msgp.BoolSize + 2 + msgp.Int64Size + 2 + z.Remaining.Msgsize() + 2 + z.Lent.Msgsize() + 2 + msgp.StringPrefixSize + len(z.Reason) + 2 + msgp.BoolSize + 2 + msgp.IntSize
+	s = 1 + 2 + msgp.Uint64Size + 2 + msgp.StringPrefixSize + len(z.Source) + 2 + 1 + 2 + msgp.StringPrefixSize + len(z.Policy.Exchange) + 2 + msgp.StringPrefixSize + len(z.Policy.RoutingKey) + 2 + msgp.BoolSize + 2 + msgp.Int64Size + 2 + z.Remaining.Msgsize() + 2 + z.Lent.Msgsize() + 2 + msgp.StringPrefixSize + len(z.Reason) + 2 + msgp.BoolSize + 2 + msgp.BoolSize + 2 + msgp.IntSize
 	return
 }
 
@@ -2927,56 +2942,60 @@ func (z *QueuePolicySpec) Msgsize() (s int) {
 func (z *QueueResponse) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
 	// check for omitted fields
-	zb0001Len := uint32(12)
-	var zb0001Mask uint16 /* 12 bits */
+	zb0001Len := uint32(13)
+	var zb0001Mask uint16 /* 13 bits */
 	_ = zb0001Mask
 	if z.DeadLetterApplied == 0 {
 		zb0001Len--
 		zb0001Mask |= 0x1
 	}
-	if z.Queue.IsZero() {
+	if z.DeadLetterDropped == 0 {
 		zb0001Len--
 		zb0001Mask |= 0x2
 	}
-	if z.Result.IsZero() {
+	if z.Queue.IsZero() {
 		zb0001Len--
 		zb0001Mask |= 0x4
 	}
-	if z.Count == 0 {
+	if z.Result.IsZero() {
 		zb0001Len--
 		zb0001Mask |= 0x8
 	}
-	if z.Queues.IsZero() {
+	if z.Count == 0 {
 		zb0001Len--
 		zb0001Mask |= 0x10
 	}
-	if z.Code == "" {
+	if z.Queues.IsZero() {
 		zb0001Len--
 		zb0001Mask |= 0x20
 	}
-	if z.DeliveryBatch == false {
+	if z.Code == "" {
 		zb0001Len--
 		zb0001Mask |= 0x40
 	}
-	if z.AckClaim == false {
+	if z.DeliveryBatch == false {
 		zb0001Len--
 		zb0001Mask |= 0x80
 	}
-	if z.Settled == 0 {
+	if z.AckClaim == false {
 		zb0001Len--
 		zb0001Mask |= 0x100
 	}
-	if z.ClaimCode == "" {
+	if z.Settled == 0 {
 		zb0001Len--
 		zb0001Mask |= 0x200
 	}
-	if z.AssignmentAfter == nil {
+	if z.ClaimCode == "" {
 		zb0001Len--
 		zb0001Mask |= 0x400
 	}
-	if z.Stored == 0 {
+	if z.AssignmentAfter == nil {
 		zb0001Len--
 		zb0001Mask |= 0x800
+	}
+	if z.Stored == 0 {
+		zb0001Len--
+		zb0001Mask |= 0x1000
 	}
 	// variable map header, size zb0001Len
 	o = append(o, 0x80|uint8(zb0001Len))
@@ -2989,6 +3008,11 @@ func (z *QueueResponse) MarshalMsg(b []byte) (o []byte, err error) {
 			o = msgp.AppendUint64(o, z.DeadLetterApplied)
 		}
 		if (zb0001Mask & 0x2) == 0 { // if not omitted
+			// string "F"
+			o = append(o, 0xa1, 0x46)
+			o = msgp.AppendUint64(o, z.DeadLetterDropped)
+		}
+		if (zb0001Mask & 0x4) == 0 { // if not omitted
 			// string "q"
 			o = append(o, 0xa1, 0x71)
 			o, err = z.Queue.MarshalMsg(o)
@@ -2997,7 +3021,7 @@ func (z *QueueResponse) MarshalMsg(b []byte) (o []byte, err error) {
 				return
 			}
 		}
-		if (zb0001Mask & 0x4) == 0 { // if not omitted
+		if (zb0001Mask & 0x8) == 0 { // if not omitted
 			// string "r"
 			o = append(o, 0xa1, 0x72)
 			// check for omitted fields
@@ -3033,12 +3057,12 @@ func (z *QueueResponse) MarshalMsg(b []byte) (o []byte, err error) {
 				}
 			}
 		}
-		if (zb0001Mask & 0x8) == 0 { // if not omitted
+		if (zb0001Mask & 0x10) == 0 { // if not omitted
 			// string "n"
 			o = append(o, 0xa1, 0x6e)
 			o = msgp.AppendUint64(o, z.Count)
 		}
-		if (zb0001Mask & 0x10) == 0 { // if not omitted
+		if (zb0001Mask & 0x20) == 0 { // if not omitted
 			// string "Q"
 			o = append(o, 0xa1, 0x51)
 			o, err = z.Queues.MarshalMsg(o)
@@ -3047,32 +3071,32 @@ func (z *QueueResponse) MarshalMsg(b []byte) (o []byte, err error) {
 				return
 			}
 		}
-		if (zb0001Mask & 0x20) == 0 { // if not omitted
+		if (zb0001Mask & 0x40) == 0 { // if not omitted
 			// string "e"
 			o = append(o, 0xa1, 0x65)
 			o = msgp.AppendString(o, z.Code)
 		}
-		if (zb0001Mask & 0x40) == 0 { // if not omitted
+		if (zb0001Mask & 0x80) == 0 { // if not omitted
 			// string "b"
 			o = append(o, 0xa1, 0x62)
 			o = msgp.AppendBool(o, z.DeliveryBatch)
 		}
-		if (zb0001Mask & 0x80) == 0 { // if not omitted
+		if (zb0001Mask & 0x100) == 0 { // if not omitted
 			// string "k"
 			o = append(o, 0xa1, 0x6b)
 			o = msgp.AppendBool(o, z.AckClaim)
 		}
-		if (zb0001Mask & 0x100) == 0 { // if not omitted
+		if (zb0001Mask & 0x200) == 0 { // if not omitted
 			// string "s"
 			o = append(o, 0xa1, 0x73)
 			o = msgp.AppendUint64(o, z.Settled)
 		}
-		if (zb0001Mask & 0x200) == 0 { // if not omitted
+		if (zb0001Mask & 0x400) == 0 { // if not omitted
 			// string "c"
 			o = append(o, 0xa1, 0x63)
 			o = msgp.AppendString(o, z.ClaimCode)
 		}
-		if (zb0001Mask & 0x400) == 0 { // if not omitted
+		if (zb0001Mask & 0x800) == 0 { // if not omitted
 			// string "f"
 			o = append(o, 0xa1, 0x66)
 			if z.AssignmentAfter == nil {
@@ -3081,7 +3105,7 @@ func (z *QueueResponse) MarshalMsg(b []byte) (o []byte, err error) {
 				o = msgp.AppendUint64(o, uint64(*z.AssignmentAfter))
 			}
 		}
-		if (zb0001Mask & 0x800) == 0 { // if not omitted
+		if (zb0001Mask & 0x1000) == 0 { // if not omitted
 			// string "t"
 			o = append(o, 0xa1, 0x74)
 			o = msgp.AppendUint64(o, z.Stored)
@@ -3112,6 +3136,12 @@ func (z *QueueResponse) UnmarshalMsg(bts []byte) (o []byte, err error) {
 			z.DeadLetterApplied, bts, err = msgp.ReadUint64Bytes(bts)
 			if err != nil {
 				err = msgp.WrapError(err, "DeadLetterApplied")
+				return
+			}
+		case "F":
+			z.DeadLetterDropped, bts, err = msgp.ReadUint64Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "DeadLetterDropped")
 				return
 			}
 		case "q":
@@ -3242,7 +3272,7 @@ func (z *QueueResponse) UnmarshalMsg(bts []byte) (o []byte, err error) {
 
 // Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
 func (z *QueueResponse) Msgsize() (s int) {
-	s = 1 + 2 + msgp.Uint64Size + 2 + z.Queue.Msgsize() + 2 + 1 + 2 + msgp.Uint64Size + 2 + z.Result.Delivery.Msgsize() + 2 + msgp.Uint64Size + 2 + z.Queues.Msgsize() + 2 + msgp.StringPrefixSize + len(z.Code) + 2 + msgp.BoolSize + 2 + msgp.BoolSize + 2 + msgp.Uint64Size + 2 + msgp.StringPrefixSize + len(z.ClaimCode) + 2
+	s = 1 + 2 + msgp.Uint64Size + 2 + msgp.Uint64Size + 2 + z.Queue.Msgsize() + 2 + 1 + 2 + msgp.Uint64Size + 2 + z.Result.Delivery.Msgsize() + 2 + msgp.Uint64Size + 2 + z.Queues.Msgsize() + 2 + msgp.StringPrefixSize + len(z.Code) + 2 + msgp.BoolSize + 2 + msgp.BoolSize + 2 + msgp.Uint64Size + 2 + msgp.StringPrefixSize + len(z.ClaimCode) + 2
 	if z.AssignmentAfter == nil {
 		s += msgp.NilSize
 	} else {

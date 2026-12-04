@@ -332,8 +332,10 @@ func TestConformance_DeadLetterIntoFullTarget(t *testing.T) {
 
 // ----------------------------------------------------------------------------
 // Dead-letter into a reject-publish DLX target that is at its cap.
-// Both brokers refuse the dead-letter (a system dead-letter cannot be nacked back
-// to a publisher, so it is dropped): the target keeps only what it already holds.
+// The classic source dead-letters at-most-once, a stateless delivery with no
+// confirm (rabbit_dead_letter.erl publish/5), and the full classic target drops
+// it (rabbit_classic_queue.erl:461, rabbit_amqqueue_process.erl:781 and :908):
+// the target keeps only what it already holds and the source keeps nothing.
 // Companion to TestConformance_DeadLetterIntoFullTarget's drop-head case; locked
 // against real RabbitMQ 4.x.
 // ----------------------------------------------------------------------------
@@ -363,19 +365,17 @@ func TestConformance_DeadLetterIntoRejectPublishTarget(t *testing.T) {
 	// Dead-letter "dropped" into the now-full reject-publish target.
 	require.NoError(t, ch.PublishWithContext(t.Context(), "", src, false, false, amqp.Publishing{Body: []byte("dropped")}))
 	require.NoError(t, consumeOne(t, ch, src, 8*time.Second).Reject(false))
-	// PENDING the dead-letter-strategy fix: StrangeQ holds a dead letter its
-	// full reject-publish target refused and delivers it later, where RabbitMQ
-	// (at-most-once, the default) drops it. Until it drops, this sleep is a
-	// sleep-then-assert; the fix replaces it with an exact read.
-	time.Sleep(500 * time.Millisecond)
+	// The source settles the dead letter only once its target has taken or
+	// dropped it, so whatever the target holds now is final.
+	b.settleDeadLetters(t, src)
 
 	got := drainBodies(t, ch, dlq)
 	lockLog(t, "dead-letter-into-reject-publish-target surviving bodies", got)
-	// Parity: the reject-publish target refuses the second dead-letter; the target
+	// Parity: the reject-publish target drops the second dead-letter; the target
 	// keeps only the first message.
 	wantBodies := expectByTarget(t, "dead-letter-into-reject-publish-target",
-		[][]byte{[]byte("keep")}, // rabbit: refuses the dead-letter, keeps what it holds
-		[][]byte{[]byte("keep")}, // strangeq: honors target reject-publish → drops incoming
+		[][]byte{[]byte("keep")}, // rabbit: drops the stateless dead-letter, keeps what it holds
+		[][]byte{[]byte("keep")}, // strangeq: the same drop
 	)
 	assert.Equal(t, wantBodies, got, "target=%s: dead-letter into a full reject-publish DLX target", confTarget())
 }

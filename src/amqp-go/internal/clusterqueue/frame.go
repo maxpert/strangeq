@@ -11,7 +11,7 @@ import (
 //
 //	0  tag      frameTag for commands and replies
 //	1  kind     QueueCommandKind, or a kind* frame kind below
-//	2  flags    flagPacked, flagSmallPacked, flagAutoAssign, flagHeaderDict; bits 4-7 zero
+//	2  flags    flagPacked, flagSmallPacked, flagAutoAssign, flagHeaderDict, flagStateless; bits 5-7 zero
 //	3  metaLen  u32 BE
 //	7  bodyLen  u32 BE
 //
@@ -25,7 +25,11 @@ const (
 	flagSmallPacked = 1 << 1
 	flagAutoAssign  = 1 << 2
 	flagHeaderDict  = 1 << 3
-	flagMask        = flagPacked | flagSmallPacked | flagAutoAssign | flagHeaderDict
+	// flagStateless marks a dead-letter command as RabbitMQ's at-most-once
+	// delivery: a stateless publish with no confirm (rabbit_dead_letter.erl
+	// publish/5). Its destination decides what a full queue does with it.
+	flagStateless = 1 << 4
+	flagMask      = flagPacked | flagSmallPacked | flagAutoAssign | flagHeaderDict | flagStateless
 
 	kindReply               = 0xC0
 	kindAssignmentRequest   = 0xC1

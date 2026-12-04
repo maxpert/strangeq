@@ -501,8 +501,15 @@ func TestClusterDeadLetterRoutesOnTheLocalExchangeCopy(t *testing.T) {
 // the read of hop answers only after the rounds stop waiting for it. Routing on
 // the part that answered would plan the dead letter for dlq-direct alone, copy
 // it there and settle it, and dlq-hop would never get it. The entry must
-// instead wait, unplanned, until every read on its route answers.
+// instead wait, unplanned, until every read on its route answers. An unknown
+// route is not an empty one, so an at-most-once dead letter is not dropped
+// for it either.
 func TestClusterDeadLetterFailedRouteReadPlansNothing(t *testing.T) {
+	t.Run("at-least-once", func(t *testing.T) { testFailedRouteReadPlansNothing(t, sourceArgs(false)) })
+	t.Run("at-most-once", func(t *testing.T) { testFailedRouteReadPlansNothing(t, sourceArgs(true)) })
+}
+
+func testFailedRouteReadPlansNothing(t *testing.T, sourceArguments map[string]interface{}) {
 	const source, dlx, hop = "source", "dlx", "hop"
 	f := newSlowCommitFixture(false, false)
 	b := NewClusterBroker(f)
@@ -515,10 +522,7 @@ func TestClusterDeadLetterFailedRouteReadPlansNothing(t *testing.T) {
 	require.NoError(t, b.BindQueue("dlq-direct", dlx, "dead", nil))
 	require.NoError(t, b.BindExchange(hop, dlx, "dead", nil))
 	require.NoError(t, b.BindQueue("dlq-hop", hop, "dead", nil))
-	_, err := b.DeclareQueue(source, true, false, false, map[string]interface{}{
-		"x-dead-letter-exchange": dlx, "x-dead-letter-routing-key": "dead",
-		"x-queue-type": "quorum", "x-dead-letter-strategy": "at-least-once", "x-overflow": "reject-publish",
-	})
+	_, err := b.DeclareQueue(source, true, false, false, sourceArguments)
 	require.NoError(t, err)
 	t.Cleanup(func() { b.RequeueGetDeliveries("reader") })
 	require.NoError(t, b.PublishMessage("", source, &protocol.Message{Body: []byte("rejected")}))
@@ -537,6 +541,7 @@ func TestClusterDeadLetterFailedRouteReadPlansNothing(t *testing.T) {
 		require.Zero(t, info.Ready, "%s got a dead letter routed on a partial route", q)
 	}
 	require.True(t, f.machine.queues.HasDeadLetters(), "the dead letter stays pending")
+	require.Zero(t, b.DeadLetterDrops(), "an unknown route drops nothing")
 	for _, operations := range f.localUpdates {
 		require.Zero(t, operations[0], "no plan is committed while a route read fails")
 	}

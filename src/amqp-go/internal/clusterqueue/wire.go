@@ -150,8 +150,12 @@ type Result struct {
 }
 
 type QueueResponse struct {
-	storageErr        error         `msg:"-"`
-	DeadLetterApplied uint64        `msg:"D,omitempty"`
+	storageErr        error  `msg:"-"`
+	DeadLetterApplied uint64 `msg:"D,omitempty"`
+	// DeadLetterDropped marks the applied dead-letter records that a full
+	// classic destination dropped instead of storing: stateless deliveries
+	// (MarkStateless). Each is also in DeadLetterApplied and Count.
+	DeadLetterDropped uint64        `msg:"F,omitempty"`
 	Queue             QueueInfo     `msg:"q,omitzero"`
 	Result            Result        `msg:"r,omitzero"`
 	Count             uint64        `msg:"n,omitempty"`
@@ -231,9 +235,12 @@ type DeadLetterPage struct {
 
 type DeadLetterPageEntry struct {
 	DeadLetterTransfer `msg:",flatten"`
-	Packed             bool   `msg:"p,omitempty"`
-	Size               int    `msg:"z,omitempty"`
-	Body               []byte `msg:"-"`
+	// AtLeastOnce is the source queue's effective strategy when the page was
+	// captured. An at-most-once dead letter is delivered stateless.
+	AtLeastOnce bool   `msg:"a,omitempty"`
+	Packed      bool   `msg:"p,omitempty"`
+	Size        int    `msg:"z,omitempty"`
+	Body        []byte `msg:"-"`
 }
 
 // BorrowedBodyItem names one lent body: the dead letter at the custodian and

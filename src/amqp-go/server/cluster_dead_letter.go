@@ -366,6 +366,9 @@ type deadLetterCandidate struct {
 	id        uint64
 	planIndex int
 	target    clusterTarget
+	// stateless is an at-most-once dead letter: it goes in a command marked
+	// clusterqueue.MarkStateless, which a full destination does not refuse.
+	stateless bool
 	record    clusterqueue.PublishRecord
 	// lend marks a kind 26 candidate: envelope is the borrowed envelope to
 	// send, and planIndex is the index of its own Lend update.
@@ -384,6 +387,7 @@ type deadLetterCandidate struct {
 
 type deadLetterDestinationBatch struct {
 	target    clusterTarget
+	stateless bool
 	moves     []clusterqueue.DeadLetterPublishRecord
 	ids       []uint64
 	wireBytes int
@@ -391,6 +395,7 @@ type deadLetterDestinationBatch struct {
 
 type deadLetterLendBatch struct {
 	target    clusterTarget
+	stateless bool
 	envelopes [][]byte
 	ids       []uint64
 	wireBytes int
@@ -564,6 +569,7 @@ func (b *ClusterBroker) advanceClusterDeadLetter(ctx context.Context, worker clu
 	var candidates []deadLetterCandidate
 	var orphaned map[uint64]struct{}
 	orphanAcks := make([]orphanAck, 0, len(orphans))
+	var drops []orphanAck
 	for _, index := range orphans {
 		if orphaned == nil {
 			orphaned = make(map[uint64]struct{}, len(orphans))
@@ -619,6 +625,15 @@ func (b *ClusterBroker) advanceClusterDeadLetter(ctx context.Context, worker clu
 			}
 		}
 		if len(targets) == 0 && len(lent) == 0 {
+			if known && !entry.AtLeastOnce {
+				// At-most-once routes once and drops what reaches no queue,
+				// a dead-letter exchange that does not exist included
+				// (rabbit_dead_letter.erl publish/5). At-least-once keeps it
+				// until a route appears (rabbit_fifo_dlx_worker.erl).
+				var ack orphanAck
+				updates, ack = ackOrphanSource(updates, entry.DeadLetterTransfer)
+				drops = append(drops, ack)
+			}
 			continue
 		}
 		remaining := entry.Remaining
@@ -638,6 +653,13 @@ func (b *ClusterBroker) advanceClusterDeadLetter(ctx context.Context, worker clu
 			incarnation, routed := targets[name]
 			isLent := slices.Contains(lent, name)
 			if !routed && !isLent {
+				if known && !entry.AtLeastOnce {
+					// A planned destination the route no longer reaches:
+					// at-most-once drops it, as for no route at all.
+					var ack orphanAck
+					updates, ack = dropUnroutedDestination(updates, entry.ID, name)
+					drops = append(drops, ack)
+				}
 				continue
 			}
 			header, err := encodeClusterMessageHeader(message)
@@ -662,7 +684,7 @@ func (b *ClusterBroker) advanceClusterDeadLetter(ctx context.Context, worker clu
 						// bit never authorizes one.
 						candidates = append(candidates, deadLetterCandidate{
 							id: entry.ID, planIndex: len(updates), lend: true, envelope: envelope,
-							target: clusterTarget{Queue: name, Incarnation: incarnation},
+							target: clusterTarget{Queue: name, Incarnation: incarnation}, stateless: !entry.AtLeastOnce,
 						})
 						updates = append(updates, clusterqueue.DeadLetterUpdate{ID: entry.ID, Lend: name})
 						break
@@ -681,7 +703,7 @@ func (b *ClusterBroker) advanceClusterDeadLetter(ctx context.Context, worker clu
 			}
 			candidate := deadLetterCandidate{
 				id: entry.ID, planIndex: planIndex, target: clusterTarget{Queue: name, Incarnation: incarnation},
-				record: b.publishRecord(header, message.Body),
+				stateless: !entry.AtLeastOnce, record: b.publishRecord(header, message.Body),
 			}
 			// A borrowed source has no body to share by reference or to lend.
 			if !borrowed[entry.ID] {
@@ -707,6 +729,11 @@ func (b *ClusterBroker) advanceClusterDeadLetter(ctx context.Context, worker clu
 		// it counts only together with the bit that proves the entry was there.
 		if applied&(1<<ack.proof) != 0 && applied&(1<<ack.last) != 0 {
 			b.borrowedOrphans.Add(1)
+		}
+	}
+	for _, ack := range drops {
+		if applied&(1<<ack.proof) != 0 && applied&(1<<ack.last) != 0 {
+			b.deadLetterDrops.Add(1)
 		}
 	}
 	cursor.receipts = unappliedDeadLetterReceipts(cursor.receipts, applied)
@@ -819,9 +846,16 @@ func unappliedDeadLetterReceipts(receipts []clusterqueue.DeadLetterUpdate, appli
 	return left
 }
 
+// deadLetterBatchKey groups the records of one command: one destination, and
+// one strategy, since the command as a whole is stateless or not.
+type deadLetterBatchKey struct {
+	target    clusterTarget
+	stateless bool
+}
+
 func groupClusterDeadLetterDestinations(candidates []deadLetterCandidate, planned uint64, worker clusterLocalWorker, shard uint64) []deadLetterDestinationBatch {
 	var batches []deadLetterDestinationBatch
-	latest := make(map[clusterTarget]int)
+	latest := make(map[deadLetterBatchKey]int)
 	for _, candidate := range candidates {
 		if candidate.lend || planned&(1<<candidate.planIndex) == 0 {
 			continue
@@ -830,13 +864,14 @@ func groupClusterDeadLetterDestinations(candidates []deadLetterCandidate, planne
 		if worker.WorkShard(candidate.target.Queue) == shard {
 			move.Move = candidate.id
 		}
-		index, exists := latest[candidate.target]
+		key := deadLetterBatchKey{candidate.target, candidate.stateless}
+		index, exists := latest[key]
 		size := move.WireBytes()
 		if !exists || len(batches[index].moves) == clusterqueue.MaxDeadLetterPublishBatchMessages ||
 			size > clusterqueue.MaxDeadLetterPublishBatchBytes-batches[index].wireBytes {
 			index = len(batches)
-			latest[candidate.target] = index
-			batches = append(batches, deadLetterDestinationBatch{target: candidate.target})
+			latest[key] = index
+			batches = append(batches, deadLetterDestinationBatch{target: candidate.target, stateless: candidate.stateless})
 		}
 		batch := &batches[index]
 		batch.ids = append(batch.ids, candidate.id)
@@ -850,18 +885,19 @@ func groupClusterDeadLetterDestinations(candidates []deadLetterCandidate, planne
 // applied, one batch per destination, within a kind 26 command's limits.
 func groupClusterDeadLetterLends(candidates []deadLetterCandidate, applied uint64) []deadLetterLendBatch {
 	var batches []deadLetterLendBatch
-	latest := make(map[clusterTarget]int)
+	latest := make(map[deadLetterBatchKey]int)
 	for _, candidate := range candidates {
 		if !candidate.lend || applied&(1<<candidate.planIndex) == 0 {
 			continue
 		}
 		size := 4 + len(candidate.envelope)
-		index, exists := latest[candidate.target]
+		key := deadLetterBatchKey{candidate.target, candidate.stateless}
+		index, exists := latest[key]
 		if !exists || len(batches[index].ids) == clusterqueue.MaxDeadLetterPublishBatchMessages ||
 			size > clusterqueue.MaxBorrowedBatchBytes-batches[index].wireBytes {
 			index = len(batches)
-			latest[candidate.target] = index
-			batches = append(batches, deadLetterLendBatch{target: candidate.target})
+			latest[key] = index
+			batches = append(batches, deadLetterLendBatch{target: candidate.target, stateless: candidate.stateless})
 		}
 		batch := &batches[index]
 		batch.ids = append(batch.ids, candidate.id)
@@ -926,6 +962,18 @@ func ackOrphanSource(updates []clusterqueue.DeadLetterUpdate, entry clusterqueue
 	for _, name := range names {
 		updates = append(updates, clusterqueue.DeadLetterUpdate{ID: entry.ID, Completed: name})
 	}
+	ack.last = len(updates) - 1
+	return updates, ack
+}
+
+// dropUnroutedDestination completes destination name of dead letter id
+// without a send. The Authorize before it proves, as in ackOrphanSource, that
+// the entry still had name pending.
+func dropUnroutedDestination(updates []clusterqueue.DeadLetterUpdate, id uint64, name string) ([]clusterqueue.DeadLetterUpdate, orphanAck) {
+	ack := orphanAck{proof: len(updates)}
+	updates = append(updates,
+		clusterqueue.DeadLetterUpdate{ID: id, Authorize: name},
+		clusterqueue.DeadLetterUpdate{ID: id, Completed: name})
 	ack.last = len(updates) - 1
 	return updates, ack
 }
@@ -1138,8 +1186,7 @@ func (b *ClusterBroker) publishClusterDeadLetterBatch(ctx context.Context, worke
 			return 0
 		}
 		mid := len(batch.moves) / 2
-		first := deadLetterDestinationBatch{target: batch.target, moves: batch.moves[:mid], ids: batch.ids[:mid]}
-		second := deadLetterDestinationBatch{target: batch.target, moves: batch.moves[mid:], ids: batch.ids[mid:]}
+		first, second := batch.split(mid)
 		return b.publishClusterDeadLetterBatch(ctx, worker, shard, first, round) |
 			b.publishClusterDeadLetterBatch(ctx, worker, shard, second, round)<<mid
 	}
@@ -1190,26 +1237,61 @@ func (b *ClusterBroker) publishClusterDeadLetterBatch(ctx context.Context, worke
 	accepted := uint64(0)
 	switch {
 	case !single:
-		accepted = acceptedDeadLetterBatch(result, len(batch.moves), clusterqueue.ErrCapacity, clusterqueue.ErrIDsExhausted)
+		accepted = acceptedDeadLetterBatch(result, len(batch.moves),
+			clusterqueue.ErrCapacity, clusterqueue.ErrIDsExhausted, clusterqueue.ErrMaxLength)
 	case result.Err() == nil:
 		accepted = 1
 	}
+	b.countDeadLetterDrops(&result, accepted)
 	return accepted
+}
+
+// split cuts a batch in two at mid.
+func (batch *deadLetterDestinationBatch) split(mid int) (first, second deadLetterDestinationBatch) {
+	first, second = *batch, *batch
+	first.moves, first.ids = batch.moves[:mid], batch.ids[:mid]
+	second.moves, second.ids = batch.moves[mid:], batch.ids[mid:]
+	first.wireBytes, second.wireBytes = 0, 0
+	return first, second
+}
+
+// countDeadLetterDrops counts the accepted records a destination dropped.
+func (b *ClusterBroker) countDeadLetterDrops(result *clusterqueue.QueueResponse, accepted uint64) {
+	b.deadLetterDrops.Add(countBits(result.DeadLetterDropped & accepted))
+}
+
+// countBits is the number of set bits in x.
+func countBits(x uint64) uint64 {
+	return uint64(bits.OnesCount64(x)) //nolint:gosec // a bit count is 0..64
 }
 
 // encodeDeadLetterCopy encodes a destination batch as kind 21 or 22. A keyed
 // cross-shard batch carries the source shard and the source dead letter IDs.
+// An at-most-once batch is marked stateless.
 func encodeDeadLetterCopy(batch deadLetterDestinationBatch, shard uint64, keyed bool) ([]byte, error) {
 	target := batch.target
+	var command []byte
+	var err error
 	switch {
 	case keyed && len(batch.moves) == 1:
-		return clusterqueue.EncodeDeadLetterCopy(target.Queue, target.Incarnation, shard, batch.ids[0], batch.moves[0].Record)
+		command, err = clusterqueue.EncodeDeadLetterCopy(target.Queue, target.Incarnation, shard, batch.ids[0], batch.moves[0].Record)
 	case keyed:
-		return clusterqueue.EncodeDeadLetterCopyBatch(target.Queue, target.Incarnation, shard, batch.ids, batch.moves)
+		command, err = clusterqueue.EncodeDeadLetterCopyBatch(target.Queue, target.Incarnation, shard, batch.ids, batch.moves)
 	case len(batch.moves) == 1:
-		return clusterqueue.EncodeDeadLetterPublish(target.Queue, target.Incarnation, batch.moves[0].Move, batch.moves[0].Record)
+		command, err = clusterqueue.EncodeDeadLetterPublish(target.Queue, target.Incarnation, batch.moves[0].Move, batch.moves[0].Record)
+	default:
+		command, err = clusterqueue.EncodeDeadLetterPublishBatch(target.Queue, target.Incarnation, batch.moves)
 	}
-	return clusterqueue.EncodeDeadLetterPublishBatch(target.Queue, target.Incarnation, batch.moves)
+	return markStateless(command, err, batch.stateless)
+}
+
+// markStateless marks an encoded dead-letter command stateless when its
+// records are at-most-once.
+func markStateless(command []byte, err error, stateless bool) ([]byte, error) {
+	if err != nil || !stateless {
+		return command, err
+	}
+	return command, clusterqueue.MarkStateless(command)
 }
 
 // copyKeysRefused reports a reply that took nothing because the whole command
@@ -1276,6 +1358,7 @@ func (b *ClusterBroker) sendClusterDeadLetterLends(ctx context.Context, batches 
 
 func (b *ClusterBroker) sendClusterDeadLetterLend(ctx context.Context, batch deadLetterLendBatch) deadLetterLendSend {
 	command, err := clusterqueue.EncodeBorrowedDeadLetters(batch.target.Queue, batch.target.Incarnation, batch.envelopes)
+	command, err = markStateless(command, err, batch.stateless)
 	if err != nil || ctx.Err() != nil {
 		return deadLetterLendSend{}
 	}
@@ -1297,11 +1380,13 @@ func (b *ClusterBroker) settleClusterDeadLetterLends(batch deadLetterLendBatch, 
 	result := send.result
 	b.deadLetterLive.observe(batch.target.Queue, result)
 	targetShard := round.worker.WorkShard(batch.target.Queue)
-	accepted = acceptedDeadLetterBatch(result, len(batch.ids), clusterqueue.ErrCapacity, clusterqueue.ErrIDsExhausted)
+	accepted = acceptedDeadLetterBatch(result, len(batch.ids),
+		clusterqueue.ErrCapacity, clusterqueue.ErrIDsExhausted, clusterqueue.ErrMaxLength)
+	b.countDeadLetterDrops(&result, accepted)
 	switch replyErr := result.Err(); {
 	case accepted != 0:
 		round.cursor.releaseLendHold(targetShard)
-		b.deadLetterLends.Add(uint64(bits.OnesCount64(accepted)))
+		b.deadLetterLends.Add(countBits(accepted &^ result.DeadLetterDropped))
 		if errors.Is(replyErr, clusterqueue.ErrCapacity) {
 			// The shard took part of the batch and the rest waits for room.
 			round.capacityRefused(b, batch, accepted)
@@ -1591,13 +1676,13 @@ func (b *ClusterBroker) publishClusterDeadLetterRefs(ctx context.Context, worker
 		return 0
 	}
 	command, err := clusterqueue.EncodeDeadLetterRefMoves(batch.target.Queue, batch.target.Incarnation, records)
+	command, err = markStateless(command, err, batch.stateless)
 	if err != nil {
 		if len(records) == 1 {
 			return 0
 		}
 		mid := len(batch.moves) / 2
-		first := deadLetterDestinationBatch{target: batch.target, moves: batch.moves[:mid], ids: batch.ids[:mid]}
-		second := deadLetterDestinationBatch{target: batch.target, moves: batch.moves[mid:], ids: batch.ids[mid:]}
+		first, second := batch.split(mid)
 		return b.publishClusterDeadLetterRefs(ctx, worker, shard, first, round) |
 			b.publishClusterDeadLetterRefs(ctx, worker, shard, second, round)<<mid
 	}
@@ -1611,13 +1696,15 @@ func (b *ClusterBroker) publishClusterDeadLetterRefs(ctx context.Context, worker
 		return 0
 	}
 	b.deadLetterLive.observe(batch.target.Queue, result)
-	accepted := acceptedDeadLetterBatch(result, len(records), clusterqueue.ErrCapacity, clusterqueue.ErrIDsExhausted, clusterqueue.ErrInvalidCommand)
+	accepted := acceptedDeadLetterBatch(result, len(records),
+		clusterqueue.ErrCapacity, clusterqueue.ErrIDsExhausted, clusterqueue.ErrInvalidCommand, clusterqueue.ErrMaxLength)
+	b.countDeadLetterDrops(&result, accepted)
 	if accepted == 0 && result.Count == 0 && errors.Is(result.Err(), clusterqueue.ErrCapacity) {
 		// The shard's splice cap is full. Each failed round still commits
 		// an entry, so stop trying until the DLQ drains a little.
 		round.refSkipUntil = time.Now().Add(clusterDeadLetterRefSkip)
 	}
-	b.deadLetterRefMoves.Add(uint64(bits.OnesCount64(accepted)))
+	b.deadLetterRefMoves.Add(countBits(accepted &^ result.DeadLetterDropped))
 	return accepted
 }
 

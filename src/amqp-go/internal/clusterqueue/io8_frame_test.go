@@ -57,7 +57,7 @@ func TestIO8ParseFrameRefusesMalformedFrames(t *testing.T) {
 		"empty":           nil,
 		"short":           good[:framePrefix-1],
 		"wrong tag":       mutate(func(b []byte) []byte { b[0] = 0xa7; return b }),
-		"flag bit 4":      mutate(func(b []byte) []byte { b[2] = 1 << 4; return b }),
+		"flag bit 5":      mutate(func(b []byte) []byte { b[2] = 1 << 5; return b }),
 		"flag bit 7":      mutate(func(b []byte) []byte { b[2] = 1 << 7; return b }),
 		"trailing byte":   append(bytes.Clone(good), 0),
 		"missing meta":    good[:len(good)-1],

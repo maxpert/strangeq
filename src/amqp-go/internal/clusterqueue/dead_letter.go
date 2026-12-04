@@ -150,6 +150,31 @@ func (m *Machine) releaseDeadLetterCopyCredit(message messageState) {
 type deadLetterPublishCredit struct {
 	copyBytes, copySlots uint64
 	bodyBytes, bodySlots uint64
+	// pastRejectLimit admits the record past a reject-publish limit: a
+	// stateless dead letter into a quorum queue (statelessPastLimit).
+	pastRejectLimit bool
+}
+
+// statelessPastLimit reports whether a stateless dead letter enters q past its
+// reject-publish limit. A quorum queue enqueues it untracked, and the limit
+// only blocks tracked enqueuers (rabbit_quorum_queue.erl deliver/3 for
+// stateless, rabbit_fifo.erl maybe_enqueue/8 and evaluate_limit/6). A classic
+// queue drops it instead (dropStateless).
+func statelessPastLimit(q *queueState, stateless bool) bool {
+	return stateless && q.Spec.isRejectPublish() && q.Spec.isQuorum()
+}
+
+// dropStateless turns the max-length refusal of a stateless dead letter into
+// the drop of a full classic queue: rabbit_amqqueue_process.erl
+// send_reject_publish/2 discards a delivery that has no confirm. The record
+// counts as applied and stores nothing. It reports whether *reply became that
+// drop.
+func dropStateless(reply *QueueResponse, stateless bool) bool {
+	if !stateless || reply.Code != errorsToCode[ErrMaxLength] {
+		return false
+	}
+	*reply = QueueResponse{DeadLetterDropped: 1}
+	return true
 }
 
 func (s *machineState) canMoveWithCredit(usedBytes, usedSlots, size uint64, credit deadLetterPublishCredit) bool {
@@ -167,15 +192,19 @@ func (s *machineState) canMoveWithCredit(usedBytes, usedSlots, size uint64, cred
 		usedSlots+1 <= max(usedSlots, s.messageCap())+credit.bodySlots+credit.copySlots
 }
 
-func (m *Machine) publishDeadLetter(c QueueCommand, q *queueState, origin journalBodyOrigin) QueueResponse {
+// publishDeadLetter stores one dead letter in q. pastLimit is
+// statelessPastLimit for the command, worked out once per command.
+func (m *Machine) publishDeadLetter(c *QueueCommand, q *queueState, origin journalBodyOrigin, pastLimit bool) QueueResponse {
 	if !q.Spec.Durable {
 		return failure(ErrInvalidCommand)
 	}
 	if source := c.copySource(); source != 0 {
-		return m.publishDeadLetterCopy(q, source, c.DeadLetterMove, c.Body, origin, int(c.logicalSize))
+		return m.publishDeadLetterCopy(q, source, c.DeadLetterMove, c.Body, origin, int(c.logicalSize), c.stateless(), pastLimit)
 	}
 	if c.DeadLetterMove == 0 {
-		return m.publish(q, c.Body, origin, int(c.logicalSize))
+		reply := m.publishWithCredit(q, c.Body, origin, int(c.logicalSize), deadLetterPublishCredit{pastRejectLimit: pastLimit})
+		dropStateless(&reply, c.stateless())
+		return reply
 	}
 	entry, ok := m.state.DeadLetters[c.DeadLetterMove]
 	if !ok {
@@ -198,7 +227,12 @@ func (m *Machine) publishDeadLetter(c QueueCommand, q *queueState, origin journa
 		credit.bodyBytes = uint64(entry.Message.logicalBodySize()) + uint64(entry.Message.DeadLetterReserve)
 		credit.bodySlots = 1
 	}
+	credit.pastRejectLimit = pastLimit
 	reply := m.publishWithCredit(q, c.Body, origin, int(c.logicalSize), credit)
+	if dropStateless(&reply, c.stateless()) {
+		m.updateDeadLetter(DeadLetterUpdate{ID: c.DeadLetterMove, Completed: q.name})
+		return reply
+	}
 	if reply.Code == "" && reply.storageErr == nil {
 		if len(entry.Remaining) > 1 && copySlots != 0 {
 			m.releaseDeadLetterCopyCredit(entry.Message)

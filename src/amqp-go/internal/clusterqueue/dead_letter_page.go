@@ -44,6 +44,7 @@ func (m *Machine) CaptureDeadLetterLanePage(after, through, lane, lanes uint64, 
 			bodies = append(bodies, delivery)
 			page.Entries = append(page.Entries, DeadLetterPageEntry{
 				DeadLetterTransfer: entry.DeadLetterTransfer, Packed: delivery.Packed, Size: delivery.bodySize(),
+				AtLeastOnce: s.Queues[entry.Source] != nil && s.Queues[entry.Source].Spec.deadLetterAtLeastOnce(),
 			})
 			wireBytes += delivery.bodySize()
 			logicalBytes += size

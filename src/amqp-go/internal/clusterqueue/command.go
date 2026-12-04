@@ -8,6 +8,7 @@ import (
 	"sort"
 
 	"github.com/maxpert/amqp-go/internal/clusterpayload"
+	"github.com/maxpert/amqp-go/protocol"
 )
 
 const (
@@ -139,6 +140,31 @@ func (s QueueSpec) deadLetterStrategy() string {
 	return s.Policy.DeadLetterStrategy
 }
 
+// strategyAtLeastOnce is the x-dead-letter-strategy value that holds dead
+// letters until a target takes them.
+const strategyAtLeastOnce = "at-least-once"
+
+// deadLetterAtLeastOnce reports the effective strategy of rabbit_quorum_queue.erl
+// dlh/5: at-least-once needs a dead-letter exchange and reject-publish. Without
+// reject-publish RabbitMQ falls back to at-most-once, and only a quorum queue
+// takes the argument at all.
+func (s QueueSpec) deadLetterAtLeastOnce() bool {
+	return s.DeadLetter != nil && s.deadLetterStrategy() == strategyAtLeastOnce && s.overflow() == "reject-publish"
+}
+
+// isQuorum reports a quorum queue: its declared arguments name the type.
+func (s QueueSpec) isQuorum() bool {
+	if len(s.Arguments) == 0 {
+		return false
+	}
+	args, err := protocol.DecodeFieldTable(s.Arguments)
+	if err != nil {
+		return false
+	}
+	queueType, _ := args["x-queue-type"].(string)
+	return queueType == "quorum"
+}
+
 func (s QueueSpec) valid() bool {
 	if p := s.Policy; p != nil {
 		if p.MessageTTLMS < 0 || p.QueueExpiresMS < 0 || p.MaxLength < 0 || p.MaxLengthBytes < 0 {
@@ -150,7 +176,7 @@ func (s QueueSpec) valid() bool {
 			return false
 		}
 		switch p.DeadLetterStrategy {
-		case "", "at-most-once", "at-least-once":
+		case "", "at-most-once", strategyAtLeastOnce:
 		default:
 			return false
 		}
@@ -159,7 +185,7 @@ func (s QueueSpec) valid() bool {
 		if !s.DeadLetter.valid() {
 			return false
 		}
-		if s.deadLetterStrategy() == "at-least-once" && !s.Durable {
+		if s.deadLetterStrategy() == strategyAtLeastOnce && !s.Durable {
 			return false
 		}
 	}
@@ -291,6 +317,36 @@ func (c QueueCommand) isHeaderDict() bool {
 	return c.wireFlags&flagHeaderDict != 0
 }
 
+// stateless reports a dead-letter delivery sent at-most-once (MarkStateless).
+func (c *QueueCommand) stateless() bool {
+	return c.wireFlags&flagStateless != 0
+}
+
+// isDeadLetterDelivery reports the kinds that deliver dead letters to a
+// destination queue: copies and moves, by-reference moves and lends.
+func isDeadLetterDelivery(kind QueueCommandKind) bool {
+	switch kind {
+	case PublishDeadLetter, PublishDeadLetterBatch, MoveDeadLetterRefs, PublishBorrowedDeadLetters:
+		return true
+	}
+	return false
+}
+
+// MarkStateless flags an encoded dead-letter delivery as RabbitMQ's
+// at-most-once one: a stateless publish (rabbit_dead_letter.erl publish/5).
+// A classic destination at its reject-publish limit drops such a record
+// (rabbit_amqqueue_process.erl send_reject_publish/2 for confirm = false), and
+// a quorum one enqueues it past the limit, untracked (rabbit_fifo.erl
+// maybe_enqueue/8). Without the flag a full destination refuses the record and
+// the at-least-once source keeps it.
+func MarkStateless(frame []byte) error {
+	if !isCommandFrame(frame) || !isDeadLetterDelivery(QueueCommandKind(frame[1])) {
+		return ErrInvalidCommand
+	}
+	frame[2] |= flagStateless
+	return nil
+}
+
 func encodeCommandReserved(c QueueCommand, prefix []byte, owned *ownedFrame) ([]byte, error) {
 	if len(prefix) > maxMessageBytes-len(c.Body) || !validCommandPayload(c) {
 		return nil, ErrInvalidCommand
@@ -361,7 +417,7 @@ func decodeCommandInto(data []byte, c *QueueCommand) error {
 	}
 	c.Kind, c.Body = QueueCommandKind(kind), body
 	c.AutoAssign = flags&flagAutoAssign != 0
-	c.wireFlags = flags & (flagPacked | flagSmallPacked | flagHeaderDict)
+	c.wireFlags = flags & (flagPacked | flagSmallPacked | flagHeaderDict | flagStateless)
 	if c.packedFlags() != 0 {
 		switch c.Kind {
 		case PublishMessage, PublishDeadLetter:
@@ -393,8 +449,11 @@ func decodeCommandInto(data []byte, c *QueueCommand) error {
 
 // validCommandFlags is the flag rule of a command frame: a packed bit only on a publish kind and
 // never both, the auto-assign bit only on OpenQueueSession, the header-dictionary bit only on
-// PublishBatch and never with a packed bit.
+// PublishBatch and never with a packed bit, and the stateless bit only on a dead-letter delivery.
 func validCommandFlags(kind QueueCommandKind, flags byte) bool {
+	if flags&flagStateless != 0 && !isDeadLetterDelivery(kind) {
+		return false
+	}
 	if flags&flagPacked != 0 && flags&flagSmallPacked != 0 {
 		return false
 	}

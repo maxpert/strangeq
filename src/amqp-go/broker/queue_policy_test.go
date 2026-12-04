@@ -226,3 +226,32 @@ func TestResolveQueuePolicy_OverflowDropHeadExplicit(t *testing.T) {
 		t.Errorf("Overflow = %v, want OverflowDropHead", policy.Overflow)
 	}
 }
+
+// x-dead-letter-strategy is checked for its value only (rabbit_amqqueue.erl
+// check_dlxstrategy_arg/2). at-least-once is accepted without a dead-letter
+// exchange or without reject-publish, and is effective only with both
+// (rabbit_quorum_queue.erl dlh/5).
+func TestResolveQueuePolicy_DeadLetterStrategyIsEffectiveOnlyWithDLXAndRejectPublish(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		args     map[string]interface{}
+		reliable bool
+	}{
+		{"dlx and reject-publish", map[string]interface{}{"x-dead-letter-exchange": "dlx", "x-overflow": "reject-publish", "x-dead-letter-strategy": "at-least-once"}, true},
+		{"dlx and drop-head", map[string]interface{}{"x-dead-letter-exchange": "dlx", "x-overflow": "drop-head", "x-dead-letter-strategy": "at-least-once"}, false},
+		{"dlx and default overflow", map[string]interface{}{"x-dead-letter-exchange": "dlx", "x-dead-letter-strategy": "at-least-once"}, false},
+		{"no dlx", map[string]interface{}{"x-overflow": "reject-publish", "x-dead-letter-strategy": "at-least-once"}, false},
+		{"at-most-once", map[string]interface{}{"x-dead-letter-exchange": "dlx", "x-overflow": "reject-publish", "x-dead-letter-strategy": "at-most-once"}, false},
+	} {
+		policy, err := ResolveQueuePolicy(tc.args)
+		if err != nil {
+			t.Fatalf("%s: the declare is accepted, got %v", tc.name, err)
+		}
+		if policy.ReliableDeadLetter != tc.reliable {
+			t.Fatalf("%s: ReliableDeadLetter = %t, want %t", tc.name, policy.ReliableDeadLetter, tc.reliable)
+		}
+	}
+	if _, err := ResolveQueuePolicy(map[string]interface{}{"x-dead-letter-strategy": "bogus"}); !errors.Is(err, ErrInvalidQueueArgument) {
+		t.Fatalf("an unknown strategy is refused, got %v", err)
+	}
+}

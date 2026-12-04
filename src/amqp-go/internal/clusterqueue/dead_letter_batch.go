@@ -237,6 +237,8 @@ func (m *Machine) applyDeadLetterPublishBatch(q *queueState, command QueueComman
 		return failure(ErrInvalidCommand)
 	}
 	var result QueueResponse
+	stateless := command.stateless()
+	pastLimit := statelessPastLimit(q, stateless)
 	// DecodeCommand validated the full batch before applying the first
 	// record. Cold payload offsets point into the original command.
 	body := command.Body
@@ -251,12 +253,12 @@ func (m *Machine) applyDeadLetterPublishBatch(q *queueState, command QueueComman
 		}
 		var published QueueResponse
 		if source := command.copySource(); source != 0 {
-			published = m.publishDeadLetterCopy(q, source, binary.BigEndian.Uint64(body), record, messageOrigin, logical)
+			published = m.publishDeadLetterCopy(q, source, binary.BigEndian.Uint64(body), record, messageOrigin, logical, stateless, pastLimit)
 		} else {
-			published = m.publishDeadLetter(QueueCommand{
+			published = m.publishDeadLetter(&QueueCommand{
 				DeadLetterMove: binary.BigEndian.Uint64(body),
-				Body:           record, logicalSize: uint32(logical),
-			}, q, messageOrigin)
+				Body:           record, logicalSize: uint32(logical), wireFlags: command.wireFlags & flagStateless,
+			}, q, messageOrigin, pastLimit)
 		}
 		if published.storageErr != nil {
 			return published
@@ -266,6 +268,9 @@ func (m *Machine) applyDeadLetterPublishBatch(q *queueState, command QueueComman
 		if published.Code == "" {
 			result.Count++
 			result.DeadLetterApplied |= uint64(1) << i
+			if published.DeadLetterDropped != 0 {
+				result.DeadLetterDropped |= uint64(1) << i
+			}
 		} else if result.Code == "" {
 			result.Code = published.Code
 		}

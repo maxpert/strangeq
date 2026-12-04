@@ -425,7 +425,7 @@ func (m *Machine) apply(c QueueCommand, wantReply bool, origin journalBodyOrigin
 	case PublishBatch:
 		return m.withDepth(q, m.publishBatch(q, c.Body, origin, c.packedFlags() != 0, c.isHeaderDict(), c.PublisherTag(), c.NowUnixNS, c.batchExpiresAtUnixMS()))
 	case PublishDeadLetter:
-		return q.withConsumers(m.publishDeadLetter(c, q, origin))
+		return q.withConsumers(m.publishDeadLetter(&c, q, origin, statelessPastLimit(q, c.stateless())))
 	case PublishDeadLetterBatch:
 		return q.withConsumers(m.applyDeadLetterPublishBatch(q, c, origin))
 	case MoveDeadLetterRefs:
@@ -1068,6 +1068,12 @@ func (q *queueState) insertReady(message messageState) {
 	q.Ready, q.readyFront = buf[f-1:f+n], f-1
 }
 
+// atRejectLimit reports a reject-publish queue at its limit, which refuses a
+// publish unless the publish is admitted past the limit (statelessPastLimit).
+func (q *queueState) atRejectLimit(pastLimit bool) bool {
+	return !pastLimit && q.Spec.isRejectPublish() && q.exceedsRejectLimit()
+}
+
 func (q *queueState) exceedsRejectLimit() bool {
 	if q.Spec.hasMaxLength() && int64(q.readyLen()) >= q.Spec.maxLength() {
 		return true
@@ -1168,7 +1174,7 @@ func (m *Machine) publishBuild(q *queueState, body []byte, origin journalBodyOri
 		q.touch(nowUnixNS)
 		m.expireHeadReady(q, nowUnixNS)
 	}
-	if q.Spec.isRejectPublish() && q.exceedsRejectLimit() {
+	if q.atRejectLimit(credit.pastRejectLimit) {
 		if q.Spec.overflow() == "reject-publish-dlx" && q.Spec.DeadLetter != nil {
 			if resp, failed := m.rejectPublishDeadLetter(q, body, origin, dict, entry, envelopeSize, logical, stored, credit, nowUnixNS); failed {
 				return resp

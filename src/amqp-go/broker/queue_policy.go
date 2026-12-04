@@ -73,7 +73,9 @@ type QueuePolicy struct {
 	HasDeadLetterExchange   bool
 	DeadLetterRoutingKey    string
 	HasDeadLetterRoutingKey bool
-	ReliableDeadLetter      bool
+	// ReliableDeadLetter is the effective at-least-once strategy: declared,
+	// with a dead-letter exchange and reject-publish.
+	ReliableDeadLetter bool
 
 	// MaxLength / MaxLengthBytes cap queue depth (x-max-length /
 	// x-max-length-bytes, non-negative).
@@ -187,10 +189,11 @@ func ResolveQueuePolicy(arguments map[string]interface{}) (*QueuePolicy, error) 
 		switch v {
 		case "at-most-once":
 		case "at-least-once":
-			if !policy.HasDeadLetterExchange || policy.Overflow != OverflowRejectPublish {
-				return nil, fmt.Errorf("%w: at-least-once dead-lettering requires x-dead-letter-exchange and x-overflow=reject-publish", ErrInvalidQueueArgument)
-			}
-			policy.ReliableDeadLetter = true
+			// RabbitMQ accepts the declare either way and runs at-least-once
+			// only with a dead-letter exchange and reject-publish; otherwise it
+			// falls back to at-most-once, or dead-lettering is off with no
+			// exchange (rabbit_quorum_queue.erl dlh/5).
+			policy.ReliableDeadLetter = policy.HasDeadLetterExchange && policy.Overflow == OverflowRejectPublish
 		default:
 			return nil, invalidArg("x-dead-letter-strategy", `"at-most-once" or "at-least-once"`, v)
 		}

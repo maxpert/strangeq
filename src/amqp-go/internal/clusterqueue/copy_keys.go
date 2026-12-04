@@ -67,12 +67,16 @@ func (s *machineState) sweepCopyKeys() {
 // publishDeadLetterCopy stores a keyed cross-shard copy unless it is held. It
 // publishes like an unkeyed cross-shard copy: no credit, no local completion.
 // The move slot is the source's dead-letter ID and is never a local move.
-func (m *Machine) publishDeadLetterCopy(q *queueState, source, deadLetter uint64, body []byte, origin journalBodyOrigin, logical int) QueueResponse {
+func (m *Machine) publishDeadLetterCopy(
+	q *queueState, source, deadLetter uint64, body []byte, origin journalBodyOrigin, logical int, stateless, pastLimit bool,
+) QueueResponse {
 	s := &m.state
 	if s.hasCopy(q, source, deadLetter) {
 		return QueueResponse{}
 	}
-	reply := m.publish(q, body, origin, logical)
+	// A dropped copy keeps its key too, so a resend is not stored later.
+	reply := m.publishWithCredit(q, body, origin, logical, deadLetterPublishCredit{pastRejectLimit: pastLimit})
+	dropStateless(&reply, stateless)
 	if reply.Code == "" && reply.storageErr == nil {
 		s.addCopyKey(source, deadLetter, q.ID)
 	}

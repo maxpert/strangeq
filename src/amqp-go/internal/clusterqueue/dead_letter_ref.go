@@ -114,15 +114,20 @@ func (m *Machine) applyDeadLetterRefMoves(q *queueState, c QueueCommand) QueueRe
 		return failure(ErrInvalidCommand)
 	}
 	var result QueueResponse
+	stateless := c.stateless()
+	pastLimit := statelessPastLimit(q, stateless)
 	body := c.Body
 	for i := 0; len(body) != 0; i++ {
 		var move uint64
 		var skip uint32
 		var prefix []byte
 		move, skip, prefix, body, _ = nextDeadLetterRef(body)
-		if code := m.moveDeadLetterByReference(q, move, int(skip), prefix); code == "" {
+		if code, dropped := m.moveDeadLetterByReference(q, move, int(skip), prefix, stateless, pastLimit); code == "" {
 			result.Count++
 			result.DeadLetterApplied |= uint64(1) << i
+			if dropped {
+				result.DeadLetterDropped |= uint64(1) << i
+			}
 		} else if result.Code == "" {
 			result.Code = code
 		}
@@ -130,46 +135,42 @@ func (m *Machine) applyDeadLetterRefMoves(q *queueState, c QueueCommand) QueueRe
 	return result
 }
 
-func (m *Machine) moveDeadLetterByReference(q *queueState, id uint64, skip int, prefix []byte) string {
+// moveDeadLetterByReference moves dead letter id into q, or reports why not.
+// dropped reports a stateless record that a full classic q dropped: the entry
+// completes for q and nothing is stored.
+func (m *Machine) moveDeadLetterByReference(
+	q *queueState, id uint64, skip int, prefix []byte, stateless, pastLimit bool,
+) (code string, dropped bool) {
 	s := &m.state
 	entry, ok := s.DeadLetters[id]
 	if !ok {
-		return ""
+		return "", false
 	}
 	if _, pending := slices.BinarySearch(entry.Remaining, q.name); !pending {
-		return ""
+		return "", false
 	}
 	if _, lent := slices.BinarySearch(entry.Lent, q.name); lent || entry.Message.Borrowed {
 		// A lent destination takes no copy (its borrowed message would never
 		// exist), and a borrowed message has no body to share.
-		return errorsToCode[ErrInvalidCommand]
+		return errorsToCode[ErrInvalidCommand], false
 	}
 	src := entry.Message
-	stored, logical := src.bodySize(), src.LogicalSize
-	// A headed source has no header in its journal record, so the move must replace exactly the head.
-	if skip > stored || src.Head != 0 && skip != int(src.Head) || !refPrefixMatches(prefix, stored, logical, skip) {
-		return errorsToCode[ErrInvalidCommand]
+	if !refMoveMatches(&src, skip, prefix) {
+		return errorsToCode[ErrInvalidCommand], false
 	}
-	movedStored := stored - skip + len(prefix)
-	movedLogical := 0
-	if logical != 0 {
-		movedLogical = logical - skip + len(prefix)
+	full := q.atRejectLimit(pastLimit)
+	if full && stateless {
+		// A drop takes no room, so it comes before the splice cap.
+		m.updateDeadLetter(DeadLetterUpdate{ID: id, Completed: q.name})
+		return "", true
 	}
-	splicedSize := uint64(len(prefix)) + uint64(max(0, int(src.Spliced)+int(src.Head)-skip))
-	// The last destination's completion removes the source and gives back its
-	// own prefix, so only the net growth counts against the cap. A lender keeps
-	// the source, so then nothing is given back.
-	released := uint64(0)
-	if len(entry.Remaining) == 1 && len(entry.Lent) == 0 {
-		released = uint64(src.Spliced)
-	}
-	if movedStored > maxMessageBytes || movedLogical > maxMessageBytes ||
-		s.splicedBytes+s.borrowedBytes+splicedSize > maxSplicedBytes+released {
-		return errorsToCode[ErrCapacity]
+	movedStored, movedLogical, fits := s.refMoveFits(&entry, skip, prefix)
+	if !fits {
+		return errorsToCode[ErrCapacity], false
 	}
 
-	if q.Spec.isRejectPublish() && q.exceedsRejectLimit() {
-		return errorsToCode[ErrMaxLength]
+	if full {
+		return errorsToCode[ErrMaxLength], false
 	}
 	copyBytes, copySlots := src.deadLetterCopyCredit()
 	credit := deadLetterPublishCredit{copyBytes: copyBytes, copySlots: copySlots}
@@ -179,7 +180,7 @@ func (m *Machine) moveDeadLetterByReference(q *queueState, id uint64, skip int, 
 	}
 	admission, err := m.publishAdmission(q, max(movedLogical, movedStored), credit)
 	if err != nil {
-		return errorsToCode[err]
+		return errorsToCode[err], false
 	}
 	m.appendReady(q, src.spliced(q.LastMessage+1, skip, prefix, s), admission, movedLogical, movedStored)
 	if len(entry.Remaining) > 1 && copySlots != 0 {
@@ -188,7 +189,36 @@ func (m *Machine) moveDeadLetterByReference(q *queueState, id uint64, skip int, 
 		s.putDeadLetter(id, entry)
 	}
 	m.updateDeadLetter(DeadLetterUpdate{ID: id, Completed: q.name})
-	return ""
+	return "", false
+}
+
+// refMoveMatches checks the header a by-reference move puts on src. A headed
+// source has no header in its journal record, so the move must replace
+// exactly the head.
+func refMoveMatches(src *messageState, skip int, prefix []byte) bool {
+	stored := src.bodySize()
+	return skip <= stored && (src.Head == 0 || skip == int(src.Head)) && refPrefixMatches(prefix, stored, src.LogicalSize, skip)
+}
+
+// refMoveFits sizes the message a by-reference move of entry makes, and
+// reports whether it fits a message and the shard's splice cap.
+func (s *machineState) refMoveFits(entry *pendingDeadLetter, skip int, prefix []byte) (movedStored, movedLogical int, fits bool) {
+	src := &entry.Message
+	movedStored = src.bodySize() - skip + len(prefix)
+	if src.LogicalSize != 0 {
+		movedLogical = src.LogicalSize - skip + len(prefix)
+	}
+	splicedSize := uint64(len(prefix)) + uint64(max(0, int(src.Spliced)+int(src.Head)-skip))
+	// The last destination's completion removes the source and gives back its
+	// own prefix, so only the net growth counts against the cap. A lender keeps
+	// the source, so then nothing is given back.
+	released := uint64(0)
+	if len(entry.Remaining) == 1 && len(entry.Lent) == 0 {
+		released = uint64(src.Spliced)
+	}
+	fits = movedStored <= maxMessageBytes && movedLogical <= maxMessageBytes &&
+		s.splicedBytes+s.borrowedBytes+splicedSize <= maxSplicedBytes+released
+	return movedStored, movedLogical, fits
 }
 
 // refPrefixMatches checks the new header against the source's class. The

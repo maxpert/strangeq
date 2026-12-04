@@ -162,13 +162,18 @@ func (m *Machine) applyBorrowedPublish(q *queueState, c QueueCommand) QueueRespo
 		return failure(ErrInvalidCommand)
 	}
 	var result QueueResponse
+	stateless := c.stateless()
+	pastLimit := statelessPastLimit(q, stateless)
 	body := c.Body
 	for i := 0; len(body) != 0; i++ {
 		var env []byte
 		env, body, _ = nextBorrowedRecord(body)
-		if code := m.borrowDeadLetter(q, env); code == "" {
+		if code, dropped := m.borrowDeadLetter(q, env, stateless, pastLimit); code == "" {
 			result.Count++
 			result.DeadLetterApplied |= uint64(1) << i
+			if dropped {
+				result.DeadLetterDropped |= uint64(1) << i
+			}
 		} else if result.Code == "" {
 			result.Code = code
 		}
@@ -176,32 +181,39 @@ func (m *Machine) applyBorrowedPublish(q *queueState, c QueueCommand) QueueRespo
 	return result
 }
 
-func (m *Machine) borrowDeadLetter(q *queueState, env []byte) string {
+// borrowDeadLetter stores the loan env in q, or reports why not. dropped
+// reports a stateless record that a full classic q dropped: no loan is stored,
+// and the outbox releases the custodian's body as for a copy q already held.
+func (m *Machine) borrowDeadLetter(q *queueState, env []byte, stateless, pastLimit bool) (code string, dropped bool) {
 	s := &m.state
 	_, ref, _ := clusterpayload.ParseBorrowedEnvelope(env, maxMessageBytes)
 	key := borrowKeyOf(ref)
 	if _, live := s.borrows[key]; live {
-		return ""
+		return "", false
 	}
 	if _, waiting := s.releaseIndex[key]; waiting {
-		return ""
+		return "", false
 	}
 	if _, copied := s.copyIndex[copyKey{ref.Custodian, ref.DeadLetter, q.ID}]; copied {
 		// The queue already holds this dead letter. Store no loan: release
 		// the custodian's body at once. This needs no room, so it also runs
 		// at the cap.
 		s.appendBorrowRelease(key, 0)
-		return ""
+		return "", false
 	}
-	if q.Spec.isRejectPublish() && q.exceedsRejectLimit() {
-		return errorsToCode[ErrMaxLength]
+	if q.atRejectLimit(pastLimit) {
+		if stateless {
+			s.appendBorrowRelease(key, 0)
+			return "", true
+		}
+		return errorsToCode[ErrMaxLength], false
 	}
 	if s.splicedBytes+s.borrowedBytes+uint64(len(env)) > maxSplicedBytes {
-		return errorsToCode[ErrCapacity]
+		return errorsToCode[ErrCapacity], false
 	}
 	admission, err := m.publishAdmission(q, len(env), deadLetterPublishCredit{})
 	if err != nil {
-		return errorsToCode[err]
+		return errorsToCode[err], false
 	}
 	if s.borrows == nil {
 		s.borrows = make(map[borrowKey]struct{})
@@ -210,7 +222,7 @@ func (m *Machine) borrowDeadLetter(q *queueState, env []byte) string {
 	s.borrowedBytes += uint64(len(env))
 	s.addCopyKey(ref.Custodian, ref.DeadLetter, q.ID)
 	m.appendReady(q, messageState{ID: q.LastMessage + 1, Body: bytes.Clone(env), Borrowed: true}, admission, 0, len(env))
-	return ""
+	return "", false
 }
 
 // queueBorrowRelease moves a removed borrowed message's key and charge to the
@@ -227,7 +239,7 @@ func (m *Machine) queueBorrowRelease(env []byte) {
 }
 
 // appendBorrowRelease queues key in the outbox. Bytes is zero for a loan that
-// was never stored because the queue already held a copy.
+// was never stored because the queue already held a copy or dropped it.
 func (s *machineState) appendBorrowRelease(key borrowKey, bytes uint32) {
 	if s.releaseIndex == nil {
 		s.releaseIndex = make(map[borrowKey]int)

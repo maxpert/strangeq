@@ -362,8 +362,16 @@ func TestRMQParity_ClassicQueueRefusesOtherTypeArguments(t *testing.T) {
 	require.ErrorIs(t, err, broker.ErrInvalidQueueArgument)
 	require.ErrorContains(t, err, "x-max-length", "the classic arguments are validated first")
 
+	_, err = b.DeclareQueue("q", true, false, false, map[string]interface{}{
+		"x-dead-letter-exchange": "dlx", "x-overflow": "reject-publish", "x-dead-letter-strategy": "at-least-once",
+	})
+	require.EqualError(t, err, "invalid arg 'x-dead-letter-strategy' for queue 'q' in vhost '/' of queue type rabbit_classic_queue",
+		"at-least-once is refused on a classic queue too")
+
 	for _, args := range []map[string]interface{}{
 		{"x-queue-type": "quorum", "x-dead-letter-strategy": "at-most-once", "x-delivery-limit": int32(5)},
+		{"x-queue-type": "quorum", "x-dead-letter-strategy": "at-least-once"},
+		{"x-queue-type": "quorum", "x-dead-letter-exchange": "dlx", "x-dead-letter-strategy": "at-least-once"},
 	} {
 		_, err := b.DeclareQueue("typed", true, false, false, args)
 		require.NoError(t, err, "%v", args)

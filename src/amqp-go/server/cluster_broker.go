@@ -81,6 +81,7 @@ type ClusterBroker struct {
 	deadLetterReads         deadLetterExchangeReads
 	deadLetterBodies        deadLetterBodyReads
 	deadLetterLends         atomic.Uint64
+	deadLetterDrops         atomic.Uint64
 	deadLetterCopyFallbacks atomic.Uint64
 	lendCapacityHolds       atomic.Uint64
 	lendCapacityRetries     atomic.Uint64
@@ -149,6 +150,11 @@ type clusterAckClaimCommand interface {
 }
 
 func (b *ClusterBroker) DeadLetterLends() uint64 { return b.deadLetterLends.Load() }
+
+// DeadLetterDrops counts the at-most-once dead letters this node's worker had
+// dropped: by a full classic destination, or for want of a route. Each is
+// counted once its commit applied, when nothing can deliver it any more.
+func (b *ClusterBroker) DeadLetterDrops() uint64 { return b.deadLetterDrops.Load() }
 func (b *ClusterBroker) BorrowedOrphans() uint64 { return b.borrowedOrphans.Load() }
 func (b *ClusterBroker) BorrowReleases() uint64  { return b.borrowReleases.Load() }
 
@@ -947,7 +953,33 @@ func (b *ClusterBroker) newQueueSpec(name string, spec clusterqueue.QueueSpec, a
 			spec.Policy = ps
 		}
 	}
+	if warning := deadLetterStrategyWarning(name, policy, args); warning != "" && b.log != nil {
+		b.log.Warn(warning, zap.String("queue", name), zap.String("vhost", broker.DefaultVHost))
+	}
 	return spec, nil
+}
+
+// deadLetterStrategyWarning is the WARNING RabbitMQ logs for a quorum queue
+// whose x-dead-letter-strategy does not take effect (rabbit_quorum_queue.erl
+// dlh/5): with no dead-letter exchange dead-lettering is off, and at-least-once
+// without reject-publish falls back to at-most-once. Only a quorum queue takes
+// the argument at all, so it is "" for every other queue.
+func deadLetterStrategyWarning(name string, policy *broker.QueuePolicy, args map[string]interface{}) string {
+	strategy, ok := args["x-dead-letter-strategy"].(string)
+	if !ok || policy == nil {
+		return ""
+	}
+	switch {
+	case !policy.HasDeadLetterExchange:
+		return fmt.Sprintf("Disabling dead-lettering for queue '%s' in vhost '%s' despite configured dead-letter-strategy '%s' "+
+			"because dead-letter-exchange is not configured.", name, broker.DefaultVHost, strategy)
+	case strategy == "at-least-once" && !policy.ReliableDeadLetter:
+		return fmt.Sprintf("Falling back to dead-letter-strategy at-most-once for queue '%s' in vhost '%s' "+
+			"because configured dead-letter-strategy at-least-once is incompatible with "+
+			"effective overflow strategy drop-head. To enable dead-letter-strategy "+
+			"at-least-once, set overflow strategy to reject-publish.", name, broker.DefaultVHost)
+	}
+	return ""
 }
 
 // submitDeclare commits a DeclareQueue. A non-zero incarnation redeclares
