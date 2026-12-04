@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/maxpert/amqp-go/config"
@@ -1057,68 +1058,70 @@ func TestLease_TokenNilSafeAndPutAsserts(t *testing.T) {
 // An alarm that becomes active while a body is owed does NOT park the
 // reader until the body is read; then it parks.
 func TestLease_ParksDeferredWhileOwed(t *testing.T) {
-	srv := newTransactionTestServer(t)
-	srv.alarmParkProbe = time.Hour // no probe breakouts during the park
+	synctest.Test(t, func(t *testing.T) {
+		srv := newTransactionTestServer(t)
+		srv.alarmParkProbe = time.Hour // no probe breakouts during the park
 
-	clientConn, serverConn := net.Pipe()
-	t.Cleanup(func() { _ = clientConn.Close() })
-	conn := protocol.NewConnection(serverConn)
-	rt := srv.runtimeFor(conn)
-	done := make(chan struct{})
-	defer stopReader(conn, done)
-	go srv.readFrames(rt, done)
+		clientConn, serverConn := net.Pipe()
+		t.Cleanup(func() { _ = clientConn.Close() })
+		conn := protocol.NewConnection(serverConn)
+		rt := srv.runtimeFor(conn)
+		done := make(chan struct{})
+		defer stopReader(conn, done)
+		go srv.readFrames(rt, done)
 
-	w := func(f *protocol.Frame) { require.NoError(t, protocol.WriteFrame(clientConn, f)) }
+		w := func(f *protocol.Frame) { require.NoError(t, protocol.WriteFrame(clientConn, f)) }
 
-	// Publish method + header (body 1000) + a partial body.
-	pm := &protocol.BasicPublishMethod{Exchange: "", RoutingKey: "q"}
-	data, err := pm.Serialize()
-	require.NoError(t, err)
-	w(protocol.EncodeMethodFrameForChannel(1, 60, 40, data))
-	h := &protocol.ContentHeader{ClassID: 60, BodySize: 1000}
-	hp, err := h.Serialize()
-	require.NoError(t, err)
-	w(&protocol.Frame{Type: protocol.FrameHeader, Channel: 1, Size: uint32(len(hp)), Payload: hp})
+		// Publish method + header (body 1000) + a partial body.
+		pm := &protocol.BasicPublishMethod{Exchange: "", RoutingKey: "q"}
+		data, err := pm.Serialize()
+		require.NoError(t, err)
+		w(protocol.EncodeMethodFrameForChannel(1, 60, 40, data))
+		h := &protocol.ContentHeader{ClassID: 60, BodySize: 1000}
+		hp, err := h.Serialize()
+		require.NoError(t, err)
+		w(&protocol.Frame{Type: protocol.FrameHeader, Channel: 1, Size: uint32(len(hp)), Payload: hp})
 
-	require.Eventually(t, func() bool { return leaseUsed(srv) == 1000+72+512 }, 30*time.Second, time.Millisecond)
+		require.Eventually(t, func() bool { return leaseUsed(srv) == 1000+72+512 }, 30*time.Second, time.Millisecond)
 
-	// The alarm becomes active while 600 body bytes are still owed.
-	w(&protocol.Frame{Type: protocol.FrameBody, Channel: 1, Size: 400, Payload: make([]byte, 400)})
-	srv.alarmState.Store(AlarmMemory)
-	conn.HasPublished.Store(true)
+		// The alarm becomes active while 600 body bytes are still owed.
+		w(&protocol.Frame{Type: protocol.FrameBody, Channel: 1, Size: 400, Payload: make([]byte, 400)})
+		srv.alarmState.Store(AlarmMemory)
+		conn.HasPublished.Store(true)
 
-	// The reader must NOT park while the body is owed: the next body frame is
-	// read promptly.
-	w(&protocol.Frame{Type: protocol.FrameBody, Channel: 1, Size: 400, Payload: make([]byte, 400)})
-	require.Eventually(t, func() bool { return len(conn.FrameQueue) >= 3 }, 30*time.Second, time.Millisecond,
-		"the reader keeps reading while a leased body is owed (no park)")
+		// The reader must NOT park while the body is owed: the next body frame is
+		// read promptly.
+		w(&protocol.Frame{Type: protocol.FrameBody, Channel: 1, Size: 400, Payload: make([]byte, 400)})
+		require.Eventually(t, func() bool { return len(conn.FrameQueue) >= 3 }, 30*time.Second, time.Millisecond,
+			"the reader keeps reading while a leased body is owed (no park)")
 
-	// Final body bytes: owed clears. Wait until the reader has enqueued ALL
-	// five frames (method, header, 3×body), at 4 the last 200 bytes could
-	// still be owed, and the (correctly deferred) park has not engaged yet.
-	w(&protocol.Frame{Type: protocol.FrameBody, Channel: 1, Size: 200, Payload: make([]byte, 200)})
-	require.Eventually(t, func() bool { return len(conn.FrameQueue) >= 5 }, 30*time.Second, time.Millisecond)
+		// Final body bytes: owed clears. Wait until the reader has enqueued ALL
+		// five frames (method, header, 3×body), at 4 the last 200 bytes could
+		// still be owed, and the (correctly deferred) park has not engaged yet.
+		w(&protocol.Frame{Type: protocol.FrameBody, Channel: 1, Size: 200, Payload: make([]byte, 200)})
+		require.Eventually(t, func() bool { return len(conn.FrameQueue) >= 5 }, 30*time.Second, time.Millisecond)
 
-	// Now the alarm park engages: a further frame is NOT read.
-	queued := len(conn.FrameQueue)
-	pm2 := &protocol.BasicPublishMethod{Exchange: "", RoutingKey: "q"}
-	data2, _ := pm2.Serialize()
-	go func() { _ = protocol.WriteFrame(clientConn, protocol.EncodeMethodFrameForChannel(1, 60, 40, data2)) }()
-	select {
-	case <-conn.AlarmWake: // never sent; drain guard
-	default:
-	}
-	assert.Never(t, func() bool { return len(conn.FrameQueue) > queued }, 200*time.Millisecond, 20*time.Millisecond,
-		"once the body is read the alarm park must engage")
+		// Now the alarm park engages: a further frame is NOT read.
+		queued := len(conn.FrameQueue)
+		pm2 := &protocol.BasicPublishMethod{Exchange: "", RoutingKey: "q"}
+		data2, _ := pm2.Serialize()
+		go func() { _ = protocol.WriteFrame(clientConn, protocol.EncodeMethodFrameForChannel(1, 60, 40, data2)) }()
+		select {
+		case <-conn.AlarmWake: // never sent; drain guard
+		default:
+		}
+		synctest.Wait() // the reader is parked; the writer is blocked on the pipe
+		assert.Equal(t, queued, len(conn.FrameQueue), "once the body is read the alarm park must engage")
 
-	// Clear the alarm and poke the wake: the reader resumes and reads it.
-	srv.alarmState.Store(0)
-	select {
-	case conn.AlarmWake <- struct{}{}:
-	default:
-	}
-	require.Eventually(t, func() bool { return len(conn.FrameQueue) > queued }, 30*time.Second, time.Millisecond,
-		"the reader resumes after the alarm clears")
+		// Clear the alarm and poke the wake: the reader resumes and reads it.
+		srv.alarmState.Store(0)
+		select {
+		case conn.AlarmWake <- struct{}{}:
+		default:
+		}
+		require.Eventually(t, func() bool { return len(conn.FrameQueue) > queued }, 30*time.Second, time.Millisecond,
+			"the reader resumes after the alarm clears")
+	})
 }
 
 // --- small helpers ----------------------------------------------------------

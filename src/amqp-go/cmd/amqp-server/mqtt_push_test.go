@@ -15,6 +15,7 @@ import (
 	"github.com/maxpert/amqp-go/internal/cluster"
 	"github.com/maxpert/amqp-go/internal/clustermqtt"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
+	"github.com/maxpert/amqp-go/internal/clusterraft"
 	"github.com/maxpert/amqp-go/mqtt"
 	"github.com/maxpert/amqp-go/server"
 	"github.com/stretchr/testify/require"
@@ -189,24 +190,6 @@ func (c *pushTestClient) tryRecv(d time.Duration) (mqtt.Packet, error) {
 	return mqtt.ReadPacket(c.r, mqtt.ProtocolMQTT50, mqtt.DefaultMaxPacketSize)
 }
 
-// publishes reads PUBLISH packets until none arrives for quiet.
-func (c *pushTestClient) publishes(quiet time.Duration) []*mqtt.PublishPacket {
-	c.t.Helper()
-	var out []*mqtt.PublishPacket
-	for {
-		p, err := c.tryRecv(quiet)
-		if err != nil {
-			var timeout net.Error
-			require.ErrorAs(c.t, err, &timeout)
-			require.True(c.t, timeout.Timeout(), "%v", err)
-			return out
-		}
-		publish, ok := p.(*mqtt.PublishPacket)
-		require.True(c.t, ok, "got %T", p)
-		out = append(out, publish)
-	}
-}
-
 // recvPublishes reads exactly n PUBLISH packets.
 func (c *pushTestClient) recvPublishes(n int) []*mqtt.PublishPacket {
 	c.t.Helper()
@@ -233,6 +216,78 @@ func (c *pushTestClient) ack(packets []*mqtt.PublishPacket) {
 	for _, p := range packets {
 		c.send(&mqtt.PubAckPacket{PacketID: p.PacketID})
 	}
+}
+
+// expectNothingBefore shows that the session gets nothing more: it publishes a
+// marker on topic through gateway and requires the marker to be the next
+// PUBLISH. The session must have room in its window for one more delivery.
+func (c *pushTestClient) expectNothingBefore(gateway *mqtt.Server, topic, what string) {
+	c.t.Helper()
+	publishMarker(c.t, gateway, topic)
+	c.expectMarkerNext(what)
+}
+
+// publishMarker publishes "marker" at QoS 1 on topic through gateway and waits
+// for its PUBACK. A gateway routes a publish before it acknowledges it: the
+// live forward waits for the peer's reply (Node.ForwardMQTT), which comes
+// after the peer queued the delivery to its local sessions, and the enqueue
+// into a session queue commits. Each path to a session is FIFO, a session
+// queue and the forward lane to one peer alike, so whatever an earlier,
+// acknowledged publish delivers or enqueues to a session reaches it ahead of
+// the marker.
+func publishMarker(t *testing.T, gateway *mqtt.Server, topic string) {
+	t.Helper()
+	pub, _ := connectPushClient(t, gateway, "push-marker-"+topic, true, 0)
+	pub.send(&mqtt.PublishPacket{Topic: topic, Payload: []byte("marker"), QoS: 1, PacketID: 1})
+	_, ok := pub.recv(10 * time.Second).(*mqtt.PubAckPacket)
+	require.True(t, ok)
+}
+
+// expectMarkerNext requires the session's next PUBLISH to be the marker, and
+// acknowledges it.
+func (c *pushTestClient) expectMarkerNext(what string) {
+	c.t.Helper()
+	got := c.recvPublishes(1)
+	require.Equal(c.t, "marker", string(got[0].Payload), "%s: %s arrived before the marker", what, got[0].Payload)
+	c.ack(got)
+}
+
+// readAcked reads n PUBLISH packets, acknowledging each as it arrives.
+func (c *pushTestClient) readAcked(n int) []*mqtt.PublishPacket {
+	c.t.Helper()
+	got := make([]*mqtt.PublishPacket, 0, n)
+	for len(got) < n {
+		p := c.recvPublishes(1)
+		c.ack(p)
+		got = append(got, p...)
+	}
+	return got
+}
+
+// sessionQueueReady is the committed ready count of clientID's session queue,
+// read through node's log: a describe is applied behind every command the
+// queue committed before it.
+func sessionQueueReady(t *testing.T, node *cluster.Node, clientID string) uint64 {
+	t.Helper()
+	rec, ok := node.MQTTMachine().Session(clientID)
+	require.True(t, ok)
+	queue := clustermqtt.SessionQueueName(clientID, rec.QueueGeneration)
+	request, err := clusterqueue.EncodeCommand(clusterqueue.QueueCommand{Kind: clusterqueue.DescribeQueue, Queue: queue})
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	// The fixture's leader rebalancing can transfer the shard while the
+	// describe is proposed; the old leader then refuses it before appending
+	// (ErrBusy), so nothing was applied and the read is simply proposed again.
+	raw, err := node.Submit(ctx, queue, request)
+	for errors.Is(err, clusterraft.ErrBusy) {
+		raw, err = node.Submit(ctx, queue, request)
+	}
+	require.NoError(t, err)
+	response, err := clusterqueue.DecodeResponse(raw)
+	require.NoError(t, err)
+	require.NoError(t, response.Err())
+	return response.Queue.Ready
 }
 
 // publishPushMessages publishes n QoS 1 messages "m00".. on topic from a
@@ -292,10 +347,22 @@ func TestMQTTClusterSessionQueuePushesWithinTheWindow(t *testing.T) {
 			waitMQTTSubscription(t, nodes, clientID)
 			want := publishPushMessages(t, gateways[0], topic, 3*tc.window+2)
 
+			// The machine assigns a session-queue delivery only while the push
+			// session has credit, opened at the window, and credit returns only
+			// when a settlement commits. Every message is enqueued before the
+			// first read (each PUBACK was seen), and a full window of new
+			// deliveries needs every settlement of the previous window
+			// committed, so once the client holds a window nothing on the queue
+			// is pending: the committed ready count is final until the client
+			// acks, and it counts exactly what was not assigned. A delivery
+			// past the window, read now or later, shows as a ready count short
+			// by it.
 			var got []string
 			for len(got) < len(want) {
-				held := sub.publishes(150 * time.Millisecond)
-				require.Len(t, held, min(tc.window, len(want)-len(got)), "the client holds the window, no more")
+				k := min(tc.window, len(want)-len(got))
+				held := sub.recvPublishes(k)
+				require.EqualValues(t, len(want)-len(got)-k, sessionQueueReady(t, nodes[1], clientID),
+					"the client holds the window, no more")
 				for _, p := range held {
 					require.False(t, p.Dup)
 				}
@@ -312,7 +379,7 @@ func TestMQTTClusterSessionQueuePushesWithinTheWindow(t *testing.T) {
 
 			again, present := connectPushClient(t, gateways[1], clientID, false, tc.receiveMaximum)
 			require.True(t, present)
-			require.Empty(t, again.publishes(200*time.Millisecond), "the PUBACKs read before DISCONNECT committed")
+			again.expectNothingBefore(gateways[0], topic, "the PUBACKs read before DISCONNECT committed")
 		})
 	}
 }

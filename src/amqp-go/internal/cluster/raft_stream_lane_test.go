@@ -108,7 +108,7 @@ func startRaftLaneNode(t *testing.T, receiver *raftLanePeer, age time.Duration, 
 	require.NoError(t, err)
 	require.NoError(t, server.Start())
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = server.Close(ctx)
 	})
@@ -171,7 +171,7 @@ func TestRaftLaneHoldsItsWindowAgainstAStalledReceiver(t *testing.T) {
 	for i, index := range receiver.seen(1) {
 		require.Equal(t, uint64(i), index, "message out of order")
 	}
-	require.Eventually(t, func() bool { return node.sendBytes.Load() == 0 }, 5*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return node.sendBytes.Load() == 0 }, 10*time.Second, time.Millisecond)
 	require.Zero(t, reports.count(1))
 	out := node.streamsOut[1].Snapshot()
 	require.Equal(t, out.Frames+2, out.IO, "one socket write per frame, plus the request and the proof of the handshake")
@@ -188,19 +188,19 @@ func TestRaftLaneReportsEveryGroupOfALostStream(t *testing.T) {
 		require.NoError(t, node.send(group, raftLaneAppend(uint64(i), 10)))
 	}
 	<-entered
-	require.Eventually(t, func() bool { return node.streamsOut[1].Frames.Load() >= 2 }, 5*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return node.streamsOut[1].Frames.Load() >= 2 }, 10*time.Second, time.Millisecond)
 	closed := make(chan struct{})
 	go func() {
 		defer close(closed)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = server.Close(ctx)
 	}()
 	require.Eventually(t, func() bool { return reports.count(first) >= 1 && reports.count(second) >= 1 },
-		5*time.Second, time.Millisecond, "a group that lost frames was not told")
+		10*time.Second, time.Millisecond, "a group that lost frames was not told")
 	close(gate)
 	<-closed
-	require.Eventually(t, func() bool { return node.sendBytes.Load() == 0 }, 5*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return node.sendBytes.Load() == 0 }, 10*time.Second, time.Millisecond)
 	require.Equal(t, 1, reports.count(first), "once per affected group")
 	require.Equal(t, 1, reports.count(second), "once per affected group")
 }
@@ -222,17 +222,144 @@ func TestRaftLaneRefusalReportsOnlyItsGroup(t *testing.T) {
 	for i := range uint64(20) {
 		require.NoError(t, node.send(other, raftLaneAppend(i, 10)))
 	}
-	require.Eventually(t, func() bool { return reports.count(refusedGroup) == 1 }, 5*time.Second, time.Millisecond)
-	require.Eventually(t, func() bool { return len(receiver.seen(other)) == 20 }, 5*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return reports.count(refusedGroup) == 1 }, 10*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return len(receiver.seen(other)) == 20 }, 10*time.Second, time.Millisecond)
 	// The lane read the NACK, so the group's next frame is handled.
 	require.NoError(t, node.send(refusedGroup, raftLaneAppend(7, 10)))
-	require.Eventually(t, func() bool { return len(receiver.seen(refusedGroup)) == 1 }, 5*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return len(receiver.seen(refusedGroup)) == 1 }, 10*time.Second, time.Millisecond)
 	require.Equal(t, []uint64{7}, receiver.seen(refusedGroup))
 	require.Equal(t, int64(1), refusals.Load())
 	require.Equal(t, 1, reports.count(refusedGroup))
 	require.Zero(t, reports.count(other), "the other group lost nothing")
 	require.Equal(t, uint64(1), node.streamsOut[1].Nacks.Load())
-	require.Eventually(t, func() bool { return node.sendBytes.Load() == 0 }, 5*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return node.sendBytes.Load() == 0 }, 10*time.Second, time.Millisecond)
+}
+
+// A refused append costs Raft one probe, never a spin. A follower that
+// refuses every frame of its group is sent the refused append once and then
+// only heartbeats, however much is proposed and however many heartbeats it
+// refuses; one that answers heartbeats while it refuses appends is probed
+// once per answered heartbeat. The test plays the follower of a two-voter
+// group: it grants the votes, then answers nothing, so nothing commits and
+// no checkpoint turns a probe into a snapshot. The leader's clock is the
+// test's own (TickInterval < 0), it stays under the ten ticks after which
+// CheckQuorum would end the leadership, and the lane keeps a group's frames
+// in order, so the arrival of a heartbeat orders every frame sent before
+// it: every count is exact.
+func TestRaftRefusalProbesOncePerHeartbeat(t *testing.T) {
+	const group, proposals = 1, 8
+	const (
+		electing = iota
+		refusing
+		answering
+	)
+	var mu sync.Mutex
+	var appends, heartbeats int
+	mode := electing
+	votes := make(chan *pb.Message, 2)
+	receiver := &raftLanePeer{frame: func(_ uint64, messages []*pb.Message) error {
+		mu.Lock()
+		defer mu.Unlock()
+		refuse := mode == refusing
+		for _, message := range messages {
+			switch message.GetType() {
+			case pb.MsgPreVote, pb.MsgVote:
+				votes <- message
+			case pb.MsgApp:
+				if len(message.GetEntries()) != 0 {
+					appends++
+					refuse = true
+				}
+			case pb.MsgHeartbeat:
+				heartbeats++
+			}
+		}
+		if refuse {
+			return errors.New("busy")
+		}
+		return nil
+	}}
+	counts := func() (int, int) {
+		mu.Lock()
+		defer mu.Unlock()
+		return appends, heartbeats
+	}
+	setMode := func(m int) {
+		mu.Lock()
+		defer mu.Unlock()
+		mode = m
+	}
+	node, _, reports := startRaftLaneNode(t, receiver, time.Minute, nil)
+	g, err := clusterraft.Open(clusterraft.Config{ID: 1, GroupID: group, Dir: t.TempDir(), Peers: []uint64{1, 2},
+		Machine: nopMachine{}, TickInterval: -1, Send: func(msg *pb.Message) error { return node.send(group, msg) }})
+	require.NoError(t, err)
+	// node.Close closes the group.
+	node.groups = map[uint64]*clusterraft.Group{group: g}
+	// A hang guard: nothing below waits on a clock.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	// grant answers the next vote request, in mode from then on.
+	grant := func(resp pb.MessageType, then int) {
+		t.Helper()
+		select {
+		case request := <-votes:
+			setMode(then)
+			require.NoError(t, g.Step(ctx, &pb.Message{Type: resp.Enum(), From: new(uint64(2)), To: new(uint64(1)),
+				Term: new(request.GetTerm())}))
+		case <-ctx.Done():
+			t.Fatal("no vote was requested")
+		}
+	}
+	require.NoError(t, g.Campaign(ctx))
+	grant(pb.MsgPreVoteResp, electing)
+	// The new leader's first append, its empty entry, is the first frame
+	// the follower refuses.
+	grant(pb.MsgVoteResp, refusing)
+	require.Eventually(t, func() bool { return g.Leader() == 1 }, 10*time.Second, time.Millisecond)
+	propose := func() {
+		t.Helper()
+		for range proposals {
+			_, err := g.ProposeAsync(ctx, []byte("entry"))
+			require.NoError(t, err)
+		}
+	}
+	// heartbeat ticks the leader's clock until one more heartbeat arrives.
+	heartbeat := func() {
+		t.Helper()
+		_, before := counts()
+		for range 2 { // clusterraft's heartbeatTick
+			require.NoError(t, g.Tick(ctx))
+		}
+		require.Eventually(t, func() bool { _, got := counts(); return got == before+1 }, 10*time.Second, time.Millisecond,
+			"two ticks sent no heartbeat")
+	}
+
+	require.Eventually(t, func() bool { got, _ := counts(); return got >= 1 && reports.count(group) >= 1 },
+		10*time.Second, time.Millisecond, "the leader's first append was not refused and reported")
+	for range 3 {
+		propose()
+		heartbeat()
+	}
+	got, _ := counts()
+	require.Equal(t, 1, got, "a refused append was sent again with no heartbeat answered")
+	require.Equal(t, 4, reports.count(group), "each refused frame is reported once: the append and three heartbeats")
+
+	// The follower now answers heartbeats and still refuses appends.
+	setMode(answering)
+	for round := range 3 {
+		heartbeat()
+		require.NoError(t, g.Step(ctx, &pb.Message{Type: pb.MsgHeartbeatResp.Enum(), From: new(uint64(2)), To: new(uint64(1)),
+			Term: new(g.Status().Term)}))
+		// The probe's refusal is read and reported before the next probe is
+		// written, or the peer would discard that one as sent behind it.
+		require.Eventually(t, func() bool { got, _ := counts(); return got >= 2+round && reports.count(group) >= 5+round },
+			10*time.Second, time.Millisecond, "an answered heartbeat was not followed by a refused probe")
+		propose()
+	}
+	heartbeat()
+	got, _ = counts()
+	require.Equal(t, 4, got, "one probe per answered heartbeat, whatever was proposed between them")
+	require.Equal(t, 7, reports.count(group), "each refused probe is reported once")
 }
 
 // raftLaneRelay forwards TCP both ways until frozen: then it keeps every
@@ -334,24 +461,23 @@ func TestRaftLaneDeclaresASilentStreamDead(t *testing.T) {
 	base, files := runtime.NumGoroutine(), openFiles(t)
 	for round := range uint64(5) {
 		relay.frozen.Store(true)
-		reported, started := reports.count(1), time.Now()
+		reported := reports.count(1)
 		require.NoError(t, node.send(1, raftLaneAppend(100+round, 10)))
-		require.Eventually(t, func() bool { return reports.count(1) > reported }, 20*age, time.Millisecond,
+		require.Eventually(t, func() bool { return reports.count(1) > reported }, 10*time.Second, time.Millisecond,
 			"a silent stream was never declared dead")
-		require.GreaterOrEqual(t, time.Since(started), age-20*time.Millisecond, "declared dead before the frame aged")
 		// The path is still silent and nothing else will end the stream:
 		// the lane itself closes the connection it gave up on.
-		require.Eventually(t, func() bool { return relay.ended.Load() == int64(round)+1 }, 5*time.Second, time.Millisecond,
+		require.Eventually(t, func() bool { return relay.ended.Load() == int64(round)+1 }, 10*time.Second, time.Millisecond,
 			"the lane kept the connection of a stream it declared dead")
 		relay.frozen.Store(false)
 		deliver(200 + round)
 	}
-	require.Eventually(t, func() bool { return node.sendBytes.Load() == 0 }, 5*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return node.sendBytes.Load() == 0 }, 10*time.Second, time.Millisecond)
 	// Nobody helps the dead streams end: the relay still holds its side of
 	// each. The lane closed its connection, which ends its ACK reader and
 	// the relay's copy toward the peer; the peer closed the stream it
 	// replaced, which ends the copy back.
-	require.Eventually(t, func() bool { return runtime.NumGoroutine() <= base+4 }, 5*time.Second, 10*time.Millisecond,
+	require.Eventually(t, func() bool { return runtime.NumGoroutine() <= base+4 }, 10*time.Second, 10*time.Millisecond,
 		"dead streams left goroutines behind: %d before, %d now", base, runtime.NumGoroutine())
 	relay.mu.Lock()
 	for _, conn := range relay.conns[:len(relay.conns)-2] {
@@ -360,7 +486,7 @@ func TestRaftLaneDeclaresASilentStreamDead(t *testing.T) {
 	relay.mu.Unlock()
 	// One stream was open at the start and one is open now: the lane closed
 	// its five dead connections and the server closed the five it replaced.
-	require.Eventually(t, func() bool { return openFiles(t) <= files }, 5*time.Second, 10*time.Millisecond,
+	require.Eventually(t, func() bool { return openFiles(t) <= files }, 10*time.Second, 10*time.Millisecond,
 		"dead streams left connections open: %d files before, %d now", files, openFiles(t))
 }
 
@@ -384,7 +510,7 @@ func TestRaftLaneFollowsAPeerThroughFiveRestarts(t *testing.T) {
 	deliver(1)
 	base, files := runtime.NumGoroutine(), openFiles(t)
 	for round := range uint64(5) {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		require.NoError(t, server.Close(ctx))
 		cancel()
 		// Lost whichever way it goes: written to the dead stream, or dropped
@@ -392,7 +518,7 @@ func TestRaftLaneFollowsAPeerThroughFiveRestarts(t *testing.T) {
 		// stream's own end can report it this soon.
 		reported := reports.count(1)
 		require.NoError(t, node.send(1, raftLaneAppend(100+round, 10)))
-		require.Eventually(t, func() bool { return reports.count(1) > reported }, 5*time.Second, time.Millisecond,
+		require.Eventually(t, func() bool { return reports.count(1) > reported }, 10*time.Second, time.Millisecond,
 			"a frame sent to a dead peer was not reported lost")
 		cfg := clusterwire.Config{
 			Listen: address, ClusterID: "raft-lanes", AllowInsecure: true,
@@ -403,7 +529,7 @@ func TestRaftLaneFollowsAPeerThroughFiveRestarts(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, server.Start())
 		t.Cleanup(func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			_ = server.Close(ctx)
 		})
@@ -413,10 +539,10 @@ func TestRaftLaneFollowsAPeerThroughFiveRestarts(t *testing.T) {
 	for _, index := range receiver.seen(1) {
 		require.NotContains(t, []uint64{100, 101, 102, 103, 104}, index, "a frame sent to a dead peer was delivered")
 	}
-	require.Eventually(t, func() bool { return node.sendBytes.Load() == 0 }, 5*time.Second, time.Millisecond)
-	require.Eventually(t, func() bool { return runtime.NumGoroutine() <= base+2 }, 5*time.Second, 10*time.Millisecond,
+	require.Eventually(t, func() bool { return node.sendBytes.Load() == 0 }, 10*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return runtime.NumGoroutine() <= base+2 }, 10*time.Second, 10*time.Millisecond,
 		"restarts left goroutines behind: %d before, %d now", base, runtime.NumGoroutine())
-	require.Eventually(t, func() bool { return openFiles(t) <= files }, 5*time.Second, 10*time.Millisecond,
+	require.Eventually(t, func() bool { return openFiles(t) <= files }, 10*time.Second, 10*time.Millisecond,
 		"restarts left connections open: %d files before, %d now", files, openFiles(t))
 }
 
@@ -438,7 +564,7 @@ func TestRaftLanePairsAStatusWithTheBaseOfItsCursor(t *testing.T) {
 		state.mu.Lock()
 		defer state.mu.Unlock()
 		return !state.status.at.IsZero()
-	}, 5*time.Second, time.Millisecond, "the ACK's status was not recorded")
+	}, 10*time.Second, time.Millisecond, "the ACK's status was not recorded")
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	require.Equal(t, int64(100), state.status.base, "the status must carry the base of the frame it answers")
@@ -480,6 +606,7 @@ func TestRaftStreamIdentityChecks(t *testing.T) {
 // listener: the lane redials for the very next frame. A hold here would drop
 // every frame of the lane's groups for its length, one Raft loss report each.
 func TestRaftLaneRedialsAtOnceAfterALivedStream(t *testing.T) {
+	require.Equal(t, time.Second, raftStreamRedialMax)
 	receiver := &raftLanePeer{}
 	relay := &raftLaneRelay{}
 	node, _, reports := startRaftLaneNode(t, receiver, time.Minute, func(target string) string {
@@ -491,26 +618,28 @@ func TestRaftLaneRedialsAtOnceAfterALivedStream(t *testing.T) {
 		t.Cleanup(relay.close)
 		return relay.listener.Addr().String()
 	})
+	// Every stream counts as lived from its open, instead of after
+	// raftStreamRedialMax of wall clock.
+	node.streamLivedAge = time.Nanosecond
 	delivered := func(index uint64) bool {
 		seen := receiver.seen(1)
 		return len(seen) != 0 && seen[len(seen)-1] == index
 	}
 	require.NoError(t, node.send(1, raftLaneAppend(1, 10)))
-	require.Eventually(t, func() bool { return delivered(1) }, 5*time.Second, time.Millisecond)
-	time.Sleep(raftStreamRedialMax + 50*time.Millisecond) // the stream has lived
+	require.Eventually(t, func() bool { return delivered(1) }, 10*time.Second, time.Millisecond)
 	relay.cut()
 	// The frame after the cut is either written to the dead stream, lost and
 	// reported, or finds the stream already gone and opens the next one.
 	require.NoError(t, node.send(1, raftLaneAppend(2, 10)))
-	require.Eventually(t, func() bool { return delivered(2) || reports.count(1) == 1 }, 5*time.Second, 100*time.Microsecond,
+	require.Eventually(t, func() bool { return delivered(2) || reports.count(1) == 1 }, 10*time.Second, 100*time.Microsecond,
 		"the frame after the cut was neither delivered nor reported lost")
 	// From the moment the lane knows its stream is gone, nothing is dropped.
 	require.NoError(t, node.send(1, raftLaneAppend(3, 10)))
-	require.Eventually(t, func() bool { return delivered(3) }, 5*time.Second, time.Millisecond,
+	require.Eventually(t, func() bool { return delivered(3) }, 10*time.Second, time.Millisecond,
 		"a frame sent after a lived stream ended was held back: %d loss reports", reports.count(1))
 	require.LessOrEqual(t, reports.count(1), 1, "the lane dropped frames while it held its redial")
 	require.Equal(t, uint64(2), node.streamsOut[1].Opens.Load())
-	require.Eventually(t, func() bool { return node.sendBytes.Load() == 0 }, 5*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return node.sendBytes.Load() == 0 }, 10*time.Second, time.Millisecond)
 }
 
 // A group's messages travel on lane group % raftDataLanes of their peer, in
@@ -534,8 +663,8 @@ func TestRaftSendPutsAGroupOnItsLaneAndASnapshotOnItsOwn(t *testing.T) {
 		require.Len(t, lanes[lane], groups/raftDataLanes, "lane %d", lane)
 		for range groups / raftDataLanes {
 			p := <-lanes[lane]
-			require.Equal(t, lane, p.group%raftDataLanes, "group %d travelled on lane %d", p.group, lane)
-			require.Equal(t, pb.MsgApp, p.msg.GetType(), "a snapshot travelled on data lane %d", lane)
+			require.Equal(t, lane, p.group%raftDataLanes, "group %d traveled on lane %d", p.group, lane)
+			require.Equal(t, pb.MsgApp, p.msg.GetType(), "a snapshot traveled on data lane %d", lane)
 			require.Equal(t, p.group, p.msg.GetIndex(), "lane %d is out of send order", lane)
 		}
 	}
@@ -557,9 +686,27 @@ func TestRaftSendPutsAGroupOnItsLaneAndASnapshotOnItsOwn(t *testing.T) {
 			}
 		}
 		return true
-	}, 5*time.Second, time.Millisecond)
+	}, 10*time.Second, time.Millisecond)
 	for lane := range node.streamsOut {
 		require.Equal(t, uint64(1), node.streamsOut[lane].Frames.Load(), "lane %d", lane)
 		require.Equal(t, uint64(1), node.streamsOut[lane].Opens.Load(), "lane %d", lane)
 	}
+}
+
+// The age check declares a stream dead only once its oldest unacknowledged
+// frame is older than the lane's age: a younger frame re-arms the check and
+// leaves the stream, its frames and Raft alone.
+func TestRaftLaneAgeCheckSparesAYoungerFrame(t *testing.T) {
+	lane := &raftSendLane{node: &Node{}, age: time.Hour, moved: make(chan struct{}, 1), losses: make(chan struct{}, 1)}
+	lane.aged = time.AfterFunc(time.Hour, func() {})
+	t.Cleanup(func() { lane.aged.Stop() })
+	stream := &clusterwire.RaftStream{}
+	lane.stream = stream
+	lane.unacked = []raftSentFrame{{seq: 1, group: 7, charged: 10, at: time.Now()}}
+	lane.inflight = 10
+	lane.checkAge()
+	require.Same(t, stream, lane.stream, "a stream whose oldest frame is younger than the age was declared dead")
+	require.Len(t, lane.unacked, 1)
+	require.EqualValues(t, 10, lane.inflight)
+	require.Empty(t, lane.lost, "no loss was reported")
 }

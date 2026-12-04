@@ -215,13 +215,13 @@ func openPinGroup(t *testing.T, node *journalGroupNode, id uint64, process bool)
 
 func newPinEnv(t *testing.T, hooks journalSegmentHooks) *pinEnv {
 	t.Helper()
-	return newPinEnvAt(t, t.TempDir(), hooks)
+	return newPinEnvAt(t, t.TempDir(), &hooks)
 }
 
 // newPinEnvAt is newPinEnv in dir, for hooks that record dir's files.
-func newPinEnvAt(t *testing.T, dir string, hooks journalSegmentHooks) *pinEnv {
+func newPinEnvAt(t *testing.T, dir string, hooks *journalSegmentHooks) *pinEnv {
 	t.Helper()
-	node := openPinNode(t, dir, true, hooks)
+	node := openPinNode(t, dir, true, *hooks)
 	t.Cleanup(func() { _ = node.close() })
 	env := &pinEnv{t: t, dir: dir, node: node, groupID: 11, process: hooks.processRoots}
 	env.group = openPinGroup(t, node, env.groupID, env.process)
@@ -268,24 +268,34 @@ func (e *pinEnv) stageCheckpointLocked(back uint64, refs []clusterproposal.BodyR
 		journalSnapshotContainer{configIndex: 1, state: []byte("state"), refs: refs})
 }
 
-// churn drives another group until the shared journal reclaims its first
-// extent, or gives up. It reports whether the first extent moved.
+// churn drives another group until reclaim acts on the shared journal. It
+// reports whether the first extent moved. A reclaim pass examines every
+// covered extent, the first one included, and drops each it may; so once any
+// other extent is gone while the first stays, a pass kept the first one.
 func churn(t *testing.T, node *journalGroupNode, id uint64, process bool) bool {
 	t.Helper()
 	other := openPinGroup(t, node, id, process)
+	store := node.pinStore()
+	seen := map[uint64]bool{}
 	body := make([]byte, 24<<10)
 	for range 80 {
+		for _, extent := range manifestExtents(store) {
+			seen[extent.id] = true
+		}
 		_, err := other.Propose(t.Context(), body)
 		require.NoError(t, err)
 		require.NoError(t, other.Snapshot(t.Context()))
-		store := node.pinStore()
-		store.mu.RLock()
-		first := store.manifest.extents[0].base
-		store.mu.RUnlock()
-		if first > 0 {
+		extents := manifestExtents(store)
+		if extents[0].base > 0 {
 			return true
 		}
+		for kept := range seen {
+			if !slices.ContainsFunc(extents, func(e journalSegmentExtent) bool { return e.id == kept }) {
+				return false
+			}
+		}
 	}
+	t.Fatalf("reclaim never dropped an extent: %v", manifestExtents(store))
 	return false
 }
 

@@ -72,7 +72,7 @@ func TestForbiddenLock_OverviewDoesNotBlock(t *testing.T) {
 func TestForbiddenLockGate_ASTScan(t *testing.T) {
 	// ALWAYS forbidden: an accessor whose mere presence takes a forbidden lock.
 	alwaysForbidden := map[string]bool{
-		"GetStats":           true, // Lifecycle.GetStats takes Channel.Mutex
+		"GetStats":           true, // a stats walk takes Channel.Mutex to count consumers
 		"WriteMutex":         true,
 		"wireTagMu":          true,
 		"confirmOrderMu":     true,

@@ -60,18 +60,7 @@ func TestClusterConcurrentConsumersOnFreshQueueAllAttach(t *testing.T) {
 	cfg.Storage.Path = t.TempDir()
 	srv, err := NewServerBuilder().WithConfig(cfg).WithUnifiedBroker(b).Build()
 	require.NoError(t, err)
-	started := make(chan error, 1)
-	go func() { started <- srv.Start() }()
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(ctx)
-		<-started
-	})
-	require.Eventually(t, srv.IsListening, time.Second, 10*time.Millisecond)
-	srv.Mutex.RLock()
-	endpoint := "amqp://guest:guest@" + srv.Listener.Addr().String() + "/"
-	srv.Mutex.RUnlock()
+	endpoint := "amqp://guest:guest@" + serveWire(t, srv) + "/"
 
 	channels := make([]*amqp.Channel, consumers)
 	for i := range channels {

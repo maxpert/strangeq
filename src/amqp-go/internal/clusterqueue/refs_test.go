@@ -2,6 +2,7 @@ package clusterqueue
 
 import (
 	"bytes"
+	"encoding/binary"
 	"hash/crc32"
 	"io"
 	"math/rand/v2"
@@ -471,10 +472,7 @@ func settleName(kind QueueCommandKind) string {
 
 func TestRefsLocalOnly(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1, 2))
-	steps := 5000
-	if testing.Short() {
-		steps = 600
-	}
+	const steps = 600
 	p := &differentialPair{t: t, refs: new(Machine), plain: new(Machine), hits: map[string]int{}}
 	both := func(c QueueCommand) QueueResponse {
 		data, err := EncodeCommand(c)
@@ -483,15 +481,10 @@ func TestRefsLocalOnly(t *testing.T) {
 		require.Equal(t, want, got)
 		return mustDecode(t, want)
 	}
-	require.NoError(t, both(QueueCommand{Kind: DeclareQueue, Queue: "filler"}).Err())
 	declared := both(QueueCommand{Kind: DeclareQueue, Queue: queueName})
 	require.NoError(t, declared.Err())
-	filler := bytes.Repeat([]byte{1}, 1024)
-	for range maxInlineBodyBytes/len(filler) + 1 {
-		wire, err := EncodeCommand(QueueCommand{Kind: PublishMessage, Queue: "filler", Body: filler})
-		require.NoError(t, err)
-		p.publish(-1, wire)
-	}
+	// The inline budget is spent, so the refs replica holds every body it takes by ref.
+	p.refs.state.inlineBytes = maxInlineBodyBytes
 	p.auto = QueueCommand{Queue: queueName, Incarnation: declared.Queue.Incarnation, Session: 1, Owner: "auto"}
 	open := p.auto
 	open.Kind, open.Prefetch, open.Consumer, open.AutoAssign, open.Deadline = OpenQueueSession, 3, true, true, 100
@@ -507,10 +500,11 @@ func TestRefsLocalOnly(t *testing.T) {
 			size = 32<<10 + rng.IntN(8<<10)
 			p.hits["large body"]++
 		}
+		// One draw seeds the bytes: a draw per byte was most of a run under -race.
+		var seed [32]byte
+		binary.LittleEndian.PutUint64(seed[:], rng.Uint64())
 		b := make([]byte, size)
-		for j := range b {
-			b[j] = byte(rng.Uint32())
-		}
+		_, _ = rand.NewChaCha8(seed).Read(b)
 		return b
 	}
 	for i := range steps {

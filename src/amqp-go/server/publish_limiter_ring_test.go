@@ -99,7 +99,7 @@ func requireRing(t *testing.T, l *PublishLimiter, want []ringWaiter) {
 // FIFO order: a linear shift duplicates one waiter, loses another and opens a
 // nil hole, and grantLocked then sends twice on one capacity-1 channel under
 // l.mu (the TestQuotaAlarmAckingConsumersDrain deadlock). Every queue position
-// is cancelled: head, before the wrap, the last slot before it, the first slot
+// is canceled: head, before the wrap, the last slot before it, the first slot
 // after it, after it, and tail; plus a full wrapped ring and an unwrapped one.
 func TestLimiter_CancelKeepsWrappedRingFIFO(t *testing.T) {
 	for _, shape := range []struct{ head, n int }{
@@ -119,10 +119,10 @@ func TestLimiter_CancelKeepsWrappedRingFIFO(t *testing.T) {
 						l.Close()
 					}
 				}()
-				cancelled := queue[pos]
+				canceled := queue[pos]
 				want := append(append([]ringWaiter(nil), queue[:pos]...), queue[pos+1:]...)
 
-				cancelled.wait.Cancel()
+				canceled.wait.Cancel()
 				requireRing(t, l, want)
 
 				// Drain: each release grants exactly the next waiter in FIFO

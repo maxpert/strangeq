@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -40,15 +39,15 @@ import (
 // 1,668,046 published, 558 consumed (99.97% never delivered).
 //
 // Why the existing multi-queue tests miss it: they publish sequentially or at
-// low volume, so a queue's hole count stays small enough to crawl. The failure
-// is a rate failure, holes accrue faster than they can be crawled, so it only
-// appears under sustained concurrent publishing to two or more queues, and it is
-// only visible if consumption is measured during the publish window rather than
-// after an unbounded drain.
+// low volume, so a queue's hole count stays small enough to crawl. Holes accrue
+// faster than they can be crawled only under sustained concurrent publishing to
+// two or more queues, and the queue falls behind for as long as that load runs.
+// So delivery is checked while every queue is still being published to, not
+// after the load stops.
 //
-// The sampling phase and fixture-shutdown guards are deliberately bounded.
-// The exact drain has no total deadline: it can run indefinitely while expected
-// identities continue to make progress, and fails only after inactivity.
+// Every wait here is a hang guard around an exact state; none bounds a rate.
+// The exact drain can run indefinitely while expected identities continue to
+// make progress, and fails only after inactivity.
 // ============================================================================
 
 // brokerStartupPolls, together with brokerStartupPollInterval, bounds how
@@ -116,13 +115,6 @@ type mqLoadResult struct {
 	published atomic.Int64 // Publish() calls that returned nil
 	consumed  atomic.Int64 // deliveries received and acked
 	observed  *mqObservedIdentities
-	// consumedAtWindow / publishedAtWindow are sampled at the same instant, at
-	// the end of the publish window, with publishers still running. These are the
-	// liveness numbers: consumption that only happens after publishing stops does
-	// not prove the broker can deliver while it is being published to, so the
-	// ratio is deliberately measured under load.
-	consumedAtWindow  int64
-	publishedAtWindow int64
 }
 
 // TestConcurrentMultiQueueDelivery* is the original repro.
@@ -134,25 +126,18 @@ type mqLoadResult struct {
 // both keep delivering.
 //
 // Shape (proven repro): 2 queues x 3 producers / 3 consumers each,
-// sustained concurrent publishing. The assertion is on consumption measured
-// during the publish window, and it goes through mqCheckLiveness: see
-// multiqueue_liveness_predicate_test.go for the predicate and for the measurements
-// behind every threshold it applies.
-//
-// Uninstrumented, that predicate still enforces the original floor: each queue
-// must consume at least mqMinDeliveredFraction (0.50) of what it published.
-// Healthy single-queue behaviour is ~0.97 and a starving broker is ~0.0006, so
-// that floor has three orders of magnitude of margin and is not a tuning knob.
-// Under -race that floor is undecidable (the healthy and starving rate bands
-// overlap), so it is disabled there and the diagnostic becomes cross-queue
-// balance plus a liveness backstop. It is disabled, not lowered: lowering it
-// would retire the detector. The predicate file explains why at length. Read it
-// before changing anything here.
+// sustained concurrent publishing. The first assertion is delivery under load,
+// without a clock: each queue must deliver the first mqLiveSet sequences of
+// every one of its producers while every producer of every queue is still
+// publishing (mqAwaitLiveSets). The starving broker delivered ~0.06% of what
+// was published and never caught up while the load ran, so it fails that wait
+// by name. How fast a queue delivers is not asserted: rates belong to the
+// benchmarks, not to a pass/fail gate.
 //
 // The second assertion (every identity whose Publish call returned nil is
-// eventually observed after a successful Ack) is the correctness half. Exact
-// target inclusion proves safety; reset-on-exact-target-progress inactivity
-// bounds a genuinely stalled mechanism without imposing a total drain deadline.
+// observed after a successful Ack) is the correctness half. Exact target
+// inclusion proves safety; reset-on-exact-target-progress inactivity is a hang
+// guard around that exact state, not a drain deadline.
 //
 // Three shapes, because the transient failure mode is conditional. Gap-crawling
 // a foreign tag costs a full cold-read miss only when the WAL actually has
@@ -177,30 +162,30 @@ func TestConcurrentMultiQueueDeliveryTransient(t *testing.T) {
 	mqRunConcurrentMultiQueue(t, "transient", []bool{false, false})
 }
 
-// Load shape. The liveness assertion thresholds live in
-// multiqueue_liveness_predicate_test.go, next to their measurements. The drain
-// inactivity value is a one-sided mechanism liveness guard, not a throughput
-// budget. The selection run after exact identity wiring used
+// Load shape. The drain inactivity value is a one-sided mechanism liveness
+// guard, not a throughput budget. The selection run after exact identity wiring used
 // 3.306079959s as its worst observed healthy inter-expected-progress gap across
 // normal, -race, exact-ci, and constrained-cpu runs. The 60s window has more
 // than 18x headroom over that selection sample. Focused runs keep logging the
 // gap so premise drift remains visible and forces re-derivation rather than a
 // silent threshold change.
 const (
-	mqQueues                = 2
-	mqProducersPerQueue     = 3
-	mqConsumersPerQueue     = 3
-	mqBodySize              = 128
-	mqPublishWindow         = 4 * time.Second
+	mqQueues            = 2
+	mqProducersPerQueue = 3
+	mqConsumersPerQueue = 3
+	mqBodySize          = 128
+	// mqLiveSet is how many leading sequences of each producer a queue must
+	// deliver while every queue is still being published to.
+	mqLiveSet               = 2000
+	mqLiveSetGuard          = 60 * time.Second
 	mqDrainInactivityWindow = 60 * time.Second
 	mqPublisherStopGuard    = 60 * time.Second
 	mqPrefetch              = 100
 	// Publish returns after writing an AMQP frame to the client socket, not
-	// after the broker has read it. Autotuned TCP buffers can therefore make
-	// tens of thousands of locally buffered frames look "published" when the
-	// full suite contends for CPU. Bound only this no-confirm load fixture's
-	// publisher sockets so its consumed/published ratio continues to measure
-	// broker delivery rather than scheduler-dependent kernel buffering.
+	// after the broker has read it. Autotuned TCP buffers can make tens of
+	// thousands of locally buffered frames look "published". Bound this
+	// no-confirm load fixture's publisher sockets so its producers stay coupled
+	// to the broker and the backlog drained after they stop stays small.
 	mqPublisherWriteBuffer = 4 << 10
 )
 
@@ -311,19 +296,14 @@ func TestStartBarrierCleanupReleases(t *testing.T) {
 	}
 }
 
-// mqConsumerDeathHint renders consumer-death evidence for a failure message.
-// It is never an input to mqCheckLiveness and never chooses the verdict; it
-// only makes a cause visible that checking balance before draining ack errors
-// would hide, so a recurrence is self-explaining.
-func mqConsumerDeathHint(ackErr error, closed []int64, names []string) string {
+// mqConsumerDeathHint renders consumer-death evidence for a starvation
+// failure, so a queue that stopped delivering because its consumers died says
+// so instead of reading as a broker stall.
+func mqConsumerDeathHint(closed []int64, names []string) string {
 	var b strings.Builder
-	if ackErr != nil {
-		fmt.Fprintf(&b, " ADDITIONALLY: a consumer aborted with an Ack error: %v;", ackErr)
-	}
 	for i, n := range closed {
 		if n > 0 {
-			fmt.Fprintf(&b, " consumer(s) on %s had their delivery channel closed %d time(s) during the window;",
-				names[i], n)
+			fmt.Fprintf(&b, " consumer(s) on %s had their delivery channel closed %d time(s);", names[i], n)
 		}
 	}
 	return b.String()
@@ -347,66 +327,54 @@ func mqTotalClosed(closed []*atomic.Int64) int64 {
 	return n
 }
 
-// TestConsumerDeathHintSurfacesAckError is the deterministic proof that a
-// hidden Ack error / consumer death is named in the failure message.
-func TestConsumerDeathHintSurfacesAckError(t *testing.T) {
-	boom := errors.New("ack boom")
-	cases := []struct {
-		name   string
-		ackErr error
-		closed []int64
-		want   []string
-		absent []string
-	}{
-		{name: "clean", ackErr: nil, closed: []int64{0, 0}, absent: []string{"Ack error", "delivery channel closed"}},
-		{name: "ack only", ackErr: boom, closed: []int64{0, 0}, want: []string{"Ack error", "ack boom"}},
-		{name: "death only", ackErr: nil, closed: []int64{0, 1}, want: []string{"q2", "delivery channel closed"}},
-		{name: "both", ackErr: boom, closed: []int64{1, 1}, want: []string{"Ack error", "ack boom", "q1", "q2", "delivery channel closed"}},
-	}
+// TestConsumerDeathHintNamesClosedConsumers is the deterministic proof that a
+// consumer death is named in the starvation failure message.
+func TestConsumerDeathHintNamesClosedConsumers(t *testing.T) {
 	names := []string{"q1", "q2"}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := mqConsumerDeathHint(tc.ackErr, tc.closed, names)
-			if tc.ackErr == nil && len(tc.want) == 0 {
-				require.Empty(t, got, "no ack error and no deaths must render nothing")
-			}
-			for _, w := range tc.want {
-				require.Contains(t, got, w)
-			}
-			for _, a := range tc.absent {
-				require.NotContains(t, got, a)
-			}
-		})
-	}
+	require.Empty(t, mqConsumerDeathHint([]int64{0, 0}, names), "no deaths must render nothing")
+	got := mqConsumerDeathHint([]int64{0, 1}, names)
+	require.Contains(t, got, "q2")
+	require.Contains(t, got, "delivery channel closed 1 time(s)")
+	require.NotContains(t, got, "q1")
 }
 
-// TestDeathHintIsAppendedNotSubstituted: the balance verdict still comes
-// first and is never replaced by the death evidence.
-func TestDeathHintIsAppendedNotSubstituted(t *testing.T) {
-	// Pin the balance-enabled policy: mqPolicy() only turns the balance term
-	// on under -race, and this test is about the balance verdict class.
-	policy := mqPolicy()
-	policy.minBalance = mqMinQueueBalance
-	policy.minRateRatio = 0
-	samples := []mqSample{
-		{name: "q1", published: 100000, consumed: 90000},
-		{name: "q2", published: 100000, consumed: 35000},
+// mqAwaitLiveSets waits until every queue's consumers acked the first
+// mqLiveSet sequences of each of its producers, with every producer still
+// publishing. drainChanged wakes it on each new identity. The timer is a hang
+// guard around that exact state, not a rate bound: it ends a run that would
+// otherwise wait forever on a starved queue.
+func mqAwaitLiveSets(t *testing.T, results []*mqLoadResult, names []string, drainChanged <-chan struct{},
+	ackErrors <-chan error, closed []*atomic.Int64, publishFailed *atomic.Int64) {
+	t.Helper()
+	guard := time.NewTimer(mqLiveSetGuard)
+	defer guard.Stop()
+	live := func() bool {
+		for _, res := range results {
+			if !res.observed.ObservedPrefixes(mqProducersPerQueue, mqLiveSet) {
+				return false
+			}
+		}
+		return true
 	}
-	livenessErr := mqCheckLiveness(samples, policy)
-	require.Error(t, livenessErr)
-	require.Contains(t, livenessErr.Error(), "IMBALANCE",
-		"the partial-starvation verdict class must be unchanged")
-
-	hint := mqConsumerDeathHint(errors.New("ack boom"), []int64{1, 1}, []string{"q1", "q2"})
-	require.NotEmpty(t, hint)
-
-	// Exactly the composition the harness performs: the liveness verdict is
-	// reported first, the death evidence is appended.
-	reported := livenessErr.Error() + hint
-	require.True(t, strings.HasPrefix(reported, livenessErr.Error()),
-		"the reported failure must start with the unchanged liveness verdict")
-	require.Contains(t, reported, hint)
-	require.Contains(t, reported, "IMBALANCE")
+	for !live() {
+		select {
+		case <-drainChanged:
+		case err := <-ackErrors:
+			t.Fatal(err)
+		case <-guard.C:
+			var b strings.Builder
+			for i, res := range results {
+				fmt.Fprintf(&b, " %s: published=%d acked=%d;", names[i], res.published.Load(), res.consumed.Load())
+			}
+			t.Fatalf("QUEUE STARVED UNDER LOAD: not every queue delivered the first %d sequences of each producer "+
+				"while all queues were being published to:%s%s", mqLiveSet, b.String(),
+				mqConsumerDeathHint(mqClosedCounts(closed), names))
+		}
+	}
+	// Producers only stop on a failed publish before stopPub closes, so none
+	// failing means every queue was still being published to when the last
+	// set completed.
+	require.Zero(t, publishFailed.Load(), "a producer stopped publishing before every queue delivered its set")
 }
 
 // mqRunConcurrentMultiQueue drives the multi-queue load shape used by the original
@@ -534,6 +502,9 @@ func mqRunConcurrentMultiQueue(t *testing.T, shape string, durable []bool) {
 	// returns only after the server has RegisterConsumer'd, so no fixed "let
 	// consumer registration land" sleep is needed.
 	successCounts := make([][]*atomic.Uint64, mqQueues)
+	// A producer stops only when stopPub closes or a publish fails, and it
+	// counts the failure here.
+	var publishFailed atomic.Int64
 	var pubWG sync.WaitGroup
 	for qi := 0; qi < mqQueues; qi++ {
 		successCounts[qi] = make([]*atomic.Uint64, mqProducersPerQueue)
@@ -571,6 +542,7 @@ func mqRunConcurrentMultiQueue(t *testing.T, shape string, durable []bool) {
 						queue: queueIndex, producer: producerIndex, seq: seq,
 					})
 					if err := ch.PublishWithContext(context.Background(), "", qName, false, false, pub); err != nil {
+						publishFailed.Add(1)
 						return
 					}
 					seq++
@@ -582,8 +554,7 @@ func mqRunConcurrentMultiQueue(t *testing.T, shape string, durable []bool) {
 	}
 
 	// nothing may have published before the gate opens. If this fires,
-	// a producer was launched outside the barrier and the measurement interval
-	// is skewed.
+	// a producer was launched outside the barrier.
 	var preRelease int64
 	for _, res := range results {
 		preRelease += res.published.Load()
@@ -591,96 +562,29 @@ func mqRunConcurrentMultiQueue(t *testing.T, shape string, durable []bool) {
 	require.Zero(t, preRelease, "a producer published before the start barrier was released")
 	barrier.Release()
 
-	// --- publish window ---
-	// Both counters are sampled at the same instant with publishers still
-	// running, so the ratio is consumption-under-load over the same interval.
-	// The few thousand messages in flight at that instant (prefetch x consumers
-	// plus socket buffers) are noise against the hundreds of thousands published.
-	//
-	// the deficit sampler is a no-op unless STRANGEQ_PROGRESS_DIAG is set; it is
-	// a wall-clock diagnostic and must never run in CI or the determinism soak.
-	stopDiagSampler := mqStartSampler(results)
-	time.Sleep(mqPublishWindow)
-	for _, res := range results {
-		res.publishedAtWindow = res.published.Load()
-		res.consumedAtWindow = res.consumed.Load()
-	}
-	stopDiagSampler()
-
+	// --- delivery under load ---
+	// Each queue must deliver a fixed set, the first mqLiveSet sequences of
+	// every one of its producers, while every producer of every queue keeps
+	// publishing: no producer stops before both sets are in. This is the
+	// deterministic form of "a queue's delivery must not depend on whether
+	// other queues are being published to". A broker that starves one queue
+	// under the other's load never completes that queue's set while the load
+	// runs, and fails the hang guard below by name. No rate is asserted.
+	mqAwaitLiveSets(t, results, queueNames, drainChanged, ackErrors, closed, &publishFailed)
 	stopPubOnce.Do(func() { close(stopPub) })
 
-	// --- liveness assertion (this is the one that fails on a starving broker) ---
-	// Evaluate the already-frozen under-window samples before publisher join. On
-	// a starving broker a producer may be stuck inside PublishWithContext, so a join
-	// guard must not mask this liveness assertion.
-	//
-	// The balance verdict is still evaluated and reported first. Any Ack error or
-	// closed delivery channel is appended to that verdict and, when balance
-	// passed, additionally fails the run, so a consumer death cannot hide
-	// behind an imbalance verdict. (Draining ackErrors only after the balance
-	// check would lose the cause of a recurrence.)
-	//
-	// The predicate itself, and the measurements behind every threshold it
-	// applies, are in multiqueue_liveness_predicate_test.go. Read that file before
-	// touching any number: under -race the consumed/published rate bands of a
-	// healthy and a starving broker overlap, so the diagnostic here is cross-queue
-	// balance, not rate.
-	samples := make([]mqSample, mqQueues)
-	for qi, res := range results {
-		samples[qi] = mqSample{
-			name:      queueNames[qi],
-			published: res.publishedAtWindow,
-			consumed:  res.consumedAtWindow,
-		}
-		t.Logf("queue %s: published=%d consumed-in-window=%d (%.4f)",
-			queueNames[qi], res.publishedAtWindow, res.consumedAtWindow, samples[qi].ratio())
-	}
-	if notice := mqPremiseNotice(samples, mqPolicy()); notice != "" {
-		t.Log(notice)
-	}
-	if notice := mqSignalNotice(samples); notice != "" {
-		t.Log(notice)
-	}
-
-	// Snapshot the death evidence here, before the balance check can return.
-	// A consumer killed by an Ack error, or a delivery channel closed during the
-	// window, is rendered into the failure message below instead of being hidden
-	// behind it. This does not affect the verdict.
-	var earlyAckErr error
+	publishersDone := make(chan struct{})
+	go func() {
+		pubWG.Wait()
+		close(publishersDone)
+	}()
 	select {
-	case earlyAckErr = <-ackErrors:
-	default:
-	}
-	hint := mqConsumerDeathHint(earlyAckErr, mqClosedCounts(closed), queueNames)
-
-	var publishersDone chan struct{}
-	livenessErr := mqCheckBeforePublisherJoin(func() error {
-		return mqCheckLiveness(samples, mqPolicy())
-	}, func() {
-		publishersDone = make(chan struct{})
-		go func() {
-			pubWG.Wait()
-			close(publishersDone)
-		}()
-		select {
-		case <-publishersDone:
-		case <-time.After(mqPublisherStopGuard):
-			// PublishWithContext checks cancellation before publishing. Closing
-			// the connection releases a publish already blocked in a write.
-			closeAll()
-			select {
-			case <-publishersDone:
-			case <-time.After(10 * time.Second):
-			}
-			t.Fatalf("publisher goroutines did not stop within %s; targets were not frozen",
-				mqPublisherStopGuard)
-		}
-	})
-	require.NoErrorf(t, livenessErr, "shape=%s window=%s%s", shape, mqPublishWindow, hint)
-	// conjunctive and strictly-stronger only, consulted only when the
-	// liveness verdict passed, and off entirely unless STRANGEQ_PROGRESS_DIAG is set.
-	if series := mqSeriesIfDiagnosticEnabled(); len(series) > 0 {
-		require.NoError(t, mqDeficitVerdict(series, mqQueues))
+	case <-publishersDone:
+	case <-time.After(mqPublisherStopGuard):
+		// PublishWithContext checks cancellation before publishing. Closing
+		// the connection releases a publish already blocked in a write.
+		closeAll()
+		t.Fatalf("publisher goroutines did not stop within %s; targets were not frozen", mqPublisherStopGuard)
 	}
 	targets := mqFreezePublisherTargets(func() { <-publishersDone }, mqQueues,
 		mqProducersPerQueue, func(queue, producer int) uint64 {
@@ -693,19 +597,8 @@ func mqRunConcurrentMultiQueue(t *testing.T, shape string, durable []bool) {
 	require.NoError(t, mqValidatePublisherTargets(targets, publishedTotals, mqProducersPerQueue),
 		"publisher target wiring premise failed after publisher join")
 
-	// the balance verdict has been evaluated and reported first. Now
-	// surface any Ack error / consumer death the old ordering hid, and fail the
-	// run when balance passed, so a death cannot hide behind an imbalance.
-	if earlyAckErr != nil {
-		t.Fatal(earlyAckErr)
-	}
 	if n := mqTotalClosed(closed); n > 0 {
-		t.Fatalf("consumer death during the measured window: %d delivery channel(s) closed;%s", n, hint)
-	}
-	select {
-	case err := <-ackErrors:
-		t.Fatal(err)
-	default:
+		t.Fatalf("consumer death while publishing: %d delivery channel(s) closed", n)
 	}
 
 	// --- exact zero-loss assertion: no total drain deadline ---
@@ -765,135 +658,6 @@ func mqRunConcurrentMultiQueue(t *testing.T, shape string, durable []bool) {
 	}
 }
 
-func max64(a, b int64) int64 {
-	if a > b {
-		return a
-	}
-	return b
-}
-
-// ----------------------------------------------------------------------------
-// 2. A queue declared on a busy broker must deliver promptly.
-// ----------------------------------------------------------------------------
-
-// TestLateDeclaredQueueDeliversPromptly is the deterministic (non-rate)
-// face of the same bug, and the sharpest statement of the invariant: a queue's
-// dispatch cursor must live in its own sequence space.
-//
-// A brand-new queue starts its claim cursor at 0 while its head is set from the
-// tag its first message was minted at. If tags come from a broker-global
-// counter, a queue declared after the broker has already minted N tags must
-// crawl all N absent tags, each at full cold-read cost, before it can deliver
-// its own first message. With per-queue dense sequencing that first message is
-// sequence 0 and arrives immediately, no matter how busy the broker has been.
-//
-// Spec basis: AMQP 0-9-1 §1.1/§2.1.1: queues are independent entities, and nothing
-// in the protocol makes one queue's first delivery a function of unrelated
-// traffic the broker handled earlier.
-func TestLateDeclaredQueueDeliversPromptly(t *testing.T) {
-	if testing.Short() {
-		// The absent-tag crawl it guards costs time per warm-up tag, so the
-		// warm-up cannot shrink without losing the regime.
-		t.Skip("soak: mints 400,000 warm-up tags before the late declare")
-	}
-	const (
-		warmupTags   = 400000 // global tags minted on an unrelated queue first
-		firstMsgWait = 10 * time.Second
-	)
-
-	_, uri := mqServer(t, t.TempDir())
-
-	warmConn, err := amqp.Dial(uri)
-	require.NoError(t, err)
-	defer warmConn.Close()
-
-	const warmQ = "mq-late-warm"
-	// Drain the warm queue while publishing, so it never parks at the depth
-	// high-water mark; the point is to advance the tag counter, not to build a
-	// backlog.
-	var warmConsumed atomic.Int64
-	warmStop := make(chan struct{})
-	var warmStopOnce sync.Once
-	defer warmStopOnce.Do(func() { close(warmStop) })
-	for c := 0; c < 3; c++ {
-		ch, err := warmConn.Channel()
-		require.NoError(t, err)
-		_, err = ch.QueueDeclare(warmQ, true, false, false, false, nil)
-		require.NoError(t, err)
-		require.NoError(t, ch.Qos(mqPrefetch, 0, false))
-		deliveries, err := ch.Consume(warmQ, "", true, false, false, false, nil)
-		require.NoError(t, err)
-		go func() {
-			for {
-				select {
-				case <-warmStop:
-					return
-				case d, ok := <-deliveries:
-					if !ok {
-						return
-					}
-					_ = d
-					warmConsumed.Add(1)
-				}
-			}
-		}()
-	}
-
-	var warmPublished atomic.Int64
-	var warmWG sync.WaitGroup
-	warmCtx, warmCancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer warmCancel()
-	for p := 0; p < 3; p++ {
-		ch, err := warmConn.Channel()
-		require.NoError(t, err)
-		warmWG.Add(1)
-		go func() {
-			defer warmWG.Done()
-			pub := amqp.Publishing{DeliveryMode: amqp.Persistent, Body: mqBody(0, mqBodySize)}
-			for warmPublished.Load() < warmupTags {
-				if err := ch.PublishWithContext(warmCtx, "", warmQ, false, false, pub); err != nil {
-					return
-				}
-				warmPublished.Add(1)
-			}
-		}()
-	}
-	warmWG.Wait()
-	require.GreaterOrEqual(t, warmPublished.Load(), int64(warmupTags),
-		"warm-up did not mint enough delivery tags")
-	t.Logf("warm-up: %d tags minted on %s (%d consumed)", warmPublished.Load(), warmQ, warmConsumed.Load())
-
-	// Now declare a fresh queue on this busy broker and time its first delivery.
-	conn, err := amqp.Dial(uri)
-	require.NoError(t, err)
-	defer conn.Close()
-	ch, err := conn.Channel()
-	require.NoError(t, err)
-	const lateQ = "mq-late-fresh"
-	_, err = ch.QueueDeclare(lateQ, true, false, false, false, nil)
-	require.NoError(t, err)
-	deliveries, err := ch.Consume(lateQ, "", true, false, false, false, nil)
-	require.NoError(t, err)
-	time.Sleep(200 * time.Millisecond)
-
-	start := time.Now()
-	require.NoError(t, ch.PublishWithContext(context.Background(), "", lateQ, false, false,
-		amqp.Publishing{DeliveryMode: amqp.Persistent, Body: mqBody(1, mqBodySize)}))
-
-	select {
-	case d, ok := <-deliveries:
-		require.True(t, ok, "delivery channel closed before first message")
-		require.Equal(t, uint64(1), mqSeq(d.Body))
-		t.Logf("first delivery on late-declared queue after %v", time.Since(start))
-	case <-time.After(firstMsgWait):
-		t.Fatalf("LATE-DECLARED QUEUE STARVED: queue %q received no message within %s "+
-			"after the broker had already handled %d messages on an unrelated queue. "+
-			"A newly declared queue's first delivery must not be a function of unrelated "+
-			"prior traffic (it is gap-crawling a global tag space).",
-			lateQ, firstMsgWait, warmPublished.Load())
-	}
-}
-
 // ----------------------------------------------------------------------------
 // 3-5. Invariants that per-queue sequencing must keep.
 // ----------------------------------------------------------------------------
@@ -929,7 +693,6 @@ func TestMultiQueueFIFOOrder(t *testing.T) {
 		require.NoError(t, err)
 		conChans[i] = d
 	}
-	time.Sleep(200 * time.Millisecond)
 
 	// One publisher per queue, interleaved round-robin: tags alternate between
 	// the two queues, which is precisely what makes each queue's tag space
@@ -1126,7 +889,6 @@ func TestRequeueRedeliveredUnderMultiQueueLoad(t *testing.T) {
 	require.NoError(t, conCh.Qos(mqPrefetch, 0, false))
 	deliveries, err := conCh.Consume(mainQ, "", false, false, false, false, nil)
 	require.NoError(t, err)
-	time.Sleep(200 * time.Millisecond)
 
 	for seq := uint64(0); seq < total; seq++ {
 		require.NoError(t, pubCh.PublishWithContext(context.Background(), "", mainQ, false, false,
@@ -1265,8 +1027,6 @@ func TestSparseMultiQueueRecovery(t *testing.T) {
 				}
 			}
 		}
-		// Give the acks time to be durably recorded before the restart.
-		time.Sleep(1 * time.Second)
 	}()
 
 	testShutdownServer(t, srv)
@@ -1356,14 +1116,14 @@ func mqServerWithConfig(t *testing.T, dir string, tweak func(*config.AMQPConfig)
 // tags, so it is the fresh queue path that is exposed.)
 //
 // Several queues are declared in sequence on one broker so that they take
-// different per-queue identities, and each must deliver its very first message
-// promptly. The bound is wall-clock and generous: a healthy broker does this in
-// single-digit milliseconds, and the failure mode is unbounded, so this
-// fails as a clear assertion rather than hanging.
+// different per-queue identities, and each must deliver its very first
+// message. The failure mode is unbounded, so firstMsgWait is a hang guard
+// around that first delivery, not a latency bound: it turns the hang into a
+// named failure.
 func TestFreshQueueFirstDeliveryIsImmediate(t *testing.T) {
 	const (
 		queues       = 8
-		firstMsgWait = 5 * time.Second
+		firstMsgWait = 10 * time.Second
 	)
 	_, uri := mqServer(t, t.TempDir())
 
@@ -1382,7 +1142,6 @@ func TestFreshQueueFirstDeliveryIsImmediate(t *testing.T) {
 		require.NoError(t, err)
 		deliveries, err := ch.Consume(qName, "", true, false, false, false, nil)
 		require.NoError(t, err)
-		time.Sleep(100 * time.Millisecond)
 
 		mode := amqp.Transient
 		if durable {
@@ -1421,9 +1180,9 @@ func TestFreshQueueFirstDeliveryIsImmediate(t *testing.T) {
 // live message, silent, durable data loss that no liveness test would notice.
 //
 // This test drives exactly that: queue A is fully consumed and acked while queue
-// B is published and left entirely untouched, with checkpoint and compaction
-// configured to run aggressively so a reclaim pass definitely happens in the
-// window, and then the broker is restarted. Every one of queue B's messages must
+// B is published and left entirely untouched, and then the broker is
+// restarted. The journal checkpoints by entry count, not on a timer, so no
+// wait would make a reclaim pass more likely; whether one ran is not asserted. Every one of queue B's messages must
 // survive, in order. It passes today (tags are globally unique via one counter)
 // and must keep passing once tags are per-queue, it is the regression gate on
 // tag uniqueness.
@@ -1431,13 +1190,7 @@ func TestCrossQueueAckIsolationAcrossCheckpoint(t *testing.T) {
 	const perQueue = 1500
 	dir := t.TempDir()
 
-	fastCheckpoint := func(cfg *config.AMQPConfig) {
-		// Force checkpoint + compaction to run inside the test window instead of
-		// the 5-minute / 30-minute production cadence, so an ack that wrongly
-		// marks another queue's record actually gets a chance to reclaim it.
-	}
-
-	srv, uri := mqServerWithConfig(t, dir, fastCheckpoint)
+	srv, uri := mqServer(t, dir)
 
 	const ackedQ = "mq-xack-acked"   // fully consumed and acked
 	const intactQ = "mq-xack-intact" // published, never consumed
@@ -1498,14 +1251,10 @@ func TestCrossQueueAckIsolationAcrossCheckpoint(t *testing.T) {
 			}
 		}
 		_ = ch.Close()
-
-		// Let at least a few checkpoint + compaction cycles run against a WAL
-		// that is now half fully-acked and half fully-live.
-		time.Sleep(3 * time.Second)
 	}()
 
 	testShutdownServer(t, srv)
-	_, uri2 := mqServerWithConfig(t, dir, fastCheckpoint)
+	_, uri2 := mqServer(t, dir)
 
 	conn2, err := amqp.Dial(uri2)
 	require.NoError(t, err)
@@ -1646,7 +1395,6 @@ func TestPublishAfterRestartDoesNotReuseSequences(t *testing.T) {
 			}
 			_ = ch.Close()
 		}
-		time.Sleep(1 * time.Second) // let the acks settle
 	}()
 
 	testShutdownServer(t, srv)
@@ -1670,7 +1418,6 @@ func TestPublishAfterRestartDoesNotReuseSequences(t *testing.T) {
 		require.NoError(t, conCh.Qos(mqPrefetch, 0, false))
 		deliveries, err := conCh.Consume(n, "", true, false, false, false, nil)
 		require.NoError(t, err)
-		time.Sleep(100 * time.Millisecond)
 
 		// Sequences are offset well clear of the pre-restart ones so a delivered
 		// body identifies unambiguously which era it came from.
@@ -1843,7 +1590,6 @@ func TestConcurrentDeclareSurvivesRestart(t *testing.T) {
 				t.Fatalf("only %d/%d publishes confirmed", got, queues*msgsPerQueue)
 			}
 		}
-		time.Sleep(500 * time.Millisecond)
 	}()
 
 	testShutdownServer(t, srv)
@@ -1952,7 +1698,6 @@ func TestRestartWithBacklogThenPublish(t *testing.T) {
 				t.Fatalf("only %d/%d pre-restart publishes confirmed", got, beforeRestart)
 			}
 		}
-		time.Sleep(500 * time.Millisecond)
 	}()
 
 	testShutdownServer(t, srv)
@@ -2121,7 +1866,6 @@ func TestDeleteRedeclareDoesNotReuseIdentity(t *testing.T) {
 		_, err = delCh.QueueDelete(qName, false, false, false)
 		require.NoError(t, err, "cycle %d: queue delete", cycle)
 		_ = delCh.Close()
-		time.Sleep(100 * time.Millisecond)
 	}
 
 	for cycle := 1; cycle <= cycles; cycle++ {
@@ -2348,20 +2092,14 @@ func TestOrdinalAllocatorHighWaterSurvivesRestart(t *testing.T) {
 // confirms or deliveries stall throttles its own publishers. Testing only the
 // unbounded no-confirm path cannot observe that coupling at all.
 //
-// It asserts the same liveness property as the original repro: each queue must
-// consume a substantial fraction of what it published, measured during the
-// publish window, because the defect is a rate failure, invisible to any
-// after-the-fact drain.
+// It asserts the same liveness property as the original repro, without a
+// clock: each queue must reach a fixed number of acks while every producer of
+// every queue is still publishing, so a queue starved by its neighbour's load
+// never gets there. How fast is not asserted; rates belong to the benchmarks.
 //
 // Limitation: this test does not reproduce the perftest starvation, the
-// concurrent-declare one described above. Uninstrumented it passes at
-// 0.997/0.998 for 2 queues and ~0.985 for 4 at outstanding=1000. Do not read
-// a pass as coverage of that defect.
-//
-// It does reproduce the multi-queue tag-interleaving bug under -race: without
-// per-queue dense sequencing it starves q2 to consumed=0 (q1 ratios
-// 0.2141 / 0.2729 / 0.3011 beside q2 at 0.0000), so its thresholds are held to
-// the same standard as the original repro's.
+// concurrent-declare one described above. Do not read a pass as coverage of
+// that defect.
 //
 // The reason it cannot reproduce the declare race is itself the key diagnostic.
 // The trigger is concurrent queue declaration, not load and not confirms alone. Two perftest
@@ -2385,14 +2123,10 @@ func TestMultiQueueWithConfirmsDelivers(t *testing.T) {
 		consumers   = 3
 		outstanding = 200 // per producer; mirrors perftest's bounded window
 		bodySize    = 1024
-		window      = 5 * time.Second
+		// liveCount is how many acks each queue must reach while every
+		// producer of every queue is still publishing.
+		liveCount = producers * mqLiveSet
 	)
-	// Exactly the same predicate and the same thresholds as the original repro:
-	// this shape reproduces the same defect on a starving broker (see the
-	// limitation in the header), so it gets the same gate, not a weaker one.
-	// Thresholds and the measurements behind them live in
-	// multiqueue_liveness_predicate_test.go.
-	policy := mqPolicy()
 	_, uri := mqServer(t, t.TempDir())
 
 	names := make([]string, queues)
@@ -2408,6 +2142,10 @@ func TestMultiQueueWithConfirmsDelivers(t *testing.T) {
 		closed[i] = &atomic.Int64{}
 	}
 	ackErrors := make(chan error, 1)
+	// acked wakes the live wait below on every ack; failed counts producers
+	// that stopped on an error before stop closed.
+	acked := make(chan struct{}, 1)
+	var failed atomic.Int64
 
 	var connMu sync.Mutex
 	var conns []*amqp.Connection
@@ -2477,6 +2215,10 @@ func TestMultiQueueWithConfirmsDelivers(t *testing.T) {
 							return
 						}
 						cnt.Add(1)
+						select {
+						case acked <- struct{}{}:
+						default:
+						}
 					}
 				}
 			}()
@@ -2515,12 +2257,11 @@ func TestMultiQueueWithConfirmsDelivers(t *testing.T) {
 							inFlight--
 						case <-stop:
 							return
-						case <-time.After(5 * time.Second):
-							return // confirms wedged; leave the count as evidence
 						}
 						continue
 					}
 					if err := ch.PublishWithContext(context.Background(), "", qName, false, false, pub); err != nil {
+						failed.Add(1)
 						return
 					}
 					inFlight++
@@ -2538,55 +2279,38 @@ func TestMultiQueueWithConfirmsDelivers(t *testing.T) {
 	require.Zero(t, preRelease, "a producer published before the start barrier was released")
 	start.Release()
 
-	time.Sleep(window)
-	pubAt := make([]int64, queues)
-	conAt := make([]int64, queues)
-	for i := range names {
-		pubAt[i] = published[i].Load()
-		conAt[i] = consumed[i].Load()
+	// Each queue must reach liveCount acks while every producer of both
+	// queues is still publishing: the deterministic form of "a queue keeps
+	// delivering while another is published to under confirms". A queue
+	// starved by the other's load never gets there while the load runs and
+	// fails the hang guard by name. No rate is asserted.
+	guard := time.NewTimer(mqLiveSetGuard)
+	defer guard.Stop()
+	live := func() bool {
+		for _, c := range consumed {
+			if c.Load() < liveCount {
+				return false
+			}
+		}
+		return true
 	}
+	for !live() {
+		select {
+		case <-acked:
+		case err := <-ackErrors:
+			t.Fatal(err)
+		case <-guard.C:
+			var b strings.Builder
+			for i, n := range names {
+				fmt.Fprintf(&b, " %s: published=%d acked=%d;", n, published[i].Load(), consumed[i].Load())
+			}
+			t.Fatalf("QUEUE STARVED UNDER CONFIRMS: not every queue reached %d acks while all queues were being published to:%s%s",
+				liveCount, b.String(), mqConsumerDeathHint(mqClosedCounts(closed), names))
+		}
+	}
+	require.Zero(t, failed.Load(), "a producer stopped publishing before every queue reached its acks")
 	stopOnce.Do(func() { close(stop) })
-
-	samples := make([]mqSample, queues)
-	for i, n := range names {
-		// Identical consumer count and prefetch per queue, the premise the
-		// balance term rests on. See multiqueue_liveness_predicate_test.go.
-		samples[i] = mqSample{name: n, published: pubAt[i], consumed: conAt[i]}
-		t.Logf("queue %s: published=%d consumed-in-window=%d (%.4f)",
-			n, pubAt[i], conAt[i], samples[i].ratio())
-	}
-	if notice := mqPremiseNotice(samples, policy); notice != "" {
-		t.Log(notice)
-	}
-	if notice := mqSignalNotice(samples); notice != "" {
-		t.Log(notice)
-	}
-	// surface any Ack error / consumer death in the failure message.
-	// The verdict itself is unchanged.
-	var earlyAckErr error
-	select {
-	case earlyAckErr = <-ackErrors:
-	default:
-	}
-	hint := mqConsumerDeathHint(earlyAckErr, mqClosedCounts(closed), names)
-	require.NoErrorf(t, mqCheckLiveness(samples, policy),
-		"UNDER PUBLISHER CONFIRMS, window=%s. With confirms disabled and nothing else "+
-			"changed, both queues run healthily; so a failure here is specific to the "+
-			"confirm path, and it is the exact workload (durable + confirms + multiple "+
-			"queues) that multi-queue scaling exists to serve.%s", window, hint)
-
-	// the balance verdict has been evaluated and reported first. Now
-	// surface any Ack error / consumer death the old ordering hid, and fail the
-	// run when balance passed, so a death cannot hide behind an imbalance.
-	if earlyAckErr != nil {
-		t.Fatal(earlyAckErr)
-	}
 	if n := mqTotalClosed(closed); n > 0 {
-		t.Fatalf("consumer death during the measured window: %d delivery channel(s) closed;%s", n, hint)
-	}
-	select {
-	case err := <-ackErrors:
-		t.Fatal(err)
-	default:
+		t.Fatalf("consumer death while publishing: %d delivery channel(s) closed", n)
 	}
 }

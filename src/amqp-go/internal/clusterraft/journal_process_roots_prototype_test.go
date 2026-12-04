@@ -389,7 +389,14 @@ func TestPrototypePairPromotionCertifiesEveryReachableClosure(t *testing.T) {
 }
 
 func TestPrototypeRepeatedCertificatesKeepClosureBounded(t *testing.T) {
-	node := openPrototypeProcessNode(t, t.TempDir(), "repeat-kernel", true, true, nil)
+	// The claim is the closure's size, not its durability: syncs are no-ops,
+	// so the strict batches past the manifest cap cost no device flush.
+	hooks := journalSegmentHooks{processRoots: true, processBootID: "repeat-kernel",
+		syncFile: func(*os.File) error { return nil }, syncDir: func(string) error { return nil }}
+	node, err := openSegmentedGroupNode(t.TempDir(), true, false, 64<<10, 2<<20, nil, hooks)
+	require.NoError(t, err)
+	node.writer.durability = &journalDurability{}
+	t.Cleanup(func() { _ = node.close() })
 	group := openTestJournalGroup(t, node, Config{ID: 1, GroupID: 11, Dir: filepath.Join(node.dir, "group"), Peers: []uint64{1}, Machine: &testMachine{}, TickInterval: -1, ProcessDurability: false, SnapshotBytes: 1 << 30})
 	require.NoError(t, group.Campaign(t.Context()))
 	for i := range maxJournalSegmentCount + 16 {

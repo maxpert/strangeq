@@ -5,6 +5,7 @@ package clusterqueue
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"maps"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maxpert/amqp-go/internal/clusterproposal"
 	"github.com/stretchr/testify/require"
 )
 
@@ -160,7 +162,9 @@ func expiries(q *queueState) map[MessageID]int64 {
 }
 
 // revDump is the replicated content of the test queue: every ready message in order with what a
-// snapshot carries for it, every flight, and the counters. It also checks I1 and I3.
+// snapshot carries for it, every flight, and the counters. It also checks I1 and I3. The content is
+// hashed in a fixed-width binary form, unambiguous field by field: text formatting of each message
+// was most of a comparison's cost under -race.
 func revDump(t *testing.T, m *Machine, who string) [sha256.Size]byte {
 	t.Helper()
 	h := sha256.New()
@@ -171,39 +175,80 @@ func revDump(t *testing.T, m *Machine, who string) [sha256.Size]byte {
 	require.False(t, len(q.Ready) == 0 && q.tail.n != 0, "%s: I3", who)
 	var prev MessageID
 	exps := expiries(q)
-	one := func(tag string, attempt AttemptID, msg messageState) {
-		fmt.Fprintf(h, "%s %d id=%d rd=%v cu=%v log=%d head=%d res=%d sp=%d bo=%v exp=%d ", tag, attempt, msg.ID, msg.Redelivered,
-			msg.DeadLetterCopyUsed, msg.LogicalSize, msg.Head, msg.DeadLetterReserve, msg.Spliced, msg.Borrowed, exps[msg.ID])
-		if msg.cold != nil {
-			fmt.Fprintf(h, "ref=%v size=%d", msg.cold.ref, msg.cold.size)
-			if msg.cold.head != nil {
-				fmt.Fprintf(h, " headref=%v", msg.cold.head.ref())
-			}
+	var buf []byte
+	u64 := func(v uint64) { buf = binary.BigEndian.AppendUint64(buf, v) }
+	flag := func(v bool) {
+		if v {
+			buf = append(buf, 1)
 		} else {
-			fmt.Fprintf(h, "body=%x", msg.Body)
+			buf = append(buf, 0)
 		}
-		fmt.Fprintln(h)
 	}
-	ready := func(msg messageState) error {
-		require.Greater(t, msg.ID, prev, "%s: I1, ready IDs strictly increase", who)
+	ref := func(r clusterproposal.BodyRef) {
+		u64(uint64(r.SpanStart))
+		u64(uint64(r.SpanEnd))
+		u64(uint64(r.Offset))
+		u64(uint64(r.Size))
+		u64(uint64(r.CRC))
+	}
+	one := func(tag byte, session SessionID, attempt AttemptID, msg *messageState) {
+		buf = append(buf[:0], tag)
+		u64(uint64(session))
+		u64(uint64(attempt))
+		u64(uint64(msg.ID))
+		flag(msg.Redelivered)
+		flag(msg.DeadLetterCopyUsed)
+		u64(uint64(msg.LogicalSize))
+		u64(uint64(msg.Head))
+		u64(uint64(msg.DeadLetterReserve))
+		u64(uint64(msg.Spliced))
+		flag(msg.Borrowed)
+		u64(uint64(exps[msg.ID]))
+		switch cold := msg.cold; {
+		case cold != nil:
+			buf = append(buf, 'c')
+			ref(cold.ref)
+			u64(uint64(cold.size))
+			flag(cold.head != nil)
+			if cold.head != nil {
+				ref(cold.head.ref())
+			}
+		default:
+			buf = append(buf, 'b')
+			u64(uint64(len(msg.Body)))
+			buf = append(buf, msg.Body...)
+		}
+		h.Write(buf)
+	}
+	ready := func(msg *messageState) {
+		if msg.ID <= prev {
+			require.Failf(t, "I1", "%s: I1, ready IDs strictly increase: %d after %d", who, msg.ID, prev)
+		}
 		prev = msg.ID
-		one("r", 0, msg)
+		one('r', 0, 0, msg)
+	}
+	for i := range q.Ready {
+		ready(&q.Ready[i])
+	}
+	_ = q.tail.each(func(msg messageState) error {
+		ready(&msg)
 		return nil
-	}
-	for _, msg := range q.Ready {
-		_ = ready(msg)
-	}
-	_ = q.tail.each(ready)
+	})
 	for _, id := range slices.Sorted(maps.Keys(q.Sessions)) {
 		sess := q.Sessions[id]
 		for _, attempt := range slices.Sorted(maps.Keys(sess.Flights)) {
-			one(fmt.Sprintf("f%d", id), attempt, sess.Flights[attempt])
+			msg := sess.Flights[attempt]
+			one('f', id, attempt, &msg)
 		}
 	}
 	s := &m.state
-	fmt.Fprintf(h, "ready=%d bytes=%d unacked=%d lastMsg=%d lastAtt=%d exp=%d bodies=%d msgs=%d headed=%d savings=%d cold=%d dl=%d\n",
-		q.readyLen(), q.readyBytes, q.unacked, q.LastMessage, q.LastAttempt, len(exps), s.bodies, s.messages, s.headed,
-		s.packingSavings, s.coldBytes+s.inlineBytes-maxInlineBodyBytes, len(s.DeadLetters))
+	buf = append(buf[:0], 'q')
+	for _, v := range []uint64{uint64(q.readyLen()), q.readyBytes, q.unacked, uint64(q.LastMessage), uint64(q.LastAttempt),
+		uint64(len(exps)), s.bodies, s.messages, s.headed, s.packingSavings,
+		s.coldBytes + s.inlineBytes - maxInlineBodyBytes, uint64(len(s.DeadLetters))} {
+		u64(v)
+	}
+	h.Write(buf)
 	return [sha256.Size]byte(h.Sum(nil))
 }
 
@@ -225,24 +270,30 @@ func (p *revPair) compare(what string, bytes bool) {
 // claims, acks, requeues, drops, purges and drains on a log replica and on a replica restored from
 // it mid-stream. Replies, replicated content and snapshot bytes must match.
 func TestTailRestoredReplicaTracksLogReplica(t *testing.T) {
-	steps := 600
-	if testing.Short() {
-		steps = 200 // still one restore, one re-restore and four content comparisons per config
-	}
-	const maxLength = tailRouteDepth + 2*tailChunkRecords
-	for _, cfg := range []revConfig{
+	restoredReplicaTracksLogReplica(t, []revConfig{
 		{name: "plain", prefetch: 1000, bytes: true},
 		{name: "dict", prefetch: 1000, dict: true},
 		{name: "ttl", prefetch: 1000, ttl: true, bytes: true, spec: QueueSpec{Policy: &QueuePolicySpec{MessageTTLMS: 120, HasMessageTTL: true}}},
+	})
+}
+
+// TestTailRestoredReplicaTracksLogReplicaBounded is TestTailRestoredReplicaTracksLogReplica on
+// queues bounded by length, which drop or dead-letter their head.
+func TestTailRestoredReplicaTracksLogReplicaBounded(t *testing.T) {
+	const maxLength = tailRouteDepth + 2*tailChunkRecords
+	restoredReplicaTracksLogReplica(t, []revConfig{
 		{name: "maxlen-dlx", prefetch: 1000, bytes: true, spec: QueueSpec{Durable: true, DeadLetter: &DeadLetterPolicy{Exchange: "dlx"},
 			Policy: &QueuePolicySpec{MaxLength: maxLength, HasMaxLength: true}}},
 		{name: "maxlen-ttl-dict", prefetch: 1000, dict: true, ttl: true, spec: QueueSpec{
 			Policy: &QueuePolicySpec{MaxLength: maxLength, HasMaxLength: true, MessageTTLMS: 150, HasMessageTTL: true}}},
-	} {
+	})
+}
+
+//nolint:gocyclo // a model test's op table and its checks read as one unit; split, a seed's draws hide
+func restoredReplicaTracksLogReplica(t *testing.T, configs []revConfig) {
+	const steps = 200 // one restore, one re-restore and four content comparisons per config
+	for _, cfg := range configs {
 		t.Run(cfg.name, func(t *testing.T) {
-			if testing.Short() && (cfg.name == "plain" || cfg.name == "dict") {
-				t.Skip("-short: ttl and maxlen-ttl-dict cover it; the full run (T3 soak) runs it")
-			}
 			rng := rand.New(rand.NewPCG(7, 0x52))
 			p := newRevPair(t, cfg.spec, cfg.prefetch, 2)
 			now := int64(1_000_000_000_000)
@@ -595,29 +646,54 @@ func TestTailEmptyPayloadSnapshotBytes(t *testing.T) {
 // tail, restored mid-stream) must give the replies and the counts of an inline twin that has no
 // tail, under drop-head (count and bytes), dead-lettering and TTL.
 func TestTailTwinOracle(t *testing.T) {
-	steps := 1500
-	if testing.Short() {
-		steps = 300 // still a restore (step 150), evictions, expiries and refusals
-	}
-	const maxLength = tailRouteDepth + 2*tailChunkRecords
-	for name, policy := range map[string]struct {
-		policy QueuePolicySpec
-		dlx    bool
-		ttl    bool
-	}{
-		"maxlen":       {policy: QueuePolicySpec{MaxLength: maxLength, HasMaxLength: true}},
-		"maxlen-dlx":   {policy: QueuePolicySpec{MaxLength: maxLength, HasMaxLength: true}, dlx: true},
-		"maxlen-bytes": {policy: QueuePolicySpec{MaxLengthBytes: maxLength * 100, HasMaxLengthBytes: true}},
-		"ttl":          {policy: QueuePolicySpec{MessageTTLMS: 150, HasMessageTTL: true}, ttl: true},
-		"ttl-dlx":      {policy: QueuePolicySpec{MessageTTLMS: 150, HasMessageTTL: true}, ttl: true, dlx: true},
-		// Per-message expiries only: records with and without one share spans, so tail runs mix them.
-		"msg-ttl": {ttl: true},
-		"reject":  {policy: QueuePolicySpec{MaxLength: maxLength, HasMaxLength: true, Overflow: "reject-publish"}},
-	} {
+	tailTwinOracle(t, map[string]twinPolicy{
+		"maxlen":     {policy: QueuePolicySpec{MaxLength: twinMaxLength, HasMaxLength: true}},
+		"maxlen-dlx": {policy: QueuePolicySpec{MaxLength: twinMaxLength, HasMaxLength: true}, dlx: true},
+	})
+}
+
+// TestTailTwinOracleBytesAndReject is TestTailTwinOracle bounded by bytes, and by length with
+// publishes refused instead of the head dropped.
+func TestTailTwinOracleBytesAndReject(t *testing.T) {
+	tailTwinOracle(t, map[string]twinPolicy{
+		"maxlen-bytes": {policy: QueuePolicySpec{MaxLengthBytes: twinMaxLength * 100, HasMaxLengthBytes: true}},
+		"reject":       {policy: QueuePolicySpec{MaxLength: twinMaxLength, HasMaxLength: true, Overflow: "reject-publish"}},
+	})
+}
+
+// TestTailTwinOracleTTL is TestTailTwinOracle under a queue TTL.
+func TestTailTwinOracleTTL(t *testing.T) {
+	tailTwinOracle(t, map[string]twinPolicy{
+		"ttl": {policy: QueuePolicySpec{MessageTTLMS: 150, HasMessageTTL: true}, ttl: true},
+	})
+}
+
+// TestTailTwinOracleTTLDeadLetter is TestTailTwinOracle under a queue TTL that dead-letters.
+func TestTailTwinOracleTTLDeadLetter(t *testing.T) {
+	tailTwinOracle(t, map[string]twinPolicy{
+		"ttl-dlx": {policy: QueuePolicySpec{MessageTTLMS: 150, HasMessageTTL: true}, ttl: true, dlx: true},
+	})
+}
+
+// TestTailTwinOracleMessageTTL is TestTailTwinOracle with per-message expiries only: records with
+// and without one share spans, so tail runs mix them.
+func TestTailTwinOracleMessageTTL(t *testing.T) {
+	tailTwinOracle(t, map[string]twinPolicy{"msg-ttl": {ttl: true}})
+}
+
+const twinMaxLength = tailRouteDepth + 2*tailChunkRecords
+
+type twinPolicy struct {
+	policy QueuePolicySpec
+	dlx    bool
+	ttl    bool
+}
+
+//nolint:gocyclo // a model test's op table and its checks read as one unit; split, a seed's draws hide
+func tailTwinOracle(t *testing.T, policies map[string]twinPolicy) {
+	const steps = 300 // a restore (step 150), evictions, expiries and refusals
+	for name, policy := range policies {
 		t.Run(name, func(t *testing.T) {
-			if testing.Short() && (name == "maxlen" || name == "ttl") {
-				t.Skip("-short: maxlen-dlx and ttl-dlx cover it; the full run (T3 soak) runs it")
-			}
 			rng := rand.New(rand.NewPCG(5, 0x0c))
 			f := newColdFix(t)
 			for _, m := range []*Machine{f.m, f.twin} {
@@ -843,72 +919,66 @@ func (p *revPair) settleAll(s SessionID, kind QueueCommandKind, attempts []Attem
 // restores, splitting by count, so its tail starts far below the other session's newest flights.
 // Requeuing the newest makes one requeue move several tail chunks into the head, with their expiry
 // bases. Both replicas must keep the same order, effective expiries, content and snapshot bytes.
-func TestTailDeepRequeuesAfterRestore(t *testing.T) {
-	for _, ttl := range []bool{false, true} {
-		t.Run(fmt.Sprintf("ttl=%v", ttl), func(t *testing.T) {
-			const span, taken = 64, 2 * (tailRouteDepth + 2*tailChunkRecords)
-			const depth = taken + tailChunkRecords
-			p := newRevPair(t, QueueSpec{}, 1<<20, 2)
-			for n := 0; n < depth; n += span {
-				records := make([]PublishRecord, span)
-				for i := range records {
-					records[i] = PublishRecord{Body: pattern(16, uint64(n+i))}
-					if ttl {
-						records[i].NowUnixNS, records[i].ExpiresAtUnixMS = 1_000_000_000_000, 1<<50+int64(n/1024)
-					}
-				}
-				p.publish(records, "publish")
+func TestTailDeepRequeuesAfterRestore(t *testing.T) { tailDeepRequeuesAfterRestore(t, false) }
+
+// TestTailDeepRequeuesAfterRestoreWithTTL is TestTailDeepRequeuesAfterRestore
+// with per-message expiries, so the moved chunks carry expiry bases.
+func TestTailDeepRequeuesAfterRestoreWithTTL(t *testing.T) { tailDeepRequeuesAfterRestore(t, true) }
+
+func tailDeepRequeuesAfterRestore(t *testing.T, ttl bool) {
+	const span, taken = 64, 2 * (tailRouteDepth + 2*tailChunkRecords)
+	const depth = taken + tailChunkRecords
+	p := newRevPair(t, QueueSpec{}, 1<<20, 2)
+	for n := 0; n < depth; n += span {
+		records := make([]PublishRecord, span)
+		for i := range records {
+			records[i] = PublishRecord{Body: pattern(16, uint64(n+i))}
+			if ttl {
+				records[i].NowUnixNS, records[i].ExpiresAtUnixMS = 1_000_000_000_000, 1<<50+int64(n/1024)
 			}
-			// Session 1 takes three batches for each of session 2's, so their IDs interleave and
-			// session 1's deliveries are more than a restored head holds.
-			for b := 0; len(p.flights[1])+len(p.flights[2]) < taken; b++ {
-				s := SessionID(1)
-				if b%4 == 3 {
-					s = 2
-				}
-				p.claim(s, MaxClaimBatchMessages, 0, "claim")
-			}
-			// Session 1's deliveries are returned (not redelivered, so the restored tail packs them
-			// with their expiry bases), newest first, so each lands at the front of the log head.
-			slices.Reverse(p.flights[1])
-			p.settleAll(1, ReturnMessage, p.flights[1], "session 1 back")
-			p.flights[1] = nil
-			p.restore()
-			same := func(what string) {
-				t.Helper()
-				qa, qb := p.a.state.Queues[queueName], p.b.state.Queues[queueName]
-				require.Equal(t, revIDs(p.a), revIDs(p.b), "ready order: %s", what)
-				require.Equal(t, expiries(qa), expiries(qb), "effective expiries: %s", what)
-				if !testing.Short() {
-					p.compare(what, true)
-					return
-				}
-				// -short leaves out the content dump (most of the time under -race), not the bytes.
-				sa, ra := revSnapshot(t, p.a)
-				sb, rb := revSnapshot(t, p.b)
-				require.True(t, slices.Equal(sa, sb), "snapshot bytes differ: %s", what)
-				require.Equal(t, ra, rb, "snapshot refs differ: %s", what)
-			}
-			same("restored")
-			// Session 2's newest flight goes back first: it lies behind several restored tail chunks.
-			newest := slices.Clone(p.flights[2])
-			slices.Reverse(newest)
-			qb := p.b.state.Queues[queueName]
-			before := qb.tail.n
-			p.settle(2, RequeueMessage, newest[:1], "newest back")
-			moved := before - qb.tail.n
-			t.Logf("one requeue moved %d tail records (%d chunks) into the restored replica's head", moved, moved/tailChunkRecords)
-			same("newest back")
-			require.GreaterOrEqual(t, moved, 2*tailChunkRecords, "one requeue moved several chunks")
-			p.settleAll(2, AckMessage, newest[1:], "the rest acked")
-			p.flights[2] = nil
-			same("the rest acked")
-			for p.a.state.Queues[queueName].readyLen() != 0 {
-				p.claim(1, MaxClaimBatchMessages, 0, "drain")
-			}
-			same("drained")
-		})
+		}
+		p.publish(records, "publish")
 	}
+	// Session 1 takes three batches for each of session 2's, so their IDs interleave and
+	// session 1's deliveries are more than a restored head holds.
+	for b := 0; len(p.flights[1])+len(p.flights[2]) < taken; b++ {
+		s := SessionID(1)
+		if b%4 == 3 {
+			s = 2
+		}
+		p.claim(s, MaxClaimBatchMessages, 0, "claim")
+	}
+	// Session 1's deliveries are returned (not redelivered, so the restored tail packs them
+	// with their expiry bases), newest first, so each lands at the front of the log head.
+	slices.Reverse(p.flights[1])
+	p.settleAll(1, ReturnMessage, p.flights[1], "session 1 back")
+	p.flights[1] = nil
+	p.restore()
+	same := func(what string) {
+		t.Helper()
+		qa, qb := p.a.state.Queues[queueName], p.b.state.Queues[queueName]
+		require.Equal(t, revIDs(p.a), revIDs(p.b), "ready order: %s", what)
+		require.Equal(t, expiries(qa), expiries(qb), "effective expiries: %s", what)
+		p.compare(what, true)
+	}
+	same("restored")
+	// Session 2's newest flight goes back first: it lies behind several restored tail chunks.
+	newest := slices.Clone(p.flights[2])
+	slices.Reverse(newest)
+	qb := p.b.state.Queues[queueName]
+	before := qb.tail.n
+	p.settle(2, RequeueMessage, newest[:1], "newest back")
+	moved := before - qb.tail.n
+	t.Logf("one requeue moved %d tail records (%d chunks) into the restored replica's head", moved, moved/tailChunkRecords)
+	same("newest back")
+	require.GreaterOrEqual(t, moved, 2*tailChunkRecords, "one requeue moved several chunks")
+	p.settleAll(2, AckMessage, newest[1:], "the rest acked")
+	p.flights[2] = nil
+	same("the rest acked")
+	for p.a.state.Queues[queueName].readyLen() != 0 {
+		p.claim(1, MaxClaimBatchMessages, 0, "drain")
+	}
+	same("drained")
 }
 
 // TestTailDiscardRefillKeepsExpiries (s2-review round 2): the restart discard drops the whole

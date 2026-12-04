@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
@@ -339,22 +340,25 @@ func TestClusterDepthGateReorderedRepliesOfAGrowingBacklogAreNotProgress(t *test
 // While dead letters are pending a claim reply cannot refresh the estimate, so a
 // held gate describes the queue. That must not run once per millisecond.
 func TestClusterDepthGateDeadLetterRefreshIsPaced(t *testing.T) {
-	tracker, clock := newDepthTracker()
-	describe := &depthDescribe{}
-	pending := uint64(600)
-	describe.setBacklog(0, pending, 1)
-	require.True(t, tracker.observePublish("q", backlogOf(0, pending, 1), depthBody, 1))
-	gate := tracker.newGate("q", describe.describe)
+	synctest.Test(t, func(t *testing.T) {
+		tracker, clock := newDepthTracker()
+		describe := &depthDescribe{}
+		pending := uint64(600)
+		describe.setBacklog(0, pending, 1)
+		require.True(t, tracker.observePublish("q", backlogOf(0, pending, 1), depthBody, 1))
+		gate := tracker.newGate("q", describe.describe)
 
-	for range clusterDepthDeadLetterStale/clusterDepthStale - 1 {
-		clock.advance(clusterDepthStale)
-		tracker.observeDrain("q", 0)
+		for range clusterDepthDeadLetterStale/clusterDepthStale - 1 {
+			clock.advance(clusterDepthStale)
+			tracker.observeDrain("q", 0)
+			require.True(t, gate.AtHighWaterMark())
+		}
+		synctest.Wait() // any refresh the drains started has run
+		require.Zero(t, describe.calls.Load(),
+			"claim replies every %s must not make a describe per %s", clusterDepthStale, clusterDepthStale)
+
+		clock.advance(clusterDepthDeadLetterStale)
 		require.True(t, gate.AtHighWaterMark())
-	}
-	require.Never(t, func() bool { return describe.calls.Load() != 0 }, 50*time.Millisecond, time.Millisecond,
-		"claim replies every %s must not make a describe per %s", clusterDepthStale, clusterDepthStale)
-
-	clock.advance(clusterDepthDeadLetterStale)
-	require.True(t, gate.AtHighWaterMark())
-	require.Eventually(t, func() bool { return describe.calls.Load() == 1 }, time.Second, time.Millisecond)
+		require.Eventually(t, func() bool { return describe.calls.Load() == 1 }, time.Second, time.Millisecond)
+	})
 }

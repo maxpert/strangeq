@@ -3,6 +3,7 @@ package clusterraft
 import (
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -66,19 +67,23 @@ func TestJournalWriteStatsProcessModeCountsNoSync(t *testing.T) {
 	require.Equal(t, uint64(1), stats.Syncs, "only the held strict frame syncs; the process-mode frame is written without one")
 }
 
+// The writer idles 30 ms, then holds a sync 30 ms, on the bubble's clock, which
+// moves only while every goroutine in it waits: busy and idle are exactly those.
 func TestJournalWriteStatsTimesBusyAndIdle(t *testing.T) {
-	writer, file := openGatedJournal(t, testJournalLimits(), false)
-	time.Sleep(30 * time.Millisecond)
-	first := enqueueJournal(t, writer, 1, []byte("held"), true)
-	awaitJournalSync(t, file, first)
-	time.Sleep(30 * time.Millisecond)
-	file.syncRelease <- nil
-	require.NoError(t, awaitJournalCompletion(t, first).err)
-	// Busy time is added after the batch is handed back; wait for the loop to ask for more.
-	require.Eventually(t, func() bool { return writer.stats.snapshot().BusyNanos != 0 }, 2*time.Second, time.Millisecond)
-	stats := writer.stats.snapshot()
-	require.GreaterOrEqual(t, stats.BusyNanos, uint64(30*time.Millisecond))
-	require.GreaterOrEqual(t, stats.IdleWithQueueEmptyNanos, uint64(30*time.Millisecond))
+	synctest.Test(t, func(t *testing.T) {
+		writer, file := openGatedJournal(t, testJournalLimits(), false)
+		time.Sleep(30 * time.Millisecond)
+		first := enqueueJournal(t, writer, 1, []byte("held"), true)
+		awaitJournalSync(t, file, first)
+		time.Sleep(30 * time.Millisecond)
+		file.syncRelease <- nil
+		require.NoError(t, awaitJournalCompletion(t, first).err)
+		// Busy time is added after the batch is handed back: wait for the loop to ask for more.
+		synctest.Wait()
+		stats := writer.stats.snapshot()
+		require.Equal(t, uint64(30*time.Millisecond), stats.BusyNanos)
+		require.Equal(t, uint64(30*time.Millisecond), stats.IdleWithQueueEmptyNanos)
+	})
 }
 
 func TestJournalWriteStatsAddSumsEveryField(t *testing.T) {

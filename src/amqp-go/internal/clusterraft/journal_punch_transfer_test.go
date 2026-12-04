@@ -4,9 +4,9 @@ package clusterraft
 
 import (
 	"hash/crc32"
+	"path/filepath"
 	"slices"
 	"testing"
-	"time"
 
 	"github.com/maxpert/amqp-go/internal/clusterproposal"
 	"github.com/stretchr/testify/require"
@@ -18,8 +18,9 @@ const (
 )
 
 // punchXfer is a transfer env whose leader journals 200 KiB published bodies in
-// 1 MiB extents. A second group on the leader's node drives the node checkpoint
-// past them, so the punch worker may free the bodies that were acked.
+// 1 MiB extents. A second, stateless group on the leader's node drives the
+// node checkpoint past them, so the punch worker may free the bodies that were
+// acked.
 type punchXfer struct {
 	*xferEnv
 	other *Group
@@ -28,8 +29,20 @@ type punchXfer struct {
 func newPunchXfer(t *testing.T) *punchXfer {
 	t.Helper()
 	setPunchVars(t, 64<<10, 64<<10)
+	// punch waits for the pressure episode to end; with no grace it ends as
+	// soon as usage is below the clear line.
+	grace := pressureEpisodeGrace
+	pressureEpisodeGrace = 0
+	t.Cleanup(func() { pressureEpisodeGrace = grace })
 	e := newXferEnv(t, punchXferExtent, punchXferExtent)
-	return &punchXfer{xferEnv: e, other: openPinGroup(t, e.lnode, 99, false)}
+	// The other group keeps no state, so its snapshots stay small however
+	// much it journals.
+	other := openTestJournalGroup(t, e.lnode, Config{
+		ID: 1, GroupID: 99, Dir: filepath.Join(e.lnode.dir, "other"), Peers: []uint64{1},
+		Machine: livenessMachine{}, TickInterval: -1,
+	})
+	require.NoError(t, other.Campaign(t.Context()))
+	return &punchXfer{xferEnv: e, other: other}
 }
 
 func (p *punchXfer) store() *journalSegmentStorage { return p.lnode.pinStore() }
@@ -60,9 +73,10 @@ func (p *punchXfer) punchedBytes() uint64 {
 	return p.store().retentionStats(&p.store().punch).PunchedBytes
 }
 
-// punch moves the node checkpoint past the leader's journaled bodies and waits
-// for the punch worker to finish a full pass. The worker also runs on its own
-// whenever bytes die, so callers compare punchedBytes across the whole step.
+// punch moves the node checkpoint past the leader's journaled bodies and runs
+// a full punch pass on the journal at rest. Until the first call stops it, the
+// punch worker also runs on its own whenever bytes die, so callers compare
+// punchedBytes across the whole step.
 func (p *punchXfer) punch(checkpointLeader bool) {
 	p.t.Helper()
 	store := p.store()
@@ -90,20 +104,11 @@ func (p *punchXfer) punch(checkpointLeader bool) {
 			break
 		}
 	}
-	store.quota.mu.Lock()
-	store.quota.limit = store.quota.used * 3
-	store.quota.mu.Unlock()
-	store.requestFullPunch()
-	// The planner clears the full-pass request and fences its ranges under one
-	// lock hold, and the merge unfences them under another, so both clear means
-	// the pass is over (or had nothing to do).
-	require.Eventually(p.t, func() bool {
-		store.mu.RLock()
-		defer store.mu.RUnlock()
-		return !store.punchFull.Load() && len(store.punching) == 0
-	}, 5*time.Second, 2*time.Millisecond, "the punch worker never finished a full pass: %+v", store.retentionStats(&store.punch))
+	// A pass that looks finished still releases its bytes after it leaves the
+	// store lock, and a writer installs an index build only when it wakes, so
+	// the quota is compared on a journal at rest after a pass run here.
+	settleJournal(p.t, p.lnode)
 	require.Zero(p.t, store.retentionStats(&store.punch).PunchFailures)
-	requireQuotaMatchesCharges(p.t, store)
 }
 
 // requireHoles checks that the middle of at least one dead body reads as a

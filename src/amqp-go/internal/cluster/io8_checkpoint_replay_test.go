@@ -3,6 +3,7 @@ package cluster
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -54,7 +55,14 @@ func io8DictBatches(t *testing.T, s *queueSession, node *Node, first, batches, c
 // delivered once, in order, as the shared header followed by its body.
 func requireEnvelopes(t *testing.T, s *queueSession, node *Node, prefix []byte, first, count int) {
 	t.Helper()
-	for i, got := range s.consume(node, count) {
+	requireEnvelopeBodies(t, s.consume(node, count), prefix, first)
+}
+
+// requireEnvelopeBodies requires that bodies are messages first, first+1, ...
+// each with its full envelope.
+func requireEnvelopeBodies(t *testing.T, bodies [][]byte, prefix []byte, first int) {
+	t.Helper()
+	for i, got := range bodies {
 		want := append(bytes.Clone(prefix), io8DictBody(first+i)...)
 		require.Equal(t, want, got, "message %d must be delivered once with its full envelope", first+i)
 	}
@@ -75,6 +83,9 @@ func snapshotFiles(t *testing.T, dir string) map[string]bool {
 	found := map[string]bool{}
 	for _, path := range paths {
 		raw, err := os.ReadFile(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue // a live node removed a superseded snapshot after the glob listed it
+		}
 		require.NoError(t, err)
 		if bytes.HasPrefix(raw, []byte("SQSNAP")) {
 			found[path] = true
@@ -113,5 +124,8 @@ func TestIO8CheckpointReplayWithDictionary(t *testing.T) {
 	c.stop(0)
 	node = c.start(0)
 	require.Eventually(t, func() bool { return node.Ready() == nil && node.group(1) != nil }, 40*time.Second, 50*time.Millisecond)
-	requireEnvelopes(t, s, node, prefix, acked, total-acked)
+	// The reopened node delivers one message by a single claim, then the
+	// rest by batch claims: both reply encodings rebuild the envelopes.
+	requireEnvelopes(t, s, node, prefix, acked, 1)
+	requireEnvelopeBodies(t, s.consumeBatched(node, total-acked-1), prefix, acked+1)
 }

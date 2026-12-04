@@ -92,6 +92,29 @@ func (f *applyAheadFile) passOne(t *testing.T) {
 	}, 5*time.Second, time.Millisecond, "the node never reached its next journal sync")
 }
 
+// heldFrameAppends reports whether the frame the held sync covers, the last
+// one in the journal, appends entries. The caller holds f.mu with a sync held,
+// so the writer adds nothing to the file meanwhile.
+func (f *applyAheadFile) heldFrameAppends(t *testing.T) bool {
+	t.Helper()
+	info, err := f.Stat()
+	require.NoError(t, err)
+	appends := false
+	_, err = scanJournal(f.File, info.Size(), -1, 1, func(batch []journalRecord) error {
+		appends = false
+		for _, record := range batch {
+			delta, err := decodeJournalGroupOp(record)
+			if err != nil {
+				return err
+			}
+			appends = appends || len(delta.entries) != 0
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	return appends
+}
+
 func (f *applyAheadFile) waitBlocked(t *testing.T) {
 	t.Helper()
 	require.Eventually(t, func() bool {

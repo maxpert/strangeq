@@ -206,18 +206,7 @@ func TestClusterConnectionRefusesUnsupportedVHost(t *testing.T) {
 	cfg.Storage.Path = t.TempDir()
 	server, err := NewServerBuilder().WithConfig(cfg).WithUnifiedBroker(NewClusterBroker(&localClusterMachine{})).Build()
 	require.NoError(t, err)
-	done := make(chan error, 1)
-	go func() { done <- server.Start() }()
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = server.Shutdown(ctx)
-		<-done
-	})
-	require.Eventually(t, server.IsListening, time.Second, 10*time.Millisecond)
-	server.Mutex.RLock()
-	endpoint := "amqp://guest:guest@" + server.Listener.Addr().String()
-	server.Mutex.RUnlock()
+	endpoint := "amqp://guest:guest@" + serveWire(t, server)
 	connection, err := amqp.Dial(endpoint + "/tenant")
 	if connection != nil {
 		_ = connection.Close()

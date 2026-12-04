@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
@@ -160,55 +161,60 @@ func TestQueuedAcksPiggybackOnClaim(t *testing.T) {
 // after it parked, commits at once and with no timer.
 func TestQueuedAckIdleNoTimer(t *testing.T) {
 	t.Run("parked", func(t *testing.T) {
-		rt := &settleRuntime{applies: true}
-		w := newSettleWaiter(rt)
-		h := newFrameHarness(t, w, 10)
-		h.declare("jobs", nil)
-		h.publish("jobs", "only")
-		h.start()
-		h.consume("jobs", "reader")
-		tags := h.deliveries(1)
-		var wait context.Context
-		select {
-		case wait = <-w.entered:
-		case <-time.After(2 * time.Second):
-			t.Fatal("dispatcher did not park in the readiness wait")
-		}
-		start := time.Now()
-		h.push(encodeAckFrame(t, h.ch.ID, tags[0], false))
-		select {
-		case <-wait.Done():
-		case <-time.After(time.Second):
-			t.Fatal("the push did not cancel the parked wait")
-		}
-		require.Eventually(t, func() bool { return rt.count(clusterqueue.AckAndClaim) == 1 }, time.Second, 50*time.Microsecond)
-		require.Less(t, time.Since(start), 5*time.Millisecond, "cancel and commit on a zero-latency fake")
+		synctest.Test(t, func(t *testing.T) {
+			rt := &settleRuntime{applies: true}
+			w := newSettleWaiter(rt)
+			h := newFrameHarness(t, w, 10)
+			h.declare("jobs", nil)
+			h.publish("jobs", "only")
+			h.start()
+			h.consume("jobs", "reader")
+			tags := h.deliveries(1)
+			var wait context.Context
+			select {
+			case wait = <-w.entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("dispatcher did not park in the readiness wait")
+			}
+			start := time.Now()
+			h.push(encodeAckFrame(t, h.ch.ID, tags[0], false))
+			select {
+			case <-wait.Done():
+			case <-time.After(time.Second):
+				t.Fatal("the push did not cancel the parked wait")
+			}
+			synctest.Wait()
+			require.Equal(t, 1, rt.count(clusterqueue.AckAndClaim))
+			require.Zero(t, time.Since(start), "cancel and commit on a zero-latency fake, with no timer")
+		})
 	})
 	t.Run("claim_in_flight", func(t *testing.T) {
-		rt := &settleRuntime{applies: true}
-		w := newSettleWaiter(rt)
-		hold, entered := newHoldGate(), make(chan struct{})
-		t.Cleanup(hold.release)
-		var claims atomic.Int32
-		rt.gate = func(c clusterqueue.QueueCommand) {
-			if c.Kind == clusterqueue.ClaimBatch && claims.Add(1) == 2 {
-				close(entered)
-				hold.wait()
+		synctest.Test(t, func(t *testing.T) {
+			rt := &settleRuntime{applies: true}
+			w := newSettleWaiter(rt)
+			hold, entered := newHoldGate(), make(chan struct{})
+			t.Cleanup(hold.release)
+			var claims atomic.Int32
+			rt.gate = func(c clusterqueue.QueueCommand) {
+				if c.Kind == clusterqueue.ClaimBatch && claims.Add(1) == 2 {
+					close(entered)
+					hold.wait()
+				}
 			}
-		}
-		h := newFrameHarness(t, w, 10)
-		h.declare("jobs", nil)
-		h.publish("jobs", "only")
-		h.start()
-		h.consume("jobs", "reader")
-		tags := h.deliveries(1)
-		<-entered
-		h.push(encodeAckFrame(t, h.ch.ID, tags[0], false))
-		h.qos(10)
-		h.expectQosOK(time.Second)
-		hold.release()
-		require.Eventually(t, func() bool { return rt.count(clusterqueue.AckAndClaim) == 1 }, time.Second, time.Millisecond,
-			"the ack queued during the claim is committed instead of parking behind an idle queue")
+			h := newFrameHarness(t, w, 10)
+			h.declare("jobs", nil)
+			h.publish("jobs", "only")
+			h.start()
+			h.consume("jobs", "reader")
+			tags := h.deliveries(1)
+			<-entered
+			h.push(encodeAckFrame(t, h.ch.ID, tags[0], false))
+			h.qos(10)
+			h.expectQosOK(time.Second)
+			hold.release()
+			require.Eventually(t, func() bool { return rt.count(clusterqueue.AckAndClaim) == 1 }, time.Second, time.Millisecond,
+				"the ack queued during the claim is committed instead of parking behind an idle queue")
+		})
 	})
 }
 
@@ -233,28 +239,30 @@ func TestUnknownTagStays406InOrder(t *testing.T) {
 		}, "unknown delivery tag 77", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rt := &settleRuntime{applies: true}
-			h := newFrameHarness(t, rt, 10)
-			h.declare("jobs", nil)
-			h.publish("jobs", "m0", "m1", "m2")
-			h.startManualConsumer("jobs", 3)
-			frames := tc.frames(t, h)
-			for _, f := range frames {
-				h.push(f)
-			}
-			h.qos(1)
-			method := uint16(protocol.BasicAck)
-			if tc.name == "reject_then_unknown_nack" {
-				method = protocol.BasicNack
-			}
-			h.expectChannelClose(406, "PRECONDITION_FAILED - "+tc.tag, 60, method)
-			h.expectQuiet(100*time.Millisecond, "the later frame on the failed channel is not processed")
-			// The earlier settlement committed before the channel's release.
-			require.Eventually(t, func() bool {
-				ready, unacked := h.counts("jobs")
-				return unacked == 0 && ready == 2
-			}, 2*time.Second, time.Millisecond, "the valid settlement before the bad tag is committed, not redelivered")
-			require.Zero(t, h.b.QueuedSettlementsDropped())
+			synctest.Test(t, func(t *testing.T) {
+				rt := &settleRuntime{applies: true}
+				h := newFrameHarness(t, rt, 10)
+				h.declare("jobs", nil)
+				h.publish("jobs", "m0", "m1", "m2")
+				h.startManualConsumer("jobs", 3)
+				frames := tc.frames(t, h)
+				for _, f := range frames {
+					h.push(f)
+				}
+				h.qos(1)
+				method := uint16(protocol.BasicAck)
+				if tc.name == "reject_then_unknown_nack" {
+					method = protocol.BasicNack
+				}
+				h.expectChannelClose(406, "PRECONDITION_FAILED - "+tc.tag, 60, method)
+				h.expectQuiet(100*time.Millisecond, "the later frame on the failed channel is not processed")
+				// The earlier settlement committed before the channel's release.
+				require.Eventually(t, func() bool {
+					ready, unacked := h.counts("jobs")
+					return unacked == 0 && ready == 2
+				}, 2*time.Second, time.Millisecond, "the valid settlement before the bad tag is committed, not redelivered")
+				require.Zero(t, h.b.QueuedSettlementsDropped())
+			})
 		})
 	}
 }
@@ -279,34 +287,38 @@ func TestKnownTagMissingDeliveryKeepsTodayError(t *testing.T) {
 // waits for the queued acks, and only then releases (or, for a cancel, stops)
 // the session.
 func TestChannelCloseCommitsQueuedAcksBeforeCloseOk(t *testing.T) {
-	h, rt, hold := newHeldCommitHarness(t)
-	h.push(encodeAckFrame(t, h.ch.ID, h.tags[0], false))
-	h.closeChannel()
-	h.expectQuiet(150*time.Millisecond, "close-ok waits for the held commit")
-	require.Zero(t, rt.count(clusterqueue.ReleaseQueueSession), "the release waits for the held commit")
-	hold.release()
-	h.expectMethod(20, 41)
-	requireAckedThenReleased(t, h, rt)
+	synctest.Test(t, func(t *testing.T) {
+		h, rt, hold := newHeldCommitHarness(t)
+		h.push(encodeAckFrame(t, h.ch.ID, h.tags[0], false))
+		h.closeChannel()
+		h.expectQuiet(150*time.Millisecond, "close-ok waits for the held commit")
+		require.Zero(t, rt.count(clusterqueue.ReleaseQueueSession), "the release waits for the held commit")
+		hold.release()
+		h.expectMethod(20, 41)
+		requireAckedThenReleased(t, h, rt)
+	})
 }
 
 func TestBasicCancelCommitsQueuedAcks(t *testing.T) {
-	h, rt, hold := newHeldCommitHarness(t)
-	h.push(encodeAckFrame(t, h.ch.ID, h.tags[0], false))
-	h.cancelConsumer("manual")
-	h.expectQuiet(150*time.Millisecond, "cancel-ok waits for the held commit")
-	require.Zero(t, rt.count(clusterqueue.StopConsuming, clusterqueue.ReleaseQueueSession))
-	hold.release()
-	h.expectMethod(60, protocol.BasicCancelOK)
-	kinds := rt.kinds()
-	ack, stop := slices.IndexFunc(kinds, isSettleKind), slices.Index(kinds, clusterqueue.StopConsuming)
-	require.GreaterOrEqual(t, ack, 0)
-	require.Greater(t, stop, ack, "the acked message commits before the stop: %v", kinds)
-	ready, unacked := h.counts("jobs")
-	require.Zero(t, ready, "the cancel requeues nothing the channel holds")
-	require.EqualValues(t, 1, unacked)
-	h.closeChannel()
-	h.expectMethod(20, 41)
-	requireAckedThenReleased(t, h, rt)
+	synctest.Test(t, func(t *testing.T) {
+		h, rt, hold := newHeldCommitHarness(t)
+		h.push(encodeAckFrame(t, h.ch.ID, h.tags[0], false))
+		h.cancelConsumer("manual")
+		h.expectQuiet(150*time.Millisecond, "cancel-ok waits for the held commit")
+		require.Zero(t, rt.count(clusterqueue.StopConsuming, clusterqueue.ReleaseQueueSession))
+		hold.release()
+		h.expectMethod(60, protocol.BasicCancelOK)
+		kinds := rt.kinds()
+		ack, stop := slices.IndexFunc(kinds, isSettleKind), slices.Index(kinds, clusterqueue.StopConsuming)
+		require.GreaterOrEqual(t, ack, 0)
+		require.Greater(t, stop, ack, "the acked message commits before the stop: %v", kinds)
+		ready, unacked := h.counts("jobs")
+		require.Zero(t, ready, "the cancel requeues nothing the channel holds")
+		require.EqualValues(t, 1, unacked)
+		h.closeChannel()
+		h.expectMethod(20, 41)
+		requireAckedThenReleased(t, h, rt)
+	})
 }
 
 func TestConnectionCloseCommitsQueuedAcks(t *testing.T) {
@@ -374,6 +386,7 @@ func requireAckedThenReleased(t *testing.T, h *frameHarness, rt *settleRuntime) 
 	ready, unacked := h.counts("jobs")
 	require.EqualValues(t, 1, ready, "only the unacked message returns")
 	require.Zero(t, unacked)
+	t.Cleanup(func() { h.b.RequeueGetDeliveries("verifier") }) // ends the get session's renewals
 	message, _, _, err := h.b.GetMessageForGetOwned("jobs", true, "verifier")
 	require.NoError(t, err)
 	require.Equal(t, "m1", string(message.Body))
@@ -418,39 +431,43 @@ func TestQueuedSettleFailureEndsConsumerNotConnection(t *testing.T) {
 	}
 
 	t.Run("failed_run", func(t *testing.T) {
-		h, tags := setup(t)
-		h.expectMethod(60, protocol.BasicCancel)
-		h.expectQuiet(50*time.Millisecond, "no channel or connection close follows the cancel")
-		require.EqualValues(t, 2, h.b.QueuedSettlementsDropped())
-		// The fourth delivery's ack arrives after the consumer ended.
-		h.push(encodeAckFrame(t, h.ch.ID, tags[3], false))
-		h.qos(1)
-		h.expectQosOK(time.Second)
-		require.EqualValues(t, 1, h.b.LateSettlesIgnored())
-		require.False(t, h.conn.Closed.Load())
-		_, open := h.conn.Channels.Load(h.ch.ID)
-		require.True(t, open)
-		ready, unacked := h.counts("jobs")
-		require.EqualValues(t, 3, ready, "the unsettled messages are redelivered")
-		require.Zero(t, unacked)
+		synctest.Test(t, func(t *testing.T) {
+			h, tags := setup(t)
+			h.expectMethod(60, protocol.BasicCancel)
+			h.expectQuiet(50*time.Millisecond, "no channel or connection close follows the cancel")
+			require.EqualValues(t, 2, h.b.QueuedSettlementsDropped())
+			// The fourth delivery's ack arrives after the consumer ended.
+			h.push(encodeAckFrame(t, h.ch.ID, tags[3], false))
+			h.qos(1)
+			h.expectQosOK(time.Second)
+			require.EqualValues(t, 1, h.b.LateSettlesIgnored())
+			require.False(t, h.conn.Closed.Load())
+			_, open := h.conn.Channels.Load(h.ch.ID)
+			require.True(t, open)
+			ready, unacked := h.counts("jobs")
+			require.EqualValues(t, 3, ready, "the unsettled messages are redelivered")
+			require.Zero(t, unacked)
+		})
 	})
 
 	t.Run("server_cancel_by_queue_delete", func(t *testing.T) {
-		rt := &settleRuntime{}
-		h := newFrameHarness(t, rt.noCapabilities(), 10)
-		h.declare("jobs", nil)
-		h.publish("jobs", "m0", "m1")
-		h.start()
-		h.consume("jobs", "reader")
-		tags := h.deliveries(2)
-		_, err := h.b.DeleteQueue("jobs", false, false)
-		require.NoError(t, err)
-		h.expectMethod(60, protocol.BasicCancel)
-		h.push(encodeAckFrame(t, h.ch.ID, tags[0], false))
-		h.qos(1)
-		h.expectQosOK(time.Second)
-		require.EqualValues(t, 1, h.b.LateSettlesIgnored())
-		require.False(t, h.conn.Closed.Load())
+		synctest.Test(t, func(t *testing.T) {
+			rt := &settleRuntime{}
+			h := newFrameHarness(t, rt.noCapabilities(), 10)
+			h.declare("jobs", nil)
+			h.publish("jobs", "m0", "m1")
+			h.start()
+			h.consume("jobs", "reader")
+			tags := h.deliveries(2)
+			_, err := h.b.DeleteQueue("jobs", false, false)
+			require.NoError(t, err)
+			h.expectMethod(60, protocol.BasicCancel)
+			h.push(encodeAckFrame(t, h.ch.ID, tags[0], false))
+			h.qos(1)
+			h.expectQosOK(time.Second)
+			require.EqualValues(t, 1, h.b.LateSettlesIgnored())
+			require.False(t, h.conn.Closed.Load())
+		})
 	})
 }
 
@@ -585,18 +602,8 @@ func startSettleServer(t *testing.T, b *ClusterBroker) string {
 	cfg.Storage.Path = t.TempDir()
 	srv, err := NewServerBuilder().WithConfig(cfg).WithUnifiedBroker(b).Build()
 	require.NoError(t, err)
-	started := make(chan error, 1)
-	go func() { started <- srv.Start() }()
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(ctx)
-		<-started
-	})
-	require.Eventually(t, srv.IsListening, time.Second, 10*time.Millisecond)
-	srv.Mutex.RLock()
-	defer srv.Mutex.RUnlock()
-	return "amqp://guest:guest@" + srv.Listener.Addr().String() + "/"
+	addr := serveWire(t, srv)
+	return "amqp://guest:guest@" + addr + "/"
 }
 
 func publishN(t *testing.T, b *ClusterBroker, queue string, n int) {
@@ -915,65 +922,76 @@ func TestQueuedAcksWithFrameRefillModeLeakNoCredit(t *testing.T) {
 }
 
 // With nothing to commit and the handoff full, the dispatcher retries on its
-// 1 ms timer, not in a spin.
+// 1 ms timer, not in a spin. In the bubble the 50 ms is exact: a dispatcher on
+// its timer makes one offer per millisecond of it, and a spinning one never
+// lets the bubble's clock move at all, which the real-time watchdog reports.
 func TestFullHandoffWithEmptyQueueDoesNotSpin(t *testing.T) {
-	b := NewClusterBroker(&localClusterMachine{})
-	_, err := b.DeclareQueue("jobs", true, false, false, nil)
-	require.NoError(t, err)
-	publishN(t, b, "jobs", 5)
-	consumer := &protocol.Consumer{ID: "c", PrefetchCount: 100, Messages: make(chan *protocol.Delivery, 2), Cancel: make(chan struct{}, 1)}
-	require.NoError(t, b.RegisterConsumer("jobs", consumer.ID, consumer))
-	t.Cleanup(func() { _ = b.UnregisterConsumer(consumer.ID) })
-	b.mu.Lock()
-	s := b.consumers[consumer.ID].session
-	b.mu.Unlock()
-	require.Eventually(t, func() bool { return len(consumer.Messages) == 2 }, 2*time.Second, time.Millisecond)
-	time.Sleep(10 * time.Millisecond)
-	before := s.flushes.Load()
-	time.Sleep(50 * time.Millisecond)
-	require.LessOrEqual(t, s.flushes.Load()-before, uint64(60), "offer attempts in 50 ms")
+	watchdog := time.AfterFunc(10*time.Second, func() {
+		panic("TestFullHandoffWithEmptyQueueDoesNotSpin: the dispatcher never parked on its retry timer")
+	})
+	defer watchdog.Stop()
+	synctest.Test(t, func(t *testing.T) {
+		b := NewClusterBroker(&localClusterMachine{})
+		_, err := b.DeclareQueue("jobs", true, false, false, nil)
+		require.NoError(t, err)
+		publishN(t, b, "jobs", 5)
+		consumer := &protocol.Consumer{ID: "c", PrefetchCount: 100, Messages: make(chan *protocol.Delivery, 2), Cancel: make(chan struct{}, 1)}
+		require.NoError(t, b.RegisterConsumer("jobs", consumer.ID, consumer))
+		t.Cleanup(func() { _ = b.UnregisterConsumer(consumer.ID) })
+		b.mu.Lock()
+		s := b.consumers[consumer.ID].session
+		b.mu.Unlock()
+		synctest.Wait()
+		require.Len(t, consumer.Messages, 2, "the handoff is full")
+		before := s.flushes.Load()
+		time.Sleep(50 * time.Millisecond)
+		synctest.Wait()
+		require.EqualValues(t, 50, s.flushes.Load()-before, "one offer per 1 ms retry in 50 ms")
+	})
 }
 
 // Borrowed-body resolution retries through an outage, and queued settlements
 // still commit within one backoff step.
 func TestQueuedAcksCommitDuringBorrowedOutage(t *testing.T) {
-	r := newBorrowRig(t, 8, 1<<10, packRaw, false)
-	r.publish(r.envs[:5]...)
-	c := r.consumer(10, false)
-	wire := protocol.NewChannel(1, nil)
-	var wireTags []uint64
-	for i := range 5 {
-		message := nextDelivery(t, c, 3*time.Second)
-		require.NotNil(t, message, "delivery %d", i)
-		w := wire.NextWireTag()
-		wire.TrackDelivery(w, message.DeliveryTag, c.ID, false)
-		wireTags = append(wireTags, w)
-	}
-	r.db.mu.Lock()
-	session := r.db.consumers[c.ID].session
-	r.db.mu.Unlock()
-	require.EqualValues(t, 5, session.holds.Load())
+	synctest.Test(t, func(t *testing.T) {
+		r := newBorrowRig(t, 8, 1<<10, packRaw, false)
+		r.publish(r.envs[:5]...)
+		c := r.consumer(10, false)
+		wire := protocol.NewChannel(1, nil)
+		var wireTags []uint64
+		for i := range 5 {
+			message := nextDelivery(t, c, 3*time.Second)
+			require.NotNil(t, message, "delivery %d", i)
+			w := wire.NextWireTag()
+			wire.TrackDelivery(w, message.DeliveryTag, c.ID, false)
+			wireTags = append(wireTags, w)
+		}
+		r.db.mu.Lock()
+		session := r.db.consumers[c.ID].session
+		r.db.mu.Unlock()
+		require.EqualValues(t, 5, session.holds.Load())
 
-	r.df.setFail(func(int) error { return errors.New("no leader") })
-	r.publish(r.envs[5:]...)
-	require.Eventually(t, func() bool { return session.holds.Load() == 8 }, 2*time.Second, 5*time.Millisecond)
-	time.Sleep(1700 * time.Millisecond) // the backoff has reached its 1 s step
+		r.df.setFail(func(int) error { return errors.New("no leader") })
+		r.publish(r.envs[5:]...)
+		require.Eventually(t, func() bool { return session.holds.Load() == 8 }, 2*time.Second, 5*time.Millisecond)
+		time.Sleep(1700 * time.Millisecond) // the backoff has reached its 1 s step
 
-	for _, w := range wireTags {
-		ref, ok := wire.ResolveWireTag(w)
-		require.True(t, ok)
-		outcome, count := r.db.queueSettle(wire, []uint64{w}, ref, clusterqueue.AckMessage, false, []int64{0})
-		require.Equal(t, settleQueued, outcome)
-		require.Equal(t, 1, count)
-	}
-	start := time.Now()
-	require.Eventually(t, func() bool { return session.holds.Load() == 3 }, 1100*time.Millisecond, 10*time.Millisecond,
-		"the five acks commit during the outage")
-	require.Less(t, time.Since(start), 1100*time.Millisecond)
-	r.df.setFail(nil)
-	for i := range 3 {
-		require.NotNil(t, nextDelivery(t, c, 3*time.Second), "borrowed delivery %d after recovery", i)
-	}
+		for _, w := range wireTags {
+			ref, ok := wire.ResolveWireTag(w)
+			require.True(t, ok)
+			outcome, count := r.db.queueSettle(wire, []uint64{w}, ref, clusterqueue.AckMessage, false, []int64{0})
+			require.Equal(t, settleQueued, outcome)
+			require.Equal(t, 1, count)
+		}
+		start := time.Now()
+		require.Eventually(t, func() bool { return session.holds.Load() == 3 }, 1100*time.Millisecond, 10*time.Millisecond,
+			"the five acks commit during the outage")
+		require.Less(t, time.Since(start), 1100*time.Millisecond)
+		r.df.setFail(nil)
+		for i := range 3 {
+			require.NotNil(t, nextDelivery(t, c, 3*time.Second), "borrowed delivery %d after recovery", i)
+		}
+	})
 }
 
 // TestAckedMessagesSurviveConnectionEnd checks that the acks a client sent before its connection

@@ -9,7 +9,6 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"fmt"
-	"log"
 	"math/big"
 	"net"
 	"os"
@@ -520,7 +519,7 @@ func TestCreateTLSListener_MutualTLSWithClientCert(t *testing.T) {
 
 // --- Server.Start() with TLS integration test ---
 
-// TestServerStart_WithTLS exercises the full Start() path with TLS enabled,
+// TestServerStart_WithTLS exercises Start's path (createListener, then Serve) with TLS enabled,
 // verifying createListener() routes to TLS (not plain TCP).
 func TestServerStart_WithTLS(t *testing.T) {
 	certs := generateTestTLSCerts(t)
@@ -537,30 +536,13 @@ func TestServerStart_WithTLS(t *testing.T) {
 		t.Fatalf("Build failed: %v", err)
 	}
 
-	go func() {
-		if err := srv.Start(); err != nil {
-			log.Printf("Server stopped: %v", err)
-		}
-	}()
-	defer func() {
-		srv.Stop()
-	}()
-
-	// Poll until listener is ready
-	var addr string
-	for i := 0; i < 50; i++ {
-		srv.Mutex.RLock()
-		ln := srv.Listener
-		srv.Mutex.RUnlock()
-		if ln != nil {
-			addr = ln.Addr().String()
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
+	// Start is createListener plus Serve; serving on the listener Start
+	// would have made gives its address without waiting for readiness.
+	ln, err := srv.createListener()
+	if err != nil {
+		t.Fatalf("createListener failed: %v", err)
 	}
-	if addr == "" {
-		t.Fatal("server listener not ready after 1s")
-	}
+	addr := serveOn(t, srv, ln)
 
 	// Connect with TLS client, if Start() used plain TCP, this would fail
 	caPool := loadCAPool(t, certs.CAFile)
@@ -597,7 +579,7 @@ func TestServerStart_WithTLS(t *testing.T) {
 	}
 }
 
-// TestServerStart_PlainTCPWhenTLSDisabled exercises the full Start() path
+// TestServerStart_PlainTCPWhenTLSDisabled exercises Start's path (createListener, then Serve)
 // with TLS disabled, verifying createListener() routes to plain TCP.
 func TestServerStart_PlainTCPWhenTLSDisabled(t *testing.T) {
 	cfg := testConfig()
@@ -610,30 +592,13 @@ func TestServerStart_PlainTCPWhenTLSDisabled(t *testing.T) {
 		t.Fatalf("Build failed: %v", err)
 	}
 
-	go func() {
-		if err := srv.Start(); err != nil {
-			log.Printf("Server stopped: %v", err)
-		}
-	}()
-	defer func() {
-		srv.Stop()
-	}()
-
-	// Poll until listener is ready
-	var addr string
-	for i := 0; i < 50; i++ {
-		srv.Mutex.RLock()
-		ln := srv.Listener
-		srv.Mutex.RUnlock()
-		if ln != nil {
-			addr = ln.Addr().String()
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
+	// Start is createListener plus Serve; serving on the listener Start
+	// would have made gives its address without waiting for readiness.
+	ln, err := srv.createListener()
+	if err != nil {
+		t.Fatalf("createListener failed: %v", err)
 	}
-	if addr == "" {
-		t.Fatal("server listener not ready after 1s")
-	}
+	addr := serveOn(t, srv, ln)
 
 	// Plain TCP connection should work
 	conn, err := net.Dial("tcp", addr)

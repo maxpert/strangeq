@@ -62,7 +62,7 @@ func retentionStatsFixture() *journalSegmentStorage {
 // leased bytes include the gap between them (mems3 ruling (a)).
 func TestJournalRetentionStatsLeasedBytesIncludeAMergedGap(t *testing.T) {
 	s := retentionStatsFixture()
-	holdSpansForTest(t, s, 0, journalRetirementRange{group: 1, start: 300, end: 350}, 1)
+	holdSpansForTest(t, s, 0, journalRetirementRange{group: 1, start: 300, end: 350})
 	require.Equal(t, uint64(250+50), s.retentionStats(nil).LeasedBytes, "[100,350) for group 1 and [400,450) for group 4")
 }
 
@@ -197,7 +197,7 @@ func TestJournalRetentionStatsReusesScratchPerScrape(t *testing.T) {
 	s.end += spans * stride
 	s.manifest.checkpoint.end += spans * stride
 	for i := range int64(spans) {
-		holdSpansForTest(t, s, 0, journalRetirementRange{group: 9, start: i * stride, end: i*stride + 10}, 1)
+		holdSpansForTest(t, s, 0, journalRetirementRange{group: 9, start: i * stride, end: i*stride + 10})
 	}
 	want := s.retentionStats(nil)
 	require.Equal(t, uint64(spans*10), want.LeasedBytes)
@@ -217,7 +217,7 @@ func TestJournalRetentionStatsScratchShrinksAfterDrain(t *testing.T) {
 	base := s.retainedByExtent
 	s.retainedByExtent = nil
 	for i := range int64(10_000) {
-		holdSpansForTest(t, s, 0, journalRetirementRange{group: 9, start: i * (journalHeldGap + 20), end: i*(journalHeldGap+20) + 10}, 1)
+		holdSpansForTest(t, s, 0, journalRetirementRange{group: 9, start: i * (journalHeldGap + 20), end: i*(journalHeldGap+20) + 10})
 	}
 	s.retentionStats(nil)
 	require.GreaterOrEqual(t, cap(s.retentionScratch.leased), 10_000)

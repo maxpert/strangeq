@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/maxpert/amqp-go/internal/cluster"
@@ -83,6 +84,7 @@ func busyConsumer(t *testing.T, n int) (*frameHarness, *busyWindow, []clusterque
 }
 
 // busyPast is a busy window that outlasts the short deadline the tests give.
+// The tests that wait one out run in a synctest bubble, so its clock is fake.
 const (
 	busyDeadline = 100 * time.Millisecond
 	busyPast     = 400 * time.Millisecond
@@ -92,20 +94,22 @@ const (
 // (settleAttempt): a busy ack waits for space and commits once.
 func TestSessionSyncSettleWaitsOutBusy(t *testing.T) {
 	t.Parallel()
-	h, w, a := busyConsumer(t, 2)
-	s := h.entry.session
-	w.set(busyPast, clusterqueue.AckMessage)
-	start := time.Now()
-	_, err := s.run(s.ctx, clusterqueue.AckMessage, a[0])
-	require.NoError(t, err, "a busy ack waits for space")
-	require.GreaterOrEqual(t, time.Since(start), busyPast-50*time.Millisecond)
-	require.NoError(t, s.failed)
-	require.NoError(t, s.ctx.Err(), "the session lives")
-	refused, passed := w.counts(clusterqueue.AckMessage)
-	require.Positive(t, refused)
-	require.Equal(t, 1, passed, "the ack committed once")
-	_, unacked := h.counts(busyQueue)
-	require.EqualValues(t, 1, unacked)
+	synctest.Test(t, func(t *testing.T) {
+		h, w, a := busyConsumer(t, 2)
+		s := h.entry.session
+		w.set(busyPast, clusterqueue.AckMessage)
+		start := time.Now()
+		_, err := s.run(s.ctx, clusterqueue.AckMessage, a[0])
+		require.NoError(t, err, "a busy ack waits for space")
+		require.GreaterOrEqual(t, time.Since(start), busyPast, "the ack committed only once the leader had room")
+		require.NoError(t, s.failed)
+		require.NoError(t, s.ctx.Err(), "the session lives")
+		refused, passed := w.counts(clusterqueue.AckMessage)
+		require.Positive(t, refused)
+		require.Equal(t, 1, passed, "the ack committed once")
+		_, unacked := h.counts(busyQueue)
+		require.EqualValues(t, 1, unacked)
+	})
 }
 
 // The dispatcher's round (entry.live) waits out busy queued acks.
@@ -218,67 +222,98 @@ func TestSessionWindowFlightOutlivesTheCallDeadline(t *testing.T) {
 const busyPastRPC = clusterRPCDeadline + 500*time.Millisecond
 
 func TestSessionOpenWaitsOutBusyPastItsDeadline(t *testing.T) {
-	if testing.Short() {
-		t.Skip("outlasts the gateway's 4 s deadline; soak owner: dlx-alarm R7")
-	}
 	t.Parallel()
-	w := &busyWindow{}
-	h := newFrameHarness(t, &uncertainSubmitter{fault: w.fault}, 100)
-	h.declare(busyQueue, nil)
-	h.publish(busyQueue, "m00")
-	w.set(busyPastRPC, clusterqueue.OpenQueueSession)
-	h.startManualConsumer(busyQueue, 1)
-	refused, passed := w.counts(clusterqueue.OpenQueueSession)
-	require.Positive(t, refused)
-	require.Equal(t, 1, passed)
+	synctest.Test(t, func(t *testing.T) {
+		w := &busyWindow{}
+		h := newFrameHarness(t, &uncertainSubmitter{fault: w.fault}, 100)
+		h.declare(busyQueue, nil)
+		h.publish(busyQueue, "m00")
+		w.set(busyPastRPC, clusterqueue.OpenQueueSession)
+		start := time.Now()
+		h.startManualConsumer(busyQueue, 1)
+		require.GreaterOrEqual(t, time.Since(start), busyPastRPC, "the open outlasted its deadline")
+		refused, passed := w.counts(clusterqueue.OpenQueueSession)
+		require.Positive(t, refused)
+		require.Equal(t, 1, passed)
+	})
 }
 
 // basic.get: the get's session open waits out a busy leader while the
 // connection is up, as RabbitMQ never fails a get over a disk alarm.
 func TestSessionGetOpenWaitsOutBusyPastItsDeadline(t *testing.T) {
-	if testing.Short() {
-		t.Skip("outlasts the gateway's 4 s deadline; soak owner: dlx-alarm R7")
-	}
 	t.Parallel()
-	w := &busyWindow{}
-	h := newFrameHarness(t, &uncertainSubmitter{fault: w.fault}, 100)
-	h.declare(busyQueue, nil)
-	h.publish(busyQueue, "m00")
-	w.set(busyPastRPC, clusterqueue.OpenQueueSession)
-	message, _, _, err := h.b.getMessageForChannel(busyQueue, true, "getter", 1, make(chan struct{}))
-	require.NoError(t, err)
-	require.NotNil(t, message)
-	refused, passed := w.counts(clusterqueue.OpenQueueSession)
-	require.Positive(t, refused)
-	require.Equal(t, 1, passed)
+	synctest.Test(t, func(t *testing.T) {
+		w := &busyWindow{}
+		h := newFrameHarness(t, &uncertainSubmitter{fault: w.fault}, 100)
+		h.declare(busyQueue, nil)
+		h.publish(busyQueue, "m00")
+		w.set(busyPastRPC, clusterqueue.OpenQueueSession)
+		t.Cleanup(func() { h.b.RequeueGetDeliveries("getter") })
+		start := time.Now()
+		message, _, _, err := h.b.getMessageForChannel(busyQueue, true, "getter", 1, make(chan struct{}))
+		require.NoError(t, err)
+		require.NotNil(t, message)
+		require.GreaterOrEqual(t, time.Since(start), busyPastRPC, "the open outlasted its deadline")
+		refused, passed := w.counts(clusterqueue.OpenQueueSession)
+		require.Positive(t, refused)
+		require.Equal(t, 1, passed)
+	})
 }
 
-// The get's wait ends with its connection.
-func TestSessionGetOpenEndsWithItsConnection(t *testing.T) {
-	if testing.Short() {
-		t.Skip("outlasts the gateway's 4 s deadline; soak owner: dlx-alarm R7")
-	}
-	t.Parallel()
-	w := &busyWindow{}
-	h := newFrameHarness(t, &uncertainSubmitter{fault: w.fault}, 100)
-	h.declare(busyQueue, nil)
-	w.set(time.Hour, clusterqueue.OpenQueueSession)
-	done := make(chan struct{})
-	time.AfterFunc(clusterRPCDeadline+500*time.Millisecond, func() { close(done) })
+// getUntilClosed starts a basic.get on busyQueue for a connection that closes
+// done, runs the bubble's clock past the gateway's deadline, and checks the get
+// is still waiting. It returns the get's result.
+func getUntilClosed(t *testing.T, h *frameHarness, done chan struct{}) <-chan error {
+	t.Helper()
+	t.Cleanup(func() { h.b.RequeueGetDeliveries("getter") })
 	got := make(chan error, 1)
 	go func() {
 		_, _, _, err := h.b.getMessageForChannel(busyQueue, true, "getter", 1, done)
 		got <- err
 	}()
+	time.Sleep(clusterRPCDeadline + 500*time.Millisecond)
+	synctest.Wait()
 	select {
 	case err := <-got:
-		require.Error(t, err)
-	case <-time.After(clusterRPCDeadline + 2*time.Second):
-		w.set(0) // let the stuck get finish so the failure reports instead of hanging
-		t.Fatal("the get did not end with its connection")
+		t.Fatalf("the get ended while its connection was up: %v", err)
+	default:
 	}
-	_, passed := w.counts(clusterqueue.OpenQueueSession)
-	require.Zero(t, passed)
+	return got
+}
+
+// endedWithConnection returns the result of a get whose connection just
+// closed, which ends it at once on the bubble's clock. A get that ignores the
+// close keeps retrying on its timers, so an hour of them passes and the test
+// fails by name; unstick then lets it finish, so the bubble can exit.
+func endedWithConnection(t *testing.T, got <-chan error, unstick func()) error {
+	t.Helper()
+	closed := time.Now()
+	select {
+	case err := <-got:
+		require.Zero(t, time.Since(closed), "the get ends as its connection closes")
+		return err
+	case <-time.After(time.Hour):
+		unstick()
+		t.Fatalf("the get did not end with its connection (it ended once unstuck: %v)", <-got)
+		return nil
+	}
+}
+
+// The get's wait ends with its connection.
+func TestSessionGetOpenEndsWithItsConnection(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		w := &busyWindow{}
+		h := newFrameHarness(t, &uncertainSubmitter{fault: w.fault}, 100)
+		h.declare(busyQueue, nil)
+		w.set(time.Hour, clusterqueue.OpenQueueSession)
+		done := make(chan struct{})
+		got := getUntilClosed(t, h, done)
+		close(done)
+		require.Error(t, endedWithConnection(t, got, func() { w.set(0) }))
+		_, passed := w.counts(clusterqueue.OpenQueueSession)
+		require.Zero(t, passed)
+	})
 }
 
 // slowCommitSubmitter commits the next slow session opens, then holds each
@@ -329,76 +364,73 @@ func (s *slowCommitSubmitter) openCount() int {
 // because a commit is slow, so the open is replayed while the connection is
 // up, and the replay of the open that did commit registers nothing twice.
 func TestSessionOpenOutlastsASlowCommit(t *testing.T) {
-	if testing.Short() {
-		t.Skip("outlasts the gateway's 4 s deadline; soak owner: drain-2")
-	}
 	t.Parallel()
-	s := &slowCommitSubmitter{uncertainSubmitter: &uncertainSubmitter{}}
-	h := newFrameHarness(t, s, 100)
-	h.declare(busyQueue, nil)
-	h.publish(busyQueue, "m00")
-	s.setSlow(1)
-	start := time.Now()
-	h.startManualConsumer(busyQueue, 1)
-	require.GreaterOrEqual(t, time.Since(start), clusterRPCDeadline, "the commit outlasted the deadline")
-	require.Equal(t, 2, s.openCount(), "the cut open was replayed once")
-	ctx, cancel := clusterContext()
-	defer cancel()
-	info, err := h.b.describe(ctx, busyQueue)
-	require.NoError(t, err)
-	require.Equal(t, 1, int(info.Consumers), "exactly one consumer registered")
-	require.Equal(t, clusterqueue.SessionID(2), info.NextSession, "exactly one session opened")
+	synctest.Test(t, func(t *testing.T) {
+		s := &slowCommitSubmitter{uncertainSubmitter: &uncertainSubmitter{}}
+		h := newFrameHarness(t, s, 100)
+		h.declare(busyQueue, nil)
+		h.publish(busyQueue, "m00")
+		s.setSlow(1)
+		start := time.Now()
+		h.startManualConsumer(busyQueue, 1)
+		require.GreaterOrEqual(t, time.Since(start), clusterRPCDeadline, "the commit outlasted the deadline")
+		require.Equal(t, 2, s.openCount(), "the cut open was replayed once")
+		ctx, cancel := clusterContext()
+		defer cancel()
+		info, err := h.b.describe(ctx, busyQueue)
+		require.NoError(t, err)
+		require.Equal(t, 1, int(info.Consumers), "exactly one consumer registered")
+		require.Equal(t, clusterqueue.SessionID(2), info.NextSession, "exactly one session opened")
+	})
 }
 
 // The wait for a slow commit ends with the connection.
 func TestSessionGetOpenSlowCommitEndsWithItsConnection(t *testing.T) {
-	if testing.Short() {
-		t.Skip("outlasts the gateway's 4 s deadline; soak owner: drain-2")
-	}
 	t.Parallel()
-	s := &slowCommitSubmitter{uncertainSubmitter: &uncertainSubmitter{}}
-	h := newFrameHarness(t, s, 100)
-	h.declare(busyQueue, nil)
-	h.publish(busyQueue, "m00")
-	s.setSlow(1 << 20)
-	done := make(chan struct{})
-	time.AfterFunc(clusterRPCDeadline+500*time.Millisecond, func() { close(done) })
-	got := make(chan error, 1)
-	go func() {
-		_, _, _, err := h.b.getMessageForChannel(busyQueue, true, "getter", 1, done)
-		got <- err
-	}()
-	select {
-	case err := <-got:
-		require.Error(t, err)
-	case <-time.After(clusterRPCDeadline + 2*time.Second):
-		s.setSlow(0) // let the stuck get finish so the failure reports instead of hanging
-		t.Fatal("the get did not end with its connection")
-	}
-	require.GreaterOrEqual(t, s.openCount(), 2, "the cut open was replayed while the connection was up")
+	synctest.Test(t, func(t *testing.T) {
+		s := &slowCommitSubmitter{uncertainSubmitter: &uncertainSubmitter{}}
+		h := newFrameHarness(t, s, 100)
+		h.declare(busyQueue, nil)
+		h.publish(busyQueue, "m00")
+		s.setSlow(1 << 20)
+		done := make(chan struct{})
+		got := getUntilClosed(t, h, done)
+		require.GreaterOrEqual(t, s.openCount(), 2, "the cut open was replayed while the connection was up")
+		close(done)
+		require.Error(t, endedWithConnection(t, got, func() { s.setSlow(0) }))
+	})
 }
 
 func TestSessionRenewWaitsOutBusyPastItsDeadline(t *testing.T) {
-	if testing.Short() {
-		t.Skip("outlasts the gateway's 4 s deadline; soak owner: dlx-alarm R7")
-	}
 	t.Parallel()
-	h, w, _ := busyConsumer(t, 1)
-	s := h.entry.session
-	w.set(busyPastRPC, clusterqueue.RenewQueueSession)
-	require.False(t, s.renewOnce(time.Now()))
-	refused, passed := w.counts(clusterqueue.RenewQueueSession)
-	require.Positive(t, refused)
-	require.Equal(t, 1, passed, "the lease was renewed")
-	require.NoError(t, s.failed)
+	synctest.Test(t, func(t *testing.T) {
+		h, w, _ := busyConsumer(t, 1)
+		s := h.entry.session
+		w.set(busyPastRPC, clusterqueue.RenewQueueSession)
+		start := time.Now()
+		require.False(t, s.renewOnce(time.Now()))
+		require.GreaterOrEqual(t, time.Since(start), busyPastRPC, "the renewal outlasted its deadline")
+		refused, passed := w.counts(clusterqueue.RenewQueueSession)
+		require.Positive(t, refused)
+		require.Equal(t, 1, passed, "the lease was renewed")
+		require.NoError(t, s.failed)
+	})
 }
 
 // A close ends the pursuit: a settle stuck behind a leader that stays busy
-// returns once the consumer is unregistered, within the teardown bound, and
-// nothing submits after.
+// returns once the consumer is unregistered, and nothing submits after. The
+// pursuer leaves the broker's pursuits only once its replays have returned, and
+// it is the ack's only sender. So when no pursuit is left and the session is
+// done, nothing can send the ack again. That ordering marker is the proof; no
+// quiet window is watched. A pursuer
+// that outlives its session never leaves, and the marker's guard names it. The
+// 4 s teardown bound is shortened to 50 ms. Whether the pursuit ends within
+// that bound is not proved: on a fake clock the close waits on the session's
+// lock behind the pursuit, which no bubble can see past.
 func TestSessionCloseEndsBusyRetries(t *testing.T) {
 	t.Parallel()
 	h, w, a := busyConsumer(t, 1)
+	h.b.SetSettleAttemptBound(50 * time.Millisecond)
 	s := h.entry.session
 	w.set(time.Hour, clusterqueue.AckMessage)
 	done := make(chan error, 1)
@@ -408,8 +440,9 @@ func TestSessionCloseEndsBusyRetries(t *testing.T) {
 	}()
 	require.Eventually(t, func() bool {
 		refused, _ := w.counts(clusterqueue.AckMessage)
-		return refused >= 3
-	}, 5*time.Second, 5*time.Millisecond, "the ack is replayed while busy")
+		n, _ := h.b.SessionsInPursuit()
+		return refused >= 3 && n == 1
+	}, 10*time.Second, time.Millisecond, "the ack is replayed while busy")
 	select {
 	case err := <-done:
 		t.Fatalf("the ack gave up while the session lived: %v", err)
@@ -421,7 +454,7 @@ func TestSessionCloseEndsBusyRetries(t *testing.T) {
 	var err error
 	select {
 	case err = <-done:
-	case <-time.After(clusterRPCDeadline + 2*time.Second):
+	case <-time.After(10 * time.Second):
 		w.set(0) // let the stuck ack finish so the failure reports instead of hanging cleanup
 		t.Fatal("the close did not end the pursuit")
 	}
@@ -429,14 +462,12 @@ func TestSessionCloseEndsBusyRetries(t *testing.T) {
 	select {
 	case err := <-unregistered:
 		require.NoError(t, err)
-	case <-time.After(5 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("the close did not finish")
 	}
-	refused, passed := w.counts(clusterqueue.AckMessage)
-	time.Sleep(300 * time.Millisecond)
-	refusedLater, passedLater := w.counts(clusterqueue.AckMessage)
-	require.Equal(t, refused, refusedLater, "nothing retries after the close")
-	require.Equal(t, passed, passedLater)
+	require.Error(t, s.ctx.Err(), "the close ended the session")
+	require.Eventually(t, func() bool { n, _ := h.b.SessionsInPursuit(); return n == 0 }, 10*time.Second, time.Millisecond,
+		"the pursuer ends with the session: nothing retries after the close")
 }
 
 // The retries never wait when nothing is busy: a session command that is

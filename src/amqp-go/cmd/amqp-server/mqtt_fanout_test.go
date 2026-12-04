@@ -28,19 +28,6 @@ func countPeerPublishes(node *cluster.Node, deliver func(context.Context, []byte
 	return n
 }
 
-// readAcked reads and acknowledges PUBLISH packets until n have arrived, then
-// reports anything more that arrives within a quiet period.
-func readAcked(t *testing.T, c *pushTestClient, n int) (got, extra []*mqtt.PublishPacket) {
-	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for len(got) < n && time.Now().Before(deadline) {
-		page := c.publishes(300 * time.Millisecond)
-		c.ack(page)
-		got = append(got, page...)
-	}
-	return got, c.publishes(500 * time.Millisecond)
-}
-
 // A persistent QoS 1 session connected to another node gets every message
 // once, from the origin's enqueue into its session queue, and no node is sent
 // the publish: nothing on any other node needs a live delivery
@@ -61,9 +48,9 @@ func TestMQTTPersistentDeliveryAcrossNodesHasOneProducerAndNoForward(t *testing.
 	waitMQTTSubscription(t, nodes, "fanout-subscriber")
 	want := publishPushMessages(t, gateways[0], "fanout/a", 20)
 
-	got, extra := readAcked(t, sub, len(want))
+	got := sub.readAcked(len(want))
 	require.Equal(t, want, payloads(got), "every message, in order")
-	require.Empty(t, payloads(extra), "exactly once")
+	sub.expectNothingBefore(gateways[0], "fanout/a", "exactly once")
 	for _, p := range got {
 		require.False(t, p.Dup, "first delivery of %s", p.Payload)
 	}
@@ -104,9 +91,9 @@ func TestMQTTLiveForwardGoesOnlyToTheSubscribersNode(t *testing.T) {
 	waitMQTTSubscription(t, nodes, "live-subscriber")
 	want := publishPushMessages(t, gateways[0], "live/a", 10)
 
-	got, extra := readAcked(t, sub, len(want))
+	got := sub.readAcked(len(want))
 	require.Equal(t, want, payloads(got), "every message, in order")
-	require.Empty(t, payloads(extra), "exactly once")
+	sub.expectNothingBefore(gateways[0], "live/a", "exactly once")
 	require.Positive(t, received[1].Load(), "the subscriber's node is sent the publishes")
 	require.Zero(t, received[0].Load(), "the origin forwards to no one about itself")
 	require.Zero(t, received[2].Load(), "a node with no live interest is sent nothing")
@@ -127,13 +114,16 @@ func TestMQTTPersistentDeliveryIsNotDuplicatedByALiveForward(t *testing.T) {
 	waitMQTTSubscription(t, nodes, "dup-persistent")
 	want := publishPushMessages(t, gateways[0], "dup/a", 10)
 
-	got, extra := readAcked(t, persistent, len(want))
+	got := persistent.readAcked(len(want))
 	require.Equal(t, want, payloads(got), "every message, in order")
-	require.Empty(t, payloads(extra), "exactly once")
-	liveGot, liveExtra := readAcked(t, live, len(want))
+	liveGot := live.readAcked(len(want))
 	require.Equal(t, want, payloads(liveGot))
-	require.Empty(t, payloads(liveExtra))
-	require.Equal(t, int64(len(want)), received.Load(), "the live session's node is sent each publish")
+	// One marker reaches both sessions, each by its own path, behind every
+	// copy of the messages before it.
+	publishMarker(t, gateways[0], "dup/a")
+	persistent.expectMarkerNext("persistent session, exactly once")
+	live.expectMarkerNext("live session, exactly once")
+	require.Equal(t, int64(len(want)+1), received.Load(), "the live session's node is sent each publish")
 }
 
 func nodeID(node *cluster.Node) uint64 {
@@ -146,7 +136,7 @@ func waitEphemeralNodes(t *testing.T, nodes []*cluster.Node, want []uint64) {
 	for _, node := range nodes {
 		require.Eventually(t, func() bool {
 			return slices.Equal(node.MQTTMachine().EphemeralNodes(nil), want)
-		}, 5*time.Second, 10*time.Millisecond)
+		}, 10*time.Second, 10*time.Millisecond)
 	}
 }
 
@@ -174,7 +164,7 @@ func TestMQTTEphemeralSubscriberAcrossNodesIsForwardedOnlyWhileFlagged(t *testin
 	for len(got) < len(want) {
 		select {
 		case <-live.Ready():
-		case <-time.After(5 * time.Second):
+		case <-time.After(10 * time.Second):
 			t.Fatalf("ephemeral subscriber got %d of %d", len(got), len(want))
 		}
 		batch, _ = live.Take(batch[:0])
@@ -184,18 +174,27 @@ func TestMQTTEphemeralSubscriberAcrossNodesIsForwardedOnlyWhileFlagged(t *testin
 		live.Written()
 	}
 	require.Equal(t, want, got, "every message, in order")
-	select {
-	case <-live.Ready():
+	// No extra delivery: a marker published now is the next one.
+	publishMarker(t, gateways[0], "sse/a")
+	batch = batch[:0]
+	for len(batch) == 0 {
+		select {
+		case <-live.Ready():
+		case <-time.After(10 * time.Second):
+			t.Fatal("ephemeral subscriber never got the marker")
+		}
 		batch, _ = live.Take(batch[:0])
-		require.Empty(t, batch, "no extra delivery")
-	case <-time.After(200 * time.Millisecond):
+		live.Written()
 	}
-	require.Equal(t, int64(len(want)), received[1].Load(), "the flagged node is sent each publish")
+	require.Equal(t, "marker", string(batch[0].Payload), "no extra delivery ahead of the marker")
+	require.Len(t, batch, 1, "nothing after the marker")
+	require.Equal(t, int64(len(want)+1), received[1].Load(), "the flagged node is sent each publish")
 	require.Zero(t, received[0].Load())
 	require.Zero(t, received[2].Load(), "a node with no interest is sent nothing")
 
 	cancel()
 	waitEphemeralNodes(t, nodes, nil)
 	publishPushMessages(t, gateways[0], "sse/b", 3)
-	require.Equal(t, int64(len(want)), received[1].Load(), "no forward after the last subscriber leaves")
+	// Each publish was routed, its forwards answered, before its PUBACK.
+	require.Equal(t, int64(len(want)+1), received[1].Load(), "no forward after the last subscriber leaves")
 }

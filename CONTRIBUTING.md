@@ -49,9 +49,8 @@ go tool cover -html=coverage.out
 go test -run '^$' -bench=. -benchmem ./internal/clusterqueue/
 ```
 
-[Build and Test](.github/workflows/build.yml) runs `go test -race -short ./...`
-with a 10-minute timeout, embedded AMQP conformance and Python tests; the nightly
-[Soak](.github/workflows/soak.yml) workflow runs the suite without `-short`. It also checks
+[Build and Test](.github/workflows/build.yml) runs `go test -race ./...`
+with a 10-minute timeout, embedded AMQP conformance and Python tests. It also checks
 formatting, vet, new lint findings, generated MessagePack code, version stamps,
 systemd startup, shell syntax and the Docker build.
 

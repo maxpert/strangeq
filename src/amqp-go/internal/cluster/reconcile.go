@@ -8,9 +8,25 @@ import (
 	"github.com/maxpert/amqp-go/internal/clusterraft"
 )
 
+const (
+	// maintainTick paces membership reconciliation, local group opens and
+	// retirements, and leadership balancing.
+	maintainTick = 250 * time.Millisecond
+	// catalogReadInterval paces a node's reads of the catalog from its
+	// peers, which is how a node outside the catalog voters learns a view.
+	catalogReadInterval = time.Second
+)
+
 func (n *Node) maintain() {
 	defer n.wg.Done()
-	tick := time.NewTicker(250 * time.Millisecond)
+	every, readEvery := maintainTick, catalogReadInterval
+	if n.cfg.maintainEvery != 0 {
+		every = n.cfg.maintainEvery
+	}
+	if n.cfg.catalogReadEvery != 0 {
+		readEvery = n.cfg.catalogReadEvery
+	}
+	tick := time.NewTicker(every)
 	defer tick.Stop()
 	completed := make(chan uint64, 8)
 	working := map[uint64]bool{}
@@ -25,16 +41,16 @@ func (n *Node) maintain() {
 		case now := <-tick.C:
 			if !now.Before(nextRead) {
 				n.syncCatalog()
-				nextRead = now.Add(time.Second)
+				nextRead = now.Add(readEvery)
 			}
 			n.adjustLocal()
 			n.groupsMu.RLock()
 			for id, g := range n.groups {
-				if len(working) >= cap(completed) {
-					break
-				}
 				st := g.Status()
-				if working[id] || st.Leader != n.cfg.Peer.ID {
+				if timers := n.expiry[id]; timers != nil {
+					timers.lead(st.Leader == n.cfg.Peer.ID)
+				}
+				if len(working) >= cap(completed) || working[id] || st.Leader != n.cfg.Peer.ID {
 					continue
 				}
 				working[id] = true
@@ -175,10 +191,14 @@ func (n *Node) removeLocal(group uint64, g *clusterraft.Group) error {
 	}
 	n.groupsMu.Lock()
 	delete(n.groups, group)
+	timers := n.expiry[group]
+	delete(n.expiry, group)
 	n.groupsMu.Unlock()
 	// The durable retirement marker fences the old group's records while
 	// the node retains its shared journal until close.
-	return g.Close()
+	err := g.Close()
+	timers.close()
+	return err
 }
 
 // transferLeadership asks g to hand its leadership to target.
@@ -187,6 +207,33 @@ func (n *Node) transferLeadership(ctx context.Context, id uint64, g *clusterraft
 		(*observe)(id, target)
 	}
 	_ = g.TransferLeadership(ctx, target)
+}
+
+// placementReportDue reports whether the catalog's placement p of a group
+// trails the group's applied configuration, which its leader then reports.
+func placementReportDue(p placement, configIndex uint64) bool {
+	return configIndex > p.Index
+}
+
+// PlacementsReported reports whether this node's maintenance has no placement
+// report left to write: the catalog view records the applied configuration of
+// every group the node leads and reconciles. A report is a catalog write, fully
+// durable even on a process-durability node, and the catalog applies it only
+// once its commit is journaled. Once this holds, the node writes nothing more
+// to the catalog until a group's membership changes.
+func (n *Node) PlacementsReported() bool {
+	v := n.view()
+	n.groupsMu.RLock()
+	defer n.groupsMu.RUnlock()
+	for id, g := range n.groups {
+		if id == authGroupID || id == mqttGroupID {
+			continue
+		}
+		if st := g.Status(); st.Leader == n.cfg.Peer.ID && placementReportDue(groupPlacement(v, id), st.ConfigIndex) {
+			return false
+		}
+	}
+	return true
 }
 
 func (n *Node) reconcile(id uint64, g *clusterraft.Group) {
@@ -198,7 +245,7 @@ func (n *Node) reconcile(id uint64, g *clusterraft.Group) {
 	p := groupPlacement(v, id)
 	ctx, cancel := context.WithTimeout(n.ctx, 2*time.Second)
 	defer cancel()
-	if st.ConfigIndex > p.Index {
+	if placementReportDue(p, st.ConfigIndex) {
 		r := placement{Group: id, Index: st.ConfigIndex, Voters: st.Voters, Learners: st.Learners}
 		n.catalogWrite(ctx, catalogCommand{Report: &r})
 		return

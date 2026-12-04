@@ -9,21 +9,21 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// A follower that missed more than 8 MiB of dictionary batches, behind a leader that has
-// checkpointed past it, can only catch up by snapshot transfer. The re-packed refs put some heads
-// and bodies in different spans. The follower must install, report a split, lead, and deliver every
-// unacked message once with its full envelope. The dictionary counters only count at apply, and a
-// restarted follower replays its own log, so they are checked on the leader; the split count is
-// what shows the install restored headed messages.
+// A follower that missed dictionary batches, behind a leader that has checkpointed past it, can
+// only catch up by snapshot transfer. It stages the received bodies in 64 KiB records instead of
+// 4 MiB ones, so the 8 batches (512 KiB) install across several records, as more than 8 MiB would
+// at the default: the re-packed refs put some heads and bodies in different spans. The follower
+// must install, report a split, lead, and deliver every unacked message once with its full
+// envelope. The dictionary counters only count at apply, and a restarted follower replays its own
+// log, so they are checked on the leader; the split count is what shows the install restored
+// headed messages.
 func TestIO8DictSnapshotTransfer(t *testing.T) {
-	if testing.Short() {
-		t.Skip("soak: transfers a 9 MiB snapshot between three nodes")
-	}
-	const perBatch, acked = 64, 100
-	// 64 KiB per batch: 140 batches are 8.75 MiB, past the 8 MiB that makes three 4 MiB packs.
-	const batches = 140
+	const perBatch, acked, batches = 64, 100, 8
 	prefix := io8DictPrefix("io8.transfer")
 	c := newQueueCluster(t, 3, 3, 0)
+	for i := range c.cfgs {
+		c.cfgs[i].transferPackBytes = 64 << 10
+	}
 	for i := range c.nodes {
 		c.start(i)
 	}
@@ -38,7 +38,6 @@ func TestIO8DictSnapshotTransfer(t *testing.T) {
 	c.stop(followerIndex)
 	total = io8DictBatches(t, s, leader, total, batches, perBatch, prefix)
 	requireEnvelopes(t, s, leader, prefix, 0, acked)
-	require.Greater(t, int64(total)*1024, int64(8<<20))
 
 	leaderIndex = c.leader()
 	leader = c.nodes[leaderIndex]
@@ -70,5 +69,8 @@ func TestIO8DictSnapshotTransfer(t *testing.T) {
 	}
 	require.Eventually(t, func() bool { return follower.group(1).Status().Leader == followerID },
 		30*time.Second, 50*time.Millisecond, "the follower never became leader")
-	requireEnvelopes(t, s, follower, prefix, acked, total-acked)
+	// The restored leader delivers one message by a single claim, then the
+	// rest by batch claims: both reply encodings rebuild the envelopes.
+	requireEnvelopes(t, s, follower, prefix, acked, 1)
+	requireEnvelopeBodies(t, s.consumeBatched(follower, total-acked-1), prefix, acked+1)
 }

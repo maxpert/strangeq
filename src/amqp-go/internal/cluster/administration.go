@@ -165,7 +165,7 @@ func (n *Node) observePeersWithTimeout(ctx context.Context, peers []Peer, timeou
 		wg.Add(1)
 		go func(idx int, p Peer) {
 			defer wg.Done()
-			peerCtx, cancel := context.WithTimeout(ctx, timeout)
+			peerCtx, cancel := n.observeBound(ctx, p, timeout)
 			defer cancel()
 			raw, err := client.Status(peerCtx, p.Address)
 			if err != nil {
@@ -183,6 +183,16 @@ func (n *Node) observePeersWithTimeout(ctx context.Context, peers []Peer, timeou
 	}
 	wg.Wait()
 	return results
+}
+
+// observeBound bounds one peer's status query by timeout, so an unreachable
+// peer cannot hold up the fan-out. observeDeadline, when set, replaces the
+// bound in tests.
+func (n *Node) observeBound(ctx context.Context, peer Peer, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if n.observeDeadline != nil {
+		return n.observeDeadline(ctx, peer)
+	}
+	return context.WithTimeout(ctx, timeout)
 }
 
 func nodeStateFromDrain(state DrainState) string {

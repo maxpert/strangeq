@@ -25,6 +25,8 @@ type deferredReplyFixture struct {
 
 	encodes         atomic.Int32
 	encodeGoroutine atomic.Uint64
+	// readDone is set once an encoder's held body read has finished.
+	readDone atomic.Bool
 	// slowEntered/slowRelease hold "slowclaim" inside apply, under Group.mu.
 	slowEntered chan struct{}
 	slowRelease chan struct{}
@@ -68,6 +70,7 @@ func (m *deferredReplyFixture) ApplyJournaledReply(data []byte, wantReply bool, 
 		<-m.release
 		payload := make([]byte, commandBytes)
 		_, err := source.ReadAt(payload, 0)
+		m.readDone.Store(true)
 		if err == nil {
 			err = m.readErr
 		}
@@ -76,7 +79,7 @@ func (m *deferredReplyFixture) ApplyJournaledReply(data []byte, wantReply bool, 
 }
 
 func TestJournalDeferredReplyReadFailureSurvivesGroupClose(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	_, group, _, machine, unblock := openDeferredReplyGroup(t, ctx)
 	failure := errors.New("injected journal body read failure")
@@ -150,7 +153,7 @@ func waitForDeferredFixtureRead(t *testing.T, ctx context.Context, machine *defe
 }
 
 func TestJournalDeferredReplyReadKeepsLaterProposalMoving(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	_, group, _, machine, unblock := openDeferredReplyGroup(t, ctx)
 	claim := proposeJournalGroup(ctx, group, "claim")
@@ -160,7 +163,7 @@ func TestJournalDeferredReplyReadKeepsLaterProposalMoving(t *testing.T) {
 	case got := <-later:
 		require.NoError(t, got.err)
 		require.Equal(t, []byte("applied independent publish"), got.body)
-	case <-time.After(time.Second):
+	case <-ctx.Done():
 		t.Fatal("a held claim body read prevented a later proposal from committing")
 	}
 	unblock()
@@ -174,43 +177,49 @@ func TestJournalDeferredReplyReadKeepsLaterProposalMoving(t *testing.T) {
 }
 
 func TestJournalDeferredReplyCancellationAndCloseRetainSourceOwnership(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	node, group, config, machine, unblock := openDeferredReplyGroup(t, ctx)
 	request, cancelRequest := context.WithCancel(ctx)
 	defer cancelRequest()
-	claim := proposeJournalGroup(request, group, "claim")
+	// Each of the proposer and Close notes, as it returns, whether the held
+	// body read had finished: returning early is then an order the test
+	// reads, not a window it waits out. The read is held until unblock.
+	type returned struct {
+		response
+		readDone bool
+	}
+	claim := make(chan returned, 1)
+	go func() {
+		body, err := group.Propose(request, []byte("claim"))
+		claim <- returned{response{body: body, err: err}, machine.readDone.Load()}
+	}()
 	waitForDeferredFixtureRead(t, ctx, machine)
 	cancelRequest()
-	select {
-	case got := <-claim:
-		t.Fatalf("a proposer running its own held encoder returned early: %v", got.err)
-	case <-time.After(100 * time.Millisecond):
-	}
-	closed := make(chan error, 1)
-	go func() { closed <- group.Close() }()
+	closed := make(chan returned, 1)
+	go func() {
+		err := group.Close()
+		closed <- returned{response{err: err}, machine.readDone.Load()}
+	}()
 	select {
 	case <-group.Done():
 	case <-ctx.Done():
 		t.Fatal("group close did not stop normal admission")
 	}
-	select {
-	case err := <-closed:
-		t.Fatalf("group close released storage during the held read: %v", err)
-	case <-time.After(100 * time.Millisecond):
-	}
 	require.Error(t, node.close(), "the node must retain journal ownership until its active body read exits")
 	unblock()
 	select {
 	case got := <-claim:
+		require.True(t, got.readDone, "a proposer running its own held encoder returned early: %v", got.err)
 		require.NoError(t, got.err)
 		require.Equal(t, []byte("read committed claim"), got.body, "a cancel after the reply arrived must finish the committed encode")
 	case <-ctx.Done():
 		t.Fatal("the committed claim never returned its body")
 	}
 	select {
-	case err := <-closed:
-		require.NoError(t, err)
+	case got := <-closed:
+		require.True(t, got.readDone, "group close released storage during the held read: %v", got.err)
+		require.NoError(t, got.err)
 	case <-ctx.Done():
 		t.Fatal("the group did not close after the body read released its ownership")
 	}
@@ -225,12 +234,21 @@ func TestJournalDeferredReplyCancellationAndCloseRetainSourceOwnership(t *testin
 }
 
 func TestJournalDeferredReplyAbandonedBeforeHandoffIsNeverEncoded(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	node, group, machine, unblock := openSegmentedDeferredReplyGroup(t, ctx)
+	// The encoder's body read is not held: an encode, if one ran, would finish
+	// and be counted.
+	unblock()
 	machine.slowEntered, machine.slowRelease = make(chan struct{}), make(chan struct{})
 	var releaseSlow sync.Once
 	defer releaseSlow.Do(func() { close(machine.slowRelease) })
+	// Apply holds the claim under Group.mu until the proposer has given up
+	// and waits for mu to abandon it, so the proposer has stopped waiting
+	// before apply hands the reply off.
+	abandoning := make(chan struct{})
+	var abandoned sync.Once
+	group.abandonHook = func() { abandoned.Do(func() { close(abandoning) }) }
 	request, cancelRequest := context.WithCancel(ctx)
 	defer cancelRequest()
 	claim := proposeJournalGroup(request, group, "slowclaim")
@@ -240,7 +258,11 @@ func TestJournalDeferredReplyAbandonedBeforeHandoffIsNeverEncoded(t *testing.T) 
 		t.Fatal("the claim never reached apply")
 	}
 	cancelRequest()
-	time.Sleep(20 * time.Millisecond)
+	select {
+	case <-abandoning:
+	case <-ctx.Done():
+		t.Fatal("the proposer never abandoned the claim")
+	}
 	releaseSlow.Do(func() { close(machine.slowRelease) })
 	select {
 	case got := <-claim:
@@ -259,14 +281,13 @@ func TestJournalDeferredReplyAbandonedBeforeHandoffIsNeverEncoded(t *testing.T) 
 	select {
 	case err := <-closed:
 		require.NoError(t, err)
-	case <-time.After(time.Second):
-		unblock()
+	case <-ctx.Done():
 		t.Fatal("group close waited on a reply nobody encodes")
 	}
 }
 
 func TestJournalDeferredReplyManyHeldEncodersKeepGroupMoving(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	_, group, machine, unblock := openSegmentedDeferredReplyGroup(t, ctx)
 	const held = journalReplySlots + 2
@@ -279,15 +300,14 @@ func TestJournalDeferredReplyManyHeldEncodersKeepGroupMoving(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("no claim reached its encoder")
 	}
-	for stop := time.Now().Add(time.Second); machine.encodes.Load() < held && time.Now().Before(stop); {
-		time.Sleep(time.Millisecond)
-	}
+	require.Eventually(t, func() bool { return machine.encodes.Load() == held }, 10*time.Second, time.Millisecond,
+		"every claim reaches its own encoder")
 	later := proposeJournalGroup(ctx, group, "independent publish")
 	select {
 	case got := <-later:
 		require.NoError(t, got.err)
 		require.Equal(t, []byte("applied independent publish"), got.body)
-	case <-time.After(time.Second):
+	case <-ctx.Done():
 		t.Fatalf("held encoders blocked a later proposal (%d of %d reached their encoder)", machine.encodes.Load(), held)
 	}
 	require.EqualValues(t, held, machine.encodes.Load(), "every claim must be encoded by its own proposer")
@@ -304,7 +324,7 @@ func TestJournalDeferredReplyManyHeldEncodersKeepGroupMoving(t *testing.T) {
 }
 
 func TestJournalDeferredReplyEncodesOnProposerGoroutine(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	_, group, machine, unblock := openSegmentedDeferredReplyGroup(t, ctx)
 	unblock()

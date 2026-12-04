@@ -116,50 +116,7 @@ func TestFollowerGatewayRoutesOnItsProjection(t *testing.T) {
 	const replicas = 3
 	const exchangeName, key = "projection-source", "accepted"
 	shardKey := exchangeShardKey(exchangeName)
-	peers := make([]cluster.Peer, replicas)
-	listens := make([]string, replicas)
-	links := make([]*heldLink, replicas)
-	for i := range peers {
-		listener, err := net.Listen("tcp", "127.0.0.1:0")
-		require.NoError(t, err)
-		listens[i] = listener.Addr().String()
-		require.NoError(t, listener.Close())
-		links[i] = newHeldLink(t, listens[i])
-		peers[i] = cluster.Peer{ID: uint64(i + 1), Address: links[i].listener.Addr().String()}
-	}
-	var secret [32]byte
-	_, err := rand.Read(secret[:])
-	require.NoError(t, err)
-	nodes := make([]*cluster.Node, replicas)
-	views := make([]*ExchangeProjection, replicas)
-	configs := make([]cluster.Config, replicas)
-	for i, peer := range peers {
-		views[i] = NewExchangeProjection()
-		configs[i] = cluster.Config{
-			ClusterID: "exchange-projection", Peer: peer, Seeds: peers, Listen: listens[i],
-			Directory: t.TempDir(), Shards: 1, Token: base64.RawURLEncoding.EncodeToString(secret[:]), AllowInsecure: true,
-			ShardViews: views[i],
-			NewMachine: func(shard uint64) clusterraft.Machine { return views[i].Attach(shard, NewClusterMachine()) },
-		}
-		require.NoError(t, cluster.Initialize(configs[i]))
-	}
-	for i, config := range configs {
-		node, err := cluster.Open(config)
-		require.NoError(t, err)
-		nodes[i] = node
-		t.Cleanup(func() { require.NoError(t, node.Close()) })
-	}
-	var preferred uint64
-	require.Eventually(t, func() bool {
-		for _, node := range nodes {
-			status, expected, ok := node.LocalQueueShardStatus(shardKey)
-			if node.Ready() != nil || !ok || status.Leader == 0 || status.Leader != expected || len(status.Voters) != replicas {
-				return false
-			}
-			preferred = expected
-		}
-		return true
-	}, 20*time.Second, 25*time.Millisecond, "the preferred leader must be established at all voters")
+	nodes, views, links, preferred := openProjectionFollowerCluster(t, replicas, shardKey)
 	follower := int(preferred % replicas)
 	require.NotEqual(t, int(preferred-1), follower)
 	shard, hosted, running := nodes[follower].LocalReplica(shardKey)
@@ -268,20 +225,7 @@ func TestFollowerGatewayRoutesOnItsProjection(t *testing.T) {
 			publishers.Add(1)
 			go func() {
 				defer publishers.Done()
-				for range 500 {
-					after := deleted.Load()
-					err := publish(second, exchangeName, key)
-					switch {
-					case err == nil && after:
-						t.Error("a publish that began after delete-ok was accepted")
-						return
-					case err == nil:
-						accepted.Add(1)
-					case !errors.Is(err, interfaces.ErrExchangeNotFound):
-						t.Errorf("a publish ends accepted or with 404, got %v", err)
-						return
-					}
-				}
+				publishAcrossDelete(t, func() error { return publish(second, exchangeName, key) }, &deleted, &accepted)
 			}()
 		}
 		heldBehind(t, func() {
@@ -299,4 +243,76 @@ func TestFollowerGatewayRoutesOnItsProjection(t *testing.T) {
 		require.Eventually(t, caughtUp, 10*time.Second, 5*time.Millisecond)
 		require.NotContains(t, slot.view.Load().exchanges, exchangeName)
 	})
+}
+
+// publishAcrossDelete publishes 500 times while an exchange is deleted. Each publish is
+// accepted, counted in accepted, or refused with 404, and none that began after deleted was
+// set may be accepted.
+func publishAcrossDelete(t *testing.T, publish func() error, deleted *atomic.Bool, accepted *atomic.Uint64) {
+	for range 500 {
+		after := deleted.Load()
+		err := publish()
+		switch {
+		case err == nil && after:
+			t.Error("a publish that began after delete-ok was accepted")
+			return
+		case err == nil:
+			accepted.Add(1)
+		case !errors.Is(err, interfaces.ErrExchangeNotFound):
+			t.Errorf("a publish ends accepted or with 404, got %v", err)
+			return
+		}
+	}
+}
+
+// openProjectionFollowerCluster opens replicas real nodes with one data shard, each behind a
+// link the test can hold, and returns once every voter sees the shard's preferred leader.
+func openProjectionFollowerCluster(t *testing.T, replicas int, shardKey string) (
+	nodes []*cluster.Node, views []*ExchangeProjection, links []*heldLink, preferred uint64,
+) {
+	t.Helper()
+	peers := make([]cluster.Peer, replicas)
+	listens := make([]string, replicas)
+	links = make([]*heldLink, replicas)
+	for i := range peers {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		listens[i] = listener.Addr().String()
+		require.NoError(t, listener.Close())
+		links[i] = newHeldLink(t, listens[i])
+		peers[i] = cluster.Peer{ID: uint64(i + 1), Address: links[i].listener.Addr().String()}
+	}
+	var secret [32]byte
+	_, err := rand.Read(secret[:])
+	require.NoError(t, err)
+	nodes = make([]*cluster.Node, replicas)
+	views = make([]*ExchangeProjection, replicas)
+	configs := make([]cluster.Config, replicas)
+	for i, peer := range peers {
+		views[i] = NewExchangeProjection()
+		configs[i] = cluster.Config{
+			ClusterID: "exchange-projection", Peer: peer, Seeds: peers, Listen: listens[i],
+			Directory: t.TempDir(), Shards: 1, Token: base64.RawURLEncoding.EncodeToString(secret[:]), AllowInsecure: true,
+			ShardViews: views[i],
+			NewMachine: func(shard uint64) clusterraft.Machine { return views[i].Attach(shard, NewClusterMachine()) },
+		}
+		require.NoError(t, cluster.Initialize(configs[i]))
+	}
+	for i := range configs {
+		node, err := cluster.Open(configs[i])
+		require.NoError(t, err)
+		nodes[i] = node
+		t.Cleanup(func() { require.NoError(t, node.Close()) })
+	}
+	require.Eventually(t, func() bool {
+		for _, node := range nodes {
+			status, expected, ok := node.LocalQueueShardStatus(shardKey)
+			if node.Ready() != nil || !ok || status.Leader == 0 || status.Leader != expected || len(status.Voters) != replicas {
+				return false
+			}
+			preferred = expected
+		}
+		return true
+	}, 20*time.Second, 25*time.Millisecond, "the preferred leader must be established at all voters")
+	return nodes, views, links, preferred
 }

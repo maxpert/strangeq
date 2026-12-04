@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/binary"
@@ -33,7 +34,7 @@ const (
 	clusterDeadLetterCopyKeySkip    = 5 * time.Second
 	clusterDeadLetterRouteDeadline  = 400 * time.Millisecond
 	clusterDeadLetterLookupDeadline = 125 * time.Millisecond
-	clusterDeadLetterTargetDeadline = 750 * time.Millisecond
+	clusterDeadLetterBodyWait       = 750 * time.Millisecond
 	clusterDeadLetterActivePages    = 48
 	clusterDeadLetterPayloadBudget  = 96 << 20
 	// A live hint must survive the gap between worker attempts. Otherwise a
@@ -151,6 +152,11 @@ func (b *ClusterBroker) runClusterDeadLetterShard(ctx context.Context, worker cl
 // modulo lanes until none is left. No other lane ever sees them.
 func (b *ClusterBroker) runClusterDeadLetterLane(ctx context.Context, worker clusterLocalWorker, shard, lane, lanes uint64,
 	pages chan struct{}, payload *semaphore.Weighted) {
+	// The lane's custodian reads can outlive a round but not the lane: no
+	// later round of it would take their answers.
+	ctx, stop := context.WithCancel(ctx)
+	defer b.deadLetterBodies.forget(shard, lane)
+	defer stop()
 	var cursor deadLetterCursor
 	for ctx.Err() == nil {
 		select {
@@ -544,7 +550,7 @@ func (b *ClusterBroker) advanceClusterDeadLetter(ctx context.Context, worker clu
 		cursor.round++
 	}
 	cursor.after, cursor.through = page.Entries[len(page.Entries)-1].ID, page.Through
-	borrowed, orphans, held := b.resolveDeadLetterSources(ctx, page.Entries, cursor.payload)
+	borrowed, orphans, held := b.resolveDeadLetterSources(ctx, deadLetterLane{shard, cursor.lane, cursor.round}, page.Entries, cursor.payload)
 	if held != 0 {
 		defer cursor.payload.Release(held)
 	}
@@ -1326,16 +1332,24 @@ func (b *ClusterBroker) settleClusterDeadLetterLends(batch deadLetterLendBatch, 
 }
 
 // resolveDeadLetterSources resolves the kind 4 entries of a worker page in
-// place with one read per custodian chunk. It never retries: an entry that
-// isn't served, fails its integrity check or doesn't fit payload stays kind 4,
-// and the worker skips it for this round. Resolved bodies are charged to
-// payload without waiting, since the page already holds a reservation and a
-// second blocking acquire could deadlock the workers. borrowed marks the
-// entries that were kind 4, and held is the byte count the caller must give
-// back to payload when the round ends. orphans lists the entries whose source
-// body the custodian answered as missing, inside the served prefix. The caller
-// acks them instead of skipping them forever.
-func (b *ClusterBroker) resolveDeadLetterSources(ctx context.Context, entries []clusterqueue.DeadLetterPageEntry, payload *semaphore.Weighted) (borrowed map[uint64]bool, orphans []int, held int64) {
+// place with one read per custodian chunk. An entry that isn't served, fails
+// its integrity check or doesn't fit payload stays kind 4, and the worker
+// skips it for this round. Resolved bodies are charged to payload without
+// waiting, since the page already holds a reservation and a second blocking
+// acquire could deadlock the workers. borrowed marks the entries that were
+// kind 4, and held is the byte count the caller must give back to payload when
+// the round ends. orphans lists the entries whose source body the custodian
+// answered as missing, inside the served prefix. The caller acks them instead
+// of skipping them forever.
+//
+// The round waits clusterDeadLetterBodyWait for the reads. A read still
+// running then is not abandoned: it goes on, bounded only by ctx, which ends
+// with the lane, and the lane's next round over those entries takes its
+// answer. Cut off at a fixed time instead, a custodian slower than the cut
+// would serve nothing on any round.
+func (b *ClusterBroker) resolveDeadLetterSources(ctx context.Context, lane deadLetterLane, entries []clusterqueue.DeadLetterPageEntry,
+	payload *semaphore.Weighted) (borrowed map[uint64]bool, orphans []int, held int64) {
+	b.deadLetterBodies.dropStale(lane)
 	var ds []clusterqueue.Delivery
 	var at []int
 	for i := range entries {
@@ -1355,25 +1369,26 @@ func (b *ClusterBroker) resolveDeadLetterSources(ctx context.Context, entries []
 	if err != nil {
 		return borrowed, nil, 0
 	}
-	var admit func(int) bool
-	if payload != nil {
-		admit = func(n int) bool {
-			if !payload.TryAcquire(int64(n)) {
-				return false
-			}
-			held += int64(n)
-			return true
-		}
-	}
-	ctx, cancel := context.WithTimeout(ctx, clusterDeadLetterTargetDeadline)
+	wait, cancel := context.WithTimeout(ctx, clusterDeadLetterBodyWait)
 	defer cancel()
 	for batch := nextBorrowBatch(todo); len(batch) != 0; batch = nextBorrowBatch(todo) {
-		// The reply is the served prefix. The rest of the chunk waits for the
-		// next round.
-		_, found, _ := b.borrowPass(ctx, ds, todo, batch, admit)
-		for _, k := range found {
-			orphans = append(orphans, at[k])
+		if read := b.deadLetterBodies.read(ctx, b, lane, ds, todo, batch); read != nil {
+			select {
+			case <-read.done:
+			case <-wait.Done():
+			}
+			// A read that has landed is taken even when the wait ran out
+			// too, so the round never leaves a finished answer behind.
+			if read.finished() {
+				b.deadLetterBodies.retire(lane, todo[batch[0]].ref.Custodian, read)
+				found, charged := read.adopt(ds, todo, batch, payload)
+				for _, k := range found {
+					orphans = append(orphans, at[k])
+				}
+				held += charged
+			}
 		}
+		// The rest of the chunk waits for the next round.
 		for _, pos := range batch {
 			todo[pos].done = true
 		}
@@ -1383,6 +1398,189 @@ func (b *ClusterBroker) resolveDeadLetterSources(ctx context.Context, entries []
 	}
 	slices.Sort(orphans)
 	return borrowed, orphans, held
+}
+
+// deadLetterLane names one lane of a shard's dead-letter worker, and sweep is
+// how many times the lane's cursor has wrapped (deadLetterCursor.round).
+type deadLetterLane struct {
+	shard, lane, sweep uint64
+}
+
+// deadLetterBodyReads are the custodian reads of borrowed dead-letter bodies
+// that the dead-letter lanes have in flight, at most one per custodian per
+// lane. A lane's rounds run one at a time and its entries are its own, so
+// only that lane joins, takes and retires its reads, and lanes read the same
+// custodian in parallel.
+type deadLetterBodyReads struct {
+	mu       sync.Mutex
+	inFlight map[deadLetterReadKey]*deadLetterBodyRead
+}
+
+type deadLetterReadKey struct {
+	shard, lane, custodian uint64
+}
+
+type deadLetterBodyKey struct {
+	deadLetter uint64
+	queue      string
+}
+
+// deadLetterBodyRead is one read of a custodian. keys are the items it reads,
+// and joined is the last sweep of its lane that had a batch among them.
+// answers holds, once done is closed, every item it resolved or found missing.
+type deadLetterBodyRead struct {
+	done    chan struct{}
+	keys    map[deadLetterBodyKey]struct{}
+	joined  uint64
+	answers map[deadLetterBodyKey]deadLetterBodyAnswer
+}
+
+type deadLetterBodyAnswer struct {
+	body   []byte
+	packed bool
+	orphan bool
+}
+
+func (read *deadLetterBodyRead) finished() bool {
+	select {
+	case <-read.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// covers reports whether the read is for any item of batch.
+func (read *deadLetterBodyRead) covers(todo []borrowedItem, batch []int) bool {
+	for _, pos := range batch {
+		if _, ok := read.keys[deadLetterBodyKey{todo[pos].ref.DeadLetter, todo[pos].ref.Queue}]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// read returns the read that batch joins: the lane's read of the custodian
+// when it is for items of batch, or a new read of batch when the lane has
+// none. A batch whose custodian the lane is already reading for other items
+// gets nil and waits for a later round, so one lane never has more than one
+// read of a custodian. The read works on its own copy of the envelopes, so it
+// can outlive the round. It resolves one body of any size and then stops at a
+// page's worth of bytes, so a read no round is waiting for holds no more than
+// a page.
+func (r *deadLetterBodyReads) read(ctx context.Context, b *ClusterBroker, lane deadLetterLane, ds []clusterqueue.Delivery,
+	todo []borrowedItem, batch []int) *deadLetterBodyRead {
+	key := deadLetterReadKey{lane.shard, lane.lane, todo[batch[0]].ref.Custodian}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if read := r.inFlight[key]; read != nil {
+		if !read.covers(todo, batch) {
+			return nil
+		}
+		read.joined = lane.sweep
+		return read
+	}
+	read := &deadLetterBodyRead{done: make(chan struct{}), keys: make(map[deadLetterBodyKey]struct{}, len(batch)), joined: lane.sweep}
+	if r.inFlight == nil {
+		r.inFlight = make(map[deadLetterReadKey]*deadLetterBodyRead)
+	}
+	r.inFlight[key] = read
+	own := make([]clusterqueue.Delivery, len(batch))
+	items := make([]borrowedItem, len(batch))
+	positions := make([]int, len(batch))
+	for k, pos := range batch {
+		own[k] = clusterqueue.Delivery{Body: bytes.Clone(ds[todo[pos].index].Body)}
+		items[k] = borrowedItem{index: k, ref: todo[pos].ref}
+		positions[k] = k
+		read.keys[deadLetterBodyKey{todo[pos].ref.DeadLetter, todo[pos].ref.Queue}] = struct{}{}
+	}
+	go func() {
+		defer close(read.done)
+		taken := 0
+		admit := func(n int) bool {
+			if taken != 0 && taken+n > clusterqueue.DeadLetterPageBytes {
+				return false
+			}
+			taken += n
+			return true
+		}
+		_, orphans, _ := b.borrowPass(ctx, own, items, positions, admit)
+		read.answers = make(map[deadLetterBodyKey]deadLetterBodyAnswer, len(items))
+		for k := range items {
+			if items[k].done && !isBorrowedEnvelope(own[k].Body) {
+				key := deadLetterBodyKey{items[k].ref.DeadLetter, items[k].ref.Queue}
+				read.answers[key] = deadLetterBodyAnswer{body: own[k].Body, packed: own[k].Packed}
+			}
+		}
+		for _, k := range orphans {
+			read.answers[deadLetterBodyKey{items[k].ref.DeadLetter, items[k].ref.Queue}] = deadLetterBodyAnswer{orphan: true}
+		}
+	}()
+	return read
+}
+
+// adopt swaps the answered bodies of batch in for their envelopes in ds and
+// charges them to payload, if it has room. orphans are the indexes in ds of
+// the items the custodian answered as missing.
+func (read *deadLetterBodyRead) adopt(ds []clusterqueue.Delivery, todo []borrowedItem, batch []int,
+	payload *semaphore.Weighted) (orphans []int, held int64) {
+	for _, pos := range batch {
+		item := &todo[pos]
+		answer, ok := read.answers[deadLetterBodyKey{item.ref.DeadLetter, item.ref.Queue}]
+		switch {
+		case !ok:
+		case answer.orphan:
+			orphans = append(orphans, item.index)
+		case payload != nil && !payload.TryAcquire(int64(item.ref.StoredSize)):
+		default:
+			if payload != nil {
+				held += int64(item.ref.StoredSize)
+			}
+			ds[item.index].Body, ds[item.index].Packed = answer.body, answer.packed
+		}
+	}
+	return orphans, held
+}
+
+// retire forgets a lane's read of a custodian once a round has taken its
+// answers. Items it did not answer are read again on a later round.
+func (r *deadLetterBodyReads) retire(lane deadLetterLane, custodian uint64, read *deadLetterBodyRead) {
+	key := deadLetterReadKey{lane.shard, lane.lane, custodian}
+	r.mu.Lock()
+	if r.inFlight[key] == read {
+		delete(r.inFlight, key)
+	}
+	r.mu.Unlock()
+}
+
+// dropStale forgets the lane's finished reads that no batch of the last full
+// sweep joined. Their items have left the lane, so nothing would take the
+// bodies they hold, which payload does not count.
+func (r *deadLetterBodyReads) dropStale(lane deadLetterLane) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for key, read := range r.inFlight {
+		if key.shard == lane.shard && key.lane == lane.lane && lane.sweep > read.joined+1 && read.finished() {
+			delete(r.inFlight, key)
+		}
+	}
+}
+
+// forget drops every read of a lane that is ending and waits for them. The
+// lane cancels their context first, so they end at once.
+func (r *deadLetterBodyReads) forget(shard, lane uint64) {
+	var reads []*deadLetterBodyRead
+	r.mu.Lock()
+	for key, read := range r.inFlight {
+		if key.shard == shard && key.lane == lane {
+			reads = append(reads, read)
+			delete(r.inFlight, key)
+		}
+	}
+	r.mu.Unlock()
+	for _, read := range reads {
+		<-read.done
+	}
 }
 
 // publishClusterDeadLetterRefs sends a same-shard batch as kind 25. The

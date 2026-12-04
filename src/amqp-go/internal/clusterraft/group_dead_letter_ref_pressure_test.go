@@ -18,14 +18,12 @@ import (
 const (
 	refPressureEnvelope = 64 << 10
 	refPressureHeader   = 21 // kind, exLen, rkLen, hdrLen[4], 14 byte content header
-	// The pressure thresholds for the two quotas below, from
+	// The pressure thresholds for a 256 MiB quota, from
 	// TestBoundedCeilingThresholds, so no assertion reads them from the code
 	// under test.
 	// C is the bounded line, F the free line, where followers refuse every
 	// append.
-	// L - H - C - R/4 and L - H - C - R/8: H 64 MiB, R 64 MiB, C 32 MiB at
-	// 1 GiB; H 32 MiB, R 64 MiB, C 32 MiB at 256 MiB.
-	refPressureCeiling1GiB, refPressureFree1GiB     = (1024 - 64 - 32 - 16) << 20, (1024 - 64 - 32 - 8) << 20
+	// L - H - C - R/4 and L - H - C - R/8: H 32 MiB, R 64 MiB, C 32 MiB.
 	refPressureCeiling256MiB, refPressureFree256MiB = (256 - 32 - 32 - 16) << 20, (256 - 32 - 32 - 8) << 20
 	refPressureBatch                                = 15 // 16 x 64 KiB would exceed MaxPublishBatchBytes with the length words
 	refPressureMaxFills                             = 1300
@@ -200,7 +198,7 @@ func (r *refPressureRig) moveWire(lo, hi uint64) ([]byte, int64) {
 	return wire, budget
 }
 
-// At the serving extent size and a 1 GiB quota, by-reference moves are the
+// At a 256 MiB quota of 16 MiB extents, by-reference moves are the
 // only way pending dead letters can leave a journal under pressure. They are
 // admitted against the bounded line C, never take the journal to the
 // free line F, and once the DLQ is acked the extents come back.
@@ -208,7 +206,7 @@ func TestDeadLetterRefMovesReclaimUnderPressure(t *testing.T) {
 	env := newLivenessEnv(t, false)
 	group := env.open(31, refPressureMachine{&clusterqueue.Machine{}}, true)
 	q := env.store.quota
-	ceiling, f := int64(refPressureCeiling1GiB), int64(refPressureFree1GiB)
+	ceiling, f := int64(refPressureCeiling256MiB), int64(refPressureFree256MiB)
 	require.Equal(t, ceiling, boundedLine(q))
 	require.Equal(t, f, freeLine(q))
 	_, clear := journalAlarmThresholds(q.limit, q.streams)

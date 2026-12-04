@@ -12,8 +12,8 @@ import (
 )
 
 const (
-	livenessExtentBytes = 256 << 20
-	livenessQuotaBytes  = 1 << 30
+	livenessExtentBytes = 16 << 20
+	livenessQuotaBytes  = 256 << 20
 	livenessFillBytes   = 4 << 20
 	livenessMaxFills    = 400
 	livenessGrowthLimit = 1 << 20
@@ -35,14 +35,25 @@ type livenessEnv struct {
 
 func newLivenessEnv(t *testing.T, process bool) *livenessEnv {
 	t.Helper()
-	if testing.Short() {
-		t.Skip("realistic-size liveness test")
-	}
+	return newLivenessEnvAt(t, process, livenessExtentBytes, livenessQuotaBytes)
+}
+
+// newLivenessEnvAt is newLivenessEnv with the extent size and quota chosen.
+// Every append and tick under pressure runs the maintenance pass and the seal
+// dry run, so recovery is bounded by steps, not by wall time.
+func newLivenessEnvAt(t *testing.T, process bool, extentBytes, quotaBytes int64) *livenessEnv {
+	t.Helper()
+	setPressureVars(t, 0, 0, forcedSealExtentLimit)
 	hooks := journalSegmentHooks{}
 	if process {
 		hooks = journalSegmentHooks{processRoots: true, processBootID: "kernel-A"}
 	}
-	node, err := openSegmentedGroupNode(t.TempDir(), true, false, livenessExtentBytes, livenessQuotaBytes, nil, hooks)
+	// The fills hold checkpoints; a hold that expired before the journal
+	// reached pressure would let checkpoints reclaim what the fill writes.
+	saved := checkpointHoldTTL
+	checkpointHoldTTL = time.Hour
+	t.Cleanup(func() { checkpointHoldTTL = saved })
+	node, err := openSegmentedGroupNode(t.TempDir(), true, false, extentBytes, quotaBytes, nil, hooks)
 	require.NoError(t, err)
 	node.writer.durability = &journalDurability{}
 	t.Cleanup(func() { _ = node.close() })
@@ -81,13 +92,26 @@ func (e *livenessEnv) diagnostics() string {
 		pins = append(pins, fmt.Sprintf("%d/%s:%v", owner.group, owner.name, set.spans))
 	}
 	return fmt.Sprintf("used %d of %d, underPressure %v, extents %v, checkpoint owners %v, pins %v",
-		e.store.quota.usedBytes(), livenessQuotaBytes, e.store.quota.underPressure(), extents, owners, pins)
+		e.store.quota.usedBytes(), e.store.quota.limit, e.store.quota.underPressure(), extents, owners, pins)
 }
 
 func (e *livenessEnv) extentCount() int {
 	e.store.mu.RLock()
 	defer e.store.mu.RUnlock()
 	return len(e.store.manifest.extents)
+}
+
+func (e *livenessEnv) activeExtent() journalSegmentExtent {
+	e.store.mu.RLock()
+	defer e.store.mu.RUnlock()
+	return e.store.manifest.extents[len(e.store.manifest.extents)-1]
+}
+
+// checkpointOwns reports whether the installed checkpoint retains entries in the extent.
+func (e *livenessEnv) checkpointOwns(id uint64) bool {
+	e.store.mu.RLock()
+	defer e.store.mu.RUnlock()
+	return len(e.store.checkpointOwners[id]) != 0
 }
 
 func (e *livenessEnv) firstExtentBase() int64 {
@@ -219,7 +243,11 @@ func livenessStuckSetup(t *testing.T, process bool) (*livenessEnv, *Group, *refT
 
 // livenessStuckSetupTo is livenessStuckSetup with the fill target chosen.
 func livenessStuckSetupTo(t *testing.T, process bool, fillTo func(*livenessEnv, func())) (*livenessEnv, *Group, *refTestMachine, uint64) {
-	env := newLivenessEnv(t, process)
+	return livenessStuckSetupIn(t, newLivenessEnv(t, process), fillTo)
+}
+
+// livenessStuckSetupIn is livenessStuckSetupTo on an env of the caller's.
+func livenessStuckSetupIn(t *testing.T, env *livenessEnv, fillTo func(*livenessEnv, func())) (*livenessEnv, *Group, *refTestMachine, uint64) {
 	machine := newRefTestMachine()
 	const groupID = 21
 	group := env.open(groupID, machine, true)
@@ -283,6 +311,55 @@ func TestLivenessWithoutAppends(t *testing.T) {
 		return !env.store.quota.underPressure() && livenessPinsOnlyStuck(env, machine, groupID)
 	})
 	machine.bodiesReadable(t, env.node)
+}
+
+// A quota of four extents, smaller than the reserve floor assumes: the
+// pressure line sits under two extents and the alarm clear line under one.
+// One stuck message pins a span of the first extent; every other message is
+// acked. A small configured quota must not wedge the node: it leaves
+// pressure and the alarm band as a quota of many extents does. The first
+// extent is freed by a
+// forced seal, whose fresh index drops the checkpoint entries that kept
+// the punch from it.
+//
+// Then live bodies fill an extent the installed checkpoint owns, and a
+// snapshot compacts those entries. A seal would free only the entries'
+// bytes, so pressure passes over that extent make no forced seal.
+func TestLivenessSmallQuotaLeavesPressure(t *testing.T) {
+	livenessModes(t, func(t *testing.T, process bool) {
+		env := newLivenessEnvAt(t, process, 64<<20, livenessQuotaBytes)
+		env, group, machine, groupID := livenessStuckSetupIn(t, env, (*livenessEnv).fillToPressure)
+		out := env.node.writer.file.(*journalSegmentOutput)
+		_, clearLine := journalAlarmThresholds(env.store.quota.limit, env.store.quota.streams)
+		env.driveUntil(15*time.Second, func() {
+			livenessTick(t, group)
+			proposeRef(t, group, refTestAck(0))
+		}, func() bool {
+			return env.used() < clearLine && livenessPinsOnlyStuck(env, machine, groupID)
+		})
+		machine.bodiesReadable(t, env.node)
+		seals := out.forcedSeals.Load()
+		require.NotZero(t, seals, "the wedge clears through a forced seal")
+
+		live := env.activeExtent()
+		env.fillToPressure(func() { proposeRef(t, group, refTestBody(livenessFillBytes-1, 'L')) })
+		require.NoError(t, waitTestLocalWrites(t.Context(), group))
+		require.Eventually(t, func() bool {
+			out.checkpointReady()
+			return env.checkpointOwns(live.id)
+		}, 10*time.Second, 10*time.Millisecond, "the rotation's checkpoint must own the live extent: %s", env.diagnostics())
+		require.NoError(t, group.Snapshot(t.Context()))
+		group.mu.Lock()
+		retained := len(group.store.state.entries)
+		group.mu.Unlock()
+		require.Zero(t, retained, "the snapshot compacts every entry")
+		require.True(t, env.store.quota.underPressure(), env.diagnostics())
+
+		waitPasses(t, out, 5)
+		require.Equal(t, seals, out.forcedSeals.Load(), "a seal would free only compacted entries: %s", env.diagnostics())
+		require.True(t, env.checkpointOwns(live.id), "the passes saw the stale owner: %s", env.diagnostics())
+		machine.bodiesReadable(t, env.node)
+	})
 }
 
 // Usage that sits inside the alarm band never reaches the pressure point, yet

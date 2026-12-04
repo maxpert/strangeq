@@ -44,6 +44,9 @@ type Server struct {
 	MetricsCollector   MetricsCollector
 	StartTime          time.Time
 	metricsCancel      context.CancelFunc
+	// metricsDone closes when the system-metrics collector exits. Shutdown
+	// joins it before closing storage; nil when no collector was started.
+	metricsDone chan struct{}
 
 	clusterDeadLetterCancel context.CancelFunc
 	clusterDeadLetterDone   chan struct{}
@@ -101,9 +104,10 @@ type Server struct {
 	// Tests set it small; production leaves it at the default.
 	depthLivenessProbe time.Duration
 
-	// alarmCancel stops the alarm monitor goroutine on shutdown; nil when the
-	// monitor was never started.
+	// alarmCancel stops the alarm monitor goroutine on shutdown and alarmDone
+	// closes when it has exited; both nil when the monitor was never started.
 	alarmCancel context.CancelFunc
+	alarmDone   chan struct{}
 
 	// generateConsumerTag overrides the source of server-generated consumer
 	// tags for THIS server. Nil in production, which is the whole contract:
@@ -251,13 +255,18 @@ func (s *Server) AlarmState() uint32 {
 	return s.alarmState.Load()
 }
 
-// Start starts the AMQP server
+// Start starts the AMQP server on the configured address.
 func (s *Server) Start() error {
 	listener, err := s.createListener()
 	if err != nil {
 		return err
 	}
+	return s.Serve(listener)
+}
 
+// Serve runs the broker on listener until Stop or Shutdown closes it. Every
+// background goroutine it starts is joined by Shutdown before storage closes.
+func (s *Server) Serve(listener net.Listener) error {
 	s.Mutex.Lock()
 	if s.ShuttingDown {
 		s.Mutex.Unlock()
@@ -294,13 +303,7 @@ func (s *Server) Start() error {
 		s.Log.Info("AMQP server listening", zap.String("addr", s.Addr))
 	}
 
-	// Start system metrics collection in background
-	if s.MetricsCollector != nil {
-		ctx, cancel := context.WithCancel(context.Background())
-		s.Mutex.Lock()
-		s.metricsCancel = cancel
-		s.Mutex.Unlock()
-		go s.startSystemMetricsCollection(ctx)
+	if s.startMetricsCollector() {
 		s.Log.Info("Started system metrics collection")
 	}
 
@@ -312,6 +315,28 @@ func (s *Server) Start() error {
 	}
 
 	return s.acceptLoop()
+}
+
+// startMetricsCollector spawns the system-metrics collector unless there is no
+// MetricsCollector or shutdown has begun, so a Shutdown that raced Serve never
+// leaves a collector it cannot join. Returns true when it started one.
+func (s *Server) startMetricsCollector() bool {
+	if s.MetricsCollector == nil {
+		return false
+	}
+	s.Mutex.Lock()
+	defer s.Mutex.Unlock()
+	if s.ShuttingDown {
+		return false
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	s.metricsCancel, s.metricsDone = cancel, done
+	go func() {
+		defer close(done)
+		s.startSystemMetricsCollection(ctx)
+	}()
+	return true
 }
 
 // createListener creates the appropriate listener based on TLS configuration.

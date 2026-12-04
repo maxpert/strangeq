@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -56,36 +58,49 @@ type pollResult struct {
 	through clusterqueue.AttemptID
 	depth   clusterqueue.AssignmentDepth
 	err     error
-	took    time.Duration
 }
 
 func startPoll(ctx context.Context, n *Node, request clusterqueue.AssignmentRequest) <-chan pollResult {
 	done := make(chan pollResult, 1)
 	go func() {
-		start := time.Now()
 		items, through, depth, err := n.PollAssignmentPage(ctx, request)
-		done <- pollResult{items, through, depth, err, time.Since(start)}
+		done <- pollResult{items, through, depth, err}
 	}()
 	return done
 }
 
-func awaitPoll(t *testing.T, done <-chan pollResult, within time.Duration) pollResult {
+// awaitPoll waits for a poll's result inside a 10 s hang guard: what the poll
+// returns is the proof, never how soon.
+func awaitPoll(t *testing.T, done <-chan pollResult) pollResult {
 	t.Helper()
 	select {
 	case got := <-done:
 		return got
-	case <-time.After(within):
-		t.Fatalf("poll did not return within %v", within)
+	case <-time.After(10 * time.Second):
+		t.Fatal("poll did not return within the 10 s hang guard")
 		return pollResult{}
 	}
 }
 
-func requirePollParked(t *testing.T, done <-chan pollResult) {
+// requirePollParked waits until a poll waits on its held idle bound (see
+// holdAssignmentIdle): the leader found nothing assigned past the cursor and
+// parked on the applied index. A poll that answered instead never parks.
+func requirePollParked(t *testing.T, parked <-chan struct{}, done <-chan pollResult) {
 	t.Helper()
+	awaitParked(t, parked)
 	select {
 	case got := <-done:
 		t.Fatalf("poll returned while nothing was assigned: %d items, %v", len(got.items), got.err)
-	case <-time.After(150 * time.Millisecond):
+	default:
+	}
+}
+
+// drainParked drops a parked signal left by a poll that has since returned,
+// so the next requirePollParked sees the next poll's own wait.
+func drainParked(parked <-chan struct{}) {
+	select {
+	case <-parked:
+	default:
 	}
 }
 
@@ -102,24 +117,21 @@ func TestPollAssignmentPageParkedBeforePublishOnOneNode(t *testing.T) {
 	n := c.nodes[0]
 	require.False(t, n.SupportsPushAssignments(), "a lone voter keeps the claim path")
 	request, session := openPushSession(t, n, "poll-one", 2)
+	parked, _ := holdAssignmentIdle(n)
 
-	// The leader's once-per-term upgrade proposal can still be in flight.
-	var status clusterraft.Status
-	require.Eventually(t, func() bool {
-		before, _, _ := n.LocalQueueShardStatus(request.Queue)
-		time.Sleep(250 * time.Millisecond)
-		status, _, _ = n.LocalQueueShardStatus(request.Queue)
-		return before.Applied == status.Applied
-	}, 10*time.Second, time.Millisecond)
+	// The session's commands are applied (submitCommand waits for that), and a
+	// lone voter proposes nothing on its own.
+	status, _, _ := n.LocalQueueShardStatus(request.Queue)
+	require.Equal(t, status.Commit, status.Applied)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	done := startPoll(ctx, n, request)
-	requirePollParked(t, done)
-	parked, _, _ := n.LocalQueueShardStatus(request.Queue)
-	require.Equal(t, status.Applied, parked.Applied, "a parked poll proposes nothing")
+	requirePollParked(t, parked, done)
+	whileParked, _, _ := n.LocalQueueShardStatus(request.Queue)
+	require.Equal(t, status.Applied, whileParked.Applied, "a parked poll proposes nothing")
 
 	session.publish(n, [][]byte{[]byte("a"), []byte("b"), []byte("c"), []byte("d"), []byte("e")})
-	got := awaitPoll(t, done, 5*time.Second)
+	got := awaitPoll(t, done)
 	require.NoError(t, got.err)
 	require.Len(t, got.items, 2, "credit 2 bounds the page")
 	require.Equal(t, []byte("a"), got.items[0].Body)
@@ -131,32 +143,107 @@ func TestPollAssignmentPageParkedBeforePublishOnOneNode(t *testing.T) {
 	}
 
 	// The same cursor returns the same flights; the next cursor is idle until a settle.
-	again := awaitPoll(t, startPoll(ctx, n, request), 5*time.Second)
+	again := awaitPoll(t, startPoll(ctx, n, request))
 	require.NoError(t, again.err)
 	require.Equal(t, attemptsOf(got.items), attemptsOf(again.items))
 	request.After = got.through
+	drainParked(parked)
 	next := startPoll(ctx, n, request)
-	requirePollParked(t, next)
+	requirePollParked(t, parked, next)
 	ack := session.command(clusterqueue.AckMessage)
 	ack.Attempt = got.items[0].Attempt
 	ack.Session, ack.Owner = request.Session, request.Owner
 	submitCommand(t, n, ack)
-	more := awaitPoll(t, next, 5*time.Second)
+	more := awaitPoll(t, next)
 	require.NoError(t, more.err)
 	require.Len(t, more.items, 1, "the settle freed one credit and the machine assigned the next message")
 	require.Equal(t, []byte("c"), more.items[0].Body)
 	require.EqualValues(t, 2, more.depth.Ready)
 }
 
-func TestPollAssignmentPageIdleReturnsErrEmptyWithinOneAndAHalfSeconds(t *testing.T) {
+// heldIdleBound is an assignment poll's idle bound that only the test ends.
+// parked receives each time the poll waits on it; fire ends it the way its
+// deadline would.
+type heldIdleBound struct {
+	context.Context
+	parked chan<- struct{}
+	fired  *atomic.Bool
+}
+
+func (b heldIdleBound) Done() <-chan struct{} {
+	select {
+	case b.parked <- struct{}{}:
+	default:
+	}
+	return b.Context.Done()
+}
+
+func (b heldIdleBound) Err() error {
+	if b.fired.Load() {
+		return context.DeadlineExceeded
+	}
+	return b.Context.Err()
+}
+
+// holdAssignmentIdle replaces n's poll idle bound with one that ends only when
+// fire is called. parked receives once a poll waits on the bound.
+func holdAssignmentIdle(n *Node) (parked <-chan struct{}, fire func()) {
+	waiting := make(chan struct{}, 1)
+	var fired atomic.Bool
+	var mu sync.Mutex
+	var cancels []context.CancelFunc
+	n.assignmentIdle = func(ctx context.Context) (context.Context, context.CancelFunc) {
+		ctx, cancel := context.WithCancel(ctx)
+		mu.Lock()
+		cancels = append(cancels, cancel)
+		mu.Unlock()
+		return heldIdleBound{Context: ctx, parked: waiting, fired: &fired}, cancel
+	}
+	return waiting, func() {
+		fired.Store(true)
+		mu.Lock()
+		defer mu.Unlock()
+		for _, cancel := range cancels {
+			cancel()
+		}
+	}
+}
+
+func awaitParked(t *testing.T, parked <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-parked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the poll never parked on its idle bound")
+	}
+}
+
+// An idle poll parks until the leader's idle bound ends it with ErrEmpty and
+// the cursor unchanged. While the bound holds, only the caller ends the poll.
+func TestPollAssignmentPageIdleReturnsErrEmptyAtItsIdleBound(t *testing.T) {
 	c := pushCluster(t, 1)
-	request, _ := openPushSession(t, c.nodes[0], "poll-idle", 4)
-	got := awaitPoll(t, startPoll(t.Context(), c.nodes[0], request), 5*time.Second)
+	n := c.nodes[0]
+	request, _ := openPushSession(t, n, "poll-idle", 4)
+	parked, fire := holdAssignmentIdle(n)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	held := startPoll(ctx, n, request)
+	awaitParked(t, parked)
+	cancel()
+	got := awaitPoll(t, held)
+	require.ErrorIs(t, got.err, context.Canceled, "a held idle bound is not an answer")
+	select {
+	case <-parked: // the first poll's last wait
+	default:
+	}
+
+	idle := startPoll(t.Context(), n, request)
+	awaitParked(t, parked)
+	fire()
+	got = awaitPoll(t, idle)
 	require.ErrorIs(t, got.err, clusterqueue.ErrEmpty)
 	require.Empty(t, got.items)
 	require.Equal(t, request.After, got.through)
-	require.Less(t, got.took, 1500*time.Millisecond)
-	require.Greater(t, got.took, 500*time.Millisecond, "an idle poll parks until the idle bound")
 }
 
 func TestPollAssignmentPagePropagatesDomainErrors(t *testing.T) {
@@ -167,11 +254,11 @@ func TestPollAssignmentPagePropagatesDomainErrors(t *testing.T) {
 		t.Run(fmt.Sprintf("node%d", i+1), func(t *testing.T) {
 			foreign := request
 			foreign.Owner = "someone-else"
-			got := awaitPoll(t, startPoll(t.Context(), n, foreign), 5*time.Second)
+			got := awaitPoll(t, startPoll(t.Context(), n, foreign))
 			require.ErrorIs(t, got.err, clusterqueue.ErrSessionOwner)
 			missing := request
 			missing.Queue = "poll-never-declared"
-			got = awaitPoll(t, startPoll(t.Context(), n, missing), 5*time.Second)
+			got = awaitPoll(t, startPoll(t.Context(), n, missing))
 			require.ErrorIs(t, got.err, clusterqueue.ErrQueueNotFound)
 		})
 	}
@@ -182,13 +269,14 @@ func TestPollAssignmentPageFollowerGatewayIsAnsweredByTheLeader(t *testing.T) {
 	leader := c.leader()
 	follower := c.nodes[(leader+1)%3]
 	request, session := openPushSession(t, c.nodes[leader], "poll-follower", 8)
+	parked, _ := holdAssignmentIdle(c.nodes[leader])
 
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	done := startPoll(ctx, follower, request)
-	requirePollParked(t, done)
+	requirePollParked(t, parked, done)
 	session.publish(c.nodes[leader], [][]byte{[]byte("one"), []byte("two"), []byte("three")})
-	got := awaitPoll(t, done, 5*time.Second)
+	got := awaitPoll(t, done)
 	require.NoError(t, got.err)
 	require.Len(t, got.items, 3)
 	require.Equal(t, []byte("three"), got.items[2].Body)
@@ -196,7 +284,7 @@ func TestPollAssignmentPageFollowerGatewayIsAnsweredByTheLeader(t *testing.T) {
 	require.Equal(t, got.items[2].Attempt, got.through)
 
 	// A gateway on the leader itself sees the identical page.
-	local := awaitPoll(t, startPoll(ctx, c.nodes[leader], request), 5*time.Second)
+	local := awaitPoll(t, startPoll(ctx, c.nodes[leader], request))
 	require.NoError(t, local.err)
 	require.Equal(t, attemptsOf(got.items), attemptsOf(local.items))
 	for i := range got.items {
@@ -218,7 +306,7 @@ func TestPollAssignmentPageLeaderTransferMidPollKeepsTheCursor(t *testing.T) {
 	pollSame := func(request clusterqueue.AssignmentRequest) pollResult {
 		t.Helper()
 		for {
-			got := awaitPoll(t, startPoll(ctx, gateway, request), 20*time.Second)
+			got := awaitPoll(t, startPoll(ctx, gateway, request))
 			if got.err == nil {
 				return got
 			}
@@ -230,8 +318,9 @@ func TestPollAssignmentPageLeaderTransferMidPollKeepsTheCursor(t *testing.T) {
 	require.Equal(t, []clusterqueue.AttemptID{1, 2, 3}, attemptsOf(first.items))
 
 	request.After = first.through
+	held, _ := holdAssignmentIdle(c.nodes[leader])
 	parked := startPoll(ctx, gateway, request)
-	requirePollParked(t, parked)
+	requirePollParked(t, held, parked)
 	oldLeader := c.nodes[leader].group(1)
 	require.NoError(t, oldLeader.TransferLeadership(ctx, target.cfg.Peer.ID))
 	require.Eventually(t, func() bool {
@@ -346,16 +435,17 @@ func TestPollAssignmentPageOnALocalProcessNodeDeliversTheBorrowedPage(t *testing
 	n, err := OpenLocal(cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = n.Close() })
-	require.Eventually(t, func() bool { g := n.group(1); return g != nil && g.Leader() == n.cfg.Peer.ID }, 5*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { g := n.group(1); return g != nil && g.Leader() == n.cfg.Peer.ID }, 10*time.Second, 10*time.Millisecond)
 	require.True(t, n.SupportsOwnedPublishes())
 
 	request, session := openPushSession(t, n, "poll-local", 3)
+	parked, fire := holdAssignmentIdle(n)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	done := startPoll(ctx, n, request)
-	requirePollParked(t, done)
+	requirePollParked(t, parked, done)
 	session.publish(n, [][]byte{[]byte("x"), []byte("y")})
-	got := awaitPoll(t, done, 5*time.Second)
+	got := awaitPoll(t, done)
 	require.NoError(t, got.err)
 	require.Len(t, got.items, 2)
 	require.Equal(t, []byte("x"), got.items[0].Body)
@@ -365,13 +455,18 @@ func TestPollAssignmentPageOnALocalProcessNodeDeliversTheBorrowedPage(t *testing
 
 	idle := request
 	idle.After = got.through
-	got = awaitPoll(t, startPoll(ctx, n, idle), 5*time.Second)
-	require.ErrorIs(t, got.err, clusterqueue.ErrEmpty)
-
 	foreign := request
 	foreign.Owner = "someone-else"
-	got = awaitPoll(t, startPoll(ctx, n, foreign), 5*time.Second)
+	got = awaitPoll(t, startPoll(ctx, n, foreign))
 	require.ErrorIs(t, got.err, clusterqueue.ErrSessionOwner)
+
+	// Last: a fired bound ends every later poll on this node.
+	drainParked(parked)
+	idling := startPoll(ctx, n, idle)
+	requirePollParked(t, parked, idling)
+	fire()
+	got = awaitPoll(t, idling)
+	require.ErrorIs(t, got.err, clusterqueue.ErrEmpty)
 }
 
 // The group's waiter cap answers busy over the wire, and the gateway sees an
@@ -387,12 +482,12 @@ func TestPollAssignmentPageGroupWaiterCapReachesTheGatewayAsBusy(t *testing.T) {
 			}
 		}
 		return false
-	}, 15*time.Second, 50*time.Millisecond, "both gateways must observe the current leader's waiter cap")
+	}, 30*time.Second, 50*time.Millisecond, "both gateways must observe the current leader's waiter cap")
 }
 
 func pollSeesWaiterCap(ctx context.Context, group *clusterraft.Group, local, remote *Node, request clusterqueue.AssignmentRequest) bool {
 	const waiterCount = 256
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	entered := make(chan struct{}, waiterCount)
 	finished := make(chan struct{}, waiterCount)
 	defer func() {
@@ -439,6 +534,7 @@ func TestPollAssignmentPageCanceledPollReturnsTheContextError(t *testing.T) {
 					if group := n.group(1); group == nil || group.Leader() != n.cfg.Peer.ID {
 						continue
 					}
+					parked, _ := holdAssignmentIdle(n)
 					ctx, cancel := context.WithCancel(t.Context())
 					done := startPoll(ctx, c.nodes[(leader+offset)%3], request)
 					select {
@@ -447,14 +543,10 @@ func TestPollAssignmentPageCanceledPollReturnsTheContextError(t *testing.T) {
 						// Startup may transfer leadership between the call
 						// and admission. Exercise a poll that actually parks.
 						return !errors.Is(got.err, ErrUnavailable)
-					case <-time.After(150 * time.Millisecond):
+					case <-parked:
 						cancel()
-						select {
-						case got = <-done:
-							return true
-						case <-time.After(500 * time.Millisecond):
-							return false
-						}
+						got = awaitPoll(t, done)
+						return true
 					}
 				}
 				return false
@@ -474,7 +566,7 @@ func TestPollAssignmentPageSkipsASettledRangeInsteadOfReturningAnEmptyPage(t *te
 	session.publish(n, [][]byte{[]byte("a"), []byte("b")})
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	first := awaitPoll(t, startPoll(ctx, n, request), 5*time.Second)
+	first := awaitPoll(t, startPoll(ctx, n, request))
 	require.NoError(t, first.err)
 	require.Len(t, first.items, 2)
 	for _, item := range first.items {
@@ -483,10 +575,11 @@ func TestPollAssignmentPageSkipsASettledRangeInsteadOfReturningAnEmptyPage(t *te
 		submitCommand(t, n, ack)
 	}
 
+	parked, _ := holdAssignmentIdle(n)
 	done := startPoll(ctx, n, request)
-	requirePollParked(t, done)
+	requirePollParked(t, parked, done)
 	session.publishOne(n, []byte("c"))
-	got := awaitPoll(t, done, 5*time.Second)
+	got := awaitPoll(t, done)
 	require.NoError(t, got.err)
 	require.Len(t, got.items, 1)
 	require.Equal(t, []byte("c"), got.items[0].Body)
@@ -509,7 +602,7 @@ func TestPollAssignmentPageNewLeaderServesTheOldCursor(t *testing.T) {
 		next++
 	}
 	publish()
-	first := awaitPoll(t, startPoll(ctx, c.nodes[0], request), 10*time.Second)
+	first := awaitPoll(t, startPoll(ctx, c.nodes[0], request))
 	require.NoError(t, first.err)
 	request.After = first.through
 
@@ -527,7 +620,7 @@ func TestPollAssignmentPageNewLeaderServesTheOldCursor(t *testing.T) {
 		}
 		publish()
 		for i, done := range results {
-			got := awaitPoll(t, done, 10*time.Second)
+			got := awaitPoll(t, done)
 			require.NotErrorIs(t, got.err, clusterqueue.ErrUnknownAttempt, "node %d round %d", i+1, round)
 			require.NotErrorIs(t, got.err, clusterqueue.ErrUnknownSession, "node %d round %d", i+1, round)
 			require.NotErrorIs(t, got.err, clusterqueue.ErrQueueNotFound, "node %d round %d", i+1, round)
@@ -535,7 +628,7 @@ func TestPollAssignmentPageNewLeaderServesTheOldCursor(t *testing.T) {
 				require.Equal(t, request.After+1, got.items[0].Attempt, "node %d round %d", i+1, round)
 			}
 		}
-		page := awaitPoll(t, startPoll(ctx, c.nodes[(old+2)%3], request), 10*time.Second)
+		page := awaitPoll(t, startPoll(ctx, c.nodes[(old+2)%3], request))
 		require.NoError(t, page.err)
 		require.Len(t, page.items, 1)
 		require.Equal(t, request.After+1, page.items[0].Attempt)

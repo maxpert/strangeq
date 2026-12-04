@@ -13,7 +13,7 @@ import (
 )
 
 func TestJournalRecentlyPublishedEntryAvoidsPayloadReallocation(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	dir := t.TempDir()
 	node := openTestJournalGroupNode(t, dir, nil)
@@ -38,16 +38,17 @@ func TestJournalRecentlyPublishedEntryAvoidsPayloadReallocation(t *testing.T) {
 	entries, err = group.store.Entries(index, index+1, 1<<20)
 	require.NoError(t, err)
 	require.NotNil(t, entries[0], "changing one returned slice must leave later reads intact")
-	measure := testing.Benchmark(func(b *testing.B) {
-		b.ReportAllocs()
-		for b.Loop() {
-			if _, err := group.store.Entries(index, index+1, 1<<20); err != nil {
-				b.Fatal(err)
-			}
-		}
-	})
-	require.Less(t, measure.AllocedBytesPerOp(), int64(len(body)/4),
-		"using the recently published entry should not decode and allocate its full payload again")
+	again, err := group.store.Entries(index, index+1, 1<<20)
+	require.NoError(t, err)
+	require.Same(t, entries[0], again[0], "reads return the recently published entry, not a decode of it")
+	require.Same(t, &entries[0].GetData()[0], &again[0].GetData()[0], "its payload is never allocated again")
+
+	// Control: past the cache a read decodes, so the payload is a new allocation.
+	node.recentEntries.clear()
+	decoded, err := group.store.Entries(index, index+1, 1<<20)
+	require.NoError(t, err)
+	require.NotSame(t, &entries[0].GetData()[0], &decoded[0].GetData()[0])
+	require.Equal(t, entries[0].GetData(), decoded[0].GetData())
 }
 
 func TestJournalRecentEntryCacheFollowsPublishedUncommittedReplacement(t *testing.T) {

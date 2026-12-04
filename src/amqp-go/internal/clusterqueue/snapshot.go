@@ -31,6 +31,8 @@ const (
 // journal references are shared because their contents remain immutable.
 func (m *Machine) CloneForSnapshot() Machine {
 	captured := *m
+	// A capture is encoded, never applied: it has no head expiries to tell.
+	captured.headExpiry = nil
 	captured.state.Queues = maps.Clone(m.state.Queues)
 	captured.state.DeadLetters = maps.Clone(m.state.DeadLetters)
 	captured.state.deadLetterPending = maps.Clone(m.state.deadLetterPending)
@@ -85,6 +87,14 @@ func (m *Machine) Restore(data []byte) error { return m.RestoreRefs(data, nil, n
 func (m *Machine) swapState(state *machineState) {
 	old := Machine{state: m.state}
 	m.state = *state
+	if m.headExpiry != nil {
+		for name, q := range old.state.Queues {
+			m.forgetHead(name, q)
+		}
+		for name, q := range m.state.Queues {
+			m.noteHead(name, q)
+		}
+	}
 	old.ReleaseJournalSources()
 }
 

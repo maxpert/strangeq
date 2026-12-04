@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/maxpert/amqp-go/internal/cluster"
@@ -181,6 +182,7 @@ func describeReady(t *testing.T, fake *uncertainSubmitter, queue string) uint64 
 func (r *dedupRig) drain() []string {
 	r.t.Helper()
 	var bodies []string
+	r.t.Cleanup(func() { r.b.RequeueGetDeliveries("audit") }) // ends the get session's renewals
 	for {
 		message, _, _, err := r.b.GetMessageForGetOwned(r.queue, true, "audit")
 		require.NoError(r.t, err)
@@ -285,24 +287,26 @@ func TestClusterPublishResolvesLostReplyWithAckSingleRecord(t *testing.T) {
 }
 
 func TestClusterPublishResubmitsWhenNotStored(t *testing.T) {
-	r := newDedupRig(t, true)
-	r.plan = onlyKind(clusterqueue.PublishBatch, 1, faultLoseBeforeApply)
-	require.NoError(t, r.publish("a", "b", "c"))
-	acked, nacked := r.confirms(3)
-	require.Equal(t, []uint64{1, 2, 3}, acked)
-	require.Empty(t, nacked)
+	synctest.Test(t, func(t *testing.T) {
+		r := newDedupRig(t, true)
+		r.plan = onlyKind(clusterqueue.PublishBatch, 1, faultLoseBeforeApply)
+		require.NoError(t, r.publish("a", "b", "c"))
+		acked, nacked := r.confirms(3)
+		require.Equal(t, []uint64{1, 2, 3}, acked)
+		require.Empty(t, nacked)
 
-	batches := r.log.of(clusterqueue.PublishBatch)
-	require.Len(t, batches, 2, "the unstored batch is submitted again")
-	require.Equal(t, batches[0].PublisherTag().ID, batches[1].PublisherTag().ID)
-	require.EqualValues(t, batches[0].PublisherTag().Seq+3, batches[1].PublisherTag().Seq, "the resubmission takes fresh sequences")
-	require.Len(t, r.log.of(clusterqueue.FencePublishes), 1)
+		batches := r.log.of(clusterqueue.PublishBatch)
+		require.Len(t, batches, 2, "the unstored batch is submitted again")
+		require.Equal(t, batches[0].PublisherTag().ID, batches[1].PublisherTag().ID)
+		require.EqualValues(t, batches[0].PublisherTag().Seq+3, batches[1].PublisherTag().Seq, "the resubmission takes fresh sequences")
+		require.Len(t, r.log.of(clusterqueue.FencePublishes), 1)
 
-	require.NoError(t, r.fake.replayLate())
-	require.Equal(t, []string{"a", "b", "c"}, r.drain(), "the fenced late copy stores nothing")
-	require.EqualValues(t, 1, r.b.PublishResolutions())
-	require.Zero(t, r.b.PublishResolvedStored())
-	r.requireNoFrames(50 * time.Millisecond)
+		require.NoError(t, r.fake.replayLate())
+		require.Equal(t, []string{"a", "b", "c"}, r.drain(), "the fenced late copy stores nothing")
+		require.EqualValues(t, 1, r.b.PublishResolutions())
+		require.Zero(t, r.b.PublishResolvedStored())
+		r.requireNoFrames(50 * time.Millisecond)
+	})
 }
 
 func TestClusterPublishResubmitsSingleRecordWhenNotStored(t *testing.T) {
@@ -459,61 +463,65 @@ func TestClusterPublishUnresolvableFenceNacks(t *testing.T) {
 }
 
 func TestClusterPublishConsumerConnectionBoundsFence(t *testing.T) {
-	r := newDedupRig(t, true)
-	r.ch.Consumers["c"] = &protocol.Consumer{}
-	r.plan = func(c clusterqueue.QueueCommand, n int) faultMode {
-		switch {
-		case c.Kind == clusterqueue.PublishBatch && n == 1:
-			return faultApplyLoseReply
-		case c.Kind == clusterqueue.FencePublishes:
-			return faultLoseBeforeApply
+	synctest.Test(t, func(t *testing.T) {
+		r := newDedupRig(t, true)
+		r.ch.Consumers["c"] = &protocol.Consumer{}
+		r.plan = func(c clusterqueue.QueueCommand, n int) faultMode {
+			switch {
+			case c.Kind == clusterqueue.PublishBatch && n == 1:
+				return faultApplyLoseReply
+			case c.Kind == clusterqueue.FencePublishes:
+				return faultLoseBeforeApply
+			}
+			return faultPass
 		}
-		return faultPass
-	}
-	start := time.Now()
-	require.NoError(t, r.publish("a", "b"))
-	elapsed := time.Since(start)
-	acked, nacked := r.confirms(2)
-	require.Empty(t, acked)
-	require.ElementsMatch(t, []uint64{1, 2}, nacked, "an unresolved publish nacks; it is not a max-length refusal")
-	require.GreaterOrEqual(t, elapsed, clusterRPCDeadline-300*time.Millisecond)
-	require.Less(t, elapsed, clusterRPCDeadline+2*time.Second, "a consuming connection resolves for 4 s, not until it closes")
-	require.GreaterOrEqual(t, len(r.log.of(clusterqueue.FencePublishes)), 4, "at least three backoffs")
-	require.EqualValues(t, 1, r.b.PublishUnresolved())
+		start := time.Now()
+		require.NoError(t, r.publish("a", "b"))
+		elapsed := time.Since(start)
+		acked, nacked := r.confirms(2)
+		require.Empty(t, acked)
+		require.ElementsMatch(t, []uint64{1, 2}, nacked, "an unresolved publish nacks; it is not a max-length refusal")
+		require.GreaterOrEqual(t, elapsed, clusterRPCDeadline-300*time.Millisecond)
+		require.Less(t, elapsed, clusterRPCDeadline+2*time.Second, "a consuming connection resolves for 4 s, not until it closes")
+		require.GreaterOrEqual(t, len(r.log.of(clusterqueue.FencePublishes)), 4, "at least three backoffs")
+		require.EqualValues(t, 1, r.b.PublishUnresolved())
+	})
 }
 
 func TestClusterPublishChannelCloseAbortsResolution(t *testing.T) {
 	for _, consumer := range []bool{false, true} {
 		t.Run(fmt.Sprintf("consumer=%v", consumer), func(t *testing.T) {
-			r := newDedupRig(t, true)
-			if consumer {
-				r.ch.Consumers["c"] = &protocol.Consumer{}
-			}
-			r.plan = func(c clusterqueue.QueueCommand, n int) faultMode {
-				switch {
-				case c.Kind == clusterqueue.PublishBatch && n == 1:
-					return faultLoseBeforeApply
-				case c.Kind == clusterqueue.FencePublishes:
-					return faultBusy
+			synctest.Test(t, func(t *testing.T) {
+				r := newDedupRig(t, true)
+				if consumer {
+					r.ch.Consumers["c"] = &protocol.Consumer{}
 				}
-				return faultPass
-			}
-			rt := r.srv.runtimeFor(r.conn)
-			r.add("", r.queue, "a", "b", "c")
-			done := make(chan error, 1)
-			go func() { done <- r.burst.flush() }()
-			require.Eventually(t, func() bool { return len(r.log.of(clusterqueue.FencePublishes)) >= 2 }, 5*time.Second, 5*time.Millisecond)
-			rt.abortChannel(r.ch.ID)
-			select {
-			case err := <-done:
-				require.NoError(t, err)
-			case <-time.After(2 * time.Second):
-				t.Fatal("channel close did not end the resolution")
-			}
-			r.requireNoFrames(100 * time.Millisecond)
-			require.NoError(t, r.fake.replayLate())
-			require.EqualValues(t, 3, r.describe(), "the copy that reached the log stores once")
-			require.Len(t, r.log.of(clusterqueue.PublishBatch), 1, "nothing is resubmitted after the abort")
+				r.plan = func(c clusterqueue.QueueCommand, n int) faultMode {
+					switch {
+					case c.Kind == clusterqueue.PublishBatch && n == 1:
+						return faultLoseBeforeApply
+					case c.Kind == clusterqueue.FencePublishes:
+						return faultBusy
+					}
+					return faultPass
+				}
+				rt := r.srv.runtimeFor(r.conn)
+				r.add("", r.queue, "a", "b", "c")
+				done := make(chan error, 1)
+				go func() { done <- r.burst.flush() }()
+				require.Eventually(t, func() bool { return len(r.log.of(clusterqueue.FencePublishes)) >= 2 }, 5*time.Second, 5*time.Millisecond)
+				rt.abortChannel(r.ch.ID)
+				select {
+				case err := <-done:
+					require.NoError(t, err)
+				case <-time.After(2 * time.Second):
+					t.Fatal("channel close did not end the resolution")
+				}
+				r.requireNoFrames(100 * time.Millisecond)
+				require.NoError(t, r.fake.replayLate())
+				require.EqualValues(t, 3, r.describe(), "the copy that reached the log stores once")
+				require.Len(t, r.log.of(clusterqueue.PublishBatch), 1, "nothing is resubmitted after the abort")
+			})
 		})
 	}
 }
@@ -521,32 +529,34 @@ func TestClusterPublishChannelCloseAbortsResolution(t *testing.T) {
 func TestClusterPublishConsumerConnectionCloseAbortsResolution(t *testing.T) {
 	for _, consumer := range []bool{false, true} {
 		t.Run(fmt.Sprintf("consumer=%v", consumer), func(t *testing.T) {
-			r := newDedupRig(t, true)
-			if consumer {
-				r.ch.Consumers["c"] = &protocol.Consumer{}
-			}
-			r.plan = func(c clusterqueue.QueueCommand, n int) faultMode {
-				switch {
-				case c.Kind == clusterqueue.PublishBatch && n == 1:
-					return faultApplyLoseReply
-				case c.Kind == clusterqueue.FencePublishes:
-					return faultBusy
+			synctest.Test(t, func(t *testing.T) {
+				r := newDedupRig(t, true)
+				if consumer {
+					r.ch.Consumers["c"] = &protocol.Consumer{}
 				}
-				return faultPass
-			}
-			rt := r.srv.runtimeFor(r.conn)
-			r.add("", r.queue, "a", "b", "c")
-			done := make(chan error, 1)
-			go func() { done <- r.burst.flush() }()
-			require.Eventually(t, func() bool { return len(r.log.of(clusterqueue.FencePublishes)) >= 2 }, 5*time.Second, 5*time.Millisecond)
-			rt.requestClose()
-			select {
-			case err := <-done:
-				require.NoError(t, err)
-			case <-time.After(2 * time.Second):
-				t.Fatal("connection close did not end the resolution")
-			}
-			r.requireNoFrames(100 * time.Millisecond)
+				r.plan = func(c clusterqueue.QueueCommand, n int) faultMode {
+					switch {
+					case c.Kind == clusterqueue.PublishBatch && n == 1:
+						return faultApplyLoseReply
+					case c.Kind == clusterqueue.FencePublishes:
+						return faultBusy
+					}
+					return faultPass
+				}
+				rt := r.srv.runtimeFor(r.conn)
+				r.add("", r.queue, "a", "b", "c")
+				done := make(chan error, 1)
+				go func() { done <- r.burst.flush() }()
+				require.Eventually(t, func() bool { return len(r.log.of(clusterqueue.FencePublishes)) >= 2 }, 5*time.Second, 5*time.Millisecond)
+				rt.requestClose()
+				select {
+				case err := <-done:
+					require.NoError(t, err)
+				case <-time.After(2 * time.Second):
+					t.Fatal("connection close did not end the resolution")
+				}
+				r.requireNoFrames(100 * time.Millisecond)
+			})
 		})
 	}
 }
@@ -554,13 +564,15 @@ func TestClusterPublishConsumerConnectionCloseAbortsResolution(t *testing.T) {
 func TestClusterPublishNonConfirmPublishResolves(t *testing.T) {
 	for name, mode := range map[string]faultMode{"stored": faultApplyLoseReply, "not stored": faultLoseBeforeApply} {
 		t.Run(name, func(t *testing.T) {
-			r := newDedupRig(t, false)
-			r.plan = onlyKind(clusterqueue.PublishBatch, 1, mode)
-			require.NoError(t, r.publish("a", "b", "c"), "no connection error for a resolved publish")
-			require.NoError(t, r.fake.replayLate())
-			require.Equal(t, []string{"a", "b", "c"}, r.drain())
-			require.Len(t, r.log.of(clusterqueue.FencePublishes), 1)
-			r.requireNoFrames(20 * time.Millisecond)
+			synctest.Test(t, func(t *testing.T) {
+				r := newDedupRig(t, false)
+				r.plan = onlyKind(clusterqueue.PublishBatch, 1, mode)
+				require.NoError(t, r.publish("a", "b", "c"), "no connection error for a resolved publish")
+				require.NoError(t, r.fake.replayLate())
+				require.Equal(t, []string{"a", "b", "c"}, r.drain())
+				require.Len(t, r.log.of(clusterqueue.FencePublishes), 1)
+				r.requireNoFrames(20 * time.Millisecond)
+			})
 		})
 	}
 }
@@ -571,30 +583,32 @@ func TestClusterPublishNonConfirmPublishResolves(t *testing.T) {
 func TestClusterPublishNonConfirmUnresolvedKeepsConnection(t *testing.T) {
 	for name, bodies := range map[string][]string{"batch": {"a", "b"}, "single record": {"a"}} {
 		t.Run(name, func(t *testing.T) {
-			r := newDedupRig(t, false)
-			spy := &wireSpy{}
-			r.srv.MetricsCollector = spy
-			kind := clusterqueue.PublishBatch
-			if len(bodies) == 1 {
-				kind = clusterqueue.PublishMessage
-			}
-			r.plan = func(c clusterqueue.QueueCommand, n int) faultMode {
-				switch {
-				case c.Kind == kind && n == 1:
-					return faultApplyLoseReply
-				case c.Kind == clusterqueue.FencePublishes:
-					return faultRefuse
+			synctest.Test(t, func(t *testing.T) {
+				r := newDedupRig(t, false)
+				spy := &wireSpy{}
+				r.srv.MetricsCollector = spy
+				kind := clusterqueue.PublishBatch
+				if len(bodies) == 1 {
+					kind = clusterqueue.PublishMessage
 				}
-				return faultPass
-			}
-			require.NoError(t, r.publish(bodies...))
-			require.EqualValues(t, 1, r.b.PublishUnresolved())
-			require.EqualValues(t, len(bodies), spy.pubRefusedUnres.Load(), "one count per refused publish")
-			r.plan = nil
-			require.NoError(t, r.publish("next"))
-			require.Contains(t, r.drain(), "next")
-			require.EqualValues(t, len(bodies), spy.pubRefusedUnres.Load())
-			r.requireNoFrames(20 * time.Millisecond)
+				r.plan = func(c clusterqueue.QueueCommand, n int) faultMode {
+					switch {
+					case c.Kind == kind && n == 1:
+						return faultApplyLoseReply
+					case c.Kind == clusterqueue.FencePublishes:
+						return faultRefuse
+					}
+					return faultPass
+				}
+				require.NoError(t, r.publish(bodies...))
+				require.EqualValues(t, 1, r.b.PublishUnresolved())
+				require.EqualValues(t, len(bodies), spy.pubRefusedUnres.Load(), "one count per refused publish")
+				r.plan = nil
+				require.NoError(t, r.publish("next"))
+				require.Contains(t, r.drain(), "next")
+				require.EqualValues(t, len(bodies), spy.pubRefusedUnres.Load())
+				r.requireNoFrames(20 * time.Millisecond)
+			})
 		})
 	}
 }
@@ -616,25 +630,27 @@ func TestClusterPublishBigBodyResolvesWithConsumerBudget(t *testing.T) {
 }
 
 func TestClusterPublishBigBodyResolveIsBoundedLikeAConsumer(t *testing.T) {
-	r := newDedupRig(t, true)
-	r.plan = func(c clusterqueue.QueueCommand, n int) faultMode {
-		switch {
-		case c.Kind == clusterqueue.PublishMessage && n == 1:
-			return faultApplyLoseReply
-		case c.Kind == clusterqueue.FencePublishes:
-			return faultLoseBeforeApply
+	synctest.Test(t, func(t *testing.T) {
+		r := newDedupRig(t, true)
+		r.plan = func(c clusterqueue.QueueCommand, n int) faultMode {
+			switch {
+			case c.Kind == clusterqueue.PublishMessage && n == 1:
+				return faultApplyLoseReply
+			case c.Kind == clusterqueue.FencePublishes:
+				return faultLoseBeforeApply
+			}
+			return faultPass
 		}
-		return faultPass
-	}
-	body := make([]byte, clusterqueue.MaxPublishBatchBytes+1)
-	start := time.Now()
-	require.NoError(t, r.srv.processCompleteMessageWithBurst(r.conn, r.ch.ID, makeDurablePendingMessage("", r.queue, string(body)), r.burst))
-	elapsed := time.Since(start)
-	_, nacked := r.confirms(1)
-	require.Equal(t, []uint64{1}, nacked)
-	require.GreaterOrEqual(t, elapsed, clusterRPCDeadline-300*time.Millisecond)
-	require.Less(t, elapsed, clusterRPCDeadline+2*time.Second, "the big-body path holds its frame processor for 4 s, not until it closes")
-	require.EqualValues(t, 1, r.b.PublishUnresolved())
+		body := make([]byte, clusterqueue.MaxPublishBatchBytes+1)
+		start := time.Now()
+		require.NoError(t, r.srv.processCompleteMessageWithBurst(r.conn, r.ch.ID, makeDurablePendingMessage("", r.queue, string(body)), r.burst))
+		elapsed := time.Since(start)
+		_, nacked := r.confirms(1)
+		require.Equal(t, []uint64{1}, nacked)
+		require.GreaterOrEqual(t, elapsed, clusterRPCDeadline-300*time.Millisecond)
+		require.Less(t, elapsed, clusterRPCDeadline+2*time.Second, "the big-body path holds its frame processor for 4 s, not until it closes")
+		require.EqualValues(t, 1, r.b.PublishUnresolved())
+	})
 }
 
 // Each attempt lost before the log is fenced, found not stored and resubmitted
@@ -662,24 +678,26 @@ func TestClusterPublishResubmitsUntilAnAttemptLands(t *testing.T) {
 }
 
 func TestClusterPublishBurstSharesOneResolveBudget(t *testing.T) {
-	r := newDedupRig(t, true)
-	r.ch.Consumers["c"] = &protocol.Consumer{}
-	start := time.Now()
-	r.plan = func(c clusterqueue.QueueCommand, n int) faultMode {
-		switch {
-		case c.Kind == clusterqueue.PublishBatch:
-			return faultLoseBeforeApply
-		case c.Kind == clusterqueue.FencePublishes && c.PublisherTag().Seq == 1 && time.Since(start) < 300*time.Millisecond:
-			return faultBusy
-		case c.Kind == clusterqueue.FencePublishes && c.PublisherTag().Seq != 1:
-			return faultBusy
+	synctest.Test(t, func(t *testing.T) {
+		r := newDedupRig(t, true)
+		r.ch.Consumers["c"] = &protocol.Consumer{}
+		start := time.Now()
+		r.plan = func(c clusterqueue.QueueCommand, n int) faultMode {
+			switch {
+			case c.Kind == clusterqueue.PublishBatch:
+				return faultLoseBeforeApply
+			case c.Kind == clusterqueue.FencePublishes && c.PublisherTag().Seq == 1 && time.Since(start) < 300*time.Millisecond:
+				return faultBusy
+			case c.Kind == clusterqueue.FencePublishes && c.PublisherTag().Seq != 1:
+				return faultBusy
+			}
+			return faultPass
 		}
-		return faultPass
-	}
-	require.NoError(t, r.publish("a", "b"))
-	r.confirms(2)
-	require.Less(t, time.Since(start), clusterRPCDeadline+500*time.Millisecond, "the second fence shares the first one's deadline")
-	require.EqualValues(t, 1, r.b.PublishUnresolved())
+		require.NoError(t, r.publish("a", "b"))
+		r.confirms(2)
+		require.Less(t, time.Since(start), clusterRPCDeadline+500*time.Millisecond, "the second fence shares the first one's deadline")
+		require.EqualValues(t, 1, r.b.PublishUnresolved())
+	})
 }
 
 // refusingSubmitter refuses the first n publishes before the log.
@@ -741,28 +759,32 @@ func TestClusterPublishUnavailablePastBudgetNacksUncounted(t *testing.T) {
 	for name, bodies := range map[string][]string{"batch": {"a", "b"}, "single record": {"a"}} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			r, _ := newRefusingRig(t, 1<<40, true)
-			r.ch.Consumers["c"] = &protocol.Consumer{}
-			start := time.Now()
-			require.NoError(t, r.publish(bodies...))
-			acked, nacked := r.confirms(len(bodies))
-			require.Empty(t, acked)
-			require.Len(t, nacked, len(bodies))
-			require.Less(t, time.Since(start), clusterRPCDeadline+time.Second)
-			require.Zero(t, r.b.PublishUnresolved(), "nothing was stored, so the nack is not unresolved")
-			require.Empty(t, r.drain())
+			synctest.Test(t, func(t *testing.T) {
+				r, _ := newRefusingRig(t, 1<<40, true)
+				r.ch.Consumers["c"] = &protocol.Consumer{}
+				start := time.Now()
+				require.NoError(t, r.publish(bodies...))
+				acked, nacked := r.confirms(len(bodies))
+				require.Empty(t, acked)
+				require.Len(t, nacked, len(bodies))
+				require.Less(t, time.Since(start), clusterRPCDeadline+time.Second)
+				require.Zero(t, r.b.PublishUnresolved(), "nothing was stored, so the nack is not unresolved")
+				require.Empty(t, r.drain())
+			})
 		})
 	}
 	t.Run("no confirm", func(t *testing.T) {
 		t.Parallel()
-		r, _ := newRefusingRig(t, 1<<40, false)
-		r.ch.Consumers["c"] = &protocol.Consumer{}
-		spy := &wireSpy{}
-		r.srv.MetricsCollector = spy
-		require.NoError(t, r.publish("a", "b"), "a refused unconfirmed publish keeps the connection")
-		require.EqualValues(t, 2, spy.pubRefusedUnres.Load())
-		require.Zero(t, r.b.PublishUnresolved())
-		r.requireNoFrames(20 * time.Millisecond)
+		synctest.Test(t, func(t *testing.T) {
+			r, _ := newRefusingRig(t, 1<<40, false)
+			r.ch.Consumers["c"] = &protocol.Consumer{}
+			spy := &wireSpy{}
+			r.srv.MetricsCollector = spy
+			require.NoError(t, r.publish("a", "b"), "a refused unconfirmed publish keeps the connection")
+			require.EqualValues(t, 2, spy.pubRefusedUnres.Load())
+			require.Zero(t, r.b.PublishUnresolved())
+			r.requireNoFrames(20 * time.Millisecond)
+		})
 	})
 }
 
@@ -825,21 +847,23 @@ func TestClusterPublishUnavailableWindowResetsAfterAnAttemptGetsThrough(t *testi
 }
 
 func TestClusterPublishUnavailableWaitEndsOnClose(t *testing.T) {
-	r, _ := newRefusingRig(t, 1<<40, true)
-	r.ch.Consumers["c"] = &protocol.Consumer{}
-	rt := r.srv.runtimeFor(r.conn)
-	r.add("", r.queue, "a", "b")
-	done := make(chan error, 1)
-	go func() { done <- r.burst.flush() }()
-	time.Sleep(100 * time.Millisecond)
-	rt.requestClose()
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(2 * time.Second):
-		t.Fatal("close did not end the unavailable retry")
-	}
-	r.requireNoFrames(50 * time.Millisecond)
+	synctest.Test(t, func(t *testing.T) {
+		r, _ := newRefusingRig(t, 1<<40, true)
+		r.ch.Consumers["c"] = &protocol.Consumer{}
+		rt := r.srv.runtimeFor(r.conn)
+		r.add("", r.queue, "a", "b")
+		done := make(chan error, 1)
+		go func() { done <- r.burst.flush() }()
+		time.Sleep(100 * time.Millisecond)
+		rt.requestClose()
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("close did not end the unavailable retry")
+		}
+		r.requireNoFrames(50 * time.Millisecond)
+	})
 }
 
 // leaderlessSubmitter refuses publishes before the log until a leader appears
@@ -906,24 +930,26 @@ func TestClusterPublishLeaderlessShardNacksWithinOneDeadline(t *testing.T) {
 	for _, tc := range leaderlessCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			r, sub := newLeaderlessRig(t, time.Time{}, tc.route)
-			r.ch.Consumers["c"] = &protocol.Consumer{}
-			start := time.Now()
-			require.NoError(t, r.publish(tc.bodies...))
-			elapsed := time.Since(start)
-			acked, nacked := r.confirms(len(tc.bodies))
-			require.Empty(t, acked)
-			require.Len(t, nacked, len(tc.bodies))
-			require.GreaterOrEqual(t, elapsed, clusterRPCDeadline-300*time.Millisecond, "a leader election still gets its window")
-			require.Less(t, elapsed, clusterRPCDeadline+time.Second, "a lasting partition nacks within one RPC deadline")
-			if tc.route {
-				require.EqualValues(t, 1, sub.attempts.Load(), "an attempt refused for its whole deadline is not retried")
-			} else {
-				require.Greater(t, sub.attempts.Load(), int64(1), "a fast refusal is retried inside the window")
-			}
-			require.Zero(t, r.b.PublishUnresolved(), "nothing was stored, so the nack is not unresolved")
-			require.Empty(t, r.log.of(clusterqueue.FencePublishes), "a refusal before the log needs no fence")
-			require.Empty(t, r.drain())
+			synctest.Test(t, func(t *testing.T) {
+				r, sub := newLeaderlessRig(t, time.Time{}, tc.route)
+				r.ch.Consumers["c"] = &protocol.Consumer{}
+				start := time.Now()
+				require.NoError(t, r.publish(tc.bodies...))
+				elapsed := time.Since(start)
+				acked, nacked := r.confirms(len(tc.bodies))
+				require.Empty(t, acked)
+				require.Len(t, nacked, len(tc.bodies))
+				require.GreaterOrEqual(t, elapsed, clusterRPCDeadline-300*time.Millisecond, "a leader election still gets its window")
+				require.Less(t, elapsed, clusterRPCDeadline+time.Second, "a lasting partition nacks within one RPC deadline")
+				if tc.route {
+					require.EqualValues(t, 1, sub.attempts.Load(), "an attempt refused for its whole deadline is not retried")
+				} else {
+					require.Greater(t, sub.attempts.Load(), int64(1), "a fast refusal is retried inside the window")
+				}
+				require.Zero(t, r.b.PublishUnresolved(), "nothing was stored, so the nack is not unresolved")
+				require.Empty(t, r.log.of(clusterqueue.FencePublishes), "a refusal before the log needs no fence")
+				require.Empty(t, r.drain())
+			})
 		})
 	}
 }
@@ -935,21 +961,23 @@ func TestClusterPublishShortElectionAcks(t *testing.T) {
 	for _, tc := range leaderlessCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			r, sub := newLeaderlessRig(t, time.Now().Add(election), tc.route)
-			start := time.Now()
-			require.NoError(t, r.publish(tc.bodies...))
-			elapsed := time.Since(start)
-			acked, nacked := r.confirms(len(tc.bodies))
-			require.Len(t, acked, len(tc.bodies))
-			require.Empty(t, nacked)
-			require.GreaterOrEqual(t, elapsed, election-100*time.Millisecond)
-			require.Less(t, elapsed, clusterRPCDeadline)
-			if !tc.route {
-				require.Greater(t, sub.attempts.Load(), int64(1))
-			}
-			require.Equal(t, tc.bodies, r.drain())
-			require.Zero(t, r.b.PublishUnresolved())
-			require.Empty(t, r.log.of(clusterqueue.FencePublishes))
+			synctest.Test(t, func(t *testing.T) {
+				r, sub := newLeaderlessRig(t, time.Now().Add(election), tc.route)
+				start := time.Now()
+				require.NoError(t, r.publish(tc.bodies...))
+				elapsed := time.Since(start)
+				acked, nacked := r.confirms(len(tc.bodies))
+				require.Len(t, acked, len(tc.bodies))
+				require.Empty(t, nacked)
+				require.GreaterOrEqual(t, elapsed, election-100*time.Millisecond)
+				require.Less(t, elapsed, clusterRPCDeadline)
+				if !tc.route {
+					require.Greater(t, sub.attempts.Load(), int64(1))
+				}
+				require.Equal(t, tc.bodies, r.drain())
+				require.Zero(t, r.b.PublishUnresolved())
+				require.Empty(t, r.log.of(clusterqueue.FencePublishes))
+			})
 		})
 	}
 }
@@ -1084,49 +1112,53 @@ func TestClusterPublishOwnedRouteCarriesTags(t *testing.T) {
 }
 
 func TestClusterPublishResolveStopsOnDefiniteFailure(t *testing.T) {
-	fake := &uncertainSubmitter{}
-	var fences int
-	b := NewClusterBroker(clusterSubmitFunc(func(ctx context.Context, key string, data []byte) ([]byte, error) {
-		if c, err := clusterqueue.DecodeCommand(data); err == nil && c.Kind == clusterqueue.FencePublishes {
-			fences++
-			return nil, fmt.Errorf("oversize")
-		}
-		return fake.Submit(ctx, key, data)
-	}))
-	tag := clusterqueue.PublishTag{ID: clusterqueue.EnqueuerID{1, 2}, Seq: 1, T: time.Now().UnixMilli()}
-	start := time.Now()
-	_, err := b.resolvePublishes(&capacityWaiter{resolveBudget: 5 * time.Second}, clusterTarget{Queue: "q"}, tag, 1)
-	require.ErrorIs(t, err, errPublishUnresolved)
-	require.Equal(t, 1, fences, "an error that is neither busy, unavailable nor uncertain is not retried")
-	require.Less(t, time.Since(start), time.Second)
-	require.EqualValues(t, 1, b.PublishUnresolved())
+	synctest.Test(t, func(t *testing.T) {
+		fake := &uncertainSubmitter{}
+		var fences int
+		b := NewClusterBroker(clusterSubmitFunc(func(ctx context.Context, key string, data []byte) ([]byte, error) {
+			if c, err := clusterqueue.DecodeCommand(data); err == nil && c.Kind == clusterqueue.FencePublishes {
+				fences++
+				return nil, fmt.Errorf("oversize")
+			}
+			return fake.Submit(ctx, key, data)
+		}))
+		tag := clusterqueue.PublishTag{ID: clusterqueue.EnqueuerID{1, 2}, Seq: 1, T: time.Now().UnixMilli()}
+		start := time.Now()
+		_, err := b.resolvePublishes(&capacityWaiter{resolveBudget: 5 * time.Second}, clusterTarget{Queue: "q"}, tag, 1)
+		require.ErrorIs(t, err, errPublishUnresolved)
+		require.Equal(t, 1, fences, "an error that is neither busy, unavailable nor uncertain is not retried")
+		require.Less(t, time.Since(start), time.Second)
+		require.EqualValues(t, 1, b.PublishUnresolved())
 
-	w := &capacityWaiter{resolveBudget: 5 * time.Second}
-	until, bounded := w.resolveDeadline()
-	require.True(t, bounded)
-	require.WithinDuration(t, time.Now().Add(5*time.Second), until, time.Second, "a waiter without done uses its budget")
-	again, _ := w.resolveDeadline()
-	require.Equal(t, until, again, "the deadline is set once")
-	_, bounded = (&capacityWaiter{done: make(chan struct{}), resolveBudget: 5 * time.Second}).resolveDeadline()
-	require.False(t, bounded, "a publishing connection's waiter resolves until it closes")
+		w := &capacityWaiter{resolveBudget: 5 * time.Second}
+		until, bounded := w.resolveDeadline()
+		require.True(t, bounded)
+		require.WithinDuration(t, time.Now().Add(5*time.Second), until, time.Second, "a waiter without done uses its budget")
+		again, _ := w.resolveDeadline()
+		require.Equal(t, until, again, "the deadline is set once")
+		_, bounded = (&capacityWaiter{done: make(chan struct{}), resolveBudget: 5 * time.Second}).resolveDeadline()
+		require.False(t, bounded, "a publishing connection's waiter resolves until it closes")
+	})
 }
 
 func TestClusterPublishUnavailableWaitEndsOnCloseSingleRecord(t *testing.T) {
-	r, _ := newRefusingRig(t, 1<<40, true)
-	r.ch.Consumers["c"] = &protocol.Consumer{}
-	rt := r.srv.runtimeFor(r.conn)
-	r.add("", r.queue, "a")
-	done := make(chan error, 1)
-	go func() { done <- r.burst.flush() }()
-	time.Sleep(100 * time.Millisecond)
-	rt.requestClose()
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(2 * time.Second):
-		t.Fatal("close did not end the unavailable retry")
-	}
-	r.requireNoFrames(50 * time.Millisecond)
+	synctest.Test(t, func(t *testing.T) {
+		r, _ := newRefusingRig(t, 1<<40, true)
+		r.ch.Consumers["c"] = &protocol.Consumer{}
+		rt := r.srv.runtimeFor(r.conn)
+		r.add("", r.queue, "a")
+		done := make(chan error, 1)
+		go func() { done <- r.burst.flush() }()
+		time.Sleep(100 * time.Millisecond)
+		rt.requestClose()
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("close did not end the unavailable retry")
+		}
+		r.requireNoFrames(50 * time.Millisecond)
+	})
 }
 
 func TestClusterPublishResolvedAckSurfacesWireFailure(t *testing.T) {
@@ -1149,32 +1181,34 @@ func TestClusterPublishResolvedAckSurfacesWireFailure(t *testing.T) {
 // connection does not consume is held the same way: its fence is retried for
 // as long as the connection lives, however long the shard takes to answer.
 func TestClusterPublishHeldUntilTheFenceAnswers(t *testing.T) {
-	const hold = 1500 * time.Millisecond
-	r := newDedupRig(t, true)
-	var held atomic.Bool
-	held.Store(true)
-	r.plan = func(c clusterqueue.QueueCommand, n int) faultMode {
-		switch {
-		case c.Kind == clusterqueue.PublishBatch && n == 1:
-			return faultApplyLoseReply
-		case c.Kind == clusterqueue.FencePublishes && held.Load():
-			return faultLoseBeforeApply
+	synctest.Test(t, func(t *testing.T) {
+		const hold = 1500 * time.Millisecond
+		r := newDedupRig(t, true)
+		var held atomic.Bool
+		held.Store(true)
+		r.plan = func(c clusterqueue.QueueCommand, n int) faultMode {
+			switch {
+			case c.Kind == clusterqueue.PublishBatch && n == 1:
+				return faultApplyLoseReply
+			case c.Kind == clusterqueue.FencePublishes && held.Load():
+				return faultLoseBeforeApply
+			}
+			return faultPass
 		}
-		return faultPass
-	}
-	r.add("", r.queue, "a", "b", "c")
-	done := make(chan error, 1)
-	go func() { done <- r.burst.flush() }()
-	r.requireNoFrames(hold)
-	held.Store(false)
-	acked, nacked := r.confirms(3)
-	require.Equal(t, []uint64{1, 2, 3}, acked)
-	require.Empty(t, nacked)
-	require.NoError(t, <-done)
-	require.Zero(t, r.b.PublishUnresolved())
-	require.GreaterOrEqual(t, len(r.log.of(clusterqueue.FencePublishes)), 3, "the fence was retried through the hold")
-	require.Len(t, r.log.of(clusterqueue.PublishBatch), 1, "the stored attempt is never resubmitted")
-	require.EqualValues(t, 3, r.describe())
+		r.add("", r.queue, "a", "b", "c")
+		done := make(chan error, 1)
+		go func() { done <- r.burst.flush() }()
+		r.requireNoFrames(hold)
+		held.Store(false)
+		acked, nacked := r.confirms(3)
+		require.Equal(t, []uint64{1, 2, 3}, acked)
+		require.Empty(t, nacked)
+		require.NoError(t, <-done)
+		require.Zero(t, r.b.PublishUnresolved())
+		require.GreaterOrEqual(t, len(r.log.of(clusterqueue.FencePublishes)), 3, "the fence was retried through the hold")
+		require.Len(t, r.log.of(clusterqueue.PublishBatch), 1, "the stored attempt is never resubmitted")
+		require.EqualValues(t, 3, r.describe())
+	})
 }
 
 // A shard without a leader holds a publisher on a connection that does not
@@ -1184,19 +1218,21 @@ func TestClusterPublishHeldWhileTheShardIsLeaderless(t *testing.T) {
 	for name, bodies := range map[string][]string{"batch": {"a", "b"}, "single record": {"a"}} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			r, sub := newRefusingRig(t, 1<<40, true)
-			r.add("", r.queue, bodies...)
-			done := make(chan error, 1)
-			go func() { done <- r.burst.flush() }()
-			r.requireNoFrames(clusterRPCDeadline + time.Second)
-			sub.refuse.Store(0)
-			acked, nacked := r.confirms(len(bodies))
-			require.Len(t, acked, len(bodies))
-			require.Empty(t, nacked)
-			require.NoError(t, <-done)
-			require.Equal(t, bodies, r.drain())
-			require.Zero(t, r.b.PublishUnresolved())
-			require.Empty(t, r.log.of(clusterqueue.FencePublishes), "a refusal before the log needs no fence")
+			synctest.Test(t, func(t *testing.T) {
+				r, sub := newRefusingRig(t, 1<<40, true)
+				r.add("", r.queue, bodies...)
+				done := make(chan error, 1)
+				go func() { done <- r.burst.flush() }()
+				r.requireNoFrames(clusterRPCDeadline + time.Second)
+				sub.refuse.Store(0)
+				acked, nacked := r.confirms(len(bodies))
+				require.Len(t, acked, len(bodies))
+				require.Empty(t, nacked)
+				require.NoError(t, <-done)
+				require.Equal(t, bodies, r.drain())
+				require.Zero(t, r.b.PublishUnresolved())
+				require.Empty(t, r.log.of(clusterqueue.FencePublishes), "a refusal before the log needs no fence")
+			})
 		})
 	}
 }

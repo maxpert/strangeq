@@ -93,6 +93,12 @@ func NewClusterHotPayloadMachine(cache *clusterqueue.HotPayloadCache) *ClusterMa
 	return &ClusterMachine{queues: clusterqueue.NewHotPayloadMachine(cache), exchangeStats: new(exchangeStats)}
 }
 
+// WatchHeadExpiry hands the queue machine this replica's head expiry watcher,
+// which the cluster node arms its expiry timers from.
+func (m *ClusterMachine) WatchHeadExpiry(w clusterqueue.HeadExpiryWatcher) {
+	m.queues.WatchHeadExpiry(w)
+}
+
 // QueueStats reports the queue machine's counters with the exchange entries
 // this machine applied in slot 0, which no queue command kind uses. The caller
 // serializes it with apply, as Group.ObserveMachine does.

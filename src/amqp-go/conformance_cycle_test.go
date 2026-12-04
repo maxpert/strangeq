@@ -73,9 +73,11 @@ func TestConformance_ExpiredCycleDropsOnQueueNameMatch(t *testing.T) {
 
 	// After expiry, the dead-letter would re-enter A, which is already in the
 	// x-death cycle set → dropped. Queue must drain to empty and stay empty.
-	require.Eventually(t, func() bool { return queueDepth(t, ch, aQ) == 0 }, 8*time.Second, 100*time.Millisecond,
-		"expired self-cycle message must be dropped, leaving A empty")
-	time.Sleep(1500 * time.Millisecond) // if it re-looped it would oscillate; confirm it stays gone
+	// Wait for the expiry, then for the dead letter to be routed or dropped:
+	// only then is A's depth final.
+	require.Eventually(t, func() bool { return queueDepth(t, ch, aQ) == 0 }, 10*time.Second, 100*time.Millisecond,
+		"the self-cycle message must expire out of A")
+	b.settleDeadLetters(t, aQ)
 	assert.Equal(t, 0, queueDepth(t, ch, aQ), "expired self-cycle must not re-loop")
 	lockLog(t, "expired-self-cycle final depth", 0)
 }
@@ -106,8 +108,9 @@ func TestConformance_FanoutMixedCycle(t *testing.T) {
 	reason, _ := assertXDeathEntryTypes(t, deaths[0], false)
 	assert.Equal(t, reasonExpired, reason)
 
-	// A (cyclic) must not retain a re-looped copy.
-	require.Eventually(t, func() bool { return queueDepth(t, ch, aQ) == 0 }, 8*time.Second, 100*time.Millisecond,
-		"cyclic fanout target A must be dropped")
+	// A (cyclic) must not retain a re-looped copy, once its dead letter is
+	// routed or dropped.
+	b.settleDeadLetters(t, aQ)
+	assert.Equal(t, 0, queueDepth(t, ch, aQ), "cyclic fanout target A must be dropped")
 	lockLog(t, "fanout-mixed A final depth", 0)
 }

@@ -24,10 +24,7 @@ package server
 import (
 	"context"
 	"fmt"
-	"os"
-	"os/exec"
 	"runtime"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -434,37 +431,24 @@ func TestLeaseTokenZeroValueNoop(t *testing.T) {
 	tok.BrokerDone() // zero token still a no-op
 }
 
-// ---- heap no-growth under GOGC=off (subprocess; catches slow per-slot leaks) ----
+// ---- the completion path returns every slot and allocates nothing ----
 
+// A publish's lease ends through the two-party join (Transfer, BrokerDone,
+// ServerDone), not Abort. Every slot of a wave returns to the free list, a
+// second wave of the same size reuses them without a new page, and the cycle
+// allocates nothing, so no per-publish allocation can be retained.
 func TestPublishLeaseMemoryNoSlowLeak(t *testing.T) {
-	if testing.Short() {
-		t.Skip("memory subprocess in short mode")
-	}
-	if os.Getenv("SQ_LEASE_MEM_CHILD") != "1" {
-		// Parent: re-exec this test binary in a controlled child whose
-		// environment turns GC off entirely, so any retained per-publish
-		// allocation shows up as monotonic heap growth between waves.
-		cmd := exec.Command(os.Args[0], "-test.run", "^TestPublishLeaseMemoryNoSlowLeak$", "-test.v", "-test.timeout=120s")
-		cmd.Env = append(os.Environ(), "SQ_LEASE_MEM_CHILD=1", "GOGC=off", "GOMAXPROCS=1")
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("subprocess failed: %v\n%s", err, out)
-		}
-		if !strings.Contains(string(out), "SUBPROCESS-PASS") {
-			t.Fatalf("subprocess did not pass:\n%s", out)
-		}
-		return
-	}
-	// Child path: two identical waves. If any allocation held by the cycle
-	// were retained, heap-after-wave-2 would exceed heap-after-wave-1.
 	l := NewPublishLimiter(1 << 30)
-	runWave := func() {
+	freeSlots := func() int {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		return len(l.freeList)
+	}
+	wave := func() {
 		var toks [2000]protocol.PublishLeaseToken
 		for i := range toks {
 			tok, err := l.Reserve(context.Background(), "c", 512)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			toks[i] = tok
 		}
 		for _, tok := range toks {
@@ -473,18 +457,23 @@ func TestPublishLeaseMemoryNoSlowLeak(t *testing.T) {
 			tok.ServerDone()
 		}
 	}
-	runtime.GC()
-	var m0, m1 runtime.MemStats
-	runWave()
-	time.Sleep(50 * time.Millisecond) // settle pending releases
-	runtime.GC()
-	runtime.ReadMemStats(&m0)
-	runWave()
-	time.Sleep(50 * time.Millisecond)
-	runtime.GC()
-	runtime.ReadMemStats(&m1)
-	if m1.HeapAlloc > m0.HeapAlloc+1<<20 {
-		t.Fatalf("heap grew across identical waves: %d -> %d (GOGC=off)\nSUBPROCESS-FAIL", m0.HeapAlloc, m1.HeapAlloc)
-	}
-	fmt.Println("SUBPROCESS-PASS")
+	wave()
+	pages := l.slotPagesForTest()
+	require.Equal(t, pages*leaseSlotsPerPage, freeSlots(), "every slot of the wave is free again")
+	wave()
+	require.Equal(t, pages, l.slotPagesForTest(), "a second wave reuses the slots")
+	require.Equal(t, pages*leaseSlotsPerPage, freeSlots())
+	used, _, waiters := l.Stats()
+	require.Zero(t, used)
+	require.Zero(t, waiters)
+	allocs := testing.AllocsPerRun(1000, func() {
+		tok, err := l.Reserve(context.Background(), "c", 512)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tok.Transfer()
+		tok.BrokerDone()
+		tok.ServerDone()
+	})
+	require.Zero(t, allocs, "the completion cycle allocates nothing")
 }

@@ -66,13 +66,15 @@ func watchTransports(t *testing.T, run func(t *testing.T, cfg clusterwire.Config
 	}
 }
 
-func startWatchedPeer(t *testing.T, cfg clusterwire.Config, boot uint64) *watchedPeer {
+// startWatchedPeer serves node 2, boot 100, behind a relay the test can
+// freeze, retarget and drop.
+func startWatchedPeer(t *testing.T, cfg *clusterwire.Config) *watchedPeer {
 	t.Helper()
-	server, err := clusterwire.NewServer(cfg, statusOnly{boot: boot})
+	server, err := clusterwire.NewServer(*cfg, statusOnly{boot: 100})
 	require.NoError(t, err)
 	require.NoError(t, server.Start())
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = server.Close(ctx)
 	})
@@ -154,18 +156,19 @@ func (p *watchedPeer) kill() {
 	p.drop(false)
 }
 
-func (p *watchedPeer) freeze(d time.Duration) {
+// freeze stops every relayed byte, both ways, until thaw is called.
+func (p *watchedPeer) freeze() (thaw func()) {
 	p.mu.Lock()
 	gate := make(chan struct{})
 	p.frozen = gate
 	p.mu.Unlock()
-	time.AfterFunc(d, func() { close(gate) })
+	return func() { close(gate) }
 }
 
 // startWatcher runs one watcher of node 2 at address and returns its outcomes.
-func startWatcher(t *testing.T, cfg clusterwire.Config, address string) (*Node, <-chan probeOutcome) {
+func startWatcher(t *testing.T, cfg *clusterwire.Config, address string) (watcher *Node, seen <-chan probeOutcome) {
 	t.Helper()
-	client, err := clusterwire.NewClient(cfg)
+	client, err := clusterwire.NewClient(*cfg)
 	require.NoError(t, err)
 	n := &Node{}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -180,28 +183,35 @@ func startWatcher(t *testing.T, cfg clusterwire.Config, address string) (*Node, 
 	return n, outcomes
 }
 
-func nextOutcome(t *testing.T, outcomes <-chan probeOutcome, within time.Duration) probeOutcome {
+// nextOutcome waits for the watcher's next outcome. The wait is a hang
+// guard: which outcome comes, and in what order, is the proof, never how
+// soon. {refused, lost} in particular has one source, a refused burst dial
+// of the endpoint of a stream the peer's side ended; a refusal reached any
+// other way, a redial on the pause, carries no lost.
+func nextOutcome(t *testing.T, outcomes <-chan probeOutcome) probeOutcome {
 	t.Helper()
 	select {
 	case o := <-outcomes:
 		return o
-	case <-time.After(within):
-		t.Fatalf("no outcome within %v", within)
+	case <-time.After(10 * time.Second):
+		t.Fatal("no outcome within the 10 s hang guard")
 		return probeOutcome{}
 	}
 }
 
 // A killed peer's stream ends and its port refuses: the verdict on its boot
 // comes from that one stream end and one refused dial, with no tick and no
-// second refusal sample.
+// second refusal sample. The outcome {refused, lost} is the proof: only a
+// burst dial after the peer's side ended the stream yields it, and one such
+// outcome is a verdict.
 func TestWatchKillIsProof(t *testing.T) {
 	t.Parallel()
 	watchTransports(t, func(t *testing.T, cfg clusterwire.Config) {
-		peer := startWatchedPeer(t, cfg, 100)
-		_, outcomes := startWatcher(t, cfg, peer.address())
-		require.Equal(t, probeOutcome{node: 2, boot: 100}, nextOutcome(t, outcomes, 5*time.Second))
+		peer := startWatchedPeer(t, &cfg)
+		_, outcomes := startWatcher(t, &cfg, peer.address())
+		require.Equal(t, probeOutcome{node: 2, boot: 100}, nextOutcome(t, outcomes))
 		peer.kill()
-		require.Equal(t, probeOutcome{node: 2, refused: true, lost: true}, nextOutcome(t, outcomes, time.Second))
+		require.Equal(t, probeOutcome{node: 2, refused: true, lost: true}, nextOutcome(t, outcomes))
 		h := gatewayHealth{self: clusterqueue.Gateway{Node: 1, Boot: 1}}
 		h.record(probeOutcome{node: 2, boot: 100})
 		require.True(t, h.record(probeOutcome{node: 2, refused: true, lost: true}), "the verdict changes")
@@ -219,11 +229,11 @@ func TestWatchLossWithListenerAliveIsNoVerdict(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			watchTransports(t, func(t *testing.T, cfg clusterwire.Config) {
-				peer := startWatchedPeer(t, cfg, 100)
-				n, outcomes := startWatcher(t, cfg, peer.address())
-				require.Equal(t, probeOutcome{node: 2, boot: 100}, nextOutcome(t, outcomes, 5*time.Second))
+				peer := startWatchedPeer(t, &cfg)
+				n, outcomes := startWatcher(t, &cfg, peer.address())
+				require.Equal(t, probeOutcome{node: 2, boot: 100}, nextOutcome(t, outcomes))
 				peer.drop(reset)
-				require.Equal(t, probeOutcome{node: 2, boot: 100}, nextOutcome(t, outcomes, 5*time.Second),
+				require.Equal(t, probeOutcome{node: 2, boot: 100}, nextOutcome(t, outcomes),
 					"re-verified, no refusal")
 				require.EqualValues(t, 1, n.watchLostAlive.Load())
 			})
@@ -237,23 +247,19 @@ func TestWatchLossWithListenerAliveIsNoVerdict(t *testing.T) {
 func TestWatchPauseIsNoEvidence(t *testing.T) {
 	t.Parallel()
 	watchTransports(t, func(t *testing.T, cfg clusterwire.Config) {
-		peer := startWatchedPeer(t, cfg, 100)
-		n, outcomes := startWatcher(t, cfg, peer.address())
-		require.Equal(t, probeOutcome{node: 2, boot: 100}, nextOutcome(t, outcomes, 5*time.Second))
-		peer.freeze(3 * time.Second)
-		deadline := time.After(3 * time.Second)
-		for {
-			select {
-			case o := <-outcomes:
-				require.False(t, o.refused, "outcome %+v during a pause", o)
-				continue
-			case <-deadline:
-			}
-			break
-		}
+		peer := startWatchedPeer(t, &cfg)
+		n, outcomes := startWatcher(t, &cfg, peer.address())
+		require.Equal(t, probeOutcome{node: 2, boot: 100}, nextOutcome(t, outcomes))
+		thaw := peer.freeze()
+		// The stream falls silent and ends by the watcher's own deadline; the
+		// redial reaches the frozen relay and times out. That dial's outcome
+		// is the first the pause produces, and it is no evidence.
+		o := nextOutcome(t, outcomes)
+		require.Equal(t, probeOutcome{node: 2}, o, "outcome during a pause")
 		require.Zero(t, n.watchLostAlive.Load(), "an own close is no loss")
-		for o := nextOutcome(t, outcomes, 5*time.Second); o.boot == 0; o = nextOutcome(t, outcomes, 5*time.Second) {
-			require.False(t, o.refused)
+		thaw()
+		for o := nextOutcome(t, outcomes); o.boot == 0; o = nextOutcome(t, outcomes) {
+			require.False(t, o.refused, "outcome %+v after a pause", o)
 		}
 		require.Zero(t, n.watchLostAlive.Load(), "re-verified after the pause, and the silence was no loss")
 	})
@@ -293,13 +299,13 @@ func TestWatchBurstCoversAClosingListener(t *testing.T) {
 }
 
 // startStatusServer serves status as node 2 and returns its address.
-func startStatusServer(t *testing.T, cfg clusterwire.Config, status statusOnly) string {
+func startStatusServer(t *testing.T, cfg *clusterwire.Config, status statusOnly) string {
 	t.Helper()
-	server, err := clusterwire.NewServer(cfg, status)
+	server, err := clusterwire.NewServer(*cfg, status)
 	require.NoError(t, err)
 	require.NoError(t, server.Start())
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = server.Close(ctx)
 	})
@@ -312,12 +318,12 @@ func startStatusServer(t *testing.T, cfg clusterwire.Config, status statusOnly) 
 func TestWatchRestartJudgesOnlyOldBoot(t *testing.T) {
 	t.Parallel()
 	watchTransports(t, func(t *testing.T, cfg clusterwire.Config) {
-		peer := startWatchedPeer(t, cfg, 100)
-		_, outcomes := startWatcher(t, cfg, peer.address())
-		require.Equal(t, probeOutcome{node: 2, boot: 100}, nextOutcome(t, outcomes, 5*time.Second))
-		peer.retarget(startStatusServer(t, cfg, statusOnly{boot: 200, notReady: true}))
+		peer := startWatchedPeer(t, &cfg)
+		_, outcomes := startWatcher(t, &cfg, peer.address())
+		require.Equal(t, probeOutcome{node: 2, boot: 100}, nextOutcome(t, outcomes))
+		peer.retarget(startStatusServer(t, &cfg, statusOnly{boot: 200, notReady: true}))
 		peer.drop(false)
-		require.Equal(t, probeOutcome{node: 2, boot: 200}, nextOutcome(t, outcomes, 5*time.Second),
+		require.Equal(t, probeOutcome{node: 2, boot: 200}, nextOutcome(t, outcomes),
 			"the new boot answers the redial before it is ready")
 		h := gatewayHealth{self: clusterqueue.Gateway{Node: 1, Boot: 1}}
 		h.record(probeOutcome{node: 2, boot: 100})
@@ -360,14 +366,14 @@ func TestWatchDialsTheLostEndpoint(t *testing.T) {
 	cfg := clusterwire.Config{Listen: "127.0.0.1:0", ClusterID: "watch", Timeout: 5 * time.Second,
 		Token: base64.RawURLEncoding.EncodeToString(make([]byte, 32)),
 		TLS:   &tls.Config{Certificates: donor.TLS.Certificates, RootCAs: roots}}
-	peer := startWatchedPeer(t, cfg, 100)
+	peer := startWatchedPeer(t, &cfg)
 	_, port, err := net.SplitHostPort(peer.address())
 	require.NoError(t, err)
-	_, outcomes := startWatcher(t, cfg, net.JoinHostPort("example.com", port))
-	require.Equal(t, probeOutcome{node: 2, boot: 100}, nextOutcome(t, outcomes, 5*time.Second))
+	_, outcomes := startWatcher(t, &cfg, net.JoinHostPort("example.com", port))
+	require.Equal(t, probeOutcome{node: 2, boot: 100}, nextOutcome(t, outcomes))
 	resolvable.Store(false)
 	peer.kill()
-	require.Equal(t, probeOutcome{node: 2, refused: true, lost: true}, nextOutcome(t, outcomes, 2*time.Second))
+	require.Equal(t, probeOutcome{node: 2, refused: true, lost: true}, nextOutcome(t, outcomes))
 }
 
 // serveTestName answers DNS over a stream for name: A 127.0.0.1 while

@@ -177,8 +177,8 @@ func TestReadinessFromServer_NilHealth(t *testing.T) {
 }
 
 // TestHealthStatusFunc checks that Server.Health() (an interfaces.HealthStatus) feeds
-// /health readiness through a single mapping: "healthy" is ready, any
-// other status is not, and recorded Errors surface in the message.
+// /health readiness through a single mapping: "healthy" is ready, and any
+// other status is not and is named in the message.
 func TestHealthStatusFunc(t *testing.T) {
 	assert.Nil(t, HealthStatusFunc(nil))
 
@@ -191,13 +191,6 @@ func TestHealthStatusFunc(t *testing.T) {
 		return interfaces.HealthStatus{Status: "degraded"}
 	})
 	assert.ErrorContains(t, degraded(), "degraded")
-
-	withErrors := HealthStatusFunc(func() interfaces.HealthStatus {
-		return interfaces.HealthStatus{Status: "unhealthy", Errors: []string{"wal replay incomplete"}}
-	})
-	err := withErrors()
-	assert.ErrorContains(t, err, "unhealthy")
-	assert.ErrorContains(t, err, "wal replay incomplete")
 }
 
 func TestCollector_RecordAuthFailure(t *testing.T) {

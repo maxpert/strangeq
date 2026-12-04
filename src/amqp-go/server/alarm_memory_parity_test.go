@@ -40,8 +40,13 @@ func TestResourceAlarmsAlwaysRunWithDefaults(t *testing.T) {
 	require.Equal(t, uint64(50_000_000), th.diskFloorBytes)
 	require.Equal(t, uint64(50_000_000), th.diskClearBytes)
 
-	s, _ := startWireServer(t, nil, nil)
+	s, addr := startWireServer(t, nil, nil)
 	require.NotNil(t, s.alarm, "a default standalone broker runs its alarm monitor")
+	// Serve starts the monitor before its accept loop, so a completed
+	// handshake means the start has happened.
+	conn, err := amqp.Dial("amqp://guest:guest@" + addr + "/")
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
 	s.Mutex.Lock()
 	running := s.alarmCancel != nil
 	s.Mutex.Unlock()

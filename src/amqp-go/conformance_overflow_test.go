@@ -66,7 +66,8 @@ func TestConformance_OverflowRejectPublish(t *testing.T) {
 		// This publish is refused; on a plain (no-confirm, no-mandatory) channel
 		// the client is told nothing and the message is silently dropped.
 		require.NoError(t, ch.PublishWithContext(t.Context(), "", q, false, false, amqp.Publishing{Body: []byte("b")}))
-		time.Sleep(300 * time.Millisecond)
+		// readyCount's basic.get on the same channel is answered after both
+		// publishes reached the queue, refused or not.
 		assert.Equal(t, 1, readyCount(t, ch, q), "refused publish on a plain channel is silently dropped")
 	})
 
@@ -123,8 +124,8 @@ func TestConformance_OverflowRejectPublish(t *testing.T) {
 		lockLog(t, "fanout-any-full confirm.Ack", c2.Ack)
 
 		// Whatever the confirm verdict, lock the observable side effect: how many
-		// copies landed in the unbounded target.
-		time.Sleep(300 * time.Millisecond)
+		// copies landed in the unbounded target. The confirm is sent once every
+		// target answered, so the copies are already where they will stay.
 		openDepth := readyCount(t, ch, open)
 		lockLog(t, "fanout-any-full open-target depth", openDepth)
 

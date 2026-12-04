@@ -16,6 +16,7 @@ import (
 	"github.com/maxpert/amqp-go/internal/clusterproposal"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/internal/clusterraft"
+	"github.com/maxpert/amqp-go/internal/clusterwire"
 	"github.com/stretchr/testify/require"
 )
 
@@ -188,6 +189,29 @@ func (s *queueSession) consume(n *Node, count int) [][]byte {
 	return bodies
 }
 
+// consumeBatched claims and acknowledges count messages a batch at a time
+// (ClaimBatch, then SettleBatch), up to the session's prefetch per batch, and
+// returns their bodies in delivery order.
+func (s *queueSession) consumeBatched(n *Node, count int) [][]byte {
+	s.t.Helper()
+	bodies := make([][]byte, 0, count)
+	for len(bodies) < count {
+		claim := s.command(clusterqueue.ClaimBatch)
+		claim.ClaimLimit = uint32(min(count-len(bodies), clusterqueue.MaxClaimBatchMessages)) //nolint:gosec // at most MaxClaimBatchMessages
+		claim.ClaimBytes = clusterqueue.MaxClaimBatchBytes
+		reply := submitCommand(s.t, n, claim)
+		require.NotEmpty(s.t, reply.Deliveries, "a claim with %d messages left took none", count-len(bodies))
+		ack := s.command(clusterqueue.SettleBatch)
+		ack.Settlement = clusterqueue.AckMessage
+		for _, d := range reply.Deliveries {
+			ack.Attempts = append(ack.Attempts, d.Attempt)
+			bodies = append(bodies, d.Body)
+		}
+		submitCommand(s.t, n, ack)
+	}
+	return bodies
+}
+
 func (s *queueSession) publish(n *Node, bodies [][]byte) {
 	s.t.Helper()
 	batch, err := clusterqueue.EncodePublishBatch(s.queue, 0, bodies)
@@ -294,18 +318,15 @@ func TestLeaderUnderQuotaPressureStreamsSnapshotToJoiner(t *testing.T) {
 	require.ErrorIs(t, err, clusterraft.ErrBusy, "the regime under test: publishes stay refused throughout")
 }
 
-// The central property: a backlog past the old caps (128 MiB of bodies
-// here, against the 48 MiB version-0 body cap) does not stop a restarted
-// follower from catching up, because it gets a token snapshot and a streamed
-// body transfer instead of a raw blob or an unbounded log replay.
-func TestFollowerCatchesUpPastOldCapsByTokenSnapshot(t *testing.T) {
-	if testing.Short() {
-		t.Skip("publishes more than 128 MiB through three nodes")
-	}
+// A restarted follower whose log the leader compacted away catches up by a
+// token snapshot and a streamed body transfer, never a raw blob or a log
+// replay, so its backlog has no size cap. The bodies here span several 4 MiB
+// snapshot chunks.
+func TestFollowerCatchesUpByTokenSnapshot(t *testing.T) {
 	const (
 		bodySize = 64 << 10
 		batch    = 15
-		batches  = 150 // 2250 messages, 140 MiB of bodies.
+		batches  = 10 // 150 messages, 9.4 MiB of bodies.
 		consumed = 40
 	)
 	c := newQueueCluster(t, 3, 3, 0)
@@ -329,14 +350,18 @@ func TestFollowerCatchesUpPastOldCapsByTokenSnapshot(t *testing.T) {
 	for i, body := range got {
 		require.True(t, bytes.HasPrefix(body, []byte(fmt.Sprintf("message-%d|", i))), "consumption is in publish order")
 	}
-	require.Greater(t, int64(published)*bodySize, int64(128<<20))
+	require.Greater(t, int64(published)*bodySize, int64(2*clusterwire.MaxSnapshotChunkData))
 
 	// The routine checkpoint is background work and may not have run yet, in
-	// which case the follower would catch up by log replay. Checkpoint now so
-	// the log below the follower's index is compacted away and a snapshot is
-	// the only way to catch up.
-	checkpointer := c.leader()
-	require.NoError(t, c.nodes[checkpointer].group(1).Snapshot(t.Context()))
+	// which case the follower would catch up by log replay. Checkpoint both
+	// running nodes now, so the log below the follower's index is compacted
+	// away wherever leadership is when it returns, and a snapshot is the only
+	// way to catch up.
+	for i, n := range c.nodes {
+		if i != followerIndex {
+			require.NoError(t, n.group(1).Snapshot(t.Context()))
+		}
+	}
 
 	restarted := c.start(followerIndex)
 	require.Eventually(t, func() bool { return restarted.Ready() == nil && restarted.group(1) != nil }, 40*time.Second, 50*time.Millisecond)

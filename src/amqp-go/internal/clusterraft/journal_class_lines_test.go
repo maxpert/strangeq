@@ -66,6 +66,7 @@ type classLinesRig struct {
 	q       *journalSegmentQuota
 	g       *Group
 	maxCmd  int64
+	buf     []byte // zeroed, maxCmd long: a leader's command is a prefix of it
 	pending []classLinesCharge
 	floor   int64
 }
@@ -82,7 +83,8 @@ func (r *classLinesRig) size() int64 { return 1 + r.rnd.Int63n(r.maxCmd) }
 // is refused and the others go up to their own line.
 func (r *classLinesRig) leader(letter byte) {
 	s := r.size()
-	command := append([]byte{letter}, make([]byte, s-1)...)
+	command := r.buf[:s]
+	command[0] = letter
 	n := s + int64(len(key{})) + boundedEntryOverhead
 	x := quotaCharged(r.q)
 	charge, err := r.g.admitUnderPressure(command, letterClass)
@@ -196,6 +198,7 @@ func runClassLines(t *testing.T, limit, streams, seed int64, steps int) {
 		t: t, rnd: rnd, lines: lines, q: q, g: quotaOnlyGroup(q, letterClass),
 		maxCmd: lines.reserve / 64, floor: lines.pressure - lines.reserve,
 	}
+	r.buf = make([]byte, r.maxCmd)
 
 	// Bodies only: leaders' publishes, followers' publish-bearing appends,
 	// snapshot packs. The exit room must survive every step.
@@ -230,10 +233,7 @@ func runClassLines(t *testing.T, limit, streams, seed int64, steps int) {
 // stay within the free line, so no admitted command fails its frame; I4 the
 // lines are ordered. Every gate also grants exactly what its line allows.
 func TestQuotaClassLinesProperty(t *testing.T) {
-	seeds, steps := int64(6), 800
-	if testing.Short() {
-		seeds = 2
-	}
+	const seeds, steps = int64(6), 800
 	for limit := int64(1 << 30); limit <= 8<<30; limit *= 2 {
 		for streams := int64(1); streams <= 2; streams++ {
 			t.Run(fmt.Sprintf("%dGiB-%dstream", limit>>30, streams), func(t *testing.T) {

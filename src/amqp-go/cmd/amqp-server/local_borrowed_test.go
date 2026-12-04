@@ -27,7 +27,7 @@ func TestLocalBorrowedBodiesResolveExactlyOnceAcrossCustodianKill(t *testing.T) 
 		require.NoError(t, err)
 	}
 	for i := range nodes {
-		nodes[i].start(t, false)
+		nodes[i].start(t)
 	}
 	for i := range nodes {
 		waitClusterBroker(t, &nodes[i])
@@ -60,8 +60,8 @@ func TestLocalBorrowedBodiesResolveExactlyOnceAcrossCustodianKill(t *testing.T) 
 	consumer := dlStartConsumer(t, openClusterChannel(t, client.dial(t)), dlq, source, dlx, size, 64)
 	stop := make(chan struct{})
 	defer close(stop)
-	p := proofStartPublisher(t, openClusterChannel(t, client.dial(t)), source, size, count, 128, 0, stop)
-	proofWaitFor(t, time.Minute, "confirms", func() bool { return p.acked.Load()+p.nacked.Load() == count })
+	p := proofStartPublisher(t, openClusterChannel(t, client.dial(t)), source, size, count, 128, stop)
+	require.Eventually(t, func() bool { return p.acked.Load()+p.nacked.Load() == count }, time.Minute, 20*time.Millisecond, "confirms")
 	require.Zero(t, p.nacked.Load())
 
 	var rejected atomic.Int64
@@ -84,15 +84,25 @@ func TestLocalBorrowedBodiesResolveExactlyOnceAcrossCustodianKill(t *testing.T) 
 		return len(consumer.seen)
 	}
 	clientBroker := client.broker.Broker.(*server.ClusterBroker)
-	proofWaitFor(t, time.Minute, "a third of the dead letters", func() bool { return distinct() >= count/3 })
-	require.Positive(t, clientBroker.BorrowLocalHits(), "bodies are read from the local replica before the custodian is killed")
+	// The kill waits for a body read from the local replica: whether the
+	// replica has applied a body by a given delivery is its apply lag, not
+	// the property, so the test waits for the first local hit instead of
+	// sampling at a fixed point. A broker that never reads locally never
+	// gets here.
+	require.Eventually(t, func() bool {
+		return distinct() >= count/3 && clientBroker.BorrowLocalHits() > 0
+	}, time.Minute, 20*time.Millisecond, "a third of the dead letters and a body read from the local replica")
 	nodes[victim].close(t)
-	nodes[victim].start(t, false)
+	nodes[victim].start(t)
 	waitClusterBroker(t, &nodes[victim])
 
-	proofWaitFor(t, 2*time.Minute, "every dead letter in its DLQ", func() bool { return distinct() == count })
-	// A late second copy would show up as a delivery that isn't a redelivery.
-	time.Sleep(time.Second)
+	require.Eventually(t, func() bool { return distinct() == count }, 2*time.Minute, 20*time.Millisecond, "every dead letter in its DLQ")
+	// Once the source is drained it makes no further dead-letter copy, and
+	// once the DLQ is drained its consumer counted every copy it was given: a
+	// second stored copy shows up by now as a delivery that isn't a
+	// redelivery.
+	require.Eventually(t, func() bool { return dlDrained(t, client, source) && dlDrained(t, client, dlq) },
+		30*time.Second, 100*time.Millisecond, "source and DLQ drain")
 	require.Zero(t, consumer.corrupt.Load(), "corrupted bodies")
 	first, _ := consumer.firstBad.Load().(string)
 	require.Zero(t, consumer.mismatches.Load(), "dead-letter metadata (first: %s)", first)
@@ -110,13 +120,5 @@ func TestLocalBorrowedBodiesResolveExactlyOnceAcrossCustodianKill(t *testing.T) 
 	}
 	require.Positive(t, lends, "the cross-shard pair must lend into its live DLQ")
 	require.Zero(t, orphans, "a local miss must never become an orphan")
-	require.Eventually(t, func() bool {
-		r, u, ok := dlDepth(t, client, source)
-		if !ok || r+u != 0 {
-			return false
-		}
-		r, u, ok = dlDepth(t, client, dlq)
-		return ok && r+u == 0
-	}, 30*time.Second, 100*time.Millisecond, "source and DLQ drain")
 	t.Logf("rejected=%d lends=%d local-hits=%d redelivered=%d", rejected.Load(), lends, clientBroker.BorrowLocalHits(), consumer.redelivered.Load())
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -17,19 +18,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// perMessageBudget is the most one node's journal writer may do per message,
-// published and consumed, measured over 8 runs on darwin/arm64. Batching depends
-// on timing, so syncs and records are twice the worst run. Bytes barely move
-// between runs, so they get 10% over the worst. Busy refusals are rare and
-// discrete: the worst run saw 2 in 20,000, so the ceiling is 10.
-type perMessageBudget struct {
+// perMessage is what one node's journal writer did per message, published and
+// consumed.
+type perMessage struct {
 	syncs, records, bytes, busyRefusals float64
-}
-
-var writeBudgets = map[string]perMessageBudget{
-	"process": {syncs: 0.001, records: 0.8, bytes: 1265, busyRefusals: 0.0005},
-	"barrier": {syncs: 0.113, records: 0.113, bytes: 1193, busyRefusals: 0.0005},
-	"strict3": {syncs: 0.135, records: 0.135, bytes: 1193, busyRefusals: 0.0005},
 }
 
 const (
@@ -39,27 +31,51 @@ const (
 	budgetPrefetch    = 100
 )
 
-func TestWriteBudgetOneNodeProcess(t *testing.T) {
-	runWriteBudget(t, "process", 1, interfaces.DurabilityProcess)
-}
-func TestWriteBudgetOneNodeBarrier(t *testing.T) {
-	runWriteBudget(t, "barrier", 1, interfaces.DurabilityBarrier)
-}
-func TestWriteBudgetThreeNodeStrict(t *testing.T) {
-	runWriteBudget(t, "strict3", 3, interfaces.DurabilityBarrier)
+// BenchmarkWriteBudget reports each node's journal syncs, records, bytes and
+// busy refusals per message while one producer and one consumer move 20,000
+// 1 KiB messages. Batching depends on timing, so these are measurements, not
+// assertions. Each iteration is one fixed workload; run it with -benchtime=1x.
+func BenchmarkWriteBudget(b *testing.B) {
+	for _, c := range []struct {
+		name       string
+		brokers    int
+		durability string
+	}{
+		{"process", 1, interfaces.DurabilityProcess},
+		{"barrier", 1, interfaces.DurabilityBarrier},
+		{"strict3", 3, interfaces.DurabilityBarrier},
+	} {
+		b.Run(c.name, func(b *testing.B) {
+			var total []perMessage
+			for range b.N {
+				for i, n := range runWriteBudget(b, c.brokers, c.durability) {
+					if i == len(total) {
+						total = append(total, perMessage{})
+					}
+					total[i].syncs += n.syncs / float64(b.N)
+					total[i].records += n.records / float64(b.N)
+					total[i].bytes += n.bytes / float64(b.N)
+					total[i].busyRefusals += n.busyRefusals / float64(b.N)
+				}
+			}
+			for i, n := range total {
+				b.ReportMetric(n.syncs, fmt.Sprintf("n%d-syncs/msg", i+1))
+				b.ReportMetric(n.records, fmt.Sprintf("n%d-records/msg", i+1))
+				b.ReportMetric(n.bytes, fmt.Sprintf("n%d-bytes/msg", i+1))
+				b.ReportMetric(n.busyRefusals, fmt.Sprintf("n%d-busy/msg", i+1))
+			}
+		})
+	}
 }
 
-func runWriteBudget(t *testing.T, name string, brokers int, durability string) {
-	if testing.Short() {
-		t.Skip("write budget runs a 20,000 message workload")
-	}
+func runWriteBudget(t testing.TB, brokers int, durability string) []perMessage {
 	const queue = "write-budget"
 	var nodes []testClusterBroker
 	if brokers == 1 {
 		nodes = newTestCluster(t, 1, 1, 1)
 		nodes[0].config.Cluster = config.ClusterConfig{Local: true, Shards: 1}
 		nodes[0].config.Storage.Durability = durability
-		nodes[0].start(t, false)
+		nodes[0].start(t)
 	} else {
 		nodes = newTestCluster(t, brokers, brokers, 1)
 		for i := range nodes {
@@ -68,7 +84,7 @@ func runWriteBudget(t *testing.T, name string, brokers int, durability string) {
 			require.NoError(t, err)
 		}
 		for i := range nodes {
-			nodes[i].start(t, false)
+			nodes[i].start(t)
 		}
 	}
 	producerConn := waitQueue(t, &nodes[0], queue, false)
@@ -86,24 +102,16 @@ func runWriteBudget(t *testing.T, name string, brokers int, durability string) {
 	publishAndConsume(t, &nodes[0], producerConn, queue, body)
 	waitClusterQueueDepth(t, &nodes[0], queue, 0, 0)
 
-	budget := writeBudgets[name]
 	per := func(after, before uint64) float64 { return float64(after-before) / budgetMessages }
-	got := make([]perMessageBudget, len(nodes))
+	got := make([]perMessage, len(nodes))
 	for i := range nodes {
 		after := journalStats(t, &nodes[i])
-		got[i] = perMessageBudget{
+		got[i] = perMessage{
 			syncs: per(after.Syncs, before[i].Syncs), records: per(after.Records, before[i].Records),
 			bytes: per(after.Bytes, before[i].Bytes), busyRefusals: per(after.BusyRefusals, before[i].BusyRefusals),
 		}
-		t.Logf("%s node %d per message: syncs=%.4f records=%.4f bytes=%.1f busy=%.5f (frames %d entries %d)", name, i+1,
-			got[i].syncs, got[i].records, got[i].bytes, got[i].busyRefusals, after.Frames-before[i].Frames, after.Entries-before[i].Entries)
 	}
-	for i, g := range got {
-		require.LessOrEqual(t, g.syncs, budget.syncs, "node %d syncs per message", i+1)
-		require.LessOrEqual(t, g.records, budget.records, "node %d records per message", i+1)
-		require.LessOrEqual(t, g.bytes, budget.bytes, "node %d bytes per message", i+1)
-		require.LessOrEqual(t, g.busyRefusals, budget.busyRefusals, "node %d busy refusals per message", i+1)
-	}
+	return got
 }
 
 func journalStats(t testing.TB, broker *testClusterBroker) clusterraft.JournalWriteStats {
@@ -115,7 +123,7 @@ func journalStats(t testing.TB, broker *testClusterBroker) clusterraft.JournalWr
 
 // One producer holds up to budgetOutstanding unconfirmed publishes while one
 // consumer with a budgetPrefetch window acks every delivery.
-func publishAndConsume(t *testing.T, broker *testClusterBroker, producerConn *amqp.Connection, queue string, body []byte) {
+func publishAndConsume(t testing.TB, broker *testClusterBroker, producerConn *amqp.Connection, queue string, body []byte) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -189,7 +197,7 @@ func TestIO0ClusterMetricsScrape(t *testing.T) {
 	const queue, exchange, messages, shards = "io0-scrape", "io0-scrape-x", 100, 2
 	nodes := newTestCluster(t, 1, 1, 1)
 	nodes[0].config.Cluster = config.ClusterConfig{Local: true, Shards: shards}
-	nodes[0].start(t, false)
+	nodes[0].start(t)
 	reg := prometheus.NewRegistry()
 	metrics.RegisterClusterTelemetry(reg, nodes[0].node.Telemetry)
 

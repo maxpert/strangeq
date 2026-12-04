@@ -61,10 +61,19 @@ type Server struct {
 	ctx                                                                                    context.Context
 	streamCounters                                                                         [RaftStreamLanes]RaftStreamCounters
 
-	streamIdle    time.Duration
-	streamMu      sync.Mutex
-	streams       map[raftStreamKey]*acceptedStream
-	streamsClosed bool
+	streamIdle time.Duration
+	// ackDelay is how long an accepted stream holds an ACK for frames under
+	// streamAckBytesDue (streamAckDelay); tests replace it.
+	ackDelay time.Duration
+	// watchBeats is a watch's heartbeat clock (watchTicker); tests replace it
+	// to drive heartbeats one at a time.
+	watchBeats func(period time.Duration) (<-chan time.Time, func())
+	// awaitSuperseded replaces a new stream's wait for the reader it
+	// superseded (awaitReader).
+	awaitSuperseded func(done <-chan struct{})
+	streamMu        sync.Mutex
+	streams         map[raftStreamKey]*acceptedStream
+	streamsClosed   bool
 
 	mu       sync.Mutex
 	listener net.Listener
@@ -101,6 +110,8 @@ func NewServer(cfg Config, handler Handler) (*Server, error) {
 		watchAdmission:      newAdmission(watchStreams, 0),
 		streamAdmission:     newAdmission(raftStreams, streamHelloBytes),
 		streamIdle:          streamReadIdle,
+		ackDelay:            streamAckDelay,
+		watchBeats:          watchTicker,
 	}
 	s.server = &http.Server{
 		Handler:           http.HandlerFunc(s.handle),

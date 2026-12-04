@@ -29,13 +29,18 @@ func TestConformance_TTLZero_ReadyConsumer(t *testing.T) {
 	q := uniqueName("ttl0")
 	declareDurable(t, ch, q, nil)
 
-	// Register the consumer first so a ready consumer exists at publish time.
+	// Register the consumer first so a ready consumer exists at publish time:
+	// consume-ok is sent once the consumer is registered.
 	deliveries, err := ch.Consume(q, uniqueName("ctag"), false, false, false, false, nil)
 	require.NoError(t, err)
-	time.Sleep(200 * time.Millisecond) // let the consumer register server-side
 
 	require.NoError(t, ch.PublishWithContext(t.Context(), "", q, false, false,
 		amqp.Publishing{Body: []byte("zero"), Expiration: "0"}))
+	// A marker without expiration, on the same channel, reaches the queue
+	// after the ttl=0 message: if that one is delivered at all, it is
+	// delivered first.
+	require.NoError(t, ch.PublishWithContext(t.Context(), "", q, false, false,
+		amqp.Publishing{Body: []byte("marker")}))
 
 	wantDelivered := expectByTarget(t, "ttl0-ready-consumer-delivered",
 		true /*rabbit: delivers to the ready consumer*/, false /*strangeq: drops*/)
@@ -44,10 +49,11 @@ func TestConformance_TTLZero_ReadyConsumer(t *testing.T) {
 	case d, ok := <-deliveries:
 		require.True(t, ok)
 		_ = d.Ack(false)
-		lockLog(t, "ttl0 delivered body", string(d.Body))
-		assert.True(t, wantDelivered, "target=%s: ttl=0 delivered to a ready consumer", confTarget())
-	case <-time.After(2 * time.Second):
-		assert.False(t, wantDelivered, "target=%s: ttl=0 NOT delivered (dropped)", confTarget())
+		lockLog(t, "ttl0 first delivered body", string(d.Body))
+		assert.Equal(t, wantDelivered, string(d.Body) == "zero",
+			"target=%s: ttl=0 delivered to a ready consumer (first delivery %q)", confTarget(), d.Body)
+	case <-time.After(10 * time.Second):
+		t.Fatal("neither the ttl=0 message nor the marker was delivered")
 	}
 }
 

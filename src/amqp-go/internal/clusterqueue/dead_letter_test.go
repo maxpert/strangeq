@@ -132,7 +132,7 @@ func TestDeadLetterKeepsJournalBodyAndFanoutProgressThroughSnapshot(t *testing.T
 	require.Equal(t, body, reply.Body)
 	require.Equal(t, QueueNames{"second"}, reply.Remaining)
 	require.Equal(t, queueName, reply.Source)
-	require.EqualValues(t, deadLetterTestTime, reply.Rejected)
+	require.EqualValues(t, int64(deadLetterTestTime), reply.Rejected)
 	require.EqualValues(t, 1, m.state.messages)
 	deadLetterUpdate(t, m, DeadLetterUpdate{ID: 1, Completed: "first"})
 	require.True(t, m.HasDeadLetters())

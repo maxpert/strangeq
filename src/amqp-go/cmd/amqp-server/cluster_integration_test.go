@@ -22,14 +22,11 @@ import (
 )
 
 func TestClusterAMQPScaleOneToSevenAndRestart(t *testing.T) {
-	if testing.Short() {
-		t.Skip("soak: grows one broker to seven and restarts them all")
-	}
 	const brokers = 7
 	nodes := newTestCluster(t, brokers, 1, 3)
 	_, err := openCluster(nodes[0].config, true)
 	require.NoError(t, err)
-	nodes[0].start(t, false)
+	nodes[0].start(t)
 	const queue = "integration-cross-node"
 	publisher := waitQueue(t, &nodes[0], queue, false)
 	write := openClusterChannel(t, publisher)
@@ -42,15 +39,19 @@ func TestClusterAMQPScaleOneToSevenAndRestart(t *testing.T) {
 		publishClusterConfirm(t, write, queue, body)
 	}
 
+	clients := []*amqp.Connection{publisher}
 	for i := 1; i < brokers; i++ {
-		nodes[i].start(t, false)
+		nodes[i].start(t)
 		waitClusterBroker(t, &nodes[i])
 		conn := waitQueue(t, &nodes[i], queue, true)
+		clients = append(clients, conn)
 		ch := openClusterChannel(t, conn)
 		require.NoError(t, ch.Confirm(false))
 		publishClusterConfirm(t, ch, queue, fmt.Sprintf("node-%d", i+1))
 	}
-	read := openClusterChannel(t, nodes[brokers-1].dial(t))
+	reader := nodes[brokers-1].dial(t)
+	clients = append(clients, reader)
+	read := openClusterChannel(t, reader)
 	delivery := getClusterMessage(t, read, queue, "one", false)
 	require.Equal(t, "text/plain", delivery.ContentType)
 	require.Equal(t, "message-one", delivery.MessageId)
@@ -69,11 +70,21 @@ func TestClusterAMQPScaleOneToSevenAndRestart(t *testing.T) {
 	require.NoError(t, one.Nack(false, true))
 	waitClusterQueueDepth(t, &nodes[0], queue, brokers+1, 0)
 
+	// Close the clients and let their teardown finish while every broker is
+	// up. A connection's teardown releases its session through the queue's
+	// shard, and a broker closed after the shard lost its majority waits out
+	// an RPC deadline for that.
+	for _, c := range clients {
+		require.NoError(t, c.Close())
+	}
+	for i := range nodes {
+		waitConnectionsTornDown(t, &nodes[i])
+	}
 	for i := range nodes {
 		nodes[i].close(t)
 	}
 	for i := range nodes {
-		nodes[i].start(t, false)
+		nodes[i].start(t)
 	}
 	waitClusterBroker(t, &nodes[1])
 	read = openClusterChannel(t, waitQueue(t, &nodes[1], queue, true))
@@ -93,22 +104,38 @@ func TestClusterAMQPScaleOneToSevenAndRestart(t *testing.T) {
 	_, ok, err := read.Get(queue, false)
 	require.NoError(t, err)
 	require.False(t, ok)
+}
 
-	// Only the final joined broker remains. It could replace one replica
-	// of a shard, but it cannot have been the shard's original sole voter.
-	survivor := nodes[brokers-1].dial(t)
-	minority := openClusterChannel(t, survivor)
+// TestClusterAMQPPublishHeldWithoutQuorum publishes on the one broker left of
+// a three-voter shard.
+func TestClusterAMQPPublishHeldWithoutQuorum(t *testing.T) {
+	const queue = "held-without-quorum"
+	nodes := newTestCluster(t, 3, 3, 1)
+	for i := range nodes {
+		_, err := openCluster(nodes[i].config, true)
+		require.NoError(t, err)
+	}
+	for i := range nodes {
+		nodes[i].start(t)
+	}
+	for i := range nodes {
+		waitClusterBroker(t, &nodes[i])
+	}
+	survivor := &nodes[2]
+	conn := waitQueue(t, survivor, queue, false)
+	minority := openClusterChannel(t, conn)
 	require.NoError(t, minority.Confirm(false))
-	_, err = minority.QueueInspect(queue)
+	_, err := minority.QueueDeclarePassive(queue, true, false, false, false, nil)
 	require.NoError(t, err)
-	for i := range brokers - 1 {
+	for i := range 2 {
 		nodes[i].close(t)
 	}
-	assertClusterPublishHeldUntilQuorum(t, survivor, minority, queue, &nodes[brokers-1], func() {
-		for i := range brokers - 1 {
-			nodes[i].start(t, false)
-		}
-	})
+	// One returning voter restores the majority.
+	assertClusterPublishHeldUntilQuorum(t, conn, minority, queue, survivor, func() { nodes[0].start(t) })
+	// Tear the client down while the majority is back, so closing the brokers
+	// does not wait out an RPC deadline to release its session.
+	require.NoError(t, conn.Close())
+	waitConnectionsTornDown(t, survivor)
 }
 
 // testClusterOptions tweaks newTestClusterWith. advertise[i] replaces node i's
@@ -185,10 +212,10 @@ type testClusterBroker struct {
 	broker *server.Server
 }
 
-func (f *testClusterBroker) start(t testing.TB, initialize bool) {
+func (f *testClusterBroker) start(t testing.TB) {
 	t.Helper()
 	require.NoError(t, f.config.Validate())
-	n, err := openCluster(f.config, initialize)
+	n, err := openCluster(f.config, false)
 	require.NoError(t, err)
 	f.node = n
 	b, err := server.NewServerBuilder().WithConfig(f.config).WithUnifiedBroker(server.NewClusterBroker(n)).Build()
@@ -219,6 +246,18 @@ func (f *testClusterBroker) close(t testing.TB) {
 		require.NoError(t, f.node.Close())
 		f.node = nil
 	}
+}
+
+// waitConnectionsTornDown waits until the broker finished tearing down every
+// connection: a connection leaves the broker's table only after its teardown
+// released what it held in the cluster.
+func waitConnectionsTornDown(t testing.TB, f *testClusterBroker) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		f.broker.Mutex.RLock()
+		defer f.broker.Mutex.RUnlock()
+		return len(f.broker.Connections) == 0
+	}, 15*time.Second, 10*time.Millisecond, "a connection's teardown never finished")
 }
 
 func (f *testClusterBroker) dial(t testing.TB) *amqp.Connection {
@@ -311,11 +350,6 @@ func clusterMessageID(body string) string {
 	return fmt.Sprintf("message-sha256-%x", sha256.Sum256([]byte(body)))
 }
 
-// clusterMinorityHold is how long a publish on a broker without quorum must
-// stay unanswered: past clusterRPCDeadline (4 s), the budget after which a
-// leaderless shard nacked a publisher before bd9c6fb, with margin.
-const clusterMinorityHold = 10 * time.Second
-
 // assertClusterPublishHeldUntilQuorum publishes on a broker whose shard has
 // lost its majority. RabbitMQ rejects a quorum queue publish only for
 // reject_publish overflow; otherwise the confirm is held and the enqueue
@@ -323,50 +357,60 @@ const clusterMinorityHold = 10 * time.Second
 // neither confirmed nor nacked, and the connection stays open, while the
 // majority is gone. Once restore brings the majority back, the publish is
 // confirmed exactly once and stored exactly once.
+//
+// How long the gateway holds is proven on a fake clock, past any RPC deadline
+// (server's TestClusterPublishHeldWhileTheShardIsLeaderless). Here the gateway
+// shows it held: PublishHeldRetries counts a retry it made instead of nacking
+// an unanswered attempt. Neither answer is read from a quiet window. The
+// channel confirms in publish order, so a nack or a close while the majority
+// was gone would arrive before the held publish's ack, and a second answer to
+// it would arrive before the ack of a marker published behind it.
 func assertClusterPublishHeldUntilQuorum(t *testing.T, conn *amqp.Connection, ch *amqp.Channel, queue string, survivor *testClusterBroker, restore func()) {
 	t.Helper()
 	wireConfirms := ch.NotifyPublish(make(chan amqp.Confirmation, 4))
 	wireClose := conn.NotifyClose(make(chan *amqp.Error, 1))
-	const body = "minority publish held until quorum returns"
-	confirm, err := ch.PublishWithDeferredConfirmWithContext(context.Background(), "", queue, true, false, amqp.Publishing{
-		DeliveryMode: amqp.Persistent, Body: []byte(body),
-	})
-	require.NoError(t, err)
-	require.NotNil(t, confirm)
-	select {
-	case reply := <-wireConfirms:
-		t.Fatalf("minority publish answered (ack=%v) instead of held", reply.Ack)
-	case brokerErr := <-wireClose:
-		t.Fatalf("minority publisher closed instead of held: %v", brokerErr)
-	case <-time.After(clusterMinorityHold):
+	gateway := survivor.broker.Broker.(*server.ClusterBroker)
+	heldBefore := gateway.PublishHeldRetries()
+	const body, marker = "minority publish held until quorum returns", "published after the held one"
+	publish := func(body string) uint64 {
+		confirm, err := ch.PublishWithDeferredConfirmWithContext(context.Background(), "", queue, true, false, amqp.Publishing{
+			DeliveryMode: amqp.Persistent, Body: []byte(body),
+		})
+		require.NoError(t, err)
+		require.NotNil(t, confirm)
+		return confirm.DeliveryTag
+	}
+	nextConfirm := func(tag uint64, what string) {
+		t.Helper()
+		select {
+		case reply, open := <-wireConfirms:
+			require.True(t, open, "confirms closed before %s was answered", what)
+			require.Equal(t, tag, reply.DeliveryTag, "the next confirm must answer %s", what)
+			require.True(t, reply.Ack, "%s nacked", what)
+		case brokerErr := <-wireClose:
+			t.Fatalf("publisher closed before %s was answered: %v", what, brokerErr)
+		case <-time.After(60 * time.Second):
+			t.Fatalf("%s never answered", what)
+		}
 	}
 
+	held := publish(body)
+	require.Eventually(t, func() bool { return gateway.PublishHeldRetries() > heldBefore },
+		30*time.Second, 20*time.Millisecond, "the gateway never held the minority publish for another try")
 	restore()
-	answered := time.After(60 * time.Second)
-	select {
-	case reply, open := <-wireConfirms:
-		require.True(t, open, "confirms closed before the held publish was answered")
-		require.Equal(t, confirm.DeliveryTag, reply.DeliveryTag)
-		require.True(t, reply.Ack, "held publish nacked after quorum returned")
-	case brokerErr := <-wireClose:
-		t.Fatalf("publisher closed while quorum returned: %v", brokerErr)
-	case <-answered:
-		t.Fatal("held publish not confirmed after quorum returned")
-	}
-	select {
-	case reply := <-wireConfirms:
-		t.Fatalf("held publish answered twice: ack=%v tag=%d", reply.Ack, reply.DeliveryTag)
-	case <-time.After(time.Second):
-	}
+	nextConfirm(held, "the held publish")
+	nextConfirm(publish(marker), "the marker")
 
-	waitClusterQueueDepth(t, survivor, queue, 1, 0)
+	waitClusterQueueDepth(t, survivor, queue, 2, 0)
 	read := openClusterChannel(t, conn)
-	msg, ok, err := read.Get(queue, false)
-	require.NoError(t, err)
-	require.True(t, ok)
-	require.Equal(t, body, string(msg.Body))
-	require.NoError(t, msg.Ack(false))
-	_, ok, err = read.Get(queue, false)
+	for _, want := range []string{body, marker} {
+		msg, ok, err := read.Get(queue, false)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, want, string(msg.Body))
+		require.NoError(t, msg.Ack(false))
+	}
+	_, ok, err := read.Get(queue, false)
 	require.NoError(t, err)
 	require.False(t, ok, "held publish stored more than once")
 }

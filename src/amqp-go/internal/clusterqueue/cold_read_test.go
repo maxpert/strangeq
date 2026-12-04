@@ -2,9 +2,12 @@ package clusterqueue
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
+	"slices"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -28,8 +31,12 @@ type nodeJournal struct {
 	bytes    atomic.Int64
 	failOver int
 
-	mu           sync.Mutex
-	held         map[[2]int64]int
+	mu   sync.Mutex
+	held map[[2]int64]int
+	// spans is held's keys in start order, so a read finds its span by binary search.
+	// overlapped is set once two held spans overlapped: lookups then scan held.
+	spans        [][2]int64
+	overlapped   bool
 	retains      int // retain calls so far
 	failRetainAt int // when nonzero, the retain call with this number fails
 	adapter      *retainHolds
@@ -46,12 +53,23 @@ func (n *nodeJournal) ReadAt(p []byte, off int64) (int, error) {
 	}
 	read, err := n.read(p, off)
 	covered := make([]bool, read)
+	cover := func(span [2]int64) {
+		for at := max(span[0], off); at < min(span[1], off+int64(read)); at++ {
+			covered[at-off] = true
+		}
+	}
 	n.mu.Lock()
-	for span, count := range n.held {
-		if count > 0 {
-			for at := max(span[0], off); at < min(span[1], off+int64(read)); at++ {
-				covered[at-off] = true
+	if n.overlapped {
+		for span, count := range n.held {
+			if count > 0 {
+				cover(span)
 			}
+		}
+	} else {
+		// Disjoint spans sorted by start are sorted by end too.
+		i, _ := slices.BinarySearchFunc(n.spans, off+1, func(span [2]int64, end int64) int { return cmp.Compare(span[1], end) })
+		for ; i < len(n.spans) && n.spans[i][0] < off+int64(read); i++ {
+			cover(n.spans[i])
 		}
 	}
 	n.mu.Unlock()
@@ -88,12 +106,39 @@ func (n *nodeJournal) isHeld(at int64) bool {
 }
 
 func (n *nodeJournal) isHeldLocked(at int64) bool {
-	for span, count := range n.held {
-		if count > 0 && span[0] <= at && at < span[1] {
-			return true
+	if n.overlapped {
+		for span, count := range n.held {
+			if count > 0 && span[0] <= at && at < span[1] {
+				return true
+			}
 		}
+		return false
 	}
-	return false
+	// The last span starting at or before at is the only one that can hold it.
+	i := sort.Search(len(n.spans), func(i int) bool { return n.spans[i][0] > at })
+	return i > 0 && at < n.spans[i-1][1]
+}
+
+// addSpan and dropSpan keep spans in step with held's keys.
+func (n *nodeJournal) addSpan(span [2]int64) {
+	i, _ := slices.BinarySearchFunc(n.spans, span, compareSpans)
+	if (i > 0 && n.spans[i-1][1] > span[0]) || (i < len(n.spans) && n.spans[i][0] < span[1]) {
+		n.overlapped = true
+	}
+	n.spans = slices.Insert(n.spans, i, span)
+}
+
+func (n *nodeJournal) dropSpan(span [2]int64) {
+	if i, found := slices.BinarySearchFunc(n.spans, span, compareSpans); found {
+		n.spans = slices.Delete(n.spans, i, i+1)
+	}
+}
+
+func compareSpans(a, b [2]int64) int {
+	if c := cmp.Compare(a[0], b[0]); c != 0 {
+		return c
+	}
+	return cmp.Compare(a[1], b[1])
 }
 
 func (n *nodeJournal) unheldRead(what string, off int64, size int) error {
@@ -108,7 +153,8 @@ func (n *nodeJournal) unheldRead(what string, off int64, size int) error {
 func (n *nodeJournal) retain(start, end int64) (io.ReaderAt, func(), error) {
 	span := [2]int64{start, end}
 	n.mu.Lock()
-	if n.retains++; n.retains == n.failRetainAt {
+	n.retains++
+	if n.retains == n.failRetainAt {
 		n.mu.Unlock()
 		return nil, nil, errors.New("retain refused")
 	}
@@ -116,6 +162,9 @@ func (n *nodeJournal) retain(start, end int64) (io.ReaderAt, func(), error) {
 		n.held = make(map[[2]int64]int)
 	}
 	n.held[span]++
+	if n.held[span] == 1 {
+		n.addSpan(span)
+	}
 	n.mu.Unlock()
 	released := false
 	return &heldSpanReader{node: n, span: span}, func() {
@@ -126,8 +175,10 @@ func (n *nodeJournal) retain(start, end int64) (io.ReaderAt, func(), error) {
 			return
 		}
 		released = true
-		if n.held[span]--; n.held[span] == 0 {
+		n.held[span]--
+		if n.held[span] == 0 {
 			delete(n.held, span)
+			n.dropSpan(span)
 		}
 	}, nil
 }
@@ -221,7 +272,9 @@ func (s *rangeSpanSource) ReadAt(p []byte, x int64) (int, error) {
 	}
 	return s.node.read(p, s.start+x)
 }
-func (s *rangeSpanSource) JournalSpan() (int64, int64, int64)   { return s.start, s.end, s.start }
+func (s *rangeSpanSource) JournalSpan() (spanStart, spanEnd, base int64) {
+	return s.start, s.end, s.start
+}
 func (s *rangeSpanSource) SpanHolds() clusterproposal.SpanHolds { return s.node.spanHolds() }
 func (s *rangeSpanSource) JournalRangeReader() io.ReaderAt      { return s.node }
 

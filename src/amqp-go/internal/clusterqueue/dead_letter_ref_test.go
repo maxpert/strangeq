@@ -378,8 +378,8 @@ func bigPrefixSized(n, size int) []byte {
 }
 
 // publishRefBatch publishes n raw 4 KiB messages as one batch and dead-letters them all.
-func publishRefBatch(f *spliceFix, n int) ([]PublishRecord, []uint64, [2]int64) {
-	records := make([]PublishRecord, n)
+func publishRefBatch(f *spliceFix, n int) (records []PublishRecord, ids []uint64, span [2]int64) {
+	records = make([]PublishRecord, n)
 	bodies := make([][]byte, n)
 	for i := range records {
 		records[i] = rawRecord(4<<10, uint64(400+i))
@@ -387,10 +387,9 @@ func publishRefBatch(f *spliceFix, n int) ([]PublishRecord, []uint64, [2]int64) 
 	}
 	f.publishBatch(bodies)
 	require.Equal(f.t, n, f.j.retained, "one hold per body of the batch")
-	ids := f.reject(queueName, n)
+	ids = f.reject(queueName, n)
 	holds := journalHolds(f.m)
 	require.Len(f.t, holds, 1, "the batch is one span")
-	var span [2]int64
 	for span = range holds {
 	}
 	require.Equal(f.t, n, holds[span], "the pending dead letters hold the span")

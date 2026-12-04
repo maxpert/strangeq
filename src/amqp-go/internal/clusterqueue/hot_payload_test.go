@@ -446,7 +446,9 @@ type ownedRangeSource struct {
 	prefix, capacity int
 }
 
-func (s *ownedRangeSource) ImmutableJournalCommandBacking() (int, int) { return s.prefix, s.capacity }
+func (s *ownedRangeSource) ImmutableJournalCommandBacking() (prefix, capacity int) {
+	return s.prefix, s.capacity
+}
 
 func TestOwnedHotPayloadOnRangedSourceIndexesTheCommand(t *testing.T) {
 	f := newColdFix(t)

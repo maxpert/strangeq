@@ -69,6 +69,10 @@ type JournalOptions struct {
 	// ValidateBeforeRecovery runs after acquiring ownership and before
 	// modifying recovery state. A journal pair runs it under stream 0's lock.
 	ValidateBeforeRecovery func() error
+	// TransferPackBytes caps the journal record a snapshot install stages
+	// its received bodies in. Zero means 4 MiB. A test sets it lower so a
+	// small checkpoint installs across several records.
+	TransferPackBytes int
 }
 
 func OpenNodeJournalWithOptions(dir string, create bool, options JournalOptions) (*NodeJournal, error) {
@@ -91,6 +95,7 @@ func openNodeJournalOptions(dir string, create bool, options JournalOptions, dur
 	if err != nil {
 		return nil, quotaOpenError(err, retained)
 	}
+	store.transferPackBytes = options.TransferPackBytes
 	if options.ProcessDurability {
 		if durability == nil {
 			durability = &journalDurability{}

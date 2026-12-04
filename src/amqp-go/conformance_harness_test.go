@@ -239,32 +239,64 @@ func rabbitctl(t *testing.T, args ...string) {
 // what a consumer actually receives is the honest, broker-agnostic check.
 // ----------------------------------------------------------------------------
 
-// getOne polls basic.get (autoAck=false) until a delivery arrives or the timeout
-// elapses. Returns (delivery, true) or (zero, false). No lingering consumer.
-func getOne(t *testing.T, ch *amqp.Channel, queue string, timeout time.Duration) (amqp.Delivery, bool) {
+// settleDeadLetters waits until the embedded broker's queue is empty and holds
+// no dead letter a destination has not taken yet: every message it dropped was
+// delivered or discarded, so whatever a target queue holds now is final.
+// StrangeQ routes dead letters from a per-queue outbox after the source drops
+// the message, and a basic.reject is not answered, so neither the source's
+// depth nor the client knows when routing is done. The wait is a hang guard
+// around that exact state (ClusterBroker.QueueDeadLettering, one read). Callers
+// use it only on a source that ends empty. RabbitMQ exposes no such count; on
+// that reference target it returns at once.
+func (b *confBroker) settleDeadLetters(t *testing.T, queue string) {
+	t.Helper()
+	if b.srv == nil {
+		return
+	}
+	cluster, ok := b.srv.Broker.(*server.ClusterBroker)
+	require.True(t, ok, "embedded broker is %T, want *server.ClusterBroker", b.srv.Broker)
+	require.Eventually(t, func() bool {
+		deadLettering, depth, err := cluster.QueueDeadLettering(queue)
+		return err == nil && deadLettering == 0 && depth == 0
+	}, 10*time.Second, 10*time.Millisecond, "%s never emptied and settled its dead letters", queue)
+}
+
+// consumeOne polls basic.get (autoAck=false) until a delivery arrives, and
+// fails if none does within timeout. The poll is a hang guard around a
+// delivery that must come; nothing here proves an absence.
+func consumeOne(t *testing.T, ch *amqp.Channel, queue string, timeout time.Duration) amqp.Delivery {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for {
 		d, ok, err := ch.Get(queue, false)
 		require.NoError(t, err, "basic.get %s", queue)
 		if ok {
-			return d, true
+			return d
 		}
 		if time.Now().After(deadline) {
-			return amqp.Delivery{}, false
+			t.Fatalf("no delivery from %s within %s", queue, timeout)
 		}
 		time.Sleep(75 * time.Millisecond)
 	}
 }
 
-// consumeOne pulls exactly one delivery (basic.get, autoAck=false) or fails.
-func consumeOne(t *testing.T, ch *amqp.Channel, queue string, timeout time.Duration) amqp.Delivery {
+// requireMarkerNext proves that nothing published before it reached queue: it
+// publishes a marker through exchange/key (with headers) on ch, which must
+// route to queue, and requires the marker to be queue's next message and the
+// last. Publishes on one channel reach a queue in order on both brokers, and
+// the queue is FIFO, so a message that wrongly routed before the marker would
+// be delivered ahead of it.
+func requireMarkerNext(t *testing.T, ch *amqp.Channel, exchange, key string, headers amqp.Table, queue, why string) {
 	t.Helper()
-	d, ok := getOne(t, ch, queue, timeout)
-	if !ok {
-		t.Fatalf("no delivery from %s within %s", queue, timeout)
-	}
-	return d
+	marker := []byte("marker-" + uniqueName("m"))
+	require.NoError(t, ch.PublishWithContext(t.Context(), exchange, key, false, false,
+		amqp.Publishing{Headers: headers, Body: marker}))
+	d := consumeOne(t, ch, queue, 10*time.Second)
+	require.NoError(t, d.Ack(false))
+	require.Equal(t, string(marker), string(d.Body), why)
+	_, ok, err := ch.Get(queue, false)
+	require.NoError(t, err, "basic.get %s", queue)
+	require.False(t, ok, "%s: something followed the marker", why)
 }
 
 // drainBodies basic.get(autoAck=true)s every ready message and returns the bodies

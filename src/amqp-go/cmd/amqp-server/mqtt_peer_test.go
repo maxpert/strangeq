@@ -137,33 +137,15 @@ func TestMQTTGatewayRoutesOneSharedMemberPerGroupAcrossPeers(t *testing.T) {
 			}
 		}
 		return true
-	}, 5*time.Second, 20*time.Millisecond)
+	}, 10*time.Second, 20*time.Millisecond)
 
 	publisher, publisherReader, ack := mqttDialAndConnect(t, gateways[0].Addr().String(), "shared-publisher", "user", "secret")
 	t.Cleanup(func() { _ = publisher.Close() })
 	require.Equal(t, mqtt.ConnAckAccepted, ack.ReasonCode)
 
-	type readResult struct {
-		packet *mqtt.PublishPacket
-		conn   net.Conn
-		err    error
-	}
-	readOne := func(sub subscriber, out chan<- readResult) {
-		packet, err := mqtt.ReadPacket(sub.reader, mqtt.ProtocolMQTT50, mqtt.DefaultMaxPacketSize)
-		if err != nil {
-			out <- readResult{err: err}
-			return
-		}
-		publish, ok := packet.(*mqtt.PublishPacket)
-		if !ok {
-			out <- readResult{err: io.ErrUnexpectedEOF}
-			return
-		}
-		out <- readResult{packet: publish, conn: sub.conn}
-	}
-
 	for i := 0; i < 4; i++ {
 		body := []byte{byte('0' + i)}
+		selectedA, selectedB := acl.deliveryCount(workerA.id), acl.deliveryCount(workerB.id)
 		require.NoError(t, mqtt.WritePacket(publisher, &mqtt.PublishPacket{
 			Topic: "jobs/one", Payload: body, QoS: 1, PacketID: uint16(i + 1),
 		}, mqtt.ProtocolMQTT50))
@@ -171,30 +153,28 @@ func TestMQTTGatewayRoutesOneSharedMemberPerGroupAcrossPeers(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, uint16(i+1), confirmed.(*mqtt.PubAckPacket).PacketID)
 
-		// Both members are read concurrently under a short deadline. Exactly one
-		// must receive this group publication, even though they live on different
-		// brokers.
-		deadline := time.Now().Add(300 * time.Millisecond)
-		require.NoError(t, workerA.conn.SetReadDeadline(deadline))
-		require.NoError(t, workerB.conn.SetReadDeadline(deadline))
-		results := make(chan readResult, 2)
-		go readOne(workerA, results)
-		go readOne(workerB, results)
-		var delivered []readResult
-		for range 2 {
-			result := <-results
-			if result.err == nil {
-				delivered = append(delivered, result)
-			}
+		// Exactly one member receives this group publication, even though they
+		// live on different brokers. The origin routes a publish before its
+		// PUBACK, a forward included (Node.ForwardMQTT waits for the peer's
+		// reply), and each delivery is authorized as it is made, so the ACL's
+		// counts already say which members were given it.
+		selectedA, selectedB = acl.deliveryCount(workerA.id)-selectedA, acl.deliveryCount(workerB.id)-selectedB
+		require.Equal(t, 1, selectedA+selectedB, "shared group delivery %d goes to exactly one member", i)
+		member := workerA
+		if selectedB == 1 {
+			member = workerB
 		}
-		require.Len(t, delivered, 1, "shared group delivery %d", i)
-		require.Equal(t, body, delivered[0].packet.Payload)
-		require.Equal(t, byte(1), delivered[0].packet.QoS, "publish QoS caps granted QoS")
-		if delivered[0].packet.PacketID != 0 {
-			require.NoError(t, mqtt.WritePacket(delivered[0].conn, &mqtt.PubAckPacket{PacketID: delivered[0].packet.PacketID}, mqtt.ProtocolMQTT50))
+		require.NoError(t, member.conn.SetReadDeadline(time.Now().Add(10*time.Second)))
+		packet, err := mqtt.ReadPacket(member.reader, mqtt.ProtocolMQTT50, mqtt.DefaultMaxPacketSize)
+		require.NoError(t, err)
+		require.NoError(t, member.conn.SetReadDeadline(time.Time{}))
+		delivered, ok := packet.(*mqtt.PublishPacket)
+		require.True(t, ok, "got %T", packet)
+		require.Equal(t, body, delivered.Payload)
+		require.Equal(t, byte(1), delivered.QoS, "publish QoS caps granted QoS")
+		if delivered.PacketID != 0 {
+			require.NoError(t, mqtt.WritePacket(member.conn, &mqtt.PubAckPacket{PacketID: delivered.PacketID}, mqtt.ProtocolMQTT50))
 		}
-		require.NoError(t, workerA.conn.SetReadDeadline(time.Time{}))
-		require.NoError(t, workerB.conn.SetReadDeadline(time.Time{}))
 
 		for _, expected := range []struct {
 			sub subscriber
@@ -327,7 +307,7 @@ func TestMQTTGatewayQueuesPersistentDeliveryDuringPeerOutage(t *testing.T) {
 	require.Eventually(t, func() bool {
 		rec, ok := nodes[0].MQTTMachine().Session(clientID)
 		return ok && rec.Connected && len(rec.Subscriptions) == 1
-	}, 5*time.Second, 20*time.Millisecond)
+	}, 10*time.Second, 20*time.Millisecond)
 	// Stop the node's transport and state machine before ending the socket.
 	// The surviving voters still think this subscriber is attached to it.
 	require.NoError(t, nodes[1].Close())
@@ -373,7 +353,7 @@ func TestMQTTGatewayDeliversOverlappingSharedGroupsIndependently(t *testing.T) {
 	require.Eventually(t, func() bool {
 		session, ok := nodes[0].MQTTMachine().Session(subscriberID)
 		return ok && len(session.Subscriptions) == len(subscriptions)
-	}, 5*time.Second, 20*time.Millisecond)
+	}, 10*time.Second, 20*time.Millisecond)
 
 	pub, pubReader, ack := mqttDialAndConnect(t, gateways[0].Addr().String(), "publisher-overlap-peer", "", "")
 	t.Cleanup(func() { _ = pub.Close() })
@@ -385,7 +365,7 @@ func TestMQTTGatewayDeliversOverlappingSharedGroupsIndependently(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, mqtt.ReasonSuccess, packet.(*mqtt.PubAckPacket).ReasonCode)
 
-	require.NoError(t, sub.SetReadDeadline(time.Now().Add(2*time.Second)))
+	require.NoError(t, sub.SetReadDeadline(time.Now().Add(10*time.Second)))
 	// Regular filters give one delivery per QoS queue, as in RabbitMQ; each
 	// shared group gives one more.
 	var received []byte
@@ -400,9 +380,23 @@ func TestMQTTGatewayDeliversOverlappingSharedGroupsIndependently(t *testing.T) {
 		}
 	}
 	require.ElementsMatch(t, []byte{0, 0, 1, 1}, received)
-	require.NoError(t, sub.SetReadDeadline(time.Now().Add(100*time.Millisecond)))
-	_, err = mqtt.ReadPacket(subReader, mqtt.ProtocolMQTT50, mqtt.DefaultMaxPacketSize)
-	var timeout net.Error
-	require.ErrorAs(t, err, &timeout)
-	require.True(t, timeout.Timeout(), "only the overlapping regular matches should be merged")
+	// Only the overlapping regular matches are merged: a marker published
+	// now lands as four copies too, and every copy of the task comes ahead of
+	// them, since the origin routed the task, its forward answered, before its
+	// PUBACK and the forward lane to the subscriber's node is FIFO.
+	require.NoError(t, mqtt.WritePacket(pub, &mqtt.PublishPacket{
+		PacketID: 2, Topic: "jobs/one", QoS: 1, Payload: []byte("marker"),
+	}, mqtt.ProtocolMQTT50))
+	packet, err = mqtt.ReadPacket(pubReader, mqtt.ProtocolMQTT50, mqtt.DefaultMaxPacketSize)
+	require.NoError(t, err)
+	require.Equal(t, mqtt.ReasonSuccess, packet.(*mqtt.PubAckPacket).ReasonCode)
+	for range 4 {
+		packet, err := mqtt.ReadPacket(subReader, mqtt.ProtocolMQTT50, mqtt.DefaultMaxPacketSize)
+		require.NoError(t, err)
+		publish := packet.(*mqtt.PublishPacket)
+		require.Equal(t, "marker", string(publish.Payload), "a fifth copy of the task arrived before the marker")
+		if publish.QoS == 1 {
+			require.NoError(t, mqtt.WritePacket(sub, &mqtt.PubAckPacket{PacketID: publish.PacketID}, mqtt.ProtocolMQTT50))
+		}
+	}
 }

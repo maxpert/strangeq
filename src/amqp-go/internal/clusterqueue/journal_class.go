@@ -21,7 +21,7 @@ func JournalClass(data []byte) clusterproposal.Class {
 		DeclareQueue, DescribeQueue, DeleteQueue, PurgeQueue, OpenQueueSession, RenewQueueSession,
 		ReleaseQueueSession, ExpireSessions, ClaimMessage, AckMessage, RequeueMessage, DropMessage,
 		ListQueues, SettleBatch, ClaimBatch, AckAndClaim, UpdateDeadLetter, ClearBorrowReleases,
-		DiscardTransientMessages, StopConsuming, ReturnMessage:
+		DiscardTransientMessages, StopConsuming, ReturnMessage, ExpireMessages:
 	default:
 		return clusterproposal.AddsBody
 	}

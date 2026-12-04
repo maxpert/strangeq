@@ -78,27 +78,7 @@ func TestLease_ProcessorStallCloses506(t *testing.T) {
 	probe := &leaseMetricProbe{}
 	srv.MetricsCollector = probe
 
-	errCh := make(chan error, 1)
-	go func() { errCh <- srv.Start() }()
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(ctx)
-	})
-	deadline := time.Now().Add(2 * time.Second)
-	for !srv.IsListening() {
-		select {
-		case err := <-errCh:
-			require.NoError(t, err)
-			require.FailNow(t, "server Start returned without listening")
-		default:
-		}
-		require.False(t, time.Now().After(deadline), "listener not ready")
-		time.Sleep(10 * time.Millisecond)
-	}
-	srv.Mutex.RLock()
-	addr := srv.Listener.Addr().String()
-	srv.Mutex.RUnlock()
+	addr := serveWire(t, srv)
 
 	a := dialRaw(t, addr)
 	a.handshake("guest", "guest", 4, 0)
@@ -170,21 +150,7 @@ func TestLease_CleanupPanicCannotLeakLeases(t *testing.T) {
 	srv.leaseCreated = created
 	srv.leaseReleased = released
 
-	errCh := make(chan error, 1)
-	go func() { errCh <- srv.Start() }()
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(ctx)
-	})
-	deadline := time.Now().Add(2 * time.Second)
-	for !srv.IsListening() {
-		require.False(t, time.Now().After(deadline), "listener not ready")
-		time.Sleep(10 * time.Millisecond)
-	}
-	srv.Mutex.RLock()
-	addr := srv.Listener.Addr().String()
-	srv.Mutex.RUnlock()
+	addr := serveWire(t, srv)
 
 	r := dialRaw(t, addr)
 	r.handshake("guest", "guest", 4, 0)

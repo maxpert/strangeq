@@ -73,6 +73,7 @@ func (t mqDrainTarget) contains(id mqDrainIdentity) bool {
 type mqObservedIdentities struct {
 	mu                     sync.Mutex
 	seen                   map[mqDrainIdentity]struct{}
+	contiguous             map[uint16]uint64 // per producer: every seq below it was observed
 	target                 *mqDrainTarget
 	expectedObserved       int64
 	changed                chan<- struct{}
@@ -81,8 +82,9 @@ type mqObservedIdentities struct {
 
 func newMQObservedIdentities(changed chan<- struct{}) *mqObservedIdentities {
 	return &mqObservedIdentities{
-		seen:    make(map[mqDrainIdentity]struct{}),
-		changed: changed,
+		seen:       make(map[mqDrainIdentity]struct{}),
+		contiguous: make(map[uint16]uint64),
+		changed:    changed,
 	}
 }
 
@@ -93,6 +95,12 @@ func (s *mqObservedIdentities) Add(id mqDrainIdentity) bool {
 		return false
 	}
 	s.seen[id] = struct{}{}
+	for next := s.contiguous[id.producer]; ; next++ {
+		if _, ok := s.seen[mqDrainIdentity{queue: id.queue, producer: id.producer, seq: next}]; !ok {
+			s.contiguous[id.producer] = next
+			break
+		}
+	}
 	if s.target != nil && s.target.contains(id) {
 		s.expectedObserved++
 	}
@@ -116,6 +124,19 @@ func (s *mqObservedIdentities) FreezeTarget(target mqDrainTarget) {
 			s.expectedObserved++
 		}
 	}
+}
+
+// ObservedPrefixes reports whether, for each of the first producers, every
+// sequence below k was observed.
+func (s *mqObservedIdentities) ObservedPrefixes(producers int, k uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for producer := range producers {
+		if s.contiguous[uint16(producer)] < k {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *mqObservedIdentities) ExpectedCount() int64 {
@@ -292,16 +313,6 @@ func mqDrainDiagnostic(queue string, snapshot mqDrainSnapshot) string {
 	return fmt.Sprintf("queue %s STALLED with %d expected identities still missing: observed=%d target=%d "+
 		"missing sample=%v inactivity=%s threshold=%s", queue, snapshot.missing, snapshot.observed,
 		snapshot.target, snapshot.missingSample, snapshot.inactivity, snapshot.inactivityThreshold)
-}
-
-// mqCheckBeforePublisherJoin preserves liveness attribution when a publisher is
-// wedged: a failing frozen-window check returns without invoking the join.
-func mqCheckBeforePublisherJoin(check func() error, wait func()) error {
-	if err := check(); err != nil {
-		return err
-	}
-	wait()
-	return nil
 }
 
 // mqFreezePublisherTargets is deliberately seam-injected: waiting happens
@@ -569,19 +580,6 @@ func TestDrainFailureDiagnostic(t *testing.T) {
 	if strings.Contains(lower, "lost") || strings.Contains(lower, "never delivered") {
 		t.Fatalf("stall diagnostic must not claim permanent loss: %s", msg)
 	}
-}
-
-func TestLivenessCheckPrecedesPublisherJoin(t *testing.T) {
-	livenessErr := errors.New("injected liveness failure")
-	joined := false
-	err := mqCheckBeforePublisherJoin(func() error {
-		return livenessErr
-	}, func() {
-		joined = true
-	})
-	require.ErrorIs(t, err, livenessErr, "the frozen-window liveness error must be returned directly")
-	require.False(t, joined,
-		"publisher join must not run before a failing frozen-window liveness assertion")
 }
 
 func TestPublisherTargetFreezeWaitsForJoin(t *testing.T) {

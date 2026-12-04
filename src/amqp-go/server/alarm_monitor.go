@@ -234,9 +234,15 @@ func (t *alarmThresholds) evaluate(cur uint32, rss uint64, rssOK bool, free uint
 }
 
 // startAlarmMonitor spawns the resource-alarm monitor goroutine iff an arm is
-// armed (s.alarm != nil). Returns true when it started one.
+// armed (s.alarm != nil) and shutdown has not begun, so a Shutdown that raced
+// Serve never leaves a monitor it cannot join. Returns true when it started one.
 func (s *Server) startAlarmMonitor() bool {
 	if s.alarm == nil {
+		return false
+	}
+	s.Mutex.Lock()
+	defer s.Mutex.Unlock()
+	if s.ShuttingDown {
 		return false
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -250,10 +256,12 @@ func (s *Server) startAlarmMonitor() bool {
 			s.alarm.setMemoryLimit(previous)
 		}
 	}
-	s.Mutex.Lock()
-	s.alarmCancel = stop
-	s.Mutex.Unlock()
-	go s.runAlarmMonitor(ctx)
+	done := make(chan struct{})
+	s.alarmCancel, s.alarmDone = stop, done
+	go func() {
+		defer close(done)
+		s.runAlarmMonitor(ctx)
+	}()
 	return true
 }
 

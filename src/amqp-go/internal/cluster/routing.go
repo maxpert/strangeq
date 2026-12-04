@@ -168,18 +168,34 @@ func (n *Node) retryRoute(ctx context.Context, id uint64, data []byte, try func(
 			return response, err
 		}
 		// A busy refusal proposed nothing. Retrying here would re-send the
-		// full payload to the leader every 40 ms for the whole deadline, so
+		// full payload to the leader every routeRetryPause for the whole deadline, so
 		// hand it back and let the server pace the resubmission.
 		if errors.Is(err, clusterraft.ErrBusy) {
 			return nil, err
 		}
-		timer := time.NewTimer(40 * time.Millisecond)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
+		if !n.awaitRouteRetry(ctx) {
 			return nil, err
-		case <-timer.C:
 		}
+	}
+}
+
+// routeRetryPause is how long a route waits after an unavailable answer before
+// it probes the shard's nodes again.
+const routeRetryPause = 40 * time.Millisecond
+
+// awaitRouteRetry waits out routeRetryPause and reports false when ctx ended
+// first. routeRetryWait, when set, replaces it in tests.
+func (n *Node) awaitRouteRetry(ctx context.Context) bool {
+	if n.routeRetryWait != nil {
+		return n.routeRetryWait(ctx)
+	}
+	timer := time.NewTimer(routeRetryPause)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
 	}
 }
 

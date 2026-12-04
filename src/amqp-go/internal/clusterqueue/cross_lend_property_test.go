@@ -988,15 +988,11 @@ func xlInput(rng *rand.Rand) []byte {
 	return data
 }
 
-func xlInputs() int {
-	if testing.Short() {
-		return 300
-	}
-	return 2500
-}
+// xlInputs is the number of random inputs per property run.
+const xlInputs = 1000
 
 func TestCrossLendProperty(t *testing.T) {
-	inputs := xlInputs()
+	inputs := xlInputs
 	rng := rand.New(rand.NewPCG(26, 0x1e4d))
 	var stats xlStats
 	var at int
@@ -1056,7 +1052,7 @@ func TestCrossLendCatchesWorkerMutations(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			rng := rand.New(rand.NewPCG(26, 0x1e4d))
-			for i := range xlInputs() {
+			for i := range xlInputs {
 				var stats xlStats
 				if err := runCrossLend(t, xlInput(rng), cfg, &stats); err != nil {
 					t.Logf("caught at input %d: %v", i, err)

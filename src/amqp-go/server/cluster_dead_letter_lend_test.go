@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/maxpert/amqp-go/internal/cluster"
@@ -1095,7 +1096,8 @@ func TestClusterDeadLetterLendAcceptanceTable(t *testing.T) {
 	}
 }
 
-// runWorker runs the shard loop for five seconds against the fixture.
+// runWorker runs the shard loop for five seconds of the caller's synctest
+// bubble clock against the fixture.
 func (f *lendFixture) runWorker(b *ClusterBroker, shard uint64) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -1104,6 +1106,7 @@ func (f *lendFixture) runWorker(b *ClusterBroker, shard uint64) {
 		b.runClusterDeadLetterShard(ctx, f, shard, make(chan struct{}, 1), semaphore.NewWeighted(clusterDeadLetterPayloadBudget))
 	}()
 	time.Sleep(5 * time.Second)
+	synctest.Wait()
 	cancel()
 	<-done
 }
@@ -1111,46 +1114,47 @@ func (f *lendFixture) runWorker(b *ClusterBroker, shard uint64) {
 // A refused copy that no lend can replace must not skip the pressure
 // backoff, or the worker commits an Authorize-only source entry every retry.
 func TestClusterDeadLetterPressureBacksOffWhenNothingCanLend(t *testing.T) {
-	if testing.Short() {
-		t.Skip("runs the worker for five seconds")
-	}
 	t.Run("borrowed second generation", func(t *testing.T) {
 		t.Parallel()
-		bodies := refBodies(1, 4<<10)
-		b, f := newLendRig(t, lendOptions{next: true}, bodies)
-		f.drain(t, b, f.armed(t, b), 6)
-		_, tag, _, err := b.GetMessageForGetOwned(lendDLQ, false, "second")
-		require.NoError(t, err)
-		require.NoError(t, b.NackGetDelivery(tag, false))
-		t.Cleanup(func() { b.RequeueGetDeliveries("second") })
-		require.True(t, f.pending(f.d))
+		synctest.Test(t, func(t *testing.T) {
+			bodies := refBodies(1, 4<<10)
+			b, f := newLendRig(t, lendOptions{next: true}, bodies)
+			f.drain(t, b, f.armed(t, b), 6)
+			_, tag, _, err := b.GetMessageForGetOwned(lendDLQ, false, "second")
+			require.NoError(t, err)
+			require.NoError(t, b.NackGetDelivery(tag, false))
+			t.Cleanup(func() { b.RequeueGetDeliveries("second") })
+			require.True(t, f.pending(f.d))
 
-		f.setCopyErr(refuseWith(clusterraft.ErrQuotaPressure))
-		f.runWorker(b, lendBorrower)
-		rounds := f.authorizeOnlyRounds(lendBorrower)
-		require.True(t, f.pending(f.d))
-		require.LessOrEqual(t, rounds, 6, "Authorize-only rounds")
-		require.GreaterOrEqual(t, rounds, 3, "the worker keeps trying")
-		require.Zero(t, f.copiesApplied)
+			f.setCopyErr(refuseWith(clusterraft.ErrQuotaPressure))
+			f.runWorker(b, lendBorrower)
+			rounds := f.authorizeOnlyRounds(lendBorrower)
+			require.True(t, f.pending(f.d))
+			require.LessOrEqual(t, rounds, 6, "Authorize-only rounds")
+			require.GreaterOrEqual(t, rounds, 3, "the worker keeps trying")
+			require.Zero(t, f.copiesApplied)
+		})
 	})
 	t.Run("header too big to name", func(t *testing.T) {
 		t.Parallel()
-		b, f := newLendRig(t, lendOptions{}, nil)
-		require.NoError(t, b.PublishMessage("", lendSource, &protocol.Message{
-			Body: []byte("big header"), MessageID: "m",
-			Headers: map[string]interface{}{"pad": strings.Repeat("x", 40<<10)},
-		}))
-		_, tag, _, err := b.GetMessageForGetOwned(lendSource, false, "reader")
-		require.NoError(t, err)
-		require.NoError(t, b.NackGetDelivery(tag, false))
+		synctest.Test(t, func(t *testing.T) {
+			b, f := newLendRig(t, lendOptions{}, nil)
+			require.NoError(t, b.PublishMessage("", lendSource, &protocol.Message{
+				Body: []byte("big header"), MessageID: "m",
+				Headers: map[string]interface{}{"pad": strings.Repeat("x", 40<<10)},
+			}))
+			_, tag, _, err := b.GetMessageForGetOwned(lendSource, false, "reader")
+			require.NoError(t, err)
+			require.NoError(t, b.NackGetDelivery(tag, false))
 
-		f.setCopyErr(refuseWith(clusterraft.ErrQuotaPressure))
-		f.runWorker(b, lendCustodian)
-		rounds := f.authorizeOnlyRounds(lendCustodian)
-		require.True(t, f.pending(f.s))
-		require.LessOrEqual(t, rounds, 6, "Authorize-only rounds")
-		require.GreaterOrEqual(t, rounds, 3, "the worker keeps trying")
-		require.Zero(t, f.kind26())
+			f.setCopyErr(refuseWith(clusterraft.ErrQuotaPressure))
+			f.runWorker(b, lendCustodian)
+			rounds := f.authorizeOnlyRounds(lendCustodian)
+			require.True(t, f.pending(f.s))
+			require.LessOrEqual(t, rounds, 6, "Authorize-only rounds")
+			require.GreaterOrEqual(t, rounds, 3, "the worker keeps trying")
+			require.Zero(t, f.kind26())
+		})
 	})
 }
 

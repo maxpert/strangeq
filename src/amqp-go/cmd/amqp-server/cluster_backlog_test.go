@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/binary"
-	"os"
 	"testing"
 	"time"
 
@@ -12,31 +11,22 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Backlogs beyond 131072 messages or 48 MiB of bodies per shard
-// must be accepted without nacks and survive a restart. STRANGEQ_LONG_PROOFS=1 runs the large sizes.
-func backlogCount(short, full int) int {
-	if os.Getenv("STRANGEQ_LONG_PROOFS") == "1" {
-		return full
-	}
-	return short
-}
-
+// Backlogs beyond the old per-shard caps, 131072 messages or 48 MiB of bodies,
+// must be accepted without nacks and survive a restart. Each proof crosses one
+// cap by a fixed count and no more.
 func TestLocalClusterBacklog64KiBNoNack(t *testing.T) {
-	testClusterBacklogNoNack(t, 1, 65536, backlogCount(2000, 8000))
+	testClusterBacklogNoNack(t, 1, 65536, 1000) // 62.5 MiB
 }
 
-func TestLocalClusterBacklog1KiBNoNack(t *testing.T) {
-	testClusterBacklogNoNack(t, 1, 1024, backlogCount(200_000, 1_400_000))
+func TestLocalClusterBacklogPastTheMessageCapNoNack(t *testing.T) {
+	testClusterBacklogNoNack(t, 1, 64, 140_000)
 }
 
 func TestThreeNodeBacklog64KiBNoNack(t *testing.T) {
-	testClusterBacklogNoNack(t, 3, 65536, backlogCount(2000, 4000))
+	testClusterBacklogNoNack(t, 3, 65536, 1000) // 62.5 MiB
 }
 
 func testClusterBacklogNoNack(t *testing.T, brokers, size, count int) {
-	if testing.Short() {
-		t.Skip("backlog test publishes hundreds of MiB")
-	}
 	const queue = "backlog"
 	nodes := newTestCluster(t, brokers, brokers, 1)
 	if brokers == 1 {
@@ -48,7 +38,7 @@ func testClusterBacklogNoNack(t *testing.T, brokers, size, count int) {
 		}
 	}
 	for i := range nodes {
-		nodes[i].start(t, false)
+		nodes[i].start(t)
 	}
 	publisher := openClusterChannel(t, waitQueue(t, &nodes[0], queue, false))
 	acked, nacked := publishBacklog(t, publisher, queue, size, count)
@@ -59,7 +49,7 @@ func testClusterBacklogNoNack(t *testing.T, brokers, size, count int) {
 		nodes[i].close(t)
 	}
 	for i := range nodes {
-		nodes[i].start(t, false)
+		nodes[i].start(t)
 	}
 	reader := openClusterChannel(t, waitQueue(t, &nodes[brokers-1], queue, true))
 	drainBacklog(t, &nodes[brokers-1], reader, queue, size, count)

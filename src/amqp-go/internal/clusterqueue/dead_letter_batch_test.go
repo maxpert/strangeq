@@ -150,7 +150,8 @@ func (r *deadLetterRetainFailure) JournalSpan() (int64, int64, int64) { return 0
 
 func (r *deadLetterRetainFailure) SpanHolds() clusterproposal.SpanHolds {
 	return failHolds(func() error {
-		if r.count++; r.count == 1 {
+		r.count++
+		if r.count == 1 {
 			return r.err
 		}
 		return nil

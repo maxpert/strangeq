@@ -62,12 +62,13 @@ var ErrShutdownIncomplete = errors.New("shutdown: connections did not terminate;
 //  3. Wait for every handleConnection to finish (connWG) or ctx.Done().
 //  4. On ctx.Done: close every remaining socket, then wait up to
 //     shutdownForceJoinTimeout more. If they STILL have not finished, log,
-//     skip step 5 (closing storage under live goroutines is a
+//     skip steps 5 and 6 (closing storage under live goroutines is a
 //     use-after-close), and return fmt.Errorf("%w: %w", ErrShutdownIncomplete,
 //     ctx.Err()).
-//  5. Close the owned local cluster node (if builder opened it); set
+//  5. Join the metrics collector and the alarm monitor Stop canceled.
+//  6. Close the owned local cluster node (if builder opened it); set
 //     storageClosed.
-//  6. Return nil if step 3 finished before ctx.Done; otherwise ctx.Err()
+//  7. Return nil if step 3 finished before ctx.Done; otherwise ctx.Err()
 //     (forced but clean).
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.shutdownOnce.Do(func() {
@@ -218,7 +219,21 @@ func (s *Server) shutdown(ctx context.Context) (err error) {
 		}
 	}
 
-	// 5. Close owned local cluster node (if builder opened it).
+	// 5. Join the metrics collector and the alarm monitor Stop canceled. Both
+	//    read the data dir and the journal, so neither may outlive storage. The
+	//    join waits until every connection is gone because the monitor writes
+	//    connection.blocked to the peers it has not yet told.
+	s.Mutex.RLock()
+	metricsDone, alarmDone := s.metricsDone, s.alarmDone
+	s.Mutex.RUnlock()
+	if metricsDone != nil {
+		<-metricsDone
+	}
+	if alarmDone != nil {
+		<-alarmDone
+	}
+
+	// 6. Close owned local cluster node (if builder opened it).
 	//    RequeueGetDeliveries and exclusive-queue deletion already ran per
 	//    connection inside cleanupConnection, because step 3 joined all
 	//    handleConnections first.
@@ -233,7 +248,7 @@ func (s *Server) shutdown(ctx context.Context) (err error) {
 		}
 	}
 
-	// 6. nil when the join finished before ctx.Done; otherwise the (forced but
+	// 7. nil when the join finished before ctx.Done; otherwise the (forced but
 	//    clean) context error.
 	if forced {
 		return ctx.Err()

@@ -77,7 +77,7 @@ func (c *projectionCluster) Query(ctx context.Context, key string, data []byte) 
 	return c.shards[c.shardOf(key)].leader.Query(data)
 }
 
-func (c *projectionCluster) LocalReplica(key string) (uint64, bool, bool) {
+func (c *projectionCluster) LocalReplica(key string) (shard uint64, hosted, running bool) {
 	return c.shardOf(key), c.hosted, c.running
 }
 
@@ -105,6 +105,8 @@ func (c *projectionCluster) deliverAppends(t *testing.T, shard uint64) {
 
 // elsewhere applies a command through another node: the leader has it, this gateway returned
 // no reply for it, and its replica gets it like any other entry.
+//
+//nolint:gocritic // hugeParam: every caller builds the command inline by value; a pointer would need a temporary at each.
 func (c *projectionCluster) elsewhere(t *testing.T, name string, request clusterExchangeCommand) {
 	t.Helper()
 	request.Name = name
@@ -116,20 +118,24 @@ func directExchange(name string) clusterExchangeCommand {
 	return clusterExchangeCommand{Kind: exchangeDeclare, Exchange: clusterExchange{Name: name, Type: "direct", Durable: true}}
 }
 
-func bindTo(queue, key string) clusterExchangeCommand {
-	return clusterExchangeCommand{Kind: exchangeBind, Binding: clusterBinding{Target: clusterTarget{Queue: queue, Incarnation: 1}, Key: key}}
+// bindTo binds queue on key "k", the key every test routes with.
+func bindTo(queue string) clusterExchangeCommand {
+	return clusterExchangeCommand{Kind: exchangeBind, Binding: clusterBinding{Target: clusterTarget{Queue: queue, Incarnation: 1}, Key: "k"}}
 }
 
-func unbindFrom(queue, key string) clusterExchangeCommand {
-	request := bindTo(queue, key)
+// unbindFrom removes queue's binding on key "k".
+func unbindFrom(queue string) clusterExchangeCommand {
+	request := bindTo(queue)
 	request.Kind = exchangeUnbind
 	return request
 }
 
-func bindExchangeTo(destination, key string) clusterExchangeCommand {
-	return clusterExchangeCommand{Kind: exchangeBindEx, ExchangeBinding: clusterExchangeBinding{Destination: destination, Key: key}}
+// bindExchangeTo binds the exchange to destination on key "k".
+func bindExchangeTo(destination string) clusterExchangeCommand {
+	return clusterExchangeCommand{Kind: exchangeBindEx, ExchangeBinding: clusterExchangeBinding{Destination: destination, Key: "k"}}
 }
 
+//nolint:gocritic // hugeParam: every caller builds the command inline by value; a pointer would need a temporary at each.
 func mustExchange(t *testing.T, b *ClusterBroker, name string, request clusterExchangeCommand) clusterExchangeReply {
 	t.Helper()
 	reply, err := b.exchange(context.Background(), name, request)
@@ -176,17 +182,17 @@ func TestExchangeProjectionFollowsEveryAppliedChange(t *testing.T) {
 	}{
 		{"declare", "x", directExchange("x"), true, func(v map[string]clusterExchange) { require.Contains(t, v, "x") }},
 		{"declare again", "x", directExchange("x"), false, nil},
-		{"bind", "x", bindTo("q", "k"), true, func(v map[string]clusterExchange) { require.Len(t, v["x"].Bindings, 1) }},
-		{"bind again", "x", bindTo("q", "k"), false, nil},
+		{"bind", "x", bindTo("q"), true, func(v map[string]clusterExchange) { require.Len(t, v["x"].Bindings, 1) }},
+		{"bind again", "x", bindTo("q"), false, nil},
 		{"describe", "x", clusterExchangeCommand{Kind: exchangeDescribe}, false, nil},
-		{"bind missing", "nope", bindTo("q", "k"), false, nil},
-		{"bind exchange", "x", bindExchangeTo("y", "k"), true, func(v map[string]clusterExchange) { require.Len(t, v["x"].ExchangeBindings, 1) }},
-		{"unbind", "x", unbindFrom("q", "k"), true, func(v map[string]clusterExchange) { require.Empty(t, v["x"].Bindings) }},
-		{"bind for prune", "x", bindTo("q2", "k"), true, nil},
+		{"bind missing", "nope", bindTo("q"), false, nil},
+		{"bind exchange", "x", bindExchangeTo("y"), true, func(v map[string]clusterExchange) { require.Len(t, v["x"].ExchangeBindings, 1) }},
+		{"unbind", "x", unbindFrom("q"), true, func(v map[string]clusterExchange) { require.Empty(t, v["x"].Bindings) }},
+		{"bind for prune", "x", bindTo("q2"), true, nil},
 		{"prune", "x", clusterExchangeCommand{Kind: exchangePrune, Prune: queueTargets("q2")}, true, func(v map[string]clusterExchange) { require.Empty(t, v["x"].Bindings) }},
 		{"declare auto-delete", "auto", autoDelete, true, nil},
-		{"bind auto-delete", "auto", bindTo("q", "k"), true, nil},
-		{"unbind deletes it", "auto", unbindFrom("q", "k"), true, func(v map[string]clusterExchange) { require.NotContains(t, v, "auto") }},
+		{"bind auto-delete", "auto", bindTo("q"), true, nil},
+		{"unbind deletes it", "auto", unbindFrom("q"), true, func(v map[string]clusterExchange) { require.NotContains(t, v, "auto") }},
 		{"delete", "x", clusterExchangeCommand{Kind: exchangeDelete}, true, func(v map[string]clusterExchange) { require.Empty(t, v) }},
 	}
 	rev := uint64(0)
@@ -223,12 +229,12 @@ func TestPublishRouteReadsNoFencedExchangeOnceSeeded(t *testing.T) {
 	c := newProjectionCluster(1)
 	b := NewClusterBroker(c)
 	mustExchange(t, b, "direct", directExchange("direct"))
-	mustExchange(t, b, "direct", bindTo("q", "k"))
+	mustExchange(t, b, "direct", bindTo("q"))
 	withAlternate := directExchange("primary")
 	withAlternate.Exchange.Arguments = clusterArguments(t, map[string]interface{}{"alternate-exchange": "direct"})
 	mustExchange(t, b, "primary", withAlternate)
 	mustExchange(t, b, "hop", directExchange("hop"))
-	mustExchange(t, b, "hop", bindExchangeTo("direct", "k"))
+	mustExchange(t, b, "hop", bindExchangeTo("direct"))
 
 	fenced := NewClusterBroker(&fencedOnly{c})
 	before := c.queries.Load()
@@ -277,7 +283,7 @@ func TestPublishOnGatewaySeesEveryReplyItReturned(t *testing.T) {
 		c := newProjectionCluster(1)
 		g := gateway{c: c, b: NewClusterBroker(c), other: NewClusterBroker(c)}
 		mustExchange(t, g.b, "x", directExchange("x"))
-		mustExchange(t, g.b, "x", bindTo("old", "k"))
+		mustExchange(t, g.b, "x", bindTo("old"))
 		require.Equal(t, queueTargets("old"), routed(t, g.b, "x", "k"))
 		c.holdAppends(1)
 		return g
@@ -291,19 +297,19 @@ func TestPublishOnGatewaySeesEveryReplyItReturned(t *testing.T) {
 	}
 	t.Run("bind", func(t *testing.T) {
 		g := open(t)
-		mustExchange(t, g.b, "x", bindTo("new", "k"))
+		mustExchange(t, g.b, "x", bindTo("new"))
 		require.Equal(t, queueTargets("old", "new"), routed(t, g.b, "x", "k"))
 		require.Equal(t, uint64(1), g.b.ExchangeRouteReads()["floor"])
 		settled(t, g, queueTargets("old", "new"))
 	})
 	t.Run("bind seen by another connection on the node", func(t *testing.T) {
 		g := open(t)
-		mustExchange(t, g.b, "x", bindTo("new", "k"))
+		mustExchange(t, g.b, "x", bindTo("new"))
 		require.Equal(t, queueTargets("old", "new"), routed(t, g.other, "x", "k"))
 	})
 	t.Run("unbind", func(t *testing.T) {
 		g := open(t)
-		mustExchange(t, g.b, "x", unbindFrom("old", "k"))
+		mustExchange(t, g.b, "x", unbindFrom("old"))
 		require.Equal(t, queueTargets(), routed(t, g.b, "x", "k"))
 		settled(t, g, queueTargets())
 	})
@@ -316,9 +322,9 @@ func TestPublishOnGatewaySeesEveryReplyItReturned(t *testing.T) {
 	})
 	t.Run("duplicate bind", func(t *testing.T) {
 		g := open(t)
-		g.c.elsewhere(t, "x", bindTo("new", "k"))
+		g.c.elsewhere(t, "x", bindTo("new"))
 		require.Equal(t, queueTargets("old"), routed(t, g.b, "x", "k"), "another node's bind is not this node's yet")
-		mustExchange(t, g.b, "x", bindTo("new", "k"))
+		mustExchange(t, g.b, "x", bindTo("new"))
 		require.Equal(t, queueTargets("old", "new"), routed(t, g.b, "x", "k"))
 		settled(t, g, queueTargets("old", "new"))
 	})
@@ -331,13 +337,13 @@ func TestPublishOnGatewaySeesEveryReplyItReturned(t *testing.T) {
 	})
 	t.Run("passive declare", func(t *testing.T) {
 		g := open(t)
-		g.c.elsewhere(t, "x", unbindFrom("old", "k"))
+		g.c.elsewhere(t, "x", unbindFrom("old"))
 		require.NoError(t, g.b.ExchangeDeclarePassive("x"))
 		require.Equal(t, queueTargets(), routed(t, g.b, "x", "k"))
 	})
 	t.Run("error reply", func(t *testing.T) {
 		g := open(t)
-		g.c.elsewhere(t, "x", unbindFrom("old", "k"))
+		g.c.elsewhere(t, "x", unbindFrom("old"))
 		_, err := g.b.exchange(context.Background(), "x", clusterExchangeCommand{Kind: exchangeDeclare,
 			Exchange: clusterExchange{Name: "x", Type: "fanout"}})
 		require.Error(t, err, "an inequivalent declare")
@@ -355,14 +361,14 @@ func TestPublishRouteFallsBackToFencedReadByReason(t *testing.T) {
 		c := newProjectionCluster(1)
 		b := NewClusterBroker(c)
 		mustExchange(t, b, "x", directExchange("x"))
-		mustExchange(t, b, "x", bindTo("q", "k"))
+		mustExchange(t, b, "x", bindTo("q"))
 		return c, b
 	}
 	t.Run("node hosts no replica", func(t *testing.T) {
 		c, b := seeded(t)
 		c.hosted = false
 		c.holdAppends(1)
-		c.elsewhere(t, "x", bindTo("q2", "k"))
+		c.elsewhere(t, "x", bindTo("q2"))
 		require.Equal(t, queueTargets("q", "q2"), routed(t, b, "x", "k"))
 		require.Equal(t, uint64(1), reads(b, "no_replica"))
 	})
@@ -372,7 +378,7 @@ func TestPublishRouteFallsBackToFencedReadByReason(t *testing.T) {
 		c.shards[2] = &projectionShard{leader: NewClusterMachine(), local: NewClusterMachine()}
 		b := NewClusterBroker(c)
 		mustExchange(t, b, "far", directExchange("far"))
-		mustExchange(t, b, "far", bindTo("q", "k"))
+		mustExchange(t, b, "far", bindTo("q"))
 		require.Equal(t, queueTargets("q"), routed(t, b, "far", "k"))
 		require.Equal(t, uint64(1), reads(b, "no_replica"))
 		require.Equal(t, uint64(0), reads(b, "local"))
@@ -381,7 +387,7 @@ func TestPublishRouteFallsBackToFencedReadByReason(t *testing.T) {
 		c, b := seeded(t)
 		c.running = false
 		c.holdAppends(1)
-		c.elsewhere(t, "x", bindTo("q2", "k"))
+		c.elsewhere(t, "x", bindTo("q2"))
 		require.Equal(t, queueTargets("q", "q2"), routed(t, b, "x", "k"))
 		require.Equal(t, uint64(1), reads(b, "not_fresh"))
 	})
@@ -390,23 +396,23 @@ func TestPublishRouteFallsBackToFencedReadByReason(t *testing.T) {
 		slot := c.views.slot(1)
 		view := slot.view.Swap(nil) // what restore does while it replaces the state
 		c.holdAppends(1)
-		c.elsewhere(t, "x", bindTo("q2", "k"))
+		c.elsewhere(t, "x", bindTo("q2"))
 		require.Equal(t, queueTargets("q", "q2"), routed(t, b, "x", "k"))
 		require.Equal(t, uint64(1), reads(b, "not_fresh"))
 		slot.view.Store(view)
 	})
 	t.Run("restarted replica before it caught up", func(t *testing.T) {
-		c, b := seeded(t)
+		c, _ := seeded(t)
 		// The process restarts: a new machine replays its own log, which ends before the
 		// unbind another node made while it was down. Nothing has told the new process so.
 		snapshot := captureShardSnapshot(t, c.shards[1].local)
-		c.elsewhere(t, "x", bindTo("q2", "k"))
-		c.elsewhere(t, "x", unbindFrom("q", "k"))
+		c.elsewhere(t, "x", bindTo("q2"))
+		c.elsewhere(t, "x", unbindFrom("q"))
 		c.views = NewExchangeProjection()
 		c.shards[1].local = c.views.Attach(1, NewClusterMachine())
 		require.NoError(t, c.shards[1].local.RestoreRefs(snapshot, nil, nil))
 		c.holdAppends(1)
-		b = NewClusterBroker(c)
+		b := NewClusterBroker(c)
 		require.Equal(t, queueTargets("q2"), routed(t, b, "x", "k"), "the first read after a restart is fenced")
 		require.Equal(t, uint64(1), reads(b, "unseeded"))
 		require.Equal(t, queueTargets("q2"), routed(t, b, "x", "k"), "and it stays fenced until the replica reaches that read")
@@ -447,9 +453,9 @@ func TestPublishKeepsExchangeBindingWhenDestinationShardLags(t *testing.T) {
 			mustExchange(t, b, "seed", directExchange("seed")) // shard 2's floor is set and its view current
 			c.holdAppends(2)
 			c.elsewhere(t, "dst", directExchange("dst"))
-			c.elsewhere(t, "dst", bindTo("q", "k"))
+			c.elsewhere(t, "dst", bindTo("q"))
 			mustExchange(t, b, "src", directExchange("src"))
-			c.elsewhere(t, "src", bindExchangeTo("dst", "k"))
+			c.elsewhere(t, "src", bindExchangeTo("dst"))
 			require.NotContains(t, c.views.slot(2).view.Load().exchanges, "dst", "this node has not applied the declare")
 
 			if path == "route" {
@@ -483,14 +489,14 @@ func TestExchangeRevisionIsTheSameOnEveryReplica(t *testing.T) {
 		require.NoError(t, err)
 	}
 	apply(replayed, "x", directExchange("x"))
-	apply(replayed, "x", bindTo("q", "k"))
-	apply(replayed, "x", bindTo("q", "k")) // changes nothing
+	apply(replayed, "x", bindTo("q"))
+	apply(replayed, "x", bindTo("q")) // changes nothing
 	apply(replayed, "y", directExchange("y"))
 	snapshot := captureShardSnapshot(t, replayed)
 	require.NoError(t, restored.RestoreRefs(snapshot, nil, nil))
 	for _, m := range []*ClusterMachine{replayed, restored} {
 		apply(m, "y", clusterExchangeCommand{Kind: exchangeDelete})
-		apply(m, "x", unbindFrom("q", "k"))
+		apply(m, "x", unbindFrom("q"))
 	}
 	require.Equal(t, uint64(5), replayed.exchangeRev)
 	require.Equal(t, replayed.exchangeRev, restored.exchangeRev, "a restored replica and a replaying one agree")
@@ -509,7 +515,7 @@ func TestExchangeViewRouteRacesBindUnbindPrune(t *testing.T) {
 	b := NewClusterBroker(c)
 	mustExchange(t, b, "x", directExchange("x"))
 	for _, queue := range []string{"a", "b", "c", "d"} {
-		mustExchange(t, b, "x", bindTo(queue, "k"))
+		mustExchange(t, b, "x", bindTo(queue))
 	}
 	local := c.shards[1].local
 	done := make(chan struct{})
@@ -542,11 +548,11 @@ func TestExchangeViewRouteRacesBindUnbindPrune(t *testing.T) {
 		require.NoError(t, err)
 	}
 	for range 2000 {
-		apply(unbindFrom("a", "k"))
-		apply(bindTo("a", "k"))
+		apply(unbindFrom("a"))
+		apply(bindTo("a"))
 		apply(clusterExchangeCommand{Kind: exchangePrune, Prune: queueTargets("b")})
-		apply(bindTo("b", "k"))
-		apply(bindExchangeTo("y", "k"))
+		apply(bindTo("b"))
+		apply(bindExchangeTo("y"))
 		apply(clusterExchangeCommand{Kind: exchangeUnbindEx, ExchangeBinding: clusterExchangeBinding{Destination: "y", Key: "k"}})
 	}
 	close(done)
@@ -560,7 +566,7 @@ func BenchmarkRouteReadNamedExchange(b *testing.B) {
 	if _, err := broker.exchange(context.Background(), "bench", directExchange("bench")); err != nil {
 		b.Fatal(err)
 	}
-	if _, err := broker.exchange(context.Background(), "bench", bindTo("q", "k")); err != nil {
+	if _, err := broker.exchange(context.Background(), "bench", bindTo("q")); err != nil {
 		b.Fatal(err)
 	}
 	ctx := context.Background()
@@ -603,7 +609,7 @@ func BenchmarkExchangeBindOnFullShard(b *testing.B) {
 				apply(name, directExchange(name))
 			}
 			require.Len(b, m.exchanges, maxClusterExchanges)
-			bind, unbind := bindTo("q", "k"), unbindFrom("q", "k")
+			bind, unbind := bindTo("q"), unbindFrom("q")
 			b.ReportAllocs()
 			for b.Loop() {
 				apply("exchange-aaa", bind)
@@ -622,7 +628,7 @@ func TestDeadLetterReadIsDroppedOnceTheLocalCopyAnswers(t *testing.T) {
 	c := newProjectionCluster(1)
 	b := NewClusterBroker(c)
 	mustExchange(t, b, "dlx", directExchange("dlx"))
-	mustExchange(t, b, "dlx", bindTo("old", "k"))
+	mustExchange(t, b, "dlx", bindTo("old"))
 
 	c.running = false // the replica restarts: the round takes the fenced read
 	c.queryGate = make(chan struct{})
@@ -642,8 +648,8 @@ func TestDeadLetterReadIsDroppedOnceTheLocalCopyAnswers(t *testing.T) {
 	reply, err := b.describeForDeadLetter(context.Background(), context.Background(), "dlx")
 	require.NoError(t, err)
 	require.Equal(t, queueTargets("old"), bindingTargets(&reply.Exchange))
-	mustExchange(t, b, "dlx", bindTo("new", "k"))
-	mustExchange(t, b, "dlx", unbindFrom("old", "k"))
+	mustExchange(t, b, "dlx", bindTo("new"))
+	mustExchange(t, b, "dlx", unbindFrom("old"))
 
 	c.running = false // and restarts again
 	queries := c.queries.Load()
@@ -663,7 +669,7 @@ func TestDeadLetterReadAnswerExpires(t *testing.T) {
 		c.hosted = false
 		b := NewClusterBroker(c)
 		mustExchange(t, b, "dlx", directExchange("dlx"))
-		mustExchange(t, b, "dlx", bindTo("old", "k"))
+		mustExchange(t, b, "dlx", bindTo("old"))
 
 		park := func() {
 			t.Helper()
@@ -678,7 +684,7 @@ func TestDeadLetterReadAnswerExpires(t *testing.T) {
 		}
 
 		park()
-		mustExchange(t, b, "dlx", bindTo("new", "k"))
+		mustExchange(t, b, "dlx", bindTo("new"))
 		time.Sleep(clusterDeadLetterReadRetention)
 		queries := c.queries.Load()
 		reply, err := b.describeForDeadLetter(context.Background(), context.Background(), "dlx")

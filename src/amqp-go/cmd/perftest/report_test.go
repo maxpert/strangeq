@@ -329,29 +329,53 @@ func TestStallExitsWithResultLine(t *testing.T) {
 	}
 }
 
-// -prefill-pause holds the full backlog without tripping the watchdog, and no
-// phase timing includes it.
+// -prefill-pause holds the full backlog between the phases with the stall
+// watchdog held, and no phase timing includes it: when the pause begins the
+// publish phase has its end mark and the consume phase has no mark at all.
+// The pause is the test's: it checks the run's state and returns, so the run
+// never waits on the clock. That a held reading never counts toward the stall
+// timeout is TestStallDetector.
 func TestPrefillPauseHoldsWatchdog(t *testing.T) {
 	url, stop := startEmbeddedServer(t)
 	defer stop()
 	cfg := harnessCfg(url, "prefill-pause")
-	cfg.prefill, cfg.prefillPause, cfg.stallTimeout, cfg.duration = 500, 2*time.Second, time.Second, 10*time.Second
+	cfg.prefill, cfg.prefillPause, cfg.stallTimeout, cfg.duration = 500, time.Hour, time.Second, 10*time.Second
 	b := newBench(cfg, newStats())
 	var stalls atomic.Int32
 	b.exit = func(int) { stalls.Add(1) }
+	var (
+		pauses                   int
+		pause                    time.Duration
+		held                     bool
+		confirmed, consumed      int64
+		publishEnd, consumeStart int64
+	)
+	b.holdBacklog = func(_ context.Context, d time.Duration) {
+		pauses++
+		pause, held = d, b.paused.Load()
+		confirmed, consumed = b.st.confirmed.Load(), b.st.consumed.Load()
+		publishEnd, consumeStart = b.st.confMarks.when(1), b.st.consMarks.when(0)
+	}
 	var code int
-	began := time.Now()
 	out := captureStdout(t, func() { b.runBacklog(context.Background()); code = b.finish(nil) })
-	if wall := time.Since(began); wall < cfg.prefillPause {
-		t.Fatalf("run took %s, shorter than the pause", wall)
+	if pauses != 1 || pause != cfg.prefillPause {
+		t.Fatalf("paused %d time(s) for %s, want once for %s", pauses, pause, cfg.prefillPause)
+	}
+	if !held {
+		t.Fatal("the stall watchdog was not held during the pause")
+	}
+	if confirmed != cfg.prefill || consumed != 0 || publishEnd == 0 || consumeStart != 0 {
+		t.Fatalf("at the pause: confirmed %d consumed %d, publish end mark %d, consume start mark %d", confirmed, consumed, publishEnd, consumeStart)
+	}
+	if b.paused.Load() {
+		t.Fatal("the watchdog is still held after the pause")
 	}
 	if stalls.Load() != 0 || code != 0 {
-		t.Fatalf("watchdog fired %d time(s) during the pause, exit %d:\n%s", stalls.Load(), code, out)
+		t.Fatalf("watchdog fired %d time(s), exit %d:\n%s", stalls.Load(), code, out)
 	}
 	bl := lastBenchJSON(t, out).Backlog
-	if bl == nil || bl.PublishTotalNs <= 0 || bl.ConsumeTotalNs <= 0 ||
-		bl.PublishTotalNs >= cfg.prefillPause.Nanoseconds() || bl.ConsumeTotalNs >= cfg.prefillPause.Nanoseconds() {
-		t.Fatalf("phase timings %+v include the %s pause", bl, cfg.prefillPause)
+	if bl == nil || bl.PublishTotalNs <= 0 || bl.ConsumeTotalNs <= 0 {
+		t.Fatalf("phase timings %+v", bl)
 	}
 }
 

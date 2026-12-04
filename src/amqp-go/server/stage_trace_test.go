@@ -73,9 +73,9 @@ func stageMessages(t *testing.T, url, queue string, messages, size int) {
 
 func stagePath(t *testing.T, r stagetrace.Report, name string) stagetrace.Path {
 	t.Helper()
-	for _, p := range r.Paths {
-		if p.Path == name {
-			return p
+	for i := range r.Paths {
+		if r.Paths[i].Path == name {
+			return r.Paths[i]
 		}
 	}
 	t.Fatalf("no %s path in the stage report", name)
@@ -87,7 +87,7 @@ func stagePath(t *testing.T, r stagetrace.Report, name string) stagetrace.Path {
 // reached, those named in early reached before their predecessor by any
 // number of traces (the order is a race between two goroutines), and every
 // other stage reached by every trace, in chain order.
-func requireStages(t assert.TestingT, p stagetrace.Path, traces uint64, missing, early map[string]bool) bool {
+func requireStages(t assert.TestingT, p *stagetrace.Path, traces uint64, missing, early map[string]bool) bool {
 	if h, ok := t.(interface{ Helper() }); ok {
 		h.Helper()
 	}
@@ -111,18 +111,26 @@ func requireStages(t assert.TestingT, p stagetrace.Path, traces uint64, missing,
 // A lone process-durability node stamps every publish stage from the socket
 // to the confirm, except the sync it does not do, and every consume stage
 // from the claim to the returned credit, in order.
+//
+// The node's catalog is fully durable, and its first maintenance pass reports
+// the groups' placements to it. A publish written in one journal batch with
+// such a report is synced with it and stamped so, so the publishes start only
+// once the node has no report left to write.
 func TestStageTraceLoneNodeStampsEveryStage(t *testing.T) {
 	const messages = 32
+	node := openProcessClusterNode(t)
+	require.Eventually(t, node.PlacementsReported, 10*time.Second, 5*time.Millisecond,
+		"the node's maintenance must report its groups' placements")
 	traceEveryMessage(t)
-	stageMessages(t, startProcessClusterServer(t), "stages.lone", messages, 64<<10)
+	stageMessages(t, serveClusterNode(t, node), "stages.lone", messages, 64<<10)
 
 	r := stagetrace.Snapshot()
 	require.Equal(t, 1, r.SampleEvery)
 	publish := stagePath(t, r, "publish")
-	require.True(t, requireStages(t, publish, messages, map[string]bool{"synced": true}, nil))
+	require.True(t, requireStages(t, &publish, messages, map[string]bool{"synced": true}, nil))
 	require.Empty(t, publish.Followers, "a lone node has no follower to ack")
 	consume := stagePath(t, r, "consume")
-	require.True(t, requireStages(t, consume, messages, nil, nil))
+	require.True(t, requireStages(t, &consume, messages, nil, nil))
 	replica := stagePath(t, r, "replica")
 	require.Zero(t, replica.Traces+replica.Incomplete, "a lone node steps no MsgApp")
 }
@@ -155,20 +163,20 @@ func TestStageTraceClusterStampsEveryStage(t *testing.T) {
 
 	r := stagetrace.Snapshot()
 	publish := stagePath(t, r, "publish")
-	require.True(t, requireStages(t, publish, messages, nil, map[string]bool{"committed": true}))
+	require.True(t, requireStages(t, &publish, messages, nil, map[string]bool{"committed": true}))
 	require.Len(t, publish.Followers, 2)
 	for _, f := range publish.Followers {
 		require.Equal(t, uint64(messages), f.Count, "%s per publish", f.To)
 	}
 	consume := stagePath(t, r, "consume")
-	require.True(t, requireStages(t, consume, messages, nil, nil))
+	require.True(t, requireStages(t, &consume, messages, nil, nil))
 	// Every committed publish reached both followers in a MsgApp of its own
 	// (the next was not published before its confirm); settles and other
 	// writes add more, and the last settles may still be replicating.
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		replica := stagePath(t, stagetrace.Snapshot(), "replica")
 		assert.GreaterOrEqual(c, replica.Traces, uint64(2*messages))
-		requireStages(c, replica, replica.Traces, nil, nil)
+		requireStages(c, &replica, replica.Traces, nil, nil)
 	}, 5*time.Second, 5*time.Millisecond)
 }
 
@@ -214,7 +222,7 @@ func serveClusterNode(t testing.TB, node *cluster.Node) string {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(ctx)
-		<-started
+		assert.NoError(t, <-started, "serving ended with an error")
 	})
 	require.Eventually(t, srv.IsListening, 5*time.Second, 10*time.Millisecond)
 	srv.Mutex.RLock()

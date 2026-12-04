@@ -2,6 +2,7 @@ package management
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
 	"net"
 	"net/http"
@@ -30,20 +31,27 @@ func (e *env) injectConn(t *testing.T, id, user string, c net.Conn) {
 	e.srv.Mutex.Unlock()
 }
 
-// startEnvListener starts the env's AMQP listener and returns its address.
+// startEnvListener serves the env's broker on a listener it binds itself and
+// returns the address. A dial waits in the listen backlog until the accept
+// loop takes it, so nothing waits for the server to be ready. The cleanup
+// shuts the server down and requires Serve to have returned cleanly.
 func startEnvListener(t *testing.T, e *env) string {
 	t.Helper()
-	go func() { _ = e.srv.Start() }()
-	deadline := time.Now().Add(2 * time.Second)
-	for !e.srv.IsListening() {
-		if time.Now().After(deadline) {
-			t.Fatal("AMQP listener not ready within 2s")
-		}
-		time.Sleep(5 * time.Millisecond)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
 	}
-	e.srv.Mutex.RLock()
-	defer e.srv.Mutex.RUnlock()
-	return e.srv.Listener.Addr().String()
+	served := make(chan error, 1)
+	go func() { served <- e.srv.Serve(ln) }()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = e.srv.Shutdown(ctx)
+		if err := <-served; err != nil {
+			t.Errorf("Serve: %v", err)
+		}
+	})
+	return ln.Addr().String()
 }
 
 // TestConnections_SecureFromTransport checks that `secure`/`ssl` come from the

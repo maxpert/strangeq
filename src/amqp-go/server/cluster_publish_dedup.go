@@ -227,6 +227,7 @@ func (b *ClusterBroker) resolvePublishes(w *capacityWaiter, target clusterTarget
 		if err := w.resolveSleep(sleep); err != nil {
 			return 0, err
 		}
+		b.publishHeldRetries.Add(1)
 	}
 }
 
@@ -239,3 +240,8 @@ func (b *ClusterBroker) PublishResolvedStored() uint64 { return b.publishResolve
 // PublishUnresolved counts uncertain publishes nacked without an answer. Their
 // messages may still be stored.
 func (b *ClusterBroker) PublishUnresolved() uint64 { return b.publishUnresolved.Load() }
+
+// PublishHeldRetries counts retries of a publish, or of its fence, that the
+// shard left unanswered and the gateway held for another try instead of
+// nacking.
+func (b *ClusterBroker) PublishHeldRetries() uint64 { return b.publishHeldRetries.Load() }

@@ -214,26 +214,14 @@ func BenchmarkVersus_MultiAck1000(b *testing.B) {
 }
 
 // waitForConsumed fails the benchmark if the consumer does not receive every
-// published message within a generous deadline. This turns silent consumption
-// wedges (deadlocks, credit leaks) into hard benchmark failures instead of
-// cosmetic publish-throughput passes.
+// published message. The deadline is a hang guard only: it turns a silent
+// consumption wedge (deadlock, credit leak) into a hard benchmark failure
+// instead of a cosmetic publish-throughput pass.
 func waitForConsumed(b *testing.B, received *atomic.Int64, want int64) {
 	b.Helper()
-	deadline := time.Now().Add(30 * time.Second)
-	last, lastProgress := int64(-1), time.Now()
-	for {
-		r := received.Load()
-		if r >= want {
-			return
-		}
-		if r != last {
-			last, lastProgress = r, time.Now()
-		} else if time.Since(lastProgress) > 10*time.Second {
-			b.Fatalf("consumption stalled: received %d of %d (no progress for 10s)", r, want)
-		}
+	for deadline := time.Now().Add(30 * time.Second); received.Load() < want; time.Sleep(5 * time.Millisecond) {
 		if time.Now().After(deadline) {
-			b.Fatalf("consumption incomplete: received %d of %d after 30s", r, want)
+			b.Fatalf("consumption incomplete: received %d of %d", received.Load(), want)
 		}
-		time.Sleep(5 * time.Millisecond)
 	}
 }

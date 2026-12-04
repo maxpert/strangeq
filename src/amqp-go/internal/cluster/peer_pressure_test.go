@@ -155,7 +155,7 @@ func TestPeerStatusAgesOut(t *testing.T) {
 	require.Zero(t, table.pressuredPeers.Load(), "older than 2 s is ignored")
 	pressured, room := table.pressure([]uint64{1, 2}, 1, 4*miB, now.Add(10*time.Second))
 	require.False(t, pressured)
-	require.EqualValues(t, math.MaxInt64, room)
+	require.EqualValues(t, int64(math.MaxInt64), room)
 
 	table.pressuredPeers.Store(1) // a stale counter must not outlive the status
 	pressured, _ = table.pressure([]uint64{1, 2}, 1, 4*miB, now.Add(10*time.Second))
@@ -184,7 +184,7 @@ func TestPeerPressureFastPath(t *testing.T) {
 	var table peerPressureTable
 	pressured, room := table.pressure([]uint64{1, 2}, 1, 4*miB, time.Now())
 	require.False(t, pressured)
-	require.EqualValues(t, math.MaxInt64, room)
+	require.EqualValues(t, int64(math.MaxInt64), room)
 	require.True(t, table.debit([]uint64{1, 2}, 1, miB, 4*miB, time.Now()), "no pressured peer: granted")
 	require.EqualValues(t, miB, table.peer(2).debited.Load())
 }
@@ -217,7 +217,7 @@ func TestPeerStatusRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, server.Start())
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		require.NoError(t, server.Close(ctx))
 	})
@@ -293,7 +293,7 @@ func TestPeerPressureUsesPlacementMembers(t *testing.T) {
 	require.LessOrEqual(t, room, 8*miB)
 	pressured, room = two()
 	require.False(t, pressured, "shard 2 does not")
-	require.EqualValues(t, math.MaxInt64, room)
+	require.EqualValues(t, int64(math.MaxInt64), room)
 
 	require.False(t, debit1(5*miB, 4*miB), "8 MiB less 4 MiB slack cannot take 5 MiB")
 	require.True(t, debit2(5*miB, 4*miB), "shard 2 is not held back by node 2")
@@ -359,7 +359,7 @@ func TestSendLoopRecordsPeerStatus(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, server.Start())
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		require.NoError(t, server.Close(ctx))
 	})
@@ -378,7 +378,7 @@ func TestSendLoopRecordsPeerStatus(t *testing.T) {
 	require.Eventually(t, func() bool {
 		node.pressure.refresh(time.Now())
 		return node.pressure.pressuredPeers.Load() == 1
-	}, 5*time.Second, 10*time.Millisecond, "the response status reaches the table")
+	}, 10*time.Second, 10*time.Millisecond, "the response status reaches the table")
 	p := node.pressure.peer(target)
 	p.mu.Lock()
 	status := p.status
@@ -423,7 +423,7 @@ func TestRecordPressuredRaisesPressureBeforeTheTick(t *testing.T) {
 	require.Zero(t, table.pressuredPeers.Load(), "once the status ages out the tick lowers it")
 	pressured, room = table.pressure(members, 1, 4*miB, now.Add(pressureFresh+time.Millisecond))
 	require.False(t, pressured)
-	require.EqualValues(t, math.MaxInt64, room)
+	require.EqualValues(t, int64(math.MaxInt64), room)
 }
 
 func TestRecordPressuredRacesRefresh(t *testing.T) {
@@ -476,7 +476,7 @@ func TestPeerPressureVoterCountsAtOnceLearnerNever(t *testing.T) {
 	node.pressure.peer(3).record(pressuredStatus(miB, 1), 0, now) // node 3 is not a voter of group 1
 	pressured, room := check()
 	require.False(t, pressured, "a learner's pressure never counts")
-	require.EqualValues(t, math.MaxInt64, room)
+	require.EqualValues(t, int64(math.MaxInt64), room)
 	require.True(t, debit(2*miB, 4*miB), "and never holds back a body")
 
 	node.pressure.peer(2).record(pressuredStatus(8*miB, 1), node.pressure.peer(2).debited.Load(), now)

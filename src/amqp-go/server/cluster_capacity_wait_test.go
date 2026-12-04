@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/maxpert/amqp-go/broker"
@@ -262,45 +263,51 @@ func TestClusterCapacityBurstClosedConnectionAbortsAndBusyResubmits(t *testing.T
 }
 
 func TestClusterCapacityGateAdmitsOneProbePerStep(t *testing.T) {
-	var gate clusterCapacityGate
-	probe, err := gate.admit(newCapacityWaiter(nil), "shard")
-	require.NoError(t, err)
-	require.False(t, probe, "an unmarked shard admits everyone without a claim")
-	gate.refused("shard", false)
-	for range 3 {
-		gate.refused("shard", true)
-	}
-	var admitted, probes atomic.Int64
-	for range 8 {
-		go func() {
-			if p, err := gate.admit(newCapacityWaiter(nil), "shard"); err == nil {
-				admitted.Add(1)
-				if p {
-					probes.Add(1)
+	synctest.Test(t, func(t *testing.T) {
+		var gate clusterCapacityGate
+		probe, err := gate.admit(newCapacityWaiter(nil), "shard")
+		require.NoError(t, err)
+		require.False(t, probe, "an unmarked shard admits everyone without a claim")
+		gate.refused("shard", false)
+		for range 3 {
+			gate.refused("shard", true)
+		}
+		var admitted, probes atomic.Int64
+		waiting := make(chan struct{})
+		defer close(waiting) // the seven left waiting abort
+		for range 8 {
+			go func() {
+				if p, err := gate.admit(newCapacityWaiter(waiting), "shard"); err == nil {
+					admitted.Add(1)
+					if p {
+						probes.Add(1)
+					}
 				}
-			}
-		}()
-	}
-	time.Sleep(40 * time.Millisecond)
-	require.Zero(t, admitted.Load(), "nobody proposes while the hint is live")
-	time.Sleep(60 * time.Millisecond)
-	require.EqualValues(t, 1, admitted.Load(), "one probe claims the expired hint")
-	require.EqualValues(t, 1, probes.Load())
-	gate.accepted("shard")
-	require.Zero(t, gate.hinted.Load())
-	_, err = gate.admit(newCapacityWaiter(nil), "shard")
-	require.NoError(t, err)
-	gate.refused("shard", false)
-	require.EqualValues(t, 1, gate.hinted.Load())
-	probe, err = gate.admit(newCapacityWaiter(nil), "shard")
-	require.NoError(t, err)
-	require.True(t, probe)
-	gate.released("shard", false)
-	require.True(t, gate.shards["shard"].capacityUntil.After(time.Now()), "a non-claimer does not wipe the claimer's hint")
-	gate.released("shard", true)
-	probe, err = gate.admit(newCapacityWaiter(nil), "shard")
-	require.NoError(t, err)
-	require.True(t, probe, "a released claim lets the next caller probe at once")
+			}()
+		}
+		time.Sleep(40 * time.Millisecond)
+		synctest.Wait()
+		require.Zero(t, admitted.Load(), "nobody proposes while the hint is live")
+		time.Sleep(60 * time.Millisecond)
+		synctest.Wait()
+		require.EqualValues(t, 1, admitted.Load(), "one probe claims the expired hint")
+		require.EqualValues(t, 1, probes.Load())
+		gate.accepted("shard")
+		require.Zero(t, gate.hinted.Load())
+		_, err = gate.admit(newCapacityWaiter(nil), "shard")
+		require.NoError(t, err)
+		gate.refused("shard", false)
+		require.EqualValues(t, 1, gate.hinted.Load())
+		probe, err = gate.admit(newCapacityWaiter(nil), "shard")
+		require.NoError(t, err)
+		require.True(t, probe)
+		gate.released("shard", false)
+		require.True(t, gate.shards["shard"].capacityUntil.After(time.Now()), "a non-claimer does not wipe the claimer's hint")
+		gate.released("shard", true)
+		probe, err = gate.admit(newCapacityWaiter(nil), "shard")
+		require.NoError(t, err)
+		require.True(t, probe, "a released claim lets the next caller probe at once")
+	})
 }
 
 func TestClusterCapacityConcurrentFirstRefusalsCountOnce(t *testing.T) {
@@ -327,70 +334,77 @@ func TestClusterCapacityConcurrentFirstRefusalsCountOnce(t *testing.T) {
 }
 
 func TestClusterCapacityConcurrentBurstsProposeAtMostTwicePerStep(t *testing.T) {
-	const queue = "stepped"
-	state := &localClusterMachine{capMessages: shardTestMessages}
-	var proposals atomic.Int64
-	var counting atomic.Bool
-	b := NewClusterBroker(clusterSubmitFunc(func(ctx context.Context, key string, wire []byte) ([]byte, error) {
-		if counting.Load() && isPublish(wire) {
-			proposals.Add(1)
-		}
-		return state.Submit(ctx, key, wire)
-	}))
-	_, err := b.DeclareQueue(queue, true, false, false, nil)
-	require.NoError(t, err)
-	fillShard(t, b, queue)
-	counting.Store(true)
+	synctest.Test(t, func(t *testing.T) {
+		const queue = "stepped"
+		state := &localClusterMachine{capMessages: shardTestMessages}
+		var proposals atomic.Int64
+		var counting atomic.Bool
+		b := NewClusterBroker(clusterSubmitFunc(func(ctx context.Context, key string, wire []byte) ([]byte, error) {
+			if counting.Load() && isPublish(wire) {
+				proposals.Add(1)
+			}
+			return state.Submit(ctx, key, wire)
+		}))
+		_, err := b.DeclareQueue(queue, true, false, false, nil)
+		require.NoError(t, err)
+		fillShard(t, b, queue)
+		counting.Store(true)
 
-	done := make(chan struct{})
-	var wg sync.WaitGroup
-	for range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_ = b.publishMessage("", queue, &protocol.Message{Body: make([]byte, 64<<10)}, nil, newCapacityWaiter(done), nil)
-		}()
-	}
-	time.Sleep(500 * time.Millisecond)
-	close(done)
-	wg.Wait()
-	// Steps of 10, 20, 40, 80, 160 and 320 ms fit in 500 ms. The first wave
-	// may send up to eight proposals before the first refusal sets a hint.
-	require.LessOrEqual(t, proposals.Load(), int64(8+2*6), "later steps send one probe each")
-	b.capacity.mu.Lock()
-	step := b.capacity.shards[queue].step
-	b.capacity.mu.Unlock()
-	require.GreaterOrEqual(t, step, capacityBackoffMin<<3, "the step doubles once per probe refusal")
-	require.LessOrEqual(t, step, capacityBackoffMin<<6)
+		done := make(chan struct{})
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_ = b.publishMessage("", queue, &protocol.Message{Body: make([]byte, 64<<10)}, nil, newCapacityWaiter(done), nil)
+			}()
+		}
+		time.Sleep(500 * time.Millisecond)
+		synctest.Wait()
+		close(done)
+		wg.Wait()
+		// Steps of 10, 20, 40, 80, 160 and 320 ms fit in 500 ms. The first wave
+		// may send up to eight proposals before the first refusal sets a hint.
+		require.LessOrEqual(t, proposals.Load(), int64(8+2*6), "later steps send one probe each")
+		b.capacity.mu.Lock()
+		step := b.capacity.shards[queue].step
+		b.capacity.mu.Unlock()
+		require.GreaterOrEqual(t, step, capacityBackoffMin<<3, "the step doubles once per probe refusal")
+		require.LessOrEqual(t, step, capacityBackoffMin<<6)
+	})
 }
 
 func TestClusterPublishMessageAdmittedNeverWaits(t *testing.T) {
-	b := NewClusterBroker(&localClusterMachine{capMessages: shardTestMessages})
-	_, err := b.DeclareQueue("full", true, false, false, nil)
-	require.NoError(t, err)
-	fillShard(t, b, "full")
-	started := time.Now()
-	_, err = b.PublishMessageAdmitted("", "full", &protocol.Message{Body: make([]byte, 64<<10)})
-	require.ErrorIs(t, err, broker.ErrMaxLengthExceeded)
-	require.Less(t, time.Since(started), time.Second)
+	synctest.Test(t, func(t *testing.T) {
+		b := NewClusterBroker(&localClusterMachine{capMessages: shardTestMessages})
+		_, err := b.DeclareQueue("full", true, false, false, nil)
+		require.NoError(t, err)
+		fillShard(t, b, "full")
+		started := time.Now()
+		_, err = b.PublishMessageAdmitted("", "full", &protocol.Message{Body: make([]byte, 64<<10)})
+		require.ErrorIs(t, err, broker.ErrMaxLengthExceeded)
+		require.Zero(t, time.Since(started), "the admitted publish never waits for room")
+	})
 }
 
 func TestClusterPublishOversizeIsNackedNotParked(t *testing.T) {
-	var proposed atomic.Int64
-	state := &localClusterMachine{capMessages: shardTestMessages}
-	b := NewClusterBroker(clusterSubmitFunc(func(ctx context.Context, key string, wire []byte) ([]byte, error) {
-		if isPublish(wire) {
-			proposed.Add(1)
-		}
-		return state.Submit(ctx, key, wire)
-	}))
-	_, err := b.DeclareQueue("big", true, false, false, nil)
-	require.NoError(t, err)
-	started := time.Now()
-	err = b.publishMessage("", "big", &protocol.Message{Body: make([]byte, clusterqueue.MaxPublishEnvelopeBytes+1)}, nil, newCapacityWaiter(make(chan struct{})), nil)
-	require.ErrorIs(t, err, broker.ErrMaxLengthExceeded)
-	require.Less(t, time.Since(started), time.Second)
-	require.Zero(t, proposed.Load(), "an envelope no queue can admit is never proposed")
+	synctest.Test(t, func(t *testing.T) {
+		var proposed atomic.Int64
+		state := &localClusterMachine{capMessages: shardTestMessages}
+		b := NewClusterBroker(clusterSubmitFunc(func(ctx context.Context, key string, wire []byte) ([]byte, error) {
+			if isPublish(wire) {
+				proposed.Add(1)
+			}
+			return state.Submit(ctx, key, wire)
+		}))
+		_, err := b.DeclareQueue("big", true, false, false, nil)
+		require.NoError(t, err)
+		started := time.Now()
+		err = b.publishMessage("", "big", &protocol.Message{Body: make([]byte, clusterqueue.MaxPublishEnvelopeBytes+1)}, nil, newCapacityWaiter(make(chan struct{})), nil)
+		require.ErrorIs(t, err, broker.ErrMaxLengthExceeded)
+		require.Zero(t, time.Since(started), "an oversize publish never waits for room")
+		require.Zero(t, proposed.Load(), "an envelope no queue can admit is never proposed")
+	})
 }
 
 func TestClusterPublishRecordEncodeCapacityMapsToMaxLength(t *testing.T) {
@@ -430,81 +444,87 @@ func TestClusterCapacityKeyIsTheShardWhenKnown(t *testing.T) {
 // It must feed the per-shard gate so a burst of publishers sends one probe per
 // backoff step instead of hammering the leader.
 func TestClusterCapacityBusyFeedsGateAndBoundsAttempts(t *testing.T) {
-	const queue = "busy-gate"
-	state := &localClusterMachine{capMessages: shardTestMessages}
-	var attempts, commits atomic.Int64
-	var refuse atomic.Bool
-	refuse.Store(true)
-	b := NewClusterBroker(clusterSubmitFunc(func(ctx context.Context, key string, wire []byte) ([]byte, error) {
-		if isPublish(wire) {
-			attempts.Add(1)
-			if refuse.Load() {
-				return nil, clusterraft.ErrBusy
+	synctest.Test(t, func(t *testing.T) {
+		const queue = "busy-gate"
+		state := &localClusterMachine{capMessages: shardTestMessages}
+		var attempts, commits atomic.Int64
+		var refuse atomic.Bool
+		refuse.Store(true)
+		b := NewClusterBroker(clusterSubmitFunc(func(ctx context.Context, key string, wire []byte) ([]byte, error) {
+			if isPublish(wire) {
+				attempts.Add(1)
+				if refuse.Load() {
+					return nil, clusterraft.ErrBusy
+				}
+				commits.Add(1)
 			}
-			commits.Add(1)
-		}
-		return state.Submit(ctx, key, wire)
-	}))
-	_, err := b.DeclareQueue(queue, true, false, false, nil)
-	require.NoError(t, err)
-
-	done := make(chan struct{})
-	result := make(chan error, 1)
-	go func() {
-		result <- b.publishMessage("", queue, &protocol.Message{Body: []byte("x")}, nil, newCapacityWaiter(done), nil)
-	}()
-	time.Sleep(time.Second)
-	require.LessOrEqual(t, attempts.Load(), int64(8), "busy paces the single publisher through the gate's steps")
-	require.EqualValues(t, 1, b.capacity.hinted.Load(), "the busy refusal marked the shard")
-
-	refuse.Store(false)
-	select {
-	case err := <-result:
+			return state.Submit(ctx, key, wire)
+		}))
+		_, err := b.DeclareQueue(queue, true, false, false, nil)
 		require.NoError(t, err)
-	case <-time.After(3 * time.Second):
-		t.Fatal("publish did not commit after busy stopped")
-	}
-	require.EqualValues(t, 1, commits.Load())
-	require.Zero(t, b.capacity.hinted.Load(), "the accepted proposal clears the hint")
-	close(done)
+
+		done := make(chan struct{})
+		result := make(chan error, 1)
+		go func() {
+			result <- b.publishMessage("", queue, &protocol.Message{Body: []byte("x")}, nil, newCapacityWaiter(done), nil)
+		}()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.LessOrEqual(t, attempts.Load(), int64(8), "busy paces the single publisher through the gate's steps")
+		require.EqualValues(t, 1, b.capacity.hinted.Load(), "the busy refusal marked the shard")
+
+		refuse.Store(false)
+		select {
+		case err := <-result:
+			require.NoError(t, err)
+		case <-time.After(3 * time.Second):
+			t.Fatal("publish did not commit after busy stopped")
+		}
+		require.EqualValues(t, 1, commits.Load())
+		require.Zero(t, b.capacity.hinted.Load(), "the accepted proposal clears the hint")
+		close(done)
+	})
 }
 
 func TestClusterBurstBusyFeedsGate(t *testing.T) {
-	const queue = "busy-burst"
-	state := &localClusterMachine{capMessages: shardTestMessages}
-	var attempts atomic.Int64
-	var refuse atomic.Bool
-	refuse.Store(true)
-	b := NewClusterBroker(clusterSubmitFunc(func(ctx context.Context, key string, wire []byte) ([]byte, error) {
-		if isPublish(wire) {
-			attempts.Add(1)
-			if refuse.Load() {
-				return nil, clusterraft.ErrBusy
+	synctest.Test(t, func(t *testing.T) {
+		const queue = "busy-burst"
+		state := &localClusterMachine{capMessages: shardTestMessages}
+		var attempts atomic.Int64
+		var refuse atomic.Bool
+		refuse.Store(true)
+		b := NewClusterBroker(clusterSubmitFunc(func(ctx context.Context, key string, wire []byte) ([]byte, error) {
+			if isPublish(wire) {
+				attempts.Add(1)
+				if refuse.Load() {
+					return nil, clusterraft.ErrBusy
+				}
 			}
-		}
-		return state.Submit(ctx, key, wire)
-	}))
-	_, err := b.DeclareQueue(queue, true, false, false, nil)
-	require.NoError(t, err)
-	srv := &Server{Broker: b, Log: zap.NewNop(), Config: testConfig()}
-	conn, _ := newPipeConnWithFrames(t)
-	ch := protocol.NewChannel(1, conn)
-	conn.Channels.Store(ch.ID, ch)
-	ch.ConfirmMode.Store(true)
-	burst := &clusterPublishBurst{server: srv, broker: b, conn: conn}
-	for i := range 3 {
-		require.NoError(t, srv.processCompleteMessageWithBurst(conn, ch.ID, makeDurablePendingMessage("", queue, fmt.Sprintf("m%d", i)+strings.Repeat("x", 64<<10)), burst))
-	}
-	finished := make(chan error, 1)
-	go func() { finished <- burst.flush() }()
-	time.Sleep(time.Second)
-	require.LessOrEqual(t, attempts.Load(), int64(8))
-	refuse.Store(false)
-	select {
-	case err := <-finished:
+			return state.Submit(ctx, key, wire)
+		}))
+		_, err := b.DeclareQueue(queue, true, false, false, nil)
 		require.NoError(t, err)
-	case <-time.After(3 * time.Second):
-		t.Fatal("burst did not commit after busy stopped")
-	}
-	require.EqualValues(t, 3, ch.ConfirmContig())
+		srv := &Server{Broker: b, Log: zap.NewNop(), Config: testConfig()}
+		conn, _ := newPipeConnWithFrames(t)
+		ch := protocol.NewChannel(1, conn)
+		conn.Channels.Store(ch.ID, ch)
+		ch.ConfirmMode.Store(true)
+		burst := &clusterPublishBurst{server: srv, broker: b, conn: conn}
+		for i := range 3 {
+			require.NoError(t, srv.processCompleteMessageWithBurst(conn, ch.ID, makeDurablePendingMessage("", queue, fmt.Sprintf("m%d", i)+strings.Repeat("x", 64<<10)), burst))
+		}
+		finished := make(chan error, 1)
+		go func() { finished <- burst.flush() }()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.LessOrEqual(t, attempts.Load(), int64(8))
+		refuse.Store(false)
+		select {
+		case err := <-finished:
+			require.NoError(t, err)
+		case <-time.After(3 * time.Second):
+			t.Fatal("burst did not commit after busy stopped")
+		}
+		require.EqualValues(t, 3, ch.ConfirmContig())
+	})
 }

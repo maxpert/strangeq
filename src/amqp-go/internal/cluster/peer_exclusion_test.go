@@ -28,7 +28,7 @@ func TestPeerPastItsRefusalLineStopsCounting(t *testing.T) {
 	require.Zero(t, table.pressuredPeers.Load(), "at the refusal line it is excluded")
 	pressured, room := table.pressure(members, 1, 4*miB, now)
 	require.False(t, pressured, "publishes into its groups are admitted")
-	require.EqualValues(t, math.MaxInt64, room)
+	require.EqualValues(t, int64(math.MaxInt64), room)
 	require.True(t, table.debit(members, 1, miB, 4*miB, now), "and so is bounded growth")
 	_, excluded, ok := table.standing(2, now)
 	require.True(t, ok)

@@ -2,10 +2,10 @@ package server
 
 import (
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/maxpert/amqp-go/config"
-	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/stretchr/testify/require"
 )
 
@@ -42,29 +42,23 @@ func TestWire_Teardown_JoinsAllGoroutinesBeforeCleanup(t *testing.T) {
 
 // TestWire_Teardown_HeartbeatGoroutineExitsOnDone checks that, with heartbeats enabled, the
 // heartbeat sender must exit on conn.Done at teardown, it must not linger until its next tick (the old
-// sender selected only on its own done channel, which only it could close).
+// sender selected only on its own done channel, which only it could close). It runs in a synctest
+// bubble over a pipe: a sender that waited for its tick would advance the bubble's clock to it.
 func TestWire_Teardown_HeartbeatGoroutineExitsOnDone(t *testing.T) {
-	liveCh := make(chan int32, 1)
-	_, addr := startWireServer(t, func(cfg *config.AMQPConfig) {
-		cfg.Network.HeartbeatIntervalMS = 2000
-	}, func(s *Server) {
-		s.onConnTornDown = func(rt *connRuntime) {
+	synctest.Test(t, func(t *testing.T) {
+		liveCh := make(chan int32, 1)
+		srv := pipeServer(t, NewClusterBroker(&localClusterMachine{}), func(cfg *config.AMQPConfig) {
+			cfg.Network.HeartbeatIntervalMS = 2000
+		})
+		srv.onConnTornDown = func(rt *connRuntime) {
 			liveCh <- rt.liveGoroutines.Load()
 		}
-	})
 
-	conn, err := amqp.DialConfig("amqp://guest:guest@"+addr+"/", amqp.Config{Heartbeat: 2 * time.Second})
-	require.NoError(t, err)
-
-	start := time.Now()
-	require.NoError(t, conn.Close())
-
-	select {
-	case v := <-liveCh:
-		require.Equal(t, int32(0), v)
-		require.Less(t, time.Since(start), 1*time.Second,
+		conn := dialPipeAMQP(t, srv, 2*time.Second)
+		start := time.Now()
+		require.NoError(t, conn.Close())
+		require.Equal(t, int32(0), <-liveCh)
+		require.Less(t, time.Since(start), time.Second,
 			"teardown must not wait for the heartbeat tick (1s at hb=2s)")
-	case <-time.After(2 * time.Second):
-		t.Fatal("teardown did not complete within 2s")
-	}
+	})
 }

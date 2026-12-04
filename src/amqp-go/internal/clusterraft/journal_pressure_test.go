@@ -118,6 +118,11 @@ func TestPinsBelow(t *testing.T) {
 }
 
 func TestKickPressureMaintenanceRateLimited(t *testing.T) {
+	// An hour-long interval, so the second kick falls inside it however
+	// slowly the test runs.
+	saved := pressureMaintenanceInterval
+	pressureMaintenanceInterval = time.Hour
+	t.Cleanup(func() { pressureMaintenanceInterval = saved })
 	// A fresh node has appended nothing, so no index build can be in flight
 	// and nothing else reads checkpointReady.
 	node := openPinNode(t, t.TempDir(), true, journalSegmentHooks{})
@@ -131,9 +136,10 @@ func TestKickPressureMaintenanceRateLimited(t *testing.T) {
 	node.kickPressureMaintenance()
 	node.kickPressureMaintenance()
 	require.Equal(t, int64(1), calls.Load(), "second kick inside the interval is dropped")
-	time.Sleep(pressureMaintenanceInterval + 20*time.Millisecond)
+	// The interval runs from the last kick; move it back one interval.
+	node.lastPressureKick.Add(-int64(pressureMaintenanceInterval))
 	node.kickPressureMaintenance()
-	require.Equal(t, int64(2), calls.Load())
+	require.Equal(t, int64(2), calls.Load(), "a kick an interval after the last one wakes the writer")
 
 }
 

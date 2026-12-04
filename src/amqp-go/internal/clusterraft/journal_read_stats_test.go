@@ -2,6 +2,7 @@ package clusterraft
 
 import (
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -69,16 +70,20 @@ func TestIO0SyncAndDirSyncCounted(t *testing.T) {
 	require.Greater(t, stats.SyncNanos, opened.SyncNanos, "a counted sync spends measurable time")
 }
 
+// The sync is held for 30 ms of the bubble's clock, which moves only while
+// every goroutine in it waits, so the time counted is exactly the hold.
 func TestIO0SyncNanosTimesHeldSync(t *testing.T) {
-	writer, file := openGatedJournal(t, testJournalLimits(), false)
-	first := enqueueJournal(t, writer, 1, []byte("held"), true)
-	awaitJournalSync(t, file, first)
-	time.Sleep(30 * time.Millisecond)
-	file.syncRelease <- nil
-	require.NoError(t, awaitJournalCompletion(t, first).err)
-	stats := writer.stats.snapshot()
-	require.Equal(t, uint64(1), stats.Syncs)
-	require.GreaterOrEqual(t, stats.SyncNanos, uint64(30*time.Millisecond))
+	synctest.Test(t, func(t *testing.T) {
+		writer, file := openGatedJournal(t, testJournalLimits(), false)
+		first := enqueueJournal(t, writer, 1, []byte("held"), true)
+		awaitJournalSync(t, file, first)
+		time.Sleep(30 * time.Millisecond)
+		file.syncRelease <- nil
+		require.NoError(t, awaitJournalCompletion(t, first).err)
+		stats := writer.stats.snapshot()
+		require.Equal(t, uint64(1), stats.Syncs)
+		require.Equal(t, uint64(30*time.Millisecond), stats.SyncNanos)
+	})
 }
 
 func TestIO0PairWriteStatsCountsDirSyncsOnce(t *testing.T) {

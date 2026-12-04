@@ -169,7 +169,7 @@ func TestChannelIsolation(t *testing.T) {
 	case e := <-closeCh:
 		require.NotNil(t, e)
 		assert.Equal(t, 404, e.Code)
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("channel close not received")
 	}
 
@@ -248,7 +248,7 @@ func TestShutdown(t *testing.T) {
 		require.NotNil(t, e)
 		assert.Equal(t, 320, e.Code)
 		assert.True(t, e.Server)
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("client never saw connection.close 320")
 	}
 
@@ -297,40 +297,40 @@ func TestPreAuth(t *testing.T) {
 	_ = srv
 }
 
-// TestHeartbeat: heartbeat=0 connections are not torn down after open.
+// TestHeartbeat: heartbeat=0 connections are not torn down after open. The
+// server's only heartbeat machinery, the read deadline of twice the interval
+// and the heartbeat sender, is armed from the connection's negotiated
+// HeartbeatSec and only when it is above zero. So a connection that negotiated
+// 0 has neither, and no idle period can close it; the test asserts that state
+// instead of idling and hoping a timeout would show.
 func TestHeartbeat(t *testing.T) {
 	srv, addr := e2eRootServer(t, func(cfg *config.AMQPConfig) {
 		cfg.Network.HeartbeatIntervalMS = 0
 	})
 
-	conn, err := amqp.DialConfig("amqp://guest:guest@"+addr+"/", amqp.Config{Heartbeat: 0})
+	// amqp091 reads Config.Heartbeat 0 as "use its 10 s default", so only the
+	// URI's heartbeat=0 asks the server for none.
+	conn, err := amqp.Dial("amqp://guest:guest@" + addr + "/?heartbeat=0")
 	require.NoError(t, err)
 	defer conn.Close()
+	require.Zero(t, conn.Config.Heartbeat, "the client must have negotiated heartbeat 0")
 
-	closeCh := conn.NotifyClose(make(chan *amqp.Error, 1))
 	ch, err := conn.Channel()
 	require.NoError(t, err)
 	_, err = ch.QueueDeclare("e2e-hb-q", true, true, false, false, nil)
 	require.NoError(t, err)
-
-	for i := 0; i < 5; i++ {
-		require.NoError(t, ch.Publish("", "e2e-hb-q", false, false, amqp.Publishing{Body: []byte("m")}))
-		_, ok, err := ch.Get("e2e-hb-q", true)
-		require.NoError(t, err)
-		require.True(t, ok)
-		time.Sleep(200 * time.Millisecond)
-	}
+	require.NoError(t, ch.Publish("", "e2e-hb-q", false, false, amqp.Publishing{Body: []byte("m")}))
+	_, ok, err := ch.Get("e2e-hb-q", true)
+	require.NoError(t, err)
+	require.True(t, ok)
 
 	assert.False(t, conn.IsClosed())
-	select {
-	case e := <-closeCh:
-		t.Fatalf("hb=0 connection closed: %v", e)
-	default:
-	}
 	srv.Mutex.RLock()
-	n := len(srv.Connections)
-	srv.Mutex.RUnlock()
-	assert.Equal(t, 1, n)
+	defer srv.Mutex.RUnlock()
+	require.Len(t, srv.Connections, 1)
+	for _, c := range srv.Connections {
+		assert.Zero(t, c.HeartbeatSec.Load(), "a heartbeat=0 connection must arm no heartbeat deadline or sender")
+	}
 }
 
 // TestGetRequeue: connection close requeues only its own basic.get

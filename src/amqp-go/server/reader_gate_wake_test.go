@@ -26,7 +26,7 @@ func (g *checkedGate) AtHighWaterMark() bool {
 // estimate is dated an hour ahead, so it is fresh for the whole test and no
 // refresh is due. The probe keeps its default; the liveness breakout is an
 // hour away.
-func parkOnClusterDepthGate(t *testing.T, stall time.Duration) (*clusterDepthTracker, *depthClock, *depthDescribe, *checkedGate, *Server, <-chan bool) {
+func parkOnClusterDepthGate(t *testing.T, stall time.Duration) *parkedOnDepthGate {
 	t.Helper()
 	tracker, clock := newDepthTracker()
 	tracker.stall = stall
@@ -47,7 +47,17 @@ func parkOnClusterDepthGate(t *testing.T, stall time.Duration) (*clusterDepthTra
 		_, _, now := srv.PublisherParkStats()
 		return now == 1 && gate.checks.Load() == 1
 	}, 5*time.Second, time.Millisecond, "the reader parks")
-	return tracker, clock, describe, gate, srv, done
+	return &parkedOnDepthGate{tracker: tracker, clock: clock, describe: describe, gate: gate, srv: srv, done: done}
+}
+
+// parkedOnDepthGate is a reader parked by parkOnClusterDepthGate and what parked it.
+type parkedOnDepthGate struct {
+	tracker  *clusterDepthTracker
+	clock    *depthClock
+	describe *depthDescribe
+	gate     *checkedGate
+	srv      *Server
+	done     <-chan bool // the reader's result once it resumes
 }
 
 func requireResumed(t *testing.T, done <-chan bool) {
@@ -64,7 +74,8 @@ func requireResumed(t *testing.T, done <-chan bool) {
 // reader: it asks its gate once to park and once more when woken, and never
 // in between.
 func TestClusterDepthGateDrainWakesTheParkedReader(t *testing.T) {
-	tracker, _, describe, gate, srv, done := parkOnClusterDepthGate(t, time.Hour)
+	p := parkOnClusterDepthGate(t, time.Hour)
+	tracker, describe, gate, srv, done := p.tracker, p.describe, p.gate, p.srv, p.done
 	select {
 	case <-done:
 		t.Fatal("the reader resumed with its queue over the mark")
@@ -86,7 +97,8 @@ func TestClusterDepthGateDrainWakesTheParkedReader(t *testing.T) {
 // the window during the real one, before the named time arrives.
 func TestClusterDepthGateStallWindowWakesTheParkedReader(t *testing.T) {
 	const stall = 250 * time.Millisecond
-	_, clock, describe, gate, _, done := parkOnClusterDepthGate(t, stall)
+	p := parkOnClusterDepthGate(t, stall)
+	clock, describe, gate, done := p.clock, p.describe, p.gate, p.done
 	select {
 	case <-done:
 		t.Fatal("the reader resumed inside the stall window")

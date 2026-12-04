@@ -65,6 +65,11 @@ const (
 	// lease expiry would, once the group's leader has proof the process is
 	// gone. It names no queue; its body is the gateway (GatewayBody).
 	GatewayDown
+	// ExpireMessages drops or dead-letters one queue's expired head messages
+	// at NowUnixNS, the leader's clock when the queue's head expiry timer
+	// fired. It is rabbit_fifo's {timeout, expire_msgs}: only the head is
+	// examined, and it is no session sweep, so it is no dedupe tick either.
+	ExpireMessages
 )
 
 // retiredSetAssignmentCredit was kind 19, which changed a live consumer's
@@ -476,6 +481,14 @@ func validCommandPayload(c QueueCommand) bool {
 			c.QueueSpec.IsZero() && c.AssignmentAfter == nil && c.RejectedAt == 0 && c.DeadLetter == nil &&
 			c.DeadLetterUpdates == nil && c.DeadLetterMove == 0 && c.PublishTTL == nil && c.CommandDedup == nil &&
 			!c.AutoAssign && !c.Exclusive
+	}
+	if c.Kind == ExpireMessages {
+		return validQueueName(c.Queue) && c.Incarnation != 0 && c.NowUnixNS > 0 && len(c.Body) == 0 &&
+			c.Session == 0 && c.Owner == "" && c.Sequence == 0 && c.Prefetch == 0 && c.Settlement == 0 &&
+			!c.Consumer && !c.IfEmpty && !c.IfUnused && c.Attempt == 0 && len(c.Attempts) == 0 &&
+			c.ClaimLimit == 0 && c.ClaimBytes == 0 && c.Deadline == 0 && c.QueueSpec.IsZero() &&
+			c.AssignmentAfter == nil && c.RejectedAt == 0 && c.DeadLetter == nil && c.DeadLetterUpdates == nil &&
+			c.DeadLetterMove == 0 && c.PublishTTL == nil && c.CommandDedup == nil && !c.AutoAssign && !c.Exclusive
 	}
 	if c.Kind == OpenQueueSession && len(c.Body) != 0 {
 		if _, ok := parseGatewayBody(c.Body); !ok {

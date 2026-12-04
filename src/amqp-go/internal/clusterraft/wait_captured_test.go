@@ -332,14 +332,11 @@ func TestWaitCapturedWaiterCapReturnsBusy(t *testing.T) {
 	cancelCtx, stop := context.WithCancel(ctx)
 	first := startWaitCaptured(cancelCtx, leader, hasEntry("absent"), smallCapture)
 	second := startWaitCaptured(cancelCtx, leader, hasEntry("absent"), smallCapture)
-	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+	require.Eventually(t, func() bool {
 		leader.mu.Lock()
-		parked := leader.appliedWaiters
-		leader.mu.Unlock()
-		if parked == 2 {
-			break
-		}
-	}
+		defer leader.mu.Unlock()
+		return leader.appliedWaiters == 2
+	}, 10*time.Second, time.Millisecond, "both waiters park")
 	_, err := leader.WaitCaptured(ctx, hasEntry("absent"), smallCapture)
 	require.ErrorIs(t, err, ErrBusy)
 	err = leader.WaitApplied(ctx, hasEntry("absent"))

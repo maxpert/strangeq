@@ -132,9 +132,7 @@ func (n *Node) executeAssignmentPoll(ctx context.Context, id uint64, packet []by
 	if leader := group.Leader(); leader != n.cfg.Peer.ID {
 		return reply{code: redirect, leader: leader}
 	}
-	// Leave time to sign and return an idle response before the client's
-	// per-peer attempt deadline, and release admission for other sessions.
-	wait, cancel := context.WithTimeout(ctx, requestTimeout/5)
+	wait, cancel := n.assignmentIdleBound(ctx)
 	defer cancel()
 	body, err := group.WaitCaptured(wait, func(machine clusterraft.Machine) (bool, error) {
 		// A new leader can trail the cluster until it applies an entry of its
@@ -191,6 +189,17 @@ func (n *Node) executeAssignmentPoll(ctx context.Context, id uint64, packet []by
 		}
 		return reply{code: unavailable}
 	}
+}
+
+// assignmentIdleBound is how long a poll parks at the leader before it answers
+// that the session has no work. It leaves time to sign and return the idle
+// response before the client's per-peer attempt deadline, and releases
+// admission for other sessions. assignmentIdle, when set, replaces it in tests.
+func (n *Node) assignmentIdleBound(ctx context.Context) (context.Context, context.CancelFunc) {
+	if n.assignmentIdle != nil {
+		return n.assignmentIdle(ctx)
+	}
+	return context.WithTimeout(ctx, requestTimeout/5)
 }
 
 // captureLocalAssignment captures a page for a caller in this process. The page

@@ -71,19 +71,25 @@ func (s *Server) serveWatch(w http.ResponseWriter, req *http.Request, auth crede
 	if !write(binary.BigEndian.AppendUint32(nil, uint32(len(frame))), frame) { //nolint:gosec // frame <= maxStatusBodyBytes
 		return
 	}
-	beat := time.NewTicker(watchHeartbeat)
-	defer beat.Stop()
+	beats, stop := s.watchBeats(watchHeartbeat)
+	defer stop()
 	heartbeat := []byte{0}
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-beat.C:
+		case <-beats:
 		}
 		if !write(heartbeat) {
 			return
 		}
 	}
+}
+
+// watchTicker is a watch's heartbeat clock: a tick every period.
+func watchTicker(period time.Duration) (ticks <-chan time.Time, stop func()) {
+	ticker := time.NewTicker(period)
+	return ticker.C, ticker.Stop
 }
 
 // newWatchHTTPClient gives each watch its own connection: no pooling, so a

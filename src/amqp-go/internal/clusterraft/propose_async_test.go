@@ -17,7 +17,7 @@ type asyncWait = func(context.Context) ([]byte, error)
 func TestProposeAsyncCallsFromOneGoroutineShareOneRecordInOrder(t *testing.T) {
 	f := newBudgetFixture(t)
 	group := f.openGroup(t, 1)
-	defer close(f.gate.release)
+	defer f.unblock()
 	before := f.node.writer.stats.snapshot()
 
 	blocker := f.holdFirstSync(t, group)
@@ -72,7 +72,7 @@ func TestProposeAsyncCallsFromOneGoroutineShareOneRecordInOrder(t *testing.T) {
 func TestProposeAsyncBusyBeforeLogReturnsNoWait(t *testing.T) {
 	f := newBudgetFixture(t)
 	group := f.openGroupWith(t, 1, 3)
-	defer close(f.gate.release)
+	defer f.unblock()
 
 	blocker := f.holdFirstSync(t, group)
 	a, err := group.ProposeAsync(f.ctx, []byte("a"))
@@ -117,7 +117,7 @@ func TestProposeAsyncNotLeaderReturnsNoWait(t *testing.T) {
 func TestProposeAsyncWaitAbandonsOnContextEnd(t *testing.T) {
 	f := newBudgetFixture(t)
 	group := f.openGroup(t, 1)
-	defer close(f.gate.release)
+	defer f.unblock()
 
 	blocker := f.holdFirstSync(t, group)
 	wait, err := group.ProposeAsync(f.ctx, []byte("late"))

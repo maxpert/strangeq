@@ -331,17 +331,24 @@ func FuzzRefMoveApply(f *testing.F) {
 	f.Fuzz(checkRefMoveApply)
 }
 
-func TestRefMoveApplyProperty(t *testing.T) {
-	inputs := 2500
-	if testing.Short() {
-		inputs = 300
-	}
+// The property runs 1000 inputs of one stream, a quarter per test so each stays
+// inside the per-test budget.
+func TestRefMoveApplyProperty(t *testing.T)          { refMoveApplyProperty(t, 0, 250) }
+func TestRefMoveApplyPropertyInputs250(t *testing.T) { refMoveApplyProperty(t, 250, 500) }
+func TestRefMoveApplyPropertyInputs500(t *testing.T) { refMoveApplyProperty(t, 500, 750) }
+func TestRefMoveApplyPropertyInputs750(t *testing.T) { refMoveApplyProperty(t, 750, 1000) }
+
+// refMoveApplyProperty runs inputs [from, to) of the stream.
+func refMoveApplyProperty(t *testing.T, from, to int) {
 	rng := rand.New(rand.NewPCG(25, 0x6b5f))
 	var applied, refused int
-	for i := range inputs {
+	for i := range to {
 		data := make([]byte, 4+rng.IntN(100))
 		for j := range data {
 			data[j] = byte(rng.Uint32())
+		}
+		if i < from {
+			continue
 		}
 		if !t.Run(fmt.Sprintf("input%d", i), func(t *testing.T) {
 			a, r := runRefMoveApply(t, data)
@@ -351,6 +358,7 @@ func TestRefMoveApplyProperty(t *testing.T) {
 			return
 		}
 	}
+	inputs := to - from
 	t.Logf("inputs %d, records applied %d, commands with a refused record %d", inputs, applied, refused)
 	require.Greater(t, applied, inputs/2, "the generator must reach accepted moves")
 	require.Greater(t, refused, inputs/4, "the generator must reach refused records")

@@ -21,7 +21,7 @@ func TestIO8MembershipJoinRestartRejoin(t *testing.T) {
 		require.NoError(t, err)
 	}
 	for i := range 3 {
-		nodes[i].start(t, false)
+		nodes[i].start(t)
 	}
 	for i := range 3 {
 		waitClusterBroker(t, &nodes[i])
@@ -63,7 +63,7 @@ func TestIO8MembershipJoinRestartRejoin(t *testing.T) {
 		waitClusterQueueDepth(t, &nodes[i], queue, 0, 0)
 	}
 
-	nodes[3].start(t, false)
+	nodes[3].start(t)
 	waitClusterBroker(t, &nodes[3])
 	requireMembers([]int{0, 1, 2, 3}, 4)
 	requireFormat(3)
@@ -78,20 +78,20 @@ func TestIO8MembershipJoinRestartRejoin(t *testing.T) {
 	serves(3, "after-join")
 
 	nodes[3].close(t)
-	nodes[3].start(t, false)
+	nodes[3].start(t)
 	waitClusterBroker(t, &nodes[3])
 	requireMembers([]int{0, 1, 2, 3}, 4)
 	requireFormat(3)
 	serves(3, "after-joiner-restart")
 
 	nodes[0].close(t)
-	nodes[0].start(t, false)
+	nodes[0].start(t)
 	waitClusterBroker(t, &nodes[0])
 	requireMembers([]int{0, 1, 2, 3}, 4)
 	requireFormat(0)
 	serves(0, "after-seed-restart")
 
-	nodes[4].start(t, false)
+	nodes[4].start(t)
 	waitClusterBroker(t, &nodes[4])
 	requireMembers([]int{0, 1, 2, 3, 4}, 5)
 	requireFormat(4)

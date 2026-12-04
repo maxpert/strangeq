@@ -87,17 +87,7 @@ func TestRace_HandshakeUsernameVhost(t *testing.T) {
 	e := basicEnv(t, true, func(cfg *config.AMQPConfig) {
 		cfg.Network.Address = "127.0.0.1:0"
 	})
-	go func() { _ = e.srv.Start() }()
-	deadline := time.Now().Add(2 * time.Second)
-	for !e.srv.IsListening() {
-		if time.Now().After(deadline) {
-			t.Fatal("AMQP listener not ready within 2s")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	e.srv.Mutex.RLock()
-	addr := e.srv.Listener.Addr().String()
-	e.srv.Mutex.RUnlock()
+	addr := startEnvListener(t, e)
 
 	stop := make(chan struct{})
 	pollDone := make(chan struct{})
@@ -144,17 +134,7 @@ func TestRace_HandshakeAuthMechanism(t *testing.T) {
 	e := inheritEnv(t, authJSON, func(cfg *config.AMQPConfig) {
 		cfg.Network.Address = "127.0.0.1:0"
 	})
-	go func() { _ = e.srv.Start() }()
-	deadline := time.Now().Add(2 * time.Second)
-	for !e.srv.IsListening() {
-		if time.Now().After(deadline) {
-			t.Fatal("AMQP listener not ready within 2s")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	e.srv.Mutex.RLock()
-	addr := e.srv.Listener.Addr().String()
-	e.srv.Mutex.RUnlock()
+	addr := startEnvListener(t, e)
 
 	stop := make(chan struct{})
 	pollDone := make(chan struct{})

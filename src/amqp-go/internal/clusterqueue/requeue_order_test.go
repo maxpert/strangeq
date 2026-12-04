@@ -73,8 +73,15 @@ func TestRequeueRestoresPublishOrder(t *testing.T) {
 // insertReady's free-slot hint never changes what Ready holds: a random mix
 // of publishes, head pops and requeues keeps Ready equal to the sorted model
 // and readyBytes equal to its sum, across the array moves the hint survives.
-func TestInsertReadyMatchesSortedModel(t *testing.T) {
-	for seed := range uint64(20) {
+func TestInsertReadyMatchesSortedModel(t *testing.T) { insertReadyMatchesSortedModel(t, 0, 10) }
+
+// TestInsertReadyMatchesSortedModelMoreSeeds is TestInsertReadyMatchesSortedModel over seeds 10-19.
+func TestInsertReadyMatchesSortedModelMoreSeeds(t *testing.T) {
+	insertReadyMatchesSortedModel(t, 10, 20)
+}
+
+func insertReadyMatchesSortedModel(t *testing.T, from, to uint64) {
+	for seed := from; seed < to; seed++ {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			rng := rand.New(rand.NewPCG(seed, 7))
 			q := &queueState{}
@@ -97,15 +104,20 @@ func TestInsertReadyMatchesSortedModel(t *testing.T) {
 					model = slices.Insert(model, at, held[i].ID)
 					held = slices.Delete(held, i, i+1)
 				}
-				var got []MessageID
+				// The whole order and byte count, every step; by index, as a copy of each message
+				// is most of the cost under -race.
+				same := len(q.Ready) == len(model)
 				var bytes uint64
-				for _, message := range q.Ready {
-					got = append(got, message.ID)
+				for i := range q.Ready {
+					message := &q.Ready[i]
+					same = same && message.ID == model[i]
 					bytes += uint64(message.logicalBodySize())
 				}
-				if len(model) == 0 {
-					require.Empty(t, got, "step %d", step)
-				} else {
+				if !same {
+					got := make([]MessageID, 0, len(q.Ready))
+					for i := range q.Ready {
+						got = append(got, q.Ready[i].ID)
+					}
 					require.Equal(t, model, got, "step %d", step)
 				}
 				require.Equal(t, bytes, q.readyBytes, "step %d", step)

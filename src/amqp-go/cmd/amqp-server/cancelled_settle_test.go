@@ -2,7 +2,6 @@ package main
 
 import (
 	"testing"
-	"time"
 
 	"github.com/maxpert/amqp-go/server"
 	amqp "github.com/rabbitmq/amqp091-go"
@@ -45,7 +44,7 @@ func cancelSetup(t *testing.T, queue string, n int) *cancelFixture {
 
 	f.live, err = f.ch.Consume(queue, "cancel-new", false, false, false, false, nil)
 	require.NoError(t, err)
-	consExpectNone(t, f.live, 300*time.Millisecond, "the cancel requeued nothing")
+	consExpectNone(t, conn, queue, f.live, true, "the cancel requeued nothing")
 	return f
 }
 
@@ -74,7 +73,7 @@ func TestMultipleAckAfterCancel(t *testing.T) {
 	f.requireOpen(t)
 	consRequireSettled(t, f.node, queue)
 	require.Zero(t, f.lateIgnored(t), "every cancelled delivery settles")
-	consExpectNone(t, f.live, 300*time.Millisecond, "after the multiple ack")
+	consExpectNone(t, f.conn, queue, f.live, true, "after the multiple ack")
 }
 
 func TestRequeueRejectAndNackAfterCancel(t *testing.T) {
@@ -108,7 +107,7 @@ func TestRecoverAfterCancel(t *testing.T) {
 		require.True(t, d.Redelivered)
 		require.NoError(t, d.Ack(false))
 	})
-	consExpectNone(t, f.live, 300*time.Millisecond, "after the recovered ones")
+	consExpectNone(t, f.conn, queue, f.live, true, "after the recovered ones")
 	f.requireOpen(t)
 	consRequireSettled(t, f.node, queue)
 	require.Zero(t, f.lateIgnored(t))
@@ -123,7 +122,7 @@ func TestMultipleNackAfterCancel(t *testing.T) {
 		f.requireOpen(t)
 		consRequireSettled(t, f.node, queue)
 		require.Zero(t, f.lateIgnored(t))
-		consExpectNone(t, f.live, 300*time.Millisecond, "after the dropping nack")
+		consExpectNone(t, f.conn, queue, f.live, true, "after the dropping nack")
 	})
 	t.Run("requeue", func(t *testing.T) {
 		const queue = "cancel-nack-requeue"
@@ -131,7 +130,7 @@ func TestMultipleNackAfterCancel(t *testing.T) {
 		require.NoError(t, f.ch.Nack(f.oldTags[n-1], true, true))
 		f.requireOpen(t)
 		consRecv(t, f.live, n, func(_ int, d amqp.Delivery) { require.NoError(t, d.Ack(false)) })
-		consExpectNone(t, f.live, 300*time.Millisecond, "after the requeued ones")
+		consExpectNone(t, f.conn, queue, f.live, true, "after the requeued ones")
 		f.requireOpen(t)
 		consRequireSettled(t, f.node, queue)
 		require.Zero(t, f.lateIgnored(t))

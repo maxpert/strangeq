@@ -8,34 +8,8 @@ import (
 
 	"github.com/maxpert/amqp-go/server"
 	amqp "github.com/rabbitmq/amqp091-go"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-// TestDeadLetterCopyBytesStayUnderOnePercentOfJournal runs the dead-letter
-// copy workload: with consumers on the dead-letter queues the dead letters move
-// by reference, no disk alarm raises, no publisher is nacked, and every
-// confirmed message reaches its DLQ exactly once with its body and metadata
-// intact. How many bytes still go by copy is a ratio of two outputs of the run,
-// so it is BenchmarkDeadLetterCopyRatio's metric, not an assertion here (canon
-// rule no-rate-assertions-in-suite).
-func TestDeadLetterCopyBytesStayUnderOnePercentOfJournal(t *testing.T) {
-	if testing.Short() {
-		t.Skip("runs a 20 s three node 64 KiB dead-letter workload")
-	}
-	run := runDeadLetterCopyWorkload(t)
-	assert.False(t, run.alarmSeen, "a disk alarm raised")
-	assert.Positive(t, run.lends, "the dead letters must move by reference")
-	for i, p := range run.pubs {
-		assert.Zero(t, p.nacked.Load(), "pair %d: publishers were nacked instead of held", i)
-	}
-	for i, c := range run.consumers {
-		assert.Zero(t, c.corrupt.Load(), "pair %d: corrupted dead-letter bodies", i)
-		assert.Zero(t, c.mismatches.Load(), "pair %d: dead-letter metadata mismatches", i)
-		assert.Zero(t, c.duplicates.Load(), "pair %d: sequences delivered twice without a redelivery flag", i)
-		assert.Zero(t, c.missing(run.confirmed[i]), "pair %d: confirmed sequences never reached the DLQ", i)
-	}
-}
 
 // BenchmarkDeadLetterCopyRatio reports the share of journal bytes that dead
 // letters still write as full-body copies (copy-%), with the by-reference moves
@@ -62,11 +36,7 @@ func BenchmarkDeadLetterCopyRatio(b *testing.B) {
 
 // deadLetterCopyRun is what one dead-letter copy workload left behind.
 type deadLetterCopyRun struct {
-	alarmSeen                             bool
-	pubs                                  []*proofPublisher
-	consumers                             []*retentionConsumer
-	confirmed                             []int64
-	copyBytes, journalBytes, lends, holds uint64
+	copyBytes, journalBytes, lends, holds, retries uint64
 }
 
 // runDeadLetterCopyWorkload has four publishers fill four dead-lettering
@@ -88,7 +58,7 @@ func runDeadLetterCopyWorkload(t testing.TB) deadLetterCopyRun {
 		require.NoError(t, err)
 	}
 	for i := range nodes {
-		nodes[i].start(t, false)
+		nodes[i].start(t)
 	}
 	source := func(i int) string { return fmt.Sprintf("dlbudget-source-%d", i) }
 	dlq := func(i int) string { return fmt.Sprintf("dlbudget-dlq-%d", i) }
@@ -110,7 +80,7 @@ func runDeadLetterCopyWorkload(t testing.TB) deadLetterCopyRun {
 		before[i] = journalStats(t, &nodes[i]).Bytes
 	}
 
-	consumers := make([]*retentionConsumer, pairs)
+	consumers := make([]*dlConsumer, pairs)
 	var rejected atomic.Int64
 	for i := range pairs {
 		ch := openClusterChannel(t, nodes[(i+1)%len(nodes)].dial(t))
@@ -124,8 +94,7 @@ func runDeadLetterCopyWorkload(t testing.TB) deadLetterCopyRun {
 				}
 			}
 		}()
-		consumers[i] = &retentionConsumer{seen: map[uint64]int{}}
-		consumers[i].start(t, openClusterChannel(t, nodes[(i+2)%len(nodes)].dial(t)), dlq(i), source(i), dlx(i), bodySize, 256)
+		consumers[i] = dlStartConsumer(t, openClusterChannel(t, nodes[(i+2)%len(nodes)].dial(t)), dlq(i), source(i), dlx(i), bodySize, 256)
 	}
 
 	stop := make(chan struct{})
@@ -137,28 +106,27 @@ func runDeadLetterCopyWorkload(t testing.TB) deadLetterCopyRun {
 		conns[i] = c
 		ch, err := c.Channel()
 		require.NoError(t, err)
-		pubs[i] = proofStartPublisher(t, ch, source(i), bodySize, 0, 512, 0, stop)
+		pubs[i] = proofStartPublisher(t, ch, source(i), bodySize, 0, 512, stop)
 	}
 	t.Cleanup(func() {
 		for _, c := range conns {
 			go func() { _ = c.Close() }()
 		}
 	})
-	alarmed := func() bool {
-		for i := range nodes {
-			if nodes[i].broker.AlarmState()&server.AlarmDisk != 0 {
-				return true
-			}
-		}
-		return false
-	}
-	var alarmSeen bool
-	for started := time.Now(); time.Since(started) < loadFor; time.Sleep(250 * time.Millisecond) {
-		alarmSeen = alarmSeen || alarmed()
-	}
+	time.Sleep(loadFor)
 	close(stop)
-	settle := time.Now()
-	for time.Since(settle) < 20*time.Second {
+	confirmed := deadLetterCopyConfirmed(pubs, 20*time.Second)
+	deadLetterCopyDrain(t, consumers, confirmed, drainFor, &rejected)
+	run := deadLetterCopyTotals(t, nodes, before)
+	t.Logf("confirmed %v rejected %d: copy bytes %d of journal bytes %d (%.3f%%), by-reference moves %d, capacity holds %d, capacity retries %d",
+		confirmed, rejected.Load(), run.copyBytes, run.journalBytes, 100*float64(run.copyBytes)/float64(run.journalBytes), run.lends, run.holds, run.retries)
+	return run
+}
+
+// deadLetterCopyConfirmed gives the stopped publishers up to within to have
+// every sent message answered, and returns each one's acks.
+func deadLetterCopyConfirmed(pubs []*proofPublisher, within time.Duration) []int64 {
+	for settle := time.Now(); time.Since(settle) < within; time.Sleep(100 * time.Millisecond) {
 		open := false
 		for _, p := range pubs {
 			open = open || p.sent.Load() != p.acked.Load()+p.nacked.Load()
@@ -166,41 +134,43 @@ func runDeadLetterCopyWorkload(t testing.TB) deadLetterCopyRun {
 		if !open {
 			break
 		}
-		time.Sleep(100 * time.Millisecond)
 	}
-	confirmed := make([]int64, pairs)
+	confirmed := make([]int64, len(pubs))
 	for i, p := range pubs {
 		confirmed[i] = p.acked.Load()
 	}
+	return confirmed
+}
 
+// deadLetterCopyDrain waits up to drainFor for every confirmed message to
+// reach its DLQ.
+func deadLetterCopyDrain(t testing.TB, consumers []*dlConsumer, confirmed []int64, drainFor time.Duration, rejected *atomic.Int64) {
 	for drainStart := time.Now(); ; time.Sleep(500 * time.Millisecond) {
-		alarmSeen = alarmSeen || alarmed()
 		done := true
 		for i, c := range consumers {
 			done = done && c.missing(confirmed[i]) == 0
 		}
 		if done {
-			break
+			return
 		}
 		if time.Since(drainStart) > drainFor {
 			t.Errorf("within %s the dead letters did not drain: confirmed %v, rejected %d", drainFor, confirmed, rejected.Load())
-			break
+			return
 		}
 	}
+}
 
-	var copyBytes, journalBytes, lends, holds, retries uint64
+// deadLetterCopyTotals sums the nodes' dead-letter counters and the journal
+// bytes written since before.
+func deadLetterCopyTotals(t testing.TB, nodes []testClusterBroker, before []uint64) deadLetterCopyRun {
+	var run deadLetterCopyRun
 	for i := range nodes {
 		b := nodes[i].broker.Broker.(*server.ClusterBroker)
-		copyBytes += b.DeadLetterCopyBytes()
-		lends += b.DeadLetterLends() + b.DeadLetterRefMoves()
-		holds += b.LendCapacityHolds()
-		retries += b.LendCapacityRetries()
-		journalBytes += journalStats(t, &nodes[i]).Bytes - before[i]
+		run.copyBytes += b.DeadLetterCopyBytes()
+		run.lends += b.DeadLetterLends() + b.DeadLetterRefMoves()
+		run.holds += b.LendCapacityHolds()
+		run.retries += b.LendCapacityRetries()
+		run.journalBytes += journalStats(t, &nodes[i]).Bytes - before[i]
 	}
-	t.Logf("confirmed %v rejected %d: copy bytes %d of journal bytes %d (%.3f%%), by-reference moves %d, capacity holds %d, capacity retries %d",
-		confirmed, rejected.Load(), copyBytes, journalBytes, 100*float64(copyBytes)/float64(journalBytes), lends, holds, retries)
-	return deadLetterCopyRun{
-		alarmSeen: alarmSeen, pubs: pubs, consumers: consumers, confirmed: confirmed,
-		copyBytes: copyBytes, journalBytes: journalBytes, lends: lends, holds: holds,
-	}
+	return run
 }

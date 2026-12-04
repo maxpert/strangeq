@@ -162,6 +162,7 @@ type Group struct {
 	holdMu                                        sync.Mutex
 	holds                                         map[*checkpointHold]struct{}
 	skipConfigCheckpoint                          func() bool // Test seam.
+	abandonHook                                   func()      // Test seam: runs before abandon takes mu.
 	class                                         func([]byte) clusterproposal.Class
 	boundedQueued                                 int64 // charged, submitted, not yet in a taken Ready; under mu
 	inboundQueued                                 int64 // peer appends' charges, held like boundedQueued; under mu
@@ -997,6 +998,9 @@ func (g *Group) accept(ctx context.Context, inputBytes uint64, configuration boo
 // g.mu while pending[id] exists, so a reply handed off before the delete
 // is already in the buffer, and its capture must still be finished.
 func (w proposalWaiter) abandon() {
+	if hook := w.g.abandonHook; hook != nil {
+		hook()
+	}
 	w.g.mu.Lock()
 	delete(w.g.pending, w.id)
 	w.g.mu.Unlock()

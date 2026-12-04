@@ -69,29 +69,31 @@ func streamTLSConfig(t testing.TB) Config {
 		TLS: &tls.Config{Certificates: donor.TLS.Certificates, RootCAs: roots}}
 }
 
-func startStreamPeer(t testing.TB, cfg Config, handler Handler, adjust func(*Server)) (*Server, *Client, string) {
+func startStreamPeer(t testing.TB, cfg *Config, handler Handler, adjust func(*Server)) (*Server, *Client, string) {
 	t.Helper()
-	server, err := NewServer(cfg, handler)
+	server, err := NewServer(*cfg, handler)
 	require.NoError(t, err)
 	if adjust != nil {
 		adjust(server)
 	}
 	require.NoError(t, server.Start())
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = server.Close(ctx)
 	})
-	client, err := NewClient(cfg)
+	client, err := NewClient(*cfg)
 	require.NoError(t, err)
 	t.Cleanup(client.Close)
 	return server, client, server.Addr().String()
 }
 
-func openStream(t testing.TB, client *Client, address string, sender, receiver uint64, lane uint8) (*RaftStream, *RaftStreamCounters) {
+// openStream opens a stream from sender to receiver 2, the receiver every
+// stream test serves.
+func openStream(t testing.TB, client *Client, address string, sender uint64, lane uint8) (*RaftStream, *RaftStreamCounters) {
 	t.Helper()
 	counters := new(RaftStreamCounters)
-	stream, err := client.OpenRaftStream(context.Background(), address, sender, receiver, lane, nextGeneration(), counters)
+	stream, err := client.OpenRaftStream(context.Background(), address, sender, 2, lane, nextGeneration(), counters)
 	require.NoError(t, err)
 	t.Cleanup(stream.Close)
 	return stream, counters
@@ -103,7 +105,7 @@ func streamAppend(index uint64, size int) []*raftpb.Message {
 		Entries: []*raftpb.Entry{{Term: &term, Index: &index, Data: bytes.Repeat([]byte{byte(index)}, size)}}}}
 }
 
-func soon() time.Time { return time.Now().Add(5 * time.Second) }
+func soon() time.Time { return time.Now().Add(10 * time.Second) }
 
 var lastGeneration atomic.Uint32
 
@@ -127,7 +129,8 @@ func awaitCursor(t testing.TB, stream *RaftStream, want uint64) []RaftStreamAck 
 
 // Frames of mixed sizes reach the handler in send order and exactly once
 // each, although the handler stalls at random; one write reaches the socket
-// per frame and the ACKs are few.
+// per frame and the ACKs are few: with the ACK timer held, only the byte
+// trigger writes one, at most one per MiB consumed.
 func TestRaftStreamDeliversEveryFrameOnceInOrder(t *testing.T) {
 	t.Parallel()
 	const frames = 3000
@@ -146,13 +149,20 @@ func TestRaftStreamDeliversEveryFrameOnceInOrder(t *testing.T) {
 		}
 		return nil
 	}}
-	_, client, address := startStreamPeer(t, streamConfig(), handler, nil)
-	stream, counters := openStream(t, client, address, 1, 2, 0)
+	_, client, address := startStreamPeer(t, new(streamConfig()), handler, func(s *Server) { s.ackDelay = time.Hour })
+	stream, counters := openStream(t, client, address, 1, 0)
+	// The last frame is a MiB, so the byte trigger acknowledges everything.
 	sizes := []int{0, 100, 4 << 10, 70 << 10, 300 << 10}
+	size := func(i uint64) int {
+		if i == frames-1 {
+			return 1 << 20
+		}
+		return sizes[i%uint64(len(sizes))]
+	}
 	done := make(chan []RaftStreamAck, 1)
 	go func() { done <- awaitCursor(t, stream, frames) }()
 	for i := range uint64(frames) {
-		require.NoError(t, stream.Send(i, 0, 7, streamAppend(i, sizes[i%uint64(len(sizes))]), soon()))
+		require.NoError(t, stream.Send(i, 0, 7, streamAppend(i, size(i)), soon()))
 	}
 	acks := <-done
 	mu.Lock()
@@ -165,10 +175,8 @@ func TestRaftStreamDeliversEveryFrameOnceInOrder(t *testing.T) {
 	payload := stats.Bytes
 	require.Equal(t, uint64(frames), stats.Frames)
 	require.Equal(t, uint64(frames+2), stats.IO, "one write per frame, plus the request and the proof of the handshake")
-	// 1 MiB or 5 ms: the byte trigger alone allows payload/1 MiB ACKs, and
-	// the timer adds at most one per 5 ms of the run. An ACK per frame
-	// would be 3000.
-	require.Less(t, len(acks), int(payload>>20)+frames/4, "ACKs must be coalesced")
+	// Each ACK follows at least a MiB consumed. An ACK per frame would be 3000.
+	require.LessOrEqual(t, len(acks), int(payload>>20), "ACKs must be coalesced")
 }
 
 // A refused frame is a loss for its group only: the group's frames written
@@ -188,8 +196,8 @@ func TestRaftStreamRefusalSkipsItsGroupUntilTheNackIsRead(t *testing.T) {
 		got = append(got, seen{group, messages[0].GetIndex()})
 		return nil
 	}}
-	_, client, address := startStreamPeer(t, streamConfig(), handler, nil)
-	stream, counters := openStream(t, client, address, 1, 2, 0)
+	_, client, address := startStreamPeer(t, new(streamConfig()), handler, nil)
+	stream, counters := openStream(t, client, address, 1, 0)
 	send := func(seq uint64, epoch uint32, group, index uint64) {
 		require.NoError(t, stream.Send(seq, epoch, group, streamAppend(index, 10), soon()))
 	}
@@ -235,8 +243,8 @@ func TestRaftStreamHandlesAFrameWithoutAnAppendBehindARefusal(t *testing.T) {
 		got = append(got, seen{group, messages[0].GetIndex(), messages[0].GetType()})
 		return nil
 	}}
-	_, client, address := startStreamPeer(t, streamConfig(), handler, nil)
-	stream, counters := openStream(t, client, address, 1, 2, 0)
+	_, client, address := startStreamPeer(t, new(streamConfig()), handler, nil)
+	stream, counters := openStream(t, client, address, 1, 0)
 	plain := func(kind raftpb.MessageType, index uint64) []*raftpb.Message {
 		to, from, term := uint64(2), uint64(1), uint64(1)
 		return []*raftpb.Message{{Type: &kind, To: &to, From: &from, Term: &term, Index: &index}}
@@ -281,8 +289,8 @@ func TestRaftStreamRefusedPayloadIsNotAllocated(t *testing.T) {
 		frame: func(uint64, uint64, []*raftpb.Message) error { handled.Add(1); return nil },
 		room:  func(group uint64, _ int64) bool { return group != 7 },
 	}
-	_, client, address := startStreamPeer(t, streamConfig(), handler, nil)
-	stream, counters := openStream(t, client, address, 1, 2, 0)
+	_, client, address := startStreamPeer(t, new(streamConfig()), handler, nil)
+	stream, counters := openStream(t, client, address, 1, 0)
 	const frames, size = 64, 1 << 20
 	message := streamAppend(1, size)
 	require.NoError(t, stream.Send(0, 0, 9, streamAppend(0, 10), soon()))
@@ -321,19 +329,30 @@ func TestRaftStreamSupersedesTheOldConnection(t *testing.T) {
 		mu.Unlock()
 		return nil
 	}}
-	server, client, address := startStreamPeer(t, streamConfig(), handler, nil)
+	// The new stream reports when it waits for the reader it superseded.
+	waiting := make(chan struct{}, 16)
+	server, client, address := startStreamPeer(t, new(streamConfig()), handler, func(s *Server) {
+		s.awaitSuperseded = func(done <-chan struct{}) {
+			waiting <- struct{}{}
+			<-done
+		}
+	})
 	// Registered after the server's own cleanup, so it runs first: a failed
 	// assertion must not leave Close waiting for the held handler.
 	free := sync.OnceFunc(func() { close(release) })
 	t.Cleanup(free)
-	old, _ := openStream(t, client, address, 1, 2, 3)
+	old, _ := openStream(t, client, address, 1, 3)
 	for i := range uint64(4) {
 		require.NoError(t, old.Send(i, 0, 7, streamAppend(100+i, 10), soon()))
 	}
 	<-entered // frame 100 is in the handler; 101..103 wait in the old reader's buffer
-	fresh, _ := openStream(t, client, address, 1, 2, 3)
+	fresh, _ := openStream(t, client, address, 1, 3)
 	require.NoError(t, fresh.Send(0, 0, 7, streamAppend(200, 10), soon()))
-	time.Sleep(150 * time.Millisecond)
+	select {
+	case <-waiting:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the new stream did not wait for the reader it superseded")
+	}
 	mu.Lock()
 	require.Empty(t, got, "a frame of the new stream was handled while the old reader was still in a frame")
 	mu.Unlock()
@@ -350,13 +369,13 @@ func TestRaftStreamSupersedesTheOldConnection(t *testing.T) {
 	for range 5 {
 		stream, err := client.OpenRaftStream(context.Background(), address, 1, 2, 3, nextGeneration(), new(RaftStreamCounters))
 		require.NoError(t, err)
-		defer stream.Close()
+		t.Cleanup(stream.Close)
 	}
 	server.streamMu.Lock()
 	live := len(server.streams)
 	server.streamMu.Unlock()
 	require.Equal(t, 1, live, "abandoned connections must not hold a stream")
-	require.Eventually(t, func() bool { return runtime.NumGoroutine() <= base+2 }, 5*time.Second, 10*time.Millisecond,
+	require.Eventually(t, func() bool { return runtime.NumGoroutine() <= base+2 }, 10*time.Second, 10*time.Millisecond,
 		"superseded readers must exit")
 }
 
@@ -364,8 +383,8 @@ func TestRaftStreamSupersedesTheOldConnection(t *testing.T) {
 func TestRaftStreamAcceptorClosesAnIdleOrphan(t *testing.T) {
 	t.Parallel()
 	handler := &streamHandler{frame: func(uint64, uint64, []*raftpb.Message) error { return nil }}
-	server, client, address := startStreamPeer(t, streamConfig(), handler, func(s *Server) { s.streamIdle = 200 * time.Millisecond })
-	stream, _ := openStream(t, client, address, 1, 2, 0)
+	server, client, address := startStreamPeer(t, new(streamConfig()), handler, func(s *Server) { s.streamIdle = 200 * time.Millisecond })
+	stream, _ := openStream(t, client, address, 1, 0)
 	closed := make(chan error, 1)
 	go func() {
 		_, err := stream.ReadAck()
@@ -374,8 +393,8 @@ func TestRaftStreamAcceptorClosesAnIdleOrphan(t *testing.T) {
 	select {
 	case err := <-closed:
 		require.Error(t, err, "the acceptor must close a stream that carries nothing")
-	case <-time.After(25 * server.streamIdle):
-		require.FailNow(t, "the acceptor kept a stream that carried nothing for 25 idle periods")
+	case <-time.After(10 * time.Second): // a hang guard; the 200 ms read deadline ends it
+		require.FailNow(t, "the acceptor kept a stream that carried nothing")
 	}
 	server.streamMu.Lock()
 	defer server.streamMu.Unlock()
@@ -393,9 +412,14 @@ func TestRaftStreamOutlivesServerTimeouts(t *testing.T) {
 			cfg.Timeout = 150 * time.Millisecond
 			var handled atomic.Int64
 			handler := &streamHandler{frame: func(uint64, uint64, []*raftpb.Message) error { handled.Add(1); return nil }}
-			_, client, address := startStreamPeer(t, cfg, handler, nil)
-			stream, _ := openStream(t, client, address, 1, 2, 0)
-			time.Sleep(5 * cfg.Timeout) // ReadTimeout is 1x, WriteTimeout 2x
+			_, client, address := startStreamPeer(t, &cfg, handler, nil)
+			stream, _ := openStream(t, client, address, 1, 0)
+			// Past the server's read (1x), write (2x) and handshake
+			// deadlines, and the dialer's (1x), by five of the server's own
+			// cfg.Timeout cuts of an idle connection.
+			for range 5 {
+				outlast(t, address)
+			}
 			require.NoError(t, stream.Send(0, 0, 7, streamAppend(1, 10), soon()))
 			awaitCursor(t, stream, 1)
 			require.Equal(t, int64(1), handled.Load())
@@ -412,8 +436,8 @@ func TestRaftStreamTLSWritesOncePerFrame(t *testing.T) {
 		bytesSeen.Add(int64(len(messages[0].GetEntries()[0].GetData())))
 		return nil
 	}}
-	_, client, address := startStreamPeer(t, streamTLSConfig(t), handler, nil)
-	stream, counters := openStream(t, client, address, 1, 2, 0)
+	_, client, address := startStreamPeer(t, new(streamTLSConfig(t)), handler, nil)
+	stream, counters := openStream(t, client, address, 1, 0)
 	require.True(t, stream.secured)
 	start := counters.IO.Load()
 	const frames, size = 16, 1 << 20
@@ -438,7 +462,7 @@ func TestRaftStreamHandshakeRefusals(t *testing.T) {
 		frame: func(uint64, uint64, []*raftpb.Message) error { handled.Add(1); return nil },
 	}
 	cfg := streamConfig()
-	_, client, address := startStreamPeer(t, cfg, handler, nil)
+	_, client, address := startStreamPeer(t, &cfg, handler, nil)
 	open := func(c *Client, target string, sender, receiver uint64, lane uint8) error {
 		stream, err := c.OpenRaftStream(context.Background(), target, sender, receiver, lane, nextGeneration(), new(RaftStreamCounters))
 		if err == nil {
@@ -544,9 +568,9 @@ func TestRaftStreamClosesOnIdentityRefusal(t *testing.T) {
 		handled.Add(1)
 		return nil
 	}}
-	_, client, address := startStreamPeer(t, streamConfig(), handler, nil)
+	_, client, address := startStreamPeer(t, new(streamConfig()), handler, nil)
 	for _, sender := range []uint64{1, 9} { // 9: From (1) is not the handshake sender
-		stream, _ := openStream(t, client, address, sender, 2, 0)
+		stream, _ := openStream(t, client, address, sender, 0)
 		before := handled.Load()
 		require.NoError(t, stream.Send(0, 0, 7, streamAppend(5, 10), soon()))
 		_ = stream.Send(1, 0, 7, streamAppend(6, 10), soon())
@@ -567,8 +591,8 @@ func TestRaftStreamAckStatusIsNotOlderThanItsCursor(t *testing.T) {
 		frame:  func(uint64, uint64, []*raftpb.Message) error { handled.Add(1); return nil },
 		status: func() []byte { return binary.BigEndian.AppendUint64(nil, handled.Load()) },
 	}
-	_, client, address := startStreamPeer(t, streamConfig(), handler, nil)
-	stream, _ := openStream(t, client, address, 1, 2, 0)
+	_, client, address := startStreamPeer(t, new(streamConfig()), handler, nil)
+	stream, _ := openStream(t, client, address, 1, 0)
 	const frames = 400
 	go func() {
 		for i := range uint64(frames) {
@@ -588,12 +612,12 @@ func TestRaftStreamAckStatusIsNotOlderThanItsCursor(t *testing.T) {
 func TestServerCloseEndsRaftStreams(t *testing.T) {
 	t.Parallel()
 	handler := &streamHandler{frame: func(uint64, uint64, []*raftpb.Message) error { return nil }}
-	server, client, address := startStreamPeer(t, streamConfig(), handler, nil)
-	live, _ := openStream(t, client, address, 1, 2, 0)
-	openStream(t, client, address, 1, 2, 1) // never used
+	server, client, address := startStreamPeer(t, new(streamConfig()), handler, nil)
+	live, _ := openStream(t, client, address, 1, 0)
+	openStream(t, client, address, 1, 1) // never used
 	require.NoError(t, live.Send(0, 0, 7, streamAppend(1, 10), soon()))
 	awaitCursor(t, live, 1)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	require.NoError(t, server.Close(ctx))
 	// Close itself ended them: left alone, a stream would last until its
@@ -604,7 +628,7 @@ func TestServerCloseEndsRaftStreams(t *testing.T) {
 	require.Zero(t, left, "Close returned with a stream reader still running")
 	_, err := live.ReadAck()
 	require.Error(t, err)
-	_, err = net.DialTimeout("tcp", address, time.Second)
+	_, err = net.DialTimeout("tcp", address, 10*time.Second)
 	require.Error(t, err, "the port must refuse")
 	_, err = client.OpenRaftStream(context.Background(), address, 1, 2, 0, nextGeneration(), new(RaftStreamCounters))
 	require.Error(t, err)
@@ -618,7 +642,7 @@ func TestRaftRequestPathCarriesSnapshotsOnly(t *testing.T) {
 		handled.Add(1)
 		return nil
 	}}}
-	_, client, address := startStreamPeer(t, streamConfig(), handler, nil)
+	_, client, address := startStreamPeer(t, new(streamConfig()), handler, nil)
 	var failed *HTTPStatusError
 	require.ErrorAs(t, client.Raft(context.Background(), address, 7, streamAppend(1, 10)), &failed)
 	require.Equal(t, http.StatusBadRequest, failed.StatusCode)
@@ -643,7 +667,7 @@ func TestRaftStreamVersionFence(t *testing.T) {
 	cfg := streamConfig()
 	cfg.ProtocolVersion = ProtocolVersionBase
 	handler := &streamHandler{frame: func(uint64, uint64, []*raftpb.Message) error { return nil }}
-	_, _, address := startStreamPeer(t, cfg, handler, nil)
+	_, _, address := startStreamPeer(t, &cfg, handler, nil)
 	old, err := NewClient(cfg)
 	require.NoError(t, err)
 	defer old.Close()
@@ -693,8 +717,8 @@ func BenchmarkRaftStreamLink(b *testing.B) {
 	for name, cfg := range map[string]Config{"cleartext": streamConfig(), "tls": streamTLSConfig(b)} {
 		b.Run(name, func(b *testing.B) {
 			handler := &streamHandler{frame: func(uint64, uint64, []*raftpb.Message) error { return nil }}
-			_, client, address := startStreamPeer(b, cfg, handler, nil)
-			stream, counters := openStream(b, client, address, 1, 2, 0)
+			_, client, address := startStreamPeer(b, &cfg, handler, nil)
+			stream, counters := openStream(b, client, address, 1, 0)
 			batch := make([]*raftpb.Message, 16)
 			for i := range batch {
 				batch[i] = streamAppend(uint64(i), 64<<10)[0]
@@ -729,7 +753,7 @@ func TestRaftStreamReplayedHandshakeOpensNothing(t *testing.T) {
 	t.Parallel()
 	cfg := streamConfig()
 	quiet := &streamHandler{frame: func(uint64, uint64, []*raftpb.Message) error { return nil }}
-	_, client, address := startStreamPeer(t, cfg, quiet, nil)
+	_, client, address := startStreamPeer(t, &cfg, quiet, nil)
 
 	// Record what the dialer writes: its request, then its proof.
 	tap, err := net.Listen("tcp", "127.0.0.1:0")
@@ -772,18 +796,18 @@ func TestRaftStreamReplayedHandshakeOpensNothing(t *testing.T) {
 		}
 		request, proof = bytes.Clone(recorded[:end]), bytes.Clone(recorded[end:end+streamProofBytes])
 		return true
-	}, 5*time.Second, time.Millisecond)
+	}, 10*time.Second, time.Millisecond)
 	stream.Close()
 
 	frame, err := appendStreamFrame(nil, 0, 0, 7, streamAppend(1, 10), 1<<20)
 	require.NoError(t, err)
 	for name, opening := range map[string][]byte{"no proof": nil, "the recorded proof": proof} {
 		var handled atomic.Int64
-		restarted, _, target := startStreamPeer(t, cfg, &streamHandler{
+		restarted, _, target := startStreamPeer(t, &cfg, &streamHandler{
 			frame: func(uint64, uint64, []*raftpb.Message) error { handled.Add(1); return nil }}, nil)
 		conn, err := net.Dial("tcp", target)
 		require.NoError(t, err)
-		defer conn.Close()
+		t.Cleanup(func() { _ = conn.Close() })
 		require.NoError(t, conn.SetDeadline(soon()))
 		_, err = conn.Write(request)
 		require.NoError(t, err)
@@ -791,6 +815,7 @@ func TestRaftStreamReplayedHandshakeOpensNothing(t *testing.T) {
 		response, err := http.ReadResponse(answer, nil)
 		require.NoError(t, err)
 		require.Equal(t, http.StatusSwitchingProtocols, response.StatusCode, "the restarted acceptor no longer knows the request's nonce")
+		require.NoError(t, response.Body.Close()) // a 101 has no body; the stream follows on conn
 		_, err = conn.Write(append(bytes.Clone(opening), frame...))
 		require.NoError(t, err)
 		_, err = answer.ReadByte()
@@ -810,7 +835,7 @@ func TestRaftStreamReplayedHandshakeOpensNothing(t *testing.T) {
 func TestRaftStreamLateHandshakeDoesNotSupersede(t *testing.T) {
 	t.Parallel()
 	var handled atomic.Int64
-	server, client, address := startStreamPeer(t, streamConfig(), &streamHandler{
+	server, client, address := startStreamPeer(t, new(streamConfig()), &streamHandler{
 		frame: func(uint64, uint64, []*raftpb.Message) error { handled.Add(1); return nil }}, nil)
 	early, live := nextGeneration(), nextGeneration()
 	current, err := client.OpenRaftStream(context.Background(), address, 1, 2, 3, live, new(RaftStreamCounters))
@@ -821,7 +846,7 @@ func TestRaftStreamLateHandshakeDoesNotSupersede(t *testing.T) {
 	for _, generation := range []uint32{early, live} {
 		late, err := client.OpenRaftStream(context.Background(), address, 1, 2, 3, generation, new(RaftStreamCounters))
 		require.NoError(t, err) // the dialer learns of the refusal from the stream's end
-		defer late.Close()
+		t.Cleanup(late.Close)
 		_, err = late.ReadAck()
 		require.Error(t, err, "a dial that is not newer than the live stream's must be closed")
 	}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -22,25 +23,23 @@ type writeBudget struct {
 
 // writeBudgets are the measured numbers for each workload plus 10% (rounded
 // down). The workloads are deterministic, so the measured numbers repeat
-// exactly, except the ready-groups frames: the commit-index records that
-// follow the appends reach the writer as each group finishes, so they split
-// into frames by timing (4 to 6 frames in 45 runs, race included). That
-// workload holds 64 groups. Its frames and syncs are twice the measured
-// minimum; its fence is the one shared frame the test asserts. Each proposal
+// exactly. The ready-groups frames and syncs are the structural ceiling the
+// test's held syncs impose: four frames, not a measurement. Each proposal
 // costs two records: its append, then the commit index that follows once the
 // append is durable. For bytes-per-publish, bytesPerMessage is the length
 // prefix this test puts before each body.
 var writeBudgets = map[string]writeBudget{
 	"concurrent proposers": {frames: 3, syncs: 3, records: 3, entries: 18},
-	"ready groups":         {frames: 8, syncs: 8, records: 143, entries: 71},
+	"ready groups":         {frames: 4, syncs: 4, records: 143, entries: 71},
 	"bytes per publish":    {frames: 35, syncs: 35, records: 35, entries: 17, bytesPerMessage: 4, bytesPerProposal: 222},
 }
 
 type budgetFixture struct {
-	node *journalGroupNode
-	gate *journalGroupSyncGate
-	ctx  context.Context
-	dir  string
+	node    *journalGroupNode
+	gate    *journalGroupSyncGate
+	ctx     context.Context
+	dir     string
+	unblock func() // ungates every sync for good; safe to call more than once
 }
 
 func newBudgetFixture(t *testing.T) *budgetFixture {
@@ -48,6 +47,10 @@ func newBudgetFixture(t *testing.T) *budgetFixture {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	t.Cleanup(cancel)
 	f := &budgetFixture{ctx: ctx, dir: t.TempDir(), gate: &journalGroupSyncGate{started: make(chan struct{}, 16), release: make(chan struct{}, 16)}}
+	f.unblock = sync.OnceFunc(func() {
+		f.gate.enabled.Store(false)
+		close(f.gate.release)
+	})
 	f.node = openTestJournalGroupNode(t, f.dir, func(file *os.File) journalFile {
 		f.gate.File = file
 		return f.gate
@@ -71,6 +74,8 @@ func (f *budgetFixture) openGroup(t *testing.T, id uint64) *Group {
 func (f *budgetFixture) holdFirstSync(t *testing.T, blocker *Group) <-chan response {
 	t.Helper()
 	f.gate.enabled.Store(true)
+	// A test that fails with a sync held lets it go before its groups close.
+	t.Cleanup(f.unblock)
 	reply := proposeJournalGroup(f.ctx, blocker, "blocker")
 	waitJournalGroupFence(t, f.ctx, f.gate, reply)
 	return reply
@@ -90,18 +95,49 @@ func (f *budgetFixture) delta(before JournalWriteStats) JournalWriteStats {
 	}
 }
 
-// largestFrame is the most records any frame in the journal holds.
-func (f *budgetFixture) largestFrame(t *testing.T) int {
+// widestFrame is the most distinct groups of want any one frame in the
+// journal holds a record of.
+func (f *budgetFixture) widestFrame(t *testing.T, want map[uint64]bool) int {
 	t.Helper()
 	info, err := f.node.reader.(*os.File).Stat()
 	require.NoError(t, err)
-	largest := 0
+	widest := 0
 	_, err = scanJournal(f.node.reader, info.Size(), -1, 1, func(batch []journalRecord) error {
-		largest = max(largest, len(batch))
+		groups := make(map[uint64]bool)
+		for _, record := range batch {
+			if want[record.group] {
+				groups[record.group] = true
+			}
+		}
+		widest = max(widest, len(groups))
 		return nil
 	})
 	require.NoError(t, err)
-	return largest
+	return widest
+}
+
+// passHeldSync lets the held sync return with the gate still armed, and waits
+// until the writer holds the next one, so that sync's frame is written.
+func (f *budgetFixture) passHeldSync(t *testing.T) {
+	t.Helper()
+	f.gate.release <- struct{}{}
+	select {
+	case <-f.gate.started:
+	case <-f.ctx.Done():
+		t.Fatal("the writer never reached its next sync")
+	}
+}
+
+// waitQueued waits until every one of want records since before is written
+// or queued behind the held sync, so the next frame takes all that remain.
+func (f *budgetFixture) waitQueued(t *testing.T, before *JournalWriteStats, want uint64) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		w := f.node.writer
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return f.delta(*before).Records+uint64(len(w.queue)) >= want
+	}, 10*time.Second, time.Millisecond, "records never queued behind the held sync")
 }
 
 func requireWithinBudget(t *testing.T, name string, got JournalWriteStats) {
@@ -120,7 +156,7 @@ func TestJournalWriteBudgetConcurrentProposersShareFrames(t *testing.T) {
 	const proposers, commandsPerProposal = 16, 64
 	f := newBudgetFixture(t)
 	group := f.openGroup(t, 1)
-	defer close(f.gate.release)
+	defer f.unblock()
 	before := f.node.writer.stats.snapshot()
 
 	blocker := f.holdFirstSync(t, group)
@@ -150,14 +186,23 @@ func TestJournalWriteBudgetConcurrentProposersShareFrames(t *testing.T) {
 }
 
 // Groups with a ready append while one sync is held share the next frame.
+// The writer is held at every sync until what can still come has queued, so
+// the frames are fixed by the held syncs, not by timing: the blocker's
+// append; the 64 appends, which take the blocker's commit index if it
+// queued in time; then the commit indexes, which reach the writer only once
+// the shared frame is durable: the first to arrive goes out alone or with
+// whatever came with it, and the rest queue behind its held sync.
 func TestJournalWriteBudgetReadyGroupsShareOneFrame(t *testing.T) {
 	const groups = 64
+	const records = 2 * (groups + 1) // every proposal's append and commit index
 	f := newBudgetFixture(t)
-	defer close(f.gate.release)
+	defer f.unblock()
 	blocker := f.openGroup(t, 1000)
 	members := make([]*Group, groups)
+	memberIDs := make(map[uint64]bool, groups)
 	for i := range members {
 		members[i] = f.openGroup(t, uint64(i+1))
+		memberIDs[uint64(i+1)] = true
 	}
 	before := f.node.writer.stats.snapshot()
 
@@ -171,6 +216,14 @@ func TestJournalWriteBudgetReadyGroupsShareOneFrame(t *testing.T) {
 		defer f.node.writer.mu.Unlock()
 		return len(f.node.writer.queue) >= groups
 	}, 5*time.Second, time.Millisecond, "every group must queue its append behind the held sync")
+	// The shared frame is held at its sync; only the blocker's commit index can
+	// queue behind it, since the members' wait for that sync.
+	f.passHeldSync(t)
+	f.waitQueued(t, &before, groups+2)
+	// The first commit index after the shared sync goes out and is held; every
+	// other one queues behind it.
+	f.passHeldSync(t)
+	f.waitQueued(t, &before, records)
 	f.release()
 	for _, reply := range append(replies, held) {
 		select {
@@ -184,7 +237,8 @@ func TestJournalWriteBudgetReadyGroupsShareOneFrame(t *testing.T) {
 		require.NoError(t, waitTestLocalWrites(f.ctx, group))
 	}
 	got := f.delta(before)
-	require.Equal(t, groups, f.largestFrame(t), "the groups queued behind the held sync share one frame of %d records", groups)
+	require.Equal(t, groups, f.widestFrame(t, memberIDs), "the groups queued behind the held sync share one frame")
+	require.Equal(t, uint64(records), got.Records, "every proposal's append and commit index")
 	requireWithinBudget(t, "ready groups", got)
 }
 
@@ -234,7 +288,7 @@ func TestJournalGroupBuffersPastSixtyFourBehindHeldSync(t *testing.T) {
 	const proposers = 65
 	f := newBudgetFixture(t)
 	group := f.openGroup(t, 1)
-	defer close(f.gate.release)
+	defer f.unblock()
 
 	blocker := f.holdFirstSync(t, group)
 	replies := make([]<-chan response, proposers)
@@ -263,7 +317,7 @@ func TestJournalGroupBufferedOpsFollowMaxPending(t *testing.T) {
 	const maxPending, proposers = 80, 79
 	f := newBudgetFixture(t)
 	group := f.openGroupWith(t, 1, maxPending)
-	defer close(f.gate.release)
+	defer f.unblock()
 
 	blocker := f.holdFirstSync(t, group)
 	replies := make([]<-chan response, proposers)

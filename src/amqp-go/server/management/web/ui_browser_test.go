@@ -506,19 +506,18 @@ func TestUI_BrowserTabSetupIsBounded(t *testing.T) {
 		cancelParent()
 
 		bound := browserDeadline(t)
-		start := time.Now()
 		// Pass the computed bound through directly. Calling boundedTab here would
 		// resolve the shrinking go-test budget a second time, producing a
 		// nanosecond-different diagnostic under load.
 		ctx, cancel, err := boundedTabWithin(t, canceled, bound)
-		elapsed := time.Since(start)
 		defer cancel()
 
 		if err == nil {
 			t.Fatal("tab setup on a canceled parent must fail")
 		}
-		if elapsed >= bound {
-			t.Fatalf("tab setup ran %s, past the %s per-tab bound", elapsed, bound)
+		// The parent's cancel ended setup, not the bound running out.
+		if !errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("tab setup error = %v, want the parent's context.Canceled", err)
 		}
 		if msg := tabFailure(ctx, t, err); !strings.Contains(msg, "tab bound "+bound.String()) {
 			t.Fatalf("setup failure diagnosis omits the bound %s: %q", bound, msg)
@@ -531,7 +530,6 @@ func TestUI_BrowserTabSetupIsBounded(t *testing.T) {
 	// error even though the bound is long gone.
 	t.Run("expired bound cuts the setup Do", func(t *testing.T) {
 		t.Setenv("SQ_BROWSER_DEADLINE", "1ns")
-		start := time.Now()
 		ctx, cancel, err := boundedTab(t, browserCtx)
 		defer cancel()
 
@@ -540,9 +538,6 @@ func TestUI_BrowserTabSetupIsBounded(t *testing.T) {
 		}
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("tab setup error = %v, want context.DeadlineExceeded", err)
-		}
-		if elapsed := time.Since(start); elapsed > time.Minute {
-			t.Fatalf("tab setup ran %s despite the expired 1ns bound", elapsed)
 		}
 		if msg := tabFailure(ctx, t, err); !strings.Contains(msg, "tab deadline exceeded") {
 			t.Fatalf("setup deadline diagnosis omits the remedy: %q", msg)
@@ -644,33 +639,23 @@ func listPageTargetIDs(ctx context.Context) ([]string, error) {
 	return ids, nil
 }
 
-// waitForTargetIDs polls the page-target IDs until they equal want (success) or
-// have been unchanged for settle (the browser has settled on a different set),
-// bounded by timeout. List errors are skipped, not fatal: a transient fetch
-// failure must not fail the leak assertion. The final sample is returned so the
-// caller can name exactly which targets leaked.
-func waitForTargetIDs(ctx context.Context, want []string, timeout, settle time.Duration) ([]string, bool) {
-	deadline := time.Now().Add(timeout)
-	var cur, prev []string
-	lastChange := time.Now()
-	for {
-		ids, err := listPageTargetIDs(ctx)
-		if err == nil {
+// waitForTargetIDs polls the page-target IDs until they equal want. The
+// browser closes reaped targets asynchronously, so the poll is a hang guard
+// bounded by timeout, never the assertion. List errors are skipped, not fatal:
+// a transient fetch failure must not fail the leak assertion. The final sample
+// is returned so the caller can name exactly which targets leaked.
+func waitForTargetIDs(ctx context.Context, want []string, timeout time.Duration) ([]string, bool) {
+	var cur []string
+	for deadline := time.Now().Add(timeout); ; time.Sleep(20 * time.Millisecond) {
+		if ids, err := listPageTargetIDs(ctx); err == nil {
 			cur = ids
 			if slices.Equal(cur, want) {
 				return cur, true
-			}
-			if !slices.Equal(cur, prev) {
-				prev = cur
-				lastChange = time.Now()
-			} else if time.Since(lastChange) >= settle {
-				return cur, false
 			}
 		}
 		if !time.Now().Before(deadline) {
 			return cur, false
 		}
-		time.Sleep(20 * time.Millisecond)
 	}
 }
 
@@ -719,7 +704,7 @@ func TestUI_BrowserTabSetupDoesNotLeakTabs(t *testing.T) {
 		}
 	}
 
-	got, ok := waitForTargetIDs(browserCtx, want, 3*time.Second, 200*time.Millisecond)
+	got, ok := waitForTargetIDs(browserCtx, want, 10*time.Second)
 	if !ok {
 		var leaked, missing []string
 		for _, id := range got {

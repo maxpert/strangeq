@@ -3,6 +3,7 @@ package server
 import (
 	"strconv"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/maxpert/amqp-go/protocol"
@@ -23,58 +24,42 @@ func TestNoAckCancelDeliversEveryAckedMessage(t *testing.T) {
 	const total = 400
 	for _, mode := range cancelOrderModes {
 		t.Run(mode, func(t *testing.T) {
-			core := newPauseCore("c1")
-			gate := core.gates["c1"]
-			h := newFrameHarness(t, cancelOrderSubmitter(t, mode), 10)
-			h.srv.Log = zap.New(core)
-			h.declare("q", nil)
-			for i := range total {
-				h.publish("q", "m"+strconv.Itoa(i))
-			}
-			h.start()
-			defer gate.open()
-			h.sendMethod(60, protocol.BasicConsume, &protocol.BasicConsumeMethod{Queue: "q", ConsumerTag: "c1", NoAck: true})
-			require.Equal(t, "60.21", frameMethod(t, nextFrame(t, h.out)))
-			gate.await(t, "c1's batch")
-			awaitSettledDepth(t, h, "q")
-
-			h.cancelConsumer("c1")
-			gate.open()
-			received := 0
-			for {
-				method := frameMethod(t, nextFrame(t, h.out))
-				if method == "60.31" {
-					break
+			synctest.Test(t, func(t *testing.T) {
+				core := newPauseCore("c1")
+				gate := core.gates["c1"]
+				h := newFrameHarness(t, cancelOrderSubmitter(t, mode), 10)
+				h.srv.Log = zap.New(core)
+				h.declare("q", nil)
+				for i := range total {
+					h.publish("q", "m"+strconv.Itoa(i))
 				}
-				require.Equal(t, "60.60", method, "only deliveries precede cancel-ok")
-				nextFrame(t, h.out) // content header
-				nextFrame(t, h.out) // body
-				received++
-			}
-			ready, unacked := h.counts("q")
-			require.Zero(t, unacked)
-			require.EqualValues(t, total, uint64(received)+ready,
-				"every message is either delivered before cancel-ok or still in the queue (received %d, ready %d)", received, ready)
-			h.expectQuiet(100*time.Millisecond, "nothing follows cancel-ok")
-		})
-	}
-}
+				h.start()
+				defer gate.open()
+				h.sendMethod(60, protocol.BasicConsume, &protocol.BasicConsumeMethod{Queue: "q", ConsumerTag: "c1", NoAck: true})
+				require.Equal(t, "60.21", frameMethod(t, nextFrame(t, h.out)))
+				gate.await(t, "c1's batch")
+				synctest.Wait() // the dispatcher has filled every stage it can
 
-// awaitSettledDepth waits until the queue depth stops falling: the dispatcher
-// has filled every stage it can while the loop is held.
-func awaitSettledDepth(t *testing.T, h *frameHarness, queue string) {
-	t.Helper()
-	last, _ := h.counts(queue)
-	stable := 0
-	for deadline := time.Now().Add(10 * time.Second); stable < 5; {
-		require.True(t, time.Now().Before(deadline), "the dispatcher never stopped taking messages")
-		time.Sleep(10 * time.Millisecond)
-		ready, _ := h.counts(queue)
-		if ready == last {
-			stable++
-		} else {
-			stable, last = 0, ready
-		}
+				h.cancelConsumer("c1")
+				gate.open()
+				received := 0
+				for {
+					method := frameMethod(t, nextFrame(t, h.out))
+					if method == "60.31" {
+						break
+					}
+					require.Equal(t, "60.60", method, "only deliveries precede cancel-ok")
+					nextFrame(t, h.out) // content header
+					nextFrame(t, h.out) // body
+					received++
+				}
+				ready, unacked := h.counts("q")
+				require.Zero(t, unacked)
+				require.EqualValues(t, total, uint64(received)+ready,
+					"every message is either delivered before cancel-ok or still in the queue (received %d, ready %d)", received, ready)
+				h.expectQuiet(100*time.Millisecond, "nothing follows cancel-ok")
+			})
+		})
 	}
 }
 
@@ -84,40 +69,47 @@ func awaitSettledDepth(t *testing.T, h *frameHarness, queue string) {
 func TestNoAckCancelNeverWaitsOnTheClient(t *testing.T) {
 	for _, mode := range cancelOrderModes {
 		t.Run(mode+"/flow_off", func(t *testing.T) {
-			h := newFrameHarness(t, cancelOrderSubmitter(t, mode), 10)
-			h.declare("q", nil)
-			h.start()
-			h.sendMethod(60, protocol.BasicConsume, &protocol.BasicConsumeMethod{Queue: "q", ConsumerTag: "c1", NoAck: true})
-			require.Equal(t, "60.21", frameMethod(t, nextFrame(t, h.out)))
-			h.ch.FlowActive.Store(false)
-			h.publish("q", "m0", "m1", "m2")
-			awaitSettledDepth(t, h, "q")
-			h.cancelConsumer("c1")
-			received := 0
-			for {
-				method := frameMethod(t, nextFrame(t, h.out))
-				if method == "60.31" {
-					break
+			synctest.Test(t, func(t *testing.T) {
+				h := newFrameHarness(t, cancelOrderSubmitter(t, mode), 10)
+				h.declare("q", nil)
+				h.start()
+				h.sendMethod(60, protocol.BasicConsume, &protocol.BasicConsumeMethod{Queue: "q", ConsumerTag: "c1", NoAck: true})
+				require.Equal(t, "60.21", frameMethod(t, nextFrame(t, h.out)))
+				h.ch.FlowActive.Store(false)
+				h.publish("q", "m0", "m1", "m2")
+				synctest.Wait() // the dispatcher has filled every stage it can
+				h.cancelConsumer("c1")
+				received := 0
+				for {
+					method := frameMethod(t, nextFrame(t, h.out))
+					if method == "60.31" {
+						break
+					}
+					require.Equal(t, "60.60", method)
+					nextFrame(t, h.out)
+					nextFrame(t, h.out)
+					received++
 				}
-				require.Equal(t, "60.60", method)
-				nextFrame(t, h.out)
-				nextFrame(t, h.out)
-				received++
-			}
-			ready, _ := h.counts("q")
-			require.EqualValues(t, 3, uint64(received)+ready)
+				ready, _ := h.counts("q")
+				require.EqualValues(t, 3, uint64(received)+ready)
+			})
 		})
 		t.Run(mode+"/idle", func(t *testing.T) {
-			h := newFrameHarness(t, cancelOrderSubmitter(t, mode), 10)
-			h.declare("q", nil)
-			h.start()
-			h.sendMethod(60, protocol.BasicConsume, &protocol.BasicConsumeMethod{Queue: "q", ConsumerTag: "c1", NoAck: true})
-			require.Equal(t, "60.21", frameMethod(t, nextFrame(t, h.out)))
-			time.Sleep(50 * time.Millisecond) // the dispatcher parks on the empty queue
-			start := time.Now()
-			h.cancelConsumer("c1")
-			require.Equal(t, "60.31", frameMethod(t, nextFrame(t, h.out)))
-			require.Less(t, time.Since(start), time.Second, "an idle dispatcher stops at once")
+			synctest.Test(t, func(t *testing.T) {
+				h := newFrameHarness(t, cancelOrderSubmitter(t, mode), 10)
+				h.declare("q", nil)
+				h.start()
+				h.sendMethod(60, protocol.BasicConsume, &protocol.BasicConsumeMethod{Queue: "q", ConsumerTag: "c1", NoAck: true})
+				require.Equal(t, "60.21", frameMethod(t, nextFrame(t, h.out)))
+				synctest.Wait() // the dispatcher parks on the empty queue
+				start := time.Now()
+				h.cancelConsumer("c1")
+				require.Equal(t, "60.31", frameMethod(t, nextFrame(t, h.out)))
+				// The dispatcher's wait has no clock, so a cancel it ignored would
+				// never answer. cancel-ok costs at most the delivery loop's idle
+				// poll (consumer_delivery.go, 10 ms with no consumer left).
+				require.LessOrEqual(t, time.Since(start), 10*time.Millisecond, "an idle dispatcher stops at once")
+			})
 		})
 	}
 }
@@ -125,18 +117,23 @@ func TestNoAckCancelNeverWaitsOnTheClient(t *testing.T) {
 // An idle auto-ack dispatcher waiting for the queue to fill is woken by the
 // cancel; the wait does not hold cancel-ok.
 func TestNoAckCancelWakesAnIdleQueueWait(t *testing.T) {
-	rt := newNoAckRuntime(true)
-	h := newFrameHarness(t, rt, 10)
-	rt.b = h.b
-	h.declare("q", nil)
-	h.start()
-	h.sendMethod(60, protocol.BasicConsume, &protocol.BasicConsumeMethod{Queue: "q", ConsumerTag: "c1", NoAck: true})
-	require.Equal(t, "60.21", frameMethod(t, nextFrame(t, h.out)))
-	require.Eventually(t, func() bool { return goroutineIn("(*noAckRuntime).WaitQueueReady") }, 5*time.Second, time.Millisecond)
-	start := time.Now()
-	h.cancelConsumer("c1")
-	require.Equal(t, "60.31", frameMethod(t, nextFrame(t, h.out)))
-	require.Less(t, time.Since(start), time.Second, "the idle wait is cut short")
+	synctest.Test(t, func(t *testing.T) {
+		rt := newNoAckRuntime(true)
+		h := newFrameHarness(t, rt, 10)
+		rt.b = h.b
+		h.declare("q", nil)
+		h.start()
+		h.sendMethod(60, protocol.BasicConsume, &protocol.BasicConsumeMethod{Queue: "q", ConsumerTag: "c1", NoAck: true})
+		require.Equal(t, "60.21", frameMethod(t, nextFrame(t, h.out)))
+		synctest.Wait()
+		require.True(t, goroutineIn("(*noAckRuntime).WaitQueueReady"), "the dispatcher waits for the queue to fill")
+		start := time.Now()
+		h.cancelConsumer("c1")
+		require.Equal(t, "60.31", frameMethod(t, nextFrame(t, h.out)))
+		// The fake wait has no clock: only the cancel ends it. cancel-ok costs at
+		// most the delivery loop's idle poll (10 ms with no consumer left).
+		require.LessOrEqual(t, time.Since(start), 10*time.Millisecond, "the idle wait is cut short")
+	})
 }
 
 // With an unbuffered channel the dispatcher blocks in the handoff of a page it

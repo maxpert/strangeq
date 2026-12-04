@@ -28,7 +28,7 @@ func checkLocalAMQPPromotion(t *testing.T, mode string) {
 	transport := nodes[0].config.Cluster
 	nodes[0].config.Cluster = config.ClusterConfig{Local: true, Shards: 2}
 	nodes[0].config.Storage.Durability = mode
-	nodes[0].start(t, false)
+	nodes[0].start(t)
 	const queue = "local-promoted-bytes"
 	connection := waitQueue(t, &nodes[0], queue, false)
 	writer := openClusterChannel(t, connection)
@@ -95,7 +95,7 @@ func checkLocalAMQPPromotion(t *testing.T, mode string) {
 		nodes[i].config.Cluster.NodeID = id + uint64(i)
 		nodes[i].config.Cluster.Seeds = []string{fmt.Sprintf("%d@%s", id, transport.PeerAddress)}
 		nodes[i].config.Cluster.Discovery = nil
-		nodes[i].start(t, false)
+		nodes[i].start(t)
 		publish(fmt.Sprintf("during-join-%d", i))
 		waitVoters(i + 1)
 		require.False(t, connection.IsClosed())

@@ -36,27 +36,7 @@ func startWirePanicBrokerServer(t *testing.T, pb *panicBroker, tweak func(*Serve
 		tweak(srv)
 	}
 
-	errCh := make(chan error, 1)
-	go func() { errCh <- srv.Start() }()
-	deadline := time.Now().Add(2 * time.Second)
-	for !srv.IsListening() {
-		select {
-		case err := <-errCh:
-			require.NoError(t, err, "server failed to start")
-			require.FailNow(t, "server Start() returned without ever listening")
-		default:
-		}
-		if time.Now().After(deadline) {
-			require.FailNow(t, "server listener not ready within 2s")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Cleanup(func() { wireStopServer(srv) })
-
-	srv.Mutex.RLock()
-	addr := srv.Listener.Addr().String()
-	srv.Mutex.RUnlock()
-	return srv, addr
+	return srv, serveWire(t, srv)
 }
 
 // TestWire_ChannelError404_OtherChannelSurvives is the MARQUEE channel-isolation

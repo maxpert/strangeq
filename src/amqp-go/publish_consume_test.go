@@ -56,9 +56,6 @@ func TestBasicPublishConsume(t *testing.T) {
 	)
 	require.NoError(t, err, "Should start consuming")
 
-	// Give consumer time to register
-	time.Sleep(100 * time.Millisecond)
-
 	// Publish a message
 	err = channel.Publish(
 		"",         // exchange
@@ -76,7 +73,7 @@ func TestBasicPublishConsume(t *testing.T) {
 	select {
 	case msg := <-msgs:
 		assert.Equal(t, "Hello, World!", string(msg.Body))
-	case <-time.After(500 * time.Millisecond):
+	case <-time.After(10 * time.Second):
 		t.Fatal("Did not receive message within timeout")
 	}
 }
@@ -120,9 +117,6 @@ func TestManualAcknowledgment(t *testing.T) {
 	)
 	require.NoError(t, err, "Should start consuming")
 
-	// Give consumer time to register
-	time.Sleep(100 * time.Millisecond)
-
 	// Publish a message
 	err = channel.Publish(
 		"",         // exchange
@@ -144,7 +138,7 @@ func TestManualAcknowledgment(t *testing.T) {
 		// Manually acknowledge the message
 		err = msg.Ack(false)
 		assert.NoError(t, err, "Should acknowledge message")
-	case <-time.After(500 * time.Millisecond):
+	case <-time.After(10 * time.Second):
 		t.Fatal("Did not receive message within timeout")
 	}
 }
@@ -188,9 +182,6 @@ func TestMessageRejection(t *testing.T) {
 	)
 	require.NoError(t, err, "Should start consuming")
 
-	// Give consumer time to register
-	time.Sleep(100 * time.Millisecond)
-
 	// Publish a message
 	err = channel.Publish(
 		"",         // exchange
@@ -212,7 +203,7 @@ func TestMessageRejection(t *testing.T) {
 		// Reject the message with requeuing
 		err = msg.Reject(true) // true = requeue
 		assert.NoError(t, err, "Should reject message with requeuing")
-	case <-time.After(500 * time.Millisecond):
+	case <-time.After(10 * time.Second):
 		t.Fatal("Did not receive message within timeout")
 	}
 }
@@ -272,9 +263,6 @@ func TestMultipleConsumers(t *testing.T) {
 	)
 	require.NoError(t, err, "Should start second consumer")
 
-	// Give consumers time to register
-	time.Sleep(100 * time.Millisecond)
-
 	// Publish multiple messages
 	messages := []string{"Message A", "Message B", "Message C", "Message D"}
 	for _, msg := range messages {
@@ -294,27 +282,20 @@ func TestMultipleConsumers(t *testing.T) {
 	// Collect messages from both consumers
 	receivedMessages := make(map[string]bool)
 
-	// Receive messages with timeout
-	timeout := time.After(3 * time.Second)
-	done := make(chan bool)
-
-	go func() {
-		for {
-			select {
-			case msg1 := <-msgs1:
-				receivedMessages[string(msg1.Body)] = true
-				msg1.Ack(false)
-			case msg2 := <-msgs2:
-				receivedMessages[string(msg2.Body)] = true
-				msg2.Ack(false)
-			case <-timeout:
-				done <- true
-				return
-			}
+	// Every message must arrive; the timer is a hang guard around that.
+	timeout := time.After(10 * time.Second)
+	for len(receivedMessages) < len(messages) {
+		select {
+		case msg1 := <-msgs1:
+			receivedMessages[string(msg1.Body)] = true
+			assert.NoError(t, msg1.Ack(false))
+		case msg2 := <-msgs2:
+			receivedMessages[string(msg2.Body)] = true
+			assert.NoError(t, msg2.Ack(false))
+		case <-timeout:
+			t.Fatalf("received %d of %d messages", len(receivedMessages), len(messages))
 		}
-	}()
-
-	<-done
+	}
 
 	// Verify we received all messages
 	expectedMessages := map[string]bool{
@@ -366,9 +347,6 @@ func TestNegativeAcknowledgment(t *testing.T) {
 	)
 	require.NoError(t, err, "Should start consuming")
 
-	// Give consumer time to register
-	time.Sleep(100 * time.Millisecond)
-
 	// Publish a message
 	err = channel.Publish(
 		"",         // exchange
@@ -390,7 +368,7 @@ func TestNegativeAcknowledgment(t *testing.T) {
 		// Negative acknowledge the message with requeuing
 		err = msg.Nack(false, true) // multiple=false, requeue=true
 		assert.NoError(t, err, "Should negative acknowledge message with requeuing")
-	case <-time.After(500 * time.Millisecond):
+	case <-time.After(10 * time.Second):
 		t.Fatal("Did not receive message within timeout")
 	}
 }
@@ -465,7 +443,6 @@ func TestBodyDonation_FrameBoundaries(t *testing.T) {
 
 				msgs, err := ch.Consume(qName, "", true, false, false, false, nil)
 				require.NoError(t, err)
-				time.Sleep(50 * time.Millisecond)
 
 				body := stageBBody(byte(size), size)
 				pub := amqp.Publishing{ContentType: "application/octet-stream", Body: body}
@@ -478,7 +455,7 @@ func TestBodyDonation_FrameBoundaries(t *testing.T) {
 				case m := <-msgs:
 					require.True(t, bytes.Equal(body, m.Body),
 						"delivered body must be bit-identical (len want=%d got=%d)", len(body), len(m.Body))
-				case <-time.After(5 * time.Second):
+				case <-time.After(10 * time.Second):
 					t.Fatalf("no delivery for %s", name)
 				}
 			})
@@ -510,7 +487,6 @@ func TestBodyDonation_MultiFrameSmallFrameMax(t *testing.T) {
 
 			msgs, err := ch.Consume(qName, "", true, false, false, false, nil)
 			require.NoError(t, err)
-			time.Sleep(50 * time.Millisecond)
 
 			body := stageBBody(0x7e, 65536)
 			pub := amqp.Publishing{ContentType: "application/octet-stream", Body: body}
@@ -522,7 +498,7 @@ func TestBodyDonation_MultiFrameSmallFrameMax(t *testing.T) {
 			select {
 			case m := <-msgs:
 				require.True(t, bytes.Equal(body, m.Body), "multi-frame assembled body must be bit-identical")
-			case <-time.After(5 * time.Second):
+			case <-time.After(10 * time.Second):
 				t.Fatal("no delivery for multi-frame body")
 			}
 		})
@@ -568,7 +544,7 @@ func TestBodyDonation_DurableRecoveryBitIdentity(t *testing.T) {
 			select {
 			case c := <-confirms:
 				require.True(t, c.Ack, "publish %d must be confirmed (durable)", i)
-			case <-time.After(5 * time.Second):
+			case <-time.After(10 * time.Second):
 				t.Fatalf("no confirm for publish %d", i)
 			}
 		}
@@ -793,7 +769,7 @@ func TestBodyDonation_NoRecycleAfterDonation(t *testing.T) {
 		require.Equal(t, "first", m.CorrelationId, "FIFO: the first published message must be delivered first")
 		require.True(t, bytes.Equal(first, m.Body),
 			"an in-flight donated body must not be recycled/overwritten by later publishes")
-	case <-time.After(5 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("no delivery for the first message")
 	}
 
@@ -807,7 +783,7 @@ func TestBodyDonation_NoRecycleAfterDonation(t *testing.T) {
 			size := 4096 + (idx%8)*8192
 			require.True(t, bytes.Equal(stageBBody(byte(0x80+idx), size), m.Body),
 				"churn message %d body must be intact", idx)
-		case <-time.After(5 * time.Second):
+		case <-time.After(10 * time.Second):
 			t.Fatalf("missing churn delivery %d", i)
 		}
 	}

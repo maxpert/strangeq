@@ -56,7 +56,11 @@ func (w *journalSegmentOutput) pressureMaintenance(now time.Time) error {
 }
 
 // forcedSealFreedBytes is a dry run: the sealed bytes a fresh index would let
-// reclaim free if the active extent were sealed at s.end now.
+// reclaim and the punch free if the active extent were sealed at s.end now.
+// Reclaim frees an unprotected extent whole. An extent a pin or a live body
+// keeps, whose retained entries the installed checkpoint still owns but the
+// fresh index does not, frees all but what the pins and bodies hold: those
+// entries are what keeps the punch from it.
 func (w *journalSegmentOutput) forcedSealFreedBytes() int64 {
 	s := w.store
 	all := slices.Clone(s.manifest.extents)
@@ -71,18 +75,42 @@ func (w *journalSegmentOutput) forcedSealFreedBytes() int64 {
 	protected := s.protectedExtentsLocked(all, owners, false)
 	var freed int64
 	for i, extent := range all {
-		if protected[i] {
-			continue
-		}
 		// A punched extent frees only what it still charges. The extent being
 		// sealed has no charge yet and frees the bytes it holds.
 		charge, charged := s.extentCharges[extent.id]
 		if !charged {
 			charge = extent.sealedBytes
 		}
-		freed += charge
+		switch {
+		case !protected[i]:
+			freed += charge
+		case len(owners[extent.id]) == 0 && len(s.checkpointOwners[extent.id]) != 0:
+			freed += max(0, charge-s.pinnedOrHeldBytesLocked(extent))
+		}
 	}
 	return freed
+}
+
+// pinnedOrHeldBytesLocked is the extent's bytes a snapshot pin or a live body
+// holds, each byte counted once. The caller holds s.mu.
+func (s *journalSegmentStorage) pinnedOrHeldBytesLocked(extent journalSegmentExtent) int64 {
+	b := punchBucket{extent: extent}
+	for _, pins := range s.pins {
+		for _, span := range pins.spans {
+			b.hold(span.start, span.end)
+		}
+	}
+	s.eachHeldRangeLocked(extent.base, func(_ uint64, r journalHeldRange) { b.hold(r.start, r.end) })
+	slices.SortFunc(b.held, func(x, y journalReadRange) int { return cmpInt64(x.start, y.start) })
+	var held int64
+	cursor := extent.base
+	for _, r := range b.held {
+		if r.end > cursor {
+			held += r.end - max(r.start, cursor)
+			cursor = r.end
+		}
+	}
+	return held
 }
 
 // checkpointLagExtents is how many extents behind the active one a group may

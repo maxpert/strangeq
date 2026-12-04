@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/internal/clusterraft"
@@ -115,12 +114,8 @@ func (n *Node) submitOrderedRoute(ctx context.Context, id uint64, data []byte, l
 		if !errors.Is(err, ErrUnavailable) || errors.Is(err, clusterraft.ErrBusy) {
 			return wait, err
 		}
-		timer := time.NewTimer(40 * time.Millisecond)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
+		if !n.awaitRouteRetry(ctx) {
 			return nil, err
-		case <-timer.C:
 		}
 	}
 }

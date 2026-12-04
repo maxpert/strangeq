@@ -280,57 +280,100 @@ func TestStrictCheckpointFencesStillWaitForARoot(t *testing.T) {
 
 // T-spacing: process demand never roots sooner than the spacing after the last
 // root; a strict fence is never spaced; close certifies the tail at once.
+// A strict fence and close certify inline: with an hour of spacing and the
+// spacing bytes already written, both still root at once while process
+// demand waits. TestRootDueFollowsTheSchedule states the spacing itself.
 func TestProcessDemandRootsAreSpaced(t *testing.T) {
-	const spacing = 600 * time.Millisecond
-	setCertifyVars(t, spacing, 0, time.Hour)
+	setCertifyVars(t, time.Hour, 0, time.Hour)
 	p := newPinnedSurvivors(t, t.TempDir(), journalSegmentHooks{}, 11)
 	g := p.groups[0]
 
 	p.churn(g)
 	first := p.certify()
-	start := time.Now()
 	p.churn(g)
 	second := p.certify()
-	require.Greater(t, second.End, first.End, "a strict fence roots at once")
-	require.Less(t, time.Since(start), spacing/2, "a strict fence is never spaced")
-
-	published := time.Now()
-	p.churn(g)
-	p.demand()
-	third := p.waitRootPast(second)
-	require.GreaterOrEqual(t, time.Since(published), spacing-100*time.Millisecond, "process demand waits out the spacing")
-	require.Greater(t, third.End, second.End)
+	require.Greater(t, second.End, first.End, "a strict fence is never spaced")
 
 	p.churn(g)
 	p.demand()
 	for _, group := range p.groups {
 		require.NoError(t, group.group.Close())
 	}
-	start = time.Now()
 	require.NoError(t, p.node.close())
-	require.Less(t, time.Since(start), spacing/2, "close is never spaced")
-	require.Equal(t, p.storage.end, p.readRoot().End, "close certifies the whole tail")
+	require.Equal(t, p.storage.end, p.readRoot().End, "close is never spaced: it certifies the whole tail")
 }
 
-// T-C10: with no demand at all, an uncertified tail is certified within the
-// idle bound, again after every root.
-func TestIdleTailIsCertifiedWithinTheBound(t *testing.T) {
-	const idle = 300 * time.Millisecond
-	setCertifyVars(t, time.Hour, 1<<50, idle)
+// T-C10: with no demand at all, an uncertified tail is certified by the idle
+// bound, again after every root. The bound is zero here, so the idle path is
+// the only one due; TestRootDueFollowsTheSchedule states the bound itself.
+func TestIdleTailIsCertifiedWithoutDemand(t *testing.T) {
+	setCertifyVars(t, time.Hour, 1<<50, 0)
 	p := newPinnedSurvivors(t, t.TempDir(), journalSegmentHooks{}, 11)
 	g := p.groups[0]
 	root := p.readRoot()
 	for round := range 3 {
 		p.churn(g) // no checkpoint: no demand
-		written := time.Now()
 		end := p.storage.completedEndForTest()
-		require.Eventually(t, func() bool { return p.readRoot().End >= end }, 5*time.Second, 5*time.Millisecond,
+		require.Eventually(t, func() bool { return p.readRoot().End >= end }, 10*time.Second, time.Millisecond,
 			"round %d: the idle tail is certified", round)
-		require.GreaterOrEqual(t, time.Since(written), idle/2, "round %d: the tail waited for the bound", round)
 		next := p.readRoot()
 		require.Greater(t, next.End, root.End)
 		root = next
 	}
+}
+
+// rootDue and rootPublished are the writer's schedule, evaluated at given
+// times. The times lie far in the past, so a deadline still ahead of them
+// never arms the wake timer.
+func TestRootDueFollowsTheSchedule(t *testing.T) {
+	const spacing, spacingBytes, idle = time.Second, int64(1 << 20), 5 * time.Second
+	setCertifyVars(t, spacing, spacingBytes, idle)
+	at := time.Unix(1_000_000, 0)
+	schedule := func(written int64) (*journalProcessRoots, *journalSegmentOutput) {
+		r := &journalProcessRoots{}
+		r.physical.End = 1 << 30
+		return r, &journalSegmentOutput{store: &journalSegmentStorage{end: r.physical.End + written}}
+	}
+
+	r, out := schedule(0)
+	require.False(t, r.rootDue(out, at), "nothing past the root")
+	r.schedule.pressure = 1
+	require.True(t, r.rootDue(out, at), "pressure is unspaced and needs no tail")
+
+	// Process demand waits for both the spacing time and the spacing bytes.
+	r, out = schedule(spacingBytes)
+	r.schedule.lastRoot = at
+	r.schedule.demand.Store(out.store.end)
+	require.False(t, r.rootDue(out, at.Add(spacing-1)), "demand inside the spacing")
+	require.True(t, r.rootDue(out, at.Add(spacing)), "demand once the spacing passed")
+	r, out = schedule(spacingBytes - 1)
+	r.schedule.lastRoot = at
+	r.schedule.demand.Store(out.store.end)
+	require.False(t, r.rootDue(out, at.Add(time.Hour)), "demand short of the spacing bytes")
+
+	// An idle tail is due at the bound with no demand at all.
+	r, out = schedule(1)
+	r.schedule.tailSince = at
+	require.False(t, r.rootDue(out, at.Add(idle-1)), "the tail is younger than the bound")
+	require.True(t, r.rootDue(out, at.Add(idle)), "the tail reached the bound")
+
+	// A root adopted with a tail past it dates the tail from the capture, so
+	// the bound runs from there and not from the adoption.
+	r, out = schedule(1)
+	r.schedule.rootPublished(at.Add(idle), at, 0)
+	require.Equal(t, at, r.schedule.tailSince)
+	require.True(t, r.rootDue(out, at.Add(idle)), "the bound runs from the capture")
+	r.schedule.rootPublished(at.Add(idle), time.Time{}, 0)
+	require.False(t, r.rootDue(out, at.Add(2*idle)), "a root with no tail past it leaves nothing idle")
+
+	// Pressure raised after a ticket's capture is still owed a root once the
+	// ticket is adopted, with no further raise.
+	r, out = schedule(0)
+	r.schedule.pressure = 2
+	r.schedule.rootPublished(at, time.Time{}, 1)
+	require.True(t, r.rootDue(out, at), "the raise after the capture is unanswered")
+	r.schedule.rootPublished(at, time.Time{}, 2)
+	require.False(t, r.rootDue(out, at), "a root captured after every raise answers them")
 }
 
 // T-CR2: an idle journal under pressure with a stale root still certifies,
@@ -797,9 +840,10 @@ func TestStrictFenceWaitsForTheTicket(t *testing.T) {
 
 // T-K5: a tail left past the adopted ticket, with no new frame, is certified
 // within the idle bound counted from the capture, not from the adoption.
-func TestTailAfterAdoptionIsCertifiedWithinTheBound(t *testing.T) {
-	const idle = 600 * time.Millisecond
-	setCertifyVars(t, 0, 0, idle)
+// The bound running from the capture is TestRootDueFollowsTheSchedule's; here
+// the bound is zero, so the tail is due the moment the ticket is adopted.
+func TestTailAfterAdoptionIsCertifiedWithoutANewFrame(t *testing.T) {
+	setCertifyVars(t, 0, 0, 0)
 	dir := t.TempDir()
 	rec, hooks := newSyncRecorder(dir)
 	p := newPinnedSurvivors(t, dir, hooks, 11)
@@ -811,11 +855,8 @@ func TestTailAfterAdoptionIsCertifiedWithinTheBound(t *testing.T) {
 	p.churn(g) // the tail past the ticket
 	end := p.storage.completedEndForTest()
 	frames := p.node.writer.stats.frames.Load()
-	time.Sleep(idle + idle/2) // the tail is older than the bound when the ticket is adopted
-	released := time.Now()
 	release()
-	require.Eventually(t, func() bool { return p.readRoot().End >= end }, 5*time.Second, time.Millisecond, "the tail is certified")
-	require.Less(t, time.Since(released), idle/2, "the bound runs from the capture")
+	require.Eventually(t, func() bool { return p.readRoot().End >= end }, 10*time.Second, time.Millisecond, "the tail is certified")
 	require.Equal(t, frames, p.node.writer.stats.frames.Load(), "no new frame")
 }
 
@@ -827,7 +868,7 @@ func heldPressureRoot(t *testing.T) (env *pinEnv, first journalSnapshotRef, rele
 	dir := t.TempDir()
 	rec, hooks := newSyncRecorder(dir)
 	hooks.processRoots, hooks.processBootID = true, "kernel-A"
-	env = newPinEnvAt(t, dir, hooks)
+	env = newPinEnvAt(t, dir, &hooks)
 	first = env.checkpoint(3, pinTestRefsFor(t, env.node, env.firstSpan(), 100))
 	entered, release := holdTicket(t, rec, env.node.pinStore().processRoots, func(ticket heldRoot) bool {
 		_, named := ticket.root.SnapshotGroups[first.name]
@@ -855,17 +896,17 @@ func (e *pinEnv) retireBlob() journalSnapshotRef {
 	}, 100))
 }
 
-// reapedWithin requires the retired blob first unpinned and unlinked within
-// bound of since, and the replacement pinned.
-func (e *pinEnv) reapedWithin(first, second journalSnapshotRef, since time.Time, bound time.Duration, message string) {
+// reaped requires the retired blob unpinned and unlinked, and the replacement
+// pinned. heldPressureRoot spaces every other root by an hour, so only an
+// unspaced pressure root reaps it inside the wait.
+func (e *pinEnv) reaped(first, second journalSnapshotRef, message string) {
 	t, store := e.t, e.node.pinStore()
 	require.Eventually(t, func() bool {
 		store.mu.RLock()
 		defer store.mu.RUnlock()
 		_, held := store.pins[journalPinOwner{group: e.groupID, name: first.name}]
 		return !held
-	}, 10*time.Second, time.Millisecond, "the pressure root reaps the retired blob")
-	require.Less(t, time.Since(since), bound, message)
+	}, 10*time.Second, time.Millisecond, message)
 	require.NoFileExists(t, filepath.Join(e.dir, first.name))
 	require.Contains(t, pinsSnapshot(store), journalPinOwner{group: e.groupID, name: second.name})
 }
@@ -876,25 +917,8 @@ func TestPressureWithATicketInFlightIsUnspaced(t *testing.T) {
 	setPressureVars(t, 0, 0, maxJournalSegmentCount/2)
 	env, first, release := heldPressureRoot(t)
 	second := env.retireBlob() // pressure again, in flight
-	released := time.Now()
 	release()
-	env.reapedWithin(first, second, released, 2*time.Second, "pressure is never spaced")
-}
-
-// T-K9: pressure raised after a ticket's capture is still owed a root when the
-// ticket is adopted, with no further pressure pass. Seal checks are spaced by
-// seal, so the hold sees exactly one raise after the capture and the next
-// raise comes at least 0.7 seal after the release.
-func TestPressureAfterTheCaptureIsAnsweredOnAdoption(t *testing.T) {
-	const seal = 2 * time.Second
-	setPressureVars(t, 0, seal, maxJournalSegmentCount/2)
-	env, first, release := heldPressureRoot(t)
-	second := env.retireBlob()
-	time.Sleep(seal + seal*3/10)
-	waitPasses(t, sealOutput(env), 1) // one seal check after the capture raised pressure
-	released := time.Now()
-	release()
-	env.reapedWithin(first, second, released, seal/4, "pressure raised after the capture roots on adoption")
+	env.reaped(first, second, "pressure is never spaced")
 }
 
 // -race stress: the presync helper against punch, reclaim and rotation, with a

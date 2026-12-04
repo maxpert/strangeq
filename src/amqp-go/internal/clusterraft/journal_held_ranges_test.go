@@ -9,14 +9,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// holdSpansForTest takes n holds on span, which lies in the extent at base.
-func holdSpansForTest(t testing.TB, s *journalSegmentStorage, base int64, span journalRetirementRange, n int) {
+// holdSpansForTest takes a hold on span, which lies in the extent at base.
+func holdSpansForTest(t testing.TB, s *journalSegmentStorage, base int64, span journalRetirementRange) {
 	t.Helper()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for range n {
-		require.NoError(t, s.holdSpanLocked(base, span, 1))
-	}
+	require.NoError(t, s.holdSpanLocked(base, span, 1))
 }
 
 // heldRefsLocked reports the holds on the range of span's group that contains
@@ -43,11 +41,7 @@ func TestHeldRangesMatchExactModel(t *testing.T) {
 	const extentSize = 1 << 20
 	bases := []int64{0, extentSize}
 	gaps := []int64{0, 1, journalHeldGap - 1, journalHeldGap, journalHeldGap + 1, 70 << 10}
-	// The fast tier runs a sample; the full tier runs every seed at full length.
-	seeds, ops := int64(200), 400
-	if testing.Short() {
-		seeds, ops = 40, 200
-	}
+	const seeds, ops = int64(200), 400
 	for seed := int64(0); seed < seeds; seed++ {
 		rng := rand.New(rand.NewSource(seed))
 		type key struct {
@@ -96,7 +90,8 @@ func TestHeldRangesMatchExactModel(t *testing.T) {
 					defer s.mu.Unlock()
 					s.releaseSpanLocked(k.base, span, 1)
 				}, "I3: the release of held span %v finds its range", span)
-				if held[span]--; held[span] == 0 {
+				held[span]--
+				if held[span] == 0 {
 					delete(held, span)
 				}
 			} else {
@@ -107,7 +102,7 @@ func TestHeldRangesMatchExactModel(t *testing.T) {
 					i = min(len(candidates)-1, op*len(candidates)/ops+rng.Intn(3))
 				}
 				span := candidates[i]
-				holdSpansForTest(t, s, k.base, span, 1)
+				holdSpansForTest(t, s, k.base, span)
 				model[k][span]++
 			}
 			requireHeldMatchesModel(t, s, extentSize, func(base int64, group uint64) map[journalRetirementRange]int {
@@ -117,6 +112,9 @@ func TestHeldRangesMatchExactModel(t *testing.T) {
 	}
 }
 
+// requireHeldMatchesModel runs after every op of the property, so it compares
+// plainly and reports through t.Fatalf: the same checks as require, without
+// its reflection on each of the hundreds of thousands of comparisons.
 func requireHeldMatchesModel(t *testing.T, s *journalSegmentStorage, extentSize int64,
 	model func(base int64, group uint64) map[journalRetirementRange]int, bases []int64) {
 	t.Helper()
@@ -126,57 +124,72 @@ func requireHeldMatchesModel(t *testing.T, s *journalSegmentStorage, extentSize 
 	var ranges uint64
 	for _, base := range bases {
 		for group := uint64(1); group <= 3; group++ {
-			held := model(base, group)
-			set := s.retainedByExtent[base][group]
-			live := 0
-			for _, n := range held {
-				live += n
-			}
-			if live == 0 {
-				require.Nil(t, set, "I3: no held span of group %d in extent %d leaves no range", group, base)
-				continue
-			}
-			require.NotNil(t, set, "I3: group %d holds spans in extent %d", group, base)
-			for i := 1; i < len(set.ranges); i++ {
-				require.Less(t, set.ranges[i-1].end, set.ranges[i].start+1, "I3: ranges are sorted and disjoint")
-			}
-			// Sorted and disjoint, so the only range that can contain a span is the last one
-			// starting at or before it.
-			refs := make([]uint32, len(set.ranges))
-			for span, n := range held {
-				inside := set.find(span.start)
-				require.True(t, inside >= 0 && span.end <= set.ranges[inside].end,
-					"I3: held span %v of group %d lies in no range", span, group)
-				refs[inside] += uint32(n)
-			}
-			for i, r := range set.ranges {
-				require.Equal(t, refs[i], r.refs, "I3: range [%d,%d) holds what its spans hold", r.start, r.end)
-				require.NotZero(t, r.refs, "I3: a range with no hold is gone")
-				require.True(t, base <= r.start && r.end <= base+extentSize, "I3: range [%d,%d) lies in extent %d", r.start, r.end, base)
-				if r.end-r.start > journalHeldRangeMax {
-					// Only a lone span longer than the cap makes a longer range.
-					found := false
-					for span := range held {
-						found = found || (span.start == r.start && span.end == r.end)
-					}
-					require.True(t, found, "I3: range [%d,%d) grew past journalHeldRangeMax", r.start, r.end)
-				}
-				bytes[group] += r.end - r.start
-				ranges++
-			}
+			b, n := requireHeldSetMatches(t, s.retainedByExtent[base][group], model(base, group), base, group, extentSize)
+			bytes[group] += b
+			ranges += n
 		}
 	}
 	for group := uint64(1); group <= 3; group++ {
-		require.Equal(t, bytes[group], s.heldByGroupBytes[group], "I3: group %d's held bytes are its ranges' bytes", group)
+		if bytes[group] != s.heldByGroupBytes[group] {
+			t.Fatalf("I3: group %d's held bytes are its ranges' bytes: want %d, got %d", group, bytes[group], s.heldByGroupBytes[group])
+		}
 		exact := int64(0)
 		for _, base := range bases {
 			for span := range model(base, group) {
 				exact += span.end - span.start
 			}
 		}
-		require.GreaterOrEqual(t, s.heldByGroupBytes[group], exact, "I10: held bytes are at least the exact bytes")
+		if s.heldByGroupBytes[group] < exact {
+			t.Fatalf("I10: held bytes are at least the exact bytes: group %d holds %d < %d", group, s.heldByGroupBytes[group], exact)
+		}
 	}
-	require.Equal(t, ranges, s.heldRanges, "I3: the node counts its live ranges")
+	if ranges != s.heldRanges {
+		t.Fatalf("I3: the node counts its live ranges: want %d, got %d", ranges, s.heldRanges)
+	}
+}
+
+// requireHeldSetMatches checks one group's ranges in one extent against the
+// spans it holds there, and returns the ranges' bytes and count.
+func requireHeldSetMatches(t *testing.T, set *journalHeldSet, held map[journalRetirementRange]int,
+	base int64, group uint64, extentSize int64) (bytes int64, ranges uint64) {
+	t.Helper()
+	if (len(held) == 0) != (set == nil) {
+		t.Fatalf("I3: group %d holds %d spans in extent %d, which must leave a range exactly when it holds one", group, len(held), base)
+	}
+	if set == nil {
+		return 0, 0
+	}
+	for i := 1; i < len(set.ranges); i++ {
+		if set.ranges[i-1].end > set.ranges[i].start {
+			t.Fatalf("I3: ranges are sorted and disjoint: %v", set.ranges)
+		}
+	}
+	// Sorted and disjoint, so the only range that can contain a span is the last one
+	// starting at or before it.
+	refs := make([]uint32, len(set.ranges))
+	for span, n := range held {
+		inside := set.find(span.start)
+		if inside < 0 || span.end > set.ranges[inside].end {
+			t.Fatalf("I3: held span %v of group %d lies in no range", span, group)
+		}
+		refs[inside] += uint32(n)
+	}
+	for i, r := range set.ranges {
+		if refs[i] != r.refs || r.refs == 0 {
+			t.Fatalf("I3: range [%d,%d) holds what its spans hold, and a range with no hold is gone: want %d, got %d",
+				r.start, r.end, refs[i], r.refs)
+		}
+		if r.start < base || r.end > base+extentSize {
+			t.Fatalf("I3: range [%d,%d) lies in extent %d", r.start, r.end, base)
+		}
+		// Only a lone span longer than the cap makes a longer range.
+		if _, lone := held[journalRetirementRange{group: group, start: r.start, end: r.end}]; r.end-r.start > journalHeldRangeMax && !lone {
+			t.Fatalf("I3: range [%d,%d) grew past journalHeldRangeMax", r.start, r.end)
+		}
+		bytes += r.end - r.start
+		ranges++
+	}
+	return bytes, ranges
 }
 
 func TestHeldRangeCoalescesConsecutiveSpansOfOneGroup(t *testing.T) {
@@ -184,8 +197,8 @@ func TestHeldRangeCoalescesConsecutiveSpansOfOneGroup(t *testing.T) {
 	const n = journalHeldRangeMax / 200 // as many as fit one range
 	for i := range int64(n) {
 		start := i * 200
-		holdSpansForTest(t, s, 0, journalRetirementRange{group: 1, start: start, end: start + 150}, 1)
-		holdSpansForTest(t, s, 0, journalRetirementRange{group: 2, start: start + 150, end: start + 200}, 1)
+		holdSpansForTest(t, s, 0, journalRetirementRange{group: 1, start: start, end: start + 150})
+		holdSpansForTest(t, s, 0, journalRetirementRange{group: 2, start: start + 150, end: start + 200})
 	}
 	require.Len(t, s.retainedByExtent[0][1].ranges, 1, "consecutive spans of one group share a range")
 	require.Len(t, s.retainedByExtent[0][2].ranges, 1)
@@ -196,7 +209,7 @@ func TestHeldRangeCoalescesConsecutiveSpansOfOneGroup(t *testing.T) {
 func TestHeldRangeReleaseOfUnheldSpanPanics(t *testing.T) {
 	s := &journalSegmentStorage{}
 	held := journalRetirementRange{group: 1, start: 100, end: 200}
-	holdSpansForTest(t, s, 0, held, 1)
+	holdSpansForTest(t, s, 0, held)
 	for _, span := range []journalRetirementRange{
 		{group: 2, start: 100, end: 200}, // another group's range
 		{group: 1, start: 150, end: 250}, // runs past the range
@@ -213,8 +226,8 @@ func TestHeldRangeReleaseOfUnheldSpanPanics(t *testing.T) {
 
 func TestHeldRangeRefusesAnOverlappingSpan(t *testing.T) {
 	s := &journalSegmentStorage{}
-	holdSpansForTest(t, s, 0, journalRetirementRange{group: 1, start: 100, end: 200}, 1)
-	holdSpansForTest(t, s, 0, journalRetirementRange{group: 1, start: 100 << 10, end: 101 << 10}, 1)
+	holdSpansForTest(t, s, 0, journalRetirementRange{group: 1, start: 100, end: 200})
+	holdSpansForTest(t, s, 0, journalRetirementRange{group: 1, start: 100 << 10, end: 101 << 10})
 	for _, span := range []journalRetirementRange{{group: 1, start: 150, end: 300}, {group: 1, start: 99 << 10, end: 100<<10 + 1}} {
 		s.mu.Lock()
 		err := s.holdSpanLocked(0, span, 1)
@@ -232,9 +245,9 @@ func TestHeldRangeDeathMarksDirtyAndBumpsGroupReleases(t *testing.T) {
 	first := journalRetirementRange{group: 1, start: 100, end: 200}
 	second := journalRetirementRange{group: 1, start: 300, end: 400}
 	other := journalRetirementRange{group: 2, start: 200, end: 300}
-	holdSpansForTest(t, s, 0, first, 1)
-	holdSpansForTest(t, s, 0, second, 1)
-	holdSpansForTest(t, s, 0, other, 1)
+	holdSpansForTest(t, s, 0, first)
+	holdSpansForTest(t, s, 0, second)
+	holdSpansForTest(t, s, 0, other)
 	release := func(span journalRetirementRange) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -306,7 +319,7 @@ func TestPunchLossBoundedByLiveRanges(t *testing.T) {
 	}{
 		{"64-128KiB", 64 << 10, 64 << 10, false, 0.68}, // measured 68.9%; 64 KiB ranges kept ~1%
 		{"128-256KiB", 128 << 10, 128 << 10, true, 0.92},
-		{"sparse", 2*perRange + shortRun, 256 << 10, true, 0.93}, // both neighbours shorten an interval
+		{"sparse", 2*perRange + shortRun, 256 << 10, true, 0.93}, // both neighbors shorten an interval
 	} {
 		var exactTotal, heldTotal int64
 		for seed := int64(0); seed < 20; seed++ {
@@ -331,12 +344,12 @@ func TestPunchLossBoundedByLiveRanges(t *testing.T) {
 			}
 			fragmented, exact := punchBoundStore(), punchBoundStore()
 			for _, span := range spans {
-				holdSpansForTest(t, fragmented, 0, span, 1)
+				holdSpansForTest(t, fragmented, 0, span)
 			}
 			kept := map[journalRetirementRange]bool{}
 			for _, span := range survivors {
 				kept[span] = true
-				holdSpansForTest(t, exact, 0, span, 1)
+				holdSpansForTest(t, exact, 0, span)
 			}
 			for _, span := range spans {
 				if !kept[span] {

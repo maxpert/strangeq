@@ -10,7 +10,6 @@ import (
 	"net/http/pprof"
 	"runtime"
 	"strconv"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -305,7 +304,7 @@ func ReadinessFromServer(listening func() bool, health func() error, shutting *a
 
 // HealthStatusFunc adapts Server.Health() (interfaces.HealthStatus) to
 // the func() error readiness shape: ready iff Status == "healthy", otherwise
-// an error naming the status and any recorded Errors. It is the single place
+// an error naming the status. It is the single place
 // the Status-string mapping lives so main and the module-root health test
 // cannot drift apart.
 func HealthStatusFunc(health func() interfaces.HealthStatus) func() error {
@@ -316,9 +315,6 @@ func HealthStatusFunc(health func() interfaces.HealthStatus) func() error {
 		st := health()
 		if st.Status == "healthy" {
 			return nil
-		}
-		if len(st.Errors) > 0 {
-			return fmt.Errorf("server unhealthy (%s): %s", st.Status, strings.Join(st.Errors, "; "))
 		}
 		return fmt.Errorf("server unhealthy (%s)", st.Status)
 	}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
@@ -43,46 +44,48 @@ func TestManualCancelKeepsDeliveriesOnTheChannel(t *testing.T) {
 	for _, mode := range cancelOrderModes {
 		for end, teardown := range ends {
 			t.Run(mode+"/"+end, func(t *testing.T) {
-				h := newFrameHarness(t, cancelOrderSubmitter(t, mode), prefetch)
-				h.declare("q", nil)
-				for i := range total {
-					h.publish("q", fmt.Sprintf("m%d", i))
-				}
-				h.start()
-				h.consume("q", "c1")
-				tags := h.deliveries(prefetch)
-				h.cancelConsumer("c1")
-				h.expectMethod(60, protocol.BasicCancelOK)
-				h.expectQuiet(100*time.Millisecond, "nothing follows cancel-ok")
-				ready, unacked := h.counts("q")
-				require.EqualValues(t, total-prefetch, ready, "the cancel requeues nothing the channel holds")
-				require.EqualValues(t, prefetch, unacked)
-
-				h.push(encodeAckFrame(t, h.ch.ID, tags[0], false))
-				require.Eventually(t, func() bool {
+				synctest.Test(t, func(t *testing.T) {
+					h := newFrameHarness(t, cancelOrderSubmitter(t, mode), prefetch)
+					h.declare("q", nil)
+					for i := range total {
+						h.publish("q", fmt.Sprintf("m%d", i))
+					}
+					h.start()
+					h.consume("q", "c1")
+					tags := h.deliveries(prefetch)
+					h.cancelConsumer("c1")
+					h.expectMethod(60, protocol.BasicCancelOK)
+					h.expectQuiet(100*time.Millisecond, "nothing follows cancel-ok")
 					ready, unacked := h.counts("q")
-					return ready == total-prefetch && unacked == prefetch-1
-				}, 2*time.Second, time.Millisecond, "an ack after cancel-ok settles")
+					require.EqualValues(t, total-prefetch, ready, "the cancel requeues nothing the channel holds")
+					require.EqualValues(t, prefetch, unacked)
 
-				// A new consumer on the channel gets the queue's next messages,
-				// not the cancelled consumer's.
-				h.consume("q", "c2")
-				for i := range prefetch {
-					_, body, redelivered := h.delivery()
-					require.Equal(t, fmt.Sprintf("m%d", prefetch+i), body)
-					require.False(t, redelivered)
-				}
-				require.Zero(t, h.b.LateSettlesIgnored())
+					h.push(encodeAckFrame(t, h.ch.ID, tags[0], false))
+					require.Eventually(t, func() bool {
+						ready, unacked := h.counts("q")
+						return ready == total-prefetch && unacked == prefetch-1
+					}, 2*time.Second, time.Millisecond, "an ack after cancel-ok settles")
 
-				teardown(h)
-				require.Eventually(t, func() bool {
-					ready, unacked := h.counts("q")
-					return ready == total-1 && unacked == 0
-				}, 2*time.Second, time.Millisecond, "the teardown requeues both consumers' unacked deliveries")
-				h.b.mu.Lock()
-				defer h.b.mu.Unlock()
-				require.Empty(t, h.b.stopped, "the teardown releases the cancelled consumer's session")
-				require.Empty(t, h.b.ended)
+					// A new consumer on the channel gets the queue's next messages,
+					// not the canceled consumer's.
+					h.consume("q", "c2")
+					for i := range prefetch {
+						_, body, redelivered := h.delivery()
+						require.Equal(t, fmt.Sprintf("m%d", prefetch+i), body)
+						require.False(t, redelivered)
+					}
+					require.Zero(t, h.b.LateSettlesIgnored())
+
+					teardown(h)
+					require.Eventually(t, func() bool {
+						ready, unacked := h.counts("q")
+						return ready == total-1 && unacked == 0
+					}, 2*time.Second, time.Millisecond, "the teardown requeues both consumers' unacked deliveries")
+					h.b.mu.Lock()
+					defer h.b.mu.Unlock()
+					require.Empty(t, h.b.stopped, "the teardown releases the canceled consumer's session")
+					require.Empty(t, h.b.ended)
+				})
 			})
 		}
 	}
@@ -456,11 +459,14 @@ func TestCancelKeepsMoreThanASettlementBatch(t *testing.T) {
 
 // A channel that consumes, receives and cancels without acking, in a loop,
 // holds one settlement session per queue, not one per cancel: each cancel's
-// kept deliveries fold into the channel's first stopped session. The loop
-// runs past the machine's session cap, which a session per cancel would hit.
-// Every delivery still settles, and the channel's close requeues the rest.
+// kept deliveries fold into the channel's first stopped session. After every
+// cancel-ok the channel holds exactly that one stopped session and every
+// later cancel's session is already released, so the sessions the machine
+// holds never grow with the loop (a session per cancel would reach its
+// 8192-session cap). Every delivery still settles, and the channel's close
+// requeues the rest.
 func TestConsumeCancelLoopHoldsOneSessionPerQueue(t *testing.T) {
-	const loops = 10_000
+	const loops = 100
 	rt := &settleRuntime{}
 	h := newFrameHarness(t, rt.noCapabilities(), 1)
 	h.declare("q", nil)
@@ -480,12 +486,12 @@ func TestConsumeCancelLoopHoldsOneSessionPerQueue(t *testing.T) {
 		tags = append(tags, delivered)
 		h.cancelConsumer(tag)
 		h.expectMethod(60, protocol.BasicCancelOK)
+		h.b.mu.Lock()
+		stopped := len(h.b.stopped[h.ch])
+		h.b.mu.Unlock()
+		require.Equal(t, 1, stopped, "one settlement session for the queue after cancel %d", i)
+		require.Equal(t, i, rt.count(clusterqueue.ReleaseQueueSession), "cancel %d's session is released by its cancel-ok", i)
 	}
-	h.b.mu.Lock()
-	stopped := slices.Clone(h.b.stopped[h.ch])
-	h.b.mu.Unlock()
-	require.Len(t, stopped, 1, "one settlement session for the queue")
-	require.Equal(t, loops-1, rt.count(clusterqueue.ReleaseQueueSession), "every later cancel's session is released at once")
 	ready, unacked := h.counts("q")
 	require.Zero(t, ready)
 	require.EqualValues(t, loops, unacked, "every delivery stays unacked on the channel")
@@ -500,10 +506,9 @@ func TestConsumeCancelLoopHoldsOneSessionPerQueue(t *testing.T) {
 
 	h.closeChannel()
 	h.expectMethod(20, protocol.ChannelCloseOK)
-	require.Eventually(t, func() bool {
-		ready, unacked := h.counts("q")
-		return ready == loops/2 && unacked == 0
-	}, 5*time.Second, time.Millisecond, "the channel's close requeues the other half")
+	ready, unacked = h.counts("q")
+	require.EqualValues(t, loops/2, ready, "the channel's close requeues the other half")
+	require.Zero(t, unacked)
 }
 
 // A fold whose target session the machine no longer has (its lease expired)

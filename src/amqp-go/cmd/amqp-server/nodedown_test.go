@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,7 +36,7 @@ func TestMQTTTakeoverFromADeadGatewayRedeliversInFlightFirst(t *testing.T) {
 	old.subscribe(topic)
 	waitMQTTSubscription(t, nodes, clientID)
 	want := publishPushMessages(t, gateways[0], topic, 2*window+1)
-	held := old.publishes(150 * time.Millisecond)
+	held := old.recvPublishes(window)
 	require.Equal(t, want[:window], payloads(held))
 	require.Zero(t, gatewayDowns(t, nodes[0]))
 
@@ -44,21 +45,10 @@ func TestMQTTTakeoverFromADeadGatewayRedeliversInFlightFirst(t *testing.T) {
 
 	replacement, present := connectPushClient(t, gateways[0], clientID, false, window)
 	require.True(t, present)
-	var got []*mqtt.PublishPacket
-	// A liveness guard, not a timing assertion: the lease would end it later.
-	stuck := time.Now().Add(10 * time.Second)
-	for len(got) < len(want) {
-		batch := replacement.publishes(300 * time.Millisecond)
-		if len(batch) == 0 {
-			// The old session holds its flights until its gateway is proven dead.
-			require.True(t, time.Now().Before(stuck), "received %d of %d", len(got), len(want))
-			continue
-		}
-		require.LessOrEqual(t, len(batch), window)
-		got = append(got, batch...)
-		replacement.ack(batch)
-	}
-	require.Empty(t, replacement.publishes(300*time.Millisecond), "nothing more")
+	// The old session holds its flights until its gateway is proven dead;
+	// each read's 10 s is a hang guard, not a bound on that.
+	got := replacement.readAcked(len(want))
+	replacement.expectNothingBefore(gateways[0], topic, "nothing more")
 	require.Equal(t, want, payloads(got), "each message once, the dead connection's first")
 	for i, p := range got {
 		require.Equal(t, i < window, p.Dup, "%s: DUP only on what the dead connection held", p.Payload)
@@ -71,7 +61,7 @@ func TestMQTTTakeoverFromADeadGatewayRedeliversInFlightFirst(t *testing.T) {
 	require.Eventually(t, func() bool {
 		ready, unacked, err := store.QueueDepth(t.Context(), queue)
 		return err == nil && ready == 0 && unacked == 0
-	}, 5*time.Second, 20*time.Millisecond, "depth 0 after the PUBACKs")
+	}, 10*time.Second, 20*time.Millisecond, "depth 0 after the PUBACKs")
 }
 
 // receiveDeliveries reads n deliveries, failing if one takes longer than 10 s.
@@ -106,7 +96,8 @@ func TestConsumerOnADeadNodeReturnsItsDeliveries(t *testing.T) {
 	_, leader := env.gateway(queue)
 	live, dead := &env.nodes[(leader+1)%3], &env.nodes[(leader+2)%3]
 
-	admin := openClusterChannel(t, live.dial(t))
+	adminConn := live.dial(t)
+	admin := openClusterChannel(t, adminConn)
 	consDeclare(t, admin, queue, nil)
 	consume := func(node *testClusterBroker, tag string) <-chan amqp.Delivery {
 		ch := openClusterChannel(t, node.dial(t))
@@ -145,11 +136,7 @@ func TestConsumerOnADeadNodeReturnsItsDeliveries(t *testing.T) {
 		require.NoError(t, returned[i].Ack(false))
 	}
 	require.ElementsMatch(t, want, got, "the dead consumer's deliveries, each once")
-	select {
-	case d := <-liveDeliveries:
-		t.Fatalf("seq %d delivered after all ten", consSeq(d))
-	case <-time.After(300 * time.Millisecond):
-	}
+	consExpectNone(t, adminConn, queue, liveDeliveries, true, "after all ten")
 	require.NotZero(t, gatewayDowns(t, live.node), "the dead consumer's session went by GatewayDown")
 	require.Eventually(t, func() bool {
 		ready, unacked, err := env.brokers[(leader+1)%3].NamedQueueDepth(t.Context(), queue)
@@ -157,33 +144,54 @@ func TestConsumerOnADeadNodeReturnsItsDeliveries(t *testing.T) {
 	}, 5*time.Second, 20*time.Millisecond, "depth 0 after the acks")
 }
 
-// A gateway's store calls against its closed node fail at once: a closed node
-// is unavailable for good, so retrying until the call's deadline only holds
-// the gateway's shutdown (seconds per connection).
+// submitCounter counts the commands a broker submits to its node.
+type submitCounter struct {
+	*cluster.Node
+	calls atomic.Int64
+}
+
+func (s *submitCounter) Submit(ctx context.Context, key string, data []byte) ([]byte, error) {
+	s.calls.Add(1)
+	return s.Node.Submit(ctx, key, data)
+}
+
+// A gateway's store calls against its closed node fail on their first
+// attempt: a closed node is unavailable for good, so retrying until the call's
+// deadline only holds the gateway's shutdown (seconds per connection). The
+// calls carry no deadline of their own, and each submits exactly once.
 func TestStoreCallsOnAClosedNodeFailFast(t *testing.T) {
 	nodes, _ := startMQTTPeerFixture(t)
-	broker := server.NewClusterBroker(nodes[1])
+	counter := &submitCounter{Node: nodes[1]}
+	broker := server.NewClusterBroker(counter)
 	store := mqtt.NewClusterQueueStore(broker)
 	const queue = "\x00mqtt.closed-node"
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	require.NoError(t, store.EnsureQueue(ctx, queue, nil))
 	push, err := broker.OpenQueuePush(ctx, queue, 4, func() {})
 	require.NoError(t, err)
 	require.NoError(t, nodes[1].Close())
 
+	calls := t.Context()
 	for name, call := range map[string]func() error{
 		"enqueue": func() error {
-			return store.Enqueue(ctx, queue, mqtt.OfflineMessage{Topic: "t", Payload: []byte("x"), QoS: 1}, 0)
+			return store.Enqueue(calls, queue, mqtt.OfflineMessage{Topic: "t", Payload: []byte("x"), QoS: 1}, 0)
 		},
-		"depth": func() error { _, _, err := store.QueueDepth(ctx, queue); return err },
+		"depth": func() error { _, _, err := store.QueueDepth(calls, queue); return err },
 		"push close": func() error {
-			return push.Close(ctx)
+			return push.Close(calls)
 		},
 	} {
-		start := time.Now()
-		err := call()
-		require.Error(t, err, name)
-		require.Less(t, time.Since(start), 100*time.Millisecond, "%s against a closed node: %v", name, err)
+		before := counter.calls.Load()
+		result := make(chan error, 1)
+		go func() { result <- call() }()
+		var err error
+		select {
+		case err = <-result:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s against a closed node is still retrying after %d submits", name, counter.calls.Load()-before)
+		}
+		require.ErrorIs(t, err, cluster.ErrClosed, name)
+		require.EqualValues(t, 1, counter.calls.Load()-before, "%s against a closed node is not retried: %v", name, err)
 	}
 }

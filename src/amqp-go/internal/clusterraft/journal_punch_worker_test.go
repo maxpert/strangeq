@@ -201,17 +201,14 @@ func TestPunchWorkerIdleBelowQuarterQuota(t *testing.T) {
 		punches.Add(1)
 		return punchJournalFile(file, off, n)
 	}})
-	f.store.startPunchWorker()
 	f.release(punchTestGroupA)
-	for range 20 {
-		f.store.wakePunch()
-		time.Sleep(10 * time.Millisecond)
-	}
+	f.store.punchPass() // the worker's pass, run here so its end is known
 	require.Zero(t, punches.Load(), "used is far below a quarter of the quota")
 	require.Zero(t, f.store.punch.passes.Load())
 
 	// The dirty marks survive, so crossing the quarter line starts the work.
 	require.NoError(t, f.store.quota.reserve(300<<20))
+	f.store.startPunchWorker()
 	f.store.wakePunch()
 	require.Eventually(t, func() bool { return punches.Load() > 0 }, time.Second, 2*time.Millisecond)
 	require.Eventually(t, func() bool { return f.store.punch.syncs.Load() > 0 }, time.Second, 2*time.Millisecond)
@@ -227,11 +224,10 @@ func TestPunchUnsupportedDisablesWorker(t *testing.T) {
 	before := f.used()
 	f.store.startPunchWorker()
 	f.release(punchTestGroupA)
-	require.Eventually(t, f.store.punchOff.Load, time.Second, 2*time.Millisecond)
-	for range 10 {
-		f.store.wakePunch()
-		time.Sleep(5 * time.Millisecond)
-	}
+	require.Eventually(t, f.store.punchOff.Load, 10*time.Second, 2*time.Millisecond)
+	f.store.stopPunchWorker() // returns once the worker's last pass is over
+	f.store.punchFull.Store(true)
+	f.store.punchPass() // a pass the worker would run on its next wake
 	require.Equal(t, int32(1), punches.Load(), "a disabled worker punches nothing more")
 	require.Zero(t, f.store.punch.failures.Load(), "unsupported is not a failure")
 	require.NoError(t, f.failure(), "an unsupported filesystem does not fail the journal")
@@ -399,8 +395,41 @@ func TestForcedSealFreedBytesUsesRemainingCharge(t *testing.T) {
 	w := &journalSegmentOutput{store: store, index: index}
 	require.Equal(t, int64(1000+150+1000), w.forcedSealFreedBytes(), "a punched extent frees only what it still charges")
 
-	holdSpansForTest(t, store, 0, journalRetirementRange{group: 1, start: 10, end: 20}, 1)
+	holdSpansForTest(t, store, 0, journalRetirementRange{group: 1, start: 10, end: 20})
 	require.Equal(t, int64(150+1000), w.forcedSealFreedBytes(), "a held extent frees nothing")
+
+	// The installed checkpoint owns entries of extent 1 that the fresh index
+	// does not: the seal lets the punch free all but the held and pinned
+	// bytes, a byte both held and pinned counted once.
+	store.checkpointOwners = journalCheckpointOwnerSpans{1: {{start: 100, end: 200}}}
+	store.pins = map[journalPinOwner]journalPinSet{
+		{group: 1, name: "snap"}: {spans: []journalRetirementRange{{group: 1, start: 15, end: 40}, {group: 1, start: 900, end: 1000}}},
+	}
+	require.Equal(t, int64(1000-30-100+150+1000), w.forcedSealFreedBytes(), "a stale owner frees its unheld bytes")
+	store.pins = map[journalPinOwner]journalPinSet{
+		{group: 1, name: "snap"}: {spans: []journalRetirementRange{{group: 1, start: 0, end: 1000}}},
+	}
+	require.Equal(t, int64(150+1000), w.forcedSealFreedBytes(), "a stale owner over held bytes frees nothing")
+}
+
+// A quota whose alarm clear line sits under a quarter of the limit: usage
+// between the two keeps the alarm raised, so the worker must still punch.
+func TestPunchWorkerRunsInTheAlarmBand(t *testing.T) {
+	setPunchVars(t, 64<<10, 64<<10)
+	var punches atomic.Int32
+	f := newPunchFixture(t, 6, 256<<20, journalSegmentHooks{punchFile: func(file *os.File, off, n int64) error {
+		punches.Add(1)
+		return punchJournalFile(file, off, n)
+	}})
+	q := f.store.quota
+	_, clearLine := journalAlarmThresholds(q.limit, q.streams)
+	require.Less(t, clearLine, q.limit/punchUsedDivisor, "the band exists at this quota")
+	require.NoError(t, q.reserve(clearLine-f.used()))
+	require.True(t, q.maintenanceDue(time.Now()), "usage sits in the alarm band")
+	f.release(punchTestGroupA)
+	f.store.punchPass() // the worker's pass, run here so its end is known
+	require.NotZero(t, punches.Load(), "a pass in the alarm band punches the dead bytes")
+	require.NotZero(t, f.store.punch.syncs.Load())
 }
 
 // punchProbe records the worker's syscalls and takes crash images of the node
@@ -501,11 +530,8 @@ func TestPunchedJournalReopensAndRestoresRefs(t *testing.T) {
 	allocated, err := allocatedExtentBytes(store.path(manifestExtents(store)[0].id))
 	require.NoError(t, err)
 	require.Less(t, allocated, int64(pinTestExtentBytes/2), "the dead bytes of the pinned extent are punched")
-	requireQuotaMatchesCharges(t, store)
-	final := t.TempDir()
-	ok, err := tryCopyPinDir(env.dir, final)
-	require.NoError(t, err)
-	require.True(t, ok)
+	requireNodeQuotaMatchesCharges(t, node)
+	final := copyPinDir(t, env.dir)
 
 	punched, err := os.ReadFile(filepath.Join(final, filepath.Base(store.path(manifestExtents(store)[0].id))))
 	require.NoError(t, err)

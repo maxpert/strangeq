@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
@@ -133,38 +134,40 @@ func TestNoAckBatchesPerPage(t *testing.T) {
 }
 
 func TestNoAckAckCommitsBeforeHandoff(t *testing.T) {
-	rt := newNoAckRuntime(true)
-	b := newNoAckBroker(t, rt, 5)
-	rt.b = b
-	entered, release := make(chan clusterqueue.QueueCommand, 1), make(chan struct{})
-	var once sync.Once
-	t.Cleanup(func() { once.Do(func() { close(release) }) })
-	rt.before = func(ctx context.Context, c clusterqueue.QueueCommand) error {
-		if c.Kind == clusterqueue.AckAndClaim {
-			entered <- c
-			<-release
+	synctest.Test(t, func(t *testing.T) {
+		rt := newNoAckRuntime(true)
+		b := newNoAckBroker(t, rt, 5)
+		rt.b = b
+		entered, release := make(chan clusterqueue.QueueCommand, 1), make(chan struct{})
+		var once sync.Once
+		t.Cleanup(func() { once.Do(func() { close(release) }) })
+		rt.before = func(ctx context.Context, c clusterqueue.QueueCommand) error {
+			if c.Kind == clusterqueue.AckAndClaim {
+				entered <- c
+				<-release
+			}
+			return nil
 		}
-		return nil
-	}
-	c := newNoAckConsumer(10)
-	startNoAckConsumer(t, b, c)
+		c := newNoAckConsumer(10)
+		startNoAckConsumer(t, b, c)
 
-	var command clusterqueue.QueueCommand
-	select {
-	case command = <-entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the page was never acked")
-	}
-	require.Len(t, command.Attempts, 5, "one command acks the whole page")
-	time.Sleep(50 * time.Millisecond)
-	require.Empty(t, c.Messages, "nothing is handed off before the ack commits")
-	once.Do(func() { close(release) })
+		var command clusterqueue.QueueCommand
+		select {
+		case command = <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the page was never acked")
+		}
+		require.Len(t, command.Attempts, 5, "one command acks the whole page")
+		synctest.Wait() // the dispatcher is blocked on the held ack
+		require.Empty(t, c.Messages, "nothing is handed off before the ack commits")
+		once.Do(func() { close(release) })
 
-	got := receiveNoAck(t, c, 5, 5*time.Second)
-	info, err := b.describe(context.Background(), "jobs")
-	require.NoError(t, err)
-	require.Zero(t, info.Unacknowledged, "the page was acked when it was handed off")
-	require.Equal(t, "m000", string(got[0].Message.Body))
+		got := receiveNoAck(t, c, 5, 5*time.Second)
+		info, err := b.describe(context.Background(), "jobs")
+		require.NoError(t, err)
+		require.Zero(t, info.Unacknowledged, "the page was acked when it was handed off")
+		require.Equal(t, "m000", string(got[0].Message.Body))
+	})
 }
 
 func TestNoAckFailureBeforeAckLosesNothing(t *testing.T) {
@@ -219,37 +222,39 @@ func TestNoAckFailureBeforeAckLosesNothing(t *testing.T) {
 }
 
 func TestNoAckEmptyQueueUsesReadinessWait(t *testing.T) {
-	rt := newNoAckRuntime(true)
-	b := newNoAckBroker(t, rt, 0)
-	rt.b = b
-	c := newNoAckConsumer(10)
-	startNoAckConsumer(t, b, c)
+	synctest.Test(t, func(t *testing.T) {
+		rt := newNoAckRuntime(true)
+		b := newNoAckBroker(t, rt, 0)
+		rt.b = b
+		c := newNoAckConsumer(10)
+		startNoAckConsumer(t, b, c)
 
-	const n = 20
-	var published [n]time.Time
-	latency := make([]time.Duration, 0, n)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for range n {
-			d := <-c.Messages
-			var i int
-			_, _ = fmt.Sscanf(string(d.Message.Body), "m%d", &i)
-			latency = append(latency, time.Since(published[i]))
+		const n = 20
+		var published [n]time.Time
+		latency := make([]time.Duration, 0, n)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for range n {
+				d := <-c.Messages
+				var i int
+				_, _ = fmt.Sscanf(string(d.Message.Body), "m%d", &i)
+				latency = append(latency, time.Since(published[i]))
+			}
+		}()
+		for i := range n {
+			time.Sleep(37 * time.Millisecond)
+			published[i] = time.Now()
+			require.NoError(t, b.PublishMessage("", "jobs", &protocol.Message{Body: fmt.Appendf(nil, "m%d", i)}))
 		}
-	}()
-	for i := range n {
-		time.Sleep(37 * time.Millisecond)
-		published[i] = time.Now()
-		require.NoError(t, b.PublishMessage("", "jobs", &protocol.Message{Body: fmt.Appendf(nil, "m%d", i)}))
-	}
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("not every publish was delivered")
-	}
-	slices.Sort(latency)
-	require.Less(t, latency[n/2], 20*time.Millisecond, "p50 publish to receive, latencies %v", latency)
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("not every publish was delivered")
+		}
+		slices.Sort(latency)
+		require.Less(t, latency[n/2], 20*time.Millisecond, "p50 publish to receive, latencies %v", latency)
+	})
 }
 
 func TestNoAckBorrowedPageResolvedBeforeAck(t *testing.T) {
@@ -276,29 +281,31 @@ func TestNoAckBorrowedPageResolvedBeforeAck(t *testing.T) {
 }
 
 func TestNoAckHandoffNeverBlocks(t *testing.T) {
-	const capacity, held = 10, 7
-	rt := newNoAckRuntime(true)
-	b := newNoAckBroker(t, rt, 5)
-	rt.b = b
-	c := newNoAckConsumer(capacity)
-	for range held {
-		c.Messages <- &protocol.Delivery{ConsumerID: c.ID, NoAck: true}
-	}
-	startNoAckConsumer(t, b, c)
+	synctest.Test(t, func(t *testing.T) {
+		const capacity, held = 10, 7
+		rt := newNoAckRuntime(true)
+		b := newNoAckBroker(t, rt, 5)
+		rt.b = b
+		c := newNoAckConsumer(capacity)
+		for range held {
+			c.Messages <- &protocol.Delivery{ConsumerID: c.ID, NoAck: true}
+		}
+		startNoAckConsumer(t, b, c)
 
-	require.Eventually(t, func() bool { return rt.count(clusterqueue.ClaimBatch) == 1 }, 5*time.Second, time.Millisecond)
-	require.Never(t, func() bool {
-		return rt.count(clusterqueue.AckAndClaim, clusterqueue.AckMessage, clusterqueue.SettleBatch) != 0
-	}, 150*time.Millisecond, 5*time.Millisecond, "no room for the 5-item page: it must stay unacked")
-	requireQueueCounts(t, b, 0, 5)
+		require.Eventually(t, func() bool { return rt.count(clusterqueue.ClaimBatch) == 1 }, 5*time.Second, time.Millisecond)
+		synctest.Wait() // the dispatcher is parked on the full handoff
+		require.Zero(t, rt.count(clusterqueue.AckAndClaim, clusterqueue.AckMessage, clusterqueue.SettleBatch),
+			"no room for the 5-item page: it must stay unacked")
+		requireQueueCounts(t, b, 0, 5)
 
-	for range 3 {
-		<-c.Messages
-	}
-	require.Eventually(t, func() bool { return rt.count(clusterqueue.AckAndClaim) == 1 }, 5*time.Second, time.Millisecond)
-	got := receiveNoAck(t, c, held-3+5, 5*time.Second)
-	require.Equal(t, "m000", string(got[held-3].Message.Body))
-	requireQueueCounts(t, b, 0, 0)
+		for range 3 {
+			<-c.Messages
+		}
+		require.Eventually(t, func() bool { return rt.count(clusterqueue.AckAndClaim) == 1 }, 5*time.Second, time.Millisecond)
+		got := receiveNoAck(t, c, held-3+5, 5*time.Second)
+		require.Equal(t, "m000", string(got[held-3].Message.Body))
+		requireQueueCounts(t, b, 0, 0)
+	})
 }
 
 func TestNoAckDecodeFailureLeavesPageUnacked(t *testing.T) {
@@ -391,34 +398,36 @@ func TestNoAckCancelWhileWaitingForRoom(t *testing.T) {
 // finish and hands the acked page off, but the dispatcher issues no further
 // command: the next page is never acked, and the release requeues it.
 func TestNoAckCancelStopsBeforeNextCommand(t *testing.T) {
-	const total = 100
-	rt := newNoAckRuntime(true)
-	b := newNoAckBroker(t, rt, total)
-	rt.b = b
-	entered, release := make(chan struct{}), make(chan struct{})
-	var enteredOnce, releaseOnce sync.Once
-	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
-	rt.before = func(ctx context.Context, c clusterqueue.QueueCommand) error {
-		if c.Kind == clusterqueue.AckAndClaim {
-			enteredOnce.Do(func() { close(entered); <-release })
+	synctest.Test(t, func(t *testing.T) {
+		const total = 100
+		rt := newNoAckRuntime(true)
+		b := newNoAckBroker(t, rt, total)
+		rt.b = b
+		entered, release := make(chan struct{}), make(chan struct{})
+		var enteredOnce, releaseOnce sync.Once
+		t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+		rt.before = func(ctx context.Context, c clusterqueue.QueueCommand) error {
+			if c.Kind == clusterqueue.AckAndClaim {
+				enteredOnce.Do(func() { close(entered); <-release })
+			}
+			return nil
 		}
-		return nil
-	}
-	c := newNoAckConsumer(total)
-	startNoAckConsumer(t, b, c)
+		c := newNoAckConsumer(total)
+		startNoAckConsumer(t, b, c)
 
-	select {
-	case <-entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the first ack never started")
-	}
-	close(c.Cancel)
-	releaseOnce.Do(func() { close(release) })
-	time.Sleep(200 * time.Millisecond)
-	require.Equal(t, 1, rt.count(clusterqueue.AckAndClaim), "no command after the cancel")
-	require.NoError(t, b.UnregisterConsumer(c.ID), "the cancel handler releases the session")
-	require.Len(t, c.Messages, 32, "the page acked before the cancel is handed off")
-	requireQueueCounts(t, b, total-32, 0)
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the first ack never started")
+		}
+		close(c.Cancel)
+		releaseOnce.Do(func() { close(release) })
+		synctest.Wait() // the dispatcher has stopped
+		require.Equal(t, 1, rt.count(clusterqueue.AckAndClaim), "no command after the cancel")
+		require.NoError(t, b.UnregisterConsumer(c.ID), "the cancel handler releases the session")
+		require.Len(t, c.Messages, 32, "the page acked before the cancel is handed off")
+		requireQueueCounts(t, b, total-32, 0)
+	})
 }
 
 // An ack that the machine only partly applies hands off the settled prefix and

@@ -129,10 +129,18 @@ func (w *journalSegmentOutput) installCheckpoint(staged stagedJournalSegmentChec
 		return err
 	}
 	s.mu.Lock()
+	// The punch examined the extents the old checkpoint owned while its
+	// entries held them, and dropped their dirty marks. The ranges the new
+	// one no longer owns are dead bytes no release will mark.
+	for _, extent := range manifest.extents {
+		if len(s.checkpointOwners[extent.id]) != 0 {
+			s.markExtentDirtyLocked(extent.base)
+		}
+	}
 	s.checkpointOwners = staged.owners
 	s.manifest = manifest
 	s.mu.Unlock()
-	s.wakePunch() // extents the checkpoint covers or no longer owns may now hold dead bytes
+	s.wakePunch() // extents the checkpoint newly covers keep the marks their releases set
 	return nil
 }
 

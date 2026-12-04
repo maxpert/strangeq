@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"runtime"
 	"testing"
 
 	"github.com/maxpert/amqp-go/protocol"
@@ -17,14 +18,18 @@ func TestClusterPublishStagingDoesNotCopyLargeBody(t *testing.T) {
 	_, err := burst.prepare(1, message)
 	require.NoError(t, err)
 
-	stats := testing.Benchmark(func(b *testing.B) {
-		b.ReportAllocs()
-		for b.Loop() {
-			if _, err := burst.prepare(1, message); err != nil {
-				b.Fatal(err)
-			}
+	// Bytes allocated per prepare, counted like testing.AllocsPerRun counts
+	// allocations: a fixed number of runs, no clock.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	const runs = 100
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range runs {
+		if _, err := burst.prepare(1, message); err != nil {
+			t.Fatal(err)
 		}
-	})
-	require.Less(t, stats.AllocedBytesPerOp(), int64(len(message.Body)/4),
+	}
+	runtime.ReadMemStats(&after)
+	require.Less(t, (after.TotalAlloc-before.TotalAlloc)/runs, uint64(len(message.Body)/4),
 		"staging should allocate envelope metadata without allocating a full payload buffer")
 }

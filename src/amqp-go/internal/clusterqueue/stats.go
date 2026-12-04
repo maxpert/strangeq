@@ -4,7 +4,7 @@ import "sync/atomic"
 
 // QueueKindSlots bounds QueueStats' per-kind arrays. A command kind indexes
 // them directly, and slot 0 stays empty because no command has kind 0.
-const QueueKindSlots = 33
+const QueueKindSlots = 34
 
 // ReadCount is the bodies one kind of read appended to a frame and their bytes.
 type ReadCount struct{ Bodies, Bytes uint64 }

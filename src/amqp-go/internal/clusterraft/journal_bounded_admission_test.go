@@ -194,12 +194,7 @@ func journalEnd(group *Group) int64 {
 
 func TestBoundedCommandsStopAtCeiling(t *testing.T) {
 	t.Run("256MiB", func(t *testing.T) { testBoundedCommandsStopAtCeiling(t, 256*mib, 4<<20) })
-	t.Run("1GiB serving extents", func(t *testing.T) {
-		if testing.Short() {
-			t.Skip("fills 16 MiB of a 1 GiB journal")
-		}
-		testBoundedCommandsStopAtCeiling(t, 1<<30, journalServingExtentBytes)
-	})
+	t.Run("1GiB serving extents", func(t *testing.T) { testBoundedCommandsStopAtCeiling(t, 1<<30, journalServingExtentBytes) })
 }
 
 func testBoundedCommandsStopAtCeiling(t *testing.T, limit, extent int64) {

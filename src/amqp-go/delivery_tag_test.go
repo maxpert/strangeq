@@ -39,12 +39,40 @@ import (
 // global-msgID scheme violates once the global counter is advanced.
 // ============================================================================
 
-// ackDrain is the settle time allowed for the asynchronous ack processor
-// (conn.AckQueue / ackProcessor) to drain a just-sent ack before the client
-// closes the channel. Without it, channel teardown (UnregisterConsumer ->
-// requeue of still-unacked deliveries) races the pending ack. This isolates the
-// settlement behaviour under test from that unrelated close-ordering race.
-const ackDrain = 750 * time.Millisecond
+// deliveryTagRemaining drains what is left in queues after the test closed its
+// connection, and counts each body. It needs no settle time: in cluster mode
+// the reader keeps acks on the frame queue, in order with channel.close, and
+// channel.close commits the acks queued before it, then releases the channel's
+// consumers, requeueing their unacked deliveries, before close-ok
+// (ClusterBroker.unregisterConsumers). So once Close returns, every ack sent
+// before it is settled and every unacked delivery is back on its queue, and an
+// empty basic.get is the queue's final state.
+func deliveryTagRemaining(t *testing.T, uri string, queues ...string) map[string]int {
+	t.Helper()
+	conn, err := amqp.Dial(uri)
+	if err != nil {
+		t.Fatalf("dial2: %v", err)
+	}
+	defer conn.Close()
+	ch, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("channel2: %v", err)
+	}
+	remaining := map[string]int{}
+	for _, q := range queues {
+		for {
+			d, ok, err := ch.Get(q, true)
+			if err != nil {
+				t.Fatalf("get %s: %v", q, err)
+			}
+			if !ok {
+				break
+			}
+			remaining[string(d.Body)]++
+		}
+	}
+	return remaining
+}
 
 func deliveryTagServer(t *testing.T) (string, func()) {
 	t.Helper()
@@ -283,50 +311,10 @@ func TestDeliveryTag_InterleavedSingleAckExactSettle(t *testing.T) {
 		t.Fatalf("expected to ack %d bodies, acked %d", perQueue, len(acked))
 	}
 
-	// Let the async ack processor drain the settled tags before teardown, so the
-	// close-time requeue only sees genuinely un-acked deliveries.
-	time.Sleep(ackDrain)
 	_ = ch.Close()
 	_ = conn.Close()
-	time.Sleep(300 * time.Millisecond)
-
-	conn2, err := amqp.Dial(uri)
-	if err != nil {
-		t.Fatalf("dial2: %v", err)
-	}
-	defer conn2.Close()
-	ch2, err := conn2.Channel()
-	if err != nil {
-		t.Fatalf("channel2: %v", err)
-	}
-	if err := ch2.Qos(10000, 0, false); err != nil {
-		t.Fatalf("qos2: %v", err)
-	}
-	c2A, err := ch2.Consume(qA, "c2A", false, false, false, false, nil)
-	if err != nil {
-		t.Fatalf("consume2 A: %v", err)
-	}
-	c2B, err := ch2.Consume(qB, "c2B", false, false, false, false, nil)
-	if err != nil {
-		t.Fatalf("consume2 B: %v", err)
-	}
-
-	seen := map[string]int{}
-	deadline := time.After(3 * time.Second)
+	seen := deliveryTagRemaining(t, uri, qA, qB)
 	expected := perQueue
-loop:
-	for len(seen) < expected {
-		select {
-		case d := <-c2A:
-			seen[string(d.Body)]++
-			_ = d.Ack(false)
-		case d := <-c2B:
-			seen[string(d.Body)]++
-			_ = d.Ack(false)
-		case <-deadline:
-			break loop
-		}
-	}
 
 	for body := range acked {
 		if seen[body] > 0 {
@@ -425,50 +413,9 @@ func TestDeliveryTag_CumulativeMultiAckAcrossQueues(t *testing.T) {
 		t.Fatalf("cumulative ack: %v", err)
 	}
 
-	// Let the async ack processor drain the cumulative ack before teardown, so
-	// the close-time requeue only sees genuinely un-acked deliveries (see
-	// ackDrain doc). This isolates the settlement fix from the ack/close race.
-	time.Sleep(ackDrain)
 	_ = ch.Close()
 	_ = conn.Close()
-	time.Sleep(300 * time.Millisecond)
-
-	conn2, err := amqp.Dial(uri)
-	if err != nil {
-		t.Fatalf("dial2: %v", err)
-	}
-	defer conn2.Close()
-	ch2, err := conn2.Channel()
-	if err != nil {
-		t.Fatalf("channel2: %v", err)
-	}
-	if err := ch2.Qos(10000, 0, false); err != nil {
-		t.Fatalf("qos2: %v", err)
-	}
-	c2A, err := ch2.Consume(qA, "c2A", false, false, false, false, nil)
-	if err != nil {
-		t.Fatalf("consume2 A: %v", err)
-	}
-	c2B, err := ch2.Consume(qB, "c2B", false, false, false, false, nil)
-	if err != nil {
-		t.Fatalf("consume2 B: %v", err)
-	}
-
-	redelivered := map[string]int{}
-	deadline := time.After(2 * time.Second)
-	done := false
-	for !done {
-		select {
-		case d := <-c2A:
-			redelivered[string(d.Body)]++
-			_ = d.Ack(false)
-		case d := <-c2B:
-			redelivered[string(d.Body)]++
-			_ = d.Ack(false)
-		case <-deadline:
-			done = true
-		}
-	}
+	redelivered := deliveryTagRemaining(t, uri, qA, qB)
 
 	if len(redelivered) != 0 {
 		t.Errorf("cumulative multi-ack on tag %d (body %q, consumer %s) failed to settle %d message(s) that a spec-conformant channel would have settled; they were redelivered: %v",
@@ -533,46 +480,9 @@ func TestDeliveryTag_AckAllWithDeliveryTagZero(t *testing.T) {
 		t.Fatalf("ack-all: %v", err)
 	}
 
-	time.Sleep(ackDrain)
 	_ = ch.Close()
 	_ = conn.Close()
-	time.Sleep(300 * time.Millisecond)
-
-	conn2, err := amqp.Dial(uri)
-	if err != nil {
-		t.Fatalf("dial2: %v", err)
-	}
-	defer conn2.Close()
-	ch2, err := conn2.Channel()
-	if err != nil {
-		t.Fatalf("channel2: %v", err)
-	}
-	if err := ch2.Qos(10000, 0, false); err != nil {
-		t.Fatalf("qos2: %v", err)
-	}
-	c2A, err := ch2.Consume(qA, "c2A", false, false, false, false, nil)
-	if err != nil {
-		t.Fatalf("consume2 A: %v", err)
-	}
-	c2B, err := ch2.Consume(qB, "c2B", false, false, false, false, nil)
-	if err != nil {
-		t.Fatalf("consume2 B: %v", err)
-	}
-
-	redelivered := map[string]int{}
-	deadline := time.After(2 * time.Second)
-	for done := false; !done; {
-		select {
-		case d := <-c2A:
-			redelivered[string(d.Body)]++
-			_ = d.Ack(false)
-		case d := <-c2B:
-			redelivered[string(d.Body)]++
-			_ = d.Ack(false)
-		case <-deadline:
-			done = true
-		}
-	}
+	redelivered := deliveryTagRemaining(t, uri, qA, qB)
 
 	if len(redelivered) != 0 {
 		t.Errorf("ack-all (tag 0, multiple=true) failed to settle %d message(s); redelivered: %v", len(redelivered), redelivered)

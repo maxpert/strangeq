@@ -48,6 +48,7 @@ func OpenNodeJournalPairWithOptions(root string, create bool, peer uint64, optio
 		}
 		store, err := openSegmentedGroupNode(dir, create, options.RangeSync, extent, retained, budget, hooks)
 		if err == nil {
+			store.transferPackBytes = options.TransferPackBytes
 			store.writer.durability = durability
 			if reader, ok := store.reader.(*journalSegmentReader); ok && reader.store.processRoots != nil && !options.ProcessDurability {
 				if err = store.writer.requireFullDurability(); err != nil {

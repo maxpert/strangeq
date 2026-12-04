@@ -171,7 +171,8 @@ type gatewayCluster struct {
 	nodes      []*Node
 	machinesMu sync.Mutex
 	machines   map[[2]uint64]*gatewayTestMachine // node, group
-	rounds     atomic.Int64
+	// rounds counts each node's gateway rounds.
+	rounds [3]atomic.Int64
 	// swept counts node 1's rounds whose tick swept.
 	swept atomic.Int64
 }
@@ -182,8 +183,9 @@ func (c *gatewayCluster) machine(node, group uint64) *gatewayTestMachine {
 	return c.machines[[2]uint64{node, group}]
 }
 
-func (c *gatewayCluster) downs(node, group uint64, gateway string) int {
-	m := c.machine(node, group)
+// downs is the GatewayDowns for gateway that node 1's machine of group applied.
+func (c *gatewayCluster) downs(group uint64, gateway string) int {
+	m := c.machine(1, group)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.downs[gateway]
@@ -228,7 +230,7 @@ func startGatewayCluster(t *testing.T, shards uint64) *gatewayCluster {
 		n, err := Open(configs[i])
 		require.NoError(t, err)
 		n.observeGatewayRound = func(swept bool) {
-			c.rounds.Add(1)
+			c.rounds[i].Add(1)
 			if swept && i == 0 {
 				c.swept.Add(1)
 				// sweepOnce: the rescan it asked for has run; none follows.
@@ -239,9 +241,27 @@ func startGatewayCluster(t *testing.T, shards uint64) *gatewayCluster {
 		t.Cleanup(func() { _ = n.Close() })
 	}
 	for _, n := range c.nodes {
-		require.Eventually(t, func() bool { return n.Ready() == nil }, 8*time.Second, 20*time.Millisecond)
+		require.Eventually(t, func() bool { return n.Ready() == nil }, 10*time.Second, 20*time.Millisecond)
 	}
 	return c
+}
+
+// awaitRounds waits until each of nodes (indexes) has run n more gateway
+// rounds than it had when called.
+func (c *gatewayCluster) awaitRounds(t *testing.T, n int64, nodes ...int) {
+	t.Helper()
+	start := make([]int64, len(nodes))
+	for j, i := range nodes {
+		start[j] = c.rounds[i].Load()
+	}
+	require.Eventually(t, func() bool {
+		for j, i := range nodes {
+			if c.rounds[i].Load()-start[j] < n {
+				return false
+			}
+		}
+		return true
+	}, 10*time.Second, time.Millisecond, "the gateway loops stopped running rounds")
 }
 
 // sweepNow is the sweep interval that makes node 1's next tick rescan.
@@ -288,15 +308,15 @@ func TestLeaderProposesGatewayDown(t *testing.T) {
 		submitGatewayOpen(t, nodes[0], q, fmt.Sprintf("open:2:%d", boot2))
 	}
 	// Every node has verified node 3's boot by now: a few rounds.
-	start := c.rounds.Load()
-	require.Eventually(t, func() bool { return c.rounds.Load()-start >= 3*3 }, 5*time.Second, 10*time.Millisecond)
+	c.awaitRounds(t, 3, 0, 1, 2)
 
 	require.NoError(t, nodes[2].Close())
 	down := fmt.Sprintf("3:%d", boot3)
 	require.Eventually(t, func() bool {
-		return c.downs(1, 1, down) > 0 && c.downs(1, 2, down) > 0
-	}, 8*time.Second, 10*time.Millisecond)
-	time.Sleep(4 * gatewayTick)
+		return c.downs(1, down) > 0 && c.downs(2, down) > 0
+	}, 10*time.Second, 10*time.Millisecond)
+	// Four more rounds on each live node, each a chance to propose again.
+	c.awaitRounds(t, 4, 0, 1)
 	for group := uint64(1); group <= shards; group++ {
 		for _, node := range []uint64{1, 2} {
 			m := c.machine(node, group)
@@ -333,35 +353,44 @@ func ledByNode1(t *testing.T, c *gatewayCluster, shards uint64) []uint64 {
 			}
 		}
 		return true
-	}, 8*time.Second, 10*time.Millisecond, "every group led by its preferred leader")
+	}, 10*time.Second, 10*time.Millisecond, "every group led by its preferred leader")
 	require.NotEmpty(t, led, "node 1 is the preferred leader of a group")
 	return led
 }
 
 // A verdict sweeps at once: node 3's close reaches GatewayDown on the groups
-// node 1 leads before any of node 1's ticks sweeps.
+// node 1 leads before any of node 1's ticks sweeps. Node 3 is drained first,
+// so it leads no group when it closes: a group whose leader closed would move
+// to node 1 at an election, and a gained group is a tick's own reason to
+// sweep.
 func TestGatewaySweepIsEventDriven(t *testing.T) {
 	const shards = 8
 	c := startGatewayCluster(t, shards)
 	_, boot3 := c.nodes[2].Gateway()
 	queues := queuesByGroup(shards)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	_, err := c.nodes[0].catalogWriteChecked(ctx, catalogCommand{DrainNode: 3})
+	cancel()
+	require.NoError(t, err)
+	// Every data group is led by its preferred leader, which a drained
+	// node never is.
 	led := ledByNode1(t, c, shards)
 	for _, group := range led {
 		submitGatewayOpen(t, c.nodes[0], queues[group], fmt.Sprintf("open:3:%d", boot3))
 	}
-	// Node 1 has verified node 3's boot, and swept the opens.
-	time.Sleep(gatewaySweepInterval + 4*gatewayTick)
-	swept := c.swept.Load()
+	// Node 1 has verified node 3's boot, and swept the opens; no rescan
+	// follows.
+	swept := c.sweepOnce(t)
 	require.NoError(t, c.nodes[2].Close())
 	down := fmt.Sprintf("3:%d", boot3)
 	require.Eventually(t, func() bool {
 		for _, group := range led {
-			if c.downs(1, group, down) == 0 {
+			if c.downs(group, down) == 0 {
 				return false
 			}
 		}
 		return true
-	}, 8*time.Second, time.Millisecond)
+	}, 10*time.Second, time.Millisecond)
 	require.Equal(t, swept, c.swept.Load(), "released with no sweeping tick")
 }
 
@@ -380,7 +409,7 @@ func TestGatewayDownFanOutIsNotTickBound(t *testing.T) {
 	canary := fmt.Sprintf("3:%d", boot3-1000)
 	submitGatewayOpen(t, c.nodes[0], queues[led[0]], "open:"+canary)
 	c.sweepOnce(t)
-	require.Eventually(t, func() bool { return c.downs(1, led[0], canary) > 0 }, 10*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return c.downs(led[0], canary) > 0 }, 10*time.Second, time.Millisecond)
 	// Twice the cap of node 3's earlier lives (E1: older than its verified
 	// boot) on groups node 1 leads.
 	var dead []string
@@ -396,7 +425,7 @@ func TestGatewayDownFanOutIsNotTickBound(t *testing.T) {
 			var group uint64
 			var gateway string
 			_, _ = fmt.Sscanf(d, "%d/%s", &group, &gateway)
-			if c.downs(1, group, gateway) > 0 {
+			if c.downs(group, gateway) > 0 {
 				count++
 			}
 		}
@@ -431,16 +460,16 @@ func TestProposerStopsWhenVerdictIsWithdrawn(t *testing.T) {
 	select {
 	case result := <-done:
 		require.Equal(t, proposalDone{gatewayProposal: p, more: true}, result)
-	case <-time.After(5 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("the proposal did not complete")
 	}
-	require.Equal(t, 1, c.downs(1, group, fmt.Sprintf("2:%d", boot2)), "one GatewayDown per proposal")
+	require.Equal(t, 1, c.downs(group, fmt.Sprintf("2:%d", boot2)), "one GatewayDown per proposal")
 }
 
 func submitGatewayOpen(t *testing.T, n *Node, q, open string) {
 	t.Helper()
 	require.Eventually(t, func() bool {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_, err := n.Submit(ctx, q, []byte(open))
 		return err == nil

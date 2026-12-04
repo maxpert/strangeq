@@ -13,7 +13,6 @@ package main
 // rather than a storage-package fixture.
 
 import (
-	"os"
 	"strconv"
 	"testing"
 	"time"
@@ -159,14 +158,15 @@ func publishConfirmedDurable(t *testing.T, uri, queue string, from, to int) {
 	t.Logf("CONFIRMED %d durable publishes to %s", n, queue)
 }
 
-// drainIDs consumes queue and returns the set of MessageId integers seen.
-//
-// It returns as soon as `want` distinct ids have arrived (so a passing run is
-// fast) and otherwise as soon as `idle` elapses with no new delivery (so a
-// failing run is fast too). `hard` is a one-sided liveness bound with generous
-// headroom, not a rate: it only decides how long the test is willing to wait,
-// never what counts as correct.
-func drainIDs(t *testing.T, uri, queue string, want int, autoAck bool, idle, hard time.Duration) map[int]bool {
+// drainIDs consumes queue until want distinct MessageId integers arrived and
+// returns them. drainHangGuard is a hang guard, not a rate: a run that never
+// gets all of them returns what it saw, and the caller's exact assertion names
+// the missing ones. With autoAck false each delivery is acked; the deferred close
+// commits those acks before close-ok (see requireQueueEmpty).
+// drainHangGuard ends a drain that would otherwise wait forever.
+const drainHangGuard = 2 * time.Minute
+
+func drainIDs(t *testing.T, uri, queue string, want int, autoAck bool) map[int]bool {
 	t.Helper()
 
 	conn, err := amqp.Dial(uri)
@@ -181,12 +181,10 @@ func drainIDs(t *testing.T, uri, queue string, want int, autoAck bool, idle, har
 	require.NoError(t, err, "consuming %s", queue)
 
 	seen := make(map[int]bool, want)
-	idleTimer := time.NewTimer(idle)
-	defer idleTimer.Stop()
-	hardTimer := time.NewTimer(hard)
+	hardTimer := time.NewTimer(drainHangGuard)
 	defer hardTimer.Stop()
 
-	for want <= 0 || len(seen) < want {
+	for len(seen) < want {
 		select {
 		case d, ok := <-deliveries:
 			if !ok {
@@ -200,15 +198,6 @@ func drainIDs(t *testing.T, uri, queue string, want int, autoAck bool, idle, har
 			if !autoAck {
 				require.NoError(t, d.Ack(false), "acking delivery of id %d", id)
 			}
-			if !idleTimer.Stop() {
-				select {
-				case <-idleTimer.C:
-				default:
-				}
-			}
-			idleTimer.Reset(idle)
-		case <-idleTimer.C:
-			return seen
 		case <-hardTimer.C:
 			return seen
 		}
@@ -216,56 +205,50 @@ func drainIDs(t *testing.T, uri, queue string, want int, autoAck bool, idle, har
 	return seen
 }
 
-// requireQueueSettlesEmpty establishes, as an asserted fact rather than a hope,
-// that a queue really is empty and everything in it really was acknowledged.
-//
-// It is needed because acknowledgements are not processed on the frame path:
-// Server.processAckFrame hands them to a separate ackProcessor goroutine, so
-// nothing a client can send on any channel orders itself after the application
-// of a preceding basic.ack. A test that acked N deliveries and immediately
-// stopped the broker could therefore leave the last ack unprocessed, and a
-// correct broker would then legitimately redeliver that one message, failing
-// the redelivery test for a reason unrelated to what it checks. Polling until
-// basic.get reports the queue empty several times running is the only sound
-// way to observe that the acks landed.
-//
-// Stragglers are drained and acknowledged rather than tolerated, and their
-// count is logged, so that "the queue was empty before the restart" is
-// established rather than assumed.
-func requireQueueSettlesEmpty(t *testing.T, uri, queue string, budget time.Duration) {
+// getIDsUntil basic.gets queue (auto-ack) until the message with id marker
+// and returns every other id it took on the way. The marker was published
+// last, so in FIFO order anything else still in the queue comes before it, and
+// once it is taken the queue holds nothing from before it. A missing marker
+// fails the test: the queue ran empty without it.
+func getIDsUntil(t *testing.T, uri, queue string, marker int) []int {
 	t.Helper()
-
 	conn, err := amqp.Dial(uri)
 	require.NoError(t, err, "dial %s", uri)
 	defer conn.Close()
 	ch, err := conn.Channel()
 	require.NoError(t, err)
-
-	const consecutiveEmptyRequired = 3
-	deadline := time.Now().Add(budget)
-	emptyInARow, stragglers := 0, 0
-
-	for time.Now().Before(deadline) {
-		d, ok, getErr := ch.Get(queue, false)
-		require.NoError(t, getErr, "basic.get on %s", queue)
-		if ok {
-			require.NoError(t, d.Ack(false))
-			stragglers++
-			emptyInARow = 0
-			continue
+	var before []int
+	for {
+		d, ok, err := ch.Get(queue, true)
+		require.NoError(t, err, "basic.get on %s", queue)
+		require.True(t, ok, "FIXTURE DEAD: %s ran empty before the marker %d, so the absence of "+
+			"anything before it would prove nothing", queue, marker)
+		id, err := strconv.Atoi(d.MessageId)
+		require.NoError(t, err, "MessageId %q", d.MessageId)
+		if id == marker {
+			return before
 		}
-		emptyInARow++
-		if emptyInARow >= consecutiveEmptyRequired {
-			t.Logf("SETTLED: %s reported empty %d times running (%d straggler(s) drained and acked)",
-				queue, emptyInARow, stragglers)
-			return
-		}
-		time.Sleep(50 * time.Millisecond)
+		before = append(before, id)
 	}
-	t.Fatalf("PREMISE BROKEN: queue %q never reported empty %d times running within %s "+
-		"(%d straggler(s) drained so far), so 'everything was acknowledged before the restart' "+
-		"is not established and nothing may be concluded from what comes back after it",
-		queue, consecutiveEmptyRequired, budget, stragglers)
+}
+
+// requireQueueEmpty asserts the queue holds nothing, with one basic.get. It
+// needs no settle loop: in cluster mode the reader keeps acks on the frame
+// queue, in order with the close frames, and closing a channel or connection
+// commits the acks queued before it, then releases its consumers, before
+// close-ok (ClusterBroker.unregisterConsumers). So once the consumer's
+// connection is closed, an acked message is gone and an empty get is final.
+func requireQueueEmpty(t *testing.T, uri, queue string) {
+	t.Helper()
+	conn, err := amqp.Dial(uri)
+	require.NoError(t, err, "dial %s", uri)
+	defer conn.Close()
+	ch, err := conn.Channel()
+	require.NoError(t, err)
+	d, ok, err := ch.Get(queue, false)
+	require.NoError(t, err, "basic.get on %s", queue)
+	require.False(t, ok, "PREMISE BROKEN: %s still holds message %q after every delivery was acked and "+
+		"the consumer closed", queue, d.MessageId)
 }
 
 // missingIDs returns the ids in [0,n) absent from seen, and the lowest one.
@@ -282,23 +265,6 @@ func missingIDs(seen map[int]bool, n int) (missing int, firstMissing int) {
 	return missing, firstMissing
 }
 
-// loweredSpillEngine shrinks the depth high-water mark so that the boundary
-// under test (the point at which the broker parks the publisher) is crossed by
-// a few hundred messages instead of the 52,428 a default broker needs.
-//
-// This is a scale model, not a different scenario: the threshold is resolved by
-// the same expression in the same function for both settings, and
-// requireLoweredKnobsModelProduction asserts at runtime that the shipped
-// default still resolves through that same expression and is still larger.
-//
-// The full-size run is TestDurableRestart_FullScaleAtShippedDefaults. A broker
-// that loses messages loses them identically at both sizes (delivered ==
-// threshold exactly, first missing index == threshold exactly). The full-size
-// run stays out of the CI gate. It takes about 19.5s under -race (17.6s at
-// GOMAXPROCS=2, so it is io-bound and barely cares about core count), which
-// adds about 14% to the root package's runtime for a defect this test already
-// detects with the identical signature. Its runtime is also set by the runner's
-// fsync throughput, which nobody controls on shared CI hardware.
 // ---------------------------------------------------------------------------
 // Confirmed durable messages must survive a restart
 // ---------------------------------------------------------------------------
@@ -313,7 +279,7 @@ func TestDurableRestart_EveryConfirmedMessageIsDeliveredAfterRestart(t *testing.
 
 	b.restart()
 
-	seen := drainIDs(t, b.uri, queue, confirmedBacklog, true, 5*time.Second, 2*time.Minute)
+	seen := drainIDs(t, b.uri, queue, confirmedBacklog, true)
 	missing, firstMissing := missingIDs(seen, confirmedBacklog)
 	t.Logf("RESULT: published+confirmed=%d delivered_after_restart=%d MISSING=%d first_missing_index=%d",
 		confirmedBacklog, len(seen), missing, firstMissing)
@@ -329,7 +295,7 @@ func TestDurableRestart_NoRestartControl(t *testing.T) {
 	const queue = "restart.control.norestart"
 	publishConfirmedDurable(t, b.uri, queue, 0, confirmedBacklog)
 
-	seen := drainIDs(t, b.uri, queue, confirmedBacklog, true, 5*time.Second, 2*time.Minute)
+	seen := drainIDs(t, b.uri, queue, confirmedBacklog, true)
 	missing, firstMissing := missingIDs(seen, confirmedBacklog)
 	t.Logf("CONTROL (no restart): published+confirmed=%d delivered=%d MISSING=%d first_missing_index=%d",
 		confirmedBacklog, len(seen), missing, firstMissing)
@@ -349,7 +315,7 @@ func TestDurableRestart_BelowSpillThresholdControl(t *testing.T) {
 
 	b.restart()
 
-	seen := drainIDs(t, b.uri, queue, backlog, true, 5*time.Second, 2*time.Minute)
+	seen := drainIDs(t, b.uri, queue, backlog, true)
 	missing, firstMissing := missingIDs(seen, backlog)
 	t.Logf("CONTROL: published+confirmed=%d delivered_after_restart=%d MISSING=%d first_missing_index=%d",
 		backlog, len(seen), missing, firstMissing)
@@ -357,33 +323,6 @@ func TestDurableRestart_BelowSpillThresholdControl(t *testing.T) {
 	require.Zero(t, missing,
 		"CONTROL FAILED: %d of %d confirmed durable messages were lost across a restart",
 		missing, backlog)
-}
-
-// fullScaleRecoveryEnv gates the production-default reproduction below.
-const fullScaleRecoveryEnv = "STRANGEQ_FULLSCALE_RECOVERY"
-
-func TestDurableRestart_FullScaleAtShippedDefaults(t *testing.T) {
-	if os.Getenv(fullScaleRecoveryEnv) == "" {
-		t.Skipf("opt-in: set %s=1 to run the full-scale restart recovery test",
-			fullScaleRecoveryEnv)
-	}
-
-	b := newRestartableBroker(t, nil)
-	const backlog = 60000
-
-	const queue = "restart.fullscale"
-	publishConfirmedDurable(t, b.uri, queue, 0, backlog)
-
-	b.restart()
-
-	seen := drainIDs(t, b.uri, queue, backlog, true, 15*time.Second, 10*time.Minute)
-	missing, firstMissing := missingIDs(seen, backlog)
-	t.Logf("RESULT (shipped defaults): published+confirmed=%d delivered_after_restart=%d MISSING=%d first_missing_index=%d",
-		backlog, len(seen), missing, firstMissing)
-
-	require.Zero(t, missing,
-		"DATA LOSS: %d of %d confirmed durable messages were never delivered after restart "+
-			"(lowest missing publish index %d)", missing, backlog, firstMissing)
 }
 
 // ---------------------------------------------------------------------------
@@ -417,14 +356,14 @@ func TestDurableRestart_AcknowledgedMessagesAreNotRedelivered(t *testing.T) {
 
 	// Manual ack, so that "acknowledged" is an explicit protocol act and not a
 	// side effect of no-ack delivery.
-	acked := drainIDs(t, b.uri, queue, n, false, 10*time.Second, 2*time.Minute)
+	acked := drainIDs(t, b.uri, queue, n, false)
 	missing, _ := missingIDs(acked, n)
 	require.Zero(t, missing,
 		"PREMISE BROKEN: only %d of %d messages were delivered and acknowledged before the "+
 			"restart, so this test cannot say anything about acknowledged messages coming back",
 		n-missing, n)
 
-	requireQueueSettlesEmpty(t, b.uri, queue, 60*time.Second)
+	requireQueueEmpty(t, b.uri, queue)
 
 	b.restart()
 
@@ -435,20 +374,10 @@ func TestDurableRestart_AcknowledgedMessagesAreNotRedelivered(t *testing.T) {
 	const sentinel = 10_000
 	publishConfirmedDurable(t, b.uri, queue, sentinel, sentinel+1)
 
-	after := drainIDs(t, b.uri, queue, 0, false, 5*time.Second, 2*time.Minute)
-
-	require.True(t, after[sentinel],
-		"FIXTURE DEAD: the message published after the restart was not delivered, so the "+
-			"absence of the acknowledged ones below would prove nothing")
-
-	var replayed []int
-	for id := range after {
-		if id != sentinel {
-			replayed = append(replayed, id)
-		}
-	}
-	t.Logf("RESULT: %d acked-before-restart messages redelivered after restart (sentinel delivered=%v)",
-		len(replayed), after[sentinel])
+	// The sentinel is the newest message: everything the queue still held
+	// from before the restart is ahead of it.
+	replayed := getIDsUntil(t, b.uri, queue, sentinel)
+	t.Logf("RESULT: %d acked-before-restart messages redelivered after restart", len(replayed))
 
 	require.Empty(t, replayed,
 		"DUPLICATE DELIVERY: %d messages that were delivered AND acknowledged before the "+

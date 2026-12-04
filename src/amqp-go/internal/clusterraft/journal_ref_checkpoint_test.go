@@ -630,9 +630,6 @@ func TestCheckpointHoldSkipsRoutineAndForced(t *testing.T) {
 }
 
 func TestCheckpointHoldExpires(t *testing.T) {
-	saved := checkpointHoldTTL
-	checkpointHoldTTL = 30 * time.Millisecond
-	t.Cleanup(func() { checkpointHoldTTL = saved })
 	node := openPinNode(t, t.TempDir(), true, journalSegmentHooks{})
 	t.Cleanup(func() { _ = node.close() })
 	config := refGroupConfig(node, 27, newRefTestMachine())
@@ -640,7 +637,9 @@ func TestCheckpointHoldExpires(t *testing.T) {
 	hold := group.newCheckpointHold(1)
 	require.True(t, hold.refresh())
 	require.True(t, group.checkpointsHeld())
-	time.Sleep(60 * time.Millisecond)
+	group.holdMu.Lock()
+	hold.deadline = time.Now() // the TTL ran out without a refresh
+	group.holdMu.Unlock()
 	require.False(t, hold.refresh(), "an expired hold cannot be revived")
 	require.False(t, group.checkpointsHeld())
 }
@@ -983,7 +982,7 @@ func TestRoutineCheckpointDiscardedBranches(t *testing.T) {
 			proposeRef(t, group, refTestBody(600, 'c'))
 		}
 		require.Eventually(t, func() bool { index, _ := snapshotLocked(group); return index > before }, 10*time.Second, time.Millisecond)
-		waitRoutineIdle(t, group)
+		quiesceRoutineCheckpoints(t, group)
 		requireCheckpointClean(t, node, group, machine, nil)
 		machine.bodiesReadable(t, node)
 	})
@@ -1006,20 +1005,28 @@ func TestRoutineCheckpointDiscardedBranches(t *testing.T) {
 		machine.mu.Unlock()
 		// AddLearner on the checkpoint goroutine is an exclusive waiter: it
 		// reserves the writer's next admission, so a proposal racing it is
-		// refused with ErrBusy before entering the log, and is retried.
+		// refused with ErrBusy before entering the log. It is retried once
+		// BusyDone says the exclusive change was let in.
 		for range 6 {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			for {
 				_, err := group.Propose(ctx, refTestBody(600, 'b'))
-				if !errors.Is(err, ErrBusy) || ctx.Err() != nil {
+				if !errors.Is(err, ErrBusy) {
 					require.NoError(t, err)
 					break
+				}
+				if busy := group.BusyDone(); busy != nil {
+					select {
+					case <-busy:
+					case <-ctx.Done():
+						t.Fatal("the exclusive change never let proposals in")
+					}
 				}
 			}
 			cancel()
 		}
 		<-fired
-		waitRoutineIdle(t, group)
+		quiesceRoutineCheckpoints(t, group)
 		index, configIndex := snapshotLocked(group)
 		require.Greater(t, index, before)
 		require.GreaterOrEqual(t, index, configIndex)

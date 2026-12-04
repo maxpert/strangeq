@@ -183,7 +183,7 @@ func TestHeaders_BindingSurvivesRestart(t *testing.T) {
 	// publishes become visible on the group-commit fsync completion, so a
 	// synchronous basic.get must poll (same discipline as getOne in the
 	// conformance harness; this test's immediate get raced the fsync).
-	msg, ok := getWithin(ch2, "hq", 3*time.Second)
+	msg, ok := getWithin(ch2, "hq", 10*time.Second)
 	require.True(t, ok, "the binding survived the restart and routes (CBOR-width parity)")
 	assert.Equal(t, "after", string(msg.Body))
 
@@ -201,7 +201,7 @@ func TestHeaders_BindingSurvivesRestart(t *testing.T) {
 		DeliveryMode: 2,
 		Body:         []byte("marker"),
 	}))
-	sentinel, ok := getWithin(ch2, "hq", 3*time.Second)
+	sentinel, ok := getWithin(ch2, "hq", 10*time.Second)
 	require.True(t, ok, "matching sentinel must be delivered")
 	assert.Equal(t, "marker", string(sentinel.Body),
 		"if 'never' had routed it would precede 'marker' in FIFO order")

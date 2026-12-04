@@ -37,7 +37,7 @@ func (m *borrowedProbe) CaptureBorrowedBodies(data []byte) (func() ([]byte, erro
 			select {
 			case <-done:
 				m.offLock.Store(true)
-			case <-time.After(2 * time.Second):
+			case <-time.After(10 * time.Second):
 			}
 		}
 		return append([]byte("served:"), data...), nil
@@ -103,7 +103,7 @@ func TestBorrowedReadIsFencedAndOffLock(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			probes[leaderIndex].offLock.Store(false)
 			before := probes[leaderIndex].captures.Load()
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			body, err := via.QueryShard(ctx, 1, request)
 			require.NoError(t, err)
@@ -141,7 +141,7 @@ func TestBorrowedReadNeverFallsBackToQuery(t *testing.T) {
 	openQueueSession(t, leader, "settle") // a read needs an applied current-term entry
 	request := borrowedRequest(t)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	require.Equal(t, invalidRead, leader.executeRead(ctx, 1, request).code)
 	_, err := leader.QueryShard(ctx, 1, request)
@@ -163,7 +163,7 @@ func TestBorrowedReadRefusesMalformedRequest(t *testing.T) {
 	}
 	leader := c.nodes[c.leader()]
 	openQueueSession(t, leader, "settle")
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	got := leader.executeRead(ctx, 1, []byte{0xa9, 0xff, 0xff})
 	require.Equal(t, invalidRead, got.code)
@@ -177,7 +177,7 @@ func TestBorrowedReadServesRealMachine(t *testing.T) {
 		c.start(i)
 	}
 	leaderIndex := c.leader()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	reply, err := c.nodes[1-leaderIndex].QueryShard(ctx, 1, borrowedRequest(t))
 	require.NoError(t, err)

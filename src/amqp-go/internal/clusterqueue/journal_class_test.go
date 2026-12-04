@@ -306,7 +306,7 @@ var journalClassRows = map[QueueCommandKind]clusterproposal.Class{
 	io8UpgradeKind: clusterproposal.AddsBody, MoveDeadLetterRefs: clusterproposal.Bounded,
 	PublishBorrowedDeadLetters: clusterproposal.Bounded, ClearBorrowReleases: clusterproposal.Free,
 	FencePublishes: clusterproposal.Bounded, DiscardTransientMessages: clusterproposal.Free,
-	StopConsuming: clusterproposal.Free, ReturnMessage: clusterproposal.Free,
+	StopConsuming: clusterproposal.Free, ReturnMessage: clusterproposal.Free, ExpireMessages: clusterproposal.Free,
 }
 
 // TestJournalClassTable checks the classifier against a row for every command

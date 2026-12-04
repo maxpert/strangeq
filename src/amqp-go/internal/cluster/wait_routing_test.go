@@ -72,7 +72,7 @@ func TestWaitQueueReadyRoutesToPeerAndPropagatesCancellation(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, peer.Start())
 			t.Cleanup(func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
 				require.NoError(t, peer.Close(ctx))
 			})
@@ -82,7 +82,7 @@ func TestWaitQueueReadyRoutesToPeerAndPropagatesCancellation(t *testing.T) {
 
 			ingress := Peer{ID: 1, Address: "127.0.0.1:1"}
 			owner := Peer{ID: 2, Address: peer.Addr().String()}
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			node := &Node{cfg: Config{Peer: ingress, Shards: 1}, nonce: "ingress", ctx: ctx,
 				client: client, routes: make(map[uint64]uint64)}

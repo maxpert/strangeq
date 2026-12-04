@@ -429,7 +429,7 @@ func TestMQTTWebSocketAndHTTPDataPlaneEndToEnd(t *testing.T) {
 
 	select {
 	case <-sseConnected:
-	case <-time.After(3 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for SSE : connected comment")
 	}
 
@@ -468,7 +468,7 @@ func TestMQTTWebSocketAndHTTPDataPlaneEndToEnd(t *testing.T) {
 		if ev.Topic != "sensors/tcp" || ev.Payload != "from-tcp" {
 			t.Fatalf("SSE received %+v, want sensors/tcp=from-tcp", ev)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for SSE event from TCP publish")
 	}
 
@@ -526,7 +526,7 @@ func TestMQTTWebSocketAndHTTPDataPlaneEndToEnd(t *testing.T) {
 		if ev.Topic != "sensors/http" || ev.Payload != "from-http" {
 			t.Fatalf("SSE received %+v, want sensors/http=from-http", ev)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for SSE event from HTTP publish")
 	}
 
@@ -623,19 +623,22 @@ func TestMQTTWebSocketAndHTTPDataPlaneEndToEnd(t *testing.T) {
 		t.Fatalf("expected both ws-sensor-1 and tcp-sensor-1 in /api/strangeq/mqtt/clients, got: %s", string(clientsBody))
 	}
 
-	// 9. Call mqttHTTPSrv.Shutdown(ctx) while the SSE stream is open and assert it returns promptly.
-	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancelShutdown()
-	startShutdown := time.Now()
-	if err := mqttHTTPSrv.Shutdown(shutdownCtx); err != nil {
-		t.Fatalf("mqttHTTPSrv.Shutdown with open SSE stream failed: %v", err)
-	}
-	if elapsed := time.Since(startShutdown); elapsed > 2*time.Second {
-		t.Fatalf("mqttHTTPSrv.Shutdown took %v, expected prompt exit", elapsed)
+	// 9. Shut mqttHTTPSrv down while the SSE stream is open. The shutdown has
+	// no deadline: it returns only if it ends the stream, which never ends on
+	// its own.
+	shutdown := make(chan error, 1)
+	go func() { shutdown <- mqttHTTPSrv.Shutdown(context.Background()) }()
+	select {
+	case err := <-shutdown:
+		if err != nil {
+			t.Fatalf("mqttHTTPSrv.Shutdown with open SSE stream failed: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("mqttHTTPSrv.Shutdown waited on the open SSE stream")
 	}
 	select {
 	case <-sseDone:
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("SSE reader did not terminate after mqttHTTPSrv.Shutdown")
 	}
 }

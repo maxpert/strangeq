@@ -11,7 +11,9 @@ import (
 // The punch worker deallocates dead ranges of sealed extents off the writer
 // goroutine. It only touches bytes the planner found dead and fenced in
 // s.punching, and the quota is released only after the punched file is synced.
-const punchUsedDivisor = 4 // the worker runs once used reaches limit/4
+// The worker runs once used reaches limit/4, or the alarm clear line where a
+// small quota puts it lower: usage between the two keeps the alarm raised.
+const punchUsedDivisor = 4
 
 var (
 	punchPassInterval = 250 * time.Millisecond
@@ -100,9 +102,9 @@ func (s *journalSegmentStorage) punchPass() {
 	}
 	q := s.quota
 	q.mu.Lock()
-	used, limit := q.used, q.limit
+	used, limit, streams := q.used, q.limit, q.streams
 	q.mu.Unlock()
-	if used < limit/punchUsedDivisor {
+	if _, clearLine := journalAlarmThresholds(limit, streams); used < min(limit/punchUsedDivisor, clearLine) {
 		return
 	}
 	force := q.maintenanceDue(time.Now()) // under pressure even a small free is worth a sync

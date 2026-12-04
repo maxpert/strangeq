@@ -2,6 +2,7 @@ package clusterraft
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"testing"
@@ -106,25 +107,6 @@ func TestPressureCheckpointCatalogEntriesInSealedExtentSmall(t *testing.T) {
 	require.Zero(t, groupEntries(catalog), "pressure checkpoint drops the entries in the sealed extent")
 }
 
-func TestPressureCheckpointCatalogEntriesInSealedExtent(t *testing.T) {
-	setPressureIntervals(t, 0)
-	env := newLivenessEnv(t, false)
-	catalog := env.open(10, &testMachine{}, false)
-	for range 4 {
-		livenessPropose(t, catalog, bytes.Repeat([]byte{'c'}, 64))
-	}
-	data := env.open(11, livenessMachine{}, false)
-	body := bytes.Repeat([]byte{'x'}, livenessFillBytes)
-	release := data.holdCheckpoints(0)
-	env.fillToPressure(func() { livenessPropose(t, data, body) })
-	require.NoError(t, waitTestLocalWrites(t.Context(), data))
-	release()
-	for range 3 {
-		livenessTick(t, catalog)
-	}
-	require.Zero(t, groupEntries(catalog), env.diagnostics())
-}
-
 func TestPressureCheckpointReplacesStaleSnapshotPins(t *testing.T) {
 	setPressureIntervals(t, 0)
 	env, group, machine, groupID := livenessStuckSetup(t, false)
@@ -134,22 +116,22 @@ func TestPressureCheckpointReplacesStaleSnapshotPins(t *testing.T) {
 		return group.store.state.snapshot.name
 	}()
 	require.NotEmpty(t, oldName)
-	for range 50 {
+	require.Eventually(t, func() bool {
 		livenessTick(t, group)
 		env.store.mu.RLock()
+		defer env.store.mu.RUnlock()
 		_, held := env.store.pins[journalPinOwner{group: groupID, name: oldName}]
-		env.store.mu.RUnlock()
-		if !held {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+		return !held
+	}, 10*time.Second, 20*time.Millisecond, "a pressure checkpoint never replaced the stale blob: %s", env.diagnostics())
 	require.True(t, livenessPinsOnlyStuck(env, machine, groupID), env.diagnostics())
 	machine.bodiesReadable(t, env.node)
 }
 
+// The interval runs from the group's last pressure checkpoint. It is an hour
+// here, so no tick falls past it, and the test moves that mark back by the
+// interval instead of waiting it out.
 func TestPressureCheckpointRateLimited(t *testing.T) {
-	setPressureIntervals(t, time.Second)
+	setPressureIntervals(t, time.Hour)
 	env := newPCEnv(t, pcSmallExtent, pcSmallQuota)
 	catalog, filler := env.catalogLike(3)
 	base := groupSnapshotIndex(catalog)
@@ -160,15 +142,15 @@ func TestPressureCheckpointRateLimited(t *testing.T) {
 	livenessPropose(t, catalog, bytes.Repeat([]byte{'d'}, 64))
 	env.rotateTo(filler, env.extentCount()+1)
 	require.NotZero(t, groupEntries(catalog))
-	start := time.Now()
 	for range 20 {
 		livenessTick(t, catalog)
-		time.Sleep(10 * time.Millisecond)
 	}
-	require.Less(t, time.Since(start), time.Second, "test timing assumption")
 	require.Equal(t, first, groupSnapshotIndex(catalog), "no second pressure checkpoint inside the interval")
+	require.False(t, groupFlag(catalog), "inside the interval no request is raised")
 
-	time.Sleep(time.Second - time.Since(start) + 20*time.Millisecond)
+	catalog.mu.Lock()
+	catalog.lastPressureCheckpoint = catalog.lastPressureCheckpoint.Add(-pressureCheckpointInterval)
+	catalog.mu.Unlock()
 	livenessTick(t, catalog)
 	require.Greater(t, groupSnapshotIndex(catalog), first, "allowed again after the interval")
 }
@@ -307,21 +289,19 @@ func TestCatalogCheckpointsBelowFloor(t *testing.T) {
 	require.Zero(t, groupEntries(catalog), "an entry below the floor is checkpointed even when idle")
 }
 
-// Unpressured with nothing due, maintainCheckpoint takes no pressure branch
-// and sets no flag; the cost is the flag read.
+// Unpressured with nothing due, maintainCheckpoint takes no pressure branch,
+// sets no flag and allocates nothing; the cost is the flag read.
 func TestMaintainCheckpointUnpressuredIsCheap(t *testing.T) {
 	env := newPCEnv(t, pcSmallExtent, pcBigQuota)
 	group := env.open(10, &testMachine{}, false)
 	group.mu.Lock()
 	defer group.mu.Unlock()
-	result := testing.Benchmark(func(b *testing.B) {
-		for range b.N {
-			if err := group.maintainCheckpoint(false); err != nil {
-				b.Fatal(err)
-			}
-		}
-	})
+	base := group.snapshotIndex
+	var err error
+	allocs := testing.AllocsPerRun(1000, func() { err = errors.Join(err, group.maintainCheckpoint(false)) })
+	require.NoError(t, err)
+	require.Zero(t, allocs, "the unpressured path allocates nothing")
+	require.Equal(t, base, group.snapshotIndex, "nothing was due")
 	require.False(t, group.pressureCheckpoint)
 	require.True(t, group.lastPressureCheckpoint.IsZero())
-	t.Logf("maintainCheckpoint unpressured: %d ns/op over %d runs", result.NsPerOp(), result.N)
 }

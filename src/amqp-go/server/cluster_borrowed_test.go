@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"hash/crc32"
+	"maps"
 	"math"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/maxpert/amqp-go/broker"
@@ -47,6 +49,28 @@ type borrowerFixture struct {
 	localCalls  int
 	// queried keeps every request that reached QueryShard.
 	queried [][]byte
+	// held, when set, holds each fenced read longer than any deadline its
+	// caller sets. A caller without one waits until release is closed.
+	held    bool
+	release chan struct{}
+	// notLeader fails every page read as a shard that lost the lead.
+	notLeader bool
+}
+
+func (f *borrowerFixture) ReadLocalWork(ctx context.Context, shard uint64, capture func(clusterraft.Machine) (func() ([]byte, error), int, error)) ([]byte, error) {
+	f.qmu.Lock()
+	notLeader := f.notLeader
+	f.qmu.Unlock()
+	if notLeader {
+		return nil, clusterraft.ErrNotLeader
+	}
+	return f.deadLetterWorkerFixture.ReadLocalWork(ctx, shard, capture)
+}
+
+func (f *borrowerFixture) setNotLeader(on bool) {
+	f.qmu.Lock()
+	defer f.qmu.Unlock()
+	f.notLeader = on
 }
 
 func (f *borrowerFixture) Submit(ctx context.Context, key string, data []byte) ([]byte, error) {
@@ -71,8 +95,19 @@ func (f *borrowerFixture) QueryShard(ctx context.Context, id uint64, data []byte
 	f.qmu.Lock()
 	f.calls++
 	f.queried = append(f.queried, bytes.Clone(data))
-	call, fail, mangle, onRead, stall := f.calls, f.fail, f.mangle, f.onRead, f.stall
+	call, fail, mangle, onRead, stall, held := f.calls, f.fail, f.mangle, f.onRead, f.stall, f.held
 	f.qmu.Unlock()
+	if held {
+		if _, bounded := ctx.Deadline(); bounded {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		select {
+		case <-f.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	if stall {
 		select {
 		case <-ctx.Done():
@@ -879,7 +914,7 @@ func TestBorrowedWorkerPageMarksBorrowedEntries(t *testing.T) {
 		{DeadLetterTransfer: clusterqueue.DeadLetterTransfer{ID: 9}, Body: r.orphan()},
 	}
 	payload := semaphore.NewWeighted(1 << 20)
-	borrowed, orphans, held := r.db.resolveDeadLetterSources(t.Context(), entries, payload)
+	borrowed, orphans, held := r.db.resolveDeadLetterSources(t.Context(), deadLetterLane{shard: 1}, entries, payload)
 	require.Equal(t, map[uint64]bool{5: true, 9: true}, borrowed)
 	require.Equal(t, []int{2}, orphans, "only the entry whose body the custodian lacks")
 	require.EqualValues(t, len(r.stored[0]), held)
@@ -890,7 +925,7 @@ func TestBorrowedWorkerPageMarksBorrowedEntries(t *testing.T) {
 	payload.Release(held)
 	require.True(t, payload.TryAcquire(1<<20))
 
-	borrowed, orphans, held = r.db.resolveDeadLetterSources(t.Context(), []clusterqueue.DeadLetterPageEntry{plain}, payload)
+	borrowed, orphans, held = r.db.resolveDeadLetterSources(t.Context(), deadLetterLane{shard: 1}, []clusterqueue.DeadLetterPageEntry{plain}, payload)
 	require.Nil(t, borrowed)
 	require.Empty(t, orphans)
 	require.Zero(t, held)
@@ -977,4 +1012,197 @@ func BenchmarkResolveBorrowedFastPath(b *testing.B) {
 // a lend the worker builds could be refused for good, or the reverse.
 func TestBorrowedMaxStoredIsClusterqueueMessageLimit(t *testing.T) {
 	require.Equal(t, clusterqueue.MaxPublishEnvelopeBytes+math.MaxUint16, clusterBorrowedMaxStored)
+}
+
+// A custodian read slower than any wait a round gives it still serves the
+// dead letters. Before, each round cut the read off at 750 ms and started over
+// on the next, so no borrowed body was ever resolved and nothing moved.
+func TestBorrowedWorkerAdoptsASlowCustodianRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newBorrowRig(t, 3, 1<<10, packRaw, true)
+		r.publish(r.envs...)
+		rejectBorrowed(t, r, 3)
+		// The rejecter's get session renews on a ticker until it is requeued.
+		defer r.db.RequeueGetDeliveries("rejecter")
+		release := r.holdReads()
+
+		cursor, progress := r.db.advanceClusterDeadLetter(t.Context(), r.df, 1, deadLetterCursor{})
+		require.False(t, progress, "the round stops waiting for the read")
+		require.True(t, r.df.pending())
+		read := r.laneRead(deadLetterLane{shard: 1})
+		require.NotNil(t, read, "the read outlived its round")
+		require.False(t, read.finished())
+		close(release)
+		synctest.Wait()
+		require.True(t, read.finished())
+		calls := r.df.readCalls()
+		cursor, progress = r.db.advanceClusterDeadLetter(t.Context(), r.df, 1, cursor)
+		require.True(t, progress, "the next round took the read's answer")
+		require.Equal(t, calls, r.df.readCalls(), "without reading again")
+		for range 12 {
+			cursor, _ = r.db.advanceClusterDeadLetter(t.Context(), r.df, 1, cursor)
+			if !r.df.pending() {
+				break
+			}
+		}
+		require.False(t, r.df.pending(), "every dead letter moved")
+		got := targetBodies(t, r.db, 4)
+		r.db.RequeueGetDeliveries("tail")
+		require.Len(t, got, 3, "all three arrived exactly once")
+	})
+}
+
+// Two lanes of a shard hold disjoint dead letters lent by one custodian, here
+// entries 5 and 6. Each lane reads its own entries, and only the lane that
+// started a read takes and retires it. Before, the custodian had one read in
+// flight for every lane: lane B joined lane A's read, retired it and adopted
+// nothing, so B's entry waited for a later round and A, when its own round had
+// stopped waiting, read the custodian a second time.
+func TestBorrowedLanesReadTheirOwnEntries(t *testing.T) {
+	laneA, laneB := deadLetterLane{shard: 1, lane: 0}, deadLetterLane{shard: 1, lane: 1}
+	t.Run("healthy custodian", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r := newBorrowRig(t, 2, 1<<10, packRaw, false)
+			release := r.holdReads()
+			a := r.laneRound(t, laneA, 5, 0)
+			synctest.Wait()
+			b := r.laneRound(t, laneB, 6, 1)
+			synctest.Wait()
+			require.Equal(t, 2, r.df.readCalls(), "both lanes read the custodian at once")
+			close(release)
+			require.True(t, <-a, "lane A resolved its entry")
+			require.True(t, <-b, "lane B resolved its entry")
+			require.Empty(t, r.reads(), "each read was retired by its own lane")
+		})
+	})
+	t.Run("slow custodian", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r := newBorrowRig(t, 2, 1<<10, packRaw, false)
+			release := r.holdReads()
+			require.False(t, <-r.laneRound(t, laneA, 5, 0), "lane A's round stops waiting for its read")
+			require.Equal(t, 1, r.df.readCalls())
+			b := r.laneRound(t, laneB, 6, 1)
+			synctest.Wait()
+			require.Equal(t, 2, r.df.readCalls(), "lane B reads its own entry instead of joining A's read")
+			close(release)
+			require.True(t, <-b, "lane B resolved its entry")
+			synctest.Wait()
+			read := r.laneRead(laneA)
+			require.NotNil(t, read, "lane B left lane A's read for lane A")
+			require.True(t, read.finished())
+			require.True(t, <-r.laneRound(t, laneA, 5, 0), "lane A's next round takes the read that outlived its first")
+			require.Equal(t, 2, r.df.readCalls(), "without reading the custodian again")
+			require.Empty(t, r.reads())
+		})
+	})
+	t.Run("one lane, other entries", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r := newBorrowRig(t, 2, 1<<10, packRaw, false)
+			release := r.holdReads()
+			require.False(t, <-r.laneRound(t, laneA, 5, 0), "lane A's round stops waiting for its read")
+			close(release)
+			synctest.Wait()
+			read := r.laneRead(laneA)
+			require.True(t, read.finished())
+			require.False(t, <-r.laneRound(t, laneA, 6, 1), "a page of other entries waits while the lane reads the custodian")
+			require.Same(t, read, r.laneRead(laneA), "and leaves the read for the entry it was for")
+			require.True(t, <-r.laneRound(t, laneA, 5, 0), "which the lane's next round over it takes")
+			require.Equal(t, 1, r.df.readCalls(), "without reading the custodian again")
+			require.True(t, <-r.laneRound(t, laneA, 6, 1), "and the other entry is read in turn")
+		})
+	})
+}
+
+// A read whose entries left the lane before any round took its answer would
+// hold its bodies, which payload does not count, for as long as the lane runs.
+// The lane drops it once it is finished and a whole sweep has gone by without
+// a batch among its entries.
+func TestBorrowedLaneDropsAReadNoRoundTakes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newBorrowRig(t, 1, 1<<10, packRaw, false)
+		release := r.holdReads()
+		lane := deadLetterLane{shard: 1}
+		require.False(t, <-r.laneRound(t, lane, 5, 0), "the round stops waiting for its read")
+		read := r.laneRead(lane)
+		require.NotNil(t, read)
+
+		lane.sweep = 3
+		r.db.resolveDeadLetterSources(t.Context(), lane, nil, nil)
+		require.Same(t, read, r.laneRead(lane), "a read still running stays with its lane")
+		close(release)
+		synctest.Wait()
+		require.True(t, read.finished())
+
+		lane.sweep = 1
+		r.db.resolveDeadLetterSources(t.Context(), lane, nil, nil)
+		require.Same(t, read, r.laneRead(lane), "the next sweep may not have reached its entries yet")
+		lane.sweep = 2
+		r.db.resolveDeadLetterSources(t.Context(), lane, nil, nil)
+		require.Empty(t, r.reads(), "a whole sweep went by without them")
+	})
+}
+
+// A lane that ends, here because its shard lost the lead, ends its custodian
+// reads and forgets them: no later round of it would take their answers.
+func TestBorrowedLaneEndsItsReads(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newBorrowRig(t, 1, 1<<10, packRaw, true)
+		r.publish(r.envs...)
+		rejectBorrowed(t, r, 1)
+		// Its get session renews on a ticker. Ended now, the bubble has no
+		// clock left but the lane's, and a lane that hangs is a deadlock.
+		r.db.RequeueGetDeliveries("rejecter")
+		r.holdReads()
+		ended := make(chan struct{})
+		go func() {
+			defer close(ended)
+			r.db.runClusterDeadLetterShard(t.Context(), r.df, 1, make(chan struct{}, 1), semaphore.NewWeighted(clusterDeadLetterPayloadBudget))
+		}()
+		synctest.Wait()
+		read := r.laneRead(deadLetterLane{shard: 1})
+		require.NotNil(t, read, "the lane is reading the custodian")
+		r.df.setNotLeader(true)
+		<-ended
+		require.True(t, read.finished(), "the read ended with its lane")
+		require.Empty(t, r.reads(), "and the lane forgot it")
+		require.True(t, r.df.pending())
+	})
+}
+
+// holdReads holds every fenced read of the custodian until the returned
+// channel is closed.
+func (r *borrowRig) holdReads() chan struct{} {
+	release := make(chan struct{})
+	r.df.qmu.Lock()
+	r.df.held, r.df.release = true, release
+	r.df.qmu.Unlock()
+	return release
+}
+
+// laneRound runs one round of lane over a page that holds the rig's envelope
+// i as entry id. It reports whether the round resolved the entry.
+func (r *borrowRig) laneRound(t *testing.T, lane deadLetterLane, id uint64, i int) <-chan bool {
+	t.Helper()
+	entries := []clusterqueue.DeadLetterPageEntry{{DeadLetterTransfer: clusterqueue.DeadLetterTransfer{ID: id}, Body: bytes.Clone(r.envs[i])}}
+	resolved := make(chan bool, 1)
+	go func() {
+		payload := semaphore.NewWeighted(1 << 20)
+		_, orphans, held := r.db.resolveDeadLetterSources(t.Context(), lane, entries, payload)
+		payload.Release(held)
+		resolved <- len(orphans) == 0 && held == int64(len(r.stored[i])) && !isBorrowedEnvelope(entries[0].Body)
+	}()
+	return resolved
+}
+
+// laneRead is lane's read of the rig's custodian, or nil.
+func (r *borrowRig) laneRead(lane deadLetterLane) *deadLetterBodyRead {
+	r.db.deadLetterBodies.mu.Lock()
+	defer r.db.deadLetterBodies.mu.Unlock()
+	return r.db.deadLetterBodies.inFlight[deadLetterReadKey{lane.shard, lane.lane, 1}]
+}
+
+func (r *borrowRig) reads() map[deadLetterReadKey]*deadLetterBodyRead {
+	r.db.deadLetterBodies.mu.Lock()
+	defer r.db.deadLetterBodies.mu.Unlock()
+	return maps.Clone(r.db.deadLetterBodies.inFlight)
 }

@@ -52,7 +52,7 @@ func TestDualJournalNodeUsesFreshStableParityStorage(t *testing.T) {
 	}
 	assertInventory()
 
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	first, err := Open(cfg)
 	require.NoError(t, err)
@@ -146,13 +146,13 @@ func TestDualJournalNodeRejectsCommandsAfterOtherStreamFails(t *testing.T) {
 	const groupID = 2
 	group := running.group(groupID)
 	require.NotNil(t, group)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	require.NoError(t, group.Campaign(ctx))
 	require.Eventually(t, func() bool {
 		status := group.Status()
 		return status.Leader == cfg.Peer.ID && status.Applied == status.Commit
-	}, time.Second, 5*time.Millisecond)
+	}, 10*time.Second, 5*time.Millisecond)
 	before := group.Status()
 
 	// Use a real healthy group and inject the other owner's terminal error

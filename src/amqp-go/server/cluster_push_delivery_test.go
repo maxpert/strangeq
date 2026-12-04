@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/maxpert/amqp-go/internal/cluster"
@@ -322,31 +323,33 @@ func TestPushConsumerIssuesNoClaimCommands(t *testing.T) {
 // With every settle reply held, the pump keeps at most the window's size in
 // flight, and nothing past the credit reaches the client until a reply lands.
 func TestPushSettlesStayInsideTheWindowAndCredit(t *testing.T) {
-	rt := newPushRuntime(t, true)
-	const credit = 8
-	h := newFrameHarness(t, rt, credit)
-	h.declare("jobs", nil)
-	h.publish("jobs", pushBodies(20)...)
-	h.start()
-	h.consume("jobs", "reader")
-	tags := h.deliveries(credit)
-	h.expectQuiet(30*time.Millisecond, "the credit is spent")
-	release := rt.holdReplies()
-	t.Cleanup(release)
+	synctest.Test(t, func(t *testing.T) {
+		rt := newPushRuntime(t, true)
+		const credit = 8
+		h := newFrameHarness(t, rt, credit)
+		h.declare("jobs", nil)
+		h.publish("jobs", pushBodies(20)...)
+		h.start()
+		h.consume("jobs", "reader")
+		tags := h.deliveries(credit)
+		h.expectQuiet(30*time.Millisecond, "the credit is spent")
+		release := rt.holdReplies()
+		t.Cleanup(release)
 
-	for _, tag := range tags {
-		h.push(encodeAckFrame(t, h.ch.ID, tag, false))
-		time.Sleep(3 * time.Millisecond)
-	}
-	require.Eventually(t, func() bool { return rt.inflight.Load() == clusterSessionWindow }, 2*time.Second, time.Millisecond,
-		"the pump fills the window")
-	h.expectQuiet(100*time.Millisecond, "the machine freed its credit, but the held settles keep the gateway's credit spent")
-	require.EqualValues(t, clusterSessionWindow, rt.maxInflight.Load(), "and the window is never exceeded")
-	require.Zero(t, rt.countAll(claimKinds...))
+		for _, tag := range tags {
+			h.push(encodeAckFrame(t, h.ch.ID, tag, false))
+			time.Sleep(3 * time.Millisecond) // past the settle gather: each ack is its own command
+		}
+		require.Eventually(t, func() bool { return rt.inflight.Load() == clusterSessionWindow }, 2*time.Second, time.Millisecond,
+			"the pump fills the window")
+		h.expectQuiet(100*time.Millisecond, "the machine freed its credit, but the held settles keep the gateway's credit spent")
+		require.EqualValues(t, clusterSessionWindow, rt.maxInflight.Load(), "and the window is never exceeded")
+		require.Zero(t, rt.countAll(claimKinds...))
 
-	release()
-	h.deliveries(credit)
-	require.Zero(t, h.b.ConsumerClaimCommands())
+		release()
+		h.deliveries(credit)
+		require.Zero(t, h.b.ConsumerClaimCommands())
+	})
 }
 
 // An ack frees the machine's credit, so the next page comes while a poll is
@@ -360,33 +363,35 @@ func TestPushAckFreesCreditWhileAPollIsParked(t *testing.T) {
 		{"inline", func(p *pushRuntime) ClusterSubmitter { return localPushRuntime{p} }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rt := newPushRuntime(t, true)
-			h := newFrameHarness(t, tc.build(rt), 1)
-			h.declare("jobs", nil)
-			h.publish("jobs", "a", "b", "c")
-			h.start()
-			h.consume("jobs", "reader")
-			for _, want := range []string{"a", "b", "c"} {
+			synctest.Test(t, func(t *testing.T) {
+				rt := newPushRuntime(t, true)
+				h := newFrameHarness(t, tc.build(rt), 1)
+				h.declare("jobs", nil)
+				h.publish("jobs", "a", "b", "c")
+				h.start()
+				h.consume("jobs", "reader")
+				for _, want := range []string{"a", "b", "c"} {
+					tag, body, _ := h.delivery()
+					require.Equal(t, want, body)
+					h.expectQuiet(20*time.Millisecond, "prefetch 1 holds the next message back")
+					h.push(encodeAckFrame(t, h.ch.ID, tag, false))
+				}
+				// The queue is empty and the poll is parked: the last ack commits
+				// anyway, and a later publish still arrives.
+				require.Eventually(t, func() bool {
+					ready, unacked := h.counts("jobs")
+					return ready == 0 && unacked == 0
+				}, 2*time.Second, time.Millisecond, "the ack commits behind a parked poll")
+				h.publish("jobs", "d")
 				tag, body, _ := h.delivery()
-				require.Equal(t, want, body)
-				h.expectQuiet(20*time.Millisecond, "prefetch 1 holds the next message back")
+				require.Equal(t, "d", body)
 				h.push(encodeAckFrame(t, h.ch.ID, tag, false))
-			}
-			// The queue is empty and the poll is parked: the last ack commits
-			// anyway, and a later publish still arrives.
-			require.Eventually(t, func() bool {
-				ready, unacked := h.counts("jobs")
-				return ready == 0 && unacked == 0
-			}, 2*time.Second, time.Millisecond, "the ack commits behind a parked poll")
-			h.publish("jobs", "d")
-			tag, body, _ := h.delivery()
-			require.Equal(t, "d", body)
-			h.push(encodeAckFrame(t, h.ch.ID, tag, false))
-			require.Eventually(t, func() bool {
-				ready, unacked := h.counts("jobs")
-				return ready == 0 && unacked == 0
-			}, 2*time.Second, time.Millisecond)
-			require.Zero(t, h.b.ConsumerClaimCommands())
+				require.Eventually(t, func() bool {
+					ready, unacked := h.counts("jobs")
+					return ready == 0 && unacked == 0
+				}, 2*time.Second, time.Millisecond)
+				require.Zero(t, h.b.ConsumerClaimCommands())
+			})
 		})
 	}
 }
@@ -720,41 +725,43 @@ func TestPushInlineModeStartsNoGoroutines(t *testing.T) {
 		{"inline", func(p *pushRuntime) ClusterSubmitter { return localPushRuntime{p} }, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rt := newPushRuntime(t, true)
-			h := newFrameHarness(t, tc.build(rt), 2)
-			h.declare("jobs", nil)
-			h.publish("jobs", pushBodies(6)...)
-			h.start()
-			h.consume("jobs", "reader")
-			seen := map[string]bool{}
-			rel := rt.holdReplies()
-			for i := 0; i < 6; i++ {
-				tag, _, _ := h.delivery()
-				if i == 1 {
-					// A held commit keeps the pump alive long enough to see it.
+			synctest.Test(t, func(t *testing.T) {
+				rt := newPushRuntime(t, true)
+				h := newFrameHarness(t, tc.build(rt), 2)
+				h.declare("jobs", nil)
+				h.publish("jobs", pushBodies(6)...)
+				h.start()
+				h.consume("jobs", "reader")
+				seen := map[string]bool{}
+				rel := rt.holdReplies()
+				for i := 0; i < 6; i++ {
+					tag, _, _ := h.delivery()
+					if i == 1 {
+						// A held commit keeps the pump alive long enough to see it.
+						h.push(encodeAckFrame(t, h.ch.ID, tag, false))
+						synctest.Wait() // the pump is blocked on the held commit
+						stacks := goroutineStacks()
+						for _, n := range names {
+							seen[n] = seen[n] || strings.Contains(stacks, n)
+						}
+						rel()
+						continue
+					}
 					h.push(encodeAckFrame(t, h.ch.ID, tag, false))
-					time.Sleep(20 * time.Millisecond)
 					stacks := goroutineStacks()
 					for _, n := range names {
 						seen[n] = seen[n] || strings.Contains(stacks, n)
 					}
-					rel()
-					continue
 				}
-				h.push(encodeAckFrame(t, h.ch.ID, tag, false))
-				stacks := goroutineStacks()
-				for _, n := range names {
-					seen[n] = seen[n] || strings.Contains(stacks, n)
+				if tc.inline {
+					for _, n := range names {
+						require.False(t, seen[n], "inline mode started %s", n)
+					}
+					return
 				}
-			}
-			if tc.inline {
-				for _, n := range names {
-					require.False(t, seen[n], "inline mode started %s", n)
-				}
-				return
-			}
-			require.True(t, seen["runPushPoller"], "a multi-node session polls from its own goroutine")
-			require.True(t, seen["runSettlePump"], "and commits its settles from a pump")
+				require.True(t, seen["runPushPoller"], "a multi-node session polls from its own goroutine")
+				require.True(t, seen["runSettlePump"], "and commits its settles from a pump")
+			})
 		})
 	}
 }
@@ -836,38 +843,40 @@ func TestPushSettleThatDoesNotCommitEndsTheSession(t *testing.T) {
 // replayed with its sequence, the acked message is not delivered again and the
 // next one reaches the same consumer.
 func TestPushSettleSlowerThanTheRPCDeadlineKeepsTheConsumer(t *testing.T) {
-	const bound = 50 * time.Millisecond
-	rt := newPushRuntime(t, true)
-	h := newFrameHarness(t, rt, 4)
-	h.b.settleAttemptBound.Store(int64(bound))
-	h.declare("jobs", nil)
-	h.publish("jobs", "a")
-	h.start()
-	h.consume("jobs", "reader")
-	tag, body, _ := h.delivery()
-	require.Equal(t, "a", body)
+	synctest.Test(t, func(t *testing.T) {
+		const bound = 50 * time.Millisecond
+		rt := newPushRuntime(t, true)
+		h := newFrameHarness(t, rt, 4)
+		h.b.settleAttemptBound.Store(int64(bound))
+		h.declare("jobs", nil)
+		h.publish("jobs", "a")
+		h.start()
+		h.consume("jobs", "reader")
+		tag, body, _ := h.delivery()
+		require.Equal(t, "a", body)
 
-	release := rt.holdReplies()
-	t.Cleanup(release)
-	h.push(encodeAckFrame(t, h.ch.ID, tag, false))
-	require.Eventually(t, func() bool { return rt.inflight.Load() == 1 }, 2*time.Second, time.Millisecond,
-		"the ack is committed and its reply held")
-	h.expectQuiet(6*bound, "a slow commit sends the client nothing, no basic.cancel")
-	release()
-	require.Eventually(t, func() bool { return len(rt.replayed()) >= 1 }, 2*time.Second, time.Millisecond,
-		"the ack whose reply was late was sent again with its sequence")
+		release := rt.holdReplies()
+		t.Cleanup(release)
+		h.push(encodeAckFrame(t, h.ch.ID, tag, false))
+		require.Eventually(t, func() bool { return rt.inflight.Load() == 1 }, 2*time.Second, time.Millisecond,
+			"the ack is committed and its reply held")
+		h.expectQuiet(6*bound, "a slow commit sends the client nothing, no basic.cancel")
+		release()
+		require.Eventually(t, func() bool { return len(rt.replayed()) >= 1 }, 2*time.Second, time.Millisecond,
+			"the ack whose reply was late was sent again with its sequence")
 
-	h.publish("jobs", "b")
-	tag, body, redelivered := h.delivery()
-	require.Equal(t, "b", body, "the acked message is not delivered again")
-	require.False(t, redelivered)
-	h.push(encodeAckFrame(t, h.ch.ID, tag, false))
-	require.Eventually(t, func() bool {
-		ready, unacked := h.counts("jobs")
-		return ready == 0 && unacked == 0
-	}, 2*time.Second, time.Millisecond)
-	require.Zero(t, h.b.QueuedSettlementsDropped())
-	require.Len(t, h.b.GetConsumers(), 1)
+		h.publish("jobs", "b")
+		tag, body, redelivered := h.delivery()
+		require.Equal(t, "b", body, "the acked message is not delivered again")
+		require.False(t, redelivered)
+		h.push(encodeAckFrame(t, h.ch.ID, tag, false))
+		require.Eventually(t, func() bool {
+			ready, unacked := h.counts("jobs")
+			return ready == 0 && unacked == 0
+		}, 2*time.Second, time.Millisecond)
+		require.Zero(t, h.b.QueuedSettlementsDropped())
+		require.Len(t, h.b.GetConsumers(), 1)
+	})
 }
 
 func pushTestPage(after, through clusterqueue.AttemptID) bufferedAssignmentPage {
@@ -927,20 +936,22 @@ func TestPushHandoverWaitsForTheDispatcher(t *testing.T) {
 // global = false clause. https://www.rabbitmq.com/docs/consumer-prefetch, Overview:
 // prefetch_count is "applied separately to each new consumer on the channel".
 func TestPushQosAppliesToNewConsumersOnly(t *testing.T) {
-	rt := newPushRuntime(t, true)
-	h := newFrameHarness(t, rt, 1)
-	h.declare("jobs", nil)
-	h.publish("jobs", pushBodies(6)...)
-	h.start()
-	h.consume("jobs", "reader")
-	h.delivery()
-	h.qos(4)
-	h.expectQosOK(time.Second)
-	h.expectQuiet(30*time.Millisecond, "the existing consumer keeps prefetch 1")
-	h.consume("jobs", "later")
-	h.deliveries(4)
-	h.expectQuiet(30*time.Millisecond, "the new consumer has prefetch 4")
-	require.Zero(t, h.b.ConsumerClaimCommands())
+	synctest.Test(t, func(t *testing.T) {
+		rt := newPushRuntime(t, true)
+		h := newFrameHarness(t, rt, 1)
+		h.declare("jobs", nil)
+		h.publish("jobs", pushBodies(6)...)
+		h.start()
+		h.consume("jobs", "reader")
+		h.delivery()
+		h.qos(4)
+		h.expectQosOK(time.Second)
+		h.expectQuiet(30*time.Millisecond, "the existing consumer keeps prefetch 1")
+		h.consume("jobs", "later")
+		h.deliveries(4)
+		h.expectQuiet(30*time.Millisecond, "the new consumer has prefetch 4")
+		require.Zero(t, h.b.ConsumerClaimCommands())
+	})
 }
 
 // borrowedPushRuntime serves scripted push pages of borrowed envelopes from a
@@ -1008,71 +1019,75 @@ func (r *borrowedPushRuntime) QueryShard(ctx context.Context, id uint64, data []
 // time at most, and handed over in cursor order even when a later page
 // resolves first.
 func TestPushBorrowedResolutionIsOffTheDispatcherBoundedAndOrdered(t *testing.T) {
-	const pages = 4
-	rig := newBorrowRigMachine(t, 32, 64, packRaw, false, true)
-	runtime := &borrowedPushRuntime{borrowerFixture: rig.df, rig: rig, pages: pages, gate: newHoldGate()}
-	runtime.init(&rig.df.localClusterMachine)
-	rig.db.cluster = runtime
-	t.Cleanup(runtime.gate.release)
-	items := make([]clusterqueue.BorrowedBodyItem, len(rig.ids))
-	for i, id := range rig.ids {
-		items[i] = clusterqueue.BorrowedBodyItem{DeadLetter: id, Queue: borrowedDLQ}
-	}
-	var err error
-	runtime.first, err = clusterqueue.EncodeBorrowedBodyRequest(items)
-	require.NoError(t, err)
-
-	consumer := rig.consumer(0, false)
-	require.Eventually(t, func() bool { return runtime.reads.Load() == 2 }, 2*time.Second, time.Millisecond,
-		"two pages resolve at once")
-	time.Sleep(100 * time.Millisecond)
-	require.EqualValues(t, 2, runtime.reads.Load(), "a third page is not polled while two are in flight")
-	require.EqualValues(t, 2, runtime.polls.Load())
-	require.Nil(t, nextDelivery(t, consumer, 50*time.Millisecond), "page 1 resolved but waits behind page 0")
-	runtime.smu.Lock()
-	for _, stack := range runtime.stacks {
-		require.Contains(t, stack, "runPushResolve")
-		require.NotContains(t, stack, "consumeManualBatch", "the dispatcher never reads a prefetched page's bodies")
-	}
-	runtime.smu.Unlock()
-
-	runtime.gate.release()
-	for p := 0; p < pages; p++ {
-		for i, env := range runtime.rotated(p) {
-			message := nextDelivery(t, consumer, 5*time.Second)
-			require.NotNil(t, message, "page %d delivery %d", p, i)
-			require.Equal(t, rig.want[env].Body, message.Body, "page %d delivery %d is in cursor order", p, i)
+	synctest.Test(t, func(t *testing.T) {
+		const pages = 4
+		rig := newBorrowRigMachine(t, 32, 64, packRaw, false, true)
+		pushRuntime := &borrowedPushRuntime{borrowerFixture: rig.df, rig: rig, pages: pages, gate: newHoldGate()}
+		pushRuntime.init(&rig.df.localClusterMachine)
+		rig.db.cluster = pushRuntime
+		t.Cleanup(pushRuntime.gate.release)
+		items := make([]clusterqueue.BorrowedBodyItem, len(rig.ids))
+		for i, id := range rig.ids {
+			items[i] = clusterqueue.BorrowedBodyItem{DeadLetter: id, Queue: borrowedDLQ}
 		}
-	}
-	require.LessOrEqual(t, runtime.peak.Load(), int32(clusterPushPagesInFlight))
-	require.Zero(t, rig.db.ConsumerClaimCommands())
-	require.EqualValues(t, pages, rig.db.PushPages())
-	var after clusterqueue.AttemptID
-	for _, r := range runtime.requests() {
-		require.GreaterOrEqual(t, r.After, after)
-		after = r.After
-	}
+		var err error
+		pushRuntime.first, err = clusterqueue.EncodeBorrowedBodyRequest(items)
+		require.NoError(t, err)
+
+		consumer := rig.consumer(0, false)
+		require.Eventually(t, func() bool { return pushRuntime.reads.Load() == 2 }, 2*time.Second, time.Millisecond,
+			"two pages resolve at once")
+		synctest.Wait() // both resolves are blocked on the gate
+		require.EqualValues(t, 2, pushRuntime.reads.Load(), "a third page is not polled while two are in flight")
+		require.EqualValues(t, 2, pushRuntime.polls.Load())
+		require.Nil(t, nextDelivery(t, consumer, 50*time.Millisecond), "page 1 resolved but waits behind page 0")
+		pushRuntime.smu.Lock()
+		for _, stack := range pushRuntime.stacks {
+			require.Contains(t, stack, "runPushResolve")
+			require.NotContains(t, stack, "consumeManualBatch", "the dispatcher never reads a prefetched page's bodies")
+		}
+		pushRuntime.smu.Unlock()
+
+		pushRuntime.gate.release()
+		for p := 0; p < pages; p++ {
+			for i, env := range pushRuntime.rotated(p) {
+				message := nextDelivery(t, consumer, 5*time.Second)
+				require.NotNil(t, message, "page %d delivery %d", p, i)
+				require.Equal(t, rig.want[env].Body, message.Body, "page %d delivery %d is in cursor order", p, i)
+			}
+		}
+		require.LessOrEqual(t, pushRuntime.peak.Load(), int32(clusterPushPagesInFlight))
+		require.Zero(t, rig.db.ConsumerClaimCommands())
+		require.EqualValues(t, pages, rig.db.PushPages())
+		var after clusterqueue.AttemptID
+		for _, r := range pushRuntime.requests() {
+			require.GreaterOrEqual(t, r.After, after)
+			after = r.After
+		}
+	})
 }
 
 // A settle committed by another goroutine while the dispatcher's poll is parked
 // cancels that poll without leaving anything for the dispatcher to commit. The
 // dispatcher polls again; it must not read the cancel as the end of the queue.
 func TestPushInlinePollCancelledByAnotherGoroutinesSettleRetries(t *testing.T) {
-	rt := newPushRuntime(t, true)
-	h := newFrameHarness(t, localPushRuntime{rt}, 2)
-	h.declare("jobs", nil)
-	h.publish("jobs", pushBodies(40)...)
-	h.start()
-	h.consume("jobs", "reader")
-	for round := 0; round < 10; round++ {
-		first, _, _ := h.delivery()
-		second, _, _ := h.delivery()
-		h.expectQuiet(5*time.Millisecond, "prefetch 2 holds the next message back")
-		h.push(encodeAckFrame(t, h.ch.ID, first, false))
-		h.push(encodeNackFrame(t, h.ch.ID, second, false, true))
-	}
-	require.Len(t, h.b.GetConsumers(), 1, "the consumer is still registered")
-	h.delivery()
+	synctest.Test(t, func(t *testing.T) {
+		rt := newPushRuntime(t, true)
+		h := newFrameHarness(t, localPushRuntime{rt}, 2)
+		h.declare("jobs", nil)
+		h.publish("jobs", pushBodies(40)...)
+		h.start()
+		h.consume("jobs", "reader")
+		for round := 0; round < 10; round++ {
+			first, _, _ := h.delivery()
+			second, _, _ := h.delivery()
+			h.expectQuiet(5*time.Millisecond, "prefetch 2 holds the next message back")
+			h.push(encodeAckFrame(t, h.ch.ID, first, false))
+			h.push(encodeNackFrame(t, h.ch.ID, second, false, true))
+		}
+		require.Len(t, h.b.GetConsumers(), 1, "the consumer is still registered")
+		h.delivery()
+	})
 }
 
 // openThenRefuse loses the first AutoAssign open with an uncertain outcome and

@@ -26,7 +26,7 @@ func startShardPeer(t *testing.T, cfg clusterwire.Config, command, read routingP
 	require.NoError(t, err)
 	require.NoError(t, server.Start())
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		require.NoError(t, server.Close(ctx))
 	})
@@ -119,12 +119,13 @@ func TestSubmitShardKeepsQuotaPressure(t *testing.T) {
 			addr := startShardPeer(t, cfg,
 				func() ([]byte, error) { return encodeReply(reply{code: tc.code}), nil }, nil)
 			node := shardRouteNode(t, cfg, 1, Peer{ID: 1, Address: addr})
-			start := time.Now()
-			_, err := node.SubmitShard(context.Background(), 1, []byte("command"))
+			err := routeWithoutRetryWait(t, node, func() error {
+				_, err := node.SubmitShard(context.Background(), 1, []byte("command"))
+				return err
+			})
 			require.ErrorIs(t, err, ErrUnavailable)
 			require.ErrorIs(t, err, clusterraft.ErrBusy)
 			require.Equal(t, tc.pressure, errors.Is(err, clusterraft.ErrQuotaPressure))
-			require.Less(t, time.Since(start), 30*time.Millisecond, "a refusal returns at once")
 		})
 	}
 }

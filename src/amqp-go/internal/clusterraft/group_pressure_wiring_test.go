@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -126,22 +127,28 @@ func TestQuotaReserveAdmitsAcksUnderPressure(t *testing.T) {
 	ok(publish)
 }
 
-// At the serving extent size, maintenance by append volume alone never runs
-// while publishes are refused and acks are tiny. A drained journal must still
-// free its sealed extents once the quota is under pressure.
-func TestQuotaPressureReclaimsWithServingExtents(t *testing.T) {
-	if testing.Short() {
-		t.Skip("writes about 900 MiB")
-	}
+// Maintenance by append volume runs once extentBytes/8 has been appended,
+// which never happens while publishes are refused and acks are tiny. A
+// drained journal must still free its sealed extents once the quota is under
+// pressure, with far less append volume than that.
+func TestQuotaPressureReclaimsWithoutAppendVolume(t *testing.T) {
+	// Every append under pressure runs the maintenance pass and the seal dry
+	// run, so the drain below is bounded by renewals, not by wall time.
+	setPressureVars(t, 0, 0, forcedSealExtentLimit)
 	ctx, cancel := context.WithTimeout(t.Context(), 180*time.Second)
 	defer cancel()
 	dir := t.TempDir()
-	node, err := openSegmentedGroupNode(dir, true, false, journalServingExtentBytes, 1<<30, nil, journalSegmentHooks{})
+	const extentBytes = 16 << 20
+	node, err := openSegmentedGroupNode(dir, true, false, extentBytes, 256<<20, nil, journalSegmentHooks{})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = node.close() })
+	// Only reclaim may free the journal, so what the drain frees are sealed
+	// extents, whole.
+	store := node.pinStore()
+	store.punchOff.Store(true)
 	config := Config{
 		ID: 1, GroupID: 11, Dir: filepath.Join(dir, "group"), Peers: []uint64{1},
-		Machine: classMachine{&clusterqueue.Machine{}}, TickInterval: -1, SnapshotEntries: 8,
+		Machine: classMachine{&clusterqueue.Machine{}}, TickInterval: -1, SnapshotEntries: 32,
 	}
 	group := openTestJournalGroup(t, node, config)
 	require.NoError(t, group.Campaign(ctx))
@@ -174,12 +181,16 @@ func TestQuotaPressureReclaimsWithServingExtents(t *testing.T) {
 
 	publish := clusterqueue.QueueCommand{Kind: clusterqueue.PublishMessage, Queue: queue, Body: bytes.Repeat([]byte{0xAB}, 1<<20)}
 	for published := 0; !q.underPressure(); published++ {
-		require.Less(t, published, 1100, "the quota never reached pressure")
+		require.Less(t, published, 300, "the quota never reached pressure")
 		ok(publish)
 	}
 	_, err = propose(publish)
 	require.ErrorIs(t, err, ErrBusy)
 
+	before := manifestExtents(store)
+	store.mu.RLock()
+	drainFrom := store.end
+	store.mu.RUnlock()
 	purge := session
 	purge.Kind = clusterqueue.PurgeQueue
 	ok(purge)
@@ -191,6 +202,14 @@ func TestQuotaPressureReclaimsWithServingExtents(t *testing.T) {
 		ok(renew)
 	}
 	require.False(t, q.underPressure(), "drained journal still under pressure: used=%d", q.usedBytes())
+	after := manifestExtents(store)
+	require.True(t, slices.ContainsFunc(before[:len(before)-1], func(sealed journalSegmentExtent) bool {
+		return !slices.ContainsFunc(after, func(e journalSegmentExtent) bool { return e.id == sealed.id })
+	}), "the drain reclaimed no sealed extent: before %v, after %v", before, after)
+	store.mu.RLock()
+	drained := store.end - drainFrom
+	store.mu.RUnlock()
+	require.Less(t, drained, int64(extentBytes/8), "the drain appended enough to trigger maintenance by volume")
 	ok(publish)
 }
 

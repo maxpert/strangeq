@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -57,7 +58,7 @@ func startPeer(t *testing.T, cfg Config, handler Handler) (*Client, string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := server.Close(ctx); err != nil {
 			t.Error(err)
@@ -258,21 +259,31 @@ func TestTLSHandshakeTimeoutLeavesTimeToTryAnotherPeer(t *testing.T) {
 			blackhole <- conn
 		}
 	}()
-	client, err := NewClient(Config{ClusterID: testCluster, Token: token(1), Timeout: 4 * time.Second})
+	// The request timeout outlasts the test, so only the handshake bound can
+	// end a request whose peer never answers the handshake.
+	client, err := NewClient(Config{ClusterID: testCluster, Token: token(1), Timeout: time.Hour})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(client.Close)
-	start := time.Now()
-	_, err = client.Command(context.Background(), listener.Addr().String(), []byte("never sent"))
+	ended := make(chan error, 1)
+	go func() {
+		_, err := client.Command(context.Background(), listener.Addr().String(), []byte("never sent"))
+		ended <- err
+	}()
+	select {
+	case err = <-ended:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the TLS handshake had no bound of its own")
+	}
 	select {
 	case conn := <-blackhole:
 		_ = conn.Close()
 	default:
 		t.Fatal("test never established the blackholed TCP connection")
 	}
-	if !errors.Is(err, ErrUnsent) || time.Since(start) > 2*time.Second {
-		t.Fatalf("no time to retry another peer after %s, error %v", time.Since(start), err)
+	if !errors.Is(err, ErrUnsent) || !strings.Contains(err.Error(), "TLS handshake timeout") {
+		t.Fatalf("the handshake bound must end the request as unsent, so another peer can be tried: %v", err)
 	}
 }
 

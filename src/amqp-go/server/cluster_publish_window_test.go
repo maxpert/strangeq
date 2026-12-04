@@ -3,6 +3,7 @@ package server
 import (
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
@@ -15,33 +16,35 @@ import (
 // so what they see is what a connection does while its batches are in flight.
 
 func TestPublishWindowKeepsBatchesInFlight(t *testing.T) {
-	w := newWindowRig(t, nil)
-	w.wf.holdCommits()
+	synctest.Test(t, func(t *testing.T) {
+		w := newWindowRig(t, nil)
+		w.wf.holdCommits()
 
-	const batches = 16
-	var all []string
-	for i := range batches {
-		bodies := numbered("m", 2*i, 2*i+2)
-		all = append(all, bodies...)
-		w.sendBatch(i+1, bodies...)
-	}
-	require.Equal(t, batches, w.wf.inFlight(), "a connection keeps a whole window of batches in flight")
-	require.Zero(t, w.describe(), "nothing is stored while the commit is held")
+		const batches = 16
+		var all []string
+		for i := range batches {
+			bodies := numbered("m", 2*i, 2*i+2)
+			all = append(all, bodies...)
+			w.sendBatch(i+1, bodies...)
+		}
+		require.Equal(t, batches, w.wf.inFlight(), "a connection keeps a whole window of batches in flight")
+		require.Zero(t, w.describe(), "nothing is stored while the commit is held")
 
-	// A 17th batch waits for room.
-	extra := numbered("x", 0, 2)
-	all = append(all, extra...)
-	for _, body := range extra {
-		w.send("", w.queue, body, false)
-	}
-	time.Sleep(100 * time.Millisecond)
-	require.Equal(t, batches, w.wf.inFlight(), "the window never holds more than its size")
-	_, _, _, submits := w.wf.stats()
-	require.Equal(t, batches, submits)
+		// A 17th batch waits for room.
+		extra := numbered("x", 0, 2)
+		all = append(all, extra...)
+		for _, body := range extra {
+			w.send("", w.queue, body, false)
+		}
+		synctest.Wait() // the processor is blocked on the full window
+		require.Equal(t, batches, w.wf.inFlight(), "the window never holds more than its size")
+		_, _, _, submits := w.wf.stats()
+		require.Equal(t, batches, submits)
 
-	w.wf.release()
-	w.requireAcked(len(all))
-	require.Equal(t, all, w.drain(), "every message is stored once, in publish order")
+		w.wf.release()
+		w.requireAcked(len(all))
+		require.Equal(t, all, w.drain(), "every message is stored once, in publish order")
+	})
 }
 
 // Sixteen full batches from one connection ride one commit: the journal sees
@@ -203,78 +206,86 @@ func TestPublishWindowCloseDrainsInFlightBatches(t *testing.T) {
 
 // A channel method sees every earlier publish stored and confirmed.
 func TestPublishWindowChannelCloseWaitsForInFlightBatches(t *testing.T) {
-	w := newWindowRig(t, nil)
-	w.wf.holdCommits()
-	w.sendBatch(1, "a", "b")
-	w.sendBatch(2, "c", "d")
-	w.push(protocol.EncodeMethodFrameForChannel(w.ch.ID, 20, protocol.ChannelClose, nil))
-	w.requireNoFrames(150 * time.Millisecond)
-	w.wf.release()
+	synctest.Test(t, func(t *testing.T) {
+		w := newWindowRig(t, nil)
+		w.wf.holdCommits()
+		w.sendBatch(1, "a", "b")
+		w.sendBatch(2, "c", "d")
+		w.push(protocol.EncodeMethodFrameForChannel(w.ch.ID, 20, protocol.ChannelClose, nil))
+		w.requireNoFrames(150 * time.Millisecond)
+		w.wf.release()
 
-	w.requireAcked(4)
-	class, method, _ := nextMethodFrame(t, w.output)
-	require.EqualValues(t, 20, class)
-	require.EqualValues(t, protocol.ChannelCloseOK, method)
+		w.requireAcked(4)
+		class, method, _ := nextMethodFrame(t, w.output)
+		require.EqualValues(t, 20, class)
+		require.EqualValues(t, protocol.ChannelCloseOK, method)
+	})
 }
 
 // A message that cannot join a batch is published behind the batches in flight.
 func TestPublishWindowSingleMessageStaysBehindBatches(t *testing.T) {
-	w := newWindowRig(t, nil)
-	w.wf.holdCommits()
-	w.sendBatch(1, "a", "b")
-	w.send("", w.queue, "c", false)
-	w.requireNoFrames(100 * time.Millisecond)
-	require.Zero(t, w.describe(), "the single message waits for the held batch")
+	synctest.Test(t, func(t *testing.T) {
+		w := newWindowRig(t, nil)
+		w.wf.holdCommits()
+		w.sendBatch(1, "a", "b")
+		w.send("", w.queue, "c", false)
+		w.requireNoFrames(100 * time.Millisecond)
+		require.Zero(t, w.describe(), "the single message waits for the held batch")
 
-	w.wf.release()
-	w.requireAcked(3)
-	require.Equal(t, []string{"a", "b", "c"}, w.drain())
+		w.wf.release()
+		w.requireAcked(3)
+		require.Equal(t, []string{"a", "b", "c"}, w.drain())
+	})
 }
 
 // A refusal before the log leaves nothing proposed. The window settles first,
 // so the batch that was refused is sent behind the one already in the log.
 func TestPublishWindowAcceptRefusalIsSentBehindEarlierBatches(t *testing.T) {
-	w := newWindowRig(t, nil)
-	w.wf.refuseAccept = func(call int) error {
-		if call == 2 {
-			return clusterraft.ErrBusy
+	synctest.Test(t, func(t *testing.T) {
+		w := newWindowRig(t, nil)
+		w.wf.refuseAccept = func(call int) error {
+			if call == 2 {
+				return clusterraft.ErrBusy
+			}
+			return nil
 		}
-		return nil
-	}
-	w.wf.holdCommits()
-	w.sendBatch(1, "a", "b")
-	w.send("", w.queue, "c", false)
-	w.send("", w.queue, "d", false)
-	w.requireNoFrames(100 * time.Millisecond)
-	require.Zero(t, w.describe())
+		w.wf.holdCommits()
+		w.sendBatch(1, "a", "b")
+		w.send("", w.queue, "c", false)
+		w.send("", w.queue, "d", false)
+		w.requireNoFrames(100 * time.Millisecond)
+		require.Zero(t, w.describe())
 
-	w.wf.release()
-	w.requireAcked(4)
-	require.Equal(t, []string{"a", "b", "c", "d"}, w.drain())
+		w.wf.release()
+		w.requireAcked(4)
+		require.Equal(t, []string{"a", "b", "c", "d"}, w.drain())
+	})
 }
 
 // A node whose journal has no room left for publish windows keeps one batch
 // per connection in flight. The rest wait behind it, not refused, and every
 // byte the window held is given back once its batches settle.
 func TestPublishWindowKeepsOneBatchWithoutJournalRoom(t *testing.T) {
-	var room atomic.Int64
-	w := newWindowRig(t, func(wf *windowFake) ClusterSubmitter { return roomWindowFake{windowFake: wf, room: &room} })
-	w.wf.holdCommits()
-	first := numbered("a", 0, 2)
-	w.sendBatch(1, first...)
-	w.wf.resume()
-	require.Eventually(t, func() bool { return w.b.windowBytes.Load() > 0 }, 5*time.Second, time.Millisecond)
-	rest := numbered("b", 0, 6)
-	for _, body := range rest {
-		w.send("", w.queue, body, false)
-	}
-	time.Sleep(100 * time.Millisecond)
-	require.Equal(t, 1, w.wf.inFlight(), "a second batch would pass the journal room")
-	_, _, _, submits := w.wf.stats()
-	require.Equal(t, 1, submits)
+	synctest.Test(t, func(t *testing.T) {
+		var room atomic.Int64
+		w := newWindowRig(t, func(wf *windowFake) ClusterSubmitter { return roomWindowFake{windowFake: wf, room: &room} })
+		w.wf.holdCommits()
+		first := numbered("a", 0, 2)
+		w.sendBatch(1, first...)
+		w.wf.resume()
+		require.Eventually(t, func() bool { return w.b.windowBytes.Load() > 0 }, 5*time.Second, time.Millisecond)
+		rest := numbered("b", 0, 6)
+		for _, body := range rest {
+			w.send("", w.queue, body, false)
+		}
+		synctest.Wait() // the processor is blocked behind the one batch
+		require.Equal(t, 1, w.wf.inFlight(), "a second batch would pass the journal room")
+		_, _, _, submits := w.wf.stats()
+		require.Equal(t, 1, submits)
 
-	w.wf.release()
-	w.requireAcked(len(first) + len(rest))
-	require.Equal(t, append(first, rest...), w.drain(), "every message is stored once, in publish order")
-	require.Zero(t, w.b.windowBytes.Load(), "settled batches hold no room")
+		w.wf.release()
+		w.requireAcked(len(first) + len(rest))
+		require.Equal(t, append(first, rest...), w.drain(), "every message is stored once, in publish order")
+		require.Zero(t, w.b.windowBytes.Load(), "settled batches hold no room")
+	})
 }

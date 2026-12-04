@@ -44,7 +44,7 @@ func TestIO0NodeTelemetrySumsShardsAndCountsLeadership(t *testing.T) {
 		require.Eventually(t, func() bool {
 			_, err := node.Submit(context.Background(), queue, []byte(queue))
 			return err == nil
-		}, 5*time.Second, 40*time.Millisecond)
+		}, 10*time.Second, 40*time.Millisecond)
 	}
 
 	got, ok := node.Telemetry()

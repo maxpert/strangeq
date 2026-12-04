@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/maxpert/amqp-go/protocol"
@@ -181,33 +182,35 @@ func TestJournalArmHysteresisAtQuotaThresholds(t *testing.T) {
 // changes alarmPausesReaders from true to false without changing the notify-only
 // set or the alarm word's zero-ness, so it must wake parked readers itself.
 func TestMemoryClearUnderJournalAlarmWakesParkedReader(t *testing.T) {
-	usage := &journalUsage{used: 950, set: 900, clear: 850}
-	rss := uint64(2000)
-	s := journalAlarmServer(usage, nil)
-	s.alarm.memArmed, s.alarm.memSetBytes, s.alarm.memClearBytes = true, 1000, 900
-	s.alarm.sampleMemory = func() (uint64, bool) { return rss, true }
-	s.alarmParkProbe = 5 * time.Second
-	conn := &protocol.Connection{ID: "c1", AlarmWake: make(chan struct{}, 1), Done: make(chan struct{})}
-	s.Connections[conn.ID] = conn
+	synctest.Test(t, func(t *testing.T) {
+		usage := &journalUsage{used: 950, set: 900, clear: 850}
+		rss := uint64(2000)
+		s := journalAlarmServer(usage, nil)
+		s.alarm.memArmed, s.alarm.memSetBytes, s.alarm.memClearBytes = true, 1000, 900
+		s.alarm.sampleMemory = func() (uint64, bool) { return rss, true }
+		s.alarmParkProbe = 5 * time.Second
+		conn := &protocol.Connection{ID: "c1", AlarmWake: make(chan struct{}, 1), Done: make(chan struct{})}
+		s.Connections[conn.ID] = conn
 
-	s.sampleAlarmsOnce()
-	require.Equal(t, AlarmDisk|AlarmMemory, s.AlarmState())
-	require.True(t, s.alarmPausesReaders())
+		s.sampleAlarmsOnce()
+		require.Equal(t, AlarmDisk|AlarmMemory, s.AlarmState())
+		require.True(t, s.alarmPausesReaders())
 
-	resumed := make(chan bool, 1)
-	start := time.Now()
-	go func() { resumed <- s.parkReaderWhileAlarmed(conn) }()
-	time.Sleep(50 * time.Millisecond)
+		resumed := make(chan bool, 1)
+		start := time.Now()
+		go func() { resumed <- s.parkReaderWhileAlarmed(conn) }()
+		synctest.Wait() // the reader is parked
 
-	rss = 100
-	s.sampleAlarmsOnce()
-	require.Equal(t, AlarmDisk, s.AlarmState(), "the journal arm still holds")
-	require.False(t, s.alarmPausesReaders())
-	select {
-	case probing := <-resumed:
-		require.False(t, probing, "woken by the clear, not by the liveness probe")
-		require.Less(t, time.Since(start), time.Second)
-	case <-time.After(2 * time.Second):
-		t.Fatal("parked reader not woken when memory cleared under a journal alarm")
-	}
+		rss = 100
+		s.sampleAlarmsOnce()
+		require.Equal(t, AlarmDisk, s.AlarmState(), "the journal arm still holds")
+		require.False(t, s.alarmPausesReaders())
+		select {
+		case probing := <-resumed:
+			require.False(t, probing, "woken by the clear, not by the liveness probe")
+			require.Less(t, time.Since(start), time.Second)
+		case <-time.After(2 * time.Second):
+			t.Fatal("parked reader not woken when memory cleared under a journal alarm")
+		}
+	})
 }

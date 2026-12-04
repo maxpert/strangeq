@@ -337,10 +337,7 @@ func TestEarlyTakeFloorAndCheckpointPassAParkedCommit(t *testing.T) {
 	}
 	requireApplyAheadAligned(t, leader)
 
-	rounds := 50
-	if testing.Short() {
-		rounds = 20
-	}
+	const rounds = 50
 	firstIndex, _ := earlyTakeLog(leader)
 	want := applyAheadMachine(t, ctx, leader)
 	c.files[1].hold()
@@ -366,25 +363,32 @@ func TestEarlyTakeFloorAndCheckpointPassAParkedCommit(t *testing.T) {
 	require.Equal(t, want, applyAheadMachine(t, ctx, leader))
 }
 
-// earlyTakeAdvance passes held syncs until the group holds the next job in
-// flight with its lock free (a checkpoint can sync under the lock).
+// earlyTakeAdvance lets the held job's sync through and passes held syncs
+// until the group holds its next job in flight with its lock free. Between
+// jobs a checkpoint can come due; it syncs its commit and snapshot records
+// under the group's lock, so a held sync whose frame appends no entries is
+// passed as well. The held frame says which kind it is, so nothing here
+// depends on when the group's lock happens to be free.
 func earlyTakeAdvance(t *testing.T, group *Group, file *applyAheadFile) {
 	t.Helper()
 	file.passOne(t)
-	for deadline := time.Now().Add(5 * time.Second); ; {
-		require.True(t, time.Now().Before(deadline), "the group never started its next job")
-		if group.mu.TryLock() {
-			busy := group.appending != nil
-			group.mu.Unlock()
-			if busy {
-				return
-			}
-		} else {
-			file.passOne(t)
-			continue
+	require.Eventually(t, func() bool {
+		file.mu.Lock()
+		defer file.mu.Unlock()
+		if file.blocked == 0 || file.pass != 0 {
+			return false // the writer is between syncs
 		}
-		time.Sleep(time.Millisecond)
-	}
+		if !file.heldFrameAppends(t) {
+			file.pass++
+			file.wake.Broadcast()
+			return false
+		}
+		if !group.mu.TryLock() {
+			return false
+		}
+		defer group.mu.Unlock()
+		return group.appending != nil
+	}, 5*time.Second, time.Millisecond, "the group never started its next job")
 }
 
 // T5: normal entries committed during a held append are answered before it

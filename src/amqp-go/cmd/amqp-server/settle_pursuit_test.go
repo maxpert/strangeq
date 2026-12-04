@@ -34,7 +34,7 @@ func TestRejectsOutliveAQuorumOutage(t *testing.T) {
 			return n > 0 && oldest >= 2*settleBound
 		}, 30*time.Second, time.Millisecond, "a reject is pursued past the commit bound")
 		for _, i := range stopped {
-			nodes[i].start(t, false)
+			nodes[i].start(t)
 		}
 	})
 }
@@ -62,7 +62,7 @@ func rejectThrough(t *testing.T, outage func(nodes []testClusterBroker, leader, 
 		require.NoError(t, err)
 	}
 	for i := range nodes {
-		nodes[i].start(t, false)
+		nodes[i].start(t)
 	}
 	setup := openClusterChannel(t, waitQueue(t, &nodes[0], "pursuit-ready", false))
 	for i := range nodes {

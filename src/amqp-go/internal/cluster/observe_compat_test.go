@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -8,12 +9,17 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/maxpert/amqp-go/internal/clusteradmin"
 	"github.com/maxpert/amqp-go/internal/clusterraft"
 	"github.com/maxpert/amqp-go/internal/clusterwire"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -23,6 +29,22 @@ func TestSubmitEachShardParallelOrderingBoundedConcurrencyAndCancellation(t *tes
 	t.Run("deterministic shard order with bounded concurrency", func(t *testing.T) {
 		const totalShards uint64 = 64
 		var inFlight, peak atomic.Int32
+		// The first maxSubmitShardWorkers shards hold until all of them are in
+		// flight at once, then finish in reverse ID order: shard i waits for
+		// shard i+1, so later shards finish earlier.
+		full := make(chan struct{})
+		var fullOnce sync.Once
+		finished := make([]chan struct{}, maxSubmitShardWorkers+2)
+		for i := range finished {
+			finished[i] = make(chan struct{})
+		}
+		hold := func(ch <-chan struct{}, what string) {
+			select {
+			case <-ch:
+			case <-time.After(10 * time.Second):
+				t.Error(what)
+			}
+		}
 		replies, err := submitEachShard(context.Background(), totalShards, func(_ context.Context, id uint64) ([]byte, error) {
 			cur := inFlight.Add(1)
 			for {
@@ -31,9 +53,19 @@ func TestSubmitEachShardParallelOrderingBoundedConcurrencyAndCancellation(t *tes
 					break
 				}
 			}
-			// Vary latency inversely with shard ID so later shards finish earlier.
-			time.Sleep(time.Duration(4-(id%4)) * time.Millisecond)
+			if cur == maxSubmitShardWorkers {
+				fullOnce.Do(func() { close(full) })
+			}
+			if id <= maxSubmitShardWorkers {
+				hold(full, "the first shards never ran all at once")
+				if id < maxSubmitShardWorkers {
+					hold(finished[id+1], "a later shard never finished")
+				}
+			}
 			inFlight.Add(-1)
+			if id <= maxSubmitShardWorkers {
+				close(finished[id])
+			}
 			return []byte(fmt.Sprintf("shard-%d", id)), nil
 		})
 		require.NoError(t, err)
@@ -41,8 +73,7 @@ func TestSubmitEachShardParallelOrderingBoundedConcurrencyAndCancellation(t *tes
 		for id := uint64(1); id <= totalShards; id++ {
 			require.Equal(t, fmt.Sprintf("shard-%d", id), string(replies[id-1]))
 		}
-		require.Greater(t, peak.Load(), int32(1), "submitEachShard must execute shards concurrently")
-		require.LessOrEqual(t, peak.Load(), int32(maxSubmitShardWorkers), "submitEachShard must bound worker concurrency")
+		require.Equal(t, int32(maxSubmitShardWorkers), peak.Load(), "submitEachShard runs maxSubmitShardWorkers shards at once and no more")
 	})
 
 	t.Run("error cancels sibling workers", func(t *testing.T) {
@@ -77,8 +108,8 @@ func TestSubmitEachShardParallelOrderingBoundedConcurrencyAndCancellation(t *tes
 		select {
 		case err := <-done:
 			require.ErrorIs(t, err, context.Canceled)
-		case <-time.After(2 * time.Second):
-			t.Fatal("submitEachShard did not return promptly after context cancellation")
+		case <-time.After(10 * time.Second): // a hang guard: only the cancellation ends the workers
+			t.Fatal("submitEachShard did not return after context cancellation")
 		}
 	})
 }
@@ -159,6 +190,11 @@ func TestObserveLivePeersDrainStateAndUnreachableTimeout(t *testing.T) {
 	blackholeLn, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = blackholeLn.Close() })
+	// asked receives once per status request the blackhole has read, whatever
+	// connection carried it: a pooled connection reused for a later query
+	// brings no new accept, and node1's other traffic to the peer (a watch)
+	// is not a status query.
+	asked := make(chan struct{}, 16)
 	go func() {
 		for {
 			conn, err := blackholeLn.Accept()
@@ -167,6 +203,12 @@ func TestObserveLivePeersDrainStateAndUnreachableTimeout(t *testing.T) {
 			}
 			// Hold connection open without responding until test ends.
 			t.Cleanup(func() { _ = conn.Close() })
+			go func() {
+				req, err := http.ReadRequest(bufio.NewReader(conn))
+				if err == nil && strings.HasSuffix(req.URL.Path, "/status") {
+					asked <- struct{}{}
+				}
+			}()
 		}
 	}()
 	addr3 := blackholeLn.Addr().String()
@@ -213,11 +255,35 @@ func TestObserveLivePeersDrainStateAndUnreachableTimeout(t *testing.T) {
 	require.Equal(t, []Peer{{ID: 1, Address: addr1}, {ID: 2, Address: addr2}, {ID: 3, Address: addr3}},
 		node1.catalog.view().Nodes, "the observed membership must be node1's committed catalog")
 
-	start := time.Now()
-	status, err := node1.Observe(t.Context())
-	elapsed := time.Since(start)
-	require.NoError(t, err)
-	require.Less(t, elapsed, 2*time.Second, "Observe must bound per-peer timeout so unreachable peers do not block")
+	// Only the per-peer bound ends a query to the blackholed peer: it fires
+	// once the blackhole holds the query's request, and never for the live
+	// peer. Without the bound the query would wait out the client's own
+	// request timeout and fail with that instead.
+	node1.observeDeadline = func(ctx context.Context, peer Peer) (context.Context, context.CancelFunc) {
+		ctx, cancel := context.WithCancel(ctx)
+		if peer.ID == 3 {
+			go func() {
+				select {
+				case <-asked:
+					cancel()
+				case <-ctx.Done():
+				}
+			}()
+		}
+		return ctx, cancel
+	}
+	observed := make(chan clusteradmin.Status, 1)
+	go func() {
+		status, err := node1.Observe(t.Context())
+		assert.NoError(t, err)
+		observed <- status
+	}()
+	var status clusteradmin.Status
+	select {
+	case status = <-observed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Observe waited on the unreachable peer")
+	}
 	require.Len(t, status.Nodes, 3)
 
 	// Peer 1 (local): running.
@@ -246,5 +312,5 @@ func TestObserveLivePeersDrainStateAndUnreachableTimeout(t *testing.T) {
 	require.Equal(t, DrainStateDraining, obs[1].Version.DrainState)
 	require.Equal(t, node2.ProtocolRange(), obs[1].Version.Protocol)
 	require.False(t, obs[2].Reachable)
-	require.Error(t, obs[2].Err)
+	require.ErrorIs(t, obs[2].Err, context.Canceled, "the per-peer bound ended the query")
 }

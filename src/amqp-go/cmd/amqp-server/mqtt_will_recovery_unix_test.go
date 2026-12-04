@@ -152,18 +152,20 @@ func TestMQTTWillRecoveredAfterBrokerSIGKILL(t *testing.T) {
 	crash := start()
 	crashedClient := connectProcessMQTT(t, cfg.MQTT.Address, "process-crash-client", true)
 	crash() // No MQTT or broker cleanup hooks run.
-	_, _ = crashedClient.read(t, 100*time.Millisecond)
+	// The killed process's socket is closed by the kernel: the read ends.
+	_, err = crashedClient.read(t, 10*time.Second)
+	require.Error(t, err)
 
 	crash = start()
 	observer := connectProcessMQTT(t, cfg.MQTT.Address, "will-observer", false)
 	require.NoError(t, mqtt.WritePacket(observer.conn, &mqtt.SubscribePacket{
 		PacketID: 1, Subscriptions: []mqtt.Subscription{{TopicFilter: "status/process-crash", QoS: 1}},
 	}, mqtt.ProtocolMQTT311))
-	reply, err := observer.read(t, 5*time.Second)
+	reply, err := observer.read(t, 10*time.Second)
 	require.NoError(t, err)
 	_, ok := reply.(*mqtt.SubAckPacket)
 	require.True(t, ok)
-	reply, err = observer.read(t, 5*time.Second)
+	reply, err = observer.read(t, 10*time.Second)
 	require.NoError(t, err)
 	recovered, ok := reply.(*mqtt.PublishPacket)
 	require.True(t, ok)
@@ -176,7 +178,7 @@ func TestMQTTWillRecoveredAfterBrokerSIGKILL(t *testing.T) {
 	require.NoError(t, mqtt.WritePacket(clearer.conn, &mqtt.PublishPacket{
 		Topic: "status/process-crash", Payload: nil, QoS: 1, Retain: true, PacketID: 2,
 	}, mqtt.ProtocolMQTT311))
-	reply, err = clearer.read(t, 5*time.Second)
+	reply, err = clearer.read(t, 10*time.Second)
 	require.NoError(t, err)
 	_, ok = reply.(*mqtt.PubAckPacket)
 	require.True(t, ok)
@@ -187,12 +189,30 @@ func TestMQTTWillRecoveredAfterBrokerSIGKILL(t *testing.T) {
 	require.NoError(t, mqtt.WritePacket(secondObserver.conn, &mqtt.SubscribePacket{
 		PacketID: 3, Subscriptions: []mqtt.Subscription{{TopicFilter: "status/process-crash", QoS: 1}},
 	}, mqtt.ProtocolMQTT311))
-	reply, err = secondObserver.read(t, 5*time.Second)
+	reply, err = secondObserver.read(t, 10*time.Second)
 	require.NoError(t, err)
 	_, ok = reply.(*mqtt.SubAckPacket)
 	require.True(t, ok)
-	if replay, err := secondObserver.read(t, 300*time.Millisecond); err == nil {
-		t.Fatalf("completed recovered Will replayed after another restart: %+v", replay)
+	// A Will the restart replayed was published by recovery before the
+	// listener opened (RecoverStoredWills), so it is the retained message,
+	// which the subscribe handler queues right after the SUBACK, before the
+	// session's next packet is read. The observer's own publish, delivered back
+	// to it (MQTT 3.1.1 has no No Local), is queued behind it in the same
+	// outbox, so the first PUBLISH the observer reads is the replay if there
+	// is one.
+	require.NoError(t, mqtt.WritePacket(secondObserver.conn, &mqtt.PublishPacket{
+		Topic: "status/process-crash", Payload: []byte("marker"), QoS: 1, PacketID: 4,
+	}, mqtt.ProtocolMQTT311))
+	for {
+		reply, err = secondObserver.read(t, 10*time.Second)
+		require.NoError(t, err)
+		if _, isAck := reply.(*mqtt.PubAckPacket); isAck {
+			continue
+		}
+		publish, ok := reply.(*mqtt.PublishPacket)
+		require.True(t, ok, "got %T", reply)
+		require.Equal(t, "marker", string(publish.Payload), "completed recovered Will replayed after another restart: %+v", publish)
+		break
 	}
 	crash()
 }

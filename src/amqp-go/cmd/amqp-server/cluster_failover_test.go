@@ -37,7 +37,7 @@ func testClusterAMQPInProcessLeaderLossKeepsGatewaySessionUnderLoad(t *testing.T
 		require.NoError(t, err)
 	}
 	for i := range nodes {
-		nodes[i].start(t, false)
+		nodes[i].start(t)
 	}
 	victim := waitShardLeader(t, nodes, queue, -1, true)
 	gateway := (victim + 1) % len(nodes)
@@ -266,7 +266,7 @@ func TestClusterAMQPThreeBrokerFailover(t *testing.T) {
 				require.NoError(t, err)
 			}
 			for i := range nodes {
-				nodes[i].start(t, false)
+				nodes[i].start(t)
 			}
 			leader := waitShardLeader(t, nodes, queue, -1, true)
 			victim := leader
@@ -297,7 +297,7 @@ func TestClusterAMQPThreeBrokerFailover(t *testing.T) {
 			checkpoint, _, ok := nodes[active].node.LocalQueueShardStatus(queue)
 			require.True(t, ok)
 
-			nodes[victim].start(t, false)
+			nodes[victim].start(t)
 			waitShardLeader(t, nodes, queue, -1, true)
 			require.Eventually(t, func() bool {
 				status, _, ok := nodes[victim].node.LocalQueueShardStatus(queue)

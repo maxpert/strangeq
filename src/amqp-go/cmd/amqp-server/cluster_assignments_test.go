@@ -109,7 +109,7 @@ func checkAssignmentCreditAndPendingDelivery(t *testing.T, replicaBodies, compre
 		nodes[i].close(t)
 	}
 	for i := range nodes {
-		nodes[i].start(t, false)
+		nodes[i].start(t)
 	}
 	for i := range nodes {
 		waitClusterBroker(t, &nodes[i])
@@ -138,7 +138,7 @@ func startAssignmentBrokers(t *testing.T, replicaBodies, compressBodies, dualStr
 		require.NoError(t, err)
 	}
 	for i := range nodes {
-		nodes[i].start(t, false)
+		nodes[i].start(t)
 	}
 	for i := range nodes {
 		waitClusterBroker(t, &nodes[i])
@@ -205,7 +205,7 @@ func TestExperimentalAssignmentsRecoverAnUnsentFlightAcrossLeaderLossAndRestart(
 		nodes[i].close(t)
 	}
 	for i := range nodes {
-		nodes[i].start(t, false)
+		nodes[i].start(t)
 	}
 	for i := range nodes {
 		waitClusterBroker(t, &nodes[i])

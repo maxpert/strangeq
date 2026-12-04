@@ -5,6 +5,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/maxpert/amqp-go/protocol"
@@ -144,26 +145,28 @@ func TestWire_WriteLocked_WriteErrorClosesConnection(t *testing.T) {
 // that never reads fails with a timeout error within the configured write
 // timeout instead of blocking forever.
 func TestWire_WriteBuffers_HonoursDeadline(t *testing.T) {
-	srv := newWriteDeadlineServer()
-	srv.writeTimeoutOverride = 50 * time.Millisecond
+	synctest.Test(t, func(t *testing.T) {
+		srv := newWriteDeadlineServer()
+		srv.writeTimeoutOverride = 50 * time.Millisecond
 
-	clientConn, serverConn := net.Pipe()
-	defer clientConn.Close()
-	defer serverConn.Close()
-	conn := protocol.NewConnection(serverConn)
-	// Nobody reads clientConn: every write blocks until the deadline fires.
+		clientConn, serverConn := net.Pipe()
+		defer clientConn.Close()
+		defer serverConn.Close()
+		conn := protocol.NewConnection(serverConn)
+		// Nobody reads clientConn: every write blocks until the deadline fires.
 
-	bufs := net.Buffers{make([]byte, 64<<10)}
-	start := time.Now()
-	err := srv.writeBuffers(conn, &bufs)
-	elapsed := time.Since(start)
+		bufs := net.Buffers{make([]byte, 64<<10)}
+		start := time.Now()
+		err := srv.writeBuffers(conn, &bufs)
+		elapsed := time.Since(start)
 
-	require.Error(t, err, "write to a non-reading peer must fail")
-	assert.Less(t, elapsed, 1*time.Second, "write must be bounded by the deadline")
-	var ne net.Error
-	require.True(t, errors.As(err, &ne) && ne.Timeout(),
-		"error must be a network timeout, got %v", err)
-	assert.True(t, conn.Closed.Load(), "timed-out write must mark the connection closed")
+		require.Error(t, err, "write to a non-reading peer must fail")
+		assert.Equal(t, srv.writeTimeoutOverride, elapsed, "the write fails exactly at its deadline")
+		var ne net.Error
+		require.True(t, errors.As(err, &ne) && ne.Timeout(),
+			"error must be a network timeout, got %v", err)
+		assert.True(t, conn.Closed.Load(), "timed-out write must mark the connection closed")
+	})
 }
 
 // TestWire_WriteFrame_UsesDeadlineHelper verifies writeFrame round-trips a frame

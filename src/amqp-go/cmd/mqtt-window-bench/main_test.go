@@ -291,16 +291,21 @@ func fakeBroker(t *testing.T) string {
 	return ln.Addr().String()
 }
 
+// A stall ends the run: the run and its drain are an hour long, so the run
+// returns only because the stall stopped it.
 func TestStallTimeoutReportsAndStops(t *testing.T) {
 	cfg := config{
 		endpoint: fakeBroker(t), transport: "tcp", wsPath: "/mqtt", httpAPI: "strangeq",
 		publishers: 1, window: 4, size: 64, subscribers: 1, subQoS: 1,
-		duration: 20 * time.Second, drainTimeout: 20 * time.Second, stall: 300 * time.Millisecond,
+		duration: time.Hour, drainTimeout: time.Hour, stall: 300 * time.Millisecond,
 	}
-	started := time.Now()
-	rep := run(&cfg, io.Discard)
-	if took := time.Since(started); took > 3*time.Second {
-		t.Fatalf("stall took %s to report", took)
+	done := make(chan report, 1)
+	go func() { done <- run(&cfg, io.Discard) }()
+	var rep report
+	select {
+	case rep = <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the stall did not stop the run")
 	}
 	if !rep.Stalled || rep.exitCode() != 3 || len(rep.Fail) != 1 || !strings.Contains(rep.Fail[0], "stalled") {
 		t.Fatalf("report stalled=%v exit=%d fail=%v", rep.Stalled, rep.exitCode(), rep.Fail)
@@ -653,22 +658,40 @@ func TestAtMostOnceLossIsReportedNotFailed(t *testing.T) {
 	}
 }
 
+// An at-most-once subscriber settles quietPeriod after the later of the work's
+// end and its last receive; a QoS 1 subscriber missing messages never settles.
 func TestAtMostOnceDrainEndsAfterQuietPeriod(t *testing.T) {
-	b := testBench(config{subQoS: 0, drainTimeout: 20 * time.Second})
+	b := testBench(config{subQoS: 0})
 	tr := addSubscriber(b, true).tracker
 	tr.setExpected([]uint64{5}) // never all delivered
-	workEnd := time.Now().Add(-quietPeriod + 100*time.Millisecond)
-	start := time.Now()
-	if !b.awaitDrain(workEnd) {
-		t.Fatal("quiet at-most-once subscriber did not settle")
+	workEnd := time.Unix(1000, 0)
+	for _, c := range []struct {
+		now         time.Time
+		lastReceive int64 // 0: nothing received
+		settled     bool
+		why         string
+	}{
+		{workEnd.Add(quietPeriod - time.Nanosecond), 0, false, "quiet for less than quietPeriod after the work ended"},
+		{workEnd.Add(quietPeriod), 0, true, "quiet for quietPeriod after the work ended"},
+		{workEnd.Add(quietPeriod), workEnd.Add(time.Second).UnixNano(), false, "a receive after the work ended restarts the quiet period"},
+		{workEnd.Add(time.Second + quietPeriod), workEnd.Add(time.Second).UnixNano(), true, "quiet for quietPeriod after the last receive"},
+	} {
+		tr.lastReceive.Store(c.lastReceive)
+		if settled, drained := b.drainState(c.now, workEnd); settled != c.settled || !drained {
+			t.Fatalf("%s: settled=%v drained=%v", c.why, settled, drained)
+		}
 	}
-	if took := time.Since(start); took > 2*time.Second || took < 50*time.Millisecond {
-		t.Fatalf("settled after %s", took)
+	tr.lastReceive.Store(0)
+	if !b.awaitDrain(time.Now().Add(-quietPeriod)) {
+		t.Fatal("a quiet at-most-once subscriber did not settle")
 	}
-	q := testBench(config{subQoS: 1, drainTimeout: 300 * time.Millisecond})
+	q := testBench(config{subQoS: 1})
 	addSubscriber(q, false).tracker.setExpected([]uint64{5})
-	if q.awaitDrain(time.Now().Add(-quietPeriod)) {
-		t.Fatal("a QoS 1 subscriber missing messages drained")
+	if settled, _ := q.drainState(workEnd.Add(time.Hour), workEnd); settled {
+		t.Fatal("a QoS 1 subscriber missing messages settled")
+	}
+	if q.awaitDrain(time.Now().Add(-time.Hour)) {
+		t.Fatal("a QoS 1 subscriber missing messages drained after its drain timeout")
 	}
 }
 

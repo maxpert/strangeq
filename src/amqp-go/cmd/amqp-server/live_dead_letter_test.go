@@ -27,7 +27,7 @@ func TestLiveDeadLetterMovesByReferenceExactlyOnce(t *testing.T) {
 		require.NoError(t, err)
 	}
 	for i := range nodes {
-		nodes[i].start(t, false)
+		nodes[i].start(t)
 	}
 	for i := range nodes {
 		waitClusterBroker(t, &nodes[i])
@@ -72,8 +72,8 @@ func TestLiveDeadLetterMovesByReferenceExactlyOnce(t *testing.T) {
 	stop := make(chan struct{})
 	defer close(stop)
 	for i := range sources {
-		p := proofStartPublisher(t, openClusterChannel(t, client.dial(t)), sources[i], size, count, 128, 0, stop)
-		proofWaitFor(t, time.Minute, "confirms", func() bool { return p.acked.Load()+p.nacked.Load() == count })
+		p := proofStartPublisher(t, openClusterChannel(t, client.dial(t)), sources[i], size, count, 128, stop)
+		require.Eventually(t, func() bool { return p.acked.Load()+p.nacked.Load() == count }, time.Minute, 20*time.Millisecond, "confirms")
 		require.Zero(t, p.nacked.Load())
 	}
 
@@ -98,18 +98,27 @@ func TestLiveDeadLetterMovesByReferenceExactlyOnce(t *testing.T) {
 		defer c.mu.Unlock()
 		return len(c.seen)
 	}
-	proofWaitFor(t, time.Minute, "a third of the cross-shard dead letters", func() bool { return distinct(consumers[0]) >= count/3 })
+	require.Eventually(t, func() bool { return distinct(consumers[0]) >= count/3 }, time.Minute, 20*time.Millisecond, "a third of the cross-shard dead letters")
 	victimBroker := nodes[victim].broker.Broker.(*server.ClusterBroker)
 	nodes[victim].close(t)
 	lends, refMoves := victimBroker.DeadLetterLends(), victimBroker.DeadLetterRefMoves()
-	nodes[victim].start(t, false)
+	nodes[victim].start(t)
 	waitClusterBroker(t, &nodes[victim])
 
-	proofWaitFor(t, 2*time.Minute, "every dead letter in its DLQ", func() bool {
+	require.Eventually(t, func() bool {
 		return distinct(consumers[0]) == count && distinct(consumers[1]) == count
-	})
-	// A late second copy would show up as a delivery that isn't a redelivery.
-	time.Sleep(time.Second)
+	}, 2*time.Minute, 20*time.Millisecond, "every dead letter in its DLQ")
+	// Once a source is drained it makes no further dead-letter copy, and once
+	// a DLQ is drained its consumer counted every copy it was given: a second
+	// stored copy shows up by now as a delivery that isn't a redelivery.
+	require.Eventually(t, func() bool {
+		for i := range sources {
+			if !dlDrained(t, client, sources[i]) || !dlDrained(t, client, dlqs[i]) {
+				return false
+			}
+		}
+		return true
+	}, 30*time.Second, 100*time.Millisecond, "sources and DLQs drain")
 	for i, c := range consumers {
 		require.Zero(t, c.corrupt.Load(), "pair %d: corrupted bodies", i)
 		first, _ := c.firstBad.Load().(string)
@@ -127,19 +136,6 @@ func TestLiveDeadLetterMovesByReferenceExactlyOnce(t *testing.T) {
 	}
 	require.Positive(t, lends, "the cross-shard pair must lend into its live DLQ")
 	require.Positive(t, refMoves, "the same-shard pair must move by reference into its live DLQ")
-	require.Eventually(t, func() bool {
-		for i := range sources {
-			r, u, ok := dlDepth(t, client, sources[i])
-			if !ok || r+u != 0 {
-				return false
-			}
-			r, u, ok = dlDepth(t, client, dlqs[i])
-			if !ok || r+u != 0 {
-				return false
-			}
-		}
-		return true
-	}, 30*time.Second, 100*time.Millisecond, "sources and DLQs drain")
 	t.Logf("rejected=%d lends=%d ref-moves=%d redelivered=%d/%d", rejected.Load(), lends, refMoves,
 		consumers[0].redelivered.Load(), consumers[1].redelivered.Load())
 }

@@ -463,6 +463,13 @@ func TestNodeDrainUndrainAndBalanceLeadersEndToEnd(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
+	// A plan's digest binds the catalog epoch, and every leader reports its
+	// group's configuration to the catalog once after the cluster forms, each
+	// report a new epoch: a report that lands between a plan and its execute
+	// is a plan made stale, refused as designed. Once every report has landed
+	// only this test's own operations change the catalog.
+	awaitPlacementsReported(t, nodes)
+
 	// Plan drain for node 1.
 	plan, err := nodes[0].PlanOperation(ctx, PlanRequest{Action: ActionDrainForUpgrade, NodeID: "1"})
 	require.NoError(t, err)
@@ -526,4 +533,29 @@ func TestNodeDrainUndrainAndBalanceLeadersEndToEnd(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, "completed", balRes.Status)
+}
+
+// awaitPlacementsReported waits until nodes[0]'s catalog holds, for every
+// group, the configuration index its leader has.
+func awaitPlacementsReported(t *testing.T, nodes []*Node) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		v := nodes[0].view()
+		for _, p := range append([]placement{v.Catalog}, v.Placements...) {
+			reported := false
+			for _, n := range nodes {
+				g := n.group(p.Group)
+				if g == nil {
+					continue
+				}
+				if st := g.Status(); st.Leader == n.cfg.Peer.ID && st.ConfigIndex == p.Index {
+					reported = true
+				}
+			}
+			if !reported {
+				return false
+			}
+		}
+		return true
+	}, 10*time.Second, 10*time.Millisecond, "every leader's configuration is in the catalog")
 }

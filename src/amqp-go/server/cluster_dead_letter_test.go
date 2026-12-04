@@ -453,8 +453,11 @@ type projectedDeadLetterFixture struct {
 	views *ExchangeProjection
 }
 
-func (f *projectedDeadLetterFixture) LocalReplica(string) (uint64, bool, bool) { return 1, true, true }
-func (f *projectedDeadLetterFixture) ShardViews() any                          { return f.views }
+func (f *projectedDeadLetterFixture) LocalReplica(string) (shard uint64, hosted, running bool) {
+	return 1, true, true
+}
+
+func (f *projectedDeadLetterFixture) ShardViews() any { return f.views }
 
 // A dead letter routes on the node's applied copy of its exchange, as RabbitMQ's
 // dead-letter worker routes on its node's projection. Here the exchange's fenced read

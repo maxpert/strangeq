@@ -72,7 +72,7 @@ func streamSnapshot(ctx context.Context, src snapshotSource, peer snapshotPeer, 
 		switch {
 		case err != nil:
 			failures++
-			if failures <= snapshotChunkRetries && !sleepCtx(ctx, snapshotChunkBackoff<<(failures-1)) {
+			if failures <= snapshotChunkRetries && !snapshotBackoff(ctx, snapshotChunkBackoff<<(failures-1)) {
 				return ctx.Err()
 			}
 		case next > total:
@@ -154,6 +154,9 @@ func prepareSnapshotTokens(group *clusterraft.Group, messages []*pb.Message) err
 	}
 	return nil
 }
+
+// snapshotBackoff waits out a failed chunk's backoff. Tests replace it.
+var snapshotBackoff = sleepCtx
 
 func sleepCtx(ctx context.Context, d time.Duration) bool {
 	timer := time.NewTimer(d)

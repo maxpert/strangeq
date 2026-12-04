@@ -20,7 +20,7 @@ func openLocalQueueNode(t *testing.T) *Node {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = n.Close() })
 	require.Eventually(t, func() bool { g := n.group(1); return g != nil && g.Leader() == n.cfg.Peer.ID },
-		5*time.Second, 10*time.Millisecond)
+		10*time.Second, 10*time.Millisecond)
 	return n
 }
 
@@ -70,7 +70,7 @@ func TestLocalReadinessWaitAllocatesOnlyTheLeadersWait(t *testing.T) {
 	peer := testing.AllocsPerRun(1000, func() {
 		wire, err := n.WaitCommand(ctx, request)
 		require.NoError(t, err)
-		require.Equal(t, byte(committed), wire[0])
+		require.Equal(t, committed, wire[0])
 	})
 	nodeBound := testing.AllocsPerRun(1000, func() { context.AfterFunc(n.ctx, func() {})() })
 	local := testing.AllocsPerRun(1000, func() {

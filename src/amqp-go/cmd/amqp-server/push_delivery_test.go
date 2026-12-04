@@ -32,9 +32,6 @@ type pushEnv struct {
 
 func newPushCluster(t *testing.T, shards uint64) *pushEnv {
 	t.Helper()
-	if testing.Short() {
-		t.Skip("push-delivery proofs run 3-node clusters")
-	}
 	e := &pushEnv{t: t, nodes: newTestCluster(t, 3, 3, shards)}
 	e.brokers = make([]*server.ClusterBroker, len(e.nodes))
 	for i := range e.nodes {
@@ -47,9 +44,6 @@ func newPushCluster(t *testing.T, shards uint64) *pushEnv {
 
 func newPushLocal(t *testing.T) *pushEnv {
 	t.Helper()
-	if testing.Short() {
-		t.Skip("push-delivery proofs move thousands of messages")
-	}
 	e := &pushEnv{t: t, nodes: newTestCluster(t, 1, 1, 1), local: true}
 	e.nodes[0].config.Cluster = config.ClusterConfig{Local: true, Shards: 1}
 	e.nodes[0].config.Storage.Durability = interfaces.DurabilityProcess
@@ -222,8 +216,8 @@ func TestLeaderFailoverRedeliversUnackedOnce(t *testing.T) {
 	// consumeFirst reads the first 60 deliveries in order, acks all but every
 	// eighth, and waits until the committed depth shows the acks and the full
 	// prefetch window assigned.
-	consumeFirst := func(t *testing.T, env *pushEnv, gw *testClusterBroker, queue string, total int, rec pushRecord) (deliveries <-chan amqp.Delivery, held []amqp.Delivery) {
-		conn := gw.dial(t)
+	consumeFirst := func(t *testing.T, gw *testClusterBroker, queue string, total int, rec pushRecord) (conn *amqp.Connection, deliveries <-chan amqp.Delivery, held []amqp.Delivery) {
+		conn = gw.dial(t)
 		pub := openClusterChannel(t, conn)
 		consDeclare(t, pub, queue, nil)
 		require.NoError(t, consPublish(pub, queue, 0, total, 1024))
@@ -241,7 +235,7 @@ func TestLeaderFailoverRedeliversUnackedOnce(t *testing.T) {
 			require.NoError(t, d.Ack(false))
 		})
 		waitClusterQueueDepth(t, gw, queue, uint64(total-acked-prefetch), prefetch)
-		return deliveries, held
+		return conn, deliveries, held
 	}
 
 	t.Run("leader lost, gateway survives", func(t *testing.T) {
@@ -249,7 +243,7 @@ func TestLeaderFailoverRedeliversUnackedOnce(t *testing.T) {
 		env := newPushCluster(t, 1)
 		gw, leader := env.gateway(queue)
 		rec := pushRecord{}
-		deliveries, held := consumeFirst(t, env, gw, queue, total, rec)
+		conn, deliveries, held := consumeFirst(t, gw, queue, total, rec)
 		require.Len(t, held, 8)
 
 		env.nodes[leader].close(t)
@@ -270,14 +264,20 @@ func TestLeaderFailoverRedeliversUnackedOnce(t *testing.T) {
 				t.Fatalf("delivered %d of %d after the leader loss", len(rec), total)
 			}
 		}
-	quiet:
+		// Every redelivery the loss caused is queued ahead of a marker
+		// published now.
+		marker, err := conn.Channel()
+		require.NoError(t, err)
+		require.NoError(t, marker.PublishWithContext(t.Context(), "", queue, false, false, amqp.Publishing{Body: consBody(consMarker, 8)}))
+		require.NoError(t, marker.Close())
 		for {
-			select {
-			case d := <-deliveries:
-				receive(d)
-			case <-time.After(1500 * time.Millisecond):
-				break quiet
+			d, ok := <-deliveries
+			require.True(t, ok, "the consumer stream must survive the leader loss")
+			if consSeq(d) == consMarker {
+				require.NoError(t, d.Ack(false))
+				break
 			}
+			receive(d)
 		}
 
 		redelivered := 0
@@ -304,13 +304,14 @@ func TestLeaderFailoverRedeliversUnackedOnce(t *testing.T) {
 		env := newPushCluster(t, 1)
 		gw, leader := env.gateway(queue)
 		rec := pushRecord{}
-		_, held := consumeFirst(t, env, gw, queue, total, rec)
+		_, _, held := consumeFirst(t, gw, queue, total, rec)
 		require.Len(t, held, 8)
 
 		gwIndex := (leader + 1) % 3
 		env.nodes[gwIndex].close(t)
 		survivor := &env.nodes[leader]
-		ch := openClusterChannel(t, survivor.dial(t))
+		survivorConn := survivor.dial(t)
+		ch := openClusterChannel(t, survivorConn)
 		again := consConsume(t, ch, queue, 200, false)
 
 		// Everything not acknowledged comes back: the 8 held, the 8 assigned
@@ -324,7 +325,7 @@ func TestLeaderFailoverRedeliversUnackedOnce(t *testing.T) {
 			order = append(order, got.add(d))
 			require.NoError(t, d.Ack(false))
 		})
-		consExpectNone(t, again, time.Second, "no further redelivery")
+		consExpectNone(t, survivorConn, queue, again, true, "no further redelivery")
 		require.True(t, slices.IsSorted(order), "redelivered in publish order: %v", order)
 		flagged := 0
 		for _, seq := range order {
@@ -418,11 +419,11 @@ func pushWirePrefetch(t *testing.T, env *pushEnv) {
 		require.Equal(t, i, consSeq(d))
 		held = append(held, d)
 	})
-	consExpectNone(t, deliveries, 500*time.Millisecond, "a sixth unacked delivery")
+	// The committed state holds the consumer's assignments: five, no sixth.
+	waitClusterQueueDepth(t, gw, queue, 15, 5)
 	require.NoError(t, held[0].Ack(false))
 	consRecv(t, deliveries, 1, func(_ int, d amqp.Delivery) { require.Equal(t, 5, consSeq(d)) })
-	consExpectNone(t, deliveries, 300*time.Millisecond, "one ack frees one delivery")
-	waitClusterQueueDepth(t, gw, queue, 14, 5)
+	waitClusterQueueDepth(t, gw, queue, 14, 5) // one ack frees one delivery
 	for _, d := range held[1:] {
 		require.NoError(t, d.Ack(false))
 	}
@@ -436,7 +437,7 @@ func pushWirePrefetch(t *testing.T, env *pushEnv) {
 func pushWireQosChange(t *testing.T, env *pushEnv) {
 	const queue = "push-wire-qos"
 	defer pushNoClaims(t, env)()
-	_, conn := pushWireQueue(t, env, queue, 30)
+	gw, conn := pushWireQueue(t, env, queue, 30)
 	ch := openClusterChannel(t, conn)
 	deliveries := consConsume(t, ch, queue, 2, false)
 	var held []amqp.Delivery
@@ -446,22 +447,22 @@ func pushWireQosChange(t *testing.T, env *pushEnv) {
 			held = append(held, d)
 		})
 	}
+	// The committed state holds the consumers' assignments.
 	take(2)
-	consExpectNone(t, deliveries, 300*time.Millisecond, "prefetch 2")
+	waitClusterQueueDepth(t, gw, queue, 28, 2) // prefetch 2
 	require.NoError(t, ch.Qos(6, 0, false))
-	consExpectNone(t, deliveries, 300*time.Millisecond, "a raised prefetch leaves the running consumer at 2")
 	require.NoError(t, held[0].Ack(false))
 	take(1)
-	consExpectNone(t, deliveries, 300*time.Millisecond, "prefetch 2 refilled")
+	waitClusterQueueDepth(t, gw, queue, 27, 2) // a raised prefetch leaves the running consumer at 2
 	require.NoError(t, ch.Qos(1, 0, false))
 	require.NoError(t, held[1].Ack(false))
 	take(1)
-	consExpectNone(t, deliveries, 300*time.Millisecond, "a lowered prefetch leaves the running consumer at 2")
+	waitClusterQueueDepth(t, gw, queue, 26, 2) // a lowered prefetch leaves the running consumer at 2
 	// The channel's next consumer starts at the prefetch set last.
 	next, err := ch.Consume(queue, "", false, false, false, false, nil)
 	require.NoError(t, err)
 	consRecv(t, next, 1, func(_ int, d amqp.Delivery) { require.Equal(t, len(held), consSeq(d)) })
-	consExpectNone(t, next, 300*time.Millisecond, "the new consumer's prefetch of 1")
+	waitClusterQueueDepth(t, gw, queue, 25, 3) // the new consumer's prefetch of 1
 }
 
 func pushWireMultipleAck(t *testing.T, env *pushEnv) {
@@ -571,7 +572,7 @@ func pushWireCancel(t *testing.T, env *pushEnv) {
 		require.False(t, d.Redelivered)
 		require.NoError(t, d.Ack(false))
 	})
-	consExpectNone(t, again, 300*time.Millisecond, "the cancelled consumer's unacked deliveries stay with its channel")
+	consExpectNone(t, conn, queue, again, true, "the canceled consumer's unacked deliveries stay with its channel")
 	waitClusterQueueDepth(t, gw, queue, 0, 2)
 	require.False(t, ch.IsClosed())
 
@@ -636,7 +637,7 @@ func pushWireGetMixed(t *testing.T, env *pushEnv) {
 	require.True(t, ok)
 	require.Equal(t, 2, consSeq(got))
 	require.False(t, got.Redelivered)
-	consExpectNone(t, deliveries, 300*time.Millisecond, "the get does not free push credit")
+	waitClusterQueueDepth(t, gw, queue, 3, 3) // the get does not free push credit
 	require.NoError(t, got.Ack(false))
 	for _, d := range pushed {
 		require.NoError(t, d.Ack(false))
@@ -661,7 +662,7 @@ func pushWireNoAck(t *testing.T, env *pushEnv) {
 		require.Equal(t, i, consSeq(d))
 		require.False(t, d.Redelivered)
 	})
-	consExpectNone(t, deliveries, 300*time.Millisecond, "after the queue drained")
+	consExpectNone(t, conn, queue, deliveries, false, "after the queue drained")
 	waitClusterQueueDepth(t, gw, queue, 0, 0)
 }
 

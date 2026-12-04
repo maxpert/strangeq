@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
@@ -204,19 +205,21 @@ func TestBorrowReleaseLeadershipLossMidWindowEndsWorkerAndNewLeaderDrains(t *tes
 }
 
 func TestBorrowReleaseTransientReadFailureBacksOffAndRecovers(t *testing.T) {
-	f := newBorrowFixture(t, 3)
-	f.readErr = errors.New("transient")
-	b := NewClusterBroker(f)
-	go func() {
-		time.Sleep(250 * time.Millisecond)
-		f.mu.Lock()
-		f.readErr = nil
-		f.mu.Unlock()
-	}()
-	start := time.Now()
-	runBorrowShardToEnd(t, b, f)
-	require.GreaterOrEqual(t, time.Since(start), 250*time.Millisecond, "the worker keeps retrying the read until it works")
-	require.Zero(t, f.outboxLen())
+	synctest.Test(t, func(t *testing.T) {
+		f := newBorrowFixture(t, 3)
+		f.readErr = errors.New("transient")
+		b := NewClusterBroker(f)
+		go func() {
+			time.Sleep(250 * time.Millisecond)
+			f.mu.Lock()
+			f.readErr = nil
+			f.mu.Unlock()
+		}()
+		start := time.Now()
+		runBorrowShardToEnd(t, b, f)
+		require.GreaterOrEqual(t, time.Since(start), 250*time.Millisecond, "the worker keeps retrying the read until it works")
+		require.Zero(t, f.outboxLen())
+	})
 }
 
 // Pages that fail against one custodian in the same wave are one failure, not
@@ -245,37 +248,39 @@ func TestBorrowReleaseConcurrentCustodianFailuresBackOffOneStep(t *testing.T) {
 // below it, and the worker keeps its backoffs for them instead of returning
 // and being restarted blind.
 func TestBorrowReleaseEmptyPagePastCursorRescansFailedEntries(t *testing.T) {
-	const entries = 65
-	f := newBorrowFixtureFor(t, entries, func(id uint64) uint64 {
-		if id <= 64 {
-			return borrowTestCustodianA
+	synctest.Test(t, func(t *testing.T) {
+		const entries = 65
+		f := newBorrowFixtureFor(t, entries, func(id uint64) uint64 {
+			if id <= 64 {
+				return borrowTestCustodianA
+			}
+			return borrowTestCustodianB
+		})
+		f.releaseErr = func(call int) error {
+			if call <= 2 {
+				return errors.New("custodian unreachable")
+			}
+			return nil
 		}
-		return borrowTestCustodianB
+		f.beforeRead = func(read int) {
+			if read != 2 {
+				return
+			}
+			require.Eventually(t, func() bool { return f.callsTo(borrowTestCustodianA) >= 1 }, 5*time.Second, time.Millisecond)
+			time.Sleep(20 * time.Millisecond)
+			clearCommand, err := clusterqueue.EncodeClearBorrowReleases([]clusterqueue.BorrowRelease{{Custodian: borrowTestCustodianB, DeadLetter: entries, Queue: borrowTestQueue}})
+			require.NoError(t, err)
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			reply, err := clusterqueue.DecodeResponse(f.borrower.Apply(clearCommand))
+			require.NoError(t, err)
+			require.NoError(t, reply.Err())
+		}
+		b := NewClusterBroker(f)
+		start := time.Now()
+		runBorrowShardToEnd(t, b, f)
+		require.Zero(t, f.outboxLen(), "the worker keeps going until the failed entries are released")
+		require.Equal(t, 3, f.callsTo(borrowTestCustodianA), "two failures and the Release that applied, none while backed off")
+		require.GreaterOrEqual(t, time.Since(start), 280*time.Millisecond, "the custodian backoffs of 100 and 200 ms were kept")
 	})
-	f.releaseErr = func(call int) error {
-		if call <= 2 {
-			return errors.New("custodian unreachable")
-		}
-		return nil
-	}
-	f.beforeRead = func(read int) {
-		if read != 2 {
-			return
-		}
-		require.Eventually(t, func() bool { return f.callsTo(borrowTestCustodianA) >= 1 }, 5*time.Second, time.Millisecond)
-		time.Sleep(20 * time.Millisecond)
-		clearCommand, err := clusterqueue.EncodeClearBorrowReleases([]clusterqueue.BorrowRelease{{Custodian: borrowTestCustodianB, DeadLetter: entries, Queue: borrowTestQueue}})
-		require.NoError(t, err)
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		reply, err := clusterqueue.DecodeResponse(f.borrower.Apply(clearCommand))
-		require.NoError(t, err)
-		require.NoError(t, reply.Err())
-	}
-	b := NewClusterBroker(f)
-	start := time.Now()
-	runBorrowShardToEnd(t, b, f)
-	require.Zero(t, f.outboxLen(), "the worker keeps going until the failed entries are released")
-	require.Equal(t, 3, f.callsTo(borrowTestCustodianA), "two failures and the Release that applied, none while backed off")
-	require.GreaterOrEqual(t, time.Since(start), 280*time.Millisecond, "the custodian backoffs of 100 and 200 ms were kept")
 }

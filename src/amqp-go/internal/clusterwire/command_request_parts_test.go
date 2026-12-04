@@ -17,15 +17,10 @@ func (send commandPartsTransport) RoundTrip(request *http.Request) (*http.Respon
 	return send(request)
 }
 
+// fixtureGroupCommand sends body for group to a fixed peer address the test's
+// transport answers.
 func fixtureGroupCommand(client *Client, ctx context.Context, group uint64, body []byte) ([]byte, error) {
-	const address = "127.0.0.1:8817"
-	if command, ok := any(client).(interface {
-		CommandForGroup(context.Context, string, uint64, []byte) ([]byte, error)
-	}); ok {
-		return command.CommandForGroup(ctx, address, group, body)
-	}
-	wire := binary.BigEndian.AppendUint64(make([]byte, 0, 8+len(body)), group)
-	return client.Command(ctx, address, append(wire, body...))
+	return client.CommandForGroup(ctx, "127.0.0.1:8817", group, body)
 }
 
 func TestPeerGroupCommandDoesNotAllocateAJoinedRequestBody(t *testing.T) {
@@ -36,17 +31,22 @@ func TestPeerGroupCommandDoesNotAllocateAJoinedRequestBody(t *testing.T) {
 	body := bytes.Repeat([]byte{7, 8, 9, 0}, 16<<10)
 	wire := append(binary.BigEndian.AppendUint64(nil, group), body...)
 	wantDigest := bodyDigest(wire)
-	checkWire := true
+	probe := false
 	client.rpc.Transport = commandPartsTransport(func(req *http.Request) (*http.Response, error) {
 		defer req.Body.Close()
-		if checkWire {
-			got, err := io.ReadAll(req.Body)
-			require.NoError(t, err)
-			require.EqualValues(t, len(wire), req.ContentLength)
-			require.True(t, bytes.Equal(wire, got), "the outgoing request must preserve the existing group and command bytes")
+		if probe {
+			// Change the caller's last byte before the body is read: a request
+			// that reads the caller's payload in place sends the new byte, a
+			// joined copy made before the round trip still holds the old one.
+			body[len(body)-1] ^= 0xff
+			wire[len(wire)-1] ^= 0xff
+		}
+		got, err := io.ReadAll(req.Body)
+		require.NoError(t, err)
+		require.EqualValues(t, len(wire), req.ContentLength)
+		require.True(t, bytes.Equal(wire, got), "the request must carry the group and the caller's command bytes as they are when sent")
+		if !probe {
 			require.Equal(t, wantDigest, req.Header.Get(headerDigest))
-		} else if _, err := io.Copy(io.Discard, req.Body); err != nil {
-			return nil, err
 		}
 		headers := http.Header{}
 		auth := credentials{timestamp: req.Header.Get(headerTime), nonce: req.Header.Get(headerNonce)}
@@ -55,17 +55,9 @@ func TestPeerGroupCommandDoesNotAllocateAJoinedRequestBody(t *testing.T) {
 	})
 	_, err = fixtureGroupCommand(client, t.Context(), group, body)
 	require.NoError(t, err)
-	checkWire = false
-	measure := testing.Benchmark(func(b *testing.B) {
-		b.ReportAllocs()
-		for b.Loop() {
-			if _, err := fixtureGroupCommand(client, b.Context(), group, body); err != nil {
-				b.Fatal(err)
-			}
-		}
-	})
-	require.Less(t, measure.AllocedBytesPerOp(), int64(len(body)/4),
-		"peer routing must send the caller's payload without allocating a concatenated request")
+	probe = true
+	_, err = fixtureGroupCommand(client, t.Context(), group, body)
+	require.NoError(t, err, "peer routing must send the caller's payload without a concatenated copy")
 }
 
 func TestPeerGroupCommandReleasesCallerBodyWhenCanceled(t *testing.T) {

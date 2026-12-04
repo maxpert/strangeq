@@ -53,6 +53,9 @@ type journalGroupNode struct {
 	stageHook        func(step int) // Test seam: observes stageRefCheckpoint crash points.
 	fenceHook        func()         // Test seam: a pinned-body fence has enqueued its sync and is about to wait.
 	lastPressureKick atomic.Int64   // Unix ns of the last writer wake by kickPressureMaintenance.
+	// transferPackBytes replaces transferPackBytes as a received snapshot's
+	// pack limit when nonzero (JournalOptions.TransferPackBytes).
+	transferPackBytes int
 }
 
 type journalGroupState struct {

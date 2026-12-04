@@ -61,7 +61,9 @@ func TestStartStop_Repeated(t *testing.T) {
 	}
 }
 
-// TestShutdown_Bounded checks that Shutdown returns well within the 5 s budget.
+// TestShutdown_Bounded checks that Shutdown finishes inside its 5 s budget:
+// http.Server.Shutdown returns the context's error when the budget runs out
+// first, so a nil error is the proof, with no clock read.
 func TestShutdown_Bounded(t *testing.T) {
 	e := newEnv(t, false, func(cfg *config.AMQPConfig) {
 		cfg.Management.Port = freePort(t)
@@ -69,19 +71,8 @@ func TestShutdown_Bounded(t *testing.T) {
 	if err := e.mgmt.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	done := make(chan error, 1)
-	start := time.Now()
-	go func() { done <- e.mgmt.Shutdown(contextWithTimeout(5 * time.Second)) }()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("Shutdown: %v", err)
-		}
-		if elapsed := time.Since(start); elapsed > 5*time.Second {
-			t.Fatalf("Shutdown took %s, want < 5s", elapsed)
-		}
-	case <-time.After(6 * time.Second):
-		t.Fatalf("Shutdown did not return within 6s")
+	if err := e.mgmt.Shutdown(contextWithTimeout(5 * time.Second)); err != nil {
+		t.Fatalf("Shutdown did not finish inside its budget: %v", err)
 	}
 }
 

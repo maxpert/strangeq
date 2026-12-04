@@ -271,32 +271,28 @@ func TestSnapshotTransferRoundTrip(t *testing.T) {
 	e.requireSameBodies(true)
 }
 
-func TestSnapshotTransferRoundTripGiB(t *testing.T) {
-	if testing.Short() {
-		t.Skip("moves a GiB of bodies")
-	}
-	e := newXferEnv(t, journalServingExtentBytes, journalServingExtentBytes)
+// The serving-size round trip's body mix, scaled to the extent: the stream
+// spans five extents, so the sender reads across sealed extents and the
+// receiver's staging rotates its journal mid-stream, as with a GiB of bodies
+// in 256 MiB extents.
+func TestSnapshotTransferRoundTripAcrossExtents(t *testing.T) {
+	const extent = 16 << 20
+	e := newXferEnv(t, extent, extent)
 	var sizes []int
 	pattern := []int{1 << 10, 64 << 10, 1 << 20, 5 << 20, 300, 9 << 20}
-	for total := 0; total < 1<<30; {
+	for total := 0; total < 5*extent; {
 		size := pattern[len(sizes)%len(pattern)] + len(sizes)
 		sizes = append(sizes, size)
 		total += size
 	}
-	started := time.Now()
-	bytesSeeded := e.seedRecords(sizes)
-	require.GreaterOrEqual(t, bytesSeeded, int64(1<<30))
-	seeded := time.Since(started)
+	require.GreaterOrEqual(t, e.seedRecords(sizes), int64(5*extent))
 	msg := e.snapshotMessage()
 	tr := e.open(msg)
-	started = time.Now()
 	require.EqualValues(t, tr.Size(), xferPump(t, tr, e.follower, 4<<20, nil))
 	e.install(msg)
-	moved := time.Since(started)
-	e.requireSameBodies(false)
-	t.Logf("%d bodies, %d body bytes (stream %d bytes): seeded in %v, streamed and installed in %v (%.0f MiB/s)",
-		len(sizes), bytesSeeded, tr.Size(), seeded.Round(time.Millisecond), moved.Round(time.Millisecond),
-		float64(bytesSeeded)/(1<<20)/moved.Seconds())
+	e.requireSameBodies(true)
+	require.GreaterOrEqual(t, len(manifestExtents(e.lnode.pinStore())), 5, "the sender read across extents")
+	require.GreaterOrEqual(t, len(manifestExtents(e.fnode.pinStore())), 5, "the receiver staged across extents")
 }
 
 func TestTransferRestartsAfterReceiverRestart(t *testing.T) {
@@ -438,9 +434,6 @@ func TestStaleStagingDroppedOnNewTerm(t *testing.T) {
 }
 
 func TestStagingIdleCleanup(t *testing.T) {
-	saved := snapshotStagingIdleTTL
-	snapshotStagingIdleTTL = 40 * time.Millisecond
-	t.Cleanup(func() { snapshotStagingIdleTTL = saved })
 	e := newXferEnv(t, journalServingExtentBytes, journalServingExtentBytes)
 	e.seedRecords(slices.Repeat([]int{1 << 20}, 8))
 	msg := e.snapshotMessage()
@@ -448,17 +441,25 @@ func TestStagingIdleCleanup(t *testing.T) {
 	buf := make([]byte, 5<<20)
 	_, err := tr.ReadAt(buf, 0)
 	require.NoError(t, err)
-	for range 4 { // Activity keeps the staging alive past one TTL.
-		_, err = e.follower.ReceiveSnapshotChunk(1, tr.Index(), tr.Term(), tr.Checksum(), 0, uint64(tr.Size()), buf)
-		require.NoError(t, err)
-		time.Sleep(15 * time.Millisecond)
-	}
-	require.NotEmpty(t, xferPinOwners(e.fnode, journalPinTransferPrefix+"recv:"))
-	require.Eventually(t, func() bool {
-		e.follower.store.xfer.mu.Lock()
-		defer e.follower.store.xfer.mu.Unlock()
-		return e.follower.store.xfer.staging == nil
-	}, 5*time.Second, 5*time.Millisecond, "an idle staging is cleared")
+	_, err = e.follower.ReceiveSnapshotChunk(1, tr.Index(), tr.Term(), tr.Checksum(), 0, uint64(tr.Size()), buf)
+	require.NoError(t, err)
+	// The idle timer fires, as it would one TTL after an earlier chunk.
+	x := &e.follower.store.xfer
+	x.mu.Lock()
+	st := x.staging
+	x.mu.Unlock()
+	require.NotNil(t, st)
+	e.follower.store.expireStaging(st)
+	require.NotEmpty(t, xferPinOwners(e.fnode, journalPinTransferPrefix+"recv:"), "activity within the TTL keeps the staging")
+	// Its last chunk is now a TTL old.
+	x.mu.Lock()
+	st.last = st.last.Add(-snapshotStagingIdleTTL)
+	x.mu.Unlock()
+	e.follower.store.expireStaging(st)
+	x.mu.Lock()
+	cleared := x.staging == nil
+	x.mu.Unlock()
+	require.True(t, cleared, "an idle staging is cleared")
 	require.Empty(t, xferPinOwners(e.fnode, journalPinTransferPrefix), "and its pins are released")
 	next, err := xferSend(tr, e.follower, 1, 1<<20, 1<<20)
 	require.NoError(t, err)
@@ -628,13 +629,12 @@ func TestTransferAbortsWhenHoldLost(t *testing.T) {
 	require.NoError(t, tr.Close())
 
 	// An expired hold aborts the transfer too.
-	saved := checkpointHoldTTL
-	checkpointHoldTTL = 30 * time.Millisecond
-	t.Cleanup(func() { checkpointHoldTTL = saved })
 	require.NoError(t, group.Snapshot(t.Context()))
 	tr, err = group.OpenSnapshotTransfer(token())
 	require.NoError(t, err)
-	time.Sleep(60 * time.Millisecond)
+	group.holdMu.Lock()
+	tr.hold.deadline = time.Now() // the TTL ran out without a refresh
+	group.holdMu.Unlock()
 	_, err = tr.ReadAt(buf, 0)
 	require.ErrorIs(t, err, ErrSnapshotTransferAborted)
 	require.NoError(t, tr.Close())

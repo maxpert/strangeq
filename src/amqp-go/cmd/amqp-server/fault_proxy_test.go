@@ -467,36 +467,32 @@ func TestDropBeforeTickerSparesTheResubmission(t *testing.T) {
 	base := "http://" + proxy.address()
 	client := newPooledClient(t)
 	burst := strings.Repeat("b", pdBodySize)
-	ticker := startDropBefore(proxy)
-	defer ticker.halt(proxy)
+	// The test steps the ticker itself, at the points it checks.
+	ticker := newDropBefore(proxy, &proxy.dropBefore, 1)
 
-	dropped := func() bool { return proxy.droppedRequests.Load() > 0 }
-	deadline := time.Now().Add(5 * time.Second)
-	for !dropped() {
-		require.True(t, time.Now().Before(deadline), "the ticker never dropped a command")
-		_, _ = post(client, base+peerCommandPath, "poll")
-		if dropped() {
-			break
-		}
-		_, _ = post(client, base+peerCommandPath, burst)
-		time.Sleep(5 * time.Millisecond)
-	}
-	time.Sleep(10 * time.Millisecond)
+	_, err := post(client, base+peerCommandPath, burst)
+	require.NoError(t, err)
+	ticker.step()
+	require.EqualValues(t, 1, proxy.dropBefore.Load(), "armed once a publish got through")
+	_, err = post(client, base+peerCommandPath, burst)
+	require.Error(t, err, "the armed burst is dropped")
+	require.EqualValues(t, 1, proxy.droppedRequests.Load())
+	ticker.step()
 
 	for _, small := range []string{"fence", "poll"} {
 		got, err := post(client, base+peerCommandPath, small)
 		require.NoError(t, err, "%s after the drop", small)
 		require.Equal(t, "echo:"+small, got)
+		ticker.step()
 	}
-	time.Sleep(20 * time.Millisecond)
 	forwarded := seenCount(seen, peerCommandPath)
-	_, err := post(client, base+peerCommandPath, burst)
+	_, err = post(client, base+peerCommandPath, burst)
 	require.NoError(t, err, "the resubmission after the drop was dropped too")
 	require.Equal(t, forwarded+1, seenCount(seen, peerCommandPath))
 	require.EqualValues(t, 1, proxy.droppedRequests.Load())
 
-	require.Eventually(t, func() bool { return proxy.dropBefore.Load() == 1 }, 2*time.Second, time.Millisecond,
-		"the ticker arms again once a publish got through")
+	ticker.step()
+	require.EqualValues(t, 1, proxy.dropBefore.Load(), "the ticker arms again once a publish got through")
 	_, err = post(client, base+peerCommandPath, burst)
 	require.Error(t, err, "the next burst is dropped")
 	require.EqualValues(t, 2, proxy.droppedRequests.Load())
@@ -522,7 +518,7 @@ func TestReplyDropProxySurfacesErrUncertainFromNodeSubmit(t *testing.T) {
 		require.NoError(t, err)
 	}
 	for i := range nodes {
-		nodes[i].start(t, false)
+		nodes[i].start(t)
 	}
 	leader := waitShardLeader(t, nodes, queue, -1, false)
 	follower := 1 - leader

@@ -238,20 +238,20 @@ func TestBorrowedAssignmentNormalLocalDeliveryAndConnectionClose(t *testing.T) {
 			conn.ConsumersDirty.Store(true)
 			done := make(chan struct{})
 			go func() { srv.consumerDeliveryLoop(srv.runtimeFor(conn)); close(done) }()
-			require.Eventually(t, func() bool { return peer.acquired.Load() > 0 }, 5*time.Second, time.Millisecond)
+			require.Eventually(t, func() bool { return peer.acquired.Load() > 0 }, 10*time.Second, time.Millisecond)
 			if fail {
 				require.NoError(t, client.Close())
 			} else {
-				require.Eventually(t, func() bool { return peer.released.Load() == int32(count) }, 5*time.Second, time.Millisecond)
+				require.Eventually(t, func() bool { return peer.released.Load() == int32(count) }, 10*time.Second, time.Millisecond)
 				conn.Closed.Store(true)
 			}
 			require.NoError(t, b.UnregisterConsumer(consumer.ID))
 			select {
 			case <-done:
-			case <-time.After(5 * time.Second):
+			case <-time.After(10 * time.Second):
 				t.Fatal("delivery loop/forwarders did not join")
 			}
-			require.Eventually(t, func() bool { return peer.released.Load() == peer.acquired.Load() }, 5*time.Second, time.Millisecond, "all pending/buffered/fan-in/write loans must release after close")
+			require.Eventually(t, func() bool { return peer.released.Load() == peer.acquired.Load() }, 10*time.Second, time.Millisecond, "all pending/buffered/fan-in/write loans must release after close")
 			require.Positive(t, peer.acquired.Load())
 		})
 	}

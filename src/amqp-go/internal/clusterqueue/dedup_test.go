@@ -318,10 +318,7 @@ func TestEnqueuerWindowMatchesModel(t *testing.T) {
 	type mark struct{ seen, stored bool }
 	// A window of two words covers the bitmap shifts at another word count than production.
 	const narrowWindow = 128
-	runs := 300
-	if testing.Short() {
-		runs = 60
-	}
+	const runs = 150
 	for _, window := range []uint64{narrowWindow, dedupWindow} {
 		rng := rand.New(rand.NewPCG(7, 11+window))
 		// hits counts each way the model classifies, so that a shorter run

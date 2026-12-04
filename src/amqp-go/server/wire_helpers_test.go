@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -60,9 +61,7 @@ func testConfig() *config.AMQPConfig {
 
 // startWireServer builds a real Server with storage in t.TempDir(), Address
 // 127.0.0.1:0, LogLevel "silent". It applies mutate(cfg) before Build and
-// tweak(srv) after, starts it (go srv.Start(); poll srv.IsListening() ≤2s,
-// surfacing Start's error like testserver_test.go), and registers a cleanup
-// that stops the server.
+// tweak(srv) after, then serves it with serveWire.
 func startWireServer(t *testing.T, mutate func(*config.AMQPConfig), tweak func(*Server)) (*Server, string) {
 	t.Helper()
 	cfg := testConfig()
@@ -78,27 +77,30 @@ func startWireServer(t *testing.T, mutate func(*config.AMQPConfig), tweak func(*
 		tweak(srv)
 	}
 
-	errCh := make(chan error, 1)
-	go func() { errCh <- srv.Start() }()
-	deadline := time.Now().Add(2 * time.Second)
-	for !srv.IsListening() {
-		select {
-		case err := <-errCh:
-			require.NoError(t, err, "server failed to start")
-			require.FailNow(t, "server Start() returned without ever listening")
-		default:
-		}
-		if time.Now().After(deadline) {
-			require.FailNow(t, "server listener not ready within 2s")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Cleanup(func() { wireStopServer(srv) })
+	return srv, serveWire(t, srv)
+}
 
-	srv.Mutex.RLock()
-	addr := srv.Listener.Addr().String()
-	srv.Mutex.RUnlock()
-	return srv, addr
+// serveWire binds 127.0.0.1:0 itself and serves srv on it with serveOn.
+func serveWire(t *testing.T, srv *Server) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	return serveOn(t, srv, ln)
+}
+
+// serveOn serves srv on a listener the test already bound. The address is
+// known before Serve runs, and a dial waits in the listen backlog until the
+// accept loop takes it, so nothing waits for the server to be ready. The
+// cleanup shuts the server down and requires Serve to have returned cleanly.
+func serveOn(t *testing.T, srv *Server, ln net.Listener) string {
+	t.Helper()
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(ln) }()
+	t.Cleanup(func() {
+		wireStopServer(srv)
+		require.NoError(t, <-served, "Serve")
+	})
+	return ln.Addr().String()
 }
 
 // wireStopServer is the single cleanup seam for startWireServer (Shutdown with a
@@ -197,6 +199,72 @@ func dialRawPipe(t *testing.T, srv *Server) *rawAMQP {
 	go srv.handleConnection(serverConn)
 	t.Cleanup(func() { _ = clientConn.Close() })
 	return &rawAMQP{t: t, c: clientConn, r: bufio.NewReader(clientConn), pipe: true}
+}
+
+// dialRawPipeUnread is dialRawPipe for a client that stops reading: its end
+// of the pipe is drained into a kernelBuffer, as a socket's receive buffer
+// takes in what the peer writes whether or not the application reads it. The
+// server's writes never block on the client, and the client still reads them,
+// in order, whenever it looks.
+func dialRawPipeUnread(t *testing.T, srv *Server) *rawAMQP {
+	t.Helper()
+	clientConn, serverConn := net.Pipe()
+	require.True(t, srv.tryAcquireHandshakeSlot(), "dialRawPipeUnread: pending-handshake slot")
+	srv.connWG.Add(1)
+	go srv.handleConnection(serverConn)
+	t.Cleanup(func() { _ = clientConn.Close() })
+	return &rawAMQP{t: t, c: clientConn, r: bufio.NewReader(newKernelBuffer(clientConn)), pipe: true}
+}
+
+// kernelBuffer reads a connection into memory as fast as the peer writes,
+// and hands the bytes, then the read error, to Read.
+type kernelBuffer struct {
+	mu    sync.Mutex
+	data  []byte
+	err   error
+	ready chan struct{}
+}
+
+func newKernelBuffer(c net.Conn) *kernelBuffer {
+	b := &kernelBuffer{ready: make(chan struct{}, 1)}
+	go b.fill(c)
+	return b
+}
+
+func (b *kernelBuffer) fill(c net.Conn) {
+	buf := make([]byte, 4096)
+	for {
+		n, err := c.Read(buf)
+		b.mu.Lock()
+		b.data = append(b.data, buf[:n]...)
+		b.err = err
+		b.mu.Unlock()
+		select {
+		case b.ready <- struct{}{}:
+		default:
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (b *kernelBuffer) Read(p []byte) (int, error) {
+	for {
+		b.mu.Lock()
+		if len(b.data) != 0 {
+			n := copy(p, b.data)
+			b.data = b.data[n:]
+			b.mu.Unlock()
+			return n, nil
+		}
+		err := b.err
+		b.mu.Unlock()
+		if err != nil {
+			return 0, err
+		}
+		<-b.ready
+	}
 }
 
 func (r *rawAMQP) sendHeader() {

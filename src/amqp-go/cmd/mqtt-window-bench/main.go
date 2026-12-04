@@ -199,26 +199,33 @@ func (b *bench) receivedTotal() (sum uint64) {
 func (b *bench) awaitDrain(workEnd time.Time) bool {
 	deadline := workEnd.Add(b.cfg.drainTimeout)
 	for {
-		settled, drained := true, true
-		for _, s := range b.subs {
-			last := max(workEnd.UnixNano(), s.tracker.lastReceive.Load())
-			switch {
-			case s.finished():
-				drained = false
-			case s.tracker.complete():
-			case s.tracker.atMostOnce && time.Since(time.Unix(0, last)) >= quietPeriod:
-			default:
-				settled = false
-			}
-		}
-		if settled {
+		now := time.Now()
+		if settled, drained := b.drainState(now, workEnd); settled {
 			return drained
 		}
-		if !time.Now().Before(deadline) {
+		if !now.Before(deadline) {
 			return false
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+// drainState reports, at now, whether every subscriber has settled, and
+// whether all of them also drained (none finished early).
+func (b *bench) drainState(now, workEnd time.Time) (settled, drained bool) {
+	settled, drained = true, true
+	for _, s := range b.subs {
+		last := max(workEnd.UnixNano(), s.tracker.lastReceive.Load())
+		switch {
+		case s.finished():
+			drained = false
+		case s.tracker.complete():
+		case s.tracker.atMostOnce && now.Sub(time.Unix(0, last)) >= quietPeriod:
+		default:
+			settled = false
+		}
+	}
+	return settled, drained
 }
 
 // monitor prints one progress line per second, keeps the per-second

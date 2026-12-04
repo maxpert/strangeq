@@ -1,4 +1,4 @@
-.PHONY: build build-server build-perftest test test-soak bench-baseline bench-throughput bench-durable bench-large clean bench-gate bench-baseline-refresh conformance conformance-strangeq conformance-rabbitmq
+.PHONY: build build-server build-perftest test bench-baseline bench-throughput bench-durable bench-large clean bench-gate bench-baseline-refresh conformance conformance-strangeq conformance-rabbitmq
 
 AMQP_URL ?= amqp://guest:guest@localhost:5672/
 
@@ -15,12 +15,9 @@ build-server:
 build-perftest:
 	go build -o perftest ./cmd/perftest
 
-# The CI tiers: test is the required fast tier, test-soak the nightly full suite.
+# The suite CI runs.
 test:
-	go test -race -short -count=1 -timeout 10m ./...
-
-test-soak:
-	go test -race -count=1 -timeout 45m ./...
+	go test -race -count=1 -timeout 20m ./...
 
 # 1P-1C, 1KB messages, 30s: baseline latency and throughput
 bench-baseline: build-perftest

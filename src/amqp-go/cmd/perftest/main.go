@@ -1453,12 +1453,7 @@ func (b *bench) runBacklog(runCtx context.Context) {
 	// no phase timing includes it.
 	if cfg.prefillPause > 0 {
 		b.paused.Store(true)
-		pause := time.NewTimer(cfg.prefillPause)
-		select {
-		case <-pause.C:
-		case <-runCtx.Done():
-		}
-		pause.Stop()
+		b.holdBacklog(runCtx, cfg.prefillPause)
 		b.paused.Store(false)
 	}
 

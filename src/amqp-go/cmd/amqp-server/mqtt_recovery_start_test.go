@@ -72,40 +72,50 @@ func TestMQTTRecoveryStarterRetriesWithoutOpeningListener(t *testing.T) {
 	select {
 	case err := <-retried:
 		require.ErrorIs(t, err, cluster.ErrUnavailable)
-	case <-time.After(time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("bridge preparation failure was not retried")
 	}
 	require.Nil(t, gateway.Addr(), "MQTT must remain unbound while preparing bridge topology")
 	select {
 	case err := <-retried:
 		require.ErrorIs(t, err, context.DeadlineExceeded)
-	case <-time.After(time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("recovery attempt did not fail")
 	}
 	require.Nil(t, gateway.Addr(), "MQTT must remain unbound while recovery is retrying")
 	select {
 	case <-ready:
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("MQTT did not start after recovery caught up")
 	}
 	require.NotNil(t, gateway.Addr())
 	require.Equal(t, 2, prepareCalls, "successful bridge preparation must not be repeated")
 }
 
+// Stop cancels the recovery attempt in flight and joins it. The attempt's
+// timeout and the retry delay are an hour, so a Stop that waited on either
+// instead of canceling would never return.
 func TestMQTTRecoveryStarterStopCancelsAndJoinsAttempt(t *testing.T) {
 	submitter := &retryRecoverySubmitter{
 		machine: clustermqtt.NewMachine(nil), seen: make(chan struct{}), always: true,
 	}
 	gateway := recoveryTestServer(t, submitter, "127.0.0.1:0")
-	starter := startMQTTAfterRecoveryWithTiming(gateway, nil, mqttStartupHooks{}, 10*time.Second, time.Second)
+	starter := startMQTTAfterRecoveryWithTiming(gateway, nil, mqttStartupHooks{}, time.Hour, time.Hour)
 	select {
 	case <-submitter.seen:
-	case <-time.After(time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("recovery attempt did not start")
 	}
-	started := time.Now()
-	starter.Stop()
-	require.Less(t, time.Since(started), time.Second)
+	stopped := make(chan struct{})
+	go func() {
+		starter.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Stop waited on the recovery attempt instead of canceling it")
+	}
 	require.Nil(t, gateway.Addr())
 }
 
@@ -125,7 +135,7 @@ func TestMQTTRecoveryStarterReportsTerminalBindFailure(t *testing.T) {
 	select {
 	case err := <-fatal:
 		require.Error(t, err)
-	case <-time.After(time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("occupied MQTT port was not reported as terminal")
 	}
 	select {

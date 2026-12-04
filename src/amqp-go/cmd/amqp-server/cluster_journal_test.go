@@ -21,7 +21,7 @@ func TestDefaultJournalClusterBootstrapsAndRestartsWithoutBolt(t *testing.T) {
 		require.NoError(t, err)
 	}
 	for i := range nodes {
-		nodes[i].start(t, false)
+		nodes[i].start(t)
 	}
 	for i := range nodes {
 		waitClusterBroker(t, &nodes[i])
@@ -39,7 +39,7 @@ func TestDefaultJournalClusterBootstrapsAndRestartsWithoutBolt(t *testing.T) {
 		nodes[i].close(t)
 	}
 	for i := range nodes {
-		nodes[i].start(t, false)
+		nodes[i].start(t)
 	}
 	for i := range nodes {
 		waitClusterBroker(t, &nodes[i])
@@ -80,7 +80,7 @@ func TestExperimentalAckAndClaimPersistsSettlementAndRequeuesRefill(t *testing.T
 		require.NoError(t, err)
 	}
 	for i := range nodes {
-		nodes[i].start(t, false)
+		nodes[i].start(t)
 	}
 	for i := range nodes {
 		waitClusterBroker(t, &nodes[i])
@@ -130,7 +130,7 @@ func TestExperimentalAckAndClaimPersistsSettlementAndRequeuesRefill(t *testing.T
 		nodes[i].close(t)
 	}
 	for i := range nodes {
-		nodes[i].start(t, false)
+		nodes[i].start(t)
 	}
 	for i := range nodes {
 		waitClusterBroker(t, &nodes[i])

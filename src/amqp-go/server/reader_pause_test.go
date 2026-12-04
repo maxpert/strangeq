@@ -3,6 +3,7 @@ package server
 import (
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/maxpert/amqp-go/protocol"
@@ -132,49 +133,52 @@ func TestReaderPause_PausesWhileAlarmedResumesOnClear(t *testing.T) {
 // TestReaderPause_LongParkDoesNotTripHeartbeatClose proves BUG A (heartbeat
 // false-close): a park longer than 2*heartbeat must not close the connection,
 // and on resume the reader must set a FRESH read deadline so it does not
-// instantly time out against the pre-park deadline.
+// instantly time out against the pre-park deadline. It runs in a synctest
+// bubble: the pipe's read deadlines and the park use the bubble's clock, so
+// the park lasts exactly 2.5 s of it.
 func TestReaderPause_LongParkDoesNotTripHeartbeatClose(t *testing.T) {
-	if testing.Short() {
-		t.Skip("timing-sensitive; needs > 2*heartbeat of real time")
-	}
-	srv := makeTestServer()
-	srv.Connections = map[string]*protocol.Connection{}
-	srv.alarmParkProbe = 30 * time.Second
-	conn, clientConn := registerPauseConn(t, srv)
-	defer clientConn.Close()
-	conn.HeartbeatSec.Store(1)    // 2*hb = 2s heartbeat-missed window
-	conn.HasPublished.Store(true) // a publisher, subject to reader-pause
+	synctest.Test(t, func(t *testing.T) {
+		srv := makeTestServer()
+		srv.Connections = map[string]*protocol.Connection{}
+		srv.alarmParkProbe = 30 * time.Second
+		conn, clientConn := registerPauseConn(t, srv)
+		defer clientConn.Close()
+		conn.HeartbeatSec.Store(1)    // 2*hb = 2s heartbeat-missed window
+		conn.HasPublished.Store(true) // a publisher, subject to reader-pause
 
-	srv.applyAlarmBits(AlarmMemory)
-	readerDone := make(chan struct{})
-	go srv.readFrames(srv.runtimeFor(conn), readerDone)
+		srv.applyAlarmBits(AlarmMemory)
+		readerDone := make(chan struct{})
+		go srv.readFrames(srv.runtimeFor(conn), readerDone)
 
-	// Park well beyond 2*hb. The reader must stay alive (parked in select, no
-	// active read deadline).
-	select {
-	case <-readerDone:
-		t.Fatal("reader closed the connection during a long park (heartbeat false-close)")
-	case <-time.After(2500 * time.Millisecond):
-	}
-
-	// Clear and publish. The reader must read the frame, not immediately
-	// heartbeat-close against a stale deadline.
-	srv.applyAlarmBits(0)
-	go func() { _, _ = clientConn.Write(nonAckPublishFrameBytes(t, 16)) }()
-
-	select {
-	case f := <-conn.FrameQueue:
-		if f == nil {
-			t.Fatal("FrameQueue closed; reader died instead of reading the post-park frame")
+		// Park well beyond 2*hb. The reader must stay alive (parked in select,
+		// no active read deadline).
+		time.Sleep(2500 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case <-readerDone:
+			t.Fatal("reader closed the connection during a long park (heartbeat false-close)")
+		default:
 		}
-	case <-readerDone:
-		t.Fatal("reader closed instead of reading the post-park frame (stale-deadline false-close)")
-	case <-time.After(2 * time.Second):
-		t.Fatal("reader did not read the post-park frame")
-	}
 
-	clientConn.Close()
-	<-readerDone
+		// Clear and publish. The reader must read the frame, not immediately
+		// heartbeat-close against a stale deadline.
+		srv.applyAlarmBits(0)
+		go func() { _, _ = clientConn.Write(nonAckPublishFrameBytes(t, 16)) }()
+		synctest.Wait()
+		select {
+		case f := <-conn.FrameQueue:
+			if f == nil {
+				t.Fatal("FrameQueue closed; reader died instead of reading the post-park frame")
+			}
+		case <-readerDone:
+			t.Fatal("reader closed instead of reading the post-park frame (stale-deadline false-close)")
+		default:
+			t.Fatal("reader did not read the post-park frame")
+		}
+
+		clientConn.Close()
+		<-readerDone
+	})
 }
 
 // TestReaderPause_LostWakeupFree proves BUG B (lost wakeup): across many

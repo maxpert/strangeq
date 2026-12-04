@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/maxpert/amqp-go/protocol"
@@ -63,12 +64,7 @@ func TestWire_Shutdown_ClosesOwnedStorageAndRecovers(t *testing.T) {
 
 	srv, err := NewServerBuilder().WithConfig(cfg).Build()
 	require.NoError(t, err)
-	errCh := make(chan error, 1)
-	go func() { errCh <- srv.Start() }()
-	require.Eventually(t, srv.IsListening, 2*time.Second, 10*time.Millisecond)
-	srv.Mutex.RLock()
-	addr := srv.Listener.Addr().String()
-	srv.Mutex.RUnlock()
+	addr := serveWire(t, srv)
 
 	conn, err := amqp.Dial("amqp://guest:guest@" + addr + "/")
 	require.NoError(t, err)
@@ -101,18 +97,7 @@ func TestWire_Shutdown_ClosesOwnedStorageAndRecovers(t *testing.T) {
 	cfg2.Server.LogLevel = "silent"
 	srv2, err := NewServerBuilder().WithConfig(cfg2).Build()
 	require.NoError(t, err, "rebuilt server on a cleanly closed store must boot")
-	errCh2 := make(chan error, 1)
-	go func() { errCh2 <- srv2.Start() }()
-	require.Eventually(t, srv2.IsListening, 2*time.Second, 10*time.Millisecond)
-	defer func() {
-		ctx2, cancel2 := wireCtx(5 * time.Second)
-		defer cancel2()
-		_ = srv2.Shutdown(ctx2)
-	}()
-
-	srv2.Mutex.RLock()
-	addr2 := srv2.Listener.Addr().String()
-	srv2.Mutex.RUnlock()
+	addr2 := serveWire(t, srv2)
 	conn2, err := amqp.Dial("amqp://guest:guest@" + addr2 + "/")
 	require.NoError(t, err)
 	defer conn2.Close()
@@ -226,56 +211,66 @@ func TestWire_Shutdown_PreOpenConnectionCompletingItsHandshakeStillSees320(t *te
 // connection.open, but only after the grace, so the shutdown never abandons a peer that is still
 // mid-handshake and stays bounded.
 func TestWire_Shutdown_PreOpenConnectionIsClosedRawAfterTheGrace(t *testing.T) {
-	srv, addr := startWireServer(t, nil, nil)
+	synctest.Test(t, func(t *testing.T) {
+		srv := pipeServer(t, NewClusterBroker(&localClusterMachine{}), nil)
 
-	r := dialRaw(t, addr)
-	r.sendHeader()
-	r.expectMethod(10, 10) // connection.start; never answered, so it never opens
+		r := dialRawPipe(t, srv)
+		r.sendHeader()
+		r.expectMethod(10, 10) // connection.start; never answered, so it never opens
 
-	ctx, cancel := wireCtx(5 * time.Second)
-	defer cancel()
-	start := time.Now()
-	require.NoError(t, srv.Shutdown(ctx))
-	elapsed := time.Since(start)
+		ctx, cancel := wireCtx(5 * time.Second)
+		defer cancel()
+		start := time.Now()
+		require.NoError(t, srv.Shutdown(ctx))
+		elapsed := time.Since(start)
 
-	assert.GreaterOrEqual(t, elapsed, shutdownHandshakeGrace,
-		"a pre-open socket must get the handshake grace before the raw close")
-	assert.Less(t, elapsed, shutdownHandshakeGrace+2*time.Second,
-		"the grace must stay bounded")
-	r.expectEOF()
+		assert.GreaterOrEqual(t, elapsed, shutdownHandshakeGrace,
+			"a pre-open socket must get the handshake grace before the raw close")
+		assert.Less(t, elapsed, shutdownHandshakeGrace+shutdownHandshakePoll,
+			"the raw close follows the grace by at most one poll")
+		r.expectEOF()
+	})
 }
 
 // TestWire_Shutdown_ForceClosesNonCooperativeClient checks that, with a client that never reads (no
-// close-ok), Shutdown hits the context deadline, force-closes, and STILL closes storage cleanly after
-// the forced join.
+// close-ok), Shutdown force-closes at the context deadline, not after the close-ok wait, and STILL
+// closes storage cleanly after the forced join. It runs in a synctest bubble over a pipe whose
+// client end is drained like a socket's receive buffer, so the deadline is a reading of the
+// bubble's clock.
 func TestWire_Shutdown_ForceClosesNonCooperativeClient(t *testing.T) {
-	srv, addr := startWireServer(t, nil, func(s *Server) {
-		s.closeOKTimeoutOverride = 10 * time.Second // longer than the shutdown ctx
+	synctest.Test(t, func(t *testing.T) {
+		const deadline = 200 * time.Millisecond
+		cfg := testConfig()
+		cfg.Storage.Path = t.TempDir()
+		cfg.Server.LogLevel = "silent"
+		srv, err := NewServerBuilder().WithConfig(cfg).Build()
+		require.NoError(t, err)
+		srv.closeOKTimeoutOverride = 10 * time.Second // longer than the shutdown ctx
+
+		r := dialRawPipeUnread(t, srv)
+		r.handshake("guest", "guest", 0, 0)
+		// channel.open-ok is written by the processor goroutine started after
+		// rt.handshakeDone.Store(true), so Shutdown can no longer observe a
+		// half-open connection and take the "still handshaking" path.
+		r.openChannel(1)
+		// Never read or reply again.
+
+		ctx, cancel := wireCtx(deadline)
+		defer cancel()
+		start := time.Now()
+		err = srv.Shutdown(ctx)
+		elapsed := time.Since(start)
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, context.DeadlineExceeded), "want ctx deadline, got %v", err)
+		assert.False(t, errors.Is(err, ErrShutdownIncomplete), "the force-close joined every connection: %v", err)
+		assert.True(t, srv.storageClosed.Load(), "storage must close after the forced join")
+		assert.Equal(t, deadline, elapsed, "the force-close comes at the shutdown deadline, not after the 10 s close-ok wait")
+
+		// The client first sees connection.close 320 (buffered, unread until now),
+		// then EOF from the force-close.
+		r.expectConnectionClose(320)
+		r.expectEOF()
 	})
-
-	r := dialRaw(t, addr)
-	r.handshake("guest", "guest", 0, 0)
-	// Wait on the server-side handshake completion. channel.open-ok is
-	// written by the processor goroutine started after
-	// rt.handshakeDone.Store(true) in the same connection goroutine. Receiving it
-	// is a happens-before edge, so Shutdown can no longer observe a half-open
-	// connection and take the "still handshaking" path that returned nil here.
-	r.openChannel(1)
-	// Never read or reply again.
-
-	ctx, cancel := wireCtx(200 * time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	err := srv.Shutdown(ctx)
-	require.Error(t, err)
-	assert.True(t, errors.Is(err, context.DeadlineExceeded), "want ctx deadline, got %v", err)
-	assert.Less(t, time.Since(start), 2*time.Second)
-	assert.True(t, srv.storageClosed.Load(), "storage must close after the forced join")
-
-	// The client first sees connection.close 320 (buffered, unread until now),
-	// then EOF from the force-close.
-	r.expectConnectionClose(320)
-	r.expectEOF()
 }
 
 // TestWire_Stop_RemainsListenerOnly checks that Stop() is unchanged, existing connections keep
@@ -313,9 +308,12 @@ func TestWire_Health_Lifecycle(t *testing.T) {
 
 	assert.False(t, srv.Ready(), "not started")
 
-	errCh := make(chan error, 1)
-	go func() { errCh <- srv.Start() }()
-	require.Eventually(t, srv.IsListening, 2*time.Second, 10*time.Millisecond)
+	addr := serveWire(t, srv)
+	// A completed handshake means the accept loop runs, which Serve enters
+	// only after binding and marking the lifecycle running.
+	conn, err := amqp.Dial("amqp://guest:guest@" + addr + "/")
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
 
 	assert.True(t, srv.Ready())
 	assert.Equal(t, "healthy", srv.Health().Status)

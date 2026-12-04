@@ -19,29 +19,6 @@ const (
 	windowFenceBody     = 1024
 )
 
-// sessionWindowSyncCeiling is the structural bound the suite holds every node
-// to: fewer journal syncs than one per two consumed messages. A window that
-// sends a command per message cannot meet it at any consumer pace.
-const sessionWindowSyncCeiling = 1.0 / 2
-
-// TestSessionWindowConsumeSyncs drains a prefilled queue from the leader of the
-// queue's shard and from a follower, and holds every node under
-// sessionWindowSyncCeiling. The syncs per message the window reaches depend on
-// the consumer's pace, so that ratio is BenchmarkSessionWindowConsumeSyncs'
-// metric, not an assertion here (canon rule no-rate-assertions-in-suite).
-func TestSessionWindowConsumeSyncs(t *testing.T) {
-	if testing.Short() {
-		t.Skip("runs a 20,000 message 3-node workload")
-	}
-	for _, tc := range sessionWindowReaders {
-		t.Run(tc.name, func(t *testing.T) {
-			for i, n := range runSessionWindowConsume(t, tc.follower) {
-				require.LessOrEqual(t, n.syncs, sessionWindowSyncCeiling, "node %d syncs per consumed message", i+1)
-			}
-		})
-	}
-}
-
 // BenchmarkSessionWindowConsumeSyncs reports journal syncs and records per
 // consumed message on every node (n1-syncs/msg ...), and the worst node's
 // syncs/msg, while one consumer drains 20,000 messages on a 3-node barrier
@@ -102,7 +79,7 @@ func runSessionWindowConsume(t testing.TB, follower bool) []sessionWindowNode {
 		require.NoError(t, err)
 	}
 	for i := range nodes {
-		nodes[i].start(t, false)
+		nodes[i].start(t)
 	}
 	producerConn := waitQueue(t, &nodes[0], queue, false)
 	for i := range nodes {

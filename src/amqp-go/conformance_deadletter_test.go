@@ -138,28 +138,42 @@ func TestConformance_TTLExpiryToDLX(t *testing.T) {
 		lockLog(t, "queue-ttl x-death[0]", deaths[0])
 	})
 
+	// Effective TTL is min(message, queue), checked from both sides. Each
+	// time the other TTL is an hour, so a broker that took it instead of the
+	// lower one never dead-letters the message inside the test's guard: the
+	// outcome is decided by which TTL applies, not by a margin between two
+	// timers. When the head timer fires is proven on a fake clock by
+	// internal/cluster TestIdleQueueHeadExpiresAtItsTTL.
 	t.Run("EffectiveTTL_IsMinOfMsgAndQueue", func(t *testing.T) {
-		b := newConfBroker(t)
-		defer b.cleanup()
-		_, ch := b.dial(t)
+		for _, side := range []struct {
+			name       string
+			queueTTL   int32
+			expiration string
+		}{
+			{"message TTL is lower", 3_600_000, "300"},
+			{"queue TTL is lower", 300, "3600000"},
+		} {
+			t.Run(side.name, func(t *testing.T) {
+				b := newConfBroker(t)
+				defer b.cleanup()
+				_, ch := b.dial(t)
 
-		// queue TTL 10s, per-message 300ms → effective 300ms → expires fast.
-		src, _, dlq, _ := deadLetterWiring(t, ch, amqp.Table{"x-message-ttl": int32(10000)})
-		require.NoError(t, ch.PublishWithContext(t.Context(), "", src, false, false,
-			amqp.Publishing{Body: []byte("mttl"), Expiration: "300"}))
+				src, _, dlq, _ := deadLetterWiring(t, ch, amqp.Table{"x-message-ttl": side.queueTTL})
+				require.NoError(t, ch.PublishWithContext(t.Context(), "", src, false, false,
+					amqp.Publishing{Body: []byte("ttl"), Expiration: side.expiration}))
 
-		start := time.Now()
-		d := consumeOne(t, ch, dlq, 8*time.Second)
-		require.NoError(t, d.Ack(false))
-		assert.Lessf(t, time.Since(start), 6*time.Second,
-			"effective TTL must be min(300ms,10s); message should dead-letter quickly")
-
-		deaths := xDeathArray(t, d.Headers)
-		// expired with a per-message expiration: original-expiration recorded on both.
-		reason, _ := assertXDeathEntryTypes(t, deaths[0], true)
-		assert.Equal(t, reasonExpired, reason)
-		assert.Equal(t, "300", deaths[0]["original-expiration"], "original-expiration must equal the per-message Expiration")
-		assert.Empty(t, d.Expiration, "expired dead-letter must have Expiration stripped")
+				d := consumeOne(t, ch, dlq, 15*time.Second)
+				require.NoError(t, d.Ack(false))
+				require.Equal(t, "ttl", string(d.Body))
+				deaths := xDeathArray(t, d.Headers)
+				// expired with a per-message expiration: original-expiration recorded on both.
+				reason, queue := assertXDeathEntryTypes(t, deaths[0], true)
+				assert.Equal(t, reasonExpired, reason)
+				assert.Equal(t, src, queue)
+				assert.Equal(t, side.expiration, deaths[0]["original-expiration"], "original-expiration must equal the per-message Expiration")
+				assert.Empty(t, d.Expiration, "expired dead-letter must have Expiration stripped")
+			})
+		}
 	})
 }
 
@@ -223,8 +237,8 @@ func TestConformance_MaxLenDropHeadToDLX(t *testing.T) {
 			require.NoError(t, ch.PublishWithContext(t.Context(), "", src, false, false,
 				amqp.Publishing{Body: []byte{byte('0' + i)}}))
 		}
-		time.Sleep(400 * time.Millisecond) // settle the eviction
-
+		// consumeOne waits for the evicted dead letter; the eviction itself
+		// happened when the fourth publish was stored.
 		// The oldest message ("1") is dead-lettered with reason=maxlen.
 		d := consumeOne(t, ch, dlq, 8*time.Second)
 		require.NoError(t, d.Ack(false))
@@ -251,8 +265,9 @@ func TestConformance_MaxLenDropHeadToDLX(t *testing.T) {
 
 		q := uniqueName("bytelimit")
 		declareDurable(t, ch, q, amqp.Table{"x-max-length-bytes": int32(100), "x-overflow": "drop-head"})
+		// readyCount's basic.get on the same channel is answered after the
+		// publish is stored, so it reads the overflow decision already made.
 		require.NoError(t, ch.PublishWithContext(t.Context(), "", q, false, false, amqp.Publishing{Body: make([]byte, 250)}))
-		time.Sleep(300 * time.Millisecond)
 
 		wantCount := expectByTarget(t, "oversize-single-body-kept", 0 /*rabbit drops*/, 1 /*strangeq keeps*/)
 		got := readyCount(t, ch, q)
@@ -302,7 +317,7 @@ func TestConformance_DeadLetterIntoFullTarget(t *testing.T) {
 	// Dead-letter "new" into the now-full target.
 	require.NoError(t, ch.PublishWithContext(t.Context(), "", src, false, false, amqp.Publishing{Body: []byte("new")}))
 	require.NoError(t, consumeOne(t, ch, src, 8*time.Second).Reject(false))
-	time.Sleep(500 * time.Millisecond) // settle the overflow decision
+	b.settleDeadLetters(t, src)
 
 	got := drainBodies(t, ch, dlq)
 	lockLog(t, "dead-letter-into-full-target surviving bodies", got)
@@ -348,7 +363,11 @@ func TestConformance_DeadLetterIntoRejectPublishTarget(t *testing.T) {
 	// Dead-letter "dropped" into the now-full reject-publish target.
 	require.NoError(t, ch.PublishWithContext(t.Context(), "", src, false, false, amqp.Publishing{Body: []byte("dropped")}))
 	require.NoError(t, consumeOne(t, ch, src, 8*time.Second).Reject(false))
-	time.Sleep(500 * time.Millisecond) // settle the overflow decision
+	// PENDING the dead-letter-strategy fix: StrangeQ holds a dead letter its
+	// full reject-publish target refused and delivers it later, where RabbitMQ
+	// (at-most-once, the default) drops it. Until it drops, this sleep is a
+	// sleep-then-assert; the fix replaces it with an exact read.
+	time.Sleep(500 * time.Millisecond)
 
 	got := drainBodies(t, ch, dlq)
 	lockLog(t, "dead-letter-into-reject-publish-target surviving bodies", got)
@@ -449,8 +468,9 @@ func TestConformance_DurableXDeathRoundTrip(t *testing.T) {
 	del := consumeOne(t, ch, src, 8*time.Second)
 	require.NoError(t, del.Reject(false)) // → dlq, persistent
 
-	// Let the persistent dead-letter flush to storage before the restart.
-	time.Sleep(1500 * time.Millisecond)
+	// The restart must find the dead letter in dlq: wait until dlq holds it.
+	require.Eventually(t, func() bool { return queueDepth(t, ch, dlq) == 1 }, 10*time.Second, 100*time.Millisecond,
+		"the rejected message must reach dlq before the restart")
 	_ = conn.Close()
 
 	b.restart()

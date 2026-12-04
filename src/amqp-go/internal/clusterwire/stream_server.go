@@ -217,7 +217,7 @@ func (s *Server) serveRaftStream(w http.ResponseWriter, req *http.Request, auth 
 		// the old reader is gone before the new one reads its first frame, so
 		// no frame of the old connection is handled after a frame of the new.
 		previous.close()
-		<-previous.done
+		s.awaitReader(previous)
 	}
 	st.counters.Opens.Add(1)
 	st.timer = time.AfterFunc(time.Hour, st.ackDue)
@@ -250,6 +250,15 @@ func (s *Server) answerRaftStream(conn net.Conn, auth credentials, hello []byte,
 	}
 	_, err := io.ReadFull(conn, proof[:])
 	return err == nil && hmac.Equal(proof[:], s.auth.streamProof(auth, hello, nonce[:]))
+}
+
+// awaitReader returns once the reader of a superseded stream has exited.
+func (s *Server) awaitReader(previous *acceptedStream) {
+	if s.awaitSuperseded != nil {
+		s.awaitSuperseded(previous.done)
+		return
+	}
+	<-previous.done
 }
 
 type countedReader struct {
@@ -400,7 +409,7 @@ func (st *acceptedStream) consumed(bytes int64, refused bool, seq uint64) {
 		st.writeAck(false, 0)
 	case !st.armed:
 		st.armed = true
-		st.timer.Reset(streamAckDelay)
+		st.timer.Reset(st.server.ackDelay)
 	}
 }
 

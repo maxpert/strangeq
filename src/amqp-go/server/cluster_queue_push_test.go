@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
@@ -176,46 +177,48 @@ func TestQueuePushSettleDoesNotWaitForTheReply(t *testing.T) {
 // read and not settled comes back, redelivered and in place, to the next
 // session of the queue.
 func TestQueuePushCloseCommitsQueuedSettlesAndReturnsTheRest(t *testing.T) {
-	const credit = 8
-	want := pushBodies(10)
-	r := newQueuePushRig(t, want...)
-	push, ready := r.open(credit)
-	page := r.read(push, ready, credit)
+	synctest.Test(t, func(t *testing.T) {
+		const credit = 8
+		want := pushBodies(10)
+		r := newQueuePushRig(t, want...)
+		push, ready := r.open(credit)
+		page := r.read(push, ready, credit)
 
-	// Fill the pump's window with held commands, one delivery each, so the
-	// next settlements stay queued behind it.
-	release := r.rt.holdReplies()
-	t.Cleanup(release)
-	for i := range clusterSessionWindow {
-		require.NoError(t, push.Settle(clusterqueue.AckMessage, tagsOf(page[i:i+1])))
-		require.Eventually(t, func() bool { return int(r.rt.inflight.Load()) == i+1 }, time.Second, time.Millisecond)
-	}
-	queued := page[clusterSessionWindow : clusterSessionWindow+2]
-	require.NoError(t, push.Settle(clusterqueue.AckMessage, tagsOf(queued)))
-	time.Sleep(10 * time.Millisecond)
-	require.EqualValues(t, clusterSessionWindow, r.rt.inflight.Load(), "the queued settlements wait for the window")
+		// Fill the pump's window with held commands, one delivery each, so the
+		// next settlements stay queued behind it.
+		release := r.rt.holdReplies()
+		t.Cleanup(release)
+		for i := range clusterSessionWindow {
+			require.NoError(t, push.Settle(clusterqueue.AckMessage, tagsOf(page[i:i+1])))
+			require.Eventually(t, func() bool { return int(r.rt.inflight.Load()) == i+1 }, time.Second, time.Millisecond)
+		}
+		queued := page[clusterSessionWindow : clusterSessionWindow+2]
+		require.NoError(t, push.Settle(clusterqueue.AckMessage, tagsOf(queued)))
+		synctest.Wait() // the pump is blocked on the full window
+		require.EqualValues(t, clusterSessionWindow, r.rt.inflight.Load(), "the queued settlements wait for the window")
 
-	go func() {
-		time.Sleep(30 * time.Millisecond)
-		release()
-	}()
-	ctx, cancel := clusterContext()
-	defer cancel()
-	require.NoError(t, push.Close(ctx))
-	ready0, unacked := r.counts()
-	acked := clusterSessionWindow + len(queued)
-	require.EqualValues(t, len(want)-acked, ready0, "Close committed the queued settlements")
-	require.Zero(t, unacked)
-	require.Zero(t, r.b.QueuedSettlementsDropped())
-	_, err := push.Read(t.Context(), 1, 1)
-	require.Error(t, err, "a closed session reads nothing")
+		go func() {
+			time.Sleep(30 * time.Millisecond)
+			release()
+		}()
+		ctx, cancel := clusterContext()
+		defer cancel()
+		require.NoError(t, push.Close(ctx))
+		ready0, unacked := r.counts()
+		acked := clusterSessionWindow + len(queued)
+		require.EqualValues(t, len(want)-acked, ready0, "Close committed the queued settlements")
+		require.Zero(t, unacked)
+		require.Zero(t, r.b.QueuedSettlementsDropped())
+		_, err := push.Read(t.Context(), 1, 1)
+		require.Error(t, err, "a closed session reads nothing")
 
-	next, nextReady := r.open(credit)
-	again := r.read(next, nextReady, len(want)-acked)
-	require.Equal(t, want[acked:], bodiesOf(again), "in place, in order")
-	for i, d := range again {
-		require.Equal(t, i < credit-acked, d.redelivered, "only what the closed session held is redelivered: %s", d.body)
-	}
+		next, nextReady := r.open(credit)
+		again := r.read(next, nextReady, len(want)-acked)
+		require.Equal(t, want[acked:], bodiesOf(again), "in place, in order")
+		for i, d := range again {
+			require.Equal(t, i < credit-acked, d.redelivered, "only what the closed session held is redelivered: %s", d.body)
+		}
+	})
 }
 
 // A lone voter has no poll to save: it keeps claims.

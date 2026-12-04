@@ -59,9 +59,20 @@ var (
 
 type Config struct {
 	local bool
+	// maintainEvery and catalogReadEvery replace the maintenance tick
+	// (maintainTick) and the catalog read interval (catalogReadInterval)
+	// when nonzero.
+	maintainEvery, catalogReadEvery time.Duration
+	// raftTick replaces the Raft groups' tick (clusterraft's 100 ms) when
+	// nonzero: a leader heartbeats every 2 ticks, a follower campaigns
+	// after 10-20 silent ones.
+	raftTick time.Duration
 	// peerTimeout replaces the peer wire timeout (requestTimeout plus a
 	// second) when nonzero.
-	peerTimeout                             time.Duration
+	peerTimeout time.Duration
+	// transferPackBytes replaces the 4 MiB record a snapshot install stages
+	// its received bodies in when nonzero.
+	transferPackBytes                       int
 	localPeerEndpointConfigured             bool
 	ClusterID                               string
 	Peer                                    Peer
@@ -119,6 +130,7 @@ type Node struct {
 	cancel                 context.CancelFunc
 	groupsMu               sync.RWMutex
 	groups                 map[uint64]*clusterraft.Group
+	expiry                 map[uint64]*expiryTimers // data groups' head expiry timers, under groupsMu
 	journal                nodeJournalOwner
 	pressure               peerPressureTable
 	assignmentReplicaSlots chan struct{}
@@ -144,6 +156,18 @@ type Node struct {
 	observeSend  func(group, peer uint64, snapshot, ok bool)
 	// streamUnackedAge replaces raftStreamUnackedAge when nonzero.
 	streamUnackedAge time.Duration
+	// streamLivedAge replaces raftStreamRedialMax, the age at which an
+	// ended stream counts as lived, when nonzero.
+	streamLivedAge time.Duration
+	// assignmentIdle replaces an assignment poll's idle bound
+	// (assignmentIdleBound).
+	assignmentIdle func(ctx context.Context) (context.Context, context.CancelFunc)
+	// observeDeadline replaces the bound on one peer's status query
+	// (observeBound).
+	observeDeadline func(ctx context.Context, peer Peer) (context.Context, context.CancelFunc)
+	// routeRetryWait replaces the pause before a route probes again
+	// (awaitRouteRetry).
+	routeRetryWait func(ctx context.Context) bool
 	// asyncPropose replaces the group's asynchronous propose (proposeAsync).
 	asyncPropose func(ctx context.Context, g *clusterraft.Group, data []byte) (func(context.Context) ([]byte, error), error)
 	// observeGatewayRound sees each round of the gateway loop.
@@ -237,7 +261,8 @@ func open(cfg Config, initialize bool) (*Node, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	n := &Node{cfg: cfg, catalog: c, client: client, ctx: ctx, cancel: cancel, groups: map[uint64]*clusterraft.Group{},
-		routes: map[uint64]uint64{}, lanes: map[uint64][raftDataLanes + 1]chan packet{}, boot: uint64(time.Now().UnixNano())}
+		expiry: map[uint64]*expiryTimers{}, routes: map[uint64]uint64{}, lanes: map[uint64][raftDataLanes + 1]chan packet{},
+		boot: uint64(time.Now().UnixNano())}
 	if cfg.ExperimentalReplicaBodies && !initialize {
 		n.assignmentReplicaSlots = make(chan struct{}, maxAssignmentReplicaRequests)
 	}
@@ -574,6 +599,14 @@ func (n *Node) openGroup(id uint64, peers []uint64) error {
 	} else if id != catalogID {
 		machine = n.cfg.NewMachine(id)
 	}
+	var timers *expiryTimers
+	if watched, ok := machine.(interface {
+		WatchHeadExpiry(clusterqueue.HeadExpiryWatcher)
+	}); ok {
+		// Watched before the group opens, so its restore and replay arm them.
+		timers = newExpiryTimers(n, id)
+		watched.WatchHeadExpiry(timers)
+	}
 	var gatherProposal func([]byte) time.Duration
 	if n.cfg.ExperimentalAssignments && !isControl {
 		gatherProposal = gatherSettlement
@@ -581,6 +614,7 @@ func (n *Node) openGroup(id uint64, peers []uint64) error {
 	peerPressure, peerDebit := n.peerPressure(id)
 	g, err := n.journal.OpenGroup(clusterraft.Config{
 		ID: n.cfg.Peer.ID, GroupID: id, Dir: n.store(id), Peers: peers, Machine: machine, MaxEntryBytes: maxEntryBytes,
+		TickInterval:                 n.cfg.raftTick,
 		DeferJournalCommit:           !isControl,
 		ProcessDurability:            !isControl && n.cfg.ProcessDurability,
 		BackgroundJournalCheckpoints: !isControl,
@@ -592,16 +626,21 @@ func (n *Node) openGroup(id uint64, peers []uint64) error {
 		Send:                         func(msg *pb.Message) error { return n.send(id, msg) },
 	})
 	if err != nil {
+		timers.close()
 		return err
 	}
 	if !opened {
 		if err := durableFile(n.opened(id), []byte{1}); err != nil {
 			_ = g.Close()
+			timers.close()
 			return err
 		}
 	}
 	n.groupsMu.Lock()
 	n.groups[id] = g
+	if timers != nil {
+		n.expiry[id] = timers
+	}
 	n.groupsMu.Unlock()
 	return nil
 }
@@ -747,6 +786,9 @@ func (n *Node) Close() error {
 		n.wg.Wait()
 		for _, g := range n.groups {
 			n.closeErr = errors.Join(n.closeErr, g.Close())
+		}
+		for _, timers := range n.expiry {
+			timers.close()
 		}
 		if n.journal != nil {
 			n.closeErr = errors.Join(n.closeErr, n.journal.Close())

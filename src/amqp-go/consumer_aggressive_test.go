@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -46,7 +47,7 @@ func aggressiveDump(t *testing.T, label string) {
 
 // TestConsumerAggressive_Flood100K floods one queue with 100K persistent 1 KiB
 // messages (100 MiB, far past the depth gate's 8 MiB mark) while an auto-ack
-// consumer waits on it: the consumer must still be served.
+// consumer waits on it: the consumer must still be served, every message.
 func TestConsumerAggressive_Flood100K(t *testing.T) {
 	uri, cleanup := aggressiveServer(t)
 	defer cleanup()
@@ -70,7 +71,6 @@ func TestConsumerAggressive_Flood100K(t *testing.T) {
 	if err != nil {
 		t.Fatalf("consume: %v", err)
 	}
-	time.Sleep(200 * time.Millisecond)
 
 	pconn, err := amqp.Dial(uri)
 	if err != nil {
@@ -88,6 +88,27 @@ func TestConsumerAggressive_Flood100K(t *testing.T) {
 	confirms := pch.NotifyPublish(make(chan amqp.Confirmation, 10100))
 
 	const n = 100000
+	// The consumer takes every delivery as it comes and reports once all n
+	// arrived, so the client never buffers the flood.
+	var recv atomic.Int64
+	served, closed := make(chan struct{}), make(chan struct{})
+	go func() {
+		for range msgs {
+			if recv.Add(1) == n {
+				close(served)
+			}
+		}
+		if recv.Load() < n {
+			close(closed)
+		}
+	}()
+	// Read confirms as they come. Left unread, the client's confirm buffer
+	// fills and stalls its connection reader, and the flood paces on that
+	// stall instead of on the broker's depth gate.
+	go func() {
+		for range confirms {
+		}
+	}()
 	body := make([]byte, 1024)
 	for i := 0; i < n; i++ {
 		if err := pch.PublishWithContext(context.Background(), "", qName, false, false, amqp.Publishing{
@@ -98,32 +119,15 @@ func TestConsumerAggressive_Flood100K(t *testing.T) {
 		}
 	}
 
-	recv := 0
-	deadline := time.After(30 * time.Second)
-	for recv < 1 {
-		select {
-		case _, ok := <-msgs:
-			if !ok {
-				aggressiveDump(t, fmt.Sprintf("closed recv=%d", recv))
-				t.Fatalf("consumer channel closed after %d messages", recv)
-			}
-			recv++
-		case <-deadline:
-			aggressiveDump(t, fmt.Sprintf("starved recv=%d", recv))
-			t.Fatalf("CONSUMER STARVED: received %d messages within 30s (flood, 100K)", recv)
-		}
+	select {
+	case <-served:
+	case <-closed:
+		aggressiveDump(t, fmt.Sprintf("closed recv=%d", recv.Load()))
+		t.Fatalf("consumer channel closed after %d of %d messages", recv.Load(), n)
+	case <-time.After(30 * time.Second):
+		aggressiveDump(t, fmt.Sprintf("starved recv=%d", recv.Load()))
+		t.Fatalf("CONSUMER STARVED: received %d of %d messages (flood, 100K); 30 s hang guard", recv.Load(), n)
 	}
-	t.Logf("PASS (flood, 100K): consumer received %d messages within 30s", recv)
-
-	go func() {
-		for i := 0; i < n; i++ {
-			select {
-			case <-confirms:
-			case <-time.After(30 * time.Second):
-				return
-			}
-		}
-	}()
 }
 
 // TestConsumerAggressive_ConfirmFlood50K floods 50K persistent 1 KiB messages
@@ -152,7 +156,6 @@ func TestConsumerAggressive_ConfirmFlood50K(t *testing.T) {
 	if err != nil {
 		t.Fatalf("consume: %v", err)
 	}
-	time.Sleep(200 * time.Millisecond)
 
 	pconn, err := amqp.Dial(uri)
 	if err != nil {
@@ -224,7 +227,6 @@ func TestConsumerAggressive_MultiProducer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("consume: %v", err)
 	}
-	time.Sleep(200 * time.Millisecond)
 
 	const producers = 4
 	const perProducer = 25000
@@ -373,7 +375,6 @@ func TestConsumerAggressive_Prefetch1_ManualAck(t *testing.T) {
 	if err != nil {
 		t.Fatalf("consume: %v", err)
 	}
-	time.Sleep(200 * time.Millisecond)
 
 	pconn, err := amqp.Dial(uri)
 	if err != nil {

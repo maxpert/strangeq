@@ -66,7 +66,7 @@ func runDepthGateFence(t *testing.T, size, window, mark, readyBound, confirmBoun
 	nodes := newTestCluster(t, 1, 1, 1)
 	nodes[0].config.Cluster = config.ClusterConfig{Local: true, Shards: 1}
 	nodes[0].config.Storage.Durability = interfaces.DurabilityProcess
-	nodes[0].start(t, false)
+	nodes[0].start(t)
 	nodes[0].broker.Broker.(*server.ClusterBroker).SetDepthStallWindow(time.Hour)
 	producerConn := waitQueue(t, &nodes[0], queue, false)
 	consumerConn := nodes[0].dial(t)
@@ -90,33 +90,11 @@ func runDepthGateFence(t *testing.T, size, window, mark, readyBound, confirmBoun
 	// The consumer acks only against credit the producer loop grants, records
 	// each message's sequence, and stops once it has every message.
 	var consumed atomic.Int64
-	seen := make([]bool, total)
-	credit := make(chan int, total)
-	drained := make(chan error, 1)
 	consumer := openClusterChannel(t, consumerConn)
 	require.NoError(t, consumer.Qos(depthFencePrefetch, 0, false))
 	deliveries, err := consumer.Consume(queue, "", false, false, false, false, nil)
 	require.NoError(t, err)
-	go func() {
-		var err error
-		for err == nil && consumed.Load() < int64(total) {
-			for n := <-credit; n > 0 && err == nil; n-- {
-				d, ok := <-deliveries
-				if !ok {
-					err = amqp.ErrClosed
-					break
-				}
-				seq := binary.BigEndian.Uint64(d.Body)
-				if seen[seq] {
-					t.Errorf("message %d delivered twice", seq)
-				}
-				seen[seq] = true
-				err = d.Ack(false)
-				consumed.Add(1)
-			}
-		}
-		drained <- err
-	}()
+	credit, drained := depthFenceConsume(t, deliveries, total, &consumed)
 
 	// The producer publishes on its own goroutine, taking a slot of its window
 	// per message, so a parked reader blocks its socket write and not the loop
@@ -124,24 +102,7 @@ func runDepthGateFence(t *testing.T, size, window, mark, readyBound, confirmBoun
 	slots := make(chan struct{}, window)
 	stop := make(chan struct{})
 	defer close(stop)
-	published := make(chan error, 1)
-	go func() {
-		body := make([]byte, size)
-		for seq := 0; seq < total; seq++ {
-			select {
-			case slots <- struct{}{}:
-			case <-stop:
-				published <- nil
-				return
-			}
-			binary.BigEndian.PutUint64(body, uint64(seq))
-			if err := producer.Publish("", queue, false, false, amqp.Publishing{DeliveryMode: amqp.Persistent, Body: body}); err != nil {
-				published <- err
-				return
-			}
-		}
-		published <- nil
-	}()
+	published := depthFenceProduce(producer, queue, size, total, slots, stop)
 
 	confirmed, granted, parks := 0, 0, 0
 	for confirmed < total {
@@ -179,4 +140,58 @@ func runDepthGateFence(t *testing.T, size, window, mark, readyBound, confirmBoun
 	require.Equal(t, int64(total), consumed.Load())
 	require.Zero(t, ready(), "every confirmed message was consumed")
 	t.Logf("size %d: %d confirmed, %d consumed exactly once, %d parks at the mark", size, confirmed, consumed.Load(), parks)
+}
+
+// depthFenceConsume acks only against the credit sent to it, records each
+// message's sequence, and stops once it has every message. drained reports
+// how it ended.
+func depthFenceConsume(t *testing.T, deliveries <-chan amqp.Delivery, total int, consumed *atomic.Int64) (credit chan<- int, drained <-chan error) {
+	grants := make(chan int, total)
+	done := make(chan error, 1)
+	seen := make([]bool, total)
+	go func() {
+		var err error
+		for err == nil && consumed.Load() < int64(total) {
+			for n := <-grants; n > 0 && err == nil; n-- {
+				d, ok := <-deliveries
+				if !ok {
+					err = amqp.ErrClosed
+					break
+				}
+				seq := binary.BigEndian.Uint64(d.Body)
+				if seen[seq] {
+					t.Errorf("message %d delivered twice", seq)
+				}
+				seen[seq] = true
+				err = d.Ack(false)
+				consumed.Add(1)
+			}
+		}
+		done <- err
+	}()
+	return grants, done
+}
+
+// depthFenceProduce publishes total messages of size bytes, each taking a
+// slot first, until stop. It reports the first publish error, or nil.
+func depthFenceProduce(producer *amqp.Channel, queue string, size, total int, slots chan<- struct{}, stop <-chan struct{}) <-chan error {
+	published := make(chan error, 1)
+	go func() {
+		body := make([]byte, size)
+		for seq := 0; seq < total; seq++ {
+			select {
+			case slots <- struct{}{}:
+			case <-stop:
+				published <- nil
+				return
+			}
+			binary.BigEndian.PutUint64(body, uint64(seq))
+			if err := producer.Publish("", queue, false, false, amqp.Publishing{DeliveryMode: amqp.Persistent, Body: body}); err != nil {
+				published <- err
+				return
+			}
+		}
+		published <- nil
+	}()
+	return published
 }

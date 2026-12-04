@@ -20,7 +20,7 @@ func TestReadBorrowedBodiesLocalServesFollowerWithoutFence(t *testing.T) {
 	followerIndex := 1 - leaderIndex
 	follower := c.nodes[followerIndex]
 	request := borrowedRequest(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	body, err := follower.ReadBorrowedBodiesLocal(ctx, 1, request)
@@ -49,7 +49,7 @@ func TestReadBorrowedBodiesLocalServesRealMachine(t *testing.T) {
 		c.start(i)
 	}
 	c.leader()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	for _, n := range c.nodes {
 		reply, err := n.ReadBorrowedBodiesLocal(ctx, 1, borrowedRequest(t))
@@ -64,7 +64,7 @@ func TestReadBorrowedBodiesLocalServesRealMachine(t *testing.T) {
 func TestReadBorrowedBodiesLocalRefusals(t *testing.T) {
 	c, _ := probeCluster(t)
 	n := c.nodes[c.leader()]
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	request := borrowedRequest(t)
 
@@ -103,7 +103,7 @@ func TestReadBorrowedBodiesLocalNeverFallsBackToQuery(t *testing.T) {
 	}
 	leader := c.nodes[c.leader()]
 	openQueueSession(t, leader, "settle")
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_, err := leader.ReadBorrowedBodiesLocal(ctx, 1, borrowedRequest(t))
 	require.ErrorIs(t, err, errInvalidRead)

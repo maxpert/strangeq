@@ -41,7 +41,7 @@ func TestSubmitRetriesOnlyDefinitelyUnsentCommands(t *testing.T) {
 			Nodes:      []Peer{{ID: 1, Address: address}, {ID: 2, Address: second}},
 			Placements: []placement{{Group: 1, Voters: []uint64{1, 2}}},
 		})
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		return node.trySubmit(ctx, 1, []byte("non-idempotent command"))
 	}
@@ -71,7 +71,7 @@ func startRoutingPeer(t *testing.T, cfg clusterwire.Config, handler routingPeer)
 	require.NoError(t, err)
 	require.NoError(t, server.Start())
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		require.NoError(t, server.Close(ctx))
 	})
@@ -111,7 +111,7 @@ func TestRetryRouteRetriesPeerAdmissionRefusal(t *testing.T) {
 		Placements: []placement{{Group: 1, Voters: []uint64{1}}},
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_, err = node.trySubmit(ctx, 1, []byte("command"))
 	require.ErrorIs(t, err, ErrUnavailable)

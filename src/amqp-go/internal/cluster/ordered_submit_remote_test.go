@@ -66,6 +66,22 @@ func orderedNode(t *testing.T, addrs ...string) *Node {
 	return node
 }
 
+// waitResult is what an ordered wait returned.
+type waitResult struct {
+	body []byte
+	err  error
+}
+
+// awaitClosed waits for ch to close, as a hang guard.
+func awaitClosed(t *testing.T, ch <-chan struct{}, msg string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(10 * time.Second):
+		t.Fatal(msg)
+	}
+}
+
 func noLocal(t *testing.T) orderedLocal {
 	return func(context.Context, uint64, []byte) (asyncStart, error) {
 		t.Error("the local node is not a target here")
@@ -75,8 +91,9 @@ func noLocal(t *testing.T) orderedLocal {
 
 func TestOrderedRemoteReturnsAtAcceptBeforeCommit(t *testing.T) {
 	var proposed atomic.Int32
-	release := make(chan struct{})
+	release, holding := make(chan struct{}), make(chan struct{})
 	leader := startOrderedPeer(t, orderedPeer{start: acceptedCommand(&proposed, func(ctx context.Context) reply {
+		close(holding)
 		select {
 		case <-release:
 			return reply{body: []byte("committed")}
@@ -89,19 +106,18 @@ func TestOrderedRemoteReturnsAtAcceptBeforeCommit(t *testing.T) {
 	require.NoError(t, err, "accepted must arrive while the commit is held")
 	require.EqualValues(t, 1, proposed.Load())
 
-	got := make(chan []byte, 1)
+	got := make(chan waitResult, 1)
 	go func() {
 		body, err := wait(context.Background())
-		require.NoError(t, err)
-		got <- body
+		got <- waitResult{body, err}
 	}()
-	select {
-	case <-got:
-		t.Fatal("wait returned before the commit")
-	case <-time.After(50 * time.Millisecond):
-	}
+	// The leader holds the commit with the wait outstanding. Only the release
+	// lets it reply, and only that reply carries "committed".
+	awaitClosed(t, holding, "the leader never held the commit")
 	close(release)
-	require.Equal(t, []byte("committed"), <-got)
+	result := <-got
+	require.NoError(t, result.err)
+	require.Equal(t, []byte("committed"), result.body, "wait returned before the commit")
 	require.Equal(t, uint64(1), node.routes[1], "an accepting leader becomes the route")
 }
 
@@ -209,8 +225,12 @@ func TestOrderedRemoteRefusalBeforeAcceptIsRetryableWithNothingProposed(t *testi
 		t.Run(name, func(t *testing.T) {
 			peer := startOrderedPeer(t, orderedPeer{start: refusalCommand(reply{code: tc.code})})
 			node := orderedNode(t, peer)
-			start := time.Now()
-			wait, err := node.submitOrderedRoute(context.Background(), 1, []byte("publish"), noLocal(t))
+			var wait func(context.Context) ([]byte, error)
+			err := routeWithoutRetryWait(t, node, func() error {
+				var err error
+				wait, err = node.submitOrderedRoute(context.Background(), 1, []byte("publish"), noLocal(t))
+				return err
+			})
 			require.Nil(t, wait, "a refusal before the log returns no wait")
 			require.ErrorIs(t, err, ErrUnavailable)
 			require.ErrorIs(t, err, clusterraft.ErrBusy)
@@ -218,7 +238,6 @@ func TestOrderedRemoteRefusalBeforeAcceptIsRetryableWithNothingProposed(t *testi
 			if tc.not != nil {
 				require.NotErrorIs(t, err, tc.not)
 			}
-			require.Less(t, time.Since(start), 100*time.Millisecond, "busy goes back to the server, which paces the retry")
 		})
 	}
 	t.Run("unavailable then accepted", func(t *testing.T) {
@@ -297,18 +316,13 @@ func TestOrderedRemoteMixedVersionPeerFallsBackToSynchronousSubmit(t *testing.T)
 	node := orderedNode(t, legacy)
 	wait, err := node.submitOrderedRoute(context.Background(), 1, []byte("publish"), noLocal(t))
 	require.NoError(t, err)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		body, err := wait(context.Background())
-		require.NoError(t, err)
-		require.Equal(t, []byte("committed"), body)
-	}()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("the fallback returns after the commit, so its wait is already done")
-	}
+	// The fallback returns after the commit, so its wait is already done: it
+	// answers even a context canceled before the call.
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	body, err := wait(canceled)
+	require.NoError(t, err, "the fallback returns after the commit, so its wait is already done")
+	require.Equal(t, []byte("committed"), body)
 	require.EqualValues(t, 1, sync.Load(), "one synchronous Submit, a window of one")
 
 	t.Run("an uncertain synchronous result stays uncertain", func(t *testing.T) {
@@ -340,7 +354,7 @@ func startOrderedPeer(t *testing.T, handler orderedPeer) string {
 	require.NoError(t, err)
 	require.NoError(t, server.Start())
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = server.Close(ctx)
 	})
@@ -361,11 +375,15 @@ func TestOrderedSubmitThroughRealClusterNodes(t *testing.T) {
 			return n.startAsync(ctx, id, data)
 		}
 	}
-	gate := make(chan struct{})
+	gate, holding := make(chan struct{}), make(chan struct{})
+	var holds atomic.Int32
 	var proposed atomic.Int32
 	leader.asyncPropose = func(_ context.Context, _ *clusterraft.Group, data []byte) (func(context.Context) ([]byte, error), error) {
 		proposed.Add(1)
 		return func(ctx context.Context) ([]byte, error) {
+			if holds.Add(1) == 1 {
+				close(holding)
+			}
 			select {
 			case <-gate:
 				return append([]byte("applied:"), data...), nil
@@ -379,19 +397,18 @@ func TestOrderedSubmitThroughRealClusterNodes(t *testing.T) {
 		wait, err := follower.submitOrderedRoute(context.Background(), 1, []byte("cmd"), local(follower))
 		require.NoError(t, err)
 		require.EqualValues(t, 1, proposed.Load())
-		finished := make(chan []byte, 1)
+		finished := make(chan waitResult, 1)
 		go func() {
 			body, err := wait(context.Background())
-			require.NoError(t, err)
-			finished <- body
+			finished <- waitResult{body, err}
 		}()
-		select {
-		case <-finished:
-			t.Fatal("the commit is held")
-		case <-time.After(50 * time.Millisecond):
-		}
+		// The leader holds the commit with the wait outstanding. Only the gate
+		// lets it apply, and only then does the reply carry "applied:".
+		awaitClosed(t, holding, "the leader never held the commit")
 		close(gate)
-		require.Equal(t, []byte("applied:cmd"), <-finished)
+		result := <-finished
+		require.NoError(t, result.err)
+		require.Equal(t, []byte("applied:cmd"), result.body, "wait returned before the commit")
 	})
 	t.Run("local leader takes the local start", func(t *testing.T) {
 		wait, err := leader.submitOrderedRoute(context.Background(), 1, []byte("cmd2"), local(leader))
@@ -520,7 +537,7 @@ func TestOrderedSubmitWaitCancelReachesTheLeadersWait(t *testing.T) {
 	require.ErrorIs(t, err, ErrUncertain)
 	select {
 	case <-abandoned:
-	case <-time.After(5 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("the leader's wait kept running after the follower stopped waiting")
 	}
 }

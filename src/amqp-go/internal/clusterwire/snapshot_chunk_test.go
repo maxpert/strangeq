@@ -38,7 +38,7 @@ func TestSnapshotChunkRoundTrip(t *testing.T) {
 	t.Parallel()
 	handler := &chunkHandler{got: make(chan SnapshotChunk, 1), next: 4242}
 	client, address := startPeer(t, snapshotConfig(), handler)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	want := sampleChunk(MaxSnapshotChunkData)
 	next, err := client.SnapshotChunk(ctx, address, want)

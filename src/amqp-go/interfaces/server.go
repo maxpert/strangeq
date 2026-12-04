@@ -186,32 +186,5 @@ func NormalizeExchangeName(name string) string {
 type HealthStatus struct {
 	Status    string
 	Uptime    time.Duration
-	Errors    []string
-	Warnings  []string
 	Timestamp time.Time
-}
-
-// ServerStats provides server statistics
-type ServerStats struct {
-	Uptime            time.Duration
-	Connections       int
-	Channels          int
-	Exchanges         int
-	Queues            int
-	Consumers         int
-	MessagesPublished int64
-	MessagesDelivered int64
-	BytesReceived     int64
-	BytesSent         int64
-}
-
-// ConnectionInfo provides information about a connection
-type ConnectionInfo struct {
-	ID            string
-	RemoteAddress string
-	Username      string
-	VirtualHost   string
-	Channels      int
-	ConnectedAt   time.Time
-	LastActivity  time.Time
 }

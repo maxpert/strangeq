@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/binary"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/maxpert/amqp-go/protocol"
@@ -72,36 +73,39 @@ func occupyFrameQueue(t *testing.T, conn *protocol.Connection) func() {
 }
 
 func TestPipelinedPublishesCoalesceIntoSingleMultipleAck(t *testing.T) {
-	srv := newTransactionTestServer(t)
-	conn, frameCh := newPipeConnWithFrames(t)
-	confirmSetup(t, srv, conn, frameCh, "confirm-batch-q")
+	synctest.Test(t, func(t *testing.T) {
+		srv := newTransactionTestServer(t)
+		conn, frameCh := newPipeConnWithFrames(t)
+		confirmSetup(t, srv, conn, frameCh, "confirm-batch-q")
 
-	// Simulate a pipelining publisher: FrameQueue non-empty while publishes
-	// complete, so no inline per-publish acks may be written.
-	drain := occupyFrameQueue(t, conn)
+		// Simulate a pipelining publisher: FrameQueue non-empty while publishes
+		// complete, so no inline per-publish acks may be written.
+		drain := occupyFrameQueue(t, conn)
 
-	const n = 5
-	for i := 0; i < n; i++ {
-		require.NoError(t, srv.processCompleteMessage(conn, 1, makePendingMessage("", "confirm-batch-q", "msg")))
-	}
+		const n = 5
+		for i := 0; i < n; i++ {
+			require.NoError(t, srv.processCompleteMessage(conn, 1, makePendingMessage("", "confirm-batch-q", "msg")))
+		}
 
-	expectNoFrame(t, frameCh, "no ack may be written per publish while pipelined")
-	drain()
+		expectNoFrame(t, frameCh, "no ack may be written per publish while pipelined")
+		drain()
 
-	// Start the flusher; the coalesced poke from the publishes above must make
-	// it emit exactly ONE basic.ack covering all five tags.
-	done := make(chan struct{})
-	go srv.confirmFlusher(conn, done)
-	defer func() { <-done }()
-	defer close(conn.Done)
+		// Start the flusher; the coalesced poke from the publishes above must make
+		// it emit exactly ONE basic.ack covering all five tags.
+		done := make(chan struct{})
+		go srv.confirmFlusher(conn, done)
+		defer func() { <-done }()
+		defer close(conn.Done)
 
-	tag, multiple := decodeAck(t, frameCh)
-	assert.Equal(t, uint64(n), tag, "single ack must carry the highest contiguous tag")
-	assert.True(t, multiple, "batched ack must set multiple=true")
+		tag, multiple := decodeAck(t, frameCh)
+		assert.Equal(t, uint64(n), tag, "single ack must carry the highest contiguous tag")
+		assert.True(t, multiple, "batched ack must set multiple=true")
 
-	// Nothing else pending.
-	time.Sleep(50 * time.Millisecond)
-	expectNoFrame(t, frameCh, "exactly one ack for the whole batch")
+		// Nothing else pending, through several flusher ticks.
+		time.Sleep(5 * confirmFlusherSafetyInterval)
+		synctest.Wait()
+		expectNoFrame(t, frameCh, "exactly one ack for the whole batch")
+	})
 }
 
 func TestIdleProcessorFlushesConfirmInlinePromptly(t *testing.T) {
@@ -115,6 +119,13 @@ func TestIdleProcessorFlushesConfirmInlinePromptly(t *testing.T) {
 
 	tag, multiple := decodeAck(t, frameCh)
 	assert.Equal(t, uint64(1), tag)
+	assert.False(t, multiple, "a single confirm must not claim multiple")
+
+	// A persistent publish to the durable queue takes the durable path and is
+	// confirmed inline the same way.
+	require.NoError(t, srv.processCompleteMessage(conn, 1, makeDurablePendingMessage("", "confirm-idle-q", "persistent solo")))
+	tag, multiple = decodeAck(t, frameCh)
+	assert.Equal(t, uint64(2), tag)
 	assert.False(t, multiple, "a single confirm must not claim multiple")
 }
 

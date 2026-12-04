@@ -45,7 +45,8 @@ func TestConformance_DeclareReadyCountExcludesUnacked(t *testing.T) {
 	defer func() { _ = d.Nack(false, true) }() // requeue on cleanup
 
 	// declare-ok ready count must be 2 (3 published − 1 unacked) on both brokers.
-	time.Sleep(200 * time.Millisecond) // let the inflight claim settle
+	// get-ok is sent once the delivery is claimed, and the passive declare on
+	// the same channel is answered after it, so the count already excludes it.
 	got := queueDepth(t, ch, q)
 	lockLog(t, "declare ready-count with 1 unacked", got)
 	want := expectByTarget(t, "declare-ready-count-excludes-unacked", 2, 2) // parity

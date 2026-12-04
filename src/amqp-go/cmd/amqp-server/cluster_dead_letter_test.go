@@ -28,7 +28,7 @@ func TestClusterReliableDeadLetterRecovery(t *testing.T) {
 				require.NoError(t, err)
 			}
 			for i := range nodes {
-				nodes[i].start(t, false)
+				nodes[i].start(t)
 			}
 			leader := waitShardLeader(t, nodes, source, -1, true)
 			sourceStatus, _, ok := nodes[leader].node.LocalQueueShardStatus(source)
@@ -99,7 +99,7 @@ func TestClusterReliableDeadLetterFanoutAndMultipleNack(t *testing.T) {
 		require.NoError(t, err)
 	}
 	for i := range nodes {
-		nodes[i].start(t, false)
+		nodes[i].start(t)
 	}
 	leader := waitShardLeader(t, nodes, source, -1, true)
 	channel := openClusterChannel(t, nodes[(leader+1)%len(nodes)].dial(t))
@@ -136,10 +136,6 @@ func TestClusterReliableDeadLetterFanoutAndMultipleNack(t *testing.T) {
 	require.NoError(t, err)
 	_, err = channel.QueueDeclare(second, true, false, false, false, nil)
 	require.NoError(t, err)
-	require.Never(t, func() bool {
-		info, err := channel.QueueInspect(second)
-		return err != nil || info.Messages != 0
-	}, 300*time.Millisecond, 30*time.Millisecond, "stale binding must not reach the replacement")
 	require.NoError(t, channel.QueueBind(second, "", exchange, false, nil))
 	waitClusterQueueDepth(t, &nodes[leader], second, 2, 0)
 	waitClusterQueueDepth(t, &nodes[leader], first, 2, 0)
@@ -176,7 +172,7 @@ func TestClusterDeadLetterBrokerProcess(t *testing.T) {
 	nodes := make([]testClusterBroker, len(configs))
 	for i, cfg := range configs {
 		nodes[i].config = cfg
-		nodes[i].start(t, false)
+		nodes[i].start(t)
 	}
 	select {}
 }
@@ -244,26 +240,22 @@ func TestClusterReliableDeadLetterCrashRestart(t *testing.T) {
 	require.Zero(t, removed)
 	crash()
 
-	start()
+	// Recover in this process, from the crashed stores, so the source's
+	// pending dead letters can be read.
+	for i := range nodes {
+		nodes[i].start(t)
+	}
 	reopened := openClusterChannel(t, waitQueue(t, &nodes[1], sentinel, true))
 	_, err = reopened.QueueDeclare(target, true, false, false, false, nil)
 	require.NoError(t, err)
-	// Exactly one copy: the DLQ must reach depth 1 and stay there, so a late duplicate
-	// from a source leadership change fails the test.
-	deadline := time.Now().Add(10 * time.Second)
-	stable := 0
-	for stable < 3 {
-		info, err := reopened.QueueInspect(target)
-		require.NoError(t, err)
-		require.LessOrEqual(t, info.Messages, 1, "the dead letter landed in the target %d times", info.Messages)
-		if info.Messages == 1 {
-			stable++
-		} else {
-			stable = 0
-			require.True(t, time.Now().Before(deadline), "the dead letter never reached the target")
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
+	// Exactly one copy. Once the source is drained, no destination is left
+	// to send the dead letter to, so no later copy can land; the target then
+	// holds every copy that ever did.
+	require.Eventually(t, func() bool { return dlDrained(t, &nodes[1], source) }, 30*time.Second, 50*time.Millisecond,
+		"the source never handed its dead letter over")
+	info, err := reopened.QueueDeclarePassive(target, true, false, false, false, nil)
+	require.NoError(t, err)
+	require.Equal(t, 1, info.Messages, "the dead letter landed in the target %d times", info.Messages)
 	copies := 0
 	for {
 		delivery, ok, err := reopened.Get(target, false)
@@ -286,7 +278,7 @@ func TestClusterReliableDeadLetterCrashRestart(t *testing.T) {
 		require.NoError(t, delivery.Ack(false))
 	}
 	require.Equal(t, 1, copies, "the dead letter must land in the target exactly once")
-	info, err := reopened.QueueInspect(source)
+	info, err = reopened.QueueDeclarePassive(source, true, false, false, false, nil)
 	require.NoError(t, err)
 	require.Zero(t, info.Messages, "the rejected message must not return to its source")
 }

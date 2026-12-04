@@ -2,6 +2,7 @@ package server
 
 import (
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
@@ -15,28 +16,30 @@ func (r *sessionRig) reject(i int) {
 // A rejecting consumer's claim joins the window behind its drops instead of
 // waiting for them to commit, as an ack's claim rides on the ack.
 func TestSessionWindowClaimRidesBehindDrops(t *testing.T) {
-	r := newSessionRig(t, plainSubmitter, 8, 40)
-	release := r.rt.holdReplies()
-	t.Cleanup(release)
+	synctest.Test(t, func(t *testing.T) {
+		r := newSessionRig(t, plainSubmitter, 8, 40)
+		release := r.rt.holdReplies()
+		t.Cleanup(release)
 
-	r.reject(0)
-	r.inflight(2)
-	proposed := r.rt.inOrder()
-	require.Len(t, proposed, 2)
-	require.Equal(t, clusterqueue.DropMessage, proposed[0].Kind)
-	require.Equal(t, clusterqueue.ClaimBatch, proposed[1].Kind)
-	require.EqualValues(t, 1, proposed[1].ClaimLimit, "the claim takes only the credit the drop frees")
-	time.Sleep(20 * time.Millisecond)
-	require.EqualValues(t, 2, r.rt.inflight.Load(), "the drop freed one credit, so there is one claim")
+		r.reject(0)
+		r.inflight(2)
+		proposed := r.rt.inOrder()
+		require.Len(t, proposed, 2)
+		require.Equal(t, clusterqueue.DropMessage, proposed[0].Kind)
+		require.Equal(t, clusterqueue.ClaimBatch, proposed[1].Kind)
+		require.EqualValues(t, 1, proposed[1].ClaimLimit, "the claim takes only the credit the drop frees")
+		synctest.Wait() // every goroutine waits on the held replies
+		require.EqualValues(t, 2, r.rt.inflight.Load(), "the drop freed one credit, so there is one claim")
 
-	release()
-	r.read(1)
-	require.Equal(t, "m08", r.bodies[8], "the claimed delivery arrives once the claim commits")
-	require.Eventually(t, func() bool {
+		release()
+		r.read(1)
+		require.Equal(t, "m08", r.bodies[8], "the claimed delivery arrives once the claim commits")
+		synctest.Wait()
 		ready, unacked := r.state()
-		return ready == 40-9 && unacked == 8
-	}, 2*time.Second, time.Millisecond)
-	require.EqualValues(t, 8, r.holds())
+		require.EqualValues(t, 40-9, ready)
+		require.EqualValues(t, 8, unacked)
+		require.EqualValues(t, 8, r.holds())
+	})
 }
 
 // A second reject's claim joins the window while the first claim is still in

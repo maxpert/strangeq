@@ -62,7 +62,7 @@ func TestDeadLetterEpochFencesOlderClusterPeersAndStores(t *testing.T) {
 	older, err := clusterwire.NewClient(wireConfig)
 	require.NoError(t, err)
 	defer older.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_, err = older.Membership(ctx, address, nil)
 	require.ErrorContains(t, err, "HTTP status 401")

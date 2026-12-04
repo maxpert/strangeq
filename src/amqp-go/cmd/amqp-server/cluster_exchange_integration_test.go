@@ -48,14 +48,14 @@ func TestClusterNamedExchangeFromAnyBroker(t *testing.T) {
 	}
 	_, err = openCluster(nodes[0].config, true)
 	require.NoError(t, err)
-	nodes[0].start(t, false)
+	nodes[0].start(t)
 	const queue = "cluster-topic-worker"
 	const exchange = "cluster-topic-source"
 	first := openClusterChannel(t, waitQueue(t, &nodes[0], queue, false))
 	require.NoError(t, first.ExchangeDeclare(exchange, "topic", true, false, false, false, nil))
 	require.NoError(t, first.QueueBind(queue, "jobs.*", exchange, false, nil))
 	for i := 1; i < len(nodes); i++ {
-		nodes[i].start(t, false)
+		nodes[i].start(t)
 		waitClusterBroker(t, &nodes[i])
 	}
 

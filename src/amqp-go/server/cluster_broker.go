@@ -79,6 +79,7 @@ type ClusterBroker struct {
 
 	deadLetterLive          deadLetterLiveness
 	deadLetterReads         deadLetterExchangeReads
+	deadLetterBodies        deadLetterBodyReads
 	deadLetterLends         atomic.Uint64
 	deadLetterCopyFallbacks atomic.Uint64
 	lendCapacityHolds       atomic.Uint64
@@ -92,6 +93,7 @@ type ClusterBroker struct {
 	publishResolutions    atomic.Uint64
 	publishResolvedStored atomic.Uint64
 	publishUnresolved     atomic.Uint64
+	publishHeldRetries    atomic.Uint64
 
 	queuedSettlesDropped atomic.Uint64
 	lateSettlesIgnored   atomic.Uint64
@@ -1296,6 +1298,21 @@ func (b *ClusterBroker) QueueMessageCounts(name string) broker.QueueMessageCount
 		Total:   total,
 		Known:   true,
 	}
+}
+
+// QueueDeadLettering reports, from one read of the replicated queue state
+// machine, how many of the queue's dead letters no destination holds yet and
+// how many messages the queue holds, ready or unacknowledged. A queue at zero
+// for both has no message left that could still dead-letter or arrive at a
+// destination.
+func (b *ClusterBroker) QueueDeadLettering(name string) (deadLettering, depth uint64, err error) {
+	ctx, cancel := clusterContext()
+	defer cancel()
+	info, err := b.describe(ctx, name)
+	if err != nil {
+		return 0, 0, err
+	}
+	return info.DeadLettering, info.Ready + info.Unacknowledged, nil
 }
 
 // ConsumerViews returns one management view per live consumer on this gateway.

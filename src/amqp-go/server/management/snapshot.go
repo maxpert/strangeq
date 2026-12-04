@@ -74,8 +74,8 @@ func (s *Server) entityTotals() (server.EntityTotals, bool) {
 		}
 	}
 	// Fallback: independent reads. Server.Mutex.RLock and the metadata-store
-	// read lock inside GetQueues/GetExchanges are permitted; Lifecycle.GetStats
-	// (which takes the forbidden Channel.Mutex) is never called. The wait for
+	// read lock inside GetQueues/GetExchanges are permitted; Channel.Mutex is
+	// forbidden, so channels are counted without it. The wait for
 	// the permitted Server.Mutex read lock is observed; the
 	// seam path above is lock-free and takes no such lock.
 	if srv := s.opts.Server; srv != nil {

@@ -8,7 +8,7 @@ import (
 )
 
 func TestIO0AppliedEntriesCountedByKind(t *testing.T) {
-	require.Less(t, int(GatewayDown), QueueKindSlots, "every command kind has a counter slot")
+	require.Less(t, int(ExpireMessages), QueueKindSlots, "every command kind has a counter slot")
 
 	m := &Machine{}
 	require.Equal(t, QueueStats{}, m.QueueStats(), "a machine that applied nothing reports zero")

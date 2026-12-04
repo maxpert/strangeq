@@ -376,8 +376,7 @@ func (b *ServerBuilder) Build() (*Server, error) {
 		}
 	}
 
-	// Create and attach lifecycle manager
-	server.Lifecycle = NewLifecycleManager(server, b.config)
+	server.Lifecycle = &LifecycleManager{}
 
 	// With the publish-inflight lease enabled, the broker MUST
 	// support non-blocking transient admission, otherwise a transient

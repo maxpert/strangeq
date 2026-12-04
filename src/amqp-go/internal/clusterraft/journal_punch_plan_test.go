@@ -3,31 +3,49 @@ package clusterraft
 import (
 	"fmt"
 	"math/rand"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
 
-// punchModel keeps one boolean per byte of every sealed extent, next to the
-// structures the planner reads, so the plan can be checked byte by byte.
+// punchModel keeps every range that holds bytes (leased, pinned, read, or
+// being/already punched), next to the structures the planner reads, so the
+// plan can be checked byte by byte.
 type punchModel struct {
 	store   *journalSegmentStorage
 	rng     *rand.Rand
-	held    [][]bool // held[i][b]: byte b of extent i is leased, pinned, read, or being/already punched
 	holders []journalReadRange
 }
 
 func (m *punchModel) mark(start, end int64) {
 	m.holders = append(m.holders, journalReadRange{start: start, end: end})
-	for i, extent := range m.store.manifest.extents {
-		if extent.sealedBytes == 0 {
-			continue
-		}
-		lo, hi := max(start, extent.base), min(end, extent.base+extent.sealedBytes)
-		for b := lo; b < hi; b++ {
-			m.held[i][b-extent.base] = true
+}
+
+// held reports whether a holder covers the byte at offset.
+func (m *punchModel) held(offset int64) bool {
+	for _, h := range m.holders {
+		if h.start <= offset && offset < h.end {
+			return true
 		}
 	}
+	return false
+}
+
+// cuts returns 0, the extent's size, and every holder bound inside it, in
+// order: whether a byte is held changes only at a cut, so the first byte
+// after each cut speaks for every byte up to the next one.
+func (m *punchModel) cuts(extent journalSegmentExtent) []int64 {
+	cuts := []int64{0, extent.sealedBytes}
+	for _, h := range m.holders {
+		for _, at := range []int64{h.start - extent.base, h.end - extent.base} {
+			if at > 0 && at < extent.sealedBytes {
+				cuts = append(cuts, at)
+			}
+		}
+	}
+	slices.Sort(cuts)
+	return slices.Compact(cuts)
 }
 
 // randomRange returns a random unaligned range inside extent i, at most limit bytes.
@@ -66,10 +84,7 @@ func newPunchModel(seed int64) (*punchModel, int, map[uint64]bool, map[uint64]bo
 		},
 		completedEnd: base + 1<<20,
 	}
-	m := &punchModel{store: store, rng: rng, held: make([][]bool, n)}
-	for i, extent := range extents {
-		m.held[i] = make([]bool, extent.sealedBytes)
-	}
+	m := &punchModel{store: store, rng: rng}
 	roots, retiring := map[uint64]bool{}, map[uint64]bool{}
 	for i := range extents {
 		if rng.Intn(5) == 0 {
@@ -171,7 +186,7 @@ func TestPunchPlanNeverCoversProtectedBytes(t *testing.T) {
 		for base := range dirtyBefore {
 			wantDirty[base] = struct{}{}
 		}
-		for i, extent := range extents[:covered] {
+		for _, extent := range extents[:covered] {
 			if roots[extent.id] || retiring[extent.id] {
 				continue
 			}
@@ -189,11 +204,13 @@ func TestPunchPlanNeverCoversProtectedBytes(t *testing.T) {
 					})
 				}
 			}
-			for b := int64(0); b < extent.sealedBytes; b++ {
+			cuts := m.cuts(extent)
+			for _, b := range cuts[:len(cuts)-1] {
+				held := m.held(extent.base + b)
 				switch {
-				case !m.held[i][b] && run < 0:
+				case !held && run < 0:
 					run = b
-				case m.held[i][b] && run >= 0:
+				case held && run >= 0:
 					emit(run, b)
 					run = -1
 				}
@@ -332,7 +349,7 @@ func TestRetainRefusesRangeBeingPunched(t *testing.T) {
 		require.ErrorIs(t, err, errJournalBusy, "span %+v overlaps the punching range", span)
 	}
 	// Ruling (b): reads of a held span go through the shared reader, and the
-	// punch plan honours them too: a read over a range being punched is refused.
+	// punch plan honors them too: a read over a range being punched is refused.
 	_, err = reader.ReadAt(make([]byte, 4), 12)
 	require.ErrorIs(t, err, errJournalBusy, "a shared read over a punching range is refused too")
 	store.mu.RLock()

@@ -53,23 +53,27 @@ func (c *peerClient) subscribe(t *testing.T, packetID uint16, id uint32, sub mqt
 	require.Equal(t, []byte{sub.QoS}, ack.ReasonCodes)
 }
 
-// publishes reads PUBLISH packets until quiet, acknowledging QoS 1.
-func (c *peerClient) publishes(t *testing.T, quiet time.Duration) []*mqtt.PublishPacket {
+// publishesBefore reads PUBLISH packets, acknowledging QoS 1, until copies
+// of the marker have arrived, and returns the others. Every path from a
+// gateway to a session is FIFO, and a publish is routed before its PUBACK
+// (see publishMarker), so a copy of an earlier publish cannot arrive after its
+// path's marker.
+func (c *peerClient) publishesBefore(t *testing.T, copies int) []*mqtt.PublishPacket {
 	t.Helper()
 	var out []*mqtt.PublishPacket
-	for {
-		require.NoError(t, c.conn.SetReadDeadline(time.Now().Add(quiet)))
-		packet, err := mqtt.ReadPacket(c.reader, mqtt.ProtocolMQTT50, mqtt.DefaultMaxPacketSize)
-		if err != nil {
-			return out
-		}
-		publish, ok := packet.(*mqtt.PublishPacket)
-		require.True(t, ok, "unexpected %T", packet)
-		out = append(out, publish)
+	for markers := 0; markers < copies; {
+		publish, ok := c.read(t, 10*time.Second).(*mqtt.PublishPacket)
+		require.True(t, ok, "expected a PUBLISH")
 		if publish.QoS == 1 {
 			require.NoError(t, mqtt.WritePacket(c.conn, &mqtt.PubAckPacket{PacketID: publish.PacketID}, mqtt.ProtocolMQTT50))
 		}
+		if string(publish.Payload) == "marker" {
+			markers++
+			continue
+		}
+		out = append(out, publish)
 	}
+	return out
 }
 
 func waitSubscriptions(t *testing.T, node *cluster.Node, want map[string]int) {
@@ -82,7 +86,7 @@ func waitSubscriptions(t *testing.T, node *cluster.Node, want map[string]int) {
 			}
 		}
 		return true
-	}, 5*time.Second, 20*time.Millisecond)
+	}, 10*time.Second, 20*time.Millisecond)
 }
 
 // A publish forwarded to a peer, or enqueued by the origin for a persistent
@@ -111,18 +115,24 @@ func TestMQTTPeerDeliveryResolvesSubscriptionOptions(t *testing.T) {
 		Topic: "opt/a", Payload: []byte("x"), QoS: 1, PacketID: 1, Retain: true,
 	}, mqtt.ProtocolMQTT50))
 	require.IsType(t, &mqtt.PubAckPacket{}, pub.read(t, 5*time.Second))
+	// The marker lands where the message did: once for the clean session and
+	// the shared member, once in each of the persistent session's QoS queues.
+	require.NoError(t, mqtt.WritePacket(pub.conn, &mqtt.PublishPacket{
+		Topic: "opt/a", Payload: []byte("marker"), QoS: 1, PacketID: 2,
+	}, mqtt.ProtocolMQTT50))
+	require.IsType(t, &mqtt.PubAckPacket{}, pub.read(t, 5*time.Second))
 
-	got := clean.publishes(t, 500*time.Millisecond)
+	got := clean.publishesBefore(t, 1)
 	require.Len(t, got, 1, "clean session")
 	require.True(t, got[0].Retain, "clean session: Retain As Published on a forwarded publish")
 	require.Equal(t, []uint32{11}, got[0].Properties.SubscriptionIdentifiers)
 
-	got = shared.publishes(t, 500*time.Millisecond)
+	got = shared.publishesBefore(t, 1)
 	require.Len(t, got, 1, "shared member")
 	require.True(t, got[0].Retain, "shared member: Retain As Published")
 	require.Equal(t, []uint32{44}, got[0].Properties.SubscriptionIdentifiers)
 
-	got = persistent.publishes(t, 500*time.Millisecond)
+	got = persistent.publishesBefore(t, 2)
 	slices.SortFunc(got, func(a, b *mqtt.PublishPacket) int { return int(a.QoS) - int(b.QoS) })
 	require.Len(t, got, 2, "persistent session: one delivery per QoS queue")
 	require.Equal(t, byte(0), got[0].QoS)
@@ -153,15 +163,25 @@ func TestMQTTPeerWillHonoursTheClientsOwnNoLocal(t *testing.T) {
 	waitSubscriptions(t, nodes[0], map[string]int{"will-observer": 1, "will-self": 1})
 
 	require.NoError(t, self.conn.Close())
-	got := observer.publishes(t, 2*time.Second)
-	require.Len(t, got, 1, "the Will is published")
-	require.Equal(t, "will/self", got[0].Topic)
+	// The Will is cleared from the session once it has been routed
+	// (publishClaimedWill completes it after routing), so from here on its
+	// copies are all delivered or enqueued.
 	require.Eventually(t, func() bool {
 		session, ok := nodes[0].MQTTMachine().Session("will-self")
-		return ok && !session.Connected
-	}, 5*time.Second, 20*time.Millisecond)
+		return ok && !session.Connected && session.Will == nil
+	}, 10*time.Second, 20*time.Millisecond, "the Will is published and completed")
+	pub, _ := dialPeerClient(t, gateways[0], &mqtt.ConnectPacket{CleanStart: true, ClientID: "will-marker"})
+	require.NoError(t, mqtt.WritePacket(pub.conn, &mqtt.PublishPacket{
+		Topic: "will/marker", Payload: []byte("marker"), QoS: 1, PacketID: 1,
+	}, mqtt.ProtocolMQTT50))
+	require.IsType(t, &mqtt.PubAckPacket{}, pub.read(t, 5*time.Second))
+	got := observer.publishesBefore(t, 1)
+	require.Len(t, got, 1, "the Will is published once")
+	require.Equal(t, "will/self", got[0].Topic)
 
+	// will-self's queue holds what was enqueued to it while it was away: the
+	// marker, and the Will only if No Local failed to drop it.
 	resumed, ack := connect(0, false)
 	require.True(t, ack.SessionPresent)
-	require.Empty(t, resumed.publishes(t, 500*time.Millisecond), "No Local: the client's own Will is not queued to it")
+	require.Empty(t, resumed.publishesBefore(t, 1), "No Local: the client's own Will is not queued to it")
 }

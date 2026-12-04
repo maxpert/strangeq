@@ -14,12 +14,12 @@ import (
 // whether its uncertain attempt was stored. The fence is charged against the
 // bounded ceiling C like a move: admitted while used + bounded + n <= C,
 // refused past it. Same fixture as TestDeadLetterRefMovesReclaimUnderPressure:
-// the real queue machine, 1 GiB quota, 256 MiB extents.
+// the real queue machine, 256 MiB quota, 16 MiB extents.
 func TestPublishFenceBoundedUnderPressure(t *testing.T) {
 	env := newLivenessEnv(t, false)
 	group := env.open(31, refPressureMachine{&clusterqueue.Machine{}}, true)
 	q := env.store.quota
-	ceiling := int64(refPressureCeiling1GiB)
+	ceiling := int64(refPressureCeiling256MiB)
 	require.Equal(t, ceiling, boundedLine(q))
 
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Minute)

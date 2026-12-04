@@ -814,6 +814,7 @@ func (p *clusterPublishBurst) targetOutcome(target clusterTarget, key string, pr
 				}
 				return abortOr(werr)
 			}
+			p.broker.publishHeldRetries.Add(1)
 			return targetResult{retry: retryResolved}
 		}
 		return targetResult{fail: err}

@@ -336,7 +336,7 @@ func TestClusterQueuePublishBatchGatesOnAPageReaderAndNeverOnBasicGet(t *testing
 // and its held publisher is released on the next refresh of the estimate, not
 // after the stall window: that consumer's claims do not outlive it.
 func TestClusterDepthGateOpensAtOnceWhenTheLastConsumerCancels(t *testing.T) {
-	const queue = "cancelled"
+	const queue = "canceled"
 	b, _ := depthFixture(t, queue, false)
 	publish := func() (gate protocol.DepthGate) {
 		messages := make([]*protocol.Message, clusterqueue.MaxPublishBatchMessages)

@@ -210,7 +210,7 @@ func checkAssignmentReplicaRetry(t *testing.T, localMismatch bool) {
 	require.NoError(t, err)
 	require.NoError(t, server.Start())
 	t.Cleanup(func() {
-		closeCtx, stop := context.WithTimeout(context.Background(), time.Second)
+		closeCtx, stop := context.WithTimeout(context.Background(), 10*time.Second)
 		defer stop()
 		require.NoError(t, server.Close(closeCtx))
 	})

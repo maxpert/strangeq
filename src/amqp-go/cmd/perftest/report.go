@@ -195,6 +195,8 @@ type bench struct {
 	exit   func(int)
 	// paused holds the stall watchdog during the -prefill-pause.
 	paused atomic.Bool
+	// holdBacklog waits out the -prefill-pause, or until ctx ends.
+	holdBacklog func(ctx context.Context, pause time.Duration)
 
 	watchCtx    context.Context
 	watchCancel context.CancelFunc
@@ -204,12 +206,22 @@ type bench struct {
 }
 
 func newBench(cfg benchConfig, st *stats) *bench {
-	b := &bench{cfg: cfg, pl: cfg.plan(), st: st, exit: os.Exit}
+	b := &bench{cfg: cfg, pl: cfg.plan(), st: st, exit: os.Exit, holdBacklog: waitPause}
 	st.dlx = cfg.dlx
 	st.copies = b.pl.copies()
 	st.lagBound = cfg.maxLag
 	b.watchCtx, b.watchCancel = context.WithCancel(context.Background())
 	return b
+}
+
+// waitPause waits pause, or until ctx ends.
+func waitPause(ctx context.Context, pause time.Duration) {
+	timer := time.NewTimer(pause)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+	}
 }
 
 func (b *bench) update(f func(*benchResult)) {

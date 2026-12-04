@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"sync"
 	"testing"
 	"time"
@@ -26,7 +27,7 @@ func (h asyncFixture) CommandAsync(ctx context.Context, body []byte) (AsyncComma
 }
 
 func asyncConfig() Config {
-	return Config{Listen: "127.0.0.1:0", ClusterID: testCluster, Token: token(1), AllowInsecure: true, Timeout: 3 * time.Second}
+	return Config{Listen: "127.0.0.1:0", ClusterID: testCluster, Token: token(1), AllowInsecure: true, Timeout: 10 * time.Second}
 }
 
 // heldCommit accepts every command at once and holds its reply until released.
@@ -53,19 +54,10 @@ func TestAsyncCommandAcceptsBeforeCommit(t *testing.T) {
 	require.Nil(t, refusal)
 	require.NotNil(t, wait)
 
-	done := make(chan struct{})
-	var frame []byte
-	go func() {
-		defer close(done)
-		frame, err = wait(context.Background())
-	}()
-	select {
-	case <-done:
-		t.Fatal("wait returned before the commit")
-	case <-time.After(50 * time.Millisecond):
-	}
+	// The committed frame exists only once release closes: a wait that
+	// returned before the commit could not carry it.
 	close(release)
-	<-done
+	frame, err := wait(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, append([]byte{0, 0, 0, 0, 0, 0, 0, 0, 7}, "result:publish"...), frame)
 }
@@ -228,13 +220,25 @@ func TestAsyncCommandStreamSurvivesTheTransportsLateBodyRead(t *testing.T) {
 		return &lateBodyConn{Conn: conn, marker: marker, resume: resumeWrites, closed: sync.OnceFunc(func() { close(closed) })}, nil
 	}
 
-	wait, _, err := client.CommandForGroupAsync(context.Background(), address, 1, marker)
+	// The write loop reports the request written, late body read included,
+	// before it would close the connection over a failed write.
+	wrote := make(chan error, 1)
+	ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
+		WroteRequest: func(info httptrace.WroteRequestInfo) { wrote <- info.Err },
+	})
+	wait, _, err := client.CommandForGroupAsync(ctx, address, 1, marker)
 	require.NoError(t, err, "the peer accepts while the transport's write loop is held")
 	resume()
 	select {
+	case err := <-wrote:
+		require.NoError(t, err, "the late body read failed the request write, which closes the connection")
+	case <-time.After(10 * time.Second):
+		t.Fatal("the transport never finished writing the request")
+	}
+	select {
 	case <-closed:
 		t.Fatal("the transport closed an accepted command's connection after its late body read")
-	case <-time.After(200 * time.Millisecond):
+	default:
 	}
 	release()
 	frame, err := wait(context.Background())
@@ -343,7 +347,7 @@ func TestAsyncCommandOverTLSCarriesTrailerMAC(t *testing.T) {
 	defer donor.Close()
 	roots := x509.NewCertPool()
 	roots.AddCert(donor.Certificate())
-	cfg := Config{Listen: "127.0.0.1:0", ClusterID: testCluster, Token: token(1), Timeout: 3 * time.Second,
+	cfg := Config{Listen: "127.0.0.1:0", ClusterID: testCluster, Token: token(1), Timeout: 10 * time.Second,
 		TLS: &tls.Config{Certificates: donor.TLS.Certificates, RootCAs: roots}}
 	handler, release := heldCommit([]byte{0}, []byte("tls:"))
 	client, address := startPeer(t, cfg, handler)
@@ -422,7 +426,7 @@ func TestAsyncCommandsPipelineOnOneClient(t *testing.T) {
 func TestAsyncCommandOutlivesClientTimeout(t *testing.T) {
 	t.Parallel()
 	serverCfg := asyncConfig()
-	serverCfg.Timeout = 3 * time.Second
+	serverCfg.Timeout = 10 * time.Second
 
 	clientCfg := asyncConfig()
 	clientCfg.Timeout = 100 * time.Millisecond
@@ -444,12 +448,26 @@ func TestAsyncCommandOutlivesClientTimeout(t *testing.T) {
 		require.Nil(t, refusal)
 		require.NotNil(t, wait)
 
+		// A command the same client sends to a peer that never answers ends at
+		// the client timeout: the held wait has then outlived it.
+		blackhole, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = blackhole.Close() })
 		go func() {
-			time.Sleep(250 * time.Millisecond)
-			close(release)
+			for {
+				conn, err := blackhole.Accept()
+				if err != nil {
+					return
+				}
+				t.Cleanup(func() { _ = conn.Close() })
+			}
 		}()
+		_, err = client.Command(context.Background(), blackhole.Addr().String(), []byte("never answered"))
+		var timeout net.Error
+		require.True(t, errors.As(err, &timeout) && timeout.Timeout(), "the command ended without the client timeout: %v", err)
+		close(release)
 
-		waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		waitCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		frame, err := wait(waitCtx)
 		require.NoError(t, err)

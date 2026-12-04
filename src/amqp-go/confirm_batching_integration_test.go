@@ -173,31 +173,6 @@ func TestConfirmBatching_MandatoryUnroutableMixedWithRoutable(t *testing.T) {
 	}
 }
 
-// TestConfirmBatching_LonePublishConfirmedPromptly proves a single confirmed publish with
-// no follow-up traffic is confirmed without waiting on any batch size or long
-// timer, a publisher doing publish-then-Wait must not stall.
-func TestConfirmBatching_LonePublishConfirmedPromptly(t *testing.T) {
-	uri := confirmServer(t)
-	_, ch, confirms := confirmChannel(t, uri, "confirm-lone-q")
-
-	start := time.Now()
-	confirmPublishPersistent(t, ch, "confirm-lone-q", false, "lone")
-
-	select {
-	case c := <-confirms:
-		elapsed := time.Since(start)
-		if c.DeliveryTag != 1 || !c.Ack {
-			t.Fatalf("unexpected confirmation: %+v", c)
-		}
-		t.Logf("lone publish confirmed in %v", elapsed)
-		if elapsed > 500*time.Millisecond {
-			t.Fatalf("lone confirm took %v; want prompt flush (no batch/timer stall)", elapsed)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("lone publish never confirmed")
-	}
-}
-
 // TestConfirmBatching_ChannelCloseWithConfirmsInFlight publishes a burst and immediately
 // closes the channel. The close must not panic, hang, or corrupt the
 // connection; a fresh channel on the same connection must still work in

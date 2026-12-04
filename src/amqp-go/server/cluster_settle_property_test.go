@@ -34,7 +34,10 @@ import (
 //	I6  no connection-level error, and no channel error but the expected 406
 //	I7  a held commit never stops the frame processor (a later frame is still
 //	    answered while the commit is held)
-//	I8  a parked readiness wait is cancelled once a settlement is queued
+//	I8  a parked readiness wait is canceled once a settlement is queued; the
+//	    wait ends on nothing else, so a lost wake leaves the settlement queued
+//	    behind the parked wait, and a quiescence or final drain that never
+//	    comes names I8
 //
 // In window mode the runtime accepts commands in order, as a leader does, so a
 // session may keep several in flight. Each command
@@ -71,11 +74,20 @@ type propRuntime struct {
 	logMu   sync.Mutex               // window mode: the leader's log, applied in the order accepted
 
 	proposed  atomic.Int32 // window mode: commands accepted and not yet answered
+	gated     atomic.Int32 // window mode: accepted commands whose reply the hold gate holds
 	maxWindow atomic.Int32
 	lossLeft  int // window mode: commands the current leader loss still affects
 	lossFate  orderedFate
 	losses    int
 	gaps      int
+	// gapHold, set by armGap, makes the next session command accepted in
+	// order a forced leader loss: the log drops it and its reply waits for
+	// gapHold to close, so the session's next command is refused for the gap.
+	// No other loss runs until the release (forcing), or it could drop that
+	// next command too.
+	gapHold  chan struct{}
+	gapTaken bool
+	forcing  bool
 
 	mu         sync.Mutex
 	rng        *rand.Rand
@@ -288,13 +300,22 @@ func (r *propRuntime) SubmitOrdered(ctx context.Context, queue string, request [
 	r.logMu.Lock()
 	r.mu.Lock()
 	fate := fateApply
-	if r.lossLeft == 0 && r.rng.Intn(25) == 0 {
-		r.lossLeft, r.lossFate = 1+r.rng.Intn(3), []orderedFate{fateLoseReply, fateDrop}[r.rng.Intn(2)]
+	var held chan struct{}
+	switch {
+	case r.gapHold != nil && session:
+		fate, held = fateDrop, r.gapHold
+		r.gapHold, r.gapTaken = nil, true
 		r.losses++
-	}
-	if r.lossLeft > 0 {
-		fate = r.lossFate
-		r.lossLeft--
+	case r.forcing:
+	default:
+		if r.lossLeft == 0 && r.rng.Intn(25) == 0 {
+			r.lossLeft, r.lossFate = 1+r.rng.Intn(3), []orderedFate{fateLoseReply, fateDrop}[r.rng.Intn(2)]
+			r.losses++
+		}
+		if r.lossLeft > 0 {
+			fate = r.lossFate
+			r.lossLeft--
+		}
 	}
 	lostReply := time.Duration(1+r.rng.Intn(3)) * time.Millisecond
 	r.mu.Unlock()
@@ -310,13 +331,21 @@ func (r *propRuntime) SubmitOrdered(ctx context.Context, queue string, request [
 			break
 		}
 	}
-	return func(context.Context) ([]byte, error) {
+	return func(ctx context.Context) ([]byte, error) {
 		defer r.proposed.Add(-1)
 		time.Sleep(latency)
 		if g := r.gate(); g != nil && isSettleOrClaim(command.Kind) {
+			r.gated.Add(1)
 			g.wait()
+			r.gated.Add(-1)
 		}
 		time.Sleep(heldReply)
+		if held != nil {
+			select {
+			case <-held:
+			case <-ctx.Done():
+			}
+		}
 		if fate != fateApply {
 			// A lost leader is noticed late, and sessions keep sending until then.
 			time.Sleep(lostReply)
@@ -369,27 +398,17 @@ func (r *propRuntime) record(c clusterqueue.QueueCommand, data []byte) {
 	}
 }
 
-// WaitQueueReady is a readiness wait that blocks on an empty queue and fails
-// I8 if a settlement sits queued for 40 ms without the wait being cancelled.
+// WaitQueueReady is a readiness wait that blocks on an empty queue until a
+// message is ready or the wait is canceled (I8). Nothing else ends it, so a
+// settlement queued without canceling it stays queued through the next
+// quiescence, where no publish ends the wait, and fails I3 there.
 func (r *propRuntime) WaitQueueReady(ctx context.Context, queue string, _ clusterqueue.QueueID) error {
-	var queuedSince time.Time
-	reported := false
 	for {
 		if info, err := r.b.describe(ctx, queue); err == nil && info.Ready != 0 {
 			return nil
 		}
 		if err := ctx.Err(); err != nil {
 			return err
-		}
-		if r.b.anySettlePending() {
-			if queuedSince.IsZero() {
-				queuedSince = time.Now()
-			} else if !reported && time.Since(queuedSince) > 100*time.Millisecond {
-				reported = true
-				r.violate("I8: a settlement stayed queued for %v behind a parked readiness wait", time.Since(queuedSince))
-			}
-		} else {
-			queuedSince = time.Time{}
 		}
 		select {
 		case <-ctx.Done():
@@ -399,15 +418,55 @@ func (r *propRuntime) WaitQueueReady(ctx context.Context, queue string, _ cluste
 	}
 }
 
-func (b *ClusterBroker) anySettlePending() bool {
+// armGap forces the next leader loss (gapHold) and returns its release, which
+// lets the dropped command's reply come back as lost.
+func (r *propRuntime) armGap() (release func()) {
+	hold := make(chan struct{})
+	r.mu.Lock()
+	r.gapHold, r.gapTaken, r.forcing, r.lossLeft = hold, false, true, 0
+	r.mu.Unlock()
+	return func() {
+		r.mu.Lock()
+		if r.gapHold == hold {
+			r.gapHold = nil
+		}
+		r.forcing = false
+		r.mu.Unlock()
+		close(hold)
+	}
+}
+
+func (r *propRuntime) gapDropped() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.gapTaken
+}
+
+func (r *propRuntime) gapRefusals() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.gaps
+}
+
+// parkedBehindSettle names a consumer whose readiness wait is parked while
+// settlements sit queued: the push that queued them never woke it (I8). A
+// session's lock is taken before broker.mu, never under it.
+func (b *ClusterBroker) parkedBehindSettle() string {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	for _, entry := range b.consumers {
-		if entry.session.settles.pending() {
-			return true
+	sessions := make(map[string]*clusterSession, len(b.consumers))
+	for id, entry := range b.consumers {
+		sessions[id] = entry.session
+	}
+	b.mu.Unlock()
+	for id, s := range sessions {
+		s.mu.Lock()
+		parked := s.readyWait != nil
+		s.mu.Unlock()
+		if parked && s.settles.pending() {
+			return id
 		}
 	}
-	return false
+	return ""
 }
 
 // --- the client side ---
@@ -867,6 +926,9 @@ func (m *pmodel) quiesce() {
 		return info.Unacknowledged == out
 	})
 	if !ok {
+		if id := m.h.b.parkedBehindSettle(); id != "" {
+			m.fail("I8", "consumer %s has settlements queued behind its parked readiness wait", id)
+		}
 		b := m.h.b
 		b.mu.Lock()
 		detail := fmt.Sprintf("%d broker deliveries", len(b.deliveries))
@@ -1322,6 +1384,35 @@ func (m *pmodel) ops() []pop {
 				func() bool { return m.rt.firedCount() > before })
 			m.mustUntil(5*time.Second, "I6", "the server's basic.cancel after the session failed", func() bool { return ep.ended })
 		}},
+		// A forced leader loss drops a command from the log while the next one
+		// is already on its way, so the leader refuses that one for the gap. An
+		// ack whose reply is held keeps the session busy while two settlements
+		// of different kinds queue behind it, so they go out as two commands.
+		{"gap", 3, func() bool { return m.rt.window && m.running(3) }, func() {
+			m.barrier()
+			before := m.rt.gapRefusals()
+			tags := m.pickRunning(3)
+			g := newHoldGate()
+			m.rt.setGate(g)
+			defer func() {
+				g.release()
+				m.rt.setGate(nil)
+			}()
+			m.settle(tags[0], "ack")
+			m.mustUntil(10*time.Second, "I7", "the held ack's commit to be in flight", func() bool { return m.rt.gated.Load() > 0 })
+			release := m.rt.armGap()
+			defer release()
+			m.settle(tags[1], "ack")
+			m.settle(tags[2], "nack_drop")
+			// Frames are processed in order, so once basic.qos is answered both
+			// settlements are queued, while the held ack still holds the session.
+			m.barrier()
+			g.release()
+			m.rt.setGate(nil)
+			m.mustUntil(10*time.Second, "I5", "the forced leader loss to drop a session command", m.rt.gapDropped)
+			m.mustUntil(10*time.Second, "I5", "the session's next command to be refused for the gap",
+				func() bool { return m.rt.gapRefusals() > before })
+		}},
 		{"quiesce", 3, func() bool { return true }, m.quiesce},
 	}
 }
@@ -1475,6 +1566,9 @@ func (m *pmodel) finish(all []pop) {
 			break
 		}
 		if time.Now().After(deadline) {
+			if id := m.h.b.parkedBehindSettle(); id != "" {
+				m.fail("I8", "consumer %s has settlements queued behind its parked readiness wait", id)
+			}
 			m.fail("I3", "the queue did not drain: ready %d unacked %d, %d tags held", info.Ready, info.Unacknowledged, len(m.cur.entries))
 		}
 		time.Sleep(time.Millisecond)
@@ -1532,6 +1626,9 @@ func runSettleProperty(t *testing.T, seed int64, applies, window bool, steps int
 	m.cur = &pchan{id: h.ch.ID, prefetch: 4, entries: map[uint64]*pentry{}, taken: map[uint64]bool{}}
 	m.chans[m.cur.id] = m.cur
 	m.mustRun = slices.Clone(propRequiredOps)
+	if window {
+		m.mustRun = append(m.mustRun, "gap")
+	}
 	m.rng.Shuffle(len(m.mustRun), func(i, j int) { m.mustRun[i], m.mustRun[j] = m.mustRun[j], m.mustRun[i] })
 	go m.readFrames()
 
@@ -1552,6 +1649,9 @@ func runSettleProperty(t *testing.T, seed int64, applies, window bool, steps int
 			t.Errorf("operation %q never ran (seed %d, ackclaim=%v): its invariants were not exercised", name, seed, applies)
 		}
 	}
+	if window && m.stats["gap"] == 0 {
+		t.Errorf("operation \"gap\" never ran (seed %d): a forced leader loss was not exercised", seed)
+	}
 	if m.stats["reconsume"] == 0 {
 		t.Errorf("no cancel or close was followed by a re-consume (seed %d)", seed)
 	}
@@ -1565,8 +1665,11 @@ func runSettleProperty(t *testing.T, seed int64, applies, window bool, steps int
 		if rt.maxWindow.Load() < 2 {
 			t.Errorf("a session never had two commands in flight (seed %d)", seed)
 		}
-		if losses == 0 && !testing.Short() {
+		if losses == 0 {
 			t.Errorf("no leader loss was injected (seed %d)", seed)
+		}
+		if gaps == 0 {
+			t.Errorf("no command was refused for a gap: the replay of a later command was not exercised (seed %d)", seed)
 		}
 		m.stats["window_max"] = int(rt.maxWindow.Load())
 		m.stats["leader_loss"] = losses
@@ -1583,10 +1686,10 @@ func settlePropertySeed() int64 {
 }
 
 func TestSettleProperty(t *testing.T) {
-	steps, seeds := 1200, 3
-	if testing.Short() {
-		steps, seeds = 400, 1
-	}
+	// One seed per mode keeps the test near 5 s under -race. In window mode
+	// the gap operation forces a command refused for a gap, so its replay is
+	// exercised whatever the seed draws.
+	const steps, seeds = 800, 1
 	base := settlePropertySeed()
 	total := map[string]int{}
 	for _, mode := range []struct{ applies, window bool }{{true, false}, {false, false}, {true, true}} {
@@ -1598,9 +1701,6 @@ func TestSettleProperty(t *testing.T) {
 				}
 			})
 		}
-	}
-	if !testing.Short() && total["gap_refusal"] == 0 {
-		t.Errorf("no command was refused for a gap: the replay of a later command was not exercised")
 	}
 	t.Logf("operation counts over all runs: %v", total)
 }

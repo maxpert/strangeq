@@ -270,6 +270,7 @@ func (n *Node) prepareJournal() error {
 		ProcessDurability: n.cfg.ProcessDurability,
 		RetainedBytes:     n.cfg.JournalQuotaBytes,
 		SyncDepth:         n.cfg.RaftJournalSyncDepth,
+		TransferPackBytes: n.cfg.transferPackBytes,
 	}
 	if n.cfg.local && !n.cfg.localPeerEndpointConfigured {
 		// A previous owner may have activated after OpenLocal's preflight.

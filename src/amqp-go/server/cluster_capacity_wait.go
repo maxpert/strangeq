@@ -251,6 +251,7 @@ func (b *ClusterBroker) publishRecordWaiting(w *capacityWaiter, target clusterTa
 				}
 				return clusterqueue.QueueResponse{}, werr
 			}
+			b.publishHeldRetries.Add(1)
 		case err != nil:
 			b.capacity.released(key, probe)
 			if errors.Is(err, clusterqueue.ErrCapacity) {

@@ -1,6 +1,7 @@
 package clusterraft
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -17,33 +18,8 @@ import (
 // and the apply path, not the commit wait, is what an op costs.
 func BenchmarkJournalSpanSingleAcks64PerSpan(b *testing.B) {
 	const perSpan, sessions = 64, 64
-	dir := b.TempDir()
-	node, err := openSegmentedGroupNode(dir, true, false, journalServingExtentBytes, 8<<30, nil,
-		journalSegmentHooks{processRoots: true, processBootID: "span-ack-bench"})
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer func() { _ = node.close() }()
-	group, err := node.openGroup(Config{ID: 1, GroupID: 11, Dir: filepath.Join(dir, "group"), Peers: []uint64{1},
-		Machine: &clusterqueue.Machine{}, TickInterval: -1, ProcessDurability: true, DeferJournalCommit: true})
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer func() { _ = group.Close() }()
-	if err := group.Campaign(b.Context()); err != nil {
-		b.Fatal(err)
-	}
-	propose := func(raw []byte) (clusterqueue.QueueResponse, error) {
-		reply, err := group.Propose(b.Context(), raw)
-		if err != nil {
-			return clusterqueue.QueueResponse{}, err
-		}
-		resp, err := clusterqueue.DecodeResponse(reply)
-		if err != nil {
-			return clusterqueue.QueueResponse{}, err
-		}
-		return resp, resp.Err()
-	}
+	group := openSpanAckGroup(b)
+	propose := func(raw []byte) (clusterqueue.QueueResponse, error) { return proposeQueueRaw(b.Context(), group, raw) }
 	command := func(c clusterqueue.QueueCommand) (clusterqueue.QueueResponse, error) {
 		raw, err := clusterqueue.EncodeCommand(c)
 		if err != nil {
@@ -105,4 +81,40 @@ func BenchmarkJournalSpanSingleAcks64PerSpan(b *testing.B) {
 		})
 	}
 	wg.Wait()
+}
+
+// openSpanAckGroup opens a process-durability queue group on a serving-extent node and makes
+// it the leader. Both close when b ends.
+func openSpanAckGroup(b *testing.B) *Group {
+	b.Helper()
+	dir := b.TempDir()
+	node, err := openSegmentedGroupNode(dir, true, false, journalServingExtentBytes, 8<<30, nil,
+		journalSegmentHooks{processRoots: true, processBootID: "span-ack-bench"})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = node.close() })
+	group, err := node.openGroup(Config{ID: 1, GroupID: 11, Dir: filepath.Join(dir, "group"), Peers: []uint64{1},
+		Machine: &clusterqueue.Machine{}, TickInterval: -1, ProcessDurability: true, DeferJournalCommit: true})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = group.Close() })
+	if err := group.Campaign(b.Context()); err != nil {
+		b.Fatal(err)
+	}
+	return group
+}
+
+// proposeQueueRaw proposes an encoded queue command and decodes its reply.
+func proposeQueueRaw(ctx context.Context, group *Group, raw []byte) (clusterqueue.QueueResponse, error) {
+	reply, err := group.Propose(ctx, raw)
+	if err != nil {
+		return clusterqueue.QueueResponse{}, err
+	}
+	resp, err := clusterqueue.DecodeResponse(reply)
+	if err != nil {
+		return clusterqueue.QueueResponse{}, err
+	}
+	return resp, resp.Err()
 }

@@ -30,7 +30,7 @@ func TestQueryRetriesAfterPeerAcceptedReadWithoutSubmittingCommand(t *testing.T)
 		require.NoError(t, err)
 		require.NoError(t, server.Start())
 		t.Cleanup(func() {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			require.NoError(t, server.Close(ctx))
 		})
@@ -52,7 +52,7 @@ func TestQueryRetriesAfterPeerAcceptedReadWithoutSubmittingCommand(t *testing.T)
 		Nodes:      []Peer{{ID: 1, Address: first}, {ID: 2, Address: second}},
 		Placements: []placement{{Group: 1, Voters: []uint64{1, 2}}},
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	body, err := node.tryQuery(ctx, 1, []byte("read query"))
 	require.NoError(t, err)

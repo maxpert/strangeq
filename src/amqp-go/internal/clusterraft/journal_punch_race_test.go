@@ -368,35 +368,25 @@ func settleJournal(t *testing.T, node *journalGroupNode) {
 	require.Eventually(t, func() bool {
 		return !store.quota.maintenanceDue(time.Now())
 	}, 10*time.Second, 5*time.Millisecond, "the pressure episode never ended")
-	// A strict writer installs an index build that finished after its last
-	// append only when it wakes again, so wake it, as the group tick's
-	// pressure kick wakes an idle writer, until it waits with no wake, no
-	// request and no build pending. Then nothing else can move the quota.
-	w := node.writer
-	out := w.file.(*journalSegmentOutput)
-	require.Eventually(t, func() bool {
-		w.mu.Lock()
-		idle := w.parked && !w.maintenanceReady && len(w.queue) == 0 && out.checkpointBuild == nil
-		w.mu.Unlock()
-		if !idle {
-			out.checkpointReady()
-		}
-		return idle
-	}, 10*time.Second, 5*time.Millisecond, "the writer never came to rest")
-	used, charged := quotaAndCharges(store)
-	require.Equal(t, used, charged, "used never settled to the extent charges plus checkpoint files")
+	// Then the writer is held at rest while the quota is compared.
+	requireNodeQuotaMatchesCharges(t, node)
 }
 
 func TestPunchRaceKeepsEveryHeldSpanReadable(t *testing.T) {
 	r := newPunchRace(t)
-	start := time.Now()
 	r.start()
-	// Five seconds of races, and on a slow machine until reclaim and the
-	// punch worker have both acted, so the assertions below are never vacuous.
+	// The races run until every actor, reclaim and the punch worker have all
+	// acted, so no assertion below is vacuous. The deadline is a hang guard.
 	acted := func() bool {
+		for _, n := range []*atomic.Int64{&r.published, &r.acked, &r.reads, &r.pinned, &r.captures, &r.samples, &r.bodies, &r.pinnedBodies} {
+			if n.Load() == 0 {
+				return false
+			}
+		}
 		return manifestExtents(r.store)[0].base > 0 && r.store.retentionStats(&r.store.punch).PunchedBytes > 0
 	}
-	for !r.stop.Load() && (time.Since(start) < 5*time.Second || (!acted() && time.Since(start) < 30*time.Second)) {
+	deadline := time.Now().Add(30 * time.Second)
+	for !r.stop.Load() && !acted() && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	r.finish()

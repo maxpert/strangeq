@@ -41,7 +41,7 @@ func (h *raftReceiptHandler) RaftStream(ctx context.Context, sender, id uint64, 
 }
 
 func TestReplicationReceiptPrecedesExclusiveCheckpoint(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	const shard = 1
 	replies := make(chan *pb.Message, 4)
@@ -126,7 +126,9 @@ func TestReplicationReceiptPrecedesExclusiveCheckpoint(t *testing.T) {
 			t.Fatal("peer frame did not reach the Raft handler")
 		}
 	}
-	deadline := time.NewTimer(2 * time.Second)
+	// A hang guard: the checkpoint stays held, so a receipt that waited for
+	// it would never come.
+	deadline := time.NewTimer(10 * time.Second)
 	defer deadline.Stop()
 	select {
 	case err := <-receipt:
@@ -165,7 +167,7 @@ func TestReplicationReceiptPrecedesExclusiveCheckpoint(t *testing.T) {
 // throws away every frame of the group on the wire and drops the follower to
 // probe.
 func TestRaftInboxHoldsRaftsWholeAppendWindowInSingleMessageFrames(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	const shard = 1
 	replies := make(chan *pb.Message, 4)

@@ -37,13 +37,14 @@ func TestConformance_QueueBindWithArgumentsRoutesHeaders(t *testing.T) {
 	require.NoError(t, ch.PublishWithContext(t.Context(), ex, "", false, false,
 		amqp.Publishing{Headers: amqp.Table{"k": "x"}, Body: []byte("nomatch")}))
 
-	d := consumeOne(t, ch, q, 5*time.Second)
+	d := consumeOne(t, ch, q, 10*time.Second)
 	require.Equal(t, []byte("match"), d.Body)
 	require.NoError(t, d.Ack(false))
 
-	if _, ok := getOne(t, ch, q, 500*time.Millisecond); ok {
-		t.Fatal("the k=x message must not route through an x-match=all k=v binding")
-	}
+	// A marker that routes, published after "nomatch" on the same channel,
+	// must be the next delivery: had "nomatch" routed, FIFO puts it first.
+	requireMarkerNext(t, ch, ex, "", amqp.Table{"k": "v"}, q,
+		"the k=x message must not route through an x-match=all k=v binding")
 }
 
 // queue.unbind carries an arguments table (and no no-wait octet): an
@@ -70,7 +71,7 @@ func TestConformance_QueueUnbindArgumentQualified(t *testing.T) {
 
 	require.NoError(t, ch.PublishWithContext(t.Context(), ex, "", false, false,
 		amqp.Publishing{Headers: amqp.Table{"k": "v"}, Body: []byte("still-bound")}))
-	d := consumeOne(t, ch, q, 5*time.Second)
+	d := consumeOne(t, ch, q, 10*time.Second)
 	require.Equal(t, []byte("still-bound"), d.Body, "binding with different arguments must survive")
 	require.NoError(t, d.Ack(false))
 
@@ -78,9 +79,7 @@ func TestConformance_QueueUnbindArgumentQualified(t *testing.T) {
 	require.NoError(t, ch.QueueUnbind(q, "", ex, bindingA))
 	require.NoError(t, ch.PublishWithContext(t.Context(), ex, "", false, false,
 		amqp.Publishing{Headers: amqp.Table{"k": "v"}, Body: []byte("unbound")}))
-	if _, ok := getOne(t, ch, q, 500*time.Millisecond); ok {
-		t.Fatal("after unbind with matching arguments nothing may be delivered")
-	}
+	requireMarkerNext(t, ch, "", q, nil, q, "after unbind with matching arguments nothing may be delivered")
 }
 
 // exchange.bind/unbind was never decoded before the codec fix; and until a later fix the
@@ -104,16 +103,14 @@ func TestConformance_ExchangeBindUnbindRouting(t *testing.T) {
 	require.NoError(t, ch.ExchangeBind(dst, "r", src, false, nil), "exchange.bind must decode and succeed")
 	require.NoError(t, ch.PublishWithContext(t.Context(), src, "r", false, false,
 		amqp.Publishing{Body: []byte("via-e2e")}))
-	d := consumeOne(t, ch, q, 5*time.Second)
+	d := consumeOne(t, ch, q, 10*time.Second)
 	require.Equal(t, []byte("via-e2e"), d.Body, "message published to src must reach q via dst")
 	require.NoError(t, d.Ack(false))
 
 	require.NoError(t, ch.ExchangeUnbind(dst, "r", src, false, nil), "exchange.unbind must decode; unbind-ok must be 40.51")
 	require.NoError(t, ch.PublishWithContext(t.Context(), src, "r", false, false,
 		amqp.Publishing{Body: []byte("no-route")}))
-	if _, ok := getOne(t, ch, q, 500*time.Millisecond); ok {
-		t.Fatal("after exchange.unbind nothing may route src -> dst")
-	}
+	requireMarkerNext(t, ch, "", q, nil, q, "after exchange.unbind nothing may route src -> dst")
 }
 
 // queue.delete if-empty must decode as true (decoding it as false would delete
@@ -166,7 +163,7 @@ func TestConformance_ExchangeDeleteIfUnusedRefusesBound(t *testing.T) {
 	t.Cleanup(func() { _, _ = ch2.QueueDelete(q, false, false, false) })
 	require.NoError(t, ch2.PublishWithContext(t.Context(), ex, "r", false, false,
 		amqp.Publishing{Body: []byte("survived")}))
-	d := consumeOne(t, ch2, q, 5*time.Second)
+	d := consumeOne(t, ch2, q, 10*time.Second)
 	require.Equal(t, []byte("survived"), d.Body, "refused if-unused delete must leave exchange and binding intact")
 	require.NoError(t, d.Ack(false))
 }

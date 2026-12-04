@@ -1267,7 +1267,8 @@ type failSecondRetain struct {
 
 func (s failSecondRetain) SpanHolds() clusterproposal.SpanHolds {
 	return failHolds(func() error {
-		if *s.calls++; *s.calls == 2 {
+		*s.calls++
+		if *s.calls == 2 {
 			return fmt.Errorf("injected retain failure")
 		}
 		return nil

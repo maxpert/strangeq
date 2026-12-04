@@ -22,28 +22,22 @@ const consIdle = 30 * time.Second
 
 func startConsLocal(t *testing.T) *testClusterBroker {
 	t.Helper()
-	if testing.Short() {
-		t.Skip("consume proofs move thousands of messages")
-	}
 	nodes := newTestCluster(t, 1, 1, 1)
 	nodes[0].config.Cluster = config.ClusterConfig{Local: true, Shards: 1}
 	nodes[0].config.Storage.Durability = interfaces.DurabilityProcess
-	nodes[0].start(t, false)
+	nodes[0].start(t)
 	return &nodes[0]
 }
 
 func startConsCluster(t *testing.T) []testClusterBroker {
 	t.Helper()
-	if testing.Short() {
-		t.Skip("consume proofs move thousands of messages")
-	}
 	nodes := newTestCluster(t, 3, 3, 2)
 	for i := range nodes {
 		_, err := openCluster(nodes[i].config, true)
 		require.NoError(t, err)
 	}
 	for i := range nodes {
-		nodes[i].start(t, false)
+		nodes[i].start(t)
 	}
 	for i := range nodes {
 		waitClusterBroker(t, &nodes[i])
@@ -126,14 +120,29 @@ func consRecv(t *testing.T, deliveries <-chan amqp.Delivery, n int, each func(i 
 	}
 }
 
-func consExpectNone(t *testing.T, deliveries <-chan amqp.Delivery, wait time.Duration, what string) {
+// consMarker is the sequence of a marker message.
+const consMarker = 1 << 30
+
+// consExpectNone shows that deliveries gets nothing more from queue: it
+// publishes a marker through conn and requires the marker to be the next
+// delivery. Whatever the queue held, or got back, before the marker would be
+// delivered ahead of it, so no wait is needed. The consumer must have credit
+// for one more delivery; with ack it acknowledges the marker.
+func consExpectNone(t *testing.T, conn *amqp.Connection, queue string, deliveries <-chan amqp.Delivery, ack bool, what string) {
 	t.Helper()
+	ch, err := conn.Channel()
+	require.NoError(t, err)
+	require.NoError(t, ch.PublishWithContext(t.Context(), "", queue, false, false, amqp.Publishing{Body: consBody(consMarker, 8)}))
+	require.NoError(t, ch.Close())
 	select {
 	case d, ok := <-deliveries:
-		if ok {
-			t.Fatalf("%s: unexpected delivery seq %d tag %d redelivered=%v", what, consSeq(d), d.DeliveryTag, d.Redelivered)
+		require.True(t, ok, "%s: deliveries closed before the marker", what)
+		require.Equal(t, consMarker, consSeq(d), "%s: unexpected delivery tag %d redelivered=%v", what, d.DeliveryTag, d.Redelivered)
+		if ack {
+			require.NoError(t, d.Ack(false))
 		}
-	case <-time.After(wait):
+	case <-time.After(consIdle):
+		t.Fatalf("%s: the marker never arrived", what)
 	}
 }
 
@@ -196,7 +205,7 @@ func TestAckThenChannelCloseLeavesNothing(t *testing.T) {
 
 	consRequireSettled(t, n, queue)
 	again := openClusterChannel(t, conn)
-	consExpectNone(t, consConsume(t, again, queue, 256, false), time.Second, "reopened consumer")
+	consExpectNone(t, conn, queue, consConsume(t, again, queue, 256, false), true, "reopened consumer")
 }
 
 // TestUnknownTagKeepsPriorAcks covers case 2: after 50 acks an unknown tag closes the channel with 406. The 50 acked
@@ -242,7 +251,7 @@ func TestUnknownTagKeepsPriorAcks(t *testing.T) {
 		require.True(t, d.Redelivered, "seq %d not flagged redelivered", consSeq(d))
 		require.NoError(t, d.Ack(false))
 	})
-	consExpectNone(t, deliveries, 500*time.Millisecond, "after the 150")
+	consExpectNone(t, conn, queue, deliveries, true, "after the 150")
 	require.Len(t, counts, total-acked)
 	consRequireSettled(t, n, queue)
 }
@@ -273,7 +282,7 @@ func TestCancelReleasesOnlyUnacked(t *testing.T) {
 	second := openClusterChannel(t, conn)
 	counts := map[int]int{}
 	got := consConsume(t, second, queue, 0, false)
-	consExpectNone(t, got, 500*time.Millisecond, "the cancelled consumer's channel still holds the 100")
+	consExpectNone(t, conn, queue, got, true, "the canceled consumer's channel still holds the 100")
 	require.NoError(t, first.Close())
 	consRecv(t, got, total-acked, func(_ int, d amqp.Delivery) {
 		counts[consSeq(d)]++
@@ -281,7 +290,7 @@ func TestCancelReleasesOnlyUnacked(t *testing.T) {
 		require.True(t, d.Redelivered, "seq %d not flagged redelivered", consSeq(d))
 		require.NoError(t, d.Ack(false))
 	})
-	consExpectNone(t, got, 500*time.Millisecond, "after the 100")
+	consExpectNone(t, conn, queue, got, true, "after the 100")
 	require.Len(t, counts, total-acked)
 	consRequireSettled(t, n, queue)
 }
@@ -300,7 +309,7 @@ func TestNoAckExactlyOnce(t *testing.T) {
 	counts := make(map[int]int, total)
 	consRecv(t, deliveries, total, func(_ int, d amqp.Delivery) { counts[consSeq(d)]++ })
 	consRequireExactlyOnce(t, counts, 0, total, "noAck")
-	consExpectNone(t, deliveries, 500*time.Millisecond, "after noAck drain")
+	consExpectNone(t, conn, queue, deliveries, false, "after noAck drain")
 	consRequireSettled(t, n, queue)
 }
 
@@ -329,7 +338,7 @@ func TestConfirmPublisherAndAckConsumerOneConnection(t *testing.T) {
 		t.Fatal("publisher did not finish")
 	}
 	consRequireExactlyOnce(t, counts, 0, total, "mixed channels")
-	consExpectNone(t, deliveries, 500*time.Millisecond, "after the 20k")
+	consExpectNone(t, conn, queue, deliveries, true, "after the 20k")
 	consRequireSettled(t, n, queue)
 }
 
@@ -356,7 +365,7 @@ func TestNonLeaderGatewayConsumer(t *testing.T) {
 		require.NoError(t, d.Ack(false))
 	})
 	consRequireExactlyOnce(t, counts, 0, total, "non-leader gateway")
-	consExpectNone(t, deliveries, 500*time.Millisecond, "after the 10k")
+	consExpectNone(t, conn, queue, deliveries, true, "after the 10k")
 	require.NoError(t, ch.Close())
 	consRequireSettled(t, &nodes[leader], queue)
 }
@@ -385,16 +394,19 @@ func TestRejectToDeadLetterExactlyOnce(t *testing.T) {
 		require.NoError(t, d.Ack(false))
 	})
 	consRequireExactlyOnce(t, counts, 0, total, "dead-letter queue")
-	consExpectNone(t, got, time.Second, "after the 5k in the DLQ")
+	consExpectNone(t, conn, dlq, got, true, "after the 5k in the DLQ")
 	consRequireSettled(t, n, source)
 	consRequireSettled(t, n, dlq)
 }
 
 // TestAckThenCloseChannelAndConnection covers case 8: the perftest pattern. Prefill, per-message acks (prefetch 100)
-// until a cutoff in mid-stream, return, ch.Close, conn.Close, ten rounds. No
-// acked message may come back, and exactly the unconsumed rest stays ready.
+// until a cutoff in mid-stream, return, ch.Close, conn.Close. No acked message
+// may come back, and exactly the unconsumed rest stays ready. Each shape runs
+// once: every ack is written before channel.close, and the frame processor
+// settles gathered acks before it handles any other method, so a repeat of
+// the same sequence only re-samples scheduling.
 func TestAckThenCloseChannelAndConnection(t *testing.T) {
-	const rounds, total = 10, 20_000
+	const total = 20_000
 	n := startConsLocal(t)
 	probe := n.dial(t)
 	probeCh := openClusterChannel(t, probe)
@@ -402,64 +414,48 @@ func TestAckThenCloseChannelAndConnection(t *testing.T) {
 		name   string
 		cutoff int
 	}{{"consume-all", total}, {"cutoff-midstream", 12_000}} {
-		t.Run(shape.name, func(t *testing.T) { consRounds(t, n, probe, probeCh, shape.name, shape.cutoff, rounds, total) })
+		t.Run(shape.name, func(t *testing.T) { consAckThenClose(t, n, probe, probeCh, shape.name, shape.cutoff, total) })
 	}
 }
 
-func consRounds(t *testing.T, n *testClusterBroker, probe *amqp.Connection, probeCh *amqp.Channel, name string, cutoff, rounds, total int) {
-	for round := 0; round < rounds; round++ {
-		queue := fmt.Sprintf("consume-8-%s-%d", name, round)
-		consDeclare(t, probeCh, queue, nil)
-		pubCh, err := probe.Channel()
-		require.NoError(t, err)
-		require.NoError(t, consPublish(pubCh, queue, 0, total, 1024))
-		require.NoError(t, pubCh.Close())
+func consAckThenClose(t *testing.T, n *testClusterBroker, probe *amqp.Connection, probeCh *amqp.Channel, name string, cutoff, total int) {
+	queue := "consume-8-" + name
+	consDeclare(t, probeCh, queue, nil)
+	pubCh, err := probe.Channel()
+	require.NoError(t, err)
+	require.NoError(t, consPublish(pubCh, queue, 0, total, 1024))
+	require.NoError(t, pubCh.Close())
 
-		conn, err := amqp.Dial(n.amqpURL())
-		require.NoError(t, err)
-		ch, err := conn.Channel()
-		require.NoError(t, err)
-		deliveries := consConsume(t, ch, queue, 100, false)
-		acked := make(map[int]bool, cutoff)
-		consRecv(t, deliveries, cutoff, func(_ int, d amqp.Delivery) {
-			acked[consSeq(d)] = true
-			require.NoError(t, d.Ack(false))
-		})
-		start := time.Now()
-		require.NoError(t, ch.Close())
-		chClose := time.Since(start)
-		require.NoError(t, conn.Close())
-		closeTook := time.Since(start)
+	conn, err := amqp.Dial(n.amqpURL())
+	require.NoError(t, err)
+	ch, err := conn.Channel()
+	require.NoError(t, err)
+	deliveries := consConsume(t, ch, queue, 100, false)
+	acked := make(map[int]bool, cutoff)
+	consRecv(t, deliveries, cutoff, func(_ int, d amqp.Delivery) {
+		acked[consSeq(d)] = true
+		require.NoError(t, d.Ack(false))
+	})
+	require.NoError(t, ch.Close())
+	require.NoError(t, conn.Close())
 
-		var ready uint64
-		require.Eventually(t, func() bool {
-			var err error
-			var unacked uint64
-			ready, unacked, err = pdDepth(n, queue)
-			return err == nil && unacked == 0
-		}, 10*time.Second, 20*time.Millisecond, "round %d: unacked never reached 0", round)
+	var ready uint64
+	require.Eventually(t, func() bool {
+		var err error
+		var unacked uint64
+		ready, unacked, err = pdDepth(n, queue)
+		return err == nil && unacked == 0
+	}, 10*time.Second, 20*time.Millisecond, "unacked never reached 0")
 
-		drain := openClusterChannel(t, probe)
-		got := consConsume(t, drain, queue, 0, true)
-		var requeuedAcked []int
-		rest := 0
-		for rest < total-cutoff {
-			select {
-			case d, ok := <-got:
-				require.True(t, ok)
-				rest++
-				if acked[consSeq(d)] {
-					requeuedAcked = append(requeuedAcked, consSeq(d))
-					require.True(t, d.Redelivered)
-				}
-			case <-time.After(3 * time.Second):
-				rest = total
-			}
+	require.Equal(t, uint64(total-cutoff), ready, "ready count")
+	drain := openClusterChannel(t, probe)
+	got := consConsume(t, drain, queue, 0, true)
+	var requeuedAcked []int
+	consRecv(t, got, total-cutoff, func(_ int, d amqp.Delivery) {
+		if acked[consSeq(d)] {
+			requeuedAcked = append(requeuedAcked, consSeq(d))
 		}
-		sort.Ints(requeuedAcked)
-		t.Logf("round %d: ch.Close %v, ch+conn close %v; ready after close %d (want %d); acked messages requeued: %d %v",
-			round, chClose, closeTook, ready, total-cutoff, len(requeuedAcked), requeuedAcked)
-		require.Empty(t, requeuedAcked, "round %d: acked messages were redelivered", round)
-		require.Equal(t, uint64(total-cutoff), ready, "round %d: ready count", round)
-	}
+	})
+	sort.Ints(requeuedAcked)
+	require.Empty(t, requeuedAcked, "acked messages were redelivered")
 }

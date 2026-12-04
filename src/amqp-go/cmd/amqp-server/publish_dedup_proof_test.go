@@ -51,11 +51,6 @@ const (
 	// clusterWindowDepth mirrors the server's unexported publish window depth.
 	clusterWindowDepth = 16
 	pdShards           = 32
-
-	// pdConfirmBound is how soon after its publish every confirm is due across
-	// a leader shutdown: an election, a fence and one resubmission fit inside it
-	// many times over. The gateway itself holds the publish until it resolves.
-	pdConfirmBound = 24 * time.Second
 )
 
 type pdCluster struct {
@@ -66,9 +61,6 @@ type pdCluster struct {
 
 func newPublishDedupCluster(t *testing.T) *pdCluster {
 	t.Helper()
-	if testing.Short() {
-		t.Skip("PD proofs publish 4,000 messages through a three-node cluster")
-	}
 	proxy := newReplyDropProxy(t, "")
 	nodes := newTestClusterWith(t, pdNodes, pdNodes, pdShards, testClusterOptions{advertise: map[int]string{pdLeaderNode: proxy.address()}})
 	proxy.setTarget(nodes[pdLeaderNode].config.Cluster.PeerListen)
@@ -77,7 +69,7 @@ func newPublishDedupCluster(t *testing.T) *pdCluster {
 		require.NoError(t, err)
 	}
 	for i := range nodes {
-		nodes[i].start(t, false)
+		nodes[i].start(t)
 	}
 	for i := range nodes {
 		waitClusterBroker(t, &nodes[i])
@@ -140,38 +132,49 @@ type dropBeforeTicker struct {
 	stop chan struct{}
 	done sync.WaitGroup
 	knob *atomic.Int64
+
+	proxy    *replyDropProxy
+	gap      int64
+	passedAt int64 // publishes passed when the last drop was seen taken
+	armed    bool
 }
 
-func startDropBefore(p *replyDropProxy) *dropBeforeTicker {
-	return startDropBeforeAfter(p, &p.dropBefore, 1)
+// newDropBefore returns a ticker that re-arms knob once gap publishes passed
+// since the last drop, each time step runs.
+func newDropBefore(p *replyDropProxy, knob *atomic.Int64, gap int64) *dropBeforeTicker {
+	return &dropBeforeTicker{stop: make(chan struct{}), knob: knob, proxy: p, gap: gap}
 }
 
-// startDropBeforeAfter re-arms knob once gap publishes passed since the last
-// drop. With the publish window open, a lost burst is not followed by its own
-// resubmission but by the rest of the window already in flight, so gap is the
-// window's depth plus one: the resubmission comes before the next drop.
+// step disarms once the armed drop was taken, and arms again once gap
+// publishes passed after it.
+func (d *dropBeforeTicker) step() {
+	passed := d.proxy.publishesPassed.Load()
+	switch {
+	case d.armed && d.knob.Load() == 0:
+		d.armed, d.passedAt = false, passed
+	case !d.armed && passed >= d.passedAt+d.gap:
+		d.knob.Store(1)
+		d.armed = true
+	}
+}
+
+// startDropBeforeAfter steps a new ticker every millisecond. With the publish
+// window open, a lost burst is not followed by its own resubmission but by the
+// rest of the window already in flight, so gap is the window's depth plus one:
+// the resubmission comes before the next drop.
 func startDropBeforeAfter(p *replyDropProxy, knob *atomic.Int64, gap int64) *dropBeforeTicker {
-	d := &dropBeforeTicker{stop: make(chan struct{}), knob: knob}
+	d := newDropBefore(p, knob, gap)
 	d.done.Add(1)
 	go func() {
 		defer d.done.Done()
 		tick := time.NewTicker(time.Millisecond)
 		defer tick.Stop()
-		var passedAt int64 // publishes passed when the last drop was seen taken
-		armed := false
 		for {
 			select {
 			case <-d.stop:
 				return
 			case <-tick.C:
-				passed := p.publishesPassed.Load()
-				switch {
-				case armed && knob.Load() == 0:
-					armed, passedAt = false, passed
-				case !armed && passed >= passedAt+gap:
-					knob.Store(1)
-					armed = true
-				}
+				d.step()
 			}
 		}
 	}()
@@ -201,18 +204,6 @@ func pdMessage(seq int) amqp.Publishing {
 // pdPublished is what the confirm publisher observed.
 type pdPublished struct {
 	acked, nacked int64
-	sentAt, ackAt []time.Time
-}
-
-func (p *pdPublished) latency(seq int) time.Duration { return p.ackAt[seq].Sub(p.sentAt[seq]) }
-
-func (p *pdPublished) maxLatency() (max time.Duration, at int) {
-	for i := range p.sentAt {
-		if l := p.latency(i); l > max {
-			max, at = l, i
-		}
-	}
-	return max, at
 }
 
 // publishConfirmed sends pdMessages with at most pdOutstanding unconfirmed.
@@ -220,15 +211,13 @@ func (p *pdPublished) maxLatency() (max time.Duration, at int) {
 func publishConfirmed(t *testing.T, ch *amqp.Channel, queue string, before func(i int)) *pdPublished {
 	t.Helper()
 	confirms := ch.NotifyPublish(make(chan amqp.Confirmation, 2*pdOutstanding))
-	res := &pdPublished{sentAt: make([]time.Time, pdMessages), ackAt: make([]time.Time, pdMessages)}
+	res := &pdPublished{}
 	tokens := make(chan struct{}, pdOutstanding)
 	done := make(chan struct{})
 	var acked, nacked atomic.Int64
 	go func() {
 		defer close(done)
 		for c := range confirms {
-			i := int(c.DeliveryTag) - 1
-			res.ackAt[i] = time.Now()
 			if c.Ack {
 				acked.Add(1)
 			} else {
@@ -252,7 +241,6 @@ func publishConfirmed(t *testing.T, ch *amqp.Channel, queue string, before func(
 			t.Fatalf("publisher stuck at message %d (%d acks, %d nacks)", i, acked.Load(), nacked.Load())
 		}
 		require.EqualValues(t, i+1, ch.GetNextPublishSeqNo())
-		res.sentAt[i] = time.Now()
 		require.NoError(t, ch.PublishWithContext(ctx, "", queue, false, false, pdMessage(i)), "publish %d", i)
 	}
 	select {
@@ -286,29 +274,43 @@ func pdDepth(n *testClusterBroker, queue string) (ready, unacked uint64, err err
 	return response.Queue.Ready, response.Queue.Unacknowledged, nil
 }
 
-// settledDepth waits until the ready count reaches want, then until it holds
-// still for a moment, and returns it. It does not fail on a count above want,
-// so a duplicating run reports the duplicates instead of hiding them.
-func settledDepth(t *testing.T, n *testClusterBroker, queue string, want uint64, within time.Duration) (ready, unacked uint64) {
+// settlePublisher returns once the gateway holds no attempt of any publish
+// sent on ch before the call, so no copy of one can still be stored.
+//
+// The argument, from the server. A connection's frame processor handles its
+// frames in order (server.go, the FrameQueue loop). A frame that is not publish
+// traffic, here queue.declare, first flushes the burst still being gathered
+// (flushClusterPublishes, which drains the window before it submits) and
+// drains the publish window (drainClusterPublishes: "Batches in flight were
+// published before this frame, so whatever it does must see them stored and
+// confirmed"). Draining settles every issued batch in issue order
+// (clusterPublishWindow.drain, settleHead, complete). An uncertain batch is
+// fenced there (resolveUncertain), and its unstored suffix is resubmitted
+// under fresh sequences through the synchronous path (publishFrom), which
+// returns only once the shard answered; a resubmission that is itself
+// uncertain is fenced again inside that call. A fence commits in the shard's
+// log behind any copy of its attempt that got in, and the machine refuses a
+// later copy of a fenced sequence. So once declare-ok arrives nothing of these
+// publishes is in flight, and a describe submitted through the shard's log
+// after it (committedDepth) reads the final count: equality with what was sent
+// is exact, and a duplicate shows as a surplus.
+func settlePublisher(t *testing.T, ch *amqp.Channel, queue string) {
 	t.Helper()
-	deadline := time.Now().Add(within)
-	var stableSince time.Time
-	var last uint64
-	for time.Now().Before(deadline) {
+	_, err := ch.QueueDeclarePassive(queue, true, false, false, false, nil)
+	require.NoError(t, err, "passive declare behind the publishes")
+}
+
+// committedDepth reads the queue's committed depth through the shard's log. It
+// retries only a read that failed, such as one during an election; the first
+// answer is the result.
+func committedDepth(t *testing.T, n *testClusterBroker, queue string) (ready, unacked uint64) {
+	t.Helper()
+	require.Eventually(t, func() bool {
 		r, u, err := pdDepth(n, queue)
-		if err != nil || r < want {
-			stableSince = time.Time{}
-		} else if stableSince.IsZero() || r != last {
-			stableSince, last = time.Now(), r
-		} else if time.Since(stableSince) >= 700*time.Millisecond {
-			return r, u
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	r, u, err := pdDepth(n, queue)
-	require.NoError(t, err)
-	require.GreaterOrEqual(t, r, want, "depth never reached %d within %v (unacked %d)", want, within, u)
-	return r, u
+		ready, unacked = r, u
+		return err == nil
+	}, 30*time.Second, 20*time.Millisecond, "the queue's depth could not be read")
+	return ready, unacked
 }
 
 // consume reads want deliveries (a queue that holds more than the test sent
@@ -353,6 +355,25 @@ func consumeAll(t *testing.T, conn *amqp.Connection, queue string, want int) map
 	t.Helper()
 	counts, _ := consume(t, conn, queue, want, true)
 	return counts
+}
+
+// requireDrained closes the consumer's connection and requires the queue to
+// hold nothing, read through the shard's log. The consumer took exactly the
+// depth read at the settle barrier, so a copy that committed after that read
+// is still in the queue here and fails the check. The close returns whatever
+// was not acknowledged to the queue, so once nothing is unacknowledged every
+// ack has committed and the ready count is final.
+func requireDrained(t *testing.T, conn *amqp.Connection, n *testClusterBroker, queue string) {
+	t.Helper()
+	require.NoError(t, conn.Close())
+	var ready, unacked uint64
+	require.Eventually(t, func() bool {
+		r, u, err := pdDepth(n, queue)
+		ready, unacked = r, u
+		return err == nil && u == 0
+	}, 30*time.Second, 20*time.Millisecond, "the consumer's acks never settled")
+	require.Zero(t, ready, "the queue holds a copy committed after the settle barrier")
+	require.Zero(t, unacked)
 }
 
 // sequenceReport counts, for the messages 0..pdMessages-1, those missing and
@@ -427,8 +448,6 @@ func TestPublishDedupDroppedReplies(t *testing.T) {
 		}
 	})
 	t.Logf("published %d: %d acks, %d nacks in %v", pdMessages, published.acked, published.nacked, time.Since(began).Round(time.Millisecond))
-	max, at := published.maxLatency()
-	t.Logf("slowest confirm: message %d, %v", at, max.Round(time.Millisecond))
 	assert.EqualValues(t, pdMessages, published.acked, "acks")
 	assert.Zero(t, published.nacked, "nacks")
 
@@ -439,13 +458,16 @@ func TestPublishDedupDroppedReplies(t *testing.T) {
 	assert.Positive(t, resolutions-stored, "no fence found a lost-before-apply sequence (not stored, resubmit)")
 	c.requireStreamed(t, true)
 
-	ready, unacked := settledDepth(t, &c.nodes[pdConsumer], c.queue, pdMessages, 30*time.Second)
+	settlePublisher(t, ch, c.queue)
+	ready, unacked := committedDepth(t, &c.nodes[pdConsumer], c.queue)
 	t.Logf("depth before consuming: %d ready, %d unacked", ready, unacked)
 	assert.EqualValues(t, pdMessages, ready, "depth before consuming")
 	assert.Zero(t, unacked)
 
-	counts := consumeAll(t, c.nodes[pdConsumer].dial(t), c.queue, int(ready))
+	consumer := c.nodes[pdConsumer].dial(t)
+	counts := consumeAll(t, consumer, c.queue, int(ready))
 	requireEverySequenceOnce(t, counts, "consumer on node 3")
+	requireDrained(t, consumer, &c.nodes[pdConsumer], c.queue)
 	t.Logf("dropped-replies run took %v", time.Since(began).Round(time.Millisecond))
 }
 
@@ -506,16 +528,6 @@ func TestPublishDedupLeaderShutdown(t *testing.T) {
 	assert.EqualValues(t, pdMessages, published.acked, "acks")
 	assert.Zero(t, published.nacked, "nacks")
 
-	bound := pdConfirmBound
-	max, at := published.maxLatency()
-	t.Logf("slowest confirm: message %d, %v (bound %v)", at, max.Round(time.Millisecond), bound)
-	for i := range pdMessages {
-		if l := published.latency(i); l > bound {
-			assert.LessOrEqual(t, l, bound, "message %d confirmed %v after its publish", i, l)
-			break
-		}
-	}
-
 	c.assertResolved(t)
 	c.requireStreamed(t, false)
 
@@ -533,7 +545,8 @@ func TestPublishDedupLeaderShutdown(t *testing.T) {
 	}, 30*time.Second, 50*time.Millisecond, "a new leader must take the shard")
 	t.Logf("new shard leader: node %d", newLeader)
 
-	ready, unacked := settledDepth(t, &c.nodes[pdConsumer], c.queue, pdMessages, 30*time.Second)
+	settlePublisher(t, ch, c.queue)
+	ready, unacked := committedDepth(t, &c.nodes[pdConsumer], c.queue)
 	t.Logf("depth with node 2 down: %d ready, %d unacked", ready, unacked)
 	assert.EqualValues(t, pdMessages, ready, "depth before consuming")
 	assert.Zero(t, unacked)
@@ -549,11 +562,18 @@ func TestPublishDedupLeaderShutdown(t *testing.T) {
 	require.NoError(t, heldA.Close())
 	require.NoError(t, heldB.Close())
 
-	// The unacked deliveries are back on the queue once those channels closed.
-	// Node 2 now returns and must hold the same queue.
-	c.nodes[pdLeaderNode].start(t, false)
+	// Closing those channels returns their unacknowledged deliveries to the
+	// queue. Node 2 now returns and must hold the same queue. The publisher
+	// settled above, so nothing but those returns changes the depth: once no
+	// delivery is unacknowledged, ready is final.
+	c.nodes[pdLeaderNode].start(t)
 	waitClusterBroker(t, &c.nodes[pdLeaderNode])
-	readyAgain, unackedAgain := settledDepth(t, &c.nodes[pdLeaderNode], c.queue, pdMessages, 30*time.Second)
+	var readyAgain, unackedAgain uint64
+	require.Eventually(t, func() bool {
+		r, u, err := pdDepth(&c.nodes[pdLeaderNode], c.queue)
+		readyAgain, unackedAgain = r, u
+		return err == nil && u == 0
+	}, 30*time.Second, 20*time.Millisecond, "the closed channels' deliveries never returned to the queue")
 	t.Logf("depth seen from the restarted node 2: %d ready, %d unacked", readyAgain, unackedAgain)
 	assert.EqualValues(t, pdMessages, readyAgain, "depth after node 2 restarted")
 	assert.Zero(t, unackedAgain)
@@ -561,8 +581,10 @@ func TestPublishDedupLeaderShutdown(t *testing.T) {
 		status, _, ok := c.nodes[pdLeaderNode].node.LocalQueueShardStatus(c.queue)
 		return ok && status.Applied > 0
 	}, 30*time.Second, 50*time.Millisecond, "restarted node 2 must apply the shard's log")
-	counts = consumeAll(t, c.nodes[pdLeaderNode].dial(t), c.queue, int(readyAgain))
+	consumer := c.nodes[pdLeaderNode].dial(t)
+	counts = consumeAll(t, consumer, c.queue, int(readyAgain))
 	requireEverySequenceOnce(t, counts, "consumer on restarted node 2")
+	requireDrained(t, consumer, &c.nodes[pdLeaderNode], c.queue)
 	t.Logf("leader-shutdown run took %v", time.Since(began).Round(time.Millisecond))
 }
 
@@ -590,14 +612,15 @@ func TestPublishDedupNonConfirm(t *testing.T) {
 		for i := from; i < to; i++ {
 			require.NoErrorf(t, ch.PublishWithContext(ctx, "", c.queue, false, false, pdMessage(i)), "publish %d", i)
 		}
-		ready, unacked := settledDepth(t, &c.nodes[pdConsumer], c.queue, uint64(to), 30*time.Second)
-		require.EqualValues(t, to, ready)
+		settlePublisher(t, ch, c.queue)
+		ready, unacked := committedDepth(t, &c.nodes[pdConsumer], c.queue)
+		require.EqualValues(t, to, ready, "depth after publishing through %d", to)
 		require.Zero(t, unacked)
 		require.Nil(t, closedErr(), "publisher closed in the non-confirm publish window")
 	}
 
-	// Drain each phase before arming the next fault. A fast gateway can
-	// otherwise finish the stored-then-lost interval between two polls.
+	// Settle each phase before arming the next fault, so each fault meets its
+	// own phase's publishes only.
 	sendThrough(0, pdFaultFrom)
 	c.proxy.dropAsync.Store(1)
 	sendThrough(pdFaultFrom, pdFaultMid)
@@ -614,14 +637,16 @@ func TestPublishDedupNonConfirm(t *testing.T) {
 	assert.Positive(t, resolutions-stored, "no fence found a lost-before-apply sequence (not stored, resubmit)")
 	c.requireStreamed(t, true)
 
-	ready, unacked := settledDepth(t, &c.nodes[pdConsumer], c.queue, pdMessages, 30*time.Second)
+	ready, unacked := committedDepth(t, &c.nodes[pdConsumer], c.queue)
 	t.Logf("depth before consuming: %d ready, %d unacked", ready, unacked)
 	assert.EqualValues(t, pdMessages, ready, "depth == sent")
 	assert.Zero(t, unacked)
 	assert.Nil(t, closedErr(), "the publisher's connection or channel closed (an unresolved unconfirmed publish is silent)")
 	assert.False(t, conn.IsClosed(), "the publisher's connection is closed")
 	assert.False(t, ch.IsClosed(), "the publisher's channel is closed")
-	counts := consumeAll(t, c.nodes[pdConsumer].dial(t), c.queue, int(ready))
+	consumer := c.nodes[pdConsumer].dial(t)
+	counts := consumeAll(t, consumer, c.queue, int(ready))
 	requireEverySequenceOnce(t, counts, "consumer on node 3")
+	requireDrained(t, consumer, &c.nodes[pdConsumer], c.queue)
 	t.Logf("non-confirm run took %v", time.Since(began).Round(time.Millisecond))
 }

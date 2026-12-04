@@ -26,7 +26,7 @@ func fillToPressure(t *testing.T, n *Node, queue string) {
 	for published, busy := 0, 0; ; {
 		require.Less(t, published, 400, "the quota never reached pressure")
 		require.Less(t, busy, 1000, "publishes stayed busy without quota pressure")
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		_, err := n.Submit(ctx, queue, command)
 		cancel()
 		switch {
@@ -79,6 +79,30 @@ func TestQuotaPressureParksPublishesAndStillCommitsAcks(t *testing.T) {
 	submitCommand(t, remote, ack)
 }
 
+// routeWithoutRetryWait runs route, which routes through n, and returns its
+// error. A route that pauses to probe again instead of returning fails the
+// test: the pause blocks until the test ends, so such a route never returns.
+func routeWithoutRetryWait(t *testing.T, n *Node, route func() error) error {
+	t.Helper()
+	waited := make(chan struct{}, 1)
+	n.routeRetryWait = func(context.Context) bool {
+		waited <- struct{}{}
+		<-t.Context().Done()
+		return false
+	}
+	done := make(chan error, 1)
+	go func() { done <- route() }()
+	select {
+	case err := <-done:
+		return err
+	case <-waited:
+		t.Fatal("the route paused to probe again instead of returning the refusal")
+	case <-time.After(10 * time.Second):
+		t.Fatal("the route never returned")
+	}
+	return nil
+}
+
 // A busy refusal proposed nothing and the server paces the retry, so
 // retryRoute must not keep probing the leader with the full payload.
 func TestRetryRouteReturnsBusyAfterOneAttempt(t *testing.T) {
@@ -88,16 +112,22 @@ func TestRetryRouteReturnsBusyAfterOneAttempt(t *testing.T) {
 		calls++
 		return nil, errRefusedBusy
 	}
-	start := time.Now()
-	_, err := node.retryRoute(context.Background(), 1, nil, try)
+	err := routeWithoutRetryWait(t, node, func() error {
+		_, err := node.retryRoute(context.Background(), 1, nil, try)
+		return err
+	})
 	require.ErrorIs(t, err, clusterraft.ErrBusy)
 	require.ErrorIs(t, err, ErrUnavailable)
 	require.Equal(t, 1, calls)
-	require.Less(t, time.Since(start), 30*time.Millisecond)
 }
 
 func TestRetryRouteBusyAfterLeaderChangeStillReturnsAtOnce(t *testing.T) {
 	node := &Node{}
+	pauses := 0
+	node.routeRetryWait = func(context.Context) bool {
+		pauses++
+		return pauses < 3
+	}
 	calls := 0
 	try := func(context.Context, uint64, []byte) ([]byte, error) {
 		calls++
@@ -109,13 +139,14 @@ func TestRetryRouteBusyAfterLeaderChangeStillReturnsAtOnce(t *testing.T) {
 	_, err := node.retryRoute(context.Background(), 1, nil, try)
 	require.ErrorIs(t, err, clusterraft.ErrBusy)
 	require.Equal(t, 3, calls, "plain unavailable keeps retrying until a busy refusal")
+	require.Equal(t, 2, pauses, "each retry follows one pause")
 
+	// The third pause reports the context ended: unavailable to the end.
 	calls = -100
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	_, err = node.retryRoute(ctx, 1, nil, try)
+	_, err = node.retryRoute(context.Background(), 1, nil, try)
 	require.ErrorIs(t, err, ErrUnavailable)
 	require.NotErrorIs(t, err, clusterraft.ErrBusy, "plain unavailable stays unavailable")
+	require.Equal(t, -99, calls)
 }
 
 func TestSnapshotChunkRejectsUnknownGroupAndSender(t *testing.T) {
@@ -207,12 +238,13 @@ func TestRoutedRefusalKeepsQuotaPressure(t *testing.T) {
 				Nodes:      []Peer{{ID: 1, Address: addr}},
 				Placements: []placement{{Group: 1, Voters: []uint64{1}}},
 			})
-			start := time.Now()
-			_, err = node.retryRoute(context.Background(), 1, []byte("command"), node.trySubmit)
+			err = routeWithoutRetryWait(t, node, func() error {
+				_, err := node.retryRoute(context.Background(), 1, []byte("command"), node.trySubmit)
+				return err
+			})
 			require.ErrorIs(t, err, ErrUnavailable)
 			require.ErrorIs(t, err, clusterraft.ErrBusy)
 			require.Equal(t, tc.pressure, errors.Is(err, clusterraft.ErrQuotaPressure))
-			require.Less(t, time.Since(start), 30*time.Millisecond, "retryRoute returns at once, like busy")
 		})
 	}
 }

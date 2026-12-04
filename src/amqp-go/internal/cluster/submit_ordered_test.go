@@ -108,10 +108,10 @@ func holdCommits(t *testing.T, c *queueCluster, leader *Node) (release func()) {
 	return release
 }
 
-// A follower's wait honours its context: with the commit held, so the wait has
+// A follower's wait honors its context: with the commit held, so the wait has
 // nothing else to end it, a dead context ends it with ErrUncertain, and the
 // entry the leader already accepted still commits.
-func TestSubmitOrderedFollowerWaitHonoursContext(t *testing.T) {
+func TestSubmitOrderedFollowerWaitHonorsContext(t *testing.T) {
 	c := newQueueCluster(t, 2, 2, 256<<20)
 	for i := range c.nodes {
 		// The leader's handler ends a held stream at the peer timeout; an hour

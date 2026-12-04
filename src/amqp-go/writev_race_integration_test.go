@@ -26,10 +26,6 @@ import (
 // cross-message body is caught as a content mismatch and -race catches any
 // concurrent mutation of a body backing array that a writev is still reading.
 func TestWritev_MixedSizes_RaceNoCorruption(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping race stress in -short mode")
-	}
-
 	const (
 		numPublishers    = 4
 		numConsumers     = 3

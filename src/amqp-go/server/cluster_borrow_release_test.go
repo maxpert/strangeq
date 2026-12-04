@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/maxpert/amqp-go/internal/clusterpayload"
@@ -295,33 +296,37 @@ func TestBorrowReleaseDrainsReleaseThenClear(t *testing.T) {
 }
 
 func TestBorrowReleaseCustodianDownBacksOffAndNeverClears(t *testing.T) {
-	f := newBorrowFixture(t, 2)
-	f.releaseErr = func(call int) error {
-		if call <= 3 {
-			return errors.New("custodian unreachable")
+	synctest.Test(t, func(t *testing.T) {
+		f := newBorrowFixture(t, 2)
+		f.releaseErr = func(call int) error {
+			if call <= 3 {
+				return errors.New("custodian unreachable")
+			}
+			return nil
 		}
-		return nil
-	}
-	b := NewClusterBroker(f)
-	start := time.Now()
-	b.runClusterBorrowReleaseShard(t.Context(), f, borrowTestShard)
-	require.GreaterOrEqual(t, time.Since(start), 650*time.Millisecond, "failures back off 100, 200, 400 ms")
-	require.Equal(t, []string{"release", "release", "release", "release", "clear"}, f.log, "no Clear until a Release applied")
-	require.Zero(t, f.pending())
+		b := NewClusterBroker(f)
+		start := time.Now()
+		b.runClusterBorrowReleaseShard(t.Context(), f, borrowTestShard)
+		require.GreaterOrEqual(t, time.Since(start), 650*time.Millisecond, "failures back off 100, 200, 400 ms")
+		require.Equal(t, []string{"release", "release", "release", "release", "clear"}, f.log, "no Clear until a Release applied")
+		require.Zero(t, f.pending())
+	})
 }
 
 func TestBorrowReleaseBacksOffUnderPressure(t *testing.T) {
-	f := newBorrowFixture(t, 1)
-	f.releaseErr = func(int) error { return clusterraft.ErrQuotaPressure }
-	b := NewClusterBroker(f)
-	ctx, cancel := context.WithTimeout(t.Context(), 900*time.Millisecond)
-	defer cancel()
-	b.runClusterBorrowReleaseShard(ctx, f, borrowTestShard)
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	require.LessOrEqual(t, f.releaseCalls, 4, "100, 200, 400 ms waits allow at most four attempts in 900 ms")
-	require.Zero(t, f.clearCalls)
-	require.Equal(t, 1, f.pending())
+	synctest.Test(t, func(t *testing.T) {
+		f := newBorrowFixture(t, 1)
+		f.releaseErr = func(int) error { return clusterraft.ErrQuotaPressure }
+		b := NewClusterBroker(f)
+		ctx, cancel := context.WithTimeout(t.Context(), 900*time.Millisecond)
+		defer cancel()
+		b.runClusterBorrowReleaseShard(ctx, f, borrowTestShard)
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		require.LessOrEqual(t, f.releaseCalls, 4, "100, 200, 400 ms waits allow at most four attempts in 900 ms")
+		require.Zero(t, f.clearCalls)
+		require.Equal(t, 1, f.pending())
+	})
 }
 
 func TestBorrowReleaseRetriesOnlyClearOnceReleaseApplied(t *testing.T) {
@@ -398,8 +403,9 @@ func TestBorrowReleaseSameShardCustodianUsesLocalWork(t *testing.T) {
 	// Treat the borrower shard as the custodian: no SubmitShard hop.
 	page := []clusterqueue.BorrowRelease{{Custodian: borrowTestShard, DeadLetter: 9, Queue: borrowTestQueue}}
 	state := newBorrowState()
-	failed := b.releaseBorrowedPage(t.Context(), f, borrowTestShard, page, state)
+	late, failed := b.releaseBorrowedPage(t.Context(), f, borrowTestShard, page, state)
 	require.False(t, failed)
+	require.Empty(t, late)
 	require.Contains(t, state.released, borrowReleaseKey{borrowTestShard, 9, borrowTestQueue})
 }
 
@@ -463,11 +469,13 @@ func TestBorrowReleaseDeadCustodianDoesNotStarveOthers(t *testing.T) {
 	b := NewClusterBroker(f)
 	state := newBorrowState()
 	for range 2 {
-		// The round budget the shard worker shares between every Release
-		// and the Clear.
-		round, cancel := context.WithTimeout(t.Context(), clusterBorrowReleaseDeadline)
+		// The page stops waiting for A's Release, clears B's entries and
+		// ends. Ending the round cancels A's Release, as losing leadership
+		// would.
+		round, cancel := context.WithCancel(t.Context())
 		more, failed := advanceBorrowRelease(round, b, f, state)
 		cancel()
+		state.sends.Wait()
 		require.True(t, more)
 		require.True(t, failed)
 	}
@@ -495,7 +503,8 @@ func TestBorrowReleaseClearsAppliedKeysBeforeFailingCustodians(t *testing.T) {
 	state := newBorrowState()
 	state.released[borrowReleaseKey{borrowTestCustodianA, 1, borrowTestQueue}] = struct{}{}
 	state.released[borrowReleaseKey{borrowTestCustodianB, 2, borrowTestQueue}] = struct{}{}
-	round, cancel := context.WithTimeout(t.Context(), clusterBorrowReleaseDeadline)
+	round, cancel := context.WithCancel(t.Context())
+	defer state.sends.Wait()
 	defer cancel()
 	more, failed := advanceBorrowRelease(round, b, f, state)
 	require.True(t, more)
@@ -653,4 +662,68 @@ func TestBorrowReleaseLeadershipLostDuringLeadingClearEndsWorker(t *testing.T) {
 	require.False(t, more)
 	require.False(t, failed)
 	require.Zero(t, f.releaseCalls)
+}
+
+// A Release that commits after the page stopped waiting for it is adopted:
+// its entries stay out of other pages while it runs, and the next page clears
+// what it applied without sending it again. Before, each Release had 750 ms;
+// one that committed later was counted as failed, its entries were released
+// again on every later round, and none of them was cleared while every
+// Release ran longer than that.
+func TestBorrowReleaseLateReleaseIsAdopted(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newBorrowFixtureFor(t, 4, oddToA)
+		started, release := make(chan struct{}, 1), make(chan struct{})
+		var sendsToA atomic.Int32
+		f.shardHook = func(ctx context.Context, custodian uint64) error {
+			if custodian != borrowTestCustodianA {
+				return nil
+			}
+			sendsToA.Add(1)
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			if _, bounded := ctx.Deadline(); bounded {
+				// A caller with a deadline gives up before A answers.
+				return blockUntilDone(ctx)
+			}
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		b := NewClusterBroker(f)
+		state := newBorrowState()
+		more, failed := advanceBorrowRelease(t.Context(), b, f, state)
+		require.True(t, more)
+		require.True(t, failed, "A's Release has not landed")
+		require.Equal(t, 2, f.outbox(), "B's entries are cleared while A's Release runs")
+		select {
+		case <-started:
+		case <-time.After(10 * time.Second):
+			t.Fatal("A's Release never started")
+		}
+
+		state.cursor = 0
+		more, failed = advanceBorrowRelease(t.Context(), b, f, state)
+		require.True(t, more)
+		require.True(t, failed, "A's entries are still being released")
+		require.EqualValues(t, 1, sendsToA.Load(), "no second Release while the first runs")
+
+		close(release)
+		state.sends.Wait()
+		state.cursor = 0
+		more, failed = advanceBorrowRelease(t.Context(), b, f, state)
+		require.True(t, more)
+		require.False(t, failed)
+		require.Zero(t, f.outbox(), "the late Release's entries are cleared")
+		require.EqualValues(t, 1, sendsToA.Load(), "the late Release is not sent again")
+		for _, id := range []uint64{1, 3} {
+			require.Equal(t, 1, f.releasesOf(borrowTestCustodianA, id))
+		}
+		require.EqualValues(t, 4, b.BorrowReleases())
+	})
 }

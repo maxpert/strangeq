@@ -117,15 +117,33 @@ func TestIO8DictReplayAfterKill(t *testing.T) {
 		require.Equal(t, "fixed", m.Headers["io8"])
 		require.Equal(t, seconds[i], m.Headers["second"], "full envelope header of message %d", i)
 	}
+	// drain consumes messages first..last-1 in order and acks them. Acks go
+	// out per full prefetch window, so the broker can never have sent past the
+	// window being read: the consumer is canceled before the last window is
+	// acked, and no delivery past last-1 exists. The ready count then is exact.
+	const window = 500
 	drain := func(ch *amqp.Channel, first, last int) {
 		t.Helper()
+		require.Zero(t, (last-first)%window)
+		require.NoError(t, ch.Qos(window, 0, false))
+		deliveries, err := ch.Consume(queue, "io8-drain", false, false, false, false, nil)
+		require.NoError(t, err)
+		var held amqp.Delivery
 		for i := first; i < last; i++ {
-			m, found, err := ch.Get(queue, false)
-			require.NoError(t, err)
-			require.True(t, found, "message %d is missing", i)
-			check(i, m)
-			require.NoError(t, m.Ack(false))
+			select {
+			case m, ok := <-deliveries:
+				require.True(t, ok, "consumer closed before message %d", i)
+				check(i, m)
+				held = m
+			case <-time.After(30 * time.Second):
+				t.Fatalf("message %d never arrived", i)
+			}
+			if (i+1-first)%window == 0 && i+1 < last {
+				require.NoError(t, held.Ack(true))
+			}
 		}
+		require.NoError(t, ch.Cancel("io8-drain", false))
+		require.NoError(t, held.Ack(true))
 		info, err := ch.QueueInspect(queue)
 		require.NoError(t, err)
 		require.Equal(t, count-last, info.Messages)

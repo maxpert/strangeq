@@ -53,6 +53,8 @@ type Machine struct {
 	// stats is local telemetry behind a pointer, so copying a Machine for a
 	// snapshot shares the counters. Apply sets it when nil (stats.go).
 	stats *machineStats
+	// headExpiry, when set, learns this replica's head expiries (head_expiry.go).
+	headExpiry HeadExpiryWatcher
 }
 
 // NewHotPayloadMachine shares a node-wide delivery handoff budget. The cache
@@ -146,6 +148,9 @@ type queueState struct {
 	readyFront int
 	// tail holds the ready messages after Ready once the head is deep (see tail.go).
 	tail readyTail
+	// headExpiresAtMS is the head expiry last told to the machine's watcher.
+	// It is local and never encoded.
+	headExpiresAtMS int64
 }
 
 type sessionState struct {
@@ -283,6 +288,9 @@ func (m *Machine) applyCommand(data []byte, wantReply bool, source io.ReaderAt) 
 		}
 	}
 	reply := m.apply(c, wantReply, origin)
+	if m.headExpiry != nil {
+		m.noteHeads(c.Kind, c.Queue)
+	}
 	if err := m.state.flushHolds(); err != nil && reply.storageErr == nil {
 		reply.storageErr = err
 	}
@@ -358,7 +366,7 @@ func (m *Machine) apply(c QueueCommand, wantReply bool, origin journalBodyOrigin
 	case MoveDeadLetterRefs, PublishBorrowedDeadLetters, PublishDeadLetter, PublishDeadLetterBatch,
 		DeclareQueue, DescribeQueue, DeleteQueue, PurgeQueue, OpenQueueSession, RenewQueueSession,
 		ReleaseQueueSession, PublishMessage, ClaimMessage, AckMessage, RequeueMessage, DropMessage, SettleBatch,
-		PublishBatch, ClaimBatch, AckAndClaim, StopConsuming, ReturnMessage:
+		PublishBatch, ClaimBatch, AckAndClaim, StopConsuming, ReturnMessage, ExpireMessages:
 	default:
 		return failure(ErrInvalidCommand)
 	}
@@ -392,6 +400,9 @@ func (m *Machine) apply(c QueueCommand, wantReply bool, origin journalBodyOrigin
 	}
 
 	switch c.Kind {
+	case ExpireMessages:
+		m.expireHeadReady(q, c.NowUnixNS)
+		return QueueResponse{}
 	case DeleteQueue:
 		return m.delete(c, q)
 	case PurgeQueue:
@@ -559,6 +570,7 @@ func (m *Machine) removeQueue(name string, q *queueState) uint64 {
 		m.state.forgetGateway(sess.Gateway)
 	}
 	delete(m.state.Queues, name)
+	m.forgetHead(name, q)
 	return count
 }
 

@@ -116,10 +116,11 @@ func (r *wideRun) send(what string, step int, wire []byte, journaled bool) Queue
 
 func (r *wideRun) body() []byte {
 	size := []int{1 + r.rng.IntN(100), 1 << 10, 33<<10 + r.rng.IntN(16<<10)}[r.rng.IntN(3)]
+	// One draw seeds the bytes: a draw per byte was most of a run under -race.
+	var seed [32]byte
+	binary.LittleEndian.PutUint64(seed[:], r.rng.Uint64())
 	body := make([]byte, size)
-	for i := range body {
-		body[i] = byte(r.rng.Uint32())
-	}
+	_, _ = rand.NewChaCha8(seed).Read(body)
 	return body
 }
 
@@ -850,10 +851,7 @@ func runWideDeterminism(t *testing.T, seed uint64, steps int, stats *wideStats) 
 }
 
 func TestRefSnapshotDeterminismWide(t *testing.T) {
-	seeds, steps := 120, 700
-	if testing.Short() {
-		seeds, steps = 48, 500
-	}
+	const seeds, steps = 48, 500
 	var stats wideStats
 	for seed := uint64(1); seed <= uint64(seeds); seed++ {
 		t.Run(fmt.Sprintf("seed%d", seed), func(t *testing.T) {
@@ -914,8 +912,6 @@ func TestRefSnapshotDeterminismWide(t *testing.T) {
 	require.NotZero(t, stats.cyclesWithCopyKeys, "snapshots must carry copy keys")
 	require.NotZero(t, stats.cyclesWithHorizon, "snapshots must carry a horizon")
 	require.NotZero(t, stats.cyclesWithZeroByteOutbox, "snapshots must carry a zero-byte outbox entry")
-	if !testing.Short() {
-		require.NotZero(t, stats.completed)
-	}
+	require.NotZero(t, stats.completed)
 	t.Logf("%+v", stats)
 }

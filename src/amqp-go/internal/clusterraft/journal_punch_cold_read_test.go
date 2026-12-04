@@ -84,7 +84,7 @@ func TestColdReadCoalescedAcrossPunchedGap(t *testing.T) {
 		defer store.mu.RUnlock()
 		return !store.punchFull.Load() && len(store.punching) == 0 && store.retentionStats(&store.punch).PunchedBytes > before
 	}, 10*time.Second, 5*time.Millisecond, "the dead queue was never punched: %+v", store.retentionStats(&store.punch))
-	requireQuotaMatchesCharges(t, store)
+	requireNodeQuotaMatchesCharges(t, node)
 
 	// The purged queue's bytes now read as a hole, and only that.
 	hole := make([]byte, 16<<10)

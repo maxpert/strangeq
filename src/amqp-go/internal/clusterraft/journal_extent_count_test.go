@@ -1,7 +1,12 @@
 package clusterraft
 
 import (
+	"context"
+	"errors"
 	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,11 +28,66 @@ func firstExtentID(store *journalSegmentStorage) uint64 {
 }
 
 // requireQuotaMatchesCharges checks used = sealed extent charges + the active
-// extent's bytes + the selected checkpoint file, with no reservations outstanding.
+// extent's bytes + the selected checkpoint file on a store nothing else moves:
+// no writer goroutine and no running punch worker. A live node goes through
+// requireNodeQuotaMatchesCharges.
 func requireQuotaMatchesCharges(t *testing.T, store *journalSegmentStorage) {
 	t.Helper()
+	if store.punchStop != nil {
+		select {
+		case <-store.punchDone:
+		default:
+			require.FailNow(t, "a running punch worker releases quota after it leaves the store lock")
+		}
+	}
 	used, charged := quotaAndCharges(store)
 	require.Equal(t, used, charged, "used must equal extent charges plus checkpoint files")
+}
+
+// requireNodeQuotaMatchesCharges is requireQuotaMatchesCharges on a live node.
+// Its punch worker releases what a pass frees only after it leaves the store
+// lock, and stopping the worker waits for that pass. Its writer reserves a
+// frame before s.end moves, its checkpoint build reserves the file before the
+// writer installs it, and finishCheckpoint releases the old file only after
+// the new one is selected and the unlink is durable, so both sides are read
+// with the writer held at rest.
+func requireNodeQuotaMatchesCharges(t *testing.T, node *journalGroupNode) {
+	t.Helper()
+	store := node.pinStore()
+	store.stopPunchWorker()
+	var used, charged int64
+	holdWriterAtRest(t, node, func() { used, charged = quotaAndCharges(store) })
+	require.Equal(t, used, charged, "used must equal extent charges plus checkpoint files")
+}
+
+// writerAtRestLocked reports, with w.mu held, that the writer waits with no
+// request, no wake and no checkpoint build outstanding, so no reservation of
+// its own is.
+func writerAtRestLocked(w *journalWriter) bool {
+	out := w.file.(*journalSegmentOutput)
+	return w.parked && !w.maintenanceReady && len(w.queue) == 0 && out.checkpointBuild == nil
+}
+
+// holdWriterAtRest runs read with w.mu held and the writer at rest; the writer
+// cannot leave its wait without w.mu. A strict writer installs a build that
+// finished after its last append only when it wakes again, so it is woken, as
+// the group tick's pressure kick wakes an idle writer, until it rests.
+func holdWriterAtRest(t *testing.T, node *journalGroupNode, read func()) {
+	t.Helper()
+	w := node.writer
+	out := w.file.(*journalSegmentOutput)
+	require.Eventually(t, func() bool {
+		w.mu.Lock()
+		idle := writerAtRestLocked(w)
+		if idle {
+			read()
+		}
+		w.mu.Unlock()
+		if !idle {
+			out.checkpointReady()
+		}
+		return idle
+	}, 10*time.Second, 5*time.Millisecond, "the writer never came to rest")
 }
 
 // quotaAndCharges reads the quota's used bytes and what the store's extents
@@ -49,6 +109,118 @@ func quotaAndCharges(store *journalSegmentStorage) (used, charged int64) {
 	used = store.quota.used
 	store.quota.mu.Unlock()
 	return used, charged
+}
+
+// A live node charges a checkpoint file to the quota before the manifest
+// selects it, and keeps charging the file it replaces until that unlink is
+// durable. The hooks hold the node at each point. A read of the quota there
+// is off by exactly that file; the node check refuses to read until the
+// writer rests, and then the two sides agree.
+func TestNodeQuotaCheckWaitsOutCheckpointCharges(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	var holdBuild atomic.Bool
+	var holdUnlink atomic.Pointer[string]
+	var builtSize atomic.Int64
+	held, release := make(chan struct{}, 1), make(chan struct{})
+	hold := func() {
+		select {
+		case held <- struct{}{}:
+		default:
+		}
+		<-release
+	}
+	hooks := journalSegmentHooks{
+		syncFile: func(file *os.File) error {
+			if strings.HasPrefix(filepath.Base(file.Name()), journalCheckpointPrefix) && holdBuild.CompareAndSwap(true, false) {
+				info, err := file.Stat()
+				if err != nil {
+					return err
+				}
+				builtSize.Store(info.Size())
+				hold()
+			}
+			return syncJournalFile(file)
+		},
+		syncDir: func(dir string) error {
+			if old := holdUnlink.Load(); old != nil {
+				if _, err := os.Lstat(filepath.Join(dir, *old)); errors.Is(err, os.ErrNotExist) && holdUnlink.CompareAndSwap(old, nil) {
+					hold()
+				}
+			}
+			return syncDirectory(dir)
+		},
+	}
+	node, err := openSegmentedGroupNode(t.TempDir(), true, false, 1<<20, 128*mib, nil, hooks)
+	require.NoError(t, err)
+	node.writer.durability = &journalDurability{}
+	t.Cleanup(func() { _ = node.close() })
+	store := node.pinStore()
+	group := openPinGroup(t, node, 99, false)
+	t.Cleanup(func() { _ = group.Close() })
+	t.Cleanup(func() { close(release) }) // a failed test never leaves a hook holding the node
+	// drive writes until a hook holds the node, and returns the unfinished
+	// round, which may wait on the held writer.
+	drive := func() <-chan error {
+		t.Helper()
+		for range 200 {
+			done := make(chan error, 1)
+			go func() {
+				_, err := group.Propose(ctx, make([]byte, 100<<10))
+				if err == nil {
+					err = group.Snapshot(ctx)
+				}
+				done <- err
+			}()
+			select {
+			case <-held:
+				return done
+			case err := <-done:
+				require.NoError(t, err)
+			}
+		}
+		require.FailNow(t, "no hook ever held the node")
+		return nil
+	}
+	selected := func() journalSegmentCheckpointRef {
+		store.mu.RLock()
+		defer store.mu.RUnlock()
+		return store.manifest.checkpoint
+	}
+
+	// A build holds its reservation before the writer installs it.
+	holdBuild.Store(true)
+	require.NoError(t, <-drive())
+	size := builtSize.Load()
+	var atRest bool
+	require.Eventually(t, func() bool {
+		w := node.writer
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		atRest = writerAtRestLocked(w)
+		return w.parked && !w.maintenanceReady && len(w.queue) == 0
+	}, 10*time.Second, 5*time.Millisecond, "the writer never waited behind the held build")
+	require.False(t, atRest, "a parked writer whose build holds a reservation is not at rest")
+	used, charged := quotaAndCharges(store)
+	require.Equal(t, size, used-charged, "the held build's file is the whole difference")
+	release <- struct{}{}
+	requireNodeQuotaMatchesCharges(t, node)
+	require.Equal(t, size, selected().size, "the released build is the selected checkpoint")
+
+	// The replaced checkpoint stays charged until its unlink is durable.
+	old := selected()
+	holdUnlink.Store(&old.name)
+	pending := drive()
+	node.writer.mu.Lock()
+	atRest = writerAtRestLocked(node.writer)
+	node.writer.mu.Unlock()
+	require.False(t, atRest, "a writer finishing a checkpoint is not at rest")
+	used, charged = quotaAndCharges(store)
+	require.NotEqual(t, old.name, selected().name)
+	require.Equal(t, old.size, used-charged, "the replaced checkpoint is the whole difference")
+	release <- struct{}{}
+	require.NoError(t, <-pending)
+	requireNodeQuotaMatchesCharges(t, node)
 }
 
 func TestReduceExtentChargeNeverRaisesTheCharge(t *testing.T) {

@@ -14,10 +14,11 @@ import (
 // leader compacts past it and probes it, so it catches up by install instead
 // of waiting forever for appends it drops.
 func TestLeaderCompactsPastAStalledFollower(t *testing.T) {
+	// A stall period passes between watches on a clock of the test's own; the
+	// period is an hour, so the watch each Tick runs at the real time never
+	// sees one pass.
 	saved := stalledFollowerAfter
-	// Longer than the 10-tick election timeout at one tick per 10 ms, across
-	// which CheckQuorum clears and heartbeats restore RecentActive.
-	stalledFollowerAfter = 300 * time.Millisecond
+	stalledFollowerAfter = time.Hour
 	t.Cleanup(func() { stalledFollowerAfter = saved })
 	cluster := newTestCluster(t)
 	for _, id := range []uint64{1, 2, 3} {
@@ -26,6 +27,13 @@ func TestLeaderCompactsPastAStalledFollower(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	leader := cluster.groups[1]
+	now := time.Now()
+	watch := func() {
+		now = now.Add(stalledFollowerAfter)
+		leader.mu.Lock()
+		defer leader.mu.Unlock()
+		leader.watchStalledFollowers(now)
+	}
 	require.NoError(t, leader.Campaign(ctx))
 	cluster.drain()
 
@@ -60,9 +68,14 @@ func TestLeaderCompactsPastAStalledFollower(t *testing.T) {
 	match := leader.Status().Progress[3].Match
 	require.Less(t, match, leader.Status().Commit, "node 3 lags")
 
+	// Each round a stall period passes, heartbeats go out and every answer
+	// comes back: the first watch notes the match, the next finds it stalled
+	// and asks for a checkpoint, a tick takes it, and the watch after moves
+	// the follower to probe, so Raft sends the snapshot.
 	snapshotted := false
-	for deadline := time.Now().Add(10 * time.Second); !snapshotted; {
-		require.True(t, time.Now().Before(deadline), "the leader never sent the stalled follower a snapshot")
+	for round := 0; !snapshotted; round++ {
+		require.Less(t, round, 20, "the leader never sent the stalled follower a snapshot")
+		watch()
 		require.NoError(t, leader.Tick(ctx))
 		for drained := false; !drained; {
 			select {
@@ -72,7 +85,6 @@ func TestLeaderCompactsPastAStalledFollower(t *testing.T) {
 				drained = true
 			}
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
 	leader.mu.Lock()
 	snapshotIndex := leader.snapshotIndex
@@ -92,8 +104,11 @@ func TestLeaderCompactsPastAStalledFollower(t *testing.T) {
 // A follower that keeps appending, however slowly, is never compacted past,
 // and neither is one the leader has nothing more for.
 func TestLeaderLeavesAnAdvancingFollowerAlone(t *testing.T) {
+	// A stall period passes between watches on a clock of the test's own; the
+	// period is an hour, so the watch each Tick runs at the real time never
+	// sees one pass.
 	saved := stalledFollowerAfter
-	stalledFollowerAfter = 50 * time.Millisecond
+	stalledFollowerAfter = time.Hour
 	t.Cleanup(func() { stalledFollowerAfter = saved })
 	cluster := newTestCluster(t)
 	for _, id := range []uint64{1, 2, 3} {
@@ -102,6 +117,13 @@ func TestLeaderLeavesAnAdvancingFollowerAlone(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	leader := cluster.groups[1]
+	now := time.Now()
+	watch := func() {
+		now = now.Add(stalledFollowerAfter)
+		leader.mu.Lock()
+		defer leader.mu.Unlock()
+		leader.watchStalledFollowers(now)
+	}
 	require.NoError(t, leader.Campaign(ctx))
 	cluster.drain()
 	for i := range 6 {
@@ -109,7 +131,7 @@ func TestLeaderLeavesAnAdvancingFollowerAlone(t *testing.T) {
 			_, err := leader.Propose(ctx, fmt.Appendf(nil, "command-%d", i))
 			return err
 		}))
-		time.Sleep(60 * time.Millisecond)
+		watch()
 		require.NoError(t, leader.Tick(ctx))
 		for drained := false; !drained; {
 			select {
@@ -122,7 +144,7 @@ func TestLeaderLeavesAnAdvancingFollowerAlone(t *testing.T) {
 		}
 	}
 	for range 5 {
-		time.Sleep(60 * time.Millisecond)
+		watch()
 		require.NoError(t, leader.Tick(ctx))
 		for drained := false; !drained; {
 			select {

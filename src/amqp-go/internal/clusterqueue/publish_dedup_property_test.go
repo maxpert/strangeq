@@ -51,7 +51,7 @@ const (
 	dedupIDs        = 12
 )
 
-// dedupPropStats counts what the runs exercised. Every field must end nonzero,
+// dedupPropStats counts what a run exercised. Every field must end nonzero in some run,
 // so a generator that stops reaching a path fails instead of passing vacuously.
 type dedupPropStats struct {
 	attempts, singles, batches                int
@@ -80,11 +80,16 @@ type dedupPropStats struct {
 	lendsDeduped, clears, keysExpired         int
 }
 
-func (s *dedupPropStats) requireAllNonzero(t *testing.T) {
+// requireAllNonzero requires every stat to have fired in at least one of runs.
+func requireAllNonzero(t *testing.T, runs []dedupPropStats) {
 	t.Helper()
-	v := reflect.ValueOf(*s)
-	for i := range v.NumField() {
-		require.NotZero(t, v.Field(i).Int(), "stat %s never fired", v.Type().Field(i).Name)
+	typ := reflect.TypeFor[dedupPropStats]()
+	for i := range typ.NumField() {
+		fired := false
+		for r := range runs {
+			fired = fired || reflect.ValueOf(&runs[r]).Elem().Field(i).Int() != 0
+		}
+		require.True(t, fired, "stat %s never fired", typ.Field(i).Name)
 	}
 }
 
@@ -1121,33 +1126,45 @@ func runPublishDedupProperty(t *testing.T, seed uint64, steps int, floodLevel in
 	r.finish()
 }
 
+// TestPublishDedupProperty runs the dedup property over chosen seeds. A run is a function of its
+// seed. These three reach every stat that requireAllNonzero checks, and are the cheapest such
+// cover under -race: 53 is one of the five of seeds 1..96 whose cap probe finds an open sequence
+// (probeOpen), 45 reaches the enqueuer cap with a fence unresolved, 25 leaves a fence unresolved,
+// and 25, 53 and 45 flood at levels 0, 1 and 2.
 func TestPublishDedupProperty(t *testing.T) {
-	seeds := make([]uint64, 96)
-	for i := range seeds {
-		seeds[i] = uint64(i + 1)
+	runs := runPublishDedupSeeds(t, 25, 45, 53)
+	for _, st := range runs {
+		t.Logf("%+v", st)
 	}
-	if testing.Short() {
-		// A run is a function of its seed. These three reach every stat that
-		// requireAllNonzero checks, and are the cheapest such cover under -race:
-		// 53 is one of the five of 96 seeds whose cap probe finds an open
-		// sequence (probeOpen), 45 reaches the enqueuer cap with a fence
-		// unresolved, 25 leaves a fence unresolved, and 25, 53 and 45 flood
-		// at levels 0, 1 and 2.
-		seeds = []uint64{25, 45, 53}
-	}
+	requireAllNonzero(t, runs)
+}
+
+// TestPublishDedupPropertyCover and ...CoverNoLastT run the property over two more seeds. With
+// TestPublishDedupProperty's three they reach every statement block of the package that a sweep
+// over seeds 1..96 reaches (go test -covermode=set, block by block): seed 1 encodes an empty ref
+// page and restores an empty head, seed 31 encodes an enqueuer record that has no last T.
+func TestPublishDedupPropertyCover(t *testing.T) { runPublishDedupSeeds(t, 1) }
+
+func TestPublishDedupPropertyCoverNoLastT(t *testing.T) { runPublishDedupSeeds(t, 31) }
+
+// runPublishDedupSeeds runs one property run per seed, side by side (a run shares nothing with
+// another), and returns each run's stats.
+func runPublishDedupSeeds(t *testing.T, seeds ...uint64) []dedupPropStats {
 	const steps = 500
-	var st dedupPropStats
-	for _, seed := range seeds {
-		t.Run(fmt.Sprintf("seed%d", seed), func(t *testing.T) {
-			floodLevel := -1
-			if seed%4 == 1 {
-				floodLevel = int(seed/4) % 3
-			}
-			runPublishDedupProperty(t, seed, steps, floodLevel, &st)
-		})
-	}
-	t.Logf("%+v", st)
-	st.requireAllNonzero(t)
+	stats := make([]dedupPropStats, len(seeds))
+	t.Run("seeds", func(t *testing.T) {
+		for i, seed := range seeds {
+			t.Run(fmt.Sprintf("seed%d", seed), func(t *testing.T) {
+				t.Parallel()
+				floodLevel := -1
+				if seed%4 == 1 {
+					floodLevel = int(seed/4) % 3
+				}
+				runPublishDedupProperty(t, seed, steps, floodLevel, &stats[i])
+			})
+		}
+	})
+	return stats
 }
 
 // fillEnqueuers fences one sequence of each of n unseen enqueuers at T.

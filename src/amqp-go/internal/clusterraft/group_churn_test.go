@@ -75,15 +75,17 @@ type churnTotals struct {
 // exactly once, no command is in any replica twice, and no group stops.
 //
 // The schedule is seeded; the groups run on their own goroutines, so a seed
-// names a schedule, not a replay. Run one with -run '/seed=N$'.
-func TestGroupSeededChurn(t *testing.T) {
-	seeds, steps := 20, 600
-	if testing.Short() {
-		steps = 150
-	}
+// names a schedule, not a replay. Run one with -run '/seed=N$'. The 20 seeds
+// of 600 steps run as two tests of ten, each inside the per-test budget.
+func TestGroupSeededChurn(t *testing.T) { seededChurn(t, 0, 10) }
+
+func TestGroupSeededChurnMoreSeeds(t *testing.T) { seededChurn(t, 10, 20) }
+
+func seededChurn(t *testing.T, from, to int) {
+	const steps = 600
 	totals := &churnTotals{}
 	t.Run("seeds", func(t *testing.T) {
-		for seed := range seeds {
+		for seed := from; seed < to; seed++ {
 			t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 				t.Parallel()
 				groupChurn(t, uint64(seed), steps, totals)
@@ -101,9 +103,13 @@ func TestGroupSeededChurn(t *testing.T) {
 	require.GreaterOrEqual(t, totals.crashes, 2*totals.seeds)
 	require.GreaterOrEqual(t, totals.stalledCrashes, totals.seeds, "the churn hardly crashed a node in a stalled sync")
 	require.Positive(t, totals.snapshots, "the churn never sent a snapshot")
-
 }
 
+// groupChurn runs one seeded schedule of proposals, elections, crashes and
+// stalled syncs against three nodes and checks every acknowledgement against
+// the synced journal.
+//
+//nolint:gocyclo // one seeded schedule: its closures share the run's state, and splitting them would scatter the model.
 func groupChurn(t *testing.T, seed uint64, steps int, totals *churnTotals) {
 	// The events come from one stream and the network's losses from another:
 	// how many messages a run sends does not move its crashes and stalls.
@@ -116,13 +122,16 @@ func groupChurn(t *testing.T, seed uint64, steps int, totals *churnTotals) {
 	var violation atomic.Pointer[string]
 	var acks atomic.Int64
 	open := func(id uint64, dir string) {
-		file := &applyAheadFile{journalCommitFenceFile: &journalCommitFenceFile{}}
+		// What the churn checks is the synced prefix the file tracks, not the
+		// device: no sync of the node's reaches it.
+		file := &applyAheadFile{journalCommitFenceFile: &journalCommitFenceFile{noDevice: true}}
 		file.wake = sync.NewCond(&file.mu)
 		node, err := openJournalGroupNode(dir, func(underlying *os.File) journalFile {
 			file.File = underlying
 			return file
 		})
 		require.NoError(t, err)
+		node.syncFile, node.syncDir = func(*os.File) error { return nil }, func(string) error { return nil }
 		// What a node finds in its journal when it starts is synced.
 		info, err := file.Stat()
 		require.NoError(t, err)
@@ -322,7 +331,8 @@ func groupChurn(t *testing.T, seed uint64, steps int, totals *churnTotals) {
 			if stalled[id] == 0 {
 				continue
 			}
-			if stalled[id]--; stalled[id] == 0 {
+			stalled[id]--
+			if stalled[id] == 0 {
 				if crashAfter[id] {
 					stalled[id] = 1 // still held as it dies
 					crash(id)

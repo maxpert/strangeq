@@ -5,6 +5,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
@@ -120,13 +121,15 @@ func TestShutdownReleasesParkedClusterPublisher(t *testing.T) {
 }
 
 func TestCapacityWaiterAbortEndsWait(t *testing.T) {
-	abort := make(chan struct{})
-	w := newCapacityWaiter(make(chan struct{}))
-	w.abort = abort
-	close(abort)
-	start := time.Now()
-	require.ErrorIs(t, w.sleep(time.Minute), errCapacityWaitAborted)
-	require.Less(t, time.Since(start), time.Second)
+	synctest.Test(t, func(t *testing.T) {
+		abort := make(chan struct{})
+		w := newCapacityWaiter(make(chan struct{}))
+		w.abort = abort
+		close(abort)
+		start := time.Now()
+		require.ErrorIs(t, w.sleep(time.Minute), errCapacityWaitAborted)
+		require.Zero(t, time.Since(start), "the abort ends the minute-long sleep at once")
+	})
 }
 
 func TestServerCloseSignal(t *testing.T) {

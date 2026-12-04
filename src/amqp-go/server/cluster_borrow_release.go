@@ -3,8 +3,8 @@ package server
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
@@ -15,7 +15,10 @@ const (
 	clusterBorrowReleaseScan       = 75 * time.Millisecond
 	clusterBorrowReleaseRetry      = 100 * time.Millisecond
 	clusterBorrowReleaseMaxBackoff = 3200 * time.Millisecond
-	clusterBorrowReleaseDeadline   = 3 * time.Second
+	// clusterBorrowReleaseWait is how long a page waits for its Releases.
+	// A Release still running then goes on without the page and keeps its
+	// entries until it lands; a later page clears what it applied.
+	clusterBorrowReleaseWait = 750 * time.Millisecond
 
 	// clusterBorrowReleasePages is how many pages of one shard's outbox are in
 	// flight at once. The outbox frees borrowedBytes only at Clear, and one
@@ -114,6 +117,11 @@ type borrowReleaseState struct {
 	custodians  map[uint64]custodianBackoff
 	shardFailed bool
 	blocked     bool
+	// sending holds the keys of Releases that outlived their page. They stay
+	// in inflight until the Release lands, and the worker waits for every
+	// such Release before it returns.
+	sending map[borrowReleaseKey]struct{}
+	sends   sync.WaitGroup
 }
 
 type custodianBackoff struct {
@@ -153,8 +161,9 @@ func (s *borrowReleaseState) custodianBackedOff(custodian uint64) bool {
 // claim takes the page's entries that no other page owns. Those whose Release
 // has not applied come back in toRelease. The others, and every key whose
 // Release applied but whose Clear did not commit and that no page owns, come
-// back in toClear.
-func (s *borrowReleaseState) claim(page []clusterqueue.BorrowRelease) (toRelease, toClear []clusterqueue.BorrowRelease) {
+// back in toClear. sending reports that an entry of the page belongs to a
+// Release that outlived its page, so the entry is not done yet.
+func (s *borrowReleaseState) claim(page []clusterqueue.BorrowRelease) (toRelease, toClear []clusterqueue.BorrowRelease, sending bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.inflight == nil {
@@ -163,6 +172,8 @@ func (s *borrowReleaseState) claim(page []clusterqueue.BorrowRelease) (toRelease
 	for _, entry := range page {
 		key := releaseKey(entry)
 		if _, owned := s.inflight[key]; owned {
+			_, late := s.sending[key]
+			sending = sending || late
 			continue
 		}
 		s.inflight[key] = struct{}{}
@@ -178,7 +189,30 @@ func (s *borrowReleaseState) claim(page []clusterqueue.BorrowRelease) (toRelease
 			toClear = append(toClear, clusterqueue.BorrowRelease{Custodian: key.custodian, DeadLetter: key.deadLetter, Queue: key.queue})
 		}
 	}
-	return toRelease, toClear
+	return toRelease, toClear, sending
+}
+
+// handOff gives entries to a Release that outlives its page.
+func (s *borrowReleaseState) handOff(entries []clusterqueue.BorrowRelease) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sending == nil {
+		s.sending = make(map[borrowReleaseKey]struct{})
+	}
+	for _, entry := range entries {
+		s.sending[releaseKey(entry)] = struct{}{}
+	}
+}
+
+// landed hands back the entries of a Release that outlived its page.
+func (s *borrowReleaseState) landed(entries []clusterqueue.BorrowRelease, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, entry := range entries {
+		delete(s.sending, releaseKey(entry))
+		delete(s.inflight, releaseKey(entry))
+	}
+	s.blocked = s.blocked || !ok
 }
 
 // finish hands the claimed keys back and records how the page went.
@@ -272,6 +306,7 @@ func (b *ClusterBroker) runClusterBorrowReleaseShard(ctx context.Context, worker
 	state := borrowReleaseState{released: make(map[borrowReleaseKey]struct{})}
 	window, stop := context.WithCancel(ctx)
 	var pages sync.WaitGroup
+	defer state.sends.Wait()
 	defer pages.Wait()
 	defer stop()
 	slots := make(chan struct{}, clusterBorrowReleasePages)
@@ -339,9 +374,7 @@ func (b *ClusterBroker) runClusterBorrowReleaseShard(ctx context.Context, worker
 // next is where the following page starts, or 0 once the pass has reached the
 // end.
 func (b *ClusterBroker) readBorrowReleasePage(ctx context.Context, worker clusterBorrowWorker, shard uint64, cursor int) (page []clusterqueue.BorrowRelease, next int, err error) {
-	readCtx, cancel := context.WithTimeout(ctx, clusterBorrowReleaseDeadline)
-	defer cancel()
-	wire, err := worker.ReadLocalWork(readCtx, shard, func(machine clusterraft.Machine) (func() ([]byte, error), int, error) {
+	wire, err := worker.ReadLocalWork(ctx, shard, func(machine clusterraft.Machine) (func() ([]byte, error), int, error) {
 		encode, after := machine.(*ClusterMachine).queues.CaptureBorrowReleasePage(cursor)
 		next = after
 		return encode, 0, nil
@@ -357,13 +390,14 @@ func (b *ClusterBroker) readBorrowReleasePage(ctx context.Context, worker cluste
 // true when this shard is no longer led here. failed reports that some entry
 // could not finish.
 //
-// It first commits the Clear for keys whose Release already applied, on its
-// own deadline, so a custodian that cannot answer never keeps them in the
-// outbox. Every Release then has a deadline of its own per custodian, and the
-// keys that applied this round are cleared on a fresh one.
+// It first commits the Clear for keys whose Release already applied, so a
+// custodian that cannot answer never keeps them in the outbox. It then sends
+// every Release and clears the keys that applied. Nothing here is cut off at a
+// fixed time: only ctx, which ends with leadership or the server, stops a
+// commit, and a Release the page stops waiting for lands later.
 func (b *ClusterBroker) processBorrowReleasePage(ctx context.Context, worker clusterBorrowWorker, shard uint64, page []clusterqueue.BorrowRelease, state *borrowReleaseState) (failed, lost bool) {
-	toRelease, toClear := state.claim(page)
-	releaseFailed, clearFailed := false, false
+	toRelease, toClear, sending := state.claim(page)
+	releaseFailed, clearFailed := sending, false
 	defer func() { state.finish(toRelease, toClear, releaseFailed, clearFailed) }()
 	if len(toClear) != 0 {
 		ok, gone := b.clearBorrowedEntries(ctx, worker, shard, toClear, state)
@@ -372,7 +406,14 @@ func (b *ClusterBroker) processBorrowReleasePage(ctx context.Context, worker clu
 		}
 		clearFailed = !ok
 	}
-	releaseFailed = b.releaseBorrowedPage(ctx, worker, shard, toRelease, state)
+	var late []clusterqueue.BorrowRelease
+	late, releaseFailed = b.releaseBorrowedPage(ctx, worker, shard, toRelease, state)
+	releaseFailed = releaseFailed || sending
+	if len(late) != 0 {
+		toRelease = slices.DeleteFunc(toRelease, func(entry clusterqueue.BorrowRelease) bool {
+			return slices.Contains(late, entry)
+		})
+	}
 	if applied := state.appliedOf(toRelease); !clearFailed && len(applied) != 0 {
 		ok, gone := b.clearBorrowedEntries(ctx, worker, shard, applied, state)
 		if gone {
@@ -385,9 +426,13 @@ func (b *ClusterBroker) processBorrowReleasePage(ctx context.Context, worker clu
 
 // releaseBorrowedPage sends a Release to each custodian for the entries, all
 // custodians at once, and records the bits that applied. A custodian that is
-// backing off is skipped, and each Release has its own deadline, so one
-// custodian that cannot answer costs the page at most that deadline.
-func (b *ClusterBroker) releaseBorrowedPage(ctx context.Context, worker clusterBorrowWorker, shard uint64, entries []clusterqueue.BorrowRelease, state *borrowReleaseState) bool {
+// backing off is skipped. The page waits clusterBorrowReleaseWait for the
+// Releases, so one custodian that cannot answer does not hold up the Clear of
+// the others. A Release still running then is not abandoned: it keeps its
+// entries, which come back in late, until it lands, and a later page clears
+// what it applied.
+func (b *ClusterBroker) releaseBorrowedPage(ctx context.Context, worker clusterBorrowWorker, shard uint64,
+	entries []clusterqueue.BorrowRelease, state *borrowReleaseState) (late []clusterqueue.BorrowRelease, failed bool) {
 	var custodians []uint64
 	byCustodian := make(map[uint64][]clusterqueue.BorrowRelease)
 	for _, entry := range entries {
@@ -396,33 +441,69 @@ func (b *ClusterBroker) releaseBorrowedPage(ctx context.Context, worker clusterB
 		}
 		byCustodian[entry.Custodian] = append(byCustodian[entry.Custodian], entry)
 	}
-	var failed atomic.Bool
-	var sends sync.WaitGroup
+	var sends []*borrowReleaseSend
 	for _, custodian := range custodians {
 		if state.custodianBackedOff(custodian) {
-			failed.Store(true)
+			failed = true
 			continue
 		}
-		sends.Go(func() {
-			entries := byCustodian[custodian]
-			updates := make([]clusterqueue.DeadLetterUpdate, len(entries))
-			for i, entry := range entries {
+		send := &borrowReleaseSend{entries: byCustodian[custodian], done: make(chan struct{})}
+		sends = append(sends, send)
+		state.sends.Go(func() {
+			updates := make([]clusterqueue.DeadLetterUpdate, len(send.entries))
+			for i, entry := range send.entries {
 				updates[i] = clusterqueue.DeadLetterUpdate{ID: entry.DeadLetter, Release: entry.Queue}
 			}
-			attempt, cancel := context.WithTimeout(ctx, clusterDeadLetterTargetDeadline)
-			applied, ok := submitBorrowReleases(attempt, worker, shard, custodian, updates)
-			cancel()
-			state.markReleased(entries, applied)
+			applied, ok := submitBorrowReleases(ctx, worker, shard, custodian, updates)
+			state.markReleased(send.entries, applied)
 			if ok {
 				state.custodianOK(custodian)
 			} else {
 				state.failCustodian(custodian)
-				failed.Store(true)
+			}
+			send.mu.Lock()
+			defer send.mu.Unlock()
+			send.ok = ok
+			close(send.done)
+			if send.handedOff {
+				state.landed(send.entries, ok)
 			}
 		})
 	}
-	sends.Wait()
-	return failed.Load()
+	wait := time.NewTimer(clusterBorrowReleaseWait)
+	defer wait.Stop()
+	expired := false
+	for _, send := range sends {
+		if !expired {
+			select {
+			case <-send.done:
+			case <-wait.C:
+				expired = true
+			}
+		}
+		send.mu.Lock()
+		select {
+		case <-send.done:
+			failed = failed || !send.ok
+		default:
+			send.handedOff = true
+			state.handOff(send.entries)
+			late = append(late, send.entries...)
+			failed = true
+		}
+		send.mu.Unlock()
+	}
+	return late, failed
+}
+
+// borrowReleaseSend is one custodian's Release for a page. handedOff records
+// that the page stopped waiting, so the Release hands its entries back itself.
+type borrowReleaseSend struct {
+	entries   []clusterqueue.BorrowRelease
+	done      chan struct{}
+	mu        sync.Mutex
+	ok        bool
+	handedOff bool
 }
 
 // submitBorrowReleases proposes the Release updates at the custodian shard and
@@ -472,15 +553,12 @@ func (b *ClusterBroker) clearBorrowedPage(ctx context.Context, worker clusterBor
 }
 
 // clearBorrowedEntries clears entries in commands of at most
-// MaxClearBorrowReleases, each on its own deadline, and stops at the first one
-// that does not commit. lost reports that this shard is no longer led here.
+// MaxClearBorrowReleases and stops at the first one that does not commit. lost reports that this shard is no longer led here.
 func (b *ClusterBroker) clearBorrowedEntries(ctx context.Context, worker clusterBorrowWorker, shard uint64, entries []clusterqueue.BorrowRelease, state *borrowReleaseState) (ok, lost bool) {
 	for len(entries) != 0 {
 		chunk := entries[:min(len(entries), clusterqueue.MaxClearBorrowReleases)]
 		entries = entries[len(chunk):]
-		attempt, cancel := context.WithTimeout(ctx, clusterBorrowReleaseDeadline)
-		cleared, err := b.clearBorrowedPage(attempt, worker, shard, chunk, state)
-		cancel()
+		cleared, err := b.clearBorrowedPage(ctx, worker, shard, chunk, state)
 		if lostBorrowReleaseLeadership(err) {
 			return false, true
 		}

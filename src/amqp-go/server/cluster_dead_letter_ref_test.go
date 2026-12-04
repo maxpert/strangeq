@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/maxpert/amqp-go/internal/cluster"
@@ -489,35 +490,37 @@ func TestClusterEnvelopeHeaderLen(t *testing.T) {
 
 // A shard whose destination keeps refusing under journal pressure must not
 // keep committing Authorize-only source entries at the retry rate: each one is
-// journal growth that nothing frees.
+// journal growth that nothing frees. The worker runs for five seconds of a
+// synctest bubble's clock, so the backoff schedule alone sets the counts.
 func TestClusterDeadLetterPressureBacksOffAndSkipsAuthorizeRounds(t *testing.T) {
-	if testing.Short() {
-		t.Skip("runs the worker for five seconds")
-	}
-	const count = 4
-	b, f := newRefMoveFixture(t)
-	stageRefSource(t, b, "source", "destination", refBodies(count, 1<<10))
-	f.setErrors(clusterraft.ErrQuotaPressure, clusterraft.ErrQuotaPressure)
+	synctest.Test(t, func(t *testing.T) {
+		const count = 4
+		b, f := newRefMoveFixture(t)
+		stageRefSource(t, b, "source", "destination", refBodies(count, 1<<10))
+		f.setErrors(clusterraft.ErrQuotaPressure, clusterraft.ErrQuotaPressure)
 
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		b.runClusterDeadLetterShard(ctx, f, 1, make(chan struct{}, 1), semaphore.NewWeighted(clusterDeadLetterPayloadBudget))
-	}()
-	time.Sleep(5 * time.Second)
-	sends := f.copies() + f.count(clusterqueue.MoveDeadLetterRefs)
-	rounds := f.authorizeOnlyRounds()
-	require.True(t, f.pending())
-	require.LessOrEqual(t, rounds, 8, "Authorize-only rounds")
-	require.LessOrEqual(t, sends, 16, "send attempts: a copy and a by-reference try per round")
-	require.GreaterOrEqual(t, rounds, 3, "the worker keeps trying")
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			b.runClusterDeadLetterShard(ctx, f, 1, make(chan struct{}, 1), semaphore.NewWeighted(clusterDeadLetterPayloadBudget))
+		}()
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		sends := f.copies() + f.count(clusterqueue.MoveDeadLetterRefs)
+		rounds := f.authorizeOnlyRounds()
+		require.True(t, f.pending())
+		require.LessOrEqual(t, rounds, 8, "Authorize-only rounds")
+		require.LessOrEqual(t, sends, 16, "send attempts: a copy and a by-reference try per round")
+		require.GreaterOrEqual(t, rounds, 3, "the worker keeps trying")
 
-	f.setErrors(nil, nil)
-	require.Eventually(t, func() bool { return !f.pending() }, 5*time.Second, 20*time.Millisecond,
-		"once refusals stop the backlog moves within one backoff period")
-	cancel()
-	<-done
+		f.setErrors(nil, nil)
+		time.Sleep(clusterDeadLetterMaxBackoff)
+		synctest.Wait()
+		require.False(t, f.pending(), "once refusals stop the backlog moves within one backoff period")
+		cancel()
+		<-done
+	})
 }
 
 // A cross-shard copy is routed to a remote leader, and the refusal comes back

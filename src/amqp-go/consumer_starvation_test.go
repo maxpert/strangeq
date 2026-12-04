@@ -93,11 +93,6 @@ func starvationTest(t *testing.T, fsync bool, msgCount, msgSize int, autoAck boo
 		t.Fatalf("consume: %v", err)
 	}
 
-	// Give the consumer time to register with the broker (consumerPollLoop
-	// starts in RegisterConsumer; consumerDeliveryLoop discovers it via
-	// ConsumersDirty on its next iteration).
-	time.Sleep(200 * time.Millisecond)
-
 	// --- Producer connection (separate, confirm mode) ---
 	pconn, err := amqp.Dial(uri)
 	if err != nil {
@@ -162,16 +157,16 @@ func starvationTest(t *testing.T, fsync bool, msgCount, msgSize int, autoAck boo
 
 // TestConsumerStarvation_fsyncOff_AutoAck is the primary reproduction: fsync:false,
 // 1KB durable+confirm, auto-ack consumer, fast unpaced producer, 10K messages.
-// Asserts the consumer receives at least 1 message within 5 seconds.
+// Asserts the consumer receives at least 1 message (10 s hang guard).
 func TestConsumerStarvation_fsyncOff_AutoAck(t *testing.T) {
-	starvationTest(t, false, 10000, 1024, true, 1, 5*time.Second)
+	starvationTest(t, false, 10000, 1024, true, 1, 10*time.Second)
 }
 
 // TestConsumerStarvation_fsyncOff_ManualAck is the manual-ack variant: the prefetch
 // gate is in play (prefetch-0 → cap 2000), which could interact with the
 // delivery pipeline under flood.
 func TestConsumerStarvation_fsyncOff_ManualAck(t *testing.T) {
-	starvationTest(t, false, 10000, 1024, false, 1, 5*time.Second)
+	starvationTest(t, false, 10000, 1024, false, 1, 10*time.Second)
 }
 
 // TestConsumerStarvation_fsyncOn_AutoAck is the control: fsync:true should not
@@ -205,7 +200,6 @@ func TestConsumerStarvation_fsyncOff_AutoAck_AllReceived(t *testing.T) {
 	if err != nil {
 		t.Fatalf("consume: %v", err)
 	}
-	time.Sleep(200 * time.Millisecond)
 
 	pconn, err := amqp.Dial(uri)
 	if err != nil {
@@ -286,7 +280,6 @@ func TestConsumerStarvation_fsyncOff_AutoAck_SameConnection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("consume: %v", err)
 	}
-	time.Sleep(200 * time.Millisecond)
 
 	const n = 10000
 	body := make([]byte, 1024)
@@ -379,9 +372,9 @@ func TestConsumerTeardownHang_CancelWhileBusy(t *testing.T) {
 	// Wait for the consumer to receive at least 1 message (proves it works).
 	select {
 	case <-msgs:
-	case <-time.After(5 * time.Second):
+	case <-time.After(10 * time.Second):
 		starvationGoroutineDump(t, "no-delivery")
-		t.Fatal("consumer never received any messages within 5s")
+		t.Fatal("consumer never received any messages within 10s")
 	}
 
 	// Cancel the consumer while the queue still has ~1999 messages. The poll

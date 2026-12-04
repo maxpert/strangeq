@@ -392,6 +392,14 @@ type snapshotStaging struct {
 	stageLeft int64
 }
 
+// receivePackBytes is the most bytes of received bodies one staged pack holds.
+func (n *journalGroupNode) receivePackBytes() int {
+	if n.transferPackBytes > 0 {
+		return n.transferPackBytes
+	}
+	return transferPackBytes
+}
+
 // stageCharge is what a stream of total bytes may add to the journal when
 // staged in packs of at most packLimit: its bodies, which are fewer bytes
 // than the stream, and each pack's record overhead. Every pack but the last
@@ -447,7 +455,7 @@ func (s *journalGroupStore) receiveChunk(key snapshotKey, offset, total uint64, 
 		st = &snapshotStaging{
 			key: key, total: total, last: time.Now(),
 			owner:     journalPinOwner{group: s.group, name: journalPinTransferPrefix + "recv:" + key.String()},
-			packLimit: max(1, min(transferPackBytes, s.node.writer.limits.pendingBytes-journalRecordHeaderSize-journalBodyHeader)),
+			packLimit: max(1, min(s.node.receivePackBytes(), s.node.writer.limits.pendingBytes-journalRecordHeaderSize-journalBodyHeader)),
 		}
 		// Reserve the whole stream here: a body record that doesn't fit
 		// would fail the shared journal writer, and every group on the node

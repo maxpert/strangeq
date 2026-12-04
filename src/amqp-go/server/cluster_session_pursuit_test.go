@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
@@ -54,6 +55,7 @@ func deadLettered(t *testing.T, h *frameHarness, rt *windowRuntime, target strin
 		require.True(t, progressed)
 	}
 	var bodies []string
+	t.Cleanup(func() { h.b.RequeueGetDeliveries("dlq") }) // ends the get session's renewals
 	for {
 		message, _, _, err := h.b.GetMessageForGetOwned(target, true, "dlq")
 		require.NoError(t, err)
@@ -93,71 +95,75 @@ func firstDrop(fate orderedFate) func(int, clusterqueue.QueueCommand) orderedFat
 // three attempt bounds, is replayed with its sequence once the leader is back.
 // The consumer keeps serving, and the message is dead-lettered exactly once.
 func TestPursuitOutlastsAnOutageAndDeadLettersOnce(t *testing.T) {
-	const bound = 50 * time.Millisecond
-	rt := newWindowRuntime()
-	h := newFrameHarness(t, windowDeadLetters{rt}, 1)
-	h.b.settleAttemptBound.Store(int64(bound))
-	deadLetterSource(h)
-	h.publish("source", "a", "b")
-	h.start()
-	h.consume("source", "reader")
-	tag, body, _ := h.delivery()
-	require.Equal(t, "a", body)
+	synctest.Test(t, func(t *testing.T) {
+		const bound = 50 * time.Millisecond
+		rt := newWindowRuntime()
+		h := newFrameHarness(t, windowDeadLetters{rt}, 1)
+		h.b.settleAttemptBound.Store(int64(bound))
+		deadLetterSource(h)
+		h.publish("source", "a", "b")
+		h.start()
+		h.consume("source", "reader")
+		tag, body, _ := h.delivery()
+		require.Equal(t, "a", body)
 
-	// The leader goes away once it has committed the reject: its reply is lost
-	// and every later command is refused before the log.
-	lose := firstDrop(fateLoseReply)
-	rt.setFate(func(n int, c clusterqueue.QueueCommand) orderedFate {
-		fate := lose(n, c)
-		if fate == fateLoseReply {
-			rt.refuse.Store(true)
-		}
-		return fate
+		// The leader goes away once it has committed the reject: its reply is lost
+		// and every later command is refused before the log.
+		lose := firstDrop(fateLoseReply)
+		rt.setFate(func(n int, c clusterqueue.QueueCommand) orderedFate {
+			fate := lose(n, c)
+			if fate == fateLoseReply {
+				rt.refuse.Store(true)
+			}
+			return fate
+		})
+		h.push(encodeRejectFrame(t, h.ch.ID, tag, false))
+		require.Eventually(t, func() bool { return rt.refused.Load() >= 1 }, 2*time.Second, time.Millisecond,
+			"the reject's reply is lost and its replay refused")
+		h.expectQuiet(3*bound, "an outage sends the client nothing, no basic.cancel")
+		rt.refuse.Store(false)
+
+		tag, body, redelivered := h.delivery()
+		require.Equal(t, "b", body, "the consumer serves once the leader is back")
+		require.False(t, redelivered)
+		require.GreaterOrEqual(t, len(rt.replayed()), 1, "the reject was sent again with its sequence")
+		h.push(encodeAckFrame(t, h.ch.ID, tag, false))
+		require.Eventually(t, func() bool {
+			ready, unacked := h.counts("source")
+			return ready == 0 && unacked == 0
+		}, 2*time.Second, time.Millisecond)
+		require.Equal(t, []string{"a"}, deadLettered(t, h, rt, "target"), "the reject dead-letters exactly once")
+		require.Zero(t, h.b.QueuedSettlementsDropped())
+		require.Len(t, h.b.GetConsumers(), 1)
 	})
-	h.push(encodeRejectFrame(t, h.ch.ID, tag, false))
-	require.Eventually(t, func() bool { return rt.refused.Load() >= 1 }, 2*time.Second, time.Millisecond,
-		"the reject's reply is lost and its replay refused")
-	h.expectQuiet(3*bound, "an outage sends the client nothing, no basic.cancel")
-	rt.refuse.Store(false)
-
-	tag, body, redelivered := h.delivery()
-	require.Equal(t, "b", body, "the consumer serves once the leader is back")
-	require.False(t, redelivered)
-	require.GreaterOrEqual(t, len(rt.replayed()), 1, "the reject was sent again with its sequence")
-	h.push(encodeAckFrame(t, h.ch.ID, tag, false))
-	require.Eventually(t, func() bool {
-		ready, unacked := h.counts("source")
-		return ready == 0 && unacked == 0
-	}, 2*time.Second, time.Millisecond)
-	require.Equal(t, []string{"a"}, deadLettered(t, h, rt, "target"), "the reject dead-letters exactly once")
-	require.Zero(t, h.b.QueuedSettlementsDropped())
-	require.Len(t, h.b.GetConsumers(), 1)
 }
 
 // T3: an ack that committed but whose reply never comes holds up the consumer
 // for one attempt bound, not longer: its replay is answered from the recorded
 // outcome, and the next message follows.
 func TestPursuitReplaysAHungReplyWithinOneBound(t *testing.T) {
-	const bound = 50 * time.Millisecond
-	rt := newWindowRuntime()
-	h := newFrameHarness(t, rt, 1)
-	h.b.settleAttemptBound.Store(int64(bound))
-	h.declare(windowQueue, nil)
-	h.publish(windowQueue, "a", "b")
-	h.start()
-	h.consume(windowQueue, "reader")
-	tag, body, _ := h.delivery()
-	require.Equal(t, "a", body)
+	synctest.Test(t, func(t *testing.T) {
+		const bound = 50 * time.Millisecond
+		rt := newWindowRuntime()
+		h := newFrameHarness(t, rt, 1)
+		h.b.settleAttemptBound.Store(int64(bound))
+		h.declare(windowQueue, nil)
+		h.publish(windowQueue, "a", "b")
+		h.start()
+		h.consume(windowQueue, "reader")
+		tag, body, _ := h.delivery()
+		require.Equal(t, "a", body)
 
-	rt.setFate(func(n int, _ clusterqueue.QueueCommand) orderedFate { return pickFate([]orderedFate{fateHang}, n) })
-	start := time.Now()
-	h.push(encodeAckFrame(t, h.ch.ID, tag, false))
-	_, body, redelivered := h.delivery()
-	require.Equal(t, "b", body)
-	require.False(t, redelivered)
-	require.Less(t, time.Since(start), 4*bound, "b follows within one attempt bound, plus a margin")
-	require.GreaterOrEqual(t, len(rt.replayed()), 1)
-	require.Zero(t, h.b.QueuedSettlementsDropped())
+		rt.setFate(func(n int, _ clusterqueue.QueueCommand) orderedFate { return pickFate([]orderedFate{fateHang}, n) })
+		start := time.Now()
+		h.push(encodeAckFrame(t, h.ch.ID, tag, false))
+		_, body, redelivered := h.delivery()
+		require.Equal(t, "b", body)
+		require.False(t, redelivered)
+		require.Less(t, time.Since(start), 4*bound, "b follows within one attempt bound, plus a margin")
+		require.GreaterOrEqual(t, len(rt.replayed()), 1)
+		require.Zero(t, h.b.QueuedSettlementsDropped())
+	})
 }
 
 // T5: a settlement that is slow to commit, read from the wire as a nack with
@@ -180,46 +186,48 @@ func TestPursuitOfASlowSettlementKeepsTheConnection(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			rt := newWindowRuntime()
-			h := newFrameHarness(t, rt, 1)
-			h.srv.TransactionManager = NewClusterTransactionManager(h.b)
-			h.b.settleAttemptBound.Store(int64(bound))
-			h.declare(windowQueue, nil)
-			h.publish(windowQueue, "a")
-			h.start()
-			h.consume(windowQueue, "reader")
-			tag, body, _ := h.delivery()
-			require.Equal(t, "a", body)
+			synctest.Test(t, func(t *testing.T) {
+				rt := newWindowRuntime()
+				h := newFrameHarness(t, rt, 1)
+				h.srv.TransactionManager = NewClusterTransactionManager(h.b)
+				h.b.settleAttemptBound.Store(int64(bound))
+				h.declare(windowQueue, nil)
+				h.publish(windowQueue, "a")
+				h.start()
+				h.consume(windowQueue, "reader")
+				tag, body, _ := h.delivery()
+				require.Equal(t, "a", body)
 
-			release := rt.holdReplies()
-			t.Cleanup(release)
-			settle(h, tag)
-			require.Eventually(t, func() bool { n, _ := h.b.SessionsInPursuit(); return n == 1 }, 2*time.Second,
-				time.Millisecond, "the requeue's reply is late, so the session replays it")
-			h.expectQuiet(6*bound, "a slow commit sends the client nothing: no basic.cancel, no close")
-			release()
-			// The reply follows the requeue's commit. RabbitMQ sends
-			// basic.recover-ok once the requeue is issued (defects.md, land-d1).
-			switch name {
-			case "basic.recover":
-				h.expectMethod(60, 111)
-			case "tx.commit":
-				h.expectMethod(90, protocol.TxCommitOK)
-			}
-			tag, body, redelivered := h.delivery()
-			require.Equal(t, "a", body)
-			require.True(t, redelivered, "the requeue committed")
-			h.push(encodeAckFrame(t, h.ch.ID, tag, false))
-			if name == "tx.commit" {
-				h.push(protocol.EncodeMethodFrameForChannel(h.ch.ID, 90, protocol.TxCommit, nil))
-				h.expectMethod(90, protocol.TxCommitOK)
-			}
-			require.Eventually(t, func() bool {
-				ready, unacked := h.counts(windowQueue)
-				return ready == 0 && unacked == 0
-			}, 2*time.Second, time.Millisecond, "requeued once, then acked")
-			require.Zero(t, h.b.QueuedSettlementsDropped())
-			require.Len(t, h.b.GetConsumers(), 1)
+				release := rt.holdReplies()
+				t.Cleanup(release)
+				settle(h, tag)
+				require.Eventually(t, func() bool { n, _ := h.b.SessionsInPursuit(); return n == 1 }, 2*time.Second,
+					time.Millisecond, "the requeue's reply is late, so the session replays it")
+				h.expectQuiet(6*bound, "a slow commit sends the client nothing: no basic.cancel, no close")
+				release()
+				// The reply follows the requeue's commit. RabbitMQ sends
+				// basic.recover-ok once the requeue is issued (defects.md, land-d1).
+				switch name {
+				case "basic.recover":
+					h.expectMethod(60, 111)
+				case "tx.commit":
+					h.expectMethod(90, protocol.TxCommitOK)
+				}
+				tag, body, redelivered := h.delivery()
+				require.Equal(t, "a", body)
+				require.True(t, redelivered, "the requeue committed")
+				h.push(encodeAckFrame(t, h.ch.ID, tag, false))
+				if name == "tx.commit" {
+					h.push(protocol.EncodeMethodFrameForChannel(h.ch.ID, 90, protocol.TxCommit, nil))
+					h.expectMethod(90, protocol.TxCommitOK)
+				}
+				require.Eventually(t, func() bool {
+					ready, unacked := h.counts(windowQueue)
+					return ready == 0 && unacked == 0
+				}, 2*time.Second, time.Millisecond, "requeued once, then acked")
+				require.Zero(t, h.b.QueuedSettlementsDropped())
+				require.Len(t, h.b.GetConsumers(), 1)
+			})
 		})
 	}
 }
@@ -290,45 +298,47 @@ func TestPursuitEndsOnACertainAnswer(t *testing.T) {
 // rejected messages are dead-lettered once each, in the order they were
 // rejected.
 func TestPursuitReplaysAWindowInOrder(t *testing.T) {
-	const bound = 50 * time.Millisecond
-	rt := newWindowRuntime()
-	h := newFrameHarness(t, windowDeadLetters{rt}, 8)
-	h.b.settleAttemptBound.Store(int64(bound))
-	deadLetterSource(h)
-	want := []string{"m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7"}
-	h.publish("source", want...)
-	h.start()
-	h.consume("source", "reader")
-	tags := h.deliveries(len(want))
+	synctest.Test(t, func(t *testing.T) {
+		const bound = 50 * time.Millisecond
+		rt := newWindowRuntime()
+		h := newFrameHarness(t, windowDeadLetters{rt}, 8)
+		h.b.settleAttemptBound.Store(int64(bound))
+		deadLetterSource(h)
+		want := []string{"m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7"}
+		h.publish("source", want...)
+		h.start()
+		h.consume("source", "reader")
+		tags := h.deliveries(len(want))
 
-	release := rt.holdReplies()
-	t.Cleanup(release)
-	rt.setFate(firstDrop(fateDrop))
-	for i, tag := range tags {
-		h.push(encodeRejectFrame(t, h.ch.ID, tag, false))
-		if i < clusterSessionWindow {
-			// One command per reject, until the window is full.
-			require.Eventually(t, func() bool { return rt.inflight.Load() > int32(i) }, 2*time.Second, time.Millisecond)
+		release := rt.holdReplies()
+		t.Cleanup(release)
+		rt.setFate(firstDrop(fateDrop))
+		for i, tag := range tags {
+			h.push(encodeRejectFrame(t, h.ch.ID, tag, false))
+			if i < clusterSessionWindow {
+				// One command per reject, until the window is full.
+				require.Eventually(t, func() bool { return rt.inflight.Load() > int32(i) }, 2*time.Second, time.Millisecond)
+			}
 		}
-	}
-	require.Eventually(t, func() bool { return rt.inflight.Load() == clusterSessionWindow }, 2*time.Second,
-		time.Millisecond, "the window fills")
-	h.expectQuiet(2*bound, "a lost window sends the client nothing")
-	release()
-	require.Eventually(t, func() bool {
-		ready, unacked := h.counts("source")
-		return ready == 0 && unacked == 0
-	}, 5*time.Second, time.Millisecond, "every reject commits")
+		require.Eventually(t, func() bool { return rt.inflight.Load() == clusterSessionWindow }, 2*time.Second,
+			time.Millisecond, "the window fills")
+		h.expectQuiet(2*bound, "a lost window sends the client nothing")
+		release()
+		require.Eventually(t, func() bool {
+			ready, unacked := h.counts("source")
+			return ready == 0 && unacked == 0
+		}, 5*time.Second, time.Millisecond, "every reject commits")
 
-	require.LessOrEqual(t, rt.maxInflight.Load(), int32(clusterSessionWindow), "never more than a window unresolved")
-	replays := rt.replayed()
-	require.NotEmpty(t, replays)
-	for i := 1; i < len(replays); i++ {
-		require.LessOrEqual(t, replays[i-1].Sequence, replays[i].Sequence, "replays go in sequence order")
-	}
-	require.Equal(t, want, deadLettered(t, h, rt, "target"), "dead-lettered once each, in reject order")
-	require.Zero(t, h.b.QueuedSettlementsDropped())
-	require.Len(t, h.b.GetConsumers(), 1)
+		require.LessOrEqual(t, rt.maxInflight.Load(), int32(clusterSessionWindow), "never more than a window unresolved")
+		replays := rt.replayed()
+		require.NotEmpty(t, replays)
+		for i := 1; i < len(replays); i++ {
+			require.LessOrEqual(t, replays[i-1].Sequence, replays[i].Sequence, "replays go in sequence order")
+		}
+		require.Equal(t, want, deadLettered(t, h, rt, "target"), "dead-lettered once each, in reject order")
+		require.Zero(t, h.b.QueuedSettlementsDropped())
+		require.Len(t, h.b.GetConsumers(), 1)
+	})
 }
 
 // T9: on a lone node, a local commit slower than the attempt bound keeps the
@@ -350,31 +360,33 @@ func TestPursuitOfASlowLocalCommitKeepsTheConsumer(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			submitter, rt := tc.build(t)
-			h := newFrameHarness(t, submitter, 1)
-			h.b.settleAttemptBound.Store(int64(bound))
-			h.declare(windowQueue, nil)
-			h.publish(windowQueue, "a", "b")
-			h.start()
-			h.consume(windowQueue, "reader")
-			tag, body, _ := h.delivery()
-			require.Equal(t, "a", body)
+			synctest.Test(t, func(t *testing.T) {
+				submitter, rt := tc.build(t)
+				h := newFrameHarness(t, submitter, 1)
+				h.b.settleAttemptBound.Store(int64(bound))
+				h.declare(windowQueue, nil)
+				h.publish(windowQueue, "a", "b")
+				h.start()
+				h.consume(windowQueue, "reader")
+				tag, body, _ := h.delivery()
+				require.Equal(t, "a", body)
 
-			release := rt.holdReplies()
-			t.Cleanup(release)
-			h.push(encodeAckFrame(t, h.ch.ID, tag, false))
-			h.expectQuiet(6*bound, "a slow local commit sends the client nothing, no basic.cancel")
-			release()
-			tag, body, redelivered := h.delivery()
-			require.Equal(t, "b", body, "the acked message is not delivered again")
-			require.False(t, redelivered)
-			h.push(encodeAckFrame(t, h.ch.ID, tag, false))
-			require.Eventually(t, func() bool {
-				ready, unacked := h.counts(windowQueue)
-				return ready == 0 && unacked == 0
-			}, 2*time.Second, time.Millisecond)
-			require.Zero(t, h.b.QueuedSettlementsDropped())
-			require.Len(t, h.b.GetConsumers(), 1)
+				release := rt.holdReplies()
+				t.Cleanup(release)
+				h.push(encodeAckFrame(t, h.ch.ID, tag, false))
+				h.expectQuiet(6*bound, "a slow local commit sends the client nothing, no basic.cancel")
+				release()
+				tag, body, redelivered := h.delivery()
+				require.Equal(t, "b", body, "the acked message is not delivered again")
+				require.False(t, redelivered)
+				h.push(encodeAckFrame(t, h.ch.ID, tag, false))
+				require.Eventually(t, func() bool {
+					ready, unacked := h.counts(windowQueue)
+					return ready == 0 && unacked == 0
+				}, 2*time.Second, time.Millisecond)
+				require.Zero(t, h.b.QueuedSettlementsDropped())
+				require.Len(t, h.b.GetConsumers(), 1)
+			})
 		})
 	}
 }
@@ -382,67 +394,74 @@ func TestPursuitOfASlowLocalCommitKeepsTheConsumer(t *testing.T) {
 // T10: a no-ack consumer whose AckAndClaim is slow to commit is not ended, and
 // nothing it was given is delivered again.
 func TestPursuitOfASlowNoAckClaimKeepsTheConsumer(t *testing.T) {
-	const bound = 50 * time.Millisecond
-	rt := newWindowRuntime()
-	h := newFrameHarness(t, rt, 0)
-	h.b.settleAttemptBound.Store(int64(bound))
-	h.declare(windowQueue, nil)
-	h.start()
-	release := rt.holdReplies()
-	t.Cleanup(release)
-	h.sendMethod(60, protocol.BasicConsume, &protocol.BasicConsumeMethod{Queue: windowQueue, ConsumerTag: "reader", NoAck: true})
-	h.expectMethod(60, 21)
-	h.publish(windowQueue, "a", "b", "c")
-	h.expectQuiet(6*bound, "a slow claim sends the client nothing, no basic.cancel")
-	release()
-	for _, want := range []string{"a", "b", "c"} {
-		_, body, redelivered := h.delivery()
-		require.Equal(t, want, body)
-		require.False(t, redelivered)
-	}
-	h.expectQuiet(4*bound, "nothing is delivered twice")
-	require.Eventually(t, func() bool {
-		ready, unacked := h.counts(windowQueue)
-		return ready == 0 && unacked == 0
-	}, 2*time.Second, time.Millisecond)
-	require.Zero(t, h.b.QueuedSettlementsDropped())
-	require.Len(t, h.b.GetConsumers(), 1)
+	synctest.Test(t, func(t *testing.T) {
+		const bound = 50 * time.Millisecond
+		rt := newWindowRuntime()
+		h := newFrameHarness(t, rt, 0)
+		h.b.settleAttemptBound.Store(int64(bound))
+		h.declare(windowQueue, nil)
+		h.start()
+		release := rt.holdReplies()
+		t.Cleanup(release)
+		h.sendMethod(60, protocol.BasicConsume, &protocol.BasicConsumeMethod{Queue: windowQueue, ConsumerTag: "reader", NoAck: true})
+		h.expectMethod(60, 21)
+		h.publish(windowQueue, "a", "b", "c")
+		h.expectQuiet(6*bound, "a slow claim sends the client nothing, no basic.cancel")
+		release()
+		for _, want := range []string{"a", "b", "c"} {
+			_, body, redelivered := h.delivery()
+			require.Equal(t, want, body)
+			require.False(t, redelivered)
+		}
+		h.expectQuiet(4*bound, "nothing is delivered twice")
+		require.Eventually(t, func() bool {
+			ready, unacked := h.counts(windowQueue)
+			return ready == 0 && unacked == 0
+		}, 2*time.Second, time.Millisecond)
+		require.Zero(t, h.b.QueuedSettlementsDropped())
+		require.Len(t, h.b.GetConsumers(), 1)
+	})
 }
 
 // T4, broker shutdown: a session in pursuit ends with the broker, within one
 // attempt bound of teardown, and leaves no pursuer or dispatcher behind.
 func TestSessionInPursuitEndsWithTheBroker(t *testing.T) {
-	const bound = 50 * time.Millisecond
-	earlier := pursuersAndDispatchers()
-	r := newSessionRig(t, plainSubmitter, 8, 20)
-	r.h.b.settleAttemptBound.Store(int64(bound))
-	release := r.rt.holdReplies()
-	t.Cleanup(release)
-	r.ack(0)
-	require.Eventually(t, func() bool { n, _ := r.h.b.SessionsInPursuit(); return n == 1 }, 2*time.Second,
-		time.Millisecond, "the ack's reply is late, so the session replays it")
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
-	start := time.Now()
-	require.NoError(t, r.h.srv.Shutdown(ctx))
-	// Shutdown closed the socket, so the frame loop ends and the server tears
-	// the connection down.
-	r.h.srv.cleanupConnection(r.h.conn)
-	require.Less(t, time.Since(start), shutdownHandshakeGrace+4*bound, "within one attempt bound of teardown, plus a margin")
-	require.Error(t, r.session.ctx.Err(), "the session ended")
-	// Goroutines left by an earlier test were running before this broker
-	// existed, so they are not its own; every one started since is.
-	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		var left []string
-		for id, stack := range pursuersAndDispatchers() {
-			if _, before := earlier[id]; !before {
-				left = append(left, stack)
+	synctest.Test(t, func(t *testing.T) {
+		const bound = 50 * time.Millisecond
+		earlier := pursuersAndDispatchers()
+		r := newSessionRig(t, plainSubmitter, 8, 20)
+		r.h.b.settleAttemptBound.Store(int64(bound))
+		release := r.rt.holdReplies()
+		t.Cleanup(release)
+		r.ack(0)
+		require.Eventually(t, func() bool { n, _ := r.h.b.SessionsInPursuit(); return n == 1 }, 2*time.Second,
+			time.Millisecond, "the ack's reply is late, so the session replays it")
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		start := time.Now()
+		require.NoError(t, r.h.srv.Shutdown(ctx))
+		// Shutdown closed the socket, so the frame loop ends and the server tears
+		// the connection down.
+		r.h.srv.cleanupConnection(r.h.conn)
+		require.Less(t, time.Since(start), shutdownHandshakeGrace+4*bound, "within one attempt bound of teardown, plus a margin")
+		require.Error(t, r.session.ctx.Err(), "the session ended")
+		// Goroutines left by an earlier test were running before this broker
+		// existed, so they are not its own; every one started since is.
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			var left []string
+			for id, stack := range pursuersAndDispatchers() {
+				if _, before := earlier[id]; !before {
+					left = append(left, stack)
+				}
 			}
-		}
-		assert.Empty(c, left)
-	}, 2*time.Second, time.Millisecond, "no pursuer or dispatcher outlives the broker")
-	n, _ := r.h.b.SessionsInPursuit()
-	require.Zero(t, n)
+			assert.Empty(c, left)
+		}, 2*time.Second, time.Millisecond, "no pursuer or dispatcher outlives the broker")
+		n, _ := r.h.b.SessionsInPursuit()
+		require.Zero(t, n)
+		// The harness connection never handshook, so shutdown's raw close of it
+		// waits out the pre-open grace.
+		time.Sleep(shutdownHandshakeGrace)
+	})
 }
 
 // pursuersAndDispatchers returns the stack of every running session pursuer

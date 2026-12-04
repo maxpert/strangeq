@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"io"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -79,7 +80,7 @@ func startStreamPeer(t *testing.T, peer streamPeer) (clusterwire.Config, string)
 	require.NoError(t, err)
 	require.NoError(t, server.Start())
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		require.NoError(t, server.Close(ctx))
 	})
@@ -188,7 +189,7 @@ func TestSnapshotStreamDoesNotChargeSendBudget(t *testing.T) {
 	require.EqualValues(t, 3, chunks.Load(), "9 MiB streams as three 4 MiB chunks")
 	require.Zero(t, charged.Load(), "the stream must not hold the peer replication budget")
 	require.True(t, bytes.Equal(src.data, recv.data))
-	require.Eventually(t, func() bool { return len(events()) == 1 }, 5*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return len(events()) == 1 }, 10*time.Second, 10*time.Millisecond)
 	require.Equal(t, []sendEvent{{5, 2, true, true}}, events())
 	require.Zero(t, node.sendBytes.Load())
 	require.True(t, src.closed.Load(), "the transfer is always closed")
@@ -219,7 +220,9 @@ func TestStreamFailureReportsSnapshotNotUnreachable(t *testing.T) {
 			events := recordSends(node)
 			require.NoError(t, node.send(1, tokenMessage(4, 2)))
 			require.Eventually(t, func() bool { return len(events()) >= 1 }, 30*time.Second, 10*time.Millisecond)
-			time.Sleep(50 * time.Millisecond)
+			// Close waits for the snapshot lane to exit, so every report the
+			// send made has been seen.
+			require.NoError(t, node.Close())
 			require.Equal(t, []sendEvent{{1, 2, true, false}}, events(),
 				"a failed stream is ReportSnapshot(false) exactly once, never ReportUnreachable")
 			require.Zero(t, node.sendBytes.Load())
@@ -299,18 +302,20 @@ func TestStreamAbortsOnTermChange(t *testing.T) {
 	require.ErrorIs(t, err, errSnapshotTerm)
 }
 
+// replaceSnapshotBackoff swaps the chunk backoff for the test's duration.
+func replaceSnapshotBackoff(t *testing.T, wait func(context.Context, time.Duration) bool) {
+	saved := snapshotBackoff
+	snapshotBackoff = wait
+	t.Cleanup(func() { snapshotBackoff = saved })
+}
+
 func TestStreamBacksOffBetweenFailedChunks(t *testing.T) {
 	src := &fakeSnapshot{data: randomBytes(1 << 20), index: 9, term: 6}
 	recv := &reassembler{}
-	var mu sync.Mutex
-	var times []time.Time
+	var calls atomic.Int32
 	cfg, addr := startStreamPeer(t, streamPeer{
 		chunk: func(c clusterwire.SnapshotChunk) (uint64, error) {
-			mu.Lock()
-			times = append(times, time.Now())
-			n := len(times)
-			mu.Unlock()
-			if n <= 2 {
+			if calls.Add(1) <= 2 {
 				return 0, errors.New("busy")
 			}
 			return recv.handle(c)
@@ -318,25 +323,38 @@ func TestStreamBacksOffBetweenFailedChunks(t *testing.T) {
 		raft: func([]*pb.Message) error { return nil },
 	})
 	node := newStreamNode(t, cfg, addr)
+	var backoffs []time.Duration
+	replaceSnapshotBackoff(t, func(_ context.Context, d time.Duration) bool {
+		backoffs = append(backoffs, d)
+		return true
+	})
 	require.NoError(t, streamSnapshot(t.Context(), src, node.peerClient(), addr, 3, tokenMessage(9, 6)))
-	mu.Lock()
-	defer mu.Unlock()
-	require.GreaterOrEqual(t, len(times), 3)
-	require.GreaterOrEqual(t, times[1].Sub(times[0]), 50*time.Millisecond)
-	require.GreaterOrEqual(t, times[2].Sub(times[1]), 100*time.Millisecond)
+	require.Equal(t, []time.Duration{snapshotChunkBackoff, 2 * snapshotChunkBackoff}, backoffs,
+		"each failed chunk waits a backoff that doubles")
+	require.True(t, bytes.Equal(src.data, recv.data))
 }
 
+// A context that ends during a chunk's backoff ends the stream: the backoff
+// would otherwise outlast the test.
 func TestStreamBackoffEndsWithContext(t *testing.T) {
 	src := &fakeSnapshot{data: randomBytes(1 << 20), index: 9, term: 6}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	cfg, addr := startStreamPeer(t, streamPeer{
 		chunk: func(clusterwire.SnapshotChunk) (uint64, error) { return 0, errors.New("busy") },
 		raft:  func([]*pb.Message) error { return nil },
 	})
 	node := newStreamNode(t, cfg, addr)
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	err := streamSnapshot(ctx, src, node.peerClient(), addr, 3, tokenMessage(9, 6))
-	require.Error(t, err)
-	require.Less(t, time.Since(start), 300*time.Millisecond)
+	replaceSnapshotBackoff(t, func(ctx context.Context, _ time.Duration) bool {
+		cancel()
+		return sleepCtx(ctx, time.Duration(math.MaxInt64))
+	})
+	ended := make(chan error, 1)
+	go func() { ended <- streamSnapshot(ctx, src, node.peerClient(), addr, 3, tokenMessage(9, 6)) }()
+	select {
+	case err := <-ended:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the backoff outlived its context")
+	}
 }

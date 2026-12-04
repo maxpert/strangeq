@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/maxpert/amqp-go/broker"
@@ -59,43 +60,44 @@ func TestClusterPublishOnConsumingConnectionNacksInsteadOfParking(t *testing.T) 
 	require.False(t, conn.DepthBackpressure.Load(), "a connection that never waits never gates its reader")
 }
 
+// A producer parked on a full shard keeps its connection for as long as the
+// shard stays full: 40 s of a synctest bubble's clock is forty heartbeat
+// windows with the reader gated. Once the shard drains every publish completes.
 func TestClusterParkedProducerStaysConnectedUntilShardDrains(t *testing.T) {
-	if testing.Short() {
-		t.Skip("holds a producer parked for 40 s")
-	}
-	const queue, messages, bodySize = "parked", 300, 256 << 10
-	b := NewClusterBroker(&localClusterMachine{capMessages: shardTestMessages})
-	_, err := b.DeclareQueue(queue, true, false, false, nil)
-	require.NoError(t, err)
-	full := make([]byte, 64<<10)
+	synctest.Test(t, func(t *testing.T) {
+		const queue, messages, bodySize = "parked", 300, 256 << 10
+		b := NewClusterBroker(&localClusterMachine{capMessages: shardTestMessages})
+		_, err := b.DeclareQueue(queue, true, false, false, nil)
+		require.NoError(t, err)
+		fillShardReadable(t, b, queue)
+		srv := pipeServer(t, b, nil)
+		parkedProducerDrains(t, srv, b, queue, messages, bodySize, func(*amqp.Connection) {
+			time.Sleep(40 * time.Second)
+		})
+	})
+}
+
+// fillShardReadable fills queue's shard with 64 KiB messages a get can read
+// until it refuses one for capacity.
+func fillShardReadable(t *testing.T, b *ClusterBroker, queue string) {
+	t.Helper()
+	body := make([]byte, 64<<10)
 	for range 2000 {
-		if _, err := b.PublishMessageAdmitted("", queue, &protocol.Message{Body: full}); err != nil {
+		if _, err := b.PublishMessageAdmitted("", queue, &protocol.Message{Body: body}); err != nil {
 			require.ErrorIs(t, err, broker.ErrMaxLengthExceeded)
-			break
+			return
 		}
 	}
+	t.Fatal("shard never reached capacity")
+}
 
-	cfg := testConfig()
-	cfg.Network.Address = "127.0.0.1:0"
-	cfg.Storage.Path = t.TempDir()
-	srv, err := NewServerBuilder().WithConfig(cfg).WithUnifiedBroker(b).Build()
-	require.NoError(t, err)
-	done := make(chan error, 1)
-	go func() { done <- srv.Start() }()
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(ctx)
-		<-done
-	})
-	require.Eventually(t, srv.IsListening, time.Second, 10*time.Millisecond)
-	srv.Mutex.RLock()
-	endpoint := "amqp://guest:guest@" + srv.Listener.Addr().String() + "/"
-	srv.Mutex.RUnlock()
-
-	connection, err := amqp.DialConfig(endpoint, amqp.Config{Heartbeat: time.Second})
-	require.NoError(t, err)
-	defer connection.Close()
+// parkedProducerDrains publishes messages of bodySize with confirms on a
+// connection to srv, requires the reader to be gated, runs hold on the
+// connection, requires the connection to have survived it, and then drains
+// queue until every publish is confirmed. It runs inside a synctest bubble.
+func parkedProducerDrains(t *testing.T, srv *Server, b *ClusterBroker, queue string, messages, bodySize int, hold func(*amqp.Connection)) {
+	t.Helper()
+	connection := dialPipeAMQP(t, srv, time.Second)
 	closed := connection.NotifyClose(make(chan *amqp.Error, 1))
 	ch, err := connection.Channel()
 	require.NoError(t, err)
@@ -111,39 +113,42 @@ func TestClusterParkedProducerStaysConnectedUntilShardDrains(t *testing.T) {
 			}
 		}
 	}()
+	synctest.Wait()
+	require.True(t, anyReaderGated(srv), "the reader is gated while the producer waits for room")
 
-	require.Eventually(t, func() bool {
-		srv.Mutex.RLock()
-		defer srv.Mutex.RUnlock()
-		for _, c := range srv.Connections {
-			if c.DepthBackpressure.Load() {
-				return true
-			}
-		}
-		return false
-	}, 10*time.Second, 50*time.Millisecond, "the reader is gated while the producer waits for room")
-
+	hold(connection)
+	synctest.Wait()
 	select {
 	case err := <-closed:
 		t.Fatalf("parked producer lost its connection: %v", err)
-	case <-time.After(40 * time.Second):
+	default:
 	}
 
-	var acked atomic.Int64
-	go func() {
-		for c := range confirms {
-			if c.Ack {
-				acked.Add(1)
-			}
-		}
-	}()
-	require.Eventually(t, func() bool {
+	t.Cleanup(func() { b.RequeueGetDeliveries("drain") }) // ends the get session's renewals
+	acked := 0
+	for acked < messages {
 		for {
 			message, _, _, err := b.GetMessageForGetOwned(queue, true, "drain")
-			if err != nil || message == nil {
+			require.NoError(t, err)
+			if message == nil {
 				break
 			}
 		}
-		return acked.Load() == messages
-	}, 60*time.Second, 100*time.Millisecond, "every publish completes once the shard drains")
+		time.Sleep(capacityBackoffMax) // past every parked publish's next probe
+		synctest.Wait()
+		progressed := false
+		for drained := false; !drained; {
+			select {
+			case c := <-confirms:
+				require.True(t, c.Ack, "publish %d was refused", c.DeliveryTag)
+				acked++
+				progressed = true
+			case err := <-closed:
+				t.Fatalf("connection lost while the shard drained: %v", err)
+			default:
+				drained = true
+			}
+		}
+		require.True(t, progressed, "every publish completes once the shard drains (%d of %d confirmed)", acked, messages)
+	}
 }

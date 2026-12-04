@@ -22,6 +22,12 @@ import (
 // durability, hot payload cache) on a loopback listener.
 func startProcessClusterServer(t testing.TB) string {
 	t.Helper()
+	return serveClusterNode(t, openProcessClusterNode(t))
+}
+
+// openProcessClusterNode opens the production single-node shape.
+func openProcessClusterNode(t testing.TB) *cluster.Node {
+	t.Helper()
 	hotPayloads := clusterqueue.NewShardedHotPayloadCache()
 	node, err := cluster.OpenLocal(cluster.Config{
 		Directory: t.TempDir(), Shards: 1, ProcessDurability: true,
@@ -31,7 +37,7 @@ func startProcessClusterServer(t testing.TB) string {
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, node.Close()) })
-	return serveClusterNode(t, node)
+	return node
 }
 
 // distinctBody fills a body so that any byte from another message, a reused
@@ -147,10 +153,12 @@ func requireExactQueue(t *testing.T, ch *amqp.Channel, queue string, want [][]by
 }
 
 // churnLargeBodies keeps a second connection publishing 64 KiB bodies through
-// the burst until stop closes, so retired reader payloads are reused at once:
-// a premature release then shows up as another message's bytes, which a
-// production build (no poison) also sees.
-func churnLargeBodies(t *testing.T, url, queue string, stop <-chan struct{}, wg *sync.WaitGroup) {
+// the burst, one for each tick, until tick closes, so retired reader payloads
+// are reused at once: a premature release then shows up as another message's
+// bytes, which a production build (no poison) also sees. The caller ticks once
+// per publish of its own, so the churn runs alongside every one of them
+// without spending the test's time on publishes no assertion reads.
+func churnLargeBodies(t *testing.T, url, queue string, tick <-chan struct{}, wg *sync.WaitGroup) {
 	t.Helper()
 	conn, err := amqp.Dial(url)
 	require.NoError(t, err)
@@ -164,10 +172,8 @@ func churnLargeBodies(t *testing.T, url, queue string, stop <-chan struct{}, wg 
 		defer wg.Done()
 		defer conn.Close()
 		for i := 1; ; i++ {
-			select {
-			case <-stop:
+			if _, ok := <-tick; !ok {
 				return
-			default:
 			}
 			_ = ch.PublishWithContext(context.Background(), "", queue, false, false, amqp.Publishing{Body: body})
 			if i%64 == 0 {
@@ -184,10 +190,10 @@ func churnLargeBodies(t *testing.T, url, queue string, stop <-chan struct{}, wg 
 // returned, must be exactly the published bytes at every pool size edge.
 func TestClusterBurstPooledBodiesSurviveEveryRoute(t *testing.T) {
 	url := startProcessClusterServer(t)
-	stop := make(chan struct{})
+	tick := make(chan struct{}, 1)
 	var churn sync.WaitGroup
-	churnLargeBodies(t, url, "route.churn", stop, &churn)
-	defer func() { close(stop); churn.Wait() }()
+	churnLargeBodies(t, url, "route.churn", tick, &churn)
+	defer func() { close(tick); churn.Wait() }()
 
 	conn, err := amqp.Dial(url)
 	require.NoError(t, err)
@@ -250,6 +256,7 @@ func TestClusterBurstPooledBodiesSurviveEveryRoute(t *testing.T) {
 					route.want = append(route.want, body)
 					require.NoError(t, ch.PublishWithContext(context.Background(), route.exchange, route.key, route.mandatory, false,
 						amqp.Publishing{DeliveryMode: amqp.Persistent, Headers: route.headers, Body: body}))
+					tick <- struct{}{}
 					published++
 				}
 			}
@@ -278,6 +285,7 @@ func TestClusterBurstPooledBodiesSurviveEveryRoute(t *testing.T) {
 			txWant = append(txWant, body)
 			require.NoError(t, tch.PublishWithContext(context.Background(), "", "route.tx", false, false,
 				amqp.Publishing{DeliveryMode: amqp.Persistent, Body: body}))
+			tick <- struct{}{}
 			require.NoError(t, ch.PublishWithContext(context.Background(), "", "route.churn", false, false,
 				amqp.Publishing{Body: bytes.Repeat([]byte{0xDD}, size)}))
 		}

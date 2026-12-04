@@ -18,13 +18,17 @@ type journalCommitFenceFile struct {
 	syncs atomic.Int64
 	end   atomic.Int64
 	gate  *journalGroupSyncGate
+	// noDevice skips the device flush. end still moves at each Sync, and a
+	// test that crashes a node to its synced prefix reads only end.
+	noDevice bool
 }
 
 func (f *journalCommitFenceFile) Sync() error {
 	var err error
-	if f.gate != nil {
+	switch {
+	case f.gate != nil:
 		err = f.gate.Sync()
-	} else {
+	case !f.noDevice:
 		err = syncJournalFile(f.File)
 	}
 	if err != nil {

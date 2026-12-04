@@ -55,6 +55,8 @@ type raftSendLane struct {
 	moved chan struct{}
 	aged  *time.Timer
 	age   time.Duration
+	// lived is the age at which an ended stream counts as lived (lose).
+	lived time.Duration
 
 	// mu guards the fields below. It is never held across a write, a dial
 	// or a report to Raft.
@@ -83,9 +85,12 @@ type raftSendLane struct {
 func (n *Node) sendLoop(peer uint64, id uint8, queue <-chan packet) {
 	defer n.wg.Done()
 	lane := &raftSendLane{node: n, peer: peer, id: id, counters: &n.streamsOut[id], moved: make(chan struct{}, 1),
-		losses: make(chan struct{}, 1), age: raftStreamUnackedAge}
+		losses: make(chan struct{}, 1), age: raftStreamUnackedAge, lived: raftStreamRedialMax}
 	if n.streamUnackedAge != 0 {
 		lane.age = n.streamUnackedAge
+	}
+	if n.streamLivedAge != 0 {
+		lane.lived = n.streamLivedAge
 	}
 	lane.aged = time.AfterFunc(time.Hour, lane.checkAge)
 	lane.aged.Stop()
@@ -355,7 +360,7 @@ func (l *raftSendLane) lose(stream *clusterwire.RaftStream, report bool) {
 	released := l.inflight
 	l.unacked, l.inflight = l.unacked[:0], 0
 	l.aged.Stop()
-	if time.Since(l.opened) < raftStreamRedialMax {
+	if time.Since(l.opened) < l.lived {
 		l.backOff()
 	} else {
 		l.backoff, l.redialAt = 0, time.Time{}

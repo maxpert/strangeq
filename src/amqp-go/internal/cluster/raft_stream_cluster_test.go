@@ -5,7 +5,6 @@ import (
 	"io"
 	"net"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -66,7 +65,7 @@ func (m loggedQueueMachine) ApplyJournaled(data []byte, wantReply bool, source i
 	return m.queueMachine.ApplyJournaled(data, wantReply, source)
 }
 
-func (m loggedQueueMachine) ApplyJournaledReply(data []byte, wantReply bool, source io.ReaderAt) ([]byte, func() ([]byte, error), error) {
+func (m loggedQueueMachine) ApplyJournaledReply(data []byte, wantReply bool, source io.ReaderAt) (reply []byte, encode func() ([]byte, error), err error) {
 	m.applied(data)
 	return m.queueMachine.ApplyJournaledReply(data, wantReply, source)
 }
@@ -100,11 +99,13 @@ func (c *queueCluster) streamNacks() (nacks, opens uint64) {
 }
 
 // Three real nodes, two groups on one lane. One follower's inbox for the
-// first group stays full for a while (the product's refusal: ErrBusy), then
-// a follower's connections are cut mid-stream under load. Nothing spins,
-// the lane's other group keeps committing, every publish is acknowledged,
-// and all three nodes end with the same applied index, the same bytes at
-// every applied log position and the same machine image for both groups.
+// first group stays full while both groups commit a fixed number of rounds
+// (the product's refusal: ErrBusy), then a follower's connections are cut
+// mid-stream under load. The refusal never costs the lane its stream, every
+// publish is acknowledged, and all three nodes end with the same applied
+// index, the same bytes at every applied log position and the same machine
+// image for both groups. That a refusal costs Raft one probe and never a
+// spin is TestRaftRefusalProbesOncePerHeartbeat's exact count.
 func TestRaftStreamsConvergeThroughRefusalsAndCuts(t *testing.T) {
 	const shards = raftDataLanes + 1
 	const stalledGroup, otherGroup = 1, 1 + raftDataLanes // both on lane 1
@@ -134,21 +135,8 @@ func TestRaftStreamsConvergeThroughRefusalsAndCuts(t *testing.T) {
 		c.start(i)
 	}
 	t.Cleanup(func() {
-		if !t.Failed() {
-			return
-		}
-		// What a failure needs explained: who led, and whether the lane's
-		// streams flapped (opens), refused (nacks) or stood still (frames).
-		for _, n := range c.nodes {
-			if n == nil {
-				continue
-			}
-			for _, group := range []uint64{stalledGroup, otherGroup} {
-				if g := n.group(group); g != nil {
-					t.Logf("node %d group %d: %+v", n.cfg.Peer.ID, group, g.Status())
-				}
-			}
-			t.Logf("node %d lane 1 out: %+v, send charge %d", n.cfg.Peer.ID, n.streamsOut[1].Snapshot(), n.sendBytes.Load())
+		if t.Failed() {
+			logLaneState(t, c, stalledGroup, otherGroup)
 		}
 	})
 	queues := queuesByGroup(shards)
@@ -161,44 +149,38 @@ func TestRaftStreamsConvergeThroughRefusalsAndCuts(t *testing.T) {
 	// leadership can still move under load, and a command forwarded through
 	// a cut connection has an uncertain outcome, which is not what this test
 	// is about.
-	at := func(group uint64, last *Node) *Node {
-		for _, n := range c.nodes {
-			if n.group(group).Status().Leader == n.cfg.Peer.ID {
-				return n
-			}
-		}
-		return last
-	}
+	at := func(group uint64, last *Node) *Node { return groupLeader(c, group, last) }
 	otherLeader := at(otherGroup, leader)
-
-	// Phase 1: a follower of the stalled group refuses its frames for 1.5 s.
-	// The group's publishes go to its leader of this moment: the follower
-	// hears nothing of the group meanwhile and could not route them.
-	// Reconcile still hands leaderships around after start: wait until it
-	// asked for none for a while, or the leaders picked here are stale and
-	// a publish is forwarded to a node this test made deaf.
-	var transferred atomic.Int64
-	observe := func(uint64, uint64) { transferred.Store(time.Now().UnixNano()) }
-	for _, n := range c.nodes {
-		n.observeTransfer.Store(&observe)
+	published := 4
+	round := func(size int) {
+		t.Helper()
+		leader, otherLeader = at(stalledGroup, leader), at(otherGroup, otherLeader)
+		stalledQueue.publish(leader, queueBodies(published, 2, size))
+		otherQueue.publish(otherLeader, queueBodies(published, 2, size))
+		published += 2
 	}
-	transferred.Store(time.Now().UnixNano())
-	require.Eventually(t, func() bool {
-		return time.Since(time.Unix(0, transferred.Load())) > 500*time.Millisecond
-	}, 30*time.Second, 20*time.Millisecond, "leadership never settled")
-	leader = c.nodes[c.leader()]
-	otherLeader = at(otherGroup, otherLeader)
+
+	// Phase 1: a follower of the stalled group refuses every frame of it.
+	// The deaf node is neither the group's leader nor the voter reconcile
+	// hands its leadership to (desiredMembers[0]), so no transfer can make
+	// it lead, and with PreVote and CheckQuorum it wins no election it
+	// cannot hear: the group commits through the other two all along.
+	leader = at(stalledGroup, leader)
+	preferred := desiredMembers(leader.view(), stalledGroup)[0]
 	var follower *Node
 	for _, n := range c.nodes {
-		if n != leader {
+		if n != leader && n.cfg.Peer.ID != preferred {
 			follower = n
 			break
 		}
 	}
-	follower.receipts.mu.Lock()
-	inbox := follower.receipts.groups[follower.group(stalledGroup)]
-	follower.receipts.mu.Unlock()
-	require.NotNil(t, inbox, "the follower never received a frame for the group")
+	var inbox *raftInbox
+	require.Eventually(t, func() bool {
+		follower.receipts.mu.Lock()
+		defer follower.receipts.mu.Unlock()
+		inbox = follower.receipts.groups[follower.group(stalledGroup)]
+		return inbox != nil
+	}, 10*time.Second, 5*time.Millisecond, "the follower never received a frame for the group")
 	stall := func(full bool) {
 		follower.receipts.mu.Lock()
 		defer follower.receipts.mu.Unlock()
@@ -208,99 +190,123 @@ func TestRaftStreamsConvergeThroughRefusalsAndCuts(t *testing.T) {
 			inbox.bytes -= raftGroupInboxBytes
 		}
 	}
-	// The stall ends by its own clock, whatever the publishes do, and the
-	// publishes are bounded by count: nothing here consumes, so every body
-	// stays in the journal, and a loop bounded only by time fills the quota
-	// to its pressure line on a fast machine. The leader then refuses every
-	// publish (ErrQuotaPressure), as it must, and the test would be reading
-	// the quota instead of the streams.
-	const stalledFor, stalledRounds = 1500 * time.Millisecond, 160
+	// The stall ends after a fixed number of rounds, not by a clock: nothing
+	// here consumes, so every body stays in the journal, and the rounds stay
+	// well under the quota's pressure line, past which the leader refuses
+	// every publish (ErrQuotaPressure) and the test would be reading the
+	// quota instead of the streams.
+	const stalledRounds = 40
 	nacksBefore, _ := c.streamNacks()
-	var nacks, opens uint64
-	lifted := make(chan struct{})
 	stall(true)
-	lift := time.AfterFunc(stalledFor, func() {
-		nacks, opens = c.streamNacks()
-		stall(false)
-		close(lifted)
-	})
-	defer lift.Stop()
-	published, during := 4, 0
+	round(64 << 10)
+	require.Eventually(t, func() bool { nacks, _ := c.streamNacks(); return nacks > nacksBefore }, 10*time.Second,
+		5*time.Millisecond, "the full inbox must refuse frames")
+	// With the refusal in force, both of the lane's groups keep committing:
+	// each round is acknowledged before the stall is lifted.
 	for range stalledRounds {
-		leader, otherLeader = at(stalledGroup, leader), at(otherGroup, otherLeader)
-		stalledQueue.publish(leader, queueBodies(published, 2, 64<<10))
-		otherQueue.publish(otherLeader, queueBodies(published, 2, 64<<10))
-		published += 2
-		select {
-		case <-lifted:
-		default:
-			during++
-			continue
-		}
-		break
+		round(64 << 10)
 	}
-	<-lifted
-	require.Positive(t, nacks-nacksBefore, "the full inbox must refuse frames")
-	require.Less(t, nacks-nacksBefore, uint64(2000), "refusals must not spin: Raft probes once per heartbeat")
+	stall(false)
+	// The follower catches up through the stream that refused it: the
+	// leader's next frames to it travel on that stream, so a refusal that
+	// had cost the stream shows as a redial here.
+	round(64 << 10)
+	requireGroupConverged(t, c, machines, stalledGroup)
+	_, opens := c.streamNacks()
 	require.LessOrEqual(t, opens, uint64(2), "a refusal must not cost the stream: a lane redialed")
-	require.GreaterOrEqual(t, during, 3, "both of the lane's groups must keep committing while one follower refuses one of them")
 
-	// Phase 2: cut node 3's connections three times under larger publishes.
-	cuts := make(chan struct{})
+	// Phase 2: cut node 3's connections three times, each cut racing a round
+	// of larger publishes in flight.
+	cut, cutsDone := make(chan struct{}), make(chan struct{})
 	go func() {
-		defer close(cuts)
-		for range 3 {
-			time.Sleep(80 * time.Millisecond)
+		defer close(cutsDone)
+		for range cut {
 			relay.cut()
 		}
 	}()
-	for range 12 {
-		leader, otherLeader = at(stalledGroup, leader), at(otherGroup, otherLeader)
-		stalledQueue.publish(leader, queueBodies(published, 2, 256<<10))
-		otherQueue.publish(otherLeader, queueBodies(published, 2, 256<<10))
-		published += 2
+	for i := range 12 {
+		if i%4 == 1 {
+			cut <- struct{}{}
+		}
+		round(256 << 10)
 	}
-	<-cuts
+	close(cut)
+	<-cutsDone
 
 	for _, group := range []uint64{stalledGroup, otherGroup} {
-		require.Eventually(t, func() bool {
-			applied := c.nodes[0].group(group).Status().Applied
-			for _, n := range c.nodes[1:] {
-				if g := n.group(group); g == nil || g.Status().Applied != applied {
-					return false
-				}
-			}
-			return applied != 0
-		}, 60*time.Second, 20*time.Millisecond, "group %d did not converge", group)
-		machines.mu.Lock()
-		// A lost or refused frame must never become a different log: every
-		// node applied the same bytes at every position, not merely the
-		// same number of entries with the same outcome.
-		wantLog := machines.log[[2]uint64{1, group}]
-		for node := uint64(2); node <= 3; node++ {
-			if other := machines.log[[2]uint64{node, group}]; len(other) > len(wantLog) {
-				wantLog = other
-			}
-		}
-		require.NotEmpty(t, wantLog, "group %d applied nothing", group)
-		for node := uint64(1); node <= 3; node++ {
-			got := machines.log[[2]uint64{node, group}]
-			require.NotEmpty(t, got, "group %d: node %d applied nothing after its snapshot", group, node)
-			skipped := len(wantLog) - len(got)
-			for at := range got {
-				require.Equal(t, wantLog[skipped+at], got[at],
-					"group %d: node %d's applied entry differs %d entries before the end of the log", group, node, len(got)-at)
-			}
-		}
-		want := captureImage(t, machines.at[[2]uint64{1, group}])
-		for node := uint64(2); node <= 3; node++ {
-			require.Equal(t, want, captureImage(t, machines.at[[2]uint64{node, group}]),
-				"group %d: node %d's machine differs from node 1's", group, node)
-		}
-		machines.mu.Unlock()
+		requireGroupConverged(t, c, machines, group)
 	}
 	for _, n := range c.nodes {
 		require.Eventually(t, func() bool { return n.sendBytes.Load() == 0 }, 10*time.Second, 5*time.Millisecond,
 			"node %d kept a send charge", n.cfg.Peer.ID)
 	}
+}
+
+// requireGroupConverged waits until all three nodes applied the same index of
+// group, then requires the same bytes at every applied log position and the
+// same machine image on each.
+func requireGroupConverged(t *testing.T, c *queueCluster, machines *streamClusterMachines, group uint64) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		applied := c.nodes[0].group(group).Status().Applied
+		for _, n := range c.nodes[1:] {
+			if g := n.group(group); g == nil || g.Status().Applied != applied {
+				return false
+			}
+		}
+		return applied != 0
+	}, 60*time.Second, 20*time.Millisecond, "group %d did not converge", group)
+	machines.mu.Lock()
+	// A lost or refused frame must never become a different log: every
+	// node applied the same bytes at every position, not merely the
+	// same number of entries with the same outcome.
+	wantLog := machines.log[[2]uint64{1, group}]
+	for node := uint64(2); node <= 3; node++ {
+		if other := machines.log[[2]uint64{node, group}]; len(other) > len(wantLog) {
+			wantLog = other
+		}
+	}
+	require.NotEmpty(t, wantLog, "group %d applied nothing", group)
+	for node := uint64(1); node <= 3; node++ {
+		got := machines.log[[2]uint64{node, group}]
+		require.NotEmpty(t, got, "group %d: node %d applied nothing after its snapshot", group, node)
+		skipped := len(wantLog) - len(got)
+		for at := range got {
+			require.Equal(t, wantLog[skipped+at], got[at],
+				"group %d: node %d's applied entry differs %d entries before the end of the log", group, node, len(got)-at)
+		}
+	}
+	want := captureImage(t, machines.at[[2]uint64{1, group}])
+	for node := uint64(2); node <= 3; node++ {
+		require.Equal(t, want, captureImage(t, machines.at[[2]uint64{node, group}]),
+			"group %d: node %d's machine differs from node 1's", group, node)
+	}
+	machines.mu.Unlock()
+}
+
+// logLaneState logs what a failure needs explained: who led groups, and
+// whether lane 1's streams flapped (opens), refused (nacks) or stood still
+// (frames).
+func logLaneState(t *testing.T, c *queueCluster, groups ...uint64) {
+	for _, n := range c.nodes {
+		if n == nil {
+			continue
+		}
+		for _, group := range groups {
+			if g := n.group(group); g != nil {
+				t.Logf("node %d group %d: %+v", n.cfg.Peer.ID, group, g.Status())
+			}
+		}
+		t.Logf("node %d lane 1 out: %+v, send charge %d", n.cfg.Peer.ID, n.streamsOut[1].Snapshot(), n.sendBytes.Load())
+	}
+}
+
+// groupLeader is the node that leads group now, else last.
+func groupLeader(c *queueCluster, group uint64, last *Node) *Node {
+	for _, n := range c.nodes {
+		if n.group(group).Status().Leader == n.cfg.Peer.ID {
+			return n
+		}
+	}
+	return last
 }
