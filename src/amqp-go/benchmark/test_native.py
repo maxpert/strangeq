@@ -181,5 +181,61 @@ class SummaryTest(unittest.TestCase):
         self.assertIn("b1 p4 sq: 0.9 cores", text)
 
 
+PT_LINE = ("id: test-1, time {t} s, sent: {r} msg/s, confirmed: {r} msg/s, nacked: 0 msg/s, received: {rr} msg/s, "
+           "min/median/75th/95th/99th/max consumer latency: 100/{p50}/300/400/{p99}/900 µs, "
+           "confirm latency: 50/60/70/80/90/100 µs")
+
+
+class StdTest(unittest.TestCase):
+    def lines(self, n, rate=1000, p99=500, recv=None):
+        return "\n".join(PT_LINE.format(t=f"{i}.001", r=rate, rr=recv or rate, p50=200, p99=p99) for i in range(1, n + 1))
+
+    def test_perftest_line_is_parsed_with_its_own_percentile_names(self):
+        row = nt.parse_perftest_seconds(self.lines(1))[0]
+        self.assertEqual((row["t"], row["sent"], row["received"]), (1.001, 1000, 1000))
+        self.assertEqual(row["consumer"]["median"], 0.2)
+        self.assertEqual(row["consumer"]["99th"], 0.5)
+        self.assertEqual(row["confirm"]["max"], 0.1)
+
+    def test_window_excludes_warmup_and_counts_exactly_window_seconds(self):
+        st = nt.window_stats(nt.parse_perftest_seconds(self.lines(80)), 15, 60)
+        self.assertEqual(st["seconds"], 60)
+        self.assertEqual((st["received"], st["p50_ms"], st["p99_ms"], st["backlog_growth"]), (1000, 0.2, 0.5, 0))
+
+    def test_rung_holds_only_at_rate_without_backlog_or_p99_drift(self):
+        ok = nt.window_stats(nt.parse_perftest_seconds(self.lines(75)), 15, 60)
+        self.assertTrue(nt.sustained(ok, 1000))
+        behind = nt.window_stats(nt.parse_perftest_seconds(self.lines(75, recv=950)), 15, 60)
+        self.assertFalse(nt.sustained(behind, 1000))
+        drift = lambda p99: self.lines(35) + "\n" + "\n".join(
+            PT_LINE.format(t=f"{i}.001", r=1000, rr=1000, p50=200, p99=p99) for i in range(36, 76))
+        self.assertFalse(nt.sustained(nt.window_stats(nt.parse_perftest_seconds(drift(20000)), 15, 60), 1000))
+        self.assertTrue(nt.sustained(nt.window_stats(nt.parse_perftest_seconds(drift(1000)), 15, 60), 1000))
+
+    def test_omq_window_rates_and_quantiles(self):
+        text = "\n".join(f"2026/12/03 20:48:{i:02d} published={100 + i}/s consumed=100/s pub_min=1ms" for i in range(10))
+        text += '\nomq_messages_published_total 999\nomq_end_to_end_latency_seconds{quantile="0.99"} 0.004\n'
+        st = nt.parse_omq(text, 2, 5)
+        self.assertEqual((st["seconds"], st["sent"], st["received"]), (5, 104, 100))
+        self.assertEqual(st["omq_messages_published_total"], 999)
+        self.assertAlmostEqual(st["p99_ms"], 4.0)
+
+    def test_perftest_flags_mirror_the_matrix_cell(self):
+        args = nt.java_perftest_args(cell("cluster-amqp-4p4c-64k"), "amqp://h", "q", 75, rate=4000)
+        joined = " ".join(args)
+        for flag in ("-x 4", "-y 4", "-s 65536", "-f persistent", "-c 1000", "-q 100", "-ad false", "-z 75",
+                     "-qa x-queue-type=quorum", "-r 1000"):
+            self.assertIn(flag, joined)
+        self.assertNotIn("-qa", " ".join(nt.java_perftest_args(cell("single-amqp-1p1c-1k"), "amqp://h", "q", 75)))
+
+    def test_std_configs_use_each_brokers_defaults(self):
+        cfg = json.loads(nt.sq_native_config("single", 1, Path("/d"), Path("/w"), False, std=True))
+        self.assertNotIn("resourcealarms", cfg)
+        text = nt.rmq_native_config("cluster", 1, Path("/w"), True, std=True)
+        for key in nt.STD_RMQ_DROP:
+            self.assertNotIn(key, text)
+        self.assertIn("mqtt.durable_queue_type = quorum", text)
+
+
 if __name__ == "__main__":
     unittest.main()

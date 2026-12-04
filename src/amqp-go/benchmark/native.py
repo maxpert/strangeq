@@ -24,6 +24,8 @@ benchmark/README.md ("Native macOS runner").
 import argparse
 import atexit
 import base64
+import ctypes
+import dataclasses
 import json
 import math
 import os
@@ -36,6 +38,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from urllib.request import Request, urlopen
 
 import matrix as mx
@@ -67,11 +70,12 @@ def node_ports(kind):
 
 # ---------------------------------------------------------------- broker configs
 
-def sq_native_config(topology, node, data, work, mqtt, stage_sample=None):
+def sq_native_config(topology, node, data, work, mqtt, stage_sample=None, std=False):
     """matrix.sq_config with the container's paths and shared-namespace ports replaced by this
     node's own, and the memory alarm in RabbitMQ's absolute form: natively there is no 2 GiB cgroup
-    for the relative watermark to scale, so both brokers get the same 1228 MiB. stage_sample sets
-    the per-message stage trace rate (one in N, 0 off); None keeps the broker's default."""
+    for the relative watermark to scale, so both brokers get the same 1228 MiB. std: each broker's
+    own default alarm (both 0.6 of host memory) instead. stage_sample sets the per-message stage
+    trace rate (one in N, 0 off); None keeps the broker's default."""
     if topology == "single":
         cluster, durability = {"local": True, "shards": 32}, "process"
     else:
@@ -86,8 +90,11 @@ def sq_native_config(topology, node, data, work, mqtt, stage_sample=None):
     cfg["telemetry"]["address"] = "127.0.0.1"
     if stage_sample is not None:
         cfg["telemetry"]["stagesample"] = stage_sample
-    del cfg["resourcealarms"]["memoryhighwatermark"]
-    cfg["resourcealarms"]["memoryhighwatermarkabsolute"] = mx.RMQ_WATERMARK
+    if std:
+        del cfg["resourcealarms"]
+    else:
+        del cfg["resourcealarms"]["memoryhighwatermark"]
+        cfg["resourcealarms"]["memoryhighwatermarkabsolute"] = mx.RMQ_WATERMARK
     if mqtt:
         cfg["security"]["authenticationfilepath"] = str(work / "auth.json")
         cfg["mqtt"].update(address=f"127.0.0.1:{port('sq', 'mqtt', node)}", wsaddress=f"127.0.0.1:{port('sq', 'ws', node)}")
@@ -95,7 +102,12 @@ def sq_native_config(topology, node, data, work, mqtt, stage_sample=None):
     return json.dumps(cfg, indent=2)
 
 
-def rmq_native_config(topology, node, work, mqtt):
+# std: RabbitMQ's defaults apart from what the cell needs (listener, cluster peers, the MQTT plugin's
+# bench user and quorum session queues on the cluster): no absolute watermark, no Prometheus, no Web-MQTT
+STD_RMQ_DROP = ("vm_memory_high_watermark.absolute", "prometheus.tcp.port", "web_mqtt.tcp.port", "web_mqtt.ws_path")
+
+
+def rmq_native_config(topology, node, work, mqtt, std=False):
     """matrix.rmq_config with this node's ports and the definitions file's native path."""
     nodes = mx.rmq_nodes() if topology == "cluster" else ()
     text = mx.rmq_config(port("rmq", "amqp", node), mqtt=mqtt, cluster_nodes=nodes, node=node)
@@ -106,6 +118,8 @@ def rmq_native_config(topology, node, work, mqtt):
     out = []
     for line in text.splitlines():
         key = line.split(" = ")[0]
+        if std and key in STD_RMQ_DROP:
+            continue
         out.append(f"{key} = {swaps[key]}" if key in swaps else line)
     return "\n".join(out) + "\n"
 
@@ -115,6 +129,8 @@ def rmq_env(node, base, conf, plugins, topology):
     env = dict(os.environ, RABBITMQ_NODENAME=name, RABBITMQ_NODE_PORT=str(port("rmq", "amqp", node)),
                RABBITMQ_DIST_PORT=str(port("rmq", "dist", node)), RABBITMQ_MNESIA_BASE=str(base / "mnesia"),
                RABBITMQ_LOG_BASE=str(base / "log"), RABBITMQ_CONFIG_FILE=str(conf),
+               # Homebrew's rabbitmq-env.conf sets LOG_BASE to /opt/homebrew/var/log/rabbitmq over ours
+               RABBITMQ_LOGS=str(base / "log" / f"{name.split('@')[0]}.log"),
                RABBITMQ_ENABLED_PLUGINS_FILE=str(plugins), RABBITMQ_PID_FILE=str(base / "pid"),
                ERL_EPMD_PORT=str(EPMD_PORT), ERL_EPMD_ADDRESS="127.0.0.1")
     return name, env
@@ -160,14 +176,40 @@ def ps(pids):
     return parse_ps(mx.sh("ps", "-o", "pid=,rss=,time=", "-p", ",".join(map(str, pids))).stdout)
 
 
+class _RusageV2(ctypes.Structure):
+    """struct rusage_info_v2 (sys/resource.h): the counters up to the disk I/O bytes."""
+    _fields_ = [("uuid", ctypes.c_uint8 * 16)] + [(n, ctypes.c_uint64) for n in (
+        "user_time", "system_time", "pkg_idle_wkups", "interrupt_wkups", "pageins", "wired_size", "resident_size",
+        "phys_footprint", "proc_start_abstime", "proc_exit_abstime", "child_user_time", "child_system_time",
+        "child_pkg_idle_wkups", "child_interrupt_wkups", "child_pageins", "child_elapsed_abstime",
+        "diskio_bytesread", "diskio_byteswritten")]
+
+
+_LIBPROC = ctypes.CDLL("/usr/lib/libproc.dylib") if sys.platform == "darwin" else None
+
+
+def diskio(pids):
+    """{pid: (bytes read, bytes written)} the kernel charged to each process's disk I/O (proc_pid_rusage),
+    so a broker's own writes are told apart from whatever else the disk moved."""
+    out = {}
+    for pid in pids if _LIBPROC else ():
+        r = _RusageV2()
+        if _LIBPROC.proc_pid_rusage(pid, 2, ctypes.byref(r)) == 0:
+            out[pid] = (r.diskio_bytesread, r.diskio_byteswritten)
+    return out
+
+
 def parse_iostat_total(text):
     """MiB every disk has moved since boot (`iostat -Id`, read and written)."""
     rows = [line.split() for line in text.splitlines()[2:3]]
     return sum(float(x) for x in rows[0][2::3]) if rows and rows[0] else None
 
 
+DISK = os.environ.get("NATIVE_DISK", "disk0")  # the Mac's SSD; a RAM disk is another diskN and is not counted
+
+
 def disk_total_mib():
-    return parse_iostat_total(mx.sh("iostat", "-Id").stdout)
+    return parse_iostat_total(mx.sh("iostat", "-Id", DISK).stdout)
 
 
 def parse_top(text):
@@ -270,7 +312,8 @@ class Native:
             data = self.root / f"n{i}"
             data.mkdir(parents=True)
             conf = self.root / f"n{i}.yaml"
-            conf.write_text(sq_native_config(self.topology, i, data, w, mqtt, self.r.stage_sample))
+            conf.write_text(sq_native_config(self.topology, i, data, w, mqtt, getattr(self.r, "stage_sample", None),
+                                             getattr(self.r, "std", False)))
             confs.append(conf)
             if self.topology == "cluster":
                 mx.sh(w / "amqp-server", "--config", conf, "--initialize-cluster", check=True, timeout=120)
@@ -296,8 +339,9 @@ class Native:
             base = self.root / f"n{i}"
             base.mkdir(parents=True)
             conf, plugins = base / "rabbitmq.conf", base / "enabled_plugins"
-            conf.write_text(rmq_native_config(self.topology, i, w, mqtt))
-            plugins.write_text(mx.rmq_plugins(self.features))
+            conf.write_text(rmq_native_config(self.topology, i, w, mqtt, self.r.std))
+            plugins.write_text("[rabbitmq_mqtt].\n" if self.r.std and mqtt else "[].\n" if self.r.std
+                               else mx.rmq_plugins(self.features))
             name, env = rmq_env(i, base, conf, plugins, self.topology)
             self.rmq.append((name, env, base / "pid"))
             self._spawn([RMQ_SBIN / "rabbitmq-server"], env, self.root / f"n{i}.log")
@@ -345,6 +389,13 @@ class Native:
             except ProcessLookupError:
                 pass
         self.procs, self.pids, self.rmq = [], [], []
+        if self.r.std:  # keep each node's log tail beside the client output
+            for i in self.nodes:
+                log = self.root / f"n{i}.log"
+                if log.exists():
+                    with open(log, "rb") as f:
+                        f.seek(max(0, log.stat().st_size - 200_000))
+                        (self.r.raw / f"{self.id}-n{i}.log").write_bytes(f.read())
         shutil.rmtree(self.root, ignore_errors=True)
 
     # -- observation
@@ -413,7 +464,7 @@ class Runner:
         self.out = Path(out).resolve()
         self.work, self.raw, self.data = self.out / ".work", self.out / "raw", self.out / ".data"
         self.tree = Path(__file__).resolve().parent.parent
-        self.instances, self.epmd = [], None
+        self.instances, self.epmd, self.std, self.ramdisk = [], None, False, None
         self.t0, self.deadline_s = time.monotonic(), deadline_s
         self.ncpu = os.cpu_count()
 
@@ -484,6 +535,8 @@ class Runner:
             self.epmd.wait()
             self.epmd = None
         shutil.rmtree(self.data, ignore_errors=True)
+        if self.ramdisk is not None:
+            self.ramdisk.eject()
 
     def time_left(self):
         return math.inf if self.deadline_s is None else self.deadline_s - (time.monotonic() - self.t0)
@@ -609,6 +662,378 @@ class Runner:
         return ok
 
 
+# ---------------------------------------------------------------- std: the brokers' own benchmark clients
+
+# RabbitMQ's way (rabbitmq-perf-test, omq): long runs, each client's own per-second report. A segment is
+# one fresh broker (one node or three), one client run of warm-up + window seconds, then the broker is
+# stopped and its data removed, so no segment inherits another's files.
+STD_WARMUP_S, STD_WINDOW_S, STD_COOL_CAP_S, STD_MIN_FREE_GIB = 15, 60, 60, 125
+STD_CONFIRM, STD_QOS, STD_MQTT_WINDOW = 1000, 100, 32  # matrix.AMQP_BASE / MQTT_BASE
+STD_TOPIC = "strangeq-bench/std"
+STD_RAMDISK_FULL = 0.9  # a RAM disk this full stops the segment: "backlog overflow", the consumer fell behind
+STD_IDLE_S = 5  # SSD background rate, measured with nothing of ours running, before each segment  # under the bench user's topic ACL
+JAVA = Path(os.environ.get("NATIVE_JAVA", Path.home() / ".sdkman/candidates/java/current/bin/java"))
+
+
+def java_perftest_args(cell, url, queue, seconds, rate=0):
+    """rabbitmq-perf-test flags with matrix.AMQP_BASE's semantics: persistent messages (and so a durable
+    queue), confirms with 1000 outstanding, manual ack of every message, prefetch 100, one queue,
+    quorum on the cluster. rate is the aggregate offered rate; -r is per producer."""
+    args = ["-h", url, "-x", str(cell.producers), "-y", str(cell.clients), "-s", str(cell.size),
+            "-f", "persistent", "-c", str(STD_CONFIRM), "-q", str(STD_QOS), "-u", queue, "-ad", "false",
+            "-z", str(seconds), "-i", "1"]
+    if cell.topology == "cluster":
+        args += ["-qa", "x-queue-type=quorum"]
+    if rate:
+        args += ["-r", str(round(rate / cell.producers))]
+    return args
+
+
+def omq_args(cell, port, seconds, rate=0):
+    """omq mqtt-mqtt with mqtt-window-bench's semantics where MQTT 3.1.1 has them: QoS 1 both ways, 32
+    PUBLISHes in flight per publisher, a subscriber session that outlives a disconnect (clean session off,
+    so a quorum queue on the RabbitMQ cluster). 3.1.1, not 5: StrangeQ at bd26514 closes a v5 CONNECT that
+    carries Request Problem Information (0x17), which omq's client always sends (mqtt/codec.go readProperties)."""
+    uri = f"mqtt://{mx.BENCH_USER}:{mx.BENCH_PASS}@127.0.0.1:{port}"
+    args = ["mqtt-mqtt", "--uri", uri, "-x", str(cell.clients), "-y", str(cell.subscribers), "-s", str(cell.size),
+            "-c", str(STD_MQTT_WINDOW), "--mqtt-publisher-version", "4", "--mqtt-consumer-version", "4",
+            "--mqtt-publisher-qos", "1", "--mqtt-consumer-qos", "1", "--mqtt-consumer-clean-session=false",
+            "-t", f"/topic/{STD_TOPIC}", "-T", f"/topic/{STD_TOPIC}", "-z", f"{seconds}s", "--print-all-metrics"]
+    if rate:
+        args += ["-r", str(rate / cell.clients)]
+    return args
+
+
+_PT_TIME = re.compile(r"time:? ([\d.]+) ?s")
+_PT_RATE = {k: re.compile(rf"\b{k}: (\d+) msg/s") for k in ("sent", "confirmed", "nacked", "received")}
+_PT_LAT_NAMES = re.compile(r"([\w/]+) consumer latency")
+_PT_LAT = re.compile(r"(consumer|confirm) latency:? ([\d/]+) (µs|ms)")
+
+
+def parse_perftest_seconds(text):
+    """rabbitmq-perf-test's per-interval lines: [{t, sent, confirmed, nacked, received, consumer: {min, median,
+    75th, 95th, 99th, max: ms}, confirm: {...}}]; the percentile names are the line's own header."""
+    out = []
+    for line in text.splitlines():
+        m = _PT_TIME.search(line)
+        if not m or "sent:" not in line:
+            continue
+        row = {"t": float(m.group(1))}
+        for k, rx in _PT_RATE.items():
+            r = rx.search(line)
+            row[k] = int(r.group(1)) if r else None
+        names = _PT_LAT_NAMES.search(line)
+        for lm in _PT_LAT.finditer(line):
+            scale = 1000.0 if lm.group(3) == "µs" else 1.0
+            vals = [int(v) / scale for v in lm.group(2).split("/")]
+            row[lm.group(1)] = dict(zip(names.group(1).split("/"), vals)) if names else {}
+        out.append(row)
+    return out
+
+
+def median(vals):
+    vals = sorted(v for v in vals if v is not None)
+    if not vals:
+        return None
+    n = len(vals)
+    return vals[n // 2] if n % 2 else (vals[n // 2 - 1] + vals[n // 2]) / 2
+
+
+def window_stats(seconds, warmup, window):
+    """Rates and latency over the measured seconds (warm-up < t <= warm-up + window): mean msg/s from the
+    client's own per-second report, latency as the median over seconds of the per-second percentile (and
+    the worst second's p99); lat_drift: median p99 of the window's last third over its first third."""
+    w = [r for r in seconds if warmup < round(r["t"]) <= warmup + window]
+    if not w:
+        return {"seconds": 0}
+    mean = lambda k: sum(r[k] or 0 for r in w) / len(w)
+    out = {"seconds": len(w), "sent": mean("sent"), "confirmed": mean("confirmed"), "received": mean("received"),
+           "nacked": sum(r["nacked"] or 0 for r in w)}
+    lat = [r for r in w if r.get("consumer") and r.get("received")]
+    if lat:
+        out["p50_ms"] = median(r["consumer"]["median"] for r in lat)
+        out["p95_ms"] = median(r["consumer"]["95th"] for r in lat)
+        out["p99_ms"] = median(r["consumer"]["99th"] for r in lat)
+        out["p99_max_ms"] = max(r["consumer"]["99th"] for r in lat)
+        third = max(1, len(lat) // 3)
+        first = median(r["consumer"]["99th"] for r in lat[:third])
+        last = median(r["consumer"]["99th"] for r in lat[-third:])
+        out["p99_first_ms"], out["p99_last_ms"] = first, last
+        out["lat_drift"] = last / first if first else None
+    conf = [r for r in w if r.get("confirm") and r.get("confirmed")]
+    if conf:
+        out["confirm_p50_ms"] = median(r["confirm"]["median"] for r in conf)
+        out["confirm_p99_ms"] = median(r["confirm"]["99th"] for r in conf)
+    # backlog the window added: messages confirmed but not received
+    out["backlog_growth"] = sum((r["confirmed"] or 0) - (r["received"] or 0) for r in w)
+    return out
+
+
+_OMQ_TOTAL = re.compile(r"^(omq_messages_published_total|omq_messages_consumed_total)\S* (\d+)", re.M)
+_OMQ_LAT = re.compile(r'^omq_end_to_end_latency_seconds\{[^}]*quantile="([\d.]+)"[^}]*\} ([\d.e+-]+)', re.M)
+
+
+_OMQ_SECOND = re.compile(r"published=(\d+)/s consumed=(\d+)/s")
+
+
+def parse_omq(text, warmup, window):
+    """omq: its per-second published/consumed lines (one a second from the publisher's start) averaged over
+    the measured seconds, and from --print-all-metrics the run's totals and end-to-end latency quantiles
+    (ms; omq keeps them over the whole run, warm-up included)."""
+    secs = [(int(p), int(c)) for p, c in _OMQ_SECOND.findall(text)]
+    w = secs[warmup:warmup + window]
+    out = {"seconds": len(w)}
+    if w:
+        out["sent"] = sum(p for p, _ in w) / len(w)
+        out["received"] = sum(c for _, c in w) / len(w)
+        out["backlog_growth"] = sum(p - c for p, c in w)
+    for name, v in _OMQ_TOTAL.findall(text):
+        out[name] = out.get(name, 0) + int(v)
+    for q, v in _OMQ_LAT.findall(text):
+        out[f"q{q}_ms"] = float(v) * 1000
+    out["p50_ms"], out["p99_ms"] = out.get("q0.5_ms"), out.get("q0.99_ms")
+    return out
+
+
+def sustained(stats, rate, share=0.98, drift=1.5, slack_ms=2.0):
+    """A fixed-rate rung holds when both sent and received average at least share of the offered rate,
+    the backlog the window added is under one second of that rate, and p99 did not drift up: the median
+    per-second p99 of the window's last third is within drift x, or slack_ms, of its first third's (a
+    sub-millisecond p99 doubling is not instability)."""
+    first, last = stats.get("p99_first_ms"), stats.get("p99_last_ms")
+    stable = first is None or last is None or last <= max(drift * first, first + slack_ms)
+    return bool(stats.get("seconds") and stats.get("sent", 0) >= share * rate and stats.get("received", 0) >= share * rate
+                and stats["backlog_growth"] < rate and stable)
+
+
+def free_gib(path):
+    return shutil.disk_usage(path).free / 2 ** 30
+
+
+class Watch:
+    """The limits a running client is held to: free space on each (path, floor GiB, what a breach means) and
+    the SSD bytes the segment may move (max_dev_gib). Records the lowest free space seen per path."""
+
+    def __init__(self, floors, max_dev_gib=None):
+        self.floors, self.max_dev_gib = floors, max_dev_gib
+        self.low = {str(p): free_gib(p) for p, _, _ in floors}
+        self.dev0 = disk_total_mib() if max_dev_gib else None
+        self.dev_gib = 0.0
+
+    def breach(self):
+        for path, floor, meaning in self.floors:
+            free = free_gib(path)
+            self.low[str(path)] = min(self.low[str(path)], free)
+            if free < floor:
+                return f"{meaning}: free space on {path} {free:.2f} GiB under {floor:.2f} GiB"
+        if self.max_dev_gib:
+            self.dev_gib = ((disk_total_mib() or self.dev0) - self.dev0) / 1024
+            if self.dev_gib > self.max_dev_gib:
+                return f"{DISK} moved {self.dev_gib:.2f} GiB, over {self.max_dev_gib} GiB"
+        return None
+
+
+def run_watched(argv, env, hard_timeout, watch):
+    """Runs one client; kills it past hard_timeout or on the first watch.breach().
+    Returns (exit, stdout, stderr, killed, wall s, client cpu s)."""
+    t0 = time.monotonic()
+    p = subprocess.Popen([str(a) for a in argv], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+                         start_new_session=True)
+    out, err = [], []
+    readers = [threading.Thread(target=lambda: out.extend(p.stdout), daemon=True),
+               threading.Thread(target=lambda: err.extend(p.stderr), daemon=True)]
+    for t in readers:
+        t.start()
+    killed, status, ru = None, None, None
+    while status is None:
+        pid, st, r = os.wait4(p.pid, os.WNOHANG)
+        if pid:
+            status, ru = st, r
+            break
+        time.sleep(0.5)
+        killed = watch.breach() or (f"outlived {hard_timeout}s" if time.monotonic() - t0 > hard_timeout else None)
+        if killed:
+            os.killpg(p.pid, signal.SIGKILL)
+            _, status, ru = os.wait4(p.pid, 0)
+    p.returncode = os.waitstatus_to_exitcode(status)
+    for t in readers:
+        t.join(5)
+    cpu = ru.ru_utime + ru.ru_stime if ru else None
+    return p.returncode, "".join(out), "".join(err), killed, time.monotonic() - t0, cpu
+
+
+class RamDisk:
+    """One segment's broker data in RAM: an APFS volume (F_PUNCHHOLE works, as on the SSD) on an hdiutil
+    ram:// device, Spotlight told to keep out, ejected when the segment ends."""
+
+    def __init__(self, gib, name):
+        self.gib, self.name, self.dev = gib, name, None
+        self.mount = Path("/Volumes") / name
+
+    def __enter__(self):
+        if self.mount.exists():
+            raise RuntimeError(f"{self.mount} already exists")
+        r = mx.sh("hdiutil", "attach", "-nomount", f"ram://{int(self.gib * 2 ** 21)}", check=True, timeout=60)
+        self.dev = r.stdout.split()[0]
+        try:
+            mx.sh("diskutil", "erasevolume", "APFS", self.name, self.dev, check=True, timeout=120)
+            (self.mount / ".metadata_never_index").touch()
+        except BaseException:
+            self.eject()
+            raise
+        return self
+
+    def eject(self):
+        if self.dev:
+            if mx.sh("diskutil", "eject", self.dev, timeout=120).returncode:
+                mx.sh("hdiutil", "detach", "-force", self.dev, timeout=120)
+            self.dev = None
+
+    def __exit__(self, *exc):
+        self.eject()
+
+
+def client_versions(perftest_jar, omq):
+    v = {"java": mx.sh(JAVA, "-version").stderr.strip().splitlines()[0] if JAVA.exists() else None}
+    if perftest_jar:
+        v["perftest"] = mx.sh(JAVA, "-jar", perftest_jar, "--version").stdout.strip().splitlines()[0]
+        v["perftest_sha256"] = mx.sha256(perftest_jar)
+    if omq:
+        v["omq"] = mx.sh(omq, "version").stdout.strip()
+        v["omq_sha256"] = mx.sha256(omq)
+    return v
+
+
+def rmq_versions(inst):
+    name, env, _ = inst.rmq[0]
+    r = mx.sh(RMQ_SBIN / "rabbitmqctl", "-n", name, "status", "--formatter", "json", env=env, timeout=60)
+    try:
+        st = json.loads(r.stdout)
+        return {"rabbitmq": st.get("rabbitmq_version"), "erlang": st.get("erlang_version")}
+    except ValueError:
+        return {"error": r.stdout[-300:] + r.stderr[-300:]}
+
+
+def std_command(runner, cell, inst, client, queue, seconds, rate):
+    """(argv, env) of one segment's client."""
+    env = dict(os.environ, MQTT_BENCH_USERNAME=mx.BENCH_USER, MQTT_BENCH_PASSWORD=mx.BENCH_PASS)
+    url = f"amqp://guest:guest@127.0.0.1:{inst.ports['amqp']}/"
+    if client == "perftest-java":
+        # no trailing slash: the Java client reads "/" as the empty vhost, the default vhost is "/"
+        return [JAVA, "-jar", runner.perftest_jar, *java_perftest_args(cell, url.rstrip("/"), queue, seconds, rate)], env
+    if client == "omq":
+        return [runner.omq, *omq_args(cell, inst.ports["mqtt"], seconds, rate)], env
+    # our own Go clients, with the matrix's flags and the std windows
+    if cell.proto == "amqp":
+        c = dataclasses.replace(cell, rate=rate) if rate else cell
+        return [runner.work / "perftest", *mx.perftest_args(c, url, queue, warmup=runner.warmup_s,
+                                                          window=runner.window_s)], env
+    return [runner.work / "mqtt-window-bench", *mx.mqtt_args(cell, inst.kind, inst.ports, warmup=runner.warmup_s,
+                                                             window=runner.window_s)], env
+
+
+def std_segment(runner, cell, kind, client, pos, rate=0, label=""):
+    """One fresh broker, one client run, broker stopped and its data removed (and its RAM disk ejected),
+    then the cool-down."""
+    free0 = free_gib(runner.out)
+    if free0 < runner.min_free_gib:
+        raise RuntimeError(f"free space {free0:.1f} GiB is under {runner.min_free_gib} GiB: stop")
+    if not runner.ramdisk_gib:
+        return _std_segment(runner, cell, kind, client, pos, rate, label, free0,
+                            [(runner.out, runner.min_free_gib, "SSD floor")])
+    with RamDisk(runner.ramdisk_gib, f"sqstd-{os.getpid()}-{pos}") as rd:
+        runner.ramdisk, ssd_data, runner.data = rd, runner.data, rd.mount / "data"
+        try:
+            return _std_segment(runner, cell, kind, client, pos, rate, label, free0,
+                                [(runner.out, runner.min_free_gib, "SSD floor"),
+                                 (rd.mount, runner.ramdisk_gib * (1 - STD_RAMDISK_FULL), "backlog overflow")])
+        finally:
+            runner.ramdisk, runner.data = None, ssd_data
+
+
+def stray_writes(pids, root):
+    """Regular files the brokers hold open for writing outside root (their data and logs live under it)."""
+    out = set()
+    for pid in pids:
+        for line in mx.sh("lsof", "-n", "-P", "-p", str(pid), timeout=60).stdout.splitlines()[1:]:
+            f = line.split(None, 8)
+            if len(f) == 9 and f[4] == "REG" and f[3][-1:] in ("w", "u") and not f[8].startswith(str(root)):
+                out.add(f[8])
+    return sorted(out)
+
+
+def _std_segment(runner, cell, kind, client, pos, rate, label, free0, floors):
+    tag = f"{cell.name}-{client}-{label or 'max'}-p{pos}-{kind}"
+    idle0 = disk_total_mib()
+    time.sleep(STD_IDLE_S)
+    idle_mib_s = ((disk_total_mib() or idle0) - idle0) / STD_IDLE_S if idle0 is not None else None
+    runner.data.mkdir(parents=True, exist_ok=True)
+    queue = mx.segment_queue(cell, f"std-{pos}")
+    seconds = runner.warmup_s + runner.window_s
+    inst = runner.start(kind, cell)
+    row = {"row": "std", "cell": cell.name, "client": client, "label": label or "max", "rate": rate, "pos": pos,
+           "broker": kind, "instance": inst.id, "queue": queue, "warmup_s": runner.warmup_s,
+           "window_s": runner.window_s, "free_gib_start": round(free0, 1), "ramdisk_gib": runner.ramdisk_gib,
+           "t_start": time.time()}
+    try:
+        if kind == "rmq":
+            row["versions"] = rmq_versions(inst)
+        argv, env = std_command(runner, cell, inst, client, queue, seconds, rate)
+        row["argv"] = [str(a) for a in argv]
+        ps0, io0, disk0, sampler = ps(inst.pids), diskio(inst.pids), disk_total_mib(), Sampler(inst.pids)
+        watch = Watch(floors, runner.max_dev_gib)
+        try:
+            code, out, err, killed, wall, client_cpu = run_watched(argv, env, seconds + 90, watch)
+        finally:
+            host, peak = sampler.stop(runner.ncpu, inst.pids)
+        ps1, io1, disk1 = ps(inst.pids), diskio(inst.pids), disk_total_mib()
+        row["data_mib_end"] = inst.data_mib()
+        row["stray_writes"] = stray_writes(inst.pids, runner.data.resolve())
+        if kind == "sq":
+            row["groups_led_per_node"] = inst.scrape().get("groups_led_per_node")
+        else:  # what the client declared: durability, type, leader
+            name, renv, _ = inst.rmq[0]
+            row["queues"] = mx.sh(RMQ_SBIN / "rabbitmqctl", "-n", name, "list_queues", "-q", "name", "durable",
+                                  "auto_delete", "type", "leader", "messages", env=renv, timeout=60).stdout.strip()
+    finally:
+        runner.stop(inst)  # removes the instance's data directory
+    (runner.raw / f"{tag}.txt").write_text(f"$ {' '.join(row['argv'])}\n{out}\n--- stderr ---\n{err}")
+    if client == "perftest-java":
+        stats = window_stats(parse_perftest_seconds(out), runner.warmup_s, runner.window_s)
+    elif client == "omq":
+        stats = parse_omq(out + err, runner.warmup_s, runner.window_s)
+    else:
+        try:
+            js = mx.parse_bench_json(out)
+            stats = mx.segment_metrics(cell, js)
+            stats["window"] = js.get("window")
+        except (ValueError, KeyError, TypeError, ZeroDivisionError) as e:
+            stats = {"error": str(e)}
+    nodes = [{"pid": pid, "cpu_s": round(ps1[pid][1] - ps0[pid][1], 2),
+              "cores": round((ps1[pid][1] - ps0[pid][1]) / wall, 2), "rss_mib": round(ps1[pid][0], 1),
+              "peak_rss_mib": round(max(peak.get(pid, 0), ps1[pid][0]), 1),
+              "read_mib": round((io1[pid][0] - io0[pid][0]) / mx.MIB, 1) if pid in io0 and pid in io1 else None,
+              "write_mib": round((io1[pid][1] - io0[pid][1]) / mx.MIB, 1) if pid in io0 and pid in io1 else None}
+             for pid in ps0 if pid in ps1]
+    dev_mib = None if disk0 is None or disk1 is None else round(disk1 - disk0, 1)
+    row["idle_mib_s"] = None if idle_mib_s is None else round(idle_mib_s, 1)
+    # what the SSD moved beyond its own idle rate: ~0 when every broker byte goes to the RAM disk
+    row["dev_excess_mib"] = None if dev_mib is None or idle_mib_s is None else round(dev_mib - idle_mib_s * wall, 1)
+    cool = cooldown_s((dev_mib or 0) * mx.MIB, runner.cool_s_per_gib, runner.cool_cap_s)
+    row.update(exit=code, killed=killed, wall_s=round(wall, 2), stats=stats, nodes=nodes,
+               client_cores=round(client_cpu / wall, 2) if client_cpu else None, host_cpu=host, dev_mib=dev_mib,
+               free_gib_min={p: round(v, 2) for p, v in watch.low.items()}, cooldown_s=round(cool, 1), t_end=time.time(),
+               sustained=sustained(stats, rate) if rate and client != "go" else None)
+    runner.emit(row)
+    brief = {k: round(v, 2) for k, v in stats.items() if isinstance(v, (int, float))}
+    print(f"  {tag}: exit={code}{' KILLED ' + killed if killed else ''} {brief} cores={[n['cores'] for n in nodes]}"
+          f" write_mib={[n['write_mib'] for n in nodes]} read_mib={[n['read_mib'] for n in nodes]}"
+          f" dev={dev_mib}MiB excess={row['dev_excess_mib']}MiB stray={row['stray_writes']} data_mib_end={row['data_mib_end']} free_min={row['free_gib_min']} cool={cool:.0f}s",
+          flush=True)
+    time.sleep(cool)
+    return row
+
+
 # ---------------------------------------------------------------- summary
 
 def mean_sd(vals):
@@ -661,10 +1086,48 @@ def summarize(out):
     return text
 
 
+def std_summarize(out):
+    """Markdown over the std rows: per cell, client and label (max or a ladder rate) every segment's received
+    msg/s, the mean, sent, SQ/RMQ, latency, cores and peak RSS per node, and what stopped a segment."""
+    rows = [r for r in mx.load_rows(Path(out) / "results.jsonl") if r.get("row") == "std"]
+    lines = ["| cell | client | run | broker | n | recv msg/s per seg | recv mean | sent mean | p50 / p99 ms | "
+             "cores per node | peak RSS MiB per node | stopped | disk0 excess MiB |", "|" + "---|" * 13]
+    ratios = []
+    for key in dict.fromkeys((r["cell"], r["client"], r["label"]) for r in rows):
+        means = {}
+        for kind in ("sq", "rmq"):
+            mine = [r for r in rows if (r["cell"], r["client"], r["label"]) == key and r["broker"] == kind]
+            if not mine:
+                continue
+            rate = lambda r: (r["stats"].get("received") if r["client"] != "go" else r["stats"].get("e2e_rate"))
+            good = [r for r in mine if r["exit"] == 0 and not r["killed"] and rate(r)]
+            m = mean_sd([rate(r) for r in good])[0]
+            means[kind] = m
+            avg = lambda f: mean_sd([f(r) for r in good if f(r) is not None])[0] if good else None
+            nn = max((len(r["nodes"]) for r in good), default=0)
+            per_node = lambda k: " / ".join(mx.fmt(avg(lambda r, i=i: r["nodes"][i][k])) for i in range(nn))
+            sent = avg(lambda r: r["stats"].get("sent") if r["client"] != "go" else r["stats"].get("publish_rate"))
+            stopped = "; ".join(sorted({r["killed"].split(":")[0] for r in mine if r["killed"]} |
+                                       {f"exit {r['exit']}" for r in mine if r["exit"] and not r["killed"]}))
+            held = [r["sustained"] for r in mine if r.get("sustained") is not None]
+            lines.append(f"| {key[0]} | {key[1]} | {key[2]} | {kind} | {len(good)} | "
+                         f"{' '.join(mx.fmt(rate(r)) if r in good else 'STOP' for r in mine)} | {mx.fmt(m)} | "
+                         f"{mx.fmt(sent)} | {mx.fmt(avg(lambda r: r['stats'].get('p50_ms')))} / "
+                         f"{mx.fmt(avg(lambda r: r['stats'].get('p99_ms')))} | {per_node('cores')} | "
+                         f"{per_node('peak_rss_mib')} | {stopped}{' held=' + str(held) if held else ''} | "
+                         f"{' '.join(mx.fmt(r.get('dev_excess_mib')) for r in mine)} |")
+        if means.get("sq") and means.get("rmq"):
+            ratios.append(f"| {' '.join(key)} | {means['sq']:.0f} | {means['rmq']:.0f} | {means['sq'] / means['rmq']:.2f} |")
+    stray = sorted({p for r in rows for p in r.get("stray_writes") or []})
+    excess = sum(r.get("dev_excess_mib") or 0 for r in rows) / 1024
+    return ("\n".join(lines) + "\n\n| run | SQ recv | RMQ recv | SQ/RMQ |\n|---|---|---|---|\n" + "\n".join(ratios) +
+            f"\n\ndisk0 excess over idle, all segments: {excess:.2f} GiB. Stray writable files: {stray or 'none'}.\n")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name in ("build", "block", "summarize", "cleanup"):
+    for name in ("build", "block", "std", "summarize", "cleanup"):
         s = sub.add_parser(name)
         s.add_argument("--out", required=True)
         if name == "block":
@@ -684,9 +1147,32 @@ def main(argv=None):
             s.add_argument("--stage-sample", type=int, default=None,
                            help="StrangeQ traces one message in N through its stages (0 off; default: the broker's); "
                                 "each SQ segment records every node's /debug/stages over the measured window")
+        if name == "std":
+            s.add_argument("--cell", required=True, help="exact cell name (matrix.py list)")
+            s.add_argument("--client", choices=("perftest-java", "omq", "go"), default="perftest-java",
+                           help="go: this tree's cmd/perftest or cmd/mqtt-window-bench with the matrix flags")
+            s.add_argument("--order", default="sq,rmq,rmq,sq", help="brokers, one fresh segment each; kind@R offers R msg/s to that segment (a ladder rung)")
+            s.add_argument("--rate", type=int, default=0, help="aggregate offered msg/s (0: max rate)")
+            s.add_argument("--label", default="", help="row label (default max, or rR at a rate)")
+            s.add_argument("--warmup-s", type=int, default=STD_WARMUP_S)
+            s.add_argument("--window-s", type=int, default=STD_WINDOW_S)
+            s.add_argument("--cooldown-cap-s", type=float, default=STD_COOL_CAP_S)
+            s.add_argument("--min-free-gib", type=float, default=STD_MIN_FREE_GIB,
+                           help="refuse a segment, and kill a running client, under this much free disk")
+            s.add_argument("--ramdisk-gib", type=float, default=0,
+                           help="put each segment's broker data on a fresh APFS RAM disk of this size (0: the SSD)")
+            s.add_argument("--max-dev-gib", type=float, default=None,
+                           help=f"kill the client when {DISK} has moved this many GiB in the segment (smoke cap)")
+            s.add_argument("--perftest-jar", type=Path, help="rabbitmq-perf-test jar (--client perftest-java)")
+            s.add_argument("--omq", type=Path, help="omq binary (--client omq)")
+            s.add_argument("--stage-sample", type=int, default=None,
+                           help="StrangeQ traces one message in N through its stages (0 off; default: the broker's)")
     args = p.parse_args(argv)
+    if args.cmd == "std":
+        return std_main(args)
     if args.cmd == "summarize":
-        print(summarize(args.out))
+        rows = mx.load_rows(Path(args.out) / "results.jsonl")
+        print(std_summarize(args.out) if any(r.get("row") == "std" for r in rows) else summarize(args.out))
         return 0
     runner = Runner(args.out, getattr(args, "deadline_s", None), getattr(args, "cooldown_s_per_gib", COOL_S_PER_GIB),
                     getattr(args, "cooldown_cap_s", COOL_CAP_S), getattr(args, "window_s", mx.WINDOW_S),
@@ -710,6 +1196,45 @@ def main(argv=None):
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     print(f"[native] {cell.name} block {args.block}", flush=True)
     return 0 if runner.block(cell, args.block) else 1
+
+
+def std_main(args):
+    cell = next((c for c in mx.build_cells() if c.name == args.cell), None)
+    if cell is None or cell.kind != "sustained":
+        raise SystemExit(f"not a sustained cell: {args.cell}")
+    runner = Runner(args.out, None, COOL_S_PER_GIB, args.cooldown_cap_s, args.window_s)
+    if not (runner.work / "amqp-server").exists():
+        raise SystemExit("run `native.py build` first")
+    runner.std, runner.warmup_s, runner.min_free_gib = True, args.warmup_s, args.min_free_gib
+    runner.perftest_jar, runner.omq = args.perftest_jar, args.omq
+    runner.stage_sample = args.stage_sample
+    runner.ramdisk_gib, runner.max_dev_gib = args.ramdisk_gib, args.max_dev_gib
+    if args.ramdisk_gib > 8:
+        raise SystemExit("--ramdisk-gib is capped at 8")
+    if args.client == "perftest-java" and not (args.perftest_jar and cell.proto == "amqp"):
+        raise SystemExit("--client perftest-java needs --perftest-jar and an AMQP cell")
+    if args.client == "omq" and not (args.omq and cell.proto == "mqtt"):
+        raise SystemExit("--client omq needs --omq and an MQTT cell")
+    runner.raw.mkdir(parents=True, exist_ok=True)
+    runner.emit({"row": "std-run", "cell": cell.name, "client": args.client, "order": args.order, "rate": args.rate,
+                 "versions": client_versions(args.perftest_jar, args.omq), "t": time.time()})
+    atexit.register(runner.cleanup)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    print(f"[std] {cell.name} {args.client} rate={args.rate or 'max'} order={args.order}", flush=True)
+    ok = True
+    try:
+        for pos, item in enumerate(args.order.split(","), 1):
+            kind, _, rate = item.partition("@")
+            rate = int(rate) if rate else args.rate
+            row = std_segment(runner, cell, kind, args.client, pos, rate, args.label or (f"r{rate}" if rate else ""))
+            ok = ok and row["exit"] == 0 and not row["killed"]
+    except (RuntimeError, subprocess.TimeoutExpired, OSError) as e:
+        runner.emit({"row": "harness", "cell": cell.name, "error": str(e)[-800:], "trace": traceback.format_exc()[-2000:]})
+        print(f"  harness error: {str(e)[-300:]}\n{traceback.format_exc()[-1500:]}", flush=True)
+        ok = False
+    finally:
+        runner.cleanup()
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

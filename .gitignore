@@ -75,3 +75,4 @@ Thumbs.db
 
 # Claude Code local settings
 .claude/
+__pycache__/
