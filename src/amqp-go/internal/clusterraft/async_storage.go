@@ -451,6 +451,10 @@ func (g *Group) finishAppend(job *appendJob, delta journalGroupDelta, persistErr
 
 func (g *Group) finishReady(job *appendJob, delta journalGroupDelta, syncWrites bool) error {
 	if err := g.stopped(); err != nil {
+		// This check can be the one that finds the journal failed, behind
+		// a write it had made durable. An append in flight after that
+		// write was planned on it, so it is published like that one.
+		g.store.publishStaged()
 		return err
 	}
 	if job.append != nil {

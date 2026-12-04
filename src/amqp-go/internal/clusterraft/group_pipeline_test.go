@@ -131,6 +131,46 @@ func TestGroupPipelineFailedAppendFailsItsFollowers(t *testing.T) {
 	require.Equal(t, before, last, "b's durable write published over a's failed one")
 }
 
+// The journal fails while two appends it already made durable wait to be
+// published. The group stops and still publishes both, in order: the log it
+// leaves the journal's next owner is the one the journal holds, without a gap
+// where the first of them belongs.
+func TestGroupPipelineFailedJournalKeepsTheDurableAppendsBeforeIt(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	c := openPipelineCluster(t, ctx)
+	leader := c.groups[1]
+	leader.mu.Lock()
+	before := len(leader.store.state.entries)
+	leader.mu.Unlock()
+	_, _, first, second := c.heldPair(t, ctx)
+	// With the group's lock taken, a and b become durable and cannot be
+	// published before a later write's sync has failed the journal.
+	leader.mu.Lock()
+	second.release <- nil
+	first.release <- nil
+	c.held.armed.Store(true)
+	_, err := leader.store.node.writer.enqueue(leader.cfg.GroupID, []byte("a later write"), true)
+	require.NoError(t, err)
+	c.held.held(t, "the later write").release <- os.ErrDeadlineExceeded
+	<-leader.storeFailed
+	leader.mu.Unlock()
+	select {
+	case <-leader.Done():
+	case <-ctx.Done():
+		t.Fatal("the leader never stopped on the failed journal")
+	}
+	require.ErrorIs(t, leader.Close(), os.ErrDeadlineExceeded)
+
+	leader.mu.Lock()
+	entries := leader.store.state.entries
+	leader.mu.Unlock()
+	require.Len(t, entries, before+2, "the stopped group's log is not the appends its journal made durable")
+	for i, entry := range entries {
+		require.Equal(t, entries[0].index+uint64(i), entry.index, "the stopped group's log has a gap at %d", i)
+	}
+}
+
 // A crash with two appends in flight recovers a contiguous prefix: b's
 // record, written after a's in the same extent, never survives without a's.
 func TestGroupPipelineCrashRecoversAPrefix(t *testing.T) {

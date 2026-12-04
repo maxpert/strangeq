@@ -3,6 +3,7 @@ package clusterraft
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -22,6 +23,10 @@ import (
 // can hold every sync, so a test freezes a node's append in flight. Unlike
 // journalGroupSyncGate it has no hand-off channel, so toggling it from a
 // background goroutine cannot strand a sync.
+//
+// Its node can also die. A sync runs under the file's lock, so it has
+// returned before crash or it fails: from crash on the synced size stands
+// still and no sync succeeds, held or not, as for a process that is gone.
 type applyAheadFile struct {
 	*journalCommitFenceFile
 	mu      sync.Mutex
@@ -29,20 +34,33 @@ type applyAheadFile struct {
 	held    bool
 	pass    int // syncs a hold still lets through, one each
 	blocked int
+	crashed bool
 }
+
+var errApplyAheadCrashed = errors.New("the node crashed")
 
 func (f *applyAheadFile) Sync() error {
 	f.mu.Lock()
-	for f.held && f.pass == 0 {
+	defer f.mu.Unlock()
+	for f.held && f.pass == 0 && !f.crashed {
 		f.blocked++
 		f.wake.Wait()
 		f.blocked--
 	}
+	if f.crashed {
+		return errApplyAheadCrashed
+	}
 	if f.held {
 		f.pass--
 	}
-	f.mu.Unlock()
 	return f.journalCommitFenceFile.Sync()
+}
+
+func (f *applyAheadFile) crash() {
+	f.mu.Lock()
+	f.crashed = true
+	f.mu.Unlock()
+	f.wake.Broadcast()
 }
 
 func (f *applyAheadFile) hold() {
