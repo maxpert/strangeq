@@ -323,7 +323,7 @@ func (b *ClusterBroker) AcknowledgeAndClaimGet(
 	// dispatcher reads. This caller takes it.
 	result.Deliveries = session.takeDispatchRefillLocked()
 	session.mu.Unlock()
-	acked = int(result.Settled)
+	acked = int(result.Settled) //nolint:gosec // validAckClaimResult held Settled <= len(tags)
 	b.mu.Lock()
 	for _, tag := range tags[:acked] {
 		delete(b.deliveries, tag)

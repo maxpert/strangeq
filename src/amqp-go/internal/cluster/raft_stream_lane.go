@@ -228,7 +228,7 @@ func (l *raftSendLane) connect() *clusterwire.RaftStream {
 // backOff runs under mu.
 func (l *raftSendLane) backOff() {
 	l.backoff = min(max(2*l.backoff, raftStreamRedialMin), raftStreamRedialMax)
-	l.redialAt = time.Now().Add(l.backoff/2 + mathrand.N(l.backoff/2+1))
+	l.redialAt = time.Now().Add(l.backoff/2 + mathrand.N(l.backoff/2+1)) //nolint:gosec // G404: redial jitter, not a secret
 }
 
 func (l *raftSendLane) readAcks(stream *clusterwire.RaftStream) {

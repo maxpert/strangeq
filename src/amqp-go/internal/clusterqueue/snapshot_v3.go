@@ -539,6 +539,7 @@ func (d *refDecoder) hold(ref clusterproposal.BodyRef) (io.ReaderAt, error) {
 	return s.holds.SpanReader(), nil
 }
 
+//nolint:gocyclo // Snapshot restore decodes each section in wire order with the span holds it must roll back.
 func (m *Machine) buildRefState(next *machineState, data []byte, refs []clusterproposal.BodyRef) error {
 	hdrLen, n := binary.Uvarint(data[1:])
 	if n <= 0 || hdrLen > uint64(len(data)-1-n) {

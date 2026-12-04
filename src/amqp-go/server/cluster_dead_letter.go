@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/maxpert/amqp-go/broker"
+	"github.com/maxpert/amqp-go/interfaces"
 	"github.com/maxpert/amqp-go/internal/clusterpayload"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/internal/clusterraft"
@@ -30,24 +31,28 @@ const (
 	clusterDeadLetterLendSkipMin    = time.Second
 	clusterDeadLetterLendSkipMax    = 8 * time.Second
 	clusterDeadLetterCopyKeySkip    = 5 * time.Second
-	clusterDeadLetterDeadline       = 3 * time.Second
 	clusterDeadLetterRouteDeadline  = 400 * time.Millisecond
 	clusterDeadLetterLookupDeadline = 125 * time.Millisecond
 	clusterDeadLetterTargetDeadline = 750 * time.Millisecond
-	clusterDeadLetterSourceDeadline = 500 * time.Millisecond
 	clusterDeadLetterActivePages    = 48
 	clusterDeadLetterPayloadBudget  = 96 << 20
-	// A live hint must survive the longest permitted gap between worker
-	// attempts. Otherwise a legal three-second round followed by pressure
-	// backoff forgets an active consumer and the next page copies all of its
-	// bodies. Replies that show no consumer or a deep queue still revoke the
+	// A live hint must survive the gap between worker attempts. Otherwise a
+	// round that waited a few seconds for its commits, followed by pressure
+	// backoff, forgets an active consumer and the next page copies all of its
+	// bodies. A round has no fixed length, so the window covers a slow one, not
+	// every one. Replies that show no consumer or a deep queue still revoke the
 	// hint immediately.
-	clusterDeadLetterLiveWindow = clusterDeadLetterDeadline + clusterDeadLetterMaxBackoff + clusterDeadLetterScan
+	clusterDeadLetterLiveWindow = 3*time.Second + clusterDeadLetterMaxBackoff + clusterDeadLetterScan
 	// clusterDeadLetterLiveDepth bounds the ready and unacknowledged messages of
 	// a destination that still takes dead letters by reference. A deeper queue,
 	// or one without consumers, is a parking lot and takes copies, which leave
 	// no source extent pinned.
 	clusterDeadLetterLiveDepth = 4096
+	// clusterDeadLetterReadRetention is how long a finished fenced exchange read waits
+	// for a round to take its answer. Like a live hint it must survive the gap between
+	// worker attempts, so a fence slower than every round's wait still routes. An answer
+	// older than that is not routed on: a fresh read starts instead.
+	clusterDeadLetterReadRetention = clusterDeadLetterLiveWindow
 )
 
 // clusterDeadLetterLendCapacityGrace is how long capacity refusals from a live
@@ -161,12 +166,14 @@ func (b *ClusterBroker) runClusterDeadLetterLane(ctx context.Context, worker clu
 			<-pages
 			return
 		}
-		attempt, cancel := context.WithTimeout(ctx, clusterDeadLetterDeadline)
 		cursor.pageBytes = reserved
 		cursor.payload = payload
 		cursor.lane, cursor.lanes = lane, lanes
-		next, progressed := b.advanceClusterDeadLetter(attempt, worker, shard, cursor)
-		cancel()
+		// A round waits for the outcome of every commit and send it starts:
+		// only shutdown ends one early. Cut off at a fixed time, a commit
+		// slower than the cut lands after the round has given up on it, and
+		// under load every round can end that way while nothing moves.
+		next, progressed := b.advanceClusterDeadLetter(ctx, worker, shard, cursor)
 		payload.Release(int64(reserved))
 		<-pages
 		if next.pageBytes > reserved {
@@ -542,9 +549,10 @@ func (b *ClusterBroker) advanceClusterDeadLetter(ctx context.Context, worker clu
 		defer cursor.payload.Release(held)
 	}
 
-	// Each page sees a single quorum-fenced binding view per exchange. A
-	// later page can use a rebound incarnation of a frozen destination.
-	exchanges := make(map[string]*clusterExchange)
+	// Each page reads an exchange once: the node's applied copy, or a fenced
+	// read when the copy lacks it. A later page can use a rebound incarnation
+	// of a frozen destination.
+	exchanges := make(map[string]deadLetterExchange)
 	updates := make([]clusterqueue.DeadLetterUpdate, len(cursor.receipts), len(cursor.receipts)+len(page.Entries))
 	copy(updates, cursor.receipts)
 	var candidates []deadLetterCandidate
@@ -589,8 +597,14 @@ func (b *ClusterBroker) advanceClusterDeadLetter(ctx context.Context, worker clu
 			HasDeadLetterRoutingKey: entry.Policy.HasRoutingKey,
 		}, entry.Source, message, reason, time.Unix(0, entry.Rejected))
 		message.DeliveryMode = 2
-		targets := b.deadLetterDestinations(routeCtx, exchanges, message)
+		targets, known := b.deadLetterDestinations(ctx, routeCtx, exchanges, message)
 		lent := lentUnconfirmed(entry.DeadLetterTransfer)
+		if !known {
+			// A route read failed, so the routes are unknown, not empty. The
+			// entry gets no plan, no ack and no copy this round; only its lent
+			// destinations, which need no route, are served.
+			targets = nil
+		}
 		if reason != broker.DeadLetterRejected && len(targets) > 0 {
 			targets = filterCyclicDeadLetterTargets(targets, message.Headers)
 			if len(targets) == 0 && len(lent) == 0 {
@@ -674,9 +688,7 @@ func (b *ClusterBroker) advanceClusterDeadLetter(ctx context.Context, worker clu
 		}
 	}
 	stopRoutes()
-	planCtx, stopPlans := context.WithTimeout(ctx, clusterDeadLetterSourceDeadline)
-	applied := submitClusterDeadLetterUpdates(planCtx, worker, shard, updates)
-	stopPlans()
+	applied := submitClusterDeadLetterUpdates(ctx, worker, shard, updates)
 	progress := false
 	for i, update := range updates {
 		if update.Authorize == "" && update.Lend == "" && applied&(1<<i) != 0 {
@@ -955,117 +967,144 @@ func filterCyclicDeadLetterTargets(targets map[string]clusterqueue.QueueID, head
 	return targets
 }
 
-func (b *ClusterBroker) deadLetterDestinations(ctx context.Context, exchanges map[string]*clusterExchange, message *protocol.Message) map[string]clusterqueue.QueueID {
+// deadLetterExchange is one page's read of an exchange a dead letter routes
+// through. A nil exchange with a nil err is the leader's answer that it does not
+// exist; err is a read that failed, which says nothing about the exchange.
+type deadLetterExchange struct {
+	exchange *clusterExchange
+	err      error
+}
+
+// deadLetterDestinations routes a dead letter as RabbitMQ's rabbit_exchange:route
+// does: a destination or alternate exchange that does not exist is skipped
+// (cons_if_present), and a dead-letter exchange that does not exist routes
+// nowhere, which leaves an at-least-once dead letter pending, as
+// rabbit_fifo_dlx_worker keeps it until the exchange exists. known is false
+// when any exchange read on the route failed or ran out of time. Then the
+// targets are unknown: routing on the part that answered would plan, send and
+// settle the dead letter without the destinations behind the failed read. ctx
+// is the worker's; routeCtx bounds how long this round waits for reads.
+func (b *ClusterBroker) deadLetterDestinations(
+	ctx, routeCtx context.Context,
+	exchanges map[string]deadLetterExchange,
+	message *protocol.Message,
+) (targets map[string]clusterqueue.QueueID, known bool) {
 	if message.Exchange == "" {
 		if message.RoutingKey == "" {
-			return nil
+			return nil, true
 		}
-		return map[string]clusterqueue.QueueID{message.RoutingKey: 0}
+		return map[string]clusterqueue.QueueID{message.RoutingKey: 0}, true
 	}
-	ex, found := exchanges[message.Exchange]
-	if !found {
-		if ctx.Err() != nil {
-			return nil
-		}
-		lookup, cancel := context.WithTimeout(ctx, clusterDeadLetterLookupDeadline)
-		reply, err := b.exchange(lookup, message.Exchange, clusterExchangeCommand{Kind: exchangeDescribe})
-		cancel()
-		if err == nil {
-			// Broker-generated delivery can route through an internal exchange.
-			ex = &reply.Exchange
-			ex.Internal = false
-		}
-		exchanges[message.Exchange] = ex
-	}
-	if ex == nil {
-		return nil
-	}
-	lookupExchange := func(name string) (*clusterExchange, error) {
-		if ex, ok := exchanges[name]; ok {
-			return ex, nil
-		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		lookup, cancel := context.WithTimeout(ctx, clusterDeadLetterLookupDeadline)
-		reply, err := b.exchange(lookup, name, clusterExchangeCommand{Kind: exchangeDescribe})
-		cancel()
-		if err != nil {
-			exchanges[name] = nil
-			return nil, err
-		}
-		got := reply.Exchange
-		got.Internal = false
-		exchanges[name] = &got
-		return &got, nil
-	}
-	var targets []clusterTarget
-	visited := make(map[string]bool)
-	seen := make(map[clusterTarget]bool)
+	r := &deadLetterRoute{b: b, ctx: ctx, routeCtx: routeCtx, exchanges: exchanges, message: message,
+		visited: make(map[string]bool), seen: make(map[clusterTarget]bool)}
 	curName := message.Exchange
-	for {
-		if visited[curName] {
+	for !r.visited[curName] {
+		cur, err := r.lookup(curName)
+		if err != nil {
+			return nil, false
+		}
+		if cur == nil {
 			break
 		}
-		cur, err := lookupExchange(curName)
-		if err != nil || cur == nil {
-			break
+		before := len(r.routed)
+		if err := r.walk(cur); err != nil {
+			return nil, !errors.Is(err, errDeadLetterRouteUnknown)
 		}
-		before := len(targets)
-		var walk func(ex clusterExchange) error
-		walk = func(ex clusterExchange) error {
-			if visited[ex.Name] {
-				return nil
-			}
-			visited[ex.Name] = true
-			matched, err := routeClusterExchange(ex, message.RoutingKey, message.Headers)
-			if err != nil {
-				return err
-			}
-			for _, t := range matched {
-				if !seen[t] {
-					seen[t] = true
-					targets = append(targets, t)
-				}
-			}
-			for _, eb := range ex.ExchangeBindings {
-				matchedEx, err := matchClusterBinding(ex.Type, eb.Key, eb.Arguments, message.RoutingKey, message.Headers)
-				if err != nil {
-					return err
-				}
-				if matchedEx {
-					if visited[eb.Destination] {
-						continue
-					}
-					dst, err := lookupExchange(eb.Destination)
-					if err != nil || dst == nil {
-						continue
-					}
-					if err := walk(*dst); err != nil {
-						return err
-					}
-				}
-			}
-			return nil
-		}
-		if err := walk(*cur); err != nil {
-			return nil
-		}
-		if len(targets) > before {
+		if len(r.routed) > before {
 			break
 		}
 		alt := alternateExchangeName(cur.Arguments)
-		if alt == "" || visited[alt] {
+		if alt == "" {
 			break
 		}
 		curName = alt
 	}
-	names := make(map[string]clusterqueue.QueueID, len(targets))
-	for _, target := range targets {
-		names[target.Queue] = max(names[target.Queue], target.Incarnation)
+	targets = make(map[string]clusterqueue.QueueID, len(r.routed))
+	for _, target := range r.routed {
+		targets[target.Queue] = max(targets[target.Queue], target.Incarnation)
 	}
-	return names
+	return targets, true
 }
+
+// deadLetterRoute is one dead letter's walk through its exchanges: the page's
+// exchange reads, the exchanges visited and the targets matched so far.
+type deadLetterRoute struct {
+	b             *ClusterBroker
+	ctx, routeCtx context.Context
+	exchanges     map[string]deadLetterExchange
+	message       *protocol.Message
+	routed        []clusterTarget
+	visited       map[string]bool
+	seen          map[clusterTarget]bool
+}
+
+// lookup returns nil and no error for an exchange the leader says does not
+// exist. A failed read is kept for the page, so its other entries skip at once
+// instead of each waiting out the read again.
+func (r *deadLetterRoute) lookup(name string) (*clusterExchange, error) {
+	if read, ok := r.exchanges[name]; ok {
+		return read.exchange, read.err
+	}
+	if err := r.routeCtx.Err(); err != nil {
+		return nil, err
+	}
+	wait, cancel := context.WithTimeout(r.routeCtx, clusterDeadLetterLookupDeadline)
+	reply, err := r.b.describeForDeadLetter(r.ctx, wait, name)
+	cancel()
+	var read deadLetterExchange
+	switch {
+	case err == nil:
+		// Broker-generated delivery can route through an internal exchange.
+		got := reply.Exchange
+		got.Internal = false
+		read.exchange = &got
+	case !errors.Is(err, interfaces.ErrExchangeNotFound):
+		read.err = err
+	}
+	r.exchanges[name] = read
+	return read.exchange, read.err
+}
+
+// walk routes the message through ex and the exchanges bound to it.
+func (r *deadLetterRoute) walk(ex *clusterExchange) error {
+	if r.visited[ex.Name] {
+		return nil
+	}
+	r.visited[ex.Name] = true
+	matched, err := routeClusterExchange(*ex, r.message.RoutingKey, r.message.Headers)
+	if err != nil {
+		return err
+	}
+	for _, t := range matched {
+		if !r.seen[t] {
+			r.seen[t] = true
+			r.routed = append(r.routed, t)
+		}
+	}
+	for _, eb := range ex.ExchangeBindings {
+		matchedEx, err := matchClusterBinding(ex.Type, eb.Key, eb.Arguments, r.message.RoutingKey, r.message.Headers)
+		if err != nil {
+			return err
+		}
+		if !matchedEx || r.visited[eb.Destination] {
+			continue
+		}
+		dst, err := r.lookup(eb.Destination)
+		if err != nil {
+			return errDeadLetterRouteUnknown
+		}
+		if dst == nil {
+			continue
+		}
+		if err := r.walk(dst); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// errDeadLetterRouteUnknown ends a route walk at an exchange read that failed.
+var errDeadLetterRouteUnknown = errors.New("dead-letter route read failed")
 
 func (b *ClusterBroker) publishClusterDeadLetterBatch(ctx context.Context, worker clusterLocalWorker, shard uint64, batch deadLetterDestinationBatch, round *deadLetterRound) uint64 {
 	if ctx.Err() != nil {
@@ -1098,14 +1137,12 @@ func (b *ClusterBroker) publishClusterDeadLetterBatch(ctx context.Context, worke
 		return b.publishClusterDeadLetterBatch(ctx, worker, shard, first, round) |
 			b.publishClusterDeadLetterBatch(ctx, worker, shard, second, round)<<mid
 	}
-	attempt, cancel := context.WithTimeout(ctx, clusterDeadLetterTargetDeadline)
-	defer cancel()
 	var result clusterqueue.QueueResponse
 	if !sameShard {
-		result, err = b.executeEncoded(attempt, batch.target.Queue, command)
+		result, err = b.executeEncoded(ctx, batch.target.Queue, command)
 	} else {
 		var data []byte
-		data, err = worker.SubmitLocalWork(attempt, shard, command)
+		data, err = worker.SubmitLocalWork(ctx, shard, command)
 		if err == nil {
 			result, err = clusterqueue.DecodeResponse(data)
 		}
@@ -1236,9 +1273,7 @@ func (b *ClusterBroker) sendClusterDeadLetterLend(ctx context.Context, batch dea
 	if err != nil || ctx.Err() != nil {
 		return deadLetterLendSend{}
 	}
-	attempt, cancel := context.WithTimeout(ctx, clusterDeadLetterTargetDeadline)
-	defer cancel()
-	result, err := b.executeEncoded(attempt, batch.target.Queue, command)
+	result, err := b.executeEncoded(ctx, batch.target.Queue, command)
 	return deadLetterLendSend{sent: true, result: result, err: err}
 }
 
@@ -1368,9 +1403,7 @@ func (b *ClusterBroker) publishClusterDeadLetterRefs(ctx context.Context, worker
 		return b.publishClusterDeadLetterRefs(ctx, worker, shard, first, round) |
 			b.publishClusterDeadLetterRefs(ctx, worker, shard, second, round)<<mid
 	}
-	attempt, cancel := context.WithTimeout(ctx, clusterDeadLetterTargetDeadline)
-	defer cancel()
-	data, err := worker.SubmitLocalWork(attempt, shard, command)
+	data, err := worker.SubmitLocalWork(ctx, shard, command)
 	round.sent(err)
 	if err != nil {
 		return 0

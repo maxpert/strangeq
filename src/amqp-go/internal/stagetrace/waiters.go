@@ -27,7 +27,7 @@ func (c *Confirms) Wait(t *Trace, tag uint64) {
 		c.list = append(c.list[:0], c.list[1:]...)
 	}
 	c.list = append(c.list, t)
-	c.waiting.Store(int32(len(c.list)))
+	c.waiting.Store(int32(len(c.list))) //nolint:gosec // len <= maxWaiting
 	c.mu.Unlock()
 }
 
@@ -49,7 +49,7 @@ func (c *Confirms) Confirm(tag uint64, multiple bool) {
 	}
 	clear(c.list[len(kept):])
 	c.list = kept
-	c.waiting.Store(int32(len(kept)))
+	c.waiting.Store(int32(len(kept))) //nolint:gosec // len <= maxWaiting
 	c.mu.Unlock()
 }
 
@@ -80,7 +80,7 @@ func (tb *Table) Put(id uint64, t *Trace) {
 		old.Abandon()
 	}
 	tb.byID[id] = t
-	tb.held.Store(int32(len(tb.byID)))
+	tb.held.Store(int32(len(tb.byID))) //nolint:gosec // len <= maxWaiting
 }
 
 // Holding reports whether any trace is filed: one atomic load.
@@ -101,7 +101,7 @@ func (tb *Table) Take(id uint64) *Trace {
 	defer tb.mu.Unlock()
 	t := tb.byID[id]
 	delete(tb.byID, id)
-	tb.held.Store(int32(len(tb.byID)))
+	tb.held.Store(int32(len(tb.byID))) //nolint:gosec // len <= maxWaiting
 	return t
 }
 

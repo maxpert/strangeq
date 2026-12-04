@@ -68,7 +68,7 @@ func (s *heldPublishSubmitter) awaitHeld(t *testing.T) {
 func startHeldMQTT(t *testing.T, opts ...func(*Config)) (*clusterMQTTHarness, *heldPublishSubmitter) {
 	t.Helper()
 	var held *heldPublishSubmitter
-	h := startClusterMQTT(t, cluster.Config{}, func(node *cluster.Node) server.ClusterSubmitter {
+	h := startClusterMQTT(t, &cluster.Config{}, func(node *cluster.Node) server.ClusterSubmitter {
 		held = &heldPublishSubmitter{node: node, started: make(chan struct{}, 1), release: make(chan struct{})}
 		return held
 	}, opts...)
@@ -241,7 +241,7 @@ func TestMQTT311QoS1InflightIsBoundedByTheWindow(t *testing.T) {
 	_, err := pub.Write(burst)
 	require.NoError(t, err)
 	held.awaitHeld(t)
-	// The number is written out: the bound is the behaviour under test.
+	// The number is written out: the bound is the behavior under test.
 	const window = 32
 	require.Eventually(t, func() bool { return h.pending(queue) == window }, 5*time.Second, time.Millisecond)
 	require.Never(t, func() bool { return h.pending(queue) != window }, 50*time.Millisecond, time.Millisecond,

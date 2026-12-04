@@ -188,7 +188,7 @@ func (n *Node) retryRoute(ctx context.Context, id uint64, data []byte, try func(
 // nothing: the context WithTimeout would make ends when ctx does, and making it
 // costs a context, its registration with ctx and a done channel per call. A
 // caller with a deadline routes every message, so that is several per message.
-// The returned context is not cancelled when the caller returns, so a callee
+// The returned context is not canceled when the caller returns, so a callee
 // must not leave work running on it.
 func withinBound(ctx context.Context, bound time.Duration) (context.Context, context.CancelFunc) {
 	return withinDeadline(ctx, time.Now().Add(bound))

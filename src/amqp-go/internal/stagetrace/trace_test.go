@@ -23,7 +23,7 @@ func publishTrace(skip Stage, early ...Stage) *Trace {
 	return t
 }
 
-func gapOf(t *testing.T, p Path, to string) Gap {
+func gapOf(t *testing.T, p *Path, to string) Gap {
 	t.Helper()
 	for _, g := range p.Gaps {
 		if g.To == to {
@@ -59,11 +59,11 @@ func TestUnreachedAndEarlyStagesJoinTheirPredecessor(t *testing.T) {
 	publishTrace(Synced, Committed).Release()
 	p := Snapshot().Paths[Publish]
 	require.EqualValues(t, 1, p.Traces)
-	synced, published := gapOf(t, p, "synced"), gapOf(t, p, "published")
+	synced, published := gapOf(t, &p, "synced"), gapOf(t, &p, "published")
 	require.EqualValues(t, 1, synced.Missing)
 	require.Zero(t, synced.Sum)
 	require.InDelta(t, 20, published.Sum, 1e-9, "the write's gap runs to the next stage reached")
-	committed, applied := gapOf(t, p, "committed"), gapOf(t, p, "applied")
+	committed, applied := gapOf(t, &p, "committed"), gapOf(t, &p, "applied")
 	require.EqualValues(t, 1, committed.Early)
 	require.Zero(t, committed.Sum)
 	require.InDelta(t, 20, applied.Sum, 1e-9, "the commit joined the publish, so the apply gap runs from it")

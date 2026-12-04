@@ -80,7 +80,7 @@ func (c *Collector) RegisterManagement() {
 				Namespace: ns,
 				Name:      "management_auth_failures_total",
 				Help:      "Refused management authentication attempts by reason",
-			}, []string{"reason"}),
+			}, []string{labelReason}),
 			rateLimited: prometheus.NewCounter(prometheus.CounterOpts{
 				Namespace: ns,
 				Name:      "management_rate_limited_total",
@@ -117,7 +117,7 @@ func (c *Collector) RegisterManagement() {
 				Namespace: ns,
 				Name:      "management_jobs",
 				Help:      "Management async job pool by state",
-			}, []string{"state"}),
+			}, []string{labelState}),
 			auditDropped: prometheus.NewCounter(prometheus.CounterOpts{
 				Namespace: ns,
 				Name:      "management_audit_dropped_total",

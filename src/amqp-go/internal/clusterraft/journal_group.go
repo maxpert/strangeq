@@ -260,7 +260,11 @@ func (n *journalGroupNode) persistModePrepared(group uint64, op journalGroupOp, 
 }
 
 // submitModePrepared enqueues op; the writer fills delta before it completes.
-func (n *journalGroupNode) submitModePrepared(group uint64, op journalGroupOp, processEligible, immutableReady bool, delta *journalGroupDelta) (<-chan journalCompletion, error) {
+//
+//nolint:gocritic // op is a private copy: a strict write clears its CRC ranges and the encoder closure keeps it.
+func (n *journalGroupNode) submitModePrepared(
+	group uint64, op journalGroupOp, processEligible, immutableReady bool, delta *journalGroupDelta,
+) (<-chan journalCompletion, error) {
 	size, err := op.size()
 	if err != nil {
 		return nil, err
@@ -609,14 +613,14 @@ func (s *journalGroupStore) planReady(ready raft.Ready) (readyWrite, error) {
 
 // planSubmitted moves the planned tail past a write the Group hands to its
 // writer. Only writes that keep the log and its snapshot are submitted.
-func (s *journalGroupStore) planSubmitted(write readyWrite) {
+func (s *journalGroupStore) planSubmitted(write *readyWrite) {
 	if s.inFlight == 0 {
 		s.plannedSuffix = len(s.state.entries)
 	}
 	s.inFlight++
 	s.plannedHard = write.hard
 	if count := len(write.ready.Entries); count != 0 {
-		s.plannedSuffix = int(write.offset) + count
+		s.plannedSuffix = int(write.offset) + count //nolint:gosec // offset indexes the in-memory entries
 	}
 }
 
@@ -664,11 +668,11 @@ func (s *journalGroupStore) raiseCommitFloor(index uint64) {
 
 func (s *journalGroupStore) persistReady(write readyWrite) (journalGroupDelta, error) {
 	var delta journalGroupDelta
-	submitted, err := s.submitReady(write, &delta)
+	submitted, err := s.submitReady(&write, &delta)
 	if err != nil {
 		return journalGroupDelta{}, err
 	}
-	return delta, s.awaitReady(submitted)
+	return delta, s.awaitReady(&submitted)
 }
 
 // submittedReady is a write handed to the journal writer and not yet durable.
@@ -681,7 +685,7 @@ type submittedReady struct {
 
 // submitReady hands write to the journal writer, which fills delta once it is
 // durable. A group submits in log order, and awaits in the same order.
-func (s *journalGroupStore) submitReady(write readyWrite, delta *journalGroupDelta) (submittedReady, error) {
+func (s *journalGroupStore) submitReady(write *readyWrite, delta *journalGroupDelta) (submittedReady, error) {
 	*delta = journalGroupDelta{}
 	ready := write.ready
 	if !needsDurableWrite(ready) {
@@ -713,13 +717,13 @@ func (s *journalGroupStore) submitReady(write readyWrite, delta *journalGroupDel
 	if err != nil {
 		return submittedReady{}, err
 	}
-	return submittedReady{write: write, result: result, delta: delta, adopted: adopted}, nil
+	return submittedReady{write: *write, result: result, delta: delta, adopted: adopted}, nil
 }
 
 // awaitReady waits until a submitted write is durable and stages it for
 // publication. Only one write is staged at a time: the Group publishes each
 // before it awaits the next.
-func (s *journalGroupStore) awaitReady(submitted submittedReady) error {
+func (s *journalGroupStore) awaitReady(submitted *submittedReady) error {
 	if submitted.result == nil {
 		return nil
 	}

@@ -6,7 +6,9 @@ import (
 	"time"
 
 	"github.com/maxpert/amqp-go/internal/cluster"
+	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/internal/stagetrace"
+	"github.com/maxpert/amqp-go/protocol"
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -168,6 +170,34 @@ func TestStageTraceClusterStampsEveryStage(t *testing.T) {
 		assert.GreaterOrEqual(c, replica.Traces, uint64(2*messages))
 		requireStages(c, replica, replica.Traces, nil, nil)
 	}, 5*time.Second, 5*time.Millisecond)
+}
+
+// A run of single acks the frame processor gathered stamps every delivery's
+// ack_read with the read time of that delivery's own ack frame. The run's
+// first ack can be read before a later delivery is even written, so stamping
+// the whole run with the first read would put ack_read before delivered.
+func TestStageTraceSettlementRunStampsEachAckItsOwnRead(t *testing.T) {
+	traceEveryMessage(t)
+	h := newFrameHarness(t, &settleRuntime{applies: true}, 10)
+	h.declare("q", nil)
+	h.publish("q", "m0", "m1", "m2")
+	h.startManualConsumer("q", 3)
+	attempts := make([]clusterqueue.AttemptID, len(h.tags))
+	for i, tag := range h.tags {
+		attempts[i] = h.attempt(tag)
+		ref, ok := h.ch.ResolveWireTag(tag)
+		require.True(t, ok)
+		require.True(t, stagetrace.SampledID(ref.MsgID), "every delivery is sampled")
+		h.b.stageTraces.Put(ref.MsgID, stagetrace.New(stagetrace.Consume))
+	}
+	reads := []int64{100, 200, 300}
+	require.NoError(t, h.srv.settleClusterSingleFrames(h.conn, h.b, h.ch.ID, protocol.BasicAck, h.tags, reads, false))
+	for i, attempt := range attempts {
+		trace := h.entry.session.stageTraces.Take(uint64(attempt))
+		require.NotNil(t, trace, "ack %d queued its trace", i)
+		require.Equal(t, reads[i], trace.At(stagetrace.AckRead), "ack %d carries its own frame's read time", i)
+		trace.Abandon()
+	}
 }
 
 // serveClusterNode serves AMQP for node on a loopback listener.

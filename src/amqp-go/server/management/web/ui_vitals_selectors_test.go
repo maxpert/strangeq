@@ -11,6 +11,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/maxpert/amqp-go/internal/cluster"
+	"github.com/maxpert/amqp-go/metrics"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -49,8 +52,9 @@ var (
 	// Only names INSIDE a block count, so a family merely mentioned in a
 	// comment is not treated as part of the pinned set.
 	inventoryListRe = regexp.MustCompile(`(?s)\[\]string\{(.*?)\n\s*\}`)
-	// clusterDescRe pulls the cluster_* family names out of metrics/cluster_telemetry.go.
-	clusterDescRe = regexp.MustCompile(`desc\("(cluster_[a-zA-Z0-9_]+)"`)
+	// descNameRe pulls the fully-qualified family name out of a
+	// prometheus.Desc's String() form.
+	descNameRe = regexp.MustCompile(`fqName: "([a-zA-Z_:][a-zA-Z0-9_:]*)"`)
 )
 
 // labelDomains is the enumerable label-literal domain for every family the
@@ -246,22 +250,44 @@ func loadInventoryGolden(t *testing.T) map[string]bool {
 	return golden
 }
 
-// loadClusterTelemetryGolden parses the 27 amqp_cluster_* family names from
-// metrics/cluster_telemetry.go so VITALS selectors and METRIC_GROUPS stay
-// pinned to the real cluster telemetry collector.
+// loadClusterTelemetryGolden asks the real cluster telemetry collector for
+// every amqp_cluster_* family it describes, so VITALS selectors and
+// METRIC_GROUPS stay pinned to what a cluster node actually exports, including
+// the families the collector builds in a loop.
 func loadClusterTelemetryGolden(t *testing.T) map[string]bool {
 	t.Helper()
-	path := filepath.Join("..", "..", "..", "metrics", "cluster_telemetry.go")
-	data, err := os.ReadFile(path)
-	require.NoErrorf(t, err, "reading cluster telemetry %s", path)
-	matches := clusterDescRe.FindAllStringSubmatch(string(data), -1)
-	require.Lenf(t, matches, 27, "expected 27 cluster telemetry families in %s, got %d", path, len(matches))
-	golden := make(map[string]bool, len(matches))
-	for _, m := range matches {
-		golden["amqp_"+m[1]] = true
+	var reg collectorCatcher
+	metrics.RegisterClusterTelemetry(&reg, func() (cluster.Telemetry, bool) { return cluster.Telemetry{}, false })
+	require.Len(t, reg.collectors, 1, "RegisterClusterTelemetry registers one collector")
+	descs := make(chan *prometheus.Desc, 256)
+	reg.collectors[0].Describe(descs)
+	close(descs)
+	golden := make(map[string]bool)
+	for d := range descs {
+		m := descNameRe.FindStringSubmatch(d.String())
+		require.NotNilf(t, m, "no family name in %s", d)
+		require.Truef(t, strings.HasPrefix(m[1], "amqp_cluster_"), "cluster telemetry family %q lacks the amqp_cluster_ prefix", m[1])
+		require.Falsef(t, golden[m[1]], "cluster telemetry describes %q twice", m[1])
+		golden[m[1]] = true
 	}
+	require.NotEmpty(t, golden, "the cluster telemetry collector describes no family")
 	return golden
 }
+
+// collectorCatcher is a prometheus.Registerer that keeps what it is given, so
+// a test can ask a collector to describe itself without a registry.
+type collectorCatcher struct{ collectors []prometheus.Collector }
+
+func (c *collectorCatcher) Register(col prometheus.Collector) error {
+	c.collectors = append(c.collectors, col)
+	return nil
+}
+
+func (c *collectorCatcher) MustRegister(cols ...prometheus.Collector) {
+	c.collectors = append(c.collectors, cols...)
+}
+
+func (c *collectorCatcher) Unregister(prometheus.Collector) bool { return false }
 
 func loadAllMetricFamilies(t *testing.T) map[string]bool {
 	t.Helper()
@@ -369,14 +395,15 @@ func TestUI_MetricGroupsHomeEveryEmittedFamily(t *testing.T) {
 			strings.Join(homeless, ", "))
 	}
 
-	// The five families the audit found had no home, and the group each must
-	// now land in.
+	// The families an audit found had no home, and the group each must now
+	// land in.
 	want := map[string]string{
 		"amqp_consumer_register_errors_total": "Broker \u2014 consumers",
 		"amqp_deliveries_dropped_total":       "Broker \u2014 messages",
 		"amqp_deliveries_requeued_total":      "Broker \u2014 messages",
 		"amqp_delivery_send_errors_total":     "Broker \u2014 messages",
 		"amqp_publish_refused_total":          "Back-pressure",
+		"amqp_mqtt_live_dropped_total":        "MQTT",
 	}
 	for fam, wantGroup := range want {
 		if !golden[fam] {
@@ -406,6 +433,7 @@ func TestUI_MetricGroupsHomeEveryEmittedFamily(t *testing.T) {
 		"amqp_deliveries_":      {"amqp_deliveries_dropped_total", "amqp_deliveries_requeued_total"},
 		"amqp_delivery_":        {"amqp_delivery_send_errors_total"},
 		"amqp_publish_refused_": {"amqp_publish_refused_total"},
+		"amqp_mqtt_":            {"amqp_mqtt_live_dropped_total"},
 	}
 	for prefix, wantFams := range newPrefixMatches {
 		var gotFams []string
@@ -421,15 +449,21 @@ func TestUI_MetricGroupsHomeEveryEmittedFamily(t *testing.T) {
 				prefix, gotFams, wantFams)
 		}
 	}
+	// Every amqp_cluster_* family, whether the cluster telemetry collector or
+	// the broker's own registry emits it, files under the cluster group, and
+	// no family is claimed by both sources.
 	clusterGolden := loadClusterTelemetryGolden(t)
 	for name := range clusterGolden {
-		if got := metricGroupFor(groups, name); got != "Cluster \u2014 Raft journal" {
-			t.Errorf("cluster family %q grouped as %q, want Cluster \u2014 Raft journal", name, got)
+		if golden[name] {
+			t.Errorf("cluster family %q is in both the cluster telemetry collector and the base inventory", name)
 		}
 	}
-	for name := range golden {
-		if strings.HasPrefix(name, "amqp_cluster_") {
-			t.Errorf("base inventory golden unexpectedly contains cluster family %q", name)
+	for name := range loadAllMetricFamilies(t) {
+		if !strings.HasPrefix(name, "amqp_cluster_") {
+			continue
+		}
+		if got := metricGroupFor(groups, name); got != "Cluster \u2014 Raft journal" {
+			t.Errorf("cluster family %q grouped as %q, want Cluster \u2014 Raft journal", name, got)
 		}
 	}
 }

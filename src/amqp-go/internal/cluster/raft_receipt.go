@@ -293,9 +293,10 @@ func (n *Node) RaftStreamRoom(id uint64, size int64) bool {
 	r := &n.receipts
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.bytes+uint64(size) > raftNodeInboxBytes {
+	frame := uint64(size) //nolint:gosec // size is a decoded frame length, a uint32
+	if r.bytes+frame > raftNodeInboxBytes {
 		return false
 	}
 	inbox := r.groups[group]
-	return inbox == nil || inbox.bytes+uint64(size) <= raftGroupInboxBytes && inbox.count < raftGroupInboxCount
+	return inbox == nil || inbox.bytes+frame <= raftGroupInboxBytes && inbox.count < raftGroupInboxCount
 }

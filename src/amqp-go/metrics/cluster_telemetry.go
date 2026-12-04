@@ -45,15 +45,18 @@ func RegisterClusterTelemetry(reg prometheus.Registerer, source func() (cluster.
 		return prometheus.NewDesc(prometheus.BuildFQName(clusterTelemetryNamespace, "", name), help, labels, nil)
 	}
 	var streams [2][6]*prometheus.Desc
-	for d, direction := range []struct{ name, verb, io string }{
+	directions := [2]struct{ name, verb, io string }{
 		{"sent", "wrote", "Socket writes"}, {"received", "read", "Connection reads"},
-	} {
+	}
+	for d, direction := range directions {
+		// ACKs travel against the frames: the side that wrote the frames read the ACKs.
+		ackVerb := directions[1-d].verb
 		for k, kind := range []struct{ name, help string }{
 			{"frames", "Raft stream frames this node " + direction.verb},
 			{"payload_bytes", "Payload bytes of the Raft stream frames this node " + direction.verb},
 			{"io", direction.io + " of this node's Raft streams"},
-			{"acks", "ACK frames this node " + map[int]string{0: "read", 1: "wrote"}[d] + " for those frames"},
-			{"nacks", "NACK frames this node " + map[int]string{0: "read", 1: "wrote"}[d] + " for those frames"},
+			{"acks", "ACK frames this node " + ackVerb + " for those frames"},
+			{"nacks", "NACK frames this node " + ackVerb + " for those frames"},
 			{"opens", "Raft streams established"},
 		} {
 			streams[d][k] = desc("cluster_raft_stream_"+direction.name+"_"+kind.name+"_total", kind.help, "lane")
@@ -91,7 +94,8 @@ func RegisterClusterTelemetry(reg prometheus.Registerer, source func() (cluster.
 
 		groupsLed:      desc("cluster_raft_groups_led", "Data shards this node currently leads"),
 		watchLostAlive: desc("cluster_peer_watch_lost_alive_total", "Peer watch streams that ended from the peer's side while its process lived"),
-		proposeSend:    desc("cluster_raft_propose_send_seconds", "Leader wait from Raft accepting a proposal to the Ready that sends its entry to the followers"),
+		proposeSend: desc("cluster_raft_propose_send_seconds",
+			"Leader wait from Raft accepting a proposal to the Ready that sends its entry to the followers"),
 
 		appliedEntries: desc("cluster_applied_entries_total", "Entries the queue machines applied, by command kind (exchange for exchange entries)", "kind"),
 		appliedBytes:   desc("cluster_applied_bytes_total", "Bytes of the entries the queue machines applied, by command kind", "kind"),
@@ -173,8 +177,10 @@ func (c *clusterTelemetry) Collect(ch chan<- prometheus.Metric) {
 	gauge(c.groupsLed, float64(t.GroupsLed))
 	counter(c.watchLostAlive, float64(t.WatchLostAlive))
 	ch <- latencyHistogram(c.proposeSend, w.ProposeSend)
-	for d, lanes := range [2][cluster.RaftDataLanes]clusterwire.RaftStreamStats{t.StreamsOut, t.StreamsIn} {
-		for lane, s := range lanes {
+	streams := [2]*[cluster.RaftDataLanes]clusterwire.RaftStreamStats{&t.StreamsOut, &t.StreamsIn}
+	for d, lanes := range streams {
+		for lane := range lanes {
+			s := &lanes[lane]
 			for k, value := range [6]uint64{s.Frames, s.Bytes, s.IO, s.Acks, s.Nacks, s.Opens} {
 				ch <- prometheus.MustNewConstMetric(c.streams[d][k], prometheus.CounterValue, float64(value), strconv.Itoa(lane))
 			}

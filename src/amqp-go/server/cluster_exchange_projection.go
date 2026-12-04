@@ -5,6 +5,7 @@ import (
 	"maps"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // ExchangeProjection is this node's local copy of the exchanges of every data shard it
@@ -52,6 +53,10 @@ const (
 	routeReadSources
 )
 
+// routeReadSourceNames are metric label values. The exchange reply code spelled "missing" is a
+// separate vocabulary, so neither names the other's constant.
+//
+//nolint:goconst // label values, not the exchange reply code of the same spelling
 var routeReadSourceNames = [routeReadSources]string{"local", "no_replica", "unseeded", "not_fresh", "floor", "missing"}
 
 func NewExchangeProjection() *ExchangeProjection { return new(ExchangeProjection) }
@@ -158,6 +163,12 @@ func (b *ClusterBroker) raiseExchangeFloor(name string, rev uint64) {
 // localExchange answers a publish-path describe from the node's projection, or says why it
 // cannot. It never reports an exchange missing: the local copy may simply not have it yet.
 func (b *ClusterBroker) localExchange(name string) (clusterExchange, routeReadSource) {
+	return b.projectedExchange(name, true)
+}
+
+// projectedExchange reads name from the node's projection. atFloor holds the read to the
+// shard's floor, as a publish needs; without it any applied copy answers.
+func (b *ClusterBroker) projectedExchange(name string, atFloor bool) (clusterExchange, routeReadSource) {
 	if b.exchangeViews == nil {
 		return clusterExchange{}, routeReadNoReplica
 	}
@@ -170,12 +181,14 @@ func (b *ClusterBroker) localExchange(name string) (clusterExchange, routeReadSo
 	if !running || view == nil {
 		return clusterExchange{}, routeReadNotFresh
 	}
-	floor := slot.floor.Load()
-	if floor == 0 {
-		return clusterExchange{}, routeReadUnseeded
-	}
-	if view.rev < floor-1 {
-		return clusterExchange{}, routeReadFloor
+	if atFloor {
+		floor := slot.floor.Load()
+		if floor == 0 {
+			return clusterExchange{}, routeReadUnseeded
+		}
+		if view.rev < floor-1 {
+			return clusterExchange{}, routeReadFloor
+		}
 	}
 	exchange, exists := view.exchanges[name]
 	if !exists {
@@ -199,4 +212,88 @@ func (b *ClusterBroker) describeForPublish(ctx context.Context, name string) (cl
 		return clusterExchangeReply{Exchange: exchange}, nil
 	}
 	return b.exchange(ctx, name, clusterExchangeCommand{Kind: exchangeDescribe})
+}
+
+// describeForDeadLetter describes an exchange a dead letter routes through. RabbitMQ's
+// dead-letter worker routes on its own node's projection at whatever that node has applied,
+// and so does this. The floor does not apply: no client on this node waits to see its own
+// change in a dead letter's route, and a copy behind the leader routes the way a RabbitMQ node
+// that has not applied the change yet would. Only an exchange the copy lacks, or a node
+// without a running replica of its shard, takes the fenced read.
+//
+// That read is never cut off at a fixed time. ctx bounds it and ends only with the worker;
+// wait bounds how long this round waits for it. A read the round stops waiting for goes on,
+// and a later round takes its answer, so a fence slower than any wait still routes the dead
+// letter instead of failing every round. An answer is only as good as its age, though: once
+// the local copy answers for the exchange, a parked answer is dropped, and one that finished
+// more than clusterDeadLetterReadRetention ago is discarded for a fresh read. Otherwise an
+// answer nobody took could route a dead letter on bindings long since changed.
+func (b *ClusterBroker) describeForDeadLetter(ctx, wait context.Context, name string) (clusterExchangeReply, error) {
+	reads := &b.deadLetterReads
+	if exchange, source := b.projectedExchange(name, false); source == routeReadLocal {
+		reads.forget(name)
+		return clusterExchangeReply{Exchange: exchange}, nil
+	}
+	reads.mu.Lock()
+	read := reads.inFlight[name]
+	if read != nil && read.stale(time.Now()) {
+		read = nil
+	}
+	if read == nil {
+		read = &deadLetterExchangeRead{done: make(chan struct{})}
+		if reads.inFlight == nil {
+			reads.inFlight = make(map[string]*deadLetterExchangeRead)
+		}
+		reads.inFlight[name] = read
+		go func() {
+			read.reply, read.err = b.exchange(ctx, name, clusterExchangeCommand{Kind: exchangeDescribe})
+			read.finished = time.Now()
+			close(read.done)
+		}()
+	}
+	reads.mu.Unlock()
+	select {
+	case <-read.done:
+		reads.mu.Lock()
+		if reads.inFlight[name] == read {
+			delete(reads.inFlight, name)
+		}
+		reads.mu.Unlock()
+		return read.reply, read.err
+	case <-wait.Done():
+		return clusterExchangeReply{}, wait.Err()
+	}
+}
+
+// deadLetterExchangeReads are the fenced exchange reads the dead-letter workers have in
+// flight, at most one per exchange, which every worker that needs it shares.
+type deadLetterExchangeReads struct {
+	mu       sync.Mutex
+	inFlight map[string]*deadLetterExchangeRead
+}
+
+// forget drops the read of name: the local copy answers for it now, and a later round that
+// needs the fenced read again must not take an answer from before.
+func (r *deadLetterExchangeReads) forget(name string) {
+	r.mu.Lock()
+	delete(r.inFlight, name)
+	r.mu.Unlock()
+}
+
+type deadLetterExchangeRead struct {
+	done     chan struct{}
+	reply    clusterExchangeReply
+	err      error
+	finished time.Time // set before done closes
+}
+
+// stale reports whether the read finished more than clusterDeadLetterReadRetention ago. A
+// read still in flight is never stale.
+func (r *deadLetterExchangeRead) stale(now time.Time) bool {
+	select {
+	case <-r.done:
+		return now.Sub(r.finished) > clusterDeadLetterReadRetention
+	default:
+		return false
+	}
 }

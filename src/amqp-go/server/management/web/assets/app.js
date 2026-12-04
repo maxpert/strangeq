@@ -2631,6 +2631,7 @@
     ["Resources", ["amqp_disk_", "amqp_memory_", "amqp_goroutines_", "amqp_file_descriptors_", "amqp_resource_alarm_"]],
     ["Authentication", ["amqp_auth_failures_"]],
     ["Transactions", ["amqp_transactions_"]],
+    ["MQTT", ["amqp_mqtt_"]],
     ["Server", ["amqp_server_", "amqp_build_info", "amqp_panics_", "amqp_shutdown_", "amqp_storage_close_"]],
     ["Management surface", ["amqp_management_"]],
     ["Cluster \u2014 Raft journal", ["amqp_cluster_"]],

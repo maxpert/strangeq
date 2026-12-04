@@ -42,13 +42,13 @@ func BenchmarkClassicSessionDrain(b *testing.B) {
 	for _, size := range []int{1 << 10, 64 << 10} {
 		b.Run(fmt.Sprintf("%dKiB", size>>10), func(b *testing.B) {
 			var counter *claimSettleCounter
-			h := startClusterMQTT(b, cluster.Config{ProcessDurability: true}, func(node *cluster.Node) server.ClusterSubmitter {
+			h := startClusterMQTT(b, &cluster.Config{ProcessDurability: true}, func(node *cluster.Node) server.ClusterSubmitter {
 				counter = &claimSettleCounter{Node: node}
 				return counter
 			})
 			const topic = "bench/drain"
 			expiry := uint32(60)
-			sub, subReader := h.connect(b, "drain-sub", Properties{SessionExpiryInterval: &expiry})
+			sub, subReader := h.connect(b, "drain-sub", &Properties{SessionExpiryInterval: &expiry})
 			h.subscribe(b, sub, subReader, "drain-sub", topic)
 			pub, pubReader := h.dial(b, "drain-pub", 0)
 			deadline := time.Now().Add(5 * time.Minute)

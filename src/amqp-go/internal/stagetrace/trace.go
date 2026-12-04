@@ -35,7 +35,7 @@ var (
 
 // SetSampleEvery traces one message in n; n <= 0 turns tracing off.
 func SetSampleEvery(n int) {
-	every.Store(uint32(min(max(n, 0), math.MaxUint32)))
+	every.Store(uint32(min(max(int64(n), 0), math.MaxUint32)))
 }
 
 // SampleEvery is the current rate; 0 means off.
@@ -57,7 +57,7 @@ func Clock() int64 {
 // Sample decides at random whether to trace the next message.
 func Sample() bool {
 	n := every.Load()
-	return n != 0 && (n == 1 || rand.Uint32N(n) == 0)
+	return n != 0 && (n == 1 || rand.Uint32N(n) == 0) //nolint:gosec // G404: trace sampling, not a secret
 }
 
 // sampleReplica decides whether a replica traces the MsgApp it is stepping.
@@ -67,7 +67,7 @@ func sampleReplica() bool {
 		return false
 	}
 	n = max(n/replicaRatio, 1)
-	return n == 1 || rand.Uint32N(n) == 0
+	return n == 1 || rand.Uint32N(n) == 0 //nolint:gosec // G404: trace sampling, not a secret
 }
 
 // SampledID decides by id, so stages that only see the id agree on it without

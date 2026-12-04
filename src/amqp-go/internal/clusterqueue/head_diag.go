@@ -6,7 +6,8 @@ package clusterqueue
 func (m *Machine) HeadLeaseSplits() int {
 	splits := 0
 	count := func(message messageState) {
-		if cold := message.cold; cold != nil && cold.head != nil && (cold.head.start != cold.ref.SpanStart || cold.head.end() != cold.ref.SpanEnd) {
+		if cold := message.cold; cold != nil && cold.head != nil &&
+			(cold.head.start != cold.ref.SpanStart || cold.head.end() != cold.ref.SpanEnd) {
 			splits++
 		}
 	}

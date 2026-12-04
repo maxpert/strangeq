@@ -81,6 +81,16 @@ func (s *journalSegmentStorage) holdSpanLocked(base int64, span journalRetiremen
 		s.heldRanges++
 		s.reads.Add(1)
 	}
+	s.fileHeldSetLocked(base, groups, span.group, set, grown)
+	return nil
+}
+
+// fileHeldSetLocked installs set as group's held ranges in the extent at base, whose
+// group map is groups (nil when the extent holds nothing yet), and charges grown bytes to
+// group. The caller holds s.mu.
+func (s *journalSegmentStorage) fileHeldSetLocked(
+	base int64, groups map[uint64]*journalHeldSet, group uint64, set *journalHeldSet, grown int64,
+) {
 	if groups == nil {
 		if s.retainedByExtent == nil {
 			s.retainedByExtent = make(map[int64]map[uint64]*journalHeldSet)
@@ -88,12 +98,11 @@ func (s *journalSegmentStorage) holdSpanLocked(base int64, span journalRetiremen
 		groups = make(map[uint64]*journalHeldSet)
 		s.retainedByExtent[base] = groups
 	}
-	groups[span.group] = set
+	groups[group] = set
 	if s.heldByGroupBytes == nil {
 		s.heldByGroupBytes = make(map[uint64]int64)
 	}
-	s.heldByGroupBytes[span.group] += grown
-	return nil
+	s.heldByGroupBytes[group] += grown
 }
 
 // releaseSpanLocked drops n holds on span inside the extent at base. When it

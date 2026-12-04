@@ -9,6 +9,15 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
 
+// Label names that several families share.
+const (
+	labelReason = "reason"
+	labelState  = "state"
+	labelPath   = "path"
+	labelFrom   = "from"
+	labelTo     = "to"
+)
+
 // Collector holds all Prometheus metrics for the AMQP server.
 //
 // Cardinality: per-queue series = 4 gauges (ready, unacknowledged, total,
@@ -260,17 +269,17 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 	// One counter per place a cluster publish can read its exchange from: the node's own
 	// projection, or a fenced read of the shard leader for the reason named.
 	routeReadStats := &atomic.Value{}
-	for _, read := range [][2]string{{"local", ""}, {"fenced", "no_replica"}, {"fenced", "unseeded"},
-		{"fenced", "not_fresh"}, {"fenced", "floor"}, {"fenced", "missing"}} {
-		key := read[1]
-		if key == "" {
-			key = read[0]
+	for _, reason := range []string{"", "no_replica", "unseeded", "not_fresh", "floor", "missing"} {
+		source, key := "fenced", reason
+		if reason == "" {
+			source = "local"
+			key = source
 		}
 		factory.NewCounterFunc(prometheus.CounterOpts{
 			Namespace:   namespace,
 			Name:        "cluster_route_reads_total",
 			Help:        "Exchange reads on the cluster publish path, by where the answer came from and why a read was fenced",
-			ConstLabels: prometheus.Labels{"source": read[0], "reason": read[1]},
+			ConstLabels: prometheus.Labels{"source": source, labelReason: reason},
 		}, func() float64 {
 			if fn, ok := routeReadStats.Load().(func() map[string]uint64); ok && fn != nil {
 				return float64(fn()[key])
@@ -529,13 +538,13 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 			Namespace: namespace,
 			Name:      "messages_dropped_total",
 			Help:      "DEPRECATED IN PLACE: unbounded queue label, no writer. Use publish_refused_total / deliveries_dropped_total.",
-		}, []string{"queue", "reason"}),
+		}, []string{"queue", labelReason}),
 
 		AuthFailuresTotal: factory.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace,
 			Name:      "auth_failures_total",
 			Help:      "Total number of refused authentication attempts by reason",
-		}, []string{"reason"}),
+		}, []string{labelReason}),
 
 		ResourceAlarmActive: factory.NewGaugeVec(prometheus.GaugeOpts{
 			Namespace: namespace,
@@ -646,7 +655,7 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 			Namespace:   namespace,
 			Name:        "mqtt_live_dropped_total",
 			Help:        "QoS 0 messages dropped for live MQTT (SSE) subscribers whose socket was busy with a full backlog",
-			ConstLabels: prometheus.Labels{"reason": "qos0_backlog"},
+			ConstLabels: prometheus.Labels{labelReason: "qos0_backlog"},
 		}, func() float64 {
 			if fn, ok := mqttLiveDropStats.Load().(func() uint64); ok && fn != nil {
 				return float64(fn())
@@ -658,7 +667,7 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 			Namespace: namespace,
 			Name:      "publish_refused_total",
 			Help:      "Publishes refused by the broker after routing, by bounded reason (x_max_length|unresolved)",
-		}, []string{"reason"}),
+		}, []string{labelReason}),
 		ConsumerRegisterErrorsTotal: factory.NewCounter(prometheus.CounterOpts{
 			Namespace: namespace,
 			Name:      "consumer_register_errors_total",
@@ -678,12 +687,12 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 			Namespace: namespace,
 			Name:      "deliveries_requeued_total",
 			Help:      "Deliveries requeued after a delivery-path failure, by bounded reason (write_error)",
-		}, []string{"reason"}),
+		}, []string{labelReason}),
 		DeliveriesDroppedTotal: factory.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace,
 			Name:      "deliveries_dropped_total",
 			Help:      "Deliveries dropped without requeue, by bounded reason (consumer_removed); a message-loss signal",
-		}, []string{"reason"}),
+		}, []string{labelReason}),
 		ReaderPausedTotal: factory.NewCounter(prometheus.CounterOpts{
 			Namespace: namespace,
 			Name:      "reader_paused_total",
@@ -1040,6 +1049,6 @@ func (c *Collector) RecordChannelError(errorType string) {
 
 // RecordMessageDropped records a dropped message
 func (c *Collector) RecordMessageDropped(queueName, reason string) {
-	labels := prometheus.Labels{"queue": queueName, "reason": reason}
+	labels := prometheus.Labels{"queue": queueName, labelReason: reason}
 	c.MessagesDroppedTotal.With(labels).Inc()
 }

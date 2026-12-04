@@ -325,7 +325,7 @@ func (w *journalWriter) run() {
 			}
 			if w.fanout.n != 0 && !w.fanoutMaintenanceDue(maintain) {
 				busyUntil = time.Now()
-				w.stats.busyNanos.Add(uint64(busyUntil.Sub(busySince)))
+				w.stats.busyNanos.Add(uint64(busyUntil.Sub(busySince))) //nolint:gosec // monotonic elapsed time is never negative
 				continue
 			}
 			if err := w.drainFanout(); err != nil {
@@ -358,7 +358,7 @@ func (w *journalWriter) run() {
 			}
 		}
 		busyUntil = time.Now()
-		w.stats.busyNanos.Add(uint64(busyUntil.Sub(busySince)))
+		w.stats.busyNanos.Add(uint64(busyUntil.Sub(busySince))) //nolint:gosec // monotonic elapsed time is never negative
 	}
 	if w.fanout != nil {
 		if err := w.drainFanout(); err != nil {
@@ -395,6 +395,8 @@ func (w *journalWriter) writeBatch(batch []journalRequest) error {
 
 // writeFrames encodes and writes the batch's frame, without its sync.
 // beforeWrite, when set, sees the frame size before the write.
+//
+//nolint:gocyclo // Journal writer hot path: encode, CRC reuse and write stay in one pass over the batch.
 func (w *journalWriter) writeFrames(batch []journalRequest, beforeWrite func(int64) error) (bool, error) {
 	records := make([]journalRecord, 0, len(batch))
 	var syncRequired bool

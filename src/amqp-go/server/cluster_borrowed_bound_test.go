@@ -42,7 +42,7 @@ func TestQueuedAcksCommitWhileBorrowedReadStalls(t *testing.T) {
 			for _, w := range wireTags {
 				ref, ok := wire.ResolveWireTag(w)
 				require.True(t, ok)
-				outcome, count := r.db.queueSettle(wire, []uint64{w}, ref, clusterqueue.AckMessage, false, 0)
+				outcome, count := r.db.queueSettle(wire, []uint64{w}, ref, clusterqueue.AckMessage, false, []int64{0})
 				require.Equal(t, settleQueued, outcome)
 				require.Equal(t, 1, count)
 			}

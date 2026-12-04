@@ -140,6 +140,38 @@ func (n *Node) WaitCommand(ctx context.Context, data []byte) ([]byte, error) {
 	return encodeReply(n.executeWait(ctx, id, data[8:], nil, false)), nil
 }
 
+// waitObserver decodes a wait for shard id: an assignment request when the
+// incarnation is 0 and assignments are on, else a queue and its incarnation.
+// It returns the readiness check WaitApplied runs, or nil when data is not a
+// valid wait on that shard.
+func (n *Node) waitObserver(id uint64, data []byte) func(clusterraft.Machine) (bool, error) {
+	incarnation := clusterqueue.QueueID(binary.BigEndian.Uint64(data[:8]))
+	if incarnation == 0 && n.cfg.ExperimentalAssignments {
+		request, err := clusterqueue.DecodeAssignmentRequest(data[8:])
+		if err != nil || groupFor(request.Queue, n.cfg.Shards) != id {
+			return nil
+		}
+		return func(machine clusterraft.Machine) (bool, error) {
+			readiness, ok := machine.(assignmentReadinessMachine)
+			if !ok {
+				return false, errInvalidWait
+			}
+			return readiness.AssignmentReady(request)
+		}
+	}
+	queue := string(data[8:])
+	if !validWaitQueue(queue, incarnation) || groupFor(queue, n.cfg.Shards) != id {
+		return nil
+	}
+	return func(machine clusterraft.Machine) (bool, error) {
+		readiness, ok := machine.(queueReadinessMachine)
+		if !ok {
+			return false, errInvalidWait
+		}
+		return readiness.QueueReady(queue, incarnation)
+	}
+}
+
 // executeWait serves a readiness wait on a shard this node leads. withNode
 // also ends the wait when the node closes.
 func (n *Node) executeWait(ctx context.Context, id uint64, data []byte, local *localAssignmentResult, withNode bool) reply {
@@ -149,32 +181,9 @@ func (n *Node) executeWait(ctx context.Context, id uint64, data []byte, local *l
 	if len(data) > 8 && data[8] == assignmentPollTag && binary.BigEndian.Uint64(data[:8]) == 0 {
 		return n.executeAssignmentPoll(ctx, id, data[9:], local)
 	}
-	var observe func(clusterraft.Machine) (bool, error)
-	incarnation := clusterqueue.QueueID(binary.BigEndian.Uint64(data[:8]))
-	if incarnation == 0 && n.cfg.ExperimentalAssignments {
-		request, err := clusterqueue.DecodeAssignmentRequest(data[8:])
-		if err != nil || groupFor(request.Queue, n.cfg.Shards) != id {
-			return reply{code: invalidRead}
-		}
-		observe = func(machine clusterraft.Machine) (bool, error) {
-			readiness, ok := machine.(assignmentReadinessMachine)
-			if !ok {
-				return false, errInvalidWait
-			}
-			return readiness.AssignmentReady(request)
-		}
-	} else {
-		queue := string(data[8:])
-		if !validWaitQueue(queue, incarnation) || groupFor(queue, n.cfg.Shards) != id {
-			return reply{code: invalidRead}
-		}
-		observe = func(machine clusterraft.Machine) (bool, error) {
-			readiness, ok := machine.(queueReadinessMachine)
-			if !ok {
-				return false, errInvalidWait
-			}
-			return readiness.QueueReady(queue, incarnation)
-		}
+	observe := n.waitObserver(id, data)
+	if observe == nil {
+		return reply{code: invalidRead}
 	}
 	group := n.group(id)
 	if group == nil {
@@ -195,7 +204,12 @@ func (n *Node) executeWait(ctx context.Context, id uint64, data []byte, local *l
 		wait, cancel = withinBound(ctx, requestTimeout/5)
 	}
 	defer cancel()
-	err := group.WaitApplied(wait, observe)
+	return waitReply(ctx, group, group.WaitApplied(wait, observe))
+}
+
+// waitReply is the reply to a wait that group's WaitApplied ended with err. A
+// deadline is an idle wait only while the caller's own ctx is still live.
+func waitReply(ctx context.Context, group *clusterraft.Group, err error) reply {
 	switch {
 	case err == nil:
 		return reply{}

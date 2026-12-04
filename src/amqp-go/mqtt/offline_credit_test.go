@@ -68,7 +68,7 @@ func (n *commandRecorder) since(mark int) []sessionCommand {
 
 func startRecordedClassicMQTT(t *testing.T) (*clusterMQTTHarness, *commandRecorder) {
 	var recorder *commandRecorder
-	h := startClusterMQTT(t, cluster.Config{ProcessDurability: true}, func(node *cluster.Node) server.ClusterSubmitter {
+	h := startClusterMQTT(t, &cluster.Config{ProcessDurability: true}, func(node *cluster.Node) server.ClusterSubmitter {
 		recorder = &commandRecorder{Node: node}
 		return recorder
 	})
@@ -95,7 +95,7 @@ func testClassicCreditAtPubAck(t *testing.T, receiveMaximum *uint16) {
 
 	const clientID, topic = "classic-credit", "classic/credit"
 	expiry := uint32(60)
-	sub, subReader := h.connect(t, clientID, Properties{SessionExpiryInterval: &expiry, ReceiveMaximum: receiveMaximum})
+	sub, subReader := h.connect(t, clientID, &Properties{SessionExpiryInterval: &expiry, ReceiveMaximum: receiveMaximum})
 	h.subscribe(t, sub, subReader, clientID, topic)
 	pub, pubReader := h.dial(t, "classic-credit-publisher", 0)
 	for id := uint16(1); id <= DefaultPrefetch+1; id++ {
@@ -147,7 +147,7 @@ func TestClassicSessionQueueSettlesOnTheNextClaim(t *testing.T) {
 
 	const clientID, topic, backlog = "classic-fold", "classic/fold", 640
 	expiry := uint32(60)
-	sub, subReader := h.connect(t, clientID, Properties{SessionExpiryInterval: &expiry})
+	sub, subReader := h.connect(t, clientID, &Properties{SessionExpiryInterval: &expiry})
 	h.subscribe(t, sub, subReader, clientID, topic)
 	pub, pubReader := h.dial(t, "classic-fold-publisher", 0)
 	// The subscriber reads nothing until the backlog is queued: the first

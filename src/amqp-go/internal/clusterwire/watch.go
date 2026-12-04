@@ -37,13 +37,13 @@ const (
 // server's WriteTimeout never cuts it. Frame 0 is the status payload whatever
 // the node's readiness: readiness is a field of it.
 func (s *Server) serveWatch(w http.ResponseWriter, req *http.Request, auth credentials) {
-	statuser, ok := s.handler.(statusHandler)
+	status, ok := s.handler.(statusHandler)
 	if !ok {
 		http.NotFound(w, req)
 		return
 	}
 	ctx := req.Context()
-	frame, err := statuser.PeerStatus(ctx)
+	frame, err := status.PeerStatus(ctx)
 	if err != nil || len(frame) > maxStatusBodyBytes {
 		http.Error(w, "peer operation failed", http.StatusServiceUnavailable)
 		return
@@ -68,7 +68,7 @@ func (s *Server) serveWatch(w http.ResponseWriter, req *http.Request, auth crede
 		return
 	}
 	w.WriteHeader(http.StatusOK)
-	if !write(binary.BigEndian.AppendUint32(nil, uint32(len(frame))), frame) {
+	if !write(binary.BigEndian.AppendUint32(nil, uint32(len(frame))), frame) { //nolint:gosec // frame <= maxStatusBodyBytes
 		return
 	}
 	beat := time.NewTicker(watchHeartbeat)
@@ -90,6 +90,8 @@ func (s *Server) serveWatch(w http.ResponseWriter, req *http.Request, auth crede
 // stream's end is its connection's end, and no client-wide timeout, so the
 // stream outlives cfg.Timeout. The response header timeout bounds the wait
 // for frame 0.
+//
+//nolint:gocritic // cfg by value, as newHTTPClient and its siblings take it; built once per Client.
 func newWatchHTTPClient(cfg Config) *http.Client {
 	client := newHTTPClient(cfg)
 	client.Timeout = 0
@@ -138,9 +140,9 @@ func (c *Client) watchVersion(ctx context.Context, address string, version uint8
 	if err := validateAddress(address, false, cleartext); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrUnsent, err), false
 	}
-	scheme := "https"
+	scheme := schemeHTTPS
 	if cleartext {
-		scheme = "http"
+		scheme = schemeHTTP
 	}
 	target := url.URL{Scheme: scheme, Host: address, Path: watchPath}
 	streamCtx, cancel := context.WithCancel(ctx)
@@ -165,7 +167,8 @@ func (c *Client) watchVersion(ctx context.Context, address string, version uint8
 	trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
 		stream.Remote = info.Conn.RemoteAddr().String()
 	}}
-	response, err := c.watch.Do(req.WithContext(httptrace.WithClientTrace(streamCtx, trace)))
+	// The body becomes stream.body, which WatchStream.Close closes on every path.
+	response, err := c.watch.Do(req.WithContext(httptrace.WithClientTrace(streamCtx, trace))) //nolint:bodyclose // closed by WatchStream.Close
 	if err != nil {
 		return fail(err)
 	}
@@ -203,7 +206,7 @@ var ErrWatchSilent = errors.New("peer watch fell silent")
 
 // Wait blocks until the stream ends. lost reports an end this side did not
 // cause: the peer's side failed it (EOF, reset, TLS or HTTP/2 error alike).
-// Own ends, a cancelled ctx, Close, or the silence deadline, are not losses.
+// Own ends, a canceled ctx, Close, or the silence deadline, are not losses.
 func (w *WatchStream) Wait() (lost bool, err error) {
 	defer w.Close()
 	var buf [64]byte

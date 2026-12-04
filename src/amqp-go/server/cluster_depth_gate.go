@@ -429,7 +429,9 @@ func (t *clusterDepthTracker) hold(queue string, describe func(context.Context, 
 }
 
 // wake subscribes a parked reader to queue's gate, as protocol.DepthGate.Wake.
-func (t *clusterDepthTracker) wake(queue string, describe func(context.Context, string) (clusterqueue.QueueInfo, error)) (<-chan struct{}, time.Duration) {
+func (t *clusterDepthTracker) wake(
+	queue string, describe func(context.Context, string) (clusterqueue.QueueInfo, error),
+) (<-chan struct{}, time.Duration) {
 	now := t.now()
 	t.mu.Lock()
 	defer t.mu.Unlock()

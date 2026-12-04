@@ -98,7 +98,9 @@ func (s *Server) handleBasicPublish(conn *protocol.Connection, channelID uint16,
 // handleBasicPublishWithBurst starts a publish whose method frame the reader
 // parsed at readAt (stagetrace's clock). A cluster burst samples it for the
 // stage trace.
-func (s *Server) handleBasicPublishWithBurst(conn *protocol.Connection, channelID uint16, payload []byte, readAt int64, publishes *clusterPublishBurst) error {
+func (s *Server) handleBasicPublishWithBurst(
+	conn *protocol.Connection, channelID uint16, payload []byte, readAt int64, publishes *clusterPublishBurst,
+) error {
 	// Deserialize the basic.publish method
 	publishMethod := protocol.GetBasicPublishMethod()
 	err := publishMethod.Deserialize(payload)

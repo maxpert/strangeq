@@ -67,11 +67,11 @@ type clusterMQTTHarness struct {
 
 // startClusterMQTT serves MQTT over a local cluster node. The offline queues
 // submit through wrap's submitter, so a test can hold chosen commands.
-func startClusterMQTT(t testing.TB, cfg cluster.Config, wrap func(*cluster.Node) server.ClusterSubmitter, opts ...func(*Config)) *clusterMQTTHarness {
+func startClusterMQTT(t testing.TB, cfg *cluster.Config, wrap func(*cluster.Node) server.ClusterSubmitter, opts ...func(*Config)) *clusterMQTTHarness {
 	t.Helper()
 	cfg.Directory, cfg.Shards, cfg.EnableMQTTGroup = t.TempDir(), 1, true
 	cfg.NewMachine = func(uint64) clusterraft.Machine { return server.NewClusterHotPayloadMachine(nil) }
-	node, err := cluster.OpenLocal(cfg)
+	node, err := cluster.OpenLocal(*cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, node.Close()) })
 	queue := NewClusterQueueStore(server.NewClusterBroker(wrap(node)))
@@ -93,11 +93,11 @@ func startClusterMQTT(t testing.TB, cfg cluster.Config, wrap func(*cluster.Node)
 
 func (h *clusterMQTTHarness) dial(t testing.TB, clientID string, expiry uint32) (net.Conn, *bufio.Reader) {
 	t.Helper()
-	return h.connect(t, clientID, Properties{SessionExpiryInterval: &expiry})
+	return h.connect(t, clientID, &Properties{SessionExpiryInterval: &expiry})
 }
 
 // connect opens an MQTT 5 session with the given CONNECT properties.
-func (h *clusterMQTTHarness) connect(t testing.TB, clientID string, props Properties) (net.Conn, *bufio.Reader) {
+func (h *clusterMQTTHarness) connect(t testing.TB, clientID string, props *Properties) (net.Conn, *bufio.Reader) {
 	t.Helper()
 	conn, err := net.DialTimeout("tcp", h.srv.Addr().String(), 5*time.Second)
 	require.NoError(t, err)
@@ -106,7 +106,7 @@ func (h *clusterMQTTHarness) connect(t testing.TB, clientID string, props Proper
 	reader := bufio.NewReader(conn)
 	require.NoError(t, WritePacket(conn, &ConnectPacket{
 		ProtocolName: "MQTT", ProtocolLevel: ProtocolMQTT50, ClientID: clientID, CleanStart: true,
-		Properties: props,
+		Properties: *props,
 	}, ProtocolMQTT50))
 	reply, err := ReadPacket(reader, ProtocolMQTT50, DefaultMaxPacketSize)
 	require.NoError(t, err)
@@ -139,7 +139,7 @@ func (h *clusterMQTTHarness) session(t *testing.T, clientID string) *clientSessi
 
 func TestBufferedQoS1PublishesWaitForDurabilityAndKeepPacketOrder(t *testing.T) {
 	var gated *gatedQueuePublishSubmitter
-	h := startClusterMQTT(t, cluster.Config{}, func(node *cluster.Node) server.ClusterSubmitter {
+	h := startClusterMQTT(t, &cluster.Config{}, func(node *cluster.Node) server.ClusterSubmitter {
 		gated = &gatedQueuePublishSubmitter{
 			node: node, holdSingles: true, started: make(chan struct{}, 1), release: make(chan struct{}),
 		}
@@ -230,7 +230,7 @@ func TestBufferedQoS1PublishesWaitForDurabilityAndKeepPacketOrder(t *testing.T) 
 // 15 packets and waited for their outcomes (rca-large M-1).
 func TestBufferedQoS1ReaderStagesLargeWindowDuringFirstCommit(t *testing.T) {
 	var gated *gatedQueuePublishSubmitter
-	h := startClusterMQTT(t, cluster.Config{}, func(node *cluster.Node) server.ClusterSubmitter {
+	h := startClusterMQTT(t, &cluster.Config{}, func(node *cluster.Node) server.ClusterSubmitter {
 		gated = &gatedQueuePublishSubmitter{
 			node: node, holdSingles: true, started: make(chan struct{}, 1), release: make(chan struct{}),
 		}

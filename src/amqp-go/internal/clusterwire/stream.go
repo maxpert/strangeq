@@ -133,7 +133,7 @@ type RaftStreamAck struct {
 func (a *RaftStreamAck) Status() []byte { return a.status[:a.statusBytes] }
 
 func encodeStreamAck(dst *[streamAckBytes]byte, cursor, nackSeq uint64, nack bool, status []byte) {
-	*dst = [streamAckBytes]byte{streamFrameAck, byte(len(status))}
+	*dst = [streamAckBytes]byte{streamFrameAck, byte(len(status))} //nolint:gosec // callers cap status at MaxRaftStreamStatus
 	if nack {
 		dst[0] = streamFrameNack
 	}
@@ -185,7 +185,8 @@ func appendStreamFrame(dst []byte, seq uint64, epoch uint32, group uint64, messa
 	if group == 0 || len(messages) == 0 || len(messages) > maxBatch {
 		return dst, errBatch
 	}
-	out := append(dst[:0], make([]byte, streamHeaderBytes)...)
+	out := dst[:0]
+	out = append(out, make([]byte, streamHeaderBytes)...)
 	var flags byte
 	for _, msg := range messages {
 		if msg == nil {
@@ -207,11 +208,11 @@ func appendStreamFrame(dst []byte, seq uint64, epoch uint32, group uint64, messa
 		if int64(len(out)-streamHeaderBytes) > limit {
 			return dst, ErrTooLarge
 		}
-		binary.BigEndian.PutUint32(out[at:], uint32(size))
+		binary.BigEndian.PutUint32(out[at:], uint32(size)) //nolint:gosec // size <= limit, MaxBodyBytes <= 1 GiB
 	}
 	out[0], out[1] = streamFrameData, flags
-	binary.BigEndian.PutUint16(out[2:4], uint16(len(messages)))
-	binary.BigEndian.PutUint32(out[4:8], uint32(len(out)-streamHeaderBytes))
+	binary.BigEndian.PutUint16(out[2:4], uint16(len(messages)))              //nolint:gosec // len(messages) <= maxBatch
+	binary.BigEndian.PutUint32(out[4:8], uint32(len(out)-streamHeaderBytes)) //nolint:gosec // payload <= limit, MaxBodyBytes <= 1 GiB
 	binary.BigEndian.PutUint64(out[8:16], group)
 	binary.BigEndian.PutUint32(out[16:20], epoch)
 	binary.BigEndian.PutUint64(out[20:28], seq)
@@ -230,14 +231,16 @@ func encodeStreamHello(sender, receiver uint64, lane uint8, generation uint32) [
 
 // streamGenerationNewer orders dial generations in serial-number arithmetic,
 // so the 32 bits may wrap.
-func streamGenerationNewer(generation, than uint32) bool { return int32(generation-than) > 0 }
+func streamGenerationNewer(generation, than uint32) bool {
+	return int32(generation-than) > 0 //nolint:gosec // serial-number arithmetic wraps on purpose
+}
 
 // NextRaftStreamGeneration is the generation of a lane's next dial after
 // previous (0 before the first). It follows the clock in milliseconds, so a
 // restarted sender's dials are newer than the ones of its last life, and it
 // never repeats within a life.
 func NextRaftStreamGeneration(previous uint32) uint32 {
-	generation := uint32(time.Now().UnixMilli())
+	generation := uint32(time.Now().UnixMilli()) //nolint:gosec // the 32-bit generation wraps on purpose
 	if previous != 0 && !streamGenerationNewer(generation, previous) {
 		generation = previous + 1
 	}
@@ -335,10 +338,13 @@ type RaftStream struct {
 // node receiver. generation must be newer than that of the lane's last dial
 // (NextRaftStreamGeneration). The peer proved the cluster token before it
 // returns.
-func (c *Client) OpenRaftStream(ctx context.Context, address string, sender, receiver uint64, lane uint8, generation uint32, counters *RaftStreamCounters) (*RaftStream, error) {
+func (c *Client) OpenRaftStream(
+	ctx context.Context, address string, sender, receiver uint64, lane uint8, generation uint32, counters *RaftStreamCounters,
+) (*RaftStream, error) {
 	candidates := c.protocolCandidates(address)
 	for i, version := range candidates {
-		stream, err, retryAuth := c.openRaftStream(ctx, address, encodeStreamHello(sender, receiver, lane, generation), version, i+1 < len(candidates), counters)
+		hello := encodeStreamHello(sender, receiver, lane, generation)
+		stream, err, retryAuth := c.openRaftStream(ctx, address, hello, version, i+1 < len(candidates), counters)
 		if retryAuth {
 			continue
 		}
@@ -350,7 +356,10 @@ func (c *Client) OpenRaftStream(ctx context.Context, address string, sender, rec
 	return nil, &HTTPStatusError{StatusCode: http.StatusUnauthorized}
 }
 
-func (c *Client) openRaftStream(ctx context.Context, address string, hello []byte, version uint8, canFallback bool, counters *RaftStreamCounters) (_ *RaftStream, err error, retryAuth bool) {
+//nolint:gocyclo // The dial, TLS, upgrade and proof steps share one connection that every failure must close.
+func (c *Client) openRaftStream(
+	ctx context.Context, address string, hello []byte, version uint8, canFallback bool, counters *RaftStreamCounters,
+) (_ *RaftStream, err error, retryAuth bool) {
 	cleartext := c.config.AllowInsecure && c.config.TLS == nil
 	if err := validateAddress(address, false, cleartext); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrUnsent, err), false
@@ -372,9 +381,9 @@ func (c *Client) openRaftStream(ctx context.Context, address string, hello []byt
 	}()
 	stop := context.AfterFunc(ctx, func() { _ = raw.Close() })
 	defer stop()
-	scheme := "http"
+	scheme := schemeHTTP
 	if !cleartext {
-		scheme = "https"
+		scheme = schemeHTTPS
 		config := c.config.TLS.Clone()
 		// A hijacked stream needs HTTP/1.1: HTTP/2 has no connection to take.
 		config.NextProtos = []string{"http/1.1"}
@@ -412,7 +421,9 @@ func (c *Client) openRaftStream(ctx context.Context, address string, hello []byt
 		return nil, err, false
 	}
 	stream.acks = bufio.NewReaderSize(stream.conn, 4<<10)
-	response, err := http.ReadResponse(stream.acks, req)
+	// A 101's body is http.NoBody; any other reads from the socket that the deferred
+	// stream.conn.Close tears down. Closing it here would drain an error body first.
+	response, err := http.ReadResponse(stream.acks, req) //nolint:bodyclose // released by the conn close
 	if err != nil {
 		return nil, err, false
 	}
@@ -469,7 +480,7 @@ func (s *RaftStream) Send(seq uint64, epoch uint32, group uint64, messages []*ra
 		return err
 	}
 	s.counters.Frames.Add(1)
-	s.counters.Bytes.Add(uint64(len(frame) - streamHeaderBytes))
+	s.counters.Bytes.Add(uint64(len(frame) - streamHeaderBytes)) //nolint:gosec // a frame holds at least its header
 	return nil
 }
 
@@ -497,8 +508,7 @@ func (s *RaftStream) ReadAck() (RaftStreamAck, error) {
 // would hold that write, and the lane behind it, for seconds.
 func (s *RaftStream) Close() { _ = s.socket.Close() }
 
-func newStreamNonce() ([16]byte, string, error) {
-	var nonce [16]byte
-	_, err := rand.Read(nonce[:])
+func newStreamNonce() (nonce [16]byte, encoded string, err error) {
+	_, err = rand.Read(nonce[:])
 	return nonce, hex.EncodeToString(nonce[:]), err
 }

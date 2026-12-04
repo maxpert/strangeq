@@ -343,7 +343,10 @@ func (w *clusterPublishWindow) recycle(b *clusterPublishBurst) {
 // run waits for one batch's reply and hands it to the frame processor. trace
 // is the batch's stage trace, read before run starts: an abandoned window
 // discards b under run.
-func (w *clusterPublishWindow) run(b *clusterPublishBurst, trace *stagetrace.Trace, wait func(context.Context) ([]byte, error), ctx context.Context, cancel context.CancelFunc) {
+func (w *clusterPublishWindow) run(
+	b *clusterPublishBurst, trace *stagetrace.Trace, wait func(context.Context) ([]byte, error),
+	ctx context.Context, cancel context.CancelFunc,
+) {
 	data, err := wait(ctx)
 	cancel()
 	trace.Mark(stagetrace.Replied)

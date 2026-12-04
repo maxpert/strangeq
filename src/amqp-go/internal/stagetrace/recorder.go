@@ -114,7 +114,7 @@ func bucketOf(v int64) int {
 	}
 	u := uint64(v)
 	shift := bits.Len64(u) - subBits - 1
-	return shift<<subBits + int(u>>shift)
+	return shift<<subBits + int(u>>shift) //nolint:gosec // u>>shift < 1<<(subBits+1)
 }
 
 // bucketMid is the middle of bucket i's range.
@@ -123,7 +123,7 @@ func bucketMid(i int) float64 {
 		return float64(i)
 	}
 	shift := i>>subBits - 1
-	top := uint64(i&(1<<subBits-1) | 1<<subBits)
+	top := uint64(i&(1<<subBits-1) | 1<<subBits) //nolint:gosec // a non-negative bucket offset
 	return (float64(top<<shift) + float64((top+1)<<shift-1)) / 2
 }
 
@@ -173,7 +173,7 @@ func (h *hist) dist(scale float64) Dist {
 	quantile := func(q float64) float64 {
 		rank := uint64(q*float64(n-1)) + 1
 		var seen uint64
-		for i, c := range counts {
+		for i, c := range &counts {
 			if seen += c; seen >= rank {
 				return min(bucketMid(i)/scale, d.Max)
 			}

@@ -338,7 +338,8 @@ func (p *clusterPublishBurst) flushSingles(start int) error {
 		wait := p.waiter()
 		p.closeTrace(i, i+1)
 		wait.trace = p.traced.t
-		gated, outcome := p.broker.publishMessageDepth(item.message.Exchange, item.message.RoutingKey, item.message, item.header, wait, p.publisher)
+		gated, outcome := p.broker.publishMessageDepth(
+			item.message.Exchange, item.message.RoutingKey, item.message, item.header, wait, p.publisher)
 		wait.trace.Mark(stagetrace.Replied)
 		if gated != "" {
 			p.server.armClusterDepthGate(p.conn, p.broker, gated)

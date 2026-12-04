@@ -98,7 +98,7 @@ func (w *journalWriter) scheduleRoot(out *journalSegmentOutput) error {
 	if adopted, err := r.collectPresync(out, false); err != nil {
 		return err
 	} else if adopted {
-		w.stats.syncNanos.Add(uint64(time.Since(start)))
+		w.stats.syncNanos.Add(uint64(time.Since(start))) //nolint:gosec // monotonic elapsed time is never negative
 		w.stats.syncs.Add(1)
 		w.dirty = w.dirty && out.dirty
 	}
@@ -174,8 +174,13 @@ func (r *journalProcessRoots) startPresync(out *journalSegmentOutput) error {
 	if err != nil {
 		return err
 	}
-	files, directory := r.closureFiles(out.store, manifest, root.Snapshots)
-	job := journalPresyncJob{files: files, active: out.store.path(manifest.extents[len(manifest.extents)-1].id), directory: directory, root: data}
+	files, directory := r.closureFiles(out.store, &manifest, root.Snapshots)
+	job := journalPresyncJob{
+		files:     files,
+		active:    out.store.path(manifest.extents[len(manifest.extents)-1].id),
+		directory: directory,
+		root:      data,
+	}
 	r.mu.Lock()
 	r.inflight = &journalRootTicket{manifest: manifest, root: root, replay: replay, captured: time.Now(), pressure: r.schedule.pressure}
 	r.mu.Unlock()

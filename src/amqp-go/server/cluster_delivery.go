@@ -1531,6 +1531,8 @@ func (s *clusterSession) traceQueued(attempt clusterqueue.AttemptID, t *stagetra
 
 // traceSettles stamps the sampled deliveries a settle command acks. The
 // credit is the last stage: the trace is finished there.
+//
+//nolint:gocritic // settlement path: command by value as applyLocked holds it, and its deferred call keeps that copy.
 func (s *clusterSession) traceSettles(command clusterqueue.QueueCommand, stage stagetrace.Stage) {
 	if !s.stageTraces.Holding() {
 		return

@@ -99,7 +99,7 @@ func (g *Group) flush(syncWrites bool) error {
 					} else {
 						job.leaderTerm = status.GetTerm()
 					}
-					g.store.planSubmitted(write)
+					g.store.planSubmitted(&write)
 					g.appending = job
 					g.traceSubmitted(job)
 					g.appendJobs <- job
@@ -126,9 +126,7 @@ func (g *Group) flush(syncWrites bool) error {
 // flush. Every job goes on the one channel, so the writer submits in order.
 func (g *Group) submitParked(syncWrites bool) error {
 	job := g.parked
-	if job == nil || job.append == nil || len(job.append.GetEntries()) == 0 || job.apply != nil ||
-		len(job.snapshots) != 0 || 1+len(g.trailing) >= cap(g.appendJobs) || syncWrites ||
-		g.exclusiveWaiters != 0 || g.terminal != nil || g.checkpointDrain || g.overlapsLocalApply() {
+	if !g.parkedSubmittable(job, syncWrites) {
 		return nil
 	}
 	g.raiseParkedCommit(job)
@@ -151,11 +149,20 @@ func (g *Group) submitParked(syncWrites bool) error {
 	if status := g.node.BasicStatus(); status.RaftState != raft.StateLeader || job.leaderTerm != status.GetTerm() {
 		job.leaderTerm = 0
 	}
-	g.store.planSubmitted(write)
+	g.store.planSubmitted(&write)
 	g.trailing = append(g.trailing, job)
 	g.traceSubmitted(job)
 	g.appendJobs <- job
 	return nil
+}
+
+// parkedSubmittable reports whether job, the parked append, may go to the
+// submitter behind the trailing writes now: a plain append of entries, room in
+// the pipeline, no sync requested, and nothing that needs the writer to itself.
+func (g *Group) parkedSubmittable(job *appendJob, syncWrites bool) bool {
+	return job != nil && job.append != nil && len(job.append.GetEntries()) != 0 && job.apply == nil &&
+		len(job.snapshots) == 0 && 1+len(g.trailing) < cap(g.appendJobs) && !syncWrites &&
+		g.exclusiveWaiters == 0 && g.terminal == nil && !g.checkpointDrain && !g.overlapsLocalApply()
 }
 
 // takeReady accepts the next Ready. Its ordinary messages leave now; its
@@ -381,7 +388,7 @@ func (g *Group) runSubmitter(jobs <-chan *appendJob, completions chan<- *appendJ
 			g.mu.Unlock()
 			return
 		case job := <-jobs:
-			job.submitted, job.submitErr = g.store.submitReady(job.write, &job.delta)
+			job.submitted, job.submitErr = g.store.submitReady(&job.write, &job.delta)
 			completions <- job
 		}
 	}
@@ -397,7 +404,7 @@ func (g *Group) runCompleter(completions <-chan *appendJob) {
 	for job := range completions {
 		err := job.submitErr
 		if err == nil {
-			err = g.store.awaitReady(job.submitted)
+			err = g.store.awaitReady(&job.submitted)
 		}
 		_ = g.finishAppend(job, job.delta, err)
 	}

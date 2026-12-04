@@ -173,7 +173,7 @@ type journalRangeReader struct{ io.ReaderAt }
 // offset to its offset there: the node's range reader at the command's journal base when source has
 // one, else source itself. An assignment body keeps its command source, whose offsets its reference
 // names.
-func (s *machineState) coldReader(source io.ReaderAt) (io.ReaderAt, int64) {
+func (s *machineState) coldReader(source io.ReaderAt) (cold io.ReaderAt, shift int64) {
 	if _, assignment := source.(assignmentJournalEntry); assignment {
 		return source, 0
 	}
@@ -238,7 +238,9 @@ func (h *journalHead) end() int64 {
 
 // acquireHead gives one more message a reference on entry's head, creating the head on its first use.
 // The head reads from reader at its command offset plus shift.
-func (d *batchDict) acquireHead(origin journalBodyOrigin, reader io.ReaderAt, shift int64, span journalSpanSource, entry int) (*journalHead, error) {
+func (d *batchDict) acquireHead(
+	origin journalBodyOrigin, reader io.ReaderAt, shift int64, span journalSpanSource, entry int,
+) (*journalHead, error) {
 	// A head whose last message already left in this apply (an overflow or expiry evicted it) gave
 	// its hold back: a later record of the batch builds a new head with a hold of its own.
 	if head := d.shared[entry]; head != nil && head.refs != 0 {
@@ -252,7 +254,8 @@ func (d *batchDict) acquireHead(origin journalBodyOrigin, reader io.ReaderAt, sh
 		return nil, err
 	}
 	ref.CRC = crc32.Checksum(header, journalBodyChecksum)
-	head, err := newJournalHead(reader, origin.offset+shift, ref, uint16(len(header)), false)
+	headSize := uint16(len(header)) //nolint:gosec // a dictionary header spans a uint16 size
+	head, err := newJournalHead(reader, origin.offset+shift, ref, headSize, false)
 	if err != nil {
 		return nil, err
 	}
@@ -370,7 +373,8 @@ func (s *machineState) releaseJournalSource(m messageState) {
 		s.releaseSpan(cold.ref.SpanStart, cold.ref.SpanEnd)
 	}
 	if head := cold.head; head != nil {
-		if head.refs--; head.refs == 0 && head.held {
+		head.refs--
+		if head.refs == 0 && head.held {
 			s.releaseSpan(head.start, head.end())
 		}
 	}
@@ -379,8 +383,8 @@ func (s *machineState) releaseJournalSource(m messageState) {
 // ReleaseJournalSources runs after captured readers have been joined.
 func (m *Machine) ReleaseJournalSources() {
 	s := &m.state
-	for _, entry := range s.DeadLetters {
-		s.releaseJournalSource(entry.Message)
+	for i := range s.DeadLetters {
+		s.releaseJournalSource(s.DeadLetters[i].Message)
 	}
 	for _, queue := range s.Queues {
 		for _, message := range queue.Ready {

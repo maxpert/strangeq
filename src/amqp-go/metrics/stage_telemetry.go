@@ -30,12 +30,12 @@ func RegisterStageTelemetry(reg prometheus.Registerer) {
 	reg.MustRegister(&stageTelemetry{
 		gap: prometheus.NewDesc("amqp_stage_gap_seconds",
 			"Time sampled messages spent between consecutive pipeline stages, by statistic",
-			[]string{"path", "from", "to", "stat"}, nil),
+			[]string{labelPath, labelFrom, labelTo, "stat"}, nil),
 		share: prometheus.NewDesc("amqp_stage_gap_share",
-			"A gap's share of the path's summed end-to-end time", []string{"path", "from", "to"}, nil),
+			"A gap's share of the path's summed end-to-end time", []string{labelPath, labelFrom, labelTo}, nil),
 		traces: prometheus.NewDesc("amqp_stage_traces",
 			"Sampled messages since the last reset, by whether they reached every required stage",
-			[]string{"path", "state"}, nil),
+			[]string{labelPath, labelState}, nil),
 	})
 }
 
@@ -46,14 +46,17 @@ func (c *stageTelemetry) Describe(ch chan<- *prometheus.Desc) {
 }
 
 func (c *stageTelemetry) Collect(ch chan<- prometheus.Metric) {
-	for _, p := range stagetrace.Snapshot().Paths {
+	paths := stagetrace.Snapshot().Paths
+	for i := range paths {
+		p := &paths[i]
 		ch <- prometheus.MustNewConstMetric(c.traces, prometheus.GaugeValue, float64(p.Traces), p.Path, "recorded")
 		ch <- prometheus.MustNewConstMetric(c.traces, prometheus.GaugeValue, float64(p.Incomplete), p.Path, "incomplete")
 		if p.Traces == 0 {
 			continue
 		}
-		gaps := append(p.Gaps, stagetrace.Gap{From: p.Gaps[0].From, To: p.Gaps[len(p.Gaps)-1].To, Share: 1, Dist: p.EndToEnd})
-		for _, g := range gaps {
+		// The path's own end-to-end distribution goes out as one more gap, first stage to last.
+		p.Gaps = append(p.Gaps, stagetrace.Gap{From: p.Gaps[0].From, To: p.Gaps[len(p.Gaps)-1].To, Share: 1, Dist: p.EndToEnd})
+		for _, g := range p.Gaps {
 			for _, stat := range [...]struct {
 				name  string
 				value float64

@@ -19,6 +19,12 @@ import (
 	"go.etcd.io/raft/v3/raftpb"
 )
 
+// URL schemes of a peer address: cleartext only where the config allows it.
+const (
+	schemeHTTP  = "http"
+	schemeHTTPS = "https"
+)
+
 type Client struct {
 	config              Config
 	auth                authenticator
@@ -33,7 +39,15 @@ func NewClient(cfg Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Client{config: cfg, auth: auth, rpc: newHTTPClient(cfg), wait: newHTTPClient(cfg), snapshot: newSnapshotHTTPClient(cfg), ordered: newOrderedHTTPClient(cfg), watch: newWatchHTTPClient(cfg)}, nil
+	return &Client{
+		config:   cfg,
+		auth:     auth,
+		rpc:      newHTTPClient(cfg),
+		wait:     newHTTPClient(cfg),
+		snapshot: newSnapshotHTTPClient(cfg),
+		ordered:  newOrderedHTTPClient(cfg),
+		watch:    newWatchHTTPClient(cfg),
+	}, nil
 }
 
 func (c *Client) protocolFor(address string) uint8 {
@@ -191,9 +205,9 @@ func (c *Client) commandForGroupAsyncVersion(ctx context.Context, address string
 	if int64(len(prefix)) > maxBody || int64(len(body)) > maxBody-int64(len(prefix)) {
 		return nil, nil, fmt.Errorf("%w: %w", ErrUnsent, ErrTooLarge), false
 	}
-	scheme := "https"
+	scheme := schemeHTTPS
 	if cleartext {
-		scheme = "http"
+		scheme = schemeHTTP
 	}
 	target := url.URL{Scheme: scheme, Host: address, Path: commandAsyncPath}
 	command := newCommandBody(prefix[:], body)
@@ -379,9 +393,9 @@ func (c *Client) requestWithPrefixVersion(ctx context.Context, client *http.Clie
 	if prefixBytes > maxBody || dataBytes > maxBody-prefixBytes {
 		return nil, fmt.Errorf("%w: %w", ErrUnsent, ErrTooLarge), false
 	}
-	scheme := "https"
+	scheme := schemeHTTPS
 	if cleartext {
-		scheme = "http"
+		scheme = schemeHTTP
 	}
 	target := url.URL{Scheme: scheme, Host: address, Path: path}
 	var reader io.Reader

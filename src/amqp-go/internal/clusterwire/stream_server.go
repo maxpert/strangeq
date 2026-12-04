@@ -198,25 +198,7 @@ func (s *Server) serveRaftStream(w http.ResponseWriter, req *http.Request, auth 
 	// Whatever deadline net/http left on the connection is moot: every read
 	// and every write below sets its own first.
 	setStreamSocketBuffers(conn, false, true)
-	header := http.Header{}
-	s.auth.signResponseDigest(header, raftStreamPath, auth, bodyPartsDigest(hello, nonce[:]))
-	answer := "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: " + raftStreamUpgrade +
-		"\r\n" + headerStreamNonce + ": " + nonceHex + "\r\n" + headerMAC + ": " + header.Get(headerMAC) + "\r\n\r\n"
-	if conn.SetWriteDeadline(time.Now().Add(streamAckWriteTimeout)) != nil {
-		return
-	}
-	if _, err := io.WriteString(conn, answer); err != nil {
-		return
-	}
-	// The request proves the token but not that it is fresh: the replay cache
-	// that says so is lost with a restart. Only a dialer that holds the token
-	// now can sign the nonce of this answer, so nothing of the stream exists,
-	// and the lane's current stream stands, until the proof is in.
-	var proof [streamProofBytes]byte
-	if conn.SetReadDeadline(time.Now().Add(streamAckWriteTimeout)) != nil {
-		return
-	}
-	if _, err := io.ReadFull(conn, proof[:]); err != nil || !hmac.Equal(proof[:], s.auth.streamProof(auth, hello, nonce[:])) {
+	if !s.answerRaftStream(conn, auth, hello, nonce, nonceHex) {
 		return
 	}
 	key := raftStreamKey{sender: sender, lane: uint8(lane)}
@@ -244,6 +226,32 @@ func (s *Server) serveRaftStream(w http.ResponseWriter, req *http.Request, auth 
 	st.read(handler, sender)
 }
 
+// answerRaftStream writes the 101 answer to a verified hello and reads the
+// dialer's proof. It reports whether the proof is the one the token signs.
+//
+// The request proves the token but not that it is fresh: the replay cache
+// that says so is lost with a restart. Only a dialer that holds the token
+// now can sign the nonce of this answer, so nothing of the stream exists,
+// and the lane's current stream stands, until the proof is in.
+func (s *Server) answerRaftStream(conn net.Conn, auth credentials, hello []byte, nonce [16]byte, nonceHex string) bool {
+	header := http.Header{}
+	s.auth.signResponseDigest(header, raftStreamPath, auth, bodyPartsDigest(hello, nonce[:]))
+	answer := "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: " + raftStreamUpgrade +
+		"\r\n" + headerStreamNonce + ": " + nonceHex + "\r\n" + headerMAC + ": " + header.Get(headerMAC) + "\r\n\r\n"
+	if conn.SetWriteDeadline(time.Now().Add(streamAckWriteTimeout)) != nil {
+		return false
+	}
+	if _, err := io.WriteString(conn, answer); err != nil {
+		return false
+	}
+	var proof [streamProofBytes]byte
+	if conn.SetReadDeadline(time.Now().Add(streamAckWriteTimeout)) != nil {
+		return false
+	}
+	_, err := io.ReadFull(conn, proof[:])
+	return err == nil && hmac.Equal(proof[:], s.auth.streamProof(auth, hello, nonce[:]))
+}
+
 type countedReader struct {
 	conn     net.Conn
 	counters *RaftStreamCounters
@@ -256,6 +264,8 @@ func (r countedReader) Read(p []byte) (int, error) {
 
 // read is the stream's one reader: frames reach the handler in the order
 // the sender wrote them.
+//
+//nolint:gocyclo // Stream read loop: admission, refusal, skip and ack state advance together per frame.
 func (st *acceptedStream) read(handler RaftStreamHandler, sender uint64) {
 	s := st.server
 	room, _ := s.handler.(raftStreamRoomHandler)
@@ -286,7 +296,7 @@ func (st *acceptedStream) read(handler RaftStreamHandler, sender uint64) {
 			return
 		}
 		st.counters.Frames.Add(1)
-		st.counters.Bytes.Add(uint64(frame.length))
+		st.counters.Bytes.Add(uint64(frame.length)) //nolint:gosec // length is a decoded uint32
 		if need, refused := discard[frame.group]; refused && frame.appends {
 			if frame.epoch < need {
 				if !skipStreamPayload(reader, frame.length) {

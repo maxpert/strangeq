@@ -142,8 +142,8 @@ func TestDeadLetterLivenessFollowsReplies(t *testing.T) {
 
 	observed := time.Now()
 	l.observe("q", reply(2, 0, 0))
-	require.True(t, l.live("q", observed.Add(clusterDeadLetterDeadline+clusterDeadLetterMaxBackoff)),
-		"a live reply spans a legal worker round and its maximum backoff")
+	require.True(t, l.live("q", observed.Add(clusterDeadLetterLiveWindow-time.Millisecond)),
+		"a live reply spans a slow worker round and its maximum backoff")
 	l.observe("q", clusterqueue.QueueResponse{})
 	require.False(t, l.live("q", time.Now()), "a reply without consumers revokes the hint immediately")
 

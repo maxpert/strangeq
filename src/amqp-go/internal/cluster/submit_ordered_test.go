@@ -64,26 +64,83 @@ func TestSubmitOrderedKeepsCallOrderOnLeaderAndFollower(t *testing.T) {
 	require.Equal(t, want, s.consume(leader, len(want)))
 }
 
-// A follower's wait honours its context: with a dead context the wait returns
-// ErrUncertain at once, and the entry the leader already accepted still commits.
+// preferredLeader waits until every node votes in the group and its leader is
+// the preferred voter, the one reconcile hands leadership to. A leader picked
+// before that can lose the group to a transfer mid-test, leaving the test's
+// follower to submit locally.
+func preferredLeader(t *testing.T, c *queueCluster, group uint64) int {
+	t.Helper()
+	found := -1
+	require.Eventually(t, func() bool {
+		for i, n := range c.nodes {
+			g := n.group(group)
+			if g == nil {
+				continue
+			}
+			st := g.Status()
+			wanted := desiredMembers(n.view(), group)
+			if st.Leader == n.cfg.Peer.ID && len(st.Voters) == len(c.nodes) && len(wanted) == len(c.nodes) && wanted[0] == n.cfg.Peer.ID {
+				found = i
+				return true
+			}
+		}
+		return false
+	}, 30*time.Second, 10*time.Millisecond, "group %d never settled on its preferred leader", group)
+	return found
+}
+
+// holdCommits holds every commit: each node but the leader drops the appends
+// that carry entries (dropAppends) and still answers heartbeats, so the leader
+// keeps its term but has no quorum for a new entry. The returned release, also
+// run at cleanup, lets the appends through.
+func holdCommits(t *testing.T, c *queueCluster, leader *Node) (release func()) {
+	t.Helper()
+	hold := func(on bool) {
+		for _, n := range c.nodes {
+			if n != leader {
+				n.dropAppends.Store(on)
+			}
+		}
+	}
+	hold(true)
+	release = sync.OnceFunc(func() { hold(false) })
+	t.Cleanup(release)
+	return release
+}
+
+// A follower's wait honours its context: with the commit held, so the wait has
+// nothing else to end it, a dead context ends it with ErrUncertain, and the
+// entry the leader already accepted still commits.
 func TestSubmitOrderedFollowerWaitHonoursContext(t *testing.T) {
 	c := newQueueCluster(t, 2, 2, 256<<20)
 	for i := range c.nodes {
+		// The leader's handler ends a held stream at the peer timeout; an hour
+		// leaves the wait's own context as the only thing that can end it.
+		c.cfgs[i].peerTimeout = time.Hour
 		c.start(i)
 	}
-	leaderIndex := c.leader()
+	leaderIndex := preferredLeader(t, c, groupFor("resolved", 1))
 	leader, follower := c.nodes[leaderIndex], c.nodes[1-leaderIndex]
 	s := openQueueSession(t, leader, "resolved")
+	release := holdCommits(t, c, leader)
 	command, err := clusterqueue.EncodePublishCommand(s.queue, 0, clusterqueue.PublishRecord{Body: []byte("x")})
 	require.NoError(t, err)
 	wait, err := follower.SubmitOrdered(context.Background(), s.queue, command)
 	require.NoError(t, err)
 	dead, cancel := context.WithCancel(context.Background())
 	cancel()
-	started := time.Now()
-	_, err = wait(dead)
-	require.ErrorIs(t, err, ErrUncertain)
-	require.Less(t, time.Since(started), time.Second)
+	answered := make(chan error, 1)
+	go func() {
+		_, err := wait(dead)
+		answered <- err
+	}()
+	select {
+	case err := <-answered:
+		require.ErrorIs(t, err, ErrUncertain)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the wait ignored its dead context and waited for the held commit")
+	}
+	release()
 	require.Equal(t, [][]byte{[]byte("x")}, s.consume(leader, 1))
 }
 
@@ -147,10 +204,10 @@ func TestSubmitOrderedWaitIsUncertainWithoutQuorum(t *testing.T) {
 
 // On a three-node cluster a follower's SubmitOrdered streams to the leader:
 // both submits are accepted into the leader's log while neither can commit,
-// so neither wait has answered, and the queue then holds them in submit
-// order. The commit is held where it is decided: both followers refuse the
-// group's appends (a full inbox, the product's own refusal), so the leader
-// has no quorum for them. Holding the apply instead holds the group lock, and
+// both waits then answer with the commit, and the queue holds them in submit
+// order. The commit is held where it is decided: both followers drop the
+// appends that carry entries but answer heartbeats, so the leader keeps its
+// term without a quorum for them. Holding the apply instead holds the group lock, and
 // whether the second submit is accepted then depends on it reaching the
 // leader before the first one commits.
 func TestSubmitOrderedFollowerStreamsThroughLeaderBeforeCommit(t *testing.T) {
@@ -158,7 +215,7 @@ func TestSubmitOrderedFollowerStreamsThroughLeaderBeforeCommit(t *testing.T) {
 	for i := range c.nodes {
 		c.start(i)
 	}
-	leaderIndex := c.leader()
+	leaderIndex := preferredLeader(t, c, groupFor("streamed", 1))
 	leader, follower := c.nodes[leaderIndex], c.nodes[(leaderIndex+1)%3]
 	s := openQueueSession(t, leader, "streamed")
 	require.NotEqual(t, leader.cfg.Peer.ID, follower.cfg.Peer.ID)
@@ -171,34 +228,7 @@ func TestSubmitOrderedFollowerStreamsThroughLeaderBeforeCommit(t *testing.T) {
 		return command
 	}
 	group := groupFor(s.queue, 1)
-	for _, n := range c.nodes {
-		if n == leader {
-			continue
-		}
-		require.Eventually(t, func() bool {
-			n.receipts.mu.Lock()
-			defer n.receipts.mu.Unlock()
-			return n.receipts.groups[n.group(group)] != nil
-		}, 10*time.Second, time.Millisecond, "node %d never received a frame for the group", n.cfg.Peer.ID)
-	}
-	hold := func(full bool) {
-		for _, n := range c.nodes {
-			if n == leader {
-				continue
-			}
-			n.receipts.mu.Lock()
-			inbox := n.receipts.groups[n.group(group)]
-			if full {
-				inbox.bytes += raftGroupInboxBytes
-			} else {
-				inbox.bytes -= raftGroupInboxBytes
-			}
-			n.receipts.mu.Unlock()
-		}
-	}
-	hold(true)
-	release := sync.OnceFunc(func() { hold(false) })
-	defer release()
+	release := holdCommits(t, c, leader)
 
 	type accepted struct {
 		wait func(context.Context) ([]byte, error)
@@ -222,28 +252,35 @@ func TestSubmitOrderedFollowerStreamsThroughLeaderBeforeCommit(t *testing.T) {
 			t.Fatal("SubmitOrdered waited for the held commit instead of returning once the leader accepted the entry")
 		}
 	}
-	results := make(chan error, 2)
-	for _, wait := range waits {
+	// Both waits are outstanding across the held commit. A wait cannot hold a
+	// committed reply before the commit, so one that answers early answers
+	// something else, which the checks after the release refuse.
+	type answer struct {
+		body []byte
+		err  error
+	}
+	answers := make([]chan answer, len(waits))
+	for i, wait := range waits {
+		answers[i] = make(chan answer, 1)
 		go func() {
 			body, err := wait(ctx)
-			if err == nil {
-				response, decodeErr := clusterqueue.DecodeResponse(body)
-				if err = decodeErr; err == nil {
-					err = response.Err()
-				}
-			}
-			results <- err
+			answers[i] <- answer{body, err}
 		}()
 	}
-	select {
-	case err := <-results:
-		t.Fatalf("a wait answered while the commit was held: %v", err)
-	case <-time.After(200 * time.Millisecond):
-	}
+	// The leader holds both entries durably and neither is committed: the
+	// follower returned before the commit.
+	require.Eventually(t, func() bool {
+		status := leader.group(group).Status()
+		return status.Progress[leader.cfg.Peer.ID].Match >= status.Commit+2
+	}, 10*time.Second, time.Millisecond, "the leader never held both entries uncommitted")
 
 	release()
-	for range 2 {
-		require.NoError(t, <-results)
+	for i := range answers {
+		a := <-answers[i]
+		require.NoError(t, a.err, "wait %d", i)
+		response, err := clusterqueue.DecodeResponse(a.body)
+		require.NoError(t, err)
+		require.NoError(t, response.Err(), "wait %d", i)
 	}
 	require.Equal(t, [][]byte{[]byte("held-first"), []byte("held-second")}, s.consume(leader, 2))
 }

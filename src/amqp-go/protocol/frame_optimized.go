@@ -189,7 +189,7 @@ func AppendFrame(buf []byte, frameType byte, channel uint16, payload []byte) []b
 // BeginFrame appends a frame's type, channel and a size to be filled in, so
 // its payload can be appended to buf in place rather than built separately
 // and copied. It returns where the payload starts; EndFrame closes the frame.
-func BeginFrame(buf []byte, frameType byte, channel uint16) ([]byte, int) {
+func BeginFrame(buf []byte, frameType byte, channel uint16) (frame []byte, start int) {
 	buf = append(buf, frameType)
 	buf = binary.BigEndian.AppendUint16(buf, channel)
 	buf = append(buf, 0, 0, 0, 0)
@@ -199,7 +199,7 @@ func BeginFrame(buf []byte, frameType byte, channel uint16) ([]byte, int) {
 // EndFrame fills in the size of the payload appended since BeginFrame
 // returned start and appends the frame end.
 func EndFrame(buf []byte, start int) []byte {
-	binary.BigEndian.PutUint32(buf[start-4:start], uint32(len(buf)-start))
+	binary.BigEndian.PutUint32(buf[start-4:start], uint32(len(buf)-start)) //nolint:gosec // a payload is within the uint32 frame max
 	return append(buf, FrameEnd)
 }
 

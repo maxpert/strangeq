@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -245,7 +246,7 @@ func peerWireConfig(cfg Config) clusterwire.Config {
 		Token:              cfg.Token,
 		TLS:                cfg.TLS,
 		AllowInsecure:      cfg.AllowInsecure,
-		Timeout:            requestTimeout + time.Second,
+		Timeout:            cmp.Or(cfg.peerTimeout, requestTimeout+time.Second),
 		MaxBodyBytes:       maxWireBytes,
 	}
 	if cfg.ExperimentalAckAndClaim {

@@ -110,7 +110,7 @@ func (w *journalWriter) runSyncer(issue <-chan int) {
 		s := &f.slots[slot]
 		start := time.Now()
 		err := s.sync(s.file)
-		w.stats.syncNanos.Add(uint64(time.Since(start)))
+		w.stats.syncNanos.Add(uint64(time.Since(start))) //nolint:gosec // monotonic elapsed time is never negative
 		w.mu.Lock()
 		s.done, s.err = true, err
 		w.syncReturned = true

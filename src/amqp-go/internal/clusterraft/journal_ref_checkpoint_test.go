@@ -12,6 +12,7 @@ import (
 	"go/token"
 	"hash/crc32"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -910,13 +911,44 @@ func waitRoutineIdle(t *testing.T, group *Group) {
 	}, 10*time.Second, time.Millisecond)
 }
 
+// pauseRoutineCheckpointsLocked keeps any further routine checkpoint from
+// coming due and returns the cadence to restore. The caller holds group.mu.
+func pauseRoutineCheckpointsLocked(group *Group) (entries uint64) {
+	entries = group.cfg.SnapshotEntries
+	group.cfg.SnapshotEntries = math.MaxUint64
+	return entries
+}
+
+// quiesceRoutineCheckpoints pauses the routine cadence and waits for the
+// checkpoint in flight, if any, to be published or discarded. A routine
+// checkpoint starts whenever enough entries apply, so without the pause a
+// check could see the blob of one that started after the wait. resume
+// restores the cadence.
+func quiesceRoutineCheckpoints(t *testing.T, group *Group) (resume func()) {
+	t.Helper()
+	group.mu.Lock()
+	entries := pauseRoutineCheckpointsLocked(group)
+	group.mu.Unlock()
+	waitRoutineIdle(t, group)
+	group.mu.Lock()
+	due, _ := group.checkpointPressure()
+	group.mu.Unlock()
+	require.False(t, due, "no checkpoint can come due while paused")
+	return func() {
+		group.mu.Lock()
+		defer group.mu.Unlock()
+		group.cfg.SnapshotEntries = entries
+	}
+}
+
 func settleFirstRoutineCheckpoint(t *testing.T, group *Group) uint64 {
 	t.Helper()
 	for range 6 {
 		proposeRef(t, group, refTestBody(600, 'a'))
 	}
 	require.Eventually(t, func() bool { index, _ := snapshotLocked(group); return index > 1 }, 10*time.Second, time.Millisecond)
-	waitRoutineIdle(t, group)
+	resume := quiesceRoutineCheckpoints(t, group)
+	defer resume()
 	index, _ := snapshotLocked(group)
 	return index
 }
@@ -1147,6 +1179,11 @@ func TestRoutineCheckpointPublishFailures(t *testing.T) {
 		var armed atomic.Bool
 		var mutated atomic.Uint64
 		armed.Store(true)
+		// The term changes under the staged checkpoint, and the cadence pauses
+		// in the same step: until the term is restored, a routine checkpoint
+		// started after the discard would capture the changed term, and its
+		// blob, staged after the wait below, would sit beside the published one.
+		var entries uint64
 		node.stageHook = func(step int) {
 			if step == 4 && armed.CompareAndSwap(true, false) {
 				group.mu.Lock()
@@ -1154,26 +1191,25 @@ func TestRoutineCheckpointPublishFailures(t *testing.T) {
 				base := group.store.state.snapshot.metadata.GetIndex()
 				mutated.Store(group.routineCheckpoint.index)
 				group.store.state.entries[group.routineCheckpoint.index-base-1].term++
+				entries = pauseRoutineCheckpointsLocked(group)
 			}
 		}
 		drive(group)
 		require.Eventually(t, func() bool { return !armed.Load() }, 10*time.Second, time.Millisecond)
 		waitRoutineIdle(t, group)
+		node.stageHook = nil
+		require.NotZero(t, mutated.Load())
 		group.mu.Lock()
 		base := group.store.state.snapshot.metadata.GetIndex()
-		for i := range group.store.state.entries {
-			if group.store.state.entries[i].index > base && group.store.state.entries[i].term > group.store.state.hard.GetTerm() {
-				group.store.state.entries[i].term--
-			}
-		}
+		group.store.state.entries[mutated.Load()-base-1].term--
+		group.cfg.SnapshotEntries = entries
 		group.mu.Unlock()
 		after, _ := snapshotLocked(group)
-		require.NotEqual(t, mutated.Load(), after, "the mismatched checkpoint is never published")
+		require.Equal(t, before, after, "the mismatched checkpoint is never published")
 		requireCheckpointClean(t, node, group, machine, nil)
-		require.NotZero(t, mutated.Load())
 		drive(group)
 		require.Eventually(t, func() bool { index, _ := snapshotLocked(group); return index > before }, 10*time.Second, time.Millisecond)
-		waitRoutineIdle(t, group)
+		quiesceRoutineCheckpoints(t, group)
 		requireCheckpointClean(t, node, group, machine, nil)
 	})
 

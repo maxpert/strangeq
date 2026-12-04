@@ -103,6 +103,7 @@ func readProcessRecoveryRoot(path string) (processRecoveryRoot, error) {
 	return root, nil
 }
 
+//nolint:gocritic // root is a value snapshot: encoding stamps the version on its own copy.
 func encodeProcessRoot(root processRecoveryRoot) ([]byte, error) {
 	root.Version = processRecoveryRootVersion
 	data, err := root.MarshalMsg(make([]byte, 0, root.Msgsize()+4))
@@ -115,6 +116,8 @@ func encodeProcessRoot(root processRecoveryRoot) ([]byte, error) {
 	}
 	return data, nil
 }
+
+//nolint:gocritic // root is a value snapshot, as encodeProcessRoot takes it.
 func (r *journalProcessRoots) writeRoot(name string, root processRecoveryRoot, physical bool) error {
 	data, err := encodeProcessRoot(root)
 	if err != nil {
@@ -142,15 +145,16 @@ func (r *journalProcessRoots) writeTemp(data []byte, physical bool) (string, err
 		err = r.strict.syncFile(file)
 	}
 	if err = errors.Join(err, file.Close()); err != nil {
-		return "", errors.Join(err, os.Remove(file.Name()))
+		return "", errors.Join(err, os.Remove(file.Name())) //nolint:gosec // G703: a temp file CreateTemp made in r.dir
 	}
 	return file.Name(), nil
 }
 
 // installTemp renames a temp file written by writeTemp into place.
 func (r *journalProcessRoots) installTemp(temp, name string, physical bool) error {
-	if err := os.Rename(temp, filepath.Join(r.dir, name)); err != nil {
-		return errors.Join(err, os.Remove(temp))
+	// temp is writeTemp's file and name one of the fixed root names, both in the journal's own dir.
+	if err := os.Rename(temp, filepath.Join(r.dir, name)); err != nil { //nolint:gosec // G703: see above
+		return errors.Join(err, os.Remove(temp)) //nolint:gosec // G703: see above
 	}
 	if physical {
 		return r.strict.syncDir(r.dir)
@@ -383,7 +387,7 @@ func (r *journalProcessRoots) verifyClosureMemo(w *journalSegmentOutput) {
 }
 
 func (r *journalProcessRoots) syncClosure(w *journalSegmentOutput, manifest journalSegmentManifest, snapshots []string) error {
-	files, directory := r.closureFiles(w.store, manifest, snapshots)
+	files, directory := r.closureFiles(w.store, &manifest, snapshots)
 	for _, path := range files {
 		if err := r.syncClosureFile(path); err != nil {
 			return err
@@ -403,7 +407,9 @@ func (r *journalProcessRoots) syncClosure(w *journalSegmentOutput, manifest jour
 // both manifests. The previous physical root pins its immutable files until
 // publication succeeds, so their fences carry over. Its active extent can
 // have gained bytes before being sealed.
-func (r *journalProcessRoots) closureFiles(s *journalSegmentStorage, manifest journalSegmentManifest, snapshots []string) ([]string, bool) {
+func (r *journalProcessRoots) closureFiles(
+	s *journalSegmentStorage, manifest *journalSegmentManifest, snapshots []string,
+) ([]string, bool) {
 	var files []string
 	previous := r.physicalManifest.extents
 	active := manifest.extents[len(manifest.extents)-1]
@@ -471,30 +477,42 @@ func (r *journalProcessRoots) certify(w *journalSegmentOutput) error {
 	return r.published(w, manifest, root, replay, start, r.schedule.pressure, start)
 }
 
+// pendDroppedSnapshotsLocked files each snapshot of the previous root that the new root
+// no longer retains under its owning group, to be collected once that Group proves it
+// unreachable. A snapshot whose Group already proved it is not filed. The caller holds r.mu.
+func (r *journalProcessRoots) pendDroppedSnapshotsLocked(previous []string, previousGroups, retained nameGroupMap) {
+	for _, name := range previous {
+		if _, kept := retained[name]; kept {
+			continue
+		}
+		// Only an owning Group's post-publication proof permits immediate GC.
+		if _, proven := r.retiredSnapshots[name]; proven {
+			continue
+		}
+		if id := previousGroups[name]; id != 0 {
+			if r.pendingSnapshots == nil {
+				r.pendingSnapshots = make(map[uint64][]string)
+			}
+			r.pendingSnapshots[id] = append(r.pendingSnapshots[id], name)
+			r.pendingSnapshotCount.Add(1)
+		}
+	}
+}
+
 // published runs the steps after a physical root's rename: it swaps the pins
 // from the previous root (and the ticket, if this is its root) to root, frees
 // what only the previous root held, and advances durableEnd to root.End. Bytes
 // past root.End stay dirty; captured is when root's cut was taken.
-func (r *journalProcessRoots) published(w *journalSegmentOutput, manifest journalSegmentManifest, root processRecoveryRoot, replay map[uint64]struct{}, captured time.Time, pressure uint64, start time.Time) error {
+//
+//nolint:gocritic // manifest and root are value snapshots this call installs as the physical ones.
+func (r *journalProcessRoots) published(
+	w *journalSegmentOutput, manifest journalSegmentManifest, root processRecoveryRoot, replay map[uint64]struct{},
+	captured time.Time, pressure uint64, start time.Time,
+) error {
 	s := w.store
 	r.mu.Lock()
-	previous, previousManifest := r.physical, r.physicalManifest
-	for _, name := range previous.Snapshots {
-		if _, retained := root.SnapshotGroups[name]; !retained {
-			// Only an owning Group's post-publication proof permits immediate GC.
-			if _, proven := r.retiredSnapshots[name]; proven {
-				continue
-			}
-			id := previous.SnapshotGroups[name]
-			if id != 0 {
-				if r.pendingSnapshots == nil {
-					r.pendingSnapshots = make(map[uint64][]string)
-				}
-				r.pendingSnapshots[id] = append(r.pendingSnapshots[id], name)
-				r.pendingSnapshotCount.Add(1)
-			}
-		}
-	}
+	previousManifest := r.physicalManifest
+	r.pendDroppedSnapshotsLocked(r.physical.Snapshots, r.physical.SnapshotGroups, root.SnapshotGroups)
 	r.physical = root
 	r.physicalManifest = manifest
 	r.physicalReplay = replay

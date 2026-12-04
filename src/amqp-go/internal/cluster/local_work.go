@@ -42,9 +42,8 @@ func (n *Node) SubmitLocalWork(ctx context.Context, id uint64, data []byte) ([]b
 // the data shards whose preferred leader in the installed view is this node.
 // The reconciler hands each shard's leadership to its preferred leader, so a
 // queue named onto one of these shards is led here.
-func (n *Node) PreferredLocalShards() (uint64, []uint64) {
+func (n *Node) PreferredLocalShards() (shards uint64, local []uint64) {
 	v := n.view()
-	var local []uint64
 	for id := uint64(1); id <= n.cfg.Shards; id++ {
 		if wanted := desiredMembers(v, id); len(wanted) > 0 && wanted[0] == n.cfg.Peer.ID {
 			local = append(local, id)

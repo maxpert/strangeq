@@ -202,16 +202,26 @@ func TestMQTTPublisherIsPacedToItsSubscribersQueueOnALoneNode(t *testing.T) {
 
 // A session with subscriptions is never parked, even when it publishes to its
 // own queue over the mark: it must keep reading the acknowledgments that drain
-// that queue, as an AMQP connection with a consumer keeps its reader.
+// that queue, as an AMQP connection with a consumer keeps its reader. The
+// session acknowledges none of its deliveries until every publish is
+// acknowledged, so its queue holds the burst, far over the mark, while it
+// publishes: a parked session would never get its last PUBACK. The session
+// that does not drain is not a stalled one, and a parked session stays
+// parked: only the exemption keeps it reading.
 func TestMQTTSubscribingPublisherIsNeverPaced(t *testing.T) {
 	const (
-		total     = 400
-		payload   = 64 << 10
-		topic     = "loop/one"
-		drainStep = 4 * time.Millisecond
+		total   = 400
+		payload = 64 << 10
+		topic   = "loop/one"
+		inbound = 8 // the session's receive maximum: the rest of the burst stays Ready
 	)
-	_, gateways := startMQTTPeerFixture(t)
-	c, _ := connectPushClient(t, gateways[1], "loop", true, 0)
+	_, gateways := startMQTTPeerFixtureWithSubmitter(t, nil,
+		func(node *cluster.Node) server.ClusterSubmitter { return node },
+		func(broker *server.ClusterBroker, gateway *mqtt.Server) {
+			broker.SetDepthStallWindow(time.Hour)
+			gateway.SetPublisherPaceLiveness(time.Hour)
+		})
+	c, _ := connectPushClient(t, gateways[1], "loop", true, inbound)
 	c.subscribe(topic)
 	require.NoError(t, c.conn.SetWriteDeadline(time.Time{}))
 	var writeMu sync.Mutex
@@ -233,53 +243,39 @@ func TestMQTTSubscribingPublisherIsNeverPaced(t *testing.T) {
 		written <- nil
 	}()
 
-	flow := watchFlow(t, gateways[1], "loop")
-	acked, delivered := 0, 0
-	for acked < total || delivered < total {
+	var held []*mqtt.PublishPacket
+	for acked := 0; acked < total; {
 		switch p := c.recv(10 * time.Second).(type) {
 		case *mqtt.PubAckPacket:
 			acked++
 		case *mqtt.PublishPacket:
-			require.Equal(t, uint32(delivered), binary.BigEndian.Uint32(p.Payload), "in order, exactly once")
-			delivered++
-			time.Sleep(drainStep)
-			require.NoError(t, write(&mqtt.PubAckPacket{PacketID: p.PacketID}))
+			held = append(held, p)
 		default:
 			t.Fatalf("unexpected %T", p)
 		}
 	}
 	require.NoError(t, <-written)
-	require.False(t, flow(), "a subscribing session is never parked")
-}
-
-// watchFlow samples clientID's flow state on gateway until the test ends and
-// reports whether it was ever set.
-func watchFlow(t *testing.T, gateway *mqtt.Server, clientID string) func() bool {
-	t.Helper()
-	var seen atomic.Bool
-	stop, done := make(chan struct{}), make(chan struct{})
-	go func() {
-		defer close(done)
-		tick := time.NewTicker(time.Millisecond)
-		defer tick.Stop()
-		for {
-			select {
-			case <-stop:
-				return
-			case <-tick.C:
-			}
-			for _, view := range gateway.ClientViews() {
-				if view.ClientID == clientID && view.Flow {
-					seen.Store(true)
-				}
-			}
+	require.LessOrEqual(t, len(held), inbound, "the receive maximum holds the rest of the burst in the queue")
+	var view *mqtt.ClientView
+	for _, v := range gateways[1].ClientViews() {
+		if v.ClientID == "loop" {
+			view = &v
 		}
-	}()
-	var once sync.Once
-	finish := func() bool {
-		once.Do(func() { close(stop); <-done })
-		return seen.Load()
 	}
-	t.Cleanup(func() { finish() })
-	return finish
+	require.NotNil(t, view)
+	require.False(t, view.Flow, "a subscribing session is never parked")
+	require.EqualValues(t, total, view.Published)
+
+	for delivered := 0; delivered < total; delivered++ {
+		var p *mqtt.PublishPacket
+		if delivered < len(held) {
+			p = held[delivered]
+		} else {
+			var ok bool
+			p, ok = c.recv(10 * time.Second).(*mqtt.PublishPacket)
+			require.True(t, ok)
+		}
+		require.Equal(t, uint32(delivered), binary.BigEndian.Uint32(p.Payload), "in order, exactly once")
+		require.NoError(t, write(&mqtt.PubAckPacket{PacketID: p.PacketID}))
+	}
 }

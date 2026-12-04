@@ -34,9 +34,9 @@ const (
 	gatewayProposals     = 16
 )
 
-// gatewayRefusalBurst is when a lost stream's endpoint is dialled: a first
+// gatewayRefusalBurst is when a lost stream's endpoint is dialed: a first
 // dial can reach a listener that is about to close (a kill in progress, or a
-// Close between cancelling its handlers and releasing the port).
+// Close between canceling its handlers and releasing the port).
 var gatewayRefusalBurst = [...]time.Duration{0, 5 * time.Millisecond, 20 * time.Millisecond}
 
 // gatewayMachine is a queue machine that lists the gateway processes holding
@@ -60,7 +60,7 @@ type probeOutcome struct {
 }
 
 // classifyProbe turns a watch dial's result into evidence. Only a verified
-// frame 0 as the dialled node and a refusal count; a timeout, reset, EOF, HTTP
+// frame 0 as the dialed node and a refusal count; a timeout, reset, EOF, HTTP
 // error, failed HMAC, another node's answer or a boot of 0 prove nothing.
 func classifyProbe(node uint64, raw []byte, err error) probeOutcome {
 	if err != nil {
@@ -248,10 +248,12 @@ func (n *Node) syncWatchers(watching map[Peer]context.CancelFunc, outcomes chan<
 // watchPeer holds one verified stream to peer at a time and reports what each
 // dial and each stream's end proved. A stream that this side ends (its
 // silence deadline) proves nothing: it redials at once. One the peer's side
-// ends is checked by dialling its endpoint (rule W): a refusal is the verdict
+// ends is checked by dialing its endpoint (rule W): a refusal is the verdict
 // on the stream's boot; a connect means the process lives (a handler that
 // returned or panicked, a missed write deadline, a reset), and the redial
 // verifies the same boot again.
+//
+//nolint:gocyclo // One loop owns a peer's dial, stream and rule W verdict state; splitting it scatters that state.
 func (n *Node) watchPeer(ctx context.Context, client *clusterwire.Client, peer Peer, outcomes chan<- probeOutcome) {
 	defer n.wg.Done()
 	report := func(o probeOutcome) bool {

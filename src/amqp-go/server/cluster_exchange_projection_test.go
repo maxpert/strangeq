@@ -5,6 +5,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/maxpert/amqp-go/interfaces"
 	"github.com/maxpert/amqp-go/protocol"
@@ -28,6 +30,8 @@ type projectionCluster struct {
 	place           map[string]uint64 // exchange name -> shard; anything else lives on shard 1
 	hosted, running bool
 	queries         atomic.Int64
+	// queryGate, when set, holds every fenced read until it closes.
+	queryGate chan struct{}
 }
 
 func newProjectionCluster(shards ...uint64) *projectionCluster {
@@ -59,7 +63,14 @@ func (c *projectionCluster) Submit(_ context.Context, key string, data []byte) (
 	return reply, err
 }
 
-func (c *projectionCluster) Query(_ context.Context, key string, data []byte) ([]byte, error) {
+func (c *projectionCluster) Query(ctx context.Context, key string, data []byte) ([]byte, error) {
+	if c.queryGate != nil {
+		select {
+		case <-c.queryGate:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.queries.Add(1)
@@ -600,4 +611,95 @@ func BenchmarkExchangeBindOnFullShard(b *testing.B) {
 			}
 		})
 	}
+}
+
+// A dead-letter round that stops waiting for a fenced exchange read leaves the read going, and
+// a later round takes its answer. That answer must not outlive its use: the rounds in between
+// route on the local copy, the bindings change, and once the local copy cannot answer again
+// (here the replica restarts) the next fenced read must carry the new bindings, not the parked
+// answer from before the change.
+func TestDeadLetterReadIsDroppedOnceTheLocalCopyAnswers(t *testing.T) {
+	c := newProjectionCluster(1)
+	b := NewClusterBroker(c)
+	mustExchange(t, b, "dlx", directExchange("dlx"))
+	mustExchange(t, b, "dlx", bindTo("old", "k"))
+
+	c.running = false // the replica restarts: the round takes the fenced read
+	c.queryGate = make(chan struct{})
+	gaveUp, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := b.describeForDeadLetter(context.Background(), gaveUp, "dlx")
+	require.ErrorIs(t, err, context.Canceled, "the round stops waiting for the held read")
+	b.deadLetterReads.mu.Lock()
+	read := b.deadLetterReads.inFlight["dlx"]
+	b.deadLetterReads.mu.Unlock()
+	require.NotNil(t, read, "the read goes on after its round")
+	close(c.queryGate)
+	<-read.done
+	c.queryGate = nil
+
+	c.running = true // the replica is back: rounds route on the local copy
+	reply, err := b.describeForDeadLetter(context.Background(), context.Background(), "dlx")
+	require.NoError(t, err)
+	require.Equal(t, queueTargets("old"), bindingTargets(&reply.Exchange))
+	mustExchange(t, b, "dlx", bindTo("new", "k"))
+	mustExchange(t, b, "dlx", unbindFrom("old", "k"))
+
+	c.running = false // and restarts again
+	queries := c.queries.Load()
+	reply, err = b.describeForDeadLetter(context.Background(), context.Background(), "dlx")
+	require.NoError(t, err)
+	require.Equal(t, queries+1, c.queries.Load(), "the round reads the exchange afresh")
+	require.Equal(t, queueTargets("new"), bindingTargets(&reply.Exchange), "the dead letter routes on the bindings it has now")
+}
+
+// On a node with no replica of the exchange's shard every round takes the fenced read. An answer
+// that a round stopped waiting for is taken by a later round within
+// clusterDeadLetterReadRetention, so a fence slower than any round's wait still routes; past it,
+// the answer is too old to route on and a fresh read starts.
+func TestDeadLetterReadAnswerExpires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newProjectionCluster(1)
+		c.hosted = false
+		b := NewClusterBroker(c)
+		mustExchange(t, b, "dlx", directExchange("dlx"))
+		mustExchange(t, b, "dlx", bindTo("old", "k"))
+
+		park := func() {
+			t.Helper()
+			c.queryGate = make(chan struct{})
+			gaveUp, cancel := context.WithCancel(context.Background())
+			cancel()
+			_, err := b.describeForDeadLetter(context.Background(), gaveUp, "dlx")
+			require.ErrorIs(t, err, context.Canceled)
+			close(c.queryGate)
+			synctest.Wait() // the read finishes and parks its answer
+			c.queryGate = nil
+		}
+
+		park()
+		mustExchange(t, b, "dlx", bindTo("new", "k"))
+		time.Sleep(clusterDeadLetterReadRetention)
+		queries := c.queries.Load()
+		reply, err := b.describeForDeadLetter(context.Background(), context.Background(), "dlx")
+		require.NoError(t, err)
+		require.Equal(t, queries, c.queries.Load(), "an answer within the retention is taken, not read again")
+		require.Equal(t, queueTargets("old"), bindingTargets(&reply.Exchange))
+
+		park()
+		time.Sleep(clusterDeadLetterReadRetention + time.Nanosecond)
+		queries = c.queries.Load()
+		reply, err = b.describeForDeadLetter(context.Background(), context.Background(), "dlx")
+		require.NoError(t, err)
+		require.Equal(t, queries+1, c.queries.Load(), "an answer past the retention is read afresh")
+		require.Equal(t, queueTargets("old", "new"), bindingTargets(&reply.Exchange))
+	})
+}
+
+func bindingTargets(e *clusterExchange) []clusterTarget {
+	targets := make([]clusterTarget, 0, len(e.Bindings))
+	for _, binding := range e.Bindings {
+		targets = append(targets, binding.Target)
+	}
+	return targets
 }

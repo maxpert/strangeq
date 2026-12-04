@@ -24,22 +24,18 @@ import (
 //   - the consumer acks one message per depthFenceRatio confirms, so a producer
 //     the gate does not hold outruns it by a fixed fraction of every confirm;
 //   - while the gate holds the producer's reader parked at the mark, no confirm
-//     arrives, so the consumer is granted a batch of acks to drain the queue.
-//
-// From the first park the consumer is granted nothing for depthFenceHold, as a
-// consumer slower than the gate's low mark holds it, while confirms are still
-// read and bounded. The hold is longer than the reader's 1 s liveness interval,
-// whose burst-drain ran the gate open for a producer paced by its own confirms.
-// No assertion reads it.
+//     arrives, so the consumer is granted a batch of acks to drain the queue,
+//     which reopens the gate.
 //
 // The gate's stall window, after which a consumer that has not drained counts as
 // stalled and its publishers run ungated, is set past the test: whether the
 // consumer is live is fixed by the test, not by how the scheduler spaces acks.
+// That a parked reader takes no liveness breakout, however long it is held, is
+// server.TestClusterDepthGateParkTakesNoLivenessBreakout, on a fake clock.
 const (
 	depthFenceOverhead = 4096 // messages in flight past the mark: confirm window plus frame queue
 	depthFencePrefetch = 100
 	depthFenceRatio    = 10
-	depthFenceHold     = 2 * time.Second
 )
 
 func TestDepthGateFenceSmallBodies(t *testing.T) {
@@ -148,8 +144,6 @@ func runDepthGateFence(t *testing.T, size, window, mark, readyBound, confirmBoun
 	}()
 
 	confirmed, granted, parks := 0, 0, 0
-	var holdUntil time.Time
-	holding := func() bool { return time.Now().Before(holdUntil) }
 	for confirmed < total {
 		select {
 		case err := <-published:
@@ -160,7 +154,7 @@ func runDepthGateFence(t *testing.T, size, window, mark, readyBound, confirmBoun
 			confirmed++
 			require.LessOrEqual(t, confirmed-int(consumed.Load()), confirmBound,
 				"the producer ran past the depth gate: %d confirmed, %d consumed", confirmed, consumed.Load())
-			if confirmed%depthFenceRatio == 0 && !holding() {
+			if confirmed%depthFenceRatio == 0 {
 				granted++
 				credit <- 1
 			}
@@ -172,12 +166,6 @@ func runDepthGateFence(t *testing.T, size, window, mark, readyBound, confirmBoun
 			}
 			if depth := ready(); depth >= uint64(mark) {
 				require.LessOrEqual(t, depth, uint64(readyBound), "queue depth past the gate mark")
-				if parks == 0 && holdUntil.IsZero() {
-					holdUntil = time.Now().Add(depthFenceHold)
-				}
-				if holding() {
-					break
-				}
 				parks++
 				n := confirmed - granted
 				granted += n

@@ -16,7 +16,9 @@ func encodeClusterMessageHeader(message *protocol.Message) ([]byte, error) {
 		return nil, errors.New("exchange or routing key exceeds the AMQP short-string limit")
 	}
 	data := make([]byte, 7, 7+len(message.Exchange)+len(message.RoutingKey)+contentHeaderSizeHint(message))
-	data[0], data[1], data[2] = clusterpayload.RawEnvelope, byte(len(message.Exchange)), byte(len(message.RoutingKey))
+	data[0] = clusterpayload.RawEnvelope
+	data[1] = byte(len(message.Exchange))   //nolint:gosec // checked <= 255 above
+	data[2] = byte(len(message.RoutingKey)) //nolint:gosec // checked <= 255 above
 	data = append(data, message.Exchange...)
 	data = append(data, message.RoutingKey...)
 	start := len(data)
@@ -27,7 +29,7 @@ func encodeClusterMessageHeader(message *protocol.Message) ([]byte, error) {
 	if int64(len(data)-start) > math.MaxUint32 {
 		return nil, errors.New("AMQP properties exceed the cluster envelope limit")
 	}
-	binary.BigEndian.PutUint32(data[3:7], uint32(len(data)-start))
+	binary.BigEndian.PutUint32(data[3:7], uint32(len(data)-start)) //nolint:gosec // checked <= MaxUint32 above
 	return data, nil
 }
 

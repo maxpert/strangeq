@@ -36,15 +36,17 @@ const (
 	exchangeList                 = "list"
 	maxExchangeSnapshot          = 8 << 20
 	exchangeSnapshotFraming      = 19 // an empty exchangeSnapshot: map header, key "r", a uint64, key "x", array header
-	// Format 3 added the exchange revision. A format 2 snapshot has none, and a replica that
-	// started counting from zero would disagree with its peers, so restore refuses it.
-	exchangeSnapshotFormat byte = 3
-	maxClusterExchanges         = 2048
-	maxExchangeBindings         = 4096
+	maxClusterExchanges          = 2048
+	maxExchangeBindings          = 4096
 	// maxExchangeCommand bounds a whole exchange entry. The largest legal one is a prune of
 	// maxExchangeBindings targets, about 1.1 MiB, so anything larger is refused unread.
 	maxExchangeCommand = 2 << 20
 )
+
+// exchangeSnapshotFormat is the snapshot's first byte. Format 3 added the exchange revision.
+// A format 2 snapshot has none, and a replica that started counting from zero would disagree
+// with its peers, so restore refuses it.
+const exchangeSnapshotFormat byte = 3
 
 func (r clusterExchangeReply) err(name string) error {
 	switch r.Code {
@@ -421,16 +423,16 @@ func (m *ClusterMachine) CheckpointCostBytes() uint64 {
 // CaptureRefSnapshot is the one way out and this always refuses.
 func (m *ClusterMachine) Snapshot() ([]byte, error) { return m.queues.Snapshot() }
 
-func exchangeSnapshotPrefix(rev uint64, exchanges map[string]clusterExchange) ([5]byte, []byte, error) {
+func exchangeSnapshotPrefix(rev uint64, exchanges map[string]clusterExchange) (header [5]byte, encoded []byte, err error) {
 	snapshot := exchangeSnapshot{Rev: rev, Exchanges: sortedExchanges(exchanges)}
-	encoded, err := snapshot.MarshalMsg(make([]byte, 0, snapshot.Msgsize()))
+	encoded, err = snapshot.MarshalMsg(make([]byte, 0, snapshot.Msgsize()))
 	if err != nil {
 		return [5]byte{}, nil, err
 	}
 	if len(encoded) > maxExchangeSnapshot {
 		return [5]byte{}, nil, errors.New("cluster exchange snapshot exceeds its size limit")
 	}
-	header := [5]byte{exchangeSnapshotFormat}
+	header = [5]byte{exchangeSnapshotFormat}
 	binary.BigEndian.PutUint32(header[1:], uint32(len(encoded)))
 	return header, encoded, nil
 }

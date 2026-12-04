@@ -58,7 +58,10 @@ var (
 )
 
 type Config struct {
-	local                                   bool
+	local bool
+	// peerTimeout replaces the peer wire timeout (requestTimeout plus a
+	// second) when nonzero.
+	peerTimeout                             time.Duration
 	localPeerEndpointConfigured             bool
 	ClusterID                               string
 	Peer                                    Peer

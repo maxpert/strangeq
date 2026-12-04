@@ -78,6 +78,7 @@ type ClusterBroker struct {
 	publishHoldMax time.Duration
 
 	deadLetterLive          deadLetterLiveness
+	deadLetterReads         deadLetterExchangeReads
 	deadLetterLends         atomic.Uint64
 	deadLetterCopyFallbacks atomic.Uint64
 	lendCapacityHolds       atomic.Uint64

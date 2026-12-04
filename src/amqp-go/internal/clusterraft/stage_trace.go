@@ -64,11 +64,11 @@ func (g *Group) traceArrivedAppend(t *stagetrace.Trace, message *pb.Message) {
 
 // traceTaken stamps the traced entries a taken Ready appends, and the MsgApps
 // that carry them to the followers, which the Ready already sent.
-func (g *Group) traceTaken(append *pb.Message, messages []*pb.Message) {
-	if len(g.traced) == 0 || append == nil || len(append.GetEntries()) == 0 {
+func (g *Group) traceTaken(appended *pb.Message, messages []*pb.Message) {
+	if len(g.traced) == 0 || appended == nil || len(appended.GetEntries()) == 0 {
 		return
 	}
-	entries := append.GetEntries()
+	entries := appended.GetEntries()
 	first, last := entries[0].GetIndex(), entries[len(entries)-1].GetIndex()
 	for i := range g.traced {
 		e := &g.traced[i]
