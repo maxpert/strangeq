@@ -634,8 +634,8 @@ func (z *clusterExchangeCommand) Msgsize() (s int) {
 func (z *clusterExchangeReply) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
 	// check for omitted fields
-	zb0001Len := uint32(3)
-	var zb0001Mask uint8 /* 3 bits */
+	zb0001Len := uint32(4)
+	var zb0001Mask uint8 /* 4 bits */
 	_ = zb0001Mask
 	if z.Code == "" {
 		zb0001Len--
@@ -671,6 +671,9 @@ func (z *clusterExchangeReply) MarshalMsg(b []byte) (o []byte, err error) {
 				return
 			}
 		}
+		// string "r"
+		o = append(o, 0xa1, 0x72)
+		o = msgp.AppendUint64(o, z.Rev)
 	}
 	return
 }
@@ -711,6 +714,12 @@ func (z *clusterExchangeReply) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				err = msgp.WrapError(err, "Exchanges")
 				return
 			}
+		case "r":
+			z.Rev, bts, err = msgp.ReadUint64Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Rev")
+				return
+			}
 		default:
 			bts, err = msgp.Skip(bts)
 			if err != nil {
@@ -725,7 +734,7 @@ func (z *clusterExchangeReply) UnmarshalMsg(bts []byte) (o []byte, err error) {
 
 // Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
 func (z *clusterExchangeReply) Msgsize() (s int) {
-	s = 1 + 2 + msgp.StringPrefixSize + len(z.Code) + 2 + z.Exchange.Msgsize() + 2 + z.Exchanges.Msgsize()
+	s = 1 + 2 + msgp.StringPrefixSize + len(z.Code) + 2 + z.Exchange.Msgsize() + 2 + z.Exchanges.Msgsize() + 2 + msgp.Uint64Size
 	return
 }
 
@@ -798,22 +807,29 @@ func (z clusterTarget) Msgsize() (s int) {
 func (z *exchangeSnapshot) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
 	// check for omitted fields
-	zb0001Len := uint32(1)
-	var zb0001Mask uint8 /* 1 bits */
+	zb0001Len := uint32(2)
+	var zb0001Mask uint8 /* 2 bits */
 	_ = zb0001Mask
 	if z.Exchanges.IsZero() {
 		zb0001Len--
-		zb0001Mask |= 0x1
+		zb0001Mask |= 0x2
 	}
 	// variable map header, size zb0001Len
 	o = append(o, 0x80|uint8(zb0001Len))
-	if (zb0001Mask & 0x1) == 0 { // if not omitted
-		// string "x"
-		o = append(o, 0xa1, 0x78)
-		o, err = z.Exchanges.MarshalMsg(o)
-		if err != nil {
-			err = msgp.WrapError(err, "Exchanges")
-			return
+
+	// skip if no fields are to be emitted
+	if zb0001Len != 0 {
+		// string "r"
+		o = append(o, 0xa1, 0x72)
+		o = msgp.AppendUint64(o, z.Rev)
+		if (zb0001Mask & 0x2) == 0 { // if not omitted
+			// string "x"
+			o = append(o, 0xa1, 0x78)
+			o, err = z.Exchanges.MarshalMsg(o)
+			if err != nil {
+				err = msgp.WrapError(err, "Exchanges")
+				return
+			}
 		}
 	}
 	return
@@ -837,6 +853,12 @@ func (z *exchangeSnapshot) UnmarshalMsg(bts []byte) (o []byte, err error) {
 			return
 		}
 		switch msgp.UnsafeString(field) {
+		case "r":
+			z.Rev, bts, err = msgp.ReadUint64Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Rev")
+				return
+			}
 		case "x":
 			bts, err = z.Exchanges.UnmarshalMsg(bts)
 			if err != nil {
@@ -857,6 +879,6 @@ func (z *exchangeSnapshot) UnmarshalMsg(bts []byte) (o []byte, err error) {
 
 // Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
 func (z *exchangeSnapshot) Msgsize() (s int) {
-	s = 1 + 2 + z.Exchanges.Msgsize()
+	s = 1 + 2 + msgp.Uint64Size + 2 + z.Exchanges.Msgsize()
 	return
 }

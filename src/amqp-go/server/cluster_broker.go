@@ -48,6 +48,8 @@ type clusterShardReader interface {
 // ClusterBroker adapts AMQP to the replicated work-queue state machine.
 type ClusterBroker struct {
 	cluster             ClusterSubmitter
+	exchangeViews       *ExchangeProjection // nil: every publish takes the fenced exchange read
+	exchangeReplicas    exchangeReplicas
 	compressBodies      bool
 	compressSmallBodies bool
 	declareMu           sync.Mutex
@@ -171,13 +173,15 @@ func (b *ClusterBroker) DeadLetterCopyBytes() uint64 { return b.deadLetterCopyBy
 func NewClusterBroker(cluster ClusterSubmitter) *ClusterBroker {
 	support, _ := cluster.(interface{ SupportsJournalBodyCompression() bool })
 	small, _ := cluster.(interface{ SupportsJournalSmallBodyCompression() bool })
-	return &ClusterBroker{
+	b := &ClusterBroker{
 		cluster: cluster, compressBodies: support != nil && support.SupportsJournalBodyCompression(),
 		compressSmallBodies: small != nil && small.SupportsJournalSmallBodyCompression(),
 		consumers:           make(map[string]*clusterConsumer),
 		gets:                make(map[clusterGetKey]*clusterSession), deliveries: make(map[uint64]clusterDelivery),
 		publishHoldMax: clusterPublishHoldMax,
 	}
+	b.useExchangeProjection()
+	return b
 }
 
 func (b *ClusterBroker) setMaxQueues(maxQueues int) { b.maxQueues = maxQueues }

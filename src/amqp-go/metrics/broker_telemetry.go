@@ -104,3 +104,8 @@ func (c *Collector) BindMessagesInflightStats(stats func() int64) { c.inflightSt
 func (c *Collector) BindSessionPursuitStats(stats func() (int, time.Duration)) {
 	c.pursuitStats.Store(stats)
 }
+
+// BindRouteReadStats binds the accessor the amqp_cluster_route_reads_total counters read at
+// scrape time: counts keyed "local" or by the reason a read was fenced. Called once by the
+// server builder for a cluster broker.
+func (c *Collector) BindRouteReadStats(stats func() map[string]uint64) { c.routeReadStats.Store(stats) }

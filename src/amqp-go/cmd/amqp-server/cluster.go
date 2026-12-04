@@ -105,6 +105,7 @@ func clusterOptions(cfg *config.AMQPConfig) (cluster.Config, error) {
 	// All data shards on the node share one bounded payload cache across both
 	// local and multi-node cluster modes to avoid cold journal read pressure.
 	hotPayloads := clusterqueue.NewShardedHotPayloadCache()
+	exchanges := server.NewExchangeProjection()
 	options := cluster.Config{
 		ClusterID: c.ID, Peer: cluster.Peer{ID: c.NodeID, Address: c.PeerAddress}, Seeds: seeds,
 		Discovery: c.Discovery,
@@ -127,8 +128,9 @@ func clusterOptions(cfg *config.AMQPConfig) (cluster.Config, error) {
 		RecoverStandaloneMessages: true,
 		EnableAuthGroup:           true,
 		EnableMQTTGroup:           true,
+		ShardViews:                exchanges,
 		NewMachine: func(shard uint64) clusterraft.Machine {
-			return server.NewClusterHotPayloadMachine(hotPayloads.ForShard(shard))
+			return exchanges.Attach(shard, server.NewClusterHotPayloadMachine(hotPayloads.ForShard(shard)))
 		},
 		ExpiryCommand: func(now time.Time) []byte {
 			request, _ := clusterqueue.EncodeCommand(clusterqueue.QueueCommand{Kind: clusterqueue.ExpireSessions, Deadline: now.UnixNano()})

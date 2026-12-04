@@ -97,7 +97,7 @@ func TestIO8ExchangeSnapshotSortedAndDeterministic(t *testing.T) {
 		return captureShardSnapshot(t, machine)
 	}
 	first := build([]int{0, 1, 2, 3, 4})
-	require.Equal(t, byte(2), first[0], "the exchange snapshot format byte is 2")
+	require.Equal(t, exchangeSnapshotFormat, first[0], "the exchange snapshot format byte")
 	length := int(binary.BigEndian.Uint32(first[1:5]))
 	require.Equal(t, msgp.MapType, msgp.NextType(first[5:5+length]), "the exchange payload is a msgp map")
 	for _, order := range [][]int{{4, 3, 2, 1, 0}, {2, 0, 4, 1, 3}, {1, 3, 0, 2, 4}} {
@@ -118,7 +118,7 @@ func TestIO8ExchangeSnapshotSortedAndDeterministic(t *testing.T) {
 
 func TestIO8ExchangeRestoreRefusesUnsortedOrDuplicate(t *testing.T) {
 	good := NewClusterMachine()
-	require.NoError(t, good.Restore(shardSnapshotWith(t, 2, rawExchangeSnapshot("a", "b", "c"))), "strictly increasing names restore")
+	require.NoError(t, good.Restore(shardSnapshotWith(t, exchangeSnapshotFormat, rawExchangeSnapshot("a", "b", "c"))), "strictly increasing names restore")
 	require.Len(t, good.exchanges, 3)
 
 	for name, names := range map[string][]string{
@@ -131,13 +131,13 @@ func TestIO8ExchangeRestoreRefusesUnsortedOrDuplicate(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			machine := NewClusterMachine()
 			declareExchange(t, machine, "kept")
-			require.Error(t, machine.Restore(shardSnapshotWith(t, 2, rawExchangeSnapshot(names...))))
+			require.Error(t, machine.Restore(shardSnapshotWith(t, exchangeSnapshotFormat, rawExchangeSnapshot(names...))))
 			require.Contains(t, machine.exchanges, "kept", "a refused restore leaves the machine alone")
 			require.Len(t, machine.exchanges, 1)
 		})
 	}
 	trailing := append(rawExchangeSnapshot("a"), 0xc0)
-	require.Error(t, NewClusterMachine().Restore(shardSnapshotWith(t, 2, trailing)), "bytes after the snapshot value are refused")
+	require.Error(t, NewClusterMachine().Restore(shardSnapshotWith(t, exchangeSnapshotFormat, trailing)), "bytes after the snapshot value are refused")
 	require.Error(t, NewClusterMachine().Restore(shardSnapshotWith(t, 1, rawExchangeSnapshot("a"))), "format byte 1 is the old JSON format")
 }
 

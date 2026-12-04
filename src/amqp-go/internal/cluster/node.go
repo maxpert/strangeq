@@ -81,7 +81,10 @@ type Config struct {
 	MaxProtocolVersion                      uint8
 	TLS                                     *tls.Config
 	NewMachine                              func(uint64) clusterraft.Machine
-	ExpiryCommand                           func(time.Time) []byte
+	// ShardViews is opaque to the cluster: the node-local read views that NewMachine's
+	// machines publish to. Node.ShardViews hands it back to the layer that reads them.
+	ShardViews    any
+	ExpiryCommand func(time.Time) []byte
 	// GatewayDownCommand encodes the queue command that releases every
 	// session of one dead gateway process. Nil: only the lease ends them.
 	GatewayDownCommand        func(node, boot uint64, now time.Time) []byte
@@ -611,6 +614,26 @@ func (n *Node) group(id uint64) *clusterraft.Group {
 	n.groupsMu.RLock()
 	defer n.groupsMu.RUnlock()
 	return n.groups[id]
+}
+
+// ShardViews returns Config.ShardViews.
+func (n *Node) ShardViews() any { return n.cfg.ShardViews }
+
+// LocalReplica names the data shard that holds key and reports whether this node hosts a
+// replica of it and whether that replica is running. It takes no group lock, so a publish
+// can ask on every burst.
+func (n *Node) LocalReplica(key string) (shard uint64, hosted, running bool) {
+	shard = groupFor(key, n.cfg.Shards)
+	group := n.group(shard)
+	if group == nil {
+		return shard, false, false
+	}
+	select {
+	case <-group.Done():
+		return shard, true, false
+	default:
+		return shard, true, true
+	}
 }
 
 // LocalQueueShardStatus returns the local Raft status and preferred leader for queue.

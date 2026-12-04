@@ -95,6 +95,7 @@ var amqpFamilyGolden = []string{
 	"amqp_channels_closed_total",
 	"amqp_channels_created_total",
 	"amqp_channels_total",
+	"amqp_cluster_route_reads_total",
 	"amqp_cluster_session_pursuit_oldest_seconds",
 	"amqp_cluster_sessions_in_pursuit",
 	"amqp_connection_errors_total",

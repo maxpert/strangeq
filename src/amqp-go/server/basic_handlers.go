@@ -690,7 +690,7 @@ func CheckPublishExchange(b UnifiedBroker, name string) error {
 	if distributed, ok := b.(*ClusterBroker); ok {
 		ctx, cancel := clusterContext()
 		defer cancel()
-		reply, err := distributed.exchange(ctx, name, clusterExchangeCommand{Kind: exchangeDescribe})
+		reply, err := distributed.describeForPublish(ctx, name)
 		if err != nil {
 			return err
 		}

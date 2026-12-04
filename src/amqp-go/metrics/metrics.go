@@ -184,6 +184,7 @@ type Collector struct {
 	readerPausedStats *atomic.Value
 	inflightStats     *atomic.Value
 	pursuitStats      *atomic.Value
+	routeReadStats    *atomic.Value
 
 	// Connections, shutdown, alarms, panics.
 	ConnectionsClosedByCauseTotal  *prometheus.CounterVec
@@ -254,6 +255,28 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 			return age.Seconds()
 		}
 		return float64(n)
+	}
+
+	// One counter per place a cluster publish can read its exchange from: the node's own
+	// projection, or a fenced read of the shard leader for the reason named.
+	routeReadStats := &atomic.Value{}
+	for _, read := range [][2]string{{"local", ""}, {"fenced", "no_replica"}, {"fenced", "unseeded"},
+		{"fenced", "not_fresh"}, {"fenced", "floor"}, {"fenced", "missing"}} {
+		key := read[1]
+		if key == "" {
+			key = read[0]
+		}
+		factory.NewCounterFunc(prometheus.CounterOpts{
+			Namespace:   namespace,
+			Name:        "cluster_route_reads_total",
+			Help:        "Exchange reads on the cluster publish path, by where the answer came from and why a read was fenced",
+			ConstLabels: prometheus.Labels{"source": read[0], "reason": read[1]},
+		}, func() float64 {
+			if fn, ok := routeReadStats.Load().(func() map[string]uint64); ok && fn != nil {
+				return float64(fn()[key])
+			}
+			return 0
+		})
 	}
 
 	c := &Collector{
@@ -752,6 +775,7 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 	c.readerPausedStats = readerPausedStats
 	c.inflightStats = inflightStats
 	c.pursuitStats = pursuitStats
+	c.routeReadStats = routeReadStats
 	return c
 }
 

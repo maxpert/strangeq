@@ -48,13 +48,20 @@ type clusterExchangeCommand struct {
 	Prune           targetList             `msg:"p,omitzero"`
 }
 
+// clusterExchangeReply answers one exchange command or query. Rev is the shard's exchange
+// revision when the machine answered, whatever the answer: a gateway that returned a reply
+// carrying Rev never routes a later publish on an older view of that shard.
 type clusterExchangeReply struct {
 	Code      string          `msg:"c,omitempty"`
 	Exchange  clusterExchange `msg:"x"`
 	Exchanges exchangeRecords `msg:"X,omitzero"`
+	Rev       uint64          `msg:"r"`
 }
 
-// exchangeSnapshot lists the exchanges sorted by name; restore refuses any other order.
+// exchangeSnapshot lists the exchanges sorted by name; restore refuses any other order. Rev is
+// the shard's exchange revision, so a replica restored from a snapshot and one that replayed
+// the log hold the same revision at the same log index.
 type exchangeSnapshot struct {
+	Rev       uint64          `msg:"r"`
 	Exchanges exchangeRecords `msg:"x,omitzero"`
 }

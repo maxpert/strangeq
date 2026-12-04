@@ -552,7 +552,7 @@ func (p *clusterPublishBurst) routeBurst(start int) burstRoute {
 		return burstRoute{kind: routeOne, target: clusterTarget{Queue: first.RoutingKey}}
 	}
 	routeCtx := p.broker.rpc.context()
-	reply, err := p.broker.exchange(routeCtx, first.Exchange, clusterExchangeCommand{Kind: exchangeDescribe})
+	reply, err := p.broker.describeForPublish(routeCtx, first.Exchange)
 	if err != nil {
 		return burstRoute{kind: routeFailed, err: err}
 	}
@@ -613,7 +613,7 @@ func (p *clusterPublishBurst) routeClusterBurstExchange(
 		if _, already := visited[ae]; already {
 			break
 		}
-		aeReply, err := p.broker.exchange(ctx, ae, clusterExchangeCommand{Kind: exchangeDescribe})
+		aeReply, err := p.broker.describeForPublish(ctx, ae)
 		if errors.Is(err, interfaces.ErrExchangeNotFound) {
 			break
 		}
@@ -669,7 +669,8 @@ func (p *clusterPublishBurst) collectBurstTargets(
 		if _, ok := visited[eb.Destination]; ok {
 			continue
 		}
-		destReply, err := p.broker.exchange(ctx, eb.Destination, clusterExchangeCommand{Kind: exchangeDescribe})
+		// As in ClusterBroker.collectClusterTargets: missing here is always a fenced answer.
+		destReply, err := p.broker.describeForPublish(ctx, eb.Destination)
 		if errors.Is(err, interfaces.ErrExchangeNotFound) {
 			staleEx = append(staleEx, clusterTarget{Queue: eb.Destination, Incarnation: 1})
 			continue

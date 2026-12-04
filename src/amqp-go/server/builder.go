@@ -227,6 +227,7 @@ func (b *ServerBuilder) Build() (*Server, error) {
 			shards = 32
 		}
 		hotPayloads := clusterqueue.NewShardedHotPayloadCache()
+		exchanges := NewExchangeProjection()
 		node, err := cluster.OpenLocal(cluster.Config{
 			Directory:                 filepath.Join(b.config.Storage.Path, "cluster"),
 			Shards:                    shards,
@@ -234,8 +235,9 @@ func (b *ServerBuilder) Build() (*Server, error) {
 			ProcessDurability:         b.config.Durability() == interfaces.DurabilityProcess,
 			RecoverStandaloneMessages: true,
 			EnableAuthGroup:           b.config.MQTT.Enabled || b.config.Management.Enabled || b.config.Security.AuthenticationEnabled,
+			ShardViews:                exchanges,
 			NewMachine: func(shard uint64) clusterraft.Machine {
-				return NewClusterHotPayloadMachine(hotPayloads.ForShard(shard))
+				return exchanges.Attach(shard, NewClusterHotPayloadMachine(hotPayloads.ForShard(shard)))
 			},
 			ExpiryCommand: func(now time.Time) []byte {
 				request, _ := clusterqueue.EncodeCommand(clusterqueue.QueueCommand{Kind: clusterqueue.ExpireSessions, Deadline: now.UnixNano()})
@@ -361,6 +363,11 @@ func (b *ServerBuilder) Build() (*Server, error) {
 	if binder, ok := metricsCollector.(SessionPursuitStatsBinder); ok {
 		if cb, ok := unifiedBroker.(*ClusterBroker); ok {
 			binder.BindSessionPursuitStats(cb.SessionsInPursuit)
+		}
+	}
+	if binder, ok := metricsCollector.(RouteReadStatsBinder); ok {
+		if cb, ok := unifiedBroker.(*ClusterBroker); ok {
+			binder.BindRouteReadStats(cb.ExchangeRouteReads)
 		}
 	}
 	if binder, ok := metricsCollector.(MessagesInflightStatsBinder); ok {

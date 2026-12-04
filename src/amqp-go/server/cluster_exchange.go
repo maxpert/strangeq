@@ -35,10 +35,12 @@ const (
 	exchangePruneEx              = "prune-ex"
 	exchangeList                 = "list"
 	maxExchangeSnapshot          = 8 << 20
-	exchangeSnapshotFraming      = 8 // an empty exchangeSnapshot: map header, key "x", array header
-	exchangeSnapshotFormat  byte = 2
-	maxClusterExchanges          = 2048
-	maxExchangeBindings          = 4096
+	exchangeSnapshotFraming      = 19 // an empty exchangeSnapshot: map header, key "r", a uint64, key "x", array header
+	// Format 3 added the exchange revision. A format 2 snapshot has none, and a replica that
+	// started counting from zero would disagree with its peers, so restore refuses it.
+	exchangeSnapshotFormat byte = 3
+	maxClusterExchanges         = 2048
+	maxExchangeBindings         = 4096
 	// maxExchangeCommand bounds a whole exchange entry. The largest legal one is a prune of
 	// maxExchangeBindings targets, about 1.1 MiB, so anything larger is refused unread.
 	maxExchangeCommand = 2 << 20
@@ -68,6 +70,12 @@ type ClusterMachine struct {
 	queues        clusterqueue.Machine
 	exchanges     map[string]clusterExchange
 	exchangeBytes int
+	// exchangeRev counts the applied commands that changed exchanges. It is replicated
+	// state: every replica holds the same value at the same log index.
+	exchangeRev uint64
+	// projection is where this replica publishes its exchanges for local routing; nil for
+	// a machine that serves no node.
+	projection *shardExchanges
 	// exchangeStats is local telemetry behind a pointer, so the by-value copy a
 	// snapshot capture takes shares the counters. Apply is its only writer.
 	exchangeStats *exchangeStats
@@ -136,11 +144,16 @@ func (m *ClusterMachine) ApplyCommitted(data []byte, wantReply bool) ([]byte, er
 		if !wantReply && (request.Kind == exchangeDescribe || request.Kind == exchangeList) {
 			return nil, nil
 		}
+		rev := m.exchangeRev
 		response = m.applyExchange(request)
+		if m.exchangeRev != rev {
+			m.publishExchanges()
+		}
 	}
 	if !wantReply {
 		return nil, nil
 	}
+	response.Rev = m.exchangeRev
 	return response.MarshalMsg(make([]byte, 0, response.Msgsize()))
 }
 
@@ -170,6 +183,7 @@ func (m *ClusterMachine) Query(data []byte) ([]byte, error) {
 		return nil, errors.New("unsupported cluster exchange query")
 	}
 	reply := m.describeExchange(request.Name)
+	reply.Rev = m.exchangeRev
 	return reply.MarshalMsg(make([]byte, 0, reply.Msgsize()))
 }
 
@@ -245,6 +259,7 @@ func (m *ClusterMachine) applyExchange(request clusterExchangeCommand) clusterEx
 		}
 		m.exchangeBytes -= exchangeRecordSize(old)
 		delete(m.exchanges, request.Name)
+		m.exchangeRev++
 		return clusterExchangeReply{}
 	case exchangeBind:
 		binding := request.Binding
@@ -328,6 +343,7 @@ func (m *ClusterMachine) applyExchange(request clusterExchangeCommand) clusterEx
 	}
 	m.exchanges[request.Name] = old
 	m.exchangeBytes = used
+	m.exchangeRev++
 	return clusterExchangeReply{}
 }
 
@@ -337,6 +353,7 @@ func (m *ClusterMachine) maybeAutoDeleteLocked(name string, prior, updated clust
 	}
 	m.exchangeBytes -= exchangeRecordSize(prior)
 	delete(m.exchanges, name)
+	m.exchangeRev++
 	return true
 }
 
@@ -404,8 +421,8 @@ func (m *ClusterMachine) CheckpointCostBytes() uint64 {
 // CaptureRefSnapshot is the one way out and this always refuses.
 func (m *ClusterMachine) Snapshot() ([]byte, error) { return m.queues.Snapshot() }
 
-func exchangeSnapshotPrefix(exchanges map[string]clusterExchange) ([5]byte, []byte, error) {
-	snapshot := exchangeSnapshot{Exchanges: sortedExchanges(exchanges)}
+func exchangeSnapshotPrefix(rev uint64, exchanges map[string]clusterExchange) ([5]byte, []byte, error) {
+	snapshot := exchangeSnapshot{Rev: rev, Exchanges: sortedExchanges(exchanges)}
 	encoded, err := snapshot.MarshalMsg(make([]byte, 0, snapshot.Msgsize()))
 	if err != nil {
 		return [5]byte{}, nil, err
@@ -423,10 +440,10 @@ var _ clusterraft.RefSnapshotMachine = (*ClusterMachine)(nil)
 // CaptureRefSnapshot freezes shard state for one encoder, which runs off-lock.
 // The exchange snapshot precedes the queue state, as in the ref snapshot layout.
 func (m *ClusterMachine) CaptureRefSnapshot() func() ([]byte, []clusterproposal.BodyRef, error) {
-	exchanges := maps.Clone(m.exchanges)
+	rev, exchanges := m.exchangeRev, maps.Clone(m.exchanges)
 	encode := m.queues.CaptureRefSnapshotWithPrefix()
 	return func() ([]byte, []clusterproposal.BodyRef, error) {
-		header, exchangeSnapshot, err := exchangeSnapshotPrefix(exchanges)
+		header, exchangeSnapshot, err := exchangeSnapshotPrefix(rev, exchanges)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -448,6 +465,9 @@ func (m *ClusterMachine) Restore(data []byte) error {
 }
 
 func (m *ClusterMachine) restore(data []byte, restoreQueues func(*clusterqueue.Machine, []byte) error) error {
+	if len(data) >= 5 && data[0] == 2 {
+		return errors.New("AMQP shard snapshot format 2 carries no exchange revision and cannot be restored")
+	}
 	if len(data) < 5 || data[0] != exchangeSnapshotFormat {
 		return errors.New("invalid AMQP shard snapshot")
 	}
@@ -455,7 +475,14 @@ func (m *ClusterMachine) restore(data []byte, restoreQueues func(*clusterqueue.M
 	if length > maxExchangeSnapshot || length > len(data)-5 {
 		return errors.New("invalid AMQP exchange snapshot length")
 	}
-	restored := ClusterMachine{queues: m.queues, exchangeStats: m.exchangeStats}
+	// Nothing routes on this replica's view while it is being replaced. The view comes back
+	// with whatever the machine holds when restore returns: the snapshot, or on failure the
+	// state it had.
+	if m.projection != nil {
+		m.projection.view.Store(nil)
+		defer func() { m.publishExchanges() }()
+	}
+	restored := ClusterMachine{queues: m.queues, exchangeStats: m.exchangeStats, projection: m.projection}
 	var snapshot exchangeSnapshot
 	if err := unmarshalExchange(&snapshot, data[5:5+length]); err != nil {
 		return err
@@ -463,6 +490,7 @@ func (m *ClusterMachine) restore(data []byte, restoreQueues func(*clusterqueue.M
 	if len(snapshot.Exchanges) > maxClusterExchanges {
 		return errors.New("too many exchanges in snapshot")
 	}
+	restored.exchangeRev = snapshot.Rev
 	if len(snapshot.Exchanges) > 0 {
 		restored.exchanges = make(map[string]clusterExchange, len(snapshot.Exchanges))
 	}
@@ -502,7 +530,7 @@ func (b *ClusterBroker) exchange(ctx context.Context, name string, request clust
 	}
 	// A source exchange's catalog lives in a normal data shard, so different
 	// named exchanges can route concurrently on different shard leaders.
-	key := "\x00exchange:" + name
+	key := exchangeShardKey(name)
 	var raw []byte
 	if request.Kind == exchangeDescribe {
 		if reader, ok := b.cluster.(exchangeReader); ok {
@@ -523,6 +551,7 @@ func (b *ClusterBroker) exchange(ctx context.Context, name string, request clust
 	if err := unmarshalExchange(&reply, raw); err != nil {
 		return reply, err
 	}
+	b.raiseExchangeFloor(name, reply.Rev)
 	return reply, reply.err(name)
 }
 
@@ -860,7 +889,7 @@ func (b *ClusterBroker) UnbindExchange(destination, source, routingKey string) e
 }
 
 func (b *ClusterBroker) route(ctx context.Context, name, key string, headers map[string]interface{}) ([]clusterTarget, error) {
-	reply, err := b.exchange(ctx, name, clusterExchangeCommand{Kind: exchangeDescribe})
+	reply, err := b.describeForPublish(ctx, name)
 	if err != nil {
 		return nil, err
 	}
@@ -886,7 +915,7 @@ func (b *ClusterBroker) route(ctx context.Context, name, key string, headers map
 		if _, already := visited[ae]; already {
 			break
 		}
-		aeReply, err := b.exchange(ctx, ae, clusterExchangeCommand{Kind: exchangeDescribe})
+		aeReply, err := b.describeForPublish(ctx, ae)
 		if errors.Is(err, interfaces.ErrExchangeNotFound) {
 			break
 		}
@@ -938,7 +967,9 @@ func (b *ClusterBroker) collectClusterTargets(
 		if _, ok := visited[eb.Destination]; ok {
 			continue
 		}
-		destReply, err := b.exchange(ctx, eb.Destination, clusterExchangeCommand{Kind: exchangeDescribe})
+		// describeForPublish reports a destination missing only from a fenced read, so the
+		// prune below never removes a binding because this node's copy lagged.
+		destReply, err := b.describeForPublish(ctx, eb.Destination)
 		if errors.Is(err, interfaces.ErrExchangeNotFound) {
 			staleEx = append(staleEx, clusterTarget{Queue: eb.Destination, Incarnation: 1})
 			continue

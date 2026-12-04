@@ -202,7 +202,7 @@ func TestClusterMachineRefSnapshotRoundTrip(t *testing.T) {
 	state, refs, err := m.CaptureRefSnapshot()()
 	require.NoError(t, err)
 	require.NotEmpty(t, refs)
-	require.Equal(t, byte(2), state[0], "the exchange header comes first, as format 2")
+	require.Equal(t, exchangeSnapshotFormat, state[0], "the exchange header comes first")
 	length := int(binary.BigEndian.Uint32(state[1:5]))
 	var exchanges exchangeSnapshot
 	rest, err := exchanges.UnmarshalMsg(state[5 : 5+length])

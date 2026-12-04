@@ -120,6 +120,12 @@ type SessionPursuitStatsBinder interface {
 	BindSessionPursuitStats(stats func() (int, time.Duration))
 }
 
+// RouteReadStatsBinder is an OPTIONAL extension implemented by the production
+// collector for the cluster publish path's exchange-read counters.
+type RouteReadStatsBinder interface {
+	BindRouteReadStats(stats func() map[string]uint64)
+}
+
 // LeaseMetrics is an OPTIONAL extension of MetricsCollector:
 // the publish-lease subsystem type-asserts for it, so custom collectors keep
 // working unchanged. Implemented by metrics.Collector. Wait counts are
