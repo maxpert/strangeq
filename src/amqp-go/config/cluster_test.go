@@ -62,8 +62,8 @@ func TestClusterPeerProtocolBoundsLoadAndValidate(t *testing.T) {
 	path := filepath.Join(dir, "broker.yml")
 	require.NoError(t, os.WriteFile(path, []byte(`
 cluster:
-  min_peer_protocol_version: 177
-  max_peer_protocol_version: 178
+  min_peer_protocol_version: 182
+  max_peer_protocol_version: 183
 `), 0600))
 
 	cfg, report, err := LoadConfig(path)
@@ -79,9 +79,9 @@ cluster:
 		maximum uint8
 		want    string
 	}{
-		{name: "reversed", minimum: 178, maximum: 177, want: "invalid peer protocol version interval"},
-		{name: "current below minimum", minimum: 178, maximum: 179, want: "outside accepted interval"},
-		{name: "incompatible prior Raft protocol", minimum: 176, maximum: 177, want: "predates Raft command compatibility"},
+		{name: "reversed", minimum: 183, maximum: 182, want: "invalid peer protocol version interval"},
+		{name: "current below minimum", minimum: 183, maximum: 184, want: "outside accepted interval"},
+		{name: "incompatible prior Raft protocol", minimum: 181, maximum: 182, want: "predates Raft streams"},
 		{name: "current above maximum", minimum: 170, maximum: 171, want: "outside accepted interval"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

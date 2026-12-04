@@ -86,7 +86,7 @@ func TestRetryRouteReturnsBusyAfterOneAttempt(t *testing.T) {
 	calls := 0
 	try := func(context.Context, uint64, []byte) ([]byte, error) {
 		calls++
-		return nil, fmt.Errorf("%w: %w", ErrUnavailable, clusterraft.ErrBusy)
+		return nil, errRefusedBusy
 	}
 	start := time.Now()
 	_, err := node.retryRoute(context.Background(), 1, nil, try)
@@ -104,7 +104,7 @@ func TestRetryRouteBusyAfterLeaderChangeStillReturnsAtOnce(t *testing.T) {
 		if calls < 3 {
 			return nil, ErrUnavailable
 		}
-		return nil, fmt.Errorf("%w: %w", ErrUnavailable, clusterraft.ErrBusy)
+		return nil, errRefusedBusy
 	}
 	_, err := node.retryRoute(context.Background(), 1, nil, try)
 	require.ErrorIs(t, err, clusterraft.ErrBusy)
@@ -215,4 +215,21 @@ func TestRoutedRefusalKeepsQuotaPressure(t *testing.T) {
 			require.Less(t, time.Since(start), 30*time.Millisecond, "retryRoute returns at once, like busy")
 		})
 	}
+}
+
+// A leader that refuses a command for backpressure was reached: the error
+// must say what it refused for, still be retried as ErrUnavailable, and not
+// claim that the shard has no leader.
+func TestARefusalIsNotReportedAsAMissingLeader(t *testing.T) {
+	for _, tc := range []struct{ err, cause error }{
+		{errRefusedBusy, clusterraft.ErrBusy}, {errRefusedPressure, clusterraft.ErrQuotaPressure},
+	} {
+		require.ErrorIs(t, tc.err, ErrUnavailable)
+		require.ErrorIs(t, tc.err, tc.cause)
+		require.ErrorIs(t, tc.err, clusterraft.ErrBusy)
+		require.NotContains(t, tc.err.Error(), ErrUnavailable.Error())
+		require.Contains(t, tc.err.Error(), tc.cause.Error())
+	}
+	require.NotErrorIs(t, errRefusedBusy, clusterraft.ErrQuotaPressure)
+	require.NotErrorIs(t, ErrUnavailable, clusterraft.ErrBusy)
 }

@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	mathrand "math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
@@ -39,6 +38,24 @@ var ErrUnavailable = errors.New("shard leader unavailable")
 // a caller stops retrying at once instead of at its deadline.
 var ErrClosed = fmt.Errorf("%w: node closed", ErrUnavailable)
 var ErrUncertain = errors.New("shard command outcome uncertain")
+
+// refusal is ErrUnavailable from a leader that was reached and would not take
+// the command before its log: it is busy, or its journal quota is under
+// pressure. Callers that retry ErrUnavailable retry it too, but its text names
+// the refusal: the leader is not missing, and saying so sends the reader to
+// elections and routing when the cause is backpressure. RabbitMQ likewise
+// blocks a publisher on a resource alarm or flow control without calling the
+// queue's leader unavailable.
+type refusal struct{ cause error }
+
+func (r *refusal) Error() string        { return "shard leader refused the command: " + r.cause.Error() }
+func (r *refusal) Is(target error) bool { return target == ErrUnavailable }
+func (r *refusal) Unwrap() error        { return r.cause }
+
+var (
+	errRefusedBusy     error = &refusal{clusterraft.ErrBusy}
+	errRefusedPressure error = &refusal{clusterraft.ErrQuotaPressure}
+)
 
 type Config struct {
 	local                                   bool
@@ -108,7 +125,7 @@ type Node struct {
 	receipts               raftReceipts
 	lanes                  map[uint64][raftDataLanes + 1]chan packet
 	sendBytes              atomic.Int64
-	sendFlights            atomic.Int64 // data-lane batches in flight; tests read it
+	streamsOut             [raftDataLanes]clusterwire.RaftStreamCounters
 	wg                     sync.WaitGroup
 	closeOnce              sync.Once
 	closeErr               error
@@ -119,6 +136,8 @@ type Node struct {
 	// observeSend sees each send outcome that is reported to Raft.
 	openTransfer func(group uint64, token []byte) (snapshotSource, error)
 	observeSend  func(group, peer uint64, snapshot, ok bool)
+	// streamUnackedAge replaces raftStreamUnackedAge when nonzero.
+	streamUnackedAge time.Duration
 	// asyncPropose replaces the group's asynchronous propose (proposeAsync).
 	asyncPropose func(ctx context.Context, g *clusterraft.Group, data []byte) (func(context.Context) ([]byte, error), error)
 	// observeGatewayRound sees each round of the gateway loop.
@@ -715,7 +734,10 @@ func (n *Node) Close() error {
 
 // raftDataLanes is the number of ordinary send lanes per peer. A group always
 // maps to one lane, so per-group FIFO holds; the snapshot lane is separate.
-const raftDataLanes = 8
+const raftDataLanes = RaftDataLanes
+
+// RaftDataLanes is the number of Raft streams a node keeps to each peer.
+const RaftDataLanes = clusterwire.RaftStreamLanes
 
 type packet struct {
 	group uint64
@@ -747,7 +769,7 @@ func (n *Node) send(group uint64, msg *pb.Message) error {
 		if offset == raftDataLanes {
 			go n.sendSnapshots(id, queue)
 		} else {
-			go n.sendLoop(id, queue)
+			go n.sendLoop(id, uint8(offset), queue)
 		}
 	}
 	size := int64(proto.Size(msg))
@@ -762,136 +784,6 @@ func (n *Node) send(group uint64, msg *pb.Message) error {
 		n.sendBytes.Add(-size)
 		return errors.New("peer replication queue full")
 	}
-}
-
-// raftSendWindow is the number of batches a data lane keeps in flight to its
-// peer. The peer admits them in send order, so a new append no longer waits
-// for the round trips of the batches ahead of it.
-const raftSendWindow = 4
-
-// raftSendLane is the ordered stream of one data lane. A failed batch ends the
-// epoch: the batches behind it are cancelled, and the next epoch opens with
-// one batch that must be answered before the window opens again, so the peer
-// never sees a later batch of an epoch ahead of its first.
-type raftSendLane struct {
-	node *Node
-	peer uint64
-	id   uint64
-
-	mu         sync.Mutex
-	ctx        context.Context
-	cancel     context.CancelFunc
-	epoch, seq uint64
-	opening    bool
-}
-
-type raftSendBatch struct {
-	ctx      context.Context
-	at       clusterwire.RaftSequence
-	group    uint64
-	messages []*pb.Message
-	charged  int64
-}
-
-func (n *Node) sendLoop(peer uint64, queue <-chan packet) {
-	defer n.wg.Done()
-	lane := &raftSendLane{node: n, peer: peer, id: mathrand.Uint64(), opening: true}
-	lane.ctx, lane.cancel = context.WithCancel(n.ctx)
-	slots := make(chan *[16]*pb.Message, raftSendWindow)
-	for range raftSendWindow {
-		slots <- new([16]*pb.Message)
-	}
-	var ahead packet
-	defer func() {
-		// Every batch in flight returns its own charge with its slot.
-		lane.close()
-		for range raftSendWindow {
-			<-slots
-		}
-		n.discardRaftSendQueue(queue, ahead)
-	}()
-	for {
-		// Take the slot first: while the window is full the burst behind it
-		// keeps gathering in the queue and leaves as one batch.
-		var slot *[16]*pb.Message
-		select {
-		case <-n.ctx.Done():
-			return
-		case slot = <-slots:
-		}
-		p := ahead
-		ahead = packet{}
-		if p.msg == nil {
-			select {
-			case <-n.ctx.Done():
-				slots <- slot
-				return
-			case p = <-queue:
-			}
-		}
-		slot[0] = p.msg
-		batch := raftSendBatch{group: p.group}
-		batch.messages, batch.charged, ahead = gatherRaftSendBatch(queue, p.group, slot[:1], p.bytes)
-		if lane.stamp(&batch) {
-			lane.roundTrip(batch)
-			slots <- slot
-			continue
-		}
-		go func() {
-			lane.roundTrip(batch)
-			slots <- slot
-		}()
-	}
-}
-
-// stamp gives the batch its place in the stream and reports whether it opens
-// an epoch, in which case the caller must not send another before its answer.
-func (l *raftSendLane) stamp(batch *raftSendBatch) (opening bool) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	batch.ctx = l.ctx
-	batch.at = clusterwire.RaftSequence{Lane: l.id, Epoch: l.epoch, Seq: l.seq}
-	l.seq++
-	l.node.sendFlights.Add(1)
-	return l.opening
-}
-
-func (l *raftSendLane) roundTrip(batch raftSendBatch) {
-	n := l.node
-	err := error(ErrUnavailable)
-	if client := n.peerClient(); client != nil {
-		state := n.pressure.peer(l.peer)
-		ctx, cancel := context.WithTimeout(batch.ctx, 1500*time.Millisecond)
-		base := state.debited.Load()
-		var status []byte
-		if status, err = client.RaftOrdered(ctx, address(n.view(), l.peer), batch.group, batch.messages, batch.at); err == nil {
-			if s, ok := decodePressureStatus(status); ok {
-				state.record(s, base, time.Now())
-			}
-		}
-		cancel()
-	}
-	n.sendBytes.Add(-batch.charged)
-	n.sendFlights.Add(-1)
-	clear(batch.messages)
-	l.mu.Lock()
-	if batch.at.Epoch == l.epoch {
-		if l.opening = err != nil; l.opening {
-			l.cancel()
-			l.ctx, l.cancel = context.WithCancel(n.ctx)
-			l.epoch, l.seq = l.epoch+1, 0
-		}
-	}
-	l.mu.Unlock()
-	if err != nil {
-		n.reportSend(batch.group, l.peer, false, false)
-	}
-}
-
-func (l *raftSendLane) close() {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.cancel()
 }
 
 // sendSnapshots is the snapshot lane of a peer: one transfer at a time.
@@ -952,9 +844,9 @@ func (n *Node) reportSend(group, peer uint64, snapshot, ok bool) {
 
 func gatherRaftSendBatch(queue <-chan packet, group uint64, batch []*pb.Message, charged int64) ([]*pb.Message, int64, packet) {
 	const target = 1 << 20
-	// The wire format has a 10-byte batch header and a 4-byte length per
-	// message. A first packet above the target still travels on its own.
-	size := 10 + 4 + charged
+	// A stream frame is a 32-byte header and a 4-byte length per message. A
+	// first packet above the target still travels on its own.
+	size := 32 + 4 + charged
 	for len(batch) < cap(batch) && size < target {
 		select {
 		case next := <-queue:

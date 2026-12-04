@@ -5,8 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
-	"sync/atomic"
+	"sync"
 	"testing"
 	"time"
 
@@ -146,57 +145,16 @@ func TestSubmitOrderedWaitIsUncertainWithoutQuorum(t *testing.T) {
 	require.True(t, errors.Is(err, ErrUncertain), "got %v", err)
 }
 
-// applyGate holds the apply of any command carrying a held- body while enabled,
-// so it can commit in the log but not answer.
-type applyGate struct {
-	enabled atomic.Bool
-	release chan struct{}
-}
-
-func (g *applyGate) hold(data []byte) {
-	if g.enabled.Load() && bytes.Contains(data, []byte("held-")) {
-		<-g.release
-	}
-}
-
-type gatedQueueMachine struct {
-	queueMachine
-	gate *applyGate
-}
-
-func (m gatedQueueMachine) Apply(data []byte) []byte {
-	m.gate.hold(data)
-	return m.queueMachine.Apply(data)
-}
-
-func (m gatedQueueMachine) ApplyCommitted(data []byte, wantReply bool) ([]byte, error) {
-	m.gate.hold(data)
-	return m.queueMachine.ApplyCommitted(data, wantReply)
-}
-
-func (m gatedQueueMachine) ApplyJournaled(data []byte, wantReply bool, source io.ReaderAt) ([]byte, error) {
-	m.gate.hold(data)
-	return m.queueMachine.ApplyJournaled(data, wantReply, source)
-}
-
-func (m gatedQueueMachine) ApplyJournaledReply(data []byte, wantReply bool, source io.ReaderAt) ([]byte, func() ([]byte, error), error) {
-	m.gate.hold(data)
-	return m.queueMachine.ApplyJournaledReply(data, wantReply, source)
-}
-
 // On a three-node cluster a follower's SubmitOrdered streams to the leader:
-// both submits are accepted into the leader's log while the first one's commit
-// is held, so neither wait has answered, and the queue then holds them in
-// submit order.
+// both submits are accepted into the leader's log while neither can commit,
+// so neither wait has answered, and the queue then holds them in submit
+// order. The commit is held where it is decided: both followers refuse the
+// group's appends (a full inbox, the product's own refusal), so the leader
+// has no quorum for them. Holding the apply instead holds the group lock, and
+// whether the second submit is accepted then depends on it reaching the
+// leader before the first one commits.
 func TestSubmitOrderedFollowerStreamsThroughLeaderBeforeCommit(t *testing.T) {
 	c := newQueueCluster(t, 3, 3, 256<<20)
-	gate := &applyGate{release: make(chan struct{})}
-	for i := range c.cfgs {
-		inner := c.cfgs[i].NewMachine
-		c.cfgs[i].NewMachine = func(id uint64) clusterraft.Machine {
-			return gatedQueueMachine{queueMachine: inner(id).(queueMachine), gate: gate}
-		}
-	}
 	for i := range c.nodes {
 		c.start(i)
 	}
@@ -212,15 +170,34 @@ func TestSubmitOrderedFollowerStreamsThroughLeaderBeforeCommit(t *testing.T) {
 		require.NoError(t, err)
 		return command
 	}
-	gate.enabled.Store(true)
-	released := false
-	release := func() {
-		if !released {
-			released = true
-			gate.enabled.Store(false)
-			close(gate.release)
+	group := groupFor(s.queue, 1)
+	for _, n := range c.nodes {
+		if n == leader {
+			continue
+		}
+		require.Eventually(t, func() bool {
+			n.receipts.mu.Lock()
+			defer n.receipts.mu.Unlock()
+			return n.receipts.groups[n.group(group)] != nil
+		}, 10*time.Second, time.Millisecond, "node %d never received a frame for the group", n.cfg.Peer.ID)
+	}
+	hold := func(full bool) {
+		for _, n := range c.nodes {
+			if n == leader {
+				continue
+			}
+			n.receipts.mu.Lock()
+			inbox := n.receipts.groups[n.group(group)]
+			if full {
+				inbox.bytes += raftGroupInboxBytes
+			} else {
+				inbox.bytes -= raftGroupInboxBytes
+			}
+			n.receipts.mu.Unlock()
 		}
 	}
+	hold(true)
+	release := sync.OnceFunc(func() { hold(false) })
 	defer release()
 
 	type accepted struct {

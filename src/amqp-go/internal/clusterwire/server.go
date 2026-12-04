@@ -57,8 +57,14 @@ type Server struct {
 
 	raftAdmission, commandAdmission, waitAdmission, membershipAdmission, snapshotAdmission *admission
 	asyncAdmission, statusAdmission, mqttAdmission, watchAdmission                         *admission
-	raftBodies                                                                             raftBodyPool
-	raftOrder                                                                              raftOrder
+	streamAdmission                                                                        *admission
+	ctx                                                                                    context.Context
+	streamCounters                                                                         [RaftStreamLanes]RaftStreamCounters
+
+	streamIdle    time.Duration
+	streamMu      sync.Mutex
+	streams       map[raftStreamKey]*acceptedStream
+	streamsClosed bool
 
 	mu       sync.Mutex
 	listener net.Listener
@@ -84,7 +90,7 @@ func NewServer(cfg Config, handler Handler) (*Server, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
-		config: cfg, handler: handler, auth: auth, cancel: cancel, done: make(chan struct{}),
+		config: cfg, handler: handler, auth: auth, ctx: ctx, cancel: cancel, done: make(chan struct{}),
 		raftAdmission: newAdmission(raftRequests, cfg.MaxBodyBytes), commandAdmission: newAdmission(32, cfg.MaxBodyBytes),
 		waitAdmission:       newAdmission(256, maxWaitBodyBytes),
 		membershipAdmission: newAdmission(8, cfg.MaxBodyBytes),
@@ -93,7 +99,8 @@ func NewServer(cfg Config, handler Handler) (*Server, error) {
 		statusAdmission:     newAdmission(16, maxStatusBodyBytes),
 		mqttAdmission:       newAdmission(16, cfg.MaxBodyBytes),
 		watchAdmission:      newAdmission(watchStreams, 0),
-		raftBodies:          raftBodyPool{free: raftBodySlots},
+		streamAdmission:     newAdmission(raftStreams, streamHelloBytes),
+		streamIdle:          streamReadIdle,
 	}
 	s.server = &http.Server{
 		Handler:           http.HandlerFunc(s.handle),
@@ -155,7 +162,12 @@ func (s *Server) Close(ctx context.Context) error {
 	if listener == nil {
 		return nil
 	}
+	// The streams end after the port refuses and before the handlers drain.
+	streamErr := s.closeStreams(ctx)
 	err := s.server.Shutdown(ctx)
+	if err == nil {
+		err = streamErr
+	}
 	if errors.Is(err, net.ErrClosed) {
 		// Shutdown closes the listener again.
 		err = nil
@@ -192,8 +204,11 @@ func (s *Server) handle(w http.ResponseWriter, req *http.Request) {
 	maxReply := maxBody // a wait reply is an assignment page, larger than its request
 	replay := &s.replay
 	switch req.URL.Path {
-	case raftPath, raftOrderedPath:
+	case raftPath:
 		quota = s.raftAdmission
+	case raftStreamPath:
+		quota = s.streamAdmission
+		maxBody = streamHelloBytes
 	case commandPath, readPath:
 		quota = s.commandAdmission
 	case commandAsyncPath:
@@ -242,26 +257,17 @@ func (s *Server) handle(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	defer quota.release(size)
-	var body []byte
-	var borrowed bool
-	if req.URL.Path == raftPath || req.URL.Path == raftOrderedPath {
-		body, borrowed = s.raftBodies.borrow(int(size))
-	} else {
-		body = make([]byte, size)
-	}
-	if borrowed {
-		defer func() {
-			if body != nil {
-				s.raftBodies.release(body)
-			}
-		}()
-	}
+	body := make([]byte, size)
 	if _, err := io.ReadFull(req.Body, body); err != nil || bodyDigest(body) != auth.digest {
 		http.Error(w, "peer payload rejected", http.StatusBadRequest)
 		return
 	}
-	if req.URL.Path == watchPath {
+	switch req.URL.Path {
+	case watchPath:
 		s.serveWatch(w, req, auth)
+		return
+	case raftStreamPath:
+		s.serveRaftStream(w, req, auth, body)
 		return
 	}
 	timeout := s.config.Timeout
@@ -330,44 +336,17 @@ func (s *Server) handle(w http.ResponseWriter, req *http.Request) {
 		if next, err = receiver.SnapshotChunk(ctx, chunk); err == nil {
 			output = binary.BigEndian.AppendUint64(nil, next)
 		}
-	case raftPath, raftOrderedPath:
-		ordered, batch := req.URL.Path == raftOrderedPath, body
-		var at RaftSequence
-		if ordered {
-			if len(body) < raftOrderBytes {
-				http.Error(w, "invalid Raft batch", http.StatusBadRequest)
-				return
-			}
-			at, batch = decodeRaftSequence(body), body[raftOrderBytes:]
-		}
-		group, messages, decodeErr := decodeBatch(batch)
-		if borrowed {
-			s.raftBodies.release(body)
-			body = nil
-		}
-		if decodeErr != nil || ordered && hasSnapshotMessage(messages) {
+	case raftPath:
+		// Only a snapshot message travels as a request: every other Raft
+		// message has one way in, its sender's stream.
+		group, messages, decodeErr := decodeBatch(body)
+		if decodeErr != nil || !hasSnapshotMessage(messages) {
 			http.Error(w, "invalid Raft batch", http.StatusBadRequest)
 			return
 		}
-		// The requests of an ordered lane overlap up to here. From here its
-		// batches reach the handler one at a time, in sequence order.
-		var lane *raftLaneOrder
-		if ordered {
-			if lane = s.raftOrder.enter(ctx, at); lane == nil {
-				http.Error(w, "peer Raft batch out of order", http.StatusConflict)
-				return
-			}
-		}
-		if hasSnapshotMessage(messages) {
-			var longCancel context.CancelFunc
-			ctx, longCancel = context.WithTimeout(req.Context(), extendHandlerDeadline(w, s.config.Timeout))
-			defer longCancel()
-		}
-		err = s.handler.Raft(ctx, group, messages)
-		if ordered {
-			s.raftOrder.leave(lane, at)
-		}
-		if err == nil {
+		longCtx, longCancel := context.WithTimeout(req.Context(), extendHandlerDeadline(w, s.config.Timeout))
+		defer longCancel()
+		if err = s.handler.Raft(longCtx, group, messages); err == nil {
 			if status, ok := s.handler.(pressureHandler); ok {
 				output = status.PressureStatus()
 			}
@@ -395,9 +374,8 @@ func (s *Server) handle(w http.ResponseWriter, req *http.Request) {
 	_, _ = w.Write(output)
 }
 
-// raftRequests caps the Raft batches a server reads and admits at once. Each
-// sender lane keeps a small window of them in flight, and their bytes stay
-// under the admission byte limit.
+// raftRequests caps the Raft frames and snapshot requests a server reads and
+// admits at once; their bytes stay under the admission byte limit.
 const raftRequests = 128
 
 const (

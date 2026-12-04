@@ -201,7 +201,11 @@ func (h *statusHandler) Raft(context.Context, uint64, []*raftpb.Message) error {
 	}
 	return nil
 }
-func (h *statusHandler) PressureStatus() []byte { return h.status }
+func (h *statusHandler) PressureStatus() []byte              { return h.status }
+func (h *statusHandler) RaftStreamOpen(uint64, uint64) error { return nil }
+func (h *statusHandler) RaftStream(ctx context.Context, _, group uint64, messages []*raftpb.Message) error {
+	return h.Raft(ctx, group, messages)
+}
 
 func TestPeerStatusRoundTrip(t *testing.T) {
 	cfg := clusterwire.Config{
@@ -221,7 +225,7 @@ func TestPeerStatusRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(client.Close)
 	addr := server.Addr().String()
-	batch := []*raftpb.Message{{Type: raftpb.MsgHeartbeat.Enum(), From: new(uint64(1)), To: new(uint64(2))}}
+	batch := []*raftpb.Message{{Type: raftpb.MsgSnap.Enum(), From: new(uint64(1)), To: new(uint64(2))}}
 	ctx := t.Context()
 
 	body, err := client.RaftStatus(ctx, addr, 1, batch)

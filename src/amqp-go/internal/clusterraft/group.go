@@ -180,6 +180,7 @@ type Group struct {
 	maxReadyInputBytes                            uint64
 	maxBufferedBytes                              uint64
 	exclusiveWaiters                              int
+	busyDone                                      chan struct{} // see BusyDone
 	closeOnce                                     sync.Once
 	closeErr                                      error
 }
@@ -225,7 +226,7 @@ func (n *journalGroupNode) openValidatedGroup(config Config) (_ *Group, err erro
 		config.SnapshotEntries = 1024
 	}
 	if config.SnapshotBytes == 0 {
-		config.SnapshotBytes = 16 << 20
+		config.SnapshotBytes = defaultSnapshotBytes
 	}
 	if config.MaxEntryBytes == 0 {
 		config.MaxEntryBytes = 16 << 20
@@ -277,7 +278,7 @@ func (n *journalGroupNode) openValidatedGroup(config Config) (_ *Group, err erro
 	g.node, err = raft.NewRawNode(&raft.Config{
 		ID: config.ID, Storage: g.store, Applied: g.applied, ElectionTick: 10, HeartbeatTick: heartbeatTick,
 		PreVote: true, CheckQuorum: true, DisableProposalForwarding: true, AsyncStorageWrites: true,
-		MaxSizePerMsg: raftAppendMessageBytes, MaxInflightMsgs: 64, MaxInflightBytes: 4 * config.MaxEntryBytes,
+		MaxSizePerMsg: raftAppendMessageBytes, MaxInflightMsgs: raftInflightMessages, MaxInflightBytes: 4 * config.MaxEntryBytes,
 		MaxUncommittedEntriesSize: maxUncommittedBytes, Logger: config.Logger,
 	})
 	if err != nil {
@@ -669,7 +670,10 @@ func (g *Group) changeAndDrive(ctx context.Context, inputBytes uint64, syncWrite
 // It releases the group lock while waiting and reacquires it before returning.
 func (g *Group) waitForWriter(ctx context.Context) error {
 	g.exclusiveWaiters++
-	defer func() { g.exclusiveWaiters-- }()
+	defer func() {
+		g.exclusiveWaiters--
+		g.busyPassed()
+	}()
 	for g.appending != nil && g.terminal == nil {
 		done := g.appending.done
 		g.mu.Unlock()
@@ -684,6 +688,31 @@ func (g *Group) waitForWriter(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// BusyDone returns a channel that is closed when what made Step answer
+// ErrBusy may have passed: the journal write in flight finished, or a change
+// that waited for the writer alone was let in. It returns nil when neither is
+// pending, so a caller that saw ErrBusy and finds nil here retries at once:
+// the write ended in between.
+func (g *Group) BusyDone() <-chan struct{} {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.appending == nil && g.exclusiveWaiters == 0 {
+		return nil
+	}
+	if g.busyDone == nil {
+		g.busyDone = make(chan struct{})
+	}
+	return g.busyDone
+}
+
+// busyPassed runs under g.mu.
+func (g *Group) busyPassed() {
+	if g.busyDone != nil {
+		close(g.busyDone)
+		g.busyDone = nil
+	}
 }
 
 func (g *Group) Campaign(ctx context.Context) error {

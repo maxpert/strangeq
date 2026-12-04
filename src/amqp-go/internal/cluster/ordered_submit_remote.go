@@ -196,10 +196,10 @@ func (n *Node) tryOrdered(ctx context.Context, id uint64, data []byte, local ord
 		}
 	}
 	if pressured {
-		return nil, fmt.Errorf("%w: %w", ErrUnavailable, clusterraft.ErrQuotaPressure)
+		return nil, errRefusedPressure
 	}
 	if refused {
-		return nil, fmt.Errorf("%w: %w", ErrUnavailable, clusterraft.ErrBusy)
+		return nil, errRefusedBusy
 	}
 	return nil, ErrUnavailable
 }
@@ -246,9 +246,9 @@ func finalResult(response reply) ([]byte, error) {
 	case committed:
 		return response.body, nil
 	case busy:
-		return nil, fmt.Errorf("%w: %w", ErrUnavailable, clusterraft.ErrBusy)
+		return nil, errRefusedBusy
 	case quotaPressure:
-		return nil, fmt.Errorf("%w: %w", ErrUnavailable, clusterraft.ErrQuotaPressure)
+		return nil, errRefusedPressure
 	case redirect, unavailable:
 		return nil, ErrUnavailable
 	case oversize:

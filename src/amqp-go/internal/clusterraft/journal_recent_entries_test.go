@@ -85,3 +85,28 @@ func TestJournalRecentEntryCacheFollowsPublishedUncommittedReplacement(t *testin
 	require.NotSame(t, replacement, entries[0], "a cache miss decodes the persisted entry")
 	require.Equal(t, replacement.GetData(), entries[0].GetData())
 }
+
+// A follower may trail by Raft's whole in-flight window, and a checkpoint
+// leaves up to one spacing of applied log behind it. Every entry in that span
+// has to come from the cache: outside it each read is a pread under the group
+// lock, which is what keeps a lagging follower lagging.
+func TestJournalRecentEntryCacheCoversTheReplicationWindow(t *testing.T) {
+	window := raftInflightMessages*raftAppendMessageBytes + int(scaleCheckpointThreshold(defaultSnapshotBytes, checkpointSpacingFloor))
+	for _, size := range []int{raftAppendMessageBytes, journalRecentMeanEntryBytes} {
+		body := make([]byte, size-64) // Entries share one body: the cache charges capacity, not identity.
+		count := window / size
+		refs := make([]journalEntryRef, count)
+		entries := make([]*pb.Entry, count)
+		for i := range entries {
+			index := uint64(i + 1)
+			refs[i] = journalEntryRef{offset: int64(i) * int64(size), index: index, term: 1, size: uint32(size), dataSize: uint32(len(body))}
+			entries[i] = &pb.Entry{Index: &index, Term: &refs[i].term, Data: body}
+		}
+		cache := &journalRecentEntries{}
+		cache.remember(refs, entries)
+		require.Equal(t, window/size*size, cache.bytes, "entries of %d bytes", size)
+		for i, ref := range refs {
+			require.Same(t, entries[i], cache.lookup(ref), "entry %d of %d, %d bytes each, was evicted inside the window", i, count, size)
+		}
+	}
+}

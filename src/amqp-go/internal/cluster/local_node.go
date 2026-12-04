@@ -420,6 +420,21 @@ func (h *activationHandler) Raft(ctx context.Context, id uint64, m []*pb.Message
 	return h.node.Raft(ctx, id, m)
 }
 func (h *activationHandler) PressureStatus() []byte { return h.node.PressureStatus() }
+func (h *activationHandler) RaftStreamOpen(sender, receiver uint64) error {
+	if !h.transport.ready.Load() {
+		return ErrUnavailable
+	}
+	return h.node.RaftStreamOpen(sender, receiver)
+}
+func (h *activationHandler) RaftStream(ctx context.Context, sender, id uint64, m []*pb.Message) error {
+	if !h.transport.ready.Load() {
+		return ErrUnavailable
+	}
+	return h.node.RaftStream(ctx, sender, id, m)
+}
+func (h *activationHandler) RaftStreamRoom(id uint64, size int64) bool {
+	return h.node.RaftStreamRoom(id, size)
+}
 func (h *activationHandler) Command(ctx context.Context, b []byte) ([]byte, error) {
 	if !h.transport.ready.Load() {
 		return nil, ErrUnavailable

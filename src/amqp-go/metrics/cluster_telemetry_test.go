@@ -6,6 +6,7 @@ import (
 	"github.com/maxpert/amqp-go/internal/cluster"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/internal/clusterraft"
+	"github.com/maxpert/amqp-go/internal/clusterwire"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
@@ -61,6 +62,8 @@ func TestIO0ClusterTelemetryExposesEveryFamily(t *testing.T) {
 		RootExtentBytes: 20, UncoveredBytes: 21, ActiveBytes: 22, DeferredRetiringBytes: 23, PunchSyncs: 24, PunchFailures: 25,
 	}
 	tel.GroupsLed, tel.WatchLostAlive = 26, 41
+	tel.StreamsOut[3] = clusterwire.RaftStreamStats{Frames: 50, Bytes: 51, IO: 52, Acks: 53, Nacks: 54, Opens: 55}
+	tel.StreamsIn[7] = clusterwire.RaftStreamStats{Frames: 60, Bytes: 61, IO: 62, Acks: 63, Nacks: 64, Opens: 65}
 	tel.Queue.AppliedEntries[clusterqueue.PublishBatch], tel.Queue.AppliedBytes[clusterqueue.PublishBatch] = 27, 28
 	tel.Queue.AppliedEntries[0], tel.Queue.AppliedBytes[0] = 29, 30
 	tel.Queue.DeliveryInline = clusterqueue.ReadCount{Bodies: 31, Bytes: 32}
@@ -93,6 +96,11 @@ func TestIO0ClusterTelemetryExposesEveryFamily(t *testing.T) {
 		require.Equal(t, want, sample(t, f, "amqp_cluster_journal_retention_bytes", "holder", holder), holder)
 	}
 	require.Len(t, f["amqp_cluster_journal_retention_bytes"].GetMetric(), 8)
+	for i, kind := range []string{"frames", "payload_bytes", "io", "acks", "nacks", "opens"} {
+		require.EqualValues(t, 50+i, sample(t, f, "amqp_cluster_raft_stream_sent_"+kind+"_total", "lane", "3"), kind)
+		require.EqualValues(t, 60+i, sample(t, f, "amqp_cluster_raft_stream_received_"+kind+"_total", "lane", "7"), kind)
+		require.Len(t, f["amqp_cluster_raft_stream_sent_"+kind+"_total"].GetMetric(), cluster.RaftDataLanes)
+	}
 	require.EqualValues(t, 27, sample(t, f, "amqp_cluster_applied_entries_total", "kind", "16"))
 	require.EqualValues(t, 28, sample(t, f, "amqp_cluster_applied_bytes_total", "kind", "16"))
 	require.EqualValues(t, 29, sample(t, f, "amqp_cluster_applied_entries_total", "kind", "exchange"))

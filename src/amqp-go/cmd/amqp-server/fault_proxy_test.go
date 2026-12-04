@@ -229,6 +229,16 @@ func (p *replyDropProxy) serve(client net.Conn) {
 		if err != nil || resp.Close || req.Close {
 			return
 		}
+		if resp.StatusCode == http.StatusSwitchingProtocols {
+			// A Raft stream took the connection over: it carries frames one
+			// way and ACKs the other until either side ends it.
+			go func() {
+				_, _ = io.Copy(client, upstreamReader)
+				_ = client.Close()
+			}()
+			_, _ = io.Copy(upstream, clientReader)
+			return
+		}
 	}
 }
 

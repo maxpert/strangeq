@@ -8,7 +8,10 @@ import (
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
-const raftAppendMessageBytes = 1 << 20
+const (
+	raftAppendMessageBytes = 1 << 20
+	raftInflightMessages   = 64
+)
 
 func (g *Group) proposeOrdinary(command []byte, gather time.Duration) error {
 	previous := g.takeGatheredProposal()

@@ -71,7 +71,7 @@ func TestWaitAdmissionLeavesCommandsAndRaftAvailable(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []byte("command"), command)
 		require.NoError(t, client.Raft(ctx, address, 1, []*raftpb.Message{{
-			Type: raftpb.MsgHeartbeat.Enum(), From: new(uint64(1)), To: new(uint64(2)),
+			Type: raftpb.MsgSnap.Enum(), From: new(uint64(1)), To: new(uint64(2)),
 		}}))
 		require.EqualValues(t, 1, writes.Load())
 		require.EqualValues(t, 1, replications.Load())

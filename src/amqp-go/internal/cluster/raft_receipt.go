@@ -4,15 +4,19 @@ import (
 	"context"
 	"errors"
 	"sync"
-	"time"
 
 	"github.com/maxpert/amqp-go/internal/clusterraft"
+	"github.com/maxpert/amqp-go/internal/clusterwire"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
 
+// An inbox is bounded by its messages and bytes, not by its batches: a stream
+// frame is one batch and often one message, and Raft keeps 64 appends in
+// flight to a follower (MaxInflightMsgs), so a bound in batches refuses the
+// heartbeat behind a full append window whenever the group pauses. A refusal
+// discards every frame of the group on the wire and costs Raft a probe.
 const (
-	raftInboxBatches      = 64
 	raftGroupInboxCount   = 1024
 	raftNodeInboxCount    = 4096
 	raftGroupInboxBytes   = maxWireBytes + (1 << 20)
@@ -138,7 +142,7 @@ func (n *Node) admitRaftBatch(ctx context.Context, id uint64, group *clusterraft
 		if r.groups == nil {
 			r.groups = make(map[*clusterraft.Group]*raftInbox)
 		}
-		inbox = &raftInbox{batches: make(chan raftInboundBatch, raftInboxBatches)}
+		inbox = &raftInbox{batches: make(chan raftInboundBatch, raftGroupInboxCount)}
 		r.groups[group] = inbox
 		n.wg.Add(1)
 		go n.runRaftInbox(group, inbox)
@@ -146,16 +150,14 @@ func (n *Node) admitRaftBatch(ctx context.Context, id uint64, group *clusterraft
 	if inbox.count+count > raftGroupInboxCount || inbox.bytes+batch.bytes > raftGroupInboxBytes {
 		return clusterraft.ErrBusy
 	}
-	select {
-	case inbox.batches <- batch:
-		inbox.count += count
-		inbox.bytes += batch.bytes
-		r.count += count
-		r.bytes += batch.bytes
-		return nil
-	default:
-		return clusterraft.ErrBusy
-	}
+	// Every queued batch holds a message that inbox.count still counts, so
+	// the channel has a free slot whenever the count bound passes.
+	inbox.batches <- batch
+	inbox.count += count
+	inbox.bytes += batch.bytes
+	r.count += count
+	r.bytes += batch.bytes
+	return nil
 }
 
 func (n *Node) runRaftInbox(group *clusterraft.Group, inbox *raftInbox) {
@@ -222,21 +224,78 @@ func (n *Node) stepRaftBatch(group *clusterraft.Group, batch raftInboundBatch) e
 	return nil
 }
 
-func retryRaftStep(ctx context.Context, group *clusterraft.Group, message *pb.Message) error {
-	// Keep a busy message at the head while the Raft writer drains. A
-	// prolonged stall drops the packet and lets Raft retransmit.
-	retry := time.NewTicker(5 * time.Millisecond)
-	defer retry.Stop()
+// A raftStepper is the part of a clusterraft.Group the inbox steps into.
+type raftStepper interface {
+	Step(ctx context.Context, message *pb.Message) error
+	BusyDone() <-chan struct{}
+	Done() <-chan struct{}
+}
+
+// retryRaftStep keeps a busy message at the head of the inbox and steps it
+// again the moment the group's write in flight ends. A follower with a
+// backlog takes one buffer of input per journal write, so anything slower
+// than the write itself caps how fast it can catch up: a retry on a 5 ms tick
+// held it to one buffer per tick, under the rate of a fast leader, and a
+// follower that once fell behind never returned. A message still busy with
+// nothing in flight is dropped, and Raft sends it again.
+func retryRaftStep(ctx context.Context, group raftStepper, message *pb.Message) error {
 	for {
+		passed := group.BusyDone()
+		if passed == nil {
+			return group.Step(ctx, message)
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-group.Done():
 			return ErrUnavailable
-		case <-retry.C:
-			if err := group.Step(ctx, message); !errors.Is(err, clusterraft.ErrBusy) {
-				return err
-			}
+		case <-passed:
+		}
+		if err := group.Step(ctx, message); !errors.Is(err, clusterraft.ErrBusy) {
+			return err
 		}
 	}
+}
+
+// RaftStreamOpen admits a peer's stream: it must be addressed to this node
+// by an enrolled peer.
+func (n *Node) RaftStreamOpen(sender, receiver uint64) error {
+	if receiver != n.cfg.Peer.ID || sender == receiver || address(n.view(), sender) == "" {
+		return ErrUnavailable
+	}
+	return nil
+}
+
+// RaftStream is Raft for one frame of sender's stream. A sender that left
+// the membership, or a message that claims another sender, ends the stream.
+func (n *Node) RaftStream(ctx context.Context, sender, id uint64, messages []*pb.Message) error {
+	if address(n.view(), sender) == "" {
+		return clusterwire.ErrRaftStreamClosed
+	}
+	for _, message := range messages {
+		if message.GetFrom() != sender {
+			return clusterwire.ErrRaftStreamClosed
+		}
+	}
+	return n.Raft(ctx, id, messages)
+}
+
+// RaftStreamRoom reports whether the group's inbox could take a frame of
+// this many wire bytes now. It spares reading and decoding most frames that
+// would be refused, not all: admission also charges every message and entry
+// a fixed overhead and counts messages, so a frame that passes here can
+// still be refused once decoded.
+func (n *Node) RaftStreamRoom(id uint64, size int64) bool {
+	group := n.group(id)
+	if group == nil {
+		return false
+	}
+	r := &n.receipts
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.bytes+uint64(size) > raftNodeInboxBytes {
+		return false
+	}
+	inbox := r.groups[group]
+	return inbox == nil || inbox.bytes+uint64(size) <= raftGroupInboxBytes && inbox.count < raftGroupInboxCount
 }

@@ -3,6 +3,7 @@ package cluster
 import (
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/internal/clusterraft"
+	"github.com/maxpert/amqp-go/internal/clusterwire"
 )
 
 // Telemetry is one reading of the counters a node keeps for /metrics. Write,
@@ -19,6 +20,9 @@ type Telemetry struct {
 	GroupsLed uint64
 	// WatchLostAlive counts peer watch streams lost while the peer lived.
 	WatchLostAlive uint64
+	// StreamsOut and StreamsIn count the Raft streams this node dialed and
+	// accepted, per data lane and summed over peers.
+	StreamsOut, StreamsIn [RaftDataLanes]clusterwire.RaftStreamStats
 }
 
 // queueStatsMachine is a shard machine that reports its queue counters.
@@ -35,6 +39,16 @@ func (n *Node) Telemetry() (Telemetry, bool) {
 	}
 	out := Telemetry{Write: n.journal.WriteStats(), Read: n.journal.ReadStats(), Retention: n.journal.RetentionStats(),
 		WatchLostAlive: n.watchLostAlive.Load()}
+	server := n.wire
+	if transport := n.transport.Load(); transport != nil {
+		server = transport.server
+	}
+	for lane := range RaftDataLanes {
+		out.StreamsOut[lane] = n.streamsOut[lane].Snapshot()
+		if server != nil {
+			out.StreamsIn[lane] = server.RaftStreamStats(lane)
+		}
+	}
 	for id := uint64(1); id <= n.cfg.Shards; id++ {
 		group := n.group(id)
 		if group == nil {

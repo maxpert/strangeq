@@ -2,6 +2,13 @@ package clusterraft
 
 import "math"
 
+const (
+	defaultSnapshotBytes = 16 << 20
+	// A journal data shard checkpoints no more often than once per this many
+	// SnapshotBytes of applied log.
+	checkpointSpacingFloor = 4
+)
+
 type checkpointCostMachine interface {
 	CheckpointCostBytes() uint64
 }
@@ -15,7 +22,7 @@ func (g *Group) checkpointPressure() (due, force bool) {
 	}
 	baseline := g.cfg.SnapshotBytes
 	target := min(scaleCheckpointThreshold(baseline, 32),
-		max(scaleCheckpointThreshold(baseline, 4), scaleCheckpointThreshold(machine.CheckpointCostBytes(), 64)))
+		max(scaleCheckpointThreshold(baseline, checkpointSpacingFloor), scaleCheckpointThreshold(machine.CheckpointCostBytes(), 64)))
 	hardBytes := scaleCheckpointThreshold(baseline, 64)
 	hardEntries := scaleCheckpointThreshold(g.cfg.SnapshotEntries, 64)
 	return g.appliedLogBytes >= target || g.journalCheckpointNeeded(),

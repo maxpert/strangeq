@@ -6,6 +6,7 @@ import (
 	"github.com/maxpert/amqp-go/internal/cluster"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/internal/clusterraft"
+	"github.com/maxpert/amqp-go/internal/clusterwire"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -31,6 +32,9 @@ type clusterTelemetry struct {
 	deliveries, deliveryBytes                            *prometheus.Desc
 	deadLetterReadBytes, borrowedReadBytes               *prometheus.Desc
 	dictBatches, dictHeadedRecords                       *prometheus.Desc
+	// streams holds the raft stream families: sent then received, each as
+	// frames, bytes, socket operations, ACKs, NACKs and opens, by lane.
+	streams [2][6]*prometheus.Desc
 }
 
 // RegisterClusterTelemetry registers the amqp_cluster_* families on reg. They
@@ -40,8 +44,24 @@ func RegisterClusterTelemetry(reg prometheus.Registerer, source func() (cluster.
 	desc := func(name, help string, labels ...string) *prometheus.Desc {
 		return prometheus.NewDesc(prometheus.BuildFQName(clusterTelemetryNamespace, "", name), help, labels, nil)
 	}
+	var streams [2][6]*prometheus.Desc
+	for d, direction := range []struct{ name, verb, io string }{
+		{"sent", "wrote", "Socket writes"}, {"received", "read", "Connection reads"},
+	} {
+		for k, kind := range []struct{ name, help string }{
+			{"frames", "Raft stream frames this node " + direction.verb},
+			{"payload_bytes", "Payload bytes of the Raft stream frames this node " + direction.verb},
+			{"io", direction.io + " of this node's Raft streams"},
+			{"acks", "ACK frames this node " + map[int]string{0: "read", 1: "wrote"}[d] + " for those frames"},
+			{"nacks", "NACK frames this node " + map[int]string{0: "read", 1: "wrote"}[d] + " for those frames"},
+			{"opens", "Raft streams established"},
+		} {
+			streams[d][k] = desc("cluster_raft_stream_"+direction.name+"_"+kind.name+"_total", kind.help, "lane")
+		}
+	}
 	reg.MustRegister(&clusterTelemetry{
-		source: source,
+		source:  source,
+		streams: streams,
 
 		frames:         desc("cluster_journal_frames_total", "Frames the node journal writer wrote"),
 		syncs:          desc("cluster_journal_syncs_total", "Physical syncs of the node journal"),
@@ -97,6 +117,11 @@ func (c *clusterTelemetry) Describe(ch chan<- *prometheus.Desc) {
 	} {
 		ch <- d
 	}
+	for _, direction := range c.streams {
+		for _, d := range direction {
+			ch <- d
+		}
+	}
 }
 
 func (c *clusterTelemetry) Collect(ch chan<- prometheus.Metric) {
@@ -148,6 +173,13 @@ func (c *clusterTelemetry) Collect(ch chan<- prometheus.Metric) {
 	gauge(c.groupsLed, float64(t.GroupsLed))
 	counter(c.watchLostAlive, float64(t.WatchLostAlive))
 	ch <- latencyHistogram(c.proposeSend, w.ProposeSend)
+	for d, lanes := range [2][cluster.RaftDataLanes]clusterwire.RaftStreamStats{t.StreamsOut, t.StreamsIn} {
+		for lane, s := range lanes {
+			for k, value := range [6]uint64{s.Frames, s.Bytes, s.IO, s.Acks, s.Nacks, s.Opens} {
+				ch <- prometheus.MustNewConstMetric(c.streams[d][k], prometheus.CounterValue, float64(value), strconv.Itoa(lane))
+			}
+		}
+	}
 
 	q := t.Queue
 	for kind := range q.AppliedEntries {

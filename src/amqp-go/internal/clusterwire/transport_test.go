@@ -75,7 +75,7 @@ func TestPeerRoundTrip(t *testing.T) {
 	t.Parallel()
 	first := &raftpb.Message{Type: raftpb.MsgApp.Enum(), From: new(uint64(1)), To: new(uint64(2)),
 		Entries: []*raftpb.Entry{{Data: []byte("durable entry")}}}
-	second := &raftpb.Message{Type: raftpb.MsgHeartbeat.Enum(), From: new(uint64(1)), To: new(uint64(2))}
+	second := &raftpb.Message{Type: raftpb.MsgSnap.Enum(), From: new(uint64(1)), To: new(uint64(2))}
 	done := make(chan struct{}, 1)
 	client, address := startPeer(t, Config{
 		Listen: "127.0.0.1:0", ClusterID: testCluster, Token: token(1), AllowInsecure: true,

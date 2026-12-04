@@ -195,17 +195,17 @@ func TestIO8IdentityAndActivationFilesAreMsgp(t *testing.T) {
 }
 
 func TestIO8PeerProtocolTracksRaftEpochAndStorageMode(t *testing.T) {
-	require.Equal(t, 177, peerProtocolBase)
+	require.Equal(t, 182, peerProtocolBase)
 	for _, tc := range []struct {
 		name string
 		cfg  Config
 		want uint8
 	}{
-		{"default", Config{}, 177},
-		{"ack and claim", Config{ExperimentalAckAndClaim: true}, 178},
-		{"assignments", Config{ExperimentalAssignments: true}, 179},
-		{"compressed bodies", Config{ExperimentalAssignments: true, ExperimentalJournalBodyCompression: true}, 180},
-		{"small compressed bodies", Config{ExperimentalAssignments: true, ExperimentalJournalBodyCompression: true, ExperimentalJournalSmallBodyCompression: true}, 181},
+		{"default", Config{}, 182},
+		{"ack and claim", Config{ExperimentalAckAndClaim: true}, 183},
+		{"assignments", Config{ExperimentalAssignments: true}, 184},
+		{"compressed bodies", Config{ExperimentalAssignments: true, ExperimentalJournalBodyCompression: true}, 185},
+		{"small compressed bodies", Config{ExperimentalAssignments: true, ExperimentalJournalBodyCompression: true, ExperimentalJournalSmallBodyCompression: true}, 186},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := peerWireConfig(tc.cfg).ProtocolVersion

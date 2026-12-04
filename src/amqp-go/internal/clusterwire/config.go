@@ -19,15 +19,14 @@ import (
 )
 
 const (
-	raftPath = "/strangeq/peer/v1/raft"
-	// raftOrderedPath carries a RaftSequence before the batch.
-	raftOrderedPath = "/strangeq/peer/v1/raft-ordered"
-	commandPath     = "/strangeq/peer/v1/command"
-	readPath        = "/strangeq/peer/v1/read"
-	waitPath        = "/strangeq/peer/v1/wait"
-	membershipPath  = "/strangeq/peer/v1/membership"
-	snapshotPath    = "/strangeq/peer/v1/snapshot"
-	statusPath      = "/strangeq/peer/v1/status"
+	// raftPath carries snapshot messages only; see stream.go for the rest.
+	raftPath       = "/strangeq/peer/v1/raft"
+	commandPath    = "/strangeq/peer/v1/command"
+	readPath       = "/strangeq/peer/v1/read"
+	waitPath       = "/strangeq/peer/v1/wait"
+	membershipPath = "/strangeq/peer/v1/membership"
+	snapshotPath   = "/strangeq/peer/v1/snapshot"
+	statusPath     = "/strangeq/peer/v1/status"
 	// watchPath streams the status payload, then heartbeats, until the
 	// serving process closes: see watch.go.
 	watchPath = "/strangeq/peer/v1/watch"
@@ -141,11 +140,14 @@ type Config struct {
 }
 
 const (
-	ProtocolVersionBase                  = 177
-	ProtocolVersionAckAndClaim           = 178
-	ProtocolVersionAssignments           = 179
-	ProtocolVersionCompressedBodies      = 180
-	ProtocolVersionSmallCompressedBodies = 181
+	// ProtocolVersionBase is the first version whose Raft messages travel on
+	// streams (stream.go). Versions 177 to 181 sent them as requests, which
+	// no server accepts any more, so the two generations share no version.
+	ProtocolVersionBase                  = 182
+	ProtocolVersionAckAndClaim           = 183
+	ProtocolVersionAssignments           = 184
+	ProtocolVersionCompressedBodies      = 185
+	ProtocolVersionSmallCompressedBodies = 186
 )
 
 // ValidateRaftProtocolBounds fences older replicas that could acknowledge
@@ -157,7 +159,7 @@ func ValidateRaftProtocolBounds(current, minimum, maximum uint8) error {
 		return err
 	}
 	if minimum < ProtocolVersionBase {
-		return fmt.Errorf("peer protocol minimum %d predates Raft command compatibility (minimum %d)", minimum, ProtocolVersionBase)
+		return fmt.Errorf("peer protocol minimum %d predates Raft streams (minimum %d)", minimum, ProtocolVersionBase)
 	}
 	return nil
 }
@@ -194,8 +196,8 @@ func deriveProtocolKey(baseKey []byte, version uint8) []byte {
 	label := "StrangeQ peer protocol"
 	if version >= ProtocolVersionBase {
 		// A previous binary can be configured to negotiate a future number.
-		// It must still fail authentication if it lacks this Raft epoch.
-		label = "StrangeQ peer protocol io8d"
+		// It must still fail authentication if it lacks Raft streams.
+		label = "StrangeQ peer protocol stream1"
 	}
 	_, _ = scope.Write([]byte(label))
 	_, _ = scope.Write([]byte{version})

@@ -82,7 +82,7 @@ func TestProtocolCompatMixedVersionNNPlusOne(t *testing.T) {
 	if err != nil || string(mem) != "member: join" {
 		t.Fatalf("N -> N+1 membership: out=%q err=%v", mem, err)
 	}
-	msg := &raftpb.Message{Type: raftpb.MsgHeartbeat.Enum(), From: new(uint64(1)), To: new(uint64(2))}
+	msg := &raftpb.Message{Type: raftpb.MsgSnap.Enum(), From: new(uint64(1)), To: new(uint64(2))}
 	if err := clientN.Raft(ctx, addrNPlus, 1, []*raftpb.Message{msg}); err != nil {
 		t.Fatalf("N -> N+1 raft: %v", err)
 	}

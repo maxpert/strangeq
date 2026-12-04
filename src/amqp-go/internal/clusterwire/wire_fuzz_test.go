@@ -11,7 +11,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func TestEncodeBatchIntoReusesBuffer(t *testing.T) {
+func TestEncodeBatchRoundTripsAndRefusesInvalidBatches(t *testing.T) {
 	msg1 := &raftpb.Message{
 		Type: raftpb.MsgApp.Enum(), From: new(uint64(1)), To: new(uint64(2)), Term: new(uint64(3)),
 		Entries: []*raftpb.Entry{{Term: new(uint64(3)), Index: new(uint64(9)), Data: []byte("payload-one")}},
@@ -21,25 +21,10 @@ func TestEncodeBatchIntoReusesBuffer(t *testing.T) {
 	}
 	msgs := []*raftpb.Message{msg1, msg2}
 
-	fresh, err := encodeBatchInto(nil, 42, msgs, 1<<20)
+	fresh, err := encodeBatch(42, msgs, 1<<20)
 	require.NoError(t, err)
 
-	// Undersized dst allocates a new buffer.
-	small := make([]byte, 0, len(fresh)-1)
-	out, err := encodeBatchInto(small, 42, msgs, 1<<20)
-	require.NoError(t, err)
-	require.Equal(t, fresh, out)
-
-	// Sufficient capacity reuses dst without reallocating.
-	reusable := make([]byte, len(fresh)+32)
-	reusable[len(fresh)] = 0x7f
-	out, err = encodeBatchInto(reusable[:0], 42, msgs, 1<<20)
-	require.NoError(t, err)
-	require.Equal(t, fresh, out)
-	require.Same(t, &reusable[0], &out[0])
-	require.Equal(t, byte(0x7f), reusable[len(fresh)])
-
-	group, decoded, err := decodeBatch(out)
+	group, decoded, err := decodeBatch(fresh)
 	require.NoError(t, err)
 	require.Equal(t, uint64(42), group)
 	require.Len(t, decoded, len(msgs))
@@ -48,15 +33,15 @@ func TestEncodeBatchIntoReusesBuffer(t *testing.T) {
 	}
 
 	// Validation errors.
-	_, err = encodeBatchInto(nil, 0, msgs, 1<<20)
+	_, err = encodeBatch(0, msgs, 1<<20)
 	require.ErrorIs(t, err, errBatch)
-	_, err = encodeBatchInto(nil, 1, nil, 1<<20)
+	_, err = encodeBatch(1, nil, 1<<20)
 	require.ErrorIs(t, err, errBatch)
-	_, err = encodeBatchInto(nil, 1, []*raftpb.Message{nil}, 1<<20)
+	_, err = encodeBatch(1, []*raftpb.Message{nil}, 1<<20)
 	require.ErrorIs(t, err, errBatch)
-	_, err = encodeBatchInto(nil, 1, []*raftpb.Message{{}}, 1<<20)
+	_, err = encodeBatch(1, []*raftpb.Message{{}}, 1<<20)
 	require.ErrorIs(t, err, errBatch)
-	_, err = encodeBatchInto(nil, 1, msgs, int64(len(fresh)-1))
+	_, err = encodeBatch(1, msgs, int64(len(fresh)-1))
 	require.ErrorIs(t, err, ErrTooLarge)
 }
 

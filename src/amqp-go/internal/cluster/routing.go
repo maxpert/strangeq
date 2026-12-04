@@ -363,10 +363,10 @@ func (n *Node) tryRouteWithAssignment(ctx context.Context, id uint64, data []byt
 	if pressured {
 		// Journal pressure must survive the hop: the dead-letter worker backs
 		// off only on ErrQuotaPressure, and plain busy resets that backoff.
-		return nil, fmt.Errorf("%w: %w", ErrUnavailable, clusterraft.ErrQuotaPressure)
+		return nil, errRefusedPressure
 	}
 	if refused {
-		return nil, fmt.Errorf("%w: %w", ErrUnavailable, clusterraft.ErrBusy)
+		return nil, errRefusedBusy
 	}
 	return nil, ErrUnavailable
 }
@@ -444,9 +444,9 @@ func (n *Node) submitOrderedLocal(ctx context.Context, id uint64, data []byte) (
 func orderedReplyError(r reply) error {
 	switch r.code {
 	case quotaPressure:
-		return fmt.Errorf("%w: %w", ErrUnavailable, clusterraft.ErrQuotaPressure)
+		return errRefusedPressure
 	case busy:
-		return fmt.Errorf("%w: %w", ErrUnavailable, clusterraft.ErrBusy)
+		return errRefusedBusy
 	case oversize:
 		return clusterraft.ErrTooLarge
 	case redirect, unavailable:

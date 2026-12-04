@@ -20,12 +20,12 @@ import (
 )
 
 type Client struct {
-	config                    Config
-	auth                      authenticator
-	rpc, raft, wait, snapshot *http.Client
-	ordered, watch            *http.Client
-	peerProtoMu               sync.RWMutex
-	peerProto                 map[string]uint8
+	config              Config
+	auth                authenticator
+	rpc, wait, snapshot *http.Client
+	ordered, watch      *http.Client
+	peerProtoMu         sync.RWMutex
+	peerProto           map[string]uint8
 }
 
 func NewClient(cfg Config) (*Client, error) {
@@ -33,7 +33,7 @@ func NewClient(cfg Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Client{config: cfg, auth: auth, rpc: newHTTPClient(cfg), raft: newRaftHTTPClient(cfg), wait: newHTTPClient(cfg), snapshot: newSnapshotHTTPClient(cfg), ordered: newOrderedHTTPClient(cfg), watch: newWatchHTTPClient(cfg)}, nil
+	return &Client{config: cfg, auth: auth, rpc: newHTTPClient(cfg), wait: newHTTPClient(cfg), snapshot: newSnapshotHTTPClient(cfg), ordered: newOrderedHTTPClient(cfg), watch: newWatchHTTPClient(cfg)}, nil
 }
 
 func (c *Client) protocolFor(address string) uint8 {
@@ -74,22 +74,6 @@ func (c *Client) protocolCandidates(address string) []uint8 {
 		}
 	}
 	return out
-}
-
-// raftPeerConns is the idle and total connection cap per peer for the Raft
-// client. It matches the replication lanes (8 data plus the snapshot lane)
-// with headroom, and keeping every connection idle avoids re-dialing each
-// request.
-const raftPeerConns = 48
-
-// newRaftHTTPClient keeps raftPeerConns connections warm per peer; the default
-// idle cap of 8 closed and re-dialed connections under concurrent lanes.
-func newRaftHTTPClient(cfg Config) *http.Client {
-	client := newHTTPClient(cfg)
-	transport := client.Transport.(*http.Transport)
-	transport.MaxIdleConnsPerHost = raftPeerConns
-	transport.MaxConnsPerHost = raftPeerConns
-	return client
 }
 
 // newOrderedHTTPClient gives streamed commands their own pool: each in-flight
@@ -140,6 +124,8 @@ func newSnapshotHTTPClient(cfg Config) *http.Client {
 	return client
 }
 
+// Raft sends a snapshot message as one request. Every other Raft message
+// travels on a stream: see OpenRaftStream.
 func (c *Client) Raft(ctx context.Context, address string, group uint64, messages []*raftpb.Message) error {
 	_, err := c.RaftStatus(ctx, address, group, messages)
 	return err
@@ -152,22 +138,7 @@ func (c *Client) RaftStatus(ctx context.Context, address string, group uint64, m
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrUnsent, err)
 	}
-	client := c.raft
-	if hasSnapshotMessage(messages) {
-		client = c.snapshot
-	}
-	return c.request(ctx, client, address, raftPath, body)
-}
-
-// RaftOrdered is RaftStatus for a batch of an ordered lane: the peer hands the
-// lane's batches to its handler in sequence order, so several may be in
-// flight at once. Snapshots do not travel this way.
-func (c *Client) RaftOrdered(ctx context.Context, address string, group uint64, messages []*raftpb.Message, at RaftSequence) ([]byte, error) {
-	body, err := encodeBatch(group, messages, c.config.MaxBodyBytes-raftOrderBytes)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrUnsent, err)
-	}
-	return c.requestWithPrefix(ctx, c.raft, address, raftOrderedPath, at.encode(), body)
+	return c.request(ctx, c.snapshot, address, raftPath, body)
 }
 
 func (c *Client) Command(ctx context.Context, address string, body []byte) ([]byte, error) {
@@ -362,7 +333,6 @@ func (c *Client) MQTTForward(ctx context.Context, address string, batch []byte) 
 
 func (c *Client) Close() {
 	c.rpc.CloseIdleConnections()
-	c.raft.CloseIdleConnections()
 	c.wait.CloseIdleConnections()
 	c.snapshot.CloseIdleConnections()
 	c.ordered.CloseIdleConnections()

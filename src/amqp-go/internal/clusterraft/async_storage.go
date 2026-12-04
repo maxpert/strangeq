@@ -418,6 +418,7 @@ func (g *Group) finishAppend(job *appendJob, delta journalGroupDelta, persistErr
 		return failure
 	}
 	tracePublished(job)
+	g.busyPassed()
 	g.appending = nil
 	if len(g.trailing) != 0 {
 		g.appending = g.trailing[0]

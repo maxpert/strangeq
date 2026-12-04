@@ -130,15 +130,18 @@ func submitCommand(t *testing.T, n *Node, command clusterqueue.QueueCommand) clu
 func submitData(t *testing.T, n *Node, queue string, data []byte) clusterqueue.QueueResponse {
 	t.Helper()
 	deadline := time.Now().Add(30 * time.Second)
+	var refusal error
 	for {
 		ctx, cancel := context.WithDeadline(context.Background(), deadline)
 		body, err := n.Submit(ctx, queue, data)
 		cancel()
 		if err != nil && errors.Is(err, ErrUnavailable) && time.Now().Before(deadline) {
+			// The attempt that runs out of time reports no reason of its own.
+			refusal = err
 			time.Sleep(40 * time.Millisecond)
 			continue
 		}
-		require.NoError(t, err)
+		require.NoError(t, err, "node %d, the refusal before the deadline: %v", n.cfg.Peer.ID, refusal)
 		reply, err := clusterqueue.DecodeResponse(body)
 		require.NoError(t, err)
 		require.NoError(t, reply.Err())

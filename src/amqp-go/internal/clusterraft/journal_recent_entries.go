@@ -7,10 +7,19 @@ import (
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
+// The cache covers the replication window: the appends Raft may have in flight
+// to one follower, plus the log a group gains between two checkpoints. An
+// entry outside it is read back from the journal under the group lock, by a
+// follower applying behind its own append and by a leader feeding a follower
+// that trails, so a smaller cache turns a short lag into a lasting one. It
+// holds references to the Ready's own entries, never copies, and is shared by
+// every group of the node.
 const (
-	maxJournalRecentEntries    = 256
-	maxJournalRecentBytes      = 16 << 20
+	maxJournalRecentBytes      = raftInflightMessages*raftAppendMessageBytes + checkpointSpacingFloor*defaultSnapshotBytes
+	maxJournalRecentEntries    = maxJournalRecentBytes / journalRecentMeanEntryBytes
 	maxJournalRecentEntryBytes = 1 << 20
+	// The entry bound binds before the byte bound only below this mean size.
+	journalRecentMeanEntryBytes = 64 << 10
 )
 
 type recentJournalEntry struct {
