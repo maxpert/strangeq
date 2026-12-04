@@ -276,3 +276,41 @@ alarm state is recorded. A stall on a backlog or accumulate cell is a wedge: tha
 Output: `results.jsonl` (one row per segment, block, instance and RSS reading), `raw/`
 (client output), `meta.json` (git SHA, image, binary hashes, configs, wall clock per tier)
 and `summary.md`. Unit tests: `python3 -B -m unittest discover -s benchmark -p 'test_*.py'`.
+
+## Native macOS runner
+
+`benchmark/native.py` runs the matrix's sustained cells with no VM and no container: StrangeQ built
+for darwin against a Homebrew RabbitMQ (`/opt/homebrew/opt/rabbitmq/sbin`, override with
+`NATIVE_RMQ_SBIN`), every process on 127.0.0.1. It takes the hypervisor out of the comparison: in
+the VM the latency of a journal sync depends on how quickly a vCPU wakes up.
+
+```bash
+python3 benchmark/native.py build     --out DIR                       # binaries, bench user, meta.json
+python3 benchmark/native.py block     --out DIR --cell NAME --block N  # one block, under 300 s
+python3 benchmark/native.py summarize --out DIR
+```
+
+The cells, client flags, prefetch, queue arguments, MQTT settings, warm-up and window are
+`matrix.py`'s. What differs:
+
+- A block is one invocation. Single node: both brokers up, segments SQ RMQ RMQ SQ (mirrored on even
+  blocks). Cluster: SQ SQ | RMQ RMQ, each half on a fresh 3-node cluster on localhost. Data lives
+  under `DIR/.data` and is removed when the block ends; the brokers are stopped by pid (StrangeQ) or
+  `rabbitmqctl stop` (RabbitMQ). RabbitMQ nodes register with a private epmd on port 46299.
+- Durability is the same call on both sides. On macOS Erlang's `file:datasync` and `file:sync` are
+  both `fcntl(F_BARRIERFSYNC)` (OTP `unix_prim_file.c`, `efile_sync`), which is what Ra's WAL issues
+  and what StrangeQ's `barrier` level issues. Single node is RabbitMQ classic durable queues with
+  persistent messages against StrangeQ `process`: neither syncs before the confirm.
+- Nothing is pinned (macOS has no cpuset) and nothing is memory-limited; both brokers get the
+  absolute memory watermark 1228 MiB the VM matrix gives them.
+- Each segment records the host's CPU and the busiest processes that are not part of the benchmark
+  (`top`), each broker process's CPU seconds and peak RSS (`ps`), and the MiB the whole disk moved
+  (`iostat -I`). Foreign processes at 0.5 core or more flag the segment `host_noise`; run another
+  block to pair it.
+- The cool-down after a segment is 1.6 s per GiB the disk moved (cap 30 s): the SSD sustains about
+  3.2 GB/s for 5 s and 0.64 GB/s after that. `--cooldown-s-per-gib` and `--cooldown-cap-s` change it;
+  doubling both changed no rate in the 64 KiB cells.
+- A 64 KiB segment moves 5-17 GiB on the disk, a 64 KiB cluster block about 50 GiB. `--max-gib`
+  refuses to start once the blocks in `DIR` have moved that much, and `--window-s 2` halves the writes:
+  in the 4 s runs the first 2 s read within 1% of the 4 s rate for StrangeQ and 4-8% above it for
+  RabbitMQ quorum queues at 64 KiB, whose rate falls during the window.
