@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/maxpert/amqp-go/internal/clusterproposal"
+	"github.com/maxpert/amqp-go/internal/stagetrace"
 
 	"go.etcd.io/raft/v3"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -172,7 +173,8 @@ type Group struct {
 	checkpointDrain                               bool            // a synchronous checkpoint waits for the jobs in flight; under mu
 	proposalGather                                *time.Timer
 	gatheredProposal                              []byte
-	proposedAt                                    []time.Time // commands RawNode accepted, not yet in a taken Ready; under mu
+	proposedAt                                    []time.Time  // commands RawNode accepted, not yet in a taken Ready; under mu
+	traced                                        []groupTrace // sampled entries the group follows; under mu
 	bufferedOps                                   int
 	bufferedBytes                                 uint64
 	maxReadyInputBytes                            uint64
@@ -443,6 +445,7 @@ func (g *Group) applyCommand(entry *pb.Entry) error {
 			var encode func() ([]byte, error)
 			reply, encode, err = captured.ApplyJournaledReply(command, wantReply, source)
 			if err == nil && encode != nil && wantReply {
+				g.traceApplied(entry.GetIndex())
 				return g.handOffCapturedReply(key(id), encode)
 			}
 		} else {
@@ -454,6 +457,7 @@ func (g *Group) applyCommand(entry *pb.Entry) error {
 		reply = g.cfg.Machine.Apply(command)
 	}
 	if err == nil && wantReply {
+		g.traceApplied(entry.GetIndex())
 		g.complete(id, reply)
 	}
 	return err
@@ -739,6 +743,10 @@ func (g *Group) Step(ctx context.Context, message *pb.Message) error {
 	// The append's charge goes to the group with its entries and is released
 	// once the Ready holding them is written.
 	var handedOver bool
+	var replica *stagetrace.Trace
+	if message.GetType() == pb.MsgApp && len(message.GetEntries()) != 0 {
+		replica = stagetrace.NewReplica()
+	}
 	err = g.changeWithStorage(ctx, inputBytes, message.GetType() == pb.MsgSnap, func() error {
 		err := g.node.Step(message)
 		if errors.Is(err, raft.ErrStepPeerNotFound) {
@@ -747,6 +755,10 @@ func (g *Group) Step(ctx context.Context, message *pb.Message) error {
 		if err == nil {
 			g.inboundQueued += charge
 			handedOver = true
+			if replica != nil {
+				g.traceArrivedAppend(replica, message)
+			}
+			g.traceStepped(message)
 		}
 		return err
 	})
@@ -937,6 +949,7 @@ func (g *Group) accept(ctx context.Context, inputBytes uint64, configuration boo
 		}
 		accepted = true
 		g.pending[id] = result
+		g.traceAccepted(ctx, id)
 		if configuration {
 			g.configuration = configProposal{id: id, index: configIndex}
 		}

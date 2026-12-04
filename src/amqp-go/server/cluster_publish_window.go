@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
+	"github.com/maxpert/amqp-go/internal/stagetrace"
 	"github.com/maxpert/amqp-go/protocol"
 )
 
@@ -339,10 +340,13 @@ func (w *clusterPublishWindow) recycle(b *clusterPublishBurst) {
 	}
 }
 
-// run waits for one batch's reply and hands it to the frame processor.
-func (w *clusterPublishWindow) run(b *clusterPublishBurst, wait func(context.Context) ([]byte, error), ctx context.Context, cancel context.CancelFunc) {
+// run waits for one batch's reply and hands it to the frame processor. trace
+// is the batch's stage trace, read before run starts: an abandoned window
+// discards b under run.
+func (w *clusterPublishWindow) run(b *clusterPublishBurst, trace *stagetrace.Trace, wait func(context.Context) ([]byte, error), ctx context.Context, cancel context.CancelFunc) {
 	data, err := wait(ctx)
 	cancel()
+	trace.Mark(stagetrace.Replied)
 	b.flight.data, b.flight.err = data, err
 	close(b.flight.done)
 	select {
@@ -393,6 +397,7 @@ func (p *clusterPublishBurst) issue() error {
 // settles the window, the batch last, so the synchronous path answers it.
 func (p *clusterPublishBurst) submitWindowed(w *clusterPublishWindow, target clusterTarget) error {
 	n := len(p.items)
+	p.closeTrace(0, n)
 	var records [clusterqueue.MaxPublishBatchMessages]clusterqueue.PublishRecord
 	for i, item := range p.items {
 		records[i] = p.broker.publishRecord(item.header, item.message.Body)
@@ -405,7 +410,8 @@ func (p *clusterPublishBurst) submitWindowed(w *clusterPublishWindow, target clu
 		return p.finishRemaining(0, err)
 	}
 	flight := clusterFlight{target: target, key: p.broker.capacityKey(target.Queue), tag: tag, started: time.Now(), done: make(chan struct{})}
-	ctx, cancel := context.WithTimeout(w.ctx, clusterRPCDeadline)
+	ctx, cancel := context.WithTimeout(stagetrace.WithTrace(w.ctx, p.traced.t), clusterRPCDeadline)
+	p.traced.t.Mark(stagetrace.Proposed)
 	wait, err := p.broker.cluster.(clusterOrderedSubmitter).SubmitOrdered(ctx, target.Queue, data)
 	b := p.detach(w)
 	b.flight = flight
@@ -418,7 +424,7 @@ func (p *clusterPublishBurst) submitWindowed(w *clusterPublishWindow, target clu
 		close(b.flight.done)
 		return w.drain(p.conn)
 	}
-	go w.run(b, wait, ctx, cancel)
+	go w.run(b, b.traced.t, wait, ctx, cancel)
 	return nil
 }
 
@@ -429,6 +435,7 @@ func (p *clusterPublishBurst) detach(w *clusterPublishWindow) *clusterPublishBur
 	b.server, b.broker, b.conn = p.server, p.broker, p.conn
 	b.channelID, b.wireBytes, b.publisher = p.channelID, p.wireBytes, p.publisher
 	b.items, p.items = p.items, b.items[:0]
+	b.traced, p.traced = p.traced, batchTrace{}
 	b.reservedQueue, b.reservedMessages, b.reservedBytes = p.reservedQueue, p.reservedMessages, p.reservedBytes
 	p.reservedMessages, p.reservedBytes = 0, 0
 	p.resetGather()

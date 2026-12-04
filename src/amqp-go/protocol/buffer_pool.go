@@ -210,6 +210,7 @@ func GetFrame() *Frame {
 	f.Size = 0
 	f.Payload = nil
 	f.PooledPayload = false
+	f.ReadAt = 0
 	return f
 }
 
@@ -292,6 +293,7 @@ func PutPendingMessage(m *PendingMessage) {
 	m.Received = 0
 	m.Channel = nil
 	m.LeaseToken = PublishLeaseToken{}
+	m.Trace = nil
 	pendingMessagePool.Put(m)
 }
 

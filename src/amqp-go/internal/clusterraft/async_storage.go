@@ -101,6 +101,7 @@ func (g *Group) flush(syncWrites bool) error {
 					}
 					g.store.planSubmitted(write)
 					g.appending = job
+					g.traceSubmitted(job)
 					g.appendJobs <- job
 					return g.applyAtTake(job)
 				}
@@ -152,6 +153,7 @@ func (g *Group) submitParked(syncWrites bool) error {
 	}
 	g.store.planSubmitted(write)
 	g.trailing = append(g.trailing, job)
+	g.traceSubmitted(job)
 	g.appendJobs <- job
 	return nil
 }
@@ -183,6 +185,7 @@ func (g *Group) takeReady() *appendJob {
 			g.send(message)
 		}
 	}
+	g.traceTaken(job.append, ready.Messages)
 	g.noteProposalsSent(job.append)
 	return job
 }
@@ -414,6 +417,7 @@ func (g *Group) finishAppend(job *appendJob, delta journalGroupDelta, persistErr
 		g.stop(failure)
 		return failure
 	}
+	tracePublished(job)
 	g.appending = nil
 	if len(g.trailing) != 0 {
 		g.appending = g.trailing[0]
@@ -438,6 +442,7 @@ func (g *Group) finishAppend(job *appendJob, delta journalGroupDelta, persistErr
 		g.stop(err)
 		return err
 	}
+	g.traceRepliesSent(job)
 	// Complete the Ready work already admitted behind this write. An
 	// exclusive waiter closed ordinary admission and needs a fully idle
 	// writer before changing the visible log range.
@@ -494,6 +499,7 @@ func (g *Group) releaseResponses(job *pb.Message) error {
 			if err := g.node.Step(response); err != nil && !errors.Is(err, raft.ErrStepPeerNotFound) {
 				return err
 			}
+			g.traceStepped(response)
 		} else {
 			g.send(response)
 		}

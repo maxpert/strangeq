@@ -163,6 +163,9 @@ type TelemetryConfig struct {
 	// profiling. Off by default: heap and goroutine dumps are
 	// unauthenticated and can leak message metadata.
 	PprofEnabled bool
+	// StageSample traces one message in StageSample through the pipeline's
+	// stages (/debug/stages); 0 turns stage tracing off. Default 64.
+	StageSample int
 }
 
 // MQTTConfig configures the optional MQTT 3.1.1 / 5.0 TCP/TLS broker listener

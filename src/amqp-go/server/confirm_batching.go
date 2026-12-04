@@ -133,7 +133,11 @@ func (s *Server) settleRejectConfirm(conn *protocol.Connection, ch *protocol.Cha
 // on the wire.
 func (s *Server) flushChannelConfirms(conn *protocol.Connection, ch *protocol.Channel) error {
 	return ch.FlushConfirms(func(tag uint64, multiple bool) error {
-		return s.sendBasicAck(conn, ch.ID, tag, multiple)
+		if err := s.sendBasicAck(conn, ch.ID, tag, multiple); err != nil {
+			return err
+		}
+		ch.ConfirmTraces.Confirm(tag, multiple)
+		return nil
 	})
 }
 

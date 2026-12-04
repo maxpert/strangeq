@@ -6,6 +6,7 @@ import (
 	"io"
 
 	"github.com/maxpert/amqp-go/internal/bufpool"
+	"github.com/maxpert/amqp-go/internal/stagetrace"
 )
 
 // Optimized frame operations for high-performance use cases.
@@ -125,6 +126,7 @@ func ReadFrameOptimizedWithLimit(reader io.Reader, maxSize uint32) (*Frame, erro
 	frame.Size = size
 	frame.Payload = payload
 	frame.PooledPayload = pooled
+	frame.ReadAt = stagetrace.Clock()
 	return frame, nil
 }
 

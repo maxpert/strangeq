@@ -239,7 +239,7 @@ func TestQueueSettleKeepsFrameOrderBehindSyncRun(t *testing.T) {
 
 	t.Run("live_session", func(t *testing.T) {
 		h, getTag, queued, _ := setup(t)
-		require.NoError(t, h.srv.settleClusterSingleFrames(h.conn, h.b, h.ch.ID, protocol.BasicAck, []uint64{getTag, h.tags[0]}, false))
+		require.NoError(t, h.srv.settleClusterSingleFrames(h.conn, h.b, h.ch.ID, protocol.BasicAck, []uint64{getTag, h.tags[0]}, 0, false))
 		require.Zero(t, queued.Load(), "the get ack commits before the consumer's tag is queued")
 		require.Equal(t, 1, h.entry.session.settles.size(), "the consumer's tag queues afterwards")
 		_, ok := h.ch.ResolveWireTag(h.tags[0])
@@ -252,7 +252,7 @@ func TestQueueSettleKeepsFrameOrderBehindSyncRun(t *testing.T) {
 	t.Run("ended_session", func(t *testing.T) {
 		h, getTag, _, late := setup(t)
 		require.NoError(t, h.b.UnregisterConsumer("manual"))
-		require.NoError(t, h.srv.settleClusterSingleFrames(h.conn, h.b, h.ch.ID, protocol.BasicAck, []uint64{getTag, h.tags[0]}, false))
+		require.NoError(t, h.srv.settleClusterSingleFrames(h.conn, h.b, h.ch.ID, protocol.BasicAck, []uint64{getTag, h.tags[0]}, 0, false))
 		require.Zero(t, late.Load(), "the get ack commits before the ended tag is ignored")
 		require.EqualValues(t, 1, h.b.LateSettlesIgnored())
 		_, ok := h.ch.ResolveWireTag(h.tags[0])
@@ -266,7 +266,7 @@ func TestQueueSettleKeepsFrameOrderBehindSyncRun(t *testing.T) {
 		h, _, _, _ := setup(t)
 		h.entry.session.cancel() // the failure path ends the context before the consumer is purged
 		before := len(h.b.cluster.(*settleRuntime).log())
-		require.NoError(t, h.srv.settleClusterSingleFrames(h.conn, h.b, h.ch.ID, protocol.BasicAck, []uint64{h.tags[0]}, false))
+		require.NoError(t, h.srv.settleClusterSingleFrames(h.conn, h.b, h.ch.ID, protocol.BasicAck, []uint64{h.tags[0]}, 0, false))
 		require.EqualValues(t, 1, h.b.LateSettlesIgnored())
 		require.Zero(t, h.entry.session.settles.size(), "nothing is queued on a dead session")
 		_, ok := h.ch.ResolveWireTag(h.tags[0])

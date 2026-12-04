@@ -11,6 +11,7 @@ import (
 	"github.com/maxpert/amqp-go/internal/cluster"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/internal/clusterraft"
+	"github.com/maxpert/amqp-go/internal/stagetrace"
 	"github.com/maxpert/amqp-go/protocol"
 )
 
@@ -57,6 +58,9 @@ type capacityWaiter struct {
 	// resolve is shared by every waiter of one burst. A waiter used alone
 	// allocates its own.
 	resolve *resolveState
+	// trace is the stage trace of the one publish the waiter submits, if
+	// sampled.
+	trace *stagetrace.Trace
 }
 
 func newCapacityWaiter(done <-chan struct{}) *capacityWaiter {
@@ -222,7 +226,7 @@ func (b *ClusterBroker) publishRecordWaiting(w *capacityWaiter, target clusterTa
 		}
 		tag := nextPublishTag(pub, 1)
 		started := time.Now()
-		result, err := b.submitPublishRecord(b.rpc.context(), target, record, tag)
+		result, err := b.submitPublishRecord(stagetrace.WithTrace(b.rpc.context(), w.trace), target, record, tag)
 		w.reachedShard(err)
 		switch {
 		case err != nil && isBusy(err):

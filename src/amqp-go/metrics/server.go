@@ -57,6 +57,10 @@ func NewServerWithOptions(o ServerOptions) *Server {
 	// Prometheus metrics endpoint (always enabled)
 	mux.Handle("/metrics", promhttp.Handler())
 
+	// Per-stage percentiles of the sampled messages (stagetrace), as JSON.
+	// ?reset=1 clears them after the read, so the next read covers one window.
+	mux.HandleFunc("/debug/stages", serveStages)
+
 	// Readiness endpoint: 200 only when Ready is nil or returns nil.
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -141,6 +145,7 @@ go tool pprof -http=:8080 cpu.prof
 <ul>
 <li><a href="/metrics">/metrics</a> - Prometheus metrics in text format</li>
 <li><a href="/health">/health</a> - Readiness check (503 until the broker is ready)</li>
+<li><a href="/debug/stages">/debug/stages</a> - Per-stage latency of sampled messages (JSON; ?reset=1 clears after reading)</li>
 </ul>
 
 ` + pprofSection + `

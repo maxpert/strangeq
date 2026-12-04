@@ -12,6 +12,7 @@ import (
 	"github.com/knadh/koanf/v2"
 	"github.com/maxpert/amqp-go/interfaces"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
+	"github.com/maxpert/amqp-go/internal/stagetrace"
 	yamlv3 "gopkg.in/yaml.v3"
 )
 
@@ -74,6 +75,7 @@ func DefaultConfig() *AMQPConfig {
 			Address:      "127.0.0.1",
 			Port:         9419,
 			PprofEnabled: false,
+			StageSample:  stagetrace.DefaultSampleEvery,
 		},
 		MQTT: interfaces.MQTTConfig{
 			Enabled:       false,
@@ -324,6 +326,9 @@ func (c *AMQPConfig) Validate() error {
 
 	// Telemetry. The port is checked unconditionally because the default is
 	// valid; CLI overrides land in cfg before Validate.
+	if c.Telemetry.StageSample < 0 {
+		return fmt.Errorf("invalid telemetry stage sample: %d (0 turns stage tracing off)", c.Telemetry.StageSample)
+	}
 	if c.Telemetry.Port < 1 || c.Telemetry.Port > 65535 {
 		return fmt.Errorf("invalid telemetry port: %d", c.Telemetry.Port)
 	}

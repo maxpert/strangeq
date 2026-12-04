@@ -10,6 +10,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/maxpert/amqp-go/internal/stagetrace"
 )
 
 var (
@@ -41,6 +43,7 @@ type journalLimits struct {
 type journalCompletion struct {
 	location journalLocation
 	err      error
+	times    journalTimes
 }
 
 type journalRequest struct {
@@ -51,6 +54,7 @@ type journalRequest struct {
 	processEligible bool
 	charge          int
 	result          chan journalCompletion
+	times           journalTimes
 }
 
 type journalWriter struct {
@@ -197,6 +201,7 @@ func (w *journalWriter) enqueueRecordMode(group uint64, size int, syncRequired, 
 	w.queue = append(w.queue, journalRequest{
 		record: record, syncRequired: syncRequired, processEligible: processEligible,
 		delta: delta, staging: staging, charge: charge, result: result,
+		times: journalTimes{queued: stagetrace.Clock()},
 	})
 	w.ready.Signal()
 	return result, nil
@@ -290,6 +295,11 @@ func (w *journalWriter) run() {
 	for {
 		batch, running, waited, maintain := w.takeBatch()
 		busySince := time.Now()
+		if picked := stagetrace.Clock(); picked != 0 {
+			for i := range batch {
+				batch[i].times.picked, batch[i].times.requests = picked, int64(len(batch))
+			}
+		}
 		if waited {
 			w.stats.idleNanos.Add(uint64(busySince.Sub(busyUntil)))
 		}
@@ -378,6 +388,7 @@ func (w *journalWriter) writeBatch(batch []journalRequest) error {
 		if err := w.sync(); err != nil {
 			return err
 		}
+		stampSynced(batch)
 	}
 	return w.finishBatch(batch, syncRequired)
 }
@@ -410,6 +421,7 @@ func (w *journalWriter) writeFrames(batch []journalRequest, beforeWrite func(int
 		if err != nil {
 			return false, err
 		}
+		framed := stagetrace.Clock()
 		if len(frame) <= min(w.limits.batchBytes+journalFrameHeaderSize+journalFrameTrailerSize, journalFrameRetainBytes) {
 			w.frameBuffer = frame
 		}
@@ -440,6 +452,16 @@ func (w *journalWriter) writeFrames(batch []journalRequest, beforeWrite func(int
 		}
 		if n != len(frame) {
 			return false, fmt.Errorf("write raft journal at offset %d: %w", w.offset, io.ErrShortWrite)
+		}
+		if framed != 0 {
+			written := stagetrace.Clock()
+			for j := range batch {
+				times := &batch[j].times
+				times.framed, times.written, times.bytes = framed, written, int64(len(frame))
+				if synced {
+					times.synced = written
+				}
+			}
 		}
 		i := 0
 		for j := range batch {
@@ -501,6 +523,15 @@ func (w *journalWriter) finishBatch(batch []journalRequest, syncRequired bool) e
 	return nil
 }
 
+// stampSynced stamps the batch's sync for the stage traces of its requests.
+func stampSynced(batch []journalRequest) {
+	if synced := stagetrace.Clock(); synced != 0 {
+		for i := range batch {
+			batch[i].times.synced = synced
+		}
+	}
+}
+
 func (w *journalWriter) sync() error {
 	if !w.dirty {
 		return nil
@@ -522,7 +553,7 @@ func (w *journalWriter) complete(batch []journalRequest) {
 	w.space.Broadcast()
 	w.mu.Unlock()
 	for _, request := range batch {
-		request.result <- journalCompletion{location: request.record.location}
+		request.result <- journalCompletion{location: request.record.location, times: request.times}
 	}
 }
 

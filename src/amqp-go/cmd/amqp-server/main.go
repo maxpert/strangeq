@@ -25,6 +25,7 @@ import (
 	"github.com/maxpert/amqp-go/internal/clusteradmin"
 	"github.com/maxpert/amqp-go/internal/clusterauth"
 	"github.com/maxpert/amqp-go/internal/gcfloor"
+	"github.com/maxpert/amqp-go/internal/stagetrace"
 	"github.com/maxpert/amqp-go/metrics"
 	"github.com/maxpert/amqp-go/mqtt"
 	"github.com/maxpert/amqp-go/server"
@@ -293,6 +294,11 @@ func main() {
 	if cfg.Telemetry.Enabled || demoControl != nil {
 		collector = metrics.NewCollector("amqp")
 		collector.SetBuildInfo(version, commit, runtime.Version())
+	}
+	if cfg.Telemetry.Enabled {
+		// Stage traces are read only through the telemetry server.
+		stagetrace.SetSampleEvery(cfg.Telemetry.StageSample)
+		metrics.RegisterStageTelemetry(prometheus.DefaultRegisterer)
 	}
 
 	clusterNode, err := openCluster(cfg, false)

@@ -31,6 +31,9 @@ type Frame struct {
 	// body pool and no one else holds it. Whoever ends up owning Payload
 	// alone may hand it to ReleaseBody after its last read.
 	PooledPayload bool
+	// ReadAt is stagetrace's clock when the reader parsed the frame off the
+	// socket, 0 while tracing is off.
+	ReadAt int64
 }
 
 // MarshalBinary encodes a frame into binary format following AMQP 0.9.1 spec

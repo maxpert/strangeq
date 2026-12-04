@@ -419,7 +419,7 @@ func TestAcksSentBeforeDisconnectSettleCancelledDeliveries(t *testing.T) {
 	h.qos(10)
 	h.expectMethod(60, 11)
 
-	require.NoError(t, h.srv.settleClusterSingleFrames(h.conn, h.b, h.ch.ID, protocol.BasicAck, tags[:2], true))
+	require.NoError(t, h.srv.settleClusterSingleFrames(h.conn, h.b, h.ch.ID, protocol.BasicAck, tags[:2], 0, true))
 	ready, unacked := h.counts("q")
 	require.Zero(t, ready)
 	require.EqualValues(t, 1, unacked, "the two acks sent before the disconnect commit")

@@ -11,6 +11,7 @@ import (
 	amqperrors "github.com/maxpert/amqp-go/errors"
 	"github.com/maxpert/amqp-go/interfaces"
 	"github.com/maxpert/amqp-go/internal/cluster"
+	"github.com/maxpert/amqp-go/internal/stagetrace"
 	"github.com/maxpert/amqp-go/protocol"
 	"github.com/maxpert/amqp-go/transaction"
 	"go.uber.org/zap"
@@ -91,10 +92,13 @@ func (s *Server) handleBasicQos(conn *protocol.Connection, channelID uint16, pay
 
 // handleBasicPublish handles the basic.publish method
 func (s *Server) handleBasicPublish(conn *protocol.Connection, channelID uint16, payload []byte) error {
-	return s.handleBasicPublishWithBurst(conn, channelID, payload, nil)
+	return s.handleBasicPublishWithBurst(conn, channelID, payload, 0, nil)
 }
 
-func (s *Server) handleBasicPublishWithBurst(conn *protocol.Connection, channelID uint16, payload []byte, publishes *clusterPublishBurst) error {
+// handleBasicPublishWithBurst starts a publish whose method frame the reader
+// parsed at readAt (stagetrace's clock). A cluster burst samples it for the
+// stage trace.
+func (s *Server) handleBasicPublishWithBurst(conn *protocol.Connection, channelID uint16, payload []byte, readAt int64, publishes *clusterPublishBurst) error {
 	// Deserialize the basic.publish method
 	publishMethod := protocol.GetBasicPublishMethod()
 	err := publishMethod.Deserialize(payload)
@@ -163,6 +167,9 @@ func (s *Server) handleBasicPublishWithBurst(conn *protocol.Connection, channelI
 	pendingMsg := protocol.GetPendingMessage()
 	pendingMsg.Method = publishMethod
 	pendingMsg.Channel = channelRef
+	if publishes != nil && stagetrace.Sample() {
+		pendingMsg.Trace = stagetrace.NewPublish(readAt)
+	}
 
 	// Store the pending message for this channel. A client violating the
 	// protocol with a second basic.publish before the previous content
@@ -365,6 +372,7 @@ func (s *Server) processBodyFrameWithBurst(conn *protocol.Connection, frame *pro
 
 	// Check if we've received the complete message
 	if pendingMsg.Received >= pendingMsg.Header.BodySize {
+		pendingMsg.Trace.MarkAt(stagetrace.Body, frame.ReadAt)
 		// We have received all the body data
 		if pendingMsg.Received > pendingMsg.Header.BodySize {
 			s.Log.Error("Received more body data than expected",
@@ -561,9 +569,13 @@ func (s *Server) processCompleteMessageWithBurst(conn *protocol.Connection, chan
 		publishStart = time.Now()
 	}
 	if clusterHeader != nil {
+		if t := pendingMsg.Trace; t != nil {
+			t.Mark(stagetrace.Batched)
+			t.Set(stagetrace.FrameQueueDepth, int64(len(conn.FrameQueue)))
+		}
 		publishes.add(channelID, clusterPublishItem{
 			message: message, header: clusterHeader, lease: token, channel: confirmCh, tag: confirmTag, started: publishStart,
-			pooledBody: pendingMsg.PooledBody,
+			pooledBody: pendingMsg.PooledBody, trace: pendingMsg.Trace,
 		})
 		token = protocol.PublishLeaseToken{}
 		return nil

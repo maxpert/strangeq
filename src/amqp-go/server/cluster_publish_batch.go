@@ -12,6 +12,7 @@ import (
 	"github.com/maxpert/amqp-go/interfaces"
 	"github.com/maxpert/amqp-go/internal/cluster"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
+	"github.com/maxpert/amqp-go/internal/stagetrace"
 	"github.com/maxpert/amqp-go/protocol"
 )
 
@@ -24,6 +25,18 @@ type clusterPublishItem struct {
 	started time.Time
 	// pooledBody: message.Body is a pooled frame payload the burst alone holds.
 	pooledBody bool
+	// trace is the item's stage trace while it waits for its batch to close.
+	trace *stagetrace.Trace
+}
+
+// batchTrace is the stage trace a batch carries from closing to its confirm:
+// the first sampled item's. The other sampled items of the batch are dropped
+// unrecorded, since every later stage is the batch's.
+type batchTrace struct {
+	t       *stagetrace.Trace
+	index   int
+	tag     uint64
+	channel *protocol.Channel
 }
 
 // The connection's frame processor owns the burst through synchronous apply
@@ -57,6 +70,8 @@ type clusterPublishBurst struct {
 	// pre is a route the issuing step already read, for the synchronous path
 	// to use instead of reading it again.
 	pre *burstRoute
+	// traced is the stage trace of the batch in flight.
+	traced batchTrace
 }
 
 const clusterPublishGatherDelay = 350 * time.Microsecond
@@ -198,6 +213,7 @@ func (p *clusterPublishBurst) discard() {
 	p.releaseDepth()
 	p.resetGather()
 	p.pre = nil
+	p.dropTrace()
 	for _, item := range p.items {
 		item.lease.ServerFinish()
 		if item.pooledBody {
@@ -300,12 +316,21 @@ func (g *clusterParkGate) AtHighWaterMark() bool { return g.parked.Load() }
 func (p *clusterPublishBurst) flushSingles(start int) error {
 	for i := start; i < len(p.items); i++ {
 		item := p.items[i]
-		gated, outcome := p.broker.publishMessageDepth(item.message.Exchange, item.message.RoutingKey, item.message, item.header, p.waiter(), p.publisher)
+		wait := p.waiter()
+		p.closeTrace(i, i+1)
+		wait.trace = p.traced.t
+		gated, outcome := p.broker.publishMessageDepth(item.message.Exchange, item.message.RoutingKey, item.message, item.header, wait, p.publisher)
+		wait.trace.Mark(stagetrace.Replied)
 		if gated != "" {
 			p.server.armClusterDepthGate(p.conn, p.broker, gated)
 		}
 		if errors.Is(outcome, errCapacityWaitAborted) {
 			return nil
+		}
+		if outcome == nil {
+			p.settleTrace(i, 1)
+		} else {
+			p.dropTrace()
 		}
 		if err := p.finish(i, outcome); err != nil {
 			return err
@@ -323,6 +348,7 @@ func (p *clusterPublishBurst) finishCommitted(start, count int, queue string, de
 			p.server.armClusterDepthGate(p.conn, p.broker, queue)
 		}
 	}
+	p.settleTrace(start, count)
 	var channel *protocol.Channel
 	var frontier uint64
 	for _, item := range p.items[start : start+count] {
@@ -343,6 +369,51 @@ func (p *clusterPublishBurst) finishCommitted(start, count int, queue string, de
 	}
 	p.conn.WakeConfirmFlusher()
 	return nil
+}
+
+// closeTrace takes the batch's trace from items[start:end] as the batch
+// closes. A batch resubmitted after a refusal keeps the trace it closed with.
+func (p *clusterPublishBurst) closeTrace(start, end int) {
+	if p.traced.t != nil {
+		return
+	}
+	for i := start; i < end; i++ {
+		t := p.items[i].trace
+		if t == nil {
+			continue
+		}
+		p.items[i].trace = nil
+		if p.traced.t != nil {
+			continue
+		}
+		t.Mark(stagetrace.Closed)
+		t.Set(stagetrace.BatchMessages, int64(end-start))
+		t.Set(stagetrace.BatchBytes, int64(p.wireBytes*(end-start)/len(p.items)))
+		p.traced = batchTrace{t: t, index: i, tag: p.items[i].tag, channel: p.items[i].channel}
+	}
+}
+
+// settleTrace hands the batch's trace to its channel's confirm waiters once
+// items[start:start+count], which hold it, committed. A publish without a
+// confirm ends here.
+func (p *clusterPublishBurst) settleTrace(start, count int) {
+	tr := p.traced
+	if tr.t == nil || tr.index < start || tr.index >= start+count {
+		return
+	}
+	p.traced = batchTrace{}
+	tr.t.Mark(stagetrace.Settled)
+	if tr.tag == 0 {
+		tr.t.Release()
+		return
+	}
+	tr.channel.ConfirmTraces.Wait(tr.t, tr.tag)
+}
+
+// dropTrace lets go of the trace of a batch that will not settle.
+func (p *clusterPublishBurst) dropTrace() {
+	p.traced.t.Abandon()
+	p.traced = batchTrace{}
 }
 
 func (p *clusterPublishBurst) finishUnroutable(start int) error {
@@ -617,6 +688,7 @@ func (p *clusterPublishBurst) submitRemaining(start int, wait *capacityWaiter) (
 		return 0, retryNone, p.submitFanout(start, route.targets)
 	}
 	target := route.target
+	p.closeTrace(start, len(p.items))
 
 	var records [clusterqueue.MaxPublishBatchMessages]clusterqueue.PublishRecord
 	pending := p.items[start:]
@@ -695,7 +767,8 @@ func (p *clusterPublishBurst) submitTarget(target clusterTarget, records []clust
 	n := len(records)
 	started := time.Now()
 	tag := nextPublishTag(p.publisher, n)
-	wire, err := p.broker.submitPublishBatch(p.broker.rpc.context(), target, records, tag)
+	wire, err := p.broker.submitPublishBatch(stagetrace.WithTrace(p.broker.rpc.context(), p.traced.t), target, records, tag)
+	p.traced.t.Mark(stagetrace.Replied)
 	return p.targetOutcome(target, key, probe, tag, n, started, wire, err, wait)
 }
 

@@ -30,24 +30,8 @@ func startProcessClusterServer(t testing.TB) string {
 		},
 	})
 	require.NoError(t, err)
-	cfg := testConfig()
-	cfg.Network.Address = "127.0.0.1:0"
-	cfg.Storage.Path = t.TempDir()
-	srv, err := NewServerBuilder().WithConfig(cfg).WithUnifiedBroker(NewClusterBroker(node)).Build()
-	require.NoError(t, err)
-	started := make(chan error, 1)
-	go func() { started <- srv.Start() }()
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(ctx)
-		<-started
-		require.NoError(t, node.Close())
-	})
-	require.Eventually(t, srv.IsListening, 5*time.Second, 10*time.Millisecond)
-	srv.Mutex.RLock()
-	defer srv.Mutex.RUnlock()
-	return "amqp://guest:guest@" + srv.Listener.Addr().String() + "/"
+	t.Cleanup(func() { require.NoError(t, node.Close()) })
+	return serveClusterNode(t, node)
 }
 
 // distinctBody fills a body so that any byte from another message, a reused

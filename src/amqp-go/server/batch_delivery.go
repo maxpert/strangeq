@@ -5,6 +5,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/maxpert/amqp-go/internal/stagetrace"
 	"github.com/maxpert/amqp-go/protocol"
 	"go.uber.org/zap"
 )
@@ -118,6 +119,7 @@ func (s *Server) sendBatchedDeliveries(conn *protocol.Connection, channelID uint
 		zap.Int("batch_size", len(deliveries)),
 		zap.Int("total_bytes", len(*batchBuf)))
 
+	s.markDelivered(deliveries)
 	writeStart := time.Now()
 	err := s.writeBytes(conn, *batchBuf)
 
@@ -153,6 +155,21 @@ func (s *Server) sendBatchedDeliveries(conn *protocol.Connection, channelID uint
 		zap.Int("batch_size", len(deliveries)))
 
 	return nil
+}
+
+// markDelivered stamps the sampled cluster deliveries as their write starts:
+// the client cannot ack before it, while the write's return can come after
+// the ack was read and applied.
+func (s *Server) markDelivered(deliveries []*protocol.Delivery) {
+	cluster, ok := s.Broker.(*ClusterBroker)
+	if !ok {
+		return
+	}
+	for _, delivery := range deliveries {
+		if stagetrace.SampledID(delivery.DeliveryTag) {
+			cluster.stageTraces.Mark(delivery.DeliveryTag, stagetrace.Delivered)
+		}
+	}
 }
 
 // vecSegKind classifies a segment in a deliveryVec's ordered iovec list.
@@ -378,6 +395,7 @@ func (s *Server) sendBatchedDeliveriesVectored(conn *protocol.Connection, channe
 		bodySizes[i] = len(d.Message.Body)
 	}
 
+	s.markDelivered(deliveries)
 	writeStart := time.Now()
 	if err := s.writeVectored(conn, &bufs, bodySizes, consumerTag, channelID); err != nil {
 		return err

@@ -11,6 +11,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/maxpert/amqp-go/internal/stagetrace"
 )
 
 // DefaultReadBufferSize is the default size of the per-connection buffered
@@ -398,6 +400,9 @@ type Channel struct {
 	// Server.ChannelViews is lock-free.
 	Transactional   atomic.Bool
 	ConfirmSequence atomic.Uint64 // channel-scoped delivery tag sequence for publisher confirms
+	// ConfirmTraces holds sampled publishes until the basic.ack covering them
+	// is written.
+	ConfirmTraces stagetrace.Confirms
 
 	// ClusterPublisher is this channel's enqueuer identity in cluster mode. Only
 	// the connection's frame processor touches it.
@@ -930,6 +935,9 @@ type PendingMessage struct {
 	// PooledBody is set when Body is a donated pooled frame payload (see
 	// Frame.PooledPayload): the message is its only holder.
 	PooledBody bool
+	// Trace is the sampled publish's stage trace, from its method frame until
+	// it joins a batch.
+	Trace *stagetrace.Trace
 }
 
 // Consumer represents a message consumer

@@ -305,7 +305,7 @@ func TestPublishWindowWakeIsNeverLost(t *testing.T) {
 	var woken atomic.Int32
 	for range 3 {
 		b := windowEntry(&protocol.PublisherIdentity{}, "q", 1, 2, 0)
-		go w.run(b, func(context.Context) ([]byte, error) { return nil, nil }, context.Background(), func() { woken.Add(1) })
+		go w.run(b, nil, func(context.Context) ([]byte, error) { return nil, nil }, context.Background(), func() { woken.Add(1) })
 	}
 	require.Eventually(t, func() bool { return woken.Load() == 3 }, 2*time.Second, time.Millisecond)
 	select {

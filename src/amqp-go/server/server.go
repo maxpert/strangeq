@@ -1701,7 +1701,7 @@ func (s *Server) processFrames(rt *connRuntime, done chan struct{}) {
 			}
 
 			if settlementMethod != 0 {
-				settlements.add(frame.Channel, settlementMethod, settlementTag)
+				settlements.add(frame.Channel, settlementMethod, settlementTag, frame.ReadAt)
 				s.releaseFrameBudget(conn, cost)
 				protocol.PutFrame(frame)
 				if (settlements.count == len(settlements.tags) ||
@@ -1764,7 +1764,7 @@ func (s *Server) processFrameWithPublishBurst(conn *protocol.Connection, frame *
 			class, method, ok := methodIDs(frame)
 			if ok && class == 60 && method == protocol.BasicPublish {
 				if _, open := conn.Channels.Load(frame.Channel); open {
-					return true, s.handleBasicPublishWithBurst(conn, frame.Channel, frame.Payload[4:], publishes)
+					return true, s.handleBasicPublishWithBurst(conn, frame.Channel, frame.Payload[4:], frame.ReadAt, publishes)
 				}
 				if err := publishes.flush(); err != nil {
 					return true, err

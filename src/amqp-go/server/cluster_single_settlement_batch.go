@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
+	"github.com/maxpert/amqp-go/internal/stagetrace"
 	"github.com/maxpert/amqp-go/protocol"
 )
 
@@ -28,6 +29,8 @@ type clusterSingleSettlementBatch struct {
 	gatherTimer *time.Timer
 	gatherReady <-chan time.Time
 	gatherUntil time.Time
+	// readAt is when the reader parsed the run's first frame (stagetrace).
+	readAt int64
 }
 
 func singleSettlementFrame(frame *protocol.Frame) (uint64, uint16) {
@@ -56,7 +59,10 @@ func singleSettlementFrame(frame *protocol.Frame) (uint64, uint16) {
 	return 0, 0
 }
 
-func (a *clusterSingleSettlementBatch) add(channelID, methodID uint16, tag uint64) {
+func (a *clusterSingleSettlementBatch) add(channelID, methodID uint16, tag uint64, readAt int64) {
+	if a.count == 0 {
+		a.readAt = readAt
+	}
 	a.channelID = channelID
 	a.methodID = methodID
 	a.tags[a.count] = tag
@@ -121,7 +127,7 @@ func (s *Server) flushClusterSingleSettlements(rt *connRuntime, batch *clusterSi
 	// A closed socket still lets validated settlements settle: the teardown
 	// commits a session's queue before it releases the session.
 	closed := rt.conn.Closed.Load()
-	if err := s.settleClusterSingleFrames(rt.conn, batch.broker, batch.channelID, batch.methodID, tags, closed); err != nil {
+	if err := s.settleClusterSingleFrames(rt.conn, batch.broker, batch.channelID, batch.methodID, tags, batch.readAt, closed); err != nil {
 		return s.handleFrameError(rt, frameCtx{channel: batch.channelID, classID: 60, methodID: batch.methodID}, err, true)
 	}
 	return false
@@ -155,7 +161,7 @@ func (s *Server) settleBufferedOnDone(rt *connRuntime, batch *clusterSingleSettl
 			if batch.count != 0 && (batch.methodID != method || batch.channelID != frame.Channel) {
 				s.flushClusterSingleSettlements(rt, batch)
 			}
-			batch.add(frame.Channel, method, tag)
+			batch.add(frame.Channel, method, tag, frame.ReadAt)
 			s.releaseFrameBudget(conn, frameCost(frame))
 			protocol.PutFrame(frame)
 			if batch.count == len(batch.tags) {
@@ -180,13 +186,15 @@ const (
 
 // queueSettle validates the leading tag, then queues as many consecutive tags
 // for that same asynchronous consumer session as possible before waking it.
-// syncPending means earlier tags must settle synchronously first.
+// syncPending means earlier tags must settle synchronously first. readAt is
+// when the reader parsed the first tag's frame.
 func (b *ClusterBroker) queueSettle(
 	channel *protocol.Channel,
 	tags []uint64,
 	ref protocol.WireDeliveryRef,
 	kind clusterqueue.QueueCommandKind,
 	syncPending bool,
+	readAt int64,
 ) (outcome settleOutcome, count int) {
 	b.mu.Lock()
 	session, attempt, outcome := b.queueSettleTargetLocked(ref, syncPending)
@@ -200,6 +208,7 @@ func (b *ClusterBroker) queueSettle(
 		return outcome, 0
 	}
 	attempts := [clusterqueue.MaxSettlementBatch]clusterqueue.AttemptID{attempt}
+	ids := [clusterqueue.MaxSettlementBatch]uint64{ref.MsgID}
 	count = 1
 	for _, tag := range tags[1:min(len(tags), len(attempts))] {
 		next, known := channel.ResolveWireTag(tag)
@@ -212,10 +221,16 @@ func (b *ClusterBroker) queueSettle(
 		}
 		delete(b.deliveries, next.MsgID)
 		attempts[count] = entry.Attempt
+		ids[count] = next.MsgID
 		count++
 	}
 	wake := session.settles.push(kind, attempts[:count])
 	b.mu.Unlock()
+	for i, attempt := range attempts[:count] {
+		if stagetrace.SampledID(ids[i]) {
+			session.traceQueued(attempt, b.stageTraces.Take(ids[i]), readAt)
+		}
+	}
 	for _, tag := range tags[:count] {
 		channel.TakeWireTag(tag)
 	}
@@ -262,8 +277,9 @@ func (b *ClusterBroker) queueSettleTargetLocked(
 // commit. Anything else settles synchronously, as a run, before a later queued
 // tag. An unknown tag is a channel error once the earlier tags are handled.
 // closed means the socket is gone: tags still queue or settle, and a failure
-// or an unknown tag ends the work without an error.
-func (s *Server) settleClusterSingleFrames(conn *protocol.Connection, broker *ClusterBroker, channelID, methodID uint16, tags []uint64, closed bool) error {
+// or an unknown tag ends the work without an error. readAt is when the reader
+// parsed the first tag's frame.
+func (s *Server) settleClusterSingleFrames(conn *protocol.Connection, broker *ClusterBroker, channelID, methodID uint16, tags []uint64, readAt int64, closed bool) error {
 	channel := s.wireChannel(conn, channelID)
 	if channel == nil {
 		return nil
@@ -330,7 +346,7 @@ func (s *Server) settleClusterSingleFrames(conn *protocol.Connection, broker *Cl
 			}
 			return s.unknownDeliveryTag(conn, channelID, tag, methodID)
 		}
-		outcome, count := broker.queueSettle(channel, tags[i:], ref, kind, i > start)
+		outcome, count := broker.queueSettle(channel, tags[i:], ref, kind, i > start, readAt)
 		switch outcome {
 		case settleFlushFirst:
 			if err := flushRun(i); err != nil {

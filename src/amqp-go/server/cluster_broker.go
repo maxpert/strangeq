@@ -21,6 +21,7 @@ import (
 	"github.com/maxpert/amqp-go/internal/clusterpayload"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/internal/clusterraft"
+	"github.com/maxpert/amqp-go/internal/stagetrace"
 	"github.com/maxpert/amqp-go/protocol"
 )
 
@@ -91,6 +92,10 @@ type ClusterBroker struct {
 
 	queuedSettlesDropped atomic.Uint64
 	lateSettlesIgnored   atomic.Uint64
+
+	// stageTraces finds a sampled delivery's stage trace by its delivery tag,
+	// from the offer until its ack is queued for the session.
+	stageTraces stagetrace.Table
 
 	consumerClaims atomic.Uint64
 	pushPages      atomic.Uint64

@@ -67,10 +67,11 @@ def node_ports(kind):
 
 # ---------------------------------------------------------------- broker configs
 
-def sq_native_config(topology, node, data, work, mqtt):
+def sq_native_config(topology, node, data, work, mqtt, stage_sample=None):
     """matrix.sq_config with the container's paths and shared-namespace ports replaced by this
     node's own, and the memory alarm in RabbitMQ's absolute form: natively there is no 2 GiB cgroup
-    for the relative watermark to scale, so both brokers get the same 1228 MiB."""
+    for the relative watermark to scale, so both brokers get the same 1228 MiB. stage_sample sets
+    the per-message stage trace rate (one in N, 0 off); None keeps the broker's default."""
     if topology == "single":
         cluster, durability = {"local": True, "shards": 32}, "process"
     else:
@@ -83,6 +84,8 @@ def sq_native_config(topology, node, data, work, mqtt):
     cfg["network"]["address"] = f"127.0.0.1:{port('sq', 'amqp', node)}"
     cfg["storage"]["path"] = str(data)
     cfg["telemetry"]["address"] = "127.0.0.1"
+    if stage_sample is not None:
+        cfg["telemetry"]["stagesample"] = stage_sample
     del cfg["resourcealarms"]["memoryhighwatermark"]
     cfg["resourcealarms"]["memoryhighwatermarkabsolute"] = mx.RMQ_WATERMARK
     if mqtt:
@@ -267,7 +270,7 @@ class Native:
             data = self.root / f"n{i}"
             data.mkdir(parents=True)
             conf = self.root / f"n{i}.yaml"
-            conf.write_text(sq_native_config(self.topology, i, data, w, mqtt))
+            conf.write_text(sq_native_config(self.topology, i, data, w, mqtt, self.r.stage_sample))
             confs.append(conf)
             if self.topology == "cluster":
                 mx.sh(w / "amqp-server", "--config", conf, "--initialize-cluster", check=True, timeout=120)
@@ -369,6 +372,16 @@ class Native:
     def cpu_s(self):
         return sum(cpu for _, cpu in ps(self.pids).values())
 
+    def stages(self, reset=False):
+        """Every node's /debug/stages report (StrangeQ only), in node order; ?reset=1 clears it."""
+        out = []
+        for p in self.ports["telemetry"][:len(self.nodes)]:
+            try:
+                out.append(json.loads(mx.http_get(p, "/debug/stages" + ("?reset=1" if reset else ""), timeout=5)[1]))
+            except (OSError, ValueError) as e:
+                out.append({"error": str(e)})
+        return out
+
     def scrape(self):
         views = []
         parse = mx.parse_sq_metrics if self.kind == "sq" else mx.parse_rmq_metrics
@@ -393,8 +406,10 @@ class Native:
 # ---------------------------------------------------------------- the runner
 
 class Runner:
-    def __init__(self, out, deadline_s=None, cool_s_per_gib=COOL_S_PER_GIB, cool_cap_s=COOL_CAP_S, window_s=mx.WINDOW_S):
+    def __init__(self, out, deadline_s=None, cool_s_per_gib=COOL_S_PER_GIB, cool_cap_s=COOL_CAP_S, window_s=mx.WINDOW_S,
+                 stage_sample=None, brokers=("sq", "rmq")):
         self.cool_s_per_gib, self.cool_cap_s, self.window_s = cool_s_per_gib, cool_cap_s, window_s
+        self.stage_sample, self.brokers = stage_sample, tuple(brokers)
         self.out = Path(out).resolve()
         self.work, self.raw, self.data = self.out / ".work", self.out / "raw", self.out / ".data"
         self.tree = Path(__file__).resolve().parent.parent
@@ -489,7 +504,7 @@ class Runner:
         quiesce_s, quiesce_cores = inst.quiesce()
         row = {"row": "segment", "cell": cell.name, "block": block, "pos": pos, "side": side, "broker": inst.kind,
                "instance": inst.id, "attempt": 1, "seq": seq, "queue": queue, "warmup_s": mx.WARMUP_S,
-               "window_s": self.window_s, "client": "native", "quiesce_s": quiesce_s, "quiesce_cores": quiesce_cores,
+               "window_s": self.window_s, "stage_sample": self.stage_sample if inst.kind == "sq" else None, "client": "native", "quiesce_s": quiesce_s, "quiesce_cores": quiesce_cores,
                "scrape_start": inst.scrape(), "data_mib_start": inst.data_mib(), "load1_start": os.getloadavg()[0],
                "t_start": time.time()}
         tool = "perftest" if cell.proto == "amqp" else "mqtt-window-bench"
@@ -500,12 +515,22 @@ class Runner:
         else:
             args = mx.mqtt_args(cell, inst.kind, inst.ports, window=self.window_s)
         every = [p for i in self.instances for p in i.pids]
+        # StrangeQ's stage traces cover the measured window: cleared when the client's warm-up
+        # ends, read when it exits.
+        stage_reset = threading.Timer(mx.WARMUP_S, inst.stages, kwargs={"reset": True}) if inst.kind == "sq" else None
         ps0, disk0, sampler = ps(inst.pids), disk_total_mib(), Sampler(inst.pids)
         try:
+            if stage_reset:
+                stage_reset.start()
             code, stdouts, stderrs, killed, wall = mx.run_clients([[self.work / tool, *args]], env,
                                                                   mx.hard_timeout_s(cell, window=self.window_s))
         finally:
             host, peak = sampler.stop(self.ncpu, every)
+            if stage_reset:
+                stage_reset.cancel()
+                stage_reset.join()
+        if stage_reset:
+            row["stages"] = inst.stages()
         ps1, disk1 = ps(inst.pids), disk_total_mib()
         (self.raw / f"{tag}.txt").write_text(f"=== {queue} ===\n{stdouts[0]}\n--- stderr ---\n{stderrs[0]}")
         try:
@@ -546,13 +571,14 @@ class Runner:
         """Runs one block; returns True when every segment was valid. A block cut short by the
         deadline or a harness error is recorded as such and leaves nothing running."""
         first, second = cell.kinds() if block % 2 else cell.kinds()[::-1]
+        mine = lambda kinds: [k for k in kinds if k in self.brokers]
         side = {"sq": "a", "rmq": "b"}
         ok, seq = True, 0
         self.data.mkdir(parents=True, exist_ok=True)
         disk0 = disk_total_mib()
         try:
             if cell.topology == "cluster":
-                for kind in (first, second):
+                for kind in mine((first, second)):
                     inst = self.start(kind, cell)
                     try:
                         for k in range(SEGMENTS_PER_HALF):
@@ -565,9 +591,8 @@ class Runner:
                     finally:
                         self.stop(inst)
             else:
-                inst = {first: self.start(first, cell)}
-                inst[second] = self.start(second, cell)
-                for kind in (first, second, second, first):
+                inst = {kind: self.start(kind, cell) for kind in mine((first, second))}
+                for kind in mine((first, second, second, first)):
                     if self.time_left() < 45:
                         raise RuntimeError("deadline: no time left for another segment")
                     seq += 1
@@ -654,18 +679,26 @@ def main(argv=None):
                            help=f"measured seconds (default {mx.WINDOW_S}, the matrix's); 2 halves the disk writes")
             s.add_argument("--max-gib", type=float, default=None,
                            help="refuse to start when the blocks already in --out have moved this many GiB on the disk")
+            s.add_argument("--brokers", default="sq,rmq",
+                           help="which brokers' segments the block runs, in the block's usual order (default sq,rmq)")
+            s.add_argument("--stage-sample", type=int, default=None,
+                           help="StrangeQ traces one message in N through its stages (0 off; default: the broker's); "
+                                "each SQ segment records every node's /debug/stages over the measured window")
     args = p.parse_args(argv)
     if args.cmd == "summarize":
         print(summarize(args.out))
         return 0
     runner = Runner(args.out, getattr(args, "deadline_s", None), getattr(args, "cooldown_s_per_gib", COOL_S_PER_GIB),
-                    getattr(args, "cooldown_cap_s", COOL_CAP_S), getattr(args, "window_s", mx.WINDOW_S))
+                    getattr(args, "cooldown_cap_s", COOL_CAP_S), getattr(args, "window_s", mx.WINDOW_S),
+                    getattr(args, "stage_sample", None), getattr(args, "brokers", "sq,rmq").split(","))
     if args.cmd == "build":
         runner.build()
         return 0
     if args.cmd == "cleanup":
         runner.cleanup()
         return 0
+    if not set(runner.brokers) <= {"sq", "rmq"}:
+        raise SystemExit(f"--brokers takes sq and/or rmq: {args.brokers}")
     cell = next((c for c in mx.build_cells() if c.name == args.cell), None)
     if cell is None or cell.kind != "sustained":
         raise SystemExit(f"not a sustained cell: {args.cell}")

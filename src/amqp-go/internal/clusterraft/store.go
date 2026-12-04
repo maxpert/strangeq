@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/maxpert/amqp-go/internal/stagetrace"
 	"go.etcd.io/raft/v3"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -104,6 +105,8 @@ type readyWrite struct {
 	// lock: the submitter must not read the published state a completing
 	// job writes.
 	processEligible bool
+	// traces lists the sampled entries the write carries (stagetrace).
+	traces *stagetrace.Trace
 }
 
 func needsDurableWrite(ready raft.Ready) bool {

@@ -35,6 +35,32 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(cfg["mqtt"]["address"], f"127.0.0.1:{nt.port('sq', 'mqtt', 2)}")
         self.assertEqual(cfg["security"]["authenticationfilepath"], "/w/auth.json")
 
+    def test_sq_stage_sample_is_set_only_when_asked(self):
+        cfg = json.loads(nt.sq_native_config("single", 1, Path("/d"), Path("/w"), False))
+        self.assertNotIn("stagesample", cfg["telemetry"])
+        for n in (0, 64):
+            cfg = json.loads(nt.sq_native_config("cluster", 1, Path("/d"), Path("/w"), False, n))
+            self.assertEqual(cfg["telemetry"]["stagesample"], n)
+
+    def test_stages_reads_every_node_in_order_and_resets_on_request(self):
+        with tempfile.TemporaryDirectory() as d:
+            inst = nt.Native(nt.Runner(d), "sq", "cluster", ())
+        asked = []
+
+        def get(port, path, timeout=2):
+            asked.append((port, path))
+            if port == nt.port("sq", "telemetry", 3):
+                raise OSError("refused")
+            return 200, json.dumps({"sample_every": port})
+        real, mx.http_get = mx.http_get, get
+        try:
+            got = inst.stages(reset=True)
+        finally:
+            mx.http_get = real
+        self.assertEqual(asked, [(nt.port("sq", "telemetry", i), "/debug/stages?reset=1") for i in (1, 2, 3)])
+        self.assertEqual(got[:2], [{"sample_every": nt.port("sq", "telemetry", i)} for i in (1, 2)])
+        self.assertEqual(got[2], {"error": "refused"})
+
     def test_rmq_config_keeps_matrix_settings_and_swaps_ports(self):
         text = nt.rmq_native_config("cluster", 3, Path("/w"), True)
         self.assertIn(f"listeners.tcp.default = {nt.port('rmq', 'amqp', 3)}", text)
@@ -102,6 +128,24 @@ class ObservationTest(unittest.TestCase):
 
     def test_host_summary_needs_a_second_sample(self):
         self.assertIsNone(nt.host_summary(nt.parse_top(self.TOP)[:1], 12, set()))
+
+
+class BlockTest(unittest.TestCase):
+    def order(self, name, block, brokers):
+        with tempfile.TemporaryDirectory() as d:
+            runner = nt.Runner(d, brokers=brokers)
+            ran, started = [], []
+            runner.start = lambda kind, c: started.append(kind) or kind
+            runner.stop = lambda inst: None
+            runner.run_segment = lambda c, inst, side, block, pos, seq: ran.append(inst) or {"valid": True}
+            self.assertTrue(runner.block(cell(name), block))
+            return started, ran
+
+    def test_brokers_keeps_the_block_order_of_the_chosen_brokers(self):
+        self.assertEqual(self.order("single-amqp-1p1c-64k", 1, ("sq", "rmq")), (["sq", "rmq"], ["sq", "rmq", "rmq", "sq"]))
+        self.assertEqual(self.order("single-amqp-1p1c-64k", 1, ("sq",)), (["sq"], ["sq", "sq"]))
+        self.assertEqual(self.order("cluster-amqp-1p1c-64k", 2, ("sq",)), (["sq"], ["sq", "sq"]))
+        self.assertEqual(self.order("cluster-amqp-1p1c-64k", 2, ("rmq",)), (["rmq"], ["rmq", "rmq"]))
 
 
 class SummaryTest(unittest.TestCase):

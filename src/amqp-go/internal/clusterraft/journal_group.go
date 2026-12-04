@@ -723,9 +723,11 @@ func (s *journalGroupStore) awaitReady(submitted submittedReady) error {
 	if submitted.result == nil {
 		return nil
 	}
-	if completion := <-submitted.result; completion.err != nil {
+	completion := <-submitted.result
+	if completion.err != nil {
 		return completion.err
 	}
+	completion.times.stamp(submitted.write.traces)
 	if submitted.adopted != nil {
 		s.finishAdopt(submitted.adopted)
 	}

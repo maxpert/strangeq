@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
+	"github.com/maxpert/amqp-go/internal/stagetrace"
 	"github.com/maxpert/amqp-go/protocol"
 )
 
@@ -70,6 +71,9 @@ type clusterSession struct {
 	refill    []clusterqueue.Delivery // broker.mu protects the mailbox and its contribution to holds
 	readyWait context.CancelFunc
 	settles   *settleQueue // nil: settlements commit synchronously
+	// stageTraces finds a sampled delivery's stage trace by its attempt from
+	// the queued ack to the returned credit.
+	stageTraces stagetrace.Table
 	// attempt bounds the first attempt of a command issued in place until
 	// attemptEnd (firstAttemptContextLocked); attemptCancel releases it.
 	attempt       context.Context
@@ -243,6 +247,8 @@ func (s *clusterSession) runCommandLocked(ctx context.Context, command clusterqu
 
 // applyLocked applies a command's outcome to the session's holds and credit.
 func (s *clusterSession) applyLocked(command clusterqueue.QueueCommand, result clusterqueue.QueueResponse) (clusterqueue.QueueResponse, error) {
+	s.traceSettles(command, stagetrace.AckApplied)
+	defer s.traceSettles(command, stagetrace.CreditReturned)
 	err := result.Err()
 	switch command.Kind {
 	case clusterqueue.AckAndClaim:
@@ -1220,10 +1226,20 @@ func (b *ClusterBroker) offerBatchDelivery(id string, entry *clusterConsumer, at
 	message.DeliveryTag = tag
 	delivery := &protocol.Delivery{Message: message, DeliveryTag: tag, ConsumerID: id,
 		Exchange: message.Exchange, RoutingKey: message.RoutingKey, Redelivered: message.Redelivered}
+	sampled := stagetrace.SampledID(tag)
+	if sampled {
+		// Filed before the writer can see the delivery and stamp it.
+		trace := stagetrace.New(stagetrace.Consume)
+		trace.Mark(stagetrace.Offered)
+		b.stageTraces.Put(tag, trace)
+	}
 	select {
 	case messages <- delivery:
 		return true, 0
 	default:
+		if sampled {
+			b.stageTraces.Take(tag) // never offered: dropped unrecorded, as unsampled
+		}
 		delete(b.deliveries, tag)
 		s.delivered = delivered
 		return false, time.Millisecond
@@ -1497,4 +1513,42 @@ func (b *ClusterBroker) GetConsumers() map[string]*protocol.Consumer {
 		result[id] = entry.protocol
 	}
 	return result
+}
+
+// traceQueued moves a sampled delivery's trace, found by its delivery tag,
+// to the session as its ack is queued: from here on only the attempt names it.
+func (s *clusterSession) traceQueued(attempt clusterqueue.AttemptID, t *stagetrace.Trace, readAt int64) {
+	if t == nil {
+		return
+	}
+	t.MarkAt(stagetrace.AckRead, readAt)
+	t.Mark(stagetrace.AckQueued)
+	s.stageTraces.Put(uint64(attempt), t)
+}
+
+// traceSettles stamps the sampled deliveries a settle command acks. The
+// credit is the last stage: the trace is finished there.
+func (s *clusterSession) traceSettles(command clusterqueue.QueueCommand, stage stagetrace.Stage) {
+	if !s.stageTraces.Holding() {
+		return
+	}
+	attempts := command.Attempts
+	switch command.Kind {
+	case clusterqueue.AckMessage:
+		attempts = []clusterqueue.AttemptID{command.Attempt}
+	case clusterqueue.AckAndClaim:
+	case clusterqueue.SettleBatch:
+		if command.Settlement != clusterqueue.AckMessage {
+			return
+		}
+	default:
+		return
+	}
+	for _, attempt := range attempts {
+		if stage == stagetrace.CreditReturned {
+			s.stageTraces.Finish(uint64(attempt), stage)
+		} else {
+			s.stageTraces.Mark(uint64(attempt), stage)
+		}
+	}
 }

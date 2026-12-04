@@ -962,7 +962,7 @@ func TestQueuedAcksCommitDuringBorrowedOutage(t *testing.T) {
 	for _, w := range wireTags {
 		ref, ok := wire.ResolveWireTag(w)
 		require.True(t, ok)
-		outcome, count := r.db.queueSettle(wire, []uint64{w}, ref, clusterqueue.AckMessage, false)
+		outcome, count := r.db.queueSettle(wire, []uint64{w}, ref, clusterqueue.AckMessage, false, 0)
 		require.Equal(t, settleQueued, outcome)
 		require.Equal(t, 1, count)
 	}
@@ -1211,7 +1211,7 @@ func TestConsumerExitCountsAcksQueuedAfterDrain(t *testing.T) {
 
 			ref, ok := h.ch.ResolveWireTag(h.tags[0])
 			require.True(t, ok)
-			outcome, count := h.b.queueSettle(h.ch, h.tags[:1], ref, clusterqueue.AckMessage, false)
+			outcome, count := h.b.queueSettle(h.ch, h.tags[:1], ref, clusterqueue.AckMessage, false, 0)
 			require.Equal(t, settleQueued, outcome)
 			require.Equal(t, 1, count)
 			exited := make(chan struct{})

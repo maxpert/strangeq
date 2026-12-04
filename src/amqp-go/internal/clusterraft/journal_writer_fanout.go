@@ -236,6 +236,9 @@ func (w *journalWriter) publishFanout() error {
 			}
 		}
 		batch := job.batch
+		if job.slot >= 0 {
+			stampSynced(batch)
+		}
 		if err := w.finishBatch(batch, false); err != nil {
 			return err
 		}
