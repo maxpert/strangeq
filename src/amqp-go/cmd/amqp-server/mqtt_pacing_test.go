@@ -104,6 +104,102 @@ func TestMQTTPublisherIsPacedToItsSubscribersQueue(t *testing.T) {
 	require.Eventually(t, func() bool { return acked.Load() == total }, 10*time.Second, time.Millisecond)
 }
 
+// On a lone node the subscriber reads its queue in claimed pages, through a
+// session the machine does not count as a consumer, and its publisher is paced
+// all the same: the subscriber takes a few messages, so its queue is being
+// drained, and then stops. The publisher parks near the mark, and the rest
+// arrives once and in order when the subscriber resumes.
+func TestMQTTPublisherIsPacedToItsSubscribersQueueOnALoneNode(t *testing.T) {
+	const (
+		total   = 600
+		taken   = 40 // what the subscriber acknowledges before it stops
+		payload = 64 << 10
+		topic   = "paced/alone"
+		mark    = (8 << 20) / payload
+		bound   = taken + mark + mqtt.DefaultPrefetch + 2*4*clusterqueue.MaxPublishBatchBytes/payload
+	)
+	fixture := newTestCluster(t, 1, 1, 1)[0]
+	_, err := openCluster(fixture.config, true)
+	require.NoError(t, err)
+	node, err := openCluster(fixture.config, false)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, node.Close()) })
+	require.Eventually(t, func() bool { return node.Ready() == nil }, 10*time.Second, 20*time.Millisecond)
+	broker := server.NewClusterBroker(node)
+	require.False(t, broker.SupportsQueuePush(), "a lone node serves claims")
+	gateway, err := newMQTTGateway(&mqtt.Config{Address: "127.0.0.1:0"}, node, broker)
+	require.NoError(t, err)
+	broker.SetDepthStallWindow(time.Hour)
+	gateway.SetPublisherPaceLiveness(time.Hour)
+	require.NoError(t, gateway.Start())
+	t.Cleanup(func() {
+		node.SetMQTTLiveReceiver(nil)
+		require.NoError(t, gateway.Stop())
+	})
+
+	sub, _ := connectPushClient(t, gateway, "alone-subscriber", true, 0)
+	sub.subscribe(topic)
+	pub, _ := connectPushClient(t, gateway, "alone-publisher", true, 0)
+	require.NoError(t, pub.conn.SetWriteDeadline(time.Time{}))
+	var acked atomic.Int64
+	written := make(chan error, 1)
+	go func() {
+		body := make([]byte, payload)
+		for i := range total {
+			binary.BigEndian.PutUint32(body, uint32(i))
+			p := &mqtt.PublishPacket{Topic: topic, QoS: 1, PacketID: uint16(i + 1), Payload: body}
+			if err := mqtt.WritePacket(pub.conn, p, mqtt.ProtocolMQTT50); err != nil {
+				written <- err
+				return
+			}
+		}
+		written <- nil
+	}()
+	go func() {
+		for {
+			_ = pub.conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+			packet, err := mqtt.ReadPacket(pub.r, mqtt.ProtocolMQTT50, mqtt.DefaultMaxPacketSize)
+			if err != nil {
+				return
+			}
+			if _, ok := packet.(*mqtt.PubAckPacket); ok {
+				acked.Add(1)
+			}
+		}
+	}()
+	receive := func(from, to int) {
+		for i := from; i < to; i++ {
+			p, ok := sub.recv(10 * time.Second).(*mqtt.PublishPacket)
+			require.True(t, ok)
+			require.Equal(t, uint32(i), binary.BigEndian.Uint32(p.Payload), "in order, exactly once")
+			sub.send(&mqtt.PubAckPacket{PacketID: p.PacketID})
+		}
+	}
+	receive(0, taken)
+
+	view := func() mqtt.ClientView {
+		for _, v := range gateway.ClientViews() {
+			if v.ClientID == "alone-publisher" {
+				return v
+			}
+		}
+		return mqtt.ClientView{}
+	}
+	// Either the gateway parks the publisher, or it takes the whole burst.
+	require.Eventually(t, func() bool { return view().Flow || acked.Load() == total },
+		30*time.Second, time.Millisecond)
+	parked := view()
+	require.True(t, parked.Flow, "the publisher is parked while its subscriber's queue is over the mark (%d of %d acknowledged)", acked.Load(), total)
+	require.LessOrEqual(t, parked.Published, uint64(bound), "the gateway took no more than the mark and its batches")
+	require.Eventually(t, func() bool { return uint64(acked.Load()) == parked.Published },
+		10*time.Second, time.Millisecond, "every publish taken before the park is acknowledged")
+	require.Equal(t, parked.Published, view().Published, "a parked publisher is not read")
+
+	receive(taken, total)
+	require.NoError(t, <-written)
+	require.Eventually(t, func() bool { return acked.Load() == total }, 10*time.Second, time.Millisecond)
+}
+
 // A session with subscriptions is never parked, even when it publishes to its
 // own queue over the mark: it must keep reading the acknowledgments that drain
 // that queue, as an AMQP connection with a consumer keeps its reader.

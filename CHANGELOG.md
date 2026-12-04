@@ -204,6 +204,9 @@
   a gateway that leaves the cluster is marked down so other nodes stop forwarding to it.
 ### Fixed
 
+- A single node paces an MQTT QoS 1 publisher to its subscriber's queue, as a cluster
+  does. The subscriber's session reads its queue without registering a consumer, so the
+  depth mark never held the publisher and the queue grew without bound.
 - With several publishers on one node, the buffers that carry publish batches to the
   journal are reused again. A full buffer pool kept buffers of sizes that were never
   asked for again and turned away the 1 MiB batch buffers in demand, so 69% of batches at four

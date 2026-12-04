@@ -49,7 +49,14 @@ type clusterDepthEntry struct {
 	// not over. deadLetterProgressAt is the dead-letter arm's own: only a fall in
 	// the pending count advances it, because the source's consumers draining
 	// Ready say nothing about dead letters that no destination takes.
-	progressAt           time.Time
+	progressAt time.Time
+	// reader is the lifetime of a session that claims the queue's ready in
+	// batches and that the machine does not count among the queue's consumers,
+	// and readAt its last such claim: a lone node's MQTT session reads its
+	// queue through a get session. A basic.get takes one message and is not a
+	// consumer, here as in RabbitMQ.
+	reader               context.Context
+	readAt               time.Time
 	deadLetterProgressAt time.Time
 	deadLetterCheckAt    time.Time
 	deadLetterCheck      uint64        // the count at deadLetterCheckAt
@@ -88,7 +95,14 @@ func (e *clusterDepthEntry) wakeGates() {
 
 // holdsGate reports whether a gate on the entry keeps its reader parked.
 func (e *clusterDepthEntry) holdsGate(now time.Time) bool {
-	return !e.failed && e.consumers > 0 && e.holding(now)
+	return !e.failed && e.consumed(now) && e.holding(now)
+}
+
+// consumed reports whether the queue drains to someone: a consumer the
+// machine counts, or a reader that is still open and claimed a batch within
+// the stall window.
+func (e *clusterDepthEntry) consumed(now time.Time) bool {
+	return e.consumers > 0 || e.reader != nil && e.reader.Err() == nil && now.Sub(e.readAt) < e.stall
 }
 
 // gateRecheck is how long until time alone may change holdsGate or make the
@@ -252,7 +266,7 @@ func (t *clusterDepthTracker) observePublish(queue string, depth clusterqueue.Qu
 		e.deadLetterProgressAt = now
 	}
 	e.notify(now)
-	return e.consumers > 0 && e.refusing(now) && now.Sub(e.failedAt) >= clusterDepthStall
+	return e.consumed(now) && e.refusing(now) && now.Sub(e.failedAt) >= clusterDepthStall
 }
 
 // observeAssignmentDrain folds a push page that delivered messages: the
@@ -286,6 +300,17 @@ func (t *clusterDepthTracker) observeDrain(queue string, ready uint64) {
 	t.mu.Unlock()
 }
 
+// observeReader folds a batch claim by a session the machine does not count as
+// a consumer. The queue is consumed until reader ends or stops claiming.
+func (t *clusterDepthTracker) observeReader(queue string, reader context.Context) {
+	now := t.now()
+	t.mu.Lock()
+	if e := t.queues[queue]; e != nil {
+		e.reader, e.readAt = reader, now
+	}
+	t.mu.Unlock()
+}
+
 // reserveOrWait reserves a batch against the queue depth estimate and
 // outstanding reservations. A forced batch lets a consuming connection keep
 // reading its acknowledgments. On refusal, it subscribes under the same lock
@@ -298,7 +323,7 @@ func (t *clusterDepthTracker) reserveOrWait(queue string, count, bytes int, forc
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	f := t.inflight[queue]
-	if e := t.queues[queue]; !force && e != nil && !e.failed && e.consumers > 0 {
+	if e := t.queues[queue]; !force && e != nil && !e.failed && e.consumed(now) {
 		if retry := e.reservationDeadline(now, count, bytes, f); !retry.IsZero() {
 			if describe == nil {
 				return false, nil, 0

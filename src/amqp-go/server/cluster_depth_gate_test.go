@@ -85,6 +85,47 @@ func TestClusterDepthGateArmsOnlyOverTheMarkWithConsumers(t *testing.T) {
 	}
 }
 
+// A session that claims in batches consumes its queue even when the machine
+// counts no consumer for it, as a lone node's MQTT session does through its
+// get session. The queue is unconsumed again, and paces nobody, once that
+// session ends or has claimed nothing for the stall window.
+func TestClusterDepthGateCountsABatchClaimingReaderAsAConsumer(t *testing.T) {
+	over := depthOf(clusterDepthHWMMessages*2, 0)
+	read := func(t *testing.T) (*clusterDepthTracker, *depthClock, *clusterDepthGate, context.CancelFunc) {
+		tracker, clock := newDepthTracker()
+		describe := &depthDescribe{}
+		describe.set(over.Ready, 0, nil)
+		require.False(t, tracker.observePublish("q", over, 100, 1), "nobody consumes the queue")
+		reader, closeReader := context.WithCancel(context.Background())
+		t.Cleanup(closeReader)
+		tracker.observeDrain("q", over.Ready)
+		tracker.observeReader("q", reader)
+		require.True(t, tracker.observePublish("q", over, 100, 1), "a reader claiming batches is a consumer draining")
+		gate := tracker.newGate("q", describe.describe)
+		require.True(t, gate.AtHighWaterMark())
+		reserved, _, _ := tracker.reserveOrWait("q", 1, 100, false, nil)
+		require.False(t, reserved, "a publish window waits on the same estimate")
+		// A refresh that reports no consumer does not open the gate.
+		clock.advance(clusterDepthStale)
+		require.True(t, gate.AtHighWaterMark())
+		waitDepthRefreshed(t, tracker)
+		require.True(t, gate.AtHighWaterMark(), "the machine's consumer count is not the only evidence")
+		return tracker, clock, gate, closeReader
+	}
+	t.Run("until the reader ends", func(t *testing.T) {
+		tracker, _, gate, closeReader := read(t)
+		closeReader()
+		require.False(t, gate.AtHighWaterMark(), "a closed reader consumes nothing")
+		require.False(t, tracker.observePublish("q", over, 100, 1))
+	})
+	t.Run("until the reader stops claiming", func(t *testing.T) {
+		tracker, clock, gate, _ := read(t)
+		clock.advance(clusterDepthStall)
+		require.False(t, gate.AtHighWaterMark(), "no claim for the stall window: the reader is stalled")
+		require.False(t, tracker.observePublish("q", over, 100, 1))
+	})
+}
+
 func TestClusterDepthGateClearsWithinOneProbeOnceDrained(t *testing.T) {
 	tracker, clock := newDepthTracker()
 	describe := &depthDescribe{}
@@ -252,6 +293,78 @@ func TestArmClusterDepthGateSkipsConsumingAndGatedConnections(t *testing.T) {
 	srv.armClusterDepthGate(mixed, b, "q")
 	require.False(t, mixed.DepthBackpressure.Load(), "a connection with a consumer is never gated")
 	require.EqualValues(t, 1, srv.DepthGatedCurrent())
+}
+
+// The page reader of a queue (an MQTT session's on a lone node) opens no
+// consumer in the machine, yet its publishers are paced to it once it claims.
+// A basic.get reader is not a consumer: its queue paces nobody, as before.
+func TestClusterQueuePublishBatchGatesOnAPageReaderAndNeverOnBasicGet(t *testing.T) {
+	publish := func(b *ClusterBroker, queue string) (gate protocol.DepthGate) {
+		messages := make([]*protocol.Message, clusterqueue.MaxPublishBatchMessages)
+		for i := range messages {
+			messages[i] = &protocol.Message{DeliveryMode: 2, Body: make([]byte, 64<<10)}
+		}
+		b.PublishMessageBatchResults(queue, messages, func(_ int, err error) { require.NoError(t, err) },
+			func(g protocol.DepthGate) { gate = g })
+		return gate
+	}
+	over := 2 * clusterDepthHWMBytes / (64 << 10) / clusterqueue.MaxPublishBatchMessages
+
+	b, _ := depthFixture(t, "paged", false)
+	for range over {
+		require.Nil(t, publish(b, "paged"), "nobody reads the queue yet")
+	}
+	page, _, err := b.GetMessagesForGetWithIdentity(context.Background(), "paged", 4, clusterqueue.MaxClaimBatchBytes)
+	require.NoError(t, err)
+	require.Len(t, page, 4)
+	gate := publish(b, "paged")
+	require.NotNil(t, gate, "a queue over its mark whose reader claims pages gates its publisher")
+	require.True(t, gate.AtHighWaterMark())
+
+	b, _ = depthFixture(t, "polled", false)
+	for range over {
+		require.Nil(t, publish(b, "polled"))
+		message, _, _, err := b.GetMessageForGet("polled", false)
+		require.NoError(t, err)
+		require.NotNil(t, message)
+		message.ReleaseBody()
+	}
+	require.Nil(t, publish(b, "polled"), "basic.get is no consumer")
+}
+
+// When the last consumer of a queue over its mark cancels, nobody consumes it
+// and its held publisher is released on the next refresh of the estimate, not
+// after the stall window: that consumer's claims do not outlive it.
+func TestClusterDepthGateOpensAtOnceWhenTheLastConsumerCancels(t *testing.T) {
+	const queue = "cancelled"
+	b, _ := depthFixture(t, queue, false)
+	publish := func() (gate protocol.DepthGate) {
+		messages := make([]*protocol.Message, clusterqueue.MaxPublishBatchMessages)
+		for i := range messages {
+			messages[i] = &protocol.Message{DeliveryMode: 2, Body: make([]byte, 64<<10)}
+		}
+		b.PublishMessageBatchResults(queue, messages, func(_ int, err error) { require.NoError(t, err) },
+			func(g protocol.DepthGate) { gate = g })
+		return gate
+	}
+	for range 2 * clusterDepthHWMBytes / (64 << 10) / clusterqueue.MaxPublishBatchMessages {
+		require.Nil(t, publish())
+	}
+	consumer, err := b.openSession(context.Background(), queue, true, 100, false)
+	require.NoError(t, err)
+	command := consumer.command(clusterqueue.ClaimBatch)
+	command.ClaimLimit, command.ClaimBytes = 3, clusterqueue.MaxClaimBatchBytes
+	reply, err := consumer.runCommand(context.Background(), command)
+	require.NoError(t, err)
+	require.EqualValues(t, 3, reply.Count)
+	clusterqueue.ReleaseDeliveryBodies(reply.Deliveries)
+	gate := publish()
+	require.NotNil(t, gate, "a consumed queue over its mark gates its publisher")
+	require.True(t, gate.AtHighWaterMark())
+
+	require.NoError(t, consumer.release())
+	require.Eventually(t, func() bool { return !gate.AtHighWaterMark() }, 50*time.Millisecond, time.Millisecond,
+		"the publisher is released once its queue has no consumer")
 }
 
 // depthFixture is a cluster broker over the real queue machine with one

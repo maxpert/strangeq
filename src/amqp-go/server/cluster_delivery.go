@@ -316,6 +316,9 @@ func (s *clusterSession) applyLocked(command clusterqueue.QueueCommand, result c
 	s.seq = command.Sequence
 	if result.Count != 0 && (command.Kind == clusterqueue.ClaimBatch || command.Kind == clusterqueue.AckAndClaim) {
 		s.broker.depth.observeDrain(s.queue, result.Queue.Ready)
+		if !s.consumer {
+			s.broker.depth.observeReader(s.queue, s.ctx)
+		}
 	}
 	if err == nil {
 		s.bufferAssignmentPage(command.AssignmentAfter, result)
