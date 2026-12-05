@@ -1,7 +1,6 @@
 package clusterraft
 
 import (
-	"hash/crc32"
 	"io"
 	"sync"
 
@@ -14,24 +13,24 @@ import (
 // is still checked; composition produces the identical full Entry CRC32C.
 func prepareJournalBodyChecksums(checksum uint32, data []byte, resolve func([]byte) []clusterproposal.BodyRange) (uint32, []clusterproposal.BodyChecksum) {
 	if resolve == nil || len(data) < clusterproposal.PrefixBytes+clusterproposal.MinBodyChecksumBytes {
-		return crc32.Update(checksum, journalChecksum, data), nil
+		return journalCRC32CUpdate(checksum, data), nil
 	}
 	ranges := resolve(data[clusterproposal.PrefixBytes:])
 	if !validJournalBodyRanges(len(data)-clusterproposal.PrefixBytes, ranges) {
-		return crc32.Update(checksum, journalChecksum, data), nil
+		return journalCRC32CUpdate(checksum, data), nil
 	}
 	checksums := make([]clusterproposal.BodyChecksum, len(ranges))
 	at := 0
 	for i, span := range ranges {
 		start := clusterproposal.PrefixBytes + int(span.Offset)
 		end := start + int(span.Length)
-		checksum = crc32.Update(checksum, journalChecksum, data[at:start])
-		sum := crc32.Checksum(data[start:end], journalChecksum)
+		checksum = journalCRC32CUpdate(checksum, data[at:start])
+		sum := journalCRC32CUpdate(0, data[start:end])
 		checksums[i] = clusterproposal.BodyChecksum{BodyRange: span, CRC32C: sum}
 		checksum = journalCombineCRC32C(checksum, sum, span.Length)
 		at = end
 	}
-	return crc32.Update(checksum, journalChecksum, data[at:]), checksums
+	return journalCRC32CUpdate(checksum, data[at:]), checksums
 }
 
 func validJournalBodyRanges(commandSize int, ranges []clusterproposal.BodyRange) bool {

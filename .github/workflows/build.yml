@@ -98,6 +98,8 @@ jobs:
           cd src/amqp-go
           # Use go list to get all packages except examples and testdata
           go list ./... | grep -v '/examples' | grep -v '/testdata' | xargs go vet
+          # The arm64 CRC32C assembly is only checked (asmdecl) when vetting for arm64.
+          GOOS=linux GOARCH=arm64 go vet ./internal/clusterraft/
 
       - name: Determine lint baseline revision
         id: lint-base
@@ -175,6 +177,28 @@ jobs:
             src/amqp-go/protocol/run-rabbitmq-tests.sh; do
             bash -n "$script"
           done
+
+  # The only job that executes the arm64 CRC32C assembly in clusterraft; every
+  # other job runs on amd64, where that code is not compiled.
+  crc32c-arm64:
+    name: CRC32C assembly on arm64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache-dependency-path: src/amqp-go/go.sum
+
+      - name: CRC32C tests
+        run: |
+          cd src/amqp-go
+          go test -race -count=1 -timeout 5m -run 'JournalCRC32C|JournalBodyChecksum' ./internal/clusterraft/
 
   docker:
     name: Docker Build
