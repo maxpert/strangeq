@@ -71,6 +71,7 @@ func TestIO0ClusterTelemetryExposesEveryFamily(t *testing.T) {
 	tel.Queue.DeliveryCold = clusterqueue.ReadCount{Bodies: 35, Bytes: 36}
 	tel.Queue.DeadLetterReadBytes, tel.Queue.BorrowedReadBytes = 37, 38
 	tel.Queue.DictBatches, tel.Queue.DictHeadedRecords = 39, 40
+	tel.Queue.BodyChecksumsReused, tel.Queue.BodyChecksumsComputed = 45, 46
 
 	f := gatherClusterTelemetry(t, func() (cluster.Telemetry, bool) { return tel, true })
 	for name, want := range map[string]float64{
@@ -110,6 +111,8 @@ func TestIO0ClusterTelemetryExposesEveryFamily(t *testing.T) {
 		require.Equal(t, want[0], sample(t, f, "amqp_cluster_delivery_total", "source", source), source)
 		require.Equal(t, want[1], sample(t, f, "amqp_cluster_delivery_bytes_total", "source", source), source)
 	}
+	require.EqualValues(t, 45, sample(t, f, "amqp_cluster_apply_body_checksums_total", "source", "reused"))
+	require.EqualValues(t, 46, sample(t, f, "amqp_cluster_apply_body_checksums_total", "source", "computed"))
 }
 
 func TestIO0ClusterTelemetryReportsNothingWithoutANode(t *testing.T) {

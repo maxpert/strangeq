@@ -86,7 +86,9 @@ func (m *Machine) Restore(data []byte) error { return m.RestoreRefs(data, nil, n
 // swapState installs a fully built state, then releases the old state's leases.
 func (m *Machine) swapState(state *machineState) {
 	old := Machine{state: m.state}
+	stats := m.state.stats
 	m.state = *state
+	m.state.stats = stats
 	if m.headExpiry != nil {
 		for name, q := range old.state.Queues {
 			m.forgetHead(name, q)

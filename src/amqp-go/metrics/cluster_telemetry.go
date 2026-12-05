@@ -32,6 +32,7 @@ type clusterTelemetry struct {
 	deliveries, deliveryBytes                            *prometheus.Desc
 	deadLetterReadBytes, borrowedReadBytes               *prometheus.Desc
 	dictBatches, dictHeadedRecords                       *prometheus.Desc
+	applyBodyChecksums                                   *prometheus.Desc
 	// streams holds the raft stream families: sent then received, each as
 	// frames, bytes, socket operations, ACKs, NACKs and opens, by lane.
 	streams [2][6]*prometheus.Desc
@@ -108,6 +109,8 @@ func RegisterClusterTelemetry(reg prometheus.Registerer, source func() (cluster.
 
 		dictBatches:       desc("cluster_dict_batches_total", "Publish batches applied with a header dictionary"),
 		dictHeadedRecords: desc("cluster_dict_headed_records_total", "Records stored without their own envelope header, by dictionary"),
+
+		applyBodyChecksums: desc("cluster_apply_body_checksums_total", "Large bodies apply stored cold, by where their CRC32C came from: reused from the journal append or computed", "source"),
 	})
 }
 
@@ -117,7 +120,7 @@ func (c *clusterTelemetry) Describe(ch chan<- *prometheus.Desc) {
 		c.dirSyncs, c.dirSyncSeconds, c.certifies, c.certifySeconds, c.presyncSeconds, c.uncertifiedBytes, c.retention, c.extents, c.punchSyncs, c.punchFailures,
 		c.recentHits, c.recentMisses, c.recentMissBytes, c.groupsLed, c.watchLostAlive, c.proposeSend, c.appliedEntries, c.appliedBytes,
 		c.deliveries, c.deliveryBytes, c.deadLetterReadBytes, c.borrowedReadBytes,
-		c.dictBatches, c.dictHeadedRecords,
+		c.dictBatches, c.dictHeadedRecords, c.applyBodyChecksums,
 	} {
 		ch <- d
 	}
@@ -210,6 +213,8 @@ func (c *clusterTelemetry) Collect(ch chan<- prometheus.Metric) {
 	counter(c.borrowedReadBytes, float64(q.BorrowedReadBytes))
 	counter(c.dictBatches, float64(q.DictBatches))
 	counter(c.dictHeadedRecords, float64(q.DictHeadedRecords))
+	counter(c.applyBodyChecksums, float64(q.BodyChecksumsReused), "reused")
+	counter(c.applyBodyChecksums, float64(q.BodyChecksumsComputed), "computed")
 }
 
 // latencyHistogram turns per-bucket counts into Prometheus's cumulative form.

@@ -451,7 +451,7 @@ func (m *Machine) publishBatch(q *queueState, body []byte, origin journalBodyOri
 		parsed.at = origin.offset
 		origin.offset += int64(len(body) - len(rest))
 		body, dict = rest, &parsed
-		m.stats.noteDictBatch()
+		m.state.stats.noteDictBatch()
 	}
 	for i := 0; len(body) > 0; i++ {
 		index, size := dict.word(binary.BigEndian.Uint32(body))
@@ -484,7 +484,7 @@ func (m *Machine) publishBatch(q *queueState, body []byte, origin journalBodyOri
 				return result
 			}
 			gate.stored(i)
-			m.stats.noteDictHeaded()
+			m.state.stats.noteDictHeaded()
 			result.Count++
 			origin.offset += int64(end)
 			body = body[end:]

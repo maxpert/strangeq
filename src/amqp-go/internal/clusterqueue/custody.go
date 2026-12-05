@@ -170,7 +170,7 @@ func (m *Machine) CaptureBorrowedBodies(data []byte) (func() ([]byte, error), in
 		wire += delivery.bodySize()
 		logical += size
 	}
-	st := m.stats.borrowedReads()
+	st := m.state.stats.borrowedReads()
 	return func() ([]byte, error) {
 		reply := borrowedBodyReply{Records: records}
 		var scratch [metaScratchBytes]byte

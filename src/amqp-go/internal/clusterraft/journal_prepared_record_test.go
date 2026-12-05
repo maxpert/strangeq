@@ -340,9 +340,12 @@ func TestJournalPreparedRecordStrictSegmentSyncAndNonImmutableFallback(t *testin
 		writer.staging.free <- b
 	}
 
-	// Non-immutable strict writes must still use the raw staging encoder and sync.
-	_, err = node.persistModePrepared(11, op, false, false)
+	// Non-immutable strict writes must still use the raw staging encoder and sync,
+	// and emit no process-mode body checksums even when ranges resolve.
+	op.bodyCRCRanges = wholeCommandRanges
+	delta, err = node.persistModePrepared(11, op, false, false)
 	require.NoError(t, err)
+	require.Nil(t, delta.bodyChecksums, "a strict staging write must not emit process-mode body checksums")
 	require.Equal(t, 2, syncCalls)
 	acquiredStaging := false
 	for range cap(writer.staging.free) {
@@ -355,12 +358,71 @@ func TestJournalPreparedRecordStrictSegmentSyncAndNonImmutableFallback(t *testin
 	require.True(t, acquiredStaging, "non-immutable write must use staging buffer")
 }
 
+func wholeCommandRanges(command []byte) []clusterproposal.BodyRange {
+	return []clusterproposal.BodyRange{{Offset: 0, Length: uint32(len(command))}}
+}
+
+// Without process recovery roots (every platform but Linux) a process-eligible
+// Ready takes the staging encoder. It must hand apply the same entry checksums
+// and per-body checksums as the prepared encoder, each a sum of the staged bytes
+// the record writes.
+func TestJournalStagingEncodeEmitsThePreparedBodyChecksums(t *testing.T) {
+	op := preparedRecordOp(65536, 7, 70000)
+	op.entries = append(op.entries, &pb.Entry{Term: new(uint64(4)), Index: new(uint64(4)), Type: pb.EntryNormal.Enum()})
+	op.bodyCRCRanges = func(command []byte) []clusterproposal.BodyRange {
+		if len(command) < clusterproposal.MinBodyChecksumBytes+8 {
+			return nil
+		}
+		// Raw bytes on both sides of the body exercise the composition.
+		return []clusterproposal.BodyRange{{Offset: 3, Length: uint32(len(command)) - 8}}
+	}
+	size, err := op.size()
+	require.NoError(t, err)
+	staged := make([]byte, size)
+	delta, err := op.encode(staged)
+	require.NoError(t, err)
+	_, prepared, err := prepareJournalRecord(op, size)
+	require.NoError(t, err)
+	require.Equal(t, prepared, delta, "staging and prepared encoders must agree on refs and body checksums")
+	require.Len(t, delta.bodyChecksums, len(op.entries))
+	for i, ref := range delta.entries {
+		entry := staged[ref.offset : ref.offset+int64(ref.size)]
+		require.Equal(t, crc32.Checksum(entry, journalChecksum), ref.checksum, "entry %d checksum covers its staged bytes", i)
+		if len(op.entries[i].Data) < clusterproposal.PrefixBytes+clusterproposal.MinBodyChecksumBytes {
+			require.Nil(t, delta.bodyChecksums[i], "entry %d is too small for a body checksum", i)
+			continue
+		}
+		require.Len(t, delta.bodyChecksums[i], 1)
+		command := entry[ref.dataOffset+clusterproposal.PrefixBytes : ref.dataOffset+ref.dataSize]
+		for _, proof := range delta.bodyChecksums[i] {
+			body := command[proof.Offset : proof.Offset+proof.Length]
+			require.Equal(t, crc32.Checksum(body, journalChecksum), proof.CRC32C, "entry %d body checksum covers its staged bytes", i)
+		}
+	}
+	op.bodyCRCRanges = nil
+	plain, err := op.encode(make([]byte, size))
+	require.NoError(t, err)
+	require.Equal(t, plain.entries, delta.entries, "body checksums never change an entry's checksum")
+	require.Nil(t, plain.bodyChecksums)
+}
+
+// BenchmarkJournalPreparedRecordPipeline is the append-side encode and frame
+// of one Ready: raw is the staging encoder (no process recovery roots, every
+// platform but Linux), prepared the borrowing encoder (Linux process roots or a
+// strict write). The -bodycrc arms resolve one body range per entry, as a
+// process-eligible Ready does, so apply can reuse the body checksums.
 func BenchmarkJournalPreparedRecordPipeline(b *testing.B) {
 	for _, count := range []int{1, 16} {
-		for _, prepared := range []bool{false, true} {
+		for _, arm := range []struct {
+			prepared, ranges bool
+		}{{false, false}, {true, false}, {false, true}, {true, true}} {
+			prepared := arm.prepared
 			name := fmt.Sprintf("%dx64KiB/raw", count)
 			if prepared {
 				name = fmt.Sprintf("%dx64KiB/prepared", count)
+			}
+			if arm.ranges {
+				name += "-bodycrc"
 			}
 			b.Run(name, func(b *testing.B) {
 				sizes := make([]int, count)
@@ -368,6 +430,9 @@ func BenchmarkJournalPreparedRecordPipeline(b *testing.B) {
 					sizes[i] = 65536
 				}
 				op := preparedRecordOp(sizes...)
+				if arm.ranges {
+					op.bodyCRCRanges = wholeCommandRanges
+				}
 				size, err := op.size()
 				require.NoError(b, err)
 				staging := make([]byte, size)

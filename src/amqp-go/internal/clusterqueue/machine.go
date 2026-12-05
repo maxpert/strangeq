@@ -50,9 +50,6 @@ type Machine struct {
 	// decoded is the decode target of applyCommand. The caller serializes apply,
 	// so one inline struct replaces a pool round trip per applied command.
 	decoded QueueCommand
-	// stats is local telemetry behind a pointer, so copying a Machine for a
-	// snapshot shares the counters. Apply sets it when nil (stats.go).
-	stats *machineStats
 	// headExpiry, when set, learns this replica's head expiries (head_expiry.go).
 	headExpiry HeadExpiryWatcher
 }
@@ -60,7 +57,7 @@ type Machine struct {
 // NewHotPayloadMachine shares a node-wide delivery handoff budget. The cache
 // affects only local body materialization, never replicated queue state.
 func NewHotPayloadMachine(cache *HotPayloadCache) Machine {
-	return Machine{hotPayloads: cache, requireImmutableCommand: true, stats: new(machineStats)}
+	return Machine{hotPayloads: cache, requireImmutableCommand: true, state: machineState{stats: new(machineStats)}}
 }
 
 // DeadLettering is the number of source's dead letters that no destination
@@ -101,7 +98,11 @@ type machineState struct {
 	pending []clusterproposal.SpanHold
 	holdErr error
 	// rangeReader is the wrapped range reader cold bodies read through. It is local and never encoded.
-	rangeReader    *journalRangeReader
+	rangeReader *journalRangeReader
+	// stats is the machine's local telemetry, never encoded. It sits behind a pointer, so copying
+	// a Machine for a snapshot shares the counters, and swapState carries it to a restored state.
+	// Apply sets it when nil (stats.go).
+	stats          *machineStats
 	packingSavings uint64
 	messages       uint64
 	sessions       uint64

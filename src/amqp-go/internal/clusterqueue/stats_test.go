@@ -194,7 +194,7 @@ func TestIO0StatsSurviveSnapshotCloneAndRestore(t *testing.T) {
 
 	clone := m.CloneForSnapshot()
 	require.Equal(t, before, clone.QueueStats(), "a clone reports the counters it was cloned from")
-	require.Same(t, m.stats, clone.stats, "a clone shares the counter block instead of copying it")
+	require.Same(t, m.state.stats, clone.state.stats, "a clone shares the counter block instead of copying it")
 	snapshot, _, err := clone.CaptureRefSnapshot()()
 	require.NoError(t, err)
 

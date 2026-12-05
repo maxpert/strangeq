@@ -142,6 +142,9 @@ func (origin journalBodyOrigin) coldBody(cold *journalBody, body, header []byte,
 	if !reused {
 		checksum = crc32.Checksum(body, journalBodyChecksum)
 	}
+	if large && origin.state != nil {
+		origin.state.stats.noteBodyChecksum(reused)
+	}
 	ref.CRC = checksum
 	*cold = journalBody{
 		journalBodyOrigin: coldOrigin,

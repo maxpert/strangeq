@@ -112,7 +112,7 @@ func (m *Machine) CaptureLocalAssignmentPage(request AssignmentRequest, allowBor
 		}
 		copyBytes += size
 	}
-	st := m.stats.deliveryReads()
+	st := m.state.stats.deliveryReads()
 	return singleLocalPage(func() (*BorrowedAssignmentPage, error) {
 		// This is ordinary copied response storage, bounded by the selected
 		// page and existing reply slots. It is not charged to the hot cache.

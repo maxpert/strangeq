@@ -100,7 +100,7 @@ func (m *Machine) CaptureAssignmentReplica(request AssignmentRequest, coverage A
 		return nil, 0, ErrInvalidCommand
 	}
 	deliveries, header := m.captureAssignmentDeliveries(request)
-	return captureAssignmentReplica(deliveries, header, coverage, m.stats.deliveryReads())
+	return captureAssignmentReplica(deliveries, header, coverage, m.state.stats.deliveryReads())
 }
 
 func captureAssignmentReplica(deliveries []Delivery, header assignmentPageHeader, coverage AssignmentCoverage, st *readStats) (func() ([]byte, error), int, error) {

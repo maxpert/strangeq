@@ -105,8 +105,8 @@ func (s *assignmentBodyChecksumSource) AssignmentJournalEntry() (uint64, uint64,
 	return s.index, s.term, s.size
 }
 
-func (g *Group) preparedBodyChecksumSource(source io.ReaderAt, entry *pb.Entry) (io.ReaderAt, func()) {
-	if !g.cfg.ProcessDurability || g.store.bodyCRCRanges == nil || !g.store.node.writer.preparedProcessAllowed() {
+func (g *Group) appendBodyChecksumSource(source io.ReaderAt, entry *pb.Entry) (io.ReaderAt, func()) {
+	if !g.cfg.ProcessDurability || g.store.bodyCRCRanges == nil || !g.store.node.writer.durability.processAllowed() {
 		return source, func() {}
 	}
 	status := g.node.BasicStatus()

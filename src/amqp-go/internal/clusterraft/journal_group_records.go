@@ -94,7 +94,8 @@ func (op journalGroupOp) encode(dst []byte) (journalGroupDelta, error) {
 	at += snapshotSize
 	at += copy(dst[at:], op.snapshot.name)
 	entries := make([]journalEntryRef, 0, len(op.entries))
-	for _, entry := range op.entries {
+	var bodyChecksums [][]clusterproposal.BodyChecksum
+	for i, entry := range op.entries {
 		size := proto.Size(entry)
 		start := at + journalEntryHeader
 		body := dst[start : start+size]
@@ -105,7 +106,17 @@ func (op journalGroupOp) encode(dst []byte) (journalGroupDelta, error) {
 		if err != nil {
 			return journalGroupDelta{}, err
 		}
-		checksum := crc32.Checksum(body, journalChecksum)
+		// The proofs are sums of the copied bytes this record writes, the same
+		// bytes a cold read verifies against them.
+		dataEnd := meta.dataOffset + meta.dataSize
+		checksum, proof := prepareJournalBodyChecksums(crc32.Checksum(body[:meta.dataOffset], journalChecksum), body[meta.dataOffset:dataEnd], op.bodyCRCRanges)
+		checksum = crc32.Update(checksum, journalChecksum, body[dataEnd:])
+		if len(proof) != 0 {
+			if bodyChecksums == nil {
+				bodyChecksums = make([][]clusterproposal.BodyChecksum, len(op.entries))
+			}
+			bodyChecksums[i] = proof
+		}
 		binary.BigEndian.PutUint32(dst[at:at+4], uint32(size))
 		binary.BigEndian.PutUint32(dst[at+4:start], checksum)
 		entries = append(entries, journalEntryRef{
@@ -114,7 +125,7 @@ func (op journalGroupOp) encode(dst []byte) (journalGroupDelta, error) {
 		})
 		at = start + size
 	}
-	return journalGroupDelta{kind: op.kind, identity: op.identity, hard: op.hard, snapshot: op.snapshot, entries: entries}, nil
+	return journalGroupDelta{kind: op.kind, identity: op.identity, hard: op.hard, snapshot: op.snapshot, entries: entries, bodyChecksums: bodyChecksums}, nil
 }
 
 func marshalJournalMessage(dst []byte, message proto.Message) error {

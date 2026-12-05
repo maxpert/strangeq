@@ -59,7 +59,7 @@ func (m *Machine) CaptureDeadLetterLanePage(after, through, lane, lanes uint64, 
 		page.Through = s.LastDeadLetter
 		capture(s.deadLetterIDs)
 	}
-	st := m.stats.deadLetterReads()
+	st := m.state.stats.deadLetterReads()
 	return func() ([]byte, error) {
 		var scratch [metaScratchBytes]byte
 		meta, err := page.MarshalMsg(scratch[:0])

@@ -441,7 +441,7 @@ func (g *Group) applyCommand(entry *pb.Entry) error {
 		if g.cfg.AssignmentReplicaBodies {
 			source = &assignmentJournalSource{journalCommandReader: section, index: entry.GetIndex(), term: entry.GetTerm()}
 		}
-		source, releaseChecksums := g.preparedBodyChecksumSource(source, entry)
+		source, releaseChecksums := g.appendBodyChecksumSource(source, entry)
 		defer releaseChecksums()
 		if captured, ok := machine.(deferredJournalReplyMachine); ok {
 			var encode func() ([]byte, error)

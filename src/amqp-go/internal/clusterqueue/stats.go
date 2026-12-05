@@ -19,12 +19,15 @@ type ReadCount struct{ Bodies, Bytes uint64 }
 // one read back from the journal. DeadLetterReadBytes and BorrowedReadBytes are
 // the body bytes of dead-letter pages and lent-body replies. DictBatches counts the publish batches
 // that carried a header dictionary, and DictHeadedRecords the records they stored without their own
-// header.
+// header. BodyChecksumsReused and BodyChecksumsComputed split the bodies of at least
+// minJournalBodyBytes that apply stored cold by where their CRC32C came from: the checksum the
+// journal append computed over the bytes it wrote, or a fresh pass over the body.
 type QueueStats struct {
-	AppliedEntries, AppliedBytes              [QueueKindSlots]uint64
-	DeliveryInline, DeliveryHot, DeliveryCold ReadCount
-	DeadLetterReadBytes, BorrowedReadBytes    uint64
-	DictBatches, DictHeadedRecords            uint64
+	AppliedEntries, AppliedBytes               [QueueKindSlots]uint64
+	DeliveryInline, DeliveryHot, DeliveryCold  ReadCount
+	DeadLetterReadBytes, BorrowedReadBytes     uint64
+	DictBatches, DictHeadedRecords             uint64
+	BodyChecksumsReused, BodyChecksumsComputed uint64
 }
 
 // Add sums two snapshots, as a node does over its shards.
@@ -40,6 +43,8 @@ func (s QueueStats) Add(o QueueStats) QueueStats {
 	s.BorrowedReadBytes += o.BorrowedReadBytes
 	s.DictBatches += o.DictBatches
 	s.DictHeadedRecords += o.DictHeadedRecords
+	s.BodyChecksumsReused += o.BodyChecksumsReused
+	s.BodyChecksumsComputed += o.BodyChecksumsComputed
 	return s
 }
 
@@ -84,13 +89,15 @@ func (s *readStats) totalBytes() uint64 {
 	return s.inline.bytes.Load() + s.hot.bytes.Load() + s.cold.bytes.Load()
 }
 
-// machineStats lives behind Machine.stats, so copying a Machine for a snapshot
+// machineStats lives behind machineState.stats, so copying a Machine for a snapshot
 // copies a pointer and never the counters. Apply is the only writer of the
 // applied counters. Encoders run off the group lock, on other goroutines, so
 // each purpose's read counters sit apart on their own cache lines.
 type machineStats struct {
 	appliedEntries, appliedBytes [QueueKindSlots]atomic.Uint64
 	dictBatches, dictHeaded      atomic.Uint64
+	checksumsReused              atomic.Uint64
+	checksumsComputed            atomic.Uint64
 	_                            [128]byte
 	delivery                     readStats
 	_                            [128]byte
@@ -117,6 +124,16 @@ func (s *machineStats) noteDictBatch() {
 func (s *machineStats) noteDictHeaded() {
 	if s != nil {
 		s.dictHeaded.Add(1)
+	}
+}
+
+func (s *machineStats) noteBodyChecksum(reused bool) {
+	switch {
+	case s == nil:
+	case reused:
+		s.checksumsReused.Add(1)
+	default:
+		s.checksumsComputed.Add(1)
 	}
 }
 
@@ -150,6 +167,7 @@ func (s *machineStats) snapshot() QueueStats {
 	out.DeliveryInline, out.DeliveryHot, out.DeliveryCold = s.delivery.inline.load(), s.delivery.hot.load(), s.delivery.cold.load()
 	out.DeadLetterReadBytes, out.BorrowedReadBytes = s.deadLetter.totalBytes(), s.borrowed.totalBytes()
 	out.DictBatches, out.DictHeadedRecords = s.dictBatches.Load(), s.dictHeaded.Load()
+	out.BodyChecksumsReused, out.BodyChecksumsComputed = s.checksumsReused.Load(), s.checksumsComputed.Load()
 	return out
 }
 
@@ -157,17 +175,17 @@ func (s *machineStats) snapshot() QueueStats {
 // apply, as Group.ObserveMachine does. A machine that has applied nothing and
 // was built without a constructor reports zeros.
 func (m *Machine) QueueStats() QueueStats {
-	if m.stats == nil {
+	if m.state.stats == nil {
 		return QueueStats{}
 	}
-	return m.stats.snapshot()
+	return m.state.stats.snapshot()
 }
 
 // ensureStats allocates the counters on first apply. Constructors set them, so
 // only a zero-value Machine takes this path.
 func (m *Machine) ensureStats() *machineStats {
-	if m.stats == nil {
-		m.stats = new(machineStats)
+	if m.state.stats == nil {
+		m.state.stats = new(machineStats)
 	}
-	return m.stats
+	return m.state.stats
 }

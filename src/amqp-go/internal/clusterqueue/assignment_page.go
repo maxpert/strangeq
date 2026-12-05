@@ -56,7 +56,7 @@ func (m *Machine) CaptureAssignmentPage(request AssignmentRequest) (func() ([]by
 		return nil, 0, ErrInvalidCommand
 	}
 	deliveries, header := m.captureAssignmentDeliveries(request)
-	encode, size, err := captureInlineAssignmentPage(deliveries, header, m.stats.deliveryReads())
+	encode, size, err := captureInlineAssignmentPage(deliveries, header, m.state.stats.deliveryReads())
 	for _, delivery := range deliveries {
 		if delivery.readsJournal() {
 			// Even a small cold body is read when the page is encoded, so the
@@ -87,7 +87,7 @@ func (m *Machine) captureSettlementAssignment(c QueueCommand, queue *queueState,
 			return
 		}
 	}
-	encode, size, err := captureInlineAssignmentPage(deliveries, header, m.stats.deliveryReads())
+	encode, size, err := captureInlineAssignmentPage(deliveries, header, m.state.stats.deliveryReads())
 	if err == nil && size < MaxSettlementAssignmentPageBytes {
 		reply.AssignmentAfter = &after
 		reply.assignmentPageEncode = encode

@@ -109,8 +109,9 @@ func (c *journalRecentEntries) rememberChecksummed(refs []journalEntryRef, entri
 	}
 }
 
-// Only the exact immutable Ready allocation that was prepared may consume the
-// proof, once. Copies, cold decodes, retries and mismatching journal refs miss.
+// Only the exact immutable Ready allocation whose append computed the proof,
+// prepared or staged, may consume it, once. Copies, cold decodes, retries and
+// mismatching journal refs miss.
 // Scalar sidecars occupy the existing cache byte budget until consumed/evicted.
 func (c *journalRecentEntries) takeBodyChecksums(ref journalEntryRef, entry *pb.Entry) []clusterproposal.BodyChecksum {
 	c.mu.Lock()

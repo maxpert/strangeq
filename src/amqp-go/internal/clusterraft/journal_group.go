@@ -272,12 +272,12 @@ func (n *journalGroupNode) submitModePrepared(
 	if err != nil {
 		return nil, err
 	}
+	if !processEligible {
+		op.bodyCRCRanges = nil
+	}
 	preparedProcess := processEligible && n.writer.preparedProcessAllowed()
 	preparedStrict := !processEligible && size >= journalFrameCRCReuseMinBytes
 	if immutableReady && (preparedProcess || preparedStrict) && op.canPrepareJournalRecord() {
-		if !processEligible {
-			op.bodyCRCRanges = nil
-		}
 		return n.writer.enqueuePreparedWithMode(group, size, processEligible, delta, op)
 	}
 	return n.writer.enqueueEncodedMode(group, size, !processEligible, processEligible, delta, func(body []byte) error {
