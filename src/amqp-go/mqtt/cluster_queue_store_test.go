@@ -2,6 +2,7 @@ package mqtt
 
 import (
 	"context"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -200,4 +201,87 @@ func TestClusterQueueMQTTAckDoesNotWriteAnEmptyClaim(t *testing.T) {
 	require.Zero(t, counts.Unacked)
 	require.Zero(t, counts.Ready)
 	require.EqualValues(t, 1, submitter.batches.Load(), "acknowledging the last message must not propose an empty claim")
+}
+
+// uncertainDeclareSubmitter answers the first session-queue declare with an
+// uncertain outcome, as a shard leader that steps down for a preferred-leader
+// move fails its pending proposals; committed says whether that declare
+// reached the log first. With refusal set it answers that instead, as a
+// leader that refuses the declare does. Every other command goes to the node.
+type uncertainDeclareSubmitter struct {
+	*cluster.Node
+	committed bool
+	refusal   error
+	declares  atomic.Int32
+}
+
+func (s *uncertainDeclareSubmitter) Submit(ctx context.Context, key string, request []byte) ([]byte, error) {
+	if command, err := clusterqueue.DecodeCommand(request); err == nil && command.Kind == clusterqueue.DeclareQueue {
+		if s.declares.Add(1) == 1 {
+			if s.refusal != nil {
+				return nil, s.refusal
+			}
+			if s.committed {
+				if _, err := s.Node.Submit(ctx, key, request); err != nil {
+					return nil, err
+				}
+			}
+			return nil, fmt.Errorf("%w: leadership moved", cluster.ErrUncertain)
+		}
+	}
+	return s.Node.Submit(ctx, key, request)
+}
+
+// A session-queue declare whose outcome a leadership move left uncertain is
+// declared again: the replay of one that committed finds the same queue and
+// one that did not creates it, so the claim gets exactly one queue with the
+// session's spec, never an error.
+func TestClusterQueueStoreEnsureQueueReplaysAnUncertainDeclare(t *testing.T) {
+	for _, committed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("committed=%v", committed), func(t *testing.T) {
+			submitter := &uncertainDeclareSubmitter{Node: openDeclareNode(t), committed: committed}
+			b := server.NewClusterBroker(submitter)
+			store := NewClusterQueueStore(b)
+			args := (&ClusterSessionStore{defaultMessageTTL: time.Minute}).offlineQueueArgs()
+			queue := clustermqtt.SessionQueueName("replayed", 1)
+
+			require.NoError(t, store.EnsureQueue(t.Context(), queue, args), "an uncertain declare fails the claim")
+			require.EqualValues(t, 2, submitter.declares.Load(), "declares submitted")
+			queues := b.GetQueues()
+			require.Len(t, queues, 1, "queues after the replay")
+			q := queues[queue]
+			require.NotNil(t, q, "the session queue")
+			require.True(t, q.Durable)
+			require.False(t, q.AutoDelete)
+			require.False(t, q.Exclusive)
+			require.Empty(t, q.OwnerConnID)
+			require.EqualValues(t, time.Minute.Milliseconds(), q.Arguments["x-message-ttl"])
+		})
+	}
+}
+
+func openDeclareNode(t *testing.T) *cluster.Node {
+	t.Helper()
+	node, err := cluster.OpenLocal(cluster.Config{
+		Directory: t.TempDir(), Shards: 1, ProcessDurability: true,
+		NewMachine: func(uint64) clusterraft.Machine { return server.NewClusterHotPayloadMachine(nil) },
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, node.Close()) })
+	return node
+}
+
+// A declare the leader refuses, rather than one left uncertain, fails the
+// claim at once: only an uncertain outcome is declared again.
+func TestClusterQueueStoreEnsureQueueDoesNotReplayARefusal(t *testing.T) {
+	submitter := &uncertainDeclareSubmitter{Node: openDeclareNode(t), refusal: clusterqueue.ErrResourceLocked}
+	b := server.NewClusterBroker(submitter)
+	store := NewClusterQueueStore(b)
+	args := (&ClusterSessionStore{defaultMessageTTL: time.Minute}).offlineQueueArgs()
+
+	err := store.EnsureQueue(t.Context(), clustermqtt.SessionQueueName("refused", 1), args)
+	require.Error(t, err, "a refused declare succeeds")
+	require.NotErrorIs(t, err, cluster.ErrUncertain)
+	require.EqualValues(t, 1, submitter.declares.Load(), "declares submitted for a refusal")
+	require.Empty(t, b.GetQueues(), "queues after a refusal")
 }

@@ -33,6 +33,24 @@ func TestMQTTSessionQueueLeaderIsTheClientsNode(t *testing.T) {
 	for _, node := range nodes {
 		require.Eventually(t, func() bool { return node.Ready() == nil }, 10*time.Second, 20*time.Millisecond)
 	}
+	// The reconciler moves each shard to its preferred leader after start-up.
+	// A declare that meets such a move is replayed (EnsureQueue), which
+	// TestClusterQueueStoreEnsureQueueReplaysAnUncertainDeclare proves with
+	// the move placed exactly on the declare; this test is about placement,
+	// so it connects once every node leads the shards it prefers.
+	for _, node := range nodes {
+		_, nodeID := node.Identity()
+		require.Eventually(t, func() bool {
+			_, preferred := node.PreferredLocalShards()
+			statuses := node.LocalGroupStatuses()
+			for _, shard := range preferred {
+				if statuses[shard].Leader != nodeID {
+					return false
+				}
+			}
+			return len(preferred) > 0
+		}, 10*time.Second, 20*time.Millisecond, "node %d must lead the shards it prefers", nodeID)
+	}
 	gateways := make([]*mqtt.Server, len(nodes))
 	for i, node := range nodes {
 		cfg := mqtt.Config{Address: "127.0.0.1:0"}

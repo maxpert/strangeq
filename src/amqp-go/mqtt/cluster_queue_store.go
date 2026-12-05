@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/maxpert/amqp-go/interfaces"
+	"github.com/maxpert/amqp-go/internal/cluster"
 	"github.com/maxpert/amqp-go/internal/stagetrace"
 	"github.com/maxpert/amqp-go/protocol"
 	"github.com/maxpert/amqp-go/server"
@@ -27,12 +28,33 @@ func NewClusterQueueStore(b *server.ClusterBroker) *ClusterQueueStore {
 	return &ClusterQueueStore{broker: b, publish: make(map[string]*clusterQueuePublishQueue)}
 }
 
+// declareReplayPause spaces EnsureQueue's replays, as the claim loop spaces
+// its retries, so an uncertain answer that comes back at once does not have
+// every CONNECT in a leader move resubmit to the new leader back to back.
+const declareReplayPause = 10 * time.Millisecond
+
+// EnsureQueue declares a session's durable queue. A declare whose outcome is
+// uncertain (its shard's leader stepped down, as a preferred-leader move does)
+// is declared again, declareReplayPause apart, until ctx ends: the queue is durable, neither exclusive nor
+// auto-delete, has no owner and the same arguments every time, so the replay
+// of one that committed answers the queue it created (Machine.declare) and
+// never makes a second. RabbitMQ's metadata commands follow the new leader, so
+// a leader move does not fail the CONNECT.
 func (s *ClusterQueueStore) EnsureQueue(ctx context.Context, queueName string, args map[string]any) error {
-	if err := ctx.Err(); err != nil {
-		return err
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		_, err := s.broker.DeclareQueue(queueName, true, false, false, args)
+		if !errors.Is(err, cluster.ErrUncertain) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return errors.Join(err, ctx.Err())
+		case <-time.After(declareReplayPause):
+		}
 	}
-	_, err := s.broker.DeclareQueue(queueName, true, false, false, args)
-	return err
 }
 
 func (s *ClusterQueueStore) DeleteQueue(ctx context.Context, queueName string) error {
