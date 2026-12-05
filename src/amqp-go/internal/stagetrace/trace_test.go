@@ -92,6 +92,18 @@ func TestTheLastOwnerRecords(t *testing.T) {
 	require.EqualValues(t, 1, Snapshot().Paths[Publish].Traces)
 }
 
+func TestAReleasePastTheLastOwnerIsCountedNotRecorded(t *testing.T) {
+	Reset()
+	defer Reset()
+	tr := publishTrace(numStages)
+	tr.Release()
+	tr.Abandon()
+	p := Snapshot().Paths[Publish]
+	require.EqualValues(t, 1, p.Traces)
+	require.Zero(t, p.Incomplete)
+	require.EqualValues(t, 1, p.OverReleased, "releases past the last owner")
+}
+
 func TestFollowerAcksAreOrderedFromTheTake(t *testing.T) {
 	Reset()
 	defer Reset()

@@ -101,7 +101,7 @@ const (
 type Stage uint8
 
 const (
-	Read           Stage = iota // publish method frame read off the socket
+	Read           Stage = iota // publish method frame (MQTT: PUBLISH packet) read off the socket
 	Body                        // last body frame read off the socket
 	Batched                     // routed and added to a publish batch
 	Closed                      // the batch closed
@@ -119,8 +119,8 @@ const (
 	Committed                   // the commit index covers it
 	Applied                     // the queue machine applied it
 	Replied                     // the proposer woke with the reply
-	Settled                     // the frame processor settled the batch
-	Confirmed                   // the basic.ack covering it was written
+	Settled                     // the frame processor (MQTT: session queue) settled the batch
+	Confirmed                   // the basic.ack (MQTT: PUBACK) covering it was written
 	Offered                     // consume: claimed and handed to the delivery path
 	Delivered                   // its basic.deliver write started
 	AckRead                     // the client's basic.ack read off the socket
@@ -281,10 +281,17 @@ func (t *Trace) Push(list *Trace) *Trace {
 // Hold adds an owner.
 func (t *Trace) Hold() { t.refs.Add(1) }
 
-// Release drops an owner; the last one records the trace. Nil-safe.
+// Release drops an owner; the last one records the trace. A release past the
+// last owner is counted, not recorded again. Nil-safe.
 func (t *Trace) Release() {
-	if t != nil && t.refs.Add(-1) == 0 {
+	if t == nil {
+		return
+	}
+	switch refs := t.refs.Add(-1); {
+	case refs == 0:
 		record(t)
+	case refs < 0:
+		paths[t.kind].over.Add(1)
 	}
 }
 

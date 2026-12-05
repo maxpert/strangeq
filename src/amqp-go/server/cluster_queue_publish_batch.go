@@ -7,6 +7,7 @@ import (
 
 	"github.com/maxpert/amqp-go/broker"
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
+	"github.com/maxpert/amqp-go/internal/stagetrace"
 	"github.com/maxpert/amqp-go/protocol"
 )
 
@@ -25,7 +26,7 @@ func (b *ClusterBroker) PublishMessageBatch(queue string, messages []*protocol.M
 		return nil
 	}
 	errs := make([]error, len(messages))
-	b.PublishMessageBatchResults(queue, messages, func(index int, err error) {
+	b.PublishMessageBatchResults(queue, messages, nil, 0, func(index int, err error) {
 		errs[index] = err
 	}, nil)
 	return errs
@@ -39,14 +40,39 @@ func (b *ClusterBroker) PublishMessageBatch(queue string, messages []*protocol.M
 // drain, gate (if not nil) receives the queue's depth gate before that commit's
 // outcomes are reported: a producer-only publisher should stop reading until
 // the gate opens, as armClusterDepthGate does for AMQP.
-func (b *ClusterBroker) PublishMessageBatchResults(queue string, messages []*protocol.Message, complete func(int, error), gate func(protocol.DepthGate)) {
+//
+// trace, if not nil, is the stage trace of messages[traced]: the submission
+// that carries that message is stamped through the cluster stages, and the
+// trace is stamped Replied as its outcome is reported. The caller keeps the
+// trace's ownership.
+func (b *ClusterBroker) PublishMessageBatchResults(
+	queue string,
+	messages []*protocol.Message,
+	trace *stagetrace.Trace,
+	traced int,
+	complete func(int, error),
+	gate func(protocol.DepthGate),
+) {
 	gated := func() {
 		if gate != nil {
 			gate(b.depth.newGate(queue, b.describe))
 		}
 	}
+	if trace != nil {
+		report := complete
+		complete = func(index int, err error) {
+			if index == traced {
+				trace.Mark(stagetrace.Replied)
+			}
+			report(index, err)
+		}
+	} else {
+		traced = -1
+	}
 	if len(messages) == 1 {
-		over, err := b.publishMessageDepth("", queue, messages[0], nil, newCapacityWaiter(nil), nil)
+		wait := newCapacityWaiter(nil)
+		wait.trace = trace
+		over, err := b.publishMessageDepth("", queue, messages[0], nil, wait, nil)
 		if over != "" {
 			gated()
 		}
@@ -93,7 +119,11 @@ func (b *ClusterBroker) PublishMessageBatchResults(queue string, messages []*pro
 			end++
 		}
 		if end-start < 2 {
-			over, err := b.publishDirectItem(newCapacityWaiter(nil), queue, &items[start])
+			wait := newCapacityWaiter(nil)
+			if start == traced {
+				wait.trace = trace
+			}
+			over, err := b.publishDirectItem(wait, queue, &items[start])
 			if over {
 				gated()
 			}
@@ -102,7 +132,7 @@ func (b *ClusterBroker) PublishMessageBatchResults(queue string, messages []*pro
 			continue
 		}
 
-		b.publishDirectBatch(queue, items[start:end], func(index int, err error) {
+		b.publishDirectBatch(queue, items[start:end], trace, traced-start, func(index int, err error) {
 			complete(start+index, err)
 		}, gated)
 		start = end
@@ -110,8 +140,16 @@ func (b *ClusterBroker) PublishMessageBatchResults(queue string, messages []*pro
 }
 
 // publishDirectBatch submits a protocol-sized run. A partial response commits
-// its Count-prefix; only a capacity-refused suffix is retried.
-func (b *ClusterBroker) publishDirectBatch(queue string, items []clusterQueuePublishItem, complete func(int, error), gated func()) {
+// its Count-prefix; only a capacity-refused suffix is retried. trace, if not
+// nil, rides every submission that carries items[traced].
+func (b *ClusterBroker) publishDirectBatch(
+	queue string,
+	items []clusterQueuePublishItem,
+	trace *stagetrace.Trace,
+	traced int,
+	complete func(int, error),
+	gated func(),
+) {
 	wait := newCapacityWaiter(nil)
 	target := clusterTarget{Queue: queue}
 	key := b.capacityKey(queue)
@@ -125,7 +163,11 @@ func (b *ClusterBroker) publishDirectBatch(queue string, items []clusterQueuePub
 
 	for offset < len(items) {
 		remaining := items[offset:]
+		if traced < offset || traced >= len(items) {
+			trace = nil
+		}
 		if len(remaining) == 1 {
+			wait.trace = trace
 			over, err := b.publishDirectItem(wait, queue, &remaining[0])
 			if over {
 				gated()
@@ -133,7 +175,7 @@ func (b *ClusterBroker) publishDirectBatch(queue string, items []clusterQueuePub
 			complete(offset, err)
 			break
 		}
-		result, probe, err := b.submitDirectBatchAttempt(wait, key, target, remaining)
+		result, probe, err := b.submitDirectBatchAttempt(wait, key, target, remaining, trace)
 		if err != nil {
 			if isBusy(err) {
 				b.capacity.refused(key, probe, true)
@@ -161,6 +203,7 @@ func (b *ClusterBroker) submitDirectBatchAttempt(
 	key string,
 	target clusterTarget,
 	items []clusterQueuePublishItem,
+	trace *stagetrace.Trace,
 ) (result clusterqueue.QueueResponse, probe bool, err error) {
 	probe, err = b.capacity.admit(wait, key)
 	if err != nil {
@@ -171,7 +214,7 @@ func (b *ClusterBroker) submitDirectBatchAttempt(
 		records[i] = items[i].record
 	}
 	ctx, cancel := clusterContext()
-	wire, err := b.submitPublishBatch(ctx, target, records, clusterqueue.PublishTag{})
+	wire, err := b.submitPublishBatch(stagetrace.WithTrace(ctx, trace), target, records, clusterqueue.PublishTag{})
 	cancel()
 	wait.reachedShard(err)
 	if err != nil {

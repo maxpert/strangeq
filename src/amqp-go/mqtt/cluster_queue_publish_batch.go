@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/maxpert/amqp-go/internal/clusterqueue"
+	"github.com/maxpert/amqp-go/internal/stagetrace"
 	"github.com/maxpert/amqp-go/protocol"
 )
 
@@ -24,6 +25,11 @@ type clusterQueuePublishRequest struct {
 	result   chan error
 	onCommit func()
 	pacer    *publishPacer // nil when the publisher is not paced
+	// trace is the publish's stage trace, or nil. The queue holds its own
+	// reference from staging until it settles the request, so a session that
+	// gives the trace up first cannot have it recorded while the cluster
+	// still stamps it.
+	trace *stagetrace.Trace
 }
 
 type clusterQueuePublishBatch struct {
@@ -65,11 +71,13 @@ func (q *clusterQueuePublishQueue) stage(req *clusterQueuePublishRequest) {
 }
 
 // submitPublish admits the request in queue order. Its result becomes
-// available only after the worker learns the durable outcome.
+// available only after the worker learns the durable outcome. trace, if not
+// nil, is held and stamped from staging until the request settles.
 func (s *ClusterQueueStore) submitPublish(
 	ctx context.Context,
 	queue string,
 	message *protocol.Message,
+	trace *stagetrace.Trace,
 	onCommit func(),
 	pacer *publishPacer,
 ) (<-chan error, error) {
@@ -80,6 +88,7 @@ func (s *ClusterQueueStore) submitPublish(
 		result:   make(chan error, 1),
 		onCommit: onCommit,
 		pacer:    pacer,
+		trace:    trace,
 	}
 	for {
 		if err := ctx.Err(); err != nil {
@@ -96,6 +105,10 @@ func (s *ClusterQueueStore) submitPublish(
 		fitsBytes := q.pendingBytes+req.bytes <= clusterQueuePublishPendingBytes || q.pendingCount == 0
 		if q.pendingCount < clusterQueuePublishPendingMessages && fitsBytes {
 			q.stage(req)
+			if trace != nil {
+				trace.Hold()
+				trace.Mark(stagetrace.Batched)
+			}
 			if start {
 				go s.runPublishQueue(queue, q)
 			}
@@ -132,11 +145,24 @@ func (s *ClusterQueueStore) nextPublishBatch(q *clusterQueuePublishQueue) *clust
 func (s *ClusterQueueStore) runPublishQueue(queue string, q *clusterQueuePublishQueue) {
 	for {
 		batch := s.nextPublishBatch(q)
-		s.broker.PublishMessageBatchResults(queue, batch.messages[:batch.count], func(index int, err error) {
+		// The batch's first traced request carries its trace through the
+		// cluster; the batch's other traces miss those stages and are counted
+		// incomplete.
+		var trace *stagetrace.Trace
+		traced := 0
+		for i, req := range batch.requests[:batch.count] {
+			if req.trace != nil {
+				trace, traced = req.trace, i
+				break
+			}
+		}
+		s.broker.PublishMessageBatchResults(queue, batch.messages[:batch.count], trace, traced, func(index int, err error) {
 			req := batch.requests[index]
 			if err == nil && req.onCommit != nil {
 				req.onCommit()
 			}
+			req.trace.Mark(stagetrace.Settled)
+			req.trace.Release()
 			req.result <- err
 		}, func(gate protocol.DepthGate) {
 			for _, req := range batch.requests[:batch.count] {

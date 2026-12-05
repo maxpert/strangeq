@@ -1412,7 +1412,7 @@ func (s *Server) handleConn(conn net.Conn) {
 			_ = conn.SetReadDeadline(time.Time{})
 		}
 
-		pkt, err := s.readIngressPacket(sess)
+		pkt, readAt, err := s.readIngressPacket(sess)
 		if err != nil {
 			return
 		}
@@ -1441,7 +1441,7 @@ func (s *Server) handleConn(conn net.Conn) {
 			}
 			return
 		case *PublishPacket:
-			if !s.handlePublishPacket(sess, p) {
+			if !s.handlePublishPacket(sess, p, readAt) {
 				return
 			}
 		case *PubAckPacket:

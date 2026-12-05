@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/maxpert/amqp-go/interfaces"
+	"github.com/maxpert/amqp-go/internal/stagetrace"
 	"github.com/maxpert/amqp-go/protocol"
 	"github.com/maxpert/amqp-go/server"
 )
@@ -44,7 +45,7 @@ func (s *ClusterQueueStore) DeleteQueue(ctx context.Context, queueName string) e
 
 //nolint:gocritic // OfflineQueueStore owns a value snapshot of each queued message.
 func (s *ClusterQueueStore) Enqueue(ctx context.Context, queueName string, msg OfflineMessage, ttl time.Duration) error {
-	result, err := s.submitOffline(ctx, queueName, &msg, ttl, nil, nil)
+	result, err := s.submitOffline(ctx, queueName, &msg, ttl, nil, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -56,6 +57,7 @@ func (s *ClusterQueueStore) submitOffline(
 	queueName string,
 	msg *OfflineMessage,
 	ttl time.Duration,
+	trace *stagetrace.Trace,
 	onCommit func(),
 	pacer *publishPacer,
 ) (<-chan error, error) {
@@ -74,7 +76,7 @@ func (s *ClusterQueueStore) submitOffline(
 		}
 		p.Expiration = strconv.FormatInt(millis, 10)
 	}
-	return s.submitPublish(ctx, queueName, p, onCommit, pacer)
+	return s.submitPublish(ctx, queueName, p, trace, onCommit, pacer)
 }
 
 func (s *ClusterQueueStore) Drain(ctx context.Context, queueName string, maxCount int) ([]OfflineMessage, error) {

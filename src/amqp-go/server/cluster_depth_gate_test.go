@@ -304,7 +304,7 @@ func TestClusterQueuePublishBatchGatesOnAPageReaderAndNeverOnBasicGet(t *testing
 		for i := range messages {
 			messages[i] = &protocol.Message{DeliveryMode: 2, Body: make([]byte, 64<<10)}
 		}
-		b.PublishMessageBatchResults(queue, messages, func(_ int, err error) { require.NoError(t, err) },
+		b.PublishMessageBatchResults(queue, messages, nil, 0, func(_ int, err error) { require.NoError(t, err) },
 			func(g protocol.DepthGate) { gate = g })
 		return gate
 	}
@@ -343,7 +343,7 @@ func TestClusterDepthGateOpensAtOnceWhenTheLastConsumerCancels(t *testing.T) {
 		for i := range messages {
 			messages[i] = &protocol.Message{DeliveryMode: 2, Body: make([]byte, 64<<10)}
 		}
-		b.PublishMessageBatchResults(queue, messages, func(_ int, err error) { require.NoError(t, err) },
+		b.PublishMessageBatchResults(queue, messages, nil, 0, func(_ int, err error) { require.NoError(t, err) },
 			func(g protocol.DepthGate) { gate = g })
 		return gate
 	}

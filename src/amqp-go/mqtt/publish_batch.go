@@ -8,6 +8,7 @@ import (
 
 	"github.com/maxpert/amqp-go/broker"
 	"github.com/maxpert/amqp-go/internal/clustermqtt"
+	"github.com/maxpert/amqp-go/internal/stagetrace"
 )
 
 const (
@@ -24,6 +25,9 @@ type mqttPublishBatch struct {
 	results [mqttPublishBatchLimit]<-chan error
 	count   int
 	pacer   *publishPacer
+	// trace is the stage trace of the publish being staged, or nil. The
+	// first durable submission of that publish takes it.
+	trace *stagetrace.Trace
 }
 
 type mqttIngressRequest struct {
@@ -36,6 +40,7 @@ type mqttIngressResult struct {
 	err         error
 	barrier     bool
 	packetBytes int
+	readAt      int64 // stagetrace.Clock() as the packet was read off the socket
 }
 
 // mqttIngressReader is started only after a publish has staged durable work.
@@ -109,7 +114,7 @@ func (s *Server) startIngressReader(sess *clientSession) *mqttIngressReader {
 			}
 
 			packet, err := ReadPacket(sess.reader, sess.protocolLevel, s.cfg.MaxPacketSize)
-			in.results <- mqttIngressResult{packet: packet, err: err, packetBytes: packetBytes}
+			in.results <- mqttIngressResult{packet: packet, err: err, packetBytes: packetBytes, readAt: stagetrace.Clock()}
 		}
 	}()
 	return in
@@ -140,25 +145,28 @@ func receiveIngress(sess *clientSession) mqttIngressResult {
 	}
 }
 
-func (s *Server) readIngressPacket(sess *clientSession) (Packet, error) {
+// readIngressPacket returns the next packet and the stagetrace.Clock() at
+// which it was read off the socket.
+func (s *Server) readIngressPacket(sess *clientSession) (Packet, int64, error) {
 	in := sess.ingress
 	if in == nil {
-		return ReadPacket(sess.reader, sess.protocolLevel, s.cfg.MaxPacketSize)
+		packet, err := ReadPacket(sess.reader, sess.protocolLevel, s.cfg.MaxPacketSize)
+		return packet, stagetrace.Clock(), err
 	}
 	if !requestIngress(sess, mqttIngressRequest{}) {
-		return nil, net.ErrClosed
+		return nil, 0, net.ErrClosed
 	}
 	result := receiveIngress(sess)
 	if result.err != nil {
-		return nil, result.err
+		return nil, 0, result.err
 	}
 	if result.barrier {
 		if !requestIngress(sess, mqttIngressRequest{}) {
-			return nil, net.ErrClosed
+			return nil, 0, net.ErrClosed
 		}
 		result = receiveIngress(sess)
 	}
-	return result.packet, result.err
+	return result.packet, result.readAt, result.err
 }
 
 func (s *Server) enqueueDurablePublish(
@@ -176,8 +184,10 @@ func (s *Server) enqueueDurablePublish(
 		if target != nil {
 			onCommit = func() { s.scheduleCommittedOfflineRefill(target) }
 		}
+		trace := batch.trace
+		batch.trace = nil
 		result, err := batch.queue.submitOffline(
-			ctx, queue, msg, batch.store.messageTTL(msg.ExpiresAtUnixNS), onCommit, batch.pacer,
+			ctx, queue, msg, batch.store.messageTTL(msg.ExpiresAtUnixNS), trace, onCommit, batch.pacer,
 		)
 		if err == nil {
 			batch.results[batch.count] = result
@@ -246,10 +256,12 @@ func (s *Server) readBufferedQoS1(sess *clientSession, room int) (mqttIngressRes
 		return mqttIngressResult{}, false
 	}
 	packet, err := ReadPacket(sess.reader, sess.protocolLevel, s.cfg.MaxPacketSize)
-	return mqttIngressResult{packet: packet, packetBytes: size, err: err}, true
+	return mqttIngressResult{packet: packet, packetBytes: size, err: err, readAt: stagetrace.Clock()}, true
 }
 
-func (s *Server) handlePublishPacket(sess *clientSession, first *PublishPacket) bool {
+// handlePublishPacket handles first, read off the socket at readAt
+// (stagetrace.Clock()).
+func (s *Server) handlePublishPacket(sess *clientSession, first *PublishPacket, readAt int64) bool {
 	if first.QoS != 1 || first.Retain {
 		return s.handlePublish(sess, first)
 	}
@@ -261,7 +273,7 @@ func (s *Server) handlePublishPacket(sess *clientSession, first *PublishPacket) 
 	if !ok {
 		return s.handlePublish(sess, first)
 	}
-	return s.handleBufferedPublishBatch(sess, first, store, queue)
+	return s.handleBufferedPublishBatch(sess, first, readAt, store, queue)
 }
 
 // qos1Acked reports whether an MQTT 3.1.1 QoS 1 publish that ended with err
@@ -276,6 +288,7 @@ func qos1Acked(err error) bool {
 func (s *Server) handleBufferedPublishBatch(
 	sess *clientSession,
 	p *PublishPacket,
+	readAt int64,
 	store *ClusterSessionStore,
 	queue *ClusterQueueStore,
 ) bool {
@@ -285,9 +298,17 @@ func (s *Server) handleBufferedPublishBatch(
 		code     byte
 		through  int
 		staged   bool
+		// trace is sampled and staged: released once its PUBACK is written,
+		// abandoned (deferred) otherwise.
+		trace *stagetrace.Trace
 	}
 	var replies [mqttPublishBatchLimit]pubAck
 	var count, taken int
+	defer func() {
+		for i := range replies[:count] {
+			replies[i].trace.Abandon()
+		}
+	}()
 	var firstOutcome error
 	var haveFirstOutcome bool
 	// The first packet is already decoded before the durable path is known.
@@ -315,14 +336,20 @@ func (s *Server) handleBufferedPublishBatch(
 			}
 			code := ReasonSuccess
 			staged := batch.count
+			if stagetrace.Sample() {
+				batch.trace = stagetrace.NewPublish(readAt)
+			}
+			trace := batch.trace
 			if auth := s.cfg.Authenticator; auth != nil && !auth.AuthorizeMQTT(sess.username, sess.clientID, "publish", p.Topic, 1, false) {
 				if !v5 {
+					trace.Abandon()
 					valid = false
 					break
 				}
 				code = ReasonNotAuthorized
 			} else if _, err := s.publishOriginWithBatch(p.Topic, p.Payload, 1, false, &p.Properties, true, sess.clientID, &batch); err != nil {
 				if !v5 && !qos1Acked(err) {
+					trace.Abandon()
 					valid = false
 					break
 				}
@@ -331,6 +358,12 @@ func (s *Server) handleBufferedPublishBatch(
 				}
 			}
 			replies[count] = pubAck{packetID: p.PacketID, code: code, through: batch.count, staged: batch.count > staged}
+			if batch.trace == nil && replies[count].staged {
+				replies[count].trace = trace // a durable submission took it
+			} else {
+				trace.Abandon()
+			}
+			batch.trace = nil
 			count++
 		}
 		if count == len(replies) || batch.count == 0 || batch.count == len(batch.results) || windowBytes >= mqttPublishBatchBytesLimit {
@@ -371,7 +404,7 @@ func (s *Server) handleBufferedPublishBatch(
 		if s.fenceSuperseded(sess) {
 			return false
 		}
-		p = result.packet.(*PublishPacket)
+		p, readAt = result.packet.(*PublishPacket), result.readAt
 		windowBytes += result.packetBytes
 	}
 
@@ -379,7 +412,16 @@ func (s *Server) handleBufferedPublishBatch(
 	first := 0
 	var scratch [mqttPublishBatchLimit * 6]byte
 	wire := scratch[:0]
-	for _, reply := range replies[:count] {
+	// written releases the traces of replies[:through], whose PUBACKs were
+	// written.
+	written := func(through int) {
+		for i := range replies[:through] {
+			replies[i].trace.Mark(stagetrace.Confirmed)
+			replies[i].trace.Release()
+			replies[i].trace = nil
+		}
+	}
+	for r, reply := range replies[:count] {
 		for _, result := range batch.results[first:reply.through] {
 			var err error
 			if haveFirstOutcome {
@@ -395,6 +437,7 @@ func (s *Server) handleBufferedPublishBatch(
 							return false
 						}
 						wire = wire[:0]
+						written(r)
 					}
 					select {
 					case err = <-result:
@@ -407,8 +450,8 @@ func (s *Server) handleBufferedPublishBatch(
 				// The acknowledgments already earned go out; this publish
 				// and the ones behind it get none, and the client sends
 				// them again on its next connection.
-				if len(wire) != 0 {
-					_ = sess.writePackets(wire)
+				if len(wire) != 0 && sess.writePackets(wire) == nil {
+					written(r)
 				}
 				return false
 			}
@@ -422,5 +465,6 @@ func (s *Server) handleBufferedPublishBatch(
 	if len(wire) != 0 && sess.writePackets(wire) != nil {
 		return false
 	}
+	written(count)
 	return valid
 }

@@ -22,6 +22,8 @@ type path struct {
 	values   [numValues]hist
 	recorded atomic.Uint64
 	broken   atomic.Uint64
+	// over counts releases past the last owner: an owner released twice.
+	over atomic.Uint64
 	// missing and early count, per gap, the recorded traces whose later stage
 	// was not reached or was reached before the earlier one.
 	missing, early []atomic.Uint64
@@ -205,13 +207,16 @@ type Values struct {
 
 // Path is one path's report.
 type Path struct {
-	Path       string   `json:"path"`
-	Traces     uint64   `json:"traces"`
-	Incomplete uint64   `json:"incomplete"`
-	EndToEnd   Dist     `json:"end_to_end_us"`
-	Gaps       []Gap    `json:"gaps_us"`
-	Followers  []Gap    `json:"follower_acks_us,omitempty"`
-	Values     []Values `json:"values,omitempty"`
+	Path       string `json:"path"`
+	Traces     uint64 `json:"traces"`
+	Incomplete uint64 `json:"incomplete"`
+	// OverReleased counts releases after a trace was already recorded: an
+	// owner that released twice. It is zero unless a hook is wrong.
+	OverReleased uint64   `json:"over_released"`
+	EndToEnd     Dist     `json:"end_to_end_us"`
+	Gaps         []Gap    `json:"gaps_us"`
+	Followers    []Gap    `json:"follower_acks_us,omitempty"`
+	Values       []Values `json:"values,omitempty"`
 }
 
 // Report is every path's report.
@@ -226,7 +231,7 @@ const microsecond = 1e3
 func Snapshot() Report {
 	r := Report{SampleEvery: SampleEvery()}
 	for _, p := range paths {
-		out := Path{Path: p.name, Traces: p.recorded.Load(), Incomplete: p.broken.Load(), EndToEnd: p.e2e.dist(microsecond)}
+		out := Path{Path: p.name, Traces: p.recorded.Load(), Incomplete: p.broken.Load(), OverReleased: p.over.Load(), EndToEnd: p.e2e.dist(microsecond)}
 		total := out.EndToEnd.Sum
 		for i := range p.gaps {
 			g := Gap{From: p.chain[i].String(), To: p.chain[i+1].String(), Dist: p.gaps[i].dist(microsecond),
@@ -268,5 +273,6 @@ func Reset() {
 		}
 		p.recorded.Store(0)
 		p.broken.Store(0)
+		p.over.Store(0)
 	}
 }
