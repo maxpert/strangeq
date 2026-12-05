@@ -321,7 +321,7 @@ func (e *ClusterTransactionExecutor) publishBatchChunk(target clusterTarget, chu
 		wait.reachedShard(err)
 		if err != nil {
 			if isBusy(err) {
-				e.broker.capacity.refused(key, probe)
+				e.broker.capacity.refused(key, probe, true)
 				if werr := busy.wait(wait); werr != nil {
 					return werr
 				}
@@ -353,7 +353,7 @@ func (e *ClusterTransactionExecutor) publishBatchChunk(target clusterTarget, chu
 		case outcome == nil:
 			e.broker.capacity.accepted(key)
 		case errors.Is(outcome, clusterqueue.ErrCapacity):
-			e.broker.capacity.refused(key, probe)
+			e.broker.capacity.refused(key, probe, false)
 		case isStaleTargetError(outcome):
 			e.broker.capacity.accepted(key)
 			e.pruneStaleTarget(remaining[0].exchange, target)

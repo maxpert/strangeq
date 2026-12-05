@@ -2,6 +2,7 @@ package server
 
 import (
 	"errors"
+	"math"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -45,7 +46,10 @@ type capacityWaiter struct {
 	// channelAbort ends the wait when the client closes the publishing
 	// channel; the connection stays up.
 	channelAbort <-chan struct{}
-	deadline     time.Time
+	// abortGrace and channelAbortGrace bound the busy retries that run
+	// through abort and channelAbort (see sleepThroughClose).
+	abortGrace, channelAbortGrace *closeGrace
+	deadline                      time.Time
 	// beforeWait runs once, just before the first sleep.
 	beforeWait func()
 	// closed and closing end a publish resolution (see resolveSleep). A waiter
@@ -72,7 +76,21 @@ func newCapacityWaiter(done <-chan struct{}) *capacityWaiter {
 	return w
 }
 
-func (w *capacityWaiter) sleep(d time.Duration) error {
+// sleep waits d. A close request ends the wait, as does the connection going.
+func (w *capacityWaiter) sleep(d time.Duration) error { return w.pause(d, false) }
+
+// sleepThroughClose waits d after a busy refusal, or for a hint a busy
+// refusal left. A busy refusal is made before the log, so resubmitting cannot
+// duplicate a commit, and the publish was read before any close behind it.
+// RabbitMQ stores such a publish: ra takes every command into its log, and
+// overload blocks the reader through credit flow rather than refusing a
+// publish, so a channel routes what it read before channel.close. The wait
+// therefore runs through a close request, until the connection is gone or
+// the close's grace ends: one RPC deadline from the first busy wait that saw
+// the close, shared by every wait on the same connection or channel close.
+func (w *capacityWaiter) sleepThroughClose(d time.Duration) error { return w.pause(d, true) }
+
+func (w *capacityWaiter) pause(d time.Duration, throughClose bool) error {
 	if w.done == nil {
 		remaining := time.Until(w.deadline)
 		if remaining <= 0 {
@@ -88,16 +106,73 @@ func (w *capacityWaiter) sleep(d time.Duration) error {
 	}
 	timer := time.NewTimer(d)
 	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return nil
-	case <-w.done:
-		return errCapacityWaitAborted
-	case <-w.abort:
-		return errCapacityWaitAborted
-	case <-w.channelAbort:
-		return errCapacityWaitAborted
+	abort, channelAbort := w.abort, w.channelAbort
+	var grace *time.Timer
+	var graceEnded <-chan time.Time
+	for {
+		if throughClose && (signalled(abort) || signalled(channelAbort)) {
+			left := w.closeGraceLeft()
+			if left <= 0 {
+				return errCapacityWaitAborted
+			}
+			if signalled(abort) {
+				abort = nil
+			}
+			if signalled(channelAbort) {
+				channelAbort = nil
+			}
+			if grace == nil {
+				grace = time.NewTimer(left)
+				defer grace.Stop()
+				graceEnded = grace.C
+			} else {
+				grace.Reset(left)
+			}
+		}
+		select {
+		case <-timer.C:
+			return nil
+		case <-w.done:
+			return errCapacityWaitAborted
+		case <-abort:
+		case <-channelAbort:
+		case <-graceEnded:
+			return errCapacityWaitAborted
+		}
+		if !throughClose {
+			return errCapacityWaitAborted
+		}
 	}
+}
+
+// closeGraceLeft is how long busy retries may still run through the close
+// requests that are pending. It starts the grace of each.
+func (w *capacityWaiter) closeGraceLeft() time.Duration {
+	now := time.Now()
+	left := time.Duration(math.MaxInt64)
+	if signalled(w.abort) {
+		left = min(left, w.abortGrace.left(now))
+	}
+	if signalled(w.channelAbort) {
+		left = min(left, w.channelAbortGrace.left(now))
+	}
+	return left
+}
+
+// closeGrace is the time busy retries may run through one connection or
+// channel close: one RPC deadline from the first busy wait that saw the close.
+// Each burst, and each single, waits on a waiter of its own, so the grace
+// lives with the close, and close-ok is held by one deadline at most.
+type closeGrace struct{ until atomic.Int64 }
+
+// left starts the grace at now if no wait has yet, and reports what is left.
+// A close without a grace (no runtime) has none.
+func (g *closeGrace) left(now time.Time) time.Duration {
+	if g == nil {
+		return 0
+	}
+	g.until.CompareAndSwap(0, now.Add(clusterRPCDeadline).UnixNano())
+	return time.Unix(0, g.until.Load()).Sub(now)
 }
 
 // busyBackoff paces resubmission after clusterraft.ErrBusy.
@@ -105,11 +180,11 @@ type busyBackoff struct{ delay time.Duration }
 
 func (b *busyBackoff) wait(w *capacityWaiter) error {
 	b.delay = min(max(2*b.delay, busyBackoffMin), busyBackoffMax)
-	return w.sleep(b.delay)
+	return w.sleepThroughClose(b.delay)
 }
 
-// clusterCapacityGate remembers, per shard, when a full-shard refusal last
-// happened. Publishers wait out the hint instead of proposing, so only one
+// clusterCapacityGate remembers, per shard, when a full-shard or busy refusal
+// last happened. Publishers wait out the hint instead of proposing, so only one
 // probe is in flight per backoff step.
 type clusterCapacityGate struct {
 	hinted atomic.Int64
@@ -120,6 +195,10 @@ type clusterCapacityGate struct {
 type capacityShard struct {
 	capacityUntil time.Time
 	step          time.Duration
+	// busy is set while only busy refusals set the hint. A wait on it runs
+	// through a close, as the busy backoff does; a full shard's wait ends on
+	// the close.
+	busy bool
 }
 
 // admit returns when the caller may propose to the shard. Once the hint has
@@ -135,8 +214,15 @@ func (g *clusterCapacityGate) admit(w *capacityWaiter, shard string) (probe bool
 		}
 		now := time.Now()
 		if wait := s.capacityUntil.Sub(now); wait > 0 {
+			busy := s.busy
 			g.mu.Unlock()
-			if err := w.sleep(wait); err != nil {
+			var err error
+			if busy {
+				err = w.sleepThroughClose(wait)
+			} else {
+				err = w.sleep(wait)
+			}
+			if err != nil {
 				return false, err
 			}
 			continue
@@ -148,9 +234,11 @@ func (g *clusterCapacityGate) admit(w *capacityWaiter, shard string) (probe bool
 	return false, nil
 }
 
-// refused records an ErrCapacity reply or a busy refusal. Only the probe lengthens the step, so
-// concurrent first refusals count once. The hint never moves earlier.
-func (g *clusterCapacityGate) refused(shard string, probe bool) {
+// refused records an ErrCapacity reply, or a busy refusal (busy). Only the
+// probe lengthens the step, so concurrent first refusals count once. The hint
+// never moves earlier. A full-shard refusal makes the hint a full shard's
+// until a proposal fits.
+func (g *clusterCapacityGate) refused(shard string, probe, busy bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.shards == nil {
@@ -158,11 +246,14 @@ func (g *clusterCapacityGate) refused(shard string, probe bool) {
 	}
 	s := g.shards[shard]
 	if s == nil {
-		s = &capacityShard{step: capacityBackoffMin}
+		s = &capacityShard{step: capacityBackoffMin, busy: busy}
 		g.shards[shard] = s
 		g.hinted.Add(1)
-	} else if probe {
-		s.step = min(2*s.step, capacityBackoffMax)
+	} else {
+		if probe {
+			s.step = min(2*s.step, capacityBackoffMax)
+		}
+		s.busy = s.busy && busy
 	}
 	if until := time.Now().Add(s.step); until.After(s.capacityUntil) {
 		s.capacityUntil = until
@@ -230,7 +321,7 @@ func (b *ClusterBroker) publishRecordWaiting(w *capacityWaiter, target clusterTa
 		w.reachedShard(err)
 		switch {
 		case err != nil && isBusy(err):
-			b.capacity.refused(key, probe)
+			b.capacity.refused(key, probe, true)
 			if err := busy.wait(w); err != nil {
 				return clusterqueue.QueueResponse{}, err
 			}
@@ -259,7 +350,7 @@ func (b *ClusterBroker) publishRecordWaiting(w *capacityWaiter, target clusterTa
 			}
 			return result, err
 		case errors.Is(result.Err(), clusterqueue.ErrCapacity):
-			b.capacity.refused(key, probe)
+			b.capacity.refused(key, probe, false)
 		default:
 			b.capacity.accepted(key)
 			return result, nil

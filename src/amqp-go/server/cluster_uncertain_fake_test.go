@@ -28,6 +28,8 @@ const (
 	faultBusy
 	// faultRefuse answers with a definite error nobody retries.
 	faultRefuse
+	// faultFull answers as a full shard does, applying nothing.
+	faultFull
 )
 
 // uncertainSubmitter is a ClusterSubmitter over one real queue machine whose
@@ -67,6 +69,8 @@ func (u *uncertainSubmitter) Submit(_ context.Context, _ string, data []byte) ([
 		return nil, clusterraft.ErrBusy
 	case faultRefuse:
 		return nil, clusterraft.ErrTooLarge
+	case faultFull:
+		return capacityFrame(), nil
 	case faultLoseBeforeApply:
 		u.late = append(u.late, append([]byte(nil), data...))
 		return nil, fmt.Errorf("lost before apply: %w", cluster.ErrUncertain)

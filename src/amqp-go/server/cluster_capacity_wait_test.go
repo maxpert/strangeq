@@ -268,9 +268,9 @@ func TestClusterCapacityGateAdmitsOneProbePerStep(t *testing.T) {
 		probe, err := gate.admit(newCapacityWaiter(nil), "shard")
 		require.NoError(t, err)
 		require.False(t, probe, "an unmarked shard admits everyone without a claim")
-		gate.refused("shard", false)
+		gate.refused("shard", false, false)
 		for range 3 {
-			gate.refused("shard", true)
+			gate.refused("shard", true, false)
 		}
 		var admitted, probes atomic.Int64
 		waiting := make(chan struct{})
@@ -296,7 +296,7 @@ func TestClusterCapacityGateAdmitsOneProbePerStep(t *testing.T) {
 		require.Zero(t, gate.hinted.Load())
 		_, err = gate.admit(newCapacityWaiter(nil), "shard")
 		require.NoError(t, err)
-		gate.refused("shard", false)
+		gate.refused("shard", false, false)
 		require.EqualValues(t, 1, gate.hinted.Load())
 		probe, err = gate.admit(newCapacityWaiter(nil), "shard")
 		require.NoError(t, err)
@@ -324,12 +324,12 @@ func TestClusterCapacityConcurrentFirstRefusalsCountOnce(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			gate.refused("shard", probe)
+			gate.refused("shard", probe, false)
 		}()
 	}
 	wg.Wait()
 	require.Equal(t, capacityBackoffMin, gate.shards["shard"].step, "eight simultaneous refusals are one step, not eight doublings")
-	gate.refused("shard", true)
+	gate.refused("shard", true, false)
 	require.Equal(t, 2*capacityBackoffMin, gate.shards["shard"].step)
 }
 

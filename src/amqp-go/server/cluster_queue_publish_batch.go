@@ -136,7 +136,7 @@ func (b *ClusterBroker) publishDirectBatch(queue string, items []clusterQueuePub
 		result, probe, err := b.submitDirectBatchAttempt(wait, key, target, remaining)
 		if err != nil {
 			if isBusy(err) {
-				b.capacity.refused(key, probe)
+				b.capacity.refused(key, probe, true)
 				if waitErr := busy.wait(wait); waitErr != nil {
 					failRemaining(waitErr)
 					break
@@ -207,7 +207,7 @@ func (b *ClusterBroker) applyDirectBatchResult(
 	}
 	capacityRefused := errors.Is(outcome, clusterqueue.ErrCapacity)
 	if capacityRefused {
-		b.capacity.refused(key, probe)
+		b.capacity.refused(key, probe, false)
 	} else {
 		b.capacity.accepted(key)
 	}

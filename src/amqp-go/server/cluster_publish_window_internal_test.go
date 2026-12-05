@@ -191,7 +191,7 @@ func TestPublishWindowIssueIgnoresEmptyAndClosedBursts(t *testing.T) {
 func TestPublishWindowIssueFallsBackToTheSynchronousPath(t *testing.T) {
 	t.Run("capacity hint", func(t *testing.T) {
 		w := newWindowRig(t, nil)
-		w.b.capacity.refused(w.b.capacityKey(w.queue), false)
+		w.b.capacity.refused(w.b.capacityKey(w.queue), false, false)
 		w.add("", w.queue, "a", "b")
 		require.NoError(t, w.burst.issue())
 		w.requireAcked(2)

@@ -47,12 +47,15 @@ type connRuntime struct {
 	// goroutine that answers the close, so it must not wait the close out.
 	closeRequested     chan struct{}
 	closeRequestedOnce sync.Once
-	// channelAborts holds, per channel id, a channel the reader closes when it
-	// sees that channel's channel.close: a burst waiting for shard room on it
-	// stops, so the close queued behind it can be answered. Only the reader
-	// closes or resets an entry, so a close seen before the waiter exists is
-	// still seen by it.
-	channelAborts sync.Map // uint16 → chan struct{}
+	// closeGrace bounds the busy retries that run through the connection's
+	// close request (see capacityWaiter.sleepThroughClose).
+	closeGrace closeGrace
+	// channelAborts holds, per channel id, the channel's close request: a
+	// channel the reader closes when it sees that channel's channel.close, so a
+	// burst waiting for shard room on it stops and the close queued behind it
+	// can be answered. Only the reader closes or resets an entry, so a close
+	// seen before the waiter exists is still seen by it.
+	channelAborts sync.Map // uint16 → *channelClose
 	// closeCauseRecorded is the once-guard for amqp_connections_closed_by_cause:
 	// the first close site to win records the cause; every later site (and a
 	// second cause) is silent.
@@ -162,14 +165,25 @@ func (rt *connRuntime) requestChannelResourceRelease(channel *protocol.Channel) 
 
 func (rt *connRuntime) requestClose() { rt.closeRequestedOnce.Do(func() { close(rt.closeRequested) }) }
 
-func (rt *connRuntime) channelAbort(id uint16) chan struct{} {
-	c, _ := rt.channelAborts.LoadOrStore(id, make(chan struct{}))
-	return c.(chan struct{})
+// channelClose is one channel's close request: requested closes when the
+// reader sees the channel's channel.close, and grace bounds the busy retries
+// that run through it.
+type channelClose struct {
+	requested chan struct{}
+	grace     closeGrace
+}
+
+func (rt *connRuntime) channelAbort(id uint16) *channelClose {
+	if c, ok := rt.channelAborts.Load(id); ok {
+		return c.(*channelClose)
+	}
+	c, _ := rt.channelAborts.LoadOrStore(id, &channelClose{requested: make(chan struct{})})
+	return c.(*channelClose)
 }
 
 // abortChannel ends any wait for room on channel id. Reader goroutine only.
 func (rt *connRuntime) abortChannel(id uint16) {
-	c := rt.channelAbort(id)
+	c := rt.channelAbort(id).requested
 	select {
 	case <-c:
 	default:
@@ -185,7 +199,7 @@ func (rt *connRuntime) resetChannelAbort(id uint16) { rt.channelAborts.Delete(id
 // asked to close, or nil (never ready) for a connection without a runtime.
 func (s *Server) channelAbortSignal(conn *protocol.Connection, id uint16) <-chan struct{} {
 	if rt, ok := s.runtimes.Load(conn); ok {
-		return rt.(*connRuntime).channelAbort(id)
+		return rt.(*connRuntime).channelAbort(id).requested
 	}
 	return nil
 }

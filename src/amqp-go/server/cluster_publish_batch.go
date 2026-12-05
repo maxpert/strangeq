@@ -259,19 +259,26 @@ func (p *clusterPublishBurst) finishRemaining(start int, outcome error) error {
 // cannot wait without waiting on itself; it gets an expired deadline and its
 // publishes are nacked at once.
 func (s *Server) connWaiter(conn *protocol.Connection) *capacityWaiter {
-	closing := s.closeSignal(conn)
+	var closing <-chan struct{}
+	var grace *closeGrace
+	if rt, ok := s.runtimes.Load(conn); ok {
+		closing, grace = rt.(*connRuntime).closeRequested, &rt.(*connRuntime).closeGrace
+	}
 	if conn.HasActiveConsumer() {
 		return &capacityWaiter{deadline: time.Now(), closed: conn.Done, closing: closing, resolveBudget: clusterRPCDeadline}
 	}
 	w := newCapacityWaiter(conn.Done)
-	w.abort = closing
+	w.abort, w.abortGrace = closing, grace
 	w.closed, w.closing = conn.Done, closing
 	return w
 }
 
 func (p *clusterPublishBurst) waiter() *capacityWaiter {
 	w := p.server.connWaiter(p.conn)
-	w.channelAbort = p.server.channelAbortSignal(p.conn, p.channelID)
+	if rt, ok := p.server.runtimes.Load(p.conn); ok {
+		c := rt.(*connRuntime).channelAbort(p.channelID)
+		w.channelAbort, w.channelAbortGrace = c.requested, &c.grace
+	}
 	w.resolve = &p.resolve
 	if w.done != nil {
 		w.beforeWait = p.armReaderGate
@@ -800,7 +807,7 @@ func (p *clusterPublishBurst) targetOutcome(target clusterTarget, key string, pr
 	wait.reachedShard(err)
 	if err != nil {
 		if isBusy(err) {
-			p.broker.capacity.refused(key, probe)
+			p.broker.capacity.refused(key, probe, true)
 			return targetResult{retry: retryBusy}
 		}
 		p.broker.capacity.released(key, probe)
@@ -836,7 +843,7 @@ func (p *clusterPublishBurst) targetOutcome(target clusterTarget, key string, pr
 	res := targetResult{published: int(result.Count), queue: target.Queue, depth: result.Queue}
 	switch {
 	case errors.Is(outcome, clusterqueue.ErrCapacity):
-		p.broker.capacity.refused(key, probe)
+		p.broker.capacity.refused(key, probe, false)
 	case errors.Is(outcome, clusterqueue.ErrPublishOrder):
 		p.broker.capacity.released(key, probe)
 	default:
