@@ -2,7 +2,7 @@ package clusterraft
 
 import (
 	"context"
-	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -48,9 +48,9 @@ func requireQuotaMatchesCharges(t *testing.T, store *journalSegmentStorage) {
 // Its punch worker releases what a pass frees only after it leaves the store
 // lock, and stopping the worker waits for that pass. Its writer reserves a
 // frame before s.end moves, its checkpoint build reserves the file before the
-// writer installs it, and finishCheckpoint releases the old file only after
-// the new one is selected and the unlink is durable, so both sides are read
-// with the writer held at rest.
+// writer installs it, and the housekeeper releases a retired file only after
+// the publication that drops it and its unlink are durable, so both sides are
+// read with the writer held at rest.
 func requireNodeQuotaMatchesCharges(t *testing.T, node *journalGroupNode) {
 	t.Helper()
 	store := node.pinStore()
@@ -61,11 +61,24 @@ func requireNodeQuotaMatchesCharges(t *testing.T, node *journalGroupNode) {
 }
 
 // writerAtRestLocked reports, with w.mu held, that the writer waits with no
-// request, no wake and no checkpoint build outstanding, so no reservation of
-// its own is.
+// request, no wake, no checkpoint build and no retirement outstanding, so no
+// reservation of its own is.
 func writerAtRestLocked(w *journalWriter) bool {
 	out := w.file.(*journalSegmentOutput)
-	return w.parked && !w.maintenanceReady && len(w.queue) == 0 && out.checkpointBuild == nil
+	return w.parked && !w.maintenanceReady && len(w.queue) == 0 && out.checkpointBuild == nil && housekeeperIdle(out)
+}
+
+// housekeeperIdle reports that no retirement the writer handed off is still
+// deleting files: their quota is released. The writer is parked, so its
+// housekeeper field is settled.
+func housekeeperIdle(out *journalSegmentOutput) bool {
+	h := out.housekeeper
+	if h == nil {
+		return true
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.retiring == 0
 }
 
 // holdWriterAtRest runs read with w.mu held and the writer at rest; the writer
@@ -142,13 +155,14 @@ func TestNodeQuotaCheckWaitsOutCheckpointCharges(t *testing.T) {
 			}
 			return syncJournalFile(file)
 		},
-		syncDir: func(dir string) error {
-			if old := holdUnlink.Load(); old != nil {
-				if _, err := os.Lstat(filepath.Join(dir, *old)); errors.Is(err, os.ErrNotExist) && holdUnlink.CompareAndSwap(old, nil) {
-					hold()
-				}
+		removeFile: func(path string) error {
+			// Only the housekeeper unlinks, and it releases the quota after
+			// the unlink and its directory sync, so a hold here is inside
+			// the retirement.
+			if old := holdUnlink.Load(); old != nil && filepath.Base(path) == *old && holdUnlink.CompareAndSwap(old, nil) {
+				hold()
 			}
-			return syncDirectory(dir)
+			return os.Remove(path)
 		},
 	}
 	node, err := openSegmentedGroupNode(t.TempDir(), true, false, 1<<20, 128*mib, nil, hooks)
@@ -207,8 +221,14 @@ func TestNodeQuotaCheckWaitsOutCheckpointCharges(t *testing.T) {
 	requireNodeQuotaMatchesCharges(t, node)
 	require.Equal(t, size, selected().size, "the released build is the selected checkpoint")
 
-	// The replaced checkpoint stays charged until its unlink is durable.
+	// The replaced checkpoint stays charged until its unlink is durable, and
+	// so do the extents the publication that replaced it dropped: one
+	// retirement deletes them all and releases their quota after one
+	// directory sync.
 	old := selected()
+	store.mu.RLock()
+	sealedCharges := maps.Clone(store.extentCharges) // the punch is stopped: a sealed extent's charge stays put
+	store.mu.RUnlock()
 	holdUnlink.Store(&old.name)
 	pending := drive()
 	node.writer.mu.Lock()
@@ -217,7 +237,17 @@ func TestNodeQuotaCheckWaitsOutCheckpointCharges(t *testing.T) {
 	require.False(t, atRest, "a writer finishing a checkpoint is not at rest")
 	used, charged = quotaAndCharges(store)
 	require.NotEqual(t, old.name, selected().name)
-	require.Equal(t, old.size, used-charged, "the replaced checkpoint is the whole difference")
+	retired := old.size
+	store.mu.RLock()
+	for _, extent := range store.retiring {
+		charge, ok := sealedCharges[extent.id]
+		if !ok {
+			charge = extent.sealedBytes // sealed during the drive, charged whole
+		}
+		retired += charge
+	}
+	store.mu.RUnlock()
+	require.Equal(t, retired, used-charged, "the replaced checkpoint and the extents retired with it are the whole difference")
 	release <- struct{}{}
 	require.NoError(t, <-pending)
 	requireNodeQuotaMatchesCharges(t, node)

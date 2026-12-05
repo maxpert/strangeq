@@ -121,27 +121,31 @@ func (w *journalSegmentOutput) installCheckpoint(staged stagedJournalSegmentChec
 	if err := manifest.validate(); err != nil {
 		return err
 	}
+	// One publication selects the checkpoint and drops what it lets go: the
+	// sealed extents it covers that nothing else holds, and the superseded
+	// checkpoint. The housekeeper deletes them once it is durable.
+	var retired journalRetirement
+	if old := staged.previous; old.name != "" && (s.processRoots == nil || !s.processRoots.pinsName(old.name)) {
+		retired.checkpoint, retired.bytes = old.name, old.size
+	}
+	s.mu.Lock()
+	var err error
+	retired.extents, retired.release, err = s.reserveReclaimLocked(&manifest, staged.owners)
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
 	if err := manifest.publish(s.dir, s.hooks); err != nil {
 		// A failed directory sync can leave the new index authoritative.
-		// Preserve both indexes and require the writer to stop.
+		// Preserve both indexes and every extent, and require the writer to stop.
+		if retired.release != nil {
+			retired.release()
+		}
 		w.failed = err
 		s.failStorage(err)
 		return err
 	}
-	s.mu.Lock()
-	// The punch examined the extents the old checkpoint owned while its
-	// entries held them, and dropped their dirty marks. The ranges the new
-	// one no longer owns are dead bytes no release will mark.
-	for _, extent := range manifest.extents {
-		if len(s.checkpointOwners[extent.id]) != 0 {
-			s.markExtentDirtyLocked(extent.base)
-		}
-	}
-	s.checkpointOwners = staged.owners
-	s.manifest = manifest
-	s.mu.Unlock()
-	s.wakePunch() // extents the checkpoint newly covers keep the marks their releases set
-	return nil
+	return w.adoptPublished(&manifest, staged.owners, retired)
 }
 
 func (s *journalSegmentStorage) loadCheckpoint(manifest journalSegmentManifest) (map[uint64]*journalGroupState, int, error) {

@@ -848,6 +848,21 @@ func (m *Machine) queueNames() []string {
 	return names
 }
 
+// ListQueuesReply is the encoded reply of ListQueues, read from the machine
+// without applying a command. The caller serializes it with apply.
+func (m *Machine) ListQueuesReply() ([]byte, error) {
+	return encodeQueueReply(m.list())
+}
+
+// AppendQueueNames appends the machine's queue names in no particular order.
+// The caller serializes it with apply.
+func (m *Machine) AppendQueueNames(names []string) []string {
+	for name := range m.state.Queues {
+		names = append(names, name)
+	}
+	return names
+}
+
 func (m *Machine) list() QueueResponse {
 	names := m.queueNames()
 	out := make([]QueueInfo, 0, len(names))

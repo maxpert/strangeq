@@ -429,13 +429,13 @@ func TestReclaimSkipsExtentBeingPunched(t *testing.T) {
 	store.mu.Lock()
 	store.punching = []journalReadRange{{start: 10, end: 20}}
 	store.mu.Unlock()
-	require.NoError(t, output.reclaimSealedFiles())
+	require.NoError(t, reclaimSealedFilesNow(output))
 	require.FileExists(t, old, "an extent with a range being punched is not unlinked")
 
 	store.mu.Lock()
 	store.punching = nil
 	store.mu.Unlock()
-	require.NoError(t, output.reclaimSealedFiles())
+	require.NoError(t, reclaimSealedFilesNow(output))
 	require.NoFileExists(t, old)
 }
 

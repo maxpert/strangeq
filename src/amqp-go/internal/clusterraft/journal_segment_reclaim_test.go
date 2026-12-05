@@ -34,7 +34,7 @@ func TestJournalSegmentReclaimsOnlyAfterManifestIsDurable(t *testing.T) {
 			before := reader.store.quota.used
 
 			armed = true
-			err = output.reclaimSealedFiles()
+			err = reclaimSealedFilesNow(output)
 			armed = false
 			if failPublication {
 				require.ErrorIs(t, err, failure)

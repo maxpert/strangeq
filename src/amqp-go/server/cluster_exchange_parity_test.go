@@ -17,6 +17,17 @@ type shardReadableCluster struct {
 	localClusterMachine
 }
 
+// QueryEachShard reads the one shard as its leader would after a quorum fence.
+func (s *shardReadableCluster) QueryEachShard(_ context.Context, command []byte) ([][]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	reply, err := s.machine.Query(command)
+	if err != nil {
+		return nil, err
+	}
+	return [][]byte{reply}, nil
+}
+
 func (s *shardReadableCluster) SubmitEachShard(ctx context.Context, cmd []byte) ([][]byte, error) {
 	raw, err := s.Submit(ctx, "", cmd)
 	if err != nil {

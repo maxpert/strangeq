@@ -175,10 +175,27 @@ func unmarshalExchange(target msgp.Unmarshaler, data []byte) error {
 	return err
 }
 
-// Query accepts exchange descriptions. The caller establishes a quorum fence.
+// AppendQueueNames appends the shard's queue names in no particular order. The
+// caller serializes it with apply, as Group.ObserveMachine does.
+func (m *ClusterMachine) AppendQueueNames(names []string) []string {
+	return m.queues.AppendQueueNames(names)
+}
+
+// Query accepts exchange descriptions and the queue list. The caller
+// establishes a quorum fence.
 func (m *ClusterMachine) Query(data []byte) ([]byte, error) {
-	if len(data) == 0 || data[0] != exchangePrefix {
-		return nil, errors.New("invalid cluster exchange query")
+	if len(data) == 0 {
+		return nil, errors.New("invalid cluster query")
+	}
+	if data[0] != exchangePrefix {
+		command, err := clusterqueue.DecodeCommand(data)
+		if err != nil {
+			return nil, err
+		}
+		if command.Kind != clusterqueue.ListQueues {
+			return nil, errors.New("unsupported cluster queue query")
+		}
+		return m.queues.ListQueuesReply()
 	}
 	if len(data) > maxExchangeCommand {
 		return nil, errors.New("cluster exchange query exceeds its size limit")

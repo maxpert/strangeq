@@ -13,6 +13,17 @@ import (
 
 type enumerableClusterMachine struct{ localClusterMachine }
 
+// QueryEachShard reads the one shard as its leader would after a quorum fence.
+func (m *enumerableClusterMachine) QueryEachShard(_ context.Context, command []byte) ([][]byte, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	reply, err := m.machine.Query(command)
+	if err != nil {
+		return nil, err
+	}
+	return [][]byte{reply}, nil
+}
+
 func (m *enumerableClusterMachine) SubmitEachShard(ctx context.Context, command []byte) ([][]byte, error) {
 	reply, err := m.Submit(ctx, "", command)
 	if err != nil {

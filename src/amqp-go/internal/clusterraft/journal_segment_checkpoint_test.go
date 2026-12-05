@@ -67,12 +67,36 @@ func journalCheckpointFixtureSnapshot(name string, index, term uint64, data []by
 	}
 }
 
+// installJournalSegmentCheckpointFixture selects a checkpoint and retires no
+// extent, as an install does while the snapshot pins are still loading, so a
+// test can retire the covered extents itself through reclaimSealedFilesNow.
 func installJournalSegmentCheckpointFixture(output *journalSegmentOutput, reader *journalSegmentReader, sequence uint64, end int64) (string, error) {
 	staged, err := reader.stageCheckpoint(sequence, end)
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(staged.store.dir, staged.ref.name), output.installCheckpoint(staged)
+	s := output.store
+	s.mu.Lock()
+	loaded := s.pinsLoaded
+	s.pinsLoaded = false
+	s.mu.Unlock()
+	err = output.installCheckpoint(staged)
+	s.mu.Lock()
+	s.pinsLoaded = loaded
+	s.mu.Unlock()
+	if err == nil {
+		err = output.awaitRetired()
+	}
+	return filepath.Join(staged.store.dir, staged.ref.name), err
+}
+
+// reclaimSealedFilesNow reclaims and waits until the housekeeper deleted what
+// the published manifest dropped.
+func reclaimSealedFilesNow(w *journalSegmentOutput) error {
+	if err := w.reclaimSealedFiles(); err != nil {
+		return err
+	}
+	return w.awaitRetired()
 }
 
 func openJournalSegmentCheckpointFixture(dir string, extentBytes int64,

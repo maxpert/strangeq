@@ -179,7 +179,7 @@ func TestJournalSegmentCachedDescriptorObeysRetainedSourceAndRetirement(t *testi
 	_, err = installJournalSegmentCheckpointFixture(output, reader, 1, extentBytes)
 	require.NoError(t, err)
 	before := reader.store.quota.used
-	require.NoError(t, output.reclaimSealedFiles())
+	require.NoError(t, reclaimSealedFilesNow(output))
 	require.FileExists(t, cached.Name(), "retained source protects its selected extent")
 	_, err = reader.ReadAt(data, 0)
 	require.NoError(t, err)
@@ -187,7 +187,7 @@ func TestJournalSegmentCachedDescriptorObeysRetainedSourceAndRetirement(t *testi
 	_, err = cached.Stat()
 	require.NoError(t, err, "held span reads must share the reusable extent handle")
 	lease.release()
-	require.NoError(t, output.reclaimSealedFiles())
+	require.NoError(t, reclaimSealedFilesNow(output))
 	require.NoFileExists(t, cached.Name(), "idle cached descriptor cannot retain a retired extent")
 	_, err = cached.Stat()
 	require.ErrorIs(t, err, os.ErrClosed, "retirement must close cached handle before releasing disk bytes")

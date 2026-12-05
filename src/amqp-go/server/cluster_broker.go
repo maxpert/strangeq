@@ -45,6 +45,17 @@ type clusterShardReader interface {
 	SubmitEachShard(context.Context, []byte) ([][]byte, error)
 }
 
+// clusterEachShardQuerier reads every shard behind its leader's quorum fence,
+// appending nothing to any log.
+type clusterEachShardQuerier interface {
+	QueryEachShard(context.Context, []byte) ([][]byte, error)
+}
+
+// clusterLocalQueues lists queues from the node's own replicas.
+type clusterLocalQueues interface {
+	LocalQueueNames(context.Context) ([]string, error)
+}
+
 // ClusterBroker adapts AMQP to the replicated work-queue state machine.
 type ClusterBroker struct {
 	cluster             ClusterSubmitter
@@ -994,7 +1005,7 @@ func (b *ClusterBroker) submitDeclare(name, owner string, incarnation clusterque
 }
 
 func (b *ClusterBroker) clusterQueueCount() (int, error) {
-	query, ok := b.cluster.(clusterShardReader)
+	query, ok := b.cluster.(clusterEachShardQuerier)
 	if !ok {
 		return 0, errors.New("cluster queue limit requires shard enumeration")
 	}
@@ -1004,7 +1015,7 @@ func (b *ClusterBroker) clusterQueueCount() (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	replies, err := query.SubmitEachShard(ctx, command)
+	replies, err := query.QueryEachShard(ctx, command)
 	if err != nil {
 		return 0, err
 	}
@@ -1261,16 +1272,18 @@ func (b *ClusterBroker) PublishMessageAsyncConfirm(exchange, key string, message
 	return false, nil, err
 }
 
+// GetQueues lists the queues behind each shard leader's quorum fence. It is a
+// read: it appends nothing to any shard's log.
 func (b *ClusterBroker) GetQueues() map[string]*protocol.Queue {
 	result := make(map[string]*protocol.Queue)
-	query, ok := b.cluster.(clusterShardReader)
+	query, ok := b.cluster.(clusterEachShardQuerier)
 	if !ok {
 		return result
 	}
 	ctx, cancel := clusterContext()
 	defer cancel()
 	command, _ := clusterqueue.EncodeCommand(clusterqueue.QueueCommand{Kind: clusterqueue.ListQueues})
-	replies, err := query.SubmitEachShard(ctx, command)
+	replies, err := query.QueryEachShard(ctx, command)
 	if err != nil {
 		return result
 	}
@@ -1287,6 +1300,24 @@ func (b *ClusterBroker) GetQueues() map[string]*protocol.Queue {
 		}
 	}
 	return result
+}
+
+// LocalQueueNames lists the queue names this node's replicas hold, for the
+// statistics poll. RabbitMQ samples queue metrics node-locally too
+// (queue_coarse_metrics); this costs no Raft round and no journal write. It
+// reports nil when the cluster cannot list locally or the read fails.
+func (b *ClusterBroker) LocalQueueNames() []string {
+	local, ok := b.cluster.(clusterLocalQueues)
+	if !ok {
+		return nil
+	}
+	ctx, cancel := clusterContext()
+	defer cancel()
+	names, err := local.LocalQueueNames(ctx)
+	if err != nil {
+		return nil
+	}
+	return names
 }
 
 // QueueReadyCount reports a queue's READY depth (messages available for

@@ -660,7 +660,7 @@ func TestProcessRootKeepsRetiredBlobBodiesUntilTheNextRoot(t *testing.T) {
 	p.apply(g, op)
 	p.snapshot(g)
 	p.fullPunch()
-	require.NoError(t, p.output.reclaimSealedFiles())
+	require.NoError(t, reclaimSealedFilesNow(p.output))
 	require.Equal(t, root, p.readRoot(), "no new root: recovery still selects the root that names B_old")
 	p.requireHostReset(copyPrototypeImage(t, p.dir), true)
 }

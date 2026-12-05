@@ -58,6 +58,13 @@ type queueMessageCounter interface {
 	QueueMessageCounts(name string) broker.QueueMessageCounts
 }
 
+// localQueueLister is the optional seam that lists queue names from the
+// node's own replicas (server.ClusterBroker), as RabbitMQ samples queue
+// metrics node-locally, instead of a consensus round on every shard.
+type localQueueLister interface {
+	LocalQueueNames() []string
+}
+
 // brokerQueueStats adapts the live broker to metrics.QueueStatsProvider.
 type brokerQueueStats struct {
 	b queueLister
@@ -83,8 +90,9 @@ func queueStatsFrom(l queueLister) []metrics.QueueStat {
 	readyCounter, hasReady := l.(queueReadyCounter)
 	hwCounter, hasHW := l.(queueHighWaterCounter)
 	msgCounter, hasMsg := l.(queueMessageCounter)
-	stats := make([]metrics.QueueStat, 0, len(l.GetQueues()))
-	for name := range l.GetQueues() {
+	names := queueNames(l)
+	stats := make([]metrics.QueueStat, 0, len(names))
+	for _, name := range names {
 		stat := metrics.QueueStat{
 			Name:      name,
 			VHost:     "/",
@@ -115,6 +123,19 @@ func queueStatsFrom(l queueLister) []metrics.QueueStat {
 	}
 	sort.Slice(stats, func(i, j int) bool { return stats[i].Name < stats[j].Name })
 	return stats
+}
+
+// queueNames lists the queues once per poll.
+func queueNames(l queueLister) []string {
+	if local, ok := l.(localQueueLister); ok {
+		return local.LocalQueueNames()
+	}
+	queues := l.GetQueues()
+	names := make([]string, 0, len(queues))
+	for name := range queues {
+		names = append(names, name)
+	}
+	return names
 }
 
 // emitSecurityWarnings writes each finding to stderr inside a banner and logs

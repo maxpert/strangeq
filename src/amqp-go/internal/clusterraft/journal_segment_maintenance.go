@@ -2,8 +2,6 @@ package clusterraft
 
 import (
 	"fmt"
-	"os"
-	"path/filepath"
 	"time"
 )
 
@@ -37,8 +35,19 @@ func (w *journalSegmentOutput) reserveFrame(size int64) error {
 // The writer alone selects checkpoints and retires files. Index construction
 // writes a metadata image captured at the last rotation. The worker needs
 // only the immutable references built by successful appends.
+// Waiting maintenance also waits for the deletions it and earlier passes
+// handed off, so the quota they free is back when it returns.
 func (w *journalSegmentOutput) maintain(wait bool) error {
-	return w.maintainSealed(wait, false)
+	if !wait {
+		return w.maintainSealed(false, false)
+	}
+	if err := w.awaitRetired(); err != nil {
+		return err
+	}
+	if err := w.maintainSealed(true, false); err != nil {
+		return err
+	}
+	return w.awaitRetired()
 }
 
 // Process completion can leave the active suffix dirty indefinitely. Its
@@ -46,6 +55,9 @@ func (w *journalSegmentOutput) maintain(wait bool) error {
 // changing either dirty flag. Other profiles retain their existing schedule.
 func (w *journalSegmentOutput) maintainSealed(wait, process bool) error {
 	s := w.store
+	if err := w.housekeepingFailure(); err != nil {
+		return err
+	}
 	if w.index == nil || (w.dirty && !process) {
 		return nil
 	}
@@ -120,6 +132,12 @@ func (w *journalSegmentOutput) maintainSealed(wait, process bool) error {
 		}
 	}()
 	if wait {
+		// The install selects the extents its checkpoint frees only with no
+		// deletion in flight. This pass may have handed one off already.
+		// On a deletion failure the build stays pending, for Close to drain.
+		if err := w.awaitRetired(); err != nil {
+			return err
+		}
 		return w.finishCheckpoint(<-ready)
 	}
 	return nil
@@ -133,20 +151,7 @@ func (w *journalSegmentOutput) finishCheckpoint(result journalSegmentCheckpointR
 	if _, err := w.sealedCheckpointCutoff(result.staged.ref.sequence, result.staged.ref.end); err != nil {
 		return err
 	}
-	if err := w.installCheckpoint(result.staged); err != nil {
-		return err
-	}
-	s := w.store
-	if old := result.staged.previous; old.name != "" && (s.processRoots == nil || !s.processRoots.pinsName(old.name)) {
-		if err := os.Remove(filepath.Join(s.dir, old.name)); err != nil {
-			return err
-		}
-		if err := s.hooks.syncDir(s.dir); err != nil {
-			return err
-		}
-		s.quota.release(old.size)
-	}
-	return w.reclaimSealedFiles()
+	return w.installCheckpoint(result.staged)
 }
 
 // A readable process frame is never checkpoint authority. Both a captured

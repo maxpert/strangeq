@@ -22,30 +22,49 @@ func (s *journalSegmentStorage) pinRead() (journalSegmentManifest, int64, bool) 
 // stageCheckpoint can run concurrently with normal writes. The captured
 // manifest is immutable and the prefix ending at the cutoff is sealed.
 func (r *journalSegmentReader) stageCheckpoint(sequence uint64, end int64) (stagedJournalSegmentCheckpoint, error) {
+	var staged stagedJournalSegmentCheckpoint
+	err := r.replayCheckpoint(sequence, end, func(manifest journalSegmentManifest, covered []journalSegmentExtent, groups map[uint64]*journalGroupState) error {
+		ref, err := r.store.writeCheckpoint(sequence, end, groups, covered)
+		if err != nil {
+			return err
+		}
+		staged = stagedJournalSegmentCheckpoint{
+			store: r.store, previous: manifest.checkpoint, ref: ref, owners: journalCheckpointOwners(covered, groups),
+		}
+		return nil
+	})
+	return staged, err
+}
+
+// replayCheckpoint replays the groups a checkpoint at (sequence, end) holds
+// and hands them to use while the covered prefix stays pinned.
+func (r *journalSegmentReader) replayCheckpoint(sequence uint64, end int64,
+	use func(manifest journalSegmentManifest, covered []journalSegmentExtent, groups map[uint64]*journalGroupState) error,
+) error {
 	s := r.store
 	manifest, _, ok := s.pinRead()
 	if !ok {
-		return stagedJournalSegmentCheckpoint{}, errJournalClosed
+		return errJournalClosed
 	}
 	defer s.reads.Done()
 	cutoff, err := manifest.cutoff(sequence, end)
 	if err != nil {
-		return stagedJournalSegmentCheckpoint{}, err
+		return err
 	}
 	previous := manifest.checkpoint
 	if sequence <= previous.sequence || end <= previous.end {
-		return stagedJournalSegmentCheckpoint{}, fmt.Errorf("%w: journal checkpoint must advance", errJournalCorrupt)
+		return fmt.Errorf("%w: journal checkpoint must advance", errJournalCorrupt)
 	}
 	// loadCheckpoint stats all covered filenames before replay opens the
 	// remaining prefix. Keep their full lifetime visible to cutoff admission.
 	releaseRange, err := s.pinReadRange(manifest.extents[0].base, end)
 	if err != nil {
-		return stagedJournalSegmentCheckpoint{}, err
+		return err
 	}
 	defer releaseRange()
 	groups, start, err := s.loadCheckpoint(manifest)
 	if err != nil {
-		return stagedJournalSegmentCheckpoint{}, err
+		return err
 	}
 	shadow := &journalGroupNode{groups: groups}
 	retainedBytes := int64(journalCheckpointHeader + journalCheckpointTrailer)
@@ -53,7 +72,7 @@ func (r *journalSegmentReader) stageCheckpoint(sequence uint64, end int64) (stag
 		retainedBytes += journalCheckpointGroupBytes(group)
 	}
 	if retainedBytes > maxJournalCheckpointBytes {
-		return stagedJournalSegmentCheckpoint{}, fmt.Errorf("%w: journal checkpoint retained state limit", errJournalTooLarge)
+		return fmt.Errorf("%w: journal checkpoint retained state limit", errJournalTooLarge)
 	}
 	for i := start; i < cutoff; i++ {
 		file, state, err := s.replayExtent(manifest.extents[i], false, manifest.extentBytes, func(records []journalRecord) error {
@@ -65,22 +84,16 @@ func (r *journalSegmentReader) stageCheckpoint(sequence uint64, end int64) (stag
 			return nil
 		})
 		if err != nil {
-			return stagedJournalSegmentCheckpoint{}, err
+			return err
 		}
 		if err := file.Close(); err != nil {
-			return stagedJournalSegmentCheckpoint{}, err
+			return err
 		}
 		if state.nextSequence != manifest.extents[i+1].firstSequence {
-			return stagedJournalSegmentCheckpoint{}, fmt.Errorf("%w: sequence gap through journal checkpoint cutoff", errJournalCorrupt)
+			return fmt.Errorf("%w: sequence gap through journal checkpoint cutoff", errJournalCorrupt)
 		}
 	}
-	ref, err := s.writeCheckpoint(sequence, end, shadow.groups, manifest.extents[:cutoff])
-	if err != nil {
-		return stagedJournalSegmentCheckpoint{}, err
-	}
-	return stagedJournalSegmentCheckpoint{
-		store: s, previous: previous, ref: ref, owners: journalCheckpointOwners(manifest.extents[:cutoff], shadow.groups),
-	}, nil
+	return use(manifest, manifest.extents[:cutoff], shadow.groups)
 }
 
 // Bound both the incoming metadata and its retained replacement before the

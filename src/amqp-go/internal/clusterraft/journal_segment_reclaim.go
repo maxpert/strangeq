@@ -2,81 +2,99 @@ package clusterraft
 
 import (
 	"fmt"
-	"os"
 	"slices"
 	"sort"
 )
 
 // Only the writer calls reclaimSealedFiles, between durable append batches.
 // The selected checkpoint and current suffix must be sufficient for replay.
+// The writer publishes the manifest without the retired extents; the
+// housekeeper deletes them afterwards and only then releases their quota.
 func (w *journalSegmentOutput) reclaimSealedFiles() error {
 	s := w.store
-	reader := &journalSegmentReader{store: s}
-	manifest, removed, release, err := reader.reserveReclaim()
+	s.mu.Lock()
+	manifest := s.manifest
+	removed, release, err := s.reserveReclaimLocked(&manifest, s.checkpointOwners)
+	s.mu.Unlock()
 	if err != nil || len(removed) == 0 {
 		return err
 	}
-	defer release()
-
 	if err := manifest.publish(s.dir, s.hooks); err != nil {
 		// Even if rename succeeded, the directory fence may have failed.
 		// Both possible recovery authorities must retain their files.
+		release()
 		w.failed = err
 		s.failStorage(err)
 		return err
 	}
-	var reclaimed int64
+	return w.adoptPublished(&manifest, nil, journalRetirement{extents: removed, release: release})
+}
+
+// adoptPublished makes a durable manifest the writer's view and hands the
+// files it dropped to the housekeeper. owners, when not nil, are the owners of
+// the checkpoint the manifest newly selects. A journal with process recovery
+// roots waits for the deletion here: its certification releases a drained
+// blob's extents and their quota in the same pass.
+func (w *journalSegmentOutput) adoptPublished(
+	manifest *journalSegmentManifest, owners journalCheckpointOwnerSpans, retired journalRetirement,
+) error {
+	s := w.store
 	s.mu.Lock()
-	s.manifest = manifest
-	for _, extent := range removed {
+	s.manifest = *manifest
+	if owners != nil {
+		// The punch examined the extents the old checkpoint owned while its
+		// entries held them, and dropped their dirty marks. The ranges the new
+		// one no longer owns are dead bytes no release will mark.
+		for _, extent := range manifest.extents {
+			if len(s.checkpointOwners[extent.id]) != 0 {
+				s.markExtentDirtyLocked(extent.base)
+			}
+		}
+		s.checkpointOwners = owners
+	}
+	for _, extent := range retired.extents {
 		delete(s.punched, extent.id)
 		delete(s.dirtyExtents, extent.base)
-		reclaimed += s.takeExtentChargeLocked(extent.id)
+		retired.bytes += s.takeExtentChargeLocked(extent.id)
 	}
 	s.mu.Unlock()
 	s.quota.setExtentCount(s, len(manifest.extents))
-	for _, extent := range removed {
-		if err := s.closeReadFile(extent.id); err != nil {
-			return fmt.Errorf("close retired journal extent %d: %w", extent.id, err)
-		}
-		if err := os.Remove(s.path(extent.id)); err != nil {
-			return fmt.Errorf("remove retired journal extent %d: %w", extent.id, err)
-		}
+	if owners != nil {
+		s.wakePunch() // extents the checkpoint newly covers keep the marks their releases set
 	}
-	if err := s.hooks.syncDir(s.dir); err != nil {
-		return fmt.Errorf("sync retired journal extents: %w", err)
+	if len(retired.extents) == 0 && retired.checkpoint == "" {
+		return nil
 	}
-	s.quota.release(reclaimed)
+	w.housekeeping().submit(retired)
+	if s.processRoots != nil {
+		return w.awaitRetired()
+	}
 	return nil
 }
 
-// reserveReclaim selects sealed files with no replay root, live message, or
-// issued read. The owner lock makes selection and read admission atomic.
-func (r *journalSegmentReader) reserveReclaim() (
-	journalSegmentManifest, []journalSegmentExtent, func(), error,
+// reserveReclaimLocked selects the sealed files of manifest that hold no
+// replay root of its checkpoint (owners), live message or issued read, drops
+// them from manifest and returns them. The caller holds s.mu, which makes selection
+// and read admission atomic. A retirement still being deleted holds its read
+// exclusion; the next pass selects again once it is done.
+func (s *journalSegmentStorage) reserveReclaimLocked(manifest *journalSegmentManifest, owners journalCheckpointOwnerSpans) (
+	[]journalSegmentExtent, func(), error,
 ) {
-	s := r.store
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed || s.writerClosed {
-		return journalSegmentManifest{}, nil, nil, errJournalClosed
+		return nil, nil, errJournalClosed
 	}
 	if s.recoveryErr != nil {
-		return journalSegmentManifest{}, nil, nil, s.recoveryErr
+		return nil, nil, s.recoveryErr
 	}
-	if len(s.retiring) != 0 {
-		return journalSegmentManifest{}, nil, nil, errJournalBusy
+	if len(s.retiring) != 0 || !s.pinsLoaded {
+		return nil, nil, nil
 	}
-	if !s.pinsLoaded {
-		return journalSegmentManifest{}, nil, nil, nil
-	}
-	manifest := s.manifest
 	covered, err := manifest.cutoff(manifest.checkpoint.sequence, manifest.checkpoint.end)
 	if err != nil {
-		return journalSegmentManifest{}, nil, nil, err
+		return nil, nil, err
 	}
 	candidates := manifest.extents[:covered]
-	protected := s.protectedExtentsLocked(candidates, s.checkpointOwners, true)
+	protected := s.protectedExtentsLocked(candidates, owners, true)
 	kept := make([]journalSegmentExtent, 0, len(manifest.extents))
 	var removed []journalSegmentExtent
 	for i, extent := range candidates {
@@ -87,12 +105,12 @@ func (r *journalSegmentReader) reserveReclaim() (
 		}
 	}
 	if len(removed) == 0 {
-		return manifest, nil, nil, nil
+		return nil, nil, nil
 	}
 	manifest.extents = append(kept, manifest.extents[covered:]...)
 	s.retiring = removed
 	s.reads.Add(1)
-	return manifest, removed, func() {
+	return removed, func() {
 		s.mu.Lock()
 		s.retiring = nil
 		s.mu.Unlock()

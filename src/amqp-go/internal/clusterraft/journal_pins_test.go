@@ -39,13 +39,13 @@ func TestReclaimRefusedBeforePinsLoaded(t *testing.T) {
 	require.FileExists(t, old)
 	require.False(t, store.pinsLoaded)
 
-	require.NoError(t, output.reclaimSealedFiles())
+	require.NoError(t, reclaimSealedFilesNow(output))
 	require.FileExists(t, old, "no extent may be removed before pins are loaded")
 
 	store.mu.Lock()
 	store.pinsLoaded = true
 	store.mu.Unlock()
-	require.NoError(t, output.reclaimSealedFiles())
+	require.NoError(t, reclaimSealedFilesNow(output))
 	require.NoFileExists(t, old)
 }
 
@@ -57,12 +57,12 @@ func TestReclaimSkipsPinnedExtents(t *testing.T) {
 	require.NoError(t, store.registerPins(owner, journalPinSet{spans: []journalRetirementRange{{start: 10, end: 20}}}))
 	require.Contains(t, store.retentionSummary(), "1 by snapshot pins")
 
-	require.NoError(t, output.reclaimSealedFiles())
+	require.NoError(t, reclaimSealedFilesNow(output))
 	require.FileExists(t, old, "a pinned span holds its extent")
 
 	store.releasePins(owner)
 	require.NotContains(t, store.retentionSummary(), "1 by snapshot pins")
-	require.NoError(t, output.reclaimSealedFiles())
+	require.NoError(t, reclaimSealedFilesNow(output))
 	require.NoFileExists(t, old)
 	require.Equal(t, extentBytes, manifestExtents(store)[0].base)
 }

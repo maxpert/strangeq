@@ -93,6 +93,66 @@ func (n *Node) SubmitEachShard(ctx context.Context, data []byte) ([][]byte, erro
 	})
 }
 
+// QueryEachShard is the read-only twin of SubmitEachShard: each shard's leader
+// answers after a quorum fence, and nothing is appended to any log.
+func (n *Node) QueryEachShard(ctx context.Context, data []byte) ([][]byte, error) {
+	if err := n.Ready(); err != nil {
+		return nil, err
+	}
+	return submitEachShard(ctx, n.cfg.Shards, func(ctx context.Context, id uint64) ([]byte, error) {
+		return n.retryRoute(ctx, id, data, n.tryQuery)
+	})
+}
+
+// LocalQueueNames lists the queues from this node's replicas, as RabbitMQ
+// lists from its node-local metadata projection: no Raft round and no journal
+// write. A replica may trail its leader by its apply lag. A shard this node
+// does not host is read from its leader behind a quorum fence.
+func (n *Node) LocalQueueNames(ctx context.Context) ([]string, error) {
+	if err := n.Ready(); err != nil {
+		return nil, err
+	}
+	var names []string
+	var list []byte
+	for id := uint64(1); id <= n.cfg.Shards; id++ {
+		local := false
+		if g := n.group(id); g != nil {
+			err := g.ObserveMachine(func(m clusterraft.Machine) {
+				if lister, ok := m.(interface{ AppendQueueNames([]string) []string }); ok {
+					names, local = lister.AppendQueueNames(names), true
+				}
+			})
+			if err != nil {
+				local = false
+			}
+		}
+		if local {
+			continue
+		}
+		if list == nil {
+			var err error
+			if list, err = clusterqueue.EncodeCommand(clusterqueue.QueueCommand{Kind: clusterqueue.ListQueues}); err != nil {
+				return nil, err
+			}
+		}
+		data, err := n.retryRoute(ctx, id, list, n.tryQuery)
+		if err != nil {
+			return nil, err
+		}
+		reply, err := clusterqueue.DecodeResponse(data)
+		if err != nil {
+			return nil, err
+		}
+		if err := reply.Err(); err != nil {
+			return nil, err
+		}
+		for _, info := range reply.Queues {
+			names = append(names, info.Name)
+		}
+	}
+	return names, nil
+}
+
 func submitEachShard(ctx context.Context, shards uint64, submit func(context.Context, uint64) ([]byte, error)) ([][]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err

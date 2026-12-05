@@ -32,6 +32,8 @@ type journalSegmentHooks struct {
 	syncDir                   func(string) error
 	writeAt                   func(*os.File, []byte, int64) (int, error)
 	publishManifest           func(install func() error) error
+	removeFile                func(string) error // unlinks a file a durable manifest no longer names
+	retirementWait            func()             // sees the writer start waiting for handed-off deletions
 	restoreCheckpoint         func(uint64, int64, map[uint64]*journalGroupState) error
 	recoveredSeal             func(uint64, int64)
 	validateBeforeRecovery    func() error
@@ -114,6 +116,8 @@ type journalSegmentOutput struct {
 	nextSequence    uint64
 	dirty           bool
 	failed          error
+	housekeeper     *journalSegmentHousekeeper // Nil until first used; joined by Close.
+	stagePending    bool                       // A next extent is staged or being staged.
 
 	// Writer-owned pressure state. The counters are test-visible.
 	lastPressurePass, lastSealCheck time.Time
@@ -149,6 +153,9 @@ func openJournalSegmentsWithQuota(dir string, create bool, extentBytes, retained
 	}
 	if hooks.publishManifest == nil {
 		hooks.publishManifest = func(install func() error) error { return install() }
+	}
+	if hooks.removeFile == nil {
+		hooks.removeFile = os.Remove
 	}
 	if hooks.punchFile == nil {
 		hooks.punchFile = punchJournalFile
@@ -450,7 +457,7 @@ func (w *journalSegmentOutput) rotate(offset int64) error {
 	manifest.extents = slices.Clone(manifest.extents)
 	last := &manifest.extents[len(manifest.extents)-1]
 	last.sealedBytes = offset - last.base
-	file, id, err := s.stageExtent(last.id)
+	file, id, err := w.takeStagedExtent()
 	if err != nil {
 		return err
 	}
@@ -480,6 +487,7 @@ func (w *journalSegmentOutput) rotate(offset int64) error {
 			sequence: w.nextSequence - 1, end: offset, groups: cloneJournalGroups(w.index.shadow.groups),
 		}
 	}
+	w.prestage()
 	return old.Close()
 }
 
@@ -626,11 +634,13 @@ func (w *journalSegmentOutput) Close() error {
 		<-w.checkpointBuild
 		w.checkpointBuild = nil
 	}
+	housekeepingErr := w.closeHousekeeper()
 	err := w.file.Close()
 	w.file = nil
 	if err != nil {
 		w.store.failStorage(err)
 	}
+	err = errors.Join(err, housekeepingErr)
 	w.store.mu.Lock()
 	w.store.writerClosed = true
 	w.store.mu.Unlock()

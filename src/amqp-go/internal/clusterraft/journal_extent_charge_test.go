@@ -93,7 +93,7 @@ func TestReclaimReleasesRemainingChargeOfPunchedExtent(t *testing.T) {
 	first := firstExtentID(store)
 	require.Equal(t, extentBytes-freed, chargeOf(store, first))
 
-	require.NoError(t, output.reclaimSealedFiles())
+	require.NoError(t, reclaimSealedFilesNow(output))
 	require.NoFileExists(t, store.path(first))
 	require.Equal(t, used-extentBytes, store.quota.used, "reclaim releases exactly what the extent still charged")
 	require.Zero(t, chargeOf(store, first))

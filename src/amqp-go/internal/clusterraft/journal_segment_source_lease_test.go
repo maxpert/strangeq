@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"path/filepath"
 	"sync"
 	"testing"
 
@@ -107,34 +108,33 @@ func TestJournalSegmentRetainedSourceOutlivesMessageUntilCaptureRelease(t *testi
 	require.NoError(t, store.state.publishCheckpoint(snapshot))
 	require.Empty(t, store.state.entries)
 	require.NoError(t, output.rotate(end))
-	staged, err := reader.stageCheckpoint(4, end)
+	checkpointPath, err := installJournalSegmentCheckpointFixture(output, reader, 4, end)
 	require.NoError(t, err)
-	require.NoError(t, output.installCheckpoint(staged))
 	manifest, err := loadJournalSegmentManifest(dir)
 	require.NoError(t, err)
 	require.Len(t, manifest.extents, 5)
-	require.Equal(t, staged.ref, manifest.checkpoint)
+	require.Equal(t, filepath.Base(checkpointPath), manifest.checkpoint.name)
 	require.Less(t, publishRefs[0][0].offset, manifest.extents[2].base)
 	require.GreaterOrEqual(t, publishRefs[0][0].offset, manifest.extents[1].base)
 	require.GreaterOrEqual(t, unrelatedRefs[0][0].offset, manifest.extents[2].base)
 	original := reader.store.path(manifest.extents[1].id)
 	later := reader.store.path(manifest.extents[2].id)
 	require.Empty(t, reader.store.checkpointOwners, "only live source leases should keep these files")
-	require.NoError(t, output.reclaimSealedFiles())
+	require.NoError(t, reclaimSealedFilesNow(output))
 	require.NoFileExists(t, reader.store.path(manifest.extents[0].id))
 	require.FileExists(t, original)
 	require.FileExists(t, later)
 	releaseUnrelated()
 	releaseMessage()
 	secondCapture()
-	require.NoError(t, output.reclaimSealedFiles())
+	require.NoError(t, reclaimSealedFilesNow(output))
 	require.FileExists(t, later, "a completed capture cannot shorten an earlier capture's lifetime")
 	require.FileExists(t, original, "an outstanding capture owns the body after ACK")
 	body := make([]byte, len(command))
 	require.NoError(t, readJournalAt(source, body, 0))
 	require.Equal(t, command, body)
 	firstCapture()
-	require.NoError(t, output.reclaimSealedFiles())
+	require.NoError(t, reclaimSealedFilesNow(output))
 	require.NoFileExists(t, later)
 	require.NoFileExists(t, original)
 }
