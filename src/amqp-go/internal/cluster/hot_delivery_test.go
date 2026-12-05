@@ -11,10 +11,12 @@ import (
 )
 
 // useHotPayloads gives every node the production shard machine: a queue
-// machine over the node's own sharded hot payload cache, as the server wires it.
-func (c *queueCluster) useHotPayloads() {
+// machine over the node's own sharded hot payload cache of budget bytes, as
+// the server wires it.
+func (c *queueCluster) useHotPayloads(budget int) {
 	for i := range c.cfgs {
-		cache := clusterqueue.NewShardedHotPayloadCache()
+		cache := clusterqueue.NewShardedHotPayloadCache(budget)
+		c.cfgs[i].HotPayloads = cache
 		c.cfgs[i].NewMachine = func(shard uint64) clusterraft.Machine {
 			m := clusterqueue.NewHotPayloadMachine(cache.ForShard(shard))
 			c.mu.Lock()
@@ -29,8 +31,14 @@ func (c *queueCluster) useHotPayloads() {
 // each node with its own hot payload cache, and returns the leader's index.
 func hotCluster(t *testing.T) (c *queueCluster, leader int) {
 	t.Helper()
+	return hotClusterBudget(t, clusterqueue.NodeHotPayloadBytes)
+}
+
+// hotClusterBudget is hotCluster with a node hot payload budget of budget bytes.
+func hotClusterBudget(t *testing.T, budget int) (c *queueCluster, leader int) {
+	t.Helper()
 	c = newQueueClusterShards(t, 3, 3, 0, 1)
-	c.useHotPayloads()
+	c.useHotPayloads(budget)
 	for i := range c.nodes {
 		require.False(t, c.cfgs[i].ProcessDurability, "a multi-node cluster runs in barrier durability")
 		c.start(i)
@@ -90,18 +98,18 @@ func TestBarrierClusterDeliversACommittedLargeBodyFromMemory(t *testing.T) {
 	require.Zero(t, stats.DeliveryCold.Bodies, "nothing is read back from the journal")
 }
 
-// A body the bounded cache evicted is read back from its journal range, which
-// a checkpoint in between does not release: the bytes are exact, and bodies
-// still cached after the checkpoint stay in memory.
-func TestBarrierClusterReadsAnEvictedBodyBackAfterACheckpoint(t *testing.T) {
+// A body the bounded cache refused is read back from its journal range, which
+// a checkpoint in between does not release: the bytes are exact, and the
+// oldest bodies, the next to be delivered, stay in memory.
+func TestBarrierClusterReadsARefusedBodyBackAfterACheckpoint(t *testing.T) {
 	const (
 		bodySize = 64 << 10
 		batch    = 10
-		batches  = 8 // 5 MiB after the first body: more than the shard's 4 MiB cache bucket.
+		batches  = 8 // 5 MiB after the first body: more than the node's 4 MiB budget.
 	)
-	c, leader := hotCluster(t)
+	c, leader := hotClusterBudget(t, 4<<20)
 	n := c.nodes[leader]
-	s := openQueueSession(t, n, "evicted")
+	s := openQueueSession(t, n, "refused")
 	want := queueBodies(0, 1, bodySize)
 	s.publish(n, want)
 	for i := range batches {
@@ -113,13 +121,14 @@ func TestBarrierClusterReadsAnEvictedBodyBackAfterACheckpoint(t *testing.T) {
 
 	require.Equal(t, want[:1], s.consume(n, 1))
 	stats := c.deliveryStats()
-	require.Equal(t, clusterqueue.ReadCount{Bodies: 1, Bytes: bodySize}, stats.DeliveryCold, "the evicted first body is read back")
-	require.Zero(t, stats.DeliveryHot.Bodies)
+	require.Equal(t, clusterqueue.ReadCount{Bodies: 1, Bytes: bodySize}, stats.DeliveryHot, "the head of the queue stays in memory")
+	require.Zero(t, stats.DeliveryCold.Bodies)
 
 	require.Equal(t, want[1:], s.consumeBatched(n, len(want)-1), "every body is exact, wherever it was read from")
 	stats = c.deliveryStats()
 	require.EqualValues(t, len(want), stats.DeliveryHot.Bodies+stats.DeliveryCold.Bodies)
-	require.GreaterOrEqual(t, stats.DeliveryHot.Bodies, uint64(3*batch), "the newest batches are still in memory after the checkpoint")
+	require.GreaterOrEqual(t, stats.DeliveryCold.Bodies, uint64(batch), "the newest batch over the budget is read back after the checkpoint")
+	require.GreaterOrEqual(t, stats.DeliveryHot.Bodies, uint64(1+3*batch), "the oldest batches are still in memory after the checkpoint")
 }
 
 // The delivery counters these tests read must not depend on which node led

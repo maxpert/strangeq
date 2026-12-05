@@ -102,9 +102,10 @@ func clusterOptions(cfg *config.AMQPConfig) (cluster.Config, error) {
 		}
 		seeds = append(seeds, cluster.Peer{ID: id, Address: addr})
 	}
-	// All data shards on the node share one bounded payload cache across both
-	// local and multi-node cluster modes to avoid cold journal read pressure.
-	hotPayloads := clusterqueue.NewShardedHotPayloadCache()
+	// Every data shard on the node has its own hot payload cache, and all of
+	// them charge one node budget, so deliveries copy bodies from memory
+	// instead of reading them back from the journal.
+	hotPayloads := clusterqueue.NewShardedHotPayloadCache(clusterqueue.NodeHotPayloadBytes)
 	exchanges := server.NewExchangeProjection()
 	options := cluster.Config{
 		ClusterID: c.ID, Peer: cluster.Peer{ID: c.NodeID, Address: c.PeerAddress}, Seeds: seeds,
@@ -129,6 +130,7 @@ func clusterOptions(cfg *config.AMQPConfig) (cluster.Config, error) {
 		EnableAuthGroup:           true,
 		EnableMQTTGroup:           true,
 		ShardViews:                exchanges,
+		HotPayloads:               hotPayloads,
 		NewMachine: func(shard uint64) clusterraft.Machine {
 			return exchanges.Attach(shard, server.NewClusterHotPayloadMachine(hotPayloads.ForShard(shard)))
 		},

@@ -56,7 +56,7 @@ func newSpliceFix(t *testing.T, o spliceOpts) *spliceFix {
 	var m Machine
 	switch {
 	case o.hot:
-		f.cache = NewHotPayloadCache()
+		f.cache = newHotPayloadCache()
 		m = NewHotPayloadMachine(f.cache)
 	}
 	f.m = &m

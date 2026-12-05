@@ -97,7 +97,10 @@ type Config struct {
 	NewMachine                              func(uint64) clusterraft.Machine
 	// ShardViews is opaque to the cluster: the node-local read views that NewMachine's
 	// machines publish to. Node.ShardViews hands it back to the layer that reads them.
-	ShardViews    any
+	ShardViews any
+	// HotPayloads is the node's hot payload budget that NewMachine's machines
+	// charge. Node.Telemetry reports its charge; nil reports zero.
+	HotPayloads   *clusterqueue.HotPayloadCacheSet
 	ExpiryCommand func(time.Time) []byte
 	// GatewayDownCommand encodes the queue command that releases every
 	// session of one dead gateway process. Nil: only the lease ends them.

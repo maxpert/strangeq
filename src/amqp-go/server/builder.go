@@ -226,7 +226,7 @@ func (b *ServerBuilder) Build() (*Server, error) {
 		if shards == 0 {
 			shards = 32
 		}
-		hotPayloads := clusterqueue.NewShardedHotPayloadCache()
+		hotPayloads := clusterqueue.NewShardedHotPayloadCache(clusterqueue.NodeHotPayloadBytes)
 		exchanges := NewExchangeProjection()
 		node, err := cluster.OpenLocal(cluster.Config{
 			Directory:                 filepath.Join(b.config.Storage.Path, "cluster"),
@@ -236,6 +236,7 @@ func (b *ServerBuilder) Build() (*Server, error) {
 			RecoverStandaloneMessages: true,
 			EnableAuthGroup:           b.config.MQTT.Enabled || b.config.Management.Enabled || b.config.Security.AuthenticationEnabled,
 			ShardViews:                exchanges,
+			HotPayloads:               hotPayloads,
 			NewMachine: func(shard uint64) clusterraft.Machine {
 				return exchanges.Attach(shard, NewClusterHotPayloadMachine(hotPayloads.ForShard(shard)))
 			},

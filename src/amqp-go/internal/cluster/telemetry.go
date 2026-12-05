@@ -11,13 +11,16 @@ import (
 // (the process-wide directory-sync counters ride inside Write). Queue is the sum
 // over the data shards this node hosts, and its slot 0 holds the exchange
 // entries those shards applied, since no queue command has kind 0. GroupsLed
-// counts the data shards this node currently leads.
+// counts the data shards this node currently leads. HotPayloadBytes is a
+// gauge: the bytes the node's hot payload caches charge to its budget now,
+// including bodies a delivery still borrows after their shard let them go.
 type Telemetry struct {
-	Write     clusterraft.JournalWriteStats
-	Read      clusterraft.JournalReadStats
-	Retention clusterraft.JournalRetentionStats
-	Queue     clusterqueue.QueueStats
-	GroupsLed uint64
+	Write           clusterraft.JournalWriteStats
+	Read            clusterraft.JournalReadStats
+	Retention       clusterraft.JournalRetentionStats
+	Queue           clusterqueue.QueueStats
+	GroupsLed       uint64
+	HotPayloadBytes uint64
 	// WatchLostAlive counts peer watch streams lost while the peer lived.
 	WatchLostAlive uint64
 	// StreamsOut and StreamsIn count the Raft streams this node dialed and
@@ -38,7 +41,7 @@ func (n *Node) Telemetry() (Telemetry, bool) {
 		return Telemetry{}, false
 	}
 	out := Telemetry{Write: n.journal.WriteStats(), Read: n.journal.ReadStats(), Retention: n.journal.RetentionStats(),
-		WatchLostAlive: n.watchLostAlive.Load()}
+		WatchLostAlive: n.watchLostAlive.Load(), HotPayloadBytes: n.cfg.HotPayloads.ChargedBytes()}
 	server := n.wire
 	if transport := n.transport.Load(); transport != nil {
 		server = transport.server

@@ -31,7 +31,7 @@ func testLivePersistentQoS1ReplaysAfterBrokerRestart(t *testing.T, assigned bool
 	t.Helper()
 	directory := filepath.Join(t.TempDir(), "cluster")
 	open := func() (*cluster.Node, *mqtt.Server) {
-		cache := clusterqueue.NewShardedHotPayloadCache()
+		cache := clusterqueue.NewShardedHotPayloadCache(clusterqueue.NodeHotPayloadBytes)
 		node, err := cluster.OpenLocal(cluster.Config{
 			Directory: directory, Shards: 1, EnableMQTTGroup: true, ProcessDurability: !assigned,
 			ExperimentalAssignments: assigned,

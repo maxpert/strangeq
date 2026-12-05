@@ -30,7 +30,7 @@ func TestIO0ClusterMachineForwardsQueueStatsAndCountsExchangeEntries(t *testing.
 	queue := queueEntry(t, clusterqueue.QueueCommand{Kind: clusterqueue.DeclareQueue, Queue: "q"})
 	for name, machine := range map[string]*ClusterMachine{
 		"plain": NewClusterMachine(),
-		"hot":   NewClusterHotPayloadMachine(clusterqueue.NewHotPayloadCache()),
+		"hot":   NewClusterHotPayloadMachine(clusterqueue.NewShardedHotPayloadCache(clusterqueue.NodeHotPayloadBytes).ForShard(1)),
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := machine.ApplyCommitted(declare, true)

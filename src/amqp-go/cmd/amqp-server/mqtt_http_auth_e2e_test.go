@@ -64,7 +64,7 @@ func mqttDialAndConnect(t *testing.T, addr, clientID, username, password string)
 
 func TestMQTTHTTPAuthEndToEnd(t *testing.T) {
 	dir := t.TempDir()
-	hotPayloads := clusterqueue.NewShardedHotPayloadCache()
+	hotPayloads := clusterqueue.NewShardedHotPayloadCache(clusterqueue.NodeHotPayloadBytes)
 
 	node, err := cluster.OpenLocal(cluster.Config{
 		Directory:       filepath.Join(dir, "cluster"),

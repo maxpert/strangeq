@@ -28,7 +28,7 @@ func BenchmarkClusterProcessPublishClaim(b *testing.B) {
 
 func benchmarkClusterProcessPublishClaim(b *testing.B, bodyBytes, batch int) {
 	const queue = "alloc.queue"
-	hotPayloads := clusterqueue.NewShardedHotPayloadCache()
+	hotPayloads := clusterqueue.NewShardedHotPayloadCache(clusterqueue.NodeHotPayloadBytes)
 	node, err := cluster.OpenLocal(cluster.Config{
 		Directory: b.TempDir(), Shards: 1, ProcessDurability: true,
 		NewMachine: func(shard uint64) clusterraft.Machine {

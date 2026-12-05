@@ -932,7 +932,7 @@ func TestBorrowedWorkerPageMarksBorrowedEntries(t *testing.T) {
 }
 
 func TestBorrowedDeliveryOnRealNode(t *testing.T) {
-	caches := clusterqueue.NewShardedHotPayloadCache()
+	caches := clusterqueue.NewShardedHotPayloadCache(clusterqueue.NodeHotPayloadBytes)
 	node, err := cluster.OpenLocal(cluster.Config{Directory: t.TempDir(), Shards: 1, ProcessDurability: true, ExperimentalAssignments: true,
 		NewMachine: func(id uint64) clusterraft.Machine { return NewClusterHotPayloadMachine(caches.ForShard(id)) }})
 	require.NoError(t, err)

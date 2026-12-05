@@ -16,9 +16,9 @@ import (
 func checksumReuseNode(t *testing.T) (*amqp.Channel, *ClusterMachine) {
 	t.Helper()
 	var machine *ClusterMachine
-	hotPayloads := clusterqueue.NewShardedHotPayloadCache()
+	hotPayloads := clusterqueue.NewShardedHotPayloadCache(clusterqueue.NodeHotPayloadBytes)
 	node, err := cluster.OpenLocal(cluster.Config{
-		Directory: t.TempDir(), Shards: 1, ProcessDurability: true,
+		Directory: t.TempDir(), Shards: 1, ProcessDurability: true, HotPayloads: hotPayloads,
 		NewMachine: func(shard uint64) clusterraft.Machine {
 			machine = NewClusterHotPayloadMachine(hotPayloads.ForShard(shard))
 			return machine
@@ -92,25 +92,23 @@ func TestProcessNodeApplyReusesTheAppendBodyChecksum(t *testing.T) {
 	// on until a head read comes from the journal. A checksum of any bytes but
 	// the ones written fails that read.
 	t.Run("batched_read_back", func(t *testing.T) {
-		const (
-			round = 64
-			limit = 4096 // 256 MiB, above any node cache budget.
-		)
+		const round = 64
 		ch, machine := checksumReuseNode(t)
 		confirms := ch.NotifyPublish(make(chan amqp.Confirmation, round))
-		published, consumed := 0, 0
-		for machine.QueueStats().DeliveryCold.Bodies == 0 {
-			require.Less(t, published, limit, "no body was read back from the journal after %d MiB", published*size>>20)
+		// A full node refuses its newest bodies and keeps the queue head hot,
+		// so publish twice the node budget before consuming: the bodies past
+		// the budget are read back from the journal and checked against the
+		// reused CRC32C, and getBody compares every byte.
+		published := 0
+		for published*size < 2*clusterqueue.NodeHotPayloadBytes {
 			publishConfirmed(t, ch, confirms, published, round, size)
 			published += round
-			getBody(t, ch, consumed, size)
-			consumed++
 		}
-		for ; consumed < published; consumed++ {
+		for consumed := range published {
 			getBody(t, ch, consumed, size)
 		}
 		stats := machine.QueueStats()
-		require.Positive(t, stats.DeliveryCold.Bodies)
+		require.Positive(t, stats.DeliveryCold.Bodies, "a body past the budget was read back from the journal")
 		require.EqualValues(t, published, stats.BodyChecksumsReused, "every confirmed body reuses the append's checksum")
 		require.Zero(t, stats.BodyChecksumsComputed, "apply never checksums a body again")
 	})

@@ -154,7 +154,7 @@ func (m *Machine) borrowAssignmentItems(items []Delivery, through AttemptID) (*B
 		return &BorrowedAssignmentPage{Through: through}, nil
 	}
 	select {
-	case c.pageSlots <- struct{}{}:
+	case c.node.pageSlots <- struct{}{}:
 	default:
 		return nil, errBorrowedAssignmentUnavailable
 	}
@@ -164,11 +164,11 @@ func (m *Machine) borrowAssignmentItems(items []Delivery, through AttemptID) (*B
 		if item.Packed || b == nil || b.splice != nil || b.hotPayloads != c || b.hotPayload == nil ||
 			!b.hotPayload.linked || b.hotPayload.data == nil {
 			c.mu.Unlock()
-			<-c.pageSlots
+			<-c.node.pageSlots
 			return nil, errBorrowedAssignmentUnavailable
 		}
 	}
-	pageLease := &hotAssignmentPageLease{slots: c.pageSlots}
+	pageLease := &hotAssignmentPageLease{slots: c.node.pageSlots}
 	pageLease.left.Store(int32(len(items)))
 	for i := range items {
 		b := items[i].cold

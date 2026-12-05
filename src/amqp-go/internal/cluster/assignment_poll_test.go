@@ -427,7 +427,7 @@ func TestPeerProtocolFencesAnOlderBuildsClient(t *testing.T) {
 func TestPollAssignmentPageOnALocalProcessNodeDeliversTheBorrowedPage(t *testing.T) {
 	cfg := localTestConfig(t)
 	cfg.ProcessDurability = true
-	cache := clusterqueue.NewShardedHotPayloadCache()
+	cache := clusterqueue.NewShardedHotPayloadCache(clusterqueue.NodeHotPayloadBytes)
 	cfg.NewMachine = func(shard uint64) clusterraft.Machine {
 		m := clusterqueue.NewHotPayloadMachine(cache.ForShard(shard))
 		return queueMachine{&m}

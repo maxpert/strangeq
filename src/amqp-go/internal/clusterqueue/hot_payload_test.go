@@ -26,8 +26,13 @@ func (s *hotPayloadSource) JournalSpan() (int64, int64, int64) { return 0, s.Siz
 
 func (s *hotPayloadSource) SpanHolds() clusterproposal.SpanHolds { return nopSpanHolds{} }
 
+// newHotPayloadCache is one shard's cache on a node with the production budget.
+func newHotPayloadCache() *HotPayloadCache {
+	return NewShardedHotPayloadCache(NodeHotPayloadBytes).ForShard(1)
+}
+
 func TestHotPayloadOwnsInputAndPreservesCheckedJournalSource(t *testing.T) {
-	cache := NewHotPayloadCache()
+	cache := newHotPayloadCache()
 	body := bytes.Repeat([]byte{0x5a}, 64<<10)
 	stored := bytes.Clone(body)
 	source := &hotPayloadSource{Reader: bytes.NewReader(stored)}
@@ -52,44 +57,9 @@ func TestHotPayloadOwnsInputAndPreservesCheckedJournalSource(t *testing.T) {
 	require.Zero(t, cache.bytes)
 }
 
-func TestHotPayloadBudgetIsSharedAndEvictionReleasesOwnership(t *testing.T) {
-	cache := NewHotPayloadCache()
-	body := bytes.Repeat([]byte{0x7e}, 64<<10)
-	var messages []messageState
-	for i := 0; i <= maxHotPayloadBytes/len(body); i++ {
-		// Distinct origins model independent shard machines using one node cap.
-		origin := journalBodyOrigin{source: &hotPayloadSource{Reader: bytes.NewReader(body)}, hotPayloads: cache, state: &machineState{}}
-		message, err := origin.message(MessageID(i+1), body)
-		require.NoError(t, err)
-		messages = append(messages, message)
-		require.LessOrEqual(t, cache.bytes, maxHotPayloadBytes)
-	}
-	require.Nil(t, messages[0].cold.hotPayload.data)
-	require.Equal(t, maxHotPayloadBytes, cache.bytes)
-	live, count := 0, 0
-	for entry := cache.first; entry != nil; entry = entry.next {
-		live += entry.charge
-		count++
-	}
-	require.Equal(t, cache.bytes, live, "charge includes every reachable owned payload")
-	require.Equal(t, maxHotPayloadBytes/len(body), count)
-	for _, message := range messages {
-		new(machineState).releaseJournalSource(message)
-	}
-	require.Zero(t, cache.bytes)
-	require.Nil(t, cache.first)
-	require.Nil(t, cache.last)
-
-	oversize := make([]byte, maxHotPayloadBytes+1)
-	message, err := (journalBodyOrigin{source: &hotPayloadSource{Reader: bytes.NewReader(oversize)}, hotPayloads: cache, state: &machineState{}}).message(1, oversize)
-	require.NoError(t, err)
-	require.Nil(t, message.cold.hotPayload)
-	require.Zero(t, cache.bytes)
-}
-
 func TestHotPayloadCapturedEncodersSurviveAckAndClose(t *testing.T) {
 	machine, session := claimBatchFixture(t, 2)
-	cache := NewHotPayloadCache()
+	cache := newHotPayloadCache()
 	machine.hotPayloads = cache
 	hot, _ := claimBatchFixture(t, 2)
 	body := bytes.Repeat([]byte{0x21}, 64<<10)
@@ -144,7 +114,7 @@ func TestHotPayloadCapturedEncodersSurviveAckAndClose(t *testing.T) {
 }
 
 func TestHotPayloadAssignmentPageUsesHandoffAndChecksColdFallback(t *testing.T) {
-	cache := NewHotPayloadCache()
+	cache := newHotPayloadCache()
 	// This isolated fixture deliberately exercises the owned-copy path for
 	// direct uncertified callers. Production constructors require provenance.
 	machine := new(Machine)
@@ -190,57 +160,58 @@ func TestHotPayloadAssignmentPageUsesHandoffAndChecksColdFallback(t *testing.T) 
 	require.ErrorContains(t, err, "checksum mismatch", "captured page must check the original cold offsets after cache eviction")
 }
 
+// Every shard has its own cache, and all of them charge one node budget. When
+// every shard sits at its floor (budget/8, so eight floors fill the node), no
+// shard is above its floor to take room from, and a new shard's body stays
+// journal-backed. A body evicted for a shard below its floor is read back from
+// its original checked journal range.
 func TestShardedHotPayloadCacheHasOneDeterministicNodeBudget(t *testing.T) {
-	caches := NewShardedHotPayloadCache()
-	require.Equal(t, 0, maxNodeHotPayloadBytes%hotPayloadBuckets)
-	body := bytes.Repeat([]byte{0xc5}, 64<<10)
+	caches := NewShardedHotPayloadCache(NodeHotPayloadBytes)
+	require.Same(t, caches.ForShard(1), caches.ForShard(1), "a rebuilt machine keeps its shard's cache")
+	require.NotSame(t, caches.ForShard(1), caches.ForShard(9), "shards never share a cache")
+	const floor = NodeHotPayloadBytes / 8
 	var messages []messageState
-	var first []messageState
-	for shard := 0; shard < hotPayloadBuckets; shard++ {
-		cache := caches.ForShard(uint64(shard))
-		require.Same(t, cache, caches.ForShard(uint64(shard+hotPayloadBuckets)))
-		require.Equal(t, 4<<20, cache.limit)
-		if shard > 0 {
-			require.NotSame(t, cache, caches.ForShard(uint64(shard-1)))
+	for shard := uint64(1); shard <= 8; shard++ {
+		cache := caches.ForShard(shard)
+		for i := range floor / hotBodyBytes {
+			m, _ := admitHot(t, cache, MessageID(i+1))
+			messages = append(messages, m)
 		}
-		stored := bytes.Clone(body)
-		source := &hotPayloadSource{Reader: bytes.NewReader(stored)}
-		for i := 0; i <= cache.limit/len(body); i++ {
-			message, err := (journalBodyOrigin{source: source, hotPayloads: cache, state: &machineState{}}).message(MessageID(i+1), body)
-			require.NoError(t, err)
-			messages = append(messages, message)
-			if i == 0 {
-				first = append(first, message)
-			}
-			live := 0
-			for j := range caches.buckets {
-				live += caches.buckets[j].bytes
-			}
-			require.LessOrEqual(t, live, maxNodeHotPayloadBytes)
-		}
-		require.Nil(t, first[shard].cold.hotPayload.data)
-		require.Equal(t, cache.limit, cache.bytes)
-		got, err := first[shard].delivery(1).appendBody(make([]byte, 0, len(body)), nil)
-		require.NoError(t, err)
-		require.Equal(t, body, got)
-		require.EqualValues(t, 1, source.reads.Load(), "bucket eviction uses the original checked cold source")
-		stored[0] ^= 1
-		_, err = first[shard].delivery(1).appendBody(make([]byte, 0, len(body)), nil)
-		require.ErrorContains(t, err, "checksum mismatch")
+		require.Equal(t, floor, cache.bytes)
 	}
-	live := 0
-	for i := range caches.buckets {
-		live += caches.buckets[i].bytes
+	require.EqualValues(t, NodeHotPayloadBytes, caches.used.Load())
+	require.Equal(t, NodeHotPayloadBytes, caches.nodeCharge())
+	refused, _ := admitHot(t, caches.ForShard(9), 1)
+	require.Nil(t, refused.cold.hotPayload, "no shard is above its floor, so a full node refuses")
+	for _, m := range messages {
+		new(machineState).releaseJournalSource(m)
 	}
-	require.Equal(t, maxNodeHotPayloadBytes, live)
-	for _, message := range messages {
-		new(machineState).releaseJournalSource(message)
+	require.Zero(t, caches.used.Load())
+
+	// One shard fills the node; a body for a second shard evicts its newest.
+	var held []messageState
+	var heldSources []*hotPayloadSource
+	for i := range NodeHotPayloadBytes / hotBodyBytes {
+		m, source := admitHot(t, caches.ForShard(1), MessageID(i+1))
+		held, heldSources = append(held, m), append(heldSources, source)
 	}
-	for i := range caches.buckets {
-		require.Zero(t, caches.buckets[i].bytes)
-		require.Nil(t, caches.buckets[i].first)
-		require.Nil(t, caches.buckets[i].last)
+	taker, _ := admitHot(t, caches.ForShard(2), 1)
+	require.True(t, isHot(taker))
+	newest, source := held[len(held)-1], heldSources[len(held)-1]
+	require.Nil(t, newest.cold.hotPayload.data)
+	requireDeliversExact(t, newest, source, true)
+	stored := make([]byte, source.Size())
+	_, err := source.ReadAt(stored, 0)
+	require.NoError(t, err)
+	stored[0] ^= 1
+	source.Reader = bytes.NewReader(stored)
+	_, err = newest.delivery(1).appendBody(make([]byte, 0, hotBodyBytes), nil)
+	require.ErrorContains(t, err, "checksum mismatch", "the evicted body is read through the checked cold path")
+	for _, m := range append(held, taker) {
+		new(machineState).releaseJournalSource(m)
 	}
+	require.Zero(t, caches.used.Load())
+	require.Zero(t, caches.nodeCharge())
 }
 
 type ownedHotPayloadSource struct {
@@ -253,7 +224,7 @@ func (s *ownedHotPayloadSource) ImmutableJournalCommandBacking() (int, int) {
 }
 
 func TestOwnedHotPayloadBatchSharesOneFullBackingCharge(t *testing.T) {
-	cache := NewHotPayloadCache()
+	cache := newHotPayloadCache()
 	machine, session := claimBatchFixture(t, 2)
 	machine.hotPayloads = cache
 	first, second := bytes.Repeat([]byte{0xa1}, 64<<10), bytes.Repeat([]byte{0x36}, 64<<10)
@@ -299,8 +270,14 @@ func TestOwnedHotPayloadBatchSharesOneFullBackingCharge(t *testing.T) {
 }
 
 func TestOwnedHotPayloadEvictionDropsBackingAndUsesOriginalColdRange(t *testing.T) {
-	cache := NewHotPayloadCache()
 	body := bytes.Repeat([]byte{0xde}, 64<<10)
+	// The node holds seven copied bodies and the owned command exactly, so the
+	// owned command is the newest entry of a full shard above its floor.
+	caches := NewShardedHotPayloadCache(7*len(body) + 16 + len(body))
+	cache := caches.ForShard(1)
+	for i := range 7 {
+		_, _ = admitHot(t, cache, MessageID(i+10))
+	}
 	backing := make([]byte, 16+len(body))
 	copy(backing[16:], body)
 	command := backing[16:]
@@ -314,15 +291,16 @@ func TestOwnedHotPayloadEvictionDropsBackingAndUsesOriginalColdRange(t *testing.
 	require.NoError(t, err)
 	require.Nil(t, candidate.data)
 	entry := message.cold.hotPayload
-	require.Equal(t, cap(backing), cache.bytes)
+	require.Equal(t, 7*len(body)+cap(backing), cache.bytes)
+	require.EqualValues(t, caches.budget, caches.used.Load())
 
-	// Force FIFO eviction while retaining a captured delivery and its source.
+	// A shard below its floor evicts the owned command while a captured
+	// delivery and its source are retained.
 	captured := message.delivery(1)
-	for i := 0; i < maxHotPayloadBytes/len(body); i++ {
-		_, err := (journalBodyOrigin{source: &hotPayloadSource{Reader: bytes.NewReader(body)}, hotPayloads: cache, state: &machineState{}}).message(MessageID(i+2), body)
-		require.NoError(t, err)
-	}
+	taker, _ := admitHot(t, caches.ForShard(2), 1)
+	require.True(t, isHot(taker))
 	require.Nil(t, entry.data)
+	require.Equal(t, 7*len(body), cache.bytes)
 	got, err := captured.appendBody(make([]byte, 0, len(body)), nil)
 	require.NoError(t, err)
 	require.Equal(t, body, got)
@@ -340,7 +318,7 @@ func TestOwnedHotPayloadRejectsUnrelatedEqualSizeSubspan(t *testing.T) {
 			name = "same-bytes-different-array"
 		}
 		t.Run(name, func(t *testing.T) {
-			cache := NewHotPayloadCache()
+			cache := newHotPayloadCache()
 			body := bytes.Repeat([]byte{0x31}, 64<<10)
 			backing := make([]byte, 16+len(body))
 			copy(backing[16:], body)
@@ -371,7 +349,7 @@ func TestOwnedHotPayloadRejectsUnrelatedEqualSizeSubspan(t *testing.T) {
 	}
 
 	t.Run("later-body-in-shared-command", func(t *testing.T) {
-		cache := NewHotPayloadCache()
+		cache := newHotPayloadCache()
 		body := bytes.Repeat([]byte{0x63}, 64<<10)
 		backing := make([]byte, 16+2*len(body))
 		copy(backing[16:], body)
@@ -410,7 +388,7 @@ func TestProductionHotPayloadMachineRequiresCommandProvenance(t *testing.T) {
 	} {
 		for _, marker := range []string{"missing", "withdrawn"} {
 			t.Run(constructor.name+"/"+marker, func(t *testing.T) {
-				cache := NewHotPayloadCache()
+				cache := newHotPayloadCache()
 				machine := constructor.newMachine(cache)
 				declared := apply(t, &machine, QueueCommand{Kind: DeclareQueue, Queue: queueName})
 				require.NoError(t, declared.Err())
@@ -452,7 +430,7 @@ func (s *ownedRangeSource) ImmutableJournalCommandBacking() (prefix, capacity in
 
 func TestOwnedHotPayloadOnRangedSourceIndexesTheCommand(t *testing.T) {
 	f := newColdFix(t)
-	f.m.hotPayloads, f.m.requireImmutableCommand = NewHotPayloadCache(), true
+	f.m.hotPayloads, f.m.requireImmutableCommand = newHotPayloadCache(), true
 	bodies := [][]byte{pattern(64<<10, 1), pattern(64<<10, 2)}
 	publish, err := EncodePublishBatch(queueName, f.inc, bodies)
 	require.NoError(t, err)
@@ -482,10 +460,10 @@ func TestOwnedHotPayloadOnRangedSourceIndexesTheCommand(t *testing.T) {
 }
 
 // A follower that installs a snapshot replaces its whole state. The bodies it
-// had admitted to the hot cache leave with that state: the bucket's charge
-// returns to zero, and the installed bodies are journal references only.
+// had admitted to the hot cache leave with that state: the shard's and the
+// node's charge return to zero, and the installed bodies are journal references only.
 func TestSnapshotInstallReleasesTheReplacedStateHotPayloads(t *testing.T) {
-	cache := NewHotPayloadCache()
+	cache := newHotPayloadCache()
 	machine := NewHotPayloadMachine(cache)
 	declared := apply(t, &machine, QueueCommand{Kind: DeclareQueue, Queue: queueName})
 	require.NoError(t, declared.Err())
@@ -507,6 +485,7 @@ func TestSnapshotInstallReleasesTheReplacedStateHotPayloads(t *testing.T) {
 	require.Len(t, refs, 2)
 	require.NoError(t, machine.RestoreRefs(state, refs, nopSpanHolds{}))
 	require.Zero(t, cache.bytes, "the replaced state's hot payloads were not released")
+	require.Zero(t, cache.node.used.Load())
 	require.Nil(t, cache.first)
 	ready := machine.state.Queues[queueName].Ready
 	require.Len(t, ready, 2)

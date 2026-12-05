@@ -28,7 +28,7 @@ func startProcessClusterServer(t testing.TB) string {
 // openProcessClusterNode opens the production single-node shape.
 func openProcessClusterNode(t testing.TB) *cluster.Node {
 	t.Helper()
-	hotPayloads := clusterqueue.NewShardedHotPayloadCache()
+	hotPayloads := clusterqueue.NewShardedHotPayloadCache(clusterqueue.NodeHotPayloadBytes)
 	node, err := cluster.OpenLocal(cluster.Config{
 		Directory: t.TempDir(), Shards: 1, ProcessDurability: true,
 		NewMachine: func(shard uint64) clusterraft.Machine {

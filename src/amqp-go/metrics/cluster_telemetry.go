@@ -33,6 +33,7 @@ type clusterTelemetry struct {
 	deadLetterReadBytes, borrowedReadBytes               *prometheus.Desc
 	dictBatches, dictHeadedRecords                       *prometheus.Desc
 	applyBodyChecksums                                   *prometheus.Desc
+	hotPayloadBytes                                      *prometheus.Desc
 	// streams holds the raft stream families: sent then received, each as
 	// frames, bytes, socket operations, ACKs, NACKs and opens, by lane.
 	streams [2][6]*prometheus.Desc
@@ -111,6 +112,7 @@ func RegisterClusterTelemetry(reg prometheus.Registerer, source func() (cluster.
 		dictHeadedRecords: desc("cluster_dict_headed_records_total", "Records stored without their own envelope header, by dictionary"),
 
 		applyBodyChecksums: desc("cluster_apply_body_checksums_total", "Large bodies apply stored cold, by where their CRC32C came from: reused from the journal append or computed", "source"),
+		hotPayloadBytes:    desc("cluster_hot_payload_bytes", "Bytes the node's hot payload caches charge to its budget"),
 	})
 }
 
@@ -120,7 +122,7 @@ func (c *clusterTelemetry) Describe(ch chan<- *prometheus.Desc) {
 		c.dirSyncs, c.dirSyncSeconds, c.certifies, c.certifySeconds, c.presyncSeconds, c.uncertifiedBytes, c.retention, c.extents, c.punchSyncs, c.punchFailures,
 		c.recentHits, c.recentMisses, c.recentMissBytes, c.groupsLed, c.watchLostAlive, c.proposeSend, c.appliedEntries, c.appliedBytes,
 		c.deliveries, c.deliveryBytes, c.deadLetterReadBytes, c.borrowedReadBytes,
-		c.dictBatches, c.dictHeadedRecords, c.applyBodyChecksums,
+		c.dictBatches, c.dictHeadedRecords, c.applyBodyChecksums, c.hotPayloadBytes,
 	} {
 		ch <- d
 	}
@@ -215,6 +217,7 @@ func (c *clusterTelemetry) Collect(ch chan<- prometheus.Metric) {
 	counter(c.dictHeadedRecords, float64(q.DictHeadedRecords))
 	counter(c.applyBodyChecksums, float64(q.BodyChecksumsReused), "reused")
 	counter(c.applyBodyChecksums, float64(q.BodyChecksumsComputed), "computed")
+	gauge(c.hotPayloadBytes, float64(t.HotPayloadBytes))
 }
 
 // latencyHistogram turns per-bucket counts into Prometheus's cumulative form.

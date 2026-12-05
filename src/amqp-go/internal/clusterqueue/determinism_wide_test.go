@@ -81,7 +81,7 @@ type wideIssued struct {
 func newWideMachine(hot bool) *Machine {
 	m := Machine{}
 	if hot {
-		m = NewHotPayloadMachine(NewHotPayloadCache())
+		m = NewHotPayloadMachine(newHotPayloadCache())
 	}
 	return &m
 }

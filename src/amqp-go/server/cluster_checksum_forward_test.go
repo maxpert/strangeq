@@ -46,7 +46,7 @@ func (s *clusterCRCProofSource) JournalBodyCRC32C(offset int64, body []byte) (ui
 func TestClusterMachineForwardsChecksumResolverAndUsesItOnPublish(t *testing.T) {
 	for _, assignment := range []bool{false, true} {
 		t.Run(map[bool]string{false: "ordinary", true: "assignment"}[assignment], func(t *testing.T) {
-			cache := clusterqueue.NewHotPayloadCache()
+			cache := clusterqueue.NewShardedHotPayloadCache(clusterqueue.NodeHotPayloadBytes).ForShard(1)
 			machine := NewClusterHotPayloadMachine(cache)
 			if assignment {
 				machine = NewClusterHotPayloadMachine(cache)

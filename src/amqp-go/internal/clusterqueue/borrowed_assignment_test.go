@@ -14,7 +14,7 @@ func borrowedAssignmentFixture(t *testing.T, count int) (*Machine, *HotPayloadCa
 
 func borrowedAssignmentFixtureSize(t *testing.T, count, bodyBytes int) (*Machine, *HotPayloadCache, AssignmentRequest, []byte) {
 	t.Helper()
-	cache := NewHotPayloadCache()
+	cache := newHotPayloadCache()
 	m := new(NewHotPayloadMachine(cache))
 	declared := apply(t, m, QueueCommand{Kind: DeclareQueue, Queue: queueName})
 	require.NoError(t, declared.Err())
@@ -54,7 +54,7 @@ func TestBorrowedAssignmentPinsWholeBackingUntilLastBodyAfterAck(t *testing.T) {
 	require.Same(t, &entry.data[m.state.Queues[queueName].Sessions[1].Flights[1].cold.hotStart], &page.Items[0].Body[0])
 	charge := cache.bytes
 	require.Equal(t, entry.charge, charge)
-	require.Equal(t, 1, len(cache.pageSlots))
+	require.Equal(t, 1, len(cache.node.pageSlots))
 	for i := 1; i <= 2; i++ {
 		reply := apply(t, m, QueueCommand{Kind: AckMessage, Queue: queueName, Incarnation: request.Incarnation, Session: 1, Owner: request.Owner, Sequence: uint64(i), Attempt: AttemptID(i)})
 		require.NoError(t, reply.Err())
@@ -66,37 +66,44 @@ func TestBorrowedAssignmentPinsWholeBackingUntilLastBodyAfterAck(t *testing.T) {
 	page.Items[0].ReleaseBody()
 	lease.Release() // Idempotence is independent of the owning wrapper.
 	require.Equal(t, charge, cache.bytes)
-	require.Equal(t, 1, len(cache.pageSlots))
+	require.Equal(t, 1, len(cache.node.pageSlots))
 	page.Release()
 	require.Zero(t, cache.bytes)
 	require.Nil(t, entry.data)
-	require.Zero(t, len(cache.pageSlots))
+	require.Zero(t, len(cache.node.pageSlots))
 	page.Release()
 	require.Zero(t, cache.bytes)
 }
 
 func TestBorrowedAssignmentSaturatedPinsNeverWaitOrInflateBudget(t *testing.T) {
 	m, cache, request, body := borrowedAssignmentFixture(t, 2)
-	cache.limit = cache.bytes // Entire bucket consists of the one command.
+	// The one command fills the node, and another shard is below its floor:
+	// the command's shard is its only possible eviction victim.
+	cache.node.budget, cache.node.floor = cache.bytes, len(body)
 	page, err := borrowSelectedTestPage(m, request)
 	require.NoError(t, err)
 	entry := m.state.Queues[queueName].Sessions[1].Flights[1].cold.hotPayload
 	charge := cache.bytes
-	cold, err := (journalBodyOrigin{source: &hotPayloadSource{Reader: bytes.NewReader(body)}, hotPayloads: cache, state: &machineState{}}).message(99, body)
+	other := cache.node.ForShard(2)
+	cold, err := (journalBodyOrigin{source: &hotPayloadSource{Reader: bytes.NewReader(body)}, hotPayloads: other, state: &machineState{}}).message(99, body)
 	require.NoError(t, err)
 	require.Nil(t, cold.cold.hotPayload, "no free bytes means cold admission, with no copy or wait")
-	require.False(t, entry.linked)
+	require.True(t, entry.linked, "a loaned entry is never an eviction victim: unlinking it would free nothing")
 	require.NotNil(t, entry.data)
 	require.Equal(t, charge, cache.bytes)
-	require.Nil(t, cache.first)
+	require.Zero(t, other.bytes)
+	require.Same(t, entry, cache.first)
 	got, err := cold.delivery(1).appendBody(make([]byte, 0, len(body)), nil)
 	require.NoError(t, err)
 	require.Equal(t, body, got)
 	m.ReleaseJournalSources() // Close drops cache owners; loans remain valid.
+	require.False(t, entry.linked)
 	require.Equal(t, charge, cache.bytes)
+	require.EqualValues(t, charge, cache.node.used.Load())
 	require.Equal(t, body, page.Items[0].Body)
 	page.Release()
 	require.Zero(t, cache.bytes)
+	require.Zero(t, cache.node.used.Load())
 	require.Nil(t, entry.data)
 }
 
@@ -110,21 +117,21 @@ func TestBorrowedAssignmentPageSlotsMixedGateAndAuthorization(t *testing.T) {
 	}
 	_, err := borrowSelectedTestPage(m, request)
 	require.ErrorIs(t, err, errBorrowedAssignmentUnavailable)
-	require.Equal(t, maxHotAssignmentPages, len(cache.pageSlots))
+	require.Equal(t, maxHotAssignmentPages, len(cache.node.pageSlots))
 	for _, page := range pages {
 		page.Release()
 	}
-	require.Zero(t, len(cache.pageSlots))
+	require.Zero(t, len(cache.node.pageSlots))
 	bad := request
 	bad.Owner = "other"
 	_, err = borrowSelectedTestPage(m, bad)
 	require.ErrorIs(t, err, ErrSessionOwner)
-	require.Zero(t, len(cache.pageSlots))
+	require.Zero(t, len(cache.node.pageSlots))
 	second := m.state.Queues[queueName].Sessions[1].Flights[2]
 	cache.remove(second.cold)
 	_, err = borrowSelectedTestPage(m, request)
 	require.ErrorIs(t, err, errBorrowedAssignmentUnavailable)
-	require.Zero(t, len(cache.pageSlots), "a mixed page must return the slot without partial loans")
+	require.Zero(t, len(cache.node.pageSlots), "a mixed page must return the slot without partial loans")
 	first := m.state.Queues[queueName].Sessions[1].Flights[1]
 	require.Zero(t, first.cold.hotPayload.loans)
 	m.ReleaseJournalSources()
@@ -153,7 +160,7 @@ func TestSelectedAssignmentSmallEmptyAndPackedOwnTheirCopies(t *testing.T) {
 	require.Nil(t, page.Items[0].BodyLease)
 	page.Items[0].Body[0] ^= 1
 	require.Equal(t, body, m.state.Queues[queueName].Sessions[1].Flights[1].Body, "typed copied replies must not expose mutable queue storage")
-	require.Zero(t, len(cache.pageSlots))
+	require.Zero(t, len(cache.node.pageSlots))
 	empty := request
 	empty.After = 1
 	encode, size, err = m.CaptureLocalAssignmentPage(empty, true)
@@ -173,15 +180,15 @@ func TestSelectedAssignmentSmallEmptyAndPackedOwnTheirCopies(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, page.Items[0].Packed)
 	require.Nil(t, page.Items[0].BodyLease)
-	require.Zero(t, len(cache.pageSlots))
+	require.Zero(t, len(cache.node.pageSlots))
 	m.ReleaseJournalSources()
 }
 
 func TestSelectedAssignmentSaturatedFallbackFreezesItemsAndThrough(t *testing.T) {
 	m, cache, request, body := borrowedAssignmentFixture(t, 2)
 	source := m.state.Queues[queueName].Sessions[1].Flights[1].cold.source.(*ownedHotPayloadSource)
-	for range cap(cache.pageSlots) {
-		cache.pageSlots <- struct{}{}
+	for range cap(cache.node.pageSlots) {
+		cache.node.pageSlots <- struct{}{}
 	}
 	encode, size, err := m.CaptureLocalAssignmentPage(request, true)
 	require.NoError(t, err)
@@ -200,8 +207,8 @@ func TestSelectedAssignmentSaturatedFallbackFreezesItemsAndThrough(t *testing.T)
 	require.EqualValues(t, 1, source.reads.Load(), "only the item retired by ACK needs a journal read; the other retained span stays hot")
 	_, err = encode()
 	require.ErrorIs(t, err, ErrInvalidCommand, "one capture transfers ownership only once")
-	for range cap(cache.pageSlots) {
-		<-cache.pageSlots
+	for range cap(cache.node.pageSlots) {
+		<-cache.node.pageSlots
 	}
 	m.ReleaseJournalSources()
 	require.Zero(t, cache.bytes)
@@ -218,7 +225,7 @@ func TestSelectedAssignmentColdOversizedFirstAndCorruptionRelease(t *testing.T) 
 	require.Len(t, page.Items, 1)
 	require.Equal(t, body, page.Items[0].Body)
 	require.Nil(t, page.Items[0].BodyLease)
-	require.Zero(t, len(cache.pageSlots))
+	require.Zero(t, len(cache.node.pageSlots))
 	cold := m.state.Queues[queueName].Sessions[1].Flights[1].cold
 	cache.remove(cold)
 	stored := make([]byte, cold.offset+int64(cold.size))
@@ -231,7 +238,7 @@ func TestSelectedAssignmentColdOversizedFirstAndCorruptionRelease(t *testing.T) 
 	page, err = encode()
 	require.ErrorContains(t, err, "checksum mismatch")
 	require.Nil(t, page)
-	require.Zero(t, len(cache.pageSlots))
+	require.Zero(t, len(cache.node.pageSlots))
 	m.ReleaseJournalSources()
 	require.Zero(t, cache.bytes)
 }
@@ -279,7 +286,7 @@ func TestSelectedAssignmentPlainCopyDoesNotReleaseOutstandingLoanCharge(t *testi
 	require.Equal(t, charge, cache.bytes, "a prior lease keeps the complete backing charged after ACK")
 	loan.Release()
 	require.Zero(t, cache.bytes)
-	require.Zero(t, len(cache.pageSlots))
+	require.Zero(t, len(cache.node.pageSlots))
 }
 
 func TestSelectedAssignmentMixedFallbackReadsOnlyEvictedItem(t *testing.T) {
@@ -305,8 +312,8 @@ func TestSelectedAssignmentMixedFallbackReadsOnlyEvictedItem(t *testing.T) {
 func TestSelectedAssignmentPageBudgetFallbackUsesHotMemory(t *testing.T) {
 	m, cache, request, body := borrowedAssignmentFixture(t, 2)
 	source := m.state.Queues[queueName].Sessions[1].Flights[1].cold.source.(*ownedHotPayloadSource)
-	for range cap(cache.pageSlots) {
-		cache.pageSlots <- struct{}{}
+	for range cap(cache.node.pageSlots) {
+		cache.node.pageSlots <- struct{}{}
 	}
 	encode, size, err := m.CaptureLocalAssignmentPage(request, true)
 	require.NoError(t, err)
@@ -316,8 +323,8 @@ func TestSelectedAssignmentPageBudgetFallbackUsesHotMemory(t *testing.T) {
 	require.Len(t, page.Items, 2)
 	require.Nil(t, page.Items[0].BodyLease)
 	require.Zero(t, source.reads.Load(), "a full loan budget must not reread hot items from disk")
-	for range cap(cache.pageSlots) {
-		<-cache.pageSlots
+	for range cap(cache.node.pageSlots) {
+		<-cache.node.pageSlots
 	}
 	m.ReleaseJournalSources()
 	require.Zero(t, cache.bytes)

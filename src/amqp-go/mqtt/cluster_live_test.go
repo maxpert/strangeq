@@ -54,7 +54,7 @@ func newDurableMQTTServer(t *testing.T, node *cluster.Node, authenticator mqtt.A
 
 func TestClusteredMQTTPersistenceSurvivesBrokerRestart(t *testing.T) {
 	dir := t.TempDir()
-	cache := clusterqueue.NewShardedHotPayloadCache()
+	cache := clusterqueue.NewShardedHotPayloadCache(clusterqueue.NodeHotPayloadBytes)
 	cfg := cluster.Config{
 		Directory: filepath.Join(dir, "cluster"), Shards: 1,
 		EnableMQTTGroup: true, ProcessDurability: true,
@@ -89,7 +89,7 @@ func TestClusteredMQTTPersistenceSurvivesBrokerRestart(t *testing.T) {
 	require.NoError(t, srv.Stop())
 	require.NoError(t, node.Close())
 
-	cache = clusterqueue.NewShardedHotPayloadCache()
+	cache = clusterqueue.NewShardedHotPayloadCache(clusterqueue.NodeHotPayloadBytes)
 	cfg.NewMachine = func(shard uint64) clusterraft.Machine {
 		return server.NewClusterHotPayloadMachine(cache.ForShard(shard))
 	}

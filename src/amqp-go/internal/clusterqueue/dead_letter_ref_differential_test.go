@@ -337,7 +337,7 @@ func restoreLike(t *testing.T, f *spliceFix) {
 	var m Machine
 	switch {
 	case f.opts.hot:
-		f.cache = NewHotPayloadCache()
+		f.cache = newHotPayloadCache()
 		m = NewHotPayloadMachine(f.cache)
 	}
 	require.NoError(t, m.RestoreRefs(state, refs, rj.spanHolds()))

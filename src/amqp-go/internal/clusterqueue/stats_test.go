@@ -91,7 +91,7 @@ func TestIO0DeliverySourcesCounted(t *testing.T) {
 	})
 
 	t.Run("hot", func(t *testing.T) {
-		cache := NewHotPayloadCache()
+		cache := newHotPayloadCache()
 		machine, session := claimBatchFixture(t, 2)
 		machine.hotPayloads = cache
 		first, second := bytes.Repeat([]byte{0xa1}, 64<<10), bytes.Repeat([]byte{0x36}, 64<<10)

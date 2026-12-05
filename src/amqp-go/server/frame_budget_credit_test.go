@@ -142,7 +142,7 @@ func (m gatedClusterMachine) ApplyJournaledReply(data []byte, wantReply bool, so
 // parked reader resumes only on a budget wake.
 func serveGatedProcessNode(t *testing.T, gate *applyGate) (*Server, string) {
 	t.Helper()
-	hot := clusterqueue.NewShardedHotPayloadCache()
+	hot := clusterqueue.NewShardedHotPayloadCache(clusterqueue.NodeHotPayloadBytes)
 	node, err := cluster.OpenLocal(cluster.Config{
 		Directory: t.TempDir(), Shards: 1, ProcessDurability: true,
 		NewMachine: func(shard uint64) clusterraft.Machine {

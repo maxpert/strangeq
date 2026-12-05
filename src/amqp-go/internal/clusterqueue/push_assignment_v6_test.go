@@ -103,7 +103,7 @@ func TestLocalAssignmentPageCarriesReady(t *testing.T) {
 func defaultMachines() map[string]func() *Machine {
 	return map[string]func() *Machine{
 		"default":     func() *Machine { return &Machine{} },
-		"hot payload": func() *Machine { return new(NewHotPayloadMachine(NewHotPayloadCache())) },
+		"hot payload": func() *Machine { return new(NewHotPayloadMachine(newHotPayloadCache())) },
 	}
 }
 
