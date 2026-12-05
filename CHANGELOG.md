@@ -5,12 +5,19 @@
 ## [0.16.0] - date TBD
 
 This is the first release with the Raft journal engine, clustering and MQTT in the
-release archives. Against RabbitMQ 4.4.1 on the same machine and RAM disk, with
-RabbitMQ's own PerfTest and omq clients, StrangeQ's median confirm latency at equal
-load is lower in every workload measured: at 1 KiB, about 100 times lower on one node
-and 14 times lower on a 3-node cluster. Its p99 is lower in four of six workloads and
-within 5% and 8% of RabbitMQ's in the other two. At maximum rate, AMQP throughput is
-1.1x to 3.1x RabbitMQ's, and peak memory per node is 1.25x to 20x lower. See [Benchmarks](docs/BENCHMARKS.md#rabbitmq-44-head-to-head-december-2026).
+release archives. It was measured against RabbitMQ 4.4.1 on the same machine and RAM
+disk, with RabbitMQ's own PerfTest and omq clients, and with StrangeQ held at the
+highest rate RabbitMQ sustains in each workload. StrangeQ's median publisher confirm
+latency is lower in all five AMQP workloads, by 1.25 to 108 times: 108 times on one
+node and 14 times on a 3-node cluster with 1 KiB messages. Its p99 is lower in four of
+them and level (within 0.5%) in the fifth. RabbitMQ is at its limit at those rates, so
+part of its latency is queueing in the client. For MQTT 3.1.1 at 1,000 msg/s,
+StrangeQ's median PUBACK latency is 5% lower and its p99 is 10% higher. At maximum
+rate, AMQP throughput is 1.26x to 3.06x RabbitMQ's: 265,604 msg/s on one node and
+91,202 msg/s on a 3-node cluster. StrangeQ stays at roughly 120 to 520 MiB per node
+in every workload, 1.5x to 4.2x less than RabbitMQ at maximum rate, and 14x less in the
+3-node 1 KiB workload, where RabbitMQ's queue was growing. See
+[Benchmarks](docs/BENCHMARKS.md#rabbitmq-44-head-to-head-december-2026).
 
 ### Added
 
@@ -35,14 +42,14 @@ within 5% and 8% of RabbitMQ's in the other two. At maximum rate, AMQP throughpu
   is unknown, the broker asks the shard what it stored, acks that, and resends the rest.
 - Memory and disk alarms always run, as in RabbitMQ.
 - Cluster observation, preflight plans, and management operations for draining,
-  removing, and rebalancing brokers. Compatible peers can negotiate a configured
-  protocol version range during rolling upgrades.
+  removing, and rebalancing brokers. Peers can negotiate a configured protocol
+  version range during rolling upgrades between 0.16.x builds.
 - MQTT 3.1.1 and 5.0 over TCP/TLS and WebSockets, with HTTP publish, retained
   message management, and SSE subscriptions. Raft backs persistent sessions and
   retained messages. Regular and shared subscriptions route across peers, and
   the broker recovers stored Wills after an abrupt restart. See the
   [MQTT support matrix](docs/MQTT.md#support-matrix) and
-  [MQTT benchmark results](docs/BENCHMARKS.md#mqtt-5-head-to-head).
+  [MQTT benchmark results](docs/BENCHMARKS.md#rabbitmq-44-head-to-head-december-2026).
 - Opt-in AMQP and MQTT bridging with `mqtt.bridge_enabled` and dedicated
   `mqtt.ingress` and `mqtt.egress` exchanges.
 - Replicated user, permission, MQTT ACL, and API key provisioning. Management
@@ -95,14 +102,14 @@ within 5% and 8% of RabbitMQ's in the other two. At maximum rate, AMQP throughpu
   of 50 ms.
 - `src/amqp-go/benchmark/native.py` runs the published head-to-head against RabbitMQ:
   both brokers as local processes, each run on a fresh RAM disk, driven by RabbitMQ's
-  PerfTest and omq, with the latency cells run at equal load.
-  `src/amqp-go/benchmark/matrix.py` runs the wider screening matrix.
+  PerfTest and omq, with StrangeQ's latency runs held at the highest rate RabbitMQ
+  sustains. `src/amqp-go/benchmark/matrix.py` runs a wider set of workloads.
 
 ### Changed
 
 - A cluster shard leader sends new entries to its followers while its own journal write
   is in flight, instead of waiting for that write to finish. Proposal-to-send wait at
-  the leader fell from about 0.5 ms to 13 µs (p50) on the 3-node 1 KiB latency cells,
+  the leader fell from about 0.5 ms to 13 µs (p50) on the 3-node 1 KiB latency runs,
   and leader syncs per entry did not rise. The journal gets the same records in the same
   order. Sole voters and control groups are unchanged, and a leader whose disk stalls
   still goes silent after one heartbeat interval.
@@ -137,8 +144,8 @@ within 5% and 8% of RabbitMQ's in the other two. At maximum rate, AMQP throughpu
   machine, process recovery roots and the ref snapshot header. Each record frame carries its kind
   at byte 1, and every decoder checks lengths before it allocates. Publish batches share repeated
   envelope headers through a per-batch dictionary, so each header is stored once per batch. On
-  the 1 KiB cells the journal writes about 70 B less per message (-6%), settle entries are about
-  half the size, and the 3-node 64 KiB dead-letter cell confirms 7% faster. The queue machine has
+  the 1 KiB runs the journal writes about 70 B less per message (-6%), settle entries are about
+  half the size, and the 3-node 64 KiB dead-letter workload confirms 7% faster. The queue machine has
   one format, and the upgrade command and old snapshot paths are gone.
 
 - The Raft journal syncs the way RabbitMQ quorum queues do: `F_BARRIERFSYNC` on macOS
@@ -472,6 +479,13 @@ within 5% and 8% of RabbitMQ's in the other two. At maximum rate, AMQP throughpu
 - An MQTT client connecting while its session queue's shard moved to its preferred
   leader could get `0x88 Server unavailable`. The queue declare is now retried while
   its outcome is unknown.
+- MQTT 5 clients that send Request Problem Information, Request Response Information
+  or Authentication Data in CONNECT are accepted, as in RabbitMQ. Before, the
+  connection was closed as malformed. A CONNECT with an Authentication Method gets
+  CONNACK `0x8C Bad authentication method`, as in RabbitMQ.
+- An MQTT session queue is no longer recreated by a stale connect after a clean-start
+  takeover, when the connecting node can see the takeover. A connection replaced
+  while it is still connecting is closed without a CONNACK, as in RabbitMQ.
 - A leadership transfer to a live, caught-up peer could be refused with "learner has
   not caught up". Peers heard from within one election timeout now count as live.
 - A journal write failure could crash a cluster node instead of stopping the group
@@ -485,31 +499,30 @@ within 5% and 8% of RabbitMQ's in the other two. At maximum rate, AMQP throughpu
 
 ### Upgrade notes
 
-- A replicated publish batch may now hold a single record. Older builds refuse such
-  batches, so upgrade every broker in a cluster before relying on mixed versions.
-- The unified journal needs a fresh directory when migrating from legacy
-  standalone WAL storage. Startup refuses that older storage format.
-- The current Raft command epoch requires peer protocol 177 or later. Existing
-  io8b and io8c journals open in place and advance their storage marker to io8d
-  before Raft groups open. Earlier journal markers and unsupported storage modes
-  are refused. Once upgraded, the directory requires a build that understands
-  io8d.
-- Peer protocol negotiation supports rolling upgrades between compatible builds.
-  On-disk format changes can still require a separate migration and prevent
-  downgrade. See [Upgrades](docs/CLUSTERING.md#upgrades-and-cluster-administration).
-- Raft journal checkpoints written by earlier builds of this release are refused with
-  a corrupt-journal error ("trailing pin bytes"). Start such a node from a fresh
-  journal directory.
+- From v0.15.0 or earlier releases: the legacy WAL storage is gone and is not migrated.
+  A `storage.path` holding `wal/`, `metadata/` or `segments/` is refused at startup.
+  Drain your queues, then start 0.16.0 on a fresh `storage.path`.
+- `storage.durability: none` is refused at startup. Use `process` (single node only) for
+  the closest behaviour, or remove the key for the `barrier` default.
+- Retired 0.15.0 keys stop the broker at startup with a message naming the key:
+  `storage.crccheck` and the legacy engine settings (`engine.wal_*`, `engine.segment_*`,
+  `engine.compaction_*`, `engine.hot_cache_*`, `engine.max_queue_backlog`,
+  `engine.unsafe_recovery`, `engine.shared_body_*` and `engine.unlimited_prefetch_cap`).
+  Remove them. Only `engine.consumer_select_timeout_ms` and
+  `engine.consumer_max_batch_size` remain.
+- `resource_alarms.enabled` is reported as an unknown key and ignored, since the alarms
+  always run.
+- Memory and disk alarms now always run with RabbitMQ's defaults (watermark 0.6, disk
+  free limit 50,000,000 bytes). In 0.15.0 they were off.
+- Raft data directories written by any source build before 0.16.0 are refused (shard
+  snapshot format 2, queue machine format 8, or "trailing pin bytes" checkpoints). Start
+  those nodes from a fresh directory.
+- 0.16.0 peers don't talk to any earlier build: stop every node of a source-built
+  cluster and upgrade them together. Peer protocol negotiation
+  (`cluster.min_peer_protocol_version` / `max_peer_protocol_version`) applies to rolling
+  upgrades between 0.16.x builds that share a protocol range.
 - Keep broker clocks in sync with NTP. A broker whose clock runs far ahead can't settle
   unknown publish outcomes until real time catches up, so those publishes are nacked.
-
-- A cluster data directory written by an earlier build from source holds shard
-  snapshots in format 2, which this release refuses. Start such a node from a fresh
-  directory. Peers on the new Raft streams don't talk to older builds, so upgrade every
-  node of a cluster together. A node without the new dead-letter handling holds
-  at-most-once dead letters until every node is upgraded.
-- `resourcealarms.enabled` is gone, since the alarms always run. A config that still
-  sets it starts, and the key is reported as unknown.
 
 ## [0.15.0] - 2026-11-09
 

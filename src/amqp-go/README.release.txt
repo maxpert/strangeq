@@ -36,8 +36,9 @@ exposing the broker to a network.
 
 ## Environment variables
 
-Every setting can be overridden with AMQP_<SECTION>_<KEY>, with or without
---config. Precedence: defaults -> file -> env -> explicit flags.
+Settings can be overridden with AMQP_<SECTION>_<KEY>
+(AMQP_MANAGEMENT_<SUB>_<KEY> for nested management settings), with or
+without --config. Precedence: defaults -> file -> env -> explicit flags.
 
   AMQP_NETWORK_ADDRESS=0.0.0.0:5672 ./amqp-server
   AMQP_STORAGE_PATH=/var/lib/amqp ./amqp-server --config config.yaml
@@ -78,8 +79,8 @@ Options:
   --management-port int
         Management API port (default from config: 15672)
   --initialize-cluster
-        Initialize fresh data on an original cluster voter (first start of
-        a cluster's seed nodes)
+        Initialize fresh storage for an original cluster voter (a seed node)
+        and exit. Run once per seed node, then start it without the flag.
   --healthcheck
         Probe the local /health endpoint and exit 0/1 (container use)
   -h
