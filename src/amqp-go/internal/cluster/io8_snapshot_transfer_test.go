@@ -17,6 +17,11 @@ import (
 // envelope. The dictionary counters only count at apply, and a restarted follower replays its own
 // log, so they are checked on the leader; the split count is what shows the install restored
 // headed messages.
+//
+// Leadership can move while the follower is down, as reconcile moves it to the preferred node, so
+// the follower may return to a node other than the one that led the batches. The follower here is
+// the preferred node, which leaves reconcile no caught-up target while it is down, and the test
+// moves leadership to the other running node itself before the follower returns.
 func TestIO8DictSnapshotTransfer(t *testing.T) {
 	const perBatch, acked, batches = 64, 100, 8
 	prefix := io8DictPrefix("io8.transfer")
@@ -27,25 +32,32 @@ func TestIO8DictSnapshotTransfer(t *testing.T) {
 	for i := range c.nodes {
 		c.start(i)
 	}
+	followerID := desiredMembers(c.nodes[0].view(), 1)[0]
+	followerIndex := int(followerID - 1)
 	leaderIndex := c.leader()
-	followerIndex := (leaderIndex + 1) % 3
-	leader, followerID := c.nodes[leaderIndex], c.cfgs[followerIndex].Peer.ID
+	leader := c.nodes[leaderIndex]
 	s := openQueueSession(t, leader, "dict-transfer")
 	total := io8DictBatches(t, s, leader, 0, 1, perBatch, prefix)
 	c.waitCaughtUp(followerIndex, leaderIndex)
 	lastSeen := c.nodes[followerIndex].group(1).Status().Applied
 
 	c.stop(followerIndex)
+	leaderIndex = c.leader()
+	leader = c.nodes[leaderIndex]
 	total = io8DictBatches(t, s, leader, total, batches, perBatch, prefix)
 	requireEnvelopes(t, s, leader, prefix, 0, acked)
 
-	leaderIndex = c.leader()
-	leader = c.nodes[leaderIndex]
-	stats := io8QueueStats(t, leader)
+	stats := io8QueueStats(t, c.nodes[c.leader()])
 	require.Positive(t, stats.DictBatches, "the batches must have taken the dictionary encoding")
 	require.Positive(t, stats.DictHeadedRecords)
-	require.NoError(t, leader.group(1).Snapshot(t.Context()))
-	require.Greater(t, leader.group(1).Status().Applied, lastSeen, "the checkpoint must be past the follower's last index")
+	require.Greater(t, c.compactRunning(), lastSeen, "the checkpoints must be past the follower's last index")
+	leaderIndex = c.leader()
+	other := 3 - followerIndex - leaderIndex
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	require.NoError(t, c.nodes[leaderIndex].group(1).TransferLeadership(ctx, c.cfgs[other].Peer.ID))
+	cancel()
+	require.Eventually(t, func() bool { return c.leader() == other }, 10*time.Second, 20*time.Millisecond)
+	leaderIndex = other
 
 	follower := c.start(followerIndex)
 	require.Eventually(t, func() bool { return follower.Ready() == nil && follower.group(1) != nil }, 60*time.Second, 50*time.Millisecond)

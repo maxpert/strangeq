@@ -251,6 +251,32 @@ func (c *queueCluster) waitCaughtUp(follower, leader int) {
 	}, 60*time.Second, 50*time.Millisecond)
 }
 
+// compactRunning checkpoints shard 1 on every running node once it has applied
+// the highest commit any of them knows, and returns that index. Every entry a
+// stopped node holds precedes what was committed after it stopped, so the log
+// it would need is compacted wherever leadership is when it returns, and a
+// snapshot is its only way back. A routine checkpoint is background work and
+// may not have run, and a node that has not applied the index would
+// checkpoint short of it.
+func (c *queueCluster) compactRunning() uint64 {
+	c.t.Helper()
+	var index uint64
+	for _, n := range c.nodes {
+		if n != nil {
+			index = max(index, n.group(1).Status().Commit)
+		}
+	}
+	for _, n := range c.nodes {
+		if n == nil {
+			continue
+		}
+		g := n.group(1)
+		require.Eventually(c.t, func() bool { return g.Status().Applied >= index }, 30*time.Second, 10*time.Millisecond)
+		require.NoError(c.t, g.Snapshot(c.t.Context()))
+	}
+	return index
+}
+
 func queueBodies(first, count, size int) [][]byte {
 	out := make([][]byte, count)
 	for i := range out {
@@ -352,16 +378,7 @@ func TestFollowerCatchesUpByTokenSnapshot(t *testing.T) {
 	}
 	require.Greater(t, int64(published)*bodySize, int64(2*clusterwire.MaxSnapshotChunkData))
 
-	// The routine checkpoint is background work and may not have run yet, in
-	// which case the follower would catch up by log replay. Checkpoint both
-	// running nodes now, so the log below the follower's index is compacted
-	// away wherever leadership is when it returns, and a snapshot is the only
-	// way to catch up.
-	for i, n := range c.nodes {
-		if i != followerIndex {
-			require.NoError(t, n.group(1).Snapshot(t.Context()))
-		}
-	}
+	c.compactRunning()
 
 	restarted := c.start(followerIndex)
 	require.Eventually(t, func() bool { return restarted.Ready() == nil && restarted.group(1) != nil }, 40*time.Second, 50*time.Millisecond)

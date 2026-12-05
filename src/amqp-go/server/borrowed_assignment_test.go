@@ -240,6 +240,13 @@ func TestBorrowedAssignmentNormalLocalDeliveryAndConnectionClose(t *testing.T) {
 			go func() { srv.consumerDeliveryLoop(srv.runtimeFor(conn)); close(done) }()
 			require.Eventually(t, func() bool { return peer.acquired.Load() > 0 }, 10*time.Second, time.Millisecond)
 			if fail {
+				// The loop learns of the close only from a write that fails:
+				// nothing marks this connection closed, and the unregister
+				// below drains the deliveries it has not taken. One byte read
+				// shows it is writing the first batch, with its loans unsent.
+				require.NoError(t, client.SetReadDeadline(time.Now().Add(10*time.Second)))
+				_, err := client.Read(make([]byte, 1))
+				require.NoError(t, err)
 				require.NoError(t, client.Close())
 			} else {
 				require.Eventually(t, func() bool { return peer.released.Load() == int32(count) }, 10*time.Second, time.Millisecond)

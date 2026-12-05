@@ -203,3 +203,92 @@ func TestClassicSessionQueueSettlesOnTheNextClaim(t *testing.T) {
 	require.LessOrEqual(t, tail, DefaultPrefetch, "only the last page's PUBACKs settle on their own")
 	require.Positive(t, folded, "PUBACKs ride the next claim")
 }
+
+// A PUBACK that arrives after the settlement worker last took its PUBACKs
+// rides the next claim, however late the worker reaches the settlement it
+// makes on its own, whenever a claim with room is coming: the queue has more
+// ready, the worker claims next, or a claim is requested. Each case stands
+// where a starved worker stands, holding deliveryMu, and hands it the PUBACK
+// just before that settlement; then the worker takes its next step.
+func TestClassicSessionQueueLeavesALatePubAckToTheNextClaim(t *testing.T) {
+	cases := []struct {
+		name string
+		// claiming is what the worker passes: it claims next.
+		claiming bool
+		// requested marks a claim requested and not yet taken by the worker.
+		requested bool
+		// next is the worker's next step once it lets go of deliveryMu.
+		next func(*testing.T, *Server, *clientSession)
+	}{
+		{name: "more_ready", next: func(_ *testing.T, s *Server, sess *clientSession) {
+			s.scheduleOfflineWork(sess, offlineAckRequested) // the PUBACK's own wake
+		}},
+		{name: "claiming", claiming: true, next: func(t *testing.T, s *Server, sess *clientSession) {
+			require.True(t, s.refillOffline(sess))
+		}},
+		{name: "claim_requested", requested: true, next: func(_ *testing.T, s *Server, sess *clientSession) {
+			s.scheduleOfflineWork(sess, offlineClaimRequested)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h, recorder := startRecordedClassicMQTT(t)
+
+			const clientID, topic = "classic-late", "classic/late"
+			expiry := uint32(60)
+			sub, subReader := h.connect(t, clientID, &Properties{SessionExpiryInterval: &expiry})
+			h.subscribe(t, sub, subReader, clientID, topic)
+			pub, pubReader := h.dial(t, "classic-late-publisher", 0)
+			for id := uint16(1); id <= DefaultPrefetch+1; id++ {
+				require.NoError(t, WritePacket(pub, &PublishPacket{Topic: topic, QoS: 1, PacketID: id, Payload: []byte{byte(id)}}, ProtocolMQTT50))
+				reply, err := ReadPacket(pubReader, ProtocolMQTT50, DefaultMaxPacketSize)
+				require.NoError(t, err)
+				require.Equal(t, ReasonSuccess, reply.(*PubAckPacket).ReasonCode)
+			}
+			var first *PublishPacket
+			for i := 1; i <= DefaultPrefetch; i++ {
+				delivery, err := ReadPacket(subReader, ProtocolMQTT50, DefaultMaxPacketSize)
+				require.NoError(t, err)
+				if first == nil {
+					first = delivery.(*PublishPacket)
+				}
+			}
+			sess := h.session(t, clientID)
+			require.Eventually(t, func() bool {
+				sess.deliveryMu.Lock()
+				defer sess.deliveryMu.Unlock()
+				return sess.offlineMore && sess.offlineWork.Load() == 0
+			}, 5*time.Second, time.Millisecond, "the full window leaves the last message in the queue, and the worker is idle")
+
+			mark := recorder.mark()
+			sess.deliveryMu.Lock()
+			if !tc.claiming && !tc.requested {
+				require.True(t, sess.offlineMore)
+			} else {
+				// The worker's last page showed nothing more: the last
+				// message was published after it.
+				sess.offlineMore = false
+			}
+			if tc.requested {
+				sess.offlineWork.Or(offlineClaimRequested)
+			}
+			queued := queueOfflineAck(sess, first.PacketID, true)
+			settled, err := h.srv.flushOfflineAcksLocked(sess, tc.claiming)
+			sess.deliveryMu.Unlock()
+			require.True(t, queued)
+			require.NoError(t, err)
+			require.False(t, settled, "a PUBACK settled on its own commit while a claim could carry it")
+			require.Empty(t, recorder.since(mark))
+
+			tc.next(t, h.srv, sess)
+			require.NoError(t, sub.SetReadDeadline(time.Now().Add(5*time.Second)))
+			delivery, err := ReadPacket(subReader, ProtocolMQTT50, DefaultMaxPacketSize)
+			require.NoError(t, err)
+			require.Equal(t, []byte{byte(DefaultPrefetch + 1)}, delivery.(*PublishPacket).Payload)
+			after := recorder.since(mark)
+			require.NotEmpty(t, after)
+			require.Equal(t, sessionCommand{kind: clusterqueue.AckAndClaim, settles: 1}, after[0],
+				"the late PUBACK's settlement must ride the replacement's claim")
+		})
+	}
+}

@@ -92,17 +92,10 @@ func (s *Server) refillOfflineAcking(sess *clientSession) (ok, folded bool) {
 	}
 	window := s.outboundWindow(sess)
 	classic := s.creditAtPubAck()
-	fold := classic && !s.clusterOfflineQueue().broker.SupportsQueuePush()
+	fold := s.foldsOfflineAcks()
 	for batches := 0; batches < maxOfflineReplayBatches; batches++ {
 		sess.inflightMu.Lock()
-		// Session-queue QoS 0 deliveries hold credit until they are written.
-		unacked := len(sess.offlineDeliveries) + len(sess.offlineQoS0)
-		if classic {
-			// PUBACKed deliveries wait only for their settlement to commit.
-			unacked -= len(sess.offlineAcks)
-		}
-		room := min(window-unacked, int(sess.receiveMaximum)-len(sess.qos2Sent))
-		pendingLive := len(sess.pendingQoS2) != 0
+		room, pendingLive := offlineRoomLocked(sess, window, classic)
 		sess.inflightMu.Unlock()
 		if room <= 0 || pendingLive {
 			// The ACK path refills after older deliveries release credit.
@@ -114,7 +107,7 @@ func (s *Server) refillOfflineAcking(sess *clientSession) (ok, folded bool) {
 		var run offlineAckRun
 		var acks []uint64
 		if fold && !folded {
-			acks = run.take(sess)
+			acks = run.take(sess, 0)
 		}
 		ctx, cancel := s.storeContext()
 		queued, more, acked, err := s.drainOfflineWithReady(ctx, sess, room, acks)
@@ -201,6 +194,25 @@ func (s *Server) drainOfflineWithReady(
 	return queued, len(queued) != 0, 0, err
 }
 
+// offlineRoomLocked is how many more queue messages sess has credit for, and
+// whether live QoS 2 deliveries wait to be sent ahead of them. The caller holds
+// inflightMu.
+func offlineRoomLocked(sess *clientSession, window int, classic bool) (room int, pendingLive bool) {
+	// Session-queue QoS 0 deliveries hold credit until they are written.
+	unacked := len(sess.offlineDeliveries) + len(sess.offlineQoS0)
+	if classic {
+		// PUBACKed deliveries wait only for their settlement to commit.
+		unacked -= len(sess.offlineAcks)
+	}
+	return min(window-unacked, int(sess.receiveMaximum)-len(sess.qos2Sent)), len(sess.pendingQoS2) != 0
+}
+
+// foldsOfflineAcks reports whether a session queue's claims carry its PUBACKs:
+// they return credit on receipt and the queue serves claims.
+func (s *Server) foldsOfflineAcks() bool {
+	return s.creditAtPubAck() && !s.clusterOfflineQueue().broker.SupportsQueuePush()
+}
+
 // creditAtPubAck reports whether a PUBACK returns its delivery's credit on
 // receipt, as RabbitMQ classic queues do, rather than when the settlement
 // commits. A message whose settlement did not commit is redelivered after a
@@ -222,7 +234,7 @@ func (s *Server) releaseOfflineReservations(sess *clientSession) {
 	// Wait for an in-progress refill and settle received PUBACKs before release.
 	sess.deliveryMu.Lock()
 	for {
-		flushed, err := s.flushOfflineAcksLocked(sess)
+		flushed, err := s.flushOfflineAcksLocked(sess, false)
 		if !flushed || err != nil {
 			break
 		}
@@ -388,7 +400,7 @@ func (s *Server) advanceOffline(sess *clientSession, claimRequested bool) bool {
 	}
 	settled := false
 	for {
-		flushed, err := s.flushOfflineAcksLocked(sess)
+		flushed, err := s.flushOfflineAcksLocked(sess, claimRequested)
 		if err != nil {
 			return false
 		}
@@ -437,9 +449,24 @@ func clampMessageExpirySeconds(seconds int64) uint32 {
 // Retain packet IDs and reservations until database acknowledgment, so
 // graceful shutdown can settle earlier PUBACKs and written QoS 0 deliveries
 // before requeueing the rest.
-func (s *Server) flushOfflineAcksLocked(sess *clientSession) (bool, error) {
+//
+// PUBACKs settle here, on their own commit, only when no claim that can carry
+// them is coming. While the session is open and a claim has room, they stay
+// for the next one, however late the worker gets here after its last: when
+// the caller claims next (claiming), when a claim is requested, and when the
+// queue has more ready, since each PUBACK woke the worker, which claims with it.
+func (s *Server) flushOfflineAcksLocked(sess *clientSession, claiming bool) (bool, error) {
+	carryWindow := 0
+	select {
+	case <-sess.done:
+	default:
+		coming := claiming || sess.offlineMore || sess.offlineWork.Load()&offlineClaimRequested != 0
+		if coming && s.foldsOfflineAcks() {
+			carryWindow = s.outboundWindow(sess)
+		}
+	}
 	var run offlineAckRun
-	deliveries := run.take(sess)
+	deliveries := run.take(sess, carryWindow)
 	if len(deliveries) == 0 {
 		return false, nil
 	}
@@ -466,10 +493,19 @@ type offlineAckRun struct {
 
 // take fills the run and returns its delivery IDs. Only the deliveryMu holder
 // removes from the session's lists, so the run stays their head until finish.
-func (r *offlineAckRun) take(sess *clientSession) []uint64 {
+// A positive carryWindow is the window of a claim that carries PUBACKs: while
+// that claim has room, the run leaves them to it. The check and the take are
+// one step under inflightMu, so a PUBACK that arrives in between cannot slip
+// into a settlement of its own.
+func (r *offlineAckRun) take(sess *clientSession, carryWindow int) []uint64 {
 	sess.inflightMu.Lock()
 	defer sess.inflightMu.Unlock()
 	r.acks = min(len(sess.offlineAcks), len(r.deliveries))
+	if carryWindow > 0 {
+		if room, pendingLive := offlineRoomLocked(sess, carryWindow, true); room > 0 && !pendingLive {
+			r.acks = 0
+		}
+	}
 	for i, id := range sess.offlineAcks[:r.acks] {
 		r.deliveries[i] = sess.offlineDeliveries[id].deliveryID
 	}
