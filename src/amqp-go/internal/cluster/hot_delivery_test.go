@@ -39,6 +39,19 @@ func hotCluster(t *testing.T) (c *queueCluster, leader int) {
 	return c, leader
 }
 
+// deliveryStats sums every node's queue machine counters. Only the node that
+// leads the shard when a claim applies encodes its reply, and leadership can
+// move during a test (an early re-election), so one node's counters can hold
+// part of the deliveries. Every node applies the same entries into its own
+// cache, so the sum counts each delivery exactly once wherever it was served.
+func (c *queueCluster) deliveryStats() clusterqueue.QueueStats {
+	var sum clusterqueue.QueueStats
+	for i := range c.nodes {
+		sum = sum.Add(c.machine(i).QueueStats())
+	}
+	return sum
+}
+
 // leadTo makes node i the leader of shard 1. It asks whichever node leads to
 // hand over until i itself reports that it leads: a transfer that completes
 // inside its own call can still answer ErrNotLeader, so the outcome is read
@@ -72,7 +85,7 @@ func TestBarrierClusterDeliversACommittedLargeBodyFromMemory(t *testing.T) {
 	s.publish(n, want)
 
 	require.Equal(t, want, s.consume(n, 1))
-	stats := c.machine(leader).QueueStats()
+	stats := c.deliveryStats()
 	require.Equal(t, clusterqueue.ReadCount{Bodies: 1, Bytes: 64 << 10}, stats.DeliveryHot, "the committed body is delivered from memory")
 	require.Zero(t, stats.DeliveryCold.Bodies, "nothing is read back from the journal")
 }
@@ -99,14 +112,38 @@ func TestBarrierClusterReadsAnEvictedBodyBackAfterACheckpoint(t *testing.T) {
 	c.compactRunning()
 
 	require.Equal(t, want[:1], s.consume(n, 1))
-	stats := c.machine(leader).QueueStats()
+	stats := c.deliveryStats()
 	require.Equal(t, clusterqueue.ReadCount{Bodies: 1, Bytes: bodySize}, stats.DeliveryCold, "the evicted first body is read back")
 	require.Zero(t, stats.DeliveryHot.Bodies)
 
 	require.Equal(t, want[1:], s.consumeBatched(n, len(want)-1), "every body is exact, wherever it was read from")
-	stats = c.machine(leader).QueueStats()
+	stats = c.deliveryStats()
 	require.EqualValues(t, len(want), stats.DeliveryHot.Bodies+stats.DeliveryCold.Bodies)
 	require.GreaterOrEqual(t, stats.DeliveryHot.Bodies, uint64(3*batch), "the newest batches are still in memory after the checkpoint")
+}
+
+// The delivery counters these tests read must not depend on which node led
+// when each claim applied. Leadership moves between two deliveries here, so
+// no single node served both; the summed counters see both.
+func TestBarrierClusterDeliveryStatsSurviveALeaderMove(t *testing.T) {
+	c, first := hotCluster(t)
+	s := openQueueSession(t, c.nodes[first], "moved")
+	want := queueBodies(0, 2, 64<<10)
+	s.publish(c.nodes[first], want)
+	for i := range c.nodes {
+		if i != first {
+			c.waitCaughtUp(i, first)
+		}
+	}
+
+	require.Equal(t, want[:1], s.consume(c.nodes[first], 1))
+	second := (first + 1) % 3
+	c.leadTo(second)
+	require.Equal(t, want[1:], s.consume(c.nodes[second], 1))
+
+	stats := c.deliveryStats()
+	require.Equal(t, clusterqueue.ReadCount{Bodies: 2, Bytes: 2 * 64 << 10}, stats.DeliveryHot, "the sum counts every delivery once")
+	require.Zero(t, stats.DeliveryCold.Bodies)
 }
 
 // Followers admit what they apply, so a new leader after a failover delivers
@@ -125,7 +162,7 @@ func TestBarrierClusterNewLeaderDeliversFromItsOwnMemory(t *testing.T) {
 	c.leadTo(target)
 
 	require.Equal(t, want, s.consumeBatched(c.nodes[target], len(want)))
-	stats := c.machine(target).QueueStats()
+	stats := c.deliveryStats()
 	require.EqualValues(t, len(want), stats.DeliveryHot.Bodies, "the new leader delivers what it applied as a follower from memory")
 	require.Zero(t, stats.DeliveryCold.Bodies)
 }
