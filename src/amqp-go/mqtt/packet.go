@@ -69,6 +69,7 @@ const (
 	ReasonBadUserNameOrPassword      byte = 0x86
 	ReasonNotAuthorized              byte = 0x87
 	ReasonServerUnavailable          byte = 0x88
+	ReasonBadAuthenticationMethod    byte = 0x8C
 	ReasonKeepAliveTimeout           byte = 0x8D
 	ReasonSessionTakenOver           byte = 0x8E
 	ReasonTopicFilterInvalid         byte = 0x8F
@@ -105,6 +106,12 @@ const (
 	PropWildcardSubAvailable   byte = 0x28
 	PropSubIDAvailable         byte = 0x29
 	PropSharedSubAvailable     byte = 0x2A
+
+	// CONNECT-only properties, decoded into ConnectPacket rather than Properties.
+	propAuthenticationMethod       byte = 0x15
+	propAuthenticationData         byte = 0x16
+	propRequestProblemInformation  byte = 0x17
+	propRequestResponseInformation byte = 0x19
 )
 
 // Codec errors.
@@ -239,6 +246,11 @@ type ConnectPacket struct {
 	WillPayload    []byte
 	Username       string
 	Password       []byte
+
+	// AuthenticationMethod is the MQTT 5.0 CONNECT Authentication Method
+	// (0x15), nil when absent. The broker supports no enhanced
+	// authentication, so a CONNECT that names one is refused.
+	AuthenticationMethod *string
 }
 
 func (*ConnectPacket) Type() byte { return PacketCONNECT }

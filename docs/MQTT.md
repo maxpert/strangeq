@@ -20,7 +20,7 @@ for configuration and user provisioning.
 | Last Will and Testament | Supported | Supported, including Will Delay Interval | Reconnecting before a delayed Will is due cancels it. Stored Wills can be recovered after broker restart. |
 | Topic ACLs and username/password authentication | Supported | Supported | With authentication configured, MQTT clients send credentials in CONNECT. Topic ACLs apply to publishing and delivery. |
 | MQTT 5 application properties | — | Selected properties | Includes Message Expiry Interval and application metadata such as User Properties. |
-| MQTT 5 enhanced authentication and topic aliases | — | Unavailable | Use CONNECT credentials and full topic names. TLS uses a server certificate. |
+| MQTT 5 enhanced authentication and topic aliases | — | Unavailable | Use CONNECT credentials and full topic names. TLS uses a server certificate. A CONNECT with an Authentication Method gets CONNACK Bad authentication method (`0x8C`), as in RabbitMQ. |
 
 The broker accepts MQTT 3.1.1 and 5.0 protocol levels. MQTT 5 Retain Handling
 value `2` suppresses retained replay. Values `0` and `1` both replay
@@ -28,6 +28,13 @@ retained messages on regular subscriptions, including re-subscribe.
 Subscription Identifiers, Retain As Published, and ordinary-subscription No
 Local are parsed and can be stored but are not applied to live routing. The
 broker rejects No Local on shared subscriptions.
+
+MQTT 5 CONNECT accepts Request Problem Information, Request Response
+Information, and Authentication Data and, like RabbitMQ, does not check their
+values. Authentication Data without an Authentication Method is ignored. As
+in RabbitMQ, the CONNACK carries no Response Information. The broker sends no
+Reason String or User Property outside PUBLISH, so Request Problem
+Information `0` needs no change.
 
 MQTT 5 Receive Maximum bounds outgoing QoS 1 and QoS 2 deliveries. The broker
 advertises and enforces its receive packet-size limit. The client's

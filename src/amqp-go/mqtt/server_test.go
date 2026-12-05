@@ -616,3 +616,67 @@ func TestServer_PreAuthOversizedConnectRejected(t *testing.T) {
 		t.Fatalf("expected server to close connection on oversized pre-auth CONNECT, read %d bytes", n)
 	}
 }
+
+// TestServer_ConnectOnlyProperties checks the broker's answer to the MQTT 5.0
+// CONNECT-only properties, matching RabbitMQ 4.4: Request Problem Information
+// and Request Response Information are accepted with any value (omq sends
+// 0x17 on every CONNECT), Authentication Data without a method is ignored,
+// and an Authentication Method gets CONNACK Bad authentication method (0x8C)
+// and a close (rabbit_mqtt_processor:check_extended_auth/1).
+func TestServer_ConnectOnlyProperties(t *testing.T) {
+	srv := startTestServer(t, nil)
+
+	t.Run("request information and method-less authentication data accepted", func(t *testing.T) {
+		c := dialMQTT(t, srv.Addr().String(), mqtt.ProtocolMQTT50)
+		// CONNECT, MQTT 5.0, Clean Start, keep alive 30, properties
+		// {0x17: 2, 0x19: 1, 0x16: 0xAB}, client ID "rpi".
+		raw := []byte{mqtt.PacketCONNECT << 4, 24,
+			0x00, 0x04, 'M', 'Q', 'T', 'T', mqtt.ProtocolMQTT50, 0x02, 0x00, 30,
+			0x08, 0x17, 0x02, 0x19, 0x01, 0x16, 0x00, 0x01, 0xAB,
+			0x00, 0x03, 'r', 'p', 'i'}
+		_ = c.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+		if _, err := c.conn.Write(raw); err != nil {
+			t.Fatalf("Write CONNECT: %v", err)
+		}
+		ack, ok := c.mustRecv(2 * time.Second).(*mqtt.ConnAckPacket)
+		if !ok || ack.ReasonCode != mqtt.ReasonSuccess {
+			t.Fatalf("CONNACK = %+v, want Success", ack)
+		}
+		// Request Problem Information is honoured trivially: the CONNACK
+		// carries no Response Information, Reason String or User Property.
+		if ack.Properties.ReasonString != "" || len(ack.Properties.UserProperties) != 0 {
+			t.Fatalf("CONNACK properties = %+v, want no Reason String or User Property", ack.Properties)
+		}
+	})
+
+	// RabbitMQ runs check_extended_auth/1 before check_credentials/4, so a
+	// CONNECT without a username on a server that requires credentials still
+	// gets 0x8C, not Bad user name or password (0x86). The method is binary
+	// to RabbitMQ, so invalid UTF-8 and a NUL get 0x8C too.
+	ra := newTestRaftAuth(t)
+	upsertTestUser(t, ra, "alice", "secret", nil)
+	withAuth := startTestServer(t, ra)
+	for _, tc := range []struct {
+		name   string
+		srv    *mqtt.Server
+		method string
+	}{
+		{"authentication method refused", srv, "SCRAM-SHA-256"},
+		{"non-UTF-8 authentication method refused", srv, "\xff\x00"},
+		{"authentication method refused before credentials", withAuth, "SCRAM-SHA-256"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := dialMQTT(t, tc.srv.Addr().String(), mqtt.ProtocolMQTT50)
+			method := tc.method
+			c.send(&mqtt.ConnectPacket{ProtocolName: "MQTT", ProtocolLevel: mqtt.ProtocolMQTT50, CleanStart: true,
+				ClientID: "enhanced", KeepAlive: 30, AuthenticationMethod: &method})
+			ack, ok := c.mustRecv(2 * time.Second).(*mqtt.ConnAckPacket)
+			if !ok || ack.ReasonCode != mqtt.ReasonBadAuthenticationMethod {
+				t.Fatalf("CONNACK = %+v, want Bad authentication method (0x8C)", ack)
+			}
+			if pkt, err := c.recv(2 * time.Second); err == nil {
+				t.Fatalf("expected close after CONNACK 0x8C, read %T", pkt)
+			}
+		})
+	}
+}

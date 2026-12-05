@@ -426,7 +426,25 @@ func appendString(dst []byte, s string) ([]byte, error) {
 // --- MQTT 5.0 Properties ---
 
 func encodeProperties(dst []byte, p Properties) ([]byte, error) {
-	var buf []byte
+	buf, err := appendPropertyList(nil, p)
+	if err != nil {
+		return nil, err
+	}
+	return appendPropertyBlock(dst, buf)
+}
+
+// appendPropertyBlock appends a property block: the length, then the
+// already encoded property list.
+func appendPropertyBlock(dst, list []byte) ([]byte, error) {
+	dst, err := EncodeVarint(dst, uint32(len(list)))
+	if err != nil {
+		return nil, err
+	}
+	return append(dst, list...), nil
+}
+
+// appendPropertyList appends p's properties to buf without the block length.
+func appendPropertyList(buf []byte, p Properties) ([]byte, error) {
 	var err error
 
 	if p.PayloadFormatIndicator != nil {
@@ -524,15 +542,55 @@ func encodeProperties(dst []byte, p Properties) ([]byte, error) {
 	if p.SharedSubAvailable != nil {
 		buf = append(buf, PropSharedSubAvailable, *p.SharedSubAvailable)
 	}
-
-	dst, err = EncodeVarint(dst, uint32(len(buf)))
-	if err != nil {
-		return nil, err
-	}
-	return append(dst, buf...), nil
+	return buf, nil
 }
 
 func (r *reader) readProperties() (Properties, error) {
+	return r.readPropertiesOf(nil)
+}
+
+// connectOnlyProperties collects the properties MQTT 5.0 allows only in a
+// CONNECT property block (§3.1.2.11): Authentication Method (0x15),
+// Authentication Data (0x16), Request Problem Information (0x17) and Request
+// Response Information (0x19). It follows RabbitMQ 4.4's
+// rabbit_mqtt_packet:parse_prop/3, which parses the four for CONNECT only,
+// checks no value, keeps the last of a repeated property, and acts on the
+// Authentication Method alone.
+type connectOnlyProperties struct {
+	authMethod *string
+}
+
+// read decodes one CONNECT-only property. It reports false for an id that
+// is not one of them.
+func (c *connectOnlyProperties) read(r *reader, id byte) (bool, error) {
+	switch id {
+	case propAuthenticationMethod:
+		// Raw bytes, not a checked UTF-8 string: RabbitMQ takes the value
+		// as a binary, so a method with invalid UTF-8 or a NUL still gets
+		// Bad authentication method rather than a malformed close.
+		v, err := r.readBytes()
+		if err != nil {
+			return true, err
+		}
+		method := string(v)
+		c.authMethod = &method
+	case propAuthenticationData:
+		if _, err := r.readBytes(); err != nil {
+			return true, err
+		}
+	case propRequestProblemInformation, propRequestResponseInformation:
+		if _, err := r.readByte(); err != nil {
+			return true, err
+		}
+	default:
+		return false, nil
+	}
+	return true, nil
+}
+
+// readPropertiesOf reads a property block. connect is non-nil only for the
+// CONNECT property block, which may also carry the CONNECT-only properties.
+func (r *reader) readPropertiesOf(connect *connectOnlyProperties) (Properties, error) {
 	var props Properties
 	propLen, err := r.readVarint()
 	if err != nil {
@@ -692,6 +750,15 @@ func (r *reader) readProperties() (Properties, error) {
 			}
 			props.SharedSubAvailable = &v
 		default:
+			if connect != nil {
+				handled, err := connect.read(&sub, byte(id))
+				if err != nil {
+					return props, err
+				}
+				if handled {
+					continue
+				}
+			}
 			return props, fmt.Errorf("%w: unknown property id 0x%02x", ErrMalformedPacket, id)
 		}
 	}
@@ -742,7 +809,17 @@ func encodeConnect(p *ConnectPacket) ([]byte, error) {
 	buf = appendUint16(buf, p.KeepAlive)
 
 	if level == ProtocolMQTT50 {
-		if buf, err = encodeProperties(buf, p.Properties); err != nil {
+		list, err := appendPropertyList(nil, p.Properties)
+		if err != nil {
+			return nil, err
+		}
+		if p.AuthenticationMethod != nil {
+			list = append(list, propAuthenticationMethod)
+			if list, err = appendBytes(list, []byte(*p.AuthenticationMethod)); err != nil {
+				return nil, err
+			}
+		}
+		if buf, err = appendPropertyBlock(buf, list); err != nil {
 			return nil, err
 		}
 	}
@@ -822,10 +899,12 @@ func decodeConnect(body []byte) (*ConnectPacket, error) {
 	}
 
 	if level == ProtocolMQTT50 {
-		p.Properties, err = r.readProperties()
+		var connectOnly connectOnlyProperties
+		p.Properties, err = r.readPropertiesOf(&connectOnly)
 		if err != nil {
 			return nil, err
 		}
+		p.AuthenticationMethod = connectOnly.authMethod
 	}
 
 	p.ClientID, err = r.readString()

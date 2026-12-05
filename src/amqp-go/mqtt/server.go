@@ -1136,6 +1136,15 @@ func (s *Server) handleConn(conn net.Conn) {
 	}
 	level := connectPkt.ProtocolLevel
 
+	// No enhanced authentication: like RabbitMQ 4.4
+	// (rabbit_mqtt_processor:check_extended_auth/1), refuse any
+	// Authentication Method with Bad authentication method before the
+	// client identifier or credentials are looked at.
+	if connectPkt.AuthenticationMethod != nil {
+		_ = WritePacket(conn, &ConnAckPacket{ReasonCode: ReasonBadAuthenticationMethod}, level)
+		return
+	}
+
 	// Validate or assign ClientID.
 	clientID := connectPkt.ClientID
 	assignedClientID := ""

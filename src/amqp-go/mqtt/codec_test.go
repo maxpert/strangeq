@@ -391,3 +391,116 @@ func TestReadPacketAllocatesLargePublishBodyOnce(t *testing.T) {
 		t.Fatalf("one 64 KiB PUBLISH read allocated %d bytes; want the body once (at most %d)", perRead, payload+payload/2)
 	}
 }
+
+// connect50WithProps returns an MQTT 5.0 CONNECT for client "c" whose
+// property list is props.
+func connect50WithProps(t *testing.T, props []byte) []byte {
+	t.Helper()
+	body := []byte{0x00, 0x04, 'M', 'Q', 'T', 'T', ProtocolMQTT50, 0x02, 0x00, 0x3C}
+	body, err := EncodeVarint(body, uint32(len(props)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body = append(body, props...)
+	body = append(body, 0x00, 0x01, 'c')
+	frame, err := EncodeVarint([]byte{PacketCONNECT << 4}, uint32(len(body)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return append(frame, body...)
+}
+
+// TestDecodeConnectOnlyProperties covers the MQTT 5.0 §3.1.2.11 properties
+// that only a CONNECT carries, decoded as RabbitMQ 4.4's
+// rabbit_mqtt_packet:parse_prop/3 does: Request Problem Information (0x17)
+// and Request Response Information (0x19) are accepted with any value,
+// Authentication Data (0x16) is accepted with or without a method, a repeated
+// property keeps its last value, Authentication Method (0x15) is surfaced so
+// the broker can refuse it, and none is valid outside CONNECT.
+func TestDecodeConnectOnlyProperties(t *testing.T) {
+	krb, gss, raw := "KRB", "GSS", "\xff\x00"
+	accepted := []struct {
+		name       string
+		props      []byte
+		authMethod *string
+	}{
+		{"request problem information 0", []byte{propRequestProblemInformation, 0}, nil},
+		{"request problem information 1", []byte{propRequestProblemInformation, 1}, nil},
+		{"request problem information 2", []byte{propRequestProblemInformation, 2}, nil},
+		{"request response information 0", []byte{propRequestResponseInformation, 0}, nil},
+		{"request response information 1", []byte{propRequestResponseInformation, 1}, nil},
+		{"request response information 0xFF", []byte{propRequestResponseInformation, 0xFF}, nil},
+		{"both beside receive maximum", []byte{PropReceiveMaximum, 0x00, 0x0A, propRequestProblemInformation, 1, propRequestResponseInformation, 0}, nil},
+		{"request problem information twice", []byte{propRequestProblemInformation, 1, propRequestProblemInformation, 0}, nil},
+		{"request response information twice", []byte{propRequestResponseInformation, 0, propRequestResponseInformation, 1}, nil},
+		{"authentication data without method", []byte{propAuthenticationData, 0x00, 0x01, 0xAB}, nil},
+		{"authentication data twice without method", []byte{propAuthenticationData, 0x00, 0x01, 0xAB, propAuthenticationData, 0x00, 0x00}, nil},
+		{"authentication method", []byte{propAuthenticationMethod, 0x00, 0x03, 'K', 'R', 'B'}, &krb},
+		{"authentication method and data", []byte{propAuthenticationMethod, 0x00, 0x03, 'K', 'R', 'B', propAuthenticationData, 0x00, 0x02, 0xAB, 0xCD}, &krb},
+		{"authentication method with invalid UTF-8 and a NUL", []byte{propAuthenticationMethod, 0x00, 0x02, 0xFF, 0x00}, &raw},
+		{"authentication method twice keeps the last", []byte{propAuthenticationMethod, 0x00, 0x03, 'K', 'R', 'B', propAuthenticationMethod, 0x00, 0x03, 'G', 'S', 'S'}, &gss},
+	}
+	for _, tc := range accepted {
+		t.Run(tc.name, func(t *testing.T) {
+			pkt, _, err := DecodePacket(connect50WithProps(t, tc.props), ProtocolMQTT311, 0)
+			if err != nil {
+				t.Fatalf("DecodePacket: %v", err)
+			}
+			cp := pkt.(*ConnectPacket)
+			if cp.ClientID != "c" {
+				t.Fatalf("ClientID = %q, want c", cp.ClientID)
+			}
+			if !reflect.DeepEqual(cp.AuthenticationMethod, tc.authMethod) {
+				t.Fatalf("AuthenticationMethod = %v, want %v", cp.AuthenticationMethod, tc.authMethod)
+			}
+		})
+	}
+
+	rejected := []struct {
+		name  string
+		props []byte
+	}{
+		{"response information (0x1A) is not a CONNECT property", []byte{0x1A, 0x00, 0x01, 'r'}},
+		{"server reference (0x1C) is not a CONNECT property", []byte{0x1C, 0x00, 0x01, 'r'}},
+		{"truncated request problem information", []byte{propRequestProblemInformation}},
+		{"truncated authentication method", []byte{propAuthenticationMethod, 0x00, 0x03, 'K'}},
+		{"truncated authentication data", []byte{propAuthenticationData, 0x00, 0x02, 0xAB}},
+	}
+	for _, tc := range rejected {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, _, err := DecodePacket(connect50WithProps(t, tc.props), ProtocolMQTT311, 0); !errors.Is(err, ErrMalformedPacket) {
+				t.Fatalf("DecodePacket err = %v, want ErrMalformedPacket", err)
+			}
+		})
+	}
+
+	// The CONNECT-only properties stay invalid in every other property block:
+	// here a CONNACK and the Will properties of a CONNECT.
+	connack := []byte{PacketCONNACK << 4, 0x05, 0x00, 0x00, 0x02, propRequestProblemInformation, 1}
+	if _, _, err := DecodePacket(connack, ProtocolMQTT50, 0); !errors.Is(err, ErrMalformedPacket) {
+		t.Fatalf("CONNACK with 0x17: err = %v, want ErrMalformedPacket", err)
+	}
+	will := []byte{0x00, 0x04, 'M', 'Q', 'T', 'T', ProtocolMQTT50, 0x06, 0x00, 0x3C, 0x00, 0x00, 0x01, 'c',
+		0x02, propRequestProblemInformation, 1, 0x00, 0x01, 'w', 0x00, 0x00}
+	frame := append([]byte{PacketCONNECT << 4, byte(len(will))}, will...)
+	if _, _, err := DecodePacket(frame, ProtocolMQTT311, 0); !errors.Is(err, ErrMalformedPacket) {
+		t.Fatalf("Will properties with 0x17: err = %v, want ErrMalformedPacket", err)
+	}
+}
+
+func TestEncodeConnectAuthenticationMethodRoundTrip(t *testing.T) {
+	method := "SCRAM-SHA-256"
+	in := &ConnectPacket{ProtocolName: "MQTT", ProtocolLevel: ProtocolMQTT50, CleanStart: true, ClientID: "c",
+		Properties: Properties{ReceiveMaximum: u16Ptr(10)}, AuthenticationMethod: &method}
+	raw, err := EncodePacket(in, ProtocolMQTT50)
+	if err != nil {
+		t.Fatalf("EncodePacket: %v", err)
+	}
+	pkt, _, err := DecodePacket(raw, ProtocolMQTT311, 0)
+	if err != nil {
+		t.Fatalf("DecodePacket: %v", err)
+	}
+	if !reflect.DeepEqual(pkt, in) {
+		t.Fatalf("round trip = %+v, want %+v", pkt, in)
+	}
+}

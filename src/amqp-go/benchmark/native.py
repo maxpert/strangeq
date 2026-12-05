@@ -697,8 +697,8 @@ def java_perftest_args(cell, url, queue, seconds, rate=0):
 def omq_args(cell, port, seconds, rate=0):
     """omq mqtt-mqtt with mqtt-window-bench's semantics where MQTT 3.1.1 has them: QoS 1 both ways, 32
     PUBLISHes in flight per publisher, a subscriber session that outlives a disconnect (clean session off,
-    so a quorum queue on the RabbitMQ cluster). 3.1.1, not 5: StrangeQ at bd26514 closes a v5 CONNECT that
-    carries Request Problem Information (0x17), which omq's client always sends (mqtt/codec.go readProperties)."""
+    so a quorum queue on the RabbitMQ cluster). 3.1.1, not 5: the recorded RabbitMQ results used 3.1.1
+    clients, and a v5 run would measure a different workload against them."""
     uri = f"mqtt://{mx.BENCH_USER}:{mx.BENCH_PASS}@127.0.0.1:{port}"
     args = ["mqtt-mqtt", "--uri", uri, "-x", str(cell.clients), "-y", str(cell.subscribers), "-s", str(cell.size),
             "-c", str(STD_MQTT_WINDOW), "--mqtt-publisher-version", "4", "--mqtt-consumer-version", "4",
