@@ -327,6 +327,15 @@ func (m *panelClusterMachine) SubmitEachShard(_ context.Context, data []byte) ([
 	return [][]byte{m.machine.Apply(data)}, nil
 }
 
+// QueryEachShard reads the one shard as its leader would after a quorum fence.
+func (m *panelClusterMachine) QueryEachShard(_ context.Context, data []byte) ([][]byte, error) {
+	reply, err := m.machine.Query(data)
+	if err != nil {
+		return nil, err
+	}
+	return [][]byte{reply}, nil
+}
+
 func TestClusterPanelUsesUnifiedBrokerAlongsideClusterView(t *testing.T) {
 	o := clusterTestOptions(t)
 	cb := server.NewClusterBroker(&panelClusterMachine{})
