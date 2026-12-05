@@ -2627,7 +2627,7 @@
     ["Broker \u2014 exchanges", ["amqp_exchanges_"]],
     ["Broker \u2014 queues", ["amqp_queues_", "amqp_queue_"]],
     ["Broker \u2014 messages", ["amqp_messages_", "amqp_message_", "amqp_deliveries_", "amqp_delivery_"]],
-    ["Back-pressure", ["amqp_publisher_par", "amqp_publish_lease_", "amqp_publish_refused_", "amqp_depth_gate", "amqp_reader_paused"]],
+    ["Back-pressure", ["amqp_publisher_par", "amqp_publish_lease_", "amqp_publish_refused_", "amqp_depth_gate", "amqp_reader_paused", "amqp_reader_pending_"]],
     ["Resources", ["amqp_disk_", "amqp_memory_", "amqp_goroutines_", "amqp_file_descriptors_", "amqp_resource_alarm_"]],
     ["Authentication", ["amqp_auth_failures_"]],
     ["Transactions", ["amqp_transactions_"]],
