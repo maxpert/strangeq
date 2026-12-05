@@ -58,26 +58,48 @@ The [clustering guide](docs/CLUSTERING.md) covers setup, quorum and readiness, a
 
 ## Why StrangeQ
 
-- **Throughput.** Higher message rates than RabbitMQ 4.4 in the preliminary measurements below.
-- **Memory.** Resident memory is a fraction of RabbitMQ's in the workloads measured.
+- **Lower latency at the same load.** At the message rate RabbitMQ 4.4 itself sustains, StrangeQ confirms publishes sooner. At the median that is about 100 times sooner for 1 KiB messages on one node, 14 times sooner for 1 KiB messages on a 3-node cluster, and 1.2 to 3 times sooner for 64 KiB messages on a cluster.
+- **Throughput.** 1.1x to 3.1x RabbitMQ's message rate at maximum load in the AMQP workloads measured, and 2.2x to 2.7x in the MQTT one.
+- **Memory.** A fraction of RabbitMQ's memory: peak resident memory 1.25x to 20x lower per node.
 - **One engine, one binary.** Single node and cluster share the same code and data format. Going from one node to three needs a config change and `SIGHUP`, not a migration.
 - **Drop-in clients.** Standard AMQP and MQTT client libraries work without changes, and the management API and definitions format follow RabbitMQ's.
 - **MQTT, HTTP and AMQP in one broker.** No plugin to enable and no second service to run.
 
-Preliminary measurements, single host, against RabbitMQ 4.4. See [benchmark/](src/amqp-go/benchmark/) and [docs/BENCHMARKS.md](docs/BENCHMARKS.md):
+## Results against RabbitMQ 4.4
 
-| Workload | StrangeQ vs RabbitMQ |
-|---|---|
-| Single-node AMQP, 1 KiB messages, throughput | about 1.6x |
-| Single-node MQTT, 1 KiB messages, throughput | about 2 to 2.5x |
-| Resident memory (RSS) across measured workloads | 0.1 to 0.4x |
-| 3-node cluster vs RabbitMQ quorum queues, throughput | 1.1 to 1.5x |
+Both brokers ran on the same Mac, with their data on the same RAM disk, driven by RabbitMQ's own load generators (PerfTest for AMQP, omq for MQTT). A single StrangeQ node in `process` durability is paired with RabbitMQ classic queues; neither syncs to disk before the confirm. A 3-node StrangeQ cluster in `barrier` durability is paired with RabbitMQ quorum queues; both sync on a majority of nodes before the confirm.
 
-These numbers do not show an advantage in latency or for large (64 KiB) messages, and they have not been confirmed on separate server hosts.
+**Latency.** Time from publish to the publisher confirm (AMQP) or PUBACK (MQTT), with StrangeQ held at the rate RabbitMQ reached on the same workload. Lower is better.
+
+| Workload | Rate (msg/s) | RabbitMQ p50 / p99 (ms) | StrangeQ p50 / p99 (ms) |
+|---|---:|---:|---:|
+| Single node, AMQP, 1 KiB | 85,500 | 9.0 / 12.3 | **0.085 / 0.31** |
+| 3-node, AMQP, 1 KiB | 29,700 | 16.4 / 32.8 | **1.16 / 2.0** |
+| 3-node, AMQP, 64 KiB, 4 producers / 4 consumers | 14,300 | 12.2 / 36.4 | **3.9 / 10.2** |
+| 3-node, AMQP, 64 KiB, 1 producer / 1 consumer | 10,700 | 2.07 / 6.1 | **1.69 / 3.5** |
+| Single node, AMQP, 64 KiB | 24,700 | 0.27 / 1.49 | **0.12** / 1.56 |
+| 3-node, MQTT QoS 1, 64 KiB | 1,000 | 0.453 / 0.722 | **0.422** / 0.779 |
+
+On the last two rows StrangeQ's p99 is behind RabbitMQ's, by 5% and 8%.
+
+**Throughput and memory.** Throughput is messages received per second with each broker at the highest rate it sustains. Memory is peak resident memory per node.
+
+| Workload | StrangeQ throughput | StrangeQ peak RSS |
+|---|---|---|
+| Single node, AMQP, 1 KiB | 3.1x higher | 1.5x lower |
+| Single node, AMQP, 64 KiB | 1.25x higher | 4x lower |
+| 3-node, AMQP, 1 KiB | 2.9x higher | 14-20x lower |
+| 3-node, AMQP, 64 KiB, 1 producer / 1 consumer | 1.27x higher | 2.5x lower |
+| 3-node, AMQP, 64 KiB, 4 producers / 4 consumers | 1.10x higher | 2.5x lower |
+| 3-node, MQTT QoS 1, 64 KiB | 2.2-2.7x higher (6,100 vs 2,300-2,800 delivered/s) | 1.25x lower (at 1,000 msg/s) |
+
+In the MQTT row RabbitMQ accepts publishes faster than it delivers them, and its backlog grows until the 8 GiB RAM disk is 90% full, where the harness stops the run. StrangeQ paces the publisher to its subscriber's queue, so its backlog stays bounded.
+
+All of this ran on one machine over loopback, with the 3-node clusters as three processes on it. It has not yet been confirmed on separate server hosts. [docs/BENCHMARKS.md](docs/BENCHMARKS.md#rabbitmq-44-head-to-head-december-2026) has the full method, every setting, and the commands to rerun it.
 
 ## Quick start
 
-Build from source. The release archives predate the Raft journal, clustering and MQTT. You need the Go version declared in [go.mod](src/amqp-go/go.mod).
+Download an archive for your OS and architecture from the [releases page](https://github.com/maxpert/strangeq/releases) (see the [quick start](QUICKSTART.md#pre-built-binary)), or build from source. Release archives from v0.16.0 on include the Raft journal, clustering and MQTT. To build, you need the Go version declared in [go.mod](src/amqp-go/go.mod).
 
 ```sh
 git clone https://github.com/maxpert/strangeq.git
@@ -142,11 +164,11 @@ for i in 1 2 3; do ./amqp-server --config node-$i.yaml & done
 
 ## Benchmarks
 
-[`src/amqp-go/benchmark/matrix.py`](src/amqp-go/benchmark/matrix.py) runs the head-to-head matrix of StrangeQ against RabbitMQ 4.4 across workloads, and `matrix.py list` shows the cells. [`benchmark/README.md`](src/amqp-go/benchmark/README.md) describes the method, the AMQP load generator and the Go micro-benchmarks. [docs/BENCHMARKS.md](docs/BENCHMARKS.md) has results and the commands to reproduce them.
+[`src/amqp-go/benchmark/native.py`](src/amqp-go/benchmark/native.py) runs the published head-to-head: both brokers as local processes on a RAM disk, driven by RabbitMQ's PerfTest and omq. [`src/amqp-go/benchmark/matrix.py`](src/amqp-go/benchmark/matrix.py) runs the screening matrix of StrangeQ against RabbitMQ 4.4 across workloads, and `matrix.py list` shows the cells. [`benchmark/README.md`](src/amqp-go/benchmark/README.md) describes the method, the AMQP load generator and the Go micro-benchmarks. [docs/BENCHMARKS.md](docs/BENCHMARKS.md) has results and the commands to reproduce them.
 
 ## Status and compatibility
 
-StrangeQ is under active development. The Raft journal, clustering and MQTT are available from source and are not in the latest release archive. Known differences from RabbitMQ:
+StrangeQ is under active development. Known differences from RabbitMQ:
 
 - Only the default virtual host `/` is accepted.
 - `x-max-priority`, `x-priority`, `x-single-active-consumer` and `x-queue-mode` are accepted and ignored. `x-queue-type: stream` is refused. There are no policies, streams, federation or shovel.

@@ -14,7 +14,7 @@ named `amqp-server-<version>-<os>-<arch>.tar.gz`, and macOS builds use `darwin`.
 Set `archive` to the file you downloaded. This example is Linux on ARM64.
 
 ```bash
-archive=amqp-server-0.15.0-linux-arm64.tar.gz
+archive=amqp-server-0.16.0-linux-arm64.tar.gz
 sha256sum -c "$archive.sha256" && tar -xzf "$archive" &&
   cd "${archive%.tar.gz}" && ./amqp-server --version
 ```
@@ -34,9 +34,9 @@ go build -o amqp-server ./cmd/amqp-server
 sudo mv amqp-server /usr/local/bin/
 ```
 
-Releases can lag behind the source. Build from source to get features that
-haven't shipped in a release yet, including the unified Raft journal engine,
-clustering, dynamic auth, and MQTT.
+Releases from v0.16.0 on include the unified Raft journal engine, clustering,
+dynamic auth, and MQTT. Releases can lag behind the source, so build from source
+to get changes that haven't shipped in a release yet.
 
 ## Start the server
 

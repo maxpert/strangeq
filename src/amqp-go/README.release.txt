@@ -27,6 +27,8 @@ Thank you for downloading StrangeQ (module: github.com/maxpert/amqp-go).
 - TLS: disabled
 - Telemetry: disabled
 - MQTT: disabled. Set mqtt.enabled in the configuration to enable it.
+- Clustering: off. A node started without cluster.id is a single-node
+  cluster; see the clustering guide below to add peers.
 
 Binding to a non-loopback address with authentication disabled logs a loud
 SECURITY WARNING at startup. Set security.authenticationenabled: true before
@@ -68,6 +70,16 @@ Options:
         Telemetry bind address (default from config: 127.0.0.1)
   --enable-pprof
         Enable pprof profiling endpoints (loopback only; off by default)
+  --management
+        Enable the management HTTP API and web UI (default from config:
+        management.enabled)
+  --management-address string
+        Management API bind address (default from config: 127.0.0.1)
+  --management-port int
+        Management API port (default from config: 15672)
+  --initialize-cluster
+        Initialize fresh data on an original cluster voter (first start of
+        a cluster's seed nodes)
   --healthcheck
         Probe the local /health endpoint and exit 0/1 (container use)
   -h
@@ -95,7 +107,10 @@ SIGTERM triggers a graceful shutdown with a 30 s budget.
 ## Documentation
 
 Full documentation: https://github.com/maxpert/strangeq
+Release notes: https://github.com/maxpert/strangeq/blob/main/CHANGELOG.md
+Clustering: https://github.com/maxpert/strangeq/blob/main/docs/CLUSTERING.md
 MQTT setup and support: https://github.com/maxpert/strangeq/blob/main/docs/MQTT.md
+Benchmarks against RabbitMQ: https://github.com/maxpert/strangeq/blob/main/docs/BENCHMARKS.md
 Storage and cluster upgrades: https://github.com/maxpert/strangeq/blob/main/docs/CLUSTERING.md#upgrades-and-cluster-administration
 Report issues: https://github.com/maxpert/strangeq/issues
 

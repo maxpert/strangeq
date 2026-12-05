@@ -1,7 +1,151 @@
 # Benchmarks
 
-For MQTT, see [MQTT 5 head-to-head](#mqtt-5-head-to-head). The opening
-sections describe the AMQP comparison.
+## RabbitMQ 4.4 head-to-head (December 2026)
+
+These are the current results. StrangeQ and RabbitMQ 4.4.1 ran the same workloads on
+the same Mac, with their data on the same RAM disk, driven by RabbitMQ's own load
+generators with identical flags.
+
+At equal load StrangeQ confirms sooner than RabbitMQ in every workload measured, at the
+median and at p99, except two p99s that are within 5% and 8% of RabbitMQ's. The
+largest gaps are 1 KiB messages: about 100 times lower median confirm latency on one
+node and 14 times lower on a 3-node cluster.
+
+### Method
+
+- **Machine:** Apple M3 Pro, 12 cores, 36 GiB RAM, macOS 27.2.1.
+- **StrangeQ:** built with Go 1.27.4 from main in the week before this release, run as
+  a native process. The throughput table names each row's build.
+- **StrangeQ runs:** 1 to 3 per workload. Where other load on the host disturbed a run,
+  the best run is reported.
+- **RabbitMQ:** 4.4.1 from Homebrew on Erlang/OTP 29, run as a native process with a
+  private epmd. Its defaults apply except for what the workload needs: listeners,
+  cluster peers, the MQTT plugin's bench user, and `mqtt.durable_queue_type = quorum` on
+  the cluster.
+- **Memory alarm:** each broker's own default (0.6 of host memory on both).
+- **Disk:** every segment starts a fresh broker on a fresh 8 GiB APFS RAM disk, ejected
+  afterwards. The three nodes of a cluster share that one RAM disk, for both brokers.
+- **Clients:** [RabbitMQ PerfTest](https://github.com/rabbitmq/rabbitmq-perf-test)
+  2.26.0 for AMQP and [omq](https://github.com/rabbitmq/omq) 0.60.2 for MQTT, on the
+  same machine, connecting over loopback. Both brokers get the same flags.
+- **AMQP flags:** persistent messages on a durable queue, publisher confirms with up to
+  1,000 outstanding, manual acks with prefetch 100, one queue. The cluster queue is
+  declared with `x-queue-type=quorum` on both brokers.
+- **MQTT flags:** MQTT 3.1.1, QoS 1 for publisher and subscriber, 32 PUBLISH packets in
+  flight per publisher, a subscriber session with clean session off, 1 publisher and
+  1 subscriber.
+- **Window:** 15 s warm-up, then 60 s measured from the clients' per-second reports.
+- **Backlog overflow:** if a broker's RAM disk passes 90% full, the harness stops the
+  run and records a backlog overflow.
+- **RabbitMQ runs:** two per workload. The latency tables use the better run; the
+  throughput table shows both as a range.
+
+Durability is paired by whether the confirm waits for a disk sync:
+
+| Label | StrangeQ | RabbitMQ | Before the confirm |
+|---|---|---|---|
+| Single node | 1 node, `storage.durability: process` | Classic queue | Neither broker syncs to disk. |
+| 3-node | 3 nodes, `storage.durability: barrier` | Quorum queue, 3 replicas | Both write to a majority of nodes and issue `F_BARRIERFSYNC` there. |
+
+**Latency is measured at equal load.** A broker's latency rises as it nears its limit,
+so comparing each broker at its own maximum compares two different loads. Each latency
+row first runs RabbitMQ at its maximum rate, then runs StrangeQ with the producers capped
+at the rate RabbitMQ achieved (`--rate`). The latency is enqueue latency: from publish
+to the publisher confirm (AMQP) or PUBACK (MQTT), as reported by the client.
+
+**Throughput is measured at maximum rate.** Both brokers run uncapped and the row
+reports the delivered rate over the 60 s window.
+
+### Latency at equal load
+
+Milliseconds, lower is better. Bold marks the lower value.
+
+| Workload | Rate (msg/s) | RabbitMQ p50 | StrangeQ p50 | RabbitMQ p99 | StrangeQ p99 |
+|---|---:|---:|---:|---:|---:|
+| Single node, AMQP, 1 KiB, 1 producer / 1 consumer | 85,500 | 9.0 | **0.085** | 12.3 | **0.31** |
+| Single node, AMQP, 64 KiB, 1 producer / 1 consumer | 24,700 | 0.27 | **0.12** | **1.49** | 1.56 |
+| 3-node, AMQP, 1 KiB, 1 producer / 1 consumer | 29,700 | 16.4 | **1.16** | 32.8 | **2.0** |
+| 3-node, AMQP, 64 KiB, 1 producer / 1 consumer | 10,700 | 2.07 | **1.69** | 6.1 | **3.5** |
+| 3-node, AMQP, 64 KiB, 4 producers / 4 consumers | 14,300 | 12.2 | **3.9** | 36.4 | **10.2** |
+| 3-node, MQTT QoS 1, 64 KiB, PUBACK | 1,000 | 0.453 | **0.422** | **0.722** | 0.779 |
+
+RabbitMQ's latency divided by StrangeQ's. Above 1 means StrangeQ is faster.
+
+| Workload | p50 | p99 |
+|---|---:|---:|
+| Single node, AMQP, 1 KiB | 106 | 40 |
+| Single node, AMQP, 64 KiB | 2.3 | 0.96 |
+| 3-node, AMQP, 1 KiB | 14 | 16 |
+| 3-node, AMQP, 64 KiB, 1 producer / 1 consumer | 1.2 | 1.7 |
+| 3-node, AMQP, 64 KiB, 4 producers / 4 consumers | 3.1 | 3.6 |
+| 3-node, MQTT QoS 1, 64 KiB | 1.07 | 0.93 |
+
+Two p99s are behind RabbitMQ's: single-node 64 KiB AMQP (1.56 ms against 1.49 ms) and
+3-node 64 KiB MQTT at 1,000 msg/s (0.779 ms against 0.722 ms). Both medians are lower.
+
+The StrangeQ latency rows come from two builds: the single-node rows and the 3-node
+64 KiB 1 producer / 1 consumer row from bce0f786, and the other three 3-node rows from
+58f16825. Each StrangeQ p50 and p99 pair comes from one run.
+
+### Throughput and memory at maximum rate
+
+Throughput is messages received per second over the 60 s window. Memory is the peak
+resident memory of one broker process. A range covers the runs and, for a cluster, its
+three nodes. The MQTT memory figures were taken at 1,000 msg/s, the
+latency workload, because RabbitMQ's maximum-rate MQTT runs overflowed.
+
+| Workload | StrangeQ msg/s | RabbitMQ msg/s | Ratio | StrangeQ peak RSS (MiB) | RabbitMQ peak RSS (MiB) | RSS | StrangeQ build |
+|---|---:|---:|---:|---:|---:|---:|---|
+| Single node, AMQP, 1 KiB, 1 producer / 1 consumer | 265,600 | 84,200-86,800 | 3.1x | 151 | 224-235 | 1.5x lower | 455fb2cb |
+| Single node, AMQP, 64 KiB, 1 producer / 1 consumer | 32,100-32,200 | 23,800-25,700 | 1.25x | 386-394 | 1,598-1,621 | 4x lower | 58f16825 |
+| 3-node, AMQP, 1 KiB, 1 producer / 1 consumer | 86,800-87,400 | 28,700-30,800 | 2.9x | 161-172 | 2,376-3,431 | 14-20x lower | b4cc70b5 |
+| 3-node, AMQP, 64 KiB, 1 producer / 1 consumer | 13,500-13,800 | 10,700 | 1.27x | 325-410 | 885-961 | 2.5x lower | b4cc70b5 |
+| 3-node, AMQP, 64 KiB, 4 producers / 4 consumers | 15,900-16,000 | 14,200-14,400 | 1.10x | 353-588 | 1,116-1,243 | 2.5x lower | b4cc70b5 |
+| 3-node, MQTT QoS 1, 64 KiB, 1 publisher / 1 subscriber | 6,100 (delivered) | 2,300-2,800 (backlog overflow) | 2.2-2.7x | 186-193 at 1,000 msg/s | 234-246 at 1,000 msg/s | 1.25x lower | b4cc70b5 |
+
+In the MQTT row RabbitMQ accepts publishes faster than its quorum session queue
+delivers them. Its backlog grows until the RAM disk is 90% full and the run is stopped.
+StrangeQ paces the publisher to its subscriber's queue, so its backlog stays bounded.
+
+### Limits of these results
+
+Everything ran on one machine over loopback, and each 3-node cluster is three processes
+on that machine sharing one RAM disk, so network cost between hosts isn't counted. The
+results have not yet been confirmed on separate server hosts.
+
+### Run it yourself
+
+[`src/amqp-go/benchmark/native.py`](../src/amqp-go/benchmark/native.py) runs these
+workloads. `std` mode starts one fresh broker per segment on a fresh RAM disk, runs the
+client, and records the result, client and broker versions, CPU and RSS per node. From
+`src/amqp-go`, with a Homebrew RabbitMQ 4.4 installed:
+
+```sh
+python3 benchmark/native.py build --out DIR
+# Maximum rate, StrangeQ and RabbitMQ, AMQP:
+python3 benchmark/native.py std --out DIR --cell cluster-amqp-1p1c-64k \
+  --ramdisk-gib 8 --perftest-jar perf-test-2.26.0.jar --order sq,rmq
+# StrangeQ held at the rate RabbitMQ reached:
+python3 benchmark/native.py std --out DIR --cell cluster-amqp-1p1c-64k \
+  --ramdisk-gib 8 --perftest-jar perf-test-2.26.0.jar --order sq --rate 10700
+# MQTT:
+python3 benchmark/native.py std --out DIR --cell cluster-mqtt-1pub-64k \
+  --ramdisk-gib 8 --client omq --omq ./omq --order sq,rmq
+python3 benchmark/native.py summarize --out DIR
+```
+
+`python3 benchmark/matrix.py list` names every cell. The cells above are
+`single-amqp-1p1c-1k`, `single-amqp-1p1c-64k`, `cluster-amqp-1p1c-1k`,
+`cluster-amqp-1p1c-64k`, `cluster-amqp-4p4c-64k` and `cluster-mqtt-1pub-64k`.
+
+## Earlier results (November 2026)
+
+The sections below are earlier measurements, kept for reference. They used StrangeQ's
+own Go load generators, shorter runs on an SSD or in Linux containers, RabbitMQ 4.4.0,
+another Mac, and earlier StrangeQ builds. Each section gives its own setup. Their numbers are not directly
+comparable with the section above. Where the two
+overlap, the December results are current. For MQTT, see
+[MQTT 5 head-to-head](#mqtt-5-head-to-head).
 
 StrangeQ and RabbitMQ 4.4.0 ran the same workloads on the same laptop, with the same
 client and the same settings. Every run ended with 0 lost and 0 unconfirmed messages.

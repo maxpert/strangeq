@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.16.0] - date TBD
+
+This is the first release with the Raft journal engine, clustering and MQTT in the
+release archives. Against RabbitMQ 4.4.1 on the same machine and RAM disk, with
+RabbitMQ's own PerfTest and omq clients, StrangeQ's median confirm latency at equal
+load is lower in every workload measured: at 1 KiB, about 100 times lower on one node
+and 14 times lower on a 3-node cluster. Its p99 is lower in four of six workloads and
+within 5% and 8% of RabbitMQ's in the other two. At maximum rate, AMQP throughput is
+1.1x to 3.1x RabbitMQ's, and peak memory per node is 1.25x to 20x lower. See [Benchmarks](docs/BENCHMARKS.md#rabbitmq-44-head-to-head-december-2026).
+
 ### Added
 
 - **Raft journal engine and clustering.** The default single-node broker and
@@ -23,7 +33,7 @@
 - Publishes on the Raft journal are stored at most once per queue while the channel stays
   open, across leader changes, lost replies and restarts. When the outcome of a publish
   is unknown, the broker asks the shard what it stored, acks that, and resends the rest.
-- Memory and disk alarms are on by default on Raft brokers.
+- Memory and disk alarms always run, as in RabbitMQ.
 - Cluster observation, preflight plans, and management operations for draining,
   removing, and rebalancing brokers. Compatible peers can negotiate a configured
   protocol version range during rolling upgrades.
@@ -55,15 +65,38 @@
   journal recent-entry hits and misses, sync and directory-sync counts and time, retention
   bytes per holder, and shard groups led. The disk-usage gauge now refreshes every 5 s in
   cluster mode instead of 60 s, and the shutdown journal line adds `sync_ns`, `dir_syncs`
-  and `dir_sync_ns`. Files: `internal/clusterqueue/stats.go`,
-  `internal/clusterraft/journal_read_stats.go`, `internal/cluster/telemetry.go`,
-  `metrics/cluster_telemetry.go`, `server/system_metrics.go`, `server/cluster_exchange.go`.
+  and `dir_sync_ns`.
 
 - `mqtt.prefetch`, RabbitMQ's key for the most unacknowledged QoS 1 PUBLISH packets
   delivered to a subscriber from its queue (default 16). An MQTT 5.0 client's Receive
   Maximum lowers it per session. Values from 1 to 2000 are accepted; higher values are
   refused at startup, matching the 2000 cap on AMQP consumer prefetch. A session's
   outgoing queue grows to its window instead of being allocated up front.
+
+- Per-message stage tracing. `telemetry.stagesample` (default 64) traces one message in
+  N through each stage from socket read to confirm, including replica appends and
+  consume, and on a cluster an MQTT QoS 1 publish through to its PUBACK. Per-stage
+  percentiles are served at `/debug/stages` on the telemetry listener and as
+  `amqp_stage_*` metrics. 0 turns it off. Measured overhead was within 1%.
+- New metrics: `amqp_cluster_hot_payload_bytes` (message bodies held in memory on the
+  node), `amqp_reader_pending_peak_bytes` (the largest unread frame backlog any
+  connection has held), `amqp_cluster_route_reads_total` (exchange lookups by source),
+  `amqp_cluster_apply_body_checksums_total`, and per-peer counters for the Raft streams
+  between nodes.
+- Topic permissions can be read back through the management API:
+  `GET /api/topic-permissions`, `/api/vhosts/{vhost}/topic-permissions`,
+  `/api/topic-permissions/{vhost}/{user}` and `/api/users/{user}/topic-permissions`
+  return RabbitMQ's fields plus the full topic ACL list. Definitions export and import
+  carry `topic_permissions`.
+- Passwords are stored in RabbitMQ's form, salted SHA-256 by default, with SHA-512 and
+  MD5 accepted and existing bcrypt hashes still verified. The management API accepts
+  and reports `hashing_algorithm`, and definitions export and import users and
+  permissions as RabbitMQ 4.4 does. An HTTP publish authenticates in about 3 µs instead
+  of 50 ms.
+- `src/amqp-go/benchmark/native.py` runs the published head-to-head against RabbitMQ:
+  both brokers as local processes, each run on a fresh RAM disk, driven by RabbitMQ's
+  PerfTest and omq, with the latency cells run at equal load.
+  `src/amqp-go/benchmark/matrix.py` runs the wider screening matrix.
 
 ### Changed
 
@@ -73,7 +106,6 @@
   and leader syncs per entry did not rise. The journal gets the same records in the same
   order. Sole voters and control groups are unchanged, and a leader whose disk stalls
   still goes silent after one heartbeat interval.
-  Files: `internal/clusterraft/async_storage.go`, `group.go`, `apply_ahead.go`.
 - When a cluster broker dies, its consumers' unacked messages are requeued in about 4 ms
   instead of about 600 ms. Each broker holds a watch stream open to every peer. When a
   stream ends and the peer's port refuses a connection, that ends the dead process's
@@ -108,10 +140,6 @@
   the 1 KiB cells the journal writes about 70 B less per message (-6%), settle entries are about
   half the size, and the 3-node 64 KiB dead-letter cell confirms 7% faster. The queue machine has
   one format, and the upgrade command and old snapshot paths are gone.
-  Files: `internal/clusterqueue/` (`wire.go`, `frame.go`, `publish_batch.go`,
-  `snapshot_header*.go`), `internal/cluster/wire.go`, `internal/cluster/journal_node.go`,
-  `server/cluster_exchange_wire.go`, `internal/clusterraft/journal_process_root_wire.go`,
-  `internal/wirebound/`, `Makefile` (`gen-check`).
 
 - The Raft journal syncs the way RabbitMQ quorum queues do: `F_BARRIERFSYNC` on macOS
   and `fdatasync` on Linux under `barrier`. `flush` issues `F_FULLFSYNC` on macOS.
@@ -202,6 +230,67 @@
   queue is over its mark is paced and shown in state `flow`, unless the publisher
   subscribes too. Cluster MQTT session queues are consumed through push sessions, and
   a gateway that leaves the cluster is marked down so other nodes stop forwarding to it.
+- A single node confirms large publishes much sooner. Each connection may now queue
+  unread frames up to one publish batch (1 MiB) per batch it keeps in flight, plus one
+  frame, and is read again once half of that is free, as RabbitMQ's credit flow works.
+  Before, a connection could queue 32 MiB, about 490 messages of 64 KiB, ahead of the
+  broker, and each publish waited about 16 ms in that queue. At 24,700 msg/s of 64 KiB
+  the confirm p50 is now 0.12 ms. A cluster node, or a single node in `barrier` or
+  `flush`, keeps a window of 16 batches. The
+  default `network.readeroverflowhardcapbytes` rises from 64 MiB to 96 MiB.
+- A 3-node cluster in `barrier` durability delivers committed bodies of 32 KiB and up
+  from memory, as a RabbitMQ quorum queue does, instead of reading every one back from
+  the journal. Disk reads per delivered 64 KiB message fell from 1 to 0.02-0.08.
+- Message bodies held in memory share one 64 MiB budget per node instead of eight
+  fixed 4 MiB buckets. When the budget is full the newest body is refused instead of
+  the oldest evicted, so the head of each queue, the next to be delivered, stays in
+  memory. One busy queue can use the whole budget, and idle backlogs can't starve an
+  active queue.
+- Raft traffic between nodes runs on long-lived authenticated streams to each peer
+  instead of an HTTP request per batch, with several batches in flight per follower.
+  Each node keeps the last 128 MiB of Raft entries in memory (was 16 MiB), enough to
+  cover the replication window, so followers no longer fall behind reading entries back
+  from disk.
+- A follower no longer syncs its journal when an append only moves the commit index.
+  The commit is written with the next entry, as RabbitMQ's Raft followers do.
+- Publishes route on each node's own copy of the exchanges and bindings, updated as the
+  node applies changes, instead of asking the exchange's shard leader for each burst.
+  A publish that follows a declare or bind on the same node always sees it.
+- Journal housekeeping (deleting retired files, preparing the next one) no longer runs
+  on the journal writer, and the statistics poll reads queues from the node's own
+  replicas. On 3 nodes, the 64 KiB 1 producer / 1 consumer p99 fell from about 12 ms
+  to about 7 ms, and the 64 KiB MQTT p99 at 1,000 msg/s from about 1.2 ms to 0.95 ms.
+- A publisher waiting for a queue to drain is woken as soon as there is room, instead
+  of at its next 5 ms check.
+- On a single `process` node, the recovery-point sync runs beside the journal writer
+  instead of on it, so publishes no longer wait for it.
+- On arm64, journal checksums run three CRC32C chains in parallel. A 64 KiB body takes
+  2.2 µs instead of 6.1 µs. A single `process` node also no longer checksums each large
+  body a second time when it applies it.
+- A deep backlog of journal-held messages costs about 95 bytes of memory per message,
+  down from about 270.
+- MQTT 3.1.1 QoS 1 publishes are pipelined like MQTT 5.0 ones instead of waiting for
+  each commit. As in RabbitMQ, an unauthorized publish or a failed commit closes a
+  3.1.1 connection after the PUBACKs it already earned, and a PUBLISH whose packet ID is
+  still waiting for its commit is ignored, for both versions.
+- On a cluster, an MQTT session's queue is placed on a shard led by the node its client
+  connected to, as RabbitMQ's default `client-local` leader locator does. A resumed
+  session keeps its queue where it is.
+- WebSocket payloads are unmasked eight bytes at a time.
+- Dead-lettering follows RabbitMQ 4.4.1's strategies. At-most-once dead letters (the
+  default) are delivered without confirmation on every path: a full `reject-publish`
+  classic target drops them, a quorum target takes them past its max length, and one
+  with no route is dropped. A quorum queue declared `at-least-once` without
+  `reject-publish` overflow or without a dead-letter exchange is accepted with
+  RabbitMQ's warning and runs at-most-once, or without dead-lettering when there is no
+  exchange. A classic queue still refuses `at-least-once`.
+- Memory and disk alarms follow RabbitMQ's defaults. They always run. The memory high
+  watermark defaults to 0.6 with a 1 s check and accepts RabbitMQ's absolute units, and
+  0 blocks publishers at once. The Go runtime memory limit is 90% of the watermark, and
+  memory goes back to the OS while the alarm is raised. The disk free limit defaults to
+  50,000,000 bytes.
+- Runtime and queue-depth metrics refresh every 5 s, RabbitMQ's statistics interval.
+
 ### Fixed
 
 - A single node paces an MQTT QoS 1 publisher to its subscriber's queue, as a cluster
@@ -356,6 +445,38 @@
   with a broken pipe: the reader's PUBACK waited for a writer blocked on that same client.
   Replies now go out behind the current write without blocking the reader.
 
+- On a cluster, a publish the broker had read before a `channel.close` or
+  `connection.close` could be dropped if it was waiting for queue room or for a busy
+  shard. Without confirms it was lost silently; with confirms it was never confirmed.
+  As in RabbitMQ, every publish read before the close is now stored, and confirmed,
+  before `close-ok`. A close waits at most one request deadline for busy shards.
+- A publisher that gave up waiting in the publish limiter could leave the limiter's
+  waiter list corrupt, which could hang every publisher on the node.
+- Cluster dead-lettering could stop for good under load when looking up the
+  dead-letter exchange was slow, and a failed lookup could dead-letter a message to
+  only part of its route. Dead letters now route on the node's own copy of the
+  exchanges, and an unknown answer moves nothing that round.
+- A message at the head of a cluster queue now expires when its TTL passes, as in
+  RabbitMQ.
+- The cluster queue-depth mark now holds back a producer that waits for its own
+  confirms. Before, such a producer kept publishing past the mark: 22,756 messages
+  confirmed against 2,275 consumed in one test.
+- `basic.consume` after a long publish backlog could fail with 541 when the commit of
+  its session took over 4 s. It now waits for the commit while the connection is open.
+- An MQTT client connecting while its session queue's shard moved to its preferred
+  leader could get `0x88 Server unavailable`. The queue declare is now retried while
+  its outcome is unknown.
+- A leadership transfer to a live, caught-up peer could be refused with "learner has
+  not caught up". Peers heard from within one election timeout now count as live.
+- A journal write failure could crash a cluster node instead of stopping the group
+  cleanly. A restart recovered its data.
+- A data race between the resource-alarm broadcast and a connection still in its
+  handshake.
+- A forced journal seal could hang on a stale size estimate, and shutdown now waits for
+  the metrics collector and the alarm monitor.
+- A configuration with information units (for example `1228MiB`) written out as JSON
+  could not be read back.
+
 ### Upgrade notes
 
 - A replicated publish batch may now hold a single record. Older builds refuse such
@@ -375,6 +496,14 @@
   journal directory.
 - Keep broker clocks in sync with NTP. A broker whose clock runs far ahead can't settle
   unknown publish outcomes until real time catches up, so those publishes are nacked.
+
+- A cluster data directory written by an earlier build from source holds shard
+  snapshots in format 2, which this release refuses. Start such a node from a fresh
+  directory. Peers on the new Raft streams don't talk to older builds, so upgrade every
+  node of a cluster together. A node without the new dead-letter handling holds
+  at-most-once dead letters until every node is upgraded.
+- `resourcealarms.enabled` is gone, since the alarms always run. A config that still
+  sets it starts, and the key is reported as unknown.
 
 ## [0.15.0] - 2026-11-09
 

@@ -13,9 +13,9 @@ queue.
 
 ## Availability
 
-The [v0.15.0](https://github.com/maxpert/strangeq/releases/tag/v0.15.0) release
-predates the unified Raft journal and clustering. Build `amqp-server` from source at
-the same revision as this guide.
+The unified Raft journal and clustering ship in release archives from v0.16.0 on.
+Releases before v0.16.0 predate them. Use a v0.16.0 or later archive, or build
+`amqp-server` from source at the same revision as this guide.
 [Source build instructions](../QUICKSTART.md#from-source)
 
 The legacy standalone WAL engine has been retired. Existing legacy WAL directories

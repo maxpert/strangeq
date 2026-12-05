@@ -1,7 +1,7 @@
 # MQTT support
 
 StrangeQ embeds an opt-in MQTT broker in the server binary. This matrix describes
-the current broker binary built from source. Its Raft-backed MQTT store
+the broker in v0.16.0 and the current source. Its Raft-backed MQTT store
 provides session, retained-message, and Will recovery. See the [quick start](../QUICKSTART.md#mqtt-over-websockets-and-httpsse)
 for configuration and user provisioning.
 
