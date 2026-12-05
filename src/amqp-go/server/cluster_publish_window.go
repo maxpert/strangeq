@@ -196,6 +196,15 @@ func (w *clusterPublishWindow) room(p *clusterPublishBurst) (bool, error) {
 // depth until its batch settles. A consuming connection bypasses the
 // depth wait so its own acknowledgments can release credit. A pure publisher
 // waits for the current burst's room even when its window is empty.
+//
+// A close of the connection or the channel, which the reader saw behind the
+// burst, ends the wait by taking the room: the burst was read before the
+// close, and RabbitMQ routes every publish a channel read before it handles
+// channel.close (rabbit_channel), as rabbit_reader hands the channel every
+// frame it read before connection.close. The depth mark is a pacing gate, so
+// the queue may pass it by everything the closing connection read before the
+// close: its frame budget plus the reader's pending frames. Only a connection
+// that is gone drops a burst.
 func (w *clusterPublishWindow) reserveDepth(p *clusterPublishBurst, queue string) (bool, error) {
 	var timer *time.Timer
 	defer func() {
@@ -210,17 +219,13 @@ func (w *clusterPublishWindow) reserveDepth(p *clusterPublishBurst, queue string
 			select {
 			case <-p.conn.Done:
 				return false, nil
-			case <-closing:
-				return false, nil
-			case <-channelAbort:
-				return false, nil
 			default:
 			}
 		}
 		if ok, err := w.room(p); !ok || err != nil {
 			return false, err
 		}
-		force := p.conn.HasActiveConsumer()
+		force := p.conn.HasActiveConsumer() || signalled(closing) || signalled(channelAbort)
 		reserved, changed, retry := p.broker.depth.reserveOrWait(queue, len(p.items), p.wireBytes, force, p.broker.describe)
 		if reserved {
 			p.reservedQueue, p.reservedMessages, p.reservedBytes = queue, len(p.items), p.wireBytes
@@ -246,10 +251,18 @@ func (w *clusterPublishWindow) reserveDepth(p *clusterPublishBurst, queue string
 		case <-p.conn.Done:
 			return false, nil
 		case <-closing:
-			return false, nil
 		case <-channelAbort:
-			return false, nil
 		}
+	}
+}
+
+// signalled reports whether c is closed. A nil c never is.
+func signalled(c <-chan struct{}) bool {
+	select {
+	case <-c:
+		return true
+	default:
+		return false
 	}
 }
 
