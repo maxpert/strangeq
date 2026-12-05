@@ -1,16 +1,10 @@
 package server
 
 import (
+	"github.com/maxpert/amqp-go/internal/clusterqueue"
 	"github.com/maxpert/amqp-go/protocol"
 	"go.uber.org/zap"
 )
-
-// defaultFrameQueueByteBudget bounds the bytes buffered in a connection's
-// FrameQueue. Small-message traffic (a publish is three frames under
-// 1KiB each) fills all 10,000 slots at roughly 10MiB, so the budget never
-// binds on the hot path; it binds only on large-frame floods, which is the
-// memory risk.
-const defaultFrameQueueByteBudget = 32 << 20 // 32 MiB
 
 // maxAckFramePayload bounds a basic.ack/nack/reject payload (exactly
 // 4+8+1 = 13 bytes on the wire). An "ack" is classified by class/method only,
@@ -18,41 +12,78 @@ const defaultFrameQueueByteBudget = 32 << 20 // 32 MiB
 // 4096-slot AckQueue (512MiB per connection).
 const maxAckFramePayload = 64
 
-// Server field (append-only): frameQueueByteBudgetOverride int64 // tests
-func (s *Server) frameQueueByteBudget() int64 {
+// frameQueueByteBudget bounds the bytes a connection's reader may buffer in
+// its FrameQueue ahead of the frame processor: one full publish batch
+// (clusterqueue.MaxPublishBatchBytes) for every batch the connection may keep
+// in flight (ClusterBroker.publishWindowLimit), plus one frame of the size
+// negotiated with the client, charged as frameCost charges it. The batch term
+// is the floor: the processor issues the next batch from what queued while the
+// earlier ones were in flight, so a smaller budget starves batches. On a lone
+// process-durability node, and on a broker that is not a cluster, one batch is
+// in flight at a time, so the budget is one batch. Wherever batches pipeline,
+// on a quorum node and on a lone flush or barrier node, a connection keeps up
+// to a window of 16 in flight, and a budget of one batch kept that window
+// from filling: each barrier sync covered half the messages it did with the
+// window full. The frame term lets the frame that completes a batch in. A
+// frame larger than a batch cannot share one, so the frame term is clamped to
+// the batch size; a frame over the whole budget still goes in alone, since
+// frameBudgetAllows always admits into an empty queue.
+//
+// It replaces a fixed 32 MiB budget. At 64 KiB bodies that held about 490
+// publishes on a lone node, and every publish waited about 16 ms in the queue
+// for its confirm. RabbitMQ bounds the same stage with credit_flow, 400
+// publishes per reader and channel pair, and its stages outrun the client, so
+// nothing stands there.
+//
+// The frame_max is negotiated by the handshake before the reader and the
+// processor start, but the window can change while frames are queued: a lone
+// node stops committing locally when a peer is activated, and starts again if
+// the activation fails (cluster local_node.go). That is safe in both
+// directions. Every admit and release moves FrameQueueBytes by the frame's own
+// frameCost, so the budget only decides and never accounts. After a rise the
+// queue is under the new budget and the reader admits. After a fall the reader
+// parks, and the processor drains every queued frame, so the queue reaches half
+// of any budget and the release wakes it. Every admit site and the release
+// read the budget here, so at any moment they agree.
+func (s *Server) frameQueueByteBudget(conn *protocol.Connection) int64 {
 	if s.frameQueueByteBudgetOverride > 0 {
 		return s.frameQueueByteBudgetOverride
 	}
-	return defaultFrameQueueByteBudget
+	broker, _ := s.Broker.(*ClusterBroker) // nil: not a cluster, a window of 1
+	batches := int64(broker.publishWindowLimit())
+	frame := min(int64(frameMaxForLease(conn)), clusterqueue.MaxPublishBatchBytes)
+	return batches*clusterqueue.MaxPublishBatchBytes + frame + frameChargeOverhead
 }
 
-// frameCost is the budget charge for a queued frame: payload plus ~64 bytes
-// for the *Frame struct and channel bookkeeping.
-func frameCost(f *protocol.Frame) int64 { return int64(f.Size) + 64 }
+// frameChargeOverhead is what frameCost adds to a frame's payload for the
+// *Frame struct and channel bookkeeping.
+const frameChargeOverhead = 64
+
+// frameCost is the budget charge for a queued frame.
+func frameCost(f *protocol.Frame) int64 { return int64(f.Size) + frameChargeOverhead }
 
 // frameBudgetAllows always admits into an EMPTY queue so a single frame larger
 // than the budget can never deadlock.
 func (s *Server) frameBudgetAllows(conn *protocol.Connection, cost int64) bool {
 	q := conn.FrameQueueBytes.Load()
-	return q <= 0 || q+cost <= s.frameQueueByteBudget()
+	return q <= 0 || q+cost <= s.frameQueueByteBudget(conn)
 }
 
 // releaseFrameBudget returns cost to the budget after the processor finishes
-// with a frame, and pokes FrameBudgetWake whenever the queue is below budget
-// afterwards so a budget-parked reader re-evaluates.
+// with a frame. It pokes FrameBudgetWake once the queue is at or below half
+// the budget, so a parked reader is woken to refill half a budget at once
+// rather than one frame per release; RabbitMQ's credit_flow grants a blocked
+// sender credit back in chunks the same way (200 of its 400).
 //
-// It pokes whenever the queue is below budget, not only on the downward
-// crossing (n < b && n+cost >= b). A crossing-only poke misses the common park
-// case; the reader parks when q > 0 && q+cost > b, which happens with q
-// already BELOW b (e.g. 3×64KiB queued under a 256KiB budget: 196800 < 262144,
-// but the 4th frame's 262400 > 262144). Under a strict crossing condition
-// the poke would never fire in exactly that case and a budget-parked reader
-// would sleep until the probe or conn.Done. Poking on every below-budget
-// release is one cap-1 non-blocking send per completed frame, far below the
-// per-frame channel operations the processor already performs.
+// It pokes on every release at or below the mark, not only on the downward
+// crossing. The reader parks when q > 0 && q+cost > budget, which can happen
+// with q already below the mark (a frame larger than half the budget), and a
+// crossing-only poke would then never fire. The processor drains every queued
+// frame, so the queue always reaches the mark. The poke is a cap-1
+// non-blocking send.
 func (s *Server) releaseFrameBudget(conn *protocol.Connection, cost int64) {
 	n := conn.FrameQueueBytes.Add(-cost)
-	if n < s.frameQueueByteBudget() {
+	if n <= s.frameQueueByteBudget(conn)/2 {
 		select {
 		case conn.FrameBudgetWake <- struct{}{}:
 		default:

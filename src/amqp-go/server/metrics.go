@@ -108,6 +108,12 @@ type ReaderPausedStatsBinder interface {
 	BindReaderPausedStats(stats func() int64)
 }
 
+// ReaderPendingStatsBinder is an OPTIONAL extension implemented by the
+// production collector for amqp_reader_pending_peak_bytes.
+type ReaderPendingStatsBinder interface {
+	BindReaderPendingStats(stats func() int64)
+}
+
 // MessagesInflightStatsBinder is an OPTIONAL extension implemented by the
 // production collector for amqp_messages_inflight.
 type MessagesInflightStatsBinder interface {

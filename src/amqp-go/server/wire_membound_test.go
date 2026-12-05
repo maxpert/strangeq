@@ -70,7 +70,7 @@ func TestWire_FrameBudget_BlocksReader(t *testing.T) {
 	var sent atomic.Int64
 	startBodyFrameWriter(t, clientConn, 64<<10, &sent)
 
-	budget := srv.frameQueueByteBudget()
+	budget := srv.frameQueueByteBudget(conn)
 	maxFrame := int64(64<<10) + 64
 
 	// The reader must stop admitting: sent stabilizes, bounded by budget + slack.
@@ -88,8 +88,10 @@ func TestWire_FrameBudget_BlocksReader(t *testing.T) {
 		"queued bytes must never exceed budget + one max frame")
 }
 
-// TestWire_FrameBudget_ReleaseWakesReader checks that releasing budget wakes the parked reader and
-// the writer advances again.
+// TestWire_FrameBudget_ReleaseWakesReader checks that releasing budget down to half wakes the
+// parked reader and the writer advances again. The wake comes at half the budget, not on the first
+// release: RabbitMQ's credit_flow (credit_flow.erl, ack/2 and the bump to the sender) returns a
+// blocked sender's credit in chunks of 200 of its 400, not one message at a time.
 func TestWire_FrameBudget_ReleaseWakesReader(t *testing.T) {
 	srv, conn, clientConn := newMemboundRig(t, 256<<10)
 	rt := srv.runtimeFor(conn)
@@ -121,13 +123,17 @@ func TestWire_FrameBudget_ReleaseWakesReader(t *testing.T) {
 	// its teeth.
 	before := sent.Load()
 
-	// Drain one frame from the FrameQueue and release its budget.
-	select {
-	case f := <-conn.FrameQueue:
-		srv.releaseFrameBudget(conn, frameCost(f))
-		protocol.PutFrame(f)
-	case <-time.After(time.Second):
-		t.Fatal("no frame queued")
+	// Drain frames from the FrameQueue, releasing their budget, until at most
+	// half the budget is queued: the release that reaches the mark wakes.
+	half := srv.frameQueueByteBudget(conn) / 2
+	for conn.FrameQueueBytes.Load() > half {
+		select {
+		case f := <-conn.FrameQueue:
+			srv.releaseFrameBudget(conn, frameCost(f))
+			protocol.PutFrame(f)
+		case <-time.After(time.Second):
+			t.Fatal("no frame queued")
+		}
 	}
 
 	require.Eventually(t, func() bool {
@@ -203,10 +209,10 @@ func TestWire_OversizedAckFrame_ClosesConnection(t *testing.T) {
 	assert.Error(t, err, "client side must see EOF")
 }
 
-// TestWire_FrameBudget_SmallFramesUnaffected checks that the default budget (32MiB) never binds on
-// small frames, thousands of slots fill with no block.
+// TestWire_FrameBudget_SmallFramesUnaffected checks that the default budget (one publish batch plus
+// one frame) does not bind on 5,000 small frames, about 820 KB: they all queue with no block.
 func TestWire_FrameBudget_SmallFramesUnaffected(t *testing.T) {
-	srv, conn, clientConn := newMemboundRig(t, 0) // default 32MiB budget
+	srv, conn, clientConn := newMemboundRig(t, 0) // default budget
 	rt := srv.runtimeFor(conn)
 	done := make(chan struct{})
 	defer stopReader(conn, done)

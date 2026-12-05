@@ -180,7 +180,9 @@ type Collector struct {
 	// Live gauges read at scrape time. Zero hot-path cost.
 	DepthGatedCurrent   prometheus.GaugeFunc
 	ReaderPausedCurrent prometheus.GaugeFunc
-	MessagesInflight    prometheus.GaugeFunc
+	// The largest pending-overflow backlog any reader has held since start.
+	ReaderPendingPeakBytes prometheus.GaugeFunc
+	MessagesInflight       prometheus.GaugeFunc
 	// Cluster consumer sessions replaying a settlement their queue has not
 	// answered, and the age of the oldest such pursuit.
 	SessionsInPursuit        prometheus.GaugeFunc
@@ -189,11 +191,12 @@ type Collector struct {
 	// Reader-pause counter (frame-budget park).
 	ReaderPausedTotal prometheus.Counter
 
-	depthGateStats    *atomic.Value
-	readerPausedStats *atomic.Value
-	inflightStats     *atomic.Value
-	pursuitStats      *atomic.Value
-	routeReadStats    *atomic.Value
+	depthGateStats     *atomic.Value
+	readerPausedStats  *atomic.Value
+	readerPendingStats *atomic.Value
+	inflightStats      *atomic.Value
+	pursuitStats       *atomic.Value
+	routeReadStats     *atomic.Value
 
 	// Connections, shutdown, alarms, panics.
 	ConnectionsClosedByCauseTotal  *prometheus.CounterVec
@@ -252,6 +255,7 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 	// time, so the hot path pays nothing.
 	depthGateStats := &atomic.Value{}
 	readerPausedStats := &atomic.Value{}
+	readerPendingStats := &atomic.Value{}
 	inflightStats := &atomic.Value{}
 	pursuitStats := &atomic.Value{}
 	pursuit := func(oldest bool) float64 {
@@ -718,6 +722,16 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 			}
 			return 0
 		}),
+		ReaderPendingPeakBytes: factory.NewGaugeFunc(prometheus.GaugeOpts{
+			Namespace: namespace,
+			Name:      "reader_pending_peak_bytes",
+			Help:      "Largest backlog any reader has buffered in its pending overflow since start, in bytes",
+		}, func() float64 {
+			if fn, ok := readerPendingStats.Load().(func() int64); ok && fn != nil {
+				return float64(fn())
+			}
+			return 0
+		}),
 		MessagesInflight: factory.NewGaugeFunc(prometheus.GaugeOpts{
 			Namespace: namespace,
 			Name:      "messages_inflight",
@@ -782,6 +796,7 @@ func newCollector(registerer prometheus.Registerer, namespace string) *Collector
 	c.mqttLiveDropStats = mqttLiveDropStats
 	c.depthGateStats = depthGateStats
 	c.readerPausedStats = readerPausedStats
+	c.readerPendingStats = readerPendingStats
 	c.inflightStats = inflightStats
 	c.pursuitStats = pursuitStats
 	c.routeReadStats = routeReadStats

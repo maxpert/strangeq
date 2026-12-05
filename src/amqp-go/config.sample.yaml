@@ -54,9 +54,9 @@ network:
   readeroverflowflowbytes: 8388608
 
   # Per-connection backlog cap (bytes). Past it the connection is closed.
-  # Must exceed readeroverflowflowbytes. Default 64 MiB, 0 disables the cap
+  # Must exceed readeroverflowflowbytes. Default 96 MiB, 0 disables the cap
   # (not recommended).
-  readeroverflowhardcapbytes: 67108864
+  readeroverflowhardcapbytes: 100663296
 
   # How long the reader waits on a full frame queue before it reads one more
   # frame off the socket, so acks behind a publish flood still get through

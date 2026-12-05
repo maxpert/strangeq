@@ -84,12 +84,14 @@ type Connection struct {
 	PendingMessages  map[uint16]*PendingMessage // Track messages being published on each channel.
 	// Single writer: accessed only by the processFrames goroutine. No mutex needed.
 	FrameQueue chan *Frame // Buffer frames between reader and processor goroutines
-	// FrameQueueBytes is the payload bytes currently buffered in FrameQueue
+	// FrameQueueBytes is the frameCost (payload bytes plus a fixed per-frame
+	// charge) of the frames currently buffered in FrameQueue
 	// (reader adds on hand-off, processor subtracts after processing). Lock-free
 	// byte bound for per-connection memory; see server/frame_budget.go.
 	FrameQueueBytes atomic.Int64
 	// FrameBudgetWake (cap 1) is poked by the processor when FrameQueueBytes
-	// drops below the server's budget, unparking a reader blocked on it.
+	// drops to half the connection's budget or below, unparking a reader
+	// blocked on it.
 	FrameBudgetWake chan struct{}
 	// LeaseFIFO pairs each enqueued content-header frame with the publish
 	// lease the reader reserved for it: the reader Pushes one

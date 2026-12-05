@@ -7,8 +7,8 @@ import "time"
 // Every label domain is a CLOSED enum (the caller passes one of the bounded
 // const strings declared in server/recovery_metrics.go and server/metrics.go);
 // no family carries a queue name, connection id, user name, routing key or
-// exchange name. The three live gauges (depth_gated_current,
-// reader_paused_current, messages_inflight) are GaugeFuncs over accessors the
+// exchange name. The live gauges (depth_gated_current, reader_paused_current,
+// reader_pending_peak_bytes, messages_inflight) are GaugeFuncs over accessors the
 // server binds once, so the publish/deliver hot path pays nothing.
 
 // --- Publish / back-pressure / delivery ---
@@ -93,6 +93,10 @@ func (c *Collector) BindDepthGateStats(stats func() int64) { c.depthGateStats.St
 // BindReaderPausedStats binds the accessor the amqp_reader_paused_current gauge
 // reads at scrape time. Called once by the server builder.
 func (c *Collector) BindReaderPausedStats(stats func() int64) { c.readerPausedStats.Store(stats) }
+
+// BindReaderPendingStats binds the accessor the amqp_reader_pending_peak_bytes
+// gauge reads at scrape time. Called once by the server builder.
+func (c *Collector) BindReaderPendingStats(stats func() int64) { c.readerPendingStats.Store(stats) }
 
 // BindMessagesInflightStats binds the accessor the amqp_messages_inflight gauge
 // reads at scrape time. Called once by the server builder.

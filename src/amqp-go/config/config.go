@@ -31,7 +31,7 @@ func DefaultConfig() *AMQPConfig {
 			ReadCoalesceBufferSize: 64 * 1024, // 64 KiB bufio read-coalescing buffer
 
 			ReaderOverflowFlowBytes:    8 << 20,  // 8 MiB: assert channel.flow(false)
-			ReaderOverflowHardCapBytes: 64 << 20, // 64 MiB: close the connection
+			ReaderOverflowHardCapBytes: 96 << 20, // 96 MiB: close the connection
 			ReaderBackpressureProbeMS:  5,        // 5 ms reader-backpressure probe
 			// 0 = default publish-inflight lease budget
 			// (DefaultPublishInflightBudgetBytes = 256 MiB).

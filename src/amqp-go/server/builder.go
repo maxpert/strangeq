@@ -360,6 +360,9 @@ func (b *ServerBuilder) Build() (*Server, error) {
 	if binder, ok := metricsCollector.(ReaderPausedStatsBinder); ok {
 		binder.BindReaderPausedStats(server.ReaderPausedCurrent)
 	}
+	if binder, ok := metricsCollector.(ReaderPendingStatsBinder); ok {
+		binder.BindReaderPendingStats(server.ReaderPendingPeakBytes)
+	}
 	if binder, ok := metricsCollector.(SessionPursuitStatsBinder); ok {
 		if cb, ok := unifiedBroker.(*ClusterBroker); ok {
 			binder.BindSessionPursuitStats(cb.SessionsInPursuit)

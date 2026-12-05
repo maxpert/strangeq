@@ -13,7 +13,7 @@ import (
 //
 // Root cause: the 1P/1C transient. A producer floods faster than processFrames
 // drains conn.FrameQueue. The old reader refused to block: it buffered every
-// unread frame into an in-memory `pending` slice up to the 64 MiB hard cap and
+// unread frame into an in-memory `pending` slice up to the hard cap (then 64 MiB) and
 // then force-closed the connection, losing the backlog and collapsing
 // throughput to dead air.
 //

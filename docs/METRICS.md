@@ -183,8 +183,9 @@ shard leadership, recent-entry cache, and queue-machine apply/delivery activity
 | `amqp_mqtt_live_dropped_total` | counter (func) | `reason` (`qos0_backlog`) | QoS 0 messages dropped for a live MQTT subscriber (SSE) because its socket was still busy with more than 200 queued, RabbitMQ's MQTT `mailbox_soft_limit` rule. Publishers never wait for live subscribers. |
 | `amqp_depth_gate_armed_total` | counter | none | Times a producer-only connection was held back because a queue it publishes to was too deep. |
 | `amqp_depth_gated_current` | gauge (func) | none | Connections held back by queue depth right now. |
-| `amqp_reader_paused_total` | counter | none | Times a connection stopped reading because it already had 32 MiB of frames waiting to be processed. |
+| `amqp_reader_paused_total` | counter | none | Times a connection stopped reading because it already had a publish batch (1 MiB) for each batch it may keep in flight, plus one frame, waiting to be processed: one batch on a single process-durability node, 16 wherever batches pipeline (a quorum node, or a single flush or barrier node). |
 | `amqp_reader_paused_current` | gauge (func) | none | Connections paused that way right now. |
+| `amqp_reader_pending_peak_bytes` | gauge (func) | none | The most bytes any connection has read off its socket and held because they could not be queued for processing yet, since start. |
 
 ### Delivery
 

@@ -47,7 +47,11 @@ type NetworkConfig struct {
 	// reader-overflow backlog. When the buffered inbound frame bytes exceed it,
 	// the connection is closed (DoS / runaway-publisher protection) rather than
 	// growing memory without bound. Must exceed ReaderOverflowFlowBytes.
-	// Default: 64 MiB. 0 disables the cap (unbounded, not recommended).
+	// Default: 96 MiB. With the frame budget of one publish batch ahead of
+	// it on a single process-durability node, a connection buffers about
+	// 97 MiB before the close, as it did when the frame budget was 32 MiB and
+	// this cap 64 MiB; with 16 batches ahead (a quorum node, or a lone flush or barrier node), about 112 MiB.
+	// 0 disables the cap (unbounded, not recommended).
 	ReaderOverflowHardCapBytes int64
 
 	// ReaderBackpressureProbeMS bounds how long the reader blocks handing a

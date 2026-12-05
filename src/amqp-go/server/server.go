@@ -134,7 +134,7 @@ type Server struct {
 	pendingLimitOverride         int64         // tests; 0 → max(64, MaxConnections/4)
 	writeTimeoutOverride         time.Duration // tests; 0 → defaultWriteTimeout
 	closeOKTimeoutOverride       time.Duration // tests; 0 → connectionCloseOKTimeout
-	frameQueueByteBudgetOverride int64         // tests; 0 → defaultFrameQueueByteBudget
+	frameQueueByteBudgetOverride int64         // tests; 0 → frameQueueByteBudget(conn)
 
 	// --- Header-time fair publish lease (append-only) ---
 	limiterStepHook func(step string) // tests only; nil in production (per-step observation)
@@ -173,6 +173,10 @@ type Server struct {
 	// pays only one atomic add.
 	depthGatedNow   atomic.Int64
 	readerPausedNow atomic.Int64
+	// readerPendingPeak is the largest backlog, in bytes, any reader has held
+	// in its pending overflow since start: frames read off the socket that
+	// neither the frame budget nor the FrameQueue could take yet.
+	readerPendingPeak atomic.Int64
 
 	// --- Coherent entity counters (append-only) ---
 	//
@@ -229,6 +233,19 @@ func (s *Server) DepthGatedCurrent() int64 { return s.depthGatedNow.Load() }
 // ReaderPausedCurrent is the number of readers currently parked on the
 // frame-budget hand-off. Read at scrape time.
 func (s *Server) ReaderPausedCurrent() int64 { return s.readerPausedNow.Load() }
+
+// ReaderPendingPeakBytes is the largest pending-overflow backlog any reader
+// has held since start. Read at scrape time.
+func (s *Server) ReaderPendingPeakBytes() int64 { return s.readerPendingPeak.Load() }
+
+// notePendingBytes raises the pending-overflow peak to n.
+func (s *Server) notePendingBytes(n int64) {
+	for peak := s.readerPendingPeak.Load(); n > peak; peak = s.readerPendingPeak.Load() {
+		if s.readerPendingPeak.CompareAndSwap(peak, n) {
+			return
+		}
+	}
+}
 
 // consumerTagGenerator returns the generator this server draws server-side
 // consumer tags from: the substituted one if a test installed it, otherwise the
@@ -1542,6 +1559,7 @@ func (s *Server) readFrames(rt *connRuntime, done chan struct{}) {
 		}
 		rs.pending = append(rs.pending, frame)
 		rs.pendingBytes += int64(frame.Size)
+		s.notePendingBytes(rs.pendingBytes)
 
 		// Hard cap: a client ignoring flow, or flooding publishes while never
 		// consuming, must not grow reader memory without bound. Close it.

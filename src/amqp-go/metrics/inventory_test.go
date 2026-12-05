@@ -151,7 +151,7 @@ var amqpFamilyGolden = []string{
 	"amqp_transactions_committed_total",
 	"amqp_transactions_rolledback_total",
 	"amqp_transactions_started_total",
-	// --- publish / backpressure / delivery (10) ---
+	// --- publish / backpressure / delivery (11) ---
 	"amqp_consumer_register_errors_total",
 	"amqp_deliveries_dropped_total",
 	"amqp_deliveries_requeued_total",
@@ -162,6 +162,7 @@ var amqpFamilyGolden = []string{
 	"amqp_publish_refused_total",
 	"amqp_reader_paused_current",
 	"amqp_reader_paused_total",
+	"amqp_reader_pending_peak_bytes",
 
 	// --- connections / shutdown / alarms / panics (7) ---
 	"amqp_connections_closed_by_cause_total",
