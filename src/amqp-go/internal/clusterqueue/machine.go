@@ -282,8 +282,9 @@ func (m *Machine) applyCommand(data []byte, wantReply bool, source io.ReaderAt) 
 	if m.hotPayloads != nil {
 		origin.hotCommand = immutableHotCommand(data, source)
 		if m.requireImmutableCommand && origin.hotCommand == nil {
-			// Provenance disappears before peer activation. Production opt-in
-			// must then take the checked cold path, without creating a clone.
+			// A source the Raft adapter does not certify (no journal, or a
+			// backing it cannot vouch for) takes the checked cold path,
+			// without creating a clone.
 			origin.hotPayloads = nil
 		}
 	}

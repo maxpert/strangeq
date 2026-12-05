@@ -195,6 +195,9 @@ type Node struct {
 	// dropAppends drops inbound appends that carry entries while it is set,
 	// so a test can make this node a follower that lags but still answers.
 	dropAppends atomic.Bool
+	// dropFrom, when not zero, drops every inbound Raft message from that
+	// peer, so a test can cut a leader off from this node.
+	dropFrom atomic.Uint64
 }
 
 // Initialize provisions one original voter's empty storage. Provision all

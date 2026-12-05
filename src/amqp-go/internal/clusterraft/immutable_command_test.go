@@ -34,13 +34,15 @@ func (m *immutableCommandFixture) ApplyJournaled(data []byte, wantReply bool, so
 	return reply, nil
 }
 
-func TestImmutableCommandCapabilityRequiresOptInAndIsolatedProcessOwner(t *testing.T) {
+// The capability follows the machine's opt-in alone: the bytes' ownership is
+// the same in every durability mode, so barrier certifies as process does.
+func TestImmutableCommandCapabilityRequiresOnlyOptIn(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		process, optIn bool
 	}{
-		{name: "certified", process: true, optIn: true},
-		{name: "full-durability", process: false, optIn: true},
+		{name: "process", process: true, optIn: true},
+		{name: "barrier", process: false, optIn: true},
 		{name: "ordinary-machine", process: true, optIn: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -66,7 +68,7 @@ func TestImmutableCommandCapabilityRequiresOptInAndIsolatedProcessOwner(t *testi
 			clear(body)
 			require.Equal(t, bytes.Repeat([]byte{0xae}, 64<<10), command)
 			requireJournaledCommand(t, machine.sources[0], command)
-			if tc.process && tc.optIn {
+			if tc.optIn {
 				require.Equal(t, len(key{}), machine.prefix)
 				require.Equal(t, cap(command)+len(key{}), machine.capacity)
 				// Forwarding provenance through assignment sources must also
@@ -85,12 +87,14 @@ func TestImmutableCommandCapabilityRequiresOptInAndIsolatedProcessOwner(t *testi
 				holds.ReleaseSpans([]clusterproposal.SpanHold{{Start: start, End: end, N: 1}})
 				require.Zero(t, spanHoldRefs(store, held), "the release drops it")
 				require.NoError(t, node.RequireFullDurability())
-				_, err = group.Propose(t.Context(), []byte("after peer activation fence"))
+				after := bytes.Repeat([]byte{0x5c}, 64<<10)
+				_, err = group.Propose(t.Context(), after)
 				require.NoError(t, err)
 				owned := machine.sources[1].(interface{ ImmutableJournalCommandBacking() (int, int) })
 				prefix, capacity := owned.ImmutableJournalCommandBacking()
-				require.Zero(t, prefix)
-				require.Zero(t, capacity)
+				require.Equal(t, len(key{}), prefix, "full durability keeps the certificate")
+				require.Equal(t, cap(machine.commands[1])+len(key{}), capacity)
+				requireJournaledCommand(t, machine.sources[1], after)
 			} else {
 				require.Zero(t, machine.prefix)
 				require.Zero(t, machine.capacity)

@@ -213,6 +213,9 @@ func (n *Node) stepRaftBatch(group *clusterraft.Group, batch raftInboundBatch) e
 		if message.GetType() == pb.MsgApp && len(message.GetEntries()) != 0 && n.dropAppends.Load() {
 			continue
 		}
+		if from := n.dropFrom.Load(); from != 0 && message.GetFrom() == from {
+			continue
+		}
 		err := group.Step(ctx, message)
 		if errors.Is(err, clusterraft.ErrBusy) {
 			err = retryRaftStep(ctx, group, message)

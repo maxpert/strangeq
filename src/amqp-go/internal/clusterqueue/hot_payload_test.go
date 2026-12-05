@@ -420,8 +420,8 @@ func TestProductionHotPayloadMachineRequiresCommandProvenance(t *testing.T) {
 				reader := &hotPayloadSource{Reader: bytes.NewReader(bytes.Clone(wire))}
 				var source io.ReaderAt = reader
 				if marker == "withdrawn" {
-					// Assignment sources return a zero certificate after the
-					// process owner crosses its peer-activation durability fence.
+					// A wrapping source reports a zero certificate when the
+					// source it wraps vouches for no backing (assignment_journal.go).
 					source = &ownedHotPayloadSource{hotPayloadSource: reader}
 				}
 				_, err = machine.ApplyJournaled(wire, false, source)
@@ -479,4 +479,38 @@ func TestOwnedHotPayloadOnRangedSourceIndexesTheCommand(t *testing.T) {
 	f.mustRun(f.claim(2))
 	require.Equal(t, before, f.node.calls.Load(), "a hot reply reads no journal bytes")
 	f.node.requireSound(t, "hot claim")
+}
+
+// A follower that installs a snapshot replaces its whole state. The bodies it
+// had admitted to the hot cache leave with that state: the bucket's charge
+// returns to zero, and the installed bodies are journal references only.
+func TestSnapshotInstallReleasesTheReplacedStateHotPayloads(t *testing.T) {
+	cache := NewHotPayloadCache()
+	machine := NewHotPayloadMachine(cache)
+	declared := apply(t, &machine, QueueCommand{Kind: DeclareQueue, Queue: queueName})
+	require.NoError(t, declared.Err())
+	publish, err := EncodePublishBatch(queueName, declared.Queue.Incarnation,
+		[][]byte{bytes.Repeat([]byte{0x71}, 64<<10), bytes.Repeat([]byte{0x9c}, 64<<10)})
+	require.NoError(t, err)
+	const prefix = 16
+	backing := make([]byte, prefix+len(publish))
+	copy(backing[prefix:], publish)
+	source := &ownedHotPayloadSource{
+		hotPayloadSource: &hotPayloadSource{Reader: bytes.NewReader(bytes.Clone(publish))},
+		prefix:           prefix, capacity: cap(backing),
+	}
+	_, err = machine.ApplyJournaled(backing[prefix:], false, source)
+	require.NoError(t, err)
+	require.Equal(t, cap(backing), cache.bytes, "the follower admitted the applied batch")
+
+	state, refs := capture(t, &machine)
+	require.Len(t, refs, 2)
+	require.NoError(t, machine.RestoreRefs(state, refs, nopSpanHolds{}))
+	require.Zero(t, cache.bytes, "the replaced state's hot payloads were not released")
+	require.Nil(t, cache.first)
+	ready := machine.state.Queues[queueName].Ready
+	require.Len(t, ready, 2)
+	for _, message := range ready {
+		require.Nil(t, message.cold.hotPayload, "an installed body is a journal reference only")
+	}
 }
