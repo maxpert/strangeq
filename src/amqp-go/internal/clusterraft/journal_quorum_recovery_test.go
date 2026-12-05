@@ -32,10 +32,28 @@ func TestJournalDeferredCommitQuorumCrashRecoversConfirmedCommandBeforeRead(t *t
 	require.NoError(t, leader.Campaign(ctx))
 	cluster.drain()
 	require.Equal(t, uint64(1), leader.Leader())
+	thirdJournaledCommit := func() uint64 {
+		third := cluster.groups[3]
+		third.mu.Lock()
+		defer third.mu.Unlock()
+		return third.store.state.hard.GetCommit()
+	}
+	floor := thirdJournaledCommit()
+	// One command through all three voters, so the third voter's last entry
+	// write journals a commit above its bootstrap floor.
+	require.NoError(t, cluster.commit(func() error {
+		_, err := leader.Propose(ctx, []byte("earlier publish"))
+		return err
+	}))
 	previous := leader.Status().Commit
 	for _, group := range cluster.groups {
 		require.Equal(t, previous, group.Status().Applied)
 	}
+	// The commit the third voter's last entry write carried. It never writes
+	// again before the crash, so its restart may not fall below this.
+	carried := thirdJournaledCommit()
+	require.Greater(t, carried, floor, "the third voter's last entry write must journal a commit above its bootstrap floor")
+	require.LessOrEqual(t, carried, previous)
 
 	const command = "confirmed publish"
 	confirmed := previous + 1
@@ -101,16 +119,24 @@ func TestJournalDeferredCommitQuorumCrashRecoversConfirmedCommandBeforeRead(t *t
 	}
 
 	restarted := newTestCluster(t)
-	for _, id := range []uint64{1, 2, 3} {
+	// Voter 3 first: a restart below its journaled commit then fails on the voter-3 bound, not on voters 1 and 2.
+	for _, id := range []uint64{3, 1, 2} {
 		node := openTestJournalGroupNode(t, images[id], nil)
 		group := openJournalQuorumMember(t, restarted, node, id, nil)
-		require.Equal(t, previous, group.Status().Commit, "restart must use the copied prefix, not the clean-close commit marker")
-		require.Equal(t, previous, group.Status().Applied)
+		status := group.Status()
 		last, err := group.store.LastIndex()
 		require.NoError(t, err)
+		require.Equal(t, status.Commit, status.Applied)
 		if id == 3 {
+			// Its only notice of the latest commit was commit-only, so no
+			// write carried it: that commit is volatile and may lag, but not
+			// below the commit its last entry write journaled.
+			require.LessOrEqual(t, status.Commit, previous, "restart must use the copied prefix, not the clean-close commit marker")
+			require.GreaterOrEqual(t, status.Commit, carried, "restart must keep the commit its last entry write journaled")
 			require.Equal(t, previous, last, "the third voter never received the confirmed command")
 		} else {
+			// The command's entry write carried the earlier commit.
+			require.Equal(t, previous, status.Commit, "restart must use the copied prefix, not the clean-close commit marker")
 			require.Equal(t, confirmed, last, "both members of the acknowledging quorum must retain the command on disk")
 		}
 	}
@@ -153,7 +179,7 @@ func TestJournalDeferredCommitQuorumCrashRecoversConfirmedCommandBeforeRead(t *t
 	require.NoError(t, replacement.Step(ctx, heartbeatReply))
 	read = awaitTestReadResult(t, ctx, reading)
 	require.NoError(t, read.err)
-	require.JSONEq(t, `["confirmed publish"]`, string(read.body), "a quorum read after crash recovery must include the previously confirmed command exactly once")
+	require.JSONEq(t, `["earlier publish","confirmed publish"]`, string(read.body), "a quorum read after crash recovery must include the previously confirmed command exactly once")
 	require.Equal(t, int32(1), runs.Load())
 }
 

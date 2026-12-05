@@ -2,6 +2,7 @@ package clusterraft
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/raft/v3"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
@@ -76,6 +78,11 @@ func proposeWithOneJournalFence(t *testing.T, ctx context.Context, group *Group,
 // can publish more state than a power loss after the last successful sync.
 func openJournalCommitCrashImage(t *testing.T, source *Group, file *journalCommitFenceFile) *Group {
 	t.Helper()
+	return openJournalCommitCrashImageSending(t, source, file, nil)
+}
+
+func openJournalCommitCrashImageSending(t *testing.T, source *Group, file *journalCommitFenceFile, send func(*pb.Message) error) *Group {
+	t.Helper()
 	dir := t.TempDir()
 	journal, err := os.ReadFile(file.Name())
 	require.NoError(t, err)
@@ -96,7 +103,7 @@ func openJournalCommitCrashImage(t *testing.T, source *Group, file *journalCommi
 	node := openTestJournalGroupNode(t, dir, nil)
 	return openTestJournalGroup(t, node, Config{
 		ID: source.cfg.ID, GroupID: source.cfg.GroupID, Dir: filepath.Join(dir, "group-11"),
-		Machine: &testMachine{}, TickInterval: -1, DeferJournalCommit: source.cfg.DeferJournalCommit,
+		Machine: &testMachine{}, TickInterval: -1, DeferJournalCommit: source.cfg.DeferJournalCommit, Send: send,
 	})
 }
 
@@ -124,6 +131,26 @@ func TestJournalCommitProgressSkipsStandaloneSyncAndReplaysDurableLog(t *testing
 	snapshot, err := reopened.MachineSnapshot(ctx)
 	require.NoError(t, err)
 	require.JSONEq(t, `["confirmed body"]`, string(snapshot))
+}
+
+// A single-node data shard (the cluster.local broker) defers commits too. Its
+// proposal costs exactly one sync, the entry write. That write journals the
+// commit before it; the commit-only Ready that follows the self-ack is
+// deferred with no sync of its own.
+func TestJournalCommitProgressLoneVoterSyncsOncePerProposal(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	group, file := openJournalCommitFixture(t, ctx)
+	for i := range 3 {
+		previous := group.Status().Commit
+		committed := proposeWithOneJournalFence(t, ctx, group, file, fmt.Sprintf("lone %d", i))
+		require.Equal(t, previous+1, committed)
+		group.mu.Lock()
+		journaled, pending := group.store.state.hard.GetCommit(), group.store.pendingCommit
+		group.mu.Unlock()
+		require.Equal(t, previous, journaled, "the entry write journals the commit before it")
+		require.Equal(t, committed, pending, "the commit-only Ready must be deferred, not written")
+	}
 }
 
 func TestJournalCommitProgressFoldsDebtBeforeNextWriteAndCheckpoint(t *testing.T) {
@@ -401,45 +428,167 @@ func TestJournalCommitProgressVoteResponseWaitsForTermVoteSync(t *testing.T) {
 	require.Equal(t, uint64(1), hard.GetVote())
 }
 
-func TestJournalCommitProgressAppendResponseWaitsForCommitOnlySync(t *testing.T) {
+// A follower answers an append that only advances its commit without a
+// journal write: the entries the answer attests are already durable, and Raft
+// keeps the commit index volatile. The next entry write carries the commit.
+func TestJournalCommitProgressFollowerAnswersCommitOnlyAppendWithoutSync(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	group, file, sent := openJournalCommitFollower(t)
 	gate := file.gate
 	defer close(gate.release)
-	require.NoError(t, group.Step(ctx, &pb.Message{
-		Type: pb.MsgApp.Enum(), From: new(uint64(1)), To: new(uint64(2)), Term: new(uint64(2)),
-		Index: new(uint64(1)), LogTerm: new(uint64(1)), Commit: new(uint64(1)),
-		Entries: []*pb.Entry{{
-			Type: pb.EntryNormal.Enum(), Term: new(uint64(2)), Index: new(uint64(2)),
-			Data: append(make([]byte, len(key{})), []byte("replicated body")...),
-		}},
-	}))
-	initial := awaitJournalCommitResponse(t, ctx, sent)
-	require.Equal(t, pb.MsgAppResp, initial.GetType())
-	require.Equal(t, uint64(2), initial.GetIndex())
-	require.False(t, initial.GetReject())
-	require.NoError(t, waitTestLocalWrites(ctx, group))
+	gate.enabled.Store(true)
+	require.NoError(t, group.Step(ctx, journalCommitTestAppend(1, 2, 1, 1, 1, journalCommitTestEntry(2, 2, "replicated body"))))
+	ack := awaitJournalCommitResponseFence(t, ctx, gate, sent)
+	require.Equal(t, pb.MsgAppResp, ack.GetType())
+	require.Equal(t, uint64(2), ack.GetIndex(), "an entry append must still be answered after its sync")
 	require.Equal(t, uint64(1), group.Status().Commit)
+	before := file.syncs.Load()
 
 	gate.enabled.Store(true)
-	require.NoError(t, group.Step(ctx, &pb.Message{
-		Type: pb.MsgApp.Enum(), From: new(uint64(1)), To: new(uint64(2)), Term: new(uint64(2)),
-		Index: new(uint64(2)), LogTerm: new(uint64(2)), Commit: new(uint64(2)),
-	}))
-	reply := awaitJournalCommitResponseFence(t, ctx, gate, sent)
+	require.NoError(t, group.Step(ctx, journalCommitTestAppend(1, 2, 2, 2, 2)))
+	reply := awaitJournalCommitResponseWithoutFence(t, ctx, gate, sent)
 	require.Equal(t, pb.MsgAppResp, reply.GetType())
 	require.Equal(t, uint64(2), reply.GetIndex())
 	require.False(t, reply.GetReject())
-	require.NoError(t, waitTestLocalWrites(ctx, group))
+	require.Equal(t, before, file.syncs.Load(), "a commit-only append must not write or sync the journal")
+	status := group.Status()
+	require.Equal(t, uint64(2), status.Commit)
+	require.Equal(t, uint64(2), status.Applied)
+	func() {
+		group.mu.Lock()
+		defer group.mu.Unlock()
+		require.Equal(t, uint64(1), group.store.state.hard.GetCommit())
+		require.Equal(t, uint64(2), group.store.pendingCommit, "the skipped commit must wait for the next write")
+	}()
+
+	gate.enabled.Store(false)
+	require.NoError(t, group.Step(ctx, journalCommitTestAppend(1, 2, 2, 2, 2, journalCommitTestEntry(2, 3, "next body"))))
+	require.Equal(t, uint64(3), awaitJournalCommitResponse(t, ctx, sent).GetIndex())
+	require.Equal(t, before+1, file.syncs.Load())
 	reopened := openJournalCommitCrashImage(t, group, file)
-	require.Equal(t, uint64(2), reopened.Status().Commit)
+	require.Equal(t, uint64(2), reopened.Status().Commit, "the next entry write must carry the skipped commit")
 	snapshot, err := reopened.MachineSnapshot(ctx)
 	require.NoError(t, err)
 	require.JSONEq(t, `["replicated body"]`, string(snapshot))
 }
 
+// A new leader's first append can carry no entries and only a higher commit.
+// Its new term must be durable before the answer leaves, as a vote must.
+func TestJournalCommitProgressNewTermWaitsForSyncWithoutEntries(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	group, file, sent := openJournalCommitFollower(t)
+	gate := file.gate
+	defer close(gate.release)
+	require.NoError(t, group.Step(ctx, journalCommitTestAppend(1, 2, 1, 1, 1, journalCommitTestEntry(2, 2, "replicated body"))))
+	require.Equal(t, uint64(2), awaitJournalCommitResponse(t, ctx, sent).GetIndex())
+
+	gate.enabled.Store(true)
+	require.NoError(t, group.Step(ctx, journalCommitTestAppend(3, 3, 2, 2, 2)))
+	reply := awaitJournalCommitResponseFence(t, ctx, gate, sent)
+	require.Equal(t, pb.MsgAppResp, reply.GetType())
+	require.Equal(t, uint64(3), reply.GetTo())
+	require.Equal(t, uint64(3), reply.GetTerm())
+	require.Equal(t, uint64(2), reply.GetIndex())
+	reopened := openJournalCommitCrashImage(t, group, file)
+	hard, _, err := reopened.store.InitialState()
+	require.NoError(t, err)
+	require.Equal(t, uint64(3), hard.GetTerm(), "the term an answer was sent in must survive a crash")
+	require.Equal(t, uint64(2), hard.GetCommit())
+}
+
+// A follower that skipped commit-only syncs loses only its volatile commit in
+// a crash. It keeps every durable entry, term and vote, re-learns the commit
+// from the leader, applies each entry once and never past its durable log.
+func TestJournalCommitProgressFollowerCrashAfterSkippedCommitSyncs(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	group, file, sent := openJournalCommitFollower(t)
+	gate := file.gate
+	defer close(gate.release)
+	require.NoError(t, group.Step(ctx, journalCommitTestAppend(1, 2, 1, 1, 1,
+		journalCommitTestEntry(2, 2, "first"), journalCommitTestEntry(2, 3, "second"))))
+	require.Equal(t, uint64(3), awaitJournalCommitResponse(t, ctx, sent).GetIndex())
+	gate.enabled.Store(true)
+	require.NoError(t, group.Step(ctx, journalCommitTestAppend(1, 2, 3, 2, 3)))
+	require.Equal(t, uint64(3), awaitJournalCommitResponseWithoutFence(t, ctx, gate, sent).GetIndex())
+	require.Equal(t, uint64(3), group.Status().Applied)
+
+	// Node 3 takes over term 3 by transfer. The vote carries the skipped
+	// commit too, and the grant leaves only after the term and vote sync.
+	require.NoError(t, group.Step(ctx, &pb.Message{
+		Type: pb.MsgVote.Enum(), From: new(uint64(3)), To: new(uint64(2)), Term: new(uint64(3)),
+		Index: new(uint64(3)), LogTerm: new(uint64(2)), Context: []byte("CampaignTransfer"), // raft's transfer context skips the leader lease
+	}))
+	vote := awaitJournalCommitResponseFence(t, ctx, gate, sent)
+	require.Equal(t, pb.MsgVoteResp, vote.GetType())
+	require.False(t, vote.GetReject())
+	require.NoError(t, group.Step(ctx, journalCommitTestAppend(3, 3, 3, 2, 3, journalCommitTestEntry(3, 4, "third"))))
+	require.Equal(t, uint64(4), awaitJournalCommitResponse(t, ctx, sent).GetIndex())
+	synced := file.syncs.Load()
+	gate.enabled.Store(true)
+	require.NoError(t, group.Step(ctx, journalCommitTestAppend(3, 3, 4, 3, 4)))
+	require.Equal(t, uint64(4), awaitJournalCommitResponseWithoutFence(t, ctx, gate, sent).GetIndex())
+	require.Equal(t, synced, file.syncs.Load())
+	require.Equal(t, uint64(4), group.Status().Applied)
+
+	out := make(chan *pb.Message, 4)
+	restarted := openJournalCommitCrashImageSending(t, group, file, func(message *pb.Message) error {
+		out <- message
+		return nil
+	})
+	hard, _, err := restarted.store.InitialState()
+	require.NoError(t, err)
+	require.Equal(t, uint64(3), hard.GetTerm(), "a crash must not lose the term")
+	require.Equal(t, uint64(3), hard.GetVote(), "a crash must not lose the vote")
+	require.Equal(t, uint64(3), hard.GetCommit(), "only the skipped commit may lag")
+	last, err := restarted.store.LastIndex()
+	require.NoError(t, err)
+	require.Equal(t, uint64(4), last, "every acknowledged entry must survive")
+	require.Equal(t, uint64(3), restarted.Status().Applied)
+
+	// The durable vote still binds term 3.
+	require.NoError(t, restarted.Step(ctx, &pb.Message{
+		Type: pb.MsgVote.Enum(), From: new(uint64(1)), To: new(uint64(2)), Term: new(uint64(3)),
+		Index: new(uint64(4)), LogTerm: new(uint64(3)),
+	}))
+	refusal := awaitJournalCommitResponse(t, ctx, out)
+	require.Equal(t, pb.MsgVoteResp, refusal.GetType())
+	require.True(t, refusal.GetReject(), "the restarted follower voted twice in term 3")
+
+	// The leader's commit is past the follower's log: it applies only what it holds.
+	require.NoError(t, restarted.Step(ctx, journalCommitTestAppend(3, 3, 4, 3, 9)))
+	require.Equal(t, uint64(4), awaitJournalCommitResponse(t, ctx, out).GetIndex())
+	status := restarted.Status()
+	require.Equal(t, uint64(4), status.Commit)
+	require.Equal(t, uint64(4), status.Applied)
+	snapshot, err := restarted.MachineSnapshot(ctx)
+	require.NoError(t, err)
+	require.JSONEq(t, `["first", "second", "third"]`, string(snapshot), "each entry must apply exactly once")
+}
+
+func journalCommitTestEntry(term, index uint64, body string) *pb.Entry {
+	return &pb.Entry{
+		Type: pb.EntryNormal.Enum(), Term: new(term), Index: new(index),
+		Data: append(make([]byte, len(key{})), body...),
+	}
+}
+
+// journalCommitTestAppend is an append from leader to node 2 after index in logTerm.
+func journalCommitTestAppend(leader, term, index, logTerm, commit uint64, entries ...*pb.Entry) *pb.Message {
+	return &pb.Message{
+		Type: pb.MsgApp.Enum(), From: new(leader), To: new(uint64(2)), Term: new(term),
+		Index: new(index), LogTerm: new(logTerm), Commit: new(commit), Entries: entries,
+	}
+}
+
 func openJournalCommitFollower(t *testing.T) (*Group, *journalCommitFenceFile, <-chan *pb.Message) {
+	t.Helper()
+	return openJournalCommitFollowerLogging(t, nil)
+}
+
+func openJournalCommitFollowerLogging(t *testing.T, logger raft.Logger) (*Group, *journalCommitFenceFile, <-chan *pb.Message) {
 	t.Helper()
 	dir := t.TempDir()
 	gate := &journalGroupSyncGate{started: make(chan struct{}, 1), release: make(chan struct{}, 1)}
@@ -452,7 +601,7 @@ func openJournalCommitFollower(t *testing.T) (*Group, *journalCommitFenceFile, <
 	sent := make(chan *pb.Message, 4)
 	group := openTestJournalGroup(t, node, Config{
 		ID: 2, GroupID: 11, Dir: filepath.Join(dir, "group-11"),
-		Peers: []uint64{1, 2, 3}, Machine: &testMachine{}, TickInterval: -1, DeferJournalCommit: true,
+		Peers: []uint64{1, 2, 3}, Machine: &testMachine{}, TickInterval: -1, DeferJournalCommit: true, Logger: logger,
 		Send: func(message *pb.Message) error {
 			sent <- message
 			return nil
@@ -478,6 +627,21 @@ func awaitJournalCommitResponseFence(t *testing.T, ctx context.Context, gate *jo
 	gate.enabled.Store(false)
 	gate.release <- struct{}{}
 	return awaitJournalCommitResponse(t, ctx, sent)
+}
+
+// awaitJournalCommitResponseWithoutFence fails if the journal reaches a sync
+// before the response leaves.
+func awaitJournalCommitResponseWithoutFence(t *testing.T, ctx context.Context, gate *journalGroupSyncGate, sent <-chan *pb.Message) *pb.Message {
+	t.Helper()
+	select {
+	case response := <-sent:
+		return response
+	case <-gate.started:
+		t.Fatal("raft reached a journal sync for a Ready that needs none")
+	case <-ctx.Done():
+		t.Fatal("raft did not send the expected response")
+	}
+	return nil
 }
 
 func awaitJournalCommitResponse(t *testing.T, ctx context.Context, sent <-chan *pb.Message) *pb.Message {

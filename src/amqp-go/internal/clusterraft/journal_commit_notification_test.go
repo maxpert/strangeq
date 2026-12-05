@@ -78,7 +78,8 @@ func TestJournalMatchedFollowerReceivesCommitWithoutAnotherAppendFence(t *testin
 	require.JSONEq(t, `["new durable entry"]`, string(body))
 
 	// Lose the route before the heartbeat reply arrives. It must trigger a
-	// real append probe, whose response still waits on the follower's fence.
+	// real append probe. The probe attests only entries the follower already
+	// synced, so its response needs no write even while the commit is owed.
 	heartbeatReply := awaitJournalQuorumMessage(t, ctx, cluster.out, nil, func(message *pb.Message) bool {
 		return message.GetFrom() == 2 && message.GetTo() == 1 && message.GetType() == pb.MsgHeartbeatResp
 	})
@@ -93,7 +94,8 @@ func TestJournalMatchedFollowerReceivesCommitWithoutAnotherAppendFence(t *testin
 	require.Empty(t, probe.GetEntries())
 	gate.enabled.Store(true)
 	require.NoError(t, follower.Step(ctx, probe))
-	reply := awaitJournalCommitResponseFence(t, ctx, gate, cluster.out)
+	reply := awaitJournalCommitResponseWithoutFence(t, ctx, gate, cluster.out)
+	require.Equal(t, writes+1, followerFile.syncs.Load())
 	require.Equal(t, pb.MsgAppResp, reply.GetType())
 	require.NoError(t, leader.Step(ctx, reply))
 	leader.mu.Lock()
@@ -103,4 +105,50 @@ func TestJournalMatchedFollowerReceivesCommitWithoutAnotherAppendFence(t *testin
 			require.Equal(t, tracker.StateReplicate, progress.State)
 		}
 	})
+}
+
+// The first commit of a new term reaches a matched follower as a heartbeat
+// too: the follower's match in this term already covers it durably, so the
+// notice needs no append and the follower no sync.
+func TestJournalMatchedFollowerReceivesFirstCommitOfTermAsHeartbeat(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	cluster := newTestCluster(t)
+	followerFile := &journalCommitFenceFile{noDevice: true}
+	leader := openJournalQuorumMember(t, cluster, openTestJournalGroupNode(t, t.TempDir(), nil), 1, []uint64{1, 2})
+	follower := openJournalQuorumMember(t, cluster, openTestJournalGroupNode(t, t.TempDir(), func(file *os.File) journalFile {
+		followerFile.File = file
+		return followerFile
+	}), 2, []uint64{1, 2})
+	before := leader.Status().Commit
+	require.NoError(t, leader.Campaign(ctx))
+	var notice *pb.Message
+	for notice == nil {
+		select {
+		case message := <-cluster.out:
+			if message.GetFrom() == 1 && message.GetTo() == 2 && len(message.GetEntries()) == 0 &&
+				message.GetCommit() > before && (message.GetType() == pb.MsgApp || message.GetType() == pb.MsgHeartbeat) {
+				notice = message
+				continue
+			}
+			cluster.deliver(message)
+		case <-ctx.Done():
+			t.Fatal("the new leader did not send the follower its first commit")
+		}
+	}
+	status := leader.Status()
+	require.Equal(t, uint64(1), leader.Leader())
+	require.Equal(t, status.Commit, notice.GetCommit())
+	leader.mu.Lock()
+	term, err := leader.store.Term(notice.GetCommit())
+	leader.mu.Unlock()
+	require.NoError(t, err)
+	require.Equal(t, status.Term, term, "the notice commits the new term's first entry")
+	require.Equal(t, pb.MsgHeartbeat, notice.GetType(), "a matched follower needs no append for the first commit of a term")
+	require.Empty(t, notice.GetContext())
+
+	synced := followerFile.syncs.Load()
+	require.NoError(t, follower.Step(ctx, notice))
+	require.Equal(t, synced, followerFile.syncs.Load(), "the first commit of a term must not cost the follower a sync")
+	require.Equal(t, notice.GetCommit(), follower.Status().Applied)
 }

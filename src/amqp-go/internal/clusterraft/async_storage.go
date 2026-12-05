@@ -18,7 +18,6 @@ type appendJob struct {
 	done          chan struct{}
 	bounded       int64 // charge for bounded commands in this append, under g.mu
 	inbound       int64 // charge for peer appends in this append, under g.mu
-	mustSync      bool
 	// leaderTerm is the term this node led when it took every Ready of the
 	// job, else 0. ticks is the job's age in ticks while it is in flight.
 	leaderTerm uint64
@@ -66,15 +65,15 @@ func (g *Group) flush(syncWrites bool) error {
 			write, err := g.store.planReady(raft.Ready{
 				Entries: job.append.GetEntries(), Snapshot: job.append.GetSnapshot(),
 				HardState: &pb.HardState{Term: job.append.Term, Vote: job.append.Vote, Commit: job.append.Commit},
-				MustSync:  job.mustSync,
 			})
 			if err != nil {
 				g.releaseCharges(job.bounded, job.inbound)
 				return fmt.Errorf("plan raft append: %w", err)
 			}
-			if g.cfg.DeferJournalCommit && !syncWrites && g.deferrableResponses(job.append, batch) && g.store.deferCommit(write) {
-				// The journal already holds the entries this update commits,
-				// and its responses attest entries already published.
+			if g.cfg.DeferJournalCommit && !syncWrites && g.store.deferCommit(write) {
+				// Only the commit changed, and Raft keeps it volatile. No write
+				// is in flight here, so every entry, term and vote the responses
+				// attest is already durable, whoever they are addressed to.
 				responses := job.append
 				job.append = nil
 				g.releaseCharges(job.bounded, job.inbound)
@@ -133,7 +132,6 @@ func (g *Group) submitParked(syncWrites bool) error {
 	write, err := g.store.planReady(raft.Ready{
 		Entries: job.append.GetEntries(), Snapshot: job.append.GetSnapshot(),
 		HardState: &pb.HardState{Term: job.append.Term, Vote: job.append.Vote, Commit: job.append.Commit},
-		MustSync:  job.mustSync,
 	})
 	if err != nil {
 		g.parked = nil
@@ -173,7 +171,7 @@ func (g *Group) takeReady() *appendJob {
 	// A Ready holds every unstable entry, so it holds the entries these
 	// charges were taken for.
 	job := &appendJob{
-		bounded: g.boundedQueued, inbound: g.inboundQueued, mustSync: ready.MustSync,
+		bounded: g.boundedQueued, inbound: g.inboundQueued,
 		bufferedOps: g.bufferedOps, bufferedBytes: g.bufferedBytes,
 	}
 	g.boundedQueued, g.inboundQueued = 0, 0
@@ -223,7 +221,6 @@ func (g *Group) takeEarly(syncWrites bool) error {
 		}
 		batch.apply = taken.apply
 		batch.snapshots = append(batch.snapshots, taken.snapshots...)
-		batch.mustSync = batch.mustSync || taken.mustSync
 		batch.bounded += taken.bounded
 		batch.inbound += taken.inbound
 		batch.bufferedOps += taken.bufferedOps
@@ -281,17 +278,6 @@ func (g *Group) raiseParkedCommit(batch *appendJob) {
 	if hard := batch.append; hard != nil && hard.Term != nil {
 		hard.Commit = new(max(hard.GetCommit(), g.store.pendingCommit, g.store.state.hard.GetCommit()))
 	}
-}
-
-// deferrableResponses reports whether a commit-only update may skip its write.
-// A Ready taken now with responses waits for a write. A parked batch with no
-// entries holds only responses to entries its predecessor already published,
-// so those addressed to this node need no write of their own.
-func (g *Group) deferrableResponses(append *pb.Message, batch bool) bool {
-	if !batch {
-		return len(append.GetResponses()) == 0
-	}
-	return !slices.ContainsFunc(append.GetResponses(), func(response *pb.Message) bool { return response.GetTo() != g.cfg.ID })
 }
 
 func (g *Group) overlapsLocalApply() bool {
@@ -550,11 +536,6 @@ func (g *Group) matchedCommitHeartbeat(message *pb.Message) *pb.Message {
 	}
 	status := g.node.BasicStatus()
 	if status.RaftState != raft.StateLeader || status.GetTerm() != message.GetTerm() || status.GetCommit() < message.GetCommit() {
-		return nil
-	}
-	// Keep the first commit notification of a new term on the ordinary
-	// append path. Startup and membership recovery already use that fence.
-	if term, err := g.store.Term(min(g.applied, message.GetCommit()-1)); err != nil || term != status.GetTerm() {
 		return nil
 	}
 	matched := false

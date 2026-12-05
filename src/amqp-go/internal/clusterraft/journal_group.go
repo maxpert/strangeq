@@ -605,7 +605,8 @@ func (s *journalGroupStore) planReady(ready raft.Ready) (readyWrite, error) {
 		hard = &pb.HardState{Term: hard.Term, Vote: hard.Vote, Commit: new(s.pendingCommit)}
 		if raft.IsEmptyHardState(ready.HardState) {
 			// Include the current commit floor even when Raft has no new
-			// HardState. This also fences response-only appends carrying debt.
+			// HardState, so the next write journals it. A response-only
+			// append with nothing else to write defers it again.
 			ready.HardState = hard
 		}
 	}
@@ -631,10 +632,19 @@ func (s *journalGroupStore) pendingHardState() *pb.HardState {
 	return &pb.HardState{Term: s.state.hard.Term, Vote: s.state.hard.Vote, Commit: new(s.pendingCommit)}
 }
 
+// deferCommit skips the write of a Ready whose only change is a higher commit:
+// no entries, no snapshot, and the journaled term and vote. The commit is kept
+// as pending and rides the next write, checkpoint or close; a crash before then
+// restarts from the lower journaled commit and learns the rest from the leader.
+// Comparing with the journaled term and vote also covers Raft's MustSync, which
+// compares with the last HardState Raft handed out: with no write in flight,
+// that HardState is journaled or differs only in a deferred commit. A write in
+// flight may still carry entries the Ready's responses attest, so it is never
+// skipped then.
 func (s *journalGroupStore) deferCommit(write readyWrite) bool {
 	ready := write.ready
 	persisted := s.state.hard
-	if ready.MustSync || len(ready.Entries) != 0 || !raft.IsEmptySnap(ready.Snapshot) ||
+	if s.inFlight != 0 || len(ready.Entries) != 0 || !raft.IsEmptySnap(ready.Snapshot) ||
 		write.hard.GetTerm() != persisted.GetTerm() || write.hard.GetVote() != persisted.GetVote() ||
 		write.hard.GetCommit() <= persisted.GetCommit() {
 		return false
