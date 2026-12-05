@@ -1,7 +1,9 @@
 import json
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import matrix as mx
 import native as nt
@@ -235,6 +237,84 @@ class StdTest(unittest.TestCase):
         for key in nt.STD_RMQ_DROP:
             self.assertNotIn(key, text)
         self.assertIn("mqtt.durable_queue_type = quorum", text)
+
+
+class FakeShell:
+    """mx.sh for the RAM-disk path, no hdiutil: attach hands out a device, erasevolume makes its mount under
+    volumes, eject is recorded. --initialize-cluster records the node's storage path and fails on node fail."""
+
+    def __init__(self, volumes, fail=None):
+        self.volumes, self.fail = volumes, fail
+        self.attached, self.names, self.ejected, self.storage = [], [], [], {}
+
+    def __call__(self, *args, check=False, timeout=300, **kw):
+        a, out = [str(x) for x in args], ""
+        if a[:3] == ["hdiutil", "attach", "-nomount"]:
+            out = f"/dev/disk{90 + len(self.attached)}\n"
+            self.attached.append((out.strip(), a[3]))
+        elif a[:2] == ["diskutil", "erasevolume"]:
+            self.names.append(a[3])
+            (self.volumes / a[3]).mkdir()
+        elif a[:2] == ["diskutil", "eject"]:
+            self.ejected.append(a[2])
+        elif "--initialize-cluster" in a:
+            conf = json.loads(Path(a[2]).read_text())
+            self.storage[conf["cluster"]["node_id"]] = conf["storage"]["path"]
+            if conf["cluster"]["node_id"] == self.fail:
+                raise RuntimeError(f"node {self.fail} failed to start")
+        return types.SimpleNamespace(returncode=0, stdout=out, stderr="")
+
+
+class RamDiskLayoutTest(unittest.TestCase):
+    def segment(self, name, layout, fail=None):
+        """One std segment whose broker fails to start (cluster: at node fail's init; single: no amqp-server)."""
+        with tempfile.TemporaryDirectory() as d:
+            volumes = Path(d) / "Volumes"
+            volumes.mkdir()
+            runner = nt.Runner(Path(d) / "out")
+            runner.raw.mkdir(parents=True)
+            runner.std, runner.warmup_s, runner.min_free_gib, runner.max_dev_gib = True, 1, 0, None
+            runner.ramdisk_gib, runner.ramdisk_layout, runner.stage_sample = 8, layout, None
+            fake = FakeShell(volumes, fail)
+            with mock.patch.object(nt.mx, "sh", fake), mock.patch.object(nt, "VOLUMES", volumes), \
+                    mock.patch.object(nt, "STD_IDLE_S", 0):
+                with self.assertRaises((RuntimeError, OSError)):
+                    nt.std_segment(runner, cell(name), "sq", "perftest-java", 1)
+            self.assertEqual((runner.ramdisks, runner.node_data), ([], {}))
+            return fake, volumes
+
+    def test_per_node_cluster_gets_three_disks_of_a_third_one_per_node(self):
+        fake, volumes = self.segment("cluster-amqp-1p1c-64k", "per-node", fail=3)
+        self.assertEqual([size for _, size in fake.attached], [f"ram://{int(8 / 3 * 2 ** 21)}"] * 3)
+        mounts = {i: Path(p).relative_to(volumes).parts[0] for i, p in fake.storage.items()}
+        self.assertEqual(sorted(mounts), [1, 2, 3])
+        self.assertEqual(len(set(mounts.values())), 3)
+        for i, m in mounts.items():
+            self.assertTrue(m.endswith(f"-n{i}"), m)
+            self.assertIn(m, fake.names)
+
+    def test_every_disk_is_ejected_whichever_node_fails_to_start(self):
+        for fail in (1, 2, 3):
+            with self.subTest(fail=fail):
+                fake, _ = self.segment("cluster-amqp-1p1c-64k", "per-node", fail=fail)
+                self.assertEqual(len(fake.attached), 3)
+                self.assertEqual(sorted(fake.ejected), sorted(dev for dev, _ in fake.attached))
+
+    def test_shared_is_the_default_and_puts_every_node_on_one_disk_of_the_whole_size(self):
+        with mock.patch.object(nt, "std_main", lambda args: args):
+            self.assertEqual(nt.main(["std", "--out", "o", "--cell", "c"]).ramdisk_layout, "shared")
+        fake, volumes = self.segment("cluster-amqp-1p1c-64k", "shared", fail=3)
+        self.assertEqual([size for _, size in fake.attached], [f"ram://{8 * 2 ** 21}"])
+        self.assertEqual({Path(p).relative_to(volumes).parts[0] for p in fake.storage.values()}, set(fake.names))
+        self.assertEqual(fake.ejected, [fake.attached[0][0]])
+
+    def test_single_node_keeps_one_disk_of_the_whole_size_in_either_layout(self):
+        for layout in ("shared", "per-node"):
+            with self.subTest(layout=layout):
+                fake, _ = self.segment("single-amqp-1p1c-64k", layout)
+                self.assertEqual([size for _, size in fake.attached], [f"ram://{8 * 2 ** 21}"])
+                self.assertFalse(fake.names[0].endswith("-n1"))
+                self.assertEqual(fake.ejected, [fake.attached[0][0]])
 
 
 if __name__ == "__main__":

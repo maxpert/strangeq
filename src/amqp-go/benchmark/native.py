@@ -24,6 +24,7 @@ benchmark/README.md ("Native macOS runner").
 import argparse
 import atexit
 import base64
+import contextlib
 import ctypes
 import dataclasses
 import json
@@ -284,7 +285,8 @@ class Native:
         self.r, self.kind, self.topology, self.features = runner, kind, topology, tuple(features)
         self.id = f"{kind}-{topology}-{Native.seq}-{int(time.time())}"
         self.nodes = (1, 2, 3) if topology == "cluster" else (1,)
-        self.root = runner.data / self.id
+        # each node's data, config and log under its own base: its own RAM disk when the segment has one per node
+        self.roots = {i: runner.node_data.get(i, runner.data) / self.id for i in self.nodes}
         self.ports = node_ports(kind)
         self.procs, self.pids, self.rmq = [], [], []  # rmq: [(node name, env)]
         self.placement_recorded = False
@@ -309,16 +311,17 @@ class Native:
         mqtt, w = "mqtt" in self.features, self.r.work
         confs = []
         for i in self.nodes:
-            data = self.root / f"n{i}"
+            data = self.roots[i] / f"n{i}"
             data.mkdir(parents=True)
-            conf = self.root / f"n{i}.yaml"
+            conf = self.roots[i] / f"n{i}.yaml"
             conf.write_text(sq_native_config(self.topology, i, data, w, mqtt, getattr(self.r, "stage_sample", None),
                                              getattr(self.r, "std", False)))
             confs.append(conf)
             if self.topology == "cluster":
                 mx.sh(w / "amqp-server", "--config", conf, "--initialize-cluster", check=True, timeout=120)
         for i, conf in zip(self.nodes, confs):
-            self.pids.append(self._spawn([w / "amqp-server", "--config", conf], os.environ, self.root / f"n{i}.log").pid)
+            self.pids.append(self._spawn([w / "amqp-server", "--config", conf], os.environ,
+                                         self.roots[i] / f"n{i}.log").pid)
         for i in self.nodes:
             p = port("sq", "telemetry", i)
             mx.wait_for(lambda p=p: mx.http_get(p, "/health")[0] == 200, 120, f"StrangeQ /health on {p}")
@@ -336,7 +339,7 @@ class Native:
         mqtt, w = "mqtt" in self.features, self.r.work
         self.r.ensure_epmd()
         for i in self.nodes:
-            base = self.root / f"n{i}"
+            base = self.roots[i] / f"n{i}"
             base.mkdir(parents=True)
             conf, plugins = base / "rabbitmq.conf", base / "enabled_plugins"
             conf.write_text(rmq_native_config(self.topology, i, w, mqtt, self.r.std))
@@ -344,11 +347,11 @@ class Native:
                                else mx.rmq_plugins(self.features))
             name, env = rmq_env(i, base, conf, plugins, self.topology)
             self.rmq.append((name, env, base / "pid"))
-            self._spawn([RMQ_SBIN / "rabbitmq-server"], env, self.root / f"n{i}.log")
+            self._spawn([RMQ_SBIN / "rabbitmq-server"], env, self.roots[i] / f"n{i}.log")
         for (name, env, pidfile), proc, i in zip(self.rmq, self.procs, self.nodes):
             def up(name=name, env=env, proc=proc, i=i):
                 if proc.poll() is not None:
-                    raise RuntimeError(f"{name} exited: {(self.root / f'n{i}.log').read_text()[-600:]}")
+                    raise RuntimeError(f"{name} exited: {(self.roots[i] / f'n{i}.log').read_text()[-600:]}")
                 return mx.sh(RMQ_SBIN / "rabbitmqctl", "-n", name, "await_startup", "--timeout", "5", env=env,
                              timeout=30).returncode == 0
             mx.wait_for(up, 120, f"{name} await_startup")
@@ -391,18 +394,19 @@ class Native:
         self.procs, self.pids, self.rmq = [], [], []
         if self.r.std:  # keep each node's log tail beside the client output
             for i in self.nodes:
-                log = self.root / f"n{i}.log"
+                log = self.roots[i] / f"n{i}.log"
                 if log.exists():
                     with open(log, "rb") as f:
                         f.seek(max(0, log.stat().st_size - 200_000))
                         (self.r.raw / f"{self.id}-n{i}.log").write_bytes(f.read())
-        shutil.rmtree(self.root, ignore_errors=True)
+        for root in set(self.roots.values()):
+            shutil.rmtree(root, ignore_errors=True)
 
     # -- observation
     def data_mib(self):
         out = []
         for i in self.nodes:
-            f = mx.sh("du", "-sk", self.root / f"n{i}").stdout.split()
+            f = mx.sh("du", "-sk", self.roots[i] / f"n{i}").stdout.split()
             out.append(round(int(f[0]) / 1024, 1) if f else None)
         return out
 
@@ -464,7 +468,8 @@ class Runner:
         self.out = Path(out).resolve()
         self.work, self.raw, self.data = self.out / ".work", self.out / "raw", self.out / ".data"
         self.tree = Path(__file__).resolve().parent.parent
-        self.instances, self.epmd, self.std, self.ramdisk = [], None, False, None
+        self.instances, self.epmd, self.std, self.ramdisks = [], None, False, []
+        self.node_data = {}  # node -> its data base when the segment gives each node its own RAM disk
         self.t0, self.deadline_s = time.monotonic(), deadline_s
         self.ncpu = os.cpu_count()
 
@@ -535,8 +540,8 @@ class Runner:
             self.epmd.wait()
             self.epmd = None
         shutil.rmtree(self.data, ignore_errors=True)
-        if self.ramdisk is not None:
-            self.ramdisk.eject()
+        for rd in self.ramdisks:
+            rd.eject()
 
     def time_left(self):
         return math.inf if self.deadline_s is None else self.deadline_s - (time.monotonic() - self.t0)
@@ -862,13 +867,16 @@ def run_watched(argv, env, hard_timeout, watch):
     return p.returncode, "".join(out), "".join(err), killed, time.monotonic() - t0, cpu
 
 
+VOLUMES = Path("/Volumes")
+
+
 class RamDisk:
-    """One segment's broker data in RAM: an APFS volume (F_PUNCHHOLE works, as on the SSD) on an hdiutil
-    ram:// device, Spotlight told to keep out, ejected when the segment ends."""
+    """Broker data in RAM: an APFS volume (F_PUNCHHOLE works, as on the SSD) on an hdiutil ram:// device,
+    Spotlight told to keep out, ejected when the segment ends."""
 
     def __init__(self, gib, name):
         self.gib, self.name, self.dev = gib, name, None
-        self.mount = Path("/Volumes") / name
+        self.mount = VOLUMES / name
 
     def __enter__(self):
         if self.mount.exists():
@@ -933,28 +941,40 @@ def std_command(runner, cell, inst, client, queue, seconds, rate):
 
 
 def std_segment(runner, cell, kind, client, pos, rate=0, label=""):
-    """One fresh broker, one client run, broker stopped and its data removed (and its RAM disk ejected),
-    then the cool-down."""
+    """One fresh broker, one client run, broker stopped and its data removed (and its RAM disks ejected),
+    then the cool-down. --ramdisk-layout shared (the default, and the layout the RabbitMQ baseline was measured
+    on) puts every node on one RAM disk of --ramdisk-gib; per-node gives each cluster node its own disk of a
+    third, as a real cluster has a disk per node: on one shared volume the nodes' fsyncs queue behind each
+    other and one node's file delete or directory flush stalls the others' syncs."""
     free0 = free_gib(runner.out)
     if free0 < runner.min_free_gib:
         raise RuntimeError(f"free space {free0:.1f} GiB is under {runner.min_free_gib} GiB: stop")
+    floors = [(runner.out, runner.min_free_gib, "SSD floor")]
     if not runner.ramdisk_gib:
-        return _std_segment(runner, cell, kind, client, pos, rate, label, free0,
-                            [(runner.out, runner.min_free_gib, "SSD floor")])
-    with RamDisk(runner.ramdisk_gib, f"sqstd-{os.getpid()}-{pos}") as rd:
-        runner.ramdisk, ssd_data, runner.data = rd, runner.data, rd.mount / "data"
-        try:
-            return _std_segment(runner, cell, kind, client, pos, rate, label, free0,
-                                [(runner.out, runner.min_free_gib, "SSD floor"),
-                                 (rd.mount, runner.ramdisk_gib * (1 - STD_RAMDISK_FULL), "backlog overflow")])
-        finally:
-            runner.ramdisk, runner.data = None, ssd_data
+        return _std_segment(runner, cell, kind, client, pos, rate, label, free0, floors, "ssd")
+    nodes = (1, 2, 3) if cell.topology == "cluster" else (1,)
+    disks = [(i,) for i in nodes] if runner.ramdisk_layout == "per-node" else [nodes]  # each disk's nodes
+    gib = runner.ramdisk_gib / len(disks)
+    with contextlib.ExitStack() as stack:  # ejects every disk attached so far, whatever fails
+        stack.callback(runner.node_data.clear)
+        for on in disks:
+            own = len(disks) > 1
+            rd = RamDisk(gib, f"sqstd-{os.getpid()}-{pos}" + (f"-n{on[0]}" if own else ""))
+            stack.callback(runner.ramdisks.remove, rd)
+            runner.ramdisks.append(rd)  # runner.cleanup ejects it on SIGTERM
+            stack.enter_context(rd)
+            runner.node_data.update((i, rd.mount / "data") for i in on)
+            floors.append((rd.mount, gib * (1 - STD_RAMDISK_FULL),
+                           "backlog overflow" + (f" on node {on[0]}'s disk" if own else "")))
+        return _std_segment(runner, cell, kind, client, pos, rate, label, free0, floors, runner.ramdisk_layout)
 
 
-def stray_writes(pids, root):
-    """Regular files the brokers hold open for writing outside root (their data and logs live under it)."""
+def stray_writes(inst):
+    """Regular files a broker node holds open for writing outside its own root (its data and log live under it,
+    on its own RAM disk when it has one)."""
     out = set()
-    for pid in pids:
+    for pid, i in zip(inst.pids, inst.nodes):
+        root = inst.roots[i].resolve()
         for line in mx.sh("lsof", "-n", "-P", "-p", str(pid), timeout=60).stdout.splitlines()[1:]:
             f = line.split(None, 8)
             if len(f) == 9 and f[4] == "REG" and f[3][-1:] in ("w", "u") and not f[8].startswith(str(root)):
@@ -962,19 +982,20 @@ def stray_writes(pids, root):
     return sorted(out)
 
 
-def _std_segment(runner, cell, kind, client, pos, rate, label, free0, floors):
+def _std_segment(runner, cell, kind, client, pos, rate, label, free0, floors, layout):
     tag = f"{cell.name}-{client}-{label or 'max'}-p{pos}-{kind}"
     idle0 = disk_total_mib()
     time.sleep(STD_IDLE_S)
     idle_mib_s = ((disk_total_mib() or idle0) - idle0) / STD_IDLE_S if idle0 is not None else None
-    runner.data.mkdir(parents=True, exist_ok=True)
+    for d in set(runner.node_data.values()) or [runner.data]:
+        d.mkdir(parents=True, exist_ok=True)
     queue = mx.segment_queue(cell, f"std-{pos}")
     seconds = runner.warmup_s + runner.window_s
     inst = runner.start(kind, cell)
     row = {"row": "std", "cell": cell.name, "client": client, "label": label or "max", "rate": rate, "pos": pos,
            "broker": kind, "instance": inst.id, "queue": queue, "warmup_s": runner.warmup_s,
            "window_s": runner.window_s, "free_gib_start": round(free0, 1), "ramdisk_gib": runner.ramdisk_gib,
-           "t_start": time.time()}
+           "ramdisk_layout": layout, "t_start": time.time()}
     try:
         if kind == "rmq":
             row["versions"] = rmq_versions(inst)
@@ -988,7 +1009,7 @@ def _std_segment(runner, cell, kind, client, pos, rate, label, free0, floors):
             host, peak = sampler.stop(runner.ncpu, inst.pids)
         ps1, io1, disk1 = ps(inst.pids), diskio(inst.pids), disk_total_mib()
         row["data_mib_end"] = inst.data_mib()
-        row["stray_writes"] = stray_writes(inst.pids, runner.data.resolve())
+        row["stray_writes"] = stray_writes(inst)
         if kind == "sq":
             row["groups_led_per_node"] = inst.scrape().get("groups_led_per_node")
         else:  # what the client declared: durability, type, leader
@@ -1160,7 +1181,10 @@ def main(argv=None):
             s.add_argument("--min-free-gib", type=float, default=STD_MIN_FREE_GIB,
                            help="refuse a segment, and kill a running client, under this much free disk")
             s.add_argument("--ramdisk-gib", type=float, default=0,
-                           help="put each segment's broker data on a fresh APFS RAM disk of this size (0: the SSD)")
+                           help="put each segment's broker data on fresh APFS RAM disks of this many GiB in all (0: the SSD)")
+            s.add_argument("--ramdisk-layout", choices=("shared", "per-node"), default="shared",
+                           help="shared: every node on one RAM disk (the RabbitMQ baseline's layout); per-node: each "
+                                "cluster node on its own disk of a third of --ramdisk-gib")
             s.add_argument("--max-dev-gib", type=float, default=None,
                            help=f"kill the client when {DISK} has moved this many GiB in the segment (smoke cap)")
             s.add_argument("--perftest-jar", type=Path, help="rabbitmq-perf-test jar (--client perftest-java)")
@@ -1208,7 +1232,7 @@ def std_main(args):
     runner.std, runner.warmup_s, runner.min_free_gib = True, args.warmup_s, args.min_free_gib
     runner.perftest_jar, runner.omq = args.perftest_jar, args.omq
     runner.stage_sample = args.stage_sample
-    runner.ramdisk_gib, runner.max_dev_gib = args.ramdisk_gib, args.max_dev_gib
+    runner.ramdisk_gib, runner.ramdisk_layout, runner.max_dev_gib = args.ramdisk_gib, args.ramdisk_layout, args.max_dev_gib
     if args.ramdisk_gib > 8:
         raise SystemExit("--ramdisk-gib is capped at 8")
     if args.client == "perftest-java" and not (args.perftest_jar and cell.proto == "amqp"):
