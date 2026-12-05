@@ -256,15 +256,34 @@ func TestOrderedRemoteRefusalBeforeAcceptIsRetryableWithNothingProposed(t *testi
 		require.Equal(t, []byte("ok"), body)
 		require.EqualValues(t, 1, proposed.Load(), "the refused attempts proposed nothing")
 	})
-	t.Run("no leader before the deadline", func(t *testing.T) {
-		peer := startOrderedPeer(t, orderedPeer{start: refusalCommand(reply{code: unavailable})})
+	t.Run("no leader before the caller's context ends", func(t *testing.T) {
+		var probes atomic.Int32
+		refuse := refusalCommand(reply{code: unavailable})
+		peer := startOrderedPeer(t, orderedPeer{start: func(ctx context.Context, body []byte) (clusterwire.AsyncCommand, error) {
+			probes.Add(1)
+			return refuse(ctx, body)
+		}})
 		node := orderedNode(t, peer)
-		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		// The context ends in the pause before the third probe. A context that
+		// ends while a probe is on the wire is a different case: the peer may
+		// have proposed the entry, so the route answers with an uncertain wait.
+		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
+		pauses := 0
+		node.routeRetryWait = func(ctx context.Context) bool {
+			pauses++
+			if pauses < 2 {
+				return true
+			}
+			cancel()
+			<-ctx.Done()
+			return false
+		}
 		wait, err := node.submitOrderedRoute(ctx, 1, []byte("publish"), noLocal(t))
 		require.Nil(t, wait)
 		require.ErrorIs(t, err, ErrUnavailable)
 		require.NotErrorIs(t, err, clusterraft.ErrBusy)
+		require.EqualValues(t, 2, probes.Load(), "an unavailable leader is probed again until the context ends")
 	})
 	t.Run("oversize", func(t *testing.T) {
 		peer := startOrderedPeer(t, orderedPeer{start: refusalCommand(reply{code: oversize})})

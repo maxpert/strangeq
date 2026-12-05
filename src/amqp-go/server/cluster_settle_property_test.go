@@ -83,8 +83,8 @@ type propRuntime struct {
 	// gapHold, set by armGap, makes the next session command accepted in
 	// order a forced leader loss: the log drops it and its reply waits for
 	// gapHold to close, so the session's next command is refused for the gap.
-	// No other loss runs until the release (forcing), or it could drop that
-	// next command too.
+	// forcing, set by pauseLosses, starts no other loss meanwhile, or it could
+	// drop that next command too.
 	gapHold  chan struct{}
 	gapTaken bool
 	forcing  bool
@@ -129,6 +129,13 @@ func (r *propRuntime) disarm() {
 	r.mu.Unlock()
 }
 
+// fireLocked counts the armed failure as fired on session, whose settlement
+// will not commit. The caller holds r.mu.
+func (r *propRuntime) fireLocked(session clusterqueue.SessionID) {
+	r.fired++
+	r.failed[session] = true
+}
+
 func (r *propRuntime) firedCount() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -170,7 +177,7 @@ func (r *propRuntime) Submit(ctx context.Context, queue string, request []byte) 
 		latency, heldReply := r.delays(session)
 		time.Sleep(latency)
 		r.logMu.Lock()
-		data, err := r.applyLogged(ctx, queue, request, command)
+		data, err := r.applyLogged(ctx, queue, request, &command, false)
 		r.logMu.Unlock()
 		time.Sleep(heldReply)
 		return data, err
@@ -185,8 +192,7 @@ func (r *propRuntime) Submit(ctx context.Context, queue string, request []byte) 
 	}
 	if r.armed && r.corruptLocked(&command) {
 		r.armed = false
-		r.fired++
-		r.failed[command.Session] = true
+		r.fireLocked(command.Session)
 		if request, err = clusterqueue.EncodeCommand(command); err != nil {
 			r.mu.Unlock()
 			return nil, err
@@ -227,48 +233,47 @@ func (r *propRuntime) delays(session bool) (latency, heldReply time.Duration) {
 
 // applyLogged applies one session command and checks I5 on its outcome: a
 // command either applies as the next sequence, repeats one already applied, or
-// is refused for a gap and changes nothing. The caller holds r.logMu.
-func (r *propRuntime) applyLogged(ctx context.Context, queue string, request []byte, command clusterqueue.QueueCommand) ([]byte, error) {
+// is refused for a gap and changes nothing. replyLost says the session will
+// never see the reply. The caller holds r.logMu.
+//
+// An armed failure damages the command, and fires only once the outcome shows
+// the session will learn of the damage, so a failure counted as fired always
+// ends the session.
+func (r *propRuntime) applyLogged(ctx context.Context, queue string, request []byte, command *clusterqueue.QueueCommand, replyLost bool) ([]byte, error) {
 	r.mu.Lock()
-	corrupted := false
-	if r.armed && r.corruptLocked(&command) {
-		corrupted = true
-		r.armed = false
-		r.fired++
-		r.failed[command.Session] = true
-		var err error
-		if request, err = clusterqueue.EncodeCommand(command); err != nil {
-			r.mu.Unlock()
-			return nil, err
-		}
-	}
+	request, damaged, err := r.damageLocked(request, command)
 	r.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
 	data, err := r.state.Submit(ctx, queue, request)
 	if err != nil {
+		r.settleDamage(damaged, command.Session, false)
 		return data, err
 	}
 	resp, derr := clusterqueue.DecodeResponse(data)
 	refused := resp.Err()
-	if derr == nil && (errors.Is(refused, clusterqueue.ErrSequenceGap) || errors.Is(refused, clusterqueue.ErrStaleSequence) ||
-		errors.Is(refused, clusterqueue.ErrSequenceConflict) || errors.Is(refused, clusterqueue.ErrUnknownSession) ||
-		errors.Is(refused, clusterqueue.ErrSessionClosed) || errors.Is(refused, clusterqueue.ErrSessionOwner)) {
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		if corrupted && errors.Is(refused, clusterqueue.ErrSequenceGap) {
-			// The machine changed nothing, so the damage never landed: the
-			// session will send the intact command again. A damaged replay of
-			// a sequence already applied does land: the machine names the
-			// conflict and the session ends.
-			r.armed = true
-			r.fired--
-			r.failed[command.Session] = false
-		}
-		if errors.Is(refused, clusterqueue.ErrSequenceGap) {
+	if derr == nil && unappliedRefusal(refused) {
+		// The machine changed nothing, so the damage lands only if the
+		// session hears the refusal. It never hears a lost reply, and it
+		// meets a gap by sending the intact command again. A damaged replay
+		// of a sequence already applied is answered with a conflict: heard,
+		// it ends the session; lost, the next intact replay is answered from
+		// the recorded outcome.
+		gap := errors.Is(refused, clusterqueue.ErrSequenceGap)
+		r.settleDamage(damaged, command.Session, !replyLost && !gap)
+		if gap {
+			r.mu.Lock()
 			r.gaps++
+			r.mu.Unlock()
 		}
 		return data, nil
 	}
-	r.record(command, data)
+	// Applied, the damage is in the machine: a replay of the intact command
+	// is answered with a conflict, so the session learns of it even when this
+	// reply is lost.
+	r.settleDamage(damaged, command.Session, true)
+	r.record(*command, data)
 	if derr != nil {
 		return data, nil
 	}
@@ -282,6 +287,45 @@ func (r *propRuntime) applyLogged(ctx context.Context, queue string, request []b
 			command.Session, command.Sequence, last, command.Kind))
 	}
 	return data, nil
+}
+
+// damageLocked damages command with the armed failure, if it can, and returns
+// the request to submit. The caller holds r.mu.
+func (r *propRuntime) damageLocked(request []byte, command *clusterqueue.QueueCommand) (submit []byte, damaged bool, err error) {
+	if !r.armed || !r.corruptLocked(command) {
+		return request, false, nil
+	}
+	r.armed = false
+	submit, err = clusterqueue.EncodeCommand(*command)
+	return submit, true, err
+}
+
+// settleDamage decides the armed failure once a damaged command has its
+// outcome: it fires on session if the damage lands, and is armed again for a
+// later command if not.
+func (r *propRuntime) settleDamage(damaged bool, session clusterqueue.SessionID, lands bool) {
+	if !damaged {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if lands {
+		r.fireLocked(session)
+	} else {
+		r.armed = true
+	}
+}
+
+// unappliedRefusal reports whether err refuses a session command that the
+// machine did not apply.
+func unappliedRefusal(err error) bool {
+	for _, refusal := range []error{clusterqueue.ErrSequenceGap, clusterqueue.ErrStaleSequence, clusterqueue.ErrSequenceConflict,
+		clusterqueue.ErrUnknownSession, clusterqueue.ErrSessionClosed, clusterqueue.ErrSessionOwner} {
+		if errors.Is(err, refusal) {
+			return true
+		}
+	}
+	return false
 }
 
 // SubmitOrdered is a leader accepting a command into its log: the command is
@@ -321,7 +365,7 @@ func (r *propRuntime) SubmitOrdered(ctx context.Context, queue string, request [
 	r.mu.Unlock()
 	var data []byte
 	if fate != fateDrop {
-		data, err = r.applyLogged(ctx, queue, request, command)
+		data, err = r.applyLogged(ctx, queue, request, &command, fate == fateLoseReply)
 	}
 	r.logMu.Unlock()
 	n := r.proposed.Add(1)
@@ -418,19 +462,33 @@ func (r *propRuntime) WaitQueueReady(ctx context.Context, queue string, _ cluste
 	}
 }
 
+// pauseLosses ends the leader loss in progress and starts no other until the
+// returned resume, so every command accepted meanwhile commits and is
+// answered, except the one armGap drops.
+func (r *propRuntime) pauseLosses() (resume func()) {
+	r.mu.Lock()
+	r.forcing, r.lossLeft = true, 0
+	r.mu.Unlock()
+	return func() {
+		r.mu.Lock()
+		r.forcing = false
+		r.mu.Unlock()
+	}
+}
+
 // armGap forces the next leader loss (gapHold) and returns its release, which
-// lets the dropped command's reply come back as lost.
+// lets the dropped command's reply come back as lost. The caller has paused
+// the other losses.
 func (r *propRuntime) armGap() (release func()) {
 	hold := make(chan struct{})
 	r.mu.Lock()
-	r.gapHold, r.gapTaken, r.forcing, r.lossLeft = hold, false, true, 0
+	r.gapHold, r.gapTaken = hold, false
 	r.mu.Unlock()
 	return func() {
 		r.mu.Lock()
 		if r.gapHold == hold {
 			r.gapHold = nil
 		}
-		r.forcing = false
 		r.mu.Unlock()
 		close(hold)
 	}
@@ -446,6 +504,29 @@ func (r *propRuntime) gapRefusals() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.gaps
+}
+
+// sessionsIdle reports whether no consumer session has a command in flight, a
+// replay included. A session whose lock is held may be completing one, so it
+// counts as busy. A session's lock is taken before broker.mu, never under it.
+func (b *ClusterBroker) sessionsIdle() bool {
+	b.mu.Lock()
+	sessions := make([]*clusterSession, 0, len(b.consumers))
+	for _, entry := range b.consumers {
+		sessions = append(sessions, entry.session)
+	}
+	b.mu.Unlock()
+	for _, s := range sessions {
+		if !s.mu.TryLock() {
+			return false
+		}
+		busy := len(s.window) != 0
+		s.mu.Unlock()
+		if busy {
+			return false
+		}
+	}
+	return true
 }
 
 // parkedBehindSettle names a consumer whose readiness wait is parked while
@@ -1390,6 +1471,14 @@ func (m *pmodel) ops() []pop {
 		// of different kinds queue behind it, so they go out as two commands.
 		{"gap", 3, func() bool { return m.rt.window && m.running(3) }, func() {
 			m.barrier()
+			// The forced loss must drop a new command with a new one behind
+			// it. A replay left by an earlier loss would take the drop
+			// instead, and no new command passes a replay before it is
+			// answered, so no gap would follow. No loss starts from here, and
+			// the session first finishes what it has in flight.
+			resume := m.rt.pauseLosses()
+			defer resume()
+			m.mustUntil(10*time.Second, "I5", "the session's replays to finish before the forced leader loss", m.h.b.sessionsIdle)
 			before := m.rt.gapRefusals()
 			tags := m.pickRunning(3)
 			g := newHoldGate()
