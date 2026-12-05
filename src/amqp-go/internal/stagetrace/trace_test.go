@@ -2,7 +2,9 @@ package stagetrace
 
 import (
 	"math"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -198,4 +200,187 @@ func TestOffTracesNothing(t *testing.T) {
 	require.True(t, Sample())
 	require.True(t, SampledID(12345))
 	require.NotNil(t, NewReplica())
+}
+
+// A Reset that lands while a trace is being recorded leaves a consistent
+// window: the trace is counted whole in the window it started recording in,
+// so the new window holds none of it. (A torn record left a gap count above
+// the window's traces until the next Reset.)
+func TestAResetDuringARecordLeavesNoPartOfIt(t *testing.T) {
+	Reset()
+	defer Reset()
+	recordHook = func(step int) {
+		if step == hookGaps {
+			Reset()
+		}
+	}
+	defer func() { recordHook = nil }()
+	publishTrace(numStages).Release()
+	recordHook = nil
+	p, whole := paths[Publish].read(current.Load()[Publish])
+	require.True(t, whole, "the window after the reset holds part of a record")
+	require.Zero(t, p.Traces, "traces in the window after the reset")
+	require.Zero(t, p.EndToEnd.Count, "end to end in the window after the reset")
+	for _, g := range p.Gaps {
+		require.Zero(t, g.Count, "%s->%s in the window after the reset", g.From, g.To)
+	}
+}
+
+// A read of the window taken at any step of a record, before its last, holds
+// none of the record or is not whole; once the record ends it is whole and
+// holds all of it.
+func TestAReadNeverTakesPartOfARecord(t *testing.T) {
+	Reset()
+	defer Reset()
+	publishTrace(numStages).Release() // one whole trace already in the window
+	var steps []int
+	recordHook = func(step int) {
+		steps = append(steps, step)
+		out, whole := paths[Publish].read(current.Load()[Publish])
+		require.False(t, whole, "a read at step %d of a record is whole", step)
+		require.EqualValues(t, 1, out.Traces, "traces counted at step %d", step)
+	}
+	defer func() { recordHook = nil }()
+	tr := publishTrace(numStages)
+	tr.Sent(1)
+	tr.Acked(1)
+	tr.Set(0, 7)
+	tr.Release()
+	recordHook = nil
+	require.Equal(t, []int{hookGaps, hookEndToEnd, hookValues}, steps)
+	p := Snapshot().Paths[Publish]
+	require.EqualValues(t, 2, p.Traces)
+	require.EqualValues(t, 2, p.EndToEnd.Count)
+	for _, g := range p.Gaps {
+		require.EqualValues(t, 2, g.Count, "%s->%s", g.From, g.To)
+	}
+}
+
+// holdRecord records tr on another goroutine and holds it after its gaps,
+// before its end to end and its count. finish lets it end and waits for it.
+func holdRecord(tr *Trace) (finish func()) {
+	held, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	recordHook = func(step int) {
+		if step == hookGaps {
+			close(held)
+			<-release
+		}
+	}
+	go func() {
+		defer close(done)
+		tr.Release()
+	}()
+	<-held
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			close(release)
+			<-done
+			recordHook = nil
+		})
+	}
+}
+
+// A Snapshot taken while a record is held part way returns after
+// snapshotReads reads of the path and says the read is torn, rather than
+// spinning until the record ends (a Prometheus scrape waited on it).
+func TestASnapshotOfAPathHeldPartWayEndsTorn(t *testing.T) {
+	Reset()
+	defer Reset()
+	pub := current.Load()[Publish]
+	publishTrace(numStages).Release()
+	finish := holdRecord(publishTrace(numStages))
+	defer finish()
+	reads := 0
+	readHook = func(step int, h *hist) {
+		if step == readMissingTaken && h == &pub.gaps[0] {
+			reads++
+		}
+	}
+	defer func() { readHook = nil }()
+	done := make(chan Report)
+	go func() { done <- Snapshot() }()
+	var r Report
+	select {
+	case r = <-done:
+	case <-time.After(10 * time.Second): // a hang guard: an unbounded Snapshot never returns
+		t.Fatal("Snapshot did not return while a record was held part way")
+	}
+	readHook = nil
+	require.Equal(t, snapshotReads, reads, "reads of the held path")
+	require.True(t, r.Paths[Publish].Torn, "a path whose every read caught a record part way is torn")
+	require.EqualValues(t, 1, r.Paths[Publish].Traces)
+	require.False(t, r.Paths[Replica].Torn, "a path with no record in flight is torn")
+	finish()
+	p := Snapshot().Paths[Publish]
+	require.False(t, p.Torn, "a path read once its record ended is torn")
+	require.EqualValues(t, 2, p.Traces)
+}
+
+// A Snapshot whose first read catches a record part way reads again, and
+// reports the whole window once the record has ended.
+func TestASnapshotReadsAgainOnceARecordEnds(t *testing.T) {
+	Reset()
+	defer Reset()
+	pub := current.Load()[Publish]
+	publishTrace(numStages).Release()
+	finish := holdRecord(publishTrace(numStages))
+	defer finish()
+	readHook = func(step int, h *hist) {
+		if step == readMissingTaken && h == &pub.gaps[0] {
+			finish()
+		}
+	}
+	defer func() { readHook = nil }()
+	p := Snapshot().Paths[Publish]
+	readHook = nil
+	require.False(t, p.Torn, "the read after the record ended is torn")
+	require.EqualValues(t, 2, p.Traces, "traces once the record ended")
+	require.EqualValues(t, 2, p.EndToEnd.Count)
+	for _, g := range p.Gaps {
+		require.EqualValues(t, 2, g.Count, "%s->%s", g.From, g.To)
+	}
+}
+
+// readHolding reads the publish window once, holding tr part way from the
+// moment the read reaches step on the first gap's hist.
+func readHolding(t *testing.T, step int, tr *Trace) (Path, bool) {
+	t.Helper()
+	pub := current.Load()[Publish]
+	var finish func()
+	readHook = func(s int, h *hist) {
+		if s == step && h == &pub.gaps[0] && finish == nil {
+			finish = holdRecord(tr)
+		}
+	}
+	out, whole := paths[Publish].read(pub)
+	readHook = nil
+	require.NotNil(t, finish, "the read never reached the hook")
+	finish()
+	return out, whole
+}
+
+// A record that lands between a read's load of a gap's missing count and its
+// load of the gap's hist shows in the hist's count, so the read is not whole.
+// (Read the other way round, the read holds the missing count and no count.)
+func TestAReadTakesAGapsMissingBeforeItsHist(t *testing.T) {
+	Reset()
+	defer Reset()
+	publishTrace(numStages).Release()
+	out, whole := readHolding(t, readMissingTaken, publishTrace(Body))
+	require.False(t, whole, "a read holding the first gap's missing count of a part record is whole (missing %d)",
+		out.Gaps[0].Missing)
+	require.Zero(t, out.Gaps[0].Missing, "the missing count was taken before the held record's stamps")
+}
+
+// A record that lands between a read's load of a hist's sum and its load of
+// the hist's counts shows in the counts, so the read is not whole. (Read the
+// other way round, the read holds the record's sum and none of its count.)
+func TestAReadTakesAHistsSumBeforeItsCounts(t *testing.T) {
+	Reset()
+	defer Reset()
+	publishTrace(numStages).Release()
+	out, whole := readHolding(t, readSumTaken, publishTrace(numStages))
+	require.False(t, whole, "a read holding the first gap's sum of a part record is whole (sum %v)", out.Gaps[0].Sum)
+	require.EqualValues(t, 10.0, out.Gaps[0].Sum, "the sum was taken before the held record's gap")
 }

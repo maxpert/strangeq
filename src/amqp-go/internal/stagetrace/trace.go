@@ -291,7 +291,7 @@ func (t *Trace) Release() {
 	case refs == 0:
 		record(t)
 	case refs < 0:
-		paths[t.kind].over.Add(1)
+		current.Load()[t.kind].over.Add(1)
 	}
 }
 

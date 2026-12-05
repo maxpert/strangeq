@@ -16,6 +16,23 @@ type path struct {
 	name     string
 	chain    []Stage
 	required []Stage // a trace missing one of these is counted as incomplete
+}
+
+var paths = [numKinds]path{
+	Publish: {name: "publish",
+		chain: []Stage{Read, Body, Batched, Closed, Proposed, Accepted, Taken, Submitted, Queued, Picked, Framed,
+			Written, Synced, Published, Committed, Applied, Replied, Settled, Confirmed},
+		required: []Stage{Read, Batched, Accepted, Picked, Applied, Settled}},
+	Replica: {name: "replica",
+		chain:    []Stage{Arrived, Accepted, Taken, Submitted, Queued, Picked, Framed, Written, Synced, Published},
+		required: []Stage{Arrived, Picked, Published}},
+	Consume: {name: "consume",
+		chain:    []Stage{Offered, Delivered, AckRead, AckQueued, AckApplied, CreditReturned},
+		required: []Stage{Offered, Delivered, AckApplied}},
+}
+
+// stats is what one path recorded in a window.
+type stats struct {
 	gaps     []hist
 	e2e      hist
 	peers    [2]hist // Taken to the first, then the second follower ack
@@ -29,53 +46,82 @@ type path struct {
 	missing, early []atomic.Uint64
 }
 
-var paths = [numKinds]*path{
-	Publish: newPath("publish",
-		[]Stage{Read, Body, Batched, Closed, Proposed, Accepted, Taken, Submitted, Queued, Picked, Framed,
-			Written, Synced, Published, Committed, Applied, Replied, Settled, Confirmed},
-		[]Stage{Read, Batched, Accepted, Picked, Applied, Settled}),
-	Replica: newPath("replica",
-		[]Stage{Arrived, Accepted, Taken, Submitted, Queued, Picked, Framed, Written, Synced, Published},
-		[]Stage{Arrived, Picked, Published}),
-	Consume: newPath("consume",
-		[]Stage{Offered, Delivered, AckRead, AckQueued, AckApplied, CreditReturned},
-		[]Stage{Offered, Delivered, AckApplied}),
+// A window is every path's stats since a Reset. A record writes the whole
+// trace into the window it loaded, and Reset swaps in a new one, so a Reset
+// during a record leaves none of that trace in the new window.
+type window [numKinds]*stats
+
+var current atomic.Pointer[window]
+
+func init() { Reset() }
+
+func newWindow() *window {
+	var w window
+	for k := range paths {
+		n := len(paths[k].chain) - 1
+		w[k] = &stats{gaps: make([]hist, n), missing: make([]atomic.Uint64, n), early: make([]atomic.Uint64, n)}
+	}
+	return &w
 }
 
-func newPath(name string, chain, required []Stage) *path {
-	n := len(chain) - 1
-	return &path{name: name, chain: chain, required: required, gaps: make([]hist, n),
-		missing: make([]atomic.Uint64, n), early: make([]atomic.Uint64, n)}
-}
+// recordHook is a test seam: record calls it after each step but the last,
+// counting the trace.
+var recordHook func(step int)
+
+// readHook is a test seam: read calls it between the loads whose order makes a
+// part of a record show, with the hist it is about to take the counts of.
+var readHook func(step int, h *hist)
+
+const (
+	readMissingTaken = iota // a gap's missing and early, before its hist
+	readSumTaken            // a hist's sum and max, before its counts
+)
+
+const (
+	hookGaps = iota
+	hookEndToEnd
+	hookValues
+)
 
 func record(t *Trace) {
-	p := paths[t.kind]
+	p, w := &paths[t.kind], current.Load()[t.kind]
 	if t.broken.Load() {
-		p.broken.Add(1)
+		w.broken.Add(1)
 		return
 	}
 	for _, s := range p.required {
 		if !t.Has(s) {
-			p.broken.Add(1)
+			w.broken.Add(1)
 			return
 		}
 	}
 	start := t.At(p.chain[0])
 	prev := start
+	// Every write that is not a gap's or the end to end's count follows such a
+	// count that read takes after it (see read), so a read holding part of a
+	// record holds a count that does not match.
 	for i, s := range p.chain[1:] {
 		at := t.At(s)
-		switch {
-		case at == 0:
-			p.missing[i].Add(1)
-			at = prev
-		case at < prev:
-			p.early[i].Add(1)
+		missing, early := at == 0, at != 0 && at < prev
+		if missing || early {
 			at = prev
 		}
-		p.gaps[i].observe(at - prev)
+		w.gaps[i].observe(at - prev)
+		if missing {
+			w.missing[i].Add(1)
+		}
+		if early {
+			w.early[i].Add(1)
+		}
 		prev = at
 	}
-	p.e2e.observe(prev - start)
+	if recordHook != nil {
+		recordHook(hookGaps)
+	}
+	w.e2e.observe(prev - start)
+	if recordHook != nil {
+		recordHook(hookEndToEnd)
+	}
 	if taken := t.At(Taken); taken != 0 {
 		var acks []int64
 		for _, peer := range t.peers {
@@ -84,17 +130,20 @@ func record(t *Trace) {
 			}
 		}
 		slices.Sort(acks)
-		for i, at := range acks[:min(len(acks), len(p.peers))] {
-			p.peers[i].observe(at - taken)
+		for i, at := range acks[:min(len(acks), len(w.peers))] {
+			w.peers[i].observe(at - taken)
 		}
 	}
 	set := t.isSet.Load()
 	for v := range numValues {
 		if set&(1<<v) != 0 {
-			p.values[v].observe(t.vals[v].Load())
+			w.values[v].observe(t.vals[v].Load())
 		}
 	}
-	p.recorded.Add(1)
+	if recordHook != nil {
+		recordHook(hookValues)
+	}
+	w.recorded.Add(1)
 }
 
 // hist is a log-linear histogram: exact below 16, then 8 buckets per power of
@@ -141,14 +190,6 @@ func (h *hist) observe(v int64) {
 	}
 }
 
-func (h *hist) reset() {
-	for i := range h.counts {
-		h.counts[i].Store(0)
-	}
-	h.sum.Store(0)
-	h.max.Store(0)
-}
-
 // Dist summarizes a histogram in its unit (microseconds for gaps).
 type Dist struct {
 	Count uint64  `json:"count"`
@@ -160,14 +201,20 @@ type Dist struct {
 	Sum   float64 `json:"sum"`
 }
 
+// dist reads the sum and the max before the counts that observe writes first,
+// so a dist that holds part of an observation holds its count.
 func (h *hist) dist(scale float64) Dist {
+	d := Dist{Max: float64(h.max.Load()) / scale, Sum: float64(h.sum.Load()) / scale}
+	if readHook != nil {
+		readHook(readSumTaken, h)
+	}
 	var counts [histBuckets]uint64
 	var n uint64
 	for i := range counts {
 		counts[i] = h.counts[i].Load()
 		n += counts[i]
 	}
-	d := Dist{Count: n, Max: float64(h.max.Load()) / scale, Sum: float64(h.sum.Load()) / scale}
+	d.Count = n
 	if n == 0 {
 		return d
 	}
@@ -212,11 +259,14 @@ type Path struct {
 	Incomplete uint64 `json:"incomplete"`
 	// OverReleased counts releases after a trace was already recorded: an
 	// owner that released twice. It is zero unless a hook is wrong.
-	OverReleased uint64   `json:"over_released"`
-	EndToEnd     Dist     `json:"end_to_end_us"`
-	Gaps         []Gap    `json:"gaps_us"`
-	Followers    []Gap    `json:"follower_acks_us,omitempty"`
-	Values       []Values `json:"values,omitempty"`
+	OverReleased uint64 `json:"over_released"`
+	// Torn is set when every read Snapshot took caught a record part way: the
+	// counts may disagree by the records then in flight.
+	Torn      bool     `json:"torn,omitempty"`
+	EndToEnd  Dist     `json:"end_to_end_us"`
+	Gaps      []Gap    `json:"gaps_us"`
+	Followers []Gap    `json:"follower_acks_us,omitempty"`
+	Values    []Values `json:"values,omitempty"`
 }
 
 // Report is every path's report.
@@ -227,52 +277,70 @@ type Report struct {
 
 const microsecond = 1e3
 
-// Snapshot reports what the traces recorded since the last Reset.
+// snapshotReads bounds the reads Snapshot takes of one path. A read is whole
+// unless a record completes or is part way while it runs, so the chance a read
+// is whole falls with the record rate, and with recorders that never pause it
+// is never whole: unbounded, a scrape spun for seconds. With paced recording
+// up to 100k traces a second a whole Snapshot took under 150 µs, a few reads
+// per path; 16 leaves room above that and caps a scrape at 16 reads a path.
+const snapshotReads = 16
+
+// Snapshot reports what the traces recorded since the last Reset. A read that
+// caught a record part way is taken again, up to snapshotReads times; a path
+// whose every read caught one reports its last read with Torn set.
 func Snapshot() Report {
 	r := Report{SampleEvery: SampleEvery()}
-	for _, p := range paths {
-		out := Path{Path: p.name, Traces: p.recorded.Load(), Incomplete: p.broken.Load(), OverReleased: p.over.Load(), EndToEnd: p.e2e.dist(microsecond)}
-		total := out.EndToEnd.Sum
-		for i := range p.gaps {
-			g := Gap{From: p.chain[i].String(), To: p.chain[i+1].String(), Dist: p.gaps[i].dist(microsecond),
-				Missing: p.missing[i].Load(), Early: p.early[i].Load()}
-			if total > 0 {
-				g.Share = g.Sum / total
-			}
-			out.Gaps = append(out.Gaps, g)
-		}
-		for i, name := range [...]string{"first_follower_ack", "second_follower_ack"} {
-			if d := p.peers[i].dist(microsecond); d.Count != 0 {
-				out.Followers = append(out.Followers, Gap{From: Taken.String(), To: name, Dist: d})
+	cur := current.Load()
+	for k := range paths {
+		var out Path
+		whole := false
+		for range snapshotReads {
+			if out, whole = paths[k].read(cur[k]); whole {
+				break
 			}
 		}
-		for v := range numValues {
-			if d := p.values[v].dist(1); d.Count != 0 {
-				out.Values = append(out.Values, Values{Name: valueNames[v], Dist: d})
-			}
-		}
+		out.Torn = !whole
 		r.Paths = append(r.Paths, out)
 	}
 	return r
 }
 
-// Reset clears every histogram, so the next Snapshot covers only what follows.
-func Reset() {
-	for _, p := range paths {
-		for i := range p.gaps {
-			p.gaps[i].reset()
-			p.missing[i].Store(0)
-			p.early[i].Store(0)
+// read reports w once. It is whole if no record was part way through it: the
+// traces recorded did not move and every gap and the end to end hold exactly
+// them. record writes the gaps, then the end to end, then the follower acks
+// and values, then the trace count; read takes those in the opposite order,
+// and within a gap takes missing and early before the gap's hist, so any part
+// of a record it holds shows in a count that does not match.
+func (p *path) read(w *stats) (out Path, whole bool) {
+	out = Path{Path: p.name, Traces: w.recorded.Load(), Incomplete: w.broken.Load(), OverReleased: w.over.Load()}
+	for i, name := range [...]string{"first_follower_ack", "second_follower_ack"} {
+		if d := w.peers[i].dist(microsecond); d.Count != 0 {
+			out.Followers = append(out.Followers, Gap{From: Taken.String(), To: name, Dist: d})
 		}
-		p.e2e.reset()
-		for i := range p.peers {
-			p.peers[i].reset()
-		}
-		for i := range p.values {
-			p.values[i].reset()
-		}
-		p.recorded.Store(0)
-		p.broken.Store(0)
-		p.over.Store(0)
 	}
+	for v := range numValues {
+		if d := w.values[v].dist(1); d.Count != 0 {
+			out.Values = append(out.Values, Values{Name: valueNames[v], Dist: d})
+		}
+	}
+	out.EndToEnd = w.e2e.dist(microsecond)
+	whole = out.EndToEnd.Count == out.Traces
+	out.Gaps = make([]Gap, len(w.gaps))
+	for i := len(w.gaps) - 1; i >= 0; i-- {
+		g := &out.Gaps[i]
+		g.From, g.To = p.chain[i].String(), p.chain[i+1].String()
+		g.Missing, g.Early = w.missing[i].Load(), w.early[i].Load()
+		if readHook != nil {
+			readHook(readMissingTaken, &w.gaps[i])
+		}
+		g.Dist = w.gaps[i].dist(microsecond)
+		whole = whole && g.Count == out.Traces
+		if total := out.EndToEnd.Sum; total > 0 {
+			g.Share = g.Sum / total
+		}
+	}
+	return out, whole && w.recorded.Load() == out.Traces
 }
+
+// Reset starts a new window, so the next Snapshot covers only what follows.
+func Reset() { current.Store(newWindow()) }
