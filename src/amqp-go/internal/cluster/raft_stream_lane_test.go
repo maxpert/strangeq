@@ -333,12 +333,23 @@ func TestRaftRefusalProbesOncePerHeartbeat(t *testing.T) {
 		require.Eventually(t, func() bool { _, got := counts(); return got == before+1 }, 10*time.Second, time.Millisecond,
 			"two ticks sent no heartbeat")
 	}
+	// refusedHeartbeat is heartbeat while the follower refuses it. The peer
+	// counts the heartbeat inside frame, before the sender reads the refusal
+	// and reports it, so it also waits for that report.
+	refusedHeartbeat := func() {
+		t.Helper()
+		before := reports.count(group)
+		heartbeat()
+		require.Eventually(t, func() bool { return reports.count(group) > before }, 10*time.Second, time.Millisecond,
+			"a refused heartbeat was not reported")
+		require.Equal(t, before+1, reports.count(group), "a refused heartbeat is reported once")
+	}
 
 	require.Eventually(t, func() bool { got, _ := counts(); return got >= 1 && reports.count(group) >= 1 },
 		10*time.Second, time.Millisecond, "the leader's first append was not refused and reported")
 	for range 3 {
 		propose()
-		heartbeat()
+		refusedHeartbeat()
 	}
 	got, _ := counts()
 	require.Equal(t, 1, got, "a refused append was sent again with no heartbeat answered")
