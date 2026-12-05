@@ -158,6 +158,8 @@ type Group struct {
 	pressureCheckpoint                            bool
 	lastPressureCheckpoint                        time.Time
 	followers                                     map[uint64]followerWatch // leader only; under mu
+	tickCount                                     uint64                   // ticks taken; under mu
+	heard                                         map[uint64]uint64        // the tick each peer was last stepped from; under mu
 	checkpointReleaseMark                         uint64
 	holdMu                                        sync.Mutex
 	holds                                         map[*checkpointHold]struct{}
@@ -277,7 +279,7 @@ func (n *journalGroupNode) openValidatedGroup(config Config) (_ *Group, err erro
 	// r.msgs past Propose's return, and ProposeOwned's caller recycles them
 	// then (TestFollowerDropsProposalsInsteadOfForwarding).
 	g.node, err = raft.NewRawNode(&raft.Config{
-		ID: config.ID, Storage: g.store, Applied: g.applied, ElectionTick: 10, HeartbeatTick: heartbeatTick,
+		ID: config.ID, Storage: g.store, Applied: g.applied, ElectionTick: electionTick, HeartbeatTick: heartbeatTick,
 		PreVote: true, CheckQuorum: true, DisableProposalForwarding: true, AsyncStorageWrites: true,
 		MaxSizePerMsg: raftAppendMessageBytes, MaxInflightMsgs: raftInflightMessages, MaxInflightBytes: 4 * config.MaxEntryBytes,
 		MaxUncommittedEntriesSize: maxUncommittedBytes, Logger: config.Logger,
@@ -724,6 +726,7 @@ func (g *Group) Tick(ctx context.Context) error {
 		if g.appending != nil {
 			g.appending.ticks++
 		}
+		g.tickCount++
 		g.node.Tick()
 		g.watchStalledFollowers(time.Now())
 		if q := g.groupQuota(); q != nil && q.maintenanceDue(time.Now()) {
@@ -783,6 +786,7 @@ func (g *Group) Step(ctx context.Context, message *pb.Message) error {
 			return nil
 		}
 		if err == nil {
+			g.heardFrom(message.GetFrom())
 			g.inboundQueued += charge
 			handedOver = true
 			if replica != nil {
@@ -1075,6 +1079,9 @@ func (g *Group) Remove(ctx context.Context, id uint64) error {
 	return g.ChangeMember(ctx, pb.ConfChangeRemoveNode, id)
 }
 
+// electionTick is the ticks in an election timeout.
+const electionTick = 10
+
 // caughtUpSlack is how many committed entries a learner may trail by and
 // still be promoted.
 const caughtUpSlack = 64
@@ -1089,10 +1096,27 @@ func (g *Group) caughtUp(id uint64) bool {
 		if peer == id {
 			// A leader under continuous load commits a little ahead of any
 			// follower, so exact equality is rarely observed.
-			result = progress.RecentActive && progress.Match+caughtUpSlack >= status.GetCommit()
+			result = g.heardRecently(id) && progress.Match+caughtUpSlack >= status.GetCommit()
 		}
 	})
 	return result
+}
+
+// heardFrom notes that a message from peer was just stepped.
+func (g *Group) heardFrom(peer uint64) {
+	if g.heard == nil {
+		g.heard = make(map[uint64]uint64)
+	}
+	g.heard[peer] = g.tickCount
+}
+
+// heardRecently reports whether a message from peer was stepped within the
+// last election timeout. RecentActive is no such test: CheckQuorum clears it
+// at every election timeout, and a live peer sets it again only with its next
+// response.
+func (g *Group) heardRecently(peer uint64) bool {
+	at, ok := g.heard[peer]
+	return ok && g.tickCount-at <= electionTick
 }
 func (g *Group) CaughtUp(id uint64) bool {
 	g.mu.Lock()
