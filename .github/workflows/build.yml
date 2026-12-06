@@ -40,10 +40,13 @@ jobs:
           cd src/amqp-go
           go mod download
 
+      # The multi-node cluster suites run in cluster-tests.yml (nightly, on
+      # release tags and on demand), not on every push.
       - name: Run tests
         run: |
           cd src/amqp-go
-          go test -v -race -count=1 -coverprofile=coverage.out -covermode=atomic -timeout 20m ./...
+          pkgs=$(go list ./... | grep -v -E '/internal/(cluster|clusterqueue|clusterraft)$|/cmd/amqp-server$')
+          go test -v -race -count=1 -coverprofile=coverage.out -covermode=atomic -timeout 20m $pkgs
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v4

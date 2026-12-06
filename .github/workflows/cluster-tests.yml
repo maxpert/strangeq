@@ -1,0 +1,36 @@
+name: Cluster Tests
+
+# The multi-node cluster suites take most of the full test time, so they run
+# nightly, on release tags and on demand instead of on every push.
+on:
+  schedule:
+    - cron: '0 7 * * *'
+  push:
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+jobs:
+  cluster:
+    name: Cluster suites
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache-dependency-path: src/amqp-go/go.sum
+
+      - name: Download dependencies
+        run: |
+          cd src/amqp-go
+          go mod download
+
+      - name: Run cluster suites
+        run: |
+          cd src/amqp-go
+          go test -race -count=1 -timeout 45m ./internal/cluster ./internal/clusterqueue ./internal/clusterraft ./cmd/amqp-server

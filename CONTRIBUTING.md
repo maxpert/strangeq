@@ -31,8 +31,11 @@ go build ./cmd/amqp-server
 
 ### Run Tests
 
-Start with the packages you change. CI runs the full suite on pushes and pull
-requests targeting `main` or `develop`.
+Start with the packages you change. CI runs every package except the multi-node
+cluster suites (`internal/cluster`, `internal/clusterqueue`, `internal/clusterraft`
+and `cmd/amqp-server`) on pushes and pull requests targeting `main` or `develop`.
+The cluster suites run nightly, on release tags and on demand in the Cluster Tests
+workflow. Run them locally when you change cluster code.
 
 ```bash
 # The packages your change touches, with the race detector
