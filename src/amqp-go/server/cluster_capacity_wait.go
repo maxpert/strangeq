@@ -110,6 +110,11 @@ func (w *capacityWaiter) pause(d time.Duration, throughClose bool) error {
 	abort, channelAbort := w.abort, w.channelAbort
 	var grace *time.Timer
 	var graceEnded <-chan time.Time
+	defer func() {
+		if grace != nil {
+			grace.Stop()
+		}
+	}()
 	for {
 		if throughClose && (signaled(abort) || signaled(channelAbort)) {
 			left := w.closeGraceLeft()
@@ -124,7 +129,6 @@ func (w *capacityWaiter) pause(d time.Duration, throughClose bool) error {
 			}
 			if grace == nil {
 				grace = time.NewTimer(left)
-				defer grace.Stop() //nolint:gocritic // deferInLoop: runs at most once, guarded by grace == nil; later passes Reset the same timer.
 				graceEnded = grace.C
 			} else {
 				grace.Reset(left)
