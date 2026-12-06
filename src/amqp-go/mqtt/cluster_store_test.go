@@ -807,8 +807,9 @@ func TestScheduledWillRetriesTransientRouteFailure(t *testing.T) {
 	bridge := &failOnceWillBridge{}
 	published := make(chan struct{}, 1)
 	subscribeOnPeer(t, machine, 8, "peer-watcher", "#")
+	completing := &willCompleteSignalStore{ClusterSessionStore: store, done: make(chan struct{}, 1)}
 	server := NewServer(Config{
-		PersistentStore: store, BridgePublisher: bridge,
+		PersistentStore: completing, BridgePublisher: bridge,
 		ForwardLive: func([]uint64, string, []byte, byte, bool, Properties, []SharedTarget) int {
 			published <- struct{}{}
 			return 0
@@ -825,9 +826,32 @@ func TestScheduledWillRetriesTransientRouteFailure(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("Will was not retried after transient route failure")
 	}
+	// The Will is routed before its completion commits; wait for the commit
+	// before asserting that it cleared the stored Will.
+	select {
+	case <-completing.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Will publish was not completed after routing")
+	}
 	_, ok := machine.Session("retry-will")
 	require.True(t, ok)
 	require.Nil(t, machine.View().Sessions["retry-will"].Will)
+}
+
+// willCompleteSignalStore reports each finished CompleteWillPublish, so a test
+// can assert on the committed state instead of racing the commit.
+type willCompleteSignalStore struct {
+	*ClusterSessionStore
+	done chan struct{}
+}
+
+func (s *willCompleteSignalStore) CompleteWillPublish(ctx context.Context, pending RecoveredWill, nowUnixNS int64) (bool, error) {
+	fenced, err := s.ClusterSessionStore.CompleteWillPublish(ctx, pending, nowUnixNS)
+	select {
+	case s.done <- struct{}{}:
+	default:
+	}
+	return fenced, err
 }
 
 func TestRecoverySchedulesActiveLeaseWithoutBlockingStartup(t *testing.T) {
