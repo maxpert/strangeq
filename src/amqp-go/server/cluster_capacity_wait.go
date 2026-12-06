@@ -90,6 +90,7 @@ func (w *capacityWaiter) sleep(d time.Duration) error { return w.pause(d, false)
 // the close, shared by every wait on the same connection or channel close.
 func (w *capacityWaiter) sleepThroughClose(d time.Duration) error { return w.pause(d, true) }
 
+//nolint:gocyclo // Branches are the wait loop's own timer, abort signals and close grace, kept across passes; splitting scatters them.
 func (w *capacityWaiter) pause(d time.Duration, throughClose bool) error {
 	if w.done == nil {
 		remaining := time.Until(w.deadline)
@@ -110,20 +111,20 @@ func (w *capacityWaiter) pause(d time.Duration, throughClose bool) error {
 	var grace *time.Timer
 	var graceEnded <-chan time.Time
 	for {
-		if throughClose && (signalled(abort) || signalled(channelAbort)) {
+		if throughClose && (signaled(abort) || signaled(channelAbort)) {
 			left := w.closeGraceLeft()
 			if left <= 0 {
 				return errCapacityWaitAborted
 			}
-			if signalled(abort) {
+			if signaled(abort) {
 				abort = nil
 			}
-			if signalled(channelAbort) {
+			if signaled(channelAbort) {
 				channelAbort = nil
 			}
 			if grace == nil {
 				grace = time.NewTimer(left)
-				defer grace.Stop()
+				defer grace.Stop() //nolint:gocritic // deferInLoop: runs at most once, guarded by grace == nil; later passes Reset the same timer.
 				graceEnded = grace.C
 			} else {
 				grace.Reset(left)
@@ -150,10 +151,10 @@ func (w *capacityWaiter) pause(d time.Duration, throughClose bool) error {
 func (w *capacityWaiter) closeGraceLeft() time.Duration {
 	now := time.Now()
 	left := time.Duration(math.MaxInt64)
-	if signalled(w.abort) {
+	if signaled(w.abort) {
 		left = min(left, w.abortGrace.left(now))
 	}
-	if signalled(w.channelAbort) {
+	if signaled(w.channelAbort) {
 		left = min(left, w.channelAbortGrace.left(now))
 	}
 	return left

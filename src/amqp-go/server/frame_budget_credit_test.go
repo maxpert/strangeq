@@ -132,7 +132,7 @@ func (m gatedClusterMachine) ApplyJournaled(data []byte, wantReply bool, source 
 	return m.ClusterMachine.ApplyJournaled(data, wantReply, source)
 }
 
-func (m gatedClusterMachine) ApplyJournaledReply(data []byte, wantReply bool, source io.ReaderAt) ([]byte, func() ([]byte, error), error) {
+func (m gatedClusterMachine) ApplyJournaledReply(data []byte, wantReply bool, source io.ReaderAt) (reply []byte, deferred func() ([]byte, error), err error) {
 	m.gate.wait()
 	return m.ClusterMachine.ApplyJournaledReply(data, wantReply, source)
 }
@@ -140,7 +140,7 @@ func (m gatedClusterMachine) ApplyJournaledReply(data []byte, wantReply bool, so
 // serveGatedProcessNode serves the production single-node shape with every
 // apply behind gate and the reader's backpressure probe set to an hour, so a
 // parked reader resumes only on a budget wake.
-func serveGatedProcessNode(t *testing.T, gate *applyGate) (*Server, string) {
+func serveGatedProcessNode(t *testing.T, gate *applyGate) (srv *Server, url string) {
 	t.Helper()
 	hot := clusterqueue.NewShardedHotPayloadCache(clusterqueue.NodeHotPayloadBytes)
 	node, err := cluster.OpenLocal(cluster.Config{
@@ -155,7 +155,7 @@ func serveGatedProcessNode(t *testing.T, gate *applyGate) (*Server, string) {
 	cfg.Network.Address = "127.0.0.1:0"
 	cfg.Network.ReaderBackpressureProbeMS = int64(time.Hour / time.Millisecond)
 	cfg.Storage.Path = t.TempDir()
-	srv, err := NewServerBuilder().WithConfig(cfg).WithUnifiedBroker(NewClusterBroker(node)).Build()
+	srv, err = NewServerBuilder().WithConfig(cfg).WithUnifiedBroker(NewClusterBroker(node)).Build()
 	require.NoError(t, err)
 	started := make(chan error, 1)
 	go func() { started <- srv.Start() }()

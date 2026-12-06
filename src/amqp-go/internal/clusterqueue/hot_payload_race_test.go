@@ -32,6 +32,8 @@ func (s *HotPayloadCacheSet) nodeCharge() int {
 // budget, every copy is exact, and once everything settles the node counter
 // and every shard's charge are exactly zero. Run with -race: the counter is
 // the only state the shards share.
+//
+//nolint:gocyclo // One test drives both shards and checks every invariant after each step; splitting hides the interleaving it races.
 func TestHotPayloadConcurrentShardsKeepOneExactNodeCharge(t *testing.T) {
 	const (
 		budget = 16 * hotBodyBytes // floor: 2 bodies

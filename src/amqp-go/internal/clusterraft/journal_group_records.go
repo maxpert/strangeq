@@ -109,7 +109,8 @@ func (op journalGroupOp) encode(dst []byte) (journalGroupDelta, error) {
 		// The proofs are sums of the copied bytes this record writes, the same
 		// bytes a cold read verifies against them.
 		dataEnd := meta.dataOffset + meta.dataSize
-		checksum, proof := prepareJournalBodyChecksums(crc32.Checksum(body[:meta.dataOffset], journalChecksum), body[meta.dataOffset:dataEnd], op.bodyCRCRanges)
+		checksum, proof := prepareJournalBodyChecksums(
+			crc32.Checksum(body[:meta.dataOffset], journalChecksum), body[meta.dataOffset:dataEnd], op.bodyCRCRanges)
 		checksum = crc32.Update(checksum, journalChecksum, body[dataEnd:])
 		if len(proof) != 0 {
 			if bodyChecksums == nil {
@@ -125,7 +126,9 @@ func (op journalGroupOp) encode(dst []byte) (journalGroupDelta, error) {
 		})
 		at = start + size
 	}
-	return journalGroupDelta{kind: op.kind, identity: op.identity, hard: op.hard, snapshot: op.snapshot, entries: entries, bodyChecksums: bodyChecksums}, nil
+	return journalGroupDelta{
+		kind: op.kind, identity: op.identity, hard: op.hard, snapshot: op.snapshot, entries: entries, bodyChecksums: bodyChecksums,
+	}, nil
 }
 
 func marshalJournalMessage(dst []byte, message proto.Message) error {

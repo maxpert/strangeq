@@ -140,7 +140,7 @@ func TestServerCloseSignal(t *testing.T) {
 	signal := srv.closeSignal(conn)
 	select {
 	case <-signal:
-		t.Fatal("close signalled before it was requested")
+		t.Fatal("close signaled before it was requested")
 	default:
 	}
 	rt.requestClose()

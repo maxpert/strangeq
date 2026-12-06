@@ -264,11 +264,12 @@ func newDeclareClaimFixture(t *testing.T, submitter *uncertainDeclareSubmitter) 
 	return f
 }
 
-// claim connects client with a persistent session from the fixture's node.
-func (f *declareClaimFixture) claim(t *testing.T, client string, cleanStart bool) (ClaimSessionResult, error) {
+// claim connects client with a clean start and a persistent session from the
+// fixture's node.
+func (f *declareClaimFixture) claim(t *testing.T, client string) (ClaimSessionResult, error) {
 	t.Helper()
 	return f.store.ClaimSession(t.Context(), ClaimSessionRequest{
-		ClientID: client, CleanSession: cleanStart, SessionExpiryNS: int64(time.Hour), NowUnixNS: 1,
+		ClientID: client, CleanSession: true, SessionExpiryNS: int64(time.Hour), NowUnixNS: 1,
 	})
 }
 
@@ -285,7 +286,7 @@ func TestClusterSessionStoreReplaysAnUncertainSessionQueueDeclare(t *testing.T) 
 		t.Run(fmt.Sprintf("committed=%v", committed), func(t *testing.T) {
 			f := newDeclareClaimFixture(t, &uncertainDeclareSubmitter{uncertain: 1, committed: committed})
 
-			claim, err := f.claim(t, "replayed", true)
+			claim, err := f.claim(t, "replayed")
 			require.NoError(t, err, "an uncertain declare fails the claim")
 			require.EqualValues(t, 2, f.submitter.declares.Load(), "declares submitted")
 			queue := clustermqtt.SessionQueueName("replayed", claim.QueueGeneration)
@@ -316,7 +317,7 @@ func openDeclareNode(t *testing.T) *cluster.Node {
 func TestClusterSessionStoreDoesNotReplayARefusedSessionQueueDeclare(t *testing.T) {
 	f := newDeclareClaimFixture(t, &uncertainDeclareSubmitter{refusal: clusterqueue.ErrResourceLocked})
 
-	_, err := f.claim(t, "refused", true)
+	_, err := f.claim(t, "refused")
 	require.Error(t, err, "a refused declare succeeds")
 	require.NotErrorIs(t, err, cluster.ErrUncertain)
 	require.EqualValues(t, 1, f.submitter.declares.Load(), "declares submitted for a refusal")
@@ -363,7 +364,7 @@ func TestClusterSessionStoreLeavesNoQueueOfASupersededGeneration(t *testing.T) {
 				require.NoError(t, err, "the takeover's claim")
 			}
 
-			claim, err := f.claim(t, "taken", true)
+			claim, err := f.claim(t, "taken")
 			require.NotZero(t, next.QueueGeneration, "the takeover ran")
 			require.Greater(t, next.QueueGeneration, claim.QueueGeneration)
 			require.Equal(t, []string{clustermqtt.SessionQueueName("taken", next.QueueGeneration)}, f.queueNames(),
@@ -431,7 +432,7 @@ func TestClusterSessionStoreKeepsTheQueueOfAResumedGeneration(t *testing.T) {
 		require.NoError(t, err, "the resuming claim")
 	}
 
-	claim, err := f.claim(t, "resumed", true)
+	claim, err := f.claim(t, "resumed")
 	require.NoError(t, err)
 	require.True(t, next.SessionPresent, "the takeover resumed the session")
 	require.Equal(t, claim.QueueGeneration, next.QueueGeneration)

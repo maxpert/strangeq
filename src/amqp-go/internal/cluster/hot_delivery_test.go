@@ -241,7 +241,7 @@ func TestBarrierClusterUncommittedPublishIsNeverApplied(t *testing.T) {
 	// Read the answer before giving up on it: the old leader stepped down when
 	// it caught up, so it has already failed its pending publish as uncertain
 	// (or the submit's own deadline passed first, which is uncertain too). A
-	// cancelled submit errors whatever happened to the publish.
+	// canceled submit errors whatever happened to the publish.
 	select {
 	case err := <-answered:
 		require.ErrorIs(t, err, ErrUncertain, "the replaced publish must not report success")

@@ -111,8 +111,9 @@ func RegisterClusterTelemetry(reg prometheus.Registerer, source func() (cluster.
 		dictBatches:       desc("cluster_dict_batches_total", "Publish batches applied with a header dictionary"),
 		dictHeadedRecords: desc("cluster_dict_headed_records_total", "Records stored without their own envelope header, by dictionary"),
 
-		applyBodyChecksums: desc("cluster_apply_body_checksums_total", "Large bodies apply stored cold, by where their CRC32C came from: reused from the journal append or computed", "source"),
-		hotPayloadBytes:    desc("cluster_hot_payload_bytes", "Bytes the node's hot payload caches charge to its budget"),
+		applyBodyChecksums: desc("cluster_apply_body_checksums_total",
+			"Large bodies apply stored cold, by where their CRC32C came from: reused from the journal append or computed", "source"),
+		hotPayloadBytes: desc("cluster_hot_payload_bytes", "Bytes the node's hot payload caches charge to its budget"),
 	})
 }
 

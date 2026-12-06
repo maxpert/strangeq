@@ -77,7 +77,7 @@ func (w *windowRig) requireStoredBeforeCloseOK(tc closeDepthCase, bodies []strin
 // handles channel.close, and rabbit_reader hands a channel every frame it read
 // before connection.close, so a graceful close never loses an earlier publish.
 //
-// The reader saw the close behind the burst and signalled it before the
+// The reader saw the close behind the burst and signaled it before the
 // processor reached the burst, as it does when the processor lags the socket.
 // The burst must be stored, exactly, before the close completes, with confirms
 // or without.

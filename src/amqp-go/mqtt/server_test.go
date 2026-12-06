@@ -646,7 +646,7 @@ func TestServer_ConnectOnlyProperties(t *testing.T) {
 		if !ok || ack.ReasonCode != mqtt.ReasonSuccess {
 			t.Fatalf("CONNACK = %+v, want Success", ack)
 		}
-		// Request Problem Information is honoured trivially: the CONNACK
+		// Request Problem Information is honored trivially: the CONNACK
 		// carries no Response Information, Reason String or User Property.
 		if ack.Properties.ReasonString != "" || len(ack.Properties.UserProperties) != 0 {
 			t.Fatalf("CONNACK properties = %+v, want no Reason String or User Property", ack.Properties)

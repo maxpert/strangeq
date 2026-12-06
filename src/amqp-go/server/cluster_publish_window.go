@@ -225,7 +225,7 @@ func (w *clusterPublishWindow) reserveDepth(p *clusterPublishBurst, queue string
 		if ok, err := w.room(p); !ok || err != nil {
 			return false, err
 		}
-		force := p.conn.HasActiveConsumer() || signalled(closing) || signalled(channelAbort)
+		force := p.conn.HasActiveConsumer() || signaled(closing) || signaled(channelAbort)
 		reserved, changed, retry := p.broker.depth.reserveOrWait(queue, len(p.items), p.wireBytes, force, p.broker.describe)
 		if reserved {
 			p.reservedQueue, p.reservedMessages, p.reservedBytes = queue, len(p.items), p.wireBytes
@@ -256,8 +256,8 @@ func (w *clusterPublishWindow) reserveDepth(p *clusterPublishBurst, queue string
 	}
 }
 
-// signalled reports whether c is closed. A nil c never is.
-func signalled(c <-chan struct{}) bool {
+// signaled reports whether c is closed. A nil c never is.
+func signaled(c <-chan struct{}) bool {
 	select {
 	case <-c:
 		return true

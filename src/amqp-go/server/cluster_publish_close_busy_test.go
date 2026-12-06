@@ -22,7 +22,7 @@ import (
 // before the processor reaches the burst, as the reader does when the
 // processor lags the socket, and run on the synctest clock.
 
-func isPublishCommand(c clusterqueue.QueueCommand) bool {
+func isPublishCommand(c *clusterqueue.QueueCommand) bool {
 	return c.Kind == clusterqueue.PublishBatch || c.Kind == clusterqueue.PublishMessage
 }
 
@@ -38,7 +38,7 @@ func (w *windowRig) refuseBusyFor(d time.Duration) {
 		return nil
 	}
 	w.plan = func(c clusterqueue.QueueCommand, _ int) faultMode {
-		if isPublishCommand(c) && time.Now().Before(until) {
+		if isPublishCommand(&c) && time.Now().Before(until) {
 			return faultBusy
 		}
 		return faultPass
@@ -52,7 +52,7 @@ func (w *windowRig) foreignBusyRefusal() {
 	w.t.Helper()
 	refused := false
 	w.plan = func(c clusterqueue.QueueCommand, _ int) faultMode {
-		if isPublishCommand(c) && !refused {
+		if isPublishCommand(&c) && !refused {
 			refused = true
 			return faultBusy
 		}
@@ -189,7 +189,7 @@ func TestBusyDoesNotCarryIntoAFullShardWaitAtAClose(t *testing.T) {
 					return nil
 				}
 				w.plan = func(c clusterqueue.QueueCommand, _ int) faultMode {
-					if isPublishCommand(c) {
+					if isPublishCommand(&c) {
 						return faultFull
 					}
 					return faultPass
