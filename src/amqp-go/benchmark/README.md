@@ -56,9 +56,10 @@ go tool pprof -top /tmp/strangeq-queue.syscall
 `cmd/perftest` is a load generator for any AMQP 0.9.1 broker. It uses
 [amqp091-go](https://github.com/rabbitmq/amqp091-go). Producers and consumers run on
 separate connections, and consumers use manual acks with a QoS prefetch unless you pass
-`-autoack`. It's the client behind the published
-[StrangeQ vs RabbitMQ numbers](../../../docs/BENCHMARKS.md), which also lists the exact
-flags for each workload.
+`-autoack`. It's the client behind the earlier
+[StrangeQ vs RabbitMQ numbers](../../../docs/benchmarks/history.md), which also lists the exact
+flags for each workload. The current [Benchmarks](../../../docs/BENCHMARKS.md) use
+RabbitMQ's PerfTest and omq through `native.py`.
 
 ## Quick start
 
@@ -179,7 +180,7 @@ docker stop rabbitmq-bench
 ```
 
 On macOS with Homebrew RabbitMQ, `scripts/local_rabbitmq.sh` starts a 1-node or 3-node
-RabbitMQ without touching its services. See [Benchmarks](../../../docs/BENCHMARKS.md#run-it-yourself).
+RabbitMQ without touching its services. See [the benchmark history](../../../docs/benchmarks/history.md#rabbitmq).
 
 perftest declares its queues, and with `-fanout` the fanout exchange and bindings. For
 any other nonempty `-exchange`, declare the exchange and bind each queue to it with the

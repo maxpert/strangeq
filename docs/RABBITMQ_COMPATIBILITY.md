@@ -46,7 +46,7 @@ over unchanged, how RabbitMQ concepts map onto StrangeQ, and every known differe
 | Classic queue | Any queue on a single node. With `storage.durability: process`, confirms don't wait for a disk sync, as with a classic queue. |
 | Quorum queue | Any queue on a cluster. It lives on one Raft shard with up to 3 voting replicas, and with the default `barrier` durability a confirm waits until a majority has synced it. |
 | One Raft group per quorum queue | A fixed set of Raft shards (32 by default), chosen when the cluster is created. Each queue is placed on a shard by a hash of its name. |
-| `queue_leader_locator` | Shard leaders are placed by hashing. `balance_leaders` evens out leadership. |
+| `queue_leader_locator` | Each shard's 3 replicas and preferred leader are chosen by rendezvous hashing over all nodes. `balance_leaders` evens out leadership. See [How it scales](CLUSTERING.md#how-it-scales). |
 | `rabbitmqctl join_cluster` | Start the new node with the cluster's `id`, `seeds` and peer token. It joins as a learner, catches up, then votes. |
 | `rabbitmqctl forget_cluster_node` | The `remove_node` operation. The node ID is retired for good. |
 | `rabbitmq-upgrade drain` / `revive` | The `drain_for_upgrade` and `undrain` operations. |
@@ -109,7 +109,11 @@ has the complete list.
 ### MQTT
 
 RabbitMQ 4.4 implements MQTT QoS 0 and 1. StrangeQ adds QoS 2, shared subscriptions
-and wildcard replay of retained messages. MQTT 5 enhanced authentication and topic
+and wildcard replay of retained messages. In a RabbitMQ cluster, MQTT session queues are
+classic queues unless `mqtt.durable_queue_type = quorum` is set, and retained messages
+are node-local, neither replicated nor queried across nodes
+([RabbitMQ MQTT documentation](https://www.rabbitmq.com/docs/mqtt)). StrangeQ
+replicates sessions and retained messages in a Raft group. MQTT 5 enhanced authentication and topic
 aliases aren't available in StrangeQ; a CONNECT with an Authentication Method gets
 `0x8C` Bad authentication method, as in RabbitMQ. See the
 [MQTT support matrix](MQTT.md#support-matrix).

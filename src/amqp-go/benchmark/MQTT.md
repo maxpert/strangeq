@@ -78,7 +78,7 @@ because its header carries the stream and sequence. The same client drives both 
 
 ## RabbitMQ head-to-head
 
-See the [recorded comparison](../../../docs/BENCHMARKS.md#mqtt-5-head-to-head)
+See the [recorded comparison](../../../docs/benchmarks/history.md#mqtt-5-head-to-head)
 for delivery rates, RSS, and crash results.
 
 Enable `rabbitmq_mqtt` and `rabbitmq_web_mqtt` on a dedicated RabbitMQ node. Use `web_mqtt.ws_path = /mqtt` to match the path used by eMQTT-Bench. Compare QoS 0 and 1 with ordinary subscriptions, the same session expiry, the same publisher and subscriber counts, and identical broker CPU and memory allocations. For RabbitMQ in a memory-limited container, set an absolute memory alarm below the container limit and record it with the run.

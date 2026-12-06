@@ -100,5 +100,7 @@ Its MQTT plugin does not implement shared subscriptions and its supplied
 retained stores do not replay wildcard matches.
 [RabbitMQ MQTT plugin documentation](https://www.rabbitmq.com/docs/mqtt#limitations).
 
-The [MQTT head-to-head results](BENCHMARKS.md#mqtt-5-head-to-head) compare
+The current [benchmarks](BENCHMARKS.md#rabbitmq-44-head-to-head-december-2026) compare
+MQTT 3.1.1 QoS 1 on a 3-node cluster. The earlier
+[MQTT 5 head-to-head results](benchmarks/history.md#mqtt-5-head-to-head) compare
 ordinary subscriptions at the two shared QoS levels over TCP and WebSockets.

@@ -5,8 +5,8 @@ and RabbitMQ 4.4.0, alternating which broker goes first, and saves the raw logs 
 summary. Use it when you want RabbitMQ's client instead of StrangeQ's Go
 [perftest](README.md).
 
-The published numbers in [Benchmarks](../../../docs/BENCHMARKS.md) come from the Go
-perftest, not from this runner.
+The current published numbers in [Benchmarks](../../../docs/BENCHMARKS.md) come from
+`native.py` with PerfTest and omq, not from this runner.
 
 ## Topologies
 
@@ -51,7 +51,7 @@ binary and records in `environment.json` which call Erlang's `file:datasync` mak
 (`F_BARRIERFSYNC` or `F_FULLFSYNC`), so you can check that RabbitMQ issues the same
 call as StrangeQ's default `barrier` mode. It doesn't stop if it can't tell, and
 `environment.json` marks macOS runs as diagnostic. The published
-[Benchmarks](../../../docs/BENCHMARKS.md) explain why `F_BARRIERFSYNC` on both sides is
+[Benchmarks](../../../docs/BENCHMARKS.md#durability-pairing) explain why `F_BARRIERFSYNC` on both sides is
 a like-for-like comparison.
 
 ## Run

@@ -6,16 +6,17 @@
 
 This is the first release with the Raft journal engine, clustering and MQTT in the
 release archives. It was measured against RabbitMQ 4.4.1 on the same machine and RAM
-disk, with RabbitMQ's own PerfTest and omq clients. At maximum rate, AMQP throughput is
-1.26x to 3.06x RabbitMQ's: 265,604 msg/s on one node and 91,202 msg/s on a 3-node
-cluster. Held at the highest rate RabbitMQ sustains in each workload, StrangeQ's median
-publisher confirm arrives 1.31x to 108x sooner in the five AMQP workloads, and its p99
-is lower in all five, by only 0.8% in the single-node 64 KiB workload. RabbitMQ is at
-its limit at those rates, so part of its latency is queueing in the client. For MQTT
-3.1.1 at 1,000 msg/s, StrangeQ's PUBACK p50 and p99 are 5.7% and 4.6% lower. Peak
-memory per node is 1.48x to 13.6x lower than RabbitMQ's in the AMQP workloads. The one
-figure where StrangeQ is behind is the single-node 64 KiB end-to-end p99, by 5.8%.
-Some rows come from the release code and some from its release candidate; see
+disk, with RabbitMQ's own PerfTest and omq clients. StrangeQ wins every throughput and
+memory cell, and every confirm-latency median. With 64 KiB messages at maximum rate it
+delivers 1.66x RabbitMQ's throughput on one node and 1.75x and 1.26x on a 3-node cluster
+against quorum queues, with 2.17x to 4.45x less memory per node. Held at the highest rate
+RabbitMQ sustains, its median publisher confirm arrives 1.31x to 3.88x sooner with
+64 KiB messages. In the 1 KiB workloads the medians are 14x and 108x sooner, but there
+RabbitMQ is at its limit and most of its latency is time queued in the client's confirm
+window. Two p99s are level within run-to-run variation: the single-node 64 KiB confirm
+p99 and the MQTT 3.1.1 PUBACK p99 at 1,000 msg/s. The one figure where StrangeQ is
+behind is the single-node 64 KiB end-to-end p99, by 5.8%. Some rows come from the
+release code and some from its release candidate; see
 [Benchmarks](docs/BENCHMARKS.md#where-each-number-comes-from).
 
 ### Added
@@ -152,7 +153,7 @@ Some rows come from the release code and some from its release candidate; see
 - The broker pipelines publishes per connection, batches consumer acknowledgments,
   and applies committed entries sooner. A single-voter shard can start the next
   barrier write while applying the previous durable batch. See the measured
-  [AMQP results](docs/BENCHMARKS.md#local-append-overlap-and-publish-admission).
+  [AMQP results](docs/benchmarks/history.md#local-append-overlap-and-publish-admission).
 - On a cluster, a batch of single acks that covers every delivery still unacked on
   its channel goes to the queue at once instead of waiting 250 µs for more acks,
   since none can arrive until it frees credit. A 3-node prefetch-10 consumer on the
@@ -162,7 +163,7 @@ Some rows come from the release code and some from its release candidate; see
   batch. Synchronous publishers use the reader's half-depth resume threshold.
   Pending dead letters contribute to backpressure.
 - Durable MQTT queue records use MessagePack with binary payloads. Existing
-  queued JSON records remain readable. See the [MQTT benchmark results](docs/BENCHMARKS.md#messagepack-queue-records).
+  queued JSON records remain readable. See the [MQTT benchmark results](docs/benchmarks/history.md#messagepack-queue-records).
 - On a single `process` node, a persistent MQTT session gets its delivery credit
   back when the client's PUBACK arrives, as a RabbitMQ classic queue consumer does.
   The next message is sent while the acknowledgment is still being stored. Clustered

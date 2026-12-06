@@ -20,32 +20,77 @@ A StrangeQ cluster covers what a RabbitMQ cluster with quorum queues is used for
 - **Majority confirms.** With the default `barrier` durability, a publisher confirm
   means a majority of the shard's replicas have synced the message, as with a quorum
   queue. See [Durability](#durability).
-- **Failover.** If a shard leader fails, a new one is elected. Confirms and deliveries
-  pause and resume, and the client's connection stays open if its broker survives. See
-  [Leader loss and publisher confirms](#leader-loss-and-publisher-confirms).
+- **Failover.** As in RabbitMQ, if a shard leader fails a follower is elected leader.
+  Clients connected to surviving brokers keep their connections while confirms and
+  deliveries pause and resume; clients of the failed broker reconnect to another one.
+  See [Leader loss and publisher confirms](#leader-loss-and-publisher-confirms).
 - **Any node serves any queue.** Clients connect to any broker, which routes each
   operation to the owning shard.
-- **Replicated metadata.** Users, permissions, MQTT topic ACLs, MQTT sessions and
-  retained messages are replicated in their own Raft groups.
+- **Replicated metadata.** Users, permissions and MQTT topic ACLs are replicated in
+  their own Raft group. MQTT sessions and retained messages are replicated in another.
+  RabbitMQ keeps MQTT session queues as classic queues unless
+  `mqtt.durable_queue_type = quorum` is set, and its retained-message store is
+  node-local.
 - **Membership and upgrades.** Nodes join while the cluster runs, and the management
   API drains, removes and rebalances them. See
   [Upgrades and cluster administration](#upgrades-and-cluster-administration).
 
 The main structural difference is placement. RabbitMQ runs one Raft group per quorum
-queue and places leaders with `queue_leader_locator`. StrangeQ places queues on a fixed
-set of shards by a hash of the queue name, and shard leaders by hashing; `balance_leaders`
-evens leadership out. Many queues spread over every node's leaders. One queue lives on
-one shard, so its rate is bound by that shard's leader, as a quorum queue's is by its
-leader. [RabbitMQ compatibility](RABBITMQ_COMPATIBILITY.md#rabbitmq-concepts-in-strangeq)
-maps RabbitMQ's cluster commands onto StrangeQ operations.
+queue and places leaders with `queue_leader_locator`. StrangeQ runs a fixed set of
+shards and places each queue on one by a hash of its name; see
+[How it scales](#how-it-scales).
+[RabbitMQ compatibility](RABBITMQ_COMPATIBILITY.md#rabbitmq-concepts-in-strangeq) maps
+RabbitMQ's cluster commands onto StrangeQ operations.
 
 On one machine, with three nodes as separate processes over loopback, a StrangeQ
 cluster moved 1.26x to 1.88x as many confirmed AMQP messages per second as a 3-node
-RabbitMQ 4.4.1 cluster with quorum queues, confirmed sooner at the same load, and used
-2.17x to 13.6x less memory per node. Those runs use a single queue, so they measure one
-shard leader rather than spreading across nodes. See
+RabbitMQ 4.4.1 cluster with quorum queues, had a lower confirm median at the same load,
+and used 2.17x to 13.6x less memory per node. Those runs use a single queue, so they
+measure one shard leader rather than spreading across nodes. See
 [Benchmarks](BENCHMARKS.md#rabbitmq-44-head-to-head-december-2026) for the numbers,
 the method and their limits.
+
+## How it scales
+
+Each queue hashes to one shard (`cluster.shards`, 32 by default, 1 to 1,024, fixed for
+the life of the cluster). Each shard is its own Raft group with up to 3 voting replicas.
+The replicas are chosen from all enrolled nodes by rendezvous hashing of the shard and
+node IDs, and the top-ranked node is the shard's preferred leader. A cluster can
+therefore have more than three nodes, and each node holds replicas of, and leads, a
+share of the shards. Every node keeps one journal that all of its shard replicas write
+to, capped by `cluster.journal_quota_bytes`.
+
+```mermaid
+flowchart LR
+  Q1["queue: orders"] -->|hash| S3["shard 3"]
+  Q2["queue: emails"] -->|hash| S17["shard 17"]
+  S3 --> N1a["node 1 · leader"]
+  S3 --> N2a["node 2"]
+  S3 --> N4a["node 4"]
+  S17 --> N3b["node 3 · leader"]
+  S17 --> N4b["node 4"]
+  S17 --> N1b["node 1"]
+```
+
+- **Adding a node.** When a node enrolls, each shard whose top three now include it
+  adds it as a learner, promotes it to voter once it has caught up, then removes the
+  replica that fell out of the top three. Leadership then moves to the shard's
+  preferred leader. Rendezvous hashing moves only those shards, about 3/N of them in
+  an N-node cluster. The cluster's control groups (catalog, auth and MQTT) keep up to
+  three voters and don't move when a node joins.
+- **Removing a node.** `remove_node` retires the node, and its shards re-replicate onto
+  the next-ranked nodes. See [Upgrades and cluster administration](#upgrades-and-cluster-administration).
+- **Leadership.** Leaders follow the hash, and `balance_leaders` evens them out after
+  maintenance.
+- **Limits.** The membership list is capped at 1,024 nodes in code, and the tests cover
+  clusters of up to four nodes. Each shard holds up to 4,096 queues.
+- **One queue, one leader.** A queue's publishes and deliveries go through its shard
+  leader, so a single queue's rate is bound by that node, as a quorum queue's is by its
+  leader. Many queues spread over every node's leaders. Placement is by hash, not
+  balanced, so a few queues can land on the same node or shard.
+
+Multi-queue scale-out throughput hasn't been benchmarked yet. The published benchmarks
+use one queue.
 
 ## Availability
 
