@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-## [0.16.0] - date TBD
+## [0.16.0] - 2026-12-05
 
 This is the first release with the Raft journal engine, clustering and MQTT in the
 release archives. It was measured against RabbitMQ 4.4.1 on the same machine and RAM
