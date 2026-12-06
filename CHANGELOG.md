@@ -6,18 +6,17 @@
 
 This is the first release with the Raft journal engine, clustering and MQTT in the
 release archives. It was measured against RabbitMQ 4.4.1 on the same machine and RAM
-disk, with RabbitMQ's own PerfTest and omq clients, and with StrangeQ held at the
-highest rate RabbitMQ sustains in each workload. StrangeQ's median publisher confirm
-latency is lower in all five AMQP workloads, by 1.25 to 108 times: 108 times on one
-node and 14 times on a 3-node cluster with 1 KiB messages. Its p99 is lower in four of
-them and level (within 0.5%) in the fifth. RabbitMQ is at its limit at those rates, so
-part of its latency is queueing in the client. For MQTT 3.1.1 at 1,000 msg/s,
-StrangeQ's median PUBACK latency is 5% lower and its p99 is 10% higher. At maximum
-rate, AMQP throughput is 1.26x to 3.06x RabbitMQ's: 265,604 msg/s on one node and
-91,202 msg/s on a 3-node cluster. StrangeQ stays at roughly 120 to 520 MiB per node
-in every workload, 1.5x to 4.2x less than RabbitMQ at maximum rate, and 14x less in the
-3-node 1 KiB workload, where RabbitMQ's queue was growing. See
-[Benchmarks](docs/BENCHMARKS.md#rabbitmq-44-head-to-head-december-2026).
+disk, with RabbitMQ's own PerfTest and omq clients. At maximum rate, AMQP throughput is
+1.26x to 3.06x RabbitMQ's: 265,604 msg/s on one node and 91,202 msg/s on a 3-node
+cluster. Held at the highest rate RabbitMQ sustains in each workload, StrangeQ's median
+publisher confirm arrives 1.31x to 108x sooner in the five AMQP workloads, and its p99
+is lower in all five, by only 0.8% in the single-node 64 KiB workload. RabbitMQ is at
+its limit at those rates, so part of its latency is queueing in the client. For MQTT
+3.1.1 at 1,000 msg/s, StrangeQ's PUBACK p50 and p99 are 5.7% and 4.6% lower. Peak
+memory per node is 1.48x to 13.6x lower than RabbitMQ's in the AMQP workloads. The one
+figure where StrangeQ is behind is the single-node 64 KiB end-to-end p99, by 5.8%.
+Some rows come from the release code and some from its release candidate; see
+[Benchmarks](docs/BENCHMARKS.md#where-each-number-comes-from).
 
 ### Added
 

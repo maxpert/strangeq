@@ -1,121 +1,109 @@
 # StrangeQ
 
-A message broker for AMQP 0-9-1 and MQTT, written in Go, built to replace RabbitMQ without changing your clients.
+**A RabbitMQ-compatible message broker in one Go binary: AMQP 0-9-1, MQTT 3.1.1 and 5.0, and HTTP, on a single node or a replicated cluster.**
 
 [![Build Status](https://github.com/maxpert/strangeq/actions/workflows/build.yml/badge.svg)](https://github.com/maxpert/strangeq/actions/workflows/build.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-StrangeQ is a single binary that serves AMQP 0-9-1 and MQTT 3.1.1 and 5.0, with HTTP publish and Server-Sent Events alongside. Existing RabbitMQ client libraries connect to it unchanged. The same binary runs as one node or as a replicated cluster, and a running single node can be promoted to a cluster without dropping connections. Its goal is RabbitMQ's behaviour at higher throughput and a fraction of the memory.
+[Quick start](#quick-start) · [Benchmarks](docs/BENCHMARKS.md) · [Clustering](docs/CLUSTERING.md) · [RabbitMQ compatibility](docs/RABBITMQ_COMPATIBILITY.md) · [Documentation](docs/README.md) · [Changelog](CHANGELOG.md)
+
+Your existing RabbitMQ clients connect to StrangeQ without code changes. In head-to-head runs against RabbitMQ 4.4.1 on the same machine, with RabbitMQ's own load generators, StrangeQ moved 1.26x to 3.06x as many messages per second, confirmed publishes sooner when both carried the same load, and used 1.22x to 13.6x less memory per node.
 
 ## Why StrangeQ
 
-- **Lower latency at the highest rate RabbitMQ sustains.** Held at RabbitMQ 4.4's own maximum rate for each workload, StrangeQ's median publisher confirm arrives sooner in all five AMQP workloads measured: 108 times sooner for 1 KiB messages on one node, 14 times sooner for 1 KiB messages on a 3-node cluster, and 1.25 to 3.77 times sooner for 64 KiB AMQP messages on a cluster. RabbitMQ is at its limit at that rate, so part of its latency is queueing. The [results](#results-against-rabbitmq-44) explain this and show the two p99s where StrangeQ is level or behind.
-- **Throughput.** 1.26x to 3.06x RabbitMQ's message rate at maximum load in the five AMQP workloads measured: 265,604 persistent, confirmed 1 KiB messages per second on one node, and 91,202 per second on a replicated 3-node cluster.
-- **Memory.** StrangeQ stays at roughly 120 to 520 MiB per node in every workload measured. At maximum rate that is 1.5x to 4.2x less than RabbitMQ per node, and 14x less in the 3-node 1 KiB workload, where RabbitMQ's queue was growing.
-- **One engine, one binary.** Single node and cluster share the same code and data format. Going from one node to three needs a config change and `SIGHUP`, not a migration.
-- **Drop-in clients.** Standard AMQP 0-9-1 and MQTT 3.1.1 and 5.0 client libraries work without changes, and the management API and definitions format follow RabbitMQ's. See the [known differences](#status-and-compatibility) and the [MQTT support matrix](docs/MQTT.md#support-matrix).
-- **MQTT, HTTP and AMQP in one broker.** No plugin to enable and no second service to run.
+- **More throughput from the same hardware.** 265,604 persistent, confirmed 1 KiB messages per second on one node, against RabbitMQ's 86,788. On a 3-node replicated cluster, 1.26x to 1.88x RabbitMQ quorum queues.
+- **Lower confirm latency at the same load.** Held at the highest rate RabbitMQ sustains in each workload, StrangeQ's median publisher confirm is 1.31x to 108x sooner in the AMQP workloads, and its MQTT PUBACK 1.06x sooner. The p99 is lower in every workload, though only by 0.8% in one.
+- **A fraction of the memory.** 151 to 514 MiB per node at maximum rate across the AMQP benchmarks, where RabbitMQ used 224 to 3,431 MiB.
+- **No client changes.** Standard AMQP 0-9-1 libraries (pika, amqplib, amqp091-go, RabbitMQ's Java PerfTest) and MQTT 3.1.1 and 5.0 clients work as they are. The management HTTP API, definitions format, password hashes and permission model follow RabbitMQ's, so tooling and exported users carry over.
+- **One binary, one engine.** A single static executable with no runtime to install. One node and a cluster run the same storage engine, so going from one node to three is a config change and a `SIGHUP`, not a migration.
+- **Three protocols, nothing to enable.** AMQP, MQTT over TCP and WebSockets, HTTP publish and Server-Sent Events live in the same broker, with optional AMQP-to-MQTT bridging. No plugins.
 
-## Results against RabbitMQ 4.4
+## Benchmarks
 
-Both brokers ran on the same Mac, with their data on the same RAM disk, driven by RabbitMQ's own load generators with the same flags (PerfTest for AMQP, omq for MQTT 3.1.1). Each comparison pairs brokers by what a confirm waits for:
+StrangeQ v0.16.0 (some rows from its release candidate) against RabbitMQ 4.4.1, both run natively on the same Apple M3 Pro with their data on the same RAM disk, driven by RabbitMQ PerfTest 2.26.0 (AMQP) and omq 0.60.2 (MQTT) with identical flags. Single-node StrangeQ (`process` durability) is compared with RabbitMQ classic queues; neither syncs to disk before confirming. The 3-node cluster (`barrier` durability, the default) is compared with 3-replica quorum queues; both sync on a majority before confirming. Bold is the better value.
 
-- **Single node:** StrangeQ with `storage.durability: process` against RabbitMQ classic queues. `process` is opt-in and single-node only: a confirm survives a broker crash but not an OS crash. Neither broker syncs to disk before the confirm.
-- **3-node:** StrangeQ with the default `barrier` durability against RabbitMQ quorum queues. With `barrier`, a confirm means a majority of nodes have synced the message to disk, as with a quorum queue.
+| Workload | Throughput, msg/s<br>StrangeQ vs RabbitMQ | Confirm latency p50 / p99, ms, at the same load<br>StrangeQ vs RabbitMQ | Peak memory per node, MiB<br>StrangeQ vs RabbitMQ |
+|---|---|---|---|
+| 1 node, 1 KiB | **265,604** vs 86,788 (3.06x) | **0.083 / 0.290** vs 9.000 / 12.340 | **151** vs 224 |
+| 1 node, 64 KiB | **42,775** vs 25,667 (1.66x) | **0.104 / 1.480** vs 0.270 / 1.492 | **359** vs 1,598 |
+| 3 nodes, 1 KiB | **91,202** vs 48,360 (1.88x) | **1.169 / 1.846** vs 16.415 / 32.813 | **174** vs 2,376 |
+| 3 nodes, 64 KiB, 1 producer / 1 consumer | **18,861** vs 10,747 (1.75x) | **1.574 / 3.436** vs 2.070 / 6.131 | **394** vs 885 |
+| 3 nodes, 64 KiB, 4 producers / 4 consumers | **18,183** vs 14,419 (1.26x) | **3.138 / 6.767** vs 12.182 / 36.400 | **514** vs 1,116 |
+| 3 nodes, MQTT 3.1.1 QoS 1, 64 KiB | **6,867** vs 2,300-2,800, then overflow | PUBACK **0.403 / 0.642** vs 0.427 / 0.673 | **192** vs 234 |
 
-**Latency.** For AMQP, the time from publish to the publisher confirm. For MQTT, the time from publish to PUBACK. RabbitMQ ran first, uncapped, and StrangeQ was then held at the highest rate RabbitMQ sustained on that workload. RabbitMQ is at its limit at that rate and StrangeQ is not: in the 1 KiB rows about 800 of the client's 1,000 allowed unconfirmed publishes were outstanding on RabbitMQ, so most of its latency there is time queued in the client's confirm window. In the MQTT row both brokers were capped at 1,000 msg/s. Milliseconds, lower is better.
+StrangeQ wins every throughput, confirm-latency and memory cell. RabbitMQ's figures are the better of its two runs, and memory compares StrangeQ's highest node with RabbitMQ's lowest (MQTT memory at 1,000 msg/s). Latency is measured with StrangeQ capped at RabbitMQ's maximum rate (1,000 msg/s for MQTT), where RabbitMQ is at its limit, so in the 1 KiB rows most of RabbitMQ's latency is time queued in the client's confirm window. In the 3-node 1 KiB row RabbitMQ confirmed 48,360 msg/s but delivered only 30,778, and its queue grew. The 1-node 64 KiB p99s are level (0.8% apart), and the one result StrangeQ loses is that row's end-to-end p99, by 5.8%.
 
-| Workload | Rate (msg/s) | RabbitMQ p50 / p99 | StrangeQ p50 / p99 | RabbitMQ ÷ StrangeQ, p50 / p99 |
-|---|---:|---:|---:|---:|
-| Single node, AMQP, 1 KiB | 85,512 | 9.000 / 12.340 | **0.083 / 0.290** | 108 / 42.6 |
-| Single node, AMQP, 64 KiB | 24,711 | 0.270 / 1.492 | **0.107** / 1.497 | 2.52 / 0.997 |
-| 3-node, AMQP, 1 KiB | 47,464 | 16.415 / 32.813 | **1.169 / 1.846** | 14.0 / 17.8 |
-| 3-node, AMQP, 64 KiB, 1 producer / 1 consumer | 10,731 | 2.070 / 6.131 | **1.650 / 3.370** | 1.25 / 1.82 |
-| 3-node, AMQP, 64 KiB, 4 producers / 4 consumers | 14,314 | 12.182 / 36.400 | **3.234 / 6.994** | 3.77 / 5.20 |
-| 3-node, MQTT 3.1.1 QoS 1, 64 KiB | 1,000 | 0.427 / **0.673** | **0.404** / 0.742 | 1.06 / 0.91 |
+Everything ran on one machine, with each cluster as three processes over loopback. [docs/BENCHMARKS.md](docs/BENCHMARKS.md) has the method, the commit and run behind every number, the end-to-end latencies, and the commands to rerun it.
 
-StrangeQ's median is lower in every row. Its p99 is lower in four of the five AMQP rows. In the single-node 64 KiB row the p99s are level (1.497 against 1.492 ms, within 0.5%), and in the MQTT row StrangeQ's PUBACK p99 is 10% behind RabbitMQ's (0.742 against 0.673 ms). In the 3-node 1 KiB row RabbitMQ confirmed 46,568 to 48,360 msg/s but delivered only 28,664 to 30,778, so its queue grew by about a million messages a minute. StrangeQ was held at RabbitMQ's confirm rate and delivered all of it.
+## Clustering
 
-**Throughput and memory.** Throughput is messages delivered per second with each broker uncapped. Memory is peak resident memory per node; a range covers RabbitMQ's two runs and the nodes of a cluster.
+A StrangeQ cluster gives you what a RabbitMQ cluster with quorum queues gives you, from the same binary you run as a single node.
 
-| Workload | StrangeQ msg/s | RabbitMQ msg/s | Throughput | StrangeQ peak RSS (MiB) | RabbitMQ peak RSS (MiB) | Memory |
-|---|---:|---:|---:|---:|---:|---:|
-| Single node, AMQP, 1 KiB | 265,604 | 84,236-86,788 | 3.06x | 151 | 224-225 | 1.5x lower |
-| Single node, AMQP, 64 KiB | 33,059 | 23,754-25,667 | 1.29x | 381 | 1,598-1,621 | 4.2x lower |
-| 3-node, AMQP, 1 KiB | 91,202 | 28,664-30,778 delivered, 46,568-48,360 confirmed | 1.89x | 163-174 | 2,376-3,431 | 14x lower |
-| 3-node, AMQP, 64 KiB, 1 producer / 1 consumer | 17,269 | 10,716-10,747 | 1.61x | 361-393 | 885-961 | 2.3x lower |
-| 3-node, AMQP, 64 KiB, 4 producers / 4 consumers | 18,183 | 14,209-14,419 | 1.26x | 424-514 | 1,116-1,243 | 2.2x lower |
+| You want | RabbitMQ | StrangeQ |
+|---|---|---|
+| Replicated, durable queues | Quorum queues, one Raft group per queue | Every queue is replicated. Queues are spread over Raft shards (32 by default), each with up to 3 voting replicas |
+| Confirms that survive a node loss | Confirm after a majority has synced | Same with `barrier`: confirm after a majority of the shard's replicas has synced |
+| Automatic failover | New queue leader elected; clients reconnect | New shard leader elected; confirms and deliveries pause and resume on the same connection while the client's node survives |
+| Connect anywhere | Any node proxies to the queue leader | Any node routes each operation to the owning shard |
+| Replicated users and permissions | Cluster-wide metadata store | Replicated auth store; changes apply on every node |
+| Rolling upgrades | Maintenance mode, rebalance | `drain_for_upgrade`, `undrain`, `balance_leaders` and `remove_node` through the management API |
+| Replicated MQTT state | Durable sessions on quorum queues | Sessions and retained messages replicated, stored Wills recovered after a restart; regular and shared subscriptions routed across nodes |
 
-Each ratio compares StrangeQ's result with RabbitMQ's better one: its higher rate, and its lowest node's memory against StrangeQ's highest. In the 3-node 1 KiB row the throughput ratio is against the rate RabbitMQ confirmed; against the rate it delivered it is 2.96x. RabbitMQ's memory in that row includes its growing backlog. The MQTT throughput comparison, where RabbitMQ's runs stopped early, is in the [benchmark details](docs/BENCHMARKS.md#rabbitmq-44-head-to-head-december-2026).
+Start with one node and add peers to it while it serves traffic, or start three seed nodes at once. New nodes join as learners, catch up, then vote. Peers authenticate with a shared token, and traffic between hosts requires TLS. Throughput spreads across nodes as queues land on shards led by different nodes; a single queue lives on one shard, so its rate is bound by that shard's leader, as a quorum queue's is by its leader.
 
-All of this ran on one machine over loopback and on a RAM disk, with the 3-node clusters as three processes on it. It has not yet been confirmed on separate server hosts or SSDs. [docs/BENCHMARKS.md](docs/BENCHMARKS.md#rabbitmq-44-head-to-head-december-2026) has the full method, every setting, and the commands to rerun it.
-
-## Features
-
-**Protocols**
-
-- AMQP 0-9-1 with direct, fanout, topic and headers exchanges, exchange-to-exchange bindings and alternate exchanges.
-- Publisher confirms, `mandatory` returns, acks, nacks and rejects, `basic.qos` prefetch, transactions, and consumer cancel notifications.
-- Message TTL, queue expiry, length limits with `drop-head`, `reject-publish` and `reject-publish-dlx` overflow, and [dead-letter exchanges](docs/DEAD_LETTERING.md) with `x-death` headers, at-least-once or at-most-once.
-- MQTT 3.1.1 and 5.0 over TCP, TLS and WebSockets: QoS 0, 1 and 2, shared subscriptions, retained messages, Last Will, and session takeover. See the [MQTT support matrix](docs/MQTT.md#support-matrix).
-- HTTP publish and Server-Sent Events subscriptions, and optional bridging between AMQP and MQTT topics.
-
-**Durability**
-
-- `process`: a confirm survives a broker process crash. No disk sync before the confirm. Single-node only.
-- `barrier` (default): a confirm survives a process crash and an OS crash.
-- `flush`: as `barrier`, and on macOS it uses `F_FULLFSYNC` so a confirm also survives power loss. On Linux it is the same as `barrier`.
-
-**Clustering**
-
-- Raft replication with up to three voting replicas per shard. A shard keeps committing while one replica is down.
-- Clients connect to any node.
-- Rolling upgrades, with drain, remove and leader-balance operations.
-
-**Management and observability**
-
-- A management API and web UI on port 15672, off by default.
-- Prometheus metrics and a `/health` readiness probe on port 9419, off by default.
-- Memory and disk alarms that raise `connection.blocked`.
-
-**RabbitMQ compatibility**
-
-- A subset of the RabbitMQ 4.4 management HTTP API, including definitions import and export (with a dry-run mode).
-- Users carry RabbitMQ-style `password_hash` and `hashing_algorithm`, and `POST /api/auth/hash_password` produces the default salted SHA-256 form.
-- Configure, write and read permissions per user.
-- Users, permissions and MQTT topic ACLs can be provisioned at runtime over the HTTP API. Changes are replicated to every cluster node and enforced on MQTT publish and subscribe.
-- Tested with pika, amqplib and amqp091-go. An opt-in [interop suite](src/amqp-go/docs/rabbitmq-tests.md) runs the same checks against a real RabbitMQ.
+See the [clustering guide](docs/CLUSTERING.md) for setup, failure behaviour and the configuration reference.
 
 ## Quick start
 
-Download an archive for your OS and architecture from the [releases page](https://github.com/maxpert/strangeq/releases) (see the [quick start](QUICKSTART.md#pre-built-binary)), or build from source. Release archives from v0.16.0 on include the Raft journal, clustering and MQTT. To build, you need the Go version declared in [go.mod](src/amqp-go/go.mod).
+### Run it
+
+Download an archive for your OS and architecture from the [releases page](https://github.com/maxpert/strangeq/releases) and verify it ([steps](QUICKSTART.md#pre-built-binary)), or build from source with the Go version in [go.mod](src/amqp-go/go.mod):
 
 ```sh
 git clone https://github.com/maxpert/strangeq.git
 cd strangeq/src/amqp-go
 go build -o amqp-server ./cmd/amqp-server
-```
-
-### Single node
-
-```sh
 ./amqp-server
 ```
 
-The broker listens on `127.0.0.1:5672` and stores data in `./data/cluster`. Authentication is off by default and everything binds to loopback. Point any AMQP 0-9-1 client at `amqp://127.0.0.1:5672/`. See the [client examples](CLIENT_EXAMPLES.md) for Python, Node.js and Go, and [authentication](docs/AUTHORIZATION.md) and [TLS](docs/TLS.md) before exposing it.
+The broker listens on `127.0.0.1:5672` and keeps its data in `./data`. Authentication is off and every listener binds to loopback, so set up [authentication](docs/AUTHORIZATION.md) and [TLS](docs/TLS.md) before exposing it.
 
-### Three-node cluster
+Or build the container image. It listens on all interfaces with authentication off, so publish the port on loopback only:
 
-Create a shared peer token, then write one config per node.
+```sh
+docker build -t strangeq src/amqp-go
+docker run --rm -p 127.0.0.1:5672:5672 -v strangeq-data:/var/lib/amqp strangeq
+```
+
+### Connect
+
+Any AMQP 0-9-1 client works. With Python and pika:
+
+```python
+import pika
+
+conn = pika.BlockingConnection(pika.ConnectionParameters("localhost"))
+ch = conn.channel()
+ch.confirm_delivery()
+ch.queue_declare(queue="hello", durable=True)
+ch.basic_publish(exchange="", routing_key="hello", body=b"Hello, StrangeQ")
+print(ch.basic_get(queue="hello", auto_ack=True)[2])
+conn.close()
+```
+
+[Client examples](CLIENT_EXAMPLES.md) cover Node.js and Go, and the [quick start guide](QUICKSTART.md) covers MQTT, WebSockets, HTTP publish and Server-Sent Events.
+
+### Run a 3-node cluster
+
+Create a shared peer token, then one config per node. For nodes 2 and 3, change `node_id`, the AMQP port (5673, 5674), `peer_address` (7662, 7663) and `storage.path`.
 
 ```sh
 umask 077
 openssl rand -base64 32 | tr -- '+/' '-_' | tr -d '=\n' > peer.token
 ```
 
-`node-1.yaml` (use `node_id` 2 and 3, ports 5673 and 5674, peer ports 7662 and 7663, and their own `path` for the others):
-
 ```yaml
+# node-1.yaml
 network:
   address: "127.0.0.1:5672"
 storage:
@@ -126,7 +114,7 @@ cluster:
   peer_address: "127.0.0.1:7661"
   seeds: ["1@127.0.0.1:7661", "2@127.0.0.1:7662", "3@127.0.0.1:7663"]
   token_file: "./peer.token"
-  allow_loopback_plaintext: true
+  allow_loopback_plaintext: true   # local testing only; use peer TLS across hosts
 ```
 
 ```sh
@@ -134,51 +122,53 @@ for i in 1 2 3; do ./amqp-server --config node-$i.yaml --initialize-cluster; don
 for i in 1 2 3; do ./amqp-server --config node-$i.yaml & done
 ```
 
-`allow_loopback_plaintext` is for local tests only. Across hosts, configure peer TLS. To start from one node and add peers later, or to run the ready-made three-node demo, see the [clustering guide](docs/CLUSTERING.md) and [`examples/cluster-demo`](src/amqp-go/examples/cluster-demo/README.md).
+Or run the ready-made [three-node demo](src/amqp-go/examples/cluster-demo/README.md), which you can stop and start from a browser.
 
-## How clustering works
+## Features
 
-StrangeQ uses one storage engine for every deployment: a segmented, Raft-replicated journal. A node started without `cluster.id` is a single-node cluster, so there is no separate standalone code path.
+**AMQP 0-9-1**
+- Direct, fanout, topic and headers exchanges, exchange-to-exchange bindings and alternate exchanges.
+- Publisher confirms, `mandatory` returns, acks, nacks and rejects, `basic.qos` prefetch, transactions and consumer cancel notifications.
+- Message TTL, queue expiry, and length limits with `drop-head`, `reject-publish` and `reject-publish-dlx` overflow.
+- [Dead-letter exchanges](docs/DEAD_LETTERING.md) with RabbitMQ's `x-death` headers, at-most-once or at-least-once.
 
-- **Shards.** Queues are spread over a fixed number of shards (32 by default, 1 to 1024, fixed for the life of the cluster). Each shard is its own Raft group, built on etcd's Raft library, with up to three voting replicas. A node routes each queue operation to the shard that owns the queue.
-- **Shared journal.** Each node keeps one journal that all of its shard groups write to, capped by `cluster.journal_quota_bytes` (8 GiB by default). Space is reclaimed as messages are acknowledged.
-- **Confirms.** With `barrier` durability a publisher confirm means the message reached a majority of the shard's replicas, each of which has synced it to disk. A publish is stored at most once per queue while its channel stays open, across leader changes and lost replies. After a leader failure the broker asks the shard which messages it stored, confirms those and resends the rest.
-- **Process and barrier.** `process` skips the disk sync and is available only to a single node that has never had peers. Turning on peers moves the node to full durability for good.
-- **Failure and recovery.** If a shard's leader fails, a new one is elected and confirms and deliveries pause until it is. If a broker fails, clients reconnect to another node. Unacknowledged deliveries are redelivered, so consumers should be idempotent. Consumers with auto-ack are at-most-once.
-- **Membership.** Peers authenticate with a shared token, and traffic between hosts requires TLS. New nodes join as learners, catch up, then vote. Retired node IDs are permanently tombstoned.
+**MQTT and HTTP** ([support matrix](docs/MQTT.md))
+- MQTT 3.1.1 and 5.0 over TCP, TLS and WebSockets, QoS 0, 1 and 2.
+- Persistent sessions with offline delivery, retained messages with wildcard replay, Last Will with delay, shared subscriptions.
+- HTTP publish, retained-message queries and Server-Sent Events subscriptions; optional AMQP-to-MQTT bridging.
 
-The [clustering guide](docs/CLUSTERING.md) covers setup, quorum and readiness, and the full configuration reference.
+**Durability** ([details](docs/CLUSTERING.md#durability))
+- `barrier` (default): a confirm survives a process crash and an OS crash.
+- `flush`: also survives power loss on macOS (`F_FULLFSYNC`); the same as `barrier` on Linux.
+- `process`: no disk sync before the confirm, for single nodes; survives a broker crash while the OS stays up, like a RabbitMQ classic queue.
 
-## Configuration and documentation
+**Operations**
+- [Management API and web UI](docs/MANAGEMENT.md) following the RabbitMQ 4.4 management API, including definitions import and export.
+- [Prometheus metrics and a `/health` probe](docs/METRICS.md), per-stage latency tracing, and a Grafana dashboard.
+- Memory and disk alarms that send `connection.blocked`, as RabbitMQ does.
+- [Users, permissions and MQTT topic ACLs](docs/AUTHORIZATION.md) with RabbitMQ-format password hashes, provisioned at runtime.
+- [TLS](docs/TLS.md) for clients, mutual TLS, and TLS between cluster peers.
 
-`./amqp-server --generate-config config.yaml` writes a file with every default, and `./amqp-server --config config.yaml` starts with it. Files layer over defaults, `AMQP_*` environment variables override files, and flags override both. `./amqp-server -h` lists the flags, and the commented [sample config](src/amqp-go/config.sample.yaml) explains each setting.
+## Compatibility and status
 
-- [Quick start](QUICKSTART.md)
-- [Clustering and the Raft journal](docs/CLUSTERING.md)
-- [Management API and web UI](docs/MANAGEMENT.md)
-- [Metrics and health](docs/METRICS.md)
-- [Authentication and authorization](docs/AUTHORIZATION.md)
-- [TLS](docs/TLS.md)
-- [MQTT](docs/MQTT.md)
-- [Dead-letter exchanges](docs/DEAD_LETTERING.md)
-- [Benchmarks](docs/BENCHMARKS.md)
-- [Changelog](CHANGELOG.md) and [security policy](SECURITY.md)
+StrangeQ is under active development. It is tested against pika, amqplib, amqp091-go and RabbitMQ's PerfTest and omq, and an AMQP conformance suite runs against both StrangeQ and a real RabbitMQ. Where StrangeQ differs, RabbitMQ's documented behaviour is treated as the spec.
 
-## Status and compatibility
+Not supported yet: virtual hosts other than `/`, streams, priority queues, single active consumer, policies, federation and shovel. [RabbitMQ compatibility](docs/RABBITMQ_COMPATIBILITY.md) lists every known difference.
 
-StrangeQ is under active development. Known differences from RabbitMQ:
+## Documentation
 
-- Only the default virtual host `/` is accepted.
-- `x-max-priority`, `x-priority`, `x-single-active-consumer` and `x-queue-mode` are accepted and ignored. `x-queue-type: stream` is refused. There are no policies, streams, federation or shovel.
-- Prefetch by size is not supported, and a consumer holds at most 2000 unacknowledged deliveries.
-- A publish routed to several queues commits per queue, so a failure can leave a partial fanout. A confirm-mode publisher receives `basic.nack`, as with RabbitMQ.
-- Queues are placed on a fixed set of Raft shards (32 by default) chosen when the cluster is created, rather than one Raft group per quorum queue as in RabbitMQ. The shard count cannot be changed later.
-- At-least-once dead letters with no route keep their journal space, and can fill the quota if nothing is bound to the dead-letter exchange.
+- [Quick start](QUICKSTART.md): install, configure, MQTT and HTTP, production deployment.
+- [Clustering](docs/CLUSTERING.md): set up a cluster, durability modes, failure behaviour, rolling upgrades.
+- [Benchmarks](docs/BENCHMARKS.md): full results against RabbitMQ 4.4, method and how to rerun them.
+- [RabbitMQ compatibility](docs/RABBITMQ_COMPATIBILITY.md): what matches, what differs, what is missing.
+- [All documentation](docs/README.md): management, metrics, authorization, TLS, MQTT, dead lettering.
+
+`./amqp-server --generate-config config.yaml` writes every setting with its default, and the commented [sample config](src/amqp-go/config.sample.yaml) explains each one.
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Report bugs through [GitHub Issues](https://github.com/maxpert/strangeq/issues) and vulnerabilities through the [security policy](SECURITY.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md). Report bugs on [GitHub Issues](https://github.com/maxpert/strangeq/issues) and vulnerabilities through the [security policy](SECURITY.md).
 
 ## License
 
-[MIT](LICENSE).
+[MIT](LICENSE)

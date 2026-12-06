@@ -11,6 +11,42 @@ keeps committing while one of its 3 replicas is down. Clients connect to any bro
 the cluster, and that broker routes each queue operation to the shard that owns the
 queue.
 
+## Compared with a RabbitMQ cluster
+
+A StrangeQ cluster covers what a RabbitMQ cluster with quorum queues is used for:
+
+- **Replicated queues.** Every queue on a cluster is replicated, whatever type it is
+  declared with. Its shard has up to 3 voting replicas, like a 3-member quorum queue.
+- **Majority confirms.** With the default `barrier` durability, a publisher confirm
+  means a majority of the shard's replicas have synced the message, as with a quorum
+  queue. See [Durability](#durability).
+- **Failover.** If a shard leader fails, a new one is elected. Confirms and deliveries
+  pause and resume, and the client's connection stays open if its broker survives. See
+  [Leader loss and publisher confirms](#leader-loss-and-publisher-confirms).
+- **Any node serves any queue.** Clients connect to any broker, which routes each
+  operation to the owning shard.
+- **Replicated metadata.** Users, permissions, MQTT topic ACLs, MQTT sessions and
+  retained messages are replicated in their own Raft groups.
+- **Membership and upgrades.** Nodes join while the cluster runs, and the management
+  API drains, removes and rebalances them. See
+  [Upgrades and cluster administration](#upgrades-and-cluster-administration).
+
+The main structural difference is placement. RabbitMQ runs one Raft group per quorum
+queue and places leaders with `queue_leader_locator`. StrangeQ places queues on a fixed
+set of shards by a hash of the queue name, and shard leaders by hashing; `balance_leaders`
+evens leadership out. Many queues spread over every node's leaders. One queue lives on
+one shard, so its rate is bound by that shard's leader, as a quorum queue's is by its
+leader. [RabbitMQ compatibility](RABBITMQ_COMPATIBILITY.md#rabbitmq-concepts-in-strangeq)
+maps RabbitMQ's cluster commands onto StrangeQ operations.
+
+On one machine, with three nodes as separate processes over loopback, a StrangeQ
+cluster moved 1.26x to 1.88x as many confirmed AMQP messages per second as a 3-node
+RabbitMQ 4.4.1 cluster with quorum queues, confirmed sooner at the same load, and used
+2.17x to 13.6x less memory per node. Those runs use a single queue, so they measure one
+shard leader rather than spreading across nodes. See
+[Benchmarks](BENCHMARKS.md#rabbitmq-44-head-to-head-december-2026) for the numbers,
+the method and their limits.
+
 ## Availability
 
 The unified Raft journal and clustering ship in release archives from v0.16.0 on.
