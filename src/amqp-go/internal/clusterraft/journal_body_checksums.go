@@ -104,13 +104,11 @@ func (s *assignmentBodyChecksumSource) AssignmentJournalEntry() (uint64, uint64,
 	return s.index, s.term, s.size
 }
 
-func (g *Group) appendBodyChecksumSource(source io.ReaderAt, entry *pb.Entry) (io.ReaderAt, func()) {
+func (g *Group) appendBodyChecksumSource(source io.ReaderAt, entry *pb.Entry) (checked io.ReaderAt, release func()) {
 	if !g.cfg.ProcessDurability || g.store.bodyCRCRanges == nil || !g.store.node.writer.durability.processAllowed() {
 		return source, func() {}
 	}
-	status := g.node.BasicStatus()
-	conf := g.conf
-	if status.RaftState != raft.StateLeader || status.Lead != g.cfg.ID || len(conf.GetVoters()) != 1 || conf.GetVoters()[0] != g.cfg.ID || len(conf.GetVotersOutgoing()) != 0 || len(conf.GetLearners()) != 0 || len(conf.GetLearnersNext()) != 0 || conf.GetAutoLeave() {
+	if !g.leadsAsSoleVoter() {
 		return source, func() {}
 	}
 	base, index := g.store.state.snapshot.metadata.GetIndex(), entry.GetIndex()
@@ -131,4 +129,18 @@ func (g *Group) appendBodyChecksumSource(source io.ReaderAt, entry *pb.Entry) (i
 		return &assignmentBodyChecksumSource{journalBodyChecksumSource: proof, index: index, term: term, size: size}, proof.clear
 	}
 	return proof, proof.clear
+}
+
+// leadsAsSoleVoter reports whether this replica is the leader and the only
+// member of its configuration: the sole voter, with no learners and no joint
+// configuration pending.
+func (g *Group) leadsAsSoleVoter() bool {
+	status := g.node.BasicStatus()
+	if status.RaftState != raft.StateLeader || status.Lead != g.cfg.ID {
+		return false
+	}
+	conf := g.conf
+	return len(conf.GetVoters()) == 1 && conf.GetVoters()[0] == g.cfg.ID &&
+		len(conf.GetVotersOutgoing()) == 0 && len(conf.GetLearners()) == 0 &&
+		len(conf.GetLearnersNext()) == 0 && !conf.GetAutoLeave()
 }
