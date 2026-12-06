@@ -8,7 +8,7 @@
 [Quick start](#quick-start) · [Benchmarks](docs/BENCHMARKS.md) · [Clustering](docs/CLUSTERING.md) · [RabbitMQ compatibility](docs/RABBITMQ_COMPATIBILITY.md) · [Documentation](docs/README.md) · [Changelog](CHANGELOG.md)
 
 - **Your clients don't change.** AMQP 0-9-1, MQTT 3.1.1 and 5.0, and HTTP in one broker, with RabbitMQ's semantics, management API and user format.
-- **More from the same machine.** Against RabbitMQ 4.4.1 with 64 KiB messages: 1.66x the throughput on one node and 1.26x to 1.75x on a 3-node cluster, sooner median confirms at the same load, and less memory per node in every workload.
+- **More from the same machine.** Against RabbitMQ 4.4.1 with 64 KiB messages: 1.66x the throughput on one node and 1.26x to 1.75x on a 3-node cluster, sooner median confirms at the same load, and less memory per node in every AMQP workload (1.22x less for MQTT at 1,000 msg/s).
 - **One node or a replicated cluster.** The same binary and storage engine, with Raft-replicated queues like quorum queues.
 
 ## Why StrangeQ
@@ -87,12 +87,12 @@ Each queue hashes to one shard, and each shard is a Raft group with 3 replicas. 
 flowchart LR
   Q1["queue: orders"] -->|hash| S3["shard 3"]
   Q2["queue: emails"] -->|hash| S17["shard 17"]
-  S3 --> N1a["node 1 · leader"]
-  S3 --> N2a["node 2"]
-  S3 --> N4a["node 4"]
-  S17 --> N3b["node 3 · leader"]
-  S17 --> N4b["node 4"]
-  S17 --> N1b["node 1"]
+  S3 -->|leader| N1["node 1"]
+  S3 --> N2["node 2"]
+  S3 --> N4["node 4"]
+  S17 -->|leader| N3["node 3"]
+  S17 --> N4
+  S17 --> N1
 ```
 
 - **Adding a node.** Shards whose top three now include the new node add it as a learner, promote it once it has caught up, then drop the replica that fell out of the top three. Leadership moves to the preferred leader. With rendezvous hashing only those shards move, about 3/N of them in an N-node cluster.

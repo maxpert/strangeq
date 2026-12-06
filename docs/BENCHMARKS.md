@@ -80,8 +80,9 @@ most 0.48 (run B's single-node 1 KiB maximum-rate row), and 0.05 or less in run 
 first attempt at run A was voided and discarded: during its six rows a browser used 1.07
 to 1.71 cores, and other processes 1.59 to 2.31 cores in total. Eleven of the fourteen
 RabbitMQ runs behind these tables, counting the two MQTT maximum-rate runs, saw 0.51 to
-1.31 cores of other load. They are kept and scored as they are, RabbitMQ's best against
-StrangeQ's. If anything, that extra load slowed RabbitMQ.
+1.31 cores of other load. (The 0.51 is one 3-node 1 KiB run after removing a cfprefsd
+sampling artifact that read as 23,767 cores.) They are kept and scored as they are,
+RabbitMQ's best against StrangeQ's. That extra load may have slowed RabbitMQ.
 
 ### Method
 

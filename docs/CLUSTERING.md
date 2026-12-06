@@ -64,12 +64,12 @@ to, capped by `cluster.journal_quota_bytes`.
 flowchart LR
   Q1["queue: orders"] -->|hash| S3["shard 3"]
   Q2["queue: emails"] -->|hash| S17["shard 17"]
-  S3 --> N1a["node 1 · leader"]
-  S3 --> N2a["node 2"]
-  S3 --> N4a["node 4"]
-  S17 --> N3b["node 3 · leader"]
-  S17 --> N4b["node 4"]
-  S17 --> N1b["node 1"]
+  S3 -->|leader| N1["node 1"]
+  S3 --> N2["node 2"]
+  S3 --> N4["node 4"]
+  S17 -->|leader| N3["node 3"]
+  S17 --> N4
+  S17 --> N1
 ```
 
 - **Adding a node.** When a node enrolls, each shard whose top three now include it
