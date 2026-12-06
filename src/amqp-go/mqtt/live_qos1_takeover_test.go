@@ -33,6 +33,10 @@ type peerTakeoverRequeueGate struct {
 	// arms on its own goroutine, after a refill may already have replayed.
 	waited     chan struct{}
 	waitedOnce sync.Once
+	// checked, when set, is closed on the first QueueDepth call, so a test can
+	// hold the old reservation until the replacement has compared it.
+	checked     chan struct{}
+	checkedOnce sync.Once
 }
 
 func (s *peerTakeoverRequeueGate) Requeue(ctx context.Context, queue string, deliveryID uint64) error {
@@ -92,6 +96,9 @@ func (s *peerTakeoverRequeueGate) QueueDepth(
 	queue string,
 ) (ready, unacknowledged uint64, err error) {
 	s.unackChecks.Add(1)
+	if s.checked != nil {
+		s.checkedOnce.Do(func() { close(s.checked) })
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ready = uint64(len(s.queues[queue]))
@@ -284,6 +291,7 @@ func TestLiveQoS1RecoveryDisconnectStillWatchesOldQueueReservations(t *testing.T
 		secondEntered:       make(chan struct{}),
 		secondRelease:       make(chan struct{}),
 		waited:              make(chan struct{}),
+		checked:             make(chan struct{}),
 	}
 	releaseFirst := sync.OnceFunc(func() { close(gate.release) })
 	releaseSecond := sync.OnceFunc(func() { close(offline.secondRelease) })
@@ -326,6 +334,14 @@ func TestLiveQoS1RecoveryDisconnectStillWatchesOldQueueReservations(t *testing.T
 	case <-gate.entered:
 	case <-time.After(time.Second):
 		t.Fatal("recovered old owner did not begin releasing its queue reservation")
+	}
+	// Keep the old reservation held until the replacement has compared the
+	// queue's unacked count with its own: released first, the count is zero
+	// and a one-shot refill, not a watch, is the correct answer.
+	select {
+	case <-offline.checked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("replacement did not compare the old queue reservations")
 	}
 	releaseFirst()
 
