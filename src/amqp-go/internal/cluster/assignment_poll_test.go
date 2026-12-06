@@ -628,7 +628,13 @@ func TestPollAssignmentPageNewLeaderServesTheOldCursor(t *testing.T) {
 				require.Equal(t, request.After+1, got.items[0].Attempt, "node %d round %d", i+1, round)
 			}
 		}
+		// A slow runner can start an election of its own here; a poll that
+		// finds no leader is retried, as a gateway would, until the context ends.
 		page := awaitPoll(t, startPoll(ctx, c.nodes[(old+2)%3], request))
+		for errors.Is(page.err, ErrUnavailable) && ctx.Err() == nil {
+			time.Sleep(20 * time.Millisecond)
+			page = awaitPoll(t, startPoll(ctx, c.nodes[(old+2)%3], request))
+		}
 		require.NoError(t, page.err)
 		require.Len(t, page.items, 1)
 		require.Equal(t, request.After+1, page.items[0].Attempt)

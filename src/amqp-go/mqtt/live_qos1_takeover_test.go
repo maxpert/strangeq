@@ -29,6 +29,10 @@ type peerTakeoverRequeueGate struct {
 	secondRelease chan struct{}
 	waitCalls     atomic.Int32
 	unackChecks   atomic.Int32
+	// waited, when set, is closed on the first WaitReady call: the watcher
+	// arms on its own goroutine, after a refill may already have replayed.
+	waited     chan struct{}
+	waitedOnce sync.Once
 }
 
 func (s *peerTakeoverRequeueGate) Requeue(ctx context.Context, queue string, deliveryID uint64) error {
@@ -64,6 +68,9 @@ func (s *peerTakeoverRequeueGate) Requeue(ctx context.Context, queue string, del
 
 func (s *peerTakeoverRequeueGate) WaitReady(ctx context.Context, queue string) error {
 	s.waitCalls.Add(1)
+	if s.waited != nil {
+		s.waitedOnce.Do(func() { close(s.waited) })
+	}
 	s.mu.Lock()
 	ready := len(s.queues[queue]) != 0
 	s.mu.Unlock()
@@ -276,6 +283,7 @@ func TestLiveQoS1RecoveryDisconnectStillWatchesOldQueueReservations(t *testing.T
 		ready:               make(chan struct{}, 1),
 		secondEntered:       make(chan struct{}),
 		secondRelease:       make(chan struct{}),
+		waited:              make(chan struct{}),
 	}
 	releaseFirst := sync.OnceFunc(func() { close(gate.release) })
 	releaseSecond := sync.OnceFunc(func() { close(offline.secondRelease) })
@@ -324,7 +332,11 @@ func TestLiveQoS1RecoveryDisconnectStillWatchesOldQueueReservations(t *testing.T
 	replayed, ok := replacement.recv(t).(*PublishPacket)
 	require.True(t, ok)
 	require.Equal(t, "recovered-owner", string(replayed.Payload))
-	require.Positive(t, offline.waitCalls.Load(), "disconnected recovery metadata must still arm the queue watcher")
+	select {
+	case <-offline.waited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("disconnected recovery metadata must still arm the queue watcher")
+	}
 	replacement.send(t, &PubAckPacket{PacketID: replayed.PacketID})
 }
 
