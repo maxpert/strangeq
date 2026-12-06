@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/maxpert/amqp-go/internal/clusterproposal"
 	"github.com/stretchr/testify/require"
@@ -28,7 +29,16 @@ func (s *hotPayloadSource) SpanHolds() clusterproposal.SpanHolds { return nopSpa
 
 // newHotPayloadCache is one shard's cache on a node with the production budget.
 func newHotPayloadCache() *HotPayloadCache {
-	return NewShardedHotPayloadCache(NodeHotPayloadBytes).ForShard(1)
+	return testHotPayloadCaches(NodeHotPayloadBytes).ForShard(1)
+}
+
+// testHotPayloadCaches is a node's hot payload caches on a clock that stands
+// still, so no idle epoch starts however long a test takes. A test that ages
+// entries replaces now with a clock it moves.
+func testHotPayloadCaches(budget int) *HotPayloadCacheSet {
+	caches := NewShardedHotPayloadCache(budget)
+	caches.PinClock(time.Unix(1, 0))
+	return caches
 }
 
 func TestHotPayloadOwnsInputAndPreservesCheckedJournalSource(t *testing.T) {
@@ -166,7 +176,7 @@ func TestHotPayloadAssignmentPageUsesHandoffAndChecksColdFallback(t *testing.T) 
 // journal-backed. A body evicted for a shard below its floor is read back from
 // its original checked journal range.
 func TestShardedHotPayloadCacheHasOneDeterministicNodeBudget(t *testing.T) {
-	caches := NewShardedHotPayloadCache(NodeHotPayloadBytes)
+	caches := testHotPayloadCaches(NodeHotPayloadBytes)
 	require.Same(t, caches.ForShard(1), caches.ForShard(1), "a rebuilt machine keeps its shard's cache")
 	require.NotSame(t, caches.ForShard(1), caches.ForShard(9), "shards never share a cache")
 	const floor = NodeHotPayloadBytes / 8
@@ -273,7 +283,7 @@ func TestOwnedHotPayloadEvictionDropsBackingAndUsesOriginalColdRange(t *testing.
 	body := bytes.Repeat([]byte{0xde}, 64<<10)
 	// The node holds seven copied bodies and the owned command exactly, so the
 	// owned command is the newest entry of a full shard above its floor.
-	caches := NewShardedHotPayloadCache(7*len(body) + 16 + len(body))
+	caches := testHotPayloadCaches(7*len(body) + 16 + len(body))
 	cache := caches.ForShard(1)
 	for i := range 7 {
 		_, _ = admitHot(t, cache, MessageID(i+10))

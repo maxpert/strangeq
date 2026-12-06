@@ -12,10 +12,12 @@ import (
 
 // useHotPayloads gives every node the production shard machine: a queue
 // machine over the node's own sharded hot payload cache of budget bytes, as
-// the server wires it.
+// the server wires it. Its clock is pinned, so a body these tests see refused
+// is never evicted as idle, however long a test takes.
 func (c *queueCluster) useHotPayloads(budget int) {
 	for i := range c.cfgs {
 		cache := clusterqueue.NewShardedHotPayloadCache(budget)
+		cache.PinClock(time.Unix(1, 0))
 		c.cfgs[i].HotPayloads = cache
 		c.cfgs[i].NewMachine = func(shard uint64) clusterraft.Machine {
 			m := clusterqueue.NewHotPayloadMachine(cache.ForShard(shard))
@@ -211,11 +213,9 @@ func TestBarrierClusterUncommittedPublishIsNeverApplied(t *testing.T) {
 	lost := queueBodies(100, 1, 64<<10)[0]
 	command, err := clusterqueue.EncodePublishCommand(s.queue, 0, clusterqueue.PublishRecord{Body: lost})
 	require.NoError(t, err)
-	proposed, cancel := context.WithCancel(t.Context())
-	defer cancel()
 	answered := make(chan error, 1)
 	go func() {
-		_, err := leader.Submit(proposed, s.queue, command)
+		_, err := leader.Submit(t.Context(), s.queue, command)
 		answered <- err
 	}()
 	g := leader.group(1)
@@ -238,8 +238,16 @@ func TestBarrierClusterUncommittedPublishIsNeverApplied(t *testing.T) {
 	}, 30*time.Second, 20*time.Millisecond, "the followers never elected a new leader")
 	heal()
 	c.waitCaughtUp(old, next)
-	cancel()
-	require.Error(t, <-answered, "the replaced publish must not report success")
+	// Read the answer before giving up on it: the old leader stepped down when
+	// it caught up, so it has already failed its pending publish as uncertain
+	// (or the submit's own deadline passed first, which is uncertain too). A
+	// cancelled submit errors whatever happened to the publish.
+	select {
+	case err := <-answered:
+		require.ErrorIs(t, err, ErrUncertain, "the replaced publish must not report success")
+	case <-time.After(10 * time.Second):
+		t.Fatal("the replaced publish was never answered after its leader stepped down")
+	}
 	for i := range c.nodes {
 		require.Equal(t, before, published(i), "node %d applied the replaced publish", i)
 	}

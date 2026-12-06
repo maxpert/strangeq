@@ -244,8 +244,14 @@ within 5% and 8% of RabbitMQ's in the other two. At maximum rate, AMQP throughpu
 - Message bodies held in memory share one 64 MiB budget per node instead of eight
   fixed 4 MiB buckets. When the budget is full the newest body is refused instead of
   the oldest evicted, so the head of each queue, the next to be delivered, stays in
-  memory. One busy queue can use the whole budget, and idle backlogs can't starve an
-  active queue.
+  memory. One busy queue can use the whole budget. A body that has sat in memory for at
+  least 2 seconds is the exception, whether undelivered (a paused consumer, a
+  dead-letter queue) or delivered and not yet acked: its shard evicts it, oldest first,
+  to make room for new bodies, so an idle backlog can't starve an active queue that
+  shares its shard. The shard notices about 2 seconds after it starts refusing, and
+  within 2 to 4 seconds of a body's arrival while it keeps refusing; when refusals are
+  sparse it can take longer. An active queue on any other shard is guaranteed one
+  eighth of the budget (8 MiB).
 - Raft traffic between nodes runs on long-lived authenticated streams to each peer
   instead of an HTTP request per batch, with several batches in flight per follower.
   Each node keeps the last 128 MiB of Raft entries in memory (was 16 MiB), enough to

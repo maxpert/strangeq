@@ -37,7 +37,7 @@ func TestHotPayloadConcurrentShardsKeepOneExactNodeCharge(t *testing.T) {
 		budget = 16 * hotBodyBytes // floor: 2 bodies
 		rounds = 300
 	)
-	caches := NewShardedHotPayloadCache(budget)
+	caches := testHotPayloadCaches(budget)
 	var evictions atomic.Int64
 	caches.hook = func(e hotPayloadEvent) {
 		if e == hotPayloadEvicting {
@@ -122,7 +122,7 @@ func TestHotPayloadConcurrentShardsKeepOneExactNodeCharge(t *testing.T) {
 // eviction from inside the copy.
 func TestHotPayloadEvictionWaitsForACopyInProgress(t *testing.T) {
 	const budget = 8 * hotBodyBytes // floor: 1 body
-	caches := NewShardedHotPayloadCache(budget)
+	caches := testHotPayloadCaches(budget)
 	victim, taker := caches.ForShard(1), caches.ForShard(2)
 	var held []messageState
 	for i := range budget / hotBodyBytes {

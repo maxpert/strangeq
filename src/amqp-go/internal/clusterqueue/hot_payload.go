@@ -3,6 +3,7 @@ package clusterqueue
 import (
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // NodeHotPayloadBytes is a node's hot payload budget, shared by all of its
@@ -17,10 +18,14 @@ const NodeHotPayloadBytes = 64 << 20
 //
 // When the node is full, a shard at or above its floor (budget/8) refuses its
 // newest entry: for a FIFO queue the oldest is the next delivery, so evicting
-// it would make every delivery cold. A shard below its floor takes room from
-// the newest unloaned entry of the largest shard above its floor, so idle
-// backlogs cannot starve an active queue. This bounds live cache ownership,
-// not total process RSS or Raft's own owners.
+// it would make every delivery cold. The exception is an idle oldest entry,
+// one that has sat undelivered for at least hotIdleAfter: that is a backlog no
+// consumer is taking (a paused consumer, a dead-letter queue), so the shard
+// evicts it for the new entry, and an idle backlog cannot starve an active
+// queue on its own shard. A shard below its floor takes room from the newest
+// unloaned entry of the largest shard above its floor, so backlogs on other
+// shards cannot keep it from its floor. This bounds live cache ownership, not
+// total process RSS or Raft's own owners.
 type HotPayloadCacheSet struct {
 	budget, floor int
 	used          atomic.Int64 // reserved in reserve, released only in freeLocked
@@ -32,6 +37,9 @@ type HotPayloadCacheSet struct {
 	// hotPayloadCopying it runs under the copying shard's mutex, so it must
 	// not take a cache lock (a shard's mutex or mu) there.
 	hook func(hotPayloadEvent)
+	// now is time.Now unless a test pins it. Only every hotClockEvery-th
+	// refusing reserve of a shard reads it.
+	now func() time.Time
 }
 
 type hotPayloadEvent uint8
@@ -47,8 +55,15 @@ const (
 // NewShardedHotPayloadCache is a node's hot payload caches, sharing budget
 // bytes. A broker passes NodeHotPayloadBytes.
 func NewShardedHotPayloadCache(budget int) *HotPayloadCacheSet {
-	return &HotPayloadCacheSet{budget: budget, floor: budget / 8,
+	return &HotPayloadCacheSet{budget: budget, floor: budget / 8, now: time.Now,
 		pageSlots: make(chan struct{}, maxHotAssignmentPages), shards: make(map[uint64]*HotPayloadCache)}
+}
+
+// PinClock makes the set's clock read at from now on, so no shard starts an
+// idle epoch after its first and nothing becomes idle. It is for tests whose
+// refusals must not depend on how long they run; call it before any admit.
+func (s *HotPayloadCacheSet) PinClock(at time.Time) {
+	s.now = func() time.Time { return at }
 }
 
 // ForShard returns shard id's cache: the same cache on every call, so a
@@ -77,6 +92,7 @@ type hotPayloadEntry struct {
 	charge     int
 	bodies     int
 	loans      int
+	epoch      uint32 // its shard's idle epoch when it was linked
 	linked     bool
 	prev, next *hotPayloadEntry
 }
@@ -113,6 +129,14 @@ type HotPayloadCache struct {
 	mu          sync.Mutex
 	bytes       int // this shard's share of node.used
 	first, last *hotPayloadEntry
+	// epoch counts idle periods: a refusing reserve starts the next one once
+	// hotIdleAfter has passed since epochStart, so every entry linked two or
+	// more epochs ago has sat undelivered for at least hotIdleAfter. The
+	// per-message path only copies epoch into the entry it links. refusals
+	// counts refusing reserves, which read the clock once per hotClockEvery.
+	epoch      uint32
+	refusals   uint32
+	epochStart time.Time
 }
 
 // admit caches borrowed, the body's bytes at offset at of its command.
@@ -193,16 +217,87 @@ func (c *HotPayloadCache) reserve(charge int) bool {
 			}
 			continue
 		}
-		// The node is full. At or above its floor a shard refuses its own
-		// newest entry; below it, it takes room from the largest shard.
+		// The node is full. At or above its floor a shard evicts its own idle
+		// oldest entries, or else refuses its own newest entry; below it, it
+		// takes room from the largest shard.
 		c.mu.Lock()
 		below := c.bytes+charge <= s.floor
+		freed := false
+		if !below && rounds > 0 {
+			if c.refusals%hotClockEvery == 0 {
+				c.tickLocked()
+			}
+			c.refusals++
+			// The list is in link order: if the oldest entry is not idle, none is.
+			if c.first != nil && c.first.epoch+2 <= c.epoch {
+				freed = c.evictIdleLocked(int(used) + charge - s.budget)
+			}
+		}
 		c.mu.Unlock()
+		if freed {
+			rounds--
+			continue
+		}
 		if !below || rounds == 0 || !s.evictNewestOfLargest(c) {
 			return false
 		}
 		rounds--
 	}
+}
+
+// hotIdleAfter is how long a cached body sits undelivered before its shard,
+// when full, evicts it for a new body. A queue that delivers from the head of
+// a full 64 MiB cache within it is taking at least 32 MiB/s; a slower queue
+// may lose its cached head, and its deliveries then read from the journal at a
+// rate the disk sustains. A delivered body awaiting its ack ages the same way:
+// only a requeue would read it again.
+const hotIdleAfter = 2 * time.Second
+
+// hotClockEvery is how many refusing reserves a shard makes per clock read. A
+// clock read costs several times the rest of a refusal; once per 128 it adds
+// a fraction of a nanosecond to each. The price is that an idle epoch starts
+// up to 128 refusals late, which matters only to a shard refusing rarely.
+const hotClockEvery = 128
+
+// tickLocked reads the clock and starts the next idle epoch if hotIdleAfter
+// has passed since this one began. A refusing reserve calls it once per
+// hotClockEvery refusals, starting with the first. An epoch starts only when a
+// clock read shows hotIdleAfter has passed, so reading less often only makes
+// epochs longer: an entry linked two or more epochs ago has still sat in
+// memory for at least hotIdleAfter. Only a refusing reserve calls it, so a
+// shard's epochs advance only while the node is full and the shard refuses.
+func (c *HotPayloadCache) tickLocked() {
+	if now := c.node.now(); now.Sub(c.epochStart) >= hotIdleAfter {
+		c.epoch++
+		c.epochStart = now
+	}
+}
+
+// evictIdleLocked unlinks c's oldest unloaned idle entries until it has freed
+// need bytes, and reports whether it did. When its idle entries hold less than
+// need it evicts nothing: they would be dropped and the body refused anyway.
+// A loaned entry is skipped: unlinking it would free nothing until its loans
+// end. The list is in link order, so the first entry that is not idle ends
+// the idle prefix.
+func (c *HotPayloadCache) evictIdleLocked(need int) bool {
+	idle := 0
+	for entry := c.first; entry != nil && idle < need && entry.epoch+2 <= c.epoch; entry = entry.next {
+		if entry.loans == 0 {
+			idle += entry.charge
+		}
+	}
+	if idle < need {
+		return false
+	}
+	for entry, freed := c.first, 0; freed < need; {
+		next := entry.next
+		if entry.loans == 0 {
+			freed += entry.charge
+			c.removeLocked(entry)
+		}
+		entry = next
+	}
+	return true
 }
 
 // evictNewestOfLargest unlinks the newest unloaned entry of the shard, other
@@ -261,7 +356,7 @@ func (c *HotPayloadCache) newestUnloanedLocked() *hotPayloadEntry {
 // taken from the node.
 func (c *HotPayloadCache) linkLocked(data []byte, charge int) *hotPayloadEntry {
 	c.bytes += charge
-	entry := &hotPayloadEntry{data: data, charge: charge, linked: true, prev: c.last}
+	entry := &hotPayloadEntry{data: data, charge: charge, epoch: c.epoch, linked: true, prev: c.last}
 	if c.last == nil {
 		c.first = entry
 	} else {
