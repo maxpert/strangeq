@@ -58,17 +58,7 @@ func (b *ClusterBroker) PublishMessageBatchResults(
 			gate(b.depth.newGate(queue, b.describe))
 		}
 	}
-	if trace != nil {
-		report := complete
-		complete = func(index int, err error) {
-			if index == traced {
-				trace.Mark(stagetrace.Replied)
-			}
-			report(index, err)
-		}
-	} else {
-		traced = -1
-	}
+	complete, traced = traceCompletion(complete, trace, traced)
 	if len(messages) == 1 {
 		wait := newCapacityWaiter(nil)
 		wait.trace = trace
@@ -79,9 +69,30 @@ func (b *ClusterBroker) PublishMessageBatchResults(
 		complete(0, err)
 		return
 	}
-
 	items := make([]clusterQueuePublishItem, len(messages))
 	errs := make([]error, len(messages))
+	b.encodeClusterQueuePublishItems(messages, items, errs)
+	b.publishDirectRuns(queue, items, errs, trace, traced, complete, gated)
+}
+
+// traceCompletion returns complete wrapped to stamp trace Replied as the
+// outcome of the message at index traced is reported. Without a trace it
+// returns complete as is and -1 as the traced index.
+func traceCompletion(complete func(int, error), trace *stagetrace.Trace, traced int) (wrapped func(int, error), tracedIndex int) {
+	if trace == nil {
+		return complete, -1
+	}
+	return func(index int, err error) {
+		if index == traced {
+			trace.Mark(stagetrace.Replied)
+		}
+		complete(index, err)
+	}, traced
+}
+
+// encodeClusterQueuePublishItems encodes each message's cluster header into
+// the publish item at the same index, or its error into errs.
+func (b *ClusterBroker) encodeClusterQueuePublishItems(messages []*protocol.Message, items []clusterQueuePublishItem, errs []error) {
 	now := time.Now()
 	for i, message := range messages {
 		header, err := encodeClusterMessageHeader(message)
@@ -96,28 +107,27 @@ func (b *ClusterBroker) PublishMessageBatchResults(
 			wire:    4 + logical,
 		}
 	}
+}
 
+// publishDirectRuns publishes items in order, as runs that fit one batch
+// proposal. An item that failed to encode or is over the envelope limit is
+// reported alone, and a run of one goes as a single publish.
+func (b *ClusterBroker) publishDirectRuns(
+	queue string,
+	items []clusterQueuePublishItem,
+	errs []error,
+	trace *stagetrace.Trace,
+	traced int,
+	complete func(int, error),
+	gated func(),
+) {
 	for start := 0; start < len(items); {
-		if errs[start] != nil {
-			complete(start, errs[start])
+		if err := unpublishableItem(items, errs, start); err != nil {
+			complete(start, err)
 			start++
 			continue
 		}
-		if items[start].logical > clusterqueue.MaxPublishEnvelopeBytes {
-			complete(start, broker.ErrMaxLengthExceeded)
-			start++
-			continue
-		}
-
-		end, bytes := start, 0
-		for end < len(items) && errs[end] == nil && end-start < clusterqueue.MaxPublishBatchMessages {
-			if items[end].logical > clusterqueue.MaxPublishEnvelopeBytes ||
-				(end > start && bytes+items[end].wire > clusterqueue.MaxPublishBatchBytes) {
-				break
-			}
-			bytes += items[end].wire
-			end++
-		}
+		end := directBatchEnd(items, errs, start)
 		if end-start < 2 {
 			wait := newCapacityWaiter(nil)
 			if start == traced {
@@ -137,6 +147,35 @@ func (b *ClusterBroker) PublishMessageBatchResults(
 		}, gated)
 		start = end
 	}
+}
+
+// unpublishableItem returns why items[index] cannot be published: its encode
+// error, or ErrMaxLengthExceeded when it is over the publish envelope limit.
+func unpublishableItem(items []clusterQueuePublishItem, errs []error, index int) error {
+	if errs[index] != nil {
+		return errs[index]
+	}
+	if items[index].logical > clusterqueue.MaxPublishEnvelopeBytes {
+		return broker.ErrMaxLengthExceeded
+	}
+	return nil
+}
+
+// directBatchEnd returns the end of the run that starts at items[start]: it
+// stops before an item that failed to encode or is over the envelope limit,
+// and at the batch message count and byte limits. The first item always
+// fits the byte limit.
+func directBatchEnd(items []clusterQueuePublishItem, errs []error, start int) int {
+	end, bytes := start, 0
+	for end < len(items) && errs[end] == nil && end-start < clusterqueue.MaxPublishBatchMessages {
+		if items[end].logical > clusterqueue.MaxPublishEnvelopeBytes ||
+			(end > start && bytes+items[end].wire > clusterqueue.MaxPublishBatchBytes) {
+			break
+		}
+		bytes += items[end].wire
+		end++
+	}
+	return end
 }
 
 // publishDirectBatch submits a protocol-sized run. A partial response commits
