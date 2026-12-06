@@ -185,6 +185,21 @@ func (m *Machine) SessionSuperseded(clientID string, sessionEpoch, claimEpoch ui
 	return record == nil || record.Epoch != sessionEpoch || !record.Connected
 }
 
+// SessionQueueSuperseded reports whether a claim's queue generation is no
+// longer its session's: the session is gone, or a later claim started a new
+// generation. Like SessionSuperseded it answers false until the local replica
+// has applied the claim. Generations are never issued twice, so the queue of
+// a superseded generation is one nothing references any more.
+func (m *Machine) SessionQueueSuperseded(clientID string, queueGeneration, claimEpoch uint64) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.epoch < claimEpoch {
+		return false
+	}
+	record := m.sessions[clientID]
+	return record == nil || record.QueueGeneration != queueGeneration
+}
+
 // VisitSessions calls visit with session state under a read lock. The
 // callback must neither mutate records nor retain references to them.
 func (m *Machine) VisitSessions(visit func(*SessionRecord)) {

@@ -3,6 +3,8 @@ package mqtt
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -203,59 +205,97 @@ func TestClusterQueueMQTTAckDoesNotWriteAnEmptyClaim(t *testing.T) {
 	require.EqualValues(t, 1, submitter.batches.Load(), "acknowledging the last message must not propose an empty claim")
 }
 
-// uncertainDeclareSubmitter answers the first session-queue declare with an
-// uncertain outcome, as a shard leader that steps down for a preferred-leader
-// move fails its pending proposals; committed says whether that declare
-// reached the log first. With refusal set it answers that instead, as a
-// leader that refuses the declare does. Every other command goes to the node.
+// uncertainDeclareSubmitter answers the first uncertain session-queue
+// declares with an uncertain outcome, as a shard leader that steps down for a
+// preferred-leader move fails its pending proposals; committed says whether
+// the last of them reached the log first. With refusal
+// set it answers the first declare that instead, as a leader that refuses the
+// declare does. beforeDeclare, when set, runs with each declare's number
+// just before that declare reaches the log. Every other command goes to the
+// node.
 type uncertainDeclareSubmitter struct {
 	*cluster.Node
-	committed bool
-	refusal   error
-	declares  atomic.Int32
+	uncertain     int32
+	committed     bool
+	refusal       error
+	beforeDeclare func(n int32)
+	declares      atomic.Int32
 }
 
 func (s *uncertainDeclareSubmitter) Submit(ctx context.Context, key string, request []byte) ([]byte, error) {
 	if command, err := clusterqueue.DecodeCommand(request); err == nil && command.Kind == clusterqueue.DeclareQueue {
-		if s.declares.Add(1) == 1 {
-			if s.refusal != nil {
-				return nil, s.refusal
-			}
-			if s.committed {
-				if _, err := s.Node.Submit(ctx, key, request); err != nil {
-					return nil, err
-				}
-			}
-			return nil, fmt.Errorf("%w: leadership moved", cluster.ErrUncertain)
+		n := s.declares.Add(1)
+		if n == 1 && s.refusal != nil {
+			return nil, s.refusal
 		}
+		if s.beforeDeclare != nil {
+			s.beforeDeclare(n)
+		}
+		if n > s.uncertain {
+			return s.Node.Submit(ctx, key, request)
+		}
+		if s.committed && n == s.uncertain {
+			if _, err := s.Node.Submit(ctx, key, request); err != nil {
+				return nil, err
+			}
+		}
+		return nil, fmt.Errorf("%w: leadership moved", cluster.ErrUncertain)
 	}
 	return s.Node.Submit(ctx, key, request)
+}
+
+// declareClaimFixture is a session store whose session queues live on a
+// one-shard queue node behind an uncertainDeclareSubmitter.
+type declareClaimFixture struct {
+	machine   *clustermqtt.Machine
+	submitter *uncertainDeclareSubmitter
+	broker    *server.ClusterBroker
+	queues    *ClusterQueueStore
+	store     *ClusterSessionStore
+}
+
+func newDeclareClaimFixture(t *testing.T, submitter *uncertainDeclareSubmitter) *declareClaimFixture {
+	t.Helper()
+	submitter.Node = openDeclareNode(t)
+	f := &declareClaimFixture{machine: clustermqtt.NewMachine(nil), submitter: submitter}
+	f.broker = server.NewClusterBroker(submitter)
+	f.queues = NewClusterQueueStore(f.broker)
+	f.store = newTestClusterStore(t, 1, f.machine, f.queues)
+	return f
+}
+
+// claim connects client with a persistent session from the fixture's node.
+func (f *declareClaimFixture) claim(t *testing.T, client string, cleanStart bool) (ClaimSessionResult, error) {
+	t.Helper()
+	return f.store.ClaimSession(t.Context(), ClaimSessionRequest{
+		ClientID: client, CleanSession: cleanStart, SessionExpiryNS: int64(time.Hour), NowUnixNS: 1,
+	})
+}
+
+func (f *declareClaimFixture) queueNames() []string {
+	return slices.Sorted(maps.Keys(f.broker.GetQueues()))
 }
 
 // A session-queue declare whose outcome a leadership move left uncertain is
 // declared again: the replay of one that committed finds the same queue and
 // one that did not creates it, so the claim gets exactly one queue with the
 // session's spec, never an error.
-func TestClusterQueueStoreEnsureQueueReplaysAnUncertainDeclare(t *testing.T) {
+func TestClusterSessionStoreReplaysAnUncertainSessionQueueDeclare(t *testing.T) {
 	for _, committed := range []bool{true, false} {
 		t.Run(fmt.Sprintf("committed=%v", committed), func(t *testing.T) {
-			submitter := &uncertainDeclareSubmitter{Node: openDeclareNode(t), committed: committed}
-			b := server.NewClusterBroker(submitter)
-			store := NewClusterQueueStore(b)
-			args := (&ClusterSessionStore{defaultMessageTTL: time.Minute}).offlineQueueArgs()
-			queue := clustermqtt.SessionQueueName("replayed", 1)
+			f := newDeclareClaimFixture(t, &uncertainDeclareSubmitter{uncertain: 1, committed: committed})
 
-			require.NoError(t, store.EnsureQueue(t.Context(), queue, args), "an uncertain declare fails the claim")
-			require.EqualValues(t, 2, submitter.declares.Load(), "declares submitted")
-			queues := b.GetQueues()
-			require.Len(t, queues, 1, "queues after the replay")
-			q := queues[queue]
-			require.NotNil(t, q, "the session queue")
+			claim, err := f.claim(t, "replayed", true)
+			require.NoError(t, err, "an uncertain declare fails the claim")
+			require.EqualValues(t, 2, f.submitter.declares.Load(), "declares submitted")
+			queue := clustermqtt.SessionQueueName("replayed", claim.QueueGeneration)
+			require.Equal(t, []string{queue}, f.queueNames(), "queues after the replay")
+			q := f.broker.GetQueues()[queue]
 			require.True(t, q.Durable)
 			require.False(t, q.AutoDelete)
 			require.False(t, q.Exclusive)
 			require.Empty(t, q.OwnerConnID)
-			require.EqualValues(t, time.Minute.Milliseconds(), q.Arguments["x-message-ttl"])
+			require.EqualValues(t, (5 * time.Minute).Milliseconds(), q.Arguments["x-message-ttl"])
 		})
 	}
 }
@@ -273,15 +313,127 @@ func openDeclareNode(t *testing.T) *cluster.Node {
 
 // A declare the leader refuses, rather than one left uncertain, fails the
 // claim at once: only an uncertain outcome is declared again.
-func TestClusterQueueStoreEnsureQueueDoesNotReplayARefusal(t *testing.T) {
-	submitter := &uncertainDeclareSubmitter{Node: openDeclareNode(t), refusal: clusterqueue.ErrResourceLocked}
-	b := server.NewClusterBroker(submitter)
-	store := NewClusterQueueStore(b)
-	args := (&ClusterSessionStore{defaultMessageTTL: time.Minute}).offlineQueueArgs()
+func TestClusterSessionStoreDoesNotReplayARefusedSessionQueueDeclare(t *testing.T) {
+	f := newDeclareClaimFixture(t, &uncertainDeclareSubmitter{refusal: clusterqueue.ErrResourceLocked})
 
-	err := store.EnsureQueue(t.Context(), clustermqtt.SessionQueueName("refused", 1), args)
+	_, err := f.claim(t, "refused", true)
 	require.Error(t, err, "a refused declare succeeds")
 	require.NotErrorIs(t, err, cluster.ErrUncertain)
-	require.EqualValues(t, 1, submitter.declares.Load(), "declares submitted for a refusal")
-	require.Empty(t, b.GetQueues(), "queues after a refusal")
+	require.EqualValues(t, 1, f.submitter.declares.Load(), "declares submitted for a refusal")
+	require.Empty(t, f.queueNames(), "queues after a refusal")
+}
+
+// A clean-start takeover from another node that lands while the first claim
+// is declaring its queue deletes the first generation's queue and declares
+// the next. The first claim must not leave its generation's queue behind:
+// nothing references it any more, so it would be a durable queue nothing
+// deletes, and RabbitMQ leaves none. The takeover lands just before declare
+// number takeoverAt, after the claim's local check passed: a declare that
+// then lands creates the queue after the delete, so the claim must delete it
+// once it sees itself superseded, whether that declare answered at once or
+// was uncertain, and must send no replay after it has seen that.
+func TestClusterSessionStoreLeavesNoQueueOfASupersededGeneration(t *testing.T) {
+	cases := []struct {
+		name       string
+		takeoverAt int32
+		uncertain  int32
+		committed  bool
+		declares   int32 // the claim's and the takeover's
+	}{
+		{"takeover before the uncertain declare, committed", 1, 1, true, 2},
+		{"takeover before the uncertain declare, not committed", 1, 1, false, 2},
+		{"takeover before the replay", 2, 1, false, 3},
+		{"takeover before an uncertain replay that committed", 2, 2, true, 3},
+		{"takeover before a declare that answers at once", 1, 0, false, 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			submitter := &uncertainDeclareSubmitter{uncertain: tc.uncertain, committed: tc.committed}
+			f := newDeclareClaimFixture(t, submitter)
+			takeover := newTestClusterStore(t, 2, f.machine, f.queues)
+			var next ClaimSessionResult
+			submitter.beforeDeclare = func(n int32) {
+				if n != tc.takeoverAt {
+					return
+				}
+				var err error
+				next, err = takeover.ClaimSession(t.Context(), ClaimSessionRequest{
+					ClientID: "taken", CleanSession: true, SessionExpiryNS: int64(time.Hour), NowUnixNS: 2,
+				})
+				require.NoError(t, err, "the takeover's claim")
+			}
+
+			claim, err := f.claim(t, "taken", true)
+			require.NotZero(t, next.QueueGeneration, "the takeover ran")
+			require.Greater(t, next.QueueGeneration, claim.QueueGeneration)
+			require.Equal(t, []string{clustermqtt.SessionQueueName("taken", next.QueueGeneration)}, f.queueNames(),
+				"queues after the takeover: only the takeover's generation may remain")
+			require.ErrorIs(t, err, ErrSessionQueueSuperseded, "the superseded claim")
+			require.Equal(t, tc.declares, submitter.declares.Load(), "declares: none once the claim saw the takeover")
+		})
+	}
+}
+
+// The claim's local replica can lag the takeover: here it applies nothing
+// until the claim's commit barrier, so every check before the barrier passes
+// and the claim replays its uncertain declare. Only the barrier lets the
+// check after it see the takeover and delete the queue the uncertain declare
+// created after the takeover's delete.
+func TestClusterSessionStoreLeavesNoQueueOfASupersededGenerationOnALaggingReplica(t *testing.T) {
+	submitter := &uncertainDeclareSubmitter{uncertain: 1, committed: true}
+	f := newDeclareClaimFixture(t, submitter)
+	follower := clustermqtt.NewMachine(nil)
+	claimant, err := NewClusterSessionStore(ClusterStoreConfig{
+		NodeID: 1, Machine: follower,
+		Submitter:         &barrierCatchupSubmitter{leader: f.machine, follower: follower},
+		OfflineQueues:     f.queues,
+		DefaultMessageTTL: 5 * time.Minute,
+		Now:               func() time.Time { return time.Unix(0, 10_000) },
+	})
+	require.NoError(t, err)
+	takeover := newTestClusterStore(t, 2, f.machine, f.queues)
+	var next ClaimSessionResult
+	submitter.beforeDeclare = func(n int32) {
+		if n != 1 {
+			return
+		}
+		next, err = takeover.ClaimSession(t.Context(), ClaimSessionRequest{
+			ClientID: "lagged", CleanSession: true, SessionExpiryNS: int64(time.Hour), NowUnixNS: 2,
+		})
+		require.NoError(t, err, "the takeover's claim")
+	}
+
+	_, err = claimant.ClaimSession(t.Context(), ClaimSessionRequest{
+		ClientID: "lagged", CleanSession: true, SessionExpiryNS: int64(time.Hour), NowUnixNS: 1,
+	})
+	require.NotZero(t, next.QueueGeneration, "the takeover ran")
+	require.Equal(t, []string{clustermqtt.SessionQueueName("lagged", next.QueueGeneration)}, f.queueNames(),
+		"queues after the takeover: only the takeover's generation may remain")
+	require.ErrorIs(t, err, ErrSessionQueueSuperseded, "the superseded claim")
+	require.EqualValues(t, 3, submitter.declares.Load(), "declares: the claim's, the takeover's and the claim's replay")
+}
+
+// A takeover that resumes the session keeps its generation, so the queue the
+// replay declared is the session's own and stays.
+func TestClusterSessionStoreKeepsTheQueueOfAResumedGeneration(t *testing.T) {
+	submitter := &uncertainDeclareSubmitter{uncertain: 1}
+	f := newDeclareClaimFixture(t, submitter)
+	resume := newTestClusterStore(t, 2, f.machine, f.queues)
+	var next ClaimSessionResult
+	submitter.beforeDeclare = func(n int32) {
+		if n != 2 {
+			return
+		}
+		var err error
+		next, err = resume.ClaimSession(t.Context(), ClaimSessionRequest{
+			ClientID: "resumed", SessionExpiryNS: int64(time.Hour), NowUnixNS: 2,
+		})
+		require.NoError(t, err, "the resuming claim")
+	}
+
+	claim, err := f.claim(t, "resumed", true)
+	require.NoError(t, err)
+	require.True(t, next.SessionPresent, "the takeover resumed the session")
+	require.Equal(t, claim.QueueGeneration, next.QueueGeneration)
+	require.Equal(t, []string{clustermqtt.SessionQueueName("resumed", claim.QueueGeneration)}, f.queueNames())
 }

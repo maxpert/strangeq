@@ -4,12 +4,16 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
+	"io"
 	"net"
 	"testing"
 	"time"
 
 	"github.com/maxpert/amqp-go/auth"
 	"github.com/maxpert/amqp-go/internal/clusterauth"
+	"github.com/maxpert/amqp-go/internal/clustermqtt"
 	"github.com/maxpert/amqp-go/mqtt"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -676,6 +680,61 @@ func TestServer_ConnectOnlyProperties(t *testing.T) {
 			}
 			if pkt, err := c.recv(2 * time.Second); err == nil {
 				t.Fatalf("expected close after CONNACK 0x8C, read %T", pkt)
+			}
+		})
+	}
+}
+
+type mqttApplySubmitter struct{ machine *clustermqtt.Machine }
+
+func (s mqttApplySubmitter) SubmitMQTT(_ context.Context, cmd []byte) ([]byte, error) {
+	return s.machine.Apply(cmd), nil
+}
+
+// claimFailingStore is a real cluster session store whose claims fail with err.
+type claimFailingStore struct {
+	*mqtt.ClusterSessionStore
+	err error
+}
+
+func (s claimFailingStore) ClaimSession(context.Context, mqtt.ClaimSessionRequest) (mqtt.ClaimSessionResult, error) {
+	return mqtt.ClaimSessionResult{}, s.err
+}
+
+// A CONNECT whose claim a later claim superseded is closed with no CONNACK,
+// as RabbitMQ ends a displaced connection; any other claim failure answers
+// 0x88 Server unavailable.
+func TestServer_ConnectSupersededDuringClaimClosesWithoutConnAck(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want []byte // the bytes read before the server closes
+	}{
+		{"superseded", fmt.Errorf("mqtt: ensure offline queue: %w", mqtt.ErrSessionQueueSuperseded), nil},
+		{"other claim error", errors.New("injected claim failure"),
+			[]byte{mqtt.PacketCONNACK << 4, 3, 0x00, mqtt.ReasonServerUnavailable, 0x00}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			machine := clustermqtt.NewMachine(nil)
+			store, err := mqtt.NewClusterSessionStore(mqtt.ClusterStoreConfig{
+				NodeID: 1, Machine: machine, Submitter: mqttApplySubmitter{machine: machine},
+			})
+			if err != nil {
+				t.Fatalf("NewClusterSessionStore: %v", err)
+			}
+			srv := mqtt.NewServer(mqtt.Config{Address: "127.0.0.1:0", PersistentStore: claimFailingStore{store, tc.err}})
+			if err := srv.Start(); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			t.Cleanup(func() { _ = srv.Stop() })
+
+			c := dialMQTT(t, srv.Addr().String(), mqtt.ProtocolMQTT50)
+			c.send(&mqtt.ConnectPacket{ProtocolName: "MQTT", ProtocolLevel: mqtt.ProtocolMQTT50, CleanStart: true,
+				ClientID: "displaced", KeepAlive: 30})
+			_ = c.conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			got, err := io.ReadAll(c.br)
+			if err != nil || !bytes.Equal(got, tc.want) {
+				t.Fatalf("read before close = % x (err %v), want % x", got, err, tc.want)
 			}
 		})
 	}

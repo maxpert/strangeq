@@ -34,8 +34,8 @@ func TestMQTTSessionQueueLeaderIsTheClientsNode(t *testing.T) {
 		require.Eventually(t, func() bool { return node.Ready() == nil }, 10*time.Second, 20*time.Millisecond)
 	}
 	// The reconciler moves each shard to its preferred leader after start-up.
-	// A declare that meets such a move is replayed (EnsureQueue), which
-	// TestClusterQueueStoreEnsureQueueReplaysAnUncertainDeclare proves with
+	// A declare that meets such a move is replayed (ensureSessionQueue), which
+	// TestClusterSessionStoreReplaysAnUncertainSessionQueueDeclare proves with
 	// the move placed exactly on the declare; this test is about placement,
 	// so it connects once every node leads the shards it prefers.
 	for _, node := range nodes {

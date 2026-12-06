@@ -5,11 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/maxpert/amqp-go/internal/cluster"
 	"github.com/maxpert/amqp-go/internal/clustermqtt"
 )
 
@@ -513,7 +515,6 @@ func (s *ClusterSessionStore) ClaimSession(ctx context.Context, req ClaimSession
 	res.QoS2Outgoing = append([]clustermqtt.QoS2OutgoingRecord(nil), rep.QoS2Outgoing...)
 
 	if s.offline != nil {
-		qName := clustermqtt.SessionQueueName(req.ClientID, rep.QueueGeneration)
 		var offlineErr error
 		if !res.SessionPresent && (rep.PrevEpoch != 0 || req.CleanSession) {
 			previousGeneration := rep.PrevQueueGeneration
@@ -529,7 +530,7 @@ func (s *ClusterSessionStore) ClaimSession(ctx context.Context, req ClaimSession
 		// MQTT 5 Clean Start only discards a previous session. A nonzero
 		// Session Expiry Interval can make this new session persistent.
 		if offlineErr == nil && (req.SessionExpiryNS != 0 || res.SessionPresent) {
-			if err := s.offline.EnsureQueue(ctx, qName, s.offlineQueueArgs()); err != nil {
+			if err := s.ensureSessionQueue(ctx, req.ClientID, rep.QueueGeneration, rep.Epoch); err != nil {
 				offlineErr = fmt.Errorf("mqtt: ensure offline queue: %w", err)
 			}
 		}
@@ -552,6 +553,84 @@ func (s *ClusterSessionStore) ClaimSession(ctx context.Context, req ClaimSession
 	}
 
 	return res, nil
+}
+
+// ErrSessionQueueSuperseded fails a claim whose session queue generation a
+// later claim replaced (a clean-start takeover on another node) or whose
+// session was deleted while the claim was declaring the queue.
+var ErrSessionQueueSuperseded = errors.New("mqtt: session queue superseded by a later claim")
+
+// declareReplayPause spaces ensureSessionQueue's replays, as the claim loop
+// spaces its retries, so an uncertain answer that comes back at once does not
+// have every CONNECT in a leader move resubmit to the new leader back to back.
+const declareReplayPause = 10 * time.Millisecond
+
+// ensureSessionQueue declares the queue of a claim's generation. A declare
+// whose outcome is uncertain (its shard's leader stepped down, as a
+// preferred-leader move does) is declared again, declareReplayPause apart,
+// until ctx ends: the queue is durable, neither exclusive nor auto-delete, has
+// no owner and the same arguments every time, so the replay of one that
+// committed answers the queue it created and never makes a second. RabbitMQ's
+// metadata commands follow the new leader, so a leader move does not fail the
+// CONNECT.
+//
+// A clean-start takeover elsewhere deletes this generation's queue and starts
+// the next. A declare that lands after that delete would make a durable queue
+// nothing references and nothing deletes, which RabbitMQ never leaves behind.
+// So no declare is sent once the local replica has seen the generation
+// superseded. A declare that answers at once is checked again on the local
+// replica, which a takeover committed before that declare has nearly always
+// reached by then; a superseded answer is final, so it needs no barrier.
+// After any uncertain answer (whose declare, or a replay's, may have landed
+// after the delete, whatever the loop ended with) the claim is checked again
+// behind a commit barrier, which makes the local replica apply every claim
+// committed before the last declare answered. Either way the queue of a
+// superseded generation is then deleted. Left open for a future reconciler: a
+// local replica that has not applied the takeover when a declare answers at
+// once, and an uncertain declare still in flight that commits after the
+// delete.
+func (s *ClusterSessionStore) ensureSessionQueue(ctx context.Context, clientID string, generation, claimEpoch uint64) error {
+	qName := clustermqtt.SessionQueueName(clientID, generation)
+	uncertain := false
+	var err error
+	for {
+		if s.machine.SessionQueueSuperseded(clientID, generation, claimEpoch) {
+			err = ErrSessionQueueSuperseded
+			break
+		}
+		err = s.offline.EnsureQueue(ctx, qName, s.offlineQueueArgs())
+		if !errors.Is(err, cluster.ErrUncertain) {
+			break
+		}
+		uncertain = true
+		select {
+		case <-ctx.Done():
+			err = errors.Join(err, ctx.Err())
+		case <-time.After(declareReplayPause):
+			continue
+		}
+		break
+	}
+	if !uncertain && (err != nil || !s.machine.SessionQueueSuperseded(clientID, generation, claimEpoch)) {
+		return err
+	}
+	// The barrier and the delete run even when the replays used up ctx: the
+	// queue may exist now, and only this claim knows to check it.
+	fenceCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if uncertain {
+		if syncErr := s.syncCommitted(fenceCtx); syncErr != nil {
+			return errors.Join(err, fmt.Errorf("mqtt: confirm uncertain session queue declare: %w", syncErr))
+		}
+		if !s.machine.SessionQueueSuperseded(clientID, generation, claimEpoch) {
+			return err
+		}
+	}
+	if deleteErr := s.offline.DeleteQueue(fenceCtx, qName); deleteErr != nil {
+		log.Printf("mqtt: WARNING: superseded session queue %q of client %q left behind: %v", qName, clientID, deleteErr)
+		return errors.Join(ErrSessionQueueSuperseded, fmt.Errorf("mqtt: delete superseded session queue: %w", deleteErr))
+	}
+	return ErrSessionQueueSuperseded
 }
 
 func (s *ClusterSessionStore) offlineQueueArgs() map[string]any {

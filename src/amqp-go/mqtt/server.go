@@ -1275,6 +1275,12 @@ func (s *Server) handleConn(conn net.Conn) {
 			}
 		}
 		cancel()
+		if errors.Is(err, ErrSessionQueueSuperseded) {
+			// Taken over during CONNECT: close with no CONNACK, as
+			// sessionSuperseded does below and as RabbitMQ ends a displaced
+			// connection.
+			return
+		}
 		if err != nil {
 			rc := ConnAckServerUnavailable
 			if level == ProtocolMQTT50 {

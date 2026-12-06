@@ -891,3 +891,34 @@ func TestMachineRestoreRejectsInvalidWill(t *testing.T) {
 		require.Error(t, NewMachine(nil).Restore(raw))
 	})
 }
+
+// A claim's queue generation is superseded only once the local replica has
+// applied the claim and then a later claim started another generation or the
+// session was deleted; a resume keeps the generation.
+func TestMachineSessionQueueSuperseded(t *testing.T) {
+	m := NewMachine(nil)
+	claim := func(clean bool, expiry int64) Reply {
+		return mustApply(t, m, Command{Op: OpClaimSession, ClaimSession: &ClaimSessionCmd{
+			ClientID: "gen", OwnerNodeID: 1, CleanSession: clean, SessionExpiryNS: expiry, NowUnixNS: 1,
+		}})
+	}
+	first := claim(true, int64(time.Hour))
+	require.False(t, m.SessionQueueSuperseded("gen", first.QueueGeneration, first.Epoch), "the current claim")
+	require.False(t, m.SessionQueueSuperseded("gen", first.QueueGeneration+1, first.Epoch+1),
+		"a claim the local replica has not applied yet")
+
+	resumed := claim(false, int64(time.Hour))
+	require.True(t, resumed.SessionPresent)
+	require.False(t, m.SessionQueueSuperseded("gen", first.QueueGeneration, first.Epoch), "a resume keeps the generation")
+
+	clean := claim(true, 0)
+	require.NotEqual(t, first.QueueGeneration, clean.QueueGeneration)
+	require.True(t, m.SessionQueueSuperseded("gen", first.QueueGeneration, first.Epoch), "a clean start replaces the generation")
+	require.False(t, m.SessionQueueSuperseded("gen", clean.QueueGeneration, clean.Epoch))
+
+	gone := mustApply(t, m, Command{Op: OpDisconnectSession, DisconnectSession: &DisconnectSessionCmd{
+		ClientID: "gen", Epoch: clean.SessionEpoch, NowUnixNS: 2,
+	}})
+	require.True(t, gone.SessionDeleted)
+	require.True(t, m.SessionQueueSuperseded("gen", clean.QueueGeneration, clean.Epoch), "a deleted session")
+}
