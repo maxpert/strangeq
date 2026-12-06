@@ -123,6 +123,7 @@ func TestPropertyDecodeRejectsMalformedValues(t *testing.T) {
 		{"unknown identifier 0x00", []byte{0x00, 0x00}, ErrMalformedPacket},
 		{"response information is not decoded", []byte{0x1A, 0x00, 0x01, 'r'}, ErrMalformedPacket},
 		{"identifier above 0xFF", []byte{0x80, 0x02, 0x00}, ErrMalformedPacket},
+		{"overlong identifier encoding", []byte{0x81, 0x00, 0x01}, ErrMalformedPacket},
 		{"invalid UTF-8 content type", []byte{PropContentType, 0x00, 0x01, 0xFF}, ErrInvalidUTF8},
 		{"NUL in reason string", []byte{PropReasonString, 0x00, 0x01, 0x00}, ErrInvalidUTF8},
 		{"invalid UTF-8 user property value", []byte{PropUserProperty, 0x00, 0x01, 'k', 0x00, 0x01, 0xFF}, ErrInvalidUTF8},
