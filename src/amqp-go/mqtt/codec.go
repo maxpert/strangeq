@@ -426,7 +426,7 @@ func appendString(dst []byte, s string) ([]byte, error) {
 // --- MQTT 5.0 Properties ---
 
 func encodeProperties(dst []byte, p Properties) ([]byte, error) {
-	buf, err := appendPropertyList(nil, p)
+	buf, err := encodePropertyList(&p)
 	if err != nil {
 		return nil, err
 	}
@@ -436,111 +436,119 @@ func encodeProperties(dst []byte, p Properties) ([]byte, error) {
 // appendPropertyBlock appends a property block: the length, then the
 // already encoded property list.
 func appendPropertyBlock(dst, list []byte) ([]byte, error) {
-	dst, err := EncodeVarint(dst, uint32(len(list)))
+	n := len(list)
+	if n > MaxRemainingLength {
+		return nil, ErrPacketTooLarge
+	}
+	dst, err := EncodeVarint(dst, uint32(n))
 	if err != nil {
 		return nil, err
 	}
 	return append(dst, list...), nil
 }
 
-// appendPropertyList appends p's properties to buf without the block length.
-func appendPropertyList(buf []byte, p Properties) ([]byte, error) {
+// encodePropertyList encodes p's properties without the block length,
+// in property identifier order. Each property is written by the helper for
+// its wire type (MQTT 5.0 §2.2.2.2); an unset property is omitted.
+func encodePropertyList(p *Properties) ([]byte, error) {
+	var buf []byte
 	var err error
+	buf = appendByteProperty(buf, PropPayloadFormatIndicator, p.PayloadFormatIndicator)
+	buf = appendUint32Property(buf, PropMessageExpiryInterval, p.MessageExpiryInterval)
+	if buf, err = appendStringProperty(buf, PropContentType, p.ContentType); err != nil {
+		return nil, err
+	}
+	if buf, err = appendStringProperty(buf, PropResponseTopic, p.ResponseTopic); err != nil {
+		return nil, err
+	}
+	if buf, err = appendBinaryProperty(buf, PropCorrelationData, p.CorrelationData); err != nil {
+		return nil, err
+	}
+	if buf, err = appendSubscriptionIdentifiers(buf, p.SubscriptionIdentifiers); err != nil {
+		return nil, err
+	}
+	buf = appendUint32Property(buf, PropSessionExpiryInterval, p.SessionExpiryInterval)
+	if buf, err = appendStringProperty(buf, PropAssignedClientID, p.AssignedClientID); err != nil {
+		return nil, err
+	}
+	buf = appendUint16Property(buf, PropServerKeepAlive, p.ServerKeepAlive)
+	buf = appendUint32Property(buf, PropWillDelayInterval, p.WillDelayInterval)
+	if buf, err = appendStringProperty(buf, PropReasonString, p.ReasonString); err != nil {
+		return nil, err
+	}
+	buf = appendUint16Property(buf, PropReceiveMaximum, p.ReceiveMaximum)
+	buf = appendUint16Property(buf, PropTopicAliasMaximum, p.TopicAliasMaximum)
+	buf = appendUint16Property(buf, PropTopicAlias, p.TopicAlias)
+	buf = appendByteProperty(buf, PropMaximumQoS, p.MaximumQoS)
+	buf = appendByteProperty(buf, PropRetainAvailable, p.RetainAvailable)
+	if buf, err = appendUserProperties(buf, p.UserProperties); err != nil {
+		return nil, err
+	}
+	buf = appendUint32Property(buf, PropMaximumPacketSize, p.MaximumPacketSize)
+	buf = appendByteProperty(buf, PropWildcardSubAvailable, p.WildcardSubAvailable)
+	buf = appendByteProperty(buf, PropSubIDAvailable, p.SubIDAvailable)
+	buf = appendByteProperty(buf, PropSharedSubAvailable, p.SharedSubAvailable)
+	return buf, nil
+}
 
-	if p.PayloadFormatIndicator != nil {
-		buf = append(buf, PropPayloadFormatIndicator, *p.PayloadFormatIndicator)
+func appendByteProperty(buf []byte, id byte, v *byte) []byte {
+	if v == nil {
+		return buf
 	}
-	if p.MessageExpiryInterval != nil {
-		buf = append(buf, PropMessageExpiryInterval)
-		buf = appendUint32(buf, *p.MessageExpiryInterval)
+	return append(buf, id, *v)
+}
+
+func appendUint16Property(buf []byte, id byte, v *uint16) []byte {
+	if v == nil {
+		return buf
 	}
-	if p.ContentType != "" {
-		buf = append(buf, PropContentType)
-		if buf, err = appendString(buf, p.ContentType); err != nil {
+	return appendUint16(append(buf, id), *v)
+}
+
+func appendUint32Property(buf []byte, id byte, v *uint32) []byte {
+	if v == nil {
+		return buf
+	}
+	return appendUint32(append(buf, id), *v)
+}
+
+func appendStringProperty(buf []byte, id byte, s string) ([]byte, error) {
+	if s == "" {
+		return buf, nil
+	}
+	return appendString(append(buf, id), s)
+}
+
+func appendBinaryProperty(buf []byte, id byte, b []byte) ([]byte, error) {
+	if len(b) == 0 {
+		return buf, nil
+	}
+	return appendBytes(append(buf, id), b)
+}
+
+// appendSubscriptionIdentifiers writes one Subscription Identifier property
+// per value; the property may repeat on an outbound PUBLISH (§3.3.2.3.8).
+func appendSubscriptionIdentifiers(buf []byte, ids []uint32) ([]byte, error) {
+	var err error
+	for _, id := range ids {
+		if buf, err = EncodeVarint(append(buf, PropSubscriptionIdentifier), id); err != nil {
 			return nil, err
 		}
 	}
-	if p.ResponseTopic != "" {
-		buf = append(buf, PropResponseTopic)
-		if buf, err = appendString(buf, p.ResponseTopic); err != nil {
-			return nil, err
-		}
-	}
-	if len(p.CorrelationData) > 0 {
-		buf = append(buf, PropCorrelationData)
-		if buf, err = appendBytes(buf, p.CorrelationData); err != nil {
-			return nil, err
-		}
-	}
-	for _, id := range p.SubscriptionIdentifiers {
-		buf = append(buf, PropSubscriptionIdentifier)
-		if buf, err = EncodeVarint(buf, id); err != nil {
-			return nil, err
-		}
-	}
-	if p.SessionExpiryInterval != nil {
-		buf = append(buf, PropSessionExpiryInterval)
-		buf = appendUint32(buf, *p.SessionExpiryInterval)
-	}
-	if p.AssignedClientID != "" {
-		buf = append(buf, PropAssignedClientID)
-		if buf, err = appendString(buf, p.AssignedClientID); err != nil {
-			return nil, err
-		}
-	}
-	if p.ServerKeepAlive != nil {
-		buf = append(buf, PropServerKeepAlive)
-		buf = appendUint16(buf, *p.ServerKeepAlive)
-	}
-	if p.WillDelayInterval != nil {
-		buf = append(buf, PropWillDelayInterval)
-		buf = appendUint32(buf, *p.WillDelayInterval)
-	}
-	if p.ReasonString != "" {
-		buf = append(buf, PropReasonString)
-		if buf, err = appendString(buf, p.ReasonString); err != nil {
-			return nil, err
-		}
-	}
-	if p.ReceiveMaximum != nil {
-		buf = append(buf, PropReceiveMaximum)
-		buf = appendUint16(buf, *p.ReceiveMaximum)
-	}
-	if p.TopicAliasMaximum != nil {
-		buf = append(buf, PropTopicAliasMaximum)
-		buf = appendUint16(buf, *p.TopicAliasMaximum)
-	}
-	if p.TopicAlias != nil {
-		buf = append(buf, PropTopicAlias)
-		buf = appendUint16(buf, *p.TopicAlias)
-	}
-	if p.MaximumQoS != nil {
-		buf = append(buf, PropMaximumQoS, *p.MaximumQoS)
-	}
-	if p.RetainAvailable != nil {
-		buf = append(buf, PropRetainAvailable, *p.RetainAvailable)
-	}
-	for _, up := range p.UserProperties {
-		buf = append(buf, PropUserProperty)
-		if buf, err = appendString(buf, up.Key); err != nil {
+	return buf, nil
+}
+
+// appendUserProperties writes one User Property (a UTF-8 string pair) per
+// entry, in order.
+func appendUserProperties(buf []byte, ups []UserProperty) ([]byte, error) {
+	var err error
+	for _, up := range ups {
+		if buf, err = appendString(append(buf, PropUserProperty), up.Key); err != nil {
 			return nil, err
 		}
 		if buf, err = appendString(buf, up.Value); err != nil {
 			return nil, err
 		}
-	}
-	if p.MaximumPacketSize != nil {
-		buf = append(buf, PropMaximumPacketSize)
-		buf = appendUint32(buf, *p.MaximumPacketSize)
-	}
-	if p.WildcardSubAvailable != nil {
-		buf = append(buf, PropWildcardSubAvailable, *p.WildcardSubAvailable)
-	}
-	if p.SubIDAvailable != nil {
-		buf = append(buf, PropSubIDAvailable, *p.SubIDAvailable)
-	}
-	if p.SharedSubAvailable != nil {
-		buf = append(buf, PropSharedSubAvailable, *p.SharedSubAvailable)
 	}
 	return buf, nil
 }
@@ -590,6 +598,13 @@ func (c *connectOnlyProperties) read(r *reader, id byte) (bool, error) {
 
 // readPropertiesOf reads a property block. connect is non-nil only for the
 // CONNECT property block, which may also carry the CONNECT-only properties.
+//
+// Properties are read in runs: readMessageProperties,
+// readSessionProperties and readServerCapabilities each read properties of
+// their group until the next one belongs to another, so a block is decoded
+// in a few calls rather than one per property. A property no group holds
+// goes to readOtherProperty. A repeated property keeps its last value,
+// except Subscription Identifier and User Property, which accumulate.
 func (r *reader) readPropertiesOf(connect *connectOnlyProperties) (Properties, error) {
 	var props Properties
 	propLen, err := r.readVarint()
@@ -602,168 +617,245 @@ func (r *reader) readPropertiesOf(connect *connectOnlyProperties) (Properties, e
 	end := r.pos + int(propLen)
 	sub := reader{b: r.b[:end], pos: r.pos}
 	for sub.pos < end {
-		id, err := sub.readVarint()
-		if err != nil {
+		start := sub.pos
+		if err := props.readMessageProperties(&sub); err != nil {
 			return props, err
 		}
-		if id > 0xFF {
-			return props, fmt.Errorf("%w: unknown property id 0x%x", ErrMalformedPacket, id)
+		if err := props.readSessionProperties(&sub); err != nil {
+			return props, err
 		}
-		switch byte(id) {
-		case PropPayloadFormatIndicator:
-			v, err := sub.readByte()
-			if err != nil {
+		if err := props.readServerCapabilities(&sub); err != nil {
+			return props, err
+		}
+		if sub.pos == start {
+			if err := sub.readOtherProperty(connect); err != nil {
 				return props, err
 			}
-			props.PayloadFormatIndicator = &v
-		case PropMessageExpiryInterval:
-			v, err := sub.readUint32()
-			if err != nil {
-				return props, err
-			}
-			props.MessageExpiryInterval = &v
-		case PropContentType:
-			v, err := sub.readString()
-			if err != nil {
-				return props, err
-			}
-			props.ContentType = v
-		case PropResponseTopic:
-			v, err := sub.readString()
-			if err != nil {
-				return props, err
-			}
-			props.ResponseTopic = v
-		case PropCorrelationData:
-			v, err := sub.readBytes()
-			if err != nil {
-				return props, err
-			}
-			props.CorrelationData = v
-		case PropSubscriptionIdentifier:
-			v, err := sub.readVarint()
-			if err != nil {
-				return props, err
-			}
-			if v == 0 {
-				return props, fmt.Errorf("%w: subscription identifier must not be 0", ErrMalformedPacket)
-			}
-			props.SubscriptionIdentifiers = append(props.SubscriptionIdentifiers, v)
-		case PropSessionExpiryInterval:
-			v, err := sub.readUint32()
-			if err != nil {
-				return props, err
-			}
-			props.SessionExpiryInterval = &v
-		case PropAssignedClientID:
-			v, err := sub.readString()
-			if err != nil {
-				return props, err
-			}
-			props.AssignedClientID = v
-		case PropServerKeepAlive:
-			v, err := sub.readUint16()
-			if err != nil {
-				return props, err
-			}
-			props.ServerKeepAlive = &v
-		case PropWillDelayInterval:
-			v, err := sub.readUint32()
-			if err != nil {
-				return props, err
-			}
-			props.WillDelayInterval = &v
-		case PropReasonString:
-			v, err := sub.readString()
-			if err != nil {
-				return props, err
-			}
-			props.ReasonString = v
-		case PropReceiveMaximum:
-			v, err := sub.readUint16()
-			if err != nil {
-				return props, err
-			}
-			if v == 0 {
-				return props, fmt.Errorf("%w: receive maximum must not be 0", ErrMalformedPacket)
-			}
-			props.ReceiveMaximum = &v
-		case PropTopicAliasMaximum:
-			v, err := sub.readUint16()
-			if err != nil {
-				return props, err
-			}
-			props.TopicAliasMaximum = &v
-		case PropTopicAlias:
-			v, err := sub.readUint16()
-			if err != nil {
-				return props, err
-			}
-			props.TopicAlias = &v
-		case PropMaximumQoS:
-			v, err := sub.readByte()
-			if err != nil {
-				return props, err
-			}
-			props.MaximumQoS = &v
-		case PropRetainAvailable:
-			v, err := sub.readByte()
-			if err != nil {
-				return props, err
-			}
-			props.RetainAvailable = &v
-		case PropUserProperty:
-			k, err := sub.readString()
-			if err != nil {
-				return props, err
-			}
-			v, err := sub.readString()
-			if err != nil {
-				return props, err
-			}
-			props.UserProperties = append(props.UserProperties, UserProperty{Key: k, Value: v})
-		case PropMaximumPacketSize:
-			v, err := sub.readUint32()
-			if err != nil {
-				return props, err
-			}
-			if v == 0 {
-				return props, fmt.Errorf("%w: maximum packet size must not be 0", ErrMalformedPacket)
-			}
-			props.MaximumPacketSize = &v
-		case PropWildcardSubAvailable:
-			v, err := sub.readByte()
-			if err != nil {
-				return props, err
-			}
-			props.WildcardSubAvailable = &v
-		case PropSubIDAvailable:
-			v, err := sub.readByte()
-			if err != nil {
-				return props, err
-			}
-			props.SubIDAvailable = &v
-		case PropSharedSubAvailable:
-			v, err := sub.readByte()
-			if err != nil {
-				return props, err
-			}
-			props.SharedSubAvailable = &v
-		default:
-			if connect != nil {
-				handled, err := connect.read(&sub, byte(id))
-				if err != nil {
-					return props, err
-				}
-				if handled {
-					continue
-				}
-			}
-			return props, fmt.Errorf("%w: unknown property id 0x%02x", ErrMalformedPacket, id)
 		}
 	}
 	r.pos = end
 	return props, nil
+}
+
+// readOtherProperty reads a property that Properties does not hold: a
+// CONNECT-only one when connect is non-nil, else an error.
+func (r *reader) readOtherProperty(connect *connectOnlyProperties) error {
+	id, err := r.readVarint()
+	if err != nil {
+		return err
+	}
+	if id > 0xFF {
+		return fmt.Errorf("%w: unknown property id 0x%x", ErrMalformedPacket, id)
+	}
+	if connect != nil {
+		if handled, err := connect.read(r, byte(id)); handled {
+			return err
+		}
+	}
+	return fmt.Errorf("%w: unknown property id 0x%02x", ErrMalformedPacket, id)
+}
+
+// The group readers below match the next property's identifier on its
+// first byte. An identifier is a variable byte integer, and one of a
+// property Properties holds (all below 0x80) is a single byte: a longer
+// encoding either has a value of at least 0x80 or is overlong, which
+// DecodeVarint rejects. So any other first byte ends the run, and
+// readOtherProperty reads or rejects it.
+
+// readMessageProperties reads a run of properties that describe an
+// application message, as a PUBLISH or a Will carries them (§3.3.2.3,
+// §3.1.3.2), plus User Property, which any packet may carry.
+func (p *Properties) readMessageProperties(r *reader) error {
+	for r.remaining() > 0 {
+		var err error
+		switch id := r.b[r.pos]; id {
+		case PropPayloadFormatIndicator:
+			err = r.skipID().readByteInto(&p.PayloadFormatIndicator)
+		case PropMessageExpiryInterval:
+			err = r.skipID().readUint32Into(&p.MessageExpiryInterval)
+		case PropContentType:
+			err = r.skipID().readStringInto(&p.ContentType)
+		case PropResponseTopic:
+			err = r.skipID().readStringInto(&p.ResponseTopic)
+		case PropCorrelationData:
+			err = r.skipID().readBytesInto(&p.CorrelationData)
+		case PropSubscriptionIdentifier:
+			err = r.skipID().appendSubscriptionIdentifier(&p.SubscriptionIdentifiers)
+		case PropTopicAlias:
+			err = r.skipID().readUint16Into(&p.TopicAlias)
+		case PropWillDelayInterval:
+			err = r.skipID().readUint32Into(&p.WillDelayInterval)
+		case PropUserProperty:
+			err = r.skipID().appendUserProperty(&p.UserProperties)
+		default:
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// readSessionProperties reads a run of properties that set up or report on
+// the session and its limits, as CONNECT, CONNACK and DISCONNECT carry them,
+// plus Reason String.
+func (p *Properties) readSessionProperties(r *reader) error {
+	for r.remaining() > 0 {
+		var err error
+		switch id := r.b[r.pos]; id {
+		case PropSessionExpiryInterval:
+			err = r.skipID().readUint32Into(&p.SessionExpiryInterval)
+		case PropAssignedClientID:
+			err = r.skipID().readStringInto(&p.AssignedClientID)
+		case PropServerKeepAlive:
+			err = r.skipID().readUint16Into(&p.ServerKeepAlive)
+		case PropReasonString:
+			err = r.skipID().readStringInto(&p.ReasonString)
+		case PropReceiveMaximum:
+			err = r.skipID().readNonZeroUint16Into(&p.ReceiveMaximum, "receive maximum")
+		case PropTopicAliasMaximum:
+			err = r.skipID().readUint16Into(&p.TopicAliasMaximum)
+		case PropMaximumPacketSize:
+			err = r.skipID().readNonZeroUint32Into(&p.MaximumPacketSize, "maximum packet size")
+		default:
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// readServerCapabilities reads a run of the one-byte capability properties
+// a CONNACK carries (§3.2.2.3).
+func (p *Properties) readServerCapabilities(r *reader) error {
+	for r.remaining() > 0 {
+		var err error
+		switch id := r.b[r.pos]; id {
+		case PropMaximumQoS:
+			err = r.skipID().readByteInto(&p.MaximumQoS)
+		case PropRetainAvailable:
+			err = r.skipID().readByteInto(&p.RetainAvailable)
+		case PropWildcardSubAvailable:
+			err = r.skipID().readByteInto(&p.WildcardSubAvailable)
+		case PropSubIDAvailable:
+			err = r.skipID().readByteInto(&p.SubIDAvailable)
+		case PropSharedSubAvailable:
+			err = r.skipID().readByteInto(&p.SharedSubAvailable)
+		default:
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// skipID advances past the one-byte property identifier a group reader
+// matched.
+func (r *reader) skipID() *reader {
+	r.pos++
+	return r
+}
+
+// The read*Into helpers decode one property value and store it in dst only
+// when it decodes.
+
+func (r *reader) readByteInto(dst **byte) error {
+	v, err := r.readByte()
+	if err != nil {
+		return err
+	}
+	*dst = &v
+	return nil
+}
+
+func (r *reader) readUint16Into(dst **uint16) error {
+	v, err := r.readUint16()
+	if err != nil {
+		return err
+	}
+	*dst = &v
+	return nil
+}
+
+func (r *reader) readNonZeroUint16Into(dst **uint16, name string) error {
+	v, err := r.readUint16()
+	if err != nil {
+		return err
+	}
+	if v == 0 {
+		return fmt.Errorf("%w: %s must not be 0", ErrMalformedPacket, name)
+	}
+	*dst = &v
+	return nil
+}
+
+func (r *reader) readUint32Into(dst **uint32) error {
+	v, err := r.readUint32()
+	if err != nil {
+		return err
+	}
+	*dst = &v
+	return nil
+}
+
+func (r *reader) readNonZeroUint32Into(dst **uint32, name string) error {
+	v, err := r.readUint32()
+	if err != nil {
+		return err
+	}
+	if v == 0 {
+		return fmt.Errorf("%w: %s must not be 0", ErrMalformedPacket, name)
+	}
+	*dst = &v
+	return nil
+}
+
+func (r *reader) readStringInto(dst *string) error {
+	v, err := r.readString()
+	if err != nil {
+		return err
+	}
+	*dst = v
+	return nil
+}
+
+func (r *reader) readBytesInto(dst *[]byte) error {
+	v, err := r.readBytes()
+	if err != nil {
+		return err
+	}
+	*dst = v
+	return nil
+}
+
+func (r *reader) appendSubscriptionIdentifier(dst *[]uint32) error {
+	v, err := r.readVarint()
+	if err != nil {
+		return err
+	}
+	if v == 0 {
+		return fmt.Errorf("%w: subscription identifier must not be 0", ErrMalformedPacket)
+	}
+	*dst = append(*dst, v)
+	return nil
+}
+
+func (r *reader) appendUserProperty(dst *[]UserProperty) error {
+	k, err := r.readString()
+	if err != nil {
+		return err
+	}
+	v, err := r.readString()
+	if err != nil {
+		return err
+	}
+	*dst = append(*dst, UserProperty{Key: k, Value: v})
+	return nil
 }
 
 // --- Packet encoders & decoders ---
@@ -809,7 +901,7 @@ func encodeConnect(p *ConnectPacket) ([]byte, error) {
 	buf = appendUint16(buf, p.KeepAlive)
 
 	if level == ProtocolMQTT50 {
-		list, err := appendPropertyList(nil, p.Properties)
+		list, err := encodePropertyList(&p.Properties)
 		if err != nil {
 			return nil, err
 		}
